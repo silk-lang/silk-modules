@@ -1,0 +1,139 @@
+// Add-wins map. Local writes emit the exact Op.Set body from doc.silk,
+// including tag and object ID. Store packets once and index by byte offsets.
+import crdt.codec { Reader, writeId, number, data }
+import crdt.clock { DeltaId }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+
+const TAG_SET: u8 = 4;
+pub enum Apply { Added, Duplicate, Invalid }
+
+struct Entry {
+  id: DeltaId,
+  start: usize,
+  end: usize,
+  key: usize,
+  keyLen: usize,
+  value: usize,
+  valueLen: usize,
+  live: bool,
+};
+struct Retired {
+  id: DeltaId,
+  by: usize,
+};
+
+pub owned struct Map {
+  alloc: AllocRef,
+  object: u64,
+  store: ByteBuf,
+  entries: Vec<Entry>,
+  retired: Vec<Retired>,
+};
+
+impl Map {
+  pub fn make(a: AllocRef, object: u64) -> Self {
+    m: Map = { a, object, ByteBuf.new(a), Vec<Entry>.new(a), Vec<Retired>.new(a) };
+    return m;
+  }
+  fn key(self: &Self, e: Entry) -> str { return self.store.asStr()[e.key..e.key + e.keyLen]; }
+  pub fn get(self: &Self, key: str) -> Option<str> {
+    entries := self.entries.asSlice();
+    best := entries.len;
+    for (i: usize = 0; i < entries.len; i++) {
+      e := entries[i];
+      if (e.live && text.eq(self.key(e), key) && (best == entries.len || entries[best].id.before(e.id))) best = i;
+    }
+    if (best == entries.len) return .None;
+    e := entries[best];
+    return .Some(self.store.asStr()[e.value..e.value + e.valueLen]);
+  }
+
+  // Validate the entire packet before mutating visible state. Retirements
+  // survive out-of-order delivery, including a remove arriving before a set.
+  pub fn apply(self: &mut Self, packet: str) -> Result<Apply, AllocError> {
+    r := Reader.make(packet);
+    tag := match r.byte() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    object := match r.number() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (tag != TAG_SET || object != self.object) return .Ok(.Invalid);
+    id := match r.id() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (id.lamport == 0) return .Ok(.Invalid);
+    key := match r.data() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    keyStart := packet.len - r.left() - key.len;
+    value := match r.data() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    valueStart := packet.len - r.left() - value.len;
+    remove := match r.byte() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (remove > 1 || (remove == 1 && value.len != 0)) return .Ok(.Invalid);
+    count := match r.number() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (count > (u64)(r.left() / 2)) return .Ok(.Invalid);
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      e := self.entries.asSlice()[i];
+      if (e.id.same(id)) {
+        if (text.eq(self.store.asStr()[e.start..e.end], packet)) return .Ok(.Duplicate);
+        return .Ok(.Invalid);
+      }
+    }
+    live := remove == 0;
+    for (i: usize = 0; i < self.retired.len(); i++) {
+      old := self.retired.asSlice()[i];
+      if (old.id.same(id) && text.eq(self.key(self.entries.asSlice()[old.by]), key)) live = false;
+    }
+    seen := r;
+    for (i: u64 = 0; i < count; i++) {
+      parent := match r.id() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+      if (parent.lamport == 0 || parent.lamport >= id.lamport) return .Ok(.Invalid);
+    }
+    if (r.left() != 0) return .Ok(.Invalid);
+    try self.store.reserve(packet.len);
+    try self.entries.reserve(1);
+    try self.retired.reserve((usize)count);
+    start := self.store.len();
+    try self.store.pushStr(packet);
+    index := self.entries.len();
+    entry: Entry = {
+      id, start, self.store.len(), start + keyStart, key.len, start + valueStart, value.len, live
+    };
+    try self.entries.push(entry);
+    for (i: u64 = 0; i < count; i++) {
+      parent := match seen.id() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+      rec: Retired = { parent, index };
+      try self.retired.push(rec);
+      for (j: usize = 0; j < index; j++) {
+        e := self.entries.asSlice()[j];
+        if (e.id.same(parent) && text.eq(self.key(e), key)) self.entries.asMutSlice()[j].live = false;
+      }
+    }
+    return .Ok(.Added);
+  }
+
+  fn change(self: &mut Self, id: DeltaId, key: str, value: str, remove: bool) -> Result<Option<ByteBuf>, AllocError> {
+    out := ByteBuf.new(self.alloc);
+    try out.push(TAG_SET);
+    try number(&mut out, self.object);
+    try writeId(&mut out, id);
+    try data(&mut out, key);
+    try data(&mut out, value);
+    try out.push(remove ? 1 : 0);
+    n: u64 = 0;
+    entries := self.entries.asSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].live && text.eq(self.key(entries[i]), key)) n++;
+    }
+    try number(&mut out, n);
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].live && text.eq(self.key(entries[i]), key)) try writeId(&mut out, entries[i].id);
+    }
+    status := try self.apply(out.asStr());
+    if (status != Apply.Added) return .Ok(.None);
+    return .Ok(.Some(out));
+  }
+  pub fn set(self: &mut Self, id: DeltaId, key: str, value: str) -> Result<Option<ByteBuf>, AllocError> {
+    return self.change(id, key, value, false);
+  }
+  pub fn remove(self: &mut Self, id: DeltaId, key: str) -> Result<Option<ByteBuf>, AllocError> {
+    return self.change(id, key, "", true);
+  }
+}
