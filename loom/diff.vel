@@ -1,0 +1,192 @@
+// One sibling list of loom/src/ui.silk (matchOld, findOld) and
+// loom/src/diff.silk (reconcile, stableRun). Values in a plan are indices,
+// so each backend can use its own node handles.
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const NONE: usize = ~(usize)0;
+
+pub struct Child {
+  pub key: u64,
+  pub kind: u32,
+  pub keyed: bool,
+};
+
+pub fn keyed(key: u64, kind: u32) -> Child {
+  c: Child = { .key = key, .kind = kind, .keyed = true };
+  return c;
+}
+
+pub fn plain(kind: u32) -> Child {
+  c: Child = { .key = 0, .kind = kind, .keyed = false };
+  return c;
+}
+
+// Loom's FNV-1a key over UTF-8 bytes.
+pub fn textKey(value: str) -> u64 {
+  hash: u64 = 0xcbf29ce484222325ULL;
+  for (i: usize = 0; i < value.len; i++) {
+    hash = (hash ^ (u64)value[i]) * (u64)0x100000001b3ULL;
+  }
+  return hash;
+}
+
+pub enum Kind : u8 { Destroy, Create, InsertBefore };
+
+pub struct Mutation {
+  pub kind: Kind,
+  pub old: usize,
+  pub index: usize,
+  pub before: usize,
+};
+
+struct Match {
+  old: usize,
+  previous: usize,
+  stable: bool,
+};
+
+pub owned struct DiffState {
+  lookup: HashMap<u64, usize>,
+  used: Vec<u8>,
+  matches: Vec<Match>,
+  tails: Vec<usize>,
+  ops: Vec<Mutation>,
+};
+
+// Patience sorting over old positions. tails[k] names the child ending the
+// increasing subsequence of length k+1 with the smallest possible last value.
+fn stableRun(items: &mut [Match], tails: &mut Vec<usize>) -> Result<bool, AllocError> {
+  tails.clear();
+  for (i: usize = 0; i < items.len; i++) {
+    position := items[i].old;
+    if (position == NONE) continue;
+    items[i].stable = false;
+    low: usize = 0;
+    high := tails.len();
+    while (low < high) {
+      mid := low + (high - low) / 2;
+      if (items[tails.asSlice()[mid]].old < position) low = mid + 1;
+      else high = mid;
+    }
+    if (low > 0) items[i].previous = tails.asSlice()[low - 1];
+    if (low == tails.len()) {
+      try tails.push(i);
+    } else {
+      tails.asMutSlice()[low] = i;
+    }
+  }
+  if (!tails.isEmpty()) {
+    at := tails.asSlice()[tails.len() - 1];
+    while (at != NONE) {
+      items[at].stable = true;
+      at = items[at].previous;
+    }
+  }
+  return .Ok(true);
+}
+
+impl DiffState {
+  pub fn make(a: AllocRef) -> Self {
+    state: DiffState = {
+      .lookup = HashMap<u64, usize>.new(a),
+      .used = Vec<u8>.new(a),
+      .matches = Vec<Match>.new(a),
+      .tails = Vec<usize>.new(a),
+      .ops = Vec<Mutation>.new(a),
+    };
+    return state;
+  }
+
+  pub fn operations(self: &Self) -> &[Mutation] {
+    return self.ops.asSlice();
+  }
+
+  // Resolve the handle of a retained child, including the children for
+  // which no mutations were needed. NONE means a newly created child.
+  pub fn oldIndex(self: &Self, index: usize) -> usize {
+    if (index >= self.matches.len()) return NONE;
+    return self.matches.asSlice()[index].old;
+  }
+
+  fn indexChildren(self: &mut Self, old: &[Child]) -> Result<bool, AllocError> {
+    self.lookup.clear();
+    for (i: usize = 0; i < old.len; i++) {
+      if (old[i].keyed) try self.lookup.insert(old[i].key, i);
+    }
+    return .Ok(true);
+  }
+
+  fn matchChildren(self: &mut Self, old: &[Child], next: &[Child]) -> Result<bool, AllocError> {
+    self.matches.clear();
+    self.used.clear();
+    try self.used.reserve(old.len);
+    try self.matches.reserve(next.len);
+    for (i: usize = 0; i < old.len; i++) { try self.used.push(0); }
+    indexed := false;
+    ordered := true;
+    ordinal: usize = 0;
+    guess: usize = 0;
+    last: usize = 0;
+    for (i: usize = 0; i < next.len; i++) {
+      child := next[i];
+      found := NONE;
+      if (!child.keyed) {
+        // Unkeyed ordinals ignore all keyed siblings.
+        while (ordinal < old.len && old[ordinal].keyed) ordinal++;
+        if (ordinal < old.len) {
+          found = ordinal;
+          ordinal++;
+        }
+      } else if (guess < old.len && old[guess].keyed && old[guess].key == child.key) {
+        found = guess;
+      } else if (old.len > 0) {
+        if (!indexed) {
+          try self.indexChildren(old);
+          indexed = true;
+        }
+        found = match self.lookup.get(&child.key) { .Some(slot) => *slot, .None => NONE };
+      }
+      if (found != NONE && (self.used.asSlice()[found] != 0 || old[found].kind != child.kind)) found = NONE;
+      guess = NONE;
+      if (found != NONE) {
+        self.used.asMutSlice()[found] = 1;
+        if (found < last) ordered = false;
+        last = found;
+        guess = found + 1;
+      }
+      item: Match = { .old = found, .previous = NONE, .stable = found != NONE };
+      try self.matches.push(item);
+    }
+    if (!ordered) try stableRun(self.matches.asMutSlice(), &mut self.tails);
+    return .Ok(true);
+  }
+
+  fn emit(self: &mut Self, kind: Kind, old: usize, index: usize, before: usize) -> Result<bool, AllocError> {
+    op: Mutation = { .kind = kind, .old = old, .index = index, .before = before };
+    return self.ops.push(op);
+  }
+
+  // Unique keys within each sibling list are a caller invariant. Output is
+  // valid until the next call. Destroy in old order, place right-to-left so
+  // each InsertBefore target is already attached when the operation runs.
+  pub fn reconcile(self: &mut Self, old: &[Child], next: &[Child]) -> Result<usize, AllocError> {
+    self.ops.clear();
+    try self.matchChildren(old, next);
+    for (i: usize = 0; i < old.len; i++) {
+      if (self.used.asSlice()[i] == 0) try self.emit(Kind.Destroy, i, NONE, NONE);
+    }
+    before := NONE;
+    i := next.len;
+    while (i > 0) {
+      i--;
+      item := self.matches.asSlice()[i];
+      if (item.old == NONE) try self.emit(Kind.Create, NONE, i, NONE);
+      if (!item.stable) try self.emit(Kind.InsertBefore, item.old, i, before);
+      before = i;
+    }
+    return .Ok(self.ops.len());
+  }
+}
