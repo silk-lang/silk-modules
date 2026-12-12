@@ -5,7 +5,13 @@ import fonts.rules as rules
 import fonts.maps as maps
 import fonts.buffer { Glyph }
 import fonts.lookup { Lookup, ignored }
-import fonts.view { word, wide, subWide, tail, coverage, glyphClass, fits }
+import fonts.view { wide, subWide, tail, coverage, glyphClass, fits }
+
+// Keep the checked 16-bit read next to the hot contextual loops.
+fn word(t: str, pos: usize) -> usize {
+  if (pos >= t.len || t.len - pos < 2) return 0;
+  return ((usize)t[pos] << 8) | (usize)t[pos + 1];
+}
 
 pub struct Match {
   pub count: usize,
@@ -249,6 +255,95 @@ fn classValue(t: str, enc: &Encoding, cache: &maps.Index, p: &Probe, table: usiz
   return p.id;
 }
 
+// Matching a large set often tests the same few classes hundreds of
+// times. A probe belongs to one relative position and one ClassDef. Its
+// identity is stable until the first match, when the caller edits the run.
+struct Sequence {
+  input: [3]Probe,
+  back: [4]Probe,
+  ahead: [4]Probe,
+}
+
+fn probeClass(p: &mut Probe, t: str, table: usize, enc: &Encoding, cache: &maps.Index,
+              l: &Lookup, buf: &[Glyph], from: usize, back: bool, perSyllable: bool) {
+  *p = neighbor(l, buf, from, back, perSyllable);
+  p.id = classValue(t, enc, cache, p, table);
+}
+
+// Only commit the charge when rejection is certain. All speculative
+// paths take at most eight probes of eight steps, and the original
+// matcher handles smaller budgets, ambiguous skips and ligatures.
+fn sequenceMiss(t: str, offset: usize, enc: &Encoding, l: &Lookup, buf: &[Glyph],
+  at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index, seq: &mut Sequence) -> bool {
+  if (*budget < 64) return false;
+  pos := offset;
+  backCount: usize = 0;
+  if (enc.chain) {
+    backCount = word(t, pos);
+    pos += 2 + 2 * backCount;
+  }
+  n := word(t, pos);
+  if (n == 0 || n > 4) return false;
+  pos += enc.chain ? 2 : 4;
+  if (!fits(t, pos, 2 * (n - 1))) return false;
+  if (m.examined <= at) m.examined = at + 1;
+  cursor := at;
+  spent: usize = 0;
+  for (i: usize = 1; i < n; i++) {
+    p := &mut seq.input[i - 1];
+    if (p.cost == 0) probeClass(p, t, enc.input, enc, cache, l, buf, cursor, false, m.perSyllable);
+    if (!p.known) return false;
+    spent += p.cost;
+    if (p.found && m.examined <= p.at) m.examined = p.at + 1;
+    if (!p.found || p.id != word(t, pos)) {
+      *budget = *budget - spent;
+      return true;
+    }
+    cursor = p.at;
+    if (buf[at].ligatureId != 0 || buf[cursor].ligatureId != 0) return false;
+    pos += 2;
+  }
+  if (!enc.chain || backCount > 4) return false;
+  aheadCount := word(t, pos);
+  if (aheadCount > buf.len - cursor - 1) {
+    *budget = *budget - spent;
+    return true;
+  }
+  from := at;
+  for (i: usize = 0; i < backCount; i++) {
+    p := &mut seq.back[i];
+    if (p.cost == 0) probeClass(p, t, enc.back, enc, cache, l, buf, from, true, m.perSyllable);
+    if (!p.known) return false;
+    spent += p.cost;
+    if (!p.found || p.id != word(t, offset + 2 + 2 * i)) {
+      *budget = *budget - spent;
+      return true;
+    }
+    from = p.at;
+  }
+  if (aheadCount > 0 && fits(t, pos + 2, 2 * aheadCount)) {
+    p := &mut seq.ahead[n - 1];
+    if (p.cost == 0) probeClass(p, t, enc.ahead, enc, cache, l, buf, cursor, false, m.perSyllable);
+    if (p.known && (!p.found || p.id != word(t, pos + 2))) {
+      *budget = *budget - spent - p.cost;
+      return true;
+    }
+  }
+  return false;
+}
+
+fn sequenceSet(t: str, set: usize, count: usize, enc: &Encoding, l: &Lookup,
+  buf: &[Glyph], at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index) -> bool {
+  seq: Sequence = {};
+  for (i: usize = 0; i < count && *budget > 0; i++) {
+    *budget = *budget - 1;
+    off := word(t, set + 2 + i * 2);
+    if (off == 0 || sequenceMiss(t, set + off, enc, l, buf, at, m, budget, cache, &mut seq)) continue;
+    if (rule(t, set + off, enc, l, buf, at, m, budget)) return true;
+  }
+  return false;
+}
+
 // Only use a backtrack shortcut when the input was guaranteed to pass.
 // Otherwise the ordinary matcher may stop earlier (e.g. on incompatible
 // ligature components), which would change the amount of work charged.
@@ -263,6 +358,9 @@ fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.En
     return false;
   }
   if (entry.start >= rules.MAX_RULES) {
+    seq: Sequence = {};
+    seq.input[0] = second;
+    seq.input[0].id = value;
     i: usize = 0;
     group := (usize)entry.start - rules.MAX_RULES;
     while (i < count && *budget > 0) {
@@ -278,12 +376,17 @@ fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.En
       while (i < stop && *budget > 0) {
         *budget = *budget - 1;
         off := word(t, set + 2 + i * 2);
+        if (count >= 8 && sequenceMiss(t, set + off, enc, l, buf, at, m, budget, cache, &mut seq)) {
+          i++;
+          continue;
+        }
         if (rule(t, set + off, enc, l, buf, at, m, budget)) return true;
         i++;
       }
     }
     return false;
   }
+  if (count >= 8) return sequenceSet(t, set, count, enc, l, buf, at, m, budget, cache);
   back: Probe = {};
   backValue: usize = 0;
   aheadValue: usize = 0;
@@ -415,6 +518,12 @@ fn matchRules(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
           };
         }
       },
+      .None => {},
+    };
+  }
+  if (!extended && count >= 8) {
+    match cache {
+      .Some(c) => { return sequenceSet(t, set, count, &enc, l, buf, at, matched, budget, c); },
       .None => {},
     };
   }
