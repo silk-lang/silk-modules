@@ -8,4 +8,4 @@ Adapted from [Silk CRDT core](https://github.com/silk-lang/modules/tree/f87d6157
 - Concurrent writes survive a removal that did not observe them. The largest live ID wins a read. The map retains retirements for late packets and rejects truncated input, ID collisions, wrong object IDs and trailing bytes. It retains history in memory, with linear key lookups.
 - The packet is a single Silk `Op.Set` body including tag 4 and object ID. A whole document, network protocol or versioned snapshot needs additional framing. The [SQLite store](../sqlite_store) can persist opaque bytes.
 
-See [tests.vel](tests.vel) for two concurrent writers, out-of-order delivery, duplicate handling, malformed packets and a graph with a fork and merge. The text editor, rich text, B+ tree, document service and network replication are outside this subset.
+See [tests.vel](tests.vel) for two concurrent writers, out-of-order delivery, duplicate handling, malformed packets and a graph with a fork and merge. [Collaborative text](../crdt_text) builds on these IDs and codecs. Rich text, the B+ tree, document service and network replication are outside this subset.
