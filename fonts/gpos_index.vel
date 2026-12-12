@@ -1,7 +1,10 @@
 // Shared GPOS storage. PairPos set filters and class matrices get first
 // use, followed by coverage bitsets for short chained rules. Unindexed
 // tables always retain the checked OpenType reader path.
-import fonts.lookup { lookup, readSubtable }
+import fonts.accel
+import std.num { popcount64 }
+import fonts.lookup { Lookup, lookup, readSubtable, ignored }
+import fonts.buffer { Glyph }
 import fonts.view { word, sub, fits, coverage, glyphClass }
 
 pub struct Range {
@@ -19,7 +22,21 @@ struct Membership {
   start: u16,
 }
 
+// A large chaining lookup may test dozens of format 3 subtables per
+// glyph. Transpose the subtable digests for work accounting, and index
+// exact first-input coverage for dispatch. Both masks are in font order.
+struct Dispatch {
+  step: usize,
+  count: usize,
+  ids: [512]u16,
+  masks: [512]u64,
+  costs: [192]u64,
+  second: [256]u64,
+  multi: u64,
+}
+
 pub struct Pairs {
+  dispatch: Dispatch,
   keys: [32]usize,
   rows: [32]Range,
   count: usize,
@@ -121,9 +138,17 @@ fn save(p: &mut Pairs, t: str, used: &mut usize, budget: &mut usize) {
   *used = *used + words;
 }
 
-pub fn aheadRule(t: str) -> bool {
-  return word(t, 0) == 3 && word(t, 2) == 0 && word(t, 4) == 1 && word(t, 8) == 1
-      && fits(t, 14, word(t, 12) * 4);
+// A format-3 rule with up to four inputs, three backtrack and three
+// lookahead positions. Return its action count offset, zero on failure.
+pub fn shortRule(t: str) -> usize {
+  if (word(t, 0) != 3) return 0;
+  back := word(t, 2);
+  inputs := word(t, 4 + 2*back);
+  if (back > 3 || inputs == 0 || inputs > 4) return 0;
+  ahead := word(t, 6 + 2*(back+inputs));
+  if (ahead > 3) return 0;
+  pos := 8 + 2*(back+inputs+ahead);
+  return fits(t, pos+2, word(t, pos)*4) ? pos : 0;
 }
 
 fn chains(p: &mut Pairs, layout: str, ids: &[u16], start: usize) {
@@ -131,14 +156,19 @@ fn chains(p: &mut Pairs, layout: str, ids: &[u16], start: usize) {
   budget: usize = 65536;
   for (i: usize = 0; i < ids.len && used < 896 && budget > 0; i++) {
     l := lookup(layout, "", (usize)ids[i]);
-    if (l.count > 16 || (l.kind != 8 && l.kind != 9)) continue;
+    if (l.count > 64 || (l.kind != 8 && l.kind != 9)) continue;
     for (j: usize = 0; j < l.count && used < 896 && budget > 0; j++) {
       budget--;
       st := readSubtable(&l, j, 9);
       t := st.data;
-      if (st.kind != 8 || !aheadRule(t)) break;
-      save(p, sub(t, 6), &mut used, &mut budget);
-      save(p, sub(t, 10), &mut used, &mut budget);
+      if (st.kind != 8) break;
+      end := shortRule(t);
+      if (end == 0) break;
+      first := 6 + 2*word(t, 2);
+      limit := first + 2*word(t, first-2);
+      for (pos := first; pos < limit; pos += 2) save(p, sub(t, pos), &mut used, &mut budget);
+      for (pos: usize = 4; pos < first-2; pos += 2) save(p, sub(t, pos), &mut used, &mut budget);
+      for (pos := limit+2; pos < end; pos += 2) save(p, sub(t, pos), &mut used, &mut budget);
     }
   }
 }
@@ -192,4 +222,126 @@ pub fn build(p: &mut Pairs, layout: str, ids: &[u16]) {
     }
   }
   chains(p, layout, ids, used);
+}
+
+fn bucket(d: &Dispatch, id: usize) -> usize {
+  hash := ((id * 40503) >> 7) & 511;
+  for (i: usize = 0; i < 16; i++) {
+    index := (hash+i) & 511;
+    if (d.masks[index] == 0 || d.ids[index] == id) return index;
+  }
+  return 512;
+}
+
+fn include(d: &mut Dispatch, table: str, bitMask: u64, second: bool, budget: &mut usize) -> bool {
+  format := word(table, 0);
+  if (format != 1 && format != 2) return false;
+  n := word(table, 2);
+  width: usize = format == 1 ? 2 : 6;
+  if (!fits(table, 4, n*width) || n > *budget) return false;
+  next: usize = 0;
+  for (i: usize = 0; i < n; i++) {
+    at := 4 + i*width;
+    first := word(table, at);
+    last := format == 1 ? first : word(table, at+2);
+    if (first < next || last < first || last - first >= *budget) return false;
+    next = last + 1;
+    *budget = *budget - (last - first + 1);
+    for (id := first; id <= last; id++) {
+      if (second) { d.second[id & 255] = d.second[id & 255] | bitMask; continue; }
+      k := bucket(d, id);
+      if (k == 512) return false;
+      d.ids[k] = (u16)id;
+      d.masks[k] = d.masks[k] | bitMask;
+    }
+  }
+  return true;
+}
+
+pub struct Candidates {
+  pub hits: u64,
+  extra: u64,
+  secondMiss: u64,
+  distance: usize,
+}
+
+pub fn dispatch(p: &Pairs, step: usize, count: usize, id: usize) -> Candidates {
+  d := &p.dispatch;
+  c: Candidates = { ~(u64)0, 0, 0, 0 };
+  if (step != d.step || count != d.count || id > 65535) return c;
+  k := bucket(d, id);
+  c.hits = k == 512 ? 0 : d.masks[k];
+  c.extra = d.costs[(id >> 4) & 63] & d.costs[64 + (id & 63)] & d.costs[128 + ((id >> 6) & 63)];
+  c.hits = c.hits & c.extra;
+  return c;
+}
+
+// Look through a short span of ignored marks once for all the rules.
+// Explicitly covered default ignorables require the full matcher.
+pub fn refine(c: &mut Candidates, p: &Pairs, l: &Lookup, buf: &[Glyph], at: usize) {
+  d := &p.dispatch;
+  if (d.multi == 0) return;
+  for (n: usize = 1; n <= 8; n++) {
+    mask := d.multi;
+    if (at+n < buf.len) {
+      g := &buf[at+n];
+      if (ignored(l, g)) continue;
+      if (g.ignorable && !g.substituted) return;
+      mask = mask & ~d.second[g.id & 255];
+    }
+    c.secondMiss = c.hits & mask;
+    c.distance = n;
+    c.hits = c.hits & ~mask;
+    return;
+  }
+}
+
+// A skipped subtable costs one operation, plus one if the digest
+// admitted the glyph and the full coverage test would have failed.
+pub fn skip(c: &Candidates, start: usize, end: usize) -> usize {
+  endBits := end == 64 ? ~(u64)0 : ((u64)1 << end) - 1;
+  span := endBits & (~(u64)0 << start);
+  return end - start + (usize)popcount64(c.extra & span) + (usize)popcount64(c.secondMiss & span) * c.distance;
+}
+
+pub fn substitutions(p: &mut Pairs, layout: str, ids: &[u16], index: &accel.Index) {
+  d := &mut p.dispatch;
+  d.count = 0;
+  d.multi = 0;
+  count: usize = 0;
+  for (i: usize = 0; i < ids.len; i++) {
+    digests := accel.subtables(index, i);
+    if (digests.len < 12 || digests.len > 64 || digests.len <= count) continue;
+    l := lookup(layout, "", (usize)ids[i]);
+    if (l.kind != 6 || l.count != digests.len) continue;
+    d.step = i;
+    count = l.count;
+  }
+  if (count == 0) return;
+  for (i: usize = 0; i < 512; i++) d.masks[i] = 0;
+  for (i: usize = 0; i < 192; i++) d.costs[i] = 0;
+  for (i: usize = 0; i < 256; i++) d.second[i] = 0;
+  l := lookup(layout, "", (usize)ids[d.step]);
+  filters := accel.subtables(index, d.step);
+  budget: usize = 16384;
+  for (j: usize = 0; j < count; j++) {
+    st := readSubtable(&l, j, 7);
+    t := st.data;
+    if (word(t, 0) != 3) return;
+    back := word(t, 2);
+    mask := (u64)1 << j;
+    inputs := word(t, 4+back*2);
+    if (inputs == 0 || inputs > 64 || !include(d, sub(t, 6+back*2), mask, false, &mut budget)) return;
+    if (inputs > 1) {
+      if (!include(d, sub(t, 8+back*2), mask, true, &mut budget)) return;
+      d.multi = d.multi | mask;
+    }
+    filter := &filters[j];
+    for (k: usize = 0; k < 64; k++) {
+      if (((filter.a >> k) & 1) != 0) d.costs[k] = d.costs[k] | mask;
+      if (((filter.b >> k) & 1) != 0) d.costs[64+k] = d.costs[64+k] | mask;
+      if (((filter.c >> k) & 1) != 0) d.costs[128+k] = d.costs[128+k] | mask;
+    }
+  }
+  d.count = count;
 }
