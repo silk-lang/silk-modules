@@ -1,19 +1,63 @@
 # Vel modules
 
-Ports of [Silk modules](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Each directory is a library with a public `mod.vel` and a standalone `tests.vel`. The ports cover selected parts of the upstream libraries.
+Selected ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Start with [Loom](loom/) for static HTML or [layout](layout/) for measured UI geometry. Each library links to runnable examples or tests and describes the limits of its port.
 
-## Run
+## Quick start
 
-Tested with the pinned compiler on Linux x86-64.
+The compiler and its bundled standard library are enough for the web and rendering examples. These commands were tested on Linux x86-64. Run from this checkout.
 
 ```sh
 curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 72-275ca8f85268
 export PATH="$HOME/.vel/bin:$PATH"
-vel task --list
-vel task check
-vel task check layout both
-vel task bench all both
-vel task example > example.html
+vel task example > build-example.html
+vel task render fonts
+vel task render svg
 ```
 
-Run from this directory. The optional selector is a module name or `all`. Choose `direct` (default), `llvm` or `both` as the second argument. Test executables use `-O0`. Benchmarks use `-O3` and run the same workload with each backend. The task prints elapsed build time to stderr with compiler caching enabled. A repeat may be a cache hit.
+[The Loom example](loom/example.vel) produces a self-contained HTML page with navigation, native disclosure controls, SVG, a code block and a light/dark theme. It works as a local file. The two render commands write `build/type.png` and `build/illustration.png` respectively.
+
+## Libraries
+
+| Import | Coverage |
+|---|---|
+| [layout](layout/) | Block, flexbox, grid, positioning, intrinsic measurements, line breaking and cached reflow |
+| [fonts](fonts/) | SFNT and TTC parsing, OpenType shaping, face selection, fallback and TrueType outlines |
+| [svg](svg/) | Static SVG, transforms, curves, fills, strokes, gradients, CSS and CPU rasterization |
+| [loom](loom/) | Static HTML, components, navigation, controls, theme and keyed child reconciliation |
+| [css](css/) | Selectors, cascade, media queries, colors, lengths, calc and layout style conversion |
+| [graphics](graphics/) | Geometry, compositing, filters, PNG encoding and texture atlas management |
+| [gfx](gfx/) | Vectors, quaternions, matrices, transforms, projections, bounds and picking |
+| [motion](motion/) | Keyframe tracks, easing, analytic springs and FLIP layout transitions |
+| [markdown](markdown/) | Borrowed block iterator and Markdown fragment rendering through Loom |
+| [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
+| [sqlite](sqlite/) | SQLite bindings, prepared statements and transactions |
+| [sqlite_store](sqlite_store/) | Delta log and snapshots using the same schema as the Silk CRDT store |
+
+The [integration test](integration/tests.vel) connects CSS, font shaping and flex layout. A viewport change wraps the same shaped run without reshaping.
+
+## Using the modules from another project
+
+Vel supports imports under one root. Until workspace dependencies are available, link only the library directories you need into your own import root. Keep the imports in your code unchanged when replacing these links with workspace dependencies later. For example, from a clean application directory next to a `vel-modules` checkout, run the following.
+
+```sh
+ln -s ../vel-modules/loom loom
+cp ../vel-modules/loom/example.vel main.vel
+vel --root "$PWD" -o site main.vel
+./site > index.html
+```
+
+Use an absolute root with the pinned compiler. For Markdown, link both `markdown` and `loom`. For SVG, link `svg`, `graphics` and `css`. Some bridges have extra imports, such as `layout.shaping` using `fonts`. Vel follows reachable imports, so you can also keep the libraries together and build from this checkout with `vel --root "$PWD" -o app path/to/main.vel`.
+
+## Tests and performance
+
+```sh
+vel task --list
+vel task check all both
+vel task optimized layout both
+vel task bench fonts both
+vel task timings svg both > timings.csv
+```
+
+`check` runs tests at `-O0` and `optimized` at `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. The full suite needs a system SQLite 3.37+ library. Individual non-SQLite tests work without it. See [SQLite linking](sqlite/) for consumer flags.
+
+`bench` runs the optimized benchmarks. `timings` measures fresh and unchanged builds of the benchmark programs. See the [results and methodology](benchmarks/) for both backends.
