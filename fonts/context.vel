@@ -5,7 +5,13 @@ import fonts.rules as rules
 import fonts.maps as maps
 import fonts.buffer { Glyph }
 import fonts.lookup { Lookup, ignored }
-import fonts.view { word, wide, subWide, tail, coverage, glyphClass, fits }
+import fonts.view { wide, subWide, tail, coverage, glyphClass, fits }
+
+// Keep the checked 16-bit read next to the hot contextual loops.
+fn word(t: str, pos: usize) -> usize {
+  if (pos >= t.len || t.len - pos < 2) return 0;
+  return ((usize)t[pos] << 8) | (usize)t[pos + 1];
+}
 
 pub struct Match {
   pub count: usize,
@@ -52,6 +58,15 @@ pub fn compatible(l: &Lookup, buf: &[Glyph], at: usize, other: usize, budget: &m
   return false;
 }
 
+// Mark attachment filters only apply to marks. Base glyphs and ligatures
+// need a single flag test, even when the lookup specifies a mark set.
+fn skip(l: &Lookup, g: &Glyph) -> bool {
+  if (l.flags == 0) return false;
+  kind := g.glyphClass;
+  if (kind == 3 && (l.flags & 0xfff0) != 0) return ignored(l, g);
+  return kind >= 1 && kind <= 3 && (l.flags & (1 << kind)) != 0;
+}
+
 // Rules are encoded as literal glyphs (1), classes (2), or coverage
 // offsets from the subtable (3). An explicit match for a joiner wins
 // before it can be skipped. Returning buf.len denotes a mismatch.
@@ -72,7 +87,7 @@ pub fn expected(t: str, pos: usize, mode: usize, width: usize, classes: usize,
     }
     g := &buf[cursor];
     if (perSyllable && g.syllable != buf[from].syllable) return buf.len;
-    if (ignored(l, g)) continue;
+    if (skip(l, g)) continue;
     if (cursor >= *examined) *examined = cursor + 1;
     if (mode == 3) {
       if (coverage(tail(t, expectedId), g.id) >= 0) return cursor;
@@ -191,7 +206,7 @@ fn neighbor(l: &Lookup, buf: &[Glyph], at: usize, backwards: bool, perSyllable: 
     }
     g := &buf[p.at];
     if (perSyllable && g.syllable != buf[at].syllable) { p.known = true; break; }
-    if (ignored(l, g)) continue;
+    if (skip(l, g)) continue;
     if (g.ignorable && !g.substituted) break;
     p.id = g.id;
     p.known = true;
@@ -245,16 +260,127 @@ fn coverageMiss(t: str, entry: &rules.Entry, guard: &rules.Guard, cache: &maps.I
 }
 
 fn classValue(t: str, enc: &Encoding, cache: &maps.Index, p: &Probe, table: usize) -> usize {
-  if (enc.mode == 2 && p.found) return maps.glyphClass(cache, tail(t, table), p.id);
+  if (enc.mode == 2 && p.found) {
+    if (table == 0 || table >= t.len) return 0;
+    return maps.glyphClass(cache, t[table..], p.id);
+  }
   return p.id;
 }
 
-// Only use a backtrack shortcut when the input was guaranteed to pass.
-// Otherwise the ordinary matcher may stop earlier (e.g. on incompatible
-// ligature components), which would change the amount of work charged.
+// Matching a large set often tests the same few classes hundreds of
+// times. A probe belongs to one relative position and one ClassDef. Its
+// identity is stable until the first match, when the caller edits the run.
+struct Sequence {
+  input: [3]Probe,
+  back: [4]Probe,
+  ahead: [4]Probe,
+}
+
+fn probeClass(p: &mut Probe, t: str, table: usize, enc: &Encoding, cache: &maps.Index,
+              l: &Lookup, buf: &[Glyph], from: usize, back: bool, perSyllable: bool) {
+  *p = neighbor(l, buf, from, back, perSyllable);
+  p.id = classValue(t, enc, cache, p, table);
+}
+
+// An unambiguous prefix of at most three inputs, four backtrack
+// positions and one lookahead costs at most 64 candidate visits.
+// Fall back intact on a short budget, an ambiguous skip or ligatures.
+fn sequenceRule(t: str, offset: usize, enc: &Encoding, l: &Lookup, buf: &[Glyph],
+  at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index, seq: &mut Sequence) -> bool {
+  if (*budget < 64) return rule(t, offset, enc, l, buf, at, m, budget);
+  pos := offset;
+  backCount: usize = 0;
+  if (enc.chain) {
+    backCount = word(t, pos);
+    pos += 2 + 2 * backCount;
+  }
+  n := word(t, pos);
+  if (n == 0 || n > 4) return rule(t, offset, enc, l, buf, at, m, budget);
+  actions := enc.chain ? 0 : word(t, pos + 2);
+  pos += enc.chain ? 2 : 4;
+  if (!fits(t, pos, 2 * (n - 1))) return rule(t, offset, enc, l, buf, at, m, budget);
+  if (m.examined <= at) m.examined = at + 1;
+  cursor := at;
+  spent: usize = 0;
+  for (i: usize = 1; i < n; i++) {
+    p := &mut seq.input[i - 1];
+    if (p.cost == 0) probeClass(p, t, enc.input, enc, cache, l, buf, cursor, false, m.perSyllable);
+    if (!p.known) return rule(t, offset, enc, l, buf, at, m, budget);
+    spent += p.cost;
+    if (p.found && m.examined <= p.at) m.examined = p.at + 1;
+    if (!p.found || p.id != word(t, pos)) {
+      *budget = *budget - spent;
+      return false;
+    }
+    cursor = p.at;
+    if (buf[at].ligatureId != 0 || buf[cursor].ligatureId != 0) return rule(t, offset, enc, l, buf, at, m, budget);
+    m.slots[i] = cursor;
+    pos += 2;
+  }
+  from := at;
+  end := cursor + 1;
+  if (enc.chain) {
+    if (backCount > 4) return rule(t, offset, enc, l, buf, at, m, budget);
+    aheadCount := word(t, pos);
+    if (aheadCount > buf.len - cursor - 1) {
+      *budget = *budget - spent;
+      return false;
+    }
+    for (i: usize = 0; i < backCount; i++) {
+      p := &mut seq.back[i];
+      if (p.cost == 0) probeClass(p, t, enc.back, enc, cache, l, buf, from, true, m.perSyllable);
+      if (!p.known) return rule(t, offset, enc, l, buf, at, m, budget);
+      spent += p.cost;
+      if (!p.found || p.id != word(t, offset + 2 + 2 * i)) {
+        *budget = *budget - spent;
+        return false;
+      }
+      from = p.at;
+    }
+    if (aheadCount > 0) {
+      if (!fits(t, pos + 2, 2 * aheadCount)) return rule(t, offset, enc, l, buf, at, m, budget);
+      p := &mut seq.ahead[n - 1];
+      if (p.cost == 0) probeClass(p, t, enc.ahead, enc, cache, l, buf, cursor, false, m.perSyllable);
+      if (!p.known) return rule(t, offset, enc, l, buf, at, m, budget);
+      spent += p.cost;
+      if (!p.found || p.id != word(t, pos + 2)) {
+        *budget = *budget - spent;
+        return false;
+      }
+      if (aheadCount > 1) return rule(t, offset, enc, l, buf, at, m, budget);
+      end = p.at + 1;
+    }
+    pos += 2 + 2 * aheadCount;
+    actions = word(t, pos);
+    pos += 2;
+  }
+  *budget = *budget - spent;
+  if (!fits(t, pos, 4 * actions)) return false;
+  m.slots[0] = at;
+  m.start = from;
+  m.end = cursor + 1;
+  m.stop = end;
+  m.actions = actions;
+  m.count = n;
+  m.offset = pos;
+  return true;
+}
+
+fn sequenceSet(t: str, set: usize, count: usize, enc: &Encoding, l: &Lookup,
+  buf: &[Glyph], at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index) -> bool {
+  seq: Sequence = {};
+  for (i: usize = 0; i < count && *budget > 0; i++) {
+    *budget = *budget - 1;
+    off := word(t, set + 2 + i * 2);
+    if (off != 0 && sequenceRule(t, set + off, enc, l, buf, at, m, budget, cache, &mut seq)) return true;
+  }
+  return false;
+}
+
 fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.Entry,
   index: &rules.Index, cache: &maps.Index, l: &Lookup, buf: &[Glyph], at: usize,
   m: &mut Match, budget: &mut usize) -> bool {
+  if (entry.start == rules.MAX_GROUPS) return sequenceSet(t, set, count, enc, l, buf, at, m, budget, cache);
   second := neighbor(l, buf, at, false, m.perSyllable);
   value := classValue(t, enc, cache, &second, enc.input);
   if (entry.complete && second.known && (!second.found || (entry.seconds & rules.bit(value)) == 0)) {
@@ -262,85 +388,48 @@ fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.En
     rejectInput(m, budget, at, &second, count);
     return false;
   }
-  if (entry.start >= rules.MAX_RULES) {
-    i: usize = 0;
-    group := (usize)entry.start - rules.MAX_RULES;
-    while (i < count && *budget > 0) {
-      r := &index.groups[group];
-      group++;
-      if (r.count != 0 && second.known && (!second.found || (usize)r.second != value)) {
-        *budget = *budget - 1;
-        rejectInput(m, budget, at, &second, (usize)r.count);
+  seq: Sequence = {};
+  seq.input[0] = second;
+  seq.input[0].id = value;
+  i: usize = 0;
+  group := (usize)entry.start;
+  while (i < count && *budget > 0) {
+    r := &index.groups[group];
+    group++;
+    if (r.count != 0 && second.known && (!second.found || (usize)r.second != value)) {
+      *budget = *budget - 1;
+      rejectInput(m, budget, at, &second, (usize)r.count);
+      i += (usize)r.count;
+      continue;
+    }
+    // Seventeen units cover one rule and two probes of up to eight
+    // positions, so the first rejection sets the exact examined limit.
+    if (r.count >= 4 && second.found && *budget >= 17 &&
+        index.thirds[group - 1] != 255 && buf[at].ligatureId == 0 && buf[second.at].ligatureId == 0) {
+      p := &mut seq.input[1];
+      if (p.cost == 0) probeClass(p, t, enc.input, enc, cache, l, buf, second.at, false, m.perSyllable);
+      if (p.known && (!p.found || (index.thirds[group - 1] & rules.classBit(p.id)) == 0)) {
+        last := p.found ? p.at : second.at;
+        if (m.examined <= last) m.examined = last + 1;
+        cost(budget, (1 + second.cost + p.cost) * (usize)r.count);
         i += (usize)r.count;
         continue;
       }
-      stop := i + (usize)(r.count == 0 ? r.second : r.count);
-      while (i < stop && *budget > 0) {
-        *budget = *budget - 1;
-        off := word(t, set + 2 + i * 2);
-        if (rule(t, set + off, enc, l, buf, at, m, budget)) return true;
-        i++;
-      }
     }
-    return false;
-  }
-  back: Probe = {};
-  backValue: usize = 0;
-  aheadValue: usize = 0;
-  haveAhead := false;
-  start := (usize)entry.start;
-  for (i: usize = 0; i < count && *budget > 0; i++) {
-    *budget = *budget - 1;
-    r := &index.rules[start + i];
-    if (r.inputs > 1 && second.known && (!second.found || (usize)r.second != value)) {
-      rejectInput(m, budget, at, &second, 1);
-      continue;
+    stop := i + (usize)(r.count == 0 ? r.second : r.count);
+    while (i < stop && *budget > 0) {
+      *budget = *budget - 1;
+      off := word(t, set + 2 + i * 2);
+      if (sequenceRule(t, set + off, enc, l, buf, at, m, budget, cache, &mut seq)) return true;
+      i++;
     }
-    if (enc.chain) {
-      simple := r.inputs == 1;
-      pair := r.inputs == 2 && second.found && buf[at].ligatureId == 0 && buf[second.at].ligatureId == 0;
-      if (simple || pair) {
-        end := simple ? at : second.at;
-        if ((usize)r.aheadCount > buf.len - end - 1) {
-          if (simple) {
-            if (m.examined <= at) m.examined = at + 1;
-          } else rejectInput(m, budget, at, &second, 1);
-          continue;
-        }
-        if (r.hasBack) {
-          if (back.cost == 0) {
-            back = neighbor(l, buf, at, true, m.perSyllable);
-            backValue = classValue(t, enc, cache, &back, enc.back);
-          }
-          if (back.known && (!back.found || (usize)r.back != backValue)) {
-            if (simple) {
-              if (m.examined <= at) m.examined = at + 1;
-            } else rejectInput(m, budget, at, &second, 1);
-            cost(budget, back.cost);
-            continue;
-          }
-        } else if (simple && r.aheadCount > 0 && second.known) {
-          if (!haveAhead) {
-            aheadValue = classValue(t, enc, cache, &second, enc.ahead);
-            haveAhead = true;
-          }
-          if (!second.found || (usize)r.ahead != aheadValue) {
-            if (m.examined <= at) m.examined = at + 1;
-            cost(budget, second.cost);
-            continue;
-          }
-        }
-      }
-    }
-    off := word(t, set + 2 + i * 2);
-    if (off != 0 && rule(t, set + off, enc, l, buf, at, m, budget)) return true;
   }
   return false;
 }
 
 fn matchRules(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
   matched: &mut Match, budget: &mut usize, tables: Option<&rules.Index>, cache: Option<&maps.Index>) -> bool {
-  if (at >= buf.len || *budget == 0 || ignored(l, &buf[at])) return false;
+  if (at >= buf.len || *budget == 0 || skip(l, &buf[at])) return false;
   format := word(t, 0);
   if (format < 1 || format > 6 || (chained && format == 6)) return false;
   extended := format > 3;
@@ -418,6 +507,12 @@ fn matchRules(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
       .None => {},
     };
   }
+  if (!extended && count >= 8) {
+    match cache {
+      .Some(c) => { return sequenceSet(t, set, count, &enc, l, buf, at, matched, budget, c); },
+      .None => {},
+    };
+  }
   for (i: usize = 0; i < count && *budget != 0; i++) {
     *budget = *budget - 1;
     off := wide(t, set + 2 + i * stride, stride);
@@ -437,5 +532,25 @@ pub fn findIndexed(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
   matched: &mut Match, budget: &mut usize, index: &rules.Index, reportUnsafe: bool,
   cache: &maps.Index) -> bool {
   if (reportUnsafe) return find(t, chained, l, buf, at, matched, budget);
+  if (at >= buf.len || *budget == 0) return false;
+  // A prepared table maps the first glyph directly to an indexed set.
+  // Match the exact byte range and chaining mode before using the entry.
+  key := unsafe { (usize)t.ptr };
+  pos := rules.bucket(t.len);
+  for (i: usize = 0; i < 4; i++) {
+    d := &index.tables[pos];
+    if (d.span == 0) break;
+    if (d.address == key && d.length == t.len && d.chained == chained) {
+      id := buf[at].id;
+      if (id < d.first || id - d.first >= d.span) return false;
+      value := (usize)index.ids[(usize)d.start + id - d.first];
+      if (value == 0 || skip(l, &buf[at])) return false;
+      entry := &index.entries[value - 1];
+      set := t.len - entry.length;
+      enc: Encoding = {d.byClass ? 2 : 1, 2, chained, (usize)d.back, (usize)d.input, (usize)d.ahead, false};
+      return indexedSet(t, set, word(t, set), &enc, entry, index, cache, l, buf, at, matched, budget);
+    }
+    pos = (pos + 1) & 63;
+  }
   return matchRules(t, chained, l, buf, at, matched, budget, .Some(index), .Some(cache));
 }

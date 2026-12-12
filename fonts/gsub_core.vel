@@ -3,19 +3,21 @@
 // In particular, deletion can succeed and return zero.
 import fonts.parse { Font }
 import fonts.buffer { Glyph, ShapeError }
-import fonts.view { word, wide, subWide, fits, gdefList }
+import fonts.view { word, wide, fits, gdefList }
 import fonts.lookup { Lookup, cached, ignored, readSubtable }
 import fonts.context as context { Match, markUnsafe }
 import fonts.plan { Plan, stepValue, everywhere }
 import fonts.accel
+import fonts.gpos_index
 import fonts.maps
 import fonts.ligature_index
-import fonts.complex { perSyllable }
+import fonts.complex { perSyllable, featureBit }
 import fonts.joining_tags as joining
 import fonts.trace
 import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 import std.collections.vec { Vec }
+import std.num { ctz64 }
 
 const MISS: usize = ~(usize)0;
 
@@ -29,6 +31,8 @@ pub owned struct State {
   maxLength: usize,
   step: usize,
   constantValue: usize,
+  dynamicValue: usize,
+  featureBit: u8,
   tag: usize,
   ligatureId: usize,
   random: usize,
@@ -38,7 +42,9 @@ pub owned struct State {
   manualZwnj: bool,
   probe: bool,
   compact: bool,
+  stream: bool,
   tracing: bool,
+  classOffset: usize,
 }
 
 pub fn begin(n: usize, alloc: AllocRef) -> State {
@@ -54,6 +60,20 @@ pub fn begin(n: usize, alloc: AllocRef) -> State {
   return s;
 }
 
+// Keep checked 16-bit reads local on the common path. Extended tables
+// use the same matcher with wider offsets and glyph IDs.
+fn field(t: str, i: usize, width: usize) -> usize {
+  if (width != 2) return wide(t, i, width);
+  if (i >= t.len || t.len - i < 2) return 0;
+  return ((usize)t[i] << 8) | (usize)t[i + 1];
+}
+
+fn linked(t: str, i: usize, width: usize) -> str {
+  offset := field(t, i, width);
+  if (offset == 0 || offset > t.len) return "";
+  return t[offset..];
+}
+
 fn spend(s: &mut State, cost: usize) -> bool {
   if (cost >= s.budget) {
     s.budget = 0;
@@ -67,8 +87,15 @@ fn setGlyph(s: &mut State, font: &Font, plan: &Plan, g: &mut Glyph, id: usize) {
   if (g.id != id && !s.changed) accel.include(&mut s.live, &plan.indexes().substitutions, id);
   g.id = id;
   g.substituted = true;
-  classes := gdefList(font.gdef, 0);
-  if (classes.len != 0) g.glyphClass = maps.glyphClass(&plan.indexes().maps, classes, id);
+  // All actions in this state use the same face. Remember the GDEF
+  // class table offset, with the end of the data meaning absent.
+  if (s.classOffset == 0) {
+    classes := gdefList(font.gdef, 0);
+    s.classOffset = font.gdef.len - classes.len;
+  }
+  if (s.classOffset < font.gdef.len) {
+    g.glyphClass = maps.glyphClass(&plan.indexes().maps, font.gdef[s.classOffset..], id);
+  }
 }
 
 fn replace(s: &mut State, font: &Font, plan: &Plan, buf: &mut [Glyph], at: usize, id: usize, label: str) -> usize {
@@ -80,6 +107,11 @@ fn replace(s: &mut State, font: &Font, plan: &Plan, buf: &mut [Glyph], at: usize
 
 fn value(s: &State, plan: &Plan, g: &Glyph) -> usize {
   if (s.constantValue != 0) return s.constantValue;
+  if (s.dynamicValue != 0) {
+    if (s.featureBit != 0) return (g.featureMask & s.featureBit) != 0 ? s.dynamicValue : 0;
+    if (s.tag == 0x63616c74) return g.codepoint >= 0x1100 && joining.isJamo(g.codepoint) ? 0 : s.dynamicValue;
+    return s.tag == g.form ? s.dynamicValue : 0;
+  }
   return stepValue(plan, false, s.step, g);
 }
 
@@ -124,19 +156,26 @@ fn remove(plan: &Plan, buf: &mut [Glyph], at: usize) {
 
 fn multiple(s: &mut State, font: &Font, plan: &Plan, set: str, width: usize,
   buf: &mut [Glyph], at: usize) -> usize {
-  n := word(set, 0);
-  if (!fits(set, 2, n * width)) return MISS;
+  n := field(set, 0, 2);
+  if (2 + n * width > set.len) return MISS;
   if (n == 0) {
     cost := s.n - at;
     if (!spend(s, cost)) return MISS;
     if (s.tracing) { _ := trace.indexed(plan, buf[..s.n], "deleting glyph at ", at, " (multiple substitution)"); }
+    if (s.stream && s.saved.len() > 0) {
+      // Deletion can change adjacent clusters. Restore the unread tail
+      // before merging and finish this lookup in place.
+      delta := s.n - s.saved.len();
+      for (i := at + 1; i < s.n; i++) buf[i] = s.saved.asSlice()[i - delta];
+      s.stream = false;
+    }
     remove(plan, buf[..s.n], at);
     s.n--;
     if (s.tracing) { _ := trace.indexed(plan, buf[..s.n], "deleted glyph at ", at, " (multiple substitution)"); }
     return at;
   }
   if (n == 1) {
-    return replace(s, font, plan, buf, at, wide(set, 2, width), " (multiple substitution)");
+    return replace(s, font, plan, buf, at, field(set, 2, width), " (multiple substitution)");
   }
   if (s.n + n - 1 > s.maxLength) {
     s.budget = 0;
@@ -157,7 +196,9 @@ fn multiple(s: &mut State, font: &Font, plan: &Plan, set: str, width: usize,
   cost := n + s.n - at;
   if (!spend(s, cost)) return MISS;
   if (s.tracing) { _ := trace.indexed(plan, buf[..s.n], "multiplying glyph at ", at, ""); }
-  for (i := s.n; i > at + 1; i--) buf[i + n - 2] = buf[i - 1];
+  if (!s.stream) {
+    for (i := s.n; i > at + 1; i--) buf[i + n - 2] = buf[i - 1];
+  }
   s.n = s.n + n - 1;
   item := buf[at];
   if (item.glyphClass == 2) item.glyphClass = 1;
@@ -168,7 +209,7 @@ fn multiple(s: &mut State, font: &Font, plan: &Plan, set: str, width: usize,
       item.numComponents = 1;
     }
     if (s.tag == 0x73746368) item.stretch = 1 + (i & 1);
-    setGlyph(s, font, plan, &mut item, wide(set, 2 + i * width, width));
+    setGlyph(s, font, plan, &mut item, field(set, 2 + i * width, width));
     buf[at + i] = item;
   }
   if (s.tracing) { _ := trace.sequence(plan, buf[..s.n], "multiplied glyphs at ", at, n); }
@@ -291,11 +332,14 @@ fn secondComponent(s: &State, l: &Lookup, buf: &[Glyph], at: usize) -> usize {
 
 fn ligature(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, set: str, width: usize,
   buf: &mut [Glyph], at: usize) -> usize {
-  count := word(set, 0);
-  if (!fits(set, 2, count * width)) return MISS;
-  second := count > 1 ? secondComponent(s, l, buf[..s.n], at) : MISS;
+  count := field(set, 0, 2);
+  if (2 + count * width > set.len) return MISS;
+  second := MISS;
+  if (l.flags == 0 && at + 1 < s.n && !buf[at + 1].ignorable &&
+      (!s.syllableOnly || buf[at + 1].syllable == buf[at].syllable)) second = at + 1;
+  else if (count > 1) second = secondComponent(s, l, buf[..s.n], at);
   concat := (plan.bufferFlags & 64) != 0;
-  if (second < s.n && width == 2 && !s.probe && !ligature_index.maybe(&plan.indexes().ligatureSets, set, buf[second].id)) {
+  if (count > 1 && second < s.n && width == 2 && !s.probe && !ligature_index.maybe(&plan.indexes().ligatureSets, set, buf[second].id)) {
     // Each rejected candidate would have read exactly this many glyphs.
     cost := count * (1 + second - at);
     if (cost < s.budget) {
@@ -308,11 +352,11 @@ fn ligature(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, set: str, width
   slots[0] = at;
   marked := false;
   for (i: usize = 0; i < count && spend(s, 1); i++) {
-    lig := subWide(set, 2 + i * width, width);
-    n := word(lig, width);
-    if (n == 0 || n > 64 || !fits(lig, 2, n * width)) continue;
+    lig := linked(set, 2 + i * width, width);
+    n := field(lig, width, 2);
+    if (n == 0 || n > 64 || 2 + n * width > lig.len) continue;
     if (n > 1 && second != MISS && second - at < s.budget
-        && (second == s.n || wide(lig, 2 + width, width) != buf[second].id)) {
+        && (second == s.n || field(lig, 2 + width, width) != buf[second].id)) {
       s.budget = s.budget - (second - at);
       if (concat && !marked) {
         markUnsafe(buf, at, second == s.n ? at + 1 : second + 1, 2);
@@ -323,6 +367,21 @@ fn ligature(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, set: str, width
     cursor := at;
     matched: usize = 1;
     examined := at + 1;
+    if (n > 1 && second < s.n && second - at < s.budget) {
+      // The exact second component has already passed coverage, lookup
+      // flags and syllable checks. Preserve the skipped glyph work.
+      s.budget -= second - at;
+      examined = second + 1;
+      if (value(s, plan, &buf[second]) == 0 ||
+          ((buf[at].ligatureId != 0 || buf[second].ligatureId != 0) &&
+            !context.compatible(l, buf[..s.n], at, second, &mut s.budget))) {
+        if (concat) markUnsafe(buf, at, examined, 2);
+        continue;
+      }
+      slots[1] = second;
+      matched = 2;
+      cursor = second;
+    }
     while (matched < n) {
       next := context.expected(lig, 2 + matched * width, 1, width, 0, l, buf[..s.n],
                                cursor, false, s.syllableOnly, false, s.autoZwj, false, &mut examined, &mut s.budget);
@@ -333,7 +392,7 @@ fn ligature(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, set: str, width
       matched++;
     }
     length := s.n;
-    if (matched == n) return combine(s, font, plan, buf[..length], slots[..n], wide(lig, 0, width));
+    if (matched == n) return combine(s, font, plan, buf[..length], slots[..n], field(lig, 0, width));
     if (concat) markUnsafe(buf, at, examined, 2);
   }
   return MISS;
@@ -382,6 +441,12 @@ fn adjustSlots(m: &mut Match, seq: usize, oldLen: usize, n: usize) -> bool {
   return true;
 }
 
+// Keep the three first-input masks in the step loop so that filtering
+// glyphs does not repeatedly load the lookup index.
+fn candidate(d: &accel.Digest, id: usize) -> bool {
+  return ((d.a >> ((id >> 4) & 63)) & (d.b >> (id & 63)) & (d.c >> ((id >> 6) & 63)) & 1) != 0;
+}
+
 fn applyAt(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph],
   at: usize, depth: usize) -> usize;
 
@@ -397,15 +462,15 @@ fn contextual(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, t: str,
     if ((plan.bufferFlags & 64) != 0) markUnsafe(buf, at, m.examined, 2);
     return MISS;
   }
-  for (i: usize = 1; i < m.count; i++) {
+  for (i: usize = 1; s.constantValue == 0 && i < m.count; i++) {
     if (value(s, plan, &buf[m.slots[i]]) == 0) return MISS;
   }
   markUnsafe(buf, m.start, m.stop, 3);
   for (i: usize = 0; i < m.actions && !s.full && spend(s, 1); i++) {
     pos := m.offset + 4 * i;
-    seq := word(t, pos);
+    seq := field(t, pos, 2);
     if (seq >= m.count || m.slots[seq] >= s.n) continue;
-    index := word(t, pos + 2);
+    index := field(t, pos + 2, 2);
     inner := cached(&cache.gsub, font.gsub, font.gdef, index);
     oldLen := s.n;
     if (s.tracing) {
@@ -422,30 +487,30 @@ fn substitute(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, kind: usize, 
   buf: &mut [Glyph], at: usize, depth: usize) -> usize {
   if (kind == 5 || kind == 6) return contextual(s, font, plan, l, t, kind == 6, buf, at, depth);
   if (kind < 1 || (kind > 4 && kind != 8)) return MISS;
-  format := word(t, 0);
+  format := field(t, 0, 2);
   extended := kind == 1 ? format >= 3 : format == 2;
   if (format == 0 || format > (kind == 1 ? 4 : 2)) return MISS;
   width: usize = extended ? 3 : 2;
   offWidth: usize = extended ? 4 : 2;
   pos := 2 + offWidth;
-  hit := maps.coverage(&plan.indexes().maps, subWide(t, 2, offWidth), buf[at].id);
+  hit := maps.coverage(&plan.indexes().maps, linked(t, 2, offWidth), buf[at].id);
   if (hit < 0) return MISS;
   index := (usize)hit;
   length := s.n;
   if (kind == 8) return reverse(s, font, plan, l, t, pos, width, index, buf[..length], at);
   if (kind == 1 && (format == 1 || format == 3)) {
-    if (!fits(t, pos, width)) return MISS;
+    if (t.len < pos + width) return MISS;
     mask: usize = extended ? 0xffffff : 0xffff;
-    id := (buf[at].id + wide(t, pos, width)) & mask;
+    id := (buf[at].id + field(t, pos, width)) & mask;
     return replace(s, font, plan, buf, at, id, " (single substitution)");
   }
-  count := wide(t, pos, width);
-  if (index >= count || !fits(t, pos + width, count * width)) return MISS;
+  count := field(t, pos, width);
+  if (index >= count || pos + width + count * width > t.len) return MISS;
   item := pos + width + index * width;
   if (kind == 1) {
-    return replace(s, font, plan, buf, at, wide(t, item, width), " (single substitution)");
+    return replace(s, font, plan, buf, at, field(t, item, width), " (single substitution)");
   }
-  set := subWide(t, item, width);
+  set := linked(t, item, width);
   if (kind == 2) return multiple(s, font, plan, set, width, buf, at);
   if (kind == 4) return ligature(s, font, plan, l, set, width, buf, at);
   choices := word(set, 0);
@@ -465,12 +530,62 @@ fn substitute(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, kind: usize, 
 fn applyAt(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph],
   at: usize, depth: usize) -> usize {
   if (depth > 64) { s.budget = 0; return MISS; }
-  if (at >= s.n || ignored(l, &buf[at])) return MISS;
+  if (at >= s.n) return MISS;
+  if ((l.flags & 0xfff0) != 0) {
+    if (ignored(l, &buf[at])) return MISS;
+  } else if ((l.flags & 14) != 0) {
+    cls := buf[at].glyphClass;
+    if (cls >= 1 && cls <= 3 && (l.flags & (1 << cls)) != 0) return MISS;
+  }
+  chainFilters := l.kind == 6 && depth == 0 && !s.probe && !s.syllableOnly && (plan.bufferFlags & 64) == 0;
+  if (l.count == 1 && l.first.kind != 0) {
+    if (s.full || !spend(s, 1)) return MISS;
+    if (chainFilters) {
+      cost := gpos_index.reject(&plan.indexes().pairs, s.step, 0, l, buf[..s.n], at);
+      if (cost != 0) { _ := spend(s, cost); return MISS; }
+    }
+    return substitute(s, font, plan, l, l.first.kind, l.first.data, buf, at, depth);
+  }
   // Recursive actions name independent lookups, not subtables of the
   // parent step. Their coverage must be checked against the actual data.
-  filter := depth == 0 && l.count > 1 && (!s.probe || l.kind <= 4);
+  if (depth == 0 && l.count > 1 && (!s.probe || l.kind <= 4)) {
+    digests := accel.subtables(&plan.indexes().substitutions, s.step);
+    if (digests.len == l.count) {
+      id := buf[at].id;
+      if (l.kind == 6 && l.count >= 12) {
+        choices := gpos_index.dispatch(&plan.indexes().pairs, s.step, l.count, id);
+        if (choices.hits != ~(u64)0) {
+          if (choices.hits != 0 && !s.syllableOnly && (plan.bufferFlags & 64) == 0) {
+            gpos_index.refine(&mut choices, &plan.indexes().pairs, l, buf[..s.n], at);
+          }
+          prev: usize = 0;
+          while (choices.hits != 0 && !s.full) {
+            i := (usize)ctz64(choices.hits);
+            if (!spend(s, 1 + gpos_index.skip(&choices, prev, i))) return MISS;
+            sub := readSubtable(l, i, 7);
+            next := substitute(s, font, plan, l, sub.kind, sub.data, buf, at, depth);
+            if (next != MISS) return next;
+            prev = i+1;
+            choices.hits = choices.hits & (choices.hits - 1);
+          }
+          if (!s.full && prev < l.count) { _ := spend(s, gpos_index.skip(&choices, prev, l.count)); }
+          return MISS;
+        }
+      }
+      for (i: usize = 0; i < digests.len && !s.full && spend(s, 1); i++) {
+        if (!candidate(&digests[i], id)) continue;
+        if (chainFilters) {
+          cost := gpos_index.reject(&plan.indexes().pairs, s.step, i, l, buf[..s.n], at);
+          if (cost != 0) { _ := spend(s, cost); continue; }
+        }
+        sub := readSubtable(l, i, 7);
+        next := substitute(s, font, plan, l, sub.kind, sub.data, buf, at, depth);
+        if (next != MISS) return next;
+      }
+      return MISS;
+    }
+  }
   for (i: usize = 0; i < l.count && !s.full && spend(s, 1); i++) {
-    if (filter && !accel.subtable(&plan.indexes().substitutions, s.step, i, buf[at].id)) continue;
     sub := readSubtable(l, i, 7);
     next := substitute(s, font, plan, l, sub.kind, sub.data, buf, at, depth);
     if (next != MISS) return next;
@@ -520,6 +635,18 @@ pub fn wouldSubstitute(font: &Font, plan: &Plan, tag: usize, ids: &[usize]) -> b
   if (ids.len == 0 || ids.len > 64) return false;
   steps := &plan.substitutions;
   if (steps.count > 512) return false;
+  masks := accel.lowMasks(&cache.substitutions, steps.count);
+  if (ids[0] < masks.len) {
+    // When any candidate matches its tag, replay all such steps in the
+    // regular probe to keep its budget independent of filtering.
+    bits := masks[ids[0]];
+    while (bits != 0) {
+      step := (usize)ctz64(bits);
+      if (step < steps.count && steps.tags[step] == tag) return probeCandidates(font, plan, tag, ids);
+      bits = bits & (bits - 1);
+    }
+    return false;
+  }
   for (step: usize = 0; step < steps.count; step++) {
     if (steps.tags[step] == tag && accel.maybe(&cache.substitutions, step, ids[0])) {
       return probeCandidates(font, plan, tag, ids);
@@ -534,12 +661,6 @@ fn skipJoiner(plan: &Plan, tag: usize) -> bool {
   if (!joining.usesScript(plan.script)) return true;
   return !(common || joining.isFeature(tag) || tag == 0x726c6967 || tag == 0x63616c74
        || tag == 0x6c696761 || tag == 0x636c6967 || tag == 0x6d736574);
-}
-
-// Keep the three first-input masks in the step loop so that filtering
-// glyphs does not repeatedly load the lookup index.
-fn candidate(d: &accel.Digest, id: usize) -> bool {
-  return ((d.a >> ((id >> 4) & 63)) & (d.b >> (id & 63)) & (d.c >> ((id >> 6) & 63)) & 1) != 0;
 }
 
 pub fn applyStep(s: &mut State, font: &Font, plan: &Plan, buf: &mut [Glyph],
@@ -568,25 +689,70 @@ pub fn applyStep(s: &mut State, font: &Font, plan: &Plan, buf: &mut [Glyph],
   s.step = step;
   s.constantValue = everywhere(plan, false, step);
   s.tag = steps.tags[step];
-  s.syllableOnly = perSyllable(plan.shaper, s.tag);
+  // With no user ranges and no other feature sharing this step,
+  // resolve joining forms, calt and Indic feature masks once.
+  s.dynamicValue = 0;
+  s.featureBit = 0;
+  if (s.constantValue == 0 && plan.featureCount == 0 &&
+      (step + 1 == steps.count || steps.index[step + 1] != index || steps.stage[step + 1] != steps.stage[step])) {
+    if (plan.shaper == 0 && (s.tag == 0x63616c74 || (joining.isFeature(s.tag) && joining.usesScript(plan.script)))) {
+      s.dynamicValue = (usize)steps.values[step];
+    } else if ((plan.shaper == 1 || plan.shaper == 2) && !joining.usesScript(plan.script)) {
+      s.featureBit = featureBit(s.tag);
+      if (s.featureBit != 0) s.dynamicValue = (usize)steps.values[step];
+    }
+  }
+  s.syllableOnly = plan.shaper != 0 && perSyllable(plan.shaper, s.tag);
   s.autoZwj = skipJoiner(plan, s.tag);
   s.manualZwnj = (plan.shaper == 1 || plan.shaper == 2) && !s.autoZwj;
   digest := accel.digest(&cache.substitutions, step);
+  masks := accel.lowMasks(&cache.substitutions, steps.count);
+  mask := (u64)1 << (step & 63);
   // Tracing needs the complete current glyph buffer after every edit.
-  s.compact = l.kind == 4 && !s.tracing;
-  if (l.kind == 8 || (l.kind == 7 && readSubtable(&l, 0, 7).kind == 8)) {
+  first := l.kind != 7 ? l.kind : (l.first.kind != 0 ? l.first.kind : readSubtable(&l, 0, 7).kind);
+  s.compact = first == 4 && (l.kind == 4 || l.count == 1) && !s.tracing;
+  s.stream = first == 2 && l.count == 1 && !s.tracing;
+  if (first == 8) {
     at := s.n;
     while (at > 0 && !s.full && spend(s, 1)) {
       at--;
       if (!candidate(&digest, buf[at].id) || value(s, plan, &buf[at]) == 0) continue;
       _ := applyAt(s, font, plan, &l, buf, at, 0);
     }
+  } else if (!s.compact && !s.stream) {
+    // Contextual and single substitutions advance by the match length.
+    // They never need the streaming pass's additional copying.
+    read: usize = 0;
+    while (read < s.n && !s.full) {
+      // No glyph can change before the next candidate. Charge this whole
+      // scan at once and stop before acting if the budget ran out.
+      start := read;
+      limit := s.budget < s.n - read ? read + s.budget : s.n;
+      while (read < limit) {
+        id := buf[read].id;
+        if (id < masks.len ? (masks[id] & mask) != 0 : candidate(&digest, id)) break;
+        read++;
+      }
+      visits := read - start + (read < limit ? 1 : 0);
+      if (!spend(s, visits) || read == limit) break;
+      if (value(s, plan, &buf[read]) == 0) { read++; continue; }
+      next := applyAt(s, font, plan, &l, buf, read, 0);
+      read = next == MISS ? read + 1 : next;
+    }
   } else {
     read: usize = 0;
     write: usize = 0;
     while (read < s.n && !s.full && spend(s, 1)) {
       next := MISS;
-      if (candidate(&digest, buf[read].id) && value(s, plan, &buf[read]) != 0) {
+      // A standalone multiple substitution reads only its current
+      // input. Once the first expansion saves the buffer, read the
+      // remaining input there and stream the output into place.
+      if (s.stream && s.saved.len() != 0) {
+        buf[read] = s.saved.asSlice()[read - (s.n - s.saved.len())];
+      }
+      id := buf[read].id;
+      hit := id < masks.len ? (masks[id] & mask) != 0 : candidate(&digest, id);
+      if (hit && value(s, plan, &buf[read]) != 0) {
         next = applyAt(s, font, plan, &l, buf, read, 0);
       }
       if (s.compact) {
@@ -594,6 +760,11 @@ pub fn applyStep(s: &mut State, font: &Font, plan: &Plan, buf: &mut [Glyph],
         write++;
       }
       read = next == MISS ? read + 1 : next;
+    }
+    if (s.stream && s.full && s.saved.len() > 0) {
+      // Preserve the unprocessed input if the caller runs out of space.
+      delta := s.n - s.saved.len();
+      for (i := read; i < s.n; i++) buf[i] = s.saved.asSlice()[i - delta];
     }
     if (s.compact) {
       while (read < s.n) { buf[write] = buf[read]; write++; read++; }

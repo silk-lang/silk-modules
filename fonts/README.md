@@ -75,7 +75,11 @@ Decomposition and substitution can produce more glyphs than the input has bytes.
 
 `Plan` is an owned value. Pass it by reference when shaping, move it into a cache, or use `plan.clone()` for an independent copy. Keep the original font bytes immutable. Rebuild the plan to change the selected features or lookup order. The indexes depend on those choices.
 
-On x86-64 a glyph occupies 80 bytes and a plan occupies 15,264 bytes inline. Plans with OpenType steps can allocate a further 143,824 bytes for lookup headers, coverage and class maps, and filters for contextual rules, ligatures and pairs. An unindexed table falls back to checked reads. Keep the plan cache bounded when serving many faces or scripts. Short, one-off calls skip this allocation below 256 input bytes for `shapeWith` or 256 scalars for `Buffer.shape`.
+On x86-64 a glyph occupies 80 bytes and a plan occupies 15,264 bytes inline. Plans with OpenType steps can allocate a further 247,208 bytes for lookup headers, coverage and class maps, script data, contextual rules, ligatures and pairs. An unindexed table falls back to checked reads. Keep the plan cache bounded when serving many faces or scripts. Short, one-off calls skip this allocation below 256 input bytes for `shapeWith` or 256 scalars for `Buffer.shape`.
+
+For repeated runs, the plan can resolve common Latin glyphs, ordered ligatures and horizontal kerning pairs ahead of time. This path requires increasing clusters, default feature selection, no scaling, no custom callbacks and a compatible font. Runs that need the full shaper, including text with combining marks, fall back automatically. Other scripts can reuse nominal glyph and Unicode property tables. Plans never store shaped text.
+
+`Buffer.clear()` retains the initialized input and output storage. Only the current run is visible through `glyphData()`. Newly exposed slots are overwritten or zeroed before use.
 
 Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature lookup references per table, 64 user features, 64 variation axes, 64 bytes of language and five context scalars on each side. Check `Run.successful` before using the output. Exhausting the GSUB or GPOS lookup budget can return a partial run with `successful` set to false. Indexed plans can skip impossible lookups and finish within the budget where an unindexed run would stop early. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 

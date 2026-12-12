@@ -4,6 +4,7 @@ import fonts.buffer { Glyph, ShapeError, next }
 import fonts.plan { Plan }
 import fonts.trace
 import fonts.funcs
+import fonts.complex_map as cm
 import fonts.joining_helpers { mapped, mappedWith, merge, mark }
 import fonts.properties { modifiedCombiningClass, isMark, isRtl }
 import fonts.view { glyphClass, gdefList }
@@ -11,10 +12,10 @@ import std.text.unicode
 import std.text.unicode_data as data
 import std.text.unicode_properties { GeneralCategory }
 
-fn continuation(prev: usize, cp: usize, joined: bool) -> bool {
+fn continuation(prev: usize, cp: usize, joined: bool, mark: bool) -> bool {
   if (prev == 0x200d && unicode.isExtendedPictographic((u32)cp)) return true;
   if (cp < 0x300) return false;
-  return isMark(cp) || cp == 0x200d || (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+  return mark || cp == 0x200d || (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
     (cp >= 0xe0020 && cp <= 0xe007f) || cp == 0xff9e || cp == 0xff9f ||
     (cp >= 0x1f1e6 && cp <= 0x1f1ff && prev >= 0x1f1e6 && prev <= 0x1f1ff && !joined);
 }
@@ -69,7 +70,7 @@ fn decompose(font: &Font, g: &Glyph, buf: &mut [Glyph], shortest: bool, depth: u
   return 1;
 }
 
-fn canonical(font: &Font, p: &Plan, buf: &mut [Glyph]) -> usize {
+fn canonical(font: &Font, p: &Plan, buf: &mut [Glyph], mayCompose: bool) -> usize {
   if (p.script == 0x68616e67 || buf.len < 2) return buf.len;
   // Limit insertion sort to short mark sequences as in the Silk normalizer.
   reorder := trace.message(p, buf, "start reorder");
@@ -94,19 +95,20 @@ fn canonical(font: &Font, p: &Plan, buf: &mut [Glyph]) -> usize {
     i = end;
   }
   if (reorder) { _ := trace.message(p, buf, "end reorder"); }
+  if (!mayCompose && !trace.enabled(p)) return buf.len;
   if (!trace.message(p, buf, "start compose")) return buf.len;
   n: usize = 0;
   starter: usize = 0;
   last: usize = 0;
   for (j: usize = 0; j < buf.len; j++) {
-    g := buf[j];
-    c := g.codepoint < 0x300 ? 0 : modifiedCombiningClass(g.codepoint);
-    if (n > 0 && (last == 0 || last < c) && isMark(g.codepoint)) {
+    scalar := buf[j].codepoint;
+    c := scalar < 0x300 ? 0 : modifiedCombiningClass(scalar);
+    if (n > 0 && (last == 0 || last < c) && isMark(scalar)) {
       base := buf[starter].codepoint;
-      cp := composite(base, g.codepoint);
-      if (p.shaper == 1 && base == 0x9af && g.codepoint == 0x9bc) cp = 0x9df;
+      cp := composite(base, scalar);
+      if (p.shaper == 1 && base == 0x9af && scalar == 0x9bc) cp = 0x9df;
       if (cp != 0 && glyphId(font, cp) != 0 && (p.shaper == 0 || p.shaper == 3 || !isMark(base))) {
-        buf[n] = g;
+        if (n != j) buf[n] = buf[j];
         merge(p, buf[..n+1], starter, n+1, false);
         combined := mapped(font, cp, buf[starter].cluster);
         combined.flags = buf[starter].flags;
@@ -116,7 +118,7 @@ fn canonical(font: &Font, p: &Plan, buf: &mut [Glyph]) -> usize {
     }
     if (c == 0) starter = n;
     last = c;
-    buf[n] = g;
+    if (n != j) buf[n] = buf[j];
     n++;
   }
   _ := trace.message(p, buf[..n], "end compose");
@@ -183,6 +185,46 @@ pub fn inputBackward(p: &Plan, source: &Input) -> bool {
   return !number;
 }
 
+// A single-block scalar run with no composition, decomposition or
+// adjacent combining classes can map directly into the caller's buffer.
+// Any exception restarts the general pass before invoking callbacks.
+fn mapBlock(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph]) -> usize {
+  if (source.len() == 0) return 0;
+  block := &p.indexes().block;
+  first := block.first;
+  if (first == 0) return 0;
+  start: usize = 0;
+  combining := false;
+  pos: usize = 0;
+  i: usize = 0;
+  while (pos < source.len()) {
+    if (i >= out.len) return 0;
+    cluster := source.cluster(pos, i, p.characterClusters);
+    cp := source.read(&mut pos);
+    if (cp != 32 && (cp < first || cp - first >= 256)) return 0;
+    item := &block.entries[cp == 32 ? 256 : cp - first];
+    flags := item.flags;
+    if (flags == 0 || (flags & (cm.COMPOSES | cm.DECOMPOSES)) != 0) return 0;
+    if (combining && (flags & cm.COMBINING) != 0) return 0;
+    combining = (flags & cm.COMBINING) != 0;
+    if ((flags & cm.MARK) == 0) {
+      if (i > start + 1) merge(p, out[..i], start, i, true);
+      start = i;
+    }
+    mapped: Glyph = {};
+    mapped.cluster = cluster;
+    mapped.codepoint = cp;
+    mapped.id = item.id;
+    mapped.glyphClass = item.kind;
+    mapped.mirrored = p.backward;
+    out[i] = mapped;
+    i++;
+  }
+  if (i > start + 1) merge(p, out[..i], start, i, true);
+  funcs.map(&p.funcs, font, out[..i]);
+  return i;
+}
+
 pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backward: bool) -> Result<usize, ShapeError> {
   n: usize = 0;
   pos: usize = 0;
@@ -191,7 +233,12 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
   start: usize = 0;
   joined := false;
   hasMarks := false;
+  mayCompose := false;
   classes := gdefList(font.gdef, 0);
+  if (backward == p.backward && !p.vertical && p.bufferFlags == 0 && !trace.enabled(p)) {
+    mappedLen := mapBlock(font, p, source, out);
+    if (mappedLen != 0) return .Ok(mappedLen);
+  }
   cache := &p.indexes().maps;
   flip := p.backward != backward;
   decomposeEnabled := true;
@@ -213,6 +260,9 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
     }
     decomposeEnabled = trace.message(p, out[..count], "start decompose");
   }
+  // Repeated letters in long runs share the nominal mapping. Store it
+  // before applying variation selectors or any per-glyph modifications.
+  recent: [32]Glyph = {};
   // Carry lookahead over to the next iteration. pos is the start of the
   // pending scalar, cursor its end, in byte or scalar units respectively.
   length := source.len();
@@ -223,14 +273,15 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
     original := following;
     pos = cursor;
     if (original > 0x10ffff) return .Err(.InvalidUtf8);
-    if (n == 0 && (p.bufferFlags & 17) == 1 && p.preLen == 0 && isMark(original) && glyphId(font, 0x25cc) != 0) {
+    mark := isMark(original);
+    if (n == 0 && (p.bufferFlags & 17) == 1 && p.preLen == 0 && mark && glyphId(font, 0x25cc) != 0) {
       if (n >= out.len) return .Err(.BufferFull);
       out[n] = mapped(font, 0x25cc, cluster);
       prev = 0x25cc;
       n++;
     }
     if (n >= out.len) return .Err(.BufferFull);
-    joined = n != 0 && continuation(prev, original, joined);
+    joined = n != 0 && continuation(prev, original, joined, mark);
     if (!joined) {
       if (n > start + 1) {
         merge(p, out[..n], start, n, true);
@@ -249,7 +300,15 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
       vertical := (usize)unicode.verticalForm((u32)cp);
       if (vertical != cp && glyphId(font, vertical) != 0) cp = vertical;
     }
-    g := mappedWith(font, cp, cluster, classes, .Some(cache));
+    slot := cp & 31;
+    g: Glyph;
+    if (length >= 32 && cp != 0 && recent[slot].codepoint == cp) {
+      g = recent[slot];
+      g.cluster = cluster;
+    } else {
+      g = mappedWith(font, cp, cluster, classes, .Some(cache));
+      if (length >= 32) recent[slot] = g;
+    }
     g.mirrored = p.backward && original == cp;
     following = cursor < length ? source.read(&mut cursor) : 0;
     if (following >= 0xfe00 && unicode.isVariationSelector((u32)following)) {
@@ -257,6 +316,7 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
         .Some(id) => {
           g.id = id;
           g.selector = true;
+          mayCompose = true;
           g.glyphClass = glyphClass(classes, id);
           pos = cursor;
           following = cursor < length ? source.read(&mut cursor) : 0;
@@ -273,14 +333,22 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
       g.selector = true;
       g.ignorable = false;
     }
-    if (isMark(cp)) hasMarks = true;
-    if (decomposeEnabled && cp >= 0xc0 && p.script != 0x68616e67 && (g.id == 0 || p.shaper != 0 || isMark(following)) &&
+    if (cp != original) mark = isMark(cp);
+    if (mark) {
+      hasMarks = true;
+      if (!mayCompose && (cp == 0x9bc || data.composesAsSecond((u32)cp) != 0)) mayCompose = true;
+    }
+    // Most Indic letters have no decomposition. Check the Unicode entry
+    // before setting up recursion and its eight-glyph temporary buffer.
+    if (decomposeEnabled && cp >= 0xc0 && p.script != 0x68616e67 && data.decomposition((u32)cp) != 0 &&
+        (g.id == 0 || p.shaper != 0 || isMark(following)) &&
         !(p.shaper == 1 && (cp == 0x931 || cp == 0x9dc || cp == 0x9dd || cp == 0xb94))) {
       parts: [8]Glyph = {};
-      count := decompose(font, &g, parts[..], p.shaper == 0 && !isMark(cp) && !isMark(following), 0);
+      count := decompose(font, &g, parts[..], p.shaper == 0 && !mark && !isMark(following), 0);
       if (count != 0) {
         if (count > out.len - n) return .Err(.BufferFull);
         for (j: usize = 0; j < count; j++) out[n + j] = parts[j];
+        mayCompose = true;
         if (count > 1) hasMarks = true;
         n = n + count;
         continue;
@@ -299,7 +367,7 @@ pub fn mapInput(font: &Font, p: &Plan, source: &Input, out: &mut [Glyph], backwa
   }
   if (flip) reverse(out[..n]);
   if (n > 0 && decomposeEnabled) { _ := trace.message(p, out[..n], "end decompose"); }
-  if (hasMarks) n = canonical(font, p, out[..n]);
+  if (hasMarks) n = canonical(font, p, out[..n], mayCompose);
   if (hasMarks && p.script != 0x61726162) {
     for (i: usize = 1; i + 1 < n; i++) {
       if (out[i].codepoint != 0x34f) continue;
