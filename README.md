@@ -22,16 +22,22 @@ vel task render svg
 |---|---|
 | [layout](layout/) | Block, flexbox, grid, positioning, intrinsic measurements, line breaking and cached reflow |
 | [fonts](fonts/) | SFNT and TTC parsing, OpenType shaping, face selection, fallback and TrueType outlines |
+| [webfonts](webfonts/) | WOFF 1.0, SFNT pass-through and CSS `@font-face` rules |
 | [svg](svg/) | Static SVG, transforms, curves, fills, strokes, gradients, CSS and CPU rasterization |
 | [loom](loom/) | Static HTML, components, navigation, controls, theme and keyed child reconciliation |
+| [sprites](sprites/) | Loom icons, mask and color caches, PNG image storage and atlas upload queues |
+| [tailwind](tailwind/) | Offline utility CSS generation and an optional pinned Tailwind CLI runner |
 | [css](css/) | Selectors, cascade, media queries, colors, lengths, calc and layout style conversion |
 | [graphics](graphics/) | Geometry, compositing, filters, PNG encoding and texture atlas management |
+| [codec](codec/) | PNG decoding, Adam7, APNG first frames and color metadata |
+| [compression](compression/) | DEFLATE, zlib, gzip, CRC-32 and Adler-32 |
 | [gfx](gfx/) | Vectors, quaternions, matrices, transforms, projections, bounds and picking |
 | [motion](motion/) | Keyframe tracks, easing, analytic springs and FLIP layout transitions |
 | [markdown](markdown/) | Borrowed block iterator and Markdown fragment rendering through Loom |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
+| [crdt_text](crdt_text/) | YATA collaborative text, tombstones, stable carets and snapshots |
 | [sqlite](sqlite/) | SQLite bindings, prepared statements and transactions |
-| [sqlite_store](sqlite_store/) | Delta log and snapshots using the same schema as the Silk CRDT store |
+| [sqlite_store](sqlite_store/) | Delta log, snapshots and text replay using the Silk CRDT store schema |
 
 The [integration test](integration/tests.vel) connects CSS, font shaping and flex layout. A viewport change wraps the same shaped run without reshaping.
 
@@ -60,4 +66,4 @@ vel task timings svg both > timings.csv
 
 `check` runs tests at `-O0` and `optimized` at `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. The full suite needs a system SQLite 3.37+ library. Individual non-SQLite tests work without it. See [SQLite linking](sqlite/) for consumer flags.
 
-`bench` runs the optimized benchmarks. `timings` measures fresh and unchanged builds of the benchmark programs. See the [results and methodology](benchmarks/) for both backends.
+`bench` runs the optimized benchmarks. `timings` measures fresh and unchanged builds of the benchmark programs. The available workloads are `layout`, `fonts`, `svg`, `loom`, `graphics`, `css` and `webfonts`. See the [results and methodology](benchmarks/) for both backends.

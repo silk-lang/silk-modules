@@ -45,4 +45,4 @@ taskset -c 2 vel task bench all both
 taskset -c 2 vel task timings all both > my-compile.csv
 ```
 
-Replace `all` with `layout`, `fonts`, `svg`, `loom`, `graphics` or `css` for one workload.
+The newer [webfonts](../webfonts/bench.vel) benchmark also runs under `all` and is outside this snapshot. Replace `all` with `layout`, `fonts`, `svg`, `loom`, `graphics`, `css` or `webfonts` for one workload.
