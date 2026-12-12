@@ -2,8 +2,11 @@
 // (Fontations, Apache-2.0 OR MIT). Decode unhinted points in font units.
 import fonts.parse { Font, leftSideBearing }
 import fonts.view { word, signedWord, longWord, fits }
-import graphics.math { scaledLength }
 import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator }
+import fonts.variation_store { Coords }
+import fonts.variation_glyf as gvar { Adjustment }
 
 pub struct Point {
   pub x: f64,
@@ -127,7 +130,20 @@ fn component(data: str, pos: &mut usize) -> Option<Component> {
   return .Some(child);
 }
 
-fn place(points: &mut [Point], c: Component, base: usize, child: usize) -> bool {
+// A component matrix contains only signed 2.14 values. Starting at the
+// larger magnitude bounds the initial error by sqrt(2), so five Newton
+// steps suffice without a dependency on graphics or the platform libm.
+fn componentLength(x: f64, y: f64) -> f64 {
+  a := x < 0.0 ? -x : x;
+  b := y < 0.0 ? -y : y;
+  g := a > b ? a : b;
+  if (g == 0.0) return 0.0;
+  squared := x * x + y * y;
+  for (i: usize = 0; i < 5; i++) g = (g + squared / g) * 0.5;
+  return g;
+}
+
+fn place(points: &mut [Point], c: Component, base: usize, child: usize, adjustX: f64, adjustY: f64) -> bool {
   for (i := child; i < points.len; i++) {
     x := points[i].x;
     y := points[i].y;
@@ -138,9 +154,11 @@ fn place(points: &mut [Point], c: Component, base: usize, child: usize) -> bool 
   dy := (f64)c.second;
   if ((c.flags & 2) != 0) {
     if ((c.flags & (2048 | 4096)) == 2048) {
-      dx *= scaledLength(c.xx, c.xy);
-      dy *= scaledLength(c.yx, c.yy);
+      dx *= componentLength(c.xx, c.xy);
+      dy *= componentLength(c.yx, c.yy);
     }
+    dx += adjustX;
+    dy += adjustY;
   } else {
     a := base + (usize)c.first;
     b := child + (usize)c.second;
@@ -155,10 +173,8 @@ fn place(points: &mut [Point], c: Component, base: usize, child: usize) -> bool 
   return true;
 }
 
-fn readGlyph(font: &Font, id: usize, depth: usize, budget: &mut usize,
-  out: &mut Vec<Point>, shift: &mut i32) -> bool {
-  if (id >= font.numGlyphs || depth > 64 || *budget == 0) return false;
-  *budget = *budget - 1;
+fn glyphData<'a>(font: &Font<'a>, id: usize) -> Option<str<'a>> {
+  if (id >= font.numGlyphs) return .None;
   start: usize = 0;
   end: usize = 0;
   if (font.locaFormat == 0 && fits(font.loca, 2 * id, 4)) {
@@ -167,26 +183,124 @@ fn readGlyph(font: &Font, id: usize, depth: usize, budget: &mut usize,
   } else if (font.locaFormat == 1 && fits(font.loca, 4 * id, 8)) {
     start = longWord(font.loca, 4 * id);
     end = longWord(font.loca, 4 * id + 4);
-  } else return false;
-  if (start > end || end > font.glyf.len) return false;
-  if (start == end) return true;
-  data := font.glyf[start..end];
-  if (data.len < 10) return false;
-  *shift = signedWord(data, 2) - leftSideBearing(font, id);
+  } else return .None;
+  if (start > end || end > font.glyf.len || (start < end && end - start < 10)) return .None;
+  return .Some(font.glyf[start..end]);
+}
+
+fn components(data: str, inherited: &mut usize) -> usize {
+  pos: usize = 10;
+  count: usize = 0;
+  while (count < 4096) {
+    c := match component(data, &mut pos) { .Some(child) => child, .None => { return 0; }, };
+    if ((c.flags & 512) != 0) *inherited = c.id;
+    count++;
+    if ((c.flags & 32) == 0) return count;
+  }
+  return 0;
+}
+
+// The final four points encode metrics. Only the deltas are needed,
+// so the horizontal and vertical advance paths decode no point arrays.
+pub fn phantom(font: &Font, coords: &Coords, id: usize, which: usize) -> i64 {
+  if (font.gvar.len == 0 || coords.count == 0) return 0;
+  glyph := id;
+  for (depth: usize = 0; depth <= 64; depth++) {
+    data := match glyphData(font, glyph) { .Some(d) => d, .None => { return 0; }, };
+    contours := signedWord(data, 0);
+    n: usize = 0;
+    if (contours < 0) {
+      child := glyph;
+      n = components(data, &mut child);
+      if (n == 0) return 0;
+      if (child != glyph) {
+        glyph = child;
+        continue;
+      }
+    } else if (contours > 0) {
+      if (!fits(data, 10, (usize)contours * 2)) return 0;
+      n = word(data, 8 + (usize)contours * 2) + 1;
+    }
+    points: [4]Adjustment = {};
+    if (!gvar.apply(font.gvar, font.extendedGvar, glyph, coords, n, points[..])) return 0;
+    if (which == 0) return (i64)((points[1].dx - points[0].dx) * 65536.0);
+    if (which == 1) return (i64)((points[2].dy - points[3].dy) * 65536.0);
+    return (i64)(points[2].dy * 65536.0);
+  }
+  return 0;
+}
+
+fn prepare(adjustments: &mut Vec<Adjustment>, n: usize) -> bool {
+  match adjustments.reserve(n + 4) { .Ok(_) => {}, .Err(_) => { return false; }, };
+  value: Adjustment = {};
+  for (i: usize = 0; i < n + 4; i++) {
+    match adjustments.push(value) { .Ok(_) => {}, .Err(_) => { return false; }, };
+  }
+  return true;
+}
+
+fn vary(font: &Font, coords: &Coords, id: usize, points: &mut [Point], shift: &mut f64) -> bool {
+  sys := makeSystemAllocator();
+  storage := Vec<Adjustment>.new(AllocRef.from(&mut sys));
+  if (!prepare(&mut storage, points.len)) return false;
+  a := storage.asMutSlice();
+  for (i: usize = 0; i < points.len; i++) {
+    a[i].x = points[i].x;
+    a[i].y = points[i].y;
+    a[i].end = points[i].end;
+  }
+  if (!gvar.apply(font.gvar, font.extendedGvar, id, coords, points.len, a)) return false;
+  for (i: usize = 0; i < points.len; i++) {
+    points[i].x += a[i].dx;
+    points[i].y += a[i].dy;
+  }
+  *shift = *shift + a[points.len].dx;
+  return true;
+}
+
+fn readGlyph(font: &Font, id: usize, depth: usize, budget: &mut usize,
+  out: &mut Vec<Point>, shift: &mut f64, coords: &Coords) -> bool {
+  if (id >= font.numGlyphs || depth > 64 || *budget == 0) return false;
+  *budget = *budget - 1;
+  data := match glyphData(font, id) { .Some(d) => d, .None => { return false; }, };
+  if (data.len == 0) return true;
+  *shift = (f64)(signedWord(data, 2) - leftSideBearing(font, id));
   count := signedWord(data, 0);
-  if (count >= 0) return simple(data, (usize)count, out);
+  base := out.len();
+  variable := coords.count != 0 && font.gvar.len != 0;
+  if (count >= 0) {
+    if (!simple(data, (usize)count, out)) return false;
+    if (variable) return vary(font, coords, id, out.asMutSlice()[base..], shift);
+    return true;
+  }
   if (count != -1) return false;
   pos: usize = 10;
-  base := out.len();
+  sys := makeSystemAllocator();
+  offsets := Vec<Adjustment>.new(AllocRef.from(&mut sys));
+  if (variable) {
+    child := id;
+    n := components(data, &mut child);
+    if (n == 0 || n > *budget || !prepare(&mut offsets, n)) return false;
+    if (!gvar.apply(font.gvar, font.extendedGvar, id, coords, n, offsets.asMutSlice())) return false;
+    *shift = *shift + offsets.asSlice()[n].dx;
+  }
+  componentIndex: usize = 0;
   while (true) {
     c := match component(data, &mut pos) {
       .Some(child) => child, .None => { return false; },
     };
     childBase := out.len();
-    childShift: i32 = 0;
-    if (!readGlyph(font, c.id, depth + 1, budget, out, &mut childShift)) return false;
+    childShift: f64 = 0.0;
+    if (!readGlyph(font, c.id, depth + 1, budget, out, &mut childShift, coords)) return false;
     if ((c.flags & 512) != 0) *shift = childShift;
-    if (!place(out.asMutSlice(), c, base, childBase)) return false;
+    dx: f64 = 0.0;
+    dy: f64 = 0.0;
+    if (variable) {
+      dx = offsets.asSlice()[componentIndex].dx;
+      dy = offsets.asSlice()[componentIndex].dy;
+    }
+    if (!place(out.asMutSlice(), c, base, childBase, dx, dy)) return false;
+    componentIndex++;
     if ((c.flags & 32) == 0) break;
   }
   return true;
@@ -194,17 +308,22 @@ fn readGlyph(font: &Font, id: usize, depth: usize, budget: &mut usize,
 
 // Reuse capacity across glyphs. Bound both depth and the total components
 // visited, including empty recursive components with no points.
-pub fn load(font: &Font, id: usize, out: &mut Vec<Point>) -> bool {
+pub fn loadAt(font: &Font, coords: &Coords, id: usize, out: &mut Vec<Point>) -> bool {
   out.clear();
-  shift: i32 = 0;
+  shift: f64 = 0.0;
   budget: usize = 4096;
-  if (!readGlyph(font, id, 0, &mut budget, out, &mut shift)) {
+  if (!readGlyph(font, id, 0, &mut budget, out, &mut shift, coords)) {
     out.clear();
     return false;
   }
-  if (shift != 0) {
+  if (shift != 0.0) {
     points := out.asMutSlice();
-    for (i: usize = 0; i < points.len; i++) points[i].x -= (f64)shift;
+    for (i: usize = 0; i < points.len; i++) points[i].x -= shift;
   }
   return true;
+}
+
+pub fn load(font: &Font, id: usize, out: &mut Vec<Point>) -> bool {
+  coords: Coords = {};
+  return loadAt(font, &coords, id, out);
 }

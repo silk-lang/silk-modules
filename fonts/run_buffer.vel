@@ -1,0 +1,485 @@
+// Owned alternative to the fixed-size shaping API. Before shaping each
+// glyph's id is its Unicode scalar. After shaping it is a font glyph ID.
+// Only options such as script and language borrow from the caller.
+import fonts { Font, Glyph, Plan, Run, Options, ShapeError, defaults, makePlanFor, shapeWithClusters, tag }
+import fonts.buffer { next }
+import fonts.complex { iso }
+import fonts.joining_helpers { markRange, mergeRange }
+import fonts.normalize
+import fonts.plan { otScript }
+import fonts.properties { isRtl }
+import std.collections { Vec, ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.text.unicode_script { Script }
+import std.text.utf8
+
+pub enum ContentType : u8 { None = 0, Unicode = 1, Glyphs = 2 }
+
+pub struct GlyphInfo {
+  pub glyphId: usize,
+  pub cluster: usize,
+  pub flags: usize,
+}
+
+pub struct GlyphPosition {
+  pub xAdvance: i32,
+  pub yAdvance: i32,
+  pub xOffset: i32,
+  pub yOffset: i32,
+}
+
+impl GlyphInfo {
+  pub fn unsafeToBreak(self: &Self) -> bool { return (self.flags & 1) != 0; }
+  pub fn unsafeToConcat(self: &Self) -> bool { return (self.flags & 2) != 0; }
+  pub fn safeToInsertTatweel(self: &Self) -> bool { return (self.flags & 4) != 0; }
+}
+
+pub owned struct Buffer<'a> {
+  pub options: Options<'a>,
+  pub contentType: ContentType,
+  pub havePositions: bool,
+  successful: bool,
+  inferredScript: usize,
+  items: Vec<Glyph>,
+  text: ByteBuf,
+  clusters: Vec<usize>,
+}
+
+impl<'a> Buffer<'a> {
+  pub fn new(a: AllocRef) -> Self {
+    b: Self = {
+      .options = defaults(), .contentType = .None, .havePositions = false,
+      .successful = true, .inferredScript = 0,
+      .items = Vec<Glyph>.new(a), .text = ByteBuf.new(a), .clusters = Vec<usize>.new(a),
+    };
+    return b;
+  }
+
+  /// Keep storage and shaping settings, clear segment-specific properties.
+  pub fn clear(self: &mut Self) {
+    self.items.clear();
+    self.text.clear();
+    self.clusters.clear();
+    self.options.script = "";
+    self.options.language = "";
+    self.options.direction = .Auto;
+    self.options.preLen = 0;
+    self.options.postLen = 0;
+    self.contentType = .None;
+    self.havePositions = false;
+    self.inferredScript = 0;
+    self.successful = true;
+  }
+
+  pub fn reset(self: &mut Self) {
+    self.clear();
+    self.options = defaults();
+  }
+
+  pub fn allocationSuccessful(self: &Self) -> bool { return self.successful; }
+  pub fn len(self: &Self) -> usize { return self.items.len(); }
+  pub fn isEmpty(self: &Self) -> bool { return self.items.len() == 0; }
+  pub fn capacity(self: &Self) -> usize { return self.items.cap(); }
+
+  /// Reserve an absolute number of glyphs.
+  pub fn reserve(self: &mut Self, size: usize) -> Result<bool, ShapeError> {
+    if (size > 1073741823) { self.successful = false; return .Err(.WorkLimit); }
+    n := self.items.len();
+    if (size <= n) return .Ok(true);
+    match self.items.reserve(size - n) {
+      .Ok(_) => {},
+      .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+    };
+    return .Ok(true);
+  }
+
+  pub fn setLength(self: &mut Self, size: usize) -> Result<bool, ShapeError> {
+    _ := try self.reserve(size);
+    self.items.truncate(size);
+    blank: Glyph = {};
+    while (self.items.len() < size) {
+      match self.items.push(blank) {
+        .Ok(_) => {},
+        .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+      };
+    }
+    return .Ok(true);
+  }
+
+  pub fn add(self: &mut Self, cp: usize, cluster: usize) -> Result<bool, ShapeError> {
+    if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
+    if (self.items.len() >= 1073741823) { self.successful = false; return .Err(.WorkLimit); }
+    g: Glyph = {};
+    g.codepoint = cp;
+    g.id = cp;
+    g.cluster = cluster;
+    match self.items.push(g) {
+      .Ok(_) => {},
+      .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+    };
+    self.contentType = .Unicode;
+    return .Ok(true);
+  }
+
+  pub fn pushStr(self: &mut Self, text: str) -> Result<bool, ShapeError> {
+    return self.pushText(text, true);
+  }
+
+  /// Clusters restart at zero for each append. Use add for custom indices.
+  pub fn pushText(self: &mut Self, text: str, utf8Clusters: bool) -> Result<bool, ShapeError> {
+    if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
+    n := self.len();
+    prev := self.contentType;
+    self.contentType = .Unicode;
+    pos: usize = 0;
+    while (pos < text.len) {
+      cluster := utf8Clusters ? pos : self.len() - n;
+      cp := next(text, &mut pos);
+      if (cp > 0x10ffff) {
+        self.items.truncate(n);
+        self.contentType = prev;
+        return .Err(.InvalidUtf8);
+      }
+      match self.add(cp, cluster) {
+        .Ok(_) => {},
+        .Err(e) => { self.items.truncate(n); self.contentType = prev; return .Err(e); },
+      };
+    }
+    return .Ok(true);
+  }
+
+  pub fn pushCodepoints(self: &mut Self, values: &[u32]) -> Result<bool, ShapeError> {
+    if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
+    n := self.len();
+    if (values.len > 1073741823 - n) { self.successful = false; return .Err(.WorkLimit); }
+    _ := try self.reserve(n + values.len);
+    self.contentType = .Unicode;
+    for (i: usize = 0; i < values.len; i++) _ = try self.add((usize)values[i], i);
+    return .Ok(true);
+  }
+
+  pub fn pushGlyphInfos(self: &mut Self, infos: &[GlyphInfo]) -> Result<bool, ShapeError> {
+    n := self.len();
+    if (infos.len > 1073741823 - n) { self.successful = false; return .Err(.WorkLimit); }
+    _ := try self.setLength(n + infos.len);
+    for (i: usize = 0; i < infos.len; i++) _ = self.setGlyphInfo(n + i, infos[i]);
+    return .Ok(true);
+  }
+
+  pub fn glyphData(self: &Self) -> &[Glyph] { return self.items.asSlice(); }
+  pub fn glyphDataMut(self: &mut Self) -> &mut [Glyph] { return self.items.asMutSlice(); }
+
+  pub fn glyphInfo(self: &Self, index: usize) -> Option<GlyphInfo> {
+    if (index >= self.len()) return .None;
+    g := self.items.asSlice()[index];
+    info: GlyphInfo = { .glyphId = g.id, .cluster = g.cluster, .flags = g.flags };
+    return .Some(info);
+  }
+
+  pub fn setGlyphInfo(self: &mut Self, index: usize, info: GlyphInfo) -> bool {
+    if (index >= self.len()) return false;
+    g := &mut self.items.asMutSlice()[index];
+    g.id = info.glyphId;
+    g.codepoint = info.glyphId;
+    g.cluster = info.cluster;
+    g.flags = info.flags;
+    return true;
+  }
+
+  pub fn glyphPosition(self: &Self, index: usize) -> Option<GlyphPosition> {
+    if (!self.havePositions || index >= self.len()) return .None;
+    g := self.items.asSlice()[index];
+    pos: GlyphPosition = {
+      .xAdvance = g.xAdvance, .yAdvance = g.yAdvance, .xOffset = g.xOffset, .yOffset = g.yOffset,
+    };
+    return .Some(pos);
+  }
+
+  pub fn setGlyphPosition(self: &mut Self, index: usize, pos: GlyphPosition) -> bool {
+    if (index >= self.len()) return false;
+    self.havePositions = true;
+    g := &mut self.items.asMutSlice()[index];
+    g.xAdvance = pos.xAdvance;
+    g.yAdvance = pos.yAdvance;
+    g.xOffset = pos.xOffset;
+    g.yOffset = pos.yOffset;
+    return true;
+  }
+}
+
+fn context(text: str, pre: bool, out: &mut [usize]) -> Result<usize, ShapeError> {
+  pos: usize = 0;
+  n: usize = 0;
+  while (pos < text.len) {
+    cp := next(text, &mut pos);
+    if (cp > 0x10ffff) return .Err(.InvalidUtf8);
+    if (n < 5) n++;
+    if (pre) {
+      for (i := n - 1; i > 0; i--) out[i] = out[i - 1];
+      out[0] = cp;
+    } else {
+      out[n - 1] = cp;
+      if (n == 5) break;
+    }
+  }
+  return .Ok(n);
+}
+
+impl<'a> Buffer<'a> {
+  pub fn setPreContext(self: &mut Self, text: str) -> Result<bool, ShapeError> {
+    points: [5]usize = {};
+    n := try context(text, true, points[..]);
+    self.options.preContext = points;
+    self.options.preLen = n;
+    return .Ok(true);
+  }
+
+  pub fn setPostContext(self: &mut Self, text: str) -> Result<bool, ShapeError> {
+    points: [5]usize = {};
+    n := try context(text, false, points[..]);
+    self.options.postContext = points;
+    self.options.postLen = n;
+    return .Ok(true);
+  }
+
+  /// Supply scalars in order of proximity to the run, nearest first.
+  pub fn setPreContextCodepoints(self: &mut Self, cps: &[u32]) {
+    n := cps.len < 5 ? cps.len : 5;
+    for (i: usize = 0; i < n; i++) self.options.preContext[i] = (usize)cps[i];
+    self.options.preLen = n;
+  }
+
+  pub fn setPostContextCodepoints(self: &mut Self, cps: &[u32]) {
+    n := cps.len < 5 ? cps.len : 5;
+    for (i: usize = 0; i < n; i++) self.options.postContext[i] = (usize)cps[i];
+    self.options.postLen = n;
+  }
+
+  pub fn preContextCodepoints(self: &Self) -> &[usize] {
+    n := self.options.preLen;
+    return self.options.preContext[..(n < 5 ? n : 5)];
+  }
+
+  pub fn postContextCodepoints(self: &Self) -> &[usize] {
+    n := self.options.postLen;
+    return self.options.postContext[..(n < 5 ? n : 5)];
+  }
+
+  pub fn script(self: &Self) -> usize {
+    if (self.options.script.len > 0) return tag(self.options.script);
+    return self.inferredScript;
+  }
+
+  pub fn guessSegmentProperties(self: &mut Self) {
+    if (self.script() == 0) {
+      buf := self.items.asSlice();
+      for (i: usize = 0; i < buf.len; i++) {
+        cp := buf[i].codepoint;
+        if (cp > 0x10ffff) continue;
+        code := (usize)Script.of((u32)cp).value;
+        if (code == 0x5a797979 || code == 0x5a696e68 || code == 0x5a7a7a7a) continue;
+        self.inferredScript = code;
+        break;
+      }
+    }
+    if (self.options.direction == .Auto) {
+      if (isRtl(self.script())) self.options.direction = .RightToLeft;
+      else self.options.direction = .LeftToRight;
+    }
+  }
+
+  pub fn reverseRange(self: &mut Self, start: usize, end: usize) {
+    if (start < end && end <= self.len()) normalize.reverse(self.items.asMutSlice()[start..end]);
+  }
+
+  pub fn reverse(self: &mut Self) { normalize.reverse(self.items.asMutSlice()); }
+
+  pub fn reverseClusters(self: &mut Self) {
+    buf := self.items.asMutSlice();
+    normalize.reverse(buf);
+    i: usize = 0;
+    while (i < buf.len) {
+      end := i + 1;
+      while (end < buf.len && buf[end].cluster == buf[i].cluster) end++;
+      if (end > i + 1) normalize.reverse(buf[i..end]);
+      i = end;
+    }
+  }
+
+  pub fn resetClusters(self: &mut Self) {
+    buf := self.items.asMutSlice();
+    for (i: usize = 0; i < buf.len; i++) buf[i].cluster = i;
+  }
+
+  pub fn mergeClusters(self: &mut Self, start: usize, end: usize) {
+    mergeRange(self.options.clusterLevel, self.options.bufferFlags, self.items.asMutSlice(), start, end, false);
+  }
+
+  pub fn mergeGraphemes(self: &mut Self, start: usize, end: usize) {
+    mergeRange(self.options.clusterLevel, self.options.bufferFlags, self.items.asMutSlice(), start, end, true);
+  }
+
+  pub fn deleteGlyph(self: &mut Self, at: usize) {
+    n := self.len();
+    if (at >= n) return;
+    item := self.items.asSlice()[at];
+    if (at + 1 == n || self.items.asSlice()[at + 1].cluster != item.cluster) {
+      if (at > 0) {
+        buf := self.items.asMutSlice();
+        prev := buf[at - 1].cluster;
+        if (item.cluster < prev) {
+          for (j := at; j > 0 && buf[j - 1].cluster == prev; j--) {
+            buf[j - 1].cluster = item.cluster;
+            buf[j - 1].flags = buf[j - 1].flags | item.flags;
+          }
+        }
+      } else if (n > 1) self.mergeClusters(0, 2);
+    }
+    _ := self.items.remove(at);
+  }
+
+  pub fn unsafeToBreak(self: &mut Self, start: usize, end: usize) {
+    markRange(self.options.bufferFlags, self.items.asMutSlice(), start, end, 1);
+  }
+
+  pub fn unsafeToConcat(self: &mut Self, start: usize, end: usize) {
+    markRange(self.options.bufferFlags, self.items.asMutSlice(), start, end, 2);
+  }
+
+  pub fn safeToInsertTatweel(self: &mut Self, start: usize, end: usize) {
+    flags := self.options.bufferFlags;
+    markRange(flags, self.items.asMutSlice(), start, end, (flags & 128) != 0 ? 4 : 1);
+  }
+
+  pub fn propagateFlags(self: &mut Self) {
+    mask := self.options.bufferFlags;
+    buf := self.items.asMutSlice();
+    i: usize = 0;
+    while (i < buf.len) {
+      flags := buf[i].flags;
+      end := i + 1;
+      while (end < buf.len && buf[end].cluster == buf[i].cluster) {
+        flags = flags | buf[end].flags;
+        end++;
+      }
+      if ((mask & 128) != 0) {
+        if ((flags & 1) != 0) flags = flags & 3;
+        if ((flags & 4) != 0) flags = flags | 3;
+      } else flags = flags & 3;
+      if ((mask & 64) == 0) flags = flags & 5;
+      for (j := i; j < end; j++) buf[j].flags = flags;
+      i = end;
+    }
+  }
+}
+
+impl<'a> Buffer<'a> {
+  // Rebuild after edits so reversing or mutating the input also updates the
+  // source text. The explicit cluster array preserves application indices.
+  fn encode(self: &mut Self) -> Result<bool, ShapeError> {
+    if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
+    self.text.clear();
+    self.clusters.clear();
+    n := self.items.len();
+    match self.clusters.reserve(n) {
+      .Ok(_) => {},
+      .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+    };
+    for (i: usize = 0; i < n; i++) {
+      glyph := self.items.asSlice()[i];
+      cp := glyph.codepoint;
+      if (cp > 0x10ffff || !utf8.isScalar((u32)cp)) return .Err(.InvalidUtf8);
+      match utf8.append(&mut self.text, (u32)cp) {
+        .Ok(_) => {},
+        .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+      };
+      match self.clusters.push(glyph.cluster) {
+        .Ok(_) => {},
+        .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+      };
+    }
+    return .Ok(true);
+  }
+
+  // Keep the input intact on failure. The tail of the same allocation is
+  // scratch space for shaping, including decompositions and substitutions.
+  fn execute(self: &mut Self, font: &Font, plan: &Plan) -> Result<Run, ShapeError> {
+    n := self.len();
+    limit: usize = n > 4194303 ? 1073741823 : n * 256;
+    if (limit < 65536) limit = 65536;
+    if (limit > 1073741823 - n) limit = 1073741823 - n;
+    room := self.capacity() - n;
+    if (room > n * 2) room = n * 2;
+    if (room < n) room = n;
+    if (room < 16) room = 16;
+    if (room > limit) room = limit;
+    while (true) {
+      _ := try self.setLength(n + room);
+      result := shapeWithClusters(font, plan, self.text.asStr(), self.clusters.asSlice(), self.items.asMutSlice()[n..]);
+      match result {
+        .Ok(run) => {
+          buf := self.items.asMutSlice();
+          for (i: usize = 0; i < run.len; i++) buf[i] = buf[n + i];
+          self.items.truncate(run.len);
+          self.contentType = .Glyphs;
+          self.havePositions = true;
+          self.successful = run.successful;
+          return .Ok(run);
+        },
+        .Err(e) => {
+          self.items.truncate(n);
+          if (e != .BufferFull) {
+            if (e == .OutOfMemory || e == .WorkLimit) self.successful = false;
+            return .Err(e);
+          }
+          if (room >= limit) { self.successful = false; return .Err(.WorkLimit); }
+          room = room > limit / 2 ? limit : room * 2;
+        },
+      };
+    }
+    return .Err(.WorkLimit);
+  }
+
+  /// Unspecified script and direction inherit the plan's segment. Explicit
+  /// values must agree, including for versioned OpenType tags such as dev2.
+  /// Non-default buffer flags, cluster level, fallback glyphs and context
+  /// apply to this run only. A trace callback can see repeated stages if the
+  /// output has to grow.
+  pub fn shapeWithPlan(self: &mut Self, font: &Font, plan: &Plan) -> Result<Run, ShapeError> {
+    if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
+    direction := self.options.direction;
+    if (direction != .Auto) {
+      vertical := direction == .TopToBottom || direction == .BottomToTop;
+      backward := direction == .RightToLeft || direction == .BottomToTop;
+      if (vertical != plan.vertical || backward != plan.backward) return .Err(.PlanMismatch);
+    }
+    script := self.script();
+    if (script == 0 && self.options.script.len > 0) return .Err(.InvalidOptions);
+    if (script != 0 && iso(otScript(script)) != iso(plan.script)) return .Err(.PlanMismatch);
+    _ := try self.encode();
+    o := &self.options;
+    invisible := match o.invisibleGlyph { .Some(_) => true, .None => false, };
+    tracing := match o.trace { .Some(_) => true, .None => false, };
+    if (o.preLen == 0 && o.postLen == 0 && o.bufferFlags == 0 && o.clusterLevel == 0
+      && !o.useSelectorFallback && !invisible && !tracing) return self.execute(font, plan);
+    local := *plan;
+    if (o.bufferFlags != 0) local.bufferFlags = o.bufferFlags;
+    if (o.clusterLevel != 0) local.clusterLevel = o.clusterLevel;
+    if (o.preLen != 0) { local.preContext = o.preContext; local.preLen = o.preLen; }
+    if (o.postLen != 0) { local.postContext = o.postContext; local.postLen = o.postLen; }
+    if (invisible) local.invisibleGlyph = o.invisibleGlyph;
+    if (o.useSelectorFallback) { local.useSelectorFallback = true; local.notFoundSelector = o.notFoundSelector; }
+    if (tracing) { local.trace = o.trace; local.traceContext = o.traceContext; }
+    return self.execute(font, &local);
+  }
+
+  pub fn shape(self: &mut Self, font: &Font) -> Result<Run, ShapeError> {
+    _ := try self.encode();
+    plan := match makePlanFor(font, &self.options, self.text.asStr()) {
+      .Some(p) => p,
+      .None => { return .Err(.InvalidOptions); },
+    };
+    self.guessSegmentProperties();
+    return self.execute(font, &plan);
+  }
+}

@@ -4,24 +4,35 @@ Selected ports of [Silk modules at f87d615](https://github.com/silk-lang/modules
 
 ## Quick start
 
-The compiler and its bundled standard library are enough for the web and rendering examples. These commands were tested on Linux x86-64. Run from this checkout.
+Run from this checkout on Linux x86-64. The pinned compiler can build the Loom example with its bundled standard library.
 
 ```sh
 curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 72-275ca8f85268
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
-vel task render fonts
 vel task render svg
 ```
 
-[The Loom example](loom/example.vel) produces a self-contained HTML page with navigation, native disclosure controls, SVG, a code block and a light/dark theme. It works as a local file. The two render commands write `build/type.png` and `build/illustration.png` respectively.
+Font shaping needs the Unicode modules merged after release 72. Use a Vel build with its matching recent standard library, or pair release 72 with the tested standard library in a local directory. This also applies to the integration, webfont and full test suites.
+
+```sh
+git clone https://github.com/silk-lang/vel.git build/vel-src
+git -C build/vel-src checkout --detach 38ee01663b1184fbc369aef614c7be801a606ff3
+mkdir -p build/font-tools/bin build/font-tools/lib/vel
+cp -L "$(command -v vel)" build/font-tools/bin/vel
+ln -s "$PWD/build/vel-src/stdlib" build/font-tools/lib/vel/stdlib
+export PATH="$PWD/build/font-tools/bin:$PATH"
+vel task render fonts
+```
+
+[The Loom example](loom/example.vel) produces a self-contained HTML page with navigation, native disclosure controls, SVG, a code block and a light/dark theme. It works as a local file. The SVG renderer writes `build/illustration.png` and the font renderer writes `build/type.png`.
 
 ## Libraries
 
 | Import | Coverage |
 |---|---|
 | [layout](layout/) | Block, flexbox, grid, positioning, intrinsic measurements, line breaking and cached reflow |
-| [fonts](fonts/) | SFNT and TTC parsing, OpenType shaping, face selection, fallback and TrueType outlines |
+| [fonts](fonts/) | SFNT and TTC parsing, OpenType and AAT shaping, complex scripts, variable fonts, face selection, fallback and TrueType outlines |
 | [webfonts](webfonts/) | WOFF 1.0, SFNT pass-through and CSS `@font-face` rules |
 | [svg](svg/) | Static SVG, transforms, curves, fills, strokes, gradients, CSS and CPU rasterization |
 | [loom](loom/) | Static HTML, components, navigation, controls, theme and keyed child reconciliation |

@@ -1,17 +1,21 @@
 # Fonts
 
-Pure Vel ports of the horizontal text path in [Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules). The shaper takes UTF-8 and font bytes and writes glyph IDs, byte clusters, advances and offsets. Optional modules select faces, decode TrueType outlines and append shaped runs to SVG paths.
+Native Vel text shaping based on [Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/shape). The library takes borrowed font bytes and a UTF-8 run and returns glyphs, clusters, advances, offsets and flags. It uses Vel’s Unicode modules. No system fonts, external shaper or FFI are required.
 
-Run from the checkout root. The tests, benchmarks and renderer use the included Noto subsets and need no system fonts.
+Follow the [toolchain setup](../README.md#quick-start) first. Release 72 needs the newer standard library. Run these commands from the repository root with the included font subsets.
 
 ```sh
 vel task check fonts both
 vel task optimized fonts both
 vel task bench fonts both
 vel task render fonts
+vel --root "$PWD" -o build/shape fonts/shape.vel
+build/shape fonts/fixtures/NotoSerif-Regular.subset.ttf 'office AVATAR'
+build/shape fonts/fixtures/NotoSerif-Regular.subset.ttf 'office' --features=-liga --trace
+build/shape fonts/fixtures/RobotoFlex.subset.ttf 'AV' --variations=wght=700 --show-extents
 ```
 
-[The rendering example](render.vel) produces `build/type.png` with the SVG rasterizer and the graphics PNG encoder. It covers Noto Serif ligatures, Noto Sans accented text and Greek.
+[The renderer](render.vel) produces `build/type.png`. The [shape command](shape.vel) accepts a string or `--text-file=PATH`. It defaults to character clusters like the Silk harness. Pass `--utf8-clusters` for byte offsets.
 
 ## Shape text
 
@@ -40,29 +44,53 @@ fn main() -> i32 {
 }
 ```
 
-`parse` borrows the original bytes. Keep them alive and unchanged while the face is in use. Pass a zero-based face index for a TrueType collection. A standalone font uses index zero. The parser accepts raw TrueType and OpenType sfnt files with Unicode cmap format 4, 12 or 13 and horizontal metrics. Unsupported or absent required tables return `.None`. Optional layout tables use checked, table-relative reads.
+`parse` borrows the original bytes. Keep them alive and unchanged for the lifetime of the face and its plans. Pass index zero for a standalone font or a zero-based face index for a collection.
 
-Use one output slot per input byte for a conservative buffer size. Only `glyphs[..shaped.len]` is valid after success. Discard partial output on error. A cluster is a byte offset into the original input, so ligatures and combining marks can share a cluster. Missing characters map to glyph zero. Each position is in font units, with positive Y upwards. Multiply the advance by pixel size and divide by `face.unitsPerEm` to measure a line in pixels.
+Only read `glyphs[..shaped.len]` after success. The library defaults to UTF-8 byte clusters. Several glyphs can share one cluster. Missing characters normally map to glyph zero. Positions default to font units with positive Y upwards. Use `shaped.xAdvance` and `shaped.yAdvance` for the total movement. To measure a horizontal line in pixels, multiply its advance by the pixel size and divide by `face.unitsPerEm`.
 
-For repeated calls, start with `opts := fonts.defaults()`, customize `opts.kerning`, `opts.ligatures`, `opts.marks` and optionally a four-byte `opts.extraFeature` such as `"smcp"`. Set `opts.script` and `opts.language` to OpenType tags where needed. Defaults use `latn` and the default language. Resolve `fonts.makePlan(&face, &opts)` once per face and options combination, then reuse the result with `fonts.shapeWithPlan(&face, &plan, text, glyphs[..])`. For one-off calls with options, use `fonts.shapeWith`.
+Decomposition and substitution can produce more glyphs than the input has bytes. Retry with more space on `.BufferFull` and discard partial output on errors. For growable storage, import `fonts.run_buffer { Buffer }`, create `Buffer.new(a)`, call `pushStr`, then `shape(&face)` and read `glyphData()`. The [buffer](run_buffer.vel) also accepts codepoints, explicit clusters and surrounding context. `clear()` retains capacity and clears segment properties. `reset()` also restores default options.
+
+## Run settings and reuse
+
+- Start with `opts := fonts.defaults()`. Use `fonts.shapeWith(&face, &opts, text, glyphs[..])` for a single call. Set `opts.direction`, `opts.script` and `opts.language` to override inference or select a language system. Itemize mixed-script text and resolve paragraph bidi order before shaping.
+- `fonts.addFeature(&mut opts, "-liga[0:3]")` disables ligatures over a cluster range. `fonts.setVariation(&mut opts, "wght", 700.0)` sets an axis. Both return a success flag. Set `scaled`, `xScale` and `yScale` together for signed output scaling. See [flags](flags.vel) for cluster levels and buffer and glyph masks.
+- `fonts.makePlanFor(&face, &opts, text)` infers the script from the run. `fonts.makePlan(&face, &opts)` defaults to Latin when no script is specified. Reuse the resulting plan with `fonts.shapeWithPlan(&face, &plan, text, glyphs[..])`. The plan owns the settings and feature ranges. `fonts.planMatches(&face, &plan, &opts, text)` checks for safe reuse and returns false for custom callbacks.
+- [Font functions](funcs.vel) override glyph mapping, advances, vertical origins or extents. A trace callback receives a message and a borrowed buffer view. Returning false on a supported start event suppresses that operation. Keep callback state alive during shaping. A growable buffer can retry and repeat trace events.
+- [Serialization](serialize.vel) writes HarfBuzz text to a caller-owned byte buffer. [Separation queries](separable.vel) inspect lookups for context across a cut, including lookups that reach across spaces.
 
 ## Coverage and limits
 
-| Module | What works |
+| Area | Coverage |
 | --- | --- |
-| `fonts` | UTF-8 validation, NFC composition of covered combining sequences, glyph mapping, hmtx metrics, GDEF classes and lookup filters, script and language selection, legacy horizontal kern format 0 |
-| GSUB | Single and ligature substitutions, format 3 contextual and chained rules with nested single substitutions, extension wrappers |
-| GPOS | Single adjustments, exact and class pairs, mark-to-base, mark-to-ligature and mark-to-mark attachment, extension wrappers |
+| OpenType | GDEF filters, GSUB and GPOS including contextual, chained, extension, variation and wide lookups, cursive and mark attachment, device adjustments |
+| Scripts | Arabic and Syriac joining, Hebrew, Hangul, Indic, Khmer, Myanmar, Thai, Lao and the Universal Shaping Engine |
+| Apple Advanced Typography | `morx`, `mort`, `kerx`, `kern` and `trak` |
+| Text and metrics | Normalization, variation selectors, fallback marks and substitutions, all four directions and cluster levels, horizontal and vertical metrics, variable advances and TrueType deltas |
 | `fonts.faces` | `describe` reads static style metadata and registered variable axis ranges. `matchFamily` compares Unicode and Windows family name records, folds ASCII case, and ranks by CSS Fonts 4 width, style and weight. `select` also accepts explicit face descriptors |
 | `fonts.collection` | `chain` resolves named families in priority order. `nextRun` selects maximal byte spans by coverage, falling back through remaining faces in input order. Combining marks with nonzero combining class, joiners, variation selectors and emoji modifiers stay with the preceding face |
 | `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic contours to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
 | `fonts.vector` | `appendRun` adds SVG segments with scaling, pen advances, placement and Y inversion around the baseline |
 
-The shaper supports horizontal left-to-right runs. Complex-script shaping, bidi resolution, AAT state machines, complete Unicode segmentation, device adjustments and arbitrary contextual rules remain outside this port. Unimplemented lookup types are skipped. There are limits of 128 selected lookups per table and 8,192 feature lookup references. Normalized input uses caller storage. Composing a non-NFC sequence can allocate a temporary buffer. Invalid UTF-8, insufficient output, excessive plan size and normalization allocation failures are reported through `ShapeError`.
+Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature lookup references per table, 64 user features, 64 variation axes, 64 bytes of language and five context scalars on each side. Check `Run.successful` when enforcing work limits. A bounded run may return partial results. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 
-Face matching reports axis values and suggested synthetic styles. Rendering uses the default font instance. CFF/CFF2 outline drawing, variation deltas, hinting, color glyphs, WOFF decoding and platform font discovery are unavailable. Outline loading allows 64 levels, 4,096 glyph visits and 65,536 points per glyph. Path output may contain a prefix on sink failure. Use trusted fonts.
+`fonts.glyf.loadAt` accepts variation coordinates. The SVG renderer uses the default instance. CFF/CFF2 outline drawing, hinting, color glyph rendering and platform font discovery are outside this module. See [webfonts](../webfonts/) for WOFF 1.0.
 
-## Verification
+## Verify against Silk
+
+The [corpus runner](suite.vel) compares serialized glyph output byte for byte with every record in Silk’s unmodified `shaping.bin`. It needs the matching HarfRust fixture files. From this checkout, use a separate reference clone.
+
+```sh
+git clone https://github.com/silk-lang/modules.git build/silk-modules
+git -C build/silk-modules checkout --detach f87d6157f4d38a09894a14c2003acfd984765eb7
+git -C build/silk-modules submodule update --init lib/fonts/modules/shape/test-data/harfrust
+base=build/silk-modules/lib/fonts/modules/shape
+vel task shaping "$base/tests/shaping.bin" "$base/test-data/harfrust/harfrust" both debug
+vel task shaping "$base/tests/shaping.bin" "$base/test-data/harfrust/harfrust" both full
+```
+
+The pinned [HarfRust revision](https://github.com/harfbuzz/harfrust/tree/1503ff054384cc1d6a701b5ffbdc2f24118a2790) supplies the fonts. No Rust build is needed. All 6,090 portable cases run without a skip list. The Silk corpus excludes 129 cases requiring Apple system fonts.
+
+`debug` uses `-O0` and `release` uses `-O3`. Both run four long-input regressions, six work-limit checks, eight trace integrations and 120 malformed inputs in addition to the corpus. `full` uses `-O3` and expands the malformed checks to 11,546 probes across 502 fonts. Choose `direct`, `llvm` or `both`.
 
 [Tests](tests.vel) compare clusters and positions with HarfBuzz 15.0.0 reference values. The checks include an aggregate fingerprint over all 9,025 printable ASCII pairs in each font and fontTools point fingerprints across all 931 glyphs. Additional cases cover invalid input, fallback, CSS font selection, composite transforms, path commands and pixel placement.
 
@@ -70,4 +98,4 @@ Face matching reports axis values and suggested synthetic styles. Rendering uses
 
 ## Sources and licenses
 
-The Vel modules adapt Silk's `parse`, `shape`, `outline`, `faces` and `collection` sources. See [Fontations MIT](LICENSE-MIT), [Apache 2.0](LICENSE-APACHE) and [HarfBuzz / harfrust MIT](LICENSE-shape) notices. The Noto Sans and Noto Serif subsets are unchanged copies from [Silk's test-support fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/test-support/fonts), distributed under the [SIL Open Font License](fixtures/Noto-LICENSE-OFL.txt).
+The Vel modules adapt Silk's `parse`, `shape`, `outline`, `faces` and `collection` sources. See [Fontations MIT](LICENSE-MIT), [Apache 2.0](LICENSE-APACHE) and [HarfBuzz / harfrust MIT](LICENSE-shape) notices. The Noto Sans, Noto Serif and Roboto Flex subsets are unchanged copies from [Silk's test-support fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/test-support/fonts), distributed under the SIL Open Font License for [Noto](fixtures/Noto-LICENSE-OFL.txt) and [Roboto Flex](fixtures/RobotoFlex-LICENSE-OFL.txt).

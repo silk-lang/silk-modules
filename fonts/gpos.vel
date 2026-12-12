@@ -1,9 +1,26 @@
-// Adapted from font-shape/src/ot.silk (GPOS) and aat_kern.silk (kern).
+// Adapted from Silk font-shape/src/ot.silk. Parent links are 1-based,
+// with zero for unattached glyphs.
 import fonts.buffer { Glyph }
-import fonts.parse { Font, advance }
-import fonts.plan { Plan }
+import fonts.parse { Font }
+import fonts.plan { Plan, stepValue }
 import fonts.lookup { Lookup, lookup, ignored, readSubtable }
-import fonts.view { word, longWord, signedWord, fits, sub, coverage, glyphClass }
+import fonts.view { word, longWord, signedWord, fits, sub, coverage, glyphClass, wide, subWide }
+import fonts.context { Match, find, markUnsafe }
+import fonts.variations
+import fonts.funcs
+import fonts.gpos_scale as scale
+import fonts.aat
+import fonts.gpos_fallback as fallback
+import fonts.trace
+
+fn clamp(n: i64) -> i32 {
+  if (n > 2147483647) return 2147483647;
+  if (n < -2147483648) return -2147483648;
+  return (i32)n;
+}
+
+fn plus(a: i32, b: i32) -> i32 { return clamp((i64)a + (i64)b); }
+fn minus(a: i32, b: i32) -> i32 { return clamp((i64)a - (i64)b); }
 
 // Each set bit in the low byte contributes one signed word or device offset.
 fn valueSize(format: usize) -> usize {
@@ -13,135 +30,455 @@ fn valueSize(format: usize) -> usize {
   return ((halves + (halves >> 4)) & 15) * 2;
 }
 
-fn adjust(t: str, pos: usize, format: usize, g: &mut Glyph) {
+fn adjust(font: &Font, plan: &Plan, t: str, pos: usize, format: usize, g: &mut Glyph) -> bool {
+  // Fast path for the common pair format.
+  if (format == 4) {
+    if (plan.vertical) return false;
+    delta := signedWord(t, pos);
+    g.xAdvance = plus(g.xAdvance, scale.units(font, plan, false, delta));
+    return delta != 0;
+  }
+  changed := false;
   cursor := pos;
-  if ((format & 1) != 0) {
-    g.xOffset = g.xOffset + signedWord(t, cursor);
-    cursor = cursor + 2;
+  for (bit: usize = 1; bit <= format && bit <= 128; bit *= 2) {
+    if ((format & bit) == 0) continue;
+    axis := bit > 8 ? bit / 16 : bit;
+    if ((axis != 4 || !plan.vertical) && (axis != 8 || plan.vertical)) {
+      y := axis == 2 || axis == 8;
+      d := bit > 8 ? scale.fractional(font, plan, y, variations.deviceFixed(font, &plan.coords, sub(t, cursor), plan.ppem))
+                   : scale.units(font, plan, y, signedWord(t, cursor));
+      if (axis == 1) g.xOffset = plus(g.xOffset, d);
+      else if (axis == 2) g.yOffset = plus(g.yOffset, d);
+      else if (axis == 4) g.xAdvance = plus(g.xAdvance, d);
+      else g.yAdvance = minus(g.yAdvance, d);
+      if (d != 0) changed = true;
+    }
+    cursor += 2;
   }
-  if ((format & 2) != 0) {
-    g.yOffset = g.yOffset + signedWord(t, cursor);
-    cursor = cursor + 2;
-  }
-  if ((format & 4) != 0) g.xAdvance = g.xAdvance + signedWord(t, cursor);
+  return changed;
 }
 
-fn single(t: str, index: usize, g: &mut Glyph) -> bool {
-  format := word(t, 0);
-  vf := word(t, 4);
+// Extended formats use three-byte glyphs and array counts, but four-byte
+// offsets to the principal coverage and class tables.
+struct Header {
+  kind: usize,
+  format: usize,
+  start: usize,
+  width: usize,
+  offsetSize: usize,
+  index: usize,
+}
+
+fn single(font: &Font, plan: &Plan, t: str, h: &Header, buf: &mut [Glyph], i: usize) -> bool {
+  vf := word(t, h.start);
   size := valueSize(vf);
-  pos: usize = 6;
-  if (format == 2 && index < word(t, 6)) pos = 8 + index * size;
-  else if (format != 1) return false;
-  if (!fits(t, pos, size)) return false;
-  adjust(t, pos, vf, g);
+  pos := h.start + 2;
+  if (h.format == 2) {
+    if (h.index >= wide(t, pos, h.width)) return false;
+    pos += h.width + h.index * size;
+  } else if (h.format != 1) return false;
+  if (vf > 255 || !fits(t, pos, size)) return false;
+  _ := trace.indexed(plan, buf, "positioning glyph at ", i, "");
+  _ := adjust(font, plan, t, pos, vf, &mut buf[i]);
+  _ := trace.indexed(plan, buf, "positioned glyph at ", i, "");
   return true;
 }
 
-fn pair(t: str, index: usize, buf: &mut [Glyph], i: usize, j: usize) -> bool {
-  format := word(t, 0);
-  vf1 := word(t, 4);
-  vf2 := word(t, 6);
+fn pair(font: &Font, plan: &Plan, t: str, h: &Header, buf: &mut [Glyph], i: usize, j: usize) -> usize {
+  vf1 := word(t, h.start);
+  vf2 := word(t, h.start + 2);
+  if (vf1 > 255 || vf2 > 255) return 0;
   size := valueSize(vf1);
   stride := size + valueSize(vf2);
   right := buf[j].id;
   values := t;
+  at := h.start + 4;
   pos: usize = 0;
-  if (format == 1) {
-    if (index >= word(t, 8)) return false;
-    values = sub(t, 10 + index * 2);
-    count := word(values, 0);
+  if (h.format == 1) {
+    w := h.width;
+    if (h.index >= wide(t, at, w)) return 0;
+    values = subWide(t, at + w + h.index * w, w);
+    count := wide(values, 0, w);
+    if (!fits(values, w, count * (stride + w))) return 0;
     lo: usize = 0;
     hi := count;
-    if (!fits(values, 2, count * (stride + 2))) return false;
     while (lo < hi) {
       mid := (lo + hi) / 2;
-      if (word(values, 2 + mid * (stride + 2)) < right) lo = mid + 1;
+      if (wide(values, w + mid * (stride + w), w) < right) lo = mid + 1;
       else hi = mid;
     }
-    pos = 2 + lo * (stride + 2);
-    if (lo == count || word(values, pos) != right) return false;
-    pos = pos + 2;
-  } else if (format == 2) {
-    row := glyphClass(sub(t, 8), buf[i].id);
-    col := glyphClass(sub(t, 10), right);
-    width := word(t, 14);
-    if (row >= word(t, 12) || col >= width) return false;
+    pos = w + lo * (stride + w);
+    if (lo == count || wide(values, pos, w) != right) {
+      markUnsafe(buf, i, j + 1, 2);
+      return 0;
+    }
+    pos += w;
+  } else if (h.format == 2) {
+    off := h.offsetSize;
+    row := glyphClass(subWide(t, at, off), buf[i].id);
+    col := glyphClass(subWide(t, at + off, off), right);
+    at += 2 * off;
+    width := word(t, at + 2);
+    if (row >= word(t, at) || col >= width) return 0;
     cell := row * width + col;
-    if (stride != 0 && cell > t.len / stride) return false;
-    pos = 16 + cell * stride;
-  } else return false;
-  if (!fits(values, pos, stride)) return false;
-  adjust(values, pos, vf1, &mut buf[i]);
-  if (vf2 != 0) adjust(values, pos + size, vf2, &mut buf[j]);
+    if (stride != 0 && cell > t.len / stride) return 0;
+    pos = at + 4 + cell * stride;
+  } else return 0;
+  if (!fits(values, pos, stride)) return 0;
+  _ := trace.pair(plan, buf, "try kerning glyphs at ", i, ",", j, "");
+  changed := adjust(font, plan, values, pos, vf1, &mut buf[i]);
+  if (vf2 != 0 && adjust(font, plan, values, pos + size, vf2, &mut buf[j])) changed = true;
+  markUnsafe(buf, i, j + 1, changed ? 3 : 2);
+  if (changed) { _ := trace.pair(plan, buf, "kerned glyphs at ", i, ",", j, ""); }
+  _ := trace.pair(plan, buf, "tried kerning glyphs at ", i, ",", j, "");
+  return vf2 == 0 ? j : j + 1;
+}
+
+struct Anchor {
+  x: i32,
+  y: i32,
+  valid: bool,
+}
+
+fn anchor(font: &Font, plan: &Plan, data: str) -> Anchor {
+  p: Anchor = {};
+  format := word(data, 0);
+  if (format == 0 || format > 3 || data.len < 6) return p;
+  p.valid = true;
+  p.x = signedWord(data, 2);
+  p.y = signedWord(data, 4);
+  if (format == 3 || plan.scaled) {
+    p.x = scale.fractional(font, plan, false, (i64)p.x * 65536 + variations.deviceFixed(font, &plan.coords, format == 3 ? sub(data, 6) : "", plan.ppem));
+    p.y = scale.fractional(font, plan, true, (i64)p.y * 65536 + variations.deviceFixed(font, &plan.coords, format == 3 ? sub(data, 8) : "", plan.ppem));
+  }
+  return p;
+}
+
+fn skipped(l: &Lookup, g: &Glyph) -> bool {
+  return ignored(l, g) || (g.ignorable && !g.substituted);
+}
+
+fn spend(budget: &mut usize) -> bool {
+  if (*budget == 0) return false;
+  *budget = *budget - 1;
   return true;
 }
 
-fn validAnchor(anchor: str) -> bool {
-  kind := word(anchor, 0);
-  return kind >= 1 && kind <= 3 && anchor.len >= 6;
+fn previous(l: &Lookup, buf: &[Glyph], i: usize, budget: &mut usize) -> usize {
+  j := i;
+  while (j > 0 && spend(budget)) {
+    j--;
+    if (!skipped(l, &buf[j])) return j;
+  }
+  return buf.len;
 }
 
-// The anchor delta is local to the base. Resolve the parent chain only
-// after later pair lookups have had a chance to change the pen position.
-fn attach(t: str, kind: usize, l: &Lookup, index: usize, buf: &mut [Glyph], i: usize) -> bool {
-  if (i == 0 || word(t, 0) != 1) return false;
-  parent := i;
-  while (parent > 0) {
-    parent--;
-    if (kind == 6) {
-      if (!ignored(l, &buf[parent])) break;
-    } else if (buf[parent].glyphClass != 3) break;
+// Reverse existing cursive links before reparenting a glyph so that earlier
+// connections remain consistent when two lookups join in opposite directions.
+fn reverseChain(buf: &mut [Glyph], i: usize, parent: usize, vertical: bool, depth: usize) {
+  if (depth > 64 || !buf[i].cursive || buf[i].attachedTo == 0) return;
+  other := buf[i].attachedTo - 1;
+  buf[i].attachedTo = 0;
+  if (other == parent || other >= buf.len) return;
+  reverseChain(buf, other, parent, vertical, depth + 1);
+  if (vertical) buf[other].xOffset = minus(0, buf[i].xOffset);
+  else buf[other].yOffset = minus(0, buf[i].yOffset);
+  buf[other].attachedTo = i + 1;
+  buf[other].cursive = true;
+}
+
+fn cursive(font: &Font, plan: &Plan, t: str, h: &Header, l: &Lookup, buf: &mut [Glyph], i: usize, budget: &mut usize) -> bool {
+  w := h.width;
+  count := wide(t, h.start, w);
+  if (h.index >= count) return false;
+  entry := anchor(font, plan, subWide(t, h.start + w + h.index * w * 2, w));
+  if (!entry.valid) return false;
+  prev := previous(l, buf, i, budget);
+  if (prev == buf.len) {
+    markUnsafe(buf, 0, i + 1, 2);
+    return false;
   }
-  if (kind == 6) {
-    if (buf[parent].glyphClass != 3 || ignored(l, &buf[parent])) return false;
-  } else if (buf[parent].glyphClass == 3) return false;
-  base := coverage(sub(t, 4), buf[parent].id);
+  index := coverage(subWide(t, 2, h.offsetSize), buf[prev].id);
+  if (index < 0 || (usize)index >= count) return false;
+  exit := anchor(font, plan, subWide(t, h.start + 2 * w + (usize)index * w * 2, w));
+  if (!exit.valid) {
+    markUnsafe(buf, prev, i + 1, 2);
+    return false;
+  }
+  _ := trace.pair(plan, buf, "cursive attaching glyph at ", prev, " to glyph at ", i, "");
+
+  if (plan.vertical) {
+    if (plan.backward) {
+      d := plus(exit.y, buf[prev].yOffset);
+      buf[prev].yAdvance = minus(buf[prev].yAdvance, d);
+      buf[prev].yOffset = minus(buf[prev].yOffset, d);
+      buf[i].yAdvance = entry.y;
+    } else {
+      buf[prev].yAdvance = plus(exit.y, buf[prev].yOffset);
+      d := plus(entry.y, buf[i].yOffset);
+      buf[i].yAdvance = minus(buf[i].yAdvance, d);
+      buf[i].yOffset = minus(buf[i].yOffset, d);
+    }
+  } else if (plan.backward) {
+    d := plus(exit.x, buf[prev].xOffset);
+    buf[prev].xAdvance = minus(buf[prev].xAdvance, d);
+    buf[prev].xOffset = minus(buf[prev].xOffset, d);
+    buf[i].xAdvance = plus(entry.x, buf[i].xOffset);
+  } else {
+    buf[prev].xAdvance = plus(exit.x, buf[prev].xOffset);
+    d := plus(entry.x, buf[i].xOffset);
+    buf[i].xAdvance = minus(buf[i].xAdvance, d);
+    buf[i].xOffset = minus(buf[i].xOffset, d);
+  }
+
+  rtl := (l.flags & 1) != 0;
+  child := rtl ? prev : i;
+  parent := rtl ? i : prev;
+  shift := plan.vertical ? minus(entry.x, exit.x) : minus(entry.y, exit.y);
+  if (!rtl) shift = minus(0, shift);
+  reverseChain(buf, child, parent, plan.vertical, 0);
+  buf[child].cursive = true;
+  buf[child].attachedTo = i - prev <= (rtl ? 32767 : 32768) ? parent + 1 : 0;
+  if (plan.vertical) buf[child].xOffset = shift;
+  else buf[child].yOffset = shift;
+  if (buf[parent].attachedTo == child + 1) {
+    buf[parent].attachedTo = 0;
+    if (plan.vertical) buf[parent].xOffset = 0;
+    else buf[parent].yOffset = 0;
+  }
+  _ := trace.pair(plan, buf, "cursive attached glyph at ", prev, " to glyph at ", i, "");
+  markUnsafe(buf, prev, i + 1, 3);
+  return true;
+}
+
+// Marks inherit the base's cross-stream displacement at attachment time.
+// The main-stream component is resolved later, once all advances are final.
+fn crossOffset(buf: &[Glyph], parent: usize, vertical: bool) -> i32 {
+  i := parent;
+  offset: i32 = 0;
+  for (depth: usize = 0; i < buf.len && depth < 100; depth++) {
+    offset = plus(offset, vertical ? buf[i].xOffset : buf[i].yOffset);
+    if (!buf[i].cursive || buf[i].attachedTo == 0) break;
+    i = buf[i].attachedTo - 1;
+  }
+  return offset;
+}
+
+// A stack of marks can reach 32,768 glyphs. Remember the preceding
+// non-mark and the already flagged span across successive attachments.
+// Neither the glyph classes nor the clusters change during GPOS.
+struct MarkScan {
+  examined: usize,
+  afterBase: usize,
+  flaggedFrom: usize,
+  flaggedEnd: usize,
+  leastCluster: usize,
+}
+
+fn attachmentBase(t: str, h: &Header, l: &Lookup, buf: &[Glyph], i: usize, scan: &mut MarkScan, budget: &mut usize) -> usize {
+  props := *l;
+  props.flags = h.kind == 6 ? props.flags & 0xfff1 : 8;
+  bases := subWide(t, h.start, h.offsetSize);
+  j := i;
+  if (h.kind != 6) {
+    if (i < scan.examined) scan.examined = 0;
+    while (j > scan.examined && buf[j-1].glyphClass == 3 && spend(budget)) j--;
+    if (j == scan.examined && j != 0) j = scan.afterBase;
+    scan.examined = i;
+    scan.afterBase = j;
+  }
+  while (j > 0 && spend(budget)) {
+    j--;
+    g := &buf[j];
+    if (ignored(&props, g) || (g.ignorable && !g.ligated)) continue;
+    if (h.kind == 6) {
+      if (g.glyphClass != 3) break;
+      if (g.ligatureId == buf[i].ligatureId) {
+        if (g.ligatureId != 0 && g.component != buf[i].component) break;
+      } else if (!(g.ligatureId != 0 && g.component == 0)
+          && !(buf[i].ligatureId != 0 && buf[i].component == 0)) break;
+    } else if (g.multiplied && g.component != 0) {
+      // Prefer the first component of a multiple substitution unless a
+      // subsequent component has its own anchor.
+      if (h.kind == 4 && j > 0) {
+        prev := &buf[j - 1];
+        if (prev.glyphClass == 3 || !prev.multiplied || prev.ligatureId != g.ligatureId
+            || prev.component + 1 != g.component) return j;
+      }
+      if (coverage(bases, g.id) < 0) continue;
+    }
+    return j;
+  }
+  return buf.len;
+}
+
+fn flagMarks(buf: &mut [Glyph], parent: usize, i: usize, scan: &mut MarkScan) {
+  if (scan.flaggedFrom == parent && scan.flaggedEnd == i && buf[i].cluster >= scan.leastCluster) {
+    if (buf[i].cluster > scan.leastCluster) buf[i].flags = buf[i].flags | 3;
+  } else {
+    scan.leastCluster = buf[parent].cluster;
+    for (j := parent + 1; j <= i; j++) {
+      if (buf[j].cluster < scan.leastCluster) scan.leastCluster = buf[j].cluster;
+    }
+    for (j := parent; j <= i; j++) {
+      if (buf[j].cluster != scan.leastCluster) buf[j].flags = buf[j].flags | 3;
+    }
+  }
+  scan.flaggedFrom = parent;
+  scan.flaggedEnd = i + 1;
+}
+
+fn attach(font: &Font, plan: &Plan, t: str, h: &Header, l: &Lookup, buf: &mut [Glyph], i: usize, scan: &mut MarkScan, budget: &mut usize) -> bool {
+  parent := attachmentBase(t, h, l, buf, i, scan, budget);
+  if (parent >= i || i - parent > 32768) return false;
+  w := h.width;
+  off := h.offsetSize;
+  base := coverage(subWide(t, h.start, off), buf[parent].id);
   if (base < 0) return false;
-  marks := sub(t, 8);
-  anchors := sub(t, 10);
-  if (index >= word(marks, 0) || (usize)base >= word(anchors, 0)) return false;
-  width := word(t, 6);
-  col := word(marks, 2 + 4 * index);
+  marks := subWide(t, h.start + off + 2, off);
+  if (h.index >= wide(marks, 0, w)) return false;
+  width := word(t, h.start + off);
+  record := w + h.index * (w + 2);
+  col := word(marks, record);
   if (col >= width) return false;
-  mark := sub(marks, 4 + 4 * index);
+  mark := anchor(font, plan, subWide(marks, record + 2, w));
+  if (!mark.valid) return false;
+  anchors := subWide(t, h.start + 2 * off + 2, off);
+  header := h.kind == 6 ? 2 : w;
   row := (usize)base;
-  if (kind == 5) {
-    anchors = sub(anchors, 2 + row * 2);
+  if (row >= wide(anchors, 0, header)) return false;
+  if (h.kind == 5) {
+    anchors = subWide(anchors, w + row * w, w);
+    header = 2;
     count := word(anchors, 0);
     if (count == 0) return false;
+    row = count - 1;
     part := buf[i].component;
-    row = part > 0 && part <= count ? part - 1 : count - 1;
+    if (part != 0 && part <= count && buf[i].ligatureId != 0
+        && buf[i].ligatureId == buf[parent].ligatureId) row = part - 1;
   }
+  if (row > anchors.len / width) return false;
   cell := row * width + col;
-  if (cell >= anchors.len / 2) return false;
-  anchor := sub(anchors, 2 + cell * 2);
-  if (!validAnchor(mark) || !validAnchor(anchor)) return false;
-  buf[i].xOffset = signedWord(anchor, 2) - signedWord(mark, 2);
-  buf[i].yOffset = signedWord(anchor, 4) - signedWord(mark, 4);
+  if (cell >= anchors.len / w) return false;
+  target := anchor(font, plan, subWide(anchors, header + cell * w, w));
+  if (!target.valid) return false;
+  _ := trace.pair(plan, buf, "attaching mark glyph at ", i, " to glyph at ", parent, "");
+  cross := crossOffset(buf, parent, plan.vertical);
+  buf[i].xOffset = minus(target.x, mark.x);
+  buf[i].yOffset = minus(target.y, mark.y);
+  if (plan.vertical) buf[i].xOffset = plus(buf[i].xOffset, cross);
+  else buf[i].yOffset = plus(buf[i].yOffset, cross);
   buf[i].attachedTo = parent + 1;
+  buf[i].cursive = false;
+  _ := trace.pair(plan, buf, "attached mark glyph at ", i, " to glyph at ", parent, "");
+  flagMarks(buf, parent, i, scan);
   return true;
 }
 
-fn position(l: &Lookup, buf: &mut [Glyph], i: usize) -> usize {
-  if (ignored(l, &buf[i])) return i + 1;
-  for (j: usize = 0; j < l.count; j++) {
+// Zero indicates no subtable matched. A successful lookup returns the first
+// glyph after the consumed inputs, including any skipped marks.
+fn position(font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph], i: usize,
+            depth: usize, scan: &mut MarkScan, budget: &mut usize) -> usize {
+  if (depth > 64 || i >= buf.len || ignored(l, &buf[i]) || !spend(budget)) return 0;
+  for (j: usize = 0; j < l.count && spend(budget); j++) {
     s := readSubtable(l, j, 9);
     t := s.data;
-    hit := coverage(sub(t, 2), buf[i].id);
-    if (hit < 0) continue;
-    index := (usize)hit;
-    if (s.kind == 1 && single(t, index, &mut buf[i])) return i + 1;
-    if (s.kind == 2) {
-      next := i + 1;
-      while (next < buf.len && ignored(l, &buf[next])) next++;
-      if (next < buf.len && pair(t, index, buf, i, next)) {
-        return word(t, 6) == 0 ? next : next + 1;
+    if (s.kind == 7 || s.kind == 8) {
+      m: Match = {};
+      m.positioning = true;
+      if (!find(t, s.kind == 8, l, buf, i, &mut m, budget)) continue;
+      markUnsafe(buf, m.start, m.stop, 3);
+      for (a: usize = 0; a < m.actions && spend(budget); a++) {
+        record := m.offset + 4 * a;
+        slot := word(t, record);
+        if (slot >= m.count) continue;
+        index := word(t, record + 2);
+        nested := lookup(font.gpos, font.gdef, index);
+        _ := trace.pair(plan, buf, "start recursing to lookup ", index, " at ", m.slots[slot], "");
+        _ := position(font, plan, &nested, buf, m.slots[slot], depth + 1, scan, budget);
+        _ := trace.indexed(plan, buf, "end recursing to lookup ", index, "");
       }
+      return m.end;
     }
-    if (s.kind >= 4 && s.kind <= 6 && attach(t, s.kind, l, index, buf, i)) return i + 1;
+    if (s.kind == 0 || s.kind > 6) continue;
+    format := word(t, 0);
+    extended := s.kind <= 2 ? format == 3 || format == 4 : format == 2;
+    offsetSize: usize = extended ? 4 : 2;
+    hit := coverage(subWide(t, 2, offsetSize), buf[i].id);
+    if (hit < 0) continue;
+    if (extended) format = s.kind <= 2 ? format - 2 : 1;
+    h: Header = { s.kind, format, 2 + offsetSize, extended ? 3 : 2, offsetSize, (usize)hit };
+    if (s.kind == 1) {
+      if (single(font, plan, t, &h, buf, i)) return i + 1;
+    } else if (s.kind == 2) {
+      next := i + 1;
+      while (next < buf.len && skipped(l, &buf[next])) {
+        if (!spend(budget)) return 0;
+        next++;
+      }
+      if (next == buf.len) return 0;
+      end := pair(font, plan, t, &h, buf, i, next);
+      if (end != 0) return end;
+    } else if (format == 1) {
+      if (s.kind == 3) {
+        if (cursive(font, plan, t, &h, l, buf, i, budget)) return i + 1;
+      } else if (attach(font, plan, t, &h, l, buf, i, scan, budget)) return i + 1;
+    }
   }
-  return i + 1;
+  return 0;
+}
+
+struct PenSpan {
+  start: usize,
+  end: usize,
+  x: i64,
+  y: i64,
+}
+
+// A mark's displacement depends on final advances. Resolve parents before
+// children and break cycles on entry. Cursive links transfer only the
+// displacement perpendicular to the direction of the run.
+fn resolve(plan: &Plan, buf: &mut [Glyph], i: usize, depth: usize, pen: &mut PenSpan, budget: &mut usize) {
+  if (buf[i].attachedTo == 0 || depth >= 100) return;
+  parent := buf[i].attachedTo - 1;
+  buf[i].attachedTo = 0;
+  if (parent >= buf.len || parent == i) return;
+  resolve(plan, buf, parent, depth + 1, pen, budget);
+  if (buf[i].cursive) {
+    if (plan.vertical) buf[i].xOffset = plus(buf[i].xOffset, buf[parent].xOffset);
+    else buf[i].yOffset = plus(buf[i].yOffset, buf[parent].yOffset);
+    return;
+  }
+
+  if (plan.vertical) buf[i].yOffset = plus(buf[i].yOffset, buf[parent].yOffset);
+  else buf[i].xOffset = plus(buf[i].xOffset, buf[parent].xOffset);
+  start := parent < i ? parent : i;
+  end := parent < i ? i : parent;
+  if (plan.backward) {
+    start++;
+    end++;
+  }
+  if (pen.start != start || pen.end > end) {
+    pen.start = start;
+    pen.end = start;
+    pen.x = 0;
+    pen.y = 0;
+  }
+  if (*budget < end - pen.end) return;
+  *budget = *budget - (end - pen.end);
+  for (k := pen.end; k < end; k++) {
+    pen.x += (i64)buf[k].xAdvance;
+    pen.y += (i64)buf[k].yAdvance;
+  }
+  pen.end = end;
+  x := pen.x;
+  y := pen.y;
+  if ((parent < i) != plan.backward) {
+    x = -x;
+    y = -y;
+  }
+  buf[i].xOffset = clamp((i64)buf[i].xOffset + x);
+  buf[i].yOffset = clamp((i64)buf[i].yOffset + y);
 }
 
 // Legacy horizontal kern format 0 uses a sorted (left, right) key.
@@ -190,30 +527,94 @@ pub fn legacyKern(data: str, buf: &mut [Glyph]) {
   }
 }
 
+// Populate font metrics first. The Myanmar and USE shapers zero mark
+// advances before GPOS. With the default shaper this happens afterwards.
 pub fn apply(font: &Font, plan: &Plan, buf: &mut [Glyph]) -> i64 {
-  marks := false;
+  zero := aat.zeroMarks(font, plan);
+  early := zero && (plan.shaper == 3 || plan.shaper == 4);
+  late := zero && plan.shaper == 0 && plan.script != 0x68616e67 && plan.script != 0x71616167;
+  geometric := aat.fallbackMarks(font, plan);
+  if (!plan.vertical) funcs.advances(&plan.funcs, font, buf);
   for (i: usize = 0; i < buf.len; i++) {
-    buf[i].xAdvance = advance(font, buf[i].id);
-    if (buf[i].glyphClass == 3) marks = true;
+    g := &mut buf[i];
+    if (plan.vertical) {
+      g.yAdvance = scale.advanceY(font, plan, g.id);
+      match plan.funcs.origin {
+        .Some(cb) => {
+          origin := cb(plan.funcs.context, font, g.id);
+          g.xOffset = minus(0, origin.x);
+          g.yOffset = minus(0, origin.y);
+        },
+        .None => {
+          g.xOffset = minus(0, scale.advanceX(font, plan, g.id) / 2);
+          g.yOffset = minus(0, scale.originY(font, plan, g.id, g.yAdvance));
+        },
+      };
+    } else if (!g.customAdvance) g.xAdvance = scale.advanceX(font, plan, g.id);
+    if (!g.substituted && g.codepoint >= 0x2000 && g.codepoint <= 0x3000) {
+      fallback.space(font, plan, g);
+    }
+    if (g.glyphClass == 3) {
+      if (early) {
+        if (geometric && !aat.hasSubstitution(font, plan)) {
+          g.xOffset = minus(g.xOffset, g.xAdvance);
+          g.yOffset = minus(g.yOffset, g.yAdvance);
+        }
+        g.xAdvance = 0;
+        g.yAdvance = 0;
+      }
+    }
   }
-  for (step: usize = 0; step < plan.positions.count; step++) {
-    l := lookup(font.gpos, font.gdef, (usize)plan.positions.index[step]);
-    if (!marks && l.kind >= 4 && l.kind <= 6) continue;
-    i: usize = 0;
-    while (i < buf.len) i = position(&l, buf, i);
+
+  budget := 65536 + 2048 * buf.len;
+  steps := &plan.positions;
+  if (aat.useGpos(font, plan) && trace.table(plan, buf, "start table GPOS", steps.script)) {
+    for (step: usize = 0; step < steps.count && budget > 0; step++) {
+      if (step > 0 && steps.stage[step-1] == steps.stage[step] && steps.index[step-1] == steps.index[step]) continue;
+      index := (usize)steps.index[step];
+      feature := steps.required[step] ? 0 : steps.tags[step];
+      if (!trace.lookup(plan, buf, "start lookup ", index, feature, "")) continue;
+      l := lookup(font.gpos, font.gdef, index);
+      scan: MarkScan = {};
+      i: usize = 0;
+      while (i < buf.len && budget > 0) {
+        next: usize = 0;
+        if (stepValue(plan, true, step, &buf[i]) != 0) {
+          next = position(font, plan, &l, buf, i, 0, &mut scan, &mut budget);
+        }
+        i = next > i ? next : i + 1;
+      }
+      _ := trace.lookup(plan, buf, "end lookup ", index, feature, "");
+    }
+    _ := trace.table(plan, buf, "end table GPOS", steps.script);
   }
-  if (plan.fallbackKern) legacyKern(font.kern, buf);
+  aat.position(font, plan, buf);
+  for (i: usize = 0; i < buf.len; i++) {
+    g := &mut buf[i];
+    hide := g.ignorable && !g.substituted && (plan.bufferFlags & 4) == 0;
+    if (hide || (late && g.glyphClass == 3)) {
+      g.xAdvance = 0;
+      g.yAdvance = 0;
+    }
+    if (hide) {
+      if (plan.vertical) g.yOffset = 0;
+      else g.xOffset = 0;
+    }
+  }
+  remaining := 65536 + 256 * buf.len;
+  pen: PenSpan = {};
+  for (i: usize = 0; i < buf.len; i++) {
+    if (buf[i].attachedTo != 0) resolve(plan, buf, i, 0, &mut pen, &mut remaining);
+  }
+  if (geometric && plan.shaper == 0 && plan.script != 0x74686169 && plan.script != 0x6c616f20
+      && plan.script != 0x6c616f6f && plan.script != 0x71616167
+      && trace.message(plan, buf, "start fallback mark")) {
+    fallback.position(font, plan, buf);
+    _ := trace.message(plan, buf, "end fallback mark");
+  }
   width: i64 = 0;
   for (i: usize = 0; i < buf.len; i++) {
-    if (buf[i].glyphClass == 3) buf[i].xAdvance = 0;
-    if (buf[i].attachedTo > 0) {
-      parent := buf[i].attachedTo - 1;
-      x := buf[parent].xOffset;
-      for (j: usize = parent; j < i; j++) x = x - buf[j].xAdvance;
-      buf[i].xOffset = buf[i].xOffset + x;
-      buf[i].yOffset = buf[i].yOffset + buf[parent].yOffset;
-    }
-    width = width + (i64)buf[i].xAdvance;
+    width += plan.vertical ? (i64)buf[i].yAdvance : (i64)buf[i].xAdvance;
   }
   return width;
 }
