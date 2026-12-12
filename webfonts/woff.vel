@@ -1,0 +1,163 @@
+// WOFF 1.0, adapted from font-web/src/woff.silk. Write directly into the
+// final sfnt layout without an intermediate decompressed table store.
+import webfonts.sfnt as sfnt { Format, Error, HEAD, MAX_FONT_BYTES, align4, fits }
+import std.encoding.endian { readU16Be, readU32Be, writeU16Be, writeU32Be }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import compression { inflateZlib }
+
+const HEADER: usize = 44;
+const ENTRY: usize = 20;
+
+// The WOFF directory is sorted by tag. Its table data may be in a
+// different order. Check all ranges before allocating the output.
+pub fn decodedSize(data: &[u8]) -> Result<usize, Error> {
+  if (data.len < HEADER) return .Err(.Truncated);
+  if (sfnt.detect(data) != Format.Woff) return .Err(.UnknownFormat);
+  kind := sfnt.detect(data[4..]);
+  if (kind != Format.TrueType && kind != Format.OpenType) return .Err(.UnsupportedFormat);
+  declared := (usize)readU32Be(data, 8);
+  if (declared > data.len) return .Err(.Truncated);
+  if (declared != data.len || readU16Be(data, 14) != 0) return .Err(.Malformed);
+  count := (usize)readU16Be(data, 12);
+  if (count == 0 || count > 4095) return .Err(.Malformed);
+  first := HEADER + count * ENTRY;
+  if (first > data.len) return .Err(.Truncated);
+  total := 12 + count * 16;
+  last: u32 = 0;
+  tablesEnd := first;
+  for (i: usize = 0; i < count; i++) {
+    rec := HEADER + i * ENTRY;
+    tag := readU32Be(data, rec);
+    offset := (usize)readU32Be(data, rec + 4);
+    packed := (usize)readU32Be(data, rec + 8);
+    len := (usize)readU32Be(data, rec + 12);
+    if (!fits(data, offset, packed)) return .Err(.Truncated);
+    if (tag <= last || offset < first || offset % 4 != 0 || packed > len) return .Err(.Malformed);
+    if (tag == HEAD && len < 12) return .Err(.Malformed);
+    if (len > MAX_FONT_BYTES - total) return .Err(.TooLarge);
+    total += align4(len);
+    for (j: usize = 0; j < i; j++) {
+      previous := HEADER + j * ENTRY;
+      other := (usize)readU32Be(data, previous + 4);
+      size := (usize)readU32Be(data, previous + 8);
+      if (packed != 0 && size != 0 && offset < other + size && other < offset + packed) return .Err(.Malformed);
+    }
+    if (offset + packed > tablesEnd) tablesEnd = offset + packed;
+    last = tag;
+  }
+  if (total != (usize)readU32Be(data, 16)) return .Err(.Malformed);
+  // Descriptive metadata and private data do not belong in the sfnt.
+  for (field: usize = 24; field <= 36; field += 12) {
+    start := (usize)readU32Be(data, field);
+    size := (usize)readU32Be(data, field + 4);
+    if (field == 24 && (start == 0) != (readU32Be(data, 32) == 0)) return .Err(.Malformed);
+    if (start == 0 && size == 0) continue;
+    if (size == 0 || start < tablesEnd || start % 4 != 0) return .Err(.Malformed);
+    if (!fits(data, start, size)) return .Err(.Truncated);
+    tablesEnd = start + size;
+  }
+  return .Ok(total);
+}
+
+fn write(data: &[u8], target: &mut [u8]) -> Result<usize, Error> {
+  count := (usize)readU16Be(data, 12);
+  sfnt.directory(target, readU32Be(data, 4), count);
+  offset := 12 + count * 16;
+  head: usize = 0;
+  for (i: usize = 0; i < count; i++) {
+    rec := HEADER + i * ENTRY;
+    tag := readU32Be(data, rec);
+    start := (usize)readU32Be(data, rec + 4);
+    packed := (usize)readU32Be(data, rec + 8);
+    len := (usize)readU32Be(data, rec + 12);
+    block := data[start..start + packed];
+    if (packed == len) {
+      for (j: usize = 0; j < len; j++) target[offset + j] = block[j];
+    } else {
+      n := match inflateZlib(block, target[offset..offset + len]) {
+        .Some(size) => size, .None => { return .Err(.Decompression); },
+      };
+      if (n != len) return .Err(.Decompression);
+    }
+    if (tag == HEAD) {
+      head = offset;
+      writeU32Be(target, head + 8, 0);
+    }
+    sum := sfnt.checksum(target[offset..offset + len]);
+    if (sum != readU32Be(data, rec + 16)) return .Err(.Checksum);
+    entry := 12 + i * 16;
+    writeU32Be(target, entry, tag);
+    writeU32Be(target, entry + 4, sum);
+    writeU32Be(target, entry + 8, (u32)offset);
+    writeU32Be(target, entry + 12, (u32)len);
+    for (j := len; j < align4(len); j++) target[offset + j] = 0;
+    offset += align4(len);
+  }
+  if (head != 0) {
+    whole := sfnt.checksum(target);
+    writeU32Be(target, head + 8, (u32)0xb1b0afba - whole);
+  }
+  return .Ok(offset);
+}
+
+pub fn decodeInto(data: &[u8], target: &mut [u8]) -> Result<usize, Error> {
+  size := try decodedSize(data);
+  if (size > target.len) return .Err(.BufferFull);
+  return write(data, target[..size]);
+}
+
+pub fn decode(a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
+  size := try decodedSize(data);
+  out := try sfnt.zeroed(a, size);
+  _ := try write(data, out.asMutBytes());
+  return .Ok(out);
+}
+
+// Store a single sfnt as WOFF without compression. This path is useful for
+// deterministic round trips and does not require a DEFLATE encoder.
+pub fn encodeStored(a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
+  kind := sfnt.detect(data);
+  if (kind != Format.TrueType && kind != Format.OpenType) return .Err(.UnsupportedFormat);
+  if (data.len < 12) return .Err(.Truncated);
+  count := (usize)readU16Be(data, 4);
+  if (count == 0 || count > 4095) return .Err(.Malformed);
+  if (!fits(data, 12, 16 * count)) return .Err(.Truncated);
+  size := HEADER + count * ENTRY;
+  last: u32 = 0;
+  for (i: usize = 0; i < count; i++) {
+    entry := 12 + i * 16;
+    tag := readU32Be(data, entry);
+    start := (usize)readU32Be(data, entry + 8);
+    len := (usize)readU32Be(data, entry + 12);
+    if (tag <= last || (tag == HEAD && len < 12) || start < 12 + 16 * count) return .Err(.Malformed);
+    if (!fits(data, start, len)) return .Err(.Truncated);
+    if (len > MAX_FONT_BYTES - size) return .Err(.TooLarge);
+    size += align4(len);
+    last = tag;
+  }
+  bytes := try sfnt.zeroed(a, size);
+  out := bytes.asMutBytes();
+  writeU32Be(out, 0, 0x774f4646);
+  writeU32Be(out, 4, readU32Be(data, 0));
+  writeU32Be(out, 8, (u32)size);
+  writeU16Be(out, 12, (u16)count);
+  writeU32Be(out, 16, (u32)(size - HEADER - count * ENTRY + 12 + count * 16));
+  writeU16Be(out, 20, 1);
+  offset := HEADER + count * ENTRY;
+  for (i: usize = 0; i < count; i++) {
+    entry := 12 + i * 16;
+    tag := readU32Be(data, entry);
+    start := (usize)readU32Be(data, entry + 8);
+    len := (usize)readU32Be(data, entry + 12);
+    rec := HEADER + i * ENTRY;
+    writeU32Be(out, rec, tag);
+    writeU32Be(out, rec + 4, (u32)offset);
+    writeU32Be(out, rec + 8, (u32)len);
+    writeU32Be(out, rec + 12, (u32)len);
+    writeU32Be(out, rec + 16, sfnt.tableChecksum(tag, data[start..start + len]));
+    for (j: usize = 0; j < len; j++) out[offset + j] = data[start + j];
+    offset += align4(len);
+  }
+  return .Ok(bytes);
+}
