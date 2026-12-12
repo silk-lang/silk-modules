@@ -1,0 +1,37 @@
+# PNG decoding
+
+A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It shares the [compression](../compression) module's CRC-32 and zlib implementation and the [graphics](../graphics) module's premultiplied pixel format.
+
+## Round trip
+
+```vel
+import codec
+import graphics.png
+
+fn main() -> i32 {
+  src: [2]u32 = { 0xff0000ffU, 0x40201080U };
+  bytes: [90]u8 = {};
+  dst: [2]u32 = {};
+  scratch: [9]u8 = {};
+  if (!png.encodePixels(2, 1, src, bytes)) return 1;
+  if (!codec.decode(bytes, dst, scratch)) return 2;
+  if (dst[0] != src[0] || dst[1] != src[1]) return 3;
+  return 0;
+}
+```
+
+For arbitrary inputs, call `codec.inspect(bytes)` to get an `Option<Info>`. It checks framing, CRCs, dimensions, chunk order, animation controls and required buffer sizes. A successful inspection leaves compressed streams and sample validation for decoding.
+
+Supply exactly `info.pixelCount` words and a separate workspace of `info.scratchSize` bytes to `codec.decode`. The output is row-major premultiplied `0xRRGGBBAA`. Failure returns `false` and leaves the pixel buffer intact. The workspace may change. The decoder uses caller storage throughout. A single IDAT chunk is read directly from the input. Multiple data chunks are joined in the workspace.
+
+## Coverage and limits
+
+- All standard PNG color types and legal depths, packed samples, all five filter modes, transparency keys, palette alpha and Adam7 interlacing.
+- APNG returns the first animation frame over transparent pixels on the full canvas. The decoder checks later frame controls and chunk CRCs. It skips decompression of subsequent frames and a separate fallback image. `info.frames` is zero for a static PNG.
+- `info.gamma` and `info.chromaticities` preserve PNG integer units. `info.srgbIntent` contains the rendering intent. For an embedded ICC profile, `codec.decodeProfile(bytes, out)` returns the number of decompressed bytes in `.Some` or `.None` if absent, invalid or too large. Color conversion and ICC interpretation are left to the caller.
+- The input limit is 256 MiB and the canvas limit is 2²⁶ pixels. For files with an ICC profile, the workspace recommendation includes a 16 MiB minimum because PNG omits the uncompressed profile size. A smaller workspace works if both the image data and the profile fit individually. Inflated profiles exceeding 16 MiB are rejected.
+- This module handles PNG and APNG. Other upstream formats such as JPEG are outside this port.
+
+## Verification
+
+Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed inputs including invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
