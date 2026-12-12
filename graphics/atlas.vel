@@ -1,0 +1,293 @@
+// CPU bookkeeping for texture atlases. Within a texture, live entries form
+// a doubly linked list ordered by (shelf y, x). Free rectangles are implicit:
+// removing a tile automatically coalesces gaps, including the last tile of
+// an entire shelf. Links are slot index + 1, with zero denoting the end.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+pub enum Kind : u8 { Monochrome, Subpixel, Polychrome }
+pub enum AtlasError : u8 { EmptyTile, TooLarge, Full, OutOfMemory }
+
+pub struct AtlasOptions {
+  pub textureSize: u32,
+  pub maxTextureSize: u32,
+  pub maxTextures: usize,
+  pub padding: u32,
+};
+
+impl AtlasOptions {
+  pub fn defaults() -> Self {
+    r: AtlasOptions = { 1024, 8192, 4, 0 };
+    return r;
+  }
+}
+
+pub struct TileId { pub index: usize, pub generation: u64, };
+pub struct PixelRect { pub xMin: u32, pub yMin: u32, pub xMax: u32, pub yMax: u32, };
+pub struct AtlasTile { pub id: TileId, pub texture: usize, pub bounds: PixelRect, };
+
+pub struct TextureInfo {
+  pub kind: Kind, pub side: u32, pub tileCount: usize, pub allocatedArea: u64,
+};
+
+struct Texture { info: TextureInfo, first: usize, };
+
+struct Entry {
+  tile: AtlasTile, shelf: u32, prev: usize, next: usize, live: bool, lastUsed: u64,
+};
+
+struct Placement {
+  x: u32, y: u32, shelf: u32, prev: usize,
+};
+
+pub fn shelfHeight(height: u32) -> u32 {
+  step: u32 = 2;
+  while (step < 32 && height > step * 8) step *= 2;
+  if (height > 0xffffffffU - (step - 1)) return 0xffffffffU;
+  return (height + step - 1) / step * step;
+}
+
+fn sideFor(options: AtlasOptions, need: u32) -> u32 {
+  side := options.textureSize;
+  if (side == 0) side = 1;
+  while (side < need) {
+    if (side > options.maxTextureSize / 2) return options.maxTextureSize;
+    side *= 2;
+  }
+  return side > options.maxTextureSize ? options.maxTextureSize : side;
+}
+
+// Prefer a matching occupied bucket. Next split the smallest empty shelf
+// able to hold the bucket. A smaller empty shelf or taller occupied shelf
+// can still take the requested height when the texture is nearly full.
+fn scan(texture: Texture, slots: &[Entry], padding: u32, w: u32, h: u32, relaxed: bool) -> Option<Placement> {
+  side := texture.info.side;
+  if (w > side || h > side) return .None;
+  bucket := shelfHeight(h);
+  if (bucket > side) bucket = side;
+  best: Placement = {};
+  smallest: u32 = 0;
+  next := texture.first;
+  prev: usize = 0;
+  y: u32 = 0;
+  while (true) {
+    row := side;
+    if (next != 0) row = slots[next - 1].tile.bounds.yMin - padding;
+    height := row - y;
+    if (height >= bucket && (smallest == 0 || height < smallest)) {
+      smallest = height;
+      best.y = y;
+      best.shelf = bucket;
+      best.prev = prev;
+    } else if (relaxed && height >= h) {
+      p: Placement = { 0, y, height, prev };
+      return .Some(p);
+    }
+    if (next == 0) break;
+    shelf := slots[next - 1].shelf;
+    x: u32 = 0;
+    while (true) {
+      end := side;
+      if (next != 0 && slots[next - 1].tile.bounds.yMin - padding == row) {
+        end = slots[next - 1].tile.bounds.xMin - padding;
+      }
+      if (shelf >= h && end - x >= w) {
+        p: Placement = { x, row, shelf, prev };
+        if (relaxed || shelf <= bucket) return .Some(p);
+      }
+      if (end == side) break;
+      x = slots[next - 1].tile.bounds.xMax + padding;
+      prev = next;
+      next = slots[next - 1].next;
+    }
+    y = row + shelf;
+  }
+  if (best.shelf != 0) return .Some(best);
+  return .None;
+}
+
+fn findGap(texture: Texture, slots: &[Entry], padding: u32, w: u32, h: u32) -> Option<Placement> {
+  return match scan(texture, slots, padding, w, h, false) {
+    .Some(gap) => .Some(gap),
+    .None => scan(texture, slots, padding, w, h, true),
+  };
+}
+
+pub owned struct Atlas {
+  options: AtlasOptions,
+  textures: Vec<Texture>,
+  slots: Vec<Entry>,
+  removed: Vec<TileId>,
+  firstFree: usize,
+  count: usize,
+  epoch: u64,
+  pinned: bool,
+  finished: u64,
+};
+
+impl Atlas {
+  pub fn new(alloc: AllocRef, options: AtlasOptions) -> Self {
+    a: Atlas = {
+      .options = options,
+      .textures = Vec<Texture>.new(alloc),
+      .slots = Vec<Entry>.new(alloc),
+      .removed = Vec<TileId>.new(alloc),
+    };
+    return a;
+  }
+
+  pub fn tileCount(self: &Self) -> usize { return self.count; }
+  pub fn textureCount(self: &Self) -> usize { return self.textures.len(); }
+  pub fn texture(self: &Self, index: usize) -> Option<TextureInfo> {
+    if (index >= self.textures.len()) return .None;
+    return .Some(self.textures.asSlice()[index].info);
+  }
+  pub fn frame(self: &Self) -> u64 { return self.epoch; }
+  pub fn beginFrame(self: &mut Self) -> u64 {
+    self.epoch++;
+    return self.epoch;
+  }
+  pub fn enableEpochPinning(self: &mut Self, enabled: bool) { self.pinned = enabled; }
+  pub fn setGpuFinishedFrame(self: &mut Self, frame: u64) {
+    if (frame > self.finished) self.finished = frame;
+  }
+  pub fn gpuFinishedFrame(self: &Self) -> u64 { return self.finished; }
+  pub fn evicted(self: &Self) -> &[TileId] { return self.removed.asSlice(); }
+  pub fn clearEvicted(self: &mut Self) { self.removed.clear(); }
+
+  fn live(self: &Self, id: TileId) -> bool {
+    if (id.index >= self.slots.len()) return false;
+    slot := self.slots.asSlice()[id.index];
+    return slot.live && slot.tile.id.generation == id.generation;
+  }
+  pub fn get(self: &Self, id: TileId) -> Option<AtlasTile> {
+    if (!self.live(id)) return .None;
+    return .Some(self.slots.asSlice()[id.index].tile);
+  }
+  pub fn touch(self: &mut Self, id: TileId) -> bool {
+    if (!self.live(id)) return false;
+    self.slots.asMutSlice()[id.index].lastUsed = self.epoch;
+    return true;
+  }
+  pub fn free(self: &mut Self, id: TileId) -> bool {
+    if (!self.live(id)) return false;
+    slots := self.slots.asMutSlice();
+    old := slots[id.index];
+    tex := self.textures.asMutSlice();
+    t := old.tile.texture;
+    if (old.prev == 0) tex[t].first = old.next;
+    else slots[old.prev - 1].next = old.next;
+    if (old.next != 0) slots[old.next - 1].prev = old.prev;
+    p := self.options.padding;
+    r := old.tile.bounds;
+    tex[t].info.allocatedArea -= (u64)(r.xMax - r.xMin + 2 * p) * (u64)(r.yMax - r.yMin + 2 * p);
+    tex[t].info.tileCount--;
+    slots[id.index].live = false;
+    slots[id.index].tile.id.generation++;
+    slots[id.index].next = self.firstFree;
+    self.firstFree = id.index + 1;
+    self.count--;
+    return true;
+  }
+
+  fn place(self: &mut Self, t: usize, gap: Placement, w: u32, h: u32) -> Result<AtlasTile, AtlasError> {
+    if (self.firstFree == 0) {
+      empty: Entry = {};
+      match self.slots.push(empty) { .Ok(_) => {}, .Err(_) => { return .Err(AtlasError.OutOfMemory); } }
+      self.firstFree = self.slots.len();
+    }
+    index := self.firstFree - 1;
+    slots := self.slots.asMutSlice();
+    tex := self.textures.asMutSlice();
+    self.firstFree = slots[index].next;
+    p := self.options.padding;
+    bounds: PixelRect = { gap.x + p, gap.y + p, gap.x + w - p, gap.y + h - p };
+    id: TileId = { index, slots[index].tile.id.generation };
+    tile: AtlasTile = { id, t, bounds };
+    next := tex[t].first;
+    if (gap.prev != 0) next = slots[gap.prev - 1].next;
+    entry: Entry = { tile, gap.shelf, gap.prev, next, true, self.epoch };
+    slots[index] = entry;
+    if (gap.prev == 0) tex[t].first = index + 1;
+    else slots[gap.prev - 1].next = index + 1;
+    if (next != 0) slots[next - 1].prev = index + 1;
+    tex[t].info.tileCount++;
+    tex[t].info.allocatedArea += (u64)w * (u64)h;
+    self.count++;
+    return .Ok(tile);
+  }
+
+  fn canEvict(self: &Self, lastUsed: u64) -> bool {
+    return lastUsed < self.epoch && (!self.pinned || lastUsed <= self.finished);
+  }
+
+  fn oldest(self: &Self, kind: Kind, need: u32) -> Option<TileId> {
+    best := self.epoch;
+    index := self.slots.len();
+    entries := self.slots.asSlice();
+    textures := self.textures.asSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      item := entries[i];
+      if (!item.live || item.lastUsed >= best || !self.canEvict(item.lastUsed)) continue;
+      info := textures[item.tile.texture].info;
+      if (info.kind != kind || info.side < need) continue;
+      best = item.lastUsed;
+      index = i;
+    }
+    if (index == entries.len) return .None;
+    return .Some(entries[index].tile.id);
+  }
+
+  pub fn evictUnusedSince(self: &mut Self, cutoff: u64) -> Result<usize, AtlasError> {
+    count: usize = 0;
+    for (i: usize = 0; i < self.slots.len(); i++) {
+      old := self.slots.asSlice()[i];
+      if (!old.live || old.lastUsed >= cutoff || !self.canEvict(old.lastUsed)) continue;
+      match self.removed.push(old.tile.id) { .Ok(_) => {}, .Err(_) => { return .Err(AtlasError.OutOfMemory); } }
+      _ := self.free(old.tile.id);
+      count++;
+    }
+    return .Ok(count);
+  }
+
+  pub fn allocate(self: &mut Self, kind: Kind, width: u32, height: u32) -> Result<AtlasTile, AtlasError> {
+    if (width == 0 || height == 0) return .Err(AtlasError.EmptyTile);
+    p := self.options.padding;
+    limit := self.options.maxTextureSize;
+    if (width > limit || height > limit || p > (limit - width) / 2 || p > (limit - height) / 2) return .Err(AtlasError.TooLarge);
+    w := width + 2 * p;
+    h := height + 2 * p;
+    need := w > h ? w : h;
+    n: usize = 0;
+    t := self.textures.len();
+    while (t > 0) {
+      t--;
+      texture := self.textures.asSlice()[t];
+      if (texture.info.kind != kind) continue;
+      n++;
+      match findGap(texture, self.slots.asSlice(), p, w, h) {
+        .Some(gap) => { return self.place(t, gap, w, h); },
+        .None => {},
+      }
+    }
+    if (n < self.options.maxTextures) {
+      side := sideFor(self.options, need);
+      info: TextureInfo = { kind, side, 0, 0 };
+      tex: Texture = { info, 0 };
+      match self.textures.push(tex) { .Ok(_) => {}, .Err(_) => { return .Err(AtlasError.OutOfMemory); } }
+      bucket := shelfHeight(h);
+      gap: Placement = { 0, 0, bucket > side ? side : bucket, 0 };
+      last := self.textures.len() - 1;
+      return self.place(last, gap, w, h);
+    }
+    while (true) {
+      id := match self.oldest(kind, need) { .Some(v) => v, .None => { return .Err(AtlasError.Full); } };
+      t = self.slots.asSlice()[id.index].tile.texture;
+      match self.removed.push(id) { .Ok(_) => {}, .Err(_) => { return .Err(AtlasError.OutOfMemory); } }
+      _ := self.free(id);
+      match findGap(self.textures.asSlice()[t], self.slots.asSlice(), p, w, h) {
+        .Some(gap) => { return self.place(t, gap, w, h); }, .None => {},
+      }
+    }
+  }
+}

@@ -1,0 +1,274 @@
+// SVG filter primitives on premultiplied images. The caller supplies both
+// the destination and reusable line storage. Pixels outside the image are clear.
+import graphics.color { premultiply, opacity }
+import graphics.math as m
+import std.num { f64IsFinite }
+
+pub struct Region { pub x0: usize, pub y0: usize, pub x1: usize, pub y1: usize, };
+
+fn valid(width: usize, count: usize) -> bool {
+  return width > 0 && count > 0 && count <= 67108864 && count % width == 0;
+}
+
+// A half-open pixel rectangle. The color argument is straight sRGB.
+pub fn flood(width: usize, pixels: &mut [u32], region: Region, rgba: u32, alpha: u8) -> bool {
+  if (!valid(width, pixels.len)) return false;
+  value := opacity(premultiply(rgba), alpha);
+  height := pixels.len / width;
+  for (y: usize = 0; y < height; y++) {
+    for (x: usize = 0; x < width; x++) {
+      inside := x >= region.x0 && x < region.x1 && y >= region.y0 && y < region.y1;
+      pixels[y * width + x] = inside ? value : 0;
+    }
+  }
+  return true;
+}
+
+pub fn offset(width: usize, out: &mut [u32], src: &[u32], dx: i32, dy: i32) -> bool {
+  if (!valid(width, out.len) || out.len != src.len) return false;
+  height := out.len / width;
+  for (y: usize = 0; y < height; y++) {
+    sy := (i64)y - (i64)dy;
+    for (x: usize = 0; x < width; x++) {
+      sx := (i64)x - (i64)dx;
+      inside := sx >= 0 && sx < (i64)width && sy >= 0 && sy < (i64)height;
+      out[y * width + x] = inside ? src[(usize)sy * width + (usize)sx] : 0;
+    }
+  }
+  return true;
+}
+
+pub struct ColorMatrix { pub v: [20]f64, };
+
+impl ColorMatrix {
+  pub fn identity() -> Self { return ColorMatrix.saturate(1.0); }
+
+  pub fn saturate(s: f64) -> Self {
+    r := 0.213 * (1.0 - s);
+    g := 0.715 * (1.0 - s);
+    b := 0.072 * (1.0 - s);
+    mat: ColorMatrix = {
+      {
+        r + s, g, b, 0.0, 0.0, r, g + s, b, 0.0, 0.0, r, g, b + s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+      }
+    };
+    return mat;
+  }
+
+  pub fn hueRotate(degrees: f64) -> Self {
+    a := m.sineCosine(m.radians(degrees));
+    mat := ColorMatrix.saturate(a.cosine);
+    s := a.sine;
+    mat.v[0] -= 0.213 * s;
+    mat.v[1] -= 0.715 * s;
+    mat.v[2] += 0.928 * s;
+    mat.v[5] += 0.143 * s;
+    mat.v[6] += 0.140 * s;
+    mat.v[7] -= 0.283 * s;
+    mat.v[10] -= 0.787 * s;
+    mat.v[11] += 0.715 * s;
+    mat.v[12] += 0.072 * s;
+    return mat;
+  }
+
+  pub fn luminanceToAlpha() -> Self {
+    mat: ColorMatrix = {};
+    mat.v[15] = 0.2125;
+    mat.v[16] = 0.7154;
+    mat.v[17] = 0.0721;
+    return mat;
+  }
+
+  // The matrix acts on straight channels, including a constant fifth column.
+  pub fn pixel(self: &Self, c: u32) -> u32 {
+    alpha := (f64)(c & 255);
+    inv := alpha == 0.0 ? 0.0 : 1.0 / alpha;
+    r := (f64)(c >> 24)*inv;
+    g := (f64)((c >> 16)&255) * inv;
+    b := (f64)((c >> 8)&255) * inv;
+    a := alpha / 255.0;
+    out: [4]f64 = {};
+    for (i: usize = 0; i < 4; i++) {
+      k := i * 5;
+      v := self.v[k] * r + self.v[k + 1] * g + self.v[k + 2] * b + self.v[k + 3] * a + self.v[k + 4];
+      out[i] = m.min(m.max(v, 0.0), 1.0);
+    }
+    opacityByte := out[3] * 255.0;
+    return ((u32)(out[0] * opacityByte + 0.5) << 24) | ((u32)(out[1] * opacityByte + 0.5) << 16)
+    | ((u32)(out[2] * opacityByte + 0.5) << 8) | (u32)(opacityByte + 0.5);
+  }
+
+  pub fn apply(self: &Self, pixels: &mut [u32]) {
+    for (i: usize = 0; i < pixels.len; i++) pixels[i] = self.pixel(pixels[i]);
+  }
+}
+
+// exp(x) for x <= 0. Underflow is harmless here.
+fn expNegative(x: f64) -> f64 {
+  if (x < -745.0) return 0.0;
+  v := x;
+  halves: usize = 0;
+  while (v < -0.0625) {
+    v *= 0.5;
+    halves++;
+  }
+  term: f64 = 1.0;
+  sum: f64 = 1.0;
+  for (i: usize = 1; i < 12; i++) {
+    term *= v / (f64)i;
+    sum += term;
+  }
+  for (i: usize = 0; i < halves; i++) sum *= sum;
+  return sum;
+}
+
+struct BlurPlan {
+  radius: usize,
+  weights: [13]u32,
+  boxSize: usize,
+};
+
+// A short Gaussian uses a normalized fixed-point kernel. Larger deviations
+// use the three SVG box passes with opposing half-pixel offsets for even d.
+fn plan(sigma: f64) -> BlurPlan {
+  p: BlurPlan = {};
+  if (sigma >= 2.0) {
+    p.boxSize = (usize)(sigma * 3.0 * m.sqrt(m.TAU) * 0.25 + 0.5);
+  } else if (sigma >= 0.1) {
+    while ((f64)p.radius < sigma * 3.0) p.radius++;
+    total: f64 = 0.0;
+    raw: [13]f64 = {};
+    for (i: usize = 0; i <= 2 * p.radius; i++) {
+      x := (f64)i - (f64)p.radius;
+      raw[i] = expNegative(-x * x / (2.0 * sigma * sigma));
+      total += raw[i];
+    }
+    sum: u32 = 0;
+    for (i: usize = 0; i <= 2 * p.radius; i++) {
+      p.weights[i] = (u32)(raw[i] / total * 65536.0 + 0.5);
+      sum += p.weights[i];
+    }
+    p.weights[p.radius] = p.weights[p.radius] + 65536 - sum;
+  }
+  return p;
+}
+
+struct Sum { r: u32, g: u32, b: u32, a: u32, };
+
+impl Sum {
+  fn add(self: &mut Self, c: u32, w: u32) {
+    self.r += (c >> 24)*w;
+    self.g += ((c >> 16)&255) * w;
+    self.b += ((c >> 8)&255) * w;
+    self.a += (c & 255) * w;
+  }
+  fn remove(self: &mut Self, c: u32) {
+    self.r -= c >> 24;
+    self.g -= (c >> 16)&255;
+    self.b -= (c >> 8)&255;
+    self.a -= c & 255;
+  }
+  fn packed(self: &Self, n: u32) -> u32 {
+    h := n / 2;
+    return (((self.r + h) / n) << 24) | (((self.g + h) / n) << 16) | (((self.b + h) / n) << 8) | ((self.a + h) / n);
+  }
+}
+
+struct Line { first: usize, step: usize, count: usize, };
+
+fn boxPass(src: &[u32], a: Line, dst: &mut [u32], b: Line, size: usize, left: usize) {
+  sum: Sum = {};
+  right := size - left;
+  for (i: usize = 0; i < right && i < a.count; i++) sum.add(src[a.first + i * a.step], 1);
+  for (i: usize = 0; i < a.count; i++) {
+    dst[b.first + i * b.step] = sum.packed((u32)size);
+    if (i >= left) sum.remove(src[a.first + (i - left) * a.step]);
+    if (i + right < a.count) sum.add(src[a.first + (i + right) * a.step], 1);
+  }
+}
+
+fn blurAxis(pixels: &mut [u32], scratch: &mut [u32], line: Line, lines: usize, gap: usize, sigma: f64) {
+  p := plan(sigma);
+  d := p.boxSize;
+  if (d == 0 && p.radius == 0) return;
+  tmp: Line = { 0, 1, line.count };
+  for (j: usize = 0; j < lines; j++) {
+    span: Line = { j * gap, line.step, line.count };
+    for (i: usize = 0; i < span.count; i++) scratch[i] = pixels[span.first + i * span.step];
+    if (d > 0) {
+      even: usize = d % 2 == 0 ? 1 : 0;
+      boxPass(scratch, tmp, pixels, span, d, d / 2);
+      boxPass(pixels, span, scratch, tmp, d, d / 2 - even);
+      boxPass(scratch, tmp, pixels, span, d + even, d / 2);
+    } else {
+      for (i: usize = 0; i < span.count; i++) {
+        sum: Sum = {};
+        for (k: usize = 0; k <= 2 * p.radius; k++) {
+          if (i + k >= p.radius && i + k - p.radius < span.count) {
+            sum.add(scratch[i + k - p.radius], p.weights[k]);
+          }
+        }
+        pixels[span.first + i * span.step] = sum.packed(65536);
+      }
+    }
+  }
+}
+
+pub fn gaussianBlur(width: usize, pixels: &mut [u32], scratch: &mut [u32], sigmaX: f64, sigmaY: f64) -> bool {
+  if (!valid(width, pixels.len) || !f64IsFinite(sigmaX) || !f64IsFinite(sigmaY)
+    || sigmaX < 0.0 || sigmaY < 0.0 || sigmaX > 1000000.0 || sigmaY > 1000000.0) return false;
+  height := pixels.len / width;
+  if (scratch.len < width || scratch.len < height) return false;
+  row: Line = { 0, 1, width };
+  column: Line = { 0, width, height };
+  blurAxis(pixels, scratch, row, height, width, sigmaX);
+  blurAxis(pixels, scratch, column, width, 1, sigmaY);
+  return true;
+}
+
+pub enum Morphology : u8 { Erode, Dilate }
+
+fn extreme(a: u32, b: u32, op: Morphology) -> u32 {
+  out: u32 = 0;
+  for (k: u32 = 0; k < 32; k += 8) {
+    x := (a >> k)&255;
+    y := (b >> k)&255;
+    takeX := op == Morphology.Dilate ? x > y : x < y;
+    out |= (takeX ? x : y) << k;
+  }
+  return out;
+}
+
+// After each pass the window contains every sample within 'reach' of the
+// center. Widen it by combining three overlapping windows. A shift <= reach+1
+// keeps the center window in contact with both sides even at image edges.
+fn morphAxis(pixels: &mut [u32], scratch: &mut [u32], line: Line, lines: usize, gap: usize, radius: usize, op: Morphology) {
+  limit := radius > line.count ? line.count : radius;
+  for (j: usize = 0; j < lines; j++) {
+    first := j * gap;
+    reach: usize = 0;
+    while (reach < limit) {
+      shift := limit - reach;
+      if (shift > reach + 1) shift = reach + 1;
+      for (i: usize = 0; i < line.count; i++) scratch[i] = pixels[first + i * line.step];
+      for (i: usize = 0; i < line.count; i++) {
+        left: u32 = i < shift ? 0 : scratch[i - shift];
+        right: u32 = i + shift >= line.count ? 0 : scratch[i + shift];
+        pixels[first + i * line.step] = extreme(scratch[i], extreme(left, right, op), op);
+      }
+      reach += shift;
+    }
+  }
+}
+
+pub fn morphology(width: usize, pixels: &mut [u32], scratch: &mut [u32], rx: usize, ry: usize, op: Morphology) -> bool {
+  if (!valid(width, pixels.len)) return false;
+  height := pixels.len / width;
+  if (rx == 0 || ry == 0) return true;
+  if (scratch.len < width || scratch.len < height) return false;
+  row: Line = { 0, 1, width };
+  column: Line = { 0, width, height };
+  morphAxis(pixels, scratch, row, height, width, rx, op);
+  morphAxis(pixels, scratch, column, width, 1, ry, op);
+  return true;
+}
