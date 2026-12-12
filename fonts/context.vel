@@ -1,6 +1,8 @@
 // Matching shared by contextual and chaining GSUB/GPOS. Positions are
 // indices in the original glyph buffer, including any skipped marks.
 // Layout data stays in the subtable; offset points to its action records.
+import fonts.rules as rules
+import fonts.maps as maps
 import fonts.buffer { Glyph }
 import fonts.lookup { Lookup, ignored }
 import fonts.view { word, wide, subWide, tail, coverage, glyphClass, fits }
@@ -105,6 +107,7 @@ struct Encoding {
   back: usize,
   input: usize,
   ahead: usize,
+  firstKnown: bool,
 }
 
 fn rule(t: str, offset: usize, enc: &Encoding, l: &Lookup, buf: &[Glyph],
@@ -125,7 +128,7 @@ fn rule(t: str, offset: usize, enc: &Encoding, l: &Lookup, buf: &[Glyph],
     pos = pos + 2;
   }
   if (enc.mode == 3) {
-    if (coverage(subWide(t, pos, enc.width), buf[at].id) < 0) return false;
+    if (!enc.firstKnown && coverage(subWide(t, pos, enc.width), buf[at].id) < 0) return false;
     pos = pos + enc.width;
   }
   m.slots[0] = at;
@@ -162,8 +165,159 @@ fn rule(t: str, offset: usize, enc: &Encoding, l: &Lookup, buf: &[Glyph],
   return true;
 }
 
-pub fn find(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
-  matched: &mut Match, budget: &mut usize) -> bool {
+// A lookup can skip marks before it reaches its next candidate. Cache the
+// candidate only if it cannot be a skippable default ignorable: an explicit
+// match on such a glyph takes precedence over skipping it. Limit speculative
+// scans to eight glyphs, then let the ordinary matcher account for the work.
+struct Probe {
+  known: bool,
+  found: bool,
+  cost: usize,
+  at: usize,
+  id: usize,
+}
+
+fn neighbor(l: &Lookup, buf: &[Glyph], at: usize, backwards: bool, perSyllable: bool) -> Probe {
+  p: Probe = {};
+  p.at = at;
+  while (p.cost < 8) {
+    p.cost++;
+    if (backwards) {
+      if (p.at == 0) { p.known = true; break; }
+      p.at--;
+    } else {
+      p.at++;
+      if (p.at >= buf.len) { p.known = true; break; }
+    }
+    g := &buf[p.at];
+    if (perSyllable && g.syllable != buf[at].syllable) { p.known = true; break; }
+    if (ignored(l, g)) continue;
+    if (g.ignorable && !g.substituted) break;
+    p.id = g.id;
+    p.known = true;
+    p.found = true;
+    break;
+  }
+  return p;
+}
+
+fn cost(budget: &mut usize, amount: usize) {
+  *budget = *budget > amount ? *budget - amount : 0;
+}
+
+// A rejected second input would examine the first glyph and all ignored
+// glyphs en route to the next candidate. Preserve the same high-water mark
+// and budget even if the buffer runs out of work partway through that walk.
+fn rejectInput(m: &mut Match, budget: &mut usize, at: usize, p: &Probe, count: usize) {
+  if (m.examined <= at) m.examined = at + 1;
+  if (p.found && *budget >= p.cost && m.examined <= p.at) m.examined = p.at + 1;
+  cost(budget, p.cost + (count - 1) * (1 + p.cost));
+}
+
+fn rejects(p: &Probe, mask: u64) -> bool {
+  return p.known && (!p.found || (mask & rules.bit(p.id)) == 0);
+}
+
+fn coverageMiss(t: str, entry: &rules.Entry, guard: &rules.Guard, cache: &maps.Index,
+  l: &Lookup, buf: &[Glyph], at: usize, m: &mut Match, budget: &mut usize) -> bool {
+  if (maps.coverage(cache, tail(t, (usize)guard.first), buf[at].id) < 0) return true;
+  if (m.examined <= at) m.examined = at + 1;
+  if (guard.inputs > 1) {
+    second := neighbor(l, buf, at, false, m.perSyllable);
+    if (!rejects(&second, entry.seconds)) return false;
+    rejectInput(m, budget, at, &second, 1);
+    return true;
+  }
+  if ((usize)guard.aheadCount > buf.len - at - 1) return true;
+  if (guard.hasBack) {
+    back := neighbor(l, buf, at, true, m.perSyllable);
+    if (!rejects(&back, guard.back)) return false;
+    cost(budget, back.cost);
+    return true;
+  }
+  if (guard.aheadCount > 0) {
+    ahead := neighbor(l, buf, at, false, m.perSyllable);
+    if (!rejects(&ahead, guard.ahead)) return false;
+    cost(budget, ahead.cost);
+    return true;
+  }
+  return false;
+}
+
+fn classValue(t: str, enc: &Encoding, cache: &maps.Index, p: &Probe, table: usize) -> usize {
+  if (enc.mode == 2 && p.found) return maps.glyphClass(cache, tail(t, table), p.id);
+  return p.id;
+}
+
+// Only use a backtrack shortcut when the input was guaranteed to pass.
+// Otherwise the ordinary matcher may stop earlier (e.g. on incompatible
+// ligature components), which would change the amount of work charged.
+fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.Entry,
+  index: &rules.Index, cache: &maps.Index, l: &Lookup, buf: &[Glyph], at: usize,
+  m: &mut Match, budget: &mut usize) -> bool {
+  second := neighbor(l, buf, at, false, m.perSyllable);
+  value := classValue(t, enc, cache, &second, enc.input);
+  if (entry.complete && second.known && (!second.found || (entry.seconds & rules.bit(value)) == 0)) {
+    *budget = *budget - 1;
+    rejectInput(m, budget, at, &second, count);
+    return false;
+  }
+  back: Probe = {};
+  backValue: usize = 0;
+  aheadValue: usize = 0;
+  haveAhead := false;
+  start := (usize)entry.start;
+  for (i: usize = 0; i < count && *budget > 0; i++) {
+    *budget = *budget - 1;
+    r := &index.rules[start + i];
+    if (r.inputs > 1 && second.known && (!second.found || (usize)r.second != value)) {
+      rejectInput(m, budget, at, &second, 1);
+      continue;
+    }
+    if (enc.chain) {
+      simple := r.inputs == 1;
+      pair := r.inputs == 2 && second.found && buf[at].ligatureId == 0 && buf[second.at].ligatureId == 0;
+      if (simple || pair) {
+        end := simple ? at : second.at;
+        if ((usize)r.aheadCount > buf.len - end - 1) {
+          if (simple) {
+            if (m.examined <= at) m.examined = at + 1;
+          } else rejectInput(m, budget, at, &second, 1);
+          continue;
+        }
+        if (r.hasBack) {
+          if (back.cost == 0) {
+            back = neighbor(l, buf, at, true, m.perSyllable);
+            backValue = classValue(t, enc, cache, &back, enc.back);
+          }
+          if (back.known && (!back.found || (usize)r.back != backValue)) {
+            if (simple) {
+              if (m.examined <= at) m.examined = at + 1;
+            } else rejectInput(m, budget, at, &second, 1);
+            cost(budget, back.cost);
+            continue;
+          }
+        } else if (simple && r.aheadCount > 0 && second.known) {
+          if (!haveAhead) {
+            aheadValue = classValue(t, enc, cache, &second, enc.ahead);
+            haveAhead = true;
+          }
+          if (!second.found || (usize)r.ahead != aheadValue) {
+            if (m.examined <= at) m.examined = at + 1;
+            cost(budget, second.cost);
+            continue;
+          }
+        }
+      }
+    }
+    off := word(t, set + 2 + i * 2);
+    if (off != 0 && rule(t, set + off, enc, l, buf, at, m, budget)) return true;
+  }
+  return false;
+}
+
+fn matchRules(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
+  matched: &mut Match, budget: &mut usize, tables: Option<&rules.Index>, cache: Option<&maps.Index>) -> bool {
   if (at >= buf.len || *budget == 0 || ignored(l, &buf[at])) return false;
   format := word(t, 0);
   if (format < 1 || format > 6 || (chained && format == 6)) return false;
@@ -171,12 +325,34 @@ pub fn find(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
   mode := extended ? format - 3 : format;
   width: usize = extended ? 3 : 2;
   offsets: usize = extended ? 4 : 2;
-  enc: Encoding = {mode, width, chained, 0, 0, 0};
+  enc: Encoding = {mode, width, chained, 0, 0, 0, false};
   if (mode == 3) {
     *budget = *budget - 1;
+    if (!extended) {
+      match tables {
+        .Some(idx) => {
+          slot := rules.find(idx, t, chained, true);
+          if (slot != rules.MISS) {
+            entry := &idx.entries[slot];
+            g := &idx.guards[(usize)entry.start];
+            match cache {
+              .Some(c) => {
+                if (coverageMiss(t, entry, g, c, l, buf, at, matched, budget)) return false;
+                enc.firstKnown = true;
+              },
+              .None => {},
+            };
+          }
+        },
+        .None => {},
+      };
+    }
     return rule(t, 2, &enc, l, buf, at, matched, budget);
   }
-  hit := coverage(subWide(t, 2, offsets), buf[at].id);
+  hit := match cache {
+    .Some(c) => maps.coverage(c, subWide(t, 2, offsets), buf[at].id),
+    .None => coverage(subWide(t, 2, offsets), buf[at].id),
+  };
   if (hit < 0) return false;
   index := (usize)hit;
   pos := 2 + offsets;
@@ -194,7 +370,10 @@ pub fn find(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
       pos = pos + offsets;
       countWidth = 2;
     }
-    index = glyphClass(tail(t, enc.input), buf[at].id);
+    index = match cache {
+      .Some(c) => maps.glyphClass(c, tail(t, enc.input), buf[at].id),
+      .None => glyphClass(tail(t, enc.input), buf[at].id),
+    };
   }
   if (index >= wide(t, pos, countWidth)) return false;
   set := wide(t, pos + countWidth + index * width, width);
@@ -202,10 +381,39 @@ pub fn find(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
   count := word(t, set);
   stride: usize = mode == 1 && !chained ? 2 : width;
   if (!fits(t, set + 2, count * stride)) return false;
+  if (!extended && count != 0) {
+    match tables {
+      .Some(idx) => {
+        slot := rules.find(idx, t[set..], chained, false);
+        if (slot != rules.MISS) {
+          entry := &idx.entries[slot];
+          match cache {
+            .Some(c) => { return indexedSet(t, set, count, &enc, entry, idx, c, l, buf, at, matched, budget); },
+            .None => {},
+          };
+        }
+      },
+      .None => {},
+    };
+  }
   for (i: usize = 0; i < count && *budget != 0; i++) {
     *budget = *budget - 1;
     off := wide(t, set + 2 + i * stride, stride);
     if (off != 0 && rule(t, set + off, &enc, l, buf, at, matched, budget)) return true;
   }
   return false;
+}
+
+pub fn find(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
+  matched: &mut Match, budget: &mut usize) -> bool {
+  return matchRules(t, chained, l, buf, at, matched, budget, .None, .None);
+}
+
+// Fall back for unsafe-to-concatenate reporting, which depends on all
+// intermediate match positions, including failed attempts.
+pub fn findIndexed(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
+  matched: &mut Match, budget: &mut usize, index: &rules.Index, reportUnsafe: bool,
+  cache: &maps.Index) -> bool {
+  if (reportUnsafe) return find(t, chained, l, buf, at, matched, budget);
+  return matchRules(t, chained, l, buf, at, matched, budget, .Some(index), .Some(cache));
 }

@@ -1,7 +1,16 @@
 // Resolve script/language, feature variations and lookup order once per run.
+import fonts.accel
+import fonts.lookup
+import fonts.gpos_index
+import fonts.ligature_index
+import fonts.rules
+import std.mem.system { makeSystemAllocator }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { of }
+import fonts.maps
 import fonts.parse { Font, fontTable }
 import fonts.buffer { Glyph, next }
-import fonts.view { word, longWord, sub, fits, layoutList }
+import fonts.view { word, longWord, sub, fits, layoutList, gdefList }
 import fonts.variations as variations { Variation, Coords }
 import fonts.feature { Feature, tag, parseFeature }
 import fonts.properties { isRtl }
@@ -89,14 +98,30 @@ pub struct Steps {
   pub index: [512]u16,
   pub required: [512]bool,
   pub script: usize,
-  pub tags: [512]usize,
-  pub stage: [512]usize,
+  pub tags: [512]u32,
+  pub stage: [512]u8,
   pub values: [512]u32,
   pub count: usize,
   pub kern: bool,
 }
 
-pub struct Plan {
+// These bounded accelerators contain only integers and offsets. Keep them
+// off the stack, including while returning a Plan through Option.
+pub struct Indexes {
+  pub gsub: lookup.Headers,
+  pub gpos: lookup.Headers,
+  pub substitutions: accel.Index,
+  pub positions: accel.Index,
+  pub maps: maps.Index,
+  pub pairs: gpos_index.Pairs,
+  pub ligatureSets: ligature_index.Index,
+  pub rules: rules.Index,
+}
+
+static unindexed: Indexes = {};
+
+pub owned struct Plan {
+  storage: *Indexes,
   pub substitutions: Steps,
   pub positions: Steps,
   pub fallbackKern: bool,
@@ -146,12 +171,100 @@ pub struct Plan {
   pub unitsPerEm: i32,
 }
 
+impl Drop for Plan {
+  fn drop(self: &mut Self) {
+    if (self.storage == nullptr) return;
+    sys := makeSystemAllocator();
+    a := AllocRef.from(&mut sys);
+    unsafe { a.free((*void)self.storage, of<Indexes>()); }
+    self.storage = nullptr;
+  }
+}
+
 pub fn emptyPlan() -> Plan {
   unsafe {
     p: Plan = {};
     p.trace = .None;
     p.funcs = funcs.defaults();
     p.invisibleGlyph = .None;
+    return p;
+  }
+}
+
+impl Plan {
+  pub fn indexes(self: &Self) -> &Indexes {
+    if (self.storage == nullptr) return &unindexed;
+    return unsafe { &*self.storage };
+  }
+
+  // Allocation failure is equivalent to an unindexed plan. The zero state
+  // disables every shortcut and always leaves the table matcher available.
+  pub fn allocateIndexes(self: &mut Self) -> Option<&mut Indexes> {
+    if (self.storage == nullptr) {
+      sys := makeSystemAllocator();
+      a := AllocRef.from(&mut sys);
+      bytes := match a.allocZeroed(of<Indexes>()) {
+        .Ok(raw) => raw, .Err(_) => { return .None; },
+      };
+      self.storage = unsafe { (*Indexes)bytes };
+    }
+    return unsafe { .Some(&mut *self.storage) };
+  }
+
+  pub fn clone(self: &Self) -> Plan {
+    p := emptyPlan();
+    p.substitutions = self.substitutions;
+    p.positions = self.positions;
+    p.fallbackKern = self.fallbackKern;
+    p.script = self.script;
+    p.requestedScript = self.requestedScript;
+    p.shaper = self.shaper;
+    p.language = self.language;
+    p.languages = self.languages;
+    p.langBytes = self.langBytes;
+    p.langLen = self.langLen;
+    p.clusterLevel = self.clusterLevel;
+    p.characterClusters = self.characterClusters;
+    p.preContext = self.preContext;
+    p.postContext = self.postContext;
+    p.preLen = self.preLen;
+    p.postLen = self.postLen;
+    p.invisibleGlyph = self.invisibleGlyph;
+    p.notFoundSelector = self.notFoundSelector;
+    p.useSelectorFallback = self.useSelectorFallback;
+    p.bufferFlags = self.bufferFlags;
+    p.trace = self.trace;
+    p.traceContext = self.traceContext;
+    p.funcs = self.funcs;
+    p.backward = self.backward;
+    p.rtl = self.rtl;
+    p.vertical = self.vertical;
+    p.ligatures = self.ligatures;
+    p.kerning = self.kerning;
+    p.marks = self.marks;
+    p.morx = self.morx;
+    p.kerx = self.kerx;
+    p.trak = self.trak;
+    p.coords = self.coords;
+    p.ppem = self.ppem;
+    p.ptem = self.ptem;
+    p.scaled = self.scaled;
+    p.xScale = self.xScale;
+    p.yScale = self.yScale;
+    p.features = self.features;
+    p.featureCount = self.featureCount;
+    p.fraction = self.fraction;
+    p.vert = self.vert;
+    p.fontAddress = self.fontAddress;
+    p.fontSize = self.fontSize;
+    p.faceIndex = self.faceIndex;
+    p.unitsPerEm = self.unitsPerEm;
+    if (self.storage != nullptr) {
+      match p.allocateIndexes() {
+        .Some(dst) => { unsafe { *dst = *self.storage; } },
+        .None => {},
+      };
+    }
     return p;
   }
 }
@@ -282,10 +395,10 @@ fn insert(s: &mut Steps, index: usize, stage: usize, key: usize, value: usize, r
     s.values[i] = s.values[prev];
     i--;
   }
-  s.stage[i] = stage;
+  s.stage[i] = (u8)stage;
   s.required[i] = required;
   s.index[i] = (u16)index;
-  s.tags[i] = key;
+  s.tags[i] = (u32)key;
   s.values[i] = (u32)value;
   s.count++;
   if (key == 0x6b65726e || key == 0x766b726e) s.kern = true;
@@ -376,8 +489,7 @@ pub fn otScript(script: usize) -> usize {
   };
 }
 
-pub fn makePlanFor(font: &Font, options: &Options, text: str) -> Option<Plan> {
-  guessed := text.len != 0 ? guessScript(text) : 0x4c61746e;
+fn buildPlan(font: &Font, options: &Options, guessed: usize, indexed: bool) -> Option<Plan> {
   script := otScript(options.script.len == 0 ? guessed : tag(options.script));
   p := emptyPlan();
   if (options.featureCount > 64 || options.variationCount > 64 || options.clusterLevel > 3) return .None;
@@ -448,9 +560,64 @@ pub fn makePlanFor(font: &Font, options: &Options, text: str) -> Option<Plan> {
   pos.script = selectedTag(font.gpos, other);
   p.positions = pos;
   p.fallbackKern = options.kerning && !pos.kern && font.kern.len != 0;
+  if (indexed && (subs.count != 0 || pos.count != 0)) {
+    match p.allocateIndexes() {
+      .Some(cache) => {
+        subIds := subs.index[..subs.count];
+        posIds := pos.index[..pos.count];
+        if (subs.count != 0) lookup.prepare(&mut cache.gsub, font.gsub, font.gdef, 7);
+        if (pos.count != 0) lookup.prepare(&mut cache.gpos, font.gpos, font.gdef, 9);
+        accel.build(&mut cache.substitutions, font.gsub, subIds, false);
+        accel.build(&mut cache.positions, font.gpos, posIds, true);
+        maps.prepareClasses(&mut cache.maps, gdefList(font.gdef, 0));
+        maps.prepare(&mut cache.maps, font.gpos, posIds, true);
+        maps.prepare(&mut cache.maps, font.gsub, subIds, false);
+        gpos_index.build(&mut cache.pairs, font.gpos, posIds);
+        ligature_index.build(&mut cache.ligatureSets, font.gsub, subIds);
+        rules.prepare(&mut cache.rules, font.gsub, font.gdef, subIds, false);
+        rules.prepare(&mut cache.rules, font.gpos, font.gdef, posIds, true);
+      },
+      .None => {},
+    };
+  }
   return .Some(p);
+}
+
+pub fn makePlanForScript(font: &Font, options: &Options, guessed: usize) -> Option<Plan> {
+  return buildPlan(font, options, guessed, true);
+}
+
+// One-shot API calls should not pay the allocation or table-walk cost
+// of building persistent indexes for a single short run.
+pub fn singleRun(font: &Font, options: &Options, guessed: usize, length: usize) -> Option<Plan> {
+  return buildPlan(font, options, guessed, length >= 256);
+}
+
+pub fn makePlanFor(font: &Font, options: &Options, text: str) -> Option<Plan> {
+  guessed := text.len != 0 ? guessScript(text) : 0x4c61746e;
+  return makePlanForScript(font, options, guessed);
 }
 
 pub fn makePlan(font: &Font, options: &Options) -> Option<Plan> {
   return makePlanFor(font, options, "");
+}
+
+// When the first feature is always on, a shared lookup never needs to
+// consult the subsequent feature tags. Zero keeps per-glyph checks enabled.
+fn constantValue(plan: &Plan, steps: &Steps, step: usize) -> usize {
+  if (step >= steps.count || plan.featureCount != 0) return 0;
+  key := (usize)steps.tags[step];
+  if (key == 0x63616c74 || key == 0x66726163 || key == 0x6e756d72 || key == 0x646e6f6d ||
+      key == 0x72746c6d || key == 0x6c6a6d6f || key == 0x766a6d6f || key == 0x746a6d6f) return 0;
+  if (joining.isFeature(key) && (plan.shaper == 4 || joining.usesScript(plan.script))) return 0;
+  if (plan.shaper != 0) {
+    empty: Glyph = {};
+    if (!complex.featureEnabled(plan.shaper, &empty, key)) return 0;
+  }
+  return (usize)steps.values[step];
+}
+
+pub fn everywhere(plan: &Plan, positioning: bool, step: usize) -> usize {
+  if (positioning) return constantValue(plan, &plan.positions, step);
+  return constantValue(plan, &plan.substitutions, step);
 }

@@ -1,14 +1,15 @@
 // Owned alternative to the fixed-size shaping API. Before shaping each
 // glyph's id is its Unicode scalar. After shaping it is a font glyph ID.
 // Only options such as script and language borrow from the caller.
-import fonts { Font, Glyph, Plan, Run, Options, ShapeError, defaults, makePlanFor, shapeWithClusters, tag }
+import fonts { Font, Glyph, Plan, Run, Options, ShapeError, defaults, shapeScalars, tag }
 import fonts.buffer { next }
 import fonts.complex { iso }
 import fonts.joining_helpers { markRange, mergeRange }
 import fonts.normalize
-import fonts.plan { otScript }
+import fonts.plan { singleRun, otScript }
 import fonts.properties { isRtl }
-import std.collections { Vec, ByteBuf }
+import std.collections { Vec }
+import std.mem.ops { swap }
 import std.mem.allocator { AllocRef }
 import std.text.unicode_script { Script }
 import std.text.utf8
@@ -28,6 +29,12 @@ pub struct GlyphPosition {
   pub yOffset: i32,
 }
 
+// Keep the full caller value in Glyph.id. An oversized Unicode input must
+// still fail validation at shape time, even if its low bits form a scalar.
+fn codepointSlot(value: usize) -> u32 {
+  return value > 0xffffffff ? 0x110000 : (u32)value;
+}
+
 impl GlyphInfo {
   pub fn unsafeToBreak(self: &Self) -> bool { return (self.flags & 1) != 0; }
   pub fn unsafeToConcat(self: &Self) -> bool { return (self.flags & 2) != 0; }
@@ -41,8 +48,8 @@ pub owned struct Buffer<'a> {
   successful: bool,
   inferredScript: usize,
   items: Vec<Glyph>,
-  text: ByteBuf,
-  clusters: Vec<usize>,
+  scratch: Vec<Glyph>,
+  unchecked: bool,
 }
 
 impl<'a> Buffer<'a> {
@@ -50,7 +57,7 @@ impl<'a> Buffer<'a> {
     b: Self = {
       .options = defaults(), .contentType = .None, .havePositions = false,
       .successful = true, .inferredScript = 0,
-      .items = Vec<Glyph>.new(a), .text = ByteBuf.new(a), .clusters = Vec<usize>.new(a),
+      .items = Vec<Glyph>.new(a), .scratch = Vec<Glyph>.new(a), .unchecked = false,
     };
     return b;
   }
@@ -58,8 +65,7 @@ impl<'a> Buffer<'a> {
   /// Keep storage and shaping settings, clear segment-specific properties.
   pub fn clear(self: &mut Self) {
     self.items.clear();
-    self.text.clear();
-    self.clusters.clear();
+    self.unchecked = false;
     self.options.script = "";
     self.options.language = "";
     self.options.direction = .Auto;
@@ -110,7 +116,8 @@ impl<'a> Buffer<'a> {
     if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
     if (self.items.len() >= 1073741823) { self.successful = false; return .Err(.WorkLimit); }
     g: Glyph = {};
-    g.codepoint = cp;
+    g.codepoint = codepointSlot(cp);
+    if (cp > 0x10ffff || !utf8.isScalar((u32)cp)) self.unchecked = true;
     g.id = cp;
     g.cluster = cluster;
     match self.items.push(g) {
@@ -129,22 +136,30 @@ impl<'a> Buffer<'a> {
   pub fn pushText(self: &mut Self, text: str, utf8Clusters: bool) -> Result<bool, ShapeError> {
     if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
     n := self.len();
-    prev := self.contentType;
-    self.contentType = .Unicode;
     pos: usize = 0;
+    g: Glyph = {};
     while (pos < text.len) {
-      cluster := utf8Clusters ? pos : self.len() - n;
-      cp := next(text, &mut pos);
+      g.cluster = utf8Clusters ? pos : self.len() - n;
+      cp := (usize)text[pos];
+      if (cp < 128) pos++;
+      else cp = next(text, &mut pos);
       if (cp > 0x10ffff) {
         self.items.truncate(n);
-        self.contentType = prev;
         return .Err(.InvalidUtf8);
       }
-      match self.add(cp, cluster) {
+      if (self.items.len() >= 1073741823) {
+        self.items.truncate(n);
+        self.successful = false;
+        return .Err(.WorkLimit);
+      }
+      g.codepoint = cp;
+      g.id = cp;
+      match self.items.push(g) {
         .Ok(_) => {},
-        .Err(e) => { self.items.truncate(n); self.contentType = prev; return .Err(e); },
+        .Err(_) => { self.items.truncate(n); self.successful = false; return .Err(.OutOfMemory); },
       };
     }
+    self.contentType = .Unicode;
     return .Ok(true);
   }
 
@@ -167,7 +182,10 @@ impl<'a> Buffer<'a> {
   }
 
   pub fn glyphData(self: &Self) -> &[Glyph] { return self.items.asSlice(); }
-  pub fn glyphDataMut(self: &mut Self) -> &mut [Glyph] { return self.items.asMutSlice(); }
+  pub fn glyphDataMut(self: &mut Self) -> &mut [Glyph] {
+    self.unchecked = true;
+    return self.items.asMutSlice();
+  }
 
   pub fn glyphInfo(self: &Self, index: usize) -> Option<GlyphInfo> {
     if (index >= self.len()) return .None;
@@ -180,7 +198,8 @@ impl<'a> Buffer<'a> {
     if (index >= self.len()) return false;
     g := &mut self.items.asMutSlice()[index];
     g.id = info.glyphId;
-    g.codepoint = info.glyphId;
+    g.codepoint = codepointSlot(info.glyphId);
+    if (info.glyphId > 0x10ffff || !utf8.isScalar((u32)info.glyphId)) self.unchecked = true;
     g.cluster = info.cluster;
     g.flags = info.flags;
     return true;
@@ -270,18 +289,19 @@ impl<'a> Buffer<'a> {
     return self.inferredScript;
   }
 
-  pub fn guessSegmentProperties(self: &mut Self) {
-    if (self.script() == 0) {
-      buf := self.items.asSlice();
-      for (i: usize = 0; i < buf.len; i++) {
-        cp := buf[i].codepoint;
-        if (cp > 0x10ffff) continue;
-        code := (usize)Script.of((u32)cp).value;
-        if (code == 0x5a797979 || code == 0x5a696e68 || code == 0x5a7a7a7a) continue;
-        self.inferredScript = code;
-        break;
-      }
+  fn firstScript(self: &Self) -> usize {
+    buf := self.items.asSlice();
+    for (i: usize = 0; i < buf.len; i++) {
+      cp := buf[i].codepoint;
+      if (cp > 0x10ffff) continue;
+      code := (usize)Script.of((u32)cp).value;
+      if (code != 0x5a797979 && code != 0x5a696e68 && code != 0x5a7a7a7a) return code;
     }
+    return 0;
+  }
+
+  pub fn guessSegmentProperties(self: &mut Self) {
+    if (self.script() == 0) self.inferredScript = self.firstScript();
     if (self.options.direction == .Auto) {
       if (isRtl(self.script())) self.options.direction = .RightToLeft;
       else self.options.direction = .LeftToRight;
@@ -374,52 +394,54 @@ impl<'a> Buffer<'a> {
 }
 
 impl<'a> Buffer<'a> {
-  // Rebuild after edits so reversing or mutating the input also updates the
-  // source text. The explicit cluster array preserves application indices.
-  fn encode(self: &mut Self) -> Result<bool, ShapeError> {
+  // Raw scalar input and mutable access can introduce malformed Unicode.
+  // Validate these edits before callbacks run. pushText already decoded its
+  // input strictly, so an unedited run needs no extra validation pass.
+  fn validate(self: &mut Self) -> Result<bool, ShapeError> {
     if (self.contentType == .Glyphs) return .Err(.InvalidOptions);
-    self.text.clear();
-    self.clusters.clear();
-    n := self.items.len();
-    match self.clusters.reserve(n) {
-      .Ok(_) => {},
-      .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
-    };
-    for (i: usize = 0; i < n; i++) {
-      glyph := self.items.asSlice()[i];
-      cp := glyph.codepoint;
+    if (!self.unchecked) return .Ok(true);
+    buf := self.items.asSlice();
+    for (i: usize = 0; i < buf.len; i++) {
+      cp := buf[i].codepoint;
       if (cp > 0x10ffff || !utf8.isScalar((u32)cp)) return .Err(.InvalidUtf8);
-      match utf8.append(&mut self.text, (u32)cp) {
-        .Ok(_) => {},
-        .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
-      };
-      match self.clusters.push(glyph.cluster) {
-        .Ok(_) => {},
-        .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
-      };
     }
+    self.unchecked = false;
     return .Ok(true);
   }
 
-  // Keep the input intact on failure. The tail of the same allocation is
-  // scratch space for shaping, including decompositions and substitutions.
+  // Write into retained scratch storage, leaving input intact on failure.
+  // On success swapping vectors transfers the result without a glyph copy.
   fn execute(self: &mut Self, font: &Font, plan: &Plan) -> Result<Run, ShapeError> {
     n := self.len();
     limit: usize = n > 4194303 ? 1073741823 : n * 256;
     if (limit < 65536) limit = 65536;
     if (limit > 1073741823 - n) limit = 1073741823 - n;
-    room := self.capacity() - n;
+    // Keep headroom for common decompositions and GSUB expansions without
+    // re-running the entire shaping pipeline for a slightly longer result.
+    room := self.scratch.cap();
     if (room > n * 2) room = n * 2;
     if (room < n) room = n;
     if (room < 16) room = 16;
     if (room > limit) room = limit;
     while (true) {
-      _ := try self.setLength(n + room);
-      result := shapeWithClusters(font, plan, self.text.asStr(), self.clusters.asSlice(), self.items.asMutSlice()[n..]);
+      if (room > self.scratch.len()) {
+        additional := room - self.scratch.len();
+        match self.scratch.reserve(additional) {
+          .Ok(_) => {},
+          .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+        };
+        blank: Glyph = {};
+        while (self.scratch.len() < room) {
+          match self.scratch.push(blank) {
+            .Ok(_) => {},
+            .Err(_) => { self.successful = false; return .Err(.OutOfMemory); },
+          };
+        }
+      }
+      result := shapeScalars(font, plan, self.items.asSlice(), self.scratch.asMutSlice()[..room]);
       match result {
         .Ok(run) => {
-          buf := self.items.asMutSlice();
-          for (i: usize = 0; i < run.len; i++) buf[i] = buf[n + i];
+          swap<Vec<Glyph>>(&mut self.items, &mut self.scratch);
           self.items.truncate(run.len);
           self.contentType = .Glyphs;
           self.havePositions = true;
@@ -427,7 +449,6 @@ impl<'a> Buffer<'a> {
           return .Ok(run);
         },
         .Err(e) => {
-          self.items.truncate(n);
           if (e != .BufferFull) {
             if (e == .OutOfMemory || e == .WorkLimit) self.successful = false;
             return .Err(e);
@@ -456,13 +477,13 @@ impl<'a> Buffer<'a> {
     script := self.script();
     if (script == 0 && self.options.script.len > 0) return .Err(.InvalidOptions);
     if (script != 0 && iso(otScript(script)) != iso(plan.script)) return .Err(.PlanMismatch);
-    _ := try self.encode();
+    _ := try self.validate();
     o := &self.options;
     invisible := match o.invisibleGlyph { .Some(_) => true, .None => false, };
     tracing := match o.trace { .Some(_) => true, .None => false, };
     if (o.preLen == 0 && o.postLen == 0 && o.bufferFlags == 0 && o.clusterLevel == 0
       && !o.useSelectorFallback && !invisible && !tracing) return self.execute(font, plan);
-    local := *plan;
+    local := plan.clone();
     if (o.bufferFlags != 0) local.bufferFlags = o.bufferFlags;
     if (o.clusterLevel != 0) local.clusterLevel = o.clusterLevel;
     if (o.preLen != 0) { local.preContext = o.preContext; local.preLen = o.preLen; }
@@ -474,11 +495,15 @@ impl<'a> Buffer<'a> {
   }
 
   pub fn shape(self: &mut Self, font: &Font) -> Result<Run, ShapeError> {
-    _ := try self.encode();
-    plan := match makePlanFor(font, &self.options, self.text.asStr()) {
+    _ := try self.validate();
+    // Plan from the current input even after callers edit a previously
+    // inspected run. Explicit script and direction still take precedence.
+    guessed: usize = self.isEmpty() ? 0x4c61746e : self.firstScript();
+    plan := match singleRun(font, &self.options, guessed, self.items.len()) {
       .Some(p) => p,
       .None => { return .Err(.InvalidOptions); },
     };
+    if (self.options.script.len == 0 && !self.isEmpty()) self.inferredScript = guessed;
     self.guessSegmentProperties();
     return self.execute(font, &plan);
   }

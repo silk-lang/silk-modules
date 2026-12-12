@@ -71,6 +71,12 @@ Decomposition and substitution can produce more glyphs than the input has bytes.
 | `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic contours to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
 | `fonts.vector` | `appendRun` adds SVG segments with scaling, pen advances, placement and Y inversion around the baseline |
 
+### Memory and reuse
+
+`Plan` is an owned value. Pass it by reference when shaping, move it into a cache, or use `plan.clone()` for an independent copy. Keep the original font bytes immutable. Rebuild the plan to change the selected features or lookup order. The indexes depend on those choices.
+
+On x86-64 a glyph occupies 80 bytes and a plan occupies 15,264 bytes inline. Plans with OpenType steps can allocate a further 143,824 bytes for lookup headers, coverage and class maps, and filters for contextual rules, ligatures and pairs. An unindexed table falls back to checked reads. Keep the plan cache bounded when serving many faces or scripts. Short, one-off calls skip this allocation below 256 input bytes for `shapeWith` or 256 scalars for `Buffer.shape`.
+
 Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature lookup references per table, 64 user features, 64 variation axes, 64 bytes of language and five context scalars on each side. Check `Run.successful` when enforcing work limits. A bounded run may return partial results. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 
 `fonts.glyf.loadAt` accepts variation coordinates. The SVG renderer uses the default instance. CFF/CFF2 outline drawing, hinting, color glyph rendering and platform font discovery are outside this module. See [webfonts](../webfonts/) for WOFF 1.0.
@@ -95,6 +101,16 @@ The pinned [HarfRust revision](https://github.com/harfbuzz/harfrust/tree/1503ff0
 [Tests](tests.vel) compare clusters and positions with HarfBuzz 15.0.0 reference values. The checks include an aggregate fingerprint over all 9,025 printable ASCII pairs in each font and fontTools point fingerprints across all 931 glyphs. Additional cases cover invalid input, fallback, CSS font selection, composite transforms, path commands and pixel placement.
 
 [Benchmarks](bench.vel) run 4,096 shaping calls per workload with cached plans and reusable caller buffers. Timings exclude loading, planning, the warmup and the glyph checksums. The Noto Serif workload exercises ligatures and pair positioning. The Noto Sans workload adds stacked marks and a contextual dotless j. Both verify glyph IDs, clusters, advances and offsets against [weighted reference checksums](verify.vel).
+
+### Compare line-by-line shaping
+
+The [corpus benchmark](shaping_bench.vel) accepts the same arguments as Silk’s shaping harness. Each invocation loads the files, reuses plans and a growable buffer across lines, and prints a 64-bit hash and glyph count. The hash covers glyph IDs, byte clusters, both advances and both offsets. Use the same input and pass count for each implementation. With the reference checkout above, this example prints `9974614153055148840 87428`.
+
+```sh
+vel --root "$PWD" --backend=llvm -O3 -o build/shaping-bench fonts/shaping_bench.vel
+data="$base/test-data/harfrust/harfrust/benches"
+build/shaping-bench --bench "$data/fonts/Roboto-Regular.ttf" "$data/texts/en-words.txt" 1
+```
 
 ## Sources and licenses
 
