@@ -1,0 +1,217 @@
+// Lookup coverage filters adapted from Silk font-shape/set_digest and
+// plan.indexSteps. A negative answer rules out a first-input match. Always
+// leave second inputs to the matcher since a miss there can mark a span
+// unsafe to concatenate.
+import std.num { ctz64 }
+import fonts.buffer { Glyph }
+import fonts.lookup { lookup, readSubtable }
+import fonts.view { word, wide, subWide, fits }
+
+struct Digest {
+  a: u64,
+  b: u64,
+  c: u64,
+}
+
+// Fixed storage for the 512-step plan. Single-subtable lookups share their
+// step digest. If the subtable pool fills, only the step filter applies.
+pub struct Index {
+  count: usize,
+  steps: [512]Digest,
+  first: [512]u16,
+  length: [512]u16,
+  subs: [512]Digest,
+  words: usize,
+  rows: [1536]u64,
+}
+
+pub struct Live {
+  count: usize,
+  bits: [8]u64,
+}
+
+fn bit(n: usize) -> u64 { return (u64)1 << (n & 63); }
+
+fn has(d: &Digest, id: usize) -> bool {
+  return (d.a & bit(id >> 4)) != 0 && (d.b & bit(id)) != 0 && (d.c & bit(id >> 6)) != 0;
+}
+
+fn fill(d: &mut Digest) {
+  d.a = ~(u64)0;
+  d.b = d.a;
+  d.c = d.a;
+}
+
+fn full(d: &Digest) -> bool {
+  return (d.a & d.b & d.c) == ~(u64)0;
+}
+
+fn add(d: &mut Digest, id: usize) {
+  d.a = d.a | bit(id >> 4);
+  d.b = d.b | bit(id);
+  d.c = d.c | bit(id >> 6);
+}
+
+// Inclusive interval modulo 64. Use two partial masks to avoid shifting
+// by 64 at word boundaries or expanding a 24-bit range glyph by glyph.
+fn rangeMask(first: usize, last: usize) -> u64 {
+  all := ~(u64)0;
+  if (last - first >= 63) return all;
+  low := all << (first & 63);
+  high := all >> (63 - (last & 63));
+  return (first & 63) > (last & 63) ? low | high : low & high;
+}
+
+fn readCoverage(d: &mut Digest, t: str, budget: &mut usize) {
+  format := word(t, 0);
+  if (format < 1 || format > 4) { fill(d); return; }
+  w: usize = format < 3 ? 2 : 3;
+  n := wide(t, 2, w);
+  stride := (format & 1) == 1 ? w : 3 * w;
+  if (n > *budget || !fits(t, 2 + w, n * stride)) { fill(d); return; }
+  *budget = *budget - n;
+  for (i: usize = 0; i < n; i++) {
+    off := 2 + w + i * stride;
+    first := wide(t, off, w);
+    if (stride == w) {
+      add(d, first);
+    } else {
+      last := wide(t, off + w, w);
+      if (last < first) { fill(d); return; }
+      d.a = d.a | rangeMask(first >> 4, last >> 4);
+      d.b = d.b | rangeMask(first, last);
+      d.c = d.c | rangeMask(first >> 6, last >> 6);
+    }
+    if (full(d)) break;
+  }
+}
+
+// Match the widths in context.find, gsub_core.substitute and gpos.position.
+// Context format 3 stores one coverage per input, after any backtrack list.
+fn firstCoverage(t: str, kind: usize, pos: bool) -> str {
+  format := word(t, 0);
+  if (kind == 0 || kind > 8 || format == 0) return "";
+  chained := pos ? kind == 8 : kind == 6;
+  if (chained || (pos ? kind == 7 : kind == 5)) {
+    if (format > 6 || (chained && format == 6)) return "";
+    if (format == 3 || format == 6) {
+      width: usize = format == 3 ? 2 : 3;
+      at: usize = 6;
+      if (chained) at += word(t, 2) * width;
+      return subWide(t, at, width);
+    }
+    return subWide(t, 2, format >= 4 ? 4 : 2);
+  }
+  twoFormats := pos ? kind <= 2 : kind == 1;
+  if (format > (twoFormats ? 4 : 2) || (!pos && kind == 7)) return "";
+  extended := twoFormats ? format >= 3 : format == 2;
+  return subWide(t, 2, extended ? 4 : 2);
+}
+
+// Transpose each group of 64 step digests. A row is the set of steps with
+// a particular bit set in one of the three masks.
+fn addRows(index: &mut Index, step: usize, base: usize, mask: u64) {
+  bits := mask;
+  while (bits != 0) {
+    row := base + (usize)ctz64(bits);
+    slot := row * index.words + step / 64;
+    index.rows[slot] = index.rows[slot] | bit(step);
+    bits = bits & (bits - 1);
+  }
+}
+
+pub fn build(index: &mut Index, layout: str, ids: &[u16], positioning: bool) {
+  index.count = ids.len > 512 ? 512 : ids.len;
+  index.words = 0;
+  pool: usize = 0;
+  // Charge every subtable and coverage record across the whole plan,
+  // including when several offsets alias the same bytes.
+  budget: usize = 262144;
+  for (i: usize = 0; i < index.count; i++) {
+    l := lookup(layout, "", (usize)ids[i]);
+    index.length[i] = 0;
+    sum: Digest = {};
+    if (l.count == 0 || l.count > budget) {
+      fill(&mut sum);
+    } else {
+      budget -= l.count;
+      cache := l.count > 1 && l.count <= 512 - pool;
+      if (cache) {
+        index.first[i] = (u16)pool;
+        index.length[i] = (u16)l.count;
+      }
+      for (j: usize = 0; j < l.count; j++) {
+        s := readSubtable(&l, j, positioning ? 9 : 7);
+        d: Digest = {};
+        readCoverage(&mut d, firstCoverage(s.data, s.kind, positioning), &mut budget);
+        if (cache) { index.subs[pool] = d; pool++; }
+        sum.a = sum.a | d.a;
+        sum.b = sum.b | d.b;
+        sum.c = sum.c | d.c;
+        if (!cache && full(&sum)) break;
+      }
+    }
+    index.steps[i] = sum;
+  }
+  if (index.count < 48) return;
+  index.words = (index.count + 63) / 64;
+  for (i: usize = 0; i < 192 * index.words; i++) index.rows[i] = 0;
+  for (i: usize = 0; i < index.count; i++) {
+    d := index.steps[i];
+    addRows(index, i, 0, d.a);
+    addRows(index, i, 64, d.b);
+    addRows(index, i, 128, d.c);
+  }
+}
+
+fn collect(index: &Index, base: usize, mask: u64, result: &mut [u64]) {
+  bits := mask;
+  while (bits != 0) {
+    start := (base + (usize)ctz64(bits)) * index.words;
+    for (i: usize = 0; i < index.words; i++) result[i] = result[i] | index.rows[start + i];
+    bits = bits & (bits - 1);
+  }
+}
+
+// Snapshot of the steps whose coverage could intersect this glyph buffer.
+// Recompute after changing any glyph IDs, including at a shaping pause.
+pub fn live(index: &Index, glyphs: &[Glyph]) -> Live {
+  out: Live = {};
+  if (index.count == 0) return out;
+  run: Digest = {};
+  for (i: usize = 0; i < glyphs.len; i++) {
+    add(&mut run, glyphs[i].id);
+    if (full(&run)) return out;
+  }
+  out.count = index.count;
+  if (index.words == 0) {
+    for (i: usize = 0; i < index.count; i++) {
+      d := &index.steps[i];
+      if ((d.a & run.a) != 0 && (d.b & run.b) != 0 && (d.c & run.c) != 0) {
+        out.bits[i / 64] = out.bits[i / 64] | bit(i);
+      }
+    }
+  } else {
+    b: [8]u64 = {};
+    c: [8]u64 = {};
+    collect(index, 0, run.a, out.bits[..]);
+    collect(index, 64, run.b, b[..]);
+    collect(index, 128, run.c, c[..]);
+    for (i: usize = 0; i < index.words; i++) out.bits[i] = out.bits[i] & b[i] & c[i];
+  }
+  return out;
+}
+
+// Empty indices, unindexed steps and uncached subtables always pass.
+pub fn active(l: &Live, step: usize) -> bool {
+  return step >= l.count || (l.bits[step / 64] & bit(step)) != 0;
+}
+
+pub fn maybe(index: &Index, step: usize, id: usize) -> bool {
+  return step >= index.count || has(&index.steps[step], id);
+}
+
+pub fn subtable(index: &Index, step: usize, sub: usize, id: usize) -> bool {
+  return step >= index.count || sub >= (usize)index.length[step] ||
+         has(&index.subs[(usize)index.first[step] + sub], id);
+}
