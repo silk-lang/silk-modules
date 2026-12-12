@@ -105,6 +105,7 @@ struct Pair<'a> {
   rows: usize,
   cols: usize,
   setWidth: usize,
+  plain: bool,
 }
 
 fn decodePair<'a>(plan: &Plan, t: str<'a>) -> Pair<'a> {
@@ -115,16 +116,18 @@ fn decodePair<'a>(plan: &Plan, t: str<'a>) -> Pair<'a> {
   p.vf1 = word(t, 2 + off);
   p.vf2 = word(t, 4 + off);
   if (p.vf1 > 255 || p.vf2 > 255) return p;
+  p.plain = p.vf2 == 0 && !plan.vertical && !plan.scaled && !trace.enabled(plan)
+    && (p.vf1 == 4 || (p.vf1 == 68 && plan.ppem == 0 && plan.coords.count == 0));
   p.table = t;
   p.covered = subWide(t, 2, off);
   p.size = valueSize(p.vf1);
   p.stride = p.size + valueSize(p.vf2);
+  p.sets = gpos_index.rows(&plan.indexes().pairs, t);
   at := 6 + off;
   if (format == 1 || format == 3) {
     p.setWidth = format == 3 ? 3 : 2;
     p.rows = wide(t, at, p.setWidth);
     p.offset = at + p.setWidth;
-    p.sets = gpos_index.rows(&plan.indexes().pairs, t);
   } else {
     p.left = subWide(t, at, off);
     p.right = subWide(t, at + off, off);
@@ -136,6 +139,18 @@ fn decodePair<'a>(plan: &Plan, t: str<'a>) -> Pair<'a> {
   return p;
 }
 
+// Adjacent pairs account for most kerning. Preserve markUnsafe's
+// minimum-cluster rule for reversed, repeated, and non-adjacent inputs.
+fn pairFlags(buf: &mut [Glyph], i: usize, j: usize, changed: bool) {
+  if (j != i + 1) {
+    markUnsafe(buf, i, j + 1, changed ? 3 : 2);
+  } else if (!changed) {
+    buf[i].flags = buf[i].flags | 2;
+    buf[j].flags = buf[j].flags | 2;
+  } else if (buf[i].cluster < buf[j].cluster) buf[j].flags = buf[j].flags | 3;
+  else if (buf[j].cluster < buf[i].cluster) buf[i].flags = buf[i].flags | 3;
+}
+
 fn pair(font: &Font, plan: &Plan, p: &Pair, index: usize, buf: &mut [Glyph], i: usize, j: usize) -> usize {
   cache := plan.indexes();
   right := buf[j].id;
@@ -144,7 +159,7 @@ fn pair(font: &Font, plan: &Plan, p: &Pair, index: usize, buf: &mut [Glyph], i: 
   if (p.setWidth != 0) {
     if (index >= p.rows) return 0;
     if (!gpos_index.maybe(&cache.pairs, &p.sets, index, right)) {
-      markUnsafe(buf, i, j + 1, 2);
+      pairFlags(buf, i, j, false);
       return 0;
     }
     w := p.setWidth;
@@ -161,24 +176,30 @@ fn pair(font: &Font, plan: &Plan, p: &Pair, index: usize, buf: &mut [Glyph], i: 
     }
     pos = w + lo * step;
     if (lo == count || wide(values, pos, w) != right) {
-      markUnsafe(buf, i, j + 1, 2);
+      pairFlags(buf, i, j, false);
       return 0;
     }
     pos += w;
   } else {
-    row := maps.glyphClass(&cache.maps, p.left, buf[i].id);
-    col := maps.glyphClass(&cache.maps, p.right, right);
+    row := index;
+    col := right < p.sets.count ? gpos_index.column(&cache.pairs, &p.sets, right) : maps.glyphClass(&cache.maps, p.right, right);
     if (row >= p.rows || col >= p.cols) return 0;
     cell := row * p.cols + col;
     if (p.stride != 0 && cell > values.len / p.stride) return 0;
     pos += cell * p.stride;
     if (!fits(values, pos, p.stride)) return 0;
   }
+  if (p.plain) {
+    delta := signedWord(values, pos);
+    if (delta != 0) buf[i].xAdvance = plus(buf[i].xAdvance, delta);
+    pairFlags(buf, i, j, delta != 0);
+    return j;
+  }
   tracing := trace.enabled(plan);
   if (tracing) { _ := trace.pair(plan, buf, "try kerning glyphs at ", i, ",", j, ""); }
   changed := adjust(font, plan, values, pos, p.vf1, &mut buf[i]);
   if (p.vf2 != 0 && adjust(font, plan, values, pos + p.size, p.vf2, &mut buf[j])) changed = true;
-  markUnsafe(buf, i, j + 1, changed ? 3 : 2);
+  pairFlags(buf, i, j, changed);
   if (tracing) {
     if (changed) { _ := trace.pair(plan, buf, "kerned glyphs at ", i, ",", j, ""); }
     _ := trace.pair(plan, buf, "tried kerning glyphs at ", i, ",", j, "");
@@ -473,7 +494,8 @@ fn position(font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph], i: usize,
       }
       if (next == buf.len) return 0;
       p := decodePair(plan, t);
-      end := pair(font, plan, &p, h.index, buf, i, next);
+      row := p.setWidth == 0 ? maps.glyphClass(&cache.maps, p.left, buf[i].id) : h.index;
+      end := pair(font, plan, &p, row, buf, i, next);
       if (end != 0) return end;
     } else if (format == 1) {
       if (s.kind == 3) {
@@ -493,10 +515,19 @@ fn pairAt(font: &Font, plan: &Plan, l: &Lookup, tables: &[Pair], step: usize,
   id := buf[i].id;
   next: usize = 0;
   for (j: usize = 0; j < tables.len && spend(budget); j++) {
-    if (!accel.subtable(&cache.positions, step, j, id)) continue;
     p := &tables[j];
-    hit := maps.coverage(&cache.maps, p.covered, id);
-    if (hit < 0) continue;
+    // A row identifies a PairSet by coverage index or a matrix by ClassDef.
+    row: usize = 0;
+    if (p.setWidth == 0 && id < p.sets.count) {
+      hit := gpos_index.row(&cache.pairs, &p.sets, id);
+      if (hit < 0) continue;
+      row = (usize)hit;
+    } else {
+      if (!accel.subtable(&cache.positions, step, j, id)) continue;
+      hit := maps.coverage(&cache.maps, p.covered, id);
+      if (hit < 0) continue;
+      row = p.setWidth == 0 ? maps.glyphClass(&cache.maps, p.left, id) : (usize)hit;
+    }
     if (next == 0) {
       next = i + 1;
       while (next < buf.len && skipped(l, &buf[next])) {
@@ -509,10 +540,30 @@ fn pairAt(font: &Font, plan: &Plan, l: &Lookup, tables: &[Pair], step: usize,
       if (cost > *budget) { *budget = 0; return 0; }
       *budget = *budget - cost;
     }
-    end := pair(font, plan, p, (usize)hit, buf, i, next);
+    end := pair(font, plan, p, row, buf, i, next);
     if (end != 0) return end;
   }
   return 0;
+}
+
+fn pairStep(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize) -> bool {
+  cache := plan.indexes();
+  tables: [8]Pair = {};
+  for (j: usize = 0; j < l.count; j++) {
+    s := readSubtable(l, j, 9);
+    if (s.kind != 2) return false;
+    tables[j] = decodePair(plan, s.data);
+  }
+  all := everywhere(plan, true, step) != 0;
+  i: usize = 0;
+  while (i < buf.len && *budget > 0) {
+    next: usize = 0;
+    if (accel.maybe(&cache.positions, step, buf[i].id) && (all || stepValue(plan, true, step, &buf[i]) != 0)) {
+      next = pairAt(font, plan, l, tables[..l.count], step, buf, i, budget);
+    }
+    i = next > i ? next : i + 1;
+  }
+  return true;
 }
 
 fn applyStep(font: &Font, plan: &Plan, step: usize, buf: &mut [Glyph], budget: &mut usize) {
@@ -520,23 +571,14 @@ fn applyStep(font: &Font, plan: &Plan, step: usize, buf: &mut [Glyph], budget: &
   steps := &plan.positions;
   l := cached(&cache.gpos, font.gpos, font.gdef, (usize)steps.index[step]);
   if (l.count == 0) return;
-  tables: [8]Pair = {};
-  pairs := (l.kind == 2 || l.kind == 9) && l.count <= 8;
-  if (pairs) {
-    for (j: usize = 0; j < l.count; j++) {
-      s := readSubtable(&l, j, 9);
-      if (s.kind != 2) { pairs = false; break; }
-      tables[j] = decodePair(plan, s.data);
-    }
-  }
+  if ((l.kind == 2 || l.kind == 9) && l.count <= 8 && pairStep(font, plan, &l, step, buf, budget)) return;
   all := everywhere(plan, true, step) != 0;
   scan: MarkScan = {};
   i: usize = 0;
   while (i < buf.len && *budget > 0) {
     next: usize = 0;
     if (accel.maybe(&cache.positions, step, buf[i].id) && (all || stepValue(plan, true, step, &buf[i]) != 0)) {
-      if (pairs) next = pairAt(font, plan, &l, tables[..l.count], step, buf, i, budget);
-      else next = position(font, plan, &l, buf, i, step, 0, &mut scan, budget);
+      next = position(font, plan, &l, buf, i, step, 0, &mut scan, budget);
     }
     i = next > i ? next : i + 1;
   }
@@ -643,7 +685,7 @@ pub fn legacyKern(data: str, buf: &mut [Glyph]) {
 
 // Populate font metrics first. The Myanmar and USE shapers zero mark
 // advances before GPOS. With the default shaper this happens afterwards.
-pub fn apply(font: &Font, plan: &Plan, buf: &mut [Glyph]) -> i64 {
+pub fn applyChecked(font: &Font, plan: &Plan, buf: &mut [Glyph], successful: &mut bool) -> i64 {
   zero := aat.zeroMarks(font, plan);
   early := zero && (plan.shaper == 3 || plan.shaper == 4);
   late := zero && plan.shaper == 0 && plan.script != 0x68616e67 && plan.script != 0x71616167;
@@ -702,6 +744,7 @@ pub fn apply(font: &Font, plan: &Plan, buf: &mut [Glyph]) -> i64 {
     }
     _ := trace.table(plan, buf, "end table GPOS", steps.script);
   }
+  if (budget == 0) *successful = false;
   aat.position(font, plan, buf);
   width: i64 = 0;
   firstAttachment := buf.len;
@@ -736,4 +779,9 @@ pub fn apply(font: &Font, plan: &Plan, buf: &mut [Glyph]) -> i64 {
     }
   }
   return width;
+}
+
+pub fn apply(font: &Font, plan: &Plan, buf: &mut [Glyph]) -> i64 {
+  successful := true;
+  return applyChecked(font, plan, buf, &mut successful);
 }
