@@ -1,0 +1,12 @@
+# gpu_webgpu_sys
+
+Generated from the Silk WebGPU schema at webgpu-headers revision `a1dc77409bb2b8bd80540cbf4b8db219e123e909`. The raw API contains all 202 functions in that schema. The generated bridge checks 447 constant values and the size and member offsets of all 92 records against the pinned Dawn headers.
+
+Use `compatible(&lib)` and `load(&lib,&mut api)` on the library produced by [prepare.sh](../../prepare.sh). Keep the library loaded until all objects and callbacks have completed. API handles and callback addresses are opaque raw pointers. The caller must enforce object types, pointer validity, lifetimes, reference counting, callback ABI and threading rules. C arguments passed by value as records are exposed by pointer via thin generated wrappers. Future results are returned as their numeric IDs. Vel field names `kind` and `shaderModule` correspond to C fields `type` and `module`.
+
+[callbacks.c](callbacks.c) provides five native request callbacks and a mutex-protected mailbox for uncaptured errors and device loss. [abi.c](abi.c) contains the generated wrappers and layout data. To refresh both generated files, run the following from the repository root with the Silk checkout alongside it.
+
+```sh
+python3 gpu/webgpu/sys/generate.py ../modules/lib/native/modules/gpu/webgpu/sys/abi/generated_schema.json
+sh gpu/prepare.sh
+```

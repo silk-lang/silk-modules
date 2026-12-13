@@ -1,0 +1,699 @@
+// Registry acquisition and isolated package installation. The transport is
+// caller supplied, so fully offline users need neither sockets nor OpenSSL.
+import silkjs_pm { Graph, Manifest, Packument, Kind, Pin, writeLock }
+import std.semver { Version, VersionRange }
+import std.path as paths
+import std.collections.hashmap { HashMap }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.compress { inflateGzip }
+import std.compress.archive { isSafePath }
+import std.compress.tar { Reader }
+import std.crypto.sha1 { Sha1 }
+import std.crypto.sha2 { Sha256, Sha384, Sha512 }
+import std.encoding.base64 { decode, Encoding }
+import std.encoding.endian { readU32Le }
+import std.fs
+import std.json { JsonDoc, JsonKind }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.npm.config { registryFor }
+import std.npm.ini { NpmIni }
+import std.os.fs as os
+import std.text
+import std.time { unixNowSecs }
+
+pub enum PmError {
+  Allocation, Io, Offline, InvalidPackage, NotFound, Network, Integrity,
+  Archive, Limit, Unmanaged, Workspace,
+}
+
+struct Digest {
+  size: usize,
+  bytes: [66]u8,
+}
+
+fn nibble(x: u8) -> u8 {
+  if (x >= '0' && x <= '9') return x - '0';
+  if (x >= 'A' && x <= 'F') return x - 'A' + 10;
+  if (x >= 'a' && x <= 'f') return x - 'a' + 10;
+  return 255;
+}
+
+fn token(s: str) -> Option<Digest> {
+  d: Digest = {};
+  if (text.startsWith(s, "sha512-")) d.size = 64;
+  else if (text.startsWith(s, "sha384-")) d.size = 48;
+  else if (text.startsWith(s, "sha256-")) d.size = 32;
+  else if (text.startsWith(s, "sha1-")) d.size = 20;
+  else return .None;
+  finish := match text.findByte(s, '?', 0) { .Some(i) => i, .None => s.len };
+  start: usize = d.size == 20 ? 5 : 7;
+  n := match decode(s[start..finish], d.bytes[..], Encoding.Standard) {
+    .Ok(v) => v, .Err(_) => { return .None; },
+  };
+  if (n != d.size) return .None;
+  return .Some(d);
+}
+
+fn strongest(sri: str, shasum: str) -> Option<Digest> {
+  best: Digest = {};
+  if (sri.len == 0) {
+    if (shasum.len != 40) return .None;
+    best.size = 20;
+    for (i: usize = 0; i < 20; i++) {
+      hi := nibble(shasum[2 * i]);
+      lo := nibble(shasum[2 * i + 1]);
+      if (hi == 255 || lo == 255) return .None;
+      best.bytes[i] = hi * 16 + lo;
+    }
+  }
+  start: usize = 0;
+  for (i: usize = 0; i <= sri.len; i++) {
+    if (i < sri.len && sri[i] > 32) continue;
+    if (i > start) {
+      match token(sri[start..i]) {
+        .Some(d) => { if (d.size > best.size) best = d; }, .None => {},
+      };
+    }
+    start = i + 1;
+  }
+  if (best.size == 0) return .None;
+  return .Some(best);
+}
+
+fn accepts(digest: &[u8], expected: &Digest, sri: str) -> bool {
+  if (text.eq(digest, expected.bytes[..expected.size])) return true;
+  // Multiple digests of the strongest algorithm can be advertised. Only
+  // scan for a second candidate after the first one failed.
+  start: usize = 0;
+  for (i: usize = 0; i <= sri.len; i++) {
+    if (i < sri.len && sri[i] > 32) continue;
+    if (i > start) {
+      match token(sri[start..i]) {
+        .Some(d) => {
+          if (d.size == digest.len && text.eq(digest, d.bytes[..d.size])) return true;
+        },
+        .None => {},
+      };
+    }
+    start = i + 1;
+  }
+  return false;
+}
+
+fn checked(data: &[u8], expected: &Digest, sri: str) -> bool {
+  if (expected.size == 64) {
+    h := Sha512.hash(data);
+    return accepts(h.asBytes(), expected, sri);
+  }
+  if (expected.size == 48) {
+    h := Sha384.hash(data);
+    return accepts(h.asBytes(), expected, sri);
+  }
+  if (expected.size == 32) {
+    h := Sha256.hash(data);
+    return accepts(h.asBytes(), expected, sri);
+  }
+  h := Sha1.hash(data);
+  return accepts(h.asBytes(), expected, sri);
+}
+
+pub fn verify(data: &[u8], integrity: str, shasum: str) -> bool {
+  return match strongest(integrity, shasum) { .Some(d) => checked(data, &d, integrity), .None => false };
+}
+
+fn component(name: str) -> bool {
+  if (name.len == 0 || name[0] == '.' || text.eq(name, "node_modules")) return false;
+  for (i: usize = 0; i < name.len; i++) {
+    c := name[i];
+    if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') continue;
+    if (c != '_' && c != '-' && c != '.' && c != '~') return false;
+  }
+  return true;
+}
+
+pub fn validName(name: str) -> bool {
+  if (name.len == 0 || name.len > 214) return false;
+  if (name[0] != '@') return component(name);
+  slash := match text.findByte(name, '/', 1) { .Some(i) => i, .None => { return false; }, };
+  return component(name[1..slash]) && component(name[slash + 1..]);
+}
+
+pub fn packumentUrl(a: AllocRef, registry: str, name: str) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromStr(a, registry);
+  if (registry.len == 0 || registry[registry.len - 1] != '/') try out.push('/');
+  match text.findByte(name, '/', 0) {
+    .Some(i) => {
+      try out.pushStr(name[..i]);
+      try out.pushStr("%2f");
+      try out.pushStr(name[i + 1..]);
+    },
+    .None => { try out.pushStr(name); },
+  };
+  return .Ok(out);
+}
+
+fn hexFile(a: AllocRef, dir: str, prefix: str, bytes: &[u8]) -> Result<ByteBuf, AllocError> {
+  alphabet: str = "0123456789abcdef";
+  out := try ByteBuf.fromStr(a, dir);
+  try out.push('/');
+  try out.pushStr(prefix);
+  try out.reserve(bytes.len * 2);
+  for (i: usize = 0; i < bytes.len; i++) {
+    try out.push(alphabet[(usize)bytes[i] >> 4]);
+    try out.push(alphabet[(usize)bytes[i] & 15]);
+  }
+  return .Ok(out);
+}
+
+fn mkdir(a: AllocRef, path: str) -> Result<bool, PmError> {
+  return match fs.mkdirAll(a, path) { .Ok(_) => .Ok(true), .Err(_) => .Err(.Io) };
+}
+
+fn join(a: AllocRef, base: str, rel: str) -> Result<ByteBuf, PmError> {
+  return match fs.joinPath(a, base, rel) { .Ok(v) => .Ok(v), .Err(_) => .Err(.Io) };
+}
+
+fn parseDocument(a: AllocRef, name: str, raw: str) -> Result<JsonDoc, PmError> {
+  doc := match JsonDoc.parse(a, raw) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidPackage); }, };
+  actual := match doc.getStr(doc.root(), "name") { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+  versions := match doc.get(doc.root(), "versions") { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+  if (!text.eq(name, actual) || doc.kind(versions) != JsonKind.Object) return .Err(.InvalidPackage);
+  return .Ok(doc);
+}
+
+pub interface Transport {
+  fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16;
+}
+
+pub struct Cache<'a> {
+  pub directory: str<'a>,
+  pub offline: bool,
+  pub freshSeconds: u64,
+}
+
+impl<'a> Cache<'a> {
+  pub fn new(directory: str<'a>) -> Self {
+    config: Cache<'a> = { directory, false, 300 };
+    return config;
+  }
+  // Client.get(url, isMetadata, validator, body, nextValidator) returns an
+  // HTTP status (0 on transport failure). Cached metadata is keyed by the
+  // complete registry URL, so scopes and registry changes remain isolated.
+  pub fn document(self: &Self, a: AllocRef, client: &mut dyn Transport, files: &[NpmIni], name: str) -> Result<JsonDoc, PmError> {
+    if (!validName(name)) return .Err(.InvalidPackage);
+    registry := match registryFor(files, name) { .Some(v) => v, .None => "https://registry.npmjs.org/" };
+    url := match packumentUrl(a, registry, name) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    hash := Sha256.hash(url.asBytes());
+    path := match hexFile(a, self.directory, "doc-", hash.asBytes()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    old := match fs.readFile(a, path.asStr()) { .Ok(v) => v, .Err(_) => ByteBuf.new(a) };
+    end := match text.findByte(old.asStr(), 10, 0) { .Some(i) => i, .None => old.len() };
+    cached := end < old.len();
+    if (cached) {
+      now := unixNowSecs();
+      mtime := match fs.stat(a, path.asStr()) { .Ok(st) => (u64)st.mtimeSec, .Err(_) => (u64)0 };
+      if (self.offline || (mtime <= now && now - mtime < self.freshSeconds)) {
+        match parseDocument(a, name, old.asStr()[end + 1..]) {
+          .Ok(v) => { return .Ok(v); },
+          .Err(_) => { cached = false; },
+        };
+      }
+    }
+    if (self.offline) return .Err(.Offline);
+    body := ByteBuf.new(a);
+    tag := ByteBuf.new(a);
+    status := client.get(url.asStr(), true, cached ? old.asStr()[..end] : "", &mut body, &mut tag);
+    if (status == 304 && cached) {
+      doc := try parseDocument(a, name, old.asStr()[end + 1..]);
+      match fs.writeFileAtomic(a, path.asStr(), old.asBytes()) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+      return .Ok(doc);
+    }
+    if (status == 404) return .Err(.NotFound);
+    if (status != 200) return .Err(.Network);
+    doc := try parseDocument(a, name, body.asStr());
+    for (i: usize = 0; i < tag.len(); i++) if (tag.asStr()[i] < 32) return .Err(.Network);
+    try mkdir(a, self.directory);
+    parts: [3]str = { tag.asStr(), "\n", body.asStr() };
+    match fs.writeFileAtomicParts(a, path.asStr(), parts[..]) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+    return .Ok(doc);
+  }
+
+  pub fn acquire(self: &Self, a: AllocRef, client: &mut dyn Transport, url: str, integrity: str, shasum: str) -> Result<ByteBuf, PmError> {
+    expected := match strongest(integrity, shasum) { .Some(v) => v, .None => { return .Err(.Integrity); }, };
+    // A multi-digest promise may match a later digest. Keep its file
+    // separate so a valid alternate cannot replace the first digest's file.
+    multi := false;
+    for (i: usize = 0; i < integrity.len; i++) if (integrity[i] <= 32) multi = true;
+    key := expected;
+    if (multi) {
+      hash := Sha256.hash(integrity);
+      key.size = 32;
+      for (i: usize = 0; i < 32; i++) key.bytes[i] = hash.asBytes()[i];
+    }
+    path := match hexFile(a, self.directory, multi ? "sri-" : "tgz-", key.bytes[..key.size]) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Allocation); },
+    };
+    match fs.readFile(a, path.asStr()) {
+      .Ok(data) => {
+        if (checked(data.asBytes(), &expected, integrity)) return .Ok(data);
+        if (self.offline) return .Err(.Integrity);
+      },
+      .Err(_) => {},
+    };
+    if (self.offline) return .Err(.Offline);
+    body := ByteBuf.new(a);
+    ignored := ByteBuf.new(a);
+    status := client.get(url, false, "", &mut body, &mut ignored);
+    if (status == 404) return .Err(.NotFound);
+    if (status != 200) return .Err(.Network);
+    if (!checked(body.asBytes(), &expected, integrity)) return .Err(.Integrity);
+    try mkdir(a, self.directory);
+    match fs.writeFileAtomic(a, path.asStr(), body.asBytes()) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+    return .Ok(body);
+  }
+}
+
+// A client for callers that run entirely from a populated cache.
+pub struct OfflineClient { reserved: usize, }
+impl Transport for OfflineClient {
+  fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+    return 0;
+  }
+}
+
+pub struct InstallOptions<'a> {
+  pub os: str<'a>,
+  pub cpu: str<'a>,
+  pub libc: str<'a>,
+  pub maxUnpacked: usize,
+}
+
+impl<'a> InstallOptions<'a> {
+  pub fn new(osName: str<'a>, cpu: str<'a>, libc: str<'a>) -> Self {
+    options: InstallOptions<'a> = { osName, cpu, libc, 268435456 };
+    return options;
+  }
+}
+
+pub struct Installed {
+  pub packages: usize,
+  pub linked: usize,
+  pub commands: usize,
+  pub skippedScripts: usize,
+}
+
+fn containsModules(path: str) -> bool {
+  start: usize = 0;
+  for (i: usize = 0; i <= path.len; i++) {
+    if (i != path.len && path[i] != '/') continue;
+    if (text.eq(path[start..i], "node_modules")) return true;
+    start = i + 1;
+  }
+  return false;
+}
+
+// Only plain files and directories pass the tar reader. The private stage
+// receives every archive before any dependency links are created.
+fn unpack(a: AllocRef, destination: str, data: &[u8], limit: usize) -> Result<bool, PmError> {
+  if (data.len < 18) return .Err(.Archive);
+  length := (usize)readU32Le(data, data.len - 4);
+  if (length > limit) return .Err(.Limit);
+  tar := ByteBuf.new(a);
+  match tar.pushRepeated(0, length) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+  if (match inflateGzip(data, tar.asMutBytes()) { .Some(size) => size != length, .None => true }) return .Err(.Archive);
+  reader := match Reader.open(tar.asBytes(), (u64)limit) { .Ok(v) => v, .Err(_) => { return .Err(.Archive); }, };
+  name: [4096]u8 = {};
+  found := false;
+  while (true) {
+    item := match reader.next() { .Ok(v) => v, .Err(_) => { return .Err(.Archive); }, };
+    member := match item { .Some(v) => v, .None => { break; }, };
+    len := match member.path(name[..]) { .Ok(v) => v, .Err(_) => { return .Err(.Archive); }, };
+    slash := match text.findByte(name[..len], '/', 0) { .Some(i) => i, .None => len };
+    if (slash == len) {
+      if (member.directory) continue;
+      return .Err(.Archive);
+    }
+    relative: str = name[slash + 1..len];
+    if (!isSafePath(relative) || containsModules(relative)) return .Err(.Archive);
+    path := try join(a, destination, relative);
+    if (member.directory) {
+      try mkdir(a, path.asStr());
+      continue;
+    }
+    if (text.eq(relative, "package.json")) found = true;
+    // Most parent directories already exist. Avoid mkdir/stat on every
+    // component for every file of a large package.
+    match fs.writeFile(a, path.asStr(), member.data) {
+      .Ok(_) => {},
+      .Err(_) => {
+        try mkdir(a, paths.parent(path.asStr()));
+        match fs.writeFile(a, path.asStr(), member.data) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+      },
+    };
+    if (member.executable) {
+      match fs.chmod(a, path.asStr(), 0755) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+    }
+  }
+  if (!found) return .Err(.Archive);
+  return .Ok(true);
+}
+
+owned struct Place {
+  destination: ByteBuf,
+  modules: ByteBuf,
+  stage: ByteBuf,
+  previous: ByteBuf,
+  active: bool,
+  existing: bool,
+}
+
+const MARKER: str = ".sjs-managed";
+const FORMAT: str = "silkjs-pm/vel v1\n";
+
+fn managed(a: AllocRef, path: str) -> Result<bool, PmError> {
+  match fs.lstat(a, path) {
+    .Ok(v) => { if (!v.isDir || v.isSymlink) return .Err(.Unmanaged); },
+    .Err(e) => {
+      if (e == fs.FsError.NotFound) return .Ok(false);
+      return .Err(.Io);
+    },
+  };
+  marker := try join(a, path, MARKER);
+  st := match fs.lstat(a, marker.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Unmanaged); }, };
+  if (!st.isFile || st.isSymlink || st.size != FORMAT.len) return .Err(.Unmanaged);
+  body := match fs.readFile(a, marker.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Unmanaged); }, };
+  if (!body.eqStr(FORMAT)) return .Err(.Unmanaged);
+  return .Ok(true);
+}
+
+fn memberPlace(a: AllocRef, root: str, stage: str, path: str, index: usize) -> Result<Place, PmError> {
+  if (index == 0 && !text.eq(path, ".")) return .Err(.Workspace);
+  if (index != 0 && (!isSafePath(path) || containsModules(path))) return .Err(.Workspace);
+  location := try join(a, root, path);
+  real := match paths.canonicalize(a, location.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Workspace); }, };
+  if (index != 0 && (!paths.hasPrefixPath(real.asStr(), root) || !real.eqStr(location.asStr()))) return .Err(.Workspace);
+  modules := try join(a, real.asStr(), "node_modules");
+  existing := try managed(a, modules.asStr());
+  current := try join(a, stage, "new-");
+  previous := try join(a, stage, "old-");
+  match current.pushU64((u64)index) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+  match previous.pushU64((u64)index) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+  try mkdir(a, current.asStr());
+  marker := try join(a, current.asStr(), MARKER);
+  match fs.writeFile(a, marker.asStr(), FORMAT) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+  result: Place = { real, modules, current, previous, true, existing };
+  return .Ok(result);
+}
+
+fn packagePlace(a: AllocRef, graph: &Graph, root: &Place, index: usize) -> Result<Place, PmError> {
+  n := match graph.node(index) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+  if (!validName(n.name)) return .Err(.InvalidPackage);
+  key := match graph.key(a, index) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  for (i: usize = 0; i < key.len(); i++) {
+    c := key.asStr()[i];
+    if (c == '/' && i < n.name.len) key.asMutBytes()[i] = '+';
+    else if (c == '/' || c == '\\' || c == ':' || c < 32) return .Err(.InvalidPackage);
+  }
+  rel := try join(a, ".sjs", key.asStr());
+  suffix := try join(a, rel.asStr(), "node_modules");
+  modules := try join(a, root.modules.asStr(), suffix.asStr());
+  staged := try join(a, root.stage.asStr(), suffix.asStr());
+  dest := try join(a, modules.asStr(), n.name);
+  result: Place = { dest, modules, staged, ByteBuf.new(a), false, false };
+  return .Ok(result);
+}
+
+fn symbolic(a: AllocRef, from: &Place, alias: str, destination: str) -> Result<bool, PmError> {
+  actual := try join(a, from.stage.asStr(), alias);
+  final := try join(a, from.modules.asStr(), alias);
+  origin := paths.parent(final.asStr());
+  relative := match paths.relative(a, origin, destination) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  if (text.eq(relative.asStr(), "")) return .Err(.InvalidPackage);
+  if (origin.len != from.modules.len()) try mkdir(a, paths.parent(actual.asStr()));
+  target := match relative.asCStr() { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  link := match actual.asCStr() { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  if (unsafe { os.symlink(target, link) } != 0) return .Err(.Io);
+  return .Ok(true);
+}
+
+fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &mut Installed) -> Result<bool, PmError> {
+  edges := graph.edges(index);
+  commands := HashMap<str, bool>.new(a);
+  for (j: usize = 0; j < edges.len; j++) {
+    e := edges[j];
+    if (!places[e.target].active || index == e.target) continue;
+    if (!validName(e.alias)) return .Err(.InvalidPackage);
+    target := match graph.node(e.target) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+    try symbolic(a, &places[index], e.alias, places[e.target].destination.asStr());
+    totals.linked++;
+    bins := match target.manifest.bins(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    for (k: usize = 0; k < bins.len(); k++) {
+      bin := bins.asSlice()[k];
+      if (!component(bin.name) || commands.contains(&bin.name)) continue;
+      path := bin.path;
+      while (text.startsWith(path, "./")) path = path[2..];
+      if (!isSafePath(path) || containsModules(path)) return .Err(.InvalidPackage);
+      command := try join(a, ".bin", bin.name);
+      file := try join(a, places[e.target].destination.asStr(), path);
+      if (e.target >= graph.importerCount()) {
+        dir := try join(a, places[e.target].stage.asStr(), target.name);
+        actual := try join(a, dir.asStr(), path);
+        if (!fs.exists(a, actual.asStr())) continue;
+        match fs.chmod(a, actual.asStr(), 0755) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+      }
+      try symbolic(a, &places[index], command.asStr(), file.asStr());
+      match commands.insert(bin.name, true) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+      totals.commands++;
+    }
+  }
+  return .Ok(true);
+}
+
+fn rename(a: AllocRef, src: str, dest: str) -> bool {
+  old := match ByteBuf.fromStr(a, src) { .Ok(v) => v, .Err(_) => { return false; }, };
+  fresh := match ByteBuf.fromStr(a, dest) { .Ok(v) => v, .Err(_) => { return false; }, };
+  p := match old.asCStr() { .Ok(v) => v, .Err(_) => { return false; }, };
+  q := match fresh.asCStr() { .Ok(v) => v, .Err(_) => { return false; }, };
+  return unsafe { os.rename(p, q) } == 0;
+}
+
+fn publish(a: AllocRef, members: &[Place], retain: &mut bool) -> Result<bool, PmError> {
+  done: usize = 0;
+  while (done < members.len) {
+    place := &members[done];
+    if (place.existing && !rename(a, place.modules.asStr(), place.previous.asStr())) break;
+    if (!rename(a, place.stage.asStr(), place.modules.asStr())) {
+      if (place.existing && !rename(a, place.previous.asStr(), place.modules.asStr())) *retain = true;
+      break;
+    }
+    done++;
+  }
+  if (done == members.len) return .Ok(true);
+  while (done > 0) {
+    done--;
+    place := &members[done];
+    if (!rename(a, place.modules.asStr(), place.stage.asStr())) *retain = true;
+    if (place.existing && !rename(a, place.previous.asStr(), place.modules.asStr())) *retain = true;
+  }
+  return .Err(.Io);
+}
+
+fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph, members: &[str],
+  options: InstallOptions, root: str, temporary: str, retain: &mut bool) -> Result<Installed, PmError> {
+  totals: Installed = {};
+  places := Vec<Place>.new(a);
+  queue := Vec<usize>.new(a);
+  names := HashMap<str, bool>.new(a);
+  for (i: usize = 0; i < members.len; i++) {
+    if (names.contains(&members[i])) return .Err(.Workspace);
+    match names.insert(members[i], true) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    place := try memberPlace(a, root, temporary, members[i], i);
+    match places.push(place) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    match queue.push(i) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+  }
+  for (i: usize = members.len; i < graph.count(); i++) {
+    place := try packagePlace(a, graph, &places.asSlice()[0], i);
+    match places.push(place) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+  }
+  // Walk only the reachable host subgraph. Dependencies below a skipped
+  // optional platform package must not trigger downloads either.
+  for (k: usize = 0; k < queue.len(); k++) {
+    edges := graph.edges(queue.asSlice()[k]);
+    for (j: usize = 0; j < edges.len; j++) {
+      i := edges[j].target;
+      if (places.asSlice()[i].active) continue;
+      n := match graph.node(i) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+      if (!n.manifest.supports(options.os, options.cpu, options.libc)) continue;
+      tarball := try cache.acquire(a, client, n.tarball, n.integrity, n.shasum);
+      dest := try join(a, places.asSlice()[i].stage.asStr(), n.name);
+      if (fs.exists(a, dest.asStr())) return .Err(.InvalidPackage);
+      try mkdir(a, dest.asStr());
+      try unpack(a, dest.asStr(), tarball.asBytes(), options.maxUnpacked);
+      places.asMutSlice()[i].active = true;
+      match queue.push(i) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+      totals.packages++;
+      if (n.manifest.hasInstallScript) totals.skippedScripts++;
+    }
+  }
+  for (i: usize = 0; i < queue.len(); i++) try connect(a, graph, places.asSlice(), queue.asSlice()[i], &mut totals);
+  try publish(a, places.asSlice()[..members.len], retain);
+  return .Ok(totals);
+}
+
+// Publish only after successful acquisition, validation, extraction and linking.
+// An unmanaged node_modules is never replaced. Repeated installs of a managed
+// workspace replace the full tree, removing stale dependencies and commands.
+pub fn install(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph,
+  project: str, members: &[str], options: InstallOptions) -> Result<Installed, PmError> {
+  if (members.len == 0 || members.len != graph.importerCount()) return .Err(.Workspace);
+  root := match paths.canonicalize(a, project) { .Ok(v) => v, .Err(_) => { return .Err(.Workspace); }, };
+  prefix := try join(a, root.asStr(), ".sjs-stage-");
+  temporary := match fs.createTempDir(a, prefix.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Io); }, };
+  retain := false;
+  outcome := populate(a, cache, client, graph, members, options, root.asStr(), temporary.asStr(), &mut retain);
+  if (!retain) {
+    match fs.removeDirAll(a, temporary.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+  }
+  return outcome;
+}
+
+// Queue dependency descriptors (string views) rather than Manifest records.
+// JsonDoc handles can relocate while the vector grows. Their decoded strings
+// are in the documents' own allocations and remain stable.
+struct Request<'a> {
+  name: str<'a>,
+  selector: str<'a>,
+  optional: bool,
+}
+
+fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m: Manifest<'a>, member: bool) -> Result<bool, PmError> {
+  deps := match m.dependencies(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  for (i: usize = 0; i < deps.len(); i++) {
+    d := deps.asSlice()[i];
+    if ((member && d.kind == Kind.Peer) || (!member && d.kind == Kind.Development) || d.optionalPeer) continue;
+    name := d.name;
+    spec := d.spec;
+    if (member && text.startsWith(spec, "catalog:")) {
+      spec = match root.catalogSpec(spec[8..], name) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+    }
+    if (text.startsWith(spec, "workspace:")) continue;
+    if (text.startsWith(spec, "npm:")) {
+      body := spec[4..];
+      slash := match text.findByte(body, '@', 1) { .Some(v) => v, .None => body.len };
+      name = body[..slash];
+      spec = slash == body.len ? "" : body[slash + 1..];
+    }
+    optional := d.kind == Kind.Optional || d.kind == Kind.Peer;
+    if (!validName(name)) {
+      if (optional) continue;
+      return .Err(.InvalidPackage);
+    }
+    request: Request<'a> = { name, spec, optional };
+    match queue.push(request) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+  }
+  return .Ok(true);
+}
+
+owned struct Seen<'a> {
+  index: usize,
+  versions: Vec<str<'a>>,
+  selectors: Vec<str<'a>>,
+}
+
+// Fetch metadata for root and transitive dependencies. At most one successful
+// request per package name. Expand a release only once, including cycles. Hand
+// the result to Registry.readDocuments and Graph.resolve with the same pins.
+pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
+  members: &[Manifest], pins: &[Pin]) -> Result<Vec<JsonDoc>, PmError> {
+  if (members.len == 0) return .Err(.Workspace);
+  documents := Vec<JsonDoc>.new(a);
+  queue := Vec<Request>.new(a);
+  seen := HashMap<str, usize>.new(a);
+  known := Vec<Seen>.new(a);
+  for (i: usize = 0; i < members.len; i++) try enqueue(a, &mut queue, members[0], members[i], true);
+  for (i: usize = 0; i < queue.len(); i++) {
+    entry := queue.asSlice()[i];
+    name := entry.name;
+    pos := match seen.get(&name) { .Some(v) => *v, .None => known.len() };
+    if (pos == known.len()) {
+      doc := match cache.document(a, client, files, name) {
+        .Ok(v) => v,
+        .Err(e) => {
+          if (entry.optional && (e == PmError.NotFound || e == PmError.Offline)) continue;
+          return .Err(e);
+        },
+      };
+      row: Seen = { documents.len(), Vec<str>.new(a), Vec<str>.new(a) };
+      match documents.push(doc) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+      match seen.insert(name, pos) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+      match known.push(row) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    }
+    // Avoid re-indexing the document for duplicate requests. A previously
+    // selected compatible release is reused by Graph.resolve too.
+    same := false;
+    selectors := known.asSlice()[pos].selectors.asSlice();
+    for (j: usize = 0; j < selectors.len; j++) if (text.eq(selectors[j], entry.selector)) same = true;
+    if (same) continue;
+    match known.asMutSlice()[pos].selectors.push(entry.selector) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); },
+    };
+    existing := known.asSlice()[pos].versions.asSlice();
+    if (existing.len > 0) {
+      match VersionRange.parseNpm(entry.selector) {
+        .Ok(range) => {
+          for (j: usize = 0; j < existing.len; j++) {
+            match Version.parse(existing[j]) {
+              .Ok(v) => { if (range.matches(&v)) same = true; }, .Err(_) => {},
+            };
+          }
+        },
+        .Err(_) => {},
+      };
+      if (same) continue;
+    }
+    index := known.asSlice()[pos].index;
+    doc := &documents.asSlice()[index];
+    item := match Packument.read(a, doc, doc.root()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    p := match item { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
+    chosen := p.select(entry.selector);
+    match VersionRange.parseNpm(entry.selector) {
+      .Ok(range) => {
+        for (j: usize = 0; j < pins.len; j++) {
+          if (!text.eq(name, pins[j].name)) continue;
+          k := match p.exact(pins[j].version) { .Some(v) => v, .None => { continue; }, };
+          release := match p.get(k) { .Some(v) => v, .None => { continue; }, };
+          if (range.matchesIncludingPrerelease(&release.version)) {
+            chosen = .Some(release);
+            break;
+          }
+        }
+      },
+      .Err(_) => {},
+    };
+    selected := match chosen { .Some(v) => v, .None => { continue; }, };
+    expanded := known.asSlice()[pos].versions.asSlice();
+    found := false;
+    for (j: usize = 0; j < expanded.len; j++) {
+      if (text.eq(expanded[j], selected.spelling)) found = true;
+    }
+    if (found) continue;
+    match known.asMutSlice()[pos].versions.push(selected.spelling) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    try enqueue(a, &mut queue, members[0], selected.manifest, false);
+  }
+  return .Ok(documents);
+}
+
+
+pub fn saveLock(a: AllocRef, path: str, graph: &Graph, members: &[str]) -> Result<bool, PmError> {
+  bytes := match writeLock(a, graph, members) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  lock := match bytes { .Some(v) => v, .None => { return .Err(.Workspace); }, };
+  return match fs.writeFileAtomic(a, path, lock.asBytes()) { .Ok(_) => .Ok(true), .Err(_) => .Err(.Io) };
+}
+
+pub fn loadLock(a: AllocRef, path: str) -> Result<JsonDoc, PmError> {
+  bytes := match fs.readFile(a, path) {
+    .Ok(v) => v, .Err(e) => { if (e == fs.FsError.NotFound) return .Err(.NotFound); return .Err(.Io); },
+  };
+  return match JsonDoc.parse(a, bytes.asStr()) { .Ok(v) => .Ok(v), .Err(_) => .Err(.InvalidPackage) };
+}

@@ -1,0 +1,44 @@
+# gpu_webgpu
+
+A native WebGPU package with a [path dependency](vel.toml) on [gpu_webgpu_sys](sys). The [preparation guide](../README.md) builds the pinned Dawn shared library. Import this package as `webgpu` and the low-level package as `webgpu_sys` for constants and descriptor types.
+
+```vel
+import webgpu { Device, GpuError, Pass, Draw }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+
+fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
+  gpu := try Device.open(a,library,sys.WGPUBackendType_Vulkan);
+  gpu.pushValidation();
+  image := try gpu.texture(64,64,sys.WGPUTextureFormat_RGBA8Unorm,1,
+    sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
+  view := try gpu.textureView(image);
+  pass: Pass = { .color = view, .clear = { 0.25,0.5,0.75,1 } };
+  empty: [1]Draw = {};
+  try gpu.begin();
+  try gpu.render(pass,empty[..0]);
+  try gpu.submit();
+  try gpu.popValidation();
+  return gpu.finishWork();
+}
+```
+
+## Resource lifetime
+
+Use one host thread per device. Keep the allocator alive for the lifetime of the device. Handles refer to device-owned objects and can be copied freely. Capture `mark()` after allocating persistent resources and call `resetTo(mark)` to release newer references in reverse order. A released handle cannot name the next object in the same slot. A device releases remaining resources, queue, device, adapter, instance and shared library on drop. Never reuse handles on a later device.
+
+WebGPU returns error objects for some invalid descriptors. Surround creation and recording with `pushValidation()` and `popValidation()` when checking new pipelines. On failure inspect `message()` before starting another request. For errors outside a scope, call `checkErrors()` after the queue completes. It processes events and consumes the first uncaptured error since the previous check. Device loss remains visible on subsequent checks. A callback records up to 2,048 diagnostic bytes. The device keeps callback storage alive until Dawn delivers loss during shutdown. Device creation, validation scope completion, mapped reads and explicit `finishWork()` synchronously wait for a single future. Submission is nonblocking. Use `discard()` to abandon an unfinished encoder after a recording error.
+
+## Rendering
+
+Compile WGSL with `shader`, create a render or compute pipeline, and build bind group zero from at most sixteen buffer, sampler or texture-view bindings. The render path supports one vertex stream, 16/32-bit indices, direct and indirect draws, instancing, one color attachment, optional depth testing, and four-sample MSAA resolve. In a pass, omitted bindings preserve previous state. No per-draw storage allocation is required. The device supports one active encoder. Pass multiple draws to `render` between `begin` and `submit`.
+
+Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
+
+For X11, pass the host display and XID to the unsafe `xlibSurface` constructor. Call `configureSurface` on creation and after resizing. Each frame, acquire the backbuffer, create a view, record, submit and present. Release that frame's handles before acquiring the next one. Unconfigure and release the surface before closing the window and display. See [the executable example](../main.vel).
+
+## Streaming commands and mapped buffers
+
+For command streams, use `beginRenderPass(pass)` inside an encoder instead of prebuilding a draw list. The returned `RenderPassEncoder` exclusively borrows the device. Call `setPipeline`, `setBindGroup`, `setVertexBuffer`, `setIndexBuffer`, `setViewport` or `setScissorRect`, then `draw`, `drawIndexed` or `drawIndirect`. Leaving scope ends and releases the pass, including on early return. Submit the encoder after the pass scope ends. A `writer(buffer, offset, size)` validates a fixed CopyDst range once, accepts repeated writes of that exact length, and borrows the device until the writer leaves scope. Use `submitWrites()` for an empty queue submission. See [the benchmark](../bench/main.vel).
+
+Use `mapAsync(buffer, mode, offset, size)` for a nonempty MapRead or MapWrite range. The returned `BufferMap` holds an exclusive device borrow while pending and while mapped. Poll with `poll()` or block with `wait()`. Once ready, use `read` or `write` with absolute offsets within that range. The wrapper checks transfer direction, alignment and bounds. Dropping the owner unmaps the buffer. Dropping an unfinished request cancels the map and drains its callback before returning the device borrow. `readBuffer` remains the synchronous convenience API.

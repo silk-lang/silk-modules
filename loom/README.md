@@ -100,6 +100,41 @@ vel run --target loom-host-tests --backend=llvm
 LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
 ```
 
+## Multiple windows
+
+[The Mirror application](mirror.vel) drives two windows from one model. Each `loom.host.Window` keeps its own SilkUI dispatcher, geometry and `loom.tree.Surface`. Calling `window.feed` temporarily switches the host to that surface and restores the main window even on error. Mark the secondary surface dirty after updating the model through the main window. The [headless tests](mirror_tests.vel) exercise independent focus, updating the count in both directions, all three close paths and reopening.
+
+Run the [native example](mirror_app.vel) from the repository root on X11. The second command opens the secondary window through the UI, checks that the first button changes, and compares every pixel of the primary window against the CPU render. Use an unobscured disposable 24-bit X server for this check.
+
+```sh
+vel run --target loom-mirror
+vel run --target loom-mirror -- --check
+```
+
+The example renders text with the packaged font, Vel text shaper and vector rasterizer. The window API uses explicit lifecycle calls. Automatic window declarations, thread separation and multi-platform launchers remain open.
+
+## Program inspection
+
+[The inspector](inspect.vel) implements the local `silk-ui` program extension. [The counter test](inspect_tests.vel) demonstrates attachment, commands, notifications, state files, live panel rendering and restore. The same test exercises DevTools edits and frame history.
+
+1. Supply a snapshot callback and message formatter to `Journal<A, M>.make`, then call `runtime.attach(journal)`. The snapshot callback fills a human-readable model and optional JSON state. Return false to suppress saving. Attach records the initial model. The [journal](journal.vel) keeps the latest 200 steps in a ring, recycles their buffers and discards saved JSON over 256 KiB. Detach to release the history. No serialization or recorder allocation runs by default.
+2. Create one `SilkUi<A, M>` per client with a typed restore callback. Feed JSON requests to `serve`. It supports `hello`, subscriptions, `silk-ui.program`, `silk-ui.messages`, `silk-ui.model`, `silk-ui.restore` and `silk-ui.save`. The latter two support local state files when the trusted host sets `allowFiles`. A successful save atomically writes a JSON object containing the step and model. Restore copies the requested state into the session. Call `apply` on the next host turn and mark the tree driver dirty if it returns true. It appends a DevTools step and preserves command side effects.
+3. Poll `topic` for `silk-ui.message` and `panel` for `silk-ui.view.program`. An open panel emits a reset batch followed by changed rows. Pass a remote click's node ID to `panelClick` to see a model diff or request a restore. The diff uses common prefixes and suffixes, followed by a longest common subsequence of the middle up to a million cells. Larger middles fall back to deletion and insertion.
+
+[Local DevTools](devtools.vel) offers element picking, hover and selection bounds, searchable element and change lists, edits with comments and resolution, and a 120-frame history. Call `Devtools.apply` with the application's current CSS after a render to layer edits on top. The node generation prevents an edit moving to a recycled ID. `suggest`, `complete`, `step` and `fieldCss` implement the declaration editor and Design field conversions.
+
+These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, complete remote protocol and replay client, native three-column DevTools window, events timeline, accessibility audit and visual golden fixtures remain open. The session reports port requests as work. Full asynchronous command traces, automatic model reflection and automatic mutation and reuse counts remain open.
+
+## Inspector transport
+
+[The inspector adapter](inspector.vel) connects the [query package](../ui_inspect/) and [local channels](../ui_inspect_server/) to a single SilkUI tree and a Loom host. Use a package build. [The integration tests](inspector_tests.vel) show how to open a local session and a TCP session side by side.
+
+1. Make `Inspector<Model, Message>` with your typed restore callback. For local sessions call `inspector.server.openLocal()`. For a socket explicitly call `inspector.server.listen(address)`. Only use a trusted development environment. The connection is unauthenticated and supports input. State file commands are disabled by default.
+2. Call `poll` periodically even when idle. Each call processes at most one request. Input commands pass through the same SilkUI event dispatcher as window input. The adapter settles model and view changes before the next input. Call `apply` on the next host turn for deferred state restores. Schedule a frame when either reports a change.
+3. After drawing, call `afterFrame(&host, &tree, treeChanged)`. It queues subscribed tree changes, frames, initial roots, program messages and Program panel mutations. Pass a change flag covering application and tree edits.
+
+Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. SilkUI test IDs, multi-root filtering, complete computed styles, arbitrary-depth pick paths, event history, screenshots, overlay drawing and remote panel input remain open.
+
 ## DOM hydration
 
 [dom_example.vel](dom_example.vel) runs a model and view, serializes a fragment and returns browser mutations. In a fresh `Html`, call `h.hydrate()` before rendering one root element. Finish the fragment as usual. Put `h.markup()` inside the browser host's root and pass `h.mutations()` to the Silk page's mutation consumer. Both borrow their storage from the builder and stay empty until a successful finish. Use the same base path on each side.
@@ -157,7 +192,7 @@ Create the list with `Children<…>.make(allocator, component)`. A `Component` s
 - `send(handle, message)` updates that child and returns an optional mapped message. Call `sendTo(handle, message, inbox)` during a parent update to queue the result for the next update round. Replacing only the output mapper keeps the child view clean.
 - `render(h)` writes every child into a fresh static or hydrating document. For retained subtrees, `renderChanged(index, h)` writes only a new, updated or changed-props child and returns whether it ran the view. A move alone leaves clean children untouched. Check the HTML builder's error before retaining a rendered result.
 
-The optional allocation test checks that unmounted models free their owned buffers and that 200 one-position rotations of 128 keyed children allocate nothing after warmup. Run it from the repository root with a current compiler.
+The optional allocation test checks that unmounted models free their owned buffers. It also checks that 200 one-position rotations of 128 keyed children, 400 recorded counter updates and the tree interactions described above allocate nothing after warmup. Run it from the repository root with a current compiler.
 
 ```sh
 vel --root "$PWD" --cfg allocChecks -O3 -o build/loom-alloc loom/tests.vel
@@ -168,4 +203,4 @@ This interface uses typed sibling lists. The parent still routes events to child
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, persistent state and journal replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, inspector, DevTools and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, full inspector protocol, native DevTools and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.

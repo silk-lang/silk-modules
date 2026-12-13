@@ -1,6 +1,6 @@
 # Complete-buffer compression
 
-The `compression` package uses Vel 359’s `std.compress` implementations. It exposes checksums, encoders and decoders, and the complete-buffer operations corresponding to [SilkJS compression modes](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/silkcompress/src/ext/compression_silk.silk). No system codec libraries are required.
+The `compression` package uses Vel’s `std.compress` implementations. It exposes checksums, encoders and decoders, and the complete-buffer operations corresponding to [SilkJS compression modes](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/silkcompress/src/ext/compression_silk.silk). No system codec libraries are required.
 
 `process(alloc, mode, input, output)` returns a result with the number of bytes written. Supply disjoint buffers, choose an output budget before allocating, and discard output after failure. The mode numbers match the SilkJS executor.
 
@@ -22,4 +22,4 @@ Use the typed functions directly when the format is known.
 - `decodeBrotli(alloc, input, output)` and `decodeZstd(input, output)` return `Result<usize, DecodeError>`.
 - `crc32(bytes)` and `adler32(bytes)` compute checksums. For multiple buffers call `crc32Update(previous, bytes)` starting at zero or `adler32Update(previous, bytes)` starting at one.
 
-[The consumer example](../examples/packages/src/main.vel) round-trips gzip. Run `vel task check compression both` and `vel task optimized compression both` to test all modes. Incremental flush, parameter updates, dictionaries, workers, JavaScript handles and resource tracking remain unported.
+[The consumer example](../examples/packages/src/main.vel) round-trips gzip. Run `vel task check compression both` and `vel task optimized compression both` to test all modes. For incremental flush, parameter updates, dictionaries or background jobs, see [streaming compression](../native_compression/).

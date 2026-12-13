@@ -2,6 +2,7 @@
 // All handlers observe one model snapshot per event. Messages they produce
 // are delivered in order, followed by any messages emitted by update().
 import loom { Html }
+import loom.journal { Journal }
 import loom.diff { textKey }
 import std.collections.bytes { ByteBuf }
 import std.collections.hashmap { HashMap }
@@ -13,6 +14,14 @@ pub enum Error { OutOfMemory, ClockReversed, CascadeLimit, DuplicateTimer }
 pub enum Kind {
   Every, AnimationFrame, Shortcut, CloseRequested, MenuAction,
   FileDrag, WindowFocus, Resize, Scale, Location, Appearance, Port,
+}
+pub fn eventName(kind: Kind) -> str<'static> {
+  return match kind {
+    .Every => "timer", .AnimationFrame => "animation frame", .Shortcut => "shortcut",
+    .CloseRequested => "close", .MenuAction => "menu", .FileDrag => "drag",
+    .WindowFocus => "focus", .Resize => "resize", .Scale => "scale",
+    .Location => "location", .Appearance => "appearance", .Port => "port",
+  };
 }
 pub enum Drag { Enter, Over, Leave, Drop }
 
@@ -223,6 +232,7 @@ pub owned struct Runtime<A, M> {
   next: Subscriptions,
   location: ByteBuf,
   clock: u64,
+  recording: Vec<Journal<A, M>>,
 };
 
 impl<A, M> Runtime<A, M> {
@@ -234,11 +244,52 @@ impl<A, M> Runtime<A, M> {
     rt: Self = {
       .state = state, .app = app, .inbox = inbox, .current = Vec<Option<M>>.new(a),
       .active = Subscriptions.make(a), .next = Subscriptions.make(a),
-      .location = ByteBuf.new(a), .clock = now,
+      .location = ByteBuf.new(a), .clock = now, .recording = Vec<Journal<A, M>>.new(a),
     };
     try rt.collect();
     try rt.navigate(path);
     return .Ok(rt);
+  }
+
+  // The recorder is opt-in. No model or message bytes are copied on
+  // the normal path. Only the active recorder owns a snapshot ring.
+  pub fn attach(self: &mut Self, journal: Journal<A, M>) -> Result<bool, Error> {
+    match journal.marker(&self.state, self.clock, "init", "init") {
+      .Err(_) => { return .Err(.OutOfMemory); }, .Ok(_) => {},
+    };
+    self.recording.clear();
+    return match self.recording.push(journal) { .Ok(_) => .Ok(true), .Err(_) => .Err(.OutOfMemory) };
+  }
+  pub fn detach(self: &mut Self) { self.recording.clear(); }
+  pub fn journal(self: &Self) -> Option<&Journal<A, M>> { return self.recording.get(0); }
+  pub fn journalMut(self: &mut Self) -> Option<&mut Journal<A, M>> {
+    if (self.recording.isEmpty()) return .None;
+    return .Some(&mut self.recording.asMutSlice()[0]);
+  }
+  pub fn restore(self: &mut Self, state: A, label: str) -> Result<bool, Error> {
+    if (!self.recording.isEmpty()) {
+      match self.recording.asMutSlice()[0].marker(&state, self.clock, "devtools", label) {
+        .Err(_) => { return .Err(.OutOfMemory); }, .Ok(_) => {},
+      };
+    }
+    self.state = state;
+    return self.collect();
+  }
+  pub fn cause(self: &mut Self, label: str, target: u32) -> Result<bool, Error> {
+    if (self.recording.isEmpty()) return .Ok(false);
+    return match self.recording.asMutSlice()[0].start(label, target) {
+      .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory),
+    };
+  }
+  pub fn subscriptionCount(self: &Self) -> usize {
+    return self.active.records.len() + self.active.ports.len();
+  }
+  pub fn subscriptionName(self: &Self, index: usize) -> str {
+    if (index >= self.active.records.len()) {
+      p := self.active.ports.asSlice()[index - self.active.records.len()];
+      return self.active.names.asStr()[p.start..p.end];
+    }
+    return eventName(self.active.records.asSlice()[index].kind);
   }
 
   pub fn model(self: &Self) -> &A { return &self.state; }
@@ -315,7 +366,10 @@ impl<A, M> Runtime<A, M> {
         self.enqueue(&ev);
       }
       if (self.inbox.failed) return .Err(Error.OutOfMemory);
-      if (self.inbox.queue.isEmpty()) return .Ok(count);
+      if (self.inbox.queue.isEmpty()) {
+        if (!self.recording.isEmpty()) self.recording.asMutSlice()[0].cause.clear();
+        return .Ok(count);
+      }
       if (round == 100) {
         self.inbox.queue.clear();
         return .Err(Error.CascadeLimit);
@@ -324,7 +378,23 @@ impl<A, M> Runtime<A, M> {
       count += self.current.len();
       for (i: usize = 0; i < self.current.len(); i++) {
         match ops.take<M>(&mut self.current.asMutSlice()[i]) {
-          .Some(msg) => { (self.app.update)(&mut self.state, msg, &mut self.inbox); },
+          .Some(msg) => {
+            if (self.recording.isEmpty()) {
+              (self.app.update)(&mut self.state, msg, &mut self.inbox);
+            } else {
+              r := &mut self.recording.asMutSlice()[0];
+              match r.begin(&msg) { .Err(_) => { return .Err(.OutOfMemory); }, .Ok(_) => {} };
+              first := self.inbox.requests.len();
+              (self.app.update)(&mut self.state, msg, &mut self.inbox);
+              for (k := first; k < self.inbox.requests.len(); k++) {
+                span := self.inbox.requests.asSlice()[k];
+                match r.command(self.inbox.bytes.asStr()[span.start..span.split]) {
+                  .Err(_) => { return .Err(.OutOfMemory); }, .Ok(_) => {},
+                };
+              }
+              match r.capture(&self.state, self.clock) { .Err(_) => { return .Err(.OutOfMemory); }, .Ok(_) => {} };
+            }
+          },
           .None => {},
         };
       }
@@ -346,6 +416,7 @@ impl<A, M> Runtime<A, M> {
   }
 
   pub fn deliver(self: &mut Self, ev: &Event) -> Result<usize, Error> {
+    if (!self.recording.isEmpty() && self.recording.asSlice()[0].cause.isEmpty()) try self.cause(eventName(ev.kind), 0);
     if (ev.kind == Kind.Location) return self.navigate(ev.path);
     if (ev.kind == Kind.Every) return self.advance(ev.timeNs);
     self.enqueue(ev);

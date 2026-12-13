@@ -1,0 +1,277 @@
+// AccessKit consumer semantics. Keep the traversal in preorder so subtrees
+// are contiguous, and stable application IDs independent of vector indices.
+import roles { Role }
+import schema { Node, NodeEntry, TreeId, TreeUpdate }
+import geometry { Affine, Point, Rect }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { swap }
+
+pub const NO_INDEX: usize = ~(usize)0;
+pub enum FilterResult : u8 { Include, ExcludeNode, ExcludeSubtree }
+
+struct Visit {
+  id: u64,
+  parent: usize,
+  ordinal: usize,
+  end: usize,
+  source: usize,
+  incoming: bool,
+  transform: Affine,
+  hidden: bool,
+}
+
+owned struct Snapshot {
+  entries: Vec<NodeEntry>,
+  order: Vec<Visit>,
+  index: HashMap<u64, usize>,
+}
+impl Snapshot {
+  fn make(a: AllocRef) -> Self {
+    s: Self = { Vec<NodeEntry>.new(a), Vec<Visit>.new(a), HashMap<u64, usize>.new(a) };
+    return s;
+  }
+  fn clear(self: &mut Self) {
+    self.entries.clear();
+    self.order.clear();
+    self.index.clear();
+  }
+}
+
+pub owned struct Changes {
+  pub added: Vec<u64>,
+  pub updated: Vec<u64>,
+  pub removed: Vec<u64>,
+  pub focusMoved: bool,
+}
+impl Changes {
+  fn make(a: AllocRef) -> Self {
+    c: Self = { Vec<u64>.new(a), Vec<u64>.new(a), Vec<u64>.new(a), false };
+    return c;
+  }
+  pub fn total(self: &Self) -> usize { return self.added.len() + self.updated.len() + self.removed.len(); }
+  fn clear(self: &mut Self) {
+    self.added.clear();
+    self.updated.clear();
+    self.removed.clear();
+    self.focusMoved = false;
+  }
+}
+
+pub owned struct Tree {
+  alloc: AllocRef,
+  current: Snapshot,
+  next: Snapshot,
+  incoming: HashMap<u64, usize>,
+  stack: Vec<Visit>,
+  changes: Changes,
+  pending: Changes,
+  toolkit: ByteBuf,
+  version: ByteBuf,
+  active: usize,
+  hostFocused: bool,
+}
+impl Tree {
+  pub fn make(a: AllocRef, hostFocused: bool) -> Self {
+    t: Self = {
+      a, Snapshot.make(a), Snapshot.make(a), HashMap<u64, usize>.new(a), Vec<Visit>.new(a),
+      Changes.make(a), Changes.make(a), ByteBuf.new(a), ByteBuf.new(a), NO_INDEX, hostFocused
+    };
+    return t;
+  }
+  pub fn toolkitName(self: &Self) -> str { return self.toolkit.asStr(); }
+  pub fn toolkitVersion(self: &Self) -> str { return self.version.asStr(); }
+  pub fn len(self: &Self) -> usize { return self.current.entries.len(); }
+  pub fn delta(self: &Self) -> &Changes { return &self.changes; }
+  pub fn index(self: &Self, id: u64) -> usize {
+    return match self.current.index.get(&id) { .Some(i) => *i, .None => NO_INDEX };
+  }
+  pub fn entry(self: &Self, i: usize) -> &NodeEntry { return &self.current.entries.asSlice()[i]; }
+  pub fn node(self: &Self, i: usize) -> &Node { return &self.current.entries.asSlice()[i].node; }
+  pub fn parent(self: &Self, i: usize) -> usize { return self.current.order.asSlice()[i].parent; }
+  pub fn indexInParent(self: &Self, i: usize) -> usize { return self.current.order.asSlice()[i].ordinal; }
+  pub fn end(self: &Self, i: usize) -> usize { return self.current.order.asSlice()[i].end; }
+  pub fn isDescendantOf(self: &Self, i: usize, root: usize) -> bool { return root < self.len() && i >= root && i < self.end(root); }
+  pub fn hidden(self: &Self, i: usize) -> bool { return self.current.order.asSlice()[i].hidden; }
+  pub fn focus(self: &Self) -> usize { return self.hostFocused ? self.active : NO_INDEX; }
+  pub fn setHostFocus(self: &mut Self, focused: bool) {
+    self.changes.clear();
+    self.changes.focusMoved = self.hostFocused != focused && self.active != NO_INDEX;
+    self.hostFocused = focused;
+  }
+  pub fn transform(self: &Self, i: usize) -> Affine { return self.current.order.asSlice()[i].transform; }
+  pub fn boundingBox(self: &Self, i: usize) -> Option<Rect> {
+    return match self.node(i).bounds() {
+      .Some(r) => .Some(self.transform(i).transformRectBbox(r)), .None => .None,
+    };
+  }
+  pub fn deepestChild(self: &Self, i: usize, last: bool) -> usize {
+    if (self.end(i) == i + 1) return NO_INDEX;
+    if (last) return self.end(i) - 1;
+    j := i + 1;
+    while (j + 1 < self.end(j)) j++;
+    return j;
+  }
+  pub fn filter(self: &Self, i: usize) -> FilterResult {
+    if (self.focus() == i) return .Include;
+    if (self.hidden(i)) return .ExcludeSubtree;
+    kind := self.node(i).accessRole();
+    if (kind == Role.GenericContainer || kind == Role.TextRun) return .ExcludeNode;
+    return .Include;
+  }
+  pub fn filteredParent(self: &Self, i: usize) -> usize {
+    p := self.parent(i);
+    while (p != NO_INDEX && self.filter(p) != FilterResult.Include) p = self.parent(p);
+    return p;
+  }
+  pub fn nodeAtPoint(self: &Self, point: Point) -> usize {
+    for (i := self.len(); i > 0;) {
+      i--;
+      if (self.filter(i) != FilterResult.Include) continue;
+      if (match self.node(i).bounds() {
+        .Some(r) => r.contains(self.transform(i).inverse().apply(point)), .None => false,
+      }) return i;
+    }
+    return NO_INDEX;
+  }
+
+  // Preflight every reference and allocation before moving any node. On
+  // failure the previous tree, focus and last successful change set survive.
+  pub fn update(self: &mut Self, change: TreeUpdate) -> Result<bool, AllocError> {
+    if (!change.treeId.equals(TreeId.root())) return .Ok(false);
+    if (self.len() == 0 && match change.tree { .None => true, .Some(_) => false }) return .Ok(false);
+    root := match change.tree { .Some(info) => info.root, .None => self.entry(0).id };
+    self.next.clear();
+    self.pending.clear();
+    self.stack.clear();
+    self.incoming.clear();
+    for (i: usize = 0; i < change.nodes.len(); i++) {
+      id := change.nodes.asSlice()[i].id;
+      if (self.incoming.contains(&id)) return .Ok(false);
+      try self.incoming.insert(id, i);
+    }
+    try self.stack.push({ .id = root, .parent = NO_INDEX, .ordinal = NO_INDEX });
+    seen: usize = 0;
+    while (!self.stack.isEmpty()) {
+      visit := match self.stack.pop() { .Some(v) => v, .None => { break; }, };
+      at := self.next.order.len();
+      if (visit.end != 0) {
+        self.next.order.asMutSlice()[visit.source].end = at;
+        continue;
+      }
+      if (self.next.index.contains(&visit.id)) return .Ok(false);
+      try self.next.index.insert(visit.id, at);
+      old := self.index(visit.id);
+      visit.source = match self.incoming.get(&visit.id) { .Some(v) => *v, .None => NO_INDEX };
+      visit.incoming = visit.source != NO_INDEX;
+      if (visit.incoming) seen++;
+      else visit.source = old;
+      if (visit.source == NO_INDEX) return .Ok(false);
+      n := visit.incoming ? &change.nodes.asSlice()[visit.source].node : &self.current.entries.asSlice()[old].node;
+      if (old == NO_INDEX) try self.pending.added.push(visit.id);
+      else if (visit.incoming && !self.node(old).equals(n)) try self.pending.updated.push(visit.id);
+      visit.hidden = n.isHidden();
+      visit.transform = Affine.identity();
+      if (visit.parent != NO_INDEX) {
+        p := self.next.order.asSlice()[visit.parent];
+        visit.transform = p.transform;
+        visit.hidden = visit.hidden || p.hidden;
+      }
+      match n.transform() {
+        .Some(m) => { visit.transform = visit.transform.multiply(m); },
+        .None => {},
+      };
+      visit.end = at + 1;
+      try self.next.order.push(visit);
+      kids := n.children();
+      if (kids.len > 0) try self.stack.push({ .source = at, .end = 1 });
+      for (j := kids.len; j > 0; j--) try self.stack.push({ .id = kids[j - 1], .parent = at, .ordinal = j - 1 });
+    }
+    if (seen != change.nodes.len()) return .Ok(false);
+    for (i: usize = 0; i < self.len(); i++) {
+      id := self.entry(i).id;
+      if (!self.next.index.contains(&id)) try self.pending.removed.push(id);
+    }
+    focus := match self.next.index.get(&change.focus) { .Some(v) => *v, .None => { return .Ok(false); }, };
+    target := self.next.order.asSlice()[focus];
+    focused := target.incoming ? &change.nodes.asSlice()[target.source].node : self.node(target.source);
+    match focused.activeDescendant() {
+      .Some(id) => {
+        focus = match self.next.index.get(&id) { .Some(v) => *v, .None => focus };
+      },
+      .None => {},
+    };
+    self.pending.focusMoved = self.hostFocused &&
+      (self.active == NO_INDEX || self.entry(self.active).id != self.next.order.asSlice()[focus].id);
+    try self.next.entries.reserve(self.next.order.len());
+    match change.tree {
+      .Some(info) => {
+        name := try ByteBuf.fromStr(self.alloc, info.toolkitName);
+        version := try ByteBuf.fromStr(self.alloc, info.toolkitVersion);
+        self.toolkit = name;
+        self.version = version;
+      },
+      .None => {},
+    };
+    for (i: usize = 0; i < self.next.order.len(); i++) {
+      v := self.next.order.asSlice()[i];
+      try self.next.entries.push({ v.id, Node.make(self.alloc, Role.Unknown) });
+      if (v.incoming) swap(&mut self.next.entries.asMutSlice()[i], &mut change.nodes.asMutSlice()[v.source]);
+      else swap(&mut self.next.entries.asMutSlice()[i], &mut self.current.entries.asMutSlice()[v.source]);
+    }
+    swap(&mut self.next, &mut self.current);
+    swap(&mut self.changes, &mut self.pending);
+    self.next.clear();
+    self.active = focus;
+    return .Ok(true);
+  }
+
+  pub fn value(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    n := self.node(i);
+    text := match n.value() { .Some(s) => s, .None => { return .Ok(false); }, };
+    if (n.accessRole() != Role.PasswordInput) return out.pushStr(text);
+    masked := true;
+    for (j: usize = 0; j < text.len; j++) if (text[j] != 42) masked = false;
+    if (masked) return out.pushStr(text);
+    for (j: usize = 0; j < text.len; j++) if ((text[j] & 192) != 128) try out.pushStr("•");
+    return .Ok(true);
+  }
+  fn appendInner(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    start := out.len();
+    for (j := i; j < self.end(i);) {
+      if (self.hidden(j)) {
+        j = self.end(j);
+        continue;
+      }
+      n := self.node(j);
+      label := match n.label() { .Some(s) => s, .None => "" };
+      if (label.len == 0 && (n.accessRole() == Role.Label || n.accessRole() == Role.TextRun)) {
+        label = match n.value() { .Some(v) => v, .None => "" };
+      }
+      if (label.len != 0) {
+        if (out.len() > start) try out.push(32);
+        try out.pushStr(label);
+        j = self.end(j);
+      } else j++;
+    }
+    return .Ok(out.len() > start);
+  }
+  pub fn label(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    n := self.node(i);
+    match n.label() { .Some(s) => { return out.pushStr(s); }, .None => {}, };
+    labels := n.labelledBy();
+    if (labels.len == 0) return self.appendInner(i, out);
+    start := out.len();
+    for (j: usize = 0; j < labels.len; j++) {
+      target := self.index(labels[j]);
+      if (target == NO_INDEX) continue;
+      before := out.len();
+      if (before > start) try out.push(32);
+      if (!(try self.appendInner(target, out))) out.truncate(before);
+    }
+    return .Ok(out.len() > start);
+  }
+}

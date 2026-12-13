@@ -43,6 +43,14 @@ Check the boolean result of each compute before reading geometry. `sourceBounds(
 
 For four equal grid columns set `style.columns = Template.repeat(4, Track.minmax(0, 1))`. For heterogeneous tracks use `Template.range(start, count)` and pass a shared track slice to `tree.computeWithTracks(width, height, tracks)`. Set `style.rows.implicit` or `style.columns.implicit` to change automatic track sizing. A child uses one-based `gridColumn` and `gridRow` starts, with zero selecting auto placement. Both spans default to one.
 
+## Responsive grids
+
+`Template.autoRepeat(Track.minmax(20, 1), Repeat.Fit)` generates as many columns as fit at a minimum of 20 pixels, collapses unoccupied tracks and shares the remaining space among the occupied tracks. Use `Repeat.Fill` to retain empty tracks. For a repeated subrange of a heterogeneous template, set `mode`, `repeatStart` and `repeatCount` on a `Template.range` containing one copy of the pattern. `implicitStart` and `implicitCount` select a cyclic list of implicit track sizes from the shared track buffer. Leading implicit tracks cycle backwards. Both logical axes remain limited to 64 tracks before collapsing empty tracks.
+
+Use `columnLines` and `rowLines` for signed CSS lines. Positive numbers count from the start, negative numbers from the end of the explicit grid, and zero means auto. For example, `GridLines { -2, -1, false }` selects the last explicit track. Set `spanned` for an explicit span with one definite line and specify its length in `columnSpan` or `rowSpan`. A positioned grid resolves absolute descendants against existing grid lines without creating extra tracks. An automatic edge on an absolute child reaches the padding edge.
+
+Grid sizing supports fixed and percentage `minmax` limits, fractional tracks, percentage gaps, equal-span planned increases and safe overflow alignment. `intrinsicGridWidth` selects intrinsic inline sizing, with `minContentWidth` selecting the lower growth constraint. These probes are partial for nested, measured and percentage-dependent content. The [CSS adapter](../css/README.md#grid-track-storage) parses these values directly from declarations.
+
 ## Scrolling and sticky positioning
 
 After layout, call `tree.setViewportScroll(x, y)` with the used viewport scroll offsets in CSS pixels. The host chooses the scroll range. Bounds queries translate normal content, leave fixed boxes anchored to the viewport and move sticky boxes and their descendants within the containing content box. No layout or text measurement runs when the offsets change.
@@ -59,7 +67,7 @@ A measured leaf accepts a `Measurement` containing min-content width, max-conten
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation, scrollbars, named grid lines and subgrid. Margin collapse stops at parent boundaries. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation, scrollbars, named grid lines and subgrid. Margin collapse stops at parent boundaries. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 

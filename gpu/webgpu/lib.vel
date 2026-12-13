@@ -1,0 +1,845 @@
+// Native WebGPU device and command recording. All resources are owned by
+// the device. Handles use generations so stale IDs cannot alias new slots.
+import webgpu_sys as sys {
+  Api, WGPUCommandEncoderDescriptor, WGPUCommandBufferDescriptor, WGPUChainedStruct, WGPUAdapterInfo, WGPUSurfaceSourceXlibWindow, WGPUSurfaceDescriptor,
+  WGPUSurfaceCapabilities, WGPUSurfaceConfiguration, WGPUSurfaceTexture, WGPUInstanceDescriptor, WGPURequestAdapterOptions, WGPUDeviceDescriptor,
+  WGPURequestAdapterCallbackInfo, WGPURequestDeviceCallbackInfo, WGPUBufferMapCallbackInfo,
+  WGPUPopErrorScopeCallbackInfo, WGPUQueueWorkDoneCallbackInfo, WGPUFutureWaitInfo, WGPULimits,
+  WGPUBufferDescriptor, WGPUTextureDescriptor, WGPUExtent3D, WGPUStringView, WGPUShaderSourceWGSL,
+  WGPUShaderModuleDescriptor, WGPUTexelCopyTextureInfo, WGPUTexelCopyBufferLayout, WGPUTexelCopyBufferInfo,
+  WGPUVertexAttribute, WGPUVertexBufferLayout, WGPUColorTargetState, WGPUFragmentState,
+  WGPURenderPipelineDescriptor, WGPUComputePipelineDescriptor, WGPUBindGroupDescriptor,
+  WGPUBindGroupEntry, WGPURenderPassColorAttachment, WGPURenderPassDescriptor, WGPUColor, WGPUDepthStencilState, WGPURenderPassDepthStencilAttachment
+}
+import std.mem.allocator { AllocRef }
+import std.os.dl { DynamicLib, RTLD_NOW }
+import std.collections.vec { Vec }
+
+pub enum GpuError {
+  MissingLibrary, Incompatible, NoInstance, NoAdapter, NoDevice, Wait, Validation,
+  Map, Queue, Allocation, InvalidHandle, InvalidRange, InvalidState, CreationFailed, SurfaceLost, SurfaceTimeout, SurfaceOutdated, DeviceLost, OutOfMemory, Internal
+}
+
+pub struct Handle {
+  index: usize,
+  generation: u64,
+  owner: *void,
+}
+
+impl Handle {
+  pub fn none() -> Self {
+    h: Handle = {};
+    return h;
+  }
+  pub fn present(self: &Self) -> bool { return self.generation != 0; }
+}
+
+enum Kind { Buffer, Texture, View, Sampler, Shader, Pipeline, Compute, Group, Surface }
+
+struct Resource {
+  kind: Kind,
+  generation: u64,
+  ptr: *void,
+  release: *fn(*void) -> void,
+}
+
+struct Completion {
+  handle: *void, status: u32, error: u32, length: usize, message: [2048]u8,
+}
+
+struct Callbacks {
+  adapter: WGPURequestAdapterCallbackInfo,
+  device: WGPURequestDeviceCallbackInfo,
+  map: WGPUBufferMapCallbackInfo,
+  pop: WGPUPopErrorScopeCallbackInfo,
+  done: WGPUQueueWorkDoneCallbackInfo,
+}
+
+pub owned struct Device {
+  library: DynamicLib,
+  api: Api,
+  instance: *void,
+  adapter: *void,
+  device: *void,
+  queue: *void,
+  encoder: *void,
+  callbacks: Callbacks,
+  mailbox: *void,
+  takeFailure: *fn(*void,*Completion) -> u32,
+  closeMailbox: *fn(*void,*void,u64) -> void,
+  result: Completion,
+  resources: Vec<Resource>,
+  generation: u64,
+  pub backend: u32,
+  pub adapterType: u32,
+  pub vendorId: u32,
+  pub deviceId: u32,
+  pub limits: WGPULimits,
+}
+
+impl Drop for Device {
+  fn drop(self: &mut Self) {
+    self.discard();
+    self.resetTo(0);
+    unsafe {
+      if (self.queue != nullptr) self.api.wgpuQueueRelease(self.queue);
+      future: u64 = 0;
+      if (self.device != nullptr) {
+        future = self.api.wgpuDeviceGetLostFuture(self.device);
+        self.api.wgpuDeviceRelease(self.device);
+      }
+      if (self.mailbox != nullptr) self.closeMailbox(self.mailbox,self.instance,future);
+      if (self.adapter != nullptr) self.api.wgpuAdapterRelease(self.adapter);
+      if (self.instance != nullptr) self.api.wgpuInstanceRelease(self.instance);
+    }
+  }
+}
+
+impl Device {
+  pub fn open(a: AllocRef, path: str, backend: u32) -> Result<Self,GpuError> {
+    lib := match DynamicLib.open(a,path,RTLD_NOW) {
+      .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary); }
+    };
+    if (!sys.compatible(&lib)) return .Err(.Incompatible);
+    api: Api = {};
+    if (!sys.load(&lib,&mut api)) return .Err(.Incompatible);
+    name: str = "velInitCallbacks\0";
+    init := match lib.symbolCStr(name.ptr) {
+      .Some(p) => unsafe { (*fn(*WGPURequestAdapterCallbackInfo,*WGPURequestDeviceCallbackInfo,
+        *WGPUBufferMapCallbackInfo,*WGPUPopErrorScopeCallbackInfo,*WGPUQueueWorkDoneCallbackInfo) -> void)p },
+      .None => { return .Err(.Incompatible); }
+    };
+    c: Callbacks = {};
+    unsafe { init(&mut c.adapter,&mut c.device,&mut c.map,&mut c.pop,&mut c.done); }
+    mode := sys.WGPUCallbackMode_WaitAnyOnly;
+    c.adapter.mode = mode;
+    c.device.mode = mode;
+    c.map.mode = mode;
+    c.pop.mode = mode;
+    c.done.mode = mode;
+    feature := sys.WGPUInstanceFeatureName_TimedWaitAny;
+    desc: WGPUInstanceDescriptor = { .requiredFeatureCount = 1 };
+    instance := unsafe {
+      desc.requiredFeatures = (*const u32)&feature;
+      api.wgpuCreateInstance(&desc)
+    };
+    if (instance == nullptr) return .Err(.NoInstance);
+    gpu: Device = { .library = lib, .api = api, .instance = instance, .callbacks = c,
+      .resources = Vec<Resource>.new(a) };
+    try gpu.connect(backend);
+    return .Ok(gpu);
+  }
+
+  fn connect(self: &mut Self, backend: u32) -> Result<bool,GpuError> {
+    options: WGPURequestAdapterOptions = { .backendType = backend, .featureLevel = sys.WGPUFeatureLevel_Core };
+    adapterCb := self.callbacks.adapter;
+    adapterCb.userdata1 = unsafe { (*u8)&mut self.result };
+    future := unsafe { self.api.wgpuInstanceRequestAdapter(self.instance,&options,&adapterCb) };
+    try self.wait(future);
+    if (self.result.status != sys.WGPURequestAdapterStatus_Success || self.result.handle == nullptr) return .Err(.NoAdapter);
+    self.adapter = self.result.handle;
+    info: WGPUAdapterInfo = {};
+    if (unsafe { self.api.wgpuAdapterGetInfo(self.adapter,&mut info) } != sys.WGPUStatus_Success) return .Err(.NoAdapter);
+    self.backend = info.backendType;
+    self.adapterType = info.adapterType;
+    self.vendorId = info.vendorID;
+    self.deviceId = info.deviceID;
+    unsafe { self.api.wgpuAdapterInfoFreeMembers(&info); }
+    descriptor: WGPUDeviceDescriptor = {};
+    init := match self.library.symbolCStr("velInitMailbox\0") {
+      .Some(p) => unsafe { (*fn(*WGPUDeviceDescriptor) -> *void)p }, .None => { return .Err(.Incompatible); }
+    };
+    self.takeFailure = match self.library.symbolCStr("velTakeFailure\0") {
+      .Some(p) => unsafe { (*fn(*void,*Completion) -> u32)p }, .None => { return .Err(.Incompatible); }
+    };
+    self.closeMailbox = match self.library.symbolCStr("velCloseMailbox\0") {
+      .Some(p) => unsafe { (*fn(*void,*void,u64) -> void)p }, .None => { return .Err(.Incompatible); }
+    };
+    self.mailbox = unsafe { init(&mut descriptor) };
+    if (self.mailbox == nullptr) return .Err(.Allocation);
+    deviceCb := self.callbacks.device;
+    deviceCb.userdata1 = unsafe { (*u8)&mut self.result };
+    future = unsafe { self.api.wgpuAdapterRequestDevice(self.adapter,&descriptor,&deviceCb) };
+    try self.wait(future);
+    if (self.result.status != sys.WGPURequestDeviceStatus_Success || self.result.handle == nullptr) return .Err(.NoDevice);
+    self.device = self.result.handle;
+    self.queue = unsafe { self.api.wgpuDeviceGetQueue(self.device) };
+    if (self.queue == nullptr || unsafe { self.api.wgpuDeviceGetLimits(self.device,&mut self.limits) } != sys.WGPUStatus_Success)
+      return .Err(.NoDevice);
+    return .Ok(true);
+  }
+
+  fn wait(self: &mut Self, future: u64) -> Result<bool,GpuError> {
+    info: WGPUFutureWaitInfo = {};
+    info.future.id = future;
+    status := unsafe { self.api.wgpuInstanceWaitAny(self.instance,1,&mut info,0xffffffffffffffffULL) };
+    if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
+    return .Ok(true);
+  }
+
+  pub fn message(self: &Self) -> str {
+    text: &[u8] = self.result.message;
+    return (str)text[..self.result.length];
+  }
+
+  pub fn hasFeature(self: &Self, feature: u32) -> bool {
+    return unsafe { self.api.wgpuAdapterHasFeature(self.adapter,feature) != 0 };
+  }
+
+  // Like Silk's device.checkErrors, this processes pending events and
+  // consumes one uncaptured error without starting a second GPU wait.
+  pub fn checkErrors(self: &mut Self) -> Result<bool,GpuError> {
+    unsafe { self.api.wgpuInstanceProcessEvents(self.instance); }
+    status := unsafe { self.takeFailure(self.mailbox,&mut self.result) };
+    if (status == 0) return .Ok(true);
+    if (status == 2) return .Err(.DeviceLost);
+    if (self.result.error == sys.WGPUErrorType_Validation) return .Err(.Validation);
+    if (self.result.error == sys.WGPUErrorType_OutOfMemory) return .Err(.OutOfMemory);
+    return .Err(.Internal);
+  }
+
+  pub fn pushValidation(self: &mut Self) {
+    unsafe { self.api.wgpuDevicePushErrorScope(self.device,sys.WGPUErrorFilter_Validation); }
+  }
+
+  pub fn popValidation(self: &mut Self) -> Result<bool,GpuError> {
+    cb := self.callbacks.pop;
+    cb.userdata1 = unsafe { (*u8)&mut self.result };
+    future := unsafe { self.api.wgpuDevicePopErrorScope(self.device,&cb) };
+    try self.wait(future);
+    if (self.result.status != sys.WGPUPopErrorScopeStatus_Success || self.result.error != sys.WGPUErrorType_NoError)
+      return .Err(.Validation);
+    return .Ok(true);
+  }
+
+  pub fn finishWork(self: &mut Self) -> Result<bool,GpuError> {
+    cb := self.callbacks.done;
+    cb.userdata1 = unsafe { (*u8)&mut self.result };
+    future := unsafe { self.api.wgpuQueueOnSubmittedWorkDone(self.queue,&cb) };
+    try self.wait(future);
+    if (self.result.status != sys.WGPUQueueWorkDoneStatus_Success) return .Err(.Queue);
+    return .Ok(true);
+  }
+
+  fn retain(self: &mut Self, kind: Kind, ptr: *void, release: *fn(*void) -> void) -> Result<Handle,GpuError> {
+    if (ptr == nullptr) return .Err(.CreationFailed);
+    self.generation++;
+    h: Handle = { self.resources.len(), self.generation, self.device };
+    r: Resource = { kind, h.generation, ptr, release };
+    match self.resources.push(r) {
+      .Ok(_) => {}, .Err(_) => { unsafe { release(ptr); } return .Err(.Allocation); }
+    }
+    return .Ok(h);
+  }
+
+  pub fn live(self: &Self, h: Handle) -> bool {
+    return h.owner == self.device && h.index < self.resources.len() &&
+      self.resources.asSlice()[h.index].generation == h.generation && h.generation != 0;
+  }
+
+  fn get(self: &Self, h: Handle, kind: Kind) -> Result<*void,GpuError> {
+    if (!self.live(h)) return .Err(.InvalidHandle);
+    item := &self.resources.asSlice()[h.index];
+    if (item.kind != kind) return .Err(.InvalidHandle);
+    return .Ok(item.ptr);
+  }
+
+  pub fn mark(self: &Self) -> usize { return self.resources.len(); }
+
+  pub fn resetTo(self: &mut Self, mark: usize) {
+    while (self.resources.len() > mark) {
+      r := match self.resources.pop() { .Some(v) => v, .None => { return; } };
+      unsafe { r.release(r.ptr); }
+    }
+  }
+
+  pub fn discard(self: &mut Self) {
+    if (self.encoder != nullptr) {
+      unsafe { self.api.wgpuCommandEncoderRelease(self.encoder); }
+      self.encoder = nullptr;
+    }
+  }
+}
+
+fn viewOf(s: str) -> WGPUStringView {
+  v: WGPUStringView = { s.ptr, s.len };
+  return v;
+}
+
+// A pending mapping borrows the device exclusively. This keeps the callback
+// destination stationary while the host is free to do CPU work between polls.
+// The request also owns the mapping after completion, so no pointer into
+// driver memory escapes the mapped interval.
+pub owned struct BufferMap<'a> {
+  device: &'a mut Device,
+  buffer: *void,
+  future: u64,
+  start: usize,
+  length: usize,
+  writable: bool,
+  ready: bool,
+}
+
+impl<'a> BufferMap<'a> {
+  fn complete(self: &mut Self, timeout: u64) -> Result<bool,GpuError> {
+    if (!self.ready) {
+      info: WGPUFutureWaitInfo = {};
+      info.future.id = self.future;
+      status := unsafe { self.device.api.wgpuInstanceWaitAny(self.device.instance,1,&mut info,timeout) };
+      if (status == sys.WGPUWaitStatus_TimedOut) return .Ok(false);
+      if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
+      self.ready = true;
+    }
+    if (self.device.result.status != sys.WGPUMapAsyncStatus_Success) return .Err(.Map);
+    return .Ok(true);
+  }
+
+  pub fn poll(self: &mut Self) -> Result<bool,GpuError> { return self.complete(0); }
+  pub fn wait(self: &mut Self) -> Result<bool,GpuError> { return self.complete(0xffffffffffffffffULL); }
+
+  // Offsets are absolute WebGPU buffer offsets, including when a subrange
+  // is mapped. Check via subtraction to avoid wrapping a large length.
+  fn bounds(self: &Self, offset: usize, size: usize, write: bool) -> Result<bool,GpuError> {
+    if (!self.ready || self.device.result.status != sys.WGPUMapAsyncStatus_Success || self.writable != write)
+      return .Err(.InvalidState);
+    if (offset%8 != 0 || size%4 != 0 || offset < self.start || offset-self.start > self.length ||
+        size > self.length-(offset-self.start)) return .Err(.InvalidRange);
+    return .Ok(true);
+  }
+
+  pub fn read(self: &Self, offset: usize, dst: &mut [u8]) -> Result<bool,GpuError> {
+    try self.bounds(offset,dst.len,false);
+    if (dst.len != 0 && unsafe { self.device.api.wgpuBufferReadMappedRange(self.buffer,offset,dst.ptr,dst.len) }
+        != sys.WGPUStatus_Success) return .Err(.Map);
+    return .Ok(true);
+  }
+
+  pub fn write(self: &mut Self, offset: usize, data: &[u8]) -> Result<bool,GpuError> {
+    try self.bounds(offset,data.len,true);
+    if (data.len != 0 && unsafe { self.device.api.wgpuBufferWriteMappedRange(self.buffer,offset,data.ptr,data.len) }
+        != sys.WGPUStatus_Success) return .Err(.Map);
+    return .Ok(true);
+  }
+}
+
+impl<'a> Drop for BufferMap<'a> {
+  fn drop(self: &mut Self) {
+    // Unmap aborts a pending map. Drain its WaitAnyOnly callback before the
+    // exclusive device borrow ends and the host can move the device.
+    unsafe { self.device.api.wgpuBufferUnmap(self.buffer); }
+    if (!self.ready) { _ := self.wait(); }
+  }
+}
+
+impl Device {
+  pub fn buffer(self: &mut Self, size: u64, usage: u64) -> Result<Handle,GpuError> {
+    if (size == 0 || size > self.limits.maxBufferSize) return .Err(.InvalidRange);
+    desc: WGPUBufferDescriptor = { .size = size, .usage = usage };
+    ptr := unsafe { self.api.wgpuDeviceCreateBuffer(self.device,&desc) };
+    release := self.api.wgpuBufferRelease;
+    return self.retain(Kind.Buffer,ptr,release);
+  }
+
+  fn bufferRange(self: &Self, h: Handle, offset: u64, size: u64, usage: u64) -> Result<*void,GpuError> {
+    ptr := try self.get(h,Kind.Buffer);
+    limit := unsafe { self.api.wgpuBufferGetSize(ptr) };
+    if (offset > limit || size > limit-offset || (offset|size)%4 != 0 ||
+        (unsafe { self.api.wgpuBufferGetUsage(ptr) } & usage) != usage) return .Err(.InvalidRange);
+    return .Ok(ptr);
+  }
+
+  pub fn writeBuffer(self: &mut Self, h: Handle, offset: usize, bytes: &[u8]) -> Result<bool,GpuError> {
+    ptr := try self.bufferRange(h,offset,bytes.len,sys.WGPUBufferUsage_CopyDst);
+    if (bytes.len != 0) unsafe { self.api.wgpuQueueWriteBuffer(self.queue,ptr,offset,bytes.ptr,bytes.len); }
+    return .Ok(true);
+  }
+
+  pub fn mapAsync<'a>(self: &'a mut Self, h: Handle, mode: u64, offset: usize,
+                       size: usize) -> Result<BufferMap<'a>,GpuError> {
+    if (mode != sys.WGPUMapMode_Read && mode != sys.WGPUMapMode_Write) return .Err(.InvalidRange);
+    writable := mode == sys.WGPUMapMode_Write;
+    usage := writable ? sys.WGPUBufferUsage_MapWrite : sys.WGPUBufferUsage_MapRead;
+    ptr := try self.bufferRange(h,offset,size,usage);
+    if (offset%8 != 0 || size == 0) return .Err(.InvalidRange);
+    cb := self.callbacks.map;
+    cb.userdata1 = unsafe { (*u8)&mut self.result };
+    future := unsafe { self.api.wgpuBufferMapAsync(ptr,mode,offset,size,&cb) };
+    request: BufferMap<'a> = { self,ptr,future,offset,size,writable,false };
+    return .Ok(request);
+  }
+
+  pub fn readBuffer(self: &mut Self, h: Handle, offset: usize, bytes: &mut [u8]) -> Result<bool,GpuError> {
+    if (bytes.len == 0) {
+      try self.bufferRange(h,offset,0,sys.WGPUBufferUsage_MapRead);
+      if (offset%8 != 0) return .Err(.InvalidRange);
+      return .Ok(true);
+    }
+    request := try self.mapAsync(h,sys.WGPUMapMode_Read,offset,bytes.len);
+    try request.wait();
+    return request.read(offset,bytes);
+  }
+
+  pub fn texture(self: &mut Self, width: u32, height: u32, format: u32, samples: u32, usage: u64) -> Result<Handle,GpuError> {
+    if (width == 0 || height == 0 || width > self.limits.maxTextureDimension2D ||
+        height > self.limits.maxTextureDimension2D || (samples != 1 && samples != 4)) return .Err(.InvalidRange);
+    desc: WGPUTextureDescriptor = {
+      .dimension = sys.WGPUTextureDimension_2D, .size = { width,height,1 },
+      .format = format, .sampleCount = samples, .usage = usage, .mipLevelCount = 1
+    };
+    ptr := unsafe { self.api.wgpuDeviceCreateTexture(self.device,&desc) };
+    release := self.api.wgpuTextureRelease;
+    return self.retain(Kind.Texture,ptr,release);
+  }
+
+  pub fn textureView(self: &mut Self, h: Handle) -> Result<Handle,GpuError> {
+    texture := try self.get(h,Kind.Texture);
+    ptr := unsafe { self.api.wgpuTextureCreateView(texture,nullptr) };
+    release := self.api.wgpuTextureViewRelease;
+    return self.retain(Kind.View,ptr,release);
+  }
+
+  pub fn sampler(self: &mut Self) -> Result<Handle,GpuError> {
+    ptr := unsafe { self.api.wgpuDeviceCreateSampler(self.device,nullptr) };
+    release := self.api.wgpuSamplerRelease;
+    return self.retain(Kind.Sampler,ptr,release);
+  }
+
+  fn rgbaExtent(self: &Self, texture: *void) -> Result<WGPUExtent3D,GpuError> {
+    format := unsafe { self.api.wgpuTextureGetFormat(texture) };
+    if (format != sys.WGPUTextureFormat_RGBA8Unorm && format != sys.WGPUTextureFormat_RGBA8UnormSrgb &&
+        format != sys.WGPUTextureFormat_BGRA8Unorm && format != sys.WGPUTextureFormat_BGRA8UnormSrgb)
+      return .Err(.InvalidRange);
+    extent: WGPUExtent3D = { unsafe { self.api.wgpuTextureGetWidth(texture) },
+      unsafe { self.api.wgpuTextureGetHeight(texture) }, 1 };
+    return .Ok(extent);
+  }
+
+  pub fn writeTexture(self: &mut Self, h: Handle, bytes: &[u8]) -> Result<bool,GpuError> {
+    texture := try self.get(h,Kind.Texture);
+    extent := try self.rgbaExtent(texture);
+    if (bytes.len != (usize)extent.width*extent.height*4) return .Err(.InvalidRange);
+    dst: WGPUTexelCopyTextureInfo = { .texture = texture };
+    layout: WGPUTexelCopyBufferLayout = { 0, extent.width*4, extent.height };
+    unsafe { self.api.wgpuQueueWriteTexture(self.queue,&dst,bytes.ptr,bytes.len,&layout,&extent); }
+    return .Ok(true);
+  }
+
+  pub fn begin(self: &mut Self) -> Result<bool,GpuError> {
+    if (self.encoder != nullptr) return .Err(.InvalidState);
+    desc: WGPUCommandEncoderDescriptor = { .label = viewOf("") };
+    self.encoder = unsafe { self.api.wgpuDeviceCreateCommandEncoder(self.device,&desc) };
+    if (self.encoder == nullptr) return .Err(.CreationFailed);
+    return .Ok(true);
+  }
+
+  pub fn copyBuffer(self: &mut Self, src: Handle, from: u64, dst: Handle, to: u64, size: u64) -> Result<bool,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    source := try self.bufferRange(src,from,size,sys.WGPUBufferUsage_CopySrc);
+    target := try self.bufferRange(dst,to,size,sys.WGPUBufferUsage_CopyDst);
+    if (source == target) return .Err(.InvalidRange);
+    unsafe { self.api.wgpuCommandEncoderCopyBufferToBuffer(self.encoder,source,from,target,to,size); }
+    return .Ok(true);
+  }
+
+  // Readbacks require 256-byte alignment between rows. Return the actual pitch.
+  pub fn copyTexture(self: &mut Self, src: Handle, dst: Handle, offset: usize) -> Result<u32,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    texture := try self.get(src,Kind.Texture);
+    extent := try self.rgbaExtent(texture);
+    pitch := (extent.width*4 + 255) & 0xffffff00U;
+    target := try self.bufferRange(dst,offset,(usize)pitch*extent.height,sys.WGPUBufferUsage_CopyDst);
+    from: WGPUTexelCopyTextureInfo = { .texture = texture };
+    to: WGPUTexelCopyBufferInfo = { .layout = { offset,pitch,extent.height }, .buffer = target };
+    unsafe { self.api.wgpuCommandEncoderCopyTextureToBuffer(self.encoder,&from,&to,&extent); }
+    return .Ok(pitch);
+  }
+
+  pub fn submit(self: &mut Self) -> Result<bool,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    desc: WGPUCommandBufferDescriptor = { .label = viewOf("") };
+    command := unsafe { self.api.wgpuCommandEncoderFinish(self.encoder,&desc) };
+    self.discard();
+    if (command == nullptr) return .Err(.CreationFailed);
+    unsafe {
+      self.api.wgpuQueueSubmit(self.queue,1,&command);
+      self.api.wgpuCommandBufferRelease(command);
+    }
+    return .Ok(true);
+  }
+
+  pub fn shader(self: &mut Self, code: str) -> Result<Handle,GpuError> {
+    wgsl: WGPUShaderSourceWGSL = { .code = viewOf(code) };
+    wgsl.chain.sType = sys.WGPUSType_ShaderSourceWGSL;
+    desc: WGPUShaderModuleDescriptor = {};
+    desc.nextInChain = unsafe { (*WGPUChainedStruct)&mut wgsl.chain };
+    ptr := unsafe { self.api.wgpuDeviceCreateShaderModule(self.device,&desc) };
+    release := self.api.wgpuShaderModuleRelease;
+    return self.retain(Kind.Shader,ptr,release);
+  }
+
+  pub fn computePipeline(self: &mut Self, shader: Handle, entry: str) -> Result<Handle,GpuError> {
+    desc: WGPUComputePipelineDescriptor = {};
+    desc.compute.shaderModule = try self.get(shader,Kind.Shader);
+    desc.compute.entryPoint = viewOf(entry);
+    ptr := unsafe { self.api.wgpuDeviceCreateComputePipeline(self.device,&desc) };
+    release := self.api.wgpuComputePipelineRelease;
+    return self.retain(Kind.Compute,ptr,release);
+  }
+}
+
+pub struct PipelineOptions<'a> {
+  pub vertexEntry: str<'a>,
+  pub fragmentEntry: str<'a>,
+  pub attributes: &'a [WGPUVertexAttribute],
+  pub stride: u64,
+  pub format: u32,
+  pub samples: u32,
+  pub depthFormat: u32,
+  pub reverseZ: bool,
+}
+
+pub struct Binding { pub binding: u32, pub resource: Handle }
+
+pub struct Pass {
+  pub color: Handle,
+  pub resolve: Handle,
+  pub depth: Handle,
+  pub load: bool,
+  pub clear: WGPUColor,
+  pub depthClear: f32,
+}
+
+pub struct Draw {
+  pub pipeline: Handle,
+  pub group: Handle,
+  pub vertex: Handle,
+  pub index: Handle,
+  pub index16: bool,
+  pub indirect: Handle,
+  pub indirectOffset: u64,
+  pub count: u32,
+  pub instances: u32,
+  pub first: u32,
+  pub baseVertex: i32,
+  pub firstInstance: u32,
+}
+
+// A streaming pass borrows the device exclusively. Leaving its scope ends
+// the pass and releases the encoder even when an intermediate call fails.
+pub owned struct RenderPassEncoder<'a> {
+  device: &'a mut Device,
+  pass: *void,
+}
+
+impl<'a> Drop for RenderPassEncoder<'a> {
+  fn drop(self: &mut Self) {
+    unsafe {
+      self.device.api.wgpuRenderPassEncoderEnd(self.pass);
+      self.device.api.wgpuRenderPassEncoderRelease(self.pass);
+    }
+  }
+}
+
+impl<'a> RenderPassEncoder<'a> {
+  pub fn setPipeline(self: &mut Self, pipeline: Handle) -> Result<bool,GpuError> {
+    ptr := try self.device.get(pipeline,Kind.Pipeline);
+    unsafe { self.device.api.wgpuRenderPassEncoderSetPipeline(self.pass,ptr); }
+    return .Ok(true);
+  }
+
+  pub fn setBindGroup(self: &mut Self, slot: u32, group: Handle, offsets: &[u32]) -> Result<bool,GpuError> {
+    ptr := try self.device.get(group,Kind.Group);
+    unsafe { self.device.api.wgpuRenderPassEncoderSetBindGroup(self.pass,slot,ptr,offsets.len,offsets.ptr); }
+    return .Ok(true);
+  }
+
+  pub fn setVertexBuffer(self: &mut Self, slot: u32, buffer: Handle, offset: u64, size: u64) -> Result<bool,GpuError> {
+    ptr := try self.device.bufferRange(buffer,offset,size,sys.WGPUBufferUsage_Vertex);
+    unsafe { self.device.api.wgpuRenderPassEncoderSetVertexBuffer(self.pass,slot,ptr,offset,size); }
+    return .Ok(true);
+  }
+
+  pub fn setIndexBuffer(self: &mut Self, buffer: Handle, index16: bool, offset: u64, size: u64) -> Result<bool,GpuError> {
+    ptr := try self.device.get(buffer,Kind.Buffer);
+    limit := unsafe { self.device.api.wgpuBufferGetSize(ptr) };
+    if (offset > limit || size > limit-offset || (offset|size)%(index16 ? 2 : 4) != 0 ||
+        (unsafe { self.device.api.wgpuBufferGetUsage(ptr) } & sys.WGPUBufferUsage_Index) == 0) return .Err(.InvalidRange);
+    format := index16 ? sys.WGPUIndexFormat_Uint16 : sys.WGPUIndexFormat_Uint32;
+    unsafe { self.device.api.wgpuRenderPassEncoderSetIndexBuffer(self.pass,ptr,format,offset,size); }
+    return .Ok(true);
+  }
+
+  pub fn setViewport(self: &mut Self, x: f32, y: f32, width: f32, height: f32, minDepth: f32, maxDepth: f32) {
+    unsafe { self.device.api.wgpuRenderPassEncoderSetViewport(self.pass,x,y,width,height,minDepth,maxDepth); }
+  }
+
+  pub fn setScissorRect(self: &mut Self, x: u32, y: u32, width: u32, height: u32) {
+    unsafe { self.device.api.wgpuRenderPassEncoderSetScissorRect(self.pass,x,y,width,height); }
+  }
+
+  pub fn draw(self: &mut Self, count: u32, instances: u32, first: u32, firstInstance: u32) {
+    unsafe { self.device.api.wgpuRenderPassEncoderDraw(self.pass,count,instances,first,firstInstance); }
+  }
+
+  pub fn drawIndexed(self: &mut Self, count: u32, instances: u32, first: u32, baseVertex: i32, firstInstance: u32) {
+    unsafe { self.device.api.wgpuRenderPassEncoderDrawIndexed(self.pass,count,instances,first,baseVertex,firstInstance); }
+  }
+
+  pub fn drawIndirect(self: &mut Self, buffer: Handle, offset: u64, indexed: bool) -> Result<bool,GpuError> {
+    ptr := try self.device.bufferRange(buffer,offset,indexed ? 20 : 16,sys.WGPUBufferUsage_Indirect);
+    unsafe {
+      if (indexed) self.device.api.wgpuRenderPassEncoderDrawIndexedIndirect(self.pass,ptr,offset);
+      else self.device.api.wgpuRenderPassEncoderDrawIndirect(self.pass,ptr,offset);
+    }
+    return .Ok(true);
+  }
+}
+
+// Validate a writable range once for repeated queue writes. The borrow keeps
+// the native buffer alive and prevents resetting the resource table.
+pub struct BufferWriter<'a> {
+  device: &'a Device,
+  ptr: *void,
+  offset: u64,
+  size: usize,
+}
+
+impl<'a> BufferWriter<'a> {
+  pub fn write(self: &Self, data: &[u8]) -> Result<bool,GpuError> {
+    if (data.len != self.size) return .Err(.InvalidRange);
+    unsafe { self.device.api.wgpuQueueWriteBuffer(self.device.queue,self.ptr,self.offset,data.ptr,data.len); }
+    return .Ok(true);
+  }
+}
+
+impl Device {
+  pub fn writer<'a>(self: &'a Self, buffer: Handle, offset: u64, size: usize) -> Result<BufferWriter<'a>,GpuError> {
+    ptr := try self.bufferRange(buffer,offset,size,sys.WGPUBufferUsage_CopyDst);
+    writer: BufferWriter<'a> = { self,ptr,offset,size };
+    return .Ok(writer);
+  }
+
+  pub fn submitWrites(self: &mut Self) {
+    unsafe { self.api.wgpuQueueSubmit(self.queue,0,nullptr); }
+  }
+
+  pub fn processEvents(self: &mut Self) {
+    unsafe { self.api.wgpuInstanceProcessEvents(self.instance); }
+  }
+}
+
+impl Device {
+  pub fn renderPipeline(self: &mut Self, shader: Handle, options: PipelineOptions) -> Result<Handle,GpuError> {
+    modulePtr := try self.get(shader,Kind.Shader);
+    desc: WGPURenderPipelineDescriptor = {};
+    desc.vertex.shaderModule = modulePtr;
+    desc.vertex.entryPoint = viewOf(options.vertexEntry);
+    layout: WGPUVertexBufferLayout = {
+      .stepMode = sys.WGPUVertexStepMode_Vertex, .arrayStride = options.stride,
+      .attributeCount = options.attributes.len, .attributes = options.attributes.ptr
+    };
+    if (options.attributes.len != 0) {
+      desc.vertex.bufferCount = 1;
+      desc.vertex.buffers = unsafe { (*const WGPUVertexBufferLayout)&layout };
+    }
+    target: WGPUColorTargetState = { .format = options.format, .writeMask = sys.WGPUColorWriteMask_All };
+    fragment: WGPUFragmentState = {
+      .shaderModule = modulePtr, .entryPoint = viewOf(options.fragmentEntry), .targetCount = 1,
+      .targets = unsafe { (*const WGPUColorTargetState)&target }
+    };
+    desc.fragment = unsafe { (*const WGPUFragmentState)&fragment };
+    desc.primitive.topology = sys.WGPUPrimitiveTopology_TriangleList;
+    desc.multisample.count = options.samples;
+    desc.multisample.mask = 0xffffffffU;
+    depth: WGPUDepthStencilState = { .format = options.depthFormat, .depthWriteEnabled = sys.WGPUOptionalBool_True,
+      .depthCompare = options.reverseZ ? sys.WGPUCompareFunction_Greater : sys.WGPUCompareFunction_Less,
+      .stencilReadMask = 0xffffffffU, .stencilWriteMask = 0xffffffffU };
+    if (options.depthFormat != 0) desc.depthStencil = unsafe { (*const WGPUDepthStencilState)&depth };
+    ptr := unsafe { self.api.wgpuDeviceCreateRenderPipeline(self.device,&desc) };
+    release := self.api.wgpuRenderPipelineRelease;
+    return self.retain(Kind.Pipeline,ptr,release);
+  }
+
+  pub fn bindGroup(self: &mut Self, pipeline: Handle, bindings: &[Binding]) -> Result<Handle,GpuError> {
+    if (!self.live(pipeline)) return .Err(.InvalidHandle);
+    if (bindings.len > 16) return .Err(.InvalidRange);
+    entries: [16]WGPUBindGroupEntry = {};
+    for (i: usize = 0; i < bindings.len; i++) {
+      binding := bindings[i];
+      if (!self.live(binding.resource)) return .Err(.InvalidHandle);
+      resource := &self.resources.asSlice()[binding.resource.index];
+      entries[i].binding = binding.binding;
+      match resource.kind {
+        .Buffer => {
+          entries[i].buffer = resource.ptr;
+          entries[i].size = unsafe { self.api.wgpuBufferGetSize(resource.ptr) };
+        },
+        .View => { entries[i].textureView = resource.ptr; },
+        .Sampler => { entries[i].sampler = resource.ptr; },
+        _ => { return .Err(.InvalidHandle); }
+      }
+    }
+    p := &self.resources.asSlice()[pipeline.index];
+    layout := match p.kind {
+      .Pipeline => unsafe { self.api.wgpuRenderPipelineGetBindGroupLayout(p.ptr,0) },
+      .Compute => unsafe { self.api.wgpuComputePipelineGetBindGroupLayout(p.ptr,0) },
+      _ => { return .Err(.InvalidHandle); }
+    };
+    if (layout == nullptr) return .Err(.CreationFailed);
+    desc: WGPUBindGroupDescriptor = { .layout = layout, .entryCount = bindings.len,
+      .entries = unsafe { (*const WGPUBindGroupEntry)&entries[0] } };
+    ptr := unsafe { self.api.wgpuDeviceCreateBindGroup(self.device,&desc) };
+    unsafe { self.api.wgpuBindGroupLayoutRelease(layout); }
+    release := self.api.wgpuBindGroupRelease;
+    return self.retain(Kind.Group,ptr,release);
+  }
+
+  pub fn dispatch(self: &mut Self, pipeline: Handle, group: Handle, x: u32, y: u32, z: u32) -> Result<bool,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    p := try self.get(pipeline,Kind.Compute);
+    g := try self.get(group,Kind.Group);
+    pass := unsafe { self.api.wgpuCommandEncoderBeginComputePass(self.encoder,nullptr) };
+    if (pass == nullptr) return .Err(.CreationFailed);
+    unsafe {
+      self.api.wgpuComputePassEncoderSetPipeline(pass,p);
+      self.api.wgpuComputePassEncoderSetBindGroup(pass,0,g,0,nullptr);
+      self.api.wgpuComputePassEncoderDispatchWorkgroups(pass,x,y,z);
+      self.api.wgpuComputePassEncoderEnd(pass);
+      self.api.wgpuComputePassEncoderRelease(pass);
+    }
+    return .Ok(true);
+  }
+
+  // Batch many commands into one native pass, without allocating per draw.
+  fn record(self: &Self, pass: *void, draws: &[Draw]) -> Result<bool,GpuError> {
+    previous: *void = nullptr;
+    for (i: usize = 0; i < draws.len; i++) {
+      d := &draws[i];
+      pipeline := try self.get(d.pipeline,Kind.Pipeline);
+      if (pipeline != previous) {
+        unsafe { self.api.wgpuRenderPassEncoderSetPipeline(pass,pipeline); }
+        previous = pipeline;
+      }
+      if (d.group.present()) {
+        group := try self.get(d.group,Kind.Group);
+        unsafe { self.api.wgpuRenderPassEncoderSetBindGroup(pass,0,group,0,nullptr); }
+      }
+      if (d.vertex.present()) {
+        vertex := try self.get(d.vertex,Kind.Buffer);
+        unsafe { self.api.wgpuRenderPassEncoderSetVertexBuffer(pass,0,vertex,0,0xffffffffffffffffULL); }
+      }
+      indexed := d.index.present();
+      if (indexed) {
+        index := try self.get(d.index,Kind.Buffer);
+        format := d.index16 ? sys.WGPUIndexFormat_Uint16 : sys.WGPUIndexFormat_Uint32;
+        unsafe { self.api.wgpuRenderPassEncoderSetIndexBuffer(pass,index,format,0,0xffffffffffffffffULL); }
+      }
+      if (d.indirect.present()) {
+        command := try self.bufferRange(d.indirect,d.indirectOffset,indexed ? 20 : 16,sys.WGPUBufferUsage_Indirect);
+        unsafe {
+          if (indexed) self.api.wgpuRenderPassEncoderDrawIndexedIndirect(pass,command,d.indirectOffset);
+          else self.api.wgpuRenderPassEncoderDrawIndirect(pass,command,d.indirectOffset);
+        }
+      } else unsafe {
+        if (indexed) self.api.wgpuRenderPassEncoderDrawIndexed(pass,d.count,d.instances,d.first,d.baseVertex,d.firstInstance);
+        else self.api.wgpuRenderPassEncoderDraw(pass,d.count,d.instances,d.first,d.firstInstance);
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn beginRenderPass<'a>(self: &'a mut Self, options: Pass) -> Result<RenderPassEncoder<'a>,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    color: WGPURenderPassColorAttachment = { .view = try self.get(options.color,Kind.View),
+      .depthSlice = 0xffffffffU, .clearValue = options.clear,
+      .loadOp = options.load ? sys.WGPULoadOp_Load : sys.WGPULoadOp_Clear, .storeOp = sys.WGPUStoreOp_Store };
+    if (options.resolve.present()) {
+      color.resolveTarget = try self.get(options.resolve,Kind.View);
+      color.storeOp = sys.WGPUStoreOp_Discard;
+    }
+    desc: WGPURenderPassDescriptor = { .colorAttachmentCount = 1,
+      .colorAttachments = unsafe { (*const WGPURenderPassColorAttachment)&color } };
+    depth: WGPURenderPassDepthStencilAttachment = { .depthClearValue = options.depthClear,
+      .depthLoadOp = color.loadOp, .depthStoreOp = sys.WGPUStoreOp_Store };
+    if (options.depth.present()) {
+      depth.view = try self.get(options.depth,Kind.View);
+      desc.depthStencilAttachment = unsafe { (*const WGPURenderPassDepthStencilAttachment)&depth };
+    }
+    pass := unsafe { self.api.wgpuCommandEncoderBeginRenderPass(self.encoder,&desc) };
+    if (pass == nullptr) return .Err(.CreationFailed);
+    encoder: RenderPassEncoder<'a> = { self, pass };
+    return .Ok(encoder);
+  }
+
+  pub fn render(self: &mut Self, options: Pass, draws: &[Draw]) -> Result<bool,GpuError> {
+    encoder := try self.beginRenderPass(options);
+    return encoder.device.record(encoder.pass,draws);
+  }
+}
+
+impl Device {
+  // The host owns the Xlib Display and Window. Both must remain valid until
+  // resetTo releases the surface, and may only be accessed on its host thread.
+  pub unsafe fn xlibSurface(self: &mut Self, display: *void, window: u64) -> Result<Handle,GpuError> {
+    if (display == nullptr || window == 0) return .Err(.InvalidHandle);
+    source: WGPUSurfaceSourceXlibWindow = { .display = (*u8)display, .window = window };
+    source.chain.sType = sys.WGPUSType_SurfaceSourceXlibWindow;
+    desc: WGPUSurfaceDescriptor = { .nextInChain = (*WGPUChainedStruct)&mut source.chain };
+    ptr := self.api.wgpuInstanceCreateSurface(self.instance,&desc);
+    release := self.api.wgpuSurfaceRelease;
+    return self.retain(Kind.Surface,ptr,release);
+  }
+
+  pub fn configureSurface(self: &mut Self, surface: Handle, width: u32, height: u32) -> Result<u32,GpuError> {
+    ptr := try self.get(surface,Kind.Surface);
+    if (width == 0 || height == 0 || width > self.limits.maxTextureDimension2D ||
+        height > self.limits.maxTextureDimension2D) return .Err(.InvalidRange);
+    caps: WGPUSurfaceCapabilities = {};
+    if (unsafe { self.api.wgpuSurfaceGetCapabilities(ptr,self.adapter,&mut caps) } != sys.WGPUStatus_Success)
+      return .Err(.SurfaceLost);
+    format: u32 = 0;
+    unsafe {
+      for (i: usize = 0; i < caps.formatCount; i++) {
+        candidate := caps.formats[i];
+        if (candidate == sys.WGPUTextureFormat_BGRA8Unorm || candidate == sys.WGPUTextureFormat_RGBA8Unorm) {
+          format = candidate;
+          break;
+        }
+      }
+      self.api.wgpuSurfaceCapabilitiesFreeMembers(&caps);
+    }
+    if (format == 0) return .Err(.Incompatible);
+    config: WGPUSurfaceConfiguration = { .device = self.device, .width = width, .height = height,
+      .usage = sys.WGPUTextureUsage_RenderAttachment, .format = format,
+      .alphaMode = sys.WGPUCompositeAlphaMode_Auto, .presentMode = sys.WGPUPresentMode_Fifo };
+    unsafe { self.api.wgpuSurfaceConfigure(ptr,&config); }
+    return .Ok(format);
+  }
+
+  pub fn acquire(self: &mut Self, surface: Handle) -> Result<Handle,GpuError> {
+    ptr := try self.get(surface,Kind.Surface);
+    frame: WGPUSurfaceTexture = {};
+    unsafe { self.api.wgpuSurfaceGetCurrentTexture(ptr,&mut frame); }
+    if (frame.status != sys.WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+        frame.status != sys.WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+      if (frame.texture != nullptr) unsafe { self.api.wgpuTextureRelease(frame.texture); }
+      if (frame.status == sys.WGPUSurfaceGetCurrentTextureStatus_Timeout) return .Err(.SurfaceTimeout);
+      if (frame.status == sys.WGPUSurfaceGetCurrentTextureStatus_Outdated) return .Err(.SurfaceOutdated);
+      return .Err(.SurfaceLost);
+    }
+    release := self.api.wgpuTextureRelease;
+    return self.retain(Kind.Texture,frame.texture,release);
+  }
+
+  pub fn present(self: &mut Self, surface: Handle) -> Result<bool,GpuError> {
+    ptr := try self.get(surface,Kind.Surface);
+    if (unsafe { self.api.wgpuSurfacePresent(ptr) } != sys.WGPUStatus_Success) return .Err(.SurfaceLost);
+    return .Ok(true);
+  }
+
+  pub fn unconfigureSurface(self: &mut Self, surface: Handle) -> Result<bool,GpuError> {
+    ptr := try self.get(surface,Kind.Surface);
+    unsafe { self.api.wgpuSurfaceUnconfigure(ptr); }
+    return .Ok(true);
+  }
+}

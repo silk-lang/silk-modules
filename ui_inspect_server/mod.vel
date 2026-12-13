@@ -1,0 +1,336 @@
+// Adapted from silk-ui/modules/inspect/server/src/{channel,client,session}.
+// Every poll reads or writes a bounded chunk. A peer holding a partial
+// command or ignoring replies must never stop the window loop.
+import ui_inspect { Session }
+import std.net { TcpListener, TcpStream, NetError, Endpoint }
+import std.net.unix { UnixListener, UnixStream, UnixError }
+import std.os.thread
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+import std.text.utf8
+
+pub const MAX_LINE: usize = 4194304;
+pub const MAX_BUFFER: usize = 8388608;
+pub const MAX_CLIENTS: usize = 32;
+pub const DEFAULT_SOCKET: str = "silk-ui-inspect.sock";
+pub enum Error { InvalidAddress, Connect, Bind, Accept, Closed, Network, Allocation, Full, Malformed, TooLong }
+
+pub struct Address<'a> {
+  pub port: u16,
+  pub path: str<'a>,
+}
+
+impl<'a> Address<'a> {
+  pub fn tcp(port: u16) -> Self { v: Self = { port, "" }; return v; }
+  pub fn unix(path: str<'a>) -> Self { v: Self = { 0, path }; return v; }
+  pub fn parse(spec: str<'a>) -> Option<Self> {
+    if (spec.len == 0) return .None;
+    if (spec == "1") return .Some(Address.unix(DEFAULT_SOCKET));
+    if (!text.startsWith(spec, "tcp:")) return .Some(Address.unix(spec));
+    if (spec.len == 4) return .None;
+    port: u32 = 0;
+    for (i: usize = 4; i < spec.len; i++) {
+      if (spec[i] < 48 || spec[i] > 57) return .None;
+      port = port * 10 + (u32)(spec[i] - 48);
+      if (port > 65535) return .None;
+    }
+    return .Some(Address.tcp((u16)port));
+  }
+}
+
+fn allocated<T>(r: Result<T, AllocError>) -> Result<T, Error> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+}
+
+pub owned struct Lines {
+  bytes: ByteBuf,
+  head: usize,
+  scan: usize,
+}
+
+impl Lines {
+  pub fn make(a: AllocRef) -> Self {
+    q: Self = { ByteBuf.new(a), 0, 0 };
+    return q;
+  }
+  pub fn pending(self: &Self) -> usize { return self.bytes.len() - self.head; }
+
+  fn prepare(self: &mut Self, size: usize) -> Result<bool, Error> {
+    if (size > MAX_BUFFER - self.pending()) return .Err(.Full);
+    // Compact only when capacity or substantial reclaimed space warrants it.
+    if (self.head > 0 && (self.head >= self.pending() || self.bytes.len() + size > MAX_BUFFER)) {
+      remain := self.pending();
+      data := self.bytes.asMutBytes();
+      for (i: usize = 0; i < remain; i++) data[i] = data[self.head + i];
+      self.bytes.truncate(remain);
+      self.scan = self.scan >= self.head ? self.scan - self.head : 0;
+      self.head = 0;
+    }
+    return allocated<bool>(self.bytes.reserve(size));
+  }
+
+  pub fn append(self: &mut Self, chunk: &[u8]) -> Result<bool, Error> {
+    try self.prepare(chunk.len);
+    return allocated<bool>(self.bytes.pushBytes(chunk));
+  }
+
+  pub fn send(self: &mut Self, line: str) -> Result<bool, Error> {
+    if (line.len > MAX_LINE) return .Err(.TooLong);
+    if (!utf8.isValid(line)) return .Err(.Malformed);
+    for (i: usize = 0; i < line.len; i++) if (line[i] == 10 || line[i] == 13) return .Err(.Malformed);
+    try self.prepare(line.len + 1);
+    try allocated<bool>(self.bytes.pushStr(line));
+    return allocated<bool>(self.bytes.push(10));
+  }
+
+  fn consume(self: &mut Self, count: usize) {
+    self.head += count;
+    self.scan = self.head;
+    if (self.head == self.bytes.len()) {
+      self.head = 0;
+      self.scan = 0;
+      self.bytes.clear();
+    }
+  }
+
+  pub fn receive(self: &mut Self, out: &mut ByteBuf) -> Result<bool, Error> {
+    data := self.bytes.asStr();
+    while (self.scan < data.len && data[self.scan] != 10) self.scan++;
+    end := self.scan;
+    if (end > self.head && data[end - 1] == 13) end--;
+    if (end - self.head > MAX_LINE) return .Err(.TooLong);
+    if (self.scan == data.len) return .Ok(false);
+    line := data[self.head..end];
+    if (!utf8.isValid(line)) return .Err(.Malformed);
+    out.clear();
+    try allocated<bool>(out.pushStr(line));
+    amount := self.scan - self.head + 1;
+    self.consume(amount);
+    return .Ok(true);
+  }
+}
+
+enum Stream {
+  Memory,
+  Tcp(TcpStream),
+  Unix(UnixStream),
+}
+
+pub owned struct Channel {
+  stream: Stream,
+  pub input: Lines,
+  pub output: Lines,
+  pub closed: bool,
+}
+
+impl Channel {
+  pub fn memory(a: AllocRef) -> Self {
+    c: Self = { Stream.Memory, Lines.make(a), Lines.make(a), false };
+    return c;
+  }
+  fn tcp(a: AllocRef, stream: TcpStream) -> Self {
+    stream.setReadTimeoutMs(0);
+    stream.setWriteTimeoutMs(0);
+    c: Self = { Stream.Tcp(stream), Lines.make(a), Lines.make(a), false };
+    return c;
+  }
+  fn unix(a: AllocRef, stream: UnixStream) -> Result<Self, Error> {
+    if (!(unsafe { thread.setNonBlocking(stream.fd()) })) return .Err(.Network);
+    c: Self = { Stream.Unix(stream), Lines.make(a), Lines.make(a), false };
+    return .Ok(c);
+  }
+  pub fn connect(a: AllocRef, address: Address, timeoutMs: i32) -> Result<Self, Error> {
+    if (address.path.len == 0) {
+        port := address.port;
+        stream := match TcpStream.connectTimeoutMs(Endpoint.loopback(port), timeoutMs) {
+          .Ok(s) => s, .Err(_) => { return .Err(.Connect); },
+        };
+        return .Ok(Channel.tcp(a, stream));
+      }
+      else {
+        path := address.path;
+        stream := match UnixStream.connectTimeoutMs(a, path, timeoutMs) {
+          .Ok(s) => s, .Err(_) => { return .Err(.Connect); },
+        };
+        return Channel.unix(a, stream);
+      }
+  }
+  pub fn close(self: &mut Self) {
+    self.closed = true;
+    self.stream = Stream.Memory;
+  }
+  pub fn send(self: &mut Self, line: str) -> Result<bool, Error> {
+    if (self.closed) return .Err(.Closed);
+    return self.output.send(line);
+  }
+
+  pub fn flush(self: &mut Self) -> Result<bool, Error> {
+    if (self.closed) return .Err(.Closed);
+    if (self.output.pending() == 0) return .Ok(true);
+    data := self.output.bytes.asBytes()[self.output.head..];
+    chunk := data.len > 16384 ? data[..16384] : data;
+    n := match &mut self.stream {
+      .Memory => { return .Ok(true); },
+      .Tcp(s) => match s.write(chunk) {
+        .Ok(w) => w, .Err(e) => { if (e == NetError.Timeout) return .Ok(false); return .Err(.Network); },
+      },
+      .Unix(s) => match s.write(chunk) {
+        .Ok(w) => w, .Err(e) => { if (e == UnixError.WouldBlock) return .Ok(false); return .Err(.Network); },
+      },
+    };
+    if (n == 0) return .Err(.Closed);
+    self.output.consume(n);
+    return .Ok(self.output.pending() == 0);
+  }
+
+  pub fn receive(self: &mut Self, out: &mut ByteBuf) -> Result<bool, Error> {
+    if (self.closed) return .Err(.Closed);
+    if (try self.input.receive(out)) return .Ok(true);
+    chunk: [8192]u8 = {};
+    n := match &mut self.stream {
+      .Memory => { return .Ok(false); },
+      .Tcp(s) => match s.read(chunk[..]) {
+        .Ok(r) => r, .Err(e) => { if (e == NetError.Timeout) return .Ok(false); return .Err(.Network); },
+      },
+      .Unix(s) => match s.read(chunk[..]) {
+        .Ok(r) => r, .Err(e) => { if (e == UnixError.WouldBlock) return .Ok(false); return .Err(.Network); },
+      },
+    };
+    if (n == 0) return .Err(.Closed);
+    try self.input.append(chunk[..n]);
+    return self.input.receive(out);
+  }
+}
+
+pub enum Listener {
+  Off,
+  Tcp(TcpListener),
+  Unix(UnixListener),
+}
+
+impl Listener {
+  pub fn bind(a: AllocRef, addr: Address) -> Result<Self, Error> {
+    if (addr.path.len == 0) return match TcpListener.bind(Endpoint.loopback(addr.port), 16) {
+        .Ok(l) => .Ok(.Tcp(l)), .Err(_) => .Err(.Bind),
+      };
+      return match UnixListener.bind(a, addr.path, 16) {
+        .Ok(l) => .Ok(.Unix(l)), .Err(_) => .Err(.Bind),
+    };
+  }
+  pub fn port(self: &Self) -> u16 {
+    return match self {
+      .Tcp(l) => match l.localAddress() { .Ok(ep) => ep.port, .Err(_) => 0 },
+      _ => 0,
+    };
+  }
+  pub fn accept(self: &Self, a: AllocRef) -> Result<Option<Channel>, Error> {
+    match self {
+      .Off => { return .Ok(.None); },
+      .Tcp(l) => {
+        client := match l.acceptTimeoutMs(0) { .Ok(s) => s, .Err(_) => { return .Err(.Accept); } };
+        return match client { .Some(s) => .Ok(.Some(Channel.tcp(a, s))), .None => .Ok(.None) };
+      },
+      .Unix(l) => {
+        client := match l.acceptTimeoutMs(0) { .Ok(s) => s, .Err(_) => { return .Err(.Accept); } };
+        return match client { .Some(s) => .Ok(.Some(try Channel.unix(a, s))), .None => .Ok(.None) };
+      },
+    };
+  }
+}
+
+pub owned struct Peer {
+  pub id: u64,
+  pub channel: Channel,
+  pub session: Session,
+  pub closing: bool,
+  pub frame: u64,
+  pub revision: u64,
+  pub events: u64,
+}
+
+pub owned struct Server {
+  alloc: AllocRef,
+  pub listener: Listener,
+  peers: Vec<Peer>,
+  next: u64,
+  cursor: usize,
+}
+
+impl Server {
+  pub fn make(a: AllocRef) -> Self {
+    s: Self = { a, Listener.Off, Vec<Peer>.new(a), 1, 0 };
+    return s;
+  }
+  pub fn listen(self: &mut Self, addr: Address) -> Result<bool, Error> {
+    self.listener = try Listener.bind(self.alloc, addr);
+    return .Ok(true);
+  }
+  pub fn close(self: &mut Self) {
+    self.peers.clear();
+    self.listener = Listener.Off;
+    self.cursor = 0;
+  }
+  pub fn port(self: &Self) -> u16 { return self.listener.port(); }
+  pub fn len(self: &Self) -> usize { return self.peers.len(); }
+  pub fn at(self: &mut Self, index: usize) -> &mut Peer { return &mut self.peers.asMutSlice()[index]; }
+  pub fn peer(self: &mut Self, id: u64) -> Option<&mut Peer> {
+    for (i: usize = 0; i < self.peers.len(); i++) {
+      if (self.peers.asSlice()[i].id == id) return self.peers.getMut(i);
+    }
+    return .None;
+  }
+  fn attach(self: &mut Self, channel: Channel, local: bool) -> Result<u64, Error> {
+    if (self.peers.len() == MAX_CLIENTS) return .Err(.Full);
+    session: Session = { .open = local };
+    p: Peer = { .id = self.next, .channel = channel, .session = session };
+    try allocated<bool>(self.peers.push(p));
+    self.next++;
+    return .Ok(self.next - 1);
+  }
+  pub fn openLocal(self: &mut Self) -> Result<u64, Error> {
+    a := self.alloc;
+    return self.attach(Channel.memory(a), true);
+  }
+  pub fn sendLocal(self: &mut Self, id: u64, line: str) -> Result<bool, Error> {
+    p := match self.peer(id) { .Some(v) => v, .None => { return .Err(.Closed); } };
+    return p.channel.input.send(line);
+  }
+  pub fn receiveLocal(self: &mut Self, id: u64, out: &mut ByteBuf) -> Result<bool, Error> {
+    p := match self.peer(id) { .Some(v) => v, .None => { return .Err(.Closed); } };
+    return p.channel.output.receive(out);
+  }
+  // Returns the peer index, valid until the next poll. Writes and reads
+  // are bounded and clients with queued requests take turns.
+  pub fn poll(self: &mut Self, line: &mut ByteBuf) -> Result<Option<usize>, Error> {
+    if (self.peers.len() < MAX_CLIENTS) {
+      match try self.listener.accept(self.alloc) {
+        .Some(c) => { try self.attach(c, false); },
+        .None => {},
+      };
+    }
+    i: usize = 0;
+    while (i < self.peers.len()) {
+      p := &mut self.peers.asMutSlice()[i];
+      done := match p.channel.flush() { .Ok(flushed) => p.closing && flushed, .Err(_) => true };
+      if (done) { _ := self.peers.swapRemove(i); } else i++;
+    }
+    n := self.peers.len();
+    for (k: usize = 0; k < n; k++) {
+      index := (self.cursor + k) % n;
+      p := &mut self.peers.asMutSlice()[index];
+      if (p.closing || p.channel.output.pending() > MAX_LINE) continue;
+      match p.channel.receive(line) {
+        .Ok(ready) => {
+          if (!ready) continue;
+          self.cursor = (index + 1) % n;
+          return .Ok(.Some(index));
+        },
+        .Err(_) => { p.channel.close(); },
+      };
+    }
+    return .Ok(.None);
+  }
+}

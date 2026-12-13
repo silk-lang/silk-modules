@@ -1,0 +1,11 @@
+# UI inspection
+
+A standalone Vel port of the query matching and protocol vocabulary from Silk's `silk-ui/modules/inspect`. The [implementation](mod.vel) operates on borrowed node summaries and JSON request documents. The tree host owns traversal, subtree selection and accessible-name computation.
+
+* `Query.read` accepts top-level filters or a nested query. `accepts` checks IDs, roles, labels, accessible names, text, test IDs, visibility and exact matching. Invalid IDs never widen the search.
+* `Session.request` negotiates one-shot protocol 2 and persistent protocol 3, manages subscriptions and decides when to reply. Give in-memory sessions an initial open state.
+* `Reply` writes JSON with string or integer IDs, node geometry, topics and escaped text. Each session advertises its own supported topics.
+
+See [the transport](../ui_inspect_server/) and [Loom adapter](../loom/inspector.vel) for executable integrations. Scene composition, capture, full style inspection and audits remain open.
+
+Run `vel run --target tests --backend=direct` and `vel run --target tests --backend=llvm` in this directory.

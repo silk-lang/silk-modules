@@ -1,0 +1,315 @@
+// Retained canvas layers for software surfaces. Geometry follows the
+// top-left device-pixel convention of native/window/src/canvas_layers.silk.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+
+pub struct CanvasLayerState {
+  pub x: f64, pub y: f64, pub width: f64, pub height: f64,
+  pub clipX: f64, pub clipY: f64, pub clipWidth: f64, pub clipHeight: f64,
+  pub cornerRadius: f64,
+  pub opacity: f64,
+  pub scale: f64,
+  pub opaque: bool,
+  pub hidden: bool,
+  pub masks: bool,
+}
+
+impl CanvasLayerState {
+  pub fn make(x: f64, y: f64, width: f64, height: f64, clipX: f64, clipY: f64, clipWidth: f64,
+              clipHeight: f64, cornerRadius: f64, scale: f64) -> Self {
+    value: CanvasLayerState = {
+      x, y, width, height, clipX, clipY, clipWidth, clipHeight,
+      cornerRadius, 1, scale, false, false, true,
+    };
+    return value;
+  }
+
+  fn valid(self: &Self) -> bool {
+    return self.x >= -1e8 && self.x <= 1e8 && self.y >= -1e8 && self.y <= 1e8 &&
+      self.clipX >= -1e8 && self.clipX <= 1e8 && self.clipY >= -1e8 && self.clipY <= 1e8 &&
+      self.width >= 0 && self.width <= 1e8 && self.height >= 0 && self.height <= 1e8 &&
+      self.clipWidth >= 0 && self.clipWidth <= 1e8 && self.clipHeight >= 0 && self.clipHeight <= 1e8 &&
+      self.scale >= 0 && self.scale <= 1e8 && self.cornerRadius >= 0 && self.cornerRadius <= 1e8 &&
+      self.opacity >= 0 && self.opacity <= 1;
+  }
+}
+
+pub struct CanvasSurface<'a> {
+  pub width: usize,
+  pub height: usize,
+  pub pixels: &'a [u32],
+}
+
+fn fits(width: usize, height: usize, len: usize) -> bool {
+  return width > 0 && height > 0 && width <= 32767 && height <= 32767 && width * height <= len;
+}
+
+pub struct Damage {
+  pub x: usize, pub y: usize, pub width: usize, pub height: usize,
+}
+
+fn min(a: usize, b: usize) -> usize { return a < b ? a : b; }
+fn max(a: usize, b: usize) -> usize { return a > b ? a : b; }
+
+fn intersect(a: Damage, b: Damage) -> Damage {
+  x := max(a.x, b.x);
+  y := max(a.y, b.y);
+  right := min(a.x + a.width, b.x + b.width);
+  bottom := min(a.y + a.height, b.y + b.height);
+  result: Damage = { x, y, right > x ? right - x : 0, bottom > y ? bottom - y : 0 };
+  return result;
+}
+
+fn include(a: Damage, b: Damage) -> Damage {
+  if (b.width == 0 || b.height == 0) return a;
+  if (a.width == 0 || a.height == 0) return b;
+  x := min(a.x, b.x);
+  y := min(a.y, b.y);
+  result: Damage = { x, y, max(a.x + a.width, b.x + b.width) - x, max(a.y + a.height, b.y + b.height) - y };
+  return result;
+}
+
+fn edge(n: f64, limit: usize, upper: bool) -> usize {
+  if (n <= 0) return 0;
+  if (n >= (f64)limit) return limit;
+  whole := (usize)n;
+  return upper && n > (f64)whole ? whole + 1 : whole;
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64, width: usize, height: usize) -> Damage {
+  left := edge(x, width, false);
+  top := edge(y, height, false);
+  result: Damage = { left, top, edge(x + w, width, true) - left, edge(y + h, height, true) - top };
+  return result;
+}
+
+fn bounds(state: CanvasLayerState, width: usize, height: usize) -> Damage {
+  empty: Damage = {};
+  if (state.hidden || state.opacity == 0 || state.width == 0 || state.height == 0) return empty;
+  area := rect(state.x, state.y, state.width, state.height, width, height);
+  if (!state.masks) return area;
+  if (state.clipWidth == 0 || state.clipHeight == 0) return empty;
+  return intersect(area, rect(state.clipX, state.clipY, state.clipWidth, state.clipHeight, width, height));
+}
+
+fn covered(x: f64, y: f64, width: f64, height: f64, radius: f64) -> bool {
+  if (x < 0 || y < 0 || x >= width || y >= height) return false;
+  if (radius == 0) return true;
+  dx := x < radius ? radius - x : x - (width - radius);
+  dy := y < radius ? radius - y : y - (height - radius);
+  return dx <= 0 || dy <= 0 || dx * dx + dy * dy <= radius * radius;
+}
+
+// Premultiplied RGBA source-over, using the same two-lane rounding as graphics.
+const LANES: u32 = 0x00ff00ff;
+fn scaleLanes(v: u32) -> u32 {
+  t := v + 0x00800080U;
+  return ((t + ((t >> 8) & LANES)) >> 8) & LANES;
+}
+fn fade(v: u32, factor: u32) -> u32 {
+  return scaleLanes((v & LANES) * factor) | (scaleLanes(((v >> 8) & LANES) * factor) << 8);
+}
+
+owned struct Layer {
+  id: u32,
+  shown: CanvasLayerState,
+  next: CanvasLayerState,
+  pixels: Vec<u32>,
+  staged: Vec<u32>,
+  width: usize, height: usize,
+  nextWidth: usize, nextHeight: usize,
+  changed: bool,
+}
+
+impl Layer {
+  fn draw(self: &Self, target: &mut [u32], region: Damage, area: Damage) {
+    if (self.pixels.isEmpty() || area.width == 0 || area.height == 0) return;
+    s := self.shown;
+    opacity := (u32)(s.opacity * 255 + 0.5);
+    xScale := (f64)self.width / s.width;
+    yScale := (f64)self.height / s.height;
+    radius := s.cornerRadius;
+    if (radius > s.clipWidth * 0.5) radius = s.clipWidth * 0.5;
+    if (radius > s.clipHeight * 0.5) radius = s.clipHeight * 0.5;
+    src := self.pixels.asSlice();
+    for (y := area.y; y < area.y + area.height; y++) {
+      py := (f64)y + 0.5;
+      if (py < s.y || py >= s.y + s.height) continue;
+      row := min(self.height - 1, (usize)((py - s.y) * yScale)) * self.width;
+      offset := (y - region.y) * region.width;
+      for (x := area.x; x < area.x + area.width; x++) {
+        px := (f64)x + 0.5;
+        if (px < s.x || px >= s.x + s.width) continue;
+        if (s.masks && !covered(px - s.clipX, py - s.clipY, s.clipWidth, s.clipHeight, radius)) continue;
+        at := offset + x - region.x;
+        color := src[row + min(self.width - 1, (usize)((px - s.x) * xScale))];
+        if (s.opaque) color |= 255;
+        if (opacity != 255) color = fade(color, opacity);
+        alpha := color & 255;
+        if (alpha == 255) target[at] = color;
+        else if (alpha != 0) target[at] = color + fade(target[at], 255 - alpha);
+      }
+    }
+  }
+}
+
+pub owned struct CanvasLayers {
+  alloc: AllocRef,
+  layers: Vec<Layer>,
+  base: Vec<u32>,
+  width: usize,
+  height: usize,
+  scale: f64,
+  dirty: Damage,
+  nextId: u32,
+  editing: bool,
+}
+
+impl CanvasLayers {
+  pub fn make(a: AllocRef, width: usize, height: usize, scale: f64) -> Result<Self, AllocError> {
+    if (!fits(width, height, ~(usize)0) || !(scale > 0 && scale <= 1e8)) return .Err(.Overflow);
+    value: CanvasLayers = {
+      .alloc = a, .layers = Vec<Layer>.new(a), .base = Vec<u32>.new(a), .width = width, .height = height,
+      .scale = scale, .nextId = 1, .dirty = { 0, 0, width, height },
+    };
+    return .Ok(value);
+  }
+
+  pub fn extent(self: &Self) -> Damage {
+    full: Damage = { 0, 0, self.width, self.height };
+    return full;
+  }
+  pub fn damage(self: &Self) -> Damage { return self.dirty; }
+  pub fn invalidate(self: &mut Self) { self.dirty = self.extent(); }
+  pub fn presented(self: &mut Self) {
+    empty: Damage = {};
+    self.dirty = empty;
+  }
+
+  // Empty input resets the background to transparent black.
+  pub fn setBase(self: &mut Self, pixels: &[u32]) -> Result<bool, AllocError> {
+    if (self.editing || (pixels.len != 0 && pixels.len != self.width * self.height)) return .Ok(false);
+    if (self.base.cap() < pixels.len) try self.base.reserve(pixels.len - self.base.len());
+    self.base.clear();
+    try self.base.pushSlice(pixels);
+    self.invalidate();
+    return .Ok(true);
+  }
+
+  pub fn create(self: &mut Self) -> Result<u32, AllocError> {
+    if (self.editing || self.nextId == 0) return .Ok(0);
+    id := self.nextId;
+    layer: Layer = { .id = id, .shown = { .hidden = true, .scale = self.scale, .opacity = 1, .masks = true },
+      .pixels = Vec<u32>.new(self.alloc), .staged = Vec<u32>.new(self.alloc) };
+    try self.layers.push(layer);
+    self.nextId++;
+    return .Ok(id);
+  }
+
+  pub fn indexOf(self: &Self, id: u32) -> Option<usize> {
+    for (i: usize = 0; i < self.layers.len(); i++) {
+      if (self.layers.asSlice()[i].id == id) return .Some(i);
+    }
+    return .None;
+  }
+
+  pub fn current(self: &Self, id: u32) -> Option<CanvasLayerState> {
+    i := try self.indexOf(id);
+    return .Some(self.layers.asSlice()[i].shown);
+  }
+
+  pub fn surface(self: &Self, id: u32) -> Option<CanvasSurface> {
+    i := try self.indexOf(id);
+    layer := &self.layers.asSlice()[i];
+    if (layer.pixels.isEmpty()) return .None;
+    view: CanvasSurface = { layer.width, layer.height, layer.pixels.asSlice() };
+    return .Some(view);
+  }
+
+  pub fn remove(self: &mut Self, id: u32) -> bool {
+    if (self.editing) return false;
+    i := match self.indexOf(id) { .Some(v) => v, .None => { return false; }, };
+    self.dirty = include(self.dirty, bounds(self.layers.asSlice()[i].shown, self.width, self.height));
+    _ := self.layers.remove(i);
+    return true;
+  }
+
+  pub fn begin(self: &mut Self) -> bool {
+    if (self.editing) return false;
+    self.editing = true;
+    return true;
+  }
+
+  // Updates to the same layer coalesce. Omitting the surface retains the
+  // latest submitted frame, including an earlier update in this transaction.
+  pub fn set(self: &mut Self, id: u32, state: CanvasLayerState, surface: Option<CanvasSurface>) -> Result<bool, AllocError> {
+    if (!self.editing || !state.valid()) return .Ok(false);
+    i := match self.indexOf(id) { .Some(v) => v, .None => { return .Ok(false); }, };
+    layer := &mut self.layers.asMutSlice()[i];
+    match surface {
+      .Some(frame) => {
+        if (!fits(frame.width, frame.height, frame.pixels.len)) return .Ok(false);
+        count := frame.width * frame.height;
+        if (layer.staged.cap() < count) try layer.staged.reserve(count - layer.staged.len());
+        layer.staged.clear();
+        try layer.staged.pushSlice(frame.pixels[..count]);
+        layer.nextWidth = frame.width;
+        layer.nextHeight = frame.height;
+      },
+      .None => {},
+    }
+    layer.next = state;
+    if (state.scale == 0) layer.next.scale = self.scale;
+    layer.changed = true;
+    return .Ok(true);
+  }
+
+  pub fn cancel(self: &mut Self) {
+    for (i: usize = 0; i < self.layers.len(); i++) {
+      layer := &mut self.layers.asMutSlice()[i];
+      layer.staged.clear();
+      layer.changed = false;
+    }
+    self.editing = false;
+  }
+
+  pub fn commit(self: &mut Self) -> bool {
+    if (!self.editing) return false;
+    for (i: usize = 0; i < self.layers.len(); i++) {
+      layer := &mut self.layers.asMutSlice()[i];
+      if (!layer.changed) continue;
+      self.dirty = include(self.dirty, bounds(layer.shown, self.width, self.height));
+      layer.shown = layer.next;
+      if (!layer.staged.isEmpty()) {
+        old := ops.replace(&mut layer.staged, Vec<u32>.new(self.alloc));
+        layer.staged = ops.replace(&mut layer.pixels, old);
+        layer.staged.clear();
+        layer.width = layer.nextWidth;
+        layer.height = layer.nextHeight;
+      }
+      self.dirty = include(self.dirty, bounds(layer.shown, self.width, self.height));
+      layer.changed = false;
+    }
+    self.editing = false;
+    return true;
+  }
+
+  // Output is tightly packed to region.width, regardless of the scene width.
+  pub fn render(self: &Self, region: Damage, out: &mut [u32]) -> bool {
+    if (region.x > self.width || region.y > self.height || region.width > self.width - region.x ||
+        region.height > self.height - region.y || region.width * region.height > out.len) return false;
+    base := self.base.asSlice();
+    for (y: usize = 0; y < region.height; y++) {
+      row := (y + region.y) * self.width + region.x;
+      for (x: usize = 0; x < region.width; x++) out[y * region.width + x] = base.len == 0 ? 0 : base[row + x];
+    }
+    for (i: usize = 0; i < self.layers.len(); i++) {
+      layer := &self.layers.asSlice()[i];
+      area := intersect(region, bounds(layer.shown, self.width, self.height));
+      layer.draw(out, region, area);
+    }
+    return true;
+  }
+}

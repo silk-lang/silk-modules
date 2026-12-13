@@ -1,4 +1,4 @@
-# SilkJS lexer, parser, source and bytecode locations
+# SilkJS lexer, parser, bytecode and interpreter
 
 This package ports [the engine’s lexer, parser grammar, debug positions, source comments and extended UTF-8](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/src). Use a local dependency on this directory and `import silkjs`.
 
@@ -12,7 +12,7 @@ This package ports [the engine’s lexer, parser grammar, debug positions, sourc
 - The parser controls `rescanRegExp(slash)` and `continueTemplate(closingBrace)`. A template separator of 36 indicates a substitution, 96 the final backtick. `save(token)` and `seek(position)` rescan under the current mode. `token.canInsertSemicolon()`, `peek`, `detectModule`, `skipParens` and `bracketAhead` support parser lookahead. Bracket scans use a separate cursor, cache nested spans of at least 16 tokens and stop after 255 levels.
 - The lexer owns interned names and decoded literal storage. Copying a token preserves its references until the lexer drops. Constant atom IDs match QuickJS. Dynamic atom IDs are local to the lexer. JavaScript line comments update `lexer.sourceComments` automatically. As in the pinned engine, a line comment consumes U+2028 or U+2029 without setting the next token’s line-feed flag.
 
-[Lexer tests](lexer_tests.vel) cover the upstream lexical cases, binary64 rounding boundaries, directives and nested lookahead. VM string and atom ownership, parser-specific fast paths, lazy function-body skipping and the separate QuickJS BigInt arithmetic library remain outside this package.
+[Lexer tests](lexer_tests.vel) cover the upstream lexical cases, binary64 rounding boundaries, directives and nested lookahead. Some parser-specific fast paths, lazy function-body skipping and the separate QuickJS BigInt arithmetic library remain outside this package.
 
 ## JavaScript and module syntax
 
@@ -48,7 +48,7 @@ fn inspect(a: AllocRef, source: str) -> bool {
 - [ScopeInfo](scopes.vel) is optional. Build it on a complete tree to resolve identifier sites, declaration scopes, function frames and captures, including references before a declaration. Unresolved globals have `binding == NO_NODE`. This is a static analysis and does not model dynamic `with` or `eval` environments.
 - `SyntaxError` carries a byte offset, one-based UTF-16 line and column, the actual and expected token kinds, and a message that survives parser teardown. For a custom nesting limit, set `parser.maxDepth` before calling `parseProgram()`. The default limit is 256 and the hard cap is 512 nested grammar calls. Parse a full program once per parser instance.
 
-The grammar covers expressions, patterns, functions and arrows, classes, control flow and modules. This port produces source-level syntax and binding information. SilkJS bytecode generation, assembly, VM execution and debugger instrumentation remain separate work. The parser does not perform every ECMAScript early error check, including all declaration conflicts, invalid shorthand initializers outside patterns and module link errors. RegExp validation is left to a future RegExp compiler. The JSON lexer has no corresponding runtime value parser here.
+The grammar covers expressions, patterns, functions and arrows, classes, control flow and modules. The parser produces syntax and binding information independently of compilation. The interpreter supports a subset of the grammar. The parser does not perform every ECMAScript early error check, including all declaration conflicts, invalid shorthand initializers outside patterns and module link errors. RegExp validation is left to a future RegExp compiler. The JSON lexer has no corresponding runtime value parser here.
 
 ## Parser validation and benchmark
 
@@ -64,6 +64,41 @@ vel task bench silkjs both
 
 The pinned corpus has 322 top-level sources totaling 1,075,771 bytes. All parse with 217,183 nodes. This measures syntax acceptance and structural invariants. It does not execute the files or compare bytecode. [The benchmark](bench.vel) runs 48 independent lexer and parser passes over 28,160 bytes. Each pass includes allocation, checksumming and teardown. It should report 9,600 tokens and 7,553 syntax nodes per pass.
 
+## Script execution
+
+After a successful script parse, call `js.compile(a, &parser)` and pass the resulting owned bytecode to `js.VM.new(a, code)`. The [emitter](bytecode.vel) resolves local slots and captured frames, hoists named function declarations, lowers branches and records source offsets for each instruction. Source bytes and the parser can be released after compilation. The instruction format is local to this package and incompatible with serialized upstream code caches.
+
+Call `vm.run()` once. The result is a tagged value or `RuntimeError`. For strings read `vm.program.strings.text(value.id)`. Values belong to their VM. Read `vm.output()` for captured print and console output, `vm.offset` for the last instruction’s byte offset, and `vm.thrown` for an uncaught explicit throw. The default `vm.limit` is 20 million bytecode steps. Calls are capped at 128 levels. The VM releases its pools together on drop. It retains heap objects, interned strings and captured frames until then. Large or repetitive scripts can consume substantial memory. The instruction budget excludes native work and is unsuitable as a sandbox.
+
+[The interpreter](runtime.vel) supports numeric and text operators, short-circuit evaluation, functions and closures, constructors and prototype lookup, array and object literals, common destructuring and default arguments, loops, switch, try/catch and a subset of builtins. [Decimal conversion](format.vel) rounds the exact binary significand and uses the lexer to check shortest round trips. See [runtime tests](runtime_tests.vel).
+
+The following command runs the original self-checking scripts in [the fixture list](runtime-fixtures.txt) from the adjacent pinned checkout. These 45 scripts passed with matching output on direct and LLVM at `-O3` and Node.js 24.19.0. The selection covers mapped arguments, closures, TDZ checks, exception paths, comparisons, construction, bitwise operations, decimal formatting and string coercion. Passing a script checks observable behavior for that case. It does not establish that the corresponding optimization or garbage collection strategy has been ported.
+
+```sh
+vel --root "$PWD/silkjs" -O3 --backend=llvm -o build/silkjs-run silkjs/run.vel
+while read -r fixture; do
+  build/silkjs-run "../modules/silkjs/modules/engine/tests/silkjs/$fixture" || exit 1
+done < silkjs/runtime-fixtures.txt
+```
+
+Many advanced constructs return `Unsupported` when reached. Missing features include class inheritance, generators, asynchronous scheduling, general regular expressions, arbitrary-precision arithmetic, dynamic evaluation, finally, a tracing or cycle collector, debugger instrumentation and most standard library objects. Binding and coercion semantics, per-iteration captures, property descriptors, arguments aliasing, Unicode operations and builtins remain partial. Unsupported behavior can also yield a different result or error. No execution performance parity with upstream is established.
+
+For a repeatable comparison, run `VEL=vel bash silkjs/differential.sh` from the checkout root with Node.js available. This executes the listed trusted scripts in Node as well as both Vel backends. It also checks four upstream module graphs on both backends. The class subset covers ordinary base classes, constructors, public and private fields, static members and getters. The RegExp subset handles unflagged literal text with `test()`. Proxy support only covers selected object reads. Object descriptors and freeze/seal semantics are incomplete.
+
+## ES modules
+
+[The linker](modules.vel) works entirely with registered source units. Start with `bc := js.Bytecode.bundle(a)`. For every module, parse with `LexicalContext.moduleSource()`, then call `bc.addModule(name, &parser)` and retain the returned module index. Parsers can be dropped after registration. Call `bc.link(entryIndex)` once all sources are registered and before moving the bytecode to `VM.new`. Handle `LinkError` before evaluation. Discard a bundle on registration or link errors. A VM can also automatically link the first registered module at startup. On success, `vm.moduleExport(index, "name")` reads a live binding after evaluation.
+
+Names use lexical path normalization. Relative requests resolve against the referring unit. Bare names refer to explicitly registered names. The library never fetches files or packages. [The command line runner](module_runner.vel) reads only the paths supplied on the command line. The first path is the entry.
+
+```sh
+vel --root "$PWD/silkjs" -O3 --backend=llvm -o build/silkjs-module silkjs/module_runner.vel
+d=../modules/silkjs/modules/engine/tests/silkjs
+build/silkjs-module "$d/module_using_export.js" "$d/module_using_export_fixture.mjs"
+```
+
+[Module tests](module_tests.vel) cover graph instantiation, cyclic imports, function hoisting, read-only live bindings, namespace and default imports, star re-exports, import errors, `import.meta.url`, immediate awaited dynamic imports and module-level synchronous disposal. Static source-phase imports fail before execution because this host has no source objects. Top-level await and `Promise.resolve` handle immediate values synchronously. Pending jobs, general promises, asynchronous disposal, full block-level cleanup, complete namespace descriptors, URL-based host resolution and code-cache workers are outside this subset. The module fixture check evaluates the upstream code-cache library graph directly. It does not execute the worker or code-cache driver.
+
 ## Locations and byte encoding
 
 - `encode(codePoint, out)` and `decode(bytes)` implement QuickJS extended UTF-8, including isolated surrogates and shortest-form sequences of up to six bytes for 31-bit values. Use ordinary UTF-8 validation for user-facing text. Encoding returns zero on invalid values or insufficient space. Decoding returns the first value and byte count or `.None`.
@@ -71,4 +106,4 @@ The pinned corpus has 322 top-level sources totaling 1,075,771 bytes. All parse 
 - `SourceIndex.build(alloc, source)` borrows immutable bytes and caches both coordinate systems every 256 bytes. `locateBoth(offset)` returns zero-based positions. Legacy locations count UTF-8 leading bytes and LF. ECMAScript locations count UTF-16 code units and recognize CR, LF, CRLF and both Unicode separators. The source must have fewer than 2³¹−1 bytes.
 - `encodePc2Line(alloc, &mut index, mode, definition, positions)` returns an owned QuickJS PC2LINE table. Specify `.Legacy` for statement positions or `.Ecma` for call sites. `Pc2Line.make(table)` borrows the table. Reader `lookup(pc)` returns one-based coordinates, resumes on forward queries and restarts on backward ones. Use `FUNCTION_DEFINITION_PC` for the header. Missing or malformed entries yield (0, 0).
 
-Run `vel task check silkjs both` and `vel task optimized silkjs both` from the checkout root. Tests use independent upstream table bytes. See [LICENSE.quickjs](LICENSE.quickjs). The VM, garbage collector, builtins, event loop and JavaScript runtime remain unported. [Registry resolution](../silkjs_pm/) and [compression](../compression/) are separate modules.
+Run `vel task check silkjs both` and `vel task optimized silkjs both` from the checkout root. Tests use independent upstream table bytes. See [LICENSE.quickjs](LICENSE.quickjs). [Registry resolution](../silkjs_pm/) and [compression](../compression/) are separate modules.

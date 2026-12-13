@@ -53,7 +53,7 @@ Run `vel task check gfx both` and `vel task optimized gfx both` from the reposit
 
 [RenderGraph](graph.vel) owns the pass descriptions and scratch buffers. Import the surface and external textures, declare transient targets, then append passes with `RenderPass.make(kind, target)` or `RenderPass.image(kind, input, target)`. Add explicit dependencies with `addEdge(before, after)` using zero-based pass indices. [The graph tests](graph_checks.vel) show a complete UI, shadow, scene, bloom, tone mapping and FXAA sequence.
 
-Use `validateForBackend(backend, views)` to check formats, target handles, duplicate encoders, dependencies and backend restrictions. Validation adds implicit dependencies for target writes and sampled textures. After success, `passOrder()` returns borrowed indices in execution order, breaking ties by insertion index. Revalidate after edits. Call `clear()` to reuse storage. This layer does no GPU submission. Platform integration, device resources and GPU execution remain outside the port.
+Use `validateForBackend(backend, views)` to check formats, target handles, duplicate encoders, dependencies and backend restrictions. Validation adds implicit dependencies for target writes and sampled textures. After success, `passOrder()` returns borrowed indices in execution order, breaking ties by insertion index. Revalidate after edits. Call `clear()` to reuse storage. The host translates the validated order into native commands. Automatic execution of the full postprocessing graph remains outstanding.
 
 ## Grouping instances
 
@@ -67,4 +67,12 @@ The following packages use only the Vel standard library. The [example project](
 
 - [gfx_frame_dag](frame_dag/mod.vel) tracks dependencies between retained surfaces. Insert both endpoints before adding an edge. Call `topologicalOrder` after structural edits, then `propagateDirty` with that order for incremental updates. Adding an edge that would form a cycle returns `SurfaceCycle` and leaves the graph intact. [Tests](dag_checks.vel) cover rewiring and a thousand-node chain.
 - [gfx_textures](textures/mod.vel) generates a studio environment mip chain and handles IEEE binary16 conversion. KTX2 supports uncompressed 2D RGBA8 UNORM, RGBA8 sRGB and RGBA16F. EXR supports single-part uncompressed scanlines, decoding UINT, HALF and FLOAT channels and encoding HALF RGBA. [Tests](texture_checks.vel) include all 65,536 half patterns and file round trips.
-- [gfx_shader_graph](shader_graph/mod.vel) validates a typed expression graph and emits WGSL for unlit and PBR materials. The generated shaders use a single texture and sampler regardless of slot. [Tests](shader_checks.vel) compare generated source against the Fresnel fixture and reject malformed graphs. No GPU shader compilation is exercised.
+- [gfx_shader_graph](shader_graph/mod.vel) validates a typed expression graph and emits WGSL for unlit and PBR materials. The generated shaders use a single texture and sampler regardless of slot. [Tests](shader_checks.vel) compare generated source against the Fresnel fixture and reject malformed graphs. The separate [GPU suite](../gpu) also compiles and executes the fixture.
+
+## Native scene rendering
+
+The [native scene bridge](renderer.vel) is available as `gfxRenderer` through the package facade. Use [the WebGPU preparation instructions](../gpu/README.md) before running it. The [GPU example](../gpu/main.vel) compiles shader graphs and renders a sphere and a skinned glTF model. The direct-file math and scene tests remain display-free.
+
+Upload a `GpuMesh` once from indexed `PbrVertex` slices. Use `packGeometry` with reusable staging storage for glTF meshes. Absent UVs default to zero and absent tangents use a perpendicular to the normal. After animation, repack the vertices and call `mesh.update` to preserve the index buffer. Compile a `ScenePipeline` for the target color format, and create one `SceneObject` per independent uniform block. Supply a texture view and sampler only for graphs with a texture node.
+
+Create a depth attachment with `scenePass` and reuse it while the target dimensions remain unchanged. Extract a `RenderView`, build each object's `Uniforms.fromView` from its draw, time and light vector, then update the object and submit its draw with the others in the pass. Materials are selected by the caller through shader graphs. Automatic glTF material translation, multi-light shadow passes and full render-graph execution remain outstanding.

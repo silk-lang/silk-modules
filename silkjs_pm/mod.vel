@@ -1,6 +1,8 @@
 // In-memory part of silkjs/modules/pm. The manifest and registry borrow
 // decoded JSON strings. A selected version retains its original object ID.
+import std.collections.slice { sortBy }
 import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
 import std.collections.hashmap { HashMap }
 import std.json { JsonDoc, JsonId, JsonKind }
 import std.mem.allocator { AllocRef }
@@ -253,6 +255,17 @@ impl<'a> Registry<'a> {
     }
     return .Ok(.Some(reg));
   }
+  // JsonDoc values returned by Cache.document can be indexed directly.
+  pub fn readDocuments(a: AllocRef, docs: &'a [JsonDoc]) -> Result<Option<Self>, AllocError> {
+    reg: Registry<'a> = { Vec<Packument<'a>>.new(a), HashMap<str<'a>, usize>.new(a) };
+    for (i: usize = 0; i < docs.len; i++) {
+      p := match try Packument.read(a, &docs[i], docs[i].root()) { .Some(v) => v, .None => { return .Ok(.None); }, };
+      if (p.name.len == 0 || reg.byName.contains(&p.name)) return .Ok(.None);
+      try reg.byName.insert(p.name, reg.packages.len());
+      try reg.packages.push(p);
+    }
+    return .Ok(.Some(reg));
+  }
   pub fn find(self: &Self, name: str) -> Option<&Packument<'a>> {
     return match self.byName.get(&name) { .Some(p) => self.packages.get(*p), .None => .None };
   }
@@ -277,25 +290,74 @@ pub struct Node<'a> {
   pub integrity: str<'a>,
   pub shasum: str<'a>,
   parent: usize,
-  importer: usize,
+  source: usize,
   next: usize,
   firstEdge: usize,
   endEdge: usize,
+  suffixStart: usize,
+  suffixEnd: usize,
 }
 
 pub enum ResolveError { Allocation, Unsupported, MissingPackage, NoVersion, Catalog, Workspace }
 
 const NONE: usize = ~(usize)0;
 
+fn before(left: str, right: str) -> bool {
+  for (i: usize = 0; i < left.len && i < right.len; i++) {
+    if (left[i] != right[i]) return left[i] < right[i];
+  }
+  return left.len < right.len;
+}
+
+fn need<'a>(list: &mut Vec<str<'a>>, name: str<'a>) -> Result<bool, AllocError> {
+  i: usize = 0;
+  while (i < list.len() && before(list.asSlice()[i], name)) i++;
+  if (i < list.len() && text.eq(list.asSlice()[i], name)) return .Ok(false);
+  try list.insert(i, name);
+  return .Ok(true);
+}
+
+struct Binding<'a> {
+  alias: str<'a>,
+  package: usize,
+  scope: usize,
+}
+struct Patch {
+  slot: usize,
+  scope: usize,
+}
+
+fn equivalent(left: &[Binding], right: &[Binding]) -> bool {
+  if (left.len != right.len) return false;
+  for (i: usize = 0; i < left.len; i++) {
+    if (left[i].package != right[i].package || !text.eq(left[i].alias, right[i].alias)) return false;
+  }
+  return true;
+}
+
 pub owned struct Graph<'a> {
   nodes: Vec<Node<'a>>,
   links: Vec<Edge<'a>>,
   first: HashMap<str<'a>, usize>,
   members: usize,
+  suffixes: ByteBuf,
 }
 
 impl<'a> Graph<'a> {
   pub fn count(self: &Self) -> usize { return self.nodes.len(); }
+  pub fn suffix(self: &Self, index: usize) -> str {
+    if (index >= self.nodes.len()) return "";
+    n := self.nodes.asSlice()[index];
+    return self.suffixes.asStr()[n.suffixStart..n.suffixEnd];
+  }
+  pub fn key(self: &Self, a: AllocRef, index: usize) -> Result<ByteBuf, AllocError> {
+    n := self.nodes.asSlice()[index];
+    key := try ByteBuf.fromStr(a, n.name);
+    try key.push('@');
+    try key.pushStr(n.version);
+    try key.pushStr(self.suffix(index));
+    return .Ok(key);
+  }
   pub fn importerCount(self: &Self) -> usize { return self.members; }
   pub fn node(self: &Self, index: usize) -> Option<Node<'a>> {
     if (index >= self.nodes.len()) return .None;
@@ -310,14 +372,6 @@ impl<'a> Graph<'a> {
     edges := self.edges(index);
     for (i: usize = 0; i < edges.len; i++) {
       if (text.eq(edges[i].alias, alias)) return .Some(edges[i].target);
-    }
-    return .None;
-  }
-  fn provider(self: &Self, from: usize, alias: str) -> Option<usize> {
-    current := from;
-    while (current != NONE) {
-      match self.target(current, alias) { .Some(i) => { return .Some(i); }, .None => {}, };
-      current = self.nodes.asSlice()[current].parent;
     }
     return .None;
   }
@@ -401,17 +455,16 @@ impl<'a> Graph<'a> {
     }
     p := match reg.find(name) { .Some(v) => v, .None => { return .Err(.MissingPackage); }, };
     version := match self.choose(p, spec, pins) { .Some(v) => v, .None => { return .Err(.NoVersion); }, };
-    importer := self.nodes.asSlice()[from].importer;
     first := self.firstNamed(name);
     i := first;
     while (i != NONE) {
       node := self.nodes.asSlice()[i];
-      if (node.importer == importer && text.eq(node.version, version.spelling)) return .Ok(i);
+      if (text.eq(node.version, version.spelling)) return .Ok(i);
       i = node.next;
     }
     n: Node<'a> = {
       p.name, version.spelling, version.manifest, version.tarball, version.integrity, version.shasum,
-      from, importer, first, 0, 0
+      from, self.nodes.len(), first, 0, 0, 0, 0
     };
     pos := self.nodes.len();
     match self.nodes.push(n) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
@@ -419,16 +472,162 @@ impl<'a> Graph<'a> {
     return .Ok(pos);
   }
 
+  fn own(self: &Self, index: usize, name: str) -> usize {
+    edges := self.edges(index);
+    for (j: usize = 0; j < edges.len; j++) {
+      if (edges[j].kind != Kind.Peer && text.eq(edges[j].alias, name)) return edges[j].target;
+    }
+    return NONE;
+  }
+
+  // Propagate external peer requirements to ancestors, stopping at a
+  // dependency which supplies that name. Cycles converge at a fixed point.
+  fn peerNeeds(self: &Self, a: AllocRef) -> Result<Vec<Vec<str<'a>>>, AllocError> {
+    needs := try Vec<Vec<str<'a>>>.withCapacity(a, self.count());
+    for (i: usize = 0; i < self.count(); i++) {
+      names := Vec<str<'a>>.new(a);
+      edges := self.edges(i);
+      for (j: usize = 0; j < edges.len; j++) {
+        if (edges[j].kind == Kind.Peer) try need(&mut names, edges[j].alias);
+      }
+      try needs.push(names);
+    }
+    changed := true;
+    while (changed) {
+      changed = false;
+      for (k := self.count(); k > self.members; k--) {
+        i := k - 1;
+        edges := self.edges(i);
+        for (j: usize = 0; j < edges.len; j++) {
+          target := edges[j].target;
+          if (target == NONE || target == i || target < self.members) continue;
+          for (p: usize = 0; p < needs.asSlice()[target].len(); p++) {
+            name := needs.asSlice()[target].asSlice()[p];
+            if (self.own(i, name) != NONE) continue;
+            if (try need(&mut needs.asMutSlice()[i], name)) changed = true;
+          }
+        }
+      }
+    }
+    return .Ok(needs);
+  }
+
+  fn appendSuffix(self: &mut Self, base: &Self, bindings: &[Binding]) -> Result<bool, AllocError> {
+    mark := self.suffixes.len();
+    for (i: usize = 0; i < bindings.len; i++) {
+      b := bindings[i];
+      try self.suffixes.push('_');
+      for (j: usize = 0; j < b.alias.len; j++) try self.suffixes.push(b.alias[j] == '/' ? (u8)'+' : b.alias[j]);
+      try self.suffixes.push('@');
+      try self.suffixes.pushStr(base.nodes.asSlice()[b.package].version);
+    }
+    if (self.suffixes.len() - mark > 96) {
+      digest: u64 = 14695981039346656037ULL;
+      for (i := mark; i < self.suffixes.len(); i++) digest = (digest ^ self.suffixes.asStr()[i]) * 1099511628211ULL;
+      self.suffixes.truncate(mark);
+      hex: str = "0123456789abcdef";
+      try self.suffixes.push('_');
+      for (i: usize = 0; i < 16; i++) {
+        try self.suffixes.push(hex[digest & 15]);
+        digest >>= 4;
+      }
+    }
+    return .Ok(true);
+  }
+
+  // The graph above contains one node per release. Materialize each distinct
+  // peer environment once, including packages above a peer-sensitive child.
+  fn instantiate(self: &Self, a: AllocRef) -> Result<Self, AllocError> {
+    needs := try self.peerNeeds(a);
+    out: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), self.members, ByteBuf.new(a) };
+    contexts := Vec<Vec<Binding<'a>>>.new(a);
+    newest := try Vec<usize>.withCapacity(a, self.count());
+    patches := Vec<Patch>.new(a);
+    for (i: usize = 0; i < self.count(); i++) try newest.push(NONE);
+    for (i: usize = 0; i < self.members; i++) {
+      try out.nodes.push(self.nodes.asSlice()[i]);
+      try contexts.push(Vec<Binding<'a>>.new(a));
+    }
+    for (i: usize = 0; i < out.count(); i++) {
+      source := out.nodes.asSlice()[i].source;
+      edges := self.edges(source);
+      out.nodes.asMutSlice()[i].firstEdge = out.links.len();
+      for (j: usize = 0; j < edges.len; j++) {
+        edge := edges[j];
+        if (edge.kind == Kind.Peer) {
+          bindings := contexts.asSlice()[i].asSlice();
+          for (k: usize = 0; k < bindings.len; k++) {
+            if (!text.eq(edge.alias, bindings[k].alias)) continue;
+            patch: Patch = { out.links.len(), bindings[k].scope };
+            try patches.push(patch);
+            edge.target = NONE;
+            try out.links.push(edge);
+            break;
+          }
+          if (edge.target == NONE) continue;
+        }
+        package := edge.target;
+        if (package < self.members) {
+          try out.links.push(edge);
+          continue;
+        }
+        bound := Vec<Binding<'a>>.new(a);
+        names := needs.asSlice()[package].asSlice();
+        for (k: usize = 0; k < names.len; k++) {
+          scope := i;
+          while (scope != NONE) {
+            parent := out.nodes.asSlice()[scope];
+            provider := self.own(parent.source, names[k]);
+            if (provider != NONE) {
+              binding: Binding<'a> = { names[k], provider, scope };
+              try bound.push(binding);
+              break;
+            }
+            scope = parent.parent;
+          }
+        }
+        current := newest.asSlice()[package];
+        while (current != NONE && !equivalent(contexts.asSlice()[current].asSlice(), bound.asSlice())) {
+          current = out.nodes.asSlice()[current].next;
+        }
+        if (current == NONE) {
+          n := self.nodes.asSlice()[package];
+          n.parent = i;
+          n.next = newest.asSlice()[package];
+          n.suffixStart = out.suffixes.len();
+          try out.appendSuffix(self, bound.asSlice());
+          n.suffixEnd = out.suffixes.len();
+          current = out.count();
+          newest.asMutSlice()[package] = current;
+          try out.nodes.push(n);
+          try contexts.push(bound);
+        }
+        edge.target = current;
+        try out.links.push(edge);
+      }
+      out.nodes.asMutSlice()[i].endEdge = out.links.len();
+    }
+    // A peer may be a sibling that was still being constructed.
+    for (i: usize = 0; i < patches.len(); i++) {
+      patch := patches.asSlice()[i];
+      alias := out.links.asSlice()[patch.slot].alias;
+      target := match out.target(patch.scope, alias) { .Some(k) => k, .None => { return .Err(AllocError.Overflow); }, };
+      out.links.asMutSlice()[patch.slot].target = target;
+    }
+    return .Ok(out);
+  }
+
   // Importers precede packages. Walking an append-only queue resolves direct
   // dependencies before transitive dependencies and terminates on cycles.
   pub fn resolve(a: AllocRef, reg: &Registry<'a>, members: &[Manifest<'a>], pins: &[Pin]) -> Result<Self, ResolveError> {
     if (members.len == 0) return .Err(.Workspace);
-    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), members.len };
+    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), members.len, ByteBuf.new(a) };
     for (i: usize = 0; i < members.len; i++) {
       m := members[i];
-      node: Node<'a> = { m.name, m.version, m, "", "", "", NONE, i, NONE, 0, 0 };
+      node: Node<'a> = { m.name, m.version, m, "", "", "", NONE, i, NONE, 0, 0, 0, 0 };
       match g.nodes.push(node) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
     }
+    hasPeers := false;
     for (i: usize = 0; i < g.nodes.len(); i++) {
       manifest := g.nodes.asSlice()[i].manifest;
       deps := match manifest.dependencies(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
@@ -447,15 +646,18 @@ impl<'a> Graph<'a> {
         } else if (match g.target(i, dep.name) { .Some(_) => true, .None => false }) continue;
         target := NONE;
         if (dep.kind == Kind.Peer) {
-          target = match g.provider(g.nodes.asSlice()[i].parent, dep.name) { .Some(k) => k, .None => NONE };
-          if (target == NONE && dep.optionalPeer) continue;
+          hasPeers = true;
+          for (root: usize = 0; root < g.members && target == NONE; root++) {
+            target = match g.target(root, dep.name) { .Some(k) => k, .None => NONE };
+          }
         }
-        if (target == NONE) {
+        if (target == NONE && !dep.optionalPeer) {
           target = match g.settle(reg, i, dep, pins) {
             .Ok(k) => k,
             .Err(e) => {
               if (dep.kind == Kind.Optional && e != ResolveError.Allocation && e != ResolveError.Catalog) continue;
-              return .Err(e);
+              if (dep.kind != Kind.Peer || e == ResolveError.Allocation) return .Err(e);
+              NONE
             },
           };
         }
@@ -467,6 +669,340 @@ impl<'a> Graph<'a> {
         g.nodes.asMutSlice()[i].endEdge = g.links.len();
       }
     }
+    if (hasPeers) {
+      return match g.instantiate(a) { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+    }
     return .Ok(g);
+  }
+}
+
+// Lockfile v1. Keep the sort keys borrowed. In particular, a package with many
+// inbound edges has just one allocated name@version+suffix in the writer.
+struct Pair<'a> {
+  group: str<'a>,
+  key: str<'a>,
+  value: str<'a>,
+  index: usize,
+}
+
+fn byKey(l: &Pair, r: &Pair) -> Ordering {
+  if (before(l.group, r.group)) return .Less;
+  if (before(r.group, l.group)) return .Greater;
+  if (before(l.key, r.key)) return .Less;
+  if (before(r.key, l.key)) return .Greater;
+  return .Equal;
+}
+
+fn quote(out: &mut ByteBuf, s: str) -> Result<bool, AllocError> {
+  digits: str = "0123456789abcdef";
+  start: usize = 0;
+  try out.push('"');
+  for (i: usize = 0; i < s.len; i++) {
+    c := s[i];
+    if (c >= 32 && c != '"' && c != '\\') continue;
+    try out.pushStr(s[start..i]);
+    try out.push('\\');
+    if (c == 10) try out.push('n');
+    else if (c < 32) {
+      try out.pushStr("u00");
+      try out.push(digits[(usize)c >> 4]);
+      try out.push(digits[(usize)c & 15]);
+    } else try out.push(c);
+    start = i + 1;
+  }
+  try out.pushStr(s[start..]);
+  try out.push('"');
+  return .Ok(true);
+}
+
+fn stringPair(out: &mut ByteBuf, key: str, val: str) -> Result<bool, AllocError> {
+  try quote(out, key);
+  try out.push(':');
+  return quote(out, val);
+}
+
+fn pairs(out: &mut ByteBuf, items: &mut Vec<Pair>) -> Result<bool, AllocError> {
+  sortBy<Pair>(items.asMutSlice(), byKey);
+  try out.push('{');
+  for (i: usize = 0; i < items.len(); i++) {
+    if (i != 0) try out.push(',');
+    p := items.asSlice()[i];
+    try stringPair(out, p.key, p.value);
+  }
+  try out.push('}');
+  return .Ok(true);
+}
+
+fn groupEntries<'a>(entries: &mut Vec<Pair<'a>>, m: Manifest<'a>, group: str<'a>, object: JsonId) -> Result<bool, AllocError> {
+  if (m.doc.kind(object) != JsonKind.Object) return .Ok(true);
+  it := m.doc.entries(object);
+  while (true) {
+    e := match it.next() { .Some(v) => v, .None => { break; }, };
+    spec := match m.doc.asStr(e.val) { .Some(v) => v, .None => { continue; }, };
+    pair: Pair<'a> = { group, e.key, spec, 0 };
+    try entries.push(pair);
+  }
+  return .Ok(true);
+}
+
+fn catalogs(a: AllocRef, out: &mut ByteBuf, m: Manifest) -> Result<bool, AllocError> {
+  entries := Vec<Pair>.new(a);
+  areas: [2]JsonId = { m.object, child(m.doc, m.object, "workspaces") };
+  for (i: usize = 0; i < 2; i++) {
+    try groupEntries(&mut entries, m, "default", child(m.doc, areas[i], "catalog"));
+    it := m.doc.entries(child(m.doc, areas[i], "catalogs"));
+    while (true) {
+      e := match it.next() { .Some(v) => v, .None => { break; }, };
+      try groupEntries(&mut entries, m, e.key, e.val);
+    }
+  }
+  if (entries.len() == 0) return .Ok(true);
+  sortBy<Pair>(entries.asMutSlice(), byKey);
+  try out.pushStr("\"catalogs\":{");
+  for (i: usize = 0; i < entries.len(); i++) {
+    p := entries.asSlice()[i];
+    if (i == 0 || !text.eq(p.group, entries.asSlice()[i - 1].group)) {
+      if (i > 0) try out.pushStr("},");
+      try quote(out, p.group);
+      try out.pushStr(":{");
+    } else try out.push(',');
+    try stringPair(out, p.key, p.value);
+  }
+  try out.pushStr("}},\n");
+  return .Ok(true);
+}
+
+fn importer(a: AllocRef, out: &mut ByteBuf, m: Manifest) -> Result<bool, AllocError> {
+  if (m.name.len != 0) {
+    try stringPair(out, "name", m.name);
+    try out.push(',');
+  }
+  specs := try m.dependencies(a);
+  keys: [3]str = { "dependencies", "devDependencies", "optionalDependencies" };
+  kinds: [3]Kind = { Kind.Production, Kind.Development, Kind.Optional };
+  items := Vec<Pair>.new(a);
+  for (j: usize = 0; j < 3; j++) {
+    items.clear();
+    for (i: usize = 0; i < specs.len(); i++) {
+      d := specs.asSlice()[i];
+      if (d.kind != kinds[j]) continue;
+      p: Pair = { "", d.name, d.spec, 0 };
+      try items.push(p);
+    }
+    try quote(out, keys[j]);
+    try out.push(':');
+    try pairs(out, &mut items);
+    try out.push(',');
+  }
+  return .Ok(true);
+}
+
+fn lockLinks(a: AllocRef, out: &mut ByteBuf, edges: &[Edge], keys: &[ByteBuf]) -> Result<bool, AllocError> {
+  items := Vec<Pair>.new(a);
+  for (i: usize = 0; i < edges.len; i++) {
+    e := edges[i];
+    p: Pair = { "", e.alias, keys[e.target].asStr(), 0 };
+    try items.push(p);
+  }
+  try out.pushStr("\"links\":");
+  return pairs(out, &mut items);
+}
+
+fn packageFields(a: AllocRef, out: &mut ByteBuf, m: Manifest, url: str) -> Result<bool, AllocError> {
+  bins := try m.bins(a);
+  if (bins.len() > 0) {
+    try out.pushStr(",\"bin\":{");
+    for (i: usize = 0; i < bins.len(); i++) {
+      if (i > 0) try out.push(',');
+      bin := bins.asSlice()[i];
+      try stringPair(out, bin.name, bin.path);
+    }
+    try out.push('}');
+  }
+  labels: [3]str = { "os", "cpu", "libc" };
+  for (j: usize = 0; j < 3; j++) {
+    at := child(m.doc, m.object, labels[j]);
+    if (m.doc.kind(at) != JsonKind.Array) continue;
+    it := m.doc.entries(at);
+    opened := false;
+    while (true) {
+      e := match it.next() { .Some(v) => v, .None => { break; }, };
+      s := match m.doc.asStr(e.val) { .Some(v) => v, .None => { continue; }, };
+      try out.push(',');
+      if (!opened) {
+        try quote(out, labels[j]);
+        try out.pushStr(":[");
+        opened = true;
+      }
+      try quote(out, s);
+    }
+    if (opened) try out.push(']');
+  }
+  if (m.hasInstallScript) try out.pushStr(",\"hasInstallScript\":true");
+  if (m.hasPrepare && text.startsWith(url, "git+")) try out.pushStr(",\"hasPrepare\":true");
+  return .Ok(true);
+}
+
+fn encodeGraph(a: AllocRef, graph: &Graph, paths: &[str], root: Manifest) -> Result<ByteBuf, AllocError> {
+  keys := Vec<ByteBuf>.new(a);
+  for (i: usize = 0; i < graph.count(); i++) {
+    if (i < paths.len) {
+      key := try ByteBuf.fromStr(a, "link:");
+      try key.pushStr(paths[i]);
+      try keys.push(key);
+    } else try keys.push(try graph.key(a, i));
+  }
+  out := try ByteBuf.fromStr(a, "{\n\"lockfileVersion\":1,\n");
+  try catalogs(a, &mut out, root);
+  for (part: usize = 0; part < 2; part++) {
+    try out.pushStr(part == 0 ? "\"importers\":{\n" : "},\n\"packages\":{\n");
+    order := Vec<Pair>.new(a);
+    end := part == 0 ? paths.len : graph.count();
+    for (i: usize = part == 0 ? 0 : paths.len; i < end; i++) {
+      label := part == 0 ? paths[i] : keys.asSlice()[i].asStr();
+      p: Pair = { "", label, "", i };
+      try order.push(p);
+    }
+    sortBy<Pair>(order.asMutSlice(), byKey);
+    for (j: usize = 0; j < order.len(); j++) {
+      p := order.asSlice()[j];
+      n := graph.nodes.asSlice()[p.index];
+      try quote(&mut out, p.key);
+      try out.pushStr(":{");
+      if (part == 0) {
+        try importer(a, &mut out, n.manifest);
+        try lockLinks(a, &mut out, graph.edges(p.index), keys.asSlice());
+      } else {
+        try stringPair(&mut out, "resolved", n.tarball);
+        if (n.integrity.len != 0) {
+          try out.push(',');
+          try stringPair(&mut out, "integrity", n.integrity);
+        } else if (n.shasum.len != 0) {
+          try out.push(',');
+          try stringPair(&mut out, "shasum", n.shasum);
+        }
+        if (graph.edges(p.index).len != 0) {
+          try out.push(',');
+          try lockLinks(a, &mut out, graph.edges(p.index), keys.asSlice());
+        }
+        try packageFields(a, &mut out, n.manifest, n.tarball);
+      }
+      try out.pushStr(j + 1 == order.len() ? "}\n" : "},\n");
+    }
+  }
+  try out.pushStr("}\n}\n");
+  return .Ok(out);
+}
+
+pub fn writeLock(a: AllocRef, graph: &Graph, paths: &[str]) -> Result<Option<ByteBuf>, AllocError> {
+  if (paths.len == 0 || paths.len != graph.importerCount() || !text.eq(paths[0], ".")) return .Ok(.None);
+  out := try encodeGraph(a, graph, paths, graph.nodes.asSlice()[0].manifest);
+  return .Ok(.Some(out));
+}
+
+pub owned struct Lock<'a> {
+  pub graph: Graph<'a>,
+  locations: Vec<str<'a>>,
+  root: Manifest<'a>,
+}
+
+impl<'a> Lock<'a> {
+  pub fn paths(self: &Self) -> &[str<'a>] { return self.locations.asSlice(); }
+  pub fn encode(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    return encodeGraph(a, &self.graph, self.locations.asSlice(), self.root);
+  }
+  pub fn pins(self: &Self, a: AllocRef) -> Result<Vec<Pin<'a>>, AllocError> {
+    out := Vec<Pin<'a>>.new(a);
+    for (i: usize = self.graph.members; i < self.graph.count(); i++) {
+      n := self.graph.nodes.asSlice()[i];
+      p: Pin<'a> = { n.name, n.version };
+      try out.push(p);
+    }
+    return .Ok(out);
+  }
+  pub fn matches(self: &Self, a: AllocRef, members: &[Manifest], paths: &[str]) -> Result<bool, AllocError> {
+    if (paths.len != members.len || paths.len != self.graph.members || !text.eq(paths[0], ".")) return .Ok(false);
+    old := ByteBuf.new(a);
+    fresh := ByteBuf.new(a);
+    try catalogs(a, &mut old, self.root);
+    try catalogs(a, &mut fresh, members[0]);
+    if (!old.eqStr(fresh.asStr())) return .Ok(false);
+    index := HashMap<str, usize>.new(a);
+    for (i: usize = 0; i < paths.len; i++) try index.insert(paths[i], i);
+    for (i: usize = 0; i < paths.len; i++) {
+      j := match index.get(&self.locations.asSlice()[i]) { .Some(v) => *v, .None => { return .Ok(false); }, };
+      old.clear();
+      fresh.clear();
+      try importer(a, &mut old, self.graph.nodes.asSlice()[i].manifest);
+      try importer(a, &mut fresh, members[j]);
+      if (!old.eqStr(fresh.asStr())) return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  pub fn read(a: AllocRef, doc: &'a JsonDoc) -> Result<Option<Self>, AllocError> {
+    root := match Manifest.read(doc, doc.root()) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (match doc.getU64(doc.root(), "lockfileVersion") { .Some(v) => v != 1, .None => true }) return .Ok(.None);
+    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), 0, ByteBuf.new(a) };
+    paths := Vec<str<'a>>.new(a);
+    locals := HashMap<str<'a>, usize>.new(a);
+    packages := HashMap<str<'a>, usize>.new(a);
+    // Gather all identities first so forward links and peer cycles are valid.
+    for (part: usize = 0; part < 3; part++) {
+      group := child(doc, doc.root(), part < 2 ? "importers" : "packages");
+      if (doc.kind(group) != JsonKind.Object) return .Ok(.None);
+      it := doc.entries(group);
+      while (true) {
+        e := match it.next() { .Some(v) => v, .None => { break; }, };
+        if (part < 2 && text.eq(e.key, ".") != (part == 0)) continue;
+        m := match Manifest.read(doc, e.val) { .Some(v) => v, .None => { return .Ok(.None); }, };
+        index := g.count();
+        offset := g.suffixes.len();
+        if (part < 2) {
+          if (e.key.len == 0 || (match locals.get(&e.key) { .Some(_) => true, .None => false })) return .Ok(.None);
+          try locals.insert(e.key, index);
+          try paths.push(e.key);
+          g.members++;
+        } else {
+          split := match text.findByte(e.key, '@', 1) { .Some(v) => v, .None => { return .Ok(.None); }, };
+          suffix := match text.findByte(e.key, '_', split + 1) { .Some(v) => v, .None => e.key.len };
+          if (suffix == split + 1 || field(doc, e.val, "resolved").len == 0) return .Ok(.None);
+          if (match packages.get(&e.key) { .Some(_) => true, .None => false }) return .Ok(.None);
+          m.name = e.key[..split];
+          m.version = e.key[split + 1..suffix];
+          try g.suffixes.pushStr(e.key[suffix..]);
+          try packages.insert(e.key, index);
+        }
+        n: Node<'a> = { m.name, m.version, m, field(doc, e.val, "resolved"), field(doc, e.val, "integrity"),
+          field(doc, e.val, "shasum"), NONE, index, NONE, 0, 0, offset, g.suffixes.len() };
+        try g.nodes.push(n);
+      }
+      if (part == 0 && g.members != 1) return .Ok(.None);
+    }
+    for (i: usize = 0; i < g.count(); i++) {
+      obj := g.nodes.asSlice()[i].manifest.object;
+      links := child(doc, obj, "links");
+      if (!links.isSome() && i >= g.members) continue;
+      if (doc.kind(links) != JsonKind.Object) return .Ok(.None);
+      it := doc.entries(links);
+      g.nodes.asMutSlice()[i].firstEdge = g.links.len();
+      while (true) {
+        e := match it.next() { .Some(v) => v, .None => { break; }, };
+        ref := match doc.asStr(e.val) { .Some(v) => v, .None => { return .Ok(.None); }, };
+        target := NONE;
+        if (text.startsWith(ref, "link:")) {
+          path := ref[5..];
+          target = match locals.get(&path) { .Some(v) => *v, .None => { return .Ok(.None); }, };
+        } else target = match packages.get(&ref) { .Some(v) => *v, .None => { return .Ok(.None); }, };
+        kind := Kind.Production;
+        if (child(doc, child(doc, obj, "optionalDependencies"), e.key).isSome()) kind = Kind.Optional;
+        else if (child(doc, child(doc, obj, "devDependencies"), e.key).isSome()) kind = Kind.Development;
+        edge: Edge<'a> = { e.key, kind, target };
+        try g.links.push(edge);
+      }
+      g.nodes.asMutSlice()[i].endEdge = g.links.len();
+    }
+    lock: Lock<'a> = { g, paths, root };
+    return .Ok(.Some(lock));
   }
 }

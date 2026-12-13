@@ -77,7 +77,7 @@ For embedded substitutions such as `width:calc(100% - var(--gap))`, use `c.resol
 | `longhand`, `Parts.parse` | Physical spacing, inset, gap, overflow, alignment, border, outline, column rule, flex, flex-flow and grid line shorthands. Unrecognized values remain text for the consumer. |
 | `parseLength`, `resolveLength` | Absolute units, em, rem, lh, rlh, viewport units, percentages and typed arithmetic with `calc`, `min`, `max`, `clamp`. `parseLength` preserves an affine percentage term. Use `resolveLength` with a known basis for comparisons between unlike percentage coefficients. |
 | `parseColor`, `parseColorWithCurrent` | Straight-alpha sRGB as `0xRRGGBBAA`. All 148 named colors, transparent, 3/4/6/8-digit hex, RGB, HSL, HWB, `color(srgb …)` and nested `color-mix(in srgb, …)` with percentage weights and premultiplied interpolation. The second API takes a packed current color. |
-| `box.style`, `box.tracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. `minmax(auto, 2fr)` uses the same content minimum as `2fr`. For heterogeneous lists, including `repeat(2, 1fr 12px)`, parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
+| `box.style`, `box.tracks`, `box.styleWithTracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. `minmax(auto, 2fr)` uses the same content minimum as `2fr`. For heterogeneous lists, including `repeat(2, 1fr 12px)`, parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
 
 The optional [CSSOM and Typed OM modules](OM.md) add editable declaration blocks, rule lists, a property catalog, typed values and numeric conversions. [Their tests](om_tests.vel) run in the CSS suite.
 
@@ -99,11 +99,19 @@ Pass `sheet.apply(&mut cascade, path, priority, &conditions, &mut layers)` the s
 
 Use `resolve` for scoped lookup, including registered defaults, inheritance, cycles, and layer rollback after substitution. `get` and `raw` still read the local cascade. The result uses CSS text and may require subsequent numeric or color conversion. `parseComponents` exposes floating channels in the interpolation space, with `r`, `g`, `b` in written order and a four-bit `missing` mask. `convertColor` transforms sRGB, linear sRGB, Lab, LCH, OKLab and OKLCH coordinates. Packing into sRGB clips channels outside the gamut.
 
+## Grid track storage
+
+For one repeated track, `box.style` accepts integer, `auto-fill` and `auto-fit` repetition. For a heterogeneous list, use `box.styleWithTracks(&cascade, &metrics, &mut storage, &mut cursor)` with a shared `Track` array and a `usize` cursor initialized to zero. This also handles cyclic lists in `grid-auto-columns` and `grid-auto-rows`. Pass `storage[..cursor]` to `tree.computeWithTracks`. Reuse the same storage on resize. The count of automatic repetitions depends on the new available space.
+
+A failing parse returns `.None` and leaves the cursor unchanged. Unused storage may have changed. The helper limits the starting cursor to 65,279. The simpler `box.tracks` returns the expanded length of a fixed list and rejects automatic repetition because the result needs template metadata.
+
+[Grid tests](grid_tests.vel) compare [107 adapted upstream fixtures](grid_cases.vel) from [css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout/tests/fixtures/spec) with parent-relative box geometry. They also check resizing, capacity limits and recovery.
+
 ## Boundaries
 
 This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Functional lists support complex selectors on the supplied path. Inside `:has()`, functional arguments use compound lists. Class and ID escapes decode up to 1,024 UTF-8 bytes. Pseudo-element arms never match ordinary elements. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. Escaped attribute names, namespaces, generated pseudo-element targets, shadow DOM and stylesheet imports remain outside the port.
 
-The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter uses horizontal writing metrics and absolute gap sizes. Wide-gamut RGB spaces, system colors and full cross-space missing-channel mapping remain unsupported.
+The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter uses horizontal writing metrics. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. Wide-gamut RGB spaces, system colors and full cross-space missing-channel mapping remain unsupported.
 
 ## Verification
 

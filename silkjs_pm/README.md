@@ -1,6 +1,6 @@
-# SilkJS package metadata and dependency resolution
+# SilkJS package manager library
 
-An offline port of [SilkJS pm](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/pm). This library consumes project manifests and registry documents supplied by the caller. It uses Vel 359's `std.json` and `std.semver`. Run the [fixtures](tests.vel) from the repository root.
+A library port of [SilkJS pm](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/pm). The core runs offline with caller-supplied documents or a local cache. An optional HTTPS transport fetches public registry data. It uses Vel's `std.json` and `std.semver`. Run the [fixtures](tests.vel) from the repository root.
 
 ```sh
 vel task check silkjs_pm both
@@ -21,4 +21,34 @@ Pass cached registry responses to `JsonDoc.parseMany(alloc, sources)` and index 
 
 Resolution processes direct dependencies first, reuses compatible selections and honors matching pins before consulting the registry tags and versions. Omit a package's pin to update it. Registry aliases, explicit workspace links, root catalogs, optional dependencies, installation platform constraints, required and optional peers are supported. Development dependencies are included for workspace members. Nodes for other platforms stay in the graph. Use their manifest's `supports(os, cpu, libc)` to check availability.
 
-The graph shares one node per importer, package name and version. Peer providers come from the nearest ancestor on that node's first path. Distinct peer contexts inside a single importer and suffix generation remain unported. The caller supplies workspace members and pins. Workspace discovery, lockfile I/O, registry fetching, npm configuration, Git, files and external links, integrity checks, stores, installation, CLI and script execution are outside this module.
+The resolver propagates peer requirements up dependency paths, binds the nearest available provider and shares equal contexts. Different host versions inside one project or across workspace members produce distinct package nodes. `suffix(index)` returns a peer suffix such as `_host@2.0.0`. `key(alloc, index)` includes the package name and version. Contexts are compared by direct provider identity. A provider with the same version but distinct peer environments of its own can still be conflated.
+
+## Registry and archive cache
+
+1. Create a `Cache.new(directory)` and pass a mutable `Transport`. For offline use set `cache.offline = true` and supply an `OfflineClient` value initialized with `{}`. Supply an empty slice of `std.npm.ini.NpmIni` or parse the npmrc files you want to use, in order of increasing priority.
+2. Call `discover(alloc, &cache, &mut client, files, members, pins)`. This returns a vector of documents for the root and transitive dependencies. For a single package use `cache.document(alloc, &mut client, files, name)`. The cache respects scoped registry settings and encodes scoped names. Documents are stored by registry URL, reused for 300 seconds by default and revalidated with their ETag. Set `freshSeconds = 0` to revalidate immediately.
+3. Keep the documents alive. Pass `docs.asSlice()` to `Registry.readDocuments`, then use `Graph.resolve` as above. The discovery pass may fetch extra metadata for alternative versions or peer fallbacks.
+
+`verify(data, integrity, shasum)` accepts SHA-1, SHA-256, SHA-384 and SHA-512 SRI strings. Any matching digest of the strongest recognized algorithm qualifies. A 40-digit hexadecimal SHA-1 shasum is accepted when SRI is absent. `cache.acquire(alloc, &mut client, url, integrity, shasum)` verifies cached and downloaded bytes before returning a gzip archive. It caches the compressed content using atomic writes. An invalid archive digest fails the install.
+
+The optional [network package](network/lib.vel) provides `Https.new(alloc)` with connection pooling and certificate verification. Add a path dependency on `silkjs_pm/network` and link OpenSSL 3 with `-lssl -lcrypto`. From that directory run `vel run --backend=direct` or `vel run --backend=llvm` to verify package integration and rejection of plaintext URLs without accessing the network. The transport does not follow redirects or send credentials. The maximum HTTP response size is 256 MiB.
+
+## Lockfile and frozen installs
+
+Pass the workspace directories relative to the project root in importer order, starting with `"."`. Use `writeLock(alloc, &graph, paths)` for deterministic v1 bytes or `saveLock(alloc, "sjs.lock", &graph, paths)` for atomic replacement. Read with `loadLock(alloc, "sjs.lock")`, then `Lock.read(alloc, &doc)`. Retain the document throughout the lock's lifetime. A lock contains a resolved graph and the directory mapping. The loaded graph can be used without the registry documents. The format preserves links, platform constraints, binaries, installation flags and integrity. It omits transitive dependency kinds and workspace versions.
+
+- Check `lock.matches(alloc, members, paths)` before a frozen install. It compares importer paths, names, dependency declarations and catalogs independent of declaration order.
+- Use `lock.pins(alloc)` to seed a resolution after changing the manifest.
+- Use `lock.encode(alloc)` to preserve the lock's top-level catalogs on serialization.
+
+## Installing on POSIX
+
+Call `install(alloc, &cache, &mut client, &graph, project, paths, InstallOptions.new("linux", "x64", "glibc"))` with the actual host settings. For frozen installs pass `&lock.graph` and `lock.paths()`. The root and member directories must already exist. Use trusted workspace and cache directories, keep the cache outside `node_modules`, and serialize installations targeting the same project.
+
+Packages are staged in a private directory. The installer skips unreachable platform-specific packages, checks integrity, unpacks regular files and directories, then creates relative dependency links and executable `.bin` links. The default uncompressed size limit per archive is 256 MiB. Archive symlinks, unsafe paths and bundled `node_modules` are rejected. The virtual store uses `node_modules/.sjs/name@version/node_modules/name`. Existing `node_modules` directories without the Vel management marker are refused. Managed trees are replaced in full and manual edits inside them are lost. Publication uses a rename per workspace with best-effort rollback. A crash during publication can leave staging or backup directories.
+
+The result counts installed package instances, dependency symlinks, command symlinks and skipped install scripts. No lifecycle scripts run. The offline tests use upstream registry documents, a real gzip archive, a cyclic scoped dependency, workspace links, lockfile fixtures and deliberate digest failures. They exercise cold, warm and frozen installation, stale package removal and preservation of the previous tree after failure.
+
+## Remaining scope
+
+Workspace discovery, the CLI, manifest edits, Git and local file sources, external links, lifecycle commands and build approval enforcement remain outside the port. Requests are serial. The cache stores verified compressed archives and installation re-extracts them each time. Upstream parallel acquisition, shared extracted files and incremental relinking remain unported. Live registry performance and comparative installation timings have not been verified.

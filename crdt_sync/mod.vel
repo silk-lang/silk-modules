@@ -168,6 +168,9 @@ pub owned struct Document {
   retention: usize,
   lastObject: u64,
   lastLength: usize,
+  // At every sequence >= this bound the frontier was a singleton after
+  // recording the delta, so its ancestors include the whole prior log.
+  afterFork: usize,
 }
 
 impl Document {
@@ -175,7 +178,7 @@ impl Document {
     doc: Document = {
       a, actor, 0, CausalGraph.make(a), Frontier.make(a), ByteBuf.new(a),
       Vec<Delta>.new(a), Vec<ByteBuf>.new(a), 0, Vec<DeltaId>.new(a),
-      State.make(a), Vec<Snapshot>.new(a), SNAPSHOT_EVERY, ~(usize)0, 0, 0
+      State.make(a), Vec<Snapshot>.new(a), SNAPSHOT_EVERY, ~(usize)0, 0, 0, 0
     };
     return doc;
   }
@@ -374,6 +377,7 @@ impl Document {
     }
     try self.graph.add(d.id, parents);
     try self.heads.advance(parents, d.id);
+    if (self.heads.tips().len > 1) self.afterFork = self.deltaCount() + 1;
     entry := d;
     entry.start = self.bytes.len();
     entry.ops += entry.start;
@@ -427,6 +431,27 @@ impl Document {
     return .Ok(.Some(flags));
   }
 
+  // A peer may name deltas unknown here. Each recognized ID covers all
+  // of its ancestors, even if a newer, unrecognized tip was sent first.
+  pub fn missingFor(self: &Self, peer: &[DeltaId]) -> Result<Vec<usize>, AllocError> {
+    known := Vec<DeltaId>.new(self.alloc);
+    prefix: usize = 0;
+    for (i: usize = 0; i < peer.len; i++) {
+      seq := match self.graph.seqOf(peer[i]) { .Some(v) => v, .None => { continue; }, };
+      if (seq >= prefix) prefix = seq + 1;
+      try known.push(peer[i]);
+    }
+    out := Vec<usize>.new(self.alloc);
+    if (prefix == 0 || prefix > self.afterFork) {
+      try out.reserve(self.deltaCount() - prefix);
+      for (i := prefix; i < self.deltaCount(); i++) try out.push(i);
+      return .Ok(out);
+    }
+    flags := match try self.selected(known.asSlice()) { .Some(v) => v, .None => { return .Err(.Overflow); }, };
+    for (i: usize = 0; i < flags.len(); i++) if (flags.asSlice()[i] == 0) try out.push(i);
+    return .Ok(out);
+  }
+
   fn snapshotFor(self: &Self, flags: &[u8]) -> Option<&Snapshot> {
     prefix: usize = 0;
     while (prefix < flags.len && flags[prefix] != 0) prefix++;
@@ -448,6 +473,11 @@ impl Loader {
   pub fn make(a: AllocRef, actor: u64) -> Self {
     loader: Loader = { Document.make(a, actor) };
     return loader;
+  }
+  pub fn lastId(self: &Self) -> Option<DeltaId> {
+    count := self.doc.deltaCount();
+    if (count == 0) return .None;
+    return self.doc.idAt(count - 1);
   }
   pub fn append(self: &mut Self, packet: str) -> Result<bool, AllocError> {
     r := Reader.make(packet);
@@ -484,6 +514,7 @@ impl Document {
         past.live = match try self.live.checkout(snapshot) { .Some(v) => v, .None => { return .Ok(.None); }, };
         past.graph = match try self.graph.copyPrefix(self.alloc, start) { .Some(v) => v, .None => { return .Ok(.None); }, };
         past.clock = snapshot.clock;
+        past.afterFork = self.afterFork < start ? self.afterFork : start;
         heads := snapshot.tips.asSlice();
         for (i: usize = 0; i < heads.len; i++) try past.heads.add(heads[i]);
         try past.deltas.pushSlice(self.deltas.asSlice()[..start]);
@@ -706,15 +737,25 @@ pub fn respond(doc: &mut Document, docId: u64, request: str) -> Result<Option<By
   tips := doc.frontier();
   matched: usize = 0;
   known := Vec<DeltaId>.new(doc.alloc);
+  prefix: usize = 0;
   for (i: u64 = 0; i < count; i++) {
     id := match peer.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
     if (matched < tips.len && tips[matched].same(id)) matched++;
-    if (match doc.graph.seqOf(id) { .Some(_) => true, .None => false }) try known.push(id);
+    seq := match doc.graph.seqOf(id) { .Some(v) => v, .None => { continue; }, };
+    if (seq >= prefix) prefix = seq + 1;
+    if (doc.afterFork > 0 && prefix <= doc.afterFork) try known.push(id);
   }
   out := ByteBuf.new(doc.alloc);
   try number(&mut out, PROTOCOL);
   if (matched == tips.len) {
     try number(&mut out, 0);
+    return .Ok(.Some(out));
+  }
+  // For a fresh peer or a known singleton frontier the entire response
+  // is a contiguous suffix. Copy it once without scanning the log.
+  if (prefix == 0 || prefix > doc.afterFork) {
+    try number(&mut out, (u64)(doc.deltaCount() - prefix));
+    if (prefix < doc.deltaCount()) try out.pushStr(doc.bytes.asStr()[doc.deltas.asSlice()[prefix].start..]);
     return .Ok(.Some(out));
   }
   covered := match try doc.selected(known.asSlice()) { .Some(v) => v, .None => { return .Ok(.None); }, };
@@ -730,23 +771,62 @@ pub fn respond(doc: &mut Document, docId: u64, request: str) -> Result<Option<By
   return .Ok(.Some(out));
 }
 
+owned struct Hosted {
+  id: u64,
+  doc: Document,
+  saved: usize,
+}
+
 pub owned struct MemoryServer {
   alloc: AllocRef,
-  docs: Vec<Document>,
+  docs: Vec<Hosted>,
   index: HashMap<u64, usize>,
   handled: u64,
   pub online: bool,
 }
 impl MemoryServer {
   pub fn make(a: AllocRef) -> Self {
-    server: MemoryServer = { a, Vec<Document>.new(a), HashMap<u64, usize>.new(a), 0, true };
+    server: MemoryServer = { a, Vec<Hosted>.new(a), HashMap<u64, usize>.new(a), 0, true };
     return server;
   }
   pub fn requests(self: &Self) -> u64 { return self.handled; }
+  pub fn count(self: &Self) -> usize { return self.docs.len(); }
+  pub fn hosts(self: &Self, doc: u64) -> bool { return self.index.contains(&doc); }
+  pub fn idAt(self: &Self, index: usize) -> Option<u64> {
+    if (index >= self.docs.len()) return .None;
+    return .Some(self.docs.asSlice()[index].id);
+  }
   pub fn find(self: &Self, doc: u64) -> Option<&Document> {
-    return match self.index.get(&doc) {
-      .Some(v) => self.docs.get(*v), .None => .None,
-    };
+    slot := match self.index.get(&doc) { .Some(v) => *v, .None => { return .None; }, };
+    return .Some(&self.docs.asSlice()[slot].doc);
+  }
+  pub fn saved(self: &Self, doc: u64) -> Option<usize> {
+    slot := match self.index.get(&doc) { .Some(v) => *v, .None => { return .None; }, };
+    return .Some(self.docs.asSlice()[slot].saved);
+  }
+  // Update this cursor only after the store has committed the writes.
+  pub fn acknowledge(self: &mut Self, doc: u64, count: usize) -> bool {
+    slot := match self.index.get(&doc) { .Some(v) => *v, .None => { return false; }, };
+    entry := &mut self.docs.asMutSlice()[slot];
+    if (count < entry.saved || count > entry.doc.deltaCount()) return false;
+    entry.saved = count;
+    return true;
+  }
+  pub fn adopt(self: &mut Self, id: u64, doc: Document, saved: usize) -> Result<bool, AllocError> {
+    if (self.hosts(id) || doc.hasPending() || saved > doc.deltaCount()) return .Ok(false);
+    try self.docs.reserve(1);
+    try self.index.insert(id, self.docs.len());
+    slot: Hosted = { id, doc, saved };
+    try self.docs.push(slot);
+    return .Ok(true);
+  }
+  pub fn document(self: &mut Self, id: u64) -> Result<&Document, AllocError> {
+    if (!self.hosts(id)) {
+      empty := Document.make(self.alloc, 0);
+      try self.adopt(id, empty, 0);
+    }
+    slot := match self.index.get(&id) { .Some(v) => *v, .None => { return .Err(.Overflow); }, };
+    return .Ok(&self.docs.asSlice()[slot].doc);
   }
   pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>, AllocError> {
     if (!self.online) return .Ok(.None);
@@ -754,7 +834,7 @@ impl MemoryServer {
     match self.index.get(&id) {
       .Some(v) => {
         slot := *v;
-        response := match try respond(&mut self.docs.asMutSlice()[slot], id, request) {
+        response := match try respond(&mut self.docs.asMutSlice()[slot].doc, id, request) {
           .Some(b) => b, .None => { return .Ok(.None); },
         };
         self.handled++;
@@ -764,18 +844,75 @@ impl MemoryServer {
     };
     doc := Document.make(self.alloc, 0);
     response := match try respond(&mut doc, id, request) { .Some(v) => v, .None => { return .Ok(.None); }, };
-    try self.docs.reserve(1);
-    try self.index.insert(id, self.docs.len());
-    try self.docs.push(doc);
+    try self.adopt(id, doc, 0);
     self.handled++;
     return .Ok(.Some(response));
   }
 }
 
+pub enum ExchangeError<E> { Transport(E), Allocation }
+
 impl Client {
+  // A transport need only supply handle(request) returning an optional
+  // response. Keep its exact error type available to the caller.
+  pub fn exchange<S, E>(self: &mut Self, doc: &mut Document, server: &mut S) -> Result<bool, ExchangeError<E>> {
+    req := match self.request(doc) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    res := match server.handle(req.asStr()) { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)); }, };
+    bytes := match res { .Some(v) => v, .None => { return .Ok(false); }, };
+    return match self.receive(doc, bytes.asStr()) { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+  }
+
   pub fn sync(self: &mut Self, doc: &mut Document, server: &mut MemoryServer) -> Result<bool, AllocError> {
     req := try self.request(doc);
     res := match try server.handle(req.asStr()) { .Some(v) => v, .None => { return .Ok(false); }, };
     return self.receive(doc, res.asStr());
+  }
+}
+
+// An independently owned delta for queues and custom transports. Keep one
+// copy of its validated wire bytes. Document.delta borrows the same format
+// directly and remains preferable for forwarding a committed delta.
+pub owned struct DeltaPacket {
+  header: Delta,
+  parentIds: Vec<DeltaId>,
+  wire: ByteBuf,
+}
+
+impl DeltaPacket {
+  pub fn id(self: &Self) -> DeltaId { return self.header.id; }
+  pub fn parents(self: &Self) -> &[DeltaId] { return self.parentIds.asSlice(); }
+  pub fn operationCount(self: &Self) -> u64 { return self.header.count; }
+  pub fn operations(self: &Self) -> str { return self.wire.asStr()[self.header.ops..]; }
+  pub fn bytes(self: &Self) -> str { return self.wire.asStr(); }
+
+  pub fn decode(a: AllocRef, reader: &mut Reader) -> Result<Option<Self>, AllocError> {
+    probe := *reader;
+    parents := Vec<DeltaId>.new(a);
+    d := match try scan(&mut probe, &mut parents) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    wire := try ByteBuf.fromStr(a, reader.remaining()[..d.end]);
+    packet: DeltaPacket = { d, parents, wire };
+    *reader = probe;
+    return .Ok(.Some(packet));
+  }
+
+  pub fn fromBytes(a: AllocRef, bytes: str) -> Result<Option<Self>, AllocError> {
+    r := Reader.make(bytes);
+    packet := try DeltaPacket.decode(a, &mut r);
+    if (r.left() != 0) return .Ok(.None);
+    return .Ok(packet);
+  }
+
+  pub fn encode(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    return out.pushStr(self.bytes());
+  }
+  pub fn toBytes(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    return ByteBuf.fromStr(a, self.bytes());
+  }
+  pub fn copy(self: &Self, a: AllocRef) -> Result<Self, AllocError> {
+    ids := Vec<DeltaId>.new(a);
+    try ids.pushSlice(self.parents());
+    wire := try self.toBytes(a);
+    packet: DeltaPacket = { self.header, ids, wire };
+    return .Ok(packet);
   }
 }

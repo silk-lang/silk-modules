@@ -27,7 +27,7 @@ fn save(db: &Connection, doc: u64, id: DeltaId, bytes: &[u8]) -> Result<bool, Sq
 }
 ```
 
-The store borrows a connection and reuses its prepared statements. Prepare once before beginning a transaction. Preparation requests WAL mode and creates the tables and index when missing. The first write for a given document and delta ID wins, including for IDs with the high bit set. Save in causal order. Read by zero-based position with `readDelta`, up to `deltaCount`. A missing row returns `.None`. `putSnapshot` only replaces a snapshot when the new one includes more deltas. The caller supplies encoded bytes and a consistent delta count.
+The store borrows a connection and reuses its prepared statements. Prepare once before beginning a transaction. Preparation requests WAL mode and creates the tables and index when missing. The first write for a given document and delta ID wins, including for IDs with the high bit set. Save in causal order. Positions must stay contiguous from zero. The append cursor and delta count use the indexed highest position, so deleting individual rows outside the store is unsupported. Read by zero-based position with `readDelta`, up to `deltaCount`. A missing row returns `.None`. `putSnapshot` only replaces a snapshot when the new one includes more deltas. The caller supplies encoded bytes and a consistent delta count.
 
 ## Replay plain text
 
@@ -35,7 +35,12 @@ The store borrows a connection and reuses its prepared statements. Prepare once 
 
 ## Document storage and server
 
-Use [sqlite_store.document](document.vel) with [crdt_sync](../crdt_sync/). Each position contains a complete version-1 document delta. Reserve separate document IDs for plain-text packets and document deltas. `load(alloc, &mut store, documentId, actor)` rebuilds the causal graph, restores a compatible snapshot and replays the tail. It falls back to full replay if the snapshot is missing, malformed or inconsistent with the prefix. `save(&mut store, documentId, &doc, saved)` writes committed deltas starting at zero-based index `saved`. Use a transaction and retain the new cursor only after commit. The same save writes the latest snapshot when its coverage exceeds the cursor. The [shared conformance suite](../crdt_sync/conformance.vel) exercises both SQLite and the memory store.
+Use [sqlite_store.document](document.vel) with [crdt_sync](../crdt_sync/). Each position contains a complete version-1 document delta. Reserve separate document IDs for plain-text packets and document deltas. `load(alloc, &mut store, documentId, actor)` rebuilds the causal graph, restores a compatible snapshot and replays the tail. It falls back to full replay if the snapshot is missing, malformed or inconsistent with the prefix. `save(&mut store, documentId, &doc, saved)` writes committed deltas starting at zero-based index `saved`. For a single document use `saveAtomic(&mut store, documentId, &doc, saved)` to begin an immediate transaction, write deltas and a snapshot, then return the cursor after commit. If managing a transaction directly, use `save` and retain the new cursor only after commit. A retried save verifies any existing rows after the cursor before appending. The cursor must refer to a matching prefix.
+
+Document loading uses one ordered SQLite cursor. It borrows each packet from SQLite until the next step, checks its position and ID against the encoded delta and rejects gaps. It uses a deferred read transaction when the connection is in autocommit mode. Otherwise it reads in the caller's existing transaction.
+
+`document.persist(&mut memoryServer, &mut store)` saves the hosted documents together and updates the in-memory cursors only after commit. A failed statement rolls back the batch. The [tests](tests.vel) cover restart from a temporary database, WAL readers concurrent with a writer, corrupt rows and a deliberately failed snapshot write followed by a retry.
+ The same save writes the latest snapshot when its coverage exceeds the cursor. The [shared conformance suite](../crdt_sync/conformance.vel) exercises both SQLite and the memory store.
 
 `StoredServer.make(alloc, store)` loads documents on demand, keeps them in memory and commits new deltas before sending a response. Give the server exclusive ownership of these document IDs. The server assumes a trusted local machine and keeps its history indefinitely.
 
@@ -48,3 +53,10 @@ CRDT_SERVER_PORT=7470 CRDT_SERVER_DB=crdt-server.db build/crdt-server
 ```
 
 These settings are the defaults. The process handles one connection at a time on 127.0.0.1. Clients should close their write side after sending a request. Depending on the OS, immediate restarts may have to wait for closed connections to expire before binding the same port.
+
+
+## Replay benchmark
+
+Run `vel task bench sqlite_store both`. The [benchmark](bench.vel) compares the generic row-by-row store loader with the ordered SQLite cursor on the same in-memory database. It creates 4,096 five-byte insert deltas and a snapshot covering 3,900 deltas, alternates replay order, discards the first pair and reports median nanoseconds over 11 measured pairs. Each replay checks the frontier, snapshot, every output byte and checksum 24576. No database files are created.
+
+On Linux x86-64, three runs on logical CPU 2 during other builds favored cursor replay in each pair of medians. The median of those three measurements in milliseconds was 83.3 versus 59.8 for direct and 62.5 versus 47.1 for LLVM, in each case row-by-row followed by cursor. These are local observations under competing workloads. They cover neither disk I/O nor network replication.

@@ -1,0 +1,948 @@
+// Stack-machine lowering adapted from the emitters in js_parser_*.silk.
+// Jump operands are instruction indices, with source byte offsets retained.
+import syntax as ast { Kind, Node, NO_NODE }
+import parser { Parser }
+import scopes { ScopeInfo, Role }
+import tokens as tok
+import value { Value, Strings, number, item, boolean, undefined }
+import std.collections.vec { Vec }
+import modules as linker { ModuleUnit, Dependency, LinkError }
+import std.path
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum Op : u8 {
+  Constant, Undefined, This, Load, Store, Init, Global, GlobalStore, Arg, Rest, Arguments, Closure,
+  Pop, Dup, Completion, Unary, Binary, Update, UpdateField, Return, Jump, FalseJump, TrueJump,
+  ShortCircuit, DefaultArg, Optional, Call, Construct, Object, Array, Get, GetRef, Method, Set, Delete,
+  Define, Append, Spread, IterNext, Catch, EndCatch, Throw, Unsupported,
+  Meta, DynamicImport, Using, Await, ClassMember, PrivateKey,
+}
+
+pub struct Instruction {
+  pub op: Op,
+  pub mode: i16,
+  pub x: u32,
+  pub y: u32,
+  pub source: u32,
+}
+
+pub struct FunctionCode {
+  pub start: u32,
+  pub end: u32,
+  pub slots: u32,
+  pub flags: u32,
+  pub params: u32,
+  pub name: u32,
+  pub arrow: bool,
+  pub selfSlot: u32,
+  pub moduleId: u32,
+  pub classInitializer: bool,
+}
+
+pub owned struct Bytecode {
+  instructions: Vec<Instruction>,
+  values: Vec<Value>,
+  routines: Vec<FunctionCode>,
+  pub strings: Strings,
+  allocator: AllocRef,
+  units: Vec<ModuleUnit>,
+  pub entry: u32,
+  pub linked: bool,
+}
+
+impl Bytecode {
+  pub fn modules(self: &Self) -> &[ModuleUnit] { return self.units.asSlice(); }
+  pub fn link(self: &mut Self, entry: u32) -> Result<bool, LinkError> {
+    self.linked = false;
+    try linker.link(self.units.asMutSlice(), &self.strings, entry);
+    self.entry = entry;
+    self.linked = true;
+    return .Ok(true);
+  }
+  pub fn code(self: &Self) -> &[Instruction] { return self.instructions.asSlice(); }
+  pub fn constants(self: &Self) -> &[Value] { return self.values.asSlice(); }
+  pub fn functions(self: &Self) -> &[FunctionCode] { return self.routines.asSlice(); }
+}
+
+struct Builder<'a> {
+  bc: &'a mut Bytecode,
+  parser: &'a Parser,
+  scopes: &'a ScopeInfo,
+  functions: &'a [u32],
+  slots: &'a [u32],
+  tree: &'a [Node],
+  frame: u32,
+  at: u32,
+  breaks: u32,
+  continues: u32,
+  depth: u32,
+  moduleId: u32,
+}
+
+impl Builder {
+  fn next(self: &Self, id: u32) -> u32 {
+    if (id == NO_NODE) return NO_NODE;
+    return self.tree[id].nextSibling;
+  }
+
+  fn pc(self: &Self) -> u32 { return (u32)self.bc.instructions.len(); }
+
+  fn write(self: &mut Self, kind: Op, mode: i32, x: u32, y: u32) -> Result<u32, AllocError> {
+    pc := self.pc();
+    if (pc == NO_NODE) return .Err(.Overflow);
+    instruction: Instruction = { kind, (i16)mode, x, y, self.at };
+    try self.bc.instructions.push(instruction);
+    return .Ok(pc);
+  }
+
+  fn simple(self: &mut Self, kind: Op) -> Result<u32, AllocError> { return self.write(kind, 0, 0, 0); }
+  fn patch(self: &mut Self, jump: u32) {
+    pc := self.pc();
+    self.bc.instructions.asMutSlice()[jump].x = pc;
+  }
+  fn patchAll(self: &mut Self, head: u32) {
+    i := head;
+    while (i != NO_NODE) {
+      next := self.bc.instructions.asSlice()[i].x;
+      self.patch(i);
+      i = next;
+    }
+  }
+
+  fn constant(self: &mut Self, value: Value) -> Result<u32, AllocError> {
+    index := (u32)self.bc.values.len();
+    try self.bc.values.push(value);
+    return self.write(.Constant, 0, index, 0);
+  }
+
+  fn text(self: &mut Self, s: str) -> Result<u32, AllocError> {
+    v := try self.bc.strings.string(s);
+    return self.constant(v);
+  }
+
+  fn name(self: &mut Self, atom: u32) -> Result<u32, AllocError> {
+    return self.bc.strings.intern(self.parser.lexer.atomName(atom));
+  }
+
+  fn variable(self: &mut Self, id: u32, op: Op, mode: i32) -> Result<u32, AllocError> {
+    node := self.tree[id];
+    idx := self.scopes.sites()[id].binding;
+    if (idx == NO_NODE) {
+      if (op == Op.Load && node.detail == 84) return self.simple(.Arguments);
+      atom := try self.name(node.detail);
+      if (op == .Load) return self.write(.Global, mode, atom, 0);
+      if (op == .Store || op == .Init) return self.write(.GlobalStore, mode, atom, 0);
+      return self.simple(.Unsupported);
+    }
+    binding := self.scopes.bindings()[idx];
+    hops: u32 = 0;
+    cursor := self.frame;
+    sites := self.scopes.sites();
+    if (self.tree[cursor].kind == Kind.Class) {
+      cursor = sites[cursor].frame;
+      hops++;
+    }
+    while (cursor != binding.frame) {
+      up := sites[cursor].parent;
+      if (up == NO_NODE) return self.simple(.Unsupported);
+      cursor = sites[up].frame;
+      hops++;
+    }
+    slot := self.slots[idx];
+    if (binding.role == Role.Import) slot |= 0xc0000000U;
+    if (binding.role == Role.Lexical || binding.role == Role.Class) {
+      slot |= 0x80000000U;
+      up := sites[binding.declaration].parent;
+      while (up != NO_NODE && self.tree[up].kind != Kind.Declaration && up != binding.frame) up = sites[up].parent;
+      if (up != NO_NODE && (self.tree[up].op == tok.TOK_CONST || self.tree[up].op == tok.TOK_USING)) slot |= 0x40000000U;
+    }
+    return self.write(op, mode, slot, hops);
+  }
+
+  fn literal(self: &mut Self, node: Node) -> Result<u32, AllocError> {
+    t := self.parser.literals()[node.detail];
+    if (t.kind == tok.TOK_NUMBER && !t.bigint) return self.constant(number(t.number));
+    if (t.bigint) {
+      words := try self.parser.lexer.bigint(t);
+      if (words.len() > 1) return self.simple(.Unsupported);
+      return self.constant(item(.BigInt, words.len() == 0 ? 0 : words.asSlice()[0]));
+    }
+    if (t.kind == tok.TOK_NULL) return self.constant(item(.Null, 0));
+    if (t.kind == tok.TOK_TRUE || t.kind == tok.TOK_FALSE) return self.constant(boolean(t.kind == tok.TOK_TRUE));
+    if (t.kind == tok.TOK_REGEXP) {
+      body := match self.parser.lexer.value(t) { .Some(v) => v, .None => { return self.simple(.Unsupported); }, };
+      if (self.parser.lexer.flags(t).len != 0) return self.simple(.Unsupported);
+      for (i: usize = 0; i < body.len; i++) {
+        c := body[i];
+        if (c == 92 || c == 46 || c == 36 || c == 94 || c == 91 || c == 93 || c == 40 || c == 41 ||
+            c == 42 || c == 43 || c == 63 || c == 123 || c == 125 || c == 124) return self.simple(.Unsupported);
+      }
+      pattern := try self.bc.strings.intern(body);
+      return self.constant(item(.Pattern, pattern));
+    }
+    s := match self.parser.lexer.value(t) { .Some(v) => v, .None => { return self.simple(.Unsupported); }, };
+    return self.text(s);
+  }
+}
+
+fn emit(e: &mut Builder, id: u32) -> Result<bool, AllocError>;
+
+fn key(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
+  n := e.tree[id];
+  if (n.kind == Kind.Identifier || n.kind == Kind.PrivateName) {
+    atom := try e.name(n.detail);
+    if (n.kind == Kind.PrivateName) try e.write(.PrivateKey, 0, atom, 0);
+    else try e.constant(item(.String, atom));
+  } else try emit(e, id);
+  return .Ok(true);
+}
+
+fn member(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
+  n := e.tree[id];
+  try emit(e, n.firstChild);
+  second := e.next(n.firstChild);
+  if (n.op == 91) try emit(e, second);
+  else try key(e, second);
+  return .Ok(true);
+}
+
+// Consume the value on top of the stack, unpacking a declaration,
+// parameter or assignment pattern in source order.
+fn bind(e: &mut Builder, id: u32, init: bool) -> Result<bool, AllocError> {
+  n := e.tree[id];
+  first := n.firstChild;
+  if (n.kind == Kind.Identifier) {
+    if (init) try e.variable(id, .Init, 0);
+    else { try e.variable(id, .Store, 0); try e.simple(.Pop); }
+  } else if (n.kind == Kind.Assignment) {
+    around := try e.simple(.DefaultArg);
+    following := e.next(first); try emit(e, following);
+    e.patch(around);
+    try bind(e, first, init);
+  } else if (n.kind == Kind.Array || n.kind == Kind.Object) {
+    child := first;
+    index: u32 = 0;
+    while (child != NO_NODE) {
+      v := e.tree[child];
+      if (v.kind == Kind.Spread) { try e.simple(.Unsupported); break; }
+      if (v.kind != Kind.Hole) {
+        try e.simple(.Dup);
+        if (n.kind == Kind.Array) {
+          try e.constant(number((f64)index));
+          try e.simple(.Get);
+          try bind(e, child, init);
+        } else {
+          try key(e, v.firstChild);
+          try e.simple(.Get);
+          target := v.firstChild;
+          if ((v.flags & ast.SHORTHAND) == 0) target = e.next(target);
+          else if ((v.flags & ast.DEFAULT) != 0) {
+            around := try e.simple(.DefaultArg);
+            following := e.next(target); try emit(e, following);
+            e.patch(around);
+          }
+          try bind(e, target, init);
+        }
+      }
+      index++;
+      child = v.nextSibling;
+    }
+    try e.simple(.Pop);
+  } else try e.simple(.Unsupported);
+  return .Ok(true);
+}
+
+fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
+  id := node.firstChild;
+  rhs := e.next(id);
+  while (e.tree[id].kind == Kind.Group) id = e.tree[id].firstChild;
+  target := e.tree[id];
+  op := (i32)node.op;
+  field := target.kind == Kind.Member;
+  if (target.kind == Kind.Array || target.kind == Kind.Object) {
+    try emit(e, rhs);
+    try e.simple(.Dup);
+    return bind(e, id, false);
+  }
+  if (field) try member(e, id);
+  if (node.kind == Kind.Update) {
+    delta := op == tok.TOK_INC ? 1 : -1;
+    if (node.detail == 1) delta *= 2;
+    if (field) try e.write(.UpdateField, delta, 0, 0);
+    else try e.variable(id, .Update, delta);
+    return .Ok(true);
+  }
+  jump := NO_NODE;
+  if (op != 61) {
+    if (field) try e.simple(.GetRef);
+    else try e.variable(id, .Load, 0);
+    if (op >= tok.TOK_LAND_ASSIGN && op <= tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN) {
+      logical := op == tok.TOK_LAND_ASSIGN ? tok.TOK_LAND : (op == tok.TOK_LOR_ASSIGN ? tok.TOK_LOR : tok.TOK_DOUBLE_QUESTION_MARK);
+      jump = try e.write(.ShortCircuit, logical, 0, field ? 2 : 0);
+    }
+  }
+  try emit(e, rhs);
+  if (op != 61 && jump == NO_NODE) {
+    operations: [12]i32 = { 42, 47, 37, 43, 45, tok.TOK_SHL, tok.TOK_SAR, tok.TOK_SHR, 38, 94, 124, tok.TOK_POW };
+    try e.write(.Binary, operations[op - tok.TOK_MUL_ASSIGN], 0, 0);
+  }
+  if (field) try e.simple(.Set);
+  else try e.variable(id, .Store, 0);
+  if (jump != NO_NODE) e.patch(jump);
+  return .Ok(true);
+}
+
+fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  callee := n.firstChild;
+  args := e.next(callee);
+  optional := NO_NODE;
+  if (n.kind == Kind.Call && e.tree[callee].kind == Kind.Member) {
+    try member(e, callee);
+    if ((e.tree[callee].flags & ast.OPTIONAL) != 0) optional = try e.write(.Optional, 0, 0, 1);
+    try e.simple(.Method);
+  } else {
+    try e.simple(.Undefined);
+    try emit(e, callee);
+  }
+  guarded := NO_NODE;
+  if ((n.flags & ast.OPTIONAL) != 0) guarded = try e.write(.Optional, 1, 0, 0);
+  count: u32 = 0;
+  if (args != NO_NODE) {
+    arg := e.tree[args].firstChild;
+    while (arg != NO_NODE) {
+      try emit(e, arg);
+      count++;
+      arg = e.next(arg);
+    }
+  }
+  try e.write(n.kind == Kind.New ? Op.Construct : Op.Call, 0, count, 0);
+  if (optional != NO_NODE) e.patch(optional);
+  if (guarded != NO_NODE) e.patch(guarded);
+  return .Ok(true);
+}
+
+fn declaration(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  cursor := n.firstChild;
+  while (cursor != NO_NODE) {
+    d := e.tree[cursor];
+    name := d.firstChild;
+    init := e.next(name);
+    if (init != NO_NODE) try emit(e, init);
+    else if (n.op == tok.TOK_VAR) { cursor = d.nextSibling; continue; }
+    else try e.simple(.Undefined);
+    if (n.op == tok.TOK_USING) {
+      if ((n.flags & ast.ASYNC) != 0) try e.simple(.Unsupported);
+      else try e.simple(.Using);
+    }
+    try bind(e, name, true);
+    cursor = d.nextSibling;
+  }
+  return .Ok(true);
+}
+
+fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  oldBreak := e.breaks;
+  oldContinue := e.continues;
+  e.breaks = NO_NODE;
+  e.continues = NO_NODE;
+  first := n.firstChild;
+  second := e.next(first);
+  condition := first;
+  body := second;
+  update := NO_NODE;
+  iterator := n.kind == Kind.ForOf || n.kind == Kind.ForIn;
+  if (n.kind == Kind.For) {
+    try emit(e, first);
+    if (e.tree[first].kind != Kind.Declaration && e.tree[first].kind != Kind.Empty) try e.simple(.Pop);
+    condition = second;
+    update = e.next(second);
+    body = e.next(update);
+  } else if (n.kind == Kind.DoWhile) {
+    body = first;
+    condition = second;
+  } else if (iterator) {
+    body = e.next(second);
+    try emit(e, second);
+    try e.constant(number(0.0));
+  }
+  begin := e.pc();
+  leave := NO_NODE;
+  if (iterator) {
+    leave = try e.write(.IterNext, n.kind == Kind.ForIn ? 1 : 0, 0, 0);
+    target := first;
+    if (e.tree[first].kind == Kind.Declaration) target = e.tree[e.tree[first].firstChild].firstChild;
+    try bind(e, target, true);
+  } else if (n.kind != Kind.DoWhile && e.tree[condition].kind != Kind.Empty) {
+    try emit(e, condition);
+    leave = try e.simple(.FalseJump);
+  }
+  try emit(e, body);
+  head := e.continues;
+  e.patchAll(head);
+  if (update != NO_NODE && e.tree[update].kind != Kind.Empty) {
+    try emit(e, update);
+    try e.simple(.Pop);
+  }
+  if (n.kind == Kind.DoWhile) {
+    try emit(e, condition);
+    try e.write(.TrueJump, 0, begin, 0);
+  } else try e.write(.Jump, 0, begin, 0);
+  if (leave != NO_NODE) e.patch(leave);
+  head = e.breaks;
+  e.patchAll(head);
+  if (iterator) { try e.simple(.Pop); try e.simple(.Pop); }
+  e.breaks = oldBreak;
+  e.continues = oldContinue;
+  return .Ok(true);
+}
+
+fn branch(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  yes := e.next(n.firstChild);
+  no := e.next(yes);
+  try emit(e, n.firstChild);
+  fail := try e.simple(.FalseJump);
+  try emit(e, yes);
+  if (no == NO_NODE) e.patch(fail);
+  else {
+    skip := try e.simple(.Jump);
+    e.patch(fail);
+    try emit(e, no);
+    e.patch(skip);
+  }
+  return .Ok(true);
+}
+
+fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  // Declare all named functions before running the first statement.
+  for (pass: usize = 0; pass < 2; pass++) {
+    child := n.firstChild;
+    while (child != NO_NODE) {
+      node := e.tree[child];
+      declaration := node.kind == Kind.Function && (node.flags & ast.DECLARATION) != 0;
+      if (node.kind == Kind.Export && node.firstChild != NO_NODE) declaration = e.tree[node.firstChild].kind == Kind.Function;
+      if (declaration == (pass == 0)) try emit(e, child);
+      child = node.nextSibling;
+    }
+    if (pass == 0 && n.kind == Kind.Program && e.moduleId != NO_NODE) {
+      body := e.pc();
+      e.bc.units.asMutSlice()[e.moduleId].body = body;
+    }
+  }
+  return .Ok(true);
+}
+
+fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  array := n.kind == Kind.Array;
+  try e.simple(array ? Op.Array : Op.Object);
+  child := n.firstChild;
+  while (child != NO_NODE) {
+    prop := e.tree[child];
+    if (prop.kind == Kind.Spread) {
+      try emit(e, prop.firstChild);
+      try e.simple(.Spread);
+    } else if (array) {
+      if (prop.kind == Kind.Hole) try e.constant(item(.Hole, 0));
+      else try emit(e, child);
+      try e.simple(.Append);
+    } else {
+      try key(e, prop.firstChild);
+      if (prop.kind == Kind.Method) try emit(e, child);
+      else {
+        value := (prop.flags & ast.SHORTHAND) != 0 ? prop.firstChild : e.next(prop.firstChild);
+        try emit(e, value);
+      }
+      try e.write(.Define, (i32)prop.flags, 0, 0);
+    }
+    child = prop.nextSibling;
+  }
+  return .Ok(true);
+}
+
+// Non-derived classes use one field initializer routine per class. It
+// runs afresh for each instance, with the constructor body called afterward.
+fn classDefinition(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
+  n := e.tree[id];
+  if ((n.flags & ast.DERIVED) != 0) { try e.simple(.Unsupported); return .Ok(true); }
+  fid := e.functions[id];
+  try e.write(.Closure, 0, fid, 0);
+  member := n.firstChild;
+  name := NO_NODE;
+  if (member != NO_NODE && e.tree[member].kind == Kind.Identifier) {
+    name = member;
+    member = e.next(member);
+    try e.simple(.Dup);
+    try e.variable(name, .Init, 0);
+  }
+  while (member != NO_NODE) {
+    node := e.tree[member];
+    member = node.nextSibling;
+    if (node.kind == Kind.StaticBlock) { try e.simple(.Unsupported); break; }
+    if (node.kind == Kind.Field && (node.flags & ast.STATIC) == 0) continue;
+    first := node.firstChild;
+    if (e.tree[first].kind == Kind.PrivateName) {
+      atom := e.tree[first].detail;
+      keyId := try e.name(atom);
+      try e.write(.PrivateKey, 1, keyId, 0);
+    } else try key(e, first);
+    if (node.kind == Kind.Method) {
+      idx := e.functions[e.scopes.sites()[first].parent];
+      try e.write(.Closure, 0, idx, 0);
+    } else {
+      value := e.next(first);
+      if (value == NO_NODE) try e.simple(.Undefined);
+      else try emit(e, value);
+    }
+    try e.write(.ClassMember, (i32)node.flags, 0, 0);
+  }
+  if (name != NO_NODE && (n.flags & ast.DECLARATION) != 0) try e.simple(.Pop);
+  return .Ok(true);
+}
+
+fn classFields(e: &mut Builder, n: Node, data: &mut FunctionCode) -> Result<bool, AllocError> {
+  data.classInitializer = true;
+  child := n.firstChild;
+  if (child != NO_NODE && e.tree[child].kind == Kind.Identifier) {
+    atom := e.tree[child].detail;
+    data.name = try e.name(atom);
+    child = e.next(child);
+  }
+  if ((n.flags & ast.DERIVED) != 0) return .Ok(true);
+  while (child != NO_NODE) {
+    field := e.tree[child];
+    child = field.nextSibling;
+    if ((field.flags & ast.CONSTRUCTOR) != 0) {
+      params := e.next(field.firstChild);
+      data.params = e.tree[params].detail;
+    }
+    if (field.kind != Kind.Field || (field.flags & ast.STATIC) != 0) continue;
+    try e.simple(.This);
+    try key(e, field.firstChild);
+    init := e.next(field.firstChild);
+    if (init != NO_NODE) try emit(e, init);
+    else try e.simple(.Undefined);
+    try e.write(.Define, 16384, 0, 0);
+    try e.simple(.Pop);
+  }
+  return .Ok(true);
+}
+
+fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
+  n := e.tree[id];
+  k := n.kind;
+  op := (i32)n.op;
+  left := n.firstChild;
+  right := e.next(left);
+  if (k == Kind.Program || k == Kind.Block) return block(e, n);
+  if (k == Kind.Empty || k == Kind.Debugger) return .Ok(true);
+  if (k == Kind.Class) return classDefinition(e, id);
+  if (k == Kind.PrivateName) return key(e, id);
+  if (k == Kind.Declaration) return declaration(e, n);
+  if (k == Kind.Import) return .Ok(true);
+  if (k == Kind.Export) {
+    if (left == NO_NODE || n.detail != NO_NODE || e.tree[left].kind == Kind.Specifier) return .Ok(true);
+    first := e.tree[left];
+    if ((n.flags & ast.DEFAULT) != 0) {
+      if (first.kind == Kind.Function && (first.flags & ast.DECLARATION) != 0) {
+        if (e.tree[first.firstChild].kind == Kind.Identifier) return emit(e, left);
+        index := e.functions[left];
+        try e.write(.Closure, 0, index, 0);
+      } else if (first.kind == Kind.Class && first.firstChild != NO_NODE && e.tree[first.firstChild].kind == Kind.Identifier) {
+        return emit(e, left);
+      } else try emit(e, left);
+      slot := e.bc.units.asSlice()[e.moduleId].defaultSlot;
+      try e.write(.Init, 0, slot, 0);
+      return .Ok(true);
+    }
+    return emit(e, left);
+  }
+  if (k == Kind.MetaProperty && op == tok.TOK_IMPORT) {
+    unit := e.moduleId; try e.write(.Meta, 0, unit, 0);
+    return .Ok(true);
+  }
+  if (k == Kind.Await) {
+    try emit(e, left);
+    try e.simple(.Await);
+    return .Ok(true);
+  }
+  if (k == Kind.DynamicImport) {
+    parent := e.scopes.sites()[id].parent;
+    if (parent == NO_NODE || e.tree[parent].kind != Kind.Await || e.moduleId == NO_NODE) {
+      try e.simple(.Unsupported);
+      return .Ok(true);
+    }
+    spec := e.tree[left].firstChild;
+    try emit(e, spec);
+    unit := e.moduleId; try e.write(.DynamicImport, (i32)n.flags, unit, 0);
+    return .Ok(true);
+  }
+  if (k == Kind.Switch) {
+    saved := e.breaks;
+    e.breaks = NO_NODE;
+    try emit(e, left);
+    first := e.pc();
+    child := right;
+    while (child != NO_NODE) {
+      arm := e.tree[child];
+      if (arm.op != tok.TOK_DEFAULT) {
+        try e.simple(.Dup);
+        try emit(e, arm.firstChild);
+        try e.write(.Binary, tok.TOK_STRICT_EQ, 0, 0);
+        try e.write(.TrueJump, 1, child, 0);
+      }
+      child = arm.nextSibling;
+    }
+    fallback := try e.simple(.Jump);
+    child = right;
+    other := false;
+    while (child != NO_NODE) {
+      arm := e.tree[child];
+      statement := arm.firstChild;
+      if (arm.op == tok.TOK_DEFAULT) {
+        other = true;
+        e.patch(fallback);
+      } else {
+        while (first < fallback) {
+          ins := e.bc.instructions.asSlice()[first++];
+          if (ins.op == Op.TrueJump && ins.mode == 1 && ins.x == child) { e.patch(first - 1); break; }
+        }
+        statement = e.next(statement);
+      }
+      while (statement != NO_NODE) {
+        try emit(e, statement);
+        statement = e.next(statement);
+      }
+      child = arm.nextSibling;
+    }
+    if (!other) e.patch(fallback);
+    head := e.breaks;
+    e.patchAll(head);
+    e.breaks = saved;
+    try e.simple(.Pop);
+    return .Ok(true);
+  }
+  if (k == Kind.If || k == Kind.Conditional) return branch(e, n);
+  if (k == Kind.While || k == Kind.DoWhile || k == Kind.For || k == Kind.ForOf || k == Kind.ForIn) return loop(e, n);
+  if (k == Kind.Break || k == Kind.Continue) {
+    if (left != NO_NODE) try e.simple(.Unsupported);
+    prev := k == Kind.Break ? e.breaks : e.continues;
+    jump := try e.write(.Jump, 0, prev, 0);
+    if (k == Kind.Break) e.breaks = jump;
+    else e.continues = jump;
+  } else if (k == Kind.Throw || k == Kind.Return) {
+    if (left == NO_NODE) try e.simple(.Undefined);
+    else try emit(e, left);
+    try e.simple(k == Kind.Throw ? Op.Throw : Op.Return);
+  } else if (k == Kind.Try) {
+    if (e.tree[right].kind != Kind.Catch || e.next(right) != NO_NODE) try e.simple(.Unsupported);
+    else {
+      handler := try e.simple(.Catch);
+      try emit(e, left);
+      try e.simple(.EndCatch);
+      around := try e.simple(.Jump);
+      e.patch(handler);
+      body := e.tree[right].firstChild;
+      if (e.tree[body].kind == Kind.Block) try e.simple(.Pop);
+      else {
+        try bind(e, body, true);
+        body = e.next(body);
+      }
+      try emit(e, body);
+      e.patch(around);
+    }
+  } else if (k == Kind.ExpressionStatement) {
+    try emit(e, left);
+    root := e.tree[e.frame].kind == Kind.Program;
+    try e.simple(root ? Op.Completion : Op.Pop);
+  } else if (k == Kind.Group || k == Kind.Computed) return emit(e, left);
+  else if (k == Kind.Sequence) {
+    try emit(e, left);
+    try e.simple(.Pop);
+    try emit(e, right);
+  } else if (k == Kind.Literal) try e.literal(n);
+  else if (k == Kind.This) try e.simple(.This);
+  else if (k == Kind.Identifier) try e.variable(id, .Load, 0);
+  else if (k == Kind.Array || k == Kind.Object) return aggregate(e, n);
+  else if (k == Kind.Assignment || k == Kind.Update) return assignment(e, n);
+  else if (k == Kind.Call || k == Kind.New) return call(e, n);
+  else if (k == Kind.Function || k == Kind.Method || k == Kind.Arrow) {
+    index := e.functions[id];
+    try e.write(.Closure, 0, index, 0);
+    if ((n.flags & ast.DECLARATION) != 0) try e.variable(left, .Init, 0);
+  } else if (k == Kind.Template) {
+    child := left;
+    while (child != NO_NODE) {
+      try emit(e, child);
+      if (child != left) try e.write(.Binary, 43, 0, 0);
+      child = e.next(child);
+    }
+  } else if (k == Kind.Member) {
+    try member(e, id);
+    try e.write(.Get, (i32)n.flags, 0, 0);
+  } else if (k == Kind.Unary) {
+    if (op == tok.TOK_DELETE && e.tree[left].kind == Kind.Member) {
+      try member(e, left);
+      try e.simple(.Delete);
+    } else {
+      if (op == tok.TOK_TYPEOF && e.tree[left].kind == Kind.Identifier) try e.variable(left, .Load, 1);
+      else try emit(e, left);
+      try e.write(.Unary, op, 0, 0);
+    }
+  } else if (k == Kind.Binary) {
+    try emit(e, left);
+    if (op == tok.TOK_LAND || op == tok.TOK_LOR || op == tok.TOK_DOUBLE_QUESTION_MARK) {
+      skip := try e.write(.ShortCircuit, op, 0, 0);
+      try emit(e, right);
+      e.patch(skip);
+    } else {
+      try emit(e, right);
+      try e.write(.Binary, op, 0, 0);
+    }
+  } else try e.write(.Unsupported, (i32)k, 0, 0);
+  return .Ok(true);
+}
+
+fn emit(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
+  if (id == NO_NODE || e.depth >= 512) return .Err(.InvalidLayout);
+  old := e.at;
+  e.at = e.tree[id].start;
+  e.depth++;
+  try emitBody(e, id);
+  e.depth--;
+  e.at = old;
+  return .Ok(true);
+}
+
+fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
+  e.frame = frame;
+  n := e.tree[frame];
+  functionId := e.functions[frame];
+  data := e.bc.routines.asSlice()[functionId];
+  data.start = e.pc();
+  data.flags = n.flags;
+  data.arrow = n.kind == Kind.Arrow;
+  e.at = n.start;
+  if (n.kind == Kind.Program) try emit(e, frame);
+  else if (n.kind == Kind.Class) try classFields(e, n, &mut data);
+  else {
+    params := n.firstChild;
+    if (e.tree[params].kind != Kind.Parameters) {
+      if (e.tree[params].kind == Kind.Identifier) { atom := e.tree[params].detail; data.name = try e.name(atom); }
+      if (n.kind == Kind.Function && (n.flags & ast.DECLARATION) == 0) {
+        idx := e.scopes.sites()[params].binding;
+        if (idx != NO_NODE) data.selfSlot = e.slots[idx];
+      }
+      params = e.next(params);
+    }
+    if (data.name == NO_NODE) {
+      up := e.scopes.sites()[frame].parent;
+      if (up != NO_NODE && e.tree[up].kind == Kind.Declarator) {
+        target := e.tree[e.tree[up].firstChild];
+        if (target.kind == Kind.Identifier) data.name = try e.name(target.detail);
+      }
+    }
+    data.params = e.tree[params].detail;
+    body := e.next(params);
+    idx: u32 = 0;
+    param := e.tree[params].firstChild;
+    while (param != NO_NODE) {
+      arg := e.tree[param];
+      if (arg.kind == Kind.Spread) {
+        try e.write(.Rest, 0, idx, 0);
+        try bind(e, arg.firstChild, true);
+      } else {
+        try e.write(.Arg, 0, idx, 0);
+        try bind(e, param, true);
+      }
+      param = arg.nextSibling;
+      idx++;
+    }
+    try emit(e, body);
+    if (e.tree[body].kind != Kind.Block) try e.simple(.Return);
+  }
+  data.end = e.pc();
+  e.bc.routines.asMutSlice()[functionId] = data;
+  return .Ok(true);
+}
+
+fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError>;
+
+fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32) -> Result<bool, AllocError> {
+  tree := parser.tree();
+  info := try ScopeInfo.build(a, tree);
+  bindings := info.bindings();
+  functions := try Vec<u32>.zeroed(a, tree.len);
+  slots := try Vec<u32>.zeroed(a, bindings.len);
+  try bc.instructions.reserve(tree.len);
+  i := tree.len;
+  while (i > 0) {
+    i--;
+    k := tree[i].kind;
+    if (k != Kind.Program && k != Kind.Function && k != Kind.Arrow && k != Kind.Method && k != Kind.Class) continue;
+    functions.asMutSlice()[i] = (u32)bc.routines.len();
+    data: FunctionCode = { .name = NO_NODE, .selfSlot = NO_NODE, .moduleId = moduleId };
+    try bc.routines.push(data);
+  }
+  for (j: usize = 0; j < bindings.len; j++) {
+    index := functions.asSlice()[bindings[j].frame];
+    slot := bc.routines.asSlice()[index].slots;
+    slots.asMutSlice()[j] = slot;
+    bc.routines.asMutSlice()[index].slots++;
+  }
+  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, moduleId };
+  if (moduleId != NO_NODE) try moduleRecords(&mut emitter, a);
+  i = tree.len;
+  while (i > 0) {
+    i--;
+    if (functions.asSlice()[i] == 0 && i != tree.len - 1) continue;
+    try routine(&mut emitter, (u32)i);
+  }
+  return .Ok(true);
+}
+
+fn moduleName(e: &mut Builder, id: u32) -> Result<u32, AllocError> {
+  n := e.tree[id];
+  if (n.kind == Kind.Identifier) return e.name(n.detail);
+  if (n.kind != Kind.Literal) return .Err(.InvalidLayout);
+  t := e.parser.literals()[n.detail];
+  value := match e.parser.lexer.value(t) { .Some(s) => s, .None => { return .Err(.InvalidLayout); }, };
+  return e.bc.strings.intern(value);
+}
+
+fn localSlot(e: &Builder, id: u32) -> u32 {
+  if (id == NO_NODE) return NO_NODE;
+  binding := e.scopes.sites()[id].binding;
+  if (binding == NO_NODE) return NO_NODE;
+  return e.slots[binding];
+}
+
+fn newSlot(e: &mut Builder) -> u32 {
+  id := e.bc.units.asSlice()[e.moduleId].routine;
+  slot := e.bc.routines.asSlice()[id].slots;
+  e.bc.routines.asMutSlice()[id].slots++;
+  return slot;
+}
+
+fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError> {
+  owner := e.moduleId;
+  root := (u32)e.tree.len - 1;
+  name := e.bc.units.asSlice()[owner].name;
+  requests := e.parser.dependencies();
+  defaultName := try e.bc.strings.intern("default");
+  for (i: usize = 0; i < requests.len; i++) {
+    r := requests[i];
+    spec := match e.parser.lexer.value(r.specifier) { .Some(v) => v, .None => { return .Err(.InvalidLayout); }, };
+    pathName := try linker.resolve(a, e.bc.strings.text(name), spec);
+    id := try e.bc.strings.intern(pathName.asStr());
+    dependency: Dependency = { id, NO_NODE, r.sourcePhase, false };
+    try e.bc.units.asMutSlice()[owner].requests.push(dependency);
+  }
+  bindings := e.scopes.bindings();
+  for (i: usize = 0; i < bindings.len; i++) {
+    if (bindings[i].frame != root || bindings[i].role != Role.Variable) continue;
+    try e.bc.units.asMutSlice()[owner].variables.push(e.slots[i]);
+  }
+  cursor := e.tree[root].firstChild;
+  while (cursor != NO_NODE) {
+    n := e.tree[cursor];
+    cursor = n.nextSibling;
+    if (n.kind != Kind.Import && n.kind != Kind.Export) continue;
+    child := n.firstChild;
+    if (child == NO_NODE) continue;
+    first := e.tree[child];
+    if (n.kind == Kind.Export && (n.flags & ast.DEFAULT) != 0) {
+      slot := NO_NODE;
+      if ((first.kind == Kind.Function || first.kind == Kind.Class) && first.firstChild != NO_NODE &&
+          e.tree[first.firstChild].kind == Kind.Identifier) slot = localSlot(e, first.firstChild);
+      if (slot == NO_NODE) slot = newSlot(e);
+      e.bc.units.asMutSlice()[owner].defaultSlot = slot;
+      try e.bc.units.asMutSlice()[owner].publish(defaultName, owner, slot);
+      continue;
+    }
+    if (n.kind == Kind.Export && first.kind == Kind.Declaration) {
+      // The tree is postorder. The interval up to each declarator's
+      // left child contains its complete binding pattern.
+      target := first.firstChild;
+      while (target != NO_NODE) {
+        pattern := e.tree[target].firstChild;
+        start := pattern;
+        while (e.tree[start].firstChild != NO_NODE) start = e.tree[start].firstChild;
+        for (i := start; i <= pattern; i++) {
+          if (e.tree[i].kind != Kind.Identifier) continue;
+          site := e.scopes.sites()[i];
+          if (site.frame != root || (site.role != Role.Lexical && site.role != Role.Variable)) continue;
+          slot := localSlot(e, i);
+          text := try moduleName(e, i);
+          try e.bc.units.asMutSlice()[owner].publish(text, owner, slot);
+        }
+        target = e.next(target);
+      }
+      continue;
+    }
+    if (n.kind == Kind.Export && (first.kind == Kind.Function || first.kind == Kind.Class)) {
+      slot := localSlot(e, first.firstChild);
+      text := try moduleName(e, first.firstChild);
+      try e.bc.units.asMutSlice()[owner].publish(text, owner, slot);
+      continue;
+    }
+    if (n.kind == Kind.Import && first.kind == Kind.Identifier) {
+      slot := localSlot(e, child);
+      try e.bc.units.asMutSlice()[owner].bind(n.detail, defaultName, slot);
+      child = first.nextSibling;
+    }
+    while (child != NO_NODE && e.tree[child].kind == Kind.Specifier) {
+      spec := e.tree[child];
+      child = spec.nextSibling;
+      left := spec.firstChild;
+      if (left == NO_NODE) {
+        e.bc.units.asMutSlice()[owner].requests.asMutSlice()[n.detail].star = true;
+        continue;
+      }
+      right := e.next(left);
+      if (right == NO_NODE) right = left;
+      imported := spec.op == 42 ? NO_NODE : try moduleName(e, left);
+      if (n.kind == Kind.Import) {
+        slot := localSlot(e, right);
+        try e.bc.units.asMutSlice()[owner].bind(n.detail, imported, slot);
+      } else {
+        exported := try moduleName(e, right);
+        slot := localSlot(e, left);
+        if (n.detail != NO_NODE) {
+          slot = newSlot(e);
+          try e.bc.units.asMutSlice()[owner].bind(n.detail, imported, slot);
+        }
+        try e.bc.units.asMutSlice()[owner].publish(exported, owner, slot);
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+impl Bytecode {
+  pub fn bundle(a: AllocRef) -> Self {
+    bc: Self = { Vec<Instruction>.new(a), Vec<Value>.new(a), Vec<FunctionCode>.new(a), Strings.new(a),
+      a, Vec<ModuleUnit>.new(a), NO_NODE, false };
+    return bc;
+  }
+
+  // Register each source once. The caller owns resolution policy and
+  // chooses which files, if any, can be part of this graph.
+  pub fn addModule(self: &mut Self, name: str, parser: &Parser) -> Result<u32, AllocError> {
+    if (!parser.lexer.context.module || self.linked) return .Err(.InvalidLayout);
+    a := self.allocator;
+    pathName := try path.normalize(a, name);
+    id := try self.strings.intern(pathName.asStr());
+    owner := (u32)self.units.len();
+    unit := ModuleUnit.new(a, id, (u32)self.routines.len());
+    try self.units.push(unit);
+    try appendUnit(a, parser, self, owner);
+    return .Ok(owner);
+  }
+}
+
+pub fn compile(a: AllocRef, parser: &Parser) -> Result<Bytecode, AllocError> {
+  bc := Bytecode.bundle(a);
+  if (parser.lexer.context.module) try bc.addModule("<main>", parser);
+  else try appendUnit(a, parser, &mut bc, NO_NODE);
+  return .Ok(bc);
+}

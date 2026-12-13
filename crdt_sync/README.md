@@ -9,6 +9,8 @@ This module implements the [Silk document delta format](https://github.com/silk-
 3. Borrow the current objects through `text(object)` and `map(object)`. These include pending changes. `commit()` seals the staged operations as one delta whose parents are the previous frontier. `delta(i)` borrows its complete wire bytes.
 4. `apply(packet)` commits pending edits and accepts a remote delta once its parents arrive. Repeating the same packet returns `Known`. A conflicting duplicate returns `Invalid`. If an allocation fails while applying edits, reload the document from a saved copy before continuing.
 
+Use `DeltaPacket.fromBytes(alloc, packet)` to retain and inspect a standalone delta. `DeltaPacket.decode(alloc, &mut reader)` consumes one packet from a sequence and leaves the reader unchanged on failure. The packet exposes its ID, parent IDs, operation count and raw operation bodies. `encode` appends its original wire bytes and `copy` makes an independent copy. Use the borrowed view from `Document.delta` for direct forwarding.
+
 ## History and persistence
 
 Copy the borrowed tips from `frontier()` before mutating the document. Use `textAt(object, tips)` and `mapAt(object, tips)` for a committed object, or `checkout(tips, freshActor)` for an independent document. Reads use the latest snapshot wholly inside the requested history. They replay the selected tail and retain the original graph and delta IDs.
@@ -17,9 +19,17 @@ Automatic snapshots default to every 256 deltas. Adjust the interval with `setSn
 
 [crdt_sync.store](store.vel) implements `MemoryStore.make(alloc)` and shared save and load functions. Use `store.save<MemoryStore, AllocError>(&mut db, documentId, &doc, saved)` with a cursor starting at zero. Retain the returned cursor after a successful save. Use `store.load<MemoryStore, AllocError>(alloc, &mut db, documentId, actor)` to reopen. The [SQLite adapter](../sqlite_store/#document-storage-and-server) uses the same algorithm. Both stores run the [shared lifecycle tests](conformance.vel).
 
+Keep each save cursor tied to its document and store. Saving checks the existing positions after the cursor before appending, so a partially completed save can be retried. A divergent writer at the same position now yields `Conflict` even with a different delta ID. The prefix before the supplied cursor is assumed to match. The memory store keeps each document's bytes in a contiguous buffer indexed by end offsets.
+
 ## Replication
 
 Use one `Client.make(documentId)` per local document and server pair. `client.sync(&mut doc, &mut server)` exchanges data with a `MemoryServer.make(alloc)`. Set `server.online = false` to simulate an interruption. Every client must poll to see others' changes.
+
+Use `server.hosts(id)` or `server.find(id)` to check for a resident document. `server.document(id)` creates an empty one on demand. `server.adopt(id, doc, cursor)` takes ownership of a committed document. It rejects duplicate IDs, pending edits and cursors past the end. `store.persist<MemoryStore, AllocError>(&mut server, &mut db)` writes all dirty documents, returning the number of newly saved deltas. Only use this generic helper when successful writes are durable immediately. The SQLite adapter provides transactional persistence.
+
+For automatic persistence, `store.handle<MemoryStore, AllocError>(alloc, &mut server, &mut db, request)` restores the document on first use and saves it before returning the reply. A new server can reuse the same store. Alternatively, `store.StoredServer<MemoryStore, AllocError>.over(alloc, server, db)` owns both objects. Use `client.exchange<ServerType, ServerError>(&mut doc, &mut server)` with any matching `handle(request)` method. Transport failures preserve their error type.
+
+`doc.missingFor(peerIds)` returns committed sequence numbers in causal order, ignoring IDs unknown to this replica. A peer that has an ID also has its entire ancestry. Fresh clients and clients that name a known single-tip prefix receive a contiguous suffix copied directly from the wire log. At a fork the server checks ancestry so it includes changes from the other branch.
 
 For other transports, send the bytes from `client.request(&mut doc)` and pass the server's reply to `client.receive(&mut doc, bytes)`. Keep one request outstanding. Retry after failure, discarding stale responses. The request names current tips and logarithmically spaced older deltas and includes unacknowledged edits. A reply contains the missing deltas in causal order. A receiver can reorder a batch whose parents follow their children. Incomplete batches fail without advancing the acknowledgement cursor. Edits made while waiting stay unsent.
 
@@ -31,7 +41,7 @@ Run `vel task check crdt_sync both` and `vel task optimized crdt_sync both`. The
 
 Run `vel task bench crdt_sync both` at the repository root. [bench.vel](bench.vel) implements the [Silk benchmark](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/bench/src/main.silk) at its default 20,000-byte target, seed 88172645463325252. It types a character at a time, changes the insertion point, backspaces and marks some words. Every workload checks its result against the Silk checksum.
 
-The table reports median milliseconds for 33 rounds on Linux x86-64, logical CPU 2. The [comparison script](../benchmarks/crdt.py) rotates launch order, discards one warmup per program and verifies every checksum. Both Vel builds used the self-hosted compiler `da019c7` with `-O3`. The Silk version was dev.119 with release optimization. Its original display rounds to whole milliseconds, so the [timing patch](../benchmarks/crdt-clock.patch) reports the existing clock delta in nanoseconds. It changes no workloads. [Results in CSV](../benchmarks/crdt.csv).
+The table predates the contiguous memory log and the single-tip sync optimization. It reports median milliseconds for 33 rounds on Linux x86-64, logical CPU 2. The [comparison script](../benchmarks/crdt.py) rotates launch order, discards one warmup per program and verifies every checksum. Both Vel builds used the self-hosted compiler `da019c7` with `-O3`. The Silk version was dev.119 with release optimization. Its original display rounds to whole milliseconds, so the [timing patch](../benchmarks/crdt-clock.patch) reports the existing clock delta in nanoseconds. It changes no workloads. [Results in CSV](../benchmarks/crdt.csv).
 
 | Workload | Checksum | Silk | Vel direct | Vel LLVM |
 | --- | ---: | ---: | ---: | ---: |
