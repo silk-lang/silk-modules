@@ -1,26 +1,103 @@
-// The task caller controls the project and provisions its executable.
+// Use the local CLI first, then a verified release for this project.
+import std.collections.bytes { ByteBuf }
+import std.env
+import std.thread { sleepMs }
 import std.fs
 import std.mem.allocator { AllocRef }
-import std.proc
+import std.proc as proc { Child, Command }
 import std.text { findByte }
-import tailwind.lock { verify }
+import tailwind.lock { verify, matches, parse, Pin }
 
-pub enum BuildError : u8 { InvalidPath, MissingCli, MissingLock, BadPin, LaunchFailed, BuildFailed }
+pub enum BuildError : u8 { InvalidPath, MissingCli, MissingLock, BadPin, LaunchFailed, BuildFailed, CacheFailed, DownloadFailed }
 
 fn valid(path: str) -> bool {
   if (path.len == 0) return false;
   return match findByte(path, 0, 0) { .Some(_) => false, .None => true, };
 }
 
+fn hostPlatform() -> str<'static> {
+  static if (Target.os == TargetOs.Darwin) {
+    static if (Target.arch == TargetArch.Aarch64) { return "macos-arm64"; }
+    else { return "macos-x64"; }
+  } else {
+    static if (Target.arch == TargetArch.Aarch64) { return "linux-arm64"; }
+    else { return "linux-x64"; }
+  }
+}
+
+fn joined(a: AllocRef, base: str, name: str) -> Result<ByteBuf, BuildError> {
+  return match fs.joinPath(a, base, name) { .Ok(p) => .Ok(p), .Err(_) => .Err(.InvalidPath) };
+}
+
+fn download(a: AllocRef, pin: &Pin, platform: str, target: str, dir: str) -> Result<bool, BuildError> {
+  url := ByteBuf.new(a);
+  parts: [4]str = {
+    "https://github.com/tailwindlabs/tailwindcss/releases/download/v", pin.version.asStr(),
+    "/tailwindcss-", platform,
+  };
+  for (i: usize = 0; i < 4; i++) {
+    match url.pushStr(parts[i]) { .Ok(_) => {}, .Err(_) => { return .Err(.InvalidPath); } };
+  }
+  file := try joined(a, dir, "tailwind");
+  args: [16]str = {
+    "curl", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
+    "--retry", "2", "--max-time", "300", "--max-filesize", "268435456", "--output", file.asStr(), url.asStr(),
+  };
+  rc := match proc.run(a, args, .None) { .Ok(s) => s, .Err(_) => { return .Err(.LaunchFailed); } };
+  if (!rc.ok()) return .Err(.DownloadFailed);
+  bytes := match fs.readFile(a, file.asStr()) { .Ok(b) => b, .Err(_) => { return .Err(.DownloadFailed); } };
+  if (!matches(bytes.asBytes(), pin.digest.asStr())) return .Err(.BadPin);
+  return match fs.writeFileAtomic(a, target, bytes.asBytes()) { .Ok(_) => .Ok(true), .Err(_) => .Err(.CacheFailed) };
+}
+
+fn cached(a: AllocRef, pin: &Pin, platform: str) -> Result<ByteBuf, BuildError> {
+  location := match env.get(a, "HOME") { .Ok(v) => v, .Err(_) => { return .Err(.CacheFailed); } };
+  home := match location { .Some(h) => h, .None => { return .Err(.CacheFailed); } };
+  if (home.isEmpty() || home.asStr()[0] != '/') return .Err(.CacheFailed);
+  base := try joined(a, home.asStr(), ".vel/cache/tailwind");
+  version := try joined(a, base.asStr(), pin.version.asStr());
+  cache := try joined(a, version.asStr(), pin.digest.asStr());
+  target := try joined(a, cache.asStr(), platform);
+  if (fs.exists(a, target.asStr())) {
+    bytes := match fs.readFile(a, target.asStr()) { .Ok(b) => b, .Err(_) => { return .Err(.CacheFailed); } };
+    if (!matches(bytes.asBytes(), pin.digest.asStr())) return .Err(.BadPin);
+  } else {
+    match fs.mkdirAll(a, cache.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(.CacheFailed); } };
+    tmp := match fs.createTempDir(a, "vel-tailwind-") { .Ok(b) => b, .Err(_) => { return .Err(.CacheFailed); } };
+    fetched := download(a, pin, platform, target.asStr(), tmp.asStr());
+    _ := fs.removeDirAll(a, tmp.asStr());
+    try fetched;
+  }
+  match fs.chmod(a, target.asStr(), 448) { .Ok(_) => {}, .Err(_) => { return .Err(.CacheFailed); } };
+  return .Ok(target);
+}
+
+pub owned struct Watcher { child: Child }
+
+impl Drop for Watcher {
+  fn drop(self: &mut Self) {
+    if (!self.child.kill(15)) return;
+    for (i: usize = 0; i < 100; i++) {
+      ended := match self.child.tryWait() { .Ok(s) => s, .Err(_) => { return; } };
+      if (match ended { .Some(_) => true, .None => false }) return;
+      sleepMs(50);
+    }
+    _ := self.child.kill(9);
+    _ := self.child.wait();
+  }
+}
+
 pub struct Tailwind {
   input: str,
   output: str,
   directory: str,
+  lockFile: str,
+  platform: str,
 }
 
 impl Tailwind {
   pub fn make(input: str, output: str) -> Self {
-    t: Tailwind = { input, output, "." };
+    t: Tailwind = { input, output, ".", "tailwind.lock.json", hostPlatform() };
     return t;
   }
 
@@ -40,11 +117,45 @@ impl Tailwind {
     return .Ok(true);
   }
 
+  pub fn locked(self: Self, file: str) -> Self {
+    self.lockFile = file;
+    return self;
+  }
+
+  pub fn forPlatform(self: Self, name: str) -> Self {
+    self.platform = name;
+    return self;
+  }
+
+  fn executable(self: &Self, a: AllocRef) -> Result<ByteBuf, BuildError> {
+    if (!valid(self.input) || !valid(self.output) || !valid(self.directory) || !valid(self.lockFile)) return .Err(.InvalidPath);
+    cwd := match fs.cwd(a) { .Ok(p) => p, .Err(_) => { return .Err(.InvalidPath); } };
+    project := try joined(a, cwd.asStr(), self.directory);
+    local := try joined(a, project.asStr(), "node_modules/.bin/tailwindcss");
+    if (fs.exists(a, local.asStr())) return .Ok(local);
+    file := try joined(a, project.asStr(), self.lockFile);
+    if (!fs.exists(a, file.asStr())) return .Err(.MissingCli);
+    lock := match fs.readFile(a, file.asStr()) { .Ok(b) => b, .Err(_) => { return .Err(.MissingLock); } };
+    pin := match parse(a, lock.asStr(), self.platform) { .Some(p) => p, .None => { return .Err(.BadPin); } };
+    if (self.platform == "windows-x64") return .Err(.BadPin);
+    return cached(a, &pin, self.platform);
+  }
+
   pub fn build(self: &Self, a: AllocRef) -> Result<bool, BuildError> {
-    local: str = "node_modules/.bin/tailwindcss";
-    path := match fs.joinPath(a, self.directory, local) { .Ok(p) => p, .Err(_) => { return .Err(.InvalidPath); }, };
-    if (!fs.exists(a, path.asStr())) return .Err(.MissingCli);
-    return self.compile(a, local);
+    exe := try self.executable(a);
+    return self.compile(a, exe.asStr());
+  }
+
+  pub fn watch(self: &Self, a: AllocRef) -> Result<Watcher, BuildError> {
+    exe := try self.executable(a);
+    try self.compile(a, exe.asStr());
+    command := Command.new(a, exe.asStr());
+    args: [5]str = { "--input", self.input, "--output", self.output, "--watch=always" };
+    command.args(args);
+    command.cwd(self.directory);
+    child := match command.spawn() { .Ok(c) => c, .Err(_) => { return .Err(.LaunchFailed); } };
+    w: Watcher = { child };
+    return .Ok(w);
   }
 
   // Verify a pre-provisioned standalone CLI every time. Absolute paths avoid

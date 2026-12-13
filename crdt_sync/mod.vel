@@ -1,0 +1,479 @@
+// Silk protocol v1. Keep each delta in wire form so an exchange only copies
+// bytes once and a history view can skip unrelated objects.
+import std.collections.slice { sortBy }
+import std.collections.hashmap { HashMap }
+import std.mem.ops { Ordering }
+import crdt { DeltaId, CausalGraph, Frontier, Map, Apply }
+import crdt.codec { VERSION, Reader, writeId, number }
+import crdt_text { decodeChar }
+import crdt_text.rich { RichText }
+import crdt_text as plain
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+
+pub const PROTOCOL: u64 = 1;
+pub enum Applied { Added, Known, Missing, Invalid }
+
+fn flag(r: &mut Reader) -> bool {
+  return match r.byte() { .Some(v) => v <= 1, .None => false };
+}
+
+fn operation(r: &mut Reader, expected: DeltaId) -> Option<u64> {
+  tag := match r.byte() { .Some(v) => v, .None => { return .None; }, };
+  obj := match r.number() { .Some(v) => v, .None => { return .None; }, };
+  if (tag == 2) {
+    n := match r.number() { .Some(v) => v, .None => { return .None; }, };
+    if (n == 0 || n > (u64)(r.left() / 4)) return .None;
+    for (i: u64 = 0; i < n; i++) {
+      id := match r.id() { .Some(v) => v, .None => { return .None; }, };
+      if (id.lamport == 0 || id.lamport >= expected.lamport) return .None;
+      start := match r.number() { .Some(v) => v, .None => { return .None; }, };
+      len := match r.number() { .Some(v) => v, .None => { return .None; }, };
+      if (len == 0 || start > ~(u64)0 - len) return .None;
+    }
+    return .Some(obj);
+  }
+  id := match r.id() { .Some(v) => v, .None => { return .None; }, };
+  if (!id.same(expected)) return .None;
+  if (tag == 1 || tag == 3) {
+    if (tag == 3 && (match r.number() { .Some(v) => v > 0xffffffffULL, .None => true })) return .None;
+    for (i: usize = 0; i < 2; i++) {
+      ch := match decodeChar(r) { .Some(v) => v, .None => { return .None; }, };
+      if (ch.id.lamport >= id.lamport || (tag == 3 && !flag(r))) return .None;
+    }
+    remove: u8 = 0;
+    if (tag == 3) remove = match r.byte() { .Some(v) => v, .None => { return .None; }, };
+    bytes := match r.data() { .Some(v) => v, .None => { return .None; }, };
+    if (tag == 1 && (bytes.len == 0 || !plain.validUtf8(bytes))) return .None;
+    if (remove > 1 || (remove == 1 && bytes.len != 0)) return .None;
+  } else if (tag == 4) {
+    if (match r.data() { .Some(_) => false, .None => true }) return .None;
+    value := match r.data() { .Some(v) => v, .None => { return .None; }, };
+    remove := match r.byte() { .Some(v) => v, .None => { return .None; }, };
+    if (remove > 1 || (remove == 1 && value.len != 0)) return .None;
+    n := match r.number() { .Some(v) => v, .None => { return .None; }, };
+    if (n > (u64)(r.left() / 2)) return .None;
+    for (i: u64 = 0; i < n; i++) {
+      parent := match r.id() { .Some(v) => v, .None => { return .None; }, };
+      if (parent.lamport == 0 || parent.lamport >= id.lamport) return .None;
+    }
+  } else return .None;
+  return .Some(obj);
+}
+
+struct Delta {
+  id: DeltaId,
+  start: usize,
+  ops: usize,
+  end: usize,
+  count: u64,
+}
+
+fn scan(r: &mut Reader, parents: &mut Vec<DeltaId>) -> Result<Option<Delta>, AllocError> {
+  size := r.left();
+  version := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  id := match r.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (version != VERSION || id.actor == 0 || id.lamport == 0) return .Ok(.None);
+  n := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (n > (u64)(r.left() / 2)) return .Ok(.None);
+  parents.clear();
+  for (i: u64 = 0; i < n; i++) {
+    p := match r.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (p.lamport == 0 || p.lamport >= id.lamport) return .Ok(.None);
+    try parents.push(p);
+  }
+  count := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (count == 0 || count > (u64)r.left() || count - 1 > ~(u64)0 - id.lamport) return .Ok(.None);
+  ops := size - r.left();
+  for (i: u64 = 0; i < count; i++) {
+    if (match operation(r, DeltaId.make(id.lamport + i, id.actor)) { .Some(_) => false, .None => true }) return .Ok(.None);
+  }
+  d: Delta = { id, 0, ops, size - r.left(), count };
+  return .Ok(.Some(d));
+}
+
+pub owned struct Document {
+  alloc: AllocRef,
+  actor: u64,
+  clock: u64,
+  graph: CausalGraph,
+  heads: Frontier,
+  bytes: ByteBuf,
+  deltas: Vec<Delta>,
+  pending: ByteBuf,
+  count: u64,
+  parents: Vec<DeltaId>,
+}
+
+impl Document {
+  pub fn make(a: AllocRef, actor: u64) -> Self {
+    doc: Document = {
+      a, actor, 0, CausalGraph.make(a), Frontier.make(a), ByteBuf.new(a),
+      Vec<Delta>.new(a), ByteBuf.new(a), 0, Vec<DeltaId>.new(a)
+    };
+    return doc;
+  }
+  pub fn frontier(self: &Self) -> &[DeltaId] { return self.heads.tips(); }
+  pub fn deltaCount(self: &Self) -> usize { return self.deltas.len(); }
+  pub fn hasPending(self: &Self) -> bool { return self.count > 0; }
+  pub fn delta(self: &Self, seq: usize) -> Option<str> {
+    if (seq >= self.deltaCount()) return .None;
+    d := self.deltas.asSlice()[seq];
+    return .Some(self.bytes.asStr()[d.start..d.end]);
+  }
+  pub fn idAt(self: &Self, seq: usize) -> Option<DeltaId> { return self.graph.idAt(seq); }
+  pub fn nextId(self: &Self) -> Option<DeltaId> {
+    if (self.actor == 0 || self.count >= ~(u64)0 - self.clock) return .None;
+    return .Some(DeltaId.make(self.clock + self.count + 1, self.actor));
+  }
+  pub fn stage(self: &mut Self, packet: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    r := Reader.make(packet);
+    if (match operation(&mut r, id) { .Some(_) => false, .None => true }) return .Ok(false);
+    if (r.left() != 0) return .Ok(false);
+    try self.pending.pushStr(packet);
+    self.count++;
+    return .Ok(true);
+  }
+
+  fn record(self: &mut Self, d: Delta, packet: str) -> Result<Applied, AllocError> {
+    match self.graph.seqOf(d.id) {
+      .Some(index) => {
+        old := self.deltas.asSlice()[index];
+        if (!text.eq(self.bytes.asStr()[old.start..old.end], packet)) return .Ok(.Invalid);
+        return .Ok(.Known);
+      },
+      .None => {},
+    };
+    parents := self.parents.asSlice();
+    if (!self.graph.containsAll(parents)) return .Ok(.Missing);
+    try self.heads.reserveTip();
+    try self.deltas.reserve(1);
+    try self.bytes.reserve(packet.len);
+    try self.graph.add(d.id, parents);
+    try self.heads.advance(parents, d.id);
+    entry := d;
+    entry.start = self.bytes.len();
+    entry.ops += entry.start;
+    entry.end += entry.start;
+    try self.bytes.pushStr(packet);
+    try self.deltas.push(entry);
+    high := d.id.lamport + (d.count - 1);
+    if (high > self.clock) self.clock = high;
+    return .Ok(.Added);
+  }
+
+  pub fn commit(self: &mut Self) -> Result<bool, AllocError> {
+    if (!self.hasPending()) return .Ok(false);
+    id := DeltaId.make(self.clock + 1, self.actor);
+    out := ByteBuf.new(self.alloc);
+    try number(&mut out, VERSION);
+    try writeId(&mut out, id);
+    tips := self.heads.tips();
+    try number(&mut out, (u64)tips.len);
+    self.parents.clear();
+    for (i: usize = 0; i < tips.len; i++) {
+      try writeId(&mut out, tips[i]);
+      try self.parents.push(tips[i]);
+    }
+    try number(&mut out, self.count);
+    at := out.len();
+    try out.pushStr(self.pending.asStr());
+    d: Delta = { id, 0, at, out.len(), self.count };
+    if ((try self.record(d, out.asStr())) != Applied.Added) return .Ok(false);
+    self.pending.clear();
+    self.count = 0;
+    return .Ok(true);
+  }
+
+  pub fn apply(self: &mut Self, packet: str) -> Result<Applied, AllocError> {
+    try self.commit();
+    r := Reader.make(packet);
+    d := match try scan(&mut r, &mut self.parents) { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (r.left() != 0) return .Ok(.Invalid);
+    return self.record(d, packet);
+  }
+
+  fn selected(self: &Self, tips: &[DeltaId]) -> Result<Option<Vec<u8>>, AllocError> {
+    flags := try Vec<u8>.withCapacity(self.alloc, self.deltaCount());
+    for (i: usize = 0; i < self.deltaCount(); i++) try flags.push(0);
+    if (!self.graph.mark(tips[..0], tips, flags.asMutSlice())) return .Ok(.None);
+    return .Ok(.Some(flags));
+  }
+
+  pub fn checkout(self: &Self, tips: &[DeltaId], actor: u64) -> Result<Option<Self>, AllocError> {
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    past := Document.make(self.alloc, actor);
+    for (i: usize = 0; i < flags.len(); i++) {
+      if (flags.asSlice()[i] == 0) continue;
+      d := self.deltas.asSlice()[i];
+      if ((try past.apply(self.bytes.asStr()[d.start..d.end])) != Applied.Added) return .Ok(.None);
+    }
+    return .Ok(.Some(past));
+  }
+
+  fn replay<T>(self: &Self, object: u64, tips: &[DeltaId], target: &mut T) -> Result<bool, AllocError> {
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(false); }, };
+    for (i: usize = 0; i < flags.len(); i++) {
+      if (flags.asSlice()[i] == 0) continue;
+      d := self.deltas.asSlice()[i];
+      r := Reader.make(self.bytes.asStr()[d.ops..d.end]);
+      for (j: u64 = 0; j < d.count; j++) {
+        start := r.remaining();
+        obj := match operation(&mut r, DeltaId.make(d.id.lamport + j, d.id.actor)) {
+          .Some(v) => v, .None => { return .Ok(false); },
+        };
+        if (obj != object) continue;
+        packet := start[..start.len - r.left()];
+        static if (Type.same<T, Map>()) {
+          if (packet[0] == 4 && (try target.apply(packet)) == Apply.Invalid) return .Ok(false);
+        } else {
+          if (packet[0] == 4) continue;
+          status := try target.apply(packet);
+          if (status == plain.Apply.Invalid || status == plain.Apply.Missing) return .Ok(false);
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn textAt(self: &Self, object: u64, tips: &[DeltaId]) -> Result<Option<RichText>, AllocError> {
+    t := RichText.make(self.alloc, object);
+    if (!(try self.replay<RichText>(object, tips, &mut t))) return .Ok(.None);
+    return .Ok(.Some(t));
+  }
+  pub fn mapAt(self: &Self, object: u64, tips: &[DeltaId]) -> Result<Option<Map>, AllocError> {
+    m := Map.make(self.alloc, object);
+    if (!(try self.replay<Map>(object, tips, &mut m))) return .Ok(.None);
+    return .Ok(.Some(m));
+  }
+}
+
+fn byId(a: &Delta, b: &Delta) -> Ordering {
+  if (a.id.before(b.id)) return .Less;
+  if (b.id.before(a.id)) return .Greater;
+  return .Equal;
+}
+
+// Validate the complete batch before changing the log. A Lamport sort is
+// sufficient to topologically order a batch whose parents arrive late.
+fn receiveDeltas(doc: &mut Document, input: &mut Reader) -> Result<bool, AllocError> {
+  n := match input.number() { .Some(v) => v, .None => { return .Ok(false); }, };
+  if (n > (u64)(input.left() / 5)) return .Ok(false);
+  bytes := input.remaining();
+  batch := Vec<Delta>.new(doc.alloc);
+  ids := HashMap<DeltaId, usize>.new(doc.alloc);
+  sort := false;
+  for (i: u64 = 0; i < n; i++) {
+    pos := bytes.len - input.left();
+    d := match try scan(input, &mut doc.parents) { .Some(v) => v, .None => { return .Ok(false); }, };
+    d.start = pos;
+    d.end += pos;
+    d.ops += pos;
+    packet := bytes[d.start..d.end];
+    match doc.graph.seqOf(d.id) {
+      .Some(k) => {
+        old := doc.deltas.asSlice()[k];
+        if (!text.eq(packet, doc.bytes.asStr()[old.start..old.end])) return .Ok(false);
+        continue;
+      },
+      .None => {},
+    };
+    match ids.get(&d.id) {
+      .Some(k) => {
+        old := batch.asSlice()[*k];
+        if (!text.eq(packet, bytes[old.start..old.end])) return .Ok(false);
+        continue;
+      },
+      .None => {},
+    };
+    parents := doc.parents.asSlice();
+    for (j: usize = 0; j < parents.len; j++) {
+      if (!ids.contains(&parents[j]) && (match doc.graph.seqOf(parents[j]) { .None => true, .Some(_) => false })) sort = true;
+    }
+    try ids.insert(d.id, batch.len());
+    try batch.push(d);
+  }
+  if (input.left() != 0) return .Ok(false);
+  if (sort) {
+    // All parents must be known locally or included in this batch.
+    for (i: usize = 0; i < batch.len(); i++) {
+      d := batch.asSlice()[i];
+      r := Reader.make(bytes[d.start..d.end]);
+      try scan(&mut r, &mut doc.parents);
+      parents := doc.parents.asSlice();
+      for (j: usize = 0; j < parents.len; j++) {
+        if (!ids.contains(&parents[j]) && (match doc.graph.seqOf(parents[j]) { .None => true, .Some(_) => false })) return .Ok(false);
+      }
+    }
+    sortBy<Delta>(batch.asMutSlice(), byId);
+  }
+  for (i: usize = 0; i < batch.len(); i++) {
+    d := batch.asSlice()[i];
+    if ((try doc.apply(bytes[d.start..d.end])) != Applied.Added) return .Ok(false);
+  }
+  return .Ok(true);
+}
+
+pub struct Client {
+  doc: u64,
+  cursor: usize,
+  sent: usize,
+  completed: u64,
+  waiting: bool,
+}
+impl Client {
+  pub fn make(doc: u64) -> Self {
+    c: Client = { doc, 0, 0, 0, false };
+    return c;
+  }
+  pub fn exchanges(self: &Self) -> u64 { return self.completed; }
+  pub fn unsent(self: &Self, doc: &Document) -> usize {
+    if (self.cursor >= doc.deltaCount()) return 0;
+    return doc.deltaCount() - self.cursor;
+  }
+  pub fn hasUnsent(self: &Self, doc: &Document) -> bool {
+    return self.unsent(doc) > 0 || doc.hasPending();
+  }
+
+  pub fn request(self: &mut Self, doc: &mut Document) -> Result<ByteBuf, AllocError> {
+    try doc.commit();
+    out := ByteBuf.new(doc.alloc);
+    try number(&mut out, PROTOCOL);
+    try number(&mut out, self.doc);
+    count := doc.deltaCount();
+    tips := doc.frontier();
+    extra: u64 = 0;
+    for (n := count; n > 0; n >>= 1) extra++;
+    try number(&mut out, (u64)tips.len + extra);
+    for (i: usize = 0; i < tips.len; i++) try writeId(&mut out, tips[i]);
+    back: usize = 1;
+    for (i: u64 = 0; i < extra; i++) {
+      try writeId(&mut out, doc.deltas.asSlice()[count - back].id);
+      back <<= 1;
+    }
+    if (self.cursor > count) self.cursor = 0;
+    try number(&mut out, (u64)(count - self.cursor));
+    if (self.cursor < count) {
+      pos := doc.deltas.asSlice()[self.cursor].start;
+      try out.pushStr(doc.bytes.asStr()[pos..]);
+    }
+    self.sent = count;
+    self.waiting = true;
+    return .Ok(out);
+  }
+
+  pub fn receive(self: &mut Self, doc: &mut Document, response: str) -> Result<bool, AllocError> {
+    if (!self.waiting || self.sent > doc.deltaCount()) return .Ok(false);
+    r := Reader.make(response);
+    if (match r.number() { .Some(v) => v != PROTOCOL, .None => true }) return .Ok(false);
+    try doc.commit();
+    before := doc.deltaCount();
+    if (!(try receiveDeltas(doc, &mut r))) return .Ok(false);
+    // Edits made while the response was in flight still need sending.
+    self.cursor = before == self.sent ? doc.deltaCount() : self.sent;
+    self.completed++;
+    self.waiting = false;
+    return .Ok(true);
+  }
+}
+
+pub fn requestDoc(request: str) -> Option<u64> {
+  r := Reader.make(request);
+  if (match r.number() { .Some(v) => v != PROTOCOL, .None => true }) return .None;
+  return r.number();
+}
+
+pub fn respond(doc: &mut Document, docId: u64, request: str) -> Result<Option<ByteBuf>, AllocError> {
+  r := Reader.make(request);
+  if (match r.number() { .Some(v) => v != PROTOCOL, .None => true }) return .Ok(.None);
+  if (match r.number() { .Some(v) => v != docId, .None => true }) return .Ok(.None);
+  count := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (count > (u64)(r.left() / 2)) return .Ok(.None);
+  peer := r;
+  for (i: u64 = 0; i < count; i++) {
+    if (match r.id() { .Some(_) => false, .None => true }) return .Ok(.None);
+  }
+  try doc.commit();
+  if (!(try receiveDeltas(doc, &mut r))) return .Ok(.None);
+  // Current clients list the sorted tips first. When all the server tips
+  // are present we can acknowledge a poll without walking the history.
+  tips := doc.frontier();
+  matched: usize = 0;
+  known := Vec<DeltaId>.new(doc.alloc);
+  for (i: u64 = 0; i < count; i++) {
+    id := match peer.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (matched < tips.len && tips[matched].same(id)) matched++;
+    if (match doc.graph.seqOf(id) { .Some(_) => true, .None => false }) try known.push(id);
+  }
+  out := ByteBuf.new(doc.alloc);
+  try number(&mut out, PROTOCOL);
+  if (matched == tips.len) {
+    try number(&mut out, 0);
+    return .Ok(.Some(out));
+  }
+  covered := match try doc.selected(known.asSlice()) { .Some(v) => v, .None => { return .Ok(.None); }, };
+  flags := covered.asSlice();
+  missing: u64 = 0;
+  for (i: usize = 0; i < flags.len; i++) if (flags[i] == 0) missing++;
+  try number(&mut out, missing);
+  for (i: usize = 0; i < flags.len; i++) {
+    if (flags[i] != 0) continue;
+    d := doc.deltas.asSlice()[i];
+    try out.pushStr(doc.bytes.asStr()[d.start..d.end]);
+  }
+  return .Ok(.Some(out));
+}
+
+pub owned struct MemoryServer {
+  alloc: AllocRef,
+  docs: Vec<Document>,
+  index: HashMap<u64, usize>,
+  handled: u64,
+  pub online: bool,
+}
+impl MemoryServer {
+  pub fn make(a: AllocRef) -> Self {
+    server: MemoryServer = { a, Vec<Document>.new(a), HashMap<u64, usize>.new(a), 0, true };
+    return server;
+  }
+  pub fn requests(self: &Self) -> u64 { return self.handled; }
+  pub fn find(self: &Self, doc: u64) -> Option<&Document> {
+    return match self.index.get(&doc) {
+      .Some(v) => self.docs.get(*v), .None => .None,
+    };
+  }
+  pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>, AllocError> {
+    if (!self.online) return .Ok(.None);
+    id := match requestDoc(request) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    match self.index.get(&id) {
+      .Some(v) => {
+        slot := *v;
+        response := match try respond(&mut self.docs.asMutSlice()[slot], id, request) {
+          .Some(b) => b, .None => { return .Ok(.None); },
+        };
+        self.handled++;
+        return .Ok(.Some(response));
+      },
+      .None => {},
+    };
+    doc := Document.make(self.alloc, 0);
+    response := match try respond(&mut doc, id, request) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    try self.docs.reserve(1);
+    try self.index.insert(id, self.docs.len());
+    try self.docs.push(doc);
+    self.handled++;
+    return .Ok(.Some(response));
+  }
+}
+
+impl Client {
+  pub fn sync(self: &mut Self, doc: &mut Document, server: &mut MemoryServer) -> Result<bool, AllocError> {
+    req := try self.request(doc);
+    res := match try server.handle(req.asStr()) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.receive(doc, res.asStr());
+  }
+}

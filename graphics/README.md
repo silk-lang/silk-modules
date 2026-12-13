@@ -25,7 +25,17 @@ All pixel APIs share row-major premultiplied `0xRRGGBBAA` words. The numeric val
 - [Bounds](bounds.vel) finds quadratic and cubic Bézier extrema after transforming the controls. Ellipse bounds use the two transformed radii. These functions accept singular transforms and return `.None` for invalid or unrepresentable bounds.
 - [Math](math.vel) supplies paired sine/cosine, atan2, square root and scaled length for geometry. Trigonometric functions take radians. Reduce large degree values with `radians` before calling them. These approximations target graphics precision, including a binary64 period reduction for very large radian arguments.
 - [Compositing](color.vel) includes exact nearest-byte opacity, source-over and the Porter-Duff source operators. [Filters](filter.vel) cover rectangular flood, translation, custom 4×5 color matrices, saturation, hue rotation, luminance-to-alpha, erosion, dilation and Gaussian blur. Filters infer height from length and width. A flood clears pixels outside its half-open rectangle. Morphology and blur work in place with a separate scratch slice of at least `max(width,height)` words. Pixels beyond image boundaries are transparent. Blur uses a quantized Gaussian below σ=2 and three sliding box passes above it. Supported σ ranges from 0 to 1,000,000.
-- [PNG encoding](png.vel) writes straight-alpha RGBA8 with perceptual sRGB intent. `encodedSize(w,h)` gives the exact output length or zero on invalid dimensions. `encodePixels` validates both slices before writing. It emits uncompressed DEFLATE blocks directly into the destination to avoid a temporary copy. Use [codec](../codec) for PNG decoding. JPEG, GPU rendering, full path stroking and the rest of the upstream filters are outside this subset.
+- [PNG encoding](png.vel) writes straight-alpha RGBA8 with perceptual sRGB intent. `encodedSize(w,h)` gives the exact output length or zero on invalid dimensions. `encodePixels` validates both slices before writing. It emits uncompressed DEFLATE blocks directly into the destination to avoid a temporary copy. Use [codec](../codec) for PNG decoding. GPU rendering, retained UI scenes, the graphics editor, full path stroking, lighting and turbulence remain outside this subset.
+
+## Blending and image effects
+
+[Blending](blend.vel) implements all 16 CSS blend modes on premultiplied bytes, including hue, saturation, color and luminosity. Pass `true` for source-over compositing or `false` to preserve the input alpha. `arithmetic` applies four coefficients to normalized channels and clamps color to the new alpha.
+
+[Filters](filter.vel) also include the following operations from `graphics/modules/vector/src/filter.silk`.
+
+- `ComponentTransfer.identity()` provides four byte lookup tables for straight RGBA. Assign `Transfer.linear`, `Transfer.gamma` or `Transfer.table(values, discrete)` to individual channels. Apply with `pixel` to premultiplied data.
+- `convert(pixels, linear)` converts in place between sRGB and linear light. It memoizes channel and alpha pairs in 128 KiB of stack storage. Conversion to 8-bit linear values can lose dark shades.
+- `tile` repeats a half-open source rectangle, `displacementMap` uses separate X and Y scales and map channels, and `convolveMatrix` supports rectangular kernels, explicit targets, divisor, bias, alpha preservation and duplicate, wrap or transparent edges. Use distinct, equal-sized input and output buffers. For convolution the region also bounds the source samples and output beyond it clears to transparent black.
 
 ## Texture packing
 

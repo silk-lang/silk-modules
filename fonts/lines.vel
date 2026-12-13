@@ -1,0 +1,175 @@
+// Adapted from Silk font-raster/src/lines.silk. Hash collisions form
+// chains so a live handle survives unrelated insertions. An intrusive
+// free list retains storage without allocating during frame eviction.
+import fonts { Font, Plan, ShapeError }
+import fonts.run_buffer { Buffer }
+import std.hash { Hasher128 }
+import std.collections.hashmap { HashMap }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+pub struct ShapedGlyph {
+  pub glyph: usize,
+  pub cluster: usize,
+  pub xAdvance: i32,
+  pub yAdvance: i32,
+  pub xOffset: i32,
+  pub yOffset: i32,
+}
+
+pub struct LineId {
+  pub index: usize,
+  pub generation: u64,
+}
+
+pub struct LineStats { pub hits: u64, pub misses: u64 }
+
+owned struct Line {
+  glyphs: Vec<ShapedGlyph>,
+  text: ByteBuf,
+  font: u32,
+  hash: u64,
+  generation: u64,
+  lastUsed: u64,
+  live: bool,
+  advance: i64,
+  next: usize,
+}
+
+pub owned struct LineCache {
+  alloc: AllocRef,
+  heads: HashMap<u64, usize>,
+  lines: Vec<Line>,
+  free: usize,
+  count: usize,
+  frame: u64,
+  buffer: Buffer<'static>,
+  counters: LineStats,
+}
+
+impl LineCache {
+  pub fn new(a: AllocRef) -> Self {
+    cache: Self = {
+      .alloc = a, .heads = HashMap<u64, usize>.new(a),
+      .lines = Vec<Line>.new(a), .buffer = Buffer.new(a),
+    };
+    return cache;
+  }
+
+  pub fn len(self: &Self) -> usize { return self.count; }
+  pub fn stats(self: &Self) -> LineStats { return self.counters; }
+
+  pub fn beginFrame(self: &mut Self) -> usize {
+    self.frame++;
+    before := self.count;
+    lines := self.lines.asMutSlice();
+    for (i: usize = 0; i < lines.len; i++) {
+      if (!lines[i].live || self.frame - lines[i].lastUsed <= 1) continue;
+      hash := lines[i].hash;
+      next := lines[i].next;
+      remove := false;
+      match self.heads.getMut(&hash) {
+        .Some(first) => {
+          if (*first == i + 1) {
+            *first = next;
+            remove = next == 0;
+          } else {
+            prev := *first - 1;
+            while (lines[prev].next != i + 1) prev = lines[prev].next - 1;
+            lines[prev].next = next;
+          }
+        },
+        .None => {},
+      };
+      if (remove) { _ := self.heads.remove(&hash); }
+      lines[i].live = false;
+      lines[i].generation++;
+      lines[i].next = self.free;
+      self.free = i + 1;
+      self.count--;
+    }
+    return before - self.count;
+  }
+
+  pub fn valid(self: &Self, id: LineId) -> bool {
+    if (id.index >= self.lines.len()) return false;
+    l := &self.lines.asSlice()[id.index];
+    return l.live && l.generation == id.generation;
+  }
+
+  pub fn glyphs(self: &Self, id: LineId) -> &[ShapedGlyph] {
+    if (!self.valid(id)) {
+      empty: &[ShapedGlyph] = {};
+      return empty;
+    }
+    return self.lines.asSlice()[id.index].glyphs.asSlice();
+  }
+
+  pub fn advance(self: &Self, id: LineId) -> i64 {
+    return self.valid(id) ? self.lines.asSlice()[id.index].advance : 0;
+  }
+
+  pub fn shape(self: &mut Self, face: &Font, font: u32, text: str) -> Result<LineId, ShapeError> {
+    return self.lookup(face, .None, font, text);
+  }
+
+  pub fn shapeWithPlan(self: &mut Self, face: &Font, plan: &Plan, font: u32, text: str) -> Result<LineId, ShapeError> {
+    return self.lookup(face, .Some(plan), font, text);
+  }
+
+  fn lookup(self: &mut Self, face: &Font, plan: Option<&Plan>, font: u32, text: str) -> Result<LineId, ShapeError> {
+    hasher := Hasher128.seeded((u64)font);
+    hasher.writeLenPrefixed(text);
+    hash := hasher.finish64();
+    first := match self.heads.get(&hash) { .Some(p) => *p, .None => (usize)0, };
+    link := first;
+    while (link != 0) {
+      line := &mut self.lines.asMutSlice()[link - 1];
+      if (font == line.font && line.text.eqStr(text)) {
+        line.lastUsed = self.frame;
+        self.counters.hits++;
+        id: LineId = { link - 1, line.generation };
+        return .Ok(id);
+      }
+      link = line.next;
+    }
+    self.counters.misses++;
+    self.buffer.clear();
+    try self.buffer.pushStr(text);
+    result := match plan {
+      .Some(p) => self.buffer.shapeWithPlan(face, p),
+      .None => self.buffer.shape(face),
+    };
+    run := try result;
+    if (!run.successful) return .Err(.WorkLimit);
+    if (self.free == 0) {
+      slot: Line = { .text = ByteBuf.new(self.alloc), .glyphs = Vec<ShapedGlyph>.new(self.alloc) };
+      match self.lines.push(slot) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+      self.free = self.lines.len();
+    }
+    index := self.free - 1;
+    line := &mut self.lines.asMutSlice()[index];
+    line.glyphs.clear();
+    line.text.clear();
+    match line.text.pushStr(text) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    glyphs := self.buffer.glyphData();
+    match line.glyphs.reserve(glyphs.len) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    for (i: usize = 0; i < glyphs.len; i++) {
+      g := glyphs[i];
+      v: ShapedGlyph = { g.id, g.cluster, g.xAdvance, g.yAdvance, g.xOffset, g.yOffset };
+      match line.glyphs.push(v) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    }
+    match self.heads.insert(hash, index + 1) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    self.free = line.next;
+    line.next = first;
+    line.font = font;
+    line.hash = hash;
+    line.lastUsed = self.frame;
+    line.live = true;
+    line.advance = run.xAdvance;
+    self.count++;
+    id: LineId = { index, line.generation };
+    return .Ok(id);
+  }
+}

@@ -1,0 +1,302 @@
+// The synchronous part of Loom's runtime, driven by a host clock.
+// All handlers observe one model snapshot per event. Messages they produce
+// are delivered in order, followed by any messages emitted by update().
+import loom { Html }
+import loom.diff { textKey }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops
+
+pub enum Error { OutOfMemory, ClockReversed, CascadeLimit, DuplicateTimer }
+pub enum Kind {
+  Every, AnimationFrame, Shortcut, CloseRequested, MenuAction,
+  FileDrag, WindowFocus, Resize, Scale, Location, Appearance,
+}
+pub enum Drag { Enter, Over, Leave, Drop }
+
+pub struct Event<'a> {
+  pub kind: Kind,
+  pub timeNs: u64,
+  pub key: str<'a>,
+  pub modifiers: u32,
+  pub path: str<'a>,
+  pub root: u32,
+  pub scale: f32,
+  pub width: f32,
+  pub height: f32,
+  pub focused: bool,
+  pub dark: bool,
+  pub action: u32,
+  pub drag: Drag,
+  pub x: f32,
+  pub y: f32,
+  pub files: &'a [str<'a>],
+};
+
+pub fn printable(key: str) -> bool {
+  if (key.len == 0) return false;
+  b := key[0];
+  if (b < 128) return key.len == 1 && b >= 32 && b != 127;
+  return key.len == (b < 224 ? 2 : b < 240 ? 3 : 4);
+}
+
+struct Binding {
+  kind: Kind,
+  key: u64,
+  token: u64,
+  period: u64,
+  deadline: u64,
+};
+
+pub owned struct Subscriptions {
+  records: Vec<Binding>,
+  timers: HashMap<u64, usize>,
+  error: Option<Error>,
+};
+
+pub fn shortcutHash(key: str, modifiers: u32) -> u64 {
+  return textKey(key) ^ ((u64)modifiers * (u64)0x9e3779b97f4a7c15ULL);
+}
+
+impl Subscriptions {
+  pub fn make(a: AllocRef) -> Self {
+    s: Self = { .records = Vec<Binding>.new(a), .timers = HashMap<u64, usize>.new(a), .error = Option<Error>.None };
+    return s;
+  }
+
+  fn add(self: &mut Self, kind: Kind, key: u64, token: u64, period: u64) {
+    binding: Binding = { kind, key, token, period, 0 };
+    match self.records.push(binding) {
+      .Ok(_) => {},
+      .Err(_) => { self.error = .Some(Error.OutOfMemory); },
+    };
+  }
+
+  pub fn every(self: &mut Self, key: str, periodNs: u64, token: u64) {
+    if (periodNs == 0) return;
+    id := textKey(key);
+    match self.timers.insert(id, self.records.len()) {
+      .Ok(old) => {
+        match old {
+          .Some(_) => { self.error = .Some(Error.DuplicateTimer); },
+          .None => { self.add(Kind.Every, id, token, periodNs); },
+        };
+      },
+      .Err(_) => { self.error = .Some(Error.OutOfMemory); },
+    };
+  }
+
+  pub fn shortcut(self: &mut Self, key: str, modifiers: u32, token: u64) {
+    self.add(Kind.Shortcut, shortcutHash(key, modifiers), token, 0);
+  }
+
+  pub fn listen(self: &mut Self, kind: Kind, token: u64) {
+    if (kind != Kind.Every && kind != Kind.Shortcut) self.add(kind, 0, token, 0);
+  }
+
+  pub fn clear(self: &mut Self) {
+    self.records.clear();
+    self.timers.clear();
+    self.error = .None;
+  }
+
+  pub fn activate(self: &mut Self, next: &mut Self, now: u64) -> Result<bool, Error> {
+    match next.error { .Some(e) => { return .Err(e); }, .None => {} };
+    next.refresh(self, now);
+    ops.swap<Subscriptions>(self, next);
+    return .Ok(true);
+  }
+
+  // Preserve cadence when a render reorders subscriptions. An interval
+  // change or a new key starts a fresh period. Zero means no representable
+  // future instant, including when now is the last tick of the clock.
+  fn refresh(self: &mut Self, old: &Self, now: u64) {
+    items := self.records.asMutSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      if (items[i].kind != Kind.Every) continue;
+      match old.timers.get(&items[i].key) {
+        .Some(index) => {
+          prior := old.records.asSlice()[*index];
+          if (prior.period == items[i].period) {
+            items[i].deadline = prior.deadline;
+            continue;
+          }
+        },
+        .None => {},
+      };
+      if (items[i].period <= ~(u64)0 - now) items[i].deadline = now + items[i].period;
+    }
+  }
+}
+
+pub owned struct Inbox<M> {
+  queue: Vec<Option<M>>,
+  path: ByteBuf,
+  navigated: bool,
+  failed: bool,
+};
+
+impl<M> Inbox<M> {
+  pub fn send(self: &mut Self, msg: M) {
+    match self.queue.push(.Some(msg)) { .Ok(_) => {}, .Err(_) => { self.failed = true; } };
+  }
+
+  // Only the last requested location in a round is committed.
+  pub fn navigate(self: &mut Self, path: str) {
+    self.path.clear();
+    match self.path.pushStr(path.len == 0 ? "/" : path) {
+      .Ok(_) => { self.navigated = true; },
+      .Err(_) => { self.failed = true; },
+    };
+  }
+}
+
+pub struct Program<A, M> {
+  pub update: *fn(&mut A, M, &mut Inbox<M>),
+  pub subscriptions: *fn(&A, &mut Subscriptions),
+  pub handle: *fn(&A, u64, &Event) -> Option<M>,
+  pub view: *fn(&A, &mut Html),
+};
+
+pub owned struct Runtime<A, M> {
+  state: A,
+  app: Program<A, M>,
+  inbox: Inbox<M>,
+  current: Vec<Option<M>>,
+  active: Subscriptions,
+  next: Subscriptions,
+  location: ByteBuf,
+  clock: u64,
+};
+
+impl<A, M> Runtime<A, M> {
+  pub fn mount(a: AllocRef, state: A, app: Program<A, M>, now: u64, path: str) -> Result<Self, Error> {
+    inbox: Inbox<M> = {
+      .queue = Vec<Option<M>>.new(a), .path = ByteBuf.new(a), .navigated = false, .failed = false,
+    };
+    rt: Self = {
+      .state = state, .app = app, .inbox = inbox, .current = Vec<Option<M>>.new(a),
+      .active = Subscriptions.make(a), .next = Subscriptions.make(a),
+      .location = ByteBuf.new(a), .clock = now,
+    };
+    try rt.collect();
+    try rt.navigate(path);
+    return .Ok(rt);
+  }
+
+  pub fn model(self: &Self) -> &A { return &self.state; }
+  pub fn path(self: &Self) -> str { return self.location.asStr(); }
+  pub fn render(self: &Self, h: &mut Html) { (self.app.view)(&self.state, h); }
+
+  pub fn collect(self: &mut Self) -> Result<bool, Error> {
+    self.next.clear();
+    (self.app.subscriptions)(&self.state, &mut self.next);
+    return self.active.activate(&mut self.next, self.clock);
+  }
+
+  pub fn wants(self: &Self, kind: Kind) -> bool {
+    items := self.active.records.asSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      if (items[i].kind == kind) return true;
+    }
+    return false;
+  }
+
+  pub fn enqueue(self: &mut Self, ev: &Event) {
+    key: u64 = ev.kind == Kind.Shortcut ? shortcutHash(ev.key, ev.modifiers) : 0;
+    items := self.active.records.asSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      if (items[i].kind == ev.kind && items[i].key == key) {
+        match (self.app.handle)(&self.state, items[i].token, ev) {
+          .Some(msg) => { self.inbox.send(msg); }, .None => {},
+        };
+      }
+    }
+  }
+
+  pub fn settle(self: &mut Self) -> Result<usize, Error> {
+    count: usize = 0;
+    for (round: usize = 0; ; round++) {
+      if (self.inbox.failed) return .Err(Error.OutOfMemory);
+      if (self.inbox.navigated) {
+        ops.swap<ByteBuf>(&mut self.location, &mut self.inbox.path);
+        self.inbox.navigated = false;
+        ev: Event = { .kind = Kind.Location, .path = self.location.asStr() };
+        self.enqueue(&ev);
+      }
+      if (self.inbox.failed) return .Err(Error.OutOfMemory);
+      if (self.inbox.queue.isEmpty()) return .Ok(count);
+      if (round == 100) {
+        self.inbox.queue.clear();
+        return .Err(Error.CascadeLimit);
+      }
+      ops.swap<Vec<Option<M>>>(&mut self.inbox.queue, &mut self.current);
+      count += self.current.len();
+      for (i: usize = 0; i < self.current.len(); i++) {
+        match ops.take<M>(&mut self.current.asMutSlice()[i]) {
+          .Some(msg) => { (self.app.update)(&mut self.state, msg, &mut self.inbox); },
+          .None => {},
+        };
+      }
+      self.current.clear();
+      try self.collect();
+    }
+  }
+
+  pub fn post(self: &mut Self, msg: M) { self.inbox.send(msg); }
+
+  pub fn send(self: &mut Self, msg: M) -> Result<usize, Error> {
+    self.inbox.send(msg);
+    return self.settle();
+  }
+
+  pub fn navigate(self: &mut Self, path: str) -> Result<usize, Error> {
+    self.inbox.navigate(path);
+    return self.settle();
+  }
+
+  pub fn deliver(self: &mut Self, ev: &Event) -> Result<usize, Error> {
+    if (ev.kind == Kind.Location) return self.navigate(ev.path);
+    if (ev.kind == Kind.Every) return self.advance(ev.timeNs);
+    self.enqueue(ev);
+    return self.settle();
+  }
+
+  pub fn keyDown(self: &mut Self, key: str, modifiers: u32, repeat: bool, inInput: bool) -> Result<usize, Error> {
+    if (repeat || (inInput && modifiers == 0 && printable(key))) return self.settle();
+    event: Event = { .kind = Kind.Shortcut, .key = key, .modifiers = modifiers };
+    return self.deliver(&event);
+  }
+
+  pub fn nextDeadline(self: &Self) -> Option<u64> {
+    earliest: u64 = 0;
+    items := self.active.records.asSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      at := items[i].deadline;
+      if (at != 0 && (earliest == 0 || earliest > at)) earliest = at;
+    }
+    if (earliest == 0) return .None;
+    return .Some(earliest);
+  }
+
+  pub fn advance(self: &mut Self, now: u64) -> Result<usize, Error> {
+    if (now < self.clock) return .Err(Error.ClockReversed);
+    self.clock = now;
+    ev: Event = { .kind = Kind.Every, .timeNs = now };
+    items := self.active.records.asMutSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      at := items[i].deadline;
+      if (at == 0 || at > now) continue;
+      // Coalesce missed ticks without looping over the elapsed periods.
+      period := items[i].period;
+      wait := period - (now - at) % period;
+      items[i].deadline = wait <= ~(u64)0 - now ? now + wait : 0;
+      match (self.app.handle)(&self.state, items[i].token, &ev) {
+        .Some(msg) => { self.inbox.send(msg); }, .None => {},
+      };
+    }
+    return self.settle();
+  }
+}

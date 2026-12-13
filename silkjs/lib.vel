@@ -1,0 +1,188 @@
+// Port of silkjs-engine's source location and debug table utilities.
+// Adapted from QuickJS by Fabrice Bellard and Charlie Gordon. See LICENSE.quickjs.
+pub import utf8 { Decoded, encode, decode, SourceComments }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const NO_SOURCE_POSITION: u32 = 0xffffffffU;
+pub const FUNCTION_DEFINITION_PC: u32 = 0xffffffffU;
+pub struct PcSourcePosition { pub pc: u32, pub sourcePosition: u32 }
+pub struct SourceLocation { pub line: i32, pub column: i32 }
+pub struct SourcePair { pub legacy: SourceLocation, pub ecma: SourceLocation }
+pub enum Coordinates { Legacy, Ecma }
+
+fn scan(source: &[u8], start: usize, end: usize, base: SourcePair) -> SourcePair {
+  pair := base;
+  for (i := start; i < end; i++) {
+    c := source[i];
+    if (c == 10) {
+      pair.legacy.line++;
+      pair.legacy.column = 0;
+      if (i == 0 || source[i - 1] != 13) pair.ecma.line++;
+      pair.ecma.column = 0;
+    } else if (c < 128 || c >= 192) {
+      pair.legacy.column++;
+      if (c == 13 || (c == 226 && source.len - i >= 3 && source[i + 1] == 128
+          && (source[i + 2] == 168 || source[i + 2] == 169))) {
+        pair.ecma.line++;
+        pair.ecma.column = 0;
+      } else {
+        pair.ecma.column += c >= 240 ? 2 : 1;
+      }
+    }
+  }
+  return pair;
+}
+
+// Checkpoints bound a backward jump to 255 bytes of scanning. Sequential
+// queries retain the exact cursor between calls, even inside UTF-8 sequences.
+pub owned struct SourceIndex<'a> {
+  source: &'a [u8],
+  points: Vec<SourcePair>,
+  cursor: usize,
+  last: SourcePair,
+}
+impl<'a> SourceIndex<'a> {
+  pub fn build(a: AllocRef, source: &'a [u8]) -> Result<Self, AllocError> {
+    if (source.len >= 2147483647) return .Err(.Overflow);
+    points := try Vec<SourcePair>.withCapacity(a, source.len / 256 + 1);
+    pair: SourcePair = {};
+    try points.push(pair);
+    for (i: usize = 256; i <= source.len; i += 256) {
+      pair = scan(source, i - 256, i, pair);
+      try points.push(pair);
+    }
+    result: SourceIndex<'a> = { source, points, 0, {} };
+    return .Ok(result);
+  }
+
+  pub fn locateBoth(self: &mut Self, offset: usize) -> Option<SourcePair> {
+    if (offset > self.source.len) return .None;
+    base := offset & ~(usize)255;
+    if (self.cursor < base || self.cursor > offset) {
+      self.cursor = base;
+      self.last = self.points.asSlice()[base / 256];
+    }
+    self.last = scan(self.source, self.cursor, offset, self.last);
+    self.cursor = offset;
+    return .Some(self.last);
+  }
+  pub fn locate(self: &mut Self, offset: usize, mode: Coordinates) -> Option<SourceLocation> {
+    pair := match self.locateBoth(offset) { .Some(p) => p, .None => { return .None; }, };
+    return .Some(mode == Coordinates.Ecma ? pair.ecma : pair.legacy);
+  }
+}
+
+fn write(out: &mut ByteBuf, value: u32) -> Result<bool, AllocError> {
+  n := value;
+  while (n >= 128) {
+    try out.push((u8)(n | 128));
+    n >>= 7;
+  }
+  return out.push((u8)n);
+}
+fn zigzag(value: i32) -> u32 {
+  return ((u32)value << 1) ^ (value < 0 ? 0xffffffffU : 0U);
+}
+
+// Use the compact opcode when possible. A missing source position or a
+// backward PC contributes no entry. Same-PC location changes are significant.
+pub fn encodePc2Line(a: AllocRef, index: &mut SourceIndex, mode: Coordinates, definition: u32,
+    positions: &[PcSourcePosition]) -> Result<ByteBuf, AllocError> {
+  last := match index.locate(definition, mode) {
+    .Some(loc) => loc, .None => { return .Err(.InvalidLayout); },
+  };
+  out := try ByteBuf.withCapacity(a, 10 + positions.len * 2);
+  try write(&mut out, (u32)last.line);
+  try write(&mut out, (u32)last.column);
+  pc: u32 = 0;
+  for (i: usize = 0; i < positions.len; i++) {
+    item := positions[i];
+    diff := item.pc - pc;
+    if (item.sourcePosition == NO_SOURCE_POSITION || diff >= 0x80000000U) continue;
+    here := match index.locate(item.sourcePosition, mode) {
+      .Some(loc) => loc, .None => { return .Err(.InvalidLayout); },
+    };
+    line := here.line - last.line;
+    column := here.column - last.column;
+    if (line == 0 && column == 0) continue;
+    if (line >= -1 && line <= 3 && diff <= 50) {
+      try out.push((u8)(diff * 5 + (u32)(line + 2)));
+    } else {
+      try out.push(0);
+      try write(&mut out, diff);
+      try write(&mut out, zigzag(line));
+    }
+    try write(&mut out, zigzag(column));
+    pc = item.pc;
+    last = here;
+  }
+  return .Ok(out);
+}
+
+fn read(table: &[u8], offset: &mut usize) -> Option<u32> {
+  value: u32 = 0;
+  at := *offset;
+  for (shift: u32 = 0; shift < 35 && at < table.len; shift += 7) {
+    b := table[at++];
+    value |= ((u32)b & 127) << shift;
+    if (b < 128) {
+      *offset = at;
+      return .Some(value);
+    }
+  }
+  return .None;
+}
+fn unzig(value: u32) -> u32 { return (value >> 1) ^ (0U - (value & 1)); }
+
+pub struct Pc2Line<'a> {
+  table: &'a [u8],
+  cursor: usize,
+  pc: u32,
+  line: u32,
+  column: u32,
+}
+impl<'a> Pc2Line<'a> {
+  pub fn make(table: &'a [u8]) -> Self {
+    reader: Pc2Line<'a> = { .table = table };
+    return reader;
+  }
+
+  // Debug coordinates are one-based. Stripped or malformed data yields 0,0.
+  // Stop at the first subsequent PC and resume on a later forward query.
+  pub fn lookup(self: &mut Self, target: u32) -> SourceLocation {
+    missing: SourceLocation = {};
+    if (self.cursor == 0 || target < self.pc || target == FUNCTION_DEFINITION_PC) {
+      at: usize = 0;
+      line := match read(self.table, &mut at) { .Some(n) => n, .None => { return missing; }, };
+      col := match read(self.table, &mut at) { .Some(n) => n, .None => { return missing; }, };
+      self.line = line + 1;
+      self.column = col + 1;
+      self.pc = 0;
+      self.cursor = at;
+    }
+    while (self.cursor < self.table.len && target != FUNCTION_DEFINITION_PC) {
+      op := (u32)self.table[self.cursor];
+      at := self.cursor + 1;
+      pc := self.pc;
+      line := self.line;
+      if (op == 0) {
+        pc += match read(self.table, &mut at) { .Some(n) => n, .None => { return missing; }, };
+        line += match read(self.table, &mut at) { .Some(n) => unzig(n), .None => { return missing; }, };
+      } else {
+        pc += (op - 1) / 5;
+        line += (op - 1) % 5 - 1;
+      }
+      col := match read(self.table, &mut at) { .Some(n) => unzig(n), .None => { return missing; }, };
+      if (target < pc) break;
+      self.cursor = at;
+      self.line = line;
+      self.column += col;
+      self.pc = pc;
+    }
+    result: SourceLocation = { (i32)self.line, (i32)self.column };
+    return result;
+  }
+}

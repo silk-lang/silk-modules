@@ -31,27 +31,59 @@ fn main() -> i32 {
 }
 ```
 
-Supply ancestors in root-to-subject order. Keep the input strings alive while the cascade or any of its returned slices are in use. Each matched declaration uses one `Entry` even if it loses the cascade. A failed `block`, `sheet`, `mediaSheet` or `inlineStyle` call rolls back the new entries. Increase capacity or reduce the input before retrying. Use `clear()` to reuse the storage for a new subject or environment.
+Supply ancestors in root-to-subject order. Keep the input strings alive while the cascade or any of its returned slices are in use. Each matched declaration uses one `Entry` even if it loses the cascade. A failed `block`, `sheet`, `mediaSheet`, `layeredSheet` or `inlineStyle` call rolls back the new entries. Increase capacity or reduce the input before retrying. Use `clear()` to reuse the storage for a new subject or environment.
+
+## Match a group of elements
+
+Pass a complete element-only sibling slice, including the subject, and its zero-based index for sibling combinators and positional selectors. Leave these fields empty for selectors that only use the ancestor path. For `:has()`, supply the `children` of each node the selector needs to visit. Children can be built from the leaves up without parent links. Each visited child gets its sibling group and index from that traversal.
+
+```vel
+import css
+
+fn main() -> i32 {
+  attrs: [1]css.Attribute = { { "data-kind", "Guide" } };
+  links: [2]css.Element = {
+    { .tag = "a", .classes = "intro" },
+    { .tag = "a", .attributes = attrs, .language = "en-GB" },
+  };
+  path: [2]css.Element = { { .tag = "nav", .children = links }, links[1] };
+  path[1].siblings = links;
+  path[1].index = 1;
+  match css.matches("nav:has(.intro) > .intro + a[data-kind=guide i]:lang(en):last-child", path) {
+    .Some(_) => {},
+    .None => { return 1; },
+  };
+  return 0;
+}
+```
+
+Attribute names match ASCII-insensitively. Values are case-sensitive unless the selector supplies `i`. All six comparison operators, presence, quoted values and the `s` flag are supported. The matcher also exposes nonempty `id` and `classes` as attributes unless overridden in `attributes`. Set `language` to the effective language, including any inherited value. Supply host state such as `hover`, `empty` or `focus` as space-separated names in `states`.
+
+## Layers and variables
+
+Use `css.Layers.make(&mut storage)` with an array of `css.Layer`. Call `c.layeredSheet(sheet, path, priority, &env, &mut layers)` for each sheet in order, starting with `Priority.make(origin)`. Use a separate registry per origin and call `layers.truncate(0)` when starting a new subject. The registry borrows layer names from the sheets. Nested, dotted and anonymous layers follow first appearance, with parents after their children for normal declarations and the order reversed for important declarations. A failed operation restores both the registry and the matched declarations. There can be 255 siblings per layer and one level per byte of `usize`.
+
+For embedded substitutions such as `width:calc(100% - var(--gap))`, use `c.resolve("width", &mut scratch)` with a byte array large enough for the entire expanded declaration. It checks dependency cycles, including references in unused fallbacks, expands before splitting shorthands and keeps quoted text unchanged. A successful result can borrow the scratch buffer until its next use. Missing properties, invalid substitutions, exhausted work limits and short buffers return `.None`. A failed call can change scratch bytes. Use `get` for direct borrowed values or whole-value substitutions where no concatenation is needed.
 
 ## Port coverage
 
 | API | Behavior |
 |---|---|
 | `Rules.parse`, `Declarations.parse` | Iterate with `next()`. Quoted strings, comments and balanced groups protect inner delimiters. Invalid declarations are skipped. |
-| `matches` | Highest matching specificity for type, universal, ID, class, child and descendant selectors, lists, `:root`, `:is()`, `:not()` and `:where()`. Other simple pseudo-classes use whitespace-separated names in `Element.states`. |
-| `Cascade.sheet`, `block`, `inlineStyle` | Source order, origin, importance, scope depth, inline priority, host-assigned layer order, specificity, `revert` and `revert-layer`. Use `Priority.make` to default to unlayered declarations. |
+| `matches` | Highest matching specificity for type, universal, ID, class, attributes, child, descendant, adjacent and subsequent siblings, lists, `:root`, `:is()`, `:not()`, `:where()`, `:lang()`, `:has()`, first/last/only and An+B child and type selectors. Child ordinals accept an `of` filter. |
+| `Cascade.sheet`, `block`, `inlineStyle` | Source order, origin, importance, scope depth, inline priority, host-assigned layer order or `layeredSheet` for `@layer`, specificity, `revert` and `revert-layer`. Use `Priority.make` to default to unlayered declarations. |
 | `Cascade.mediaSheet`, `matchesMedia` | Evaluate nested `@media` blocks, lists, `and`, `or`, `not`, types, comparisons and ranges. Unknown features use three-valued logic. The host can set viewport and device metrics, print, resolution, color depth, dark scheme, forced colors, motion, hover and pointer. Plain `sheet` skips all at-rules. |
 | `Cascade.raw`, `get`, `computed` | Read a winning longhand, follow whole-value `var()` substitutions with fallbacks, or supply explicit parent and initial values for inheritance. Missing values yield an empty string from `raw` and `get`. |
 | `longhand`, `Parts.parse` | Physical spacing, inset, gap, overflow, alignment, border, outline, column rule, flex, flex-flow and grid line shorthands. Unrecognized values remain text for the consumer. |
 | `parseLength`, `resolveLength` | Absolute units, em, rem, lh, rlh, viewport units, percentages and typed arithmetic with `calc`, `min`, `max`, `clamp`. `parseLength` preserves an affine percentage term. Use `resolveLength` with a known basis for comparisons between unlike percentage coefficients. |
 | `parseColor`, `parseColorWithCurrent` | Straight-alpha sRGB as `0xRRGGBBAA`. All 148 named colors, transparent, 3/4/6/8-digit hex, RGB, HSL, HWB, `color(srgb …)` and nested `color-mix(in srgb, …)` with percentage weights and premultiplied interpolation. The second API takes a packed current color. |
-| `box.style`, `box.tracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. For heterogeneous lists parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
+| `box.style`, `box.tracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. `minmax(auto, 2fr)` uses the same content minimum as `2fr`. For heterogeneous lists, including `repeat(2, 1fr 12px)`, parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
 
 ## Boundaries
 
-This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds, with compound-only arguments inside functional pseudo-classes. Sibling and attribute selectors, CSS escapes, namespaces, shadow DOM, CSSOM, stylesheet imports, nested style rules, and at-rules other than `@media` remain outside the port. Layer priorities can be supplied manually.
+This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Arguments to `:is()`, `:not()`, `:where()` and ordinal filters use compound lists. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. CSS escapes, namespaces, pseudo-elements, shadow DOM, CSSOM, Typed OM, stylesheet imports, nested style rules, and at-rules other than `@media` and `@layer` remain outside the port.
 
-The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and substitution 32 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Custom properties are local to the supplied declarations, and embedded substitutions such as `calc(var(--n) * 2px)` require preprocessing. The layout adapter uses horizontal writing metrics and absolute gap sizes. Advanced color spaces, system colors and missing-channel interpolation remain unsupported.
+The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Custom properties are local to the supplied declarations. Empty custom declarations, registration, inherited variable scopes and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter uses horizontal writing metrics and absolute gap sizes. Advanced color spaces, system colors and missing-channel interpolation remain unsupported.
 
 ## Verification
 

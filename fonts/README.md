@@ -2,7 +2,7 @@
 
 Native Vel text shaping based on [Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/shape). The library takes borrowed font bytes and a UTF-8 run and returns glyphs, clusters, advances, offsets and flags. It uses Vel’s Unicode modules. No system fonts, external shaper or FFI are required.
 
-Follow the [toolchain setup](../README.md#quick-start) first. Release 72 needs the newer standard library. Run these commands from the repository root with the included font subsets.
+Follow the [toolchain setup](../README.md#quick-start) first. Run these commands from the repository root with the included font subsets.
 
 ```sh
 vel task check fonts both
@@ -68,7 +68,7 @@ Decomposition and substitution can produce more glyphs than the input has bytes.
 | Text and metrics | Normalization, variation selectors, fallback marks and substitutions, all four directions and cluster levels, horizontal and vertical metrics, variable advances and TrueType deltas |
 | `fonts.faces` | `describe` reads static style metadata and registered variable axis ranges. `matchFamily` compares Unicode and Windows family name records, folds ASCII case, and ranks by CSS Fonts 4 width, style and weight. `select` also accepts explicit face descriptors |
 | `fonts.collection` | `chain` resolves named families in priority order. `nextRun` selects maximal byte spans by coverage, falling back through remaining faces in input order. Combining marks with nonzero combining class, joiners, variation selectors and emoji modifiers stay with the preceding face |
-| `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic contours to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
+| `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic and Type 2 cubic contours to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
 | `fonts.vector` | `appendRun` adds SVG segments with scaling, pen advances, placement and Y inversion around the baseline |
 
 ### Memory and reuse
@@ -83,7 +83,16 @@ For repeated runs, the plan can resolve common Latin glyphs, ordered ligatures a
 
 Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature lookup references per table, 64 user features, 64 variation axes, 64 bytes of language and five context scalars on each side. Check `Run.successful` before using the output. Exhausting the GSUB or GPOS lookup budget can return a partial run with `successful` set to false. Indexed plans can skip impossible lookups and finish within the budget where an unindexed run would stop early. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 
-`fonts.glyf.loadAt` accepts variation coordinates. The SVG renderer uses the default instance. CFF/CFF2 outline drawing, hinting, color glyph rendering and platform font discovery are outside this module. See [webfonts](../webfonts/) for WOFF 1.0.
+`fonts.glyf.loadAt` accepts variation coordinates. Use `fonts.outline.drawAt` and `fonts.vector.appendRunAt` with the same normalized coordinates as the shaping plan. The default `draw` and `appendRun` use the default instance. Custom implementations of `PathSink` must supply `curveTo(cx0, cy0, cx1, cy1, x, y)` for cubic segments. Recorder uses opcode 3 for this operation. See [webfonts](../webfonts/) for WOFF 1 and 2.
+
+### Rasterization and caches
+
+- [CFF and CFF2](cff.vel) support Type 2 lines, curves, flex, subroutines, FDSelect and variation blends. A vector run parses the top dictionary once. Outlines use ordinary font coordinates. Nonstandard FontMatrix transforms, deprecated seac and arithmetic operators, and hinting are outside this port. Discard partial path commands on failure.
+- [Color glyphs](color.vel) draw to a premultiplied RGBA buffer. Pass straight 0xRRGGBBAA foreground and palette overrides. Palette choices support numeric indexes, light and dark. Sources include static COLR v1 paints, COLR v0 layers and PNG strikes from sbix or CBDT. Bitmaps use box filtering and fractional placement. Unsupported COLR v1 features include variable paint records and ClipList. The paint graph is limited to 32 levels, 256 stops per gradient and 33,554,432 pixel visits. Use glyph-sized targets. [Gamma](gamma.vel) provides the DirectWrite grayscale correction separately.
+- [GlyphCache](raster.vel) packs cropped A8 masks or premultiplied RGBA bytes into `graphics.atlas.Atlas`. Quantize the pen with `PenPosition.of`, then use `GlyphCache.glyph` with a font ID unique to the face and variation coordinates. A palette handle comes from `cache.palette`. A successful empty result can represent a space. Copy `uploads()` and `uploadBytes()` before `clearUploads()`. Stale atlas handles cause rerasterization. Use `prune` to remove them or `clear` to forget all entries. For worker jobs use `rasterizeStandalone` then `insertPreRasterized` with the same foreground and palette. Buffers are capped at 8192 per side and 4,194,304 pixels. COLR tiles use the font header bounds, so transforms moving paint outside those bounds can clip. The cache uses the shared `sprites.uploads` queue.
+- [LineCache](lines.vel) retains compact positioned glyphs and owned text. Call `beginFrame` once per frame. A line survives while used in the current or previous frame. Use a distinct font ID for every combination of face, features and settings passed to `shape` or `shapeWithPlan`. Reused slots invalidate previous handles. Shape errors are returned to the caller.
+- [Native discovery](system.vel) loads TTF, OTF, TTC and OTC files into an owned collection. Use `Collection.new(a, Options.defaults())`, then `directory(path)` for a test directory or `discover()` for Linux and macOS system and user fonts. `face(index)` borrows the stored bytes. Inspect `report()` for skipped files and truncation. Directory scans skip symlinks. Files are read into memory. Mapping and Windows paths remain open.
+- The full generated font table API, persistent font index, platform-specific fallback configuration and the upstream Wasm wrapper remain outside this port.
 
 ## Verify against Silk
 
@@ -119,3 +128,6 @@ build/shaping-bench --bench "$data/fonts/Roboto-Regular.ttf" "$data/texts/en-wor
 ## Sources and licenses
 
 The Vel modules adapt Silk's `parse`, `shape`, `outline`, `faces` and `collection` sources. See [Fontations MIT](LICENSE-MIT), [Apache 2.0](LICENSE-APACHE) and [HarfBuzz / harfrust MIT](LICENSE-shape) notices. The Noto Sans, Noto Serif and Roboto Flex subsets are unchanged copies from [Silk's test-support fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/test-support/fonts), distributed under the SIL Open Font License for [Noto](fixtures/Noto-LICENSE-OFL.txt) and [Roboto Flex](fixtures/RobotoFlex-LICENSE-OFL.txt).
+
+
+The CFF font subsets come from Silk font-parse's [generated fixtures](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src/generated_cff_fixtures.silk). Noto Serif Display (Copyright 2022 The Noto Project Authors), Noto Sans CJK JP (Copyright 2014–2021 Adobe, reserved name Source) and Cantarell (Copyright 2019 The Cantarell Project Authors) use the [SIL Open Font License 1.1](fixtures/Noto-LICENSE-OFL.txt). The four small color fixtures come from Silk font-raster's tests. The raster tests verify palette and layer compositing, bitmap scaling, glyph upload reuse, and frame eviction. CFF tests compare command fingerprints from fontTools RecordingPen.

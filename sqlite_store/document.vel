@@ -1,0 +1,100 @@
+// SQLite adapter for the v1 CRDT document log. Keep the replay cursor per
+// hosted document and only acknowledge a batch after the transaction commits.
+import crdt_sync { Document, Applied, requestDoc, respond }
+import sqlite_store { SqliteStore }
+import sqlite { SqliteError }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum StoreError { Database(SqliteError), InvalidDelta, Conflict, Allocation }
+
+pub fn load(a: AllocRef, db: &mut SqliteStore, id: u64, actor: u64) -> Result<Document, StoreError> {
+  count := match db.deltaCount(id) {
+    .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+  };
+  doc := Document.make(a, actor);
+  for (i: i64 = 0; i < count; i++) {
+    saved := match db.readDelta(id, i) {
+      .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+    };
+    packet := match saved { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    status := match doc.apply(packet.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    if (status != Applied.Added) return .Err(.InvalidDelta);
+  }
+  return .Ok(doc);
+}
+
+// The caller owns the transaction and advances its cursor only on commit.
+pub fn save(db: &mut SqliteStore, id: u64, doc: &Document, saved: usize) -> Result<usize, StoreError> {
+  if (saved > doc.deltaCount()) return .Err(.Conflict);
+  for (i := saved; i < doc.deltaCount(); i++) {
+    key := match doc.idAt(i) { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    packet := match doc.delta(i) { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    added := match db.putDelta(id, key, packet) {
+      .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+    };
+    if (!added) {
+      existing := match db.readDelta(id, (i64)i) {
+        .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+      };
+      if (match existing { .Some(v) => !v.eqStr(packet), .None => true }) return .Err(.Conflict);
+    }
+  }
+  return .Ok(doc.deltaCount());
+}
+
+owned struct Hosted {
+  doc: Document,
+  saved: usize,
+}
+
+pub owned struct StoredServer<'a> {
+  alloc: AllocRef,
+  store: SqliteStore<'a>,
+  docs: Vec<Hosted>,
+  index: HashMap<u64, usize>,
+}
+impl<'a> StoredServer<'a> {
+  pub fn make(a: AllocRef, store: SqliteStore<'a>) -> Self {
+    s: StoredServer<'a> = { a, store, Vec<Hosted>.new(a), HashMap<u64, usize>.new(a) };
+    return s;
+  }
+
+  fn adopt(self: &mut Self, id: u64, doc: Document) -> Result<usize, AllocError> {
+    pos := self.docs.len();
+    try self.docs.reserve(1);
+    try self.index.insert(id, pos);
+    count := doc.deltaCount();
+    slot: Hosted = { doc, count };
+    try self.docs.push(slot);
+    return .Ok(pos);
+  }
+
+  pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>, StoreError> {
+    id := match requestDoc(request) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    slot := match self.index.get(&id) {
+      .Some(v) => *v,
+      .None => {
+        doc := try load(self.alloc, &mut self.store, id, 0);
+        match self.adopt(id, doc) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, }
+      },
+    };
+    hosted := &mut self.docs.asMutSlice()[slot];
+    result := match respond(&mut hosted.doc, id, request) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Allocation); },
+    };
+    bytes := match result { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (hosted.doc.deltaCount() > hosted.saved) {
+      tx := match self.store.connection().begin(.Immediate) {
+        .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+      };
+      saved := try save(&mut self.store, id, &hosted.doc, hosted.saved);
+      match tx.commit() { .Ok(_) => {}, .Err(e) => { return .Err(.Database(e)); }, };
+      hosted.saved = saved;
+    }
+    return .Ok(.Some(bytes));
+  }
+}

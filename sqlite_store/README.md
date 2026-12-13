@@ -18,3 +18,19 @@ The store borrows a connection and reuses its prepared statements. Prepare once 
 ## Replay plain text
 
 [sqlite_store.text](text.vel) specializes the Silk store loading algorithm for [crdt_text](../crdt_text/). Use the same ID for the document and its text object. Store each insert or delete packet with a distinct delta ID and write a `Text.encodeVersion` snapshot with the number of entries it covers. `load(alloc, &mut store, doc)` restores that snapshot and applies the remaining packets. It returns an error on inconsistent positions, malformed packets or missing dependencies. Wrap a load in a read transaction if another connection can update the database. See [the replay test](tests.vel).
+
+## Document storage and server
+
+Use [sqlite_store.document](document.vel) with [crdt_sync](../crdt_sync/). Each position contains a complete version-1 document delta. Reserve separate document IDs for plain-text packets and document deltas. `load(alloc, &mut store, documentId, actor)` replays the full log. `save(&mut store, documentId, &doc, saved)` writes committed deltas starting at zero-based index `saved`. Use a transaction and retain the new cursor only after commit. The whole-document snapshot optimization remains unported.
+
+`StoredServer.make(alloc, store)` loads documents on demand, keeps them in memory and commits new deltas before sending a response. Give the server exclusive ownership of these document IDs. The server assumes a trusted local machine and keeps its history indefinitely.
+
+Build and run the [server](server.vel) from the repository root on Linux with the recent standard library. On macOS substitute `-lsqlite3`.
+
+```sh
+mkdir -p build
+vel --root "$PWD" -O3 -o build/crdt-server sqlite_store/server.vel -l:libsqlite3.so.0
+CRDT_SERVER_PORT=7470 CRDT_SERVER_DB=crdt-server.db build/crdt-server
+```
+
+These settings are the defaults. The process handles one connection at a time on 127.0.0.1. Clients should close their write side after sending a request. Depending on the OS, immediate restarts may have to wait for closed connections to expire before binding the same port.

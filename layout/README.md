@@ -37,11 +37,17 @@ Check the boolean result of each compute before reading geometry. `sourceBounds(
 
 ## Supported layout
 
-- Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining sibling margin collapse, horizontal auto margins and aspect ratios. Relative, absolute and fixed positioning support physical insets.
+- Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining sibling margin collapse, horizontal auto margins and aspect ratios. Relative, absolute, fixed and sticky positioning support physical insets.
 - Flexbox supports row and column directions, RTL, order, reversal, multiline wrapping, gaps, automatic minimums, auto margins, first baselines and alignment. The flexible length algorithm repeatedly freezes clamped items and redistributes remaining space with scaled shrink weights and fractional factors.
 - Grid supports row and column flow, dense or sparse packing, explicit placement, spans, gaps, fixed, percent, auto, fractional and pixel-minimum flexible tracks. The occupancy map supports up to 64 tracks per axis including implicit tracks. Invalid spans, out-of-range templates and overflow of the occupancy map make the compute fail.
 
 For four equal grid columns set `style.columns = Template.repeat(4, Track.minmax(0, 1))`. For heterogeneous tracks use `Template.range(start, count)` and pass a shared track slice to `tree.computeWithTracks(width, height, tracks)`. Set `style.rows.implicit` or `style.columns.implicit` to change automatic track sizing. A child uses one-based `gridColumn` and `gridRow` starts, with zero selecting auto placement. Both spans default to one.
+
+## Scrolling and sticky positioning
+
+After layout, call `tree.setViewportScroll(x, y)` with the used viewport scroll offsets in CSS pixels. The host chooses the scroll range. Bounds queries translate normal content, leave fixed boxes anchored to the viewport and move sticky boxes and their descendants within the containing content box. No layout or text measurement runs when the offsets change.
+
+Set a non-root style to `Position.Sticky` and use, for example, `style.inset.top = Dimension.px(8)` to hold its top edge eight pixels from the viewport until the containing block ends. Percentage insets resolve against the viewport. The engine allows the sticky view rectangle to grow at logical end for oversized boxes. It supports viewport scrolling only. Nested scrollports, clipping, scroll extent computation and root sticky positioning remain open.
 
 ## Text and CSS
 
@@ -51,7 +57,7 @@ A measured leaf accepts a `Measurement` containing min-content width, max-conten
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation, scrollbars, sticky positioning, named grid lines and subgrid. Margin collapse stops at parent boundaries. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation, scrollbars, named grid lines and subgrid. Margin collapse stops at parent boundaries. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 

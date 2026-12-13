@@ -1,0 +1,10 @@
+# SilkJS source and bytecode locations
+
+This package ports [the engine’s debug positions, source comments and extended UTF-8](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/src). Use a local dependency on this directory and `import silkjs`.
+
+- `encode(codePoint, out)` and `decode(bytes)` implement QuickJS extended UTF-8, including isolated surrogates and shortest-form sequences of up to six bytes for 31-bit values. Use ordinary UTF-8 validation for user-facing text. Encoding returns zero on invalid values or insufficient space. Decoding returns the first value and byte count or `.None`.
+- Pass only lexer-confirmed line comment ranges to `SourceComments.line(source, start, end)`. The stored byte offsets name the most recent source URL and source map directives. An empty or malformed recognized directive clears its previous value.
+- `SourceIndex.build(alloc, source)` borrows immutable bytes and caches both coordinate systems every 256 bytes. `locateBoth(offset)` returns zero-based positions. Legacy locations count UTF-8 leading bytes and LF. ECMAScript locations count UTF-16 code units and recognize CR, LF, CRLF and both Unicode separators. The source must have fewer than 2³¹−1 bytes.
+- `encodePc2Line(alloc, &mut index, mode, definition, positions)` returns an owned QuickJS PC2LINE table. Specify `.Legacy` for statement positions or `.Ecma` for call sites. `Pc2Line.make(table)` borrows the table. Reader `lookup(pc)` returns one-based coordinates, resumes on forward queries and restarts on backward ones. Use `FUNCTION_DEFINITION_PC` for the header. Missing or malformed entries yield (0, 0).
+
+Run `vel task check silkjs both` and `vel task optimized silkjs both` from the checkout root. Tests use independent upstream table bytes. See [LICENSE.quickjs](LICENSE.quickjs). The parser, bytecode generator, VM, garbage collector, builtins, event loop and JavaScript runtime remain unported. [Registry resolution](../silkjs_pm/) and [compression](../compression/) are separate modules.

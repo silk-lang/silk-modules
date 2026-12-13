@@ -1,0 +1,720 @@
+import layout as layout { Style, Measurement, Rect, Display, NO_NODE }
+import silkui.event as ev { EventKind, KeyRule, KeyRuleEffect }
+import std.text
+import std.num { f32IsFinite }
+import std.mem.layout { AllocError }
+pub import silkui.virtual_list { VirtualList, VirtualItem, VirtualOptions, VirtualRange }
+pub import silkui.role { Role, Orientation }
+import silkui.role { activates, composite, itemOf, vertical }
+
+pub const NONE: u32 = 0xffffffff;
+pub const NOT_FOCUSABLE: i32 = -2147483648;
+pub enum NodeKind : u8 { Box, Text, Image, Icon, Input, Canvas }
+pub enum Status : u8 { Ok, UnknownNode, IdInUse, WrongKind, BadMove, OutOfRange, BadRules, BadVirtualList }
+pub struct Failure {
+  pub index: usize,
+  pub reason: Status,
+}
+
+// A range of key rules refers to the client's shared table.
+pub struct Behavior {
+  pub role: Role,
+  pub orientation: Orientation,
+  pub label: str,
+  pub tabIndex: i32,
+  pub disabled: bool,
+  pub inert: bool,
+  pub focusTrap: bool,
+  pub listeners: u32,
+  pub prevents: u32,
+  pub firstRule: usize,
+  pub ruleCount: usize,
+}
+
+impl Behavior {
+  pub fn make(kind: NodeKind) -> Self {
+    b: Behavior = { .tabIndex = kind == NodeKind.Input ? 0 : NOT_FOCUSABLE };
+    return b;
+  }
+}
+
+pub struct Key {
+  pub key: str,
+  pub code: str,
+  pub modifiers: u32,
+  pub composing: bool,
+  pub repeat: bool,
+  pub up: bool,
+}
+
+pub enum Mutation {
+  Create(u32, NodeKind),
+  SetRoot(u32),
+  Append(u32, u32),
+  InsertBefore(u32, u32, u32),
+  Remove(u32),
+  Destroy(u32),
+  SetStyle(u32, Style),
+  SetMeasurement(u32, Measurement),
+  SetText(u32, str),
+  SetBehavior(u32, Behavior),
+  Focus(u32),
+  Blur,
+}
+
+pub struct Node {
+  live: bool,
+  pub kind: NodeKind,
+  pub parent: u32,
+  pub first: u32,
+  pub last: u32,
+  pub prev: u32,
+  pub next: u32,
+  pub behavior: Behavior,
+  pub style: Style,
+  pub measurement: Measurement,
+  pub value: str,
+  bounds: Rect,
+  layoutId: usize,
+  virtualPort: bool,
+  rowIndex: usize,
+  rowTop: f32,
+  translateY: f32,
+}
+
+// A single headless root with client-chosen ids. Slots are addressed directly,
+// so moving, inspecting and dispatching to an existing node never allocates.
+pub struct Tree<'a> {
+  nodes: &'a mut [Node],
+  rules: &'a [KeyRule],
+  rootId: u32,
+  focusId: u32,
+  pressId: u32,
+  captureId: u32,
+  activeId: u32,
+  browseId: u32,
+  dirty: bool,
+  width: f32,
+  height: f32,
+  pub layouts: usize,
+}
+
+impl<'a> Tree<'a> {
+  pub fn make(nodes: &'a mut [Node], rules: &'a [KeyRule]) -> Self {
+    for (i: usize = 0; i < nodes.len; i++) nodes[i].live = false;
+    t: Tree<'a> = { .nodes = nodes, .rules = rules, .rootId = NONE, .focusId = NONE,
+      .pressId = NONE, .captureId = NONE, .activeId = NONE, .browseId = NONE, .dirty = true };
+    return t;
+  }
+
+  pub fn root(self: &Self) -> u32 { return self.rootId; }
+  pub fn focused(self: &Self) -> u32 { return self.focusId; }
+  pub fn contains(self: &Self, id: u32) -> bool {
+    return id != NONE && (usize)id < self.nodes.len && self.nodes[id].live;
+  }
+
+  pub fn view(self: &Self, id: u32) -> Option<&Node> {
+    if (!self.contains(id)) return .None;
+    return .Some(&self.nodes[id]);
+  }
+
+  pub fn create(self: &mut Self, id: u32, kind: NodeKind) -> Status {
+    if (id == NONE || (usize)id >= self.nodes.len) return Status.OutOfRange;
+    if (self.nodes[id].live) return Status.IdInUse;
+    n: Node = { .live = true, .kind = kind, .parent = NONE, .first = NONE, .last = NONE,
+      .prev = NONE, .next = NONE, .rowIndex = ~(usize)0, .style = Style.make(), .behavior = Behavior.make(kind), .value = "" };
+    self.nodes[id] = n;
+    return Status.Ok;
+  }
+
+  pub fn within(self: &Self, id: u32, ancestor: u32) -> bool {
+    if (!self.contains(id)) return false;
+    for (i := id; i != NONE; i = self.nodes[i].parent) if (i == ancestor) return true;
+    return false;
+  }
+
+  // Preorder iteration confined to one subtree.
+  fn advance(self: &Self, id: u32, scope: u32) -> u32 {
+    if (self.nodes[id].first != NONE) return self.nodes[id].first;
+    return self.afterSubtree(id, scope);
+  }
+
+  fn afterSubtree(self: &Self, id: u32, scope: u32) -> u32 {
+    for (i := id; i != scope; i = self.nodes[i].parent) {
+      if (self.nodes[i].next != NONE) return self.nodes[i].next;
+    }
+    return NONE;
+  }
+
+  fn unlink(self: &mut Self, id: u32) {
+    parent := self.nodes[id].parent;
+    if (parent == NONE) return;
+    prev := self.nodes[id].prev;
+    next := self.nodes[id].next;
+    if (prev == NONE) self.nodes[parent].first = next;
+    else self.nodes[prev].next = next;
+    if (next == NONE) self.nodes[parent].last = prev;
+    else self.nodes[next].prev = prev;
+    self.nodes[id].parent = NONE;
+    self.nodes[id].prev = NONE;
+    self.nodes[id].next = NONE;
+  }
+
+  fn clearPress(self: &mut Self) {
+    self.pressId = NONE;
+    self.captureId = NONE;
+  }
+
+  fn pruneState(self: &mut Self) {
+    if (!self.enabled(self.focusId)) self.focusId = NONE;
+    if (self.focusId == NONE || !self.within(self.activeId, self.rootId)) self.activeId = NONE;
+    if (!self.within(self.browseId, self.rootId)) self.browseId = NONE;
+    if (!self.enabled(self.pressId)) self.clearPress();
+    else if (!self.enabled(self.captureId)) self.captureId = NONE;
+  }
+
+  pub fn setRoot(self: &mut Self, id: u32) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    if (self.nodes[id].kind == NodeKind.Text) return Status.WrongKind;
+    if (self.rootId == id) return Status.Ok;
+    if (self.pinned(id)) return Status.BadVirtualList;
+    self.nodes[id].rowIndex = ~(usize)0;
+    self.unlink(id);
+    self.rootId = id;
+    self.dirty = true;
+    self.pruneState();
+    return Status.Ok;
+  }
+
+  pub fn insertBefore(self: &mut Self, parent: u32, child: u32, before: u32) -> Status {
+    if (!self.contains(parent) || !self.contains(child) || (before != NONE && !self.contains(before))) return Status.UnknownNode;
+    if (self.nodes[parent].kind != NodeKind.Box) return Status.WrongKind;
+    if (child == self.rootId || self.within(parent, child)) return Status.BadMove;
+    if (before != NONE && self.nodes[before].parent != parent) return Status.BadMove;
+    if (child == before || (self.nodes[child].parent == parent && self.nodes[child].next == before)) return Status.Ok;
+    if (parent != self.nodes[child].parent) {
+      if (self.pinned(child)) return Status.BadVirtualList;
+      self.nodes[child].rowIndex = ~(usize)0;
+    }
+    self.unlink(child);
+    prev := before == NONE ? self.nodes[parent].last : self.nodes[before].prev;
+    self.nodes[child].prev = prev;
+    self.nodes[child].next = before;
+    self.nodes[child].parent = parent;
+    if (prev == NONE) self.nodes[parent].first = child;
+    else self.nodes[prev].next = child;
+    if (before == NONE) self.nodes[parent].last = child;
+    else self.nodes[before].prev = child;
+    self.dirty = true;
+    self.pruneState();
+    return Status.Ok;
+  }
+
+  pub fn append(self: &mut Self, parent: u32, child: u32) -> Status {
+    return self.insertBefore(parent, child, NONE);
+  }
+
+  pub fn remove(self: &mut Self, id: u32) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    if (self.pinned(id)) return Status.BadVirtualList;
+    self.nodes[id].rowIndex = ~(usize)0;
+    if (self.rootId == id) self.rootId = NONE;
+    self.unlink(id);
+    self.dirty = true;
+    self.pruneState();
+    return Status.Ok;
+  }
+
+  pub fn destroy(self: &mut Self, id: u32) -> Status {
+    result := self.remove(id);
+    if (result != Status.Ok) return result;
+    for (i := id; i != NONE; i = self.advance(i, id)) {
+      self.nodes[i].live = false;
+      self.nodes[i].value = "";
+    }
+    return Status.Ok;
+  }
+
+  pub fn setBehavior(self: &mut Self, id: u32, b: Behavior) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    if (b.firstRule > self.rules.len || b.ruleCount > self.rules.len - b.firstRule) return Status.BadRules;
+    self.nodes[id].behavior = b;
+    self.pruneState();
+    return Status.Ok;
+  }
+
+  pub fn setStyle(self: &mut Self, id: u32, style: Style) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    self.nodes[id].style = style;
+    self.dirty = true;
+    if (style.display == Display.None) self.pruneState();
+    return Status.Ok;
+  }
+
+  pub fn setText(self: &mut Self, id: u32, value: str<'a>) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    if (self.nodes[id].kind != NodeKind.Text && self.nodes[id].kind != NodeKind.Input) return Status.WrongKind;
+    self.nodes[id].value = value;
+    return Status.Ok;
+  }
+
+  pub fn setMeasurement(self: &mut Self, id: u32, measurement: Measurement) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    self.nodes[id].measurement = measurement;
+    self.dirty = true;
+    return Status.Ok;
+  }
+
+  pub fn mutate(self: &mut Self, change: Mutation) -> Status {
+    return match change {
+      .Create(id, kind) => self.create(id, kind),
+      .SetRoot(id) => self.setRoot(id),
+      .Append(p, c) => self.append(p, c),
+      .InsertBefore(p, c, before) => self.insertBefore(p, c, before),
+      .Remove(id) => self.remove(id),
+      .Destroy(id) => self.destroy(id),
+      .SetStyle(id, style) => self.setStyle(id, style),
+      .SetMeasurement(id, m) => self.setMeasurement(id, m),
+      .SetText(id, value) => self.setText(id, value),
+      .SetBehavior(id, b) => self.setBehavior(id, b),
+      .Focus(id) => self.focus(id),
+      .Blur => self.focus(NONE),
+    };
+  }
+
+  pub fn apply(self: &mut Self, batch: &[Mutation]) -> Option<Failure> {
+    for (i: usize = 0; i < batch.len; i++) {
+      reason := self.mutate(batch[i]);
+      if (reason != Status.Ok) {
+        f: Failure = { i, reason };
+        return .Some(f);
+      }
+    }
+    return .None;
+  }
+
+  // Layout nodes are compact, even for sparse client ids. Publish new bounds
+  // only after the entire layout succeeds.
+  pub fn frame(self: &mut Self, scratch: &mut [layout.Node], width: f32, height: f32) -> bool {
+    if (!f32IsFinite(width) || !f32IsFinite(height) || width < 0 || height < 0) return false;
+    if (!self.dirty && width == self.width && height == self.height) return true;
+    root := self.rootId;
+    if (root == NONE || scratch.len == 0) return false;
+    t := layout.Tree.make(scratch, self.nodes[root].style);
+    for (id := root; id != NONE; id = self.advance(id, root)) {
+      index: usize = 0;
+      if (id != root) {
+        parent := self.nodes[id].parent;
+        style := self.nodes[id].style;
+        if (self.nodes[id].rowIndex != ~(usize)0) style.flexShrink = 0;
+        index = t.append(self.nodes[parent].layoutId, style);
+        if (index == NO_NODE) return false;
+      }
+      self.nodes[id].layoutId = index;
+      if (self.nodes[id].first == NONE && !t.setMeasurement(index, self.nodes[id].measurement)) return false;
+    }
+    if (!t.compute(width, height)) return false;
+    for (id := root; id != NONE; id = self.advance(id, root)) {
+      box := t.sourceBounds(self.nodes[id].layoutId);
+      shift: f32 = 0;
+      if (id != root) {
+        parent := self.nodes[id].parent;
+        shift = self.nodes[parent].translateY;
+        if (self.nodes[id].rowIndex != ~(usize)0) {
+          shift = self.nodes[parent].bounds.y + self.nodes[id].rowTop - box.y;
+        }
+      }
+      box.y += shift;
+      self.nodes[id].bounds = box;
+      self.nodes[id].translateY = shift;
+    }
+    self.width = width;
+    self.height = height;
+    self.dirty = false;
+    self.layouts++;
+    return true;
+  }
+
+  pub fn bounds(self: &Self, id: u32) -> Option<Rect> {
+    if (self.dirty || !self.within(id, self.rootId)) return .None;
+    return .Some(self.nodes[id].bounds);
+  }
+
+  // Reverse paint order for ordinary boxes. Descendants can overflow parents.
+  pub fn hitTest(self: &Self, x: f32, y: f32) -> u32 {
+    if (self.dirty) return NONE;
+    i := self.rootId;
+    while (i != NONE) {
+      while (self.nodes[i].last != NONE) i = self.nodes[i].last;
+      while (i != NONE) {
+        r := self.nodes[i].bounds;
+        if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height && self.enabled(i) && self.inPorts(i, x, y)) return i;
+        if (self.nodes[i].prev != NONE) {
+          i = self.nodes[i].prev;
+          break;
+        }
+        i = self.nodes[i].parent;
+      }
+    }
+    return NONE;
+  }
+
+  pub fn enabled(self: &Self, id: u32) -> bool {
+    if (!self.contains(id)) return false;
+    for (i := id; i != NONE; i = self.nodes[i].parent) {
+      if (self.nodes[i].behavior.disabled || self.nodes[i].behavior.inert || self.nodes[i].style.display == Display.None) return false;
+      if (i == self.rootId) return true;
+    }
+    return false;
+  }
+
+  pub fn focus(self: &mut Self, id: u32) -> Status {
+    if (id != NONE && !self.contains(id)) return Status.UnknownNode;
+    if (id != NONE && !self.enabled(id)) return Status.BadMove;
+    if (self.focusId != id) self.activeId = NONE;
+    self.focusId = id;
+    return Status.Ok;
+  }
+
+  // Write a stable root-to-target path. A short buffer is left untouched.
+  pub fn path(self: &Self, target: u32, out: &mut [u32]) -> usize {
+    if (!self.contains(target)) return 0;
+    count: usize = 0;
+    for (i := target; i != NONE; i = self.nodes[i].parent) {
+      count++;
+      if (count > out.len) return 0;
+      if (i == self.rootId) {
+        id := target;
+        for (n := count; n > 0; n--) {
+          out[n - 1] = id;
+          id = self.nodes[id].parent;
+        }
+        return count;
+      }
+    }
+    return 0;
+  }
+
+  pub fn listens(self: &Self, target: u32, kind: EventKind) -> bool {
+    if (!self.contains(target)) return false;
+    mask := ev.listenFlag(kind);
+    bubbling := ev.bubbles(kind);
+    for (i := target; i != NONE; i = self.nodes[i].parent) {
+      if ((self.nodes[i].behavior.listeners & mask) != 0) return self.within(i, self.rootId);
+      if (!bubbling) break;
+    }
+    return false;
+  }
+
+  pub fn pathPrevents(self: &Self, target: u32, mask: u32) -> bool {
+    if (!self.contains(target)) return false;
+    for (i := target; i != NONE; i = self.nodes[i].parent) {
+      if ((self.nodes[i].behavior.prevents & mask) != 0) return true;
+    }
+    return false;
+  }
+
+  pub fn pathPreventsKey(self: &Self, target: u32, key: str, code: str, modifiers: u32, composing: bool, primary: u32) -> bool {
+    if (!self.contains(target)) return false;
+    for (i := target; i != NONE; i = self.nodes[i].parent) {
+      b := self.nodes[i].behavior;
+      if (b.ruleCount != 0) {
+        rules := self.rules[b.firstRule..b.firstRule + b.ruleCount];
+        match ev.evaluateKey(rules, key, code, modifiers, composing, primary) {
+          .Some(effect) => { return effect == KeyRuleEffect.Prevent; },
+          .None => {},
+        };
+      }
+      if (!composing && (b.prevents & ev.PREVENT_KEYS) != 0) return true;
+    }
+    return false;
+  }
+
+  // Pick the next and wraparound candidates in one scan. Positive tab indices
+  // sort before zero. Tree order breaks ties, even for reverse navigation.
+  pub fn moveFocus(self: &mut Self, forward: bool) -> u32 {
+    scope := self.rootId;
+    current := self.focusId;
+    for (i := current; i != NONE; i = self.nodes[i].parent) {
+      if (self.nodes[i].behavior.focusTrap) {
+        scope = i;
+        break;
+      }
+    }
+    best := NONE;
+    wrap := NONE;
+    bestGroup: u32 = 0;
+    wrapGroup: u32 = 0;
+    tab := current == NONE ? NOT_FOCUSABLE : self.nodes[current].behavior.tabIndex;
+    currentGroup := tab > 0 ? (u32)tab : NONE;
+    passed := false;
+    for (i := scope; i != NONE; i = self.advance(i, scope)) {
+      if (i == current) passed = true;
+      index := self.nodes[i].behavior.tabIndex;
+      if (index < 0 || !self.enabled(i)) continue;
+      group := index == 0 ? NONE : (u32)index;
+      if (wrap == NONE || (forward ? group < wrapGroup : group >= wrapGroup)) {
+        wrap = i;
+        wrapGroup = group;
+      }
+      if (current == NONE || i == current || (tab < 0 && index != 0)) continue;
+      after := group > currentGroup || (group == currentGroup && passed);
+      if (after == forward && (best == NONE || (forward ? group < bestGroup : group >= bestGroup))) {
+        best = i;
+        bestGroup = group;
+      }
+    }
+    if (best != NONE || wrap != NONE) self.focusId = best == NONE ? wrap : best;
+    if (current != self.focusId) self.activeId = NONE;
+    return self.focusId;
+  }
+
+  fn startsWith(self: &Self, item: u32, key: str) -> bool {
+    label := self.nodes[item].behavior.label;
+    if (label.len != 0) return text.eqIgnoreAsciiCase(label[..1], key);
+    for (id := item; id != NONE; id = self.advance(id, item)) {
+      if (self.nodes[id].kind != NodeKind.Text) continue;
+      value := self.nodes[id].value;
+      for (i: usize = 0; i < value.len; i++) {
+        if (value[i] > 32) return text.eqIgnoreAsciiCase(value[i..i + 1], key);
+      }
+    }
+    return false;
+  }
+
+  // Walk eligible siblings in document order without building an item array.
+  // Nested composites own their items. A toolbar takes the outermost control.
+  pub fn rove(self: &mut Self, key: str) -> bool {
+    current := self.focusId;
+    if (current == NONE) return false;
+    container := self.nodes[current].parent;
+    while (container != NONE && !composite(self.nodes[container].behavior.role)) container = self.nodes[container].parent;
+    if (container == NONE) return false;
+    widget := self.nodes[container].behavior.role;
+    if (!itemOf(widget, self.nodes[current].behavior.role)) return false;
+    down := vertical(widget, self.nodes[container].behavior.orientation);
+    next := text.eq(key, down ? "ArrowDown" : "ArrowRight");
+    prev := text.eq(key, down ? "ArrowUp" : "ArrowLeft");
+    home := text.eq(key, "Home");
+    end := text.eq(key, "End");
+    typed := key.len == 1 && key[0] > 32 && key[0] < 127 &&
+      widget != Role.TabList && widget != Role.Toolbar && widget != Role.RadioGroup;
+    if (!next && !prev && !home && !end && !typed) return false;
+
+    first := NONE;
+    last := NONE;
+    before := NONE;
+    after := NONE;
+    passed := false;
+    id := self.nodes[container].first;
+    while (id != NONE) {
+      role := self.nodes[id].behavior.role;
+      skip := composite(role) && !(widget == Role.Tree && role == Role.Tree);
+      if (itemOf(widget, role) && self.nodes[id].behavior.tabIndex != NOT_FOCUSABLE && self.enabled(id)) {
+        if (widget == Role.Toolbar) skip = true;
+        if (!typed || self.startsWith(id, key)) {
+          if (first == NONE) first = id;
+          last = id;
+          if (!passed && id != current) before = id;
+          if (passed && after == NONE) after = id;
+        }
+        if (id == current) passed = true;
+      }
+      id = skip ? self.afterSubtree(id, container) : self.advance(id, container);
+    }
+    if (!passed) return false;
+    wraps := widget != Role.ListBox && widget != Role.Tree;
+    target := NONE;
+    if (home) target = first;
+    else if (end) target = last;
+    else if (prev) target = before == NONE && wraps ? last : before;
+    else target = after == NONE && (wraps || typed) ? first : after;
+    if (target != NONE && target != current) {
+      self.focusId = target;
+      self.activeId = NONE;
+    }
+    return true;
+  }
+
+  pub fn keyTarget(self: &Self) -> u32 {
+    return self.focusId == NONE ? self.rootId : self.focusId;
+  }
+
+  // Pass the target as it was before dispatch and the handler's preventDefault
+  // decision. A target that lost focus during dispatch cannot receive a click.
+  pub fn finishKey(self: &mut Self, target: u32, input: Key, prevented: bool) -> u32 {
+    if (target == NONE || target != self.keyTarget() || prevented || (input.modifiers & 14) != 0 ||
+        self.pathPreventsKey(target, input.key, input.code, input.modifiers, input.composing, ev.platformPrimary())) return NONE;
+    if (!input.up && text.eq(input.key, "Tab")) {
+      _ := self.moveFocus((input.modifiers & ev.MOD_SHIFT) == 0);
+      return NONE;
+    }
+    if (!input.up && target == self.focusId && self.rove(input.key)) return NONE;
+    space := input.up && text.eq(input.key, " ");
+    enter := !input.up && !input.repeat && text.eq(input.key, "Enter");
+    if (target != self.focusId || !(space || enter) || !activates(self.nodes[target].behavior.role, space)) return NONE;
+    return self.listens(target, EventKind.Click) ? target : NONE;
+  }
+
+  pub fn press(self: &mut Self, target: u32, prevented: bool) {
+    self.clearPress();
+    if (target != NONE && !self.enabled(target)) return;
+    self.pressId = target;
+    if (prevented || self.pathPrevents(target, ev.PREVENT_FOCUS)) return;
+    i := target;
+    while (i != NONE && self.nodes[i].behavior.tabIndex == NOT_FOCUSABLE) i = self.nodes[i].parent;
+    if (self.focusId != i) self.activeId = NONE;
+    self.focusId = i;
+  }
+
+  pub fn setPointerCapture(self: &mut Self, target: u32) -> bool {
+    if (self.pressId == NONE || (target != NONE && !self.enabled(target))) return false;
+    self.captureId = target;
+    return true;
+  }
+
+  pub fn cancel(self: &mut Self) { self.clearPress(); }
+
+  // A release clicks the capture holder or the closest shared ancestor.
+  pub fn release(self: &mut Self, target: u32) -> u32 {
+    origin := self.pressId;
+    clicked := self.captureId;
+    self.clearPress();
+    if (origin == NONE) return NONE;
+    if (clicked == NONE && self.enabled(target)) {
+      a := origin;
+      b := target;
+      // Switching chains once aligns both walks without buffering either path.
+      while (a != b) {
+        a = a == NONE ? target : self.nodes[a].parent;
+        b = b == NONE ? origin : self.nodes[b].parent;
+      }
+      clicked = a;
+    }
+    return self.listens(clicked, EventKind.Click) ? clicked : NONE;
+  }
+
+  fn inPorts(self: &Self, target: u32, x: f32, y: f32) -> bool {
+    for (i := self.nodes[target].parent; i != NONE; i = self.nodes[i].parent) {
+      if (!self.nodes[i].virtualPort) continue;
+      r := self.nodes[i].bounds;
+      if (x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height) return false;
+    }
+    return true;
+  }
+
+  pub fn setVirtualTargets(self: &mut Self, active: u32, browse: u32) -> bool {
+    if (active != NONE && (self.focusId == NONE || !self.within(active, self.rootId))) return false;
+    if (browse != NONE && !self.within(browse, self.rootId)) return false;
+    self.activeId = active;
+    self.browseId = browse;
+    return true;
+  }
+
+  fn pinned(self: &Self, row: u32) -> bool {
+    return self.nodes[row].rowIndex != ~(usize)0 && (self.within(self.focusId, row) ||
+      self.within(self.activeId, row) || self.within(self.browseId, row));
+  }
+
+  pub fn bind(self: &mut Self, port: u32, list: &VirtualList, items: &[VirtualItem]) -> Status {
+    if (!self.contains(port)) return Status.UnknownNode;
+    if (self.nodes[port].kind != NodeKind.Box) return Status.WrongKind;
+    row := self.nodes[port].first;
+    for (i: usize = 0; i < items.len; i++) {
+      if (row == NONE || row != items[i].id || self.nodes[row].kind != NodeKind.Box ||
+          items[i].index >= list.len() || (i > 0 && items[i - 1].index >= items[i].index)) return Status.BadVirtualList;
+      row = self.nodes[row].next;
+    }
+    if (row != NONE) return Status.BadVirtualList;
+    if (!self.nodes[port].virtualPort) self.dirty = true;
+    self.nodes[port].virtualPort = true;
+    for (i: usize = 0; i < items.len; i++) {
+      id := items[i].id;
+      top := list.prefix(items[i].index) - list.scrollOffset();
+      if (self.nodes[id].rowIndex != items[i].index || self.nodes[id].rowTop != top) self.dirty = true;
+      self.nodes[id].rowIndex = items[i].index;
+      self.nodes[id].rowTop = top;
+    }
+    return Status.Ok;
+  }
+
+  pub fn clearList(self: &mut Self, port: u32) -> Status {
+    if (!self.contains(port)) return Status.UnknownNode;
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) self.nodes[i].rowIndex = ~(usize)0;
+    self.nodes[port].virtualPort = false;
+    self.dirty = true;
+    return Status.Ok;
+  }
+
+  pub fn virtualRange(self: &Self, port: u32, list: &VirtualList) -> VirtualRange {
+    result := list.requested();
+    if (self.contains(port) && self.nodes[port].virtualPort) {
+      for (i := self.focusId; i != NONE; i = self.nodes[i].parent) {
+        if (self.nodes[i].parent == port && self.nodes[i].rowIndex < result.count) {
+          result.pinnedId = i;
+          result.pinned = self.nodes[i].rowIndex;
+          break;
+        }
+      }
+    }
+    return result;
+  }
+
+  // Include focus, its active descendant, and the host's browse cursor even
+  // outside the contiguous range. Return None without writes on short storage.
+  pub fn virtualIndices(self: &Self, port: u32, list: &VirtualList, out: &mut [usize]) -> Option<usize> {
+    if (!self.contains(port) || !self.nodes[port].virtualPort) return .None;
+    range := list.requested();
+    extra: [3]usize = {};
+    n: usize = 0;
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
+      index := self.nodes[i].rowIndex;
+      if (index >= range.count || (index >= range.first && index < range.end) || !self.pinned(i)) continue;
+      pos := n;
+      while (pos > 0 && extra[pos - 1] > index) {
+        extra[pos] = extra[pos - 1];
+        pos--;
+      }
+      extra[pos] = index;
+      n++;
+    }
+    if (range.end - range.first + n > out.len) return .None;
+    at: usize = 0;
+    while (at < n && extra[at] < range.first) {
+      out[at] = extra[at];
+      at++;
+    }
+    written := at;
+    for (i := range.first; i < range.end; i++) {
+      out[written] = i;
+      written++;
+    }
+    while (at < n) {
+      out[written] = extra[at];
+      written++;
+      at++;
+    }
+    return .Some(written);
+  }
+
+  // Call after frame. Bind the newly requested rows and frame again when
+  // geometry changes or the requested indices differ from the mounted ones.
+  pub fn settle(self: &mut Self, port: u32, list: &mut VirtualList) -> Result<Option<bool>, AllocError> {
+    if (self.dirty || !self.within(port, self.rootId) || !self.nodes[port].virtualPort) return .Ok(.None);
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
+      if (self.nodes[i].rowIndex >= list.len()) return .Ok(.None);
+    }
+    box := self.nodes[port].bounds;
+    scroll := list.scrollOffset();
+    if (!list.viewport(scroll, box.width, box.height)) return .Ok(.None);
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
+      try list.measure(self.nodes[i].rowIndex, self.nodes[i].bounds.height);
+    }
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
+      top := list.prefix(self.nodes[i].rowIndex) - list.scrollOffset();
+      if (self.nodes[i].rowTop != top) self.dirty = true;
+      self.nodes[i].rowTop = top;
+    }
+    return .Ok(.Some(self.dirty));
+  }
+}

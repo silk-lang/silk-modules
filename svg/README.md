@@ -31,11 +31,15 @@ fn main() -> i32 {
 | Area | Supported |
 | --- | --- |
 | Geometry | All absolute and relative SVG path commands, implicit repetitions, compact arc flags, smooth controls, rounded rectangles, circles, ellipses, lines, polylines and polygons |
-| Coordinates | Root viewBox and preserveAspectRatio, matrix, translate, scale, rotate, skewX and skewY, percentages and common absolute length units |
-| Structure | Groups, links as containers, local use references including forward references, defs, display, visibility and isolated opacity |
+| Coordinates | Root and nested viewBox and preserveAspectRatio, matrix, translate, scale, rotate, skewX and skewY, percentages and common absolute length units |
+| Structure | Groups, links, switch with requiredExtensions, local use and symbol instances, defs, display, visibility, viewport overflow and isolated opacity |
 | Style | Presentation attributes, inline declarations, embedded stylesheets, inherited currentColor, solid CSS colors, fill and stroke opacity |
 | Paint | Nonzero and even-odd fill, butt, square and round caps, miter, bevel and round joins, dash arrays and offsets |
 | Gradients | Linear and two-circle radial, local href templates, object or user coordinates, gradientTransform, pad, repeat and reflect |
+| Layers | Local clip paths and masks, object and user coordinates, alpha and luminance masks, add, intersect, exclude and subtract, isolation and all 16 CSS blend modes |
+| Filters | Local URL chains, templates, named results, source and background images and alpha, gradient and solid paint inputs, primitive subregions, sRGB and linearRGB |
+| Primitives | Flood, offset, merge, blend, composite including arithmetic, color matrix, component transfer, blur, drop shadow, morphology, convolution, displacement and tile |
+| CSS filter functions | blur, brightness, contrast, drop-shadow, grayscale, hue-rotate, invert, opacity, saturate and sepia |
 
 The renderer flattens curves at 1/8 device pixel tolerance. Scan conversion intersects four horizontal cuts per pixel and integrates horizontal span lengths. It evaluates winding before coverage and applies source-over compositing once for each fill and stroke.
 
@@ -43,9 +47,9 @@ The renderer flattens curves at 1/8 device pixel tolerance. Scan conversion inte
 
 Use this for controlled static artwork. The reader accepts a subset of XML with quoted attributes. It rejects DTDs, skips comments and processing instructions, and does no entity expansion or namespace resolution. The caller sets the output viewport. Without a viewBox, one user unit maps to one pixel. Unsupported elements are skipped.
 
-Nested SVG viewports, text, images, clip paths, masks, filters, patterns, markers, animation and external resources are outside this port. It implements a subset of the original CSS, length and gradient rules. Object bounds and dash positions use flattened geometry. Extreme coordinates, tangential radial gradients and closed dashed seams can differ from Silk.
+Text, images including feImage, lighting, turbulence, patterns, markers, animation, GPU and external resources remain outside this port. Filter resolution resampling, kernelUnitLength, CSS image masks, full use shadow styling and 3D transforms are also missing. Clip shapes composite separately, so overlapping antialiased edges can differ. For effects, rectangles use geometric bounds and other elements generally use the rendered pixel extent. Transformed regions use axis-aligned device bounds. Filter primitives read presentation attributes with limited inline style support. It implements a subset of the original CSS, length and gradient rules. Object bounds and dash positions use flattened geometry. Extreme coordinates, tangential radial gradients and closed dashed seams can differ from Silk.
 
-Limits include 64 nested elements including use expansion, 262,144 elements or visits, 128 matched declarations per subject, 64 gradient stops, 16 gradient templates, 64 dash lengths and 1,048,576 segments, vertices or edges per path. Opacity isolation allocates a surface per active translucent layer. Restrict dimensions and input complexity when embedding.
+Limits include 64 nested elements including use expansion, 262,144 elements or visits, 128 matched declarations per subject, 64 gradient stops, 16 gradient templates, 64 dash lengths and 1,048,576 segments, vertices or edges per path. A filter chain or mask list can contain 16 entries. Each URL filter allows 64 primitives, 16 templates, 256 convolution coefficients or transfer samples, and up to 2²⁶ retained result pixels. Layer isolation and effects allocate full viewport surfaces. Named filter results remain live until the URL filter finishes. Restrict dimensions and input complexity when embedding.
 
 ## Verification and benchmarks
 
@@ -56,10 +60,10 @@ vel task bench svg both
 vel task render svg both
 ```
 
-[tests.vel](tests.vel) checks parsing and rendering behavior plus 26 reference cases at their declared dimensions. The entire Silk `own` suite contributes 14 SVG pairs and a literal 4×4 RGBA oracle. Eleven additional pairs cover gradients from the `painting` suite. Comparisons require exact output across every pixel. Run from the repository root so the test can read the fixtures.
+[tests.vel](tests.vel) checks parsing and rendering behavior plus 228 reference cases at their declared dimensions. The entire Silk `own` suite contributes 14 SVG pairs and a literal 4×4 RGBA oracle. Eleven additional pairs cover gradients from the `painting` suite. The remaining 202 cases include 124 filters, 23 clipping, 32 masking, 18 compositing and five structure cases. Comparisons require exact output across every pixel. The `.pairs` files in [fixtures](fixtures/) group the upstream SVG inputs and references by suite, retaining filenames and normalizing trailing whitespace. Run from the repository root so the test can read the fixtures.
 
 [bench.vel](bench.vel) ports the Silk iconset generator with seed 7. It prepares 128 distinct 32×32 documents, warms up once, then times eight batches of XML parsing, style resolution, path construction and rasterization. Source generation, checksum verification and PNG encoding are outside the timed interval. Compare the printed nanoseconds per icon and checksum across backends.
 
 ## Sources
 
-Adapted from [silk-lang/modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib), especially `svg/modules/src/{used_geometry,used_paints,vector_path}.silk`, `graphics/modules/geometry/src/{numeric,svg,shapes,arcs}.silk`, `graphics/modules/vector/src/paint.silk` and `svg/src/bench_geometry.silk`. The XML reader and scanline backend are Vel implementations. Fixtures come from `svg/modules/tests/fixtures/{own,painting}`. The [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) files are copied from the original SVG library.
+Adapted from [silk-lang/modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib), especially `svg/modules/src/{used_geometry,used_paints,vector_path}.silk`, `graphics/modules/geometry/src/{numeric,svg,shapes,arcs}.silk`, `graphics/modules/vector/src/paint.silk` and `svg/src/bench_geometry.silk`. The XML reader and scanline backend are Vel implementations. The layer and filter ports also draw on `svg/modules/filters/src` and `graphics/modules/vector/src/{filter,layer}.silk`. Fixtures come from `svg/modules/tests/fixtures`. The [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) files are copied from the original SVG library.

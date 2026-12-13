@@ -1,4 +1,9 @@
 // SVG static document rendering and public geometry entry points.
+import svg.filters
+import svg.layer { Space, bounds, ensure, find, clip }
+import graphics.blend { Blend, blend }
+import graphics.filter { Region, convert }
+import std.text { trimAscii, startsWith }
 import svg.gradient { Brush, prepare }
 import svg.dash { dash }
 pub import svg.path { Segment, Kind, ParsedPath, parsePath, points }
@@ -13,7 +18,8 @@ import svg.path { append, segment }
 import graphics.geometry as g { Transform }
 import graphics.math as m
 import graphics.color
-import css { Element }
+import css { Element, Cascade, Entry }
+import css.scan
 import std.text { eq }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -28,6 +34,10 @@ struct Context<'a> {
   userWidth: f64,
   userHeight: f64,
   diagonal: f64,
+  resource: usize,
+  clipping: bool,
+  clipBox: g.Rect,
+  background: Option<Region>,
 };
 
 fn geometry(ctx: &Context, tag: Tag, path: &mut Vec<Segment>) -> bool {
@@ -103,10 +113,192 @@ fn shape(ctx: &Context, pixels: &mut [u32], tag: Tag, t: Transform, s: Style) ->
 
 fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, inherited: Style, ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool;
 
+fn mask(ctx: &Context, space: Space, id: str, clipping: bool, mode: str, pixels: &mut [u32],
+  ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
+  idx := find(ctx.tags, clipping ? "clipPath" : "mask", id);
+  if (idx == 0) {
+    if (!clipping) for (i: usize = 0; i < pixels.len; i++) pixels[i] = 0;
+    return true;
+  }
+  attrs := ctx.tags[idx].attrs;
+  local := *ctx;
+  local.resource = idx;
+  local.clipping = clipping;
+  local.clipBox = space.box;
+  t := space.t;
+  if (eq(trimAscii(get(attrs, clipping ? "clipPathUnits" : "maskContentUnits")), "objectBoundingBox")) {
+    box := space.box;
+    t = g.multiply(space.t, g.matrix(box.xMax - box.xMin, 0.0, 0.0, box.yMax - box.yMin, box.xMin, box.yMin));
+    if (!clipping) {
+      local.userWidth = 1.0;
+      local.userHeight = 1.0;
+      local.diagonal = 1.0;
+    }
+  }
+  surface := Vec<u32>.new(ctx.alloc);
+  if (!ensure(&mut surface, pixels.len)) return false;
+  if (!element(&local, surface.asMutSlice(), idx, t, style.initial(), ancestry, depth + 1, budget)) return false;
+  if (!clipping) {
+    bbox := !eq(trimAscii(get(attrs, "maskUnits")), "userSpaceOnUse");
+    region := space.rect(get(attrs, "x"), get(attrs, "y"), get(attrs, "width"), get(attrs, "height"),
+      bbox, space.defaultRegion(bbox));
+    clip(surface.asMutSlice(), ctx.width, space.pixels(region));
+  }
+  alpha := clipping || eq(mode, "alpha") || (!eq(mode, "luminance") && eq(trimAscii(get(attrs, "mask-type")), "alpha"));
+  if (!alpha && eq(get(attrs, "color-interpolation"), "linearRGB")) convert(surface.asMutSlice(), true);
+  src := surface.asSlice();
+  for (i: usize = 0; i < pixels.len; i++) {
+    c := src[i];
+    a := alpha ? c & 255 : ((c >> 24) * 2125 + ((c >> 16) & 255) * 7154 + ((c >> 8) & 255) * 721 + 5000) / 10000;
+    pixels[i] = clipping ? color.opacity(pixels[i], (u8)a) : a;
+  }
+  return true;
+}
+
+fn maskList(data: str, items: &mut [str]) -> usize {
+  start: usize = 0;
+  n: usize = 0;
+  while (start <= data.len) {
+    if (n == items.len) return 0;
+    part := scan.segment(data, start, ',', ',', false);
+    if (!part.valid) return 0;
+    items[n] = trimAscii(data[start..part.contentEnd]);
+    start = part.end + 1;
+    n++;
+  }
+  return n;
+}
+
+// The first mask image is on top. Short mode/operator lists repeat.
+fn masks(ctx: &Context, space: Space, s: Style, pixels: &mut [u32],
+  ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
+  images: [16]str = {};
+  modes: [16]str = {};
+  operations: [16]str = {};
+  count := maskList(s.mask, images);
+  nm := maskList(s.maskMode, modes);
+  no := maskList(s.maskComposite, operations);
+  if (count == 0 || nm == 0 || no == 0) return false;
+  accum := Vec<u32>.new(ctx.alloc);
+  tmp := Vec<u32>.new(ctx.alloc);
+  if (!ensure(&mut accum, pixels.len) || (count > 1 && !ensure(&mut tmp, pixels.len))) return false;
+  for (n := count; n > 0; n--) {
+    i := n - 1;
+    id := style.localId(images[i]);
+    if (n == count) {
+      if (!mask(ctx, space, id, false, modes[i % nm], accum.asMutSlice(), ancestry, depth, budget)) return false;
+    } else {
+      if (!mask(ctx, space, id, false, modes[i % nm], tmp.asMutSlice(), ancestry, depth, budget)) return false;
+      word := operations[i % no];
+      op := color.Operator.Over;
+      if (eq(word, "subtract")) op = color.Operator.Out;
+      if (eq(word, "intersect")) op = color.Operator.In;
+      if (eq(word, "exclude")) op = color.Operator.Xor;
+      dst := accum.asMutSlice();
+      src := tmp.asSlice();
+      for (j: usize = 0; j < dst.len; j++) dst[j] = color.composite(src[j], dst[j], op);
+    }
+  }
+  maskBytes := accum.asSlice();
+  for (i: usize = 0; i < pixels.len; i++) pixels[i] = color.opacity(pixels[i], (u8)maskBytes[i]);
+  return true;
+}
+
+fn fillViewport(ctx: &Context, pixels: &mut [u32], box: g.Rect, t: Transform) -> bool {
+  if (g.isEmptyRect(box)) return true;
+  path := Vec<Segment>.new(ctx.alloc);
+  if (!rectangle(box.xMin, box.yMin, box.xMax - box.xMin, box.yMax - box.yMin, 0.0, 0.0, &mut path)) return false;
+  vertices := Vec<Vertex>.new(ctx.alloc);
+  if (!flatten(path.asSlice(), 0.125, &mut vertices)) return false;
+  edges := Vec<Edge>.new(ctx.alloc);
+  if (!fillEdges(&mut edges, vertices.asSlice(), t)) return false;
+  return paint(ctx.alloc, pixels, ctx.width, ctx.height, edges.asSlice(), 255, false);
+}
+
+// Position the viewport in the parent coordinate system. The viewBox
+// transform applies to content only, leaving the overflow clip in place.
+fn nested(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, s: Style,
+  ancestry: &mut [Element], depth: usize, budget: &mut usize, instance: str) -> bool {
+  attrs := ctx.tags[index].attrs;
+  x := length(get(attrs, "x"), ctx.userWidth, 0.0);
+  y := length(get(attrs, "y"), ctx.userHeight, 0.0);
+  w := length(get(instance, "width"), ctx.userWidth, length(get(attrs, "width"), ctx.userWidth, ctx.userWidth));
+  h := length(get(instance, "height"), ctx.userHeight, length(get(attrs, "height"), ctx.userHeight, ctx.userHeight));
+  if (w <= 0.0 || h <= 0.0) return true;
+  local := *ctx;
+  local.resource = index;
+  local.userWidth = w;
+  local.userHeight = h;
+  before := match transform(get(attrs, "transform")) { .Some(v) => g.multiply(parent, v), .None => parent };
+  frame := g.multiply(before, g.translate(x, y));
+  t := frame;
+  match viewBox(get(attrs, "viewBox")) {
+    .Some(box) => {
+      if (g.isEmptyRect(box)) return true;
+      local.userWidth = box.xMax - box.xMin;
+      local.userHeight = box.yMax - box.yMin;
+      transformBox := match viewport(box, w, h, get(attrs, "preserveAspectRatio")) {
+        .Some(v) => v, .None => { return false; }
+      };
+      t = g.multiply(frame, transformBox);
+    },
+    .None => {},
+  };
+  local.diagonal = m.scaledLength(local.userWidth, local.userHeight) / m.sqrt(2.0);
+  entries: [32]Entry = {};
+  c := Cascade.make(&mut entries);
+  if (!c.inlineStyle(get(attrs, "style"))) return false;
+  overflow := style.property(&c, attrs, "overflow");
+  horizontal := style.property(&c, attrs, "overflow-x");
+  vertical := style.property(&c, attrs, "overflow-y");
+  clipX := !eq(horizontal.len == 0 ? overflow : horizontal, "visible");
+  clipY := !eq(vertical.len == 0 ? overflow : vertical, "visible");
+  legacy := style.property(&c, attrs, "clip");
+  clipped := startsWith(legacy, "rect(") && legacy[legacy.len - 1] == ')';
+  if (!clipX && !clipY && !clipped) return element(&local, pixels, index, t, s, ancestry, depth, budget);
+  region := g.rectAt(0.0, 0.0, w, h);
+  if (!clipX || !clipY) {
+    inv := match g.inverse(frame) { .Some(v) => v, .None => { return true; } };
+    full := g.rectAt(0.0, 0.0, (f64)ctx.width, (f64)ctx.height);
+    area := match g.mapRect(inv, full) { .Some(v) => v, .None => { return false; } };
+    if (!clipX) { region.xMin = area.xMin; region.xMax = area.xMax; }
+    if (!clipY) { region.yMin = area.yMin; region.yMax = area.yMax; }
+  }
+  if (clipped) {
+    words: [4]str = {};
+    if (maskList(legacy[5..legacy.len - 1], words) == 4) {
+      r: g.Rect = { length(words[3], local.userWidth, 0.0), length(words[0], local.userHeight, 0.0),
+        length(words[1], local.userWidth, local.userWidth), length(words[2], local.userHeight, local.userHeight) };
+      invFrame := match g.inverse(frame) { .Some(v) => v, .None => { return true; } };
+      localClip := match g.mapRect(g.multiply(invFrame, t), r) { .Some(v) => v, .None => { return true; } };
+      region = match g.intersectRects(region, localClip) { .Some(v) => v, .None => { return true; } };
+    }
+  }
+  layer := Vec<u32>.new(ctx.alloc);
+  maskPixels := Vec<u32>.new(ctx.alloc);
+  if (!ensure(&mut layer, pixels.len) || !ensure(&mut maskPixels, pixels.len)) return false;
+  if (!fillViewport(ctx, maskPixels.asMutSlice(), region, frame)) return false;
+  if (!element(&local, layer.asMutSlice(), index, t, s, ancestry, depth, budget)) return false;
+  source := layer.asSlice();
+  coverage := maskPixels.asSlice();
+  for (i: usize = 0; i < pixels.len; i++) {
+    pixels[i] = color.over(color.opacity(source[i], (u8)coverage[i]), pixels[i]);
+  }
+  return true;
+}
+
 fn contents(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, s: Style,
   ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
   tag := ctx.tags[index];
-  if (index == 0 || eq(tag.name, "g") || eq(tag.name, "a")) {
+  if (ctx.clipping && (eq(tag.name, "g") || eq(tag.name, "a"))) return true;
+  if (eq(tag.name, "switch")) {
+    for (i := index + 1; i < tag.end; i = ctx.tags[i].end) {
+      if (get(ctx.tags[i].attrs, "requiredExtensions").len > 0) continue;
+      return element(ctx, pixels, i, t, s, ancestry, depth + 1, budget);
+    }
+    return true;
+  }
+  if (index == ctx.resource || eq(tag.name, "g") || eq(tag.name, "a")) {
     child := index + 1;
     while (child < tag.end) {
       if (!element(ctx, pixels, child, t, s, ancestry, depth + 1, budget)) return false;
@@ -123,6 +315,9 @@ fn contents(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, s: St
     local := g.multiply(t, g.translate(x, y));
     for (i: usize = 1; i < ctx.tags.len; i++) {
       if (eq(get(ctx.tags[i].attrs, "id"), href[1..])) {
+        if (eq(ctx.tags[i].name, "symbol") || eq(ctx.tags[i].name, "svg")) {
+          return nested(ctx, pixels, i, local, s, ancestry, depth + 1, budget, tag.attrs);
+        }
         return element(ctx, pixels, i, local, s, ancestry, depth + 1, budget);
       }
     }
@@ -137,29 +332,68 @@ fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, i
   *budget = *budget - 1;
   tag := ctx.tags[index];
   attrs := tag.attrs;
+  if (index != ctx.resource && eq(tag.name, "svg")) {
+    return nested(ctx, pixels, index, parent, inherited, ancestry, depth, budget, "");
+  }
   e: Element = { tag.name, get(attrs, "id"), get(attrs, "class"), "" };
   ancestry[depth] = e;
   s := match style.compute(tag, ctx.sheets, ancestry[..depth + 1], inherited, ctx.diagonal) {
     .Some(value) => value, .None => { return false; },
   };
+  if (ctx.clipping) {
+    s.fill = style.initial().fill;
+    s.line = style.initial().line;
+    s.fillAlpha = 255;
+    s.opacity = 255;
+    s.evenOdd = s.clipEvenOdd;
+    s.blend = Blend.Normal;
+    s.filter = "";
+    s.mask = "";
+  }
+  if (eq(tag.name, "symbol") && index == ctx.resource) s.display = true;
+  if (eq(tag.name, "mask")) {
+    s.filter = "";
+    s.opacity = 255;
+  }
   if (!s.display || s.opacity == 0) return true;
   t := parent;
-  match transform(get(attrs, "transform")) {
+  if (!eq(tag.name, "mask") && !(index == ctx.resource && index > 0 && eq(tag.name, "svg"))) match transform(get(attrs, "transform")) {
     .Some(value) => { t = g.multiply(parent, value); }, .None => {},
   };
   if (!g.isFiniteTransform(t)) return false;
-  if (s.opacity == 255) return contents(ctx, pixels, index, t, s, ancestry, depth, budget);
+  if (s.opacity == 255 && !s.isolate && s.blend == Blend.Normal && s.filter.len == 0
+    && s.clip.len == 0 && s.mask.len == 0) return contents(ctx, pixels, index, t, s, ancestry, depth, budget);
 
-  // Isolate the whole object (including child overlap, fill and stroke).
+  // Isolate once, then apply filter, clip, mask and opacity in order.
   layer := Vec<u32>.new(ctx.alloc);
-  match layer.reserve(pixels.len) { .Ok(_) => {}, .Err(_) => { return false; } };
-  for (i: usize = 0; i < pixels.len; i++) {
-    match layer.push(0) { .Ok(_) => {}, .Err(_) => { return false; } };
+  if (!ensure(&mut layer, pixels.len)) return false;
+  childCtx := *ctx;
+  enable := trimAscii(get(attrs, "enable-background"));
+  if (startsWith(enable, "new")) {
+    childCtx.background = Option<Region>.None;
+    match viewBox(enable[3..]) {
+      .Some(r) => {
+        extent: Space = { ctx.width, ctx.height, ctx.userWidth, ctx.userHeight, t, r };
+        childCtx.background = Option<Region>.Some(extent.pixels(r));
+      }, .None => {},
+    };
   }
-  if (!contents(ctx, layer.asMutSlice(), index, t, s, ancestry, depth, budget)) return false;
+  if (!contents(&childCtx, layer.asMutSlice(), index, t, s, ancestry, depth, budget)) return false;
+  if (s.filter.len > 0 || s.clip.len > 0 || s.mask.len > 0) {
+    box := bounds(ctx.width, layer.asSlice(), t);
+    if (ctx.clipping && ctx.resource == index) box = ctx.clipBox;
+    if (eq(tag.name, "rect")) {
+      box = g.rectAt(length(get(attrs, "x"), ctx.userWidth, 0.0), length(get(attrs, "y"), ctx.userHeight, 0.0),
+        length(get(attrs, "width"), ctx.userWidth, 0.0), length(get(attrs, "height"), ctx.userHeight, 0.0));
+    }
+    space: Space = { ctx.width, ctx.height, ctx.userWidth, ctx.userHeight, t, box };
+    if (s.filter.len > 0 && !filters.apply(ctx.alloc, ctx.tags, ctx.sheets, space, s, layer.asMutSlice(), pixels, ctx.background)) return false;
+    if (s.clip.len > 0 && !mask(ctx, space, s.clip, true, "", layer.asMutSlice(), ancestry, depth, budget)) return false;
+    if (s.mask.len > 0 && !masks(ctx, space, s, layer.asMutSlice(), ancestry, depth, budget)) return false;
+  }
   src := layer.asSlice();
   for (i: usize = 0; i < pixels.len; i++) {
-    pixels[i] = color.over(color.opacity(src[i], s.opacity), pixels[i]);
+    pixels[i] = blend(color.opacity(src[i], s.opacity), pixels[i], s.blend, true);
   }
   return true;
 }
@@ -177,7 +411,7 @@ pub fn renderWithAllocator(a: AllocRef, source: str, width: usize, height: usize
       match sheets.push(list[i].body) { .Ok(_) => {}, .Err(_) => { return false; } };
     }
   }
-  ctx: Context = { a, list, sheets.asSlice(), width, height, (f64)width, (f64)height, 0.0 };
+  ctx: Context = { a, list, sheets.asSlice(), width, height, (f64)width, (f64)height, 0.0, 0, false, {}, Option<Region>.None };
   for (i: usize = 0; i < pixels.len; i++) pixels[i] = 0;
   t := g.identity();
   attrs := list[0].attrs;
