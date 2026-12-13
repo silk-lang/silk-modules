@@ -1,0 +1,538 @@
+import css.output { Output }
+// Borrowed CSSOM declaration and rule stores. Mutations never retain slices
+// of serialization scratch unless explicitly passed back as new source text.
+pub import css.catalog { Property, lookup, item, COUNT }
+import css.selectors { Element }
+import css.cascade { Cascade, Priority }
+import css.syntax { Declaration, Declarations, Parts, Rule, Rules, StyleBlocks }
+import css.properties { longhand, custom }
+import css.media { Media, matchesMedia }
+import css.values { Metrics, parseLength, parseNumber }
+import css.colors { parseColor }
+import css.scan
+import css.supports { matchesSupports }
+import css.variables
+import std.text as text { eqIgnoreAsciiCase as eq }
+
+pub enum Error { Capacity, Syntax, ReadOnly, Index, NotFound, InvalidState, Type }
+pub const NO_RULE: usize = ~(usize)0;
+
+
+fn canonical(s: str) -> str {
+  if (custom(s)) return s.len > 2 && scan.nameEnd(s, 0) == s.len ? s : "";
+  if (eq(s, "font-stretch")) return "font-width";
+  return match lookup(s) { .Some(p) => p.name, .None => "", };
+}
+
+fn wide(s: str) -> bool {
+  return eq(s, "initial") || eq(s, "unset") || eq(s, "inherit") || eq(s, "revert") || eq(s, "revert-layer");
+}
+
+fn valid(name: str, value: str) -> bool {
+  if (custom(name) || wide(value) || variables.next(value, 0) != value.len) return true;
+  if (eq(name, "width") || eq(name, "height") || eq(name, "min-width") || eq(name, "min-height") ||
+      eq(name, "max-width") || eq(name, "max-height")) {
+    if (eq(value, "min-content") || eq(value, "max-content") || eq(value, "fit-content")) return true;
+    if (text.startsWith(name, "max-") ? eq(value, "none") : eq(value, "auto")) return true;
+    m := Metrics.viewport(0, 0);
+    return match parseLength(value, &m) {
+      .Some(_) => value[0] != '-', .None => false,
+    };
+  }
+  if (eq(name, "opacity") || eq(name, "fill-opacity") || eq(name, "stroke-opacity")) {
+    if (text.startsWith(value, "calc(")) return true;
+    n := value.len;
+    if (value[n - 1] == '%') n--;
+    return match parseNumber(value[..n]) { .Some(_) => true, .None => false, };
+  }
+  if (eq(name, "color") || eq(name, "background-color")) {
+    if (eq(value, "currentcolor")) return true;
+    return match parseColor(value) { .Some(_) => true, .None => false, };
+  }
+  return true;
+}
+
+// Reversible CSS shorthands sharing the pair or physical-side grammar.
+const GROUPS: [13]str = {
+  "overflow", "gap", "margin", "padding", "inset", "scroll-margin", "scroll-padding",
+  "border-width", "border-style", "border-color", "place-content", "place-items", "place-self"
+};
+
+fn group(name: str) -> Option<Property> {
+  for (i: usize = 0; i < 13; i++) if (eq(GROUPS[i], name)) return lookup(name);
+  return .None;
+}
+
+fn same(a: Declaration, b: Declaration) -> bool {
+  return a.important == b.important && text.eq(a.name, b.name) && text.eq(a.value, b.value);
+}
+
+pub struct StyleDeclaration<'a> {
+  entries: &'a mut [Declaration],
+  count: usize,
+  revision: usize,
+  readonly: bool,
+  owner: usize,
+}
+
+impl<'a> StyleDeclaration<'a> {
+  pub fn make(entries: &'a mut [Declaration]) -> Self {
+    s: StyleDeclaration<'a> = { .entries = entries, .owner = NO_RULE };
+    return s;
+  }
+
+  pub fn parse(source: str<'a>, entries: &'a mut [Declaration]) -> Result<Self, Error> {
+    s := Self.make(entries);
+    it := Declarations.parse(source);
+    while (true) {
+      d := match it.next() { .Some(v) => v, .None => { break; }, };
+      _ := try s.update(d.name, d.value, d.important, true);
+    }
+    s.revision = 0;
+    return .Ok(s);
+  }
+
+  pub fn length(self: &Self) -> usize { return self.count; }
+  pub fn mutationRevision(self: &Self) -> usize { return self.revision; }
+  pub fn setReadOnly(self: &mut Self, value: bool) { self.readonly = value; }
+  pub fn isReadOnly(self: &Self) -> bool { return self.readonly; }
+  pub fn parentRule(self: &Self) -> usize { return self.owner; }
+  pub fn setParentRule(self: &mut Self, id: usize) { self.owner = id; }
+
+  pub fn item(self: &Self, index: usize) -> str<'a> {
+    return index < self.count ? self.entries[index].name : "";
+  }
+
+  fn index(self: &Self, name: str) -> usize {
+    for (i: usize = 0; i < self.count; i++) if (text.eq(self.entries[i].name, name)) return i;
+    return self.count;
+  }
+
+  fn erase(self: &mut Self, index: usize) {
+    for (i := index + 1; i < self.count; i++) self.entries[i - 1] = self.entries[i];
+    self.count--;
+  }
+
+  fn update(self: &mut Self, property: str<'a>, value: str<'a>, important: bool, parsing: bool) -> Result<bool, Error> {
+    name := canonical(property);
+    if (name.len == 0 || value.len == 0 || !valid(name, value)) return .Ok(false);
+    fields: [4]Declaration = {};
+    n: usize = 1;
+    fields[0].name = name;
+    fields[0].value = value;
+    match group(name) {
+      .Some(g) => {
+        n = g.longhandCount;
+        parts := match Parts.parse(value) { .Some(v) => v, .None => { return .Ok(false); }, };
+        if (parts.count > n) return .Ok(false);
+        for (i: usize = 0; i < n; i++) {
+          fields[i].name = g.longhandAt(i);
+          fields[i].value = longhand(name, value, fields[i].name);
+          if (fields[i].value.len == 0 || (parts.count > 1 && wide(fields[i].value))) return .Ok(false);
+        }
+      },
+      .None => {},
+    }
+    // Reserve room for all affected longhands before writing the first.
+    needed: usize = 0;
+    for (i: usize = 0; i < n; i++) {
+      fields[i].important = important;
+      if (self.index(fields[i].name) == self.count) needed++;
+    }
+    if (needed > self.entries.len - self.count) return .Err(.Capacity);
+    changed := false;
+    for (i: usize = 0; i < n; i++) {
+      at := self.index(fields[i].name);
+      if (at != self.count) {
+        current := self.entries[at];
+        if (parsing && current.important && !important) continue;
+        if (!parsing && same(current, fields[i])) continue;
+        self.erase(at);
+      }
+      self.entries[self.count] = fields[i];
+      self.count++;
+      changed = true;
+    }
+    if (changed) self.revision++;
+    return .Ok(changed);
+  }
+
+  pub fn setProperty(self: &mut Self, name: str<'a>, value: str<'a>, priority: str) -> Result<bool, Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    if (value.len == 0) return self.removeProperty(name);
+    if (priority.len > 0 && !eq(priority, "important")) return .Ok(false);
+    part := scan.segment(value, 0, '!', ';', false);
+    if (!part.valid || part.end != value.len) return .Ok(false);
+    return self.update(name, scan.trim(value[..part.contentEnd]), priority.len > 0, false);
+  }
+
+  pub fn setCssText(self: &mut Self, source: str<'a>, scratch: &mut [Declaration]) -> Result<bool, Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    next := try Self.parse(source, scratch);
+    if (next.count > self.entries.len) return .Err(.Capacity);
+    changed := self.count != next.count;
+    for (i: usize = 0; i < next.count; i++) {
+      if (!changed && !same(self.entries[i], next.entries[i])) changed = true;
+      self.entries[i] = next.entries[i];
+    }
+    self.count = next.count;
+    if (changed) self.revision++;
+    return .Ok(changed);
+  }
+
+  pub fn removeProperty(self: &mut Self, name: str) -> Result<bool, Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    saved := self.count;
+    match group(name) {
+      .Some(g) => {
+        for (i: usize = 0; i < g.longhandCount; i++) {
+          at := self.index(g.longhandAt(i));
+          if (at < self.count) self.erase(at);
+        }
+      },
+      .None => {
+        at := self.index(canonical(name));
+        if (at < self.count) self.erase(at);
+      },
+    }
+    if (self.count != saved) self.revision++;
+    return .Ok(saved != self.count);
+  }
+
+  pub fn clear(self: &mut Self) -> Result<bool, Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    if (self.count == 0) return .Ok(false);
+    self.count = 0;
+    self.revision++;
+    return .Ok(true);
+  }
+
+  pub fn get(self: &Self, name: str) -> str<'a> {
+    at := self.index(canonical(name));
+    return at == self.count ? "" : self.entries[at].value;
+  }
+
+  fn gather(self: &Self, g: Property, values: &mut [str]) -> usize {
+    priority := false;
+    n := g.longhandCount;
+    for (i: usize = 0; i < n; i++) {
+      at := self.index(g.longhandAt(i));
+      if (at == self.count) return 0;
+      d := self.entries[at];
+      if (i > 0 && priority != d.important) return 0;
+      priority = d.important;
+      values[i] = d.value;
+      if (i > 0 && (wide(values[0]) || wide(values[i])) && !eq(values[0], values[i])) return 0;
+    }
+    if (n == 4 && text.eq(values[3], values[1])) n--;
+    if (n == 3 && text.eq(values[2], values[0])) n--;
+    if (n == 2 && text.eq(values[1], values[0])) n--;
+    return n;
+  }
+
+  pub fn getPropertyPriority(self: &Self, name: str) -> str {
+    key := canonical(name);
+    match group(key) {
+      .Some(g) => {
+        values: [4]str = {};
+        if (self.gather(g, &mut values) == 0) return "";
+        key = g.longhandAt(0);
+      },
+      .None => {},
+    }
+    at := self.index(key);
+    return at != self.count && self.entries[at].important ? "important" : "";
+  }
+
+  fn writeValue(self: &Self, name: str, out: &mut Output) -> bool {
+    values: [4]str = {};
+    match group(name) {
+      .Some(g) => {
+        n := self.gather(g, &mut values);
+        for (i: usize = 0; i < n; i++) {
+          if (i > 0 && !out.write(" ")) return false;
+          if (!out.write(values[i])) return false;
+        }
+        return true;
+      },
+      .None => { return out.write(self.get(name)); },
+    }
+  }
+
+  pub fn getPropertyValue<'b>(self: &Self, name: str, bytes: &'b mut [u8]) -> Option<str<'b>> {
+    out: Output = { .bytes = bytes };
+    if (!self.writeValue(name, &mut out)) return .None;
+    return .Some(bytes[..out.used]);
+  }
+
+  pub fn cssText<'b>(self: &Self, bytes: &'b mut [u8]) -> Option<str<'b>> {
+    out: Output = { .bytes = bytes };
+    i: usize = 0;
+    while (i < self.count) {
+      name := self.entries[i].name;
+      step: usize = 1;
+      // Compress adjacent, ordered longhands only. Combining nonadjacent
+      // declarations could change source order with logical counterparts.
+      for (j: usize = 0; j < 13; j++) {
+        g := match lookup(GROUPS[j]) { .Some(v) => v, .None => { continue; }, };
+        if (g.longhandCount > self.count - i) continue;
+        k: usize = 0;
+        while (k < g.longhandCount && text.eq(g.longhandAt(k), self.entries[i + k].name)) k++;
+        values: [4]str = {};
+        if (k == g.longhandCount && self.gather(g, &mut values) > 0) {
+          name = g.name;
+          step = k;
+          break;
+        }
+      }
+      if (i > 0 && !out.write(" ")) return .None;
+      if (!out.write(name) || !out.write(": ") || !self.writeValue(name, &mut out)) return .None;
+      if (self.entries[i].important && !out.write(" !important")) return .None;
+      if (!out.write(";")) return .None;
+      i += step;
+    }
+    return .Some(bytes[..out.used]);
+  }
+}
+
+pub struct MediaList<'a> {
+  queries: &'a mut [str<'a>],
+  count: usize,
+}
+
+impl<'a> MediaList<'a> {
+  pub fn make(storage: &'a mut [str<'a>]) -> Self {
+    list: MediaList<'a> = { .queries = storage };
+    return list;
+  }
+
+  pub fn length(self: &Self) -> usize { return self.count; }
+
+  pub fn item(self: &Self, index: usize) -> str<'a> {
+    return index < self.count ? self.queries[index] : "";
+  }
+
+  pub fn matches(self: &Self, env: &Media) -> bool {
+    if (self.count == 0) return true;
+    for (i: usize = 0; i < self.count; i++) if (matchesMedia(self.queries[i], env)) return true;
+    return false;
+  }
+
+  pub fn setMediaText(self: &mut Self, source: str<'a>) -> Result<bool, Error> {
+    textValue := scan.trim(source);
+    changed := false;
+    for (pass: usize = 0; pass < 2; pass++) {
+      i: usize = 0;
+      n: usize = 0;
+      while (i <= textValue.len && textValue.len > 0) {
+        start := scan.skip(textValue, i);
+        part := scan.segment(textValue, start, ',', ',', false);
+        if (n == self.queries.len) return .Err(.Capacity);
+        value := !part.valid || part.contentEnd == start ? "not all" : textValue[start..part.contentEnd];
+        if (pass == 0) {
+          if (n >= self.count || !text.eq(self.queries[n], value)) changed = true;
+        } else self.queries[n] = value;
+        n++;
+        i = part.end + 1;
+      }
+      if (n != self.count) changed = true;
+      if (pass == 1) self.count = n;
+    }
+    return .Ok(changed);
+  }
+
+  pub fn appendMedium(self: &mut Self, source: str<'a>) -> Result<bool, Error> {
+    s := scan.trim(source);
+    part := scan.segment(s, 0, ',', ',', false);
+    if (!part.valid || s.len == 0 || part.end != s.len) return .Ok(false);
+    for (i: usize = 0; i < self.count; i++) if (eq(s, self.queries[i])) return .Ok(false);
+    if (self.count == self.queries.len) return .Err(.Capacity);
+    self.queries[self.count++] = s;
+    return .Ok(true);
+  }
+
+  pub fn deleteMedium(self: &mut Self, source: str) -> Result<bool, Error> {
+    s := scan.trim(source);
+    n: usize = 0;
+    for (i: usize = 0; i < self.count; i++) {
+      if (!eq(s, self.queries[i])) self.queries[n++] = self.queries[i];
+    }
+    if (n == self.count) return .Err(.NotFound);
+    self.count = n;
+    return .Ok(true);
+  }
+
+  pub fn mediaText<'b>(self: &Self, bytes: &'b mut [u8]) -> Option<str<'b>> {
+    out: Output = { .bytes = bytes };
+    for (i: usize = 0; i < self.count; i++) {
+      if (i > 0 && !out.write(", ")) return .None;
+      if (!out.write(self.queries[i])) return .None;
+    }
+    return .Some(bytes[..out.used]);
+  }
+}
+
+// Rule IDs are stable even after removal. A live list follows the links,
+// while an old handle continues to read the detached rule's text.
+pub struct RuleSlot {
+  pub rule: Rule,
+  pub attached: bool,
+  next: usize,
+}
+
+fn singleRule(source: str) -> Option<Rule> {
+  s := scan.trim(source);
+  head := scan.segment(s, 0, '{', ';', false);
+  if (!head.valid || head.contentEnd == 0 || head.end == s.len) return .None;
+  out: Rule = { .selectors = s[..head.contentEnd], .statement = s[head.end] == ';' };
+  if (out.statement) {
+    if (s[0] != '@' || scan.skip(s, head.end + 1) != s.len) return .None;
+  } else {
+    body := scan.segment(s, head.end + 1, '}', '}', false);
+    if (!body.valid || body.end == s.len || scan.skip(s, body.end + 1) != s.len) return .None;
+    out.body = s[head.end + 1..body.end];
+  }
+  return .Some(out);
+}
+
+pub struct StyleSheet<'a> {
+  slots: &'a mut [RuleSlot],
+  used: usize,
+  first: usize,
+  count: usize,
+  pending: bool,
+  revision: usize,
+  pub disabled: bool,
+}
+
+impl<'a> StyleSheet<'a> {
+  pub fn make(storage: &'a mut [RuleSlot]) -> Self {
+    sheet: StyleSheet<'a> = { .slots = storage, .first = NO_RULE };
+    return sheet;
+  }
+  pub fn length(self: &Self) -> usize { return self.count; }
+  pub fn mutationRevision(self: &Self) -> usize { return self.revision; }
+  pub fn modificationPending(self: &Self) -> bool { return self.pending; }
+
+  pub fn item(self: &Self, index: usize) -> usize {
+    if (index >= self.count) return NO_RULE;
+    id := self.first;
+    for (i: usize = 0; i < index; i++) id = self.slots[id].next;
+    return id;
+  }
+
+  pub fn rule(self: &Self, id: usize) -> Option<RuleSlot> {
+    if (id >= self.used) return .None;
+    return .Some(self.slots[id]);
+  }
+
+  pub fn rulesFor(self: &Self, id: usize) -> Option<StyleBlocks> {
+    if (id >= self.used || self.slots[id].rule.statement) return .None;
+    return .Some(StyleBlocks.parse(self.slots[id].rule.body));
+  }
+
+  pub fn insertRule(self: &mut Self, source: str<'a>, index: usize) -> Result<usize, Error> {
+    if (self.pending) return .Err(.InvalidState);
+    if (index > self.count) return .Err(.Index);
+    r := match singleRule(source) { .Some(v) => v, .None => { return .Err(.Syntax); }, };
+    if (self.used == self.slots.len) return .Err(.Capacity);
+    id := self.used;
+    slot: RuleSlot = { r, true, self.item(index) };
+    self.slots[id] = slot;
+    if (index == 0) self.first = id;
+    else {
+      prev := self.item(index - 1);
+      self.slots[prev].next = id;
+    }
+    self.used++;
+    self.count++;
+    self.revision++;
+    return .Ok(id);
+  }
+
+  pub fn deleteRule(self: &mut Self, index: usize) -> Result<usize, Error> {
+    if (self.pending) return .Err(.InvalidState);
+    id := self.item(index);
+    if (id == NO_RULE) return .Err(.Index);
+    if (index == 0) self.first = self.slots[id].next;
+    else {
+      prev := self.item(index - 1);
+      self.slots[prev].next = self.slots[id].next;
+    }
+    self.slots[id].attached = false;
+    self.count--;
+    self.revision++;
+    return .Ok(id);
+  }
+
+  pub fn beginReplace(self: &mut Self) -> Result<bool, Error> {
+    if (self.pending) return .Err(.InvalidState);
+    self.pending = true;
+    return .Ok(true);
+  }
+
+  pub fn cancelReplace(self: &mut Self) { self.pending = false; }
+
+  pub fn finishReplace(self: &mut Self, source: str<'a>) -> Result<bool, Error> {
+    if (!self.pending) return .Err(.InvalidState);
+    self.pending = false;
+    it := Rules.parse(source);
+    end := self.used;
+    while (true) {
+      r := match it.nextRule(true, true) { .Some(v) => v, .None => { break; }, };
+      if (r.selectors[0] == '@' && eq(r.selectors[1..scan.nameEnd(r.selectors, 1)], "import")) continue;
+      if (end == self.slots.len) return .Err(.Capacity);
+      slot: RuleSlot = { r, true, end + 1 };
+      self.slots[end++] = slot;
+    }
+    for (id := self.first; id != NO_RULE; id = self.slots[id].next) self.slots[id].attached = false;
+    self.count = end - self.used;
+    self.first = self.count == 0 ? NO_RULE : self.used;
+    if (self.count != 0) self.slots[end - 1].next = NO_RULE;
+    self.used = end;
+    self.revision++;
+    return .Ok(true);
+  }
+
+  pub fn replaceSync(self: &mut Self, source: str<'a>) -> Result<bool, Error> {
+    _ := try self.beginReplace();
+    return self.finishReplace(source);
+  }
+
+  // Apply the live list with the same at-rule support as Cascade.mediaSheet.
+  // Top-level rules are already split, so this needs no serialization buffer.
+  pub fn apply(self: &Self, target: &mut Cascade<'a>, path: &[Element], priority: Priority, env: &Media) -> bool {
+    if (self.disabled) return true;
+    saved := target.len();
+    for (id := self.first; id != NO_RULE; id = self.slots[id].next) {
+      r := self.slots[id].rule;
+      if (r.statement) continue;
+      h := r.selectors;
+      if (h[0] == '@') {
+        end := scan.nameEnd(h, 1);
+        if (eq(h[1..end], "supports")) {
+          if (!matchesSupports(h[end..])) continue;
+        } else if (!eq(h[1..end], "media") || !matchesMedia(h[end..], env)) continue;
+        if (target.mediaSheet(r.body, path, priority, env)) continue;
+      } else {
+        if (target.styleRule(r, path, priority, env)) continue;
+      }
+      target.truncate(saved);
+      return false;
+    }
+    return true;
+  }
+
+  pub fn cssText<'b>(self: &Self, bytes: &'b mut [u8]) -> Option<str<'b>> {
+    out: Output = { .bytes = bytes };
+    for (id := self.first; id != NO_RULE; id = self.slots[id].next) {
+      r := self.slots[id].rule;
+      if (id != self.first && !out.write("\n")) return .None;
+      if (!out.write(r.selectors)) return .None;
+      if (r.statement) {
+        if (!out.write(";")) return .None;
+      } else if (!out.write(" {") || !out.write(r.body) || !out.write("}")) return .None;
+    }
+    return .Some(bytes[..out.used]);
+  }
+}

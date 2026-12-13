@@ -2,7 +2,7 @@
 
 Use [Loom's static web backend](mod.vel) to generate HTML pages or fragments from ordinary Vel view functions. A generated page works with browser-native navigation, disclosure widgets, and form controls. The renderer runs on the build machine, with no browser script or Wasm runtime required.
 
-For a stateful application, [loom.runtime](runtime.vel) runs a typed model and message loop. [loom.dispatch](dispatch.vel) connects it to event paths supplied by a host.
+For a stateful application, [loom.runtime](runtime.vel) runs a typed model and message loop. [loom.dispatch](dispatch.vel) connects it to event paths supplied by a host. Opt into [DOM hydration](#dom-hydration) for browser adoption of a server-rendered view.
 
 From the checkout root, run the [example](example.vel) and [tests](tests.vel) with Vel on PATH.
 
@@ -74,6 +74,53 @@ Use `popoverButton` with a `popover` of the same ID, or `dialogButton` with a `d
 
 [Retained rows](virtual_list.vel) preserve mounted IDs across list edits. On a revision or count change, pass the previous mounted rows, new count and an index-to-key function to `Retained.wanted`. The rows must have unique IDs and keys, in increasing index order. On success, feed `before()` and `after()` into `silkui.virtual_list.VirtualList.remap`. A bounded neighborhood search handles small edits. Larger moves and removals share a single pass over the new keys.
 
+## Host requests and ports
+
+An update can call `inbox.request(name, payload)` to start work in the host. After the runtime settles, iterate from zero to `rt.requestCount()`, read each `rt.request(i)` and copy any data the host will need later. Call `rt.clearRequests()` after draining. Requests preserve issue order across update rounds and borrow their contents from the runtime until the next mutation.
+
+Register responses with `subs.port(name, token)`. On completion the host calls `rt.postPort(name, payload)` on the runtime thread. It delivers `Kind.Port` with `event.name` and `event.payload` to every exact name match in the **current** subscription set. A screen that has stopped listening receives no late replies. Hosts own scheduling, cancellation and any request IDs needed for out-of-order results.
+
+## SilkUI trees and windows
+
+[The tree driver](tree.vel) runs a typed model against a retained SilkUI tree. The [test application](tree_tests.vel) defines both an HTML view and a tree view. Supply the runtime, tree view and input callback to `Driver.make`. The tree view applies mutations to the existing tree and returns a SilkUI status. Keep the node and layout arrays alive for the lifetime of the tree. Call `driver.send` or `driver.deliver` to update the model and mark its view dirty.
+
+* `frame` renders dirty models and measures changed layout. Layout listeners receive new geometry on attachment, replacement and actual changes. If a listener changes the model, the driver repeats up to eight passes, then reports `needsFrame` to defer more work.
+* `feed` sends the cancelable primary record through Loom before applying SilkUI defaults. The driver also delivers secondary records such as focus, click and input. Record generations protect recycled node IDs. Copy borrowed event data before retaining it.
+* `Harness` retains dispatcher state between interactions. It supports clicks by position, label, text or role, dragging, key presses and typing. Pass lower-level SilkUI inputs to `input` for gestures, clipboard commands or IME composition. The optional allocation test below exercises 1,000 idle frames and 1,000 clicks without further allocations after warmup.
+
+[The window host](host.vel) requires the package build for the `window` dependency. Call `Host.make` with a driver, window ID and initial content size. Mount the model with the same time origin as the platform. For each event, call `headless` or `native`. The host filters window IDs and delivers resizes, scale changes, focus, appearance, menu actions, file drags and close requests. It advances timers and animation subscriptions on frame ticks and requests further frames while either remains active. A close subscription intercepts the request. The application owns the queue and closes the window when the returned `WindowTurn.close` is true.
+
+When `WindowTurn.frame` is true on X11, `host.present` renders SilkUI paint styles into a caller-owned pixel buffer and presents it. Supply styles indexed by node ID, including any text masks. The headless adapter services clipboard requests and IME placement. Native clipboard transfer, IME placement, dialogs, asynchronous engine threads and automatic conversion from HTML views to retained mutations remain open. Timers currently use frame cadence.
+
+Run the [window tests](host_tests.vel) from the repository root. The optional X11 test needs an unobscured disposable 24-bit X server such as Xvfb on the selected display. It reads back both the button and backdrop pixels.
+
+```sh
+vel run --target loom-host-tests --backend=direct
+vel run --target loom-host-tests --backend=llvm
+LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
+```
+
+## DOM hydration
+
+[dom_example.vel](dom_example.vel) runs a model and view, serializes a fragment and returns browser mutations. In a fresh `Html`, call `h.hydrate()` before rendering one root element. Finish the fragment as usual. Put `h.markup()` inside the browser host's root and pass `h.mutations()` to the Silk page's mutation consumer. Both borrow their storage from the builder and stay empty until a successful finish. Use the same base path on each side.
+
+Node IDs start at 1 in preorder. `h.nodeId()` identifies the current open element. Call `h.listeners(flags)` alongside its attributes, using the masks from `silkui.event`. The client adopts elements marked with `data-silk-html` and text following numeric comments. Adjacent and empty text nodes keep distinct IDs. Textarea contents use a value mutation because HTML parses comments there as literal text.
+
+Hydration accepts HTML fragments, classes, layout dimensions, links, roles, placeholders, disabled and read-only flags, input values, tab indices, IDs, language, direction, ARIA and data attributes. Names beginning with `data-silk` are reserved. Unsupported attributes, SVG, multiple roots and page envelopes fail explicitly. Use static rendering for the full static widget set. In particular, widgets that emit `type`, `src` or `title` need a separate host implementation. For a live button, follow the explicit `open("button")` pattern in the example. Keep the markup valid for the HTML parser, including explicit table sections.
+
+[loom.dom](dom.vel) exposes `Batch.make(allocator)` for later updates. It encodes the 45 Silk DOM opcodes, including template definition and cloning, styles, input revisions, prevention rules, graphics, font and image resources, geometry and virtual spacers. IDs are positive. Zero means append for `insertBefore`. Supply trusted styles, resources, element choices and operations. Check `error()` before sending `bytes()`. On failure the bytes stay hidden until `clear()`, which also reuses capacity. The host chooses how to diff properties, assign stable IDs after the first view and schedule updates.
+
+[loom.dom_event](dom_event.vel) reads a single browser event with `decode(bytes, pathScratch)`. Its result borrows both buffers and contains `input` for `loom.dispatch`, bounds, wheel deltas, selections and transition or animation details. The record carries no URL or editable-context flag. Set `input.href` and `input.inInput` from host metadata when needed. Invalid lengths, paths that exceed scratch capacity, invalid UTF-8 and trailing bytes return `.None`.
+
+The [browser interop test](dom_interop.cjs) uses the upstream JavaScript directly. With Node, Playwright, Chromium and the Silk modules checkout alongside this repository, run the following at the repository root. Set `CHROMIUM` to override `/usr/bin/chromium`.
+
+```sh
+vel --root "$PWD" --backend=llvm -O3 -o build/loom-dom loom/dom_example.vel
+node loom/dom_interop.cjs build/loom-dom ../modules/loom/modules/loom/dom/js/silk-ui-dom.js
+```
+
+This checks node identity through hydration, a Chromium click passed through Silk's event encoder and Vel's model loop, and a second batch applied by Silk's JavaScript. The fixture uses stdin and stdout to exercise the protocol without requiring a Wasm adapter.
+
 ## Navigation
 
 [loom.navigation](navigation.vel) models a screen by its path. `Stack.of(allocator, "/")` returns a result. Use `push`, `pop`, `popTo(key)`, `popToRoot`, `replace` and `reset` to update the stack. Paths are copied. `topKey()` identifies an entry, and `pop()` returns false at the root. An empty path represents a screen that leaves the previous URL active. `currentPath()` and `backPath()` return borrowed strings. `header(h, title, back)` renders a heading and an optional back link.
@@ -99,6 +146,26 @@ On success, `oldIndex(i)` maps each new slot to its original node or `NONE` for 
 
 The algorithm indexes keys lazily, then keeps a longest increasing subsequence of retained positions in place. The tests replay all 120 permutations of five siblings and check move counts against an independent quadratic algorithm. The [benchmark](bench.vel) measures 4,096 keyed siblings unchanged, rotated by one, and reversed. It reports the median of nine batches of 16 reconciliations with reusable storage and validates the node mappings and operation counts outside the timed interval.
 
+## Nested components
+
+[loom.instances](instances.vel) builds on the same reconciliation plan. A parent owns a `Children<A, P, M, O, Parent>` for each child contract. Here `A` is the child model, `P` its Copy props, `M` its local message, `O` its optional output's payload and `Parent` the parent's message. Models can own buffers or other child lists. The [tests](instances_tests.vel) show nested groups, a parent inbox and counters whose state survives reordering.
+
+Create the list with `Children<…>.make(allocator, component)`. A `Component` supplies `init`, prop equality `same`, `propsChanged`, `update` and `view`. Each `Description` supplies a `loom.diff.Child` identity, props and an output mapping function. Provide unique keys within one list. The parent reconciles its descriptions when its state changes.
+
+- `try children.reconcile(descriptions)` returns the number of structural mutations. Consume `operations()` after success and before the next reconciliation. New models initialize before old components are retired. If initialization fails, existing children remain mounted.
+- `handle(index)` returns an optional handle for event routing. Keep it with its originating list. Reordering preserves handles, while unmounting invalidates them even if a slot is reused. `model(handle)` borrows the current child. Both operations take constant time.
+- `send(handle, message)` updates that child and returns an optional mapped message. Call `sendTo(handle, message, inbox)` during a parent update to queue the result for the next update round. Replacing only the output mapper keeps the child view clean.
+- `render(h)` writes every child into a fresh static or hydrating document. For retained subtrees, `renderChanged(index, h)` writes only a new, updated or changed-props child and returns whether it ran the view. A move alone leaves clean children untouched. Check the HTML builder's error before retaining a rendered result.
+
+The optional allocation test checks that unmounted models free their owned buffers and that 200 one-position rotations of 128 keyed children allocate nothing after warmup. Run it from the repository root with a current compiler.
+
+```sh
+vel --root "$PWD" --cfg allocChecks -O3 -o build/loom-alloc loom/tests.vel
+build/loom-alloc
+```
+
+This interface uses typed sibling lists. The parent still routes events to child handles and manages child subscriptions. Heterogeneous runtime registration, cross-instance event propagation, inherited services and per-instance scheduling remain open.
+
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes a static view directly. The runtime supports a single root model. Nested component instances, fiber commands, ports, service injection, persistent state and journal replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, the live DOM and hydration protocols, native window hosting, inspector, DevTools and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, persistent state and journal replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, inspector, DevTools and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.

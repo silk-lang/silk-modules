@@ -1,0 +1,920 @@
+// ui-protocol input, records and host requests. One dispatcher per retained
+// tree. Records refer to a reusable byte arena, so clearing a batch is O(1).
+import silkui as ui { Tree, NodeKind, Key, EditAction, NONE, Scroll }
+import silkui.event as ev { EventKind }
+import silkui.edit { Editor, Outcome, Selection, Keymap }
+import layout { Rect }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.math.single { exp, sqrt }
+import std.num { f32IsFinite, f64IsFinite }
+import std.text { eq, eqIgnoreAsciiCase }
+
+pub enum Button : u8 { Primary, Auxiliary, Secondary, Back, Forward }
+pub enum PointerType : u8 { Mouse, Pen, Touch }
+pub enum Phase : u8 { Start, Move, End, Cancel }
+pub enum Command : u8 { Cut, Copy, Paste, SelectAll, Undo, Redo }
+pub enum Request : u8 { Close, Back, Forward }
+pub enum HostAction : u8 { WriteClipboard, ReadClipboard, ShowEditMenu }
+
+pub struct Point {
+  pub x: f32,
+  pub y: f32,
+  pub modifiers: u32,
+}
+
+pub struct TouchPoint {
+  pub id: u32,
+  pub point: Point,
+  pub phase: Phase,
+  pub time: f64,
+}
+
+pub enum Input {
+  PointerMove(Point),
+  PointerDown(Point, Button, u32),
+  PointerUp(Point, Button),
+  PointerLeave,
+  PointerCancel,
+  Touch(TouchPoint),
+  Wheel(Point, f32, f32),
+  KeyEvent(Key),
+  TextInput(str),
+  ImePreedit(str, usize, usize),
+  Paste(u32, str),
+  Edit(Command),
+  Navigate(Request),
+}
+
+pub struct Span {
+  start: usize,
+  length: usize,
+}
+
+pub struct HostRequest {
+  pub action: HostAction,
+  pub target: u32,
+  pub generation: u64,
+  pub point: Point,
+  pub value: Span,
+  pub cut: bool,
+  pub copy: bool,
+  pub paste: bool,
+}
+
+pub struct Record {
+  pub kind: EventKind,
+  pub target: u32,
+  pub generation: u64,
+  pub related: u32,
+  pub point: Point,
+  pub pointerId: u32,
+  pub pointerType: PointerType,
+  pub primary: bool,
+  pub button: Button,
+  pub detail: u32,
+  pub deltaX: f32,
+  pub deltaY: f32,
+  pub key: Span,
+  pub code: Span,
+  pub repeat: bool,
+  pub composing: bool,
+  pub value: Span,
+  pub inputType: Span,
+  pub selection: Selection,
+  pub revision: u64,
+  pub bounds: Rect,
+}
+
+fn record(kind: EventKind, target: u32) -> Record {
+  r: Record = { .kind = kind, .target = target, .related = NONE };
+  return r;
+}
+
+fn parent(tree: &Tree, id: u32) -> u32 {
+  return match tree.view(id) { .Some(n) => n.parent, .None => NONE };
+}
+
+fn generation(tree: &Tree, id: u32) -> u64 {
+  return match tree.view(id) { .Some(n) => n.generation, .None => 0 };
+}
+
+fn scrollState(tree: &Tree, id: u32) -> Scroll {
+  empty: Scroll = {};
+  return match tree.view(id) { .Some(n) => n.scroll, .None => empty };
+}
+
+owned struct Field {
+  id: u32,
+  generation: u64,
+  version: u64,
+  editor: Editor,
+}
+
+struct Finger {
+  host: u32,
+  pointer: u32,
+  primary: bool,
+  target: u32,
+  generation: u64,
+  point: Point,
+  cancelled: bool,
+}
+
+struct Sample {
+  time: f64,
+  x: f32,
+  y: f32,
+}
+
+struct Gesture {
+  origin: Point,
+  allowed: u8,
+  last: Point,
+  target: u32,
+  generation: u64,
+  blocked: bool,
+  pan: bool,
+  client: bool,
+  samples: [16]Sample,
+  n: usize,
+  next: usize,
+}
+
+fn gestures(tree: &Tree, id: u32) -> u8 {
+  allowed := ui.TOUCH_AUTO;
+  for (i := id; i != NONE; i = parent(tree, i)) {
+    n := match tree.view(i) { .Some(node) => node, .None => { break; }, };
+    allowed &= n.touch;
+    if (n.scroll.overflow.scrollX || n.scroll.overflow.scrollY) break;
+  }
+  return allowed;
+}
+
+fn pans(allowed: u8, dx: f32, dy: f32) -> bool {
+  if (dx * dx >= dy * dy) return (allowed & (dx > 0 ? ui.PAN_LEFT : ui.PAN_RIGHT)) != 0;
+  return (allowed & (dy > 0 ? ui.PAN_UP : ui.PAN_DOWN)) != 0;
+}
+
+struct Fling {
+  target: u32,
+  generation: u64,
+  vx: f32,
+  vy: f32,
+  time: f64,
+}
+
+struct LastBox {
+  generation: u64,
+  bounds: Rect,
+}
+
+pub owned struct Runtime {
+  alloc: AllocRef,
+  queue: Vec<Record>,
+  requests: Vec<HostRequest>,
+  bytes: ByteBuf,
+  editors: Vec<Field>,
+  previous: Vec<LastBox>,
+  path: Vec<u32>,
+  hoverId: u32,
+  hoverGeneration: u64,
+  focusId: u32,
+  focusGeneration: u64,
+  last: Point,
+  clicks: u32,
+  touches: Vec<Finger>,
+  nextPointer: u32,
+  gesture: Gesture,
+  fling: Fling,
+}
+
+impl Runtime {
+  pub fn make(a: AllocRef) -> Self {
+    r: Runtime = { .alloc = a, .queue = Vec<Record>.new(a), .requests = Vec<HostRequest>.new(a),
+      .bytes = ByteBuf.new(a), .editors = Vec<Field>.new(a), .previous = Vec<LastBox>.new(a),
+      .path = Vec<u32>.new(a), .hoverId = NONE, .focusId = NONE,
+      .touches = Vec<Finger>.new(a), .nextPointer = 2 };
+    r.fling.target = NONE;
+    return r;
+  }
+
+  pub fn events(self: &Self) -> &[Record] { return self.queue.asSlice(); }
+  pub fn hostRequests(self: &Self) -> &[HostRequest] { return self.requests.asSlice(); }
+  pub fn text(self: &Self, span: Span) -> str {
+    if (span.start > self.bytes.len() || span.length > self.bytes.len() - span.start) return "";
+    return self.bytes.asStr()[span.start..span.start + span.length];
+  }
+
+  pub fn clear(self: &mut Self) {
+    self.queue.clear();
+    self.requests.clear();
+    self.bytes.clear();
+  }
+
+  pub fn hovered(self: &Self, tree: &Tree) -> u32 {
+    return self.hoverGeneration == generation(tree, self.hoverId) ? self.hoverId : NONE;
+  }
+
+  pub fn animating(self: &Self) -> bool { return self.fling.target != NONE; }
+  pub fn holding(self: &Self) -> bool { return !self.touches.isEmpty(); }
+  pub fn stopFling(self: &mut Self) { self.fling.target = NONE; }
+
+  fn save(self: &mut Self, value: str) -> Result<Span, AllocError> {
+    range: Span = { self.bytes.len(), value.len };
+    if (value.len != 0) try self.bytes.pushStr(value);
+    return .Ok(range);
+  }
+
+  fn send(self: &mut Self, tree: &Tree, r: Record) -> Result<bool, AllocError> {
+    if (!tree.listens(r.target, r.kind)) return .Ok(false);
+    r.generation = generation(tree, r.target);
+    return self.queue.push(r);
+  }
+
+  pub fn syncFocus(self: &mut Self, tree: &mut Tree) -> Result<bool, AllocError> {
+    id := tree.focused();
+    serial := generation(tree, id);
+    if (id == self.focusId && self.focusGeneration == serial) return .Ok(false);
+    old := self.focusId;
+    if (old != NONE && self.focusGeneration == generation(tree, old)) {
+      blur := record(EventKind.Blur, old);
+      blur.related = id;
+      try self.send(tree, blur);
+      match self.editorIndex(tree, old) {
+        .Some(i) => { try self.editors.asMutSlice()[i].editor.endComposition(); },
+        .None => {},
+      };
+    }
+    self.focusId = id;
+    self.focusGeneration = serial;
+    if (id != NONE) {
+      focus := record(EventKind.Focus, id);
+      focus.related = old;
+      try self.send(tree, focus);
+      _ := tree.reveal(id);
+    }
+    return .Ok(true);
+  }
+
+  // SetText and ID recycling invalidate any earlier editor for this slot.
+  fn editorIndex(self: &Self, tree: &Tree, id: u32) -> Option<usize> {
+    n := match tree.view(id) { .Some(node) => node, .None => { return .None; }, };
+    for (i: usize = 0; i < self.editors.len(); i++) {
+      f := &self.editors.asSlice()[i];
+      if (f.id == id && f.generation == n.generation && f.version == n.valueVersion) return .Some(i);
+    }
+    return .None;
+  }
+
+  pub fn editor(self: &Self, tree: &Tree, id: u32) -> Option<&Editor> {
+    match self.editorIndex(tree, id) {
+      .Some(i) => { return .Some(&self.editors.asSlice()[i].editor); },
+      .None => { return .None; },
+    };
+  }
+
+  fn ensure(self: &mut Self, tree: &Tree, id: u32) -> Result<Option<usize>, AllocError> {
+    n := match tree.view(id) { .Some(node) => node, .None => { return .Ok(.None); }, };
+    if (n.kind != NodeKind.Input) return .Ok(.None);
+    for (i: usize = 0; i < self.editors.len(); i++) {
+      f := &mut self.editors.asMutSlice()[i];
+      if (f.id != id) continue;
+      if (f.generation != n.generation) {
+        f.editor = Editor.make(self.alloc);
+        f.generation = n.generation;
+      } else if (f.version == n.valueVersion) return .Ok(.Some(i));
+      try f.editor.reset(n.value);
+      f.version = n.valueVersion;
+      return .Ok(.Some(i));
+    }
+    i := self.editors.len();
+    e := Editor.make(self.alloc);
+    try e.reset(n.value);
+    field: Field = { id, n.generation, n.valueVersion, e };
+    try self.editors.push(field);
+    return .Ok(.Some(i));
+  }
+
+  pub fn editorMut(self: &mut Self, tree: &Tree, id: u32) -> Result<Option<&mut Editor>, AllocError> {
+    match try self.ensure(tree, id) {
+      .Some(i) => { return .Ok(.Some(&mut self.editors.asMutSlice()[i].editor)); },
+      .None => { return .Ok(.None); },
+    };
+  }
+
+  pub fn pruneEditors(self: &mut Self, tree: &Tree) {
+    for (i := self.editors.len(); i > 0; i--) {
+      f := &self.editors.asSlice()[i - 1];
+      if (generation(tree, f.id) != f.generation) { _ := self.editors.swapRemove(i - 1); }
+    }
+  }
+
+  fn edit(self: &mut Self, tree: &Tree, id: u32, action: EditAction, value: str,
+      prevented: bool) -> Result<bool, AllocError> {
+    if (id == NONE || id != tree.focused()) return .Ok(false);
+    i := match try self.ensure(tree, id) { .Some(idx) => idx, .None => { return .Ok(false); }, };
+    before := self.editors.asSlice()[i].editor.selection();
+    revision := self.editors.asSlice()[i].editor.revision();
+    result := try tree.dispatchEdit(id, &mut self.editors.asMutSlice()[i].editor, action, prevented);
+    if (result == Outcome.Ignored || result == Outcome.Invalid) return .Ok(false);
+    e := &self.editors.asSlice()[i].editor;
+    if ((result == Outcome.BeforeInput || result == Outcome.Input) && tree.listens(id, EventKind.BeforeInput)) {
+      event := record(EventKind.BeforeInput, id);
+      event.selection = before;
+      event.revision = revision;
+      event.value = try self.save(value);
+      event.inputType = try self.save(e.inputType());
+      try self.send(tree, event);
+    }
+    if (result == Outcome.BeforeInput) return .Ok(true);
+    next := self.editors.asSlice()[i].editor.selection();
+    updated := self.editors.asSlice()[i].editor.revision();
+    if (updated != revision && tree.listens(id, EventKind.Input)) {
+      event := record(EventKind.Input, id);
+      event.selection = next;
+      event.revision = updated;
+      event.value = try self.save(e.text());
+      event.inputType = try self.save(e.inputType());
+      try self.send(tree, event);
+    }
+    if (before.anchor != next.anchor || before.focus != next.focus) {
+      event := record(EventKind.SelectionChange, id);
+      event.selection = next;
+      event.revision = updated;
+      try self.send(tree, event);
+    }
+    return .Ok(true);
+  }
+
+  fn command(self: &mut Self, tree: &Tree, command: Command, prevented: bool) -> Result<bool, AllocError> {
+    id := tree.focused();
+    index := match try self.ensure(tree, id) { .Some(i) => i, .None => { return .Ok(false); }, };
+    if (command == Command.Copy || command == Command.Cut) {
+      cut := command == Command.Cut;
+      kind := cut ? EventKind.Cut : EventKind.Copy;
+      try self.send(tree, record(kind, id));
+      if (prevented || tree.pathPrevents(id, cut ? ev.PREVENT_CUT : ev.PREVENT_COPY)) return .Ok(false);
+      if (cut && self.editors.asSlice()[index].editor.config.readOnly) return .Ok(false);
+      selected := self.editors.asSlice()[index].editor.selected();
+      if (selected.len == 0) return .Ok(false);
+      req: HostRequest = { .action = HostAction.WriteClipboard, .target = id, .generation = generation(tree, id) };
+      req.value = try self.save(selected);
+      try self.requests.push(req);
+      if (cut) return self.edit(tree, id, EditAction.Cut, "", false);
+      return .Ok(true);
+    }
+    if (prevented) return .Ok(false);
+    if (command == Command.Paste) {
+      req: HostRequest = { .action = HostAction.ReadClipboard, .target = id, .generation = generation(tree, id) };
+      return self.requests.push(req);
+    }
+    primary := self.editors.asSlice()[index].editor.config.keymap == Keymap.Mac ? ev.MOD_META : ev.MOD_CONTROL;
+    input: Key = { .key = command == Command.SelectAll ? "a" : "z", .modifiers = primary };
+    if (command == Command.Redo) input.modifiers |= ev.MOD_SHIFT;
+    return self.edit(tree, id, EditAction.KeyDown(input), "", false);
+  }
+
+  fn request(self: &mut Self, tree: &Tree, request: Request) -> Result<bool, AllocError> {
+    event := record(request == Request.Close ? EventKind.CloseRequest : EventKind.Navigate, tree.keyTarget());
+    if (request == Request.Forward) event.detail = 1;
+    return self.send(tree, event);
+  }
+
+  fn key(self: &mut Self, tree: &mut Tree, input: Key, prevented: bool) -> Result<bool, AllocError> {
+    id := tree.keyTarget();
+    if (id == NONE) return .Ok(false);
+    kind := input.up ? EventKind.KeyUp : EventKind.KeyDown;
+    composing := input.composing;
+    match self.editor(tree, id) {
+      .Some(e) => { if (e.composing()) composing = true; },
+      .None => {},
+    };
+    if (tree.listens(id, kind)) {
+      event := record(kind, id);
+      event.key = try self.save(input.key);
+      event.code = try self.save(input.code);
+      event.point.modifiers = input.modifiers;
+      event.repeat = input.repeat;
+      event.composing = composing;
+      try self.send(tree, event);
+    }
+    if (prevented || tree.pathPreventsKey(id, input.key, input.code, input.modifiers, composing, ev.platformPrimary())) return .Ok(false);
+    if (!input.up && !composing) {
+      if ((input.modifiers & ev.platformPrimary()) != 0) {
+        if (eqIgnoreAsciiCase(input.key, "c")) return self.command(tree, Command.Copy, false);
+        if (eqIgnoreAsciiCase(input.key, "x")) return self.command(tree, Command.Cut, false);
+        if (eqIgnoreAsciiCase(input.key, "v")) return self.command(tree, Command.Paste, false);
+      }
+      if (eq(input.key, "Escape")) return self.request(tree, Request.Close);
+      if (input.modifiers == ev.MOD_ALT && eq(input.key, "ArrowLeft")) return self.request(tree, Request.Back);
+      if (input.modifiers == ev.MOD_ALT && eq(input.key, "ArrowRight")) return self.request(tree, Request.Forward);
+    }
+    if (!input.up && (try self.edit(tree, id, EditAction.KeyDown(input), "", false))) return .Ok(true);
+    if (composing) return .Ok(false);
+    click := tree.finishKey(id, input, false);
+    changed := try self.syncFocus(tree);
+    if (click != NONE) return self.send(tree, record(EventKind.Click, click));
+    return .Ok(changed);
+  }
+
+  fn mouse(self: &mut Self, tree: &Tree, kind: EventKind, target: u32, related: u32, point: Point,
+      button: Button, detail: u32) -> Result<bool, AllocError> {
+    event := record(kind, target);
+    event.related = related;
+    event.point = point;
+    event.pointerId = 1;
+    event.primary = true;
+    event.button = button;
+    event.detail = detail;
+    return self.send(tree, event);
+  }
+
+  fn hover(self: &mut Self, tree: &Tree, next: u32, point: Point) -> Result<bool, AllocError> {
+    self.last = point;
+    old := self.hovered(tree);
+    if (old == next) return .Ok(false);
+    // Find the shared ancestor without storing the old path. Enter records
+    // are emitted from the outermost entered element down to the hit.
+    x := old;
+    y := next;
+    while (x != y) {
+      x = x == NONE ? next : parent(tree, x);
+      y = y == NONE ? old : parent(tree, y);
+    }
+    self.path.clear();
+    for (i := next; i != x; i = parent(tree, i)) try self.path.push(i);
+    if (old != NONE) {
+      try self.mouse(tree, EventKind.PointerOut, old, next, point, Button.Primary, 0);
+      for (i := old; i != x; i = parent(tree, i)) {
+        try self.mouse(tree, EventKind.PointerLeave, i, next, point, Button.Primary, 0);
+      }
+    }
+    if (next != NONE) {
+      try self.mouse(tree, EventKind.PointerOver, next, old, point, Button.Primary, 0);
+      for (n := self.path.len(); n > 0; n--) {
+        id := self.path.asSlice()[n - 1];
+        try self.mouse(tree, EventKind.PointerEnter, id, old, point, Button.Primary, 0);
+      }
+    }
+    self.hoverId = next;
+    self.hoverGeneration = generation(tree, next);
+    return .Ok(true);
+  }
+
+  pub fn capture(self: &mut Self, tree: &mut Tree, id: u32) -> Result<bool, AllocError> {
+    old := tree.captured();
+    if (old == id || !tree.setPointerCapture(id)) return .Ok(false);
+    point := self.last;
+    if (old != NONE) try self.mouse(tree, EventKind.LostPointerCapture, old, NONE, point, Button.Primary, 0);
+    if (id != NONE) try self.mouse(tree, EventKind.GotPointerCapture, id, NONE, point, Button.Primary, 0);
+    return .Ok(true);
+  }
+
+  fn pointer(self: &mut Self, tree: &mut Tree, kind: EventKind, point: Point, button: Button,
+      count: u32, prevented: bool) -> Result<bool, AllocError> {
+    if (!f32IsFinite(point.x) || !f32IsFinite(point.y)) return .Ok(false);
+    hit := tree.hitTest(point.x, point.y);
+    capture := tree.captured();
+    target := capture == NONE ? hit : capture;
+    changed := try self.hover(tree, target, point);
+    try self.mouse(tree, kind, target, NONE, point, button, count);
+    if (kind == EventKind.PointerMove) return .Ok(changed);
+    if (kind == EventKind.PointerDown) {
+      self.stopFling();
+      if (button == Button.Primary) {
+        self.clicks = count;
+        tree.press(target, prevented);
+        try self.syncFocus(tree);
+      } else if (button == Button.Secondary && !prevented) {
+        match try self.ensure(tree, target) {
+          .Some(i) => {
+            _ := tree.focus(target);
+            try self.syncFocus(tree);
+            editor := &self.editors.asSlice()[i].editor;
+            selected := editor.selected().len > 0;
+            editable := !editor.config.readOnly;
+            req: HostRequest = { .action = HostAction.ShowEditMenu, .target = target,
+              .generation = generation(tree, target), .point = point,
+              .cut = selected && editable, .copy = selected, .paste = editable };
+            try self.requests.push(req);
+          },
+          .None => {},
+        };
+      }
+    } else if (button == Button.Primary) {
+      clicked := tree.release(hit);
+      if (capture != NONE) {
+        try self.mouse(tree, EventKind.LostPointerCapture, capture, NONE, point, button, 0);
+        try self.hover(tree, hit, point);
+      }
+      if (!prevented && clicked != NONE) {
+        clicks := self.clicks;
+        try self.mouse(tree, EventKind.Click, clicked, NONE, point, button, clicks);
+      }
+    } else if (!prevented && (button == Button.Back || button == Button.Forward)) {
+      try self.request(tree, button == Button.Back ? Request.Back : Request.Forward);
+    }
+    return .Ok(true);
+  }
+
+  pub fn pan(self: &mut Self, tree: &mut Tree, start: u32, dx: f32, dy: f32) -> Result<bool, AllocError> {
+    if (!tree.ready() || !f32IsFinite(dx) || !f32IsFinite(dy)) return .Ok(false);
+    changed := false;
+    for (id := start; id != NONE && (dx != 0 || dy != 0); id = parent(tree, id)) {
+      s := scrollState(tree, id);
+      o := s.overflow;
+      if (!o.scrollX && !o.scrollY) continue;
+      _ := tree.scrollTo(id, s.x + dx, s.y + dy);
+      next := scrollState(tree, id);
+      if (next.x != s.x || next.y != s.y) {
+        dx -= next.x - s.x;
+        dy -= next.y - s.y;
+        changed = true;
+        event := record(EventKind.Scroll, id);
+        event.point.x = next.x;
+        event.point.y = next.y;
+        try self.send(tree, event);
+      }
+      if (o.scrollX && o.containX) dx = 0;
+      if (o.scrollY && o.containY) dy = 0;
+    }
+    return .Ok(changed);
+  }
+
+  fn speak(self: &mut Self, tree: &Tree, t: Finger, kind: EventKind, detail: u32) -> Result<bool, AllocError> {
+    if (generation(tree, t.target) != t.generation) return .Ok(false);
+    event := record(kind, t.target);
+    event.point = t.point;
+    event.pointerId = t.pointer;
+    event.pointerType = PointerType.Touch;
+    event.primary = t.primary;
+    event.detail = detail;
+    return self.send(tree, event);
+  }
+
+  fn middle(self: &Self) -> Point {
+    p: Point = {};
+    for (i: usize = 0; i < self.touches.len(); i++) {
+      p.x += self.touches.asSlice()[i].point.x;
+      p.y += self.touches.asSlice()[i].point.y;
+    }
+    if (self.touches.len() != 0) {
+      p.x /= (f32)self.touches.len();
+      p.y /= (f32)self.touches.len();
+    }
+    return p;
+  }
+
+  fn sample(self: &mut Self, p: Point, time: f64) {
+    sample: Sample = { time, p.x, p.y };
+    self.gesture.samples[self.gesture.next] = sample;
+    self.gesture.next = (self.gesture.next + 1) & 15;
+    if (self.gesture.n < 16) self.gesture.n++;
+    self.gesture.last = p;
+  }
+
+  fn flick(self: &mut Self, time: f64) {
+    g := &self.gesture;
+    for (j := g.n; j > 0; j--) {
+      old := g.samples[(g.next + 16 - j) & 15];
+      dt := time - old.time;
+      if (dt <= 0 || dt > 0.1) continue;
+      vx := (old.x - g.last.x) / (f32)dt;
+      vy := (old.y - g.last.y) / (f32)dt;
+      if ((g.allowed & ui.PAN_X) == 0) vx = 0;
+      if ((g.allowed & ui.PAN_Y) == 0) vy = 0;
+      if (vx * vx + vy * vy >= 900 && f32IsFinite(vx) && f32IsFinite(vy)) {
+        f: Fling = { g.target, g.generation, vx, vy, -1 };
+        self.fling = f;
+      }
+      break;
+    }
+  }
+
+  pub fn advance(self: &mut Self, tree: &mut Tree, time: f64) -> Result<bool, AllocError> {
+    if (!self.animating() || !f64IsFinite(time)) return .Ok(false);
+    f := self.fling;
+    if (generation(tree, f.target) != f.generation) {
+      self.stopFling();
+      return .Ok(false);
+    }
+    if (f.time < 0) {
+      self.fling.time = time;
+      return .Ok(false);
+    }
+    dt := (f32)(time - f.time);
+    if (dt <= 0) return .Ok(false);
+    keep := exp(-2 * dt);
+    travel := (1 - keep) / 2;
+    moved := try self.pan(tree, f.target, f.vx * travel, f.vy * travel);
+    self.fling.time = time;
+    self.fling.vx *= keep;
+    self.fling.vy *= keep;
+    if (!moved || (f.vx * f.vx + f.vy * f.vy) * keep * keep < 900) self.stopFling();
+    return .Ok(moved);
+  }
+
+  fn takeGesture(self: &mut Self, tree: &mut Tree) -> Result<bool, AllocError> {
+    self.gesture.pan = true;
+    for (j: usize = 0; j < self.touches.len(); j++) {
+      f := self.touches.asSlice()[j];
+      if (!f.cancelled) try self.speak(tree, f, EventKind.PointerCancel, 0);
+      self.touches.asMutSlice()[j].cancelled = true;
+    }
+    tree.cancel();
+    return .Ok(true);
+  }
+
+  fn touch(self: &mut Self, tree: &mut Tree, input: TouchPoint, prevented: bool) -> Result<bool, AllocError> {
+    p := input.point;
+    if (!f32IsFinite(p.x) || !f32IsFinite(p.y) || !f64IsFinite(input.time)) return .Ok(false);
+    at: usize = 0;
+    while (at < self.touches.len() && self.touches.asSlice()[at].host != input.id) at++;
+    if (input.phase == Phase.Start) {
+      if (at != self.touches.len()) return .Ok(false);
+      self.stopFling();
+      target := tree.hitTest(p.x, p.y);
+      if (target == NONE) return .Ok(false);
+      if (at == 0) {
+        fresh: Gesture = { .origin = p, .allowed = gestures(tree, target), .target = target, .generation = generation(tree, target) };
+        self.gesture = fresh;
+      }
+      touch: Finger = { input.id, self.nextPointer, at == 0, target, generation(tree, target), p, self.gesture.pan };
+      self.nextPointer++;
+      if (self.nextPointer < 2) self.nextPointer = 2;
+      try self.touches.push(touch);
+      self.gesture.n = 0;
+      center := self.middle();
+      self.sample(center, input.time);
+      if (!touch.cancelled) {
+        try self.speak(tree, touch, EventKind.PointerDown, 1);
+        try self.speak(tree, touch, EventKind.TouchStart, 1);
+        if (prevented) self.gesture.blocked = true;
+        if (at == 0) {
+          tree.press(target, prevented);
+          try self.syncFocus(tree);
+        } else if (!self.gesture.blocked && !self.gesture.client && (self.gesture.allowed & ui.PINCH) != 0) {
+          try self.takeGesture(tree);
+        }
+      } else try self.speak(tree, touch, EventKind.TouchStart, 0);
+      return .Ok(true);
+    }
+    if (at == self.touches.len()) return .Ok(false);
+    if (input.phase != Phase.Cancel) self.touches.asMutSlice()[at].point = p;
+    finger := self.touches.asSlice()[at];
+    center := self.middle();
+    if (input.phase == Phase.Move && finger.cancelled) try self.speak(tree, finger, EventKind.TouchMove, 0);
+    if (input.phase == Phase.Move && !finger.cancelled) {
+      try self.speak(tree, finger, EventKind.TouchMove, 1);
+      if (prevented) self.gesture.blocked = true;
+      if (finger.primary && !self.gesture.client && !self.gesture.blocked) {
+        dx := p.x - self.gesture.origin.x;
+        dy := p.y - self.gesture.origin.y;
+        distance := sqrt(dx * dx + dy * dy);
+        if (distance >= 10) {
+          if (pans(self.gesture.allowed, dx, dy)) {
+            try self.takeGesture(tree);
+            self.gesture.last.x = center.x - dx + dx * 10 / distance;
+            self.gesture.last.y = center.y - dy + dy * 10 / distance;
+          } else self.gesture.client = true;
+        }
+      }
+      if (!self.gesture.pan) try self.speak(tree, finger, EventKind.PointerMove, 0);
+    }
+    if (self.gesture.pan && input.phase != Phase.Cancel &&
+        generation(tree, self.gesture.target) == self.gesture.generation) {
+      target := self.gesture.target;
+      last := self.gesture.last;
+      dx := (self.gesture.allowed & ui.PAN_X) == 0 ? (f32)0 : last.x - center.x;
+      dy := (self.gesture.allowed & ui.PAN_Y) == 0 ? (f32)0 : last.y - center.y;
+      try self.pan(tree, target, dx, dy);
+    }
+    self.sample(center, input.time);
+    if (input.phase == Phase.Move) return .Ok(true);
+    if (!finger.cancelled) {
+      cancelled := input.phase == Phase.Cancel || finger.generation != generation(tree, finger.target);
+      try self.speak(tree, finger, cancelled ? EventKind.PointerCancel : EventKind.PointerUp, 0);
+      try self.speak(tree, finger, cancelled ? EventKind.TouchCancel : EventKind.TouchEnd, 0);
+      if (finger.primary) {
+        if (cancelled || prevented || self.gesture.blocked) tree.cancel();
+        else {
+          clicked := tree.release(finger.target);
+          if (clicked != NONE) try self.speak(tree, finger, EventKind.Click, 1);
+        }
+      }
+    }
+    else try self.speak(tree, finger, input.phase == Phase.Cancel ? EventKind.TouchCancel : EventKind.TouchEnd, 0);
+    _ := self.touches.swapRemove(at);
+    if (self.touches.isEmpty()) {
+      if (self.gesture.pan && input.phase == Phase.End) self.flick(input.time);
+    } else {
+      self.gesture.n = 0;
+      next := self.middle();
+      self.sample(next, input.time);
+    }
+    return .Ok(true);
+  }
+
+  pub fn cancel(self: &mut Self, tree: &mut Tree) -> Result<bool, AllocError> {
+    self.stopFling();
+    target := tree.captured() == NONE ? tree.pressed() : tree.captured();
+    point := self.last;
+    if (self.touches.isEmpty() && target != NONE) {
+      try self.mouse(tree, EventKind.PointerCancel, target, NONE, point, Button.Primary, 0);
+    }
+    for (i: usize = 0; i < self.touches.len(); i++) {
+      f := self.touches.asSlice()[i];
+      if (!f.cancelled) {
+        try self.speak(tree, f, EventKind.PointerCancel, 0);
+        try self.speak(tree, f, EventKind.TouchCancel, 0);
+      }
+    }
+    self.touches.clear();
+    try self.capture(tree, NONE);
+    tree.cancel();
+    return .Ok(target != NONE);
+  }
+
+  // Emit layout records only when the observed border box changes.
+  pub fn observeLayout(self: &mut Self, tree: &Tree) -> Result<bool, AllocError> {
+    if (!tree.ready()) return .Ok(false);
+    changed := false;
+    for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+      if (!tree.listens(id, EventKind.Layout)) continue;
+      box := match tree.bounds(id) { .Some(r) => r, .None => { continue; }, };
+      while (self.previous.len() <= id) {
+        empty: LastBox = {};
+        try self.previous.push(empty);
+      }
+      old := self.previous.asSlice()[id];
+      serial := generation(tree, id);
+      if (old.generation == serial && old.bounds.x == box.x && old.bounds.y == box.y &&
+          old.bounds.width == box.width && old.bounds.height == box.height) continue;
+      fresh: LastBox = { serial, box };
+      self.previous.asMutSlice()[id] = fresh;
+      event := record(EventKind.Layout, id);
+      event.bounds = box;
+      try self.send(tree, event);
+      changed = true;
+    }
+    return .Ok(changed);
+  }
+
+  pub fn activate(self: &mut Self, tree: &Tree, target: u32) -> Result<bool, AllocError> {
+    if (!tree.enabled(target)) return .Ok(false);
+    return self.send(tree, record(EventKind.Click, target));
+  }
+
+  pub fn select(self: &mut Self, tree: &Tree, id: u32, anchor: usize, focus: usize) -> Result<bool, AllocError> {
+    i := match try self.ensure(tree, id) { .Some(idx) => idx, .None => { return .Ok(false); }, };
+    try self.editors.asMutSlice()[i].editor.setSelection(anchor, focus);
+    event := record(EventKind.SelectionChange, id);
+    event.selection = self.editors.asSlice()[i].editor.selection();
+    event.revision = self.editors.asSlice()[i].editor.revision();
+    try self.send(tree, event);
+    return .Ok(true);
+  }
+
+  pub fn dispatch(self: &mut Self, tree: &mut Tree, input: Input, prevented: bool) -> Result<bool, AllocError> {
+    try self.syncFocus(tree);
+    match input {
+      .PointerMove(p) => { return self.pointer(tree, EventKind.PointerMove, p, Button.Primary, 0, prevented); },
+      .PointerDown(p, button, count) => { return self.pointer(tree, EventKind.PointerDown, p, button, count, prevented); },
+      .PointerUp(p, button) => { return self.pointer(tree, EventKind.PointerUp, p, button, 0, prevented); },
+      .PointerLeave => { point := self.last; return self.hover(tree, NONE, point); },
+      .PointerCancel => { return self.cancel(tree); },
+      .Touch(t) => { return self.touch(tree, t, prevented); },
+      .Wheel(p, dx, dy) => {
+        if (!f32IsFinite(dx) || !f32IsFinite(dy)) return .Ok(false);
+        self.stopFling();
+        id := tree.hitTest(p.x, p.y);
+        event := record(EventKind.Wheel, id);
+        event.point = p;
+        event.deltaX = dx;
+        event.deltaY = dy;
+        try self.send(tree, event);
+        if (prevented || tree.pathPrevents(id, ev.PREVENT_SCROLL)) return .Ok(false);
+        return self.pan(tree, id, dx, dy);
+      },
+      .KeyEvent(key) => { return self.key(tree, key, prevented); },
+      .TextInput(value) => { return self.edit(tree, tree.focused(), EditAction.TypeText(value), value, prevented); },
+      .ImePreedit(value, start, end) => {
+        return self.edit(tree, tree.focused(), EditAction.Preedit(value, start, end), value, prevented);
+      },
+      .Paste(id, value) => {
+        if (id != tree.focused()) return .Ok(false);
+        if (tree.listens(id, EventKind.Paste)) {
+          event := record(EventKind.Paste, id);
+          event.value = try self.save(value);
+          try self.send(tree, event);
+        }
+        return self.edit(tree, id, EditAction.Paste(value), value, prevented);
+      },
+      .Edit(command) => { return self.command(tree, command, prevented); },
+      .Navigate(req) => { return self.request(tree, req); },
+    };
+  }
+
+  // Resolve the cancelable primary record without committing any defaults.
+  // Its spans share the current event arena. Pass the handler result to dispatch.
+  pub fn preview(self: &mut Self, tree: &Tree, input: Input) -> Result<Option<Record>, AllocError> {
+    event := record(EventKind.PointerMove, NONE);
+    match input {
+      .PointerDown(p, button, count) => {
+        event.kind = EventKind.PointerDown;
+        event.point = p;
+        event.button = button;
+        event.detail = count;
+      },
+      .PointerMove(p) => { event.point = p; },
+      .PointerUp(p, button) => {
+        event.kind = EventKind.PointerUp;
+        event.point = p;
+        event.button = button;
+      },
+      .Wheel(p, dx, dy) => {
+        event.kind = EventKind.Wheel;
+        event.target = tree.hitTest(p.x, p.y);
+        event.point = p;
+        event.deltaX = dx;
+        event.deltaY = dy;
+      },
+      .KeyEvent(k) => {
+        event.kind = k.up ? EventKind.KeyUp : EventKind.KeyDown;
+        event.target = tree.keyTarget();
+        if (!tree.listens(event.target, event.kind)) return .Ok(.None);
+        event.key = try self.save(k.key);
+        event.code = try self.save(k.code);
+        event.point.modifiers = k.modifiers;
+        event.repeat = k.repeat;
+        event.composing = k.composing || match self.editor(tree, event.target) {
+          .Some(e) => e.composing(), .None => false,
+        };
+      },
+      .TextInput(value) => {
+        event.kind = EventKind.BeforeInput;
+        event.target = tree.focused();
+        if (!tree.listens(event.target, event.kind)) return .Ok(.None);
+        event.value = try self.save(value);
+        event.inputType = try self.save("insertText");
+        match try self.ensure(tree, event.target) {
+          .Some(index) => {
+            event.revision = self.editors.asSlice()[index].editor.revision();
+            event.selection = self.editors.asSlice()[index].editor.selection();
+          },
+          .None => { return .Ok(.None); },
+        };
+      },
+      .Paste(id, value) => {
+        if (id != tree.focused() || !tree.listens(id, EventKind.Paste)) return .Ok(.None);
+        event.kind = EventKind.Paste;
+        event.target = id;
+        event.value = try self.save(value);
+      },
+      .Edit(command) => {
+        if (command != Command.Cut && command != Command.Copy) return .Ok(.None);
+        event.kind = command == Command.Cut ? EventKind.Cut : EventKind.Copy;
+        event.target = tree.focused();
+      },
+      .Navigate(req) => {
+        event.kind = req == Request.Close ? EventKind.CloseRequest : EventKind.Navigate;
+        event.target = tree.keyTarget();
+        if (req == Request.Forward) event.detail = 1;
+      },
+      .Touch(t) => {
+        event.kind = match t.phase {
+          .Start => EventKind.TouchStart, .Move => EventKind.TouchMove,
+          .End => EventKind.TouchEnd, .Cancel => EventKind.TouchCancel,
+        };
+        event.point = t.point;
+        event.pointerType = PointerType.Touch;
+        if (t.phase == Phase.Start) {
+          event.target = tree.hitTest(t.point.x, t.point.y);
+          event.pointerId = self.nextPointer;
+          event.primary = self.touches.isEmpty();
+        } else {
+          for (i: usize = 0; i < self.touches.len(); i++) {
+            f := self.touches.asSlice()[i];
+            if (f.host != t.id || f.cancelled || f.generation != generation(tree, f.target)) continue;
+            event.target = f.target;
+            event.pointerId = f.pointer;
+            event.primary = f.primary;
+            break;
+          }
+        }
+      },
+      _ => { return .Ok(.None); },
+    };
+    if (event.kind == EventKind.PointerMove || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp) {
+      event.target = tree.captured() == NONE ? tree.hitTest(event.point.x, event.point.y) : tree.captured();
+      event.pointerId = 1;
+      event.primary = true;
+    }
+    if (!tree.listens(event.target, event.kind)) return .Ok(.None);
+    event.generation = generation(tree, event.target);
+    return .Ok(.Some(event));
+  }
+}

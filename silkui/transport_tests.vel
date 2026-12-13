@@ -1,0 +1,214 @@
+import silkui.pool { Pools, WorkPool, PoolQos }
+// Adapted from ui-transport/src/tests.silk.
+import silkui.transport { Waiter, WakeSignal, ExternalPendingCounter, WakeHandle, CancellationToken, Channel, Sender, RpcClient, RpcChannel, RpcError }
+import std.collections.vec { Vec }
+import std.sync { Mutex, SyncAllocRef, AtomicU32, Ordering, Arc, Parker }
+import std.thread { ThreadScope }
+import std.mem.layout { AllocError }
+
+owned struct Producer {
+  sender: Sender<u64>,
+  start: u64,
+  count: u64,
+}
+
+fn produce(p: Producer) {
+  for (i: u64 = 1; i <= p.count; i++) {
+    match p.sender.send(p.start + i) {
+      .Ok(_) => {},
+      .Err(_) => { return; },
+    };
+  }
+}
+
+fn mpsc(a: SyncAllocRef, bounded: bool) -> Result<i32, AllocError> {
+  count: u64 = bounded ? 500 : 1000;
+  workers := ThreadScope.new(a);
+  q := try Channel<u64>.make(a, 4, bounded);
+  for (i: u64 = 1; i <= 4; i++) {
+    if (match q.sender.trySend(i) { .Ok(_) => false, .Err(_) => true }) return .Ok(149);
+  }
+  out := Vec<u64>.new(a.asAllocRef());
+  if ((try q.receiver.drain(&mut out, 2)) != 2 || (try q.receiver.drain(&mut out, 0)) != 2) return .Ok(150);
+  for (i: usize = 0; i < 4; i++) if (out.asSlice()[i] != i + 1) return .Ok(151);
+  for (p: u64 = 0; p < 4; p++) {
+    producer: Producer = { q.sender.clone(), p * count, count };
+    if (match workers.spawnWith<Producer>(producer, produce) { .Ok(_) => false, .Err(_) => true }) return .Ok(152);
+  }
+  sum: u64 = 0;
+  for (i: u64 = 0; i < count * 4; i++) {
+    match q.receiver.recvTimeout(2000000000) {
+      .Ok(n) => { sum += n; },
+      .Err(_) => { return .Ok(153); },
+    };
+  }
+  workers.joinAll();
+  if (sum != (bounded ? 2001000 : 8002000)) return .Ok(154);
+  return .Ok(0);
+}
+
+owned struct Caller {
+  client: RpcClient<u64, u64>,
+  tag: u64,
+  completed: Arc<AtomicU32>,
+}
+
+fn request(c: Caller) {
+  for (i: u64 = 0; i < 100; i++) {
+    value := c.tag + i;
+    match c.client.call(value) {
+      .Ok(n) => { if (n != value * 10 + 7) return; },
+      .Err(_) => { return; },
+    };
+  }
+  _ := c.completed.get().fetchAdd(1, Ordering.Release);
+}
+
+fn rpc(a: SyncAllocRef) -> Result<i32, AllocError> {
+  workers := ThreadScope.new(a);
+  q := try RpcChannel<u64, u64>.make(a);
+  done := try Arc<AtomicU32>.new(a, AtomicU32.new(0));
+  for (p: u64 = 1; p <= 4; p++) {
+    caller: Caller = { q.client.clone(), p * 1000, done.clone() };
+    if (match workers.spawnWith<Caller>(caller, request) { .Ok(_) => false, .Err(_) => true }) return .Ok(155);
+  }
+  for (i: usize = 0; i < 400; i++) {
+    match q.server.recvTimeout(2000000000) {
+      .Ok(env) => {
+        value := env.request * 10 + 7;
+        if (!env.expectsReply() || !env.reply(value) || env.reply(0)) return .Ok(156);
+      },
+      .Err(_) => { return .Ok(157); },
+    };
+  }
+  workers.joinAll();
+  if (done.get().load(Ordering.Acquire) != 4) return .Ok(158);
+  wake := try Arc<Parker>.new(a, Parker.new());
+  pending := match q.client.callAsync(42, .Some(try Arc<WakeHandle>.new(a, WakeHandle.unpark(wake.clone())))) {
+    .Ok(handle) => handle,
+    .Err(_) => { return .Ok(159); },
+  };
+  if (match pending.tryTake() { .Some(_) => true, .None => false }) return .Ok(160);
+  {
+    env := match q.server.tryRecv() { .Ok(v) => v, .Err(_) => { return .Ok(161); }, };
+    if (env.id != pending.id || env.id != 401) return .Ok(162);
+  }
+  if (!wake.get().parkTimeoutNs(10000000)) return .Ok(163);
+  if (match pending.wait() { .Err(e) => e != RpcError.Closed, .Ok(_) => true }) return .Ok(164);
+  if (match q.client.send(3) { .Ok(_) => false, .Err(_) => true }) return .Ok(165);
+  if (match q.server.tryRecv() { .Ok(env) => env.expectsReply() || env.request != 3, .Err(_) => true }) return .Ok(166);
+  q.server.close();
+  if (match q.client.call(4) { .Err(e) => e != RpcError.Closed, .Ok(_) => true }) return .Ok(167);
+  return .Ok(0);
+}
+
+fn step(buffer: &Mutex<Vec<usize>>, index: usize) {
+  g := buffer.lock();
+  g.getMut().asMutSlice()[index] += index * 3 + 1;
+}
+
+fn pools(a: SyncAllocRef) -> Result<i32, AllocError> {
+  appPool := match WorkPool.make(a, PoolQos.App, 1) {
+    .Ok(pool) => pool, .Err(_) => { return .Ok(168); },
+  };
+  enginePool := match WorkPool.make(a, PoolQos.Engine, 2) {
+    .Ok(pool) => pool, .Err(_) => { return .Ok(169); },
+  };
+  app := appPool.handle();
+  engine := enginePool.handle();
+  if (app.workerCount() != 1 || engine.qos() != PoolQos.Engine) return .Ok(170);
+  alloc := a;
+  gate := try Arc<Parker>.new(a, Parker.new());
+  started := try Arc<Parker>.new(a, Parker.new());
+  blocked := gate.clone();
+  ready := started.clone();
+  hold := try app.submit(1, try CancellationToken.make(a), .None, Closure.alloc(&mut alloc, move || {
+    ready.get().unpark();
+    _ := blocked.get().parkTimeoutMs(5000);
+  }));
+  if (!started.get().parkTimeoutMs(2000)) return .Ok(171);
+  sequence := try Arc<AtomicU32>.new(a, AtomicU32.new(0));
+  counter := sequence.clone();
+  claim := try app.submit(1, try CancellationToken.make(a), .None, Closure.alloc(&mut alloc, move || {
+    _ := counter.get().fetchAdd(1, Ordering.Release);
+  }));
+  if (!claim.tryClaimAndRun() || !claim.isDone() || claim.tryClaimAndRun() ||
+      sequence.get().load(Ordering.Acquire) != 1) return .Ok(172);
+  notice := try Arc<Parker>.new(a, Parker.new());
+  other := try engine.submit(1, try CancellationToken.make(a), .Some(try Arc<WakeHandle>.new(a, WakeHandle.unpark(notice.clone()))), Closure.alloc(&mut alloc, move || {}));
+  if (!notice.get().parkTimeoutMs(2000) || !other.isDone()) return .Ok(173);
+
+  for (i: usize = 0; i < 10; i++) {
+    next := sequence.clone();
+    _ := try app.submit(1, try CancellationToken.make(a), .None, Closure.alloc(&mut alloc, move || {
+      _ := next.get().fetchAdd(1, Ordering.Release);
+    }));
+  }
+  order := try Arc<AtomicU32>.new(a, AtomicU32.new(0));
+  record := order.clone();
+  current := sequence.clone();
+  second := try app.submit(2, try CancellationToken.make(a), .None, Closure.alloc(&mut alloc, move || {
+    record.get().store(current.get().load(Ordering.Acquire), Ordering.Release);
+  }));
+  gate.get().unpark();
+  second.wait();
+  hold.wait();
+  if (order.get().load(Ordering.Acquire) > 2) return .Ok(174);
+  skip := try CancellationToken.make(a);
+  skip.request();
+  marked := order.clone();
+  cancelled := try app.submit(3, skip.clone(), .None, Closure.alloc(&mut alloc, move || {
+    marked.get().store(1000, Ordering.Release);
+  }));
+  cancelled.wait();
+  if (!skip.isObserved() || !skip.isFinished() || order.get().load(Ordering.Acquire) > 2) return .Ok(175);
+  values := try Vec<usize>.zeroed(a.asAllocRef(), 256);
+  shared := try Arc<Mutex<Vec<usize>>>.new(a, Mutex<Vec<usize>>.new(values));
+  try engine.runParallel<Mutex<Vec<usize>>>(7, 256, shared.clone(), step);
+  {
+    guard := shared.get().lock();
+    for (i: usize = 0; i < 256; i++) {
+      if (guard.get().asSlice()[i] != i * 3 + 1) return .Ok(176);
+    }
+  }
+  appPool.stop();
+  token := try CancellationToken.make(a);
+  dropped := try app.submit(0, token.clone(), .None, Closure.alloc(&mut alloc, move || {}));
+  if (!dropped.isDone() || !token.isFinished() || !token.isObserved()) return .Ok(177);
+  return .Ok(0);
+}
+
+fn wakeSignals(a: SyncAllocRef) -> Result<i32, AllocError> {
+  parent := try Waiter.make(a);
+  counter := try ExternalPendingCounter.make(a);
+  source := try WakeSignal.make(a, parent.handle(), .Some(counter.clone()));
+  target := source.clone();
+  handle := try Arc<WakeHandle>.new(a, source.handle());
+  q := try Channel<usize>.bounded(a, 2);
+  q.receiver.setWake(handle.clone());
+  if (match q.sender.send(7) { .Ok(_) => false, .Err(_) => true }) return .Ok(178);
+  if (!parent.waitTimeout(0) || !counter.isNonZero()) return .Ok(179);
+  if (match q.sender.send(8) { .Ok(_) => false, .Err(_) => true }) return .Ok(180);
+  if (parent.waitTimeout(0) || !target.take() || counter.isNonZero()) return .Ok(181);
+  source.wake();
+  source.wake();
+  if (!target.take() || target.take() || counter.isNonZero()) return .Ok(182);
+  handle.get().wake();
+  source.close();
+  if (!source.isClosed() || counter.isNonZero()) return .Ok(183);
+  target.wake();
+  if (target.take()) return .Ok(184);
+  return .Ok(0);
+}
+
+pub fn checkTransport(a: SyncAllocRef) -> Result<i32, AllocError> {
+  result := try wakeSignals(a);
+  if (result != 0) return .Ok(result);
+  result = try mpsc(a, true);
+  if (result != 0) return .Ok(result);
+  result = try mpsc(a, false);
+  if (result != 0) return .Ok(result);
+  result = try rpc(a);
+  if (result != 0) return .Ok(result);
+  return pools(a);
+}

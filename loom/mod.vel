@@ -1,6 +1,7 @@
 // Static backend for Loom views. Defer the end of each opening tag until
 // its first child, so attributes and layout setters describe the open node.
 import loom.encode
+import loom.dom
 import loom.names
 import loom.theme
 import std.collections.bytes { ByteBuf }
@@ -26,6 +27,7 @@ struct Frame {
   tag: str<'static>,
   svg: bool,
   empty: bool,
+  id: u32,
 };
 
 pub owned struct Html {
@@ -40,6 +42,10 @@ pub owned struct Html {
   themed: bool,
   done: bool,
   failure: HtmlError,
+  batch: dom.Batch,
+  hydrating: bool,
+  lastId: u32,
+  textarea: ByteBuf,
 };
 
 fn success(op: Result<bool, AllocError>) -> bool {
@@ -68,8 +74,38 @@ impl Html {
       .base = ByteBuf.new(a),
       .pending = false, .page = false, .themed = false, .done = false,
       .failure = HtmlError.None,
+      .batch = dom.Batch.make(a), .textarea = ByteBuf.new(a),
     };
     return ui;
+  }
+
+  // Enable before rendering one fragment. IDs are assigned in preorder,
+  // including separate IDs for adjacent and empty text nodes.
+  pub fn hydrate(self: &mut Self) {
+    if (self.start()) self.hydrating = true;
+  }
+
+  pub fn mutations(self: &Self) -> &[u8] {
+    if (!self.done || self.failure != HtmlError.None) return self.out.asBytes()[..0];
+    return self.batch.bytes();
+  }
+
+  pub fn nodeId(self: &Self) -> u32 {
+    if (self.stack.isEmpty()) return 0;
+    return self.stack.asSlice()[self.stack.len() - 1].id;
+  }
+
+  pub fn listeners(self: &mut Self, flags: u32) {
+    if (self.hydrating && self.decorating()) self.batch.listeners(self.nodeId(), flags);
+  }
+
+  fn assign(self: &mut Self) -> u32 {
+    if (self.lastId == 0xffffffffU || (self.stack.isEmpty() && self.lastId != 0)) {
+      self.setError(.InvalidNesting);
+      return 0;
+    }
+    self.lastId++;
+    return self.lastId;
   }
 
   pub fn error(self: &Self) -> HtmlError {
@@ -133,6 +169,7 @@ impl Html {
 
   pub fn beginPageLang(self: &mut Self, lang: str, title: str, description: str, sheet: str) {
     if (!self.start()) return;
+    if (self.hydrating) { self.setError(.InvalidState); return; }
     self.page = true;
     self.write("<!doctype html>\n<html");
     if (!success(encode.attribute(&mut self.out, "lang", "", lang))) self.setError(HtmlError.OutOfMemory);
@@ -160,6 +197,18 @@ impl Html {
 
   fn seal(self: &mut Self) {
     if (!self.pending) return;
+    if (self.hydrating) {
+      id := self.nodeId();
+      if (!self.classes.isEmpty()) self.batch.attribute(id, .ClassName, self.classes.asStr());
+      lines := self.styles.asStr();
+      start: usize = 0;
+      for (i: usize = 0; i < lines.len; i++) {
+        if (lines[i] != ';') continue;
+        line: [1]str = { lines[start..i] };
+        self.batch.style(id, .Base, line);
+        start = i + 1;
+      }
+    }
     if (!self.classes.isEmpty()) {
       if (!success(encode.attribute(&mut self.out, "class", "", self.classes.asStr()))) self.setError(HtmlError.OutOfMemory);
       self.classes.clear();
@@ -199,12 +248,26 @@ impl Html {
       return;
     }
     frame: Frame = { .tag = tag, .empty = names.isVoid(tag), .svg = svg };
+    if (self.hydrating) {
+      if (svg) { self.setError(.InvalidTag); return; }
+      frame.id = self.assign();
+      if (frame.id == 0) return;
+      kind := dom.Kind.Box;
+      if (tag == "input" || tag == "textarea") kind = dom.Kind.Input;
+      if (tag == "canvas") kind = dom.Kind.Canvas;
+      self.batch.element(frame.id, kind, tag);
+    }
     if (!success(self.stack.push(frame))) {
       self.setError(HtmlError.OutOfMemory);
       return;
     }
     self.write("<");
     self.write(tag);
+    if (self.hydrating) {
+      self.write(" data-silk-html=\"");
+      if (!success(self.out.pushU64((u64)frame.id))) self.setError(.OutOfMemory);
+      self.write("\"");
+    }
     self.pending = true;
   }
 
@@ -218,6 +281,14 @@ impl Html {
         return;
       },
     };
+    if (self.hydrating) {
+      if (frame.tag == "textarea") {
+        self.batch.forceValue(frame.id, self.textarea.asStr());
+        self.textarea.clear();
+      }
+      if (self.stack.isEmpty()) self.batch.openRoot(frame.id);
+      else self.batch.insertBefore(self.nodeId(), frame.id, 0);
+    }
     if (!frame.empty) {
       self.write("</");
       self.write(frame.tag);
@@ -248,6 +319,32 @@ impl Html {
     if (!success(self.attrs.pushStr(name)) || !success(self.attrs.pushStr(" "))) {
       self.setError(HtmlError.OutOfMemory);
       return;
+    }
+    if (self.hydrating) {
+      if (name == "href") self.batch.attribute(frame.id, .Href, value);
+      else if (name == "role") self.batch.attribute(frame.id, .Role, value);
+      else if (name == "placeholder") self.batch.attribute(frame.id, .Placeholder, value);
+      else if (name == "disabled") self.batch.toggle(frame.id, .Disabled, true);
+      else if (name == "readonly") self.batch.toggle(frame.id, .ReadOnly, true);
+      else if (name == "value" && frame.tag == "input") self.batch.forceValue(frame.id, value);
+      else if (name == "tabindex") {
+        n: u32 = 0;
+        if (value == "-1") self.batch.tabIndex(frame.id, .Some(-1));
+        else {
+          if (value.len == 0 || value.len > 9) { self.setError(.InvalidAttribute); return; }
+          for (i: usize = 0; i < value.len; i++) {
+            if (value[i] < '0' || value[i] > '9') { self.setError(.InvalidAttribute); return; }
+            n = n * 10 + (u32)(value[i] - '0');
+          }
+          self.batch.tabIndex(frame.id, .Some((i32)n));
+        }
+      } else if (name == "id" || name == "dir" || name == "lang" ||
+        strings.startsWith(name, "aria-") || (strings.startsWith(name, "data-") && !strings.startsWith(name, "data-silk"))) {
+        self.batch.named(frame.id, name, .Some(value));
+      } else {
+        self.setError(.InvalidAttribute);
+        return;
+      }
     }
     if (name == "href") {
       if (frame.tag == "use") {
@@ -309,17 +406,44 @@ impl Html {
   pub fn height(self: &mut Self, size: u32) { self.dimension("height", size, "px"); }
   pub fn grow(self: &mut Self, size: u32) { self.dimension("flex-grow", size, ""); }
 
+  fn writeText(self: &mut Self, value: str) {
+    if (self.stack.isEmpty()) { self.setError(.InvalidNesting); return; }
+    current := self.stack.asSlice()[self.stack.len() - 1];
+    if (current.tag == "textarea") {
+      if (!success(self.textarea.pushStr(value))) self.setError(.OutOfMemory);
+      return;
+    }
+    id := self.assign();
+    self.write("<!--");
+    if (!success(self.out.pushU64((u64)id))) self.setError(.OutOfMemory);
+    self.write("-->");
+    self.batch.create(id, .Text);
+    self.batch.text(id, value);
+    self.batch.insertBefore(current.id, id, 0);
+  }
+
   pub fn text(self: &mut Self, value: str) {
-    if (self.pending && value.len > 0 && value[0] == 10 && self.stack.asSlice()[self.stack.len() - 1].tag == "pre") {
+    if (!self.hydrating && self.pending && value.len > 0 && value[0] == 10 && self.stack.asSlice()[self.stack.len() - 1].tag == "pre") {
       self.seal();
       self.write("\n");
     }
     if (!self.content(false)) return;
+    if (self.hydrating) self.writeText(value);
     if (!success(encode.escape(&mut self.out, value, false))) self.setError(HtmlError.OutOfMemory);
   }
 
   pub fn number(self: &mut Self, value: i64) {
     if (!self.content(false)) return;
+    if (self.hydrating) {
+      self.styles.clear();
+      if (!success(self.styles.pushI64(value))) self.setError(.OutOfMemory);
+      digits: [20]u8 = {};
+      n := self.styles.len();
+      for (i: usize = 0; i < n; i++) digits[i] = self.styles.asStr()[i];
+      self.styles.clear();
+      self.text(digits[..n]);
+      return;
+    }
     if (!success(self.out.pushI64(value))) self.setError(HtmlError.OutOfMemory);
   }
 
@@ -383,7 +507,12 @@ impl Html {
 
   pub fn finish(self: &mut Self) -> bool {
     if (!self.done && self.failure == HtmlError.None) {
-      if (!self.stack.isEmpty()) {
+      if (self.hydrating && self.batch.error() != dom.Error.None) {
+        reason := self.batch.error() == dom.Error.OutOfMemory ? HtmlError.OutOfMemory : HtmlError.InvalidState;
+        self.setError(reason);
+        return false;
+      }
+      if (!self.stack.isEmpty() || (self.hydrating && self.lastId == 0)) {
         self.setError(HtmlError.InvalidNesting);
         return false;
       }

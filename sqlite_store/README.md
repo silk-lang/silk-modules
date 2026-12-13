@@ -2,6 +2,20 @@
 
 This port uses the indexed tables and statements from [Silk's SQLite store](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/store-sqlite/src/sqlite_store.silk) with the [Vel SQLite binding](../sqlite). Use the same SQLite link flag as that module.
 
+## Local package
+
+A neighboring project can depend directly on both packages.
+
+```toml
+[dependencies]
+sqlite = { path = "../vel-modules/sqlite" }
+sqlite_store = { path = "../vel-modules/sqlite_store" }
+```
+
+The [example](example/) opens an in-memory database, saves a delta and snapshot in one transaction and checks both after reading them back. Run `vel run --backend=direct` or `vel run --backend=llvm` in `sqlite_store/example`. The [target](example/tasks.vel) supplies the platform link flag.
+
+The standalone store accepts any delta ID with public `lamport` and `actor` fields of type `u64`. The [CRDT adapters](../crdt_sync/) use the same store through the root package's `document` and `storedText` namespaces. The original direct-file paths `sqlite_store.document` and `sqlite_store.text` remain available.
+
 ```vel
 import crdt.clock { DeltaId }
 import sqlite { Connection, SqliteError }
@@ -21,7 +35,7 @@ The store borrows a connection and reuses its prepared statements. Prepare once 
 
 ## Document storage and server
 
-Use [sqlite_store.document](document.vel) with [crdt_sync](../crdt_sync/). Each position contains a complete version-1 document delta. Reserve separate document IDs for plain-text packets and document deltas. `load(alloc, &mut store, documentId, actor)` replays the full log. `save(&mut store, documentId, &doc, saved)` writes committed deltas starting at zero-based index `saved`. Use a transaction and retain the new cursor only after commit. The whole-document snapshot optimization remains unported.
+Use [sqlite_store.document](document.vel) with [crdt_sync](../crdt_sync/). Each position contains a complete version-1 document delta. Reserve separate document IDs for plain-text packets and document deltas. `load(alloc, &mut store, documentId, actor)` rebuilds the causal graph, restores a compatible snapshot and replays the tail. It falls back to full replay if the snapshot is missing, malformed or inconsistent with the prefix. `save(&mut store, documentId, &doc, saved)` writes committed deltas starting at zero-based index `saved`. Use a transaction and retain the new cursor only after commit. The same save writes the latest snapshot when its coverage exceeds the cursor. The [shared conformance suite](../crdt_sync/conformance.vel) exercises both SQLite and the memory store.
 
 `StoredServer.make(alloc, store)` loads documents on demand, keeps them in memory and commits new deltas before sending a response. Give the server exclusive ownership of these document IDs. The server assumes a trusted local machine and keeps its history indefinitely.
 

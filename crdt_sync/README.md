@@ -4,12 +4,18 @@ This module implements the [Silk document delta format](https://github.com/silk-
 
 ## Editing
 
-1. Create a `Document.make(alloc, actor)` and a [RichText](../crdt_text/) or [Map](../crdt/) for each object you edit. Choose a unique nonzero actor per editing session. Actor zero is reserved for read-only servers.
-2. Get the operation ID from `doc.nextId()`. Generate a local edit on the object and pass its packet to `doc.stage(packet.asStr())`. A successful stage consumes the ID, including for a deletion. Coalesce unpublished typing with `extend` before staging. Stage both packets from an embed with consecutive IDs.
-3. `commit()` seals the staged operations as one delta whose parents are the previous frontier. `delta(i)` borrows its complete wire bytes. `apply(packet)` commits pending edits and accepts a remote delta once its parents arrive. Repeating the same packet returns `Known`. A conflicting duplicate returns `Invalid`.
-4. After receiving edits, reconstruct a committed object with `doc.textAt(object, doc.frontier())` or `doc.mapAt(object, doc.frontier())`. Pass saved tips for an older version. Copy the borrowed tips before mutating the document. `checkout(tips, freshActor)` creates an independent document containing only the selected history.
+1. Create a `Document.make(alloc, actor)` with a unique nonzero actor per editing session. Actor zero is reserved for read-only servers.
+2. Use `insertText`, `deleteText`, `mark`, `unmark`, `insertEmbed`, `set` and `remove`. The first argument is the object's numeric ID. Offsets and lengths count UTF-8 bytes. The document combines adjacent unpublished typing into one insert. If you already have a local operation packet for `nextId()`, use `stage(packet.asStr())`.
+3. Borrow the current objects through `text(object)` and `map(object)`. These include pending changes. `commit()` seals the staged operations as one delta whose parents are the previous frontier. `delta(i)` borrows its complete wire bytes.
+4. `apply(packet)` commits pending edits and accepts a remote delta once its parents arrive. Repeating the same packet returns `Known`. A conflicting duplicate returns `Invalid`. If an allocation fails while applying edits, reload the document from a saved copy before continuing.
 
-The document stores a causal log. Your live editing objects remain separate. Object reads rebuild from committed operations and omit pending edits. A checkout or object read scans history. The upstream automatic snapshots, persistent fragment tree, memory store service and conformance suite remain unported.
+## History and persistence
+
+Copy the borrowed tips from `frontier()` before mutating the document. Use `textAt(object, tips)` and `mapAt(object, tips)` for a committed object, or `checkout(tips, freshActor)` for an independent document. Reads use the latest snapshot wholly inside the requested history. They replay the selected tail and retain the original graph and delta IDs.
+
+Automatic snapshots default to every 256 deltas. Adjust the interval with `setSnapshotInterval(n)` or use zero to stop automatic capture. `snapshotNow()` only captures a new committed version. `setSnapshotRetention(n)` discards older snapshots beyond the limit. The default retains all snapshots. Discarding snapshots never prunes causal history or tombstones. Each snapshot retains a persistent B+ tree root and a mark prefix per rich text. It also copies map entries and the frontier. Capture takes constant time per text, independent of the text length, and discarding a snapshot releases its retained roots. Saving encodes the text bytes and tombstones on demand. Use `encodeLatestSnapshot(&mut out)` to append the latest committed version and get its delta count.
+
+[crdt_sync.store](store.vel) implements `MemoryStore.make(alloc)` and shared save and load functions. Use `store.save<MemoryStore, AllocError>(&mut db, documentId, &doc, saved)` with a cursor starting at zero. Retain the returned cursor after a successful save. Use `store.load<MemoryStore, AllocError>(alloc, &mut db, documentId, actor)` to reopen. The [SQLite adapter](../sqlite_store/#document-storage-and-server) uses the same algorithm. Both stores run the [shared lifecycle tests](conformance.vel).
 
 ## Replication
 
@@ -17,6 +23,35 @@ Use one `Client.make(documentId)` per local document and server pair. `client.sy
 
 For other transports, send the bytes from `client.request(&mut doc)` and pass the server's reply to `client.receive(&mut doc, bytes)`. Keep one request outstanding. Retry after failure, discarding stale responses. The request names current tips and logarithmically spaced older deltas and includes unacknowledged edits. A reply contains the missing deltas in causal order. A receiver can reorder a batch whose parents follow their children. Incomplete batches fail without advancing the acknowledgement cursor. Edits made while waiting stay unsent.
 
-Use [crdt_sync.tcp](tcp.vel) for local TCP and the [SQLite server](../sqlite_store/#document-storage-and-server) for durability. `tcp.sync(alloc, &mut client, &mut doc, port)` opens one loopback connection per exchange. Frames use an eight-byte little-endian length and at most 256 MiB of payload, with a 30-second budget per exchange. Use trusted peers. Wire and causal checks do not prove operation semantics. Invalid object references may surface during replay. There is no authentication or encryption.
+Use [crdt_sync.tcp](tcp.vel) for local TCP and the [SQLite server](../sqlite_store/#document-storage-and-server) for durability. `tcp.sync(alloc, &mut client, &mut doc, port)` opens one loopback connection per exchange. Frames use an eight-byte little-endian length and at most 256 MiB of payload, with a 30-second budget per exchange. Use trusted peers. Wire and causal checks do not prove operation semantics. Only restore snapshots from trusted storage. A matching frontier and clock cannot establish the authenticity of object contents. There is no authentication or encryption.
 
 Run `vel task check crdt_sync both` and `vel task optimized crdt_sync both`. The [tests](tests.vel) exercise wire bytes, history, retries, reversed delivery, truncated responses, concurrent local editing and loopback TCP framing.
+
+## Benchmark
+
+Run `vel task bench crdt_sync both` at the repository root. [bench.vel](bench.vel) implements the [Silk benchmark](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/bench/src/main.silk) at its default 20,000-byte target, seed 88172645463325252. It types a character at a time, changes the insertion point, backspaces and marks some words. Every workload checks its result against the Silk checksum.
+
+The table reports median milliseconds for 33 rounds on Linux x86-64, logical CPU 2. The [comparison script](../benchmarks/crdt.py) rotates launch order, discards one warmup per program and verifies every checksum. Both Vel builds used the self-hosted compiler `da019c7` with `-O3`. The Silk version was dev.119 with release optimization. Its original display rounds to whole milliseconds, so the [timing patch](../benchmarks/crdt-clock.patch) reports the existing clock delta in nanoseconds. It changes no workloads. [Results in CSV](../benchmarks/crdt.csv).
+
+| Workload | Checksum | Silk | Vel direct | Vel LLVM |
+| --- | ---: | ---: | ---: | ---: |
+| Type | 20001 | 13.603 | 12.232 | 9.051 |
+| Remote replay | 20001 | 9.288 | 9.268 | 7.552 |
+| Checkout ×50 | 509667 | 53.685 | 32.383 | 28.375 |
+| Historical text ×50 | 509667 | 28.118 | 23.917 | 19.638 |
+| Spans ×100 | 66300 | 39.56 | 30.224 | 15.45 |
+| Memory save and load | 20001 | 16.624 | 7.026 | 5.335 |
+
+Direct remote replay was effectively tied with Silk. The other medians were lower on both Vel backends. These measurements cover a single editor workload. They exclude SQLite, network traffic and concurrent writers.
+
+To repeat, use a temporary copy of the upstream CRDT workspace so the clock change is isolated. From the Vel modules checkout with Silk and Vel on the path, run the following commands.
+
+```sh
+work=$(mktemp -d)
+cp -R ../modules/lib/crdt/modules/{bench,core,btree} "$work/"
+printf '[workspace]\nsilk-version = "0.1.0-dev.119+69cd26ea5991"\nmembers = ["bench", "core", "btree"]\n' > "$work/silk.toml"
+patch -d "$work" -p1 < benchmarks/crdt-clock.patch
+(cd "$work" && silk run --manifest-path bench/silk.toml --release -- 20000)
+vel task bench crdt_sync both
+taskset -c 2 python3 benchmarks/crdt.py "$work/build/x86_64-unknown-linux-gnu/release/crdt-bench" --rounds 33
+```

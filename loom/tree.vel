@@ -1,0 +1,362 @@
+// Adapted from loom/tree/src/{lib,harness}.silk. A tree view applies
+// retained mutations. The host can keep using a separate Html view for SSR.
+import loom.runtime { Runtime, Error, Event }
+import loom.dispatch as dispatch { Input, Reply, Outcome }
+import silkui as ui { Tree, NodeKind, Role, Status, NONE }
+import silkui.event { Step, EventKind, listenFlag }
+import layout { Rect, Node }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import silkui.runtime as backend
+
+pub enum Failure {
+  Runtime(Error),
+  Mutation(Status),
+  Layout,
+  InvalidTime,
+  OutOfMemory,
+}
+
+pub fn allocated<T>(result: Result<T, AllocError>) -> Result<T, Failure> {
+  return match result { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+pub fn delivered<T>(result: Result<T, Error>) -> Result<T, Failure> {
+  return match result { .Ok(v) => .Ok(v), .Err(e) => .Err(Failure.Runtime(e)) };
+}
+
+pub struct Hit {
+  pub id: u32,
+  pub bounds: Rect,
+}
+
+impl Hit {
+  pub fn centerX(self: &Self) -> f32 { return self.bounds.x + self.bounds.width * 0.5f; }
+  pub fn centerY(self: &Self) -> f32 { return self.bounds.y + self.bounds.height * 0.5f; }
+}
+
+pub fn hit(tree: &Tree, id: u32) -> Option<Hit> {
+  box := match tree.bounds(id) { .Some(b) => b, .None => { return .None; } };
+  h: Hit = { id, box };
+  return .Some(h);
+}
+
+// A labeled text descendant may name its nearest button, link or other
+// widget. A different role between the descendant and widget blocks it.
+pub fn locateRole(tree: &Tree, role: Role, name: str) -> Option<Hit> {
+  for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+    n := match tree.view(id) { .Some(v) => v, .None => { break; } };
+    if (n.behavior.label != name && n.value != name) continue;
+    owner := id;
+    while (owner != NONE) {
+      at := match tree.view(owner) { .Some(v) => v, .None => { break; } };
+      if (at.behavior.role == role) return hit(tree, owner);
+      if (owner != id && at.behavior.role != Role.None) break;
+      owner = at.parent;
+    }
+  }
+  return .None;
+}
+
+pub fn locate(tree: &Tree, value: str) -> Option<Hit> {
+  for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+    n := match tree.view(id) { .Some(v) => v, .None => { break; } };
+    if (n.behavior.label == value || n.value == value) return hit(tree, id);
+  }
+  return .None;
+}
+
+pub struct Observation {
+  pub generation: u64,
+  pub pass: u64,
+  pub box: Rect,
+}
+
+pub fn sameBounds(a: Rect, b: Rect) -> bool {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+pub struct Frame {
+  pub passes: usize,
+  pub events: usize,
+  pub messages: usize,
+  pub needsFrame: bool,
+}
+
+pub owned struct Driver<A, M> {
+  pub runtime: Runtime<A, M>,
+  pub renders: usize,
+  pub dirty: bool,
+  view: *fn(&A, &mut Tree) -> Status,
+  on: *fn(&A, &Input, Step, bool) -> Reply<M>,
+  observations: HashMap<u32, Observation>,
+  pass: u64,
+  lastLayout: usize,
+  path: Vec<u32>,
+}
+
+impl<A, M> Driver<A, M> {
+  pub fn make(a: AllocRef, runtime: Runtime<A, M>, view: *fn(&A, &mut Tree) -> Status,
+      on: *fn(&A, &Input, Step, bool) -> Reply<M>) -> Self {
+    d: Self = {
+      .runtime = runtime, .dirty = true, .view = view, .on = on,
+      .observations = HashMap<u32, Observation>.new(a), .path = Vec<u32>.new(a),
+    };
+    return d;
+  }
+
+  pub fn changed(self: &mut Self, count: usize) -> usize {
+    if (count != 0) self.dirty = true;
+    return count;
+  }
+
+  pub fn send(self: &mut Self, msg: M) -> Result<usize, Failure> {
+    n := try delivered<usize>(self.runtime.send(msg));
+    return .Ok(self.changed(n));
+  }
+
+  pub fn deliver(self: &mut Self, event: &Event) -> Result<usize, Failure> {
+    n := try delivered<usize>(self.runtime.deliver(event));
+    return .Ok(self.changed(n));
+  }
+
+  pub fn sync(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    if (!self.dirty) return .Ok(false);
+    status := (self.view)(self.runtime.model(), tree);
+    if (status != Status.Ok) return .Err(Failure.Mutation(status));
+    self.renders++;
+    self.dirty = false;
+    return .Ok(true);
+  }
+
+  // Reuse a single path buffer. The runtime sees a stable tree throughout
+  // both propagation phases and any updates queued by the handlers.
+  pub fn record(self: &mut Self, tree: &Tree, target: u32, event: &Input) -> Result<Outcome, Failure> {
+    empty: Outcome = {};
+    if (!tree.within(target, tree.root())) return .Ok(empty);
+    node := match tree.view(target) { .Some(n) => n, .None => { return .Ok(empty); } };
+    inInput := node.kind == NodeKind.Input;
+    if (!tree.listens(target, event.kind) && event.href.len == 0) {
+      if (event.kind == EventKind.KeyDown && !event.composing) {
+        count := try delivered<usize>(self.runtime.keyDown(event.key, event.modifiers, event.repeat, inInput));
+        empty.messages = self.changed(count);
+      }
+      return .Ok(empty);
+    }
+    length := tree.path(target, self.path.asMutSlice());
+    while (length == 0) {
+      add := self.path.len() + 8;
+      try allocated<bool>(self.path.reserve(add));
+      for (i: usize = 0; i < add; i++) try allocated<bool>(self.path.push(0));
+      length = tree.path(target, self.path.asMutSlice());
+    }
+    ev := *event;
+    ev.path = self.path.asSlice()[..length];
+    ev.inInput = inInput;
+    result := try delivered<Outcome>(dispatch.dispatch<A, M>(&mut self.runtime, &ev, self.on));
+    _ := self.changed(result.messages);
+    return .Ok(result);
+  }
+
+  // Layout subscriptions fire on attachment, replacement and actual
+  // changes. All listeners observe the same geometry for a whole pass.
+  pub fn frame(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], width: f32, height: f32) -> Result<Frame, Failure> {
+    stats: Frame = {};
+    while (stats.passes < 8) {
+      rendered := try self.sync(tree);
+      if (!tree.frame(scratch, width, height)) return .Err(.Layout);
+      stats.passes++;
+      if (!rendered && self.lastLayout == tree.layouts) return .Ok(stats);
+      self.lastLayout = tree.layouts;
+      self.pass++;
+      for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+        node := match tree.view(id) { .Some(n) => n, .None => { break; } };
+        if ((node.behavior.listeners & listenFlag(.Layout)) == 0) continue;
+        bounds := match tree.bounds(id) { .Some(b) => b, .None => { continue; } };
+        now: Observation = { node.generation, self.pass, bounds };
+        prev := try allocated<Option<Observation>>(self.observations.insert(id, now));
+        match prev {
+          .Some(old) => {
+            if (old.pass + 1 == self.pass && old.generation == now.generation && sameBounds(bounds, old.box)) continue;
+          },
+          .None => {},
+        };
+        input: Input = { .kind = EventKind.Layout, .x = bounds.x, .y = bounds.y, .width = bounds.width, .height = bounds.height };
+        reply := try self.record(tree, id, &input);
+        stats.events++;
+        stats.messages += reply.messages;
+      }
+      if (!self.dirty) return .Ok(stats);
+    }
+    stats.needsFrame = self.dirty;
+    return .Ok(stats);
+  }
+}
+
+pub struct Turn {
+  pub preview: Option<backend.Record>,
+  pub messages: usize,
+  pub events: usize,
+  pub prevented: bool,
+  pub changed: bool,
+}
+
+impl<A, M> Driver<A, M> {
+  pub fn receive(self: &mut Self, tree: &Tree, runtime: &backend.Runtime, r: &backend.Record) -> Result<Outcome, Failure> {
+    empty: Outcome = {};
+    n := match tree.view(r.target) { .Some(v) => v, .None => { return .Ok(empty); } };
+    if (r.generation != n.generation) return .Ok(empty);
+    ev: Input = {
+      .kind = r.kind, .button = (u32)r.button, .modifiers = r.point.modifiers,
+      .x = r.point.x, .y = r.point.y, .deltaX = r.deltaX, .deltaY = r.deltaY,
+      .related = r.related, .pointerId = r.pointerId, .pointerType = (u8)r.pointerType,
+      .primary = r.primary, .detail = r.detail,
+      .width = r.bounds.width, .height = r.bounds.height,
+      .key = runtime.text(r.key), .code = runtime.text(r.code), .repeat = r.repeat,
+      .composing = r.composing, .value = runtime.text(r.value), .inputType = runtime.text(r.inputType),
+      .revision = r.revision, .selectionStart = r.selection.low(), .selectionEnd = r.selection.high(),
+    };
+    return self.record(tree, r.target, &ev);
+  }
+
+  // Preview cancelable input before the tree performs its default action.
+  // Subscription shortcuts also work without a node key listener.
+  pub fn begin(self: &mut Self, tree: &Tree, runtime: &mut backend.Runtime, input: backend.Input) -> Result<Turn, Failure> {
+    turn: Turn = { .preview = Option<backend.Record>.None };
+    preview := try allocated<Option<backend.Record>>(runtime.preview(tree, input));
+    match preview {
+      .Some(r) => {
+        outcome := try self.receive(tree, runtime, &r);
+        turn.messages = outcome.messages;
+        turn.prevented = outcome.prevented;
+        turn.preview = .Some(r);
+        turn.events = 1;
+      },
+      .None => {
+        match input {
+          .KeyEvent(k) => {
+            if (!k.up && !k.composing && !tree.listens(tree.keyTarget(), .KeyDown)) {
+              if (match runtime.editor(tree, tree.keyTarget()) { .Some(e) => e.composing(), .None => false }) return .Ok(turn);
+              ev: Input = { .kind = EventKind.KeyDown, .key = k.key, .code = k.code, .modifiers = k.modifiers, .repeat = k.repeat };
+              outcome := try self.record(tree, tree.keyTarget(), &ev);
+              turn.messages = outcome.messages;
+              turn.prevented = outcome.prevented;
+            }
+          },
+          _ => {},
+        };
+      },
+    };
+    return .Ok(turn);
+  }
+
+  // An input can synthesize more records such as focus, click and input.
+  // Only the first copy of the preview record is redundant. Ignore layout
+  // here because frame() already owns changed-bounds delivery.
+  pub fn finish(self: &mut Self, tree: &Tree, runtime: &backend.Runtime, turn: &mut Turn) -> Result<bool, Failure> {
+    events := runtime.events();
+    for (i: usize = 0; i < events.len; i++) {
+      r := &events[i];
+      if (r.kind == EventKind.Layout) continue;
+      match turn.preview {
+        .Some(first) => {
+          if (first.kind == r.kind && first.target == r.target && first.generation == r.generation) {
+            turn.preview = .None;
+            continue;
+          }
+        },
+        .None => {},
+      };
+      outcome := try self.receive(tree, runtime, r);
+      turn.messages += outcome.messages;
+      turn.events++;
+      if (outcome.prevented) turn.prevented = true;
+    }
+    turn.preview = .None;
+    if (turn.messages > 0) turn.changed = true;
+    return .Ok(turn.changed);
+  }
+
+  pub fn feed(self: &mut Self, tree: &mut Tree, runtime: &mut backend.Runtime, input: backend.Input) -> Result<Turn, Failure> {
+    runtime.clear();
+    turn := try self.begin(tree, runtime, input);
+    turn.changed = try allocated<bool>(runtime.dispatch(tree, input, turn.prevented));
+    try self.finish(tree, runtime, &mut turn);
+    return .Ok(turn);
+  }
+}
+
+// A display-free test harness. Retain the same SilkUI dispatcher across
+// inputs so press, focus, editing, scroll and touch state persist.
+pub owned struct Harness<A, M> {
+  pub driver: Driver<A, M>,
+  pub runtime: backend.Runtime,
+  pub width: f32,
+  pub height: f32,
+}
+
+impl<A, M> Harness<A, M> {
+  pub fn make(a: AllocRef, driver: Driver<A, M>, width: f32, height: f32) -> Self {
+    h: Self = { driver, backend.Runtime.make(a), width, height };
+    return h;
+  }
+
+  pub fn frame(self: &mut Self, tree: &mut Tree, scratch: &mut [Node]) -> Result<Frame, Failure> {
+    return self.driver.frame(tree, scratch, self.width, self.height);
+  }
+
+  pub fn input(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], value: backend.Input) -> Result<Turn, Failure> {
+    try self.frame(tree, scratch);
+    response := try self.driver.feed(tree, &mut self.runtime, value);
+    if (self.driver.dirty || !tree.ready()) try self.frame(tree, scratch);
+    return .Ok(response);
+  }
+
+  pub fn clickAt(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], x: f32, y: f32) -> Result<bool, Failure> {
+    p: backend.Point = { x, y, 0 };
+    try self.input(tree, scratch, backend.Input.PointerMove(p));
+    try self.input(tree, scratch, backend.Input.PointerDown(p, .Primary, 1));
+    try self.input(tree, scratch, backend.Input.PointerUp(p, .Primary));
+    return .Ok(true);
+  }
+
+  pub fn clickRole(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], role: Role, name: str) -> Result<bool, Failure> {
+    try self.frame(tree, scratch);
+    h := match locateRole(tree, role, name) { .Some(v) => v, .None => { return .Ok(false); } };
+    return self.clickAt(tree, scratch, h.centerX(), h.centerY());
+  }
+
+  pub fn click(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], name: str) -> Result<bool, Failure> {
+    try self.frame(tree, scratch);
+    h := match locate(tree, name) { .Some(v) => v, .None => { return .Ok(false); } };
+    return self.clickAt(tree, scratch, h.centerX(), h.centerY());
+  }
+
+  pub fn drag(self: &mut Self, tree: &mut Tree, scratch: &mut [Node],
+      from: backend.Point, to: backend.Point, steps: usize) -> Result<bool, Failure> {
+    try self.input(tree, scratch, backend.Input.PointerMove(from));
+    try self.input(tree, scratch, backend.Input.PointerDown(from, .Primary, 1));
+    if (steps == 0) steps = 1;
+    for (i: usize = 0; i < steps; i++) {
+      t := (f32)(i + 1) / (f32)steps;
+      p: backend.Point = { from.x + t * (to.x - from.x), from.y + t * (to.y - from.y), to.modifiers };
+      try self.input(tree, scratch, backend.Input.PointerMove(p));
+    }
+    try self.input(tree, scratch, backend.Input.PointerUp(to, .Primary));
+    return .Ok(true);
+  }
+
+  pub fn press(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], key: str, modifiers: u32) -> Result<bool, Failure> {
+    k: ui.Key = { .key = key, .code = key, .modifiers = modifiers };
+    try self.input(tree, scratch, backend.Input.KeyEvent(k));
+    k.up = true;
+    try self.input(tree, scratch, backend.Input.KeyEvent(k));
+    return .Ok(true);
+  }
+
+  pub fn typeText(self: &mut Self, tree: &mut Tree, scratch: &mut [Node], text: str) -> Result<Turn, Failure> {
+    return self.input(tree, scratch, backend.Input.TextInput(text));
+  }
+}

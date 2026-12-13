@@ -2,6 +2,7 @@
 // including tag and object ID. Store packets once and index by byte offsets.
 import crdt.codec { Reader, writeId, number, data }
 import crdt.clock { DeltaId }
+import std.collections.hashmap { HashMap }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
@@ -20,6 +21,7 @@ struct Entry {
   value: usize,
   valueLen: usize,
   live: bool,
+  remove: bool,
 };
 struct Retired {
   id: DeltaId,
@@ -32,23 +34,47 @@ pub owned struct Map {
   store: ByteBuf,
   entries: Vec<Entry>,
   retired: Vec<Retired>,
+  index: HashMap<DeltaId, usize>,
 };
 
 impl Map {
   pub fn make(a: AllocRef, object: u64) -> Self {
-    m: Map = { a, object, ByteBuf.new(a), Vec<Entry>.new(a), Vec<Retired>.new(a) };
+    m: Map = { a, object, ByteBuf.new(a), Vec<Entry>.new(a), Vec<Retired>.new(a), HashMap<DeltaId, usize>.new(a) };
     return m;
   }
   fn key(self: &Self, e: Entry) -> str { return self.store.asStr()[e.key..e.key + e.keyLen]; }
-  pub fn get(self: &Self, key: str) -> Option<str> {
+  fn winner(self: &Self, key: str) -> usize {
     entries := self.entries.asSlice();
     best := entries.len;
     for (i: usize = 0; i < entries.len; i++) {
       e := entries[i];
       if (e.live && text.eq(self.key(e), key) && (best == entries.len || entries[best].id.before(e.id))) best = i;
     }
-    if (best == entries.len) return .None;
-    e := entries[best];
+    return best;
+  }
+  pub fn has(self: &Self, key: str) -> bool { return self.winner(key) < self.entries.len(); }
+  pub fn length(self: &Self) -> usize {
+    n: usize = 0;
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      e := self.entries.asSlice()[i];
+      if (e.live && self.winner(self.key(e)) == i) n++;
+    }
+    return n;
+  }
+  pub fn keyAt(self: &Self, index: usize) -> Option<str> {
+    n: usize = 0;
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      e := self.entries.asSlice()[i];
+      if (!e.live || self.winner(self.key(e)) != i) continue;
+      if (n == index) return .Some(self.key(e));
+      n++;
+    }
+    return .None;
+  }
+  pub fn get(self: &Self, key: str) -> Option<str> {
+    best := self.winner(key);
+    if (best == self.entries.len()) return .None;
+    e := self.entries.asSlice()[best];
     return .Some(self.store.asStr()[e.value..e.value + e.valueLen]);
   }
 
@@ -69,13 +95,7 @@ impl Map {
     if (remove > 1 || (remove == 1 && value.len != 0)) return .Ok(.Invalid);
     count := match r.number() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
     if (count > (u64)(r.left() / 2)) return .Ok(.Invalid);
-    for (i: usize = 0; i < self.entries.len(); i++) {
-      e := self.entries.asSlice()[i];
-      if (e.id.same(id)) {
-        if (text.eq(self.store.asStr()[e.start..e.end], packet)) return .Ok(.Duplicate);
-        return .Ok(.Invalid);
-      }
-    }
+    prior := match self.index.get(&id) { .Some(p) => *p, .None => self.entries.len() };
     live := remove == 0;
     for (i: usize = 0; i < self.retired.len(); i++) {
       old := self.retired.asSlice()[i];
@@ -87,24 +107,37 @@ impl Map {
       if (parent.lamport == 0 || parent.lamport >= id.lamport) return .Ok(.Invalid);
     }
     if (r.left() != 0) return .Ok(.Invalid);
+    if (prior < self.entries.len()) {
+      e := self.entries.asSlice()[prior];
+      if (e.start == e.end) {
+        // Snapshot entries have no original packet or observation history.
+        if (remove == 0 && text.eq(self.key(e), key) &&
+            text.eq(self.store.asStr()[e.value..e.value + e.valueLen], value)) return .Ok(.Duplicate);
+      } else if (text.eq(self.store.asStr()[e.start..e.end], packet)) return .Ok(.Duplicate);
+      return .Ok(.Invalid);
+    }
     try self.store.reserve(packet.len);
     try self.entries.reserve(1);
     try self.retired.reserve((usize)count);
+    try self.index.insert(id, self.entries.len());
     start := self.store.len();
     try self.store.pushStr(packet);
     index := self.entries.len();
     entry: Entry = {
-      id, start, self.store.len(), start + keyStart, key.len, start + valueStart, value.len, live
+      id, start, self.store.len(), start + keyStart, key.len, start + valueStart, value.len, live, remove == 1
     };
     try self.entries.push(entry);
     for (i: u64 = 0; i < count; i++) {
       parent := match seen.id() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
       rec: Retired = { parent, index };
       try self.retired.push(rec);
-      for (j: usize = 0; j < index; j++) {
-        e := self.entries.asSlice()[j];
-        if (e.id.same(parent) && text.eq(self.key(e), key)) self.entries.asMutSlice()[j].live = false;
-      }
+      match self.index.get(&parent) {
+        .Some(p) => {
+          j := *p;
+          if (text.eq(self.key(self.entries.asSlice()[j]), key)) self.entries.asMutSlice()[j].live = false;
+        },
+        .None => {},
+      };
     }
     return .Ok(.Added);
   }
@@ -135,5 +168,46 @@ impl Map {
   }
   pub fn remove(self: &mut Self, id: DeltaId, key: str) -> Result<Option<ByteBuf>, AllocError> {
     return self.change(id, key, "", true);
+  }
+
+  // Silk stores set entries, including retired ones, but no removal packets.
+  // Use only for a causally complete prefix of a document.
+  pub fn encode(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    entries := self.entries.asSlice();
+    count: u64 = 0;
+    for (i: usize = 0; i < entries.len; i++) if (!entries[i].remove) count++;
+    try number(out, count);
+    for (i: usize = 0; i < entries.len; i++) {
+      e := entries[i];
+      if (e.remove) continue;
+      try writeId(out, e.id);
+      try data(out, self.key(e));
+      try data(out, self.store.asStr()[e.value..e.value + e.valueLen]);
+      try out.push(e.live ? 1 : 0);
+    }
+    return .Ok(true);
+  }
+
+  pub fn readSnapshot(a: AllocRef, object: u64, input: &mut Reader) -> Result<Option<Self>, AllocError> {
+    r := *input;
+    count := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (count > (u64)(r.left() / 5)) return .Ok(.None);
+    m := Map.make(a, object);
+    for (i: u64 = 0; i < count; i++) {
+      id := match r.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+      if (id.lamport == 0 || m.index.contains(&id)) return .Ok(.None);
+      key := match r.data() { .Some(v) => v, .None => { return .Ok(.None); }, };
+      value := match r.data() { .Some(v) => v, .None => { return .Ok(.None); }, };
+      live := match r.byte() { .Some(v) => v, .None => { return .Ok(.None); }, };
+      if (live > 1) return .Ok(.None);
+      pos := m.store.len();
+      try m.store.pushStr(key);
+      try m.store.pushStr(value);
+      e: Entry = { id, 0, 0, pos, key.len, pos + key.len, value.len, live == 1, false };
+      try m.index.insert(id, m.entries.len());
+      try m.entries.push(e);
+    }
+    *input = r;
+    return .Ok(.Some(m));
   }
 }

@@ -1,0 +1,230 @@
+// A borrowed, little-endian rule tree. Each node stores a kind, the byte
+// length of its name and a total byte length enabling constant-time skips.
+// Values follow declaration names. Other nodes contain ordered child nodes.
+import css.syntax { Rule, Rules, StyleBlocks, Declarations }
+import css.media { Media, matchesMedia }
+import css.supports { matchesSupports }
+import css.cascade { Cascade, Priority }
+import css.selectors { Element, Nesting, NestedMatch }
+import css.layers { Layers, UNLAYERED }
+import css.scan
+import std.encoding.endian { readU32Le, writeU32Le }
+import std.text as text { eqIgnoreAsciiCase as eq }
+
+const MAGIC: u32 = 0x01534356;
+const HEADER: usize = 16;
+const NODE: usize = 9;
+
+enum Kind : u8 { Style, Query, Supports, Layer, LayerOrder, Property, Keyframes, Starting, Container, Unknown, Normal, Important }
+
+pub struct Stats {
+  pub rules: usize,
+  pub declarations: usize,
+  pub unknownAtRules: usize,
+}
+
+pub struct Conditions {
+  pub screen: Media,
+  pub containerMedia: Media,
+  pub hasContainer: bool,
+  pub containerName: str,
+  pub starting: bool,
+}
+
+impl Conditions {
+  pub fn make(media: Media) -> Self {
+    c: Conditions = { .screen = media };
+    return c;
+  }
+}
+
+struct Builder<'a> {
+  bytes: &'a mut [u8],
+  offset: usize,
+  stats: Stats,
+}
+
+fn kindOf(r: Rule) -> Kind {
+  s := r.selectors;
+  if (s[0] != '@') return .Style;
+  k := s[1..scan.nameEnd(s, 1)];
+  if (eq(k, "layer")) return r.statement ? Kind.LayerOrder : Kind.Layer;
+  if (eq(k, "media")) return .Query;
+  if (eq(k, "supports")) return .Supports;
+  if (eq(k, "property")) return .Property;
+  if (eq(k, "keyframes")) return .Keyframes;
+  if (eq(k, "container")) return .Container;
+  if (eq(k, "starting-style")) return .Starting;
+  return .Unknown;
+}
+
+impl<'a> Builder<'a> {
+  fn write(self: &mut Self, s: str) -> bool {
+    if (s.len > self.bytes.len - self.offset) return false;
+    for (i: usize = 0; i < s.len; i++) self.bytes[self.offset + i] = s[i];
+    self.offset += s.len;
+    return true;
+  }
+
+  fn header(self: &mut Self, k: Kind, name: str) -> bool {
+    pos := self.offset;
+    if (NODE > self.bytes.len - pos) return false;
+    self.bytes[pos] = (u8)k;
+    writeU32Le(self.bytes, pos + 1, (u32)name.len);
+    self.offset += NODE;
+    return self.write(name);
+  }
+
+  fn declarations(self: &mut Self, s: str) -> bool {
+    it := Declarations.parse(s);
+    while (true) {
+      d := match it.next() { .Some(v) => v, .None => { return true; }, };
+      pos := self.offset;
+      if (!self.header(d.important ? Kind.Important : Kind.Normal, d.name) || !self.write(d.value)) return false;
+      writeU32Le(self.bytes, pos + 5, (u32)(self.offset - pos));
+      self.stats.declarations++;
+    }
+    return true;
+  }
+
+  fn rules(self: &mut Self, source: str, mixed: bool, depth: usize) -> bool {
+    if (depth > 24) return false;
+    top := Rules.parse(source);
+    body := StyleBlocks.parse(source);
+    while (true) {
+      r := match mixed ? body.next() : top.nextRule(true, true) {
+        .Some(v) => v, .None => { return true; },
+      };
+      if (r.selectors.len == 0) {
+        if (!self.declarations(r.body)) return false;
+        continue;
+      }
+      k := kindOf(r);
+      if (k == Kind.Unknown) self.stats.unknownAtRules++;
+      pos := self.offset;
+      if (!self.header(k, r.selectors)) return false;
+      self.stats.rules++;
+      if (k == Kind.Property) {
+        if (!self.declarations(r.body)) return false;
+      } else if (!r.statement && !self.rules(r.body, mixed || k == Kind.Style, depth + 1)) return false;
+      writeU32Le(self.bytes, pos + 5, (u32)(self.offset - pos));
+    }
+    return true;
+  }
+}
+
+fn verify(s: &[u8], stats: &mut Stats, depth: usize) -> bool {
+  if (depth > 24) return false;
+  pos: usize = 0;
+  while (pos < s.len) {
+    if (s.len - pos < NODE || s[pos] > (u8)Kind.Important) return false;
+    kind := (Kind)s[pos];
+    name := (usize)readU32Le(s, pos + 1);
+    size := (usize)readU32Le(s, pos + 5);
+    if (name == 0 || size > s.len - pos || size < NODE || name > size - NODE) return false;
+    if (kind == Kind.Normal || kind == Kind.Important) {
+      if (depth == 0 || size == NODE + name) return false;
+      stats.declarations++;
+    } else {
+      stats.rules++;
+      if (kind == Kind.Unknown) stats.unknownAtRules++;
+      if (!verify(s[pos + NODE + name..pos + size], stats, depth + 1)) return false;
+    }
+    pos += size;
+  }
+  return true;
+}
+
+fn containerMatches(prelude: str, env: &Conditions) -> bool {
+  if (!env.hasContainer) return false;
+  media := env.containerMedia;
+  s := scan.trim(prelude);
+  name := scan.nameEnd(s, 0);
+  if (name != 0 && !eq(s[..name], "not")) {
+    if (!text.eq(s[..name], env.containerName)) return false;
+    s = s[name..];
+  }
+  return matchesMedia(s, &media);
+}
+
+fn replay<'a>(s: str<'a>, c: &mut Cascade<'a>, path: &[Element], priority: Priority, env: &Conditions,
+              layers: &mut Layers<'a>, stack: &mut Nesting<'a>, level: usize, current: NestedMatch) -> bool {
+  pos: usize = 0;
+  while (pos < s.len) {
+    k := (Kind)s[pos];
+    start := pos + NODE;
+    end := start + (usize)readU32Le(s, pos + 1);
+    pos += (usize)readU32Le(s, pos + 5);
+    head := s[start..end];
+    body := s[end..pos];
+    p := priority;
+    if (k == Kind.Normal || k == Kind.Important) {
+      if (!current.matched) continue;
+      p.specificity = current.specificity;
+      if (!c.declaration(head, body, k == Kind.Important, p)) return false;
+      continue;
+    }
+    if (k == Kind.Style) {
+      child := stack.evaluate(level, head, path);
+      if (child.valid && !replay(body, c, path, p, env, layers, stack, level + 1, child)) return false;
+      continue;
+    }
+    prelude := head[scan.nameEnd(head, 1)..];
+    if (k == Kind.Layer || k == Kind.LayerOrder) {
+      p.layer = match layers.prelude(p.layer, prelude, k == Kind.LayerOrder) {
+        .Some(v) => v, .None => { return false; },
+      };
+      if (k == Kind.LayerOrder || p.layer == UNLAYERED) continue;
+    } else if (k == Kind.Query) {
+      if (!matchesMedia(prelude, &env.screen)) continue;
+    } else if (k == Kind.Supports) {
+      if (!matchesSupports(prelude)) continue;
+    } else if (k == Kind.Container) {
+      if (!containerMatches(prelude, env)) continue;
+    } else if (k != Kind.Starting || !env.starting) continue;
+    if (!replay(body, c, path, p, env, layers, stack, level, current)) return false;
+  }
+  return true;
+}
+
+pub struct CompiledSheet<'a> {
+  data: str<'a>,
+  pub stats: Stats,
+}
+
+impl<'a> CompiledSheet<'a> {
+  pub fn compile(source: str, storage: &'a mut [u8]) -> Option<Self> {
+    if (storage.len < HEADER || storage.len > 0xffffffffU) return .None;
+    b: Builder = { .bytes = storage, .offset = HEADER };
+    if (!b.rules(source, false, 0)) return .None;
+    writeU32Le(storage, 0, MAGIC);
+    writeU32Le(storage, 4, (u32)b.offset);
+    writeU32Le(storage, 8, (u32)b.stats.rules);
+    writeU32Le(storage, 12, (u32)b.stats.declarations);
+    out: CompiledSheet<'a> = { storage[..b.offset], b.stats };
+    return .Some(out);
+  }
+
+  pub fn encoded(self: &Self) -> &'a [u8] { return self.data; }
+
+  pub fn decode(bytes: &'a [u8]) -> Option<Self> {
+    if (bytes.len < HEADER || readU32Le(bytes, 0) != MAGIC || readU32Le(bytes, 4) != bytes.len) return .None;
+    stats: Stats = {};
+    if (!verify(bytes[HEADER..], &mut stats, 0) || stats.rules != readU32Le(bytes, 8) ||
+        stats.declarations != readU32Le(bytes, 12)) return .None;
+    out: CompiledSheet<'a> = { bytes, stats };
+    return .Some(out);
+  }
+
+  pub fn apply(self: &Self, target: &mut Cascade<'a>, path: &[Element], priority: Priority, env: &Conditions,
+               layers: &mut Layers<'a>) -> bool {
+    saved := target.len();
+    before := layers.len();
+    stack: Nesting<'a> = {};
+    initial: NestedMatch = {};
+    if (self.data.len >= HEADER && replay(self.data[HEADER..], target, path, priority, env, layers, &mut stack, 0, initial)) return true;
+    target.truncate(saved);
+    layers.truncate(before);
+    return false;
+  }
+}

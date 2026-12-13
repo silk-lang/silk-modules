@@ -1,0 +1,534 @@
+// Linux X11 host, adapted from lib/native/modules/platform/window/native/linux/x11.c.
+// Own the display on one thread. Xlib owns the server resources until their
+// explicit release or XCloseDisplay. All Vel storage uses the caller's allocator.
+import events { WindowOptions, Event, Size, Point, Key, ScrollDelta }
+import input { Cursor, NamedKey, Modifiers, MouseButton, Phase }
+import xlib { Api, RawEvent, SizeHints, load }
+import std.os.dl { DynamicLib, RTLD_NOW }
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.time { Instant }
+import std.mem.ops
+import std.text.utf8
+import xkeys
+
+pub enum Error { Unsupported, MissingLibrary, DisplayUnavailable, InvalidSize, Allocation, CreateFailed }
+
+pub struct Window {
+  pub id: u32,
+  pub xid: usize,
+  pub size: Size,
+  pub visible: bool,
+  pub mapped: bool,
+  pub focused: bool,
+  pub fullScreen: bool,
+  pub position: Point,
+  pub frames: usize,
+  pending: bool,
+  forced: bool,
+  due: u64,
+  clickTime: u32,
+  clickButton: u32,
+  clicks: u32,
+  last: Point,
+}
+
+pub owned struct X11Platform {
+  alloc: AllocRef,
+  library: DynamicLib,
+  api: Api,
+  display: *void,
+  root: usize,
+  screen: i32,
+  depth: u32,
+  visual: *void,
+  gc: *void,
+  protocols: usize,
+  closeAtom: usize,
+  nameAtom: usize,
+  utf8: usize,
+  state: usize,
+  fullscreen: usize,
+  windows: Vec<Window>,
+  pixels: Vec<u32>,
+  pressed: [256]bool,
+  followup: Option<Event>,
+  start: Instant,
+  pub frameIntervalNs: u64,
+}
+
+impl Drop for X11Platform {
+  fn drop(self: &mut Self) {
+    if (self.display != nullptr) {
+      unsafe { _ := self.api.XCloseDisplay(self.display); }
+      self.display = nullptr;
+    }
+  }
+}
+
+fn atom(api: &Api, d: *void, name: str) -> usize {
+  return unsafe { api.XInternAtom(d, name.ptr, 0) };
+}
+
+fn extent(n: f64) -> u32 {
+  if (!(n >= 1 && n <= 32767)) return 0;
+  return (u32)(n + 0.5);
+}
+
+fn force(w: &mut Window) {
+  w.pending = true;
+  w.forced = true;
+}
+
+fn cursorShape(cursor: Cursor) -> u32 {
+  return match cursor {
+    .IBeam => 152, .PointingHand => 60, .Crosshair => 34, .Wait => 150, .Progress => 150,
+    .Help => 92, .ResizeLeftRight => 108, .ResizeColumn => 108, .ResizeUpDown => 116,
+    .ResizeRow => 116, .ResizeLeft => 70, .ResizeRight => 96, .ResizeUp => 138,
+    .ResizeDown => 16, .ResizeUpLeft => 134, .ResizeUpRight => 136, .ResizeDownLeft => 12,
+    .ResizeDownRight => 14, .Move => 52, .AllScroll => 52, .ClosedHand => 58, .OpenHand => 58,
+    .NotAllowed => 88, .NoDrop => 88, _ => 68,
+  };
+}
+
+impl X11Platform {
+  pub fn connect(a: AllocRef) -> Result<Self, Error> {
+    static if (Target.os != TargetOs.Linux) { return .Err(.Unsupported); }
+    if (sizeof(usize) != 8 || sizeof(RawEvent) != 192) return .Err(.Unsupported);
+    lib := match DynamicLib.open(a, "libX11.so.6", RTLD_NOW) {
+      .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary); },
+    };
+    api := match load(&lib) { .Some(v) => v, .None => { return .Err(.MissingLibrary); }, };
+    d := unsafe { api.XOpenDisplay(nullptr) };
+    if (d == nullptr) return .Err(.DisplayUnavailable);
+    screen := unsafe { api.XDefaultScreen(d) };
+    supported: i32 = 0;
+    unsafe { _ := api.XkbSetDetectableAutoRepeat(d, 1, &mut supported); }
+    p: X11Platform = {
+      .alloc = a, .library = lib, .api = api, .display = d, .screen = screen,
+      .root = unsafe { api.XDefaultRootWindow(d) },
+      .depth = unsafe { (u32)api.XDefaultDepth(d, screen) },
+      .visual = unsafe { api.XDefaultVisual(d, screen) },
+      .gc = unsafe { api.XDefaultGC(d, screen) },
+      .protocols = atom(&api, d, "WM_PROTOCOLS\0"),
+      .closeAtom = atom(&api, d, "WM_DELETE_WINDOW\0"),
+      .nameAtom = atom(&api, d, "_NET_WM_NAME\0"),
+      .utf8 = atom(&api, d, "UTF8_STRING\0"),
+      .state = atom(&api, d, "_NET_WM_STATE\0"),
+      .fullscreen = atom(&api, d, "_NET_WM_STATE_FULLSCREEN\0"),
+      .windows = Vec<Window>.new(a), .pixels = Vec<u32>.new(a), .followup = Option<Event>.None,
+      .frameIntervalNs = 16666667, .start = Instant.now(),
+    };
+    return .Ok(p);
+  }
+
+  pub fn sync(self: &Self) {
+    unsafe { _ := self.api.XSync(self.display, 0); }
+  }
+
+  pub fn flush(self: &Self) {
+    unsafe { _ := self.api.XFlush(self.display); }
+  }
+
+  fn xid(self: &Self, id: u32) -> usize {
+    if (id == 0 || id > self.windows.len()) return 0;
+    return self.windows.asSlice()[id - 1].xid;
+  }
+
+  pub fn window(self: &Self, id: u32) -> Option<&Window> {
+    if (self.xid(id) == 0) return .None;
+    return self.windows.get(id - 1);
+  }
+
+  pub fn contentSize(self: &Self, id: u32) -> Size {
+    empty: Size = {};
+    if (self.xid(id) == 0) return empty;
+    return self.windows.asSlice()[id - 1].size;
+  }
+
+  pub fn setTitle(self: &Self, id: u32, title: str) -> bool {
+    xid := self.xid(id);
+    if (xid == 0 || title.len > 65535) return false;
+    unsafe {
+      _ := self.api.XChangeProperty(self.display, xid, self.nameAtom, self.utf8, 8, 0, title.ptr, (i32)title.len);
+      // XA_WM_NAME and XA_STRING for older window managers.
+      _ := self.api.XChangeProperty(self.display, xid, 39, 31, 8, 0, title.ptr, (i32)title.len);
+    }
+    return true;
+  }
+
+  pub fn setMinContentSize(self: &Self, id: u32, size: Size) -> bool {
+    xid := self.xid(id);
+    if (xid == 0 || !(size.width >= 0 && size.width <= 32767 && size.height >= 0 && size.height <= 32767)) return false;
+    hints: SizeHints = { .flags = 16, .minWidth = size.width < 1 ? 1 : (i32)(size.width + 0.999999),
+      .minHeight = size.height < 1 ? 1 : (i32)(size.height + 0.999999) };
+    unsafe { self.api.XSetWMNormalHints(self.display, xid, &mut hints); }
+    return true;
+  }
+
+  pub fn openWindow(self: &mut Self, options: WindowOptions) -> Result<u32, Error> {
+    width := extent(options.size.width);
+    height := extent(options.size.height);
+    if (width == 0 || height == 0 || options.title.len > 65535) return .Err(.InvalidSize);
+    if (self.windows.len() >= 0xffffffffU) return .Err(.Allocation);
+    match self.windows.reserve(1) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, }
+    d := self.display;
+    xid := unsafe { self.api.XCreateSimpleWindow(d, self.root, 0, 0, width, height, 0, 0, 0) };
+    if (xid == 0) return .Err(.CreateFailed);
+    id := (u32)self.windows.len() + 1;
+    w: Window = { .id = id, .xid = xid, .size = { (f64)width, (f64)height }, .visible = options.visible };
+    match self.windows.push(w) {
+      .Ok(_) => {},
+      .Err(_) => { unsafe { _ := self.api.XDestroyWindow(d, xid); } return .Err(.Allocation); },
+    }
+    // Key, button, crossing, pointer motion, exposure, visibility, structure, properties and focus.
+    del := self.closeAtom;
+    unsafe {
+      _ := self.api.XSelectInput(d, xid, 0x63807f);
+      _ := self.api.XSetWMProtocols(d, xid, &mut del, 1);
+    }
+    if (!self.setTitle(id, options.title) || !self.setMinContentSize(id, options.minSize)) {
+      self.closeWindow(id);
+      return .Err(.InvalidSize);
+    }
+    if (options.visible) unsafe { _ := self.api.XMapRaised(d, xid); }
+    self.flush();
+    return .Ok(id);
+  }
+
+  pub fn closeWindow(self: &mut Self, id: u32) {
+    xid := self.xid(id);
+    if (xid == 0) return;
+    self.windows.asMutSlice()[id - 1].xid = 0;
+    unsafe { _ := self.api.XDestroyWindow(self.display, xid); }
+    self.flush();
+  }
+
+  pub fn requestFrame(self: &mut Self, id: u32) {
+    if (self.xid(id) != 0) self.windows.asMutSlice()[id - 1].pending = true;
+  }
+
+  pub fn setContentSize(self: &Self, id: u32, size: Size) -> bool {
+    xid := self.xid(id);
+    width := extent(size.width);
+    height := extent(size.height);
+    if (xid == 0 || width == 0 || height == 0) return false;
+    unsafe { _ := self.api.XResizeWindow(self.display, xid, width, height); }
+    return true;
+  }
+
+  pub fn setVisible(self: &mut Self, id: u32, visible: bool) {
+    xid := self.xid(id);
+    if (xid == 0) return;
+    self.windows.asMutSlice()[id - 1].visible = visible;
+    unsafe {
+      if (visible) { _ := self.api.XMapRaised(self.display, xid); }
+      else { _ := self.api.XUnmapWindow(self.display, xid); }
+    }
+  }
+
+  pub fn setMinimized(self: &mut Self, id: u32, minimized: bool) {
+    xid := self.xid(id);
+    if (xid == 0) return;
+    if (minimized) unsafe { _ := self.api.XIconifyWindow(self.display, xid, self.screen); }
+    else self.setVisible(id, true);
+  }
+
+  pub fn focus(self: &Self, id: u32) {
+    xid := self.xid(id);
+    if (xid == 0 || !self.windows.asSlice()[id - 1].mapped) return;
+    unsafe {
+      _ := self.api.XRaiseWindow(self.display, xid);
+      _ := self.api.XSetInputFocus(self.display, xid, 2, 0);
+    }
+  }
+
+  pub fn setCursor(self: &Self, id: u32, cursor: Cursor) {
+    xid := self.xid(id);
+    if (xid == 0) return;
+    unsafe {
+      handle := self.api.XCreateFontCursor(self.display, cursorShape(cursor));
+      if (handle == 0) return;
+      _ := self.api.XDefineCursor(self.display, xid, handle);
+      _ := self.api.XFreeCursor(self.display, handle);
+    }
+  }
+}
+
+impl X11Platform {
+  // Native XRGB is already in server order for a conventional little-endian
+  // TrueColor display. XPutImage copies the pixels into the request stream.
+  pub fn presentXrgb(self: &Self, id: u32, pixels: &[u32]) -> bool {
+    xid := self.xid(id);
+    size := self.contentSize(id);
+    width := extent(size.width);
+    height := extent(size.height);
+    if (xid == 0 || !self.windows.asSlice()[id - 1].mapped || self.depth != 24 ||
+        width == 0 || height == 0 || pixels.len < (usize)width * height) return false;
+    unsafe {
+      image := self.api.XCreateImage(self.display, self.visual, self.depth, 2, 0,
+        nullptr, width, height, 32, 0);
+      if (image == nullptr) return false;
+      compatible := (*image).bits == 32 && (*image).stride == (i32)width * 4 &&
+        (*image).order == 0 && (*image).red == 0xff0000 && (*image).green == 0xff00 && (*image).blue == 255;
+      if (compatible) {
+        (*image).data = (*void)pixels.ptr;
+        _ := self.api.XPutImage(self.display, xid, self.gc, image, 0, 0, 0, 0, width, height);
+        // Detach the borrowed image before XDestroyImage frees its storage.
+        (*image).data = nullptr;
+      }
+      _ := self.api.XDestroyImage(image);
+      if (compatible) self.flush();
+      return compatible;
+    }
+  }
+
+  // Graphics canvases contain premultiplied 0xRRGGBBAA, composited on black.
+  pub fn present(self: &mut Self, id: u32, pixels: &[u32]) -> bool {
+    size := self.contentSize(id);
+    count := (usize)extent(size.width) * extent(size.height);
+    if (count == 0 || pixels.len < count) return false;
+    if (self.pixels.len() < count) {
+      self.pixels = match Vec<u32>.zeroed(self.alloc, count) {
+        .Ok(v) => v, .Err(_) => { return false; },
+      };
+    }
+    out := self.pixels.asMutSlice();
+    for (i: usize = 0; i < count; i++) out[i] = pixels[i] >> 8;
+    return self.presentXrgb(id, self.pixels.asSlice());
+  }
+
+  // For verifying presentation on a mapped, unobscured window.
+  pub fn readPixel(self: &Self, id: u32, x: i32, y: i32) -> Option<u32> {
+    xid := self.xid(id);
+    if (xid == 0 || !self.windows.asSlice()[id - 1].mapped || self.depth != 24) return .None;
+    size := self.contentSize(id);
+    if (x < 0 || y < 0 || (f64)x >= size.width || (f64)y >= size.height) return .None;
+    unsafe {
+      image := self.api.XGetImage(self.display, xid, x, y, 1, 1, ~(usize)0, 2);
+      if (image == nullptr) return .None;
+      pixel := (u32)self.api.XGetPixel(image, 0, 0);
+      _ := self.api.XDestroyImage(image);
+      return .Some((pixel << 8) | 255);
+    }
+  }
+
+  fn client(self: &Self, xid: usize, root: bool, message: usize, a: usize, b: usize) -> bool {
+    if (xid == 0) return false;
+    e: RawEvent = { .kind = 33, .display = self.display, .window = xid };
+    e.payload[0] = message;
+    e.payload[1] = 32;
+    e.payload[2] = a;
+    e.payload[3] = b;
+    if (root) e.payload[5] = 1;
+    sent := unsafe { self.api.XSendEvent(self.display, root ? self.root : xid, 0,
+      root ? 0x180000 : 0, &mut e) };
+    self.flush();
+    return sent != 0;
+  }
+
+  pub fn requestClose(self: &Self, id: u32) -> bool {
+    return self.client(self.xid(id), false, self.protocols, self.closeAtom, 0);
+  }
+
+  pub fn toggleFullScreen(self: &Self, id: u32) -> bool {
+    return self.client(self.xid(id), true, self.state, 2, self.fullscreen);
+  }
+
+  // The window manager may reject a request. Only a property change on the
+  // window can confirm that the transition actually happened.
+  fn readFullScreen(self: &Self, xid: usize) -> bool {
+    actual: usize = 0;
+    count: usize = 0;
+    remaining: usize = 0;
+    format: i32 = 0;
+    data: *u8 = nullptr;
+    unsafe {
+      result := self.api.XGetWindowProperty(self.display, xid, self.state, 0, 64, 0, 4,
+        &mut actual, &mut format, &mut count, &mut remaining, &mut data);
+      if (result != 0 || data == nullptr) return false;
+      found := false;
+      if (actual == 4 && format == 32) {
+        atoms := (*usize)data;
+        for (i: usize = 0; i < count; i++) if (*(atoms + i) == self.fullscreen) found = true;
+      }
+      _ := self.api.XFree(data);
+      return found;
+    }
+  }
+}
+
+fn low(word: usize) -> i32 { return (i32)(u32)word; }
+fn high(word: usize) -> i32 { return (i32)(u32)(word >> 32); }
+
+fn modifiers(state: u32) -> Modifiers {
+  return Modifiers.fromBits((state & 1) | ((state & 12) >> 1) | ((state & 64) >> 3) | ((state & 2) << 3));
+}
+
+fn modifier(key: NamedKey) -> u32 {
+  return match key { .Shift => 1, .Control => 2, .Alt => 4, .Meta => 8, .CapsLock => 16, _ => 0, };
+}
+
+fn buttonEvent(w: &mut Window, e: &RawEvent, point: Point, mods: Modifiers) -> Option<Event> {
+  number := (u32)high(e.payload[5]);
+  if (number >= 4 && number <= 7) {
+    if (e.kind == 5) return .None;
+    delta: Point = {};
+    if (number == 4) delta.y = 1;
+    if (number == 5) delta.y = -1;
+    if (number == 6) delta.x = 1;
+    if (number == 7) delta.x = -1;
+    return .Some(Event.Scroll(w.id, point, ScrollDelta.Lines(delta), Phase.None, mods));
+  }
+  button := MouseButton.Other;
+  if (number == 1) button = MouseButton.Left;
+  if (number == 2) button = MouseButton.Middle;
+  if (number == 3) button = MouseButton.Right;
+  if (number == 8) button = MouseButton.Back;
+  if (number == 9) button = MouseButton.Forward;
+  if (e.kind == 5) return .Some(Event.MouseUp(w.id, button, point, mods));
+  time := (u32)e.payload[2];
+  dx := point.x - w.last.x;
+  dy := point.y - w.last.y;
+  same := w.clickButton == number && time >= w.clickTime && time - w.clickTime < 500 &&
+          dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4;
+  w.clicks = same ? w.clicks + 1 : 1;
+  w.clickTime = time;
+  w.clickButton = number;
+  w.last = point;
+  return .Some(Event.MouseDown(w.id, button, point, mods, w.clicks));
+}
+
+impl X11Platform {
+  fn keyEvent(self: &mut Self, id: u32, event: &mut RawEvent, mods: Modifiers) -> Option<Event> {
+    index := (u32)high(event.payload[5]);
+    if (index < 8 || index > 255) return .None;
+    down := event.kind == 2;
+    repeat := self.pressed[index];
+    self.pressed[index] = down;
+    code := xkeys.physical(index);
+    sym: usize = 0;
+    bytes: [32]u8 = {};
+    unsafe { _ := self.api.XLookupString(event, &mut bytes[0], 32, &mut sym, nullptr); }
+    named := xkeys.named(sym, code);
+    bit := modifier(named);
+    if (bit != 0 && (down || bit != 16)) {
+      mask := mods.bits();
+      if (bit == 16) mask ^= bit;
+      else if (down) mask |= bit;
+      else mask &= ~bit;
+      self.followup = .Some(Event.ModifiersChanged(id, Modifiers.fromBits(mask)));
+    }
+    key := Key.Named(named);
+    if (named == NamedKey.Unidentified) {
+      cp := (u32)sym;
+      if ((cp & 0xff000000U) == 0x01000000) cp &= 0xffffff;
+      else if (cp > 255) cp = 0;
+      if (cp >= 32 && cp != 127) {
+        count := match utf8.encode(cp, &mut bytes) { .Ok(n) => n, .Err(_) => { return .None; }, };
+        raw := bytes[..count];
+        match ByteBuf.fromSlice(self.alloc, raw) {
+          .Ok(b) => { key = Key.Character(b); }, .Err(_) => {},
+        }
+        if (down && !mods.control() && !mods.meta()) {
+          match ByteBuf.fromSlice(self.alloc, raw) {
+            .Ok(b) => { self.followup = .Some(Event.TextInput(id, b)); }, .Err(_) => {},
+          }
+        }
+      }
+    }
+    if (!down) return .Some(Event.KeyUp(id, key, code, mods));
+    return .Some(Event.KeyDown { .window = id, .key = key, .code = code, .modifiers = mods, .repeat = repeat, .imeHandled = false });
+  }
+
+  fn translate(self: &mut Self, index: usize, e: &mut RawEvent) -> Option<Event> {
+    id := (u32)index + 1;
+    kind := e.kind;
+    if (kind == 28 && e.payload[0] == self.state) {
+      full := self.readFullScreen(e.window);
+      if (self.windows.asSlice()[index].fullScreen == full) return .None;
+      self.windows.asMutSlice()[index].fullScreen = full;
+      return .Some(Event.FullScreenChanged(id, full));
+    }
+    if (kind == 2 || kind == 3) {
+      keyboardMods := modifiers((u32)e.payload[5]);
+      return self.keyEvent(id, e, keyboardMods);
+    }
+    w := &mut self.windows.asMutSlice()[index];
+    if (kind >= 4 && kind <= 8) {
+      point: Point = { (f64)low(e.payload[3]), (f64)high(e.payload[3]) };
+      mods := modifiers((u32)e.payload[5]);
+      if (kind == 6) return .Some(Event.MouseMoved(id, point, mods));
+      if (kind == 7) return .Some(Event.MouseEntered(id, point));
+      if (kind == 8) return .Some(Event.MouseExited(id));
+      return buttonEvent(w, e, point, mods);
+    }
+    if (kind == 9 || kind == 10) {
+      mode := low(e.payload[0]);
+      if (mode == 1 || mode == 2 || w.focused == (kind == 9)) return .None;
+      w.focused = kind == 9;
+      if (!w.focused) for (i: usize = 0; i < 256; i++) self.pressed[i] = false;
+      return .Some(Event.Focused(id, w.focused));
+    }
+    if (kind == 12 && low(e.payload[2]) == 0) force(w);
+    if (kind == 15) {
+      hidden := low(e.payload[0]) == 2;
+      if (!hidden) force(w);
+      return .Some(Event.Occluded(id, hidden));
+    }
+    if (kind == 17) {
+      w.xid = 0;
+      return .Some(Event.CloseRequested(id));
+    }
+    if (kind == 18) w.mapped = false;
+    if (kind == 19) {
+      w.mapped = true;
+      force(w);
+      return .Some(Event.Resized(id, w.size, 1));
+    }
+    if (kind == 22) {
+      size: Size = { (f64)low(e.payload[2]), (f64)high(e.payload[2]) };
+      pos: Point = { (f64)low(e.payload[1]), (f64)high(e.payload[1]) };
+      moved := pos.x != w.position.x || pos.y != w.position.y;
+      w.position = pos;
+      if (size.width > 0 && size.height > 0 && (size.width != w.size.width || size.height != w.size.height)) {
+        w.size = size;
+        force(w);
+        if (moved) self.followup = .Some(Event.Moved(id, pos));
+        return .Some(Event.Resized(id, size, 1));
+      }
+      if (moved) return .Some(Event.Moved(id, pos));
+    }
+    if (kind == 33 && e.payload[0] == self.protocols && low(e.payload[1]) == 32 && e.payload[2] == self.closeAtom)
+      return .Some(Event.CloseRequested(id));
+    return .None;
+  }
+
+  pub fn nextEvent(self: &mut Self) -> Option<Event> {
+    match ops.replace(&mut self.followup, Option<Event>.None) {
+      .Some(v) => { return .Some(v); }, .None => {},
+    }
+    while (unsafe { self.api.XPending(self.display) } > 0) {
+      e: RawEvent = {};
+      unsafe { _ := self.api.XNextEvent(self.display, &mut e); }
+      if (e.window == 0) continue;
+      for (i: usize = 0; i < self.windows.len(); i++) {
+        if (self.windows.asSlice()[i].xid != e.window) continue;
+        match self.translate(i, &mut e) { .Some(v) => { return .Some(v); }, .None => {}, }
+        break;
+      }
+    }
+    now := self.start.elapsed().asNs();
+    for (i: usize = 0; i < self.windows.len(); i++) {
+      w := &mut self.windows.asMutSlice()[i];
+      if (!w.pending || w.xid == 0 || !w.visible || !w.mapped || (!w.forced && w.due > now)) continue;
+      w.pending = false;
+      w.forced = false;
+      w.frames++;
+      w.due = now + self.frameIntervalNs;
+      return .Some(Event.RequestFrame(w.id, (f64)now / 1e9));
+    }
+    return .None;
+  }
+}

@@ -1,10 +1,12 @@
+import svg.images
 // SVG static document rendering and public geometry entry points.
-import svg.filters
+import svg.filters as filters { ImageProvider }
 import svg.layer { Space, bounds, ensure, find, clip }
 import graphics.blend { Blend, blend }
 import graphics.filter { Region, convert }
 import std.text { trimAscii, startsWith }
-import svg.gradient { Brush, prepare }
+import svg.gradient { Brush, prepare, bbox }
+import std.math { ceil, floor }
 import svg.dash { dash }
 pub import svg.path { Segment, Kind, ParsedPath, parsePath, points }
 pub import svg.shapes { viewBox, aspectRatio, AspectRatio, viewport, transform, rectangle, ellipse }
@@ -38,6 +40,7 @@ struct Context<'a> {
   clipping: bool,
   clipBox: g.Rect,
   background: Option<Region>,
+  imageDepth: usize,
 };
 
 fn geometry(ctx: &Context, tag: Tag, path: &mut Vec<Segment>) -> bool {
@@ -80,7 +83,110 @@ fn geometry(ctx: &Context, tag: Tag, path: &mut Vec<Segment>) -> bool {
   return true;
 }
 
-fn shape(ctx: &Context, pixels: &mut [u32], tag: Tag, t: Transform, s: Style) -> bool {
+fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, inherited: Style, ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool;
+
+fn patternValue<'a>(tags: &'a [Tag], key: str) -> str<'a> {
+  for (i: usize = 0; i < tags.len; i++) {
+    v := get(tags[i].attrs, key);
+    if (v.len > 0) return v;
+  }
+  return "";
+}
+
+fn pattern(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, vertices: &[Vertex],
+  edges: &[Edge], evenOdd: bool, opacity: u8, budget: &mut usize) -> bool {
+  if (vertices.len == 0 || edges.len == 0 || opacity == 0 || ctx.imageDepth >= 8) return true;
+  chain: [16]Tag = {};
+  n: usize = 0;
+  current := index;
+  content: usize = 0;
+  while (current != 0 && n < 16) {
+    tag := ctx.tags[current];
+    chain[n] = tag;
+    n++;
+    if (content == 0 && tag.end > current+1) content = current;
+    href := images.href(tag.attrs);
+    if (href.len < 2 || href[0] != '#') break;
+    current = find(ctx.tags, "pattern", href[1..]);
+    if (current == index) break;
+  }
+  if (content == 0 || content == ctx.resource) return true;
+  tags := chain[..n];
+  box := bbox(vertices);
+  units := !eq(patternValue(tags, "patternUnits"), "userSpaceOnUse");
+  sx := units ? box.xx : 1.0;
+  sy := units ? box.yy : 1.0;
+  basisX := units ? 1.0 : ctx.userWidth;
+  basisY := units ? 1.0 : ctx.userHeight;
+  x := length(patternValue(tags, "x"), basisX, 0.0)*sx + (units ? box.dx : 0.0);
+  y := length(patternValue(tags, "y"), basisY, 0.0)*sy + (units ? box.dy : 0.0);
+  w := length(patternValue(tags, "width"), basisX, 0.0)*sx;
+  h := length(patternValue(tags, "height"), basisY, 0.0)*sy;
+  if (!(w > 0.0 && h > 0.0)) return true;
+  tx := match transform(patternValue(tags, "patternTransform")) { .Some(v) => v, .None => g.identity() };
+  frame := g.multiply(g.multiply(t, tx), g.translate(x, y));
+  inv := match g.inverse(frame) { .Some(v) => v, .None => { return true; } };
+  pw := ceil(m.scaledLength(frame.xx, frame.yx)*w);
+  ph := ceil(m.scaledLength(frame.xy, frame.yy)*h);
+  if (!(pw > 0.0 && ph > 0.0 && pw*ph <= 16777216.0)) return true;
+  child := *ctx;
+  child.width = (usize)pw;
+  child.height = (usize)ph;
+  child.resource = content;
+  child.imageDepth++;
+  child.background = Option<Region>.None;
+  // Render one pattern cell at device resolution, then reuse it for
+  // both complete and partial repeats under the destination coverage.
+  mapping := g.scale(pw/w, ph/h);
+  match viewBox(patternValue(tags, "viewBox")) {
+    .Some(r) => {
+      v := match viewport(r, w, h, patternValue(tags, "preserveAspectRatio")) {
+        .Some(a) => a, .None => { return true; },
+      };
+      mapping = g.multiply(mapping, v);
+      child.userWidth = r.xMax-r.xMin;
+      child.userHeight = r.yMax-r.yMin;
+    },
+    .None => {
+      if (eq(patternValue(tags, "patternContentUnits"), "objectBoundingBox")) {
+        mapping = g.multiply(mapping, g.scale(box.xx, box.yy));
+        child.userWidth = 1.0;
+        child.userHeight = 1.0;
+      }
+    },
+  }
+  child.diagonal = m.scaledLength(child.userWidth, child.userHeight) / m.sqrt(2.0);
+  tile := match Vec<u32>.zeroed(ctx.alloc, child.width*child.height) { .Ok(v) => v, .Err(_) => { return false; } };
+  ancestry: [64]Element = {};
+  initial := style.initial();
+  if (content != index) {
+    attrs := ctx.tags[index].attrs;
+    el: Element = { "pattern", get(attrs, "id"), get(attrs, "class"), "" };
+    ancestry[0] = el;
+    initial = match style.compute(ctx.tags[index], ctx.sheets, ancestry[..1], initial, child.diagonal) {
+      .Some(v) => v, .None => { return false; }
+    };
+  }
+  if (!element(&child, tile.asMutSlice(), content, mapping, initial, ancestry, 0, budget)) return false;
+  coverage := match Vec<u32>.zeroed(ctx.alloc, pixels.len) { .Ok(v) => v, .Err(_) => { return false; } };
+  if (!paint(ctx.alloc, coverage.asMutSlice(), ctx.width, ctx.height, edges, (u32)opacity, evenOdd)) return false;
+  mask := coverage.asSlice();
+  data := tile.asSlice();
+  for (i: usize = 0; i < pixels.len; i++) {
+    if (mask[i] == 0) continue;
+    p := g.mapPoint(inv, g.point((f64)(i%ctx.width)+0.5, (f64)(i/ctx.width)+0.5));
+    u := p.x/w;
+    v := p.y/h;
+    col := (u-floor(u))*pw;
+    row := (v-floor(v))*ph;
+    if (!(col >= 0.0 && col < pw && row >= 0.0 && row < ph)) continue;
+    src := data[(usize)row*child.width+(usize)col];
+    pixels[i] = color.over(color.opacity(src, (u8)mask[i]), pixels[i]);
+  }
+  return true;
+}
+
+fn shape(ctx: &Context, pixels: &mut [u32], tag: Tag, t: Transform, s: Style, budget: &mut usize) -> bool {
   if (!s.visible) return true;
   a := ctx.alloc;
   scale := g.maxScale(t);
@@ -95,23 +201,29 @@ fn shape(ctx: &Context, pixels: &mut [u32], tag: Tag, t: Transform, s: Style) ->
   brush: Brush = {};
   viewportSize := g.point(ctx.userWidth, ctx.userHeight);
   if (!prepare(&mut brush, ctx.tags, ctx.sheets, viewportSize, vertices.asSlice(), t, s.fill, s.foreground, s.fillAlpha)) return false;
-  if (brush.count > 0 || (brush.solid & 255) != 0) {
+  fillPattern := s.fill.id.len == 0 ? 0 : find(ctx.tags, "pattern", s.fill.id);
+  if (fillPattern == ctx.resource) fillPattern = 0;
+  if (fillPattern != 0 || brush.count > 0 || (brush.solid & 255) != 0) {
     if (!fillEdges(&mut edges, vertices.asSlice(), t)) return false;
-    if (!paintBrush(a, pixels, ctx.width, ctx.height, edges.asSlice(), &brush, s.evenOdd)) return false;
+    if (fillPattern != 0) {
+      if (!pattern(ctx, pixels, fillPattern, t, vertices.asSlice(), edges.asSlice(), s.evenOdd, s.fillAlpha, budget)) return false;
+    } else if (!paintBrush(a, pixels, ctx.width, ctx.height, edges.asSlice(), &brush, s.evenOdd)) return false;
   }
   if (!prepare(&mut brush, ctx.tags, ctx.sheets, viewportSize, vertices.asSlice(), t, s.line, s.foreground, s.lineAlpha)) return false;
-  if ((brush.count > 0 || (brush.solid & 255) != 0) && s.stroke.width > 0.0) {
+  linePattern := s.line.id.len == 0 ? 0 : find(ctx.tags, "pattern", s.line.id);
+  if (linePattern == ctx.resource) linePattern = 0;
+  if ((linePattern != 0 || brush.count > 0 || (brush.solid & 255) != 0) && s.stroke.width > 0.0) {
     parts := Vec<Vertex>.new(a);
     dashed := match dash(vertices.asSlice(), s.dash, s.offset, ctx.diagonal, &mut parts) { .Some(v) => v, .None => { return false; } };
     if (dashed) {
       if (!strokeEdges(&mut edges, parts.asSlice(), t, s.stroke, tolerance)) return false;
     } else if (!strokeEdges(&mut edges, vertices.asSlice(), t, s.stroke, tolerance)) return false;
-    if (!paintBrush(a, pixels, ctx.width, ctx.height, edges.asSlice(), &brush, false)) return false;
+    if (linePattern != 0) {
+      if (!pattern(ctx, pixels, linePattern, t, vertices.asSlice(), edges.asSlice(), false, s.lineAlpha, budget)) return false;
+    } else if (!paintBrush(a, pixels, ctx.width, ctx.height, edges.asSlice(), &brush, false)) return false;
   }
   return true;
 }
-
-fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, inherited: Style, ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool;
 
 fn mask(ctx: &Context, space: Space, id: str, clipping: bool, mode: str, pixels: &mut [u32],
   ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
@@ -144,7 +256,10 @@ fn mask(ctx: &Context, space: Space, id: str, clipping: bool, mode: str, pixels:
       bbox, space.defaultRegion(bbox));
     clip(surface.asMutSlice(), ctx.width, space.pixels(region));
   }
-  alpha := clipping || eq(mode, "alpha") || (!eq(mode, "luminance") && eq(trimAscii(get(attrs, "mask-type")), "alpha"));
+  entries: [32]Entry = {};
+  cascade := Cascade.make(&mut entries);
+  _ := cascade.inlineStyle(get(attrs, "style"));
+  alpha := clipping || eq(mode, "alpha") || (!eq(mode, "luminance") && eq(style.property(&cascade, attrs, "mask-type"), "alpha"));
   if (!alpha && eq(get(attrs, "color-interpolation"), "linearRGB")) convert(surface.asMutSlice(), true);
   src := surface.asSlice();
   for (i: usize = 0; i < pixels.len; i++) {
@@ -287,6 +402,111 @@ fn nested(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, s:
   return true;
 }
 
+fn oriented(id: u8, width: f64, height: f64) -> Transform {
+  if (id == 2) return g.matrix(-1.0, 0.0, 0.0, 1.0, width, 0.0);
+  if (id == 3) return g.matrix(-1.0, 0.0, 0.0, -1.0, width, height);
+  if (id == 4) return g.matrix(1.0, 0.0, 0.0, -1.0, 0.0, height);
+  if (id == 5) return g.matrix(0.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+  if (id == 6) return g.matrix(0.0, 1.0, -1.0, 0.0, width, 0.0);
+  if (id == 7) return g.matrix(0.0, -1.0, -1.0, 0.0, width, height);
+  if (id == 8) return g.matrix(0.0, -1.0, 1.0, 0.0, 0.0, height);
+  return g.identity();
+}
+
+// Embedded documents have independent styles, IDs and ancestry. Share
+// the enclosing render's traversal budget and cap recursion separately.
+fn embedded(ctx: &Context, attrs: str, space: Space, s: Style, fixed: Option<g.Rect>,
+  pixels: &mut [u32], budget: &mut usize) -> bool {
+  if (ctx.imageDepth >= 8) return true;
+  uri := images.href(attrs);
+  if (!startsWith(uri, "data:")) return true;
+  typ := trimAscii(uri[5..]);
+  if (!startsWith(typ, "image/svg+xml")) return images.draw(ctx.alloc, attrs, space, s, fixed, pixels);
+  data := match images.dataBytes(ctx.alloc, uri) { .Some(v) => v, .None => { return true; } };
+  tags := Vec<Tag>.new(ctx.alloc);
+  if (!xml.parse((str)data.asSlice(), &mut tags)) return true;
+  list := tags.asSlice();
+  root := list[0].attrs;
+  vb := viewBox(get(root, "viewBox"));
+  natural := match vb { .Some(r) => r, .None => g.rectAt(0.0, 0.0, 300.0, 150.0) };
+  nw := length(get(root, "width"), space.userWidth, natural.xMax-natural.xMin);
+  nh := length(get(root, "height"), space.userHeight, natural.yMax-natural.yMin);
+  id := images.orientation(s.imageOrientation, 1);
+  rect := match fixed {
+    .Some(r) => r, .None => images.area(space, attrs, id >= 5 ? nh : nw, id >= 5 ? nw : nh),
+  };
+  if (g.isEmptyRect(rect)) return true;
+  w := rect.xMax-rect.xMin;
+  h := rect.yMax-rect.yMin;
+  frame := g.multiply(space.t, g.translate(rect.xMin, rect.yMin));
+  t := g.multiply(frame, oriented(id, w, h));
+  uw := id >= 5 ? h : w;
+  uh := id >= 5 ? w : h;
+  // Without a viewBox the embedded viewport has one user unit per pixel.
+  contentBox := match viewBox(get(root, "viewBox")) {
+    .Some(r) => r, .None => g.rectAt(0.0, 0.0, uw, uh)
+  };
+  preserve := trimAscii(get(attrs, "preserveAspectRatio"));
+  rootPar := get(root, "preserveAspectRatio");
+  if (startsWith(preserve, "defer") && rootPar.len != 0) preserve = rootPar;
+  fit := match viewport(contentBox, uw, uh, preserve) { .Some(v) => v, .None => { return true; } };
+  mapping := g.multiply(t, fit);
+  userW := contentBox.xMax-contentBox.xMin;
+  userH := contentBox.yMax-contentBox.yMin;
+  sheets := Vec<str>.new(ctx.alloc);
+  for (i: usize = 1; i < list.len; i++) {
+    if (eq(list[i].name, "style")) {
+      match sheets.push(list[i].body) { .Ok(_) => {}, .Err(_) => { return false; } };
+    }
+  }
+  nestedCtx: Context = { ctx.alloc, list, sheets.asSlice(), ctx.width, ctx.height, userW, userH,
+    m.scaledLength(userW, userH)/m.sqrt(2.0), 0, false, {}, Option<Region>.None, ctx.imageDepth+1 };
+  ancestry: [64]Element = {};
+  if (eq(get(attrs, "overflow"), "visible") && eq(get(root, "overflow"), "visible")) {
+    return element(&nestedCtx, pixels, 0, mapping, style.initial(), ancestry, 0, budget);
+  }
+  surface := Vec<u32>.new(ctx.alloc);
+  if (!ensure(&mut surface, pixels.len)) return false;
+  if (!element(&nestedCtx, surface.asMutSlice(), 0, mapping, style.initial(), ancestry, 0, budget)) return false;
+  inv := match g.inverse(frame) { .Some(v) => v, .None => { return true; } };
+  bounds := space.pixels(rect);
+  for (y := bounds.y0; y < bounds.y1; y++) {
+    for (x := bounds.x0; x < bounds.x1; x++) {
+      p := g.mapPoint(inv, g.point((f64)x+0.5, (f64)y+0.5));
+      if (p.x < 0.0 || p.y < 0.0 || p.x >= w || p.y >= h) continue;
+      k := y*ctx.width+x;
+      pixels[k] = color.over(surface.asSlice()[k], pixels[k]);
+    }
+  }
+  return true;
+}
+
+struct FilterImages {
+  ctx: Context,
+  target: usize,
+  budget: usize,
+};
+
+impl ImageProvider for FilterImages {
+  fn paintImage(self: &mut Self, attrs: str, space: Space, rect: g.Rect,
+    local: Transform, s: Style, pixels: &mut [u32]) -> bool {
+    uri := images.href(attrs);
+    if (uri.len < 2 || uri[0] != '#') {
+      return embedded(&self.ctx, attrs, space, s, Option<g.Rect>.Some(rect), pixels, &mut self.budget);
+    }
+    child := self.ctx;
+    if (child.imageDepth >= 8) return true;
+    child.imageDepth++;
+    for (i: usize = 1; i < child.tags.len; i++) {
+      if (!eq(get(child.tags[i].attrs, "id"), uri[1..])) continue;
+      if (i <= self.target && child.tags[i].end > self.target) return true;
+      ancestry: [64]Element = {};
+      return element(&child, pixels, i, local, style.initial(), ancestry, 0, &mut self.budget);
+    }
+    return true;
+  }
+}
+
 fn contents(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, s: Style,
   ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
   tag := ctx.tags[index];
@@ -306,6 +526,10 @@ fn contents(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, s: St
     }
     return true;
   }
+  if (eq(tag.name, "image") && s.visible && !ctx.clipping) {
+    space: Space = { ctx.width, ctx.height, ctx.userWidth, ctx.userHeight, t, {} };
+    return embedded(ctx, tag.attrs, space, s, Option<g.Rect>.None, pixels, budget);
+  }
   if (eq(tag.name, "use")) {
     href := get(tag.attrs, "href");
     if (href.len == 0) href = get(tag.attrs, "xlink:href");
@@ -323,7 +547,7 @@ fn contents(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, s: St
     }
     return true;
   }
-  return shape(ctx, pixels, tag, t, s);
+  return shape(ctx, pixels, tag, t, s, budget);
 }
 
 fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, inherited: Style,
@@ -387,7 +611,11 @@ fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, i
         length(get(attrs, "width"), ctx.userWidth, 0.0), length(get(attrs, "height"), ctx.userHeight, 0.0));
     }
     space: Space = { ctx.width, ctx.height, ctx.userWidth, ctx.userHeight, t, box };
-    if (s.filter.len > 0 && !filters.apply(ctx.alloc, ctx.tags, ctx.sheets, space, s, layer.asMutSlice(), pixels, ctx.background)) return false;
+    if (s.filter.len > 0) {
+      provider: FilterImages = { *ctx, index, *budget };
+      if (!filters.apply(ctx.alloc, ctx.tags, ctx.sheets, space, s, layer.asMutSlice(), pixels, ctx.background, &mut provider)) return false;
+      *budget = provider.budget;
+    }
     if (s.clip.len > 0 && !mask(ctx, space, s.clip, true, "", layer.asMutSlice(), ancestry, depth, budget)) return false;
     if (s.mask.len > 0 && !masks(ctx, space, s, layer.asMutSlice(), ancestry, depth, budget)) return false;
   }
@@ -411,7 +639,7 @@ pub fn renderWithAllocator(a: AllocRef, source: str, width: usize, height: usize
       match sheets.push(list[i].body) { .Ok(_) => {}, .Err(_) => { return false; } };
     }
   }
-  ctx: Context = { a, list, sheets.asSlice(), width, height, (f64)width, (f64)height, 0.0, 0, false, {}, Option<Region>.None };
+  ctx: Context = { a, list, sheets.asSlice(), width, height, (f64)width, (f64)height, 0.0, 0, false, {}, Option<Region>.None, 0 };
   for (i: usize = 0; i < pixels.len; i++) pixels[i] = 0;
   t := g.identity();
   attrs := list[0].attrs;

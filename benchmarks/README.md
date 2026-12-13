@@ -1,6 +1,32 @@
 # Vel module benchmarks
 
-## Port comparison
+## Self-hosted compiler
+
+[Paired runtime measurements](selfhost.csv) compare the same seven benchmark programs on Vel modules 87ca37a and the expanded ports. Both used the self-hosted compiler `da019c7` from the accompanying Vel patch at `-O3` on Linux x86-64, logical CPU 2 in a shared VM. The [runner](compare.py) checks the output of every launch, excludes a warmup and alternates the order of 21 pairs. A negative percentage means less time on the candidate.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −15.9% | −19.0% |
+| SVG icon | −7.5% | −20.1% |
+| CSS cascade | −9.2% | −17.4% |
+
+Of 26 paired medians, 21 were lower. Five were higher, ranging from +0.4% to +4.3%. Each of those five had both positive and negative changes in the middle half of the samples. The largest increase was LLVM ligature shaping. A separate 51-pair repeat for that case measured 237 ns versus 236 ns, a paired median of −0.8%. Direct and LLVM Loom executables each had byte-identical `.text` sections across builds. These results cover specific workloads and cannot guarantee performance across the library.
+
+[The CRDT benchmark](../crdt_sync/#benchmark) compares with the Silk implementation on six workloads. The [lexer and parser benchmark](../silkjs/bench.vel) measures a fixed JavaScript corpus. Neither is included in the seven-program comparison.
+
+### Compiler comparison
+
+A separate Linux x86-64 experiment built 20 modules with 100 chained arithmetic functions per module and verified the result of each binary. The C counterpart used one translation unit per module. The measurements below are medians of seven rotated runs pinned to logical CPU 2 at Direct `-O0`. Each cold build used a separate empty cache and each warm run repeated the same command. Both compiler builds used LLVM `-O2`. The unmodified build used seed 363, and the patched build used a self-hosted compiler bootstrapped from that seed.
+
+| Compiler | Cold elapsed | Warm elapsed | Cold CPU | Cold peak RSS |
+|---|---:|---:|---:|---:|
+| Vel 45dbae8 | 126.28 ms | 1.90 ms | 121.00 ms | 27.96 MiB |
+| Vel da019c7 | 123.43 ms | 1.93 ms | 121.56 ms | 28.79 MiB |
+| Vel da019c7 in `vel cc` mode | 199.13 ms | 1.78 ms | 193.56 ms | 46.35 MiB |
+
+Warm elapsed time increased by 0.03 ms and cold peak RSS by 0.83 MiB relative to the prior Vel compiler. Hardware instruction counts were unavailable in this VM. This experiment uses direct-file builds and does not measure large package graphs.
+
+## Earlier port comparison
 
 [Paired runtime measurements](ports.csv) compare [87ca37a](https://github.com/silk-lang/vel-modules/tree/87ca37a309786aead07ea3e0c011d6083ae8602d) with this port on Linux x86-64, Intel Xeon Platinum 8573C, logical CPU 2 in a shared VM. Both checkouts used the Silk-built Vel compiler and stdlib at [4ffc445](https://github.com/silk-lang/vel/tree/4ffc44502c07b5ca75517ee9fde735339448f785) with `-O3`. These seven benchmark programs were unchanged. Each pair runs the same workload in two separate processes. The runner discards one warmup per build, alternates launch order for 21 pairs, and checks for any output differences after removing timings. All output checks passed.
 

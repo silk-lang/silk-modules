@@ -37,4 +37,34 @@ The [scene](scene.vel), [sprite stage](stage.vel), [raycaster](raycaster.vel) an
 - `Stage2D.make(alloc)` creates z-ordered sprite groups. Call `createGroup`, then `addSprite` or `addView3dSurface`. `extractSprites(&mut view)` replaces the sprites while preserving the 3D draws. Only changed visible groups rebuild cached draws. As in Silk, rotation affects sprite origins while the draw rectangles remain axis aligned.
 - Allocation failures propagate through `Result`. Discard partially extracted frames on error.
 
-[Tests](tests.vel) cover the M3a scene, picking and sprite cases, reverse parent ordering, cycle rejection, reparenting, transparent ordering, shadow matrices, lights, visibility and dirty caches. GPU submission, the render graph, glTF loading, PMREM, animation mixing, shader graphs and platform integration remain outside this CPU port.
+[Tests](tests.vel) cover the M3a scene, picking and sprite cases, reverse parent ordering, cycle rejection, reparenting, transparent ordering, shadow matrices, lights, visibility and dirty caches.
+
+## Loading and animating glTF
+
+[The glTF 2.0 loader](gltf.vel) adapts Silk `scene/src/gltf.silk` and `animation.silk` to a CPU scene. Call `loadGlb(alloc, bytes)` or `loadGltfJson(alloc, json, buffers)`. Supply external buffers by glTF buffer index, including empty placeholders for embedded data URIs. The owned result contains the scene, node handles in file order, selected scene roots, geometries, images and clips. All mesh nodes populate the scene even if the file has several alternative scenes. Each mesh handle indexes a geometry and each texture handle indexes a decoded premultiplied image. Upload these to your renderer separately.
+
+- Triangle primitives accept indices or sequential vertices, normalized and interleaved attributes, normals, tangents and UV set zero. Missing normals are generated from area-weighted faces. Nodes support local TRS or a decomposable affine matrix. PBR and unlit materials support PNG and JPEG images in buffer views or base64 URIs.
+- Call `asset.seek(clipIndex, seconds, looping)` for deterministic playback. Each seek resets local transforms and morph weights, samples STEP, LINEAR or CUBICSPLINE channels, applies additive morph deltas and four-influence skinning, then refreshes bounds. After manual joint edits call `asset.updateDeformation()`. Both operations use preallocated storage and return false for a noninvertible skinned mesh transform. Rebuild the BVH after animation and use each geometry's `cpuMesh()` for triangle picking.
+- Keep the asset's vectors and handles intact. The loader targets trusted files. Sparse accessors, compressed geometry, other primitive modes, external image paths, additional UV and joint sets, glTF cameras, lights and most extensions are outside this subset. The loader does no network or file I/O.
+
+Run `vel task check gfx both` and `vel task optimized gfx both` from the repository root. [The tower fixture](fixtures/skinned-tower.glb) was reconstructed from Silk's `buildSampleSkinnedTowerGlb` with the original meshes, checker, binds and tracks. Tests repeat M3b Gate 15's upright and bent ray casts, cube and tower poses, reverse seek and base64 triangle normals. [The curve fixture](fixtures/curve.gltf) takes a buffer constructed by the test and checks cubic tangent scaling, stepped scale, mirrored matrix decomposition and short buffer rejection.
+
+## Planning render passes
+
+[RenderGraph](graph.vel) owns the pass descriptions and scratch buffers. Import the surface and external textures, declare transient targets, then append passes with `RenderPass.make(kind, target)` or `RenderPass.image(kind, input, target)`. Add explicit dependencies with `addEdge(before, after)` using zero-based pass indices. [The graph tests](graph_checks.vel) show a complete UI, shadow, scene, bloom, tone mapping and FXAA sequence.
+
+Use `validateForBackend(backend, views)` to check formats, target handles, duplicate encoders, dependencies and backend restrictions. Validation adds implicit dependencies for target writes and sampled textures. After success, `passOrder()` returns borrowed indices in execution order, breaking ties by insertion index. Revalidate after edits. Call `clear()` to reuse storage. This layer does no GPU submission. Platform integration, device resources and GPU execution remain outside the port.
+
+## Grouping instances
+
+[Geometry](geometry.vel) builds indexed meshes with position, normal, UV and tangent attributes. `createPrimitiveMegaMesh(alloc)` combines four levels of detail for each sphere, box, plane, torus, cylinder and cone. Indices are local to each slice, so apply its base vertex when drawing.
+
+Use [DrawList](instances.vel) to group instances by material variant (0–15), geometry and projected error. Pass up to three light matrices to `compileDrawList` for independent shadow culling. An instance with `textSlot` in 1–8 uses caller-supplied geometry and bypasses culling. For each group below `GROUP_COUNT`, `draw` returns optional indexed indirect arguments. Use the range starting at `firstInstance` in `visibleIds`. Mask out `NON_UNIFORM_BIT` to get the input instance index. When set, the normal transform needs to account for nonuniform scaling. Reuse a draw list across frames to retain temporary storage.
+
+## Independent packages
+
+The following packages use only the Vel standard library. The [example project](example/vel.toml) imports all three by path. Run `vel run` from `gfx/example`. The same symbols are available from `import gfx`.
+
+- [gfx_frame_dag](frame_dag/mod.vel) tracks dependencies between retained surfaces. Insert both endpoints before adding an edge. Call `topologicalOrder` after structural edits, then `propagateDirty` with that order for incremental updates. Adding an edge that would form a cycle returns `SurfaceCycle` and leaves the graph intact. [Tests](dag_checks.vel) cover rewiring and a thousand-node chain.
+- [gfx_textures](textures/mod.vel) generates a studio environment mip chain and handles IEEE binary16 conversion. KTX2 supports uncompressed 2D RGBA8 UNORM, RGBA8 sRGB and RGBA16F. EXR supports single-part uncompressed scanlines, decoding UINT, HALF and FLOAT channels and encoding HALF RGBA. [Tests](texture_checks.vel) include all 65,536 half patterns and file round trips.
+- [gfx_shader_graph](shader_graph/mod.vel) validates a typed expression graph and emits WGSL for unlit and PBR materials. The generated shaders use a single texture and sampler regardless of slot. [Tests](shader_checks.vel) compare generated source against the Fresnel fixture and reject malformed graphs. No GPU shader compilation is exercised.

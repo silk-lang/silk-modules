@@ -1,0 +1,146 @@
+// Documents use the same five operations on memory and SQLite stores.
+// Both retain the first packet for an ID and only advance snapshot coverage.
+import crdt_sync { Document, Applied, Loader }
+import crdt { DeltaId }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub owned struct SavedSnapshot {
+  pub deltas: i64,
+  pub bytes: ByteBuf,
+}
+
+owned struct Log {
+  index: HashMap<DeltaId, usize>,
+  packets: Vec<ByteBuf>,
+  snapshot: SavedSnapshot,
+}
+
+pub owned struct MemoryStore {
+  alloc: AllocRef,
+  logs: Vec<Log>,
+  index: HashMap<u64, usize>,
+}
+impl MemoryStore {
+  pub fn make(a: AllocRef) -> Self {
+    s: MemoryStore = { a, Vec<Log>.new(a), HashMap<u64, usize>.new(a) };
+    return s;
+  }
+  fn ensure(self: &mut Self, id: u64) -> Result<usize, AllocError> {
+    match self.index.get(&id) { .Some(p) => { return .Ok(*p); }, .None => {}, };
+    i := self.logs.len();
+    try self.logs.reserve(1);
+    try self.index.insert(id, i);
+    a := self.alloc;
+    snapshot: SavedSnapshot = { -1, ByteBuf.new(a) };
+    log: Log = { HashMap<DeltaId, usize>.new(a), Vec<ByteBuf>.new(a), snapshot };
+    try self.logs.push(log);
+    return .Ok(i);
+  }
+  pub fn deltaCount(self: &mut Self, id: u64) -> Result<i64, AllocError> {
+    i := match self.index.get(&id) { .Some(p) => *p, .None => { return .Ok(0); }, };
+    return .Ok((i64)self.logs.asSlice()[i].packets.len());
+  }
+  pub fn putDelta(self: &mut Self, id: u64, key: DeltaId, bytes: &[u8]) -> Result<bool, AllocError> {
+    i := try self.ensure(id);
+    log := &mut self.logs.asMutSlice()[i];
+    if (log.index.contains(&key)) return .Ok(false);
+    packet := try ByteBuf.fromSlice(self.alloc, bytes);
+    try log.packets.reserve(1);
+    try log.index.insert(key, log.packets.len());
+    try log.packets.push(packet);
+    return .Ok(true);
+  }
+  pub fn readDelta(self: &mut Self, id: u64, index: i64) -> Result<Option<ByteBuf>, AllocError> {
+    i := match self.index.get(&id) { .Some(p) => *p, .None => { return .Ok(.None); }, };
+    packets := self.logs.asSlice()[i].packets.asSlice();
+    if (index < 0 || (usize)index >= packets.len) return .Ok(.None);
+    return .Ok(.Some(try ByteBuf.fromStr(self.alloc, packets[(usize)index].asStr())));
+  }
+  pub fn putSnapshot(self: &mut Self, id: u64, deltas: i64, bytes: &[u8]) -> Result<bool, AllocError> {
+    if (deltas < 0) return .Ok(false);
+    i := try self.ensure(id);
+    snapshot := &mut self.logs.asMutSlice()[i].snapshot;
+    if (snapshot.deltas >= deltas) return .Ok(false);
+    snapshot.bytes = try ByteBuf.fromSlice(self.alloc, bytes);
+    snapshot.deltas = deltas;
+    return .Ok(true);
+  }
+  pub fn readSnapshot(self: &mut Self, id: u64) -> Result<Option<SavedSnapshot>, AllocError> {
+    i := match self.index.get(&id) { .Some(p) => *p, .None => { return .Ok(.None); }, };
+    s := &self.logs.asSlice()[i].snapshot;
+    if (s.deltas < 0) return .Ok(.None);
+    snapshot: SavedSnapshot = { s.deltas, try ByteBuf.fromStr(self.alloc, s.bytes.asStr()) };
+    return .Ok(.Some(snapshot));
+  }
+}
+
+pub enum StoreError<E> { Database(E), InvalidDelta, Conflict, Allocation }
+
+pub fn load<S, E>(a: AllocRef, db: &mut S, id: u64, actor: u64) -> Result<Document, StoreError<E>> {
+  count := match db.deltaCount(id) {
+    .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+  };
+  snapshot := match db.readSnapshot(id) {
+    .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+  };
+  bytes := ByteBuf.new(a);
+  prefix: i64 = 0;
+  match snapshot {
+    .Some(s) => {
+      if (s.deltas > 0 && s.deltas <= count) {
+        prefix = s.deltas;
+        bytes = match ByteBuf.fromStr(a, s.bytes.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+      }
+    },
+    .None => {},
+  };
+  loader := Loader.make(a, actor);
+  for (i: i64 = 0; i < prefix; i++) {
+    saved := match db.readDelta(id, i) {
+      .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+    };
+    packet := match saved { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    ok := match loader.append(packet.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    if (!ok) return .Err(.InvalidDelta);
+  }
+  result := match loader.finish(bytes.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+  doc := match result { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+  for (i := prefix; i < count; i++) {
+    saved := match db.readDelta(id, i) {
+      .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+    };
+    packet := match saved { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    status := match doc.apply(packet.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    if (status != Applied.Added) return .Err(.InvalidDelta);
+  }
+  return .Ok(doc);
+}
+
+// The caller owns the transaction and advances its cursor only on commit.
+pub fn save<S, E>(db: &mut S, id: u64, doc: &Document, saved: usize) -> Result<usize, StoreError<E>> {
+  if (saved > doc.deltaCount()) return .Err(.Conflict);
+  for (i := saved; i < doc.deltaCount(); i++) {
+    key := match doc.idAt(i) { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    packet := match doc.delta(i) { .Some(v) => v, .None => { return .Err(.InvalidDelta); }, };
+    added := match db.putDelta(id, key, packet) {
+      .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+    };
+    if (!added) {
+      existing := match db.readDelta(id, (i64)i) {
+        .Ok(v) => v, .Err(e) => { return .Err(.Database(e)); },
+      };
+      if (match existing { .Some(v) => !v.eqStr(packet), .None => true }) return .Err(.Conflict);
+    }
+  }
+  if (doc.latestSnapshot() > saved) {
+    snapshot := match doc.latestBytes() { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    match db.putSnapshot(id, (i64)doc.latestSnapshot(), snapshot.asBytes()) {
+      .Ok(_) => {}, .Err(e) => { return .Err(.Database(e)); },
+    };
+  }
+  return .Ok(doc.deltaCount());
+}

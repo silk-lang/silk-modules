@@ -1,4 +1,8 @@
-# Headless windows
+# Windows
+
+The package exposes a deterministic headless platform and an optional [Linux X11 host](X11.md). Import `window` in either case. Only the native connection opens Xlib.
+
+## Headless windows
 
 The `window` package ports the [headless platform](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/native/modules/platform/window/src/headless.silk) for testing UI loops without a display. Declare a path dependency on this directory and import `window`. See [the layout preview](../integration/preview.vel) for an event loop and [tests.vel](tests.vel) for more examples.
 
@@ -8,6 +12,6 @@ The `window` package ports the [headless platform](https://github.com/silk-lang/
 - `MenuBar` stores ordered steps, nested menus, shortcuts and checked or disabled items. The platform records the counts for menu bars, trays and context menus. Replacing an open context menu reports its dismissal. Use `newDialog` and `closeDialog` to simulate file selection or cancellation. `dropFiles` queues enter, move and drop events. URL, path, badge, progress, notification and file drag operations only record state.
 - Clipboard writes replace the whole item on success. A rich item exposes plain text, HTML and PNG in that order. The first entry of each supported type wins. `readClipboard` and `readClipboardType` **borrow** the contents until the next mutation. Supply UTF-8 for text entries.
 
-The event payloads use logical points. Cursor images use RGBA bytes, 1–256 pixels per side with the hot spot inside. The headless backend records the dimensions and hot spot. It does not expose a drawing surface, run a native dialog, manage OS resources, or provide WebGPU, Metal or the desktop and browser hosts.
+The event payloads use logical points. Cursor images use RGBA bytes, 1–256 pixels per side with the hot spot inside. The headless backend records the dimensions and hot spot. It does not expose a drawing surface, run a native dialog, manage OS resources, or provide WebGPU, Metal or browser services.
 
 Run `vel task check window both` and `vel task optimized window both`. With the [package compiler](../README.md#local-packages), run `vel run --target preview` from the checkout root.

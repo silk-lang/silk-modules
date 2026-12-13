@@ -79,15 +79,35 @@ For embedded substitutions such as `width:calc(100% - var(--gap))`, use `c.resol
 | `parseColor`, `parseColorWithCurrent` | Straight-alpha sRGB as `0xRRGGBBAA`. All 148 named colors, transparent, 3/4/6/8-digit hex, RGB, HSL, HWB, `color(srgb …)` and nested `color-mix(in srgb, …)` with percentage weights and premultiplied interpolation. The second API takes a packed current color. |
 | `box.style`, `box.tracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. `minmax(auto, 2fr)` uses the same content minimum as `2fr`. For heterogeneous lists, including `repeat(2, 1fr 12px)`, parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
 
+The optional [CSSOM and Typed OM modules](OM.md) add editable declaration blocks, rule lists, a property catalog, typed values and numeric conversions. [Their tests](om_tests.vel) run in the CSS suite.
+
+## Nested rules
+
+The three sheet methods preserve the source order of declaration runs interleaved with nested style rules. A nested arm with no explicit `&` uses the parent as an ancestor or the left side of its initial combinator. For example, `.button, #other { &:hover { opacity:.5 } > b { color:blue } }` matches a hovered button itself and its direct `b` children. The parent contributes its greatest selector-list specificity, including nonmatching arms. Nested `@media` and `@layer` use the same options as their top-level counterparts.
+
+The matcher supports `&` as a compound, prefix or suffix, including repeated anchors. Anchors inside functional selectors and in the middle of compounds are unsupported. Style and grouping rules share a depth limit of 24. `StyleBlocks.parse(body).next()` iterates mixed rules and declaration runs. Runs have empty selector text.
+
+## Compiled sheets
+
+For repeated matches, `CompiledSheet.compile(source, &mut bytes)` builds a rule tree directly in caller storage. `sheet.encoded()` borrows that prefix of the buffer. `CompiledSheet.decode(bytes)` validates the version, lengths, nesting and counts before borrowing the encoded bytes. This is a Vel-specific format. It preserves rule names, declaration values and importance, omitting comments between rules. Inspect `sheet.stats` for rule, declaration and unknown at-rule counts.
+
+Pass `sheet.apply(&mut cascade, path, priority, &conditions, &mut layers)` the same inputs as `layeredSheet` with `Conditions.make(media)`. Set `starting` for starting styles. To evaluate size queries supply `hasContainer`, `containerMedia` and an optional `containerName`. The host selects one container. The replay engine skips inactive subtrees by byte length. It recognizes keyframes and property descriptors but does not animate or activate registrations automatically. Both responsive streaming and compiled sheets evaluate `@supports` declarations with boolean combinations. Validation is partial and feature functions such as `selector()` return false.
+
+## Custom property scopes
+
+`registrations(source, &media, &mut slots)` collects active `@property` definitions and returns the occupied length. Supported syntax descriptors are universal, length, length-percentage, percentage, number, angle and color. Call `cascade.variableScope(slots[..count], parentValues)` with a slice of `Declaration` containing the parent’s already computed custom properties. Keep those slices alive with the cascade. `clear()` retains this scope.
+
+Use `resolve` for scoped lookup, including registered defaults, inheritance, cycles, and layer rollback after substitution. `get` and `raw` still read the local cascade. The result uses CSS text and may require subsequent numeric or color conversion. `parseComponents` exposes floating channels in the interpolation space, with `r`, `g`, `b` in written order and a four-bit `missing` mask. `convertColor` transforms sRGB, linear sRGB, Lab, LCH, OKLab and OKLCH coordinates. Packing into sRGB clips channels outside the gamut.
+
 ## Boundaries
 
-This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Arguments to `:is()`, `:not()`, `:where()` and ordinal filters use compound lists. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. CSS escapes, namespaces, pseudo-elements, shadow DOM, CSSOM, Typed OM, stylesheet imports, nested style rules, and at-rules other than `@media` and `@layer` remain outside the port.
+This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Functional lists support complex selectors on the supplied path. Inside `:has()`, functional arguments use compound lists. Class and ID escapes decode up to 1,024 UTF-8 bytes. Pseudo-element arms never match ordinary elements. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. Escaped attribute names, namespaces, generated pseudo-element targets, shadow DOM and stylesheet imports remain outside the port.
 
-The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Custom properties are local to the supplied declarations. Empty custom declarations, registration, inherited variable scopes and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter uses horizontal writing metrics and absolute gap sizes. Advanced color spaces, system colors and missing-channel interpolation remain unsupported.
+The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter uses horizontal writing metrics and absolute gap sizes. Wide-gamut RGB spaces, system colors and full cross-space missing-channel mapping remain unsupported.
 
 ## Verification
 
-Run from the checkout root.
+Run from the checkout root. [Fixture checks](fixture_tests.vel) use the upstream [stylesheets and Chromium references](fixtures/README.md).
 
 ```sh
 vel task check css both

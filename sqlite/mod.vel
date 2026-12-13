@@ -5,6 +5,7 @@ import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.os.env { strlen }
 import std.text
+import std.text.utf8
 
 pub const ERROR: i32 = 1;
 pub const BUSY: i32 = 5;
@@ -19,15 +20,30 @@ pub const RANGE: i32 = 25;
 
 pub enum Value<'row> { Null, Integer(i64), Real(f64), Text(str<'row>), Blob(&'row [u8]) }
 
+pub enum OwnedValue { Null, Integer(i64), Real(f64), Text(ByteBuf), Blob(ByteBuf) }
+impl OwnedValue {
+  pub fn view<'a>(self: &'a Self) -> Value<'a> {
+    return match self {
+      .Null => .Null,
+      .Integer(n) => .Integer(*n),
+      .Real(n) => .Real(*n),
+      .Text(bytes) => .Text(bytes.asStr()),
+      .Blob(bytes) => .Blob(bytes.asBytes()),
+    };
+  }
+}
+
 pub enum OpenMode { ReadOnly, ReadWrite, ReadWriteCreate };
 pub enum TransactionKind { Deferred, Immediate, Exclusive };
 pub enum ValueType { Integer, Real, Text, Blob, Null };
 
-pub struct SqliteError {
+pub owned struct SqliteError {
   pub code: i32,
+  detail: Option<ByteBuf>,
 };
 impl SqliteError {
-  pub fn message(self: &Self) -> str<'static> {
+  pub fn message(self: &Self) -> str {
+    match &self.detail { .Some(bytes) => { return bytes.asStr(); }, .None => {}, };
     p := unsafe { sys.sqlite3_errstr(self.code) };
     value: str = { .ptr = p, .len = unsafe { strlen(p) } };
     return value;
@@ -37,12 +53,8 @@ impl SqliteError {
   pub fn isConstraint(self: &Self) -> bool { return self.primary() == 19; }
 }
 fn err(code: i32) -> SqliteError {
-  e: SqliteError = { code };
+  e: SqliteError = { code, Option<ByteBuf>.None };
   return e;
-}
-fn check(rc: i32) -> Result<bool, SqliteError> {
-  if (rc != 0) return .Err(err(rc));
-  return .Ok(true);
 }
 pub fn version() -> str<'static> {
   p := unsafe { sys.sqlite3_libversion() };
@@ -99,6 +111,20 @@ impl Connection {
     p := unsafe { sys.sqlite3_errmsg(self.db) };
     return copied(self.alloc, p, unsafe { strlen(p) });
   }
+  // The next SQLite call can replace the connection's diagnostic. Capture
+  // it before resetting a failed statement or closing a failed open.
+  fn failure(self: &Self, code: i32) -> SqliteError {
+    if (self.db == nullptr || code == NOMEM) return err(code);
+    extended := unsafe { sys.sqlite3_extended_errcode(self.db) };
+    if ((extended & 255) != (code & 255)) return err(code);
+    bytes := match self.errorMessage() { .Ok(v) => v, .Err(_) => { return err(code); }, };
+    e: SqliteError = { extended, Option<ByteBuf>.Some(bytes) };
+    return e;
+  }
+  fn check(self: &Self, code: i32) -> Result<bool, SqliteError> {
+    if (code != 0) return .Err(self.failure(code));
+    return .Ok(true);
+  }
   pub fn openMemory(a: AllocRef) -> Result<Self, SqliteError> {
     return Connection.open(a, ":memory:");
   }
@@ -111,20 +137,20 @@ impl Connection {
     db: *void = nullptr;
     rc := unsafe { sys.sqlite3_open_v2(p.asBytes().ptr, &mut db, flags, nullptr) };
     conn: Connection = { db, a };
-    try check(rc);
-    try check(unsafe { sys.sqlite3_extended_result_codes(db, 1) });
+    try conn.check(rc);
+    try conn.check(unsafe { sys.sqlite3_extended_result_codes(db, 1) });
     return .Ok(conn);
   }
   pub fn execute(self: &Self, sql: str) -> Result<bool, SqliteError> {
     s := try terminated(self.alloc, sql);
-    return check(unsafe { sys.sqlite3_exec(self.db, s.asBytes().ptr, nullptr, nullptr, nullptr) });
+    return self.check(unsafe { sys.sqlite3_exec(self.db, s.asBytes().ptr, nullptr, nullptr, nullptr) });
   }
   pub fn changes(self: &Self) -> i64 { return unsafe { sys.sqlite3_changes64(self.db) }; }
   pub fn totalChanges(self: &Self) -> i64 { return unsafe { sys.sqlite3_total_changes64(self.db) }; }
   pub fn lastInsertRowId(self: &Self) -> i64 { return unsafe { sys.sqlite3_last_insert_rowid(self.db) }; }
   pub fn isAutocommit(self: &Self) -> bool { return unsafe { sys.sqlite3_get_autocommit(self.db) != 0 }; }
   pub fn busyTimeout(self: &Self, ms: i32) -> Result<bool, SqliteError> {
-    return check(unsafe { sys.sqlite3_busy_timeout(self.db, ms) });
+    return self.check(unsafe { sys.sqlite3_busy_timeout(self.db, ms) });
   }
   pub fn prepare<'a>(self: &'a Self, sql: str) -> Result<Statement<'a>, SqliteError> {
     if (sql.len == 0 || hasNul(sql)) return .Err(err(21));
@@ -134,7 +160,7 @@ impl Connection {
     rc := unsafe {
       sys.sqlite3_prepare_v3(self.db, sql.ptr, (i32)sql.len, 1, &mut handle, &mut tail)
     };
-    try check(rc);
+    try self.check(rc);
     if (handle == nullptr) return .Err(err(21));
     stmt: Statement<'a> = { self, handle, false, false };
     consumed := unsafe { (usize)tail - (usize)sql.ptr };
@@ -200,8 +226,9 @@ impl<'a> Statement<'a> {
     self.row = rc == 100;
     self.done = rc == 101;
     if (!self.row && !self.done) {
+      failure := self.conn.failure(rc);
       self.reset();
-      return .Err(err(rc));
+      return .Err(failure);
     }
     return .Ok(self.row);
   }
@@ -216,47 +243,55 @@ impl<'a> Statement<'a> {
   }
   pub fn isReadOnly(self: &Self) -> bool { return unsafe { sys.sqlite3_stmt_readonly(self.stmt) != 0 }; }
   pub fn parameterCount(self: &Self) -> i32 { return unsafe { sys.sqlite3_bind_parameter_count(self.stmt) }; }
-  pub fn parameterIndex(self: &Self, name: str) -> Result<i32, SqliteError> {
+  pub fn findParameter(self: &Self, name: str) -> Result<Option<i32>, SqliteError> {
     z := try terminated(self.conn.alloc, name);
     i := unsafe { sys.sqlite3_bind_parameter_index(self.stmt, z.asBytes().ptr) };
-    if (i == 0) return .Err(err(25));
-    return .Ok(i);
+    if (i == 0) return .Ok(.None);
+    return .Ok(.Some(i));
+  }
+  pub fn parameterIndex(self: &Self, name: str) -> Result<i32, SqliteError> {
+    return match try self.findParameter(name) { .Some(i) => .Ok(i), .None => .Err(err(RANGE)) };
   }
   pub fn clearBindings(self: &mut Self) -> Result<bool, SqliteError> {
-    return check(unsafe { sys.sqlite3_clear_bindings(self.stmt) });
+    return self.conn.check(unsafe { sys.sqlite3_clear_bindings(self.stmt) });
   }
   pub fn bindInt(self: &mut Self, i: i32, n: i64) -> Result<bool, SqliteError> {
-    return check(unsafe { sys.sqlite3_bind_int64(self.stmt, i, n) });
+    return self.conn.check(unsafe { sys.sqlite3_bind_int64(self.stmt, i, n) });
   }
   pub fn bindFloat(self: &mut Self, i: i32, n: f64) -> Result<bool, SqliteError> {
-    return check(unsafe { sys.sqlite3_bind_double(self.stmt, i, n) });
+    return self.conn.check(unsafe { sys.sqlite3_bind_double(self.stmt, i, n) });
   }
   pub fn bindNull(self: &mut Self, i: i32) -> Result<bool, SqliteError> {
-    return check(unsafe { sys.sqlite3_bind_null(self.stmt, i) });
+    return self.conn.check(unsafe { sys.sqlite3_bind_null(self.stmt, i) });
   }
   pub fn bindZeroBlob(self: &mut Self, i: i32, n: u64) -> Result<bool, SqliteError> {
-    return check(unsafe { sys.sqlite3_bind_zeroblob64(self.stmt, i, n) });
+    return self.conn.check(unsafe { sys.sqlite3_bind_zeroblob64(self.stmt, i, n) });
   }
   pub fn bindText(self: &mut Self, i: i32, s: str) -> Result<bool, SqliteError> {
     if (s.len > 2147483647) return .Err(err(18));
     empty: str = " ";
     // A null pointer binds SQL NULL even with an explicit length of zero.
     p := s.len == 0 ? empty.ptr : s.ptr;
-    return check(unsafe { sys.sqlite3_bind_text(self.stmt, i, p, (i32)s.len, (*void)(isize)-1) });
+    return self.conn.check(unsafe { sys.sqlite3_bind_text(self.stmt, i, p, (i32)s.len, (*void)(isize)-1) });
   }
   pub fn bindBlob(self: &mut Self, i: i32, data: &[u8]) -> Result<bool, SqliteError> {
     if (data.len > 2147483647) return .Err(err(18));
     if (data.len == 0) return self.bindZeroBlob(i, 0);
-    return check(unsafe {
+    return self.conn.check(unsafe {
       sys.sqlite3_bind_blob(self.stmt, i, data.ptr, (i32)data.len, (*void)(isize)-1)
     });
   }
   pub fn columnCount(self: &Self) -> i32 { return unsafe { sys.sqlite3_column_count(self.stmt) }; }
-  pub fn columnName(self: &Self, i: i32) -> Result<ByteBuf, SqliteError> {
+  pub fn columnNameBytes(self: &Self, i: i32) -> Result<str, SqliteError> {
     if (i < 0 || i >= self.columnCount()) return .Err(err(25));
     p := unsafe { sys.sqlite3_column_name(self.stmt, i) };
     if (p == nullptr) return .Err(err(7));
-    return copied(self.conn.alloc, p, unsafe { strlen(p) });
+    name: str = { .ptr = p, .len = unsafe { strlen(p) } };
+    return .Ok(name);
+  }
+  pub fn columnName(self: &Self, i: i32) -> Result<ByteBuf, SqliteError> {
+    name := try self.columnNameBytes(i);
+    return copied(self.conn.alloc, name.ptr, name.len);
   }
   pub fn columnType(self: &Self, i: i32) -> Result<ValueType, SqliteError> {
     if (!self.row) return .Err(err(21));
@@ -278,14 +313,16 @@ impl<'a> Statement<'a> {
   }
   pub fn columnText(self: &Self, i: i32) -> Result<ByteBuf, SqliteError> {
     kind := try self.columnType(i);
-    if (kind == ValueType.Null) return .Err(err(20));
+    if (kind == ValueType.Null) return .Ok(ByteBuf.new(self.conn.alloc));
     p := unsafe { sys.sqlite3_column_text(self.stmt, i) };
     if (p == nullptr) return .Err(err(7));
-    return copied(self.conn.alloc, p, unsafe { (usize)sys.sqlite3_column_bytes(self.stmt, i) });
+    bytes: str = { .ptr = p, .len = unsafe { (usize)sys.sqlite3_column_bytes(self.stmt, i) } };
+    if (!utf8.isValid(bytes)) return .Err(err(MISMATCH));
+    return copied(self.conn.alloc, p, bytes.len);
   }
   pub fn columnBlob(self: &Self, i: i32) -> Result<ByteBuf, SqliteError> {
     kind := try self.columnType(i);
-    if (kind == ValueType.Null) return .Err(err(20));
+    if (kind == ValueType.Null) return .Ok(ByteBuf.new(self.conn.alloc));
     p := unsafe { sys.sqlite3_column_blob(self.stmt, i) };
     return copied(self.conn.alloc, p, unsafe { (usize)sys.sqlite3_column_bytes(self.stmt, i) });
   }
@@ -297,14 +334,14 @@ impl<'a> Statement<'a> {
   // A conversion, step or reset can invalidate SQLite's row buffers. Keep
   // an exclusive borrow of the statement for the life of each view.
   pub fn columnTextBytes<'row>(self: &'row mut Self, i: i32) -> Result<str<'row>, SqliteError> {
-    if (try self.columnIsNull(i)) return .Err(err(MISMATCH));
+    if (try self.columnIsNull(i)) return .Ok("");
     p := unsafe { sys.sqlite3_column_text(self.stmt, i) };
     if (p == nullptr) return .Err(err(NOMEM));
     bytes: str = { .ptr = p, .len = unsafe { (usize)sys.sqlite3_column_bytes(self.stmt, i) } };
     return .Ok(bytes);
   }
   pub fn columnBlobBytes<'row>(self: &'row mut Self, i: i32) -> Result<&'row [u8], SqliteError> {
-    if (try self.columnIsNull(i)) return .Err(err(MISMATCH));
+    if (try self.columnIsNull(i)) return .Ok("");
     p := unsafe { sys.sqlite3_column_blob(self.stmt, i) };
     size := unsafe { (usize)sys.sqlite3_column_bytes(self.stmt, i) };
     if (p == nullptr && size != 0) return .Err(err(NOMEM));
@@ -315,8 +352,20 @@ impl<'a> Statement<'a> {
     kind := try self.columnType(i);
     if (kind == ValueType.Integer) return .Ok(.Integer(try self.columnInt(i)));
     if (kind == ValueType.Real) return .Ok(.Real(try self.columnFloat(i)));
-    if (kind == ValueType.Text) return .Ok(.Text(try self.columnTextBytes(i)));
+    if (kind == ValueType.Text) {
+      bytes := try self.columnTextBytes(i);
+      if (!utf8.isValid(bytes)) return .Err(err(MISMATCH));
+      return .Ok(.Text(bytes));
+    }
     if (kind == ValueType.Blob) return .Ok(.Blob(try self.columnBlobBytes(i)));
+    return .Ok(.Null);
+  }
+  pub fn columnOwnedValue(self: &Self, i: i32) -> Result<OwnedValue, SqliteError> {
+    kind := try self.columnType(i);
+    if (kind == ValueType.Integer) return .Ok(.Integer(try self.columnInt(i)));
+    if (kind == ValueType.Real) return .Ok(.Real(try self.columnFloat(i)));
+    if (kind == ValueType.Text) return .Ok(.Text(try self.columnText(i)));
+    if (kind == ValueType.Blob) return .Ok(.Blob(try self.columnBlob(i)));
     return .Ok(.Null);
   }
   pub fn bindValue(self: &mut Self, i: i32, value: Value) -> Result<bool, SqliteError> {

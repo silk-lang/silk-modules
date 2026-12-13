@@ -2,12 +2,23 @@
 
 This port follows SilkUI's [ui-tailwind](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tailwind) build helper and lock validation. It also provides a small offline generator for projects that only need common utility classes.
 
+## Use the standalone package
+
+Point a dependency in your project's `vel.toml` at this directory using a relative path.
+
+```toml
+[dependencies]
+tailwind = { path = "../vel-modules/tailwind" }
+```
+
+Import the public API from `tailwind`. The [standalone example](example/) uses an alias named `tw`. Run `vel run` from that directory to print a utility sheet. The package has no dependency on Loom. Direct-file builds with the repository as `--root` retain the `tailwind`, `tailwind.cli`, `tailwind.lock` and `tailwind.utilities` import paths.
+
 ## Generate a utility sheet in Vel
 
 Pass a whitespace-separated inventory of literal classes to `writeCSS`. Write the resulting bytes next to your HTML and reference that file with Loom's `beginPage(title, description, "app.css")`. Use the same class strings in `className`.
 
 ```vel
-import tailwind.utilities { writeCSS }
+import tailwind { writeCSS }
 import std.collections.bytes { ByteBuf }
 import std.fs
 import std.mem.allocator { AllocRef }

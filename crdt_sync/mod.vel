@@ -2,11 +2,12 @@
 // bytes once and a history view can skip unrelated objects.
 import std.collections.slice { sortBy }
 import std.collections.hashmap { HashMap }
-import std.mem.ops { Ordering }
+import std.mem.ops { Ordering, replace }
 import crdt { DeltaId, CausalGraph, Frontier, Map, Apply }
-import crdt.codec { VERSION, Reader, writeId, number }
+import crdt { VERSION, Reader, writeId, number }
 import crdt_text { decodeChar }
-import crdt_text.rich { RichText }
+import crdt_text { RichText, Expand }
+import crdt_sync.state { State, Snapshot }
 import crdt_text as plain
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
@@ -95,6 +96,61 @@ fn scan(r: &mut Reader, parents: &mut Vec<DeltaId>) -> Result<Option<Delta>, All
   return .Ok(.Some(d));
 }
 
+pub const SNAPSHOT_EVERY: usize = 256;
+
+fn width(n: usize) -> usize {
+  v := n;
+  size: usize = 1;
+  while (v >= 128) {
+    v >>= 7;
+    size++;
+  }
+  return size;
+}
+
+// The string is the last field of an insert. Only move its payload when
+// the length varint grows, so typing a run takes linear time overall.
+fn extendPacket(out: &mut ByteBuf, length: usize, bytes: str) -> Result<bool, AllocError> {
+  n := length + bytes.len;
+  old := width(length);
+  extra := width(n) - old;
+  pos := out.len() - length - old;
+  for (i: usize = 0; i < extra; i++) try out.push(0);
+  data := out.asMutBytes();
+  if (extra != 0) {
+    for (i := length; i > 0; i--) {
+      k := pos + old + i - 1;
+      data[k + extra] = data[k];
+    }
+  }
+  while (n >= 128) {
+    data[pos] = (u8)(n | 128);
+    pos++;
+    n >>= 7;
+  }
+  data[pos] = (u8)n;
+  return out.pushStr(bytes);
+}
+
+fn applyOps(state: &mut State, d: Delta, bytes: str) -> Result<bool, AllocError> {
+  r := Reader.make(bytes[d.ops..d.end]);
+  // The delta scanner already checked this operation. With one packet
+  // its boundary is known, so avoid decoding the complete body twice.
+  if (d.count == 1) {
+    _ := r.byte();
+    object := match r.number() { .Some(v) => v, .None => { return .Ok(false); }, };
+    return state.apply(object, bytes[d.ops..d.end]);
+  }
+  for (j: u64 = 0; j < d.count; j++) {
+    start := r.remaining();
+    obj := match operation(&mut r, DeltaId.make(d.id.lamport + j, d.id.actor)) {
+      .Some(v) => v, .None => { return .Ok(false); },
+    };
+    if (!(try state.apply(obj, start[..start.len - r.left()]))) return .Ok(false);
+  }
+  return .Ok(true);
+}
+
 pub owned struct Document {
   alloc: AllocRef,
   actor: u64,
@@ -103,19 +159,28 @@ pub owned struct Document {
   heads: Frontier,
   bytes: ByteBuf,
   deltas: Vec<Delta>,
-  pending: ByteBuf,
+  pending: Vec<ByteBuf>,
   count: u64,
   parents: Vec<DeltaId>,
+  live: State,
+  snapshots: Vec<Snapshot>,
+  interval: usize,
+  retention: usize,
+  lastObject: u64,
+  lastLength: usize,
 }
 
 impl Document {
   pub fn make(a: AllocRef, actor: u64) -> Self {
     doc: Document = {
       a, actor, 0, CausalGraph.make(a), Frontier.make(a), ByteBuf.new(a),
-      Vec<Delta>.new(a), ByteBuf.new(a), 0, Vec<DeltaId>.new(a)
+      Vec<Delta>.new(a), Vec<ByteBuf>.new(a), 0, Vec<DeltaId>.new(a),
+      State.make(a), Vec<Snapshot>.new(a), SNAPSHOT_EVERY, ~(usize)0, 0, 0
     };
     return doc;
   }
+  pub fn actorId(self: &Self) -> u64 { return self.actor; }
+  pub fn history(self: &Self) -> &CausalGraph { return &self.graph; }
   pub fn frontier(self: &Self) -> &[DeltaId] { return self.heads.tips(); }
   pub fn deltaCount(self: &Self) -> usize { return self.deltas.len(); }
   pub fn hasPending(self: &Self) -> bool { return self.count > 0; }
@@ -129,17 +194,156 @@ impl Document {
     if (self.actor == 0 || self.count >= ~(u64)0 - self.clock) return .None;
     return .Some(DeltaId.make(self.clock + self.count + 1, self.actor));
   }
+  pub fn text(self: &Self, object: u64) -> Option<&RichText> { return self.live.text(object); }
+  pub fn map(self: &Self, object: u64) -> Option<&Map> { return self.live.map(object); }
+  pub fn textLength(self: &Self, object: u64) -> usize {
+    return match self.text(object) { .Some(t) => t.length(), .None => 0 };
+  }
+
+  pub fn snapshotCount(self: &Self) -> usize { return self.snapshots.len(); }
+  pub fn latestSnapshot(self: &Self) -> usize {
+    if (self.snapshotCount() == 0) return 0;
+    return self.snapshots.asSlice()[self.snapshotCount() - 1].deltas;
+  }
+  pub fn encodeLatestSnapshot(self: &Self, out: &mut ByteBuf) -> Result<usize, AllocError> {
+    if (self.snapshotCount() == 0) return .Ok(0);
+    snapshot := &self.snapshots.asSlice()[self.snapshotCount() - 1];
+    try self.live.encode(snapshot, out);
+    return .Ok(snapshot.deltas);
+  }
+  pub fn latestBytes(self: &Self) -> Result<ByteBuf, AllocError> {
+    out := ByteBuf.new(self.alloc);
+    try self.encodeLatestSnapshot(&mut out);
+    return .Ok(out);
+  }
+  pub fn setSnapshotInterval(self: &mut Self, interval: usize) -> void { self.interval = interval; }
+  pub fn setSnapshotRetention(self: &mut Self, keep: usize) -> void {
+    self.retention = keep;
+    while (self.snapshots.len() > keep) {
+      self.live.release(&self.snapshots.asSlice()[0]);
+      _ := self.snapshots.remove(0);
+    }
+  }
+  pub fn snapshotNow(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.hasPending() || self.retention == 0 || self.latestSnapshot() == self.deltaCount()) return .Ok(false);
+    try self.snapshots.reserve(1);
+    count := self.deltaCount();
+    snapshot := try self.live.capture(count, self.clock, self.heads.tips());
+    try self.snapshots.push(snapshot);
+    keep := self.retention;
+    self.setSnapshotRetention(keep);
+    return .Ok(true);
+  }
+  fn snapshotIfDue(self: &mut Self) -> void {
+    if (self.interval != 0 && self.deltaCount() - self.latestSnapshot() >= self.interval) {
+      // Snapshot allocation is optional once the log has committed.
+      _ := self.snapshotNow();
+    }
+  }
+
+  fn enqueue(self: &mut Self, packet: ByteBuf) -> Result<bool, AllocError> {
+    try self.pending.push(packet);
+    self.count++;
+    self.lastLength = 0;
+    return .Ok(true);
+  }
   pub fn stage(self: &mut Self, packet: str) -> Result<bool, AllocError> {
     id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
     r := Reader.make(packet);
-    if (match operation(&mut r, id) { .Some(_) => false, .None => true }) return .Ok(false);
+    object := match operation(&mut r, id) { .Some(v) => v, .None => { return .Ok(false); }, };
     if (r.left() != 0) return .Ok(false);
-    try self.pending.pushStr(packet);
-    self.count++;
+    try self.pending.reserve(1);
+    copy := try ByteBuf.fromStr(self.alloc, packet);
+    if (!(try self.live.apply(object, packet))) return .Ok(false);
+    return self.enqueue(copy);
+  }
+  pub fn insertText(self: &mut Self, object: u64, offset: usize, bytes: str) -> Result<bool, AllocError> {
+    if (self.lastLength != 0 && self.lastObject == object) {
+      last := self.pending.len() - 1;
+      out := &mut self.pending.asMutSlice()[last];
+      try out.reserve(bytes.len + 9);
+      rich := try self.live.editText(object);
+      previous := DeltaId.make(self.clock + self.count, self.actor);
+      if (try rich.extendInPlace(previous, offset, bytes)) {
+        try extendPacket(out, self.lastLength, bytes);
+        self.lastLength += bytes.len;
+        return .Ok(true);
+      }
+    }
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (bytes.len == 0 || offset > self.textLength(object) || !plain.validUtf8(bytes)) return .Ok(false);
+    try self.pending.reserve(1);
+    rich := try self.live.editText(object);
+    p := match try rich.insert(id, offset, bytes) { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.enqueue(p);
+    self.lastLength = bytes.len;
+    self.lastObject = object;
+    return .Ok(true);
+  }
+  pub fn deleteText(self: &mut Self, object: u64, offset: usize, length: usize) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (self.textLength(object) == 0) return .Ok(false);
+    try self.pending.reserve(1);
+    slot := try self.live.editText(object);
+    p := match try slot.delete(offset, length) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn mark(self: &mut Self, object: u64, offset: usize, length: usize, key: u32, value: str, expand: Expand) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (self.textLength(object) == 0) return .Ok(false);
+    try self.pending.reserve(1);
+    slot := try self.live.editText(object);
+    p := match try slot.mark(id, offset, length, key, value, expand) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn unmark(self: &mut Self, object: u64, offset: usize, length: usize, key: u32, expand: Expand) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (self.textLength(object) == 0) return .Ok(false);
+    try self.pending.reserve(1);
+    slot := try self.live.editText(object);
+    p := match try slot.unmark(id, offset, length, key, expand) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn insertEmbed(self: &mut Self, object: u64, offset: usize, value: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (id.lamport == ~(u64)0 || offset > self.textLength(object)) return .Ok(false);
+    try self.pending.reserve(2);
+    slot := try self.live.editText(object);
+    p := match try slot.insertEmbed(id, DeltaId.make(id.lamport + 1, id.actor), offset, value) { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.enqueue(p.insert);
+    return self.enqueue(p.mark);
+  }
+  pub fn set(self: &mut Self, object: u64, key: str, value: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.pending.reserve(1);
+    slot := try self.live.editMap(object);
+    p := match try slot.set(id, key, value) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn remove(self: &mut Self, object: u64, key: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.pending.reserve(1);
+    slot := try self.live.editMap(object);
+    p := match try slot.remove(id, key) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+
+  fn rebuild(self: &mut Self) -> Result<bool, AllocError> {
+    state := State.make(self.alloc);
+    kept := try Vec<Snapshot>.withCapacity(self.alloc, self.snapshotCount());
+    for (i: usize = 0; i < self.deltaCount(); i++) {
+      if (!(try applyOps(&mut state, self.deltas.asSlice()[i], self.bytes.asStr()))) return .Ok(false);
+      if (kept.len() < self.snapshotCount()) {
+        old := &self.snapshots.asSlice()[kept.len()];
+        if (old.deltas == i + 1) try kept.push(try state.capture(old.deltas, old.clock, old.tips.asSlice()));
+      }
+    }
+    self.snapshots = kept;
+    self.live = state;
     return .Ok(true);
   }
 
-  fn record(self: &mut Self, d: Delta, packet: str) -> Result<Applied, AllocError> {
+  fn record(self: &mut Self, d: Delta, packet: str, remote: bool) -> Result<Applied, AllocError> {
     match self.graph.seqOf(d.id) {
       .Some(index) => {
         old := self.deltas.asSlice()[index];
@@ -153,6 +357,21 @@ impl Document {
     try self.heads.reserveTip();
     try self.deltas.reserve(1);
     try self.bytes.reserve(packet.len);
+    try self.graph.reserveEntry(parents.len);
+    if (remote) {
+      match applyOps(&mut self.live, d, packet) {
+        .Ok(ok) => {
+          if (!ok) {
+            try self.rebuild();
+            return .Ok(.Invalid);
+          }
+        },
+        .Err(e) => {
+          try self.rebuild();
+          return .Err(e);
+        },
+      };
+    }
     try self.graph.add(d.id, parents);
     try self.heads.advance(parents, d.id);
     entry := d;
@@ -181,11 +400,13 @@ impl Document {
     }
     try number(&mut out, self.count);
     at := out.len();
-    try out.pushStr(self.pending.asStr());
+    for (i: usize = 0; i < self.pending.len(); i++) try out.pushStr(self.pending.asSlice()[i].asStr());
     d: Delta = { id, 0, at, out.len(), self.count };
-    if ((try self.record(d, out.asStr())) != Applied.Added) return .Ok(false);
+    if ((try self.record(d, out.asStr(), false)) != Applied.Added) return .Ok(false);
     self.pending.clear();
     self.count = 0;
+    self.lastLength = 0;
+    self.snapshotIfDue();
     return .Ok(true);
   }
 
@@ -194,7 +415,9 @@ impl Document {
     r := Reader.make(packet);
     d := match try scan(&mut r, &mut self.parents) { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
     if (r.left() != 0) return .Ok(.Invalid);
-    return self.record(d, packet);
+    status := try self.record(d, packet, true);
+    if (status == Applied.Added) self.snapshotIfDue();
+    return .Ok(status);
   }
 
   fn selected(self: &Self, tips: &[DeltaId]) -> Result<Option<Vec<u8>>, AllocError> {
@@ -204,10 +427,72 @@ impl Document {
     return .Ok(.Some(flags));
   }
 
+  fn snapshotFor(self: &Self, flags: &[u8]) -> Option<&Snapshot> {
+    prefix: usize = 0;
+    while (prefix < flags.len && flags[prefix] != 0) prefix++;
+    for (i := self.snapshotCount(); i > 0; i--) {
+      snapshot := &self.snapshots.asSlice()[i - 1];
+      if (snapshot.deltas <= prefix) return .Some(snapshot);
+    }
+    return .None;
+  }
+
+}
+
+// Rebuild causal indexes while streaming the saved prefix. A malformed
+// snapshot costs a replay but cannot make the delta log inaccessible.
+pub owned struct Loader {
+  doc: Document,
+}
+impl Loader {
+  pub fn make(a: AllocRef, actor: u64) -> Self {
+    loader: Loader = { Document.make(a, actor) };
+    return loader;
+  }
+  pub fn append(self: &mut Self, packet: str) -> Result<bool, AllocError> {
+    r := Reader.make(packet);
+    d := match try scan(&mut r, &mut self.doc.parents) { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (r.left() != 0) return .Ok(false);
+    return .Ok((try self.doc.record(d, packet, false)) == Applied.Added);
+  }
+  pub fn finish(self: &mut Self, bytes: str) -> Result<Option<Document>, AllocError> {
+    empty := Document.make(self.doc.alloc, self.doc.actor);
+    doc := replace(&mut self.doc, empty);
+    if (doc.deltaCount() != 0) {
+      match try State.restore(doc.alloc, bytes, doc.deltaCount(), doc.clock, doc.frontier()) {
+        .Some(state) => {
+          doc.live = state;
+          try doc.snapshotNow();
+        },
+        .None => {
+          if (!(try doc.rebuild())) return .Ok(.None);
+        },
+      };
+    }
+    return .Ok(.Some(doc));
+  }
+}
+
+impl Document {
   pub fn checkout(self: &Self, tips: &[DeltaId], actor: u64) -> Result<Option<Self>, AllocError> {
     flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
     past := Document.make(self.alloc, actor);
-    for (i: usize = 0; i < flags.len(); i++) {
+    start: usize = 0;
+    match self.snapshotFor(flags.asSlice()) {
+      .Some(snapshot) => {
+        start = snapshot.deltas;
+        past.live = match try self.live.checkout(snapshot) { .Some(v) => v, .None => { return .Ok(.None); }, };
+        past.graph = match try self.graph.copyPrefix(self.alloc, start) { .Some(v) => v, .None => { return .Ok(.None); }, };
+        past.clock = snapshot.clock;
+        heads := snapshot.tips.asSlice();
+        for (i: usize = 0; i < heads.len; i++) try past.heads.add(heads[i]);
+        try past.deltas.pushSlice(self.deltas.asSlice()[..start]);
+        try past.bytes.pushStr(self.bytes.asStr()[..self.deltas.asSlice()[start - 1].end]);
+        try past.snapshotNow();
+      },
+      .None => {},
+    };
+    for (i := start; i < flags.len(); i++) {
       if (flags.asSlice()[i] == 0) continue;
       d := self.deltas.asSlice()[i];
       if ((try past.apply(self.bytes.asStr()[d.start..d.end])) != Applied.Added) return .Ok(.None);
@@ -215,9 +500,8 @@ impl Document {
     return .Ok(.Some(past));
   }
 
-  fn replay<T>(self: &Self, object: u64, tips: &[DeltaId], target: &mut T) -> Result<bool, AllocError> {
-    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(false); }, };
-    for (i: usize = 0; i < flags.len(); i++) {
+  fn replay<T>(self: &Self, object: u64, flags: &Vec<u8>, first: usize, target: &mut T) -> Result<bool, AllocError> {
+    for (i := first; i < flags.len(); i++) {
       if (flags.asSlice()[i] == 0) continue;
       d := self.deltas.asSlice()[i];
       r := Reader.make(self.bytes.asStr()[d.ops..d.end]);
@@ -241,14 +525,32 @@ impl Document {
   }
 
   pub fn textAt(self: &Self, object: u64, tips: &[DeltaId]) -> Result<Option<RichText>, AllocError> {
-    t := RichText.make(self.alloc, object);
-    if (!(try self.replay<RichText>(object, tips, &mut t))) return .Ok(.None);
-    return .Ok(.Some(t));
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    target := RichText.make(self.alloc, object);
+    start: usize = 0;
+    match self.snapshotFor(flags.asSlice()) {
+      .Some(snapshot) => {
+        start = snapshot.deltas;
+        target = try self.live.textAt(snapshot, object);
+      },
+      .None => {},
+    };
+    if (!(try self.replay<RichText>(object, &flags, start, &mut target))) return .Ok(.None);
+    return .Ok(.Some(target));
   }
   pub fn mapAt(self: &Self, object: u64, tips: &[DeltaId]) -> Result<Option<Map>, AllocError> {
-    m := Map.make(self.alloc, object);
-    if (!(try self.replay<Map>(object, tips, &mut m))) return .Ok(.None);
-    return .Ok(.Some(m));
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    target := Map.make(self.alloc, object);
+    start: usize = 0;
+    match self.snapshotFor(flags.asSlice()) {
+      .Some(snapshot) => {
+        start = snapshot.deltas;
+        target = match try self.live.mapAt(snapshot, object) { .Some(v) => v, .None => { return .Ok(.None); }, };
+      },
+      .None => {},
+    };
+    if (!(try self.replay<Map>(object, &flags, start, &mut target))) return .Ok(.None);
+    return .Ok(.Some(target));
   }
 }
 
