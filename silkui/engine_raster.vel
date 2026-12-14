@@ -1,0 +1,180 @@
+// Parallel pre-rasterization on the existing engine pool. Workers consume an
+// immutable snapshot. The owner publishes tiles in request order, keeping
+// atlas layout and upload byte order identical to serial rasterization.
+// Failed jobs are left uncached for the ordinary serial fallback.
+import silkui.pool { WorkPoolHandle }
+import silkui.text { TextSystem, LineGlyph }
+import silkui.text_mask { MaskCache }
+import fonts.parse { Font, parse }
+import fonts.color { PaletteChoice }
+import fonts.variation_store { Coords }
+import fonts.raster { GlyphKey, GlyphCache, PenPosition, PreRasterGlyph, rasterizeStandalone }
+import graphics.atlas { Atlas }
+import graphics.geometry { Transform }
+import graphics.path_cache { PathCache, PreRasterPath, Key, rasterizeWork }
+import graphics.vector_path { VectorPath }
+import graphics.stroke_projective { Stroke }
+import sprites.icons { IconCache, IconKey, PreRasterIcon, rasterizePrepared }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.sync { SyncAllocRef, Arc, Mutex }
+import std.mem.layout { AllocError }
+import std.mem.ops { take }
+
+owned struct Batch<I,O> {
+  alloc: SyncAllocRef, items: Vec<I>, results: Vec<Mutex<Option<O>>>,
+}
+impl<I,O> Batch<I,O> {
+  fn make(a: SyncAllocRef, items: Vec<I>) -> Result<Self,AllocError> {
+    results := try Vec<Mutex<Option<O>>>.withCapacity(a.asAllocRef(),items.len());
+    for (i: usize = 0; i < items.len(); i++) try results.push(Mutex<Option<O>>.new(.None));
+    return .Ok({ a,items,results });
+  }
+  fn store(self: &Self, index: usize, value: O) {
+    lock := self.results.asSlice()[index].lock();
+    *lock.getMut() = .Some(value);
+  }
+  fn pop(self: &Self, index: usize) -> Option<O> {
+    lock := self.results.asSlice()[index].lock();
+    return take(lock.getMut());
+  }
+}
+
+pub owned struct FontCopy {
+  bytes: ByteBuf, index: usize, coords: Coords,
+}
+impl FontCopy {
+  pub fn copy(a: SyncAllocRef, font: &Font, coords: &Coords) -> Result<Arc<Self>,AllocError> {
+    fontCopy: Self = {try ByteBuf.fromStr(a.asAllocRef(),font.data),font.index,*coords};
+    return Arc<Self>.new(a,fontCopy);
+  }
+}
+pub owned struct GlyphJob { pub source: Arc<FontCopy>, pub key: GlyphKey, pub foreground: u32 }
+fn glyph(batch: &Batch<GlyphJob,PreRasterGlyph>, index: usize) {
+  job := &batch.items.asSlice()[index];
+  source := job.source.get();
+  font := match parse(source.bytes.asStr(),source.index) { .Some(v)=>v,.None=>{return;} };
+  palette: PaletteChoice = {};
+  if let .Ok(pre) = rasterizeStandalone(batch.alloc.asAllocRef(),&font,&source.coords,job.key,job.foreground,&palette) {
+    batch.store(index,pre);
+  }
+}
+fn runGlyphs(pool: &WorkPoolHandle, group: u32, items: Vec<GlyphJob>)
+  -> Result<Arc<Batch<GlyphJob,PreRasterGlyph>>,AllocError> {
+  a := pool.allocator();
+  count := items.len();
+  batch := try Arc<Batch<GlyphJob,PreRasterGlyph>>.new(a,try Batch<GlyphJob,PreRasterGlyph>.make(a,items));
+  try pool.runParallel<Batch<GlyphJob,PreRasterGlyph>>(group,count,batch.clone(),glyph);
+  return .Ok(batch);
+}
+pub fn preRasterizeGlyphs(pool: &WorkPoolHandle, group: u32, items: Vec<GlyphJob>,
+                          cache: &mut GlyphCache, atlas: &mut Atlas) -> Result<usize,AllocError> {
+  size := items.len();
+  if (size == 0) return .Ok(0);
+  batch := try runGlyphs(pool,group,items);
+  count: usize = 0;
+  for (i: usize = 0; i < size; i++) {
+    if let .Some(pre) = batch.get().pop(i) {
+      if let .Ok(_) = cache.insertPreRasterized(atlas,&pre) { count++; }
+    }
+  }
+  return .Ok(count);
+}
+
+// Shape on the caller thread. Share one owned font snapshot per missing
+// face/style, and submit at most one job per glyph and quarter-pixel phase.
+pub fn warmMasks(pool: &WorkPoolHandle, group: u32, system: &TextSystem, cache: &mut MaskCache,
+                 glyphs: &[LineGlyph], x: f32, y: f32) -> Result<usize,AllocError> {
+  a := pool.allocator();
+  jobs := Vec<GlyphJob>.new(a.asAllocRef());
+  fonts := HashMap<usize,usize>.new(a.asAllocRef());
+  seen := HashMap<u64,bool>.new(a.asAllocRef());
+  for (i: usize = 0; i < glyphs.len; i++) {
+    g := glyphs[i];
+    pen := match PenPosition.of((f64)x+g.x,(f64)(y+g.y)) { .Some(v)=>v,.None=>{continue;} };
+    if (g.fontKey > 0xffffffffU) continue;
+    if let .Some(_) = cache.lookup(g.fontKey,g.glyph,pen.subpixel) { continue; }
+    info := match system.keyInfo(g.fontKey) { .Some(v)=>v,.None=>{continue;} };
+    key: GlyphKey = {(u32)g.fontKey,g.glyph,info.size,1,pen.subpixel,false,0,false};
+    hash := key.hash();
+    if (seen.contains(&hash)) continue;
+    try seen.insert(hash,true);
+    if let .Some(slot) = fonts.get(&g.fontKey) {
+      source := jobs.asSlice()[*slot].source.clone();
+      try jobs.push({source,key,255});
+    } else {
+      font := match system.rasterFace(g.fontKey) { .Some(v)=>v,.None=>{continue;} };
+      coords := match system.fonts.coords(g.fontKey) { .Some(v)=>v,.None=>{continue;} };
+      source := try FontCopy.copy(a,font,coords);
+      try fonts.insert(g.fontKey,jobs.len());
+      try jobs.push({source,key,255});
+    }
+  }
+  size := jobs.len();
+  if (size == 0) return .Ok(0);
+  batch := try runGlyphs(pool,group,jobs);
+  count: usize = 0;
+  for (i: usize = 0; i < size; i++) {
+    if let .Some(pre) = batch.get().pop(i) {
+      if let .Ok(inserted) = cache.insertPreRasterized(pre) { if (inserted) count++; }
+    }
+  }
+  return .Ok(count);
+}
+
+pub owned struct PathJob { pub key: Key, pub path: VectorPath, pub transform: Transform, pub stroke: Option<Stroke> }
+fn path(batch: &Batch<PathJob,PreRasterPath>, index: usize) {
+  job := &batch.items.asSlice()[index];
+  stroke: Option<&Stroke> = match &job.stroke { .Some(v)=>.Some(v),.None=>.None };
+  if let .Ok(pre) = rasterizeWork(batch.alloc.asAllocRef(),job.key,&job.path,job.transform,stroke) {
+    batch.store(index,pre);
+  }
+}
+pub fn preRasterizePaths(pool: &WorkPoolHandle, group: u32, items: Vec<PathJob>, cache: &mut PathCache)
+    -> Result<usize,AllocError> {
+  a := pool.allocator();
+  size := items.len();
+  if (size == 0) return .Ok(0);
+  batch := try Arc<Batch<PathJob,PreRasterPath>>.new(a,try Batch<PathJob,PreRasterPath>.make(a,items));
+  try pool.runParallel<Batch<PathJob,PreRasterPath>>(group,size,batch.clone(),path);
+  count: usize = 0;
+  for (i: usize = 0; i < size; i++) {
+    if let .Some(pre) = batch.get().pop(i) {
+      if let .Ok(inserted) = cache.insertPreRasterized(pre) { if (inserted) count++; }
+    }
+  }
+  return .Ok(count);
+}
+
+// A prepared display list may retain a non-thread-safe allocator. Transfer
+// the source instead and lower on the worker, using its own scratch cache.
+pub owned struct IconJob { pub source: ByteBuf, pub key: IconKey, pub framesPerSecond: f64 }
+fn icon(batch: &Batch<IconJob,PreRasterIcon>, index: usize) {
+  job := &batch.items.asSlice()[index];
+  a := batch.alloc.asAllocRef();
+  cache := IconCache.withOptions(a,{job.framesPerSecond});
+  id := match cache.registerSvg(job.source.asStr()) { .Ok(v)=>v,.Err(_)=>{return;} };
+  key := job.key;
+  key.icon = id.index;
+  item := match cache.prepareIcon(key) { .Ok(v)=>v,.Err(_)=>{return;} };
+  if let .Ok(pre) = rasterizePrepared(a,&item) {
+    pre.key = job.key;
+    batch.store(index,pre);
+  }
+}
+pub fn preRasterizeIcons(pool: &WorkPoolHandle, group: u32, items: Vec<IconJob>,
+                         cache: &mut IconCache, atlas: &mut Atlas) -> Result<usize,AllocError> {
+  a := pool.allocator();
+  size := items.len();
+  if (size == 0) return .Ok(0);
+  batch := try Arc<Batch<IconJob,PreRasterIcon>>.new(a,try Batch<IconJob,PreRasterIcon>.make(a,items));
+  try pool.runParallel<Batch<IconJob,PreRasterIcon>>(group,size,batch.clone(),icon);
+  count: usize = 0;
+  for (i: usize = 0; i < size; i++) {
+    if let .Some(pre) = batch.get().pop(i) {
+      if let .Ok(_) = cache.insertPreRasterized(atlas,&pre) { count++; }
+    }
+  }
+  return .Ok(count);
+}
