@@ -223,3 +223,14 @@ Managed hosts forward claimed keydowns through the existing key rules.
 Use `runtime.chord(event)` for the normalized chord. Clipboard listeners
 receive copy and paste records. Cut uses a single `BeforeInput` event
 with the selected text and the operation `deleteByCut`.
+
+For an empty paragraph, use `hosts.emptyScope` to reserve a line and
+register its caret stop. A popup positioned absolutely or fixed can follow
+the caret using `hosts.setCaretAnchor`. Call `runtime.advance` after layout
+so popup placement includes the current scroll offset.
+
+During composition, shape the text from `document.preedit` when present.
+Write the result to `document.compositionLines()` with the node's value
+version, then draw the shaped masks with `renderSelection`. The caret and
+underlines use those clusters. The original run remains available for
+navigation and resumes display when composition ends.
