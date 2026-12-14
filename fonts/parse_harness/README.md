@@ -18,6 +18,8 @@ build/font-parse-test-harness --all fonts/fixtures/Sbix.ttf
 build/font-parse-test-harness --metrics fonts/fixtures/NotoSansCJK.subset.otf
 ```
 
+Run the [model API assertions](model_tests.vel) with `python3 fonts/parse_harness/model_tests.py ../modules/lib/fonts`. The runner reads the original fixture bytes and exercises callback snapshots, Unicode and native mappings, batch filling and encoding keys.
+
 Run the separate API assertions with `python3 fonts/parse_harness/suite_tests.py ../modules/lib/fonts`. The runner reads the original table bytes from the pinned Silk checkout and checks both native backends. It covers glyph source order and conversion, feature selection, horizontal metrics, OS/2, outline recording, Apple morphology and kerning. The morphology lifetime check needs a Vel compiler that accepts shortening a borrowed subtable from `'static` to a generic lifetime.
 
 | Option | Records emitted |
