@@ -343,6 +343,13 @@ sheet live before releasing replaced declarations.
 
 ## Filter chains
 
+For a `backdrop-filter` transition between `none` and `blur(...)` or two
+blur radii, pass the sampled `Computed.backdropBlur` to
+[`Group.drawBackdropBlur`](effects.vel). It reads the already painted scene,
+blurs it, and composites the card through its rounded clip. For a sampled
+backdrop chain, call `Group.applyBackdrop` before finishing the group.
+See the [pixel comparison](decoration_tests.vel) for an intermediate frame.
+
 For compound filters, set `motion.State.externalFilter` at construction
 and keep a separate `silkui.filters.Transition` on affected elements.
 Parse the resolved filter with `Chain.parse`. Supply the previous and

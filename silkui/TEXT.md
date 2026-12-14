@@ -53,6 +53,14 @@ Use `system.font(key)` for the rounded ascent, descent, line gap, baseline and o
 2. Call `append(&system, &paragraph, x, y)` for each text node. The origin is relative to that node's border box. Keep each returned range.
 3. Supply a mutable array with at least `cache.count()` entries to `cache.masks`. This publishes borrowed alpha masks. Set each node's `Paint.masks` to its range, set `Paint.foreground` to a straight RGBA color, then render. Finish painting before mutating the cache.
 
+For underlines, overlines and strikeouts, use `Paint.textRun(&parent.paint, masks)`
+to copy the element's text settings, including the resolved decoration. Set
+`paint.lines = paragraph.lines()` for a paragraph laid out at the node origin.
+The [decoration painter](decoration.vel) reads each baseline and width directly,
+so a final short line ends at the text edge. Keep the paragraph alive and
+unchanged through the draw. A single-line control can omit the line slice
+when its measurement already describes the run.
+
 For an atlas renderer, use the fragment's `fontKey` with `system.rasterFace` and `system.fonts.coords` to obtain the face and its matching variation coordinates.
 
 ## Reuse and scope
