@@ -77,6 +77,7 @@ for backend in direct llvm; do
       fi
     }
     expect 'collections passed' collections.cjs
+    expect 'invocation passed' invocation.cjs
     if [[ "${SILKJS_PCRE2:-0}" == 1 ]]; then
       node semantics.cjs > "$work/expected"
       "$exe" semantics.cjs > "$work/actual"
@@ -116,7 +117,7 @@ for backend in direct llvm; do
         "$exe" "$script" > "$work/actual"
         cmp "$work/expected" "$work/actual" || { echo "Mismatch on $name" >&2; exit 1; }
         count=$((count+1))
-      done < ../silkjs/runtime-fixtures.txt
+      done < <(cat ../silkjs/runtime-fixtures.txt host-fixtures.txt)
       echo "$count CLI scripts matched Node on $backend"
     fi
     echo "CLI $backend -O$level passed"
