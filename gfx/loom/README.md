@@ -107,11 +107,28 @@ last rendered frame when idle. `vel task graphics demo-smoke both` exercises
 all modes on private Xvfb displays, checks both frames against the window
 and verifies the spatial counter advances after a synthetic click.
 
-The launcher adapts the hybrid controls, viewer and spatial card. The
-full studio panels, generic hosted UI planes, viewer hover styling,
-shader compilation, custom prism
-shading, hosted 2D trees and their timers, feedback and keyboard focus
-remain open. UI planes currently participate in picking only. UI text
-uses the same font path as 3D text. The text-overlay, SVG surface,
-UI-overlay and shader-graph tags return `SceneError.Unsupported`.
+## Surface and shader layers
+
+The [six-scene readback test](tests/parity.vel) uses the same mounted
+device for a box, instances, a prism, a custom shader graph, 2D and 3D
+text, an SVG plane, an SVG mesh, a UI plane and a UI overlay. World
+surfaces share mesh depth. Overlays blend after postprocessing.
+
+* Use `tree.pushPixels` to supply `image` for `UiPlane` or `UiOverlay`.
+  Pass tightly packed SilkUI colors in 0xRRGGBBAA order and set the
+  physical size in `surfWidth` and `surfHeight`. An explicit nonzero
+  `instanceGeneration` skips pixel comparisons. Increase it each time
+  those pixels change. The overlay transform uses clip coordinates.
+* Pass markup or text through `tree.pushBytes` for `Svg` and `Text2d`.
+  Each retained SVG display list drives both rasterization and pointer
+  hit testing. Subscribe with `EVENT3D_SVG_HIT` and check `svgHit` and
+  `svgNode` on the event. Text uses the host font.
+* Use `ShaderGraph` with WGSL from `shader_graph.lowerToWgsl` in
+  `data`. Default shader and prism nodes use the shared orb graph.
+  Pipeline validation is synchronous. Check `Shader` events for the
+  applied or failed program. A static scene needs no animation tick
+  for compilation. The compositor retains pipelines and skips texture
+  uploads when the source and size are unchanged.
+
+The launcher adapts the hybrid controls, viewer and spatial card.
 The original visual and throughput baselines have not been established.
