@@ -58,6 +58,14 @@ def fixtures(source):
     for group, names in GROUPS.items():
         path = source / f'modules/parse/src/generated_{group}_fixtures.silk'
         values = dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"', path.read_text(), re.S))
+        if group == 'cff':
+            for key in ('notoSerifTable', 'cantarellTable', 'iconsTable', 'iconsMatrixTable', 'exampleCff2',
+                        'notoSansCffTable', 'notoSansCff2Table'):
+                value = bytes.fromhex(values[key].replace('\\x', ''))
+                if key == 'notoSansCff2Table':
+                    font = bytes.fromhex(values['notoSansCff2Font'].replace('\\x', ''))
+                    value = metric_fixtures.table(font, b'fvar')[8:10] + value
+                yield 'cff-' + key, value
         if group == 'model':
             def raw(name):
                 return bytes.fromhex(values[name].replace('\\x', ''))
