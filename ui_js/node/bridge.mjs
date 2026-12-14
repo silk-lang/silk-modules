@@ -118,6 +118,9 @@ const families = new Map(), icons = new Map(), iconNodes = new Set();
 const contexts = new WeakMap(), parents = new Map(), nodes = new Map(), testIds = new Map(), dirty = new Set(), cache = new Map();
 const imported = new Map(), addresses = new Map();
 let styled = false, rootId;
+// The local core sends the complete sheet list with its selector snapshot.
+// Preserve the validated byte block while the constructed sheet is alive.
+const compiledSheets = new WeakMap();
 
 function sheet(action,id,encoded) {
   if (action===3) imported.delete(id);
@@ -125,7 +128,7 @@ function sheet(action,id,encoded) {
     const data = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded,'base64');
     const flags = data.length && imageRequest(152,data)[0];
     if (!flags) throw new SyntaxError('Invalid Vel stylesheet');
-    if (action===0) return;
+    if (action===0) return {_compiled:data,_needsPeers:flags===2};
     if (action!==1 && action!==2) throw new RangeError('Invalid stylesheet action');
     imported.set(id,{_compiled:data,_needsPeers:flags===2});
   }
@@ -181,7 +184,9 @@ function syncNodes() {
     const node = nodes.get(id);
     if (!node) continue;
     const { _id, localName, nodeType, _attrs } = node;
-    const sheets=node._sheets.map(s=>({_text:s._text,_disabled:s._disabled}));
+    const sheets=node._sheets.map(s=>compiledSheets.has(s)
+      ? {...compiledSheets.get(s),_disabled:s._disabled}
+      : {_text:s._text,_disabled:s._disabled});
     if (id===rootId && imported.size) sheets.unshift(...imported.values());
     wire.add(118, [ref(node), {_id,localName,nodeType,_attrs,
       parentNode:ref(node.parentNode), childNodes:node.childNodes.map(ref),
@@ -342,6 +347,7 @@ export function install({manual = false, threaded = false, open, native=(id,...a
       return data.toString('base64');
     },
     styleSheet:sheet,
+    storeStyleSheet(key,data) { compiledSheets.set(key,sheet(0,0,data)); },
     defineIcon(id,markup) { icons.set(id,Buffer.from(markup)); },
     load(id,url) { addresses.set(id,{url}); },
     release(id) { icons.delete(id); addresses.delete(id); },

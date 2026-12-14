@@ -4,7 +4,7 @@ import { InputEvent, CompositionEvent, execCommand, queryCommandSupported, query
          queryCommandIndeterm, queryCommandState, queryCommandValue, StaticRange, AbstractRange, MutationObserver, DocumentFragment, Text, Image, createDocumentFragment, createSvgElement,
          Input, FormElement, SelectElement, OptionElement, OptGroupElement, ButtonElement,
          FieldSetElement, LabelElement, ProgressElement, MeterElement, OutputElement, ValidityState,
-         Node, createElement, createText, createRange, activeElement, findById,
+         Node, StyleElement, createElement, createText, createRange, activeElement, findById,
          mount, CSSStyleDeclaration, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint } from "@silkui/core";
 
 for (const name of ("display position flex-direction flex-wrap flex align-items align-self justify-content gap " +
@@ -54,6 +54,8 @@ const doc = {
     return namespace==="http://www.w3.org/2000/svg" ? createSvgElement(tag) : create(tag);
   },
   createTextNode: createText, createRange, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint,
+  get adoptedStyleSheets() { return html.adoptedStyleSheets; },
+  set adoptedStyleSheets(value) { html.adoptedStyleSheets = value; },
   get activeElement() { return activeElement() || body; },
   getElementById(id) { return findById(html,String(id)); },
   querySelector(selector) { return html.matches(selector) ? html : html.querySelector(selector); },
@@ -70,6 +72,7 @@ globalThis.DocumentFragment = DocumentFragment;
 globalThis.StaticRange = StaticRange;
 globalThis.AbstractRange = AbstractRange;
 globalThis.MutationObserver = MutationObserver;
+globalThis.HTMLStyleElement = StyleElement;
 globalThis.HTMLImageElement = Image;
 for (const [name,n] of [["ELEMENT_NODE",1],["TEXT_NODE",3],["COMMENT_NODE",8],["DOCUMENT_NODE",9],["DOCUMENT_FRAGMENT_NODE",11]]) {
   Object.defineProperty(Node,name,{value:n});

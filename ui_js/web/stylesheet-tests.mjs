@@ -40,4 +40,28 @@ for (let i=0;i<10;i++) {
 ui.styleSheet(3,42,'');
 assert.notEqual(host.frame()[3][2],89);
 host.close();
+
+// Exercise the high-level adoption API with the same real Wasm decoder.
+const adopted = await new JsHost({width:400,height:300}).load(readFileSync(process.argv[2]));
+const {createBox,mount,updateStyleSheet,CSSStyleSheet} = await import('../core.js');
+const root = createBox(), item = createBox();
+item.setAttribute('data-state','other');
+root.appendChild(item);
+const sheet = CSSStyleSheet.fromCompiled(updated);
+const width = () => adopted.frame()[item.nodeId][2];
+updateStyleSheet('app.css',compileStylesheet('[data-state=other]{width:65px}').bytes);
+root.adoptedStyleSheets=[sheet,sheet];
+mount(root);
+assert.equal(width(),89);
+sheet.disabled=true;
+assert.equal(width(),65);
+sheet.disabled=false;
+assert.equal(width(),89);
+sheet.replaceCompiled(compileStylesheet('[data-state=other]{width:77px}').bytes);
+assert.equal(width(),77);
+root.adoptedStyleSheets.length=0;
+assert.equal(width(),65);
+updateStyleSheet('app.css',null);
+assert.notEqual(width(),65);
+adopted.close();
 console.log('Compiled stylesheet checks passed');

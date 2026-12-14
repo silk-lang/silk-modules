@@ -133,7 +133,7 @@ export class JsHost {
       },
       restyle: () => {
         const node = this.nodes.get(this.root)?.node;
-        this.setCSS(node?._sheets.filter(s => !s.disabled).map(s => s._text).join('\n') || '');
+        this.setCSS(node?._sheets.filter(s => !s.disabled && s._compiled === undefined).map(s => s._text).join('\n') || '');
       },
       fontFamily: (id, families) => this.families.set(id, String(families)),
       defineIcon: (id, markup) => {

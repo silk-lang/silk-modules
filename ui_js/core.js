@@ -727,6 +727,7 @@ function include(parent, child, before) {
     if (childObservers) mutation(parent,"childList",childSubtrees,null,null,child,null,parent.childNodes[parent.childNodes.length-2]);
     host.append(parent._id, child._id);
   }
+  if (styleElements.length) stylesChanged();
   return child;
 }
 function query(node, selector, all) {
@@ -866,33 +867,8 @@ export class Node {
     const align = center ? "center" : "nearest";
     scrollInto(this, {block:align,inline:align}, true);
   }
-  get adoptedStyleSheets() {
-    scopedSheets = true;
-    if (!this._sheetView) {
-      // Keep the underlying array available to native selector matching.
-      const owner = this;
-      this._sheetView = new Proxy(this._sheets, {
-        set(list, name, value) {
-          const changed = list[name] !== value;
-          list[name] = value;
-          if (changed && owner._sheets === list && rootNode && owner.isConnected) refresh();
-          return true;
-        },
-        deleteProperty(list, name) {
-          delete list[name];
-          if (owner._sheets === list && rootNode && owner.isConnected) refresh();
-          return true;
-        }
-      });
-    }
-    return this._sheetView;
-  }
-  set adoptedStyleSheets(value) {
-    scopedSheets = true;
-    this._sheets = Array.from(value);
-    this._sheetView = null;
-    if (rootNode && this.isConnected) refresh();
-  }
+  get adoptedStyleSheets() { return adoptedList(this); }
+  set adoptedStyleSheets(value) { assignAdopted(this,Array.from(value)); }
   get tagName() { return this.localName.toUpperCase(); }
   get nodeName() { return this.nodeType === 3 ? "#text" : this.tagName; }
   get firstChild() { return this.childNodes[0] || null; }
@@ -934,6 +910,7 @@ export class Node {
       mutation(this,"characterData",textSubtrees,null,this._data);
     this._data = text;
     host.setText(this._id, text);
+    if (styleElements.length && this.parentNode instanceof StyleElement) stylesChanged();
   }
   get value() {
     if (this.type==="checkbox" || this.type==="radio") return this.getAttribute("value") ?? "on";
@@ -1108,6 +1085,7 @@ export class Node {
     this.childNodes.splice(this.childNodes.indexOf(child),1);
     child.parentNode = null;
     host.remove(child._id);
+    if (styleElements.length) stylesChanged();
     return child;
   }
   replaceChild(child,old) {
@@ -1126,6 +1104,7 @@ export class Node {
   }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
   destroy() {
+    if (this === rootNode) unmount();
     this.remove();
     for (const node of this.childNodes.slice()) node.destroy();
     nodes[this._id] = null;
@@ -1806,6 +1785,7 @@ export class Text extends Node {
     if (value === old && value !== "") return;
     this._data = value;
     host.setText(this._id,value);
+    if (styleElements.length && this.parentNode instanceof StyleElement) stylesChanged();
     if (textObservers) mutation(this,"characterData",textSubtrees,null,old);
   }
 
@@ -1843,6 +1823,7 @@ export function createInput(style) { const node = new Input("input"); node.style
 export function createElement(tag, options) {
   tag = tag.toLowerCase();
   if (tag === "br") return new LineBreak();
+  if (tag === "style") return new StyleElement();
   if (tag === "canvas") return new Canvas();
   if (tag === "select") return new SelectElement();
   if (tag === "optgroup") return new OptGroupElement();
@@ -1890,7 +1871,15 @@ export function createSvgElement(tag) {
   return node;
 }
 export function createImage(src, style) { const image = new Image(src); image.style.set(style); return image; }
-export function mount(node) { host.root(node._id); rootNode = node; if (hasControls) updateControls(node); if (scopedSheets) refresh(); return node; }
+export function mount(node) {
+  unmount();
+  host.root(node._id);
+  rootNode = node;
+  if (hasControls) updateControls(node);
+  if (scopedSheets) syncSheets();
+  if (styleElements.length) stylesChanged();
+  return node;
+}
 
 if (typeof globalThis.innerWidth !== "number") globalThis.innerWidth = 1024;
 if (typeof globalThis.innerHeight !== "number") globalThis.innerHeight = 768;
@@ -1950,37 +1939,249 @@ export class DOMRect {
   }
 }
 if (!globalThis.DOMRect) globalThis.DOMRect = DOMRect;
-function refresh() { if (rootNode) host.restyle(rootNode._id); }
-host.compileStyleSheet = text => {
+function refresh() { if (rootNode && host.restyle) host.restyle(rootNode._id); }
+if (!host.compileStyleSheet && !host.styleSheet) host.compileStyleSheet = text => {
   const bytes = native(119, String(text), false);
   if (bytes === undefined) throw new Error("Runtime stylesheet compilation is disabled");
   return bytes;
 };
+
+// The native JS bridge reads the active list from _sheets. In a host with a
+// separate sheet protocol each adoption has its own durable handle, including
+// repeated adoptions of the same sheet and sheets with no rules yet.
+const importedSheets = [];
+const styleElements = [];
+let appliedStyles = [], installedSheets = [], stylesPending = false, nextSheet = 1;
+function clearInstalled() {
+  for (const entry of installedSheets) if (entry.live) host.styleSheet(3,entry.id,"");
+  installedSheets.length = 0;
+}
+function syncSheets() {
+  if (!rootNode) return;
+  const sheets = [];
+  for (const entry of importedSheets) sheets.push(entry.sheet);
+  for (const style of appliedStyles) if (style.sheet) sheets.push(style.sheet);
+  if (rootNode._adopted) sheets.push(...rootNode._adopted);
+  rootNode._sheets = sheets;
+  if (host.styleSheet && !host.storeStyleSheet) {
+    clearInstalled();
+    for (const sheet of sheets) {
+      if (nextSheet >= 0x80000000) throw new RangeError("Too many stylesheet adoptions");
+      const entry = {sheet,id:nextSheet++,live:!sheet.disabled && sheet._compiled !== undefined};
+      installedSheets.push(entry);
+      if (entry.live) host.styleSheet(1,entry.id,sheet._compiled);
+    }
+  }
+  refresh();
+}
+function assignAdopted(node, next) {
+  for (const sheet of next) if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Expected a constructed CSSStyleSheet");
+  scopedSheets = true;
+  if (!node._adopted) node._adopted = [];
+  node._adopted.splice(0,node._adopted.length,...next);
+  if (node === rootNode) syncSheets();
+  else {
+    node._sheets = node._adopted;
+    if (node.isConnected) refresh();
+  }
+}
+function adoptedList(node) {
+  if (node._sheetView) return node._sheetView;
+  const values = node._adopted ??= [];
+  const numeric = key => typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key);
+  function put(key, value) {
+    const next = values.slice();
+    next[key] = value;
+    assignAdopted(node,next);
+    return true;
+  }
+  const proxy = new Proxy(values,{
+    get(target,key) {
+      if (!["copyWithin","fill","pop","push","reverse","shift","sort","splice","unshift"].includes(key)) return target[key];
+      // Validate the final array once before exposing any of the mutations.
+      return (...args) => {
+        const next = values.slice();
+        const result = next[key](...args);
+        assignAdopted(node,next);
+        return result === next ? proxy : result;
+      };
+    },
+    set(target,key,value) {
+      if (key === "length" || numeric(key)) return put(key,value);
+      target[key] = value;
+      return true;
+    },
+    defineProperty(target,key,descriptor) {
+      if (key !== "length" && !numeric(key)) return Reflect.defineProperty(target,key,descriptor);
+      if (!("value" in descriptor) || descriptor.get || descriptor.set || descriptor.configurable === false || descriptor.writable === false)
+        throw new TypeError("Stylesheet entries must remain mutable");
+      return put(key,descriptor.value);
+    },
+    deleteProperty(target,key) {
+      if (numeric(key)) return Number(key) >= values.length;
+      return delete target[key];
+    }
+  });
+  node._sheetView = proxy;
+  return proxy;
+}
+function encodedSheet(bytes) {
+  if (typeof bytes === "string") return bytes;
+  if (bytes instanceof ArrayBuffer) bytes = new Uint8Array(bytes);
+  if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected compiled stylesheet bytes");
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let encoded = "";
+  for (let i=0; i<bytes.length; i+=3) {
+    const bits = (bytes[i]<<16) | ((bytes[i+1]??0)<<8) | (bytes[i+2]??0);
+    encoded += alphabet[bits>>>18] + alphabet[(bits>>>12)&63]
+      + (i+1<bytes.length ? alphabet[(bits>>>6)&63] : "=")
+      + (i+2<bytes.length ? alphabet[bits&63] : "=");
+  }
+  return encoded;
+}
+function replacementError() { return formError("NotAllowedError","A stylesheet replacement is already pending"); }
+function replaceSheet(sheet, text, compiled) {
+  if (compiled !== undefined) {
+    if (host.storeStyleSheet) host.storeStyleSheet(sheet,compiled);
+    else if (host.styleSheet) host.styleSheet(0,0,compiled);
+  }
+  sheet._compiled = compiled;
+  sheet._text = text;
+  if (!sheet.disabled) for (const entry of installedSheets) {
+    if (entry.sheet !== sheet) continue;
+    if (compiled !== undefined) host.styleSheet(entry.live ? 2 : 1,entry.id,compiled);
+    else if (entry.live) host.styleSheet(3,entry.id,"");
+    entry.live = compiled !== undefined;
+  }
+  if (scopedSheets) refresh();
+}
+function compileSheet(sheet,text) {
+  const compiled = host.styleSheet ? host.compileStyleSheet?.(text) : native(119,text,false);
+  const css = compiled === undefined ? native(108,text) : text;
+  replaceSheet(sheet,css,compiled);
+}
 export class CSSStyleSheet {
   constructor() { this._text = ""; this._disabled = false; }
+  static fromCompiled(bytes) {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceCompiled(bytes);
+    return sheet;
+  }
   get disabled() { return this._disabled; }
-  set disabled(value) { this._disabled = !!value; refresh(); }
+  set disabled(value) {
+    if (!!value === this._disabled) return;
+    this._disabled = !!value;
+    if (host.styleSheet && !host.storeStyleSheet) syncSheets();
+    else refresh();
+  }
   replaceSync(text) {
-    text = String(text);
-    const compiled = native(119, text, false);
-    this._text = native(108, text);
-    this._compiled = compiled;
-    refresh();
+    if (this._replacing) throw replacementError();
+    compileSheet(this,String(text));
   }
   replaceCompiled(bytes) {
-    this._compiled = native(119, bytes, true);
-    this._text = "";
-    refresh();
+    if (this._replacing) throw replacementError();
+    const compiled = host.styleSheet ? encodedSheet(bytes) : native(119,bytes,true);
+    replaceSheet(this,"",compiled);
   }
-  replace(text) { this.replaceSync(text); return Promise.resolve(this); }
-  insertRule(rule, index = 0) { this._text = native(109, this._text, index, rule); this._compiled = undefined; refresh(); return index; }
-  deleteRule(index) { this._text = native(110, this._text, index); this._compiled = undefined; refresh(); }
+  replace(text) {
+    if (this._replacing) return Promise.reject(replacementError());
+    const source = String(text);
+    this._replacing = true;
+    return Promise.resolve().then(() => {
+      try { compileSheet(this,source); return this; }
+      finally { this._replacing = false; }
+    });
+  }
+  insertRule(rule,index=0) {
+    if (this._replacing) throw replacementError();
+    compileSheet(this,native(109,this._text,index,rule));
+    return index;
+  }
+  deleteRule(index) {
+    if (this._replacing) throw replacementError();
+    compileSheet(this,native(110,this._text,index));
+  }
   get cssRules() {
     return native(111, this._text).map(rule => ({
       selectorText: rule.selectorText, cssText: rule.selectorText + " {" + rule.body + "}",
     }));
   }
 }
+export function updateStyleSheet(id,compiled) {
+  const key = String(id);
+  const at = importedSheets.findIndex(entry => entry.key === key);
+  if (compiled === null) {
+    if (at < 0) return;
+    importedSheets.splice(at,1);
+  } else if (at < 0) {
+    importedSheets.push({key,sheet:CSSStyleSheet.fromCompiled(compiled)});
+    scopedSheets = true;
+  } else {
+    importedSheets[at].sheet.replaceCompiled(compiled);
+    return;
+  }
+  syncSheets();
+}
+function stylesChanged() {
+  if (stylesPending || !rootNode || !styleElements.length) return;
+  stylesPending = true;
+  queueMicrotask(() => {
+    stylesPending = false;
+    const live = styleElements.filter(element => element.isConnected);
+    live.sort(treeOrder);
+    let reorder = live.length !== appliedStyles.length;
+    for (let i=0;i<live.length;i++) {
+      if (live[i]._compile() || live[i] !== appliedStyles[i]) reorder = true;
+    }
+    appliedStyles = live;
+    if (reorder) syncSheets();
+  });
+}
+export class StyleElement extends Node {
+  constructor() {
+    super(0,"style");
+    styleElements.push(this);
+    this._styleSheet = null;
+    this.style.set({display:"none"});
+  }
+  get sheet() { return this.isConnected ? this._styleSheet : null; }
+  _compile() {
+    let source = "";
+    for (const child of this.childNodes) if (child.nodeType === 3) source += child.data;
+    if (source === this._source) return false;
+    const first = !this._styleSheet;
+    const sheet = this._styleSheet ?? new CSSStyleSheet();
+    try { sheet.replaceSync(source); }
+    catch (error) {
+      console.warn("Stylesheet did not compile",error.message);
+      return false;
+    }
+    this._source = source;
+    this._styleSheet = sheet;
+    scopedSheets = true;
+    return first;
+  }
+  destroy() {
+    const index = styleElements.indexOf(this);
+    if (index >= 0) {
+      stylesChanged();
+      styleElements.splice(index,1);
+    }
+    super.destroy();
+  }
+}
+function unmount() {
+  if (!rootNode) return;
+  clearInstalled();
+  rootNode._sheets = rootNode._adopted ?? [];
+  rootNode = null;
+  appliedStyles = [];
+}
+host.unload = () => {
+  unmount();
+  importedSheets.length = 0;
+  styleElements.length = 0;
+};
 export function supports(key, value) { return native(107, key, value); }
 export function registerProperty(descriptor) {
   const name = String(descriptor.name);
