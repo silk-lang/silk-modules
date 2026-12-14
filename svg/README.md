@@ -45,6 +45,12 @@ Use `svg.decompressBounded` and `svg.images.dataBytesBounded` with the same rema
 
 The lower-level XML `parse` function borrows the original bytes and requires plain markup. For namespace resolution, UTF-16, internal DTDs or attribute defaults, use the [XML compatibility package](xml_compatibility/). It has a separate rendering entry point and a W3C XML conformance runner.
 
+## Source documents and instances
+
+For document inspection, call [structure.build](structure.vel) with the allocator, markup, absolute base URL, options and a resolver. Its graph owns XML trees and URL data. Each occurrence records its source, light children, scope and shadow root. Links use `structure.NONE` for absence. The graph enforces combined occurrence depth, request, document, URL storage and resource byte limits. HTTP references and redirects must match the including document's origin. Secure external source trees have independent permissions from instances in the including document.
+
+[graph_styles.build](graph_styles.vel) takes the allocator, mutable graph, options, CSS media environment and resolver. It computes styles in each scope and extends the graph with referenced resources. The result retains the declaring document and URL base of each paint reference. Keep the corresponding graph for interpreting occurrence and URL indices. This inspection API is separate from the direct rendering entry points.
+
 ## Retained display lists
 
 The [replay checks](raster_tests.vel) cover invalid handles, layer bounds,
@@ -52,7 +58,10 @@ clip reachability, mask modes and large coordinates. Replay requires paired
 push and pop commands, valid edge and paint ranges, and at most 64 live
 surfaces totaling at most 2²⁶ pixels. Each axis is limited to 2²⁴ pixels.
 The recorder lowers embedded pictures and some effects to device images.
-It does not expose all Silk filter, pattern or nested picture commands.
+Pattern pictures retain child-first command lists and device-resolution cells.
+Use `svg.recordBounded(a, source, width, height, faces, depth, pixels, work)`
+to limit occurrence depth, cached pattern pixels and repeated copies.
+The display list exposes a subset of Silk filter and nested picture commands.
 
 [Image sampling](image_sampling.vel) offers an optional cache of expanded
 premultiplied pixmaps with an aggregate pixel budget. Keep source IDs
@@ -120,7 +129,7 @@ The [font fixtures](../fonts/fixtures/) include Noto Sans, Noto Serif, Noto Mono
 | Primitives | Flood, offset, merge, blend, composite including arithmetic, color matrix, component transfer, blur, drop shadow, morphology, convolution, displacement, tile, lighting, turbulence and feImage |
 | CSS filter functions | blur, brightness, contrast, drop-shadow, grayscale, hue-rotate, invert, opacity, saturate and sepia |
 
-The renderer flattens curves at 1/8 device pixel tolerance. The [stroke pass](dash.vel) measures dashes in local or non-scaling host coordinates. Percentages retain their viewport basis when pathLength calibrates other distances. A zero pathLength uses a finite large scale, which can differ for mixed-unit expressions. Crisp edges use a single center sample. Scan conversion intersects four horizontal cuts per pixel and integrates horizontal span lengths. It evaluates winding before coverage and applies source-over compositing once for each fill and stroke.
+The renderer flattens curves at 1/8 device pixel tolerance. The [stroke pass](dash.vel) measures dashes in local or non-scaling host coordinates. Percentages retain their viewport basis when pathLength calibrates other distances. A zero pathLength uses [bounded rational arithmetic](path_length_limit.vel) to preserve percentage offsets through interval selection. It rejects unrepresentable polynomial coefficients. Crisp edges use a single center sample. Scan conversion intersects four horizontal cuts per pixel and integrates horizontal span lengths. It evaluates winding before coverage and applies source-over compositing once for each fill and stroke.
 
 ### Scope and limits
 
@@ -128,7 +137,7 @@ Use this for controlled static artwork. The default reader accepts a subset of X
 
 [Planar CSS transforms](projection.vel) handle matrix3d, positive-W clipping, viewport boundaries and translateZ under perspective. Arbitrary 3D transform lists, preserve-3d, projected stroke widths for ordinary scaling strokes, projective gradients and raster images remain incomplete. Filter resolution resampling and full use shadow styling are also incomplete. [Basic clip shapes](clip_shape.vel) include inset with uniform rounded corners, circle, ellipse, polygon, path and geometry boxes. The scan converter combines simple clip geometry by union and nested clips by intersection before antialiasing. Text, use elements and individually clipped children still use separate coverage surfaces. [CSS image masks](mask_image.vel) support embedded SVG and raster URLs, [linear and radial gradients](mask_gradient.vel), repeating gradients, positioning, size, repeat, origin, clip and layer composition. Complex color hints, mixed-unit expressions and some transformed image edges can differ. For effects, rectangles use geometric bounds and other elements generally use the rendered pixel extent. Transformed regions use axis-aligned device bounds. Filter primitives read presentation attributes with limited inline style support. It implements a subset of the original CSS, length and gradient rules. Object bounds and dash positions use flattened geometry. Extreme coordinates, tangential radial gradients and closed dashed seams can differ from Silk.
 
-[Images](images.vel) use the [codec](../codec) decoders. Embedded SVG documents have their own stylesheets and ID resolution. The loader accepts base64 and percent-encoded data, with limited support for CSS image orientation expressions. External resources require explicit registration. Patterns rasterize a single cell, repeat under shape coverage and support local templates, object and user coordinates, viewBox and affine patternTransform. Visible pattern overflow uses a bounded range of neighboring copies, including marker bounds. Extents for overflowing filters, embedded documents, text and distant strokes can differ. Full template inheritance remains incomplete. Non-scaling strokes inside a pattern use its local host coordinates. Rotated image edges and pattern resampling can differ from Silk.
+[Images](images.vel) use the [codec](../codec) decoders. Embedded SVG documents have their own stylesheets and ID resolution. The loader accepts base64 and percent-encoded data, with limited support for CSS image orientation expressions. External resources require explicit registration. Patterns rasterize a single cell, repeat under shape coverage and support local templates, object and user coordinates, viewBox and projective CSS transforms. Visible pattern overflow uses a bounded range of neighboring copies, including stroke and marker bounds. Extents for overflowing filters, embedded documents, text and distant strokes can differ. Full template inheritance remains incomplete. Non-scaling strokes inside a pattern use its local host coordinates. Rotated image edges and pattern resampling can differ from Silk.
 
 Marker placement supports start, mid and end roles across subpaths, auto-start-reverse, context paints, stroke-width or user units, viewport clipping and non-scaling strokes. Arc tangents, coincident vertices, nested marker cycles and marker styles can differ. Mesh gradients share patch boundaries and use monotone, chord-scaled Hermite interpolation for bicubic color. Rendering caps each patch axis at 64 subdivisions, with 16,384 patches and 4,194,304 grid cells per mesh. Oversized or highly folded surfaces can fail. Hatch strokes support repeated paths and templates. Complex dash patterns, fractional strip clipping and overlapping translucent strips can differ.
 
