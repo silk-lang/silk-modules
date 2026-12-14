@@ -175,6 +175,13 @@ inline fn link(v: Value) -> Link {
   return result;
 }
 
+// Share the existing aligned word with host flags. The low bits contain
+// a one-based realm index. The common allocation path copies one word
+// regardless of whether recording is enabled.
+const REALM_MASK: u32 = 0x3fffffffU;
+const RECORD_REALM: u32 = 0x40000000U;
+const HTML_DDA: u32 = 0x80000000U;
+
 owned struct Object {
   fields: Vec<Field>,
   // The common data-property lookup reads storage and proxy.tag along
@@ -204,7 +211,7 @@ owned struct Object {
   // These Values remain visible to the collector like array entries.
   elementSlot: u32,
   // Legacy document.all semantics are opt-in and never inherited.
-  htmlDda: bool,
+  identity: u32,
   // Mutually exclusive according to the value tag. Functions use base
   // for their enclosing frame, weak tables for entry counts,
   // patterns for flags, views for byte offset and size,
@@ -283,6 +290,8 @@ pub owned struct VM {
   symbols: Vec<u32>,
   randomState: u64,
   global: Value,
+  realm: u32,
+  recordingId: u32,
   moduleStates: Vec<ModuleState>,
   templates: Vec<Value>,
   pub moduleId: u32,
@@ -413,13 +422,52 @@ impl VM {
     return vm;
   }
   pub fn output(self: &Self) -> str { return self.log.asStr(); }
+  // A realm is represented by its global object. Only the selected realm
+  // and objects recorded while it was active keep the context alive.
+  pub fn allocationRealm(self: &Self) -> Value {
+    return self.realm==0 ? self.global : item(.Object,self.realm-1);
+  }
+  pub fn recording(self: &Self,realm: Value) -> bool {
+    return realm.tag==.Object && realm.id<self.objects.len() &&
+      (self.objects.asSlice()[realm.id].identity&RECORD_REALM)!=0;
+  }
+  pub fn setAllocationRealm(self: &mut Self,realm: Value) -> bool {
+    if (realm.tag!=.Undefined && (realm.tag!=.Object || realm.id>=self.objects.len() || realm.id>=REALM_MASK))
+      return false;
+    self.realm=realm.tag==.Undefined ? 0 : realm.id+1;
+    active:=self.allocationRealm();
+    self.recordingId=self.recording(active) ? active.id+1 : 0;
+    return true;
+  }
+  pub fn setRecording(self: &mut Self,realm: Value,enabled: bool) -> bool {
+    if (realm.tag!=.Object || realm.id>=self.objects.len() || realm.id>=REALM_MASK) return false;
+    bits:=&mut self.objects.asMutSlice()[realm.id].identity;
+    if (enabled) *bits|=RECORD_REALM;
+    else *bits&=~RECORD_REALM;
+    active:=self.allocationRealm();
+    if (active.tag==.Object && active.id==realm.id) self.recordingId=enabled ? realm.id+1 : 0;
+    return true;
+  }
+  pub fn allocationContext(self: &Self,value: Value) -> Value {
+    if (!reference(value) || value.id>=self.objects.len()) return undefined();
+    id:=self.objects.asSlice()[value.id].identity&REALM_MASK;
+    return id==0 ? undefined() : item(.Object,id-1);
+  }
+  pub fn recordedCount(self: &Self) -> usize {
+    count: usize=0;
+    for (i: usize=0;i<self.objects.len();i++)
+      if ((self.objects.asSlice()[i].identity&REALM_MASK)!=0) count++;
+    return count;
+  }
   pub fn setHtmlDda(self: &mut Self, value: Value, enabled: bool) -> bool {
     if ((value.tag != .Object && value.tag != .Function) || value.id >= self.objects.len()) return false;
-    self.objects.asMutSlice()[value.id].htmlDda = enabled;
+    bits:=&mut self.objects.asMutSlice()[value.id].identity;
+    if (enabled) *bits|=HTML_DDA;
+    else *bits&=~HTML_DDA;
     return true;
   }
   inline fn isHtmlDda(self: &Self, value: Value) -> bool {
-    return (value.tag == .Object || value.tag == .Function) && self.objects.asSlice()[value.id].htmlDda;
+    return (value.tag == .Object || value.tag == .Function) && (self.objects.asSlice()[value.id].identity&HTML_DDA)!=0;
   }
   pub inline fn truth(self: &Self, value: Value) -> bool {
     return !self.isHtmlDda(value) && self.program.strings.truth(value);
@@ -483,7 +531,7 @@ impl VM {
   fn make(self: &mut Self, kind: Tag) -> Result<Value, AllocError> {
     id := self.objects.len();
     if (id >= 0xffffffffU) return .Err(.Overflow);
-    obj: Object = { .fields = Vec<Field>.new(self.a) };
+    obj: Object = { .fields = Vec<Field>.new(self.a), .identity = self.recordingId };
     if let .Some(slot) = self.freeObjects.pop() {
       self.objects.asMutSlice()[slot] = obj;
       if (kind == .Array) try self.attachElements(slot);
@@ -9767,6 +9815,7 @@ impl Trace {
       try self.value(value);
     }
     try self.value(vm.global);
+    if (vm.realm!=0) try self.value(item(.Object,vm.realm-1));
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i]);
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
     if (vm.stringIteratorPrototype != 0) try self.value(item(.Object,vm.stringIteratorPrototype-1));
@@ -9817,6 +9866,8 @@ impl Trace {
       self.pending.truncate(top);
       tag := (Tag)self.objects.asSlice()[id];
       obj := &vm.objects.asSlice()[id];
+      realm:=obj.identity&REALM_MASK;
+      if (realm!=0) try self.value(item(.Object,realm-1));
       if (obj.proto.tag != .Undefined) try self.value(obj.proto.value());
       if (obj.constructor.tag != .Undefined) try self.value(obj.constructor.value());
       if (obj.home.tag != .Undefined) try self.value(obj.home.value());
@@ -10295,6 +10346,8 @@ impl SnapshotIndex {
   fn object(self: &Self, vm: &VM, g: &mut HeapSnapshot, i: usize, tag: Tag) -> Result<bool,AllocError> {
     from := self.objects.asSlice()[i];
     obj := &vm.objects.asSlice()[i];
+    realm:=obj.identity&REALM_MASK;
+    if (realm!=0) try self.link(g,from,item(.Object,realm-1),.AllocationRealm,0);
     try self.link(g,from,obj.proto.value(),.Prototype,0);
     try self.link(g,from,obj.home.value(),.Home,0);
     try self.link(g,from,obj.constructor.value(),.Constructor,0);
@@ -10365,6 +10418,7 @@ impl SnapshotIndex {
       try self.link(g,0,value,.External,pin++);
     }
     try self.link(g,0,vm.global,.Global,0);
+    if (vm.realm!=0) try self.link(g,0,item(.Object,vm.realm-1),.AllocationRealm,0);
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.link(g,0,vm.cleanupJobs.asSlice()[i],.External,i);
     if (vm.argumentsThrower != 0) try self.link(g,0,accessorValue(vm.argumentsThrower),.Getter,0);
     if (vm.generatorPrototype != 0) try self.link(g,0,item(.Object,vm.generatorPrototype-1),.Prototype,0);
