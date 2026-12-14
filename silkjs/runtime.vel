@@ -19,6 +19,8 @@ import generator { Handler, Resource, IterMode, Iterator, Activation, Stage, Act
 import array_range as ranges { pos }
 import ecma_math as jsmath { SumPrecise }
 import reflection
+import atomics
+import shared_memory as shared
 import date
 import date_parse
 import std.mem.ops { replace, take }
@@ -231,6 +233,7 @@ pub owned struct VM {
   elementLists: Vec<Vec<Value>>,
   freeLists: Vec<u32>,
   stores: Vec<Store>,
+  pub atomics: atomics.Context,
   freeObjects: Vec<u32>,
   // Last successful sweep, indexed by stable object slot. Zero means a
   // new or vacant slot. The high bit marks first-time young survivors.
@@ -394,6 +397,7 @@ impl VM {
       .pinnedValues = Registry.new(), .pendingOwner = .None,
       .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
+      .atomics=atomics.Context.new(),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
       .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
@@ -532,6 +536,8 @@ impl VM {
       hooks: BufferHooks,shared: bool) -> Result<bool,AllocError> {
     finalizer := hooks.release != nullptr ? hooks.release : hooks.fallback;
     if (finalizer == nullptr || (len != 0 && data == nullptr)) return .Ok(false);
+    // Shared aliases must agree on naturally aligned atomic cells.
+    if (shared && len!=0 && ((usize)data&7)!=0) return .Ok(false);
     bytes := ByteBuf.new(self.a);
     if (!(try self.initBuffer(obj,bytes,len,false))) return .Ok(false);
     index := self.objects.asSlice()[obj.id].storage-1;
@@ -923,6 +929,25 @@ impl VM {
     return true;
   }
 
+  fn backing(self: &Self,view: Value) -> shared.Span {
+    store:=&self.stores.asSlice()[self.objects.asSlice()[view.id].storage-1];
+    if (store.external!=nullptr) return {store.external,store.lease.valid() ? store.lease.capacity() : store.maximum};
+    bytes:=store.bytes.asBytes();
+    return {unsafe { (*u8)bytes.ptr },bytes.len};
+  }
+
+  pub fn isShared(self: &Self,view: Value) -> bool {
+    return self.hasBytes(view) && self.stores.asSlice()[self.objects.asSlice()[view.id].storage-1].shared;
+  }
+
+  // The caller has checked offset and width against this view's extent.
+  pub unsafe fn sharedRead(self: &Self,view: Value,offset: usize,width: usize) -> u64 {
+    return shared.load(self.backing(view),self.objects.asSlice()[view.id].base+offset,width);
+  }
+  pub unsafe fn sharedWrite(self: &mut Self,view: Value,offset: usize,width: usize,bits: u64) {
+    shared.store(self.backing(view),self.objects.asSlice()[view.id].base+offset,width,bits);
+  }
+
   pub fn setElement(self: &mut Self, view: Value, index: usize, value: Value) -> bool {
     kind := self.viewKind(view);
     if (kind >= typed.DATA_VIEW) return false;
@@ -931,8 +956,12 @@ impl VM {
     v := value;
     if (big) v = bigint((i64)self.bigIntLow(value));
     else v = number(kind == 2 ? (f64)self.toClampedByte(value) : self.num(value));
-    data := self.bytesMut(view);
     width := typed.width(kind);
+    if (self.isShared(view)) {
+      if (index<self.byteLength(view)/width) unsafe { self.sharedWrite(view,index*width,width,typed.encode(kind,v)); }
+      return true;
+    }
+    data := self.bytesMut(view);
     if (index < data.len/width) typed.write(data,kind,index*width,v);
     return true;
   }
@@ -947,7 +976,24 @@ impl VM {
     // Views may overlap, including through the same external backing.
     src := self.bytes(from).ptr;
     dst := self.bytesMut(into).ptr;
-    unsafe { _ := __builtin_memmove((*void)(dst + offset), (*const void)(src + first), count); }
+    readShared := self.isShared(from);
+    writeShared := self.isShared(into);
+    unsafe {
+      if (!readShared && !writeShared) {
+        _ := __builtin_memmove((*void)(dst + offset), (*const void)(src + first), count);
+      } else {
+        // Preserve memmove overlap semantics even across two wrappers of
+        // the same backing. All published byte accesses use canonical cells.
+        backwards := (usize)(dst+offset) > (usize)(src+first) &&
+          (usize)(dst+offset) < (usize)(src+first+count);
+        for (i: usize = 0; i < count; i++) {
+          j := backwards ? count-i-1 : i;
+          b := readShared ? (u8)self.sharedRead(from,first+j,1) : *(src+first+j);
+          if (writeShared) self.sharedWrite(into,offset+j,1,(u64)b);
+          else *(dst+offset+j)=b;
+        }
+      }
+    }
     return count;
   }
 
@@ -1173,7 +1219,8 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
           try out.pushU64((u64)i);
           try out.pushStr("\":");
         }
-        if (kind == 1 || kind == 2) try out.pushU64((u64)bytes[i]);
+        if (vm.isShared(v)) try append(vm,out,vm.valueAt(v,i),true,level+1);
+        else if (kind == 1 || kind == 2) try out.pushU64((u64)bytes[i]);
         else try append(vm,out,typed.read(bytes,kind,i*size),true,level+1);
       }
       return out.pushStr(buffer ? "]}" : "}");
@@ -1342,6 +1389,8 @@ fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   if (label.len > 7 && label[0] == 82 && eq(label[..7],"RegExp.")) { suffix := try ByteBuf.fromStr(vm.a,label[7..]); return vm.string(suffix.asStr()); }
   builtin := strings.native(label);
   if (builtin != 0) return vm.string(strings.name(builtin));
+  atomic:=atomics.index(label);
+  if (atomic!=atomics.COUNT) return vm.string(atomics.method(atomic)[8..]);
   if (reflection.isMethod(label)) {
     index := reflection.index(label);
     name := reflection.method(index);
@@ -1370,7 +1419,7 @@ fn errorType(name: str) -> bool {
 }
 
 fn nativeCallable(vm: &VM, value: Value) -> bool {
-  return !named(vm.program.strings.text(value.id),"Math JSON console Object.prototype prototype");
+  return !named(vm.program.strings.text(value.id),"Math Atomics JSON console Object.prototype prototype");
 }
 
 fn nativeArity(method: str) -> u32 {
@@ -1382,6 +1431,8 @@ fn nativeArity(method: str) -> u32 {
   if (builtin != mathOps.NONE) return mathOps.arity(builtin);
   id := date.id(method);
   if (id != 0 || eq(method,"Date")) return date.arity(id);
+  atomic:=atomics.index(method);
+  if (atomic!=atomics.COUNT) return atomics.arity(atomic);
   if (reflection.isMethod(method)) return reflection.arity(method[8..]);
   if (method.len > 7 && method[0] == 82 && eq(method[..7],"RegExp.")) {
     if (named(method[7..],"replace split compile")) return 2;
@@ -1432,6 +1483,16 @@ fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
     }
   }
   else if (vm.name(value,"Date")) try installDate(vm,table,value);
+  else if (vm.name(value,"Atomics")) {
+    for (i: usize = 0; i < atomics.COUNT; i++) {
+      label := atomics.method(i);
+      id := try vm.program.strings.intern(label);
+      key := try vm.string(label[8..]);
+      try intrinsicField(vm,table,key,item(.Native,id),HIDDEN);
+    }
+    tag := try vm.string("Atomics");
+    try intrinsicField(vm,table,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY);
+  }
   else if (vm.name(value,"Math")) {
     for (i: usize = 0; i < mathOps.NONE; i++) {
       key := try vm.string(mathOps.name(i));
@@ -2397,6 +2458,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (slot.view) {
       idx := asIndex(vm, key);
       if (idx != NO_NODE && slot.kind != typed.DATA_VIEW) {
+        if (storage.shared) return .Ok(vm.valueAt(obj,idx));
         bytes := vm.bytes(obj);
         size := typed.width(slot.kind);
         return .Ok(idx < bytes.len/size ? typed.read(bytes,slot.kind,idx*size) : undefined());
@@ -2460,7 +2522,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     cursor = item(.Object,vm.stringPrototype-1);
   if (obj.tag == .Number && vm.numberPrototype != 0)
     cursor = item(.Object,vm.numberPrototype-1);
-  if (obj.tag == .Native && (vm.name(obj,"Date") || vm.name(obj,"RegExp") ||
+  if (obj.tag == .Native && (vm.name(obj,"Date") || vm.name(obj,"RegExp") || vm.name(obj,"Atomics") ||
       (key.tag == .Symbol && vm.name(obj,"Math")) || (key.tag == .String && vm.name(key,"prototype") &&
       named(vm.program.strings.text(obj.id),"Array Boolean String Number Symbol BigInt RegExp Error EvalError URIError TypeError ReferenceError SyntaxError RangeError")))) cursor = try nativeProperties(vm,obj);
   else if (obj.tag == .Native && !vm.natives.isEmpty()) cursor = nativeFields(vm,obj);
@@ -2583,7 +2645,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     primitiveValue := vm.list(obj.id).asSlice()[0];
     return readSlow(vm,primitiveValue,key,optional);
   }
-  if (eq(s,"toString") && (obj.tag == .Object || (obj.tag == .Native && (vm.name(obj,"Object.prototype") || vm.name(obj,"Math"))))) {
+  if (eq(s,"toString") && (obj.tag == .Object || (obj.tag == .Native && (vm.name(obj,"Object.prototype") || vm.name(obj,"Math") || vm.name(obj,"Atomics"))))) {
     id := try vm.program.strings.intern("Object.prototype.toString");
     return .Ok(item(.Native,id));
   }
@@ -2630,6 +2692,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
       } else if (named(s,"isNaN isFinite isSafeInteger isInteger parseInt parseFloat"))
         return .Ok(undefined());
     }
+    if (vm.name(obj,"Atomics") && !named(s,"hasOwnProperty valueOf propertyIsEnumerable isPrototypeOf")) return .Ok(undefined());
     if (vm.name(obj,"Math")) {
       // Common reads avoid allocating the entire descriptor table.
       if (nativeFields(vm,obj).tag == .Undefined) {
@@ -3144,6 +3207,8 @@ fn start(vm: &mut VM) -> Result<Value, AllocError> {
   }
   dateKey := try vm.string("Date");
   try intrinsicField(vm,obj,dateKey,item(.Native,dateKey.id),HIDDEN);
+  keyAtomic := try vm.string("Atomics");
+  try intrinsicField(vm,obj,keyAtomic,item(.Native,keyAtomic.id),HIDDEN);
   reflect := try vm.object(reflection.COUNT+1);
   for (i: usize = 0; i < reflection.COUNT; i++) {
     label := reflection.method(i);
@@ -7796,6 +7861,125 @@ fn mathCall(vm: &mut VM, id: usize, args: usize, argc: usize) -> Result<Value,Al
   return .Ok(number(mathOps.calculate(id,x,y)));
 }
 
+fn atomicError(vm: &mut VM,error: RuntimeError,message: str) -> Result<Value,AllocError> {
+  if (vm.fault!=.None) return .Ok(undefined());
+  return arithmeticError(vm,error,message);
+}
+
+fn interruptedError(vm: &mut VM) -> Result<Value,AllocError> {
+  obj:=try vm.object(2);
+  name:=try vm.string("InternalError");
+  message:=try vm.string("interrupted");
+  try vm.setField(obj,"name",name);
+  try vm.setField(obj,"message",message);
+  return .Ok(obj);
+}
+
+fn atomicOperand(vm: &mut VM,input: Value,wide: bool) -> Result<Value,AllocError> {
+  if (wide) return bigintInput(vm,input,false);
+  n:=try numberInput(vm,input);
+  return .Ok(number(integer.numberToInteger(n)));
+}
+
+fn atomicCall(vm: &mut VM,method: usize,args: usize,argc: usize) -> Result<Value,AllocError> {
+  view:=vm.arg(args,argc,0);
+  if (method==atomics.PAUSE) {
+    if (view.tag!=.Undefined && (view.tag!=.Number || !f64IsFinite(view.number) || math.trunc(view.number)!=view.number))
+      return atomicError(vm,.TypeError,"not an integral number");
+    return .Ok(undefined());
+  }
+  if (method==atomics.LOCK_FREE) {
+    size:=integer.numberToInt32Saturated(try numberInput(vm,view));
+    return .Ok(boolean(size==1 || size==2 || size==4 || size==8));
+  }
+
+  waiting:=method==atomics.WAIT;
+  notifying:=method==atomics.NOTIFY;
+  kind:=vm.viewKind(view);
+  if (waiting || notifying ? (kind!=5 && kind!=9) : (kind==2 || kind==7 || kind==8 || kind>10))
+    return atomicError(vm,.TypeError,"integer TypedArray expected");
+  owner:=vm.viewOwner(view);
+  published:=vm.sharedBuffer(owner);
+  if (waiting && !published) return atomicError(vm,.TypeError,"not a SharedArrayBuffer TypedArray");
+  if (vm.detachedBuffer(owner)) return atomicError(vm,.TypeError,"ArrayBuffer is detached");
+  length:=vm.len(view);
+  input:=vm.arg(args,argc,1);
+  n:=try numberInput(vm,input);
+  if (vm.fault!=.None) return .Ok(undefined());
+  index:=match integer.numberToIndex(n) { .Some(i)=>i, .None=>~(u64)0 };
+  if (index>=(u64)length) return atomicError(vm,.RangeError,"out-of-bound access");
+  width:=typed.width(kind);
+  third:=vm.arg(args,argc,2);
+  fourth:=vm.arg(args,argc,3);
+  if (notifying) {
+    // notify still converts count when index coercion detached or resized
+    // a private buffer. A shared buffer cannot detach, shrink or relocate.
+    count: i32=2147483647;
+    if (third.tag!=.Undefined) count=integer.numberToInt32Saturated(try numberInput(vm,third));
+    if (vm.fault!=.None || !published || count<=0) return .Ok(number(0));
+    span:=vm.backing(view);
+    offset:=vm.objects.asSlice()[view.id].base+(usize)index*width;
+    return .Ok(number((f64)vm.atomics.notify(unsafe { span.data+offset },count)));
+  }
+  if (!vm.viewInBounds(view)) return atomicError(vm,.TypeError,"ArrayBuffer is detached or resized");
+  if (index>=(u64)vm.len(view)) return atomicError(vm,.RangeError,"out-of-bound access");
+
+  wide:=width==8;
+  raw:=undefined();
+  operand: u64=0;
+  replacement: u64=0;
+  if (method!=7) {
+    raw=try atomicOperand(vm,third,wide);
+    if (vm.fault!=.None) return .Ok(undefined());
+    operand=wide ? vm.bigIntLow(raw) : (u64)uint32(raw.number);
+    if (method==6) {
+      next:=try atomicOperand(vm,fourth,wide);
+      if (vm.fault!=.None) return .Ok(undefined());
+      replacement=wide ? vm.bigIntLow(next) : (u64)uint32(next.number);
+    }
+    // Both compareExchange conversions precede the second validation.
+    if (!vm.viewInBounds(view)) return atomicError(vm,.TypeError,"ArrayBuffer is detached");
+    if (index>=(u64)vm.len(view)) return atomicError(vm,.RangeError,"out-of-bound access");
+  }
+  span:=vm.backing(view);
+  offset:=vm.objects.asSlice()[view.id].base+(usize)index*width;
+  if (waiting) {
+    timeout:=try numberInput(vm,fourth);
+    if (vm.fault!=.None) return .Ok(undefined());
+    if (!vm.atomics.canBlock) return atomicError(vm,.TypeError,"cannot block in this thread");
+    ms: i64=9223372036854775807LL;
+    if (!f64IsNan(timeout) && timeout<9223372036854775808.0) ms=timeout<0.0 ? 0 : (i64)timeout;
+    outcome:=unsafe { vm.atomics.wait(span,offset,wide,operand,ms) };
+    if (outcome==.Cancelled) {
+      // Even if materializing the diagnostic fails, interruption remains
+      // an uncatchable guest exception and cannot be swallowed by JS.
+      error:=match interruptedError(vm) { .Ok(e)=>e, .Err(_)=>item(.Null,0) };
+      _:=vm.raise(error);
+      vm.setUncatchable(true);
+      return .Ok(undefined());
+    }
+    if (outcome==.NotEqual) return vm.string("not-equal");
+    if (outcome==.TimedOut) return vm.string("timed-out");
+    return vm.string("ok");
+  }
+  op:=atomics.operation(method);
+  // Private external buffers may be unaligned and have no concurrent
+  // aliases. Keep their byte-wise semantics even on strict-alignment CPUs.
+  old: u64=0;
+  unsafe {
+    if (!published && ((usize)span.data&7)!=0) {
+      local: u64=0;
+      scratch: shared.Span={(*u8)&mut local,width};
+      _:=__builtin_memcpy((*void)scratch.data,(*const void)(span.data+offset),width);
+      old=shared.operate(scratch,0,width,op,operand,replacement);
+      if (op!=.Load) {
+        _:=__builtin_memcpy((*void)(span.data+offset),(*const void)scratch.data,width);
+      }
+    } else old=shared.operate(span,offset,width,op,operand,replacement);
+  }
+  return .Ok(method==8 ? raw : typed.decode(kind,old));
+}
+
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
   if (callee.number == 1.0) {
     if (vm.host == nullptr || construct) return .Ok(vm.fail(.TypeError));
@@ -7820,6 +8004,11 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  atomic:=atomics.index(label);
+  if (atomic!=atomics.COUNT) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    return atomicCall(vm,atomic,args,argc);
+  }
   if (eq(label,"Arguments.ThrowTypeError")) return .Ok(vm.fail(.TypeError));
   first := vm.arg(args, argc, 0);
   second := vm.arg(args, argc, 1);
@@ -8901,7 +9090,9 @@ impl VM {
     if (obj.tag == .Array) return self.at(obj, i);
     if (self.isView(obj)) {
       kind := self.viewKind(obj);
-      return typed.read(self.bytes(obj),kind,i*typed.width(kind));
+      width:=typed.width(kind);
+      if (self.isShared(obj)) return typed.decode(kind,unsafe { self.sharedRead(obj,i*width,width) });
+      return typed.read(self.bytes(obj),kind,i*width);
     }
     if (obj.tag != .Object) return undefined();
     return fieldData(self,self.objects.asSlice()[obj.id].fields.asSlice()[i]);
