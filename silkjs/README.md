@@ -93,6 +93,34 @@ Many advanced constructs return `Unsupported` when reached. Missing features inc
 
 For a repeatable comparison, run `VEL=vel bash silkjs/differential.sh` from the checkout root with Node.js available. This executes the listed trusted scripts in Node as well as both Vel backends. It also checks four upstream module graphs on both backends. The class subset covers base classes, common inheritance patterns, constructors, public and private fields, static members and getters. Object.assign accepts class, function, object and array destinations. It invokes ordinary accessors and skips hidden properties. Primitive destination boxing, proxy traps and key ordering remain partial. Proxy support only covers selected object reads. Object descriptors and freeze/seal semantics are incomplete.
 
+## Object and Reflect
+
+[Reflect method metadata](reflection.vel) follows the 13 operations in
+[SilkJS's Reflect intrinsics](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/src/js_reflect_intrinsics.silk).
+The VM shares property-key conversion, descriptor validation, prototype
+changes, and integrity checks across Object and Reflect. Object.fromEntries
+closes a custom iterator if processing an entry throws. The VM retains local
+Symbol descriptions through collection, including symbols used only as keys.
+
+From this directory, compare the optimized runtime with Node 24 and the
+pinned SilkJS `test()` and `test_enum()` functions. Omit `--modules` to run
+only the self-contained differential.
+
+```sh
+for backend in direct llvm; do
+  (cd ../silkjs_runtime && vel build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
+  python3 object_check.py ../silkjs_runtime/.vel-cache/out/silkjs --modules ../../modules
+done
+```
+
+For performance comparisons, run `python3 object_bench.py BASELINE CANDIDATE`
+with two CLI binaries built for the same backend. The benchmark checks
+the output, alternates execution order and reports median child CPU time.
+The [Test262 suite](../silkjs_test262/README.md#object-and-reflect)
+covers every Reflect method and eight Object methods. Remaining differences
+include accessor descriptors on indexed arrays, exotic property attributes,
+some built-in function properties and proxy invariants.
+
 ## Dates and primitive wrappers
 
 [Date arithmetic and formatting](date.vel) and [date parsing](date_parse.vel)

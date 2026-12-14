@@ -2,11 +2,12 @@
 // unrelated component contracts and still use one minimal movement plan.
 import loom { Html }
 import loom.diff { Mutation, keyed, plain }
+import loom.shares { Shares, View, Reads }
 import loom.dispatch { Input, Reply }
 import silkui.event { Step }
 import std.collections.hashmap { HashMap }
 import loom.instances { Component, Children, Description, Handle }
-import loom.runtime { Inbox }
+import loom.runtime { Event, Inbox, Subscriptions }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
 import std.mem.layout { AllocError }
@@ -23,7 +24,10 @@ pub struct Binding<Parent> {
   bank: u32,
 }
 
+pub struct Ancestors<'a> { layers: &'a [&'a Shares] }
+
 pub owned struct Model {
+  reads: *Reads,
   state: *void,
   alloc: AllocRef,
   typeId: u64,
@@ -33,6 +37,10 @@ pub owned struct Model {
 
 impl Drop for Model {
   fn drop(self: &mut Self) {
+    if (self.reads != nullptr) unsafe {
+      Mem.dropInPlace<Reads>(self.reads);
+      freeRawArray<Reads>(self.alloc, self.reads, 1);
+    }
     if (self.state != nullptr) (self.destroy)(self.alloc, self.state);
   }
 }
@@ -45,6 +53,9 @@ pub struct Callbacks<Parent> {
   changed: *fn(&mut Model, &Binding<Parent>, &Binding<Parent>),
   send: *fn(&mut Model, &Binding<Parent>, *void) -> Option<Parent>,
   view: *fn(&Model, &Binding<Parent>, &mut Html),
+  shared: *fn(&mut Model, &Binding<Parent>, bool, &Ancestors, &mut Html) -> Result<bool, AllocError>,
+  collect: *fn(&Model, &Binding<Parent>, Handle, &mut Subscriptions),
+  deliver: *fn(&Model, &Binding<Parent>, Handle, u64, &Event) -> Option<Parent>,
   route: *fn(&Model, &Binding<Parent>, Handle, &Input, Step, bool) -> Reply<Parent>,
 }
 
@@ -71,6 +82,12 @@ pub struct Listener<A, P, M, Parent> {
   lift: *fn(Handle, M) -> Parent,
 }
 
+pub struct Subscriber<A, P, M, Parent> {
+  collect: *fn(&A, &P, &mut Subscriptions),
+  handle: *fn(&A, &P, u64, &Event) -> Option<M>,
+  lift: *fn(Handle, M) -> Parent,
+}
+
 // Each pool lives at a stable address until Registry drops its contracts.
 // The callbacks next to its component are specialized for exactly that pool.
 // A child kind is the registration index, so a retained pair always belongs
@@ -83,6 +100,8 @@ pub owned struct Pool<A, P, M, O, Parent> {
   first: Vec<Entry<P, O, Parent>>,
   second: Vec<Entry<P, O, Parent>>,
   listener: Option<Listener<A, P, M, Parent>>,
+  subscriber: Option<Subscriber<A, P, M, Parent>>,
+  sharedView: *fn(&A, &P, &mut View, &mut Html),
 }
 
 impl<A, P, M, O, Parent> Pool<A, P, M, O, Parent> {
@@ -125,7 +144,7 @@ impl<A, P, M, O, Parent> Pool<A, P, M, O, Parent> {
       model := try ((*p).app.init)(a, &item.props);
       storage := try allocRawArray<A>(a, 1);
       *storage = model;
-      result: Model = { storage, a, Type.id<A>(), Type.id<M>(), Self.destroy };
+      result: Model = { nullptr, storage, a, Type.id<A>(), Type.id<M>(), Self.destroy };
       return .Ok(result);
     }
   }
@@ -178,9 +197,55 @@ impl<A, P, M, O, Parent> Pool<A, P, M, O, Parent> {
     return out;
   }
 
+  fn shared(model: &mut Model, b: &Binding<Parent>, dirty: bool, ctx: &Ancestors, h: &mut Html) -> Result<bool, AllocError> {
+    unsafe {
+      p := (*Self)b.pool;
+      if ((*p).sharedView == nullptr) {
+        if (dirty) Self.view(model, b, h);
+        return .Ok(dirty);
+      }
+      if (model.reads == nullptr) {
+        model.reads = try allocRawArray<Reads>(model.alloc, 1);
+        *model.reads = Reads.make(model.alloc);
+      } else if (!dirty && !(*model.reads).changed(ctx.layers)) return .Ok(false);
+      item := (*p).get(b.bank, b.index);
+      view := View.begin(ctx.layers, &mut *model.reads);
+      ((*p).sharedView)(&*(*A)model.state, &item.props, &mut view, h);
+      if (!(*model.reads).ok()) return .Err(.OutOfMemory);
+      return .Ok(true);
+    }
+  }
+
+  fn collect(model: &Model, b: &Binding<Parent>, h: Handle, subs: &mut Subscriptions) {
+    unsafe {
+      p := (*Self)b.pool;
+      subscriber := match (*p).subscriber { .Some(v) => v, .None => { return; } };
+      if (!subs.enter(h)) return;
+      item := (*p).get(b.bank, b.index);
+      (subscriber.collect)(&*(*A)model.state, &item.props, subs);
+      subs.leave();
+    }
+  }
+  fn deliver(model: &Model, b: &Binding<Parent>, h: Handle, token: u64, ev: &Event) -> Option<Parent> {
+    unsafe {
+      p := (*Self)b.pool;
+      subscriber := match (*p).subscriber { .Some(v) => v, .None => { return .None; } };
+      item := (*p).get(b.bank, b.index);
+      local := *ev;
+      local.route = ev.route[1..];
+      msg := (subscriber.handle)(&*(*A)model.state, &item.props, token, &local);
+      return match msg { .Some(v) => .Some((subscriber.lift)(h, v)), .None => .None };
+    }
+  }
+
   fn make(a: AllocRef, app: Component<A, P, M, O>) -> Result<Contract<Parent>, AllocError> {
-    callbacks: Callbacks<Parent> = { Self.clear, Self.release, Self.mount, Self.same, Self.changed, Self.send, Self.view, Self.route };
-    pool: Self = { app, callbacks, Vec<Entry<P, O, Parent>>.new(a), Vec<Entry<P, O, Parent>>.new(a), Option<Listener<A, P, M, Parent>>.None };
+    callbacks: Callbacks<Parent> = {
+      Self.clear, Self.release, Self.mount, Self.same, Self.changed, Self.send, Self.view, Self.shared, Self.collect, Self.deliver, Self.route
+    };
+    pool: Self = {
+      app, callbacks, Vec<Entry<P, O, Parent>>.new(a), Vec<Entry<P, O, Parent>>.new(a),
+      Option<Listener<A, P, M, Parent>>.None, Option<Subscriber<A, P, M, Parent>>.None, nullptr
+    };
     ptr := try allocRawArray<Self>(a, 1);
     unsafe {
       *ptr = pool;
@@ -249,6 +314,55 @@ impl<Parent> Registry<Parent> {
     listener: Listener<A, P, M, Parent> = { on, lift };
     unsafe { (*(*Pool<A, P, M, O, Parent>)c.pool).listener = .Some(listener); }
     return true;
+  }
+
+  pub fn watch<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>,
+      view: *fn(&A, &P, &mut View, &mut Html)) -> bool {
+    if ((usize)key.index >= self.contracts.len()) return false;
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return false;
+    unsafe { (*(*Pool<A, P, M, O, Parent>)c.pool).sharedView = view; }
+    return true;
+  }
+
+  fn dispatchShared(model: &mut Model, b: &Binding<Parent>, dirty: bool, ctx: &Ancestors,
+      h: &mut Html) -> Result<bool, AllocError> {
+    return unsafe { ((*b.ops).shared)(model, b, dirty, ctx, h) };
+  }
+
+  pub fn renderShared(self: &mut Self, index: usize, layers: &[&Shares], h: &mut Html) -> Result<bool, AllocError> {
+    ctx: Ancestors = { layers };
+    return self.children.renderWith<Ancestors>(index, &ctx, h, Self.dispatchShared);
+  }
+
+  // Each mounted subscriber has a distinct timer namespace even when
+  // its siblings bind the same contract and use the same timer names.
+  pub fn subscribe<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>,
+      collect: *fn(&A, &P, &mut Subscriptions), handle: *fn(&A, &P, u64, &Event) -> Option<M>,
+      lift: *fn(Handle, M) -> Parent) -> bool {
+    if ((usize)key.index >= self.contracts.len()) return false;
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return false;
+    subscriber: Subscriber<A, P, M, Parent> = { collect, handle, lift };
+    unsafe { (*(*Pool<A, P, M, O, Parent>)c.pool).subscriber = .Some(subscriber); }
+    return true;
+  }
+
+  pub fn subscriptions(self: &Self, subs: &mut Subscriptions) {
+    for (i: usize = 0; i < self.len(); i++) {
+      h := match self.children.handle(i) { .Some(v) => v, .None => { continue; } };
+      item := match self.children.mounted(h) { .Some(v) => v, .None => { continue; } };
+      b := &item.props;
+      unsafe { ((*b.ops).collect)(&item.model, b, h, subs); }
+    }
+  }
+
+  pub fn deliver(self: &Self, token: u64, ev: &Event) -> Option<Parent> {
+    if (ev.route.len == 0) return .None;
+    h := ev.route[0];
+    item := match self.children.mounted(h) { .Some(v) => v, .None => { return .None; } };
+    b := &item.props;
+    return unsafe { ((*b.ops).deliver)(&item.model, b, h, token, ev) };
   }
 
   // Map physical event nodes to their immediate child. A nested child

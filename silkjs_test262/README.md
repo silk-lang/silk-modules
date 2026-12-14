@@ -62,3 +62,27 @@ done
 Both backends passed all 583 enabled files. The configuration skips eight
 Temporal and three cross-realm files. The [separate runtime suite](../silkjs/date_check.py)
 also compares behavior under two non-UTC timezones with Node 24.
+
+## Object and Reflect
+
+From this directory, run the following in Bash with `TEST262` pointing at
+the same checkout used for Date. The configuration enables Proxy and
+Symbol features. The command selects the entire Reflect directory and
+eight Object method directories.
+
+```bash
+root="$TEST262/test/built-ins"
+options=(-c object.conf -q -T 1 -n -v -d "$root/Reflect")
+for method in fromEntries getOwnPropertyDescriptors getPrototypeOf hasOwn is isExtensible preventExtensions setPrototypeOf; do
+  options+=(-d "$root/Object/$method")
+done
+for backend in direct llvm; do
+  vel build --backend="$backend" -O3 --cfg allocChecks
+  .vel-cache/out/run-test262 "${options[@]}"
+done
+```
+
+Direct and LLVM passed all 408 files without skips, including 153 Reflect
+and 255 Object files. The [runtime differential](../silkjs/object_check.py)
+also compares 40 local records and 16 original SilkJS assertions against
+Node 24.

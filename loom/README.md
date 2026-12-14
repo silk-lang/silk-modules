@@ -429,7 +429,30 @@ if let .Some(reply) = root.children.route(ev, step, capture) { return reply; }
 
 Nested components repeat this step in their own registry. The host's physical path determines capture, target and bubble order, including overlays. All handlers see the same model snapshot. Stopping propagation or preventing the default works even without a message. The [tests](propagation_tests.vel) reproduce the upstream three-level event order and check that 200 warmed clicks allocate nothing.
 
-The host still assigns node ownership and manages child subscriptions. Inherited services and per-instance scheduling remain open.
+### Inherited values
+
+Keep one [`Shares`](shares.vel) table per provider. Construct it with `Shares.make(allocator, providerId)`, using a distinct ID for each provider lifetime. Use `try table.share(value)` to add or replace an owned value by type. It returns false for equal contents. Use `table.remove<Theme>()` to withdraw a value. Values follow [Loom property equality](props.vel) and must own their data.
+
+Register a retained view with `registry.watch(registration, view)`. Its callback takes the model, props, a mutable `loom.shares.View` and the HTML builder. Calling `view.shared<Theme>()` borrows the nearest matching value and records the dependency, even on a miss. Pass ancestor tables nearest first to `try registry.renderShared(index, layers, html)`. An unchanged child skips rendering unless a value it read appeared, changed, disappeared or came from a different provider. A nearer provider shields readers from changes above it. [The tests](shares_tests.vel) exercise this lifecycle and replacement of owned strings.
+
+### Per-instance subscriptions
+
+Register `registry.subscribe(registration, collect, handle, lift)` once. The child callbacks receive the model and props before the usual subscription or event arguments. The same `lift(handle, message)` used for propagation can wrap a scheduled child action. A parent collects and forwards child subscriptions as follows.
+
+```vel
+fn subscriptions(root: &Root, subs: &mut Subscriptions) {
+  root.children.subscriptions(subs);
+}
+
+fn handle(root: &Root, token: u64, ev: &Event) -> Option<Action> {
+  if (ev.route.len != 0) return root.children.deliver(token, ev);
+  return .None;
+}
+```
+
+Each nested registry consumes one handle from the route. Reconciliation preserves a retained child's timer phase across moves. Siblings can use identical timer names. The runtime retires bindings after unmount and coalesces delayed ticks. If the host already knows its dimensions, `Runtime.mountViewport(allocator, state, program, now, path, width, height)` sends an initial resize before location. [The scheduling tests](scheduling_tests.vel) cover timers, shortcuts, window broadcasts, navigation, ports, reordering and unmount.
+
+The host still assigns physical event nodes and supplies ancestor tables. Scheduler service injection for arbitrary jobs remains open.
 
 ## Scope and origin
 
