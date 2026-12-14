@@ -178,3 +178,14 @@ SILKJS_PCRE2=1 SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_t
 The [embedding examples](smoke/) exercise a minimal core and a host with WAMR and native services. Use `Runtime.setVariable` and `Runtime.setDirectory` before starting the VM. With disk access disabled, `Runtime.addFile` populates a single virtual directory under the configured path. All three methods copy their inputs. The virtual directory is for file operations. Bundled module resolution still uses `MemoryModule`.
 
 Run `vel task check` in [silkjs](../silkjs/) to exercise the engine, package manager, external runtime host and CLI with both backends. `vel task check-capabilities` checks the [runtime package graph](capabilities/graph.md) independently.
+
+## Address conversion
+
+The [inet module](inet/mod.vel) parses and formats IPv4 and IPv6 addresses with no heap allocation. The runtime package re-exports all five functions. Pass a writable slice of at least 16 bytes to `ip4Sockaddr`, or 28 to `ip6Sockaddr`. They write a Linux or Darwin socket address on success and return −22 on invalid input. A named IPv6 zone uses the local interface index. The port occupies bytes 2 and 3 in network order.
+
+`ip4Text` and `ip6Text` format raw octets into a caller buffer of at least 15 and 45 bytes respectively. `sockaddrText` accepts a complete socket address and appends a NUL. Give it at least 16 bytes for IPv4 or 46 for IPv6. The returned length excludes the NUL.
+
+```sh
+vel --root inet --backend=direct -O3 -o /tmp/silkjs-inet-tests inet/tests.vel
+/tmp/silkjs-inet-tests
+```
