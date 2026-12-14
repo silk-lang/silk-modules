@@ -249,7 +249,7 @@ struct SelfReturn { pc: u32, base: usize, top: usize, frames: usize }
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, inspected: bool, callee: u32, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
 enum Status : u8 { Pending, Evaluating, Completed, Failed, Released }
-struct ModuleState { previous: u32, next: u32, linked: bool, namespace: Value, meta: Value, privateValue: Value, state: Status, error: RuntimeError, thrown: Value }
+struct ModuleState { frame: usize, previous: u32, next: u32, linked: bool, namespace: Value, meta: Value, privateValue: Value, state: Status, error: RuntimeError, thrown: Value }
 
 pub owned struct VM {
   a: AllocRef,
@@ -1278,7 +1278,7 @@ impl VM {
     for (i: usize = 0; i < exports.len; i++) {
       b := exports[i];
       if (!b.ambiguous && eq(self.program.strings.text(b.name), name)) {
-        slot := self.frames.asSlice()[b.target].base + b.slot;
+        slot := self.frames.asSlice()[self.moduleStates.asSlice()[b.target].frame].base + b.slot;
         value := self.locals.asSlice()[slot];
         return .Some(self.unbox(value));
       }
@@ -11180,7 +11180,7 @@ fn namespaceFields(vm: &mut VM,id: usize,namespace: Value) -> Result<bool,AllocE
     binding:=exports[j];
     if (binding.ambiguous) continue;
     f: Field={.tag=.String,.id=binding.name,.attributes=PERMANENT};
-    f.write(item(.Binding,(u32)vm.frames.asSlice()[binding.target].base+binding.slot));
+    f.write(item(.Binding,(u32)vm.frames.asSlice()[vm.moduleStates.asSlice()[binding.target].frame].base+binding.slot));
     try slot.fields.push(f);
     slot.names|=1ULL<<(binding.name&63);
   }
@@ -11200,17 +11200,21 @@ fn namespaceFields(vm: &mut VM,id: usize,namespace: Value) -> Result<bool,AllocE
 // Namespace properties and imports use the same local cells, including
 // when a closure changes an exported binding after initialization.
 fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
+  // Unlike startup modules, a dynamic module may be appended while
+  // non-module frames are live. Never assume a frame index is a module ID.
+  first := vm.moduleStates.len();
   count := vm.program.modules().len;
-  for (i: usize = 0; i < count; i++) {
+  for (i: usize = first; i < count; i++) {
     namespace := try vm.make(.Object);
-    state: ModuleState = { .namespace = namespace, .previous=vm.moduleTail, .linked=true };
+    frame:=vm.frames.len();
+    state: ModuleState = { .frame=frame, .namespace = namespace, .previous=vm.moduleTail, .linked=true };
     try vm.moduleStates.push(state);
     if (vm.moduleTail!=0) vm.moduleStates.asMutSlice()[vm.moduleTail-1].next=(u32)i+1;
     else vm.moduleHead=(u32)i+1;
     vm.moduleTail=(u32)i+1;
     base := vm.locals.len();
     f := vm.program.functions()[vm.program.modules()[i].routine];
-    data: Frame = { i, base, vm.program.modules()[i].script ? vm.global : undefined(), 0, 0, true, false, 0, 0, f.slots };
+    data: Frame = { frame, base, vm.program.modules()[i].script ? vm.global : undefined(), 0, 0, true, false, 0, 0, f.slots };
     try vm.frames.push(data);
     if (base + (usize)f.slots >= 0xffffffffU) return .Err(.Overflow);
     try vm.locals.reserve(f.slots);
@@ -11218,14 +11222,15 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
     vars := vm.program.modules()[i].variables.asSlice();
     for (j: usize = 0; j < vars.len; j++) vm.locals.asMutSlice()[base + vars[j]] = undefined();
   }
-  for (i: usize = 0; i < count; i++) {
+  for (i: usize = first; i < count; i++) {
     if (vm.program.modules()[i].fault != .None) continue;
-    base := vm.frames.asSlice()[i].base;
+    frame:=vm.moduleStates.asSlice()[i].frame;
+    base := vm.frames.asSlice()[frame].base;
     imports := vm.program.modules()[i].imports.asSlice();
     for (j: usize = 0; j < imports.len; j++) {
       b := imports[j];
       value := vm.moduleStates.asSlice()[b.target].namespace;
-      if (b.targetSlot != NO_NODE) value = item(.Binding, (u32)vm.frames.asSlice()[b.target].base + b.targetSlot);
+      if (b.targetSlot != NO_NODE) value = item(.Binding, (u32)vm.frames.asSlice()[vm.moduleStates.asSlice()[b.target].frame].base + b.targetSlot);
       vm.locals.asMutSlice()[base + b.slot] = value;
     }
     namespace := vm.moduleStates.asSlice()[i].namespace;
@@ -11233,8 +11238,8 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
     // Initialize declarations for the entire graph before running a body.
     f := vm.program.functions()[vm.program.modules()[i].routine];
     f.end = vm.program.modules()[i].body;
-    local := vm.frames.asSlice()[i];
-    try execute(vm, &f, i, &mut local);
+    local := vm.frames.asSlice()[frame];
+    try execute(vm, &f, frame, &mut local);
     if (vm.fault != .None) return .Ok(false);
   }
   return .Ok(true);
@@ -11270,8 +11275,8 @@ fn evaluate(vm: &mut VM, moduleId: u32, depth: usize) -> Result<Value, AllocErro
     f := vm.program.functions()[vm.program.modules()[moduleId].routine];
     f.start = vm.program.modules()[moduleId].body;
     height := vm.stack.len();
-    local := vm.frames.asSlice()[moduleId];
-    value := try execute(vm, &f, moduleId, &mut local);
+    local := vm.frames.asSlice()[state.frame];
+    value := try execute(vm, &f, state.frame, &mut local);
     if (moduleId == vm.program.entry) vm.completion = value;
     vm.stack.truncate(height);
   }
@@ -11310,16 +11315,33 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redirec
     vm.message = message;
     return .Ok(vm.fail(.SyntaxError));
   }
+  if (source>=vm.program.modules().len) source=vm.program.entry;
+  if (source>=vm.program.modules().len) return .Ok(vm.fail(.TypeError));
+  specifier:=spec;
   index := NO_NODE;
   if (redirect != 0) index = redirect-1;
   else {
-    specifier := try asString(vm, spec);
+    specifier = try asString(vm, spec);
+    if (vm.fault!=.None) return .Ok(undefined());
     path := vm.program.modules()[source].name;
     name := try vm.program.resolveName(vm.program.strings.text(path), vm.program.strings.text(specifier.id));
     index = try vm.program.strings.intern(name.asStr());
   }
   id := linker.findModule(vm.program.modules(), index);
+  if (id==NO_NODE && redirect==0 && vm.prelude!=NO_NODE) {
+    hook:=try vm.globalValue("__silkImport");
+    if (hook.tag==.Function) {
+      args:[2]Value={item(.String,vm.program.modules()[source].name),specifier};
+      loaded:=try vm.callback(hook,args);
+      if (vm.fault!=.None) return .Ok(undefined());
+      if (loaded.tag==.Number && loaded.number>=0.0 && loaded.number<(f64)vm.program.modules().len) {
+        id=(u32)loaded.number;
+        vm.pinnedStrings=vm.program.strings.count();
+      }
+    }
+  }
   if (id == NO_NODE) return .Ok(vm.fail(.TypeError));
+  if (id>=vm.moduleStates.len() && !(try instantiate(vm))) return .Ok(undefined());
   if (vm.depth >= 128) return .Ok(vm.fail(.Limit));
   vm.callNames[vm.depth] = NO_NODE;
   vm.depth++;
@@ -11884,7 +11906,22 @@ impl Trace {
     while (self.frames.asSlice()[id] == 0) {
       self.frames.asMutSlice()[id] = 1;
       env := vm.frames.asSlice()[id];
-      if (id<vm.moduleStates.len()) try self.value(vm.moduleStates.asSlice()[id].namespace);
+      if (env.parent==id && !vm.moduleStates.isEmpty()) {
+        // Module frames are appended in order. Only dynamically imported
+        // roots can differ from their module index.
+        states:=vm.moduleStates.asSlice();
+        index:=id;
+        if (index>=states.len || states[index].frame!=id) {
+          index=0;
+          hi:=states.len;
+          while (index<hi) {
+            mid:=(index+hi)/2;
+            if (states[mid].frame<id) index=mid+1;
+            else hi=mid;
+          }
+        }
+        if (index<states.len && states[index].frame==id) try self.value(states[index].namespace);
+      }
       try self.value(env.receiver);
       for (i: usize = 0; i < env.slots; i++) try self.cell(vm,env.base+i);
       link := env.shadow;
@@ -12004,7 +12041,7 @@ impl Trace {
         try self.value(state.meta);
         try self.value(state.privateValue);
         try self.value(state.thrown);
-        if (cursor<=vm.frames.len()) try self.frame(vm,cursor-1);
+        if (state.frame<vm.frames.len()) try self.frame(vm,state.frame);
       }
       cursor=state.next;
     }
@@ -12047,7 +12084,7 @@ impl Trace {
         // stack. Module requests can form arbitrarily deep cycles.
         id:=obj.base;
         state:=vm.moduleStates.asSlice()[id];
-        try self.frame(vm,id);
+        try self.frame(vm,state.frame);
         try self.value(state.meta);
         try self.value(state.privateValue);
         try self.value(state.thrown);
@@ -12126,19 +12163,20 @@ impl Trace {
   }
 
   fn compact(self: &mut Self, vm: &mut VM) {
-    // Import cells contain absolute offsets. Preserve their positions
-    // until the last module dies, but release all dead cell values now.
+    // Preserve module order while releasing dead cells. Later modules can
+    // follow ordinary frames so their cells also need binding relocation.
     if (!vm.moduleStates.isEmpty() && vm.frames.len()>=vm.moduleStates.len()) {
       anyLive:=false;
       for (i: usize=0;i<vm.moduleStates.len();i++) {
-        if (self.frames.asSlice()[i]!=0) { anyLive=true; break; }
+        if (self.frames.asSlice()[vm.moduleStates.asSlice()[i].frame]!=0) { anyLive=true; break; }
       }
       for (i: usize=0;i<vm.moduleStates.len();i++) {
-        if (self.frames.asSlice()[i]!=0) continue;
-        vm.moduleStates.asMutSlice()[i]=(ModuleState){.state=.Released};
+        frame:=vm.moduleStates.asSlice()[i].frame;
+        if (self.frames.asSlice()[frame]!=0) continue;
+        vm.moduleStates.asMutSlice()[i]=(ModuleState){.state=.Released,.frame=frame};
         if (!anyLive) continue;
-        self.frames.asMutSlice()[i]=1;
-        env:=&mut vm.frames.asMutSlice()[i];
+        self.frames.asMutSlice()[frame]=1;
+        env:=&mut vm.frames.asMutSlice()[frame];
         env.receiver=undefined();
         env.shadow=0;
         for (j: usize=0;j<env.slots;j++) {
@@ -12150,11 +12188,17 @@ impl Trace {
     }
     cells := Trace.relocate(self.cells.asMutSlice());
     frames := Trace.relocate(self.frames.asMutSlice());
+    for (i:usize=0;i<vm.moduleStates.len();i++) {
+      state:=&mut vm.moduleStates.asMutSlice()[i];
+      state.frame=self.frames.asSlice()[state.frame]-1;
+    }
     shadows := Trace.relocate(self.shadows.asMutSlice());
     for (i: usize = 0; i < vm.locals.len(); i++) {
       pos := self.cells.asSlice()[i];
-      if (pos == 0 || pos == i+1) continue;
+      if (pos == 0) continue;
       v := vm.locals.asSlice()[i];
+      if (v.tag==.Binding) v.id=(u32)(self.cells.asSlice()[v.id]-1);
+      else if (pos==i+1) continue;
       vm.locals.asMutSlice()[pos-1] = v;
     }
     vm.locals.truncate(cells);
@@ -12489,7 +12533,7 @@ impl VM {
         obj := &mut self.objects.asMutSlice()[i];
         tag := marks.objects.asSlice()[i];
         if (tag == (u8)Tag.Function && obj.function!=NO_NODE && obj.base != 0) obj.base = marks.frames.asSlice()[obj.base]-1;
-        if (tag == (u8)Tag.Object && obj.kind == ARGUMENTS_KIND) {
+        if (tag == (u8)Tag.Object && (obj.kind == ARGUMENTS_KIND || obj.namespace)) {
           fields := obj.fields.asMutSlice();
           for (j: usize = 0; j < fields.len; j++) {
             if (fields[j].valueTag == .Binding)
@@ -12704,7 +12748,7 @@ impl SnapshotIndex {
       id := try g.node(.Module,sizeof(ModuleState),0);
       if (state.linked) try g.strong(0,id,.Module,i);
       try g.strong(ns,id,.Module,i);
-      try g.strong(self.frames+i,id,.Module,i);
+      try g.strong(self.frames+state.frame,id,.Module,i);
       deps:=vm.program.modules()[i].requests.asSlice();
       for (j: usize=0;j<deps.len;j++) {
         target:=deps[j].target;
