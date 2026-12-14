@@ -10,6 +10,7 @@ parser.add_argument("sources", type=Path)
 parser.add_argument("declarations", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--tests", type=Path, help="optional CSV from porting/test_cases.py")
+parser.add_argument("--companions", type=Path, help="optional CSV from porting/companions.py")
 args = parser.parse_args()
 
 
@@ -17,7 +18,7 @@ def read(path, required=()):
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
         if not set(required).issubset(reader.fieldnames or ()):
-            parser.error(f"missing test inventory columns in {path}")
+            parser.error(f"missing inventory columns in {path}")
         return list(reader)
 
 
@@ -67,6 +68,22 @@ if args.tests:
         row.append(suites.get(row[1], ""))
 
 
+companions = defaultdict(list)
+if args.companions:
+    from companions import FIELDS
+
+    manifests = {r["source_manifest"]: r for r in catalog}
+    seen = set()
+    for item in read(args.companions, FIELDS):
+        path, owner = item["source_path"], item["source_manifest"]
+        if not path or path.endswith(".silk") or path in seen or owner not in manifests:
+            parser.error(f"invalid or duplicate companion entry for {path}")
+        if any(item[k] != manifests[owner][k] for k in ("package", "vel_directories")):
+            parser.error(f"companion and package inventories disagree for {path}")
+        seen.add(path)
+        companions[owner].append([path, item["category"], item["same_content"], item["object_id"]])
+
+
 html = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Silk to Vel · Port inventory</title>
@@ -88,7 +105,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <main><small>SILK MODULES · f87d615</small><h1>Port inventory</h1>
 <p>TOTALS</p>
 <p>A partial port has a Vel counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned Silk source.</p>
-<nav id="views" aria-label="Inventory view" hidden><button id="declarations">Public declarations</button><button id="tests">Silk tests</button></nav>
+<nav id="views" aria-label="Inventory view" hidden><button id="declarations">Public declarations</button><button id="tests">Silk tests</button><button id="companions">Other tracked files</button></nav>
 <nav id="filters" aria-label="Package types"></nav>
 <section><input type="search" id="search" aria-label="Search" placeholder="Find a package, source path or declaration">
 <select id="order" aria-label="Sort"><option>Most Silk files</option><option>Most declarations</option><option>Package name</option></select>
@@ -97,13 +114,18 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <option value="reviewed">Reviewed suite mapping</option><option value="unreviewed">No reviewed mapping</option><option value="exact">Same function name</option>
 <option value="suffix">Test suffix removed</option><option value="stem">Same file stem</option>
 <option value="none">No function or file name candidate</option><option value="no-suite">No mapped Vel test file</option></select>
+<select id="category" aria-label="File type" hidden><option value="">All file types</option></select>
+<select id="bytes" aria-label="Content match" hidden><option value="">All contents</option><option value="same">Identical in Vel</option><option value="different">No identical copy</option></select>
 <label id="missingLabel"><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
 <p class="dim" id="count" aria-live="polite"></p>
 <p class="dim" id="testNote" hidden>Reviewed suites were mapped by hand at the file level. A missing mapping means the comparison is still open. Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
 <p class="dim" id="declarationNote">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
+<p class="dim" id="companionNote" hidden>Files are grouped by the nearest manifest. A Git object match shows identical bytes or a shared submodule revision. Rewritten code and generated fixtures can have different bytes. A matching file may still need integration.</p>
 <div id="out"></div></main>
 <script>
 const data=DATA;
+const others=OTHERS;
+const hasOthers=Object.keys(others).length>0;
 const hasTests=data.some(row=>row.length>6);
 const $=id=>document.getElementById(id);
 const el=(tag,txt,cls)=>{let n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n};
@@ -112,24 +134,30 @@ function link(path,line){
  n.href='https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/'+path.split('/').map(encodeURIComponent).join('/')+(line?'#L'+line:'');
  n.target='_blank';n.rel='noopener';return n
 }
-let selected='all',tests=false;
+let selected='all',tests=false,companions=false;
+for(const type of [...new Set(Object.values(others).flat().map(item=>item[1]))].sort()){
+ $('category').append(el('option',type))
+}
 for(let s of ['all',...new Set(data.map(row=>row[3]))]){
  let b=el('button');
  b.dataset.status=s;b.onclick=()=>{selected=s;update()};$('filters').append(b)
 }
-function view(showTests){
- tests=showTests;
+function view(mode){
+ tests=mode==='tests';companions=mode==='companions';
  for(const b of $('filters').children){
   const s=b.dataset.status;
-  const n=data.filter(r=>(s==='all'||r[3]===s)&&(!tests||r[5].some(file=>file[2].length))).length;
+  const n=data.filter(r=>(s==='all'||r[3]===s)&&(companions?!!others[r[1]]:!tests||r[5].some(file=>file[2].length))).length;
   b.textContent=s[0].toUpperCase()+s.slice(1)+'  '+n;
  }
- $('declarations').setAttribute('aria-pressed',!tests);
+ $('declarations').setAttribute('aria-pressed',!tests&&!companions);
+ $('companions').setAttribute('aria-pressed',companions);
+ $('category').hidden=$('bytes').hidden=$('companionNote').hidden=!companions;
+ $('order').options[0].textContent=companions?'Most files':'Most Silk files';
  $('tests').setAttribute('aria-pressed',tests);
- $('missingLabel').hidden=tests;$('locations').hidden=!tests;
- $('declarationNote').hidden=tests;$('testNote').hidden=!tests;
- $('order').options[1].textContent=tests?'Most tests':'Most declarations';
- $('search').placeholder=tests?'Find a package, test or source path':'Find a package, source path or declaration';
+ $('missingLabel').hidden=tests||companions;$('locations').hidden=!tests;
+ $('declarationNote').hidden=tests||companions;$('testNote').hidden=!tests;
+ $('order').options[1].textContent=companions?'Most identical copies':tests?'Most tests':'Most declarations';
+ $('search').placeholder=companions?'Find a package, path or Git object':tests?'Find a package, test or source path':'Find a package, source path or declaration';
  update()
 }
 function matchesLocation(row,stem,suites){
@@ -163,11 +191,21 @@ function table(file,entries){
 function label(n,plural){return n+' '+(String(n)==='1'?plural.slice(0,-1):plural)}
 function groupFor(r,unit){
  const group=el('details'),head=el('summary');
- head.append(el('span',r.s,'tag '+r.s),el('b',r.name),el('span',label(r.files.length,'files')+' · '+label(r.n,unit),'meta'));
+ head.append(el('span',r.s,'tag '+r.s),el('b',r.name),el('span',label(r.files.length,'files')+' · '+(companions?r.n+' identical':label(r.n,unit)),'meta'));
  group.append(head);
  group.ontoggle=()=>{
   if(!group.open||group.children.length>1)return;
   const a=el('article');group.append(a);a.append(link(r.path),el('p',r.dirs?'Vel directories · '+r.dirs:'No mapped directory · '+r.kind,'dim'));
+  if(companions){
+   const t=el('table'),head=el('tr');
+   head.append(el('th','Upstream path'),el('th','Identical in Vel'));t.append(head);
+   for(const [path,type,copy,oid] of r.files){
+    const row=el('tr'),src=el('td');
+    src.append(link(path),el('div',type+' · '+oid.slice(0,12),'dim'));
+    row.append(src,el('td',copy||'No identical copy','dim'));t.append(row)
+   }
+   a.append(t);return
+  }
   if(tests){
    if(r.suites){
     const list=el('details',undefined,'suites');
@@ -195,6 +233,15 @@ function update(){
  for(const [name,path,s,kind,dirs,all,suites] of data){
   if(selected!=='all'&&kind!==selected)continue;
   const wide=matches(name+' '+path+' '+dirs)||(tests&&matches(suites));
+  if(companions){
+   const type=$('category').value,content=$('bytes').value;
+   const files=(others[path]||[]).filter(row=>(!type||type===row[1])&&(!content||!!row[2]===(content==='same'))&&(wide||row.some(matches)));
+   if(files.length){
+    const n=files.filter(row=>row[2]).length;
+    totalFiles+=files.length;total+=n;rows.push({name,path,s,kind,dirs,files,n})
+   }
+   continue
+  }
   let files=[],n=0;
   for(const [file,decl,cases,stem] of all){
    const keep=wide||matches(file);
@@ -207,15 +254,22 @@ function update(){
  }
  const order=$('order').selectedIndex,unit=tests?'tests':'declarations';
  rows.sort((a,b)=>(order===0?b.files.length-a.files.length:order===1?b.n-a.n:0)||a.name.localeCompare(b.name));
- $('count').textContent=label(rows.length,'manifests')+' · '+label(totalFiles,'files')+' · '+label(total.toLocaleString('en'),unit);
+ $('count').textContent=label(rows.length,'manifests')+' · '+label(companions?totalFiles.toLocaleString('en'):totalFiles,'files')+' · '+(companions?total.toLocaleString('en')+' identical':label(total.toLocaleString('en'),unit));
  $('out').replaceChildren(...rows.map(r=>groupFor(r,unit)));
 }
-$('views').hidden=!hasTests;
-$('tests').onclick=()=>view(true);$('declarations').onclick=()=>view(false);
-$('search').oninput=update;$('locations').onchange=update;$('missing').onchange=update;$('order').onchange=update;view(false);
+$('views').hidden=!hasTests&&!hasOthers;
+$('tests').hidden=!hasTests;$('companions').hidden=!hasOthers;
+$('companions').onclick=()=>view('companions');
+$('category').onchange=$('bytes').onchange=update;
+$('tests').onclick=()=>view('tests');$('declarations').onclick=()=>view('declarations');
+$('search').oninput=update;$('locations').onchange=update;$('missing').onchange=update;$('order').onchange=update;view('declarations');
 </script></html>"""
 totals = f"{len(data):,} manifests · {len(sources):,} Silk files · {len(decl):,} public declaration lines"
 payload = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
 if args.tests:
     totals += f" · {len(tests):,} Silk test declarations"
-args.output.write_text(html.replace("TOTALS", totals).replace("=DATA;", "=" + payload + ";"), encoding="utf-8")
+if args.companions:
+    totals += f" · {sum(map(len, companions.values())):,} other tracked entries"
+other_payload = json.dumps(companions, separators=(",", ":")).replace("<", "\\u003c")
+html = html.replace("TOTALS", totals).replace("=OTHERS;", "=" + other_payload + ";")
+args.output.write_text(html.replace("=DATA;", "=" + payload + ";", 1), encoding="utf-8")

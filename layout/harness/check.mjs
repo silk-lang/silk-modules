@@ -154,6 +154,17 @@ function smoke() {
   assert.deepEqual(overflowFlex.sources[2].rects,[
     {x:0,y:0,width:40,height:20},{x:100,y:0,width:40,height:0}]);
   assert.deepEqual(overflowFlex.sources[4].rects,[{x:0,y:20,width:100,height:5}]);
+  const floatBands=invoke({fragmentation:columns,...doc(node(null),node(0,{height:5}),
+    node(0,{float:'right',width:42,height:55}),node(0,{display:'flow-root',width:70,height:32}))}).result;
+  assert.deepEqual(floatBands.sources[2].rects,[
+    {x:58,y:5,width:42,height:35},{x:158,y:0,width:42,height:20}]);
+  assert.deepEqual(floatBands.sources[3].rects,[
+    {x:100,y:20,width:70,height:20},{x:200,y:0,width:70,height:12}]);
+  const independent=invoke({fragmentation:columns,...doc(node(null),node(0,{height:10}),
+    node(0,{float:'left',width:20}),node(2,{height:12}),node(2,{breakBefore:'column',height:8}),
+    node(0,{height:15}))}).result;
+  assert.deepEqual(independent.sources[4].rects,[{x:100,y:0,width:20,height:8}]);
+  assert.deepEqual(independent.sources[5].rects,[{x:0,y:10,width:100,height:15}]);
   const continued=invoke({fragmentation:columns,...doc(node(null,{width:100}),
     node(0,{height:70,marginTop:5,marginBreak:'keep',boxDecorationBreak:'clone'}))}).result;
   assert.deepEqual(continued.sources[1].rects,[

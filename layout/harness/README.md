@@ -98,7 +98,12 @@ Block and flex flows support sequential slicing, continuation margins
 and some forced and avoided breaks. Edge breaks on nested flex items
 propagate to their container. An internal forced break can expand one
 flex item while parallel siblings continue independently. Overflowing
-children can add empty ancestor fragments in later frames. Fixed boxes repeat on pages,
+children can add empty ancestor fragments in later frames. Fixed-width
+block floats continue independently across frames. Their source break
+requests apply in normal flow. A following formatting context fits into
+the available inline interval or moves below the float. A measured leaf
+without line breaks moves intact and may exceed a fresh frame's height.
+Fixed boxes repeat on pages,
 including blank pages, with dimensions and scrollbars resolved against
 each page. In a column or region flow with no enclosing page, fixed boxes
 use the viewport once. Absolute boxes can span multiple frames and retain
@@ -131,9 +136,9 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 916 of 1,027 upstream spec and browser inputs.
-All 916 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 618 match and 92 are
+The current native adapter accepts 932 of 1,027 upstream spec and browser inputs.
+All 932 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 634 match and 76 are
 unsupported. Live Chromium comparisons match 297 of 317 fixtures, differ for
 one and exclude 19. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
