@@ -121,6 +121,19 @@ pub struct FunctionCode {
 pub struct ExtensionMark { units: usize, code: usize, routines: usize, values: usize, sites: u32 }
 
 pub struct FactorySource { pub name:u32,pub source:u32,pub offset:u32,pub length:u32,pub start:u32,pub end:u32 }
+// Disk caches are untrusted. Unlike built-in images these records never carry
+// slots, branch destinations, closure IDs, pointers or module indexes. Only
+// pure expression bytecode is portable between independently linked programs.
+// Control flow, binding layout and debugger metadata are always local.
+pub owned struct FragmentCache {
+  pub file:ByteBuf,
+  pub wire:ByteBuf,
+  pub start:u32,
+  pub size:u32,
+  pub hash:u32,
+  pub warm:bool,
+  cursor:usize,
+}
 pub owned struct Bytecode {
   // The VM fetches directly from the live vector: debugger callbacks can
   // append bytecode, invalidating a cached slice across script calls.
@@ -142,6 +155,7 @@ pub owned struct Bytecode {
   // File spans for host-installed CommonJS factories. A late require
   // appends a new batch with its own source and instruction offsets.
   pub factories:Vec<FactorySource>,
+  pub fragments:Vec<FragmentCache>,
 }
 
 impl Bytecode {
@@ -1549,12 +1563,159 @@ fn emit(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   return .Ok(true);
 }
 
+impl Bytecode {
+  pub fn cacheSource(self:&mut Self,file:ByteBuf,wire:ByteBuf,start:u32,size:u32,hash:u32,warm:bool)->Result<bool,AllocError>{
+    c:FragmentCache={file,wire,start,size,hash,warm};
+    return self.fragments.push(c);
+  }
+}
+
+fn cacheValue(out:&mut ByteBuf,bc:&Bytecode,v:Value)->Result<bool,AllocError>{
+  try word(out,(u32)v.tag);
+  if(v.tag==.String)return img.span(out,bc.strings.text(v.id));
+  if(v.tag==.Number){
+    bits:=f64ToBits(v.number);
+    try word(out,(u32)bits);
+    return word(out,(u32)(bits>>32));
+  }
+  return word(out,v.id);
+}
+
+fn portable(value:Value)->bool{
+  return value.tag==.Number || value.tag==.String || value.tag==.Boolean || value.tag==.Null;
+}
+
+fn readValue(e:&mut Builder,r:&mut img.Cursor)->Result<Value,AllocError>{
+  tag:=try r.next();
+  if(tag==(u32)Tag.String){
+    span:=try r.range();
+    return e.bc.strings.string(r.data[span.begin..span.end]);
+  }
+  x:=try r.next();
+  if(tag==(u32)Tag.Number){
+    y:=try r.next();
+    return .Ok(number(f64FromBits((u64)x | ((u64)y<<32))));
+  }
+  if(tag==(u32)Tag.Boolean && x<=1)return .Ok(boolean(x!=0));
+  if(tag==(u32)Tag.Null && x==0)return .Ok(item(.Null,0));
+  return .Err(.InvalidLayout);
+}
+
+// Keep only the outermost supported expression. A dependent expression can
+// still reuse any constant subtrees that it contains.
+fn recordExpression(e:&mut Builder,id:u32,which:usize,checkpoint:usize,first:u32)->Result<bool,AllocError>{
+  code:=e.bc.instructions.asSlice()[first..];
+  if(code.len==0 || code.len>256)return .Ok(false);
+  for(i:usize=0;i<code.len;i++){
+    ins:=code[i];
+    if(ins.op==.Constant){
+      if(!portable(e.bc.constants()[ins.x]))return .Ok(false);
+    }else if(ins.op==.Binary){
+      if(ins.y!=0 && !portable(e.bc.constants()[ins.y-1]))return .Ok(false);
+    }else if(ins.op!=.Unary)return .Ok(false);
+  }
+  c:=&mut e.bc.fragments.asMutSlice()[which];
+  out:=&mut c.wire;
+  out.truncate(checkpoint);
+  n:=e.tree[id];
+  try word(out,n.start-c.start);
+  try word(out,n.end-n.start);
+  try word(out,(u32)n.kind);
+  try word(out,(u32)code.len);
+  for(i:usize=0;i<code.len;i++){
+    ins:=code[i];
+    try word(out,(u32)ins.op | ((u32)(u16)ins.mode<<16));
+    try word(out,ins.source-c.start);
+    if(ins.op==.Constant)try cacheValue(out,e.bc,e.bc.constants()[ins.x]);
+    if(ins.op==.Binary){
+      try word(out,ins.y!=0 ? 1 : 0);
+      if(ins.y!=0)try cacheValue(out,e.bc,e.bc.constants()[ins.y-1]);
+    }
+  }
+  return .Ok(true);
+}
+
+fn readExpression(e:&mut Builder,id:u32,which:usize)->Result<bool,AllocError>{
+  c:=&mut e.bc.fragments.asMutSlice()[which];
+  r:img.Cursor={c.wire.asStr(),c.cursor};
+  if(r.at==r.data.len)return .Ok(false);
+  n:=e.tree[id];
+  if(try r.next()!=n.start-c.start || try r.next()!=n.end-n.start || try r.next()!=(u32)n.kind)return .Ok(false);
+  count:=try r.next();
+  if(count==0 || count>256 || (n.kind==Kind.Literal && count!=1))return .Err(.InvalidLayout);
+  depth:u32=0;
+  for(i:u32=0;i<count;i++){
+    bits:=try r.next();
+    source:=try r.next();
+    if(source<n.start-c.start || source>=n.end-c.start)return .Err(.InvalidLayout);
+    e.at=c.start+source;
+    mode:=(i32)(i16)(bits>>16);
+    op:=bits&65535;
+    if(op==(u32)Op.Constant && mode==0){
+      v:=try readValue(e,&mut r);
+      try e.constant(v);
+      depth++;
+    }else if(op==(u32)Op.Unary && depth>=1)try e.write(.Unary,mode,0,0);
+    else if(op==(u32)Op.Binary && depth>=1){
+      folded:=try r.next();
+      literal:u32=0;
+      if(folded==1){
+        v:=try readValue(e,&mut r);
+        try e.bc.values.push(v);
+        literal=(u32)e.bc.values.len();
+      }else if(folded==0 && depth>=2)depth--;
+      else return .Err(.InvalidLayout);
+      try e.write(.Binary,mode,0,literal);
+    }else return .Err(.InvalidLayout);
+  }
+  if(depth!=1)return .Err(.InvalidLayout);
+  c.cursor=r.at;
+  return .Ok(true);
+}
+
+fn cachedExpression(e:&mut Builder,id:u32)->Result<bool,AllocError>{
+  n:=e.tree[id];
+  if(n.kind!=Kind.Literal && n.kind!=Kind.Binary && n.kind!=Kind.Unary)return emitBody(e,id);
+  // CommonJS factories share a compilation and arrive in source order.
+  ranges:=e.bc.fragments.asSlice();
+  lo:usize=0;hi:=ranges.len;
+  while(lo<hi){
+    mid:=(lo+hi)/2;
+    if(ranges[mid].start<=n.start)lo=mid+1;
+    else hi=mid;
+  }
+  if(lo==0)return emitBody(e,id);
+  at:=lo-1;
+  if(n.end-ranges[at].start>ranges[at].size)return emitBody(e,id);
+  first:=e.pc();
+  if(ranges[at].warm){
+    constants:=e.bc.values.len();
+    match readExpression(e,id,at){
+      .Ok(hit)=>{if(hit)return .Ok(true);},
+      .Err(error)=>{
+        if(error!=.InvalidLayout)return .Err(error);
+        e.bc.instructions.truncate(first);
+        e.bc.values.truncate(constants);
+        limit:=ranges[at].wire.len();
+        e.bc.fragments.asMutSlice()[at].cursor=limit;
+        e.at=n.start;
+      },
+    }
+    return emitBody(e,id);
+  }
+  checkpoint:=ranges[at].wire.len();
+  try emitBody(e,id);
+  try recordExpression(e,id,at,checkpoint,first);
+  return .Ok(true);
+}
+
 fn emitPart(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   if (id == NO_NODE || e.depth >= 512) return .Err(.InvalidLayout);
   old := e.at;
   e.at = e.tree[id].start;
   e.depth++;
-  try emitBody(e, id);
+  if(e.bc.fragments.isEmpty())try emitBody(e,id);
+  else try cachedExpression(e,id);
   e.depth--;
   e.at = old;
   return .Ok(true);
@@ -2029,7 +2190,7 @@ fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError> {
 impl Bytecode {
   pub fn bundle(a: AllocRef) -> Self {
     bc: Self = { Vec<Instruction>.new(a), Vec<Value>.new(a), Vec<FunctionCode>.new(a), Strings.new(a),
-      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a) };
+      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a) };
     return bc;
   }
 
