@@ -13,6 +13,25 @@ vel run --backend=direct
 vel run --backend=llvm -O3
 ```
 
+## Additional native targets
+
+On macOS arm64 or x86-64, run `sh gpu/prepare.sh` with Xcode command line
+tools installed. This selects the matching pinned Dawn archive and links
+`build/gpu/libvel_dawn.dylib` with the Metal and IOSurface frameworks.
+
+On x86-64 Windows, run `python gpu/prepare_windows.py` from an x64 Visual
+Studio developer shell with the Windows SDK, Clang, LLD, tar and Python
+3.8 or newer on PATH. The script verifies pinned Dawn and DXC archives and
+writes `vel_dawn.dll`, `dxcompiler.dll` and `dxil.dll` to `build/gpu`.
+Keep these files together and include that directory on PATH at runtime.
+
+Run `vel run --target tests --backend=llvm -O3` from `gpu/webgpu/tests` for
+a native Metal or D3D12 check. The Linux host has cross-compiled both test
+entry points and all three Windows C translation units. Native Apple and
+Windows linking and GPU execution remain unverified.
+
+## Linux checks
+
 On hosts with Chromium's SwiftShader installation, select software Vulkan by setting `VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json` in the environment. The headless suite requires no display. For the optional window test, set `VEL_GPU_X11=1` on an isolated, unobscured 24-bit X11 screen such as Xvfb. The test maps an Xlib window, configures the swapchain, presents, verifies the color through XGetImage, and repeats after resizing.
 
 The [six WGSL workloads](shaders) and [reference PNGs](expected) come from `modules/lib/native/modules/gpu/webgpu/{examples/shaders,tests/pixels/expected}`. The [test driver](main.vel) uses the channel tolerance of 2 from Silk's `task_pixels.silk`. The triangle allows 48 edge pixels above tolerance, MSAA allows 128 and the other workloads allow zero. The test also reads all 4,096 compute values as little-endian 32-bit integers. Local SwiftShader runs matched five references byte for byte and had a maximum channel difference of 1 in MSAA.
@@ -23,6 +42,6 @@ The suite also checks invalid shader diagnostics, stale handles, invalid ranges,
 
 The [extension suite](webgpu/tests) tests device feature negotiation, persistent caching, asynchronous pipeline compilation and invalid external memory and fence descriptors. On Linux run it from `gpu/webgpu/tests` with `vel run --target tests --backend=direct -O3` or `--backend=llvm`. The two-device Metal IOSurface check and the Windows D3D12 entry point have only been cross-compiled. The [WebAssembly host allocator](webgpu/README.md#webassembly-host-memory) has separate Node checks for both backends.
 
-The current native build targets x86-64 Linux. Browser hosting and canvas surfaces, macOS and Windows provisioning, polling device creation, and complete Silk descriptor and diagnostics wrappers are still outstanding. The example uses SwiftShader for verification in this workspace. Throughput on physical GPUs and performance relative to Silk have not been established.
+The full pixel driver currently targets x86-64 Linux. Browser hosting and canvas surfaces, polling device creation, and complete Silk descriptor and diagnostics wrappers are still outstanding. The example uses SwiftShader for verification in this workspace. Throughput on physical GPUs and performance relative to Silk have not been established.
 
 The [benchmark package](bench) ports the five CPU workloads and provides an interleaved comparison against a local Silk release build. It checks the final storage bytes or every rendered channel before emitting a timing record.

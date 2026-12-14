@@ -74,11 +74,26 @@ void velInitCallbacks(WGPURequestAdapterCallbackInfo *a, WGPURequestDeviceCallba
 // A device can report an uncaptured error on a driver thread. Keep this
 // destination separate from synchronous request completions. A lost-device
 // callback is the final callback that may access this storage.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef SRWLOCK MailboxLock;
+static int lockInit(MailboxLock *lock) { InitializeSRWLock(lock); return 0; }
+static void lockEnter(MailboxLock *lock) { AcquireSRWLockExclusive(lock); }
+static void lockLeave(MailboxLock *lock) { ReleaseSRWLockExclusive(lock); }
+static void lockDestroy(MailboxLock *lock) { (void)lock; }
+#else
 #include <pthread.h>
+typedef pthread_mutex_t MailboxLock;
+static int lockInit(MailboxLock *lock) { return pthread_mutex_init(lock, NULL); }
+static void lockEnter(MailboxLock *lock) { pthread_mutex_lock(lock); }
+static void lockLeave(MailboxLock *lock) { pthread_mutex_unlock(lock); }
+static void lockDestroy(MailboxLock *lock) { pthread_mutex_destroy(lock); }
+#endif
 #include <stdlib.h>
 
 typedef struct {
-    pthread_mutex_t lock;
+    MailboxLock lock;
     Completion failure;
     uint32_t lost;
 } DeviceMailbox;
@@ -88,9 +103,9 @@ static void uncaptured(WGPUDevice const *d, WGPUErrorType error, WGPUStringView 
     (void)d;
     (void)unused;
     DeviceMailbox *m = data;
-    pthread_mutex_lock(&m->lock);
+    lockEnter(&m->lock);
     if (!m->failure.error && !m->lost) complete(&m->failure, NULL, 0, error, msg);
-    pthread_mutex_unlock(&m->lock);
+    lockLeave(&m->lock);
 }
 
 static void lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGPUStringView msg,
@@ -98,16 +113,16 @@ static void lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGPUStringVie
     (void)d;
     (void)unused;
     DeviceMailbox *m = data;
-    pthread_mutex_lock(&m->lock);
+    lockEnter(&m->lock);
     m->lost = reason;
     complete(&m->failure, NULL, reason, 0, msg);
-    pthread_mutex_unlock(&m->lock);
+    lockLeave(&m->lock);
 }
 
 void *velInitMailbox(WGPUDeviceDescriptor *descriptor) {
     DeviceMailbox *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
-    if (pthread_mutex_init(&m->lock, NULL) != 0) {
+    if (lockInit(&m->lock) != 0) {
         free(m);
         return NULL;
     }
@@ -120,13 +135,13 @@ void *velInitMailbox(WGPUDeviceDescriptor *descriptor) {
 }
 
 uint32_t velTakeFailure(DeviceMailbox *m, Completion *out) {
-    pthread_mutex_lock(&m->lock);
+    lockEnter(&m->lock);
     uint32_t status = m->lost ? 2 : m->failure.error ? 1 : 0;
     if (status) {
         *out = m->failure;
         m->failure.error = 0;
     }
-    pthread_mutex_unlock(&m->lock);
+    lockLeave(&m->lock);
     return status;
 }
 
@@ -134,9 +149,9 @@ uint32_t velTakeFailure(DeviceMailbox *m, Completion *out) {
 // be released. A failed request may deliver loss without a nonzero future.
 void velCloseMailbox(DeviceMailbox *m, WGPUInstance instance, uint64_t future) {
     for (;;) {
-        pthread_mutex_lock(&m->lock);
+        lockEnter(&m->lock);
         int delivered = m->lost != 0;
-        pthread_mutex_unlock(&m->lock);
+        lockLeave(&m->lock);
         if (delivered) break;
         if (future) {
             WGPUFutureWaitInfo wait = WGPU_FUTURE_WAIT_INFO_INIT;
@@ -146,6 +161,6 @@ void velCloseMailbox(DeviceMailbox *m, WGPUInstance instance, uint64_t future) {
             wgpuInstanceProcessEvents(instance);
         }
     }
-    pthread_mutex_destroy(&m->lock);
+    lockDestroy(&m->lock);
     free(m);
 }

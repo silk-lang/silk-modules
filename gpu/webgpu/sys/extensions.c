@@ -469,6 +469,7 @@ int32_t velWebgpuSharedFenceIsSignaled(WGPUSharedFence fence, uint64_t value) {
     int32_t fd = -1;
     void *handle = NULL;
     uint32_t type = velWebgpuSharedFenceExport(fence, &fd, &handle);
+    (void)type;
     (void)value;
 #ifndef _WIN32
     if (type == WGPUSharedFenceType_SyncFD) {
