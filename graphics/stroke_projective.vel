@@ -3,6 +3,7 @@
 import graphics.geometry as g { Point, Rect, Transform, point }
 import graphics.math as m
 import graphics.stroke_curve { Curve }
+import graphics.stroke_space_curve { StrokeCurve }
 import graphics.stroke_arcs as arcs
 import graphics.projective as proj { Homography, GeometryError }
 import graphics.vector_path { VectorPath, MOVE, LINE, QUAD, CUBIC, CLOSE, ARC }
@@ -102,7 +103,7 @@ fn unit(d: Point) -> Point {
 // Each edge retains both exact endpoint tangents. Subdivision points are
 // smooth, and only original segment boundaries can introduce joins.
 struct Sample { p: Point, d: Point, speed: f64, curvature: f64 }
-struct Edge { a: Sample, b: Sample, length: f64, corner: bool }
+struct Edge { a: Sample, b: Sample, length: f64, corner: bool, curved: bool }
 
 fn sample(p: Point, derivative: Point) -> Sample {
   speed := norm(derivative);
@@ -122,7 +123,7 @@ fn straight(edges: &mut Vec<Edge>, p: Point, q: Point) -> Result<bool, GeometryE
   a := sample(p, sub(q, p));
   b := a;
   b.p = q;
-  return push(edges, (Edge){ a, b, a.speed, true });
+  return push(edges, (Edge){ a, b, a.speed, true, false });
 }
 
 // Evaluate point and direction together so exact ellipses need only
@@ -159,7 +160,7 @@ fn refine(edges: &mut Vec<Edge>, c: &Curve, lo: f64, hi: f64,
     }
     if (certified) {
       length := step * (a.speed + 4.0 * mid.speed + b.speed) / 6.0;
-      return push(edges, (Edge){ a, b, length, lo == 0.0 });
+      return push(edges, (Edge){ a, b, length, lo == 0.0, true });
     }
   }
   if (depth >= 40 || center == lo || center == hi) return .Err(.AccuracyLimit);
@@ -287,7 +288,7 @@ fn directed(edges: &[Edge], index: usize, reverse: bool) -> Edge {
   b.d = opposite(b.d);
   a.curvature = -a.curvature;
   b.curvature = -b.curvature;
-  return (Edge){ a, b, e.length, edges[(i + 1) % edges.len].corner };
+  return (Edge){ a, b, e.length, edges[(i + 1) % edges.len].corner, e.curved };
 }
 
 fn side(out: &mut VectorPath, edges: &[Edge], closed: bool, reverse: bool, pen: Pen) -> Result<bool, GeometryError> {
@@ -350,8 +351,10 @@ fn dashed(out: &mut VectorPath, edges: &[Edge], closed: bool, pen: Pen,
   left := m.max(0.0, pattern[index] - phase);
   startsOn := closed && index % 2 == 0 && left > 0.0;
   visits: usize = 0;
+  uncertainty := 0.0;
   for (i: usize = 0; i < edges.len; i++) {
     e := edges[i];
+    if (e.curved) uncertainty = pen.tolerance * 0.00390625;
     atLength: f64 = 0.0;
     while (atLength < e.length) {
       if (visits >= LIMIT) return .Err(.AccuracyLimit);
@@ -370,13 +373,28 @@ fn dashed(out: &mut VectorPath, edges: &[Edge], closed: bool, pen: Pen,
         left = pattern[index];
         continue;
       }
-      take := m.min(left, e.length - atLength);
+      // A calibrated boundary within the arc-length error can move a
+      // cap along a smooth curve. At a sharp corner it may instead
+      // replace a join with a cap, so the requested accuracy is unknown.
+      distance := e.length - atLength;
+      if (uncertainty > 0.0 && m.abs(left - distance) <= uncertainty) {
+        if (i + 1 < edges.len && edges[i + 1].corner) {
+          before := e.b.d;
+          after := edges[i + 1].a.d;
+          if (dot(before, after) < 0.0 || 4.0 * pen.half * norm(sub(before, after)) > pen.tolerance * 0.03125)
+            return .Err(.AccuracyLimit);
+        } else if (i + 1 == edges.len && index % 2 == 1) {
+          // A gap ending at the end of a subpath creates no dot.
+          left = distance;
+        }
+      }
+      take := m.min(left, distance);
       end := atLength + take;
       if (end == atLength) return .Err(.AccuracyLimit);
       if (index % 2 == 0) {
         a := interpolate(e, atLength / e.length);
         b := interpolate(e, end / e.length);
-        try push(piece, (Edge){ a, b, take, e.corner && atLength == 0.0 });
+        try push(piece, (Edge){ a, b, take, e.corner && atLength == 0.0, e.curved });
       }
       left -= take;
       atLength = end;
@@ -453,6 +471,163 @@ fn emit(buffers: &mut Buffers, path: &VectorPath, out: &mut VectorPath, pen: Pen
   return .Ok(out.verbList().len > initial);
 }
 
+// The host determines width and dash lengths. Only the second transform
+// determines clipping and the device-space approximation budget.
+struct Space {
+  source: Homography, target: Homography, clip: Rect, tolerance: f64, clipped: bool
+}
+
+fn projectedRange(c: &StrokeCurve, s: &Space, a: f64, b: f64, x: f64, y: f64, z: f64) -> Point {
+  h := &s.source;
+  u := c.functional(a, b, h.xx, h.xy, h.xw);
+  v := c.functional(a, b, h.yx, h.yy, h.yw);
+  w := c.functional(a, b, h.wx, h.wy, h.ww);
+  lo := m.min(x * u.x, x * u.y) + m.min(y * v.x, y * v.y) + m.min(z * w.x, z * w.y);
+  hi := m.max(x * u.x, x * u.y) + m.max(y * v.x, y * v.y) + m.max(z * w.x, z * w.y);
+  work := m.abs(x) * m.max(m.abs(u.x), m.abs(u.y)) + m.abs(y) * m.max(m.abs(v.x), m.abs(v.y)) +
+    m.abs(z) * m.max(m.abs(w.x), m.abs(w.y));
+  return point(lo - ROUND * work, hi + ROUND * work);
+}
+
+fn outside(c: &StrokeCurve, s: &Space, a: f64, b: f64, x: f64, y: f64, z: f64, extent: f64) -> bool {
+  return projectedRange(c, s, a, b, x, y, z + extent * m.scaledLength(x, y)).y < 0.0;
+}
+
+fn quotientRadius(v: Point, pad: f64, lo: f64, hi: f64) -> f64 {
+  center := (v.x * 0.5 + v.y * 0.5) / (lo * 0.5 + hi * 0.5);
+  return ((v.y - v.x) * 0.5 + pad + m.abs(center) * (hi - lo) * 0.5) / lo + m.abs(center) * ROUND;
+}
+
+// Omit an infinite tail only if no part of its stroke envelope reaches
+// the clip, or the entire tail and its replacement cap project within
+// the remaining device tolerance.
+fn omitTail(c: &StrokeCurve, s: &Space, a: f64, b: f64, extent: f64, pending: bool, dashedPath: bool) -> bool {
+  h := &s.target;
+  r := s.clip;
+  if (outside(c, s, a, b, h.wx, h.wy, h.ww, extent) ||
+    outside(c, s, a, b, h.xx - r.xMin * h.wx, h.xy - r.xMin * h.wy, h.xw - r.xMin * h.ww, extent) ||
+    outside(c, s, a, b, r.xMax * h.wx - h.xx, r.xMax * h.wy - h.xy, r.xMax * h.ww - h.xw, extent) ||
+    outside(c, s, a, b, h.yx - r.yMin * h.wx, h.yy - r.yMin * h.wy, h.yw - r.yMin * h.ww, extent) ||
+    outside(c, s, a, b, r.yMax * h.wx - h.yx, r.yMax * h.wy - h.yy, r.yMax * h.ww - h.yw, extent)) return true;
+  if (dashedPath || !((c.weightAt(a) > 0.0 && !pending) || (b < 1.0 && c.weightAt(b) > 0.0))) return false;
+  scale := extent * c.weightRange(a, b).y;
+  w := projectedRange(c, s, a, b, h.wx, h.wy, h.ww);
+  pad := scale * m.scaledLength(h.wx, h.wy);
+  lo := w.x - pad;
+  hi := w.y + pad;
+  if (!(lo > 0.0) || !f64IsFinite(hi)) return false;
+  rx := quotientRadius(projectedRange(c, s, a, b, h.xx, h.xy, h.xw), scale * m.scaledLength(h.xx, h.xy), lo, hi);
+  ry := quotientRadius(projectedRange(c, s, a, b, h.yx, h.yy, h.yw), scale * m.scaledLength(h.yx, h.yy), lo, hi);
+  return 2.0 * m.scaledLength(rx, ry) <= s.tolerance * 0.125;
+}
+
+fn mappedSample(c: &StrokeCurve, t: f64, pen: Pen) -> Sample {
+  curvature := pen.join == JOIN_ARCS ? c.curvature(t) : 0.0;
+  return (Sample){ c.point(t), c.tangent(t), 0.0, curvature };
+}
+
+fn subdivideMapped(edges: &mut Vec<Edge>, c: &StrokeCurve, pen: Pen, a: f64, b: f64,
+  p: Sample, q: Sample, ra: f64, rb: f64, budget: f64, depth: u32) -> Result<bool, GeometryError> {
+  split := c.subdivisionError(a, b, pen.half, ra, rb);
+  if (split.error <= pen.tolerance * 0.0625 &&
+    (budget == 0.0 || c.lengthError(a, b) * c.offsetMetric(a, b, pen.half) <= budget * (b - a))) {
+    return push(edges, (Edge){ p, q, norm(sub(q.p, p.p)), a == 0.0, c.kind != LINE });
+  }
+  mid := (a + b) * 0.5;
+  if (depth >= 40 || mid == a || mid == b) return .Err(.AccuracyLimit);
+  round := split.middleKnown ? split.roundingMiddle : c.normalRounding(mid, pen.half);
+  center := mappedSample(c, mid, pen);
+  try subdivideMapped(edges, c, pen, a, mid, p, center, ra, round, budget, depth + 1);
+  return subdivideMapped(edges, c, pen, mid, b, center, q, round, rb, budget, depth + 1);
+}
+
+struct Contour { start: Point, drawn: bool, broken: bool, pending: bool }
+
+fn appendMapped(buffers: &mut Buffers, out: &mut VectorPath, c: &StrokeCurve, s: &Space, contour: &mut Contour,
+  pen: Pen, style: &Stroke, budget: f64, a: f64, b: f64, depth: u32) -> Result<bool, GeometryError> {
+  w := c.weightRange(a, b);
+  if (!g.isFinitePoint(w)) return .Err(.NumericLimit);
+  if (w.x <= 0.0) {
+    extent := pen.half * (pen.miter + 2.0) + pen.tolerance;
+    if (w.y <= 0.0 || (s.clipped && omitTail(c, s, a, b, extent, contour.pending, budget > 0.0))) {
+      try flush(buffers, out, pen, style, false, contour.start, contour.drawn, budget == 0.0);
+      contour.pending = true;
+      contour.drawn = false;
+      contour.broken = true;
+      return .Ok(false);
+    }
+    if (depth >= 40) return .Err(.AccuracyLimit);
+    mid := (a + b) * 0.5;
+    try appendMapped(buffers, out, c, s, contour, pen, style, budget, a, mid, depth + 1);
+    return appendMapped(buffers, out, c, s, contour, pen, style, budget, mid, b, depth + 1);
+  }
+  p := c.point(a);
+  if (!g.isFinitePoint(p)) return .Err(.NumericLimit);
+  if (!contour.drawn) {
+    if (contour.pending && budget > 0.0) return .Err(.AccuracyLimit);
+    contour.pending = false;
+    contour.start = p;
+    contour.drawn = true;
+  }
+  if (c.collapsed()) {
+    if (c.precisionError(a, b) > pen.tolerance * 0.015625) return .Err(.AccuracyLimit);
+    return .Ok(false);
+  }
+  if (!f64IsFinite(c.anchorError())) return .Err(.NumericLimit);
+  if (c.anchorError() > pen.tolerance * 0.015625) return .Err(.AccuracyLimit);
+  return subdivideMapped(&mut buffers.edges, c, pen, a, b, mappedSample(c, a, pen), mappedSample(c, b, pen),
+    c.normalRounding(a, pen.half), c.normalRounding(b, pen.half), budget, 0);
+}
+
+fn emitMapped(buffers: &mut Buffers, path: &VectorPath, out: &mut VectorPath, pen: Pen,
+  style: &Stroke, ignoreDashes: bool, s: &Space) -> Result<bool, GeometryError> {
+  initial := out.verbList().len;
+  buffers.edges.clear();
+  vs := path.verbList();
+  pts := path.pointList();
+  budget := 0.0;
+  if (!ignoreDashes && style.dashArray().len > 0 && vs.len > 0) {
+    budget = pen.tolerance * 0.00390625 / (f64)vs.len;
+    if (!(budget > 0.0)) return .Err(.AccuracyLimit);
+  }
+  current := point(0.0, 0.0);
+  start := current;
+  contour: Contour = {};
+  p: usize = 0;
+  for (i: usize = 0; i < vs.len; i++) {
+    v := vs[i];
+    if (v == MOVE || v == CLOSE) {
+      // Closing edges can return to the visible half-space even when
+      // the previous segment ended behind the eye.
+      if (v == CLOSE && (current.x != start.x || current.y != start.y)) {
+        c := StrokeCurve.mapped(Curve.line(current, start), &s.source);
+        try appendMapped(buffers, out, &c, s, &mut contour, pen, style, budget, 0.0, 1.0, 0);
+      }
+      try flush(buffers, out, pen, style, v == CLOSE && !contour.broken, contour.start, contour.drawn, ignoreDashes);
+      contour = (Contour){};
+      if (v == MOVE) {
+        start = pts[p];
+        p++;
+      }
+      current = start;
+      continue;
+    }
+    n: usize = v == LINE ? 1 : v == QUAD ? 2 : v == CUBIC ? 3 : 5;
+    end := pts[p + n - 1];
+    source: Curve = {};
+    if (v == LINE) source = Curve.line(current, end);
+    else if (v == QUAD) source = Curve.quad(current, pts[p], end);
+    else if (v == CUBIC) source = Curve.cubic(current, pts[p], pts[p + 1], end);
+    else source = Curve.ellipse(pts[p], pts[p + 1], pts[p + 2], pts[p + 3].x, pts[p + 3].y, current, end);
+    c := StrokeCurve.mapped(source, &s.source);
+    try appendMapped(buffers, out, &c, s, &mut contour, pen, style, budget, 0.0, 1.0, 0);
+    current = end;
+    p += n;
+  }
+  try flush(buffers, out, pen, style, false, contour.start, contour.drawn, ignoreDashes);
+  return .Ok(out.verbList().len > initial);
+}
+
 fn affine(h: &Homography) -> Result<Transform, GeometryError> {
   t := g.matrix(h.xx / h.ww, h.yx / h.ww, h.xy / h.ww, h.yy / h.ww, h.xw / h.ww, h.yw / h.ww);
   if (!g.isFiniteTransform(t)) return .Err(.NumericLimit);
@@ -516,11 +691,18 @@ impl Stroker {
   // rectangle need not lie on the stroke and can overestimate its extent.
   pub fn bounds(self: &mut Self, path: &VectorPath, style: &Stroke, transform: Transform,
     tolerance: f64, ignoreDashes: bool) -> Result<StrokeBounds, GeometryError> {
+    return self.measureAffine(path, style, transform, tolerance, ignoreDashes, .None);
+  }
+
+  fn measureAffine(self: &mut Self, path: &VectorPath, style: &Stroke, transform: Transform,
+    tolerance: f64, ignoreDashes: bool, space: Option<&Space>) -> Result<StrokeBounds, GeometryError> {
     if (!g.isFiniteTransform(transform)) return .Err(.InvalidInput);
     pen := try prepare(path, style, g.maxScale(transform), tolerance);
     if (style.width == 0.0) return .Ok((StrokeBounds){ .empty = true });
     self.scratch.clear();
-    try emit(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes);
+    if let .Some(s) = space {
+      try emitMapped(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes, s);
+    } else try emit(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes);
     points := self.scratch.pointList();
     if (points.len == 0) return .Ok((StrokeBounds){ .empty = true });
     first := try checkedPoint(transform, points[0], tolerance);
@@ -558,6 +740,35 @@ impl Stroker {
   // cross the eye plane even when every stroked edge lies in front.
   pub fn boundsProjective(self: &mut Self, path: &VectorPath, style: &Stroke, h: &Homography,
     tolerance: f64, ignoreDashes: bool) -> Result<StrokeBounds, GeometryError> {
+    return self.measureProjected(path, style, h, tolerance, ignoreDashes, .None);
+  }
+
+  // Construct offsets, caps and dash lengths in the host coordinate
+  // system. Project the returned outline with the second transform.
+  pub fn strokeInSpace(self: &mut Self, path: &VectorPath, style: &Stroke, source: &Homography,
+    target: &Homography, clip: Rect, tolerance: f64, out: &mut VectorPath) -> Result<bool, GeometryError> {
+    if (!source.isFinite() || !target.isFinite() || !g.isValidRect(clip) || !f64IsFinite(tolerance) || !(tolerance > 0.0))
+      return .Err(.InvalidInput);
+    isAffine := target.wx == 0.0 && target.wy == 0.0;
+    scale := 1.0;
+    if (isAffine) {
+      if (target.ww > 0.0) scale = g.maxScale(try affine(target));
+    } else scale = try proj.strokeScale(target, clip, tolerance);
+    pen := try prepare(path, style, scale, tolerance);
+    if (style.width == 0.0 || g.isEmptyRect(clip) || (isAffine && target.ww <= 0.0)) return .Ok(false);
+    s: Space = { *source, *target, clip, tolerance, true };
+    return emitMapped(&mut self.buffers, path, out, pen, style, false, &s);
+  }
+
+  pub fn boundsInSpace(self: &mut Self, path: &VectorPath, style: &Stroke, source: &Homography,
+    target: &Homography, tolerance: f64, ignoreDashes: bool) -> Result<StrokeBounds, GeometryError> {
+    if (!source.isFinite()) return .Err(.InvalidInput);
+    s: Space = { *source, *target, {}, tolerance, false };
+    return self.measureProjected(path, style, target, tolerance, ignoreDashes, .Some(&s));
+  }
+
+  fn measureProjected(self: &mut Self, path: &VectorPath, style: &Stroke, h: &Homography,
+    tolerance: f64, ignoreDashes: bool, space: Option<&Space>) -> Result<StrokeBounds, GeometryError> {
     if (!h.isFinite() || !f64IsFinite(tolerance) || !(tolerance > 0.0)) return .Err(.InvalidInput);
     empty: StrokeBounds = { .empty = true };
     budget := tolerance;
@@ -566,13 +777,15 @@ impl Stroker {
         try prepare(path, style, 1.0, budget);
         return .Ok(empty);
       }
-      return self.bounds(path, style, try affine(h), tolerance, ignoreDashes);
+      return self.measureAffine(path, style, try affine(h), tolerance, ignoreDashes, space);
     }
     for (iteration: u32 = 0; iteration < 64; iteration++) {
       pen := try prepare(path, style, 1.0, budget);
       if (style.width == 0.0) return .Ok(empty);
       self.scratch.clear();
-      try emit(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes);
+      if let .Some(s) = space {
+        try emitMapped(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes, s);
+      } else try emit(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes);
       region := try proj.strokeRegion(&self.scratch, h, budget);
       if (region.uncertain) {
         budget *= 0.25;
