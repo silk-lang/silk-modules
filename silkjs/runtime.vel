@@ -237,6 +237,12 @@ owned struct Object {
 // A mutable property table is needed only when script observes descriptors
 // or edits a builtin. Retain it for the lifetime of the realm.
 struct NativeFields { key: Link, object: u32 }
+// Keep the native call stack bounded when a function recursively calls
+// itself. A bare call needs only a continuation and the caller's slot base.
+const SELF_DEPTH: usize = 64;
+struct SelfCall { pc: u32, argc: u32 }
+struct SelfReturn { pc: u32, base: usize, top: usize, frames: usize }
+
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, inspected: bool, callee: u32, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
 enum Status : u8 { Pending, Evaluating, Completed, Failed, Released }
@@ -331,6 +337,7 @@ pub owned struct VM {
   activeGenerator: usize,
   callNames: [128]u32,
   callLimit: usize,
+  pendingSelf: SelfCall,
   // Guest errors may be materialized after the throwing frames unwind.
   faultDepth: usize,
   // Synchronous, read-only dispatch observation. The host lends its
@@ -3457,6 +3464,48 @@ fn spread(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> {
   return copyOwn(vm,into,source,undefined(),false);
 }
 
+// No activation on this path can expose its slots, argument list or
+// dynamic scope. Callee identity is checked again on every call so a
+// reassigned function or a closure from another outer scope still invokes
+// normally. Keep custom depth limits and instrumented frames on the native
+// path. The instruction budget is charged by the normal interpreter.
+fn deepSelfCalls(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value,AllocError> {
+  saved:=Vec<SelfReturn>.new(vm.a);
+  firstReceiver:=local.receiver;
+  active:=*f;
+  while (true) {
+    vm.pendingSelf.pc=NO_NODE;
+    value:=try execute(vm,&active,frame,local);
+    if (vm.fault!=.None) return .Ok(undefined());
+    pending:=vm.pendingSelf;
+    if (pending.pc!=NO_NODE) {
+      if (saved.len()>=4096) return .Ok(vm.fail(.Limit));
+      args:=vm.stack.len()-pending.argc;
+      resume: SelfReturn={pending.pc,local.base,args-1,vm.frames.len()};
+      try saved.push(resume);
+      local.base=vm.locals.len();
+      present:=pending.argc<f.params ? pending.argc : f.params;
+      if (present!=0) try vm.locals.pushSlice(vm.stack.asSlice()[args..args+present]);
+      if (present!=f.params) try vm.locals.pushRepeated(undefined(),f.params-present);
+      if (f.slots!=f.params) try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots-f.params);
+      if (f.selfSlot!=NO_NODE && f.selfSlot>=f.params)
+        vm.locals.asMutSlice()[local.base+f.selfSlot]=item(.Function,local.callee-1);
+      if (!f.arrow) local.receiver=(f.flags&ast.STRICT)!=0 ? undefined() : vm.global;
+      vm.stack.truncate(resume.top);
+      active.start=f.start;
+    } else {
+      resume:=match saved.pop() { .Some(v)=>v,.None=>{return .Ok(value);}, };
+      if (vm.frames.len()==resume.frames) vm.locals.truncate(local.base);
+      local.base=resume.base;
+      if (saved.isEmpty()) local.receiver=firstReceiver;
+      vm.stack.truncate(resume.top);
+      try vm.stack.push(value);
+      active.start=resume.pc;
+    }
+  }
+  return .Ok(undefined());
+}
+
 fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError> {
   // The function record is a caller-owned snapshot. Debugger callbacks
   // can grow the program table during execution without moving it.
@@ -3485,7 +3534,15 @@ fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
   if (f.selfSlot != NO_NODE && (!f.directArgs || f.selfSlot >= f.params))
     vm.locals.asMutSlice()[base+f.selfSlot] = callee;
   if ((f.flags & READS_NEW_TARGET) != 0) vm.locals.asMutSlice()[base+f.slots-1] = vm.newTarget;
-  result := try execute(vm, f, frame, &mut data);
+  result:=undefined();
+  if (vm.depth==SELF_DEPTH && vm.callLimit==128 && data.callee!=0 && f.transient &&
+      f.directArgs && f.params<=f.slots && !f.classInitializer &&
+      (f.flags&(ast.CONSTRUCTOR|ast.GENERATOR|ast.ASYNC|ASYNC_BODY|READS_NEW_TARGET|DEBUG_FRAME|img.NAMED))==0 &&
+      vm.instructionObserver==nullptr && !vm.debugChecked && vm.profileMask==0 && vm.interrupt==nullptr) {
+    nested:=deepSelfCalls(vm,f,frame,&mut data);
+    vm.pendingSelf.pc=0;
+    result=try nested;
+  } else result=try execute(vm,f,frame,&mut data);
   if (derived && vm.fault == .None && !reference(result) && result.tag != .Native) {
     if (result.tag != .Undefined) result = vm.fail(.TypeError);
     else if (data.receiver.tag == .Uninitialized) result = vm.fail(.ReferenceError);
@@ -6382,6 +6439,12 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         try msg.pushStr(" is not a function");
         detail := try vm.string(msg.asStr());
         vm.message = detail;
+      }
+      if (vm.depth==SELF_DEPTH && vm.pendingSelf.pc==NO_NODE && op==Op.Call &&
+          operands==1 && callee.tag==.Function && callee.id+1==local.callee &&
+          vm.handlers.len()==handlerBase && vm.resources.len()==resourceBase) {
+        vm.pendingSelf={pc,x};
+        return .Ok(undefined());
       }
       if ((mode&8)!=0 && callee.tag==.Native && callee.number==0 && eq(vm.program.strings.text(callee.id),"eval")) {
         source:=vm.arg(base,x,0);
