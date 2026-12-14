@@ -70,3 +70,9 @@ Create one `Realm.open(allocator, providerPath)` per VM, before creating the run
 - Async work uses pthreads. Thread-safe callbacks are delivered in bounded groups on the owning VM thread. The optional libuv build uses a real loop per addon. The bridge does not implement worker-thread isolates, async_hooks or AsyncLocalStorage propagation. Live native handles must be closed during cleanup. The scheduler uses immediate turns while referenced native work is active. Throughput and memory parity with the Silk implementation have not been established.
 
 The five original addon C fixtures and registration script retain the [SilkJS license](LICENSE.silkjs). Node headers and provenance are under [include](include/).
+
+To exercise the upstream addon sources as well, set `SILKJS_RUNTIME_TESTS`
+to the absolute path of `modules/silkjs/modules/runtime/tests` when running
+`runtime_tests.sh`. The harness compiles the addon fixtures and starts the
+selected CLI in fresh processes. The thread-safe function test checks
+teardown, abort, worker finalization and 2,000 promise checkpoints.

@@ -27,3 +27,8 @@ if [ "${LIBUV:-0}" = 1 ]; then
   # Shutdown must release a blocked producer even with an unreferenced queue.
   "$cli" -e 'require("../build/napi/async.node").threaded(()=>{},100000,true)'
 fi
+if [ -n "${SILKJS_RUNTIME_TESTS:-}" ]; then
+  for case_name in values threadsafe; do
+    "${NODE:-node}" "$SILKJS_RUNTIME_TESTS/napi-$case_name-smoke.cjs" "$cli"
+  done
+fi
