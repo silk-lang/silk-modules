@@ -269,6 +269,15 @@ Use `index.path` with compiled sheets or `index.matchesSelector` directly.
 using the same link storage. A relational selector can still change
 because of an ancestor, sibling or descendant.
 
+Use `silkui.aria.Numbers` for typed ranges or independently supplied
+numeric ARIA strings. `reflect` writes selector attributes into caller
+storage. Assign that slice to the identity and keep both buffers alive
+through matching. `publish` applies the numeric range and list position
+to the corresponding `Relations` entry for accessibility. Invalid strings
+remain selectable but expose no numeric value. Omitted bounds default
+to 0 and 100 without adding selector attributes. Explicit roles, radio
+groups, progress bars and range states participate in selector matching.
+
 ## Compiled sheets
 
 Use `silkui.sheets.Sheets.make` with reusable slot storage. A sheet ID
