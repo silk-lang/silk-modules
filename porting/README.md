@@ -15,7 +15,7 @@ Counts refer to manifests. A single package can include both an entire runtime a
 In the generated inventory, select a subsystem to see its outstanding work.
 Choose **Review unmapped tests** to sort its manifests by the number of
 named Silk tests that still need a reviewed Vel mapping. The complete tree
-has 2,773 reviewed mappings and 1,321 without a reviewed mapping. These
+has 2,845 reviewed mappings and 1,249 without a reviewed mapping. These
 counts measure review work. A test can already have an implementation under
 a different name. A package without tests can still have missing APIs.
 
