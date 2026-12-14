@@ -115,6 +115,17 @@ It routes messages, pins shared buffers and coordinates atomic waits and
 [worker locks](worker_locks.vel). The JS worker implementation loads on
 first use in the parent and during worker initialization.
 
+The [Navigator getters](builtins/navigator.vel) expose the host platform,
+Node user agent, default Intl language and hardware concurrency.
+`navigator.hardwareConcurrency` caches `os.availableParallelism()`, which
+reports the online CPU count from Vel's thread runtime. In native workers
+`navigator.locks` and `require('node:worker_threads').locks` expose the
+same manager. Its queue grants shared readers in order, honors exclusive
+writers, supports cancellation and releases locks on worker exit.
+`locks.query()` lists only the calling environment's requests. Local
+releases wake queued work through microtasks. Outstanding requests poll
+for remote releases and revocations on a one-millisecond timer.
+
 Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check isolation, transfer, cancellation, script and module entry,
 options, thread routing, CPU and stack controls, locks and file-backed Blob

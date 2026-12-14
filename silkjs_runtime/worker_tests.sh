@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 cli=${1:-.vel-cache/out/silkjs-native}
 "$cli" worker_tests.cjs
+"$cli" worker_lock_tests.cjs
 if [ "$#" -ge 2 ]; then
   for name in worker-entry worker-options worker-messaging worker-locks worker-resource-controls fs-public; do
     "$cli" "$2/$name-smoke.cjs"
