@@ -187,3 +187,10 @@ Use `MatchContext.make(limit)` to share a step budget across calls. `matchElemen
 For namespace-aware matching, set the `namespaceUri` field on elements and attributes, and set `MatchContext.namespaces` to a slice of `NamespaceBinding` values. The empty prefix defines a default for element selectors. It does not apply to unprefixed attributes. A logical pseudo-class such as `:is(.item)` has no implicit namespace restriction on its argument's subject, while `:is(*.item)` explicitly selects a type. The `id` field is the host's typed ID. An attribute named `id` can carry different text. [Selector tests](namespace_tests.vel) cover both cases.
 
 [Invalidation dependencies](dependencies.vel) include names in failed logical arms. `subjectKeys` and `dependencies` write to caller-provided buffers. Short buffers return `.None`. A positive key match still needs full selector matching.
+
+Use `ctx.matchElementRecorded(sel, path, &mut trace)` with a zero-initialized
+`MatchTrace` and stable host `node` IDs to track dynamic selector reads.
+`trace.watched()` records states and relative selectors even when matching
+fails. It combines reads on each of up to eight nodes without allocating.
+If `trace.watchOverflow` is set, use the aggregate `trace.reads` for
+conservative invalidation across the tree.
