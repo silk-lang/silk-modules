@@ -1,3 +1,8 @@
+import modules { pool, transport }
+import std.sync { Mutex, Arc, SyncAllocRef }
+import std.collections.bytes { ByteBuf }
+
+pub import codecs { encode, decode }
 pub import text { measure, Metrics }
 import effects { PaintEffect }
 import paths { Path }
@@ -187,4 +192,135 @@ pub fn rasterizeIcon(a: AllocRef, source: str, store: &mut Store, id: u32) -> Re
   pixels := try Vec<u32>.zeroed(a, width * height);
   if (!svg.renderWithAllocator(a, source, width, height, pixels.asMutSlice())) return .Ok(false);
   return store.setPixels(id, width, height, pixels.asSlice());
+}
+
+// A surface moves to the worker and back. Only stores created from the
+// attached pool allocator cross threads, and only the owner mutates them.
+owned struct Transfer { store: Store, ok: bool }
+owned struct Pending {
+  id: u32,
+  job: pool.ClaimHandle,
+  target: Arc<Mutex<Transfer>>,
+}
+
+pub owned struct Offload {
+  pool: pool.WorkPoolHandle,
+  group: u32,
+  wake: Option<Arc<transport.WakeHandle>>,
+  jobs: Vec<Pending>,
+  store: Store,
+}
+
+impl Offload {
+  pub fn make(workers: pool.WorkPoolHandle,group: u32,wake: Option<Arc<transport.WakeHandle>>) -> Self {
+    a:=workers.allocator().asAllocRef();
+    return {workers,group,wake,Vec<Pending>.new(a),Store.make(a)};
+  }
+
+  pub fn pending(self:&Self) -> bool { return !self.jobs.isEmpty(); }
+  pub fn wakesOnCompletion(self:&Self) -> bool { return match &self.wake { .Some(_)=>true,.None=>false }; }
+
+  fn finish(self:&mut Self,i:usize) -> Result<bool,AllocError> {
+    pending:=match self.jobs.swapRemove(i) { .Some(v)=>v,.None=>{return .Ok(false);} };
+    pending.job.runOrWait();
+    state:=pending.target.get().lock();
+    value:=state.getMut();
+    if let .Some(surface)=value.store.items.pop() { try self.store.items.push(surface); }
+    return .Ok(value.ok);
+  }
+  pub fn flushNode(self:&mut Self,id:u32) -> Result<bool,AllocError> {
+    for (i:usize=0; i<self.jobs.len(); i++) {
+      if (self.jobs.asSlice()[i].id==id) return self.finish(i);
+    }
+    return .Ok(false);
+  }
+  pub fn collect(self:&mut Self) -> Result<usize,AllocError> {
+    count:usize=0;
+    for (i:usize=0; i<self.jobs.len();) {
+      if (self.jobs.asSlice()[i].job.isDone()) {
+        if (!(try self.finish(i))) return .Err(.InvalidLayout);
+        count++;
+      } else i++;
+    }
+    return .Ok(count);
+  }
+  pub fn read(self:&mut Self,id:u32,x:i32,y:i32,w:usize,h:usize,out:&mut [u8]) -> Result<bool,AllocError> {
+    _:=try self.flushNode(id);
+    return .Ok(self.store.read(id,x,y,w,h,out));
+  }
+
+  // Text and cross-surface operations stay on the owner thread. Flushing
+  // only surfaces referenced by this batch preserves parallelism elsewhere.
+  pub fn submit(self:&mut Self,bytes:&[u8]) -> Result<bool,AllocError> {
+    stream:=Reader.from(bytes);
+    id:u32=0;
+    offload:=true;
+    while (stream.left()!=0) {
+      chunk:=stream.blob();
+      if (stream.bad) return .Err(.InvalidLayout);
+      cmd:=Reader.from(chunk);
+      op:=cmd.word();
+      target:=cmd.word();
+      if (cmd.bad) return .Err(.InvalidLayout);
+      if (target!=id) {
+        _:=try self.flushNode(target);
+        if (id!=0) offload=false;
+        id=target;
+      }
+      if (op==6 || target==0) offload=false;
+      if (op==9) {
+        offload=false;
+        _:=cmd.rect();
+        _:=cmd.number();
+        _:=cmd.rect();
+        _:=cmd.rect();
+        _:=cmd.transform();
+        _:=cmd.word();
+        source:=cmd.word();
+        if (cmd.bad) return .Err(.InvalidLayout);
+        _:=try self.flushNode(source);
+      }
+    }
+    if (!offload || id==0) {
+      if (!(try self.store.submit(bytes))) return .Err(.InvalidLayout);
+      return .Ok(false);
+    }
+    try self.jobs.reserve(self.jobs.len()+1);
+    a:=self.pool.allocator();
+    copy:=try ByteBuf.fromSlice(a.asAllocRef(),bytes);
+    cancel:=try transport.CancellationToken.make(a);
+    wake:Option<Arc<transport.WakeHandle>> = match &self.wake { .Some(w)=>.Some(w.clone()),.None=>.None };
+    transfer:Transfer={Store.make(a.asAllocRef()),false};
+    slot:=try Arc<Mutex<Transfer>>.new(a,Mutex<Transfer>.new(transfer));
+    {
+      guard:=slot.get().lock();
+      store:=&mut guard.getMut().store;
+      try store.items.reserve(1);
+      index:=self.store.find(id);
+      if let .Some(surface)=self.store.items.swapRemove(index) { try store.items.push(surface); }
+    }
+    worker:=slot.clone();
+    alloc:=a;
+    claimed:=self.pool.submit(self.group,cancel,wake,Closure.alloc(&mut alloc,move || {
+      lock:=worker.get().lock();
+      item:=lock.getMut();
+      item.ok=match item.store.submit(copy.asBytes()) { .Ok(ok)=>ok,.Err(_)=>false };
+    }));
+    job:=match claimed {
+      .Ok(v)=>v,
+      .Err(e)=>{
+        lock:=slot.get().lock();
+        if let .Some(surface)=lock.getMut().store.items.pop() { try self.store.items.push(surface); }
+        return .Err(e);
+      },
+    };
+    queued:Pending={id,job,slot};
+    try self.jobs.push(queued);
+    return .Ok(true);
+  }
+}
+impl Drop for Offload {
+  fn drop(self:&mut Self) {
+    for (i:usize=0;i<self.jobs.len();i++) self.jobs.asSlice()[i].job.runOrWait();
+  }
 }
