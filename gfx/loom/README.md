@@ -94,10 +94,11 @@ geometry and one material. The engine's shadow and post filters apply.
 Run `vel task graphics prepare` once on x86-64 Linux. With a Vulkan driver
 and an X11 display, run `vel task graphics demo` followed by a mode name.
 
-* `hybrid` opens the orbit scene with mood and finish swatches at top left.
+* `hybrid` pairs the orbit scene with a Loom sidebar. Its four buttons change
+  the material, backdrop, type weight and bevel depth.
 * `fullscreen` fills the window with the animated scene.
 * `viewer` starts the same model at rest with a matte finish.
-* `spatial` puts a clickable decimal counter on a tilted mesh.
+* `spatial` mounts a live Loom counter on a tilted mesh.
 * `poster` cycles the ink palette when clicked.
 
 Drag to orbit and scroll to zoom in the first three modes. Click the
@@ -129,6 +130,23 @@ surfaces share mesh depth. Overlays blend after postprocessing.
   applied or failed program. A static scene needs no animation tick
   for compilation. The compositor retains pipelines and skips texture
   uploads when the source and size are unchanged.
+
+## Hosting a Loom tree
+
+[Card](examples/card.vel) mounts a typed driver with `HostedUi.mount`.
+The caller supplies tree storage, layout scratch and a painting callback.
+Call `frame` with the current time, then `plane` to append the resulting
+pixels to the arena. Reuse the image generation while the component is
+idle. Pass the picker result to `pointer` to route events in local CSS
+coordinates. Call `resize` when the physical dimensions or scale change.
+
+For a sleeping event loop, use `wake` for worker replies and
+`nextDeadline` for timers. Check `hasRunnableWork` after a bounded
+`pump` or frame. Call `close` before replacing a component. An external
+loader can deliver resource outcomes via `resource`. The hosted mutation
+filter reports unsupported external stylesheet and font requests to the
+caller. See [the hosted tests](tests/hosted_tests.vel) for scheduling,
+virtual lists, resource events and worker shutdown.
 
 The launcher adapts the hybrid controls, viewer and spatial card.
 The original visual and throughput baselines have not been established.
