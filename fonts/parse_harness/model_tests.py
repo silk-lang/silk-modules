@@ -60,6 +60,16 @@ def fixtures(source):
     for group, names in GROUPS.items():
         path = source / f'modules/parse/src/generated_{group}_fixtures.silk'
         values = dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"', path.read_text(), re.S))
+        if group == 'misc_table':
+            def misc(name):
+                return bytes.fromhex(values[name].replace('\\x', ''))
+            yield 'misc-base', misc('hangingScripts') + misc('ideographicScripts') + misc('baseTable')
+            yield 'misc-meta', misc('simpleMeta')
+            yield 'misc-cpal', metric_fixtures.table(misc('gradientFont'), b'CPAL')
+            cv = metric_fixtures.table(misc('cvarFont'), b'cvar')
+            axes = metric_fixtures.table(misc('cvarFont'), b'fvar')[8:10]
+            yield 'misc-cvar', (axes + len(cv).to_bytes(4, 'big') + cv + misc('cvarScaledExpected')
+                                + misc('cvarRawExpected'))
         if group == 'variation':
             for table, aux in (("vazirmatnHvar","vazirmatnMaxp"), ("truncatedHvar","truncatedMaxp"),
                                ("notoVvar","notoMaxp"), ("amstelvarMvar",None), ("colrColr","colrFvar")):
@@ -84,6 +94,7 @@ def fixtures(source):
             for name, font in [('glyfDrawnBounds', 'vazirmatn'), ('cffDrawnBounds', 'notoSansJp'),
                                ('cff2DrawnBounds', 'verticalCff2')]:
                 yield name, raw(font) + raw(name)
+            yield 'misc-stat', metric_fixtures.table(raw('vazirmatn'), b'STAT')
             vorg = metric_fixtures.table(raw('vorgFont'), b'VORG')
             yield 'mixedVorg', raw('verticalCff2') + vorg + len(vorg).to_bytes(4, 'big')
         for name in names:
