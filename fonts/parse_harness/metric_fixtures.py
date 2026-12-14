@@ -1,0 +1,84 @@
+"""Small Fontations extended fixtures from test_font_builder.silk, built on demand."""
+from struct import pack, unpack_from
+
+
+def sfnt(tables):
+    out = bytearray(pack('>IH6x', 65536, len(tables)))
+    pos = 12 + len(tables) * 16
+    body = bytearray()
+    for tag, data in tables.items():
+        out += pack('>4s4xII', tag, pos + len(body), len(data))
+        body += data
+        body += bytes(-len(body) % 4)
+    return out + body
+
+
+def table(font, tag):
+    for i in range(unpack_from('>H', font, 4)[0]):
+        name, start, size = unpack_from('>4s4xII', font, 12 + 16 * i)
+        if name == tag:
+            return font[start:start + size]
+    raise ValueError(tag)
+
+
+def head(long=False):
+    return pack('>I14xH30xH2x', 65536, 1000, long)
+
+
+def header(n, vertical=False, extended=True):
+    return (pack('>I8h14x', 69632 if vertical else 65536, 800, -200, 50, 2000, -100, -100, 2000, 1)
+            + pack('>I' if extended else '>H', n))
+
+
+def records(advance, n, tail):
+    return (b''.join(pack('>Hh', advance + i % 100, -(i % 300)) for i in range(n))
+            + b''.join(pack('>h', -10 - i) for i in range(tail)))
+
+
+def offsets(long, first, last):
+    def item(n):
+        return pack('>I', n) if long else pack('>H', n // 2)
+    return item(0) * 2 + item(first) * 65535 + item(last)
+
+
+def gvar(long):
+    # Two tuples shift the composite (gid 1) and its child (gid 65536).
+    first = bytes.fromhex('0001000009 000d2000 00 04 14003c0000 04 0000000000')
+    second = bytes.fromhex('0001000009 00132000 00 07 2828282800640000 07 00000000000028ec')
+    locs = offsets(long, len(first), len(first) + len(second))
+    shared = 21 + len(locs)
+    return (pack('>IHHI3sHI', 65536, 1, 1, shared, b'\x01\0\x01', long, shared + 2)
+            + locs + pack('>H', 16384) + first + second)
+
+
+def outline_tables(long, legacy):
+    outline = bytes.fromhex('ffff0000000000500050 2002010000000000 '
+                            '000100000000005000500003000080808080000000500000ffb00000000000500000')
+    tables = {b'head': head(long), b'MAXP': pack('>I3s26x', 65536, b'\x01\0\x01'),
+              b'GLYF': outline, b'LOCA': offsets(long, 18, 52), b'HHEA': header(1),
+              b'HMTX': pack('>H131074x', 1000)}
+    if legacy:
+        tables.update({b'maxp': pack('>IH26x', 65536, 3),
+                       b'glyf': bytes.fromhex('000100000000000a000a000200000101010000000a000000000000000a00'),
+                       b'loca': pack('>IIII', 0, 0, 30, 30) if long else pack('>HHHH', 0, 0, 15, 15)})
+    return tables
+
+
+def fixtures():
+    wide = {b'head': head(), b'MAXP': bytes.fromhex('00005000011172'), b'HHEA': header(70000),
+            b'HMTX': records(1000, 70000, 2), b'VHEA': header(70000, True),
+            b'VMTX': records(1200, 70000, 2)}
+    legacy = {b'maxp': bytes.fromhex('000050000003'), b'hhea': header(2, False, False),
+              b'hmtx': records(500, 2, 1), b'vhea': header(2, True, False), b'vmtx': records(600, 2, 1)}
+    for n in range(6):
+        tables = wide | (legacy if n & 1 else {})
+        if n >= 2:
+            tables[b'glyf' if n < 4 else b'GLYF'] = b''
+        yield f'wideMetrics{n}', sfnt(tables)
+    for n in range(2):
+        yield f'wideOutline{n}', sfnt(outline_tables(bool(n), True))
+    for n in range(4):
+        tables = outline_tables(True, bool(n & 1))
+        tables.update({b'GVAR': gvar(bool(n & 2)), b'VHEA': header(1, True),
+                       b'VMTX': pack('>H131074x', 1200)})
+        yield f'wideGvar{n}', sfnt(tables)

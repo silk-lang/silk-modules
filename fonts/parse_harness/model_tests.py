@@ -7,6 +7,8 @@ import re
 import subprocess
 import tempfile
 
+import metric_fixtures
+
 ROOT = Path(__file__).resolve().parents[2]
 
 GROUPS = {
@@ -18,9 +20,18 @@ GROUPS = {
 
 
 def fixtures(source):
+    yield from metric_fixtures.fixtures()
     for group, names in GROUPS.items():
         path = source / f'modules/parse/src/generated_{group}_fixtures.silk'
         values = dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"', path.read_text(), re.S))
+        if group == 'model':
+            def raw(name):
+                return bytes.fromhex(values[name].replace('\\x', ''))
+            for name, font in [('glyfDrawnBounds', 'vazirmatn'), ('cffDrawnBounds', 'notoSansJp'),
+                               ('cff2DrawnBounds', 'verticalCff2')]:
+                yield name, raw(font) + raw(name)
+            vorg = metric_fixtures.table(raw('vorgFont'), b'VORG')
+            yield 'mixedVorg', raw('verticalCff2') + vorg + len(vorg).to_bytes(4, 'big')
         for name in names:
             yield name, bytes.fromhex(values[name].replace('\\x', ''))
 

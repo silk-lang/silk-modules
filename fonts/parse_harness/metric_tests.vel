@@ -1,13 +1,18 @@
 // Port of model_metrics_tests. Test the metric snapshot separately from the
 // raw HMTX/VMTX views, including the two possible sources of variable deltas.
+import fonts.directory { FontRef }
+import fonts.model_tables { Tables, TableProvider }
+import std.encoding.endian { readI64Be, writeU16Be }
+import std.collections.bytes { ByteBuf }
+import std.mem.layout { AllocError }
 import fonts.parse { Font, leftSideBearing }
 import fonts.glyf { glyphData }
 import fonts.glyph_sources { GlyphSources }
 import fonts.glyph_source_order { GlyphSourceOrder }
 import fonts.model_metrics { GlyphMetrics, Extents, ScaleF32, Scale26Dot6, fromBounds }
 import fonts.variation_store { Coords }
-import fonts.variations { verticalCount }
-import fonts.view { word, signedWord }
+import fonts.variations { verticalCount, statedOrigin }
+import fonts.view { word, signedWord, longWord }
 import std.text { eq }
 import std.mem.allocator { AllocRef }
 
@@ -152,9 +157,157 @@ fn origins(m: &mut GlyphMetrics) -> bool {
   return true;
 }
 
+struct Counter<'a> {
+  source: FontRef<'a>, vorg: str<'a>, reads: usize, masks: usize, wide: u64,
+}
+
+impl<'a> TableProvider for Counter<'a> {
+  fn read(self: &mut Self, tag: usize, output: &mut ByteBuf) -> Result<bool,AllocError> {
+    self.reads++;
+    bits: usize = match tag {
+      0x686d7478 => 1, 0x48564152 => 2, 0x56564152 => 4, 0x67766172 => 8,
+      0x676c7966 => 16, 0x6c6f6361 => 32, 0x4d564152 => 64, _ => 0
+    };
+    if ((self.masks & bits) != 0) return .Err(.OutOfMemory);
+    self.masks |= bits;
+    count: u64 = match tag {
+      0x4d415850 => 1, 0x48484541 => 256, 0x484d5458 => 65536,
+      0x56484541 => 16777216, 0x564d5458 => 4294967296, _ => 0
+    };
+    self.wide += count;
+    if (tag == 0x564f5247 && self.vorg.len != 0) return output.pushStr(self.vorg);
+    if let .Some(s) = self.source.tableData(tag) { return output.pushStr(s); }
+    return .Ok(false);
+  }
+}
+
+fn captured(a: AllocRef, f: Font, c: Coords, required: usize, mixed: bool) -> bool {
+  raw := match FontRef.at(f.data,0,.None) { .Ok(v) => v, .Err(_) => { return false; } };
+  counter: Counter = {raw,"",0,0,0};
+  if (mixed) {
+    n := f.data.len-4;
+    counter.vorg = f.data[n-longWord(f.data,n)..n];
+  }
+  tables := match Tables.forMetrics(a,&mut counter,&c) { .Ok(v) => v, .Err(_) => { return false; } };
+  before := counter.reads;
+  if ((counter.masks&1) == 0 || (counter.masks&required) != required || (required == 0 && (counter.masks&78) != 0)) return false;
+  view := match tables.view() { .Some(v) => v, .None => { return false; } };
+  for (k: usize = 0; k < 2; k++) {
+    font := match view.font() { .Some(v) => v, .None => { return false; } };
+    m := GlyphMetrics.new(a,font,c);
+    orig := GlyphMetrics.new(a,f,c);
+    if (m.global.numGlyphs != f.numGlyphs) return false;
+    if (mixed) {
+      y := match m.stated(1) { .Some(v) => v, .None => { return false; } };
+      if (y != (i64)statedOrigin(counter.vorg,1)*65536) return false;
+    }
+    if (f.numGlyphs == 70002 && (m.hAdvance(65536) != 1036.0f || m.vAdvance(65536) != 1236.0f)) return false;
+    for (i: usize = 0; i < f.numGlyphs; i++) {
+      if (required == 4) {
+        if (m.vAdvanceExact(i) != orig.vAdvanceExact(i)) return false;
+      } else if (m.hAdvanceExact(i) != orig.hAdvanceExact(i)) return false;
+    }
+  }
+  return counter.reads == before && counter.wide == 0x0101010101;
+}
+
+fn bearing(a: AllocRef, f: Font, tail: bool) -> bool {
+  count := f.numMetrics;
+  for (i: usize = tail ? count : 0; i < (tail ? f.numGlyphs : count); i++) {
+    data := match glyphData(&f,i) { .Some(v) => v, .None => { return false; } };
+    if (data.len == 0 || (!tail && signedWord(data,0) <= 0)) continue;
+    empty: Coords = {};
+    bytes := match ByteBuf.fromStr(a,f.hmtx) { .Ok(v) => v, .Err(_) => { return false; } };
+    target := signedWord(data,2)+17;
+    if (tail) {
+      original := GlyphMetrics.new(a,f,empty);
+      e := match original.extents(i) { .Some(v) => v, .None => { return false; } };
+      if (e.xBearing != (i64)signedWord(f.hmtx,count*4+2*(i-count))*65536) return false;
+      target = 0;
+      bytes.truncate(4*count);
+    } else writeU16Be(bytes.asMutBytes(),i*4+2,(u16)target);
+    changed := f;
+    changed.hmtx = bytes.asStr();
+    normal := GlyphMetrics.new(a,changed,empty);
+    loaded := GlyphMetrics.new(a,changed,location(1));
+    e := match normal.extents(i) { .Some(v) => v, .None => { return false; } };
+    e2 := match loaded.extents(i) { .Some(v) => v, .None => { return false; } };
+    return same(e,e2) && e.xBearing == (i64)target*65536;
+  }
+  return false;
+}
+
+fn drawn(a: AllocRef, f: Font, varied: bool, reference: bool) -> bool {
+  c := location(varied ? -16384 : 0);
+  m := GlyphMetrics.new(a,f,c);
+  if (f.numGlyphs == 0) return false;
+  start := f.data.len;
+  if (reference) {
+    if (f.numGlyphs*36 > start) return false;
+    start -= f.numGlyphs*36;
+  }
+  for (at: usize = 0; at < f.numGlyphs; at += 16) {
+    ids: [16]usize = {};
+    boxes: [16]Option<Extents<i64>> = {};
+    n := f.numGlyphs-at;
+    if (n > 16) n = 16;
+    for (i: usize = 0; i < n; i++) ids[i] = reference ? longWord(f.data,start+(at+i)*36) : at+i;
+    if (m.boxes(ids[..n],boxes[..]) != n) return false;
+    for (i: usize = 0; i < n; i++) {
+      e := match m.extents(ids[i]) { .Some(v) => v, .None => { return false; } };
+      if (match boxes[i] { .Some(v) => !same(e,v), .None => true }) return false;
+      if (reference) {
+        p := start+(at+i)*36;
+        expected: Extents<i64> = {readI64Be(f.data,p+4),readI64Be(f.data,p+12),readI64Be(f.data,p+20),readI64Be(f.data,p+28)};
+        if (!same(e,expected)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+fn extended(a: AllocRef, f: Font, m: &mut GlyphMetrics) -> bool {
+  if (f.numGlyphs == 70002) {
+    ids: [4]usize = {0,65535,65536,69999};
+    for (i: usize = 0; i < 4; i++) {
+      id := ids[i];
+      if (m.hAdvance(id) != (f32)(1000+id%100) || m.vAdvance(id) != (f32)(1200+id%100)) return false;
+    }
+    empty: Coords = {};
+    return m.hAdvance(70001) == 1099.0f && m.vAdvance(70001) == 1299.0f && m.hAdvance(70002) == 0.0f
+        && captured(a,f,empty,0,false);
+  }
+  if (f.numGlyphs != 65537) return false;
+  for (n: i32 = 0; n <= 2; n++) {
+    varied := GlyphMetrics.new(a,f,location(n*8192));
+    for (i: usize = 0; i < 2; i++) {
+      id: usize = i == 0 ? 65536 : 1;
+      e := match varied.extents(id) { .Some(v) => v, .None => { return false; } };
+      if (e.width != 80*65536 || e.height != 80*65536) return false;
+      if (f.gvar.len == 0) continue;
+      k := (f32)n*0.5f;
+      if (varied.hAdvance(id) != 1000.0f+(i == 0 ? 100.0f : 60.0f)*k
+          || varied.vAdvance(id) != 1200.0f+(i == 0 ? 60.0f : 0.0f)*k
+          || (f32)e.xBearing/65536.0f != (i == 0 ? 40.0f : 60.0f)*k) return false;
+    }
+    if (f.gvar.len == 0) break;
+  }
+  return true;
+}
+
 pub fn check(a: AllocRef, name: str, f: Font) -> bool {
   empty: Coords = {};
   m := GlyphMetrics.new(a,f,empty);
+  if (name.len >= 4 && eq(name[..4],"wide")) return extended(a,f,&mut m);
+  if (eq(name,"tinos") && (!bearing(a,f,false) || !drawn(a,f,false,false))) return false;
+  if (eq(name,"materialSymbols") && !bearing(a,f,true)) return false;
+  if (eq(name,"vazirmatn") && (!captured(a,f,empty,0,false) || !captured(a,f,location(0),0,false)
+      || !captured(a,f,location(-12288),2,false))) return false;
+  if (eq(name,"mplusVertical") && !captured(a,f,location(-16384),4,false)) return false;
+  if (eq(name,"mixedVorg")) return captured(a,f,location(-16384),4,true);
+  if (eq(name,"glyfDrawnBounds") || eq(name,"cffDrawnBounds") || eq(name,"cff2DrawnBounds")) {
+    return drawn(a,f,eq(name,"glyfDrawnBounds"),true);
+  }
   if let .Some(_) = m.extents(f.numGlyphs) { return false; }
   if (eq(name,"namesOnly")) {
     for (i: usize = 0; i < 8; i++) if let .Some(_) = m.extents(i) { return false; }
