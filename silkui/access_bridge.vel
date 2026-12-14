@@ -3,6 +3,8 @@
 import silkui as ui { NodeKind, TriState, Tree, Role, NONE }
 import silkui.role { activates }
 import silkui.runtime { Runtime }
+import silkui.document { Position }
+import std.text { eq }
 import silkui.access as access { AccessTree, Accessible, ActionOutcome, WINDOW_ID }
 import accesskit as ak { Node, Rect, TreeUpdate, TreeInfo, ActionRequest, ActionData, TextPosition, TextSelection }
 import screen_reader { Reader }
@@ -96,6 +98,21 @@ fn byteOffset(s: str, index: usize) -> usize {
   return s.len;
 }
 
+fn runPosition(snapshot: &AccessTree, p: Position) -> Option<TextPosition> {
+  n := match snapshot.node(p.node) { .Some(v)=>v,.None=>{return .None;} };
+  id := match access.runId(p.node,0) { .Some(v)=>v,.None=>{return .None;} };
+  return .Some({id,charIndex(snapshot.text(n.value),p.offset)});
+}
+
+fn documentPosition(snapshot: &AccessTree, tree: &Tree, p: TextPosition) -> Option<Position> {
+  if ((p.node >> 32) != 2) return .None;
+  id := (u32)p.node;
+  n := match snapshot.node(id) { .Some(v)=>v,.None=>{return .None;} };
+  live := match tree.view(id) { .Some(v)=>v,.None=>{return .None;} };
+  if (n.kind != .Text || n.generation != live.generation || !eq(snapshot.text(n.value),live.value)) return .None;
+  return .Some({id,byteOffset(live.value,p.characterIndex)});
+}
+
 fn appendNode(a: AllocRef, snapshot: &AccessTree, n: &Accessible, update: &mut TreeUpdate) -> Result<bool, AllocError> {
   role := accessRole(n.role);
   if (n.kind == NodeKind.Text && role == ak.Role.GenericContainer) role = ak.Role.Label;
@@ -139,37 +156,57 @@ fn appendNode(a: AllocRef, snapshot: &AccessTree, n: &Accessible, update: &mut T
   });
   if (n.live != ui.Live.Off) try node.setLive(n.live == ui.Live.Polite ? ak.Live.Polite : ak.Live.Assertive);
   b := n.bounds;
-  bounds := Rect.make(b.x, b.y, b.x + b.width, b.y + b.height);
+  scale := snapshot.scale();
+  bounds := Rect.make(b.x/scale, b.y/scale, (b.x+b.width)/scale, (b.y+b.height)/scale);
   try node.setBounds(bounds);
   child := n.firstChild;
   while (child != NONE) {
     try node.pushChild(child);
     child = match snapshot.node(child) { .Some(c) => c.nextSibling, .None => NONE };
   }
-  if (n.kind == NodeKind.Input) {
+  if (n.parent == WINDOW_ID && n.kind != .Input) {
+    node.addAction(.SetTextSelection);
+    if let .Some(range) = snapshot.selection() {
+      if let .Some(anchor) = runPosition(snapshot,range.anchor) {
+        if let .Some(focus) = runPosition(snapshot,range.focus) { try node.setTextSelection({anchor,focus}); }
+      }
+    }
+  }
+  if (n.kind == .Input || n.kind == .Text) {
     value := snapshot.text(n.value);
     try node.setValue(value);
-    node.addAction(.SetTextSelection);
-    if (!n.readOnly) {
-      node.addAction(.SetValue);
-      node.addAction(.ReplaceSelectedText);
-    }
     runId := match access.runId(n.id, 0) { .Some(id) => id, .None => { return .Ok(false); }, };
     try node.pushChild(runId);
-    anchor: TextPosition = { runId, charIndex(value, n.selection.anchor) };
-    focus: TextPosition = { runId, charIndex(value, n.selection.focus) };
-    try node.setTextSelection({ anchor, focus });
+    if (n.kind == .Input) {
+      node.addAction(.SetTextSelection);
+      if (!n.readOnly) {
+        node.addAction(.SetValue);
+        node.addAction(.ReplaceSelectedText);
+      }
+      anchor: TextPosition = { runId, charIndex(value, n.selection.anchor) };
+      focus: TextPosition = { runId, charIndex(value, n.selection.focus) };
+      try node.setTextSelection({ anchor, focus });
+    }
     run := Node.make(a, ak.Role.TextRun);
     try run.setValue(value);
     try run.setBounds(bounds);
     lengths := Vec<u8>.new(a);
+    starts := Vec<u8>.new(a);
+    inWord := false;
     for (i: usize = 0; i < value.len;) {
       start := i;
       i++;
       while (i < value.len && (value[i] & 192) == 128) i++;
+      c := value[start];
+      word := c>=128 || (c>='0' && c<='9') || ((c|32)>='a' && (c|32)<='z') || c=='_';
+      if (word && !inWord && lengths.len()<=255) try starts.push((u8)lengths.len());
+      inWord=word;
       try lengths.push((u8)(i - start));
     }
     try run.setCharacterLengths(lengths.asSlice());
+    if (!starts.isEmpty()) try run.setWordStarts(starts.asSlice());
+    widths := snapshot.widths(n.widths);
+    if (widths.len != 0 && widths.len == lengths.len()) try run.setCharacterWidths(widths);
     try update.push(runId, run);
   }
   return update.push(n.id, node);
@@ -181,6 +218,7 @@ pub fn publish(a: AllocRef, snapshot: &AccessTree, title: str, full: bool) -> Re
   if (full) update.tree = .Some({ .root = WINDOW_ID, .toolkitName = "Vel" });
   window := Node.make(a, ak.Role.Window);
   try window.setLabel(title);
+  if (snapshot.scale()!=1) try window.setTransform(ak.Affine.scale(snapshot.scale()));
   nodes := snapshot.nodes();
   if (nodes.len != 0) try window.pushChild(nodes[0].id);
   try update.push(WINDOW_ID, window);
@@ -224,6 +262,12 @@ pub fn dispatch(snapshot: &AccessTree, tree: &mut Tree, runtime: &mut Runtime, r
         .Some(data) => match data { .SetTextSelection(s) => s, _ => { return .Ok(.Unsupported); }, },
         .None => { return .Ok(.Unsupported); },
       };
+      if (n.parent==WINDOW_ID && n.kind != .Input) {
+        anchor := match documentPosition(snapshot,tree,selection.anchor) { .Some(v)=>v,.None=>{return .Ok(.Unavailable);} };
+        focus := match documentPosition(snapshot,tree,selection.focus) { .Some(v)=>v,.None=>{return .Ok(.Unavailable);} };
+        if (runtime.document.select(tree,{anchor,focus})) return .Ok(.Done);
+        return .Ok(.Unavailable);
+      }
       runId := match access.runId((u32)id, 0) { .Some(v) => v, .None => { return .Ok(.Unsupported); }, };
       if (selection.anchor.node != runId || selection.focus.node != runId) return .Ok(.Unsupported);
       value := snapshot.text(n.value);
