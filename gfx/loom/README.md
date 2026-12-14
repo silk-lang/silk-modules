@@ -66,6 +66,10 @@ This exercises device loss without a hardware failure.
   into the arena. Set `node.extrude.scale` in world units per CSS pixel.
   The default is 0.025. A changed width or axis rebuilds geometry. Reusing
   the same content at another pool offset keeps the mesh.
+* Use `tree.uiText3d(&outlines)` with
+  [text extracted from a laid-out UI](../extrude/README.md#text-from-a-laid-out-ui).
+  The arena copies the contours and glyph boundaries. They work with
+  multiple source fonts and survive changes to the canvas font.
 * `ReconciledFrame` composes parent transforms in insertion order. It
   accepts perspective or orthographic cameras, point and directional
   lights, post effects, primitive and instanced meshes, text, extruded SVG

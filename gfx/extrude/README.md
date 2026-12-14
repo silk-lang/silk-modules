@@ -12,3 +12,7 @@ Start with `ExtrudeConfig.defaults()`. Depth, XY scale and curve tolerance must 
 The [standalone test](../engine/example/main.vel) checks a rectangular path with a hole, a variable-weight font, slot replacement and the rendered counter of an O on both RGBA and BGRA canvases.
 
 The [shaping checks](../engine/example/shaped_tests.vel) use the bundled Roboto Flex and Amiri subsets. They also check color glyph diagnostics when the upstream Twitter Color Emoji subset is present in the adjacent modules checkout.
+
+## Text from a laid-out UI
+
+Pass a ready `silkui.Tree`, its `uiText.TextSystem` and a slice of `UiTextPlacement` to `extractUiTreeTextOutlines` or `extrudeUiTreeToPbrMesh`. Each placement associates a node with its retained paragraph, an optional pixel offset from the node bounds and a writing direction. The caller supplies the paragraphs so the extrusion follows line placement, including columns, justified text and initial letters. Vertical runs use the font treatment's upright setting. Hidden and fully clipped nodes are skipped. The function does not cut partially clipped outlines or apply CSS transforms.
