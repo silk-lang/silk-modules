@@ -36,3 +36,9 @@ Run `vel build --target ui-inspect-cli`, `vel build --target ui-inspect-mcp` and
 Drain `dispatchNext` between host reactions or use `state.beginNext` and `state.finishNext` when the host can cancel defaults. Call `state.observe` before clearing each batch of event records. Framing resumes when `afterFrame` or `afterFrameScene` confirms settlement. The latter accepts composed RGBA pixels and a pending flag. The first screenshot requests a fresh frame, and the server retains subsequent scenes for 120 frames after the most recent request. PNG encoding is synchronous. Hosts can supply declaration details, paint samples, style counters and timing data through [Protocol](../loom/retained_inspector.vel).
 
 For a live fixture, also build `vel build --target loom-host-tests` and run `python3 tools/inspect/test_clients.py .vel-cache/out --live` from the repository root. This check starts a local inbox tree and verifies MCP requests, click event delivery, node screenshots, waits and errors through the actual Unix socket.
+
+## Application extensions
+
+Register each extension's JSON description through `inspector.state.extensions.extend`. The [registry](../loom/retained_extensions.vel) advertises namespaced commands and topics in the hello response. It suspends reading a requesting peer while its handler is pending. Other peers continue independently. Call `inspector.serveExtension(id, &mut handler)` each turn to process requests, publish changed topics and deliver remote view batches. Frame boundaries release coalesced topic updates.
+
+[The notes example](../loom/retained_extension_tests.vel) includes a data panel and an interactive view. Its MCP integration test calls an extension tool before discovery. [The remote codec](remote.vel) borrows strings from the parsed document. Reuse the ID vector and stylesheet buffer after consuming each mutation, and the path vector after consuming each event.

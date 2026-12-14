@@ -170,11 +170,22 @@ def live(work):
         while not path.exists():
             assert app.poll() is None and time.monotonic() < until, "inbox host unavailable"
             time.sleep(.01)
+        # A call issued before tools/list discovers and forwards extension
+        # arguments. Reconnection preserves the application's extension state.
+        early = send([("tools/call", {"name": "notes_add", "arguments": {"text": "milk"}})])
+        assert json.loads(early[0]["result"]["content"][0]["text"])["count"] == 1
         replies = send(calls)
         assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
         assert replies[0]["result"]["serverInfo"]["name"] == "silk-ui-inspect"
         assert replies[1]["result"]["protocolVersion"] == "2025-06-18"
-        assert len(replies[2]["result"]["tools"]) == 28
+        tools = replies[2]["result"]["tools"]
+        assert len(tools) == 31
+        assert [x["name"] for x in tools[-3:]] == ["notes_count", "notes_list", "notes_add"]
+        assert tools[-1]["description"] == "Adds a note to the list."
+        assert tools[-1]["inputSchema"]["required"] == ["text"]
+        ext = send([("tools/call", {"name": name}) for name in ("notes_count", "notes_list")])
+        assert json.loads(ext[0]["result"]["content"][0]["text"])["count"] == 1
+        assert json.loads(ext[1]["result"]["content"][0]["text"])["items"] == [{"text": "milk"}]
         assert replies[-1]["error"]["code"] == -32602
         results = [r["result"] for r in replies[3:-1]]
         assert [r["isError"] for r in results] == [False] * 7 + [True, True], results
