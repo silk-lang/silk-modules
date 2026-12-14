@@ -97,7 +97,7 @@ point retains the plain `Transport` API for clients handling their own headers.
 Run `python3 silkjs_pm/registry_tests.py /path/to/silkjs` to test a temporary
 loopback registry with OpenSSL, including a cycle and offline cross-project reuse.
 
-The workspace loader recognizes array and object workspaces, component globs with `*` and `?`, simple `**` patterns and exclusions. It skips symbolic-link directories, node_modules and .git. The manifest editor preserves unrelated JSON source, edits production, development and optional dependency properties and removes emptied groups. It resolves and installs before publishing manifest edits. Each file is replaced atomically. A filesystem failure after installation can leave the lockfile, manifest and installed tree out of sync.
+The workspace loader recognizes array and object workspaces, compiled UTF-8 globs with `*`, `?`, recursive `**`, character classes, brace lists and order-independent exclusions. It skips symbolic-link directories, node_modules and .git. The manifest editor preserves unrelated JSON source, edits production, development and optional dependency properties and removes emptied groups. It resolves and installs before publishing manifest edits. Each file is replaced atomically. A filesystem failure after installation can leave the lockfile, manifest and installed tree out of sync.
 
 `installSelected` accepts the same parameters as `install` plus a boolean slice in importer order. Empty selects every member. A filtered install still resolves the entire lockfile, links only selected members, and keeps existing virtual-store entries for unselected consumers. The next unfiltered install removes obsolete store entries.
 
@@ -122,4 +122,4 @@ reuse and failure cleanup tests.
 
 ## Remaining scope
 
-The CLI still lacks full glob syntax and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks extended glob operators, brace ranges and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
