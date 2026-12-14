@@ -191,6 +191,31 @@ def live(work):
         assert json.loads(row[6]["text"])["node"]["id"] == 20
         assert row[7]["text"].startswith("Timed out after 200 ms")
         assert row[8]["text"] == "no node matches"
+
+        # The agent and editor reconnect independently between changes.
+        # Entry ids and target snapshots belong to the running app.
+        catalog = {tool["name"]: tool for tool in replies[2]["result"]["tools"]}
+        assert "ui_resolve" in catalog["ui_edits"]["description"]
+        assert "rebuilt" in catalog["ui_resolve"]["description"]
+
+        def tool(name, **args):
+            result = send([("tools/call", {"name": name, "arguments": args})])[0]["result"]
+            assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        tool("ui_set_style", node=20, style="padding-left: 20px")
+        tool("ui_comment", node=10, text="Bolder")
+        pending = tool("ui_edits", status="open")
+        [change] = pending["edits"]
+        [note] = pending["comments"]
+        assert change["target"]["named"]["name"] == "Archive"
+        assert change["before"] == "12px" and change["after"] == "20px"
+        answered = tool("ui_comment", text="Done in toolbar.silk", author="agent", reply=note["id"])
+        assert answered["entry"]["thread"] == [{"text": "Done in toolbar.silk", "author": "agent"}]
+        resolved = tool("ui_resolve", entries=[change["id"], note["id"]])
+        assert [e["status"] for e in resolved["entries"]] == ["resolved", "resolved"]
+        assert not resolved["entries"][0]["applied"]
+        assert tool("ui_edits", status="open")["open"] == 0
     finally:
         path.unlink(missing_ok=True)
         try:
