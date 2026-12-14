@@ -16,9 +16,11 @@ function capture(options) {
   return options === true || !!(options && options.capture);
 }
 function syncMask(node) {
-  let bits = node.type === "range" ? 1 << 7 : 0;
-  if (node.localName === "label" || (node.localName === "input" && (node.type === "checkbox" || node.type === "radio"))) bits |= 4;
+  let bits = node._onKey ? 1 << 7 : 0;
+  if (node.localName === "label" || node.localName === "button" || (node.localName === "input" &&
+      ["checkbox","radio","submit","reset","image"].includes(node.type))) bits |= 4;
   if (node._kind===2) bits |= (1<<11)|(1<<27);
+  if (node._kind===2 && node._handlers.some(h=>h.type==="change")) bits |= (1<<9)|(1<<10);
   if (node._editable) bits |= (1<<31)|(1<<10)|(1<<9)|(1<<7)|15;
   let active = bits;
   for (const listener of node._handlers) {
@@ -94,6 +96,7 @@ function send(target, type, x, y, extra) {
       while (end < before.length-start && end < after.length-start && before[before.length-1-end] === after[after.length-1-end]) end++;
       event.data = after.slice(start,after.length-end) || null;
       target._data = event.value;
+      target._hasValue = true;
     }
   }
   if (type === "input") target._tested=true;
@@ -101,8 +104,16 @@ function send(target, type, x, y, extra) {
     const states = statesFor(target, false);
     if (states !== target._controlStates) { target._controlStates = states; if (scopedSheets || (root && root._buildSheets)) refresh(); }
   }
-  if (type === "focus") focused = target;
-  if (type === "blur" && focused === target) focused = null;
+  if (type === "focus") {
+    focused=target;
+    if (target._kind===2) { target._focusValue=target.value; target._userEdited=false; }
+  }
+  if (type==="input" && extra && target._kind===2) target._userEdited=true;
+  if (type === "blur" && focused === target) {
+    focused=null;
+    if (target._userEdited && target._focusValue!==target.value) send(target,"change",x,y);
+    target._userEdited=false;
+  }
   for (let i = path.length - 1; i > 0 && !event.stopped; i--) deliver(event, path[i], 1, true);
   if (!event.stopped) {
     deliver(event, target, 2, true);
@@ -143,16 +154,23 @@ function activate(node, x, y, extra) {
   // Tentative activation is visible inside click handlers. On cancellation
   // restore the previously checked radio before returning to the caller.
   const before=toggle && control.checked;
+  const mixed=toggle && control.indeterminate;
+  if (mixed) control.indeterminate=false;
   const previous=radio && radioGroupPeers(control).find(n=>n.checked);
   if (toggle) control.checked=!before;
   if (send(node,"click",x,y,extra)) {
     if (toggle) control.checked=before;
+    if (mixed) control.indeterminate=true;
     if (previous) previous.checked=true;
     return true;
   }
   if (toggle) {
     send(control,"input",x,y);
     send(control,"change",x,y);
+  } else if (control?.type==="submit" || control?.type==="image") {
+    control.form?.requestSubmit(control);
+  } else if (control?.type==="reset") {
+    control.form?.reset();
   } else if (control?.localName === "label") {
     const target = labelTarget(control);
     if (target && !target.disabled) {
@@ -512,6 +530,19 @@ export class Node {
   get name() { return this._attrs.name || ""; }
   set name(value) { this.setAttribute("name",value); }
   get form() { return formOwner(this); }
+  get formNoValidate() { return this.hasAttribute("formnovalidate"); }
+  set formNoValidate(value) { this.toggleAttribute("formnovalidate",value); }
+  get labels() {
+    let top=this;
+    while (top.parentNode) top=top.parentNode;
+    const out=[];
+    const visit=node=>{
+      if (node.localName==="label" && labelTarget(node)===this) out.push(node);
+      for (const child of node.childNodes) visit(child);
+    };
+    visit(top);
+    return out;
+  }
   get multiple() { return this.hasAttribute("multiple"); }
   set multiple(value) { this.toggleAttribute("multiple",value); }
   get textContent() {
@@ -551,12 +582,16 @@ export class Node {
   set type(value) { this.setAttribute("type", value); }
   get hidden() { return this.hasAttribute("hidden"); }
   set hidden(value) { this.toggleAttribute("hidden", value); }
-  get checked() { return this.hasAttribute("checked"); }
+  get defaultChecked() { return this.hasAttribute("checked"); }
+  set defaultChecked(value) { this.toggleAttribute("checked",value); }
+  get checked() { return this._checked ?? this.defaultChecked; }
   set checked(value) {
     if (value && this.type==="radio") {
-      for (const peer of radioGroupPeers(this)) if (peer!==this && peer.checked) peer.removeAttribute("checked");
+      for (const peer of radioGroupPeers(this)) if (peer!==this && peer.checked) peer.checked=false;
     }
-    this.toggleAttribute("checked",value);
+    this._checked=!!value;
+    host.attribute(this._id,"checked",this._checked ? "" : null);
+    syncValidity(this,"checked");
   }
   setAttribute(name, value) {
     if (name === "className") name = "class";
@@ -571,6 +606,7 @@ export class Node {
     if (name==="value" && this._kind===2 && !this._hasValue && this.type!=="checkbox" && this.type!=="radio") this.data=text;
     if (name === "type" && this.localName === "input") syncMask(this);
     if (name === "contenteditable") syncEditing(this);
+    if (name==="checked" && this._checked!==undefined) host.attribute(this._id,"checked",this._checked ? "" : null);
     syncValidity(this,name);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
@@ -584,6 +620,7 @@ export class Node {
     host.attribute(this._id, name, null);
     if (name === "type" && this.localName === "input") syncMask(this);
     if (name === "contenteditable") syncEditing(this);
+    if (name==="checked" && this._checked!==undefined) host.attribute(this._id,"checked",this._checked ? "" : null);
     syncValidity(this,name);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,null);
   }
@@ -706,6 +743,17 @@ function lengthConstraint(node,key) {
 
 export class Input extends Node {
   constructor(tag="input") { super(2,tag); }
+  _reset() {
+    if (this.type==="checkbox" || this.type==="radio") {
+      this._checked=undefined;
+      this.indeterminate=false;
+      host.attribute(this._id,"checked",this.defaultChecked ? "" : null);
+    } else if (this.type==="file") this.files=[];
+    else {
+      this.value=this.defaultValue;
+      this._hasValue=false;
+    }
+  }
   get min() { return this._attrs.min || ""; }
   set min(value) { this.setAttribute("min",value); }
   get max() { return this._attrs.max || ""; }
@@ -737,7 +785,17 @@ function optionOwner(option) {
   return null;
 }
 export class OptionElement extends Node {
-  constructor() { super(0,"option"); }
+  constructor(text,value,defaultSelected=false,selected) {
+    super(0,"option");
+    if (text!==undefined) this.text=text;
+    if (value!==undefined) this.value=value;
+    if (defaultSelected) this.defaultSelected=true;
+    if (selected!==undefined) this._selectedState=!!selected;
+  }
+  get defaultSelected() { return this.hasAttribute("selected"); }
+  set defaultSelected(value) { this.toggleAttribute("selected",value); }
+  get label() { return this._attrs.label ?? this.text; }
+  set label(value) { this.setAttribute("label",value); }
   get value() { return this.getAttribute("value") ?? this.textContent.trim().replace(/\s+/g," "); }
   set value(value) { this.setAttribute("value",value); }
   get text() { return this.textContent; }
@@ -745,20 +803,53 @@ export class OptionElement extends Node {
   get index() { const p=optionOwner(this); return p ? p.options.indexOf(this) : -1; }
   get selected() {
     const owner=optionOwner(this);
-    return owner ? owner.selectedOptions.includes(this) : this.hasAttribute("selected");
+    return owner ? owner.selectedOptions.includes(this) : (this._selectedState ?? this.defaultSelected);
   }
   set selected(value) {
     const owner=optionOwner(this);
     if (owner && !owner.multiple && value) owner.selectedIndex=this.index;
     else {
-      this.toggleAttribute("selected",value);
+      this._selectedState=!!value;
+      host.attribute(this._id,"selected",value ? "" : null);
       if (owner) { owner._selected=true; updateControls(owner); }
     }
   }
 }
 
 export class SelectElement extends Node {
-  constructor() { super(0,"select"); }
+  constructor() { super(0,"select"); this.tabIndex=0; syncMask(this); }
+  get type() { return this.multiple ? "select-multiple" : "select-one"; }
+  get length() { return this.options.length; }
+  _reset() {
+    this._selected=false;
+    for (const opt of this.options) {
+      opt._selectedState=undefined;
+      host.attribute(opt._id,"selected",opt.defaultSelected ? "" : null);
+    }
+  }
+  _onKey(key) {
+    if (isControlDisabled(this)) return false;
+    const choices=this.options, old=this.selectedIndex;
+    if (!choices.length) return false;
+    const back=key==="ArrowUp" || key==="ArrowLeft" || key==="End";
+    const step=back ? -1 : 1;
+    const letter=key && key.length===1 ? key.toLowerCase() : "";
+    if (!letter && !["ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Home","End"].includes(key)) return false;
+    const start=key==="Home" ? 0 : key==="End" ? choices.length-1 : old+step;
+    for (let i=0;i<choices.length;i++) {
+      const index=letter ? (start+i)%choices.length : start+i*step;
+      const option=choices[index];
+      if (!option) break;
+      if (isControlDisabled(option) || (letter && !option.text.toLowerCase().startsWith(letter))) continue;
+      if (old!==index) {
+        this.selectedIndex=index;
+        send(this,"input",0,0);
+        send(this,"change",0,0);
+      }
+      break;
+    }
+    return true;
+  }
   get options() {
     const list=[];
     for (const child of this.childNodes) {
@@ -771,7 +862,7 @@ export class SelectElement extends Node {
   set size(n) { this.setAttribute("size",n); }
   get selectedOptions() {
     const items=this.options;
-    const selected=items.filter(c=>c.hasAttribute("selected"));
+    const selected=items.filter(c=>c._selectedState ?? c.defaultSelected);
     if (this.multiple) return itemList(selected);
     if (selected.length) return itemList([selected[selected.length-1]]);
     const first=!this._selected && this.size<=1 && items.find(c=>!isControlDisabled(c));
@@ -781,7 +872,12 @@ export class SelectElement extends Node {
   set selectedIndex(n) {
     this._selected=true;
     const options=this.options;
-    for (let i=0;i<options.length;i++) if (options[i].hasAttribute("selected")!==(i===n)) options[i].toggleAttribute("selected",i===n);
+    for (let i=0;i<options.length;i++) {
+      const value=i===n;
+      const item=options[i];
+      if ((item._selectedState ?? item.defaultSelected)!==value) host.attribute(item._id,"selected",value ? "" : null);
+      item._selectedState=value;
+    }
     if (this._controlStates) updateControls(this);
   }
   get value() { return this.selectedOptions[0]?.value ?? ""; }
@@ -790,15 +886,202 @@ export class SelectElement extends Node {
 
 export class FormElement extends Node {
   constructor() { super(0,"form"); }
-  get elements() {
-    const items=[];
-    visitAssociated(this,el=>items.push(el));
-    items.namedItem=name=>items.find(el=>el.id===name || el.name===name) || null;
-    return itemList(items);
-  }
+  get elements() { return formControls(this); }
   get length() { return this.elements.length; }
   get noValidate() { return this.hasAttribute("novalidate"); }
   set noValidate(value) { this.toggleAttribute("novalidate",value); }
+  get method() { return this._attrs.method || "get"; }
+  set method(value) { this.setAttribute("method",value); }
+  get action() { return this._attrs.action || ""; }
+  set action(value) { this.setAttribute("action",value); }
+  get target() { return this._attrs.target || ""; }
+  set target(value) { this.setAttribute("target",value); }
+  requestSubmit(submitter=null) {
+    if (submitter!==null) {
+      if (!["button","input"].includes(submitter.localName) || !["submit","image"].includes(submitter.type))
+        throw new TypeError("expected a submit button");
+      if (formOwner(submitter)!==this) throw formError("NotFoundError","submitter has a different form owner");
+    }
+    if (!this.noValidate && !submitter?.formNoValidate && !this.reportValidity()) return;
+    if (!send(this,"submit",0,0,{submitter}) && host.submitForm)
+      host.submitForm(this,new FormData(this,submitter));
+  }
+  submit() {
+    // Programmatic submission bypasses validation and the submit event.
+    if (host.submitForm) host.submitForm(this,new FormData(this));
+  }
+  reset() {
+    if (send(this,"reset",0,0)) return;
+    for (const child of this.elements) {
+      child._tested=false;
+      if (child._reset) child._reset();
+    }
+    updateControls(this);
+  }
+}
+
+export class ButtonElement extends Node {
+  constructor() { super(0,"button"); syncMask(this); }
+  get type() { return this._attrs.type==="button" || this._attrs.type==="reset" ? this._attrs.type : "submit"; }
+  set type(value) { this.setAttribute("type",String(value).toLowerCase()); }
+  get value() { return this._attrs.value || ""; }
+  set value(value) { this.setAttribute("value",value); }
+}
+export class ButtonInput extends Input {
+  constructor(type="button") { super(); this.type=type; }
+  get value() { return this._attrs.value || ""; }
+  set value(value) { this.setAttribute("value",value); }
+}
+export class HiddenInput extends Input {
+  constructor() { super(); this.type="hidden"; this.tabIndex=-1; }
+  get value() { return this._attrs.value || ""; }
+  set value(value) { this.setAttribute("value",value); }
+}
+export class CheckInput extends Input {
+  constructor(type="checkbox") { super(); this.type=type; this.indeterminate=false; }
+  _onKey(key) {
+    if (isControlDisabled(this)) return false;
+    if (key===" ") { this.click(); return true; }
+    if (this.type!=="radio") return false;
+    const step=key==="ArrowLeft" || key==="ArrowUp" ? -1 : key==="ArrowRight" || key==="ArrowDown" ? 1 : 0;
+    if (!step) return false;
+    const peers=radioGroupPeers(this).filter(c=>!isControlDisabled(c));
+    if (peers.length<2) return false;
+    const other=peers[(peers.indexOf(this)+step+peers.length)%peers.length];
+    other.focus();
+    other.click();
+    return true;
+  }
+}
+export class ColorInput extends Input {
+  constructor() { super(); this.type="color"; }
+  get value() { return this._data || "#000000"; }
+  set value(raw) {
+    this._hasValue=true;
+    this.data=formRules().sanitize(this,raw);
+  }
+}
+export class FileInput extends Input {
+  constructor() { super(); this.type="file"; this._files=itemList([]); }
+  get files() { return this._files; }
+  set files(value) {
+    const list=Array.from(value || []);
+    this._files=itemList(this.multiple ? list : list.slice(0,1));
+    if (this._controlStates) updateControls(this);
+  }
+  get value() { return this._files.length ? "C:\\fakepath\\"+this._files[0].name : ""; }
+  set value(raw) {
+    if (String(raw)!=="") throw formError("InvalidStateError","Only an empty value can clear a file input");
+    this.files=[];
+  }
+}
+export class OptGroupElement extends Node {
+  constructor() { super(0,"optgroup"); }
+  get label() { return this._attrs.label || ""; }
+  set label(value) { this.setAttribute("label",value); }
+}
+export class FieldSetElement extends Node {
+  constructor() { super(0,"fieldset"); }
+  get type() { return "fieldset"; }
+  get elements() { return formControls(this); }
+  checkValidity() { return true; }
+  reportValidity() { return true; }
+}
+export class LabelElement extends Node {
+  constructor() { super(0,"label"); }
+  get control() { return labelTarget(this); }
+  get form() { return this.control?.form || null; }
+}
+
+function attributeNumber(node,key,fallback) {
+  const text=node.getAttribute(key);
+  if (!text || !text.trim()) return fallback;
+  const n=Number(text);
+  return Number.isFinite(n) ? n : fallback;
+}
+function bounded(x,min,max) { return Math.min(max,Math.max(min,x)); }
+export class ProgressElement extends Node {
+  constructor() { super(0,"progress"); }
+  get max() { const n=attributeNumber(this,"max",1); return n>0 ? n : 1; }
+  set max(value) { this.setAttribute("max",Number(value)); }
+  get value() { return bounded(attributeNumber(this,"value",0),0,this.max); }
+  set value(value) { this.setAttribute("value",Number(value)); }
+  get position() { return this.hasAttribute("value") ? this.value/this.max : -1; }
+}
+export class MeterElement extends Node {
+  constructor() { super(0,"meter"); }
+  get min() { return attributeNumber(this,"min",0); }
+  set min(value) { this.setAttribute("min",Number(value)); }
+  get max() { return Math.max(this.min,attributeNumber(this,"max",1)); }
+  set max(value) { this.setAttribute("max",Number(value)); }
+  get value() { return bounded(attributeNumber(this,"value",0),this.min,this.max); }
+  set value(value) { this.setAttribute("value",Number(value)); }
+  get low() { return bounded(attributeNumber(this,"low",this.min),this.min,this.max); }
+  set low(value) { this.setAttribute("low",Number(value)); }
+  get high() { return bounded(attributeNumber(this,"high",this.max),this.low,this.max); }
+  set high(value) { this.setAttribute("high",Number(value)); }
+  get optimum() { return bounded(attributeNumber(this,"optimum",(this.min+this.max)/2),this.min,this.max); }
+  set optimum(value) { this.setAttribute("optimum",Number(value)); }
+}
+export class OutputElement extends Node {
+  constructor() { super(0,"output"); }
+  get type() { return "output"; }
+  get defaultValue() { return this._default ?? this.textContent; }
+  set defaultValue(value) {
+    if (this._default===undefined) this.textContent=String(value);
+    else this._default=String(value);
+  }
+  get value() { return this.textContent; }
+  set value(value) {
+    if (this._default===undefined) this._default=this.textContent;
+    this.textContent=String(value);
+  }
+  _reset() {
+    this.textContent=this.defaultValue;
+    this._default=undefined;
+  }
+}
+
+function formError(name,message) {
+  const error=new Error(message);
+  error.name=name;
+  return error;
+}
+function formControls(node) {
+  const items=[];
+  let top=node;
+  if (node.localName==="form") while (top.parentNode) top=top.parentNode;
+  const walk=parent=>{
+    for (const child of parent.childNodes) {
+      if ((control(child) || ["fieldset","object","output"].includes(child.localName)) &&
+          child.type!=="image" && (node.localName!=="form" || formOwner(child)===node)) items.push(child);
+      walk(child);
+    }
+  };
+  walk(top);
+  const namedItem=key=>{
+    if (!key) return null;
+    const matches=items.filter(el=>el.id===key || el.name===key);
+    if (!matches.length) return null;
+    if (matches.length===1) return matches[0];
+    const list=itemList(matches);
+    Object.defineProperty(list,"value",{
+      get() { return matches.find(el=>el.type==="radio" && el.checked)?.value ?? ""; },
+      set(value) {
+        const radio=matches.find(el=>el.type==="radio" && el.value===String(value));
+        if (radio) radio.checked=true;
+      }
+    });
+    return list;
+  };
+  items.namedItem=namedItem;
+  itemList(items);
+  for (const item of items) {
+    for (const key of [item.id,item.name]) {
+      if (key && !(key in items)) Object.defineProperty(items,key,{get:()=>namedItem(key)});
+    }
+  }
+  return items;
 }
 
 export class RangeInput extends Input {
@@ -964,13 +1247,14 @@ function validate(node, report) {
   return valid;
 }
 export class FormData {
-  constructor(form) {
+  constructor(form, submitter=null) {
     this._entries = [];
     if (!form) return;
     visitAssociated(form, node => {
       const name = node.getAttribute("name");
-      if (!name || isControlDisabled(node) || node.localName === "button") return;
-      if (node.type === "reset" || node.type === "submit" || node.type === "button") return;
+      if (!name || isControlDisabled(node)) return;
+      if (node.type === "reset" || node.type === "button") return;
+      if ((node.type === "submit" || node.type === "image") && node !== submitter) return;
       if ((node.type === "checkbox" || node.type === "radio") && !node.checked) return;
       if (node.localName==="select") {
         for (const option of node.selectedOptions) if (!isControlDisabled(option)) this.append(name,option.value);
@@ -1005,9 +1289,24 @@ export function createElement(tag, options) {
   tag = tag.toLowerCase();
   if (tag === "canvas") return new Canvas();
   if (tag === "select") return new SelectElement();
+  if (tag === "optgroup") return new OptGroupElement();
+  if (tag === "button") return new ButtonElement();
+  if (tag === "fieldset") return new FieldSetElement();
+  if (tag === "label") return new LabelElement();
+  if (tag === "output") return new OutputElement();
+  if (tag === "progress") return new ProgressElement();
+  if (tag === "meter") return new MeterElement();
   if (tag === "option") return new OptionElement();
   if (tag === "form") return new FormElement();
-  if (tag === "input" && options && options.type === "range") return new RangeInput();
+  if (tag === "input" && options) {
+    const type=options.type;
+    if (type==="range") return new RangeInput();
+    if (type==="checkbox" || type==="radio") return new CheckInput(type);
+    if (type==="color") return new ColorInput();
+    if (type==="file") return new FileInput();
+    if (type==="hidden") return new HiddenInput();
+    if (type==="button" || type==="submit" || type==="reset" || type==="image") return new ButtonInput(type);
+  }
   if (tag === "input" || tag === "textarea") {
     const node = new Input(tag);
     if (options && options.type) node.type = options.type;

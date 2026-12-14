@@ -224,7 +224,7 @@ function parseHTML(html, parent) {
       const node = createElement(tag);
       for (const [name, value] of attributes) node.setAttribute(name, value);
       const value = tag === "textarea" || tag === "title" ? decodeEntities(content) : content;
-      if (tag === "textarea") node.value = value;
+      if (tag === "textarea") node.defaultValue = value;
       else if (value) node.appendChild(createText(value));
       top().appendChild(node);
       continue;

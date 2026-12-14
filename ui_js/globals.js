@@ -1,6 +1,8 @@
 // Optional DOM globals. Register @silkui/core/globals only for applications
 // which mount a document, leaving ordinary core and worker realms untouched.
-import { Node, createElement, createText, createRange, activeElement, findById,
+import { Input, FormElement, SelectElement, OptionElement, OptGroupElement, ButtonElement,
+         FieldSetElement, LabelElement, ProgressElement, MeterElement, OutputElement, ValidityState,
+         Node, createElement, createText, createRange, activeElement, findById,
          mount, CSSStyleDeclaration, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint } from "@silkui/core";
 
 for (const name of ("display position flex-direction flex-wrap flex align-items align-self justify-content gap " +
@@ -50,6 +52,20 @@ const doc = {
 globalThis.window = globalThis;
 globalThis.document = doc;
 globalThis.Node = Node;
+globalThis.HTMLInputElement=Input;
+globalThis.HTMLTextAreaElement=Input;
+globalThis.HTMLFormElement=FormElement;
+globalThis.HTMLSelectElement=SelectElement;
+globalThis.HTMLOptionElement=OptionElement;
+globalThis.HTMLOptGroupElement=OptGroupElement;
+globalThis.HTMLButtonElement=ButtonElement;
+globalThis.HTMLFieldSetElement=FieldSetElement;
+globalThis.HTMLLabelElement=LabelElement;
+globalThis.HTMLProgressElement=ProgressElement;
+globalThis.HTMLMeterElement=MeterElement;
+globalThis.HTMLOutputElement=OutputElement;
+globalThis.ValidityState=ValidityState;
+globalThis.Option=OptionElement;
 globalThis.WheelEvent = class WheelEvent extends Event {};
 globalThis.TouchEvent = class TouchEvent extends Event {};
 
