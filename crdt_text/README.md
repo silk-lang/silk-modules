@@ -75,6 +75,8 @@ For in-memory history, `rich.version()` captures the persistent text root and th
 
 Run `vel task check crdt_text both` and `vel task optimized crdt_text both` at the repository root. [tests.vel](tests.vel) checks a flat byte model, concurrent typing in both directions, 320 deterministic mixed edits across three replicas, deletion across split fragments, stable carets, duplicated packets, bad ranges, exact wire bytes and a snapshot round trip followed by a new edit. The history test retains snapshots across extensions, 1,024 inserts at a single gap, complete deletion, restoration and further edits on a separate branch.
 
+[replica_tests.vel](replica_tests.vel) ports the seeded two-, three- and five-replica delivery schedules from Silk, the 3,000-step flat model and the 6,000-insert relabeling run. It also checks concurrent extended typing, overlapping marks, deletion across marked bytes and embedded data. Each randomized rich-text run compares all replicas' spans and the independent byte-by-byte reference calculation from `spansByScan()`.
+
 Run `vel task bench crdt_text both` to time 4,096 single-byte inserts with immediate remote replay, both at the end and at the midpoint. The two replicas and every packet are rebuilt for each sample.
 
 Local results compare the earlier Vel vector implementation with this version, using the same optimized benchmark and compiler. The table shows milliseconds, taking the median of five alternating runs on one CPU, each reporting the median of seven samples.

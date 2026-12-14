@@ -82,6 +82,7 @@ are separate from the offline suite.
 | [layout](layout/) | Block, flexbox, grid, sticky positioning, intrinsic measurement, line breaking and cached reflow |
 | [fonts](fonts/) | Parsing, shaping, variable fonts, fallback, persistent font index, discovery, TrueType, CFF/CFF2, color glyphs, raster and line caches |
 | [webfonts](webfonts/) | WOFF, WOFF2, SFNT and CSS font faces |
+| [web_url](web_url/) | URL parsing, relative resolution, IDNA, percent encoding and file paths shared by SVG and SilkJS |
 | [svg](svg/) | Static SVG, transforms, curves, paint, nested viewports, clipping, masks, filters, patterns, embedded images, text layout and CPU rasterization |
 | [loom](loom/) | HTML, components, navigation, controls, subscriptions, DOM hydration and updates, nested instances, event routing, window hosts, mirror, inspection, L0, Notes and DevTools |
 | [silkui](silkui/) | Headless tree, focus, keyboard and pointer interaction, event propagation, editing, transport, workers, virtual lists and [text rendering](silkui/TEXT.md) |

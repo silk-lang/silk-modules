@@ -18,7 +18,7 @@ const MAX_BYTES: i64 = 16 * 1024 * 1024;
 struct Atoms {
   aware: usize, enter: usize, position: usize, status: usize,
   leave: usize, drop: usize, finished: usize, selection: usize,
-  copy: usize, typeList: usize, uris: usize,
+  copy: usize, typeList: usize, uris: usize, incr: usize,
   properties: [2]usize,
 }
 
@@ -30,6 +30,8 @@ pub owned struct Drag {
   id: u32,
   accepts: bool,
   pending: bool,
+  incremental: bool,
+  incoming: ByteBuf,
   dropped: bool,
   time: usize,
   slot: usize,
@@ -83,13 +85,13 @@ fn parse(a: AllocRef, bytes: &[u8], paths: &mut Vec<ByteBuf>) -> Result<Vec<Byte
 
 impl Drag {
   pub fn make(a: AllocRef, x: &Api, d: *void) -> Self {
-    names: [13]str = { "XdndAware\0", "XdndEnter\0", "XdndPosition\0", "XdndStatus\0",
+    names: [14]str = { "XdndAware\0", "XdndEnter\0", "XdndPosition\0", "XdndStatus\0",
       "XdndLeave\0", "XdndDrop\0", "XdndFinished\0", "XdndSelection\0", "XdndActionCopy\0",
-      "XdndTypeList\0", "text/uri-list\0", "_VEL_DND_0\0", "_VEL_DND_1\0" };
-    v: [13]usize = {};
-    drag: Drag = { .alloc = a, .paths = Vec<ByteBuf>.new(a) };
+      "XdndTypeList\0", "text/uri-list\0", "_VEL_DND_0\0", "_VEL_DND_1\0", "INCR\0" };
+    v: [14]usize = {};
+    drag: Drag = { .alloc = a, .incoming = ByteBuf.new(a), .paths = Vec<ByteBuf>.new(a) };
     if (x.intern(d, &names, &mut v)) {
-      atoms: Atoms = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], { v[11], v[12] } };
+      atoms: Atoms = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[13], { v[11], v[12] } };
       drag.atoms = atoms;
     }
     return drag;
@@ -106,7 +108,7 @@ impl Drag {
     self.id = 0;
     self.source = 0;
     self.accepts = false;
-    self.pending = false;
+    self.endTransfer();
     self.dropped = false;
     self.paths.clear();
   }
@@ -159,7 +161,7 @@ impl Drag {
 
   pub fn expire(self: &mut Self, x: &Api, d: *void) {
     if (!self.pending || self.started.elapsed().asMs() < 2000) return;
-    self.pending = false;
+    self.endTransfer();
     self.accepts = false;
     if (self.dropped) { _ := self.finish(x, d); }
   }
@@ -216,39 +218,70 @@ impl Drag {
     return .None;
   }
 
-  pub fn receive(self: &mut Self, x: &Api, d: *void, id: u32, e: &RawEvent, followup: &mut Option<Event>) -> Option<Event> {
-    if (!self.pending || self.id != id || e.payload[0] != self.atoms.selection ||
-        e.payload[1] != self.atoms.uris || (u32)e.payload[3] != (u32)self.time) return .None;
-    property := self.atoms.properties[self.slot];
-    if (e.payload[2] != 0 && e.payload[2] != property) return .None;
+  fn endTransfer(self: &mut Self) {
     self.pending = false;
-    self.accepts = false;
-    if (e.payload[2] == property) {
-      actual: usize = 0;
-      count: usize = 0;
-      rest: usize = 0;
-      format: i32 = 0;
-      data: *u8 = nullptr;
-      result := unsafe { x.XGetWindowProperty(d, e.window, property, 0, MAX_BYTES / 4, 1, self.atoms.uris,
-        &mut actual, &mut format, &mut count, &mut rest, &mut data) };
-      if (result == 0 && data != nullptr) {
-        if (rest == 0 && actual == self.atoms.uris && format == 8) {
-          bytes: &[u8] = { .ptr = data, .len = count };
-          parsed := parse(self.alloc, bytes, &mut self.paths);
-          unsafe { _ := x.XFree(data); }
-          match parsed {
-            .Ok(paths) => {
-              if (paths.len() > 0) {
-                self.accepts = true;
-                if (self.dropped) *followup = self.finish(x, d);
-                return .Some(Event.FileDragEntered(id, self.point, paths));
-              }
-            },
-            .Err(_) => { self.paths.clear(); },
-          }
-        } else unsafe { _ := x.XFree(data); _ := x.XDeleteProperty(d, e.window, property); }
+    if (self.incremental) {
+      self.incremental = false;
+      self.incoming = ByteBuf.new(self.alloc);
+    }
+  }
+
+  // SelectionNotify starts a conversion. INCR senders wait for deletion
+  // of each property and finish with a zero-byte chunk. Decode only once
+  // so escapes, UTF-8 sequences and newlines can straddle chunks.
+  pub fn receive(self: &mut Self, x: &Api, d: *void, id: u32, e: &RawEvent, followup: &mut Option<Event>) -> Option<Event> {
+    if (!self.pending || self.id != id) return .None;
+    property := self.atoms.properties[self.slot];
+    if (e.kind == 28) {
+      if (!self.incremental || e.payload[0] != property || (u32)e.payload[2] != 0) return .None;
+    } else {
+      if (self.incremental || e.payload[0] != self.atoms.selection || e.payload[1] != self.atoms.uris ||
+          (u32)e.payload[3] != (u32)self.time || (e.payload[2] != 0 && e.payload[2] != property)) return .None;
+      if (e.payload[2] == 0) return self.reject(x, d);
+    }
+    actual: usize = 0;
+    count: usize = 0;
+    rest: usize = 0;
+    format: i32 = 0;
+    data: *u8 = nullptr;
+    result := unsafe { x.XGetWindowProperty(d, e.window, property, 0, MAX_BYTES / 4, 1, 0,
+      &mut actual, &mut format, &mut count, &mut rest, &mut data) };
+    if (result != 0 || data == nullptr) return self.reject(x, d);
+    if (rest == 0 && actual == self.atoms.incr && !self.incremental && format == 32 &&
+        (count == 0 || (count == 1 && unsafe { *((*usize)data) } <= (usize)MAX_BYTES))) {
+      self.incremental = true;
+      self.started = Instant.now();
+      unsafe { _ := x.XFree(data); _ := x.XFlush(d); }
+      return .None;
+    }
+    if (rest != 0 || actual != self.atoms.uris || format != 8 || count > (usize)MAX_BYTES - self.incoming.len()) {
+      unsafe { _ := x.XFree(data); _ := x.XDeleteProperty(d, e.window, property); }
+      return self.reject(x, d);
+    }
+    bytes: &[u8] = { .ptr = data, .len = count };
+    if (self.incremental && count > 0) {
+      appended := self.incoming.pushBytes(bytes);
+      unsafe { _ := x.XFree(data); _ := x.XFlush(d); }
+      if let .Err(_) = appended { return self.reject(x, d); }
+      self.started = Instant.now();
+      return .None;
+    }
+    parsed := parse(self.alloc, self.incremental ? self.incoming.asBytes() : bytes, &mut self.paths);
+    unsafe { _ := x.XFree(data); }
+    self.endTransfer();
+    if let .Ok(paths) = parsed {
+      if (paths.len() > 0) {
+        if (self.dropped) *followup = self.finish(x, d);
+        return .Some(Event.FileDragEntered(id, self.point, paths));
       }
     }
+    return self.reject(x, d);
+  }
+
+  fn reject(self: &mut Self, x: &Api, d: *void) -> Option<Event> {
+    self.endTransfer();
+    self.accepts = false;
+    self.paths.clear();
     if (self.dropped) return self.finish(x, d);
     return .None;
   }
