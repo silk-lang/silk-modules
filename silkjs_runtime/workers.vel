@@ -1,3 +1,5 @@
+import worker_profiles { Controls }
+import silkjs { RuntimeAllocator }
 import cpu
 import routing { Endpoint }
 // Only owned bytes travel between isolates. The allocator and the shared
@@ -23,6 +25,7 @@ pub fn allocator() -> AllocRef { return memory.syncAllocRef().asAllocRef(); }
 
 owned struct Mail {
   endpoint: Endpoint,
+  controls: Controls,
   incoming: Vec<ByteBuf>,
   outgoing: Vec<ByteBuf>,
   cancelled: bool,
@@ -38,6 +41,7 @@ pub owned struct Job {
   mode: Mode,
   track: bool,
   stackMB: f64,
+  limit: usize,
   channel: Arc<Mutex<Mail>>,
 }
 
@@ -55,7 +59,7 @@ owned struct Parent {
 
 pub owned struct Workers {
   entry: *fn(Job) -> i32,
-  endpoint: Endpoint,
+  endpoints: Vec<Endpoint>,
   children: Vec<Child>,
   parent: Option<Parent>,
 }
@@ -92,11 +96,12 @@ impl Workers {
       link: Parent = { j.id,try ByteBuf.fromStr(a,j.config.asStr()),j.channel.clone() };
       parent=.Some(link);
     }
-    endpoint:=match &parent {
-      .Some(p)=>{ guard:=p.channel.get().lock(); guard.get().endpoint.clone() },
-      .None=>try Endpoint.root(memory.syncAllocRef()),
-    };
-    out: Workers = { entry, endpoint, Vec<Child>.new(a), parent };
+    endpoints:=Vec<Endpoint>.new(a);
+    if let .Some(p)=&parent {
+      guard:=p.channel.get().lock();
+      try endpoints.push(guard.get().endpoint.clone());
+    }
+    out: Workers = { entry, endpoints, Vec<Child>.new(a), parent };
     return .Ok(out);
   }
 
@@ -111,13 +116,17 @@ impl Workers {
     if(eq(format,"module")) mode=Mode.Module;
     if(eq(format,"commonjs")) mode=Mode.Script;
     try self.children.reserve(1);
-    endpoint:=try self.endpoint.child();
+    if(self.endpoints.isEmpty()) try self.endpoints.push(try Endpoint.root(memory.syncAllocRef()));
+    endpoint:=try self.endpoints.asSlice()[0].child();
     id:=endpoint.id;
-    shared: Mail = { endpoint, Vec<ByteBuf>.new(a), Vec<ByteBuf>.new(a), false, false };
+    shared: Mail = { endpoint, Controls.new(sync), Vec<ByteBuf>.new(a), Vec<ByteBuf>.new(a), false, false };
     channel := try Arc<Mutex<Mail>>.new(sync,Mutex<Mail>.new(shared));
     size:=args.arg(vm,6).number;
     if (!(size>=1 && size<=4096)) size=4;
-    job: Job = { id,file,code,config,mode,args.arg(vm,5).number!=0,size,channel.clone() };
+    maxMB:=args.arg(vm,7).number;
+    budget: usize=~(usize)0;
+    if (maxMB>=0 && maxMB<4294967296.0) budget=(usize)(maxMB*1048576.0);
+    job: Job = { id,file,code,config,mode,args.arg(vm,5).number!=0,size,budget,channel.clone() };
     handle := match spawnWithStack<Job,i32>(sync,job,self.entry,(usize)(size*1048576.0)) {
       .Ok(v)=>v, .Err(_)=>{guard:=channel.get().lock();guard.get().endpoint.close(); return .Ok(undefined());},
     };
@@ -144,9 +153,23 @@ impl Workers {
 impl NativeHost for Workers {
   fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
     op := vm.asText(args.arg(vm,0));
+    if (eq(op,"statistics")) {
+      info:=ByteBuf.new(allocator());
+      if let .Some(job)=&self.parent {
+        guard:=job.channel.get().lock();
+        try guard.get().controls.statistics(vm,&mut info);
+      } else {
+        controls:=Controls.new(memory.syncAllocRef());
+        try controls.statistics(vm,&mut info);
+      }
+      return vm.string(info.asStr());
+    }
     if (eq(op,"cpu")) return cpu.report(vm,cpu.measure(false));
     if (eq(op,"lock") || eq(op,"next") || eq(op,"route") || eq(op,"share") || eq(op,"take") || eq(op,"register"))
-      return self.endpoint.dispatch(vm,args);
+      {
+        if(self.endpoints.isEmpty()) try self.endpoints.push(try Endpoint.root(memory.syncAllocRef()));
+        return self.endpoints.asSlice()[0].dispatch(vm,args);
+      }
     if (eq(op,"start")) return self.start(vm,args);
     if let .Some(job)=&self.parent {
       if (eq(op,"id")) return .Ok(number((f64)job.id));
@@ -162,6 +185,12 @@ impl NativeHost for Workers {
       if (self.children.asSlice()[i].id!=(usize)id.number) continue;
       if (eq(op,"poll")) return self.poll(i,vm);
       guard := self.children.asSlice()[i].channel.get().lock();
+      if (eq(op,"profile") && !guard.get().done) {
+        request:=args.arg(vm,2).number;
+        kind:=args.arg(vm,3).number;
+        if (!(request>0 && request<=4294967295.0 && kind>=1 && kind<=6)) return .Ok(boolean(false));
+        return .Ok(boolean(try guard.getMut().controls.add((u32)request,(u32)kind)));
+      }
       if (eq(op,"usage")) return cpu.report(vm,guard.get().usage);
       if (eq(op,"stop")) { guard.get().endpoint.cancel(); guard.getMut().cancelled=true; }
       if (eq(op,"post") && !guard.get().done)
@@ -172,10 +201,13 @@ impl NativeHost for Workers {
   }
 }
 
-fn interrupt(context: usize, vm: &VM) -> bool {
+fn interrupt(context: usize, vm: &mut VM) -> bool {
   channel:=unsafe { &*(*const Mutex<Mail>)context };
   guard:=channel.lock();
-  return guard.get().cancelled;
+  m:=guard.getMut();
+  if (m.cancelled) return true;
+  if let .Err(_)=m.controls.service(vm,&mut m.outgoing) { return true; }
+  return false;
 }
 
 impl Job {
@@ -188,6 +220,24 @@ impl Job {
   }
 
   pub fn run(self: &Self, a: AllocRef, builtins: &[Builtin], slots: &mut [Extension],
+      types: &mut dyn TypeParser, error: &mut ByteBuf) -> Result<i32,AllocError> {
+    if(self.limit==~(usize)0) return self.execute(a,builtins,slots,types,error);
+    memoryOwner:=try RuntimeAllocator.make(memory.syncAllocRef());
+    memoryOwner.setLimit(self.limit);
+    {
+      guard:=self.channel.get().lock();
+      guard.getMut().controls.ledger=.Some(memoryOwner.observe());
+    }
+    result:=self.execute(memoryOwner.allocator(),builtins,slots,types,error);
+    if (memoryOwner.stats().limitRejections!=0) {
+      error.clear();
+      self.fail("ERR_WORKER_OUT_OF_MEMORY");
+      return .Ok(1);
+    }
+    return result;
+  }
+
+  fn execute(self: &Self, a: AllocRef, builtins: &[Builtin], slots: &mut [Extension],
       types: &mut dyn TypeParser, error: &mut ByteBuf) -> Result<i32,AllocError> {
     file := self.file.asStr();
     code := ByteBuf.new(a);
@@ -206,7 +256,8 @@ impl Job {
     };
     types.release();
     // Job owns the channel for the duration of the nested runtime.
-    unsafe { rt.setInterrupt((usize)self.channel.asPtr(),&interrupt); }
+    unsafe { rt.setWorkerService((usize)self.channel.asPtr(),&interrupt); }
+    rt.setStepLimit(~(u64)0);
     rt.setTrackUnmanagedFds(self.track);
     rt.setCallDepth(self.stackMB>=4 ? 128 : (usize)(self.stackMB*32));
     while (true) {

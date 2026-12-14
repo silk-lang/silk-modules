@@ -135,13 +135,19 @@ file exporter remains unimplemented.
 
 Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check isolation, transfer, cancellation, script and module entry,
-options, thread routing, CPU and stack controls, locks and file-backed Blob
+options, thread routing, CPU and stack controls, heap limits, live CPU and
+allocation profiles, heap snapshots, locks and file-backed Blob
 behavior against the original tests. Omit the second argument for the
 standalone isolation test. Portable and embedded hosts still provide local
 MessageChannel, MessagePort, receiveMessageOnPort and clone/transfer marks.
 
-Current limitations include worker profiling, heap limits, remote inspector
-sessions, shared environment updates, full port lifecycle and bidirectional
+[Worker profiling](worker_profiles.vel) runs requests on the owner VM during
+instruction budget checks. This permits sampling and snapshots while a guest
+loop stays busy. The old-generation size option limits the worker's total VM
+allocation budget. The reported heap space sizes describe a unified heap.
+The young-generation and code-range options are reported without independent
+space budgets. Other limitations include remote inspector sessions, shared
+environment updates, full port lifecycle and bidirectional
 transfers, and browser stream transfers. The parent and child use bounded
 polling to service thread messages. CPU usage is sampled at worker turns
 and sends. The JS call limit scales with the configured stack up to the
