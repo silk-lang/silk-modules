@@ -86,6 +86,15 @@ async function species() {
   const child = p.then()
   check(child instanceof Sub, true)
   check(await child, 41)
+  p.constructor = {[Symbol.species]:function Custom(init) {
+    const cap = Promise.withResolvers()
+    init(cap.resolve, cap.reject)
+    cap.promise.custom = true
+    return cap.promise
+  }}
+  const own = p.then()
+  check(own.custom, true)
+  check(await own, 41)
   p.constructor = {[Symbol.species]:function Duplicate(init) {
     init(() => {}, () => {})
     init(() => {}, () => {})
