@@ -252,6 +252,13 @@ struct Shadow { slot: u32, at: usize, next: usize }
 enum Status : u8 { Pending, Evaluating, Completed, Failed, Released }
 struct ModuleState { frame: usize, previous: u32, next: u32, linked: bool, namespace: Value, meta: Value, privateValue: Value, state: Status, error: RuntimeError, thrown: Value }
 
+// Source metadata is stored once per compiled script. IDs refer to the
+// pinned string pool, so a frame snapshot never borrows script memory.
+struct DynamicSource {
+  start:u32, end:u32, id:u32, path:u32, source:u32, line:u32, column:u32, importer:u32,
+}
+struct Site { start:u32, moduleId:u32, offset:u32, active:bool }
+struct SiteInfo { id:u32, path:u32, name:u32, line:u32, column:u32 }
 pub owned struct VM {
   a: AllocRef,
   pub program: Bytecode,
@@ -345,8 +352,13 @@ pub owned struct VM {
   generators: Vec<Activation>,
   activeGenerator: usize,
   callNames: [128]u32,
+  sites: [129]Site,
+  sources:Vec<DynamicSource>,
+  pub scriptScope:Value,
+  pub scriptImport:Value,
   callLimit: usize,
   pendingSelf: SelfCall,
+  recursiveSites:Vec<SelfReturn>,
   // Guest errors may be materialized after the throwing frames unwind.
   faultDepth: usize,
   pub interruptedBySignal:bool,
@@ -489,7 +501,7 @@ impl VM {
       .pinnedValues = Registry.new(), .pendingOwner = .None,
       .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a), .pendingBodies = Vec<Waiting>.new(a), .images = Vec<img.Layout>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
-      .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128,
+      .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
       .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
@@ -2916,7 +2928,17 @@ fn named(s: str, list: str) -> bool {
   return false;
 }
 
+inline fn globalTarget(vm:&VM)->Value {
+  if(vm.scriptScope.tag==.Object && vm.sites[vm.depth].moduleId==NO_NODE)return vm.scriptScope;
+  return vm.global;
+}
 fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Result<Value,AllocError> {
+  if(vm.scriptScope.tag==.Object && vm.sites[vm.depth].moduleId==NO_NODE){
+    scope:=vm.scriptScope;
+    if(vm.name(key,"globalThis"))return .Ok(scope);
+    if(try hasProperty(vm,scope,key))return read(vm,scope,key,false);
+    if(vm.fault!=.None)return .Ok(undefined());
+  }
   if (vm.debugScope.tag!=.Undefined) {
     scope:=vm.debugScope;
     if (try hasProperty(vm,scope,key)) return read(vm,scope,key,false);
@@ -2937,7 +2959,7 @@ fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Result<Value,AllocError> 
 // existing setter may have a throwing getter, and the RHS may already
 // have changed the global environment.
 fn globalStore(vm: &mut VM, atom: u32, value: Value) -> Result<bool,AllocError> {
-  obj := vm.global;
+  obj := globalTarget(vm);
   key := item(.String,atom);
   if (vm.field(obj,key) >= vm.objects.asSlice()[obj.id].fields.len()) {
     text := vm.program.strings.text(atom);
@@ -3664,7 +3686,6 @@ fn spread(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> {
 // normally. Keep custom depth limits and instrumented frames on the native
 // path. The instruction budget is charged by the normal interpreter.
 fn deepSelfCalls(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value,AllocError> {
-  saved:=Vec<SelfReturn>.new(vm.a);
   firstReceiver:=local.receiver;
   active:=*f;
   while (true) {
@@ -3673,10 +3694,10 @@ fn deepSelfCalls(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame)
     if (vm.fault!=.None) return .Ok(undefined());
     pending:=vm.pendingSelf;
     if (pending.pc!=NO_NODE) {
-      if (saved.len()>=4096) return .Ok(vm.fail(.Limit));
+      if (vm.recursiveSites.len()>=4096) return .Ok(vm.fail(.Limit));
       args:=vm.stack.len()-pending.argc;
       resume: SelfReturn={pending.pc,local.base,args-1,vm.frames.len()};
-      try saved.push(resume);
+      try vm.recursiveSites.push(resume);
       local.base=vm.locals.len();
       present:=pending.argc<f.params ? pending.argc : f.params;
       if (present!=0) try vm.locals.pushSlice(vm.stack.asSlice()[args..args+present]);
@@ -3688,10 +3709,10 @@ fn deepSelfCalls(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame)
       vm.stack.truncate(resume.top);
       active.start=f.start;
     } else {
-      resume:=match saved.pop() { .Some(v)=>v,.None=>{return .Ok(value);}, };
+      resume:=match vm.recursiveSites.pop() { .Some(v)=>v,.None=>{return .Ok(value);}, };
       if (vm.frames.len()==resume.frames) vm.locals.truncate(local.base);
       local.base=resume.base;
-      if (saved.isEmpty()) local.receiver=firstReceiver;
+      if (vm.recursiveSites.isEmpty()) local.receiver=firstReceiver;
       vm.stack.truncate(resume.top);
       try vm.stack.push(value);
       active.start=resume.pc;
@@ -3734,6 +3755,7 @@ fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
       (f.flags&(ast.CONSTRUCTOR|ast.GENERATOR|ast.ASYNC|ASYNC_BODY|READS_NEW_TARGET|DEBUG_FRAME|img.NAMED))==0 &&
       vm.instructionObserver==nullptr && !vm.debugChecked && vm.profileMask==0 && vm.interrupt==nullptr && vm.service==nullptr) {
     nested:=deepSelfCalls(vm,f,frame,&mut data);
+    vm.recursiveSites.truncate(0);
     vm.pendingSelf.pc=0;
     result=try nested;
   } else result=try execute(vm,f,frame,&mut data);
@@ -4393,6 +4415,10 @@ fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer
     .Ok(id)=>id,
     .Err(e)=>{ if (e==.InvalidLayout) return .Ok(vm.fail(.SyntaxError)); return .Err(e); },
   };
+  source:=try vm.program.strings.intern(parsed.lexer.sourceBytes());
+  origin:DynamicSource={vm.program.functions()[routine].start,(u32)vm.program.code().len,
+    0x40000000U+routine,NO_NODE,source,0,0,vm.importer(vm.sites[vm.depth].start)};
+  try vm.sources.push(origin);
   vm.pinnedStrings=vm.program.strings.count();
   closure:=try vm.make(.Function);
   vm.objects.asMutSlice()[closure.id].function=routine;
@@ -4442,6 +4468,8 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
         return .Ok(rejectEffect(vm));
     }
   }
+  vm.sites[vm.depth].offset=vm.offset;
+  vm.sites[vm.depth+1].active=false;
   vm.depth++;
   // Ordinary synchronous calls do not need the constructor, bound
   // receiver, async or class setup below. Save the routine by value
@@ -5645,6 +5673,84 @@ impl VM {
   }
 }
 
+fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError>;
+fn callSite(vm:&VM,level:usize)->Result<Option<SiteInfo>,AllocError>{
+  return resolveSite(vm,level,vm.sites[level]);
+}
+fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError>{
+  if(!site.active)return .Ok(.None);
+  source:=NO_NODE;
+  path:=NO_NODE;
+  id:u32=0;
+  line:u32=0;
+  column:u32=0;
+  if(site.moduleId==NO_NODE){
+    for(i:=vm.sources.len();i>0;){
+      item:=vm.sources.asSlice()[--i];
+      if(site.start<item.start || site.start>=item.end)continue;
+      id=item.id;
+      source=item.source;
+      path=item.path;
+      line=item.line;
+      column=item.column;
+      break;
+    }
+  }else if(site.moduleId<vm.program.modules().len){
+    unit:=&vm.program.modules()[site.moduleId];
+    if(unit.source!=0){
+    source=unit.source-1;
+    id=site.moduleId+1;
+    path=unit.name;
+    }
+  }
+  offset:=site.offset;
+  if(source==NO_NODE){
+    for(i:=vm.program.factories.len();i>0;){
+      span:=vm.program.factories.asSlice()[--i];
+      if(site.start<span.start || site.start>=span.end || offset<span.offset || offset-span.offset>=span.length)continue;
+      source=span.source;
+      path=span.name;
+      id=0x20000000U+(u32)i;
+      offset-=span.offset;
+      break;
+    }
+  }
+  if(source==NO_NODE)return .Ok(.None);
+  bytes:=vm.program.strings.text(source);
+  index:=try SourceIndex.build(vm.a,bytes);
+  result:=match index.locateBoth(offset){.Some(v)=>v.ecma,.None=>{return .Ok(.None);},};
+  name:=level==0 ? NO_NODE : vm.callNames[level-1];
+  info:SiteInfo={id,path,name,line+(u32)result.line+1,(result.line==0 ? column : 0)+(u32)result.column+1};
+  return .Ok(.Some(info));
+}
+impl VM {
+  pub fn callSites(self:&mut Self,count:usize)->Result<Value,AllocError>{
+    out:=try self.array(0);
+    seen:usize=0;
+    repeated:=self.recursiveSites.len();
+    for(i:=self.depth;i>0 && seen<count;){
+      entry:=self.sites[i];
+      if(i==SELF_DEPTH && repeated!=0){
+        at:=self.recursiveSites.asSlice()[--repeated].pc-1;
+        entry.offset=self.program.code()[at].source;
+      }else entry=self.sites[--i];
+      if let .Some(site)=try resolveSite(self,i,entry){
+        row:=try self.array(5);
+        label:=site.name==NO_NODE ? try self.string("") : item(.String,site.name);
+        path:=site.path==NO_NODE ? try self.string("") : item(.String,site.path);
+        try self.push(row,label);
+        try self.push(row,number((f64)site.id));
+        try self.push(row,path);
+        try self.push(row,number((f64)site.line));
+        try self.push(row,number((f64)site.column));
+        try self.push(out,row);
+        seen++;
+      }
+    }
+    return .Ok(out);
+  }
+}
+
 // Use compiled names instead of reading mutable properties or invoking
 // user accessors during error construction. The host can add source details.
 fn captureStack(vm: &mut VM, error: Value, name: str, message: Value,pending: bool) -> Result<bool,AllocError> {
@@ -5668,11 +5774,27 @@ fn captureStack(vm: &mut VM, error: Value, name: str, message: Value,pending: bo
         try text.pushStr(label);
       }
     }
-  } else for (i := depth; i > 0;) {
-    id := vm.callNames[--i];
+  } else for (i := depth+1; i > 0;) {
+    i--;
+    if(!vm.sources.isEmpty() && vm.sites[i].moduleId==NO_NODE){
+      if let .Some(site)=try callSite(vm,i){
+        label:=vm.program.strings.text(site.name);
+        try text.pushStr("\n    at ");
+        if(label.len!=0){try text.pushStr(label);try text.pushStr(" (");}
+        try text.pushStr(vm.program.strings.text(site.path));
+        if(site.line!=0){
+          try text.push(58);try text.pushI64((i64)(i32)site.line);
+          if(site.column!=0){try text.push(58);try text.pushI64((i64)(i32)site.column);}
+        }
+        if(label.len!=0)try text.push(41);
+        continue;
+      }
+    }
+    if(i==0)continue;
+    id := vm.callNames[i-1];
     if (id == NO_NODE) continue;
     label := vm.program.strings.text(id);
-    if (label.len == 0 || (i+1 == depth && errorType(label))) continue;
+    if (label.len == 0 || (i == depth && errorType(label))) continue;
     try text.pushStr("\n    at ");
     try text.pushStr(label);
   }
@@ -6474,7 +6596,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     else if (op == Op.Undefined) out = undefined();
     else if (op == Op.Global) {
       key := item(.String,x);
-      obj := vm.global;
+      obj := globalTarget(vm);
       if (y != 0 && vm.field(obj,key) < vm.objects.asSlice()[obj.id].fields.len())
         out = try read(vm,obj,key,false);
       else out = try globalLoad(vm,key,y == 0 && mode == 1);
@@ -6492,7 +6614,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     }
     else if (op == Op.GlobalStore) {
       if(y!=0){
-        target:=vm.global;
+        target:=globalTarget(vm);
         key:=item(.String,x);
         i:=vm.field(target,key);
         if(i>=vm.objects.asSlice()[target.id].fields.len()){
@@ -6530,6 +6652,9 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     } else if (op == Op.Closure) {
       out = try vm.make(.Function);
       vm.objects.asMutSlice()[out.id].function = x;
+      // A function can escape its original context or resume after await.
+      if(f.moduleId==NO_NODE && vm.scriptScope.tag==.Object && vm.scriptScope.id<REALM_MASK)
+        vm.objects.asMutSlice()[out.id].identity=vm.scriptScope.id+1;
       vm.objects.asMutSlice()[out.id].base = environment;
       home := vm.program.functions()[x].classInitializer ? out : vm.home;
       vm.objects.asMutSlice()[out.id].home = link(home);
@@ -7013,7 +7138,14 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       options:=(mode&2)!=0 ? vm.pop() : undefined();
       spec := vm.pop();
       sourcePhase := (mode & (i32)ast.SOURCE_PHASE) != 0;
-      if ((mode & 1) != 0) out = try deferredImport(vm,x,spec,sourcePhase,y,options);
+      importer:=x==NO_NODE && vm.scriptImport.tag==.Function ? vm.importer(f.start) : NO_NODE;
+      if(importer!=NO_NODE){
+        values:[4]Value={number((f64)importer),spec,options,boolean(sourcePhase)};
+        handler:=vm.scriptImport;out=try vm.call(handler,undefined(),values[..]);
+      }
+      if(importer!=NO_NODE && (vm.fault!=.None || out.tag!=.Undefined)){
+        // The host supplied the callback's promise.
+      }else if ((mode & 1) != 0) out = try deferredImport(vm,x,spec,sourcePhase,y,options);
       else out = try dynamicLoad(vm,x,spec,sourcePhase,y,options);
     } else if (op == Op.Await) {
       value := vm.pop();
@@ -11255,6 +11387,7 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
   if (!vm.images.isEmpty()) vm.images.asMutSlice()[0].stack[vm.depth].active = (f.flags & img.NAMED) != 0;
   if(vm.traceLocations)vm.traceUnits[vm.depth]=f.moduleId;
   if (vm.depth != 0) vm.callNames[vm.depth-1] = f.name;
+  vm.sites[vm.depth]={f.start,f.moduleId,0,true};
   // Activation boundaries partition reusable stacks. A nested call cannot
   // consume its caller's catch handlers, iterators or using declarations.
   handlerBase := vm.handlers.len();
@@ -11268,7 +11401,13 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
   }
   oldStrict := vm.strict;
   vm.strict = (f.flags & ast.STRICT) != 0;
+  previousScope:=vm.scriptScope;
+  if(f.moduleId==NO_NODE && local.callee!=0){
+    realm:=vm.objects.asSlice()[local.callee-1].identity&REALM_MASK;
+    if(realm!=0)vm.scriptScope=item(.Object,realm-1);
+  }
   outcome := instructions(vm, f, frame, local, handlerBase, resourceBase);
+  vm.scriptScope=previousScope;
   if ((f.flags&DEBUG_FRAME)!=0 && !vm.controls.isEmpty()) vm.controls.asMutSlice()[0].stack[vm.depth].live=false;
   vm.strict = oldStrict;
   vm.handlers.truncate(handlerBase);
@@ -11768,6 +11907,24 @@ impl VM {
     return .Ok(fnValue);
   }
 
+  pub fn moduleObject(self:&Self,value:Value)->bool{
+    return value.tag==.Object && self.objects.asSlice()[value.id].namespace;
+  }
+  fn importer(self:&Self,start:u32)->u32{
+    for(i:=self.sources.len();i>0;){
+      src:=self.sources.asSlice()[--i];
+      if(start>=src.start && start<src.end)return src.importer;
+    }
+    return NO_NODE;
+  }
+  pub fn scriptOrigin(self:&mut Self,fnValue:Value,id:u32,source:Value,path:Value,ln:u32,col:u32)->Result<bool,AllocError>{
+    index:=self.objects.asSlice()[fnValue.id].function;
+    origin:DynamicSource={self.program.functions()[index].start,(u32)self.program.code().len,
+      id,path.tag==.String ? path.id : NO_NODE,source.id,ln,col,id};
+    try self.sources.push(origin);
+    self.pinnedStrings=self.program.strings.count();
+    return .Ok(true);
+  }
   // Host-created interceptors share trap routing and tracing with Proxy.
   // Only an internal host can create one, with a fresh ordinary target.
   pub fn interceptor(self:&mut Self,target:Value,handler:Value)->Result<Value,AllocError> {
@@ -12145,6 +12302,8 @@ impl Trace {
       try self.value(value);
     }
     try self.value(vm.global);
+    try self.value(vm.scriptScope);
+    try self.value(vm.scriptImport);
     if (vm.realm!=0) try self.value(item(.Object,vm.realm-1));
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i]);
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
