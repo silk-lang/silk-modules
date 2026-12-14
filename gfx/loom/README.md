@@ -46,8 +46,17 @@ This exercises device loss without a hardware failure.
   a 250 ms timer per token. On device loss the host retires outstanding GPU
   handles and requests a rebuild on the next frame. Components subscribing
   to device events receive `DeviceLost` followed by `DeviceRecreated`.
+  Enable `lossReason` to receive WebGPU's callback reason. Enable
+  `error` to receive `Error(stage,detail)` for resize, reconciliation,
+  recovery and rendering failures. The same calls still return the error.
   Use `deliver` to apply a completed Loom compute job once on the host
   thread and optionally schedule a new frame.
+* Enable `appearance` or `windowFocus` on `Subscriptions3d` for native
+  host changes. Assign `Runtime3d.nativeSubscriptions` to register
+  timers with `every` and key bindings with `shortcut`. Reserve the host
+  token for its internal idle timer. Return `nativeEvent(hostToken,token,event)`
+  from the enclosing Loom program's handler and pass the result to
+  `Runtime3d.send` during update. See the [nested runtime test](tests/lifecycle.vel).
 * Append one scene root using `NO_NODE3D`, followed by children using
   parent indices. The tree computes structural keys with the upstream
   FNV-1a tag numbering and rejects duplicate keys. Supply explicit keys

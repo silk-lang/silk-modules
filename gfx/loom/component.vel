@@ -3,7 +3,7 @@
 import modules { runtime, loomCompute }
 import std.collections.vec { Vec }
 import scene { Scene3dArena, SceneError }
-import host { ShaderStatus, Host3d, ViewportInfo }
+import host { Host3dError, ShaderStatus, Host3d, ViewportInfo }
 import pointer { PointerAction, Dispatch3dItem, CanvasDragEvent, Rect, viewportToLocalAndNdc }
 import std.num { f32IsFinite }
 
@@ -13,11 +13,25 @@ pub struct Wheel3dEvent {
 pub struct Tick { pub dtSec: f32, pub timeSec: f32 }
 pub enum Event3d {
   Mounted, PropsChanged, FrameTick(Tick), Resize(ViewportInfo), ScaleChanged(f32),
-  Shader(ShaderStatus), DeviceLost(u64), DeviceRecreated(u64), Pointer(Dispatch3dItem), CanvasDrag(CanvasDragEvent), Wheel(Wheel3dEvent)
+  Shader(ShaderStatus), DeviceLost(u64), DeviceRecreated(u64), Pointer(Dispatch3dItem), CanvasDrag(CanvasDragEvent), Wheel(Wheel3dEvent),
+  Timer(u64), Shortcut(u64), Appearance(bool), WindowFocus(bool),
+  Error(Host3dError,SceneError), DeviceLostReason(u32),
+}
+
+// Pass this result from a native Loom Program.handle to its update.
+// The host timer is reserved for polling loss on static scenes.
+pub fn nativeEvent(hostToken: u64, token: u64, e: &runtime.Event) -> Option<Event3d> {
+  if (e.kind == .Every && token != hostToken) return .Some(.Timer(token));
+  if (e.kind == .Shortcut) return .Some(.Shortcut(token));
+  if (token != hostToken) return .None;
+  if (e.kind == .Appearance) return .Some(.Appearance(e.dark));
+  if (e.kind == .WindowFocus) return .Some(.WindowFocus(e.focused));
+  return .None;
 }
 
 pub struct Subscriptions3d {
   pub frame: bool, pub resize: bool, pub scale: bool, pub device: bool, pub drag: bool, pub wheel: bool,
+  pub appearance: bool, pub windowFocus: bool, pub error: bool, pub lossReason: bool,
 }
 
 pub struct Component3d<A,P> {
@@ -28,6 +42,7 @@ pub struct Component3d<A,P> {
 
 pub owned struct Runtime3d<A,P> {
   pub host: Host3d, pub state: A,
+  pub nativeSubscriptions: Option<*fn(&A,&P,&mut runtime.Subscriptions,u64)>,
   props: P, app: Component3d<A,P>, last: f32, started: bool, rebuild: bool,
 }
 
@@ -46,6 +61,11 @@ impl<A,P> Runtime3d<A,P> {
       digits := "0123456789abcdef";
       for (i: usize = 0; i < 16; i++) key[8+i] = digits[(usize)((token>>(4*i))&15)];
       subs.every((str)key,250000000,token);
+    }
+    if (active.windowFocus) subs.listen(.WindowFocus,token);
+    if (active.appearance) subs.listen(.Appearance,token);
+    if let .Some(collect) = self.nativeSubscriptions {
+      collect(&self.state,&self.props,subs,token);
     }
     subs.listen(.Resize,token);
     subs.listen(.Scale,token);
@@ -79,9 +99,17 @@ impl<A,P> Runtime3d<A,P> {
     self.host.requestRender();
   }
 
+  fn failure(self: &mut Self, stage: Host3dError, reason: SceneError) -> Result<bool,SceneError> {
+    if (self.subscriptions().error) self.send(.Error(stage,reason));
+    return .Err(reason);
+  }
+
   pub fn layout(self: &mut Self, bounds: Rect, scale: f32) -> Result<bool,SceneError> {
     previous := self.host.viewport.scale;
-    if (!(try self.host.layout(bounds,scale))) return .Ok(false);
+    match self.host.layout(bounds,scale) {
+      .Ok(changed) => { if (!changed) return .Ok(false); },
+      .Err(e) => { return self.failure(.ResizeFailed,e); },
+    };
     current := self.host.viewport;
     subs := self.subscriptions();
     if (subs.scale && previous != current.scale) self.send(.ScaleChanged(current.scale));
@@ -106,13 +134,13 @@ impl<A,P> Runtime3d<A,P> {
   pub fn wheel(self: &mut Self, x: f32, y: f32, dx: f32, dy: f32, modifiers: u32) {
     if (!self.subscriptions().wheel) return;
     pt := viewportToLocalAndNdc(x,y,self.host.bounds);
-    if (!pt.valid) return;
+    if (!pt.valid || !f32IsFinite(dx) || !f32IsFinite(dy)) return;
     e: Wheel3dEvent = { pt.localX,pt.localY,dx,dy,modifiers };
     self.send(.Wheel(e));
   }
 
   pub fn stepFrame(self: &mut Self, timeSec: f32) -> Result<bool,SceneError> {
-    if (!f32IsFinite(timeSec) || timeSec < self.last) return .Err(.Data);
+    if (!f32IsFinite(timeSec) || timeSec < self.last) return self.failure(.RenderFailed,.Data);
     subs := self.subscriptions();
     if (subs.frame) {
       t: Tick = { self.started ? timeSec-self.last : 0,timeSec };
@@ -122,7 +150,9 @@ impl<A,P> Runtime3d<A,P> {
     self.last = timeSec;
     if (self.rebuild) {
       self.host.tree.clear();
-      try (self.app.scene)(&self.state,&self.props,&mut self.host.tree);
+      if let .Err(e) = (self.app.scene)(&self.state,&self.props,&mut self.host.tree) {
+        return self.failure(.ReconcileFailed,e);
+      }
       self.rebuild = false;
     }
     gen := self.host.deviceGeneration;
@@ -132,16 +162,25 @@ impl<A,P> Runtime3d<A,P> {
       status := self.host.shaderEvents.asSlice()[i];
       self.send(.Shader(status));
     }
-    rendered := try result;
+    rendered := match result {
+      .Ok(v) => v, .Err(e) => {
+        stage := self.host.errorStage();
+        return self.failure(stage,e);
+      }
+    };
     current := self.host.deviceGeneration;
-    if (subs.device && self.host.deviceLosses != losses) self.send(.DeviceLost(gen));
+    if (self.host.deviceLosses != losses) {
+      reason := self.host.lastLossReason;
+      if (subs.device) self.send(.DeviceLost(gen));
+      if (subs.lossReason) self.send(.DeviceLostReason(reason));
+    }
     if (subs.device && current != gen) self.send(.DeviceRecreated(current));
     return .Ok(rendered);
   }
 }
 
 pub fn run3dWithProps<A,P>(host: Host3d, state: A, props: P, app: Component3d<A,P>) -> Runtime3d<A,P> {
-  rt: Runtime3d<A,P> = { .host = host, .state = state, .props = props, .app = app, .rebuild = true };
+  rt: Runtime3d<A,P> = { .host = host, .state = state, .nativeSubscriptions = .None, .props = props, .app = app, .rebuild = true };
   rt.send(.Mounted);
   rt.host.requestRender();
   return rt;
