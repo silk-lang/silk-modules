@@ -120,6 +120,15 @@ stay out of the captured result. Build commands have the caller’s permissions.
 Run `python3 silkjs_pm/prepare_tests.py /path/to/silkjs` for the offline
 reuse and failure cleanup tests.
 
+The HTTPS CLI runs at most three additional downloads alongside its
+foreground request. Metadata for independent names can overlap, and eligible
+tarballs can start while the graph is still expanding. Results are consumed
+in graph order and verified before entering the cache. Offline clients and
+the original caller-provided `Transport` retain their serial behavior.
+The loopback test uses paired server-side events to require actual overlap.
+A complete, unchanged install rechecks every importer link and archive
+before leaving the managed tree in place.
+
 ## Remaining scope
 
-The CLI still lacks extended glob operators, brace ranges and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks extended glob operators, brace ranges and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Live registry performance and parity with upstream Silk installation times remain unverified. In local measurements, overlapping HTTPS transfers reduced cold wall time and cost additional CPU. Warm results varied by backend.

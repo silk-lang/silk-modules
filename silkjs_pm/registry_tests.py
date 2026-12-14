@@ -32,6 +32,14 @@ def package(name, dependencies):
 def verify(root, cli):
     requests = []
     routes = {}
+    # Each side waits for the other. A serial client cannot pass either
+    # pair, regardless of connection latency or the order of arrival.
+    gates = {}
+    def overlap(first, second):
+        a, b = threading.Event(), threading.Event()
+        gates[first] = a, b
+        gates[second] = b, a
+    overlap("/files/demo.tgz", "/registry/@lib%2ftool")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -41,6 +49,12 @@ def verify(root, cli):
 
         def do_GET(self):
             requests.append(self.path)
+            if self.path in gates:
+                arrived, partner = gates[self.path]
+                arrived.set()
+                if not partner.wait(8):
+                    self.send_error(503)
+                    return
             expected = "Bearer fixture" if self.path.startswith("/registry/") else None
             if self.headers.get("Authorization") != expected:
                 self.send_error(403)
@@ -106,7 +120,14 @@ def verify(root, cli):
                 assert tool.exists() and not (modules / "@lib/tool").exists()
                 assert (tool.resolve().parent.parent / "demo").samefile(demo)
                 assert os.access(modules / ".bin/demo", os.X_OK)
+                stable = modules.stat().st_ino
                 assert "0 downloaded, 0 linked" in run("ci", "--offline")
+                assert modules.stat().st_ino == stable
+                demo.unlink()
+                demo.symlink_to("wrong")
+                (modules / "stale").symlink_to("obsolete")
+                assert "0 downloaded, 0 linked" in run("ci", "--offline")
+                assert demo.samefile(location) and not os.path.lexists(modules / "stale")
                 if n == 0:
                     (location.parent.parent / ".linked").unlink()
                     assert "0 downloaded, 1 linked" in run("ci", "--offline")
@@ -118,6 +139,27 @@ def verify(root, cli):
                 file.write_text('{"dependencies":{"demo":"1"}}')
                 run("ci", "--offline", fails=True)
             assert sorted(requests) == sorted(routes), requests
+            # A second graph exercises concurrent metadata acquisition, as
+            # well as fetching its lockfile into an empty store.
+            project = root / "concurrent"
+            project.mkdir()
+            packages = ["alpha", "beta", "gamma", "delta"]
+            for name in packages:
+                info, blob = package(name, {})
+                routes["/files/" + name + ".tgz"] = blob
+                info["dist"] = dict(tarball=origin+"/files/"+name+".tgz",
+                                    shasum=hashlib.sha1(blob).hexdigest())
+                routes["/registry/" + name] = json.dumps({
+                    "name": name, "versions": {"1.0.0": info}}).encode()
+            overlap("/registry/alpha", "/registry/beta")
+            (project / "package.json").write_text(json.dumps({
+                "dependencies": dict.fromkeys(packages, "1")}))
+            assert "4 downloaded, 4 linked" in run("install")
+            assert sorted(requests) == sorted(routes), requests
+            overlap("/files/alpha.tgz", "/files/beta.tgz")
+            env["SILKJS_STORE"] = str(root / "fresh")
+            assert "4 downloaded, 0 linked" in run("ci")
+            env["SILKJS_STORE"] = str(root / "store")
             manifest, data = package("native", {})
             routes["/files/native.tgz"] = data
             manifest["dist"] = dict(tarball=origin+"/files/native.tgz", shasum=hashlib.sha1(data).hexdigest())

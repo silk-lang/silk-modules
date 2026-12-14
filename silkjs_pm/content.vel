@@ -20,6 +20,7 @@ import std.json { JsonDoc, JsonKind }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.npm.config { registryFor }
+import silkjs_pm.npmrc { authorization }
 import std.npm.ini { NpmIni }
 import std.os.fs as os
 import std.text
@@ -189,6 +190,47 @@ pub interface Transport {
   fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16;
 }
 
+/// Registry-aware clients may use the directory-scoped authorization value
+/// only on the exact request passed in. Redirects require a fresh lookup.
+pub interface RegistryTransport {
+  fn schedule(self: &mut Self, url: str, metadata: bool, auth: str) -> bool;
+  fn request(self: &mut Self, url: str, metadata: bool, tag: str, auth: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16;
+}
+
+pub struct Configured<'a> {
+  pub backend: &'a mut dyn RegistryTransport,
+  pub files: &'a [NpmIni],
+  pub alloc: AllocRef,
+  pub downloaded: usize,
+  pub parallel: bool,
+}
+
+impl Transport for Configured {
+  fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+    auth := match authorization(self.alloc,self.files,url) { .Ok(v) => v, _ => { return 0; }, };
+    status := self.backend.request(url,metadata,tag,auth.asStr(),body,next);
+    if (!metadata && status == 200) self.downloaded++;
+    return status;
+  }
+}
+
+pub struct Plain<'a> { pub client: &'a mut dyn Transport }
+
+impl RegistryTransport for Plain {
+  fn schedule(self: &mut Self, url: str, metadata: bool, auth: str) -> bool { return false; }
+  fn request(self: &mut Self, url: str, metadata: bool, tag: str, auth: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+    return self.client.get(url,metadata,tag,body,next);
+  }
+}
+
+
+impl Configured {
+  fn schedule(self: &mut Self, url: str, metadata: bool) -> bool {
+    auth := match authorization(self.alloc,self.files,url) { .Ok(v) => v, _ => { return false; }, };
+    return self.backend.schedule(url,metadata,auth.asStr());
+  }
+}
+
 fn download(a: AllocRef, client: &mut dyn Transport, url: str) -> Result<ByteBuf, PmError> {
   body := ByteBuf.new(a);
   ignored := ByteBuf.new(a);
@@ -241,10 +283,7 @@ impl<'a> Cache<'a> {
     config: Cache<'a> = { directory, false, 300 };
     return config;
   }
-  // Client.get(url, isMetadata, validator, body, nextValidator) returns an
-  // HTTP status (0 on transport failure). Cached metadata is keyed by the
-  // complete registry URL, so scopes and registry changes remain isolated.
-  pub fn document(self: &Self, a: AllocRef, client: &mut dyn Transport, files: &[NpmIni], name: str) -> Result<JsonDoc, PmError> {
+  fn metadataUrl(self: &Self, a: AllocRef, files: &[NpmIni], name: str) -> Result<ByteBuf, PmError> {
     if (!validName(name)) return .Err(.InvalidPackage);
     registry: str = "https://registry.npmjs.org/";
     match registryFor(files, name) {
@@ -265,6 +304,30 @@ impl<'a> Cache<'a> {
       },
     };
     url := match packumentUrl(a, registry, name) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    return .Ok(url);
+  }
+
+  // Preload only missing records. Stale entries still use conditional GET.
+  fn startDocument(self: &Self, a: AllocRef, client: &mut Configured, files: &[NpmIni], name: str) -> bool {
+    url := match self.metadataUrl(a,files,name) { .Ok(v) => v, _ => { return false; } };
+    hash := Sha256.hash(url.asBytes());
+    path := match hexFile(a,self.directory,"doc-",hash.asBytes()) { .Ok(v) => v, _ => { return false; } };
+    return !fs.exists(a,path.asStr()) && client.schedule(url.asStr(),true);
+  }
+
+  fn startArchive(self: &Self, a: AllocRef, client: &mut Configured, url: str, integrity: str, shasum: str) -> bool {
+    if (!text.startsWith(url,"https://")) return false;
+    for (i: usize = 0; i < integrity.len; i++) if (integrity[i] <= 32) return false;
+    key := match strongest(integrity,shasum) { .Some(v) => v, _ => { return false; } };
+    path := match hexFile(a,self.directory,"tgz-",key.bytes[..key.size]) { .Ok(v) => v, _ => { return false; } };
+    return !fs.exists(a,path.asStr()) && client.schedule(url,false);
+  }
+
+  // Client.get(url, isMetadata, validator, body, nextValidator) returns an
+  // HTTP status (0 on transport failure). Cached metadata is keyed by the
+  // complete registry URL, so scopes and registry changes remain isolated.
+  pub fn document(self: &Self, a: AllocRef, client: &mut dyn Transport, files: &[NpmIni], name: str) -> Result<JsonDoc, PmError> {
+    url := try self.metadataUrl(a,files,name);
     hash := Sha256.hash(url.asBytes());
     path := match hexFile(a, self.directory, "doc-", hash.asBytes()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
     old := match fs.readFile(a, path.asStr()) { .Ok(v) => v, .Err(_) => ByteBuf.new(a) };
@@ -480,12 +543,20 @@ fn packagePlace(a: AllocRef, graph: &Graph, root: &Place, index: usize) -> Resul
   return .Ok(result);
 }
 
-fn symbolic(a: AllocRef, from: &Place, alias: str, destination: str) -> Result<bool, PmError> {
-  actual := try join(a, from.stage.asStr(), alias);
+fn symbolic(a: AllocRef, from: &Place, alias: str, destination: str, check: bool) -> Result<bool, PmError> {
+
   final := try join(a, from.modules.asStr(), alias);
   origin := paths.parent(final.asStr());
   relative := match paths.relative(a, origin, destination) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
   if (text.eq(relative.asStr(), "")) return .Err(.InvalidPackage);
+  if (check) {
+    link := match final.asCStr() { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    buf := ByteBuf.new(a);
+    if let .Err(_) = buf.pushRepeated(0,relative.len()+1) { return .Err(.Allocation); }
+    len := unsafe { os.readlink(link,buf.asMutBytes().ptr,buf.len()) };
+    return .Ok(len == (i64)relative.len() && text.eq(buf.asStr()[..relative.len()],relative.asStr()));
+  }
+  actual := try join(a,from.stage.asStr(),alias);
   if (origin.len != from.modules.len()) try mkdir(a, paths.parent(actual.asStr()));
   target := match relative.asCStr() { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
   link := match actual.asCStr() { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
@@ -493,7 +564,7 @@ fn symbolic(a: AllocRef, from: &Place, alias: str, destination: str) -> Result<b
   return .Ok(true);
 }
 
-fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &mut Installed) -> Result<bool, PmError> {
+fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &mut Installed, check: bool) -> Result<bool, PmError> {
   reuse := index >= graph.importerCount() && places[index].existing;
   edges := graph.edges(index);
   commands := HashMap<str, bool>.new(a);
@@ -502,7 +573,7 @@ fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &
     if (!places[e.target].active || index == e.target) continue;
     if (!validName(e.alias)) return .Err(.InvalidPackage);
     target := match graph.node(e.target) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
-    if (!reuse) try symbolic(a, &places[index], e.alias, places[e.target].destination.asStr());
+    if (!reuse && !(try symbolic(a, &places[index], e.alias, places[e.target].destination.asStr(),check))) return .Ok(false);
     totals.linked++;
     bins := match target.manifest.bins(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
     for (k: usize = 0; k < bins.len(); k++) {
@@ -519,7 +590,7 @@ fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &
         if (!fs.exists(a, actual.asStr())) continue;
         if (!places[e.target].existing && isDirectory(target.tarball)) match fs.chmod(a, actual.asStr(), 0755) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
       }
-      if (!reuse) try symbolic(a, &places[index], command.asStr(), file.asStr());
+      if (!reuse && !(try symbolic(a, &places[index], command.asStr(), file.asStr(),check))) return .Ok(false);
       match commands.insert(bin.name, true) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
       totals.commands++;
     }
@@ -532,7 +603,7 @@ fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &
       if (!validName(link.alias)) return .Err(.InvalidPackage);
       target := try localPath(a,places[0].destination.asStr(),link.location.asStr());
       if (!(match fs.stat(a,target.asStr()) { .Ok(st) => st.isDir, _ => false })) return .Err(.NotFound);
-      try symbolic(a,&places[index],link.alias,target.asStr());
+      if (!(try symbolic(a,&places[index],link.alias,target.asStr(),check))) return .Ok(false);
       totals.linked++;
       // link: directories are used in place. Never install into them or change their modes.
       file := try join(a,target.asStr(),"package.json");
@@ -548,7 +619,7 @@ fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &
         if (!isSafePath(path) || containsModules(path)) return .Err(.InvalidPackage);
         command := try join(a,".bin",bin.name);
         source := try join(a,target.asStr(),path);
-        try symbolic(a,&places[index],command.asStr(),source.asStr());
+        if (!(try symbolic(a,&places[index],command.asStr(),source.asStr(),check))) return .Ok(false);
         if let .Err(_) = commands.insert(bin.name,true) { return .Err(.Allocation); }
         totals.commands++;
       }
@@ -707,7 +778,38 @@ fn reusable(a: AllocRef, graph: &Graph, places: &[Place], index: usize, stamp: s
   return .Ok(true);
 }
 
-fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph, members: &[str],
+// A matching dependency graph need not be republished. Count entries as
+// well as checking every expected symlink, so removals and new aliases
+// cannot leave stale links behind. Never traverse a symlinked scope or bin.
+fn unchanged(a: AllocRef, graph: &Graph, places: &[Place], store: str, totals: &mut Installed) -> Result<bool, PmError> {
+  dirs := match fs.listDir(a,store) { .Ok(v) => v, _ => { return .Ok(false); } };
+  if (dirs.len() != totals.packages) return .Ok(false);
+  trial := *totals;
+  for (i: usize = 0; i < graph.importerCount(); i++) {
+    if (!places[i].existing) return .Ok(false);
+    dir := places[i].modules.asStr();
+    names := match fs.listDir(a,dir) { .Ok(v) => v, _ => { return .Ok(false); } };
+    count: usize = 0;
+    for (j: usize = 0; j < names.len(); j++) {
+      name := names.asSlice()[j].asStr();
+      if (text.eq(name,MARKER) || (i == 0 && text.eq(name,".sjs"))) continue;
+      if (text.startsWith(name,"@") || text.eq(name,".bin")) {
+        sub := try join(a,dir,name);
+        if (!realDir(a,sub.asStr())) return .Ok(false);
+        items := match fs.listDir(a,sub.asStr()) { .Ok(v) => v, _ => { return .Ok(false); } };
+        if (items.len() == 0) return .Ok(false);
+        count += items.len();
+      } else count++;
+    }
+    before := trial.linked+trial.commands;
+    if (!(try connect(a,graph,places,i,&mut trial,true))) return .Ok(false);
+    if (trial.linked+trial.commands-before != count) return .Ok(false);
+  }
+  *totals = trial;
+  return .Ok(true);
+}
+
+fn populate(a: AllocRef, cache: &Cache, client: &mut Configured, graph: &Graph, members: &[str],
   options: InstallOptions, chosen: &[bool], root: str, temporary: str, retain: &mut bool) -> Result<Installed, PmError> {
   totals: Installed = {};
   places := Vec<Place>.new(a);
@@ -747,7 +849,20 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
   kept := Vec<Kept>.new(a);
   store := try join(a,places.asSlice()[0].modules.asStr(),".sjs");
   existing := places.asSlice()[0].existing && realDir(a,store.asStr());
+  parallel := client.parallel && !cache.offline && (!existing || !fs.exists(a,cache.directory));
+  ahead: usize = 0;
   for (k: usize = 0; k < queue.len(); k++) {
+    // Only the reachable, platform-compatible packages are in this queue.
+    if (parallel) {
+      if (ahead <= k) ahead = k+1;
+      while (ahead < queue.len() && ahead <= k+3) {
+        idx := queue.asSlice()[ahead++];
+        if (idx < members.len) continue;
+        future := match graph.node(idx) { .Some(v) => v, _ => { continue; } };
+        if (options.prepared && future.manifest.hasPrepare && isArchive(future.tarball)) continue;
+        _ := cache.startArchive(a,client,future.tarball,future.integrity,future.shasum);
+      }
+    }
     i := queue.asSlice()[k];
     if (i < members.len) continue;
     n := match graph.node(i) { .Some(v) => v, _ => { return .Err(.InvalidPackage); } };
@@ -798,12 +913,17 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
       totals.relinked++;
     }
   }
-  for (i: usize = 0; i < queue.len(); i++) try connect(a, graph, places.asSlice(), queue.asSlice()[i], &mut totals);
+  if (existing && chosen.len == 0 && totals.relinked == 0 && kept.len() == totals.packages &&
+      (try unchanged(a,graph,places.asSlice(),store.asStr(),&mut totals))) {
+    for (i := members.len; i < queue.len(); i++) try connect(a,graph,places.asSlice(),queue.asSlice()[i],&mut totals,false);
+    return .Ok(totals);
+  }
+  for (i: usize = 0; i < queue.len(); i++) try connect(a,graph,places.asSlice(),queue.asSlice()[i],&mut totals,false);
   try publish(a, places.asSlice()[..members.len], chosen, retain, &mut kept);
   return .Ok(totals);
 }
 
-pub fn installSelected(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph,
+pub fn installConfigured(a: AllocRef, cache: &Cache, client: &mut Configured, graph: &Graph,
   project: str, members: &[str], options: InstallOptions, chosen: &[bool]) -> Result<Installed, PmError> {
   if ((options.builds.len != 0 && options.builds.len != graph.count()) || members.len == 0 || members.len != graph.importerCount() ||
     (chosen.len > 0 && chosen.len != members.len)) return .Err(.Workspace);
@@ -821,6 +941,15 @@ pub fn installSelected(a: AllocRef, cache: &Cache, client: &mut dyn Transport, g
 // Publish only after successful acquisition, validation, extraction and linking.
 // An unmanaged node_modules is never replaced. Repeated installs of a managed
 // workspace replace the full tree, removing stale dependencies and commands.
+pub fn installSelected(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph,
+  project: str, members: &[str], options: InstallOptions, chosen: &[bool]) -> Result<Installed, PmError> {
+  plain: Plain = { client };
+  empty: &[NpmIni] = { .ptr = nullptr, .len = 0 };
+  simple: Configured = { &mut plain, empty, a, 0, false };
+  return installConfigured(a, cache, &mut simple, graph, project, members, options, chosen);
+}
+
+
 pub fn install(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph,
   project: str, members: &[str], options: InstallOptions) -> Result<Installed, PmError> {
   all: &[bool] = { .ptr = nullptr, .len = 0 };
@@ -958,10 +1087,11 @@ struct Request<'a> {
   name: str<'a>,
   selector: str<'a>,
   optional: bool,
+  active: bool,
   directory: str<'a>,
 }
 
-fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m: Manifest<'a>, member: bool) -> Result<bool, PmError> {
+fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m: Manifest<'a>, member: bool, active: bool) -> Result<bool, PmError> {
   deps := match m.dependencies(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
   for (i: usize = 0; i < deps.len(); i++) {
     d := deps.asSlice()[i];
@@ -988,7 +1118,7 @@ fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m:
       return .Err(.InvalidPackage);
     }
     if (member && text.startsWith(spec,"link:")) continue;
-    request: Request<'a> = { name, spec, optional, m.directory };
+    request: Request<'a> = { name, spec, optional, active, m.directory };
     match queue.push(request) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
   }
   return .Ok(true);
@@ -1000,15 +1130,30 @@ owned struct Seen<'a> {
   selectors: Vec<str<'a>>,
 }
 
-pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
-  members: &[Manifest], pins: &[Pin], root: str) -> Result<Vec<JsonDoc>, PmError> {
+pub fn discoverConfigured(a: AllocRef, cache: &Cache, client: &mut Configured, files: &[NpmIni],
+  members: &[Manifest], pins: &[Pin], root: str, prefetch: bool) -> Result<Vec<JsonDoc>, PmError> {
   if (members.len == 0) return .Err(.Workspace);
   documents := Vec<JsonDoc>.new(a);
   queue := Vec<Request>.new(a);
   seen := HashMap<str, usize>.new(a);
   known := Vec<Seen>.new(a);
-  for (i: usize = 0; i < members.len; i++) try enqueue(a, &mut queue, members[0], members[i], true);
+  for (i: usize = 0; i < members.len; i++) try enqueue(a, &mut queue, members[0], members[i], true, prefetch);
+  ahead: usize = 0;
+  parallel := client.parallel && !cache.offline;
+  host := InstallOptions.new("linux","x64","glibc");
+  static if (Target.os == TargetOs.Darwin) { host.os = "darwin"; host.libc = ""; }
+  static if (Target.arch == TargetArch.Aarch64) { host.cpu = "arm64"; }
   for (i: usize = 0; i < queue.len(); i++) {
+    if (parallel) {
+      if (ahead <= i) ahead = i+1;
+      while (ahead < queue.len() && ahead <= i+3) {
+        future := queue.asSlice()[ahead++];
+        if (directSource(future.selector)) continue;
+        key := future.name;
+        if let .Some(_) = seen.get(&key) { continue; }
+        _ := cache.startDocument(a,client,files,key);
+      }
+    }
     entry := queue.asSlice()[i];
     source := directSource(entry.selector);
     path := match location(a, entry.directory, entry.selector) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
@@ -1083,7 +1228,11 @@ pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, file
     }
     if (found) continue;
     match known.asMutSlice()[pos].versions.push(selected.spelling) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
-    try enqueue(a, &mut queue, members[0], selected.manifest, false);
+    active := parallel && entry.active && !entry.optional && selected.manifest.supports(host.os,host.cpu,host.libc);
+    try enqueue(a, &mut queue, members[0], selected.manifest, false, active);
+    if (active && !source && i+1 < queue.len()) {
+      _ := cache.startArchive(a,client,selected.tarball,selected.integrity,selected.shasum);
+    }
   }
   return .Ok(documents);
 }
@@ -1092,6 +1241,15 @@ pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, file
 // Fetch metadata for root and transitive dependencies. At most one successful
 // request per package name. Expand a release only once, including cycles. Hand
 // the result to Registry.readDocuments and Graph.resolve with the same pins.
+pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
+  members: &[Manifest], pins: &[Pin], root: str) -> Result<Vec<JsonDoc>, PmError> {
+  plain: Plain = { client };
+  empty: &[NpmIni] = { .ptr = nullptr, .len = 0 };
+  simple: Configured = { &mut plain, empty, a, 0, false };
+  return discoverConfigured(a, cache, &mut simple, files, members, pins, root, false);
+}
+
+
 pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
   members: &[Manifest], pins: &[Pin]) -> Result<Vec<JsonDoc>, PmError> {
   return discoverFrom(a,cache,client,files,members,pins,".");

@@ -7,26 +7,49 @@ import std.http.https { Client, pool }
 import std.http.pool { Pool, Limits }
 import std.mem.allocator { AllocRef }
 
-pub owned struct Https {
-  connections: Pool<Client>,
+import std.mem.system { SystemAllocator }
+import std.mem.layout { AllocError }
+import std.mem.ops { swap }
+import std.collections.vec { Vec }
+import std.thread { spawnWith, JoinHandle }
+
+// Only worker-owned buffers cross the thread boundary. The caller may use a
+// thread-local arena, and may release it immediately after a failed install.
+static workerMemory: SystemAllocator = { ._reserved = 0 };
+
+// A lane moves as a unit. No other thread can access the synchronous TLS
+// streams during the request. All pool storage uses the process-lifetime
+// synchronized allocator, including when an idle lane is dropped by the host.
+owned struct Lane { connections: Pool<Client> }
+unsafe impl Send for Lane {}
+
+fn newLane() -> Lane {
+  options: Options = { 30000, 268435456 };
+  limits := Limits.defaults();
+  lane: Lane = { pool(workerMemory.syncAllocRef().asAllocRef(),options,limits) };
+  return lane;
 }
 
-impl Https {
-  pub fn new(a: AllocRef) -> Self {
-    options: Options = { 30000, 268435456 };
-    client: Https = { pool(a, options, Limits.defaults()) };
-    return client;
-  }
+owned struct Job {
+  lane: Lane,
+  url: ByteBuf,
+  auth: ByteBuf,
+  metadata: bool,
+}
+owned struct Reply {
+  lane: Lane,
+  status: u16,
+  body: ByteBuf,
+  tag: ByteBuf,
+}
+owned struct Pending {
+  auth: ByteBuf,
+  url: ByteBuf,
+  metadata: bool,
+  handle: JoinHandle<Reply>,
 }
 
-impl Transport for Https {
-  fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
-    return self.request(url,metadata,tag,"",body,next);
-  }
-}
-
-impl RegistryTransport for Https {
-  fn request(self: &mut Self, url: str, metadata: bool, tag: str, auth: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+fn fetch(connections: &mut Pool<Client>, url: str, metadata: bool, tag: str, auth: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
     accept: str = metadata ? "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8" : "*/*";
     headers: [3]Header = { { "Accept", accept }, { "If-None-Match", tag }, { "Authorization", auth } };
     count: usize = tag.len == 0 ? 1 : 2;
@@ -34,7 +57,7 @@ impl RegistryTransport for Https {
       if (count == 1) headers[1] = headers[2];
       count++;
     }
-    response := match self.connections.request("GET", url, headers[..count], "") {
+    response := match connections.request("GET", url, headers[..count], "") {
       .Ok(v) => v, .Err(_) => { return 0; },
     };
     head := match response.head() { .Ok(v) => v, .Err(_) => { return 0; }, };
@@ -46,5 +69,83 @@ impl RegistryTransport for Https {
       match body.pushBytes(response.body()) { .Ok(_) => {}, .Err(_) => { return 0; }, };
     }
     return head.status;
+}
+
+fn download(job: Job) -> Reply {
+  a := workerMemory.syncAllocRef().asAllocRef();
+
+  data := ByteBuf.new(a);
+  tag := ByteBuf.new(a);
+  status := fetch(&mut job.lane.connections,job.url.asStr(),job.metadata,"",job.auth.asStr(),&mut data,&mut tag);
+  reply: Reply = { job.lane,status,data,tag };
+  return reply;
+}
+
+pub owned struct Https {
+  connections: Pool<Client>,
+  pending: Vec<Pending>,
+  idle: Vec<Lane>,
+}
+
+impl Drop for Https {
+  fn drop(self: &mut Self) {
+    while (self.pending.len() > 0) {
+      if let .Some(task) = self.pending.pop() { _ := task.handle.join(); }
+    }
+  }
+}
+
+impl Https {
+  pub fn new(a: AllocRef) -> Self {
+    options: Options = { 30000, 268435456 };
+    client: Https = { pool(a,options,Limits.defaults()), Vec<Pending>.new(a), Vec<Lane>.new(a) };
+    return client;
+  }
+
+  fn launch(self: &mut Self, url: str, metadata: bool, auth: str) -> Result<bool, AllocError> {
+    for (i: usize = 0; i < self.pending.len(); i++) {
+      item := &self.pending.asSlice()[i];
+      if (item.metadata == metadata && item.url.eqStr(url) && item.auth.eqStr(auth)) return .Ok(true);
+    }
+    // Three workers plus the foreground connection. The queue bounds
+    // memory even when more work is discovered than the consumer needs.
+    if (self.pending.len() >= 3) return .Ok(false);
+    try self.pending.reserve(1);
+    sync := workerMemory.syncAllocRef();
+    a := sync.asAllocRef();
+    key := try ByteBuf.fromStr(a,url);
+    header := try ByteBuf.fromStr(a,auth);
+    lane := match self.idle.pop() { .Some(v) => v, _ => newLane() };
+    job: Job = { lane, try ByteBuf.fromStr(a,url), try ByteBuf.fromStr(a,auth), metadata };
+    handle := match spawnWith<Job,Reply>(sync,job,download) { .Ok(v) => v, _ => { return .Ok(false); } };
+    item: Pending = { header,key,metadata,handle };
+    try self.pending.push(item);
+    return .Ok(true);
+  }
+}
+
+impl RegistryTransport for Https {
+  fn schedule(self: &mut Self, url: str, metadata: bool, auth: str) -> bool {
+    return match self.launch(url,metadata,auth) { .Ok(v) => v, _ => false };
+  }
+
+  fn request(self: &mut Self, url: str, metadata: bool, tag: str, auth: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+    for (i: usize = 0; i < self.pending.len(); i++) {
+      const queued := &self.pending.asSlice()[i];
+      if (tag.len != 0 || queued.metadata != metadata || !queued.url.eqStr(url) || !queued.auth.eqStr(auth)) continue;
+      task := match self.pending.swapRemove(i) { .Some(v) => v, _ => { return 0; } };
+      reply := match task.handle.join() { .Ok(v) => v, _ => { return 0; } };
+      swap<ByteBuf>(body,&mut reply.body);
+      swap<ByteBuf>(next,&mut reply.tag);
+      _ := self.idle.push(reply.lane);
+      return reply.status;
+    }
+    return fetch(&mut self.connections,url,metadata,tag,auth,body,next);
+  }
+}
+
+impl Transport for Https {
+  fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+    return self.request(url,metadata,tag,"",body,next);
   }
 }
