@@ -266,3 +266,9 @@ to the first baseline. After computing, `tree.baselineOffsets(id)` returns
 the exported first and last offsets, if available. Horizontal grids use
 the start and end tracks of each span for baseline sharing. Items without
 external metrics can synthesize baselines from their box edges.
+
+To select the baseline used by an atomic inline, set `baselineSource`
+to `.First` or `.Last`. The CSS adapter maps `baseline-source` to this
+field. `.Auto` uses the bottom edge for scrollable inline blocks and
+the last in-flow baseline for ordinary inline blocks. Explicit selection
+keeps the requested baseline independent of scrolling.

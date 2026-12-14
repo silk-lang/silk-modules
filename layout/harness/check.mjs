@@ -107,6 +107,14 @@ function smoke() {
   const toggle=[{set:[{node:1,style:{display:'block'}}]},{set:[{node:1,style:promoted.nodes[1].style}]}];
   for (const retain of ['copy','fresh','in-place'])
     assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
+  const measuredLines=invoke(doc(node(null,{width:100}),
+    node(0,{float:'left',width:64,height:18}),
+    {parent:0,style:{padding:4},measure:{minWidth:45,maxWidth:45,height:9,firstBaseline:7}})).result;
+  assert.equal(measuredLines.sources[2].firstBaseline,25);
+  assert.equal(measuredLines.sources[2].height,31);
+  const stretchedImage=invoke(doc(node(null,{width:200}),node(0,{float:'left',width:40,height:20}),
+    node(0,{replaced:true,justifySelf:'stretch'}))).result;
+  assert.deepEqual(stretchedImage.sources[2].rects,[{x:40,y:0,width:160,height:150}]);
   const interrupted=invoke(doc(node(null,{width:120}),node(0,{display:'inline'}),
     node(1,{display:'inline-block',width:17,height:9}),node(1,{width:44,height:20}),
     node(1,{display:'inline-block',width:27,height:11}))).result;

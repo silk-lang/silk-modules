@@ -152,14 +152,14 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 990 of 1,027 upstream spec and browser inputs.
-All 990 restore the same geometry after a hide, viewport change, restore and
+The current native adapter accepts 1,000 of 1,027 upstream spec and browser inputs.
+All 1,000 restore the same geometry after a hide, viewport change, restore and
 resize cycle. All 202 spec inputs containing a fragmentation descriptor match.
-Of the 710 spec cases, 677 match and 33 are
-unsupported. The original Chromium comparison matches 300 of 317 fixtures,
-differs for 13 and excludes four. Twelve differences involve non-atomic
+Of the 710 spec cases, 684 match and 26 are
+unsupported. The original Chromium comparison matches 302 of 317 fixtures,
+differs for 14 and excludes one. Thirteen differences involve non-atomic
 inline geometry with the ambient browser font. The upstream font mode
-matches 312, differs for one and excludes four. For `grid-absolute-static-fixed-content`, the same input
+matches 315, differs for one and excludes one. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with atomic inline boxes.
@@ -183,6 +183,12 @@ and repetitions. Within subgrids, orthogonal mapping requires definite
 placement on two inherited axes. Perpendicular blocks can lay out fixed-size
 atomic children and resolve percentages against a definite grid row. Simple
 flex lines support orthogonal baseline groups and reversed directions.
+
+A leading, fixed-size left float can also constrain measured leaves or
+replaced elements. Unbreakable lines that exceed the available interval
+move below the float. Equal-height wrapped measurements can use both
+the narrower interval and the full width below. Stretched replaced boxes
+fill the remaining inline size.
 
 A text run accepts one fixed float on each side. Its outline can be a
 rectangle, circle, ellipse, polygon, uniformly rounded box or inset, or
