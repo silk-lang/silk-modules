@@ -10,14 +10,14 @@ let scopedSheets = false;
 let hasControls = false;
 let focused = null;
 const kinds = "pointerdown pointerup click pointermove pointerenter pointerleave wheel keydown keyup focus blur input scroll layout pointercancel gotpointercapture lostpointercapture load error transitionrun transitionstart transitionend transitioncancel animationstart animationiteration animationend animationcancel selectionchange pointerover pointerout touchstart touchmove touchend touchcancel copy cut paste beforeinput closerequest navigate".split(" ");
-const noBubble = "pointerenter pointerleave focus blur scroll layout load error".split(" ");
+const noBubble = "invalid pointerenter pointerleave focus blur scroll layout load error".split(" ");
 
 function capture(options) {
   return options === true || !!(options && options.capture);
 }
 function syncMask(node) {
   let bits = node.type === "range" ? 1 << 7 : 0;
-  if (node.localName === "label" || (node.localName === "input" && node.type === "checkbox")) bits |= 4;
+  if (node.localName === "label" || (node.localName === "input" && (node.type === "checkbox" || node.type === "radio"))) bits |= 4;
   if (node._kind===2) bits |= (1<<11)|(1<<27);
   if (node._editable) bits |= (1<<31)|(1<<10)|(1<<9)|(1<<7)|15;
   let active = bits;
@@ -96,6 +96,7 @@ function send(target, type, x, y, extra) {
       target._data = event.value;
     }
   }
+  if (type === "input") target._tested=true;
   if (type === "input" && target._controlStates) {
     const states = statesFor(target, false);
     if (states !== target._controlStates) { target._controlStates = states; if (scopedSheets || (root && root._buildSheets)) refresh(); }
@@ -136,19 +137,22 @@ function labelTarget(label) {
 function activate(node, x, y, extra) {
   let control = node;
   while (control && !labelable(control) && control.localName !== "label" && control.localName !== "a") control = control.parentNode;
-  if (control?.disabled) return false;
-  const toggle = control?.localName === "input" && control.type === "checkbox";
-  // A checkbox click listener sees the tentative value, even when it
-  // cancels activation. Only a committed value emits input and change.
-  const before = toggle && control.checked;
-  if (toggle) control.checked = !before;
-  if (send(node, "click", x, y, extra)) {
-    if (toggle) control.checked = before;
+  if (control && isControlDisabled(control)) return false;
+  const radio=control?.localName==="input" && control.type==="radio" && !control.checked;
+  const toggle=radio || (control?.localName==="input" && control.type==="checkbox");
+  // Tentative activation is visible inside click handlers. On cancellation
+  // restore the previously checked radio before returning to the caller.
+  const before=toggle && control.checked;
+  const previous=radio && radioGroupPeers(control).find(n=>n.checked);
+  if (toggle) control.checked=!before;
+  if (send(node,"click",x,y,extra)) {
+    if (toggle) control.checked=before;
+    if (previous) previous.checked=true;
     return true;
   }
   if (toggle) {
-    send(control, "input", x, y);
-    send(control, "change", x, y);
+    send(control,"input",x,y);
+    send(control,"change",x,y);
   } else if (control?.localName === "label") {
     const target = labelTarget(control);
     if (target && !target.disabled) {
@@ -408,7 +412,7 @@ export class Node {
     return host.canvasContext(this, type, options);
   }
   getBoundingClientRect() { const r = geometry(this); return new DOMRect(r[0],r[1],r[2],r[3]); }
-  getClientRects() { return rectList(this.isConnected ? [this.getBoundingClientRect()] : []); }
+  getClientRects() { return itemList(this.isConnected ? [this.getBoundingClientRect()] : []); }
   get offsetParent() { return nodeOffsets(this).parent; }
   get offsetLeft() { return nodeOffsets(this).x; }
   get offsetTop() { return nodeOffsets(this).y; }
@@ -485,11 +489,14 @@ export class Node {
   get data() { return this._data; }
   set data(value) { this._data = String(value); host.setText(this._id, this._data); }
   get value() {
-    if (this.localName === "select" && !this._hasValue && this.firstChild) return this.firstChild.value;
+    if (this.type==="checkbox" || this.type==="radio") return this.getAttribute("value") ?? "on";
     return this._data;
   }
   set value(value) {
     this._hasValue = true;
+    if (this.type==="checkbox" || this.type==="radio") { this.setAttribute("value",value); return; }
+    if (this.localName==="input" && ["number","email","url","color","text","tel","password","search"].includes(this.type))
+      value=formRules().sanitize(this,value);
     if (this._kind === 2 || this.nodeType === 3) this.data = value;
     else this._data = String(value);
     if (this._controlStates) updateControls(this);
@@ -499,8 +506,14 @@ export class Node {
   checkValidity() { return validate(this, false); }
   reportValidity() { return validate(this, true); }
   setCustomValidity(text) { this._error = String(text); updateControls(this); }
-  get validationMessage() { return this._error || ""; }
-  get validity() { return { valid: validControl(this), customError: !!this._error, valueMissing: this.required && !this.value }; }
+  get willValidate() { return candidate(this); }
+  get validationMessage() { return formRules().message(this); }
+  get validity() { return formRules().compute(this); }
+  get name() { return this._attrs.name || ""; }
+  set name(value) { this.setAttribute("name",value); }
+  get form() { return formOwner(this); }
+  get multiple() { return this.hasAttribute("multiple"); }
+  set multiple(value) { this.toggleAttribute("multiple",value); }
   get textContent() {
     if (this.nodeType === 3) return this._data;
     return this.childNodes.map(n => n.textContent).join("");
@@ -539,7 +552,12 @@ export class Node {
   get hidden() { return this.hasAttribute("hidden"); }
   set hidden(value) { this.toggleAttribute("hidden", value); }
   get checked() { return this.hasAttribute("checked"); }
-  set checked(value) { this.toggleAttribute("checked", value); }
+  set checked(value) {
+    if (value && this.type==="radio") {
+      for (const peer of radioGroupPeers(this)) if (peer!==this && peer.checked) peer.removeAttribute("checked");
+    }
+    this.toggleAttribute("checked",value);
+  }
   setAttribute(name, value) {
     if (name === "className") name = "class";
     if (name === "tabindex") name = "tabIndex";
@@ -550,9 +568,10 @@ export class Node {
     const known = host.attribute(this._id, name, name === "tabIndex" ? Number(value) : text);
     if (name === "role" && known === false) console.warn("Unknown role: " + text);
     this._attrs[name] = text;
+    if (name==="value" && this._kind===2 && !this._hasValue && this.type!=="checkbox" && this.type!=="radio") this.data=text;
     if (name === "type" && this.localName === "input") syncMask(this);
     if (name === "contenteditable") syncEditing(this);
-    if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
+    syncValidity(this,name);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
   getAttribute(name) { return this.hasAttribute(name) ? this._attrs[name] : null; }
@@ -565,7 +584,7 @@ export class Node {
     host.attribute(this._id, name, null);
     if (name === "type" && this.localName === "input") syncMask(this);
     if (name === "contenteditable") syncEditing(this);
-    if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
+    syncValidity(this,name);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,null);
   }
   toggleAttribute(name, force) {
@@ -650,9 +669,141 @@ export class Canvas extends Node {
   constructor() { super(5, "canvas"); }
 }
 
-export class RangeInput extends Node {
+export class ValidityState {
+  constructor(flags = {}) {
+    this.valueMissing = !!flags.valueMissing;
+    this.typeMismatch = !!flags.typeMismatch;
+    this.patternMismatch = !!flags.patternMismatch;
+    this.tooLong = !!flags.tooLong;
+    this.tooShort = !!flags.tooShort;
+    this.rangeUnderflow = !!flags.rangeUnderflow;
+    this.rangeOverflow = !!flags.rangeOverflow;
+    this.stepMismatch = !!flags.stepMismatch;
+    this.badInput = !!flags.badInput;
+    this.customError = !!flags.customError;
+    this.valid = !(
+      this.valueMissing || this.typeMismatch || this.patternMismatch || this.tooLong
+      || this.tooShort || this.rangeUnderflow || this.rangeOverflow || this.stepMismatch
+      || this.badInput || this.customError
+    );
+  }
+}
+
+let formHelpers;
+function formRules() {
+  if (!formHelpers) {
+    const make=host.createFormSupport || native("forms")();
+    formHelpers=make(ValidityState,isControlDisabled,candidate,radioGroupPeers);
+  }
+  return formHelpers;
+}
+
+function lengthConstraint(node,key) {
+  const text=node.getAttribute(key);
+  if (!text || !/^\d+$/.test(text)) return -1;
+  return Number(text);
+}
+
+export class Input extends Node {
+  constructor(tag="input") { super(2,tag); }
+  get min() { return this._attrs.min || ""; }
+  set min(value) { this.setAttribute("min",value); }
+  get max() { return this._attrs.max || ""; }
+  set max(value) { this.setAttribute("max",value); }
+  get step() { return this._attrs.step || ""; }
+  set step(value) { this.setAttribute("step",value); }
+  get minLength() { return lengthConstraint(this,"minlength"); }
+  set minLength(value) { this.setAttribute("minlength",value); }
+  get maxLength() { return lengthConstraint(this,"maxlength"); }
+  set maxLength(value) { this.setAttribute("maxlength",value); }
+  get pattern() { return this._attrs.pattern || ""; }
+  set pattern(value) { this.setAttribute("pattern",value); }
+  get readOnly() { return this.hasAttribute("readonly"); }
+  set readOnly(value) { this.toggleAttribute("readonly",value); }
+  get defaultValue() { return this._attrs.value || ""; }
+  set defaultValue(value) { this.setAttribute("value",value); }
+  get valueAsNumber() { return formRules().parse(this.type,this.value); }
+  set valueAsNumber(n) { formRules().asNumber(this,n); }
+  get valueAsDate() { return formRules().asDate(this); }
+  set valueAsDate(date) { formRules().setDate(this,date); }
+  stepUp(n=1) { formRules().step(this,Math.trunc(Number(n)||0)); }
+  stepDown(n=1) { formRules().step(this,-Math.trunc(Number(n)||0)); }
+}
+
+function optionOwner(option) {
+  const parent=option.parentNode;
+  if (parent?.localName==="select") return parent;
+  if (parent?.localName==="optgroup" && parent.parentNode?.localName==="select") return parent.parentNode;
+  return null;
+}
+export class OptionElement extends Node {
+  constructor() { super(0,"option"); }
+  get value() { return this.getAttribute("value") ?? this.textContent.trim().replace(/\s+/g," "); }
+  set value(value) { this.setAttribute("value",value); }
+  get text() { return this.textContent; }
+  set text(value) { this.textContent=value; }
+  get index() { const p=optionOwner(this); return p ? p.options.indexOf(this) : -1; }
+  get selected() {
+    const owner=optionOwner(this);
+    return owner ? owner.selectedOptions.includes(this) : this.hasAttribute("selected");
+  }
+  set selected(value) {
+    const owner=optionOwner(this);
+    if (owner && !owner.multiple && value) owner.selectedIndex=this.index;
+    else {
+      this.toggleAttribute("selected",value);
+      if (owner) { owner._selected=true; updateControls(owner); }
+    }
+  }
+}
+
+export class SelectElement extends Node {
+  constructor() { super(0,"select"); }
+  get options() {
+    const list=[];
+    for (const child of this.childNodes) {
+      if (child.localName==="option") list.push(child);
+      else if (child.localName==="optgroup") for (const c of child.childNodes) if (c.localName==="option") list.push(c);
+    }
+    return itemList(list);
+  }
+  get size() { return lengthConstraint(this,"size")>0 ? Number(this._attrs.size) : 0; }
+  set size(n) { this.setAttribute("size",n); }
+  get selectedOptions() {
+    const items=this.options;
+    const selected=items.filter(c=>c.hasAttribute("selected"));
+    if (this.multiple) return itemList(selected);
+    if (selected.length) return itemList([selected[selected.length-1]]);
+    const first=!this._selected && this.size<=1 && items.find(c=>!isControlDisabled(c));
+    return itemList(first ? [first] : []);
+  }
+  get selectedIndex() { return this.options.indexOf(this.selectedOptions[0]); }
+  set selectedIndex(n) {
+    this._selected=true;
+    const options=this.options;
+    for (let i=0;i<options.length;i++) if (options[i].hasAttribute("selected")!==(i===n)) options[i].toggleAttribute("selected",i===n);
+    if (this._controlStates) updateControls(this);
+  }
+  get value() { return this.selectedOptions[0]?.value ?? ""; }
+  set value(value) { this.selectedIndex=this.options.findIndex(c=>c.value===String(value)); }
+}
+
+export class FormElement extends Node {
+  constructor() { super(0,"form"); }
+  get elements() {
+    const items=[];
+    visitAssociated(this,el=>items.push(el));
+    items.namedItem=name=>items.find(el=>el.id===name || el.name===name) || null;
+    return itemList(items);
+  }
+  get length() { return this.elements.length; }
+  get noValidate() { return this.hasAttribute("novalidate"); }
+  set noValidate(value) { this.toggleAttribute("novalidate",value); }
+}
+
+export class RangeInput extends Input {
   constructor() {
-    super(2, "input");
+    super("input");
     this.type = "range";
     this.min = "0";
     this.max = "100";
@@ -693,38 +844,83 @@ function control(node) {
   const name = node.localName;
   return name === "input" || name === "textarea" || name === "select" || name === "button";
 }
-function disabledControl(node) {
+export function isControlDisabled(node) {
+  if (!node || node.nodeType!==1) return false;
   if (node.disabled) return true;
-  for (let p = node.parentNode; p; p = p.parentNode) {
-    if (p.localName !== "fieldset" || !p.disabled) continue;
-    const legend = p.childNodes.find(child => child.localName === "legend");
+  if (node.localName==="option" && node.parentNode?.localName==="optgroup" && node.parentNode.disabled) return true;
+  for (let p=node.parentNode;p;p=p.parentNode) {
+    if (p.localName!=="fieldset" || !p.disabled) continue;
+    const legend=p.childNodes.find(child=>child.localName==="legend");
     if (!legend || !legend.contains(node)) return true;
   }
   return false;
 }
-function validControl(node) {
-  if (disabledControl(node)) return true;
-  if (node._error) return false;
-  if (node.type === "checkbox" || node.type === "radio") return !node.required || node.checked;
-  const text = node.value;
-  if (!text) return !node.required;
-  if (node.type === "email") {
-    const at = text.indexOf("@");
-    if (at < 1 || at + 1 >= text.length || text.indexOf("@", at + 1) !== -1 || text.includes(" ")) return false;
-  }
-  return !node._error;
+function candidate(node) {
+  if (!control(node) || node.localName==="button" || isControlDisabled(node)) return false;
+  if (node.localName!=="select" && (node.readOnly || ["button","hidden","reset","submit","image"].includes(node.type))) return false;
+  for (let p=node.parentNode;p;p=p.parentNode) if (p.localName==="datalist") return false;
+  return true;
 }
+function formOwner(node) {
+  if (!control(node) && !["fieldset","object","output","img"].includes(node.localName)) return null;
+  const id=node.getAttribute("form");
+  if (id!==null) {
+    const target=id && node.isConnected && findById(root,id);
+    return target && target.localName==="form" ? target : null;
+  }
+  for (let p=node.parentNode;p;p=p.parentNode) if (p.localName==="form") return p;
+  return null;
+}
+function visitAssociated(node,visit) {
+  if (node.localName!=="form") { visitControls(node,visit); return; }
+  let top=node;
+  while (top.parentNode) top=top.parentNode;
+  visitControls(top,child=>{if (formOwner(child)===node) visit(child);});
+}
+function radioGroupPeers(node) {
+  const name=node.name;
+  if (!name) return [node];
+  let top=node;
+  while (top.parentNode) top=top.parentNode;
+  const form=formOwner(node), peers=[];
+  visitControls(top,child=>{
+    if (child.type==="radio" && child.name===name && formOwner(child)===form) peers.push(child);
+  });
+  return peers;
+}
+function validControl(node) {
+  if (!candidate(node)) return true;
+  if (node._error) return false;
+  if (node.type==="checkbox") return !node.required || node.checked;
+  if (node.type==="radio" || node.localName==="select" || node.type==="file") return formRules().compute(node).valid;
+  if (!node.value) return !node.required;
+  if ((!node.type || node.type==="text") && !node.pattern &&
+      (!node._tested || (!node.hasAttribute("minlength") && !node.hasAttribute("maxlength")))) return true;
+  return formRules().compute(node).valid;
+}
+const validityAttributes="required disabled checked type min max step minlength maxlength pattern readonly multiple form name value".split(" ");
+function syncValidity(node,name) {
+  if (!hasControls || !validityAttributes.includes(name)) return;
+  if (node.localName==="fieldset" && name==="disabled") { updateControls(node); return; }
+  if (!node._controlStates) return;
+  if (node.type==="radio") {
+    let top=node;
+    while (top.parentNode) top=top.parentNode;
+    updateControls(top);
+  } else updateControls(node);
+}
+
 function visitControls(root, visit) {
   if (control(root)) visit(root);
   for (const child of root.childNodes) visitControls(child, visit);
 }
 function statesFor(node, isDefault) {
-  let states = disabledControl(node) ? "disabled" : "enabled";
+  let states = isControlDisabled(node) ? "disabled" : "enabled";
   if (isDefault) states += " default";
   if (node.required) states += " required";
   else states += " optional";
   if (node.checked) states += " checked";
-  if (node.localName !== "button" && !disabledControl(node)) {
+  if (candidate(node)) {
     if (validControl(node)) states += node._tested ? " valid user-valid" : " valid";
     else states += node._tested ? " invalid user-invalid" : " invalid";
   }
@@ -752,27 +948,33 @@ function updateControls(node) {
   if (changed && root && (scopedSheets || root._buildSheets)) refresh();
 }
 function validate(node, report) {
-  let valid = true;
-  visitControls(node, child => {
-    if (report) child._tested = true;
-    if (!validControl(child)) {
-      valid = false;
-      send(child, "invalid", 0, 0);
+  let valid=true, first=null;
+  visitAssociated(node,child=>{
+    if (candidate(child) && !validControl(child)) {
+      valid=false;
+      if (report) child._tested=true;
+      const prevented=send(child,"invalid",0,0);
+      if (report && !prevented && !first) first=child;
     }
   });
-  if (report) updateControls(node);
+  if (report) {
+    updateControls(node);
+    if (first) first.focus();
+  }
   return valid;
 }
 export class FormData {
   constructor(form) {
     this._entries = [];
     if (!form) return;
-    visitControls(form, node => {
+    visitAssociated(form, node => {
       const name = node.getAttribute("name");
-      if (!name || disabledControl(node) || node.localName === "button") return;
+      if (!name || isControlDisabled(node) || node.localName === "button") return;
       if (node.type === "reset" || node.type === "submit" || node.type === "button") return;
       if ((node.type === "checkbox" || node.type === "radio") && !node.checked) return;
-      this.append(name, node.value);
+      if (node.localName==="select") {
+        for (const option of node.selectedOptions) if (!isControlDisabled(option)) this.append(name,option.value);
+      } else this.append(name,node.value);
     });
   }
   append(name, value) { this._entries.push([String(name), String(value)]); }
@@ -798,13 +1000,16 @@ export function createBox(style, ...children) {
   return node;
 }
 export function createText(data = "") { const node = new Node(1, "#text"); node.data = data; return node; }
-export function createInput(style) { const node = new Node(2, "input"); node.style.set(style); return node; }
+export function createInput(style) { const node = new Input("input"); node.style.set(style); return node; }
 export function createElement(tag, options) {
   tag = tag.toLowerCase();
   if (tag === "canvas") return new Canvas();
+  if (tag === "select") return new SelectElement();
+  if (tag === "option") return new OptionElement();
+  if (tag === "form") return new FormElement();
   if (tag === "input" && options && options.type === "range") return new RangeInput();
   if (tag === "input" || tag === "textarea") {
-    const node = new Node(2, tag);
+    const node = new Input(tag);
     if (options && options.type) node.type = options.type;
     return node;
   }
@@ -871,7 +1076,7 @@ function nodeOffsets(node) {
   }
   return {x,y,parent};
 }
-function rectList(list) {
+function itemList(list) {
   list.item = index => list[index] || null;
   return list;
 }
@@ -1396,7 +1601,7 @@ export class Range {
       const unit = p.node.data.length ? rect.width / p.node.data.length : 0;
       out.push(new DOMRect(rect.left + p.first * unit, rect.top, unit * (p.last-p.first), rect.height));
     }
-    return rectList(out);
+    return itemList(out);
   }
   getBoundingClientRect() {
     const rects = this.getClientRects();

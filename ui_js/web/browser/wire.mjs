@@ -25,7 +25,7 @@ for (const name of [
   'height', 'hidden', 'high', 'hreflang', 'http-equiv', 'inputmode', 'integrity', 'is', 'itemprop',
   'itemscope', 'itemtype', 'kind', 'list', 'loading', 'loop', 'low', 'max', 'maxlength', 'media', 'method',
   'min', 'minlength', 'multiple', 'muted', 'name', 'nomodule', 'novalidate', 'open', 'optimum', 'pattern',
-  'ping', 'playsinline', 'popover', 'popovertarget', 'poster', 'preload', 'referrerpolicy', 'rel',
+  'ping', 'playsinline', 'popover', 'popovertarget', 'poster', 'preload', 'readonly', 'referrerpolicy', 'rel',
   'required', 'reversed', 'rows', 'sandbox', 'scope', 'scrolling', 'shape', 'size', 'sizes', 'slot',
   'spellcheck', 'srcdoc', 'srclang', 'srcset', 'step', 'summary', 'target', 'title', 'translate', 'type',
   'usemap', 'valign', 'width', 'wrap', 'xmlns', 'part', 'nowrap',

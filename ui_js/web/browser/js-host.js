@@ -1,5 +1,6 @@
 // ui-js-web for Vel. Browser JS owns callbacks, text metrics and canvas objects.
 // The Wasm tree owns layout, clipping geometry, focus and pointer defaults.
+import { createFormSupport } from './forms.mjs';
 import { Calls, OP, ATTRIBUTES, roleOf } from './wire.mjs';
 import { readbackContext } from './webgpu.mjs';
 import { cssHost, declarations } from './style.mjs';
@@ -46,6 +47,7 @@ export class JsHost {
     };
     const icons = new Map();
     this.ui = {
+      createFormSupport,
       create: (id, kind, node) => {
         if (this.slots.has(id)) throw new TypeError('Node already exists');
         const slot = this.free.pop() ?? this.ids.length;

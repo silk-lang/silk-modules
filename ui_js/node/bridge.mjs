@@ -4,6 +4,7 @@
 import { readFileSync, readSync, writeSync } from 'node:fs';
 import { attachCanvas,release,installImages } from './images.mjs';
 import { Console } from 'node:console';
+import { createFormSupport } from '../web/browser/forms.mjs';
 
 globalThis.console = new Console(process.stderr, process.stderr);
 globalThis.print = console.log;
@@ -325,6 +326,7 @@ export function install({manual = false, threaded = false, open, native=(id,...a
   globalThis.window = globalThis;
   globalThis.__velUI = invoke;
   const host = globalThis.__ui = {
+    createFormSupport,
     native,
     flush:()=>wire.flush(),
     compileStyleSheet(source) {
