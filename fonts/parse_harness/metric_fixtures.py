@@ -35,20 +35,46 @@ def records(advance, n, tail):
             + b''.join(pack('>h', -10 - i) for i in range(tail)))
 
 
-def offsets(long, first, last):
+def offsets(long, first, last, count=65537):
     def item(n):
         return pack('>I', n) if long else pack('>H', n // 2)
-    return item(0) * 2 + item(first) * 65535 + item(last)
+    return item(0) * 2 + item(first) * (count - 2) + item(last)
 
 
-def gvar(long):
-    # Two tuples shift the composite (gid 1) and its child (gid 65536).
-    first = bytes.fromhex('0001000009 000d2000 00 04 14003c0000 04 0000000000')
-    second = bytes.fromhex('0001000009 00132000 00 07 2828282800640000 07 00000000000028ec')
-    locs = offsets(long, len(first), len(first) + len(second))
-    shared = 21 + len(locs)
-    return (pack('>IHHI3sHI', 65536, 1, 1, shared, b'\x01\0\x01', long, shared + 2)
-            + locs + pack('>H', 16384) + first + second)
+def gvar(long, wide=False, count=65537, extended=True):
+    # Two tuples shift the composite (gid 1) and its child (last gid).
+    width = 3 if extended else 2
+
+    def record(data, pad=False):
+        start = 65537 if pad else 6 + width
+        b = (pack('>H', 1) + start.to_bytes(width, 'big')
+             + pack('>HH', len(data), 8192) + bytes(start - 6 - width) + data)
+        return b + bytes(0 if long else len(b) % 2)
+
+    first = record(bytes.fromhex('00 04 14003c0000 04 0000000000'))
+    second = record(bytes.fromhex('00 07 2828282800640000 07 00000000000028ec'), wide)
+    locs = offsets(long, len(first), len(first) + len(second), count)
+    shared = 18 + width + len(locs)
+    return (pack('>IHHI', 65536, 1, 1, shared) + count.to_bytes(width, 'big')
+            + pack('>HI', long, shared + 2) + locs + pack('>H', 16384) + first + second)
+
+
+def variation_fixtures():
+    extended = gvar(True)
+    legacy = gvar(False, count=3, extended=False)
+    for i, tables in enumerate(({b'GVAR': extended}, {b'GVAR': extended, b'gvar': legacy},
+                                {b'gvar': legacy}, {b'GVAR': extended[:20], b'gvar': legacy},
+                                {b'GVAR': extended[:21], b'gvar': legacy})):
+        yield f'gvarSelect{i}', sfnt(tables)
+    for i in range(4):
+        long = bool(i & 1)
+        ext = bool(i & 2)
+        yield f'gvarExtended{i}', gvar(long, ext)
+        data = bytearray(gvar(long, count=3, extended=ext))
+        for start, end in [(8, 4), (65530, 65528), (65530, 65530)]:
+            indexes = pack('>II' if long else '>HH', start, end)
+            data[20+ext:20+ext+len(indexes)] = indexes
+            yield f'gvarReversed{i}-{start}-{end}', bytes(data)
 
 
 def outline_tables(long, legacy):

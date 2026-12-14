@@ -16,7 +16,7 @@ GROUPS = {
     'model': '''tinos materialSymbols mplusVertical negativeVarAdvances verticalCff2 namesOnly amstelvar hvarNames ahem cmap12Font cmap14Font cmapSymbolFont cmap6Font vazirmatn vorgFont
         notoEmoji notoSansJp dmapBatch dmapMappings dmapOnly symbolNotdef macRoman unicodeFormat0
         cmap15Order0 cmap15Order1 cmap15Delta0 cmap15Delta1 dmap15Only'''.split(),
-    'variation': ['fontVorg', 'fontCubicGlyf', 'fontLinearGradientRectColr1', 'fontVazirmatnVarTrimmed'],
+    'variation': ['fontVorg', 'fontCubicGlyf', 'fontLinearGradientRectColr1', 'fontVazirmatnVarTrimmed', 'fontGvarUseMyMetrics'],
     'cff': ['notoSerifFont', 'iconsFont', 'cantarellFont', 'notoSerifTable'],
 }
 
@@ -55,9 +55,12 @@ def postscript(source):
 def fixtures(source):
     yield from postscript(source)
     yield from metric_fixtures.fixtures()
+    yield from metric_fixtures.variation_fixtures()
     for group, names in GROUPS.items():
         path = source / f'modules/parse/src/generated_{group}_fixtures.silk'
         values = dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"', path.read_text(), re.S))
+        if group == 'variation':
+            yield 'gvarSkia', bytes.fromhex((values['skiaSharedTuples'] + values['skiaGlyphI']).replace('\\x', ''))
         if group == 'cff':
             for key in ('notoSerifTable', 'cantarellTable', 'iconsTable', 'iconsMatrixTable', 'exampleCff2',
                         'notoSansCffTable', 'notoSansCff2Table'):
