@@ -38,11 +38,18 @@ needs live lists, asynchronous replacement, nested grouping objects and
 detached rules. Both paths use the same single-rule parser.
 
 Construct an owned sheet with `StyleSheet.make(allocator, id, constructed)`.
+Use a unique ID for each sheet because live lists verify their owner by ID.
 Keep rule IDs and `RuleList` handles across mutations. Reacquire references with
 `rule` or `ruleMut` after mutation. Rule IDs are scoped to one sheet. The sheet
 retains detached rules until it drops, so a retained grouping rule can still be
 queried and edited. The list returned by `cssRules` follows the active root
 rules. Use `rulesFor(ruleID)` to access child lists.
+
+Read a rule's `ruleType` and `conditionText` through its rule reference.
+Use `setConditionText` on the sheet to update media, supports and container
+conditions. Use `setKeyText` for offsets and `setKeyframesName` for animation
+names. These edits preserve rule IDs. Invalid edits leave the sheet unchanged.
+See [stylesheet tests](om_sheet_tests.vel).
 
 `loadResponse` accepts bytes, MIME and origin information supplied by a trusted
 loader. MIME, network and decoding failures leave the current rules intact.
@@ -83,7 +90,8 @@ numbers, colors, transforms, image text and unparsed declarations.
 Create a live `css.style_map.StylePropertyMap` with `forDeclaration` or
 `forInline`. Pass the value store when reading or writing entries. The
 inline version updates the owner's serialized style attribute after
-successful edits. See [typed value tests](typed_value_tests.vel).
+successful edits. Typed writes use `setTypedProperty` and return `TypeError`
+for invalid declarations. See [typed value tests](typed_value_tests.vel).
 
 `css.typed_color.CSSColorValue` retains numeric components, units and
 `none`. Use `absolute` to inspect coordinates, `to` to obtain another
@@ -131,7 +139,8 @@ current `Binding` on each read. A binding includes the snapshot index,
 attachment state, pseudo and optional layout facts. Check `layoutComplete`
 to tell when a resolved value requires additional host measurements.
 The typed map uses computed values, keeping percentages independent of
-layout. Read [the computed examples](om_computed_tests.vel) for details.
+layout. Use `element()` to get the associated element and `keys()` on the
+map for an owned snapshot of property names. Read [the computed examples](om_computed_tests.vel) for details.
 
 ## Adopted stylesheets
 
