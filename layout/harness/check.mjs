@@ -229,6 +229,62 @@ function smoke() {
     node(0,{width:15,height:8}))).result;
   assert.equal(collapsedWrap.sources[0].height,50);
   assert.deepEqual(collapsedWrap.sources[3].rects,[{x:0,y:10,width:15,height:8}]);
+  // Wrapping depends on the whole word, including the prefix outside
+  // the span. Refit the same sources at a width that admits the trailer.
+  for (const prefix of [1,2,5,13]) {
+    const w=(prefix+2)*5;
+    const run={fonts,...doc(node(null,{width:w,fontKey:1}),{parent:0,text:'a'.repeat(prefix)},
+      node(0,{display:'inline',fontKey:1}),{parent:2,text:'bc de'})};
+    const narrow=invoke(run).result.sources;
+    assert.equal(narrow[0].height,20);
+    assert.deepEqual(narrow[2].rects,[{x:w-10,y:0,width:10,height:10},{x:0,y:10,width:10,height:10}]);
+    for (const retain of ['copy','in-place','fresh']) {
+      const cycle=[{set:[{node:0,style:{width:w+15,fontKey:1}}]}];
+      const refit=invoke({...run,updates:{iterations:1,retain,cycle}}).result.sources;
+      assert.deepEqual(refit[2].rects,[{x:w-10,y:0,width:25,height:10}]);
+      assert.equal(refit[3].x,0);
+    }
+  }
+  // Asymmetric cloned decoration must be counted on both sides of
+  // each run, including when the two fragments touch after a wrap.
+  for (const left of [1,3,7]) {
+    const right=left+2;
+    const w=left+right+10;
+    const rtl={fonts,...doc(node(null,{direction:'rtl',unicodeBidi:'bidi-override',fontKey:1,width:2*w}),
+      node(0,{display:'inline',direction:'rtl',boxDecorationBreak:'clone',padding:{left,right}}),
+      {parent:1,text:'AB'},node(1,{display:'inline',direction:'ltr',unicodeBidi:'embed'}),
+      {parent:3,text:'cd '},node(0,{display:'inline',direction:'ltr',unicodeBidi:'embed'}),{parent:5,text:'ef'})};
+    const boxes=invoke(rtl).result.sources;
+    assert.deepEqual(boxes[1].rects,[{x:w,y:0,width:w,height:10},{x:0,y:0,width:w,height:10}]);
+    assert.equal(boxes[2].rects[0].x,w+left);
+    assert.deepEqual(boxes[4].rects,[{x:left,y:0,width:10,height:10}]);
+    assert.equal(boxes[6].rects[0].y,10);
+  }
+  // An external font table is authoritative for baseline geometry.
+  // A float continues to exclude a following formatting context only
+  // until its own bottom, including when the new context must clear it.
+  for (const ascent of [3,4,5]) for (const w of [50,100]) {
+    const mixed={fonts:[...fonts,{fontSize:6,ascent,descent:6-ascent}],...doc(
+      node(null,{width:100,fontKey:1}),{parent:0,text:'ab'},
+      node(0,{display:'inline',fontKey:2,paddingLeft:2,marginLeft:1}),{parent:2,text:'xy'},
+      node(0,{float:'left',width:15,height:23}),
+      node(0,{display:'flex',fontKey:1,width:w}),{parent:5,text:'aa'},
+      node(5,{display:'inline-block',width:11,height:12}),{parent:5,text:' bb'},
+      {parent:0,text:'a '},node(0,{display:'contents',fontKey:2}),{parent:10,text:'z'})};
+    const rows=invoke(mixed).result.sources;
+    assert.deepEqual(rows[2].rects,[{x:26,y:8-ascent,width:8,height:6}]);
+    assert.equal(rows[3].x,2);
+    assert.equal(rows[5].x,w>85?0:15);
+    assert.equal(rows[5].y,w>85?23:10);
+    assert.equal(rows[7].x,10);
+    assert.equal(rows[8].x,21);
+    assert.equal(rows[11].x,10);
+    assert.equal(rows[11].y,rows[9].y+8-ascent);
+  }
+  const deep={fonts,...doc(node(null,{width:20,fontKey:1}))};
+  for (let i=0;i<260;i++) deep.nodes.push(node(i,{display:'inline'}));
+  deep.nodes.push({parent:260,text:'overflow'});
+  assert.equal(invoke(deep,true),null);
   const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
     {parent:0,text:'\n'},{parent:0,text:' cd'})};
   const lines=invoke(paragraph).result.sources;

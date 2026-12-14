@@ -51,7 +51,7 @@ the fixture. The spec runner checks the
 expected fields, including nested arrays. Both use a tolerance of 0.02 CSS px.
 An unexpected CLI crash, a mismatch or zero matches fails the run. With
 `--strict`, unsupported requests also fail. The full browser run still
-reports a difference. The JSON files preserve names and first differing fields.
+reports differences. The JSON files preserve names and first differing fields.
 
 ## Native protocol
 
@@ -152,16 +152,24 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 1,015 of 1,027 upstream spec and browser inputs.
-All 1,015 restore the same geometry after a hide, viewport change, restore and
-resize cycle. All 202 spec inputs containing a fragmentation descriptor match.
-Of the 710 spec cases, 699 match and 11 are
-unsupported. The original Chromium comparison matches 302 of 317 fixtures,
-differs for 14 and excludes one. Thirteen differences involve non-atomic
-inline geometry with the ambient browser font. The upstream font mode
-matches 315, differs for one and excludes one. For `grid-absolute-static-fixed-content`, the same input
-expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
-uses the grid content box as specified by the spec fixture. Browser runs
+The native adapter accepts all 1,027 upstream spec and browser inputs.
+Every input restores the same geometry after a hide, viewport change,
+restore and resize cycle. All 710 spec cases match, including the 202
+inputs containing a fragmentation descriptor.
+
+Chromium matches 302 of 317 fixtures with the original browser defaults.
+Thirteen differences involve non-atomic inline geometry with the ambient
+browser font. The optional upstream font mode matches 315 of 317. Both
+modes run every fixture and report two other differences.
+
+- For `grid-absolute-static-fixed-content`, the same input expects x = 120
+  in the spec fixture and x = 100 in Chromium. The engine uses the grid
+  content box as specified by the spec fixture.
+- For `text-mixed-flow-and-flex`, the nested inline starts at y = 4 using
+  the supplied font ascents of 8 and 4. Chromium places it at y = 3
+  with the loaded monospace font.
+
+Browser runs
 represent fixed, unbreakable measurements with atomic inline boxes.
 Zero-width markers set first and last baselines independently. A measured
 zero-height source still generates a line box unless `hasLineBoxes` is false.
@@ -171,7 +179,11 @@ using an independent sample and read each text node with a DOM Range.
 Custom baselines in shaped text still need a browser representation.
 
 A source with `text` uses the ancestor's one-based `fontKey` in `fonts`.
-Adjacent text sources share a measured line layout. The adapter accepts
+Adjacent text sources share a measured line layout across inline element
+boundaries. Nested inline descendants retain separate source rectangles
+for each line and directional embedding. Cloned and sliced decorations
+contribute to line fitting. Anonymous flex items can contain text, and
+a left float can constrain a following formatting context. The adapter accepts
 ASCII and directional marks, tabs, line breaks, text indentation, alignment
 and justification. Fixed inline-block leaves can participate in a text run.
 The adapter can wrap text around one absolutely positioned rectangle

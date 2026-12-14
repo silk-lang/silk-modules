@@ -142,6 +142,11 @@ A measured leaf accepts a `Measurement` containing min-content width, max-conten
 For adjacent text sources, use [InlineProfile](profile.vel). Supply one
 `InlineUnit` per cluster with its shaped `advance`, `source` and `kind`.
 Set `lineHeight`, `baseline`, `spaceWidth` and `tabWidth` in pixels.
+A positive advance on a space overrides the default `spaceWidth`. A
+`ClosingEdge` unit after preserved spaces keeps the decoration on the
+same line. Within an RTL override, mark units in an LTR embedding with
+`embedded` to retain their logical order. An atomic box separates runs,
+while a positioned anchor consumes no inline space.
 `profile.measure(units)` normalizes whitespace across source boundaries
 and returns intrinsic widths and the unwrapped height. Call
 `profile.layout(units, width)` to get the wrapped height. Units marked
@@ -219,7 +224,7 @@ empty input, insufficient space or a row larger than its frame. See
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, arbitrary orthogonal formatting contexts, general float layout, tables, balanced multicolumn layout and complete fragmentation of nested flows. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, arbitrary orthogonal formatting contexts, general float layout, tables, balanced multicolumn layout and complete fragmentation of nested flows. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. The [native adapter](harness/README.md#coverage) matches all upstream spec fixtures. Full CSS conformance and some Chromium differences remain open.
 
 ## Verification and benchmarks
 
