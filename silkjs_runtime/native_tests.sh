@@ -79,6 +79,7 @@ for backend in direct llvm; do
       sh http2_tests.sh "$exe"
       python3 ../silkjs_inspector/tests.py "$exe"
     fi
+    sh test_runner_tests.sh "$exe" "${SILKJS_RUNTIME_TESTS:-}"
     sh typescript_tests.sh "$exe"
     python3 ../silkjs_amaro/tests.py "$exe"
     echo "Native runtime passed $backend -O$level"

@@ -51,6 +51,35 @@ The native loader uses [a separate parser VM](typescript.vel) without file, envi
 
 [TypeScript CLI tests](typescript_tests.sh) check mixed module graphs, flags, restricted paths and non-executing checks. The native suite also runs all [28 upstream TypeScript cases](../silkjs_amaro/reference.json), with nine execution checks. Run `SILKJS_RUNTIME_TESTS=../../modules/silkjs/modules/runtime/tests sh native_tests.sh` to include the [adapted inspector tests](../silkjs_inspector/tests.py). Inspector evaluation executes trusted application code in the same VM. No debugger listener is opened.
 
+### Terminal, signal tracing and iterable streams
+
+The native REPL reads terminal input in raw mode and restores the terminal
+for evaluation and on close. It supports history, editor input and previews
+with side-effect checks. Pass `preview: false` to `repl.start()` to suppress
+previews. An active VM script can opt into SIGINT interruption with
+`breakOnSigint: true`, including inside an `Atomics.wait` call.
+Use `--trace-sigint` or `util.setTraceSigInt(true)` for a stack on
+interrupt, and `--trace-uncaught` to print source locations for throws.
+
+Enable `node:stream/iter` and `node:zlib/iter` with
+`--experimental-stream-iter`. The modules load on demand. Pipelines carry
+batches of bytes, and each compression transform keeps a native codec open
+across batches until its final flush or cancellation. This example reads
+compressed data as it becomes available.
+
+```sh
+"$exe" --experimental-stream-iter --input-type=module -e '
+  import { pull } from "node:stream/iter"
+  import { compressGzip } from "node:zlib/iter"
+  ;(async () => {
+    for await (const batch of pull(["first", "second"], compressGzip())) {
+      console.log(Buffer.concat(batch).length)
+    }
+  })()
+'
+sh startup_tests.sh "$exe" /path/to/modules/silkjs/modules/runtime/tests
+```
+
 ## Package commands
 
 The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.json, these commands install project dependencies or work with the shared workspace. The examples below assume the workspace contains a package named `app`.
@@ -393,3 +422,16 @@ the next starts. The native CLI supports both forms with eval and stdin.
 Run `sh module_tests.sh .vel-cache/out/silkjs-native` to verify linked file
 identity, late loads, startup and worker preload ordering against the pinned
 upstream tests.
+
+### Native test runner
+
+`node:test` and `node:test/reporters` load on demand. The native CLI accepts
+a single entry with `--test`. Use `run({ files })` to run a list of files in
+child processes or `isolation: 'none'` to share the current process. Test
+coverage adds source counters during loading only when requested. Instrumented
+code can have different debugger offsets. Automatic test discovery, watch mode
+and arbitrary reporter modules remain unsupported.
+
+Run `sh test_runner_tests.sh` for the ESM context and reporter checks and the
+upstream plan, snapshot, mocking, execution and coverage harnesses. Supply
+`NODE` to select the reference executable (tested with Node 24.22.3).
