@@ -144,11 +144,14 @@ are outside the sample. Copying is timed in copy mode. Layout work counters
 represent node visits and reused subtrees. There is no separate probe,
 callback or patch engine, so those counters are zero.
 
-The runner includes the original nine deep-random, block, flex, measured, nested
-and card workloads. Update benchmarks exercise no change, style replacement,
-hide/show and viewport resize on those same trees. The large grid workloads exceed current engine limits. The text-heavy upstream
-update scenes, compiler provisioning, PGO, spec harvesting, browser transport
-cache, and CI generation are outside this runner.
+The runner includes all 15 first-layout workloads. Use `--only grid-` to
+select the six grid workloads covering fixed, fractional and intrinsic
+columns, nested grids, auto-placement and a named-area shell. Update
+benchmarks exercise no change, style replacement, hide/show and viewport
+resize on those same trees. The `--small` flag skips the grid suite and
+the largest original workloads. The text-heavy upstream update scenes,
+compiler provisioning, PGO, spec harvesting, browser transport cache and
+CI generation are outside this runner.
 
 ## Coverage
 

@@ -285,6 +285,21 @@ function smoke() {
   for (let i=0;i<260;i++) deep.nodes.push(node(i,{display:'inline'}));
   deep.nodes.push({parent:260,text:'overflow'});
   assert.equal(invoke(deep,true),null);
+  // The minimum and max-content contribution bound a growing track.
+  // Resolve the same three cases near the end of a tall fixed template.
+  for (const maxWidth of [10,75,140]) {
+    const tracks=Array(1000).fill(2);
+    const scene=doc(node(null,{display:'grid',width:100,gridTemplateColumns:[{minmax:[40,'max-content']},{fr:1}],gridTemplateRows:tracks}),
+      {...node(0,{gridColumnStart:1,gridRowStart:900}),measure:{minWidth:0,maxWidth,height:2}},
+      node(0,{gridColumnStart:2,gridRowStart:900}));
+    const sources=invoke(scene).result.sources;
+    const first=Math.max(40,Math.min(maxWidth,100));
+    assert.equal(sources[0].height,2000);
+    assert.deepEqual(sources[2].rects,[{x:first,y:1798,width:100-first,height:2}]);
+    // A nonuniform long track list must never be silently compressed.
+    tracks[998]=4;
+    assert.equal(invoke(scene,true),null);
+  }
   const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
     {parent:0,text:'\n'},{parent:0,text:' cd'})};
   const lines=invoke(paragraph).result.sources;
@@ -428,7 +443,7 @@ async function bench(incremental) {
   const limit=Number(option('--max-regression',5));
   assert.ok(Number.isInteger(iterations)&&iterations>0&&Number.isFinite(limit));
   for (const workloadName of names) {
-    if (args.includes('--small')&&workloadName.endsWith('0k')) continue;
+    if (args.includes('--small')&&(workloadName.endsWith('0k')||workloadName.startsWith('grid-'))) continue;
     if (only && !workloadName.includes(only.split('/')[0])) continue;
     const input=workload(workloadName);
     const scenarios=incremental?updates(input):{cold:null};
