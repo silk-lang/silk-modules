@@ -13,11 +13,13 @@ mkdir -p "$out"
 # Keep the independently packaged gfx_extrude source unchanged.
 root=$(mktemp -d "$out/gfx-root.XXXXXX")
 trap 'rm -rf "$root"' EXIT
-for package in gfx graphics fonts svg motion codec css compression webfonts unicode icu xml html url; do
+for package in binary64.vel codec compression css css_lexer css_numeric css_properties css_scan css_syntax \
+  fonts gfx gfx_math graphics graphics_math image_codec jpeg motion png_codec rgba_image silkjs svg \
+  vector_coverage web_encoding web_url webfonts unicode icu xml html url; do
   ln -s "$PWD/$package" "$root/$package"
 done
 cp gfx/wasm/modules.vel "$root/modules.vel"
-echo 'pub import gfx.engine.frame { Frame }' >"$root/frame.vel"
+echo 'pub import gfx.engine.frame { Frame, Uniforms, PacketCamera }' >"$root/frame.vel"
 for name in $targets; do
   entry=gfx/wasm/$name.vel
   if [ "$name" = full ]; then

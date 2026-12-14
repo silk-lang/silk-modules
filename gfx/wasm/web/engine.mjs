@@ -121,6 +121,15 @@ export class EngineHost extends WebGPUHost {
     if(op===43){
       this.flags=new DataView(bytes.buffer,p+116,4).getUint32(0,true)
       this.write(this.uniforms,bytes)
+      // Sparse geometry owns a separate instance-index buffer. It has no
+      // cluster mask suffix, so use the linear path only for those draws.
+      this.sparseFrame=this.uniforms
+      if(this.sparse.length&&new DataView(bytes.buffer,p+124,4).getUint32(0,true)){
+        const frame=bytes.slice()
+        new DataView(frame.buffer).setUint32(124,0,true)
+        this.upload('sparseUniforms',frame,GPUBufferUsage.UNIFORM)
+        this.sparseFrame=this.sparseUniforms
+      }
       this.currentView=new Float32Array(bytes.buffer,p,56).slice()
       if(this.flags&1)for(let i=0;i<3;i++)this.write(this['matrix'+i],bytes.subarray(896+i*64,960+i*64))
     } else if(op===44)this.upload('packed',bytes,GPUBufferUsage.STORAGE)
@@ -188,7 +197,7 @@ export class EngineHost extends WebGPUHost {
       if(previous!==pipeline||tex){
         previous=pipeline
         group=cascade>=0?this.bind(pipeline,this['matrix'+cascade],this.sparseObjects,this.sparseIds)
-          :this.bind(pipeline,this.uniforms,this.sparseObjects,this.sparseIds,this.map0,this.map1,this.map2,...(tex?[tex,this.sampler]:[]))
+          :this.bind(pipeline,this.sparseFrame,this.sparseObjects,this.sparseIds,this.map0,this.map1,this.map2,...(tex?[tex,this.sampler]:[]))
         pass.setPipeline(pipeline)
         pass.setBindGroup(0,group)
       }

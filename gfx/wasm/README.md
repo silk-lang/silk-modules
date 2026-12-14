@@ -66,6 +66,8 @@ use simpler algorithms than the original clustered and multipass studio
 renderer. Materials, environment lighting and mesh detail differ. The
 WebGL2 SDR fallback is included for browser testing.
 
+The scene and full engine profiles share [light clustering](../engine/clusters.vel) with the native renderer. Above 16 lights, the guest appends 256 cluster masks to the instance index upload. Sparse surface draws use separate index storage and follow the linear light loop. The [engine check](engine-check.mjs) compares readbacks at 16 lights and after eight distant lights activate clustering.
+
 ## Validation
 
 The headless test compares frame, shader and geometry results between

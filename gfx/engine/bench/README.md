@@ -43,3 +43,13 @@ fixture and the specified compiler flags.
 ## WebGPU transport
 
 The separate WebGPU transport test alternates six pairs of 24-frame batches after three warmup frames. Both paths render the same upstream fixture at 257 by 257 and wait for device completion. The CPU path reads back every frame. The shared path submits texture views and reads back the last frame outside the timed interval. The test validates matching final image checksums. On SwiftShader here the medians were 755 ms per CPU batch and 671 ms per shared batch, with substantial run-to-run variation. This compares two Vel presentation paths. It does not compare the Silk renderer.
+
+## Clustered lights
+
+Run `VEL_GFX_CLUSTERS=1 .vel-cache/out/gfx_engine_bench` after building.
+This mode compares the full 24-light loop with the 8 by 4 by 8 cluster
+masks on a lit box at 257 by 257. It alternates six pairs of 24 frames,
+waits for WebGPU completion and verifies identical final image checksums.
+The cost of constructing and uploading masks is included. Lights here
+have short ranges. A scene where every light reaches every tile has less
+opportunity to skip fragment work.

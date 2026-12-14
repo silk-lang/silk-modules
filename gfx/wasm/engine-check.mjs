@@ -49,6 +49,16 @@ for(const profile of ['core','full']){
     e.renderFrame(frame)
     const b=await canvas.hash()
     assert.notEqual(a,b)
+    // The last eight lights are out of range. Going from the linear path
+    // to 8x4x8 cluster masks must leave every rendered channel unchanged.
+    const lights=Array.from({length:24},(_,i)=>gfx.Light.makePointLight(
+      {x:i<16?(i%4-1.5)*0.4:20,y:Math.floor(i/4)*0.4-0.6,z:0.9},
+      {x:0.2,y:0.65,z:0.9},{range:0.8,intensity:0.08}))
+    e.renderFrame({...frame,lights:lights.slice(0,16)})
+    const linear=await canvas.hash()
+    assert.notEqual(linear,b)
+    e.renderFrame({...frame,lights})
+    assert.equal(await canvas.hash(),linear)
     e.loadFont(readFileSync('fonts/fixtures/RobotoFlex.subset.ttf'))
     const metrics=e.setText(0,'Vel',{weight:600,depth:0.2,bevel:0.01})
     assert.ok(metrics.triangleCount>30)
@@ -75,6 +85,10 @@ for(const profile of ['core','full']){
       e.renderFrame({...view,meshes:[]})
       const sparse=await canvas.pixels()
       assert.ok(sparse.some((v,i)=>i%4===0&&v>128))
+      e.renderFrame({...frame,lights:lights.slice(0,16)})
+      const mixed=await canvas.hash()
+      e.renderFrame({...frame,lights})
+      assert.equal(await canvas.hash(),mixed)
       e.setSparseDraws([])
       e.destroyCustomMesh(mesh.mesh)
       const ui=e.createUiSurface(64,64)

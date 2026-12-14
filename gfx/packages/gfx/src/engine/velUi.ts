@@ -4,12 +4,20 @@ import {InvalidUiWireError,UiMutationFailedError,type UiHitMirrorEntry} from '..
 // Vel UI guest once per surface. Its draw records feed the SVG rasterizer.
 const xml=(s:string)=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')
 const keys=['color','background-color','font-size','font-weight','font-family','opacity','border-color','border-radius']
-interface Node {text:string;props:Map<string,string>;rules:Map<number,string>}
+interface Node {
+  text:string
+  props:Map<string,string>
+  rules:Map<number,string>
+  surface?:{id:number;width:number;height:number;opaque:boolean}
+}
+interface Keyframe {offset:number;declarations:string}
 export class VelUi {
   private nodes=new Map<number,Node>()
   private instance:WebAssembly.Instance
   private wire:Uint8Array=new Uint8Array()
   private drawn:string[]=[]
+  private pending:Keyframe[]=[]
+  private keyframes=new Map<string,Keyframe[]>()
   private text:string[]=[]
   readonly hits:UiHitMirrorEntry[]=[]
   constructor(module:WebAssembly.Module){
@@ -17,9 +25,23 @@ export class VelUi {
     this.instance=new WebAssembly.Instance(module,{env:{
       sqrt:Math.sqrt,cbrt:Math.cbrt,sin:Math.sin,cos:Math.cos,atan2:Math.atan2,pow:Math.pow,
       silkui_role:()=>0,
+      silkui_keyframe:(offset:number,p:number,n:number)=>{
+        this.pending.push({offset,declarations:read(p,n)})
+      },
+      silkui_keyframes:(p:number,n:number)=>{
+        this.keyframes.set(read(p,n),this.pending)
+        this.pending=[]
+      },
+      silkui_surface:(id:number,surface:number,width:number,height:number,opaque:number)=>{
+        this.node(id).surface={id:surface>>>0,width:width>>>0,height:height>>>0,opaque:!!opaque}
+      },
       silkui_take:(p:number,n:number)=>{new Uint8Array(this.memory.buffer,p,n).set(this.wire);return n},
       silkui_text:(id:number,p:number,n:number)=>{this.node(id).text=read(p,n);return 0},
-      silkui_property:(id:number,key:number,p:number,n:number)=>{this.node(id).props.set(keys[key]!,read(p,n))},
+      silkui_property:(id:number,key:number,p:number,n:number)=>{
+        const props=this.node(id).props
+        if(n)props.set(keys[key]!,read(p,n))
+        else props.delete(keys[key]!)
+      },
       silkui_style:(id:number,state:number,p:number,n:number)=>{this.node(id).rules.set(state,read(p,n))},
       silkui_measure:(id:number,size:number)=>[...this.node(id).text].length*size*0.55,
       silkui_draw:(id:number,kind:number,parent:number,state:number,x:number,y:number,w:number,h:number)=>{
