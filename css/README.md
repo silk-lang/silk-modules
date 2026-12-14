@@ -179,3 +179,7 @@ For a top-down tree walk, [AncestorFilter](ancestor_filter.vel) tracks ancestor 
 The `:dir()` pseudo-class uses the closest explicit `dir=ltr` or `dir=rtl` in the path. As in Silk, `auto` defers to the parent and the root defaults to left-to-right.
 
 `matchesTarget(selectors, path, target, states)` matches generated content and host parts. The final element in `path` is the origin. For `button:hover::before:active`, supply `hover` on the button and `active` in the target state string. `matches` continues to select the element itself. The [target tests](target_tests.vel) cover the two upstream pseudo-element groups, including mixed lists and specificity.
+
+Use `MatchContext.make(limit)` to share a step budget across calls. `matchElement` distinguishes `.Err(.MatchLimit)` from `.Ok(.None)`. `matchElementFiltered` takes an ancestor filter and the keys returned by `collectArmAncestors` for the same selector list. An excluded arm consumes one step. Fill `target` and `states` to select a host part. The exact charges for complex selectors depend on Vel's slice-based tree traversal. For example, the host supplies the index of a sibling directly.
+
+[Sharing analysis](sharing.vel) summarizes which parts of the tree a selector may inspect. `analyzeSelector` returns the read flags and bounds on reuse between siblings in a single pass. Reuse still requires equivalent local state and a compatible ancestor chain.
