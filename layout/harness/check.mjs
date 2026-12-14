@@ -8,6 +8,8 @@ import {readFileSync,writeFileSync,readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {dirname,join,resolve} from 'node:path';
 import assert from 'node:assert/strict';
+import {gridPositionedContracts} from './grid-contracts.mjs';
+import {retainedContracts, gridFragmentContracts} from './retained.mjs';
 import {blockContracts, engineContracts, positionedContracts} from './contracts.mjs';
 const here=dirname(fileURLToPath(import.meta.url));
 const args=process.argv.slice(2);
@@ -47,6 +49,9 @@ function checkFonts() {
   }
 }
 function smoke() {
+  retainedContracts(invoke, doc, node);
+  gridPositionedContracts(invoke, doc, node);
+  gridFragmentContracts(invoke, doc, node);
   engineContracts(invoke, doc, node);
   blockContracts(invoke, doc, node);
   positionedContracts(invoke, doc, node);
