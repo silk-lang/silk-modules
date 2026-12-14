@@ -1,0 +1,163 @@
+// Stable function and block indices, adapted from js_compiler_state.
+// Slots never move logically and a removed index cannot alias a new tree.
+import quickjs.emit { Emitter }
+import quickjs.variables { Bindings, Diagnostic, Source }
+import atom_table { AtomTable }
+import string_storage { Text }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.ops { replace }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const NONE: u32 = 0xffffffffU;
+
+pub owned struct Block {
+  pub label: u32,
+  owner: Option<Text>,
+}
+
+pub owned struct Definition {
+  pub emitter: Emitter,
+  pub bindings: Bindings,
+  pub parent: u32,
+  pub firstChild: u32,
+  pub lastChild: u32,
+  pub next: u32,
+  pub previous: u32,
+  pub blocks: Vec<Block>,
+  pub source: ByteBuf,
+  pub parentConstant: u32,
+  pub definedArgs: u16,
+  pub hasPrototype: bool,
+  pub hasEval: bool,
+  pub stripDebug: bool,
+  pub stripSource: bool,
+  pub active: bool,
+}
+
+impl Definition {
+  fn empty(a: AllocRef, position: u32) -> Self {
+    result: Definition = {
+      .emitter = Emitter.new(a,position), .bindings = Bindings.new(a),
+      .parent = NONE, .firstChild = NONE, .lastChild = NONE, .next = NONE, .previous = NONE,
+      .blocks = Vec<Block>.new(a), .source = ByteBuf.new(a), .parentConstant = NONE,
+    };
+    return result;
+  }
+
+  pub fn pushBlock(self: &mut Self, table: &AtomTable, label: u32) -> Result<u32,AllocError> {
+    id := self.blocks.len();
+    if (id >= NONE) return .Err(.Overflow);
+    block: Block = {label,.None};
+    if (!AtomTable.isConstant(label)) {
+      if let .Ok(name) = table.toValue(label) { block.owner = .Some(name); }
+      else return .Err(.InvalidLayout);
+    }
+    try self.blocks.push(block);
+    return .Ok((u32)id);
+  }
+
+  pub fn top(self: &Self) -> u32 {
+    return self.blocks.len() == 0 ? NONE : (u32)self.blocks.len()-1;
+  }
+  pub fn popBlock(self: &mut Self) {
+    _ := self.blocks.pop();
+  }
+}
+
+pub owned struct FunctionTree {
+  pub a: AllocRef,
+  entries: Vec<Definition>,
+  path: Vec<u32>,
+}
+
+impl FunctionTree {
+  pub fn new(a: AllocRef) -> Self {
+    result: FunctionTree = {a,Vec<Definition>.new(a),Vec<u32>.new(a)};
+    return result;
+  }
+  pub fn live(self: &Self, id: u32) -> bool {
+    return id < self.entries.len() && self.entries.asSlice()[id].active;
+  }
+  pub fn get(self: &Self, id: u32) -> &Definition {
+    return &self.entries.asSlice()[id];
+  }
+  pub fn getMut(self: &mut Self, id: u32) -> &mut Definition {
+    return &mut self.entries.asMutSlice()[id];
+  }
+  pub fn add(self: &mut Self, parent: u32, position: u32) -> Result<u32,AllocError> {
+    if (parent != NONE && !self.live(parent)) return .Err(.InvalidLayout);
+    if (self.entries.len() >= NONE) return .Err(.Overflow);
+    id := (u32)self.entries.len();
+    child := Definition.empty(self.a,position);
+    child.active = true;
+    child.parent = parent;
+    last := parent == NONE ? NONE : self.get(parent).lastChild;
+    child.previous = last;
+    try self.entries.push(child);
+    if (parent != NONE) {
+      if (last == NONE) self.getMut(parent).firstChild = id;
+      else self.getMut(last).next = id;
+      self.getMut(parent).lastChild = id;
+    }
+    return .Ok(id);
+  }
+
+  // Move a leaf into the assembly stage. Existing IDs and any siblings
+  // stay valid even when assembly of this leaf fails.
+  pub fn detach(self: &mut Self, id: u32) -> Result<Definition,AllocError> {
+    if (!self.live(id) || self.get(id).firstChild != NONE) return .Err(.InvalidLayout);
+    dead := Definition.empty(self.a,0);
+    fd := replace<Definition>(self.getMut(id),dead);
+    if (fd.parent != NONE) {
+      if (fd.previous == NONE) self.getMut(fd.parent).firstChild = fd.next;
+      else self.getMut(fd.previous).next = fd.next;
+      if (fd.next == NONE) self.getMut(fd.parent).lastChild = fd.previous;
+      else self.getMut(fd.next).previous = fd.previous;
+    }
+    return .Ok(fd);
+  }
+
+  // Iterative postorder teardown. Allocation failure and deep nesting
+  // must not require scratch allocations or recursive native calls.
+  pub fn destroy(self: &mut Self, id: u32) {
+    if (!self.live(id)) return;
+    cursor := id;
+    while (true) {
+      child := self.get(cursor).firstChild;
+      if (child != NONE) { cursor = child; continue; }
+      parent := self.get(cursor).parent;
+      _ := self.detach(cursor);
+      if (cursor == id) return;
+      cursor = parent;
+    }
+  }
+
+  // Capture in outer-to-inner order. The direct child takes a reference
+  // to the owner's slot. Deeper children forward that reference.
+  pub fn capture(self: &mut Self, table: &AtomTable, id: u32, owner: u32, index: u16,
+                 argument: bool, lexical: bool) -> Result<u16,Diagnostic> {
+    if (id == owner || !self.live(owner)) return .Err({.InvalidCode,.None});
+    self.path.clear();
+    cursor := id;
+    while (cursor != owner) {
+      if (!self.live(cursor)) return .Err({.InvalidCode,.None});
+      if let .Err(_) = self.path.push(cursor) { return .Err({.Allocation,.None}); }
+      cursor = self.get(cursor).parent;
+    }
+    bindings := &self.get(owner).bindings;
+    names := argument ? bindings.args.asSlice() : bindings.vars.asSlice();
+    if (index >= names.len) return .Err({.InvalidCode,.None});
+    atom := names[index].atom;
+    source: Source = argument ? Source.Argument : Source.Local;
+    for (i := self.path.len(); i > 0; i--) {
+      child := self.path.asSlice()[i-1];
+      ref := try self.getMut(child).bindings.addCapture(table,source,index,atom,lexical);
+      if (source != Source.Reference) { _ := self.getMut(owner).bindings.reference(index,argument); }
+      index = ref;
+      source = Source.Reference;
+    }
+    return .Ok(index);
+  }
+}
