@@ -138,3 +138,14 @@ cascaded `scroll-behavior`. Wheel input interrupts pending smooth motion.
 Offsets and hit testing update without relayout. The controller assumes
 horizontal writing for the logical axes and uses the tree's current box
 geometry. Virtual lists retain their separate index-based controller.
+
+Scroll anchoring runs on layout updates, using the first eligible child
+visible in the scrollport before relayout. Explicit scroll requests take
+priority. Set `overflow-anchor: none` to opt a subtree out.
+
+`silkui.text_range` converts between DOM offsets in UTF-16 code units
+and the paragraph API's UTF-8 byte offsets. A position inside a surrogate
+pair maps to the beginning of that character. For `caretPositionFromPoint`,
+pass the current paragraph for the text node returned by `elementFromPoint`.
+`rangeClientRects` returns the number of rectangles required for a range
+in a single text node, even when the supplied buffer is smaller.
