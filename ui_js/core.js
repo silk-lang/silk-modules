@@ -18,6 +18,7 @@ function capture(options) {
 function syncMask(node) {
   let bits = node.type === "range" ? 1 << 7 : 0;
   if (node.localName === "label" || (node.localName === "input" && node.type === "checkbox")) bits |= 4;
+  if (node._kind===2) bits |= (1<<11)|(1<<27);
   let active = bits;
   for (const listener of node._handlers) {
     const i = kinds.indexOf(listener.type);
@@ -37,10 +38,24 @@ function deliver(event, node, phase, capturing) {
     if (entry.type !== event.type || entry.capture !== capturing || !node._handlers.includes(entry)) continue;
     if (entry.once) node.removeEventListener(entry.type, entry.fn, entry.capture);
     event.passive = entry.passive;
-    if (typeof entry.fn === "function") entry.fn.call(node, event);
-    else entry.fn.handleEvent(event);
-    event.passive = false;
+    try {
+      if (typeof entry.fn === "function") entry.fn.call(node, event);
+      else entry.fn.handleEvent(event);
+    } catch (error) {
+      if (!event._listenerError) event._listenerError = { error };
+    } finally { event.passive = false; }
   }
+}
+// Runtime selection ranges use UTF-8 bytes while script offsets count
+// UTF-16 code units. Keep the native payload independent of JS strings.
+function scriptOffset(text, bytes) {
+  let i = 0;
+  while (bytes > 0 && i < text.length) {
+    const cp = text.codePointAt(i);
+    bytes -= cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    i += cp < 65536 ? 1 : 2;
+  }
+  return i;
 }
 function send(target, type, x, y, extra) {
   if (!target) return false;
@@ -59,7 +74,17 @@ function send(target, type, x, y, extra) {
     Object.assign(event, extra);
     event.bounds = { x: extra.left, y: extra.top, width: extra.width, height: extra.height };
     event.relatedTarget = nodes[extra.related] || null;
-    if (type === "input") {
+    if (target._kind === 2 && (type === "input" || type === "selectionchange")) {
+      const value = type === "input" ? event.value : target._data;
+      if (event.byteSelection) {
+        event.selectionStart = scriptOffset(value, event.selectionStart);
+        event.selectionEnd = scriptOffset(value, event.selectionEnd);
+      }
+      target.selectionStart = event.selectionStart;
+      target.selectionEnd = event.selectionEnd;
+      target.selectionDirection = event.backward ? "backward" : "forward";
+    }
+    if (type === "input" && target._kind===2) {
       const before = target._data;
       const after = event.value;
       let start = 0;
@@ -68,8 +93,6 @@ function send(target, type, x, y, extra) {
       while (end < before.length-start && end < after.length-start && before[before.length-1-end] === after[after.length-1-end]) end++;
       event.data = after.slice(start,after.length-end) || null;
       target._data = event.value;
-      target.selectionStart = event.selectionStart;
-      target.selectionEnd = event.selectionEnd;
     }
   }
   if (type === "input" && target._controlStates) {
@@ -86,6 +109,7 @@ function send(target, type, x, y, extra) {
   if (event.bubbles) for (let i = 1; i < path.length && !event.stopped; i++) deliver(event, path[i], 3, false);
   event.currentTarget = null;
   event.eventPhase = 0;
+  if (event._listenerError) throw event._listenerError.error;
   return event.defaultPrevented;
 }
 function labelable(n) {
@@ -180,6 +204,7 @@ export class CSSStyleDeclaration {
   _commit(text, name) {
     if (this._text === text) return;
     this._text = text;
+    if (!scopedSheets && text.indexOf("var(") >= 0) { scopedSheets = true; refresh(); }
     if (name && registrations[name] && registrations[name].inherits === false) {
       host.localStyle(this._node._id, text, this._state);
     } else if (text) host.style(this._node._id, text, this._state);
@@ -312,7 +337,7 @@ export class Node {
     this.classList = new ClassList(this);
     nodes[this._id] = this;
     host.create(this._id, kind, this);
-    if (tag === "label") syncMask(this);
+    if (tag === "label" || kind === 2) syncMask(this);
     if (tag === "button") {
       host.attribute(this._id, "element", tag);
       this.tabIndex = 0;
@@ -466,8 +491,11 @@ export class Node {
   setAttribute(name, value) {
     if (name === "className") name = "class";
     if (name === "tabindex") name = "tabIndex";
-    this._attrs[name] = String(value);
-    host.attribute(this._id, name, name === "tabIndex" ? Number(value) : String(value));
+    if (name === "ariaLevel") name = "aria-level";
+    const text = String(value);
+    const known = host.attribute(this._id, name, name === "tabIndex" ? Number(value) : text);
+    if (name === "role" && known === false) console.warn("Unknown role: " + text);
+    this._attrs[name] = text;
     if (name === "type" && this.localName === "input") syncMask(this);
     if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
@@ -538,6 +566,7 @@ export class Node {
     if (event.bubbles) for (let i=1;i<path.length&&!event._stopped;i++) deliver(event,path[i],3,false);
     event.currentTarget = null;
     event.eventPhase = 0;
+    if (event._listenerError) throw event._listenerError.error;
     return !event.defaultPrevented;
   }
   addEventListener(type, fn, options) {

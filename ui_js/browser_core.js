@@ -348,6 +348,10 @@ Node.prototype.setSelectionRange = function(start,end,direction="none") {
   this.selectionStart = Math.min(clampIndex(start,this.value.length),end);
   this.selectionEnd = end;
   this.selectionDirection = direction === "backward" ? direction : "forward";
+  if (this._kind===2) {
+    if (direction==="backward") host.select(this._id,this.selectionEnd,this.selectionStart);
+    else host.select(this._id,this.selectionStart,this.selectionEnd);
+  }
 };
 Node.prototype.select = function() { this.setSelectionRange(0,this.value.length); };
 Node.prototype.setRangeText = function(replacement,start,end,mode="preserve") {
