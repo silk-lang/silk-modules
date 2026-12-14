@@ -1,3 +1,6 @@
+import census { Rows }
+import image as img
+import debug_positions { SourceIndex }
 import property_descriptor as properties { PropertyDescriptor }
 // JavaScript VM. Pool indices survive reallocations and allow cycles. The
 // stack stores call arguments in place. Only captured frames outlive calls.
@@ -319,6 +322,7 @@ pub owned struct VM {
   pub observerContext: usize,
   cleanupJobs: Vec<Value>,
   pendingBodies: Vec<Waiting>,
+  images: Vec<img.Layout>,
 }
 
 pub struct NativeCall {
@@ -415,7 +419,7 @@ impl VM {
       .patterns = patterns.Cache.new(a),
       .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .symbols = Vec<u32>.new(a),
       .pinnedValues = Registry.new(), .pendingOwner = .None,
-      .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a), .pendingBodies = Vec<Waiting>.new(a),
+      .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a), .pendingBodies = Vec<Waiting>.new(a), .images = Vec<img.Layout>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
       .atomics=atomics.Context.new(), .nativeLimit=128,
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
@@ -509,7 +513,21 @@ impl VM {
     return .Ok(vm);
   }
 
+  // The VM takes ownership of the immutable image allocation. No caller
+  // borrow or built-in filename survives across executions.
+  pub fn loadNamed(a: AllocRef, input: img.Image, path: str) -> Result<Self,AllocError> {
+    bc := Bytecode.bundle(a);
+    layout := try bc.loadNamed(input,path);
+    vm := VM.new(a,bc);
+    try vm.images.push(layout);
+    return .Ok(vm);
+  }
   fn prepare(self: &mut Self, id: u32) -> Result<bool,AllocError> {
+    if (!self.images.isEmpty()) {
+      if (id >= self.program.functions().len) return .Err(.InvalidLayout);
+      if ((self.program.functions()[id].flags & WAITING) == 0) return .Ok(false);
+      return self.program.decodeImageBody(&self.images.asSlice()[0],id);
+    }
     changed := try self.program.finishBody(&mut self.pendingBodies,id);
     if (changed) self.pinnedStrings = self.program.strings.count();
     return .Ok(changed);
@@ -2397,7 +2415,7 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
   } else if (field.has(READ_ONLY) || field.getter() != 0) {
     if (vm.strict) vm.fail(.TypeError);
     return .Ok(false);
-  } else if (field.valueTag == .Binding && vm.objects.asSlice()[obj.id].kind == ARGUMENTS_KIND)
+  } else if (field.valueTag == .Binding && (vm.objects.asSlice()[obj.id].kind == ARGUMENTS_KIND || obj.id == vm.global.id))
     vm.locals.asMutSlice()[field.payload] = value;
   else field.write(value);
   vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[idx] = field;
@@ -2478,7 +2496,7 @@ fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Result<Value,AllocError> 
   if (idx < vm.objects.asSlice()[global.id].fields.len()) {
     field:=&vm.objects.asSlice()[global.id].fields.asSlice()[idx];
     if (field.accessor) return read(vm,global,key,false);
-    return .Ok(field.data());
+    return .Ok(vm.unbox(field.data()));
   }
   s := vm.program.strings.text(key.id);
   if (eq(s, "globalThis")) return .Ok(vm.global);
@@ -2563,7 +2581,10 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     key = try vm.valueToAtom(key);
     if (vm.fault != .None) return .Ok(undefined());
   }
-  if (nullish(obj)) return .Ok(optional ? undefined() : vm.fail(.TypeError));
+  if (nullish(obj)) {
+    if (optional) return .Ok(undefined());
+    return arithmeticError(vm,.TypeError,obj.tag == .Null ? "cannot read property of null" : "cannot read property of undefined");
+  }
   if (obj.tag == .Pattern && key.tag == .String) {
     instance := &vm.objects.asSlice()[obj.id];
     if (instance.fields.isEmpty()) {
@@ -3560,7 +3581,15 @@ fn start(vm: &mut VM) -> Result<Value, AllocError> {
   try intrinsicField(vm,obj,keyReflect,reflect,HIDDEN);
   if (vm.program.modules().len != 0) return startModules(vm);
   f := vm.program.functions()[0];
-  return frameCall(vm, &f, 0, obj, 0, 0, undefined());
+  if (vm.images.isEmpty()) return frameCall(vm, &f, 0, obj, 0, 0, undefined());
+  globals := vm.images.asSlice()[0].globals.asSlice();
+  for (i: usize = 0; i < globals.len; i++) {
+    g := globals[i];
+    try intrinsicField(vm,obj,item(.String,g.name),item(.Binding,g.slot),PERMANENT);
+  }
+  result := frameCall(vm,&f,0,obj,0,0,undefined());
+  vm.images.asMutSlice()[0].stack[0].active = false;
+  return result;
 }
 
 fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
@@ -3584,6 +3613,11 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   if (construct && callee.tag==.Function && (vm.objects.asSlice()[callee.id].kind & NO_CONSTRUCT)!=0)
     return .Ok(vm.fail(.TypeError));
   if (callee.tag != .Function && callee.tag != .Native) return .Ok(vm.fail(.TypeError));
+  if (!vm.images.isEmpty()) {
+    layout := &mut vm.images.asMutSlice()[0];
+    layout.stack[vm.depth].at = vm.offset;
+    layout.stack[vm.depth+1].active = false;
+  }
   vm.depth++;
   // Ordinary synchronous calls do not need the constructor, bound
   // receiver, async or class setup below. Save the routine by value
@@ -4728,7 +4762,21 @@ fn captureStack(vm: &mut VM, error: Value, name: str, message: Value) -> Result<
     try text.pushStr(": ");
     try text.pushStr(vm.asText(message));
   }
-  for (i := vm.depth; i > 0;) {
+  if (!vm.images.isEmpty()) {
+    layout := &vm.images.asSlice()[0];
+    path := vm.program.strings.text(layout.path);
+    index := try SourceIndex.build(vm.a,layout.text(vm.program.strings.imageBytes()));
+    for (i := vm.depth+1; i > 0;) {
+      i--;
+      id := i == 0 ? NO_NODE : vm.callNames[i-1];
+      label := vm.program.strings.text(id);
+      if (!(try layout.frame(&mut text,&mut index,label,path,i)) && label.len != 0 &&
+          !(i == vm.depth && errorType(label))) {
+        try text.pushStr("\n    at ");
+        try text.pushStr(label);
+      }
+    }
+  } else for (i := vm.depth; i > 0;) {
     id := vm.callNames[--i];
     if (id == NO_NODE) continue;
     label := vm.program.strings.text(id);
@@ -5588,6 +5636,13 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       callee := vm.stack.asSlice()[base - 1];
       receiver: Value = {};
       if (operands == 2) receiver = vm.stack.asSlice()[base - 2];
+      if ((f.flags & img.NAMED) != 0 && callee.tag != .Function && callee.tag != .Native && y < inst.source) {
+        source := vm.images.asSlice()[0].text(vm.program.strings.imageBytes());
+        msg := try ByteBuf.fromStr(vm.a,source[y..inst.source]);
+        try msg.pushStr(" is not a function");
+        detail := try vm.string(msg.asStr());
+        vm.message = detail;
+      }
       if (op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,x,callee,false);
       else out = try invokeAs(vm,callee,receiver,base,x,op == Op.SuperCall,op == Op.SuperCall);
       if (op == Op.SuperCall && vm.fault == .None && local.receiver.tag != .Uninitialized)
@@ -9132,6 +9187,16 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method,"Object.prototype.toString")) return objectTag(vm,receiver);
   if (eq(method, "toString")) {
+    if (receiver.tag == .Function && !vm.images.isEmpty()) {
+      id := vm.objects.asSlice()[receiver.id].function;
+      layout := &vm.images.asSlice()[0];
+      if (id < layout.bodies.len()) {
+        span := layout.bodies.asSlice()[id];
+        offset := layout.source.begin;
+        atom := try vm.program.strings.lend(offset+span.begin,offset+span.end);
+        return .Ok(item(.String,atom));
+      }
+    }
     if (receiver.tag == .Symbol) return symbolString(vm,receiver);
     if (isBox(vm,receiver)) receiver = vm.list(receiver.id).asSlice()[0];
     if (receiver.tag == .Object) return objectTag(vm,receiver);
@@ -9247,6 +9312,7 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
 // The wrapper also runs on return and uncaught throw. Limit and internal
 // VM failures must not execute more script.
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError> {
+  if (!vm.images.isEmpty()) vm.images.asMutSlice()[0].stack[vm.depth].active = (f.flags & img.NAMED) != 0;
   if (vm.depth != 0) vm.callNames[vm.depth-1] = f.name;
   // Activation boundaries partition reusable stacks. A nested call cannot
   // consume its caller's catch handlers, iterators or using declarations.
@@ -10699,6 +10765,12 @@ impl VM {
       try g.strong(0,id,.Code,i);
     }
     g.nodes.asMutSlice()[0].selfBytes = self.program.instructions.cap()*sizeof(Instruction);
+    if (!self.images.isEmpty()) {
+      layout := &self.images.asSlice()[0];
+      size := sizeof(img.Layout)+layout.globals.cap()*sizeof(img.Global)+layout.bodies.cap()*sizeof(img.Span);
+      imageId := try g.node(.Bytecode,size,self.program.strings.imageBytes().len);
+      try g.strong(0,imageId,.Backing,0);
+    }
     for (i: usize = 0; i < self.freeObjects.len(); i++) ids.objects.asMutSlice()[self.freeObjects.asSlice()[i]] = 1;
     for (i: usize = 0; i < self.objects.len(); i++) {
       if (ids.objects.asSlice()[i] != 0) { ids.objects.asMutSlice()[i] = 0;continue; }
@@ -11091,4 +11163,81 @@ impl VM {
   }
 
   pub fn strictFrame(self: &Self) -> bool { return self.strict; }
+}
+
+impl VM {
+  // Read only storage metadata. Never perform property access or run guest
+  // callbacks. Each backing store is charged once regardless of view count.
+  pub fn census(self: &Self, a: AllocRef) -> Result<Rows,AllocError> {
+    out := Rows.new(a);
+    stats := self.heap();
+    try out.held("js.cells.object",stats.objects,self.objects.cap(),sizeof(Object));
+    try out.held("js.runtime-state(caches and spare tables)",1,1,sizeof(VM));
+    // The VM indexes shapes with a shared property hint table and an
+    // inline membership mask for each object.
+    try out.bytes("js.runtime.shape-hash",sizeof([256]u32)+self.objects.cap()*sizeof(u64));
+    try out.bytes("js.runtime.stack-scratch",self.stack.cap()*sizeof(Value));
+    try out.bytes("js.runtime.modules",self.moduleStates.cap()*sizeof(ModuleState));
+    try out.held("js.strings",stats.strings,self.program.strings.count(),self.program.strings.entrySize());
+    lent: usize = 0;
+    lentBytes: usize = 0;
+    large: usize = 0;
+    largeBytes: usize = 0;
+    for (i: u32 = 0; i < self.program.strings.count(); i++) {
+      if (self.program.strings.lent(i)) {
+        lent++;
+        lentBytes += self.program.strings.text(i).len;
+      } else {
+        n := self.program.strings.reservedBytes(i);
+        if (n > 1024) { large++; largeBytes += n; }
+      }
+    }
+    try out.unit("js.atoms.lent",lent);
+    try out.unit("js.atoms.lent-text-bytes",lentBytes);
+    try out.amounts("js.strings.over-1-kb","js.strings.over-1-kb.bytes",large,largeBytes);
+    sources: usize = 0;
+    if (!self.images.isEmpty()) {
+      spans := self.images.asSlice()[0].bodies.asSlice();
+      for (i: usize = 0; i < spans.len; i++) sources += spans[i].end-spans[i].begin;
+    }
+    try out.unit("js.functions.source-text.lent-spans-bytes",sources);
+    try out.bytes("js.functions.image.bytes",self.program.strings.imageBytes().len);
+    try out.held("js.deferred-sources",self.pendingBodies.len(),self.pendingBodies.cap(),sizeof(Waiting));
+    buffers: usize = 0;
+    for (i: usize = 0; i < self.stores.len(); i++) buffers += self.stores.asSlice()[i].size();
+    try out.amounts("js.array-buffers","js.array-buffers.bytes",stats.stores,buffers);
+    elements: usize = 0;
+    elementBytes: usize = 0;
+    for (i: usize = 0; i < self.elementLists.len(); i++) {
+      n := self.elementLists.asSlice()[i].cap()*sizeof(Value);
+      if (n > 1024) {elements++; elementBytes += n;}
+    }
+    try out.amounts("js.large.array-elements","js.large.array-elements.bytes",elements,elementBytes);
+    slots: usize = 0;
+    slotBytes: usize = 0;
+    opaque := stats.stores;
+    opaqueBytes := stats.stores*sizeof(Store);
+    for (i: usize = 0; i < self.objects.len(); i++) {
+      object := &self.objects.asSlice()[i];
+      n := object.fields.cap()*sizeof(Field);
+      if (n > 1024) {slots++;slotBytes += n;}
+      // Hidden guest state (including Map and Set) is represented by
+      // private symbol fields or VM-owned backing links.
+      if (object.kind == WEAK_MAP || object.kind == WEAK_SET || object.kind == PROMISE_KIND) {
+        opaque++;
+        opaqueBytes += sizeof(Object);
+      }
+      fields := object.fields.asSlice();
+      for (j: usize = 0; j < fields.len; j++) {
+        field := fields[j];
+        if (field.tag == .Symbol && field.has(HIDDEN) && !field.accessor && field.valueTag == .Object) {
+          opaque++;
+          opaqueBytes += sizeof(Field);
+        }
+      }
+    }
+    try out.amounts("js.opaque-cells","js.opaque-cells.bytes",opaque,opaqueBytes);
+    try out.amounts("js.large.object-slots","js.large.object-slots.bytes",slots,slotBytes);
+    return .Ok(out);
+  }
 }
