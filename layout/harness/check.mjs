@@ -1,0 +1,227 @@
+#!/usr/bin/env node
+// Differential checks for the native schema-4 CLI. Keep this runner outside
+// the measured process so timing samples come from Vel layout itself.
+import {spawnSync} from 'node:child_process';
+import {readFileSync,writeFileSync,readdirSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {dirname,join,resolve} from 'node:path';
+import assert from 'node:assert/strict';
+const here=dirname(fileURLToPath(import.meta.url));
+const args=process.argv.slice(2);
+const option=(flag,fallback)=>args.includes(flag)?args[args.indexOf(flag)+1]:fallback;
+const cli=resolve(option('--cli',join(here,'.vel-cache/out/css-layout-test-harness')));
+const root=resolve(option('--fixtures',join(here,'../../../modules/lib/css/modules/layout/tests/fixtures')));
+const only=option('--only','');
+const json=option('--json',null);
+const iterations=Number(option('--iterations',option('--runs',20)));
+const viewport={width:800,height:600};
+const node=(parent,style={})=>({parent,style});
+const doc=(...nodes)=>({viewport,nodes});
+function invoke(input,optional=false) {
+  const p=spawnSync(cli,[],{input:JSON.stringify(input),encoding:'utf8',maxBuffer:256*1024*1024});
+  if (p.error) throw p.error;
+  if (optional && p.status===2) return null;
+  assert.equal(p.status,0,p.signal||p.stderr);
+  const result=JSON.parse(p.stdout);
+  assert.equal(result.schemaVersion,4);
+  return {result,stats:p.stderr.trim()?JSON.parse(p.stderr):undefined};
+}
+function smoke() {
+  const basic=invoke(doc(node(null))).result;
+  assert.equal(basic.boxes[basic.sources[0].firstBox].source,0);
+  assert.equal(basic.fragments.length,1);
+  assert.equal(basic.sources[0].rects.length,1);
+  assert.equal(basic.sources[0].hasFirstBaseline,false);
+  const page=doc(node(null,{display:'flex',width:320,height:90,columnGap:20}),
+    node(0,{width:80}),node(0,{flexGrow:1}));
+  assert.deepEqual(invoke(page).result.sources.map(r=>[r.x,r.width]),[[0,320],[0,80],[100,220]]);
+  const grid=doc(node(null,{display:'grid',width:300,gridTemplateColumns:[100,{fr:1}]}),
+    node(0,{height:12}),node(0,{height:14}));
+  assert.deepEqual(invoke(grid).result.sources.map(r=>[r.x,r.width]),[[0,300],[0,100],[100,200]]);
+  const hidden=doc(node(null),node(0,{display:'none'}),node(1,{width:30}),node(0,{height:14}));
+  assert.deepEqual(invoke(hidden).result.sources.map(r=>r.firstBox),[0,null,null,1]);
+  const ops=[{op:'insert',parent:0,before:1,style:{height:10}},
+    {op:'move',node:2,parent:0,before:1},{op:'remove',node:1},{op:'destroy',node:1}];
+  const moved=invoke({...doc(node(null),node(0),node(0,{height:20})),updates:{iterations:1,cycle:[{ops}]}}).result;
+  assert.deepEqual(moved.sources.map(r=>r.firstBox),[0,null,2,1]);
+  assert.equal(moved.sources[2].y,10);
+  const invalid=[{},doc(),doc(node(0)),{...page,unknown:true},doc(node(null,{width:-20})),
+    doc(node(null),node(2)),doc(node(null,{display:'block inline'})),{...page,updates:{iterations:1,cycle:[]}},
+    {...page,updates:{iterations:1,cycle:[{ops:[{op:'move',node:1,parent:1}]}]}}];
+  for (const bad of invalid) assert.equal(invoke(bad,true),null);
+  const trial=invoke({...page,benchmark:{iterations:3}});
+  assert.equal(trial.stats.layoutNs.length,3);
+  assert.deepEqual(trial.result,invoke(page).result);
+  const depth=doc(node(null));
+  for (let i=0;i<256;i++) depth.nodes.push(node(i,{display:i%2?'flex':'block'}));
+  assert.equal(invoke(depth).result.sources.length,257);
+  depth.nodes.push(node(256));
+  assert.equal(invoke(depth,true),null);
+  const image=doc(node(null),{...node(0,{width:140}),natural:{aspectRatio:2}});
+  const cycle=[{set:[{node:1,style:{display:'none'}}]},{set:[{node:1,style:{width:140}}]}];
+  for (const retain of ['in-place','copy','fresh']) {
+    assert.equal(invoke({...image,updates:{iterations:2,retain,cycle}}).result.sources[1].height,70);
+  }
+  console.log('smoke passed');
+}
+
+function mismatch(expected,actual,path='') {
+  if (typeof expected==='number') return Number.isFinite(actual)&&Math.abs(expected-actual)<=0.02?null:{path,expected,actual};
+  if (expected===null || typeof expected!=='object') return expected===actual?null:{path,expected,actual};
+  if (Array.isArray(expected) && expected.length!==actual?.length)
+    return {path:path+'.length',expected:expected.length,actual:actual?.length};
+  for (const [k,v] of Object.entries(expected)) {
+    const fail=mismatch(v,actual?.[k],path?path+'.'+k:k);
+    if (fail) return fail;
+  }
+}
+function fixtures(kind) {
+  return readdirSync(join(root,kind)).filter(name=>name.endsWith('.json')&&name.includes(only))
+    .sort().map(name=>JSON.parse(readFileSync(join(root,kind,name),'utf8')));
+}
+function report(results) {
+  if (json) writeFileSync(json,JSON.stringify(results,null,2)+'\n');
+  console.log('matched',results.passed.length,'unsupported',results.unsupported.length,'different',results.failures.length);
+  for (const failure of results.failures.slice(0,4)) console.error(JSON.stringify(failure));
+  if (results.failures.length || !results.passed.length || args.includes('--strict')&&results.unsupported.length) process.exitCode=1;
+}
+function spec() {
+  const results={passed:[],unsupported:[],failures:[]};
+  for (const {name,input,expected} of fixtures('spec')) {
+    const response=invoke(input,true);
+    if (!response) {results.unsupported.push(name);continue;}
+    const fail=mismatch(expected,response.result);
+    if (fail) results.failures.push({name,...fail});
+    else results.passed.push(name);
+  }
+  report(results);
+}
+
+const retain=option('--keep','in-place');
+assert.ok(['in-place','copy','fresh'].includes(retain));
+function compare(results,name,base,cycle,expected) {
+  const updates={cycle,retain,iterations:cycle.length};
+  const trial=invoke({...base,updates});
+  const fresh=expected??invoke({...base,updates:{...updates,retain:'fresh'}}).result;
+  const fail=mismatch(fresh,trial.result);
+  if (fail) results.failures.push({name,...fail});
+  else results.passed.push(name);
+}
+function fixtureUpdates() {
+  const results={passed:[],unsupported:[],failures:[]};
+  for (const kind of ['spec','chrome']) for (const fixture of fixtures(kind)) {
+    const {input}=fixture;
+    const name=kind+'/'+fixture.name;
+    const basic=invoke(input,true);
+    if (!basic) {results.unsupported.push(name);continue;}
+    const {width,height}=input.viewport;
+    const index=input.nodes.length-1, style=input.nodes[index].style;
+    const set=style=>({set:[{node:index,style}]});
+    // Hide/show the last leaf and change the viewport. Restoring both must
+    // reproduce all geometry, links and overflow metadata byte for byte.
+    const cycle=[set({...style,display:'none'}),{viewport:{width:width+17,height:height+9}},
+      set(style),{viewport:input.viewport}];
+    compare(results,name,input,cycle,basic.result);
+  }
+  report(results);
+}
+function fuzz() {
+  const results={passed:[],unsupported:[],failures:[]};
+  const first=Number(option('--first',1)), seeds=Number(option('--seeds',30));
+  assert.ok(Number.isSafeInteger(seeds)&&seeds>0&&Number.isSafeInteger(first));
+  for (let seed=first;seed<first+seeds;seed++) {
+    let state=seed;
+    const random=n=>((state=(Math.imul(state,1664525)+1013904223)>>>0)>>>8)%n;
+    const mode=()=>['block','flex','grid'][random(3)];
+    const container=display=>({display,width:220+random(150),padding:random(6),rowGap:4,columnGap:7,
+      ...(display==='grid'?{gridTemplateColumns:[80,{fr:1},{fr:2}]}:{}),
+      ...(display==='flex'?{flexWrap:'wrap',alignItems:random(2)?'center':'stretch'}:{})});
+    const leaf=()=>({height:5+random(38),width:15+random(100),margin:random(5),flexGrow:random(2)});
+    const input=doc(node(null,container(mode())));
+    for (let branch=0;branch<4;branch++) {
+      const parent=input.nodes.push(node(0,container(mode())))-1;
+      for (let i=0;i<5;i++) input.nodes.push(node(parent,leaf()));
+    }
+    const cycle=[];
+    for (let i=0;i<8;i++) {
+      const id=1+random(24);
+      const style=(id-1)%6===0?container(mode()):leaf();
+      if (random(7)===0) style.display='none';
+      cycle.push({set:[{node:id,style}]});
+    }
+    const moved=2+random(5);
+    cycle.splice(3,0,{ops:[{op:'move',node:moved,parent:7,before:8},
+      {op:'insert',parent:13,style:leaf()},{op:'remove',node:24}]});
+    cycle.push({ops:[{op:'destroy',node:24}]},{viewport:{width:500+random(250),height:360+random(250)}});
+    // Test a prefix ending with a retained edit as well as a structural edit
+    // and a final cold viewport pass. Later resizes must not mask stale data.
+    for (const n of [3,4,9,cycle.length]) compare(results,seed+'/'+n,input,cycle.slice(0,n));
+  }
+  report(results);
+}
+async function bench(incremental) {
+  const {names,workload,updates}=await import('./workloads.mjs');
+  const results={};
+  const reference=option('--baseline',null);
+  const baseline=reference?JSON.parse(readFileSync(reference)):null;
+  const limit=Number(option('--max-regression',5));
+  assert.ok(Number.isInteger(iterations)&&iterations>0&&Number.isFinite(limit));
+  for (const workloadName of names) {
+    if (args.includes('--small')&&workloadName.endsWith('0k')) continue;
+    if (only && !workloadName.includes(only.split('/')[0])) continue;
+    const input=workload(workloadName);
+    const scenarios=incremental?updates(input):{cold:null};
+    for (const [scenario,cycle] of Object.entries(scenarios)) {
+      const name=incremental?workloadName+'/'+scenario:workloadName;
+      if (!name.includes(only)) continue;
+      const mode=incremental?{updates:{cycle,retain,iterations}}:{benchmark:{iterations}};
+      const p=spawnSync(cli,['--stats-only'],{input:JSON.stringify({...input,...mode}),encoding:'utf8',maxBuffer:32*1024*1024});
+      if (p.error) throw p.error;
+      assert.equal(p.status,0,name+' '+(p.signal||p.stderr));
+      const stats=JSON.parse(p.stderr);
+      const sorted=stats.layoutNs.slice().sort((a,b)=>a-b);
+      assert.equal(sorted.length,iterations);
+      const medianNs=(sorted[Math.floor(iterations/2)]+sorted[Math.floor((iterations-1)/2)])/2;
+      const p95Ns=sorted[Math.ceil(iterations*.95)-1];
+      results[name]={nodes:input.nodes.length,medianNs,p95Ns,...stats};
+      let diff='';
+      if (baseline) {
+        assert.ok(baseline[name]?.medianNs>0 && baseline[name]?.nodes===input.nodes.length,'Incompatible baseline for '+name);
+        const delta=100*(medianNs/baseline[name].medianNs-1);
+        diff=' '+delta.toFixed(2)+'%';
+        if (delta>limit) process.exitCode=1;
+      }
+      console.log(name,'median',medianNs,'ns p95',p95Ns,'ns',diff);
+    }
+  }
+  assert.ok(Object.keys(results).length,'No workloads selected');
+  if (json) writeFileSync(json,JSON.stringify(results,null,2)+'\n');
+}
+
+async function chrome() {
+  const {readBoxes,openBrowser}=await import('./browser.mjs');
+  const browser=await openBrowser(option('--chrome',process.env.CHROMIUM));
+  const results={passed:[],unsupported:[],failures:[]};
+  try {
+    const page=await browser.newPage();
+    for (const {name,input} of fixtures('chrome')) {
+      const response=invoke(input,true);
+      if (!response) {results.unsupported.push(name);continue;}
+      await page.setViewportSize(input.viewport);
+      const boxes=await page.evaluate(readBoxes,input);
+      if (!boxes) {results.unsupported.push(name);continue;}
+      const fail=mismatch(boxes,response.result.sources,'sources');
+      if (fail) results.failures.push({name,...fail});
+      else results.passed.push(name);
+    }
+  } finally {await browser.close();}
+  report(results);
+}
+const task=args[0]||'smoke';
+if (task==='smoke') smoke();
+else if (task==='spec') spec();
+else if (task==='fixture-updates') fixtureUpdates();
+else if (task==='fuzz-updates') fuzz();
+else if (task==='bench'||task==='bench-updates') await bench(task==='bench-updates');
+else if (task==='chrome-diff') await chrome();
+else throw Error('Unknown command '+task);

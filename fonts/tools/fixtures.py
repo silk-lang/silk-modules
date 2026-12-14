@@ -1,4 +1,5 @@
 """Small input fonts exercising the state machine boundary flags."""
+import re
 from struct import pack, unpack_from
 
 
@@ -60,3 +61,55 @@ def state_fonts(base, dest):
         path = dest / f'{name}.ttf'
         path.write_bytes(add_table(base, b'kerx' if name == 'attach' else b'morx', body))
         yield path
+
+
+def pair_fonts(base, dest):
+    """Two kern lookups add advances. A net zero still forbids a break."""
+    def array(*items):
+        return pack(f'>{len(items)}H', *(x & 65535 for x in items))
+
+    def matrix(delta):
+        # Format 2 for A,B with two classes per side and a single value.
+        body = array(2, 24, 4, 0, 30, 38, 2, 2, 0, 0, 0, delta)
+        body += array(1, 1, 34, 1, 34, 1, 1, 1, 35, 1, 1)
+        return array(2, 0, 1, 8) + body
+
+    script = array(1) + b'latn' + array(8, 4, 0, 0, 65535, 1, 0)
+    feature = array(1) + b'kern' + array(8, 0, 3, 0, 1, 2)
+    # Disjoint chaining context before the two pair lookups.
+    chain = array(8, 0, 1, 8, 3, 0, 1, 12, 0, 0, 1, 1, 65534)
+    for name, a, b in [('add', -20, 7), ('cancel', -20, 20), ('overflow', 32000, 900)]:
+        first = matrix(a)
+        end = 8 + len(chain)
+        lookups = array(3, 8, end, end+len(first)) + chain + first + matrix(b)
+        gpos = array(1, 0, 10, 10+len(script), 10+len(script)+len(feature))
+        path = dest / f'kern-{name}.ttf'
+        path.write_bytes(add_table(base, b'GPOS', gpos + script + feature + lookups))
+        yield path
+
+
+def aat_corpora(root, dest):
+    """Extract the same Rust shape() inputs as upstream bench/aat-corpora.py."""
+    call = re.compile(r'shape\(\s*"([^"]+)",\s*((?:"(?:[^"\\]|\\.)*"\s*(?:\\\s*)?)+),', re.S)
+    groups = {}
+    for source in sorted((root/'tests/shaping').glob('*.rs')):
+        for name, literal in call.findall(source.read_text(encoding='utf-8')):
+            literal = re.sub(r'\\\n\s*', '', literal.strip()[1:-1])
+            text = re.sub(r'\\u\{([0-9a-fA-F]+)\}', lambda m: chr(int(m[1], 16)), literal)
+            if text and '\\' not in text and '\n' not in text:
+                groups.setdefault(name, {})[text] = None
+    for i, (name, texts) in enumerate(sorted(groups.items())):
+        path = (root/name).resolve()
+        if root not in path.parents or not path.is_file():
+            continue
+        with path.open('rb') as handle:
+            header = handle.read(4096)
+        if len(header) < 12 or header[:4] == b'ttcf':
+            continue
+        count = unpack_from('>H', header, 4)[0]
+        if not any(header[at:at+4] in (b'morx', b'mort', b'kerx')
+                   for at in range(12, min(len(header), 12+16*count), 16)):
+            continue
+        corpus = dest/f'aat-{i}.txt'
+        corpus.write_bytes(('\n'.join(texts)+'\n').encode('utf-8', 'surrogatepass'))
+        yield path, corpus

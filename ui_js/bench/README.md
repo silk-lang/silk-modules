@@ -87,3 +87,20 @@ node ui_js/bench/run.mjs --app starter --only electron --runs 1 --cold-runs 0
 The small feed completed on headless Vel, X11 Vel and Electron. The churn scene was checked headlessly. These checks cover app execution, including the feed scroll and sweep, without comparing screenshots or establishing throughput on larger scenes. Input and WebGPU scenes remain unverified.
 
 See the [stylesheet comparison](stylesheets/) for Chromium checks covering 423 upstream CSS cases.
+
+## Restyle and feed
+
+`ui-restyle-bench` ports [the retained tree benchmark](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tree/tools/restyle-bench). Place the matching modules checkout at `../modules` or specify alternate fixture directories with `--fixtures DIR` and `--xbench DIR`. Both modes use a single Vel executable. The page needs Node 24 and no npm installation. The feed runs entirely in Vel.
+
+```sh
+(cd ui_js/bench && vel build --target ui-restyle-bench --backend=llvm -O3 --cfg allocChecks)
+out=ui_js/bench/.vel-cache/out/ui-restyle-bench
+"$out" --runs 2
+"$out" --case sidebar --runs 10
+"$out" --feed --cards 20 --verify-parallel
+"$out" --feed --verify-parallel
+```
+
+[The page workload](restyle.mjs) uses the upstream T3 page tree and its 621 KB CSS file at 1280 × 800. Each operation mutates the tree, flushes layout twice and requests a retained frame. The cases are `type`, `sidebar`, `panel`, `menu`, `scroll`, `hover` and `mount`. By default each runs 41 times. `UI_BENCH_QUICK=1` reduces that to two. The default 24,576 node slots allow 41 mounts of the page. With more mounts, set `UI_BENCH_NODES` up to 65,536. The CLI reports end-to-end medians and Vel apply and layout time, plus total `compute_ns` for one selected case. Each case must reproduce the same box geometry, scroll offsets, display modes, text and hashes of matched declarations after a full restyle. The page uses direct hover targets. It excludes painting, transitions, font shaping and the upstream engine's internal work counters. Attribute mutations still trigger a full style walk.
+
+[The feed](feed.vel) reads the original 3,000-card xbench corpus, its class stylesheet and all four bundled fonts. It builds a 1040 × 720 Vel tree without the Node protocol's 16-bit ID limit. The benchmark resolves the fixed scene's classes once, shapes text with Inter and JetBrains Mono and computes layout. Three engine workers and the caller can shape independent text runs. `--verify-parallel` recomputes serially and checks the same digest of text, fragment positions, styles and boxes. Set `SILK_UI_SERIAL_ENGINE=1` to run only the serial path. Use `--cards N` to reduce the corpus. This is a layout and shaping benchmark. Text is measured per run at the card content width, so it does not establish exact inline wrapping parity or compare rendered pixels.

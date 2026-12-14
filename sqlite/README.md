@@ -33,3 +33,5 @@ Parameters are one-based and columns zero-based. Text and blob bindings are copi
 The [raw API](sys.vel) includes SQL functions and window functions, authorizers, tracing, result callbacks, sessions and changesets, backups, serialization, column metadata, limits and extension loading. Use `Connection.handle()` and `Statement.handle()` only in unsafe code. SQLite retains ownership of borrowed handles. Keep callback data alive until SQLite releases it. Availability of optional symbols and compile flags depends on the system SQLite. This port omits Silk's pinned amalgamation, C shim and Windows provisioning. Unlike Silk's independently held statements, Vel statements borrow the connection for their entire lifetime.
 
 [Tests](tests.vel) cover typed row transfer, embedded zeros, SQLite errors, a database backup and a registered scalar function. Run `vel task check sqlite both` and `vel task optimized sqlite both`.
+
+For the upstream SQLite 3.54.1 build and feature flags, see the [optional pinned archive](pinned/README.md).

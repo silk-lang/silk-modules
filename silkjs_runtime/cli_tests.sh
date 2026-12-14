@@ -31,6 +31,15 @@ const mod = await import('./part.mjs')
 const data = await readFile(process.argv[2], 'utf8')
 console.log(basename(process.argv[1]), await wait(1, answer + mod.answer), data.trim())
 JS
+cat > "$work/append.mjs" <<'JS'
+import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFile } from 'node:fs/promises'
+const file = process.argv[2]
+appendFileSync(file, '61', 'hex')
+appendFileSync(file, Buffer.from('bc'))
+await appendFile(file, 'def')
+console.log(readFileSync(file, 'utf8'))
+JS
 bad="$work/bad.js"
 printf '%s\n' 'let ; = {' > "$bad"
 for backend in direct llvm; do
@@ -57,6 +66,7 @@ for backend in direct llvm; do
     expect 'a/b' -e "console.log(require('node:path').join('a', 'b'))"
     expect '42 loaded a,b' "$work/app.cjs" a b
     expect 'main.mjs 84 {"message":"loaded"}' "$work/main.mjs" "$work/data.json"
+    expect 'abcdef' "$work/append.mjs" "$work/out-$backend-$level.txt"
     expect '' --check "$work/main.mjs"
     if "$exe" --check "$bad" > "$work/out" 2> "$work/err"; then exit 1; fi
     test -s "$work/err"

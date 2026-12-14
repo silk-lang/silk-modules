@@ -1,5 +1,7 @@
 // JavaScript VM. Pool indices survive reallocations and allow cycles. The
 // stack stores call arguments in place. Only captured frames outlive calls.
+import typed
+import big as integers
 import bytecode { Bytecode, FunctionCode, Op }
 import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, nan, infinity, numeric }
 import lexer { Lexer }
@@ -27,28 +29,45 @@ extern fn getentropy(buf: *void, len: usize) -> i32;
 pub enum RuntimeError : u8 { None, OutOfMemory, Unsupported, Exception, TypeError, ReferenceError, RangeError, Limit, Invalid, SyntaxError, Terminated }
 
 const ITERATOR: u32 = NO_NODE - 1;
-// A property is either a data cell or a pair of one-based function
-// handles. Accessor handles share the inactive Value payload. The only
-// property key carrying a number is a private name, whose brand is a u32.
+// Keep each field in 24 bytes. Key and payload share the first word for
+// their tags and flags. Private names carry a 32-bit brand. Accessors store
+// one-based function handles instead of a data value.
+const READ_ONLY: u8 = 1;
+const PERMANENT: u8 = 2;
+const HIDDEN: u8 = 4;
 struct Field {
-  tag: Tag, readOnly: bool, permanent: bool, hidden: bool, id: u32, brand: u32,
-  accessor: bool, value: Value,
+  tag: Tag, valueTag: Tag, attributes: u8, accessor: bool,
+  id: u32, brand: u32, payload: u32, number: f64,
 }
 
 impl Field {
-  fn key(self: &Self) -> Value {
+  inline fn key(self: &Self) -> Value {
     k: Value = { self.tag, self.id, (f64)self.brand };
     return k;
   }
-  fn data(self: &Self) -> Value { return self.accessor ? undefined() : self.value; }
-  fn getter(self: &Self) -> u32 { return self.accessor ? self.value.id : 0; }
-  fn setter(self: &Self) -> u32 { return self.accessor ? (u32)self.value.number : 0; }
+  inline fn has(self: &Self, bit: u8) -> bool { return (self.attributes & bit) != 0; }
+  fn flag(self: &mut Self, bit: u8, enabled: bool) {
+    if (enabled) self.attributes |= bit;
+    else self.attributes &= ~bit;
+  }
+  inline fn data(self: &Self) -> Value {
+    if (self.accessor) return undefined();
+    v: Value = { self.valueTag, self.payload, self.number };
+    return v;
+  }
+  inline fn write(self: &mut Self, v: Value) {
+    self.valueTag = v.tag;
+    self.payload = v.id;
+    self.number = v.number;
+  }
+  inline fn getter(self: &Self) -> u32 { return self.accessor ? self.payload : 0; }
+  inline fn setter(self: &Self) -> u32 { return self.accessor ? (u32)self.number : 0; }
   fn methods(self: &mut Self, get: u32, set: u32) {
     self.accessor = true;
-    self.readOnly = true;
-    self.value.tag = .Undefined;
-    self.value.id = get;
-    self.value.number = (f64)set;
+    self.attributes |= READ_ONLY;
+    self.valueTag = .Undefined;
+    self.payload = get;
+    self.number = (f64)set;
   }
 }
 
@@ -84,26 +103,47 @@ impl Drop for Store {
   fn drop(self: &mut Self) { self.relinquish(); }
 }
 
+// These four links can only target references, native functions or
+// null. A native callback's marker is the only numeric payload they need.
+// Bound receivers remain full Values because bind accepts primitives.
+struct Link {
+  tag: Tag,
+  callback: bool,
+  id: u32,
+}
+
+impl Link {
+  inline fn value(self: &Self) -> Value {
+    v: Value = { self.tag, self.id, self.callback ? 1.0 : 0.0 };
+    return v;
+  }
+}
+
+inline fn link(v: Value) -> Link {
+  result: Link = { v.tag, v.tag == .Native && v.number == 1.0, v.id };
+  return result;
+}
+
 owned struct Object {
   fields: Vec<Field>,
   names: u64,
-  elements: Vec<Value>,
-  function: u32,
+  proxy: Link,
   storage: u32,
-  env: usize,
-  proto: Value,
-  constructor: Value,
   namespace: bool,
-  hint: u8,
-  home: Value,
-  classBody: Value,
-  proxy: Value,
-  handler: Value,
   frozen: bool,
   sealed: bool,
+  hint: u8,
+  proto: Value,
+  home: Link,
+  env: usize,
+  function: u32,
   view: bool,
   nodeBuffer: bool,
-  clamped: bool,
+  kind: u8,
+  constructor: Link,
+  classBody: Link,
+  handler: Value,
+  elements: Vec<Value>,
   // Arrays use these for mapped arguments. On byte views they store the
   // offset and fixed length, or a marker for length-tracking views.
   mapBase: usize,
@@ -127,6 +167,11 @@ pub owned struct VM {
   freeObjects: Vec<u32>,
   freeStores: Vec<u32>,
   pinnedStrings: usize,
+  weakPending: bool,
+  weakReady: bool,
+  weakRoots: Vec<Value>,
+  weakMarks: Vec<u8>,
+  weakObjectCount: usize,
   fieldHints: [256]u32,
   frames: Vec<Frame>,
   shadows: Vec<Shadow>,
@@ -190,13 +235,13 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
 impl VM {
   pub fn new(a: AllocRef, program: Bytecode) -> Self {
     pinned := program.strings.count();
-    vm: Self = { .a = a, .program = program, .pinnedStrings = pinned, .freeObjects = Vec<u32>.new(a), .freeStores = Vec<u32>.new(a), .prelude = NO_NODE, .objects = Vec<Object>.new(a), .stores = Vec<Store>.new(a), .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
+    vm: Self = { .weakRoots=Vec<Value>.new(a), .weakMarks=Vec<u8>.new(a), .a = a, .program = program, .pinnedStrings = pinned, .freeObjects = Vec<u32>.new(a), .freeStores = Vec<u32>.new(a), .prelude = NO_NODE, .objects = Vec<Object>.new(a), .stores = Vec<Store>.new(a), .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
       .stack = Vec<Value>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
   }
   pub fn output(self: &Self) -> str { return self.log.asStr(); }
-  fn fail(self: &mut Self, error: RuntimeError) -> Value {
+  inline fn fail(self: &mut Self, error: RuntimeError) -> Value {
     if (self.fault == .None) self.fault = error;
     return undefined();
   }
@@ -211,11 +256,11 @@ impl VM {
     try self.objects.push(obj);
     return .Ok(item(kind, (u32)id));
   }
-  fn peek(self: &Self, back: usize) -> Value {
+  inline fn peek(self: &Self, back: usize) -> Value {
     if (back >= self.stack.len()) return undefined();
     return self.stack.asSlice()[self.stack.len() - back - 1];
   }
-  fn pop(self: &mut Self) -> Value {
+  inline fn pop(self: &mut Self) -> Value {
     // Value is Copy. Read it directly to avoid packing and unpacking an
     // Option<Value> for every stack operand.
     n := self.stack.len();
@@ -224,10 +269,33 @@ impl VM {
     self.stack.truncate(n-1);
     return result;
   }
+  pub fn bigIntLow(self: &Self, v: Value) -> u64 { return integers.low(&self.program.strings,v); }
+  pub fn bigIntFitsSigned(self: &Self, v: Value) -> bool {
+    return v.tag == .BigInt && v.number >= -2147483648.0 && v.number < 2147483648.0;
+  }
+  pub fn bigIntFitsUnsigned(self: &Self, v: Value) -> bool {
+    return v.tag == .BigInt && v.number >= 0.0 && v.number < 4294967296.0;
+  }
+  pub fn bigIntWordCount(self: &Self,v: Value) -> usize {
+    return (integers.count(&self.program.strings,v)+1)/2;
+  }
+  pub fn bigIntWord(self: &Self,v: Value,i: usize) -> u64 {
+    return (u64)integers.limb(&self.program.strings,v,i*2) | ((u64)integers.limb(&self.program.strings,v,i*2+1)<<32);
+  }
+  pub fn bigIntWords(self: &mut Self,neg: bool,words: &[u64]) -> Result<Value,AllocError> {
+    parts := Vec<u32>.new(self.a);
+    try parts.reserve(words.len*2);
+    for (i: usize = 0; i < words.len; i++) {
+      try parts.push((u32)words[i]);
+      try parts.push((u32)(words[i]>>32));
+    }
+    return integers.pack(self.a,&mut self.program.strings,neg,parts.asSlice());
+  }
+
   fn num(self: &Self, x: Value) -> f64 {
     if (x.tag == .Number) return x.number;
     if (x.tag == .Boolean) return (f64)x.id;
-    if (x.tag == .BigInt) return (f64)bigintValue(x);
+    if (x.tag == .BigInt) return integers.toNumber(&self.program.strings,x);
     if (x.tag == .Null) return 0.0;
     if (x.tag == .String) return numeric(self.program.strings.text(x.id));
     return nan();
@@ -305,8 +373,47 @@ impl VM {
     obj.storage = id;
     obj.view = true;
     obj.nodeBuffer = node;
+    obj.kind = 1;
     obj.mapBase = offset;
     obj.mapped = tracking ? (usize)-1 : size;
+    return true;
+  }
+
+  pub fn detachedBuffer(self: &Self, value: Value) -> bool {
+    if (!self.hasBytes(value) || self.isView(value)) return false;
+    return self.stores.asSlice()[self.objects.asSlice()[value.id].storage-1].detached;
+  }
+
+  pub fn viewKind(self: &Self, value: Value) -> u8 {
+    if (!self.isView(value)) return 255;
+    return self.objects.asSlice()[value.id].kind;
+  }
+
+  pub fn viewOwner(self: &Self, value: Value) -> Value {
+    if (!self.isView(value)) return undefined();
+    return self.stores.asSlice()[self.objects.asSlice()[value.id].storage-1].owner;
+  }
+
+  pub fn viewOffset(self: &Self, value: Value) -> usize {
+    if (!self.isView(value)) return 0;
+    obj := &self.objects.asSlice()[value.id];
+    store := &self.stores.asSlice()[obj.storage-1];
+    if (store.detached || obj.mapBase > store.size() ||
+        (obj.mapped != (usize)-1 && obj.mapped > store.size()-obj.mapBase)) return 0;
+    return obj.mapBase;
+  }
+
+  pub fn initTypedView(self: &mut Self, view: Value, owner: Value, offset: usize,
+      size: usize, tracking: bool, kind: u8) -> bool {
+    if (kind > typed.DATA_VIEW) return false;
+    width := typed.width(kind);
+    if (offset%width != 0 || size%width != 0) return false;
+    if (tracking && self.hasBytes(owner)) {
+      store := &self.stores.asSlice()[self.objects.asSlice()[owner.id].storage-1];
+      if (!store.resizable && store.size()%width != 0) return false;
+    }
+    if (!self.initView(view,owner,offset,size,tracking,false)) return false;
+    self.objects.asMutSlice()[view.id].kind = kind;
     return true;
   }
 
@@ -316,7 +423,10 @@ impl VM {
     length := self.stores.asSlice()[obj.storage - 1].size();
     if (!obj.view) return length;
     if (obj.mapBase > length) return 0;
-    if (obj.mapped == (usize)-1) return length - obj.mapBase;
+    if (obj.mapped == (usize)-1) {
+      n := length-obj.mapBase;
+      return n & ~(typed.width(obj.kind)-1);
+    }
     return obj.mapped > length - obj.mapBase ? 0 : obj.mapped;
   }
 
@@ -352,7 +462,8 @@ impl VM {
 
   pub fn clampView(self: &mut Self, obj: Value) -> bool {
     if (!self.isView(obj) || self.isNodeBuffer(obj)) return false;
-    self.objects.asMutSlice()[obj.id].clamped = true;
+    if (self.viewKind(obj) != 1) return false;
+    self.objects.asMutSlice()[obj.id].kind = 2;
     return true;
   }
 
@@ -367,6 +478,20 @@ impl VM {
   }
 
   pub fn toByte(self: &Self, value: Value) -> u8 { return (u8)uint32(self.num(value)); }
+
+  pub fn setElement(self: &mut Self, view: Value, index: usize, value: Value) -> bool {
+    kind := self.viewKind(view);
+    if (kind >= typed.DATA_VIEW) return false;
+    big := kind == 9 || kind == 10;
+    if (big != (value.tag == .BigInt) || value.tag == .Symbol) return false;
+    v := value;
+    if (big) v = bigint((i64)self.bigIntLow(value));
+    else v = number(kind == 2 ? (f64)self.toClampedByte(value) : self.num(value));
+    data := self.bytesMut(view);
+    width := typed.width(kind);
+    if (index < data.len/width) typed.write(data,kind,index*width,v);
+    return true;
+  }
 
   pub fn copyBytes(self: &mut Self, from: Value, into: Value, offset: usize, first: usize, last: usize) -> usize {
     srcSize := self.byteLength(from);
@@ -385,7 +510,10 @@ impl VM {
   fn len(self: &Self, x: Value) -> usize {
     if (x.tag == .String) return units(self.program.strings.text(x.id));
     if (x.tag == .Array) return self.objects.asSlice()[x.id].elements.len();
-    if (self.isView(x)) return self.byteLength(x);
+    if (self.isView(x)) {
+      kind := self.objects.asSlice()[x.id].kind;
+      return kind == typed.DATA_VIEW ? 0 : self.byteLength(x)/typed.width(kind);
+    }
     if (reference(x)) return self.objects.asSlice()[x.id].fields.len();
     return 0;
   }
@@ -428,12 +556,12 @@ impl VM {
     return fields.len;
   }
   pub fn string(self: &mut Self, s: str) -> Result<Value, AllocError> { return self.program.strings.string(s); }
-  fn name(self: &Self, v: Value, s: str) -> bool { return eq(self.program.strings.text(v.id), s); }
-  fn arg(self: &Self, base: usize, argc: usize, i: usize) -> Value {
+  inline fn name(self: &Self, v: Value, s: str) -> bool { return eq(self.program.strings.text(v.id), s); }
+  inline fn arg(self: &Self, base: usize, argc: usize, i: usize) -> Value {
     if (i >= argc) return undefined();
     return self.stack.asSlice()[base + i];
   }
-  fn unbox(self: &mut Self, v: Value) -> Value {
+  inline fn unbox(self: &mut Self, v: Value) -> Value {
     if (v.tag != .Binding) return v;
     while (v.tag == .Binding) {
       if (v.id >= self.locals.len()) return self.fail(.Invalid);
@@ -563,7 +691,7 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
     try out.push(47);
     return out.pushStr(vm.program.strings.text((u32)vm.objects.asSlice()[v.id].mapBase));
   }
-  if (v.tag == .BigInt) return out.pushI64(bigintValue(v));
+  if (v.tag == .BigInt) return integers.format(vm.a,&vm.program.strings,v,10,out);
   if (v.tag == .Array) {
     if (json) try out.push(91);
     fields := vm.objects.asSlice()[v.id].elements.asSlice();
@@ -578,16 +706,20 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
     if (!json) return out.pushStr("[object Object]");
     if (vm.isView(v)) {
       bytes := vm.bytes(v);
+      kind := vm.viewKind(v);
+      size := typed.width(kind);
       buffer := vm.isNodeBuffer(v);
       try out.pushStr(buffer ? "{\"type\":\"Buffer\",\"data\":[" : "{");
-      for (i: usize = 0; i < bytes.len; i++) {
+      count := kind == typed.DATA_VIEW ? 0 : bytes.len/size;
+      for (i: usize = 0; i < count; i++) {
         if (i > 0) try out.push(',');
         if (!buffer) {
           try out.push(34);
           try out.pushU64((u64)i);
           try out.pushStr("\":");
         }
-        try out.pushU64((u64)bytes[i]);
+        if (kind == 1 || kind == 2) try out.pushU64((u64)bytes[i]);
+        else try append(vm,out,typed.read(bytes,kind,i*size),true,level+1);
       }
       return out.pushStr(buffer ? "]}" : "}");
     }
@@ -596,11 +728,11 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
     comma := false;
     for (i: usize = 0; i < fields.len; i++) {
       f := fields[i];
-      if (f.hidden || f.tag != .String || f.value.tag == .Undefined || f.value.tag == .Function || f.value.tag == .Symbol) continue;
+      if (f.has(HIDDEN) || f.tag != .String || f.valueTag == .Undefined || f.valueTag == .Function || f.valueTag == .Symbol) continue;
       if (comma) try out.push(44);
       try quote(out, vm.program.strings.text(f.id));
       try out.push(58);
-      try append(vm, out, f.value, true, level + 1);
+      try append(vm, out, f.data(), true, level + 1);
       comma = true;
     }
     return out.push(125);
@@ -631,10 +763,10 @@ fn unary(vm: &mut VM, op: i32, a: Value) -> Result<Value, AllocError> {
   if (op == 33) return .Ok(boolean(!vm.program.strings.truth(a)));
   if (op == tok.TOK_VOID) return .Ok(undefined());
   if (op == tok.TOK_DELETE) return .Ok(boolean(true));
-  if (a.tag == .BigInt && op == 45) {
-    value := bigintValue(a);
-    if ((u64)value == 0x8000000000000000ULL) return .Ok(vm.fail(.Unsupported));
-    return .Ok(bigint(-value));
+  if (a.tag == .BigInt) {
+    if (op == 45) return integers.binary(vm.a,&mut vm.program.strings,45,bigint(0),a);
+    if (op == 126) return integers.binary(vm.a,&mut vm.program.strings,45,bigint(-1),a);
+    return .Ok(vm.fail(.TypeError));
   }
   x := vm.num(a);
   if (op == 126) return .Ok(number((f64)(i32)(~uint32(x))));
@@ -658,7 +790,7 @@ fn asIndex(vm: &VM, k: Value) -> u32 {
 fn hide(vm: &mut VM, obj: Value, key: Value) {
   index := vm.field(obj,key);
   if (index < vm.objects.asSlice()[obj.id].fields.len())
-    vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[index].hidden = true;
+    vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[index].attributes |= HIDDEN;
 }
 
 fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
@@ -689,6 +821,21 @@ fn primitive(vm: &mut VM, obj: Value) -> Result<Value, AllocError> {
   return asString(vm, obj);
 }
 
+// Compare to the integer represented by the double, never the rounded
+// double representation of the BigInt. A fractional comparison can safely
+// fall back to Number because all fractional doubles lie within 2^53.
+fn exactInteger(vm: &mut VM, v: Value) -> Result<Value,AllocError> {
+  if (v.tag == .BigInt) return .Ok(v);
+  if (v.tag == .Boolean) return .Ok(bigint((i64)v.id));
+  if (v.tag == .Null) return .Ok(bigint(0));
+  if (v.tag == .Number) return integers.fromNumber(vm.a,&mut vm.program.strings,v.number);
+  if (v.tag == .String) {
+    text := try ByteBuf.fromStr(vm.a,vm.asText(v));
+    return integers.parse(vm.a,&mut vm.program.strings,text.asStr());
+  }
+  return .Ok(undefined());
+}
+
 fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError> {
   if (op == 60) op = tok.TOK_LT;
   if (op == 62) op = tok.TOK_GT;
@@ -701,7 +848,7 @@ fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError>
     return .Ok(boolean(false));
   }
   if (op == tok.TOK_INSTANCEOF) {
-    while (b.tag == .Function && vm.objects.asSlice()[b.id].function == NO_NODE) b = vm.objects.asSlice()[b.id].proxy;
+    while (b.tag == .Function && vm.objects.asSlice()[b.id].function == NO_NODE) b = vm.objects.asSlice()[b.id].proxy.value();
     if (reference(a) && b.tag == .Function) {
       prop := try vm.string("prototype");
       proto := try read(vm, b, prop, false);
@@ -712,7 +859,7 @@ fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError>
       }
     }
     if (a.tag == .Pattern && b.tag == .Native && vm.name(b, "RegExp")) return .Ok(boolean(true));
-    if (reference(a) && b.tag == .Native && same(vm.objects.asSlice()[a.id].constructor, b)) return .Ok(boolean(true));
+    if (reference(a) && b.tag == .Native && same(vm.objects.asSlice()[a.id].constructor.value(), b)) return .Ok(boolean(true));
     found := b.tag == .Native && ((vm.name(b, "Array") && a.tag == .Array) || (vm.name(b, "Object") && reference(a)));
     return .Ok(boolean(found));
   }
@@ -723,13 +870,35 @@ fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError>
       else if (!reference(a) || !reference(b)) {
         if (reference(a)) a = try primitive(vm, a);
         if (reference(b)) b = try primitive(vm, b);
-        equal = a.tag == b.tag ? same(a, b) : vm.num(a) == vm.num(b);
+        if (a.tag == .BigInt || b.tag == .BigInt) {
+          l := try exactInteger(vm,a);
+          r := try exactInteger(vm,b);
+          equal = same(l,r);
+        } else equal = a.tag == b.tag ? same(a, b) : vm.num(a) == vm.num(b);
       }
     }
     return .Ok(boolean((op == tok.TOK_NEQ || op == tok.TOK_STRICT_NEQ) != equal));
   }
   if (reference(a)) a = try primitive(vm, a);
   if (reference(b)) b = try primitive(vm, b);
+  if ((a.tag == .BigInt) != (b.tag == .BigInt) && op >= tok.TOK_LT && op <= tok.TOK_GTE) {
+    other := a.tag == .BigInt ? b : a;
+    converted := try exactInteger(vm,other);
+    if (converted.tag == .BigInt) {
+      if (a.tag == .BigInt) b = converted;
+      else a = converted;
+    } else if (other.tag == .String) return .Ok(boolean(false));
+    else if (other.tag == .Number && !f64IsFinite(other.number) && !f64IsNan(other.number)) {
+      less := (a.tag == .BigInt) == (other.number > 0);
+      return .Ok(boolean(less == (op == tok.TOK_LT || op == tok.TOK_LTE)));
+    }
+  }
+  if (a.tag == .BigInt && b.tag == .BigInt) {
+    if (op == tok.TOK_SHR) return .Ok(vm.fail(.TypeError));
+    value := try integers.binary(vm.a,&mut vm.program.strings,op,a,b);
+    if (value.tag == .Undefined) return .Ok(vm.fail(.RangeError));
+    return .Ok(value);
+  }
   if ((a.tag == .BigInt || b.tag == .BigInt) && !(op == 43 && (a.tag == .String || b.tag == .String)) &&
       !(op >= tok.TOK_LT && op <= tok.TOK_GTE)) return .Ok(vm.fail(a.tag == b.tag ? RuntimeError.Unsupported : RuntimeError.TypeError));
   if (op == 43 && (a.tag == .String || b.tag == .String || reference(a) || reference(b))) {
@@ -778,8 +947,8 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
         index := vm.fieldHints[key.id & 255];
         if (index < object.fields.len()) {
           field := &mut object.fields.asMutSlice()[index];
-          if (field.tag == .String && field.id == key.id && !field.accessor && !field.readOnly) {
-            field.value = value;
+          if (field.tag == .String && field.id == key.id && !field.accessor && !field.has(READ_ONLY)) {
+            field.write(value);
             return .Ok(true);
           }
         }
@@ -799,10 +968,11 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
   if (vm.isView(obj)) {
     idx := asIndex(vm, key);
     if (idx != NO_NODE) {
-      b := vm.objects.asSlice()[obj.id].clamped ? vm.toClampedByte(value) : vm.toByte(value);
-      bytes := vm.bytesMut(obj);
-      if (idx < bytes.len) bytes[idx] = b;
-      return .Ok(true);
+      if (vm.viewKind(obj) != typed.DATA_VIEW) {
+        v := reference(value) ? try primitive(vm,value) : value;
+        if (!vm.setElement(obj,idx,v)) { vm.fail(.TypeError); return .Ok(false); }
+        return .Ok(true);
+      }
     }
     if (key.tag == .String && (vm.name(key, "length") || vm.name(key, "byteLength") ||
       vm.name(key, "byteOffset") || vm.name(key, "buffer"))) return .Ok(false);
@@ -866,7 +1036,7 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
             vm.stack.truncate(start);
             return .Ok(true);
           }
-          if (inherited.readOnly || inherited.getter() != 0) {
+          if (inherited.has(READ_ONLY) || inherited.getter() != 0) {
             if (vm.strict) vm.fail(.TypeError);
             return .Ok(false);
           }
@@ -879,7 +1049,7 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
     if (key.tag == .String) vm.objects.asMutSlice()[obj.id].names |= 1ULL << (key.id & 63);
     if ((mode & (i32)ast.GETTER) != 0) f.methods(value.id+1, 0);
     else if ((mode & (i32)ast.SETTER) != 0) f.methods(0, value.id+1);
-    else f.value = value;
+    else f.write(value);
     return vm.objects.asMutSlice()[obj.id].fields.push(f);
   }
   field := vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
@@ -891,10 +1061,10 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
     try invoke(vm, accessorValue(field.setter()), obj, base, 1, false);
     vm.stack.truncate(base);
     return .Ok(true);
-  } else if (field.readOnly || field.getter() != 0) {
+  } else if (field.has(READ_ONLY) || field.getter() != 0) {
     if (vm.strict) vm.fail(.TypeError);
     return .Ok(false);
-  } else field.value = value;
+  } else field.write(value);
   vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[idx] = field;
   return .Ok(true);
 }
@@ -909,7 +1079,7 @@ fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
     if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
     i := vm.field(obj, key);
     if (i < vm.objects.asSlice()[obj.id].fields.len()) {
-      if (vm.objects.asSlice()[obj.id].fields.asSlice()[i].permanent || vm.objects.asSlice()[obj.id].sealed) {
+      if (vm.objects.asSlice()[obj.id].fields.asSlice()[i].has(PERMANENT) || vm.objects.asSlice()[obj.id].sealed) {
         if (vm.strict) return .Ok(vm.fail(.TypeError));
         return .Ok(boolean(false));
       }
@@ -955,8 +1125,8 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
         index := vm.fieldHints[key.id & 255];
         if (index < fields.len) {
           field := &fields[index];
-          if (field.id == key.id && field.tag == .String && !field.accessor && field.value.tag != .Binding)
-            return .Ok(field.value);
+          if (field.id == key.id && field.tag == .String && !field.accessor && field.valueTag != .Binding)
+            return .Ok(field.data());
         }
       }
     }
@@ -967,12 +1137,13 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
     storage := &vm.stores.asSlice()[slot.storage - 1];
     if (slot.view) {
       idx := asIndex(vm, key);
-      if (idx != NO_NODE) {
+      if (idx != NO_NODE && slot.kind != typed.DATA_VIEW) {
         bytes := vm.bytes(obj);
-        return .Ok(idx < bytes.len ? number((f64)bytes[idx]) : undefined());
+        size := typed.width(slot.kind);
+        return .Ok(idx < bytes.len/size ? typed.read(bytes,slot.kind,idx*size) : undefined());
       }
       if (key.tag == .String) {
-        if (vm.name(key, "length")) return .Ok(number((f64)vm.byteLength(obj)));
+        if (vm.name(key, "length") && slot.kind != typed.DATA_VIEW) return .Ok(number((f64)vm.len(obj)));
         if (vm.name(key, "buffer")) return .Ok(storage.owner);
         if (vm.name(key, "byteOffset")) {
           ok := !storage.detached && slot.mapBase <= storage.size() &&
@@ -1005,13 +1176,13 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
   if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
   if (key.tag == .Private) {
     if (!reference(obj)) return .Ok(vm.fail(.TypeError));
-    brand := vm.objects.asSlice()[obj.id].home;
+    brand := vm.objects.asSlice()[obj.id].home.value();
     if (brand.tag != .Function || key.number != (f64)brand.id) return .Ok(vm.fail(.TypeError));
   }
   cursor := obj;
   while (reference(cursor)) {
     if (vm.objects.asSlice()[cursor.id].proxy.tag == .Object) {
-      target := vm.objects.asSlice()[cursor.id].proxy;
+      target := vm.objects.asSlice()[cursor.id].proxy.value();
       handler := vm.objects.asSlice()[cursor.id].handler;
       name := try vm.string("get");
       pos := vm.field(handler, name);
@@ -1040,7 +1211,7 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
       return .Ok(vm.unbox(field.data()));
     }
     if (key.tag == .String && vm.name(key, "constructor")) {
-      ctor := vm.objects.asSlice()[cursor.id].constructor;
+      ctor := vm.objects.asSlice()[cursor.id].constructor.value();
       if (ctor.tag != .Undefined) return .Ok(ctor);
     }
     cursor = vm.objects.asSlice()[cursor.id].proto;
@@ -1054,7 +1225,7 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
     if (eq(s, "name")) return .Ok(item(.String, f.name));
     if (eq(s, "prototype")) {
       proto := try vm.make(.Object);
-      vm.objects.asMutSlice()[proto.id].constructor = obj;
+      vm.objects.asMutSlice()[proto.id].constructor = link(obj);
       try assign(vm, obj, key, proto, 0);
       if (vm.fault == .None) hide(vm,obj,key);
       return .Ok(proto);
@@ -1237,7 +1408,7 @@ fn copyOwn(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> 
   }
   for (i: usize = 0; i < count; i++) {
     f := vm.objects.asSlice()[source.id].fields.asSlice()[i];
-    if (f.hidden || (f.tag != .String && f.tag != .Symbol)) continue;
+    if (f.has(HIDDEN) || (f.tag != .String && f.tag != .Symbol)) continue;
     value := f.getter() != 0 ? try read(vm,source,f.key(),false) : vm.unbox(f.data());
     if (vm.fault != .None || !(try assign(vm,into,f.key(),value,0)) || vm.fault != .None) return .Ok(false);
   }
@@ -1311,7 +1482,7 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   result := undefined();
   if (callee.tag == .Native) result = try nativeCall(vm, callee, receiver, args, argc, construct);
   else if (vm.objects.asSlice()[callee.id].function == NO_NODE) {
-    target := vm.objects.asSlice()[callee.id].proxy;
+    target := vm.objects.asSlice()[callee.id].proxy.value();
     bound := vm.objects.asSlice()[callee.id].handler;
     base := vm.stack.len();
     try vm.stack.pushSlice(vm.objects.asSlice()[callee.id].elements.asSlice());
@@ -1343,8 +1514,8 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
       } else if (f.arrow) receiver = vm.frames.asSlice()[parent].receiver;
       else if (nullish(receiver) && (f.flags & ast.STRICT) == 0) receiver = vm.global;
       oldHome := vm.home;
-      vm.home = vm.objects.asSlice()[callee.id].home;
-      if (f.classInitializer) vm.objects.asMutSlice()[receiver.id].home = callee;
+      vm.home = vm.objects.asSlice()[callee.id].home.value();
+      if (f.classInitializer) vm.objects.asMutSlice()[receiver.id].home = link(callee);
       derived := f.classInitializer && (f.flags & ast.DERIVED) != 0;
       deferFields := derived && vm.objects.asSlice()[callee.id].classBody.tag == .Function;
       if (derived && !deferFields) {
@@ -1352,11 +1523,11 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
         _ := try invokeAs(vm,superclass,receiver,args,argc,true,true);
       }
       if (vm.fault == .None && !deferFields) {
-        if (derived) vm.objects.asMutSlice()[receiver.id].home = callee;
+        if (derived) vm.objects.asMutSlice()[receiver.id].home = link(callee);
         result = try frameCall(vm,f,parent,receiver,args,argc,callee);
       }
       if (vm.fault == .None && f.classInitializer) {
-        body := vm.objects.asSlice()[callee.id].classBody;
+        body := vm.objects.asSlice()[callee.id].classBody.value();
         if (body.tag == .Function) result = try invoke(vm, body, receiver, args, argc, false);
       }
       vm.home = oldHome;
@@ -1572,14 +1743,48 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
   while (pc < f.end) {
     if (vm.steps >= vm.limit) return .Ok(vm.fail(.Limit));
     vm.steps++;
-    inst := vm.program.code()[pc++];
+    inst := vm.program.instructions.asSlice()[pc++];
     vm.offset = inst.source;
     op := inst.op;
     mode := (i32)inst.mode;
     x := inst.x;
     y := inst.y;
     out: Value = {};
-    if (op == Op.Constant) {
+    if (op == Op.Load && y == 0 && environment == frame && local.shadow == 0) {
+      // The common case is a local read in the current activation.
+      // Keep TDZ and imported live bindings on the checked path.
+      idx := local.base + (x & 0x3fffffffU);
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      out = vm.locals.asSlice()[idx];
+      if (out.tag == .Binding) out = vm.unbox(out);
+      else if (out.tag == .Uninitialized) out = (x & 0x80000000U) != 0 ? vm.fail(.ReferenceError) : undefined();
+      else if (vm.fault == .None && pc < f.end && vm.steps < vm.limit) {
+        next := vm.program.instructions.asSlice()[pc];
+        if (next.op == Op.Load && next.y == 0) {
+          index := local.base + (next.x & 0x3fffffffU);
+          if (index >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+          second := vm.locals.asSlice()[index];
+          if (second.tag != .Binding && second.tag != .Uninitialized) {
+            pair: [2]Value = { out, second };
+            try vm.stack.pushSlice(pair);
+            vm.steps++;
+            vm.offset = next.source;
+            pc++;
+            continue;
+          }
+        } else if (next.op == Op.Return && handlers.len() == 0) {
+          vm.steps++;
+          vm.offset = next.source;
+          return .Ok(out);
+        } else if (next.op == Op.FalseJump || next.op == Op.TrueJump) {
+          vm.steps++;
+          vm.offset = next.source;
+          yes := out.tag == .Boolean ? out.id != 0 : vm.program.strings.truth(out);
+          pc = yes == (next.op == Op.TrueJump) ? next.x : pc+1;
+          continue;
+        }
+      }
+    } else if (op == Op.Constant) {
       out = vm.program.constants()[x];
       if (out.tag == .Pattern) out = try makePattern(vm,out.id,(u32)out.number);
     }
@@ -1610,10 +1815,11 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         out = try read(vm,out,key,false);
       }
       if (op == Op.Update && vm.fault == .None) {
-        old := vm.num(out);
-        value := number(old + (mode > 0 ? 1.0 : -1.0));
+        old := out.tag == .BigInt ? out : number(vm.num(out));
+        value := old.tag == .BigInt ? try binary(vm,mode > 0 ? 43 : 45,old,bigint(1)) :
+          number(old.number + (mode > 0 ? 1.0 : -1.0));
         vm.locals.asMutSlice()[idx] = value;
-        out = mode == 2 || mode == -2 ? number(old) : value;
+        out = mode == 2 || mode == -2 ? old : value;
       }
     } else if (op == Op.This) out = local.receiver;
     else if (op == Op.Undefined) out = undefined();
@@ -1660,7 +1866,7 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       vm.objects.asMutSlice()[out.id].function = x;
       vm.objects.asMutSlice()[out.id].env = environment;
       home := vm.program.functions()[x].classInitializer ? out : vm.home;
-      vm.objects.asMutSlice()[out.id].home = home;
+      vm.objects.asMutSlice()[out.id].home = link(home);
       vm.frames.asMutSlice()[frame].retained = true;
     } else if (op == Op.Pop) { vm.pop(); continue; }
     else if (op == Op.Dup) out = vm.peek(0);
@@ -1739,8 +1945,8 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       index := x;
       if (v.tag == .Number && v.number >= (f64)y && v.number < (f64)y + (f64)x && (f64)(u32)v.number == v.number)
         index = (u32)v.number - y;
-      target := vm.program.code()[pc+index].x;
-      pc = target == 0 ? vm.program.code()[pc+x].x : target;
+      target := vm.program.instructions.asSlice()[pc+index].x;
+      pc = target == 0 ? vm.program.instructions.asSlice()[pc+x].x : target;
       continue;
     }
     else if (op == Op.FalseJump || op == Op.TrueJump) {
@@ -1806,7 +2012,7 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         ctor := vm.home;
         env := vm.objects.asSlice()[ctor.id].env;
         init := vm.program.functions()[vm.objects.asSlice()[ctor.id].function];
-        vm.objects.asMutSlice()[receiver.id].home = ctor;
+        vm.objects.asMutSlice()[receiver.id].home = link(ctor);
         _ := try frameCall(vm,init,env,receiver,base,x,ctor);
         out = receiver;
       }
@@ -1846,10 +2052,11 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       if (op == Op.Delete) out = try remove(vm, obj, key);
       else {
         value := try read(vm, obj, key, false);
-        old := vm.num(value);
-        next := number(old + (mode > 0 ? 1.0 : -1.0));
+        old := value.tag == .BigInt ? value : number(vm.num(value));
+        next := old.tag == .BigInt ? try binary(vm,mode > 0 ? 43 : 45,old,bigint(1)) :
+          number(old.number + (mode > 0 ? 1.0 : -1.0));
         try assign(vm, obj, key, next, 0);
-        out = mode == 2 || mode == -2 ? number(old) : next;
+        out = mode == 2 || mode == -2 ? old : next;
       }
     } else if (op == Op.Append || op == Op.Spread) {
       v := vm.pop();
@@ -1900,7 +2107,7 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         } else if ((obj.tag == .Object && !vm.isView(obj)) || obj.tag == .Function) {
           field := vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
           out = field.key();
-          if (out.tag != .String || field.hidden) { pc--; continue; }
+          if (out.tag != .String || field.has(HIDDEN)) { pc--; continue; }
         } else {
           if (obj.tag == .Array && vm.at(obj, idx).tag == .Hole) { pc--; continue; }
           out = try asString(vm, number((f64)idx));
@@ -1923,8 +2130,8 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       v := vm.pop();
       k := vm.pop();
       ctor := vm.peek(0);
-      if (v.tag == .Function) vm.objects.asMutSlice()[v.id].home = ctor;
-      if ((mode & (i32)ast.CONSTRUCTOR) != 0) vm.objects.asMutSlice()[ctor.id].classBody = v;
+      if (v.tag == .Function) vm.objects.asMutSlice()[v.id].home = link(ctor);
+      if ((mode & (i32)ast.CONSTRUCTOR) != 0) vm.objects.asMutSlice()[ctor.id].classBody = link(v);
       else {
         target := ctor;
         if ((mode & (i32)ast.STATIC) == 0) {
@@ -1972,9 +2179,9 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       if (hook.tag == .Function) {
         scope := try vm.make(.Object);
         start := (mode & 4) != 0 ? x+1 : pc;
-        length := vm.program.code()[start-1].x;
+        length := vm.program.instructions.asSlice()[start-1].x;
         for (i: u32 = 0; i<length; i++) {
-          slot := vm.program.code()[start+i];
+          slot := vm.program.instructions.asSlice()[start+i];
           env := vm.frames.asSlice()[environment];
           v := vm.locals.asSlice()[location(vm,env,slot.y)];
           if (v.tag != .Uninitialized && v.tag != .Binding)
@@ -2020,7 +2227,7 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         if (vm.fault == .SyntaxError) name = "SyntaxError";
         out = try vm.make(.Object);
         id := try vm.program.strings.intern(name);
-        vm.objects.asMutSlice()[out.id].constructor = item(.Native, id);
+        vm.objects.asMutSlice()[out.id].constructor = link(item(.Native, id));
         key := try vm.string("name");
         try assign(vm, out, key, item(.String, id), 0);
         if (vm.message.tag == .String) {
@@ -2442,30 +2649,30 @@ fn defineProperty(vm: &mut VM, obj: Value, key: Value, desc: Value) -> Result<Va
   if (obj.tag == .Array) return .Ok(vm.fail(.Unsupported));
   if (key.tag != .Symbol) key = try asString(vm, key);
   idx := vm.field(obj, key);
-  field: Field = { .tag = key.tag, .id = key.id, .readOnly = true, .hidden = true, .permanent = true };
+  field: Field = { .tag = key.tag, .id = key.id, .attributes = READ_ONLY | HIDDEN | PERMANENT };
   fresh := idx == vm.objects.asSlice()[obj.id].fields.len();
   if (!fresh) {
     field = vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
-    if (field.permanent) return .Ok(vm.fail(.Unsupported));
+    if (field.has(PERMANENT)) return .Ok(vm.fail(.Unsupported));
   }
   data := false;
   accessor := false;
   get := field.getter();
   set := field.setter();
-  if (field.accessor) field.value = undefined();
+  if (field.accessor) field.write(undefined());
   entries := vm.objects.asSlice()[desc.id].fields.asSlice();
   for (i: usize = 0; i < entries.len; i++) {
     prop := entries[i];
     if (prop.tag != .String) continue;
-    if (prop.accessor) prop.value = undefined();
-    if (vm.name(prop.key(),"value")) { field.value = prop.value; data = true; }
+    entry := prop.data();
+    if (vm.name(prop.key(),"value")) { field.write(entry); data = true; }
     else if (vm.name(prop.key(),"writable")) {
-      field.readOnly = !vm.program.strings.truth(prop.value);
+      field.flag(READ_ONLY, !vm.program.strings.truth(entry));
       data = true;
-    } else if (vm.name(prop.key(),"enumerable")) field.hidden = !vm.program.strings.truth(prop.value);
-    else if (vm.name(prop.key(),"configurable")) field.permanent = !vm.program.strings.truth(prop.value);
-    else if (vm.name(prop.key(),"get")) { if (prop.value.tag != .Undefined && prop.value.tag != .Function) return .Ok(vm.fail(.TypeError)); get = prop.value.tag == .Function ? prop.value.id+1 : 0; accessor = true; }
-    else if (vm.name(prop.key(),"set")) { if (prop.value.tag != .Undefined && prop.value.tag != .Function) return .Ok(vm.fail(.TypeError)); set = prop.value.tag == .Function ? prop.value.id+1 : 0; accessor = true; }
+    } else if (vm.name(prop.key(),"enumerable")) field.flag(HIDDEN, !vm.program.strings.truth(entry));
+    else if (vm.name(prop.key(),"configurable")) field.flag(PERMANENT, !vm.program.strings.truth(entry));
+    else if (vm.name(prop.key(),"get")) { if (entry.tag != .Undefined && entry.tag != .Function) return .Ok(vm.fail(.TypeError)); get = entry.tag == .Function ? entry.id+1 : 0; accessor = true; }
+    else if (vm.name(prop.key(),"set")) { if (entry.tag != .Undefined && entry.tag != .Function) return .Ok(vm.fail(.TypeError)); set = entry.tag == .Function ? entry.id+1 : 0; accessor = true; }
   }
   if (data && accessor) return .Ok(vm.fail(.TypeError));
   if (data) field.accessor = false;
@@ -2533,7 +2740,7 @@ fn revive(vm: &mut VM, holder: Value, key: Value, callback: Value, depth: usize)
     } else {
       fields := vm.objects.asSlice()[value.id].fields.asSlice();
       for (i: usize = 0; i < fields.len; i++) {
-        if (fields[i].tag == .String && !fields[i].hidden) try keys.push(fields[i].key());
+        if (fields[i].tag == .String && !fields[i].has(HIDDEN)) try keys.push(fields[i].key());
       }
     }
     for (i: usize = 0; i < keys.len() && vm.fault == .None; i++) {
@@ -2666,7 +2873,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method, "Error") || eq(method, "TypeError") || eq(method, "RangeError") || eq(method, "ReferenceError") || eq(method, "SyntaxError")) {
     obj := try vm.make(.Object);
-    vm.objects.asMutSlice()[obj.id].constructor = callee;
+    vm.objects.asMutSlice()[obj.id].constructor = link(callee);
     key := try vm.string("message");
     try assign(vm, obj, key, first, 0);
     key = try vm.string("name");
@@ -2686,12 +2893,34 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     }
     return asString(vm, first);
   }
+  if (eq(method, "BigInt")) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    input := reference(first) ? try primitive(vm,first) : first;
+    if (input.tag == .BigInt) return .Ok(input);
+    if (input.tag == .Boolean) return .Ok(bigint((i64)input.id));
+    if (input.tag == .Number) {
+      value := try integers.fromNumber(vm.a,&mut vm.program.strings,input.number);
+      if (value.tag == .Undefined) return .Ok(vm.fail(.RangeError));
+      return .Ok(value);
+    }
+    if (input.tag != .String) return .Ok(vm.fail(.TypeError));
+    text := try ByteBuf.fromStr(vm.a,vm.asText(input));
+    value := try integers.parse(vm.a,&mut vm.program.strings,text.asStr());
+    if (value.tag == .Undefined) return .Ok(vm.fail(.SyntaxError));
+    return .Ok(value);
+  }
+  if (eq(method,"asIntN") || eq(method,"asUintN")) {
+    bits := vm.num(first);
+    if (second.tag != .BigInt) return .Ok(vm.fail(.TypeError));
+    if (!(bits >= 0 && bits <= 1048576)) return .Ok(vm.fail(.RangeError));
+    return integers.truncate(vm.a,&mut vm.program.strings,second,(usize)bits,eq(method,"asIntN"));
+  }
   if (eq(method, "Number")) return .Ok(number(argc == 0 ? 0.0 : vm.num(first)));
   if (eq(method, "Boolean")) return .Ok(boolean(vm.program.strings.truth(first)));
   if (eq(method, "Proxy")) {
     if (!construct || first.tag != .Object || second.tag != .Object) return .Ok(vm.fail(.Unsupported));
     proxy := try vm.make(.Object);
-    vm.objects.asMutSlice()[proxy.id].proxy = first;
+    vm.objects.asMutSlice()[proxy.id].proxy = link(first);
     vm.objects.asMutSlice()[proxy.id].handler = second;
     return .Ok(proxy);
   }
@@ -2751,7 +2980,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       v := undefined();
       if ((first.tag == .Object && !vm.isView(first)) || first.tag == .Function) {
         f := vm.objects.asSlice()[first.id].fields.asSlice()[i];
-        if (f.tag != .String || (f.hidden && !eq(method, "getOwnPropertyNames"))) continue;
+        if (f.tag != .String || (f.has(HIDDEN) && !eq(method, "getOwnPropertyNames"))) continue;
         key = f.key();
         if (f.accessor && (eq(method,"entries") || eq(method,"values"))) {
           v = try read(vm,first,key,false);
@@ -2784,24 +3013,24 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     if (nullish(first)) return .Ok(vm.fail(.TypeError));
     if (!(try own(vm,first,second))) return .Ok(undefined());
     out := try vm.make(.Object);
-    field: Field = { .value = undefined() };
+    field: Field = {};
     key := second.tag == .Symbol ? second : try asString(vm,second);
     if (reference(first) && vm.field(first,key) < vm.objects.asSlice()[first.id].fields.len()) {
       index := vm.field(first,key);
       field = vm.objects.asSlice()[first.id].fields.asSlice()[index];
     } else {
-      field.value = try read(vm,first,key,false);
-      field.readOnly = first.tag == .String;
+      field.write(try read(vm,first,key,false));
+      field.flag(READ_ONLY, first.tag == .String);
     }
     if (field.accessor) {
       try vm.setField(out,"get",accessorValue(field.getter()));
       try vm.setField(out,"set",accessorValue(field.setter()));
     } else {
-      try vm.setField(out,"value",field.value);
-      try vm.setField(out,"writable",boolean(!field.readOnly));
+      try vm.setField(out,"value",field.data());
+      try vm.setField(out,"writable",boolean(!field.has(READ_ONLY)));
     }
-    try vm.setField(out,"enumerable",boolean(!field.hidden));
-    try vm.setField(out,"configurable",boolean(!field.permanent));
+    try vm.setField(out,"enumerable",boolean(!field.has(HIDDEN)));
+    try vm.setField(out,"configurable",boolean(!field.has(PERMANENT)));
     return .Ok(out);
   }
   if (eq(method, "defineProperty")) {
@@ -2842,6 +3071,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method, "parse") && receiver.tag == .Native && vm.name(receiver, "JSON")) return parseJson(vm, first, second);
   if (eq(method, "stringify")) {
+    if (first.tag == .BigInt) return .Ok(vm.fail(.TypeError));
     out := ByteBuf.new(vm.a);
     if (first.tag == .Undefined || first.tag == .Function || first.tag == .Symbol) return .Ok(undefined());
     try append(vm, &mut out, first, true, 0);
@@ -2859,12 +3089,19 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return .Ok(number(parseNumber(vm.program.strings.text(v.id), radix, eq(method, "parseFloat"))));
   }
   if (eq(method, "valueOf")) return .Ok(receiver);
+  if (eq(method,"toString") && receiver.tag == .BigInt) {
+    radix := first.tag == .Undefined ? 10.0 : vm.num(first);
+    if (!(radix >= 2 && radix < 37)) return .Ok(vm.fail(.RangeError));
+    text := ByteBuf.new(vm.a);
+    try integers.format(vm.a,&vm.program.strings,receiver,(u32)radix,&mut text);
+    return vm.string(text.asStr());
+  }
   if (eq(method, "toString") && (receiver.tag != .Number || first.tag == .Undefined || vm.num(first) == 10.0))
     return asString(vm, receiver);
   if (eq(method, "bind") && (receiver.tag == .Function || receiver.tag == .Native)) {
     obj := try vm.make(.Function);
     vm.objects.asMutSlice()[obj.id].function = NO_NODE;
-    vm.objects.asMutSlice()[obj.id].proxy = receiver;
+    vm.objects.asMutSlice()[obj.id].proxy = link(receiver);
     vm.objects.asMutSlice()[obj.id].handler = first;
     for (i: usize = 1; i < argc; i++) {
       arg := vm.stack.asSlice()[args+i];
@@ -3216,7 +3453,10 @@ impl VM {
   pub fn valueAt(self: &Self, obj: Value, i: usize) -> Value {
     if (i >= self.size(obj)) return undefined();
     if (obj.tag == .Array) return self.at(obj, i);
-    if (self.isView(obj)) return number((f64)self.bytes(obj)[i]);
+    if (self.isView(obj)) {
+      kind := self.viewKind(obj);
+      return typed.read(self.bytes(obj),kind,i*typed.width(kind));
+    }
     if (obj.tag != .Object) return undefined();
     return self.objects.asSlice()[obj.id].fields.asSlice()[i].data();
   }
@@ -3301,7 +3541,7 @@ impl VM {
         return params <= bound ? 0 : (i32)(params-bound);
       }
       bound += obj.elements.len();
-      function = obj.proxy;
+      function = obj.proxy.value();
     }
     return 0;
   }
@@ -3327,6 +3567,7 @@ pub struct HeapStats {
 
 owned struct Trace {
   objects: Vec<u8>,
+  localSymbols: Vec<u8>,
   stores: Vec<u8>,
   strings: Vec<u8>,
   frames: Vec<usize>,
@@ -3339,6 +3580,7 @@ impl Trace {
   fn start(vm: &VM) -> Result<Self,AllocError> {
     trace: Self = {
       try Vec<u8>.zeroed(vm.a,vm.objects.len()),
+      try Vec<u8>.zeroed(vm.a,vm.weakPending ? (usize)vm.symbols : 0),
       try Vec<u8>.zeroed(vm.a,vm.stores.len()),
       try Vec<u8>.zeroed(vm.a,vm.program.strings.count()),
       try Vec<usize>.zeroed(vm.a,vm.frames.len()),
@@ -3350,9 +3592,10 @@ impl Trace {
   }
 
   fn value(self: &mut Self, v: Value) -> Result<bool,AllocError> {
-    if (v.tag == .String || v.tag == .Native || v.tag == .Private) {
+    if (v.tag == .String || v.tag == .Native || v.tag == .Private || (v.tag == .BigInt && integers.wide(v))) {
       if (v.id < self.strings.len()) self.strings.asMutSlice()[v.id] = 1;
     }
+    if (v.tag == .Symbol && v.id < self.localSymbols.len()) self.localSymbols.asMutSlice()[v.id] = 1;
     if (v.tag == .Symbol && v.id >= 0x80000000U && v.id < ITERATOR)
       self.strings.asMutSlice()[v.id & 0x7fffffffU] = 1;
     if (v.tag == .Private) v = item(.Function,(u32)v.number);
@@ -3409,10 +3652,10 @@ impl Trace {
       self.pending.truncate(top);
       obj := &vm.objects.asSlice()[v.id];
       if (obj.proto.tag != .Undefined) try self.value(obj.proto);
-      if (obj.constructor.tag != .Undefined) try self.value(obj.constructor);
-      if (obj.home.tag != .Undefined) try self.value(obj.home);
-      if (obj.classBody.tag != .Undefined) try self.value(obj.classBody);
-      if (obj.proxy.tag != .Undefined) try self.value(obj.proxy);
+      if (obj.constructor.tag != .Undefined) try self.value(obj.constructor.value());
+      if (obj.home.tag != .Undefined) try self.value(obj.home.value());
+      if (obj.classBody.tag != .Undefined) try self.value(obj.classBody.value());
+      if (obj.proxy.tag != .Undefined) try self.value(obj.proxy.value());
       if (obj.handler.tag != .Undefined) try self.value(obj.handler);
       if (v.tag == .Pattern) {
         self.strings.asMutSlice()[obj.function] = 1;
@@ -3434,7 +3677,7 @@ impl Trace {
         if (field.accessor) {
           if (field.getter() != 0) try self.value(accessorValue(field.getter()));
           if (field.setter() != 0) try self.value(accessorValue(field.setter()));
-        } else if ((u8)field.value.tag >= (u8)Tag.String) try self.value(field.value);
+        } else if ((u8)field.valueTag >= (u8)Tag.String) try self.value(field.data());
       }
       elements := obj.elements.asSlice();
       for (i: usize = 0; i < elements.len; i++)
@@ -3489,11 +3732,53 @@ impl VM {
       self.program.strings.live(), self.frames.len(), self.locals.len(), self.shadows.len() };
   }
 
+  // A native extension may request a reachability check at the next turn
+  // boundary. This only records the mark bits. It never relocates or frees
+  // memory, even when other, untraceable native providers are attached.
+  pub fn requestTrace(self: &mut Self) {
+    self.weakPending = true;
+    self.weakRoots.clear();
+  }
+  pub fn tracePending(self: &Self) -> bool { return self.weakPending; }
+  pub fn traceRoot(self: &mut Self, v: Value) -> Result<bool,AllocError> {
+    if (!self.weakPending) return .Ok(false);
+    return self.weakRoots.push(v);
+  }
+  pub fn finishTrace(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
+    if (!self.weakPending || self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(false);
+    for (i: usize = 0; i < roots.len; i++) try self.weakRoots.push(roots[i]);
+    marks := try Trace.start(self);
+    try marks.mark(self,self.weakRoots.asSlice());
+    self.weakMarks.clear();
+    self.weakObjectCount = marks.objects.len();
+    try self.weakMarks.reserve(self.weakObjectCount+marks.localSymbols.len());
+    for (i: usize = 0; i < marks.objects.len(); i++) try self.weakMarks.push(marks.objects.asSlice()[i]);
+    for (i: usize = 0; i < marks.localSymbols.len(); i++) try self.weakMarks.push(marks.localSymbols.asSlice()[i]);
+    self.weakPending = false;
+    self.weakReady = true;
+    self.weakRoots.clear();
+    return .Ok(true);
+  }
+  pub fn traceReady(self: &Self) -> bool { return self.weakReady; }
+  pub fn unreachable(self: &Self, v: Value) -> bool {
+    if (!self.weakReady) return false;
+    if (v.tag == .Symbol) {
+      // Symbols in the global registry and well-known symbols remain live.
+      if (v.id >= 0x80000000U || v.id >= self.weakMarks.len()-self.weakObjectCount) return false;
+      return self.weakMarks.asSlice()[self.weakObjectCount+v.id] == 0;
+    }
+    return reference(v) && v.id < self.weakObjectCount && self.weakMarks.asSlice()[v.id] == 0;
+  }
+  pub fn clearTrace(self: &mut Self) {
+    self.weakReady = false;
+    self.weakMarks.clear();
+  }
+
   // Every host-held VM value that can be used after collection must be
   // supplied in roots. This includes callbacks, native handles and bytes
   // borrowed by other subsystems. Never collect while executing script.
   pub unsafe fn collect(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
-    if (self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(false);
+    if (self.weakPending || self.weakReady || self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(false);
     marks := try Trace.start(self);
     try marks.mark(self,roots);
     try self.freeObjects.reserve(self.objects.len());

@@ -1,0 +1,32 @@
+const assert=require("node:assert/strict");
+const path=require("node:path");
+const addon=require("../build/napi/values.node");
+assert.equal(addon.moduleFilename,"file://"+require.resolve("../build/napi/values.node"));
+assert.equal(addon,require(path.resolve("../build/napi/values.node")));
+const loaded={exports:{}};
+process.dlopen(loaded,require.resolve("../build/napi/values.node"));
+assert.equal(loaded.exports.moduleFilename,"");
+assert.equal(loaded.exports.primitives().text,"A\x00😀");
+const lifetime=require("../build/napi/lifetime.node");
+const target={};
+assert.equal(lifetime.hold(target,1),target);
+delete require.cache[require.resolve("../build/napi/lifetime.node")];
+const reloaded=require("../build/napi/lifetime.node");
+assert.notEqual(lifetime,reloaded);
+assert.equal(reloaded.current(),undefined);
+assert.equal(lifetime.current(),target);
+let resolved=false,rejected=false;
+const failure=new Error("native rejection");
+addon.promise(43,false).then(value=>{resolved=value===43});
+addon.promise(failure,true).catch(e=>{rejected=e===failure});
+const ts=require("../build/napi/threadsafe.node");
+let calls=0;
+ts.pingpong(round=>{
+  assert.equal(round,calls++);
+  Promise.resolve().then(()=>ts.answer());
+},2000);
+process.on("exit",()=>{
+  assert(resolved&&rejected);
+  assert.equal(calls,2000);
+  console.log("promises, dlopen and",calls,"threaded microtask checkpoints passed");
+});

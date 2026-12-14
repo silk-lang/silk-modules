@@ -29,7 +29,7 @@ fn main() -> i32 {
 }
 ```
 
-The root is node zero. Append children to any existing parent. IDs remain stable until you rebuild the tree. `append` returns `NO_NODE` for invalid parents, exhausted storage, text parents and nesting past 128 levels. For larger documents, use an arena as shown in [bench.vel](bench.vel). Nodes hold styles, measurements, scratch space and cached layout.
+The root is node zero. Append children to any existing parent. IDs remain stable until you rebuild the tree. `append` returns `NO_NODE` for invalid parents, exhausted storage, text parents and nesting past 256 levels. For larger documents, use an arena as shown in [bench.vel](bench.vel). Nodes hold styles, measurements, scratch space and cached layout.
 
 Use `Style.make()` for defaults, including content-box sizing, zero margins and a flex shrink factor of one. Use `Dimension.px(12)`, `Dimension.percent(0.5)`, `Dimension.calc(-8, 0.5)` or `Dimension.automatic()`. The calc example represents 50% minus 8 px. Supply finite numeric inputs and nonnegative gaps. [style.vel](style.vel) lists all fields.
 
@@ -80,3 +80,11 @@ vel task bench layout both
 ```
 
 [tests.vel](tests.vel) identifies the upstream specification fixtures used for expected geometry. It also checks cache invalidation, bounds, overflow handling, text breaks and reflow. The benchmark adapts the upstream `bench/first-layout` grids and nested documents to fixed measurements. It times only compute, excludes construction and edits, discards one warmup, then reports median nanoseconds across nine fresh trees. Each sample checks expected geometry. The grid case has 2,000 four-column tables with three rows each and times a second compute after editing one cell. The flex case has 100 alternating row and column chains of depth 32. The measured leaves and simpler document wrappers make these useful Vel workloads, with no direct performance comparison to the full Silk engine.
+
+## Differential tests
+
+The [native JSON harness and task runner](harness/README.md) replay schema-v4
+requests against upstream fixtures and live Chromium and compare retained edits
+to fresh layouts. `Tree.reset` starts a new topology in the same storage.
+`Tree.copyInto` copies nodes and computed caches to a second tree of sufficient
+capacity. `Tree.invalidateAll` marks every node for a cold layout.

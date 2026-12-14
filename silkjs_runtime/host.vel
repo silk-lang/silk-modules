@@ -1,12 +1,16 @@
+import std.mem.ops { replace }
 import loop { EventLoop, Kind }
 import silkjs as byteOps { NativeHost, NativeCall, VM, Value, undefined, number, boolean }
-import silkjs_sqlite { SqliteDatabase }
+static if (!Build.cfg("silkjsNoSqlite")) {
+  import silkjs_sqlite { SqliteDatabase }
+}
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.text { eq, findByte }
+import std.text { eq, findByte, startsWith }
 import std.fs
+import std.os.fs as raw
 import std.path
 import std.time
 import std.env
@@ -17,11 +21,22 @@ pub struct Capabilities {
   pub writes: bool,
   pub environment: bool,
   pub sqlite: bool,
+  pub minimal: bool,
+  pub fixedEnvironment: bool,
 }
 
 pub struct Extension<'a> { pub name: str<'a>, pub handler: &'a mut dyn NativeHost }
 
 struct Active { index: usize, previous: *Active }
+
+// Do not instantiate the owning SQLite type (or its destructor) in core-only hosts.
+static if (Build.cfg("silkjsNoSqlite")) {
+  struct Database { }
+} else {
+  owned struct Database { provider: SqliteDatabase }
+}
+
+owned struct Entry { name: ByteBuf, data: ByteBuf }
 
 pub owned struct Host {
   a: AllocRef,
@@ -31,12 +46,15 @@ pub owned struct Host {
   pub errors: ByteBuf,
   pub events: EventLoop,
   pub status: i32,
-  database: SqliteDatabase,
+  database: Database,
   managed: bool,
   extensions: *void,
   extensionCount: usize,
   active: *Active,
   pub argv0: ByteBuf,
+  directory: ByteBuf,
+  variables: Vec<Entry>,
+  memory: Vec<Entry>,
 }
 
 fn field(vm: &mut VM, obj: Value, name: str, text: str) -> Result<bool, AllocError> {
@@ -61,8 +79,12 @@ impl Host {
   pub fn make(a: AllocRef, file: str, argv: &[str], caps: Capabilities) -> Result<Self, AllocError> {
     args := try Vec<ByteBuf>.withCapacity(a, argv.len);
     for (i: usize = 0; i < argv.len; i++) try args.push(try ByteBuf.fromStr(a, argv[i]));
-    db := caps.files && caps.writes ? SqliteDatabase.withFiles(a) : SqliteDatabase.make(a);
-    provider: Host = { a, args, try ByteBuf.fromStr(a, file), caps, ByteBuf.new(a), EventLoop.make(a), 0, db, false, nullptr, 0, nullptr, ByteBuf.new(a) };
+    static if (Build.cfg("silkjsNoSqlite")) {
+      db: Database = {};
+    } else {
+      db: Database = { caps.files && caps.writes ? SqliteDatabase.withFiles(a) : SqliteDatabase.make(a) };
+    }
+    provider: Host = { a, args, try ByteBuf.fromStr(a, file), caps, ByteBuf.new(a), EventLoop.make(a), 0, db, false, nullptr, 0, nullptr, ByteBuf.new(a), ByteBuf.new(a), Vec<Entry>.new(a), Vec<Entry>.new(a) };
     return .Ok(provider);
   }
 
@@ -73,7 +95,45 @@ impl Host {
     self.extensionCount = count;
   }
   pub unsafe fn begin(self: &mut Self) { self.managed = true; }
-  pub fn close(self: &mut Self) { self.database.close(); self.managed = false; }
+  pub fn close(self: &mut Self) {
+    static if (!Build.cfg("silkjsNoSqlite")) { self.database.provider.close(); }
+    self.managed = false;
+  }
+
+  pub fn directoryOverride(self: &mut Self, name: str) -> Result<bool, AllocError> {
+    if (name.len == 0 || name[0] != 47) return .Ok(false);
+    if let .Some(_) = findByte(name, 0, 0) { return .Ok(false); }
+    dir := try path.normalize(self.a, name);
+    _ := replace(&mut self.directory, dir);
+    return .Ok(true);
+  }
+
+  fn put(self: &mut Self, envVar: bool, key: str, data: &[u8]) -> Result<bool, AllocError> {
+    if (key.len == 0) return .Ok(false);
+    if let .Some(_) = findByte(key, 0, 0) { return .Ok(false); }
+    list := envVar ? &mut self.variables : &mut self.memory;
+    value := try ByteBuf.fromSlice(self.a, data);
+    for (i: usize = 0; i < list.len(); i++) {
+      if (eq(list.asSlice()[i].name.asStr(), key)) {
+        _ := replace(&mut list.asMutSlice()[i].data, value);
+        return .Ok(true);
+      }
+    }
+    entry: Entry = { try ByteBuf.fromStr(self.a, key), value };
+    return list.push(entry);
+  }
+
+  pub fn setVariable(self: &mut Self, key: str, value: str) -> Result<bool, AllocError> {
+    if let .Some(_) = findByte(key, 61, 0) { return .Ok(false); }
+    if let .Some(_) = findByte(value, 0, 0) { return .Ok(false); }
+    return self.put(true, key, value);
+  }
+
+  pub fn addFile(self: &mut Self, name: str, data: &[u8]) -> Result<bool, AllocError> {
+    if (self.directory.len() == 0 || self.caps.files || eq(name,".") || eq(name,"..")) return .Ok(false);
+    if let .Some(_) = findByte(name, 47, 0) { return .Ok(false); }
+    return self.put(false, name, data);
+  }
 
   fn platform(self: &Self, vm: &mut VM) -> Result<Value, AllocError> {
     obj := try vm.object(12);
@@ -90,9 +150,14 @@ impl Host {
       try vm.setField(obj, "hostNames", names);
       try vm.setField(obj, "hostAPIs", callbacks);
     }
+    if (self.caps.minimal) try vm.setField(obj,"minimal",boolean(true));
+    if (self.caps.fixedEnvironment) try vm.setField(obj,"fixedEnvironment",boolean(true));
     try field(vm, obj, "filename", self.file.asStr());
-    cwd := try env.cwd(self.a);
-    try field(vm, obj, "directory", cwd.asStr());
+    if (self.directory.len() != 0) try field(vm, obj, "directory", self.directory.asStr());
+    else {
+      cwd := try env.cwd(self.a);
+      try field(vm, obj, "directory", cwd.asStr());
+    }
     static if (Target.os == TargetOs.Darwin) { try field(vm, obj, "platform", "darwin"); }
     else { try field(vm, obj, "platform", "linux"); }
     static if (Target.arch == TargetArch.X86_64) { try field(vm, obj, "arch", "x64"); }
@@ -122,28 +187,128 @@ impl Host {
         try field(vm, vars, pair.key.asStr(), pair.value.asStr());
       }
     }
+    for (i: usize = 0; i < self.variables.len(); i++) {
+      pair := &self.variables.asSlice()[i];
+      try field(vm, vars, pair.name.asStr(), pair.data.asStr());
+    }
     try vm.setField(obj, "env", vars);
     return .Ok(obj);
   }
 
-  fn fileOp(self: &Self, vm: &mut VM, op: str, input: Value, data: Value) -> Result<Value, AllocError> {
-    if (!self.caps.files) return raise(vm, "ERR_ACCESS_DENIED", "Filesystem access is disabled");
+  fn readResult(self: &Self, vm: &mut VM, bytes: ByteBuf, data: Value) -> Result<Value, AllocError> {
+    if (data.tag == .String) {
+      mode := byteOps.codec(vm.asText(data));
+      if (mode == .Unknown) return raise(vm, "ERR_UNKNOWN_ENCODING", "Unknown encoding");
+      if (mode == .Utf8 && byteOps.validBytes(bytes.asBytes(), false)) return vm.string(bytes.asStr());
+      decoded := try byteOps.decodeBytes(self.a, bytes.asBytes(), mode);
+      return vm.string(decoded.asStr());
+    }
+    size := bytes.len();
+    if (!(try vm.initBuffer(data, bytes, size, false))) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected an ArrayBuffer");
+    return .Ok(data);
+  }
+
+  // This mount has one directory and no links. Neither relative paths nor
+  // absolute paths outside the mount can fall through to the host filesystem.
+  fn memoryOp(self: &mut Self, vm: &mut VM, op: str, input: Value, data: Value) -> Result<Value, AllocError> {
+    file := vm.asText(input);
+    dir := self.directory.asStr();
+    root := eq(file, ".") || eq(file, dir);
+    key := file;
+    if (startsWith(file, "./")) key = file[2..file.len];
+    if (dir.len == 1 && file.len > 1 && file[0] == 47) key = file[1..file.len];
+    else if (startsWith(file, dir) && file.len > dir.len && file[dir.len] == 47) key = file[dir.len + 1..file.len];
+    entries := self.memory.asSlice();
+    idx: usize = 0;
+    while (idx < entries.len && !eq(key, entries[idx].name.asStr())) idx++;
+    found := idx < entries.len;
+    if (eq(op, "exists")) return .Ok(boolean(root || found));
+    if (eq(op, "save") || eq(op, "append")) {
+      if (!self.caps.writes) return raise(vm, "ERR_ACCESS_DENIED", "Writing files is disabled");
+      if (root) return raise(vm, "EISDIR", "Cannot write directory");
+      if (found && eq(op, "append")) {
+        if (vm.isView(data)) try self.memory.asMutSlice()[idx].data.pushBytes(vm.bytes(data));
+        else if (data.tag == .String) {
+          bytes := try byteOps.encodeBytes(self.a, vm.asText(data), .Utf8, (usize)-1);
+          try self.memory.asMutSlice()[idx].data.pushBytes(bytes.asBytes());
+        } else return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a string or byte view");
+        return .Ok(undefined());
+      }
+      saved := false;
+      if (vm.isView(data)) saved = try self.addFile(key, vm.bytes(data));
+      else if (data.tag == .String) {
+        bytes := try byteOps.encodeBytes(self.a, vm.asText(data), .Utf8, (usize)-1);
+        saved = try self.addFile(key, bytes.asBytes());
+      } else return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a string or byte view");
+      if (!saved) return raise(vm, "ENOENT", "No such directory");
+      return .Ok(undefined());
+    }
+    if (!found && !root) return raise(vm, "ENOENT", "File does not exist");
+    if (eq(op, "realpath")) {
+      if (root) return vm.string(dir);
+      full := try ByteBuf.fromStr(self.a, dir);
+      if (dir.len > 1) try full.push(47);
+      try full.pushStr(key);
+      return vm.string(full.asStr());
+    }
+    if (eq(op, "list")) {
+      if (!root) return raise(vm, "ENOTDIR", "Expected a directory");
+      result := try vm.array(entries.len);
+      for (i: usize = 0; i < entries.len; i++) {
+        name := try vm.string(entries[i].name.asStr());
+        try vm.push(result, name);
+      }
+      return .Ok(result);
+    }
+    if (eq(op, "read")) {
+      if (root) return raise(vm, "EISDIR", "Cannot read directory");
+      bytes := try ByteBuf.fromSlice(self.a, entries[idx].data.asBytes());
+      return self.readResult(vm, bytes, data);
+    }
+    if (eq(op, "stat") || eq(op, "lstat")) {
+      result := try vm.object(9);
+      try vm.setField(result, "symlink", boolean(false));
+      try vm.setField(result, "mode", number(root ? 16877.0 : 33188.0));
+      try vm.setField(result, "ino", number(root ? 1.0 : (f64)(idx + 2)));
+      try vm.setField(result, "dev", number(0.0));
+      try vm.setField(result, "mtimeMs", number(0.0));
+      try vm.setField(result, "ctimeMs", number(0.0));
+      try vm.setField(result, "size", number(root ? 0.0 : (f64)entries[idx].data.len()));
+      try vm.setField(result, "file", boolean(!root));
+      try vm.setField(result, "directory", boolean(root));
+      return .Ok(result);
+    }
+    return raise(vm, "ERR_INVALID_ARG_VALUE", "Unknown operation");
+  }
+
+  fn writeFile(self: &Self, file: str, bytes: &[u8], append: bool) -> Result<bool, AllocError> {
+    if (!append) return .Ok(match fs.writeFile(self.a, file, bytes) { .Ok(_) => true, .Err(_) => false });
+    pathName := try ByteBuf.fromStr(self.a, file);
+    cpath := try pathName.asCStr();
+    flags := raw.O_WRONLY | raw.O_CREAT | raw.O_APPEND | raw.O_CLOEXEC;
+    fd := unsafe { raw.open(cpath, flags, 0666) };
+    if (fd < 0) return .Ok(false);
+    pos: usize = 0;
+    while (pos < bytes.len) {
+      count := unsafe { raw.write(fd, (*const void)(bytes.ptr + pos), bytes.len - pos) };
+      if (count < 0 && unsafe { raw.errno() } == raw.EINTR) continue;
+      if (count <= 0) break;
+      pos += (usize)count;
+    }
+    closed := unsafe { raw.close(fd) };
+    return .Ok(closed == 0 && pos == bytes.len);
+  }
+
+  fn fileOp(self: &mut Self, vm: &mut VM, op: str, input: Value, data: Value) -> Result<Value, AllocError> {
+    if (!self.caps.files && self.memory.len() == 0) return raise(vm, "ERR_ACCESS_DENIED", "Filesystem access is disabled");
     if (input.tag != .String) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a path");
     file := vm.asText(input);
     if let .Some(_) = findByte(file, 0, 0) { return raise(vm, "ERR_INVALID_ARG_VALUE", "Path contains a null byte"); }
+    if (!self.caps.files) return self.memoryOp(vm, op, input, data);
     if (eq(op, "exists")) return .Ok(boolean(fs.exists(self.a, file)));
     if (eq(op, "read")) {
       bytes := match fs.readFile(self.a, file) { .Ok(v) => v, .Err(_) => { return raise(vm, "ENOENT", "Cannot read file"); }, };
-      if (data.tag == .String) {
-        mode := byteOps.codec(vm.asText(data));
-        if (mode == .Unknown) return raise(vm, "ERR_UNKNOWN_ENCODING", "Unknown encoding");
-        if (mode == .Utf8 && byteOps.validBytes(bytes.asBytes(), false)) return vm.string(bytes.asStr());
-        decoded := try byteOps.decodeBytes(self.a, bytes.asBytes(), mode);
-        return vm.string(decoded.asStr());
-      }
-      size := bytes.len();
-      if (!(try vm.initBuffer(data, bytes, size, false))) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected an ArrayBuffer");
-      return .Ok(data);
+      return self.readResult(vm, bytes, data);
     }
     if (eq(op, "realpath")) {
       resolved := match path.canonicalize(self.a, file) { .Ok(v) => v, .Err(_) => { return raise(vm, "ENOENT", "Cannot resolve path"); }, };
@@ -173,10 +338,10 @@ impl Host {
       try vm.setField(result, "directory", boolean(info.isDir));
       return .Ok(result);
     }
-    if (eq(op, "save")) {
+    if (eq(op, "save") || eq(op, "append")) {
       if (!self.caps.writes) return raise(vm, "ERR_ACCESS_DENIED", "Writing files is disabled");
       if (vm.isView(data)) {
-        if let .Err(_) = fs.writeFile(self.a, file, vm.bytes(data)) { return raise(vm, "EIO", "Cannot write file"); }
+        if (!(try self.writeFile(file, vm.bytes(data), eq(op,"append")))) { return raise(vm, "EIO", "Cannot write file"); }
         return .Ok(undefined());
       }
       bytes := ByteBuf.new(self.a);
@@ -189,7 +354,7 @@ impl Host {
         }
       } else if (data.tag == .String) bytes = try byteOps.encodeBytes(self.a, vm.asText(data), .Utf8, (usize)-1);
       else return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a string or byte array");
-      if let .Err(_) = fs.writeFile(self.a, file, bytes.asBytes()) { return raise(vm, "EIO", "Cannot write file"); }
+      if (!(try self.writeFile(file, bytes.asBytes(), eq(op,"append")))) { return raise(vm, "EIO", "Cannot write file"); }
       return .Ok(undefined());
     }
     return raise(vm, "ERR_INVALID_ARG_VALUE", "Unknown operation");
@@ -218,8 +383,12 @@ impl NativeHost for Host {
     }
     if (eq(args.name(vm), "sqlite")) {
       if (!self.caps.sqlite) return raise(vm, "ERR_ACCESS_DENIED", "SQLite is disabled");
-      if (self.managed) return unsafe { self.database.callScoped(vm, args) };
-      return self.database.call(vm, args);
+      static if (Build.cfg("silkjsNoSqlite")) {
+        return raise(vm, "ERR_ACCESS_DENIED", "SQLite is not linked");
+      } else {
+        if (self.managed) return unsafe { self.database.provider.callScoped(vm, args) };
+        return self.database.provider.call(vm, args);
+      }
     }
     command := args.arg(vm, 0);
     op := vm.asText(command);
@@ -327,6 +496,7 @@ impl NativeHost for Host {
       return vm.string(out.asStr());
     }
     if (eq(op, "exists")) return self.fileOp(vm, "exists", input, data);
+    if (eq(op, "append")) return self.fileOp(vm, "append", input, data);
     if (eq(op, "save")) return self.fileOp(vm, "save", input, data);
     if (eq(op, "read")) return self.fileOp(vm, "read", input, data);
     if (eq(op, "stat")) return self.fileOp(vm, "stat", input, data);

@@ -9,7 +9,7 @@ import shutil
 import statistics
 import subprocess
 import tempfile
-from fixtures import state_fonts
+from fixtures import aat_corpora, pair_fonts, state_fonts
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -74,6 +74,9 @@ def cases(work):
             yield mode+'-'+font.name, BENCH, [mode, font, text, *flags]
     sample = work/'aat.txt'
     sample.write_text('A\nABC\nB\nfoo A B\n')
+    for font in pair_fonts(SANS.read_bytes(), work):
+        for mode in ('flags-lines', 'breaks'):
+            yield 'pair-'+mode+'-'+font.name, BENCH, [mode, font, sample]
     for font in state_fonts(SANS.read_bytes(), work):
         for mode in ('leans-lines', 'grow', 'breaks'):
             yield 'aat-'+mode+'-'+font.name, BENCH, [mode, font, sample]
@@ -122,12 +125,66 @@ def verify(work, tools, refresh):
     print(f'{len(manifest)} shape tool cases passed on {", ".join(tools)}')
 
 
-def measure(corpora, tools, rounds, iterations):
-    for name, font in [('latin-prose', SERIF), ('ui-labels', SANS), ('arabic', ARABIC),
-                       ('cjk', JAPANESE), ('mixed', SANS), ('aat-latin', SANS),
-                       ('code', SANS), ('devanagari', SANS), ('emoji', SANS), ('scripts', SANS)]:
+def matrix(fonts):
+    if fonts is None:
+        return [('latin-prose', SERIF), ('ui-labels', SANS), ('arabic', ARABIC),
+                ('cjk', JAPANESE), ('mixed', SANS), ('aat-latin', SANS),
+                ('code', SANS), ('devanagari', SANS), ('emoji', SANS), ('scripts', SANS)]
+    # Match the 15 corpus/font pairs in modules/shape/bench/run.sh.
+    latin = ('Inter-Regular.ttf', 'Roboto-Regular.ttf', 'NotoSans-Regular.ttf',
+             'JetBrainsMono-Regular.ttf')
+    cjk = fonts/'NotoSansCJKsc-Regular.otf'
+    return [(name, fonts/f) for name in ('latin-prose', 'ui-labels') for f in latin] + [
+        ('code', fonts/latin[3]), ('cjk', cjk), ('arabic', fonts/'NotoNaskhArabic-Regular.ttf'),
+        ('devanagari', fonts/'NotoSansDevanagari-Regular.ttf'),
+        ('emoji', fonts/'NotoColorEmoji.ttf'), ('mixed', fonts/latin[2]), ('mixed', cjk)]
+
+
+def check_output(tools, label, mode, font, corpus):
+    flags = None
+    for key, directory in tools.items():
+        dump, _ = run(directory/BENCH, [mode, font, corpus])
+        if not dump.startswith(b'0\n'):
+            raise ValueError(f'{key} {label} {mode} failed {dump[-200:]!r}')
+        if flags is not None and flags != dump:
+            index = next((i for i, (a, b) in enumerate(zip(dump, flags)) if a != b),
+                         min(len(dump), len(flags)))
+            raise ValueError(f'{key} {label} {mode} differs at byte {index}\n'
+                             f'expected {flags[index:index+110]!r}\n'
+                             f'received {dump[index:index+110]!r}')
+        flags = dump
+
+
+def check_aat(tools, root, work):
+    count = 0
+    modes = ('leans-lines', 'breaks', 'slices', 'breaks-words', 'slices-words', 'grow', 'concat')
+    for font, corpus in aat_corpora(root, work):
+        for mode in modes:
+            check_output(tools, font.name, mode, font, corpus)
+        count += 1
+    if not count:
+        raise ValueError('No AAT input fonts found under ' + str(root))
+    print(f'{count} HarfRust AAT fonts passed {count * len(modes)} checks')
+
+
+def check_pairs(tools, fonts, work):
+    pool = [chr(i) for i in [*range(32, 127), *range(0x2010, 0x2020)]]
+    pool.extend(['ff', 'fi', 'ffi', 'fl', 'ffl'])
+    sample = work/'pairs.txt'
+    sample.write_text(''.join(f'{a}{b}\n' for a in pool for b in pool), encoding='utf-8')
+    for corpus, font in matrix(fonts):
+        if corpus == 'latin-prose':
+            check_output(tools, font.name, 'flags-lines', font, sample)
+            print(f'{font.name} {len(pool)**2} pair runs checked')
+
+
+def measure(corpora, fonts, tools, rounds, iterations):
+    for name, font in matrix(fonts):
         for mode in ('lines', 'words'):
-            args = [mode, font, corpora/(name+'.txt'), str(iterations), '--single-sample']
+            label = f'{name}/{font.name}/{mode}'
+            corpus = corpora/(name+'.txt')
+            check_output(tools, label, 'flags-'+mode, font, corpus)
+            args = [mode, font, corpus, str(iterations), '--single-sample']
             samples = {key: [] for key in tools}
             expected = None
             for i in range(rounds):
@@ -136,11 +193,11 @@ def measure(corpora, tools, rounds, iterations):
                     if expected is None:
                         expected = result
                     elif expected != result:
-                        raise ValueError(f'{key} {name}/{mode} disagrees {expected!r} {result!r}')
+                        raise ValueError(f'{key} {label} disagrees {expected!r} {result!r}')
                     samples[key].append(ns)
             timings = ' '.join(f'{key}={statistics.median(ns)/iterations/1e6:.3f}ms'
                                 for key, ns in samples.items())
-            print(f'{name}/{mode} {timings}  calls glyphs checksum {expected[2:].decode()}', flush=True)
+            print(f'{label} {timings}  calls glyphs checksum {expected[2:].decode()}', flush=True)
 
 
 def main():
@@ -151,9 +208,13 @@ def main():
     group.add_argument('--build-reference', type=Path, metavar='FONTS', help='modules/lib/fonts source')
     parser.add_argument('--refresh', action='store_true', help='update hashes after exact Silk comparisons')
     parser.add_argument('--corpora', type=Path, help='optional modules/shape/bench/corpora directory')
+    parser.add_argument('--harfrust', type=Path, help='include AAT texts under HARFRUST/tests/shaping')
+    parser.add_argument('--fonts', type=Path, help='use the full upstream fetch-fonts.sh matrix')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--iterations', type=int, default=5)
     opts = parser.parse_args()
+    if opts.fonts and not opts.corpora:
+        parser.error('--fonts requires --corpora')
     if opts.refresh and not (opts.reference or opts.build_reference):
         parser.error('--refresh requires a Silk reference')
     if opts.rounds < 1 or opts.iterations < 1:
@@ -168,8 +229,13 @@ def main():
         for backend in ('direct', 'llvm') if opts.backend == 'both' else (opts.backend,):
             tools[backend] = build(backend, work)
         verify(work, tools, opts.refresh)
+        if opts.harfrust:
+            check_aat(tools, opts.harfrust.resolve(), work)
         if opts.corpora:
-            measure(opts.corpora.resolve(), tools, opts.rounds, opts.iterations)
+            fonts = opts.fonts.resolve() if opts.fonts else None
+            if fonts:
+                check_pairs(tools, fonts, work)
+            measure(opts.corpora.resolve(), fonts, tools, opts.rounds, opts.iterations)
 
 
 if __name__ == '__main__':

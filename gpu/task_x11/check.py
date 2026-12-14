@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VEL = os.environ.get("VEL", "vel")
 
 
-def run_display(backend, demos):
+def run_display(backend, demos, ui=False):
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         # Xauthority FamilyWild for this private display, selected by -displayfd.
@@ -27,9 +27,12 @@ def run_display(backend, demos):
                 raise RuntimeError("Xvfb failed to open the test display")
             env = dict(os.environ, DISPLAY=':'+display, XAUTHORITY=str(auth),
                        VEL_GPU_X11='1', VEL_GFX_DEMO_SMOKE='1')
-            def run(*cmd, cwd=ROOT):
-                sp.run(cmd, check=True, env=env, cwd=cwd, timeout=180)
+            def run(*cmd, cwd=ROOT, timeout=180):
+                sp.run(cmd, check=True, env=env, cwd=cwd, timeout=timeout)
             flag = '--backend='+backend
+            if ui:
+                run('sh', 'check.sh', backend, cwd=ROOT/'silkui/demo', timeout=1200)
+                return
             if demos:
                 for mode in ('hybrid', 'fullscreen', 'viewer', 'spatial', 'poster'):
                     run(VEL, 'run', flag, '-O3', '--', mode, cwd=ROOT/'gfx/loom/demo')
@@ -51,6 +54,8 @@ def run_display(backend, demos):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('backend', choices=['direct','llvm'])
-    parser.add_argument('--demos', action='store_true')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--demos', action='store_true')
+    group.add_argument('--ui', action='store_true')
     args = parser.parse_args()
-    run_display(args.backend, args.demos)
+    run_display(args.backend, args.demos, args.ui)

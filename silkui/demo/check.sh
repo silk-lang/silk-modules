@@ -1,7 +1,12 @@
 #!/bin/sh
 # Use a private, unobscured 24-bit X11 screen and an available Vulkan device.
 set -eu
-for backend in direct llvm; do
+case "${1:-both}" in
+  direct|llvm) backends="$1" ;;
+  both) backends="direct llvm" ;;
+  *) echo "expected direct, llvm or both" >&2; exit 2 ;;
+esac
+for backend in $backends; do
   "${VEL:-vel}" build --backend="$backend" --cfg allocChecks -O3
   for compositor in --cpu ''; do
     for scene in '' --editor --form --cards --counter --list --varied --feed --gpu-canvas; do

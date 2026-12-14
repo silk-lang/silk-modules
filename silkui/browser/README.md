@@ -23,9 +23,18 @@ done
 
 [The test page](test-page.html) also provides the upstream `window.runTrees(indices, timeout)` entry point when the repository root is served over localhost. Append `?backend=llvm` to select the LLVM guest. Each result includes the index, dimensions and tightly packed RGBA8 arrays from the CPU and GPU.
 
-The fixtures compare Vel's browser GPU and CPU outputs. Layout uses explicit fixture sizing and positioning. A highlighted span and selection use shaped cluster geometry. CSS-driven sizing of every box, exact chart rasterization and interactive editing behavior still differ from the Silk fixtures. A pixel-for-pixel check against Silk goldens and a comparative benchmark remain open.
+The fixtures use explicit box sizes and positions from the Silk layout outputs, including the two highlighted lines and selection. Automatic CSS sizing of every box, exact chart rasterization and interactive editing behavior still differ from the Silk fixtures.
 
-The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. On Chromium with SwiftShader, the eight browser fixtures passed on both direct and LLVM Wasm builds. The largest channel difference was two levels out of 255, with no samples exceeding eight.
+The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader. The card chart had eight channel values differing by more than eight levels per channel order, with a peak of 13 out of 255. The other scenes differed by at most one level.
+
+The [optional strict comparison](../TASKS.md) runs with `vel task ui goldens`. It calls `golden_start` to capture the initial frames before the inbox wheel event, compares their CPU RGBA bytes with the original Silk PNGs and exits nonzero for any mismatch. Both backends gave the following results. Text antialiasing and fractional edges still differ.
+
+| Fixture | Changed pixels | Mean absolute channel difference out of 255 |
+|---|---:|---:|
+| Cards | 14,268 | 0.2993 |
+| Sign-in | 5,152 | 0.1120 |
+| Inbox | 5,647 | 0.1470 |
+| Editor | 3,990 | 0.1721 |
 
 ## Texture reuse and benchmark
 
@@ -35,7 +44,7 @@ The Node test checks the guest request lifecycle and byte-exact unpadding of syn
 node silkui/browser/bench.mjs build/wasm/direct/ui_tree.wasm build/wasm/llvm/ui_tree.wasm
 ```
 
-On this shared Linux host, the previous Vel implementation generated 447,488 texture bytes for the four fixtures. The revised implementation generated 326,656, a 27% reduction. Both backends produced identical CPU images before and after the change. Two paired runs pinned to one core gave these median per-thread CPU times in milliseconds.
+Before the layout updates, on this shared Linux host, the previous Vel implementation generated 447,488 texture bytes for the four fixtures. The revised implementation generated 326,656, a 27% reduction. Both backends produced identical CPU images before and after the change. Two paired runs pinned to one core gave these median per-thread CPU times in milliseconds.
 
 | Backend | Before | With reuse |
 |---|---|---|

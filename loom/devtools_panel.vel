@@ -1,0 +1,801 @@
+// Adapted from loom/modules/devtools/app/src/main.silk.
+import loom.native_text { Canvas }
+import loom.devtools as design
+import std.time { Instant }
+import loom.tree { Failure, allocated }
+import loom.inspector { connected }
+import ui_inspect_server { Address, Channel, Server }
+import silkui.host { windowId }
+import ui_inspect { field, number, value, flag, quote }
+import window { X11Platform, Event, WindowOptions, KeyCode }
+import fonts
+import ui_assets
+import std.thread { sleepMs }
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc }
+
+const TREE: str = "{\"id\":2,\"cmd\":\"tree\"}";
+const HISTORY: str = "{\"id\":3,\"cmd\":\"silk-ui.messages\"}";
+const WHITE: u32 = 0xf6f5f1ffU;
+const GOLD: u32 = 0xffc157ffU;
+const GREY: u32 = 0xb7bac3ffU;
+const EMPTY: u64 = ~(u64)0;
+const START: i32 = 96;
+const ENTRIES: str = "{\"id\":10,\"cmd\":\"edits\"}";
+enum Focus { None, Filter, Css, Comment }
+owned struct Row { id: u64, depth: u64, text: ByteBuf }
+owned struct Session {
+  a: AllocRef,
+  nodes: Vec<Row>,
+  log: Vec<Row>,
+  selected: u64,
+  step: u64,
+  frame: u64,
+  hovered: u64,
+  visible: Vec<usize>,
+  folded: Vec<u64>,
+  changes: Vec<Row>,
+  changesTab: bool,
+  changesOffset: usize,
+  editId: u64,
+  logOffset: usize,
+  filter: ByteBuf,
+  css: ByteBuf,
+  comment: ByteBuf,
+  status: ByteBuf,
+  focus: Focus,
+  connected: bool,
+  paused: bool,
+  picking: bool,
+  needsTree: bool,
+  needsLog: bool,
+  treePending: bool,
+  logPending: bool,
+  start: usize,
+  detail: ByteBuf,
+  line: ByteBuf,
+}
+
+impl Session {
+  fn make(a: AllocRef) -> Self {
+    s: Self = { .a = a, .nodes = Vec<Row>.new(a), .log = Vec<Row>.new(a), .selected = EMPTY, .hovered = EMPTY,
+        .visible = Vec<usize>.new(a), .folded = Vec<u64>.new(a), .changes = Vec<Row>.new(a),
+        .filter = ByteBuf.new(a), .css = ByteBuf.new(a), .comment = ByteBuf.new(a), .status = ByteBuf.new(a),
+        .detail = ByteBuf.new(a), .line = ByteBuf.new(a) };
+    return s;
+  }
+  fn say(self: &mut Self, message: str) -> Result<bool, Failure> {
+    self.status.clear();
+    return allocated<bool>(self.status.pushStr(message));
+  }
+
+  fn refresh(self: &mut Self, channel: &mut Channel) -> Result<bool, Failure> {
+    if (!self.treePending && self.needsTree) {
+      try connected<bool>(channel.send(TREE));
+      self.treePending = true;
+      self.needsTree = false;
+    }
+    if (!self.logPending && self.needsLog) {
+      try connected<bool>(channel.send(HISTORY));
+      self.logPending = true;
+      self.needsLog = false;
+    }
+    return .Ok(true);
+  }
+
+  fn greet(self: &mut Self, channel: &mut Channel) -> Result<bool, Failure> {
+    try connected<bool>(channel.send("{\"id\":1,\"cmd\":\"hello\",\"protocol\":3,\"wants\":[\"tree\",\"pick\",\"edits\",\"frame\",\"silk-ui.message\"]}"));
+    self.connected = true;
+    self.needsTree = true;
+    self.needsLog = true;
+    try self.refresh(channel);
+    try connected<bool>(channel.send(ENTRIES));
+    return self.say("Connected");
+  }
+
+  fn foldAt(self: &Self, id: u64) -> usize {
+    for (i: usize = 0; i < self.folded.len(); i++) if (self.folded.asSlice()[i] == id) return i;
+    return self.folded.len();
+  }
+  fn filterRows(self: &mut Self) -> Result<bool, Failure> {
+    self.visible.clear();
+    hidden := EMPTY;
+    for (i: usize = 0; i < self.nodes.len(); i++) {
+      row := &self.nodes.asSlice()[i];
+      if (self.filter.isEmpty()) {
+        if (row.depth > hidden) continue;
+        hidden = self.foldAt(row.id) < self.folded.len() ? row.depth : EMPTY;
+      } else if (!design.matches(row.text.asStr(), self.filter.asStr())) continue;
+      try allocated<bool>(self.visible.push(i));
+    }
+    if (self.start >= self.visible.len()) self.start = 0;
+    return .Ok(true);
+  }
+  fn highlight(self: &Self, channel: &mut Channel) -> Result<bool, Failure> {
+    b := ByteBuf.new(self.a);
+    try allocated<bool>(b.pushStr("{\"cmd\":\"highlight\",\"selected\":["));
+    if (self.selected != EMPTY) try allocated<bool>(b.pushU64(self.selected));
+    try allocated<bool>(b.pushStr("],\"nodes\":["));
+    if (self.hovered != EMPTY) try allocated<bool>(b.pushU64(self.hovered));
+    try allocated<bool>(b.pushStr("]}"));
+    return connected<bool>(channel.send(b.asStr()));
+  }
+  fn command(self: &Self, channel: &mut Channel, header: str, id: u64, property: str, payload: str) -> Result<bool, Failure> {
+    b := ByteBuf.new(self.a);
+    try allocated<bool>(b.pushStr(header));
+    try allocated<bool>(b.pushU64(id));
+    if (property.len > 0) {
+      try allocated<bool>(b.pushStr(property));
+      try allocated<bool>(quote(&mut b, payload));
+    }
+    try allocated<bool>(b.pushStr("}"));
+    return connected<bool>(channel.send(b.asStr()));
+  }
+  fn show(self: &mut Self, channel: &mut Channel, index: usize) -> Result<bool, Failure> {
+    if (index >= self.log.len()) return .Ok(false);
+    self.step = self.log.asSlice()[self.log.len() - 1 - index].id;
+    self.focus = .None;
+    return self.command(channel, "{\"id\":6,\"cmd\":\"silk-ui.model\",\"seq\":", self.step, "", "");
+  }
+  fn restore(self: &mut Self, channel: &mut Channel) -> Result<bool, Failure> {
+    if (self.step == 0) return .Ok(false);
+    return self.command(channel, "{\"id\":7,\"cmd\":\"silk-ui.restore\",\"seq\":", self.step, "", "");
+  }
+  fn submit(self: &mut Self, channel: &mut Channel, reset: bool) -> Result<bool, Failure> {
+    if (self.selected == EMPTY) return self.say("Select a node first");
+    if (reset) {
+      self.css.clear();
+      return self.command(channel, "{\"id\":8,\"cmd\":\"resetStyles\",\"node\":", self.selected, "", "");
+    }
+    if (self.focus == Focus.Comment) {
+      try self.command(channel, "{\"id\":9,\"cmd\":\"comment\",\"node\":", self.selected, ",\"text\":", self.comment.asStr());
+      self.comment.clear();
+      return .Ok(true);
+    }
+    return self.command(channel, "{\"id\":8,\"cmd\":\"setStyle\",\"node\":", self.selected, ",\"style\":", self.css.asStr());
+  }
+  fn choose(self: &mut Self, channel: &mut Channel, index: usize) -> Result<bool, Failure> {
+    if (index >= self.nodes.len()) return .Ok(false);
+    if (self.selected != self.nodes.asSlice()[index].id) self.css.clear();
+    self.selected = self.nodes.asSlice()[index].id;
+    self.focus = .None;
+    self.step = 0;
+    try self.highlight(channel);
+    b := ByteBuf.new(self.a);
+    try allocated<bool>(b.pushStr("{\"id\":4,\"cmd\":\"inspect\",\"node\":"));
+    try allocated<bool>(b.pushU64(self.selected));
+    try allocated<bool>(b.pushStr("}"));
+    try connected<bool>(channel.send(b.asStr()));
+    return .Ok(true);
+  }
+  fn poll(self: &mut Self, channel: &mut Channel) -> Result<bool, Failure> {
+    try connected<bool>(channel.flush());
+    entries := false;
+    dirty := false;
+    for (i := 0; i < 32; i++) {
+      if (!(try connected<bool>(channel.receive(&mut self.line)))) break;
+      doc := match JsonDoc.parse(self.a, self.line.asStr()) { .Ok(d) => d, .Err(_) => { continue; } };
+      root := doc.root();
+      topic := field(&doc, root, "event");
+      if (topic == "tree") self.needsTree = true;
+      if (topic == "silk-ui.message") self.needsLog = true;
+      if (topic == "edits") entries = true;
+      if (topic == "frame" || topic == "tree") {
+        self.frame = number(&doc, root, "frame", self.frame);
+        if (!self.paused) dirty = true;
+      }
+      if (topic == "pick") {
+        self.picking = false;
+        id := number(&doc, root, "node", EMPTY);
+        for (i: usize = 0; i < self.nodes.len(); i++) {
+          if (self.nodes.asSlice()[i].id != id) continue;
+          self.folded.clear();
+          self.filter.clear();
+          try self.filterRows();
+          self.start = i > 5 ? i - 5 : 0;
+          try self.choose(channel, i);
+          break;
+        }
+        dirty = true;
+      }
+      id := number(&doc, root, "id", 0);
+      if (id == 2) self.treePending = false;
+      if (id == 3) self.logPending = false;
+      problem := field(&doc, root, "error");
+      if (problem.len != 0) {
+        try self.say(problem);
+        dirty = true;
+        continue;
+      }
+      if (id == 4 && self.step == 0) {
+        n := value(&doc, root, "node");
+        if (number(&doc, n, "id", EMPTY) != self.selected) continue;
+        self.detail.clear();
+        try allocated<bool>(self.detail.pushStr(field(&doc, n, "kind")));
+        try allocated<bool>(self.detail.pushStr("   #"));
+        try allocated<bool>(self.detail.pushU64(self.selected));
+        try allocated<bool>(self.detail.pushStr("\n"));
+        try allocated<bool>(self.detail.pushStr(field(&doc, n, "name")));
+        keys: [4]str = { "width", "height", "x", "y" };
+        for (k: usize = 0; k < 4; k++) {
+          v := match doc.getF64(n, keys[k]) { .Some(d) => d, .None => { continue; } };
+          if (v > 1000000000 || v < -1000000000) continue;
+          try allocated<bool>(self.detail.pushStr(k % 2 == 0 ? "\n" : "     "));
+          try allocated<bool>(self.detail.pushStr(keys[k]));
+          try allocated<bool>(self.detail.pushStr("  "));
+          try allocated<bool>(self.detail.pushI64((i64)v));
+        }
+        dirty = true;
+      }
+      if (id == 6 && number(&doc, root, "seq", 0) == self.step) {
+        self.detail.clear();
+        try allocated<bool>(self.detail.pushStr(field(&doc, root, "message")));
+        try allocated<bool>(self.detail.pushStr("\n\n"));
+        lines := value(&doc, root, "diff");
+        for (j: usize = 0; j < doc.arrayLen(lines); j++) {
+          item := match doc.arrayGet(lines, j) { .Some(n) => n, .None => { break; } };
+          try allocated<bool>(self.detail.pushStr(field(&doc, item, "op")));
+          try allocated<bool>(self.detail.pushStr("  "));
+          try allocated<bool>(self.detail.pushStr(field(&doc, item, "line")));
+          try allocated<bool>(self.detail.pushStr("\n"));
+        }
+        dirty = true;
+      }
+      if (id == 7) { try self.say(field(&doc, root, "restoring")); dirty = true; }
+      if (id == 8 || id == 9) {
+        try self.say("Changes applied");
+        entries = true;
+        self.needsTree = true;
+        if (self.selected != EMPTY) try self.command(channel, "{\"id\":4,\"cmd\":\"inspect\",\"node\":", self.selected, "", "");
+        dirty = true;
+      }
+      if (id == 10) {
+        self.changes.clear();
+        list := value(&doc, root, "entries");
+        for (j: usize = 0; j < doc.arrayLen(list); j++) {
+          item := match doc.arrayGet(list, j) { .Some(n) => n, .None => { break; } };
+          resolved := field(&doc, item, "status") == "resolved";
+          row: Row = { number(&doc, item, "id", 0), resolved ? 1 : 0, ByteBuf.new(self.a) };
+          try allocated<bool>(row.text.pushStr(resolved ? "Done  #" : "Open  #"));
+          try allocated<bool>(row.text.pushU64(number(&doc, item, "node", 0)));
+          try allocated<bool>(row.text.pushStr("   "));
+          if (field(&doc, item, "kind") == "edit") {
+            try allocated<bool>(row.text.pushStr(field(&doc, item, "property")));
+            try allocated<bool>(row.text.pushStr(" = "));
+            try allocated<bool>(row.text.pushStr(field(&doc, item, "after")));
+          } else try allocated<bool>(row.text.pushStr(field(&doc, item, "text")));
+          try allocated<bool>(self.changes.push(row));
+        }
+        if (self.changesOffset >= self.changes.len()) self.changesOffset = 0;
+        dirty = true;
+      }
+      if (id != 2 && id != 3) continue;
+      array := match doc.get(root, id == 2 ? "nodes" : "messages") { .Some(n) => n, .None => { continue; } };
+      rows := Vec<Row>.new(self.a);
+      for (j: usize = 0; j < doc.arrayLen(array); j++) {
+        node := match doc.arrayGet(array, j) { .Some(n) => n, .None => { break; } };
+        row: Row = { number(&doc, node, id == 2 ? "id" : "seq", 0), number(&doc, node, "depth", 0), ByteBuf.new(self.a) };
+        if (id == 2) {
+          role := field(&doc, node, "role");
+          name := field(&doc, node, "name");
+          try allocated<bool>(row.text.pushStr(role.len == 0 ? field(&doc, node, "kind") : role));
+          try allocated<bool>(row.text.pushStr("   "));
+          try allocated<bool>(row.text.pushStr(name.len == 0 ? field(&doc, node, "text") : name));
+        } else {
+          try allocated<bool>(row.text.pushU64(row.id));
+          try allocated<bool>(row.text.pushStr("   "));
+          try allocated<bool>(row.text.pushStr(field(&doc, node, "message")));
+        }
+        try allocated<bool>(rows.push(row));
+      }
+      if (id == 2) {
+        self.nodes = rows;
+        try self.filterRows();
+      } else { self.log = rows; if (self.logOffset >= self.log.len()) self.logOffset = 0; }
+      dirty = true;
+    }
+    if (!self.paused) try self.refresh(channel);
+    if (entries) try connected<bool>(channel.send(ENTRIES));
+    return .Ok(dirty);
+  }
+}
+
+struct Columns { left: i32, right: i32, split: i32, middle: i32 }
+fn columns(width: i32) -> Columns {
+  left := width >= 1180 ? 320 : width >= 980 ? 280 : width >= 820 ? 240 : width / 3;
+  right := width >= 1180 ? 340 : width >= 980 ? 320 : width >= 820 ? 300 : width / 3;
+  c: Columns = { left, right, width - right, width - left - right };
+  return c;
+}
+
+fn scroll(offset: usize, n: usize, down: bool) -> usize {
+  if (!down) return offset > 2 ? offset - 3 : 0;
+  if (n <= 1) return 0;
+  return offset + 3 < n ? offset + 3 : n - 1;
+}
+
+fn erase(b: &mut ByteBuf) {
+  if (b.isEmpty()) return;
+  n := b.len() - 1;
+  while (n > 0 && (b.asStr()[n] & 192) == 128) n--;
+  b.truncate(n);
+}
+
+impl Session {
+  fn click(self: &mut Self, channel: &mut Channel, col: Columns, x: i32, y: i32) -> Result<bool, Failure> {
+    self.focus = .None;
+    if (y < 44) {
+      if (x < 74) {
+        self.picking = !self.picking;
+        return connected<bool>(channel.send(self.picking ? "{\"cmd\":\"pickMode\",\"on\":true}" : "{\"cmd\":\"pickMode\",\"on\":false}"));
+      }
+      if (x < 165) {
+        self.needsTree = true;
+        self.needsLog = true;
+        try connected<bool>(channel.send(ENTRIES));
+        return self.refresh(channel);
+      }
+      if (x < 250) self.paused = !self.paused;
+      return .Ok(true);
+    }
+    if (x < col.left) {
+      if (y < START) { self.focus = .Filter; return .Ok(true); }
+      index := self.start + (usize)((y - START) / 26);
+      if (index >= self.visible.len()) return .Ok(false);
+      i := self.visible.asSlice()[index];
+      row := &self.nodes.asSlice()[i];
+      if (x < 26 + (i32)(row.depth > 12 ? 12 : row.depth) * 11) {
+        f := self.foldAt(row.id);
+        if (f >= self.folded.len()) try allocated<bool>(self.folded.push(row.id));
+        else { _ := self.folded.remove(f); }
+        return self.filterRows();
+      }
+      return self.choose(channel, i);
+    }
+    if (x < col.split) {
+      if (y < START) { self.changesTab = x > col.left + 118; return .Ok(true); }
+      index := (usize)((y - START) / 26);
+      if (!self.changesTab) { index += self.logOffset; return self.show(channel, index); }
+      index += self.changesOffset;
+      if (index >= self.changes.len()) return .Ok(false);
+      r := &self.changes.asSlice()[index];
+      header := r.depth == 0 ? "{\"id\":9,\"cmd\":\"resolve\",\"entry\":" : "{\"id\":9,\"cmd\":\"resolve\",\"reopen\":true,\"entry\":";
+      return self.command(channel, header, r.id, "", "");
+    }
+    if (self.step != 0) {
+      if (y < START) return self.restore(channel);
+      return .Ok(false);
+    }
+    if (y < START) return self.submit(channel, x > col.split + 110);
+    if (y < 148) self.focus = .Css;
+    else if (y >= 184 && y < 228) self.focus = .Comment;
+    else if (y >= 148 && y < 180) {
+      i := (usize)((x - col.split) * 3 / col.right);
+      if (i < 3) {
+        self.css.clear();
+        try allocated<bool>(self.css.pushStr(i == 0 ? "width: " : i == 1 ? "padding: " : "background-color: "));
+        self.focus = .Css;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn move(self: &mut Self, channel: &mut Channel, height: i32, down: bool) -> Result<bool, Failure> {
+    if (self.visible.isEmpty()) return .Ok(false);
+    j: usize = 0;
+    for (i: usize = 0; i < self.visible.len(); i++) {
+      if (self.nodes.asSlice()[self.visible.asSlice()[i]].id != self.selected) continue;
+      j = i;
+      if (down && j + 1 < self.visible.len()) j++;
+      if (!down && j > 0) j--;
+      break;
+    }
+    visible := height > START + 26 ? (usize)((height - START) / 26) : (usize)1;
+    if (j < self.start) self.start = j;
+    if (j >= self.start + visible) self.start = j - visible + 1;
+    index := self.visible.asSlice()[j];
+    return self.choose(channel, index);
+  }
+
+  fn key(self: &mut Self, channel: &mut Channel, key: KeyCode, by: f32, height: i32) -> Result<bool, Failure> {
+    if (key == KeyCode.Escape) {
+      if (self.focus == Focus.None) {
+        self.selected = EMPTY;
+        self.step = 0;
+        self.detail.clear();
+        self.picking = false;
+        try connected<bool>(channel.send("{\"cmd\":\"pickMode\",\"on\":false}"));
+        try self.highlight(channel);
+      }
+      self.focus = .None;
+      return .Ok(true);
+    }
+    if (self.focus == Focus.None) {
+      if (key == KeyCode.ArrowDown || key == KeyCode.ArrowUp) return self.move(channel, height, key == KeyCode.ArrowDown);
+      if (key == KeyCode.KeyR) {
+        self.needsTree = true;
+        self.needsLog = true;
+        return self.refresh(channel);
+      }
+      return .Ok(false);
+    }
+    if (key == KeyCode.Enter) {
+      if (self.focus == Focus.Filter) { self.focus = .None; return .Ok(true); }
+      return self.submit(channel, false);
+    }
+    if (key == KeyCode.Backspace) {
+      if (self.focus == Focus.Filter) { erase(&mut self.filter); return self.filterRows(); }
+      if (self.focus == Focus.Comment) erase(&mut self.comment);
+      else erase(&mut self.css);
+      return .Ok(true);
+    }
+    if (self.focus != Focus.Css) return .Ok(false);
+    out := ByteBuf.new(self.a);
+    if (key == KeyCode.Tab) {
+      suggestions := design.suggest(self.css.asStr());
+      if (suggestions.count == 0) return .Ok(false);
+      try allocated<bool>(design.complete(self.css.asStr(), suggestions.items[0], &mut out));
+      self.css = out;
+      return .Ok(true);
+    }
+    if (key == KeyCode.ArrowUp || key == KeyCode.ArrowDown) {
+      if (!(try allocated<bool>(design.step(self.css.asStr(), key == KeyCode.ArrowUp ? by : -by, &mut out)))) return .Ok(false);
+      self.css = out;
+      return self.submit(channel, false);
+    }
+    return .Ok(false);
+  }
+
+  fn input(self: &mut Self, channel: &mut Channel, event: &Event, width: i32, height: i32) -> Result<bool, Failure> {
+    col := columns(width);
+    match event {
+      .TextInput(_, t) => {
+        if (self.focus == Focus.Filter) {
+          try allocated<bool>(self.filter.pushStr(t.asStr()));
+          self.start = 0;
+          return self.filterRows();
+        }
+        if (self.focus == Focus.Css) return allocated<bool>(self.css.pushStr(t.asStr()));
+        if (self.focus == Focus.Comment) return allocated<bool>(self.comment.pushStr(t.asStr()));
+      },
+      .MouseDown(_, _, p, _, _) => { return self.click(channel, col, (i32)p.x, (i32)p.y); },
+      .MouseMoved(_, p, _) => {
+        id := EMPTY;
+        if (p.y >= (f32)START && p.x < (f32)col.left && !self.picking) {
+          i := self.start + (usize)(((i32)p.y - START) / 26);
+          if (i < self.visible.len()) id = self.nodes.asSlice()[self.visible.asSlice()[i]].id;
+        }
+        if (id == self.hovered) return .Ok(false);
+        self.hovered = id;
+        return self.highlight(channel);
+      },
+      .Scroll(_, p, delta, _, _) => {
+        down := match delta { .Lines(d) => d.y > 0, .Points(d) => d.y > 0 };
+        if (p.x < (f32)col.left) self.start = scroll(self.start, self.visible.len(), down);
+        else if (self.changesTab) self.changesOffset = scroll(self.changesOffset, self.changes.len(), down);
+        else self.logOffset = scroll(self.logOffset, self.log.len(), down);
+        return .Ok(true);
+      },
+      .KeyDown { code: key, modifiers: mods, .. } => {
+        return self.key(channel, *key, mods.shift() ? 10 : mods.alt() ? 0.1f : 1, height);
+      },
+      _ => {},
+    };
+    return .Ok(false);
+  }
+}
+
+fn input(c: &mut Canvas, face: &fonts.Font, x: i32, y: i32, width: i32,
+    active: bool, value: str, hint: str) -> Result<bool, Failure> {
+  c.rect(x, y, width, 34, 0x303138ffU);
+  if (active) c.rect(x, y + 32, width, 2, GOLD);
+  try c.text(face, value.len == 0 ? hint : value, x + 10, y + 23, width - 18,
+    value.len == 0 ? GREY : WHITE, false, active ? (i64)value.len : -1);
+  return .Ok(true);
+}
+
+fn draw(c: &mut Canvas, face: &fonts.Font, s: &Session) -> Result<bool, Failure> {
+  w := (i32)c.w;
+  h := (i32)c.h;
+  col := columns(w);
+  right := col.split;
+  c.rect(0, 0, w, h, 0x141519ffU);
+  c.rect(col.left, 0, col.middle, h, 0x1d1e23ffU);
+  c.rect(0, 0, w, 44, 0x28292effU);
+  try c.text(face, s.picking ? "Picking" : "Pick", 12, 28, 62, GOLD, false, -1);
+  try c.text(face, "Refresh", 84, 28, 72, WHITE, false, -1);
+  try c.text(face, s.paused ? "Paused" : "Live", 170, 28, 72, s.paused ? GREY : 0x88daa2ffU, false, -1);
+  label := ByteBuf.new(s.a);
+  try allocated<bool>(label.pushU64((u64)s.visible.len()));
+  try allocated<bool>(label.pushStr(" nodes     Frame "));
+  try allocated<bool>(label.pushU64(s.frame));
+  try c.text(face, label.asStr(), 250, 28, right - 262, GREY, false, -1);
+  try c.text(face, s.status.asStr(), right + 12, 28, col.right - 20, s.connected ? GREY : GOLD, false, -1);
+  try input(c, face, 10, 52, col.left - 20, s.focus == Focus.Filter, s.filter.asStr(), "Filter elements");
+  try c.text(face, "Messages", col.left + 14, 75, 96, s.changesTab ? GREY : GOLD, false, -1);
+  try c.text(face, "Changes", col.left + 125, 75, 95, s.changesTab ? GOLD : GREY, false, -1);
+  for (i := s.start; i < s.visible.len(); i++) {
+    index := s.visible.asSlice()[i];
+    row := &s.nodes.asSlice()[index];
+    y := START + (i32)(i - s.start) * 26;
+    if (y >= h) break;
+    x := 10 + (row.depth > 12 ? 12 : (i32)row.depth) * 11;
+    if (s.selected == row.id || s.hovered == row.id) c.rect(0, y, col.left, 26, s.selected == row.id ? 0x59472cffU : 0x292a30ffU);
+    if (index + 1 < s.nodes.len() && s.nodes.asSlice()[index + 1].depth > row.depth) {
+      try c.text(face, s.foldAt(row.id) < s.folded.len() ? ">" : "v", x, y + 18, 15, GREY, false, -1);
+    }
+    try c.text(face, row.text.asStr(), x + 18, y + 18, col.left - x - 24, s.selected == row.id ? GOLD : WHITE, false, -1);
+  }
+  if (s.changesTab) {
+    for (i := s.changesOffset; i < s.changes.len(); i++) {
+      y := START + (i32)(i - s.changesOffset) * 26;
+      if (y >= h) break;
+      r := &s.changes.asSlice()[i];
+      try c.text(face, r.text.asStr(), col.left + 14, y + 18, col.middle - 24, r.depth == 0 ? WHITE : GREY, false, -1);
+    }
+  } else {
+    if (s.log.isEmpty()) try c.text(face, "No messages", col.left + 14, START + 18, col.middle - 28, GREY, false, -1);
+    for (i := s.logOffset; i < s.log.len(); i++) {
+      y := START + (i32)(i - s.logOffset) * 26;
+      if (y >= h) break;
+      row := &s.log.asSlice()[s.log.len() - 1 - i];
+      if (row.id == s.step) c.rect(col.left, y, col.middle, 26, 0x59472cffU);
+      try c.text(face, row.text.asStr(), col.left + 14, y + 18, col.middle - 24, row.id == s.step ? GOLD : WHITE, false, -1);
+    }
+  }
+  x := right + 12;
+  width := col.right - 24;
+  if (s.step > 0) {
+    c.rect(x, 52, width, 34, 0x59472cffU);
+    try c.text(face, "Restore this step", x + 10, 75, width - 20, GOLD, false, -1);
+    try c.text(face, s.detail.asStr(), x, 114, width, GREY, true, -1);
+    return .Ok(true);
+  }
+  try c.text(face, "Apply", x, 75, 82, GOLD, false, -1);
+  try c.text(face, "Reset", x + 112, 75, 84, GREY, false, -1);
+  try input(c, face, x, 100, width, s.focus == Focus.Css, s.css.asStr(), "CSS declarations");
+  suggestions := design.suggest(s.css.asStr());
+  if (s.focus == Focus.Css && suggestions.count > 0) {
+    try c.text(face, "Tab", x, 166, 42, GOLD, false, -1);
+    try c.text(face, suggestions.items[0], x + 45, 166, width - 46, WHITE, false, -1);
+  } else {
+    try c.text(face, "Width", x, 166, 74, GREY, false, -1);
+    try c.text(face, "Padding", x + col.right / 3, 166, 82, GREY, false, -1);
+    try c.text(face, "Fill", x + col.right * 2 / 3, 166, 60, GREY, false, -1);
+  }
+  try input(c, face, x, 190, width, s.focus == Focus.Comment, s.comment.asStr(), "Comment and press Enter");
+  try c.text(face, s.detail.isEmpty() ? "Select an element" : s.detail.asStr(), x, 258, width, GREY, true, -1);
+  return .Ok(true);
+}
+
+fn fixture(s: &mut Session, channel: &mut Channel) -> Result<i32, Failure> {
+  try s.greet(channel);
+  try connected<bool>(channel.input.send("{\"id\":2,\"nodes\":[{\"id\":1,\"kind\":\"box\"},{\"id\":7,\"role\":\"button\",\"name\":\"Save\",\"depth\":1}]}"));
+  try connected<bool>(channel.input.send("{\"id\":3,\"messages\":[{\"seq\":9,\"message\":\"Click\"}]}"));
+  try s.poll(channel);
+  if (s.nodes.len() != 2 || s.log.len() != 1 || !s.log.asSlice()[0].text.eqStr("9   Click")) return .Ok(3);
+  col := columns(1280);
+  try s.click(channel, col, 10, 106);
+  if (s.visible.len() != 1) return .Ok(4);
+  try s.click(channel, col, 10, 106);
+  try allocated<bool>(s.filter.pushStr("save"));
+  try s.filterRows();
+  if (s.visible.len() != 1) return .Ok(5);
+  try s.click(channel, col, 80, 106);
+  if (s.selected != 7) return .Ok(6);
+  try s.click(channel, col, col.split + 28, 110);
+  try allocated<bool>(s.css.pushStr("widt"));
+  try s.key(channel, KeyCode.Tab, 1, 800);
+  if (!s.css.eqStr("width: ")) return .Ok(7);
+  try allocated<bool>(s.css.pushStr("122px"));
+  try s.key(channel, KeyCode.ArrowUp, 1, 800);
+  if (!s.css.eqStr("width: 123px")) return .Ok(8);
+  try s.click(channel, col, col.left + 34, 106);
+  if (s.step != 9) return .Ok(9);
+  try connected<bool>(channel.input.send("{\"id\":6,\"seq\":9,\"message\":\"Click\",\"diff\":[{\"op\":\"+\",\"line\":\"after\"}]}"));
+  try s.poll(channel);
+  if (!s.detail.eqStr("Click\n\n+  after\n")) return .Ok(10);
+  try s.click(channel, col, col.split + 32, 63);
+  try s.choose(channel, 1);
+  try connected<bool>(channel.input.send("{\"id\":4,\"node\":{\"id\":7,\"kind\":\"box\",\"name\":\"Save\",\"width\":123,\"height\":36}}"));
+  try connected<bool>(channel.input.send("{\"id\":10,\"entries\":[{\"id\":1,\"kind\":\"edit\",\"node\":7,\"property\":\"width\",\"after\":\"123px\"}]}"));
+  try s.poll(channel);
+  if (s.changes.len() != 1 || s.detail.isEmpty()) return .Ok(11);
+  line := ByteBuf.new(s.a);
+  style := false;
+  restore := false;
+  while (try connected<bool>(channel.output.receive(&mut line))) {
+    doc := match JsonDoc.parse(s.a, line.asStr()) { .Ok(d) => d, .Err(_) => { return .Ok(12); } };
+    cmd := field(&doc, doc.root(), "cmd");
+    if (cmd == "setStyle" && field(&doc, doc.root(), "style") == "width: 123px") style = true;
+    if (cmd == "silk-ui.restore" && number(&doc, doc.root(), "seq", 0) == 9) restore = true;
+  }
+  return .Ok(style && restore ? 0 : 13);
+}
+
+pub fn run(a: AllocRef, check: bool, address: Address, liveCheck: bool) -> Result<i32, Failure> {
+  channel := Channel.memory(a);
+  s := Session.make(a);
+  if (check) {
+    status := try fixture(&mut s, &mut channel);
+    if (status != 0) return .Ok(status);
+  }
+  platform := match X11Platform.connect(a) { .Ok(p) => p, .Err(_) => { return .Ok(2); } };
+  options := WindowOptions.make("Loom DevTools", 1280, 800);
+  options.minSize.width = 820;
+  options.minSize.height = 360;
+  id := match platform.openWindow(options) { .Ok(w) => w, .Err(_) => { return .Ok(2); } };
+  face := match fonts.parse(ui_assets.geistFont(), 0) { .Some(f) => f, .None => { return .Ok(2); } };
+  c := Canvas.make(a);
+  platform.requestFrame(id);
+  retry: u64 = 0;
+  started := Instant.now();
+  while (true) {
+    if ((check || liveCheck) && started.elapsed().asSecs() > 10) return .Ok(15);
+    if (!s.connected && Instant.now().ns >= retry) {
+      retry = Instant.now().ns + 1000000000;
+      match Channel.connect(a, address, 160) {
+        .Ok(v) => {
+          channel = v;
+          s = Session.make(a);
+          try s.greet(&mut channel);
+        },
+        .Err(_) => { try s.say("Offline, retrying in one second"); },
+      };
+      platform.requestFrame(id);
+    }
+    if (s.connected) {
+      match s.poll(&mut channel) {
+        .Ok(redraw) => { if (redraw) platform.requestFrame(id); },
+        .Err(_) => {
+          channel.close();
+          s.connected = false;
+          try s.say("Disconnected");
+          platform.requestFrame(id);
+        },
+      };
+      if (liveCheck && !s.nodes.isEmpty() && !s.log.isEmpty() && s.selected == EMPTY) {
+        try s.choose(&mut channel, 0);
+      }
+    }
+    event := match platform.nextEvent() { .Some(e) => e, .None => { sleepMs(8); continue; } };
+    match &event {
+      .CloseRequested(_) | .QuitRequested => { break; },
+      .Resized(_, _, _) => { platform.requestFrame(id); },
+      .RequestFrame(_, _) => {
+        size := platform.contentSize(id);
+        try c.resize((usize)size.width, (usize)size.height);
+        try draw(&mut c, &face, &s);
+        if (!platform.present(id, c.pixels.asSlice())) return .Ok(14);
+        if (check || (liveCheck && !s.detail.isEmpty())) break;
+      },
+      _ => {
+        if (s.connected && try s.input(&mut channel, &event, (i32)c.w, (i32)c.h)) platform.requestFrame(id);
+      },
+    };
+  }
+  platform.closeWindow(id);
+  return .Ok(0);
+}
+
+// A local DevTools client uses exactly the same messages and renderer as
+// the standalone app. Its surface is outside the inspected application tree.
+pub fn aboveDock(height: f64) -> f64 {
+  return height > 640 ? height - 360 : (f64)(usize)(height * 0.4);
+}
+pub enum Mode { Off, Window, Dock }
+pub owned struct Panel {
+  pub mode: Mode, pub id: u32, peer: u64,
+  s: Session, channel: Channel, line: ByteBuf,
+  canvas: Canvas, composed: Canvas, focused: bool, pub dirty: bool,
+}
+impl Panel {
+  pub fn make(a: AllocRef) -> Self {
+    p: Self = { .s = Session.make(a), .channel = Channel.memory(a), .line = ByteBuf.new(a),
+      .canvas = Canvas.make(a), .composed = Canvas.make(a) };
+    return p;
+  }
+  pub fn open(self: &mut Self, mode: Mode, p: &mut X11Platform, server: &mut Server) -> Result<bool, Failure> {
+    if (mode == Mode.Off) return .Ok(false);
+    self.mode = mode;
+    if (mode == Mode.Window) {
+      options := WindowOptions.make("Loom DevTools", 1280, 800);
+      options.minSize.width = 820;
+      options.minSize.height = 360;
+      self.id = match p.openWindow(options) { .Ok(id) => id, .Err(_) => { return .Err(.Transport); } };
+      p.requestFrame(self.id);
+    } else self.id = 2;
+    self.peer = try connected<u64>(server.openLocal());
+    self.dirty = true;
+    return self.s.greet(&mut self.channel);
+  }
+  pub fn poll(self: &mut Self, server: &mut Server, p: &mut X11Platform) -> Result<bool, Failure> {
+    if (self.mode == Mode.Off) return .Ok(false);
+    while (try connected<bool>(self.channel.output.receive(&mut self.line))) {
+      try connected<bool>(server.sendLocal(self.peer, self.line.asStr()));
+    }
+    while (try connected<bool>(server.receiveLocal(self.peer, &mut self.line))) {
+      try connected<bool>(self.channel.input.send(self.line.asStr()));
+    }
+    if (try self.s.poll(&mut self.channel)) {
+      self.dirty = true;
+      if (self.mode == Mode.Window) p.requestFrame(self.id);
+    }
+    return .Ok(self.dirty);
+  }
+  fn render(self: &mut Self, w: usize, h: usize) -> Result<bool, Failure> {
+    if (!self.dirty && self.canvas.w == w && self.canvas.h == h) return .Ok(false);
+    face := match fonts.parse(ui_assets.geistFont(), 0) { .Some(f) => f, .None => { return .Err(.Layout); } };
+    try self.canvas.resize(w,h);
+    try draw(&mut self.canvas,&face,&self.s);
+    self.dirty = false;
+    return .Ok(true);
+  }
+  // Repaint the dock independently. A frame event from the inspected app
+  // must never schedule another app frame just to refresh this panel.
+  pub fn present(self: &mut Self, p: &mut X11Platform, window: u32, w: usize, h: usize,
+      pixels: &[u32]) -> Result<bool, Failure> {
+    if (self.mode != Mode.Dock) return .Ok(p.present(window,pixels));
+    size := p.contentSize(window);
+    full := (usize)size.height;
+    if (w != (usize)size.width || full <= h || pixels.len < w*h) return .Ok(false);
+    try self.render(w,full-h);
+    try self.composed.resize(w,full);
+    out := self.composed.pixels.asMutSlice();
+    for (i: usize = 0; i < w*h; i++) out[i] = pixels[i];
+    dock := self.canvas.pixels.asSlice();
+    for (i: usize = 0; i < w*(full-h); i++) out[w*h+i] = dock[i];
+    return .Ok(p.present(window,self.composed.pixels.asSlice()));
+  }
+  pub fn route(self: &mut Self, p: &mut X11Platform, server: &mut Server, e: &mut Event,
+      top: f64) -> Result<bool, Failure> {
+    if (self.mode == Mode.Off) return .Ok(false);
+    if (self.mode == Mode.Window) {
+      if (windowId(e) != self.id) return .Ok(false);
+      match e {
+        .CloseRequested(_) => {
+          p.closeWindow(self.id);
+          if let .Some(peer) = server.peer(self.peer) { peer.channel.close(); }
+          self.mode = Mode.Off;
+          self.id = 0;
+          return .Ok(true);
+        },
+        .Resized(_,_,_) => { p.requestFrame(self.id); return .Ok(true); },
+        .RequestFrame(_,_) => {
+          size := p.contentSize(self.id);
+          try self.render((usize)size.width,(usize)size.height);
+          if (!p.present(self.id,self.canvas.pixels.asSlice())) return .Err(.Transport);
+          return .Ok(true);
+        },
+        _ => {},
+      };
+    } else {
+      match e {
+        .Resized(_,size,_) => { size.height = aboveDock(size.height); return .Ok(false); },
+        .MouseDown(_,_,pos,_,_) => {
+          self.focused = pos.y >= top;
+          if (!self.focused) return .Ok(false);
+          pos.y -= top;
+        },
+        .MouseMoved(_,pos,_) => {
+          if (pos.y < top) return .Ok(false);
+          pos.y -= top;
+        },
+        .Scroll(_,pos,_,_,_) => {
+          if (pos.y < top) return .Ok(false);
+          pos.y -= top;
+        },
+        .MouseUp(_,_,pos,_) => { return .Ok(self.focused && pos.y >= top); },
+        .TextInput(_,_) | .KeyDown { .. } | .KeyUp(_,_,_,_) => { if (!self.focused) return .Ok(false); },
+        _ => { return .Ok(false); },
+      };
+    }
+    if (try self.s.input(&mut self.channel,e,(i32)self.canvas.w,(i32)self.canvas.h)) {
+      self.dirty = true;
+      if (self.mode == Mode.Window) p.requestFrame(self.id);
+    }
+    return .Ok(true);
+  }
+}

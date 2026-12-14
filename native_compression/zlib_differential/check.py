@@ -12,6 +12,7 @@ OUT = BASE.parents[1] / 'build/native'
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=['direct','llvm','both'], default='both')
+    parser.add_argument('--crc', action='store_true',help='run the full CRC-32 workload only')
     parser.add_argument('--full', type=Path, help='large binary for the complete benchmark (over 1 MiB)')
     parser.add_argument('--rounds',type=int,default=5, choices=range(1,17))
     args = parser.parse_args()
@@ -34,6 +35,8 @@ def main():
             if args.backend not in (backend,'both'):
                 continue
             flags = ['--full',str(binary),str(args.rounds)] if args.full else ['--quick',str(binary)]
+            if args.crc:
+                flags = ['--crc']
             sp.run([os.environ.get('VEL','vel'),'run','--backend='+backend,'-O3','--',*flags], cwd=BASE,check=True)
 
 

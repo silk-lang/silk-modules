@@ -1,0 +1,102 @@
+# CSS layout harness and task runner
+
+This package ports the element geometry, update and benchmark paths of
+[css-layout-test-harness and css-tasks](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css).
+It uses the same CSS cascade, box adapter and layout tree as other Vel clients.
+The CLI is a standalone native executable. Node orchestrates differential tests
+and generates workloads outside the measured process.
+
+From this directory, with Vel on PATH, run
+
+```sh
+vel build --target css-layout-test-harness --backend=llvm -O3 --cfg allocChecks
+node check.mjs smoke
+node check.mjs fuzz-updates --first 1 --seeds 30 --keep copy
+node check.mjs bench --iterations 20 --json cold.json
+node check.mjs bench-updates --small --iterations 20 --keep in-place
+node check.mjs bench --iterations 20 --baseline cold.json --max-regression 5
+```
+
+The direct backend works too. Override the executable with `--cli PATH`.
+The original JSON fixtures are read from a sibling modules checkout by default.
+Pass `--fixtures PATH` to point at another directory containing `spec` and
+`chrome`. Select a filename substring with `--only`.
+
+```sh
+node check.mjs fixture-updates --json updates.json
+node check.mjs spec --only block-box
+node check.mjs chrome-diff --only block-box
+node check.mjs spec --json spec.json
+node check.mjs chrome-diff --json browser.json
+```
+
+Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
+choose the binary. The runner compares parent-relative x, y, width, height,
+content width and content height to the live DOM. The spec runner checks the
+expected fields, including nested arrays. Both use a tolerance of 0.02 CSS px.
+An unexpected CLI crash, a mismatch or zero matches fails the run. With
+`--strict`, unsupported requests also fail. Full spec and browser runs still
+report differences. The JSON files preserve names and first differing fields.
+
+## Native protocol
+
+Send one JSON request on stdin. Stdout holds schema version 4 geometry.
+Benchmark requests also write one JSON record to stderr with nanoseconds for
+each compute and integer mean work counters. `--stats-only` skips geometry
+serialization. Exit 2 indicates unsupported or invalid input.
+
+```json
+{
+  "viewport": {"width": 800, "height": 600},
+  "nodes": [
+    {"parent": null, "style": {"display": "flex", "width": 300}},
+    {"parent": 0, "style": {"width": 80, "height": 20}},
+    {"parent": 0, "style": {"flexGrow": 1}}
+  ],
+  "updates": {
+    "iterations": 20, "retain": "in-place",
+    "cycle": [
+      {"set": [{"node": 1, "style": {"width": 120, "height": 20}}]},
+      {"set": [{"node": 1, "style": {"width": 80, "height": 20}}]}
+    ]
+  }
+}
+```
+
+Nodes use stable zero-based source IDs. Parents must precede their children.
+Supported inputs include block, flex and grid boxes, dimensions in px or
+`{"length": 5, "percent": 0.25}`, grid tracks, fixed intrinsic measurements,
+natural dimensions and used scroll offsets. Update steps can replace a viewport,
+replace a whole style or scroll offset via `set`, and apply structural `ops`
+named `insert`, `move`, `remove` and `destroy`. Structural edits repack the
+reachable tree. A detached subtree retains its IDs until destroyed.
+
+In-place updates keep layout caches. Copy mode snapshots computed nodes and
+their caches into separate storage before each compute. Fresh mode rebuilds
+the layout before each compute. Replace `updates` with
+`"benchmark": {"iterations": 20}` for cold runs. Parsing and applying edits
+are outside the sample. Copying is timed in copy mode. Layout work counters
+represent node visits and reused subtrees. There is no separate probe,
+callback or patch engine, so those counters are zero.
+
+The runner includes the original nine deep-random, block, flex, measured, nested
+and card workloads. Update benchmarks exercise no change, style replacement,
+hide/show and viewport resize on those same trees. The large grid workloads exceed current engine limits. The text-heavy upstream
+update scenes, compiler provisioning, PGO, spec harvesting, browser transport
+cache, and CI generation are outside this runner.
+
+## Coverage
+
+The current native adapter accepts 395 of 1,027 upstream spec and browser inputs.
+All 395 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 161 match, 64 differ and 485 are
+unsupported. Live Chromium comparisons match 138 of 317 fixtures, differ for
+19 and exclude 160. Browser runs also exclude native resource and measurement
+fixtures which need an independent browser representation.
+
+The harness emits one box and one fragment per visible element. It does not
+implement text profiles, inline splitting, fragmentation, subgrid, named grid
+lines, non-horizontal writing modes or classic scrollbar metrics. Natural and
+measured content have simplified sizing. Baselines, scrollable overflow,
+absolute placement, margin collapse and intrinsic sizing remain incomplete.
+The CLI inherits the layout engine's bounds on depth and grid tracks.

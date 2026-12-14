@@ -1,0 +1,244 @@
+import modules { layout }
+import styles { get, word, integer, number, fields, oneOf, parse }
+import std.collections { Vec, ByteBuf }
+import std.json { JsonDoc, JsonId }
+import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
+import std.num { f32IsFinite }
+
+const NONE: usize = layout.NO_NODE;
+
+pub struct Source {
+  pub parent: usize, pub first: usize, pub last: usize, pub prev: usize, pub next: usize,
+  pub slot: usize, pub dead: bool, pub style: layout.Style,
+  pub measurement: layout.Measurement, pub measured: bool, pub natural: bool, ratio: f32,
+  pub x: f32, pub y: f32, pub bounds: layout.Rect, pub content: layout.Rect,
+  pub overflow: layout.Rect, pub visible: bool, pub boxId: usize,
+}
+
+// Natural size is resource data and survives a whole-style replacement.
+fn applyNatural(row: &mut Source) {
+  if (!row.natural) return;
+  if (row.style.aspectRatio == 0) row.style.aspectRatio = row.ratio;
+  w := row.measurement.maxWidth;
+  h := row.measurement.height;
+  wAuto := row.style.width.kind == .Auto;
+  hAuto := row.style.height.kind == .Auto;
+  if (wAuto && w > 0 && (hAuto || row.style.aspectRatio == 0)) row.style.width = layout.Dimension.px(w);
+  if (hAuto && h > 0 && (wAuto || row.style.aspectRatio == 0)) row.style.height = layout.Dimension.px(h);
+}
+
+fn point(d: &JsonDoc, obj: JsonId, x: &mut f32, y: &mut f32) -> bool {
+  if (obj.isNone()) return true;
+  if (!fields(d, obj, "x y") || get(d, obj, "x").isNone() || get(d, obj, "y").isNone()) return false;
+  *x = number(d, obj, "x", 0);
+  *y = number(d, obj, "y", 0);
+  return f32IsFinite(*x) && f32IsFinite(*y);
+}
+
+struct Parsed { id: JsonId, style: layout.Style }
+
+pub owned struct Model {
+  pub width: f32, pub height: f32, x: f32, y: f32, pub nodes: Vec<Source>, pub order: Vec<usize>,
+  pub tracks: Vec<layout.Track>, pub used: usize, cached: Vec<Parsed>, buf: ByteBuf, pub changed: bool,
+}
+
+impl Model {
+  pub fn make(a: AllocRef) -> Result<Self, AllocError> {
+    storage := Vec<layout.Track>.new(a);
+    model: Self = {
+      .nodes = Vec<Source>.new(a), .order = Vec<usize>.new(a), .tracks = storage, .cached = Vec<Parsed>.new(a), .buf = ByteBuf.new(a), .changed = true
+    };
+    return .Ok(model);
+  }
+
+  // Initial nodes are parsed exactly once. Only retain style objects in the
+  // update cycle so revisiting a step does not keep appending grid tracks.
+  fn readStyle(self: &mut Self, d: &JsonDoc, id: JsonId, cache: bool) -> Result<layout.Style, AllocError> {
+    if (cache) {
+      entries := self.cached.asSlice();
+      for (i := entries.len; i > 0;) {
+        i--;
+        if (entries[i].id.eq(id)) return .Ok(entries[i].style);
+      }
+    }
+    if (self.used + 256 > self.tracks.len()) try self.tracks.pushRepeated({}, 256);
+    style := try parse(d, id, &mut self.buf, self.tracks.asMutSlice(), &mut self.used);
+    if (cache) try self.cached.push({ id, style });
+    return .Ok(style);
+  }
+
+  fn viewport(self: &mut Self, d: &JsonDoc, obj: JsonId) -> bool {
+    if (!fields(d, obj, "width height")) return false;
+    self.width = number(d, obj, "width", -1);
+    self.height = number(d, obj, "height", -1);
+    return self.width >= 0 && self.height >= 0 && f32IsFinite(self.width) && f32IsFinite(self.height);
+  }
+
+  fn live(self: &Self, id: usize) -> bool { return id < self.nodes.len() && !self.nodes.asSlice()[id].dead; }
+
+  fn unlink(self: &mut Self, id: usize) {
+    n := self.nodes.asSlice()[id];
+    if (n.parent == NONE) return;
+    if (n.prev == NONE) self.nodes.asMutSlice()[n.parent].first = n.next;
+    else self.nodes.asMutSlice()[n.prev].next = n.next;
+    if (n.next == NONE) self.nodes.asMutSlice()[n.parent].last = n.prev;
+    else self.nodes.asMutSlice()[n.next].prev = n.prev;
+    row := &mut self.nodes.asMutSlice()[id];
+    row.parent = NONE;
+    row.prev = NONE;
+    row.next = NONE;
+    self.changed = true;
+  }
+
+  fn insert(self: &mut Self, id: usize, parent: usize, before: usize) -> bool {
+    if (id == 0 || !self.live(id) || !self.live(parent)) return false;
+    for (p := parent; p != NONE; p = self.nodes.asSlice()[p].parent) if (p == id) return false;
+    if (before != NONE && (!self.live(before) || self.nodes.asSlice()[before].parent != parent)) return false;
+    if (before == id) return true;
+    self.unlink(id);
+    prev := before == NONE ? self.nodes.asSlice()[parent].last : self.nodes.asSlice()[before].prev;
+    if (prev == NONE) self.nodes.asMutSlice()[parent].first = id;
+    else self.nodes.asMutSlice()[prev].next = id;
+    if (before == NONE) self.nodes.asMutSlice()[parent].last = id;
+    else self.nodes.asMutSlice()[before].prev = id;
+    node := &mut self.nodes.asMutSlice()[id];
+    node.parent = parent;
+    node.prev = prev;
+    node.next = before;
+    self.changed = true;
+    return true;
+  }
+
+  fn next(self: &Self, id: usize, root: usize) -> usize {
+    child := self.nodes.asSlice()[id].first;
+    if (child != NONE) return child;
+    for (p := id; p != root; p = self.nodes.asSlice()[p].parent) {
+      sibling := self.nodes.asSlice()[p].next;
+      if (sibling != NONE) return sibling;
+    }
+    return NONE;
+  }
+
+  fn add(self: &mut Self, d: &JsonDoc, obj: JsonId, inserting: bool) -> Result<bool, AllocError> {
+    if (!fields(d, obj, inserting ? "op parent before style" : "parent style measure natural scrollOffset")) return .Ok(false);
+    id := self.nodes.len();
+    p := get(d, obj, "parent");
+    if (!inserting && (p.isNone() || (id == 0) != d.isNull(p))) return .Ok(false);
+    style := try self.readStyle(d, get(d, obj, "style"), inserting);
+    row: Source = {
+      .parent = NONE, .first = NONE, .last = NONE, .prev = NONE, .next = NONE, .slot = NONE, .boxId = NONE, .style = style
+    };
+    if (!point(d, get(d, obj, "scrollOffset"), &mut row.x, &mut row.y)) return .Ok(false);
+    natural := get(d, obj, "natural");
+    measure := get(d, obj, "measure");
+    if (measure.isSome()) {
+      if (natural.isSome() || !fields(d, measure, "minWidth maxWidth height firstBaseline lastBaseline wrap")) return .Ok(false);
+      row.measured = true;
+      row.measurement = {
+        number(d, measure, "minWidth", -1), number(d, measure, "maxWidth", -1),
+        number(d, measure, "height", -1), number(d, measure, "firstBaseline", 0)
+      };
+      if (row.measurement.minWidth < 0 || row.measurement.maxWidth < row.measurement.minWidth || row.measurement.height < 0) return .Ok(false);
+    }
+    if (natural.isSome()) {
+      if (!fields(d, natural, "width height aspectRatio")) return .Ok(false);
+      w := number(d, natural, "width", 0);
+      h := number(d, natural, "height", 0);
+      ratio := number(d, natural, "aspectRatio", h > 0 ? w / h : 0);
+      if (w < 0 || h < 0 || ratio < 0) return .Ok(false);
+      if (ratio > 0 && w == 0) w = h * ratio;
+      if (ratio > 0 && h == 0) h = w / ratio;
+      row.natural = true;
+      row.measurement = { w, w, h, 0 };
+      row.ratio = ratio;
+      applyNatural(&mut row);
+    }
+    try self.nodes.push(row);
+    self.changed = true;
+    if (id == 0 || p.isNone()) return .Ok(true);
+    return .Ok(self.insert(id, integer(d, obj, "parent"), integer(d, obj, "before")));
+  }
+
+  pub fn setup(self: &mut Self, d: &JsonDoc) -> Result<bool, AllocError> {
+    root := d.root();
+    if (!fields(d, root, "viewport viewportScrollOffset nodes benchmark updates")) return .Ok(false);
+    if (!self.viewport(d, get(d, root, "viewport")) || !point(d, get(d, root, "viewportScrollOffset"), &mut self.x, &mut self.y)) return .Ok(false);
+    rows := get(d, root, "nodes");
+    if (d.arrayLen(rows) == 0 || d.arrayLen(rows) > 262144) return .Ok(false);
+    it := d.entries(rows);
+    while (true) {
+      entry := match it.next() { .Some(v) => v, .None => { break; } };
+      if (!try self.add(d, entry.val, false)) return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  pub fn update(self: &mut Self, d: &JsonDoc, step: JsonId, tree: &mut layout.Tree) -> Result<bool, AllocError> {
+    if (!fields(d, step, "viewport set ops")) return .Ok(false);
+    if let .Some(v) = d.get(step, "viewport") {
+      if (!self.viewport(d, v)) return .Ok(false);
+    }
+    ops := get(d, step, "ops");
+    if (ops.isSome() && d.kind(ops) != .Array) return .Ok(false);
+    changes := d.entries(ops);
+    while (true) {
+      operation := match changes.next() { .Some(v) => v.val, .None => { break; } };
+      name := word(d, operation, "op");
+      if (name == "insert") {
+        if (!try self.add(d, operation, true)) return .Ok(false);
+        continue;
+      }
+      id := integer(d, operation, "node");
+      if (id == 0 || !self.live(id)) return .Ok(false);
+      if (name == "move") {
+        if (!fields(d, operation, "op node parent before") || !self.insert(id, integer(d, operation, "parent"), integer(d, operation, "before"))) return .Ok(false);
+      } else if (name == "remove" || name == "destroy") {
+        if (!fields(d, operation, "op node")) return .Ok(false);
+        self.unlink(id);
+        if (name == "destroy") {
+          for (n := id; n != NONE; n = self.next(n, id)) self.nodes.asMutSlice()[n].dead = true;
+        }
+      } else return .Ok(false);
+    }
+    set := get(d, step, "set");
+    if (set.isSome() && d.kind(set) != .Array) return .Ok(false);
+    it := d.entries(set);
+    while (true) {
+      change := match it.next() { .Some(v) => v.val, .None => { break; } };
+      id := integer(d, change, "node");
+      if (!self.live(id) || !fields(d, change, "node style scrollOffset")) return .Ok(false);
+      row := self.nodes.asSlice()[id];
+      if let .Some(style) = d.get(change, "style") {
+        row.style = try self.readStyle(d, style, true);
+        applyNatural(&mut row);
+        if (!self.changed && row.slot != NONE && !tree.setStyle(row.slot, row.style)) return .Ok(false);
+      }
+      if let .Some(offset) = d.get(change, "scrollOffset") {
+        if (!point(d, offset, &mut row.x, &mut row.y)) return .Ok(false);
+        if (!self.changed && row.slot != NONE && !tree.setScroll(row.slot, row.x, row.y)) return .Ok(false);
+      }
+      self.nodes.asMutSlice()[id] = row;
+    }
+    return .Ok(true);
+  }
+
+  pub fn rebuild(self: &mut Self, tree: &mut layout.Tree) -> Result<bool, AllocError> {
+    if (!tree.reset(self.nodes.asSlice()[0].style)) return .Ok(false);
+    tree.setViewportScroll(self.x, self.y);
+    self.order.clear();
+    for (i: usize = 0; i < self.nodes.len(); i++) self.nodes.asMutSlice()[i].slot = NONE;
+    for (id: usize = 0; id != NONE; id = self.next(id, 0)) {
+      row := self.nodes.asSlice()[id];
+      parent := id == 0 ? 0 : self.nodes.asSlice()[row.parent].slot;
+      slot := id == 0 ? 0 : tree.append(parent, row.style);
+      if (slot == NONE) return .Ok(false);
+      if ((row.measured || row.natural) && !tree.setMeasurement(slot, row.measurement)) return .Ok(false);
+      if ((row.x != 0 || row.y != 0) && !tree.setScroll(slot, row.x, row.y)) return .Ok(false);
+      self.nodes.asMutSlice()[id].slot = slot;
+      try self.order.push(id);
+    }
+    self.changed = false;
+    return .Ok(true);
+  }
+}

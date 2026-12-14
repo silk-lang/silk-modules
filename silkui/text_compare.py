@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 def protocol(case):
     commands = ["font " + f["path"] for f in case["fonts"]]
-    commands.extend("fallback " + name for name in case.get("fallback", []))
+    commands.extend("fallback " + name for name in case.get("fallbacks", case.get("fallback", [])))
     for st in case["styles"]:
         size = round(st["size"] * 100)
         family = "|".join(st["families"])

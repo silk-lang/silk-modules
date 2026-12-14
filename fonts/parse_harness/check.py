@@ -239,7 +239,8 @@ def compare(args, temp):
     if args.build_reference:
         reference = build_reference(args.build_reference, temp)
     tools = []
-    for backend in ('direct','llvm'):
+    backends = ('direct','llvm') if args.backend == 'both' else (args.backend,)
+    for backend in backends:
         exe = temp/backend
         subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
         for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
@@ -275,12 +276,13 @@ def compare(args, temp):
         GOLDEN.write_text(hashes)
     elif hashes != GOLDEN.read_text():
         raise ValueError('Projected dump hashes changed. Check with --reference or --build-reference.')
-    print(f'{len(manifest)//3} fixtures, {lines[0]} directory, {lines[1]} metrics and {lines[2]} core-table lines per backend, direct and LLVM passed')
+    print(f'{len(manifest)//3} fixtures, {lines[0]} directory, {lines[1]} metrics and {lines[2]} core-table lines per backend, {", ".join(backends)} passed')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--vel',default=os.environ.get('VEL','vel'))
+    parser.add_argument('--backend',choices=['direct','llvm','both'],default='both')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')
     group.add_argument('--build-reference',type=Path,metavar='FONTS',help='path to modules/lib/fonts')

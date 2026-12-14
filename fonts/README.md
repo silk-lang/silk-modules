@@ -19,6 +19,8 @@ build/shape fonts/fixtures/RobotoFlex.subset.ttf 'AV' --variations=wght=700 --sh
 
 [The renderer](render.vel) produces `build/type.png`. The [shape command](shape.vel) accepts a string or `--text-file=PATH`. It defaults to character clusters like the Silk harness. Pass `--utf8-clusters` for byte offsets.
 
+The [shaping tools](tools/) inspect space and word boundaries, check line growth and concatenation and compare benchmark output with Silk. Run `(cd fonts/tools && vel task check)` for the bundled cases.
+
 ## Inspect a font file
 
 Use [`fonts.directory.FileRef.read`](directory.vel) to inspect borrowed sfnt or TTC bytes, including incomplete directories. A collection’s `count` and `get(index)` follow the extended v1.1 and v2.1 lists when present. Its `legacyCount`, `legacyOffset(index)` and `dsig(field)` expose the public header. The renderer and system discovery use the same list selection.
@@ -58,7 +60,7 @@ fn main() -> i32 {
 
 Only read `glyphs[..shaped.len]` after success. The library defaults to UTF-8 byte clusters. Several glyphs can share one cluster. Missing characters normally map to glyph zero. Positions default to font units with positive Y upwards. Use `shaped.xAdvance` and `shaped.yAdvance` for the total movement. To measure a horizontal line in pixels, multiply its advance by the pixel size and divide by `face.unitsPerEm`.
 
-Decomposition and substitution can produce more glyphs than the input has bytes. Retry with more space on `.BufferFull` and discard partial output on errors. For growable storage, import `fonts.run_buffer { Buffer }`, create `Buffer.new(a)`, call `pushStr`, then `shape(&face)` and read `glyphData()`. The [buffer](run_buffer.vel) also accepts codepoints, explicit clusters and surrounding context. `clear()` retains capacity and clears segment properties. `reset()` also restores default options.
+Decomposition and substitution can produce more glyphs than the input has bytes. Retry with more space on `.BufferFull` and discard partial output on errors. For growable storage, import `fonts.run_buffer { Buffer }`, create `Buffer.new(a)`, call `pushStr`, then `shape(&face)` and read `glyphData()`. A run’s `leansOnBefore` flag records whether an Apple state machine could rely on preceding text. The [buffer](run_buffer.vel) also accepts codepoints, explicit clusters and surrounding context. `clear()` retains capacity and clears segment properties. `reset()` also restores default options.
 
 ## Run settings and reuse
 

@@ -46,7 +46,7 @@ and [Wasm](wasm/README.md) for differences and unsupported features.
 | ui-ghostty-demo | [PTY package](../ghostty/demo), [native demo](ghostty_app.vel), root target `loom-ghostty` |
 | ui-ghostty-web | [Shell](../ghostty/web), [Wasm entry](wasm/terminal.vel) |
 | ui-ghostty-tests | [Model tests](../ghostty/tests.vel), [Loom tests](ghostty_tests.vel), [browser tests](wasm/terminal_tests.cjs) |
-| loom-tasks | [Test driver](check) |
+| loom-tasks | [Vel task manifest](tasks/tasks.vel), [test driver](check) and [launcher](tasks/native.sh) |
 
 ## Run the checks
 
@@ -67,14 +67,47 @@ sh loom/neg/check
 ```
 
 `check` runs the unit and package groups serially. The unit tests include
-the loopback image HTTP fixture. `http-test` runs just the image suite.
+the loopback image tests. `http-test` also starts an owned fixture process
+and checks the 12 original images against their CRCs.
 The browser group requires Node, Playwright and Chromium. The native
 group requires X11 and Dawn. Both use the prerequisites documented in
 their respective guides. The optional Ghostty builds are separate. After preparing the
 [Ghostty archive](wasm/README.md#ghostty-terminal), use
 `sh loom/check terminal llvm` to build and test the browser terminal.
-The runner leaves CI setup to the caller. It does not expose a persistent
-HTTP fixture process or schedule concurrent package compiles.
+The [task package](tasks/vel.toml) exposes the same groups via `vel task`.
+Run the following examples from `loom/tasks`.
+
+```sh
+vel task setup-ci --browser --linux-gpu
+vel task unit-tests llvm
+vel task native http-test
+vel task http-fixture
+vel task native demo modules/loom/demo --release --check --cpu
+vel task native navigation --cpu
+vel task native devtools check
+vel task native devtools todo
+vel task native devtools run --connect /path/to/app.sock
+vel task native devtools external --app-binary /path/to/app --app-args ...
+```
+
+`setup-ci` checks the compiler, C compiler and Python. The browser flag
+checks the installed Playwright and Chromium dependencies. The Linux GPU
+flag prepares the pinned Dawn library if needed. The image server binds
+only to 127.0.0.1 on port 28183, serves the embedded photos and runs until
+interrupted. `native http-test` starts and stops its own server, so stop
+any standalone fixture before running that test.
+
+Use `LOOM_BACKEND=llvm` or put `llvm` before the native subcommand.
+The demonstration commands accept `--debug`, `--release` and
+`--build-only`. The current native backend is X11. Use `xvfb-run -a`
+when running the checks without an existing display. The DevTools
+launcher uses a temporary private socket and supervises the application
+while the tools are open. Its [Todo client](examples/native/todo_inspect.vel)
+shares the example model and canvas drawing code. The [live test](tasks/inspect_tests.py)
+queries the tree, clicks Add and Done, restores the initial journal step
+and clicks Add again before checking a live connection in the DevTools
+window. The native task does not yet support the upstream embedded
+window and dock modes, Wayland or parallel package scheduling.
 
 `xvfb-run -a sh loom/check goldens direct` first runs the DOM gallery
 checks, then compares the four native scenes against the source PNGs

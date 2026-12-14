@@ -63,6 +63,8 @@ for backend in direct llvm; do
   for level in 0 3; do
     "$compiler" build --target silkjs --backend="$backend" -O"$level"
     compare "$work/bytes.mjs"
+    compare "$PWD/typed.cjs"
+    compare "$PWD/bigint.cjs"
     if [[ -n ${SILKJS_RUNTIME_TESTS:-} ]]; then
       compare "$SILKJS_RUNTIME_TESTS/buffer-codecs-smoke.cjs"
     fi
