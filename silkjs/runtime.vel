@@ -3692,7 +3692,9 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
     saved := vm.elementLists.asSlice()[vm.objects.asSlice()[callee.id].elementSlot-1].asSlice();
     if (construct && same(vm.newTarget,callee)) vm.newTarget = target;
     bound := construct ? receiver : saved[0];
-    if (saved.len == 1) {
+    if (vm.nativeDepth>=vm.nativeLimit && nativeKind(vm,target) &&
+        protocol(vm,target)!=.Data && protocol(vm,target)!=.Frameless) result=vm.fail(.RangeError);
+    else if (saved.len == 1) {
       result = try invokeAs(vm,target,bound,args,argc,construct,baseCall);
     } else {
       base := vm.stack.len();
@@ -8138,45 +8140,69 @@ fn constructible(vm: &VM, callable: Value) -> bool {
 
 fn realmPrototype(vm: &mut VM,constructor: Value,intrinsic: str) -> Result<Value,AllocError>;
 
+fn applyArguments(vm: &mut VM,target: Value,receiver: Value,array: Value,newTarget: Value,construct: bool,host: bool) -> Result<Value,AllocError>;
 fn reflectCall(vm: &mut VM, target: Value, receiver: Value, array: Value, newTarget: Value, construct: bool) -> Result<Value,AllocError> {
   if (construct && (!constructible(vm,target) || !constructible(vm,newTarget))) return .Ok(vm.fail(.TypeError));
   if (!construct && target.tag != .Function && !(target.tag == .Native && nativeCallable(vm,target)))
     return .Ok(vm.fail(.TypeError));
   if (!reference(array) && array.tag != .Native) return .Ok(vm.fail(.TypeError));
-  base := vm.stack.len();
-  typedArray := vm.isView(array) && vm.viewKind(array) != typed.DATA_VIEW;
+  return applyArguments(vm,target,receiver,array,newTarget,construct,false);
+}
+
+fn argumentCount(vm: &mut VM,array: Value,typedArray: bool) -> Result<usize,AllocError> {
   count: usize = 0;
   if (array.tag == .Array) count = vm.arrayLength(array);
   else if (typedArray) count = vm.size(array);
   else {
     name := try vm.string("length");
     value := try read(vm,array,name,false);
-    if (vm.fault != .None) return .Ok(undefined());
+    if (vm.fault != .None) return .Ok(0);
     length := try numberInput(vm,value);
-    if (vm.fault != .None) return .Ok(undefined());
-    if (length >= 1000000.0) return .Ok(vm.fail(.RangeError));
+    if (vm.fault != .None) return .Ok(0);
+    if (length >= 1000000.0) {vm.fail(.RangeError);return .Ok(0);}
     if (length > 0.0) count = (usize)length;
   }
-  if (count >= 1000000) return .Ok(vm.fail(.RangeError));
-  try vm.stack.reserve(count);
-  // Dense arrays and typed views can send their actual values directly.
-  // Holes may have inherited properties. Recheck descriptors on each
-  // access, since a getter can replace a later index or change length.
-  for (i: usize = 0; i < count; i++) {
-    value := undefined();
-    if (typedArray) value = vm.valueAt(array,i);
-    else {
-      if (array.tag == .Array && (vm.objects.asSlice()[array.id].kind & INDEXED_DESCRIPTORS) == 0 && i < vm.len(array))
-        value = vm.at(array,i);
-      else value = item(.Hole,0);
-      if (value.tag == .Hole) {
-        key := number((f64)i);
-        if (array.tag != .Array) key = try asString(vm,key);
-        value = try read(vm,array,key,false);
-        if (vm.fault != .None) { vm.stack.truncate(base);return .Ok(undefined()); }
-      }
+  if (count >= 1000000) {vm.fail(.RangeError);return .Ok(0);}
+  return .Ok(count);
+}
+
+// A getter can redefine a later index, shrink an array or expose an
+// inherited property. Only borrow dense elements until the next getter.
+inline fn argumentAt(vm: &mut VM,array: Value,typedArray: bool,i: usize) -> Result<Value,AllocError> {
+  if (typedArray) return .Ok(vm.valueAt(array,i));
+  if (array.tag==.Array && (vm.objects.asSlice()[array.id].kind & INDEXED_DESCRIPTORS)==0 && i<vm.len(array)) {
+    v:=vm.at(array,i);
+    if (v.tag!=.Hole) return .Ok(v);
+  }
+  key:=number((f64)i);
+  if (array.tag!=.Array) key=try asString(vm,key);
+  return read(vm,array,key,false);
+}
+
+fn applyArguments(vm: &mut VM,target: Value,receiver: Value,array: Value,newTarget: Value,construct: bool,host: bool) -> Result<Value,AllocError> {
+  base := vm.stack.len();
+  typedArray := vm.isView(array) && vm.viewKind(array) != typed.DATA_VIEW;
+  count:=try argumentCount(vm,array,typedArray);
+  if (vm.fault!=.None) return .Ok(undefined());
+  if (host) {
+    // Unlike Reflect.apply's transient stack window, a host argument
+    // list owns the receiver slot even when the tail has length zero.
+    scratch:=Vec<Value>.new(vm.a);
+    try scratch.reserveExact(count+1);
+    try scratch.push(receiver);
+    for (i: usize=0;i<count;i++) {
+      v:=try argumentAt(vm,array,typedArray,i);
+      if (vm.fault!=.None) return .Ok(undefined());
+      try scratch.push(v);
     }
-    try vm.stack.push(value);
+    try vm.stack.pushSlice(scratch.asSlice()[1..]);
+  } else {
+    try vm.stack.reserve(count);
+    for (i: usize=0;i<count;i++) {
+      v:=try argumentAt(vm,array,typedArray,i);
+      if (vm.fault!=.None) {vm.stack.truncate(base);return .Ok(undefined());}
+      try vm.stack.push(v);
+    }
   }
   custom := construct && !same(target,newTarget);
   proto := undefined();
@@ -8654,6 +8680,49 @@ fn atomicCall(vm: &mut VM,method: usize,args: usize,argc: usize) -> Result<Value
     } else old=shared.operate(span,offset,width,op,operand,replacement);
   }
   return .Ok(method==8 ? raw : typed.decode(kind,old));
+}
+
+fn boundFunction(vm: &mut VM,receiver: Value,first: Value,args: usize,argc: usize,host: bool) -> Result<Value,AllocError> {
+  proto := try prototypeOf(vm,receiver);
+  if (vm.fault != .None) return .Ok(undefined());
+  length := try vm.string("length");
+  size: f64 = 0.0;
+  present := vm.isProxy(receiver) ? (try describe(vm,receiver,length)).tag!=.Undefined : try own(vm,receiver,length);
+  if (vm.fault!=.None) return .Ok(undefined());
+  if (present) {
+    raw := try read(vm,receiver,length,false);
+    if (vm.fault != .None) return .Ok(undefined());
+    prefix := argc > 0 ? (f64)(argc-1) : 0.0;
+    if (raw.tag == .Number && raw.number > prefix) size = math.trunc(raw.number)-prefix;
+  }
+  name := try vm.string("name");
+  value := try read(vm,receiver,name,false);
+  if (vm.fault != .None) return .Ok(undefined());
+  text := try ByteBuf.fromStr(vm.a,"bound ");
+  if (value.tag == .String) try text.pushStr(vm.asText(value));
+  title := try vm.string(text.asStr());
+  obj := try vm.make(.Function);
+  vm.objects.asMutSlice()[obj.id].function = NO_NODE;
+  vm.objects.asMutSlice()[obj.id].proxy = link(receiver);
+  try vm.attachElements(obj.id);
+  try vm.listMut(obj.id).reserveExact(argc == 0 ? 1 : argc);
+  try vm.add(obj,first);
+  for (i: usize = 1; i < argc; i++) {
+    arg := vm.stack.asSlice()[args+i];
+    try vm.add(obj,arg);
+  }
+  // The host ABI publishes a usable bound callable even when installing
+  // its metadata leaves an exception pending. Script calls propagate OOM.
+  if let .Err(error)=intrinsicField(vm,obj,length,number(size),READ_ONLY|HIDDEN) {
+    if (!host) return .Err(error);
+    _:=try vm.nativeFailure(error);
+  }
+  if let .Err(error)=intrinsicField(vm,obj,name,title,READ_ONLY|HIDDEN) {
+    if (!host) return .Err(error);
+    _:=try vm.nativeFailure(error);
+  }
+  vm.objects.asMutSlice()[obj.id].proto = link(proto);
+  return .Ok(obj);
 }
 
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
@@ -9240,36 +9309,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       if (nullish(second)) return invoke(vm,receiver,first,args,0,false);
       return reflectCall(vm,receiver,first,second,undefined(),false);
     }
-    proto := try prototypeOf(vm,receiver);
-    if (vm.fault != .None) return .Ok(undefined());
-    length := try vm.string("length");
-    size: f64 = 0.0;
-    if (try own(vm,receiver,length)) {
-      raw := try read(vm,receiver,length,false);
-      if (vm.fault != .None) return .Ok(undefined());
-      prefix := argc > 0 ? (f64)(argc-1) : 0.0;
-      if (raw.tag == .Number && raw.number > prefix) size = math.trunc(raw.number)-prefix;
-    }
-    name := try vm.string("name");
-    value := try read(vm,receiver,name,false);
-    if (vm.fault != .None) return .Ok(undefined());
-    text := try ByteBuf.fromStr(vm.a,"bound ");
-    if (value.tag == .String) try text.pushStr(vm.asText(value));
-    title := try vm.string(text.asStr());
-    obj := try vm.make(.Function);
-    vm.objects.asMutSlice()[obj.id].function = NO_NODE;
-    vm.objects.asMutSlice()[obj.id].proxy = link(receiver);
-    try vm.attachElements(obj.id);
-    try vm.listMut(obj.id).reserveExact(argc == 0 ? 1 : argc);
-    try vm.add(obj,first);
-    for (i: usize = 1; i < argc; i++) {
-      arg := vm.stack.asSlice()[args+i];
-      try vm.add(obj,arg);
-    }
-    try intrinsicField(vm,obj,length,number(size),READ_ONLY|HIDDEN);
-    try intrinsicField(vm,obj,name,title,READ_ONLY|HIDDEN);
-    vm.objects.asMutSlice()[obj.id].proto = link(proto);
-    return .Ok(obj);
+    return boundFunction(vm,receiver,first,args,argc,false);
   }
   if (isBox(vm,receiver)) receiver = vm.list(receiver.id).asSlice()[0];
   if (eq(method,"slice") && receiver.tag != .String) return sliceIndexed(vm,receiver,first,second);
@@ -10934,25 +10974,64 @@ impl VM {
     return true;
   }
 
+  // All host adapters restore the incoming stack window, including on
+  // allocation failures in getters or in a nested invocation.
+  fn finishInvocation(self: &mut Self,base: usize,depth: usize,answer: Result<Value,AllocError>) -> Result<Value,AllocError> {
+    self.stack.truncate(base);
+    self.depth=depth;
+    return match answer { .Ok(v)=>.Ok(v), .Err(e)=>self.nativeFailure(e) };
+  }
+  pub fn boundTarget(self: &Self,f: Value) -> Value {
+    if (f.tag!=.Function || f.id>=self.objects.len()) return undefined();
+    obj:=&self.objects.asSlice()[f.id];
+    if (obj.function!=NO_NODE || obj.kind!=0 || obj.elementSlot==0) return undefined();
+    return obj.proxy.value();
+  }
+  pub fn bind(self: &mut Self,target: Value,receiver: Value,prefix: &[Value]) -> Result<Value,AllocError> {
+    if (self.fault!=.None) return .Ok(undefined());
+    if (target.tag!=.Function && !(target.tag==.Native && nativeCallable(self,target)))
+      return .Ok(self.fail(.TypeError));
+    base:=self.stack.len();
+    depth:=self.depth;
+    if let .Err(error)=self.stack.reserve(prefix.len+1) {return self.nativeFailure(error);}
+    try self.stack.push(receiver);
+    try self.stack.pushSlice(prefix);
+    answer:=boundFunction(self,target,receiver,base,prefix.len+1,true);
+    return self.finishInvocation(base,depth,answer);
+  }
+  pub fn apply(self: &mut Self,target: Value,receiver: Value,array: Value) -> Result<Value,AllocError> {
+    if (self.fault!=.None) return .Ok(undefined());
+    if (target.tag!=.Function && !(target.tag==.Native && nativeCallable(self,target)))
+      return .Ok(self.fail(.TypeError));
+    if (nullish(array)) {
+      empty: &[Value]={};
+      return self.call(target,receiver,empty);
+    }
+    if (!reference(array) && array.tag!=.Native) return .Ok(self.fail(.TypeError));
+    base:=self.stack.len();
+    depth:=self.depth;
+    answer:=applyArguments(self,target,receiver,array,undefined(),false,true);
+    return self.finishInvocation(base,depth,answer);
+  }
+  pub fn construct(self: &mut Self,target: Value,array: Value,newTarget: Value) -> Result<Value,AllocError> {
+    if (self.fault!=.None) return .Ok(undefined());
+    if (!constructible(self,target) || !constructible(self,newTarget) || (!reference(array) && array.tag!=.Native))
+      return .Ok(self.fail(.TypeError));
+    base:=self.stack.len();
+    depth:=self.depth;
+    answer:=applyArguments(self,target,undefined(),array,newTarget,true,true);
+    return self.finishInvocation(base,depth,answer);
+  }
   // Native entry point with an explicit receiver. Allocation failures
   // become a pending guest exception even when the error object cannot be
   // allocated. Host-level callback() still reports AllocError directly.
   pub fn call(self: &mut Self,callee: Value,receiver: Value,args: &[Value]) -> Result<Value,AllocError> {
     if (self.fault!=.None) return .Ok(undefined());
     base:=self.stack.len();
-    if let .Err(error)=self.stack.pushSlice(args) {
-      if (error==.OutOfMemory) return .Ok(self.raise(item(.Null,0)));
-      return .Err(error);
-    }
+    depth:=self.depth;
+    if let .Err(error)=self.stack.pushSlice(args) {return self.nativeFailure(error);}
     answer:=invoke(self,callee,receiver,base,args.len,false);
-    self.stack.truncate(base);
-    return match answer {
-      .Ok(v)=>.Ok(v),
-      .Err(error)=>{
-        if (error==.OutOfMemory) return .Ok(self.raise(item(.Null,0)));
-        return .Err(error);
-      },
-    };
+    return self.finishInvocation(base,depth,answer);
   }
 }
 
