@@ -42,7 +42,9 @@ Use `--fixtures DIR` to supply the six files locally by basename.
 The runner selects 77 WPT cases, executes the DOMException and two
 worker mark tests, and checks the global fixture excluding two generator
 blocks. Local tests use explicit iterators to exercise those transfer lists.
-The `--modules` option runs SilkJS's message-port event-loop fairness case.
+The `--modules` option runs SilkJS's message-port event-loop fairness
+and SQLite changeset callback detachment cases. It also checks a nonzero
+view offset and detachment inside a SQL filter callback.
 The [Blob suite](../silkjs_blob/) tests cloning of memory and file data.
 Engine tests check storage ownership and reachability across collection.
 

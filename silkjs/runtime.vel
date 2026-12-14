@@ -167,6 +167,10 @@ owned struct Object {
   mapBase: usize,
   mapped: usize,
 }
+// Native callables remain compact string handles on the normal call path.
+// A mutable property table is needed only when script observes descriptors
+// or edits a builtin. Retain it for the lifetime of the realm.
+struct NativeFields { key: Link, object: u32 }
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
 struct Handler {
@@ -182,6 +186,7 @@ pub owned struct VM {
   a: AllocRef,
   pub program: Bytecode,
   objects: Vec<Object>,
+  natives: Vec<NativeFields>,
   // Most objects have no indexed values. Keep the vector headers only
   // for arrays, proxies and bound functions. Each list has a sole owner.
   elementLists: Vec<Vec<Value>>,
@@ -262,7 +267,8 @@ impl VM {
     vm: Self = {
       .a = a, .program = program, .pinnedStrings = pinned, .prelude = NO_NODE,
       .weakRoots = Vec<Value>.new(a), .weakMarks = Vec<u8>.new(a),
-      .objects = Vec<Object>.new(a), .freeObjects = Vec<u32>.new(a),
+      .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a),
+      .freeObjects = Vec<u32>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
@@ -956,7 +962,57 @@ fn hide(vm: &mut VM, obj: Value, key: Value) {
     vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[index].attributes |= HIDDEN;
 }
 
+fn named(s: str, list: str) -> bool;
+fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
+  if (vm.name(value,"Object.prototype.toString")) return vm.string("toString");
+  if (vm.name(value,"Math.log")) return vm.string("log");
+  if (vm.name(value,"import.meta.resolve")) return vm.string("resolve");
+  return .Ok(item(.String,value.id));
+}
+
+fn nativeCallable(vm: &VM, value: Value) -> bool {
+  return !named(vm.program.strings.text(value.id),"Math JSON console Object.prototype prototype");
+}
+
+fn nativeArity(method: str) -> u32 {
+  if (named(method, "defineProperty stringify")) return 3;
+  if (named(method, "apply splice slice substring substr split replace replaceAll "
+                    "parseInt parse pow imul min max getOwnPropertyDescriptor setPrototypeOf "
+                    "hasOwn is assign create RegExp Proxy")) return 2;
+  if (named(method, "pop shift reverse valueOf toString Object.prototype.toString trim "
+                    "toUpperCase toLowerCase random of log warn print")) return 0;
+  return 1;
+}
+
+fn nativeFields(vm: &VM, value: Value) -> Value {
+  items := vm.natives.asSlice();
+  for (i: usize = 0; i < items.len; i++) {
+    if (items[i].key.id == value.id && items[i].key.callback == (value.number == 1.0))
+      return item(.Object,items[i].object);
+  }
+  return undefined();
+}
+
+fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
+  table := nativeFields(vm,value);
+  if (table.tag != .Undefined) return .Ok(table);
+  table = try vm.object(2);
+  if (nativeCallable(vm,value)) {
+    arity := nativeArity(vm.program.strings.text(value.id));
+    name := try nativeName(vm,value);
+    try vm.setField(table,"length",number((f64)arity));
+    try vm.setField(table,"name",name);
+    fields := vm.objects.asMutSlice()[table.id].fields.asMutSlice();
+    fields[0].attributes = READ_ONLY | HIDDEN;
+    fields[1].attributes = READ_ONLY | HIDDEN;
+  }
+  entry: NativeFields = { link(value), table.id };
+  try vm.natives.push(entry);
+  return .Ok(table);
+}
+
 fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
+  if (obj.tag == .Native) obj = try nativeProperties(vm,obj);
   if (obj.tag == .Array || obj.tag == .String || vm.isView(obj)) {
     idx := asIndex(vm, key);
     if (idx != NO_NODE) return .Ok(idx < vm.len(obj) && (obj.tag != .Array || vm.at(obj, idx).tag != .Hole));
@@ -1009,6 +1065,10 @@ fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError>
   if (op == 60) op = tok.TOK_LT;
   if (op == 62) op = tok.TOK_GT;
   if (op == tok.TOK_IN) {
+    if (b.tag == .Native) {
+      if (a.tag == .String && nativeCallable(vm,b) && named(vm.asText(a),"name length call bind apply")) return .Ok(boolean(true));
+      b = try nativeProperties(vm,b);
+    }
     if (!reference(b)) return .Ok(vm.fail(.TypeError));
     while (reference(b)) {
       if (try own(vm, b, a)) return .Ok(boolean(true));
@@ -1156,6 +1216,14 @@ inline fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -
 }
 
 fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Result<bool, AllocError> {
+  if (obj.tag == .Native) {
+    obj = try nativeProperties(vm,obj);
+    if (key.tag == .String && (vm.name(key,"name") || vm.name(key,"length")) &&
+        vm.field(obj,key) == vm.objects.asSlice()[obj.id].fields.len()) {
+      if (vm.strict) vm.fail(.TypeError);
+      return .Ok(false);
+    }
+  }
   if (obj.tag == .Pattern && key.tag == .String && vm.name(key,"lastIndex")) {
     n := vm.num(value);
     vm.objects.asMutSlice()[obj.id].mapped = n >= 0.0 && n < 4294967295.0 ? (usize)n : 0;
@@ -1272,6 +1340,7 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
 }
 
 fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
+  if (obj.tag == .Native) obj = try nativeProperties(vm,obj);
   if (reference(obj) && vm.objects.asSlice()[obj.id].namespace) return .Ok(vm.fail(.TypeError));
   if (obj.tag == .Array) {
     idx := asIndex(vm, key);
@@ -1419,6 +1488,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (brand.tag != .Function || key.number != (f64)brand.id) return .Ok(vm.fail(.TypeError));
   }
   cursor := obj;
+  if (obj.tag == .Native && !vm.natives.isEmpty()) cursor = nativeFields(vm,obj);
   while (reference(cursor)) {
     if (vm.objects.asSlice()[cursor.id].proxy.tag == .Object) {
       target := vm.objects.asSlice()[cursor.id].proxy.value();
@@ -1508,8 +1578,14 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
       id := try vm.program.strings.intern("Object.prototype");
       return .Ok(item(.Native,id));
     }
-    if (eq(s,"name") && vm.name(obj,"Object.prototype.toString")) return vm.string("toString");
-    if (eq(s, "name")) return .Ok(item(.String, obj.id));
+    if (eq(s,"name") || eq(s,"length")) {
+      // After deletion the inherited Function.prototype defaults apply.
+      if (!nativeCallable(vm,obj)) return .Ok(undefined());
+      if (nativeFields(vm,obj).tag != .Undefined)
+        return eq(s,"name") ? vm.string("") : .Ok(number(0));
+      if (eq(s,"length")) return .Ok(number((f64)nativeArity(vm.program.strings.text(obj.id))));
+      return nativeName(vm,obj);
+    }
     if (eq(s, "MAX_SAFE_INTEGER")) return .Ok(number(9007199254740991.0));
     if (eq(s, "MIN_SAFE_INTEGER")) return .Ok(number(-9007199254740991.0));
     if (eq(s,"log") && vm.name(obj,"Math")) {
@@ -1523,7 +1599,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (eq(s, "NEGATIVE_INFINITY")) return .Ok(number(-infinity()));
     return .Ok(item(.Native, key.id));
   }
-  if (named(s, "toString hasOwnProperty valueOf") ||
+  if (eq(s,"propertyIsEnumerable") || named(s, "toString hasOwnProperty valueOf") ||
       (obj.tag == .Number && named(s, "toFixed toPrecision toExponential")) ||
       (obj.tag == .Function && named(s, "call apply bind")) ||
       (obj.tag == .Array && named(s, "push pop shift unshift splice concat fill reverse sort join slice indexOf includes map forEach filter reduce some every find findIndex")) ||
@@ -2555,6 +2631,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
       if (vm.fault == .None) continue;
     } else if (op == Op.IterNext) {
       obj := vm.peek(1);
+      if (mode == 1 && obj.tag == .Native) obj = try nativeProperties(vm,obj);
       cursor := vm.peek(0);
       indexed := obj.tag == .Array || obj.tag == .String || vm.isView(obj);
       kind := IterMode.Sync;
@@ -3523,6 +3600,18 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       return .Ok(boolean(f64ToBits(first.number) == f64ToBits(second.number) || (f64IsNan(first.number) && f64IsNan(second.number))));
     return .Ok(boolean(same(first, second)));
   }
+  if (eq(method, "propertyIsEnumerable")) {
+    if (nullish(receiver)) return .Ok(vm.fail(.TypeError));
+    if (receiver.tag == .Native) receiver = try nativeProperties(vm,receiver);
+    key := first.tag == .Symbol ? first : try asString(vm,first);
+    if (!(try own(vm,receiver,key))) return .Ok(boolean(false));
+    if (reference(receiver)) {
+      index := vm.field(receiver,key);
+      fields := vm.objects.asSlice()[receiver.id].fields.asSlice();
+      if (index < fields.len) return .Ok(boolean(!fields[index].has(HIDDEN)));
+    }
+    return .Ok(boolean(!(key.tag == .String && vm.name(key,"length"))));
+  }
   if (eq(method, "hasOwnProperty")) {
     yes := try own(vm, receiver, first);
     return .Ok(boolean(yes));
@@ -3534,6 +3623,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return .Ok(arr);
   }
   if (eq(method,"getOwnPropertySymbols")) {
+    if (first.tag == .Native) first = try nativeProperties(vm,first);
     if (nullish(first)) return .Ok(vm.fail(.TypeError));
     result := try vm.make(.Array);
     if (reference(first)) {
@@ -3545,6 +3635,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return .Ok(result);
   }
   if (eq(method, "getOwnPropertyNames") || eq(method, "keys") || eq(method, "values") || eq(method, "entries")) {
+    if (first.tag == .Native) first = try nativeProperties(vm,first);
     if (nullish(first)) return .Ok(vm.fail(.TypeError));
     result := try vm.make(.Array);
     names := eq(method,"getOwnPropertyNames");
@@ -3599,6 +3690,20 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     }
     return .Ok(result);
   }
+  if (first.tag == .Native && named(method,"isFrozen isSealed freeze seal")) {
+    table := try nativeProperties(vm,first);
+    if (eq(method,"isFrozen")) return .Ok(boolean(vm.objects.asSlice()[table.id].frozen));
+    if (eq(method,"isSealed")) return .Ok(boolean(vm.objects.asSlice()[table.id].sealed));
+    frozen := eq(method,"freeze");
+    vm.objects.asMutSlice()[table.id].sealed = true;
+    if (frozen) vm.objects.asMutSlice()[table.id].frozen = true;
+    fields := vm.objects.asMutSlice()[table.id].fields.asMutSlice();
+    for (i: usize = 0; i < fields.len; i++) {
+      fields[i].attributes |= PERMANENT;
+      if (frozen && !fields[i].accessor) fields[i].attributes |= READ_ONLY;
+    }
+    return .Ok(first);
+  }
   if (eq(method, "isFrozen")) return .Ok(boolean(!reference(first) || vm.objects.asSlice()[first.id].frozen));
   if (eq(method, "isSealed")) return .Ok(boolean(!reference(first) || vm.objects.asSlice()[first.id].sealed));
   if (eq(method, "freeze") || eq(method, "seal")) {
@@ -3609,6 +3714,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return .Ok(first);
   }
   if (eq(method, "getOwnPropertyDescriptor")) {
+    if (first.tag == .Native) first = try nativeProperties(vm,first);
     if (nullish(first)) return .Ok(vm.fail(.TypeError));
     if (!(try own(vm,first,second))) return .Ok(undefined());
     out := try vm.make(.Object);
@@ -3634,6 +3740,13 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method, "defineProperty")) {
     desc := vm.arg(args, argc, 2);
+    if (first.tag == .Native) {
+      table := try nativeProperties(vm,first);
+      if (vm.objects.asSlice()[table.id].sealed && !(try own(vm,table,second)))
+        return .Ok(vm.fail(.TypeError));
+      try defineProperty(vm,table,second,desc);
+      return .Ok(first);
+    }
     return defineProperty(vm, first, second, desc);
   }
   if (eq(method, "getPrototypeOf") && reference(first)) return .Ok(vm.objects.asSlice()[first.id].proto.value());
@@ -4268,6 +4381,11 @@ impl Trace {
     try self.value(vm.completion);
     try self.value(vm.message);
     try self.value(vm.thrown);
+    for (i: usize = 0; i < vm.natives.len(); i++) {
+      entry := vm.natives.asSlice()[i];
+      try self.value(entry.key.value());
+      try self.value(item(.Object,entry.object));
+    }
     for (i: usize = 0; i < roots.len; i++) try self.value(roots[i]);
     for (i: usize = 0; i < vm.stack.len(); i++) try self.value(vm.stack.asSlice()[i]);
     if (vm.frames.len() != 0) try self.frame(vm,0);

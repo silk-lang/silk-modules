@@ -1,6 +1,6 @@
 # Font parser differential harness
 
-The standalone Vel CLI implements the directory, core table, layout graph, variation, AAT, CFF and model protocols in [Silk’s font dump specification](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/docs/dump-format.md). Build and run it from the repository root.
+The standalone Vel CLI implements the directory, core table, layout graph, variation, AAT, CFF, model and phase 2 protocols in [Silk’s font dump specification](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/docs/dump-format.md). Build and run it from the repository root.
 
 ```sh
 mkdir -p build
@@ -13,6 +13,7 @@ build/font-parse-test-harness --variations fonts/fixtures/RobotoFlex.subset.ttf
 build/font-parse-test-harness --aat build/fonts/aat/one.ttc
 build/font-parse-test-harness --cff fonts/fixtures/Cantarell.subset.otf
 build/font-parse-test-harness --model fonts/fixtures/RobotoFlex.subset.ttf
+build/font-parse-test-harness --phase2 fonts/fixtures/ColrV1.ttf
 build/font-parse-test-harness --metrics fonts/fixtures/NotoSansCJK.subset.otf
 ```
 
@@ -25,6 +26,7 @@ build/font-parse-test-harness --metrics fonts/fixtures/NotoSansCJK.subset.otf
 | `--aat` | Format 5. Variation fields plus morx, mort, kerx, kern, trak, ankr, feat and ltag. |
 | `--cff` | Format 6. Format 5 fields plus CFF and CFF2 dictionaries, subfonts, names, encodings, widths and control bounds. |
 | `--model` | Format 7. Format 6 fields plus layout intersections, character maps, names and global and glyph metrics. |
+| `--phase2` | Format 8. Format 7 observations plus baseline, device, metadata, color, bitmap, variable composite and math tables. |
 | `--metrics` | Vel’s `vel-metrics` extension to the directory protocol. Includes format 2’s non-cmap tables and adds `vhea`, `VHEA`, `vmtx` and `VMTX`. |
 
 Output consists of LF-terminated key/value lines. Parse errors are part of the dump. A malformed collection face does not prevent later faces from being visited. The CLI exits with 0 for a complete dump including parse errors and 2 for usage or I/O failure. It buffers writes in 64 KiB chunks.
@@ -40,6 +42,8 @@ The AAT dump includes OpenType and Apple kerning pairs, typed lookups, state mac
 The CFF dump follows the top, font and private dictionaries and the global and local subroutine indexes. It preserves raw bytes and offsets alongside [decoded DICT entries](../cff_dict.vel). It resolves string IDs in both directions and evaluates each subfont and glyph at the same four locations as the variation dump. [Control bounds](../cff_bounds.vel) include cubic handles and apply the font matrices. Widths and bounds use signed 16.16 values. The reader supports up to 64 normalized axes. Semantic INDEX and glyph probes cover up to 65,536 items plus the next index. The evaluator reads hint values without fitting outlines to a grid. Deprecated arithmetic, storage and stack operators remain unsupported.
 
 The model dump adds empty, sparse and consecutive glyph queries to each distinct coverage and class node. It checks [character mapping](../charmap.vel) and encoding cursors against scalar lookups and records both indexed and sequential [glyph names](../glyph_names.vel). [Global and glyph metrics](../model_metrics.vel) use the base outlines. Exact measurements retain signed 48.16 bits. The 16 ppem observations retain IEEE binary32 and signed 26.6 bits. The default instance uses an empty coordinate list. Variable fonts add three nonzero locations with up to 64 active axes. The harness caps mapping cursors at 1,114,112 entries and indexed glyphs and name cursors at 65,536, with additional glyph boundary observations.
+
+Format 8 adds BASE, gasp, hdmx, STAT, meta, cvar, CPAL, SVG, DSIG, sbix, CBDT, CBLC, EBDT, EBLC, COLR, VARC and MATH. The [paint traversal](paints.vel) resolves gradients, transforms, clips, composites and the item variation store. Additional queries inspect [bitmap strike locations and payloads](../bitmap_strike.vel), [math constants, device corrections and kerning bands](../math_table.vel), and [variable composite components, transforms and sparse region scalars](../varc.vel). The model still selects base outlines.
 
 ## Verification
 
@@ -63,8 +67,10 @@ Use `python3 fonts/parse_harness/check.py --cff-only` to run format 6 independen
 
 Use `python3 fonts/parse_harness/check.py --model-only` for all 14 bundled fonts and [format 7 digests](model.sha256), totaling 1,411,946 lines per backend. Add `--model-source ../modules/lib/fonts` to compare 17 original OpenType fixtures from the upstream model suite against [105,931 more lines](model-source.sha256). The cases include name-only and symbol fonts, negative variation advances, vertical metrics, compound outlines and variable CFF2.
 
-The pinned Silk driver defaults to bitmap and color sources in format 9. When building a reference, the checker selects Silk’s public `GlyphSourceOrder.baseOutlines()` in the temporary model driver to reproduce format 7. With an existing default-order reference, the four sbix, CBDT and COLR fixtures use their frozen base-outline digests. Use `--build-reference ../modules/lib/fonts` to compare every field directly or refresh all model digests.
+Use `python3 fonts/parse_harness/check.py --phase2-only` for [format 8 digests](phase2.sha256) on the 14 bundled fonts, totaling 1,413,076 lines per backend. Add `--phase2-source ../modules/lib/fonts` for [16 original source cases](phase2-source.sha256), with 139,775 additional lines. Three standalone tables use a single-table sfnt container. These cases cover the available standard fonts and tables. There are no dedicated hdmx or DSIG examples in this set.
+
+The pinned Silk driver defaults to bitmap and color sources in format 9. When building a reference, the checker selects Silk’s public `GlyphSourceOrder.baseOutlines()` in the temporary model driver to reproduce formats 7 and 8. With an existing default-order reference, the four bundled sbix, CBDT and COLR fixtures and the optional phase 2 source cases use their frozen base-outline digests. Use `--build-reference ../modules/lib/fonts` to compare every field directly or refresh all model digests.
 
 For 3,654 more probes from the pinned Silk checkout, pass `--variation-source ../modules/lib/fonts`. The checker cuts tables at each short prefix and samples longer inputs at regular intervals, then compares [frozen digests](variation-prefixes.sha256). Use the same flag with `--reference` or `--build-reference` for direct comparison.
 
-The reference currently emits format 9. The checker selects only the declared table families, expands shared cmap references into the independent records expected by format 2, and preserves every generated field and handwritten observation within that scope. It rejects process failures, truncation and traversal-limit markers. The format 3 comparison preserves all node IDs and shared references. Formats 4 through 7 renumber nodes around table families that appeared after VORG in later versions. The checker rejects unresolved references and duplicate IDs. Formats 8 and 9, including additional table families and model source selection, remain outside this comparison.
+The reference currently emits format 9. The checker selects only the declared table families, expands shared cmap references into the independent records expected by format 2, and preserves every generated field and handwritten observation within that scope. It rejects process failures, truncation and traversal-limit markers. The format 3 comparison preserves all node IDs and shared references. Formats 4 through 7 renumber nodes around table families that appeared after VORG in later versions. The checker rejects unresolved references and duplicate IDs. Format 8 keeps all node IDs. Format 9’s default source selection and additional model probes remain outside this comparison.

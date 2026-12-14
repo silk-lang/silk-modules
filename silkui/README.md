@@ -65,6 +65,14 @@ The [runtime](runtime.vel) keeps input state and copies event payloads into a re
 
 `setOverflow` or `applyCss` enables clipping, scrolling and overscroll containment independently on each axis. Scroll extents come from direct child border boxes. `scrollTo`, `reveal` and `Runtime.pan` move the published descendant bounds without a new layout pass. Wheel input and touch panning chain residual movement to ancestors. Touch IDs get distinct pointer IDs starting at 2. The runtime honors CSS touch-action direction masks, cancels captured pointers when panning takes over, and estimates release speed from a rolling sample history. Use `Runtime.advance` once per frame while `animating()` is true. The fling integrates exponential decay over the actual frame interval. `Host.feed` handles this for frame events. Virtual lists retain their separate list controller.
 
+### Clipboard decisions
+
+For simple hosts, `Runtime.dispatch` handles a whole shortcut, menu command or plain text paste at once. Hosts with independent event handlers can use `beginClipboard(tree,input)` for a shortcut, menu command or plain text response. It returns false for unrelated input. For a rich paste response, call `beginPaste(tree,id,text,html,image)`. Read the plain text with `runtime.text(record.value)`, HTML with `runtime.pasteHtml(record)` and image bytes with `runtime.pasteImage(record)`. The runtime copies the data and inserts only plain text by default.
+
+While `clipboardPending()` is true, process the queued records and host requests, then call `finishClipboard(tree,prevented)` with that step's decision. A step with no listener can continue with `false`. You can call `clear()` after reading a batch. The pending text survives clearing the records, so each step can decide separately. Drain the final records and requests after the loop.
+
+Preventing a shortcut suppresses the command. Preventing a cut suppresses the clipboard write and deletion. Preventing its subsequent `BeforeInput` keeps the clipboard write and leaves the selection intact. A changed focus, deleted field, replaced value or new selection invalidates an outstanding edit decision. See [the clipboard checks](browser/editing_tests.vel). The window adapter currently transfers plain text.
+
 ## Shaping and text layout
 
 The optional [UI text module](TEXT.md) handles real font metrics, fallback, styled spans, bidirectional shaping, Unicode wrapping, justification and cluster geometry. Its [mask cache](text_mask.vel) prepares glyphs for the retained painter. Supply the resulting measurements and masks when updating the tree.

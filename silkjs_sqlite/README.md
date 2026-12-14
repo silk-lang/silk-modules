@@ -49,6 +49,20 @@ By default only `:memory:` may be opened. The provider denies additional attachm
 - `serialize` and `deserialize` copy a database image for a selected schema. A successful deserialization invalidates existing statements and sessions. `createSession` supports table selection, changesets, patchsets and cleanup. `applyChangeset` accepts JS filter and conflict callbacks. `backup` copies a database to a file with configurable page count per step and returns the total page count. A progress callback receives `totalPages` and `remainingPages` after intermediate steps.
 - SQLite errors surface as catchable JS objects with `code`, `errcode`, `errstr` and `message`. The bridge validates handle identities against per-run tables. Closing a database invalidates its children.
 
+## Changeset transfers
+
+The CLI returns an independent Uint8Array for each changeset and patchset.
+A standalone engine without the binary prelude continues to get byte arrays.
+`applyChangeset` copies the selected byte range before calling SQLite.
+A filter or conflict callback can transfer the source ArrayBuffer through
+[structured cloning](../silkjs_clone/) without invalidating the in-progress
+operation. Re-entering SQLite in either callback raises `ERR_INVALID_STATE`.
+The original database remains available after callback errors.
+
+Use `python3 ../silkjs_clone/check.py ../silkjs_runtime/.vel-cache/out/silkjs --modules ../../modules`
+to run the [local changeset checks](changes.cjs) and the upstream SilkJS
+conflict-callback fixture against Node 24.
+
 ## Remaining differences
 
 The VM uses ordinary byte arrays for blobs and database images. The provider converts them directly into SQLite-owned buffers in a single pass, but the JS arrays can consume substantially more memory than typed arrays. Backup runs synchronously and does not schedule retries when the database is busy. JS callbacks cannot re-enter the native provider. Full Node argument validation, exact error subclasses, extension loading, diagnostics tracing, tagged template stores and the separate web storage wrapper remain outside this port. There is no cross-runtime performance measurement yet.

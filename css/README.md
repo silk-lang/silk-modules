@@ -111,6 +111,10 @@ A failing parse returns `.None` and leaves the cursor unchanged. Unused storage 
 
 A fixed maximum with a content minimum, such as `minmax(min-content, 56px)`,
 uses intrinsic contributions before distributing remaining space.
+`min-content` and `max-content` tracks use the corresponding intrinsic width.
+`minmax(auto, 15px)` caps the automatic minimum at the fixed maximum.
+`fit-content(30px)` clamps growth to the supplied length while retaining
+the automatic minimum. Percentage arguments to `fit-content()` are unsupported.
 
 For named lines and rectangular `grid-template-areas`, use
 `box.styleWithTracks` for the grid and load its cascade into a reusable

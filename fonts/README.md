@@ -35,7 +35,9 @@ Use `fonts.parse.parseModel(data, index)` for table queries on a complete face o
 - [`GlyphNameMap.new(&font)`](glyph_names.vel) exposes stored PostScript or CFF names, iteration and a reverse index. `GlyphNameIndex.get` returns the first glyph with the full stored name. Display names fit in 63 UTF-8 bytes.
 - [`GlyphMetrics.new(allocator, font, coords)`](model_metrics.vel) shares global measurements, a point buffer and the selected CFF subfont across glyphs. `view.glyph(id)` returns exact signed 48.16 values and supports `scaledF32(ppem)` and `scaled26Dot6(ppem)`. Model heights and vertical advances use positive magnitudes. An absent outline and an empty outline have distinct representations.
 
-The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation, AAT, CFF/CFF2 and model dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
+The parser also exposes [embedded bitmap locations and payloads](bitmap_strike.vel), [math constants and kerning](math_table.vel), and [variable composite components and transforms](varc.vel). The components reference packed axis values, conditions and variation indexes in the original font.
+
+The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation, AAT, CFF/CFF2, model and phase 2 dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
 
 ## Generate fixtures and run the parser benchmarks
 

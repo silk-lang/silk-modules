@@ -98,6 +98,19 @@ def corpus(binary, root, baseline, runs):
     args = ["-q", "-T", "1", "-v", "-n", "-f"]
     expect(invoke(binary, root, args + files), ("", ""))
     print("Six Test262 arithmetic scripts passed against the checkout's own harness")
+    methods = [f"Array/prototype/{name}" for name in
+               ("join", "push", "pop", "splice", "includes", "map", "slice")]
+    methods.extend(("Object/is", "Math/max", "JSON/stringify", "String/prototype/replace"))
+    descriptors = [f"test/built-ins/{method}/{prop}.js"
+                   for method in methods for prop in ("length", "name")]
+    descriptors.append("test/built-ins/Array/isArray/name.js")
+    with tempfile.TemporaryDirectory() as temp:
+        conf = Path(temp) / "descriptor.conf"
+        conf.write_text("[config]\nstyle=new\nfeatures=Array.prototype.includes\n")
+        options = ["-q", "-T", "1", "-v", "-c", conf, "-f", *descriptors]
+        expect(invoke(binary, root, options, ledger=True),
+               ("", f"Native runner ledger: threads=1 runtimes={len(descriptors)} live=0 bytes=0\n"))
+    print(f"{len(descriptors)} Test262 propertyHelper descriptor scripts passed")
     if not baseline:
         return
     batch = files * 30

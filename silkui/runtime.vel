@@ -10,12 +10,14 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.math.single { exp, sqrt }
 import std.num { f32IsFinite, f64IsFinite }
-import std.text { eq, eqIgnoreAsciiCase }
+import std.text { eq }
+import std.mem.ops { swap }
+pub import silkui.clipboard { Command }
+import silkui.clipboard as clip
 
 pub enum Button : u8 { Primary, Auxiliary, Secondary, Back, Forward }
 pub enum PointerType : u8 { Mouse, Pen, Touch }
 pub enum Phase : u8 { Start, Move, End, Cancel }
-pub enum Command : u8 { Cut, Copy, Paste, SelectAll, Undo, Redo }
 pub enum Request : u8 { Close, Back, Forward }
 pub enum HostAction : u8 { WriteClipboard, ReadClipboard, ShowEditMenu }
 
@@ -77,6 +79,7 @@ pub struct Record {
   pub detail: u32,
   pub deltaX: f32,
   pub deltaY: f32,
+  formats: u32,
   pub key: Span,
   pub code: Span,
   pub repeat: bool,
@@ -176,6 +179,8 @@ pub owned struct Runtime {
   queue: Vec<Record>,
   requests: Vec<HostRequest>,
   bytes: ByteBuf,
+  formats: Vec<clip.Formats>,
+  pending: clip.Pending,
   editors: Vec<Field>,
   previous: Vec<LastBox>,
   path: Vec<u32>,
@@ -195,6 +200,7 @@ pub owned struct Runtime {
 impl Runtime {
   pub fn make(a: AllocRef) -> Self {
     r: Runtime = { .alloc = a, .queue = Vec<Record>.new(a), .requests = Vec<HostRequest>.new(a),
+      .formats=Vec<clip.Formats>.new(a), .pending=clip.Pending.make(a),
       .bytes = ByteBuf.new(a), .editors = Vec<Field>.new(a), .previous = Vec<LastBox>.new(a),
       .path = Vec<u32>.new(a), .hoverId = NONE, .focusId = NONE,
       .touches = Vec<Finger>.new(a), .nextPointer = 2 };
@@ -209,8 +215,21 @@ impl Runtime {
     return self.bytes.asStr()[span.start..span.start + span.length];
   }
 
+  // Rich paste payloads use an optional side table. Ordinary pointer and
+  // keyboard records pay no per-event storage or binary copying cost.
+  pub fn pasteHtml(self: &Self, event: Record) -> str {
+    if (event.kind!=.Paste || event.formats==0 || event.formats>self.formats.len()) return "";
+    return self.formats.asSlice()[event.formats-1].html.asStr();
+  }
+
+  pub fn pasteImage(self: &Self, event: Record) -> &[u8] {
+    if (event.kind!=.Paste || event.formats==0 || event.formats>self.formats.len()) return self.bytes.asBytes()[..0];
+    return self.formats.asSlice()[event.formats-1].image.asBytes();
+  }
+
   pub fn clear(self: &mut Self) {
     self.queue.clear();
+    if (!self.formats.isEmpty()) self.formats.clear();
     self.requests.clear();
     self.bytes.clear();
   }
@@ -336,6 +355,11 @@ impl Runtime {
 
   fn edit(self: &mut Self, tree: &Tree, id: u32, action: EditAction, value: str,
       prevented: bool) -> Result<bool, AllocError> {
+    return self.applyEdit(tree,id,action,value,prevented,false);
+  }
+
+  fn applyEdit(self: &mut Self, tree: &Tree, id: u32, action: EditAction, value: str,
+      prevented: bool, previewed: bool) -> Result<bool, AllocError> {
     if (id == NONE || id != tree.focused()) return .Ok(false);
     i := match try self.ensure(tree, id) { .Some(idx) => idx, .None => { return .Ok(false); }, };
     before := self.editors.asSlice()[i].editor.selection();
@@ -345,7 +369,7 @@ impl Runtime {
     if (result == Outcome.Ignored || result == Outcome.Invalid)
       return .Ok(composing && !self.editors.asSlice()[i].editor.composing());
     e := &self.editors.asSlice()[i].editor;
-    if ((result == Outcome.BeforeInput || result == Outcome.Input) && tree.listens(id, EventKind.BeforeInput)) {
+    if (!previewed && (result == Outcome.BeforeInput || result == Outcome.Input) && tree.listens(id, EventKind.BeforeInput)) {
       event := record(EventKind.BeforeInput, id);
       event.selection = before;
       event.revision = revision;
@@ -373,28 +397,40 @@ impl Runtime {
     return .Ok(true);
   }
 
+  fn writeSelection(self: &mut Self, tree: &Tree, id: u32, index: usize, cut: bool) -> Result<bool,AllocError> {
+    if (tree.pathPrevents(id, cut ? ev.PREVENT_CUT : ev.PREVENT_COPY)) return .Ok(false);
+    if (cut && self.editors.asSlice()[index].editor.config.readOnly) return .Ok(false);
+    selected := self.editors.asSlice()[index].editor.selected();
+    if (selected.len == 0) return .Ok(false);
+    req: HostRequest = { .action = HostAction.WriteClipboard, .target = id, .generation = self.editors.asSlice()[index].generation };
+    req.value = try self.save(selected);
+    return self.requests.push(req);
+  }
+
+  fn requestPaste(self: &mut Self, tree: &Tree, id: u32) -> Result<bool,AllocError> {
+    if (tree.pathPrevents(id,ev.PREVENT_PASTE)) return .Ok(false);
+    req: HostRequest = { .action = HostAction.ReadClipboard, .target = id, .generation = generation(tree, id) };
+    return self.requests.push(req);
+  }
+
   fn command(self: &mut Self, tree: &Tree, command: Command, prevented: bool) -> Result<bool, AllocError> {
     id := tree.focused();
     index := match try self.ensure(tree, id) { .Some(i) => i, .None => { return .Ok(false); }, };
+    return self.commandAt(tree,id,index,command,prevented);
+  }
+
+  fn commandAt(self: &mut Self,tree: &Tree,id: u32,index: usize,command: Command,prevented: bool)
+      -> Result<bool,AllocError> {
     if (command == Command.Copy || command == Command.Cut) {
       cut := command == Command.Cut;
       kind := cut ? EventKind.Cut : EventKind.Copy;
       try self.send(tree, record(kind, id));
-      if (prevented || tree.pathPrevents(id, cut ? ev.PREVENT_CUT : ev.PREVENT_COPY)) return .Ok(false);
-      if (cut && self.editors.asSlice()[index].editor.config.readOnly) return .Ok(false);
-      selected := self.editors.asSlice()[index].editor.selected();
-      if (selected.len == 0) return .Ok(false);
-      req: HostRequest = { .action = HostAction.WriteClipboard, .target = id, .generation = generation(tree, id) };
-      req.value = try self.save(selected);
-      try self.requests.push(req);
+      if (prevented || !try self.writeSelection(tree,id,index,cut)) return .Ok(false);
       if (cut) return self.edit(tree, id, EditAction.Cut, "", false);
       return .Ok(true);
     }
     if (prevented) return .Ok(false);
-    if (command == Command.Paste) {
-      req: HostRequest = { .action = HostAction.ReadClipboard, .target = id, .generation = generation(tree, id) };
-      return self.requests.push(req);
-    }
+    if (command == Command.Paste) return self.requestPaste(tree,id);
     primary := self.editors.asSlice()[index].editor.config.keymap == Keymap.Mac ? ev.MOD_META : ev.MOD_CONTROL;
     input: Key = { .key = command == Command.SelectAll ? "a" : "z", .modifiers = primary };
     if (command == Command.Redo) input.modifiers |= ev.MOD_SHIFT;
@@ -414,8 +450,10 @@ impl Runtime {
     composing := input.composing;
     primary := ev.platformPrimary();
     macInput := false;
-    match self.editor(tree, id) {
-      .Some(e) => {
+    field := self.editorIndex(tree,id);
+    match field {
+      .Some(i) => {
+        e := &self.editors.asSlice()[i].editor;
         if (e.composing()) composing = true;
         macInput=e.config.keymap==Keymap.Mac;
         primary=macInput ? ev.MOD_META : ev.MOD_CONTROL;
@@ -433,18 +471,16 @@ impl Runtime {
       event.point.modifiers = input.modifiers;
       event.repeat = input.repeat;
       event.composing = composing;
-      try self.send(tree, event);
+      event.generation=generation(tree,id);
+      try self.queue.push(event);
     }
     if (prevented || tree.pathPreventsKey(id, input.key, input.code, input.modifiers, composing, ev.platformPrimary())) return .Ok(false);
     if (!input.up && !composing) {
-      if (!macInput && input.modifiers==ev.MOD_SHIFT) {
-        if (eq(input.key, "Insert")) return self.command(tree, Command.Paste, false);
-        if (eq(input.key, "Delete")) return self.command(tree, Command.Cut, false);
-      }
-      if ((input.modifiers & primary) != 0) {
-        if (eqIgnoreAsciiCase(input.key, "c")) return self.command(tree, Command.Copy, false);
-        if (eqIgnoreAsciiCase(input.key, "x")) return self.command(tree, Command.Cut, false);
-        if (eqIgnoreAsciiCase(input.key, "v")) return self.command(tree, Command.Paste, false);
+      if let .Some(command)=clip.shortcut(primary==ev.MOD_META,input.key,input.modifiers) {
+        if (id!=tree.focused()) return .Ok(false);
+        // Nothing mutates the tree or editor table during key dispatch.
+        if let .Some(index)=field { return self.commandAt(tree,id,index,command,false); }
+        return self.command(tree,command,false);
       }
       if (eq(input.key, "Escape")) return self.request(tree, Request.Close);
       if (!macInput && input.modifiers == ev.MOD_ALT && eq(input.key, "ArrowLeft")) return self.request(tree, Request.Back);
@@ -890,6 +926,7 @@ impl Runtime {
           event.value = try self.save(value);
           try self.send(tree, event);
         }
+        if (value.len==0) return .Ok(false);
         return self.edit(tree, id, EditAction.Paste(value), value, prevented);
       },
       .Edit(command) => { return self.command(tree, command, prevented); },
@@ -995,5 +1032,137 @@ impl Runtime {
     if (!tree.listens(event.target, event.kind)) return .Ok(.None);
     event.generation = generation(tree, event.target);
     return .Ok(.Some(event));
+  }
+
+  // A host may drain events (and call clear) after each step. Pending paste
+  // text lives outside the event arena until beforeinput has been decided.
+  pub fn clipboardPending(self: &Self) -> bool { return self.pending.stage!=.Idle; }
+
+  fn armClipboard(self: &mut Self,tree: &mut Tree,id: u32,command: Command) -> Result<bool,AllocError> {
+    if (self.clipboardPending() || id==NONE || id!=tree.focused() || !tree.enabled(id)) return .Ok(false);
+    try self.syncFocus(tree);
+    index := match try self.ensure(tree,id) { .Some(i)=>i, .None=>{return .Ok(false);}, };
+    field := &self.editors.asSlice()[index];
+    self.pending.target=id;
+    self.pending.generation=field.generation;
+    self.pending.version=field.version;
+    self.pending.command=command;
+    self.pending.blocked=false;
+    self.pending.value.clear();
+    return .Ok(true);
+  }
+
+  fn commandEvent(self: &mut Self,tree: &Tree) -> Result<bool,AllocError> {
+    cmd := self.pending.command;
+    target := self.pending.target;
+    if (cmd!=.Paste) try self.send(tree,record(cmd==.Cut ? EventKind.Cut : EventKind.Copy,target));
+    self.pending.stage=.CommandEvent;
+    return .Ok(true);
+  }
+
+  pub fn beginPaste(self: &mut Self,tree: &mut Tree,id: u32,value: str,html: str,image: &[u8])
+      -> Result<bool,AllocError> {
+    if (!try self.armClipboard(tree,id,.Paste)) return .Ok(false);
+    try self.pending.value.pushStr(value);
+    if (tree.listens(id,.Paste)) {
+      event := record(.Paste,id);
+      event.value=try self.save(value);
+      if (html.len!=0 || image.len!=0) {
+        formats: clip.Formats = {try ByteBuf.fromStr(self.alloc,html),try ByteBuf.fromSlice(self.alloc,image)};
+        try self.formats.push(formats);
+        event.formats=(u32)self.formats.len();
+      }
+      try self.send(tree,event);
+    }
+    self.pending.stage=.Paste;
+    return .Ok(true);
+  }
+
+  // Returns false for non-clipboard input. Use dispatch for those events.
+  pub fn beginClipboard(self: &mut Self,tree: &mut Tree,input: Input) -> Result<bool,AllocError> {
+    if (self.clipboardPending()) return .Ok(false);
+    id := tree.focused();
+    match input {
+      .KeyEvent(k)=>{
+        if (k.up || k.composing) return .Ok(false);
+        mac := ev.platformPrimary()==ev.MOD_META;
+        if let .Some(e)=self.editor(tree,id) {
+          if (e.composing()) return .Ok(false);
+          mac=e.config.keymap==.Mac;
+        }
+        cmd := match clip.shortcut(mac,k.key,k.modifiers) { .Some(c)=>c, .None=>{return .Ok(false);}, };
+        if (!try self.armClipboard(tree,id,cmd)) return .Ok(false);
+        if let .Some(event)=try self.preview(tree,input) { try self.send(tree,event); }
+        self.pending.blocked=tree.pathPreventsKey(id,k.key,k.code,k.modifiers,false,ev.platformPrimary());
+        self.pending.stage=.Key;
+        return .Ok(true);
+      },
+      .Edit(cmd)=>{
+        if (cmd!=.Copy && cmd!=.Cut && cmd!=.Paste) return .Ok(false);
+        if (!try self.armClipboard(tree,id,cmd)) return .Ok(false);
+        return self.commandEvent(tree);
+      },
+      .Paste(target,value)=>{
+        empty: [1]u8 = {};
+        return self.beginPaste(tree,target,value,"",empty[..0]);
+      },
+      _=>{return .Ok(false);},
+    };
+  }
+
+  fn beforeClipboardEdit(self: &mut Self,tree: &Tree,id: u32,index: usize) -> Result<bool,AllocError> {
+    e := &self.editors.asSlice()[index].editor;
+    self.pending.revision=e.revision();
+    self.pending.selection=e.selection();
+    if (tree.listens(id,.BeforeInput)) {
+      event := record(.BeforeInput,id);
+      event.selection=self.pending.selection;
+      event.revision=self.pending.revision;
+      cut := self.pending.command==.Cut;
+      event.inputType=try self.save(cut ? "deleteByCut" : "insertFromPaste");
+      if (self.pending.command==.Paste) {
+        event.value={self.bytes.len(),self.pending.value.len()};
+        try self.bytes.pushStr(self.pending.value.asStr());
+      }
+      try self.send(tree,event);
+    }
+    self.pending.stage=.BeforeInput;
+    return .Ok(true);
+  }
+
+  // A prevented key never generates a command. A prevented cut never writes.
+  // Preventing its beforeinput preserves the text after the clipboard write.
+  pub fn finishClipboard(self: &mut Self,tree: &Tree,prevented: bool) -> Result<bool,AllocError> {
+    stage := self.pending.stage;
+    self.pending.stage=.Idle;
+    id := self.pending.target;
+    if (stage==.Idle || prevented || self.pending.blocked || id!=tree.focused() || !tree.enabled(id)) return .Ok(false);
+    index := match self.editorIndex(tree,id) { .Some(i)=>i, .None=>{return .Ok(false);}, };
+    field := &self.editors.asSlice()[index];
+    if (field.generation!=self.pending.generation || field.version!=self.pending.version) return .Ok(false);
+    cmd := self.pending.command;
+    if (stage==.Key && cmd!=.Paste) return self.commandEvent(tree);
+    if (stage==.CommandEvent || stage==.Key) {
+      if (cmd==.Paste) return self.requestPaste(tree,id);
+      if (!try self.writeSelection(tree,id,index,cmd==.Cut)) return .Ok(false);
+      if (cmd==.Copy) return .Ok(true);
+      return self.beforeClipboardEdit(tree,id,index);
+    }
+    if (stage==.Paste) {
+      if (field.editor.config.readOnly || self.pending.value.len()==0 || tree.pathPrevents(id,ev.PREVENT_PASTE))
+        return .Ok(false);
+      return self.beforeClipboardEdit(tree,id,index);
+    }
+    // A beforeinput listener can replace an editor or move its selection.
+    // Never apply an old decision to the successor or another range.
+    sel := field.editor.selection();
+    if (field.editor.revision()!=self.pending.revision || sel.anchor!=self.pending.selection.anchor ||
+        sel.focus!=self.pending.selection.focus) return .Ok(false);
+    if (cmd==.Cut) return self.applyEdit(tree,id,.Cut,"",false,true);
+    value := ByteBuf.new(self.alloc);
+    swap(&mut self.pending.value,&mut value);
+    result := self.applyEdit(tree,id,.Paste(value.asStr()),value.asStr(),false,true);
+    swap(&mut self.pending.value,&mut value);
+    return result;
   }
 }

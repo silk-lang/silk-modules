@@ -105,11 +105,11 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 611 of 1,027 upstream spec and browser inputs.
-All 611 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 360 match and 350 are
-unsupported. Live Chromium comparisons match 244 of 317 fixtures, differ for
-one and exclude 72. For `grid-absolute-static-fixed-content`, the same input
+The current native adapter accepts 632 of 1,027 upstream spec and browser inputs.
+All 632 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 377 match and 333 are
+unsupported. Live Chromium comparisons match 248 of 317 fixtures, differ for
+one and exclude 68. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with a child of the requested size.
@@ -122,6 +122,9 @@ A source with `text` uses the ancestor's one-based `fontKey` in `fonts`.
 Adjacent text sources share a measured line layout. The adapter accepts
 ASCII and directional marks, tabs, line breaks, text indentation, alignment
 and justification. Fixed inline-block leaves can participate in a text run.
+The adapter can wrap text around one absolutely positioned rectangle
+using `wrapFlow` and isolate a subtree via `wrapThrough: none`.
+It resolves the exclusion position once against the unwrapped tree.
 The source `rects` array reports separate line fragments. The box and
 fragment arrays still describe the generated container, without individually
 shaped text records. Nested inline splitting, general bidi handling,

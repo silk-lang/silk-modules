@@ -2,7 +2,7 @@
 
 The CPU math layer from [Silk gfx/math](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/math/src), using [graphics.math](../graphics/math.vel) for square roots and angles. The timeline lives in [motion](../motion). Math uses value types and stack storage. Scenes and views reuse growable buffers backed by a caller-supplied allocator.
 
-The [standalone math package](../gfx_math/) includes these CPU types and the owned keyframe timeline. Existing `gfx` imports stay available.
+The [standalone math package](../gfx_math/) includes these CPU types and the owned keyframe timeline. The [scene](../gfx_scene/) and [render](../gfx_render/) packages share these types. Existing `gfx` imports stay available.
 
 ## Project a point and pick a box
 
@@ -31,7 +31,7 @@ fn main() -> i32 {
 
 ## Preparing frames
 
-The [scene](scene.vel), [sprite stage](stage.vel), [raycaster](raycaster.vel) and [view](view.vel) port the CPU portions of [Silk gfx/scene](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/scene/src) and `gfx/render/src/view.silk`. Keep the allocator alive as long as any of the owned values. Import `Vec` from `std.collections.vec` when calling vector methods directly on a view.
+The [scene](../gfx_scene/scene.vel), [sprite stage](../gfx_scene/stage.vel), [raycaster](../gfx_scene/raycaster.vel) and [view](../gfx_render/view.vel) port the CPU portions of [Silk gfx/scene](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/scene/src) and `gfx/render/src/view.silk`. Keep the allocator alive as long as any of the owned values. Import `Vec` from `std.collections.vec` when calling vector methods directly on a view.
 
 - Create a `Scene3D.make(alloc)` and `RenderView.make(alloc, width, height)`. Set `scene.camera` to a perspective or orthographic `Camera3D`. Use `createNode` with local transforms. Node and material handles are local to the creating scene, with no deletion or slot reuse. `setParent` accepts parents created later, rejects cycles and detaches with `NodeHandle.invalid()`. Call `updateWorldTransforms()` before querying world matrices or instance bounds. A clean update returns immediately. A dirty update traverses the tree iteratively in linear time and recomputes only changed branches.
 - Use `addMaterial`, `addMeshInstance` and `addLight` to populate the scene. The host supplies mesh and texture indices and generations. Use a zero generation for unbound resources. `extractView(true, &mut view)` updates transforms, culls hidden and out-of-frustum instances and writes camera data, the first eight lights and the PBR draw list. Passing false disables only the frustum check. Opaque and masked draws precede transparent draws, which sort back-to-front by squared distance with stable ties. Spotlights take the inner and outer cone cosines as one `Vec2`. `computeShadowViewProj` builds an orthographic light matrix around a focus point.
@@ -43,19 +43,19 @@ The [scene](scene.vel), [sprite stage](stage.vel), [raycaster](raycaster.vel) an
 
 ## Loading and animating glTF
 
-[The glTF 2.0 loader](gltf.vel) adapts Silk `scene/src/gltf.silk` and `animation.silk` to a CPU scene. Call `loadGlb(alloc, bytes)` or `loadGltfJson(alloc, json, buffers)`. Supply external buffers by glTF buffer index, including empty placeholders for embedded data URIs. The owned result contains the scene, node handles in file order, selected scene roots, geometries, images and clips. All mesh nodes populate the scene even if the file has several alternative scenes. Each mesh handle indexes a geometry and each texture handle indexes a decoded premultiplied image. Upload these to your renderer separately.
+[The glTF 2.0 loader](../gfx_scene/gltf.vel) adapts Silk `scene/src/gltf.silk` and `animation.silk` to a CPU scene. Call `loadGlb(alloc, bytes)` or `loadGltfJson(alloc, json, buffers)`. Supply external buffers by glTF buffer index, including empty placeholders for embedded data URIs. The owned result contains the scene, node handles in file order, selected scene roots, geometries, images and clips. All mesh nodes populate the scene even if the file has several alternative scenes. Each mesh handle indexes a geometry and each texture handle indexes a decoded premultiplied image. Upload these to your renderer separately.
 
 - Triangle primitives accept indices or sequential vertices, normalized and interleaved attributes, normals, tangents and UV set zero. Missing normals are generated from area-weighted faces. Nodes support local TRS or a decomposable affine matrix. PBR and unlit materials support PNG and JPEG images in buffer views or base64 URIs.
 - Call `asset.seek(clipIndex, seconds, looping)` for deterministic playback. Each seek resets local transforms and morph weights, samples STEP, LINEAR or CUBICSPLINE channels, applies additive morph deltas and four-influence skinning, then refreshes bounds. After manual joint edits call `asset.updateDeformation()`. Both operations use preallocated storage and return false for a noninvertible skinned mesh transform. Rebuild the BVH after animation and use each geometry's `cpuMesh()` for triangle picking.
 - Keep the asset's vectors and handles intact. The loader targets trusted files. Sparse accessors, compressed geometry, other primitive modes, external image paths, additional UV and joint sets, glTF cameras, lights and most extensions are outside this subset. The loader does no network or file I/O.
 
-Call [`buildSampleSkinnedTowerGlb(alloc)`](tower.vel) for an owned in-memory GLB with the original two joints, morph target, checker and animation. It writes into one allocation and needs no filesystem. Its PNG uses Vel's sRGB encoder, so compare decoded data and poses across encoders.
+Call [`buildSampleSkinnedTowerGlb(alloc)`](../gfx_scene/tower.vel) for an owned in-memory GLB with the original two joints, morph target, checker and animation. It writes into one allocation and needs no filesystem. Its PNG uses Vel's sRGB encoder, so compare decoded data and poses across encoders.
 
 Run `vel task check gfx both` and `vel task optimized gfx both` from the repository root. Tests load both the generated asset and [the independent tower fixture](fixtures/skinned-tower.glb) and repeat M3b Gate 15's upright and bent ray casts, cube and tower poses, reverse seek and base64 triangle normals. [The curve fixture](fixtures/curve.gltf) takes a buffer constructed by the test and checks cubic tangent scaling, stepped scale, mirrored matrix decomposition and short buffer rejection.
 
 ## Planning render passes
 
-[RenderGraph](graph.vel) owns the pass descriptions and scratch buffers. Import the surface and external textures, declare transient targets, then append passes with `RenderPass.make(kind, target)` or `RenderPass.image(kind, input, target)`. Add explicit dependencies with `addEdge(before, after)` using zero-based pass indices. [The graph tests](graph_checks.vel) show a complete UI, shadow, scene, bloom, tone mapping and FXAA sequence.
+[RenderGraph](../gfx_render/graph.vel) owns the pass descriptions and scratch buffers. Import the surface and external textures, declare transient targets, then append passes with `RenderPass.make(kind, target)` or `RenderPass.image(kind, input, target)`. Add explicit dependencies with `addEdge(before, after)` using zero-based pass indices. [The graph tests](graph_checks.vel) show a complete UI, shadow, scene, bloom, tone mapping and FXAA sequence.
 
 Use `validateForBackend(backend, views)` to check formats, target handles, duplicate encoders, dependencies and backend restrictions. Validation adds implicit dependencies for target writes and sampled textures. After success, `passOrder()` returns borrowed indices in execution order, breaking ties by insertion index. Revalidate after edits. Call `clear()` to reuse storage. The host translates the validated order into native commands. Automatic execution of the full postprocessing graph remains outstanding.
 

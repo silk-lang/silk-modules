@@ -35,6 +35,7 @@ export async function readBoxes(input) {
     if ('names' in v) return '['+v.names.join(' ')+']';
     if ('span' in v) return 'span '+v.span+(v.name?' '+v.name:'');
     if ('line' in v) return v.line+(v.name?' '+v.name:'');
+    if ('fitContent' in v) return 'fit-content('+value(v.fitContent)+')';
     if ('minmax' in v) return 'minmax('+v.minmax.map(t=>value(t)).join(',')+')';
     if ('repeat' in v) return 'repeat('+v.repeat.count+','+value(v.repeat.tracks)+')';
     return '';

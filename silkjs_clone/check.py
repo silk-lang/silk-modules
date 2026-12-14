@@ -102,7 +102,10 @@ def main():
     if args.modules:
         path = args.modules / "silkjs/modules/runtime/tests/compat.mjs"
         lines = checked(path.read_bytes(), SILK_HASH).splitlines()
-        cases["message-port-event-loop-fairness"] = lines[81].split(chr(96))[1]
+        for index in (81, 83):
+            name = lines[index].split("'")[1]
+            cases[name] = lines[index].split(chr(96))[1]
+        cases["sqlite-changeset-filter"] = (HERE.parent / "silkjs_sqlite/changes.cjs").read_text()
 
     def run(engine, name, source):
         with tempfile.TemporaryDirectory() as scratch:

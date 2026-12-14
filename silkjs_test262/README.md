@@ -27,7 +27,7 @@ for backend in direct llvm; do
 done
 ```
 
-Pass `--test262 /path/to/test262` to also run six arithmetic scripts against the checkout's original harness. The corpus revision used for this sample was `d53ebc8b1931d9f1541e43d59650776e4b766248`. Adding `--baseline /path/to/earlier-runner` measures alternating pairs of 180 variants per process. This comparison measures repeated use of one harness.
+Pass `--test262 /path/to/test262` to also run six arithmetic scripts and 23 built-in method descriptor scripts against the checkout's original harness. The corpus revision used for this sample was `d53ebc8b1931d9f1541e43d59650776e4b766248`. Adding `--baseline /path/to/earlier-runner` measures alternating pairs of 180 variants per process. This comparison measures repeated use of one harness.
 
 The upstream process acceptance suite uses an independently built reference. Set `quickjs` to a checkout of [bellard/quickjs at 7d1c13c5](https://github.com/bellard/quickjs/tree/7d1c13c5d8f8c6b32893786ed35cdcebd88194d2). The published release with the same date has different CLI behavior.
 
@@ -42,6 +42,6 @@ for backend in direct llvm; do
 done
 ```
 
-The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Full Test262 conformance remains open. For example, the pinned `Array.prototype.join` length descriptor test still fails an own-property assertion. The VM has partial built-in descriptors and synchronous await hooks. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, and agent timing. Separate realms, HTMLDDA, agent threads, cross-agent broadcasts and blocking atomics remain incomplete.
+The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Full Test262 conformance remains open. Native methods expose configurable, non-enumerable `length` and `name` fields. Some prototype methods still share native dispatch names across types. Other built-in descriptors and asynchronous scheduling remain partial. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, and agent timing. Separate realms, HTMLDDA, agent threads, cross-agent broadcasts and blocking atomics remain incomplete.
 
 The command follows QuickJS's runner interface and help text. See [LICENSE.quickjs](LICENSE.quickjs).

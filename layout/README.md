@@ -116,7 +116,10 @@ again after changing input units, metrics or whitespace policy.
 Profiles support hanging and per-line indentation, explicit breaks,
 preserved spaces, tabs, alignment and inter-word or inter-character
 justification. A fixed-size `Atomic` unit uses its supplied height as
-its baseline. The RTL option handles reversed placement, override and
+its baseline. With `profile.layoutAround(units, width, exclusion)` a
+rectangular `Exclusion` can divide a line into two fragments, restrict
+wrapping to one side, or move the line below the rectangle. Its bounds
+are relative to the text run. The RTL option handles reversed placement, override and
 Latin or numeric fields. General Unicode bidi resolution and font shaping
 remain the host's responsibility. See [profile_tests.vel](profile_tests.vel)
 for measured clusters and [the harness](harness/state.vel) for integrating
