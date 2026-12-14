@@ -3,14 +3,16 @@
 // is owned, so recording never extends the lifetime of the XML or fonts.
 import svg.edges { Edge }
 import svg.gradient { Brush }
-import svg.raster { paintBrush }
+import svg.raster { paintBrush, paintBinary }
+import svg.pattern_tiles as tiles { Tile, Key }
+import svg.projection { Plane }
 import graphics.blend { Blend, blend }
 import graphics.color
 import graphics.geometry as geometry { Rect, Transform }
 import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 
-pub enum Operation : u8 { Solid, Gradient, Image, Push, Pop }
+pub enum Operation : u8 { Solid, Gradient, Image, Push, Pop, Pattern }
 pub enum UnsupportedSvgFeature : u8 {
   None, Filter, ClipPath, Mask, BlendMode, ProjectiveTransform, NonScalingStroke, RasterImage, RecursionLimit
 }
@@ -30,6 +32,7 @@ pub struct Command {
   pub node: usize,
   pub host: usize,
   pub ignoreHit: bool,
+  pub binary: bool,
 }
 
 pub struct Hit { pub node: usize, pub host: usize }
@@ -60,6 +63,8 @@ pub owned struct DisplayList {
   pub unsupported: UnsupportedSvgFeature,
   pub a: AllocRef,
   pub maxPatternPixels: usize,
+  pub patterns: Vec<Tile>,
+  patternPixels: usize,
 }
 
 fn contains(edges: &[Edge], evenOdd: bool, x: f64, y: f64) -> bool {
@@ -80,7 +85,8 @@ fn contains(edges: &[Edge], evenOdd: bool, x: f64, y: f64) -> bool {
 fn validSurface(list: &DisplayList) -> bool {
   return list.width > 0 && list.height > 0 && list.width <= 16777216 &&
     list.height <= 16777216 && list.height <= 67108864/list.width &&
-    (list.images.len() == 0 || list.images.len() <= list.maxPatternPixels / (list.width*list.height));
+    list.patternPixels <= list.maxPatternPixels &&
+    list.images.len() <= (list.maxPatternPixels-list.patternPixels)/(list.width*list.height);
 }
 
 fn validImage(list: &DisplayList, index: usize) -> bool {
@@ -112,15 +118,26 @@ fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], dept
       src := list.images.asSlice()[cmd.paint].asSlice();
       if (src.len != size) return false;
       for (k: usize = 0; k < size; k++) pixels[k] = color.over(src[k],pixels[k]);
+    } else if (cmd.op == .Pattern) {
+      if (cmd.start > cmd.end || cmd.end > list.edges.len() || cmd.paint >= list.patterns.len()) return false;
+      cell := &list.patterns.asSlice()[cmd.paint];
+      plane: Plane = {};
+      if (!tiles.draw(list.a,pixels,list.width,list.height,list.edges.asSlice()[cmd.start..cmd.end],
+          cmd.evenOdd,cmd.opacity,&cell.key,cell.pixels.asSlice(),&plane)) return false;
     } else if (cmd.op == .Solid || cmd.op == .Gradient) {
       if (cmd.start > cmd.end || cmd.end > list.edges.len()) return false;
       edges := list.edges.asSlice()[cmd.start..cmd.end];
       if (cmd.op == .Gradient) {
         if (cmd.paint >= list.gradients.len() || list.gradients.asSlice()[cmd.paint].count > 64) return false;
-        if (!paintBrush(list.a,pixels,list.width,list.height,edges,&list.gradients.asSlice()[cmd.paint],cmd.evenOdd)) return false;
+        brush := &list.gradients.asSlice()[cmd.paint];
+        if (cmd.binary) {
+          if (!paintBinary(list.a,pixels,list.width,list.height,edges,brush,cmd.evenOdd)) return false;
+        } else if (!paintBrush(list.a,pixels,list.width,list.height,edges,brush,cmd.evenOdd)) return false;
       } else {
         solid: Brush = { .solid = cmd.rgba };
-        if (!paintBrush(list.a,pixels,list.width,list.height,edges,&solid,cmd.evenOdd)) return false;
+        if (cmd.binary) {
+          if (!paintBinary(list.a,pixels,list.width,list.height,edges,&solid,cmd.evenOdd)) return false;
+        } else if (!paintBrush(list.a,pixels,list.width,list.height,edges,&solid,cmd.evenOdd)) return false;
       }
     } else return false;
   }
@@ -130,7 +147,7 @@ fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], dept
 impl DisplayList {
   pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
     out: Self = { .a = a, .maxPatternPixels = 67108864, .width = width, .height = height, .commands = Vec<Command>.new(a),
-      .targets = Vec<Target>.new(a), .hitEdges = Vec<Edge>.new(a),
+      .patterns = Vec<Tile>.new(a), .targets = Vec<Target>.new(a), .hitEdges = Vec<Edge>.new(a),
       .edges = Vec<Edge>.new(a), .gradients = Vec<Brush>.new(a), .images = Vec<Vec<u32>>.new(a) };
     return out;
   }
@@ -162,6 +179,39 @@ impl DisplayList {
       match self.gradients.push(*brush) { .Ok(_) => {}, .Err(_) => { return false; } };
       self.lowering.gradients++;
     }
+    return self.add(cmd);
+  }
+
+  pub fn tile(self: &Self, key: &Key) -> Option<usize> {
+    // Limit lookup work for documents containing many unique patterns.
+    i := self.patterns.len();
+    while (i > 0 && self.patterns.len()-i < 128) {
+      i--;
+      if (self.patterns.asSlice()[i].key.matches(key)) return .Some(i);
+    }
+    return .None;
+  }
+
+  pub fn storeTile(self: &mut Self, key: Key, pixels: Vec<u32>) -> bool {
+    if (!key.valid(pixels.len()) || self.patternPixels > self.maxPatternPixels ||
+        pixels.len() > self.maxPatternPixels-self.patternPixels) return false;
+    cell: Tile = {key,pixels};
+    match self.patterns.push(cell) { .Ok(_) => {}, .Err(_) => { return false; } };
+    self.patternPixels += key.width*key.height;
+    return true;
+  }
+
+  pub fn pattern(self: &mut Self, cmd: Command, edges: &[Edge], evenOdd: bool, opacity: u8, tile: usize) -> bool {
+    if (tile >= self.patterns.len() || edges.len > 16777216 || self.edges.len() > 16777216-edges.len) return false;
+    cmd.start = self.edges.len();
+    cmd.end = cmd.start+edges.len;
+    match self.edges.pushSlice(edges) { .Ok(_) => {}, .Err(_) => { return false; } };
+    cmd.paint = tile;
+    cmd.op = .Pattern;
+    cmd.evenOdd = evenOdd;
+    cmd.opacity = opacity;
+    self.lowering.images++;
+    self.reject(.RasterImage);
     return self.add(cmd);
   }
 
@@ -234,6 +284,7 @@ impl DisplayList {
         continue;
       }
       if (cmd.op == .Push || cmd.ignoreHit) continue;
+      if (cmd.op == .Pattern && cmd.paint >= self.patterns.len()) return .None;
       if (cmd.op == .Image) {
         if (!validImage(self,cmd.paint)) return .None;
         if ((self.images.asSlice()[cmd.paint].asSlice()[pixel]&255) == 0) continue;
