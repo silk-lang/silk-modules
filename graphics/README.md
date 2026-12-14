@@ -2,6 +2,14 @@
 
 This Vel port draws from [Silk graphics](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules), principally `geometry`, `vector`, `codec` and `atlas`. It also adapts the affine and angle algorithms from Silk's standard library under the [Silk license](LICENSE-silk). The [SVG renderer](../svg) and [Gfx math](../gfx) use the same primitives.
 
+## Paths and transforms
+
+[Geometry](geometry.vel) uses SVG column vectors. `multiply(left, right)` applies the right transform first. `rotation` takes radians and `rotate` takes degrees. `Vector` is an alias for `Point`. Use `mapVector` to omit translation. The [4×4 module](transforms.vel) retains perspective until `flattened` reports whether an affine transform suffices.
+
+Use [Path](path.vel) to retain absolute segments, or pass the segment slice from [the SVG parser](svg_geometry.vel) directly to [bounds](bounds.vel) and [markers](markers.vel). Start an owned path with a move. `append` returns `.Ok(false)` for an invalid sequence or a nonfinite coordinate. An allocation error also leaves the previous endpoint and subpath intact. Close resolves to the subpath start. Clearing the path keeps its capacity. Signed radii and rotation in degrees survive storage until [arc resolution](arcs.vel).
+
+The six geometry test files cover all 67 named tests from the pinned Silk package, including malformed input, extreme scales, transformed curve extrema, and marker placement.
+
 ## Draw and encode
 
 ```vel

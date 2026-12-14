@@ -1,5 +1,19 @@
 # Vel module benchmarks
 
+## CPU time at Vel modules 3933618
+
+[The 21-pair run](cpu-3933618.csv) compares 3933618 against 87ca37a on Linux x86-64. Both builds used Vel 37d77e0, `-O3` and logical CPU 2. All 26 paired CPU medians fell. The middle half of the LLVM reverse-order Loom samples spans zero (−5.5% to +3.2%). The other 25 interquartile ranges are below zero. Each run also checked the non-timing output. The comparison predates the latest geometry and fragmentation changes. The React workloads and other comparisons with Silk need independent measurements.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −36.4% | −41.0% |
+| Mark shaping | −12.9% | −16.2% |
+| SVG icon | −32.3% | −42.0% |
+| Unchanged children | −88.2% | −82.5% |
+| Atlas packing | −72.3% | −70.9% |
+| CSS cascade | −16.4% | −7.0% |
+| WOFF1 | −45.3% | −33.7% |
+
 ## CPU time at Vel modules e152450
 
 [The 21-pair run](cpu-e152450.csv) compares an isolated checkout with 87ca37a. Both builds used the same Vel compiler (sources through c8e286b), `-O3`, Linux x86-64 and logical CPU 2. The runner checked the non-timing output each time. Across the 26 workload and backend combinations, 21 paired CPU medians fell. Five rose by 0.2–3.5% in mark shaping and Loom reconciliation. All five interquartile ranges included zero. This measures changes to existing Vel modules. It does not establish parity with Silk or cover the later subgrid and font set additions.
