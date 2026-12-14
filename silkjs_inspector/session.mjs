@@ -4,7 +4,7 @@ import { Script, compileFunction } from 'node:vm'
 import assert from 'node:assert/strict'
 assert.equal(process.features.inspector,true)
 assert.equal(inspector.url(),undefined)
-assert.throws(()=>inspector.open(0),{code:'ERR_INSPECTOR_NOT_ACTIVE'})
+assert.throws(()=>inspector.waitForDebugger(),{code:'ERR_INSPECTOR_NOT_ACTIVE'})
 const session=new Session(),promised=new Promised()
 session.connect()
 promised.connect()

@@ -42,3 +42,26 @@ if args.upstream:
     read(name, '3c6c3b38a3b0cb7731de1b997eeea2556c9b702faf0e3e394933e32f34f255b4')
     run(args.upstream / name, 'inspector native profile consumers passed\n',
         options=('--max-steps', '2000000000'), timeout=180)
+
+    import select
+    import sys
+    startup = 'inspector-startup-smoke.py'
+    transport = 'inspector-transport-smoke.py'
+    websocket = 'inspector-websocket-smoke.cjs'
+    read(startup, '6168100c50f9a820ea8ffc791da25937b8b5bfde201e91fa1c65293078e83f40')
+    read(transport, '8c87d8baea9b662c10ea6106140779648da616613a7029cbcaea39e84aca6714')
+    read(websocket, '9e8c5985cfc0b9ccbdb8090a58b65fef3461e2f227bf214526ca1e9f49aca0b9')
+    subprocess.run([sys.executable, '-B', args.upstream / startup, exe], check=True, timeout=120)
+    with subprocess.Popen([exe, '--max-steps', '2000000000', '--inspect-wait=127.0.0.1:0',
+                           '-e', 'setInterval(()=>{},1000)'], stderr=subprocess.PIPE, text=True) as guest:
+        try:
+            if not select.select([guest.stderr], [], [], 10)[0]:
+                raise TimeoutError('Inspector did not publish an endpoint')
+            address = guest.stderr.readline().strip()
+            if not address.startswith('Debugger listening on ws://127.0.0.1:'):
+                raise RuntimeError(address)
+            subprocess.run([sys.executable, '-B', args.upstream / transport,
+                            address.split()[-1], '--busy', '--pause'], timeout=45, check=True)
+        finally:
+            guest.kill()
+    subprocess.run([exe, args.upstream / websocket, exe], timeout=90, check=True)
