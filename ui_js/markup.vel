@@ -37,8 +37,25 @@ fn attr(out: &mut ByteBuf,name: str,text: str) -> Result<bool,AllocError> {
   return out.push(34);
 }
 
-fn serialize(vm: &VM,node: Value,out: &mut ByteBuf,depth: usize) -> Result<bool,AllocError> {
+// IDs are one-based in the script bridge. Keep the last serialized owner
+// so a removed descendant still invalidates its former document.
+struct Binding { owner: u32, slot: u32, queued: bool }
+
+fn ensure(bindings: &mut Vec<Binding>,id: u32) -> Result<bool,AllocError> {
+  if (id>1048576) return .Err(.Overflow);
+  n:=bindings.len();
+  if (id>=n) try bindings.pushRepeated({},(usize)id+1-n);
+  return .Ok(true);
+}
+
+fn serialize(vm: &VM,node: Value,out: &mut ByteBuf,depth: usize,bindings: &mut Vec<Binding>,root: u32)
+    -> Result<bool,AllocError> {
   if (depth>=128 || out.len()>16777216) return .Err(.Overflow);
+  raw:=vm.getField(node,"_id");
+  if (raw.tag!=.Number || !(raw.number>=1 && raw.number<=1048576)) return .Ok(false);
+  id:=(u32)raw.number;
+  try ensure(bindings,id);
+  bindings.asMutSlice()[id].owner=root;
   if (vm.getField(node,"nodeType").number==3) return escape(out,vm.asText(vm.getField(node,"_data")));
   tag:=vm.asText(vm.getField(node,"localName"));
   if (!validName(tag)) return .Ok(false);
@@ -57,7 +74,7 @@ fn serialize(vm: &VM,node: Value,out: &mut ByteBuf,depth: usize) -> Result<bool,
   if (vm.size(children)==0) return out.pushStr("/>");
   try out.push('>');
   for (i:usize=0;i<vm.size(children);i++) {
-    _:=try serialize(vm,vm.valueAt(children,i),out,depth+1);
+    _:=try serialize(vm,vm.valueAt(children,i),out,depth+1,bindings,root);
   }
   try out.pushStr("</");
   try out.pushStr(tag);
@@ -84,6 +101,7 @@ pub owned struct Markup {
   loads: Vec<ImageLoad>,
   cursor: usize,
   changed: Vec<u32>,
+  bindings: Vec<Binding>,
   scratch: ByteBuf,
   pub externalImages: bool,
   pub animating: bool,
@@ -91,7 +109,7 @@ pub owned struct Markup {
 
 impl Markup {
   pub fn make(a: AllocRef) -> Self {
-    return {a,Vec<Icon>.new(a),Vec<ImageLoad>.new(a),0,Vec<u32>.new(a),ByteBuf.new(a),false,false};
+    return {a,Vec<Icon>.new(a),Vec<ImageLoad>.new(a),0,Vec<u32>.new(a),Vec<Binding>.new(a),ByteBuf.new(a),false,false};
   }
 
   pub fn nextImage(self: &mut Self) -> Option<&ImageLoad> {
@@ -99,36 +117,52 @@ impl Markup {
     return .Some(&self.loads.asSlice()[self.cursor++]);
   }
 
+  pub fn iconCount(self: &Self) -> usize {return self.icons.len();}
+
   fn mark(self: &mut Self,id: u32) -> Result<bool,AllocError> {
-    for (i:usize=0;i<self.changed.len();i++) if (self.changed.asSlice()[i]==id) return .Ok(false);
-    return self.changed.push(id);
+    try ensure(&mut self.bindings,id);
+    if (self.bindings.asSlice()[id].queued) return .Ok(false);
+    try self.changed.push(id);
+    self.bindings.asMutSlice()[id].queued=true;
+    return .Ok(true);
+  }
+
+  fn forget(self: &mut Self,tree: &mut silkui.Tree,id: u32) {
+    bound:=self.bindings.asSlice()[id].slot;
+    self.bindings.asMutSlice()[id]={};
+    if (bound==0) return;
+    index:=(usize)bound-1;
+    _:=self.icons.swapRemove(index);
+    if (index<self.icons.len()) {
+      moved:=self.icons.asSlice()[index].node;
+      self.bindings.asMutSlice()[moved].slot=bound;
+      _:=tree.setSource(moved,(u32)index);
+    }
   }
 
   // Call after applying the mutation log, before layout. A batch that
   // touches a vector many times needs only one parse of its final state.
   pub fn sync(self: &mut Self,host: &Bridge,vm: &VM,tree: &mut silkui.Tree,start: usize) -> Result<bool,AllocError> {
+    for (i:usize=0;i<self.changed.len();i++) {
+      self.bindings.asMutSlice()[self.changed.asSlice()[i]].queued=false;
+    }
     self.changed.clear();
-    descendants:=false;
     for (i:=start; i<host.len(); i++) {
       id:=host.touched(i);
       if (id==silkui.NONE) continue;
-      if (!descendants && !self.icons.isEmpty()) {
-        node:=host.node(id);
-        if (node.tag!=.Object || vm.getField(node,"_svg").id!=0) descendants=true;
+      if (id<self.bindings.len()) {
+        owner:=self.bindings.asSlice()[id].owner;
+        if (owner!=0) try self.mark(owner);
       }
       if let .Some(n)=tree.view(id) {
         if (n.kind==.Icon || (!self.externalImages && n.kind==.Image)) try self.mark(id);
       }
     }
-    // A removed descendant no longer carries its old parent pointer.
-    if (descendants) {
-      for (i:usize=0;i<self.icons.len();i++) { id:=self.icons.asSlice()[i].node;try self.mark(id); }
-    }
     for (i:usize=0;i<self.changed.len();i++) {
       id:=self.changed.asSlice()[i];
       node:=host.node(id);
-      if (node.tag!=.Object) continue;
-      n:=match tree.view(id) { .Some(v)=>v,.None=>{continue;} };
+      if (node.tag!=.Object) { self.forget(tree,id);continue; }
+      n:=match tree.view(id) { .Some(v)=>v,.None=>{self.forget(tree,id);continue;} };
       if (n.kind==.Image) {
         url:=vm.asText(vm.getField(vm.getField(node,"_attrs"),"src"));
         if (url.len==0) { _:=tree.setSource(id,silkui.NONE);continue; }
@@ -140,11 +174,9 @@ impl Markup {
       }
       if (n.kind!=.Icon) continue;
       self.scratch.clear();
-      if (!try serialize(vm,node,&mut self.scratch,0)) return .Ok(false);
-      slot:=self.icons.len();
-      for (k:usize=0;k<self.icons.len();k++) {
-        if (self.icons.asSlice()[k].node==id) {slot=k;break;}
-      }
+      if (!try serialize(vm,node,&mut self.scratch,0,&mut self.bindings,id)) return .Ok(false);
+      bound:=self.bindings.asSlice()[id].slot;
+      slot:=bound==0 ? self.icons.len() : (usize)bound-1;
       xml:=self.scratch.asStr();
       if (slot<self.icons.len() && self.icons.asSlice()[slot].source.asStr()==xml && n.source==slot) continue;
       cache:=sprites.IconCache.make(self.a);
@@ -156,6 +188,7 @@ impl Markup {
       icon:Icon={id,try ByteBuf.fromStr(self.a,xml),cache,asset,Vec<u32>.new(self.a),0,0};
       if (slot<self.icons.len()) self.icons.asMutSlice()[slot]=icon;
       else try self.icons.push(icon);
+      self.bindings.asMutSlice()[id].slot=(u32)slot+1;
       if (tree.setSource(id,(u32)slot)!=.Ok ||
           tree.setMeasurement(id,{.minWidth=w,.maxWidth=w,.height=h})!=.Ok) return .Ok(false);
     }
