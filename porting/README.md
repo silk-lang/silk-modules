@@ -12,12 +12,12 @@ Counts refer to manifests. A single package can include both an entire runtime a
 
 ## Finding the next port
 
-In the generated inventory, select a subsystem to see its outstanding work.
-Choose **Review unmapped tests** to sort its manifests by the number of
-named Silk tests that still need a reviewed Vel mapping. The complete tree
-has 4,071 reviewed mappings and 23 without a reviewed mapping. These
-counts measure review work. A test can already have an implementation under
-a different name. A package without tests can still have missing APIs.
+All 4,094 named Silk tests have [reviewed Vel checks](TESTS.md). Those
+tests occur under 72 of the 292 manifests. The other 220 include packages
+covered indirectly, JavaScript fixtures, examples and build tools. Use the
+subsystem notes and exported declarations to look for untested behavior.
+The **Review unmapped tests** filter should be empty for the pinned revision.
+It can identify new tests when the source revision changes.
 
 The optional `--backlog` export produces one CSV row per manifest. It keeps
 name candidates and reviewed test mappings separate. The notes describe
