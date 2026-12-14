@@ -34,6 +34,9 @@ body = b"".join(name.encode()+b"\0-"+hashlib.sha256((Path("../lib")/name).read_b
 assert pkg["integrity"] == "sha512-"+base64.b64encode(hashlib.sha512(body).digest()).decode()
 assert lock["importers"]["."]["links"]["@my/tool"] == "link:../tool"
 PY
+ln node_modules/lib/src/index.js ../installed
+"$exe" ci --offline | grep -F '0 linked'
+test node_modules/lib/src/index.js -ef ../installed
 mv node_modules ../original
 "$exe" ci --offline
 test node_modules/@my/tool -ef ../tool
