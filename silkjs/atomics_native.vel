@@ -1,14 +1,17 @@
 // Address-keyed wait lists shared by native agents. No heap allocation is
 // needed to enqueue or remove a waiter, even when polling for interruption.
-import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError, of }
+pub import atomics { WaitResult }
+import atomics { Context }
 import std.os.thread as os_thread
 import std.sync.atomic { AtomicU32 }
 import std.sync.arc { Arc }
 import std.sync.locks { Mutex }
 import std.time { Instant }
+import shared_memory as shared
 import runtime_memory { RuntimeAllocator }
 
-pub enum WaitResult { NotEqual, TimedOut, Ok, Cancelled }
 
 owned struct Node {
   prev: *Node,
@@ -130,14 +133,23 @@ impl WaiterDomain {
   // linked across polling slices and spurious wakes, preserving its place.
   pub unsafe fn waitInterruptible(self: &Self,address: *u8,wide: bool,expected: u64,ns: i64,
                                  interrupt: *fn(*void) -> bool,context: *void) -> WaitResult {
+    span: shared.Span={address,wide ? (usize)8 : 4};
+    return self.waitAt(span,0,wide,expected,ns,interrupt,context);
+  }
+
+  // Shared buffer callers supply the stable physical span so the initial
+  // comparison uses exactly the same cell as a concurrent subword update.
+  pub unsafe fn waitAt(self: &Self,span: shared.Span,offset: usize,wide: bool,expected: u64,ns: i64,
+                       interrupt: *fn(*void) -> bool,context: *void) -> WaitResult {
+    address:=span.data+offset;
     waiter: Node={.address=address,.word=AtomicU32.new(0)};
     n:=(*Node)&mut waiter;
     {
       guard:=self.queue.get().lock();
       if (self.cancelled()) return .Cancelled;
-      if (wide) {
-        if (__atomic_load_n((*u64)address,5)!=expected) return .NotEqual;
-      } else if (__atomic_load_n((*u32)address,5)!=(u32)expected) return .NotEqual;
+      width: usize=wide ? 8 : 4;
+      current:=shared.operate(span,offset,width,.Load,0,0);
+      if (current!=(wide ? expected : (expected&0xffffffff))) return .NotEqual;
       if (ns==0 && interrupt==nullptr) return .TimedOut;
       if let .Some(s)=&self.scope { n->scope=s.get().asPtr(); }
       q:=guard.getMut();
@@ -175,5 +187,35 @@ impl WaiterDomain {
     if (self.cancelled() || interrupted) return .Cancelled;
     if (linked) return .TimedOut;
     return .Ok;
+  }
+}
+
+// A VM holds a retained lease even if its native parent has gone away.
+owned struct Lease { allocator: AllocRef, domain: WaiterDomain }
+fn release(owner: *void) {
+  unsafe {
+    lease:=(*Lease)owner;
+    a:=lease->allocator;
+    Mem.dropInPlace<Lease>(lease);
+    a.free(owner,of<Lease>());
+  }
+}
+fn notify(owner: *void,p: *u8,count: i32) -> i32 {
+  return unsafe { ((*Lease)owner)->domain.notify(p,count) };
+}
+fn wait(owner: *void,s: shared.Span,offset: usize,wide: bool,bits: u64,ns: i64,
+        interrupt: *fn(*void) -> bool,opaque: *void) -> WaitResult {
+  return unsafe { ((*Lease)owner)->domain.waitAt(s,offset,wide,bits,ns,interrupt,opaque) };
+}
+impl WaiterDomain {
+  pub fn attach(self: &Self,memory: &RuntimeAllocator,context: &mut Context) -> Result<bool,AllocError> {
+    allocator:=memory.allocator();
+    p:=(*Lease)(try allocator.alloc(of<Lease>()));
+    unsafe {
+      p->allocator=allocator;
+      p->domain=self.clone();
+      context.install((*void)p,release,notify,wait);
+    }
+    return .Ok(true);
   }
 }
