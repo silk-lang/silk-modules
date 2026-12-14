@@ -24,7 +24,7 @@ import date_parse
 import std.mem.ops { replace, take }
 import big as integers
 import bigint_coercions as bigCoerce
-import bytecode { ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
+import bytecode { METHOD, ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
 import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import lexer { Lexer }
 import parser { Parser }
@@ -1588,6 +1588,45 @@ fn lazyFunctionField(vm: &VM, obj: Value, key: Value) -> u8 {
   return bit & ~vm.objects.asSlice()[obj.id].kind;
 }
 
+// A normal or generator function owns its prototype before the first
+// read. Ordinary methods, async functions and arrows have no such slot.
+// Delay creation of the constructor cycle until the value is observed.
+fn ownsPrototype(vm: &VM,obj: Value) -> bool {
+  if (obj.tag!=.Function) return false;
+  index:=vm.objects.asSlice()[obj.id].function;
+  if (index==NO_NODE) return false;
+  f:=&vm.program.functions()[index];
+  return !f.arrow && ((f.flags & ast.GENERATOR)!=0 || (f.flags & (ast.ASYNC|METHOD))==0);
+}
+fn prototypeKey(vm: &VM,obj: Value,key: Value) -> bool {
+  return obj.tag==.Function && key.tag==.String && vm.name(key,"prototype") && ownsPrototype(vm,obj);
+}
+
+fn generatorBase(vm: &mut VM) -> Result<Value,AllocError>;
+fn installPrototype(vm: &mut VM,obj: Value,key: Value) -> Result<Value,AllocError> {
+  f:=vm.program.functions()[vm.objects.asSlice()[obj.id].function];
+  proto:=try vm.make(.Object);
+  if ((f.flags & ast.GENERATOR)!=0) {
+    parent:=try generatorBase(vm);
+    vm.objects.asMutSlice()[proto.id].proto=link(parent);
+  } else {
+    ctor:=try vm.string("constructor");
+    try intrinsicField(vm,proto,ctor,obj,HIDDEN);
+  }
+  // Non-extensibility cannot prevent a read of an existing lazy property.
+  field: Field={.tag=key.tag,.id=key.id,.attributes=HIDDEN|PERMANENT};
+  if (f.classInitializer || vm.objects.asSlice()[obj.id].frozen) field.attributes|=READ_ONLY;
+  field.write(proto);
+  try insertField(vm,obj,field);
+  vm.objects.asMutSlice()[obj.id].names|=1ULL<<(key.id&63);
+  return .Ok(proto);
+}
+fn materializePrototype(vm: &mut VM,obj: Value,key: Value) -> Result<bool,AllocError> {
+  if (prototypeKey(vm,obj,key) && vm.field(obj,key)==vm.objects.asSlice()[obj.id].fields.len())
+    try installPrototype(vm,obj,key);
+  return .Ok(true);
+}
+
 // A virtual string index always has an enumerable, immutable descriptor.
 // A failed character allocation still identifies a present property. Host
 // callers can inspect the allocation result without losing that distinction.
@@ -1661,7 +1700,7 @@ fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
   }
   if (!reference(obj)) return .Ok(false);
   if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
-  return .Ok(lazyFunctionField(vm,obj,key) != 0 || vm.field(obj, key) < vm.objects.asSlice()[obj.id].fields.len());
+  return .Ok(lazyFunctionField(vm,obj,key) != 0 || prototypeKey(vm,obj,key) || vm.field(obj, key) < vm.objects.asSlice()[obj.id].fields.len());
 }
 
 fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, AllocError>;
@@ -1995,6 +2034,7 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
     key = try vm.valueToAtom(key);
     if (vm.fault != .None) return .Ok(false);
   }
+  if (obj.tag==.Function && mode==0) try materializePrototype(vm,obj,key);
   if (obj.tag == .Native) {
     obj = try nativeProperties(vm,obj);
     if (key.tag == .String && (vm.name(key,"name") || vm.name(key,"length")) &&
@@ -2191,6 +2231,10 @@ fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
     key = try vm.valueToAtom(key);
     if (vm.fault != .None) return .Ok(undefined());
   }
+  if (prototypeKey(vm,obj,key)) {
+    if (vm.strict) return .Ok(vm.fail(.TypeError));
+    return .Ok(boolean(false));
+  }
   if (obj.tag == .Native) obj = try nativeProperties(vm,obj);
   if (reference(obj) && vm.objects.asSlice()[obj.id].namespace) return .Ok(vm.fail(.TypeError));
   if (stringProperty(vm,obj,key)) {
@@ -2244,17 +2288,21 @@ fn named(s: str, list: str) -> bool {
   return false;
 }
 
-fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Value {
+fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Result<Value,AllocError> {
   global := vm.global;
   idx := vm.field(global, key);
-  if (idx < vm.objects.asSlice()[vm.global.id].fields.len()) return vm.objects.asSlice()[vm.global.id].fields.asSlice()[idx].data();
+  if (idx < vm.objects.asSlice()[global.id].fields.len()) {
+    field:=&vm.objects.asSlice()[global.id].fields.asSlice()[idx];
+    if (field.accessor) return read(vm,global,key,false);
+    return .Ok(field.data());
+  }
   s := vm.program.strings.text(key.id);
-  if (eq(s, "globalThis")) return vm.global;
-  if (eq(s, "undefined")) return undefined();
-  if (eq(s, "NaN")) return number(nan());
-  if (eq(s, "Infinity")) return number(infinity());
-  if (named(s, "print console Math JSON Function String Number Array Object Boolean parseInt parseFloat isNaN isFinite Error EvalError URIError ReferenceError TypeError RangeError SyntaxError Symbol RegExp BigInt Promise Proxy")) return item(.Native, key.id);
-  return probe ? undefined() : vm.fail(.ReferenceError);
+  if (eq(s, "globalThis")) return .Ok(vm.global);
+  if (eq(s, "undefined")) return .Ok(undefined());
+  if (eq(s, "NaN")) return .Ok(number(nan()));
+  if (eq(s, "Infinity")) return .Ok(number(infinity()));
+  if (named(s, "print console Math JSON Function String Number Array Object Boolean parseInt parseFloat isNaN isFinite Error EvalError URIError ReferenceError TypeError RangeError SyntaxError Symbol RegExp BigInt Promise Proxy")) return .Ok(item(.Native, key.id));
+  return .Ok(probe ? undefined() : vm.fail(.ReferenceError));
 }
 
 // RegExp.prototype.source must be usable between literal delimiters. The
@@ -2462,6 +2510,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
       if (key.tag == .String && vm.name(key,"length")) return .Ok(number((f64)vm.arrayLength(cursor)));
     }
     if (cursor.tag == .Function) {
+      if (prototypeKey(vm,cursor,key)) return installPrototype(vm,cursor,key);
       bit := lazyFunctionField(vm,cursor,key);
       if (bit != 0) {
         routine := vm.program.functions()[vm.objects.asSlice()[cursor.id].function];
@@ -2517,7 +2566,6 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     return .Ok(undefined());
   }
   if (obj.tag == .Function && vm.objects.asSlice()[obj.id].function != NO_NODE) {
-    f := vm.program.functions()[vm.objects.asSlice()[obj.id].function];
     if (eq(s,"constructor")) {
       ctor := vm.getField(vm.global,"Function");
       if (ctor.tag == .Function) return .Ok(ctor);
@@ -2526,20 +2574,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     }
     if (eq(s,"length")) return .Ok(number(0));
     if (eq(s,"name")) return vm.string("");
-    if (eq(s, "prototype")) {
-      if (f.arrow) return .Ok(undefined());
-      proto := try vm.make(.Object);
-      if ((f.flags & ast.GENERATOR) != 0) {
-        parent := try generatorBase(vm);
-        vm.objects.asMutSlice()[proto.id].proto = link(parent);
-      } else if (f.classInitializer) {
-        keyCtor := try vm.string("constructor");
-        try intrinsicField(vm,proto,keyCtor,obj,HIDDEN);
-      } else vm.objects.asMutSlice()[proto.id].constructor = link(obj);
-      try assign(vm, obj, key, proto, 0);
-      if (vm.fault == .None) hide(vm,obj,key);
-      return .Ok(proto);
-    }
+    if (eq(s,"prototype")) return .Ok(undefined());
   }
   if (cursor.tag == .Null) return .Ok(undefined());
   // Inherited Object methods retain their identity when detached and
@@ -3241,9 +3276,9 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
           result = try vm.callback(hook,values);
         }
       }
-    } else if (asynchronous && vm.prelude == NO_NODE) result = vm.fail(.Unsupported);
-    else if (asynchronous && construct) result = vm.fail(.TypeError);
-    else if ((construct && f.arrow) || (!construct && f.classInitializer)) result = vm.fail(.TypeError);
+    } else if (asynchronous && construct) result = vm.fail(.TypeError);
+    else if (asynchronous && vm.prelude == NO_NODE) result = vm.fail(.Unsupported);
+    else if ((construct && (f.arrow || (f.flags & METHOD)!=0)) || (!construct && f.classInitializer)) result = vm.fail(.TypeError);
     else {
       if (construct && !baseCall) {
         receiver = try vm.make(.Object);
@@ -4547,6 +4582,8 @@ fn makeArguments(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame) -> 
 
 fn forInNext(vm: &mut VM) -> Result<Value,AllocError>;
 
+fn reflectAccess(vm: &mut VM,target: Value,key: Value,receiver: Value,value: Value,writing: bool) -> Result<Value,AllocError>;
+
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
@@ -4872,7 +4909,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       obj := vm.global;
       if (y != 0 && vm.field(obj,key) < vm.objects.asSlice()[obj.id].fields.len())
         out = try read(vm,obj,key,false);
-      else out = globalLoad(vm,key,y == 0 && mode == 1);
+      else out = try globalLoad(vm,key,y == 0 && mode == 1);
       if (y != 0 && vm.fault == .None) {
         next := try updateNumeric(vm,&mut out,mode);
         if (vm.fault == .None) try assign(vm,obj,key,next,0);
@@ -5076,9 +5113,9 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         if (vm.fault == .None) continue;
       }
     } else if (op == Op.Super) {
-      if (vm.home.tag != .Function) return .Ok(vm.fail(.TypeError));
+      if (vm.home.tag != .Function && vm.home.tag != .Object) return .Ok(vm.fail(.TypeError));
       out = vm.home;
-      if (mode == 0 && (f.flags & ast.STATIC) == 0) {
+      if (out.tag == .Function && mode == 0 && (f.flags & ast.STATIC) == 0) {
         key := try vm.string("prototype");
         out = try read(vm,out,key,false);
       }
@@ -5125,7 +5162,13 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     else if (op == Op.Get || op == Op.GetRef || op == Op.Method) {
       key := x != 0 ? item(.String,x-1) : op == Op.GetRef ? vm.peek(0) : vm.pop();
       obj := op == Op.Get ? vm.pop() : vm.peek(op == Op.GetRef && x == 0 ? 1 : 0);
-      out = try read(vm, obj, key, (mode & (i32)ast.OPTIONAL) != 0);
+      if ((op==Op.Method && mode==1) || (op==Op.Get && (mode&4)!=0)) {
+        if (nullish(obj)) out=vm.fail(.TypeError);
+        else {
+          key=try toPropertyKey(vm,key);
+          if (vm.fault==.None) out=try reflectAccess(vm,obj,key,local.receiver,undefined(),false);
+        }
+      } else out = try read(vm, obj, key, (mode & (i32)ast.OPTIONAL) != 0);
       if (op == Op.Method && mode == 1) {
         vm.pop();
         try vm.stack.push(local.receiver);
@@ -5141,6 +5184,14 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       key := x != 0 ? item(.String,x-1) : stack[base+1];
       obj := implicit ? local.receiver : stack[base];
       vm.stack.truncate(op == Op.Define ? base+1 : base);
+      // A literal method's home object is fixed at definition. Copying
+      // the method to a different property must preserve the first home.
+      if (op==Op.Define && obj.tag==.Object && out.tag==.Function && pc>=2 &&
+          vm.program.instructions.asSlice()[pc-2].op==Op.Closure) {
+        fid:=vm.objects.asSlice()[out.id].function;
+        if (fid!=NO_NODE && (vm.program.functions()[fid].flags & METHOD)!=0)
+          vm.objects.asMutSlice()[out.id].home=link(obj);
+      }
       if (op == Op.Define && mode == PROTOTYPE_LITERAL) {
         if (reference(out) || out.tag == .Null || out.tag == .Native)
           vm.objects.asMutSlice()[obj.id].proto = link(out);
@@ -6459,6 +6510,10 @@ fn snapshotKeys(vm: &mut VM, input: Value) -> Result<Value,AllocError> {
       key := try vm.string(i == 0 ? "length" : "name");
       if (lazyFunctionField(vm,object,key) != 0) try vm.add(keys,key);
     }
+    if (ownsPrototype(vm,object)) {
+      key:=try vm.string("prototype");
+      try vm.add(keys,key);
+    }
   }
   if (object.tag == .Pattern) try patternFields(vm,object);
   if (stringBox || (array && vm.objects.asSlice()[object.id].function != 0)) {
@@ -6479,7 +6534,7 @@ fn snapshotKeys(vm: &mut VM, input: Value) -> Result<Value,AllocError> {
       for (i: usize = 0; i < vm.objects.asSlice()[object.id].fields.len(); i++) {
         f := vm.objects.asSlice()[object.id].fields.asSlice()[i];
         if ((array || stringBox) && f.tag == .String && asIndex(vm,f.key()) != NO_NODE) continue;
-        if (object.tag == .Function && lazyFunctionField(vm,object,f.key()) != 0) continue;
+        if (object.tag == .Function && (lazyFunctionField(vm,object,f.key()) != 0 || prototypeKey(vm,object,f.key()))) continue;
         if (pass == 0 ? f.tag == .String : f.tag == .Symbol) try vm.add(keys,f.key());
       }
     }
@@ -6515,6 +6570,7 @@ fn describe(vm: &mut VM, object: Value, key: Value) -> Result<Value,AllocError> 
     }
     return describe(vm,target,key);
   }
+  if (object.tag==.Function) try materializePrototype(vm,object,key);
   index := reference(object) ? vm.field(object,key) : 0;
   field: Field = {};
   if (reference(object) && index < vm.objects.asSlice()[object.id].fields.len()) {
@@ -6666,6 +6722,7 @@ fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Resu
   }
   if (obj.tag == .Array && key.tag == .String && vm.name(key,"length"))
     return setArrayLength(vm,obj,def.field.data(),def.mask,def.field.attributes);
+  if (obj.tag==.Function) try materializePrototype(vm,obj,key);
   idx := vm.field(obj,key);
   fresh := idx == vm.objects.asSlice()[obj.id].fields.len();
   field: Field = { .tag = key.tag, .id = key.id, .attributes = READ_ONLY | HIDDEN | PERMANENT };
@@ -7349,7 +7406,7 @@ fn constructible(vm: &VM, callable: Value) -> bool {
     f := vm.objects.asSlice()[callable.id].function;
     if (f != NO_NODE) {
       def := vm.program.functions()[f];
-      return !def.arrow && (def.flags & (ast.ASYNC | ast.GENERATOR)) == 0;
+      return !def.arrow && (def.flags & (ast.ASYNC | ast.GENERATOR | METHOD)) == 0;
     }
     callable = vm.objects.asSlice()[callable.id].proxy.value();
   }
@@ -8073,7 +8130,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     names := eq(method,"getOwnPropertyNames");
     pairs := eq(method,"entries");
     onlyKeys := names || eq(method,"keys");
-    if (first.tag == .Pattern || vm.isProxy(first) || (first.tag == .Array && (vm.objects.asSlice()[first.id].kind & INDEXED_DESCRIPTORS) != 0))
+    if (first.tag == .Pattern || first.tag == .Function || vm.isProxy(first) || (first.tag == .Array && (vm.objects.asSlice()[first.id].kind & INDEXED_DESCRIPTORS) != 0))
       return enumerateKeys(vm,first,names,!onlyKeys,pairs);
     result := try vm.make(.Array);
     indexed := vm.len(first);
@@ -8919,7 +8976,7 @@ impl VM {
   pub fn globalValue(self: &mut Self, name: str) -> Result<Value, AllocError> {
     if (self.global.tag != .Object) return .Ok(undefined());
     key := try self.string(name);
-    return .Ok(globalLoad(self, key, true));
+    return globalLoad(self, key, true);
   }
   pub fn terminate(self: &mut Self) -> Value { return self.fail(.Terminated); }
   pub fn formatValue(self: &Self, out: &mut ByteBuf, value: Value, json: bool) -> Result<bool, AllocError> {
