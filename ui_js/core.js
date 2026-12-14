@@ -382,10 +382,31 @@ export class Node {
   scrollBy(x, y) { this.scrollTo(this.scrollLeft + x, this.scrollTop + y); }
   scrollIntoView(options) { scrollInto(this, options, false); }
   scrollIntoViewIfNeeded() { scrollInto(this, null, true); }
-  get adoptedStyleSheets() { scopedSheets = true; return this._sheets; }
+  get adoptedStyleSheets() {
+    scopedSheets = true;
+    if (!this._sheetView) {
+      // Keep the underlying array available to native selector matching.
+      const owner = this;
+      this._sheetView = new Proxy(this._sheets, {
+        set(list, name, value) {
+          const changed = list[name] !== value;
+          list[name] = value;
+          if (changed && owner._sheets === list && root && owner.isConnected) refresh();
+          return true;
+        },
+        deleteProperty(list, name) {
+          delete list[name];
+          if (owner._sheets === list && root && owner.isConnected) refresh();
+          return true;
+        }
+      });
+    }
+    return this._sheetView;
+  }
   set adoptedStyleSheets(value) {
     scopedSheets = true;
-    this._sheets = value;
+    this._sheets = Array.from(value);
+    this._sheetView = null;
     if (root && this.isConnected) refresh();
   }
   get tagName() { return this.localName.toUpperCase(); }
@@ -709,7 +730,11 @@ export function createNode(kind) {
   if (kind === "image") return createElement("img");
   return createElement(kind);
 }
-export function createSvgElement(tag) { return new Node(0, tag); }
+export function createSvgElement(tag) {
+  const node = new Node(0, tag);
+  node._svg = true;
+  return node;
+}
 export function createImage(src, style) { const image = new Node(3, "img"); image.setAttribute("src", src); image.style.set(style); return image; }
 export function mount(node) { host.root(node._id); root = node; if (hasControls) updateControls(node); if (scopedSheets) refresh(); return node; }
 
@@ -740,14 +765,30 @@ export class DOMRect {
   }
 }
 function refresh() { if (root) host.restyle(root._id); }
+host.compileStyleSheet = text => {
+  const bytes = native(119, String(text), false);
+  if (bytes === undefined) throw new Error("Runtime stylesheet compilation is disabled");
+  return bytes;
+};
 export class CSSStyleSheet {
   constructor() { this._text = ""; this._disabled = false; }
   get disabled() { return this._disabled; }
   set disabled(value) { this._disabled = !!value; refresh(); }
-  replaceSync(text) { this._text = native(108, String(text)); refresh(); }
+  replaceSync(text) {
+    text = String(text);
+    const compiled = native(119, text, false);
+    this._text = native(108, text);
+    this._compiled = compiled;
+    refresh();
+  }
+  replaceCompiled(bytes) {
+    this._compiled = native(119, bytes, true);
+    this._text = "";
+    refresh();
+  }
   replace(text) { this.replaceSync(text); return Promise.resolve(this); }
-  insertRule(rule, index = 0) { this._text = native(109, this._text, index, rule); refresh(); return index; }
-  deleteRule(index) { this._text = native(110, this._text, index); refresh(); }
+  insertRule(rule, index = 0) { this._text = native(109, this._text, index, rule); this._compiled = undefined; refresh(); return index; }
+  deleteRule(index) { this._text = native(110, this._text, index); this._compiled = undefined; refresh(); }
   get cssRules() {
     return native(111, this._text).map(rule => ({
       selectorText: rule.selectorText, cssText: rule.selectorText + " {" + rule.body + "}",

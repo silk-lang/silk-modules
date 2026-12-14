@@ -415,3 +415,29 @@ Range.prototype.extractContents=function() {
   this.collapse(true);
   return fragment;
 };
+
+// Clipboard access is limited to the synchronous event dispatch. Returning
+// null allows the editor to perform its default action, [] cancels it.
+host.clipboardEvent = function(type, target, text, html, png) {
+  const node = nodes[target];
+  if (!node) return null;
+  const data = new DataTransfer();
+  if (type === "paste") {
+    if (text) data.setData("text/plain", text);
+    if (html) data.setData("text/html", html);
+    if (png.length) {
+      const bytes = Uint8Array.from(png, c => c.charCodeAt(0));
+      const image = FileClass ? new FileClass([bytes], "image.png", {type:"image/png"}) :
+        {name:"image.png", type:"image/png", size:bytes.length, arrayBuffer:async () => bytes.buffer};
+      data.items.add(image);
+    }
+    data._mode = "readonly";
+  }
+  try {
+    const event = new ClipboardEvent(type, {bubbles:true, cancelable:true, clipboardData:data});
+    if (node.dispatchEvent(event)) return null;
+    return type === "paste" ? [] : data._entries();
+  } finally {
+    data._mode = "protected";
+  }
+};
