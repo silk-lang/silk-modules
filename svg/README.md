@@ -49,6 +49,8 @@ The lower-level XML `parse` function borrows the original bytes and requires pla
 
 For document inspection, call [structure.build](structure.vel) with the allocator, markup, absolute base URL, options and a resolver. Its graph owns XML trees and URL data. Each occurrence records its source, light children, scope and shadow root. Links use `structure.NONE` for absence. The graph enforces combined occurrence depth, request, document, URL storage and resource byte limits. HTTP references and redirects must match the including document's origin. Secure external source trees have independent permissions from instances in the including document.
 
+[FileSystem.make](resources_native.vel) accepts an allocator, a trusted normalized absolute directory and resource limits. Pass this optional resolver to the inspection APIs on Linux or macOS to load local files beneath that directory and data URLs. It rejects symlink descendants, encoded path separators and remote hosts.
+
 [graph_styles.build](graph_styles.vel) takes the allocator, mutable graph, options, CSS media environment and resolver. It computes styles in each scope and extends the graph with referenced resources. The result retains the declaring document and URL base of each paint reference. Keep the corresponding graph for interpreting occurrence and URL indices. This inspection API is separate from the direct rendering entry points.
 
 ## Retained display lists
