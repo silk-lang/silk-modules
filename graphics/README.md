@@ -95,3 +95,9 @@ Reuse a stroker across paths. `reserve` preallocates workspace for vertices
 and dashes. Use `stroke` and `bounds` with an affine transform or
 `strokeProjective` and `boundsProjective` with a homography.
 These APIs are separate from the existing vector rasterizer.
+
+Use `strokeInSpace` or `boundsInSpace` when projection into another
+coordinate system affects stroke width or dash placement. The
+[curve helpers](stroke_space_curve.vel) split rational curves and handle
+horizon crossings. [Layers](paint_layer.vel) support bounded, clipped
+and masked composition with sRGB and linear-light variants.
