@@ -75,8 +75,27 @@ def fixtures():
         if n >= 2:
             tables[b'glyf' if n < 4 else b'GLYF'] = b''
         yield f'wideMetrics{n}', sfnt(tables)
-    for n in range(2):
-        yield f'wideOutline{n}', sfnt(outline_tables(bool(n), True))
+    for n, outline in enumerate((None, b'glyf', b'GLYF')):
+        tables = {b'head': head(), **legacy}
+        if outline:
+            tables[outline] = b''
+        yield f'legacyMetrics{n}', sfnt(tables)
+    for n in (0, 3, 0xffffffff):
+        data = records(500, 2, 1)
+        yield f'badMetrics{n}', sfnt({b'HHEA': header(n), b'HMTX': data,
+                                       b'VHEA': header(n, True), b'VMTX': data})
+    for n in range(8):
+        tables = outline_tables(bool(n & 4), bool(n & 1))
+        if not n & 2:
+            tables.pop(b'HHEA')
+            tables[b'hhea'] = header(1, False, False)
+            tables[b'hmtx'] = tables.pop(b'HMTX')
+        yield f'wideOutline{n}', sfnt(tables)
+    tables = outline_tables(True, True)
+    tables.pop(b'LOCA')
+    yield 'missingLoca', sfnt(tables)
+    tables[b'LOCA'] = b'\0'
+    yield 'badLoca', sfnt(tables)
     for n in range(4):
         tables = outline_tables(True, bool(n & 1))
         tables.update({b'GVAR': gvar(bool(n & 2)), b'VHEA': header(1, True),
