@@ -408,27 +408,42 @@ export class Node {
     return host.canvasContext(this, type, options);
   }
   getBoundingClientRect() { const r = geometry(this); return new DOMRect(r[0],r[1],r[2],r[3]); }
-  getClientRects() { return this.isConnected ? [this.getBoundingClientRect()] : []; }
+  getClientRects() { return rectList(this.isConnected ? [this.getBoundingClientRect()] : []); }
+  get offsetParent() { return nodeOffsets(this).parent; }
+  get offsetLeft() { return nodeOffsets(this).x; }
+  get offsetTop() { return nodeOffsets(this).y; }
+  get scrollParent() {
+    if (host.nativeGeometry) return nodes[geometry(this,true)[17]] || null;
+    if (raw(this,"position")==="fixed") return null;
+    for (let p=this.parentNode; p; p=p.parentNode) if (clipBox(p).scrolls) return p;
+    return null;
+  }
   get offsetWidth() { const row = geometry(this); return row.length > 8 ? row[8] : row[2]; }
   get offsetHeight() { const row = geometry(this); return row.length > 9 ? row[9] : row[3]; }
-  get clientLeft() { return cssNumber(this,"border-left-width"); }
-  get clientTop() { return cssNumber(this,"border-top-width"); }
-  get clientWidth() { return this.offsetWidth - this.clientLeft - cssNumber(this,"border-right-width"); }
-  get clientHeight() { return this.offsetHeight - this.clientTop - cssNumber(this,"border-bottom-width"); }
+  get clientLeft() { return host.nativeGeometry ? geometry(this,true)[13] || 0 : cssNumber(this,"border-left-width"); }
+  get clientTop() { return host.nativeGeometry ? geometry(this,true)[14] || 0 : cssNumber(this,"border-top-width"); }
+  get clientWidth() {
+    if (host.nativeGeometry) return geometry(this,true)[15] || 0;
+    return this.offsetWidth - this.clientLeft - cssNumber(this,"border-right-width");
+  }
+  get clientHeight() {
+    if (host.nativeGeometry) return geometry(this,true)[16] || 0;
+    return this.offsetHeight - this.clientTop - cssNumber(this,"border-bottom-width");
+  }
   get scrollWidth() { return this.clientWidth + geometry(this)[6]; }
   get scrollHeight() { return this.clientHeight + geometry(this)[7]; }
   get scrollLeft() { return geometry(this)[4]; }
   set scrollLeft(value) { this.scrollTo(value, this.scrollTop); }
   get scrollTop() { return geometry(this)[5]; }
   set scrollTop(value) { this.scrollTo(this.scrollLeft, value); }
-  scrollTo(x, y) {
-    if (typeof x === "object") host.scrollTo(this._id, x.left || 0, x.top || 0);
-    else host.scrollTo(this._id, x, y);
-  }
+  scrollTo(x, y) { scrollNode(this,x,y,false); }
   scroll(x,y) { this.scrollTo(x,y); }
-  scrollBy(x, y) { this.scrollTo(this.scrollLeft + x, this.scrollTop + y); }
+  scrollBy(x, y) { scrollNode(this,x,y,true); }
   scrollIntoView(options) { scrollInto(this, options, false); }
-  scrollIntoViewIfNeeded() { scrollInto(this, null, true); }
+  scrollIntoViewIfNeeded(center = true) {
+    const align = center ? "center" : "nearest";
+    scrollInto(this, {block:align,inline:align}, true);
+  }
   get adoptedStyleSheets() {
     scopedSheets = true;
     if (!this._sheetView) {
@@ -822,26 +837,56 @@ let cachedLayout;
 let cachedRevision = -1;
 let viewportWidth = 0;
 let viewportHeight = 0;
-function layout() {
+let detailedLayout = false;
+function layout(details = false) {
   const revision = native(116);
-  if (revision !== cachedRevision || innerWidth !== viewportWidth || innerHeight !== viewportHeight) {
+  if (revision !== cachedRevision || innerWidth !== viewportWidth || innerHeight !== viewportHeight ||
+      (details && !detailedLayout)) {
     viewportWidth = innerWidth;
     viewportHeight = innerHeight;
-    cachedLayout = native(115, innerWidth, innerHeight);
+    detailedLayout = details;
+    cachedLayout = native(115, innerWidth, innerHeight, details ? 1 : 0);
     cachedRevision = revision;
   }
   return cachedLayout;
 }
-function geometry(node) { return layout()[node._id] || [0,0,0,0,0,0,0,0]; }
-
+function geometry(node,details = false) { return layout(details)[node._id] || [0,0,0,0,0,0,0,0]; }
+function nodeOffsets(node) {
+  const r = geometry(node,host.nativeGeometry);
+  if (host.nativeGeometry) return {parent:nodes[r[10]] || null,x:r[11] || 0,y:r[12] || 0};
+  let x=r[0], y=r[1], parent=null;
+  if (raw(node,"position") !== "fixed") for (let p=node.parentNode; p; p=p.parentNode) {
+    x+=p.scrollLeft;
+    y+=p.scrollTop;
+    const pos = raw(p,"position");
+    if (pos && pos !== "static") {
+      const box = p.getBoundingClientRect();
+      x-=box.x+p.clientLeft;
+      y-=box.y+p.clientTop;
+      parent=p;
+      break;
+    }
+  }
+  return {x,y,parent};
+}
+function rectList(list) {
+  list.item = index => list[index] || null;
+  return list;
+}
 export class DOMRect {
-  constructor(x, y, width, height) {
+  constructor(x=0,y=0,width=0,height=0) {
     this.x = x; this.y = y;
     this.width = width; this.height = height;
-    this.left = x; this.top = y;
-    this.right = x + width; this.bottom = y + height;
+  }
+  get left() { return Math.min(this.x,this.x+this.width); }
+  get top() { return Math.min(this.y,this.y+this.height); }
+  get right() { return Math.max(this.x,this.x+this.width); }
+  get bottom() { return Math.max(this.y,this.y+this.height); }
+  toJSON() {
+    return {x:this.x,y:this.y,width:this.width,height:this.height,top:this.top,right:this.right,bottom:this.bottom,left:this.left};
   }
 }
+if (!globalThis.DOMRect) globalThis.DOMRect = DOMRect;
 function refresh() { if (root) host.restyle(root._id); }
 host.compileStyleSheet = text => {
   const bytes = native(119, String(text), false);
@@ -940,19 +985,83 @@ export function getComputedStyle(node, pseudo) {
 }
 globalThis.getComputedStyle = getComputedStyle;
 
+function scrollBehavior(behavior) {
+  if (behavior === undefined || behavior === "auto") return 0;
+  if (behavior === "instant") return 1;
+  if (behavior === "smooth") return 2;
+  throw new TypeError("invalid scroll behavior");
+}
+function scrollAlignment(value,fallback) {
+  if (value === undefined) return fallback;
+  const n = ["start","center","end","nearest"].indexOf(value);
+  if (n < 0) throw new TypeError("invalid scroll alignment");
+  return n;
+}
+function scrollTarget(node,x,y,smooth) {
+  if (node._scrollFrame) cancelAnimationFrame(node._scrollFrame);
+  node._scrollFrame = 0;
+  if (!smooth) { host.scrollTo(node._id,x,y); return; }
+  const start = performance.now(), left = node.scrollLeft, top = node.scrollTop;
+  if (x === left && y === top) return;
+  const step = now => {
+    const t = Math.max(0,Math.min(1,(now-start)/250));
+    const k = t*t*(3-2*t);
+    host.scrollTo(node._id,left+(x-left)*k,top+(y-top)*k);
+    node._scrollFrame = t < 1 ? requestAnimationFrame(step) : 0;
+  };
+  node._scrollFrame = requestAnimationFrame(step);
+}
+function applyScrollPlan(plan) {
+  for (let i=0;i<plan.length;i+=4) scrollTarget(nodes[plan[i]],plan[i+1],plan[i+2],plan[i+3]);
+}
+function scrollNumber(n) { return Number.isFinite(+n) ? +n : 0; }
+function scrollNode(node,x,y,by) {
+  let behavior = 0;
+  if (x !== null && typeof x === "object") {
+    behavior = scrollBehavior(x.behavior);
+    y=x.top;
+    x=x.left;
+  }
+  const left = by || x === undefined ? node.scrollLeft : 0;
+  const top = by || y === undefined ? node.scrollTop : 0;
+  x = left + scrollNumber(x);
+  y = top + scrollNumber(y);
+  if (host.nativeGeometry && (scopedSheets || node.style._text.includes("scroll-"))) {
+    applyScrollPlan(native(126,innerWidth,innerHeight,node._id,x,y,behavior));
+  } else scrollTarget(node,x,y,behavior===2);
+}
+function axisOffset(start,end,position) {
+  if (position === 0) return start;
+  if (position === 1) return (start+end)/2;
+  if (position === 2) return end;
+  if (start<0 && end>0) return 0;
+  return start<0 ? Math.max(start,end) : end>0 ? Math.min(start,end) : 0;
+}
 function scrollInto(node, options, only) {
-  const block = options && options.block || "start";
-  if (!["start", "end", "center", "nearest"].includes(block)) throw new TypeError("invalid alignment");
+  if (!options || typeof options !== "object") options = {block:options === false ? "end" : "start"};
+  const block = scrollAlignment(options.block,0), inline = scrollAlignment(options.inline,3);
+  const behavior = scrollBehavior(options.behavior);
+  const nearest = options.container === "nearest";
+  if (host.nativeGeometry) {
+    applyScrollPlan(native(125,innerWidth,innerHeight,node._id,block,inline,behavior,only ? 1 : 0,nearest ? 1 : 0));
+    return;
+  }
+  const rect = node.getBoundingClientRect();
+  let x = rect.x, y = rect.y;
   for (let parent = node.parentNode; parent; parent = parent.parentNode) {
-    if (parent.scrollHeight <= parent.clientHeight) continue;
-    const rect = node.getBoundingClientRect();
+    const row = geometry(parent);
+    if (!row[6] && !row[7]) continue;
     const box = parent.getBoundingClientRect();
-    const top = rect.top - box.top;
-    const bottom = rect.bottom - box.bottom;
-    if ((only || block === "nearest") && top >= 0 && bottom <= 0) continue;
-    const dy = block === "end" ? bottom : only || block === "center" ? (top + bottom) / 2 :
-      block === "nearest" && bottom > 0 ? bottom : top;
-    parent.scrollBy(0, dy);
+    const left=x-box.left-parent.clientLeft, right=left+rect.width-parent.clientWidth;
+    const top=y-box.top-parent.clientTop, bottom=top+rect.height-parent.clientHeight;
+    if (!only || axisOffset(left,right,3) || axisOffset(top,bottom,3)) {
+      const dx=Math.max(-row[4],Math.min(row[6]-row[4],axisOffset(left,right,inline)));
+      const dy=Math.max(-row[5],Math.min(row[7]-row[5],axisOffset(top,bottom,block)));
+      scrollTarget(parent,row[4]+dx,row[5]+dy,behavior===2);
+      x-=dx;
+      y-=dy;
+    }
+    if (nearest) break;
   }
 }
 export function elementsFromPoint(x, y) {
@@ -1093,7 +1202,7 @@ function observe(observer,target,kind) {
   if (!observer.targets.length) {
     observers.push(observer);
     observerById[observer._id] = observer;
-    if (kind === 0 && host.nativeObservers) {
+    if (kind === 0 && host.nativeGeometry) {
       const m = observer._margin.values, s = observer._scroll.values;
       native(120,observer._id,observer.root ? observerNode(observer.root).nodeId : 0,
         m[0],m[1],m[2],m[3],observer._margin.bits | (observer._scroll.bits << 4),s[0],s[1],s[2],s[3]);
@@ -1107,7 +1216,7 @@ function observe(observer,target,kind) {
   }
   existing.kind = kind;
   existing.previous = null;
-  if (host.nativeObservers) native(122,observer._id,id,kind);
+  if (host.nativeGeometry) native(122,observer._id,id,kind);
 }
 function unobserve(observer,target) {
   const id = observerNode(target).nodeId;
@@ -1115,11 +1224,11 @@ function unobserve(observer,target) {
   delete observer._byNode[id];
   observer.targets = observer.targets.filter(t => t.node.nodeId !== id);
   if (observer.targets.length === 0) disconnect(observer);
-  else if (host.nativeObservers) native(123,observer._id,id);
+  else if (host.nativeGeometry) native(123,observer._id,id);
 }
 function disconnect(observer) {
   if (!observerById[observer._id]) return;
-  if (host.nativeObservers) native(123,observer._id,0);
+  if (host.nativeGeometry) native(123,observer._id,0);
   delete observerById[observer._id];
   observers = observers.filter(o => o !== observer);
   observer.targets = [];
@@ -1165,7 +1274,7 @@ export class ResizeObserver {
 function recordRect(values,i) { return new DOMRect(values[i],values[i+1],values[i+2],values[i+3]); }
 host.observe = function () {
   if (!observers.length) return;
-  if (host.nativeObservers) {
+  if (host.nativeGeometry) {
     const a = native(124,innerWidth,innerHeight,ratioScale());
     if (!a || !a.length) return;
     for (let i=0;i<a.length;) {
@@ -1256,11 +1365,11 @@ export class Range {
     return value;
   }
   getClientRects() {
-    return this._pieces().map(p => {
+    return rectList(this._pieces().map(p => {
       const rect = p.node.getBoundingClientRect();
       const unit = p.node.data.length ? rect.width / p.node.data.length : 0;
       return new DOMRect(rect.left + p.first * unit, rect.top, unit * (p.last-p.first), rect.height);
-    });
+    }));
   }
   getBoundingClientRect() {
     const rects = this.getClientRects();
