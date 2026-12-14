@@ -23,7 +23,7 @@ export class VelUi {
   constructor(module:WebAssembly.Module){
     const read=(p:number,n:number)=>new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(this.memory.buffer,p,n))
     this.instance=new WebAssembly.Instance(module,{env:{
-      sqrt:Math.sqrt,cbrt:Math.cbrt,sin:Math.sin,cos:Math.cos,atan2:Math.atan2,pow:Math.pow,
+      sqrt:Math.sqrt,cbrt:Math.cbrt,sin:Math.sin,cos:Math.cos,floor:Math.floor,atan2:Math.atan2,pow:Math.pow,
       silkui_role:()=>0,
       silkui_keyframe:(offset:number,p:number,n:number)=>{
         this.pending.push({offset,declarations:read(p,n)})

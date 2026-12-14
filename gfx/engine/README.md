@@ -18,6 +18,8 @@ Use `CanvasEngine.setMesh(slot,mesh)` to install prebuilt indexed PBR triangles 
 
 The [extrusion package](../extrude/lib.vel) also exposes `extrudePathToPbrMesh` for SVG path segments and `extrudeTextToPbrMesh` for shaped runs. They center the resulting geometry, orient Y up and generate indexed PBR vertices. Weight affects variable fonts. Curves are flattened with the SVG tessellator. The bevel follows the Silk miter and inset bounds. Caps are triangulated in horizontal strips across simple nested contours. This preserves holes with a different triangle count from the Silk ear clipping implementation. Self-intersections, overlapping contours and entire SVG display lists are outside this API.
 
+For wrapped, bidirectional or variable-font text use `extrudeShapedTextToPbrMesh` with parsed font faces, then `CanvasEngine.setMesh`. [The extrusion package](../extrude/README.md) describes the coordinate scale and diagnostics.
+
 ## Rendering
 
 Create a `CanvasEngine` with an allocator, Dawn library path, WebGPU backend, application surface ID, width, height and format preference. Update `engine.scene` and call `renderAndPresent()`. Borrow `engine.target.image()` until the next render or resize. Call `engine.resize(w,h)` between frames. The engine uploads one indexed mesh for all primitive LODs, retains GPU resources, and batches instances by geometry, projected error and material variant. Only visible indices, uniforms and packed instance data need uploading each frame. Presentation waits for the readback buffer.

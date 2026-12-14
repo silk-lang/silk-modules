@@ -61,6 +61,11 @@ This exercises device loss without a hardware failure.
   zeroed storage for 16 floats per transform. The node keeps the supplied
   generation for host-side tracking. Reconciliation still evaluates the
   batch on each rebuild.
+* Use `tree.shapedText(&options)` for a Text3d node with wrapping, bidi
+  layout and up to six OpenType axes. It copies text, family and variations
+  into the arena. Set `node.extrude.scale` in world units per CSS pixel.
+  The default is 0.025. A changed width or axis rebuilds geometry. Reusing
+  the same content at another pool offset keeps the mesh.
 * `ReconciledFrame` composes parent transforms in insertion order. It
   accepts perspective or orthographic cameras, point and directional
   lights, post effects, primitive and instanced meshes, text, extruded SVG
@@ -86,7 +91,7 @@ satellite, shaped label, light, bloom, AgX, drag, wheel and click controls.
 edition switch with the original 24 × 12 dot layout. Native scenes have
 room for 296 meshes. The SK3D v1 packet limit stays at 256. A frame
 supports 24 point lights and eight combined text, SVG and path slots.
-Text uses one loaded face, weight, depth and bevel. SVG uses secure static
+Text uses one loaded face per host. SVG uses secure static
 geometry and one material. The engine's shadow and post filters apply.
 
 ## Desktop launcher

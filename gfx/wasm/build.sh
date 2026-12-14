@@ -25,7 +25,7 @@ for name in $targets; do
   if [ "$name" = full ]; then
     sed 's/^pub import svg.flatten as svg$/pub import svg/' gfx/wasm/modules.vel >"$root/modules.vel"
     echo 'pub import graphics.geometry as graphics' >>"$root/modules.vel"
-    echo 'pub import gfx.extrude.lib { ExtrudeConfig, extrudePathToPbrMesh }' >"$root/extrude.vel"
+    echo 'pub import gfx.extrude.mesh { ExtrudeConfig, extrudePathToPbrMesh }' >"$root/extrude.vel"
     entry="$root/full.vel"
     "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports -O2 -o "$out/gfx-ui.wasm" ui_js/web/app.vel
     grep "^import " gfx/wasm/full.vel >"$entry"
