@@ -219,6 +219,8 @@ build/silkjs-module "$d/module_using_export.js" "$d/module_using_export_fixture.
 
 ## Locations and byte encoding
 
+- [ByteBuffer](byte_buffer.vel) keeps used bytes separate from writable capacity. Use `reserveFilling` to reserve a large allocation while initializing only the next writable region. Self-appends keep offsets valid across growth. Operand reads, writes and patches are little-endian.
+- [Debug positions](debug_positions.vel) support bounded collection with `PcSourcePositions`, source spans with a known starting coordinate via `SourceIndex.fromOffset`, and lookup on unencoded entries via `pendingLocation`. Unsigned and ZigZag-signed LEB128 reads leave the cursor unchanged on malformed input.
 - `encode(codePoint, out)` and `decode(bytes)` implement QuickJS extended UTF-8, including isolated surrogates and shortest-form sequences of up to six bytes for 31-bit values. Use ordinary UTF-8 validation for user-facing text. Encoding returns zero on invalid values or insufficient space. Decoding returns the first value and byte count or `.None`.
 - Pass only lexer-confirmed line comment ranges to `SourceComments.line(source, start, end)`. The stored byte offsets name the most recent source URL and source map directives. An empty or malformed recognized directive clears its previous value.
 - `SourceIndex.build(alloc, source)` borrows immutable bytes and caches both coordinate systems every 256 bytes. `locateBoth(offset)` returns zero-based positions. Legacy locations count UTF-8 leading bytes and LF. ECMAScript locations count UTF-16 code units and recognize CR, LF, CRLF and both Unicode separators. The source must have fewer than 2³¹−1 bytes.
