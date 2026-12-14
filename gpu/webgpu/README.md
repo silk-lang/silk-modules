@@ -71,9 +71,17 @@ For asynchronous queries, use these methods on the device. Completion and cancel
 
 ## Rendering
 
-Compile WGSL with `shader`, create a render or compute pipeline, and build bind group zero from at most sixteen buffer, sampler or texture-view bindings. The render path supports one vertex stream, 16/32-bit indices, direct and indirect draws, instancing, one color attachment, optional depth testing, and four-sample MSAA resolve. In a pass, omitted bindings preserve previous state. No per-draw storage allocation is required. The device supports one active encoder. Pass multiple draws to `render` between `begin` and `submit`.
+Compile WGSL with `shader`, create a render or compute pipeline, and build bind group zero from buffer, sampler or texture-view bindings. Up to sixteen entries fit on the stack. Larger groups use a temporary array. The render path supports one vertex stream, 16/32-bit indices, direct and indirect draws, instancing, one color attachment, optional depth testing, and four-sample MSAA resolve. In a pass, omitted bindings preserve previous state. No per-draw storage allocation is required. The device supports one active encoder. Pass multiple draws to `render` between `begin` and `submit`.
 
 Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
+
+## Explicit layouts and command buffers
+
+Use `bindGroupLayout(entries,label)` with a slice of `WGPUBindGroupLayoutEntry` records. Raw extension chains are rejected by this entry point. Combine layouts with `pipelineLayout(groups,immediateSize,label)`, then set `PipelineOptions.layout` or call `computePipelineWithLayout` or `startComputePipelineWithLayout`. To obtain a group's layout from a pipeline, call `getBindGroupLayout(pipeline,index)`.
+
+`bindGroup` and `bindGroupRanges` accept an explicit group layout or a pipeline whose group zero layout should be inferred. `BindingRange` specifies byte offsets and sizes for buffers. A zero size or `WGPU_WHOLE_SIZE` selects the remaining bytes. Supply dynamic offsets to the pass encoder at binding time.
+
+Use `submit()` to finish and submit the active command encoder directly. Use `finishCommands(label)` to retain the command buffer for a later call to `submitCommands`. Submit each command buffer at most once. The device owns all retained command buffers until the corresponding stack reset.
 
 ## Bundles and queries
 
