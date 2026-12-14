@@ -1,4 +1,5 @@
 import std.io
+import terminal as terminal { Terminal }
 import transport { Transport }
 import std.thread { sleepMs }
 pub import bootstrap { SOURCE, MEMBERS, VM_MEMBERS }
@@ -17,10 +18,11 @@ pub owned struct Inspector {
   a: AllocRef,
   transport:Option<Transport>,
   pub allowTransport:bool,
+  tty:Terminal,
 }
 
 impl Inspector {
-  pub fn make(a: AllocRef) -> Self { return { a,.None,false }; }
+  pub fn make(a: AllocRef) -> Self { return { a,.None,false,Terminal.make() }; }
 }
 
 fn micros() -> u64 { return monotonicNowNs()/1000; }
@@ -45,29 +47,50 @@ fn position(a: AllocRef, source: str, offset: usize) -> Result<js.SourceLocation
 struct Deadline {
   end: u64,
   elapsed: bool,
+  sigint: bool,
+  flush: bool,
+  stopped: bool,
+  wait:js.WaitInterrupt,
   context: usize,
   service: *fn(usize,&mut VM) -> bool,
   cancel: *fn(usize,&VM) -> bool,
 }
 
+fn stop(d:&mut Deadline)->bool{
+  if(d.sigint && terminal.take(true)){d.stopped=true;return true;}
+  if(monotonicNowNs()<d.end)return false;
+  d.elapsed=true;
+  return true;
+}
+fn pollWait(ptr:*void)->bool{
+  unsafe{
+    d:=(*Deadline)ptr;
+    if(stop(&mut *d))return true;
+    return (*d).wait.fnPtr!=nullptr && (*d).wait.fnPtr((*d).wait.opaque);
+  }
+}
 fn pollDeadline(context: usize, vm: &mut VM) -> bool {
+
   unsafe {
     d := (*Deadline)context;
+    if((*d).flush && vm.output().len>0){io.print(vm.output());vm.clearOutput();}
+    if(stop(&mut *d))return true;
     if (((*d).service != nullptr && (*d).service((*d).context,vm)) ||
         ((*d).cancel != nullptr && (*d).cancel((*d).context,vm))) return true;
-    if (monotonicNowNs() < (*d).end) return false;
-    (*d).elapsed = true;
-    return true;
+    return false;
   }
 }
 
 impl Inspector {
-  fn timed(self: &mut Self, vm: &mut VM, callback: Value, timeout: Value) -> Result<Value,AllocError> {
-    if (timeout.tag != .Number || !(timeout.number >= 1 && timeout.number <= 4294967295.0)) {
+  fn timed(self: &mut Self, vm: &mut VM, callback: Value, timeout: Value, sigint: bool) -> Result<Value,AllocError> {
+    if ((!sigint || timeout.tag!=.Undefined) && (timeout.tag != .Number || !(timeout.number >= 1 && timeout.number <= 4294967295.0))) {
       error := try vm.formatError("RangeError","Invalid script timeout",true);
       return .Ok(vm.raise(error));
     }
-    d: Deadline = { monotonicNowNs()+(u64)timeout.number*1000000, false, vm.interruptContext, vm.service, vm.interrupt };
+    end:=timeout.tag==.Undefined ? ~(u64)0 : monotonicNowNs()+(u64)timeout.number*1000000;
+    d: Deadline = { end, false, sigint,self.allowTransport, false, vm.atomics.waitInterrupt(),vm.interruptContext,vm.service,vm.interrupt };
+    if(sigint)terminal.enter(true);
+    unsafe{vm.atomics.setInterrupt(&pollWait,(*void)&mut d);}
     after := vm.interruptAfter;
     vm.interruptContext = unsafe { (usize)(*Deadline)&mut d };
     vm.interrupt = nullptr;
@@ -75,19 +98,31 @@ impl Inspector {
     vm.interruptAfter = vm.steps;
     empty: [1]Value = {};
     result := vm.callbackScoped(HOST,self,callback,empty[..0]);
+    if(sigint)terminal.leave(true);
+    unsafe {vm.atomics.setInterrupt(d.wait.fnPtr,d.wait.opaque);}
     vm.interruptContext = d.context;
     vm.interrupt = d.cancel;
     vm.service = d.service;
     vm.interruptAfter = after;
-    if (!d.elapsed || vm.fault != .Terminated) return result;
+    if ((!d.elapsed && !d.stopped) || vm.fault != .Terminated) return result;
+    vm.setUncatchable(false);
     vm.fault = .None;
-    error := try vm.formatError("Error","Script execution timed out",true);
-    code := try vm.string("ERR_SCRIPT_EXECUTION_TIMEOUT");
+    error := try vm.formatError("Error",d.stopped ? "Script execution was interrupted by SIGINT" : "Script execution timed out",true);
+    code := try vm.string(d.stopped ? "ERR_SCRIPT_EXECUTION_INTERRUPTED" : "ERR_SCRIPT_EXECUTION_TIMEOUT");
     try vm.setField(error,"code",code);
     return .Ok(vm.raise(error));
   }
 }
 
+fn signalService(context:usize,vm:&mut VM)->bool{
+  if(vm.output().len!=0){io.print(vm.output());vm.clearOutput();}
+  if(context!=2 || !terminal.take(false))return false;
+  vm.interruptedBySignal=true;
+  io.eprint("KEYBOARD_INTERRUPT: Script execution was interrupted by `SIGINT`");
+  if let .Ok(stack)=vm.sourceTrace(){io.eprint(stack.asStr());}
+  io.eprintln("");
+  return true;
+}
 impl NativeHost for Inspector {
   fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
     command := args.arg(vm,0);
@@ -118,7 +153,26 @@ impl NativeHost for Inspector {
       }
       return .Ok(boolean(false));
     }
-    if (eq(op,"timed")) return self.timed(vm,data,param);
+    if(op=="tty" && self.allowTransport){
+      action:=data;
+      return self.tty.dispatch(vm,action);
+    }
+    if(op=="signal" && self.allowTransport){
+      if(vm.service==nullptr || vm.service==&signalService){
+        if(data.number==2)vm.traceLocations=true;
+        vm.interruptContext=(usize)data.number;
+        vm.service=signalService;
+        vm.interruptAfter=vm.steps;
+      }
+      enabled:=data.number!=0;
+      if(enabled!=self.tty.listening){
+        if(enabled)terminal.enter(false);else terminal.leave(false);
+        self.tty.listening=enabled;
+      }
+      return .Ok(boolean(true));
+    }
+    if(op=="pending")return .Ok(boolean(self.tty.listening && terminal.take(false)));
+    if (eq(op,"timed")){sig:=args.arg(vm,3).number!=0;return self.timed(vm,data,param,sig);}
     if (eq(op,"isProxy")) return .Ok(boolean(vm.isUserProxy(data)));
     if (eq(op,"identifier")) return .Ok(boolean(ident(vm.asText(data))));
     if (eq(op,"locations")) {
