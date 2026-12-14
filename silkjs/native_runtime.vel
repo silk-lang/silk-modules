@@ -1,0 +1,175 @@
+// Native runtime storage for embedders. Context handles are one-based
+// indices so vector expansion during a nested dispatch cannot move a
+// borrowed context. Every live guest edge uses the VM's tracing registry.
+import runtime { VM }
+import runtime_classes as classes { ClassDef }
+import atom_table { AtomTable }
+import shapes { Edge }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import runtime_policy { RuntimePolicy }
+
+pub const USER_VALUES: usize=8;
+owned struct Context {
+  references: usize,
+  global: Edge,
+  roots: Vec<Edge>,
+}
+owned struct Job { realm: usize, function: u32, arguments: Vec<Edge> }
+pub struct JobResult { pub status: i32, pub context: usize }
+
+pub owned struct NativeRuntime {
+  a: AllocRef,
+  pub policy: RuntimePolicy,
+  pub atoms: AtomTable,
+  table: Vec<ClassDef>,
+  contexts: Vec<Context>,
+  pending: Vec<Option<Job>>,
+  head: usize,
+}
+pub interface JobDispatcher {
+  fn dispatch(self: &mut Self, runtime: &mut NativeRuntime, vm: &mut VM, context: usize,
+    function: u32, arguments: &[Edge]) -> Result<Edge,AllocError>;
+}
+
+impl NativeRuntime {
+  pub fn make(a: AllocRef, stackTop: usize) -> Result<Self,AllocError> {
+    atoms:=match AtomTable.make(a) { .Ok(t)=>t,_=>{return .Err(.OutOfMemory);} };
+    table:=Vec<ClassDef>.new(a);
+    try table.reserveExact(classes.INITIAL);
+    for (i: usize=0;i<classes.INITIAL;i++) try table.push(classes.standard(i));
+    return .Ok({a,RuntimePolicy.new(stackTop),atoms,table,Vec<Context>.new(a),Vec<Option<Job>>.new(a),0});
+  }
+  pub fn classCount(self: &Self) -> usize {return self.table.len();}
+  pub fn registered(self: &Self,id: u32) -> bool {
+    return id<self.table.len() && self.table.asSlice()[id].id!=0;
+  }
+  pub fn definition(self: &Self,id: u32) -> Option<ClassDef> {
+    if (!self.registered(id)) return .None;
+    return .Some(self.table.asSlice()[id]);
+  }
+  pub fn registerAtom(self: &mut Self,id: u32,atom: u32,definition: ClassDef) -> Result<bool,AllocError> {
+    if (id>=65536 || self.registered(id)) return .Ok(false);
+    old:=self.table.len();
+    if (id>=old) {
+      count:=old*3/2;
+      if (count<=id) count=(usize)id+1;
+      // Registration grows live contexts in source order. A failure
+      // leaves earlier expansions in place but no visible class or name.
+      for (i: usize=0;i<self.contexts.len();i++) {
+        c:=&mut self.contexts.asMutSlice()[i];
+        if (c.references==0) continue;
+        c.roots.truncate(USER_VALUES+old);
+        try c.roots.reserveExact(count-old);
+        while (c.roots.len()<count+USER_VALUES) try c.roots.push(Edge.null());
+      }
+      try self.table.reserveExact(count-old);
+      while (self.table.len()<count) try self.table.push({});
+    }
+    definition.id=id;
+    definition.name=self.atoms.duplicate(atom);
+    previous:=self.table.asSlice()[id].name;
+    self.table.asMutSlice()[id]=definition;
+    self.atoms.release(previous);
+    return .Ok(true);
+  }
+  pub fn registerClass(self: &mut Self,id: u32,name: &[u8],definition: ClassDef) -> Result<bool,AllocError> {
+    atom:=match self.atoms.internClassName(name) { .Ok(atom)=>atom,_=>{return .Err(.OutOfMemory);} };
+    result:=self.registerAtom(id,atom,definition);
+    self.atoms.release(atom);
+    return result;
+  }
+
+  pub fn newContext(self: &mut Self, global: Edge) -> Result<usize,AllocError> {
+    roots:=Vec<Edge>.new(self.a);
+    n:=self.table.len()+USER_VALUES;
+    try roots.reserveExact(n);
+    while (roots.len()<USER_VALUES) try roots.push(Edge.empty());
+    while (roots.len()<n) try roots.push(Edge.null());
+    try self.contexts.push({1,global,roots});
+    return .Ok(self.contexts.len());
+  }
+  pub fn owners(self: &Self,id: usize) -> usize {
+    if (id==0 || id>self.contexts.len()) return 0;
+    return self.contexts.asSlice()[id-1].references;
+  }
+  pub fn retainContext(self: &mut Self,id: usize) -> bool {
+    n:=self.owners(id);
+    if (n==0 || n==~(usize)0) return false;
+    self.contexts.asMutSlice()[id-1].references=n+1;
+    return true;
+  }
+  // Returns whether the handle is still live.
+  pub fn releaseContext(self: &mut Self,id: usize) -> bool {
+    if (self.owners(id)==0) return false;
+    context:=&mut self.contexts.asMutSlice()[id-1];
+    context.references--;
+    if (context.references!=0) return true;
+    context.global=Edge.empty();
+    context.roots=Vec<Edge>.new(self.a);
+    return false;
+  }
+  pub fn prototypeCount(self: &Self,id: usize) -> usize {
+    if (self.owners(id)==0) return 0;
+    return self.contexts.asSlice()[id-1].roots.len()-USER_VALUES;
+  }
+  pub fn global(self: &Self,id: usize) -> Result<Edge,AllocError> {
+    if (self.owners(id)==0) return .Ok(Edge.empty());
+    return self.contexts.asSlice()[id-1].global.copy();
+  }
+  pub fn setValue(self: &mut Self,id: usize,index: i32,value: Edge) -> bool {
+    if (self.owners(id)==0 || index<0 || (usize)index>=USER_VALUES) return false;
+    self.contexts.asMutSlice()[id-1].roots.asMutSlice()[index]=value;
+    return true;
+  }
+  pub fn getValue(self: &Self,id: usize,index: i32) -> Result<Edge,AllocError> {
+    if (self.owners(id)==0 || index<0 || (usize)index>=USER_VALUES) return .Ok(Edge.empty());
+    return self.contexts.asSlice()[id-1].roots.asSlice()[index].copy();
+  }
+  pub fn setPrototype(self: &mut Self,id: usize,classId: u32,value: Edge) -> bool {
+    if (classId>=self.prototypeCount(id)) return false;
+    self.contexts.asMutSlice()[id-1].roots.asMutSlice()[classId+USER_VALUES]=value;
+    return true;
+  }
+  pub fn getPrototype(self: &Self,id: usize,classId: u32) -> Result<Edge,AllocError> {
+    if (classId>=self.prototypeCount(id)) return .Ok(Edge.empty());
+    return self.contexts.asSlice()[id-1].roots.asSlice()[classId+USER_VALUES].copy();
+  }
+
+  pub fn enqueue(self: &mut Self,context: usize,function: u32,arguments: &[Edge]) -> Result<bool,AllocError> {
+    if (self.owners(context)==0) return .Ok(false);
+    argv:=try Vec<Edge>.withCapacity(self.a,arguments.len);
+    for (i: usize=0;i<arguments.len;i++) try argv.push(try arguments[i].copy());
+    // Reserve before transferring the realm root. If argv or queue
+    // growth fails there is no dispatch and no new context ownership.
+    try self.pending.reserve(1);
+    if (!self.retainContext(context)) return .Err(.Overflow);
+    job: Job={context,function,argv};
+    try self.pending.push(.Some(job));
+    return .Ok(true);
+  }
+  pub fn jobCount(self: &Self) -> usize { return self.pending.len()-self.head; }
+  pub fn execute(self: &mut Self, vm: &mut VM, hooks: &mut dyn JobDispatcher) -> Result<JobResult,AllocError> {
+    if (self.jobCount()==0) return .Ok({0,0});
+    entry:=replace<Option<Job>>(&mut self.pending.asMutSlice()[self.head],.None);
+    job:=match entry { .Some(j)=>j,.None=>{return .Err(.InvalidLayout);} };
+    self.head++;
+    if (self.jobCount()==0) {self.pending.clear();self.head=0;}
+    else if (self.head>=32 && self.head>=self.jobCount()) {
+      // Amortized constant-time FIFO, retaining no consumed arguments.
+      n:=self.jobCount();
+      for (i: usize=0;i<n;i++) {
+        next:=replace<Option<Job>>(&mut self.pending.asMutSlice()[self.head+i],.None);
+        self.pending.asMutSlice()[i]=next;
+      }
+      self.pending.truncate(n);
+      self.head=0;
+    }
+    result:=hooks.dispatch(self,vm,job.realm,job.function,job.arguments.asSlice());
+    context:=self.releaseContext(job.realm)?job.realm:0;
+    value:=try result;
+    return .Ok({value.get().tag==.Exception?-1:1,context});
+  }
+}
