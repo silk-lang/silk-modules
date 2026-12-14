@@ -17,6 +17,7 @@ import std.mem.layout { AllocError }
 // Only routines that use new.target directly or in a nested arrow need
 // the extra lexical slot. The flag is serialized in existing function flags.
 pub const READS_NEW_TARGET: u32 = 32768;
+pub const METHOD: u32 = 262144;
 pub const ASYNC_BODY: u32 = 65536;
 const CAPTURE_ARGUMENTS: u32 = 131072;
 pub enum Op : u8 {
@@ -31,10 +32,21 @@ pub const PROTOTYPE_LITERAL: i32 = -1;
 
 pub struct Instruction {
   pub op: Op,
+  // Stored in the padding before mode. Classify fast lexical reads once
+  // at emission or decode, without changing the serialized representation.
+  pub loadClass: u8,
   pub mode: i16,
   pub x: u32,
   pub y: u32,
   pub source: u32,
+}
+
+// 1 and 2 read local slots, 3 and 4 read an immediate enclosing frame.
+// Even nonzero classes perform a named property read after the slot.
+inline fn classify(op: Op, mode: i16, y: u32) -> u8 {
+  if (op == .Load && y <= 1) return 1+(u8)y*2;
+  if (op == .LoadField && (u32)mode <= 1) return 2+(u8)mode*2;
+  return 0;
 }
 
 pub struct FunctionCode {
@@ -109,7 +121,7 @@ impl Builder {
   fn write(self: &mut Self, kind: Op, mode: i32, x: u32, y: u32) -> Result<u32, AllocError> {
     pc := self.pc();
     if (pc == NO_NODE) return .Err(.Overflow);
-    instruction: Instruction = { kind, (i16)mode, x, y, self.at };
+    instruction: Instruction = { kind, classify(kind,(i16)mode,y), (i16)mode, x, y, self.at };
     try self.bc.instructions.push(instruction);
     return .Ok(pc);
   }
@@ -287,6 +299,16 @@ fn bind(e: &mut Builder, id: u32, init: bool) -> Result<bool, AllocError> {
 
 fn memberKey(e: &mut Builder, id: u32) -> Result<u32,AllocError>;
 
+// Fold a single literal onto a consumer as a one-based constant. A
+// RegExp literal still needs a fresh object on every evaluation.
+fn takeLiteral(e: &mut Builder, id: u32, start: u32) -> u32 {
+  if (e.tree[id].kind != Kind.Literal || e.pc() != start+1) return 0;
+  operand := e.bc.instructions.asSlice()[start];
+  if (operand.op != .Constant || e.bc.values.asSlice()[operand.x].tag == .Pattern) return 0;
+  e.bc.instructions.truncate(start);
+  return operand.x+1;
+}
+
 fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
   id := node.firstChild;
   rhs := e.next(id);
@@ -301,47 +323,44 @@ fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
   }
   keyId: u32 = 0;
   receiver := false;
-  if (field && op == 61 && node.kind != Kind.Update) {
+  if (field) {
     first := e.pc();
     keyId = try memberKey(e,id);
-    if (keyId != 0 && e.tree[target.firstChild].kind == Kind.This &&
+    if (op == 61 && keyId != 0 && e.tree[target.firstChild].kind == Kind.This &&
         (e.tree[e.frame].flags & (ast.CONSTRUCTOR | ast.DERIVED)) != (ast.CONSTRUCTOR | ast.DERIVED)) {
       // The receiver is immutable within this activation.
       receiver = true;
       e.bc.instructions.truncate(first);
     }
-  } else if (field) try member(e, id);
+  }
   if (node.kind == Kind.Update) {
     delta := op == tok.TOK_INC ? 1 : -1;
     if (node.detail == 1) delta *= 2;
-    if (field) try e.write(.UpdateField, delta, 0, 0);
+    if (field) try e.write(.UpdateField, delta, keyId, 0);
     else try e.variable(id, .Update, delta);
     return .Ok(true);
   }
   jump := NO_NODE;
   if (op != 61) {
-    if (field) try e.simple(.GetRef);
+    if (field) try e.write(.GetRef,0,keyId,0);
     else try e.variable(id, .Load, 0);
     if (op >= tok.TOK_LAND_ASSIGN && op <= tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN) {
       logical := op == tok.TOK_LAND_ASSIGN ? tok.TOK_LAND : (op == tok.TOK_LOR_ASSIGN ? tok.TOK_LOR : tok.TOK_DOUBLE_QUESTION_MARK);
-      jump = try e.write(.ShortCircuit, logical, 0, field ? 2 : 0);
+      // Retain the receiver once. Only computed keys occupy a second
+      // stack slot when the short-circuit path skips the assignment.
+      jump = try e.write(.ShortCircuit, logical, 0, field ? (keyId == 0 ? 2 : 1) : 0);
     }
   }
   start := e.pc();
   try emit(e, rhs);
-  if (op != 61 && jump == NO_NODE) {
+  arithmetic := op != 61 && jump == NO_NODE;
+  literal := arithmetic || keyId != 0 ? takeLiteral(e,rhs,start) : 0;
+  if (arithmetic) {
     operations: [12]i32 = { 42, 47, 37, 43, 45, tok.TOK_SHL, tok.TOK_SAR, tok.TOK_SHR, 38, 94, 124, tok.TOK_POW };
-    try e.write(.Binary, operations[op - tok.TOK_MUL_ASSIGN], 0, 0);
+    try e.write(.Binary, operations[op - tok.TOK_MUL_ASSIGN], 0, literal);
+    literal = 0;
   }
   if (field) {
-    literal: u32 = 0;
-    if (keyId != 0 && e.tree[rhs].kind == Kind.Literal && e.pc() == start+1) {
-      operand := e.bc.instructions.asSlice()[start];
-      if (operand.op == .Constant && e.bc.values.asSlice()[operand.x].tag != .Pattern) {
-        e.bc.instructions.truncate(start);
-        literal = operand.x+1;
-      }
-    }
     try e.write(.Set,receiver ? 1 : 0,keyId,literal);
   }
   else try e.variable(id, .Store, 0);
@@ -734,7 +753,7 @@ fn discard(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   // result without branching. Its store can also discard the value.
   while (n.kind == Kind.Group || n.kind == Kind.Sequence)
     n = e.tree[n.kind == Kind.Sequence ? e.next(n.firstChild) : n.firstChild];
-  if (n.kind == Kind.Assignment && n.op == 61) {
+  if (n.kind == Kind.Assignment && (n.op < tok.TOK_LAND_ASSIGN || n.op > tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN)) {
     last := e.pc()-1;
     inst := &mut e.bc.instructions.asMutSlice()[last];
     if (inst.op == .Store) { inst.mode = 1; return .Ok(true); }
@@ -1021,6 +1040,7 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
         load.op = .LoadField;
         load.mode = (i16)load.y;
         load.y = name-1;
+        load.loadClass = classify(load.op,load.mode,load.y);
         return .Ok(true);
       }
     }
@@ -1043,17 +1063,8 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
     } else {
       rightStart := e.pc();
       try emit(e, right);
-      // An immediate right operand uses a one-based constant index.
-      // Regex literals are objects and require fresh instantiation.
-      if (e.tree[right].kind == Kind.Literal && e.pc() == rightStart+1) {
-        operand := e.bc.instructions.asSlice()[rightStart];
-        if (operand.op == .Constant && e.bc.values.asSlice()[operand.x].tag != .Pattern) {
-          e.bc.instructions.truncate(rightStart);
-          try e.write(.Binary,op,0,operand.x+1);
-          return .Ok(true);
-        }
-      }
-      try e.write(.Binary, op, 0, 0);
+      literal := takeLiteral(e,right,rightStart);
+      try e.write(.Binary, op, 0, literal);
     }
   } else try e.write(.Unsupported, (i32)k, 0, 0);
   return .Ok(true);
@@ -1088,6 +1099,7 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
   data := e.bc.routines.asSlice()[functionId];
   data.start = e.pc();
   data.flags = n.flags | (data.flags & (ASYNC_BODY | CAPTURE_ARGUMENTS));
+  if (n.kind == Kind.Method) data.flags |= METHOD;
   data.arrow = n.kind == Kind.Arrow;
   e.at = n.start;
   if (n.kind == Kind.Program) try emit(e, frame);
@@ -1470,7 +1482,7 @@ pub fn compile(a: AllocRef, parser: &Parser) -> Result<Bytecode, AllocError> {
 // This compact format is private to the built-in bootstrap. It stores one
 // dependency-free module with IDs starting at zero. Bump when lowering,
 // module initialization, opcode assignments or value tags change.
-pub const PRELUDE_VERSION: u32 = 11;
+pub const PRELUDE_VERSION: u32 = 12;
 
 fn uint(out: &mut ByteBuf, x: u32) -> Result<bool, AllocError> {
   while (x >= 128) {
@@ -1607,7 +1619,7 @@ impl Bytecode {
       y := try r.next();
       delta := try r.next();
       last += (delta >> 1) ^ (0U - (delta & 1));
-      instruction: Instruction = { (Op)op, (i16)mode, x, y, last };
+      instruction: Instruction = { (Op)op, classify((Op)op,(i16)mode,y), (i16)mode, x, y, last };
       try self.instructions.push(instruction);
     }
     if (r.at != bytes.len) return .Err(.InvalidLayout);
