@@ -4,7 +4,7 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use the accompanying self-hosted Vel compiler at local commit `cd3bc36` on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use the accompanying self-hosted Vel compiler at local commit `28a5f68` on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
 (cd ../vel && tools/build-vel.sh)
@@ -94,7 +94,7 @@ are separate from the offline suite.
 | [tailwind](tailwind/) | Offline utility generation and a pinned CLI downloader, builder and watcher |
 | [css](css/) | Selectors, cascade layers, media queries, variables, CSSOM, Typed OM, colors, lengths, math and layout conversion |
 | [graphics](graphics/) | Geometry, compositing, blending, filters, PNG encoding, texture atlas management, UI scenes, editor and [native renderer](graphics/ui_renderer/) |
-| [codec](codec/) | PNG, Adam7, APNG first frames, sequential and progressive JPEG, EXIF orientation and ICC conversion |
+| [codec](codec/) and [standalone JPEG](jpeg/) | PNG, Adam7, APNG first frames, sequential and progressive JPEG, EXIF orientation and ICC conversion |
 | [compression](compression/) | DEFLATE, zlib, gzip, Brotli, Zstandard, CRC-32 and Adler-32 |
 | [native_compression](native_compression/) | Streaming zlib, gzip, raw DEFLATE, Brotli and Zstandard, dictionaries and background jobs |
 | [gpu](gpu/) | Dawn WebGPU, X11 surfaces, readback, compute, indexed rendering and streaming passes |

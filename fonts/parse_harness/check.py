@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core, layout and metrics dumps with the corresponding Silk fields.
+"""Compare Vel directory, core, layout, variation and metrics dumps with the corresponding Silk fields.
 
 The default mode checks frozen hashes of outputs projected by the Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
-The comparison covers the v1 through v3 fields plus the vertical metrics tables.
-Variation and model APIs introduced after v3 remain outside this comparison.
+The comparison covers the v1 through v4 fields plus the vertical metrics tables.
+AAT and model APIs introduced after v4 remain outside this comparison.
 """
 import argparse
 import hashlib
@@ -161,6 +161,34 @@ CORE = re.compile(rb'^font\[\d+\]\.(?:head|maxp|MAXP|cmap|DMAP|hhea|HHEA|hmtx|HM
 LAYOUT = re.compile(rb'^font\[\d+\]\.(?:GDEF|GSUB|GPOS)\.')
 
 
+VARIATIONS = re.compile(
+    rb'^font\[\d+\]\.(?:fvar|avar|HVAR|VVAR|MVAR|gvar|GVAR|glyf|vhea|VHEA|vmtx|VMTX|VORG|'
+    rb'glyfLoca|GLYFLOCA|gvarGlyphs|GVARGlyphs|HVARMetrics|VVARMetrics|MVARMetrics)[.\[]')
+NODE = re.compile(rb'\.(node|ref)=(\d+)\n$')
+
+
+class VariationDump:
+    """Relocate graph IDs around tables added between VORG and glyfLoca after v4."""
+    def __init__(self):
+        self.data = bytearray(b'font-dump.version=4\ndump.scope=variation-tables\n')
+        self.nodes = {}
+
+    def add(self, line):
+        if b'.sfntVersion=' in line:
+            self.nodes.clear()
+        match = NODE.search(line)
+        if match:
+            kind, old = match.groups()
+            if kind == b'node':
+                if old in self.nodes:
+                    raise ValueError(f'duplicate node in reference: {line!r}')
+                self.nodes[old] = str(len(self.nodes)+1).encode()
+            if old not in self.nodes:
+                raise ValueError(f'unknown node in reference: {line!r}')
+            line = line[:match.start(2)] + self.nodes[old] + b'\n'
+        self.data.extend(line)
+
+
 class Core:
     """Expand v9 shared views to the independent records of format 2.
 
@@ -209,11 +237,13 @@ def profiles(reference, path):
         directory = bytearray(b'font-dump.version=1\ndump.scope=directory\n')
         metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
         core = Core()
+        variations = VariationDump()
         layout = bytearray(b'font-dump.version=3\ndump.scope=layout-tables\n')
         for line in output:
             if not line.endswith(b'\n') or b'=traversal-limit' in line:
                 raise ValueError(f'{path.name}: incomplete Silk dump')
             if DIRECTORY.match(line):
+                variations.add(line)
                 layout.extend(line)
                 directory.extend(line)
                 metrics.extend(line)
@@ -222,14 +252,18 @@ def profiles(reference, path):
                 if METRICS.match(line):
                     metrics.extend(line)
                 if CORE.match(line):
+                    variations.add(line)
                     layout.extend(line)
                     core.add(line)
-                elif LAYOUT.match(line) and b'.intersections[' not in line and b'.evaluated[' not in line:
-                    # Intersections arrived in format 7, store evaluations in 4.
-                    layout.extend(line)
+                elif LAYOUT.match(line) and b'.intersections[' not in line:
+                    variations.add(line)
+                    if b'.evaluated[' not in line:
+                        layout.extend(line)
+                elif VARIATIONS.match(line):
+                    variations.add(line)
         if b'file.length=' not in directory:
             raise ValueError(f'{path.name}: missing length')
-        return directory, metrics, core.data, layout
+        return directory, metrics, core.data, layout, variations.data
 
 
 def build_reference(src, temp):
@@ -241,6 +275,76 @@ def build_reference(src, temp):
     subprocess.run([os.environ.get('SILKC','silkc'),'build','--ignore-silk-version'],cwd=harness,check=True)
     reference, = (harness/'build').glob('*/dev/font-parse-test-harness')
     return reference
+
+
+def variation_cases():
+    """Extended and ordinary probes from font_harness_variation_fixtures.silk."""
+    def gvar(extended, full, wide=False):
+        width = 4 if full else 2
+        shared = 20 + extended + 4*width
+        offset = 65537 if wide else 8+extended
+        payloads = []
+        for delta in (20,40):
+            data = pack('>H',1) + offset.to_bytes(2+extended,'big') + pack('>HH',7,8192)
+            data = data.ljust(offset,b'\0') + bytes([0,1,delta,0,1,0,delta])
+            if not full:
+                data += bytes(len(data)%2)
+            payloads.append(data)
+        body = b''.join(payloads)
+        raw = pack('>4HI',1,0,1,1,shared) + (3).to_bytes(2+extended,'big') + pack('>HI',int(full),shared+2)
+        for pos in [0,0,len(payloads[0]),len(body)]:
+            raw += (pos if full else pos//2).to_bytes(width,'big')
+        return raw + pack('>H',16384) + body
+
+    yield 'avar-trailing', sfnt([(b'avar',pack('>8H',1,0,0,1,0,1,0,16384))])
+    head = pack('>I',65536)+bytes(46)+pack('>HH',1,0)
+    glyphs = pack('>12H',0,1,0,100,100,0,0,2,0,100,100,0)
+    for e in [0,1]:
+        tag = b'GVAR' if e else b'gvar'
+        if e:
+            yield 'GVAR-wide',sfnt([(tag,gvar(e,True,True))])
+        for full in [0,1]:
+            label = f'{tag.decode()}-{full}'
+            raw = gvar(e,full)
+            for i in range(len(raw)+1):
+                yield f'{label}-{i}',sfnt([(tag,raw[:i])])
+            for off in [0,1,0xffffffff]:
+                yield f'{label}-base-{off}',sfnt([(tag,raw[:16+e]+pack('>I',off)+raw[20+e:])])
+            width = 4 if full else 2
+            for a,b in [(8,4),(65530,65528),(65530,65530)]:
+                ranges = a.to_bytes(width,'big')+b.to_bytes(width,'big')
+                yield f'{label}-range-{a}-{b}',sfnt([(tag,raw[:20+e]+ranges+raw[20+e+2*width:])])
+        glyf = b'GLYF' if e else b'glyf'
+        loca = b'LOCA' if e else b'loca'
+        offsets = [pack('>3I',*v) for v in [(0,12,24),(0,24,12),(0xffffffff,)*3,(0,12,99999)]]
+        for i,raw in enumerate(offsets+[b'\0']):
+            yield f'{glyf.decode()}-{i}',sfnt(sorted([(b'head',head),(glyf,glyphs),(loca,raw)]))
+        tag = b'VHEA' if e else b'vhea'
+        for n in [0,1,65535,0xffffffff if e else 65534]:
+            header = pack('>I',69632)+bytes(30)+n.to_bytes(2+2*e,'big')
+            for i in range(len(header)+1):
+                yield f'{tag.decode()}-{n}-{i}',sfnt(sorted([
+                    (tag, header[:i]),(b'VMTX' if e else b'vmtx',pack('>4h',900,-12,800,20)),
+                    (b'MAXP' if e else b'maxp',pack('>I',20480)+(3).to_bytes(2+e,'big'))]))
+
+
+def collection(faces):
+    """Collect the given sfnts as a TTC, relocating each directory's table offsets."""
+    header = bytearray(b'ttcf'+pack('>II',65536,len(faces)))
+    base = len(header)+4*len(faces)
+    data = bytearray()
+    for face in faces:
+        raw = bytearray(face)
+        offset = base+len(data)
+        header.extend(pack('>I',offset))
+        count = int.from_bytes(raw[4:6],'big')
+        for i in range(count):
+            at = 20+16*i
+            old = int.from_bytes(raw[at:at+4],'big')
+            if old:
+                raw[at:at+4] = pack('>I',offset+old)
+        data.extend(raw)
+    return header+data
 
 
 def layout_collections(vel, temp):
@@ -256,19 +360,72 @@ def layout_collections(vel, temp):
         raise ValueError(f'expected 2650 layout probes, received {len(paths)}')
     for start in range(0, len(paths), 128):
         batch = paths[start:start+128]
-        header = bytearray(b'ttcf'+pack('>II',65536,len(batch)))
-        base = len(header)+4*len(batch)
-        data = bytearray()
+        faces = []
         for path in batch:
             raw = bytearray(path.read_bytes())
             if (len(raw) < 28 or raw[:6] != pack('>IH',65536,1)
                     or raw[20:28] != pack('>II',28,len(raw)-28)):
                 raise ValueError(f'invalid layout probe {path.name}')
-            offset = base+len(data)
-            header.extend(pack('>I',offset))
-            raw[20:24] = pack('>I',offset+28)
-            data.extend(raw)
-        yield f'layout-{start:04d}.ttc', header+data
+            faces.append(raw)
+        yield f'layout-{start:04d}.ttc', collection(faces)
+
+
+def variation_collections():
+    cases = list(variation_cases())
+    if len(cases) != 608:
+        raise ValueError(f'expected 608 variation probes, received {len(cases)}')
+    for start in range(0, len(cases), 128):
+        faces = [raw for _, raw in cases[start:start+128]]
+        yield f'variation-{start:04d}.ttc', collection(faces)
+
+
+def source_variations(source):
+    """Exercise the pinned generated table fixtures without vendoring full fonts."""
+    path = source/'modules/parse/src/generated_variation_fixtures.silk'
+    tables = {name: bytes.fromhex(raw.replace('\\x',''))
+              for name,raw in re.findall(r'fn (\w+)\(\) -> &\'static \[u8\] \{\s+return b"((?:\\x[\da-fA-F]{2})*)"',path.read_text())}
+    cases = []
+    for prefix in ('vazirmatn','checker','amstelvar','truncated','noto'):
+        for key in ('Fvar','Avar','Hvar','Vvar','Mvar','Gvar','Glyf','Loca'):
+            if prefix+key not in tables:
+                continue
+            data = tables[prefix+key]
+            tag = (key.upper() if key in ('Hvar','Vvar','Mvar') else key.lower()).encode()
+            face = {b'maxp':tables[prefix+'Maxp'],b'head':pack('>I',65536)+bytes(50)}
+            if key in ('Glyf','Loca'):
+                face[b'glyf'] = tables[prefix+'Glyf']
+                face[b'loca'] = tables[prefix+'Loca']
+            # Test every short prefix. Sample longer tables across their
+            # full length and at both sides of the last byte.
+            n = len(data)
+            cuts = range(n+1) if n <= 512 else sorted(set(range(161)) | set(range(0,n,n//32)) | {n-1,n})
+            for cut in cuts:
+                face[tag] = data[:cut]
+                cases.append(sfnt(sorted(face.items())))
+    if len(cases) != 3654:
+        raise ValueError(f'expected 3654 pinned variation prefixes, received {len(cases)}')
+    for start in range(0, len(cases), 96):
+        yield f'source-{start:04d}.ttc', collection(cases[start:start+96])
+
+
+def probe_dumps(temp, tools, reference, manifest, groups, flag, profile):
+    lines = 0
+    for name, data in groups:
+        path = temp/name
+        path.write_bytes(data)
+        expected = profiles(reference,path)[profile] if reference else None
+        for exe in tools:
+            actual = subprocess.run([exe,flag,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
+            if expected is None:
+                expected = actual
+            if expected != actual:
+                for i,(a,b) in enumerate(itertools.zip_longest(expected.splitlines(),actual.splitlines()),1):
+                    if a != b:
+                        raise ValueError(f'{name} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
+                raise ValueError(f'{name}: newline mismatch')
+        lines += expected.count(b'\n')
+        manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{flag[2:]}\n')
+    return lines
 
 
 def compare(args, temp):
@@ -280,7 +437,7 @@ def compare(args, temp):
     for backend in backends:
         exe = temp/backend
         subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
-        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
+        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
         if Path('/dev/full').exists():
@@ -290,12 +447,12 @@ def compare(args, temp):
                         raise ValueError(f'{backend}: write failure was not reported for {arg}')
         tools.append(exe)
     manifest = []
-    lines = [0,0,0,0]
+    lines = [0,0,0,0,0]
     for name, data in itertools.chain(containers(),cmaps(),tables()):
         path = temp/name
         path.write_bytes(data)
         oracle = profiles(reference,path) if reference else None
-        for profile, flags in enumerate(([],['--metrics'],['--tables'],['--layout'])):
+        for profile, flags in enumerate(([],['--metrics'],['--tables'],['--layout'],['--variations'])):
             expected = oracle[profile] if oracle else None
             for exe in tools:
                 result = subprocess.run([exe,*flags,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
@@ -307,30 +464,25 @@ def compare(args, temp):
                             raise ValueError(f'{name} {flags} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
                     raise ValueError(f'{name}: newline mismatch')
             lines[profile] += expected.count(b'\n')
-            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{("directory","metrics","tables","layout")[profile]}\n')
-    fixtures = len(manifest)//4
-    probe_lines = 0
-    for name, data in layout_collections(args.vel, temp):
-        path = temp/name
-        path.write_bytes(data)
-        expected = profiles(reference,path)[3] if reference else None
-        for exe in tools:
-            actual = subprocess.run([exe,'--layout',path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
-            if expected is None:
-                expected = actual
-            if expected != actual:
-                for i,(a,b) in enumerate(itertools.zip_longest(expected.splitlines(),actual.splitlines()),1):
-                    if a != b:
-                        raise ValueError(f'{name} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
-                raise ValueError(f'{name}: newline mismatch')
-        probe_lines += expected.count(b'\n')
-        manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.layout\n')
+            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{("directory","metrics","tables","layout","variations")[profile]}\n')
+    fixtures = len(manifest)//5
+    probe_lines = probe_dumps(temp,tools,reference,manifest,layout_collections(args.vel,temp),'--layout',3)
+    extra_lines = probe_dumps(temp,tools,reference,manifest,variation_collections(),'--variations',4)
+    if args.variation_source:
+        extra = []
+        total = probe_dumps(temp,tools,reference,extra,source_variations(args.variation_source),'--variations',4)
+        frozen = HERE/'variation-prefixes.sha256'
+        if args.refresh:
+            frozen.write_text(''.join(extra))
+        elif ''.join(extra) != frozen.read_text():
+            raise ValueError('Variation prefix hashes changed')
+        print(f'3654 source prefixes, {total} variation lines per backend passed')
     hashes = ''.join(manifest)
     if args.refresh:
         GOLDEN.write_text(hashes)
     elif hashes != GOLDEN.read_text():
         raise ValueError('Projected dump hashes changed. Check with --reference or --build-reference.')
-    print(f'{fixtures} fixtures, {lines[0]} directory, {lines[1]} metrics, {lines[2]} core-table and {lines[3]} layout lines plus {probe_lines} lines for 2650 layout probes per backend, {", ".join(backends)} passed')
+    print(f'{fixtures} fixtures, {lines[0]} directory, {lines[1]} metrics, {lines[2]} core-table, {lines[3]} layout and {lines[4]} variation lines plus {probe_lines} lines for 2650 layout probes and {extra_lines} for 608 variation probes per backend, {", ".join(backends)} passed')
 
 
 if __name__ == '__main__':
@@ -340,6 +492,7 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')
     group.add_argument('--build-reference',type=Path,metavar='FONTS',help='path to modules/lib/fonts')
+    parser.add_argument('--variation-source',type=Path,metavar='FONTS',help='test prefix probes from the pinned modules/lib/fonts source')
     parser.add_argument('--refresh',action='store_true',help='refresh projected hashes after exact Silk comparisons')
     args = parser.parse_args()
     if args.refresh and not (args.reference or args.build_reference):

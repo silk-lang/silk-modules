@@ -1,12 +1,44 @@
 // Device-space component drawing. The CPU and WebGPU paths share a display
 // list, hit targets, font plans and atlas. Cache shaped runs by label slot.
 import modules { graphics, fonts, raster, ui_assets, uiRuntime, edit }
+import vector_coverage as vc
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> graphics.Bounds { return graphics.Bounds.rect(x, y, w, h); }
+fn pixel(n: f32) -> f32 { return (f32)(i32)(n < 0 ? n - 0.5 : n + 0.5); }
+// Snap decoration edges, leaving hits and text in CSS coordinates.
+fn snapped(b: graphics.Bounds) -> graphics.Bounds {
+  return { pixel(b.xMin), pixel(b.yMin), pixel(b.xMax), pixel(b.yMax) };
+}
+const MAX_MARK_PIXELS: usize = 289;
+struct Mark { width: u32, count: usize, dx: f64, dy: f64, alpha: [MAX_MARK_PIXELS]u8 }
+impl Mark {
+  fn draw(self: &mut Self, a: AllocRef, scene: &mut graphics.Scene, clip: graphics.Bounds, b: graphics.Bounds, check: bool, ink: u32) -> bool {
+    area := b.pixels();
+    count := (usize)area.width() * (usize)area.height();
+    if (count > MAX_MARK_PIXELS || !area.valid()) return false;
+    x := (f64)pixel((b.xMin - area.xMin) * 4) / 4;
+    y := (f64)pixel((b.yMin - area.yMin) * 4) / 4;
+    if (self.count != count || self.width != (u32)area.width() || self.dx != x || self.dy != y) {
+      points: [3]vc.Point = {{ x+1.5, y+3.5 }, { x+5, y+7 }, { x+8.5, y+3.5 }};
+      if (check) points = {{ x+3.5, y+8 }, { x+6.5, y+11 }, { x+12.5, y+4.5 }};
+      path := vc.Path.make(a);
+      if let .Err(_) = path.strokeOpen(points,check ? 2 : 1.5,4) { return false; }
+      pixels: [MAX_MARK_PIXELS]u32 = {};
+      if let .Err(_) = vc.mask(a,&mut path,(u32)area.width(),pixels[..count]) { return false; }
+      for (i: usize = 0; i < count; i++) self.alpha[i] = (u8)pixels[i];
+      self.dx = x;
+      self.dy = y;
+      self.count = count;
+      self.width = (u32)area.width();
+    }
+    if let .Err(_) = scene.pathCoverage(area,graphics.ContentMask.new(clip),graphics.Background.solid(ink),self.alpha[..count]) { return false; }
+    return true;
+  }
+}
 pub struct Target { pub name: str<'static>, pub index: usize }
 pub fn id(name: str<'static>, index: usize) -> Target {
   t: Target = { name, index };
@@ -41,7 +73,7 @@ fn makeFace(data: str<'static>) -> Option<Face> {
 struct Positioned { glyph: raster.RasterGlyph, x: f32, y: f32 }
 struct Stop { x: f32, at: usize }
 owned struct Line {
-  text: ByteBuf, size: f32, bold: bool, width: f32, glyphs: Vec<Positioned>, stops: Vec<Stop>,
+  text: ByteBuf, size: f32, bold: bool, phase: f32, ascent: f32, width: f32, glyphs: Vec<Positioned>, stops: Vec<Stop>,
 }
 impl Line {
   fn make(a: AllocRef) -> Self {
@@ -50,9 +82,12 @@ impl Line {
     };
     return line;
   }
-  fn shape(self: &mut Self, text: str, size: f32, bold: bool, face: &Face, cache: &mut raster.GlyphCache,
+  fn shape(self: &mut Self, text: str, size: f32, bold: bool, origin: f32, face: &Face, cache: &mut raster.GlyphCache,
     atlas: &mut graphics.Atlas, scratch: &mut [fonts.Glyph]) -> Result<bool, AllocError> {
-    if (self.size == size && self.bold == bold && self.text.asStr() == text) return .Ok(true);
+    // A whole-pixel translation preserves the cache entry. The fractional
+    // origin participates in pen rounding before selecting an atlas tile.
+    phase := origin - (f32)(i32)origin;
+    if (self.phase == phase && self.size == size && self.bold == bold && self.text.asStr() == text) return .Ok(true);
     self.glyphs.clear();
     self.stops.clear();
     self.text.clear();
@@ -60,6 +95,8 @@ impl Line {
     self.size = size;
     self.bold = bold;
     scale := size / (f32)face.font.unitsPerEm;
+    self.phase = phase;
+    self.ascent = (f32)(i32)((f32)face.font.ascender * scale + 0.5);
     x: f32 = 0;
     for (begin: usize = 0; begin < text.len;) {
       end := begin + 256;
@@ -71,12 +108,15 @@ impl Line {
       for (i: usize = 0; i < run .len; i++) {
         g := &scratch[i];
         try self.stops.push({ x, begin + g.cluster });
-        key: raster.GlyphKey = { .font = bold ? 1 : 0, .size = size, .glyph = g.id, .scale = 1 };
+        pen := match raster.PenPosition.of((f64)(phase + x + (f32)g.xOffset * scale), (f64)(-(f32)g.yOffset * scale)) {
+          .Some(v) => v, .None => { return .Ok(false); }
+        };
+        key: raster.GlyphKey = { .subpixel = pen.subpixel, .font = bold ? 1 : 0, .size = size, .glyph = g.id, .scale = 1 };
         match cache.glyph(atlas, &face.font, &face.plan.coords, key) {
           .Ok(tile) => {
             if let .Some(image) = tile {
-              dx := (f32)(i32)(x + (f32)g.xOffset * scale + 0.5) + (f32)image.left;
-              dy := (f32)image.top - (f32)g.yOffset * scale;
+              dx := (f32)(pen.x + image.left);
+              dy := (f32)(pen.y + image.top);
               try self.glyphs.push({ image, dx, dy });
             }
           }, .Err(_) => { return .Ok(false); }
@@ -102,7 +142,7 @@ pub owned struct Canvas {
   pub scene: graphics.Scene, pub atlas: graphics.Atlas, pub cache: raster.GlyphCache,
   pub hits: Vec<Hit>, pub cursors: Vec<Cursor>, pub focus: Target, pub hover: Target, pub pressed: Target,
   pub c: Colors, pub viewport: graphics.Bounds, pub clip: graphics.Bounds, pub failed: bool,
-  tmp: ByteBuf, display: ByteBuf,
+  tmp: ByteBuf, display: ByteBuf, ticks: Mark, arrow: Mark, pub keyboard: bool,
 }
 impl Canvas {
   pub fn make(a: AllocRef) -> Option<Self> {
@@ -136,13 +176,31 @@ impl Canvas {
   }
   pub fn box(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32, border: u32) {
     if (!b.valid() || !self.clip.overlaps(b)) return;
-    q := graphics.Primitive.quad(b, graphics.ContentMask.new(self.clip), fill);
+    q := graphics.Primitive.quad(snapped(b), graphics.ContentMask.new(self.clip), fill);
     q.cornerRadii = graphics.Radii.uniform(r);
     if (border != 0) {
       q.borderWidths = graphics.Insets.uniform(1);
       q.borderColor = border;
     }
     self.push(q);
+  }
+  pub fn raised(self: &mut Self, b: graphics.Bounds) {
+    q := graphics.Primitive.shadow(snapped(b), graphics.ContentMask.new(self.clip), 0x00000026, 12, 0, 4);
+    q.cornerRadii = graphics.Radii.uniform(6);
+    self.push(q);
+    c := self.c;
+    self.box(b, c.surface, 6, c.border);
+  }
+  fn startDisabled(self: &mut Self, b: graphics.Bounds) {
+    fading := graphics.Isolation.normal();
+    fading.opacity = 0.5;
+    if let .Err(_) = self.scene.pushIsolatedLayer(b.expanded(1), graphics.ContentMask.new(self.clip), fading) { self.failed = true; }
+  }
+  fn endDisabled(self: &mut Self) {
+    if let .Err(_) = self.scene.popLayer() { self.failed = true; }
+  }
+  pub fn chevron(self: &mut Self, x: f32, y: f32) {
+    if (!self.arrow.draw(self.a, &mut self.scene, self.clip, rect(x,y,10,10), false, self.c.muted)) self.failed = true;
   }
   pub fn card(self: &mut Self, b: graphics.Bounds) {
     c := self.c;
@@ -153,7 +211,7 @@ impl Canvas {
     if (t.name.len == 0 || !b.overlaps(self.clip)) return;
     h: Hit = { b.intersect(self.clip), t };
     if let .Err(_) = self.hits.push(h) { self.failed = true; }
-    if (self.focus.same(t) && t.name != "commands" && t.name != "sizes") self.box(b.expanded(2), 0, 7, c.accent);
+    if (self.keyboard && self.focus.same(t) && t.name != "commands" && t.name != "sizes") self.box(b.expanded(2), 0, 7, c.accent);
   }
   pub fn pick(self: &Self, p: uiRuntime.Point) -> Target {
     for (i := self.hits.len(); i > 0; i--) {
@@ -179,31 +237,42 @@ impl Canvas {
     }
     self.focus = self.hits.asSlice()[next].target;
   }
-  fn shape(self: &mut Self, text: str, size: f32, bold: bool) -> Result<bool, AllocError> {
+  fn shape(self: &mut Self, text: str, size: f32, bold: bool, origin: f32) -> Result<bool, AllocError> {
     if (self.current == self.lines.len()) try self.lines.push(Line.make(self.a));
     line := &mut self.lines.asMutSlice()[self.current];
     face := bold ? &self.bold : &self.regular;
-    return line.shape(text, size, bold, face, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
+    return line.shape(text, size, bold, origin, face, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
   }
   fn draw(self: &mut Self, x: f32, y: f32, color: u32) {
     line := &self.lines.asSlice()[self.current];
     mask := graphics.ContentMask.new(self.clip);
+    left := (f32)(i32)x;
+    top := pixel(y) + line.ascent;
     for (i: usize = 0; i < line.glyphs.len(); i++) {
       g := line.glyphs.asSlice()[i];
-      b := rect(x + g.x, y + g.y, (f32)g.glyph.width(), (f32)g.glyph.height());
+      b := rect(left + g.x, top + g.y, (f32)g.glyph.width(), (f32)g.glyph.height());
       if (self.clip.overlaps(b)) {
         if let .Err(_) = self.scene.submit(graphics.Primitive.glyph(b, mask, g.glyph.tile, color)) { self.failed = true; }
       }
     }
     self.current++;
   }
+  // Reuse the shaped run in the subsequent text() call.
+  pub fn measure(self: &mut Self, x: f32, value: str, size: f32, bold: bool) -> f32 {
+    if (value.len == 0) return 0;
+    if (match self.shape(value, size, bold, x) { .Ok(ok) => !ok, .Err(_) => true }) {
+      self.failed = true;
+      return 0;
+    }
+    return self.lines.asSlice()[self.current].width;
+  }
   pub fn text(self: &mut Self, x: f32, y: f32, value: str, size: f32, bold: bool, color: u32) {
     if (value.len == 0) return;
-    if (match self.shape(value, size, bold) { .Ok(ok) => !ok, .Err(_) => true }) {
+    if (match self.shape(value, size, bold, x) { .Ok(ok) => !ok, .Err(_) => true }) {
       self.failed = true;
       return;
     }
-    self.draw(x, y + size, color);
+    self.draw(x, y, color);
   }
   pub fn label(self: &mut Self, x: f32, y: f32, value: str) {
     c := self.c;
@@ -228,29 +297,46 @@ impl Canvas {
       return;
     }
     // A numeric label borrows tmp only for shaping.
-    if (match self.shapeNumber(size) { .Ok(ok) => !ok, .Err(_) => true }) {
+    if (match self.shapeNumber(size, x) { .Ok(ok) => !ok, .Err(_) => true }) {
       self.failed = true;
       return;
     }
-    self.draw(x, y + size, ink);
+    self.draw(x, y, ink);
   }
-  fn shapeNumber(self: &mut Self, size: f32) -> Result<bool, AllocError> {
+  fn shapeNumber(self: &mut Self, size: f32, x: f32) -> Result<bool, AllocError> {
     if (self.current == self.lines.len()) try self.lines.push(Line.make(self.a));
     line := &mut self.lines.asMutSlice()[self.current];
-    return line.shape(self.tmp.asStr(), size, false, &self.regular, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
+    return line.shape(self.tmp.asStr(), size, false, x, &self.regular, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
   }
   pub fn button(self: &mut Self, b: graphics.Bounds, title: str, t: Target, tone: Tone) {
     c := self.c;
     disabled := tone == Tone.Disabled;
     if (!disabled) self.hit(b, t);
+    else self.startDisabled(b);
     solid := tone == Tone.Primary || tone == Tone.Danger;
     fill := solid ? (tone == Tone.Danger ? 0xdc2626ffU : c.accent) : (tone == Tone.Ghost ? 0U : c.surface);
     over := !disabled && self.hover.same(t);
     if (over && !solid) fill = c.highlight;
     if (over && solid) fill = tone == Tone.Danger ? 0xb91c1cffU : 0x1d4ed8ffU;
-    self.box(b, fill, 6, (solid || tone == Tone.Ghost) ? 0 : (over ? c.accent : c.border));
+    self.box(b, fill, 6, solid ? fill : tone == Tone.Ghost ? 0 : (over ? c.accent : c.border));
     if (over && self.pressed.same(t)) self.box(b, 0x00000024, 6, 0);
-    self.text(b.xMin + 13, b.yMin + 6, title, 14, false, disabled ? c.muted : (solid ? 0xffffffffU : c.text));
+    self.text(b.xMin + 13, b.yMin + (b.height() - 19) * 0.5, title, 14, false, solid ? 0xffffffffU : c.text);
+    if (disabled) self.endDisabled();
+  }
+  // Right-aligned actions need all widths before their origins are known.
+  // Width is independent of the subpixel phase. Reuse the matching label
+  // slot so an unchanged dialog never reshapes both buttons on each frame.
+  pub fn actionWidth(self: &mut Self, offset: usize, title: str) -> f32 {
+    if (self.current + offset < self.lines.len()) {
+      line := &self.lines.asSlice()[self.current + offset];
+      if (line.size == 14 && !line.bold && line.text.asStr() == title) return line.width + 26;
+    }
+    return self.measure(0, title, 14, false) + 26;
+  }
+  pub fn autoButton(self: &mut Self, x: f32, y: f32, title: str, t: Target, tone: Tone) -> f32 {
+    width := self.measure(x + 13, title, 14, false) + 26;
+    self.button(rect(x, y, width, 30), title, t, tone);
+    return x + width;
   }
   pub fn choice(self: &mut Self, b: graphics.Bounds, title: str, t: Target, on: bool, toggle: bool) {
     c := self.c;
@@ -258,17 +344,18 @@ impl Canvas {
     x := b.xMin;
     y := b.yMin;
     active := t.name.len != 0;
-    ink := !active ? 0x90b0f5ffU : c.accent;
+    if (!active) self.startDisabled(b);
+    ink := c.accent;
     if (toggle) {
-      self.box(rect(x, y, 40, 20), on ? ink : c.border, 10, 0);
+      self.box(rect(x, y, 40, 20), on ? ink : 0x9ca3afffU, 10, 0);
       self.box(rect(x + (on ? 23 : 3), y + 3, 14, 14), 0xffffffff, 7, 0);
     } else {
-      self.box(rect(x, y + 2, 16, 16), on ? ink : c.surface, 4, on ? 0 : c.border);
-      if (on) {
-        for (i: i32 = 0; i < 9; i++) self.box(rect(x + 3 + (f32)i, y + (f32)(i < 3 ? 9 + i : 15 - i), 2, 2), 0xffffffff, 1, 0);
-      }
+      self.box(rect(x, y + 2, 16, 16), on ? ink : c.surface, 4, on ? ink : 0x9ca3afffU);
+      // The 16px border box encloses a 14px canvas with a 1px inset.
+      if (on && !self.ticks.draw(self.a, &mut self.scene, self.clip, rect(x + 1, y + 2.5, 14, 14), true, 0xffffffff)) self.failed = true;
     }
-    self.text(x + (toggle ? 48 : 24), y, title, 14, false, active ? c.text : c.muted);
+    self.text(x + (toggle ? 48 : 24), y + (toggle ? 0.5 : 0), title, 14, false, c.text);
+    if (!active) self.endDisabled();
   }
   pub fn slider(self: &mut Self, b: graphics.Bounds, n: usize) {
     c := self.c;
@@ -279,10 +366,22 @@ impl Canvas {
     y := b.yMin + 31;
     w := b.width() - 16;
     d := w * (f32)n / 100;
-    self.box(rect(x - 8, y, w + 16, 4), c.border, 2, 0);
-    self.box(rect(x - 8, y, d + 8, 4), c.accent, 2, 0);
-    self.box(rect(x + d - 8, y - 6, 16, 16), c.accent, 8, 0);
-    self.box(rect(x + d - 6, y - 4, 12, 12), c.surface, 6, 0);
+    // The native range control paints beneath Loom's custom rail.
+    self.box(rect(x - 8, y, w + 16, 4), 0x8c8c8c59, 2, 0);
+    self.box(rect(x - 8, y, d + 8, 4), 0x0075ffff, 2, 0);
+    thumb := snapped(rect(x + d - 8, y - 6, 16, 16));
+    mask := graphics.ContentMask.new(self.clip);
+    shadow := graphics.Primitive.shadow(thumb, mask, 0x00000040, 2, 0, 1);
+    shadow.cornerRadii = graphics.Radii.uniform(8);
+    self.push(shadow);
+    self.box(thumb, 0x0075ffff, 8, 0xffffffd9);
+    self.box(rect(x, y, w, 4), c.border, 2, 0);
+    self.box(rect(x, y, d, 4), c.accent, 2, 0);
+    q := graphics.Primitive.quad(thumb, mask, c.surface);
+    q.cornerRadii = graphics.Radii.uniform(8);
+    q.borderWidths = graphics.Insets.uniform(2);
+    q.borderColor = c.accent;
+    self.push(q);
   }
   // Cursor stops are in UTF-8 bytes, matching silkui.edit.Editor.
   pub fn field(self: &mut Self, b: graphics.Bounds, name: str<'static>, hint: str, editor: &edit.Editor) {
@@ -297,9 +396,9 @@ impl Canvas {
       return;
     }
     active := self.focus.same(t);
-    if (self.display.len() == 0) self.text(b.xMin + 9, b.yMin + 6, hint, 14, false, c.muted);
+    if (self.display.len() == 0) self.text(b.xMin + 9, b.yMin + 7, hint, 14, false, c.muted);
     s := editor.selection();
-    y := b.yMin + 6;
+    y := b.yMin + 7;
     if (active) {
       // Keep the insertion point visible on multiline edits.
       bottom := y + 19;
@@ -334,7 +433,7 @@ impl Canvas {
   fn shapeField(self: &mut Self, start: usize, end: usize) -> Result<bool, AllocError> {
     if (self.current == self.lines.len()) try self.lines.push(Line.make(self.a));
     line := &mut self.lines.asMutSlice()[self.current];
-    return line.shape(self.display.asStr()[start..end], 14, false, &self.regular, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
+    return line.shape(self.display.asStr()[start..end], 14, false, 0, &self.regular, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
   }
   fn drawField(self: &mut Self, b: graphics.Bounds, y: f32, start: usize, end: usize, s: edit.Selection, active: bool, preedit: bool) -> Result<bool, AllocError> {
     line := &self.lines.asSlice()[self.current];
@@ -358,7 +457,7 @@ impl Canvas {
       else self.box(rect(x + lo, y, hi - lo, 19), c.highlight, 0, 0);
     }
     if (caret) self.box(rect(x + at, y, 1, 19), c.text, 0, 0);
-    self.draw(x, y + 14, c.text);
+    self.draw(x, y, c.text);
     return .Ok(true);
   }
   pub fn position(self: &Self, p: uiRuntime.Point) -> usize {

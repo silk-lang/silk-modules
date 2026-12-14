@@ -89,9 +89,11 @@ cache, and CI generation are outside this runner.
 
 The current native adapter accepts 395 of 1,027 upstream spec and browser inputs.
 All 395 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 202 match, 23 differ and 485 are
-unsupported. Live Chromium comparisons match 149 of 317 fixtures, differ for
-8 and exclude 160. Browser runs also exclude native resource and measurement
+resize cycle. Of the 710 spec cases, 225 match and 485 are
+unsupported. Live Chromium comparisons match 156 of 317 fixtures, differ for
+one and exclude 160. For `grid-absolute-static-fixed-content`, the same input
+expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
+uses the grid content box as specified by the spec fixture. Browser runs also exclude native resource and measurement
 fixtures which need an independent browser representation.
 
 The harness emits one box and one fragment per visible element. It does not

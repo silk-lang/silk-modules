@@ -29,7 +29,7 @@ Each `FontRef` exposes ordered records and tag lookups. `metrics(vertical, exten
 
 For repeated queries, map consecutive code points with `cmap.Lookup.new(subtable).mapRange(first, ids)` and read advances with `metrics.advances(first, widths)`. Both write into caller-owned slices. Missing mappings yield glyph zero. The [TrueType reader](glyf.vel) provides `Loca.open` and `PointIter.new` for unexpanded simple glyphs. Use `read` to decode a batch and `next` for one point, even in the middle of a repeated flag run.
 
-The [font parser harness](parse_harness/) verifies directory, core table and layout graph dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
+The [font parser harness](parse_harness/) verifies directory, core table, layout graph and variation dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
 
 ## Generate fixtures and run the parser benchmarks
 

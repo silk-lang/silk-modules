@@ -17,7 +17,9 @@ def main():
     parser.add_argument("--source", type=Path, default=SOURCE)
     parser.add_argument("--binary", type=Path, default=HERE / ".vel-cache/out/loom_examples_native")
     parser.add_argument("--strict", action="store_true", help="require the upstream two-level channel tolerance")
+    parser.add_argument("--exact", action="store_true", help="require identical decoded RGBA values")
     args = parser.parse_args()
+    tolerance = 0 if args.exact else 2
     passed = True
     with tempfile.TemporaryDirectory() as output:
         for scene in SCENES:
@@ -34,11 +36,11 @@ def main():
                     golden.convert("RGBA"), actual.convert("RGBA")
                 ).histogram()
             total = sum(counts)
-            over = sum(n for i, n in enumerate(counts) if i % 256 > 2)
+            over = sum(n for i, n in enumerate(counts) if i % 256 > tolerance)
             mean = sum((i % 256) * n for i, n in enumerate(counts)) / total
-            print(f"{scene:7} {over}/{total} channels differ by more than 2 ({over/total:.3%}), mean {mean:.4f}")
+            print(f"{scene:7} {over}/{total} channels differ by more than {tolerance} ({over/total:.3%}), mean {mean:.4f}")
             passed &= over == 0
-    if args.strict and not passed:
+    if (args.strict or args.exact) and not passed:
         raise SystemExit(1)
 
 

@@ -1,5 +1,25 @@
 # Vel module benchmarks
 
+## CPU time at Vel modules 9de1be8
+
+[Process CPU timings](cpu-9de1be8.csv) compare the modules at 87ca37a with the port on Linux x86-64. Both builds used Vel d96845a with the same standard library and `-O3`. [The runner](cpu.py) makes two temporary copies, replaces the clock import in their seven benchmark drivers with [a Linux process clock](cpu.vel), and uses the same checks and alternating order as the wall timer. Run this from the checkout with Vel on the path, choosing an available logical CPU.
+
+```sh
+taskset -c 2 python3 benchmarks/cpu.py --baseline 87ca37a --pairs 21
+```
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −22.3% | −28.6% |
+| Ligatures | −26.6% | −14.1% |
+| SVG icon | −27.4% | −41.7% |
+| Blur and dilation | −47.3% | −37.3% |
+| Atlas packing | −71.3% | −72.4% |
+| CSS cascade | −17.4% | −6.3% |
+| WOFF1 | −45.4% | −30.9% |
+
+19 of 26 paired medians decreased. The other seven rose by 0.2–1.7% in mark shaping and Loom reconciliation. All seven interquartile ranges crossed zero. These figures compare two versions of the Vel implementations. They do not establish performance against Silk.
+
 ## Wall time at Vel modules 38cac1d
 
 [Paired runtime data](latest.csv) compares 87ca37a with the expanded ports on Linux x86-64, logical CPU 2 in a shared VM. Both used Vel 13652c9 at `-O3`. The candidate graphics and webfont executables include the new DEFLATE decoder from d07c19b. The [runner](compare.py) discarded a warmup, alternated launch order, verified matching non-timing output on every run and recorded 21 pairs per workload. Negative percentages indicate shorter times.
@@ -74,6 +94,18 @@ A separate Linux x86-64 experiment built 20 modules with 100 chained arithmetic 
 | Vel da019c7 in `vel cc` mode | 199.13 ms | 1.78 ms | 193.56 ms | 46.35 MiB |
 
 Warm elapsed time increased by 0.03 ms and cold peak RSS by 0.83 MiB relative to the prior Vel compiler. Hardware instruction counts were unavailable in this VM. This experiment uses direct-file builds and does not measure large package graphs.
+
+## Compiler 28a5f68
+
+Repeating the same 20-module experiment on logical CPU 2 gave the following medians over seven rotated runs. We checked the output of each binary after both builds. Compare rows within this run because VM load changes between experiments.
+
+| Compiler | Cold elapsed | Warm elapsed | Cold CPU | Warm CPU | Cold peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Vel 45dbae8 | 166.51 ms | 2.43 ms | 163.04 ms | 2.12 ms | 27.64 MiB |
+| Vel 28a5f68 | 146.38 ms | 2.20 ms | 145.48 ms | 2.01 ms | 28.73 MiB |
+| Vel 28a5f68 in `vel cc` mode | 195.00 ms | 2.36 ms | 189.08 ms | 2.10 ms | 46.45 MiB |
+
+Cold CPU time fell by 10.8% compared with unmodified Vel. Cold peak RSS increased by 1.09 MiB.
 
 ## Earlier port comparison
 

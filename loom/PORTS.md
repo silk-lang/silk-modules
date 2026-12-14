@@ -116,7 +116,8 @@ Wayland support and parallel package scheduling.
 
 `xvfb-run -a sh loom/check goldens direct` first runs the DOM gallery
 checks, then compares the four native scenes against the source PNGs
-using Pillow. The native check currently exits with an error on differences
-above the upstream per-channel tolerance of two. To measure differences
-without enforcing the tolerance, run `python3 goldens.py` from
-`loom/examples/native` after building the default executable.
+using Pillow. The native check applies the upstream per-channel tolerance
+of two. From `loom/examples/native` after building the default executable,
+run `python3 goldens.py --exact` to require identical decoded RGBA values
+or `python3 goldens.py` to report differences only. Use an X11 server
+with `-noreset` so the display survives between the four captures.

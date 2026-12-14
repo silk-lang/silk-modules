@@ -99,7 +99,10 @@ frame for glyph uploads and GPU handle growth. It compares all channels
 of the X11 drawable using the shared `X11Platform.readPixels` API, before interaction and
 again after resizing. CPU output must match exactly. WebGPU uses
 `Tolerance.frame()` from the renderer. A Direct and LLVM SwiftShader run
-each passed all twelve GPU readbacks and their CPU counterparts. Across these checks the maximum channel difference was one on WebGPU and zero on CPU.
+each passed twelve GPU readbacks and their CPU counterparts. CPU readbacks
+were exact. Across these six demos the maximum SwiftShader channel
+difference was 33. The GPU shader and the analytic CPU rasterizer differ
+at curved edges.
 
 ## Upstream image comparison
 
@@ -111,24 +114,22 @@ Use Pillow and the original modules checkout alongside vel-modules.
 ```sh
 vel build --backend=llvm -O3
 .vel-cache/out/loom_examples_native --cpu --scene menu --snapshot /tmp/gallery-menu.png
-python3 goldens.py
+python3 goldens.py --exact
 ```
 
 [goldens.py](goldens.py) reports the channel differences against the four
 Silk PNGs. Supply `--source DIR` to choose another goldens directory.
 The upstream test allows an absolute difference of at most two on every
-channel. Use `--strict` to apply that requirement. It currently fails.
+channel. Use `--strict` for that threshold or `--exact` for byte equality
+of decoded RGBA. Both optimized backends matched all 9,574,400 channel
+values in the Start, Menu, Dialog and Lists scenes against Silk `f87d615`.
 
-| Scene | Channels differing by more than 2 | Mean absolute difference |
-| --- | ---: | ---: |
-| Start | 1.542% | 1.0205 |
-| Menu | 2.198% | 1.1933 |
-| Dialog | 3.328% | 1.1019 |
-| Lists | 2.714% | 1.4984 |
-
-The layout follows the upstream Gallery snapshot coordinates. Absolute
-positions, rounded controls, shadows, text baselines, field wrapping,
-cursor motion in complex scripts and clipping differ from SilkUI. The
+The [canvas](canvas.vel) uses font ascenders and quarter-pixel glyph
+positions, snaps both edges of box decorations and stores coverage masks
+for the canvas marks using [vector_coverage](../../../vector_coverage).
+Buttons and tabs use measured label widths. The overall Gallery layout
+still follows the original snapshot coordinates. Field wrapping, cursor
+motion in complex scripts and clipping can differ from SilkUI. The
 native example uses bundled Noto Sans subsets, a single 1024 × 1024
 monochrome atlas, and device-pixel dimensions. It has no accessibility
 tree, live inspection, automatic DPI scaling or non-X11 platform support.
@@ -137,10 +138,21 @@ tree, live inspection, automatic DPI scaling or non-X11 platform support.
 
 `vel run --backend=llvm -O3 -- --bench` runs without a display. It times
 500 scene builds after one warm-up and fails if a repeated scene queues
-new glyph uploads. This excludes presentation and GPU execution. One
-shared-host sample for the 266-primitive Gallery measured 0.123 ms on LLVM
-and 0.419 ms on Direct, both at `-O3`. These measurements do not
-establish a performance comparison with the Silk implementation.
+new glyph uploads. This excludes presentation and GPU execution.
+
+The new Gallery submits 249 primitives per frame, down from 266. In 11
+alternating process pairs on a shared Linux host pinned to one logical
+CPU, median process CPU time for `loom-components-demo --bench` including
+startup changed as follows. Both builds used the same self-hosted Vel
+compiler and renderer.
+
+| Backend | Vel modules `9de1be8` | Current |
+| --- | ---: | ---: |
+| Direct -O3 | 267.75 ms | 229.60 ms |
+| LLVM -O3 | 96.29 ms | 83.63 ms |
+
+These numbers compare two Vel revisions. Silk application performance
+remains unmeasured.
 
 Interactive GPU rendering keeps the atlas, shape plans, shaped label runs
 and instance buffers between frames. The native window requests a new
