@@ -45,3 +45,20 @@ done
 The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Full Test262 conformance remains open. Native methods expose configurable, non-enumerable `length` and `name` fields. Some prototype methods still share native dispatch names across types. Other built-in descriptors and asynchronous scheduling remain partial. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, and agent timing. Separate realms, HTMLDDA, agent threads, cross-agent broadcasts and blocking atomics remain incomplete.
 
 The command follows QuickJS's runner interface and help text. See [LICENSE.quickjs](LICENSE.quickjs).
+
+## Dates
+
+Use the [Date feature configuration](date.conf) with an unmodified Test262
+checkout at `d53ebc8b1931d9f1541e43d59650776e4b766248`. From this directory
+run the following with `TEST262` pointing at the checkout.
+
+```sh
+for backend in direct llvm; do
+  vel build --backend="$backend" -O3 --cfg allocChecks
+  TZ=UTC .vel-cache/out/run-test262 -c date.conf -q -T 1 -n -v -d "$TEST262/test/built-ins/Date"
+done
+```
+
+Both backends passed all 583 enabled files. The configuration skips eight
+Temporal and three cross-realm files. The [separate runtime suite](../silkjs/date_check.py)
+also compares behavior under two non-UTC timezones with Node 24.

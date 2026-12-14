@@ -93,6 +93,46 @@ Many advanced constructs return `Unsupported` when reached. Missing features inc
 
 For a repeatable comparison, run `VEL=vel bash silkjs/differential.sh` from the checkout root with Node.js available. This executes the listed trusted scripts in Node as well as both Vel backends. It also checks four upstream module graphs on both backends. The class subset covers base classes, common inheritance patterns, constructors, public and private fields, static members and getters. Object.assign accepts class, function, object and array destinations. It invokes ordinary accessors and skips hidden properties. Primitive destination boxing, proxy traps and key ordering remain partial. Proxy support only covers selected object reads. Object descriptors and freeze/seal semantics are incomplete.
 
+## Dates and primitive wrappers
+
+[Date arithmetic and formatting](date.vel) and [date parsing](date_parse.vel)
+port the [SilkJS engine's Date implementation](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/src).
+Dates retain their clipped numeric value in the existing object header.
+An ordinary Date instance has no extra mutable storage for its calendar
+fields. The VM supports construction, call syntax, UTC and local accessors,
+overflow normalization, setters, string and JSON conversion, UTC and ISO
+formatting, ISO parsing, and selected legacy formats. Primitive wrappers
+use a collector-traced slot. The JS API also includes `isPrototypeOf`,
+`Reflect.apply` and `Reflect.construct`.
+
+Linux and macOS use the system timezone offset. Freestanding Wasm uses
+UTC for calendar operations and reads the wall clock via `clock_gettime`
+with clock ID zero. Locale methods implement SilkJS's fallback formatting.
+Locale-specific calendars, localized time zone names, Temporal, cross-realm
+construction, arbitrary legacy string parsing and complete primitive
+wrapper prototypes remain outside this implementation.
+
+To compare with Node 24.22.3 from this directory, build the runtime and run
+
+```sh
+for backend in direct llvm; do
+  (cd ../silkjs_runtime && vel build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
+  python3 date_check.py ../silkjs_runtime/.vel-cache/out/silkjs --modules ../../modules
+done
+```
+
+The [differential suite](date_check.py) checks 91 local records and
+53 assertions from SilkJS's pinned `test_builtin.js` in each of UTC,
+Europe/Rome and America/New_York. See [the Date Test262 run](../silkjs_test262/README.md#dates)
+for coverage of constructor and method semantics.
+
+[date_bench.py](date_bench.py) compares the previous JS clock wrapper
+and the Date intrinsic within the same CLI using alternating run order,
+11 rounds and a checked count of 50,000 positive timestamps. On Linux
+x86-64 with `-O3 --cfg allocChecks`, median process CPU time including
+startup went from 48.31 to 40.10 ms for Direct and 37.34 to 28.95 ms
+for LLVM.
+
 ## Byte storage for native providers
 
 Use `vm.initBuffer(owner, bytes, maximum, resizable)` to move a ByteBuf into a fresh object. Call `vm.initView(view, owner, offset, size, tracking, node)` on another fresh object to alias a range of the backing store. Tracking views follow changes in backing size. The node flag selects Buffer serialization. Both flags are independent of the JavaScript prototype. In a script prelude, use `Object.create(ArrayBuffer.prototype)` for the owner and the appropriate view constructors to expose standard methods. The [runtime package](../silkjs_runtime/) does this automatically.

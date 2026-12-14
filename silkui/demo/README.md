@@ -15,6 +15,8 @@ This package adapts [ui-tree-demo](https://github.com/silk-lang/modules/tree/f87
 
 The inbox, editor, cards and form use the [browser fixture layout](../browser/README.md). They reflow when the window resizes. The painter retains paragraph geometry across frames and invalidates it when the label, font or available width changes.
 
+The X11 editor reads clipboard data without blocking the event loop. Paste records include valid HTML and PNG bytes when offered. The editor inserts plain text and leaves a selection unchanged for image-only content. A focus change or edit while the selection owner is responding cancels the pending paste.
+
 The virtual lists accept the wheel, arrows, Page Up, Page Down, Home and End. [The controller](list.vel) reuses mounted nodes and label storage across range requests. It retains a focused row outside the viewport. The uniform million-row case uses no per-row allocation. Variable-height measurement uses the tree's indexed prefix sums.
 
 ## Run

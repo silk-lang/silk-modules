@@ -1,0 +1,207 @@
+// Clipboard transport for the tree-window adapter. Keep platform reads out of
+// the event arena until a whole paste is available for cancellation.
+import window { ClipboardEntry, ClipboardStatus, HeadlessPlatform, X11Platform }
+import silkui { Tree, NONE }
+import silkui.runtime { Runtime, HostRequest }
+import silkui.edit { Selection }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text.utf8
+
+fn validText(data: &[u8]) -> str {
+  return utf8.isValid((str)data) ? (str)data : "";
+}
+
+// Publish both representations atomically. Plain-only callers keep using
+// the platform's standard text API.
+pub fn publish<P>(platform: &mut P,runtime: &Runtime,request: HostRequest) -> Result<bool,AllocError> {
+  if (request.action!=.WriteClipboard) return .Ok(false);
+  plain := runtime.text(request.value);
+  html := runtime.text(request.html);
+  if (html.len==0) return platform.writeClipboard(plain);
+  entries: [2]ClipboardEntry = {{"text/plain",plain},{"text/html",html}};
+  return platform.writeClipboardItem(entries);
+}
+
+// Automatic hosts have no separate beforeinput handler. A custom host can
+// call finishClipboard directly to decide each event independently.
+pub fn acceptPaste(tree: &Tree,runtime: &mut Runtime) -> Result<bool,AllocError> {
+  changed := false;
+  while (runtime.clipboardPending()) changed=try runtime.finishClipboard(tree,false);
+  return .Ok(changed);
+}
+
+pub fn headlessPaste(tree: &mut Tree,runtime: &mut Runtime,platform: &HeadlessPlatform,request: HostRequest)
+    -> Result<bool,AllocError> {
+  id := request.target;
+  if (request.action!=.ReadClipboard || id!=tree.focused() ||
+      match tree.view(id) { .Some(n)=>n.generation!=request.generation, .None=>true }) return .Ok(false);
+  empty: [1]u8 = {};
+  plain := match platform.readClipboard() { .Some(s)=>s, .None=>"" };
+  types: [3]str = {};
+  if (plain.len!=0 && platform.clipboardTypes(&mut types)==1)
+    return runtime.dispatch(tree,.Paste(id,plain),false);
+  html := match platform.readClipboardType("text/html") { .Some(bytes)=>validText(bytes), .None=>"" };
+  image := match platform.readClipboardType("image/png") { .Some(bytes)=>bytes, .None=>empty[..0] };
+  if (html.len==0 && image.len==0) {
+    if (plain.len==0) return .Ok(false);
+    return runtime.dispatch(tree,.Paste(id,plain),false);
+  }
+  text := utf8.isValid(plain) ? plain : "";
+  if (!try runtime.beginPaste(tree,id,text,html,image)) return .Ok(false);
+  return acceptPaste(tree,runtime);
+}
+
+enum Stage : u8 { Idle, Plain, Types, Html, Image, Discard }
+
+pub owned struct NativeClipboard {
+  stage: Stage,
+  target: u32,
+  generation: u64,
+  version: u64,
+  revision: u64,
+  selection: Selection,
+  plain: ByteBuf,
+  html: ByteBuf,
+  wantsHtml: bool,
+  wantsImage: bool,
+}
+
+impl NativeClipboard {
+  pub fn make(a: AllocRef) -> Self {
+    c: Self = {.target=NONE,.plain=ByteBuf.new(a),.html=ByteBuf.new(a)};
+    return c;
+  }
+
+  pub fn pending(self: &Self) -> bool { return self.stage!=.Idle; }
+
+  // A connection has one selection request in flight. Drain its response
+  // after cancellation before issuing another conversion on that connection.
+  pub fn cancel(self: &mut Self) {
+    if (self.pending()) self.stage=.Discard;
+  }
+
+  fn track(self: &mut Self,tree: &Tree,runtime: &Runtime,id: u32,generation: u64,version: u64) -> bool {
+    editor := match runtime.editor(tree,id) { .Some(e)=>e, .None=>{return false;}, };
+    self.target=id;
+    self.generation=generation;
+    self.version=version;
+    self.revision=editor.revision();
+    self.selection=editor.selection();
+    self.plain.clear();
+    self.html.clear();
+    self.wantsHtml=false;
+    self.wantsImage=false;
+    self.stage=.Plain;
+    return true;
+  }
+
+  pub fn begin(self: &mut Self,tree: &Tree,runtime: &Runtime,platform: &mut X11Platform,request: HostRequest) -> bool {
+    id := request.target;
+    if (self.pending() || request.action!=.ReadClipboard || tree.focused()!=id || runtime.clipboardPending()) return false;
+    node := match tree.view(id) { .Some(n)=>n, .None=>{return false;}, };
+    if (node.generation!=request.generation || !self.track(tree,runtime,id,node.generation,node.valueVersion)) return false;
+    if (platform.beginClipboardRead("text/plain")) return true;
+    self.stage=.Idle;
+    return false;
+  }
+
+  // Automatic hosts can dispatch a local plain-text reply in this event
+  // turn. No delayed response or independent handler needs an owned copy.
+  pub fn serve(self: &mut Self,tree: &mut Tree,runtime: &mut Runtime,platform: &mut X11Platform,request: HostRequest)
+      -> Result<bool,AllocError> {
+    if (request.action==.WriteClipboard) return publish(platform,runtime,request);
+    id := request.target;
+    if (self.pending() || request.action!=.ReadClipboard || tree.focused()!=id || runtime.clipboardPending())
+      return .Ok(false);
+    node := match tree.view(id) { .Some(n)=>n, .None=>{return .Ok(false);}, };
+    if (node.generation!=request.generation || !platform.beginClipboardRead("text/plain")) return .Ok(false);
+    if (platform.pollClipboard()==.Ready) {
+      types: [2]str = {};
+      if (platform.clipboardResultTypes(&mut types)==1) {
+        if let .Some(data)=platform.clipboardResult() {
+          return runtime.dispatch(tree,.Paste(id,(str)data),false);
+        }
+      }
+    }
+    return .Ok(self.track(tree,runtime,id,node.generation,node.valueVersion));
+  }
+
+  fn current(self: &Self,tree: &Tree,runtime: &Runtime) -> bool {
+    if (self.target!=tree.focused() || runtime.clipboardPending()) return false;
+    node := match tree.view(self.target) { .Some(n)=>n, .None=>{return false;}, };
+    if (node.generation!=self.generation || node.valueVersion!=self.version) return false;
+    editor := match runtime.editor(tree,self.target) { .Some(e)=>e, .None=>{return false;}, };
+    sel := editor.selection();
+    return editor.revision()==self.revision && sel.anchor==self.selection.anchor && sel.focus==self.selection.focus;
+  }
+
+  // X11's plain-text conversion has already negotiated TARGETS. Only an
+  // owner without plain text needs a second query for the format list.
+  fn offered(self: &mut Self,platform: &X11Platform) {
+    types: [3]str = {};
+    count := platform.clipboardResultTypes(&mut types);
+    for (i: usize=0;i<count;i++) {
+      if (types[i]=="text/html") self.wantsHtml=true;
+      if (types[i]=="image/png") self.wantsImage=true;
+    }
+  }
+
+  // Ready means a Paste record is available for the host's handler. The
+  // text buffer must survive subsequent X11 reads. PNG is read last so its
+  // binary payload is copied directly to the runtime.
+  pub fn poll(self: &mut Self,tree: &mut Tree,runtime: &mut Runtime,platform: &mut X11Platform)
+      -> Result<ClipboardStatus,AllocError> {
+    empty: [1]u8 = {};
+    if (self.stage!=.Idle && !self.current(tree,runtime)) self.cancel();
+    while (self.stage!=.Idle) {
+      status := platform.pollClipboard();
+      if (status==.Pending) return .Ok(.Pending);
+      stage := self.stage;
+      self.stage=.Idle;
+      if (stage==.Discard) return .Ok(.Idle);
+      if (status!=.Ready && status!=.Unavailable) return .Ok(status);
+      if (stage==.Plain && status==.Unavailable) {
+        if (!platform.beginClipboardRead("")) return .Ok(.Failed);
+        self.stage=.Types;
+        continue;
+      }
+      if (stage==.Plain || stage==.Types) self.offered(platform);
+      if (stage==.Plain && status==.Ready) {
+        if let .Some(data)=platform.clipboardResult() {
+          text := validText(data);
+          if (!self.wantsHtml && !self.wantsImage) {
+            if (text.len==0 && data.len!=0) return .Ok(.Failed);
+            if (!try runtime.beginPaste(tree,self.target,text,"",empty[..0])) return .Ok(.Idle);
+            return .Ok(.Ready);
+          }
+          try self.plain.pushStr(text);
+        }
+      }
+      if (stage==.Html && status==.Ready) {
+        if let .Some(data)=platform.clipboardResult() { try self.html.pushStr(validText(data)); }
+      }
+      if (self.wantsHtml) {
+        self.wantsHtml=false;
+        if (!platform.beginClipboardRead("text/html")) return .Ok(.Failed);
+        self.stage=.Html;
+        continue;
+      }
+      if (self.wantsImage) {
+        self.wantsImage=false;
+        if (!platform.beginClipboardRead("image/png")) return .Ok(.Failed);
+        self.stage=.Image;
+        continue;
+      }
+      image: &[u8] = empty[..0];
+      if (stage==.Image && status==.Ready) {
+        if let .Some(data)=platform.clipboardResult() { image=data; }
+      }
+      if (self.plain.len()==0 && self.html.len()==0 && image.len==0) return .Ok(.Unavailable);
+      if (!try runtime.beginPaste(tree,self.target,self.plain.asStr(),self.html.asStr(),image)) return .Ok(.Idle);
+      return .Ok(.Ready);
+    }
+    return .Ok(.Idle);
+  }
+}

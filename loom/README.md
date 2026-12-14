@@ -194,7 +194,7 @@ an [interactive browser shell](wasm/README.md#ghostty-terminal) and a static HTM
 
 [loom.l0](l0.vel) implements the input ordering and pool scenarios from Loom's L0 architecture experiments. `OrderLoop` routes Enter based on the current modal generation and settles each input before routing the next. Set input and work budgets in `make`. Use generation zero for root messages. The [tests](l0_tests.vel) check modal dismissal, stale deliveries, fairness and delayed completion.
 
-Each `PoolRuntime` wraps one latest-job slot on a SilkUI work pool. Start a computation with `latest`, check its cancellation token during long operations, and consume progress and completion with `poll`. Replacing a job cancels active work and coalesces pending requests. Older results are filtered by serial number. Jobs use integer payloads and results. The heterogeneous component experiments remain open.
+Each `PoolRuntime` wraps one latest-job slot on a SilkUI work pool. Start a computation with `latest`, check its cancellation token during long operations, and consume progress and completion with `poll`. Replacing a job cancels active work and coalesces pending requests. Older results are filtered by serial number. Jobs use integer payloads and results.
 
 [Structural props equality](props.vel) compares scalars, bitwise floats,
 UTF-8 strings, ByteBuf values, arrays, slices, tuples, options, enums and
@@ -417,7 +417,19 @@ Pass `.Some(key)` for a keyed child or `.None` for unkeyed ordinal matching. Eac
 
 Keep registrations and handles with their originating list. `model<Counter>(handle)` borrows a live model of that type. `send<Increment>(handle, message)` checks both the generation and message type before delivery. Stale handles and mismatched types return `.None`. Use `sendTo` to queue mapped outputs in a parent inbox. The regular `Children` implementation stays independent of the registry. The [allocation checks](instances_tests.vel) also cover 200 warmed rotations of 128 children with two contracts.
 
-The parent still routes events to child handles and manages child subscriptions. Cross-instance event propagation, inherited services and per-instance scheduling remain open.
+### Cross-instance event propagation
+
+Use `registry.listen(registration, on, lift)` to attach a typed event callback to a component contract. The callback reads the child model and current props, then takes the same input, step and capture flag as [dispatch](dispatch.vel). Return a `Reply<Local>`. The `lift(handle, local)` callback wraps a local message as a parent action. Handle that action with `registry.send` or `registry.sendTo` in the parent update.
+
+After reconciliation, use `try registry.own(handle, node)` for each physical event node in the child's subtree. This returns false for a stale handle or the missing-node sentinel. Release a removed node with `releaseNode(node)` or rebuild the mapping with `clearOwners()` when host IDs change. In the parent's event callback, forward each step before handling its own nodes.
+
+```vel
+if let .Some(reply) = root.children.route(ev, step, capture) { return reply; }
+```
+
+Nested components repeat this step in their own registry. The host's physical path determines capture, target and bubble order, including overlays. All handlers see the same model snapshot. Stopping propagation or preventing the default works even without a message. The [tests](propagation_tests.vel) reproduce the upstream three-level event order and check that 200 warmed clicks allocate nothing.
+
+The host still assigns node ownership and manages child subscriptions. Inherited services and per-instance scheduling remain open.
 
 ## Scope and origin
 

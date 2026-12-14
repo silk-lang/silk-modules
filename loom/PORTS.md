@@ -10,7 +10,7 @@ and [Wasm](wasm/README.md) for differences and unsupported features.
 | Source manifest | Vel implementation or command |
 | --- | --- |
 | loom | [Views](mod.vel), [update loop](runtime.vel), [instances](instances.vel), [mixed sibling registry](registry.vel), [diff](diff.vel), [dispatch](dispatch.vel) |
-| loom-tests | [Core test entry](tests.vel) |
+| loom-tests | [Core test entry](tests.vel), [retained children](instances_tests.vel), [cross-instance propagation](propagation_tests.vel) |
 | loom-dom | [Mutations](dom.vel), [events](dom_event.vel), [page](wasm/page.vel) |
 | loom-dom-demo | [Variable-height message feed](wasm/feed.vel), [Chromium checks](wasm/feed_tests.mjs) |
 | loom-demo | [Todo](examples/todo.vel), native target `loom-demo` |

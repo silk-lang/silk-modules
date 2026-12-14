@@ -10,7 +10,8 @@ native operations to [lib.vel](lib.vel).
   JS calls. Shared references and cycles survive. The general path reads
   enumerable own string properties, invokes getters and tracks identity
   across objects, arrays, maps, sets, supported errors, RegExp, typed
-  arrays, DataView, Blob and File.
+  arrays, DataView, Date, boxed numbers, strings, booleans and BigInts,
+  Blob and File.
 - Transfer-list validation precedes detachment. A failed getter leaves
   the caller's buffers attached. The VM moves backing bytes into prepared
   buffer objects, detaches old views and retains tracking and fixed-length
@@ -39,7 +40,7 @@ The default check compares 35 local records offline. The optional
 `--upstream` flag fetches SHA-256 pinned fixtures from
 [Node's test tree](https://github.com/nodejs/node/tree/e63cab040c09d43ceef8cb35508c40044614e906/test).
 Use `--fixtures DIR` to supply the six files locally by basename.
-The runner selects 77 WPT cases, executes the DOMException and two
+The runner selects 107 WPT cases, executes the DOMException and two
 worker mark tests, and checks the global fixture excluding two generator
 blocks. Local tests use explicit iterators to exercise those transfer lists.
 The `--modules` option runs SilkJS's message-port event-loop fairness
@@ -71,7 +72,7 @@ attached, so these timings illustrate the cost of choosing each operation.
 This implementation provides local communication within one VM. It lacks
 Worker execution, cross-thread synchronization, exact ref/unref process
 lifetime semantics and full EventTarget behavior. The general clone path
-uses the JS call stack. Boxed primitive and Date objects, browser-only
+uses the JS call stack. Browser-only
 types, FileHandle transfers and additional native transfer hooks remain
 open. Web stream adapters cover local reads and writes with limited
 backpressure. Rebuild both runtime images after changing the adapter.

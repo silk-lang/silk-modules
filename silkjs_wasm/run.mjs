@@ -101,8 +101,8 @@ function freestanding(mod, args) {
       return 0;
     },
     clock_gettime(id, p) {
-      if (id !== 1) return -1;
-      const t = process.hrtime.bigint();
+      if (id !== 0 && id !== 1) return -1;
+      const t = id === 0 ? BigInt(Date.now()) * 1000000n : process.hrtime.bigint();
       view().setBigUint64(p, t / 1000000000n, true);
       view().setBigUint64(p + 8, t % 1000000000n, true);
       return 0;

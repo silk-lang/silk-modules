@@ -21,7 +21,7 @@ DIGESTS = {
 }
 SILK_HASH = "f1e5dd5ca35e01ad55b2db8daa74ddadd29278d8fdc39f39c542ad6016a570bc"
 # Complete blocks for primitives, RegExp, Blob/File, array and object graphs.
-RANGES = [(1, 128), (228, 360), (430, 507), (606, 618)]
+RANGES = [(1, 360), (430, 507), (606, 618)]
 COMMON = """
 const calls = [];
 exports.mustCall = function(fn) {
@@ -36,6 +36,7 @@ process.on('beforeExit', () => {
 """
 HARNESS = """
 let structuredCloneBatteryOfTests, testObjMock;
+const self = { Boolean, String, Number, BigInt };
 function assert_equals(a,b,label){if(!Object.is(a,b))throw new Error((label||'')+' expected '+String(b)+' got '+String(a))}
 function assert_not_equals(a,b,label){if(Object.is(a,b))throw new Error('same '+label)}
 function assert_true(a,label){assert_equals(a,true,label)}
@@ -119,8 +120,8 @@ def main():
                 raise SystemExit(f"Incomplete {name} run from {engine}")
             if name.startswith("test-") and not lines[-1].startswith(b"verified "):
                 raise SystemExit(f"Missing callback checks in {name} from {engine}")
-            if name == "wpt" and len(lines) != 77:
-                raise SystemExit(f"Expected 77 WPT tests, got {len(lines)}")
+            if name == "wpt" and len(lines) != 107:
+                raise SystemExit(f"Expected 107 WPT tests, got {len(lines)}")
             return lines
 
     for name, source in cases.items():

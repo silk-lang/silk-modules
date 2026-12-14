@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core, layout, variation, AAT, CFF, model and metrics dumps with the corresponding Silk fields.
+"""Compare Vel directory, core, layout, variation, AAT, CFF, model, phase 2 and full dumps with the corresponding Silk fields.
 
 The default mode checks frozen hashes of outputs projected by the Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
-The comparison covers the v1 through v8 fields plus the vertical metrics tables.
-Default source selection and additional probes introduced in v9 remain outside this comparison.
+Formats 1 through 8 use selected observations. Format 9 compares the complete
+output of the unmodified Silk driver. Vertical metrics have a separate scope.
 """
 import argparse
 import hashlib
@@ -513,7 +513,11 @@ def probe_dumps(temp, tools, reference, manifest, groups, flag, profile, refresh
         path.write_bytes(data)
         expected = None
         if reference:
-            if flag in ('--model','--phase2'):
+            if flag == '--all':
+                expected = subprocess.run([reference,path],stdout=subprocess.PIPE,check=True,timeout=120).stdout
+                if not expected.startswith(b'font-dump.version=9\ndump.scope=all\n') or b'=traversal-limit' in expected:
+                    raise ValueError(f'{name}: expected a complete format 9 dump')
+            elif flag in ('--model','--phase2'):
                 expected = model_profile(reference,path,refresh,flag=='--phase2')
             else:
                 expected = profiles(reference,path,flag=='--cff')[5 if flag=='--cff' else profile]
@@ -533,14 +537,19 @@ def probe_dumps(temp, tools, reference, manifest, groups, flag, profile, refresh
 
 def compare(args, temp):
     reference = args.reference
+    complete = not (args.cff_only or args.model_only or args.phase2_only)
     if args.build_reference:
-        reference = build_reference(args.build_reference, temp, not args.cff_only)
+        reference = build_reference(args.build_reference, temp, not args.cff_only and not args.all_only)
+    full_reference = reference
+    if args.build_reference and complete and not args.all_only:
+        # The full v9 oracle uses the upstream driver without any edits.
+        full_reference = build_reference(args.build_reference, temp/'all')
     tools = []
     backends = ('direct','llvm') if args.backend == 'both' else (args.backend,)
     for backend in backends:
         exe = temp/backend
         subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
-        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--cff'],2),(['--model'],2),(['--phase2'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
+        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--cff'],2),(['--model'],2),(['--phase2'],2),(['--all'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
         if Path('/dev/full').exists():
@@ -551,7 +560,8 @@ def compare(args, temp):
         tools.append(exe)
     def verify_suite(label, flag, groups, frozen):
         manifest = []
-        lines = probe_dumps(temp,tools,reference,manifest,groups,flag,None,args.refresh)
+        oracle = full_reference if flag == '--all' else reference
+        lines = probe_dumps(temp,tools,oracle,manifest,groups,flag,None,args.refresh)
         path = HERE/frozen
         if args.refresh:
             path.write_text(''.join(manifest))
@@ -563,6 +573,13 @@ def compare(args, temp):
         for path in sorted((ROOT/'fonts/fixtures').glob('*.[ot]tf')):
             yield path.name, path.read_bytes()
 
+    if complete:
+        verify_suite('complete','--all',bundled(),'all.sha256')
+        if args.all_source:
+            cases = itertools.chain(phase2_fixtures(args.all_source),model_fixtures(args.all_source))
+            verify_suite('complete source','--all',cases,'all-source.sha256')
+        if args.all_only:
+            return
     if not args.cff_only and not args.model_only:
         verify_suite('phase 2','--phase2',bundled(),'phase2.sha256')
         if args.phase2_source:
@@ -628,9 +645,11 @@ if __name__ == '__main__':
     group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')
     group.add_argument('--build-reference',type=Path,metavar='FONTS',help='path to modules/lib/fonts')
     only = parser.add_mutually_exclusive_group()
+    only.add_argument('--all-only',action='store_true',help='check the complete format 9 protocol')
     only.add_argument('--phase2-only',action='store_true',help='check format 8 on the bundled TTF and OTF fonts')
     only.add_argument('--model-only',action='store_true',help='check format 7 on the bundled TTF and OTF fonts')
     only.add_argument('--cff-only',action='store_true',help='check format 6 on bundled OTF and official CFF/CFF2 fixtures')
+    parser.add_argument('--all-source',type=Path,metavar='FONTS',help='check all 33 model and phase 2 fixtures in modules/lib/fonts for format 9')
     parser.add_argument('--phase2-source',type=Path,metavar='FONTS',help='check 16 phase 2 fixtures in modules/lib/fonts')
     parser.add_argument('--model-source',type=Path,metavar='FONTS',help='check 17 model fixtures in modules/lib/fonts')
     parser.add_argument('--variation-source',type=Path,metavar='FONTS',help='test prefix probes from the pinned modules/lib/fonts source')
