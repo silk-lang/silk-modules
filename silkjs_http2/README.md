@@ -24,3 +24,24 @@ scheduling, Node's stream wrappers and cross-platform ABI validation remain.
 Use `vel run --target cross` to test fragmented transfers in both directions
 against the [Vel implementation](../silkjs_h2/). Both providers share VM
 argument handling, session lifetime and JavaScript tests.
+
+## Node HTTP/2
+
+The [native runtime adapter](../silkjs_runtime/builtins/h2.vel) loads on
+first use. It connects these sessions to TCP or ALPN-negotiated TLS,
+tracks outstanding settings and pings, and dispatches stream, trailer,
+push, GOAWAY and extension records after each native call returns. The
+optional third argument to `send` and `poll` transfers the output allocation
+to an ArrayBuffer owner. The original two-argument host API still returns
+a byte array.
+
+From `silkjs_runtime`, run
+`sh http2_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+to exercise a local compatibility server, 7 control cases, 13 resource
+cases and a Node peer. The upstream tests use Node 24 and OpenSSL.
+Omit the directory for the local test only.
+
+The compatibility request and response interfaces cover ordinary
+header, body and trailer operations. File descriptor responses, full
+file serving, stream prioritization, the HTTP/1.1 fallback on secure
+servers and complete per-stream timeout semantics remain incomplete.
