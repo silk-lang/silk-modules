@@ -1,7 +1,7 @@
 // Optional DOM globals. Register @silkui/core/globals only for applications
 // which mount a document, leaving ordinary core and worker realms untouched.
 import { Node, createElement, createText, createRange, activeElement, findById,
-         mount, CSSStyleDeclaration, getSelection } from "@silkui/core";
+         mount, CSSStyleDeclaration, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint } from "@silkui/core";
 
 for (const name of ("display position flex-direction flex-wrap flex align-items align-self justify-content gap " +
     "color font font-size line-height font-weight font-style white-space text-align background background-color " +
@@ -41,7 +41,7 @@ function create(tag, options) {
 }
 const doc = {
   documentElement: html, body, nodeType: 9, createElement: create,
-  createTextNode: createText, createRange, getSelection,
+  createTextNode: createText, createRange, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint,
   get activeElement() { return activeElement() || body; },
   getElementById(id) { return findById(html,String(id)); },
   querySelector(selector) { return html.matches(selector) ? html : html.querySelector(selector); },

@@ -838,14 +838,16 @@ let cachedRevision = -1;
 let viewportWidth = 0;
 let viewportHeight = 0;
 let detailedLayout = false;
-function layout(details = false) {
+let hitLayout = false;
+function layout(details = false, hit = false) {
   const revision = native(116);
-  if (revision !== cachedRevision || innerWidth !== viewportWidth || innerHeight !== viewportHeight ||
-      (details && !detailedLayout)) {
+  const stale = revision !== cachedRevision || innerWidth !== viewportWidth || innerHeight !== viewportHeight;
+  if (stale || (details && !detailedLayout) || (hit && !hitLayout)) {
     viewportWidth = innerWidth;
     viewportHeight = innerHeight;
-    detailedLayout = details;
-    cachedLayout = native(115, innerWidth, innerHeight, details ? 1 : 0);
+    detailedLayout = details || (!stale && detailedLayout);
+    hitLayout = hit || (!stale && hitLayout);
+    cachedLayout = native(115, innerWidth, innerHeight, detailedLayout ? 1 : 0, hitLayout ? 1 : 0);
     cachedRevision = revision;
   }
   return cachedLayout;
@@ -1067,6 +1069,12 @@ function scrollInto(node, options, only) {
 export function elementsFromPoint(x, y) {
   const hits = [];
   if (!root) return hits;
+  if (host.nativeGeometry) {
+    layout(false,true);
+    const ids=native(129,Number(x),Number(y),0);
+    for (const id of ids) if (nodes[id]) hits.push(nodes[id]);
+    return hits;
+  }
   const stack = [root];
   while (stack.length) {
     const node = stack.pop();
@@ -1080,6 +1088,11 @@ export function elementsFromPoint(x, y) {
 }
 export function elementFromPoint(x, y) {
   if (host.hitTestAt) return host.hitTestAt(x,y);
+  if (host.nativeGeometry && root) {
+    layout(false,true);
+    const ids=native(129,Number(x),Number(y),1);
+    return nodes[ids[0]] || null;
+  }
   return elementsFromPoint(x,y)[0] || null;
 }
 
@@ -1340,6 +1353,10 @@ export class Range {
     let parent = this.startContainer;
     if (!parent || !this.endContainer) return [];
     while (parent.parentNode) parent=parent.parentNode;
+    if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
+      return [{node:this.startContainer,first:Math.min(this.startOffset,this.endOffset),
+        last:Math.max(this.startOffset,this.endOffset)}];
+    }
     const leaves = textLeaves(parent);
     const a = leaves.indexOf(this.startContainer);
     const b = leaves.indexOf(this.endContainer);
@@ -1365,11 +1382,21 @@ export class Range {
     return value;
   }
   getClientRects() {
-    return rectList(this._pieces().map(p => {
+    const out = [];
+    for (const p of this._pieces()) {
+      if (!p.node.isConnected) continue;
       const rect = p.node.getBoundingClientRect();
+      if (host.nativeGeometry) {
+        const a = native(127,p.node._id,p.first,p.last);
+        if (a !== undefined) {
+          for (let i=0;i<a.length;i+=4) out.push(recordRect(a,i));
+          continue;
+        }
+      }
       const unit = p.node.data.length ? rect.width / p.node.data.length : 0;
-      return new DOMRect(rect.left + p.first * unit, rect.top, unit * (p.last-p.first), rect.height);
-    }));
+      out.push(new DOMRect(rect.left + p.first * unit, rect.top, unit * (p.last-p.first), rect.height));
+    }
+    return rectList(out);
   }
   getBoundingClientRect() {
     const rects = this.getClientRects();
@@ -1383,6 +1410,38 @@ export class Range {
   }
 }
 export function createRange() { return new Range(); }
+function rangeAt(startNode,startOffset,endNode,endOffset) {
+  const range = new Range();
+  range.setStart(startNode,startOffset);
+  range.setEnd(endNode,endOffset);
+  return range;
+}
+export function rangeClientRects(startNode,startOffset,endNode,endOffset) {
+  return rangeAt(startNode,startOffset,endNode,endOffset).getClientRects();
+}
+export function rangeBoundingClientRect(startNode,startOffset,endNode,endOffset) {
+  return rangeAt(startNode,startOffset,endNode,endOffset).getBoundingClientRect();
+}
+export function caretPositionFromPoint(x,y) {
+  x=Number(x); y=Number(y);
+  const offsetNode=elementFromPoint(x,y);
+  if (!offsetNode || offsetNode.nodeType!==3) return null;
+  const rect=offsetNode.getBoundingClientRect();
+  if (host.nativeGeometry) {
+    const data=native(128,offsetNode._id,x,y);
+    if (data!==undefined) {
+      const box=recordRect(data,1);
+      return {offsetNode,offset:data[0],getClientRect:()=>box};
+    }
+  }
+  const n=offsetNode.data.length;
+  const unit=n ? rect.width/n : 0;
+  let offset=unit ? Math.max(0,Math.min(n,Math.round((x-rect.x)/unit))) : 0;
+  const c=offsetNode.data.charCodeAt(offset);
+  if (offset>0 && c>=0xdc00 && c<=0xdfff) offset--;
+  const box=new DOMRect(rect.x+unit*offset,rect.y,0,rect.height);
+  return {offsetNode,offset,getClientRect:()=>box};
+}
 
 export class Selection {
   constructor() { this.anchorNode = this.focusNode = null; this.anchorOffset = this.focusOffset = 0; }
