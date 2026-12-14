@@ -209,3 +209,13 @@ values through `Cascade.priorityAt`. For compiled sheets, set
 `Conditions.target` and `targetStates` to resolve individual generated boxes
 and host parts separately from their origin. `CompiledSheet.sharing()`
 combines positional sharing bounds over the rule tree.
+
+## Standalone packages
+
+For a streaming parser without the full UI dependencies, add
+`css_syntax = { path = "../vel-modules/css_syntax" }` to your dependencies.
+Use `import css_syntax { Rules, Declarations }` to parse borrowed text.
+[css_scan](../css_scan/) provides the lower-level scanner and
+[layout_style](../layout_style/) provides the computed layout value types.
+The [external example](../examples/packages/) passes declarations and
+dimensions across the main facade and standalone packages.
