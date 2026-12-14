@@ -307,3 +307,21 @@ inheritance and `computed.publish`. Schedule another frame while
 `runtime.text(record.value)`. The currently supported properties are
 listed in `silkui.fields.NAMES`. Border color and radius each use one
 shared value in the painter.
+
+## Keyframe animations
+
+Use `silkui.keyframes.index` with one `css.SheetProgram` and storage for
+each sheet in the root. Rebuild on sheet revisions. On media changes,
+call `update` on those programs and look up the winning definition again
+with `keyframes.find`. Rule names compare as CSS identifiers, including
+escapes, and remain case sensitive.
+
+Compile animation lists with `silkui.animations.compile` and keep their
+source declarations alive. Resolve the matching frames in each element's
+variable scope with `keyframes.resolve`. Reuse the resulting points until
+the selected rules, variables, metrics or underlying styles change.
+Keep a `silkui.playback.Playback` per animation list entry and pass
+the current underlying style to `sample` in list order each frame.
+A replacement using the same name preserves the timeline. Call `cancel`
+when removing a list entry. Keep the name and timing values from the new
+sheet live before releasing replaced declarations.
