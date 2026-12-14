@@ -371,6 +371,53 @@ node loom/dom_interop.cjs build/loom-dom ../modules/loom/modules/loom/dom/js/sil
 
 This checks node identity through hydration, a Chromium click passed through Silk's event encoder and Vel's model loop, and a second batch applied by Silk's JavaScript. The fixture uses stdin and stdout to exercise the protocol without requiring a Wasm adapter.
 
+### Repeated DOM subtrees
+
+For a list of similar rows, keep one [Templates](dom_templates.vel) per page.
+Create it with `Templates.make(allocator)` after hydration. Call
+`templates.encode(&batch)` for each update and send `templates.bytes()`
+on success. Each call reuses the output storage. Send updates in order,
+since a clone may refer to a template defined in a previous update.
+The result reports input mutations, definitions and copies. A failed call
+leaves no output. Use a fresh encoder if you replace the page or lose a batch.
+
+To split large renders, start a `usize` offset at zero. Call
+`templates.encodePart(&batch, &mut offset, EARLY)` until the offset reaches
+`batch.bytes().len`, sending each result before the next call. `EARLY`
+limits each part to 4,096 input opcodes. A subtree crossing a boundary
+keeps its ordinary mutations. Fully contained children remain eligible.
+
+The second occurrence of a shape defines a template. Later occurrences
+reuse it with new IDs and text. The page keeps up to 32 templates, each
+with 4 to 4,096 box or text nodes in consecutive preorder. The encoder
+checks exact structure, element names, classes, base styles, base custom
+properties and listeners. Layout listeners, state styles, inputs, other
+attributes and child reordering prevent a subtree from being copied.
+Use the plain batch API for explicit templates. Mixing manual and automatic
+template IDs in one stream is unsupported.
+
+The [Chromium test](dom_template_tests.cjs) compares markup, node identity
+by ID and listeners after each of 87 updates. It exercises whole batches,
+split batches and split batches with automatic copies. The 350-row update
+used 78,192 bytes plain, 18,521 bytes with discovery and 18,164 bytes with
+an existing template. On this Linux x86-64 host with Vel version39b at
+`-O3`, the [warm encoder](dom_template_bench.vel) took about 0.19 ms of
+process CPU on Direct and 0.17 ms on LLVM. Each figure is the median of
+five runs of 31 samples, eight encodes per sample. A separate Chromium
+run took 7.7 ms plain and 3.8 ms with copies over 31 alternating pairs.
+Browser timings cover only mutation application to a detached root.
+They exclude encoding, layout and painting.
+
+Run from the repository root with Chromium, Playwright and Node installed.
+
+```sh
+mkdir -p build/loom
+vel --root . --backend=llvm -O3 -o build/loom/template-bench loom/dom_template_bench.vel
+build/loom/template-bench
+vel --root . --backend=llvm -O3 --cfg allocChecks -o build/loom/templates loom/dom_template_fixture.vel
+node loom/dom_template_tests.cjs build/loom/templates
+```
+
 ## Navigation
 
 [loom.navigation](navigation.vel) models a screen by its path. `Stack.of(allocator, "/")` returns a result. Use `push`, `pop`, `popTo(key)`, `popToRoot`, `replace` and `reset` to update the stack. Paths are copied. `topKey()` identifies an entry, and `pop()` returns false at the root. An empty path represents a screen that leaves the previous URL active. `currentPath()` and `backPath()` return borrowed strings. `header(h, title, back)` renders a heading and an optional back link.
@@ -473,4 +520,4 @@ The host still assigns physical event nodes and supplies ancestor tables. Schedu
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed or mixed nested children. Suspending fiber commands, service injection, automatic model migration and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol and remaining DevTools panels remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed or mixed nested children. Suspending fiber commands, service injection, automatic model migration and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol and remaining DevTools panels remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.
