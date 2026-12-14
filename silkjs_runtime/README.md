@@ -198,6 +198,16 @@ For example, the native CLI accepts the following flags.
   -e "performance.mark('start')"
 ```
 
+The native [`node:v8` module](builtins/v8.vel) writes V8 wire format 15 and
+reads formats 13 through 15. Its default serializer copies only the visible
+portion of a view. The [wire tests](builtins/v8-serialization.cjs) compare
+serialized values directly with Node. Object queries walk the reachable VM
+graph. Heap snapshots use the inspector's DevTools projection, with borrowed
+parent references identified when a promise hook captures a snapshot.
+CPU profiling and promise hooks share the runtime's existing instrumentation.
+V8-specific heap code statistics, C++ heap statistics and unsupported engine
+flags report `ERR_NOT_SUPPORTED`.
+
 With `--expose-gc`, [GCProfiler](builtins/gc_profile.vel) and
 `PerformanceObserver` report explicit GC requests. The profiler measures
 allocated VM storage and bytes retained by a nonmoving reachability pass
