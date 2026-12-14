@@ -19,6 +19,7 @@ import std.mem.layout { AllocError }
 // the extra lexical slot. The flag is serialized in existing function flags.
 pub const READS_NEW_TARGET: u32 = 32768;
 pub const METHOD: u32 = 262144;
+pub const SCRIPT_DECLARATION: u32 = 4194304;
 pub const WAITING: u32 = 524288;
 const HIDDEN_BODY: u32 = 1048576;
 pub const ASYNC_BODY: u32 = 65536;
@@ -114,8 +115,10 @@ struct Builder<'a> {
   debugSlots: u32,
   inLoop: bool,
   detailed: bool,
+  outer: u32,
 }
 
+fn outerDepth(e: &Builder) -> Result<u32,AllocError>;
 impl Builder {
   fn next(self: &Self, id: u32) -> u32 {
     if (id == NO_NODE) return NO_NODE;
@@ -183,6 +186,16 @@ impl Builder {
         }
       }
       atom := try self.name(node.detail);
+      if (self.outer!=NO_NODE) {
+        pool:=self.bc.values.asSlice();
+        end:=(u32)pool[self.outer].number;
+        for (j:=self.outer+1;j<end;j+=3) {
+          if (pool[j].id!=atom) continue;
+          slot:=(u32)pool[j+1].number;
+          hops:=(u32)pool[j+2].number+try outerDepth(self);
+          return self.write(op,mode,slot,hops);
+        }
+      }
       if (op == .Load) return self.write(.Global, mode, atom, 0);
       if (op == .Update) return self.write(.Global, mode, atom, 1);
       if (op == .Store || op == .Init) return self.write(.GlobalStore, mode, atom, 0);
@@ -432,6 +445,59 @@ fn taggedArguments(e: &mut Builder,template: u32) -> Result<u32,AllocError> {
   return .Ok(count);
 }
 
+// Direct eval needs only the bindings visible at the call site. Store their
+// resolved slots in the ordinary constant pool. The strings and numbers
+// travel with a packed image without serializing any caller pointers.
+fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
+  offset:=(u32)e.bc.values.len();
+  try e.bc.values.push(number(0));
+  scope:=e.scopes.sites()[callee].scope;
+  names:=e.scopes.bindings();
+  for (i: usize=0;i<names.len;i++) {
+    binding:=names[i];
+    if let .Some(id)=e.scopes.lookup(scope,binding.atom) {
+      if (id!=i) continue;
+      key:=try e.name(binding.atom);
+      // Reuse the lexical TDZ, const, import and class slot encoding.
+      pc:=try e.variable(binding.declaration,.Load,0);
+      load:=e.bc.instructions.asSlice()[pc];
+      e.bc.instructions.truncate(pc);
+      if (load.op!=.Load) continue;
+      try e.bc.values.push(item(.String,key));
+      try e.bc.values.push(number((f64)load.x));
+      try e.bc.values.push(number((f64)load.y));
+    }
+  }
+  if (e.outer!=NO_NODE) {
+    end:=(u32)e.bc.values.asSlice()[e.outer].number;
+    extra:=try outerDepth(e);
+    for (i:=e.outer+1;i<end;i+=3) {
+      key:=e.bc.values.asSlice()[i];
+      slot:=e.bc.values.asSlice()[i+1];
+      hops:=e.bc.values.asSlice()[i+2].number;
+      try e.bc.values.push(key);
+      try e.bc.values.push(slot);
+      try e.bc.values.push(number(hops+(f64)extra));
+    }
+  }
+  end:=(u32)e.bc.values.len();
+  e.bc.values.asMutSlice()[offset]=number((f64)end);
+  return .Ok(offset);
+}
+
+fn outerDepth(e: &Builder) -> Result<u32,AllocError> {
+  frame:=e.frame;
+  sites:=e.scopes.sites();
+  hops: u32=1;
+  while (e.tree[frame].kind!=Kind.Program) {
+    parent:=sites[frame].parent;
+    if (parent==NO_NODE) return .Err(.InvalidLayout);
+    frame=sites[parent].frame;
+    hops++;
+  }
+  return .Ok(hops);
+}
+
 fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   callee := n.firstChild;
   args := e.next(callee);
@@ -474,7 +540,10 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   }
   start := e.detailed ? e.at : 0;
   if (e.detailed && args != NO_NODE) e.at = e.tree[args].start;
-  try e.write(parentCall ? Op.SuperCall : n.kind == Kind.New ? Op.Construct : Op.Call, (packed ? 1 : 0) | (bare ? 2 : 0), count, start);
+  direct:=bare && n.kind==Kind.Call && e.tree[callee].kind==Kind.Identifier &&
+    e.scopes.sites()[callee].binding==NO_NODE && eq(e.parser.lexer.atomName(e.tree[callee].detail),"eval");
+  if (direct) start=try evalTable(e,callee);
+  try e.write(parentCall ? Op.SuperCall : n.kind == Kind.New ? Op.Construct : Op.Call, (packed ? 1 : 0) | (bare ? 2 : 0) | (direct ? 8 : 0), count, start);
   if (optional != NO_NODE) e.patch(optional);
   if (guarded != NO_NODE) e.patch(guarded);
   return .Ok(true);
@@ -1139,7 +1208,7 @@ fn emit(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
 fn transient(code: &[Instruction]) -> bool {
   for (i: usize = 0; i < code.len; i++) {
     op := code[i].op;
-    if (op == Op.Closure || op == Op.Arguments || op == Op.Renew || op == Op.Debug || op == Op.Yield) return false;
+    if ((op == Op.Call && (code[i].mode&8)!=0) || op == Op.Closure || op == Op.Arguments || op == Op.Renew || op == Op.Debug || op == Op.Yield) return false;
   }
   return true;
 }
@@ -1263,7 +1332,7 @@ fn reveal(bc: &mut Bytecode, start: usize) {
 }
 
 fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, debugId: u32,
-               delayed: bool, detailed: bool, pending: &mut Vec<Waiting>) -> Result<bool,AllocError> {
+               outer: u32, delayed: bool, detailed: bool, pending: &mut Vec<Waiting>) -> Result<bool,AllocError> {
   tree := parser.tree();
   info := try ScopeInfo.build(a, tree);
   bindings := info.bindings();
@@ -1320,7 +1389,7 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
     slots.asMutSlice()[j] = slot;
     bc.routines.asMutSlice()[index].slots++;
   }
-  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE, false, detailed };
+  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE, false, detailed, outer };
   if (moduleId != NO_NODE) try moduleRecords(&mut emitter, a);
   count: usize = 0;
   i = tree.len;
@@ -1345,13 +1414,13 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
 
 fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, debugId: u32) -> Result<bool, AllocError> {
   unused := Vec<Waiting>.new(a);
-  return compileUnit(a,parser,bc,moduleId,debugId,false,false,&mut unused);
+  return compileUnit(a,parser,bc,moduleId,debugId,NO_NODE,false,false,&mut unused);
 }
 
 pub fn compileWaiting(a: AllocRef, parser: Parser, pending: &mut Vec<Waiting>) -> Result<Bytecode,AllocError> {
   if (parser.lexer.context.module || pending.len() != 0) return .Err(.InvalidLayout);
   bc := Bytecode.bundle(a);
-  try compileUnit(a,&parser,&mut bc,NO_NODE,NO_NODE,true,false,pending);
+  try compileUnit(a,&parser,&mut bc,NO_NODE,NO_NODE,NO_NODE,true,false,pending);
   if (pending.len() != 0) unsafe {parser.swapEmissionData(&mut pending.asMutSlice()[0].syntax);}
   return .Ok(bc);
 }
@@ -1380,7 +1449,7 @@ impl Bytecode {
     pool := self.values.len();
     sites := self.sites;
     emitter: Builder = { self, &parser, &state.scopes, state.functions.asSlice(), state.slots.asSlice(),
-      parser.tree(), 0, 0, NO_NODE, NO_NODE, 0, 0, NO_NODE, NO_NODE, NO_NODE, false, false };
+      parser.tree(), 0, 0, NO_NODE, NO_NODE, 0, 0, NO_NODE, NO_NODE, NO_NODE, false, false, NO_NODE };
     lowered := routine(&mut emitter,frame,false);
     unsafe {state.syntax.swapEmissionData(&mut parser);}
     if let .Err(e) = lowered {
@@ -1621,18 +1690,32 @@ impl Bytecode {
   // Debugger scripts extend the routine pool without changing a linked
   // module graph. Instructions and constants are always addressed by index.
   pub fn appendDebug(self: &mut Self, parser: &Parser, id: u32, prefix: u32) -> Result<u32,AllocError> {
+    return self.appendEvaluation(parser,id,prefix,NO_NODE);
+  }
+  pub fn appendEvaluation(self: &mut Self, parser: &Parser, id: u32, prefix: u32, outer: u32) -> Result<u32,AllocError> {
     if (parser.lexer.context.module) return .Err(.InvalidLayout);
     index := (u32)self.routines.len();
     a := self.allocator;
     start := self.instructions.len();
     sites := self.sites;
     pool := self.values.len();
-    if let .Err(e) = appendUnit(a,parser,self,NO_NODE,id) {
+    unused:=Vec<Waiting>.new(a);
+    if let .Err(e) = compileUnit(a,parser,self,NO_NODE,id,outer,false,false,&mut unused) {
       self.instructions.truncate(start);
       self.values.truncate(pool);
       self.routines.truncate(index);
       self.sites = sites;
       return .Err(e);
+    }
+    tree:=parser.tree();
+    child:=tree[tree.len-1].firstChild;
+    while (child!=NO_NODE) {
+      k:=tree[child].kind;
+      if (k==.Declaration || k==.Function || k==.Class) {
+        self.routines.asMutSlice()[index].flags |= SCRIPT_DECLARATION;
+        break;
+      }
+      child=tree[child].nextSibling;
     }
     if (prefix != 0) {
       for (i: usize = start; i < self.instructions.len(); i++) {
@@ -1681,7 +1764,7 @@ pub fn compile(a: AllocRef, parser: &Parser) -> Result<Bytecode, AllocError> {
 // This compact format is private to the built-in bootstrap. It stores one
 // dependency-free module with IDs starting at zero. Bump when lowering,
 // module initialization, opcode assignments or value tags change.
-pub const PRELUDE_VERSION: u32 = 15;
+pub const PRELUDE_VERSION: u32 = 16;
 // Keep module entry images distinct from named script images. Both share
 // the instruction ABI and checksum, so one version bump invalidates both.
 const ENTRY_VERSION: u32 = PRELUDE_VERSION + 65536;
@@ -1924,7 +2007,7 @@ pub fn writeImage(a: AllocRef, parser: &Parser, name: str) -> Result<Image,Alloc
   if (parser.lexer.context.module) return .Err(.InvalidLayout);
   bc := Bytecode.bundle(a);
   unused := Vec<Waiting>.new(a);
-  try compileUnit(a,parser,&mut bc,NO_NODE,NO_NODE,false,true,&mut unused);
+  try compileUnit(a,parser,&mut bc,NO_NODE,NO_NODE,NO_NODE,false,true,&mut unused);
   source := parser.lexer.sourceBytes();
   out := try img.begin(a,PRELUDE_VERSION);
   try img.span(&mut out,name);

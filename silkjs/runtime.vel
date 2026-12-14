@@ -1,3 +1,4 @@
+import std.mem.ops { swap }
 import census { Rows }
 import image as img
 import debug_positions { SourceIndex }
@@ -16,6 +17,7 @@ import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
 pub import buffer_lease { BufferLease, BufferHooks }
 import integer
+import debug_effects as debugEffects
 import comparison
 import for_in as walk
 import arguments as argsMap
@@ -31,10 +33,10 @@ import date_parse
 import std.mem.ops { replace, take }
 import big as integers
 import bigint_coercions as bigCoerce
-import bytecode { WAITING, Waiting, compileWaiting, METHOD, ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
+import bytecode { SCRIPT_DECLARATION, WAITING, Waiting, compileWaiting, METHOD, ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
 import value { Strings, Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import json_parse as json
-import parser { Parser }
+import parser { Parser, parse }
 import pattern as patterns { Matcher, Run }
 import regexp.types { Error as PatternError }
 import regexp.bridge { Subject }
@@ -321,6 +323,8 @@ pub owned struct VM {
   // Synchronous, read-only dispatch observation. The host lends its
   // context only for the duration of the profiled call.
   pub instructionObserver: *fn(usize,&VM,&FunctionCode,u32,usize),
+  debugChecked: bool,
+  debugBoundary: usize,
   pub observerContext: usize,
   // Promise rejection transitions are synchronous and cannot re-enter the VM.
   pub rejectionObserver: *fn(usize,&VM,Value,Value,bool),
@@ -2583,7 +2587,7 @@ fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Result<Value,AllocError> 
   if (eq(s, "undefined")) return .Ok(undefined());
   if (eq(s, "NaN")) return .Ok(number(nan()));
   if (eq(s, "Infinity")) return .Ok(number(infinity()));
-  if (named(s, "print console Math JSON Function String Number Array Object Boolean parseInt parseFloat isNaN isFinite Error EvalError URIError ReferenceError TypeError RangeError SyntaxError Symbol RegExp BigInt Promise Proxy")) return .Ok(item(.Native, key.id));
+  if (named(s, "print console Math JSON eval Function String Number Array Object Boolean parseInt parseFloat isNaN isFinite Error EvalError URIError ReferenceError TypeError RangeError SyntaxError Symbol RegExp BigInt Promise Proxy")) return .Ok(item(.Native, key.id));
   return .Ok(probe ? undefined() : vm.fail(.ReferenceError));
 }
 
@@ -3731,6 +3735,71 @@ fn constructWithTarget(vm: &mut VM, callee: Value, receiver: Value, args: usize,
   return result;
 }
 
+// Restricted evaluation uses the same bytecode and object model as ordinary
+// execution. Existing objects and captured environments are read-only for
+// the duration. A rejection bypasses guest catch and finally handlers.
+pub struct DebugResult {
+  pub value: Value,
+  pub error: RuntimeError,
+  pub rejected: bool,
+}
+
+fn writableDebugTarget(vm: &VM,v: Value) -> bool {
+  if ((v.tag!=.Object && v.tag!=.Array) || v.id<vm.debugBoundary) return false;
+  o:=&vm.objects.asSlice()[v.id];
+  return o.kind==0 && o.storage==0 && !o.namespace && o.proxy.tag==.Undefined;
+}
+
+fn allowedInstruction(vm: &VM,pc: u32,receiver: Value) -> bool {
+  ins:=vm.program.instructions.asSlice()[pc];
+  op:=ins.op;
+  if (op==.GlobalStore || op==.DynamicImport || op==.Using || op==.Yield ||
+      op==.Await || op==.Resume || op==.Delegate || op==.Meta ||
+      op==.Delete || op==.ClassMember || op==.Inherit || op==.SuperCall) return false;
+  if (op==.Global) return ins.y==0;
+  if (op==.Store || op==.Update || op==.Init) return ins.y==0;
+  if (op==.Set || op==.Define || op==.UpdateField) {
+    skip: usize=ins.x==0 ? 1 : 0;
+    if (op!=.UpdateField && ins.y==0) skip++;
+    obj:=op==.Set && (ins.mode&1)!=0 ? receiver : vm.peek(skip);
+    if (!writableDebugTarget(vm,obj)) return false;
+    if (op==.Set && ins.x!=0 && ins.x-1==vm.protoKey) return false;
+    if (op==.Set && ins.x==0) {
+      key:=vm.peek(ins.y==0 ? 1 : 0);
+      if (key.tag!=.Number && (key.tag!=.String || key.id==vm.protoKey)) return false;
+    }
+  }
+  return true;
+}
+
+fn evalScript(vm: &mut VM,text: Value,receiver: Value,parent: usize,outer: u32) -> Result<Value,AllocError> {
+  if (text.tag!=.String) return .Ok(text);
+  // Interning the compiled program may grow the string pool under the lexer.
+  source:=try ByteBuf.fromStr(vm.a,vm.asText(text));
+  parsed:=match parse(vm.a,source.asStr(),tok.LexicalContext.script()) {
+    .Ok(p)=>p,_=>{return .Ok(vm.fail(.SyntaxError));}
+  };
+  routine:=try vm.program.appendEvaluation(&parsed,NO_NODE,0,outer);
+  vm.pinnedStrings=vm.program.strings.count();
+  closure:=try vm.make(.Function);
+  vm.objects.asMutSlice()[closure.id].function=routine;
+  if (outer!=NO_NODE) {
+    vm.objects.asMutSlice()[closure.id].base=parent;
+    vm.frames.asMutSlice()[parent].retained=true;
+  }
+  base:=vm.stack.len();
+  return invoke(vm,closure,receiver,base,0,false);
+}
+
+fn allowedNative(vm: &VM,callee: Value,receiver: Value) -> bool {
+  if (callee.number==1.0) return false;
+  label:=vm.program.strings.text(callee.id);
+  family: str=receiver.tag==.Array ? "Array" : receiver.tag==.String ? "String" :
+    receiver.tag==.Number ? "Number" : receiver.tag==.Function ? "Function" : "Object";
+  effect:=debugEffects.label(label,family);
+  return effect==.Pure || (effect==.ReceiverWrite && writableDebugTarget(vm,receiver));
+}
+
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError> {
   if (vm.depth >= 128) return .Ok(vm.fail(.Limit));
   if (construct && callee.tag==.Function && (vm.objects.asSlice()[callee.id].kind & NO_CONSTRUCT)!=0)
@@ -3740,6 +3809,16 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
     layout := &mut vm.images.asMutSlice()[0];
     layout.stack[vm.depth].at = vm.offset;
     layout.stack[vm.depth+1].active = false;
+  }
+  if (vm.debugChecked) {
+    if (callee.tag==.Native) {
+      if (!allowedNative(vm,callee,receiver)) return .Ok(vm.fail(.Terminated));
+    } else {
+      if (nativeKind(vm,callee) || vm.isProxy(callee)) return .Ok(vm.fail(.Terminated));
+      routine:=vm.objects.asSlice()[callee.id].function;
+      if (routine!=NO_NODE && (vm.program.functions()[routine].flags&(ast.ASYNC|ast.GENERATOR|SCRIPT_DECLARATION))!=0)
+        return .Ok(vm.fail(.Terminated));
+    }
   }
   vm.depth++;
   // Ordinary synchronous calls do not need the constructor, bound
@@ -5251,11 +5330,12 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
   // Route observed instructions through the budget check, preserving
   // the single fast branch for ordinary execution.
   observer := vm.instructionObserver;
-  observeMask := observer == nullptr ? (u64)0 : ~(u64)0;
+  observeMask := observer == nullptr && !vm.debugChecked ? (u64)0 : ~(u64)0;
   while (pc < f.end) {
     if ((vm.steps | observeMask) >= vm.limit) {
       if (vm.steps >= vm.limit) return .Ok(vm.fail(.Limit));
-      observer(vm.observerContext,vm,f,pc,vm.depth);
+      if (vm.debugChecked && !allowedInstruction(vm,pc,local.receiver)) return .Ok(vm.fail(.Terminated));
+      if (observer!=nullptr) observer(vm.observerContext,vm,f,pc,vm.depth);
     }
     vm.steps++;
     // Decode only the fields needed by this path. The instruction vector
@@ -5302,7 +5382,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
           else out = try readSlow(vm,out,item(.String,y),false);
         }
       }
-      if (vm.fault == .None && pc < f.end && vm.steps < vm.limit) {
+      if (vm.fault == .None && pc < f.end && (vm.steps | observeMask) < vm.limit) {
         next := &vm.program.instructions.asSlice()[pc];
         if (next.loadClass != 0 && next.loadClass <= 2) {
           index := local.base + (next.x & 0x3fffffffU);
@@ -5782,7 +5862,10 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         detail := try vm.string(msg.asStr());
         vm.message = detail;
       }
-      if (op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,x,callee,false);
+      if ((mode&8)!=0 && callee.tag==.Native && callee.number==0 && eq(vm.program.strings.text(callee.id),"eval")) {
+        source:=vm.arg(base,x,0);
+        out=try evalScript(vm,source,local.receiver,environment,y);
+      } else if (op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,x,callee,false);
       else out = try invokeAs(vm,callee,receiver,base,x,op == Op.SuperCall,op == Op.SuperCall);
       if (op == Op.SuperCall && vm.fault == .None && local.receiver.tag != .Uninitialized)
         out = vm.fail(.ReferenceError);
@@ -6020,7 +6103,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       }
     } else if (op == Op.Debug) {
       source := inst.source;
-      hook := try vm.globalValue("__silkDebug");
+      hook := vm.debugChecked ? undefined() : try vm.globalValue("__silkDebug");
       if (hook.tag == .Function) {
         scope := try vm.make(.Object);
         start := (mode & 4) != 0 ? x+1 : pc;
@@ -6965,6 +7048,7 @@ fn proxyTarget(vm: &VM, object: Value) -> Value {
 }
 
 fn trap(vm: &mut VM, object: Value, name: str, extra: &[Value]) -> Result<Option<Value>,AllocError> {
+  if (vm.debugChecked) return .Ok(.Some(vm.fail(.Terminated)));
   if ((vm.objects.asSlice()[object.id].kind & PROXY_REVOKED)!=0) return .Ok(.Some(vm.fail(.TypeError)));
   handler := vm.list(object.id).asSlice()[0];
   target := proxyTarget(vm,object);
@@ -8119,6 +8203,7 @@ fn dateOrdinary(vm: &mut VM, object: Value, stringFirst: bool) -> Result<Value,A
 }
 
 fn toPrimitiveHint(vm: &mut VM, value: Value, hint: str) -> Result<Value,AllocError> {
+  if (vm.debugChecked && reference(value)) return .Ok(vm.fail(.Terminated));
   if (!reference(value)) return .Ok(value);
   method := try read(vm,value,item(.Symbol,NO_NODE-13),false);
   if (vm.fault != .None) return .Ok(undefined());
@@ -8928,6 +9013,12 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  if (eq(label,"eval")) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    source:=vm.arg(args,argc,0);
+    global:=vm.global;
+    return evalScript(vm,source,global,0,NO_NODE);
+  }
   atomic:=atomics.index(label);
   if (atomic!=atomics.COUNT) {
     if (construct) return .Ok(vm.fail(.TypeError));
@@ -11228,6 +11319,50 @@ impl VM {
   // Native entry point with an explicit receiver. Allocation failures
   // become a pending guest exception even when the error object cannot be
   // allocated. Host-level callback() still reports AllocError directly.
+  // The returned value is borrowed until the next collection, like call().
+  // Hold it with own() when continuing the session across a collection.
+  pub fn debugCall(self: &mut Self,fnValue: Value,receiver: Value,args: &[Value],restricted: bool) -> Result<DebugResult,AllocError> {
+    if (self.debugChecked) return .Err(.InvalidLayout);
+    fault:=self.fault;
+    thrown:=self.thrown;
+    message:=self.message;
+    oldOffset:=self.offset;
+    oldModule:=self.moduleId;
+    oldHome:=self.home;
+    oldTarget:=self.newTarget;
+    oldCompletion:=self.completion;
+    uncatchable:=self.uncatchable;
+    owner:=take<OwnedValue>(&mut self.pendingOwner);
+    self.fault=.None;
+    self.thrown=undefined();
+    self.message=undefined();
+    self.uncatchable=false;
+    self.debugBoundary=self.objects.len();
+    self.debugChecked=restricted;
+    // Temporarily avoid recycled IDs so a fresh receiver is identified
+    // by one comparison, independently of holes from earlier collections.
+    spare:=Vec<u32>.new(self.a);
+    if (restricted) swap<Vec<u32>>(&mut spare,&mut self.freeObjects);
+    result:=self.call(fnValue,receiver,args);
+    if (restricted) swap<Vec<u32>>(&mut spare,&mut self.freeObjects);
+    error:=self.fault;
+    exception:=self.thrown;
+    self.debugChecked=false;
+    self.fault=fault;
+    self.thrown=thrown;
+    self.uncatchable=uncatchable;
+    self.message=message;
+    self.offset=oldOffset;
+    self.moduleId=oldModule;
+    self.home=oldHome;
+    self.newTarget=oldTarget;
+    self.completion=oldCompletion;
+    self.pendingOwner=owner;
+    value:=try result;
+    reply: DebugResult={error==.Exception ? exception : value,error,restricted && error==.Terminated};
+    return .Ok(reply);
+  }
+
   pub fn call(self: &mut Self,callee: Value,receiver: Value,args: &[Value]) -> Result<Value,AllocError> {
     if (self.fault!=.None) return .Ok(undefined());
     base:=self.stack.len();
