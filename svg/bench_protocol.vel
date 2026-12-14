@@ -1,0 +1,207 @@
+// The native measurement protocol uses decimal strings for counters outside
+// the range of exact JSON numbers. Durations are positive safe integers.
+import std.collections { Vec, ByteBuf }
+import std.collections.slice { sort }
+import std.json { JsonDoc, JsonId, JsonBufWriter, JsonError, Number, writeJsonFloat }
+import std.mem { AllocRef }
+import std.num { f64IsFinite }
+import std.text { eq, parseU64, startsWith }
+
+const SAFE: u64 = 9007199254740991ULL;
+
+pub struct Timing {
+  pub iterations: u64, pub warmup: u64, pub samples: u64,
+  pub timeout: f64, pub callgrind: bool,
+}
+impl Timing {
+  pub fn valid(self: &Self) -> bool {
+    return self.iterations > 0 && self.iterations <= 100000 && self.warmup <= 10000 &&
+      self.samples > 0 && self.samples <= 100 && self.timeout > 0 && self.timeout <= 3600;
+  }
+
+  pub fn defaults() -> Self {
+    t: Self = {3,1,5,300.0,false};
+    return t;
+  }
+}
+pub owned struct Common {
+  pub timing: Timing, pub modes: Vec<ByteBuf>, pub workloads: Vec<ByteBuf>,
+  pub fetchWorkloads: bool, pub output: ByteBuf,
+}
+
+pub fn parse(a: AllocRef, args: &[str]) -> Option<Common> {
+  cfg: Common = {Timing.defaults(),Vec<ByteBuf>.new(a),Vec<ByteBuf>.new(a),false,ByteBuf.new(a)};
+  for (i: usize = 1; i < args.len; i++) {
+    key := args[i];
+    if (eq(key,"--fetch-workloads")) { cfg.fetchWorkloads = true; continue; }
+    if (eq(key,"--callgrind")) { cfg.timing.callgrind = true; continue; }
+    i++;
+    if (i == args.len) return .None;
+    value := args[i];
+    if (eq(key,"--mode") || eq(key,"--workload") || eq(key,"--output")) {
+      text := match ByteBuf.fromStr(a,value) { .Ok(v) => v, .Err(_) => { return .None; } };
+      if (eq(key,"--mode")) {
+        if (!eq(value,"parse") && !eq(value,"render") && !eq(value,"end-to-end")) return .None;
+        if let .Err(_) = cfg.modes.push(text) { return .None; }
+      } else if (eq(key,"--workload")) {
+        if let .Err(_) = cfg.workloads.push(text) { return .None; }
+      } else cfg.output = text;
+    } else if (eq(key,"--timeout")) {
+      number := match Number.parse(value) { .Ok(v) => v, .Err(_) => { return .None; } };
+      t := number.approximate();
+      if (!(t > 0) || !f64IsFinite(t)) return .None;
+      cfg.timing.timeout = t;
+    } else {
+      n := match parseU64(value) { .Some(v) => v, .None => { return .None; } };
+      if (n > SAFE) return .None;
+      if (eq(key,"--warmup")) cfg.timing.warmup = n;
+      else if (eq(key,"--iterations") && n > 0) cfg.timing.iterations = n;
+      else if (eq(key,"--samples") && n > 0) cfg.timing.samples = n;
+      else return .None;
+    }
+  }
+  if (!cfg.timing.valid()) return .None;
+  return .Some(cfg);
+}
+
+fn counter(doc: &JsonDoc, key: str) -> Option<u64> {
+  if let .Some(s) = doc.getStr(doc.root(),key) { return parseU64(s); }
+  if let .Some(n) = doc.getU64(doc.root(),key) { if (n <= SAFE) return .Some(n); }
+  return .None;
+}
+
+fn numberField(doc: &JsonDoc, key: str) -> u64 {
+  return match doc.getU64(doc.root(),key) { .Some(v) => v, .None => ~((u64)0) };
+}
+
+fn positive(doc: &JsonDoc, obj: JsonId, key: str) -> bool {
+  return match doc.getF64(obj,key) { .Some(v) => v > 0, .None => false };
+}
+
+pub fn validateResult(doc: &JsonDoc, timing: Timing) -> bool {
+  if (timing.iterations == 0 || timing.iterations > SAFE || timing.warmup > SAFE ||
+      numberField(doc,"protocol") != 1 || numberField(doc,"iterations") != timing.iterations ||
+      numberField(doc,"warmup") != timing.warmup) return false;
+  ns := numberField(doc,"elapsed_ns");
+  if (ns == 0 || ns > SAFE || !positive(doc,doc.root(),"width") || !positive(doc,doc.root(),"height")) return false;
+  hash := match counter(doc,"checksum") { .Some(v) => v, .None => { return false; } };
+  consumed := match counter(doc,"consumed") { .Some(v) => v, .None => { return false; } };
+  return consumed == hash*(timing.iterations+timing.warmup);
+}
+
+fn word<'a>(s: str<'a>, at: &mut usize) -> str<'a> {
+  while (*at < s.len && s[*at] <= 32) (*at)++;
+  begin := *at;
+  while (*at < s.len && s[*at] > 32) (*at)++;
+  return s[begin..*at];
+}
+
+pub fn callgrindIr(text: str) -> Option<u64> {
+  events: str = "";
+  summary: str = "";
+  begin: usize = 0;
+  for (i: usize = 0; i <= text.len; i++) {
+    if (i < text.len && text[i] != 10) continue;
+    line := text[begin..i];
+    if (startsWith(line,"events:")) events = line[7..];
+    if (startsWith(line,"summary:")) summary = line[8..];
+    begin = i+1;
+  }
+  i: usize = 0;
+  j: usize = 0;
+  result: Option<u64> = .None;
+  while (true) {
+    key := word(events,&mut i);
+    value := word(summary,&mut j);
+    if (key.len == 0 && value.len == 0) return result;
+    if (key.len == 0 || value.len == 0) return .None;
+    if (eq(key,"Ir")) {
+      n := match parseU64(value) { .Some(v) => v, .None => { return .None; } };
+      if (n > SAFE) return .None;
+      result = .Some(n);
+    }
+  }
+  return .None;
+}
+
+pub fn median(a: AllocRef, values: &[f64]) -> Option<f64> {
+  if (values.len == 0) return .None;
+  items := Vec<f64>.new(a);
+  for (i: usize = 0; i < values.len; i++) if (!f64IsFinite(values[i])) return .None;
+  if let .Err(_) = items.pushSlice(values) { return .None; }
+  sort<f64>(items.asMutSlice());
+  n := values.len/2;
+  if (values.len%2 != 0) return .Some(items.asSlice()[n]);
+  return .Some(items.asSlice()[n-1]*0.5+items.asSlice()[n]*0.5);
+}
+
+fn same(a: &JsonDoc, x: JsonId, b: &JsonDoc, y: JsonId) -> bool {
+  if (a.kind(x) != b.kind(y)) return false;
+  match a.kind(x) {
+    .Null => { return true; },
+    .Bool => { if let .Some(v) = a.asBool(x) { if let .Some(w) = b.asBool(y) { return v == w; } } },
+    .Str => { if let .Some(v) = a.asStr(x) { if let .Some(w) = b.asStr(y) { return eq(v,w); } } },
+    .Object => {
+      if (a.objectLen(x) != b.objectLen(y)) return false;
+      entries := a.entries(x);
+      while let .Some(e) = entries.next() {
+        other := match b.get(y,e.key) { .Some(v) => v, .None => { return false; } };
+        if (!same(a,e.val,b,other)) return false;
+      }
+      return true;
+    },
+    .Array => {
+      if (a.arrayLen(x) != b.arrayLen(y)) return false;
+      left := a.entries(x);
+      right := b.entries(y);
+      while let .Some(e) = left.next() {
+        other := match right.next() { .Some(v) => v, .None => { return false; } };
+        if (!same(a,e.val,b,other.val)) return false;
+      }
+      return true;
+    },
+    _ => {
+      if let .Some(v) = a.asNumber(x) { if let .Some(w) = b.asNumber(y) { return v.compare(&w) == 0; } }
+    },
+  };
+  return false;
+}
+
+fn ratios(current: &JsonDoc, x: JsonId, previous: &JsonDoc, y: JsonId,
+    writer: &mut JsonBufWriter, engine: bool) -> Result<bool,JsonError> {
+  if (current.kind(x) != .Object || previous.kind(y) != .Object ||
+      current.objectLen(x) != previous.objectLen(y)) return .Ok(false);
+  try writer.beginObj();
+  entries := current.entries(x);
+  first := true;
+  while let .Some(e) = entries.next() {
+    other := match previous.get(y,e.key) { .Some(v) => v, .None => { return .Ok(false); } };
+    if (!first) try writer.comma();
+    first = false;
+    try writer.key(e.key);
+    if (engine) {
+      if (!(try ratios(current,e.val,previous,other,writer,false))) return .Ok(false);
+    } else {
+      now := match current.getF64(e.val,"median_ns") { .Some(v) => v, .None => { return .Ok(false); } };
+      then := match previous.getF64(other,"median_ns") { .Some(v) => v, .None => { return .Ok(false); } };
+      if (then <= 0 || now <= 0) return .Ok(false);
+      try writeJsonFloat(writer,now/then);
+    }
+  }
+  return writer.endObj();
+}
+
+pub fn baselineRatios(a: AllocRef, current: &JsonDoc, previous: &JsonDoc) -> Option<ByteBuf> {
+  keys: [5]str = {"protocol","config","workloads","workload_manifest_sha256","reference_pin"};
+  for (i: usize = 0; i < 5; i++) {
+    x := match current.get(current.root(),keys[i]) { .Some(v) => v, .None => { return .None; } };
+    y := match previous.get(previous.root(),keys[i]) { .Some(v) => v, .None => { return .None; } };
+    if (!same(current,x,previous,y)) return .None;
+  }
+  x := match current.get(current.root(),"results") { .Some(v) => v, .None => { return .None; } };
+  y := match previous.get(previous.root(),"results") { .Some(v) => v, .None => { return .None; } };
+  out := ByteBuf.new(a);
+  writer := JsonBufWriter.new(&mut out);
+  if let .Ok(ok) = ratios(current,x,previous,y,&mut writer,true) { if (ok) return .Some(out); }
+  return .None;
+}
