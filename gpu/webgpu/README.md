@@ -47,6 +47,12 @@ Use one host thread per device. Keep the allocator alive for the lifetime of the
 
 WebGPU returns error objects for some invalid descriptors. Surround creation and recording with `pushValidation()` and `popValidation()` when checking new pipelines. On failure inspect `message()` before starting another request. For errors outside a scope, call `checkErrors()` after the queue completes. It processes events and consumes the first uncaptured error since the previous check. Device loss remains visible on subsequent checks. A callback records up to 2,048 diagnostic bytes. The device keeps callback storage alive until Dawn delivers loss during shutdown. Validation scope completion, mapped reads and explicit `finishWork()` synchronously wait for a single future. Submission is nonblocking. Use `discard()` to abandon an unfinished encoder after a recording error.
 
+## Lifetime diagnostics
+
+Rebuild the bridge with `sh gpu/prepare.sh` after updating it. Use `--cfg allocChecks` to enable `device.diagnostics()`. Keep a copy of the observer on the host thread to check `liveHandles()` and `failureCount()` even after dropping the device. Each registered resource, pending request or open encoder contributes one live reference, in addition to the instance, adapter, device and queue. Releasing the last owner should return the count to zero. A recorded uncaptured error or unexpected device loss increments the failure count. Scoped errors and normal destruction do not. In unchecked builds the observer has no state and both queries return zero.
+
+`isLost()` processes pending events and reads the device loss status without consuming an unrelated uncaptured error. After loss, `deviceLostReason()` returns the WebGPU reason even if a later request overwrites the message buffer.
+
 ## Shader messages, error scopes and queue completion
 
 Use `compilationInfo(shader)` to read the complete set of compiler messages. Iterate `messages()` for the WebGPU severity, source line and column, byte offset and source length. Call `text(index)` on the same report to read the message. The report owns the message bytes independently of the shader and the device. Unlike the 2,048-byte diagnostic from `message()`, compilation reports preserve the full text.

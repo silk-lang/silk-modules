@@ -91,12 +91,27 @@ static void lockLeave(MailboxLock *lock) { pthread_mutex_unlock(lock); }
 static void lockDestroy(MailboxLock *lock) { pthread_mutex_destroy(lock); }
 #endif
 #include <stdlib.h>
+#include <stdatomic.h>
 
 typedef struct {
     MailboxLock lock;
     Completion failure;
     uint32_t lost;
+    _Atomic size_t *failures;
 } DeviceMailbox;
+
+// Installed before requesting a device. Native callbacks can run on driver
+// threads. The observer remains allocated until velCloseMailbox returns.
+void velObserveMailbox(DeviceMailbox *m, _Atomic size_t *failures) {
+    m->failures = failures;
+}
+
+uint32_t velPeekDeviceLost(DeviceMailbox *m) {
+    lockEnter(&m->lock);
+    uint32_t reason = m->lost;
+    lockLeave(&m->lock);
+    return reason;
+}
 
 static void uncaptured(WGPUDevice const *d, WGPUErrorType error, WGPUStringView msg,
                        void *data, void *unused) {
@@ -104,7 +119,10 @@ static void uncaptured(WGPUDevice const *d, WGPUErrorType error, WGPUStringView 
     (void)unused;
     DeviceMailbox *m = data;
     lockEnter(&m->lock);
-    if (!m->failure.error && !m->lost) complete(&m->failure, NULL, 0, error, msg);
+    if (!m->failure.error && !m->lost) {
+        if (m->failures) atomic_fetch_add_explicit(m->failures, 1, memory_order_relaxed);
+        complete(&m->failure, NULL, 0, error, msg);
+    }
     lockLeave(&m->lock);
 }
 
@@ -114,6 +132,9 @@ static void lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGPUStringVie
     (void)unused;
     DeviceMailbox *m = data;
     lockEnter(&m->lock);
+    if (m->failures && !m->lost && reason != WGPUDeviceLostReason_Destroyed &&
+        reason != WGPUDeviceLostReason_CallbackCancelled && reason != WGPUDeviceLostReason_FailedCreation)
+        atomic_fetch_add_explicit(m->failures, 1, memory_order_relaxed);
     m->lost = reason;
     complete(&m->failure, NULL, reason, 0, msg);
     lockLeave(&m->lock);

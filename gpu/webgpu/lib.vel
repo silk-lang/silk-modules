@@ -21,6 +21,7 @@ import std.os.dl { DynamicLib, RTLD_NOW }
 import std.collections.vec { Vec }
 
 pub import errors { GpuError }
+pub import diagnostics { Diagnostics }
 pub import compilation { CompilationInfo, CompilationMessage }
 pub import capabilities { AdapterInfo, SupportedFeatures }
 
@@ -79,6 +80,7 @@ struct Callbacks {
 
 pub owned struct Device {
   library: DynamicLib,
+  observer: Diagnostics,
   external: shared.Api,
   api: Api,
   instance: *void,
@@ -110,15 +112,25 @@ impl Drop for Device {
     self.drainRequests(true);
     self.resetTo(0);
     unsafe {
-      if (self.queue != nullptr) self.api.wgpuQueueRelease(self.queue);
+      if (self.queue != nullptr) {
+        self.api.wgpuQueueRelease(self.queue);
+        static if (Build.cfg("allocChecks")) { self.observer.release(); }
+      }
       future: u64 = 0;
       if (self.device != nullptr) {
         future = self.api.wgpuDeviceGetLostFuture(self.device);
         self.api.wgpuDeviceRelease(self.device);
+        static if (Build.cfg("allocChecks")) { self.observer.release(); }
       }
       if (self.mailbox != nullptr) self.closeMailbox(self.mailbox,self.instance,future);
-      if (self.adapter != nullptr) self.api.wgpuAdapterRelease(self.adapter);
-      if (self.instance != nullptr) self.api.wgpuInstanceRelease(self.instance);
+      if (self.adapter != nullptr) {
+        self.api.wgpuAdapterRelease(self.adapter);
+        static if (Build.cfg("allocChecks")) { self.observer.release(); }
+      }
+      if (self.instance != nullptr) {
+        self.api.wgpuInstanceRelease(self.instance);
+        static if (Build.cfg("allocChecks")) { self.observer.release(); }
+      }
     }
   }
 }
@@ -181,12 +193,14 @@ impl Device {
     c.done.mode = mode;
     feature := sys.WGPUInstanceFeatureName_TimedWaitAny;
     desc: WGPUInstanceDescriptor = { .requiredFeatureCount = 1 };
+    observer := try Diagnostics.make(a);
     instance := unsafe {
       desc.requiredFeatures = (*const u32)&feature;
       api.wgpuCreateInstance(&desc)
     };
     if (instance == nullptr) return .Err(.NoInstance);
-    gpu: Device = { .library = lib, .api = api, .instance = instance, .callbacks = c,
+    static if (Build.cfg("allocChecks")) { observer.retain(); }
+    gpu: Device = { .library = lib, .observer = observer, .api = api, .instance = instance, .callbacks = c,
       .alloc = a, .requests = Vec<PendingJob>.new(a), .resources = Vec<Resource>.new(a) };
     return .Ok(gpu);
   }
@@ -205,6 +219,7 @@ impl Device {
   fn completeAdapter(self: &mut Self) -> Result<bool,GpuError> {
     if (self.result.status != sys.WGPURequestAdapterStatus_Success || self.result.handle == nullptr) return .Err(.NoAdapter);
     self.adapter = self.result.handle;
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     info: WGPUAdapterInfo = {};
     if (unsafe { self.api.wgpuAdapterGetInfo(self.adapter,&mut info) } != sys.WGPUStatus_Success) return .Err(.NoAdapter);
     self.backend = info.backendType;
@@ -226,6 +241,11 @@ impl Device {
     self.closeMailbox = match self.library.symbolCStr("velCloseMailbox\0") {
       .Some(p) => unsafe { (*fn(*void,*void,u64) -> void)p }, .None => { return .Err(.Incompatible); }
     };
+    static if (Build.cfg("allocChecks")) {
+      observe := match self.library.symbolCStr("velObserveMailbox\0") {
+        .Some(p)=>unsafe { (*fn(*void,*usize)->void)p }, .None=>{ return .Err(.Incompatible); }
+      };
+    }
     if (features.len != 0) {
       for (i: usize = 0; i < features.len; i++) {
         if (!self.hasFeature(features[i])) return .Err(.NoDevice);
@@ -243,6 +263,9 @@ impl Device {
     }
     self.mailbox = unsafe { init(&mut descriptor) };
     if (self.mailbox == nullptr) return .Err(.Allocation);
+    static if (Build.cfg("allocChecks")) {
+      unsafe { observe(self.mailbox,self.observer.failureAddress()); }
+    }
     deviceCb := self.callbacks.device;
     deviceCb.userdata1 = unsafe { (*u8)&mut self.result };
     return .Ok(unsafe { self.api.wgpuAdapterRequestDevice(self.adapter,&descriptor,&deviceCb) });
@@ -251,8 +274,11 @@ impl Device {
   fn completeDevice(self: &mut Self) -> Result<bool,GpuError> {
     if (self.result.status != sys.WGPURequestDeviceStatus_Success || self.result.handle == nullptr) return .Err(.NoDevice);
     self.device = self.result.handle;
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     self.queue = unsafe { self.api.wgpuDeviceGetQueue(self.device) };
-    if (self.queue == nullptr || unsafe { self.api.wgpuDeviceGetLimits(self.device,&mut self.limits) } != sys.WGPUStatus_Success)
+    if (self.queue == nullptr) return .Err(.NoDevice);
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
+    if (unsafe { self.api.wgpuDeviceGetLimits(self.device,&mut self.limits) } != sys.WGPUStatus_Success)
       return .Err(.NoDevice);
     return .Ok(true);
   }
@@ -276,6 +302,21 @@ impl Device {
 
   pub fn enabled(self: &Self, feature: u32) -> bool {
     return unsafe { self.api.wgpuDeviceHasFeature(self.device,feature) != 0 };
+  }
+
+  pub fn diagnostics(self: &Self) -> Diagnostics { return self.observer.dup(); }
+
+  // Inspect the mailbox without consuming an unrelated uncaptured error.
+  pub fn isLost(self: &mut Self) -> bool {
+    if (self.lostReason != 0) return true;
+    self.processEvents();
+    if let .Some(p) = self.library.symbolCStr("velPeekDeviceLost\0") {
+      unsafe {
+        peek := (*fn(*void)->u32)p;
+        self.lostReason = peek(self.mailbox);
+      }
+    }
+    return self.lostReason != 0;
   }
 
   // The WebGPU loss callback supplies the reason. Keep it independent of
@@ -341,6 +382,7 @@ impl Device {
     match self.resources.push(r) {
       .Ok(_) => {}, .Err(_) => { unsafe { release(ptr); } return .Err(.Allocation); }
     }
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     return .Ok(h);
   }
 
@@ -362,6 +404,7 @@ impl Device {
     while (self.resources.len() > mark) {
       r := match self.resources.pop() { .Some(v) => v, .None => { return; } };
       unsafe { r.release(r.ptr); }
+      static if (Build.cfg("allocChecks")) { self.observer.release(); }
     }
   }
 
@@ -378,6 +421,7 @@ impl Device {
     if (self.encoder != nullptr) {
       unsafe { self.api.wgpuCommandEncoderRelease(self.encoder); }
       self.encoder = nullptr;
+      static if (Build.cfg("allocChecks")) { self.observer.release(); }
     }
   }
 }
@@ -572,6 +616,7 @@ impl Device {
     desc: WGPUCommandEncoderDescriptor = { .label = viewOf("") };
     self.encoder = unsafe { self.api.wgpuDeviceCreateCommandEncoder(self.device,&desc) };
     if (self.encoder == nullptr) return .Err(.CreationFailed);
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     return .Ok(true);
   }
 
@@ -714,6 +759,7 @@ impl Device {
 
   fn releaseJob(self: &mut Self, index: usize) {
     if let .Some(job) = self.requests.swapRemove(index) {
+      static if (Build.cfg("allocChecks")) { self.observer.release(); }
       if (job.serial == 0) self.abandoned--;
       if (job.kind != .Compute && job.kind != .Pipeline) return;
       ptr := job.data.asSlice()[0].handle;
@@ -751,6 +797,7 @@ impl Device {
       if let .Err(_) = job.data.push(empty) { return .Err(.Allocation); }
     }
     if let .Err(_) = self.requests.push(job) { return .Err(.Allocation); }
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     return .Ok(id);
   }
 
@@ -901,6 +948,7 @@ impl<'a> Drop for ComputePassEncoder<'a> {
     unsafe {
       self.device.api.wgpuComputePassEncoderEnd(self.pass);
       self.device.api.wgpuComputePassEncoderRelease(self.pass);
+      static if (Build.cfg("allocChecks")) { self.device.observer.release(); }
     }
   }
 }
@@ -970,6 +1018,7 @@ impl<'a> Drop for RenderPassEncoder<'a> {
     unsafe {
       self.device.api.wgpuRenderPassEncoderEnd(self.pass);
       self.device.api.wgpuRenderPassEncoderRelease(self.pass);
+      static if (Build.cfg("allocChecks")) { self.device.observer.release(); }
     }
   }
 }
@@ -1204,6 +1253,7 @@ impl Device {
     if (self.encoder == nullptr) return .Err(.InvalidState);
     pass := unsafe { self.api.wgpuCommandEncoderBeginComputePass(self.encoder,nullptr) };
     if (pass == nullptr) return .Err(.CreationFailed);
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     encoder: ComputePassEncoder<'a> = { self, pass };
     return .Ok(encoder);
   }
@@ -1281,6 +1331,7 @@ impl Device {
     }
     pass := unsafe { self.api.wgpuCommandEncoderBeginRenderPass(self.encoder,&desc) };
     if (pass == nullptr) return .Err(.CreationFailed);
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
     encoder: RenderPassEncoder<'a> = { self, pass };
     return .Ok(encoder);
   }
