@@ -101,3 +101,12 @@ coordinate system affects stroke width or dash placement. The
 [curve helpers](stroke_space_curve.vel) split rational curves and handle
 horizon crossings. [Layers](paint_layer.vel) support bounded, clipped
 and masked composition with sRGB and linear-light variants.
+
+[Flattening](flatten.vel) converts vector paths to lines with a bounded
+tolerance. [Strip rasterization](strips.vel) handles nonzero and even-odd
+coverage and sparse surfaces. [Pixmap](pixmap.vel) implements packed RGBA
+operations. For repeated [filter](filter.vel) operations, reuse a `BlurPlan`
+or a displacement table and pass the affected region to the bounded variants.
+The [check map](../porting/checks.csv) includes all 177 named tests in
+the pinned Silk vector sources. Hardware and performance coverage remains
+workload-specific.
