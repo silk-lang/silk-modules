@@ -323,6 +323,15 @@ Hidden boxes keep their geometry and can contain explicitly visible
 children. Hit testing, painting, focus and accessibility honor that override.
 See the [discrete transition checks](discrete_tests.vel).
 
+A single [box shadow](box_shadow.vel) can animate offsets, blur, spread
+and color. To animate from or to `none`, set only the other endpoint.
+The absent shadow has zero offsets, blur, spread and opacity. Changing
+between an inset shadow and an outer shadow requires `allow-discrete`.
+An outer shadow can extend beyond the box, so damage from moving or
+removing one must include its previous and new `shadow.reach(box)`.
+The retained [snapshot painter](snapshot.vel) tracks extended draws
+and includes their overflow automatically.
+
 ## Keyframe animations
 
 Use `silkui.keyframes.index` with one `css.SheetProgram` and storage for
@@ -346,8 +355,8 @@ sheet live before releasing replaced declarations.
 For a `backdrop-filter` transition between `none` and `blur(...)` or two
 blur radii, pass the sampled `Computed.backdropBlur` to
 [`Group.drawBackdropBlur`](effects.vel). It reads the already painted scene,
-blurs it, and composites the card through its rounded clip. For a sampled
-backdrop chain, call `Group.applyBackdrop` before finishing the group.
+blurs it, and composites the card through its rounded clip. The scalar track reads the first blur in a compound filter list.
+For a sampled backdrop chain, call `Group.applyBackdrop` before finishing the group.
 See the [pixel comparison](decoration_tests.vel) for an intermediate frame.
 
 For compound filters, set `motion.State.externalFilter` at construction
