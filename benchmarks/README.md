@@ -347,6 +347,32 @@ With Vel 139c4d6, 15 alternating Linux process CPU pairs on logical CPU 2 compar
 
 ## React mount and streaming
 
+### Vel modules 13ac8dd with Vel 41fea53
+
+The [90 process samples](react-13ac8dd.csv) compare Silk, Vel Direct and
+Vel LLVM at `-O3` for the Vel builds. All drivers used logical CPU 3 in
+rotating order with the same production React bundle. The first six
+rounds overlapped integration builds. The next nine ran after those
+builds finished. Each cell reports median process CPU time, including
+startup, evaluation and collection. Mount renders 1,000 rows. Stream
+mounts 200 rows and performs 200 measured updates.
+
+| Timing | Workload | Silk | Vel Direct | Vel LLVM |
+|---|---|---:|---:|---:|
+| during builds | mount | 634.0 ms | 2,066.8 ms | 1,274.4 ms |
+| during builds | stream | 758.4 ms | 2,253.5 ms | 2,130.6 ms |
+| after builds | mount | 520.7 ms | 1,383.2 ms | 1,115.5 ms |
+| after builds | stream | 426.8 ms | 1,436.2 ms | 1,218.3 ms |
+
+The two Vel builds matched Node on node, element and text counts for
+both workloads and a separate 50-row, 500-update run. The streaming
+checks also confirmed stable live object and frame counts after
+collection. React CPU time remains higher than Silk on both backends.
+To repeat the second set, run `taskset -c 3 sh silkjs_react/compare.sh --runs 9`
+with Vel and Silk on the path.
+
+### Earlier VM comparison
+
 The [React driver](../silkjs_react/) uses the pinned upstream bundle. In five rotating same-core trials the VM optimization for comparisons, masks and negated branches reduced process CPU on both workloads. These figures compare the VM before and after the change with the same Date and string support. They include process startup and collection. Each mount built 1,000 rows. The stream used 200 rows and 200 updates. Both matched Node's tree counts.
 
 | Workload | Silk | Direct before | Direct after | LLVM before | LLVM after |
