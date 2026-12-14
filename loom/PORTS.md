@@ -26,9 +26,9 @@ and [Wasm](wasm/README.md) for differences and unsupported features.
 | loom-components-demo | [Native demo](examples/native/main.vel), native target `loom-components-demo` |
 | loom-components-gallery | [Gallery](examples/gallery.vel) |
 | loom-components-tests | [Model checks](examples/tests.vel), [browser checks](examples/browser_tests.cjs), [PNG comparisons](examples/native/goldens.py) |
-| loom-navigation | [Navigation](navigation.vel) |
+| loom-navigation | [Navigation](navigation.vel), [screen slots](navigation_slots.vel) |
 | loom-navigation-demo | [Reader](examples/native/reader.vel), native target `loom-navigation-demo` |
-| loom-navigation-tests | [History and transitions](tests.vel), [Reader checks](examples/native/main.vel) |
+| loom-navigation-tests | [History and transitions](tests.vel), [11 screen scenarios](navigation_tests.vel), [Reader checks](examples/native/main.vel) |
 | loom-tree | [Retained tree](tree.vel) |
 | loom-window | [Host](host.vel), [services](host_services.vel), [keeper](keeper.vel), [images](images.vel), [compute](compute.vel), [canvas](canvas.vel), [split driver](split.vel) |
 | loom-window-tests | Root targets `loom-host-tests` and `loom-images-tests` |

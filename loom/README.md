@@ -475,6 +475,10 @@ Given `patterns: [3]str = { "/", "/guide/:slug", "/assets/*path" };`, `resolve(p
 
 For transitions, create the stack with `Stack.animated` and call `present(path, how)` with `Push`, `Modal`, `Sheet` or `Instant`. The host draws live screens from `firstDrawn()` to `depth()` and holds leaving content by key until settlement. `screen(i)` records presentation, settlement and the counts of covered, shown and intercepted back events. `closeRequest` applies Escape only to a sheet when `escape` is enabled. Both it and `back` accept an interception flag for screens that handle Back themselves. While `moving()`, schedule `settle(settleKey())` after 320 ms, capturing the key at scheduling time. Older callbacks cannot end a newer transition. The host owns the 280 ms animation. `withoutMotion()` settles immediately and disables future transitions.
 
+[loom.navigation_slots](navigation_slots.vel) connects a stack to a typed child registry. Call `mountLive` between `registry.begin()` and `registry.reconcile()` after each stack change. Its props callback receives the borrowed path and a frame with the screen, hidden and inert flags. Every covered page stays mounted. Popping removes the live handle and its scoped load timer. Exit snapshots still belong to the host.
+
+Use `subscribe` once per stack scope to register numbered settle, BrowserBack and sheet-close tokens. Bind location events separately, and call `syncLocation` after a path change to send the current path to the parent inbox. The [screen scenarios](navigation_tests.vel) show how to render the retained pages and handle replies. They use runtime messages, a virtual clock and hydrated HTML. Native input hit testing and animation drawing are separate checks.
+
 ## Control state
 
 The browser handles the static widgets in a generated page. Vel components can also call the underlying model functions directly. These functions are independent of HTML and accept key names such as `ArrowDown` and a modifier bit mask, with zero meaning no modifiers.
