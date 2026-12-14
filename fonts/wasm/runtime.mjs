@@ -82,7 +82,7 @@ export async function instantiate(source) {
   }
   const math = {
     sqrt: Math.sqrt, cbrt: Math.cbrt, sin: Math.sin, cos: Math.cos,
-    sinf: Math.sin, cosf: Math.cos, roundf: x => x < 0 ? -Math.round(-x) : Math.round(x),
+    sinf: Math.sin, cosf: Math.cos, logf: Math.log, roundf: x => x < 0 ? -Math.round(-x) : Math.round(x),
     tan: Math.tan, hypot: Math.hypot, ceil: Math.ceil, floor: Math.floor,
     trunc: Math.trunc, log: Math.log, atan2: Math.atan2, pow: Math.pow, fmod: (x, y) => x % y,
   }

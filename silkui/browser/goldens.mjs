@@ -18,6 +18,8 @@ for (const [index,name] of names.entries()) {
   const actual = slots.get(2)
   assert.equal(actual.length,width*height*4)
   guest('sample_drop',[],[id])
+  const summary = await readFile(path.join(root,name+'.txt'),'utf8')
+  assert.equal(new TextDecoder('utf-8',{fatal:true}).decode(slots.get(3)),summary,name+' description')
   const png = await readFile(path.join(root,name+'.png'))
   assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a')
   assert.equal(png.readUInt32BE(16),width)

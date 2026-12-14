@@ -30,6 +30,8 @@ The [fixture builder](fixtures.vel) uses block and flex styles for all four tree
 
 The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader.
 
+The initial snapshot also serializes the live tree, style metadata, focused selection and each measured line rectangle. The text must match the upstream description byte for byte.
+
 The [strict comparison](../TASKS.md) runs with `vel task ui goldens both`. It calls `golden_start` to capture the initial frames before the inbox wheel event. All four CPU images match the original Silk RGBA bytes exactly on both backends. The test fails if any pixel changes. The sibling `../modules` checkout provides the reference images.
 
 The painter snaps decoration edges independently of glyph placements, keeps fractional scroll clips and uses the [analytic vector rasterizer](../../vector_coverage) for monochrome glyphs, icon masks and canvas paths. Checks against the GPU use separate tolerances because the shaders approximate corner and stroke coverage.
