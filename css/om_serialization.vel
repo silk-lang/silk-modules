@@ -1,0 +1,188 @@
+// CSSOM value escaping and token component serialization. The append API
+// permits composing larger results and reusing a single allocation.
+import std.collections { ByteBuf }
+import std.mem.layout { AllocError }
+import std.num { f64IsFinite, f64ToBits }
+import std.text.utf8 { decodeLossy }
+import css_lexer { TokenBuffer, Token, Span, nonAsciiIdentifier }
+import css_scan { digit, letter, lower }
+import binary64 { append }
+
+fn escaped(out: &mut ByteBuf, c: u8) -> Result<bool,AllocError> {
+  hex := "0123456789abcdef";
+  try out.push('\\');
+  if (c >= 16) try out.push(hex[c >> 4]);
+  try out.push(hex[c & 15]);
+  return out.push(' ');
+}
+
+pub fn name(out: &mut ByteBuf, text: str, initial: bool, lowercase: bool) -> Result<bool,AllocError> {
+  for (i: usize = 0; i < text.len; i++) {
+    c := text[i];
+    if (c >= 128) {
+      scalar := decodeLossy(text,i);
+      if (!nonAsciiIdentifier(scalar.cp)) try out.push('\\');
+      if (scalar.cp == 65533) try out.pushStr("�");
+      else try out.pushStr(text[i..scalar.nextPos]);
+      i = scalar.nextPos-1;
+    } else if (c == 0) try out.pushStr("�");
+    else if (c < 32 || c == 127 || (initial && digit(c) && (i == 0 || (i == 1 && text[0] == '-')))) try escaped(out,c);
+    else if (initial && i == 0 && c == '-' && text.len == 1) try out.pushStr("\\-");
+    else {
+      if (!digit(c) && !letter(c) && c != '_' && c != '-') try out.push('\\');
+      try out.push(lowercase ? lower(c) : c);
+    }
+  }
+  return .Ok(true);
+}
+pub fn identifier(out: &mut ByteBuf, text: str) -> Result<bool,AllocError> { return name(out,text,true,false); }
+pub fn escape(out: &mut ByteBuf, text: str) -> Result<bool,AllocError> { return identifier(out,text); }
+
+fn quoted(out: &mut ByteBuf, text: str, rawUrl: bool) -> Result<bool,AllocError> {
+  if (!rawUrl) try out.push('"');
+  for (i: usize = 0; i < text.len; i++) {
+    c := text[i];
+    if (c == 0) try out.pushStr("�");
+    else if (c < 32 || c == 127 || (rawUrl && c == 32)) try escaped(out,c);
+    else {
+      if (c == '"' || c == '\\' || (rawUrl && (c == '\'' || c == '(' || c == ')'))) try out.push('\\');
+      try out.push(c);
+    }
+  }
+  if (!rawUrl) try out.push('"');
+  return .Ok(true);
+}
+pub fn string(out: &mut ByteBuf, text: str) -> Result<bool,AllocError> { return quoted(out,text,false); }
+pub fn url(out: &mut ByteBuf, text: str) -> Result<bool,AllocError> {
+  try out.pushStr("url(");
+  try string(out,text);
+  return out.push(')');
+}
+
+// Binary64's fixed mode uses the ECMAScript 1e21 cutoff. CSS needs plain
+// decimal integers above that cutoff too. Such values have no fractional bits.
+fn largeInteger(out: &mut ByteBuf, value: f64) -> Result<bool,AllocError> {
+  if (value < 0.0) try out.push('-');
+  bits := f64ToBits(value);
+  shift := (i32)((bits >> 52)&2047) - 1075;
+  n := (bits & 0x000fffffffffffffULL) | 0x10000000000000ULL;
+  digits: [310]u8 = {};
+  len: usize = 0;
+  while (n > 0) { digits[len++] = (u8)(n%10); n /= 10; }
+  while (shift > 0) {
+    step: i32 = shift > 24 ? 24 : shift;
+    carry: u32 = 0;
+    for (i: usize = 0; i < len; i++) {
+      carry += (u32)digits[i] << step;
+      digits[i] = (u8)(carry%10);
+      carry /= 10;
+    }
+    while (carry > 0) { digits[len++] = (u8)(carry%10); carry /= 10; }
+    shift -= step;
+  }
+  while (len > 0) { len--; try out.push((u8)('0'+digits[len])); }
+  return .Ok(true);
+}
+
+pub fn number(out: &mut ByteBuf, value: f64) -> Result<bool,AllocError> {
+  if (!f64IsFinite(value)) return .Err(.InvalidLayout);
+  if (value >= 1e21 || value <= -1e21) return largeInteger(out,value);
+  if (value >= -9007199254740991.0 && value <= 9007199254740991.0 && (f64)(i64)value == value)
+    return out.pushI64((i64)value);
+  start := out.len();
+  try append(out,value,.Fixed,6);
+  end := out.len();
+  while (end > start && out.asBytes()[end-1] == '0') end--;
+  if (end > start && out.asBytes()[end-1] == '.') end--;
+  if (end == start+2 && out.asBytes()[start] == '-' && out.asBytes()[start+1] == '0') {
+    out.truncate(start);
+    return out.push('0');
+  }
+  out.truncate(end);
+  return .Ok(true);
+}
+
+fn numeric(out: &mut ByteBuf, t: Token) -> Result<bool,AllocError> {
+  if (!f64IsFinite(t.value)) {
+    if (t.value < 0.0) try out.push('-');
+    if (t.integer) return out.pushRepeated('9',400);
+    return out.pushStr("1e999");
+  }
+  if (t.integer) return number(out,t.value);
+  start := out.len();
+  try append(out,t.value,.Shortest,-1);
+  for (i := start; i < out.len(); i++) {
+    c := out.asBytes()[i];
+    if (c == '.' || c == 'e' || c == 'E') return .Ok(true);
+  }
+  return out.pushStr(".0");
+}
+
+pub fn token(out: &mut ByteBuf, b: &TokenBuffer, t: Token) -> Result<bool,AllocError> {
+  text := b.text(t.text);
+  if (t.kind == .Whitespace) return out.push(' ');
+  if (t.kind == .Ident) return identifier(out,text);
+  if (t.kind == .AtKeyword) { try out.push('@'); return identifier(out,text); }
+  if (t.kind == .Hash) { try out.push('#'); return name(out,text,t.identifier,false); }
+  if (t.kind == .Function) { try identifier(out,text); return out.push('('); }
+  if (t.kind == .String) return string(out,text);
+  if (t.kind == .BadString) return out.pushStr("\"\n");
+  if (t.kind == .BadUrl) return out.pushStr("url(\\\n)");
+  if (t.kind == .Url) {
+    try out.pushStr("url(");
+    try quoted(out,text,true);
+    return out.push(')');
+  }
+  if (t.kind == .Number) return numeric(out,t);
+  if (t.kind == .Percentage) { try numeric(out,t); return out.push('%'); }
+  if (t.kind == .Dimension) {
+    try numeric(out,t);
+    if (text.len > 1 && lower(text[0]) == 'e' && (digit(text[1]) ||
+        (text.len > 2 && (text[1] == '+' || text[1] == '-') && digit(text[2])))) {
+      try escaped(out,text[0]);
+      return name(out,text[1..],false,false);
+    }
+    return identifier(out,text);
+  }
+  if (t.kind == .Delim && t.scalar == '\\') return out.pushStr("\\\n");
+  return out.pushStr(b.text(t.source));
+}
+
+fn delim(t: Token, c: u8) -> bool { return t.kind == .Delim && t.scalar == c; }
+fn separate(left: Token, right: Token) -> bool {
+  ident := right.kind == .Ident || right.kind == .Function || right.kind == .Url || right.kind == .BadUrl || right.kind == .Cdc;
+  num := right.kind == .Number || right.kind == .Percentage || right.kind == .Dimension;
+  hyphen := delim(right,'-');
+  if (left.kind == .Ident) return ident || num || hyphen || right.kind == .OpenParen;
+  if (left.kind == .AtKeyword || left.kind == .Hash || left.kind == .Dimension ||
+      delim(left,'#') || delim(left,'-')) return ident || num || hyphen;
+  if (left.kind == .Number) return ident || num || delim(right,'%');
+  if (delim(left,'@')) return ident || hyphen;
+  if (delim(left,'.') || delim(left,'+')) return num;
+  return delim(left,'/') && delim(right,'*');
+}
+
+pub struct Components { before: Token, last: Token }
+impl Components {
+  pub fn make() -> Self {
+    state: Self = {.before = {.kind = .Eof}, .last = {.kind = .Eof}};
+    return state;
+  }
+  pub fn appendRange(self: &mut Self, out: &mut ByteBuf, b: &TokenBuffer, range: Span) -> Result<bool,AllocError> {
+    if (range.start > range.end || range.end > b.all().end) return .Err(.InvalidLayout);
+    for (i := range.start; i < range.end; i++) {
+      t := b.tokens[i];
+      cdo := delim(self.before,'<') && delim(self.last,'!') && t.kind == .Ident &&
+        t.text.end-t.text.start >= 2 && b.text(t.text)[0] == '-' && b.text(t.text)[1] == '-';
+      if (cdo || separate(self.last,t)) try out.pushStr("/**/");
+      if (t.kind != .Whitespace || self.last.kind != .Whitespace) try token(out,b,t);
+      self.before = self.last;
+      self.last = t;
+    }
+    return .Ok(true);
+  }
+}
+pub fn components(out: &mut ByteBuf, b: &TokenBuffer, range: Span) -> Result<bool,AllocError> {
+  state := Components.make();
+  return state.appendRange(out,b,range);
+}
