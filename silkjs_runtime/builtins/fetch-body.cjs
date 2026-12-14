@@ -1,0 +1,36 @@
+const assert = require('node:assert/strict');
+(async()=>{
+  const header = new Headers([['X-A',' x '],['x-a','y'],['Set-Cookie','a=1'],['Set-Cookie','b=2']]);
+  assert.equal(header.get('X-A'),'x, y');
+  assert.deepEqual(header.getSetCookie(),['a=1','b=2']);
+  assert.deepEqual(Array.from(header),[['set-cookie','a=1'],['set-cookie','b=2'],['x-a','x, y']]);
+  const res = Response.json({a:[true,null]}, {status:201, headers:header});
+  assert.equal(res.headers.get('content-type'),'application/json');
+  assert.ok(res.ok);
+  const copy=res.clone();
+  assert.deepEqual(await res.json(),{a:[true,null]});
+  assert.equal(res.bodyUsed,true);assert.equal(copy.bodyUsed,false);
+  assert.deepEqual(await copy.json(),{a:[true,null]});
+  await assert.rejects(res.text(),TypeError);
+  const body=new URLSearchParams([['a','hello world'],['a','x']]);
+  const req=new Request('http://127.0.0.1:8080/a?b=c',{method:'post',body});
+  assert.equal(req.method,'POST');
+  assert.equal(req.url,'http://127.0.0.1:8080/a?b=c');
+  assert.equal(req.bodyUsed,false);
+  const form=await req.formData();assert.deepEqual(form.getAll('a'),['hello world','x']);assert.equal(req.bodyUsed,true);
+  const upload=new FormData();
+  upload.append('label','café');upload.append('file',new Blob(['hello'],{type:'text/plain'}),'a.txt');
+  const received=await new Response(upload).formData();
+  assert.equal(received.get('label'),'café');
+  assert.equal(received.get('file').name,'a.txt');
+  assert.equal(await received.get('file').text(),'hello');
+  const arr = new Uint8Array([0,1,2,3]);const bytes=new Response(arr.subarray(1,3));
+  arr.fill(42);assert.deepEqual(Array.from(await bytes.bytes()),[1,2]);
+  assert.equal(new Response(null,{status:204}).body,null);
+  assert.throws(()=>new Response('text',{status:204}),TypeError);
+  const cancelled=new Response('body');
+  await cancelled.body.cancel();
+  assert.equal(cancelled.bodyUsed,true);
+  await assert.rejects(cancelled.text(),TypeError);
+  console.log('fetch body contracts passed')
+})().catch(err=>{process.stderr.write(String(err.stack||err)+'\n');process.exitCode=1});
