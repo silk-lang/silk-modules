@@ -62,7 +62,21 @@ for backend in direct llvm; do
     diff -u "$work/combined" "$work/result"
     "$exe" --experimental-webstorage storage_tests.cjs
     "$exe" ../silkjs_wasi/checks.cjs
+    actual=$("$exe" builtins/cluster.cjs)
+    test "$actual" = 'TCP connections alternate between cluster workers'
     if [ -n "${SILKJS_RUNTIME_TESTS:-}" ]; then
+      actual=$("$exe" "$SILKJS_RUNTIME_TESTS/cli-watch-run-smoke.cjs")
+      test "$actual" = 'CLI watch restart/dependency/signal and package runner smoke passed'
+      for policy in rr none; do
+        for transport in udp tls; do
+          actual=$(CLUSTER_TLS_KEY="$work/key.pem" CLUSTER_TLS_CERT="$work/cert.pem" \
+            "$exe" "$SILKJS_RUNTIME_TESTS/cluster-transport-smoke.cjs" "$transport" "$policy")
+          case "$actual" in
+            "cluster UDP $policy:"*" OK"|"cluster TLS $policy:"*" OK") echo "$actual" ;;
+            *) echo "$actual" >&2; exit 1 ;;
+          esac
+        done
+      done
       "$exe" "$SILKJS_RUNTIME_TESTS/webstorage-smoke.cjs"
       "$exe" "$SILKJS_RUNTIME_TESTS/webstorage-reentrancy-smoke.cjs"
       for suite in public provider pqc-encoding webcrypto-modern key-clone; do

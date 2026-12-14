@@ -80,6 +80,19 @@ compressed data as it becomes available.
 sh startup_tests.sh "$exe" /path/to/modules/silkjs/modules/runtime/tests
 ```
 
+### Watching files and running package scripts
+
+`--watch` restarts the entry process when its CommonJS, ESM or worker
+dependencies or environment files change. The supervisor receives module
+paths over a private IPC channel. Use `--watch-path PATH` to select a file
+or directory instead. `--watch-kill-signal SIGUSR2` changes the restart
+signal and `--watch-preserve-output` retains the previous terminal output.
+
+`--run NAME` looks up the nearest package manifest, adds each ancestor's
+`node_modules/.bin` to the executable search path, and sets
+`NODE_RUN_SCRIPT_NAME` and `NODE_RUN_PACKAGE_JSON_PATH`. Arguments after
+`--` reach the script as separate shell arguments.
+
 ## Package commands
 
 The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.json, these commands install project dependencies or work with the shared workspace. The examples below assume the workspace contains a package named `app`.
@@ -358,9 +371,17 @@ tests also check immediate queue fairness, empty UDP datagrams, resolver
 isolation, system lookup and DNS packets against a local test server.
 Omit the directory for the local test alone.
 
+The native CLI supports `node:cluster` over child-process IPC. The primary
+binds shared ports. It passes duplicate socket descriptors for UDP and
+`SCHED_NONE` listeners via a separate Unix socket pair. Under `SCHED_RR`
+it hands each incoming TCP connection to the next worker. Workers negotiate
+TLS and select the secure context through `SNICallback`. The local
+[rotation test](builtins/cluster.cjs) verifies eight successive connections.
+The upstream transport tests also check close, disconnect and worker death.
+
 The socket layer targets Linux and macOS. Name lookups use the blocking
 system resolver. Multicast controls, descriptor adoption, abstract Unix
-addresses, cluster sharing and automatic fallback across IP families are
+addresses and automatic fallback across IP families are
 still missing.
 
 ## Address conversion
