@@ -276,8 +276,14 @@ The system calls run on the event loop and can block it. Explicit record
 queries use the nonblocking socket reactor. Default servers come from
 `/etc/resolv.conf` when readable, otherwise the IPv4 loopback resolver.
 
+In the native CLI, [`http`](builtins/http.vel) combines the socket
+reactor with the [incremental parser](../silkjs_llhttp/). It queues
+pipelined responses in request order, supports streaming and trailers,
+and pools idle client sockets by origin. Upgrade handoff, CONNECT tunnels,
+the full Agent option set and Node's timeout policies remain incomplete.
+
 Run `sh network_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
-with Node 24 to compare the original reactor test against Node. The local
+with Node 24 to compare the original reactor test and selected HTTP, TCP and UDP fixtures against Node. The local
 tests also check immediate queue fairness, empty UDP datagrams, resolver
 isolation, system lookup and DNS packets against a local test server.
 Omit the directory for the local test alone.

@@ -9,6 +9,9 @@ actual=$("$cli" builtins/dns.cjs)
 test "$actual" = 'DNS system lookup, resolver isolation and packet validation passed'
 echo "$actual"
 if [ "$#" -ge 2 ]; then
+  actual=$("$cli" builtins/http.cjs)
+  test "$actual" = 'HTTP chunking, trailers and header validation passed'
+  echo "$actual"
   actual=$("$cli" "$2/dns-resolver-smoke.cjs")
   test "$actual" = 'dns resolver smoke ok'
   echo "$actual"
@@ -20,5 +23,5 @@ if [ "$#" -ge 2 ]; then
     exit 1
   fi
   echo "$script matched Node"
-  SILKJS_RUNTIME="$cli" node "$2/compat.mjs" '^(net-half-close-streams|unix-socket-empty-input-close|udp-send-view-boundary)$'
+  SILKJS_RUNTIME="$cli" node "$2/compat.mjs" '^(net-half-close-streams|unix-socket-empty-input-close|udp-send-view-boundary|http-pipeline-response-order|http-reject-ambiguous-framing|http-agent-keepalive-default)$'
 fi
