@@ -47,6 +47,8 @@ Use one host thread per device. Keep the allocator alive for the lifetime of the
 
 WebGPU returns error objects for some invalid descriptors. Surround creation and recording with `pushValidation()` and `popValidation()` when checking new pipelines. On failure inspect `message()` before starting another request. For errors outside a scope, call `checkErrors()` after the queue completes. It processes events and consumes the first uncaptured error since the previous check. Device loss remains visible on subsequent checks. A callback records up to 2,048 diagnostic bytes. The device keeps callback storage alive until Dawn delivers loss during shutdown. Validation scope completion, mapped reads and explicit `finishWork()` synchronously wait for a single future. Submission is nonblocking. Use `discard()` to abandon an unfinished encoder after a recording error.
 
+`setLabel`, `setQueueLabel` and `setResourceLabel` name objects for diagnostics. `duplicate(handle)` takes an independent native reference on the resource stack. `bufferInfo` and `textureInfo` report sizes, usage flags and other properties from the driver. To explicitly destroy a buffer or texture before releasing its references, call `destroyResource`. This affects all references to that object.
+
 ## Lifetime diagnostics
 
 Rebuild the bridge with `sh gpu/prepare.sh` after updating it. Use `--cfg allocChecks` to enable `device.diagnostics()`. Keep a copy of the observer on the host thread to check `liveHandles()` and `failureCount()` even after dropping the device. Each registered resource, pending request or open encoder contributes one live reference, in addition to the instance, adapter, device and queue. Releasing the last owner should return the count to zero. A recorded uncaptured error or unexpected device loss increments the failure count. Scoped errors and normal destruction do not. In unchecked builds the observer has no state and both queries return zero.
@@ -73,7 +75,13 @@ Compile WGSL with `shader`, create a render or compute pipeline, and build bind 
 
 Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
 
-For X11, pass the host display and XID to the unsafe `xlibSurface` constructor. Call `configureSurface` on creation and after resizing. Each frame, acquire the backbuffer, create a view, record, submit and present. Release that frame's handles before acquiring the next one. Unconfigure and release the surface before closing the window and display. See [the executable example](../main.vel).
+## Native surfaces
+
+Use the unsafe `xlibSurface`, `waylandSurface`, `metalSurface` or `win32Surface` constructor with live platform objects. Keep the platform connection and the presentation target alive until the WebGPU device has dropped. For example, Vulkan can detach X11 shared-memory buffers during device shutdown, even after `unconfigureSurface` and release of the surface handle.
+
+`surfaceCapabilities(surface)` returns a snapshot of supported formats, usage flags and presentation and alpha modes. Use `configureSurfaceWith` for explicit selection including view formats. `resizeSurface` preserves these settings and rejects zero extents without changing the saved configuration. `currentTexture` exposes the suboptimal presentation flag alongside the texture handle.
+
+For automatic RGBA8 or BGRA8 selection, use `configureSurface`. Call it on creation and after resizing. Each frame, acquire the backbuffer, create a view, record, submit and present. Release that frame's handles before acquiring the next one. Unconfigure the surface and drop the device before closing the window and display. See [the executable example](../main.vel).
 
 ## Streaming commands and mapped buffers
 
