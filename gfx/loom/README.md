@@ -70,6 +70,9 @@ This exercises device loss without a hardware failure.
   [text extracted from a laid-out UI](../extrude/README.md#text-from-a-laid-out-ui).
   The arena copies the contours and glyph boundaries. They work with
   multiple source fonts and survive changes to the canvas font.
+* A `VectorPath` uses nonzero winding by default, including self-intersecting
+  and overlapping paths. Set `node.fillRule = .EvenOdd` to alternate between
+  filled areas and holes at each contour.
 * `ReconciledFrame` composes parent transforms in insertion order. It
   accepts perspective or orthographic cameras, point and directional
   lights, post effects, primitive and instanced meshes, text, extruded SVG

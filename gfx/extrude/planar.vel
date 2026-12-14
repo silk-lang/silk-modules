@@ -1,0 +1,459 @@
+// Port of motion/planar_tess.silk. Slice only at endpoints and crossings
+// so the fill winding stays constant across each horizontal strip.
+import modules { geometry, gfx, svg, path }
+import mesh { ExtrudeConfig, appendPlanarRim, TextSlotError }
+import std.collections.vec { Vec }
+import std.collections.slice { sort, sortBy }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering, swap }
+import std.math
+import std.num { f64IsFinite, f32IsFinite }
+
+pub enum FillRule2D { NonZero, EvenOdd }
+pub struct PlanarTri { pub a: usize, pub b: usize, pub c: usize }
+pub struct PlanarContour { pub first: usize, pub len: usize, pub isHole: bool }
+pub owned struct PlanarMesh2D {
+  pub vertices: Vec<geometry.Point>, pub triangles: Vec<PlanarTri>,
+  pub boundary: Vec<geometry.Point>, pub boundaryContours: Vec<PlanarContour>,
+  pub minX: f64, pub maxX: f64, pub minY: f64, pub maxY: f64,
+}
+pub struct ViewportUv { pub originX: f64, pub originY: f64, pub width: f64, pub height: f64, pub flipY: bool }
+pub enum ExtrudeUvMode { BoundsNormalized, ViewportMapped(ViewportUv) }
+
+struct Line { a: geometry.Point, b: geometry.Point, winding: i32 }
+struct Span { lo: f64, hi: f64, winding: i32 }
+struct End { x: f64, delta: i32 }
+struct Side { a: geometry.Point, b: geometry.Point, visited: bool }
+
+fn byY(a: &Line,b: &Line) -> Ordering {
+  if (a.a.y < b.a.y) return .Less;
+  if (a.a.y > b.a.y) return .Greater;
+  return .Equal;
+}
+fn byCenter(a: &Span,b: &Span) -> Ordering {
+  if (a.lo+a.hi < b.lo+b.hi) return .Less;
+  if (a.lo+a.hi > b.lo+b.hi) return .Greater;
+  return .Equal;
+}
+fn byX(a: &End,b: &End) -> Ordering {
+  if (a.x < b.x) return .Less;
+  if (a.x > b.x) return .Greater;
+  return .Equal;
+}
+fn byOrigin(a: &Side,b: &Side) -> Ordering {
+  if (a.a.y < b.a.y) return .Less;
+  if (a.a.y > b.a.y) return .Greater;
+  if (a.a.x < b.a.x) return .Less;
+  if (a.a.x > b.a.x) return .Greater;
+  return .Equal;
+}
+fn near(a: f64,b: f64) -> bool {
+  return math.abs(a-b) <= 1e-10 + 1e-13*math.max(math.abs(a),math.abs(b));
+}
+fn same(a: geometry.Point,b: geometry.Point) -> bool { return a.y == b.y && near(a.x,b.x); }
+fn add(edges: &mut Vec<Line>,a: geometry.Point,b: geometry.Point) -> Result<bool,AllocError> {
+  if (near(a.y,b.y)) return .Ok(false);
+  line: Line = { a,b,1 };
+  if (a.y > b.y) line = { b,a,-1 };
+  return edges.push(line);
+}
+fn at(edge: Line,y: f64) -> f64 {
+  if (near(y,edge.a.y)) return edge.a.x;
+  if (near(y,edge.b.y)) return edge.b.x;
+  return edge.a.x+(edge.b.x-edge.a.x)*((y-edge.a.y)/(edge.b.y-edge.a.y));
+}
+
+fn levels(a: AllocRef, edges: &mut [Line]) -> Result<Vec<f64>,AllocError> {
+  ys := Vec<f64>.new(a);
+  sortBy<Line>(edges,byY);
+  for (i: usize = 0; i < edges.len; i++) {
+    e := edges[i];
+    try ys.push(e.a.y);
+    try ys.push(e.b.y);
+    for (j := i+1; j < edges.len && edges[j].a.y < e.b.y; j++) {
+      f := edges[j];
+      if (math.max(e.a.x,e.b.x) <= math.min(f.a.x,f.b.x) ||
+          math.max(f.a.x,f.b.x) <= math.min(e.a.x,e.b.x)) continue;
+      lo := f.a.y;
+      hi := math.min(e.b.y,f.b.y);
+      left := at(e,lo)-f.a.x;
+      right := at(e,hi)-at(f,hi);
+      if ((left < 0 && right > 0) || (left > 0 && right < 0))
+        try ys.push(lo+(hi-lo)*(left/(left-right)));
+    }
+  }
+  sort<f64>(ys.asMutSlice());
+  return .Ok(ys);
+}
+
+// Cancel coincident horizontal pieces even when one strip splits into
+// several disjoint intervals on the other side of a shared vertex.
+fn horizontal(ends: &mut Vec<End>,y: f64,sides: &mut Vec<Side>) -> Result<bool,AllocError> {
+  sortBy<End>(ends.asMutSlice(),byX);
+  start: f64 = 0;
+  count: i32 = 0;
+  i: usize = 0;
+  points := ends.asSlice();
+  while (i < points.len) {
+    x := points[i].x;
+    old := count;
+    while (i < points.len && near(points[i].x,x)) count += points[i++].delta;
+    if (count == old) continue;
+    if (old > 0) try sides.push({{start,y},{x,y},false});
+    if (old < 0) try sides.push({{x,y},{start,y},false});
+    start = x;
+  }
+  ends.clear();
+  return .Ok(true);
+}
+
+fn strip(out: &mut PlanarMesh2D, sides: &mut Vec<Side>, bottom: &mut Vec<End>,
+    top: &mut Vec<End>, l: Span,r: Span,y0: f64,y1: f64) -> Result<bool,AllocError> {
+  x0 := l.lo;
+  x1 := r.lo;
+  x2 := r.hi;
+  x3 := l.hi;
+  if (near(x0,x1)) x1 = x0;
+  if (near(x2,x3)) x3 = x2;
+  if (x1 <= x0 && x2 <= x3) return .Ok(false);
+  pts: [4]geometry.Point = { {x0,y0},{x1,y0},{x2,y1},{x3,y1} };
+  n := out.vertices.len();
+  if (n == 0) {
+    out.minX = x0;
+    out.maxX = x1;
+    out.minY = y0;
+    out.maxY = y1;
+  }
+  out.minX = math.min(out.minX,math.min(x0,x3));
+  out.maxX = math.max(out.maxX,math.max(x1,x2));
+  out.minY = math.min(out.minY,y0);
+  out.maxY = math.max(out.maxY,y1);
+  try out.vertices.pushSlice(pts);
+  if (x1 > x0) {
+    try out.triangles.push({n,n+1,n+2});
+    try bottom.push({x0,1});
+    try bottom.push({x1,-1});
+  }
+  if (x2 > x3) {
+    try out.triangles.push({n,n+2,n+3});
+    try top.push({x3,-1});
+    try top.push({x2,1});
+  }
+  try sides.push({pts[1],pts[2],false});
+  try sides.push({pts[3],pts[0],false});
+  return .Ok(true);
+}
+
+fn sweep(a: AllocRef, edges: &mut [Line], rule: FillRule2D,
+    out: &mut PlanarMesh2D) -> Result<Vec<Side>,AllocError> {
+  heights := try levels(a,edges);
+  sides := Vec<Side>.new(a);
+  if (heights.isEmpty()) return .Ok(sides);
+  active := Vec<Line>.new(a);
+  spans := Vec<Span>.new(a);
+  bottom := Vec<End>.new(a);
+  top := Vec<End>.new(a);
+  y0 := heights.asSlice()[0];
+  next: usize = 0;
+  for (i: usize = 1; i < heights.len(); i++) {
+    y1 := heights.asSlice()[i];
+    if (near(y0,y1)) continue;
+    while (next < edges.len && edges[next].a.y < y1 && !near(edges[next].a.y,y1)) try active.push(edges[next++]);
+    spans.clear();
+    kept: usize = 0;
+    for (j: usize = 0; j < active.len(); j++) {
+      e := active.asSlice()[j];
+      if (e.b.y < y1 && !near(e.b.y,y1)) continue;
+      active.asMutSlice()[kept++] = e;
+      try spans.push({at(e,y0),at(e,y1),e.winding});
+    }
+    active.truncate(kept);
+    sortBy<Span>(spans.asMutSlice(),byCenter);
+    sorted := spans.asSlice();
+    winding: i32 = 0;
+    inside := false;
+    start: Span = {};
+    j: usize = 0;
+    while (j < sorted.len) {
+      span := sorted[j];
+      while (j < sorted.len && near(span.lo,sorted[j].lo) && near(span.hi,sorted[j].hi))
+        winding += sorted[j++].winding;
+      filled := rule == .NonZero ? winding != 0 : (winding&1) != 0;
+      if (filled && !inside) start = span;
+      if (!filled && inside) try strip(out,&mut sides,&mut bottom,&mut top,start,span,y0,y1);
+      inside = filled;
+    }
+    try horizontal(&mut bottom,y0,&mut sides);
+    swap<Vec<End>>(&mut bottom,&mut top);
+    y0 = y1;
+  }
+  try horizontal(&mut bottom,y0,&mut sides);
+  return .Ok(sides);
+}
+
+// Follow the first clockwise outgoing edge from the reversed incoming
+// direction. This keeps the filled face on the left at pinches.
+fn continuation(sides: &[Side], edge: Side) -> usize {
+  low: usize = 0;
+  high := sides.len;
+  while (low < high) {
+    mid := (low+high)/2;
+    p := sides[mid].a;
+    if (p.y < edge.b.y || (p.y == edge.b.y && p.x < edge.b.x && !near(p.x,edge.b.x))) low = mid+1;
+    else high = mid;
+  }
+  selected := sides.len;
+  best: f64 = 7;
+  for (i := low; i < sides.len && same(edge.b,sides[i].a); i++) {
+    if (sides[i].visited) continue;
+    if ((i+1 == sides.len || !same(edge.b,sides[i+1].a)) && selected == sides.len) return i;
+    dx := edge.a.x-edge.b.x;
+    dy := edge.a.y-edge.b.y;
+    nx := sides[i].b.x-edge.b.x;
+    ny := sides[i].b.y-edge.b.y;
+    turn := math.atan2(dy*nx-dx*ny,dx*nx+dy*ny);
+    if (turn < 0) turn += 6.283185307179586;
+    if (turn < best) { best = turn; selected = i; }
+  }
+  return selected;
+}
+
+fn stitch(out: &mut PlanarMesh2D, sides: &mut [Side]) -> Result<bool,AllocError> {
+  sortBy<Side>(sides,byOrigin);
+  for (i: usize = 0; i < sides.len; i++) {
+    if (sides[i].visited) continue;
+    first := out.boundary.len();
+    origin := sides[i].a;
+    signedArea: f64 = 0;
+    j := i;
+    while (j < sides.len && !sides[j].visited) {
+      edge := sides[j];
+      sides[j].visited = true;
+      signedArea += (edge.a.x-origin.x)*(edge.b.y-origin.y)-(edge.a.y-origin.y)*(edge.b.x-origin.x);
+      try out.boundary.push(edge.a);
+      if (same(edge.b,origin)) break;
+      j = continuation(sides,edge);
+      if (j == sides.len) return .Err(.InvalidLayout);
+    }
+    length := out.boundary.len()-first;
+    if (length >= 3 && signedArea != 0) try out.boundaryContours.push({first,length,signedArea<0});
+    else out.boundary.truncate(first);
+  }
+  return .Ok(true);
+}
+
+fn appendPlanar(a: AllocRef, out: &mut PlanarMesh2D, segments: &[path.Segment],
+    transform: geometry.Transform, scale: f64, flipY: bool, rule: FillRule2D,
+    tolerance: f64) -> Result<bool,AllocError> {
+  flat := Vec<svg.Vertex>.new(a);
+  // A non-uniform transform must not turn a flat local curve into a
+  // visibly faceted one. The two column lengths bound its stretch.
+  x := math.sqrt(transform.xx*transform.xx+transform.yx*transform.yx);
+  y := math.sqrt(transform.xy*transform.xy+transform.yy*transform.yy);
+  tol: f64 = tolerance > 1e-4 ? tolerance : 0.18;
+  if (!f64IsFinite(scale) || !svg.flatten(segments,tol/math.max(1,math.max(x,y)),&mut flat))
+    return .Err(.InvalidLayout);
+  edges := Vec<Line>.new(a);
+  first: geometry.Point = {};
+  last := first;
+  started := false;
+  for (i: usize = 0; i < flat.len(); i++) {
+    v := flat.asSlice()[i];
+    p := geometry.mapPoint(transform,v.p);
+    p.x *= scale;
+    p.y *= flipY ? -scale : scale;
+    if (!f64IsFinite(p.x*p.x+p.y*p.y)) return .Err(.InvalidLayout);
+    if (v.kind == .Move || !started) {
+      if (started) try add(&mut edges,last,first);
+      first = p;
+      started = true;
+    } else try add(&mut edges,last,p);
+    last = p;
+  }
+  if (started) try add(&mut edges,last,first);
+  sides := try sweep(a,edges.asMutSlice(),rule,out);
+  return stitch(out,sides.asMutSlice());
+}
+
+fn emptyPlanar(a: AllocRef) -> PlanarMesh2D {
+  out: PlanarMesh2D = { .vertices = Vec<geometry.Point>.new(a), .triangles = Vec<PlanarTri>.new(a),
+    .boundary = Vec<geometry.Point>.new(a), .boundaryContours = Vec<PlanarContour>.new(a) };
+  return out;
+}
+
+pub fn planarizePath(a: AllocRef, segments: &[path.Segment], transform: geometry.Transform,
+    scale: f64, flipY: bool, rule: FillRule2D, tolerance: f64) -> Result<PlanarMesh2D,AllocError> {
+  out := emptyPlanar(a);
+  try appendPlanar(a,&mut out,segments,transform,scale,flipY,rule,tolerance);
+  return .Ok(out);
+}
+
+fn uv(p: geometry.Point, m: &PlanarMesh2D, mode: ExtrudeUvMode) -> gfx.Vec2 {
+  if let .ViewportMapped(v) = mode {
+    u := (p.x-v.originX)/(math.abs(v.width) > 1e-9 ? v.width : 1);
+    t := (p.y-v.originY)/(math.abs(v.height) > 1e-9 ? v.height : 1);
+    return gfx.Vec2.new((f32)u,(f32)(v.flipY ? 1-t : t));
+  }
+  return gfx.Vec2.new((f32)((p.x-m.minX)/math.max(1e-9,m.maxX-m.minX)),
+      (f32)(1-(p.y-m.minY)/math.max(1e-9,m.maxY-m.minY)));
+}
+
+pub fn extrudePlanarMesh(a: AllocRef, m: &PlanarMesh2D, cfg: ExtrudeConfig, mode: ExtrudeUvMode,
+    centerXY: bool) -> Result<gfx.PrimitiveMesh,AllocError> {
+  mesh := gfx.PrimitiveMesh.make(a);
+  count := m.vertices.len();
+  if (count > 0x7fffffffU || cfg.bevelSegments > 16 || !f32IsFinite(cfg.depth) ||
+      !f32IsFinite(cfg.bevelSize)) return .Err(.InvalidLayout);
+  try mesh.vertices.reserve(count*2);
+  try mesh.indices.reserve(m.triangles.len()*6);
+  cx: f64 = centerXY ? (m.minX+m.maxX)*0.5 : 0;
+  cy: f64 = centerXY ? (m.minY+m.maxY)*0.5 : 0;
+  settings := cfg;
+  if (settings.depth < 0.002) settings.depth = 0.002;
+  if (settings.bevelSize < 0) settings.bevelSize = 0;
+  if (settings.bevelSegments == 0) settings.bevelSegments = 1;
+  z := settings.depth*0.5;
+  for (i: usize = 0; i < count; i++) {
+    p := m.vertices.asSlice()[i];
+    x := (f32)(p.x-cx);
+    y := (f32)(p.y-cy);
+    t := uv(p,m,mode);
+    if (!f32IsFinite(x+y+t.x+t.y)) return .Err(.InvalidLayout);
+    pair: [2]gfx.PbrVertex = { {{x,y,z},{0,0,1},t,{1,0,0,1}}, {{x,y,-z},{0,0,-1},t,{1,0,0,1}} };
+    try mesh.vertices.pushSlice(pair);
+  }
+  for (i: usize = 0; i < m.triangles.len(); i++) {
+    t := m.triangles.asSlice()[i];
+    if (t.a >= count || t.b >= count || t.c >= count) return .Err(.InvalidLayout);
+    u := (u32)t.a*2;
+    v := (u32)t.b*2;
+    w := (u32)t.c*2;
+    ids: [6]u32 = { u,v,w,u+1,w+1,v+1 };
+    try mesh.indices.pushSlice(ids);
+  }
+  ring := Vec<gfx.Vec2>.new(a);
+  for (i: usize = 0; i < m.boundaryContours.len(); i++) {
+    c := m.boundaryContours.asSlice()[i];
+    if (c.first > m.boundary.len() || c.len > m.boundary.len()-c.first) return .Err(.InvalidLayout);
+    ring.clear();
+    for (j := c.first; j < c.first+c.len; j++) {
+      p := m.boundary.asSlice()[j];
+      q := gfx.Vec2.new((f32)(p.x-cx),(f32)(p.y-cy));
+      if (!f32IsFinite(q.x+q.y)) return .Err(.InvalidLayout);
+      if (ring.len() != 0) {
+        d := q.sub(ring.asSlice()[ring.len()-1]);
+        if (d.dot(d) < 1e-14) continue;
+      }
+      try ring.push(q);
+    }
+    if (ring.len() > 2) {
+      d := ring.asSlice()[0].sub(ring.asSlice()[ring.len()-1]);
+      if (d.dot(d) < 1e-14) ring.truncate(ring.len()-1);
+    }
+    if (ring.len() > 2) try appendPlanarRim(&mut mesh,ring.asSlice(),settings);
+  }
+  return .Ok(mesh);
+}
+
+// Use a common winding field across overlapping contours, including
+// cursive joins, instead of introducing hidden internal bevel walls.
+pub fn extrudeFilledPath(a: AllocRef, segments: &[path.Segment], rule: FillRule2D,
+    cfg: ExtrudeConfig) -> Result<gfx.PrimitiveMesh,TextSlotError> {
+  if (!f32IsFinite(cfg.scale) || cfg.scale <= 0) return .Err(.ExtrudeFailed);
+  m := match planarizePath(a,segments,geometry.identity(),cfg.scale,true,rule,cfg.curveTolerance) {
+    .Ok(v) => v, .Err(e) => { return .Err(e == .OutOfMemory ? TextSlotError.OutOfMemory : TextSlotError.ExtrudeFailed); }
+  };
+  if (m.triangles.isEmpty()) return .Err(.ExtrudeFailed);
+  return match extrudePlanarMesh(a,&m,cfg,.BoundsNormalized,true) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(e == .OutOfMemory ? TextSlotError.OutOfMemory : TextSlotError.ExtrudeFailed)
+  };
+}
+
+// A paragraph can have thousands of unrelated curves. Partition by
+// disjoint vertical and horizontal projections before sweeping. Only
+// glyphs with overlapping control bounds can affect each other's winding.
+struct GlyphBox {
+  first: usize, end: usize,
+  left: f64, right: f64, top: f64, bottom: f64,
+}
+
+fn includePoint(b: &mut GlyphBox, p: geometry.Point) {
+  b.left = math.min(b.left,p.x);
+  b.right = math.max(b.right,p.x);
+  b.top = math.min(b.top,p.y);
+  b.bottom = math.max(b.bottom,p.y);
+}
+fn byTop(a: &GlyphBox,b: &GlyphBox) -> Ordering {
+  if (a.top < b.top) return .Less;
+  if (a.top > b.top) return .Greater;
+  return .Equal;
+}
+fn byLeft(a: &GlyphBox,b: &GlyphBox) -> Ordering {
+  if (a.left < b.left) return .Less;
+  if (a.left > b.left) return .Greater;
+  return .Equal;
+}
+
+fn group(a: AllocRef, out: &mut PlanarMesh2D, source: &[path.Segment], boxes: &mut [GlyphBox],
+    scratch: &mut Vec<path.Segment>, depth: usize, cfg: ExtrudeConfig) -> Result<bool,AllocError> {
+  if (boxes.len == 1) {
+    return appendPlanar(a,out,source[boxes[0].first..boxes[0].end],geometry.identity(),
+      cfg.scale,true,.NonZero,cfg.curveTolerance);
+  }
+  if (depth == 3) {
+    scratch.clear();
+    for (i: usize = 0; i < boxes.len; i++) try scratch.pushSlice(source[boxes[i].first..boxes[i].end]);
+    return appendPlanar(a,out,scratch.asSlice(),geometry.identity(),cfg.scale,true,.NonZero,cfg.curveTolerance);
+  }
+  vertical := depth != 1;
+  if (vertical) sortBy<GlyphBox>(boxes,byTop);
+  else sortBy<GlyphBox>(boxes,byLeft);
+  i: usize = 0;
+  while (i < boxes.len) {
+    start := i;
+    limit := vertical ? boxes[i].bottom : boxes[i].right;
+    i++;
+    while (i < boxes.len && (vertical ? boxes[i].top : boxes[i].left) <= limit) {
+      limit = math.max(limit,vertical ? boxes[i].bottom : boxes[i].right);
+      i++;
+    }
+    try group(a,out,source,boxes[start..i],scratch,depth+1,cfg);
+  }
+  return .Ok(true);
+}
+
+pub fn extrudeGlyphPaths(a: AllocRef, segments: &[path.Segment], ends: &[usize],
+    cfg: ExtrudeConfig) -> Result<gfx.PrimitiveMesh,TextSlotError> {
+  if (!f32IsFinite(cfg.scale) || cfg.scale <= 0) return .Err(.ExtrudeFailed);
+  boxes := Vec<GlyphBox>.new(a);
+  first: usize = 0;
+  arcs := false;
+  for (i: usize = 0; i < ends.len; i++) {
+    end := ends[i];
+    if (end <= first || end > segments.len) return .Err(.ExtrudeFailed);
+    p := segments[first].to;
+    box: GlyphBox = { first,end,p.x,p.x,p.y,p.y };
+    for (j := first; j < end; j++) {
+      s := segments[j];
+      if (s.kind == .Close) continue;
+      includePoint(&mut box,s.to);
+      if (s.kind == .Cubic || s.kind == .Quadratic) includePoint(&mut box,s.control1);
+      if (s.kind == .Cubic) includePoint(&mut box,s.control2);
+      if (s.kind == .Arc) arcs = true;
+    }
+    if let .Err(_) = boxes.push(box) { return .Err(.OutOfMemory); }
+    first = end;
+  }
+  if (first != segments.len) return .Err(.ExtrudeFailed);
+  if (arcs) return extrudeFilledPath(a,segments,.NonZero,cfg);
+  m := emptyPlanar(a);
+  scratch := Vec<path.Segment>.new(a);
+  if let .Err(e) = group(a,&mut m,segments,boxes.asMutSlice(),&mut scratch,0,cfg) {
+    return .Err(e == .OutOfMemory ? TextSlotError.OutOfMemory : TextSlotError.ExtrudeFailed);
+  }
+  if (m.triangles.isEmpty()) return .Err(.ExtrudeFailed);
+  return match extrudePlanarMesh(a,&m,cfg,.BoundsNormalized,true) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(e == .OutOfMemory ? TextSlotError.OutOfMemory : TextSlotError.ExtrudeFailed)
+  };
+}
