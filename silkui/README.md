@@ -314,8 +314,14 @@ the new style and pass it to `sample`, then use that copy for child
 inheritance and `computed.publish`. Schedule another frame while
 `waiting` is true. Runtime events carry the property name in
 `runtime.text(record.value)`. The currently supported properties are
-listed in `silkui.fields.NAMES`. Border color and radius each use one
-shared value in the painter.
+listed in `silkui.fields.NAMES`. Border colors, widths and corner radii
+each have independent longhand tracks. Use `allow-discrete` in the
+transition shorthand or in `transition-behavior` to transition display.
+A box changing to `display: none` remains in layout until the last sample.
+If either visibility endpoint is visible, intermediate samples are visible.
+Hidden boxes keep their geometry and can contain explicitly visible
+children. Hit testing, painting, focus and accessibility honor that override.
+See the [discrete transition checks](discrete_tests.vel).
 
 ## Keyframe animations
 

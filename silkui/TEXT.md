@@ -61,7 +61,9 @@ The system keeps shape plans by font, script and direction. Equal input with the
 
 The default dictionary bundle covers Thai, Lao, Khmer and Myanmar. Set `--cfg ui_text_no_dictionary` to disable dictionary segmentation. The core Unicode line, script and bidi algorithms remain available.
 
-This port supports horizontal text. It uses simple case transforms for ASCII, Latin-1 and selected Greek and Cyrillic letters. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Synthetic faces, language-specific case mapping, vertical layout, automatic tree measurement and comparison against a live browser remain open.
+The paragraph engine lays out runs along the inline axis. For vertical text, use [glyph paths](glyph_paths.vel) with `VerticalRl` or `VerticalLr`. CSS `text-orientation: upright` in a vertical writing mode requests top-to-bottom shaping. The path builder rotates sideways runs and keeps upright outlines unrotated. [Glyph checks](glyph_cases.vel) cover direction and clipped rendering for oversized glyphs.
+
+The engine uses simple case transforms for ASCII, Latin-1 and selected Greek and Cyrillic letters. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Synthetic faces, language-specific case mapping, automatic tree measurement and comparison against a live browser remain open.
 
 ## Dynamic fonts and worker shaping
 
