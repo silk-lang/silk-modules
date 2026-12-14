@@ -4,7 +4,7 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use the accompanying self-hosted Vel compiler at [a14aa02](https://github.com/silk-lang/vel/commit/a14aa021ce5cdfae6fd1a7e1ed5b6097e629165c) on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use the accompanying self-hosted Vel compiler at [24e1cc2](https://github.com/silk-lang/vel/commit/24e1cc2fbfa979761d7dd1158ba41c198b05f140) on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
 (cd ../vel && tools/build-vel.sh)

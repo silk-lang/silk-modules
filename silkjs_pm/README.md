@@ -72,6 +72,17 @@ Packages are staged in a private directory. The installer skips unreachable plat
 
 The result counts installed package instances, relinked packages, dependency symlinks, command symlinks and skipped install scripts. The low-level installer does not execute scripts. The offline tests use upstream registry documents, a real gzip archive, a cyclic scoped dependency, workspace links, lockfile fixtures and deliberate digest failures. They exercise cold, warm and frozen installation, stale package removal and preservation of the previous tree after failure.
 
+### Shared files
+
+`Store.at(alloc, root)` reads and writes Silk’s SHA-256 file tree and package
+indexes. The installer verifies cached archives and checks recorded files
+before reuse. Executable variants have separate inodes. The installer uses
+hard links for immutable files and copies for approved builds or across
+filesystems. Use trusted cache directories and leave shared files read-only.
+
+`Documents.at(alloc, root)` supports Silk's metadata files with validators
+and timestamps. `Names.new(alloc)` assigns stable numeric IDs to byte strings.
+
 ## CLI integration
 
 The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `execute(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and launches commands with the caller’s permissions. Use only trusted projects. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
@@ -92,4 +103,4 @@ with Bash, passing the absolute path to the SilkJS executable.
 
 ## Remaining scope
 
-The CLI still lacks dlx and isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition and sharing extracted files between projects remain unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks dlx and isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.

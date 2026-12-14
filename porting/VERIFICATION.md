@@ -2,17 +2,17 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The current Linux x86-64 toolchain uses Vel `a14aa02`. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The current source build requires Vel `24e1cc2` or newer for atomic file publication. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
-| Compiler | Two successive self-hosted binaries, 399 Vel frontend, 278 C frontend, 182 backend, 326 standard library and 30 runtime module tests | Binaries byte-identical and tests passed |
+| Compiler at `a14aa02` | Two successive self-hosted binaries, 399 Vel frontend, 278 C frontend, 182 backend, 326 standard library and 30 runtime module tests | Binaries byte-identical and tests passed |
 | CSS at `6a21c60` with 091d89d | Geometry, documents, scrolling, cross-document boxes, and the existing CSS tests | Both backends passed at `-O0` and `-O3` with allocation checks |
 | Binary64 | 6,496 finite values including every normal power of two | Both backends matched Node decimal formatting |
-| Modules at `13ac8dd` with 41fea53 | 28 suites on Direct and LLVM at both `-O0` and `-O3` | 112 runs passed |
-| Optional integrations at `13ac8dd` with 41fea53 | Nine root targets and 19 package applications, same four configurations with allocation checks | 112 runs passed |
+| Modules at `ef2cb2b` with a14aa02 | 28 suites on Direct and LLVM at both `-O0` and `-O3` | 112 runs passed |
+| Optional integrations at `ef2cb2b` with a14aa02 compiler | Nine root targets and 19 package applications, same four configurations with allocation checks | 112 runs passed |
 | Package manager at `3c47d59` | Direct and LLVM offline tests at O0/O3 plus package CLI fixtures at O3 | Passed, including link repair, directory digests, build rules and lifecycle ordering |
 | Package boundaries | External consumer, package aliases, shared types, compile from plan, rejection of cycles and conflicting roots | Passed |
 | React | 1,000-row mount, 200 rows with 200 updates, 50 rows with 500 updates | Both backends matched Node tree counts and passed collection checks. [Timing results](../benchmarks/README.md#react-mount-and-streaming) |
