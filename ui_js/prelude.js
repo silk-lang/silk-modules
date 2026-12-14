@@ -116,7 +116,10 @@ __ui.advance = function (now, frame = true) {
   const clock = Math.max(__ui.clock, now);
   __ui.clock = clock;
   __ui.flush();
-  const due = timers.slice();
+  // A stalled event loop may have more than one expired deadline. Take
+  // a snapshot so callbacks registered by a timer wait for another turn.
+  const due = __ui.timerDue < 0 || __ui.timerDue > clock ? [] : timers.filter(t => t.due <= clock);
+  if (due.length > 1) due.sort((a,b) => a.due - b.due || a.id - b.id);
   for (const t of due) {
     if (t.due <= clock && timers.includes(t)) {
       if (t.repeat) t.due = clock + t.wait;

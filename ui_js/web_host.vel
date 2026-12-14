@@ -1,0 +1,156 @@
+// External state for a browser realm. No JS values escape into these
+// queues. A host may drain them or leave the self-contained defaults on.
+import silkjs as js { VM, Value, NativeCall, NativeHost, RuntimeError }
+import modules { css, png_codec }
+import calls { binaryText }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text.utf8
+
+pub enum ClipboardKind: u8 { Read, Write, ReadItem, WriteItem }
+pub owned struct ClipboardRequest {
+  pub kind: ClipboardKind, pub id: u32, pub text: ByteBuf, pub header: ByteBuf, pub body: ByteBuf,
+}
+pub owned struct LogLine { pub level: u32, pub text: ByteBuf }
+pub owned struct Web {
+  a: AllocRef, pub manualClipboard: bool, pub captureLogs: bool, pub scale: f64,
+  pub clipboard: Vec<ClipboardRequest>, pub logs: Vec<LogLine>, pub outbox: Vec<ByteBuf>,
+  reload: bool, decoded: ByteBuf, width: usize, height: usize,
+}
+
+fn index(x: f64) -> u32 {return x>0 && x<=4294967295.0 ? (u32)x : 0;}
+impl Web {
+  pub fn new(a: AllocRef) -> Self {
+    return {.a=a,.scale=1,.clipboard=Vec<ClipboardRequest>.new(a),.logs=Vec<LogLine>.new(a),
+            .outbox=Vec<ByteBuf>.new(a),.decoded=ByteBuf.new(a)};
+  }
+  pub fn takeReload(self: &mut Self) -> bool {
+    result:=self.reload;
+    self.reload=false;
+    return result;
+  }
+  fn request(self: &Self,kind: ClipboardKind,id: u32) -> ClipboardRequest {
+    return {kind,id,ByteBuf.new(self.a),ByteBuf.new(self.a),ByteBuf.new(self.a)};
+  }
+  pub fn writeClipboardItem(self: &mut Self,header: str,body: &[u8]) -> Result<bool,AllocError> {
+    req:=self.request(.WriteItem,0);
+    try req.header.pushStr(header);
+    try req.body.pushBytes(body);
+    return self.clipboard.push(req);
+  }
+  pub fn writeClipboard(self: &mut Self,text: str) -> Result<bool,AllocError> {
+    req:=self.request(.Write,0);
+    try req.text.pushStr(text);
+    return self.clipboard.push(req);
+  }
+  fn image(self: &mut Self,bytes: &[u8]) -> Result<Value,AllocError> {
+    self.decoded.clear();
+    self.width=0;
+    self.height=0;
+    info:=match png_codec.inspect(bytes) { .Some(v)=>v,.None=>{return .Ok(js.number(0));} };
+    if (info.pixelCount>67108864) return .Ok(js.number(0));
+    scratch:=try Vec<u8>.zeroed(self.a,info.scratchSize);
+    try self.decoded.pushRepeated(0,info.pixelCount*4);
+    if (!png_codec.decodeStraight(bytes,self.decoded.asMutBytes(),scratch.asMutSlice())) {
+      self.decoded.clear();
+      return .Ok(js.number(0));
+    }
+    self.width=info.width;
+    self.height=info.height;
+    return .Ok(js.number((f64)info.pixelCount));
+  }
+  pub fn native(self: &mut Self,vm: &mut VM,args: NativeCall,code: u32) -> Result<Value,AllocError> {
+    x:=args.arg(vm,1);
+    if (code==200) {
+      if (!self.captureLogs) return .Ok(js.boolean(false));
+      line: LogLine={index(x.number),try ByteBuf.fromStr(self.a,vm.asText(args.arg(vm,2)))};
+      try self.logs.push(line);
+      return .Ok(js.boolean(true));
+    }
+    if (code==201) return .Ok(js.number(self.scale));
+    if (code==202) {
+      media:=css.Media.headless(args.arg(vm,2).number,args.arg(vm,3).number);
+      media.resolutionDppx=self.scale;
+      return .Ok(js.boolean(css.matchesMedia(vm.asText(x),&media)));
+    }
+    if (code>=203 && code<=206) {
+      if (!self.manualClipboard) return .Ok(js.boolean(false));
+      req:=self.request((ClipboardKind)(code-203),index(x.number));
+      if (code==204) try req.text.pushStr(vm.asText(args.arg(vm,2)));
+      if (code==206) {
+        try req.header.pushStr(vm.asText(args.arg(vm,2)));
+        body:=vm.asText(args.arg(vm,3));
+        try req.body.reserve(body.len);
+        for (i:usize=0;i<body.len;) {
+          scalar:=utf8.decodeLossy(body,i);
+          if (scalar.cp>255) {vm.fault=.TypeError;return .Ok(js.undefined());}
+          try req.body.push((u8)scalar.cp);
+          i=scalar.nextPos;
+        }
+      }
+      try self.clipboard.push(req);
+      return .Ok(js.boolean(true));
+    }
+    if (code==207) try self.outbox.push(try ByteBuf.fromStr(self.a,vm.asText(x)));
+    if (code==208) self.reload=true;
+    if (code==209) return self.image(vm.bytes(x));
+    if (code==210) return .Ok(js.number((f64)(x.number==0 ? self.width : self.height)));
+    if (code==211) {
+      dest:=vm.bytesMut(x);
+      if (dest.len<self.decoded.len()) {vm.fault=.RangeError;return .Ok(js.undefined());}
+      bytes:=self.decoded.asBytes();
+      for (i:usize=0;i<bytes.len;i++) dest[i]=bytes[i];
+      self.decoded.clear();
+    }
+    return .Ok(js.undefined());
+  }
+}
+fn ui(vm: &mut VM) -> Value {
+  return match vm.globalValue("__ui") { .Ok(v)=>v,.Err(_)=>js.undefined() };
+}
+fn run(host: &mut dyn NativeHost,vm: &mut VM,name: str,args: &[Value]) -> Result<bool,RuntimeError> {
+  target:=ui(vm);
+  callback:=vm.getField(target,name);
+  if (callback.tag!=.Function) return .Ok(false);
+  _:=try vm.callbackWith("__velUI",host,callback,args);
+  // Clipboard items settle together at the following job checkpoint.
+  if (name=="clipboardItem") return .Ok(true);
+  jobs:=vm.getField(target,"flush");
+  empty: &[Value]={};
+  _:=try vm.callbackWith("__velUI",host,jobs,empty);
+  return .Ok(true);
+}
+pub fn nextDeadline(vm: &mut VM) -> Option<f64> {
+  target:=ui(vm);
+  due:=vm.getField(target,"timerDue");
+  if (due.tag!=.Number || due.number<0) return .None;
+  return .Some(due.number/1000);
+}
+pub fn wantsFrame(vm: &mut VM) -> bool {
+  target:=ui(vm);
+  return vm.getField(target,"framePending").id!=0;
+}
+pub fn mediaChanged(host: &mut dyn NativeHost,vm: &mut VM) -> Result<bool,RuntimeError> {
+  empty: &[Value]={};
+  return run(host,vm,"media",empty);
+}
+pub fn devMessage(host: &mut dyn NativeHost,vm: &mut VM,line: str) -> Result<bool,RuntimeError> {
+  message:=match vm.string(line) { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory);} };
+  args: [1]Value={message};
+  return run(host,vm,"devMessage",args);
+}
+pub fn answerClipboard(host: &mut dyn NativeHost,vm: &mut VM,id: u32,text: str) -> Result<bool,RuntimeError> {
+  value:=match vm.string(text) { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory);} };
+  args: [2]Value={js.number((f64)id),value};
+  return run(host,vm,"clipboard",args);
+}
+pub fn answerClipboardItem(a: AllocRef,host: &mut dyn NativeHost,vm: &mut VM,id: u32,header: str,bytes: &[u8]) -> Result<bool,RuntimeError> {
+  body:=ByteBuf.new(a);
+  if let .Err(_)=binaryText(&mut body,bytes) {return .Err(.OutOfMemory);}
+  h:=match vm.string(header) { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory);} };
+  b:=match vm.string(body.asStr()) { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory);} };
+  args: [3]Value={js.number((f64)id),h,b};
+  return run(host,vm,"clipboardItem",args);
+}

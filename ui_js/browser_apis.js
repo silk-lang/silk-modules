@@ -2,20 +2,27 @@
 // in the current realm so script values do not escape their VM.
 (function(native) {
   native.now = () => native.clock;
-  native.log = (level,line) => print(line);
+  native.log = (level,line) => { if (!__velUI(200, level, line)) print(line); };
   native.random = () => __velUI("random");
   native.cpus = () => __velUI("cpus");
   native.battery = () => 0;
-  native.matchMedia = query => __velUI("matchMedia",String(query),globalThis.innerWidth||800,globalThis.innerHeight||600);
-  native.scale = () => 1;
-  native.clipboardRead = id => queueMicrotask(() => native.clipboard(id,native.clipboardText));
+  native.matchMedia = query => __velUI(202,String(query),globalThis.innerWidth||800,globalThis.innerHeight||600);
+  native.scale = () => __velUI(201);
+  native.devSend = line => __velUI(207, String(line));
+  native.devReload = () => __velUI(208);
+  native.imageDecode = bytes => __velUI(209, bytes);
+  native.geometry = index => __velUI(210, index);
+  native.imageTake = bytes => __velUI(211, bytes);
+  native.clipboardRead = id => __velUI(203, id) || queueMicrotask(() => native.clipboard(id,native.clipboardText));
   native.clipboardWrite = (id,value) => {
+    if (__velUI(204, id, value)) return;
     native.clipboardText = value;
     native.clipboardHeader = undefined;
     queueMicrotask(() => native.clipboard(id));
   };
-  native.clipboardReadItem = id => queueMicrotask(() => native.clipboardItem(id,native.clipboardHeader||"",native.clipboardBody||""));
+  native.clipboardReadItem = id => __velUI(205, id) || queueMicrotask(() => native.clipboardItem(id,native.clipboardHeader||"",native.clipboardBody||""));
   native.clipboardWriteItem = (id,header,body) => {
+    if (__velUI(206, id, header, body)) return;
     native.clipboardHeader = header;
     native.clipboardBody = body;
     native.clipboardText = undefined;
@@ -115,14 +122,14 @@
 const rejected = new Map();
 __ui.trackRejection = (promise,handled) => {
   if (handled) rejected.delete(promise);
-  else rejected.set(promise,promiseState(promise).value);
+  else { rejected.set(promise,promiseState(promise).value); __ui.pending = true; }
 };
 __ui.afterJobs = () => {
   if (!rejected.size) return;
   const pending = Array.from(rejected);
   rejected.clear();
   for (const [promise,reason] of pending) {
-    if (!__ui.rejected(promise,reason)) reportError(reason);
+    if (!__ui.rejected(promise,reason)) __ui.log(3, "Uncaught (in promise) " + String(reason));
   }
 };
 
