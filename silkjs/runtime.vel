@@ -251,6 +251,7 @@ pub owned struct VM {
   generators: Vec<Activation>,
   activeGenerator: usize,
   callNames: [128]u32,
+  cleanupJobs: Vec<Value>,
 }
 
 pub struct NativeCall {
@@ -289,6 +290,7 @@ const LENGTH_READ_ONLY: u8 = 4;
 const DENSE_LIMIT: u32 = 4194304;
 const DEFINE_INDEX: i32 = 2097152;
 const OWN_DATA: i32 = 1048576;
+const REGISTRY_KIND: u8 = 246;
 const PROMISE_KIND: u8 = 247;
 const ARRAY_ITERATOR_KIND: u8 = 248;
 const GENERATOR_KIND: u8 = 249;
@@ -338,7 +340,7 @@ impl VM {
       .a = a, .program = program, .pinnedStrings = pinned, .prelude = NO_NODE, .protoKey = NO_NODE,
       .weakRoots = Vec<Value>.new(a), .weakMarks = Vec<u8>.new(a),
       .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .symbols = Vec<u32>.new(a),
-      .freeObjects = Vec<u32>.new(a),
+      .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
@@ -6880,6 +6882,93 @@ fn weakTarget(v: Value) -> bool {
     (v.tag == .Symbol && (v.id < 0x80000000U || v.id >= FIRST_WELL_KNOWN));
 }
 
+// Finalization registries store a cleanup closure followed by triples of
+// weak target, strong holding and weak unregister token. A cleared target
+// becomes a Hole so unregister can cancel pending records before delivery.
+impl VM {
+  pub fn registry(self: &mut Self, owner: Value, op: Value, target: Value,
+      holding: Value, token: Value) -> Result<Value,AllocError> {
+    if (owner.tag != .Object || op.tag != .String) return .Ok(self.fail(.TypeError));
+    id := owner.id;
+    name := self.asText(op);
+    obj := &self.objects.asSlice()[id];
+    if (eq(name,"new")) {
+      if (obj.kind != 0 || obj.storage != 0 || obj.elementSlot != 0 || obj.namespace ||
+          obj.proxy.tag != .Undefined || target.tag != .Function) return .Ok(self.fail(.TypeError));
+      try self.attachElements(id);
+      try self.listMut(id).push(target);
+      registered := &mut self.objects.asMutSlice()[id];
+      registered.kind = REGISTRY_KIND;
+      registered.uncloneable = true;
+      return .Ok(owner);
+    }
+    if (obj.kind != REGISTRY_KIND) return .Ok(self.fail(.TypeError));
+    if (eq(name,"add")) {
+      if (!weakTarget(target) || same(target,holding) ||
+          (token.tag != .Undefined && !weakTarget(token))) return .Ok(self.fail(.TypeError));
+      entry: [3]Value = { target,holding,token };
+      try self.listMut(id).pushSlice(entry);
+      return .Ok(undefined());
+    }
+    if (eq(name,"delete")) {
+      if (!weakTarget(target)) return .Ok(self.fail(.TypeError));
+      entries := self.listMut(id).asMutSlice();
+      write: usize = 1;
+      pending: usize = 0;
+      for (i: usize = 1; i < entries.len; i += 3) {
+        if (same(entries[i+2],target)) continue;
+        if (entries[i].tag == .Hole) pending++;
+        if (i != write) {
+          entries[write] = entries[i];
+          entries[write+1] = entries[i+1];
+          entries[write+2] = entries[i+2];
+        }
+        write += 3;
+      }
+      if (write == entries.len) return .Ok(boolean(false));
+      self.listMut(id).truncate(write);
+      reg := &mut self.objects.asMutSlice()[id];
+      reg.mapped = pending;
+      if (reg.base != 0) reg.base = 1;
+      return .Ok(boolean(true));
+    }
+    // A scheduled cleanup owns its cursor until it has drained the
+    // pending cells. Swap out each cell before entering guest code.
+    if (eq(name,"ready")) {
+      if (obj.mapped != 0) return .Ok(boolean(true));
+      self.objects.asMutSlice()[id].base = 0;
+      return .Ok(boolean(false));
+    }
+    if (eq(name,"take") && obj.mapped != 0 && obj.base != 0) {
+      at := obj.base;
+      entries := self.listMut(id).asMutSlice();
+      while (at < entries.len && entries[at].tag != .Hole) at += 3;
+      if (at >= entries.len) return .Ok(self.fail(.Invalid));
+      value := entries[at+1];
+      last := entries.len-3;
+      entries[at] = entries[last];
+      entries[at+1] = entries[last+1];
+      entries[at+2] = entries[last+2];
+      self.listMut(id).truncate(last);
+      reg := &mut self.objects.asMutSlice()[id];
+      reg.base = at;
+      reg.mapped--;
+      return .Ok(value);
+    }
+    return .Ok(self.fail(.TypeError));
+  }
+
+  // A host reads and acknowledges one callback only after successfully
+  // enqueueing it. Until then the VM keeps the callback alive across GC.
+  pub fn cleanupJob(self: &Self) -> Value {
+    n := self.cleanupJobs.len();
+    return n == 0 ? undefined() : self.cleanupJobs.asSlice()[n-1];
+  }
+  pub fn cleanupQueued(self: &mut Self) {
+    _ := self.cleanupJobs.pop();
+  }
+}
+
 fn weakSlot(entries: &[Value], key: Value) -> usize {
   mask := entries.len-1;
   pos := keyBucket(key,mask>>1)*2;
@@ -7188,6 +7277,7 @@ owned struct Trace {
   pending: Vec<u32>,
   weak: Vec<u32>,
   markedSymbols: usize,
+  registries: usize,
 }
 
 impl Trace {
@@ -7203,7 +7293,7 @@ impl Trace {
       try Vec<usize>.zeroed(a,vm.frames.len()),
       try Vec<usize>.zeroed(a,vm.locals.len()),
       try Vec<usize>.zeroed(a,vm.shadows.len()),
-      Vec<u32>.new(a), Vec<u32>.new(a), 0,
+      Vec<u32>.new(a), Vec<u32>.new(a), 0, 0,
     };
     return .Ok(trace);
   }
@@ -7263,6 +7353,7 @@ impl Trace {
     for (i: usize = 0; i < self.weak.len(); i++) {
       id := self.weak.asSlice()[i];
       kind := vm.objects.asSlice()[id].kind;
+      if (kind == REGISTRY_KIND) continue;
       entries := vm.list(id).asSlice();
       for (j: usize = 0; j < entries.len; j += 2) {
         key := entries[j];
@@ -7275,13 +7366,29 @@ impl Trace {
 
   // Unlink dead handles before the object and string pools can reuse IDs.
   // Never run this during an observational trace or a failed collection.
-  fn sweepWeak(self: &Self, vm: &mut VM) {
+  fn sweepWeak(self: &Self, vm: &mut VM) -> Result<bool,AllocError> {
     for (i: usize = 0; i < self.weak.len(); i++) {
       id := self.weak.asSlice()[i];
       kind := vm.objects.asSlice()[id].kind;
       entries := vm.listMut(id).asMutSlice();
       if (kind == WEAK_REF) {
         if (!self.live(entries[0])) entries[0] = undefined();
+        continue;
+      }
+      if (kind == REGISTRY_KIND) {
+        pending: usize = 0;
+        for (j: usize = 1; j < entries.len; j += 3) {
+          if (!self.live(entries[j+2])) entries[j+2] = undefined();
+          if (!self.live(entries[j])) {
+            entries[j] = item(.Hole,0);
+            pending++;
+          }
+        }
+        job := entries[0];
+        reg := &mut vm.objects.asMutSlice()[id];
+        reg.mapped = pending;
+        if (pending != 0 && reg.base == 0) try vm.cleanupJobs.push(job);
+        if (pending != 0) reg.base = 1;
         continue;
       }
       removed: usize = 0;
@@ -7293,10 +7400,12 @@ impl Trace {
       }
       vm.objects.asMutSlice()[id].base -= removed;
     }
+    return .Ok(true);
   }
 
   fn mark(self: &mut Self, vm: &VM, roots: &[Value]) -> Result<bool,AllocError> {
     try self.value(vm.global);
+    for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i]);
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
     if (vm.generatorPrototype != 0) try self.value(item(.Object,vm.generatorPrototype-1));
     if (vm.global.tag == .Object) try self.value(item(.String,vm.protoKey));
@@ -7389,6 +7498,18 @@ impl Trace {
         } else if ((u8)field.valueTag >= (u8)Tag.String) try self.value(field.data());
       }
       if (obj.elementSlot != 0) {
+        if (tag == .Object && obj.kind == REGISTRY_KIND) {
+          try self.weak.push(id);
+          self.registries++;
+          cells := vm.list(id).asSlice();
+          try self.value(cells[0]);
+          for (j: usize = 1; j < cells.len; j += 3) {
+            try self.value(cells[j+1]);
+            if (cells[j].tag == .Native) try self.value(cells[j]);
+            if (cells[j+2].tag == .Native) try self.value(cells[j+2]);
+          }
+          continue;
+        }
         if (tag == .Object && (obj.kind == WEAK_REF || obj.kind == WEAK_SET || obj.kind == WEAK_MAP)) {
           try self.weak.push(id);
           continue;
@@ -7520,8 +7641,9 @@ impl VM {
     // marking or string collection can then leave all existing lists intact.
     try self.freeLists.reserve(self.elementLists.len()-self.freeLists.len());
     try self.freeStores.reserve(self.stores.len()-self.freeStores.len());
+    if (marks.registries != 0) try self.cleanupJobs.reserve(marks.registries);
     try self.program.strings.sweep(marks.strings.asSlice(),self.pinnedStrings);
-    marks.sweepWeak(self);
+    try marks.sweepWeak(self);
     marks.compact(self);
     self.freeObjects.clear();
     end := self.objects.len();
@@ -7606,6 +7728,17 @@ impl SnapshotIndex {
       id := self.value(g,entries[0]);
       return g.edge(from,id,.Target,0,.Weak,0);
     }
+    if (kind == REGISTRY_KIND) {
+      try self.link(g,from,entries[0],.Value,0);
+      for (i: usize = 1; i < entries.len; i += 3) {
+        subject := self.value(g,entries[i]);
+        try g.edge(from,subject,.Target,i/3,.Weak,0);
+        try self.link(g,from,entries[i+1],.Value,i/3+1);
+        token := self.value(g,entries[i+2]);
+        try g.edge(from,token,.Key,i/3,.Weak,0);
+      }
+      return .Ok(true);
+    }
     if (kind == WEAK_MAP || kind == WEAK_SET) {
       for (i: usize = 0; i+1 < entries.len; i += 2) {
         key := self.value(g,entries[i]);
@@ -7688,6 +7821,7 @@ impl SnapshotIndex {
   }
   fn roots(self: &Self, vm: &VM, g: &mut HeapSnapshot, roots: &[Value]) -> Result<bool,AllocError> {
     try self.link(g,0,vm.global,.Global,0);
+    for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.link(g,0,vm.cleanupJobs.asSlice()[i],.External,i);
     if (vm.generatorPrototype != 0) try self.link(g,0,item(.Object,vm.generatorPrototype-1),.Prototype,0);
     if (vm.arrayIteratorPrototype != 0) try self.link(g,0,item(.Object,vm.arrayIteratorPrototype-1),.Prototype,1);
     try self.link(g,0,vm.home,.Home,0);

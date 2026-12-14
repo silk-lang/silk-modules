@@ -121,6 +121,8 @@ for backend in direct llvm; do
         count=$((count+1))
       done < <(cat ../silkjs/runtime-fixtures.txt host-fixtures.txt)
       echo "$count CLI scripts matched Node on $backend"
+      "$compiler" build --target weak-tests --backend="$backend" -O3 --cfg allocChecks
+      .vel-cache/out/weak-tests "$SILKJS_TESTS/silkjs/weak_collection_ephemerons.js"
     fi
     echo "CLI $backend -O$level passed"
   done
