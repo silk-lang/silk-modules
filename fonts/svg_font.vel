@@ -1,0 +1,515 @@
+// Compile SVG 1.1 font elements to a CFF-backed OpenType face.
+// Port of font-faces/src/opentype.silk. Offsets refer to a single growable
+// buffer so encoding outlines never needs a second copy of the complete font.
+import fonts.buffer { next }
+import fonts.view { longWord }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.collections.slice { sort }
+import std.encoding.endian { appendU16Be, appendU32Be, writeU16Be, writeU32Be }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { f64IsFinite }
+import std.math { floor, ceil, round }
+
+pub const ALTERNATES: u32 = 0xf0000;
+pub enum Form { Any, Initial, Medial, Terminal, Isolated }
+pub enum Direction { Any, Horizontal, Vertical }
+pub enum Kind { MoveTo, LineTo, CubicTo, Close }
+
+pub struct Command {
+  pub kind: Kind,
+  pub x: f64, pub y: f64,
+  pub x1: f64, pub y1: f64, pub x2: f64, pub y2: f64,
+}
+
+pub struct Glyph<'a> {
+  pub unicode: &'a [u32],
+  pub advance: f64,
+  pub verticalAdvance: f64,
+  pub verticalOrigin: f64,
+  pub form: Form,
+  pub direction: Direction,
+  pub usable: bool,
+  pub outline: &'a [Command],
+}
+
+pub struct Kerning<'a> { pub first: &'a [usize], pub second: &'a [usize], pub value: f64 }
+pub struct FontMetrics {
+  pub unitsPerEm: f64, pub ascent: f64, pub descent: f64, pub xHeight: f64, pub capHeight: f64,
+  pub underlinePosition: f64, pub underlineThickness: f64,
+  pub strikethroughPosition: f64, pub strikethroughThickness: f64,
+  pub weight: f64, pub verticalAdvance: f64, pub verticalOrigin: f64,
+}
+
+fn clamp(n: i64, lo: i64, hi: i64) -> i64 { return n < lo ? lo : n > hi ? hi : n; }
+fn rounded(v: f64, factor: f64, lo: i64, hi: i64) -> i64 {
+  if (!f64IsFinite(v)) return 0;
+  n := round(v*factor);
+  return n > (f64)hi ? hi : n < (f64)lo ? lo : (i64)n;
+}
+
+fn word(v: f64) -> i64 { return rounded(v,1.0,-32768,32767); }
+fn positive(v: f64) -> i64 { return rounded(v,1.0,0,32767); }
+fn fixed(v: f64) -> i64 { return rounded(v,65536.0,-2147483648,2147483647); }
+
+fn put(b: &mut ByteBuf, n: i64) -> Result<bool,AllocError> { return appendU16Be(b,(u16)n); }
+fn wide(b: &mut ByteBuf, n: usize) -> Result<bool,AllocError> { return appendU32Be(b,(u32)n); }
+fn patch(b: &mut ByteBuf, p: usize, n: i64) { writeU16Be(b.asMutBytes(),p,(u16)n); }
+fn patch32(b: &mut ByteBuf, p: usize, n: usize) { writeU32Be(b.asMutBytes(),p,(u32)n); }
+
+fn search(b: &mut ByteBuf, at: usize, n: usize, unit: usize) {
+  power: usize = 1;
+  log: i64 = 0;
+  while (power*2 <= n) { power *= 2; log++; }
+  patch(b,at,(i64)(unit*power));
+  patch(b,at+2,log);
+  patch(b,at+4,(i64)((n-power)*unit));
+}
+
+fn checksum(bytes: str) -> u32 {
+  sum: u64 = 0;
+  for (i: usize = 0; i < bytes.len; i += 4) sum += longWord(bytes,i);
+  return (u32)sum;
+}
+
+fn record(b: &mut ByteBuf, slot: &mut usize, tag: usize, start: usize) -> Result<bool,AllocError> {
+  size := b.len()-start;
+  if (b.len() > 0xfffffffc) return .Err(.Overflow);
+  try b.pushRepeated(0,(4-size%4)%4);
+  check := checksum(b.asStr()[start..]);
+  at := 12+16*(*slot);
+  patch32(b,at,tag);
+  patch32(b,at+4,check);
+  patch32(b,at+8,start);
+  patch32(b,at+12,size);
+  *slot = *slot+1;
+  return .Ok(true);
+}
+
+struct Bounds { minX: f64, minY: f64, maxX: f64, maxY: f64, any: bool }
+fn grow(bounds: &mut Bounds, x: f64, y: f64) {
+  if (!bounds.any || x < bounds.minX) bounds.minX = x;
+  if (!bounds.any || y < bounds.minY) bounds.minY = y;
+  if (!bounds.any || x > bounds.maxX) bounds.maxX = x;
+  if (!bounds.any || y > bounds.maxY) bounds.maxY = y;
+  bounds.any = true;
+}
+
+struct Pen { x: i64, y: i64 }
+fn delta(b: &mut ByteBuf, p: &mut Pen, x: i64, y: i64) -> Result<bool,AllocError> {
+  try b.push(255);
+  try appendU32Be(b,(u32)(x-p.x));
+  try b.push(255);
+  try appendU32Be(b,(u32)(y-p.y));
+  p.x = x;
+  p.y = y;
+  return .Ok(true);
+}
+
+fn charstring(b: &mut ByteBuf, commands: &[Command]) -> Result<Bounds,AllocError> {
+  p: Pen = {};
+  start: Pen = {};
+  bounds: Bounds = {};
+  open := false;
+  closed := false;
+  for (i: usize = 0; i < commands.len; i++) {
+    c := commands[i];
+    if (c.kind == .Close) { closed = open; continue; }
+    grow(&mut bounds,c.x,c.y);
+    if (c.kind == .CubicTo) { grow(&mut bounds,c.x1,c.y1); grow(&mut bounds,c.x2,c.y2); }
+    if (c.kind == .MoveTo) {
+      try delta(b,&mut p,fixed(c.x),fixed(c.y));
+      try b.push(21);
+      start = p;
+      open = true;
+      closed = false;
+      continue;
+    }
+    if (!open) continue;
+    if (closed) {
+      try delta(b,&mut p,start.x,start.y);
+      try b.push(21);
+      closed = false;
+    }
+    if (c.kind == .CubicTo) {
+      try delta(b,&mut p,fixed(c.x1),fixed(c.y1));
+      try delta(b,&mut p,fixed(c.x2),fixed(c.y2));
+    }
+    try delta(b,&mut p,fixed(c.x),fixed(c.y));
+    try b.push(c.kind == .CubicTo ? 8 : 5);
+  }
+  try b.push(14);
+  return .Ok(bounds);
+}
+
+struct Measure { box: Bounds, advance: i64, height: i64, origin: i64 }
+struct Extents { box: Bounds, widest: i64, tallest: i64 }
+
+fn cff(b: &mut ByteBuf, count: usize, missing: &Glyph, glyphs: &[Glyph], measures: &mut Vec<Measure>) -> Result<Extents,AllocError> {
+  base := b.len();
+  // CFF1 header, Name INDEX, Top DICT INDEX, string/global subroutine counts.
+  try b.pushStr("\x01\x00\x04\x04\x00\x01\x04\x00\x00\x00\x01\x00\x00\x00\x08SVGFont"
+    "\x00\x01\x04\x00\x00\x00\x01\x00\x00\x00\x12\x1d\x00\x00\x00\x36\x11"
+    "\x1d\x00\x00\x00\x02\x1d\x00\x00\x00\x00\x12\x00\x00\x00\x00");
+  try put(b,(i64)count);
+  try b.push(4);
+  offsets := b.len();
+  try b.pushRepeated(0,4*(count+1));
+  data := b.len();
+  total: Extents = {};
+  try measures.reserve(count);
+  for (i: usize = 0; i < count; i++) {
+    pos := b.len()-data+1;
+    patch32(b,offsets+i*4,pos);
+    glyph := i == 0 || i > glyphs.len ? missing : &glyphs[i-1];
+    box := try charstring(b,glyph.outline);
+    m: Measure = {box,positive(glyph.advance),positive(glyph.verticalAdvance),word(glyph.verticalOrigin)};
+    try measures.push(m);
+    if (box.any) {
+      grow(&mut total.box,box.minX,box.minY);
+      grow(&mut total.box,box.maxX,box.maxY);
+    }
+    if (m.advance > total.widest) total.widest = m.advance;
+    if (m.height > total.tallest) total.tallest = m.height;
+  }
+  end := b.len();
+  patch32(b,offsets+count*4,end-data+1);
+  patch32(b,base+45,end-base);
+  try b.pushStr("\x8b\x14");
+  return .Ok(total);
+}
+
+fn oriented(g: &Glyph, f: Form, vertical: bool) -> bool {
+  return g.usable && g.direction != (vertical ? Direction.Horizontal : Direction.Vertical) && (g.form == .Any || g.form == f);
+}
+
+// One 64-bit key holds the Unicode scalar and its glyph. Keep a second
+// index for first-wins lookup without rescanning all previous characters.
+fn add(map: &mut Vec<u64>, ids: &mut HashMap<u32,usize>, cp: u32, gid: usize) -> Result<bool,AllocError> {
+  if let .Some(_) = ids.get(&cp) { return .Ok(false); }
+  try ids.insert(cp,gid);
+  try map.push(((u64)cp << 32) | (u64)gid);
+  return .Ok(true);
+}
+
+fn mappings(glyphs: &[Glyph], map: &mut Vec<u64>, ids: &mut HashMap<u32,usize>, ligatures: &mut Vec<u64>) -> Result<usize,AllocError> {
+  if (glyphs.len > 65534) return .Err(.Overflow);
+  for (i: usize = 0; i < glyphs.len; i++) {
+    g := &glyphs[i];
+    if (g.unicode.len == 1 && oriented(g,.Isolated,false)) try add(map,ids,g.unicode[0],i+1);
+  }
+  count := glyphs.len+1;
+  for (i: usize = 0; i < glyphs.len; i++) {
+    g := &glyphs[i];
+    if (g.unicode.len <= 1 || g.form != .Any || !oriented(g,.Any,false)) continue;
+    reachable := true;
+    for (j: usize = 0; j < i; j++) {
+      prior := &glyphs[j];
+      n := prior.unicode.len;
+      if (!prior.usable || prior.direction == .Vertical || n == 0 || n > g.unicode.len) continue;
+      k: usize = 0;
+      while (k < n && prior.unicode[k] == g.unicode[k]) k++;
+      if (k == n) { reachable = false; break; }
+    }
+    if (!reachable) continue;
+    for (k: usize = 0; k < g.unicode.len; k++) {
+      if (try add(map,ids,g.unicode[k],count)) count++;
+      if (count > 65535) return .Err(.Overflow);
+    }
+    first := match ids.get(&g.unicode[0]) { .Some(v) => *v, .None => { return .Err(.InvalidLayout); } };
+    try ligatures.push(((u64)first << 32) | (u64)i);
+  }
+  sort<u64>(ligatures.asMutSlice());
+  return .Ok(count);
+}
+
+fn ligatureLookup(b: &mut ByteBuf, glyphs: &[Glyph], ids: &HashMap<u32,usize>, order: &[u64]) -> Result<bool,AllocError> {
+  try wide(b,0x00040000);
+  if (order.len == 0) return put(b,0);
+  groups: usize = 0;
+  for (i: usize = 0; i < order.len; i++) {
+    if (i == 0 || (order[i] >> 32) != (order[i-1] >> 32)) groups++;
+  }
+  try wide(b,0x00010008);
+  start := b.len();
+  try put(b,1);
+  try put(b,(i64)(6+2*groups));
+  try put(b,(i64)groups);
+  try b.pushRepeated(0,groups*2);
+  try put(b,1);
+  try put(b,(i64)groups);
+  for (i: usize = 0; i < order.len; i++) {
+    if (i == 0 || (order[i] >> 32) != (order[i-1] >> 32)) try put(b,(i64)(order[i] >> 32));
+  }
+  i: usize = 0;
+  group: usize = 0;
+  while (i < order.len) {
+    end := i+1;
+    while (end < order.len && (order[end] >> 32) == (order[i] >> 32)) end++;
+    set := b.len();
+    patch(b,start+6+2*group,(i64)(set-start));
+    try put(b,(i64)(end-i));
+    try b.pushRepeated(0,(end-i)*2);
+    for (j := i; j < end; j++) {
+      glyph := (usize)(u32)order[j];
+      codes := glyphs[glyph].unicode;
+      at := b.len();
+      if (codes.len > 65535 || at-start > 65535) return .Ok(false);
+      patch(b,set+2+2*(j-i),(i64)(at-set));
+      try put(b,(i64)glyph+1);
+      try put(b,(i64)codes.len);
+      for (k: usize = 1; k < codes.len; k++) {
+        id := match ids.get(&codes[k]) { .Some(v) => *v, .None => { return .Err(.InvalidLayout); } };
+        try put(b,(i64)id);
+      }
+    }
+    group++;
+    i = end;
+  }
+  return .Ok(true);
+}
+
+fn substitutions(a: AllocRef, b: &mut ByteBuf, glyphs: &[Glyph], ids: &HashMap<u32,usize>,
+                 order: &[u64]) -> Result<bool,AllocError> {
+  // DFLT and arab share the default LangSys and all five features.
+  start := b.len();
+  try b.pushStr("\x00\x01\x00\x00\x00\x0a\x00\x2c\x00\x6a\x00\x02" "DFLT\x00\x0e" "arab\x00\x0e"
+    "\x00\x04\x00\x00\x00\x00\xff\xff\x00\x05\x00\x00\x00\x01\x00\x02\x00\x03\x00\x04"
+    "\x00\x05" "ccmp\x00\x20" "fina\x00\x26init\x00\x2cmedi\x00\x32vert\x00\x38");
+  for (i: i64 = 0; i < 5; i++) { try wide(b,1); try put(b,i); }
+  lookups := b.len();
+  try put(b,5);
+  try b.pushRepeated(0,10);
+  forms: [5]Form = {.Any,.Terminal,.Initial,.Medial,.Isolated};
+  pairs := Vec<u32>.new(a);
+  for (i: usize = 0; i < 5; i++) {
+    at := b.len();
+    if (at-lookups > 65535) return .Ok(false);
+    patch(b,lookups+2+2*i,(i64)(at-lookups));
+    if (i == 0) {
+      if (!(try ligatureLookup(b,glyphs,ids,order))) return .Ok(false);
+    } else {
+      pairs.clear();
+      seen := HashMap<usize,bool>.new(a);
+      for (j: usize = 0; j < glyphs.len; j++) {
+        g := &glyphs[j];
+        if (g.unicode.len != 1 || !oriented(g,forms[i],i == 4)) continue;
+        id := match ids.get(&g.unicode[0]) { .Some(v) => *v, .None => { continue; } };
+        if let .Some(_) = try seen.insert(id,true) { continue; }
+        if (id != j+1) try pairs.push(((u32)id << 16) | (u32)(j+1));
+      }
+      sort<u32>(pairs.asMutSlice());
+      try wide(b,0x00010000);
+      if (pairs.len() == 0) { try put(b,0); continue; }
+      try wide(b,0x00010008);
+      p := pairs.asSlice();
+      try put(b,2);
+      try put(b,(i64)(6+2*p.len));
+      try put(b,(i64)p.len);
+      for (j: usize = 0; j < p.len; j++) try put(b,(i64)p[j]);
+      try put(b,1);
+      try put(b,(i64)p.len);
+      for (j: usize = 0; j < p.len; j++) try put(b,(i64)(p[j] >> 16));
+    }
+    if (b.len()-at > 65535) return .Ok(false);
+  }
+  return .Ok(lookups-start == 106);
+}
+
+fn kern(a: AllocRef, b: &mut ByteBuf, rules: &[Kerning]) -> Result<bool,AllocError> {
+  keys := Vec<u64>.new(a);
+  for (i: usize = 0; i < rules.len && i < 1048576 && keys.len() < 1000000; i++) {
+    rule := &rules[i];
+    for (j: usize = 0; j < rule.first.len && keys.len() < 1000000; j++) {
+      if (rule.first[j] >= 65535) continue;
+      for (k: usize = 0; k < rule.second.len && keys.len() < 1000000; k++) {
+        if (rule.second[k] >= 65535) continue;
+        pair := (rule.first[j]+1)*65536+rule.second[k]+1;
+        try keys.push(((u64)pair << 20) | (u64)i);
+      }
+    }
+  }
+  if (keys.len() == 0) return .Ok(false);
+  sort<u64>(keys.asMutSlice());
+  list := keys.asMutSlice();
+  count: usize = 0;
+  for (i: usize = 0; i < list.len; i++) {
+    if (count != 0 && (list[count-1] >> 20) == (list[i] >> 20)) continue;
+    list[count] = list[i];
+    count++;
+  }
+  try wide(b,(count+10919)/10920);
+  for (i: usize = 0; i < count; i += 10920) {
+    n := count-i > 10920 ? 10920 : count-i;
+    at := b.len();
+    try wide(b,14+6*n);
+    try put(b,1);
+    try put(b,(i64)n);
+    try b.pushRepeated(0,6);
+    search(b,at+8,n,6);
+    for (j := i; j < i+n; j++) {
+      try wide(b,(usize)(list[j] >> 20));
+      try put(b,-word(rules[(usize)(list[j] & 0xfffff)].value));
+    }
+  }
+  return .Ok(true);
+}
+
+fn name(b: &mut ByteBuf, family: str) -> Result<bool,AllocError> {
+  at := b.len();
+  try b.pushStr("\x00\x00\x00\x02\x00\x1e\x00\x03\x00\x01\x04\x09\x00\x01\x00\x00\x00\x00"
+    "\x00\x03\x00\x01\x04\x09\x00\x02\x00\x0e\x00\x00");
+  i: usize = 0;
+  while (i < family.len) {
+    cp := next(family,&mut i);
+    if (cp >= 0x10000) {
+      try put(b,(i64)(0xd800+((cp-0x10000) >> 10)));
+      try put(b,(i64)(0xdc00+(cp & 1023)));
+    } else try put(b,(i64)cp);
+  }
+  n := b.len()-at-30;
+  if (n > 65535) return .Err(.Overflow);
+  patch(b,at+14,(i64)n);
+  patch(b,at+28,(i64)n);
+  return b.pushStr("\x00R\x00" "e\x00g\x00u\x00l\x00a\x00r");
+}
+
+fn profiles(b: &mut ByteBuf, slot: &mut usize, m: FontMetrics, all: Extents, measures: &[Measure],
+            map: &[u64]) -> Result<bool,AllocError> {
+  at := b.len();
+  try b.pushRepeated(0,96);
+  patch(b,at,4);
+  patch(b,at+2,all.widest/2);
+  patch(b,at+4,clamp(word(m.weight),1,1000));
+  patch(b,at+6,5);
+  patch(b,at+26,word(m.strikethroughThickness));
+  patch(b,at+28,word(m.strikethroughPosition));
+  patch(b,at+62,0xc0);
+  if (map.len > 0) {
+    patch(b,at+64,clamp((i64)(map[0] >> 32),0,65535));
+    patch(b,at+66,clamp((i64)(map[map.len-1] >> 32),0,65535));
+  }
+  patch(b,at+68,word(m.ascent));
+  patch(b,at+70,-word(m.descent));
+  patch(b,at+74,positive(m.ascent));
+  patch(b,at+76,positive(m.descent));
+  patch(b,at+86,word(m.xHeight));
+  patch(b,at+88,word(m.capHeight));
+  patch(b,at+92,32);
+  patch(b,at+94,2);
+  try record(b,slot,0x4f532f32,at);
+  at = b.len();
+  try wide(b,65536);
+  origin := word(m.verticalOrigin);
+  try put(b,origin);
+  try put(b,0);
+  count: i64 = 0;
+  for (i: usize = 0; i < measures.len; i++) {
+    if (origin != measures[i].origin) {
+      try put(b,(i64)i);
+      try put(b,measures[i].origin);
+      count++;
+    }
+  }
+  patch(b,at+6,count);
+  try record(b,slot,0x564f5247,at);
+  at = b.len();
+  try b.pushStr("\x00\x00\x00\x01\x00\x03\x00\x0a\x00\x00\x00\x0c\x00\x0c\x00\x00");
+  try wide(b,16+map.len*12);
+  try wide(b,0);
+  try wide(b,map.len);
+  for (i: usize = 0; i < map.len; i++) {
+    try wide(b,(usize)(map[i] >> 32));
+    try wide(b,(usize)(map[i] >> 32));
+    try wide(b,(usize)(u32)map[i]);
+  }
+  return record(b,slot,0x636d6170,at);
+}
+
+fn metrics(b: &mut ByteBuf, slot: &mut usize, m: FontMetrics, all: Extents, measures: &[Measure],
+           vertical: bool, units: i64) -> Result<bool,AllocError> {
+  start := b.len();
+  try b.pushRepeated(0,36);
+  patch32(b,start,vertical ? 0x11000 : 0x10000);
+  patch(b,start+4,vertical ? units/2 : word(m.ascent));
+  patch(b,start+6,vertical ? -(units/2) : -word(m.descent));
+  patch(b,start+10,vertical ? all.tallest : all.widest);
+  if (!vertical) {
+    patch(b,start+12,word(all.box.minX));
+    patch(b,start+16,word(all.box.maxX));
+  }
+  patch(b,start+(vertical ? 20 : 18),1);
+  patch(b,start+34,(i64)measures.len);
+  try record(b,slot,vertical ? 0x76686561 : 0x68686561,start);
+  start = b.len();
+  for (i: usize = 0; i < measures.len; i++) {
+    item := measures[i];
+    try put(b,vertical ? item.height : item.advance);
+    bearing := vertical ? item.origin-word(item.box.maxY) : word(item.box.minX);
+    try put(b,item.box.any ? bearing : 0);
+  }
+  return record(b,slot,vertical ? 0x766d7478 : 0x686d7478,start);
+}
+
+pub fn compile(a: AllocRef, family: str, m: FontMetrics, missing: &Glyph, glyphs: &[Glyph],
+               kerning: &[Kerning]) -> Result<ByteBuf,AllocError> {
+  map := Vec<u64>.new(a);
+  ids := HashMap<u32,usize>.new(a);
+  order := Vec<u64>.new(a);
+  count := try mappings(glyphs,&mut map,&mut ids,&mut order);
+  b := ByteBuf.new(a);
+  // Reserve the largest possible table directory and fill it in tag order.
+  try b.pushRepeated(0,12+16*14);
+  patch32(&mut b,0,0x4f54544f);
+  slot: usize = 0;
+  measures := Vec<Measure>.new(a);
+  at := b.len();
+  all := try cff(&mut b,count,missing,glyphs,&mut measures);
+  try record(&mut b,&mut slot,0x43464620,at);
+  at = b.len();
+  if (try substitutions(a,&mut b,glyphs,&ids,order.asSlice())) {
+    try record(&mut b,&mut slot,0x47535542,at);
+  } else b.truncate(at);
+  for (i: usize = 0; i < glyphs.len; i++) try add(&mut map,&mut ids,ALTERNATES+(u32)i,i+1);
+  sort<u64>(map.asMutSlice());
+  try profiles(&mut b,&mut slot,m,all,measures.asSlice(),map.asSlice());
+  head := b.len();
+  units := clamp(word(m.unitsPerEm),16,16384);
+  try b.pushRepeated(0,54);
+  patch32(&mut b,head,0x10000);
+  patch32(&mut b,head+4,0x10000);
+  patch32(&mut b,head+12,0x5f0f3cf5);
+  patch(&mut b,head+16,3);
+  patch(&mut b,head+18,units);
+  patch(&mut b,head+36,word(floor(all.box.minX)));
+  patch(&mut b,head+38,word(floor(all.box.minY)));
+  patch(&mut b,head+40,word(ceil(all.box.maxX)));
+  patch(&mut b,head+42,word(ceil(all.box.maxY)));
+  patch(&mut b,head+46,8);
+  patch(&mut b,head+48,2);
+  try record(&mut b,&mut slot,0x68656164,head);
+  try metrics(&mut b,&mut slot,m,all,measures.asSlice(),false,units);
+  at = b.len();
+  if (try kern(a,&mut b,kerning)) try record(&mut b,&mut slot,0x6b65726e,at);
+  at = b.len();
+  try wide(&mut b,0x5000);
+  try put(&mut b,(i64)count);
+  try record(&mut b,&mut slot,0x6d617870,at);
+  at = b.len();
+  try name(&mut b,family);
+  try record(&mut b,&mut slot,0x6e616d65,at);
+  at = b.len();
+  try b.pushRepeated(0,32);
+  patch32(&mut b,at,0x30000);
+  patch(&mut b,at+8,word(m.underlinePosition));
+  patch(&mut b,at+10,word(m.underlineThickness));
+  try record(&mut b,&mut slot,0x706f7374,at);
+  try metrics(&mut b,&mut slot,m,all,measures.asSlice(),true,units);
+  patch(&mut b,4,(i64)slot);
+  search(&mut b,6,slot,16);
+  sum := checksum(b.asStr());
+  patch32(&mut b,head+8,(usize)(0x1b1b0afba-(u64)sum));
+  return .Ok(b);
+}
