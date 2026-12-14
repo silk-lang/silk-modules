@@ -4,6 +4,7 @@ import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
 import integer
 import comparison
+import for_in as walk
 import generator { Handler, Resource, IterMode, Iterator, Activation, Stage, Action }
 import array_range as ranges { pos }
 import ecma_math as jsmath { SumPrecise }
@@ -974,6 +975,21 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
 
 fn asString(vm: &mut VM, v: Value) -> Result<Value, AllocError> {
   if (v.tag == .String) return .Ok(v);
+  // Dense enumeration and computed property access frequently intern
+  // a small decimal key. Reusing the key needs no temporary allocation.
+  if (v.tag == .Number && v.number >= 0.0 && v.number <= 4294967295.0 &&
+      (f64)(u32)v.number == v.number) {
+    digits: [10]u8 = {};
+    pos: usize = 10;
+    n := (u32)v.number;
+    while (true) {
+      pos--;
+      digits[pos] = 48 + (u8)(n%10);
+      n /= 10;
+      if (n == 0) break;
+    }
+    return vm.string(digits[pos..]);
+  }
   out := ByteBuf.new(vm.a);
   try append(vm, &mut out, v, false, 0);
   return vm.string(out.asStr());
@@ -3259,6 +3275,8 @@ fn closeAbove(vm: &mut VM, base: usize, height: usize) -> Result<bool,AllocError
   return .Ok(true);
 }
 
+fn forInNext(vm: &mut VM) -> Result<Value,AllocError>;
+
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
@@ -3430,7 +3448,6 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
                 equal := eq(typeName(vm,out),vm.program.strings.text(right.id));
                 yes = equal != (comparison.mode == tok.TOK_NEQ || comparison.mode == tok.TOK_STRICT_NEQ);
                 tested = true;
-                next = comparison;
                 vm.steps++;
                 pc++;
               }
@@ -3443,22 +3460,24 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
                 vm.steps++;
                 vm.offset = next.source;
                 pc++;
-                if (pc < f.end && vm.steps < vm.limit) next = &vm.program.instructions.asSlice()[pc];
               }
             }
-            if (next.op == Op.Binary &&
-                (next.mode == tok.TOK_STRICT_EQ || next.mode == tok.TOK_STRICT_NEQ)) {
-              right := next.y != 0 ? vm.program.constants()[next.y-1] : vm.pop();
-              yes = (next.mode == tok.TOK_STRICT_NEQ) != same(out,right);
-              tested = true;
+            if (pc < f.end && vm.steps < vm.limit) {
+              check := &vm.program.instructions.asSlice()[pc];
+              if (check.op == Op.Binary &&
+                  (check.mode == tok.TOK_STRICT_EQ || check.mode == tok.TOK_STRICT_NEQ)) {
+                right := check.y != 0 ? vm.program.constants()[check.y-1] : vm.pop();
+                yes = (check.mode == tok.TOK_STRICT_NEQ) != same(out,right);
+                tested = true;
+              }
             }
           }
           if (tested) {
+            action := &vm.program.instructions.asSlice()[pc++];
             vm.steps++;
-            vm.offset = next.source;
-            pc++;
-            if (next.x != 0) {
-              if (!yes) pc = next.x;
+            vm.offset = action.source;
+            if (action.x != 0) {
+              if (!yes) pc = action.x;
               continue;
             }
             out = boolean(yes);
@@ -3886,16 +3905,18 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     } else if (op == Op.Unpack) {
       out = try unpackStep(vm,mode,resourceBase);
       if (vm.fault == .None && (mode == 0 || mode == 3)) continue;
+    } else if (op == Op.IterNext && mode == 1) {
+      out = try forInNext(vm);
+      if (vm.fault == .None && out.tag == .Undefined) { pc = x; continue; }
     } else if (op == Op.IterNext) {
       obj := vm.peek(1);
-      if (mode == 1 && obj.tag == .Native) obj = try nativeProperties(vm,obj);
       cursor := vm.peek(0);
       indexed := obj.tag == .Array || obj.tag == .String || vm.isView(obj);
       kind := IterMode.Sync;
       method := undefined();
       // Async iterables await next() itself. Adapting a sync iterable
       // awaits the value instead, and indexed arrays can stay unboxed.
-      if (mode != 1 && cursor.tag == .Number && cursor.number == 0.0 && reference(obj)) {
+      if (cursor.tag == .Number && cursor.number == 0.0 && reference(obj)) {
         if (mode == 2) {
           method = try read(vm,obj,item(.Symbol,ASYNC_ITERATOR),false);
           kind = nullish(method) ? IterMode.AsyncFromSync : IterMode.Async;
@@ -3909,7 +3930,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
           else if (nullish(method)) indexed = false;
         }
       }
-      if (mode != 1 && (!indexed || !nullish(method) || cursor.tag != .Number || vm.fault != .None)) {
+      if (!indexed || !nullish(method) || cursor.tag != .Number || vm.fault != .None) {
         iter: Iterator = { obj, cursor };
         if (cursor.tag == .Number) {
           iter = try openIterator(vm,obj,method);
@@ -3945,27 +3966,14 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         if (idx >= vm.len(obj)) { pc = x; continue; }
         vm.pop();
         try vm.stack.push(number((f64)idx + 1.0));
-        if (mode != 1) {
-          out = try read(vm, obj, number((f64)idx), false);
-          if (mode == 2) out = try awaited(vm,out);
-        } else if ((obj.tag == .Object && !vm.isView(obj)) || obj.tag == .Function) {
-          field := vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
-          out = field.key();
-          if (out.tag != .String || field.has(HIDDEN)) { pc--; continue; }
-        } else {
-          if (obj.tag == .Array && vm.at(obj, idx).tag == .Hole) { pc--; continue; }
-          out = try asString(vm, number((f64)idx));
-          if (obj.tag == .Array && (vm.objects.asSlice()[obj.id].kind & INDEXED_DESCRIPTORS) != 0) {
-            index := vm.field(obj,out);
-            fields := vm.objects.asSlice()[obj.id].fields.asSlice();
-            if (index < fields.len && fields[index].has(HIDDEN)) { pc--; continue; }
-          }
-        }
+        out = try read(vm,obj,number((f64)idx),false);
+        if (mode == 2) out = try awaited(vm,out);
       }
     } else if (op == Op.IterClose) {
       cursor := vm.pop();
       obj := vm.pop();
-      if (cursor.tag == .Function || cursor.tag == .Native) {
+      if (walk.active(cursor)) vm.stack.truncate(vm.stack.len()-walk.slots(cursor));
+      else if (cursor.tag == .Function || cursor.tag == .Native) {
         kind := iteratorMode(&mut vm.resources, resourceBase, vm.stack.len()+2,true);
         try closeIterator(vm, obj, kind);
       }
@@ -5997,6 +6005,128 @@ fn objectKeys(vm: &mut VM, obj: Value) -> Result<Value, AllocError> {
     if (field.tag == .String && !field.has(HIDDEN)) try keys.push(item(.String,field.id));
   }
   return .Ok(result);
+}
+
+// If no ancestor has enumerable names, additions to prototypes must not
+// become visible halfway through the loop. Never probe a proxy eagerly.
+fn forInParent(vm: &VM, object: Value) -> Value {
+  if (reference(object)) return lookupParent(vm,object);
+  if (vm.objectPrototypeTable != 0) return item(.Object,vm.objectPrototypeTable-1);
+  return undefined();
+}
+
+fn quietChain(vm: &VM, object: Value) -> bool {
+  if (vm.isProxy(object)) return false;
+  cursor := forInParent(vm,object);
+  for (depth: usize = 0; reference(cursor); depth++) {
+    if (depth == 256 || vm.isProxy(cursor) || vm.isView(cursor) || isBox(vm,cursor)) return false;
+    if (cursor.tag == .Array && vm.len(cursor) != 0) return false;
+    fields := vm.objects.asSlice()[cursor.id].fields.asSlice();
+    for (i: usize = 0; i < fields.len; i++)
+      if (fields[i].tag == .String && !fields[i].has(HIDDEN)) return false;
+    cursor = lookupParent(vm,cursor);
+  }
+  return true;
+}
+
+fn forInTable(vm: &mut VM, owner: Value, prior: usize, quiet: bool) -> Result<bool,AllocError> {
+  start := vm.stack.len()-prior;
+  if (quiet && (owner.tag == .String || ((owner.tag == .Array || vm.isView(owner)) &&
+      vm.objects.asSlice()[owner.id].fields.len() == 0)) && vm.len(owner) <= walk.LIMIT) {
+    // A filled hole must not appear in the current snapshot.
+    dense := true;
+    if (owner.tag == .Array && vm.len(owner) != 0) {
+      values := vm.list(owner.id).asSlice();
+      for (i: usize = 0; i < values.len; i++) {
+        if (values[i].tag == .Hole) { dense = false; break; }
+      }
+    }
+    length := vm.len(owner);
+    if (dense) return walk.install(&mut vm.stack,owner,0,length,true,true);
+  }
+  if (owner.tag == .Object && !vm.isProxy(owner) && !vm.isView(owner) && !isBox(vm,owner)) {
+    fields := vm.objects.asSlice()[owner.id].fields.asSlice();
+    try vm.stack.reserve(fields.len+2);
+    for (i: usize = 0; i < fields.len; i++) {
+      f := fields[i];
+      if (f.tag != .String || (quiet && f.has(HIDDEN))) continue;
+      try walk.record(&mut vm.stack,start,prior,f.key(),!f.has(HIDDEN),i+1);
+    }
+  } else {
+    snapshot := try snapshotKeys(vm,owner);
+    if (vm.fault != .None) return .Ok(false);
+    for (i: usize = 0; i < vm.len(snapshot); i++) {
+      key := vm.at(snapshot,i);
+      if (key.tag != .String) continue;
+      visible := try enumerableKey(vm,owner,key);
+      if (vm.fault != .None) return .Ok(false);
+      if (visible || !quiet) try walk.record(&mut vm.stack,start,prior,key,visible,0);
+    }
+  }
+  n := vm.stack.len()-start;
+  return walk.install(&mut vm.stack,owner,prior,n,quiet,false);
+}
+
+fn forInNext(vm: &mut VM) -> Result<Value,AllocError> {
+  cursor := vm.peek(0);
+  owner := vm.peek(1);
+  if (!walk.active(cursor)) {
+    if (nullish(owner)) return .Ok(undefined());
+    if (!reference(owner) && owner.tag != .Native && owner.tag != .String) {
+      owner = forInParent(vm,owner);
+      if (!reference(owner)) return .Ok(undefined());
+    }
+    if (owner.tag == .Native) owner = try nativeProperties(vm,owner);
+    vm.pop(); vm.pop();
+    quiet := quietChain(vm,owner);
+    if (!(try forInTable(vm,owner,0,quiet))) return .Ok(undefined());
+    cursor = vm.peek(0);
+  }
+  advances: u32 = 0;
+  while (vm.fault == .None) {
+    n := walk.count(cursor);
+    i := (usize)cursor.number;
+    if (i < n) {
+      cursor.number += 1.0;
+      vm.stack.asMutSlice()[vm.stack.len()-1] = cursor;
+      if (walk.linear(cursor)) {
+        if (i >= vm.len(owner) || (owner.tag == .Array && vm.at(owner,i).tag == .Hole)) continue;
+        // The index was consumed. Report conversion failure through the
+        // guest exception channel without retrying the same element.
+        return match asString(vm,number((f64)i)) {
+          .Ok(key) => .Ok(key),
+          .Err(error) => error == .OutOfMemory ? .Ok(vm.raise(item(.Null,0))) : .Err(error),
+        };
+      }
+      key := vm.stack.asSlice()[vm.stack.len()-2-n+i];
+      if (key.number < 0) continue;
+      hint := (usize)key.number;
+      key.number = 0;
+      if (hint != 0) {
+        fields := vm.objects.asSlice()[owner.id].fields.asSlice();
+        if (hint <= fields.len && fields[hint-1].tag == .String && fields[hint-1].id == key.id)
+          return .Ok(key);
+      }
+      if (vm.isProxy(owner)) {
+        desc := try describe(vm,owner,key);
+        if (desc.tag != .Undefined) return .Ok(key);
+      } else if (try own(vm,owner,key)) return .Ok(key);
+      continue;
+    }
+    if (walk.ownOnly(cursor)) return .Ok(undefined());
+    // A proxy can report a cyclic chain. Bound empty prototype walks
+    // even when a host has disabled the usual instruction limit.
+    if (vm.steps >= vm.limit || advances++ >= 10000) return .Ok(vm.fail(.Limit));
+    vm.steps++;
+    owner = vm.isProxy(owner) ? try prototypeOf(vm,owner) : forInParent(vm,owner);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (owner.tag == .Native) owner = try nativeProperties(vm,owner);
+    if (!reference(owner)) return .Ok(undefined());
+    vm.pop(); vm.pop();
+    if (!(try forInTable(vm,owner,n,false))) return .Ok(undefined());
+    cursor = vm.peek(0);
+  }
+  return .Ok(undefined());
 }
 
 fn sumPrecise(vm: &mut VM, source: Value) -> Result<Value,AllocError> {
