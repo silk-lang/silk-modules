@@ -197,7 +197,7 @@ const targets = (APP === "starter" ? starterTargets : counterTargets)
   .filter(target => !ONLY.length || ONLY.includes(target.name));
 for (const target of targets) if (target.name.startsWith("ui-js")) {
   target.ships.push(["node",process.execPath],["stylesheet",target.bundle.replace(/\.js$/, ".vcs")]);
-  for (const script of ["runner.mjs","bridge.mjs","images.mjs","prelude.js","clipboard.js","webviews.mjs","retained.mjs","../core.js","../web/browser/forms.mjs","../canvas/canvas2d.js"]) target.ships.push([script,join(native,"..",script)]);
+  for (const script of ["runner.mjs","bridge.mjs","images.mjs","prelude.js","clipboard.js","webviews.mjs","retained.mjs","../core.js","../web/browser/forms.mjs","../web/browser/html.mjs","../web/browser/editing.mjs","../canvas/canvas2d.js"]) target.ships.push([script,join(native,"..",script)]);
   target.ships.push(target.scripted ? ["benchmark",join(here,"runner.mjs")] : ["window",join(native,"window.mjs")]);
 }
 if (!targets.length) throw new Error("No matching benchmark target");

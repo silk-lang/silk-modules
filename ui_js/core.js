@@ -112,6 +112,7 @@ function send(target, type, x, y, extra) {
   }
   if (type === "focus") {
     focused=target;
+    if (target._editable && !target.contains(selection.focusNode)) selection.collapse(...startIn(target));
     if (target._kind===2) { target._focusValue=target.value; target._userEdited=false; }
   }
   if (type==="input" && extra && target._kind===2) target._userEdited=true;
@@ -186,9 +187,242 @@ function activate(node, x, y, extra) {
   }
   return false;
 }
+const normalFormat = (format) => {
+  const lower = String(format).toLowerCase();
+  return lower === "text" ? "text/plain" : lower === "url" ? "text/uri-list" : lower;
+};
+
+/** One entry of a `DataTransfer`, as the web's `DataTransferItem`. */
+class DataTransferItem {
+  #owner;
+  #value;
+  constructor(owner, kind, type, value) {
+    this.#owner = owner;
+    this.kind = kind;
+    this.type = type;
+    this.#value = value;
+  }
+
+  getAsString(callback) {
+    if (this.kind !== "string" || typeof callback !== "function" || this.#owner._mode === "protected") return;
+    const value = this.#value;
+    queueMicrotask(() => callback(value));
+  }
+
+  getAsFile() {
+    return this.kind === "file" && this.#owner._mode !== "protected" ? this.#value : null;
+  }
+
+  _value() {
+    return this.#value;
+  }
+}
+
+/** The entries of a `DataTransfer`, as the web's `DataTransferItemList`. */
+class DataTransferItemList {
+  #owner;
+  #list = [];
+  constructor(owner) {
+    this.#owner = owner;
+    return new Proxy(this, {
+      get: (self, key) => {
+        if (typeof key === "string" && /^\d+$/.test(key)) return self.length > Number(key) ? self.#list[Number(key)] : undefined;
+        const value = Reflect.get(self, key, self);
+        return typeof value === "function" ? value.bind(self) : value;
+      },
+    });
+  }
+
+  get length() {
+    return this.#owner._mode === "protected" ? 0 : this.#list.length;
+  }
+
+  /** `add(data, type)` for a string, `add(file)` for a file. Read-only data throws. */
+  add(data, type) {
+    this.#owner._writable();
+    if (typeof data === "string") {
+      const format = normalFormat(type ?? "");
+      if (this.#list.some((item) => item.kind === "string" && item.type === format)) {
+        throw formError("NotSupportedError", "The data already holds an item of type " + format);
+      }
+      const item = new DataTransferItem(this.#owner, "string", format, data);
+      this.#list.push(item);
+      return item;
+    }
+    if (data && typeof data === "object") {
+      const item = new DataTransferItem(this.#owner, "file", String(data.type ?? "").toLowerCase(), data);
+      this.#list.push(item);
+      return item;
+    }
+    throw new TypeError("DataTransferItemList.add takes a string and a type, or a File");
+  }
+
+  remove(index) {
+    this.#owner._writable();
+    if (index >= 0 && index < this.#list.length) this.#list.splice(index, 1);
+  }
+
+  clear() {
+    this.#owner._writable();
+    this.#list.length = 0;
+  }
+
+  [Symbol.iterator]() {
+    return (this.#owner._mode === "protected" ? [] : this.#list)[Symbol.iterator]();
+  }
+
+  _all() {
+    return this.#list;
+  }
+}
+
+/**
+ * What a copy, cut, paste or file drag carries, as the web's `DataTransfer`. `new
+ * DataTransfer()` is empty and writable. A file drag lists the dragged `paths` in `files`;
+ * its `types` is `["Files"]` while they are over the window.
+ */
+export class DataTransfer {
+  #items;
+  constructor(paths) {
+    // "readwrite", "readonly" (paste, drop) or "protected" (after the event).
+    this._mode = "readwrite";
+    this._drag = Array.isArray(paths);
+    paths ??= [];
+    this.#items = new DataTransferItemList(this);
+    for (const path of paths) this.#items.add(new DroppedFile(path));
+    this.dropEffect = paths.length ? "copy" : "none";
+    this.effectAllowed = paths.length ? "copy" : "uninitialized";
+  }
+
+  _writable() {
+    if (this._mode !== "readwrite") throw formError("InvalidStateError", "The DataTransfer is read-only now");
+  }
+
+  get items() {
+    return this.#items;
+  }
+
+  get types() {
+    if (this._mode === "protected") return Object.freeze([]);
+    const types = [];
+    let files = false;
+    for (const item of this.#items._all()) {
+      if (item.kind === "string") types.push(item.type);
+      else files = true;
+    }
+    if (files || this._drag) types.push("Files");
+    return Object.freeze(types);
+  }
+
+  get files() {
+    if (this._mode === "protected") return Object.freeze([]);
+    return Object.freeze(this.#items._all().filter((item) => item.kind === "file").map((item) => item._value()));
+  }
+
+  getData(format) {
+    if (this._mode === "protected") return "";
+    const type = normalFormat(format);
+    const item = this.#items._all().find((each) => each.kind === "string" && each.type === type);
+    const value = item ? item._value() : "";
+    return type === "text/uri-list" ? (value.split(/\r?\n/).find((line) => line && !line.startsWith("#")) ?? "") : value;
+  }
+
+  setData(format, data) {
+    if (this._mode !== "readwrite") return;
+    const type = normalFormat(format);
+    const list = this.#items._all();
+    const at = list.findIndex((each) => each.kind === "string" && each.type === type);
+    if (at >= 0) list.splice(at, 1);
+    this.#items.add(String(data), type);
+  }
+
+  clearData(format) {
+    if (this._mode !== "readwrite") return;
+    const list = this.#items._all();
+    const type = format === undefined ? null : normalFormat(format);
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].kind === "string" && (type === null || list[i].type === type)) list.splice(i, 1);
+    }
+  }
+
+  setDragImage() {}
+
+  // The strings, and the PNG files, to put on the clipboard.
+  _entries() {
+    const entries = [];
+    for (const item of this.#items._all()) {
+      if (item.kind === "string") entries.push([item.type, item._value()]);
+      else if (item.type === "image/png" && !entries.some(([type]) => type === "image/png")) entries.push(["image/png", item._value()]);
+    }
+    return entries;
+  }
+}
+
+
 let editing;
+let preservingRanges=false;
+function moveTracked(node,parent,before,visit) {
+  const affected=[];
+  if (node.parentNode) collectRanges(affected,node.parentNode);
+  collectRanges(affected,parent);
+  for (const range of affected) visit(range);
+  preservingRanges=true;
+  try { parent.insertBefore(node,before); }
+  finally { preservingRanges=false; }
+}
+function releaseTemporary(range) {
+  if (range._onChange) return;
+  untrackRange(range._watchedA,range._live);
+  if (range._watchedB!==range._watchedA) untrackRange(range._watchedB,range._live);
+}
+export function dispatchEvent(event) { return event.target?.dispatchEvent(event) ?? true; }
+class EditorEvent {
+  constructor(type,init={}) {
+    this.type=String(type);
+    this.bubbles=!!init.bubbles;
+    this.cancelable=!!init.cancelable;
+    this.composed=!!init.composed;
+    this.defaultPrevented=false;
+    this.data=init.data ?? null;
+  }
+  preventDefault() { if (this.cancelable && !this.passive) this.defaultPrevented=true; }
+  stopPropagation() { this._stopped=true; }
+  stopImmediatePropagation() { this._stopped=this._immediate=true; }
+}
+export class CompositionEvent extends EditorEvent {
+  constructor(type,init={}) {
+    super(type,init);
+    this.bubbles=init.bubbles ?? true;
+    this.composed=init.composed ?? true;
+    this.data=init.data ?? "";
+  }
+}
+export class InputEvent extends EditorEvent {
+  constructor(type,init={}) {
+    super(type,init);
+    this.inputType=init.inputType ?? "";
+    this.isComposing=!!init.isComposing;
+    this.dataTransfer=init.dataTransfer ?? null;
+    this._ranges=init.targetRanges ?? [];
+  }
+  getTargetRanges() { return this._ranges.slice(); }
+}
 function editor() {
-  return editing ??= native("editing")()(createElement,createText,selection,send,raw,textLeaves,editingHostOf);
+  if (!editing) {
+    const make=host.createEditing || native("editing")();
+    editing=make({CSSStyleDeclaration,DataTransfer,CompositionEvent,InputEvent,MutationObserver,StaticRange,activeElement,comparePoints,
+      createElement,createText,createRange,dispatchEvent,editingHostOf,endIn,readStyle:getComputedStyle,
+      getSelection,inDocument,indexIn,nativeLineStep,nodeLength,root,rootOf,startIn,stepFrom,moveTracked,releaseTemporary});
+  }
+  return editing;
+}
+function keyboardMove(node,key,extend) {
+  const forward=key==="ArrowRight" || key==="ArrowDown" || key==="End";
+  const granularity=key==="ArrowLeft" || key==="ArrowRight" ? "character" :
+    key==="ArrowUp" || key==="ArrowDown" ? "line" : key==="Home" || key==="End" ? "lineboundary" : null;
+  if (!granularity || !node.contains(selection.focusNode)) return false;
+  selection.modify(extend?"extend":"move",forward?"forward":"backward",granularity);
+  return true;
 }
 export function editingHostOf(node) {
   let host = null;
@@ -198,7 +432,12 @@ export function editingHostOf(node) {
   }
   return host;
 }
-export function execCommand(command,_showUI=false,value="") { return editor().command(command,value); }
+export function execCommand(command,_showUI=false,value="") { return editor().execCommand(command,_showUI,value); }
+export function queryCommandSupported(name) { return editor().queryCommandSupported(name); }
+export function queryCommandEnabled(name) { return editor().queryCommandEnabled(name); }
+export function queryCommandIndeterm(name) { return editor().queryCommandIndeterm(name); }
+export function queryCommandState(name) { return editor().queryCommandState(name); }
+export function queryCommandValue(name) { return editor().queryCommandValue(name); }
 function syncEditing(node) {
   node._editable = node.contentEditable==="true" || node.contentEditable==="plaintext-only";
   if (node._editable && host.documentInput) host.documentActive=true;
@@ -224,7 +463,20 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
     }
     return send(node,"selectionchange",0,0,{bubbles:false,cancelable:false});
   }
-  if (type==="beforeinput" && node._editable) return editor().edit(node,extra.inputType,extra.data??extra.value??"",true);
+  if (type==="paste" && node._editable) {
+    const data=new DataTransfer();
+    if (arguments[7]) data.setData("text/plain",arguments[7]);
+    if (arguments[8]) data.setData("text/html",arguments[8]);
+    data._mode="readonly";
+    const blocked=send(node,"paste",x,y,{clipboardData:data});
+    data._mode="protected";
+    if (!blocked) editor().paste(node,data);
+    return blocked;
+  }
+  if (type==="beforeinput" && node._editable) {
+    const message=typeof extra==="object" ? extra : {inputType:arguments[8],data:arguments[7]};
+    return editor().edit(node,message.inputType,message.data??message.value??"");
+  }
   const prevented = send(node,type,x,y,extra);
   if (type === "keydown" && extra?.key === " ") canceledSpace = prevented ? node : null;
   if (type === "keyup" && extra?.key === " ") {
@@ -235,7 +487,7 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   if (prevented) return true;
   if (type === "pointerdown" && send(node, "mousedown", x, y, extra)) return true;
   if (type === "pointerup") send(node, "mouseup", x, y, extra);
-  if (type==="keydown" && node._editable && editor().move(node,extra.key,extra.shiftKey)) return true;
+  if (type==="keydown" && node._editable && keyboardMove(node,extra.key,extra.shiftKey)) return true;
   if (type === "keydown" && node._onKey && node._onKey(extra.key)) return true;
   if (!host.selection && !host.documentInput) defaultPointer(type, node, x);
   return false;
@@ -263,8 +515,12 @@ function cssValue(name, value) {
 
 export class CSSStyleDeclaration {
   constructor(node, state) { this._node = node; this._state = state; this._text = ""; }
-  _commit(text, name) {
+  _commit(text, name, fromAttribute=false) {
     if (this._text === text) return;
+    if (!fromAttribute && this._state===0) {
+      if (attributeObservers) mutation(this._node,"attributes",attributeSubtrees,"style",this._node.getAttribute("style"));
+      this._node._attrs.style=text;
+    }
     this._text = text;
     if (!scopedSheets && text.indexOf("var(") >= 0) { scopedSheets = true; refresh(); }
     if (name && registrations[name] && registrations[name].inherits === false) {
@@ -453,7 +709,7 @@ function include(parent, child, before) {
   }
   const old = child.parentNode;
   if (old) {
-    if (old._rangeRefs || child._rangeBranch) removingRanges(child,old);
+    if (!preservingRanges && (old._rangeRefs || child._rangeBranch)) removingRanges(child,old);
     if (childObservers) mutation(old,"childList",childSubtrees,null,null,null,child,child.previousSibling,child.nextSibling);
     old.childNodes.splice(old.childNodes.indexOf(child),1);
   }
@@ -463,7 +719,7 @@ function include(parent, child, before) {
     const index = parent.childNodes.indexOf(before);
     const list=parent.childNodes;
     list.splice(index,0,child);
-    if (parent._rangeRefs) visitRanges(parent,null,r=>r._inserted(parent,index));
+    if (!preservingRanges && parent._rangeRefs) visitRanges(parent,null,r=>r._inserted(parent,index));
     if (childObservers) mutation(parent,"childList",childSubtrees,null,null,child,null,list[index-1],before);
     host.insertBefore(parent._id, child._id, before._id);
   } else {
@@ -753,6 +1009,8 @@ export class Node {
   set disabled(value) { this.toggleAttribute("disabled", value); }
   get type() { return this._attrs.type || ""; }
   set type(value) { this.setAttribute("type", value); }
+  get dir() { return this._attrs.dir ?? ""; }
+  set dir(value) { this.setAttribute("dir",value); }
   get hidden() { return this.hasAttribute("hidden"); }
   set hidden(value) { this.toggleAttribute("hidden", value); }
   get defaultChecked() { return this.hasAttribute("checked"); }
@@ -774,7 +1032,7 @@ export class Node {
     if (attributeObservers && this.getAttribute(name)!==text)
       mutation(this,"attributes",attributeSubtrees,name==="tabIndex" ? "tabindex" : name,this.getAttribute(name));
     if (name === "precedence" || name === "blocking") { this._attrs[name] = text; return; }
-    if (name === "style") this.style.cssText = text;
+    if (name === "style") this.style._commit(native(100,text),null,true);
     const known = host.attribute(this._id, name, name === "tabIndex" ? Number(value) : text);
     if (name === "role" && known === false) console.warn("Unknown role: " + text);
     this._attrs[name] = text;
@@ -793,7 +1051,7 @@ export class Node {
     if (attributeObservers) mutation(this,"attributes",attributeSubtrees,name==="tabIndex" ? "tabindex" : name,this.getAttribute(name));
     delete this._attrs[name];
     if (name === "precedence" || name === "blocking") return;
-    if (name === "style") this.style.cssText = "";
+    if (name === "style") this.style._commit("",null,true);
     host.attribute(this._id, name, null);
     if (name === "type" && this.localName === "input") syncMask(this);
     if (name === "contenteditable") syncEditing(this);
@@ -1493,7 +1751,7 @@ globalThis.FormData = FormData;
 
 let htmlFragment;
 function htmlCodec() {
-  return htmlFragment ??= native("html")()(createElement, createText, createSvgElement);
+  return htmlFragment ??= (host.createHTML || native("html")())(createElement,createText,createSvgElement);
 }
 export function parseHTML(html,parent) { return htmlCodec().parseHTML(html,parent); }
 

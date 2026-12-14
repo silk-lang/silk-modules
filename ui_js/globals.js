@@ -1,6 +1,7 @@
 // Optional DOM globals. Register @silkui/core/globals only for applications
 // which mount a document, leaving ordinary core and worker realms untouched.
-import { StaticRange, AbstractRange, MutationObserver, DocumentFragment, Text, Image, createDocumentFragment, createSvgElement,
+import { InputEvent, CompositionEvent, execCommand, queryCommandSupported, queryCommandEnabled,
+         queryCommandIndeterm, queryCommandState, queryCommandValue, StaticRange, AbstractRange, MutationObserver, DocumentFragment, Text, Image, createDocumentFragment, createSvgElement,
          Input, FormElement, SelectElement, OptionElement, OptGroupElement, ButtonElement,
          FieldSetElement, LabelElement, ProgressElement, MeterElement, OutputElement, ValidityState,
          Node, createElement, createText, createRange, activeElement, findById,
@@ -18,6 +19,9 @@ for (const name of ("display position flex-direction flex-wrap flex align-items 
   });
 }
 const html = createElement("html");
+const head = createElement("head");
+head.style.set({display:"none"});
+html.appendChild(head);
 const body = createElement("body");
 html._rootTarget = body._rootTarget = true;
 html.appendChild(body);
@@ -43,8 +47,9 @@ function create(tag, options) {
   return element;
 }
 const doc = {
-  documentElement: html, body, nodeType: 9, createElement: create,
-  createDocumentFragment,
+  documentElement: html, head, body, nodeType: 9, createElement: create,
+  createDocumentFragment, execCommand, queryCommandSupported, queryCommandEnabled,
+  queryCommandIndeterm, queryCommandState, queryCommandValue,
   createElementNS(namespace,tag) {
     return namespace==="http://www.w3.org/2000/svg" ? createSvgElement(tag) : create(tag);
   },
@@ -57,6 +62,8 @@ const doc = {
 globalThis.window = globalThis;
 globalThis.document = doc;
 globalThis.Node = Node;
+globalThis.InputEvent=InputEvent;
+globalThis.CompositionEvent=CompositionEvent;
 globalThis.Element = Node;
 globalThis.Text = Text;
 globalThis.DocumentFragment = DocumentFragment;

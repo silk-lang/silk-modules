@@ -1,6 +1,6 @@
 // Adapted from @silkui/core. The parser and HTML entity table are
 // compiled only when an application first consumes an HTML fragment.
-(function (createElement, createText, createSvgElement) {
+export function createHTML(createElement, createText, createSvgElement) {
 const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 // Elements whose content is not markup. Scripts and styles in parsed HTML are left out.
 // Raw text and RCDATA elements: their text is not markup. RCDATA (textarea, title) still
@@ -49,10 +49,7 @@ function markupOf(node) {
   if (node.nodeType === 11) return node.innerHTML;
   const tag = node.localName;
   let html = "<" + tag;
-  const tagged = node._tag !== undefined;
-  for (const name of node.getAttributeNames()) if (tagged || name !== "style") html += " " + name + '="' + escapeAttribute(node.getAttribute(name)) + '"';
-  const css = tagged ? "" : node.look("base").cssText;
-  if (css) html += ' style="' + escapeAttribute(css) + '"';
+  for (const name of node.getAttributeNames()) html += " " + name + '="' + escapeAttribute(node.getAttribute(name)) + '"';
   html += ">";
   if (VOID_TAGS.has(tag)) return html;
   if (node._kind===2) html += escapeText(node.value);
@@ -284,4 +281,4 @@ function insertSection(parent, tag) {
 }
 
 return { parseHTML, markupOf };
-})
+}

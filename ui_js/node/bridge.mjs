@@ -4,7 +4,10 @@
 import { readFileSync, readSync, writeSync } from 'node:fs';
 import { attachCanvas,release,installImages } from './images.mjs';
 import { Console } from 'node:console';
+import { createRequire } from 'node:module';
 import { createFormSupport } from '../web/browser/forms.mjs';
+
+const load = createRequire(import.meta.url);
 
 globalThis.console = new Console(process.stderr, process.stderr);
 globalThis.print = console.log;
@@ -327,6 +330,10 @@ export function install({manual = false, threaded = false, open, native=(id,...a
   globalThis.__velUI = invoke;
   const host = globalThis.__ui = {
     createFormSupport,
+    // These synchronous capabilities stay unloaded in applications without
+    // parsed markup or editing commands.
+    createHTML(...args) { return load('../web/browser/html.mjs').createHTML(...args); },
+    createEditing(api) { return load('../web/browser/editing.mjs').createEditing(api); },
     native,
     flush:()=>wire.flush(),
     compileStyleSheet(source) {
