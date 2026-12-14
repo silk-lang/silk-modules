@@ -43,6 +43,8 @@ On a device, `hasFeature` checks the adapter and `enabled` checks the negotiated
 
 Use `Device.openWith` or `request.startDeviceWith` for `DeviceOptions`, including required limits, labels, features and the cache directory. Start with `WGPULimits.init()` to leave every unspecified limit at its default. If the driver rejects a requested limit, the asynchronous path drains the failed device's loss callback and returns to `.AdapterReady` for a retry.
 
+Call `adapterCompatibilityLimits()` on a pending request once the adapter is ready, then pass `.compatibilityLimits=.Required(extra)` in `DeviceOptions` to request stage-specific storage limits. Initialize `extra` with `WGPUCompatibilityModeLimits.init()` and leave unspecified fields unchanged. The selected device exposes both `adapterCompatibilityLimits()` and `deviceCompatibilityLimits()`.
+
 SPIR-V input is opt-in. Set `AdapterOptions.shaderSourceSpirV` at instance creation, then use `shaderSpirV(label,words)`. The driver must support `WGPUInstanceFeatureName_ShaderSourceSPIRV`. An ordinary device rejects SPIR-V input before calling Dawn.
 
 ## Resource lifetime
@@ -85,13 +87,15 @@ Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes a
 
 ## Resource descriptors
 
-`createBuffer(label,size,usage,true)` returns a buffer mapped for initialization. Use `writeMapped` and `unmap` before submitting work. `createTexture` accepts label, size, array depth, dimension, mip levels, sample count and alternate view formats in `TextureOptions`. Use `createTextureView` and `createSampler` with `WGPUTextureViewDescriptor.init()` and `WGPUSamplerDescriptor.init()` respectively. The label argument replaces the raw descriptor label. Raw chains are rejected by these entry points.
+`createBuffer(label,size,usage,true)` returns a buffer mapped for initialization. Use `writeMapped` and `unmap` before submitting work. `createTexture` accepts label, size, array depth, dimension, binding view dimension, mip levels, sample count and alternate view formats in `TextureOptions`. To change the channel mapping on a view, enable `WGPUFeatureName_TextureComponentSwizzle` during device creation and call `createSwizzledView(texture,label,view,components)`. Use `createTextureView` and `createSampler` with `WGPUTextureViewDescriptor.init()` and `WGPUSamplerDescriptor.init()` respectively. The label argument replaces the raw descriptor label. Raw chains are rejected by these entry points.
 
 ## Explicit layouts and command buffers
 
 Use `bindGroupLayout(entries,label)` with a slice of `WGPUBindGroupLayoutEntry` records. Raw extension chains are rejected by this entry point. Combine layouts with `pipelineLayout(groups,immediateSize,label)`, then set `PipelineOptions.layout` or call `computePipelineWithLayout` or `startComputePipelineWithLayout`. To obtain a group's layout from a pipeline, call `getBindGroupLayout(pipeline,index)`.
 
 `bindGroup` and `bindGroupRanges` accept an explicit group layout or a pipeline whose group zero layout should be inferred. `BindingRange` specifies byte offsets and sizes for buffers. A zero size or `WGPU_WHOLE_SIZE` selects the remaining bytes. Supply dynamic offsets to the pass encoder at binding time.
+
+For external textures, pass a slice of `ExternalLayout` records to `bindGroupLayoutWithExternal(entries,external,label)`. Supply ordinary `BindingRange` records and separate external `Binding` records to `bindGroupWithExternal(layout,entries,external)`. Each external handle must originate from `adoptExternalTexture`, which takes ownership of a native WebGPU external texture reference. The tests cover real layout creation and rejection of an ordinary texture. Binding a host-provided video texture requires an external texture producer.
 
 Use `submit()` to finish and submit the active command encoder directly. Use `finishCommands(label)` to retain the command buffer for a later call to `submitCommands`. Submit each command buffer at most once. The device owns all retained command buffers until the corresponding stack reset.
 
