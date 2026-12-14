@@ -8,13 +8,275 @@ let nextId = 0;
 let rootNode = null;
 export function root() { return rootNode; }
 export function nodeById(id) { return nodes[id] ?? null; }
-let errorHandler;
+let errorHandler, pendingError;
+function reportError(error) {
+  if (errorHandler) errorHandler(error);
+  else if (!pendingError) pendingError = {error};
+}
+host.takeError = () => {
+  const pending = pendingError;
+  pendingError = null;
+  if (pending) throw pending.error;
+};
 export function setErrorHandler(callback) { errorHandler = callback; }
 let scopedSheets = false;
 let hasControls = false;
 let focused = null;
 const kinds = "pointerdown pointerup click pointermove pointerenter pointerleave wheel keydown keyup focus blur input scroll layout pointercancel gotpointercapture lostpointercapture load error transitionrun transitionstart transitionend transitioncancel animationstart animationiteration animationend animationcancel selectionchange pointerover pointerout touchstart touchmove touchend touchcancel copy cut paste beforeinput closerequest navigate".split(" ");
-const noBubble = "invalid pointerenter pointerleave focus blur scroll layout load error".split(" ");
+const mouseOf = {pointerdown:"mousedown",pointerup:"mouseup",pointermove:"mousemove",pointerover:"mouseover",pointerout:"mouseout",pointerenter:"mouseenter",pointerleave:"mouseleave"};
+const pointerOf = {selectstart:"selectionchange",mousedown:"pointerdown",mouseup:"pointerup",mousemove:"pointermove",mouseover:"pointerover",mouseout:"pointerout",mouseenter:"pointerenter",mouseleave:"pointerleave"};
+const cancelableEvents = "pointerdown pointerup click wheel keydown keyup dragenter dragover drop mousedown mouseup mousemove mouseover mouseout selectstart copy cut paste beforeinput closerequest navigate submit reset invalid".split(" ");
+const noBubble = "invalid mouseenter mouseleave pointerenter pointerleave focus blur scroll layout load error".split(" ");
+
+// What events pass above the root, outermost last: the document and the window of a DOM layer
+// over the tree (`@silkui/core/globals`). Each has `_run(event, capture)` as a node does.
+let outerTargets = [];
+// The targets above the root on the path of an event of `type`, as DOM's "get the parent"
+// gives them: the document for every event, and the window for all but `load`. An event that
+// does not bubble (`scroll`, `error`) still passes them in the capture phase. `layout` is the
+// tree's own and stays in it.
+function outerPath(type) {
+  if (type === "layout") return [];
+  return type === "load" ? outerTargets.slice(0, 1) : outerTargets;
+}
+
+/** Has events that reach the root go on to `targets` (outermost last), as `@silkui/core/globals` does for `document` and `window`. */
+export function setOuterTargets(...targets) {
+  outerTargets = targets;
+}
+
+const MODIFIER_FIELDS = { __proto__: null, Shift: "shiftKey", Control: "ctrlKey", Alt: "altKey", Meta: "metaKey" };
+
+class CoreEvent {
+  constructor(type, target) {
+    this.type = type;
+    this.target = target;
+    this.currentTarget = null;
+    this.eventPhase = 0;
+    this.bubbles = !noBubble.includes(type);
+    this.cancelable = cancelableEvents.includes(type);
+    this.defaultPrevented = false;
+    this.isTrusted = false;
+    this.timeStamp = performance.now();
+    this._stopped = false;
+    this._immediate = false;
+    this.passive = false;
+  }
+
+  getCoalescedEvents() { return this.type === "pointermove" ? [this] : []; }
+  getPredictedEvents() { return []; }
+  preventDefault() {
+    if (this.cancelable && !this.passive) this.defaultPrevented = true;
+  }
+
+  stopPropagation() {
+    this._stopped = true;
+  }
+
+  stopImmediatePropagation() {
+    this._stopped = true;
+    this._immediate = true;
+  }
+
+  /**
+   * Whether modifier `key` ("Shift", "Control", "Alt", "Meta") was down, for keyboard, mouse,
+   * pointer and touch events. Lock keys and others answer false.
+   */
+  getModifierState(key) {
+    return this[MODIFIER_FIELDS[key]] === true;
+  }
+
+  /** The nodes the event passes, target first. */
+  composedPath() {
+    const path = [];
+    for (let node = this.target; node; node = node.parentNode) path.push(node);
+    if (outerTargets.length && path[path.length - 1] === rootNode) path.push(...outerPath(this.type));
+    return path;
+  }
+}
+
+// The pointers down or hovering, by `pointerId`: their buttons and the node holding their
+// capture.
+const pointers = new Map();
+
+function domError(name, message) {
+  const DOMExceptionClass = globalThis.DOMException;
+  if (DOMExceptionClass) return new DOMExceptionClass(message, name);
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+const POINTER_TYPES = ["mouse", "pen", "touch"];
+// DOM `buttons` bits by `button`: primary 1, secondary 2, auxiliary 4, back 8, forward 16.
+const BUTTON_BITS = [1, 4, 2, 8, 16];
+
+function isPointerKind(kind) {
+  return kind <= 5 || kind === 14 || kind === 28 || kind === 29;
+}
+
+export {CoreEvent as Event};
+const TOUCH_START = 30;
+const touches = new Map();
+
+function touchList(list) {
+  list.item = (index) => list[index] ?? null;
+  return list;
+}
+
+// A touch record as DOM `TouchEvent`: the finger it is about is `changedTouches[0]`, and it
+// goes to the node the finger went down on. No host reports contact size or force: a touch is
+// 1 by 1 pixel, as its pointer is, with force 0.
+function fillTouch(event, kind, a, b, bits, d) {
+  const identifier = Math.floor(bits / 256) % 16777216;
+  const touch = {
+    identifier,
+    target: event.target,
+    clientX: a,
+    clientY: b,
+    pageX: a,
+    pageY: b,
+    screenX: a,
+    screenY: b,
+    radiusX: 0.5,
+    radiusY: 0.5,
+    rotationAngle: 0,
+    force: 0,
+  };
+  const start = touches.get(identifier);
+  if (start) touch.target = start.target;
+  if (kind === TOUCH_START || kind === TOUCH_START + 1) touches.set(identifier, touch);
+  else touches.delete(identifier);
+  event.cancelable = d === 1;
+  event.changedTouches = touchList([touch]);
+  event.touches = touchList([...touches.values()]);
+  event.targetTouches = touchList([...touches.values()].filter((t) => t.target === event.target));
+}
+
+
+function fillPointer(event, kind, d) {
+  const pointerId = event.pointerId ?? 1;
+  const pointerType = event.pointerType ?? "mouse";
+  const isPrimary = event.isPrimary ?? true;
+  let pointer = pointers.get(pointerId);
+  if (!pointer) {
+    pointer = { buttons: 0, capture: null, primary: isPrimary, mute: false };
+    // A click comes after its pointer lifted: it leaves no pointer behind.
+    if (kind !== 2) pointers.set(pointerId, pointer);
+  }
+  if (kind === 0) pointer.buttons |= BUTTON_BITS[d] ?? 0;
+  else if (kind === 1) pointer.buttons &= ~(BUTTON_BITS[d] ?? 0);
+  event.pointerId = pointerId;
+  event.pointerType = pointerType;
+  event.isPrimary = isPrimary;
+  event.buttons = pointer.buttons;
+  event.pressure = pointer.buttons ? 0.5 : 0;
+  event.tangentialPressure = 0;
+  event.tiltX = 0;
+  event.tiltY = 0;
+  event.twist = 0;
+  event.altitudeAngle = Math.PI / 2;
+  event.azimuthAngle = 0;
+  event.width = 1;
+  event.height = 1;
+  if (kind !== 0 && kind !== 1 && kind !== 2) event.button = kind === 3 ? -1 : 0;
+
+  // A pointer that lifted, or a touch that left, is gone; the mouse stays.
+  if ((kind === 1 && !pointer.buttons) || kind === 14) {
+    pointer.capture = null;
+    if (pointerType !== "mouse") pointers.delete(pointerId);
+  }
+}
+
+function mouseEvent(type, from, target) {
+  const event = new CoreEvent(type, target);
+  event.timeStamp = from.timeStamp;
+  for (const name of ["clientX", "clientY", "x", "y", "button", "buttons", "detail", "shiftKey", "ctrlKey", "altKey", "metaKey"]) {
+    event[name] = from[name];
+  }
+  if (type === "mousemove") event.button = 0;
+  return event;
+}
+
+// Mouse events after a pointer event of a mouse or pen, as the web sends them: a prevented
+// `pointerdown` mutes `mousedown`, `mousemove` and `mouseup` until the pointer lifts.
+function compatMouse(kind, event, target) {
+  const type = mouseOf[event.type];
+  if (!type) return;
+  const pointer = pointers.get(event.pointerId);
+  if (kind === 0 && event.defaultPrevented && pointer) pointer.mute = true;
+  const muted = pointer?.mute && (kind === 0 || kind === 1 || kind === 3);
+  if (kind === 1 && pointer) pointer.mute = false;
+  if (muted || !event.isPrimary) return false;
+  const mouse = mouseEvent(type, event, target);
+  dispatchEvent(mouse);
+  return mouse.defaultPrevented;
+}
+
+// The finger whose prevented `pointerdown` mutes its tap's mouse events.
+let mutedTap = null;
+
+// A tap's mouse events come just before its click, as on the web.
+function compatTap(click, target) {
+  if (mutedTap === click.pointerId) return;
+  for (const type of ["mousemove", "mousedown", "mouseup"]) {
+    const event = mouseEvent(type, click, target);
+    event.buttons = type === "mousedown" ? 1 : 0;
+    dispatchEvent(event);
+  }
+}
+
+function adopt(event, target) {
+  if (!("_stopped" in event)) {
+    let stopped = false;
+    let immediate = false;
+    const stop = event.stopPropagation;
+    const stopNow = event.stopImmediatePropagation;
+    Object.defineProperties(event, {
+      _stopped: { get: () => stopped || event.cancelBubble === true, configurable: true },
+      _immediate: { get: () => immediate, configurable: true },
+      stopPropagation: { value() { stopped = true; stop?.call(event); }, configurable: true },
+      stopImmediatePropagation: { value() { stopped = immediate = true; stopNow?.call(event); }, configurable: true },
+    });
+  }
+  if (!("_inPassive" in event)) {
+    const prevent = event.preventDefault;
+    Object.defineProperties(event, {
+      _inPassive: { value: 0, writable: true, configurable: true },
+      preventDefault: {
+        value() { if (!event._inPassive) prevent?.call(event); },
+        configurable: true,
+      },
+    });
+  }
+  for (const [name, value] of [["target", target], ["currentTarget", null], ["eventPhase", 0]]) {
+    if (Object.getOwnPropertyDescriptor(event, name)?.writable) event[name] = value;
+    else Object.defineProperty(event, name, { value, writable: true, configurable: true });
+  }
+  return event;
+}
+
+function propagate(event) {
+  const outer = globalThis.event;
+  globalThis.event = event;
+  const target = event.target;
+  const path = [];
+  for (let node=target; node; node=node.parentNode) path.push(node);
+  if (outerTargets.length && path[path.length-1] === rootNode) path.push(...outerPath(event.type));
+  try {
+    for (let i = path.length-1; i > 0 && !event._stopped; i--) deliver(event,path[i],1,true);
+    if (!event._stopped) {
+      deliver(event,target,2,true);
+      if (!event._stopped) deliver(event,target,2,false);
+    }
+    if (event.bubbles) for (let i=1; i<path.length && !event._stopped; i++) deliver(event,path[i],3,false);
+    return !event.defaultPrevented;
+  } finally {
+    globalThis.event = outer;
+    event.eventPhase = 0;
+    event.currentTarget = null;
+  }
+}
 
 function capture(options) {
   return options === true || !!(options && options.capture);
@@ -28,31 +290,36 @@ function syncMask(node) {
   if (node._editable) bits |= (1<<31)|(1<<10)|(1<<9)|(1<<7)|15;
   let active = bits;
   for (const listener of node._handlers) {
-    const i = listener.type==="selectstart" ? 27 : kinds.indexOf(listener.type);
+    const i = kinds.indexOf(pointerOf[listener.type] ?? listener.type);
     if (i===27 && host.documentInput && node._kind!==2) host.documentActive=true;
     if (i < 0) continue;
     const bit = i === 18 ? 17 : i >= 38 ? 18 : i >= 34 ? 31 : i >= 30 ? 30 : i;
     bits |= 1 << bit;
     if (!listener.passive) active |= 1 << bit;
   }
-  host.listen(node._id, bits >>> 0, (bits & ~active) >>> 0);
+  const passive = (bits & ~active) >>> 0;
+  if (node._listen === bits && node._passive === passive) return;
+  node._listen = bits;
+  node._passive = passive;
+  if (passive) host.listen(node._id, bits >>> 0, passive);
+  else host.listen(node._id, bits >>> 0);
 }
 function deliver(event, node, phase, capturing) {
   event.eventPhase = phase;
   event.currentTarget = node;
+  if (!node._handlers) return node._run(event,capturing);
   const snapshot = node._handlers.slice();
   for (const entry of snapshot) {
     if (event.immediate || event._immediate) break;
     if (entry.type !== event.type || entry.capture !== capturing || !node._handlers.includes(entry)) continue;
     if (entry.once) node.removeEventListener(entry.type, entry.fn, entry.capture);
-    event.passive = entry.passive;
+    event.passive = event._inPassive = !!entry.passive;
     try {
       if (typeof entry.fn === "function") entry.fn.call(node, event);
       else entry.fn.handleEvent(event);
     } catch (error) {
-      if (errorHandler) errorHandler(error);
-      else if (!event._listenerError) event._listenerError = { error };
-    } finally { event.passive = false; }
+      reportError(error);
+    } finally { event.passive = event._inPassive = false; }
   }
 }
 // Runtime selection ranges use UTF-8 bytes while script offsets count
@@ -68,20 +335,12 @@ function scriptOffset(text, bytes) {
 }
 function send(target, type, x, y, extra) {
   if (!target) return false;
-  const path = [];
-  for (let it = target; it; it = it.parentNode) path.push(it);
-  const event = {
-    type, target, x, y, clientX: x, clientY: y, pageX: x, pageY: y,
-    bubbles: !noBubble.includes(type), cancelable: true, defaultPrevented: false,
-    stopped: false, immediate: false, timeStamp: performance.now(),
-    preventDefault() { if (this.cancelable && !this.passive) this.defaultPrevented = true; },
-    stopPropagation() { this.stopped = true; },
-    stopImmediatePropagation() { this.stopped = true; this.immediate = true; },
-    composedPath() { return path.slice(); },
-  };
+  const event = extra instanceof CoreEvent ? extra : new CoreEvent(type,target);
+  event.x = event.clientX = event.pageX = x;
+  event.y = event.clientY = event.pageY = y;
   if (extra) {
-    Object.assign(event, extra);
-    event.bounds = { x: extra.left, y: extra.top, width: extra.width, height: extra.height };
+    if (event !== extra) Object.assign(event, extra);
+    if (!event.bounds && extra.left !== undefined) event.bounds = { x: extra.left, y: extra.top, width: extra.width, height: extra.height };
     event.relatedTarget = nodes[extra.related] || null;
     if (target._kind === 2 && (type === "input" || type === "selectionchange")) {
       const value = type === "input" ? event.value : target._data;
@@ -121,16 +380,7 @@ function send(target, type, x, y, extra) {
     if (target._userEdited && target._focusValue!==target.value) send(target,"change",x,y);
     target._userEdited=false;
   }
-  for (let i = path.length - 1; i > 0 && !event.stopped; i--) deliver(event, path[i], 1, true);
-  if (!event.stopped) {
-    deliver(event, target, 2, true);
-    deliver(event, target, 2, false);
-  }
-  if (event.bubbles) for (let i = 1; i < path.length && !event.stopped; i++) deliver(event, path[i], 3, false);
-  event.currentTarget = null;
-  event.eventPhase = 0;
-  if (event._listenerError) throw event._listenerError.error;
-  return event.defaultPrevented;
+  return !propagate(event);
 }
 function labelable(n) {
   return n.localName === "button" || n.localName === "select" || n.localName === "textarea" ||
@@ -407,6 +657,36 @@ export class InputEvent extends EditorEvent {
   }
   getTargetRanges() { return this._ranges.slice(); }
 }
+export class DroppedFile {
+  constructor(path) {
+    this.path = path;
+    this.name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+    this.type = "";
+  }
+}
+
+// `File` where the runtime has one, else a `Blob` with a name.
+const FileClass = globalThis.File ?? (globalThis.Blob ? class File extends globalThis.Blob {
+  constructor(parts, name, options = {}) {
+    super(parts, options);
+    this.name = String(name);
+    this.lastModified = options.lastModified ?? Date.now();
+  }
+} : null);
+
+/** A copy, cut or paste, as the web's `ClipboardEvent`. */
+const ClipboardBase = globalThis.Event ?? EditorEvent;
+export class ClipboardEvent extends ClipboardBase {
+  constructor(type, init = {}) {
+    super(String(type),init);
+    this.clipboardData = init.clipboardData ?? null;
+  }
+}
+
+
+globalThis.ClipboardEvent ??= ClipboardEvent;
+globalThis.DataTransfer ??= DataTransfer;
+
 function editor() {
   if (!editing) {
     const make=host.createEditing || native("editing")();
@@ -445,13 +725,87 @@ function syncEditing(node) {
     host.attribute(node._id,"tabIndex",node._editable ? 0 : null);
   syncMask(node);
 }
+const bytesOf = (text) => {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  return bytes;
+};
+
+// What a prevented copy or cut set, onto the system clipboard.
+function writeClipboard(data) {
+  const clipboard = globalThis.navigator?.clipboard;
+  const entries = data._entries();
+  if (!clipboard || entries.length === 0) return;
+  const item = {};
+  for (const [type, value] of entries) item[type] = value;
+  const written = entries.length === 1 && entries[0][0] === "text/plain" || typeof globalThis.ClipboardItem !== "function"
+    ? clipboard.writeText(item["text/plain"] ?? "")
+    : clipboard.write([new globalThis.ClipboardItem(item)]);
+  Promise.resolve(written).catch(reportError);
+}
+
 let canceledSpace = null;
 host.dispatch = function(kind, target, x, y, extra, cancelable) {
   const node = nodes[target];
   const type = kinds[kind];
   if (!node) return false;
-  if (kind >= 30 && kind <= 33 && host.touch) extra=host.touch(kind,node,x,y,extra,cancelable);
-  if (type === "click") return activate(node,x,y,extra);
+  // Native Vel supplies a structured record. The package host sends packed
+  // modifiers followed by the kind-specific numbers and strings.
+  const event = new CoreEvent(type,node);
+  event.isTrusted = true;
+  const packed = typeof extra === "number";
+  if (packed) {
+    event.shiftKey = !!(extra & 1);
+    event.ctrlKey = !!(extra & 2);
+    event.altKey = !!(extra & 4);
+    event.metaKey = !!(extra & 8);
+    if (isPointerKind(kind)) {
+      event.pointerId = Math.floor(extra / 256) % 16777216;
+      event.pointerType = POINTER_TYPES[(extra >> 4) & 3] ?? "mouse";
+      event.isPrimary = !!(extra & 64);
+      event._element = Math.floor(extra / 4294967296);
+      event.button = cancelable;
+      event.detail = arguments[6];
+    } else if (kind===6) {
+      event.deltaX=cancelable;
+      event.deltaY=arguments[6];
+      event.deltaZ=event.deltaMode=0;
+    } else if (kind===7 || kind===8) {
+      event.key=arguments[7];
+      event.code=arguments[8];
+      event.repeat=!!cancelable;
+    } else if (kind===11 || kind===27) {
+      event.value=arguments[7];
+      event.inputType=arguments[8];
+      event.byteSelection=true;
+      event.backward=!!cancelable;
+      event.selectionStart=x;
+      event.selectionEnd=y;
+    } else if (kind===12) {
+      event.scrollLeft=x;
+      event.scrollTop=y;
+    } else if (kind===13) event.bounds={x,y,width:cancelable,height:arguments[6]};
+    else if (kind>=19 && kind<=26) {
+      if (kind<=22) event.propertyName=arguments[7];
+      else event.animationName=arguments[7];
+      event.elapsedTime=x;
+      event.pseudoElement=arguments[8] ?? "";
+    } else if (kind===39) {
+      event.navigationType="traverse";
+      event.direction=x?"forward":"back";
+    }
+  } else if (extra) Object.assign(event,extra);
+  if (kind>=30 && kind<=33) fillTouch(event,kind,x,y,packed?extra:event.pointerId*256,cancelable??1);
+  if (isPointerKind(kind)) fillPointer(event,kind,event.button??0);
+  if (kind===16) for (const pointer of pointers.values()) if (pointer.capture===node) pointer.capture=null;
+  if (type==="click") {
+    if (event.pointerType==="touch" && event.isPrimary) {
+      event.x=event.clientX=x;
+      event.y=event.clientY=y;
+      compatTap(event,node);
+    }
+    return activate(node,x,y,event);
+  }
   if (type==="selectionchange" && host.selection && node._kind!==2) {
     if (x===1) {
       const canceled=send(node,"selectstart",0,0);
@@ -463,21 +817,41 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
     }
     return send(node,"selectionchange",0,0,{bubbles:false,cancelable:false});
   }
-  if (type==="paste" && node._editable) {
+  if (kind>=34 && kind<=36) {
     const data=new DataTransfer();
-    if (arguments[7]) data.setData("text/plain",arguments[7]);
-    if (arguments[8]) data.setData("text/html",arguments[8]);
-    data._mode="readonly";
-    const blocked=send(node,"paste",x,y,{clipboardData:data});
-    data._mode="protected";
-    if (!blocked) editor().paste(node,data);
-    return blocked;
+    if (type==="paste") {
+      if (arguments[7]) data.setData("text/plain",arguments[7]);
+      if (arguments[8]) data.setData("text/html",arguments[8]);
+      if (arguments[9]) {
+        const bytes = bytesOf(arguments[9]);
+        data.items.add(FileClass ? new FileClass([bytes],"image.png",{type:"image/png"}) :
+          {name:"image.png",type:"image/png",size:bytes.length,arrayBuffer:async()=>bytes.buffer});
+      }
+      data._mode="readonly";
+    }
+    try {
+      const blocked=!node.dispatchEvent(new ClipboardEvent(type,{bubbles:true,cancelable:true,composed:true,clipboardData:data}));
+      if (type==="paste") {
+        if (!blocked && node._editable) editor().paste(node,data);
+      } else if (blocked) writeClipboard(data);
+      return blocked;
+    } finally { data._mode="protected"; }
   }
-  if (type==="beforeinput" && node._editable) {
-    const message=typeof extra==="object" ? extra : {inputType:arguments[8],data:arguments[7]};
-    return editor().edit(node,message.inputType,message.data??message.value??"");
+  if (type==="beforeinput") {
+    const message=extra && typeof extra==="object" ? extra : {inputType:arguments[8],data:arguments[7]};
+    const data=message.data??message.value??"";
+    if (node._editable) return editor().edit(node,message.inputType,data);
+    return !node.dispatchEvent(new InputEvent(type,{bubbles:true,cancelable:true,composed:true,inputType:message.inputType,data}));
   }
-  const prevented = send(node,type,x,y,extra);
+  extra = event;
+  const prevented = send(node,type,x,y,event);
+  if (isPointerKind(kind)) {
+    if (event.pointerType==="touch") {
+      if (kind===0 && event.isPrimary) mutedTap=prevented ? event.pointerId : null;
+      return false;
+    }
+    if (compatMouse(kind,event,node) && kind===0) return true;
+  }
   if (type === "keydown" && extra?.key === " ") canceledSpace = prevented ? node : null;
   if (type === "keyup" && extra?.key === " ") {
     const canceled = canceledSpace === node;
@@ -485,8 +859,6 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
     if (canceled) return true;
   }
   if (prevented) return true;
-  if (type === "pointerdown" && send(node, "mousedown", x, y, extra)) return true;
-  if (type === "pointerup") send(node, "mouseup", x, y, extra);
   if (type==="keydown" && node._editable && keyboardMove(node,extra.key,extra.shiftKey)) return true;
   if (type === "keydown" && node._onKey && node._onKey(extra.key)) return true;
   if (!host.selection && !host.documentInput) defaultPointer(type, node, x);
@@ -1117,7 +1489,25 @@ export class Node {
     this._clicking = true;
     try { activate(this, 0, 0); } finally { this._clicking = false; }
   }
-  setPointerCapture() { host.capture(this._id); }
+  setPointerCapture(pointerId) {
+    const pointer = pointers.get(pointerId);
+    if (!pointer) throw domError("NotFoundError", `no active pointer with id ${pointerId}`);
+    if (!pointer.buttons) return;
+    pointer.capture = this;
+    if (pointer.primary) host.capture(this.nodeId);
+  }
+
+  releasePointerCapture(pointerId) {
+    const pointer = pointers.get(pointerId);
+    if (!pointer) throw domError("NotFoundError", `no active pointer with id ${pointerId}`);
+    if (pointer.capture !== this) return;
+    pointer.capture = null;
+    if (pointer.primary) host.capture(0);
+  }
+
+  hasPointerCapture(pointerId) {
+    return pointers.get(pointerId)?.capture === this;
+  }
   look(state) {
     const index = ["base", "hover", "active", "focus", "focusVisible", "starting"].indexOf(state);
     if (index <= 0) return this.style;
@@ -1126,19 +1516,9 @@ export class Node {
   }
   dispatchEvent(event) {
     if (!event || !event.type) throw new TypeError("expected an event");
-    const path = [];
-    for (let it = this; it; it = it.parentNode) path.push(it);
-    event.target = this;
-    for (let i=path.length-1;i>0&&!event._stopped;i--) deliver(event,path[i],1,true);
-    if (!event._stopped) {
-      deliver(event,this,2,true);
-      deliver(event,this,2,false);
-    }
-    if (event.bubbles) for (let i=1;i<path.length&&!event._stopped;i++) deliver(event,path[i],3,false);
-    event.currentTarget = null;
-    event.eventPhase = 0;
-    if (event._listenerError) throw event._listenerError.error;
-    return !event.defaultPrevented;
+    if (event instanceof CoreEvent || event instanceof EditorEvent || "_stopped" in event) event.target = this;
+    else adopt(event,this);
+    return propagate(event);
   }
   addEventListener(type, fn, options) {
     if (!fn || options?.signal?.aborted) return;
@@ -1149,6 +1529,7 @@ export class Node {
     syncMask(this);
   }
   removeEventListener(type, fn, options) {
+    if (!nodes[this._id]) return;
     const cap = capture(options);
     this._handlers = this._handlers.filter(h => h.type !== type || h.fn !== fn || h.capture !== cap);
     syncMask(this);
@@ -2291,6 +2672,9 @@ function unmount() {
 }
 host.unload = () => {
   unmount();
+  for (const node of nodes.slice()) if (node && nodes[node._id]) node.destroy();
+  pointers.clear();
+  touches.clear();
   frameSheets.length = 0;
   importedSheets.length = 0;
   styleElements.length = 0;
@@ -3983,24 +4367,543 @@ function defaultPointer(type, target, x) {
 const shellCalls = new Map();
 let nextShellCall = 0;
 function shellCall(op, fields) {
-  if (!host.webViews) return Promise.resolve(0);
+  if (typeof host.shell !== "function") return Promise.resolve(0);
   const call = ++nextShellCall;
   return new Promise(resolve => {
     shellCalls.set(call, resolve);
     host.shell(call, op, fields.join("\x1f"));
   });
 }
-if (host.webViews) {
-  host.shellAnswer = function(call, value) {
-    const resolve = shellCalls.get(call);
-    if (!resolve) return;
-    shellCalls.delete(call);
-    resolve(value);
-  };
-  host.shellEvent = function(kind, id, code, y, text, bytes) {
-    if (kind === 20) webViewEvent(id, code, text, bytes);
-  };
+host.shellAnswer = function(call, value) {
+  const resolve = shellCalls.get(call);
+  if (!resolve) return;
+  shellCalls.delete(call);
+  resolve(value);
+};
+let dragTarget = null;
+
+function dragEvent(type, target, x, y, paths) {
+  const event = new CoreEvent(type, target);
+  event.clientX = event.x = x;
+  event.clientY = event.y = y;
+  event.dataTransfer = new DataTransfer(paths);
+  dispatchEvent(event);
 }
+
+// As the web: `dragenter` on the node now under the files, `dragleave` on the one before,
+// then `dragover` on the current one.
+function dragTo(target, x, y) {
+  if (target !== dragTarget) {
+    const before = dragTarget;
+    dragTarget = target;
+    if (target) dragEvent("dragenter", target, x, y, []);
+    if (before) dragEvent("dragleave", before, x, y, []);
+  }
+  if (target) dragEvent("dragover", target, x, y, []);
+}
+
+// Menu item callbacks by action id. Each menu (the tray's, the app's, a context menu) owns
+// the ids it packed, and drops them when it is replaced or closes.
+const menuActions = new Map();
+const menuOwners = { tray: [], app: [], context: [] };
+let nextMenuAction = 0;
+let trayClick = null;
+const shortcuts = new Map();
+const shortcutIds = new Map();
+let nextShortcut = 0;
+
+
+host.shellEvent = function (kind, a, x, y, text, bytes) {
+  if (kind <= 3) {
+    const target = nodes[a] ?? rootNode;
+    if (kind === 2) {
+      const before = dragTarget;
+      dragTarget = null;
+      if (before) dragEvent("dragleave", before, x, y, []);
+    } else if (kind === 3) {
+      if (target !== dragTarget) dragTo(target, x, y);
+      dragTarget = null;
+      if (target) dragEvent("drop", target, x, y, text ? text.split("\n") : []);
+    } else {
+      dragTo(target, x, y);
+    }
+  } else if (kind === 4) {
+    shortcuts.get(a)?.();
+  } else if (kind === 5) {
+    trayClick?.({ button: a });
+  } else if (kind === 6) {
+    const run = menuActions.get(a);
+    if (menuOwners.context.includes(a)) closeContextMenu();
+    run?.();
+  } else if (kind === 7) {
+    const notification = notifications.get(a);
+    if (!notification) return;
+    notifications.delete(a);
+    notification._fire("click");
+  } else if (kind === 8) {
+    const resolve = dialogs.get(a);
+    if (!resolve) return;
+    dialogs.delete(a);
+    resolve(text ? text.split("\n") : []);
+  } else if (kind === 9) {
+    closeContextMenu();
+  } else if (kind === 10) {
+    const fullScreen = a === 1;
+    if (fullScreen === appWindow.fullScreen) return;
+    appWindow.fullScreen = fullScreen;
+    appWindow._fire("fullscreenchange", { fullScreen });
+  } else if (kind === 11) {
+    if (a === appWindow.zoomFactor) return;
+    appWindow.zoomFactor = a;
+    appWindow._fire("zoomchange", { zoomFactor: a });
+  } else if (kind === 20) {
+    webViewEvent(a, x, text, bytes);
+  }
+};
+
+const notifications = new Map();
+const NOTIFICATIONS_KEPT = 128;
+export class Notification {
+
+
+  static requestPermission(callback) {
+    callback?.("granted");
+    return Promise.resolve("granted");
+  }
+
+  #listeners = new Map();
+
+  constructor(title, options = {}) {
+    this.title = String(title);
+    this.body = String(options.body ?? "");
+    this.tag = String(options.tag ?? "");
+    this.data = options.data ?? null;
+    this.onclick = this.onshow = this.onerror = this.onclose = null;
+    shellCall(0, [this.title, this.body]).then((id) => {
+      if (!id) return this._fire("error");
+      notifications.set(id, this);
+      if (notifications.size > NOTIFICATIONS_KEPT) notifications.delete(Array.from(notifications.keys())[0]);
+      this._fire("show");
+    });
+  }
+
+  /** The system keeps the notification until the user dismisses it. */
+  close() {}
+
+  addEventListener(type, listener) {
+    let list = this.#listeners.get(type);
+    if (!list) this.#listeners.set(type, (list = []));
+    if (!list.includes(listener)) list.push(listener);
+  }
+
+  removeEventListener(type, listener) {
+    const list = this.#listeners.get(type);
+    const index = list ? list.indexOf(listener) : -1;
+    if (index >= 0) list.splice(index, 1);
+  }
+
+  _fire(type) {
+    const event = { type, target: this, currentTarget: this };
+    const handler = this["on" + type];
+    try {
+      if (typeof handler === "function") handler.call(this, event);
+      for (const listener of (this.#listeners.get(type) ?? []).slice()) listener.call(this, event);
+    } catch (error) {
+      reportError(error);
+    }
+  }
+}
+
+Notification.permission="granted";
+function hex(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i++) text += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+  return text;
+}
+
+// The roles the system implements, by `SystemItem` index; `about` and the others the
+// platform has no counterpart for are left out there.
+const SYSTEM_ROLES = {
+  about: 0, services: 1, hide: 2, hideothers: 3, unhide: 4, quit: 5, close: 6, minimize: 7, zoom: 8,
+  togglefullscreen: 9, front: 10, undo: 11, redo: 12, cut: 13, copy: 14, paste: 15, selectall: 16,
+};
+
+// Roles JavaScript does itself, with their usual labels and shortcuts.
+const SCRIPT_ROLES = {
+  resetzoom: { label: "Actual Size", accelerator: "Mod+0", click: () => appWindow.setZoomFactor(1) },
+  zoomin: { label: "Zoom In", accelerator: "Mod+Plus", click: () => appWindow.setZoomFactor(zoomStep(1)) },
+  zoomout: { label: "Zoom Out", accelerator: "Mod+-", click: () => appWindow.setZoomFactor(zoomStep(-1)) },
+};
+
+// Roles that stand for a whole menu, as Electron's.
+const MENU_ROLES = {
+  appmenu: () => [{ role: "about" }, { type: "separator" }, { role: "services" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, { role: "quit" }],
+  filemenu: () => [{ role: IS_MAC ? "close" : "quit" }],
+  editmenu: () => [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
+  viewmenu: () => [{ role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" }],
+  windowmenu: () => [{ role: "minimize" }, { role: "zoom" }, ...(IS_MAC ? [{ type: "separator" }, { role: "front" }] : [{ role: "close" }])],
+};
+
+const IS_MAC = /mac/i.test(globalThis.navigator?.platform ?? "") || globalThis.process?.platform === "darwin";
+
+// A menu shortcut as the host reads it: "" for none, else the key (`c` and a character, `n`
+// and a key name) and the modifier bits.
+function packAccelerator(accelerator) {
+  if (!accelerator) return ",0";
+  const parts = String(accelerator).split("+").map((part) => part.trim());
+  // "Mod+Plus" and "Mod++" both name the plus key.
+  if (parts.at(-1) === "" && parts.at(-2) === "") parts.splice(-2, 2, "+");
+  let bits = 0;
+  let key = "";
+  for (const part of parts) {
+    const modifier = MODIFIERS[part.toLowerCase()];
+    if (modifier !== undefined) bits |= modifier;
+    else if (part) key = part;
+  }
+  const lower = key.toLowerCase();
+  const named = { up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", esc: "Escape", escape: "Escape", return: "Enter", enter: "Enter", tab: "Tab", backspace: "Backspace", delete: "Delete", home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown" }[lower];
+  if (named) return "n" + named + "," + bits;
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(lower)) return "nF" + lower.slice(1) + "," + bits;
+  if (lower === "plus") return "c+," + bits;
+  if (lower === "space") return "c ," + bits;
+  if ([...key].length === 1) return "c" + lower + "," + bits;
+  return "," + bits;
+}
+
+// `items` as the host's menu lines, with their callbacks kept under `owner`.
+function packMenu(items, lines, owner) {
+  for (const item of items) {
+    if (!item || item.visible === false) continue;
+    const role = String(item.role ?? "").toLowerCase();
+    if (item.type === "separator") lines.push("S");
+    else if (MENU_ROLES[role] && !item.submenu) {
+      lines.push("B" + String(item.label ?? role.replace(/menu$/, "").replace(/^./, (c) => c.toUpperCase())).replace(/\n/g, " "));
+      packMenu(MENU_ROLES[role](), lines, owner);
+      lines.push("E");
+    } else if (item.submenu) {
+      lines.push("B" + String(item.label ?? "").replace(/\n/g, " "));
+      packMenu(item.submenu, lines, owner);
+      lines.push("E");
+    } else if (SYSTEM_ROLES[role] !== undefined && !item.click) {
+      lines.push("R" + SYSTEM_ROLES[role]);
+    } else {
+      const known = SCRIPT_ROLES[role] ?? {};
+      const action = ++nextMenuAction;
+      const click = item.click ?? known.click;
+      menuActions.set(action, typeof click === "function" ? () => click(item) : () => {});
+      menuOwners[owner].push(action);
+      const label = String(item.label ?? known.label ?? "").replace(/\n/g, " ");
+      lines.push("A" + action + "," + (item.enabled === false ? 0 : 1) + "," + (item.checked ? 1 : 0) + "," + packAccelerator(item.accelerator ?? known.accelerator) + "," + label);
+    }
+  }
+}
+
+function dropMenu(owner) {
+  for (const action of menuOwners[owner]) menuActions.delete(action);
+  menuOwners[owner] = [];
+}
+
+/**
+ * Shows an icon in the system tray (the macOS menu bar, the Windows notification area, a
+ * StatusNotifierItem on Linux). `icon` is RGBA pixels, as an `ImageData`: `{ width, height,
+ * data }`; macOS draws a `template` icon from its alpha in the menu bar's colours. `menu`
+ * items are `{ label, click, enabled, checked }`, `{ type: "separator" }` or `{ label,
+ * submenu }`. With no menu, `onClick({ button })` runs when the icon is clicked. Calling it
+ * again replaces the tray. Resolves to whether the system shows it.
+ */
+export function setTray({ icon, tooltip = "", template = false, menu = [], onClick = null }) {
+  if (!icon || !(icon.width > 0) || !(icon.height > 0) || icon.data?.length !== icon.width * icon.height * 4) {
+    throw new TypeError("setTray needs an icon of RGBA pixels: { width, height, data }");
+  }
+  dropMenu("tray");
+  trayClick = typeof onClick === "function" ? onClick : null;
+  const lines = [];
+  packMenu(menu, lines, "tray");
+  const fields = [String(tooltip), icon.width, icon.height, template ? 1 : 0, hex(icon.data), lines.join("\n")];
+  return shellCall(1, fields).then((shown) => shown === 1);
+}
+
+/** Takes the tray icon away. */
+export function removeTray() {
+  dropMenu("tray");
+  trayClick = null;
+  shellCall(2, []);
+}
+
+const MODIFIERS = { shift: 1, ctrl: 2, control: 2, alt: 4, option: 4, meta: 8, cmd: 8, command: 8, super: 8, mod: 16, cmdorctrl: 16, commandorcontrol: 16 };
+const KEY_NAMES = {
+  up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", esc: "Escape", return: "Enter",
+  space: " ", plus: "Equal", "=": "Equal", "-": "Minus", ",": "Comma", ".": "Period", "/": "Slash",
+  ";": "Semicolon", "'": "Quote", "[": "BracketLeft", "]": "BracketRight", "\\": "Backslash", "`": "Backquote",
+};
+
+// "Mod+Shift+K" as the UI Events `code` of the key and the modifier bits; `Mod` (also
+// `CmdOrCtrl`) is Command on macOS and Control elsewhere.
+function parseShortcut(accelerator) {
+  const parts = String(accelerator).split("+").map((part) => part.trim()).filter(Boolean);
+  let bits = 0;
+  let code = "";
+  for (const part of parts) {
+    const modifier = MODIFIERS[part.toLowerCase()];
+    if (modifier !== undefined) {
+      bits |= modifier;
+      continue;
+    }
+    const named = KEY_NAMES[part.toLowerCase()] ?? part;
+    if (named === " ") code = "Space";
+    else if (/^[a-z]$/i.test(named)) code = "Key" + named.toUpperCase();
+    else if (/^[0-9]$/.test(named)) code = "Digit" + named;
+    else code = named[0].toUpperCase() + named.slice(1);
+  }
+  if (!code) throw new TypeError("'" + accelerator + "' names no key");
+  return { code, bits };
+}
+
+/**
+ * Runs `callback` when the keys of `accelerator` are pressed, whichever app has focus:
+ * `"Mod+Shift+K"`, where `Mod` is Command on macOS and Control elsewhere, and the key is a
+ * letter, a digit, a UI Events `code` (`"F5"`, `"ArrowUp"`, `"Slash"`) or a name such as
+ * `Space` or `Esc`. Registering it again replaces the callback. Resolves to whether the
+ * system took it: another app may hold it, and Wayland has no global shortcuts.
+ */
+export function registerShortcut(accelerator, callback) {
+  const { code, bits } = parseShortcut(accelerator);
+  const key = code + "+" + bits;
+  let id = shortcutIds.get(key);
+  if (id === undefined) shortcutIds.set(key, (id = ++nextShortcut));
+  shortcuts.set(id, callback);
+  return shellCall(3, [id, code, bits]).then((held) => held === 1);
+}
+
+export function unregisterShortcut(accelerator) {
+  const { code, bits } = parseShortcut(accelerator);
+  const id = shortcutIds.get(code + "+" + bits);
+  if (id === undefined) return;
+  shortcutIds.delete(code + "+" + bits);
+  shortcuts.delete(id);
+  shellCall(4, [id]);
+}
+
+// File dialogs waiting for `DialogClosed`, by dialog id.
+const dialogs = new Map();
+
+function extensionsOf(filters) {
+  const all = [];
+  for (const filter of filters ?? []) {
+    for (const extension of filter.extensions ?? []) {
+      if (extension === "*") return "";
+      all.push(String(extension).replace(/^\./, ""));
+    }
+  }
+  return all.join(",");
+}
+
+function dialog(op, fields) {
+  return shellCall(op, fields).then((id) => (id ? new Promise((resolve) => dialogs.set(id, resolve)) : []));
+}
+
+/**
+ * Opens the system's file dialog, as Electron's `dialog.showOpenDialog`: `properties` takes
+ * `openFile`, `openDirectory` and `multiSelections`; `filters` are `{ name, extensions }`
+ * without dots (`"*"` for every file). It attaches to the window as a sheet on macOS and never
+ * blocks. Resolves to `{ canceled, filePaths }`.
+ */
+export function showOpenDialog(options = {}) {
+  const properties = options.properties ?? ["openFile"];
+  const directories = properties.includes("openDirectory");
+  const files = properties.includes("openFile") || !directories;
+  const flags = (files ? 1 : 0) | (directories ? 2 : 0) | (properties.includes("multiSelections") ? 4 : 0);
+  return dialog(5, [String(options.title ?? ""), String(options.defaultPath ?? ""), flags, extensionsOf(options.filters)]).then(
+    (filePaths) => ({ canceled: filePaths.length === 0, filePaths }),
+  );
+}
+
+/**
+ * Opens the system's save dialog, as Electron's `dialog.showSaveDialog`. `defaultPath` may
+ * name a folder, a file, or both. Resolves to `{ canceled, filePath }`.
+ */
+export function showSaveDialog(options = {}) {
+  const path = String(options.defaultPath ?? "");
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const looksLikeFolder = slash === path.length - 1 || !/\.[^./\\]+$/.test(path.slice(slash + 1));
+  const directory = looksLikeFolder ? path : path.slice(0, Math.max(slash, 0));
+  const name = looksLikeFolder ? "" : path.slice(slash + 1);
+  return dialog(6, [String(options.title ?? ""), directory, name, extensionsOf(options.filters)]).then((paths) => ({
+    canceled: paths.length === 0,
+    filePath: paths[0] ?? "",
+  }));
+}
+
+/**
+ * Replaces the app's menu bar, as Electron's `Menu.setApplicationMenu(Menu.buildFromTemplate(t))`.
+ * Items are `{ label, click, accelerator, enabled, checked, type, role, submenu, visible }`.
+ * `accelerator` is `"Mod+Shift+K"` (`Mod`, `CmdOrCtrl`: Command on macOS, Control elsewhere).
+ * The system roles (`about`, `quit`, `undo`, `copy`, `togglefullscreen`, `minimize`, `front`
+ * and so on) are the system's own items; `zoomIn`, `zoomOut` and `resetZoom` zoom the page;
+ * `appMenu`, `fileMenu`, `editMenu`, `viewMenu` and `windowMenu` are whole menus. On macOS
+ * the first menu is the app menu. Edit shortcuts reach the focused node as keys first.
+ */
+export function setApplicationMenu(template) {
+  dropMenu("app");
+  const lines = [];
+  packMenu(template ?? [], lines, "app");
+  return shellCall(7, [lines.join("\n")]).then(() => undefined);
+}
+
+let contextMenuClosed = null;
+
+function closeContextMenu() {
+  dropMenu("context");
+  const closed = contextMenuClosed;
+  contextMenuClosed = null;
+  closed?.();
+}
+
+/**
+ * Opens a native context menu at `x`, `y` (CSS pixels in the window, a `MouseEvent`'s
+ * `clientX`/`clientY`), as Electron's `menu.popup()`. Items are as `setApplicationMenu`'s.
+ * Resolves when the menu closes, with or without a choice, to `true`; or at once to `false`
+ * when the system draws no context menus (Linux, the browser) and the app should draw its own.
+ */
+export function showContextMenu(template, { x = 0, y = 0 } = {}) {
+  closeContextMenu();
+  const lines = [];
+  packMenu(template ?? [], lines, "context");
+  const zoom = appWindow.zoomFactor || 1;
+  return shellCall(8, [x * zoom, y * zoom, lines.join("\n")]).then((shown) => {
+    if (shown !== 1) {
+      dropMenu("context");
+      return false;
+    }
+    return new Promise((resolve) => (contextMenuClosed = () => resolve(true)));
+  });
+}
+
+/** Puts `text` on the app's dock or taskbar icon (an unread count); `""` takes it off. */
+export function setBadge(text) {
+  return shellCall(9, [String(text ?? "")]).then((shown) => shown === 1);
+}
+
+/** Shows progress from 0 to 1 on the app's dock or taskbar icon; a negative number takes it off. */
+export function setProgress(fraction) {
+  return shellCall(10, [Number(fraction)]).then((shown) => shown === 1);
+}
+
+/** Opens `url` with the system's handler: a web page in the default browser, `mailto:` in the mail app. */
+export function openExternal(url) {
+  return shellCall(11, [String(url)]).then((opened) => opened === 1);
+}
+
+/** Shows the file or folder at `path` selected in Finder, Explorer or the file manager. */
+export function showItemInFolder(path) {
+  return shellCall(12, [String(path)]).then((shown) => shown === 1);
+}
+
+/**
+ * Drags the files at `paths` out of the window, as Electron's `webContents.startDrag`, so
+ * Finder, a mail draft or a terminal can take them. Call it from a `pointerdown` or
+ * `pointermove` listener while the button is down. Resolves to whether the drag started
+ * (macOS and Windows drag files out; Linux and the browser do not).
+ */
+export function startFileDrag(paths) {
+  const list = (Array.isArray(paths) ? paths : [paths]).map(String).filter(Boolean);
+  return shellCall(13, [list.join("\n")]).then((started) => started === 1);
+}
+
+const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
+
+function zoomStep(direction) {
+  const now = appWindow.zoomFactor;
+  if (direction > 0) return ZOOM_STEPS.find((step) => step > now + 0.001) ?? now;
+  return ZOOM_STEPS.findLast((step) => step < now - 0.001) ?? now;
+}
+
+/**
+ * The window the app runs in. `fullScreen` and `zoomFactor` (the page zoom, as Electron's
+ * `webFrame.getZoomFactor()`; Mod with `=`, `-` and `0` change it too) are current, and
+ * `fullscreenchange` and `zoomchange` say when they change. The title bar is the app's
+ * configuration: a transparent one, with the window controls placed in it, comes from
+ * `TitleBar.transparent` in its `tasks.silk`.
+ */
+class AppWindow {
+  fullScreen = false;
+  zoomFactor = 1;
+  #listeners = new Map();
+
+  setFullScreen(on) {
+    if (!!on !== this.fullScreen) shellCall(14, [0]);
+  }
+
+  toggleFullScreen() {
+    shellCall(14, [0]);
+  }
+
+  minimize() {
+    shellCall(14, [1]);
+  }
+
+  /** Shows the window and brings it to the front with keyboard focus. */
+  focus() {
+    shellCall(14, [2]);
+  }
+
+  show() {
+    shellCall(14, [2]);
+  }
+
+  hide() {
+    shellCall(14, [3]);
+  }
+
+  setTitle(title) {
+    shellCall(14, [4, String(title)]);
+  }
+
+  /** Zooms the page, from 0.25 to 5. Resolves to the zoom now. */
+  setZoomFactor(zoom) {
+    return shellCall(15, [Math.min(5, Math.max(0.25, Number(zoom) || 1))]).then((now) => {
+      if (now !== this.zoomFactor) {
+        this.zoomFactor = now;
+        this._fire("zoomchange", { zoomFactor: now });
+      }
+      return now;
+    });
+  }
+
+  getZoomFactor() {
+    return this.zoomFactor;
+  }
+
+  isFullScreen() {
+    return this.fullScreen;
+  }
+
+  addEventListener(type, listener) {
+    let list = this.#listeners.get(type);
+    if (!list) this.#listeners.set(type, (list = []));
+    if (!list.includes(listener)) list.push(listener);
+  }
+
+  removeEventListener(type, listener) {
+    const list = this.#listeners.get(type);
+    const index = list ? list.indexOf(listener) : -1;
+    if (index >= 0) list.splice(index, 1);
+  }
+
+  _fire(type, detail) {
+    const event = { type, target: this, ...detail };
+    for (const listener of (this.#listeners.get(type) ?? []).slice()) {
+      try {
+        listener.call(this, event);
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  }
+}
+
+export const appWindow = new AppWindow();
+
 const webViews = new Map();
 let nextWebView = 0;
 let nextWebRequest = 0;
@@ -4093,7 +4996,7 @@ export class WebView {
   }
 
   _ask(name, ...fields) {
-    if (this._closed || !host.webViews) return Promise.reject(new Error("the web view is closed"));
+    if (this._closed || typeof host.shell !== "function") return Promise.reject(new Error("the web view is closed"));
     return new Promise((resolve, reject) => {
       const request = webRequest(resolve, reject);
       this._command(name, request, ...fields);
@@ -4191,7 +5094,7 @@ export function createWebView(node, options = {}) {
  * one): `cookies` (cookies and site storage) and `cache`.
  */
 export function clearWebViewData({ profile = "", cookies = true, cache = true } = {}) {
-  if (!host.webViews) return Promise.resolve();
+  if (typeof host.shell !== "function") return Promise.resolve();
   return new Promise((resolve) => {
     const request = ++nextWebRequest;
     dataClears.set(request, resolve);
@@ -4281,4 +5184,5 @@ function webViewEvent(id, code, text, bytes) {
 
 export function quit(code = 0) {
   if (typeof host.quit === "function") host.quit(code);
+  else shellCall(45, [String(code)]);
 }

@@ -143,6 +143,7 @@ __ui.advance = function (now, frame = true) {
 };
 __ui.send = function (kind, target, x, y, extra) {
   const prevent = typeof __ui.dispatch === "function" && __ui.dispatch(kind, target, x, y, extra);
+  __ui.takeError?.();
   __ui.flush();
   return !!prevent;
 };
