@@ -175,3 +175,20 @@ taskset -c 2 vel task timings all both > my-compile.csv
 ```
 
 The newer webfonts, CRDT text and SilkUI benchmarks run under `all` and are outside this historical snapshot.
+
+## PNG packages and color conversion
+
+[Packed pixel benchmark](codec_cpu.vel) compares the original `83b3fce` interfaces with the standalone PNG, RGBA and display decoding packages. Build the same driver in each checkout with compiler `28a5f68`, `-O3` and `--root .`. Add `--cfg translucent` for the alpha sweep. The test verifies every output pixel, including all 256 alpha values in that sweep. The Linux timer measures 48 encodes and 48 decodes of 256 × 128 pixels per process, using caller-provided buffers. These measurements exclude the new allocating entry points.
+
+Each row reports medians over 21 alternating launch pairs pinned to CPU 2. Percentages are medians of the within-pair changes. An initial LLVM opaque decode measurement of +8.9% led to a dedicated RGBA8 loop. The updated encoder uses the standard CRC implementation.
+
+| Samples | Operation | Backend | Previous CPU ms | Current CPU ms | Change |
+|---|---|---|---:|---:|---:|
+| Opaque | Encode | Direct | 66.409 | 27.273 | −57.2% |
+| Opaque | Decode | Direct | 37.887 | 16.215 | −48.3% |
+| Opaque | Encode | LLVM | 61.790 | 43.500 | −31.5% |
+| Opaque | Decode | LLVM | 43.583 | 33.858 | −24.3% |
+| Alpha sweep | Encode | Direct | 74.711 | 42.865 | −44.3% |
+| Alpha sweep | Decode | Direct | 39.311 | 24.340 | −37.9% |
+| Alpha sweep | Encode | LLVM | 71.465 | 53.573 | −29.4% |
+| Alpha sweep | Decode | LLVM | 40.795 | 35.570 | −11.7% |

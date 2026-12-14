@@ -94,7 +94,7 @@ are separate from the offline suite.
 | [tailwind](tailwind/) | Offline utility generation and a pinned CLI downloader, builder and watcher |
 | [css](css/) | Selectors, cascade layers, media queries, variables, CSSOM, Typed OM, colors, lengths, math and layout conversion |
 | [graphics](graphics/) | Geometry, compositing, blending, filters, PNG encoding, texture atlas management, UI scenes, editor and [native renderer](graphics/ui_renderer/) |
-| [codec](codec/), [RGBA](rgba_image/), [PNG](png_codec/) and [JPEG](jpeg/) | PNG, Adam7, APNG first frames, sequential and progressive JPEG, EXIF orientation and ICC conversion |
+| [codec](codec/), [sRGB decoding](image_codec/), [RGBA](rgba_image/), [PNG](png_codec/) and [JPEG](jpeg/) | PNG, Adam7, APNG first frames, sequential and progressive JPEG, EXIF orientation and ICC conversion |
 | [compression](compression/) | DEFLATE, zlib, gzip, Brotli, Zstandard, CRC-32 and Adler-32 |
 | [native_compression](native_compression/) | Streaming zlib, gzip, raw DEFLATE, Brotli and Zstandard, dictionaries and background jobs |
 | [gpu](gpu/) | Dawn WebGPU, X11 surfaces, readback, compute, indexed rendering and streaming passes |

@@ -32,7 +32,9 @@ export function readBoxes(input) {
     if ('percent' in v) return 'calc('+(v.length||0)+'px + '+v.percent*100+'%)';
     if ('length' in v) return v.length+'px';
     if ('fr' in v) return v.fr+'fr';
-    if ('span' in v) return 'span '+v.span;
+    if ('names' in v) return '['+v.names.join(' ')+']';
+    if ('span' in v) return 'span '+v.span+(v.name?' '+v.name:'');
+    if ('line' in v) return v.line+(v.name?' '+v.name:'');
     if ('minmax' in v) return 'minmax('+v.minmax.map(t=>value(t)).join(',')+')';
     if ('repeat' in v) return 'repeat('+v.repeat.count+','+value(v.repeat.tracks)+')';
     return '';
@@ -55,6 +57,11 @@ export function readBoxes(input) {
     }
     for (const [name,v] of Object.entries(n.style)) {
       if (name.endsWith('Safety')) continue;
+      if (name==='gridTemplateAreas') {
+        el.style.gridTemplateAreas=v.map(row=>'"'+row.join(' ')+'"').join(' ');
+        if (!el.style.gridTemplateAreas) return null;
+        continue;
+      }
       if (['inset','border','padding','margin'].includes(name)&&typeof v==='object'&&
           !Array.isArray(v)&&!('length' in v)&&!('percent' in v)) {
         for (const [edge,k] of Object.entries(v)) {

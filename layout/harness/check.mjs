@@ -74,6 +74,14 @@ function smoke() {
     node(0,{display:'flex',width:100,height:20,marginTop:50}),
     node(1,{position:'absolute',width:10,height:40,alignSelf:'center',alignSelfSafety:'safe'}));
   assert.equal(invoke(flexStatic).result.sources[2].rects[0].y,40);
+  const named=doc(node(null,{display:'grid',width:60,gridTemplateColumns:[{names:['left']},20,40],
+    gridTemplateRows:[15],gridTemplateAreas:[['first','body']]}),node(0,{gridColumnStart:'body',gridColumnEnd:'body'}));
+  assert.equal(invoke(named).result.sources[1].x,20);
+  const rename={set:[{node:0,style:{...named.nodes[0].style,gridTemplateAreas:[['body','first']]}}]};
+  for (const retain of ['copy','fresh','in-place']) {
+    const moved=invoke({...named,updates:{retain,iterations:1,cycle:[rename]}}).result.sources[1];
+    assert.deepEqual([moved.x,moved.width],[0,20]);
+  }
   const promoted=doc(node(null,{display:'flex',width:100}),node(0,{display:'contents',padding:30}),
     node(1,{width:20,height:10}),node(1,{display:'none'}),node(0,{width:15,height:20}));
   const boxes=invoke(promoted).result;

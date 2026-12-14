@@ -73,3 +73,9 @@ for mode in static shared shared static; do
   "$d/c-$mode"
 done
 ```
+
+## Compute command recording
+
+[The compute driver](compute/main.vel) checks the staging buffer after each batch of 256 single-workgroup increments. It prints the pass mode (0 for one pass per dispatch and 1 for a shared pass) and elapsed recording time in nanoseconds. Submission, readback and wait time are excluded. From `gpu/bench/compute`, run `vel run --backend=direct -O3` and repeat with LLVM.
+
+Linux SwiftShader and compiler `28a5f68`, two warmup pairs and 15 alternating measured pairs gave median recording times of 231.4 → 76.7 µs on Direct and 279.1 → 83.5 µs on LLVM. Median within-pair elapsed time fell by 66.6% and 67.0%. These measurements cover CPU command construction. GPU execution depends on the adapter and workload.

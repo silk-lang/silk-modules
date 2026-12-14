@@ -109,6 +109,24 @@ For one repeated track, `box.style` accepts integer, `auto-fill` and `auto-fit` 
 
 A failing parse returns `.None` and leaves the cursor unchanged. Unused storage may have changed. The helper limits the starting cursor to 65,279. The simpler `box.tracks` returns the expanded length of a fixed list and rejects automatic repetition because the result needs template metadata.
 
+For named lines and rectangular `grid-template-areas`, use
+`box.styleWithTracks` for the grid and load its cascade into a reusable
+`box.GridNames` index. After parsing each item, resolve it before appending.
+
+```vel
+names: box.GridNames = {};
+if (!names.load(&parent)) return false;
+s := box.style(&child, &metrics);
+if (box.requiresGridNames(&s) && !names.place(&child, &mut s)) return false;
+```
+
+Keep the parent declaration strings alive through placement. The item stores
+signed line numbers, so layout no longer needs the index. Re-resolve the items
+after changing the parent template. The index accepts fixed repetitions,
+signed occurrences, named spans and area edge aliases. It supports 256 name
+entries across both axes, including four per named area. Named automatic
+repetition, escaped identifiers and subgrid are unsupported.
+
 [Grid tests](grid_tests.vel) compare [107 adapted upstream fixtures](grid_cases.vel) from [css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout/tests/fixtures/spec) with parent-relative box geometry. They also check resizing, capacity limits and recovery.
 
 ## Boundaries

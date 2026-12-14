@@ -48,3 +48,9 @@ For other native window systems, `waylandSurface(display,surface)`,
 host handles. Keep these objects alive until the GPU surface is released.
 [The optional window demo](../../window/bridge/README.md) shows dispatch
 based on the native surface kind. Only Xlib presentation has been exercised.
+
+## Compute passes
+
+Inside an active command encoder, call `beginComputePass()` to reuse a pipeline and bind groups across dispatches. Its exclusive borrow ends when the owned pass goes out of scope, including early returns. Set the pipeline and any bind groups, then call `dispatchWorkgroups(x,y,z)` or `dispatchWorkgroupsIndirect(buffer, offset)`. The latter requires a four-byte aligned offset and three consecutive u32 counts in a buffer with Indirect usage. For a single operation the existing `Device.dispatch` shortcut is still available.
+
+Command encoders now expose `clearBuffer` for aligned CopyDst ranges. Command, render and compute encoders support debug groups, markers and labels. Balance each push with a pop. Both pass types support clearing a binding and setting aligned immediate data on pipelines configured for it. The [native sample](../main.vel) checks indirect offsets and buffer usage and reads back all four results. The [compute benchmark](../bench/compute/) compares shared passes with single dispatches.

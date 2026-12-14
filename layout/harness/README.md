@@ -72,7 +72,10 @@ to the nearest ancestor box. Switching to or from `contents` rebuilds those
 links. A hidden subtree generates no boxes.
 Supported inputs include block, flex and grid boxes, dimensions in px or
 `{"length": 5, "percent": 0.25}`, grid tracks, fixed intrinsic measurements,
-natural dimensions and used scroll offsets. The optional top-level `scrollbars`
+natural dimensions and used scroll offsets. Grid templates accept bracketed
+line names as `{"names":["a","b"]}` and rectangular `gridTemplateAreas` as
+arrays of rows of names or dots. A named reference can be a bare name,
+`{"line":-2,"name":"a"}` or `{"span":2,"name":"b"}`. The optional top-level `scrollbars`
 object supplies `auto` and `thin` metrics with numeric `horizontal` and
 `vertical` thicknesses and optional `overlay`, `horizontalOnTop` and
 `verticalOnLeft` flags. The adapter resolves gutter feedback after layout.
@@ -97,11 +100,11 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 454 of 1,027 upstream spec and browser inputs.
-All 454 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 257 match and 453 are
-unsupported. Live Chromium comparisons match 185 of 317 fixtures, differ for
-one and exclude 131. For `grid-absolute-static-fixed-content`, the same input
+The current native adapter accepts 478 of 1,027 upstream spec and browser inputs.
+All 478 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 269 match and 441 are
+unsupported. Live Chromium comparisons match 197 of 317 fixtures, differ for
+one and exclude 119. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with a child of the requested size.
@@ -109,8 +112,7 @@ Resource fixtures and custom baselines need an independent browser
 representation and remain excluded.
 
 The harness emits one box and one fragment per visible element. It does not
-implement text profiles, inline splitting, fragmentation, subgrid, named grid
-lines or non-horizontal writing modes. Natural and
+implement text profiles, inline splitting, fragmentation, subgrid or non-horizontal writing modes. Natural and
 measured content have simplified sizing. Baselines, scrollable overflow,
 absolute placement, margin collapse and intrinsic sizing remain incomplete.
 The CLI inherits the layout engine's bounds on depth and grid tracks.

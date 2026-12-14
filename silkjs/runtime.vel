@@ -2,7 +2,7 @@
 // stack stores call arguments in place. Only captured frames outlive calls.
 import typed
 import big as integers
-import bytecode { Bytecode, FunctionCode, Op }
+import bytecode { Bytecode, FunctionCode, Op, PROTOTYPE_LITERAL }
 import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, nan, infinity, numeric, units }
 import lexer { Lexer }
 import parser { Parser }
@@ -229,7 +229,7 @@ struct Provider<'a> {
 }
 
 
-fn execute(vm: &mut VM, f: &FunctionCode, frame: usize) -> Result<Value, AllocError>;
+fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame) -> Result<Value, AllocError>;
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError>;
 fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>;
 
@@ -852,6 +852,12 @@ fn exactInteger(vm: &mut VM, v: Value) -> Result<Value,AllocError> {
 }
 
 fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError> {
+  if (a.tag == .Number && b.tag == .Number) {
+    if (op == 38) return .Ok(number((f64)(i32)(uint32(a.number) & uint32(b.number))));
+    if (op == 124) return .Ok(number((f64)(i32)(uint32(a.number) | uint32(b.number))));
+    if (op == 43) return .Ok(number(a.number+b.number));
+    if (op == 45) return .Ok(number(a.number-b.number));
+  }
   if (op == 60) op = tok.TOK_LT;
   if (op == 62) op = tok.TOK_GT;
   if (op == tok.TOK_IN) {
@@ -1486,7 +1492,9 @@ fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
   base := vm.locals.len();
   frame := vm.frames.len();
   data: Frame = { parent, base, receiver, args, argc, false, 0, f.slots };
-  try vm.frames.push(data);
+  // The caller keeps the frame snapshot on its own stack. Only push to
+  // the VM pool if an instruction in this routine could retain the frame.
+  if (!f.transient) try vm.frames.push(data);
   if (f.directArgs && f.selfSlot == NO_NODE && f.params == f.slots && argc >= f.params) {
     try vm.locals.pushSlice(vm.stack.asSlice()[args..args+f.params]);
   } else {
@@ -1502,9 +1510,10 @@ fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
       }
     }
   }
-  result := try execute(vm, f, frame);
+  result := try execute(vm, f, frame, &data);
   vm.stack.truncate(height);
-  if (vm.frames.len() == frame + 1 && !vm.frames.asSlice()[frame].retained && frame != 0) {
+  if (f.transient && vm.frames.len() == frame) vm.locals.truncate(base);
+  else if (!f.transient && vm.frames.len() == frame + 1 && !vm.frames.asSlice()[frame].retained && frame != 0) {
     vm.frames.truncate(frame);
     vm.locals.truncate(base);
   }
@@ -1536,6 +1545,26 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   if (vm.depth >= 128) return .Ok(vm.fail(.Limit));
   if (callee.tag != .Function && callee.tag != .Native) return .Ok(vm.fail(.TypeError));
   vm.depth++;
+  // Ordinary synchronous calls do not need the constructor, bound
+  // receiver, async or class setup below. Save the routine by value
+  // before calling out, since a debugger can append new routines.
+  if (callee.tag == .Function && !construct && vm.fault == .None) {
+    obj := &vm.objects.asSlice()[callee.id];
+    if (obj.function != NO_NODE) {
+      f := vm.program.functions()[obj.function];
+      if ((f.flags & (ast.GENERATOR | ast.ASYNC)) == 0 && !f.classInitializer) {
+        parent := obj.env;
+        if (f.arrow) receiver = vm.frames.asSlice()[parent].receiver;
+        else if (nullish(receiver) && (f.flags & ast.STRICT) == 0) receiver = vm.global;
+        oldHome := vm.home;
+        vm.home = obj.home.value();
+        result := frameCall(vm,&f,parent,receiver,args,argc,callee);
+        vm.home = oldHome;
+        vm.depth--;
+        return result;
+      }
+    }
+  }
   result := undefined();
   if (callee.tag == .Native) result = try nativeCall(vm, callee, receiver, args, argc, construct);
   else if (vm.objects.asSlice()[callee.id].function == NO_NODE) {
@@ -1825,12 +1854,11 @@ fn importMeta(vm: &mut VM, id: u32) -> Result<Value,AllocError> {
   return .Ok(meta);
 }
 
-fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
+fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
   completion := undefined();
   arguments := undefined();
-  local := vm.frames.asSlice()[frame];
   environment := frame;
   while (pc < f.end) {
     if (vm.steps >= vm.limit) return .Ok(vm.fail(.Limit));
@@ -1842,7 +1870,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, handlerBase: usize,
     x := inst.x;
     y := inst.y;
     out: Value = {};
-    if (op == Op.Load && y == 0 && environment == frame && local.shadow == 0) {
+    if (((op == Op.Load && y == 0) || (op == Op.LoadField && mode == 0)) && environment == frame && local.shadow == 0) {
       // The common case is a local read in the current activation.
       // Keep TDZ and imported live bindings on the checked path.
       idx := local.base + (x & 0x3fffffffU);
@@ -1850,7 +1878,11 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, handlerBase: usize,
       out = vm.locals.asSlice()[idx];
       if (out.tag == .Binding) out = vm.unbox(out);
       else if (out.tag == .Uninitialized) out = (x & 0x80000000U) != 0 ? vm.fail(.ReferenceError) : undefined();
-      else if (vm.fault == .None && pc < f.end && vm.steps < vm.limit) {
+      if (op == Op.LoadField && vm.fault == .None) {
+        key: Value = { Tag.String, y, 0.0 };
+        out = try read(vm,out,key,false);
+      }
+      if (vm.fault == .None && pc < f.end && vm.steps < vm.limit) {
         next := vm.program.instructions.asSlice()[pc];
         if (next.op == Op.Load && next.y == 0) {
           index := local.base + (next.x & 0x3fffffffU);
@@ -1864,6 +1896,44 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, handlerBase: usize,
             pc++;
             continue;
           }
+        } else if (next.op == Op.Binary && next.y != 0 &&
+                   (next.mode == tok.TOK_STRICT_EQ || next.mode == tok.TOK_STRICT_NEQ)) {
+          // A strict comparison with a literal can't run user code.
+          // Count every instruction, including any conditional jump.
+          right := vm.program.constants()[next.y-1];
+          yes := (next.mode == tok.TOK_STRICT_NEQ) != same(out,right);
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          if (next.x != 0) {
+            if (!yes) pc = next.x;
+            continue;
+          }
+          out = boolean(yes);
+          if (pc < f.end && vm.steps < vm.limit) {
+            jump := vm.program.instructions.asSlice()[pc];
+            if (jump.op == Op.FalseJump || jump.op == Op.TrueJump) {
+              vm.steps++;
+              vm.offset = jump.source;
+              pc = yes == (jump.op == Op.TrueJump) ? jump.x : pc+1;
+              continue;
+            }
+            if (jump.op == Op.ShortCircuit && jump.y == 0 && jump.mode != tok.TOK_DOUBLE_QUESTION_MARK) {
+              vm.steps++;
+              vm.offset = jump.source;
+              if (yes != (jump.mode == tok.TOK_LOR)) { pc++; continue; }
+              pc = jump.x;
+            }
+          }
+        } else if (next.y == 0 && (next.op == Op.Init ||
+                   (next.op == Op.Store && next.mode != 0 && (next.x & 0xc0000000U) == 0))) {
+          index := local.base + (next.x & 0x3fffffffU);
+          if (index >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+          vm.locals.asMutSlice()[index] = out;
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          continue;
         } else if (next.op == Op.Return && vm.handlers.len() == handlerBase) {
           vm.steps++;
           vm.offset = next.source;
@@ -1887,6 +1957,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, handlerBase: usize,
       slot := x & 0x3fffffffU;
       idx := local.base + slot;
       if (y != 0 || environment != frame || local.shadow != 0) {
+        if (y != 0 && cursor == frame) { cursor = local.parent; y--; }
         while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
         env := &vm.frames.asSlice()[cursor];
         idx = env.shadow == 0 ? env.base + slot : location(vm, env, slot);
@@ -2138,6 +2209,15 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, handlerBase: usize,
       key := x != 0 ? item(.String,x-1) : stack[base+1];
       obj := implicit ? local.receiver : stack[base];
       vm.stack.truncate(op == Op.Define ? base+1 : base);
+      if (op == Op.Define && mode == PROTOTYPE_LITERAL) {
+        if (reference(out) || out.tag == .Null || out.tag == .Native)
+          vm.objects.asMutSlice()[obj.id].proto = link(out);
+        continue;
+      }
+      // Literal definitions must not call a setter inherited from an
+      // earlier __proto__ initializer.
+      if (op == Op.Define && mode == 0 && obj.tag == .Object &&
+          vm.objects.asSlice()[obj.id].proto.tag != .Undefined) mode = 16384;
       try assign(vm, obj, key, out, op == Op.Define ? mode : 0);
       if ((op == Op.Define || (mode & 2) != 0) && vm.fault == .None) continue;
     } else if (op == Op.Delete || op == Op.UpdateField) {
@@ -3390,14 +3470,14 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
 
 // The wrapper also runs on return and uncaught throw. Limit and internal
 // VM failures must not execute more script.
-fn execute(vm: &mut VM, f: &FunctionCode, frame: usize) -> Result<Value, AllocError> {
+fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame) -> Result<Value, AllocError> {
   // Activation boundaries partition reusable stacks. A nested call cannot
   // consume its caller's catch handlers, iterators or using declarations.
   handlerBase := vm.handlers.len();
   resourceBase := vm.resources.len();
   oldStrict := vm.strict;
   vm.strict = (f.flags & ast.STRICT) != 0;
-  outcome := instructions(vm, f, frame, handlerBase, resourceBase);
+  outcome := instructions(vm, f, frame, local, handlerBase, resourceBase);
   vm.strict = oldStrict;
   vm.handlers.truncate(handlerBase);
   result := match outcome {
@@ -3453,7 +3533,8 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
     // Initialize declarations for the entire graph before running a body.
     f := vm.program.functions()[vm.program.modules()[i].routine];
     f.end = vm.program.modules()[i].body;
-    try execute(vm, &f, i);
+    local := vm.frames.asSlice()[i];
+    try execute(vm, &f, i, &local);
     if (vm.fault != .None) return .Ok(false);
   }
   return .Ok(true);
@@ -3487,7 +3568,8 @@ fn evaluate(vm: &mut VM, moduleId: u32, depth: usize) -> Result<Value, AllocErro
     f := vm.program.functions()[vm.program.modules()[moduleId].routine];
     f.start = vm.program.modules()[moduleId].body;
     height := vm.stack.len();
-    value := try execute(vm, &f, moduleId);
+    local := vm.frames.asSlice()[moduleId];
+    value := try execute(vm, &f, moduleId, &local);
     if (moduleId == vm.program.entry) vm.completion = value;
     vm.stack.truncate(height);
   }

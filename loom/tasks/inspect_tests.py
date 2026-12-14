@@ -108,7 +108,34 @@ def main(path, mode=None):
             frame = command("stats")["frame"]
             time.sleep(1)
             assert frame == command("stats")["frame"], "idle app drew more frames"
-            print("Embedded DevTools passed",mode,"isolation, idle and screenshot checks")
+            # A remote Program view must wake the idle app, preserve its
+            # own node ids, and route restore actions back to the journal.
+            topic = "silk-ui.view.program"
+
+            def panel(seq):
+                batch = json.loads(stream.readline())
+                assert batch["event"] == topic and batch["format"] == 1, batch
+                assert batch["seq"] == seq and batch["reset"] == (seq == 1)
+                assert batch["frame"] > frame
+                return batch["mutations"]
+
+            def action(target):
+                event = dict(kind="click", target=target, path=[1, target])
+                return command("viewEvents", topic=topic, events=[event])["queued"]
+
+            assert action(11) == 0
+            command("subscribe", topics=[topic])
+            initial = panel(1)
+            assert any(m["op"] == "listeners" and m["id"] == 11 for m in initial)
+            assert action(11) == 1
+            delta = panel(2)
+            assert any(m["op"] == "text" and m["value"] == "Return here" for m in delta)
+            assert action(4) == 1
+            panel(3)
+            command("unsubscribe", topics=[topic])
+            assert action(11) == 0
+            wait("Task 4", False)
+            print("Embedded DevTools passed",mode,"isolation, idle, screenshot and replay checks")
             return
         command("click", role="button", name="Done", exact=True)
         wait("Buy milk", False)

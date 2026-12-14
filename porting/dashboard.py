@@ -1,4 +1,4 @@
-"""Build a self-contained searchable source and public declaration inventory."""
+"""Build a self-contained searchable source, public declaration and test inventory."""
 import argparse
 import csv
 from collections import defaultdict
@@ -9,12 +9,16 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("sources", type=Path)
 parser.add_argument("declarations", type=Path)
 parser.add_argument("output", type=Path)
+parser.add_argument("--tests", type=Path, help="optional CSV from porting/test_cases.py")
 args = parser.parse_args()
 
 
-def read(path):
+def read(path, required=()):
     with path.open(encoding="utf-8", newline="") as stream:
-        return list(csv.DictReader(stream))
+        reader = csv.DictReader(stream)
+        if not set(required).issubset(reader.fieldnames or ()):
+            parser.error(f"missing test inventory columns in {path}")
+        return list(reader)
 
 
 catalog = read(Path(__file__).with_name("catalog.csv"))
@@ -33,15 +37,45 @@ if sum(len(row[-1]) for row in data) != len(sources):
 if sum(len(file[-1]) for row in data for file in row[-1]) != len(decl):
     parser.error("the declaration list and source inventory disagree")
 
+if args.tests:
+    from test_cases import FIELDS
+
+    tests = read(args.tests, FIELDS)
+    source = {row["silk_file"]: row for row in sources}
+    seen = set()
+    by_file = defaultdict(list)
+    suites = {}
+    stems = {}
+    for case in tests:
+        file, manifest = case["silk_file"], case["source_manifest"]
+        if file not in source or any(source[file][key] != case[key] for key in
+                                    ("package", "source_manifest", "vel_directories")):
+            parser.error(f"test and source inventories disagree for {file}")
+        if not all(case[key] is not None for key in FIELDS) or not case["line"].isdecimal() or not case["name"]:
+            parser.error(f"incomplete test entry for {file}")
+        line = int(case["line"])
+        if line < 1 or (file, line) in seen:
+            parser.error(f"invalid or duplicate test location {file}:{line}")
+        seen.add((file, line))
+        if (suites.setdefault(manifest, case["test_files"]) != case["test_files"] or
+                stems.setdefault(file, case["same_file_stem"]) != case["same_file_stem"]):
+            parser.error(f"inconsistent Vel test locations for {file}")
+        by_file[file].append([line, case["name"], case["same_name_locations"], case["suffix_locations"]])
+    for row in data:
+        for item in row[-1]:
+            item.extend([by_file[item[0]], stems.get(item[0], "")])
+        row.append(suites.get(row[1], ""))
+
+
 html = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Silk to Vel · Port inventory</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f6f7f5;color:#182722;font:15px/1.5 system-ui,sans-serif}
+*{box-sizing:border-box}[hidden]{display:none!important}#views{margin-bottom:14px}#out{overflow-wrap:anywhere}select,input{max-width:100%}body{margin:0;background:#f6f7f5;color:#182722;font:15px/1.5 system-ui,sans-serif}
 main{width:min(1140px,94%);margin:38px auto}h1{font-size:clamp(28px,5vw,46px);margin:0;letter-spacing:-.04em}
 p{margin:6px 0 16px;max-width:90ch}small,.dim{color:#51605e}button,input,select{font:inherit;color:inherit;background:white;border:1px solid #c5d0ca;border-radius:8px;padding:8px 13px}
 button{cursor:pointer}button[aria-pressed=true]{background:#154f43;color:white;border-color:#154f43}
-nav,section{display:flex;flex-wrap:wrap;gap:8px;align-items:center}section{margin:16px 0}input{flex:1;min-width:220px}
+nav,section{display:flex;flex-wrap:wrap;gap:8px;align-items:center}section{margin:16px 0}input{flex:1;min-width:min(220px,100%)}
 summary{cursor:pointer;overflow-wrap:anywhere}summary:hover,a:hover{color:#087362}
 #out>details{background:white;border:1px solid #dee4e0;border-radius:10px;padding:13px 15px;margin-bottom:8px}
 .tag{display:inline-block;font-size:12px;padding:2px 9px;margin:0 10px 0 0;border-radius:4px;color:#444d55;background:#eef0f4}
@@ -54,66 +88,130 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <main><small>SILK MODULES · f87d615</small><h1>Port inventory</h1>
 <p>TOTALS</p>
 <p>A partial port has a Vel counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned Silk source.</p>
+<nav id="views" aria-label="Inventory view" hidden><button id="declarations">Public declarations</button><button id="tests">Silk tests</button></nav>
 <nav id="filters" aria-label="Package types"></nav>
 <section><input type="search" id="search" aria-label="Search" placeholder="Find a package, source path or declaration">
 <select id="order" aria-label="Sort"><option>Most Silk files</option><option>Most declarations</option><option>Package name</option></select>
-<label><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
+<select id="locations" aria-label="Vel test locations" hidden>
+<option value="all">All tests</option><option value="exact">Same function name</option>
+<option value="suffix">Test suffix removed</option><option value="stem">Same file stem</option>
+<option value="none">No function or file name candidate</option><option value="no-suite">No mapped Vel test file</option></select>
+<label id="missingLabel"><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
 <p class="dim" id="count" aria-live="polite"></p>
-<p class="dim">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
+<p class="dim" id="testNote" hidden>Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
+<p class="dim" id="declarationNote">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
 <div id="out"></div></main>
 <script>
 const data=DATA;
+const hasTests=data.some(row=>row.length>6);
 const $=id=>document.getElementById(id);
 const el=(tag,txt,cls)=>{let n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n};
-function link(path,line){let n=el('a',line?'L'+line:path);n.href='https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/'+path+(line?'#L'+line:'');n.target='_blank';n.rel='noopener';return n}
-let selected='all';
+function link(path,line){
+ const n=el('a',line?'L'+line:path);
+ n.href='https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/'+path.split('/').map(encodeURIComponent).join('/')+(line?'#L'+line:'');
+ n.target='_blank';n.rel='noopener';return n
+}
+let selected='all',tests=false;
 for(let s of ['all',...new Set(data.map(row=>row[3]))]){
- let b=el('button',s[0].toUpperCase()+s.slice(1)+'  '+data.filter(r=>s==='all'||r[3]===s).length);
+ let b=el('button');
  b.dataset.status=s;b.onclick=()=>{selected=s;update()};$('filters').append(b)
+}
+function view(showTests){
+ tests=showTests;
+ for(const b of $('filters').children){
+  const s=b.dataset.status;
+  const n=data.filter(r=>(s==='all'||r[3]===s)&&(!tests||r[5].some(file=>file[2].length))).length;
+  b.textContent=s[0].toUpperCase()+s.slice(1)+'  '+n;
+ }
+ $('declarations').setAttribute('aria-pressed',!tests);
+ $('tests').setAttribute('aria-pressed',tests);
+ $('missingLabel').hidden=tests;$('locations').hidden=!tests;
+ $('declarationNote').hidden=tests;$('testNote').hidden=!tests;
+ $('order').options[1].textContent=tests?'Most tests':'Most declarations';
+ $('search').placeholder=tests?'Find a package, test or source path':'Find a package, source path or declaration';
+ update()
+}
+function matchesLocation(row,stem,suites){
+ switch($('locations').value){
+  case 'exact':return !!row[2];
+  case 'suffix':return !!row[3];
+  case 'stem':return !!stem;
+  case 'none':return !row[2]&&!row[3]&&!stem;
+  case 'no-suite':return !suites;
+  default:return true;
+ }
+}
+function table(file,entries){
+ const t=el('table'),h=el('tr');
+ h.append(el('th',tests?'Silk test':'Silk declaration'),el('th',tests?'Vel function locations':'Vel candidates'));t.append(h);
+ for(let row of entries){
+  const tr=el('tr'),l=el('td'),right=el('td',undefined,'dim');
+  l.append(link(file,row[0]),el('code',' '+(tests?row[1]:row[1]+' '+row[2])));
+  if(tests){
+   if(row[2])right.append(el('div','Same name · '+row[2]));
+   if(row[3])right.append(el('div','Test suffix removed · '+row[3]));
+   if(!row[2]&&!row[3])right.textContent='No function name candidate'
+  }else right.textContent=row[3]||'No same-name candidate';
+  tr.append(l,right);t.append(tr)
+ }
+ return t
+}
+function label(n,plural){return n+' '+(String(n)==='1'?plural.slice(0,-1):plural)}
+function groupFor(r,unit){
+ const group=el('details'),head=el('summary');
+ head.append(el('span',r.s,'tag '+r.s),el('b',r.name),el('span',label(r.files.length,'files')+' · '+label(r.n,unit),'meta'));
+ group.append(head);
+ group.ontoggle=()=>{
+  if(!group.open||group.children.length>1)return;
+  const a=el('article');group.append(a);a.append(link(r.path),el('p',r.dirs?'Vel directories · '+r.dirs:'No mapped directory · '+r.kind,'dim'));
+  if(tests){
+   if(r.suites){
+    const list=el('details',undefined,'suites');
+    list.append(el('summary','Vel test files in mapped directories · '+r.suites.split(' ').length),...r.suites.split(' ').map(path=>el('div',path,'dim')));
+    a.append(list)
+   }else a.append(el('p','No named Vel test files found in the mapped directories.','dim'))
+  }
+  for(const [file,entries,stem] of r.files){
+   const item=el('details');item.append(el('summary',file+' · '+entries.length));a.append(item);
+   item.ontoggle=()=>{
+    if(!item.open||item.children.length>1)return;
+    item.append(link(file));
+    if(tests&&stem)item.append(el('p','Same file stem · '+stem,'dim'));
+    item.append(table(file,entries))
+   }
+  }
+ };
+ return group
 }
 function update(){
  for(let b of $('filters').children)b.setAttribute('aria-pressed',selected===b.dataset.status);
- let q=$('search').value.toLowerCase().trim(),missing=$('missing').checked;
+ const q=$('search').value.toLowerCase().trim(),missing=$('missing').checked;
  const matches=x=>x.toLowerCase().includes(q);
- let rows=[],totalFiles=0,totalDecl=0;
- for(let [name,path,s,kind,dirs,all] of data){
+ let rows=[],totalFiles=0,total=0;
+ for(const [name,path,s,kind,dirs,all,suites] of data){
   if(selected!=='all'&&kind!==selected)continue;
-  const wide=matches(name+' '+path+' '+dirs);let files=[],n=0;
-  for(let [file,decl] of all){
+  const wide=matches(name+' '+path+' '+dirs)||(tests&&matches(suites));
+  let files=[],n=0;
+  for(const [file,decl,cases,stem] of all){
    const keep=wide||matches(file);
-   let chosen=decl.filter(d=>(!missing||!d[3])&&(keep||matches(d[2])));
-   if(chosen.length||(keep&&!missing)){files.push([file,chosen]);n+=chosen.length}
+   const chosen=tests?cases.filter(d=>matchesLocation(d,stem,suites)&&(keep||matches(file+':'+d[0])||matches(stem)||matches(d[1])||matches(d[2])||matches(d[3])))
+                     :decl.filter(d=>(!missing||!d[3])&&(keep||matches(d[2])));
+   if(chosen.length||(!tests&&keep&&!missing)){files.push([file,chosen,stem]);n+=chosen.length}
   }
-  if(!files.length&&(!wide||missing))continue;
-  totalFiles+=files.length;totalDecl+=n;rows.push({name,path,s,kind,dirs,files,n});
+  if(!files.length&&(tests||!wide||missing))continue;
+  totalFiles+=files.length;total+=n;rows.push({name,path,s,kind,dirs,files,n,suites});
  }
- rows.sort((a,b)=>[$('order').selectedIndex===0?b.files.length-a.files.length:0,$('order').selectedIndex===1?b.n-a.n:0].find(x=>x)||a.name.localeCompare(b.name));
- $('count').textContent=rows.length+' manifests · '+totalFiles+' files · '+totalDecl.toLocaleString('en')+' declarations';
- $('out').replaceChildren();
- for(let r of rows){
-  let group=el('details'),head=el('summary');
-  head.append(el('span',r.s,'tag '+r.s),el('b',r.name),el('span',r.files.length+' files · '+r.n+' declarations','meta'));
-  group.append(head);$('out').append(group);
-  group.ontoggle=()=>{
-   if(!group.open||group.children.length>1)return;
-   let a=el('article');group.append(a);a.append(link(r.path),el('p',r.dirs?'Vel directories · '+r.dirs:'No mapped directory · '+r.kind,'dim'));
-   for(let [file,decl] of r.files){
-    let item=el('details');item.append(el('summary',file+' · '+decl.length));a.append(item);
-    item.ontoggle=()=>{
-     if(!item.open||item.children.length>1)return;
-     let t=el('table');item.append(link(file),t);
-     let h=el('tr');h.append(el('th','Silk declaration'),el('th','Vel candidates'));t.append(h);
-     for(let [line,kind,name,hits] of decl){
-      let tr=el('tr'),l=el('td');l.append(link(file,line),el('code',' '+kind+' '+name));
-      tr.append(l,el('td',hits||'No same-name candidate','dim'));t.append(tr)
-     }
-    }
-   }
-  }
- }
+ const order=$('order').selectedIndex,unit=tests?'tests':'declarations';
+ rows.sort((a,b)=>(order===0?b.files.length-a.files.length:order===1?b.n-a.n:0)||a.name.localeCompare(b.name));
+ $('count').textContent=label(rows.length,'manifests')+' · '+label(totalFiles,'files')+' · '+label(total.toLocaleString('en'),unit);
+ $('out').replaceChildren(...rows.map(r=>groupFor(r,unit)));
 }
-$('search').oninput=update;$('missing').onchange=update;$('order').onchange=update;update();
+$('views').hidden=!hasTests;
+$('tests').onclick=()=>view(true);$('declarations').onclick=()=>view(false);
+$('search').oninput=update;$('locations').onchange=update;$('missing').onchange=update;$('order').onchange=update;view(false);
 </script></html>"""
 totals = f"{len(data):,} manifests · {len(sources):,} Silk files · {len(decl):,} public declaration lines"
 payload = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
+if args.tests:
+    totals += f" · {len(tests):,} Silk test declarations"
 args.output.write_text(html.replace("TOTALS", totals).replace("=DATA;", "=" + payload + ";"), encoding="utf-8")
