@@ -1,0 +1,162 @@
+// ui-inspect-server transport for a retained tree without a Loom program.
+// Work is bounded per poll, and per-client highlights are coalesced by frame.
+import loom.retained_inspector { Protocol }
+import loom.inspector { connected, geometry, roots }
+import loom.tree { Failure, allocated }
+import ui_inspect_server { Server, Address, Peer }
+import ui_inspect as wire { Reply, field }
+import silkui { Tree }
+import silkui.runtime { Runtime }
+import silkui.transport { AtomicSignal }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.json { JsonDoc }
+import std.text
+
+const SUPPORTED: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64;
+
+pub owned struct Inspector {
+  a: AllocRef,
+  pub server: Server,
+  pub state: Protocol,
+  pub served: u64,
+  pub signal: Option<AtomicSignal>,
+  pub awaiting: bool,
+  pub held: u32,
+  line: ByteBuf,
+  event: Reply,
+}
+
+fn emit(peer: &mut Peer, line: str) -> bool {
+  if let .Err(_) = peer.channel.send(line) { peer.channel.close(); return false; }
+  if let .Err(_) = peer.channel.flush() { peer.channel.close(); return false; }
+  return true;
+}
+
+impl Inspector {
+  pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
+    s: Self = { .a=a, .state=Protocol.make(a,width,height), .server=Server.make(a),
+                .line=ByteBuf.new(a), .event=Reply.make(a), .signal=.None };
+    return s;
+  }
+  pub fn close(self: &mut Self) { self.server.close(); self.awaiting=false; }
+  pub fn wantsFrame(self: &Self) -> bool { return self.awaiting || self.state.repaint || self.held!=0; }
+  pub fn sessionCount(self: &mut Self) -> usize {
+    n:usize=0;
+    for (i:usize=0;i<self.server.len();i++) if (self.server.at(i).session.open) n++;
+    return n;
+  }
+  // An interrupt must be visible to a long-running host before the next
+  // turn of its polling loop. A word inside user text is not a command.
+  pub fn send(self: &mut Self, id: u64, line: str) -> Result<bool,Failure> {
+    line=text.trimAscii(line);
+    try connected<bool>(self.server.sendLocal(id,line));
+    if let .Some(s) = &self.signal {
+      if let .Ok(doc)=JsonDoc.parse(self.a,line) {
+        if (field(&doc,doc.root(),"cmd")=="break") s.raise();
+      }
+    }
+    return .Ok(true);
+  }
+  fn request(self: &mut Self, tree: &Tree, hover: u32, index: usize) -> Result<bool,Failure> {
+    peer:=self.server.at(index);
+    doc:=match JsonDoc.parse(self.a,self.line.asStr()) {
+      .Ok(d)=>d,
+      .Err(_)=>{
+        peer.closing=!peer.session.open;
+        return .Ok(emit(peer,"{\"ok\":false,\"error\":\"invalid JSON\"}"));
+      },
+    };
+    peer.session.request(&doc,SUPPORTED);
+    cmd:=field(&doc,doc.root(),"cmd");
+    if (cmd=="subscribe" || cmd=="unsubscribe") {
+      try allocated<bool>(self.state.reply.start(&doc,true));
+      try allocated<bool>(self.state.reply.topics(peer.session.topics));
+      try allocated<bool>(self.state.reply.finish());
+    } else {
+      self.state.held=peer.held;
+      try self.state.prepare(tree,hover,doc);
+      peer.held=self.state.held;
+    }
+    if (peer.session.reply) { _ := emit(peer,self.state.result()); }
+    if (peer.session.single) peer.closing=true;
+    return .Ok(true);
+  }
+  pub fn publish(self: &mut Self, tree: &Tree) -> Result<bool,Failure> {
+    self.held=0;
+    frame:=self.state.frame;
+    sent:=false;
+    for (i:usize=0;i<self.server.len();i++) {
+      peer:=self.server.at(i);
+      if (!peer.session.open || peer.closing || peer.channel.closed) continue;
+      topics:=peer.session.topics;
+      out:=&mut self.event;
+      if ((topics & wire.TOPIC_HIGHLIGHT)!=0 && peer.highlight!=self.state.design.highlightVersion) {
+        if (peer.highlightFrame==frame+1) self.held|=wire.TOPIC_HIGHLIGHT;
+        else {
+          try allocated<bool>(out.event("highlight"));
+          try allocated<bool>(out.integer("frame",frame));
+          try allocated<bool>(self.state.design.highlights(tree,"nodes",out));
+          try allocated<bool>(out.finish());
+          if (!emit(peer,out.bytes.asStr())) continue;
+          peer.highlight=self.state.design.highlightVersion;
+          peer.highlightFrame=frame+1;
+          sent=true;
+        }
+      }
+      if ((topics & wire.TOPIC_EVENTS)!=0 && self.state.history.next>1 && peer.events!=self.state.history.next) {
+        try allocated<bool>(out.event("events"));
+        try allocated<bool>(out.integer("frame",frame));
+        try allocated<bool>(out.integer("next",self.state.history.next));
+        try allocated<bool>(out.finish());
+        if (!emit(peer,out.bytes.asStr())) continue;
+        peer.events=self.state.history.next;
+        sent=true;
+      }
+      if (peer.frame==frame) continue;
+      for (t:usize=0;t<4;t++) {
+        if ((topics & ((u32)1<<t))==0 || t==2) continue;
+        if (t==0 && peer.revision==tree.layouts) continue;
+        if (t==3 && peer.frame!=0) continue;
+        try allocated<bool>(out.event(wire.topicName(t)));
+        if (t==3) try allocated<bool>(roots(tree,tree.root(),out));
+        else try allocated<bool>(geometry(tree,(f32)self.state.width/self.state.scale,
+            (f32)self.state.height/self.state.scale,self.state.scale,frame,out));
+        try allocated<bool>(out.finish());
+        if (!emit(peer,out.bytes.asStr())) break;
+        sent=true;
+      }
+      peer.frame=frame;
+      peer.revision=tree.layouts;
+    }
+    return .Ok(sent);
+  }
+  pub fn poll(self: &mut Self, tree: &Tree, runtime: &Runtime) -> Result<bool,Failure> {
+    if (self.awaiting || self.state.hasInput()) return .Ok(false);
+    for (n:usize=0;n<64;n++) {
+      index:=match try connected<Option<usize>>(self.server.poll(&mut self.line)) {
+        .Some(v)=>v, .None=>{break;},
+      };
+      highlight:=self.state.design.highlightVersion;
+      try self.request(tree,runtime.hovered(tree),index);
+      if (self.state.design.highlightVersion!=highlight) try self.publish(tree);
+      self.served++;
+      if (self.state.hasInput()) { self.awaiting=true; break; }
+    }
+    try self.publish(tree);
+    return .Ok(self.wantsFrame());
+  }
+  pub fn dispatchNext(self: &mut Self, tree: &mut Tree, runtime: &mut Runtime) -> Result<bool,Failure> {
+    return self.state.dispatchNext(tree,runtime);
+  }
+  pub fn afterFrame(self: &mut Self, tree: &Tree) -> Result<bool,Failure> {
+    self.state.afterFrame();
+    self.awaiting=self.state.hasInput();
+    return self.publish(tree);
+  }
+  pub fn afterFrameScene(self: &mut Self, tree: &Tree, pixels: &[u32], pending: bool) -> Result<bool,Failure> {
+    try allocated<bool>(self.state.afterFrameScene(pixels));
+    self.awaiting=pending || self.state.hasInput();
+    return self.publish(tree);
+  }
+}
