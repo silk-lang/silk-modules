@@ -27,6 +27,8 @@ Use [`fonts.directory.FileRef.read`](directory.vel) to inspect borrowed sfnt or 
 
 Each `FontRef` exposes ordered records and tag lookups. `metrics(vertical, extended)` reads paired metric headers and records, distinguishing absent bearings from zero and repeating the final advance for later glyphs. The [cmap](cmap.vel), [name](name_table.vel) and [post](post.vel) readers expose mapping iterators, language tags and glyph names without requiring a renderable face.
 
+For clustered scalar lookups, `cmap.CachedLookup.new(subtable)` caches the most recent segment or group without allocating. Its `mapCodepoint(cp)` preserves the distinction between glyph zero and a missing mapping, including in overlapping ranges. Use `cmap.Limits.defaultForFont(&fontRef)` with `Mappings.new` or `Variants.new` to apply the selected MAXP or maxp glyph budget. Reserve `Mappings.unbounded` and `Variants.unbounded` for trusted tables. Raw groups may cover all 2³² code points. [The cmap regression tests](cmap_tests.vel) use the original Silk fixtures.
+
 For repeated queries, map consecutive code points with `cmap.Lookup.new(subtable).mapRange(first, ids)` and read advances with `metrics.advances(first, widths)`. Both write into caller-owned slices. Missing mappings yield glyph zero. The [TrueType reader](glyf.vel) provides `Loca.open` and `PointIter.new` for unexpanded simple glyphs. Use `read` to decode a batch and `next` for one point, even in the middle of a repeated flag run.
 
 Use `fonts.parse.parseModel(data, index)` for table queries on a complete face or a font containing only selected tables. Shaping continues to use `parse` with its existing metric and mapping checks.
