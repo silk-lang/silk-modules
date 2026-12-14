@@ -522,3 +522,30 @@ For a generated timeline use the public origin ID and set
 `After`. The runtime reports that target on motion records. Cancel
 each timeline before dropping its generated box so a replacement starts
 with fresh clocks.
+
+## GPU canvas exchange
+
+[canvas_gpu](canvas_gpu.vel) supports a pair of separately owned WebGPU
+devices. Open both with `openDevice` to request shared image and fence
+features when the platform supports them. Keep both devices on their host
+thread and save a resource mark for each before creating canvases.
+
+For BGRA use `SharedCanvas.make` to try a three-image IOSurface chain.
+Draw into the frame returned by `drawing()` and submit before calling
+`present(producer, consumer)`. The consumer samples the most recent frame
+returned by `acquire(producer, consumer)` until another frame replaces it.
+Both directions import GPU fences. Superseded frames are reclaimed and
+per-frame fence references are released after transfer. Call `close` before
+resetting the device stacks. Recreate the chain to resize it.
+
+When sharing is unavailable, create a `Canvas` on each device. Call
+`Presenter.present()` on submission, then `transfer` once per display tick
+with a scratch slice of four bytes per pixel. This coalesces pending frames.
+Both paths retain alpha by default. Set `opaque` to force full coverage.
+The shared path then uses a color-preserving alpha-only render pass.
+
+The [tests](gpu_canvas_cases.vel) check RGBA and BGRA readback, alpha
+preservation and forcing, and coalescing on software Vulkan. The shared
+path includes a ten-frame Metal test that checks both rows and resource
+stack sizes. It was cross-compiled for macOS arm64, pending a Metal host
+for execution.
