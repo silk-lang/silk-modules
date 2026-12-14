@@ -325,3 +325,20 @@ the current underlying style to `sample` in list order each frame.
 A replacement using the same name preserves the timeline. Call `cancel`
 when removing a list entry. Keep the name and timing values from the new
 sheet live before releasing replaced declarations.
+
+## Filter chains
+
+For compound filters, set `motion.State.externalFilter` at construction
+and keep a separate `silkui.filters.Transition` on affected elements.
+Parse the resolved filter with `Chain.parse`. Supply the previous and
+new chains to `change` and sample with the same clock as the rest of the
+style. Pass an empty rule list when hiding the element. For an animation,
+resolve the filter points with `filters.resolve` and sample with the
+phase returned from `Playback.phase`. A missing phase shows the
+underlying chain.
+
+`Chain.paint` applies the sampled functions to a premultiplied RGBA
+surface. It requires one scratch line for blur and a temporary surface
+for drop shadows. As in the original UI motion code, interpolation
+supports up to six functions. URL references are discrete and need a
+host renderer for the referenced filter.

@@ -1,0 +1,328 @@
+// Filter Effects interpolation is opt-in. Keep six computed functions,
+// matching the upstream motion limit, outside every static node.
+import css { Parts, Metrics, parseLength, parseColorWithCurrent, parseNumber, Frame, Cascade, Entry, Priority }
+import css.scan
+import graphics.filter as raster { ColorMatrix }
+import graphics.color { over, premultiply, opacity }
+import silkui.fields { Value, FILTER }
+import silkui.keyframes { Scope }
+import silkui.timing { Curve, Timing }
+import silkui.animations { Animation, piecewise }
+import silkui.transitions { Rule, lookup }
+import silkui.runtime { Runtime }
+import silkui { Tree }
+import std.text { eqIgnoreAsciiCase as eq }
+import std.math { round, abs }
+import std.mem.layout { AllocError }
+
+pub enum Kind : u8 { Blur, Brightness, Contrast, Grayscale, Hue, Invert, Opacity, Saturate, Sepia, Shadow, Url }
+const NAMES: [11]str={"blur","brightness","contrast","grayscale","hue-rotate","invert","opacity","saturate","sepia","drop-shadow","url"};
+
+pub struct Step {
+  pub kind: Kind,
+  pub amount: f32,
+  pub y: f32,
+  pub blur: f32,
+  pub color: u32,
+}
+
+fn clamp(kind: Kind,v: f32) -> f32 {
+  if (kind==.Hue || kind==.Shadow) return v;
+  if (v<0) return 0;
+  if (v>1 && (kind==.Grayscale || kind==.Invert || kind==.Opacity || kind==.Sepia)) return 1;
+  return v;
+}
+
+fn shadow(args: str,m: &Metrics,current: u32) -> Option<Step> {
+  parts:=match Parts.parse(args) { .Some(p)=>p,.None=>{return .None;} };
+  values: [3]f32={};
+  n: usize=0;
+  color:=current;
+  found:=false;
+  for (i: usize=0;i<parts.count;i++) {
+    token:=parts.items[i];
+    if let .Some(c)=parseColorWithCurrent(token,current) {
+      if (found || (i!=0 && i+1!=parts.count)) return .None;
+      found=true;
+      color=c;
+    } else {
+      len:=match parseLength(token,m) { .Some(v)=>v,.None=>{return .None;} };
+      if (len.relative || n==3) return .None;
+      values[n++]=(f32)len.pixels;
+    }
+  }
+  if (n<2 || values[2]<0) return .None;
+  return .Some({.kind=.Shadow,.amount=values[0],.y=values[1],.blur=values[2],.color=color});
+}
+
+fn parseStep(token: str,m: &Metrics,current: u32) -> Option<Step> {
+  end:=scan.nameEnd(token,0);
+  if (end+2>token.len || token[end]!='(' || token[token.len-1]!=')') return .None;
+  args:=scan.trim(token[end+1..token.len-1]);
+  i: usize=0;
+  while (i<11 && !eq(NAMES[i],token[..end])) i++;
+  if (i==11) return .None;
+  kind:=(Kind)i;
+  if (kind==.Shadow) return shadow(args,m,current);
+  if (kind==.Url) return .Some({.kind=.Url});
+  v: f64=1;
+  if (args.len==0) {
+    if (kind==.Blur || kind==.Hue) v=0;
+  } else if (kind==.Blur) {
+    size:=match parseLength(args,m) { .Some(n)=>n,.None=>{return .None;} };
+    if (size.relative) return .None;
+    v=size.pixels;
+  } else if (kind==.Hue) {
+    n:=match scan.number(args,0) { .Some(num)=>num,.None=>{return .None;} };
+    unit:=args[n.end..];
+    if (eq(unit,"turn")) v=n.value*360;
+    else if (eq(unit,"grad")) v=n.value*0.9;
+    else if (eq(unit,"rad")) v=n.value*57.29577951308232;
+    else if (eq(unit,"deg") || (unit.len==0 && n.value==0)) v=n.value;
+    else return .None;
+  } else {
+    pct:=args[args.len-1]=='%';
+    v=match parseNumber(pct ? args[..args.len-1] : args) { .Some(n)=>n,.None=>{return .None;} };
+    if (pct) v/=100;
+  }
+  if ((kind!=.Hue && v<0) || abs(v)>3.4e38) return .None;
+  return .Some({.kind=kind,.amount=clamp(kind,(f32)v)});
+}
+
+fn neutral(s: Step) -> Step {
+  k:=s.kind;
+  one:=k==.Brightness || k==.Contrast || k==.Opacity || k==.Saturate;
+  return {.kind=k,.amount=one ? 1 : 0,.color=s.color&0xffffff00};
+}
+
+fn mixStep(a: Step,b: Step,t: f32) -> Step {
+  result: Step={.kind=a.kind,.amount=clamp(a.kind,a.amount+(b.amount-a.amount)*t)};
+  if (a.kind==.Shadow) {
+    result.y=a.y+(b.y-a.y)*t;
+    result.blur=clamp(.Blur,a.blur+(b.blur-a.blur)*t);
+    c: Value={.color=a.color};
+    result.color=c.interpolate({.color=b.color},(f64)t).color;
+  }
+  return result;
+}
+
+fn matrix(s: Step) -> ColorMatrix {
+  n:=(f64)s.amount;
+  if (s.kind==.Hue) return ColorMatrix.hueRotate(n);
+  if (s.kind==.Saturate) return ColorMatrix.saturate(n);
+  if (s.kind==.Grayscale) return ColorMatrix.saturate(1-n);
+  m:=ColorMatrix.identity();
+  if (s.kind==.Opacity) m.v[18]=n;
+  else if (s.kind==.Sepia) {
+    sepia: [9]f64={0.393,0.769,0.189,0.349,0.686,0.168,0.272,0.534,0.131};
+    for (i: usize=0;i<9;i++) {
+      k:=i/3*5+i%3;
+      m.v[k]+=(sepia[i]-m.v[k])*n;
+    }
+  } else {
+    gain:=s.kind==.Invert ? 1-2*n : n;
+    bias:=s.kind==.Contrast ? (1-n)*0.5 : (s.kind==.Invert ? n : (f64)0);
+    for (j: usize=0;j<3;j++) {
+      m.v[j*6]=gain;
+      m.v[j*5+4]=bias;
+    }
+  }
+  return m;
+}
+
+pub struct Chain { pub steps: [6]Step, pub count: usize }
+
+impl Chain {
+  pub fn parse(source: str,m: &Metrics,current: u32) -> Option<Self> {
+    out: Chain={};
+    if (eq(source,"none")) return .Some(out);
+    for (i:=scan.skip(source,0);i<source.len;) {
+      token:=scan.segment(source,i,';',',',true);
+      if (!token.valid || token.end==i || out.count==6) return .None;
+      out.steps[out.count++]=match parseStep(source[i..token.contentEnd],m,current) { .Some(v)=>v,.None=>{return .None;} };
+      i=scan.skip(source,token.end);
+    }
+    return .Some(out);
+  }
+
+  pub fn same(self: &Self,b: &Self) -> bool {
+    if (self.count!=b.count) return false;
+    for (i: usize=0;i<self.count;i++) {
+      l:=self.steps[i];
+      r:=b.steps[i];
+      if (l.kind!=r.kind || l.amount!=r.amount || l.y!=r.y || l.blur!=r.blur || l.color!=r.color) return false;
+    }
+    return true;
+  }
+
+  pub fn compatible(self: &Self,b: &Self) -> bool {
+    n:=self.count>b.count ? self.count : b.count;
+    for (i: usize=0;i<n;i++) {
+      if ((i<self.count && self.steps[i].kind==.Url) || (i<b.count && b.steps[i].kind==.Url)) return false;
+      if (i<self.count && i<b.count && self.steps[i].kind!=b.steps[i].kind) return false;
+    }
+    return true;
+  }
+
+  pub fn mix(self: &Self,b: &Self,t: f64) -> Self {
+    if (t<=0) return *self;
+    if (t>=1) return *b;
+    if (!self.compatible(b)) return t<0.5 ? *self : *b;
+    out: Chain={.count=self.count>b.count ? self.count : b.count};
+    for (i: usize=0;i<out.count;i++) {
+      left:=i<self.count ? self.steps[i] : neutral(b.steps[i]);
+      right:=i<b.count ? b.steps[i] : neutral(self.steps[i]);
+      out.steps[i]=mixStep(left,right,(f32)t);
+    }
+    return out;
+  }
+
+  // Premultiplied RGBA pixels, a scratch line of max(width,height)
+  // entries, and one temporary surface only for drop-shadow().
+  pub fn paint(self: &Self,width: usize,pixels: &mut [u32],line: &mut [u32],temp: &mut [u32]) -> bool {
+    if (width==0 || pixels.len%width!=0) return false;
+    for (i: usize=0;i<self.count;i++) {
+      s:=self.steps[i];
+      if (s.kind==.Blur) {
+        if (!raster.gaussianBlur(width,pixels,line,(f64)s.amount,(f64)s.amount)) return false;
+      } else if (s.kind==.Shadow) {
+        if (temp.len<pixels.len || abs((f64)s.amount)>2147483647 || abs((f64)s.y)>2147483647) return false;
+        surface:=temp[..pixels.len];
+        if (!raster.offset(width,surface,pixels,(i32)round((f64)s.amount),(i32)round((f64)s.y))) return false;
+        if (!raster.gaussianBlur(width,surface,line,(f64)s.blur,(f64)s.blur)) return false;
+        tint:=premultiply(s.color);
+        for (j: usize=0;j<pixels.len;j++) pixels[j]=over(pixels[j],opacity(tint,(u8)(surface[j]&255)));
+      } else if (s.kind!=.Url) matrix(s).apply(pixels);
+    }
+    return true;
+  }
+}
+
+pub struct Point {
+  pub offset: f64,
+  pub value: Chain,
+  pub curve: Option<Curve>,
+}
+
+pub fn resolve(frames: &[Frame],scope: &Scope,out: &mut [Point],raw: &mut [Entry],scratch: &mut [u8]) -> Option<usize> {
+  if let .Some(p)=scope.normal.priorityAt(scope.normal.winner("filter")) {
+    if (p.important) return .Some(0);
+  }
+  count: usize=0;
+  for (i: usize=0;i<frames.len;i++) {
+    c:=Cascade.make(raw);
+    c.variableScope(scope.registry,scope.custom);
+    it:=frames[i].block.children();
+    while let .Some(d)=it.next() {
+      if (d.kind==.Normal && !c.declaration(d.name,d.body,false,Priority.make(.Animation))) return .None;
+    }
+    source:=match c.resolve("filter",scratch) { .Some(v)=>v,.None=>{continue;} };
+    value:=match Chain.parse(source,&scope.metrics,scope.base.paint.foreground) { .Some(v)=>v,.None=>{continue;} };
+    p: Point={frames[i].offset,value,Curve.parse(c.get("animation-timing-function"))};
+    at:=count;
+    while (at>0 && out[at-1].offset>p.offset) at--;
+    if (at>0 && out[at-1].offset==p.offset) out[at-1]=p;
+    else {
+      if (count==out.len) return .None;
+      for (j:=count;j>at;j--) out[j]=out[j-1];
+      out[at]=p;
+      count++;
+    }
+  }
+  return .Some(count);
+}
+
+pub fn sample(a: &Animation,points: &[Point],underlying: &Chain,t: f64) -> Chain {
+  left: f64=0;
+  right: f64=1;
+  from:=underlying;
+  to:=underlying;
+  local: Option<Curve> = .None;
+  for (i: usize=0;i<points.len;i++) {
+    p:=&points[i];
+    if (p.offset==t) return p.value;
+    if (p.offset>t) { right=p.offset; to=&p.value; break; }
+    left=p.offset;
+    from=&p.value;
+    local=p.curve;
+  }
+  if (left==right) return *to;
+  x:=(t-left)/(right-left);
+  y:=a.timing.curve.sample(x);
+  if let .Some(f)=local { y=f.sample(x); }
+  else if (a.linear.len!=0) {
+    if let .Some(v)=piecewise(a.linear,x) { y=v; }
+  }
+  return from.mix(to,y);
+}
+
+pub struct Transition {
+  id: u32,
+  generation: u64,
+  from: Chain,
+  to: Chain,
+  reverse: Chain,
+  timing: Timing,
+  factor: f64,
+  start: f64,
+  started: bool,
+  active: bool,
+}
+
+impl Transition {
+  pub fn make(id: u32) -> Self { return {.id=id}; }
+  pub fn waiting(self: &Self) -> bool { return self.active; }
+
+  fn progress(self: &Self,now: f64) -> f64 {
+    if (now<self.start) return 0;
+    if (now>=self.start+self.timing.duration) return 1;
+    return self.timing.curve.sample((now-self.start)/self.timing.duration);
+  }
+
+  pub fn sample(self: &mut Self,tree: &Tree,r: &mut Runtime,now: f64,base: &Chain) -> Result<Chain,AllocError> {
+    generation:=match tree.view(self.id) { .Some(n)=>n.generation,.None=>0 };
+    if (generation!=self.generation) self.active=false;
+    if (!self.active) return .Ok(*base);
+    if (!self.started && now>=self.start) {
+      try r.motionEvent(tree,self.id,.TransitionStart,"filter");
+      self.started=true;
+    }
+    if (now>=self.start+self.timing.duration) {
+      try r.motionEvent(tree,self.id,.TransitionEnd,"filter");
+      self.active=false;
+      return .Ok(*base);
+    }
+    return .Ok(self.from.mix(&self.to,self.progress(now)));
+  }
+
+  pub fn change(self: &mut Self,tree: &Tree,r: &mut Runtime,now: f64,before: &Chain,after: &Chain,rules: &[Rule])
+      -> Result<bool,AllocError> {
+    current:=try self.sample(tree,r,now,before);
+    next:=lookup(rules,FILTER);
+    factor: f64=1;
+    reverse:=current;
+    if (self.active) {
+      if (self.to.same(after)) {
+        if let .Some(_)=next { return .Ok(true); }
+      }
+      try r.motionEvent(tree,self.id,.TransitionCancel,"filter");
+      self.active=false;
+      if (self.reverse.same(after)) {
+        factor=abs(self.progress(now)*self.factor+1-self.factor);
+        if (factor>1) factor=1;
+        reverse=self.to;
+      }
+    }
+    if (current.same(after) || !current.compatible(after)) return .Ok(false);
+    t:=match next { .Some(v)=>v,.None=>{return .Ok(false);} };
+    t.duration*=factor;
+    if (t.delay<0) t.delay*=factor;
+    if (t.duration+t.delay<=0) return .Ok(false);
+    serial:=match tree.view(self.id) { .Some(n)=>n.generation,.None=>{return .Ok(false);} };
+    *self={.id=self.id,.generation=serial,.from=current,.to=*after,.reverse=reverse,
+      .timing=t,.factor=factor,.start=now+t.delay,.started=t.delay<=0,.active=true};
+    try r.motionEvent(tree,self.id,.TransitionRun,"filter");
+    if (self.started) try r.motionEvent(tree,self.id,.TransitionStart,"filter");
+    return .Ok(true);
+  }
+}
