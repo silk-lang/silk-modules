@@ -350,6 +350,28 @@ A replacement using the same name preserves the timeline. Call `cancel`
 when removing a list entry. Keep the name and timing values from the new
 sheet live before releasing replaced declarations.
 
+## Transform tracks
+
+For independent 3D transforms, set `motion.State.externalTransforms` at
+construction to move translation into the same group as rotation and scale.
+Use [`transform_motion.Value.parse`](transform_motion.vel) with a longhand ID
+from [`motion_properties`](motion_properties.vel), the resolved CSS token
+string, element metrics and current border box. Keep one
+`transform_motion.Transition` per moving property. Call `change` with
+the old and new values and the same rule list used by `motion.State`.
+
+Build a base `Pose` with `Pose.fromCss` whenever the style or geometry
+changes. Each frame, copy that pose and pass the copy to each active
+transition's `sample`. For keyframes, call `transform_motion.resolve` on
+style changes and use `transform_motion.sample` with `Playback.phase`.
+Apply the resulting value to the pose with `pose.apply`. Assign
+`pose.local(box)` to the node's `Scene.syncLocals` entry. It carries both
+the element's matrix and its perspective for descendants.
+
+The [tests](transform_motion_tests.vel) cover transform order, percentage
+translation after resizing, 3D origins, delayed starts, reversal, variable
+timing and invalidation on removal. Each animated list accepts six operations.
+
 ## Motion paths
 
 Call [`Path.prepare`](motion_paths.vel) after layout. Keep the path while
@@ -362,7 +384,7 @@ An explicit `at` inside `ray()` pins that origin.
 
 For retained rendering, set an entry in an array of
 [`transform_scene.Local`](transform_scene.vel) at the moving node's ID to
-`{true, path.localAt(style.offsetDistance, &style.offset)}`. Pass the array
+`{.active=true,.matrix=path.localAt(style.offsetDistance, &style.offset)}`. Pass the array
 as the last argument to `Scene.syncLocals`. The sampled local matrix affects
 descendants, hit tests and paint for that frame. Clearing `active` or calling
 `Scene.sync` restores the cached stylesheet transform.
