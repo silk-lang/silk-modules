@@ -2,12 +2,18 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The current source build uses Vel `e3f4f33` for generic declarations and cleanup when an aggregate initializer exits early. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The source build now needs Vel `949ef8c` for target OS guards in import headers and the associated standard library changes. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
+| Target OS import resolution at `9240d01` | The same cache was used for Windows, Linux, Darwin, WASI, freestanding Wasm and Windows again | Correct imports selected. Native execution passed on Direct and LLVM |
+| Modules at `0598f7f` with Vel `e3f4f33` | 56 standard and 56 optimized core runs | Passed on Linux x86-64 |
+| Embedded JS UI at `4c24117` | React, Foldkit, browser globals, ProseMirror, Effect | Passed Direct and LLVM optimized allocation checks |
+| JS differential at `7665565` | 133 hosted and 109 standalone scripts against Node | Both optimized backends matched |
+| Shared editing at `3aaa2a2` | 2,048 edits on one document, median of nine rotated runs | CPU µs per edit were 93.06 on Direct, 90.16 on LLVM and 120.65 on Silk. Shorter runs varied with contention |
+| GPU clustering at `6fa7298` | 24 frames at 257 × 257, 24 short-range lights, six pairs on Lavapipe | Identical checksums. Median milliseconds fell from 1,889 to 1,097 on Direct and 1,871 to 1,049 on LLVM |
 | Compiler at `e3f4f33` | Two byte-identical self-hosted builds, 34 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed. Both backends release initialized members after a later initializer propagates an error. Repeated cached Direct builds of the embedded UI passed. |
 | Modules at `3412506` and `37cd7ce` with Vel `bd71b14` | 56 standard and 56 optimized core suites at the first revision, 116 optional runs at the second | Passed including the GPU-required window checks on Vulkan SwiftShader. These results predate subsequent engine and UI changes. |
 | JavaScript registry at `01e4998` | 661 core descriptors on 93 tables extracted by running the upstream engine, independently matched against predefined atom names | Both optimized backends passed and a fresh upstream build reproduced the generated data. |
