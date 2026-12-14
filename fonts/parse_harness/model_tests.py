@@ -16,7 +16,7 @@ GROUPS = {
     'model': '''tinos materialSymbols mplusVertical negativeVarAdvances verticalCff2 namesOnly amstelvar hvarNames ahem cmap12Font cmap14Font cmapSymbolFont cmap6Font vazirmatn vorgFont
         notoEmoji notoSansJp dmapBatch dmapMappings dmapOnly symbolNotdef macRoman unicodeFormat0
         cmap15Order0 cmap15Order1 cmap15Delta0 cmap15Delta1 dmap15Only'''.split(),
-    'misc_table': ['mathTable'],
+    'misc_table': ['mathTable', 'variableColrFont', 'unclippedColrFont', 'colrEmptyColorLineFont'],
     'variation': ['fontVorg', 'fontCubicGlyf', 'fontLinearGradientRectColr1', 'fontVazirmatnVarTrimmed', 'fontGvarUseMyMetrics'],
     'cff': ['notoSerifFont', 'iconsFont', 'cantarellFont', 'notoSerifTable'],
 }
