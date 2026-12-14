@@ -24,6 +24,29 @@ and two-call rules in [bridge.h](native/bridge.h) and
 [macos/bridge.h](native/macos/bridge.h). Keep native callbacks and
 operations on the owning thread, except for wake calls.
 
+### Window options and events
+
+`WindowOptions.make` defaults to an opaque, visible, resizable window with a
+standard title bar. Use `.Hidden` for custom chrome. On macOS, `.Transparent`
+supports custom `titleBarHeight`, `controlsLeft` and `controlsTop`.
+The separate `transparent` flag requests alpha on the drawing surface.
+
+Pass `OpenDialog.file(title,extensions)` or `SaveDialog.named(title,name,extensions)`
+by reference to `openFileDialog` or `saveFileDialog`. Extensions are comma-separated
+without dots. Set `parent` to the window ID and `directory` to an optional initial
+folder. Correlate the returned ID with a later `DialogClosed(id,paths)` event.
+An empty list indicates cancellation. Clipboard format names from
+`clipboardTypes()` and the payload from `readClipboardType(mime)` are owned.
+The native drag wire format uses newlines. `startFileDragPaths` rejects empty
+paths, newlines and embedded NULs. Linux currently only receives file drops.
+
+For direct AppKit accessibility publication, call
+[`accessibility.begin`](accessibility.vel), then `node` and optional `range`
+for each element, followed by `end`. Bounds are in logical window coordinates.
+Use stable nonzero IDs, parent zero for roots and the public Silk UI role ordinal.
+Read `actionText` for a `ReplaceText` action before polling again.
+Other platforms return false from `supported()` and an empty action from `poll`.
+
 ## Linux
 
 Run from the repository root with Vel, Python 3, a C compiler, Xvfb and
@@ -39,7 +62,7 @@ python3 window/bridge/check.py demo
 The Linux smoke runs on an isolated Xvfb display with a deterministic
 dialog command. It covers frame pacing, resize, typed text, IME, keyboard
 shortcuts, file drags, mouse input, cursor updates, multi-format clipboard,
-dialog completion and close. Tray icons and desktop notifications have
+dialog completion and close. A second allocation-checked [typed API test](typed_tests.vel) verifies copied dialog paths and clipboard payloads across the native ABI. Tray icons and desktop notifications have
 no automated desktop service check. The demo additionally requires the
 [pinned Dawn runtime](../../gpu/README.md) at `build/gpu/libvel_dawn.so`.
 The bounded mode presents three frames through Vulkan and resizes once.
@@ -60,7 +83,7 @@ header/library locations. The Linux check builds
 
 ```sh
 cd window/bridge
-LD_LIBRARY_PATH=../../build/window/native vel run --backend=llvm -O2
+LD_LIBRARY_PATH=../../build/window/native vel run --target platform_window --backend=llvm -O2
 ```
 
 Move the mouse to adjust the clear color and IME caret, press Space
@@ -83,7 +106,7 @@ executable path. Launch `build/window/smoke.exe` on a Windows desktop.
 The Apple object check cross-compiles the Vel smoke for arm64 and
 x86_64. The AppKit command additionally needs a macOS 14+ session,
 Xcode command line tools and the Apple frameworks. It tests IME,
-keyboard input, resizing, clipboard, CAMetalLayer and detached
+keyboard input, resizing, clipboard, AppKit accessibility objects and actions, CAMetalLayer and detached
 CALayer/IOSurface transactions. Both desktop tests change the
 clipboard. Use a disposable session for testing.
 

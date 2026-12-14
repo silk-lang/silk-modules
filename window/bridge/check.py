@@ -82,8 +82,10 @@ def linux(demo, wayland, portal):
             run(VEL,'--backend='+backend,'-c','-O2','-o',obj,HERE/'smoke.vel')
             run(*cc,obj,'-L',OUT/'native','-lvelwindow','-o',OUT/'smoke')
             run(*smoke,env=env,timeout=20)
+            run(VEL,'build','--target','typed-tests','--backend='+backend,'-O2','--cfg','allocChecks',cwd=HERE)
+            run(*smoke[:-1],HERE/'.vel-cache/out/typed-tests',env=env,cwd=HERE,timeout=20)
             if demo:
-                run(VEL,'build','--backend='+backend,'-O2',cwd=HERE)
+                run(VEL,'build','--target','platform_window','--backend='+backend,'-O2',cwd=HERE)
                 run(HERE/'.vel-cache/out/platform_window',env=env,cwd=HERE,timeout=20)
             print('Wayland smoke passed' if wayland else ('X11 portal smoke passed' if portal else 'X11 smoke passed'),backend)
 
@@ -109,7 +111,7 @@ def macos(hardware):
     if hardware:
         run(VEL,'--backend=llvm','-O2','-c','-o',OUT/'host.o',HERE/'appkit.vel')
         run('xcrun','clang','-fobjc-arc','-fblocks','-O2','-mmacosx-version-min=14.0',
-            NATIVE/'macos/bridge.m',*sorted((OUT/'host.o.units').glob('*.o')),
+            NATIVE/'macos/bridge.m',HERE/'ax_test.m',*sorted((OUT/'host.o.units').glob('*.o')),
             '-framework','Cocoa','-framework','QuartzCore','-framework','IOSurface',
             '-framework','UniformTypeIdentifiers','-framework','Carbon',
             '-framework','UserNotifications','-o',OUT/'appkit')
