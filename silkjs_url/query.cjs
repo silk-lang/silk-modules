@@ -33,3 +33,33 @@ for(const s of ['https://x/a[b]|~%?#z#[a]','https://x/?a[]=3%2F%xy#abc#x','file:
   const u=new URL(s);
   console.log(JSON.stringify([u.href, [...u.searchParams]]));
 }
+
+// Repeated parsing must never share mutable properties or live search params.
+const input = '../items?a=1#here';
+const base = 'https://example.com/store/cart';
+const first = new URL(input, base);
+const second = URL.parse(input, base);
+first.hostname = 'test.invalid';
+first.searchParams.set('a', '42');
+second.hash = 'there';
+printRow(first.href, second.href, new URL(input, base).href, first.searchParams === second.searchParams);
+printRow(new URL(input, 'https://example.org/').href, URL.canParse('https://x/', ''));
+for (const name of ['0x7f.1', '0177.0.1', '127.0.0.256', '[2001:0db8::0001]', 'a%62c', 'abc/path', 'xn--']) {
+  printRow(name, domainToASCII(name), domainToUnicode(name));
+}
+for (const spec of ['non-spec:/.//path', 'data:text/plain,hi  ?test', 'blob:ftp://host/path',
+                    'file:///C|/dir/../a', 'https://a@b:p%40ss@host/?q=1', 'http://0x7f.1/']) {
+  const next = new URL(spec);
+  printRow(next.href, next.origin, next.pathname);
+}
+const changed = new URL('https://a:1234/path');
+changed.host = '[::1]:invalid';
+changed.hostname = 'other:80';
+changed.protocol = 'file:';
+printRow(changed.href);
+changed.port = '443/test';
+changed.username = 'hi%20user';
+changed.password = 'A:bad/=x';
+changed.pathname = 'a/../b ?# ';
+changed.search = "x='&y=#";
+printRow(changed.href);

@@ -82,8 +82,18 @@ def main(path, mode=None):
         wait("Buy milk", True)
         add = dict(role="button", name="Add", exact=True)
         assert command("query", **add)["count"] == 1
+        before = command("events")["next"]
+        target = command("pick", **add)
         command("click", **add)
         wait("Task 4", True)
+        history = command("events", since=before - 1)
+        events = history["events"]
+        assert [e["seq"] for e in events] == list(range(before, history["next"]))
+        clicks = [e for e in events if e["kind"] == "click"]
+        assert len(clicks) == 1 and clicks[0]["target"] == clicks[0]["path"][-1]
+        assert target["node"] in clicks[0]["path"] and target["path"][0] == clicks[0]["path"][0]
+        assert command("events", since=history["next"] - 1)["events"] == []
+        assert command("events", limit=1)["events"] == events[-1:]
         screenshot = command("screenshot")
         picture(screenshot)
         assert screenshot["width"] == hello["width"] and screenshot["height"] == hello["height"]

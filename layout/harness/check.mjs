@@ -53,10 +53,36 @@ function smoke() {
   assert.equal(scrolled.sources[0].scrollableOverflowWidth,120);
   assert.equal(scrolled.sources[1].x,-70);
   assert.deepEqual(scrolled.boxes[0].scrollOffset,{x:70,y:0});
+  const scrollbars={auto:{horizontal:12,vertical:15},thin:{horizontal:6,vertical:8}};
+  const classical={scrollbars,...doc(node(null,{width:100,height:100,overflow:'auto'}),node(0,{width:95,height:110}))};
+  const gutter=invoke(classical).result.sources[0];
+  assert.deepEqual([gutter.contentWidth,gutter.contentHeight,gutter.horizontalScrollbar,gutter.verticalScrollbar],
+    [85,88,true,true]);
+  const shrink={set:[{node:1,style:{width:80,height:90}}]};
+  for (const retain of ['copy','fresh','in-place']) {
+    const reset=invoke({...classical,updates:{retain,iterations:1,cycle:[shrink]}}).result.sources[0];
+    assert.deepEqual([reset.contentWidth,reset.contentHeight,reset.horizontalScrollbar,reset.verticalScrollbar],
+      [100,100,false,false]);
+  }
+  const inline=doc(node(null,{width:90}),
+    node(0,{display:'inline-block',width:40,height:10}),
+    node(0,{display:'inline-block',width:40,height:20}),
+    node(0,{display:'inline-block',width:40,height:12}));
+  assert.deepEqual(invoke(inline).result.sources.map(r=>[r.x,r.y,r.height]),
+    [[0,0,32],[0,10,10],[40,0,20],[0,20,12]]);
   const flexStatic=doc(node(null,{position:'relative',width:200,height:200}),
     node(0,{display:'flex',width:100,height:20,marginTop:50}),
     node(1,{position:'absolute',width:10,height:40,alignSelf:'center',alignSelfSafety:'safe'}));
   assert.equal(invoke(flexStatic).result.sources[2].rects[0].y,40);
+  const promoted=doc(node(null,{display:'flex',width:100}),node(0,{display:'contents',padding:30}),
+    node(1,{width:20,height:10}),node(1,{display:'none'}),node(0,{width:15,height:20}));
+  const boxes=invoke(promoted).result;
+  assert.deepEqual(boxes.sources.map(n=>n.firstBox),[0,null,1,null,2]);
+  assert.deepEqual(boxes.boxes.map(n=>[n.parent,n.previousSibling,n.nextSibling]),
+    [[null,null,null],[0,null,2],[0,1,null]]);
+  const toggle=[{set:[{node:1,style:{display:'block'}}]},{set:[{node:1,style:promoted.nodes[1].style}]}];
+  for (const retain of ['copy','fresh','in-place'])
+    assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
   const hidden=doc(node(null),node(0,{display:'none'}),node(1,{width:30}),node(0,{height:14}));
   assert.deepEqual(invoke(hidden).result.sources.map(r=>r.firstBox),[0,null,null,1]);
   const ops=[{op:'insert',parent:0,before:1,style:{height:10}},
@@ -218,13 +244,21 @@ async function bench(incremental) {
 }
 
 async function chrome() {
-  const {readBoxes,openBrowser}=await import('./browser.mjs');
-  const browser=await openBrowser(option('--chrome',process.env.CHROMIUM));
+  const {readBoxes,openBrowser,scrollbarMetrics}=await import('./browser.mjs');
+  const path=option('--chrome',process.env.CHROMIUM);
+  const browser=await openBrowser(path);
+  let classic,classicPage,metrics;
   const results={passed:[],unsupported:[],failures:[]};
   try {
-    const page=await browser.newPage();
+    const normal=await browser.newPage();
     for (const {name,input} of fixtures('chrome')) {
-      const response=invoke(input,true);
+      if (input.scrollbars&&!classic) {
+        classic=await openBrowser(path,true);
+        classicPage=await classic.newPage();
+        metrics=await classicPage.evaluate(scrollbarMetrics);
+      }
+      const page=input.scrollbars?classicPage:normal;
+      const response=invoke(input.scrollbars?{...input,scrollbars:metrics}:input,true);
       if (!response) {results.unsupported.push(name);continue;}
       await page.setViewportSize(input.viewport);
       const boxes=await page.evaluate(readBoxes,input);
@@ -233,7 +267,7 @@ async function chrome() {
       if (fail) results.failures.push({name,...fail});
       else results.passed.push(name);
     }
-  } finally {await browser.close();}
+  } finally {await classic?.close();await browser.close();}
   report(results);
 }
 const task=args[0]||'smoke';

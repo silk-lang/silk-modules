@@ -7,9 +7,8 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.text { eq, startsWith, findByte, rfindByte }
 import std.text.idna
-import std.uri
+import std.net.address { IpAddress }
 import std.uri.percent
-import std.url
 
 fn at(s: str, c: u8, from: usize) -> usize {
   return match findByte(s, c, from) { .Some(i) => i, .None => s.len };
@@ -25,7 +24,7 @@ fn lower(a: AllocRef, s: str) -> Result<ByteBuf, AllocError> {
 }
 
 // Distinguish literal filesystem paths from already escaped URL paths.
-fn escape(a: AllocRef, s: str, file: bool, component: bool) -> Result<ByteBuf, AllocError> {
+fn escape(a: AllocRef, s: str, file: bool) -> Result<ByteBuf, AllocError> {
   out := try ByteBuf.withCapacity(a, s.len);
   if (file) {
     try appendFileURLPath(&mut out, s);
@@ -33,14 +32,9 @@ fn escape(a: AllocRef, s: str, file: bool, component: bool) -> Result<ByteBuf, A
   }
   for (i: usize = 0; i < s.len; i++) {
     c := s[i];
-    if (component) {
-      if (percent.unreserved(c) || c == 33 || c == 39 || c == 40 || c == 41 || c == 42)
-        try out.push(c);
-      else try percent.appendEscape(&mut out, c);
-      continue;
-    }
-    if (c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 96 || c == 123 || c == 125) try percent.appendEscape(&mut out, c);
-    else try out.push(c);
+    if (percent.unreserved(c) || c == 33 || c == 39 || c == 40 || c == 41 || c == 42)
+      try out.push(c);
+    else try percent.appendEscape(&mut out, c);
   }
   return .Ok(out);
 }
@@ -67,8 +61,8 @@ fn domain(a: AllocRef, input: str, unicode: bool) -> Result<ByteBuf, AllocError>
   for (i: usize = 0; i < input.len; i++) {
     c := input[i];
     if (c <= 32 || c == 127 || c == '#' || c == '%' || c == '/' || c == ':' ||
-      c == '<' || c == '>' || c == '@' || (c >= 91 && c <= 94) || c == '|') return .Ok(ByteBuf.new(a));
-    if (c >= 128 || ((i == 0 || input[i - 1] == '.') && i + 4 <= input.len && (c | 32) == 'x' &&
+      c == '<' || c == '>' || c == '?' || c == '@' || (c >= 91 && c <= 94) || c == '|') return .Ok(ByteBuf.new(a));
+    if (c >= 128 || (unicode && (i == 0 || input[i - 1] == '.') && i + 4 <= input.len && (c | 32) == 'x' &&
       (input[i + 1] | 32) == 'n' && input[i + 2] == '-' && input[i + 3] == '-')) ascii = false;
   }
   if (ascii) return lower(a, input);
@@ -80,7 +74,6 @@ fn domain(a: AllocRef, input: str, unicode: bool) -> Result<ByteBuf, AllocError>
   return .Ok(ByteBuf.new(a));
 }
 
-// Preserve URL characters outside the RFC 3986 grammar during resolution.
 // Escaped dots at a path boundary participate in dot-segment removal.
 fn dots(part: str) -> usize {
   count: usize = 0;
@@ -92,139 +85,466 @@ fn dots(part: str) -> usize {
   return count;
 }
 
-fn suffix(out: &mut ByteBuf, s: str) -> Result<bool, AllocError> {
-  part: u8 = 0;
-  for (i: usize = 0; i < s.len; i++) {
+fn letter(c: u8) -> bool { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
+
+fn digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
+
+fn radixPart(s: str) -> Option<u64> {
+  if (s.len == 0) return .None;
+  value: u64 = 0;
+  radix: u64 = 10;
+  start: usize = 0;
+  if (s.len >= 2 && s[0] == '0') {
+    if ((s[1] | 32) == 'x') {
+      radix = 16;
+      start = 2;
+    }
+    else {
+      radix = 8;
+      start = 1;
+    }
+  }
+  for (i := start; i < s.len; i++) {
     c := s[i];
-    if (c == '#' && part < 2) {
-      part = 2;
-      try out.push(c);
-      continue;
+    n: u64 = 16;
+    if (digit(c)) n = (u64)(c - '0');
+    else if ((c | 32) >= 'a' && (c | 32) <= 'f') n = (u64)((c | 32) - 'a' + 10);
+    if (n >= radix) return .None;
+    if (value <= 0xffffffffU) value = value * radix + n;
+  }
+  return .Some(value);
+}
+
+// The last IPv4 part may cover several bytes. Earlier parts are octets.
+// A numeric last label commits the parser to IPv4 even on invalid input.
+fn numericHost(name: &mut ByteBuf) -> Result<bool, AllocError> {
+  s := name.asStr();
+  end := s.len;
+  if (end > 0 && s[end - 1] == '.') end--;
+  if (end == 0) return .Ok(true);
+  if (!digit(s[end - 1]) && !((s[end - 1] | 32) >= 'a' && (s[end - 1] | 32) <= 'f') && (s[end - 1] | 32) != 'x') return .Ok(true);
+  tail := end;
+  while (tail > 0 && s[tail - 1] != '.') tail--;
+  if (tail == end || !digit(s[tail])) return .Ok(true);
+  if let .None = radixPart(s[tail..end]) {
+    for (i := tail; i < end; i++) if (!digit(s[i])) return .Ok(true);
+    return .Ok(false);
+  }
+  bits: u32 = 32;
+  pos: usize = 0;
+  number: u64 = 0;
+  while (pos < end) {
+    next := at(s[..end], '.', pos);
+    n := match radixPart(s[pos..next]) { .Some(v) => v, .None => { return .Ok(false); } };
+    if (next == end) {
+      if (n >= (1ULL << bits)) return .Ok(false);
+      number |= n;
+      break;
     }
-    if (c == '?' && part == 0) {
-      part = 1;
-      try out.push(c);
-      continue;
-    }
-    if (part == 0 && (c == '.' || c == '%') && (i == 0 || s[i - 1] == '/')) {
-      end := i;
-      while (end < s.len && s[end] != '/' && s[end] != '?' && s[end] != '#') end++;
-      n := dots(s[i..end]);
-      if (n > 0) {
-        try out.pushRepeated('.', n);
-        i = end - 1;
-        continue;
-      }
-    }
-    if (c == '%' || c == '[' || c == ']' || c == '|' || c == '#' || c == 92 ||
-      (part != 0 && (c == '^' || c == '{' || c == '}' || (part == 1 && c == 96)))) {
-      try percent.appendEscape(out, c);
-    } else if (c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 96 ||
-      (part == 0 && (c == '^' || c == '{' || c == '}')) || (part == 1 && c == 39)) {
-      try out.pushStr("%25");
-      digits: str = "0123456789ABCDEF";
-      try out.push(digits[c >> 4]);
-      try out.push(digits[c & 15]);
-    } else try out.push(c);
+    if (n > 255 || bits <= 8) return .Ok(false);
+    bits -= 8;
+    number |= n << bits;
+    pos = next + 1;
+  }
+  name.clear();
+  for (i: u32 = 0; i < 4; i++) {
+    if (i > 0) try name.push('.');
+    try name.pushU64((number >> (24 - i * 8)) & 255);
   }
   return .Ok(true);
 }
 
-// Convert the authority first so UTF-8 host labels go through IDNA, while
-// non-ASCII path/query bytes retain their original UTF-8 representation.
-fn prepare(a: AllocRef, s: str) -> Result<Option<ByteBuf>, AllocError> {
-  colon := at(s, 58, 0);
-  off := colon < s.len && colon < at(s, 47, 0) ? colon + 1 : 0;
-  if (!startsWith(s[off..], "//")) {
-    out := ByteBuf.new(a);
-    if (startsWith(s, "file:/")) try out.pushStr("file://localhost");
-    try suffix(&mut out, startsWith(s, "file:/") ? s[5..] : s);
-    return .Ok(.Some(out));
-  }
-  begin := off + 2;
-  end := begin;
-  while (end < s.len && s[end] != 47 && s[end] != 63 && s[end] != 35) end++;
-  if let .Some(i) = rfindByte(s[begin..end], 64) { begin += i + 1; }
-  hostEnd := begin;
-  while (hostEnd < end && s[hostEnd] != 58) hostEnd++;
-  prefix := try escape(a, s[..begin], false, false);
-  if (begin == end && off == 5 && startsWith(s, "file:")) try prefix.pushStr("localhost");
-  else if (begin < hostEnd && s[begin] != 91) {
-    host := try decode(a, s[begin..hostEnd], false);
-    name := try domain(a, host.asStr(), false);
-    if (name.len() == 0) return .Ok(.None);
-    try prefix.pushStr(name.asStr());
-    begin = hostEnd;
-  }
-  if (end > begin && s[end - 1] == ':') try prefix.pushStr(s[begin..end - 1]);
-  else try prefix.pushStr(s[begin..end]);
-  try suffix(&mut prefix, s[end..]);
-  return .Ok(.Some(prefix));
+fn drive(s: str) -> bool {
+  return s.len >= 2 && letter(s[0]) && (s[1] == ':' || s[1] == '|') && (s.len == 2 || s[2] == '/');
 }
 
-fn set(vm: &mut VM, obj: Value, key: str, text: str) -> Result<bool, AllocError> {
+fn schemeEnd(s: str) -> usize {
+  if (s.len == 0 || !letter(s[0])) return 0;
+  for (i: usize = 1; i < s.len; i++) {
+    c := s[i];
+    if (c == ':') return i + 1;
+    if (!(letter(c) || digit(c) || c == '+' || c == '-' || c == '.')) break;
+  }
+  return 0;
+}
+
+enum Part : u8 { Path, User, Query, SpecialQuery, Fragment, Opaque }
+
+fn append(out: &mut ByteBuf, s: str, part: Part) -> Result<bool, AllocError> {
+  start: usize = 0;
+  for (i: usize = 0; i < s.len; i++) {
+    c := s[i];
+    encode := c < 32 || c >= 127;
+    if (part != .Opaque && (c == 32 || c == 34 || c == '<' || c == '>')) encode = true;
+    if (part == .Fragment && c == 96) encode = true;
+    if (part == .Query || part == .SpecialQuery) {
+      if (c == '#' || (part == .SpecialQuery && c == 39)) encode = true;
+    }
+    if (part == .Path || part == .User) {
+      if (c == '#' || c == '?' || c == '^' || c == 96 || c == '{' || c == '}') encode = true;
+      if (part == .User && (c == '/' || c == ':' || c == ';' || c == '=' || c == '@' ||
+        (c >= 91 && c <= 93) || c == '|')) encode = true;
+    }
+    if (!encode) continue;
+    if (i > start) try out.pushStr(s[start..i]);
+    try percent.appendEscape(out, c);
+    start = i + 1;
+  }
+  return out.pushStr(s[start..]);
+}
+
+// Apply a reference directly to a parsed base. The component buffers retain
+// their capacity on replacement. No combined URL needs to be reparsed.
+owned struct Address {
+  a: AllocRef,
+  scheme: ByteBuf, host: ByteBuf, port: ByteBuf, path: ByteBuf,
+  username: ByteBuf, password: ByteBuf, query: ByteBuf, fragment: ByteBuf,
+  authority: bool, special: bool, file: bool, opaque: bool, hasQuery: bool, hasFragment: bool,
+  defaultPort: i32,
+}
+
+impl Address {
+  fn init(a: AllocRef) -> Self {
+    state: Self = {
+      a, ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a),
+      ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a),
+      false, false, false, false, false, false, -1
+    };
+    return state;
+  }
+
+  fn setScheme(self: &mut Self, s: str) {
+    self.file = eq(s, "file:");
+    self.defaultPort = eq(s, "http:") || eq(s, "ws:") ? 80 :
+      eq(s, "https:") || eq(s, "wss:") ? 443 :
+      eq(s, "ftp:") ? 21 : -1;
+    self.special = self.file || self.defaultPort >= 0;
+  }
+
+  fn authorityPart(self: &mut Self, text: str) -> Result<bool, AllocError> {
+    self.username.clear();
+    self.password.clear();
+    self.port.clear();
+    self.host.clear();
+    start: usize = 0;
+    if let .Some(i) = rfindByte(text, '@') {
+      if (self.file) return .Ok(false);
+      split := at(text[..i], ':', 0);
+      try append(&mut self.username, text[..split], .User);
+      if (split < i) try append(&mut self.password, text[split + 1..i], .User);
+      start = i + 1;
+    }
+    end := at(text, ':', start);
+    if (start < text.len && text[start] == '[') {
+      end = at(text, ']', start);
+      if (end == text.len) return .Ok(false);
+      addr := match IpAddress.parse(text[start + 1..end]) {
+        .Ok(v) => v, .Err(_) => { return .Ok(false); }
+      };
+      if (!addr.v6) return .Ok(false);
+      b: [46]u8 = {};
+      n := match addr.formatInto(b) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+      try self.host.push('[');
+      try self.host.pushBytes(b[..n]);
+      try self.host.push(']');
+      end++;
+    } else if (start == end) {
+      if ((self.special && !self.file) || text.len > 0) return .Ok(false);
+    } else if (self.special) {
+      plain := text[start..end];
+      decoded := ByteBuf.new(self.a);
+      if (at(plain, '%', 0) < plain.len) {
+        decoded = try decode(self.a, plain, false);
+        plain = decoded.asStr();
+      }
+      name := try domain(self.a, plain, false);
+      if (name.len() == 0 || !(try numericHost(&mut name))) return .Ok(false);
+      for (i: usize = 0; i < name.len(); i++) {
+        c := name.asBytes()[i];
+        if (c <= 32 || c == '%' || c == '#' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@' ||
+          (c >= 91 && c <= 94) || c == '|' || c == 127) return .Ok(false);
+      }
+      if (!self.file || !name.eqStr("localhost")) self.host = name;
+    } else {
+      for (i := start; i < end; i++) {
+        c := text[i];
+        if (c == 0 || c == 32 || c == '<' || c == '>' || (c >= 91 && c <= 94) || c == '|') return .Ok(false);
+      }
+      try append(&mut self.host, text[start..end], .Opaque);
+    }
+    if (end < text.len) {
+      if (self.file || text[end] != ':') return .Ok(false);
+      if (end + 1 == text.len) return .Ok(true);
+      n: i32 = 0;
+      for (i := end + 1; i < text.len; i++) {
+        if (!digit(text[i])) return .Ok(false);
+        n = n * 10 + (i32)(text[i] - '0');
+        if (n > 65535) return .Ok(false);
+      }
+      if (n != self.defaultPort) try self.port.pushU64((u64)n);
+    }
+    return .Ok(true);
+  }
+
+  fn shorten(self: &mut Self) {
+    s := self.path.asStr();
+    if (self.file && s.len == 3 && drive(s[1..])) return;
+    if let .Some(i) = rfindByte(s, '/') { self.path.truncate(i); }
+  }
+
+  fn pathPart(self: &mut Self, s: str, relative: bool) -> Result<bool, AllocError> {
+    start: usize = 0;
+    if (s.len > 0 && s[0] == '/') {
+      start = 1;
+      old := self.path.asStr();
+      if (relative && self.file && old.len >= 3 && drive(old[1..]) && !drive(s[1..])) self.path.truncate(3);
+      else self.path.clear();
+    } else if (relative && !(self.file && drive(s))) self.shorten();
+    else self.path.clear();
+    if (s.len == 0 && !self.special) return .Ok(true);
+    while (true) {
+      end := at(s, '/', start);
+      part := s[start..end];
+      n := dots(part);
+      if (n == 2) self.shorten();
+      if (n == 0 || end == s.len) {
+        try self.path.push('/');
+        if (n == 0) {
+          if (self.file && self.path.len() == 1 && drive(part)) {
+            try self.path.push(part[0]);
+            try self.path.push(':');
+          } else try append(&mut self.path, part, .Path);
+        }
+      }
+      if (end == s.len) break;
+      start = end + 1;
+    }
+    return .Ok(true);
+  }
+
+  fn apply(self: &mut Self, raw: str) -> Result<bool, AllocError> {
+    start: usize = 0;
+    end := raw.len;
+    while (start < end && raw[start] <= 32) start++;
+    while (end > start && raw[end - 1] <= 32) end--;
+    text := raw[start..end];
+    clean := ByteBuf.new(self.a);
+    if (at(text, 9, 0) < text.len || at(text, 10, 0) < text.len || at(text, 13, 0) < text.len) {
+      for (i: usize = 0; i < text.len; i++) {
+        c := text[i];
+        if (c != 9 && c != 10 && c != 13) try clean.push(c);
+      }
+      text = clean.asStr();
+    }
+    hash := at(text, '#', 0);
+    q := at(text[..hash], '?', 0);
+    body := text[..q];
+    off := schemeEnd(body);
+    relative := off == 0;
+    if (relative && self.scheme.len() == 0) return .Ok(false);
+    if (off > 0) {
+      scheme := try lower(self.a, body[..off]);
+      relative = self.special && self.scheme.eqStr(scheme.asStr());
+      self.setScheme(scheme.asStr());
+      self.scheme = scheme;
+      if (!relative) self.opaque = false;
+    }
+    if (relative && self.opaque && (text.len == 0 || text[0] != '#')) return .Ok(false);
+    rest := body[off..];
+    converted := ByteBuf.new(self.a);
+    if (self.special && at(rest, 92, 0) < rest.len) {
+      for (i: usize = 0; i < rest.len; i++) try converted.push(rest[i] == 92 ? '/' : rest[i]);
+      rest = converted.asStr();
+    }
+    newHost := startsWith(rest, "//") || (!relative && self.special && !self.file);
+    if (!relative || newHost) {
+      self.host.clear();
+      self.port.clear();
+      self.username.clear();
+      self.password.clear();
+      self.authority = newHost || self.file;
+    }
+    pos: usize = 0;
+    if (newHost) {
+      pos = startsWith(rest, "//") ? 2 : 0;
+      if (self.special && !self.file) while (pos < rest.len && rest[pos] == '/') pos++;
+      stop := at(rest, '/', pos);
+      if (!(self.file && drive(rest[pos..stop]))) {
+        if (!(try self.authorityPart(rest[pos..stop]))) return .Ok(false);
+        pos = stop;
+      }
+    }
+    if (!relative || rest.len != 0) {
+      self.opaque = !relative && !self.authority && (rest.len == 0 || rest[0] != '/');
+      if (self.opaque) {
+        self.path.clear();
+        try append(&mut self.path, rest, .Opaque);
+        if (rest.len > 0 && rest[rest.len - 1] == 32) {
+          self.path.truncate(self.path.len() - 1);
+          try self.path.pushStr("%20");
+        }
+      } else try self.pathPart(rest[pos..], relative && !newHost);
+      self.hasQuery = false;
+    }
+    if (q < hash) {
+      self.hasQuery = true;
+      self.query.clear();
+      try append(&mut self.query, text[q + 1..hash], self.special ? Part.SpecialQuery : Part.Query);
+    }
+    self.hasFragment = hash < text.len;
+    if (self.hasFragment) {
+      self.fragment.clear();
+      try append(&mut self.fragment, text[hash + 1..], .Fragment);
+    }
+    return .Ok(true);
+  }
+}
+
+fn add(vm: &mut VM, obj: Value, text: str) -> Result<bool, AllocError> {
   v := try vm.string(text);
-  return vm.setField(obj, key, v);
+  return vm.push(obj, v);
 }
 
-fn field(a: AllocRef, vm: &mut VM, obj: Value, key: str, text: str) -> Result<bool, AllocError> {
-  if (at(text, '%', 0) == text.len) return set(vm, obj, key, text);
-  plain := try decode(a, text, false);
-  return set(vm, obj, key, plain.asStr());
+fn field(a: AllocRef, vm: &mut VM, obj: Value, text: str) -> Result<bool, AllocError> {
+  if (at(text, '%', 0) == text.len && at(text, '+', 0) == text.len) return add(vm, obj, text);
+  plain := try decode(a, text, true);
+  return add(vm, obj, plain.asStr());
+}
+
+// Split the form in one native transition, retaining duplicate keys and
+// field order. A stable input copy permits interning each key and value.
+fn formPairs(a: AllocRef, vm: &mut VM, input: Value) -> Result<Value, AllocError> {
+  bytes := try ByteBuf.fromStr(a, vm.asText(input));
+  s := bytes.asStr();
+  rows := try vm.array(4);
+  start: usize = 0;
+  while (start < s.len) {
+    end := at(s, '&', start);
+    if (end != start) {
+      eqAt := at(s[..end], '=', start);
+      pair := try vm.array(2);
+      try field(a, vm, pair, s[start..eqAt]);
+      try field(a, vm, pair, eqAt < end ? s[eqAt + 1..end] : "");
+      try vm.push(rows, pair);
+    }
+    start = end + 1;
+  }
+  return .Ok(rows);
 }
 
 fn parse(a: AllocRef, vm: &mut VM, input: Value, base: Value) -> Result<Value, AllocError> {
-  raw := vm.asText(input);
-  start: usize = 0;
-  end := raw.len;
-  while (start < end && raw[start] <= 32) start++;
-  while (end > start && raw[end - 1] <= 32) end--;
-  text := match try prepare(a, raw[start..end]) { .Some(v) => v, .None => { return .Ok(undefined()); } };
-  relative := match uri.parse(text.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(undefined()); } };
-  resolved := ByteBuf.new(a);
-  if (relative.scheme.len == 0 || relative.hasAuthority) {
-    parent := match try prepare(a, vm.asText(base)) { .Some(v) => v, .None => { return .Ok(undefined()); } };
-    from := relative.scheme.len == 0 ? parent.asStr() : text.asStr();
-    resolved = match url.resolve(a, from, text.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(undefined()); } };
-  } else resolved = text;
-  ref := match uri.parse(resolved.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(undefined()); } };
-  scheme := try lower(a, ref.scheme);
-  file := scheme.eqStr("file");
-  http := scheme.eqStr("http") || scheme.eqStr("ws");
-  https := scheme.eqStr("https") || scheme.eqStr("wss");
-  ftp := scheme.eqStr("ftp");
-  if ((http || https || ftp) && ref.host.len == 0) return .Ok(undefined());
-  host := try lower(a, ref.host);
-  if (file && host.eqStr("localhost")) host.clear();
-  if (at(ref.host, 58, 0) < ref.host.len) {
-    literal := try ByteBuf.fromStr(a, "[");
-    try literal.pushStr(host.asStr());
-    try literal.push(93);
-    host = literal;
-  }
-  port := ByteBuf.new(a);
-  if let .Some(n) = ref.port {
-    if (file) return .Ok(undefined());
-    if (!(http && n == 80) && !(https && n == 443) && !(ftp && n == 21)) try port.pushU64(n);
-  }
-  obj := try vm.object(9);
-  try scheme.push(58);
-  try set(vm, obj, "protocol", scheme.asStr());
-  try set(vm, obj, "hostname", host.asStr());
-  try set(vm, obj, "port", port.asStr());
-  try field(a, vm, obj, "pathname", ref.path.len == 0 && ref.hasAuthority ? "/" : ref.path);
-  try set(vm, obj, "authority", ref.hasAuthority ? "//" : "");
-  if let .Some(user) = ref.userInfo {
-    split := at(user, 58, 0);
-    try set(vm, obj, "username", user[..split]);
-    if (split < user.len) try set(vm, obj, "password", user[split + 1..]);
-  }
-  if let .Some(q) = ref.query { try field(a, vm, obj, "query", q); }
-  if let .Some(h) = ref.fragment { try field(a, vm, obj, "fragment", h); }
+  state := Address.init(a);
+  if (vm.asText(base).len > 0 && !(try state.apply(vm.asText(base)))) return .Ok(undefined());
+  if (!(try state.apply(vm.asText(input)))) return .Ok(undefined());
+  // Fixed slot order shared with the bootstrap. No general object property
+  // lookups are needed to initialize the nine public components.
+  obj := try vm.array(9);
+  try add(vm, obj, state.scheme.asStr());
+  try add(vm, obj, state.host.asStr());
+  try add(vm, obj, state.port.asStr());
+  try add(vm, obj, state.path.asStr());
+  try add(vm, obj, state.authority ? "//" : "");
+  try add(vm, obj, state.username.asStr());
+  try add(vm, obj, state.password.asStr());
+  if (state.hasQuery) try add(vm, obj, state.query.asStr());
+  else try vm.push(obj, undefined());
+  if (state.hasFragment) try add(vm, obj, state.fragment.asStr());
+  else try vm.push(obj, undefined());
   return .Ok(obj);
 }
 
+// URL setters accept a numeric port prefix, preserving the previous port
+// on overflow or a non-numeric suffix without digits.
+fn portValue(a: AllocRef, vm: &mut VM, s: str, defaultPort: i32) -> Result<Value, AllocError> {
+  if (s.len == 0 || !digit(s[0])) return .Ok(undefined());
+  n: i32 = 0;
+  for (i: usize = 0; i < s.len && digit(s[i]); i++) {
+    n = n * 10 + (i32)(s[i] - '0');
+    if (n > 65535) return .Ok(undefined());
+  }
+  text := ByteBuf.new(a);
+  if (n != defaultPort) try text.pushU64((u64)n);
+  return vm.string(text.asStr());
+}
+
+fn pair(vm: &mut VM, text: str, value: Value) -> Result<Value, AllocError> {
+  result := try vm.array(2);
+  try add(vm, result, text);
+  try vm.push(result, value);
+  return .Ok(result);
+}
+
+// Setters are state overrides. Parse only the component being replaced,
+// preserving the distinct escaping and failure behavior for each one.
+fn component(a: AllocRef, vm: &mut VM, op: str, input: Value, extra: Value) -> Result<Value, AllocError> {
+  raw := vm.asText(input);
+  scheme := vm.asText(extra);
+  out := ByteBuf.new(a);
+  if (eq(op, "user")) {
+    try append(&mut out, raw, .User);
+    return vm.string(out.asStr());
+  }
+  state := Address.init(a);
+  conversion := eq(op, "ascii") || eq(op, "unicode");
+  state.setScheme(conversion ? "http:" : scheme);
+  clean := try ByteBuf.withCapacity(a, raw.len + 1);
+  for (i: usize = 0; i < raw.len; i++) {
+    c := raw[i];
+    if (c == 9 || c == 10 || c == 13) continue;
+    if (state.special && c == 92 && !eq(op, "query") && !eq(op, "fragment")) c = '/';
+    try clean.push(c);
+  }
+  if (eq(op, "protocol")) {
+    try clean.push(':');
+    end := schemeEnd(clean.asStr());
+    if (end == 0) return .Ok(undefined());
+    proto := try lower(a, clean.asStr()[..end]);
+    wasSpecial := state.special;
+    state.setScheme(proto.asStr());
+    if (wasSpecial != state.special) return .Ok(undefined());
+    if (state.defaultPort >= 0) try out.pushU64((u64)state.defaultPort);
+    port := try vm.string(out.asStr());
+    return pair(vm, proto.asStr(), port);
+  }
+  s := clean.asStr();
+  if (eq(op, "path")) {
+    try state.pathPart(s, false);
+    return vm.string(state.path.asStr());
+  }
+  if (eq(op, "query") || eq(op, "fragment")) {
+    try append(&mut out, s, eq(op, "fragment") ? Part.Fragment : state.special ? Part.SpecialQuery : Part.Query);
+    return vm.string(out.asStr());
+  }
+  if (eq(op, "port")) {
+    if (raw.len == 0) return vm.string("");
+    return portValue(a, vm, s, state.defaultPort);
+  }
+  stop: usize = 0;
+  while (stop < s.len && s[stop] != '/' && s[stop] != '#' && s[stop] != '?') stop++;
+  host := s[..stop];
+  start: usize = 0;
+  if (host.len > 0 && host[0] == '[') start = at(host, ']', 0);
+  end := at(host, ':', start);
+  withPort := end < stop;
+  if ((withPort && (!eq(op, "host") || state.file || end == 0)) ||
+    at(host[..end], '@', 0) != end || !(try state.authorityPart(host[..end]))) {
+    if (conversion) return vm.string("");
+    return .Ok(undefined());
+  }
+  if (conversion) {
+    if (eq(op, "unicode")) {
+      name := try domain(a, state.host.asStr(), true);
+      if (name.len() > 0) return vm.string(name.asStr());
+    }
+    return vm.string(state.host.asStr());
+  }
+  port := undefined();
+  if (withPort) port = try portValue(a, vm, host[end + 1..], state.defaultPort);
+  return pair(vm, state.host.asStr(), port);
+}
+
 pub fn dispatch(a: AllocRef, vm: &mut VM, op: str, input: Value, extra: Value) -> Result<Value, AllocError> {
+  if (eq(op, "pairs")) return formPairs(a, vm, input);
   if (eq(op, "parse")) return parse(a, vm, input, extra);
   s := vm.asText(input);
   if (eq(op, "form")) {
@@ -241,9 +561,9 @@ pub fn dispatch(a: AllocRef, vm: &mut VM, op: str, input: Value, extra: Value) -
     }
   }
   out := ByteBuf.new(a);
-  if (eq(op, "ascii") || eq(op, "unicode")) out = try domain(a, s, eq(op, "unicode"));
+  if (eq(op, "file") || eq(op, "component")) out = try escape(a, s, eq(op, "file"));
   else if (eq(op, "decode") || eq(op, "strict") || eq(op, "unform") || eq(op, "fromFile")) out = try decode(a, s, eq(op, "unform"));
-  else out = try escape(a, s, eq(op, "file"), eq(op, "component"));
+  else return component(a, vm, op, input, extra);
   if ((eq(op, "strict") || eq(op, "fromFile")) && !utf8.isValid(out.asStr())) return .Ok(undefined());
   return vm.string(out.asStr());
 }

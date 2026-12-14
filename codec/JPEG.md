@@ -58,3 +58,18 @@ for file in build/jpeg/*.jpg; do
   done
 done
 ```
+
+## Package and grayscale measurements
+
+Compared the caller-buffer decoder to Vel modules `9de1be8` with compiler `28a5f68` on Linux x86-64. Both builds used the same generated images, `-O3` and logical CPU 2. As in the [CPU benchmark](../benchmarks/cpu.py), substitute `benchmarks.cpu` for `std.time` in the benchmark driver to time process CPU. Alternate the launch order for each pair. Every invocation used ten measured decodes after two warmups. All checksums agreed.
+
+The first 19-pair run showed a possible 2.7% increase for LLVM grayscale baseline. A separate single-component output loop now reads packed samples without dividing by the chroma sampling factors. These are the 25-pair repeat measurements for that path. Times are independent medians in ms per decode. The percentage is the median within-pair change.
+
+| Image | Backend | Previous | Current | Change |
+|---|---|---:|---:|---:|
+| Grayscale baseline | Direct | 5.669 | 4.849 | −14.1% |
+| Grayscale baseline | LLVM | 3.832 | 3.279 | −15.0% |
+| Grayscale progressive | Direct | 7.386 | 6.519 | −11.9% |
+| Grayscale progressive | LLVM | 4.614 | 4.140 | −10.5% |
+
+The new owned API allocates scratch and image buffers. These results measure the reusable-buffer path only.

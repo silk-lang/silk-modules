@@ -2,6 +2,8 @@
 
 Use `codec.sniff(data)` to distinguish PNG, JPEG and unknown signatures. See [JPEG decoding and metadata](JPEG.md) and [color management and orientation](COLOR.md). `codec.orient(width, height, orientation, src, dst)` applies all eight EXIF orientations to disjoint packed pixel buffers. Unknown values copy the original. Orientations 5–8 exchange width and height.
 
+Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec/) and [JPEG](../jpeg/). The original direct-file and workspace APIs remain available.
+
 ## Raw PNG
 
 A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It shares the [compression](../compression) module's CRC-32 and zlib implementation and the [graphics](../graphics) module's premultiplied pixel format.

@@ -1,5 +1,8 @@
 // Memory-bounded baseline, extended sequential and progressive 8-bit JPEG.
-import jpeg.header { Header, inspect }
+import jpeg.header { Header, inspect, inspectChecked, JpegError, Metadata, read }
+import rgba_image { Image }
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
 import jpeg.entropy { Tables, Band, Reader }
 import jpeg.idct { transform, channel, Packed }
 import std.encoding.endian { readU16Be }
@@ -203,7 +206,29 @@ fn sample(p: &Plane, scratch: &[i32], x: usize, y: usize) -> u32 {
   return (word >> ((x & 3) * 8)) & 255;
 }
 
-fn compose(h: &Header, f: &Frame, scratch: &[i32], pixels: &mut [u32]) {
+fn compose<T>(h: &Header, f: &Frame, scratch: &[i32], pixels: &mut [T]) {
+  // A single component uses one sample per pixel regardless of the
+  // declared sampling factors. Read the packed words in block order.
+  if (h.componentCount == 1) {
+    for (y: usize = 0; y < h.height; y++) {
+      row := y * h.width;
+      base := (y >> 3) * f.planes[0].columns * 16 + (y & 7) * 2;
+      for (x: usize = 0; x < h.width; x++) {
+        word := (u32)scratch[base + (x >> 3) * 16 + ((x >> 2) & 1)];
+        gray := (word >> ((x & 3) * 8)) & 255;
+        static if (sizeof(T) == 1) {
+          at := (row + x) * 4;
+          pixels[at] = (T)gray;
+          pixels[at + 1] = (T)gray;
+          pixels[at + 2] = (T)gray;
+          pixels[at + 3] = (T)255;
+        } else {
+          pixels[row + x] = (T)(gray * 0x01010100U | 255);
+        }
+      }
+    }
+    return;
+  }
   rgb := match h.adobeTransform {
     .Some(t) => t == 0,
     .None => !h.jfif && h.components[0].id == 82 && h.components[1].id == 71 && h.components[2].id == 66,
@@ -220,23 +245,43 @@ fn compose(h: &Header, f: &Frame, scratch: &[i32], pixels: &mut [u32]) {
       red := first;
       green := first;
       blue := first;
-      if (h.componentCount == 3) {
-        second := sample(q, scratch, x * q.h / f.maxH, qy);
-        third := sample(r, scratch, x * r.h / f.maxH, ry);
-        if (rgb) {
-          green = second;
-          blue = third;
-        } else {
-          cb := (f64)second - 128.0;
-          cr := (f64)third - 128.0;
-          red = channel((f64)first + 1.402 * cr);
-          green = channel((f64)first - 0.344136 * cb - 0.714136 * cr);
-          blue = channel((f64)first + 1.772 * cb);
-        }
+      second := sample(q, scratch, x * q.h / f.maxH, qy);
+      third := sample(r, scratch, x * r.h / f.maxH, ry);
+      if (rgb) {
+        green = second;
+        blue = third;
+      } else {
+        cb := (f64)second - 128.0;
+        cr := (f64)third - 128.0;
+        red = channel((f64)first + 1.402 * cr);
+        green = channel((f64)first - 0.344136 * cb - 0.714136 * cr);
+        blue = channel((f64)first + 1.772 * cb);
       }
-      pixels[y * h.width + x] = (red << 24) | (green << 16) | (blue << 8) | 255;
+      index := y * h.width + x;
+      static if (sizeof(T) == 1) {
+        pixels[index * 4] = (T)red;
+        pixels[index * 4 + 1] = (T)green;
+        pixels[index * 4 + 2] = (T)blue;
+        pixels[index * 4 + 3] = (T)255;
+      } else {
+        pixels[index] = (T)((red << 24) | (green << 16) | (blue << 8) | 255);
+      }
     }
   }
+}
+
+fn reconstruct(data: &[u8], h: &Header, f: &mut Frame, scratch: &mut [i32]) -> bool {
+  if (!scans(data, h, f, scratch)) return false;
+  if (h.progressive) {
+    for (i: usize = 0; i < h.componentCount; i++) {
+      p := &f.planes[i];
+      for (b := p.start; b < p.start + p.columns * p.rows; b++) {
+        packed := transform(scratch[b * 64..b * 64 + 64], p.quantization[..]);
+        store(scratch, b, packed);
+      }
+    }
+  }
+  return true;
 }
 
 // On failure only scratch can have changed. Output is opaque 0xRRGGBBAA in
@@ -248,16 +293,37 @@ pub fn decode(data: &[u8], pixels: &mut [u32], scratch: &mut [i32]) -> bool {
   if (h.progressive) {
     for (i: usize = 0; i < f.words; i++) scratch[i] = 0;
   }
-  if (!scans(data, &h, &mut f, scratch)) return false;
-  if (h.progressive) {
-    for (i: usize = 0; i < h.componentCount; i++) {
-      p := &f.planes[i];
-      for (b := p.start; b < p.start + p.columns * p.rows; b++) {
-        packed := transform(scratch[b * 64..b * 64 + 64], p.quantization[..]);
-        store(scratch, b, packed);
-      }
-    }
-  }
-  compose(&h, &f, scratch, pixels);
+  if (!reconstruct(data, &h, &mut f, scratch)) return false;
+  compose<u32>(&h, &f, scratch, pixels);
   return true;
+}
+
+pub owned struct Decoded {
+  pub image: Image,
+  pub metadata: Metadata,
+}
+
+// Reconstruct into the zeroed scratch allocation before allocating output.
+// Emit RGBA bytes directly to avoid a second full-size pixel buffer.
+pub fn decodeOwned(a: AllocRef, data: &[u8]) -> Result<Image, JpegError> {
+  h := try inspectChecked(data);
+  if (h.componentCount != 1 && h.componentCount != 3) return .Err(.Unsupported);
+  f: Frame = {};
+  if (!prepare(&h, &mut f)) return .Err(.TooLarge);
+  scratch := match Vec<i32>.zeroed(a, f.words) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  if (!reconstruct(data, &h, &mut f, scratch.asMutSlice())) return .Err(.InvalidData);
+  image := match Image.make(a, (u32)h.width, (u32)h.height) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  compose<u8>(&h, &f, scratch.asSlice(), image.dataMut());
+  return .Ok(image);
+}
+
+pub fn decodeWithMetadata(a: AllocRef, data: &[u8]) -> Result<Decoded, JpegError> {
+  metadata := try read(a, data);
+  image := try decodeOwned(a, data);
+  result: Decoded = { image, metadata };
+  return .Ok(result);
 }

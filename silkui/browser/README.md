@@ -15,6 +15,7 @@ Run the following from the repository root with Vel, Playwright and system Chrom
 
 ```sh
 for b in direct llvm; do
+  vel run --target ui-browser-layout-tests --backend="$b" -O3 --cfg allocChecks
   sh graphics/ui_renderer/browser/build.sh tree "$b"
   node silkui/browser/tests.mjs "build/wasm/$b/ui_tree.wasm"
   node graphics/ui_renderer/browser/test.cjs "build/wasm/$b/ui_tree.wasm" 8
@@ -23,7 +24,9 @@ done
 
 [The test page](test-page.html) also provides the upstream `window.runTrees(indices, timeout)` entry point when the repository root is served over localhost. Append `?backend=llvm` to select the LLVM guest. Each result includes the index, dimensions and tightly packed RGBA8 arrays from the CPU and GPU.
 
-The fixtures use explicit box sizes and positions from the Silk layout outputs, including the two highlighted lines and selection. Automatic CSS sizing of every box and interactive editing behavior still differ from the Silk fixtures.
+The [fixture builder](fixtures.vel) uses block and flex styles for all four trees. The [painter](scene.vel) measures intrinsic text widths with Noto Sans, resolves the available space and reflows constrained paragraphs. The same paragraphs drive painting. The highlighted phrase wraps with its body text, with padding and rounded corners at the two ends. This case supports a single left-to-right decoration. The browser guest uses a preset selection and wheel event. The [native demo](../demo/) handles interactive editing.
+
+[Layout tests](layout_tests.vel) resize each retained tree, check a narrow and wide card body, replace text and remove and reuse an inbox row. The browser snapshots keep the original viewport dimensions for comparison.
 
 The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader.
 
@@ -47,3 +50,12 @@ Before the layout updates, on this shared Linux host, the previous Vel implement
 | LLVM | 149.97, 140.44 | 151.01, 139.84 |
 
 Wall-clock results varied with contention. An unpinned LLVM run took 140.98 ms before and 152.86 ms after, a larger variation than the pinned pairs. The timings do not establish a speedup or performance parity with Silk.
+
+For the switch from fixed positions to automatic layout, two pinned runs alternated the old and new Wasm guests and reversed their initial order between runs. After four warmups, the median per-thread CPU times over 31 samples were as follows. All four benchmark images, including the scrolled inbox, matched between versions. Both versions transferred 320,512 texture bytes per sample.
+
+| Backend | Fixed positions (ms) | Automatic layout (ms) |
+|---|---|---|
+| Direct | 111.46, 109.84 | 108.46, 110.93 |
+| LLVM | 119.89, 120.65 | 121.02, 120.11 |
+
+The timing differences changed direction between runs. The browser guest now allocates 256 KiB for its glyph atlas, down from 1 MiB. The resizable native demo keeps the full 1 MiB.

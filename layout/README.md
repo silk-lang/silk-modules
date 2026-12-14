@@ -37,7 +37,7 @@ Check the boolean result of each compute before reading geometry. `sourceBounds(
 
 ## Supported layout
 
-- Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining margin collapse across siblings, empty boxes and parent edges, horizontal auto margins and aspect ratios. Relative, absolute, fixed and sticky positioning support physical insets.
+- Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining margin collapse across siblings, empty boxes and parent edges, horizontal auto margins and aspect ratios. Atomic inline blocks, flex and grid boxes wrap at box boundaries and align their baselines. Relative, absolute, fixed and sticky positioning support physical insets.
 - Flexbox supports row and column directions, RTL, order, reversal, multiline wrapping, gaps, automatic minimums, auto margins, first and last baseline groups and alignment. The flexible length algorithm repeatedly freezes clamped items and redistributes remaining space with scaled shrink weights and fractional factors.
 - Grid supports row and column flow, dense or sparse packing, explicit placement, spans, gaps, fixed, percent, auto, fractional and pixel-minimum flexible tracks. Linear row-major placement with fixed column counts supports up to 1,024 rows and 64 columns. The occupancy map for explicit placements, spans, column flow and collapsed tracks supports up to 64 tracks per axis including implicit tracks. Invalid spans, out-of-range templates and overflow of the occupancy map make the compute fail.
 
@@ -57,6 +57,17 @@ After layout, call `tree.setViewportScroll(x, y)` with the used viewport scroll 
 
 Set a non-root style to `Position.Sticky` and use, for example, `style.inset.top = Dimension.px(8)` to hold its top edge eight pixels from the viewport until the containing block ends. Percentage insets resolve against the nearest scrollport. The engine allows the sticky view rectangle to grow at logical end for oversized boxes. For a nested scroll container, set `overflowX` or `overflowY` to `Overflow.Scroll`, `Auto` or `Hidden`, then call `tree.setScroll(id, x, y)` with used offsets. Overflow clipping follows padding edges. `Overflow.Clip` alone clips without establishing a scroll container. Use `tree.visibleBounds(id)` to intersect a border box with the viewport and clipping ancestors along the containing block chain. Scroll extent computation, automatic clamping and root sticky positioning remain open.
 
+Scrollbar metrics come from the host. Supply CSS pixel thicknesses and
+placement through `ScrollbarHost.normal` and `ScrollbarHost.thin`. For a new
+layout, start with zeroed `Scrollbars` per box and the specified styles.
+Pass the original content allocation and observed overflow on each axis to
+`bars.resolve(&host, &style, width, height, overflowX, overflowY)`. A true
+return means that gutters changed. Apply `bars.reserve(&style)` using the
+original style, recompute and check overflow again. A gutter on one axis can
+trigger scrolling on the other. Overlay scrollbars only set visibility flags.
+The CSS bridge supports `scrollbar-width` and `scrollbar-gutter`. The
+[native harness](harness/output.vel) demonstrates the full update cycle.
+
 Block boxes align in-flow children as a group with `alignContent`. Center and end alignment on overflow default to safe alignment for regular blocks and unsafe alignment in scroll containers. Override this with `alignContentSafety` set to `OverflowAlignment.Safe` or `Unsafe`. The CSS adapter accepts `overflow`, `overflow-x`, `overflow-y` and `safe` or `unsafe` alignment prefixes. Scrollable flex items use a zero automatic minimum in the main axis.
 
 ## Text and CSS
@@ -67,7 +78,7 @@ A measured leaf accepts a `Measurement` containing min-content width, max-conten
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation, scrollbars, named grid lines and subgrid. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation, named grid lines and subgrid. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 

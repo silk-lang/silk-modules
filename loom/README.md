@@ -244,7 +244,7 @@ Tree paths refer to child positions, so they survive changes in numeric node IDs
 
 [Local DevTools](devtools.vel) offers element picking, hover and selection bounds, searchable element and change lists, edits with comments and resolution, and a 120-frame history. Call `Devtools.apply` with the application's current CSS after a render to layer edits on top. The node generation prevents an edit moving to a recycled ID. `suggest`, `complete`, `step` and `fieldCss` implement the declaration editor and Design field conversions.
 
-These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, complete remote protocol and replay client, full DevTools controls, events timeline, accessibility audit and visual golden fixtures remain open. The session reports port requests as work. Full asynchronous command traces, automatic model reflection and automatic mutation and reuse counts remain open.
+These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, complete remote protocol and replay client, full DevTools controls, event replay, accessibility audit and visual golden fixtures remain open. The session reports port requests as work. Full asynchronous command traces, automatic model reflection and automatic mutation and reuse counts remain open.
 
 ## Inspector transport
 
@@ -252,9 +252,13 @@ These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, com
 
 1. Make `Inspector<Model, Message>` with your typed restore callback. For local sessions call `inspector.server.openLocal()`. For a socket explicitly call `inspector.server.listen(address)`. Only use a trusted development environment. The connection is unauthenticated and supports input. State file commands are disabled by default.
 2. Call `poll` periodically even when idle. Each call processes at most one request. Input commands pass through the same SilkUI event dispatcher as window input. The adapter settles model and view changes before the next input. Call `apply` on the next host turn for deferred state restores. Schedule a frame when either reports a change.
-3. After drawing, call `afterFrame(&host, &tree, treeChanged)`. It queues subscribed tree changes, frames, initial roots, program messages and Program panel mutations. Pass a change flag covering application and tree edits.
+3. After drawing, call `afterFrame(&host, &tree, treeChanged)`. It queues subscribed tree changes, frames, initial roots, event sequence changes, program messages and Program panel mutations. Pass a change flag covering application and tree edits.
 
-Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. SilkUI test IDs, multi-root filtering, complete computed styles, arbitrary-depth pick paths, event history and generic remote panel input remain open.
+Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. Both pick results and logged events include the full path from root to target. SilkUI test IDs, multi-root filtering, complete computed styles and generic remote panel input remain open.
+
+The [event log](event_log.vel) keeps the last 500 events dispatched through the inspected tree. Window hosts enable it when inspection starts. Custom hosts enable it on the first inspector poll, or can set `host.driver.history.enabled = true` before initial layout. Inspect only trusted data, since input events include the field value and key events include the key. Normal uninspected hosts allocate no event history.
+
+Send `{"id":3,"cmd":"events","since":12,"limit":50}` to read up to 50 of the newest events after sequence 12, in chronological order. Omit both filters for the entire retained log. Each record has a sequence, frame, kind, target and path, plus event-specific details such as pointer coordinates or layout bounds. The response and the `events` subscription both report `next`, the next sequence to be assigned. Use the last sequence you read as `since` on the next request.
 
 [The design adapter](design.vel) handles `setStyle`, `resetStyles`, `edits`, `comment`, `resolve`, `highlight` and `pickMode`. It supports base, hover, active, focus and focus-visible declarations and keeps a shared edit log across inspector connections. Node generations prevent old edits from affecting recycled IDs. The overlay handles dimensions, spacing, position, flex settings, alignment, colors and simple borders and radii. CSS syntax and property support are checked using the Vel CSS parser. Its property catalog includes properties the native renderer cannot display, such as font changes in Notes. The protocol currently returns a reduced change record without full target ancestry or original CSS.
 
@@ -270,9 +274,10 @@ vel run --target loom-devtools -- --check
 vel run --target loom-devtools -- --check-live
 ```
 
-The client retries disconnected sessions once per second. It subscribes to tree, frame, pick, edits and message notifications and coalesces refresh requests. `--check` uses an in-memory protocol fixture, verifies outgoing style and restore requests and presents a frame to X11. `--check-live` connects to a running Notes inspector, waits for its tree and message log, selects the root and renders its details.
+The client retries disconnected sessions once per second. It subscribes to tree, frame, pick, edits, event and message notifications and coalesces refresh requests. `--check` uses an in-memory protocol fixture, verifies outgoing style and restore requests and presents a frame to X11. `--check-live` connects to a running Notes inspector, waits for its tree and message log, selects the root and renders its details.
 
 - Filter the element tree by role, kind or name. Click the disclosure arrow to fold descendants. Up and Down move the selection. Hover and selection highlight the corresponding app nodes. Pick selects the next node pressed in the app. Escape clears a selection and R refreshes.
+- Open Events to follow dispatched events, newest first. Click an event to reveal its target in the tree. When you scroll back, new entries keep the visible rows in place until they leave the retained history. Pause stops automatic refresh.
 - Select a message to inspect the model diff. Restore this step asks the app to restore the saved model on the next host turn. The journal keeps at most 200 steps and skips oversized snapshots.
 - Enter CSS for the selected node, for example `width: 120px; background-color: #1458ac`. Press Enter or Apply. Tab completes a declaration. Up and Down step the last number, with Shift for ten and Alt for a tenth. Reset removes the node's edits. Press Enter in the comment box to leave a comment. Clicking a Changes entry resolves or reopens it.
 
@@ -295,13 +300,13 @@ application is captured. PNG encoding is synchronous and uses stored
 deflate blocks. If a reply would exceed the 4 MiB line limit, request a
 smaller width. The screenshot uses the latest completed frame.
 
-Below 820 CSS pixels, the Inspector shares the middle pane with Messages
-and Changes. Use its tab to edit CSS and comments, read the selected
+Below 820 CSS pixels, the Inspector shares the middle pane with Messages,
+Changes and Events. Use its tab to edit CSS and comments, read the selected
 message or restore a journal step. Widening the window brings back
 the separate inspector pane. DevTools windows support widths down to
 480 pixels.
 
-The standalone client still lacks generic remote extension panels, a full box-model diagram and the complete event and performance timelines. The editor fields use end-of-string editing.
+The standalone client still lacks generic remote extension panels, a full box-model diagram and event replay and the complete performance timeline. The editor fields use end-of-string editing.
 
 ## DOM hydration
 

@@ -32,11 +32,14 @@ node check.mjs chrome-diff --json browser.json
 
 Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
 choose the binary. The runner compares parent-relative x, y, width, height,
-content width and content height to the live DOM. The spec runner checks the
+content width and content height to the live DOM. For classic scrollbar
+inputs the runner enables browser scrollbars and independently measures the
+browser's default and thin thicknesses. Spec tests use the host metrics in
+the fixture. The spec runner checks the
 expected fields, including nested arrays. Both use a tolerance of 0.02 CSS px.
 An unexpected CLI crash, a mismatch or zero matches fails the run. With
-`--strict`, unsupported requests also fail. Full spec and browser runs still
-report differences. The JSON files preserve names and first differing fields.
+`--strict`, unsupported requests also fail. The full browser run still
+reports a difference. The JSON files preserve names and first differing fields.
 
 ## Native protocol
 
@@ -64,9 +67,16 @@ serialization. Exit 2 indicates unsupported or invalid input.
 ```
 
 Nodes use stable zero-based source IDs. Parents must precede their children.
+A `display: contents` node retains its source ID and promotes its child boxes
+to the nearest ancestor box. Switching to or from `contents` rebuilds those
+links. A hidden subtree generates no boxes.
 Supported inputs include block, flex and grid boxes, dimensions in px or
 `{"length": 5, "percent": 0.25}`, grid tracks, fixed intrinsic measurements,
-natural dimensions and used scroll offsets. Update steps can replace a viewport,
+natural dimensions and used scroll offsets. The optional top-level `scrollbars`
+object supplies `auto` and `thin` metrics with numeric `horizontal` and
+`vertical` thicknesses and optional `overlay`, `horizontalOnTop` and
+`verticalOnLeft` flags. The adapter resolves gutter feedback after layout.
+Update steps can replace a viewport,
 replace a whole style or scroll offset via `set`, and apply structural `ops`
 named `insert`, `move`, `remove` and `destroy`. Structural edits repack the
 reachable tree. A detached subtree retains its IDs until destroyed.
@@ -87,18 +97,20 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 395 of 1,027 upstream spec and browser inputs.
-All 395 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 225 match and 485 are
-unsupported. Live Chromium comparisons match 156 of 317 fixtures, differ for
-one and exclude 160. For `grid-absolute-static-fixed-content`, the same input
+The current native adapter accepts 454 of 1,027 upstream spec and browser inputs.
+All 454 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 257 match and 453 are
+unsupported. Live Chromium comparisons match 185 of 317 fixtures, differ for
+one and exclude 131. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
-uses the grid content box as specified by the spec fixture. Browser runs also exclude native resource and measurement
-fixtures which need an independent browser representation.
+uses the grid content box as specified by the spec fixture. Browser runs
+represent fixed, unbreakable measurements with a child of the requested size.
+Resource fixtures and custom baselines need an independent browser
+representation and remain excluded.
 
 The harness emits one box and one fragment per visible element. It does not
 implement text profiles, inline splitting, fragmentation, subgrid, named grid
-lines, non-horizontal writing modes or classic scrollbar metrics. Natural and
+lines or non-horizontal writing modes. Natural and
 measured content have simplified sizing. Baselines, scrollable overflow,
 absolute placement, margin collapse and intrinsic sizing remain incomplete.
 The CLI inherits the layout engine's bounds on depth and grid tracks.

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core, layout, variation and metrics dumps with the corresponding Silk fields.
+"""Compare Vel directory, core, layout, variation, AAT and metrics dumps with the corresponding Silk fields.
 
 The default mode checks frozen hashes of outputs projected by the Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
-The comparison covers the v1 through v4 fields plus the vertical metrics tables.
-AAT and model APIs introduced after v4 remain outside this comparison.
+The comparison covers the v1 through v5 fields plus the vertical metrics tables.
+CFF and model APIs introduced after v5 remain outside this comparison.
 """
 import argparse
 import hashlib
@@ -164,13 +164,16 @@ LAYOUT = re.compile(rb'^font\[\d+\]\.(?:GDEF|GSUB|GPOS)\.')
 VARIATIONS = re.compile(
     rb'^font\[\d+\]\.(?:fvar|avar|HVAR|VVAR|MVAR|gvar|GVAR|glyf|vhea|VHEA|vmtx|VMTX|VORG|'
     rb'glyfLoca|GLYFLOCA|gvarGlyphs|GVARGlyphs|HVARMetrics|VVARMetrics|MVARMetrics)[.\[]')
+AAT = re.compile(
+    rb'^font\[\d+\]\.(?:morx|mort|kerx|trak|ankr|feat|ltag|morxKinds|mortKinds|kerxKinds|'
+    rb'kernKinds|trakValues|ankrPoints|featSettings|ltagStrings)[.\[]')
 NODE = re.compile(rb'\.(node|ref)=(\d+)\n$')
 
 
-class VariationDump:
-    """Relocate graph IDs around tables added between VORG and glyfLoca after v4."""
-    def __init__(self):
-        self.data = bytearray(b'font-dump.version=4\ndump.scope=variation-tables\n')
+class GraphDump:
+    """Relocate graph IDs around tables added between VORG and glyfLoca after each version."""
+    def __init__(self, version, scope):
+        self.data = bytearray(f'font-dump.version={version}\ndump.scope={scope}-tables\n'.encode())
         self.nodes = {}
 
     def add(self, line):
@@ -237,13 +240,15 @@ def profiles(reference, path):
         directory = bytearray(b'font-dump.version=1\ndump.scope=directory\n')
         metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
         core = Core()
-        variations = VariationDump()
+        variations = GraphDump(4,'variation')
+        aat = GraphDump(5,'aat')
         layout = bytearray(b'font-dump.version=3\ndump.scope=layout-tables\n')
         for line in output:
             if not line.endswith(b'\n') or b'=traversal-limit' in line:
                 raise ValueError(f'{path.name}: incomplete Silk dump')
             if DIRECTORY.match(line):
                 variations.add(line)
+                aat.add(line)
                 layout.extend(line)
                 directory.extend(line)
                 metrics.extend(line)
@@ -253,17 +258,22 @@ def profiles(reference, path):
                     metrics.extend(line)
                 if CORE.match(line):
                     variations.add(line)
+                    aat.add(line)
                     layout.extend(line)
                     core.add(line)
                 elif LAYOUT.match(line) and b'.intersections[' not in line:
                     variations.add(line)
+                    aat.add(line)
                     if b'.evaluated[' not in line:
                         layout.extend(line)
                 elif VARIATIONS.match(line):
                     variations.add(line)
+                    aat.add(line)
+                elif AAT.match(line):
+                    aat.add(line)
         if b'file.length=' not in directory:
             raise ValueError(f'{path.name}: missing length')
-        return directory, metrics, core.data, layout, variations.data
+        return directory, metrics, core.data, layout, variations.data, aat.data
 
 
 def build_reference(src, temp):
@@ -370,6 +380,19 @@ def layout_collections(vel, temp):
         yield f'layout-{start:04d}.ttc', collection(faces)
 
 
+def aat_collections(vel, temp):
+    dest = temp/'aat'
+    subprocess.run([vel, 'task', 'generate-aat', dest], cwd=ROOT/'fonts/maintenance', check=True)
+    paths = sorted(dest.glob('*.ttc'))
+    count = 0
+    for path in paths:
+        data = path.read_bytes()
+        count += int.from_bytes(data[8:12],'big')
+        yield f'aat-{path.name}', data
+    if len(paths) != 68 or count != 8551:
+        raise ValueError(f'expected 8551 AAT probes from 68 seeds, received {count} from {len(paths)}')
+
+
 def variation_collections():
     cases = list(variation_cases())
     if len(cases) != 608:
@@ -437,7 +460,7 @@ def compare(args, temp):
     for backend in backends:
         exe = temp/backend
         subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
-        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
+        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
         if Path('/dev/full').exists():
@@ -447,27 +470,30 @@ def compare(args, temp):
                         raise ValueError(f'{backend}: write failure was not reported for {arg}')
         tools.append(exe)
     manifest = []
-    lines = [0,0,0,0,0]
+    flags = ('directory','metrics','tables','layout','variations','aat')
+    lines = [0]*len(flags)
     for name, data in itertools.chain(containers(),cmaps(),tables()):
         path = temp/name
         path.write_bytes(data)
         oracle = profiles(reference,path) if reference else None
-        for profile, flags in enumerate(([],['--metrics'],['--tables'],['--layout'],['--variations'])):
+        for profile, mode in enumerate(flags):
+            options = [] if mode == 'directory' else ['--'+mode]
             expected = oracle[profile] if oracle else None
             for exe in tools:
-                result = subprocess.run([exe,*flags,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
+                result = subprocess.run([exe,*options,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
                 if expected is None:
                     expected = result
                 if result != expected:
                     for i,(a,b) in enumerate(itertools.zip_longest(expected.splitlines(),result.splitlines()),1):
                         if a != b:
-                            raise ValueError(f'{name} {flags} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
+                            raise ValueError(f'{name} {mode} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
                     raise ValueError(f'{name}: newline mismatch')
             lines[profile] += expected.count(b'\n')
-            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{("directory","metrics","tables","layout","variations")[profile]}\n')
-    fixtures = len(manifest)//5
+            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{mode}\n')
+    fixtures = len(manifest)//len(flags)
     probe_lines = probe_dumps(temp,tools,reference,manifest,layout_collections(args.vel,temp),'--layout',3)
     extra_lines = probe_dumps(temp,tools,reference,manifest,variation_collections(),'--variations',4)
+    aat_lines = probe_dumps(temp,tools,reference,manifest,aat_collections(args.vel,temp),'--aat',5)
     if args.variation_source:
         extra = []
         total = probe_dumps(temp,tools,reference,extra,source_variations(args.variation_source),'--variations',4)
@@ -482,7 +508,7 @@ def compare(args, temp):
         GOLDEN.write_text(hashes)
     elif hashes != GOLDEN.read_text():
         raise ValueError('Projected dump hashes changed. Check with --reference or --build-reference.')
-    print(f'{fixtures} fixtures, {lines[0]} directory, {lines[1]} metrics, {lines[2]} core-table, {lines[3]} layout and {lines[4]} variation lines plus {probe_lines} lines for 2650 layout probes and {extra_lines} for 608 variation probes per backend, {", ".join(backends)} passed')
+    print(f'{fixtures} fixtures, {lines[0]} directory, {lines[1]} metrics, {lines[2]} core-table, {lines[3]} layout, {lines[4]} variation and {lines[5]} AAT lines plus {probe_lines} lines for 2650 layout probes, {extra_lines} for 608 variation probes and {aat_lines} for 8551 AAT probes per backend, {", ".join(backends)} passed')
 
 
 if __name__ == '__main__':
