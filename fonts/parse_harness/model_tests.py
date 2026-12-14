@@ -60,6 +60,10 @@ def fixtures(source):
         path = source / f'modules/parse/src/generated_{group}_fixtures.silk'
         values = dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"', path.read_text(), re.S))
         if group == 'variation':
+            for table, aux in (("vazirmatnHvar","vazirmatnMaxp"), ("truncatedHvar","truncatedMaxp"),
+                               ("notoVvar","notoMaxp"), ("amstelvarMvar",None), ("colrColr","colrFvar")):
+                encoded = (values[aux] if aux else "") + values[table]
+                yield "ivs-" + table, bytes.fromhex(encoded.replace("\\x", ""))
             yield 'gvarSkia', bytes.fromhex((values['skiaSharedTuples'] + values['skiaGlyphI']).replace('\\x', ''))
         if group == 'cff':
             for key in ('notoSerifTable', 'cantarellTable', 'iconsTable', 'iconsMatrixTable', 'exampleCff2',
