@@ -302,3 +302,18 @@ percentage. `lineHeight` preserves unitless multiples. `blur` accepts
 one radius, and `fill` accepts a solid color or a linear gradient with
 an explicit angle and two colors. The [layout bridge](box.vel) keeps
 display, alignment and scrollbar settings separate from these values.
+
+## Parsing encoded stylesheets
+
+The workspace packages `web_encoding`, `css_lexer`, and `css_syntax` support
+a token-based path in addition to the string iterators. Use
+`decodeStylesheet` to select the encoding, then `tokenizeDecoded` on the
+UTF-8 output. Use `tokenize` directly for UTF-8 files with an optional BOM.
+The lexer normalizes line endings, decodes escapes, and matches blocks.
+
+`parseRules` and `parseDeclarations` in `css_syntax.components` operate on
+half-open token ranges from this buffer. The standalone `css_syntax`
+package also exports them at its root. Pass a rule's body directly to
+`parseDeclarations`. The functions return the used length of the caller's
+output slice and report the source offset on capacity exhaustion.
+See [component tests](component_tests.vel) for examples.
