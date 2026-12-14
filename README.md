@@ -97,6 +97,7 @@ are separate from the offline suite.
 | [tailwind](tailwind/) | Offline utility generation and a pinned CLI downloader, builder and watcher |
 | [css_scan](css_scan/) | CSS numbers, identifiers and component scanning |
 | [css_syntax](css_syntax/) | Streaming declarations, stylesheet rules and nested blocks |
+| [css_properties](css_properties/) | Property catalog, keywords and allocation-free shorthand expansion |
 | [layout_style](layout_style/) | Computed box styles, dimensions, tracks and geometry |
 | [css](css/) | Selectors, cascade layers, media queries, variables, CSSOM, Typed OM, colors, lengths, math and layout conversion |
 | [graphics](graphics/) | Geometry, compositing, blending, filters, PNG encoding, texture atlas management, UI scenes, editor and [native renderer](graphics/ui_renderer/) |

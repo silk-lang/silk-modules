@@ -74,7 +74,8 @@ For embedded substitutions such as `width:calc(100% - var(--gap))`, use `c.resol
 | `Cascade.sheet`, `block`, `inlineStyle` | Source order, origin, importance, scope depth, inline priority, host-assigned layer order or `layeredSheet` for `@layer`, specificity, `revert` and `revert-layer`. Use `Priority.make` to default to unlayered declarations. |
 | `Cascade.mediaSheet`, `matchesMedia` | Evaluate nested `@media` blocks, lists, `and`, `or`, `not`, types, comparisons and ranges. Unknown features use three-valued logic. The host can set viewport and device metrics, print, resolution, color depth, dark scheme, forced colors, motion, hover and pointer. Plain `sheet` skips all at-rules. |
 | `Cascade.raw`, `get`, `computed` | Read a winning longhand, follow whole-value `var()` substitutions with fallbacks, or supply explicit parent and initial values for inheritance. Missing values yield an empty string from `raw` and `get`. |
-| `longhand`, `Parts.parse` | Physical spacing, inset, gap, overflow, alignment, border, outline, column rule, flex, flex-flow and grid line shorthands. Unrecognized values remain text for the consumer. |
+| `longhand`, `Parts.parse` | Physical and logical spacing, inset, gap, overflow, alignment, border, outline, column rules, flex, grid tracks, line clamping, list styles, motion paths and [other shorthands](../css_properties/). |
+| `UnitContext`, `FontMetrics` | Resolve container and viewport units, writing axes, zoom and supplied font measurements. Missing container axes fall back to the small viewport. |
 | `parseLength`, `resolveLength` | Absolute units, em, rem, lh, rlh, viewport units, percentages and typed arithmetic with `calc`, `min`, `max`, `clamp`. `parseLength` preserves an affine percentage term. Use `resolveLength` with a known basis for comparisons between unlike percentage coefficients. |
 | `parseColor`, `parseColorWithCurrent` | Straight-alpha sRGB as `0xRRGGBBAA`. All 148 named colors, transparent, 3/4/6/8-digit hex, RGB, HSL, HWB, `color(srgb …)` and nested `color-mix(in srgb, …)` with percentage weights and premultiplied interpolation. The second API takes a packed current color. |
 | `box.style`, `box.tracks`, `box.styleWithTracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. `minmax(auto, 2fr)` uses the same content minimum as `2fr`. For heterogeneous lists, including `repeat(2, 1fr 12px)`, parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
@@ -208,7 +209,9 @@ proximity breaks equal-specificity ties before source order. Inspect these
 values through `Cascade.priorityAt`. For compiled sheets, set
 `Conditions.target` and `targetStates` to resolve individual generated boxes
 and host parts separately from their origin. `CompiledSheet.sharing()`
-combines positional sharing bounds over the rule tree.
+combines positional sharing bounds over the rule tree. With no embedding
+stylesheet host, implicit scopes follow the Silk root convention. This can
+differ from Chromium for embedded stylesheets.
 
 ## Standalone packages
 
@@ -216,6 +219,8 @@ For a streaming parser without the full UI dependencies, add
 `css_syntax = { path = "../vel-modules/css_syntax" }` to your dependencies.
 Use `import css_syntax { Rules, Declarations }` to parse borrowed text.
 [css_scan](../css_scan/) provides the lower-level scanner and
+[css_properties](../css_properties/) exposes property and keyword lookup,
+default values and shorthand expansion. The separate package
 [layout_style](../layout_style/) provides the computed layout value types.
 The [external example](../examples/packages/) passes declarations and
 dimensions across the main facade and standalone packages.
