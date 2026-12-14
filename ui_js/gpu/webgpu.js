@@ -9,8 +9,30 @@ const formats = {"r8unorm":1,"rgba8unorm":22,"rgba8unorm-srgb":23,"bgra8unorm":2
 const vertexFormats = {float32:28,float32x2:29,float32x3:30,float32x4:31,uint32:32};
 let next = 0;
 let ticket = 0;
+const deferred = new Map();
+globalThis.__deliverGPU = reply => {
+  const request = deferred.get(reply.token);
+  if (!request) return false;
+  deferred.delete(reply.token);
+  if (reply.status !== 0) {
+    if (request.op === 1 && reply.status === 1) request.resolve(null);
+    else request.reject(new Error(reply.text || "GPU request failed"));
+    return true;
+  }
+  try {
+    const value = (request.op === 1 || request.op === 2) ? JSON.parse(reply.text) : reply;
+    request.resolve(request.transform ? request.transform(value) : value);
+  } catch (error) { request.reject(error); }
+  return true;
+};
 function ask(fields,transform) {
-  try { const result=send(fields);return Promise.resolve(transform?transform(result):result); }
+  try {
+    const result = send(fields);
+    if (result === null) return new Promise((resolve,reject) => {
+      deferred.set(fields[1], {op:fields[0],transform,resolve,reject});
+    });
+    return Promise.resolve(transform?transform(result):result);
+  }
   catch (error) { return Promise.reject(error); }
 }
 function info(reply) {
