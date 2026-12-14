@@ -47,3 +47,22 @@ for upstream tests. The production integration uses VCS1. DOM editing,
 a Vite hot reload server and the Three.js GPU runtime remain open.
 The headless checks cover tree state and event delivery. Pixel parity
 needs separate validation.
+
+## Embedded engine
+
+After building the pinned bundles with `vel task ui-packages ../modules`,
+run the standalone SilkJS integration checks from the checkout root.
+
+```sh
+sh ui_js/packages/embedded/check.sh direct
+sh ui_js/packages/embedded/check.sh llvm
+```
+
+These checks run the unmodified Vite bundles in the Vel host. They cover
+React and Foldkit clicks, animation frames and theme changes, browser APIs
+and wheel scrolling, ProseMirror selection, editing and IME composition,
+and the Effect UI counter, dialog and live regions. The host adapts the
+numeric npm protocol to the retained tree and shapes editor text with the
+Noto Sans and MPLUS fixtures. The document geometry adapter targets the
+single-line paragraph runs in these fixtures. It does not cover line
+wrapping, bidi selections, live SVG raster output or window rendering.
