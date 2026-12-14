@@ -1,0 +1,129 @@
+// File descriptors are shared by all runtime threads. Track ownership only
+// in the host that opened a descriptor, including on abrupt worker shutdown.
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.fs as raw
+import std.text { findByte }
+import silkjs { Value, VM, undefined, number, boolean }
+
+struct Entry { fd: i32, dev: u64, ino: u64 }
+pub owned struct Descriptors { entries: Vec<Entry>, pub track: bool }
+
+fn failure(vm: &mut VM, code: str, message: str) -> Result<Value,AllocError> {
+  e := try vm.object(3);
+  nameValue := try vm.string("Error");
+  try vm.setField(e,"name",nameValue);
+  messageValue := try vm.string(message);
+  try vm.setField(e,"message",messageValue);
+  codeValue := try vm.string(code);
+  try vm.setField(e,"code",codeValue);
+  return .Ok(vm.raise(e));
+}
+
+fn osFailure(vm: &mut VM) -> Result<Value,AllocError> {
+  code := unsafe { raw.errno() };
+  if (code==9) return failure(vm,"EBADF","Bad file descriptor");
+  if (code==2) return failure(vm,"ENOENT","No such file or directory");
+  if (code==17) return failure(vm,"EEXIST","File exists");
+  if (code==13) return failure(vm,"EACCES","Permission denied");
+  if (code==21) return failure(vm,"EISDIR","Is a directory");
+  if (code==24) return failure(vm,"EMFILE","Too many open files");
+  if (code==20) return failure(vm,"ENOTDIR","Not a directory");
+  return failure(vm,"EIO","File operation failed");
+}
+
+fn flags(text: str) -> i32 {
+  if (text=="r" || text=="rs" || text=="sr") return raw.O_RDONLY;
+  if (text=="r+" || text=="rs+" || text=="sr+") return raw.O_RDWR;
+  write := raw.O_CREAT|raw.O_TRUNC;
+  append := raw.O_CREAT|raw.O_APPEND;
+  if (text=="w") return raw.O_WRONLY|write;
+  if (text=="w+") return raw.O_RDWR|write;
+  if (text=="wx" || text=="xw") return raw.O_WRONLY|write|raw.O_EXCL;
+  if (text=="wx+" || text=="xw+") return raw.O_RDWR|write|raw.O_EXCL;
+  if (text=="a" || text=="as" || text=="sa") return raw.O_WRONLY|append;
+  if (text=="a+" || text=="as+" || text=="sa+") return raw.O_RDWR|append;
+  if (text=="ax" || text=="xa") return raw.O_WRONLY|append|raw.O_EXCL;
+  if (text=="ax+" || text=="xa+") return raw.O_RDWR|append|raw.O_EXCL;
+  return -1;
+}
+
+impl Descriptors {
+  pub fn new(a: AllocRef) -> Self {
+    out: Self = {Vec<Entry>.new(a),true};
+    return out;
+  }
+
+  pub fn clear(self: &mut Self) {
+    while (true) {
+      item := match self.entries.pop() { .Some(v)=>v, _=>{return;} };
+      // Another thread may have closed this descriptor. Avoid closing a
+      // different file that subsequently acquired its number.
+      info: raw.OsStat = {};
+      if (unsafe { raw.fstatFd(item.fd,&mut info) } && info.dev==item.dev && info.ino==item.ino) unsafe { raw.close(item.fd); }
+    }
+  }
+
+  pub fn open(self: &mut Self,a: AllocRef, vm: &mut VM, file: Value, value: Value,
+              mode: Value, writes: bool) -> Result<Value,AllocError> {
+    if (file.tag!=.String) return failure(vm,"ERR_INVALID_ARG_TYPE","Expected a path");
+    path := vm.asText(file);
+    if let .Some(_) = findByte(path,0,0) { return failure(vm,"ERR_INVALID_ARG_VALUE","Invalid path"); }
+    bits := flags(vm.asText(value));
+    if (value.tag==.Number && value.number>=0.0 && value.number<=2147483647.0) bits = (i32)value.number;
+    if (bits<0) return failure(vm,"ERR_INVALID_ARG_VALUE","Invalid file flags");
+    if (!writes && bits!=raw.O_RDONLY) return failure(vm,"ERR_ACCESS_DENIED","Writing files is disabled");
+    access: u32 = 0666;
+    if (mode.tag==.Number && mode.number>=0.0 && mode.number<=4294967295.0) access = (u32)mode.number;
+    name := try ByteBuf.fromStr(a,path);
+    if (self.track) try self.entries.reserve(1);
+    cpath := try name.asCStr();
+    fd := unsafe { raw.open(cpath,bits|raw.O_CLOEXEC,access) };
+    if (fd<0) return osFailure(vm);
+    if (self.track) {
+      info: raw.OsStat = {};
+      if (!unsafe { raw.fstatFd(fd,&mut info) }) {
+        unsafe { raw.close(fd); }
+        return failure(vm,"EBADF","Cannot inspect opened file");
+      }
+      if let .Err(e) = self.entries.push({fd,info.dev,info.ino}) {
+        unsafe { raw.close(fd); }
+        return .Err(e);
+      }
+    }
+    return .Ok(number((f64)fd));
+  }
+
+  pub fn descriptor(self: &mut Self, vm: &mut VM, file: Value, close: bool) -> Result<Value,AllocError> {
+    if (file.tag!=.Number) return failure(vm,"ERR_INVALID_ARG_TYPE","Expected a file descriptor");
+    if (!(file.number>=0.0 && file.number<=2147483647.0 && (f64)(i32)file.number==file.number))
+      return failure(vm,"ERR_OUT_OF_RANGE","Expected a file descriptor");
+    fd := (i32)file.number;
+    if (close) {
+      if (unsafe {raw.close(fd)}!=0) return osFailure(vm);
+      for (i: usize = 0; i<self.entries.len(); i++) {
+        if (self.entries.asSlice()[i].fd==fd) { _ := self.entries.swapRemove(i); break; }
+      }
+      return .Ok(undefined());
+    }
+    info: raw.OsStat = {};
+    if (!unsafe { raw.fstatFd(fd,&mut info) }) return osFailure(vm);
+    result := try vm.object(9);
+    try vm.setField(result,"mode",number((f64)info.mode));
+    try vm.setField(result,"dev",number((f64)info.dev));
+    try vm.setField(result,"ino",number((f64)info.ino));
+    try vm.setField(result,"size",number((f64)info.size));
+    try vm.setField(result,"mtimeMs",number((f64)info.mtimeSec*1000.0 + (f64)info.mtimeNsec/1000000.0));
+    try vm.setField(result,"ctimeMs",number((f64)info.ctimeSec*1000.0 + (f64)info.ctimeNsec/1000000.0));
+    try vm.setField(result,"directory",boolean(info.isDir));
+    try vm.setField(result,"file",boolean(info.isFile));
+    try vm.setField(result,"symlink",boolean(info.isSymlink));
+    return .Ok(result);
+  }
+}
+
+impl Drop for Descriptors {
+  fn drop(self: &mut Self) { self.clear(); }
+}
