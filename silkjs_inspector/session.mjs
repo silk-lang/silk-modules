@@ -28,6 +28,18 @@ session.on('Debugger.paused',({params})=>{
     assert.equal(result.result.value,42+pauses)
     steps++
   })
+  const evaluateFrame=(expression,throwOnSideEffect=false)=>{
+    let response
+    session.post('Debugger.evaluateOnCallFrame',{callFrameId:frame.callFrameId,expression,throwOnSideEffect},(e,result)=>{
+      assert.ifError(e)
+      response=result
+    })
+    return response
+  }
+  assert.ok(evaluateFrame('delta=10',true).exceptionDetails)
+  assert.equal(evaluateFrame('delta',true).result.value,1+pauses)
+  if(pauses===0)evaluateFrame('globalThis.savedFrame=()=>x+delta')
+  else assert.equal(evaluateFrame('x+=3').result.value,44)
   pauses++
   session.post('Debugger.resume')
 })
@@ -38,7 +50,9 @@ function sample(x){
   debugger
   return x+delta
 }
-assert.equal(sample(41),43)
+assert.equal(sample(41),46)
+assert.equal(savedFrame(),46)
+delete globalThis.savedFrame
 assert.equal(pauses,2)
 assert.equal(steps,2)
 session.post('Debugger.disable')
