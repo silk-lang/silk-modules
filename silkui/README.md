@@ -179,3 +179,16 @@ and document end positions use the end of the last text run. The controller
 tracks trailing line breaks separately for copy. It handles drag, Shift
 selection, word and paragraph clicks, keyboard extension and copying to a
 host request. Set `document.mac` to move the nearer endpoint on Shift-click.
+
+## Checked handles for direct clients
+
+`silkui.direct.Builder` assigns increasing IDs starting at 1 and skips live
+protocol slots. Keep one builder per tree. A `NodeId` checks its generation
+on every operation, even if a remote client reuses a destroyed ID. The
+optional `Details` table associates test IDs and state styles with handles.
+Call `resolve` after style or state changes. It exposes the inline display
+flag and opacity for the caller's text and paint code.
+
+`direct.apply` reports a zero-based mutation index and leaves preceding
+successful operations in place. `direct.event` turns a runtime record
+into a tagged event. Its strings borrow the runtime until `clear`.
