@@ -111,7 +111,7 @@ Decomposition and substitution can produce more glyphs than the input has bytes.
 | Text and metrics | Normalization, variation selectors, fallback marks and substitutions, all four directions and cluster levels, horizontal and vertical metrics, variable advances and TrueType deltas |
 | `fonts.faces` | `describe` reads static style metadata and registered variable axis ranges. `matchFamily` compares Unicode, Windows and Macintosh Roman family name records, applies Unicode 18 full case folding, and ranks by CSS Fonts 4 width, style and weight. `select` also accepts explicit face descriptors |
 | `fonts.collection` | `chain` resolves named families in priority order. `nextRun` selects maximal byte spans by coverage, falling back through remaining faces in input order. Unicode marks, joiners, variation selectors and emoji modifiers stay with the preceding face |
-| `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic and Type 2 cubic contours to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
+| `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic and cubic TrueType contours and Type 2 charstrings to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
 | `fonts.vector` | `appendRun` adds SVG segments with scaling, pen advances, placement and Y inversion around the baseline |
 
 ### Memory and reuse
@@ -127,6 +127,10 @@ For repeated runs, the plan can resolve common Latin glyphs, ordered ligatures a
 Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature lookup references per table, 64 user features, 64 variation axes, 64 bytes of language and five context scalars on each side. Check `Run.successful` before using the output. Exhausting the GSUB or GPOS lookup budget can return a partial run with `successful` set to false. Indexed plans can skip impossible lookups and finish within the budget where an unindexed run would stop early. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 
 `fonts.glyf.loadAt` accepts variation coordinates. Use `fonts.outline.drawAt` and `fonts.vector.appendRunAt` with the same normalized coordinates as the shaping plan. The default `draw` and `appendRun` use the default instance. Custom implementations of `PathSink` must supply `curveTo(cx0, cy0, cx1, cy1, x, y)` for cubic segments. Recorder uses opcode 3 for this operation. See [webfonts](../webfonts/) for WOFF 1 and 2.
+
+For repeated glyphs use [`Outlines.new(allocator, &font)`](outline.vel) and `outlines.draw(id, &coords, &mut sink)`. Each view borrows the face and reuses its point buffer and CFF subroutine index. Use [`PathRecorder.new(&mut path, scale, originX, originY)`](vector.vel) for pixel coordinates with the pen on the baseline. The vector and Wasm adapters share the same outline reader. A sink returns `false` on failure.
+
+For raw TrueType points, `outlineToPathFrom(points, .ScanForward, sink)` looks to the second point to choose the start of a quadratic contour with an off-curve first point. `outlineToPath` defaults to `.ScanBackward`. Cubic controls use flag bit 7 and occur in pairs. Consecutive pairs share the midpoint of their adjacent handles.
 
 ### Rasterization and caches
 

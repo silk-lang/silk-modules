@@ -152,7 +152,15 @@ Start with `FrameCursor.start()`. Call `begin` for each item, then `slice`
 with the consumed block extent, initially zero, until the item's extent is
 covered. A zero-height item gets one fragment. Each fragment records the
 frame index, local logical rectangle and projected bounds. For independently
-positioned flex items, `seek` skips full frames preceding the item. See
+positioned flex items, `seek` skips full frames preceding the item.
+
+For grids, query `Tree.gridCell` after computing layout. Record break
+preferences at shared row boundaries in a `FragmentRow` array, then call
+`partitionRows` with resolved heights, row gap, frames and caller-owned
+`FrameBand` storage. Each band describes the continuous extent on one
+frame, excluding gaps at page breaks. Forced breaks take priority over
+avoidance. The return value is the number of bands written, or zero for
+empty input, insufficient space or a row larger than its frame. See
 [fragmentation_tests.vel](fragmentation_tests.vel) for examples.
 
 ## Scope

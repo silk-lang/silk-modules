@@ -209,3 +209,11 @@ The [React driver](../silkjs_react/) uses the pinned upstream bundle. In five ro
 | Stream | 372 ms | 1,545 ms | 1,490 ms | 1,183 ms | 1,114 ms |
 
 Even the faster Vel builds use more than twice the CPU time of the Silk baseline on these inputs. Mount peak sampled RSS was 80.7 MiB with Silk, 97.4 MiB with Direct and 96.8 MiB with LLVM.
+
+## Offline motion export
+
+[Vel](shutter.vel) and [Silk](shutter.silk) each blend 16 pairs of opaque black and white frames at 256 × 128. Every result pixel must be (188, 188, 188, 255). The timing includes allocating output and inspecting every channel. It excludes PNG encoding.
+
+After warmup, 15 rotating rounds on logical CPU 2 produced median process CPU times of 201.77 ms in Silk release, 141.20 ms in Vel Direct and 111.07 ms in Vel LLVM. Vel used 139c4d6 with `-O3`. Silk used 0.1.0-dev.122 with the unmodified `lib/gfx/modules/motion/src/offline_export.silk` and `graphics-codec` from f87d615. Place the Silk driver and upstream source in a package's `src/` as `main.silk` and `offline_export.silk`, and link the codec under the alias `codec`.
+
+This case benefits from the cached transfer function for opaque channels. Translucent frames and other resolutions can have different costs.

@@ -89,11 +89,15 @@ object supplies `auto` and `thin` metrics with numeric `horizontal` and
 `verticalOnLeft` flags. The adapter resolves gutter feedback after layout.
 A `fragmentation` object supplies a `kind` of `column`, `page` or `region`
 and a `frames` array of rectangles. An optional `repeatStep` contains x and
-y offsets for additional frames. The adapter supports equal inline sizes,
-sequential block slicing, simple flex flows, continuation margins and
-some forced and avoided breaks. The output reports source rectangles and
-linked box fragments. Inline text reflow across frames, nested contexts,
-positioned content and grid fragmentation remain unsupported.
+y offsets for additional frames. Blocks and simple flex flows support
+sequential slicing at a constant inline size, continuation margins and
+some forced and avoided breaks. A grid root supports up to 64 explicit
+fixed-height rows, suppression of gutters at frame boundaries, breaks
+shared across each row and absolute items spanning frames. At different
+inline sizes the grid can resolve fractional columns again while preserving
+auto-repeat placement. The output reports source rectangles and linked box
+fragments. Inline text reflow across frames, nested contexts, general
+positioned content and oversized grid rows remain unsupported.
 
 Update steps can replace a viewport,
 replace a whole style or scroll offset via `set`, and apply structural `ops`
@@ -116,11 +120,11 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 766 of 1,027 upstream spec and browser inputs.
-All 766 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 477 match and 233 are
-unsupported. Live Chromium comparisons match 282 of 317 fixtures, differ for
-one and exclude 34. For `grid-absolute-static-fixed-content`, the same input
+The current native adapter accepts 782 of 1,027 upstream spec and browser inputs.
+All 782 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 491 match and 219 are
+unsupported. Live Chromium comparisons match 284 of 317 fixtures, differ for
+one and exclude 32. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with a child of the requested size.

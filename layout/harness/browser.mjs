@@ -44,6 +44,18 @@ export async function readBoxes(input) {
   document.body.replaceChildren();
   document.body.style.cssText='margin:0;display:flow-root';
   document.documentElement.style.overflow='hidden';
+  let root=document.body;
+  if (input.fragmentation) {
+    const {kind,frames}=input.fragmentation;
+    if (kind!=='column'||frames.length<2) return null;
+    const {width,height,x,y}=frames[0],gap=frames[1].x-x-width;
+    if (frames.some((f,i)=>f.width!==width||f.height!==height||f.y!==y||f.x!==x+i*(width+gap))) return null;
+    root=document.createElement('div');
+    Object.assign(root.style,{position:'absolute',left:x+'px',top:y+'px',height:height+'px',
+      width:(frames.length*(width+gap)-gap)+'px',columnCount:String(frames.length),
+      columnGap:gap+'px',columnFill:'auto'});
+    document.body.append(root);
+  }
   for (const n of input.nodes) {
     if (n.text!==undefined) {
       const text=document.createTextNode(n.text);
@@ -146,13 +158,16 @@ export async function readBoxes(input) {
     if (!image && n.parent===null && ['block','flow','block flow','flow block'].includes(n.style.display??'block')) {
       el.style.display='flow-root';
     }
-    (n.parent===null?document.body:nodes[n.parent]).appendChild(el);
+    (n.parent===null?root:nodes[n.parent]).appendChild(el);
     nodes.push(el);
   }
   for (const [i,n] of input.nodes.entries()) {
     if (n.scrollOffset) nodes[i].scrollTo(n.scrollOffset.x,n.scrollOffset.y);
   }
   window.scrollTo(input.viewportScrollOffset?.x||0,input.viewportScrollOffset?.y||0);
+  if (input.fragmentation) {
+    return nodes.map(el=>({rects:Array.from(el.getClientRects(),({x,y,width,height})=>({x,y,width,height}))}));
+  }
   return nodes.map((el,i)=>{
     let p=input.nodes[i].parent;
     while (p!==null&&input.nodes[p].style.display==='contents') p=input.nodes[p].parent;

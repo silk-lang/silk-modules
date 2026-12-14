@@ -4,7 +4,7 @@ At [modules f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a098
 
 ## Reviewed suites
 
-[The check map](checks.csv) records file-level correspondences separately from function-name guesses. Its first 22 rows cover 138 upstream tests across [GPU storage](../gfx/example/src/storage_checks.vel), [graphics codecs](../codec/UPSTREAM.md), [math and animation tracks](../gfx/example/src/tracks.vel) and [editing](../silkui/browser/editing_tests.vel). The generator checks each Vel path and the number of named tests in each listed Silk source it visits. If the upstream pin changes, review the assertions even if the count stays the same.
+[The check map](checks.csv) records file-level correspondences separately from function-name guesses. Its first 23 rows cover 139 upstream tests across [GPU storage](../gfx/example/src/storage_checks.vel), [graphics codecs](../codec/UPSTREAM.md), [math and animation tracks](../gfx/example/src/tracks.vel), [offline motion export](../gfx/example/src/export_checks.vel) and [editing](../silkui/browser/editing_tests.vel). The generator checks each Vel path and the number of named tests in each listed Silk source it visits. If the upstream pin changes, review the assertions even if the count stays the same.
 
 In the **Silk tests** view choose **Reviewed suite mapping** or **No reviewed mapping**. The latter includes many tests whose behavior is exercised elsewhere. Neither group is a pass rate. The optional `reviewed_checks` column holds the reviewed Vel files. Older CSVs without it still load.
 

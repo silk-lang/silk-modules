@@ -108,6 +108,9 @@ function smoke() {
   for (const retain of ['copy','fresh','in-place'])
     assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
   const columns={kind:'column',frames:[{x:0,y:0,width:100,height:40}],repeatStep:{x:100,y:0}};
+  const gridPages=invoke({fragmentation:columns,...doc(node(null,{display:'grid',
+    gridTemplateColumns:[100],gridTemplateRows:[10,20],rowGap:5}),node(0),node(0,{breakBefore:'column'}))}).result;
+  assert.deepEqual(gridPages.sources[2].rects,[{x:100,y:0,width:100,height:20}]);
   const continued=invoke({fragmentation:columns,...doc(node(null,{width:100}),
     node(0,{height:70,marginTop:5,marginBreak:'keep',boxDecorationBreak:'clone'}))}).result;
   assert.deepEqual(continued.sources[1].rects,[
