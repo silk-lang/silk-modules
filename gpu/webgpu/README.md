@@ -75,6 +75,14 @@ Compile WGSL with `shader`, create a render or compute pipeline, and build bind 
 
 Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
 
+## Bundles and queries
+
+`beginRenderBundle(options)` borrows the device for recording. Choose attachments compatible with the intended render passes and finish the encoder with `finish(label)`. A render pass can execute a slice of reusable bundles with `executeBundles`. Large lists use repeated batches of 16 native pointers on the stack. Dropping an unfinished encoder abandons it.
+
+For occlusion, create a `querySet` and supply it to `beginRenderPassWithQueries`. Surround the draws with `beginOcclusionQuery(index)` and `endOcclusionQuery()`. For timestamps, enable `WGPUFeatureName_TimestampQuery` during device selection. Provide a timestamp query set and indices to `beginComputePassWithQueries` or `beginRenderPassWithQueries`. Use `WGPU_QUERY_SET_INDEX_UNDEFINED` to skip one endpoint. The pinned Dawn build restricts command-level `writeTimestamp` independently of the feature flag. The extension tests use the supported pass endpoints.
+
+Call `resolveQuerySet` into a QueryResolve buffer with a 256-byte-aligned offset. Each result occupies eight bytes. The [command tests](tests/commands.vel) verify visible and empty occlusion queries, ordered pass timestamps when supported, the output of repeated render bundles and a padded `copyBufferToTexture` upload followed by readback.
+
 ## Native surfaces
 
 Use the unsafe `xlibSurface`, `waylandSurface`, `metalSurface` or `win32Surface` constructor with live platform objects. Keep the platform connection and the presentation target alive until the WebGPU device has dropped. For example, Vulkan can detach X11 shared-memory buffers during device shutdown, even after `unconfigureSurface` and release of the surface handle.

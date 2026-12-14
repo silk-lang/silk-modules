@@ -39,7 +39,7 @@ impl Handle {
   pub fn present(self: &Self) -> bool { return self.generation != 0; }
 }
 
-enum Kind { Buffer, Texture, View, Sampler, Shader, Pipeline, Compute, Group, Surface, SharedMemory, Fence, Image }
+enum Kind { Buffer, Texture, View, Sampler, Shader, Pipeline, Compute, Group, Surface, Bundle, Query, SharedMemory, Fence, Image }
 
 struct Resource {
   kind: Kind,
@@ -947,6 +947,24 @@ pub struct Pass {
   pub depthClear: f32,
 }
 
+pub struct PassQueries {
+  pub occlusion: Handle,
+  pub timestamps: Handle,
+  pub startIndex: u32,
+  pub endIndex: u32,
+}
+
+pub struct QueryInfo { pub kind: u32, pub count: u32 }
+
+pub struct BundleOptions<'a> {
+  pub colorFormats: &'a [u32],
+  pub depthStencilFormat: u32,
+  pub samples: u32,
+  pub depthReadOnly: bool,
+  pub stencilReadOnly: bool,
+  pub label: str<'a>,
+}
+
 pub struct Draw {
   pub pipeline: Handle,
   pub group: Handle,
@@ -1088,6 +1106,36 @@ impl<'a> RenderPassEncoder<'a> {
   pub fn setImmediates(self: &mut Self, offset: u32, data: &[u8]) -> Result<bool,GpuError> {
     if (offset % 4 != 0 || data.len % 4 != 0) return .Err(.InvalidRange);
     unsafe { self.device.api.wgpuRenderPassEncoderSetImmediates(self.pass,offset,data.ptr,data.len); }
+    return .Ok(true);
+  }
+
+  pub fn clearVertexBuffer(self: &mut Self, slot: u32) {
+    unsafe { self.device.api.wgpuRenderPassEncoderSetVertexBuffer(self.pass,slot,nullptr,0,0); }
+  }
+
+  pub fn beginOcclusionQuery(self: &mut Self, index: u32) {
+    unsafe { self.device.api.wgpuRenderPassEncoderBeginOcclusionQuery(self.pass,index); }
+  }
+
+  pub fn endOcclusionQuery(self: &mut Self) {
+    unsafe { self.device.api.wgpuRenderPassEncoderEndOcclusionQuery(self.pass); }
+  }
+
+  pub fn executeBundles(self: &mut Self, bundles: &[Handle]) -> Result<bool,GpuError> {
+    // Every bundle is self-contained. Validate long lists before recording
+    // the first batch and reuse a small stack buffer for the entire call.
+    pointers: [16]*void = {};
+    if (bundles.len > 16) {
+      for (i: usize = 0; i < bundles.len; i++) try self.device.get(bundles[i],.Bundle);
+    }
+    offset: usize = 0;
+    do {
+      count := bundles.len-offset;
+      if (count > 16) count = 16;
+      for (i: usize = 0; i < count; i++) pointers[i] = try self.device.get(bundles[offset+i],.Bundle);
+      unsafe { self.device.api.wgpuRenderPassEncoderExecuteBundles(self.pass,count,(*const *void)&pointers[0]); }
+      offset += count;
+    } while (offset < bundles.len);
     return .Ok(true);
   }
 
@@ -1339,6 +1387,11 @@ impl Device {
   }
 
   pub fn beginRenderPass<'a>(self: &'a mut Self, options: Pass) -> Result<RenderPassEncoder<'a>,GpuError> {
+    return self.beginRenderPassWithQueries(options,{});
+  }
+
+  pub fn beginRenderPassWithQueries<'a>(self: &'a mut Self, options: Pass, queries: PassQueries)
+      -> Result<RenderPassEncoder<'a>,GpuError> {
     if (self.encoder == nullptr) return .Err(.InvalidState);
     color: WGPURenderPassColorAttachment = { .view = try self.get(options.color,Kind.View),
       .depthSlice = 0xffffffffU, .clearValue = options.clear,
@@ -1354,6 +1407,12 @@ impl Device {
     if (options.depth.present()) {
       depth.view = try self.get(options.depth,Kind.View);
       desc.depthStencilAttachment = unsafe { (*const WGPURenderPassDepthStencilAttachment)&depth };
+    }
+    if (queries.occlusion.present()) desc.occlusionQuerySet = try self.get(queries.occlusion,.Query);
+    times: sys.WGPUPassTimestampWrites = {};
+    if (queries.timestamps.present()) {
+      times = try self.timestampWrites(queries);
+      desc.timestampWrites = unsafe { (*const sys.WGPUPassTimestampWrites)&times };
     }
     pass := unsafe { self.api.wgpuCommandEncoderBeginRenderPass(self.encoder,&desc) };
     if (pass == nullptr) return .Err(.CreationFailed);
@@ -2043,6 +2102,8 @@ impl Device {
       .Compute => self.api.wgpuComputePipelineSetLabel,
       .Group => self.api.wgpuBindGroupSetLabel,
       .Surface => self.api.wgpuSurfaceSetLabel,
+      .Bundle => self.api.wgpuRenderBundleSetLabel,
+      .Query => self.api.wgpuQuerySetSetLabel,
       _ => { return .Err(.InvalidHandle); },
     };
     value := viewOf(label);
@@ -2063,6 +2124,8 @@ impl Device {
       .Compute => self.api.wgpuComputePipelineAddRef,
       .Group => self.api.wgpuBindGroupAddRef,
       .Surface => self.api.wgpuSurfaceAddRef,
+      .Bundle => self.api.wgpuRenderBundleAddRef,
+      .Query => self.api.wgpuQuerySetAddRef,
       _ => { return self.duplicateShared(h); },
     };
     unsafe { add(item.ptr); }
@@ -2097,8 +2160,204 @@ impl Device {
     unsafe {
       if (item.kind == .Texture) self.api.wgpuTextureDestroy(item.ptr);
       else if (item.kind == .Buffer) self.api.wgpuBufferDestroy(item.ptr);
+      else if (item.kind == .Query) self.api.wgpuQuerySetDestroy(item.ptr);
       else return .Err(.InvalidHandle);
     }
     return .Ok(true);
+  }
+}
+
+
+// A bundle can be recorded independently of a command encoder and reused
+// across render passes. Leaving the scope without finish abandons recording.
+pub owned struct RenderBundleEncoder<'a> {
+  device: &'a mut Device,
+  pass: *void,
+}
+
+impl<'a> Drop for RenderBundleEncoder<'a> {
+  fn drop(self: &mut Self) {
+    unsafe { self.device.api.wgpuRenderBundleEncoderRelease(self.pass); }
+    static if (Build.cfg("allocChecks")) { self.device.observer.release(); }
+  }
+}
+
+impl<'a> RenderBundleEncoder<'a> {
+  pub fn setPipeline(self: &mut Self, pipeline: Handle) -> Result<bool,GpuError> {
+    ptr := try self.device.get(pipeline,Kind.Pipeline);
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetPipeline(self.pass,ptr); }
+    return .Ok(true);
+  }
+
+  pub fn setBindGroup(self: &mut Self, slot: u32, group: Handle, offsets: &[u32]) -> Result<bool,GpuError> {
+    ptr := try self.device.get(group,Kind.Group);
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetBindGroup(self.pass,slot,ptr,offsets.len,offsets.ptr); }
+    return .Ok(true);
+  }
+
+  pub fn setLabel(self: &mut Self, label: str) {
+    view := viewOf(label);
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetLabel(self.pass,&view); }
+  }
+
+  pub fn insertDebugMarker(self: &mut Self, label: str) {
+    view := viewOf(label);
+    unsafe { self.device.api.wgpuRenderBundleEncoderInsertDebugMarker(self.pass,&view); }
+  }
+
+  pub fn pushDebugGroup(self: &mut Self, label: str) {
+    view := viewOf(label);
+    unsafe { self.device.api.wgpuRenderBundleEncoderPushDebugGroup(self.pass,&view); }
+  }
+
+  pub fn popDebugGroup(self: &mut Self) {
+    unsafe { self.device.api.wgpuRenderBundleEncoderPopDebugGroup(self.pass); }
+  }
+
+  pub fn clearBindGroup(self: &mut Self, slot: u32) {
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetBindGroup(self.pass,slot,nullptr,0,nullptr); }
+  }
+
+  pub fn setImmediates(self: &mut Self, offset: u32, data: &[u8]) -> Result<bool,GpuError> {
+    if (offset % 4 != 0 || data.len % 4 != 0) return .Err(.InvalidRange);
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetImmediates(self.pass,offset,data.ptr,data.len); }
+    return .Ok(true);
+  }
+
+  pub fn setVertexBuffer(self: &mut Self, slot: u32, buffer: Handle, offset: u64, size: u64) -> Result<bool,GpuError> {
+    ptr := try self.device.bufferRange(buffer,offset,size,sys.WGPUBufferUsage_Vertex);
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetVertexBuffer(self.pass,slot,ptr,offset,size); }
+    return .Ok(true);
+  }
+
+  pub fn setIndexBuffer(self: &mut Self, buffer: Handle, index16: bool, offset: u64, size: u64) -> Result<bool,GpuError> {
+    ptr := try self.device.get(buffer,Kind.Buffer);
+    limit := unsafe { self.device.api.wgpuBufferGetSize(ptr) };
+    if (offset > limit || size > limit-offset || (offset|size)%(index16 ? 2 : 4) != 0 ||
+        (unsafe { self.device.api.wgpuBufferGetUsage(ptr) } & sys.WGPUBufferUsage_Index) == 0) return .Err(.InvalidRange);
+    format := index16 ? sys.WGPUIndexFormat_Uint16 : sys.WGPUIndexFormat_Uint32;
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetIndexBuffer(self.pass,ptr,format,offset,size); }
+    return .Ok(true);
+  }
+
+  pub fn draw(self: &mut Self, count: u32, instances: u32, first: u32, firstInstance: u32) {
+    unsafe { self.device.api.wgpuRenderBundleEncoderDraw(self.pass,count,instances,first,firstInstance); }
+  }
+
+  pub fn drawIndexed(self: &mut Self, count: u32, instances: u32, first: u32, baseVertex: i32, firstInstance: u32) {
+    unsafe { self.device.api.wgpuRenderBundleEncoderDrawIndexed(self.pass,count,instances,first,baseVertex,firstInstance); }
+  }
+
+  pub fn drawIndirect(self: &mut Self, buffer: Handle, offset: u64, indexed: bool) -> Result<bool,GpuError> {
+    ptr := try self.device.bufferRange(buffer,offset,indexed ? 20 : 16,sys.WGPUBufferUsage_Indirect);
+    unsafe {
+      if (indexed) self.device.api.wgpuRenderBundleEncoderDrawIndexedIndirect(self.pass,ptr,offset);
+      else self.device.api.wgpuRenderBundleEncoderDrawIndirect(self.pass,ptr,offset);
+    }
+    return .Ok(true);
+  }
+
+  pub fn clearVertexBuffer(self: &mut Self, slot: u32) {
+    unsafe { self.device.api.wgpuRenderBundleEncoderSetVertexBuffer(self.pass,slot,nullptr,0,0); }
+  }
+
+  pub fn finish(self: Self, label: str) -> Result<Handle,GpuError> {
+    desc: sys.WGPURenderBundleDescriptor = { .label=viewOf(label) };
+    ptr := unsafe { self.device.api.wgpuRenderBundleEncoderFinish(self.pass,&desc) };
+    release := self.device.api.wgpuRenderBundleRelease;
+    return self.device.retain(.Bundle,ptr,release);
+  }
+}
+
+impl Device {
+  pub fn beginRenderBundle<'a>(self: &'a mut Self, options: BundleOptions)
+      -> Result<RenderBundleEncoder<'a>,GpuError> {
+    desc: sys.WGPURenderBundleEncoderDescriptor = { .colorFormatCount=options.colorFormats.len,
+      .colorFormats=options.colorFormats.ptr, .depthStencilFormat=options.depthStencilFormat,
+      .sampleCount=options.samples == 0 ? 1 : options.samples, .label=viewOf(options.label),
+      .depthReadOnly=options.depthReadOnly ? 1 : 0, .stencilReadOnly=options.stencilReadOnly ? 1 : 0 };
+    pass := unsafe { self.api.wgpuDeviceCreateRenderBundleEncoder(self.device,&desc) };
+    if (pass == nullptr) return .Err(.CreationFailed);
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
+    encoder: RenderBundleEncoder<'a> = { self,pass };
+    return .Ok(encoder);
+  }
+
+  pub fn copyBufferToTexture(self: &mut Self, src: Handle, offset: usize, dst: Handle) -> Result<u32,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    texture := try self.get(dst,.Texture);
+    extent := try self.rgbaExtent(texture);
+    if (extent.width == 0 || extent.height == 0 || unsafe { self.api.wgpuTextureGetSampleCount(texture) } != 1 ||
+        (unsafe { self.api.wgpuTextureGetUsage(texture) } & sys.WGPUTextureUsage_CopyDst) == 0)
+      return .Err(.InvalidRange);
+    pitch := (extent.width*4 + 255) & 0xffffff00U;
+    size := (usize)pitch*(extent.height-1)+(usize)extent.width*4;
+    source := try self.bufferRange(src,offset,size,sys.WGPUBufferUsage_CopySrc);
+    from: WGPUTexelCopyBufferInfo = { .layout={ offset,pitch,extent.height }, .buffer=source };
+    to: WGPUTexelCopyTextureInfo = { .texture=texture };
+    unsafe { self.api.wgpuCommandEncoderCopyBufferToTexture(self.encoder,&from,&to,&extent); }
+    return .Ok(pitch);
+  }
+
+  pub fn querySet(self: &mut Self, kind: u32, count: u32) -> Result<Handle,GpuError> {
+    if (count == 0 || (kind != sys.WGPUQueryType_Occlusion && kind != sys.WGPUQueryType_Timestamp))
+      return .Err(.InvalidRange);
+    if (kind == sys.WGPUQueryType_Timestamp && !self.enabled(sys.WGPUFeatureName_TimestampQuery))
+      return .Err(.InvalidState);
+    desc: sys.WGPUQuerySetDescriptor = { .kind=kind, .count=count };
+    ptr := unsafe { self.api.wgpuDeviceCreateQuerySet(self.device,&desc) };
+    release := self.api.wgpuQuerySetRelease;
+    return self.retain(.Query,ptr,release);
+  }
+
+  pub fn queryInfo(self: &Self, query: Handle) -> Result<QueryInfo,GpuError> {
+    ptr := try self.get(query,.Query);
+    info: QueryInfo = { .kind=unsafe { self.api.wgpuQuerySetGetType(ptr) },
+      .count=unsafe { self.api.wgpuQuerySetGetCount(ptr) } };
+    return .Ok(info);
+  }
+
+  pub fn resolveQuerySet(self: &mut Self, query: Handle, first: u32, count: u32, destination: Handle,
+      offset: u64) -> Result<bool,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    ptr := try self.get(query,.Query);
+    limit := unsafe { self.api.wgpuQuerySetGetCount(ptr) };
+    if (first >= limit || count > limit-first || offset % 256 != 0) return .Err(.InvalidRange);
+    buffer := try self.bufferRange(destination,offset,(u64)count*8,sys.WGPUBufferUsage_QueryResolve);
+    unsafe { self.api.wgpuCommandEncoderResolveQuerySet(self.encoder,ptr,first,count,buffer,offset); }
+    return .Ok(true);
+  }
+
+  pub fn writeTimestamp(self: &mut Self, query: Handle, index: u32) -> Result<bool,GpuError> {
+    if (self.encoder == nullptr) return .Err(.InvalidState);
+    ptr := try self.get(query,.Query);
+    if (unsafe { self.api.wgpuQuerySetGetType(ptr) } != sys.WGPUQueryType_Timestamp ||
+        index >= unsafe { self.api.wgpuQuerySetGetCount(ptr) }) return .Err(.InvalidRange);
+    unsafe { self.api.wgpuCommandEncoderWriteTimestamp(self.encoder,ptr,index); }
+    return .Ok(true);
+  }
+
+  fn timestampWrites(self: &Self, queries: PassQueries) -> Result<sys.WGPUPassTimestampWrites,GpuError> {
+    ptr := try self.get(queries.timestamps,.Query);
+    count := unsafe { self.api.wgpuQuerySetGetCount(ptr) };
+    if (unsafe { self.api.wgpuQuerySetGetType(ptr) } != sys.WGPUQueryType_Timestamp ||
+        queries.startIndex == queries.endIndex ||
+        (queries.startIndex != sys.WGPU_QUERY_SET_INDEX_UNDEFINED && queries.startIndex >= count) ||
+        (queries.endIndex != sys.WGPU_QUERY_SET_INDEX_UNDEFINED && queries.endIndex >= count)) return .Err(.InvalidRange);
+    info: sys.WGPUPassTimestampWrites = { .querySet=ptr, .beginningOfPassWriteIndex=queries.startIndex,
+      .endOfPassWriteIndex=queries.endIndex };
+    return .Ok(info);
+  }
+
+  pub fn beginComputePassWithQueries<'a>(self: &'a mut Self, queries: PassQueries)
+      -> Result<ComputePassEncoder<'a>,GpuError> {
+    if (self.encoder == nullptr || queries.occlusion.present()) return .Err(.InvalidState);
+    times := try self.timestampWrites(queries);
+    desc: sys.WGPUComputePassDescriptor = { .timestampWrites=unsafe { (*const sys.WGPUPassTimestampWrites)&times } };
+    pass := unsafe { self.api.wgpuCommandEncoderBeginComputePass(self.encoder,&desc) };
+    if (pass == nullptr) return .Err(.CreationFailed);
+    static if (Build.cfg("allocChecks")) { self.observer.retain(); }
+    encoder: ComputePassEncoder<'a> = { self,pass };
+    return .Ok(encoder);
   }
 }
