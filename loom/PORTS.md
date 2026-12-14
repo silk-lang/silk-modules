@@ -111,7 +111,22 @@ checks the live socket connection, filters, task deletion and stable IDs
 across journal restores. It also checks the [embedded panel](devtools_panel.vel)
 in its own window and as a dock. The tests verify root isolation, node
 lookup, click delivery, idle frame counts, screenshot dimensions, PNG
-integrity, node cropping and reduction. The native task still lacks
+integrity, node cropping and reduction. They also edit padding, gap and
+radius through the inspector and verify that reset restores the box model.
+
+Applications using `Settings.inspect` can press F12 to open or close
+the panel. Set `SILK_UI_DEVTOOLS=dock` to start docked in a retained
+window, or `SILK_UI_DEVTOOLS=window` to open a separate window. This
+uses an in-process channel. No socket is required. Pick selects the
+next clicked element and consumes the click. Use the arrow keys to
+select adjacent rows, and Escape to clear a selection. Edit padding,
+gap or radius with Enter, by leaving the field, or with the arrow keys.
+The Declarations view shows physical box edges in CSS pixels. Frames
+tracks the latest 120 notifications and labels untimed samples. Audit
+lists accessible names, contrast and focus issues where the host
+provides the relevant data. Click an issue to select its node.
+
+The native task still lacks
 Wayland support and parallel package scheduling.
 
 `xvfb-run -a sh loom/check goldens direct` first runs the DOM gallery

@@ -85,6 +85,23 @@ def main(path, mode=None):
         wait("Buy milk", True)
         add = dict(role="button", name="Add", exact=True)
         assert command("query", **add)["count"] == 1
+        probe = command("inspect", **add)
+        assert probe["radius"] == 6 and probe["box"]["border-top-width"] == 1, probe
+        assert probe["box"]["padding-left"] == 10 and probe["box"]["content-width"] == 35, probe
+        command("setStyle", **add, style="padding: 4px 14px")
+        assert command("inspect", **add)["box"]["padding-left"] == 14
+        command("setStyle", **add, style="gap: 8px")
+        assert command("inspect", **add)["box"]["column-gap"] == 8
+        command("setStyle", **add, style="border-radius: 7px")
+        edits = command("edits", kind="edit", status="open")["entries"]
+        assert [(e["property"], e["after"]) for e in edits] == [
+            ("padding", "4px 14px"), ("gap", "8px"), ("border-radius", "7px")
+        ], edits
+        assert all(e["applied"] and e["node"] == probe["node"]["id"] for e in edits)
+        assert command("resetStyles", **add)["removed"] == 3
+        assert command("inspect", **add)["box"] == probe["box"]
+        audit = command("audit")
+        assert audit["checked"] > 0 and audit["count"] == len(audit["issues"])
         before = command("events")["next"]
         target = command("pick", **add)
         command("click", query={"testId": "add"})
