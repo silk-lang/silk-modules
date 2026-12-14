@@ -34,6 +34,14 @@ renderer vocabulary and omits foreign subtrees. For a single call, use
 `svg.xml_compatibility.render.render(allocator, source, width, height, pixels, faces)`.
 The existing static `svg.render` keeps its lightweight borrowed reader.
 
+Use `svgSourceWithExtensions(allocator, &doc.tree, languages, extensions)`
+to supply ordered language preferences and supported extension URIs.
+Every token in `requiredExtensions` must match a supported URI exactly.
+The [conditional processing tests](conditional_tests.vel) cover all six
+upstream groups, including language ranking and direct child selection.
+The strict `selectSwitchChild` API expects an SVG namespace. The source
+adapter also accepts bare SVG fragments.
+
 ## Limits
 
 This is a nonvalidating XML processor. The reader parses internal DTD
