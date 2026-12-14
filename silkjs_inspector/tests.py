@@ -27,6 +27,8 @@ def read(name, digest):
 
 
 run(Path(__file__).with_name('session.mjs'), 'local session passed\n')
+run(Path(__file__).with_name('vm.cjs'), 'VM bindings and diagnostics passed\n',
+    options=('--experimental-vm-modules',))
 if args.upstream:
     name = 'inspector-smoke.cjs'
     read(name, '710c00c1e71e72f3a5c496ba3a909a4754e76ddf2a53c385f4bbd7a08a7cbdd0')
@@ -63,6 +65,14 @@ if args.upstream:
     name = 'loader-private-builtins-smoke.cjs'
     read(name, 'b911f9b2d81e09d4f9656afae7813bb96f37c16f28ad6aaf9d98f777b5f78981')
     run(args.upstream / name, 'Private host builtin isolation consumer smoke passed\n', options=('--experimental-vm-modules',), timeout=120)
+
+    name = 'error-stack-smoke.cjs'
+    read(name, 'cddc0d2251c7f59efd6e455ecbeeb91e4b941c438943d51bb1de62de577f08e4')
+    run(args.upstream / name, 'error stack smoke: ok\n', options=('--expose-gc',), timeout=120)
+
+    name = 'source-maps-smoke.cjs'
+    read(name, 'ee1cd4d6b4169193fe4a6bed379c3d383b179095897611f2f1f42c18b834a14b')
+    run(args.upstream / name, 'source-maps smoke passed\n', options=(), timeout=120)
 
     # Run the original profiler consumer with room for its 200,000
     # iterations, two snapshots and a full traversal of the live graph.

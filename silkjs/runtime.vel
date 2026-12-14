@@ -255,9 +255,10 @@ struct ModuleState { frame: usize, previous: u32, next: u32, linked: bool, names
 // Source metadata is stored once per compiled script. IDs refer to the
 // pinned string pool, so a frame snapshot never borrows script memory.
 struct DynamicSource {
-  start:u32, end:u32, id:u32, path:u32, source:u32, line:u32, column:u32, importer:u32,
+  start:u32, end:u32, id:u32, path:u32, source:u32, line:u32, column:u32, importer:u32,caller:u32,
 }
-struct Site { start:u32, moduleId:u32, offset:u32, active:bool }
+struct Site { start:u32, moduleId:u32, offset:u32, active:bool, strict:bool, construct:bool, callee:u32, receiver:Value }
+struct FrameSource { source:u32,path:u32,id:u32,line:u32,column:u32,offset:u32,caller:u32 }
 struct SiteInfo { id:u32, path:u32, name:u32, line:u32, column:u32 }
 pub owned struct VM {
   a: AllocRef,
@@ -357,6 +358,10 @@ pub owned struct VM {
   sources:Vec<DynamicSource>,
   pub scriptScope:Value,
   pub scriptImport:Value,
+  errorProperties:Value,
+  stackKey:Value,
+  stackGetter:Value,
+  stackSetter:Value,
   callLimit: usize,
   pendingSelf: SelfCall,
   recursiveSites:Vec<SelfReturn>,
@@ -565,6 +570,7 @@ impl VM {
     if (self.fault == .None) {
       self.fault = error;
       self.faultDepth = self.depth;
+      self.sites[self.depth].offset=self.offset;
     }
     return undefined();
   }
@@ -4427,7 +4433,7 @@ fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer
   };
   source:=try vm.program.strings.intern(parsed.lexer.sourceBytes());
   origin:DynamicSource={vm.program.functions()[routine].start,(u32)vm.program.code().len,
-    0x40000000U+routine,NO_NODE,source,0,0,vm.importer(vm.sites[vm.depth].start)};
+    0x40000000U+routine,NO_NODE,source,0,0,vm.importer(vm.sites[vm.depth].start),vm.depth==0 ? NO_NODE : vm.callNames[vm.depth-1]};
   try vm.sources.push(origin);
   vm.pinnedStrings=vm.program.strings.count();
   closure:=try vm.make(.Function);
@@ -4449,6 +4455,30 @@ fn allowedNative(vm: &VM,callee: Value,receiver: Value) -> bool {
   return effect==.Pure || (effect==.ReceiverWrite && writableDebugTarget(vm,receiver));
 }
 
+fn frameSource(vm:&VM,site:Site)->Option<FrameSource>;
+fn identifierByte(b:u8)->bool{
+  return b==36 || b==95 || b>=128 || (b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122);
+}
+// The call instruction points at a member token. Recover the qualified
+// name only on a failed call, without evaluating any property twice.
+fn missingCallee(vm:&mut VM)->Result<bool,AllocError>{
+  site:=vm.sites[vm.depth];
+  site.offset=vm.offset;
+  origin:=match frameSource(vm,site){.Some(v)=>v,.None=>{return .Ok(false);},};
+  source:=vm.program.strings.text(origin.source);
+  start:usize=origin.offset;
+  if(start>=source.len)return .Ok(false);
+  end:=start;
+  while(end<source.len && (identifierByte(source[end]) || source[end]==46))end++;
+  if(start==end || end>=source.len || source[end]!=40)return .Ok(false);
+  while(start>0 && (identifierByte(source[start-1]) || source[start-1]==46))start--;
+  if(source[start]==46 || end-start>255)return .Ok(false);
+  message:=try ByteBuf.fromStr(vm.a,source[start..end]);
+  try message.pushStr(" is not a function");
+  text:=try vm.string(message.asStr());
+  vm.message=text;
+  return .Ok(true);
+}
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError> {
   if (vm.depth >= vm.callLimit) {
     if (vm.callLimit==128) return .Ok(vm.fail(.Limit));
@@ -4458,7 +4488,10 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   }
   if (construct && callee.tag==.Function && (vm.objects.asSlice()[callee.id].kind & NO_CONSTRUCT)!=0)
     return .Ok(vm.fail(.TypeError));
-  if (callee.tag != .Function && callee.tag != .Native) return .Ok(vm.fail(.TypeError));
+  if (callee.tag != .Function && callee.tag != .Native){
+    if(!construct && reference(receiver) && vm.images.isEmpty())try missingCallee(vm);
+    return .Ok(vm.fail(.TypeError));
+  }
   if(vm.traceLocations){
     vm.traceOffsets[vm.depth]=vm.offset;
     vm.traceUnits[vm.depth+1]=NO_NODE;
@@ -5687,8 +5720,9 @@ fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError
 fn callSite(vm:&VM,level:usize)->Result<Option<SiteInfo>,AllocError>{
   return resolveSite(vm,level,vm.sites[level]);
 }
-fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError>{
-  if(!site.active)return .Ok(.None);
+fn frameSource(vm:&VM,site:Site)->Option<FrameSource>{
+  if(!site.active)return .None;
+  caller:=NO_NODE;
   source:=NO_NODE;
   path:=NO_NODE;
   id:u32=0;
@@ -5699,6 +5733,7 @@ fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError
       item:=vm.sources.asSlice()[--i];
       if(site.start<item.start || site.start>=item.end)continue;
       id=item.id;
+      caller=item.caller;
       source=item.source;
       path=item.path;
       line=item.line;
@@ -5725,8 +5760,18 @@ fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError
       break;
     }
   }
-  if(source==NO_NODE)return .Ok(.None);
-  bytes:=vm.program.strings.text(source);
+  if(source==NO_NODE)return .None;
+  result:FrameSource={source,path,id,line,column,offset,caller};
+  return .Some(result);
+}
+fn resolveSite(vm:&VM,level:usize,site:Site)->Result<Option<SiteInfo>,AllocError>{
+  origin:=match frameSource(vm,site){.Some(v)=>v,.None=>{return .Ok(.None);},};
+  bytes:=vm.program.strings.text(origin.source);
+  offset:=origin.offset;
+  id:=origin.id;
+  path:=origin.path;
+  line:=origin.line;
+  column:=origin.column;
   index:=try SourceIndex.build(vm.a,bytes);
   result:=match index.locateBoth(offset){.Some(v)=>v.ecma,.None=>{return .Ok(.None);},};
   name:=level==0 ? NO_NODE : vm.callNames[level-1];
@@ -5761,10 +5806,94 @@ impl VM {
   }
 }
 
+// Save frame identities and source offsets at creation. Source lines, names,
+// call-site objects and formatting stay lazy until the stack is observed.
+impl VM {
+  pub fn installStack(self:&mut Self,error:Value,getter:Value,setter:Value)->Result<bool,AllocError>{
+    if(error.tag!=.Native || getter.tag!=.Function || setter.tag!=.Function)return .Ok(false);
+    self.errorProperties=try nativeProperties(self,error);
+    self.stackKey=try self.privateSymbol("stack trace");
+    self.stackGetter=getter;
+    self.stackSetter=setter;
+    return .Ok(true);
+  }
+  pub fn stackData(self:&mut Self,target:Value)->Value{
+    key:=self.stackKey; if let .Some(slot)=privateSlot(self,target,key){return slot.data();}
+    return undefined();
+  }
+  pub fn captureFrames(self:&mut Self,target:Value,skip:Value,limit:Value,depth:usize)->Result<bool,AllocError>{
+    if(!reference(target))return .Ok(false);
+    count:usize=0;
+    if(limit.tag==.Number && limit.number>=1)count=limit.number>=129?129:(usize)limit.number;
+    top:=depth==NO_NODE ? self.depth : depth;
+    if(count>top+1)count=top+1;
+    record:=try self.array(1+count*9);
+    try self.push(record,limit);
+    skipping:=skip.tag==.Function;
+    hidden:=false;
+    for(i:=top+1;i>0 && count>0;){
+      i--;
+      site:=self.sites[i];
+      id:=i==0 ? NO_NODE : self.callNames[i-1];
+      if(skipping){
+        if(site.active && site.callee==skip.id+1)skipping=false;
+        continue;
+      }
+      native:=!site.active;
+      if(native){
+        if(id==NO_NODE || errorType(self.program.strings.text(id)) || self.program.strings.text(id).len==0)continue;
+        if(!named(self.program.strings.text(id),ARRAY_METHODS))continue;
+      }else if(site.moduleId!=NO_NODE && site.moduleId<self.program.modules().len &&
+               self.program.modules()[site.moduleId].source==0){
+        if let .None=frameSource(self,site){continue;}
+      }
+      if(!native && site.strict)hidden=true;
+      try self.push(record,id==NO_NODE ? undefined() : item(.String,id));
+      try self.push(record,number((f64)site.start));
+      try self.push(record,number((f64)site.moduleId));
+      try self.push(record,number((f64)site.offset));
+      try self.push(record,native || site.callee==0 ? undefined() : item(.Function,site.callee-1));
+      try self.push(record,native ? undefined() : site.receiver);
+      try self.push(record,boolean(hidden || native));
+      try self.push(record,boolean(!native && site.construct));
+      try self.push(record,boolean(native));
+      count--;
+    }
+    key:=self.stackKey;
+    if let .Some(_)=privateSlot(self,target,key){return .Ok(self.setPrivateField(target,key,record));}
+    return insertPrivate(self,target,key,record);
+  }
+  pub fn frameLocation(self:&mut Self,start:Value,unit:Value,offset:Value)->Result<Value,AllocError>{
+    if(start.tag!=.Number || unit.tag!=.Number || offset.tag!=.Number)return .Ok(undefined());
+    site:Site={.start=(u32)start.number,.moduleId=(u32)unit.number,.offset=(u32)offset.number,.active=true};
+    result:=try self.array(8);
+    if let .Some(origin)=frameSource(self,site){
+      try self.push(result,item(.String,origin.source));
+      try self.push(result,origin.path==NO_NODE ? undefined() : item(.String,origin.path));
+      try self.push(result,number((f64)(i32)origin.line));
+      try self.push(result,number((f64)(i32)origin.column));
+      try self.push(result,number((f64)origin.offset));
+      try self.push(result,number((f64)origin.id));
+      try self.push(result,origin.caller==NO_NODE ? undefined() : item(.String,origin.caller));
+    }
+    return .Ok(result);
+  }
+}
+
 // Use compiled names instead of reading mutable properties or invoking
 // user accessors during error construction. The host can add source details.
 fn captureStack(vm: &mut VM, error: Value, name: str, message: Value,pending: bool) -> Result<bool,AllocError> {
   depth:=pending ? vm.faultDepth : vm.depth;
+  if(vm.stackGetter.tag==.Function && vm.images.isEmpty()){
+    ctor:=vm.errorProperties;
+    limit:=vm.getField(ctor,"stackTraceLimit");
+    try vm.captureFrames(error,undefined(),limit,depth);
+    key:=try vm.string("stack");
+    field:Field={.tag=key.tag,.id=key.id,.attributes=HIDDEN};
+    vm.objects.asMutSlice()[error.id].names|=1ULL<<(key.id&63);
+    field.methods(vm.stackGetter.id+1,vm.stackSetter.id+1);
+    return insertField(vm,error,field);
+  }
   text := try ByteBuf.fromStr(vm.a,name);
   if (message.tag == .String && vm.asText(message).len != 0) {
     try text.pushStr(": ");
@@ -11168,7 +11297,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     if (reference(first)) {
       fields := vm.objects.asSlice()[first.id].fields.asSlice();
       for (i: usize = 0; i < fields.len; i++) {
-        if (fields[i].tag == .Symbol) try vm.add(result,fields[i].key());
+        if (fields[i].tag == .Symbol && !fields[i].has(PRIVATE_SLOT)) try vm.add(result,fields[i].key());
       }
     }
     return .Ok(result);
@@ -11483,7 +11612,8 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
   if (!vm.images.isEmpty()) vm.images.asMutSlice()[0].stack[vm.depth].active = (f.flags & img.NAMED) != 0;
   if(vm.traceLocations)vm.traceUnits[vm.depth]=f.moduleId;
   if (vm.depth != 0) vm.callNames[vm.depth-1] = f.name;
-  vm.sites[vm.depth]={f.start,f.moduleId,0,true};
+  vm.sites[vm.depth]={f.start,f.moduleId,0,true,(f.flags&ast.STRICT)!=0,
+    vm.newTarget.tag==.Function && vm.newTarget.id+1==local.callee,local.callee,local.receiver};
   // Activation boundaries partition reusable stacks. A nested call cannot
   // consume its caller's catch handlers, iterators or using declarations.
   handlerBase := vm.handlers.len();
@@ -12052,7 +12182,7 @@ pub fn mapSources(self:&mut Self,enabled:bool,positions:Value)->Result<Value,All
   pub fn scriptOrigin(self:&mut Self,fnValue:Value,id:u32,source:Value,path:Value,ln:u32,col:u32)->Result<bool,AllocError>{
     index:=self.objects.asSlice()[fnValue.id].function;
     origin:DynamicSource={self.program.functions()[index].start,(u32)self.program.code().len,
-      id,path.tag==.String ? path.id : NO_NODE,source.id,ln,col,id};
+      id,path.tag==.String ? path.id : NO_NODE,source.id,ln,col,id,NO_NODE};
     try self.sources.push(origin);
     self.pinnedStrings=self.program.strings.count();
     return .Ok(true);
@@ -12453,6 +12583,15 @@ impl Trace {
     try self.value(vm.global);
     try self.value(vm.scriptScope);
     try self.value(vm.scriptImport);
+    try self.value(vm.errorProperties);
+    try self.value(vm.stackGetter);
+    try self.value(vm.stackSetter);
+    for(i:usize=0;i<=vm.depth && i<129;i++){
+      site:=vm.sites[i];
+      if(!site.active)continue;
+      try self.value(site.receiver);
+      if(site.callee!=0)try self.value(item(.Function,site.callee-1));
+    }
     if (vm.realm!=0) try self.value(item(.Object,vm.realm-1));
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i]);
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
