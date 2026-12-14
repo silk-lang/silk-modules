@@ -299,6 +299,29 @@ After the matching pass, call `computed.publish` to update layout only
 where computed geometry or layout properties changed. Use the resulting
 paint and transform values when building the scene.
 
+## Observe layout
+
+Keep one [`Observers`](observers.vel) instance per host. For intersection
+observers, call `configure` with the observer ID, root ID (zero for the
+viewport), root margin and scroll margin. Append the sorted thresholds with
+`threshold`. Each margin uses top, right, bottom and left order. Its percent
+bit mask uses bits 1, 2, 4 and 8 for those sides respectively.
+
+Call `observe` for each target with kind 0 for intersection, 1 for content
+size, 2 for border size or 3 for device-pixel content size. After layout,
+pass `.Live(&tree)`, viewport, device scale and a reusable vector to
+`update`. It appends only changes, preserving registration order. For a
+host with a projected scene use `.Cached(boxes)`, indexed by node ID.
+`Geometry.capture` provides untransformed sizes. Update `bounds` and
+`padding` for visual transforms and set `vertical` for vertical writing.
+
+Each result starts with kind, observer ID and target ID. An intersection
+record contains 17 numbers, including a flag, ratio and three rectangles
+(target, intersection and root). A resize record contains 13 numbers,
+including the content rectangle and three inline/block size pairs (border,
+content and device-pixel content). Use `unobserve(id, target)` to retire a
+target, or `unobserve(id, 0)` to disconnect.
+
 ## Transitions
 
 Compile the resolved declarations with `silkui.transitions.compile`.
