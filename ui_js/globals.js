@@ -1,6 +1,7 @@
 // Optional DOM globals. Register @silkui/core/globals only for applications
 // which mount a document, leaving ordinary core and worker realms untouched.
-import { Input, FormElement, SelectElement, OptionElement, OptGroupElement, ButtonElement,
+import { MutationObserver, DocumentFragment, Text, Image, createDocumentFragment, createSvgElement,
+         Input, FormElement, SelectElement, OptionElement, OptGroupElement, ButtonElement,
          FieldSetElement, LabelElement, ProgressElement, MeterElement, OutputElement, ValidityState,
          Node, createElement, createText, createRange, activeElement, findById,
          mount, CSSStyleDeclaration, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint } from "@silkui/core";
@@ -43,6 +44,10 @@ function create(tag, options) {
 }
 const doc = {
   documentElement: html, body, nodeType: 9, createElement: create,
+  createDocumentFragment,
+  createElementNS(namespace,tag) {
+    return namespace==="http://www.w3.org/2000/svg" ? createSvgElement(tag) : create(tag);
+  },
   createTextNode: createText, createRange, getSelection, elementFromPoint, elementsFromPoint, caretPositionFromPoint,
   get activeElement() { return activeElement() || body; },
   getElementById(id) { return findById(html,String(id)); },
@@ -52,6 +57,15 @@ const doc = {
 globalThis.window = globalThis;
 globalThis.document = doc;
 globalThis.Node = Node;
+globalThis.Element = Node;
+globalThis.Text = Text;
+globalThis.DocumentFragment = DocumentFragment;
+globalThis.MutationObserver = MutationObserver;
+globalThis.HTMLImageElement = Image;
+for (const [name,n] of [["ELEMENT_NODE",1],["TEXT_NODE",3],["COMMENT_NODE",8],["DOCUMENT_NODE",9],["DOCUMENT_FRAGMENT_NODE",11]]) {
+  Object.defineProperty(Node,name,{value:n});
+  Object.defineProperty(Node.prototype,name,{value:n});
+}
 globalThis.HTMLInputElement=Input;
 globalThis.HTMLTextAreaElement=Input;
 globalThis.HTMLFormElement=FormElement;

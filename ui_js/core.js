@@ -5,7 +5,11 @@ const native = globalThis.__velUI;
 const nodes = [];
 const registrations = {};
 let nextId = 0;
-let root = null;
+let rootNode = null;
+export function root() { return rootNode; }
+export function nodeById(id) { return nodes[id] ?? null; }
+let errorHandler;
+export function setErrorHandler(callback) { errorHandler = callback; }
 let scopedSheets = false;
 let hasControls = false;
 let focused = null;
@@ -45,7 +49,8 @@ function deliver(event, node, phase, capturing) {
       if (typeof entry.fn === "function") entry.fn.call(node, event);
       else entry.fn.handleEvent(event);
     } catch (error) {
-      if (!event._listenerError) event._listenerError = { error };
+      if (errorHandler) errorHandler(error);
+      else if (!event._listenerError) event._listenerError = { error };
     } finally { event.passive = false; }
   }
 }
@@ -102,7 +107,7 @@ function send(target, type, x, y, extra) {
   if (type === "input") target._tested=true;
   if (type === "input" && target._controlStates) {
     const states = statesFor(target, false);
-    if (states !== target._controlStates) { target._controlStates = states; if (scopedSheets || (root && root._buildSheets)) refresh(); }
+    if (states !== target._controlStates) { target._controlStates = states; if (scopedSheets || (rootNode && rootNode._buildSheets)) refresh(); }
   }
   if (type === "focus") {
     focused=target;
@@ -140,7 +145,7 @@ export function findById(node, id) {
 }
 function labelTarget(label) {
   if (label.hasAttribute("for")) {
-    const node = findById(root, label.htmlFor);
+    const node = findById(rootNode, label.htmlFor);
     return node && labelable(node) ? node : null;
   }
   return label.querySelector("button,input:not([type=hidden]),select,textarea");
@@ -309,12 +314,134 @@ export class ClassList {
   }
 }
 
+// Register on the target, so unobserved writes have a single counter check.
+// Only observers asking for a subtree require walking the parent chain.
+let childObservers = 0, attributeObservers = 0, textObservers = 0;
+let childSubtrees = 0, attributeSubtrees = 0, textSubtrees = 0;
+let mutationOrder = 0, mutationQueued = false;
+let mutationPending = [];
+function countMutation(entry, delta) {
+  if (entry.childList) {
+    childObservers += delta;
+    if (entry.subtree) childSubtrees += delta;
+  }
+  if (entry.attributes) {
+    attributeObservers += delta;
+    if (entry.subtree) attributeSubtrees += delta;
+  }
+  if (entry.characterData) {
+    textObservers += delta;
+    if (entry.subtree) textSubtrees += delta;
+  }
+}
+
+function deliverMutations() {
+  mutationQueued = false;
+  const pending = mutationPending;
+  mutationPending = [];
+  if (pending.length > 1) pending.sort((a,b) => a._order - b._order);
+  let failed;
+  for (const observer of pending) {
+    const records = observer.takeRecords();
+    if (!records.length) continue;
+    try { observer._callback.call(observer, records, observer); }
+    catch (error) {
+      if (errorHandler) errorHandler(error);
+      else if (!failed) failed = {error};
+    }
+  }
+  if (failed) throw failed.error;
+}
+
+function mutation(target, type, subtree, name, oldValue, added, removed, previous, next) {
+  let matches;
+  for (let at=target; at; at=subtree ? at.parentNode || (at===rootNode && globalThis.document) : null) {
+    if (!at._mutationTargets) continue;
+    for (const entry of at._mutationTargets) {
+      if (!entry[type] || (at!==target && !entry.subtree)) continue;
+      if (name!=null && entry.filter && !entry.filter.includes(name)) continue;
+      const observer = entry.observer;
+      if (matches && matches.includes(observer)) continue;
+      if (subtree) (matches ??= []).push(observer);
+      const keep = type==="attributes" ? entry.attributeOldValue : entry.characterDataOldValue;
+      observer._records.push({
+        type, target, addedNodes: added ? [added] : [], removedNodes: removed ? [removed] : [],
+        previousSibling: previous ?? null, nextSibling: next ?? null,
+        attributeName: name ?? null, attributeNamespace: null, oldValue: keep ? oldValue ?? null : null
+      });
+      if (!mutationPending.includes(observer)) mutationPending.push(observer);
+      if (!mutationQueued) {
+        mutationQueued = true;
+        queueMicrotask(deliverMutations);
+      }
+    }
+  }
+}
+
+export class MutationObserver {
+  constructor(callback) {
+    if (typeof callback!=="function") throw new TypeError("expected observer callback");
+    this._callback = callback;
+    this._entries = [];
+    this._records = [];
+    this._order = 0;
+  }
+  observe(target, options={}) {
+    if (!(target instanceof Node) && !(target && target===globalThis.document)) return;
+    const attributes = options.attributes ?? (options.attributeOldValue!==undefined || options.attributeFilter!==undefined);
+    const characterData = options.characterData ?? options.characterDataOldValue!==undefined;
+    if (!attributes && !characterData && !options.childList) throw new TypeError("missing observation type");
+    if ((!attributes && (options.attributeOldValue || options.attributeFilter!==undefined)) ||
+        (!characterData && options.characterDataOldValue)) throw new TypeError("conflicting observation options");
+    const filter = options.attributeFilter===undefined ? null : Array.from(options.attributeFilter, String);
+    let entry = this._entries.find(item => item.target===target);
+    if (!entry) {
+      entry = {target, observer:this};
+      (target._mutationTargets ??= []).push(entry);
+      this._entries.push(entry);
+      if (!this._order) this._order = ++mutationOrder;
+    } else countMutation(entry,-1);
+    entry.childList = !!options.childList;
+    entry.attributes = !!attributes;
+    entry.characterData = !!characterData;
+    entry.subtree = !!options.subtree;
+    entry.attributeOldValue = !!options.attributeOldValue;
+    entry.characterDataOldValue = !!options.characterDataOldValue;
+    entry.filter = filter;
+    countMutation(entry,1);
+  }
+  disconnect() {
+    for (const entry of this._entries) {
+      countMutation(entry,-1);
+      const list = entry.target._mutationTargets;
+      list.splice(list.indexOf(entry),1);
+      if (!list.length) entry.target._mutationTargets = null;
+    }
+    this._entries = [];
+    this._records = [];
+    this._order = 0;
+    mutationPending = mutationPending.filter(other=>other!==this);
+  }
+  takeRecords() {
+    const records = this._records;
+    this._records = [];
+    return records;
+  }
+}
+
 function include(parent, child, before) {
   if (typeof child === "string") child = createText(child);
   if (child === before && child) return child;
   if (!child || child.contains(parent) || (before && before.parentNode !== parent)) throw new TypeError("invalid tree insertion");
+  if (child.nodeType===11) {
+    for (const member of child.childNodes.slice()) include(parent,member,before);
+    return child;
+  }
   const old = child.parentNode;
-  if (old) old.childNodes = old.childNodes.filter(n => n !== child);
+  if (old) {
+    if (childObservers) mutation(old,"childList",childSubtrees,null,null,null,child,child.previousSibling,child.nextSibling);
+    old.childNodes = old.childNodes.filter(n => n !== child);
+  }
   child.parentNode = parent;
   if (before) {
     const index = parent.childNodes.indexOf(before);
@@ -322,9 +449,11 @@ function include(parent, child, before) {
     list.push(child);
     for (let i = index; i < parent.childNodes.length; i++) list.push(parent.childNodes[i]);
     parent.childNodes = list;
+    if (childObservers) mutation(parent,"childList",childSubtrees,null,null,child,null,list[index-1],before);
     host.insertBefore(parent._id, child._id, before._id);
   } else {
     parent.childNodes.push(child);
+    if (childObservers) mutation(parent,"childList",childSubtrees,null,null,child,null,parent.childNodes[parent.childNodes.length-2]);
     host.append(parent._id, child._id);
   }
   return child;
@@ -475,12 +604,12 @@ export class Node {
         set(list, name, value) {
           const changed = list[name] !== value;
           list[name] = value;
-          if (changed && owner._sheets === list && root && owner.isConnected) refresh();
+          if (changed && owner._sheets === list && rootNode && owner.isConnected) refresh();
           return true;
         },
         deleteProperty(list, name) {
           delete list[name];
-          if (owner._sheets === list && root && owner.isConnected) refresh();
+          if (owner._sheets === list && rootNode && owner.isConnected) refresh();
           return true;
         }
       });
@@ -491,21 +620,49 @@ export class Node {
     scopedSheets = true;
     this._sheets = Array.from(value);
     this._sheetView = null;
-    if (root && this.isConnected) refresh();
+    if (rootNode && this.isConnected) refresh();
   }
   get tagName() { return this.localName.toUpperCase(); }
   get nodeName() { return this.nodeType === 3 ? "#text" : this.tagName; }
   get firstChild() { return this.childNodes[0] || null; }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
-  get parentElement() { return this.parentNode; }
+  get parentElement() { return this.parentNode?.nodeType===1 ? this.parentNode : null; }
+  get nodeValue() { return this.nodeType===3 ? this.data : null; }
+  set nodeValue(text) { if (this.nodeType===3) this.data=text; }
+  get ownerDocument() { return globalThis.document || null; }
+  getRootNode() {
+    let n=this;
+    while (n.parentNode) n=n.parentNode;
+    return n===rootNode && globalThis.document ? globalThis.document : n;
+  }
+  hasChildNodes() { return this.childNodes.length>0; }
+  cloneNode(deep=false) {
+    if (this.nodeType===3) return createText(this.data);
+    const copy=this.nodeType===11 ? createDocumentFragment() : this._svg ? createSvgElement(this.localName) :
+      createElement(this.localName,this._kind===2 && this.constructor!==Input ? { type:this.type } : undefined);
+    for (const key of this.getAttributeNames()) copy.setAttribute(key,this._attrs[key]);
+    if (this.style.cssText && this.style.cssText!==copy.style.cssText) copy.style.cssText=this.style.cssText;
+    if (this._kind===2) {
+      if (this._hasValue && this.type!=="file") copy.value=this.value;
+      if (this._checked!==undefined) copy.checked=this.checked;
+    }
+    if (deep) for (const node of this.childNodes) copy.appendChild(node.cloneNode(true));
+    return copy;
+  }
   get children() { return this.childNodes.filter(node => node.nodeType === 1); }
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { const list = this.children; return list[list.length - 1] || null; }
   get previousSibling() { const p = this.parentNode; return p ? p.childNodes[p.childNodes.indexOf(this) - 1] || null : null; }
   get nextSibling() { const p = this.parentNode; return p ? p.childNodes[p.childNodes.indexOf(this) + 1] || null : null; }
-  get isConnected() { return root !== null && root.contains(this); }
+  get isConnected() { return rootNode !== null && rootNode.contains(this); }
   get data() { return this._data; }
-  set data(value) { this._data = String(value); host.setText(this._id, this._data); }
+  set data(value) {
+    const text = value == null ? "" : String(value);
+    if (textObservers && this.nodeType===3 && text!==this._data)
+      mutation(this,"characterData",textSubtrees,null,this._data);
+    this._data = text;
+    host.setText(this._id, text);
+  }
   get value() {
     if (this.type==="checkbox" || this.type==="radio") return this.getAttribute("value") ?? "on";
     return this._data;
@@ -598,6 +755,8 @@ export class Node {
     if (name === "tabindex") name = "tabIndex";
     if (name === "ariaLevel") name = "aria-level";
     const text = String(value);
+    if (attributeObservers && this.getAttribute(name)!==text)
+      mutation(this,"attributes",attributeSubtrees,name==="tabIndex" ? "tabindex" : name,this.getAttribute(name));
     if (name === "precedence" || name === "blocking") { this._attrs[name] = text; return; }
     if (name === "style") this.style.cssText = text;
     const known = host.attribute(this._id, name, name === "tabIndex" ? Number(value) : text);
@@ -610,10 +769,12 @@ export class Node {
     syncValidity(this,name);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
-  getAttribute(name) { return this.hasAttribute(name) ? this._attrs[name] : null; }
-  hasAttribute(name) { return this._attrs[name] !== undefined; }
+  getAttribute(name) { return this._attrs[name==="tabindex" ? "tabIndex" : name] ?? null; }
+  hasAttribute(name) { return this._attrs[name==="tabindex" ? "tabIndex" : name] !== undefined; }
   removeAttribute(name) {
+    if (name==="tabindex") name="tabIndex";
     if (!this.hasAttribute(name)) return;
+    if (attributeObservers) mutation(this,"attributes",attributeSubtrees,name==="tabIndex" ? "tabindex" : name,this.getAttribute(name));
     delete this._attrs[name];
     if (name === "precedence" || name === "blocking") return;
     if (name === "style") this.style.cssText = "";
@@ -636,6 +797,7 @@ export class Node {
   prepend(...children) { const before = this.firstChild; for (const child of children) include(this, child, before); }
   removeChild(child) {
     if (child.parentNode !== this) throw new TypeError("not a child");
+    if (childObservers) mutation(this,"childList",childSubtrees,null,null,null,child,child.previousSibling,child.nextSibling);
     this.childNodes = this.childNodes.filter(node => node !== child);
     child.parentNode = null;
     host.remove(child._id);
@@ -1148,7 +1310,7 @@ function formOwner(node) {
   if (!control(node) && !["fieldset","object","output","img"].includes(node.localName)) return null;
   const id=node.getAttribute("form");
   if (id!==null) {
-    const target=id && node.isConnected && findById(root,id);
+    const target=id && node.isConnected && findById(rootNode,id);
     return target && target.localName==="form" ? target : null;
   }
   for (let p=node.parentNode;p;p=p.parentNode) if (p.localName==="form") return p;
@@ -1193,9 +1355,9 @@ function syncValidity(node,name) {
   } else updateControls(node);
 }
 
-function visitControls(root, visit) {
-  if (control(root)) visit(root);
-  for (const child of root.childNodes) visitControls(child, visit);
+function visitControls(rootNode, visit) {
+  if (control(rootNode)) visit(rootNode);
+  for (const child of rootNode.childNodes) visitControls(child, visit);
 }
 function statesFor(node, isDefault) {
   let states = isControlDisabled(node) ? "disabled" : "enabled";
@@ -1228,7 +1390,7 @@ function updateControls(node) {
       changed = true;
     }
   });
-  if (changed && root && (scopedSheets || root._buildSheets)) refresh();
+  if (changed && rootNode && (scopedSheets || rootNode._buildSheets)) refresh();
 }
 function validate(node, report) {
   let valid=true, first=null;
@@ -1283,7 +1445,36 @@ export function createBox(style, ...children) {
   node.append.apply(node, children);
   return node;
 }
-export function createText(data = "") { const node = new Node(1, "#text"); node.data = data; return node; }
+export class DocumentFragment extends Node {
+  constructor() { super(0,"#document-fragment"); this.nodeType=11; }
+  get nodeName() { return "#document-fragment"; }
+  getElementById(id) { return findById(this,String(id)); }
+}
+export function createDocumentFragment() { return new DocumentFragment(); }
+
+export class Text extends Node {
+  constructor(data="") { super(1,"#text"); this.data=data; }
+  get length() { return this.data.length; }
+  substringData(offset,count) {
+    offset=offset>>>0;
+    if (offset>this.length) throw formError("IndexSizeError","invalid text offset");
+    return this.data.substring(offset,offset+(count>>>0));
+  }
+  splitText(offset) {
+    offset=offset>>>0;
+    if (offset>this.length) throw formError("IndexSizeError","invalid text offset");
+    const rest=createText(this.data.slice(offset));
+    if (this.parentNode) this.parentNode.insertBefore(rest,this.nextSibling);
+    if (this.deleteData) this.deleteData(offset,this.length-offset);
+    else this.data=this.data.slice(0,offset);
+    return rest;
+  }
+}
+export function createText(data="") { return new Text(data); }
+export class Image extends Node {
+  constructor(src="") { super(3,"img"); if (src) this.src=src; }
+  get currentSrc() { return this.src; }
+}
 export function createInput(style) { const node = new Input("input"); node.style.set(style); return node; }
 export function createElement(tag, options) {
   tag = tag.toLowerCase();
@@ -1312,7 +1503,8 @@ export function createElement(tag, options) {
     if (options && options.type) node.type = options.type;
     return node;
   }
-  return new Node(tag === "img" ? 3 : 0, tag);
+  if (tag==="img") return new Image();
+  return new Node(0,tag);
 }
 export function createCanvas(width = 300, height = 150) {
   const canvas = createElement("canvas");
@@ -1332,8 +1524,8 @@ export function createSvgElement(tag) {
   node._svg = true;
   return node;
 }
-export function createImage(src, style) { const image = new Node(3, "img"); image.setAttribute("src", src); image.style.set(style); return image; }
-export function mount(node) { host.root(node._id); root = node; if (hasControls) updateControls(node); if (scopedSheets) refresh(); return node; }
+export function createImage(src, style) { const image = new Image(src); image.style.set(style); return image; }
+export function mount(node) { host.root(node._id); rootNode = node; if (hasControls) updateControls(node); if (scopedSheets) refresh(); return node; }
 
 if (typeof globalThis.innerWidth !== "number") globalThis.innerWidth = 1024;
 if (typeof globalThis.innerHeight !== "number") globalThis.innerHeight = 768;
@@ -1393,7 +1585,7 @@ export class DOMRect {
   }
 }
 if (!globalThis.DOMRect) globalThis.DOMRect = DOMRect;
-function refresh() { if (root) host.restyle(root._id); }
+function refresh() { if (rootNode) host.restyle(rootNode._id); }
 host.compileStyleSheet = text => {
   const bytes = native(119, String(text), false);
   if (bytes === undefined) throw new Error("Runtime stylesheet compilation is disabled");
@@ -1425,7 +1617,7 @@ export class CSSStyleSheet {
   }
 }
 export function supports(key, value) { return native(107, key, value); }
-function registerProperty(descriptor) {
+export function registerProperty(descriptor) {
   const name = String(descriptor.name);
   const syntax = descriptor.syntax === undefined ? "*" : String(descriptor.syntax);
   if (typeof descriptor.inherits !== "boolean") throw new TypeError("expected inherits");
@@ -1437,7 +1629,22 @@ function registerProperty(descriptor) {
   registrations[name] = { inherits: descriptor.inherits, initial };
   refresh();
 }
-globalThis.CSS = { supports, registerProperty };
+export function cssEscape(value) {
+  const text = String(value);
+  let result = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const character = text[i];
+    if (code === 0) result += "\uFFFD";
+    else if ((code >= 0x1 && code <= 0x1f) || code === 0x7f || (i === 0 && code >= 0x30 && code <= 0x39) || (i === 1 && code >= 0x30 && code <= 0x39 && text.charCodeAt(0) === 0x2d)) result += "\\" + code.toString(16) + " ";
+    else if (i === 0 && text.length === 1 && code === 0x2d) result += "\\" + character;
+    else if (code >= 0x80 || code === 0x2d || code === 0x5f || (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) result += character;
+    else result += "\\" + character;
+  }
+  return result;
+}
+
+globalThis.CSS = { supports, registerProperty, escape:cssEscape };
 globalThis.CSSStyleSheet = CSSStyleSheet;
 
 function raw(node, name) { return native(112, node, name, innerWidth, innerHeight, registrations[name]); }
@@ -1572,14 +1779,14 @@ function scrollInto(node, options, only) {
 }
 export function elementsFromPoint(x, y) {
   const hits = [];
-  if (!root) return hits;
+  if (!rootNode) return hits;
   if (host.nativeGeometry) {
     layout(false,true);
     const ids=native(129,Number(x),Number(y),0);
     for (const id of ids) if (nodes[id]) hits.push(nodes[id]);
     return hits;
   }
-  const stack = [root];
+  const stack = [rootNode];
   while (stack.length) {
     const node = stack.pop();
     const rect = node.getBoundingClientRect();
@@ -1592,7 +1799,7 @@ export function elementsFromPoint(x, y) {
 }
 export function elementFromPoint(x, y) {
   if (host.hitTestAt) return host.hitTestAt(x,y);
-  if (host.nativeGeometry && root) {
+  if (host.nativeGeometry && rootNode) {
     layout(false,true);
     const ids=native(129,Number(x),Number(y),1);
     return nodes[ids[0]] || null;
@@ -1961,7 +2168,7 @@ export class Selection {
   }
   setBaseAndExtent(a, start, b, end) {
     this.anchorNode = a; this.anchorOffset = start; this.focusNode = b; this.focusOffset = end;
-    if (root) send(root, "selectionchange",0,0);
+    if (rootNode) send(rootNode, "selectionchange",0,0);
   }
   collapse(node, offset) { this.setBaseAndExtent(node,offset,node,offset); }
   extend(node, offset) { this.setBaseAndExtent(this.anchorNode,this.anchorOffset,node,offset); }
