@@ -15,6 +15,24 @@ Parse npm's JSON document for a package with `JsonDoc.parse`, then index it once
 - `exact(spelling)` and `tagged(name)` return indices into the usable versions in source order. `get(index)` returns a `Published` record with version, original spelling, manifest, tarball URL and integrity or shasum strings. No digest is verified here.
 - `Manifest.read(&doc, object)` accepts a JSON object. Use `dependencies`, `bins`, `workspacePatterns`, `script`, `catalogSpec`, `buildRule` and `supports` to inspect it. Optional dependencies replace their production twins. A version-specific build rule overrides a package-wide one. No scripts run.
 
+## Hosted Git repositories and tarballs
+
+`Repository.parse` accepts GitHub, GitLab and Bitbucket shorthands and Git URLs.
+`Refs.over` iterates upload-pack pkt-lines. `resolve` handles named refs, peeled
+tags, commit IDs and npm SemVer selectors. The installer pins the selected
+commit in its archive URL. It can also read remote tarballs and local
+`file:` archives. Use `discoverFrom` to provide the project root, or `discover`
+for paths relative to the current directory. Local file references are
+accepted from project manifests only.
+
+Direct sources use the package name from the archive. The version key includes
+Silk's digest suffix. Different aliases of the same bytes share a graph node.
+The first download establishes a SHA-512 integrity string. Subsequent
+installations from the lockfile verify the contents before extraction.
+Use `add file:demo.tgz` or `add owner/repo#semver:^1` to infer the package name.
+The transport controls supported URL schemes. The bundled network client
+uses HTTPS.
+
 ## Resolving a graph
 
 Pass cached registry responses to `JsonDoc.parseMany(alloc, sources)` and index them with `Registry.read(alloc, &docs)`. Each response must have a unique package name. Pass the resulting registry, the root project's manifest followed by the other workspace members and optional version pins to `Graph.resolve(alloc, &registry, members, pins)`. The first `importerCount()` nodes are the workspace members in input order. Follow `target(index, alias)` or iterate `edges(index)` to read dependency nodes with `node(index)`.
@@ -59,4 +77,4 @@ The workspace loader recognizes array and object workspaces, component globs wit
 
 ## Remaining scope
 
-Git and local file sources, external links, dlx, install lifecycle commands and build approval enforcement remain outside the port. The CLI lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives and installation re-extracts them each time. Upstream parallel acquisition, shared extracted files and incremental relinking remain unported. Live registry performance and comparative installation timings have not been verified.
+Local directories, external links, dlx, install lifecycle commands and build approval enforcement remain outside the port. The CLI lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives and installation re-extracts them each time. Upstream parallel acquisition, shared extracted files and incremental relinking remain unported. Live registry performance and comparative installation timings have not been verified.

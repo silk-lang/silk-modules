@@ -1,6 +1,7 @@
 // Registry acquisition and isolated package installation. The transport is
 // caller supplied, so fully offline users need neither sockets nor OpenSSL.
-import silkjs_pm { Graph, Manifest, Packument, Kind, Pin, writeLock }
+import silkjs_pm.git { Repository }
+import silkjs_pm { sourceRecord, Graph, Manifest, Packument, Kind, Pin, writeLock }
 import std.semver { Version, VersionRange }
 import std.path as paths
 import std.collections.hashmap { HashMap }
@@ -11,7 +12,7 @@ import std.compress.archive { isSafePath }
 import std.compress.tar { Reader }
 import std.crypto.sha1 { Sha1 }
 import std.crypto.sha2 { Sha256, Sha384, Sha512 }
-import std.encoding.base64 { decode, Encoding }
+import std.encoding.base64 { encode, decode, Encoding }
 import std.encoding.endian { readU32Le }
 import std.fs
 import std.json { JsonDoc, JsonKind }
@@ -187,6 +188,23 @@ pub interface Transport {
   fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16;
 }
 
+fn download(a: AllocRef, client: &mut dyn Transport, url: str) -> Result<ByteBuf, PmError> {
+  body := ByteBuf.new(a);
+  ignored := ByteBuf.new(a);
+  status := client.get(url,false,"",&mut body,&mut ignored);
+  if (status == 404) return .Err(.NotFound);
+  if (status != 200) return .Err(.Network);
+  return .Ok(body);
+}
+
+fn localArchive(a: AllocRef,root: str,spec: str) -> Result<ByteBuf, PmError> {
+  rel := spec[5..];
+  if (rel.len == 0) return .Err(.InvalidPackage);
+  raw := try join(a,paths.isAbsolute(rel) ? "" : root,rel);
+  file := match paths.normalize(a,raw.asStr()) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+  return match fs.readFile(a,file.asStr()) { .Ok(v) => .Ok(v), _ => .Err(.NotFound) };
+}
+
 pub struct Cache<'a> {
   pub directory: str<'a>,
   pub offline: bool,
@@ -256,7 +274,8 @@ impl<'a> Cache<'a> {
     return .Ok(doc);
   }
 
-  pub fn acquire(self: &Self, a: AllocRef, client: &mut dyn Transport, url: str, integrity: str, shasum: str) -> Result<ByteBuf, PmError> {
+  fn acquireAt(self: &Self, a: AllocRef, client: &mut dyn Transport, url: str, integrity: str,
+               shasum: str, root: str) -> Result<ByteBuf, PmError> {
     expected := match strongest(integrity, shasum) { .Some(v) => v, .None => { return .Err(.Integrity); }, };
     // A multi-digest promise may match a later digest. Keep its file
     // separate so a valid alternate cannot replace the first digest's file.
@@ -278,16 +297,16 @@ impl<'a> Cache<'a> {
       },
       .Err(_) => {},
     };
-    if (self.offline) return .Err(.Offline);
-    body := ByteBuf.new(a);
-    ignored := ByteBuf.new(a);
-    status := client.get(url, false, "", &mut body, &mut ignored);
-    if (status == 404) return .Err(.NotFound);
-    if (status != 200) return .Err(.Network);
+    local := text.startsWith(url,"file:");
+    if (self.offline && !local) return .Err(.Offline);
+    body := local ? try localArchive(a,root,url) : try download(a,client,url);
     if (!checked(body.asBytes(), &expected, integrity)) return .Err(.Integrity);
     try mkdir(a, self.directory);
     match fs.writeFileAtomic(a, path.asStr(), body.asBytes()) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
     return .Ok(body);
+  }
+  pub fn acquire(self: &Self, a: AllocRef, client: &mut dyn Transport, url: str, integrity: str, shasum: str) -> Result<ByteBuf, PmError> {
+    return self.acquireAt(a,client,url,integrity,shasum,".");
   }
 }
 
@@ -332,13 +351,18 @@ fn containsModules(path: str) -> bool {
 
 // Only plain files and directories pass the tar reader. The private stage
 // receives every archive before any dependency links are created.
-fn unpack(a: AllocRef, destination: str, data: &[u8], limit: usize) -> Result<bool, PmError> {
+fn decompress(a: AllocRef, data: &[u8], limit: usize) -> Result<ByteBuf, PmError> {
   if (data.len < 18) return .Err(.Archive);
   length := (usize)readU32Le(data, data.len - 4);
   if (length > limit) return .Err(.Limit);
   tar := ByteBuf.new(a);
   match tar.pushRepeated(0, length) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
   if (match inflateGzip(data, tar.asMutBytes()) { .Some(size) => size != length, .None => true }) return .Err(.Archive);
+  return .Ok(tar);
+}
+
+fn unpack(a: AllocRef, destination: str, data: &[u8], limit: usize) -> Result<bool, PmError> {
+  tar := try decompress(a,data,limit);
   reader := match Reader.open(tar.asBytes(), (u64)limit) { .Ok(v) => v, .Err(_) => { return .Err(.Archive); }, };
   name: [4096]u8 = {};
   found := false;
@@ -596,7 +620,7 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
       if (places.asSlice()[i].active) continue;
       n := match graph.node(i) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
       if (!n.manifest.supports(options.os, options.cpu, options.libc)) continue;
-      tarball := try cache.acquire(a, client, n.tarball, n.integrity, n.shasum);
+      tarball := try cache.acquireAt(a, client, n.tarball, n.integrity, n.shasum, root);
       dest := try join(a, places.asSlice()[i].stage.asStr(), n.name);
       if (fs.exists(a, dest.asStr())) return .Err(.InvalidPackage);
       try mkdir(a, dest.asStr());
@@ -639,6 +663,112 @@ pub fn install(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &G
 // Queue dependency descriptors (string views) rather than Manifest records.
 // JsonDoc handles can relocate while the vector grows. Their decoded strings
 // are in the documents' own allocations and remain stable.
+pub fn directSource(spec: str) -> bool {
+  if (text.startsWith(spec,"https://") || text.startsWith(spec,"http://") ||
+      text.startsWith(spec,"file:")) return true;
+  return match Repository.parse(spec) { .Some(_) => true, _ => false };
+}
+
+fn resolveArchive(a: AllocRef, client: &mut dyn Transport, spec: str) -> Result<ByteBuf, PmError> {
+  if let .Some(repo) = Repository.parse(spec) {
+    // A full object id can be fetched without asking the server for refs.
+    if let .Some(sha) = repo.resolve("") {
+      return match repo.archiveUrl(a,sha) { .Ok(buf) => .Ok(buf), _ => .Err(.Allocation) };
+    }
+    url := match repo.refsUrl(a) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    refs := try download(a,client,url.asStr());
+    id := match repo.resolve(refs.asStr()) { .Some(v) => v, _ => { return .Err(.NotFound); } };
+    return match repo.archiveUrl(a,id) { .Ok(buf) => .Ok(buf), _ => .Err(.Allocation) };
+  }
+  return match ByteBuf.fromStr(a,spec) { .Ok(buf) => .Ok(buf), _ => .Err(.Allocation) };
+}
+
+// Read only the top-level package.json, using the same tar reader and
+// single leading directory convention as unpack().
+fn readSourceManifest(a: AllocRef, compressed: str) -> Result<ByteBuf, PmError> {
+  tar := try decompress(a,compressed,268435456);
+  reader := match Reader.open(tar.asBytes(),268435456) { .Ok(v) => v, _ => { return .Err(.Archive); } };
+  name: [4096]u8 = {};
+  manifest := ByteBuf.new(a);
+  while (true) {
+    next := match reader.next() { .Ok(v) => v, _ => { return .Err(.Archive); } };
+    member := match next { .Some(v) => v, _ => { break; } };
+    if (member.directory) continue;
+    n := match member.path(name) { .Ok(v) => v, _ => { return .Err(.Archive); } };
+    slash := match text.findByte(name[..n],'/',0) { .Some(v) => v, _ => { return .Err(.Archive); } };
+    path: str = name[slash+1..n];
+    if (!isSafePath(path) || containsModules(path)) return .Err(.Archive);
+    if (!text.eq(path,"package.json")) continue;
+    if (manifest.len() != 0 || member.data.len == 0) return .Err(.InvalidPackage);
+    match manifest.pushStr(member.data) { .Ok(_) => {}, _ => { return .Err(.Allocation); } };
+  }
+  if (manifest.len() == 0) return .Err(.InvalidPackage);
+  return .Ok(manifest);
+}
+
+// Silk's source suffix is the low eight hex digits of FNV-1a over the
+// complete SRI string, least significant nibble first.
+fn sourceVersion(a: AllocRef, version: str, integrity: str) -> Result<ByteBuf, AllocError> {
+  base := match Version.parse(version) { .Ok(_) => version, .Err(_) => "0.0.0" };
+  out := try ByteBuf.fromStr(a,base);
+  if let .Some(_) = text.findByte(base,'+',0) { try out.push('.'); }
+  else try out.push('+');
+  digest: u64 = 14695981039346656037ULL;
+  for (i: usize = 0; i < integrity.len; i++) digest = (digest ^ (u64)integrity[i]) * 1099511628211ULL;
+  digits := "0123456789abcdef";
+  for (i: usize = 0; i < 8; i++) {
+    try out.push(digits[(usize)digest & 15]);
+    digest >>= 4;
+  }
+  return .Ok(out);
+}
+
+pub fn sourceDocument(a: AllocRef, cache: &Cache, client: &mut dyn Transport, root: str,
+    spec: str) -> Result<JsonDoc, PmError> {
+  local := text.startsWith(spec,"file:");
+  key := Sha256.hash(spec);
+  index := match hexFile(a,cache.directory,"source-",key.asBytes()) {
+    .Ok(v) => v, _ => { return .Err(.Allocation); },
+  };
+  fresh := false;
+  if (!local && !cache.offline && cache.freshSeconds > 0) {
+    if let .Ok(st) = fs.stat(a,index.asStr()) {
+      now := unixNowSecs();
+      mtime := (u64)st.mtimeSec;
+      fresh = mtime <= now && now-mtime < cache.freshSeconds;
+    }
+  }
+  if (!local && (cache.offline || fresh)) {
+    raw := match fs.readFile(a,index.asStr()) { .Ok(v) => v, _ => { return .Err(.Offline); } };
+    doc := match JsonDoc.parse(a,raw.asStr()) { .Ok(v) => v, _ => { return .Err(.InvalidPackage); } };
+    id := match doc.getStr(doc.root(),"name") { .Some(v) => v, _ => { return .Err(.InvalidPackage); } };
+    if (!text.eq(spec,id)) return .Err(.InvalidPackage);
+    return .Ok(doc);
+  }
+  url := try resolveArchive(a,client,spec);
+  body := local ? try localArchive(a,root,spec) : try download(a,client,url.asStr());
+  manifest := try readSourceManifest(a,body.asStr());
+  doc := match JsonDoc.parse(a,manifest.asStr()) { .Ok(v) => v, _ => { return .Err(.InvalidPackage); } };
+  m := match Manifest.read(&doc,doc.root()) { .Some(v) => v, _ => { return .Err(.InvalidPackage); } };
+  if (!validName(m.name)) return .Err(.InvalidPackage);
+  hash := Sha512.hash(body.asBytes());
+  dest := match hexFile(a,cache.directory,"tgz-",hash.asBytes()) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+  sri: [95]u8 = {};
+  prefix := "sha512-";
+  for (i: usize = 0; i < prefix.len; i++) sri[i] = prefix[i];
+  if let .Err(_) = encode(hash.asBytes(),sri[7..],.Standard) { return .Err(.Integrity); }
+  version := match sourceVersion(a,m.version,sri) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+  record := match sourceRecord(a,spec,url.asStr(),version.asStr(),sri,manifest.asStr()) {
+    .Ok(v) => v, _ => { return .Err(.Allocation); },
+  };
+  try mkdir(a,cache.directory);
+  match fs.writeFileAtomic(a,dest.asStr(),body.asBytes()) { .Ok(_) => {}, _ => { return .Err(.Io); } };
+  if (!local) {
+    match fs.writeFileAtomic(a,index.asStr(),record.asBytes()) { .Ok(_) => {}, _ => { return .Err(.Io); } };
+  }
+  return match JsonDoc.parse(a,record.asStr()) { .Ok(v) => .Ok(v), _ => .Err(.InvalidPackage) };
+}
+
 struct Request<'a> {
   name: str<'a>,
   selector: str<'a>,
@@ -667,6 +797,10 @@ fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m:
       if (optional) continue;
       return .Err(.InvalidPackage);
     }
+    if (!member && text.startsWith(spec,"file:")) {
+      if (optional) continue;
+      return .Err(.InvalidPackage);
+    }
     request: Request<'a> = { name, spec, optional };
     match queue.push(request) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
   }
@@ -679,11 +813,8 @@ owned struct Seen<'a> {
   selectors: Vec<str<'a>>,
 }
 
-// Fetch metadata for root and transitive dependencies. At most one successful
-// request per package name. Expand a release only once, including cycles. Hand
-// the result to Registry.readDocuments and Graph.resolve with the same pins.
-pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
-  members: &[Manifest], pins: &[Pin]) -> Result<Vec<JsonDoc>, PmError> {
+pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
+  members: &[Manifest], pins: &[Pin], root: str) -> Result<Vec<JsonDoc>, PmError> {
   if (members.len == 0) return .Err(.Workspace);
   documents := Vec<JsonDoc>.new(a);
   queue := Vec<Request>.new(a);
@@ -692,10 +823,12 @@ pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &
   for (i: usize = 0; i < members.len; i++) try enqueue(a, &mut queue, members[0], members[i], true);
   for (i: usize = 0; i < queue.len(); i++) {
     entry := queue.asSlice()[i];
-    name := entry.name;
+    source := directSource(entry.selector);
+    name := source ? entry.selector : entry.name;
     pos := match seen.get(&name) { .Some(v) => *v, .None => known.len() };
     if (pos == known.len()) {
-      doc := match cache.document(a, client, files, name) {
+      response := source ? sourceDocument(a,cache,client,root,name) : cache.document(a, client, files, name);
+      doc := match response {
         .Ok(v) => v,
         .Err(e) => {
           if (entry.optional && (e == PmError.NotFound || e == PmError.Offline)) continue;
@@ -734,7 +867,7 @@ pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &
     doc := &documents.asSlice()[index];
     item := match Packument.read(a, doc, doc.root()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
     p := match item { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
-    chosen := p.select(entry.selector);
+    chosen := source ? p.get(0) : p.select(entry.selector);
     match VersionRange.parseNpm(entry.selector) {
       .Ok(range) => {
         for (j: usize = 0; j < pins.len; j++) {
@@ -762,6 +895,14 @@ pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &
   return .Ok(documents);
 }
 
+
+// Fetch metadata for root and transitive dependencies. At most one successful
+// request per package name. Expand a release only once, including cycles. Hand
+// the result to Registry.readDocuments and Graph.resolve with the same pins.
+pub fn discover(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni],
+  members: &[Manifest], pins: &[Pin]) -> Result<Vec<JsonDoc>, PmError> {
+  return discoverFrom(a,cache,client,files,members,pins,".");
+}
 
 pub fn saveLock(a: AllocRef, path: str, graph: &Graph, members: &[str]) -> Result<bool, PmError> {
   bytes := match writeLock(a, graph, members) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
