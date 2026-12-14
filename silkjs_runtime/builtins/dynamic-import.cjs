@@ -24,6 +24,8 @@ async function run() {
   write('b.mjs', "import { n } from './a.mjs'; export function read(){ return n }")
   for (let i=0;i<32;i++) { const drop=()=>i; drop() }
   const a = await import(path.join(root, 'a.mjs'))
+  const loadFromScript = Function('name', 'return import(name)')
+  assert.equal(await loadFromScript(path.join(root, 'a.mjs')), a)
   assert.equal(a.get(), 7)
   assert.equal(a.file, 'a.mjs')
   a.inc()
