@@ -1,0 +1,249 @@
+// ui-inspect-server's host-neutral protocol. Input remains in the queue
+// while an application handles the records for a pending default action.
+import ui_inspect as wire { Query, Reply, flag, field, number, value }
+import ui_inspect_live { Targets, targetRow, targetFirst, accessibleName }
+import ui_inspect_live.view { Details, InspectOptions, inspectNode }
+import ui_inspect_live.overlay { Overlay, Colors, BoxModel }
+import loom.inspector { geometry, roots, events, targetInteract, targetQuery, targetList, targetEdit, waitFor, COMMANDS, TOPICS }
+import loom.tree { Failure, allocated }
+import loom.design { Design }
+import loom.event_log { EventLog }
+import loom.dispatch as dispatch
+import loom.frame_capture { capture }
+import silkui { Tree, NONE }
+import silkui.runtime { Runtime, Input, PendingDefault }
+import silkui.paint { Paint, render }
+import std.json { JsonDoc, JsonKind }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import layout { Rect }
+
+pub owned struct Protocol {
+  a: AllocRef,
+  pub width: usize,
+  pub height: usize,
+  pub scale: f32,
+  pub frame: u64,
+  resolves: u64,
+  fullPass: u64,
+  pub targets: Targets,
+  pub details: *fn(&Tree,u32) -> Details,
+  pub reply: Reply,
+  pub design: Design,
+  pub history: EventLog,
+  pub dispatched: bool,
+  pub repaint: bool,
+  pub held: u32,
+  pub wantsSurface: bool,
+  pub surface: Vec<u32>,
+  marked: Vec<u32>,
+  ids: Vec<u32>,
+  buffer: ByteBuf,
+  inputs: Vec<Input>,
+  next: usize,
+  request: Option<JsonDoc>,
+  pending: Option<PendingDefault>,
+}
+
+impl Protocol {
+  pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
+    p: Self = { .a=a, .width=width, .height=height, .scale=1, .pending=.None, .request=.None, .details=nullptr, .targets={}, .reply=Reply.make(a),
+      .design=Design.make(a), .history=EventLog.make(a), .surface=Vec<u32>.new(a),
+      .marked=Vec<u32>.new(a), .ids=Vec<u32>.new(a), .buffer=ByteBuf.new(a), .inputs=Vec<Input>.new(a) };
+    return p;
+  }
+  pub fn result(self: &Self) -> str { return self.reply.bytes.asStr(); }
+  pub fn hasInput(self: &Self) -> bool { return self.next < self.inputs.len(); }
+  pub fn beginNext(self: &mut Self, tree: &mut Tree, runtime: &mut Runtime) -> Result<bool,Failure> {
+    if (!self.hasInput()) return .Ok(false);
+    if let .Some(_) = self.pending { return .Ok(false); }
+    item := self.inputs.asSlice()[self.next];
+    self.pending = .Some(try allocated<PendingDefault>(runtime.begin(tree,item)));
+    return .Ok(true);
+  }
+  pub fn finishNext(self: &mut Self, tree: &mut Tree, runtime: &mut Runtime, prevented: bool) -> Result<bool,Failure> {
+    item := match self.pending { .Some(v)=>v, .None=>{return .Ok(false);} };
+    self.pending=.None;
+    self.next++;
+    try allocated<bool>(runtime.finish(tree,item,prevented));
+    return .Ok(true);
+  }
+  pub fn dispatchNext(self: &mut Self, tree: &mut Tree, runtime: &mut Runtime) -> Result<bool,Failure> {
+    if (!try self.beginNext(tree,runtime)) return .Ok(false);
+    return self.finishNext(tree,runtime,false);
+  }
+  // Observe before the application clears a batch. Do not consume its records.
+  pub fn observe(self: &mut Self, tree: &Tree, runtime: &Runtime) -> Result<bool,AllocError> {
+    self.history.frame=self.frame;
+    rows:=runtime.events();
+    if (rows.len==0) return .Ok(false);
+    self.ids.clear();
+    try self.ids.pushRepeated(0,tree.nodeCount());
+    for (i:usize=0; i<rows.len; i++) {
+      r:=&rows[i];
+      if (match tree.view(r.target) { .Some(n)=>r.generation!=n.generation, .None=>true }) continue;
+      length:=tree.path(r.target,self.ids.asMutSlice());
+      ev: dispatch.Input = { .kind=r.kind, .path=self.ids.asSlice()[..length],
+        .x=r.point.x, .y=r.point.y, .width=r.bounds.width, .height=r.bounds.height, .modifiers=r.point.modifiers,
+        .key=runtime.text(r.key), .value=runtime.text(r.value) };
+      try self.history.record(&ev);
+    }
+    return .Ok(true);
+  }
+  // Feed the host's measured restyle count. Layout-only frames do not
+  // count as style resolution, including resize and scroll-only frames.
+  pub fn stylePass(self: &mut Self, count: usize, full: bool) {
+    self.resolves+=(u64)count;
+    if (full) self.fullPass+=(u64)count;
+  }
+
+  pub fn afterFrame(self: &mut Self) {
+    self.frame++;
+    self.repaint=false;
+    self.dispatched=false;
+    self.surface.clear();
+  }
+  pub fn afterFrameScene(self: &mut Self, pixels: &[u32]) -> Result<bool,AllocError> {
+    self.afterFrame();
+    if (!self.wantsSurface) return .Ok(false);
+    if (self.width==0 || self.height>pixels.len/self.width) return .Ok(false);
+    return self.surface.pushSlice(pixels[..self.width*self.height]);
+  }
+  pub fn draw(self: &mut Self, tree: &Tree, styles: &[Paint], clear: u32) -> Result<bool,AllocError> {
+    if (self.width==0 || self.height==0 || self.width>67108864/self.height) return .Ok(false);
+    self.surface.clear();
+    try self.surface.pushRepeated(0,self.width*self.height);
+    if (render(tree,styles,self.width,self.height,self.surface.asMutSlice(),clear,.None)) return .Ok(true);
+    self.surface.clear();
+    return .Ok(false);
+  }
+  fn screenshot(self: &mut Self, tree: &Tree, doc: &JsonDoc) -> Result<bool,AllocError> {
+    self.wantsSurface=true;
+    if (self.surface.isEmpty()) {
+      self.repaint=true;
+      try self.reply.boolean("pending",true);
+      return self.reply.finish();
+    }
+    crop: Rect = { 0,0,(f32)self.width,(f32)self.height };
+    q:=targetQuery(doc);
+    if (!q.empty()) {
+      id:=targetFirst(self.targets,tree,&q);
+      crop=match tree.bounds(id) { .Some(v)=>v, .None=>{return self.reply.fail(doc,"no node matches");} };
+      crop.x*=self.scale;
+      crop.y*=self.scale;
+      crop.width*=self.scale;
+      crop.height*=self.scale;
+      try self.reply.integer("node",id);
+    }
+    self.ids.clear();
+    split:usize=0;
+    for (pass:usize=0; pass<2; pass++) {
+      selected:=pass==1;
+      if (selected) split=self.ids.len();
+      for (i:usize=0; i<self.design.outlines(selected); i++) {
+        t:=self.design.outline(selected,i);
+        if (t.valid(tree)) try self.ids.push(t.id);
+      }
+    }
+    if (self.ids.isEmpty()) return capture(self.a,doc,&mut self.reply,self.frame,self.scale,self.width,self.height,self.surface.asSlice(),crop);
+    self.marked.clear();
+    try self.marked.pushSlice(self.surface.asSlice());
+    overlay: Overlay = { self.ids.asSlice()[..split], self.ids.asSlice()[split..], Colors.devtools(), self.targets.radius };
+    if (!overlay.compose(tree,self.width,self.height,self.scale,self.marked.asMutSlice())) return self.reply.fail(doc,"bad frame");
+    return capture(self.a,doc,&mut self.reply,self.frame,self.scale,self.width,self.height,self.marked.asSlice(),crop);
+  }
+  fn inspect(self: &mut Self, tree: &Tree, doc: &JsonDoc, hover: u32) -> Result<bool,AllocError> {
+    q:=targetQuery(doc);
+    id:=q.empty() ? tree.root() : targetFirst(self.targets,tree,&q);
+    n:=match targetRow(self.targets,tree,id,hover) { .Some(v)=>v, .None=>{return self.reply.fail(doc,"no node matches");} };
+    try accessibleName(tree,id,&mut self.buffer);
+    n.name=self.buffer.asStr();
+    try self.reply.key("node");
+    try self.reply.node(&n,false);
+    details: Details = {};
+    if (self.details!=nullptr) details=(self.details)(tree,id);
+    options:=InspectOptions.all();
+    options.motion=true;
+    if let .Some(v)=doc.getBool(doc.root(),"patches") { options.patches=v; }
+    if let .Some(v)=doc.getBool(doc.root(),"computed") { options.computed=v; }
+    self.buffer.clear();
+    try inspectNode(self.targets,tree,id,hover,options,&details,&mut self.buffer);
+    try self.reply.string("text",self.buffer.asStr());
+    if let .Some(b)=BoxModel.from(tree,id) {
+      try self.reply.key("box");
+      try self.reply.bytes.push(123);
+      try b.write(&mut self.reply);
+      try self.reply.finish();
+    }
+    return self.reply.finish();
+  }
+  fn read(self: &mut Self, tree: &Tree, doc: &JsonDoc, hover: u32, cmd: str) -> Result<bool,AllocError> {
+    out:=&mut self.reply;
+    if (cmd=="hello") {
+      try out.integer("protocol",wire.PROTOCOL);
+      try out.integer("mutationFormat",wire.MUTATION_FORMAT);
+      try out.key("commands");
+      try out.bytes.pushStr(COMMANDS);
+      try out.topics(TOPICS);
+      try roots(tree,tree.root(),out);
+      try geometry(tree,(f32)self.width/self.scale,(f32)self.height/self.scale,self.scale,self.frame,out);
+    } else if (cmd=="stats") {
+      try geometry(tree,(f32)self.width/self.scale,(f32)self.height/self.scale,self.scale,self.frame,out);
+      try out.integer("layouts",tree.layouts);
+      try out.bytes.pushStr(",\"work\":{\"style.resolves\":");
+      try out.bytes.pushU64(self.resolves);
+      try out.integer("style.resolves.cause.full-pass",self.fullPass);
+      try out.finish();
+    } else if (cmd=="events") {
+      try events(&self.history,doc,out);
+    } else if (cmd=="roots") {
+      try roots(tree,tree.root(),out);
+    } else if (cmd=="wait") {
+      if (try waitFor(self.targets,tree,doc,hover,self.frame,0,out)) return .Ok(true);
+      try out.boolean("pending",true);
+    } else {
+      return targetList(self.targets,tree,doc,hover,self.frame,out,&mut self.buffer);
+    }
+    return out.finish();
+  }
+
+  // Parse once, retaining the document while its strings are referenced
+  // by queued key, text and composition input.
+  pub fn prepare(self: &mut Self, tree: &Tree, hover: u32, doc: JsonDoc) -> Result<bool,Failure> {
+    if (self.hasInput()) return allocated<bool>(self.reply.fail(&doc,"input pending"));
+    self.inputs.clear();
+    self.next=0;
+    self.request=.None;
+    if (doc.kind(doc.root())!=JsonKind.Object) return allocated<bool>(self.reply.fail(&doc,"expected an object"));
+    cmd:=field(&doc,doc.root(),"cmd");
+    try allocated<bool>(self.reply.start(&doc,true));
+    if (cmd=="inspect") return allocated<bool>(self.inspect(tree,&doc,hover));
+    if (cmd=="screenshot") return allocated<bool>(self.screenshot(tree,&doc));
+    if (cmd=="hello" || cmd=="stats" || cmd=="events" || cmd=="roots" || cmd=="wait" ||
+        cmd=="snapshot" || cmd=="tree" || cmd=="query") return allocated<bool>(self.read(tree,&doc,hover,cmd));
+    if (cmd=="highlight" || cmd=="pickMode") {
+      if (try allocated<bool>(targetEdit(self.targets,&mut self.design,tree,&doc,cmd,&mut self.reply))) self.repaint=true;
+      return .Ok(true);
+    }
+    try targetInteract(self.targets,&mut self.inputs,tree,(f32)self.width/self.scale,(f32)self.height/self.scale,&mut self.held,&doc,&mut self.reply);
+    if (!self.inputs.isEmpty()) {
+      self.dispatched=true;
+      self.request=.Some(doc);
+    }
+    return .Ok(true);
+  }
+
+  pub fn ask(self: &mut Self, tree: &mut Tree, runtime: &mut Runtime, line: str) -> Result<bool,Failure> {
+    doc:=match JsonDoc.parse(self.a,line) {
+      .Ok(d)=>d, .Err(_)=>{
+        self.reply.bytes.clear();
+        return allocated<bool>(self.reply.bytes.pushStr("{\"ok\":false,\"error\":\"invalid JSON\"}"));
+      },
+    };
+    try self.prepare(tree,runtime.hovered(tree),doc);
+    while (try self.dispatchNext(tree,runtime)) {}
+    return .Ok(true);
+  }
+}
