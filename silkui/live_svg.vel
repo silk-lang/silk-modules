@@ -1,0 +1,266 @@
+// SVG elements owned by an icon host. Client IDs stay stable across moves,
+// while the renderer receives compact preorder ranges in paint order.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.text { eq }
+import fonts.parse { Font }
+import svg.xml as xml { Tag }
+import svg { recordTree, DisplayList, Host }
+import svg.coverage_cache { CoverageCache }
+import graphics.geometry { matrix }
+import graphics.color
+import silkui.svg_attrs as attrs
+import silkui.svg_css as styles
+pub import silkui.svg_css { Page }
+
+pub const NO_ELEMENT: u32=0xffffffff;
+owned struct Node {
+  name: ByteBuf, attrs: ByteBuf, body: ByteBuf,
+  parent: u32, previous: u32, next: u32, first: u32, last: u32,
+}
+
+fn empty(a: AllocRef) -> Node {
+  return {ByteBuf.new(a),ByteBuf.new(a),ByteBuf.new(a),NO_ELEMENT,NO_ELEMENT,NO_ELEMENT,NO_ELEMENT,NO_ELEMENT};
+}
+
+pub owned struct LiveSvg {
+  a: AllocRef,
+  nodes: Vec<Node>,
+  ids: Vec<u32>,
+  list: Option<DisplayList>,
+  pixels: Vec<u32>,
+  pub coverage: CoverageCache,
+  pub records: usize,
+  dirty: bool,
+  epoch: u64,
+  pub width: usize, pub height: usize,
+  cssWidth: f64, cssHeight: f64,
+  scale: f64, offsetX: f64, offsetY: f64,
+  windowWidth: f64, windowHeight: f64,
+}
+
+impl LiveSvg {
+  pub fn make(a: AllocRef) -> Result<Self,AllocError> {
+    tree: Self={.a=a,.nodes=Vec<Node>.new(a),.ids=Vec<u32>.new(a),.pixels=Vec<u32>.new(a),
+      .coverage=CoverageCache.make(a),.list=.None,.dirty=true};
+    root:=empty(a);
+    try root.name.pushStr("svg");
+    try tree.nodes.push(root);
+    return .Ok(tree);
+  }
+
+  pub fn has(self: &Self,id: u32) -> bool {
+    return id<self.nodes.len() && self.nodes.asSlice()[id].name.len()!=0;
+  }
+
+  fn detach(self: &mut Self,id: u32) {
+    nodes:=self.nodes.asMutSlice();
+    parent:=nodes[id].parent;
+    before:=nodes[id].previous;
+    after:=nodes[id].next;
+    if (before==NO_ELEMENT) nodes[parent].first=after;
+    else nodes[before].next=after;
+    if (after==NO_ELEMENT) nodes[parent].last=before;
+    else nodes[after].previous=before;
+  }
+
+  pub fn insert(self: &mut Self,id: u32,name: str,parent: u32,before: u32) -> Result<bool,AllocError> {
+    if (id==0 || id>=262144 || !self.has(parent) || !attrs.validName(name)) return .Ok(false);
+    if (before!=NO_ELEMENT && (!self.has(before) || self.nodes.asSlice()[before].parent!=parent)) return .Ok(false);
+    for (p:=parent;p!=NO_ELEMENT;p=self.nodes.asSlice()[p].parent) {
+      if (p==id) return .Ok(false);
+    }
+    label:=try ByteBuf.fromStr(self.a,name);
+    if (self.has(id)) {
+      if (before==id) {
+        self.nodes.asMutSlice()[id].name=label;
+        self.dirty=true;
+        return .Ok(true);
+      }
+      self.detach(id);
+    }
+    while (self.nodes.len()<=id) { try self.nodes.push(empty(self.a)); }
+    n:=self.nodes.asMutSlice();
+    prev:=before==NO_ELEMENT ? n[parent].last : n[before].previous;
+    n[id].name=label;
+    n[id].parent=parent;
+    n[id].previous=prev;
+    n[id].next=before;
+    if (prev==NO_ELEMENT) n[parent].first=id;
+    else n[prev].next=id;
+    if (before==NO_ELEMENT) n[parent].last=id;
+    else n[before].previous=id;
+    self.dirty=true;
+    return .Ok(true);
+  }
+
+  pub fn remove(self: &mut Self,id: u32) -> bool {
+    if (!self.has(id)) return false;
+    self.dirty=true;
+    if (id==0) { self.nodes.clear(); return true; }
+    self.detach(id);
+    n:=self.nodes.asMutSlice();
+    cursor:=id;
+    while (true) {
+      if (n[cursor].first!=NO_ELEMENT) {
+        child:=n[cursor].first;
+        n[cursor].first=n[child].next;
+        cursor=child;
+      } else {
+        parent:=n[cursor].parent;
+        n[cursor]=empty(self.a);
+        if (cursor==id) break;
+        cursor=parent;
+      }
+    }
+    return true;
+  }
+
+  pub fn set(self: &mut Self,id: u32,name: str,value: str,present: bool) -> Result<bool,AllocError> {
+    if (!self.has(id) || !attrs.validName(name)) return .Ok(false);
+    result:=ByteBuf.new(self.a);
+    item:=&mut self.nodes.asMutSlice()[id];
+    try attrs.except(&mut result,item.attrs.asStr(),name);
+    if (present && !(try attrs.put(&mut result,name,value))) return .Ok(false);
+    if (!item.attrs.eqStr(result.asStr())) {
+      item.attrs=result;
+      self.dirty=true;
+    }
+    return .Ok(true);
+  }
+
+  pub fn text(self: &mut Self,id: u32,value: str) -> Result<bool,AllocError> {
+    if (!self.has(id)) return .Ok(false);
+    self.nodes.asMutSlice()[id].body=try ByteBuf.fromStr(self.a,value);
+    self.dirty=true;
+    return .Ok(true);
+  }
+
+  // Parse replacement markup atomically. Keep the prior tree intact on failure.
+  pub fn markup(self: &mut Self,source: str) -> Result<bool,AllocError> {
+    parsed:=Vec<Tag>.new(self.a);
+    if (!xml.parse(source,&mut parsed)) return .Ok(false);
+    tree:=try Self.make(self.a);
+    tags:=parsed.asSlice();
+    stack: [64]u32={};
+    depth: usize=0;
+    for (i: u32=0;i<tags.len;i++) {
+      tag:=tags[i];
+      while (depth>0 && tags[stack[depth-1]].end==i) depth--;
+      if (i>0 && !(try tree.insert(i,tag.name,stack[depth-1],NO_ELEMENT))) return .Ok(false);
+      stack[depth++]=i;
+      node:=&mut tree.nodes.asMutSlice()[i];
+      node.attrs=try ByteBuf.fromStr(self.a,tag.attrs);
+      if (tag.end==i+1 || eq(tag.name,"text") || eq(tag.name,"tspan")) node.body=try ByteBuf.fromStr(self.a,tag.body);
+    }
+    self.nodes=tree.nodes;
+    self.dirty=true;
+    return .Ok(true);
+  }
+
+  pub fn tree(self: &Self,tags: &mut Vec<Tag>,ids: &mut Vec<u32>) -> Result<bool,AllocError> {
+    tags.clear();
+    ids.clear();
+    if (!self.has(0)) return .Ok(true);
+    nodes:=self.nodes.asSlice();
+    cursor: u32=0;
+    path: [64]usize={};
+    depth: usize=0;
+    while (true) {
+      if (depth>=64) return .Ok(false);
+      item:=&nodes[cursor];
+      path[depth++]=tags.len();
+      try tags.push({.name=item.name.asStr(),.attrs=item.attrs.asStr(),.body=item.body.asStr()});
+      try ids.push(cursor);
+      if (item.first!=NO_ELEMENT) { cursor=item.first; continue; }
+      while (true) {
+        depth--;
+        size:=tags.len();
+        tags.asMutSlice()[path[depth]].end=size;
+        if (depth==0) return .Ok(true);
+        if (nodes[cursor].next!=NO_ELEMENT) { cursor=nodes[cursor].next; break; }
+        cursor=nodes[cursor].parent;
+      }
+    }
+    return .Ok(true);
+  }
+
+  // Supplying a nonzero page epoch allows an unchanged stylesheet, host
+  // path and font set to reuse the complete rendered frame.
+  pub fn frame(self: &mut Self,width: usize,height: usize,cssWidth: f64,cssHeight: f64,
+      page: Page,faces: &[Font]) -> Result<bool,AllocError> {
+    if (width==0 || height==0 || height>67108864/width || !(cssWidth>0 && cssHeight>0)) return .Ok(false);
+    if (!self.dirty && page.epoch!=0 && self.epoch==page.epoch && self.width==width && self.height==height &&
+        self.cssWidth==cssWidth && self.cssHeight==cssHeight && self.scale==page.scale && self.offsetX==page.offsetX &&
+        self.offsetY==page.offsetY && self.windowWidth==page.windowWidth && self.windowHeight==page.windowHeight) return .Ok(true);
+    self.dirty=true;
+    tags:=Vec<Tag>.new(self.a);
+    ids:=Vec<u32>.new(self.a);
+    if (!(try self.tree(&mut tags,&mut ids))) return .Ok(false);
+    if (tags.len()==0) {
+      self.list=.None;
+      self.pixels.clear();
+      self.ids.clear();
+      self.width=0;
+      self.height=0;
+      return .Ok(true);
+    }
+    host:=Host.headless(page.windowWidth>0 ? page.windowWidth : cssWidth,page.windowHeight>0 ? page.windowHeight : cssHeight);
+    if (page.scale>0) host.viewportToDevice=.Some(matrix(page.scale,0,0,page.scale,page.offsetX,page.offsetY));
+    if let .Some(c)=page.currentColor { host.currentColor=.Some(c); }
+    resolved:=Vec<ByteBuf>.new(self.a);
+    if (!(try styles.apply(self.a,tags.asMutSlice(),page,&host.media,&mut resolved))) return .Ok(false);
+    list:=match recordTree(self.a,tags.asSlice(),width,height,faces,cssWidth,cssHeight,&host) {
+      .Some(v)=>v,.None=>{return .Ok(false);}
+    };
+    if (self.pixels.len()!=width*height) self.pixels=try Vec<u32>.zeroed(self.a,width*height);
+    if (!list.executeCached(self.pixels.asMutSlice(),&mut self.coverage)) return .Ok(false);
+    self.ids=ids;
+    self.list=.Some(list);
+    self.width=width;
+    self.height=height;
+    self.cssWidth=cssWidth;
+    self.cssHeight=cssHeight;
+    self.dirty=false;
+    self.scale=page.scale;
+    self.offsetX=page.offsetX;
+    self.offsetY=page.offsetY;
+    self.windowWidth=page.windowWidth;
+    self.windowHeight=page.windowHeight;
+    self.epoch=page.epoch;
+    self.records++;
+    return .Ok(true);
+  }
+
+  pub fn image(self: &Self) -> &[u32] {
+    if (self.dirty) return self.pixels.asSlice()[..0];
+    return self.pixels.asSlice();
+  }
+
+  pub fn hit(self: &Self,x: f64,y: f64) -> u32 {
+    if (!self.dirty) if let .Some(list)=&self.list {
+      if let .Some(v)=list.hitTest(x,y) {
+        index:=v.host!=0 ? v.host : v.node;
+        if (index<self.ids.len()) return self.ids.asSlice()[index];
+      }
+    }
+    return 0;
+  }
+
+  pub fn draw(self: &Self,pixels: &mut [u32],stride: usize,x: i32,y: i32) {
+    if (self.dirty || stride==0) return;
+    src:=self.pixels.asSlice();
+    for (row: usize=0;row<self.height;row++) {
+      dy:=(i64)y+(i64)row;
+      if (dy<0 || (usize)dy>=pixels.len/stride) continue;
+      for (col: usize=0;col<self.width;col++) {
+        dx:=(i64)x+(i64)col;
+        if (dx<0 || (usize)dx>=stride) continue;
+        i:=(usize)dy*stride+(usize)dx;
+        pixels[i]=color.over(src[row*self.width+col],pixels[i]);
+      }
+    }
+  }
+}
