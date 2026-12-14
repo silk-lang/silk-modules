@@ -63,6 +63,36 @@ Use `python3 ../silkjs_clone/check.py ../silkjs_runtime/.vel-cache/out/silkjs --
 to run the [local changeset checks](changes.cjs) and the upstream SilkJS
 conflict-callback fixture against Node 24.
 
+## Binary values and statement caching
+
+Blob values, JS function arguments and serialized database images use
+Uint8Array in the hosted runtime. Binding a typed view copies only its
+selected byte range. Callbacks can now use other native services, including
+constructing typed arrays. Re-entering SQLite from a callback is rejected.
+
+Use `db.createTagStore(capacity)` for a bounded cache of prepared statements.
+The default capacity is 1,000. Template substitutions bind as SQL parameters,
+and recently used statements move to the end of the eviction queue.
+Closing and reopening a database or loading a serialized image invalidates
+cached queries.
+
+SQLite native extensions require a file-enabled CLI database opened with
+`allowExtension: true`. Only load trusted native libraries. Calling
+`enableLoadExtension(false)` disables subsequent loads until explicitly
+re-enabled. The SQL function `load_extension()` stays disabled. Embedded
+runtimes must also grant `Capabilities.sqliteExtensions`.
+
+Run the [typed values and tag store checks](typed.cjs) and compare the
+unmodified SQLite fixture byte for byte against Node 24.22.3.
+
+```sh
+NODE_REFERENCE=/path/to/node sh check.sh ../silkjs_runtime/.vel-cache/out/silkjs-native \
+  ../../modules/silkjs/modules/runtime/tests
+```
+
 ## Remaining differences
 
-The VM uses ordinary byte arrays for blobs and database images. The provider converts them directly into SQLite-owned buffers in a single pass, but the JS arrays can consume substantially more memory than typed arrays. Backup runs synchronously and does not schedule retries when the database is busy. JS callbacks cannot re-enter the native provider. Full Node argument validation, exact error subclasses, extension loading, diagnostics tracing, tagged template stores and the separate web storage wrapper remain outside this port. There is no cross-runtime performance measurement yet.
+A standalone engine without the binary prelude uses number arrays. Backup
+runs synchronously and does not schedule retries when a database is busy.
+Some argument validation, exact error subclasses and diagnostics tracing
+still differ. No cross-runtime performance measurement is claimed.
