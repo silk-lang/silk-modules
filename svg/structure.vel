@@ -1,0 +1,530 @@
+// SVG2 structure. Source nodes and URLs belong to documents and are shared
+// by independent use and paint-template instances. Expansion is iterative.
+import svg.xml_compatibility { Document }
+import svg.xml_compatibility.conditional { qualifiesWithExtensions, selectSwitchChildWithExtensions }
+import svg.compressed { compressed, decompressBounded }
+import svg.resources { Policy, ProcessingMode, Resolver, Response, fetchWithPolicy, inspectData, Limits as ResourceLimits }
+import svg.url { Url }
+import std.xml { XmlDoc, Encoding }
+import std.collections { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem { AllocRef }
+import std.text { eq, eqIgnoreAsciiCase, findByte }
+
+pub const NONE: usize = ~(usize)0;
+const SVG: str = "http://www.w3.org/2000/svg";
+const XML: str = "http://www.w3.org/XML/1998/namespace";
+const XLINK: str = "http://www.w3.org/1999/xlink";
+const HTML: str = "http://www.w3.org/1999/xhtml";
+const EMPTY: [1]str = {""};
+
+pub enum Error { TooLarge, InvalidXml, InvalidRoot, OutOfMemory }
+pub struct Limits {
+  pub maxDocuments: usize, pub maxOccurrences: usize, pub maxReferenceDepth: usize,
+  pub maxOccurrenceDepth: usize, pub maxTotalBytes: usize, pub maxUrlBytes: usize, pub maxRequests: usize,
+}
+
+impl Limits {
+  pub fn defaults() -> Self {
+    limits: Self = {32,1000000,64,256,67108864,67108864,128};
+    return limits;
+  }
+}
+
+pub struct Options<'a> {
+  pub policy: Policy, pub languages: &'a [str<'a>], pub supportedExtensions: &'a [str<'a>],
+  pub fragment: Option<str<'a>>, pub limits: Limits,
+}
+impl Options {
+  pub fn defaults() -> Options<'static> {
+    out: Options = {{.Static,ResourceLimits.defaults()},EMPTY[..0],EMPTY[..0],.None,Limits.defaults()};
+    return out;
+  }
+}
+
+pub struct SourceId { pub document: usize, pub node: usize }
+struct Id { node: usize, attribute: usize, next: usize }
+pub owned struct SourceDocument {
+  pub document: Document, pub base: usize, pub nodeBases: Vec<usize>, pub policy: Policy,
+  pub ordinaryScope: usize, references: Vec<usize>, ids: Vec<Id>, byId: HashMap<u64,usize>,
+}
+pub struct Occurrence {
+  pub source: SourceId, pub parent: usize, pub firstChild: usize, pub nextSibling: usize,
+  pub previousSibling: usize, pub shadow: usize, pub scope: usize, pub shadowRoot: bool,
+  pub eligible: bool, pub depth: usize, pub template: Option<SourceId>,
+}
+pub struct Scope {
+  pub host: usize, pub root: usize, pub document: usize, pub depth: usize, pub policy: Policy,
+}
+struct Alias { url: usize, document: usize }
+pub owned struct Graph {
+  pub documents: Vec<SourceDocument>, pub urls: Vec<Url>, pub occurrences: Vec<Occurrence>,
+  pub scopes: Vec<Scope>, pub limits: Limits, pub requests: usize, pub totalBytes: usize,
+  pub urlBytes: usize, pub root: usize, a: AllocRef, cache: Vec<Alias>, expanded: usize,
+  scoped: HashMap<u64,usize>, indexed: usize,
+}
+
+fn fingerprint(key: str) -> u64 {
+  hash := 14695981039346656037ULL;
+  for (i: usize = 0; i < key.len; i++) hash = (hash ^ (u64)key[i])*1099511628211ULL;
+  return hash;
+}
+
+fn same(a: SourceId, b: SourceId) -> bool { return a.document == b.document && a.node == b.node; }
+
+fn validTarget(tree: &XmlDoc, node: usize) -> bool {
+  if (eq(tree.namespaceUri(node),SVG)) return true;
+  if (!eq(tree.namespaceUri(node),HTML)) return false;
+  name := tree.localName(node);
+  return eq(name,"audio") || eq(name,"video") || eq(name,"canvas") || eq(name,"iframe");
+}
+
+fn paintServer(name: str) -> bool {
+  return eq(name,"linearGradient") || eq(name,"radialGradient") || eq(name,"pattern") ||
+    eq(name,"meshgradient") || eq(name,"hatch") || eq(name,"filter");
+}
+
+pub fn elementReference(href: str) -> bool {
+  return match findByte(href,35,0) { .Some(_) => true, .None => false };
+}
+
+fn permitted(including: &Url, address: &Url) -> bool {
+  scheme := address.scheme();
+  if (!eq(scheme,"http") && !eq(scheme,"https")) return true;
+  if (!eq(scheme,including.scheme()) || !eq(including.host(),address.host())) return false;
+  p := match including.port() { .Some(n) => n, .None => NONE };
+  q := match address.port() { .Some(n) => n, .None => NONE };
+  return p == q;
+}
+
+fn charsetMatches(source: Encoding, name: str) -> bool {
+  if (eqIgnoreAsciiCase(name,"utf-8") || eqIgnoreAsciiCase(name,"utf8")) return source == .Utf8;
+  if (eqIgnoreAsciiCase(name,"utf-16")) return source == .Utf16Le || source == .Utf16Be;
+  if (eqIgnoreAsciiCase(name,"utf-16le")) return source == .Utf16Le;
+  if (eqIgnoreAsciiCase(name,"utf-16be")) return source == .Utf16Be;
+  return false;
+}
+
+fn accepted(a: AllocRef, response: &Response, request: &Url, encoding: Encoding) -> bool {
+  if let .Some(mime) = &response.mediaType {
+    if (!eqIgnoreAsciiCase(mime.asStr(),"image/svg+xml")) return false;
+  }
+  if let .Some(label) = &response.charset {
+    if (!charsetMatches(encoding,label.asStr())) return false;
+  }
+  if (eq(request.scheme(),"data")) {
+    meta := match inspectData(request) { .Ok(v) => v, .Err(_) => { return false; } };
+    if (!meta.matchesMediaType("image/svg+xml")) return false;
+    label := match meta.decodedCharset(a) { .Ok(v) => v, .Err(_) => { return false; } };
+    if let .Some(v) = &label { if (!charsetMatches(encoding,v.asStr())) return false; }
+  }
+  return true;
+}
+
+fn parse(a: AllocRef, bytes: str, used: &mut usize, limit: usize) -> Result<Document,Error> {
+  if (*used > limit || bytes.len > limit-*used) return .Err(.TooLarge);
+  if (compressed(bytes)) {
+    rest := limit-*used;
+    data := match decompressBounded(a,bytes,&mut rest) {
+      .Ok(v) => v, .Err(e) => {
+        if (e == .TooLarge) return .Err(.TooLarge);
+        if (e == .OutOfMemory) return .Err(.OutOfMemory);
+        return .Err(.InvalidXml);
+      },
+    };
+    *used = limit-rest;
+    return match Document.parse(a,(str)data.asSlice()) {
+      .Ok(v) => .Ok(v), .Err(e) => .Err(e == .LimitExceeded ? Error.TooLarge : Error.InvalidXml),
+    };
+  }
+  *used += bytes.len;
+  return match Document.parse(a,bytes) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(e == .LimitExceeded ? Error.TooLarge : Error.InvalidXml),
+  };
+}
+
+impl Graph {
+  pub fn tree(self: &Self, document: usize) -> &XmlDoc {
+    return &self.documents.asSlice()[document].document.tree;
+  }
+
+  pub fn name(self: &Self, source: SourceId) -> str { return self.tree(source.document).localName(source.node); }
+
+  pub fn findId(self: &Self, document: usize, key: str) -> Option<SourceId> {
+    if (document >= self.documents.len()) return .None;
+    doc := &self.documents.asSlice()[document];
+    hash := fingerprint(key);
+    i := match doc.byId.get(&hash) { .Some(v) => *v, .None => NONE };
+    result: Option<SourceId> = .None;
+    while (i != NONE) {
+      item := doc.ids.asSlice()[i];
+      if let .Some(id) = doc.document.tree.attributeValue(item.node,item.attribute) {
+        if (eq(id,key)) { source: SourceId = {document,item.node}; result = .Some(source); }
+      }
+      i = item.next;
+    }
+    return result;
+  }
+
+  pub fn appendUrl(self: &mut Self, address: Url) -> Result<usize,Error> {
+    size := address.bytes().len;
+    if (self.urlBytes > self.limits.maxUrlBytes || size > self.limits.maxUrlBytes-self.urlBytes) return .Err(.TooLarge);
+    n := self.urls.len();
+    match self.urls.push(address) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+    self.urlBytes += size;
+    return .Ok(n);
+  }
+
+  fn cacheAlias(self: &mut Self, request: usize, doc: usize) -> Result<usize,Error> {
+    alias: Alias = {request,doc};
+    match self.cache.push(alias) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+    return .Ok(doc);
+  }
+
+  fn addDocument(self: &mut Self, data: Document, base: usize, policy: Policy) -> Result<usize,Error> {
+    if (self.documents.len() >= self.limits.maxDocuments) return .Err(.TooLarge);
+    n := data.tree.nodeCount();
+    if (n == 0 || !eq(data.tree.namespaceUri(0),SVG) || !eq(data.tree.localName(0),"svg")) return .Err(.InvalidRoot);
+    bases := match Vec<usize>.zeroed(self.a,n) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    refs := match Vec<usize>.zeroed(self.a,n) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    ids := Vec<Id>.new(self.a);
+    index := HashMap<u64,usize>.new(self.a);
+    tree := &data.tree;
+    for (i: usize = 0; i < n; i++) {
+      refs.asMutSlice()[i] = NONE;
+      origin := match tree.parent(i) { .Some(parent) => bases.asSlice()[parent], .None => base };
+      if (tree.kind(i) == .Element) {
+        if let .Some(raw) = tree.attributeNs(i,XML,"base") {
+          if let .Ok(url) = self.urls.asSlice()[origin].resolve(self.a,raw) { origin = try self.appendUrl(url); }
+        }
+        for (j: usize = 0; j < tree.attributeCount(i); j++) {
+          local := match tree.attributeLocalName(i,j) { .Some(v) => v, .None => { continue; } };
+          ns := match tree.attributeNamespaceUri(i,j) { .Some(v) => v, .None => "" };
+          if (!(eq(local,"id") && (ns.len == 0 || eq(ns,XML))) && !data.attributeIsId(i,j)) continue;
+          key := match tree.attributeValue(i,j) { .Some(v) => v, .None => { continue; } };
+          hash := fingerprint(key);
+          next := match index.get(&hash) { .Some(v) => *v, .None => NONE };
+          entry: Id = {i,j,next};
+          match index.insert(hash,ids.len()) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+          match ids.push(entry) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+        }
+        name := tree.localName(i);
+        if (eq(tree.namespaceUri(i),SVG) && (eq(name,"use") || paintServer(name) || eq(name,"feImage"))) {
+          href := tree.attributeNs(i,"","href");
+          if let .None = href { href = tree.attributeNs(i,XLINK,"href"); }
+          if let .Some(raw) = href {
+            if (!eq(name,"feImage") || elementReference(raw)) {
+              if let .Ok(url) = self.urls.asSlice()[origin].resolve(self.a,raw) {
+                refs.asMutSlice()[i] = try self.appendUrl(url);
+              }
+            }
+          }
+        }
+      }
+      bases.asMutSlice()[i] = origin;
+    }
+    doc: SourceDocument = {data,base,bases,policy,NONE,refs,ids,index};
+    id := self.documents.len();
+    match self.documents.push(doc) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+    return self.cacheAlias(base,id);
+  }
+
+  fn cached(self: &Self, address: &Url) -> Option<usize> {
+    for (i: usize = 0; i < self.cache.len(); i++) {
+      item := self.cache.asSlice()[i];
+      if (eq(self.urls.asSlice()[item.url].withoutFragment(),address.withoutFragment())) return .Some(item.document);
+    }
+    return .None;
+  }
+
+  fn external(self: &mut Self, request: usize, policy: Policy, resolver: &mut dyn Resolver) -> Result<usize,Error> {
+    address := &self.urls.asSlice()[request];
+    if ((policy.mode == .SecureStatic || policy.mode == .SecureAnimated) && !eq(address.scheme(),"data")) return .Ok(NONE);
+    root := self.documents.asSlice()[0].base;
+    if (!permitted(&self.urls.asSlice()[root],address)) return .Ok(NONE);
+    if let .Some(id) = self.cached(address) { return .Ok(id); }
+    if (self.requests >= self.limits.maxRequests || self.totalBytes > self.limits.maxTotalBytes) return .Err(.TooLarge);
+    self.requests++;
+    left := self.limits.maxTotalBytes-self.totalBytes;
+    if (policy.limits.maxResourceBytes > left) policy.limits.maxResourceBytes = left;
+    response := match fetchWithPolicy(self.a,resolver,address,.Document,policy) {
+      .Ok(v) => v, .Err(e) => {
+        if (e == .TooLarge) return .Err(.TooLarge);
+        if (e == .OutOfMemory) return .Err(.OutOfMemory);
+        if (e == .BlockedLocation) return .Ok(NONE);
+        return self.cacheAlias(request,NONE);
+      },
+    };
+    base := request;
+    if let .Some(finalUrl) = &response.finalUrl {
+      if (!permitted(&self.urls.asSlice()[root],finalUrl)) {
+        self.totalBytes += response.bytes.len();
+        return self.cacheAlias(request,NONE);
+      }
+      if let .Some(id) = self.cached(finalUrl) {
+        self.totalBytes += response.bytes.len();
+        if (id == NONE || !accepted(self.a,&response,address,self.documents.asSlice()[id].document.encoding))
+          return self.cacheAlias(request,NONE);
+        return self.cacheAlias(request,id);
+      }
+      copy := match finalUrl.clone(self.a) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+      base = try self.appendUrl(copy);
+    }
+    data := match parse(self.a,(str)response.bytes.asSlice(),&mut self.totalBytes,self.limits.maxTotalBytes) {
+      .Ok(v) => v, .Err(e) => {
+        if (e == .InvalidXml) return self.cacheAlias(request,NONE);
+        return .Err(e);
+      },
+    };
+    if (!accepted(self.a,&response,&self.urls.asSlice()[request],data.encoding)) return self.cacheAlias(request,NONE);
+    secure: Policy = {.SecureStatic,self.documents.asSlice()[0].policy.limits};
+    id := match self.addDocument(data,base,secure) {
+      .Ok(v) => v, .Err(e) => {
+        if (e == .InvalidRoot) return self.cacheAlias(request,NONE);
+        return .Err(e);
+      },
+    };
+    if (request != base) try self.cacheAlias(request,id);
+    return .Ok(id);
+  }
+
+  pub fn target(self: &mut Self, document: usize, request: usize, policy: Policy,
+      resolver: &mut dyn Resolver) -> Result<Option<SourceId>,Error> {
+    if (request >= self.urls.len() || document >= self.documents.len()) return .Ok(.None);
+    alias := match self.cached(&self.urls.asSlice()[request]) { .Some(v) => v, .None => NONE };
+    id := document;
+    if (alias != document) id = try self.external(request,policy,resolver);
+    if (id == NONE) return .Ok(.None);
+    result: SourceId = {id,0};
+    decoded := match self.urls.asSlice()[request].decodedFragment(self.a) { .Ok(v) => v, .Err(_) => { return .Ok(.None); } };
+    if let .Some(key) = &decoded {
+      if (key.len() > 0) result = match self.findId(id,key.asStr()) { .Some(v) => v, .None => { return .Ok(.None); } };
+    }
+    if (!validTarget(self.tree(id),result.node)) return .Ok(.None);
+    return .Ok(.Some(result));
+  }
+}
+
+fn compatible(g: &Graph, source: SourceId, target: SourceId) -> bool {
+  if (!eq(g.tree(target.document).namespaceUri(target.node),SVG)) return false;
+  name := g.name(source);
+  other := g.name(target);
+  if (eq(name,"linearGradient") || eq(name,"radialGradient")) return eq(other,"linearGradient") || eq(other,"radialGradient");
+  return eq(name,other);
+}
+
+fn hasContent(tree: &XmlDoc, node: usize) -> bool {
+  next := tree.firstChild(node);
+  while (true) {
+    id := match next { .Some(v) => v, .None => { return false; } };
+    next = tree.nextSibling(id);
+    if (tree.kind(id) != .Element) continue;
+    name := tree.localName(id);
+    if (!eq(tree.namespaceUri(id),SVG) || !(eq(name,"desc") || eq(name,"title") || eq(name,"metadata"))) return true;
+  }
+  return false;
+}
+
+fn active(g: &Graph, host: usize, target: SourceId) -> bool {
+  while (host != NONE) {
+    item := g.occurrences.asSlice()[host];
+    if (same(item.source,target)) return true;
+    host = item.parent;
+  }
+  return false;
+}
+
+fn append(entries: &mut Vec<Occurrence>, limits: Limits, source: SourceId, parent: usize, scope: usize, shadow: bool, eligible: bool) -> Result<usize,Error> {
+  n := entries.len();
+  if (n >= limits.maxOccurrences) return .Err(.TooLarge);
+  depth := parent == NONE ? 0 : entries.asSlice()[parent].depth+1;
+  if (depth > 256 || depth > limits.maxOccurrenceDepth) return .Err(.TooLarge);
+  item: Occurrence = {source,parent,NONE,NONE,NONE,NONE,scope,shadow,eligible,depth,.None};
+  match entries.push(item) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+  return .Ok(n);
+}
+
+fn ordinary(g: &mut Graph, doc: usize, depth: usize, options: &Options) -> Result<bool,Error> {
+  if (g.documents.asSlice()[doc].ordinaryScope != NONE) return .Ok(true);
+  if (depth > g.limits.maxReferenceDepth) return .Err(.TooLarge);
+  idx := g.scopes.len();
+  source: SourceId = {doc,0};
+  eligible := qualifiesWithExtensions(g.tree(doc),0,options.languages,options.supportedExtensions);
+  root := try append(&mut g.occurrences,g.limits,source,NONE,idx,false,eligible);
+  scope: Scope = {NONE,root,doc,depth,g.documents.asSlice()[doc].policy};
+  match g.scopes.push(scope) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+  g.documents.asMutSlice()[doc].ordinaryScope = idx;
+  return .Ok(true);
+}
+
+fn children(g: &mut Graph, host: usize, source: SourceId, scope: usize, shadow: bool, options: &Options) -> Result<usize,Error> {
+  tree := &g.documents.asSlice()[source.document].document.tree;
+  choose := eq(tree.namespaceUri(source.node),SVG) && eq(tree.localName(source.node),"switch");
+  selected: usize = NONE;
+  if (choose) {
+    if let .Some(v) = selectSwitchChildWithExtensions(tree,source.node,options.languages,options.supportedExtensions) { selected = v; }
+  }
+  next := tree.firstChild(source.node);
+  first := NONE;
+  previous := NONE;
+  while (true) {
+    node := match next { .Some(v) => v, .None => { break; } };
+    next = tree.nextSibling(node);
+    if (tree.kind(node) != .Element) continue;
+    eligible := (!choose || selected == node) && qualifiesWithExtensions(tree,node,options.languages,options.supportedExtensions);
+    src: SourceId = {source.document,node};
+    id := try append(&mut g.occurrences,g.limits,src,host,scope,shadow,eligible);
+    entries := g.occurrences.asMutSlice();
+    entries[id].previousSibling = previous;
+    if (previous != NONE) entries[previous].nextSibling = id;
+    else first = id;
+    previous = id;
+  }
+  return .Ok(first);
+}
+
+fn reference(g: &mut Graph, source: SourceId, policy: Policy, resolver: &mut dyn Resolver) -> Result<Option<SourceId>,Error> {
+  address := g.documents.asSlice()[source.document].references.asSlice()[source.node];
+  if (address == NONE) return .Ok(.None);
+  return g.target(source.document,address,policy,resolver);
+}
+
+// A cyclic template invalidates its own href. References entering a cycle
+// may still inherit the entry element's explicit content.
+fn template(g: &mut Graph, host: usize, scope: Scope, source: SourceId, current: SourceId,
+    resolver: &mut dyn Resolver) -> Result<Option<SourceId>,Error> {
+  g.occurrences.asMutSlice()[host].template = .Some(current);
+  needsContent := !hasContent(g.tree(source.document),source.node);
+  chain := Vec<SourceId>.new(g.a);
+  match chain.push(source) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+  result: Option<SourceId> = .None;
+  found := NONE;
+  while (true) {
+    for (i: usize = 0; i < chain.len(); i++) {
+      if (!same(chain.asSlice()[i],current)) continue;
+      if (i == 0) g.occurrences.asMutSlice()[host].template = .None;
+      if (found > i) return .Ok(.None);
+      return .Ok(result);
+    }
+    if (chain.len() > g.limits.maxReferenceDepth-scope.depth) return .Err(.TooLarge);
+    if (needsContent && found == NONE && hasContent(g.tree(current.document),current.node)) {
+      result = .Some(current);
+      found = chain.len();
+    }
+    match chain.push(current) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+    policy := current.document == source.document ? scope.policy : g.documents.asSlice()[current.document].policy;
+    next := try reference(g,current,policy,resolver);
+    target := match next { .Some(v) => v, .None => { break; } };
+    if (!compatible(g,current,target)) break;
+    current = target;
+  }
+  return .Ok(result);
+}
+
+pub fn expand(g: &mut Graph, options: &Options, resolver: &mut dyn Resolver) -> Result<bool,Error> {
+  while (g.expanded < g.occurrences.len()) {
+    host := g.expanded;
+    previous := g.documents.len();
+    item := g.occurrences.asSlice()[host];
+    scope := g.scopes.asSlice()[item.scope];
+    source := item.source;
+    light := try children(g,host,source,item.scope,false,options);
+    g.occurrences.asMutSlice()[host].firstChild = light;
+    paint := paintServer(g.name(source)) && eq(g.tree(source.document).namespaceUri(source.node),SVG);
+    target := try reference(g,source,scope.policy,resolver);
+    if let .Some(address) = target {
+      if (!active(g,host,address) && (!paint || compatible(g,source,address))) {
+        if (scope.depth >= g.limits.maxReferenceDepth) return .Err(.TooLarge);
+        content := target;
+        if (paint) content = try template(g,host,scope,source,address,resolver);
+        if let .Some(clone) = content {
+          inner := g.scopes.len();
+          shadow := NONE;
+          if (paint) shadow = try children(g,host,clone,inner,true,options);
+          else {
+            eligible := qualifiesWithExtensions(g.tree(clone.document),clone.node,options.languages,options.supportedExtensions);
+            shadow = try append(&mut g.occurrences,g.limits,clone,host,inner,true,eligible);
+          }
+          if (shadow != NONE) {
+            created: Scope = {host,shadow,clone.document,scope.depth+1,scope.policy};
+            match g.scopes.push(created) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+            g.occurrences.asMutSlice()[host].shadow = shadow;
+          }
+        }
+      }
+    }
+    for (doc := previous; doc < g.documents.len(); doc++) try ordinary(g,doc,scope.depth+1,options);
+    g.expanded++;
+  }
+  return .Ok(true);
+}
+
+fn initialize(a: AllocRef, doc: Document, base: &Url, used: usize, options: &Options,
+    resolver: &mut dyn Resolver) -> Result<Graph,Error> {
+  graph: Graph = {Vec<SourceDocument>.new(a),Vec<Url>.new(a),Vec<Occurrence>.new(a),Vec<Scope>.new(a),
+    options.limits,0,used,0,0,a,Vec<Alias>.new(a),0,HashMap<u64,usize>.new(a),0};
+  copy := match base.clone(a) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+  root := try graph.appendUrl(copy);
+  try graph.addDocument(doc,root,options.policy);
+  try ordinary(&mut graph,0,0,options);
+  try expand(&mut graph,options,resolver);
+  return .Ok(graph);
+}
+
+pub fn build(a: AllocRef, data: str, base: &Url, options: &Options, resolver: &mut dyn Resolver) -> Result<Graph,Error> {
+  used: usize = 0;
+  if (options.limits.maxDocuments == 0) return .Err(.TooLarge);
+  doc := try parse(a,data,&mut used,options.limits.maxTotalBytes);
+  return initialize(a,doc,base,used,options,resolver);
+}
+
+pub fn buildResponse(a: AllocRef, response: &Response, request: &Url, options: &Options,
+    resolver: &mut dyn Resolver) -> Result<Graph,Error> {
+  used: usize = 0;
+  doc := try parse(a,(str)response.bytes.asSlice(),&mut used,options.limits.maxTotalBytes);
+  if (!accepted(a,response,request,doc.encoding)) return .Err(.InvalidRoot);
+  if let .Some(finalUrl) = &response.finalUrl { return initialize(a,doc,finalUrl,used,options,resolver); }
+  return initialize(a,doc,request,used,options,resolver);
+}
+
+fn key(scope: usize, node: usize) -> u64 { return ((u64)scope << 32) | (u64)node; }
+
+impl Graph {
+  pub fn occurrence(self: &mut Self, consumer: usize, source: SourceId) -> Result<usize,Error> {
+    if (consumer >= self.occurrences.len() || source.document >= self.documents.len()) return .Ok(NONE);
+    while (self.indexed < self.occurrences.len()) {
+      i := self.indexed;
+      item := self.occurrences.asSlice()[i];
+      match self.scoped.insert(key(item.scope,item.source.node),i) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+      self.indexed++;
+    }
+    scope := self.occurrences.asSlice()[consumer].scope;
+    if (self.scopes.asSlice()[scope].document == source.document) {
+      hash := key(scope,source.node);
+      if let .Some(id) = self.scoped.get(&hash) { return .Ok(*id); }
+    }
+    ordinary := self.documents.asSlice()[source.document].ordinaryScope;
+    if (ordinary == NONE) return .Ok(NONE);
+    hash := key(ordinary,source.node);
+    return match self.scoped.get(&hash) { .Some(id) => .Ok(*id), .None => .Ok(NONE) };
+  }
+}
+
+pub fn resolveResource(g: &mut Graph, consumer: usize, document: usize, base: usize, ref: str,
+    options: &Options, resolver: &mut dyn Resolver) -> Result<usize,Error> {
+  if (consumer >= g.occurrences.len()) return .Ok(NONE);
+  item := g.occurrences.asSlice()[consumer];
+  scope := g.scopes.asSlice()[item.scope];
+  if (document == NONE) document = item.source.document;
+  if (document >= g.documents.len()) return .Ok(NONE);
+  if (ref.len != 0 && ref[0] == '#') base = g.documents.asSlice()[document].base;
+  if (base == NONE) base = g.documents.asSlice()[item.source.document].nodeBases.asSlice()[item.source.node];
+  if (base >= g.urls.len()) return .Ok(NONE);
+  url := match g.urls.asSlice()[base].resolve(g.a,ref) { .Ok(v) => v, .Err(_) => { return .Ok(NONE); } };
+  request := try g.appendUrl(url);
+  target := try g.target(document,request,scope.policy,resolver);
+  value := match target { .Some(v) => v, .None => { return .Ok(NONE); } };
+  try ordinary(g,value.document,scope.depth+1,options);
+  try expand(g,options,resolver);
+  return g.occurrence(consumer,value);
+}
