@@ -22,22 +22,32 @@ driver through `VK_DRIVER_FILES` when needed.
 Set `VEL_GFX_CPU_ONLY=1` for the hierarchy and gesture tests without opening
 a device. GPU tests check actual color readback, publication ownership,
 resize, idling, retained geometry, weight changes and explicit device
-recreation with font restoration. The recreation test requests a rebuild.
-It does not induce a physical GPU failure.
+recreation with font restoration. Lifecycle tests also call
+`wgpuDeviceDestroy` and process Dawn's loss callback on an idle host.
+This exercises device loss without a hardware failure.
 
 ## Embedding
 
 * Mount a `Host3d` with a library path, backend, surface ID, CSS bounds,
   scale and shared-texture preference. Load the font bytes before the
-  first text frame. The host owns copies and reloads them on recreation.
-  Dropping the host releases the canvas and GPU device.
+  first text frame. `loadFontBytes` retains one owned copy. Alternatively
+  validate a single shared face with `HostFonts.load` and pass it to
+  `shareFont` on any number of hosts. Recreating a device transfers the
+  existing font without copying or validating it again. Dropping the host
+  releases the canvas and GPU device. Explicit `unmount` consumes the host
+  and reports the number of GPU resources remaining after release.
 * Use `run3d` or `run3dWithProps` to construct a `Runtime3d`. A component
   provides typed scene, update and subscription functions. Returning true
   from update schedules a rebuild. Call `propsChanged` to deliver new props.
   `collect` registers native Loom frame, resize and scale subscriptions.
   The embedding app forwards these events to `stepFrame` and `layout`.
   Time is monotonic in seconds. A clean static scene still checks for
-  device loss when pumped and submits no rendering work.
+  device loss when pumped and submits no rendering work. Idle hosts register
+  a 250 ms timer per token. On device loss the host retires outstanding GPU
+  handles and requests a rebuild on the next frame. Components subscribing
+  to device events receive `DeviceLost` followed by `DeviceRecreated`.
+  Use `deliver` to apply a completed Loom compute job once on the host
+  thread and optionally schedule a new frame.
 * Append one scene root using `NO_NODE3D`, followed by children using
   parent indices. The tree computes structural keys with the upstream
   FNV-1a tag numbering and rejects duplicate keys. Supply explicit keys
@@ -99,7 +109,7 @@ and verifies the spatial counter advances after a synthetic click.
 
 The launcher adapts the hybrid controls, viewer and spatial card. The
 full studio panels, generic hosted UI planes, viewer hover styling,
-generic async component jobs, shader compilation, custom prism
+shader compilation, custom prism
 shading, hosted 2D trees and their timers, feedback and keyboard focus
 remain open. UI planes currently participate in picking only. UI text
 uses the same font path as 3D text. The text-overlay, SVG surface,
