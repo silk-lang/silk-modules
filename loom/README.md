@@ -214,10 +214,27 @@ without exposing the other services to the job. The extra capabilities
 are explicit generic parameters. Implicit Silk effect-row inference
 and suspending jobs have no equivalent in this probe.
 
+Use `Services<Row>` for cloneable singleton handles such as clocks, pools and shared state. Give the row one public `Option<T>` field per supported handle type. The row owns its handles. A replacement drops the previous handle, and each lookup clones the selected handle. A child can keep that clone in owned props or in its model after its parent removes the provider. The [service tests](services_tests.vel) check reference counts across a real child mount, props change and unmount.
+
+```vel
+owned struct Handles { pub clock: Option<HostClock> }
+
+row: Handles = { Option<HostClock>.None };
+root := Services<Handles>.make(row);
+root.provideService(HostClock.system());
+layers: [1]&Services<Handles> = { &root };
+scope := ServiceScope<Handles>.over(layers);
+clock := scope.get<HostClock>();
+```
+
+Pass borrowed provider tables nearest first. An empty field falls back to the next ancestor. Use `tryGet<T>()` for an optional capability. A missing required `get<T>()` traps with the type name. `provideService` returns false if the row has no matching field. Vel resolves field selection at compile time. Hosts resolve the required handles before mounting a child or starting work.
+
 From the repository root, `sh loom/neg/check` runs the positive scenarios
 and requires the expected compiler diagnostics for private struct fields,
 private variant fields, telemetry from a disk-only scope and disk access
-from an empty scope. Set `VEL` to override the compiler path.
+from an empty scope. It also checks missing required services, rejects
+escaped provider scopes and disallows borrowed fields in inherited
+view state. Set `VEL` to override the compiler path.
 
 ## Restarting a development session
 

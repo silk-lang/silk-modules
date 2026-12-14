@@ -111,6 +111,27 @@ function smoke() {
   const gridPages=invoke({fragmentation:columns,...doc(node(null,{display:'grid',
     gridTemplateColumns:[100],gridTemplateRows:[10,20],rowGap:5}),node(0),node(0,{breakBefore:'column'}))}).result;
   assert.deepEqual(gridPages.sources[2].rects,[{x:100,y:0,width:100,height:20}]);
+  const nestedPages={kind:'column',contexts:['page'],
+    frames:[{x:0,y:0,width:40,height:30},{x:50,y:0,width:40,height:30},{x:0,y:100,width:60,height:40}],
+    ancestors:[0,0,1].map(index=>[{index,x:0,y:index*100,width:index?140:100,height:index?40:30}])};
+  const fixed=invoke({fragmentation:nestedPages,...doc(node(null),node(0,{height:10}),
+    node(0,{breakBefore:'page',height:20}),
+    node(0,{position:'fixed',width:{percent:0.5},height:7,insetLeft:0,insetTop:1}),
+    node(3,{position:'absolute',insetLeft:2,insetTop:1,width:3,height:5}))}).result;
+  assert.deepEqual(fixed.sources[2].rects,[{x:0,y:100,width:60,height:20}]);
+  assert.deepEqual(fixed.sources[3].rects,[
+    {x:0,y:1,width:50,height:7},{x:0,y:101,width:70,height:7}]);
+  assert.deepEqual(fixed.fragments.at(-1).location,{x:2,y:1});
+  const nestedFlex=invoke({fragmentation:columns,...doc(node(null),node(0,{height:10}),
+    node(0,{display:'flex'}),node(2,{breakBefore:'column',width:30,height:20}),
+    node(2,{width:40,height:20,breakAfter:'column'}),node(0,{height:10}))}).result;
+  assert.deepEqual(nestedFlex.sources[4].rects,[{x:130,y:0,width:40,height:20}]);
+  assert.deepEqual(nestedFlex.sources[5].rects,[{x:200,y:0,width:100,height:10}]);
+  const overflowFlex=invoke({fragmentation:columns,...doc(node(null),node(0,{display:'flex'}),
+    node(1,{width:40,height:20}),node(2,{height:55}),node(0,{height:5}))}).result;
+  assert.deepEqual(overflowFlex.sources[2].rects,[
+    {x:0,y:0,width:40,height:20},{x:100,y:0,width:40,height:0}]);
+  assert.deepEqual(overflowFlex.sources[4].rects,[{x:0,y:20,width:100,height:5}]);
   const continued=invoke({fragmentation:columns,...doc(node(null,{width:100}),
     node(0,{height:70,marginTop:5,marginBreak:'keep',boxDecorationBreak:'clone'}))}).result;
   assert.deepEqual(continued.sources[1].rects,[

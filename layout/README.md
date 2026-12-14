@@ -145,7 +145,12 @@ mixed runs with tree measurement and invalidation.
 [Frames and FrameCursor](fragmentation.vel) project a continuous block flow
 onto sequential pages, columns or regions. Supply logical frame sizes, physical
 origins and writing axes. A repeating final frame uses `stepX` and `stepY`
-to find subsequent origins. Cloned decoration reserves `beforeInset` and
+to find subsequent origins. To represent nested pages, columns and regions,
+set `kind` to the innermost context. Supply a row of `depth`
+`FrameAncestor` entries per frame, outermost first. Each entry carries
+its context kind, instance index and bounds. The index stays constant
+across inner frames belonging to the same outer instance. Set `firstLeft`
+for page sequences beginning on the left. Cloned decoration reserves `beforeInset` and
 `afterInset` on each frame.
 
 Start with `FrameCursor.start()`. Call `begin` for each item, then `slice`
@@ -153,6 +158,16 @@ with the consumed block extent, initially zero, until the item's extent is
 covered. A zero-height item gets one fragment. Each fragment records the
 frame index, local logical rectangle and projected bounds. For independently
 positioned flex items, `seek` skips full frames preceding the item.
+
+A forced `before` or `after` break can select a `BreakTarget` in
+`beforeTarget` or `afterTarget`. `Current` advances one frame and `All`
+advances the outermost context. A typed break uses the nearest matching
+context. `avoidTarget` lets a block span columns while avoiding a page
+break. `Frames.context` retrieves the containing page for fixed boxes.
+For a wrapping flex root, compute the first frame normally and use
+`Tree.computeFrame` with unchanged items to keep the same line assignments
+when the inline size varies. The next ordinary layout resolves line breaks
+again.
 
 For grids, query `Tree.gridCell` after computing layout. Record break
 preferences at shared row boundaries in a `FragmentRow` array, then call
@@ -165,7 +180,7 @@ empty input, insufficient space or a row larger than its frame. See
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, general float layout, tables, balanced multicolumn layout, nested fragmentation and subgrid. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, general float layout, tables, balanced multicolumn layout, complete fragmentation of nested flows and subgrid. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 
