@@ -1,4 +1,4 @@
-pub import layout.fragmentation { FloatBand, FrameBand, FragmentRow, partitionRows, FrameAncestor, BreakTarget, Frames, Fragment, FrameCursor, FragmentBreaks, MarginBreak }
+pub import layout.fragmentation { fragmentBounds, FloatBand, FrameBand, FragmentRow, partitionRows, FrameAncestor, BreakTarget, Frames, Fragment, FrameCursor, FragmentBreaks, MarginBreak }
 pub import layout.shapes { ShapePoint, ellipse, polygon, rounded }
 pub import layout.profile { ShapeRow, Exclusion, WrapFlow, InlineFit, InlineProfile, InlineUnit, InlineKind, SpacePolicy, TextAlign, TextJustify }
 pub import layout.writing { WritingAxes, WritingMode }
@@ -11,6 +11,7 @@ import layout.inline_boxes { AtomicLine }
 import layout.orthogonal
 import layout.flex
 import layout.floats { FloatContext }
+import layout.style_equal { sameStyle }
 import layout.grid
 import layout.model { baseline, Margins, Axis, resolveAlign, scrollable, scrollableAxis, inFlow, resolve, resolveFlow, intrinsic, min, max, row, INDEFINITE }
 pub import layout.style {
@@ -24,6 +25,8 @@ pub const MAX_DEPTH: usize = 256;
 pub struct LayoutStats {
   pub laidOut: usize,
   pub reused: usize,
+  pub patches: usize,
+  pub measured: usize,
 }
 
 // Root-only constraints supplied by a parent formatting context. A request
@@ -63,6 +66,7 @@ pub struct Tree<'a> {
   positionedCount: usize,
   floatCount: usize, floats: FloatContext,
   request: LayoutRequest,
+  pending: usize, pendingLeaf: usize,
   stickyCount: usize,
   scrolledCount: usize,
   scrollX: f32,
@@ -86,6 +90,8 @@ fn placeBlock(n: &mut Node, width: f32, left: f32, top: f32, rtl: bool, items: A
   align := resolveAlign(n.style.justifySelf, items);
   fill := (align == Align.Auto || align == Align.Stretch) && !n.style.inlineLevel;
   w := x.preferred < 0 && fill ? x.bound(room) : x.size();
+  if (n.style.inlineLevel && x.preferred < 0 && w > room)
+    w = x.bound(max(n.natural.minWidth + x.inset, room));
   if (w > room && n.style.justifySelfSafety == .Safe) align = .Start;
   n.rect.x = left + x.before + x.offset(align, room - w, rtl);
   if (rtl && room < w && (x.autoBefore || x.autoAfter)) n.rect.x = left + x.before + room - w;
@@ -205,6 +211,7 @@ impl<'a> Tree<'a> {
     self.positionedCount=0;
     self.floatCount=0;
     self.request={};
+    self.pending=0;
     self.floats={};
     self.stickyCount=0;
     self.scrolledCount=0;
@@ -228,6 +235,8 @@ impl<'a> Tree<'a> {
     target.positionedCount = self.positionedCount;
     target.floatCount = self.floatCount;
     target.request = self.request;
+    target.pending = self.pending;
+    target.pendingLeaf = self.pendingLeaf;
     target.stickyCount = self.stickyCount;
     target.scrolledCount = self.scrolledCount;
     target.scrollX = self.scrollX;
@@ -269,8 +278,39 @@ impl<'a> Tree<'a> {
     }
   }
 
+  // Edits to a positioned leaf cannot change normal flow. An explicitly
+  // sized flex panel with a zero automatic minimum can also absorb edits
+  // locally if its baseline is not shared with a sibling.
+  fn localBoundary(self: &Self, id: usize, style: &Style) -> usize {
+    if (id == 0 || !self.nodes[0].cached || self.nodes[0].dirty || self.pending != 0 ||
+        self.external || self.floatCount != 0 || self.hasOrthogonal || style.orthogonal != .None ||
+        style.floating != .None || self.nodes[id].first != 0 || !self.nodes[id].cached ||
+        style.display == .None || self.nodes[id].style.display == .None) return 0;
+    previous := &self.nodes[id].style;
+    p := self.nodes[id].parent;
+    if (absolute(previous.position) && previous.position == style.position && self.nodes[p].style.display != .Grid &&
+        previous.inlineLevel == style.inlineLevel && previous.inset.top.kind == style.inset.top.kind &&
+        previous.inset.bottom.kind == style.inset.bottom.kind) return id;
+    if (self.positionedCount != 0 || absolute(style.position) || p == 0) return 0;
+    panel := &self.nodes[p].style;
+    parent := &self.nodes[self.nodes[p].parent].style;
+    if (panel.display == .Flex && panel.width.kind == .Px && panel.height.kind == .Px &&
+        panel.minWidth.kind == .Px && panel.minWidth.pixels == 0 && !panel.inlineLevel &&
+        parent.display == .Flex && row(parent) && !self.nodes[self.nodes[p].parent].sharesBaseline &&
+        !panel.subgridRows && !panel.subgridColumns && !panel.collapse) return p;
+    return 0;
+  }
+
+  pub fn markDirty(self: &mut Self, id: usize) -> bool {
+    if (id >= self.count) return false;
+    self.invalidate(id);
+    return true;
+  }
+
   pub fn setStyle(self: &mut Self, id: usize, style: Style) -> bool {
     if (id >= self.count) return false;
+    if (sameStyle(&self.nodes[id].style, &style)) return true;
+    boundary := self.localBoundary(id, &style);
     if (id != 0) {
       if (style.subgridColumns || style.subgridRows) {
         p := self.nodes[id].parent;
@@ -296,7 +336,12 @@ impl<'a> Tree<'a> {
     self.nodes[id].scrollHeight = 0;
     self.nodes[id].style = style;
     self.nodes[id].origin = id == 0 ? NO_NODE : self.nodes[id].parent;
-    self.invalidate(id);
+    if (boundary != 0) {
+      self.pending = boundary;
+      self.pendingLeaf = id;
+      self.nodes[id].dirty = true;
+      self.nodes[boundary].dirty = true;
+    } else self.invalidate(id);
     return true;
   }
 
@@ -516,6 +561,35 @@ impl<'a> Tree<'a> {
     return id < self.count && emptyBlock(&self.nodes[id]);
   }
 
+  // Query overflow on demand. Follow the containing block chain, so a
+  // positioned descendant can escape a non-containing clipping ancestor.
+  pub fn scrollableOverflow(self: &Self, id: usize) -> Rect {
+    result: Rect = {};
+    if (id >= self.count || !self.visible(id)) return result;
+    result.width = self.nodes[id].rect.width;
+    result.height = self.nodes[id].rect.height;
+    for (i := id + 1; i < self.count; i++) {
+      if (self.nodes[i].style.display == .None) continue;
+      r := self.nodes[i].rect;
+      ancestor := self.nodes[i].origin;
+      while (ancestor != NO_NODE && ancestor > id) {
+        n := &self.nodes[ancestor];
+        if (n.style.display == .None || n.style.containStrict || scrollable(&n.style)) break;
+        r.x += n.rect.x;
+        r.y += n.rect.y;
+        ancestor = n.origin;
+      }
+      if (ancestor != id || !self.visible(i)) continue;
+      right := max(result.x + result.width, r.x + r.width);
+      bottom := max(result.y + result.height, r.y + r.height);
+      result.x = min(result.x, r.x);
+      result.y = min(result.y, r.y);
+      result.width = right - result.x;
+      result.height = bottom - result.y;
+    }
+    return result;
+  }
+
   pub fn sourceBounds(self: &Self, id: usize) -> Rect {
     empty: Rect = {};
     if (id >= self.count || !self.visible(id)) return empty;
@@ -589,6 +663,26 @@ impl<'a> Tree<'a> {
       for (i: usize = 0; i < self.count; i++) self.nodes[i].dirty = true;
     }
     self.external = tracks.len > 0 || tokens.len > 0;
+    if (self.pending != 0) {
+      boundary := self.pending;
+      leaf := self.pendingLeaf;
+      self.pending = 0;
+      if (!self.nodes[0].dirty && width == self.viewportWidth && height == self.viewportHeight) {
+        intrinsic(self.nodes, leaf);
+        self.stats.measured = 1;
+        self.stats.patches = 1;
+        ok := false;
+        if (boundary == leaf) ok = self.positioned(leaf, tracks, tokens);
+        else {
+          intrinsic(self.nodes, boundary);
+          self.stats.measured++;
+          ok = self.layoutBox(boundary, tracks, tokens);
+        }
+        if (!ok) self.invalidate(boundary);
+        return ok;
+      }
+      self.invalidate(boundary);
+    }
     if (!self.nodes[0].dirty && self.nodes[0].cached && width == self.viewportWidth && height == self.viewportHeight) {
       self.stats.reused = 1;
       return true;
@@ -606,6 +700,7 @@ impl<'a> Tree<'a> {
         self.nodes[k - 1].measurement = measure(tokens[textRun.start..textRun.start + textRun.count], INDEFINITE, textRun.lineHeight, textRun.firstBaseline, textRun.wrap);
       }
       if (self.nodes[k - 1].dirty) {
+        self.stats.measured++;
         intrinsic(self.nodes, k - 1);
         if (k > 1 && (self.nodes[k - 1].style.gridLanes || self.nodes[k - 1].style.subgridColumns ||
             self.nodes[k - 1].style.subgridRows) && self.nodes[k - 1].style.display == Display.Grid &&
@@ -702,7 +797,9 @@ impl<'a> Tree<'a> {
       self.nodes[self.nodes[id].parent].style.display == Display.Block && inFlow(&self.nodes[id].style) &&
       self.nodes[id].style.floating == .None && self.nodes[id].style.alignContent == .Stretch &&
       !self.nodes[id].style.containStrict && self.nodes[id].style.orthogonal == .None && !self.nodes[id].style.flowRoot && !scrollable(&self.nodes[id].style);
-    if (self.floatCount == 0 && !self.nodes[id].dirty && self.nodes[id].cached && self.nodes[id].style.orthogonal == .None && self.nodes[id].mergesMargins == merge &&
+    if (!self.nodes[id].dirty && self.nodes[id].cached &&
+      (self.floatCount == 0 || (self.nodes[id].first == 0 && self.nodes[id].style.floating == .None &&
+        self.nodes[id].vertical.before >= 0)) && self.nodes[id].style.orthogonal == .None && self.nodes[id].mergesMargins == merge &&
       self.nodes[id].cachedWidth == w && self.nodes[id].cachedHeight == h &&
       self.nodes[id].cachedHorizontal.inset == self.nodes[id].horizontal.inset &&
       self.nodes[id].cachedHorizontal.startInset == self.nodes[id].horizontal.startInset &&

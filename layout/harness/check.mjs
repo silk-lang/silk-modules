@@ -112,7 +112,11 @@ function smoke() {
   const items=doc(node(null,{display:'grid',width:80}),
     node(0,{display:'inline',float:'right',height:10}),node(0,{visibility:'collapse',height:12}),node(0,{clear:'both',height:8}));
   assert.deepEqual(invoke(items).result.sources.map(n=>[n.width,n.y,n.height]),[[80,0,30],[80,0,10],[80,10,12],[80,22,8]]);
-  assert.equal(invoke(doc(node(null),node(0,{float:'right'})),true),null);
+  assert.equal(invoke(doc(node(null),node(0,{float:'right'}))).result.sources[1].x,800);
+  const wrapped=invoke(doc(node(null,{width:180}),node(0,{float:'left',width:60,height:30}),
+    node(0,{float:'right',width:50,height:20}),node(0,{float:'left',width:100,height:15}),
+    node(0,{clear:'both',width:20,height:5,marginTop:4}))).result.sources;
+  assert.deepEqual(wrapped.map(s=>[s.x,s.y,s.height]),[[0,0,40],[0,0,30],[130,0,20],[60,20,15],[0,35,5]]);
   const named=doc(node(null,{display:'grid',width:60,gridTemplateColumns:[{names:['left']},20,40],
     gridTemplateRows:[15],gridTemplateAreas:[['first','body']]}),node(0,{gridColumnStart:'body',gridColumnEnd:'body'}));
   assert.equal(invoke(named).result.sources[1].x,20);
