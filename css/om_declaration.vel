@@ -1,0 +1,463 @@
+// Owned CSSOM declarations. Expand into temporary entries and reserve the
+// destination first so shorthand and cssText failures leave the block intact.
+import css.catalog { lookup, Property }
+import css.syntax { Parts }
+import css.style_cursor { oneOf }
+import css.properties { custom, longhand }
+import css.om_descriptors { lower, fontDescriptor, pageDescriptor, content }
+import css.om_text { serialize, widthName, fontValue }
+import css.om_tokens { Scratch }
+import css.om_serialization { number }
+import css.text_style { Font, Context, font }
+import css.animation_property { expand }
+import css.output { Output }
+import css.timing { Curve, List, seconds }
+import css.values { parseLength, Metrics, parseNumber }
+import css.colors { parseColor }
+import css.variables
+import css.scan
+import css_lexer { Limits }
+import std.collections { Vec, ByteBuf }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eqIgnoreAsciiCase as same, eq, startsWith }
+
+pub enum Mode { Style, Keyframe, FontFace, Page, Margin }
+pub enum Error { ReadOnly, DeclarationLimit, OutOfMemory }
+const NONE: usize = ~(usize)0;
+
+owned struct Entry {
+  name: ByteBuf, value: ByteBuf, important: bool, group: str<'static>, original: ByteBuf,
+  pending: bool, serial: usize,
+}
+
+pub owned struct StyleDeclaration {
+  a: AllocRef, entries: Vec<Entry>, mode: Mode, revision: usize, readonly: bool, owner: usize,
+  pub maxDeclarations: usize,
+}
+
+fn problem(e: AllocError) -> Error { return e == .Overflow ? Error.DeclarationLimit : Error.OutOfMemory; }
+fn trim(s: str) -> str {
+  i: usize = 0;
+  end := s.len;
+  while (i < end && scan.space(s[i])) i++;
+  while (end > i && scan.space(s[end-1])) end--;
+  return s[i..end];
+}
+fn wide(s: str) -> bool { return oneOf(s,"inherit initial revert unset revert-layer"); }
+fn box(name: str) -> bool {
+  return oneOf(name,"margin padding inset border-color border-width border-style scroll-margin scroll-padding overflow gap overscroll-behavior");
+}
+fn canonical(key: str, mode: Mode) -> str {
+  if (mode == .FontFace) {
+    names: [12]str = {"font-family","src","font-style","font-weight","font-display","font-width","unicode-range",
+      "ascent-override","descent-override","line-gap-override","size-adjust","font-stretch"};
+    for (i: usize = 0; i < 12; i++) if (same(names[i],key)) return names[i];
+    return "";
+  }
+  if (oneOf(key,"size marks bleed page-orientation")) {
+    if (mode != .Page) return "";
+    if (same(key,"size")) return "size";
+    if (same(key,"marks")) return "marks";
+    if (same(key,"bleed")) return "bleed";
+    return "page-orientation";
+  }
+  if (custom(key)) return key.len > 2 && scan.nameEnd(key,0) == key.len ? key : "";
+  p := match lookup(key) { .Some(v) => v, .None => { return ""; } };
+  k := p.canonical();
+  if (mode == .Keyframe && ((startsWith(k,"animation") && !eq(k,"animation-timing-function")) || startsWith(k,"transition"))) return "";
+  return k;
+}
+fn plain(out: &mut ByteBuf, a: AllocRef, key: str, value: str, mode: Mode) -> Result<bool,AllocError> {
+  if (mode == .FontFace) return fontDescriptor(out,a,key,value);
+  if (mode == .Page && oneOf(key,"size marks bleed page-orientation")) return pageDescriptor(out,key,value);
+  if (custom(key)) return out.pushStr(value.len == 0 ? " " : value);
+  if (value.len == 0) return .Ok(false);
+  if (wide(value)) return lower(out,value);
+  if (variables.next(value,0) != value.len) return out.pushStr(value);
+  if (oneOf(key,"width height min-width min-height max-width max-height")) {
+    if (oneOf(value,"auto min-content max-content fit-content") || (startsWith(key,"max-") && same(value,"none"))) return lower(out,value);
+    metrics := Metrics.viewport(0,0);
+    if (value[0] == '-') return .Ok(false);
+    if let .None = parseLength(value,&metrics) { return .Ok(false); }
+  }
+  if (oneOf(key,"color background-color")) {
+    if (same(value,"currentcolor")) return lower(out,value);
+    if let .None = parseColor(value) { return .Ok(false); }
+    return lower(out,value);
+  }
+  if (oneOf(key,"opacity fill-opacity stroke-opacity") && !startsWith(value,"calc(")) {
+    n := value.len;
+    if (value[n-1] == '%') n--;
+    v := match parseNumber(value[..n]) { .Some(x) => x, .None => { return .Ok(false); } };
+    try number(out,v);
+    if (n != value.len) try out.push('%');
+    return .Ok(true);
+  }
+  if (oneOf(key,"animation-duration animation-delay transition-duration transition-delay animation-timing-function transition-timing-function")) {
+    it := List.make(value);
+    while let .Some(s) = it.next() {
+      if (oneOf(key,"animation-timing-function transition-timing-function")) {
+        if let .None = Curve.parse(s) { return .Ok(false); }
+      } else {
+        n := match seconds(s) { .Some(v) => v, .None => { return .Ok(false); } };
+        if (n < 0 && oneOf(key,"animation-duration transition-duration")) return .Ok(false);
+      }
+    }
+    if (it.invalid) return .Ok(false);
+  }
+  if (oneOf(key,"overflow-x overflow-y") && !oneOf(value,"visible hidden clip scroll auto")) return .Ok(false);
+  if (eq(key,"content")) return content(out,a,value);
+  if (oneOf(key,"font-family font-feature-settings font-variation-settings font-language-override font-style text-shadow "
+      "text-indent font-palette font-variant-alternates text-decoration-line text-underline-position")) {
+    scratch := Scratch.make(a);
+    b := match scratch.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+    context := Context.make();
+    return serialize(out,&b,key,key,&context,false);
+  }
+  return out.pushStr(value);
+}
+
+fn entry(a: AllocRef, key: str, important: bool, group: str<'static>, serial: usize) -> Result<Entry,AllocError> {
+  e: Entry = {try ByteBuf.fromStr(a,key),ByteBuf.new(a),important,group,ByteBuf.new(a),false,serial};
+  return .Ok(e);
+}
+
+fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usize, delta: &mut Vec<Entry>) -> Result<bool,AllocError> {
+  k := p.name;
+  pending := variables.next(value,0) != value.len;
+  if (eq(k,"all") && !wide(value) && !pending) return .Ok(false);
+  special := !wide(value) && !pending;
+  text := special && oneOf(k,"font white-space font-synthesis font-variant text-emphasis text-decoration vertical-align");
+  animation := special && oneOf(k,"animation transition");
+  if (special && box(k)) {
+    parts := match Parts.parse(value) { .Some(v) => v, .None => { return .Ok(false); } };
+    if (parts.count > p.longhandCount) return .Ok(false);
+  }
+  scratch := Scratch.make(a);
+  b := match scratch.lex(text ? value : "",Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+  context := Context.make();
+  parsedFont: Option<Font> = .None;
+  if (text && eq(k,"font")) parsedFont = font(&b,&context);
+  expanded: [8]Output = {};
+  targets: [8]str = {};
+  storage := Vec<u8>.new(a);
+  if (animation) {
+    if (p.longhandCount > 8 || value.len > 16777216) return .Ok(false);
+    size := 6*value.len+16;
+    try storage.pushRepeated(0,size*p.longhandCount);
+    bytes := storage.asMutSlice();
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      targets[i] = p.longhandAt(i);
+      // Equal disjoint segments of the fixed allocation retained until all entries are copied.
+      unsafe {
+        field: &mut [u8] = {.ptr = bytes.ptr+i*size, .len = size};
+        expanded[i].bytes = field;
+      }
+    }
+    if (!expand(value,eq(k,"animation"),targets[..p.longhandCount],expanded[..p.longhandCount])) return .Ok(false);
+  }
+  for (i: usize = 0; i < p.longhandCount; i++) {
+    target := p.longhandAt(i);
+    e := try entry(a,target,important,k,serial);
+    e.pending = pending;
+    if (pending) {}
+    else if (wide(value)) try lower(&mut e.value,value);
+    else if (animation) try e.value.pushBytes(expanded[i].bytes[..expanded[i].used]);
+    else if (text) {
+      if let .Some(f) = parsedFont {
+        if (!try fontValue(&mut e.value,&b,f,target)) return .Ok(false);
+      } else if (!try serialize(&mut e.value,&b,k,target,&context,false)) return .Ok(false);
+    } else {
+      part := eq(k,"marker") ? value : longhand(k,value,target);
+      if (part.len == 0 || !try plain(&mut e.value,a,target,part,.Style)) return .Ok(false);
+    }
+    if (i == 0) {
+      if (text) {
+        if (!try serialize(&mut e.original,&b,k,k,&context,false)) return .Ok(false);
+      } else if (wide(value)) try lower(&mut e.original,value);
+      else try e.original.pushStr(value);
+    }
+    try delta.push(e);
+  }
+  return .Ok(true);
+}
+
+fn pair(out: &mut ByteBuf, values: &[str]) -> Result<bool,AllocError> {
+  n := values.len;
+  if (n == 4 && eq(values[3],values[1])) n--;
+  if (n == 3 && eq(values[2],values[0])) n--;
+  if (n == 2 && eq(values[1],values[0])) n--;
+  for (i: usize = 0; i < n; i++) {
+    if (i != 0) try out.push(' ');
+    try out.pushStr(values[i]);
+  }
+  return .Ok(true);
+}
+
+impl StyleDeclaration {
+  pub fn make(a: AllocRef, mode: Mode) -> Self {
+    s: Self = {.a = a, .entries = Vec<Entry>.new(a), .mode = mode, .owner = NONE, .maxDeclarations = 1000000};
+    return s;
+  }
+  pub fn clone(self: &Self) -> Result<Self,AllocError> {
+    copy := Self.make(self.a,self.mode);
+    copy.maxDeclarations = self.maxDeclarations;
+    copy.revision = self.revision;
+    copy.readonly = self.readonly;
+    copy.owner = self.owner;
+    try copy.entries.reserve(self.length());
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      e := &self.entries.asSlice()[i];
+      v: Entry = {try e.name.clone(self.a),try e.value.clone(self.a),e.important,e.group,
+        try e.original.clone(self.a),e.pending,e.serial};
+      try copy.entries.push(v);
+    }
+    return .Ok(copy);
+  }
+  pub fn length(self: &Self) -> usize { return self.entries.len(); }
+  pub fn item(self: &Self, index: usize) -> str {
+    if (index >= self.length()) return "";
+    return self.entries.asSlice()[index].name.asStr();
+  }
+  pub fn mutationRevision(self: &Self) -> usize { return self.revision; }
+  pub fn setReadOnly(self: &mut Self, enabled: bool) { self.readonly = enabled; }
+  pub fn isReadOnly(self: &Self) -> bool { return self.readonly; }
+  pub fn parentRule(self: &Self) -> usize { return self.owner; }
+  pub fn setParentRule(self: &mut Self, id: usize) { self.owner = id; }
+  fn index(self: &Self, key: str) -> usize {
+    for (i: usize = 0; i < self.entries.len(); i++) if (self.entries.asSlice()[i].name.eqStr(key)) return i;
+    return NONE;
+  }
+  pub fn get(self: &Self, name: str) -> str {
+    i := self.index(canonical(name,self.mode));
+    return i == NONE ? "" : self.entries.asSlice()[i].value.asStr();
+  }
+
+  fn apply(self: &mut Self, key: str, raw: str, important: bool, parsing: bool) -> Result<bool,AllocError> {
+    name := canonical(key,self.mode);
+    if (name.len == 0 || (important && (self.mode == .Keyframe || self.mode == .FontFace))) return .Ok(false);
+    value := custom(name) ? trim(raw) : scan.trim(raw);
+    if (value.len == 0 && !custom(name)) return .Ok(false);
+    serial := self.revision+1;
+    delta := Vec<Entry>.new(self.a);
+    p := lookup(name);
+    if (self.mode != .FontFace && match p { .Some(v) => v.longhandCount > 1, .None => false }) {
+      if let .Some(group) = p {
+        if (!try shorthand(self.a,group,value,important,serial,&mut delta)) return .Ok(false);
+      }
+    } else {
+      e := try entry(self.a,name,important,"",serial);
+      if (!try plain(&mut e.value,self.a,name,value,self.mode)) return .Ok(false);
+      try delta.push(e);
+    }
+    needed: usize = 0;
+    changed := false;
+    for (i: usize = 0; i < delta.len(); i++) {
+      e := &delta.asSlice()[i];
+      pos := self.index(e.name.asStr());
+      if (pos == NONE) { changed = true; needed++; continue; }
+      old := &self.entries.asSlice()[pos];
+      if (parsing && old.important && !important) continue;
+      if (parsing || old.important != important || !old.value.eqStr(e.value.asStr()) ||
+          old.pending != e.pending || (e.pending && !old.original.eqStr(e.original.asStr()))) changed = true;
+    }
+    if (!changed) return .Ok(false);
+    if (self.length()+needed > self.maxDeclarations) return .Err(.Overflow);
+    try self.entries.reserve(needed);
+    for (i := delta.len(); i > 0; i--) {
+      e := &delta.asSlice()[i-1];
+      pos := self.index(e.name.asStr());
+      if (pos == NONE) continue;
+      if (parsing && self.entries.asSlice()[pos].important && !important) { _ := delta.remove(i-1); }
+      else { _ := self.entries.remove(pos); }
+    }
+    try self.entries.append(&mut delta);
+    self.revision = serial;
+    return .Ok(true);
+  }
+
+  pub fn setProperty(self: &mut Self, name: str, value: str, priority: str) -> Result<bool,Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    if (value.len == 0) {
+      old := self.revision;
+      _ := try self.removeProperty(name);
+      return .Ok(old != self.revision);
+    }
+    if (priority.len > 0 && !same(priority,"important")) return .Ok(false);
+    part := scan.segment(value,0,'!',';',false);
+    if (!part.valid || part.end != value.len) return .Ok(false);
+    input := custom(name) ? value : value[..part.contentEnd];
+    return match self.apply(name,input,priority.len != 0,false) { .Ok(v) => .Ok(v), .Err(e) => .Err(problem(e)) };
+  }
+
+  pub fn setCssText(self: &mut Self, source: str) -> Result<bool,Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    next := Self.make(self.a,self.mode);
+    next.maxDeclarations = self.maxDeclarations;
+    next.revision = self.revision;
+    for (i: usize = 0; i < source.len;) {
+      start := scan.skip(source,i);
+      seg := scan.segment(source,start,';',';',false);
+      i = seg.end+1;
+      if (!seg.valid || start >= seg.contentEnd) continue;
+      end := scan.nameEnd(source,start);
+      colon := scan.skip(source,end);
+      if (end == start || colon >= seg.contentEnd || source[colon] != ':') continue;
+      key := source[start..end];
+      value := source[colon+1..seg.end];
+      part := scan.segment(value,0,'!',';',false);
+      if (!part.valid) continue;
+      important := part.end < value.len;
+      if (important && !same(scan.trim(value[part.end+1..]),"important")) continue;
+      raw := custom(key) ? value[..part.end] : value[..part.contentEnd];
+      if let .Err(e) = next.apply(key,raw,important,true) { return .Err(problem(e)); }
+    }
+    self.entries = next.entries;
+    self.revision = next.revision+1;
+    return .Ok(true);
+  }
+  pub fn parse(a: AllocRef, source: str, mode: Mode) -> Result<Self,Error> {
+    block := Self.make(a,mode);
+    try block.setCssText(source);
+    return .Ok(block);
+  }
+
+  pub fn getPropertyPriority(self: &Self, key: str) -> str<'static> {
+    name := canonical(key,self.mode);
+    if let .Some(p) = lookup(name) {
+      if (p.longhandCount > 1) {
+        for (i: usize = 0; i < p.longhandCount; i++) {
+          index := self.index(p.longhandAt(i));
+          if (index == NONE || !self.entries.asSlice()[index].important) return "";
+        }
+        return "important";
+      }
+    }
+    index := self.index(name);
+    return index != NONE && self.entries.asSlice()[index].important ? "important" : "";
+  }
+  fn fontShorthand(self: &Self, out: &mut ByteBuf, p: Property) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      k := p.longhandAt(i);
+      if (oneOf(k,"font-style font-variant-caps font-weight font-width font-size line-height font-family")) continue;
+      if let .Some(q) = lookup(k) {
+        if (!same(self.get(k),q.initial)) return .Ok(false);
+      }
+    }
+    width := self.get("font-width");
+    if let .Some(n) = scan.number(width,0) {
+      if (!eq(width[n.end..],"%")) return .Ok(false);
+      width = widthName(n.value);
+    }
+    if (width.len == 0 || self.get("font-size").len == 0 || self.get("font-family").len == 0) return .Ok(false);
+    names: [4]str = {self.get("font-style"),self.get("font-variant-caps"),self.get("font-weight"),width};
+    for (i: usize = 0; i < 4; i++) {
+      if (names[i].len == 0 || same(names[i],"normal")) continue;
+      try out.pushStr(names[i]);
+      try out.push(' ');
+    }
+    try out.pushStr(self.get("font-size"));
+    line := self.get("line-height");
+    if (line.len > 0 && !same(line,"normal")) { try out.pushStr(" / "); try out.pushStr(line); }
+    try out.push(' ');
+    return out.pushStr(self.get("font-family"));
+  }
+  fn groupValue(self: &Self, out: &mut ByteBuf, p: Property) -> Result<bool,AllocError> {
+    first := self.index(p.longhandAt(0));
+    if (first == NONE) return .Ok(false);
+    initial := &self.entries.asSlice()[first];
+    intact := eq(initial.group,p.name);
+    allEqual := true;
+    values: [4]str = {};
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      index := self.index(p.longhandAt(i));
+      if (index == NONE) return .Ok(false);
+      e := &self.entries.asSlice()[index];
+      if (e.important != initial.important) return .Ok(false);
+      if (e.serial != initial.serial || !eq(e.group,p.name)) intact = false;
+      if (i < 4) values[i] = e.value.asStr();
+      if (!e.value.eqStr(initial.value.asStr())) allEqual = false;
+      if (!e.pending && variables.next(e.value.asStr(),0) != e.value.len()) return .Ok(false);
+      if (!intact && (e.pending || initial.pending)) return .Ok(false);
+    }
+    if (intact && (!box(p.name) || initial.pending)) return out.pushStr(initial.original.asStr());
+    if (allEqual && wide(values[0])) return out.pushStr(values[0]);
+    if (box(p.name) && p.longhandCount <= 4) {
+      for (i: usize = 0; i < p.longhandCount; i++) if (wide(values[i]) || values[i].len == 0) return .Ok(false);
+      return pair(out,values[..p.longhandCount]);
+    }
+    if (eq(p.name,"font")) return self.fontShorthand(out,p);
+    if (eq(p.name,"marker") && allEqual) return out.pushStr(values[0]);
+    return .Ok(false);
+  }
+  pub fn getPropertyValue(self: &Self, key: str) -> Result<ByteBuf,Error> {
+    name := canonical(key,self.mode);
+    out := ByteBuf.new(self.a);
+    if let .Some(p) = lookup(name) {
+      if (p.longhandCount > 1) {
+        if let .Err(e) = self.groupValue(&mut out,p) { return .Err(problem(e)); }
+        return .Ok(out);
+      }
+    }
+    if let .Err(e) = out.pushStr(self.get(name)) { return .Err(problem(e)); }
+    return .Ok(out);
+  }
+  pub fn removeProperty(self: &mut Self, key: str) -> Result<ByteBuf,Error> {
+    if (self.readonly) return .Err(.ReadOnly);
+    result := try self.getPropertyValue(key);
+    name := canonical(key,self.mode);
+    count := self.length();
+    if let .Some(p) = lookup(name) {
+      if (p.longhandCount > 1) {
+        for (i: usize = 0; i < p.longhandCount; i++) {
+          pos := self.index(p.longhandAt(i));
+          if (pos != NONE) { _ := self.entries.remove(pos); }
+        }
+      }
+    }
+    pos := self.index(name);
+    if (pos != NONE) { _ := self.entries.remove(pos); }
+    if (count != self.length()) self.revision++;
+    return .Ok(result);
+  }
+
+  fn render(self: &Self, out: &mut ByteBuf) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < self.entries.len();) {
+      e := &self.entries.asSlice()[i];
+      key := e.name.asStr();
+      value := e.value.asStr();
+      group := ByteBuf.new(self.a);
+      next := i+1;
+      if (!e.original.isEmpty()) {
+        if let .Some(p) = lookup(e.group) {
+          stop := i+p.longhandCount;
+          contiguous := stop <= self.length();
+          if (contiguous) {
+            for (j := i+1; j < stop; j++) {
+              if (self.entries.asSlice()[j].serial != e.serial) { contiguous = false; break; }
+            }
+          }
+          if (contiguous && try self.groupValue(&mut group,p)) {
+            key = e.group;
+            value = group.asStr();
+            next = stop;
+          }
+        }
+      }
+      if (i != 0) try out.push(' ');
+      try out.pushStr(key);
+      try out.pushStr(": ");
+      if (!(custom(key) && eq(value," "))) try out.pushStr(value);
+      if (e.important) try out.pushStr(" !important");
+      try out.push(';');
+      i = next;
+    }
+    return .Ok(true);
+  }
+  pub fn cssText(self: &Self) -> Result<ByteBuf,Error> {
+    out := ByteBuf.new(self.a);
+    if let .Err(e) = self.render(&mut out) { return .Err(problem(e)); }
+    return .Ok(out);
+  }
+}
