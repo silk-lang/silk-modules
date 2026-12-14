@@ -1,0 +1,241 @@
+// Device-space path coverage from ui_scene/src/path_cache.silk. The caller
+// changes id when geometry changes. Translation snaps only for named paths.
+import graphics.ui_scene { Scene, Background, ContentMask, Bounds }
+import graphics.geometry as g { Rect, Transform }
+import graphics.projective { GeometryError }
+import graphics.vector_path { VectorPath }
+import graphics.stroke_projective { Stroke, Stroker }
+import graphics.strips { Rasterizer, Coverage, NONZERO }
+import graphics.flatten { Line, TOLERANCE, fillClipped }
+import graphics.math { min, max }
+import std.math { floor, ceil }
+import std.num { f64ToBits }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+
+pub struct Key {
+  pub id: u64, pub xx: u64, pub yx: u64, pub xy: u64, pub yy: u64,
+  pub sx: u8, pub sy: u8, pub rule: u8, pub stroke: u64,
+}
+
+fn mix(h: u64, v: u64) -> u64 { return (h ^ v)*1099511628211ULL; }
+
+pub fn strokeHash(s: &Stroke) -> u64 {
+  h := mix(f64ToBits(s.width),f64ToBits(s.miterLimit));
+  h = mix(h,(u64)s.join*256+(u64)s.cap);
+  h = mix(h,f64ToBits(s.dashOffset));
+  dashes := s.dashArray();
+  for (i: usize = 0; i < dashes.len; i++) h = mix(h,f64ToBits(dashes[i]));
+  return h | 1;
+}
+
+fn fraction(x: f64) -> u8 { return (u8)floor((x-floor(x))*4.0+0.5)%4; }
+fn origin(x: f64) -> f64 { return floor(x+0.125); }
+
+pub fn makeFillKey(id: u64, t: Transform, rule: u8) -> Key {
+  k: Key = {id,f64ToBits(t.xx),f64ToBits(t.yx),f64ToBits(t.xy),f64ToBits(t.yy),
+    fraction(t.dx),fraction(t.dy),rule,0};
+  return k;
+}
+
+pub fn makeStrokeKey(id: u64, t: Transform, style: &Stroke) -> Key {
+  k := makeFillKey(id,t,NONZERO);
+  k.stroke = strokeHash(style);
+  return k;
+}
+
+pub owned struct PreRasterPath {
+  pub cacheable: bool,
+  key: Key,
+  bounds: Bounds,
+  alpha: Vec<u8>,
+  used: u64,
+}
+
+// Scene.pathCoverage consumes dense A8. Convert the vector strips once,
+// walking each run directly instead of doing a sparse lookup per pixel.
+fn expand(c: &Coverage, bytes: &mut [u8]) {
+  w := (usize)c.width();
+  fills := c.fills();
+  for (i: usize = 0; i < fills.len; i++) {
+    f := fills[i];
+    for (y := f.y; y < f.y+4 && y < c.height(); y++) {
+      for (x := f.x; x < f.x+f.width; x++) bytes[(usize)y*w+x] = 255;
+    }
+  }
+  strips := c.strips();
+  a := c.alphas();
+  for (i: usize = 0; i < strips.len; i++) {
+    s := strips[i];
+    for (x := s.x; x < s.x+s.width; x++) {
+      for (y := s.y; y < s.y+4 && y < c.height(); y++) {
+        bytes[(usize)y*w+x] = a[s.alphaOffset+(x-s.x)*4+(y-s.y)];
+      }
+    }
+  }
+}
+
+fn prepare(a: AllocRef, key: Key, path: &VectorPath, t: Transform, clip: Rect,
+    cached: bool) -> Result<PreRasterPath,GeometryError> {
+  result: PreRasterPath = { .key = key, .cacheable = cached, .alpha = Vec<u8>.new(a) };
+  if (cached) {
+    t.dx = (f64)key.sx*0.25;
+    t.dy = (f64)key.sy*0.25;
+    clip = (Rect){-1048576,-1048576,1048576,1048576};
+  }
+  if (clip.xMin >= clip.xMax || clip.yMin >= clip.yMax) return .Ok(result);
+  lines := Vec<Line>.new(a);
+  try fillClipped(path,t,clip,TOLERANCE,&mut lines);
+  if (lines.len() == 0) return .Ok(result);
+  x0 := clip.xMax;
+  x1 := clip.xMin;
+  y0 := clip.yMax;
+  y1 := clip.yMin;
+  data := lines.asMutSlice();
+  for (i: usize = 0; i < data.len; i++) {
+    l := data[i];
+    x0 = min(x0,min(l.x0,l.x1));
+    x1 = max(x1,max(l.x0,l.x1));
+    y0 = min(y0,min(l.y0,l.y1));
+    y1 = max(y1,max(l.y0,l.y1));
+  }
+  x0 = floor(x0);
+  y0 = floor(y0);
+  width := ceil(x1)-x0;
+  height := ceil(y1)-y0;
+  if (width <= 0 || height <= 0) return .Ok(result);
+  if (cached && (width*height > 16777216 || width >= 1048576 || height >= 1048576)) {
+    result.cacheable = false;
+    return .Ok(result);
+  }
+  if (width*height > 67108864) return .Err(.NumericLimit);
+  for (i: usize = 0; i < data.len; i++) {
+    data[i].x0 -= (f32)x0;
+    data[i].x1 -= (f32)x0;
+    data[i].y0 -= (f32)y0;
+    data[i].y1 -= (f32)y0;
+  }
+  cover := Coverage.make(a,(u32)width,(u32)height);
+  raster := Rasterizer.make(a);
+  try raster.fillPolylines(data,key.rule,&mut cover);
+  result.alpha = match Vec<u8>.zeroed(a,(usize)width*(usize)height) {
+    .Ok(v) => v, .Err(_) => { return .Err(.Allocation); },
+  };
+  expand(&cover,result.alpha.asMutSlice());
+  result.bounds = Bounds.rect((f32)x0,(f32)y0,(f32)width,(f32)height);
+  return .Ok(result);
+}
+
+fn build(a: AllocRef, k: Key, path: &VectorPath, t: Transform, style: Option<&Stroke>,
+    clip: Rect, cached: bool) -> Result<PreRasterPath,GeometryError> {
+  match style {
+    .None => { return prepare(a,k,path,t,clip,cached); },
+    .Some(s) => {
+      stroker := Stroker.make(a);
+      outline := VectorPath.make(a);
+      try stroker.stroke(path,s,t,TOLERANCE,&mut outline);
+      return prepare(a,k,&outline,t,clip,cached);
+    },
+  }
+}
+
+// May be run on a worker. The allocator must outlive the receiving cache.
+pub fn rasterizeWork(a: AllocRef, k: Key, path: &VectorPath, t: Transform,
+    style: Option<&Stroke>) -> Result<PreRasterPath,GeometryError> {
+  empty: Rect = {};
+  return build(a,k,path,t,style,empty,true);
+}
+
+fn emit(e: &PreRasterPath, scene: &mut Scene, t: Transform, paint: Background,
+    mask: ContentMask) -> Result<u32,GeometryError> {
+  bounds := e.bounds;
+  if (e.cacheable) bounds = Bounds.rect((f32)(origin(t.dx)+bounds.xMin),
+    (f32)(origin(t.dy)+bounds.yMin),bounds.width(),bounds.height());
+  return match scene.pathCoverage(bounds,mask,paint,e.alpha.asSlice()) {
+    .Ok(order) => .Ok(order), .Err(_) => .Err(.Allocation),
+  };
+}
+
+pub owned struct PathCache {
+  a: AllocRef,
+  index: HashMap<Key,usize>,
+  entries: Vec<PreRasterPath>,
+  frameNumber: u64, hitCount: u64, missCount: u64,
+}
+
+impl PathCache {
+  pub fn make(a: AllocRef) -> Self {
+    cache: Self = {a,HashMap<Key,usize>.new(a),Vec<PreRasterPath>.new(a),0,0,0};
+    return cache;
+  }
+  pub fn length(self: &Self) -> usize { return self.entries.len(); }
+  pub fn hits(self: &Self) -> u64 { return self.hitCount; }
+  pub fn misses(self: &Self) -> u64 { return self.missCount; }
+  pub fn frame(self: &Self) -> u64 { return self.frameNumber; }
+  pub fn isCached(self: &Self, key: Key) -> bool { return self.index.contains(&key); }
+
+  pub fn beginFrame(self: &mut Self) {
+    self.frameNumber++;
+    i: usize = 0;
+    while (i < self.entries.len()) {
+      if (self.frameNumber-self.entries.asSlice()[i].used <= 2) { i++; continue; }
+      key := self.entries.asSlice()[i].key;
+      _ := self.index.remove(&key);
+      _ := self.entries.swapRemove(i);
+      if (i < self.entries.len()) {
+        moved := self.entries.asSlice()[i].key;
+        match self.index.getMut(&moved) { .Some(p) => { *p = i; }, .None => {} };
+      }
+    }
+  }
+
+  pub fn insertPreRasterized(self: &mut Self, pre: PreRasterPath) -> Result<bool,GeometryError> {
+    if (!pre.cacheable || pre.key.id == 0 || self.isCached(pre.key)) return .Ok(false);
+    pre.used = self.frameNumber;
+    key := pre.key;
+    slot := self.entries.len();
+    match self.entries.push(pre) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } };
+    match self.index.insert(key,slot) {
+      .Ok(_) => {}, .Err(_) => { _ := self.entries.pop(); return .Err(.Allocation); },
+    };
+    self.missCount++;
+    return .Ok(true);
+  }
+
+  fn draw(self: &mut Self, scene: &mut Scene, key: Key, path: &VectorPath, t: Transform,
+      style: Option<&Stroke>, paint: Background, mask: ContentMask) -> Result<u32,GeometryError> {
+    if (!g.isFiniteTransform(t)) return .Err(.InvalidInput);
+    if (key.id != 0) {
+      match self.index.get(&key) {
+        .Some(slot) => {
+          self.hitCount++;
+          self.entries.asMutSlice()[*slot].used = self.frameNumber;
+          return emit(&self.entries.asSlice()[*slot],scene,t,paint,mask);
+        },
+        .None => {},
+      };
+      pre := try rasterizeWork(self.a,key,path,t,style);
+      if (pre.cacheable) {
+        slot := self.entries.len();
+        if (!(try self.insertPreRasterized(pre))) return .Err(.InvalidInput);
+        return emit(&self.entries.asSlice()[slot],scene,t,paint,mask);
+      }
+    }
+    self.missCount++;
+    b := mask.bounds;
+    clip: Rect = {floor(b.xMin),floor(b.yMin),ceil(b.xMax),ceil(b.yMax)};
+    uncached := try build(self.a,key,path,t,style,clip,false);
+    return emit(&uncached,scene,t,paint,mask);
+  }
+
+  pub fn fill(self: &mut Self, scene: &mut Scene, id: u64, path: &VectorPath, t: Transform,
+      rule: u8, paint: Background, mask: ContentMask) -> Result<u32,GeometryError> {
+    return self.draw(scene,makeFillKey(id,t,rule),path,t,.None,paint,mask);
+  }
+
+  pub fn stroke(self: &mut Self, scene: &mut Scene, id: u64, path: &VectorPath, style: &Stroke,
+      t: Transform, paint: Background, mask: ContentMask) -> Result<u32,GeometryError> {
+    return self.draw(scene,makeStrokeKey(id,t,style),path,t,.Some(style),paint,mask);
+  }
+}

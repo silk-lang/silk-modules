@@ -112,3 +112,19 @@ or a displacement table and pass the affected region to the bounded variants.
 The [check map](../porting/checks.csv) includes all 177 named tests in
 the pinned Silk vector sources. Hardware and performance coverage remains
 workload-specific.
+
+## Retained scene paths and gradients
+
+`PathCache.make(alloc)` records rasterized coverage by geometry id,
+linear transform, quarter-pixel translation and fill rule or stroke.
+Call `beginFrame` once per frame. Change the id whenever the path changes.
+An id of zero requests an uncached draw clipped to the current mask.
+`rasterizeWork` and `insertPreRasterized` support preparing paths outside
+the draw loop. Entries store a dense 8-bit coverage mask. Memory costs can
+differ from Silk's sparse strips. See the [cache tests](path_cache_tests.vel).
+
+The [gradient adapter](scene_gradients.vel) interpolates CSS colors before
+submitting ordinary stops to the scene. The [override API](scene_properties.vel)
+supports affine layer transforms, masks, scroll positions and effects.
+[CPU checks](scene_cpu_tests.vel) exercise their interaction with sprites,
+paths, shadows, borders, filters and gradient fills.
