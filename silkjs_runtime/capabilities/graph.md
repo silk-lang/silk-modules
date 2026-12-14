@@ -7,9 +7,10 @@
 | embed_smoke | silkjs_runtime |
 | silkjs_runtime | silkjs, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs |  |
-| silkjs_url | silkjs |
+| silkjs_url | silkjs, web_url |
 | silkjs_clone | silkjs |
 | silkjs_blob | silkjs |
+| web_url |  |
 
 ## embed_smoke_wamr
 
@@ -28,10 +29,11 @@
 | silkjs_crypto | silkjs |
 | silkjs_h2 | silkjs |
 | silkjs_sqlite | sqlite, silkjs |
-| silkjs_url | silkjs |
+| silkjs_url | silkjs, web_url |
 | silkjs_clone | silkjs |
 | silkjs_blob | silkjs |
 | sqlite |  |
+| web_url |  |
 
 ## silkjs
 
@@ -42,10 +44,11 @@
 | silkjs_pm_network | silkjs_pm |
 | silkjs |  |
 | silkjs_sqlite | sqlite, silkjs |
-| silkjs_url | silkjs |
+| silkjs_url | silkjs, web_url |
 | silkjs_clone | silkjs |
 | silkjs_blob | silkjs |
 | sqlite |  |
+| web_url |  |
 
 ## silkjs-vel
 
@@ -60,10 +63,11 @@
 | silkjs_pm |  |
 | silkjs_pm_network | silkjs_pm |
 | silkjs_sqlite | sqlite, silkjs |
-| silkjs_url | silkjs |
+| silkjs_url | silkjs, web_url |
 | silkjs_clone | silkjs |
 | silkjs_blob | silkjs |
 | sqlite |  |
+| web_url |  |
 
 ## silkjs-vel-http
 
@@ -87,10 +91,11 @@
 | silkjs_h2 | silkjs |
 | native_compression | compression |
 | silkjs_sqlite | sqlite, silkjs |
-| silkjs_url | silkjs |
+| silkjs_url | silkjs, web_url |
 | silkjs_clone | silkjs |
 | silkjs_blob | silkjs |
 | sqlite |  |
+| web_url |  |
 | compression |  |
 
 ## silkjs-native
@@ -114,8 +119,9 @@
 | silkjs_h2 | silkjs |
 | native_compression | compression |
 | silkjs_sqlite | sqlite, silkjs |
-| silkjs_url | silkjs |
+| silkjs_url | silkjs, web_url |
 | silkjs_clone | silkjs |
 | silkjs_blob | silkjs |
 | sqlite |  |
+| web_url |  |
 | compression |  |
