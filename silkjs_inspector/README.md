@@ -39,3 +39,11 @@ The runtime retains loaded script text, compiled debugger expressions, contexts 
 Other gaps include the remote CDP transport, inspector CLI startup flags, execution suspension across turns, stepping, conditional breakpoints, async stack traces, worker routing, CPU and heap profiling, automatic console interception and the remaining CDP domains. Generated CommonJS factories and shared runtime bootstrap functions have no independent source records.
 
 [tests.py](tests.py) verifies the SHA-256 digest of each supplied upstream fixture. It adapts inspector-smoke.cjs by removing the worker import, worker-only code and worker routing assertions. All other main-thread assertions remain, covering context publication, cache restoration, five breakpoint bindings and nested evaluation in a paused function. For inspector-builtin-source-smoke.cjs the test loads twenty supported ESM wrappers instead of requiring unavailable modules and constructing URLSearchParams. It retains the original minimum script count and source checks. Without `--upstream` the local session test runs alone. The native CLI matrix accepts `SILKJS_RUNTIME_TESTS` to include both adaptations.
+
+Restricted evaluation in `Runtime.evaluate`, `Debugger.evaluateOnCallFrame`
+and `Runtime.callFunctionOn` checks executed instructions and native calls.
+It can read live sandbox bindings, call a getter, use lexical `eval` and
+write to temporary arrays and objects. Assigning to existing objects or
+captured slots, proxy dispatch and unclassified host calls abort evaluation
+before the operation. The caller receives ordinary guest exceptions separately.
+Use trusted expressions as described above. This check does not isolate the VM.
