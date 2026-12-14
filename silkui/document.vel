@@ -2,22 +2,33 @@
 // used by its text painter, in reading order. Moving a scrollport never
 // invalidates the geometry. IDs are checked against the tree generation.
 import silkui { Tree, NodeKind, UserSelect, NONE }
-import silkui.visual { Lines }
+import silkui.visual { Lines, Pieces }
 import silkui.edit { previousGrapheme }
 import silkui.event as ev
 import std.text { eq }
 import std.text.segmentation { nextGrapheme }
 import std.collections.vec { Vec }
+import std.collections.slice { sortBy }
+import std.mem.ops { Ordering }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
+pub enum SelectionOrder : u8 { Tree, Visual }
 pub struct Position { pub node: u32, pub offset: usize }
 pub struct Range { pub anchor: Position, pub focus: Position }
 
 owned struct Run {
   id: u32, generation: u64, breaks: u8,
   lines: Lines,
+  ordinal: usize, left: f32, top: f32,
+}
+
+fn compareRuns(a: &Run, b: &Run) -> Ordering {
+  if (a.top!=b.top) return a.top<b.top ? Ordering.Less : Ordering.Greater;
+  if (a.left!=b.left) return a.left<b.left ? Ordering.Less : Ordering.Greater;
+  if (a.ordinal==b.ordinal) return .Equal;
+  return a.ordinal<b.ordinal ? Ordering.Less : Ordering.Greater;
 }
 
 fn selectMode(tree: &Tree, id: u32) -> UserSelect {
@@ -52,6 +63,11 @@ pub owned struct Document {
   start: Position, end: Position,
   aGeneration: u64, fGeneration: u64,
   pub dragging: bool,
+  port: u32,
+  portGeneration: u64,
+  speed: f32,
+  x: f32, y: f32,
+  last: f64,
   clicks: u32,
   terminal: bool,
   preferredX: f32,
@@ -88,15 +104,90 @@ impl Document {
   }
 
   pub fn clear(self: &mut Self) {
-    self.dragging = false;
+    self.stopDrag();
     self.selected.anchor.node = NONE;
     self.selected.focus.node = NONE;
+  }
+
+  pub fn stopDrag(self: &mut Self) {
+    self.dragging = false;
+    self.port = NONE;
+    self.last = -1;
+  }
+  pub fn scrolling(self: &Self) -> bool { return self.dragging && self.port != NONE; }
+
+  fn follow(self: &mut Self, tree: &Tree, x: f32, y: f32) {
+    from := self.port;
+    self.port = NONE;
+    self.x=x;
+    self.y=y;
+    for (p:=self.start.node; p!=NONE;) {
+      n := match tree.view(p) { .Some(v)=>v,.None=>{return;} };
+      if (n.scroll.overflow.scrollY && n.scroll.maxY>0) {
+        b := match tree.bounds(p) { .Some(v)=>v,.None=>{return;} };
+        distance := y<b.y ? y-b.y : (y>b.y+b.height ? y-b.y-b.height : 0);
+        if ((distance<0 && n.scroll.y>0) || (distance>0 && n.scroll.y<n.scroll.maxY)) {
+          self.port=p;
+          self.portGeneration=n.generation;
+          self.speed=distance < -90 ? -900 : (distance > 90 ? 900 : distance*10);
+          if (p!=from) self.last=-1;
+          return;
+        }
+      }
+      p=n.parent;
+    }
+  }
+
+  pub fn advance(self: &mut Self, tree: &mut Tree, time: f64) -> u32 {
+    if (!self.scrolling() || !tree.ready()) return NONE;
+    port := self.port;
+    self.port=NONE;
+    n := match tree.view(port) { .Some(v)=>v,.None=>{return NONE;} };
+    if (n.generation!=self.portGeneration || !tree.within(self.start.node,port)) return NONE;
+    dt := self.last<0 ? 1.0/60.0 : time-self.last;
+    if (dt<=0) { self.port=port; return NONE; }
+    self.last=time;
+    delta := self.speed*(f32)(dt>0.05 ? 0.05 : dt);
+    x := self.x;
+    y := self.y;
+    scroll := n.scroll;
+    if (tree.scrollTo(port,scroll.x,scroll.y+delta)!=.Ok) return NONE;
+    self.port=port;
+    _ := self.pointer(tree,NONE,x,y,0,false,true);
+    return port;
   }
 
   fn index(self: &Self, id: u32) -> usize {
     if (id >= self.indices.len()) return self.count;
     i := self.indices.asSlice()[id];
     return i < self.count && self.runs.asSlice()[i].id == id ? i : self.count;
+  }
+
+  // Reorder only on explicit request after layout. Exact ties remain
+  // in tree order. No sorting or extra allocation occurs during dragging.
+  pub fn setOrder(self: &mut Self, tree: &Tree, order: SelectionOrder) -> bool {
+    if (!tree.ready()) return false;
+    seen: usize=0;
+    for (id:=tree.root(); id!=NONE; id=tree.nextInTree(id)) {
+      i := self.index(id);
+      if (i==self.count) continue;
+      n := match tree.view(id) { .Some(v)=>v,.None=>{return false;} };
+      run := &mut self.runs.asMutSlice()[i];
+      if (run.generation!=n.generation) return false;
+      run.ordinal=seen;
+      run.left=0;
+      run.top=0;
+      if (order==.Visual) {
+        box := match tree.bounds(id) { .Some(v)=>v,.None=>{return false;} };
+        run.left=box.x;
+        run.top=box.y;
+      }
+      seen++;
+    }
+    if (seen!=self.count) return false;
+    sortBy<Run>(self.runs.asMutSlice()[..seen],compareRuns);
+    for (i: usize=0; i<seen; i++) self.indices.asMutSlice()[self.runs.asSlice()[i].id]=i;
+    return true;
   }
 
   pub fn writeWidths(self: &Self, tree: &Tree, id: u32, out: &mut Vec<f32>) -> Result<bool,AllocError> {
@@ -137,6 +228,23 @@ impl Document {
 
   fn before(self: &Self, a: Position, b: Position) -> bool {
     return a.node == b.node ? a.offset < b.offset : self.index(a.node) < self.index(b.node);
+  }
+
+  pub fn pieces(self: &Self, tree: &Tree, id: u32) -> Option<Pieces> {
+    i := self.index(id);
+    if (i==self.count) return .None;
+    range := match self.selection(tree) { .Some(v)=>v,.None=>{return .None;} };
+    forward := self.before(range.anchor,range.focus);
+    first := forward ? range.anchor : range.focus;
+    last := forward ? range.focus : range.anchor;
+    if (i<self.index(first.node) || i>self.index(last.node)) return .None;
+    run := &self.runs.asSlice()[i];
+    n := match tree.view(id) { .Some(v)=>v,.None=>{return .None;} };
+    if (n.generation!=run.generation || !run.lines.valid(n.valueVersion) || selectMode(tree,id)==.None) return .None;
+    start := id==first.node ? first.offset : 0;
+    end := id==last.node ? last.offset : n.value.len;
+    if (start>=end) return .None;
+    return .Some(Pieces.make(&run.lines,start,end));
   }
 
   pub fn copy(self: &Self, tree: &Tree, out: &mut ByteBuf) -> Result<bool,AllocError> {
@@ -187,6 +295,15 @@ impl Document {
   pub fn pointer(self: &mut Self, tree: &Tree, target: u32, x: f32, y: f32, clicks: u32,
       shift: bool, drag: bool) -> bool {
     if (drag && !self.dragging) return false;
+    if (drag) {
+      self.follow(tree,x,y);
+      if (self.port!=NONE) {
+        if let .Some(box) = tree.bounds(self.port) {
+          if (y<box.y) y=box.y;
+          if (y>=box.y+box.height) y=box.y+box.height-0.01;
+        }
+      }
+    }
     at := match self.hit(tree,target,x,y,drag) {
       .Some(v) => v, .None => { if (!drag) self.clear(); return false; },
     };

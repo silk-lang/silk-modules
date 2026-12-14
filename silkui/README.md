@@ -194,3 +194,9 @@ flag and opacity for the caller's text and paint code.
 `direct.apply` reports a zero-based mutation index and leaves preceding
 successful operations in place. `direct.event` turns a runtime record
 into a tagged event. Its strings borrow the runtime until `clear`.
+
+Use `document.setOrder(&tree, .Visual)` after layout for horizontal reading
+order by row and column. `.Tree` restores DOM order. Use
+`silkui.paint.renderSelection` to paint a highlight under the glyph masks.
+Drags outside a vertical scrollport request frames through
+`runtime.animating()` and scroll on `runtime.advance`.
