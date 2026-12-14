@@ -93,7 +93,12 @@ nesting and storage budgets. Storage is counted in bytes for token offsets.
 `parseComponents` retains the source color space and floating channels.
 `convertColor` transforms sRGB and its linear form, Display P3 and its
 linear form, Adobe RGB, ProPhoto RGB, Rec. 2020, XYZ D50 and D65,
-Lab, LCH, Oklab and Oklch. Use `toSrgb` at display time for the CSS
+HSL, HWB, Lab, LCH, Oklab and Oklch. HSL and HWB use degrees for hue
+and percentages for the other two components. Conversion treats missing
+channels as zero and preserves the missing bits for analogous components.
+For example, HSL saturation corresponds to LCH chroma. Mixing borrows a
+powerless hue after conversion and preserves an explicitly supplied hue
+when the color already uses the interpolation space. Use `toSrgb` at display time for the CSS
 Color 4 local MINDE gamut mapping. See the [numerical checks](space_tests.vel).
 
 ## Nested rules
@@ -116,7 +121,7 @@ Pass `sheet.apply(&mut cascade, path, priority, &conditions, &mut layers)` the s
 
 `registrations(source, &media, &mut slots)` collects active `@property` definitions and returns the occupied length. Supported syntax descriptors are universal, length, length-percentage, percentage, number, angle and color. Call `cascade.variableScope(slots[..count], parentValues)` with a slice of `Declaration` containing the parent’s already computed custom properties. Keep those slices alive with the cascade. `clear()` retains this scope.
 
-Use `resolve` for scoped lookup, including registered defaults, inheritance, cycles, and layer rollback after substitution. `get` and `raw` still read the local cascade. The result uses CSS text and may require subsequent numeric or color conversion. `parseComponents` exposes floating channels in the interpolation space, with `r`, `g`, `b` in written order and a four-bit `missing` mask. `convertColor` transforms sRGB, linear sRGB, Lab, LCH, OKLab and OKLCH coordinates. Packing into sRGB clips channels outside the gamut.
+Use `resolve` for scoped lookup, including registered defaults, inheritance, cycles, and layer rollback after substitution. `get` and `raw` still read the local cascade. The result uses CSS text and may require subsequent numeric or color conversion. `parseComponents` exposes floating channels in the interpolation space, with `r`, `g`, `b` in written order and a four-bit `missing` mask.
 
 ## Grid track storage
 
@@ -168,7 +173,7 @@ inherited lines after the other names, possibly zero repetitions.
 
 This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Functional lists support complex selectors on the supplied path. Inside `:has()`, functional arguments use compound lists. Class and ID escapes decode up to 1,024 UTF-8 bytes. Pseudo-element arms never match ordinary elements. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. Escaped attribute names, full shadow tree traversal and stylesheet imports remain incomplete.
 
-The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter resolves lengths with horizontal writing metrics. [WritingAxes](../layout/README.md#writing-modes) converts a homogeneous formatting context for vertical or sideways layout. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. Missing-component propagation across unrelated spaces is partial. System color roles need a host-supplied palette.
+The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter resolves lengths with horizontal writing metrics. [WritingAxes](../layout/README.md#writing-modes) converts a homogeneous formatting context for vertical or sideways layout. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. System color roles need a host-supplied palette.
 
 ## Verification
 
@@ -294,14 +299,12 @@ retain tokens. To avoid parsing a contextual color on every change, call
 each new current color. The program borrows only its operation array and
 folds constant mixes. `evaluateWithPalette` takes the host's colors indexed
 by `SystemColor`. Relative color channel expressions can use up to 64
-instructions each. Direct parsing reserves 272 operations. Compiled
+instructions each. Direct parsing tries 24 operations for short inputs and supports up to 272 operations. Compiled
 programs use caller storage. `encode` and `decode` use the Vel-specific
 VCP1 format. Legacy SILKCSS color tables can be converted directly with
 `cssSheetColors.toPostfix` and `fromPostfix`. Both conversions take
 caller-owned storage. `ColorProgramStore.load` and `loadTree` retain an
-independent copy for later palette and current-color changes. VCP1 mix
-space tags 13 and 14 support HSL and HWB. Older readers cannot consume
-these two interpolation modes. See the [round-trip examples](sheet_colors_tests.vel).
+independent copy for later palette and current-color changes. VCP1 uses color space tags 13 and 14 for HSL and HWB in both literals and mixes. Existing VCP1 data remains readable. Older readers may reject programs using these tags. See the [round-trip examples](sheet_colors_tests.vel).
 
 ## Computed property values
 

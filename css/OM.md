@@ -55,6 +55,13 @@ accepts caller-owned lexer storage. Static matching is available as a separate
 operation since dynamic states, pseudo-elements and unresolved nesting may be
 valid without matching the current element.
 
+Use `css.om_document.Documents` to associate sheets with document or
+shadow roots. A root created with `createRoot(document)` can also adopt
+constructed sheets from the same document. `styleSheets`,
+`adoptedStyleSheets` and `finalStyleSheets` return live collection handles.
+Pass the owning store back to each handle's `length` and `item`. See
+[document collection tests](om_document_tests.vel).
+
 ## Typed values
 
 `css.typed_om.StylePropertyMap` provides a mutable view over a declaration block. `getAll` and `StyleValues.parseAll` iterate comma-separated lists for 24 properties. A value containing variables stays together. `reify` distinguishes units, math, colors, keywords and unparsed text. `UnparsedValue.next` exposes text and variable segments with optional fallback source.
@@ -63,7 +70,27 @@ valid without matching the current element.
 
 ## Borrowed store limits
 
-Property validation is partial. Thirteen pair and box shorthands expand into individual entries. Others remain authored values. Serialization preserves most source spelling. Rule insertion checks structure and leaves selector matching to the cascade. Nested rule mutation, specialized at-rule objects, document bindings, automatic owner updates and asynchronous scheduling remain outside this API. Typed values lack computed-style bindings, image and transform objects, a persistent math expression tree and general symbolic simplification. Numeric constructors limit magnitudes to 10¹⁰⁰.
+Property validation is partial. Thirteen pair and box shorthands expand into individual entries. Others remain authored values. Serialization preserves most source spelling. Rule insertion checks structure and leaves selector matching to the cascade. Nested rule mutation, specialized at-rule objects, document bindings, automatic owner updates and asynchronous scheduling remain outside this API. Numeric constructors limit magnitudes to 10¹⁰⁰.
+
+## Owned typed values
+
+For editable values with retained numeric expressions, use
+`css.typed_values.StyleValues.make(allocator)`. Its `parse` and `parseAll`
+methods return values referencing the store's numeric and unparsed
+entries. Keep that store alive across edits. Values include keywords,
+numbers, colors, transforms, image text and unparsed declarations.
+
+Create a live `css.style_map.StylePropertyMap` with `forDeclaration` or
+`forInline`. Pass the value store when reading or writing entries. The
+inline version updates the owner's serialized style attribute after
+successful edits. See [typed value tests](typed_value_tests.vel).
+
+`css.typed_color.CSSColorValue` retains numeric components, units and
+`none`. Use `absolute` to inspect coordinates, `to` to obtain another
+color space and `serialize` to write CSS. The same conversion code handles
+Typed OM, CSS color functions and compiled colors, including analogous
+missing components across 15 color spaces. See
+[typed color tests](typed_color_tests.vel).
 
 ## Geometry and views
 
