@@ -95,11 +95,11 @@ export class Calls {
 
 // silkui.role.Role in protocol order. First supported token wins.
 const roles = 'none generic button link checkbox radio textbox heading paragraph list listitem image dialog menu menuitem tab tablist tabpanel toolbar navigation main form group slider switch listbox option tooltip alert alertdialog status log timer progressbar separator combobox searchbox spinbutton table rowgroup row cell columnheader rowheader grid gridcell tree treegrid treeitem menubar menuitemcheckbox menuitemradio radiogroup region banner contentinfo complementary search article figure document application note scrollbar feed meter'.split(' ');
-export function roleOf(value) {
+export function roleOf(value, unknown = 0) {
   for (const token of value.split(/\s+/)) {
     if (token === 'presentation') return 0;
     const index = roles.indexOf(token);
     if (index >= 0) return index;
   }
-  return 0;
+  return unknown;
 }

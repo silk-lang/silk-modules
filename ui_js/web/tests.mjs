@@ -60,10 +60,17 @@ registerHooks({resolve(specifier, context, next) {
   ui.setText(2,'héllo');
   ui.attribute(1,'role','nope button');
   ui.attribute(1,'tabIndex',3);
+  ui.attribute(2,'role','nothing');
+  ui.keyframe(0,'opacity: 0');
+  ui.keyframes('fade');
   ui.attribute(1,'class','panel');
   ui.style(1,'width:120px;height:40px',0);
   assert.deepEqual(host.frame()[1].slice(0,4),[0,0,120,40]);
   assert.equal(host.nodes.get(2).text,'héllo');
+  assert.equal(host.guest.tabIndex(host.slot(1)),3);
+  assert.deepEqual(host.unknownRoles,['nothing']);
+  assert.equal(host.pendingFrames.length,0);
+  assert.equal(host.keyframes.get('fade')[0].declarations.opacity,'0');
   ui.clearStyle(1,0);
   host.setCSS('.panel {width:123px; height:41px; color:red}');
   assert.deepEqual(host.frame()[1].slice(0,4),[0,0,123,41]);
@@ -77,8 +84,12 @@ registerHooks({resolve(specifier, context, next) {
   host.calls.u32(640);
   host.calls.u32(400);
   host.calls.byte(1);
+  assert.deepEqual(host.frame()[3].slice(2,4),[640,400]);
+  const surface = host.nodes.get(3).surfaceInfo;
+  assert.deepEqual(surface,{surface:7,width:640,height:400,opaque:true});
   host.calls.op(34,host.slot(3));
   assert.equal(host.frame()[3][3],400);
+  assert.equal(host.nodes.get(3).surfaceInfo,surface);
   const bytes = ui.memoryUsage();
   const text = 'x'.repeat(256 * 1024);
   for (let i=0;i<20;i++) {

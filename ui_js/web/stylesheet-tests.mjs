@@ -20,6 +20,8 @@ ui.styleSheet(0,0,active);
 ui.styleSheet(1,42,active);
 assert.deepEqual(host.frame()[3].slice(2,4),[123,45]);
 assert.equal(host.nodes.get(3).color,'red');
+assert.throws(() => ui.styleSheet(2,42,active.subarray(0,active.length-1)),SyntaxError);
+assert.equal(host.frame()[3][2],123);
 ui.insertBefore(1,3,2);
 assert.notEqual(host.frame()[3][2],123);
 ui.append(1,3);

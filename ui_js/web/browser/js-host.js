@@ -16,6 +16,9 @@ export class JsHost {
   nodes = new Map();
   slots = new Map();
   families = new Map();
+  keyframes = new Map();
+  pendingFrames = [];
+  unknownRoles = [];
   ids = [0];
   free = [];
   boxes = [];
@@ -89,6 +92,17 @@ export class JsHost {
         if (history) history[state] = null;
         write(OP.clearStyle, id);
         calls.u32(state);
+      },
+      keyframe: (offset, css) => {
+        calls.byte(OP.keyframe);
+        calls.f64(offset);
+        calls.text(css);
+        this.touch();
+      },
+      keyframes: name => {
+        calls.byte(OP.keyframes);
+        calls.text(name);
+        this.touch();
       },
       styleSheet: (action,id,bytes) => this.styleSheet(action,id,bytes),
       attribute: (id, name, value) => {
@@ -167,7 +181,23 @@ export class JsHost {
         calls.length = 0;
         return length;
       },
-      silkui_role: (ptr, len) => roleOf(read(ptr, len)),
+      silkui_role: (ptr, len) => {
+        const value = read(ptr, len);
+        const role = roleOf(value, -1);
+        if (role < 0 && len) this.unknownRoles.push(value);
+        return role < 0 ? 0 : role;
+      },
+      silkui_keyframe: (offset, ptr, len) => {
+        this.pendingFrames.push({offset, declarations: declarations(read(ptr, len))});
+      },
+      silkui_keyframes: (ptr, len) => {
+        this.keyframes.set(read(ptr, len), this.pendingFrames);
+        this.pendingFrames = [];
+      },
+      silkui_surface: (slot, surface, width, height, opaque) => {
+        const record = this.records.get(slot);
+        if (record) record.surfaceInfo = {surface:surface >>> 0, width:width >>> 0, height:height >>> 0, opaque:!!opaque};
+      },
       silkui_text: (slot, ptr, len) => {
         const record = this.records.get(slot);
         if (!record) return 0;
@@ -294,6 +324,7 @@ export class JsHost {
     this.records.clear();
     for (const [id, slot] of this.slots) this.records.set(slot, this.nodes.get(id));
     this.boxes = [];
+    this.unknownRoles.length = 0;
     const result = this.guest.frame(width, height, this.calls.length);
     if (result !== 0) throw new Error('Vel UI frame failed (' + result + ')');
     this.focusChange();
