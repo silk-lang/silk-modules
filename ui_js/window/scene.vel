@@ -1,0 +1,272 @@
+import ui_js_canvas { Surface }
+// Retained CSS and text state for a window. An unchanged frame (for example
+// an X11 expose) presents the existing pixels without reshaping any text.
+import modules { silkui, layout, uiText, uiTextMask, uiPaint, uiRuntime, window, css, fonts }
+import ui_js as ui
+import ui_js_gpu { Adapter }
+import silkjs { VM, RuntimeError }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+struct FontKey { size: f32, key: usize }
+struct Resolved {
+  range: uiTextMask.Range,
+  size: f32,
+  cursor: window.Cursor,
+  width: f32,
+  left: f32,
+  top: f32,
+  generation: u64,
+  valueVersion: u64,
+  revision: u64,
+  state: u8,
+  changed: bool,
+  paragraph: usize,
+}
+
+pub owned struct Scene<'a> {
+  pub styles: Vec<silkui.InlineStyles>,
+  pub scratch: Vec<layout.Node>,
+  pub pixels: Vec<u32>,
+  pub text: uiText.TextSystem<'a>,
+  pub cache: uiTextMask.MaskCache,
+  pub cursor: window.Cursor,
+  pub ime: window.ImeState,
+  pub layouts: u64,
+  pub renders: u64,
+  pub clear: u32,
+  masks: Vec<uiPaint.Mask>,
+  paints: Vec<uiPaint.Paint>,
+  info: Vec<Resolved>,
+  sizes: Vec<FontKey>,
+  alloc: AllocRef,
+  paragraphs: Vec<uiText.Paragraph>,
+  viewportWidth: f64,
+  viewportHeight: f64,
+  pub cascades: u64,
+  pub reflows: u64,
+  caret: layout.Rect,
+}
+
+fn rendered<T>(r: Result<T, uiText.TextError>) -> Result<T, RuntimeError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(e == .Allocation ? RuntimeError.OutOfMemory : RuntimeError.Invalid) };
+}
+
+impl<'a> Scene<'a> {
+  pub fn make(a: AllocRef, faces: &'a [fonts.Font<'a>], capacity: usize, clear: u32) -> Result<Self, AllocError> {
+    styles := Vec<silkui.InlineStyles>.new(a);
+    try styles.pushRepeated({}, capacity);
+    scratch := Vec<layout.Node>.new(a);
+    try scratch.pushRepeated({}, capacity);
+    paints := Vec<uiPaint.Paint>.new(a);
+    try paints.pushRepeated({}, capacity);
+    info := Vec<Resolved>.new(a);
+    try info.pushRepeated({}, capacity);
+    scene: Self = { .styles = styles, .scratch = scratch, .pixels = Vec<u32>.new(a),
+      .text = uiText.TextSystem.make(a, faces), .cache = uiTextMask.MaskCache.make(a),
+      .masks = Vec<uiPaint.Mask>.new(a), .paints = paints, .info = info, .clear = clear,
+      .sizes = Vec<FontKey>.new(a), .alloc = a, .paragraphs = Vec<uiText.Paragraph>.new(a) };
+    return .Ok(scene);
+  }
+
+  fn key(self: &mut Self, size: f32) -> Result<usize, RuntimeError> {
+    for (i: usize = 0; i < self.sizes.len(); i++) {
+      entry := self.sizes.asSlice()[i];
+      if (entry.size == size) return .Ok(entry.key);
+    }
+    names: [1]str = { "sans-serif" };
+    key := try rendered(self.text.addStyle(uiText.TextStyle.make(names, size)));
+    entry: FontKey = { size, key };
+    if let .Err(_) = self.sizes.push(entry) { return .Err(.OutOfMemory); }
+    return .Ok(key);
+  }
+
+  pub fn invalidate(self: &mut Self, id: u32) {
+    if (id < self.info.len()) self.info.asMutSlice()[id].generation = 0;
+  }
+
+  pub fn prepare(self: &mut Self, tree: &mut silkui.Tree, runtime: &uiRuntime.Runtime,
+      metrics: css.Metrics, vm: &VM, bridge: &ui.Bridge) -> Result<bool, RuntimeError> {
+    self.layouts++;
+    self.cache.beginFrame();
+    self.caret = {};
+    self.cursor = .Arrow;
+    hover := runtime.hovered(tree);
+    entries: [256]css.Entry = {};
+    m := metrics;
+    // Selectors may depend on siblings or ancestor state. Inline-only trees
+    // can skip every unchanged subtree's cascade and paragraph measurement.
+    all := bridge.hasSheets() || m.width != self.viewportWidth || m.height != self.viewportHeight;
+    self.viewportWidth = m.width;
+    self.viewportHeight = m.height;
+    for (id := tree.root(); id != silkui.NONE; id = tree.nextInTree(id)) {
+      if (id >= self.info.len()) return .Err(.RangeError);
+      n := match tree.view(id) { .Some(v) => v, .None => { return .Err(.Invalid); }, };
+      parent := n.parent;
+      generation := n.generation;
+      input := n.kind == .Input;
+      label := n.kind == .Text || input;
+      prev := self.info.asSlice()[id];
+      resolved := prev;
+      style := &self.styles.asSlice()[id];
+      flags: u8 = 0;
+      if (style.hover.len + style.active.len + style.focus.len + style.focusVisible.len > 0) {
+        state := tree.styleState(id, hover);
+        if (state.hover) flags |= 1;
+        if (state.active) flags |= 2;
+        if (state.focus) flags |= 4;
+        if (state.focusVisible) flags |= 8;
+      }
+      resolved.changed = all || generation != prev.generation || flags != prev.state ||
+        (parent != silkui.NONE && self.info.asSlice()[parent].changed);
+      if (resolved.changed) {
+        self.cascades++;
+        resolved.generation = generation;
+        resolved.state = flags;
+        resolved.size = 16;
+        resolved.width = (f32)m.width;
+        resolved.cursor = .Arrow;
+        color: u32 = 255;
+        if (parent != silkui.NONE) {
+          inherited := self.info.asSlice()[parent];
+          resolved.size = inherited.size;
+          resolved.width = inherited.width;
+          resolved.cursor = inherited.cursor;
+          color = self.paints.asSlice()[parent].foreground;
+        }
+        m.em = resolved.size;
+        cascade := css.Cascade.make(&mut entries);
+        if (bridge.cascade(vm, tree, id, hover, &mut cascade, style, &m) != .Ok) return .Err(.RangeError);
+        paint := uiPaint.Paint.fromCss(&cascade, &m, color);
+        self.paints.asMutSlice()[id] = paint;
+        size := css.resolveLength(cascade.get("font-size"), &m, m.em);
+        if let .Some(s) = size { if (s >= 1 && s <= 512) resolved.size = (f32)s; }
+        cursor := cascade.get("cursor");
+        if (cursor.len > 0) resolved.cursor = ui.cursorOf(cursor);
+        else if (input) resolved.cursor = .IBeam;
+        node := match tree.view(id) { .Some(v) => v, .None => { return .Err(.Invalid); }, };
+        w := node.style.width.resolve(resolved.width, resolved.width);
+        pad := node.style.padding;
+        resolved.left = pad.left.resolve(w, 0) + paint.borderWidth;
+        resolved.top = pad.top.resolve(w, 0) + paint.borderWidth;
+        resolved.width = w - resolved.left - pad.right.resolve(w, 0) - paint.borderWidth;
+        if (resolved.width <= 0) resolved.width = 1;
+      }
+      if (id == hover) self.cursor = resolved.cursor;
+      resolved.range = {};
+      if (label) {
+        node := match tree.view(id) { .Some(v) => v, .None => { return .Err(.Invalid); }, };
+        text := node.value;
+        resolved.valueVersion = node.valueVersion;
+        resolved.revision = 0;
+        offset := text.len;
+        if (input) {
+          if let .Some(editor) = runtime.editor(tree, id) {
+            text = editor.text();
+            offset = editor.selection().high();
+            resolved.revision = editor.revision();
+          }
+        }
+        if (resolved.paragraph == 0) {
+          if let .Err(_) = self.paragraphs.push(uiText.Paragraph.make(self.alloc)) { return .Err(.OutOfMemory); }
+          resolved.paragraph = self.paragraphs.len();
+        }
+        index := resolved.paragraph - 1;
+        if (prev.generation != generation || prev.valueVersion != resolved.valueVersion ||
+            prev.revision != resolved.revision || prev.size != resolved.size || prev.width != resolved.width) {
+          self.reflows++;
+          key := try self.key(resolved.size);
+          paragraph := &mut self.paragraphs.asMutSlice()[index];
+          _ := try rendered(self.text.reflow(paragraph, key, text, uiText.Options.make(resolved.width)));
+          _ := tree.setMeasurement(id, paragraph.measurement);
+        }
+        line := &self.paragraphs.asSlice()[index];
+        if (input && id == tree.focused()) {
+          self.caret = line.caret(offset);
+          self.caret.x += resolved.left;
+          self.caret.y += resolved.top;
+          if (self.caret.height == 0) self.caret.height = resolved.size;
+        }
+        resolved.range = try rendered(self.cache.append(&self.text, line, resolved.left, resolved.top));
+      }
+      self.info.asMutSlice()[id] = resolved;
+    }
+    return .Ok(true);
+  }
+
+  pub fn renderWith(self: &mut Self, tree: &silkui.Tree, width: usize, height: usize,
+      adapters: &[Adapter], images: &[Surface]) -> Result<bool, RuntimeError> {
+    if (width == 0 || height == 0 || width > 67108864 / height) return .Err(.RangeError);
+    count := width * height;
+    if (count > self.pixels.len()) {
+      if let .Err(_) = self.pixels.pushRepeated(self.clear, count - self.pixels.len()) { return .Err(.OutOfMemory); }
+    } else self.pixels.truncate(count);
+    if (self.cache.count() > self.masks.len()) {
+      blank: uiPaint.Mask = {};
+      if let .Err(_) = self.masks.pushRepeated(blank, self.cache.count() - self.masks.len()) { return .Err(.OutOfMemory); }
+    }
+    if (!self.cache.masks(self.masks.asMutSlice())) return .Err(.Invalid);
+    for (id := tree.root(); id != silkui.NONE; id = tree.nextInTree(id)) {
+      r := self.info.asSlice()[id].range;
+      self.paints.asMutSlice()[id].masks = self.masks.asSlice()[r.first..r.first+r.count];
+    }
+    for (i: usize = 0; i < images.len; i++) {
+      img := &images[i];
+      id := img.id;
+      if (id < self.paints.len() && match tree.view(id) { .Some(n) => n.kind == .Image || n.kind == .Canvas, .None => false }) {
+        self.paints.asMutSlice()[id].image = { img.width, img.height, img.pixels.asSlice() };
+      }
+    }
+    // Borrow published pixels only while painting. A later configure may
+    // replace storage, so never retain these slices across VM callbacks.
+    for (i: usize = 0; i < adapters.len; i++) {
+      surfaces := adapters[i].service.canvases();
+      for (j: usize = 0; j < surfaces.len; j++) {
+        image := &surfaces[j];
+        node := image.update.node;
+        if (image.update.surface == 0xffffffffU || node >= self.paints.len()) continue;
+        if (match tree.view(node) { .Some(n) => n.kind == .Canvas, .None => false }) {
+          self.paints.asMutSlice()[node].image = { image.update.width, image.update.height, image.pixels.asSlice() };
+        }
+      }
+    }
+    painted := uiPaint.render(tree, self.paints.asSlice(), width, height, self.pixels.asMutSlice(), self.clear, .None);
+    for (i: usize = 0; i < adapters.len; i++) {
+      surfaces := adapters[i].service.canvases();
+      for (j: usize = 0; j < surfaces.len; j++) {
+        node := surfaces[j].update.node;
+        if (node < self.paints.len()) self.paints.asMutSlice()[node].image = {};
+      }
+    }
+    for (i: usize = 0; i < images.len; i++) {
+      id := images[i].id;
+      if (id < self.paints.len()) self.paints.asMutSlice()[id].image = {};
+    }
+    if (!painted) return .Err(.Invalid);
+    self.ime = {};
+    focus := tree.focused();
+    if (match tree.view(focus) { .Some(n) => n.kind == .Input, .None => false }) {
+      if let .Some(box) = tree.bounds(focus) {
+        x := box.x + self.caret.x;
+        y := box.y + self.caret.y;
+        bottom := y + self.caret.height;
+        self.ime = { true, x, y, x + 1, bottom };
+        if let .Some(clip) = tree.visibleBounds(focus) {
+          if (x >= 0 && x < (f32)width && x >= clip.x && x < clip.x + clip.width) {
+            start := y > clip.y ? y : clip.y;
+            end := bottom < clip.y + clip.height ? bottom : clip.y + clip.height;
+            if (start < 0) start = 0;
+            if (end > (f32)height) end = (f32)height;
+            if (start < end) {
+              color := self.paints.asSlice()[focus].foreground;
+              for (row := (usize)start; row < (usize)end; row++) self.pixels.asMutSlice()[row * width + (usize)x] = color;
+            }
+          }
+        }
+      }
+    }
+    self.renders++;
+    return .Ok(true);
+  }
+}

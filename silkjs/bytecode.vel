@@ -1,10 +1,12 @@
 // Stack-machine lowering adapted from the emitters in js_parser_*.silk.
 // Jump operands are instruction indices, with source byte offsets retained.
+import std.collections.bytes { ByteBuf }
+import std.num { f64FromBits, f64ToBits }
 import syntax as ast { Kind, Node, NO_NODE }
 import parser { Parser }
 import scopes { ScopeInfo, Role }
 import tokens as tok
-import value { Value, Strings, number, item, boolean, undefined }
+import value { Tag, Value, Strings, number, item, boolean, undefined }
 import std.collections.vec { Vec }
 import modules as linker { ModuleUnit, Dependency, LinkError }
 import std.path
@@ -310,15 +312,25 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   guarded := NO_NODE;
   if ((n.flags & ast.OPTIONAL) != 0) guarded = try e.write(.Optional, 1, 0, 0);
   count: u32 = 0;
+  packed := false;
   if (args != NO_NODE) {
     arg := e.tree[args].firstChild;
     while (arg != NO_NODE) {
-      try emit(e, arg);
+      if (e.tree[arg].kind == Kind.Spread) { packed = true; break; }
+      arg = e.next(arg);
+    }
+    if (packed) try e.simple(.Array);
+    arg = e.tree[args].firstChild;
+    while (arg != NO_NODE) {
+      spread := e.tree[arg].kind == Kind.Spread;
+      target := spread ? e.tree[arg].firstChild : arg;
+      try emit(e, target);
+      if (packed) try e.simple(spread ? Op.Spread : Op.Append);
       count++;
       arg = e.next(arg);
     }
   }
-  try e.write(n.kind == Kind.New ? Op.Construct : Op.Call, 0, count, 0);
+  try e.write(n.kind == Kind.New ? Op.Construct : Op.Call, packed ? 1 : 0, count, 0);
   if (optional != NO_NODE) e.patch(optional);
   if (guarded != NO_NODE) e.patch(guarded);
   return .Ok(true);
@@ -930,12 +942,39 @@ impl Bytecode {
   // Register each source once. The caller owns resolution policy and
   // chooses which files, if any, can be part of this graph.
   pub fn addModule(self: &mut Self, name: str, parser: &Parser) -> Result<u32, AllocError> {
-    if (!parser.lexer.context.module || self.linked) return .Err(.InvalidLayout);
+    if (!parser.lexer.context.module) return .Err(.InvalidLayout);
+    return self.addUnit(name, parser);
+  }
+
+  // A script in a host-supplied graph keeps script parsing and top-level
+  // this semantics. Script declarations are scoped to that source unit.
+  pub fn addScript(self: &mut Self, name: str, parser: &Parser) -> Result<u32, AllocError> {
+    if (parser.lexer.context.module) return .Err(.InvalidLayout);
+    return self.addUnit(name, parser);
+  }
+
+  pub fn redirect(self: &mut Self, importer: u32, request: usize, target: str) -> Result<bool, AllocError> {
+    if (self.linked || importer >= self.units.len() || request >= self.units.asSlice()[importer].requests.len()) return .Ok(false);
+    id := try self.strings.intern(target);
+    self.units.asMutSlice()[importer].requests.asMutSlice()[request].name = id;
+    return .Ok(true);
+  }
+
+  pub fn depend(self: &mut Self, importer: u32, target: str) -> Result<bool, AllocError> {
+    if (self.linked || importer >= self.units.len()) return .Ok(false);
+    id := try self.strings.intern(target);
+    dependency: Dependency = { id, NO_NODE, false, false };
+    return self.units.asMutSlice()[importer].requests.push(dependency);
+  }
+
+  fn addUnit(self: &mut Self, name: str, parser: &Parser) -> Result<u32, AllocError> {
+    if (self.linked) return .Err(.InvalidLayout);
     a := self.allocator;
     pathName := try path.normalize(a, name);
     id := try self.strings.intern(pathName.asStr());
     owner := (u32)self.units.len();
     unit := ModuleUnit.new(a, id, (u32)self.routines.len());
+    unit.script = !parser.lexer.context.module;
     try self.units.push(unit);
     try appendUnit(a, parser, self, owner);
     return .Ok(owner);
@@ -947,4 +986,151 @@ pub fn compile(a: AllocRef, parser: &Parser) -> Result<Bytecode, AllocError> {
   if (parser.lexer.context.module) try bc.addModule("<main>", parser);
   else try appendUnit(a, parser, &mut bc, NO_NODE);
   return .Ok(bc);
+}
+// This compact format is private to the built-in bootstrap. It stores one
+// dependency-free module with IDs starting at zero. Bump when lowering,
+// module initialization, opcode assignments or value tags change.
+pub const PRELUDE_VERSION: u32 = 1;
+
+fn uint(out: &mut ByteBuf, x: u32) -> Result<bool, AllocError> {
+  while (x >= 128) {
+    try out.push((u8)(x | 128));
+    x >>= 7;
+  }
+  return out.push((u8)x);
+}
+
+struct Reader<'a> {
+  data: str<'a>,
+  at: usize,
+}
+
+impl Reader {
+  fn next(self: &mut Self) -> Result<u32, AllocError> {
+    result: u32 = 0;
+    for (shift: u32 = 0; shift < 32; shift += 7) {
+      if (self.at >= self.data.len) return .Err(.InvalidLayout);
+      c := self.data[self.at++];
+      result |= (u32)(c & 127) << shift;
+      if (c < 128) return .Ok(result);
+    }
+    return .Err(.InvalidLayout);
+  }
+}
+
+impl Bytecode {
+  pub fn packPrelude(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    if (self.units.len() != 1 || self.linked) return .Err(.InvalidLayout);
+    unit := &self.units.asSlice()[0];
+    if (unit.script || unit.requests.len() != 0 || unit.imports.len() != 0 || unit.exports.len() != 0)
+      return .Err(.InvalidLayout);
+    try uint(out, PRELUDE_VERSION);
+    try uint(out, unit.name);
+    try uint(out, unit.body);
+    try uint(out, (u32)unit.variables.len());
+    for (i: usize = 0; i < unit.variables.len(); i++) try uint(out, unit.variables.asSlice()[i]);
+    try uint(out, (u32)self.strings.count());
+    for (i: u32 = 0; i < self.strings.count(); i++) {
+      s := self.strings.text(i);
+      try uint(out, (u32)s.len);
+      try out.pushStr(s);
+    }
+    try uint(out, (u32)self.routines.len());
+    for (i: usize = 0; i < self.routines.len(); i++) {
+      f := self.routines.asSlice()[i];
+      try uint(out, f.start);
+      try uint(out, f.end);
+      try uint(out, f.slots);
+      try uint(out, f.flags);
+      try uint(out, f.params);
+      try uint(out, f.name + 1U);
+      try uint(out, f.selfSlot + 1U);
+      try uint(out, (u32)f.arrow | ((u32)f.classInitializer << 1));
+    }
+    try uint(out, (u32)self.values.len());
+    for (i: usize = 0; i < self.values.len(); i++) {
+      v := self.values.asSlice()[i];
+      try uint(out, (u32)v.tag);
+      try uint(out, v.id);
+      bits := f64ToBits(v.number);
+      try uint(out, (u32)bits);
+      try uint(out, (u32)(bits >> 32));
+    }
+    try uint(out, (u32)self.instructions.len());
+    last: u32 = 0;
+    for (i: usize = 0; i < self.instructions.len(); i++) {
+      op := self.instructions.asSlice()[i];
+      try uint(out, (u32)op.op);
+      try uint(out, (u32)(u16)op.mode);
+      try uint(out, op.x);
+      try uint(out, op.y);
+      delta := (i32)(op.source - last);
+      try uint(out, ((u32)delta << 1) ^ (u32)(delta >> 31));
+      last = op.source;
+    }
+    return .Ok(true);
+  }
+
+  // Only for images created by packPrelude on the matching engine version
+  // and compiled into the executable. Never pass bytes read from disk,
+  // received from another process or otherwise controlled by a script.
+  pub unsafe fn unpackPrelude(self: &mut Self, bytes: str) -> Result<bool, AllocError> {
+    if (self.units.len() != 0 || self.routines.len() != 0 || self.strings.count() != 0) return .Err(.InvalidLayout);
+    r: Reader = { bytes, 0 };
+    if ((try r.next()) != PRELUDE_VERSION) return .Ok(false);
+    name := try r.next();
+    unit := ModuleUnit.new(self.allocator, name, 0);
+    unit.body = try r.next();
+    count := try r.next();
+    for (i: u32 = 0; i < count; i++) try unit.variables.push(try r.next());
+    count = try r.next();
+    for (i: u32 = 0; i < count; i++) {
+      length := try r.next();
+      if (length > bytes.len - r.at) return .Err(.InvalidLayout);
+      if ((try self.strings.intern(bytes[r.at..r.at + length])) != i) return .Err(.InvalidLayout);
+      r.at += length;
+    }
+    count = try r.next();
+    try self.routines.reserve(count);
+    for (i: u32 = 0; i < count; i++) {
+      f: FunctionCode = {};
+      f.start = try r.next();
+      f.end = try r.next();
+      f.slots = try r.next();
+      f.flags = try r.next();
+      f.params = try r.next();
+      f.name = (try r.next()) - 1U;
+      f.selfSlot = (try r.next()) - 1U;
+      bits := try r.next();
+      f.arrow = (bits & 1) != 0;
+      f.classInitializer = (bits & 2) != 0;
+      try self.routines.push(f);
+    }
+    count = try r.next();
+    try self.values.reserve(count);
+    for (i: u32 = 0; i < count; i++) {
+      tag := try r.next();
+      id := try r.next();
+      lo := try r.next();
+      hi := try r.next();
+      v: Value = { (Tag)tag, id, f64FromBits((u64)lo | ((u64)hi << 32)) };
+      try self.values.push(v);
+    }
+    count = try r.next();
+    try self.instructions.reserve(count);
+    last: u32 = 0;
+    for (i: u32 = 0; i < count; i++) {
+      op := try r.next();
+      mode := try r.next();
+      x := try r.next();
+      y := try r.next();
+      delta := try r.next();
+      last += (delta >> 1) ^ (0U - (delta & 1));
+      instruction: Instruction = { (Op)op, (i16)mode, x, y, last };
+      try self.instructions.push(instruction);
+    }
+    if (r.at != bytes.len) return .Err(.InvalidLayout);
+    try self.units.push(unit);
+    return .Ok(true);
+  }
 }

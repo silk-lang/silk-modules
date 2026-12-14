@@ -133,11 +133,47 @@ vel run --target loom-devtools
 
 [The debug adapter](notes_debug.vel) records note text, path, status, dirty state and sidebar width. Anyone with access to the socket can read the note, inspect previous text and inject input. Use sample data and a private working directory. Restoring a snapshot cancels a pending path prompt, keeps platform focus and appearance, and marks changed text or paths dirty. It never writes the file. The [debug tests](notes_debug_tests.vel) exercise this path through the same protocol as the standalone inspector, along with CSS, failed edits, comments, resolve, reset and picking.
 
+## Example applications
+
+The separate [examples package](examples/README.md) runs the interactive
+component gallery, all 15 Showcase cases, Counter and Todo. Run
+`vel run --target tests` and `vel build --target demo` in that directory.
+With Chromium and Playwright installed, use `node host.cjs gallery` to open
+the gallery or `node browser_tests.cjs` to check the upstream scenes.
+The [optional native package](examples/native/README.md) runs the same
+models in X11 using WebGPU or CPU rendering. It includes real window
+readbacks, interaction tests, a display-free scene benchmark and a
+comparison against all four upstream Gallery PNGs.
+
+For terminal emulation, see the optional [Ghostty packages](../ghostty/README.md)
+and [Loom adapter](ghostty.vel). They include the native PTY and X11 demo,
+a standalone shell model for the web and a static HTML view.
+
 ## L0 scheduling
 
 [loom.l0](l0.vel) implements the input ordering and pool scenarios from Loom's L0 architecture experiments. `OrderLoop` routes Enter based on the current modal generation and settles each input before routing the next. Set input and work budgets in `make`. Use generation zero for root messages. The [tests](l0_tests.vel) check modal dismissal, stale deliveries, fairness and delayed completion.
 
-Each `PoolRuntime` wraps one latest-job slot on a SilkUI work pool. Start a computation with `latest`, check its cancellation token during long operations, and consume progress and completion with `poll`. Replacing a job cancels active work and coalesces pending requests. Older results are filtered by serial number. Jobs use integer payloads and results. The heterogeneous component experiments, service-row type checks and compiler rejection fixtures remain open.
+Each `PoolRuntime` wraps one latest-job slot on a SilkUI work pool. Start a computation with `latest`, check its cancellation token during long operations, and consume progress and completion with `poll`. Replacing a job cancels active work and coalesces pending requests. Older results are filtered by serial number. Jobs use integer payloads and results. The heterogeneous component experiments remain open.
+
+[Structural props equality](props.vel) compares scalars, bitwise floats,
+UTF-8 strings, ByteBuf values, arrays, slices, tuples, options, enums and
+public structs. Use `same(&a, &b)` as a component's comparison callback.
+For growable lists, pass their slices. Private fields in the compared type
+or a variant payload cause a compile-time error.
+
+[Service contexts](services.vel) use typed capabilities and borrowed
+providers. A full context contains a disk and telemetry. Narrow it to a
+disk-only child, fork an editor with the same disk, or drop all services
+for pure work. `ServiceCx.run` executes inline and queues the mapped result.
+The [tests](services_tests.vel) use both upstream disk providers, a shared
+read counter and a pure leaf. Dynamic disk substitution and two-hop
+narrowing are supported directly in Vel. Silk effect-row polymorphism and
+suspending jobs have no equivalent in this probe.
+
+From the repository root, `sh loom/neg/check` runs the positive scenarios
+and requires the expected compiler diagnostics for private struct fields,
+private variant fields, telemetry from a disk-only scope and disk access
+from an empty scope. Set `VEL` to override the compiler path.
 
 ## Program inspection
 
@@ -251,4 +287,4 @@ This interface uses typed sibling lists. The parent still routes events to child
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, full inspector protocol, remaining DevTools panels and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, full inspector protocol, remaining DevTools panels and browser Ghostty deployment remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.

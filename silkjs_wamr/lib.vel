@@ -1,0 +1,813 @@
+// One thread-affine store per VM. All handles published by WAMR, including
+// handles created by guest code, stay rooted for the lifetime of the realm.
+pub import sys
+pub import bootstrap { HOST, SOURCE }
+import silkjs as js { Value, VM, NativeHost, NativeCall, RuntimeError, item, boolean, number, bigint, bigintValue, undefined }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.num { f32FromBits, f32ToBits, f64FromBits, f64ToBits, f64IsFinite }
+import std.math
+import std.os.env { strlen }
+import std.text { eq }
+import sys { TypeInfo, WasmValue, Import }
+
+const MODULE: u32 = 0;
+const INSTANCE: u32 = 1;
+const FUNCTION: u32 = 2;
+const MEMORY: u32 = 3;
+const TABLE: u32 = 4;
+const GLOBAL: u32 = 5;
+const TAG: u32 = 6;
+const EXCEPTION: u32 = 7;
+
+const I32: u32 = 127;
+const I64: u32 = 126;
+const F32: u32 = 125;
+const F64: u32 = 124;
+const FUNCREF: u32 = 112;
+const EXTERNREF: u32 = 111;
+
+struct Owner {
+  handle: *u8, kind: u32, wrapper: Value, buffer: Value, next: *Owner, bucketNext: *Owner,
+}
+struct Root { value: Value, next: *Root }
+struct Context {
+  a: AllocRef, store: *u8, vm: *VM,
+  head: *Owner, roots: *Root, wrappers: [256]*Owner,
+  factory: Value, count: usize,
+  limited: bool, remaining: usize,
+  callbackOom: bool,
+}
+
+fn created(context: *u8, handle: *u8) -> u8 {
+  unsafe {
+    c := (*Context)context;
+    owner := (*Owner)sys.calloc(1,sizeof(Owner));
+    if (owner == nullptr) return 0;
+    (*owner).handle = handle;
+    (*owner).kind = sys.silk_wasm_kind(handle);
+    (*owner).next = (*c).head;
+    (*c).head = owner;
+    (*c).count++;
+    sys.silk_wasm_set_host(handle,(*u8)owner);
+    return 1;
+  }
+}
+
+// C maintains the native edge graph. No per-edge retain is necessary
+// while the host roots every handle and foreign value until teardown.
+fn edge(context: *u8, value: *u8) {}
+fn memoryGrown(context: *u8, handle: *u8, previous: u64) {
+  unsafe {
+    state := (*Context)context;
+    owner := (*Owner)sys.silk_wasm_get_host(handle);
+    if (owner == nullptr || (*owner).buffer.tag == .Undefined) return;
+    if (sys.silk_wasm_memory_shared(handle) == 0 && (*state).vm != nullptr) {
+      _ := (*(*state).vm).resizeBuffer((*owner).buffer,0,true);
+    }
+    (*owner).buffer = undefined();
+  }
+}
+fn conversionFailed(context: *u8, kind: i32, message: *const u8) -> *u8 { return nullptr; }
+fn interrupt(context: *u8) -> u8 {
+  unsafe {
+    c := (*Context)context;
+    if (!(*c).limited) return 0;
+    if ((*c).remaining == 0) return 1;
+    (*c).remaining--;
+    return 0;
+  }
+}
+
+fn onImport(context: *u8, invocation: *u8, callable: *u8, suspending: u8, types: *const u8,
+    argc: u32, inputs: *const WasmValue, n: u32, outputs: *WasmValue, exception: **u8) -> i32;
+fn waitUnavailable(c: *u8, data: *u8, cap: u64, index: u64, expected: u64, ns: i64, wide: u8) -> u32;
+fn notifyNone(c: *u8, addr: *u8, count: u32) -> u32;
+fn dispatch(vm: &mut VM, c: *Context, args: NativeCall) -> Result<Value,AllocError>;
+
+pub owned struct Realm { state: *Context }
+impl Drop for Realm {
+  fn drop(self: &mut Self) { self.close(); }
+}
+
+impl Realm {
+  pub fn open(a: AllocRef) -> Result<Self,AllocError> {
+    unsafe {
+      p := (*Context)sys.calloc(1,sizeof(Context));
+      if (p == nullptr) return .Err(.OutOfMemory);
+      (*p).a = a;
+      callbacks: sys.Callbacks = { .call = onImport, .memoryGrown = memoryGrown,
+        .retainReference = edge, .releaseReference = edge, .handleCreated = created,
+        .retainHandle = edge, .releaseHandle = edge, .raise = conversionFailed, .sharedWait = waitUnavailable, .sharedNotify = notifyNone, .interrupt = interrupt };
+      (*p).store = sys.silk_wasm_open(&callbacks,(*u8)p);
+      if ((*p).store == nullptr) {
+        sys.free((*u8)p);
+        return .Err(.OutOfMemory);
+      }
+      out: Realm = { p };
+      return .Ok(out);
+    }
+  }
+
+  pub fn close(self: &mut Self) {
+    c := self.state;
+    if (c == nullptr) return;
+    self.state = nullptr;
+    unsafe {
+      sys.silk_wasm_release_start_trap((*c).store);
+      while ((*c).head != nullptr) {
+        owner := (*c).head;
+        (*c).head = (*owner).next;
+        sys.silk_wasm_free((*owner).handle);
+        sys.free((*u8)owner);
+      }
+      sys.silk_wasm_close((*c).store);
+      while ((*c).roots != nullptr) {
+        root := (*c).roots;
+        (*c).roots = (*root).next;
+        sys.free((*u8)root);
+      }
+      sys.free((*u8)c);
+    }
+  }
+
+  pub fn openHandles(self: &Self) -> usize {
+    if (self.state == nullptr) return 0;
+    return unsafe { (*self.state).count };
+  }
+
+  // WAMR polls at interpreter safe points, not at every instruction.
+  pub fn setPollBudget(self: &mut Self, polls: usize) {
+    if (self.state != nullptr) unsafe {
+      (*self.state).limited = true;
+      (*self.state).remaining = polls;
+    }
+  }
+
+  pub fn run(self: &mut Self, vm: &mut VM) -> Result<Value,RuntimeError> {
+    if (self.state == nullptr) return .Err(.Invalid);
+    result := vm.runWith(HOST,self);
+    self.close();
+    return result;
+  }
+}
+
+fn failed(vm: &mut VM, name: str, message: str) -> Result<Value,AllocError> {
+  if (vm.fault != RuntimeError.None) return .Ok(undefined());
+  obj := try vm.object(2);
+  n := try vm.string(name);
+  m := try vm.string(message);
+  try vm.setField(obj,"name",n);
+  try vm.setField(obj,"message",m);
+  return .Ok(vm.raise(obj));
+}
+
+fn typeError(vm: &mut VM) -> Result<Value,AllocError> {
+  return failed(vm,"TypeError","Invalid WebAssembly argument or receiver");
+}
+
+fn nativeError(vm: &mut VM, c: *Context, status: i32, msg: *const u8) -> Result<Value,AllocError> {
+  if (status == 3) return .Err(.OutOfMemory);
+  name: str = "RuntimeError";
+  if (status == 4) name = "TypeError";
+  else if (status == 5) name = "RangeError";
+  else if (status == 6) name = "CompileError";
+  else if (status == 7) name = "LinkError";
+  if (msg == nullptr) return failed(vm,name,"WebAssembly operation failed");
+  unsafe {
+    message: str = { .ptr = msg, .len = strlen(msg) };
+    if (status >= 6 && status <= 8 && (*c).factory.tag == .Function && vm.fault == .None) {
+      params: [2]Value = { try vm.string(name), try vm.string(message) };
+      obj := try vm.callback((*c).factory,params);
+      return .Ok(vm.raise(obj));
+    }
+    return failed(vm,name,message);
+  }
+}
+
+fn storeError(vm: &mut VM, c: *Context) -> Result<Value,AllocError> {
+  unsafe {
+    return nativeError(vm,c,sys.silk_wasm_error_kind((*c).store),sys.silk_wasm_error((*c).store));
+  }
+}
+
+fn kindName(kind: u32) -> str<'static> {
+  if (kind == FUNCTION) return "function";
+  if (kind == GLOBAL) return "global";
+  if (kind == TABLE) return "table";
+  if (kind == MEMORY) return "memory";
+  if (kind == TAG) return "tag";
+  if (kind == EXCEPTION) return "exception";
+  return "reference";
+}
+
+fn lookup(c: *Context, obj: Value) -> *u8 {
+  if (obj.tag != .Object && obj.tag != .Function) return nullptr;
+  unsafe {
+    p := (*c).wrappers[obj.id&255];
+    while (p != nullptr) {
+      if ((*p).wrapper.id == obj.id && (*p).wrapper.tag == obj.tag) return (*p).handle;
+      p = (*p).bucketNext;
+    }
+  }
+  return nullptr;
+}
+
+fn bind(vm: &mut VM, c: *Context, obj: Value, handle: *u8) -> Result<Value,AllocError> {
+  if (handle == nullptr) return storeError(vm,c);
+  if (obj.tag != .Object || lookup(c,obj) != nullptr) return typeError(vm);
+  unsafe {
+    owner := (*Owner)sys.silk_wasm_get_host(handle);
+    if (owner == nullptr) return typeError(vm);
+    (*owner).wrapper = obj;
+    (*owner).bucketNext = (*c).wrappers[obj.id&255];
+    (*c).wrappers[obj.id&255] = owner;
+  }
+  return .Ok(obj);
+}
+
+fn wrapper(vm: &mut VM, c: *Context, handle: *u8) -> Result<Value,AllocError> {
+  if (handle == nullptr) return storeError(vm,c);
+  unsafe {
+    owner := (*Owner)sys.silk_wasm_get_host(handle);
+    if (owner == nullptr) return typeError(vm);
+    if ((*owner).wrapper.tag != .Undefined) return .Ok((*owner).wrapper);
+    kind := (*owner).kind;
+    args: [1]Value = { try vm.string(kindName(kind)) };
+    obj := try vm.callback((*c).factory,args);
+    if (obj.tag != (kind == FUNCTION ? js.Tag.Function : js.Tag.Object)) return typeError(vm);
+    (*owner).wrapper = obj;
+    (*owner).bucketNext = (*c).wrappers[obj.id&255];
+    (*c).wrappers[obj.id&255] = owner;
+    return .Ok(obj);
+  }
+}
+
+fn root(c: *Context, value: Value) -> *u8 {
+  unsafe {
+    p := (*c).roots;
+    while (p != nullptr) {
+      v := (*p).value;
+      if (v.tag == value.tag && v.id == value.id && f64ToBits(v.number) == f64ToBits(value.number)) return (*u8)p;
+      p = (*p).next;
+    }
+    p = (*Root)sys.calloc(1,sizeof(Root));
+    if (p == nullptr) { (*c).callbackOom = true; return nullptr; }
+    (*p).value = value;
+    (*p).next = (*c).roots;
+    (*c).roots = p;
+    return (*u8)p;
+  }
+}
+
+fn toNative(c: *Context, t: u32, value: Value, out: &mut WasmValue) -> bool {
+  if (t == I64) {
+    if (value.tag != .BigInt) return false;
+    out.bits = (u64)bigintValue(value);
+    return true;
+  }
+  if (t == I32 || t == F32 || t == F64) {
+    x := value.number;
+    if (value.tag == .Boolean) x = (f64)value.id;
+    else if (value.tag == .Null) x = 0;
+    else if (value.tag == .Undefined) x = f64FromBits(0x7ff8000000000000ULL);
+    else if (value.tag != .Number) return false;
+    if (t == I32) {
+      if (!f64IsFinite(x)) x = 0;
+      else if (x >= 4294967296.0 || x <= -4294967296.0) x = math.rem(x,4294967296.0);
+      out.bits = (u32)(i64)x;
+    } else if (t == F32) out.bits = f32ToBits((f32)x);
+    else out.bits = f64ToBits(x);
+    return true;
+  }
+  if (t == 123 || t == 0) return false;
+  if (value.tag == .Null) return true;
+  if (t >= 108 && t <= 110 && value.tag == .Number && value.number >= -1073741824 &&
+      value.number <= 1073741823 && (f64)(i32)value.number == value.number &&
+      f64ToBits(value.number) != 0x8000000000000000ULL) {
+    out.referenceKind = 2;
+    out.bits = (u32)(i32)value.number;
+    return true;
+  }
+  if (t == EXTERNREF) {
+    out.reference = root(c,value);
+    return out.reference != nullptr;
+  }
+  handle := lookup(c,value);
+  if (handle == nullptr) return false;
+  out.referenceKind = 1;
+  out.reference = handle;
+  return true;
+}
+
+fn fromNative(vm: &mut VM, c: *Context, t: u32, v: WasmValue) -> Result<Value,AllocError> {
+  if (t == I32) return .Ok(number((f64)(i32)v.bits));
+  if (t == I64) return .Ok(bigint((i64)v.bits));
+  if (t == F32) return .Ok(number((f64)f32FromBits((u32)v.bits)));
+  if (t == F64) return .Ok(number(f64FromBits(v.bits)));
+  if (t == 123) return typeError(vm);
+  if (v.referenceKind == 2) return .Ok(number((f64)(i32)v.bits));
+  if (v.reference == nullptr) return .Ok(item(.Null,0));
+  if (v.referenceKind == 1) return wrapper(vm,c,v.reference);
+  return .Ok(unsafe { (*(*Root)v.reference).value });
+}
+
+fn waitUnavailable(c: *u8, data: *u8, cap: u64, index: u64, expected: u64, ns: i64, wide: u8) -> u32 {
+  return 0xffffffffU;
+}
+fn notifyNone(c: *u8, addr: *u8, count: u32) -> u32 { return 0; }
+
+// Each reentrant call gets a distinct NativeHost and borrows only the
+// stable context. There are no live vector slices across script callbacks.
+struct Nested { state: *Context }
+impl NativeHost for Nested {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
+    return dispatch(vm,self.state,args);
+  }
+}
+
+fn imported(vm: &mut VM, c: *Context, callee: Value, types: *const u8, argc: u32,
+    inputs: *const WasmValue, n: u32, outputs: *WasmValue) -> Result<i32,AllocError> {
+  local: [8]Value = {};
+  args := Vec<Value>.new(unsafe { (*c).a });
+  if (argc > 8) try args.pushRepeated(undefined(),argc);
+  target := argc > 8 ? args.asMutSlice() : local[..argc];
+  for (i: u32 = 0; i < argc; i++) {
+    target[i] = try fromNative(vm,c,unsafe { types[i] },unsafe { inputs[i] });
+  }
+  bridge: Nested = { c };
+  value := try vm.callbackScoped(HOST,&mut bridge,callee,target);
+  if (vm.fault != RuntimeError.None) return .Ok(8);
+  if (n > 1 && (value.tag != .Array || vm.size(value) != n)) return .Ok(4);
+  for (i: u32 = 0; i < n; i++) {
+    v := n == 1 ? value : vm.valueAt(value,i);
+    if (!unsafe { toNative(c,types[argc+i],v,&mut outputs[i]) }) return .Ok(4);
+  }
+  return .Ok(0);
+}
+
+fn onImport(context: *u8, invocation: *u8, callable: *u8, suspending: u8, types: *const u8,
+    argc: u32, inputs: *const WasmValue, n: u32, outputs: *WasmValue, exception: **u8) -> i32 {
+  unsafe {
+    c := (*Context)context;
+    if ((*c).vm == nullptr || callable == nullptr || suspending != 0) return 8;
+    callee := (*(*Root)callable).value;
+    result := imported(&mut *(*c).vm,c,callee,types,argc,inputs,n,outputs);
+    if ((*(*c).vm).fault == RuntimeError.Exception) {
+      thrown := lookup(c,(*(*c).vm).thrown);
+      if (thrown != nullptr && sys.silk_wasm_kind(thrown) == EXCEPTION) {
+        *exception = thrown;
+        (*(*c).vm).fault = .None;
+        (*(*c).vm).thrown = undefined();
+        return 2;
+      }
+    }
+    return match result {
+      .Ok(status) => status, .Err(_) => { (*c).callbackOom = true; return 3; }
+    };
+  }
+}
+
+impl NativeHost for Realm {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
+    p := self.state;
+    if (p == nullptr) return failed(vm,"RuntimeError","Closed WebAssembly realm");
+    unsafe { (*p).vm = (*VM)vm; }
+    result := dispatch(vm,p,args);
+    unsafe {
+      (*p).vm = nullptr;
+      if ((*p).callbackOom) { (*p).callbackOom = false; return .Err(.OutOfMemory); }
+    }
+    return result;
+  }
+}
+
+fn compiled(vm: &mut VM, c: *Context, receiver: Value, h: *u8, validate: bool) -> Result<Value,AllocError>;
+
+fn compileModule(vm: &mut VM, c: *Context, receiver: Value, input: Value, validate: bool) -> Result<Value,AllocError> {
+  if (vm.hasBytes(input)) {
+    bytes := vm.bytes(input);
+    handle := unsafe { sys.silk_wasm_compile((*c).store,bytes.ptr,bytes.len,nullptr) };
+    return compiled(vm,c,receiver,handle,validate);
+  }
+  if (input.tag != .Array) return typeError(vm);
+  n := vm.size(input);
+  bytes := try Vec<u8>.zeroed(unsafe { (*c).a },n);
+  for (i: usize = 0; i < n; i++) {
+    v := vm.valueAt(input,i);
+    if (v.tag != .Number || !(v.number >= 0 && v.number <= 255) || (f64)(u8)v.number != v.number)
+      return typeError(vm);
+    bytes.asMutSlice()[i] = (u8)v.number;
+  }
+  h := unsafe { sys.silk_wasm_compile((*c).store,bytes.asSlice().ptr,n,nullptr) };
+  return compiled(vm,c,receiver,h,validate);
+}
+
+fn compiled(vm: &mut VM, c: *Context, receiver: Value, h: *u8, validate: bool) -> Result<Value,AllocError> {
+  if (!validate) return bind(vm,c,receiver,h);
+  unsafe {
+    if (h == nullptr) {
+      if (sys.silk_wasm_error_kind((*c).store) == 3) return .Err(.OutOfMemory);
+      return .Ok(boolean(false));
+    }
+    // A validated module has no imports bound, and has never escaped.
+    node := (*c).head;
+    if (node != nullptr && (*node).handle == h) {
+      (*c).head = (*node).next;
+      (*c).count--;
+      sys.silk_wasm_free(h);
+      sys.free((*u8)node);
+    }
+  }
+  return .Ok(boolean(true));
+}
+
+struct Descriptor {
+  module: *const u8, moduleLen: u32, name: *const u8, nameLen: u32, info: TypeInfo,
+}
+impl Descriptor {
+  fn field(self: &Self) -> str {
+    unsafe { s: str = { .ptr = self.name, .len = self.nameLen }; return s; }
+  }
+  fn origin(self: &Self) -> str {
+    unsafe { s: str = { .ptr = self.module, .len = self.moduleLen }; return s; }
+  }
+  fn load(self: &mut Self, module: *u8, index: u32, imports: bool) -> bool {
+    unsafe {
+      if (imports) return sys.silk_wasm_import_info(module,index,&mut self.module,&mut self.moduleLen,
+          &mut self.name,&mut self.nameLen,&mut self.info) != 0;
+      return sys.silk_wasm_export_info(module,index,&mut self.name,&mut self.nameLen,&mut self.info) != 0;
+    }
+  }
+}
+
+fn metadata(vm: &mut VM, c: *Context, module: *u8, imports: bool) -> Result<Value,AllocError> {
+  count := unsafe { imports ? sys.silk_wasm_import_count(module) : sys.silk_wasm_export_count(module) };
+  out := try vm.array(count);
+  for (i: u32 = 0; i < count; i++) {
+    d: Descriptor = {};
+    if (!d.load(module,i,imports)) return storeError(vm,c);
+    pair := try vm.object(3);
+    if (imports) {
+      m := try vm.string(d.origin());
+      try vm.setField(pair,"module",m);
+    }
+    name := try vm.string(d.field());
+    kind := try vm.string(kindName(d.info.kind));
+    try vm.setField(pair,"name",name);
+    try vm.setField(pair,"kind",kind);
+    try vm.push(out,pair);
+  }
+  return .Ok(out);
+}
+
+fn arrayBytes(vm: &mut VM, data: *const u8, length: usize) -> Result<Value,AllocError> {
+  out := try vm.array(length);
+  for (i: usize = 0; i < length; i++) try vm.push(out,number((f64)unsafe { data[i] }));
+  return .Ok(out);
+}
+
+fn sections(vm: &mut VM, module: *u8, name: Value) -> Result<Value,AllocError> {
+  if (name.tag != .String || vm.asText(name).len > 0xffffffffU) return typeError(vm);
+  count := unsafe { sys.silk_wasm_custom_count(module,vm.asText(name).ptr,(u32)vm.asText(name).len) };
+  out := try vm.array(count);
+  for (i: u32 = 0; i < count; i++) {
+    n: u32 = 0;
+    data := unsafe { sys.silk_wasm_custom(module,vm.asText(name).ptr,(u32)vm.asText(name).len,i,&mut n) };
+    row := try arrayBytes(vm,data,n);
+    try vm.push(out,row);
+  }
+  return .Ok(out);
+}
+
+fn instantiate(vm: &mut VM, c: *Context, receiver: Value, mod: Value, imports: Value) -> Result<Value,AllocError> {
+  module := lookup(c,mod);
+  if (module == nullptr || unsafe { sys.silk_wasm_kind(module) } != MODULE) return typeError(vm);
+  count := unsafe { sys.silk_wasm_import_count(module) };
+  entries := Vec<Import>.new(unsafe { (*c).a });
+  blank: Import = {};
+  try entries.pushRepeated(blank,count);
+  for (i: u32 = 0; i < count; i++) {
+    d: Descriptor = {};
+    if (!d.load(module,i,true)) return storeError(vm,c);
+    source := vm.getField(imports,d.origin());
+    if (source.tag != .Object) return failed(vm,"LinkError","Missing WebAssembly import module");
+    value := vm.getField(source,d.field());
+    h := lookup(c,value);
+    slot := &mut entries.asMutSlice()[i];
+    if (h != nullptr) slot.handle = h;
+    else if (d.info.kind == FUNCTION && value.tag == .Function) {
+      slot.callable = root(c,value);
+      if (slot.callable == nullptr) return .Err(.OutOfMemory);
+    } else if (d.info.kind != GLOBAL || !toNative(c,d.info.valueType,value,&mut slot.value))
+      return failed(vm,"LinkError","Invalid WebAssembly import");
+  }
+  instance := unsafe { sys.silk_wasm_instantiate(module,entries.asSlice().ptr,count,0) };
+  if (instance == nullptr) {
+    unsafe { sys.silk_wasm_release_start_trap((*c).store); }
+    if (vm.fault != RuntimeError.None) return .Ok(undefined());
+    thrown := unsafe { sys.silk_wasm_last_exception((*c).store) };
+    if (thrown != nullptr) {
+      ex := try wrapper(vm,c,thrown);
+      return .Ok(vm.raise(ex));
+    }
+    return storeError(vm,c);
+  }
+  try bind(vm,c,receiver,instance);
+  n := unsafe { sys.silk_wasm_export_count(module) };
+  exports := try vm.object(n);
+  for (i: u32 = 0; i < n; i++) {
+    d: Descriptor = {};
+    if (!d.load(module,i,false)) return storeError(vm,c);
+    h := unsafe { sys.silk_wasm_export(instance,i) };
+    value := try wrapper(vm,c,h);
+    try vm.setField(exports,d.field(),value);
+  }
+  return .Ok(exports);
+}
+
+fn invocationResult(vm: &mut VM, c: *Context, inv: *u8, info: &TypeInfo) -> Result<Value,AllocError> {
+  if (vm.fault != .None) return .Ok(undefined());
+  unsafe {
+    if (sys.silk_wasm_invocation_status(inv) != 0) {
+      thrown := sys.silk_wasm_thrown(inv);
+      if (thrown != nullptr) {
+        obj := try wrapper(vm,c,thrown);
+        return .Ok(vm.raise(obj));
+      }
+      return nativeError(vm,c,sys.silk_wasm_invocation_error_kind(inv),sys.silk_wasm_invocation_error(inv));
+    }
+    count: u32 = 0;
+    results := sys.silk_wasm_results(inv,&mut count);
+    if (count != info.resultCount) return typeError(vm);
+    if (count == 0) return .Ok(undefined());
+    if (count == 1) return fromNative(vm,c,info.types[info.parameterCount],results[0]);
+    out := try vm.array(count);
+    for (i: u32 = 0; i < count; i++) {
+      v := try fromNative(vm,c,info.types[info.parameterCount+i],results[i]);
+      try vm.push(out,v);
+    }
+    return .Ok(out);
+  }
+}
+
+fn invoke(vm: &mut VM, c: *Context, handle: *u8, args: Value) -> Result<Value,AllocError> {
+  info: TypeInfo = {};
+  if (unsafe { sys.silk_wasm_function_type(handle,&mut info) } == 0) return storeError(vm,c);
+  // Most function signatures fit on the stack. Large ones spill to the allocator.
+  local: [8]WasmValue = {};
+  large := Vec<WasmValue>.new(unsafe { (*c).a });
+  if (info.parameterCount > 8) try large.pushRepeated(local[0],info.parameterCount);
+  p := info.parameterCount > 8 ? large.asMutSlice().ptr : local[..].ptr;
+  for (i: u32 = 0; i < info.parameterCount; i++) {
+    value := vm.valueAt(args,i);
+    if (!unsafe { toNative(c,info.types[i],value,&mut p[i]) }) return typeError(vm);
+  }
+  inv := unsafe { sys.silk_wasm_call(handle,p,info.parameterCount,0,0) };
+  if (inv == nullptr) return storeError(vm,c);
+  result := invocationResult(vm,c,inv,&info);
+  unsafe { sys.silk_wasm_invocation_free(inv); }
+  return result;
+}
+
+fn typeCode(name: str) -> u32 {
+  if (eq(name,"i32")) return I32;
+  if (eq(name,"i64")) return I64;
+  if (eq(name,"f32")) return F32;
+  if (eq(name,"f64")) return F64;
+  if (eq(name,"externref")) return EXTERNREF;
+  if (eq(name,"funcref") || eq(name,"anyfunc")) return FUNCREF;
+  if (eq(name,"anyref")) return 110;
+  if (eq(name,"eqref")) return 109;
+  if (eq(name,"i31ref")) return 108;
+  if (eq(name,"structref")) return 107;
+  if (eq(name,"arrayref")) return 106;
+  if (eq(name,"exnref")) return 105;
+  return 0;
+}
+
+fn indexOf(value: Value) -> Option<u64> {
+  if (value.tag == .BigInt) {
+    n := bigintValue(value);
+    if (n >= 0) return .Some((u64)n);
+  }
+  if (value.tag != .Number || !(value.number >= 0 && value.number <= 9007199254740991.0))
+    return .None;
+  return .Some((u64)value.number);
+}
+
+fn indexValue(wide: bool, value: u64) -> Value {
+  return wide ? bigint((i64)value) : number((f64)value);
+}
+
+fn initial(c: *Context, t: u32, v: Value, output: &mut WasmValue) -> bool {
+  if (v.tag == .Undefined && t != EXTERNREF) return true;
+  return toNative(c,t,v,output);
+}
+
+fn makeResource(vm: &mut VM, c: *Context, op: str, receiver: Value, desc: Value,
+    argument: Value) -> Result<Value,AllocError> {
+  if (desc.tag != .Object) return typeError(vm);
+  store := unsafe { (*c).store };
+  value: WasmValue = {};
+  if (eq(op,"global")) {
+    t := typeCode(vm.asText(vm.getField(desc,"value")));
+    if (t == 0 || !initial(c,t,argument,&mut value)) return typeError(vm);
+    mutability := vm.getField(desc,"mutable");
+    handle := unsafe { sys.silk_wasm_global(store,t,(u8)(mutability.tag == .Boolean && mutability.id != 0),&value) };
+    return bind(vm,c,receiver,handle);
+  }
+  if (eq(op,"tag")) {
+    parameters := vm.getField(desc,"parameters");
+    if (parameters.tag != .Array || vm.size(parameters) > 65535) return typeError(vm);
+    types := try Vec<u8>.zeroed(unsafe { (*c).a },vm.size(parameters));
+    for (i: usize = 0; i < types.len(); i++) {
+      code := typeCode(vm.asText(vm.valueAt(parameters,i)));
+      if (code == 0) return typeError(vm);
+      types.asMutSlice()[i] = (u8)code;
+    }
+    h := unsafe { sys.silk_wasm_tag(store,types.asSlice().ptr,(u32)types.len()) };
+    return bind(vm,c,receiver,h);
+  }
+  address := vm.getField(desc,"address");
+  wide := eq(vm.asText(address),"i64");
+  if (address.tag != .Undefined && !wide && !eq(vm.asText(address),"i32")) return typeError(vm);
+  minimum := vm.getField(desc,"initial");
+  if (minimum.tag == .Undefined) minimum = vm.getField(desc,"minimum");
+  maximum := vm.getField(desc,"maximum");
+  if ((minimum.tag == .BigInt) != wide) return typeError(vm);
+  lo := match indexOf(minimum) { .Some(n) => n, .None => { return typeError(vm); } };
+  hi: u64 = 0;
+  has := maximum.tag != .Undefined;
+  if (has) {
+    if ((maximum.tag == .BigInt) != wide) return typeError(vm);
+    hi = match indexOf(maximum) { .Some(n) => n, .None => { return typeError(vm); } };
+    if (lo > hi) return failed(vm,"RangeError","WebAssembly minimum exceeds maximum");
+  }
+  if (eq(op,"memory")) {
+    shared := vm.getField(desc,"shared");
+    share := shared.tag == .Boolean && shared.id != 0;
+    if (share && !has) return typeError(vm);
+    h := unsafe { sys.silk_wasm_memory(store,lo,hi,(u8)has,(u8)share,(u8)wide) };
+    return bind(vm,c,receiver,h);
+  }
+  t := typeCode(vm.asText(vm.getField(desc,"element")));
+  if (t == 0 || t > FUNCREF || !initial(c,t,argument,&mut value)) return typeError(vm);
+  h := unsafe { sys.silk_wasm_table(store,t,lo,hi,(u8)has,&value,(u8)wide) };
+  return bind(vm,c,receiver,h);
+}
+
+fn exception(vm: &mut VM, c: *Context, op: str, obj: Value, tagObj: Value,
+    arg: Value) -> Result<Value,AllocError> {
+  tag := lookup(c,tagObj);
+  if (tag == nullptr || unsafe { sys.silk_wasm_kind(tag) } != TAG) return typeError(vm);
+  n := unsafe { sys.silk_wasm_tag_count(tag) };
+  types := unsafe { sys.silk_wasm_tag_types(tag) };
+  if (eq(op,"exception")) {
+    if (arg.tag != .Array || vm.size(arg) != n) return typeError(vm);
+    values := Vec<WasmValue>.new(unsafe { (*c).a });
+    try values.reserve(n);
+    for (i: u32 = 0; i < n; i++) {
+      v: WasmValue = {};
+      if (!toNative(c,unsafe { types[i] },vm.valueAt(arg,i),&mut v)) return typeError(vm);
+      try values.push(v);
+    }
+    h := unsafe { sys.silk_wasm_exception(tag,values.asSlice().ptr,n) };
+    return bind(vm,c,obj,h);
+  }
+  h := lookup(c,obj);
+  if (h == nullptr || unsafe { sys.silk_wasm_kind(h) } != EXCEPTION) return typeError(vm);
+  isTag := unsafe { sys.silk_wasm_exception_is(h,tag) != 0 };
+  if (eq(op,"is")) return .Ok(boolean(isTag));
+  if (!isTag) return typeError(vm);
+  i := match indexOf(arg) { .Some(v) => v, .None => { return typeError(vm); } };
+  if (i >= n) return failed(vm,"RangeError","Invalid WebAssembly exception argument");
+  value: WasmValue = {};
+  if (unsafe { sys.silk_wasm_exception_get(h,tag,(u32)i,&mut value) } == 0) return storeError(vm,c);
+  return fromNative(vm,c,unsafe { types[i] },value);
+}
+
+// A VM view keeps the backing alive independently of its store. Non-shared
+// growth detaches the old view. Shared views retain their original bounds.
+fn backingBuffer(vm: &mut VM, c: *Context, handle: *u8) -> Result<Value,AllocError> {
+  unsafe {
+    owner := (*Owner)sys.silk_wasm_get_host(handle);
+    if (owner == nullptr) return typeError(vm);
+    if ((*owner).buffer.tag != .Undefined) return .Ok((*owner).buffer);
+    args: [1]Value = { try vm.string(sys.silk_wasm_memory_shared(handle) != 0 ? "sharedBuffer" : "buffer") };
+    obj := try vm.callback((*c).factory,args);
+    backing := sys.silk_wasm_memory_backing(handle);
+    data := sys.silk_wasm_memory_data(handle);
+    size := sys.silk_wasm_memory_size(handle);
+    sys.silk_wasm_backing_retain(backing);
+    match vm.initExternalBuffer(obj,data,size,backing,sys.silk_wasm_backing_release) {
+      .Ok(ok) => {
+        if (!ok) {
+          sys.silk_wasm_backing_release(backing);
+          return typeError(vm);
+        }
+      },
+      .Err(e) => { sys.silk_wasm_backing_release(backing); return .Err(e); }
+    }
+    (*owner).buffer = obj;
+    return .Ok(obj);
+  }
+}
+
+fn memory(vm: &mut VM, c: *Context, handle: *u8, op: str, arg: Value, extra: Value) -> Result<Value,AllocError> {
+  size := unsafe { sys.silk_wasm_memory_size(handle) };
+  if (eq(op,"buffer")) return backingBuffer(vm,c,handle);
+  if (eq(op,"byteLength")) return .Ok(number((f64)size));
+  if (eq(op,"shared")) return .Ok(boolean(unsafe { sys.silk_wasm_memory_shared(handle) != 0 }));
+  offset := match indexOf(arg) { .Some(v) => v, .None => { return typeError(vm); } };
+  if (eq(op,"grow")) {
+    previous: u64 = 0;
+    wide := unsafe { sys.silk_wasm_address64(handle) != 0 };
+    if (wide != (arg.tag == .BigInt)) return typeError(vm);
+    if (unsafe { sys.silk_wasm_memory_grow(handle,offset,&mut previous) } == 0) return storeError(vm,c);
+    return .Ok(indexValue(wide,previous));
+  }
+  write := eq(op,"write");
+  if ((!write && !eq(op,"read")) || (write && extra.tag != .Array)) return typeError(vm);
+  n: u64 = vm.size(extra);
+  if (!write) n = match indexOf(extra) { .Some(v) => v, .None => { return typeError(vm); } };
+  if (offset > size || n > size-offset) return failed(vm,"RangeError","WebAssembly memory access out of bounds");
+  data := unsafe { sys.silk_wasm_memory_data(handle) };
+  if (!write) {
+    if (n == 0) return vm.array(0);
+    return arrayBytes(vm,unsafe { data+offset },n);
+  }
+  for (i: usize = 0; i < n; i++) {
+    v := vm.valueAt(extra,i);
+    if (v.tag != .Number || !(v.number >= 0 && v.number <= 255) || (f64)(u8)v.number != v.number)
+      return typeError(vm);
+  }
+  for (i: usize = 0; i < n; i++) unsafe { data[offset+i] = (u8)vm.valueAt(extra,i).number; }
+  return .Ok(undefined());
+}
+
+fn resource(vm: &mut VM, c: *Context, handle: *u8, kind: u32, op: str, arg: Value, extra: Value) -> Result<Value,AllocError> {
+  t := unsafe { sys.silk_wasm_value_type(handle) };
+  value: WasmValue = {};
+  if (kind == GLOBAL) {
+    if (eq(op,"set")) {
+      if (!toNative(c,t,arg,&mut value)) return typeError(vm);
+      if (unsafe { sys.silk_wasm_global_set(handle,&value) } == 0) return storeError(vm,c);
+      return .Ok(undefined());
+    }
+    if (!eq(op,"get")) return typeError(vm);
+    if (unsafe { sys.silk_wasm_global_get(handle,&mut value) } == 0) return storeError(vm,c);
+    return fromNative(vm,c,t,value);
+  }
+  wide := unsafe { sys.silk_wasm_address64(handle) != 0 };
+  if (eq(op,"length")) return .Ok(indexValue(wide,unsafe { sys.silk_wasm_table_size(handle) }));
+  if (wide != (arg.tag == .BigInt)) return typeError(vm);
+  index := match indexOf(arg) { .Some(n) => n, .None => { return typeError(vm); } };
+  if (eq(op,"get")) {
+    if (unsafe { sys.silk_wasm_table_get(handle,index,&mut value) } == 0) return storeError(vm,c);
+    return fromNative(vm,c,t,value);
+  }
+  if (!initial(c,t,extra,&mut value)) return typeError(vm);
+  if (eq(op,"grow")) {
+    old: u64 = 0;
+    if (unsafe { sys.silk_wasm_table_grow(handle,index,&value,&mut old) } == 0) return storeError(vm,c);
+    return .Ok(indexValue(wide,old));
+  }
+  if (!eq(op,"set")) return typeError(vm);
+  if (unsafe { sys.silk_wasm_table_set(handle,index,&value) } == 0) return storeError(vm,c);
+  return .Ok(undefined());
+}
+
+fn dispatch(vm: &mut VM, c: *Context, args: NativeCall) -> Result<Value,AllocError> {
+  command := args.arg(vm,0);
+  data: [24]u8 = {};
+  n := vm.asText(command).len;
+  if (n > 24) return typeError(vm);
+  for (i: usize = 0; i < n; i++) data[i] = vm.asText(command)[i];
+  op: str = data[..n];
+  obj := args.arg(vm,1);
+  arg := args.arg(vm,2);
+  extra := args.arg(vm,3);
+  if (eq(op,"init")) {
+    if (obj.tag != .Function || unsafe { (*c).factory.tag } != .Undefined) return typeError(vm);
+    unsafe { (*c).factory = obj; }
+    return .Ok(undefined());
+  }
+  if (eq(op,"validate") || eq(op,"module")) return compileModule(vm,c,obj,arg,eq(op,"validate"));
+  if (eq(op,"instance")) return instantiate(vm,c,obj,arg,extra);
+  if (eq(op,"memory") || eq(op,"table") || eq(op,"global") || eq(op,"tag"))
+    return makeResource(vm,c,op,obj,arg,extra);
+  if (eq(op,"exception") || eq(op,"getArg") || eq(op,"is")) return exception(vm,c,op,obj,arg,extra);
+  handle := lookup(c,obj);
+  if (handle == nullptr) return typeError(vm);
+  kind := unsafe { sys.silk_wasm_kind(handle) };
+  if (kind == MODULE) {
+    if (eq(op,"imports") || eq(op,"exports")) return metadata(vm,c,handle,eq(op,"imports"));
+    if (eq(op,"custom")) return sections(vm,handle,arg);
+  }
+  if (kind == MEMORY) return memory(vm,c,handle,op,arg,extra);
+  if (kind == GLOBAL || kind == TABLE) return resource(vm,c,handle,kind,op,arg,extra);
+  if (kind == FUNCTION && eq(op,"call")) return invoke(vm,c,handle,arg);
+  return typeError(vm);
+}

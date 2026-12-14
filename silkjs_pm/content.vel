@@ -203,7 +203,24 @@ impl<'a> Cache<'a> {
   // complete registry URL, so scopes and registry changes remain isolated.
   pub fn document(self: &Self, a: AllocRef, client: &mut dyn Transport, files: &[NpmIni], name: str) -> Result<JsonDoc, PmError> {
     if (!validName(name)) return .Err(.InvalidPackage);
-    registry := match registryFor(files, name) { .Some(v) => v, .None => "https://registry.npmjs.org/" };
+    registry: str = "https://registry.npmjs.org/";
+    match registryFor(files, name) {
+      .Some(v) => { registry = v; },
+      .None => {
+        // An explicitly configured but unusable registry must not leak a
+        // private package name to the public fallback.
+        slash := match text.findByte(name, '/', 0) { .Some(v) => v, .None => (usize)0 };
+        for (i: usize = 0; i < files.len; i++) {
+          entries := files[i].items();
+          for (j: usize = 0; j < entries.len; j++) {
+            if (entries[j].sectioned) continue;
+            key := entries[j].key();
+            if (text.eq(key, "registry") || (slash > 0 && key.len == slash + 9 &&
+              text.startsWith(key, name[..slash]) && text.endsWith(key, ":registry"))) return .Err(.InvalidPackage);
+          }
+        }
+      },
+    };
     url := match packumentUrl(a, registry, name) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
     hash := Sha256.hash(url.asBytes());
     path := match hexFile(a, self.directory, "doc-", hash.asBytes()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
@@ -478,9 +495,10 @@ fn rename(a: AllocRef, src: str, dest: str) -> bool {
   return unsafe { os.rename(p, q) } == 0;
 }
 
-fn publish(a: AllocRef, members: &[Place], retain: &mut bool) -> Result<bool, PmError> {
+fn replaceTrees(a: AllocRef, members: &[Place], chosen: &[bool], retain: &mut bool) -> Result<bool, PmError> {
   done: usize = 0;
   while (done < members.len) {
+    if (done > 0 && chosen.len > 0 && !chosen[done]) { done++; continue; }
     place := &members[done];
     if (place.existing && !rename(a, place.modules.asStr(), place.previous.asStr())) break;
     if (!rename(a, place.stage.asStr(), place.modules.asStr())) {
@@ -492,6 +510,7 @@ fn publish(a: AllocRef, members: &[Place], retain: &mut bool) -> Result<bool, Pm
   if (done == members.len) return .Ok(true);
   while (done > 0) {
     done--;
+    if (done > 0 && chosen.len > 0 && !chosen[done]) continue;
     place := &members[done];
     if (!rename(a, place.modules.asStr(), place.stage.asStr())) *retain = true;
     if (place.existing && !rename(a, place.previous.asStr(), place.modules.asStr())) *retain = true;
@@ -499,8 +518,58 @@ fn publish(a: AllocRef, members: &[Place], retain: &mut bool) -> Result<bool, Pm
   return .Err(.Io);
 }
 
+// Filtered publication must preserve the store entries referenced by the
+// unselected workspaces. Prepare the move log before changing any paths.
+owned struct Kept {
+  src: ByteBuf,
+  dst: ByteBuf,
+}
+
+fn keepExisting(a: AllocRef, list: &mut Vec<Kept>, src: str, dst: str, store: bool) -> Result<bool, PmError> {
+  names := match fs.listDir(a, src) { .Ok(v) => v, .Err(_) => { return .Err(.Io); }, };
+  for (i: usize = 0; i < names.len(); i++) {
+    name := names.asSlice()[i].asStr();
+    if (!store && (text.eq(name, ".sjs") || text.eq(name, MARKER))) continue;
+    from := try join(a, src, name);
+    to := try join(a, dst, name);
+    if let .Ok(_) = fs.lstat(a, to.asStr()) { continue; }
+    entry: Kept = { from, to };
+    if let .Err(_) = list.push(entry) { return .Err(.Allocation); }
+  }
+  return .Ok(true);
+}
+
+fn publish(a: AllocRef, members: &[Place], chosen: &[bool], retain: &mut bool) -> Result<bool, PmError> {
+  root := &members[0];
+  if (chosen.len == 0 || !root.existing) return replaceTrees(a, members, chosen, retain);
+  list := Vec<Kept>.new(a);
+  if (!chosen[0]) try keepExisting(a, &mut list, root.modules.asStr(), root.stage.asStr(), false);
+  src := try join(a, root.modules.asStr(), ".sjs");
+  dst := try join(a, root.stage.asStr(), ".sjs");
+  if let .Ok(st) = fs.lstat(a, src.asStr()) {
+    if (!st.isDir || st.isSymlink) return .Err(.Unmanaged);
+    try mkdir(a, dst.asStr());
+    try keepExisting(a, &mut list, src.asStr(), dst.asStr(), true);
+  }
+  done: usize = 0;
+  while (done < list.len()) {
+    entry := &list.asSlice()[done];
+    if (!rename(a, entry.src.asStr(), entry.dst.asStr())) break;
+    done++;
+  }
+  if (done == list.len()) {
+    if let .Ok(_) = replaceTrees(a, members, chosen, retain) { return .Ok(true); }
+  }
+  while (done > 0 && !*retain) {
+    done--;
+    entry := &list.asSlice()[done];
+    if (!rename(a, entry.dst.asStr(), entry.src.asStr())) *retain = true;
+  }
+  return .Err(.Io);
+}
+
 fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph, members: &[str],
-  options: InstallOptions, root: str, temporary: str, retain: &mut bool) -> Result<Installed, PmError> {
+  options: InstallOptions, chosen: &[bool], root: str, temporary: str, retain: &mut bool) -> Result<Installed, PmError> {
   totals: Installed = {};
   places := Vec<Place>.new(a);
   queue := Vec<usize>.new(a);
@@ -510,7 +579,9 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
     match names.insert(members[i], true) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
     place := try memberPlace(a, root, temporary, members[i], i);
     match places.push(place) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
-    match queue.push(i) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    if (chosen.len == 0 || chosen[i]) {
+      match queue.push(i) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    }
   }
   for (i: usize = members.len; i < graph.count(); i++) {
     place := try packagePlace(a, graph, &places.asSlice()[0], i);
@@ -537,8 +608,23 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
     }
   }
   for (i: usize = 0; i < queue.len(); i++) try connect(a, graph, places.asSlice(), queue.asSlice()[i], &mut totals);
-  try publish(a, places.asSlice()[..members.len], retain);
+  try publish(a, places.asSlice()[..members.len], chosen, retain);
   return .Ok(totals);
+}
+
+pub fn installSelected(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph,
+  project: str, members: &[str], options: InstallOptions, chosen: &[bool]) -> Result<Installed, PmError> {
+  if (members.len == 0 || members.len != graph.importerCount() ||
+    (chosen.len > 0 && chosen.len != members.len)) return .Err(.Workspace);
+  root := match paths.canonicalize(a, project) { .Ok(v) => v, .Err(_) => { return .Err(.Workspace); }, };
+  prefix := try join(a, root.asStr(), ".sjs-stage-");
+  temporary := match fs.createTempDir(a, prefix.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Io); }, };
+  retain := false;
+  outcome := populate(a, cache, client, graph, members, options, chosen, root.asStr(), temporary.asStr(), &mut retain);
+  if (!retain) {
+    match fs.removeDirAll(a, temporary.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
+  }
+  return outcome;
 }
 
 // Publish only after successful acquisition, validation, extraction and linking.
@@ -546,16 +632,8 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
 // workspace replace the full tree, removing stale dependencies and commands.
 pub fn install(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph,
   project: str, members: &[str], options: InstallOptions) -> Result<Installed, PmError> {
-  if (members.len == 0 || members.len != graph.importerCount()) return .Err(.Workspace);
-  root := match paths.canonicalize(a, project) { .Ok(v) => v, .Err(_) => { return .Err(.Workspace); }, };
-  prefix := try join(a, root.asStr(), ".sjs-stage-");
-  temporary := match fs.createTempDir(a, prefix.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Io); }, };
-  retain := false;
-  outcome := populate(a, cache, client, graph, members, options, root.asStr(), temporary.asStr(), &mut retain);
-  if (!retain) {
-    match fs.removeDirAll(a, temporary.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(.Io); }, };
-  }
-  return outcome;
+  all: &[bool] = { .ptr = nullptr, .len = 0 };
+  return installSelected(a, cache, client, graph, project, members, options, all);
 }
 
 // Queue dependency descriptors (string views) rather than Manifest records.

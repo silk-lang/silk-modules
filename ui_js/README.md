@@ -1,16 +1,48 @@
-# JavaScript UI calls
+# JavaScript UI
 
-This optional package connects [SilkJS](../silkjs/) to the [SilkUI tree](../silkui/). It borrows the same tree and VM types as the root facade. The [executable example](main.vel) builds an ES module with the generated prelude, executes it through the native host, applies the recorded operations and verifies the resulting tree.
+This optional package connects [SilkJS](../silkjs/) to the retained [SilkUI tree](../silkui/). It runs scripts in a local Vel VM. [The window host](window/) integrates the same bridge with the desktop event loop.
 
-Run these commands from this directory.
+Run from this directory.
 
 ```sh
-vel run --backend=direct --cfg allocChecks
-vel run --backend=llvm -O3 --cfg allocChecks
+vel run --target tests --backend=direct --cfg allocChecks
+vel run --target tests --backend=llvm -O3 --cfg allocChecks
+vel run --target demo --backend=direct -O3
+vel run --target demo --backend=llvm -O3
 ```
 
-Append application code to the buffer from `prelude(a)`. Pass the resulting module through `Bridge.run` and call `apply` with a fresh tree, per-node `InlineStyles` storage and CSS metrics. Keep the VM alive and unchanged while the tree or style storage borrows its strings. `apply` reports the first failed operation and leaves earlier operations in place. `attributeValue` looks up the last recorded string attribute for a node ID, including name aliases and explicit removals. It reads the command log and has no knowledge of tree operations performed outside the log.
+[The headless demo](demo.vel) loads [the original counter app](examples/demo.js), builds its 1,000-dot tree, computes a 1040 × 720 frame, delivers a click and runs the next animation frame. It checks the resulting text and prints `CLICKED`. This is a script and layout test. Use the window package to draw the app.
 
-[The bridge](bridge.vel) covers creation, insertion, reparenting, removal, destruction, text, listener flags, basic focus and capture, scrolling, state-specific inline style and a subset of attributes. It uses a synchronous buffer and expects integer node IDs. The [conversion layer](calls.vel) handles ARIA role fallbacks, HTML attribute validation, cursor names, input marks and atoms, binary text, pointer bits, event codes, BigInt argument strings and base64 wrapping for Vel compiled sheets. The compiled sheet format is Vel-specific.
+## Script interface
 
-Remaining work includes automatic restyling on interaction, selector integration for recorded attributes, complete form state, batched stylesheet updates, event callbacks into JS, frame scheduling, motion, rich editing, Markdown, GPU and browser bindings, and the original application examples.
+```js
+import { createBox, createText, mount } from "@silkui/core";
+
+const label = createText("Click me");
+const button = createBox({ width: 140, height: 48 }, label);
+button.tabIndex = 0;
+button.look("hover").set({ backgroundColor: "skyblue" });
+let clicks = 0;
+button.addEventListener("click", () => { label.data = "Clicked " + ++clicks; });
+mount(createBox({ width: 400, height: 300 }, button));
+```
+
+The [core module](core.js) provides element and text construction, DOM child lists and mutation, attributes, class lists, explicit focus and capture, inline and state styles, adopted stylesheets, selectors, computed style, geometry, scrolling, hit testing, resize and intersection callbacks, ranges and document selection. Handlers receive capture, target and bubble phases. The dispatcher takes a path snapshot, supports listener removal during delivery, and honors once, passive, stop and prevention flags.
+
+The [prelude](prelude.js) also supports raw numeric `__ui` calls, animation frames, one-shot and interval timers, microtasks and immediate promise jobs. The clock starts at zero. Pass nondecreasing milliseconds to `advance`. Frame callbacks scheduled inside another frame wait until the next turn. Script exceptions reach the host as runtime errors.
+
+## Vel host
+
+1. Call `ui.compile(a, source)` to create the VM with entry module zero, the prelude and the core package. Register additional modules with `ui.addSource(a, &mut vm.program, name, source)` before running it. For a minimal raw host, append application code to the buffer returned by `ui.prelude(a)` and compile a single module using SilkJS.
+2. Create `Bridge.new(a)` and call `bridge.run(&mut vm)`. Use `bridge.apply(&vm, &mut tree, styles, &metrics)` for the first batch. Provide a fresh tree and one `silkui.InlineStyles` per node slot. Core node IDs start at one. Failures report the first failed operation and leave prior operations applied.
+3. Save `bridge.len()` before each script turn. Use `ui.sendEvent(&mut bridge, &mut vm, &runtime, record)` while a SilkUI runtime record's payload remains live. Feed the returned prevention decision into the default action. Avoid delivering the previewed event twice. For synthetic events use `ui.dispatch(&mut bridge, &mut vm, kind, target, x, y)`, with the numeric event kind from `ui.kindCode`.
+4. Call `ui.advance(&mut bridge, &mut vm, milliseconds)` on a frame. Its result and `ui.pending(&mut vm)` report whether jobs, timers or frame callbacks remain. Call `advance` on layout changes to notify observers. A custom native provider can forward UI calls to `bridge.native(vm, args)` and pass itself to the same event functions. In that case run `ui.flush` after the initial `vm.runWith` for pending jobs.
+5. Apply only the new operations with `bridge.applyFrom(&vm, &mut tree, styles, &metrics, savedLength)`. The log is append-only until a new run. `touched(i)` returns a record's node ID. `attributeValue` searches the log backwards, respecting aliases and removals. For state changes, `restyle` updates the tree and `cascade` also exposes the selected node's declarations for painting. Use `hasSheets` to decide whether selector dependencies require a wider refresh.
+
+The VM owns the interned text. String byte buffers are independent of the growing VM tables. Keep the same VM and bytecode alive while the tree or style storage references those strings. Release the tree before replacing the VM. The VM retains interned strings, objects and captured frames for its lifetime. Use trusted scripts. Its instruction limit excludes native work and cannot provide isolation.
+
+## Regression coverage and limits
+
+[Script tests](script_tests.vel) use the upstream [fixtures](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/tests/fixtures) in [examples](examples/). They exercise the raw and core counters, selectors, computed style, geometry across three observer frames, document selection with prevented selection start, and the terminal textarea with real SilkUI key and text records. [Call conversion tests](main.vel) cover roles, input marks and atoms, binary text, mouse bits, listener codes and the Vel compiled sheet format. Run `python3 embed.py` after editing the JS sources to refresh [the embedded strings](scripts.vel).
+
+The bridge targets a subset of the upstream APIs. It does not implement full HTML parsing, form validation, rich editing, automatic tree-wide style invalidation for every mutation, Markdown, canvas or GPU commands, browser or Node adapters, framework packages, or general asynchronous promises. Selector snapshots support up to 64 ancestor levels, 512 peer elements and 1,023 attribute entries. The selector syntax guard and related-pseudo traversal are partial. CSSOM declaration and sheet edits use bounded scratch storage. Computed values cover selected conversions. Layout reads cache one replay per log revision, with simplified text and range geometry. Intersection measurements handle rectangular scrolling clips and threshold changes. Root margins, transforms, clipping and occlusion are incomplete. Script-side inline updates should use `style.set` or `setProperty`. Timer delay and job ordering are driven by host turns. Performance parity with the original JS engine remains unverified.

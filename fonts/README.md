@@ -2,6 +2,8 @@
 
 Native Vel text shaping based on [Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/shape). The library takes borrowed font bytes and a UTF-8 run and returns glyphs, clusters, advances, offsets and flags. It uses Vel’s Unicode modules. No system fonts, external shaper or FFI are required.
 
+The [WebAssembly package](wasm/) exposes shaping, glyph names, variable axes and outlines in browsers and Node.
+
 Follow the [toolchain setup](../README.md#quick-start) first. Run these commands from the repository root with the included font subsets.
 
 ```sh
@@ -95,7 +97,7 @@ Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature
 - [Native discovery](system.vel) loads TTF, OTF, TTC and OTC files into an owned collection. Use `Collection.new(a, Options.defaults())`, then `directory(path)` for a test directory or `discover()` for Linux and macOS system and user fonts. `face(index)` borrows the stored bytes. Inspect `report()` for skipped files and truncation. Directory scans skip symlinks. Read-only mappings are opened during discovery. Their bytes count toward `report().mapped`. When mapping fails, the heap copy counts toward `maxBytes`. Keep files unchanged during use. Use `add(bytes)` to register owned application fonts.
 - [Persistent index](index.vel) caches family names, local names, style ranges and axis flags in SilkFIx1 format. `discover()` uses `~/.cache/vel-modules/font-index-1` on Linux and `~/Library/Caches/vel-modules/font-index-1` on macOS. Set `SILK_FONT_INDEX=0` to skip this cache. For a custom directory, call `loadIndex(path)` before scanning and `saveIndex(path)` afterward. Path, size and nanosecond modification time determine hits. A warm scan skips descriptor parsing and still opens the files. The cache is disposable.
 - [Fallback](fallback.vel) uses the collection's CSS family matching and caches character maps and script chains. Configure generic names with `addGeneric` or `defaultGenerics` (included in discovery), then register fallback families with `addScriptFallback` and `addFallback`. Use `chain` for named families or `matchGeneric` for a generic family. Pass selections to `FontMatcher.new(a, &collection)` through its `select` or `nextRun` methods. Script-specific fallbacks take precedence over general fallbacks, followed by remaining families in insertion order.
-- The full generated font table API, host and document font overlays, Windows system paths and the upstream Wasm wrapper remain outside this port.
+- The [Wasm wrapper](wasm/) exposes shaping and font information. The full generated font table API, general host and document font overlays, and Windows system paths remain outside this port.
 
 ## Verify against Silk
 

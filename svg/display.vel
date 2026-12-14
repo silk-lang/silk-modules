@@ -1,0 +1,186 @@
+// Device-space display list shared by software replay, GPU scene lowering,
+// retained hit testing and mesh extraction. All paint and geometry data
+// is owned, so recording never extends the lifetime of the XML or fonts.
+import svg.edges { Edge }
+import svg.gradient { Brush }
+import svg.raster { paintBrush }
+import graphics.blend { Blend, blend }
+import graphics.color
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+
+pub enum Operation : u8 { Solid, Gradient, Image, Push, Pop }
+pub enum UnsupportedSvgFeature : u8 {
+  None, Filter, ClipPath, Mask, BlendMode, ProjectiveTransform, NonScalingStroke, RasterImage, RecursionLimit
+}
+
+pub struct Command {
+  pub op: Operation,
+  pub start: usize,
+  pub end: usize,
+  pub paint: usize,
+  pub rgba: u32,
+  pub evenOdd: bool,
+  pub blend: Blend,
+  pub opacity: u8,
+  // Optional 1-based image indices. The clip alone limits pointer hits.
+  pub mask: usize,
+  pub clip: usize,
+  pub node: usize,
+  pub host: usize,
+  pub ignoreHit: bool,
+}
+
+pub struct Hit { pub node: usize, pub host: usize }
+pub struct Lowering {
+  pub fallbacks: usize,
+  pub whole: bool,
+  pub masks: usize,
+  pub solids: usize,
+  pub gradients: usize,
+  pub images: usize,
+  pub layers: usize,
+}
+
+pub owned struct DisplayList {
+  pub width: usize,
+  pub height: usize,
+  pub commands: Vec<Command>,
+  pub edges: Vec<Edge>,
+  pub gradients: Vec<Brush>,
+  pub images: Vec<Vec<u32>>,
+  pub lowering: Lowering,
+  pub unsupported: UnsupportedSvgFeature,
+  pub a: AllocRef,
+}
+
+fn contains(edges: &[Edge], evenOdd: bool, x: f64, y: f64) -> bool {
+  winding: i32 = 0;
+  for (i: usize = 0; i < edges.len; i++) {
+    e := edges[i];
+    if ((e.a.y <= y) == (e.b.y <= y)) continue;
+    if (e.a.x+(y-e.a.y)*(e.b.x-e.a.x)/(e.b.y-e.a.y) > x) {
+      if (evenOdd) winding = 1-winding;
+      else winding += e.a.y < e.b.y ? 1 : -1;
+    }
+  }
+  return winding != 0;
+}
+
+fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32]) -> bool {
+  commands := list.commands.asSlice();
+  size := list.width*list.height;
+  for (i := start; i < end; i++) {
+    cmd := commands[i];
+    if (cmd.op == .Push) {
+      if (cmd.end <= i || cmd.end >= end) return false;
+      child := match Vec<u32>.zeroed(list.a,size) { .Ok(v) => v, .Err(_) => { return false; } };
+      if (!replay(list,i+1,cmd.end,child.asMutSlice())) return false;
+      src := child.asSlice();
+      for (k: usize = 0; k < size; k++) {
+        rgba := src[k];
+        if (cmd.mask != 0) rgba = color.opacity(rgba,(u8)list.images.asSlice()[cmd.mask-1].asSlice()[k]);
+        pixels[k] = blend(color.opacity(rgba,cmd.opacity),pixels[k],cmd.blend,true);
+      }
+      i = cmd.end;
+    } else if (cmd.op == .Image) {
+      src := list.images.asSlice()[cmd.paint].asSlice();
+      if (src.len != size) return false;
+      for (k: usize = 0; k < size; k++) pixels[k] = color.over(src[k],pixels[k]);
+    } else if (cmd.op == .Solid || cmd.op == .Gradient) {
+      edges := list.edges.asSlice()[cmd.start..cmd.end];
+      if (cmd.op == .Gradient) {
+        if (!paintBrush(list.a,pixels,list.width,list.height,edges,&list.gradients.asSlice()[cmd.paint],cmd.evenOdd)) return false;
+      } else {
+        solid: Brush = { .solid = cmd.rgba };
+        if (!paintBrush(list.a,pixels,list.width,list.height,edges,&solid,cmd.evenOdd)) return false;
+      }
+    } else return false;
+  }
+  return true;
+}
+
+impl DisplayList {
+  pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
+    out: Self = { .a = a, .width = width, .height = height, .commands = Vec<Command>.new(a),
+      .edges = Vec<Edge>.new(a), .gradients = Vec<Brush>.new(a), .images = Vec<Vec<u32>>.new(a) };
+    return out;
+  }
+
+  pub fn reject(self: &mut Self, feature: UnsupportedSvgFeature) {
+    if (self.unsupported == .None) self.unsupported = feature;
+  }
+
+  pub fn add(self: &mut Self, cmd: Command) -> bool {
+    if (self.commands.len() >= 1048576) return false;
+    return match self.commands.push(cmd) { .Ok(_) => true, .Err(_) => false };
+  }
+
+  pub fn paint(self: &mut Self, cmd: Command, edges: &[Edge], brush: &Brush, evenOdd: bool) -> bool {
+    if (edges.len == 0) return true;
+    cmd.start = self.edges.len();
+    cmd.end = cmd.start + edges.len;
+    if (cmd.end > 16777216) return false;
+    match self.edges.pushSlice(edges) { .Ok(_) => {}, .Err(_) => { return false; } };
+    cmd.evenOdd = evenOdd;
+    cmd.opacity = 255;
+    if (brush.count == 0) {
+      cmd.op = .Solid;
+      cmd.rgba = brush.solid;
+      self.lowering.solids++;
+    } else {
+      cmd.op = .Gradient;
+      cmd.paint = self.gradients.len();
+      match self.gradients.push(*brush) { .Ok(_) => {}, .Err(_) => { return false; } };
+      self.lowering.gradients++;
+    }
+    return self.add(cmd);
+  }
+
+  pub fn store(self: &mut Self, image: Vec<u32>) -> bool {
+    if (image.len() == 0 || self.images.len() >= 67108864 / image.len()) return false;
+    return match self.images.push(image) { .Ok(_) => true, .Err(_) => false };
+  }
+
+  pub fn image(self: &mut Self, cmd: Command, pixels: Vec<u32>, cpu: bool) -> bool {
+    cmd.op = .Image;
+    cmd.paint = self.images.len();
+    if (!self.store(pixels)) return false;
+    if (cpu) self.lowering.fallbacks++;
+    self.lowering.images++;
+    return self.add(cmd);
+  }
+
+  pub fn executeRange(self: &Self, start: usize, end: usize, pixels: &mut [u32]) -> bool {
+    if (start > end || end > self.commands.len() || pixels.len != self.width*self.height) return false;
+    return replay(self,start,end,pixels);
+  }
+
+  pub fn execute(self: &Self, pixels: &mut [u32]) -> bool {
+    if (self.width == 0 || self.height == 0 || self.height > pixels.len/self.width || pixels.len != self.width*self.height) return false;
+    for (i: usize = 0; i < pixels.len; i++) pixels[i] = 0;
+    return replay(self,0,self.commands.len(),pixels);
+  }
+
+  pub fn hitTest(self: &Self, x: f64, y: f64) -> Option<Hit> {
+    if (!(x >= 0.0 && y >= 0.0 && x < (f64)self.width && y < (f64)self.height)) return .None;
+    pixel := (usize)y*self.width+(usize)x;
+    list := self.commands.asSlice();
+    i := list.len;
+    while (i > 0) {
+      i--;
+      cmd := list[i];
+      if (cmd.op == .Pop) {
+        if (cmd.clip != 0 && (self.images.asSlice()[cmd.clip-1].asSlice()[pixel]&255) == 0) i = cmd.start;
+        continue;
+      }
+      if (cmd.op == .Push || cmd.ignoreHit) continue;
+      if (cmd.op == .Image) {
+        if ((self.images.asSlice()[cmd.paint].asSlice()[pixel]&255) == 0) continue;
+      } else if (!contains(self.edges.asSlice()[cmd.start..cmd.end],cmd.evenOdd,x,y)) continue;
+      hit: Hit = { cmd.node, cmd.host };
+      return .Some(hit);
+    }
+    return .None;
+  }
+}

@@ -1,0 +1,114 @@
+# Loom on X11 and WebGPU
+
+This optional package runs the [Gallery, Showcase, Todo and Counter](../README.md)
+models in a native Linux window. The host translates window events with
+SilkUI, uses its editor for the fields and builds a shared display list for
+the [WebGPU renderer](../../../graphics/ui_renderer/README.md) and CPU compositor.
+The browser examples and core Loom package do not require Dawn.
+
+## Running
+
+For WebGPU, run `sh gpu/prepare.sh` from the repository root as described in
+[GPU setup](../../../gpu/README.md). Run these commands **from this directory**
+so the executable can find Dawn and the WGSL files. Use an X11 display with
+a Vulkan adapter or select Chromium SwiftShader as shown below. Pass
+`--cpu` to skip loading Dawn and render on the CPU.
+
+```sh
+vel run --backend=llvm -O3
+vel run --backend=llvm -O3 -- --showcase
+vel run --backend=llvm -O3 -- --todo
+vel run --backend=llvm -O3 -- --counter
+vel run --backend=direct -O3 -- --cpu
+```
+
+- In Gallery, use Tab and Shift+Tab between controls, arrow keys in menus,
+  lists and tabs, Space or Enter to activate, and Escape to dismiss. Drag
+  the slider or adjust it with arrows, Page Up, Page Down, Home and End.
+  Enter submits the name and inserts a newline in Notes. The fields support
+  selection, undo, redo, clipboard commands and composition. The Delete
+  draft dialog cycles focus and returns it to the trigger. Switch to
+  Virtual and scroll through 10,000 rows.
+- Showcase lets you choose any of the 15 exhibits, toggle dark mode, choose
+  a preview width and inspect actions. Scroll over a wide stage to pan it.
+- In Todo, Enter in the draft or Ctrl+N adds a task. Toggle, filter, delete,
+  scroll and clear completed tasks. The in-memory store completes saves
+  synchronously.
+- In Counter, press Up, Down or Ctrl+R. Auto and Stop change the one-second
+  subscription in Loom's runtime.
+
+## Checking the window
+
+Use an unobscured disposable 24-bit X server without a window manager,
+at least 1072 × 704. For example, start
+`Xvfb :77 -screen 0 1280x800x24 -noreset -nolisten tcp` in another shell.
+Change the backend to `direct` to check the second code generator.
+
+```sh
+export DISPLAY=:77
+export VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json
+vel build --backend=llvm -O3
+demo=.vel-cache/out/loom_examples_native
+for mode in '' --todo --counter --showcase
+do
+  "$demo" --check $mode || exit 1
+  "$demo" --check --cpu $mode || exit 1
+done
+```
+
+The [fixtures](fixtures.vel) exercise the upstream keyboard sequence, modal
+focus, dismissal, pointer selection and drag, virtual list limits, all
+exhibits, task saves and timer cancellation. The host checks a repeated
+frame for glyph uploads and GPU handle growth. It compares all channels
+of the X11 drawable using one XGetImage per frame, before interaction and
+again after resizing. CPU output must match exactly. WebGPU uses
+`Tolerance.frame()` from the renderer. A Direct and LLVM SwiftShader run
+each passed all eight readbacks. Gallery's maximum channel difference was
+34 with 28 of 2,393,600 channels differing by more than 8 on its first
+readback. The other seven readbacks had no such differences.
+
+## Upstream image comparison
+
+Use Pillow and the original modules checkout alongside vel-modules.
+`--snapshot` writes the CPU reference image and exits. The optional
+`--scene` flag applies the actions from
+`loom-components/tests/src/goldens.silk` before the first presentation.
+
+```sh
+vel build --backend=llvm -O3
+.vel-cache/out/loom_examples_native --cpu --scene menu --snapshot /tmp/gallery-menu.png
+python3 goldens.py
+```
+
+[goldens.py](goldens.py) reports the channel differences against the four
+Silk PNGs. Supply `--source DIR` to choose another goldens directory.
+The upstream test allows an absolute difference of at most two on every
+channel. Use `--strict` to apply that requirement. It currently fails.
+
+| Scene | Channels differing by more than 2 | Mean absolute difference |
+| --- | ---: | ---: |
+| Start | 1.542% | 1.0205 |
+| Menu | 2.198% | 1.1933 |
+| Dialog | 3.328% | 1.1019 |
+| Lists | 2.714% | 1.4984 |
+
+The layout follows the upstream Gallery snapshot coordinates. Absolute
+positions, rounded controls, shadows, text baselines, field wrapping,
+cursor motion in complex scripts and clipping differ from SilkUI. The
+native example uses bundled Noto Sans subsets, a single 1024 × 1024
+monochrome atlas, and device-pixel dimensions. It has no accessibility
+tree, live inspection, automatic DPI scaling or non-X11 platform support.
+
+## Performance
+
+`vel run --backend=llvm -O3 -- --bench` runs without a display. It times
+500 scene builds after one warm-up and fails if a repeated scene queues
+new glyph uploads. This excludes presentation and GPU execution. One
+shared-host sample for the 266-primitive Gallery measured 0.123 ms on LLVM
+and 0.419 ms on Direct, both at `-O3`. These measurements do not
+establish a performance comparison with the Silk implementation.
+
+Interactive GPU rendering keeps the atlas, shape plans, shaped label runs
+and instance buffers between frames. The native window requests a new
+frame in response to an input or a timer. It allocates CPU reference
+buffers only for CPU presentation, checks or PNG capture.

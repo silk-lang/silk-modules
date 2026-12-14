@@ -1,0 +1,402 @@
+// The linker handles live export cells and cycles. This layer selects files,
+// registers builtin modules and collects statically named CommonJS factories.
+import silkjs as js { Bytecode, Parser, LexicalContext, Kind, NO_NODE }
+import silkjs_sqlite as sqlite
+import bootstrap
+import image
+import std.encoding.base64 as b64
+import std.hash { hashStr }
+import host { Capabilities }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.json { JsonDoc }
+import std.text { eq, startsWith, endsWith, findStr }
+import std.path
+import std.fs
+
+pub enum Mode : u8 { Auto, Script, Module }
+
+fn quoted(out: &mut ByteBuf, s: str) -> Result<bool, AllocError> {
+  try out.push(34);
+  digits: str = "0123456789abcdef";
+  for (i: usize = 0; i < s.len; i++) {
+    c := s[i];
+    if (c == 34 || c == 92) try out.push(92);
+    if (c < 32) {
+      try out.pushStr("\\x");
+      try out.push(digits[c >> 4]);
+      try out.push(digits[c & 15]);
+    } else try out.push(c);
+  }
+  return out.push(34);
+}
+
+fn file(a: AllocRef, name: str) -> bool {
+  return match fs.stat(a, name) { .Ok(s) => s.isFile, .Err(_) => false };
+}
+
+// A package may be a symlink into the isolated virtual store. Resolve its
+// own imports from the physical location and share one cache entry per file.
+fn real(a: AllocRef, fileName: str) -> Result<ByteBuf, AllocError> {
+  return match path.canonicalize(a, fileName) { .Ok(v) => .Ok(v), .Err(_) => path.normalize(a, fileName) };
+}
+
+fn candidate(a: AllocRef, base: str, depth: u32) -> Result<Option<ByteBuf>, AllocError> {
+  if (depth > 8) return .Ok(.None);
+  if (file(a, base)) return .Ok(.Some(try real(a, base)));
+  extensions: [4]str = { ".js", ".json", ".cjs", ".mjs" };
+  for (i: usize = 0; i < 4; i++) {
+    p := try ByteBuf.fromStr(a, base);
+    try p.pushStr(extensions[i]);
+    if (file(a, p.asStr())) return .Ok(.Some(try real(a, p.asStr())));
+  }
+  if (!(match fs.stat(a, base) { .Ok(s) => s.isDir, .Err(_) => false })) return .Ok(.None);
+  pkg := try path.join(a, base, "package.json");
+  if let .Ok(bytes) = fs.readFile(a, pkg.asStr()) {
+    if let .Ok(doc) = JsonDoc.parse(a, bytes.asStr()) {
+      if let .Some(main) = doc.getStr(doc.root(), "main") {
+        if (main.len > 0 && !eq(main, ".")) {
+          target := try path.join(a, base, main);
+          if let .Some(v) = try candidate(a, target.asStr(), depth + 1) { return .Ok(.Some(v)); }
+        }
+      }
+    }
+  }
+  for (i: usize = 0; i < 4; i++) {
+    p := try path.join(a, base, "index");
+    try p.pushStr(extensions[i]);
+    if (file(a, p.asStr())) return .Ok(.Some(try real(a, p.asStr())));
+  }
+  return .Ok(.None);
+}
+
+pub fn resolve(a: AllocRef, referrer: str, spec: str) -> Result<Option<ByteBuf>, AllocError> {
+  if (startsWith(spec, "./") || startsWith(spec, "../") || path.isAbsolute(spec) || eq(spec, ".") || eq(spec, "..")) {
+    base := try path.join(a, path.parent(referrer), spec);
+    return candidate(a, base.asStr(), 0);
+  }
+  if (startsWith(spec, "file:///")) return candidate(a, spec[7..], 0);
+  dir := path.parent(referrer);
+  while (dir.len != 0) {
+    modules := try path.join(a, dir, "node_modules");
+    base := try path.join(a, modules.asStr(), spec);
+    if let .Some(v) = try candidate(a, base.asStr(), 0) { return .Ok(.Some(v)); }
+    dir = path.parent(dir);
+  }
+  return .Ok(.None);
+}
+
+fn members(name: str) -> str {
+  if (eq(name, "util")) return "types parseArgs promisify callbackify TextEncoder TextDecoder isDeepStrictEqual";
+  if (eq(name, "util/types")) return "isArrayBufferView isArrayBuffer isSharedArrayBuffer isAnyArrayBuffer isDataView isTypedArray isUint8Array isUint8ClampedArray isPromise isNativeError";
+  if (eq(name, "buffer")) return "Buffer isUtf8 isAscii atob btoa kMaxLength";
+  if (eq(name, "module")) return "createRequire builtinModules";
+  if (eq(name, "path")) return "join normalize resolve relative parse format basename dirname extname isAbsolute delimiter sep posix toNamespacedPath";
+  if (eq(name, "fs")) return "readFileSync writeFileSync existsSync statSync lstatSync realpathSync readdirSync readFile writeFile readdir stat lstat realpath Dirent promises";
+  if (eq(name, "fs/promises")) return "readFile writeFile readdir stat lstat realpath";
+  if (eq(name, "events")) return "EventEmitter";
+  if (eq(name, "os")) return "platform arch homedir tmpdir EOL";
+  if (eq(name, "assert") || eq(name, "assert/strict")) return "ok strict strictEqual equal deepStrictEqual deepEqual fail notStrictEqual notEqual throws doesNotThrow rejects doesNotReject ifError";
+  if (eq(name, "timers")) return "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";
+  if (eq(name, "timers/promises")) return "setTimeout setImmediate";
+  if (eq(name, "console")) return "log info warn error debug dir";
+  if (eq(name, "process")) return "cwd argv env pid versions version stdout stderr exit nextTick platform arch uptime";
+  if (eq(name, "perf_hooks")) return "performance";
+  return "";
+}
+
+fn builtinName(spec: str) -> str {
+  if (startsWith(spec, "node:")) return spec[5..];
+  return members(spec).len > 0 ? spec : "";
+}
+
+fn trimmed(s: str) -> str {
+  if (!startsWith(s, "#!")) return s;
+  i: usize = 0;
+  while (i < s.len && s[i] != 10) i++;
+  return s[i..];
+}
+
+fn usesCommonJS(s: str) -> bool {
+  if let .Some(_) = findStr(s, "module.exports", 0) { return true; }
+  return match findStr(s, "exports.", 0) { .Some(_) => true, .None => false };
+}
+
+// A provider script runs after the standard prelude and before the entry.
+// Named providers populate globalThis.__builtin[name]. Empty names only
+// install globals. Member names are space-separated JavaScript identifiers.
+pub struct Builtin { pub name: str, pub members: str, pub source: str }
+pub struct MemoryModule { pub path: str, pub source: str }
+owned struct Input { path: ByteBuf, source: ByteBuf }
+
+pub owned struct Loader {
+  a: AllocRef,
+  caps: Capabilities,
+  boot: ByteBuf,
+  common: Vec<u32>,
+  inputs: Vec<Input>,
+  providers: Vec<Input>,
+  pub program: Bytecode,
+  pub message: ByteBuf,
+  pub prelude: u32,
+}
+
+// The only allowed image is an immutable build input. Validate the source
+// before using it, so edits work even before the next image refresh.
+fn restoreCore(a: AllocRef, program: &mut Bytecode, source: str) -> Result<bool, AllocError> {
+  static if (Build.cfg("silkjsSourcePrelude")) { return .Ok(false); }
+  if (hashStr(source).lo != image.SOURCE_HASH) return .Ok(false);
+  n := match b64.decodedLength(image.PAYLOAD, .Standard) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
+  bytes := ByteBuf.new(a);
+  unsafe { try bytes.extendUninitialized(n); }
+  if let .Err(_) = b64.decode(image.PAYLOAD, bytes.asMutBytes(), .Standard) { return .Ok(false); }
+  if (hashStr(bytes.asStr()).lo != image.BYTE_HASH) return .Ok(false);
+  return unsafe { program.unpackPrelude(bytes.asStr()) };
+}
+
+impl Loader {
+  pub fn make(a: AllocRef, caps: Capabilities) -> Result<Self, AllocError> {
+    code := try ByteBuf.fromStr(a, "globalThis.__silkInit(function(factories,ids,native){\n");
+    loader: Loader = { a, caps, code, Vec<u32>.new(a), Vec<Input>.new(a), Vec<Input>.new(a), Bytecode.bundle(a), ByteBuf.new(a), NO_NODE };
+    source := try bootstrap.source(a);
+    if (!(try restoreCore(a, &mut loader.program, source.asStr()))) {
+      p := match js.parse(a, source.asStr(), LexicalContext.moduleSource()) {
+        .Ok(v) => v, .Err(_) => { return .Err(.InvalidLayout); },
+      };
+      try loader.program.addModule("silkjs:core", &p);
+    }
+    return .Ok(loader);
+  }
+
+  pub fn provide(self: &mut Self, name: str, source: str) -> Result<bool, AllocError> {
+    input: Input = { try path.normalize(self.a, name), try ByteBuf.fromStr(self.a, source) };
+    return self.inputs.push(input);
+  }
+
+  fn supplied(self: &Self, file: str, spec: str) -> Result<Option<usize>, AllocError> {
+    if (self.inputs.len() == 0) return .Ok(.None);
+    pathName := startsWith(spec, "./") || startsWith(spec, "../") ?
+      try path.join(self.a, path.parent(file), spec) : try ByteBuf.fromStr(self.a, spec);
+    id := try path.normalize(self.a, pathName.asStr());
+    for (i: usize = 0; i < self.inputs.len(); i++)
+      if (self.inputs.asSlice()[i].path.eqStr(id.asStr())) return .Ok(.Some(i));
+    return .Ok(.None);
+  }
+
+  fn fail(self: &mut Self, file: str, message: str) -> Result<bool, AllocError> {
+    try self.message.pushStr(file);
+    try self.message.pushStr(": ");
+    try self.message.pushStr(message);
+    return .Ok(false);
+  }
+
+  fn syntax(self: &mut Self, file: str, error: js.SyntaxError) -> Result<bool, AllocError> {
+    try self.fail(file, error.message());
+    try self.message.pushStr(" at ");
+    try self.message.pushU64(error.line);
+    try self.message.push(58);
+    try self.message.pushU64(error.column);
+    return .Ok(false);
+  }
+
+  fn index(self: &Self, file: str) -> u32 {
+    units := self.program.modules();
+    for (i: usize = 0; i < units.len; i++) if (eq(self.program.strings.text(units[i].name), file)) return (u32)i;
+    return NO_NODE;
+  }
+
+  fn provider(self: &Self, name: str) -> Option<usize> {
+    for (i: usize = 0; i < self.providers.len(); i++) {
+      if (self.providers.asSlice()[i].path.eqStr(name)) return .Some(i);
+    }
+    return .None;
+  }
+
+  pub fn provideBuiltin(self: &mut Self, entry: Builtin) -> Result<bool, AllocError> {
+    name := entry.name;
+    if (name.len > 0) {
+      if (builtinName(name).len > 0 || eq(name, "sqlite")) return self.fail(name, "Reserved builtin");
+      if let .Some(_) = self.provider(name) { return self.fail(name, "Duplicate builtin"); }
+      metadata: Input = { try ByteBuf.fromStr(self.a, name), try ByteBuf.fromStr(self.a, entry.members) };
+      try self.providers.push(metadata);
+    }
+    try self.boot.pushStr("\n;(function(){\n");
+    try self.boot.pushStr(entry.source);
+    try self.boot.pushStr("\n})();\n");
+    if (name.len > 0) {
+      try self.boot.pushStr("globalThis.__builtin.module.builtinModules.push(");
+      try quoted(&mut self.boot, name);
+      try self.boot.pushStr(");\n");
+    }
+    return .Ok(true);
+  }
+
+  fn builtin(self: &mut Self, name: str, id: str) -> Result<bool, AllocError> {
+    if (self.index(id) != NO_NODE) return .Ok(true);
+    if (eq(name, "sqlite")) {
+      if (!self.caps.sqlite) return self.fail(id, "SQLite is disabled");
+      return sqlite.addModule(self.a, &mut self.program);
+    }
+    names := members(name);
+    if (names.len == 0) {
+      index := match self.provider(name) { .Some(i) => i, .None => { return self.fail(id, "Unknown builtin"); }, };
+      names = self.providers.asSlice()[index].source.asStr();
+    }
+    source := try ByteBuf.fromStr(self.a, "const api=globalThis.__builtin[");
+    try quoted(&mut source, name);
+    try source.pushStr("];export default api;");
+    i: usize = 0;
+    while (i < names.len) {
+      if (names[i] == 32) { i++; continue; }
+      start := i;
+      while (i < names.len && names[i] != 32) i++;
+      try source.pushStr("export const ");
+      try source.pushStr(names[start..i]);
+      try source.pushStr("=api.");
+      try source.pushStr(names[start..i]);
+      try source.push(59);
+      i++;
+    }
+    p := match js.parse(self.a, source.asStr(), LexicalContext.moduleSource()) {
+      .Ok(v) => v, .Err(e) => { return self.syntax(id, e); },
+    };
+    try self.program.addModule(id, &p);
+    return .Ok(true);
+  }
+
+  fn factory(self: &mut Self, file: str, input: str, depth: u32) -> Result<bool, AllocError> {
+    id := try self.program.strings.intern(file);
+    for (i: usize = 0; i < self.common.len(); i++) if (self.common.asSlice()[i] == id) return .Ok(true);
+    try self.common.push(id);
+    try self.boot.pushStr("factories[");
+    try quoted(&mut self.boot, file);
+    try self.boot.pushStr("]=function(module,exports,require,__filename,__dirname){\n");
+    if (endsWith(file, ".json")) {
+      if let .Err(_) = JsonDoc.parse(self.a, input) { return self.fail(file, "Invalid JSON"); }
+      try self.boot.pushStr("module.exports=");
+    }
+    try self.boot.pushStr(input);
+    try self.boot.pushStr("\n};\n");
+    if (endsWith(file, ".json")) return .Ok(true);
+    parser := match js.parse(self.a, input, LexicalContext.script()) {
+      .Ok(v) => v, .Err(e) => { return self.syntax(file, e); },
+    };
+    return self.scan(file, &parser, depth);
+  }
+
+  fn dependency(self: &mut Self, file: str, spec: str, depth: u32, importer: u32, request: usize, common: bool) -> Result<bool, AllocError> {
+    if (depth > 128) return self.fail(file, "Module nesting limit exceeded");
+    name := builtinName(spec);
+    if (name.len == 0) {
+      if let .Some(_) = self.provider(spec) { name = spec; }
+    }
+    if (name.len > 0) {
+      if (common && !eq(name, "sqlite")) return .Ok(true);
+      id := try ByteBuf.fromStr(self.a, "node:");
+      try id.pushStr(name);
+      if (!(try self.builtin(name, id.asStr()))) return .Ok(false);
+      if (common) return self.program.depend(1, id.asStr());
+      if (request != (usize)NO_NODE) try self.program.redirect(importer, request, id.asStr());
+      return .Ok(true);
+    }
+    sourceId := match try self.supplied(file, spec) { .Some(i) => i, .None => self.inputs.len(), };
+    memory := sourceId < self.inputs.len();
+    if (!memory && !self.caps.files) return self.fail(spec, "File imports are disabled");
+    target := memory ? try ByteBuf.fromStr(self.a, self.inputs.asSlice()[sourceId].path.asStr()) : match try resolve(self.a, file, spec) {
+      .Some(v) => v, .None => {
+        if (common || request == (usize)NO_NODE) return .Ok(true);
+        return self.fail(spec, "Cannot find module");
+      },
+    };
+    pathName := target.asStr();
+    if (common) {
+      try self.boot.pushStr("ids[");
+      try quoted(&mut self.boot, file);
+      try self.boot.pushStr("+'\\n'+");
+      try quoted(&mut self.boot, spec);
+      try self.boot.pushStr("]=");
+      try quoted(&mut self.boot, pathName);
+      try self.boot.pushStr(";\n");
+      id := try self.program.strings.intern(pathName);
+      for (i: usize = 0; i < self.common.len(); i++) if (self.common.asSlice()[i] == id) return .Ok(true);
+    } else {
+      if (request != (usize)NO_NODE) try self.program.redirect(importer, request, pathName);
+      if (self.index(pathName) != NO_NODE) return .Ok(true);
+    }
+    bytes := memory ? try ByteBuf.fromStr(self.a, self.inputs.asSlice()[sourceId].source.asStr()) : match fs.readFile(self.a, pathName) {
+      .Ok(v) => v, .Err(_) => { return self.fail(pathName, "Cannot read module"); },
+    };
+    source := trimmed(bytes.asStr());
+    if (common) return self.factory(pathName, source, depth);
+    if (endsWith(pathName, ".json") || endsWith(pathName, ".cjs") ||
+      (endsWith(pathName, ".js") && !js.detectModule(source) && usesCommonJS(source))) {
+      if (!(try self.factory(pathName, source, depth))) return .Ok(false);
+      wrapper := try ByteBuf.fromStr(self.a, "export default globalThis.__load(");
+      try quoted(&mut wrapper, pathName);
+      try wrapper.pushStr(");");
+      return self.unit(pathName, wrapper.asStr(), .Module, depth);
+    }
+    return self.unit(pathName, source, .Module, depth);
+  }
+
+  fn scan(self: &mut Self, file: str, p: &Parser, depth: u32) -> Result<bool, AllocError> {
+    nodes := p.tree();
+    for (i: usize = 0; i < nodes.len; i++) {
+      n := nodes[i];
+      if (n.kind != Kind.Call && n.kind != Kind.DynamicImport) continue;
+      child := n.firstChild;
+      if (child == NO_NODE) continue;
+      if (n.kind == Kind.Call) {
+        callee := nodes[child];
+        if (callee.kind != Kind.Identifier || !eq(p.lexer.atomName(callee.detail), "require")) continue;
+        child = callee.nextSibling;
+      }
+      if (child == NO_NODE) continue;
+      arg := nodes[child].firstChild;
+      if (arg == NO_NODE || nodes[arg].kind != Kind.Literal) continue;
+      token := p.literals()[nodes[arg].detail];
+      if (token.kind != js.TOK_STRING) continue;
+      if let .Some(s) = p.lexer.value(token) {
+        if (!(try self.dependency(file, s, depth + 1, NO_NODE, (usize)NO_NODE, n.kind == Kind.Call))) return .Ok(false);
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn unit(self: &mut Self, file: str, source: str, mode: Mode, depth: u32) -> Result<bool, AllocError> {
+    esm := mode == .Module || (mode == .Auto && (endsWith(file, ".mjs") || js.detectModule(source)));
+    context := esm ? LexicalContext.moduleSource() : LexicalContext.script();
+    parser := match js.parse(self.a, source, context) {
+      .Ok(v) => v, .Err(e) => {
+        if (!esm && mode == .Auto && !endsWith(file, ".cjs")) return self.unit(file, source, .Module, depth);
+        return self.syntax(file, e);
+      },
+    };
+    owner := esm ? try self.program.addModule(file, &parser) : try self.program.addScript(file, &parser);
+    requests := parser.dependencies();
+    for (i: usize = 0; i < requests.len; i++) {
+      spec := match parser.lexer.value(requests[i].specifier) { .Some(s) => s, .None => { return self.fail(file, "Invalid module name"); }, };
+      if (!(try self.dependency(file, spec, depth + 1, owner, i, false))) return .Ok(false);
+    }
+    return self.scan(file, &parser, depth);
+  }
+
+  pub fn load(self: &mut Self, file: str, source: str, mode: Mode) -> Result<bool, AllocError> {
+    if (!(try self.unit(file, trimmed(source), mode, 0))) return .Ok(false);
+    try self.boot.pushStr("\n});delete globalThis.__silkInit;\n");
+    p := match js.parse(self.a, self.boot.asStr(), LexicalContext.moduleSource()) {
+      .Ok(v) => v, .Err(e) => { return self.syntax("runtime bootstrap", e); },
+    };
+    self.prelude = try self.program.addModule("silkjs:bootstrap", &p);
+    try self.program.depend(self.prelude, "silkjs:core");
+    if let .Err(e) = self.program.link(1) {
+      try self.message.pushStr(file);
+      try self.message.pushStr(": Cannot link module graph, code ");
+      try self.message.pushU64((u64)e);
+      return .Ok(false);
+    }
+    return .Ok(true);
+  }
+}

@@ -49,6 +49,14 @@ Packages are staged in a private directory. The installer skips unreachable plat
 
 The result counts installed package instances, dependency symlinks, command symlinks and skipped install scripts. No lifecycle scripts run. The offline tests use upstream registry documents, a real gzip archive, a cyclic scoped dependency, workspace links, lockfile fixtures and deliberate digest failures. They exercise cold, warm and frozen installation, stale package removal and preservation of the previous tree after failure.
 
+## CLI integration
+
+The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `execute(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and runs project commands only on explicit run or exec. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
+
+The workspace loader recognizes array and object workspaces, component globs with `*` and `?`, simple `**` patterns and exclusions. It skips symbolic-link directories, node_modules and .git. The manifest editor preserves unrelated JSON source, edits production, development and optional dependency properties and removes emptied groups. It resolves and installs before publishing manifest edits. Each file is replaced atomically. A filesystem failure after installation can leave the lockfile, manifest and installed tree out of sync.
+
+`installSelected` accepts the same parameters as `install` plus a boolean slice in importer order. Empty selects every member. A filtered install still resolves the entire lockfile, links only selected members, and keeps existing virtual-store entries for unselected consumers. The next unfiltered install removes obsolete store entries.
+
 ## Remaining scope
 
-Workspace discovery, the CLI, manifest edits, Git and local file sources, external links, lifecycle commands and build approval enforcement remain outside the port. Requests are serial. The cache stores verified compressed archives and installation re-extracts them each time. Upstream parallel acquisition, shared extracted files and incremental relinking remain unported. Live registry performance and comparative installation timings have not been verified.
+Git and local file sources, external links, dlx, install lifecycle commands and build approval enforcement remain outside the port. The CLI lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives and installation re-extracts them each time. Upstream parallel acquisition, shared extracted files and incremental relinking remain unported. Live registry performance and comparative installation timings have not been verified.

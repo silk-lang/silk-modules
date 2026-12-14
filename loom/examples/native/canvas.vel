@@ -1,0 +1,372 @@
+// Device-space component drawing. The CPU and WebGPU paths share a display
+// list, hit targets, font plans and atlas. Cache shaped runs by label slot.
+import modules { graphics, fonts, raster, ui_assets, uiRuntime, edit }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> graphics.Bounds { return graphics.Bounds.rect(x, y, w, h); }
+pub struct Target { pub name: str<'static>, pub index: usize }
+pub fn id(name: str<'static>, index: usize) -> Target {
+  t: Target = { name, index };
+  return t;
+}
+impl Target {
+  pub fn same(self: &Self, other: Target) -> bool { return self.name == other.name && self.index == other.index; }
+  pub fn field(self: &Self) -> bool {
+    return self.name == "name" || self.name == "notes" || self.name == "draft" || self.name == "field";
+  }
+}
+pub struct Hit { pub bounds: graphics.Bounds, pub target: Target }
+pub struct Cursor { pub bounds: graphics.Bounds, pub at: usize }
+pub struct Colors {
+  pub bg: u32, pub surface: u32, pub text: u32, pub muted: u32,
+  pub border: u32, pub accent: u32, pub highlight: u32,
+}
+fn colors(dark: bool) -> Colors {
+  night: Colors = { 0x111827ff, 0x1f2937ff, 0xf3f4f6ff, 0x9ca3afff, 0x374151ff, 0x3b82f6ff, 0x1e3a8aff };
+  day: Colors = { 0xf9fafbff, 0xffffffff, 0x1f2937ff, 0x6b7280ff, 0xd1d5dbff, 0x2563ebff, 0xdbeafeff };
+  return dark ? night : day;
+}
+struct Face { font: fonts.Font<'static>, plan: fonts.Plan }
+fn makeFace(data: str<'static>) -> Option<Face> {
+  font := match fonts.parse(data, 0) { .Some(f) => f, .None => { return .None; } };
+  opt := fonts.defaults();
+  plan := match fonts.makePlanFor(&font, &opt, "en") { .Some(p) => p, .None => { return .None; } };
+  f: Face = { font, plan };
+  return .Some(f);
+}
+
+struct Positioned { glyph: raster.RasterGlyph, x: f32, y: f32 }
+struct Stop { x: f32, at: usize }
+owned struct Line {
+  text: ByteBuf, size: f32, bold: bool, width: f32, glyphs: Vec<Positioned>, stops: Vec<Stop>,
+}
+impl Line {
+  fn make(a: AllocRef) -> Self {
+    line: Self = {
+      .text = ByteBuf.new(a), .glyphs = Vec<Positioned>.new(a), .stops = Vec<Stop>.new(a)
+    };
+    return line;
+  }
+  fn shape(self: &mut Self, text: str, size: f32, bold: bool, face: &Face, cache: &mut raster.GlyphCache,
+    atlas: &mut graphics.Atlas, scratch: &mut [fonts.Glyph]) -> Result<bool, AllocError> {
+    if (self.size == size && self.bold == bold && self.text.asStr() == text) return .Ok(true);
+    self.glyphs.clear();
+    self.stops.clear();
+    self.text.clear();
+    try self.text.pushStr(text);
+    self.size = size;
+    self.bold = bold;
+    scale := size / (f32)face.font.unitsPerEm;
+    x: f32 = 0;
+    for (begin: usize = 0; begin < text.len;) {
+      end := begin + 256;
+      if (end > text.len) end = text.len;
+      while (end < text.len && (text[end] & 192) == 128) end--;
+      run := match fonts.shapeWithPlan(&face.font, &face.plan, text[begin..end], scratch) {
+        .Ok(v) => v, .Err(_) => { return .Ok(false); }
+      };
+      for (i: usize = 0; i < run .len; i++) {
+        g := &scratch[i];
+        try self.stops.push({ x, begin + g.cluster });
+        key: raster.GlyphKey = { .font = bold ? 1 : 0, .size = size, .glyph = g.id, .scale = 1 };
+        match cache.glyph(atlas, &face.font, &face.plan.coords, key) {
+          .Ok(tile) => {
+            if let .Some(image) = tile {
+              dx := (f32)(i32)(x + (f32)g.xOffset * scale + 0.5) + (f32)image.left;
+              dy := (f32)image.top - (f32)g.yOffset * scale;
+              try self.glyphs.push({ image, dx, dy });
+            }
+          }, .Err(_) => { return .Ok(false); }
+        }
+        x += (f32)g.xAdvance * scale;
+      }
+      begin = end;
+    }
+    self.width = x;
+    try self.stops.push({ x, text.len });
+    return .Ok(true);
+  }
+  fn at(self: &Self, byte: usize) -> f32 {
+    for (i: usize = 0; i < self.stops.len(); i++) {
+      if (self.stops.asSlice()[i].at >= byte) return self.stops.asSlice()[i].x;
+    }
+    return self.width;
+  }
+}
+pub enum Tone { Normal, Primary, Ghost, Danger, Disabled }
+pub owned struct Canvas {
+  a: AllocRef, regular: Face, bold: Face, lines: Vec<Line>, scratch: Vec<fonts.Glyph>, current: usize,
+  pub scene: graphics.Scene, pub atlas: graphics.Atlas, pub cache: raster.GlyphCache,
+  pub hits: Vec<Hit>, pub cursors: Vec<Cursor>, pub focus: Target, pub hover: Target, pub pressed: Target,
+  pub c: Colors, pub viewport: graphics.Bounds, pub clip: graphics.Bounds, pub failed: bool,
+  tmp: ByteBuf, display: ByteBuf,
+}
+impl Canvas {
+  pub fn make(a: AllocRef) -> Option<Self> {
+    regular := match makeFace(ui_assets.regularFont()) { .Some(f) => f, .None => { return .None; } };
+    bold := match makeFace(ui_assets.boldFont()) { .Some(f) => f, .None => { return .None; } };
+    scratch := Vec<fonts.Glyph>.new(a);
+    empty: fonts.Glyph = {};
+    for (i: usize = 0; i < 512; i++) { if let .Err(_) = scratch.push(empty) { return .None; } }
+    c: Self = {
+      .a = a, .regular = regular, .bold = bold, .scratch = scratch, .lines = Vec<Line>.new(a),
+      .scene = graphics.Scene.make(a), .atlas = graphics.Atlas.new(a, { 1024, 1024, 1, 0 }), .cache = raster.GlyphCache.new(a),
+      .hits = Vec<Hit>.new(a), .cursors = Vec<Cursor>.new(a), .tmp = ByteBuf.new(a), .display = ByteBuf.new(a),
+      .hover = id("", 0), .focus = id("", 0), .pressed = id("", 0),
+    };
+    return .Some(c);
+  }
+  pub fn start(self: &mut Self, w: f32, h: f32, dark: bool) {
+    self.scene.clear();
+    self.hits.clear();
+    self.cursors.clear();
+    self.current = 0;
+    self.c = colors(dark);
+    self.viewport = rect(0, 0, w, h);
+    self.clip = self.viewport;
+    area := self.viewport;
+    bg := self.c.bg;
+    self.box(area, bg, 0, 0);
+  }
+  fn push(self: &mut Self, q: graphics.Primitive) {
+    if let .Err(_) = self.scene.submit(q) { self.failed = true; }
+  }
+  pub fn box(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32, border: u32) {
+    if (!b.valid() || !self.clip.overlaps(b)) return;
+    q := graphics.Primitive.quad(b, graphics.ContentMask.new(self.clip), fill);
+    q.cornerRadii = graphics.Radii.uniform(r);
+    if (border != 0) {
+      q.borderWidths = graphics.Insets.uniform(1);
+      q.borderColor = border;
+    }
+    self.push(q);
+  }
+  pub fn card(self: &mut Self, b: graphics.Bounds) {
+    c := self.c;
+    self.box(b, c.surface, 8, c.border);
+  }
+  pub fn hit(self: &mut Self, b: graphics.Bounds, t: Target) {
+    c := self.c;
+    if (t.name.len == 0 || !b.overlaps(self.clip)) return;
+    h: Hit = { b.intersect(self.clip), t };
+    if let .Err(_) = self.hits.push(h) { self.failed = true; }
+    if (self.focus.same(t) && t.name != "commands" && t.name != "sizes") self.box(b.expanded(2), 0, 7, c.accent);
+  }
+  pub fn pick(self: &Self, p: uiRuntime.Point) -> Target {
+    for (i := self.hits.len(); i > 0; i--) {
+      h := self.hits.asSlice()[i - 1];
+      if (p.x >= h.bounds.xMin && p.x < h.bounds.xMax && p.y >= h.bounds.yMin && p.y < h.bounds.yMax) return h.target;
+    }
+    return id("", 0);
+  }
+  pub fn tab(self: &mut Self, reverse: bool) {
+    n := self.hits.len();
+    if (n == 0) return;
+    next := reverse ? n - 1 : 0;
+    for (i: usize = 0; i < n; i++) {
+      if (self.hits.asSlice()[i].target.same(self.focus)) {
+        next = (i + (reverse ? n - 1 : 1)) % n;
+        break;
+      }
+    }
+    // A tab list, listbox and exhibit picker are single tab stops.
+    name := self.focus.name;
+    if (name == "tab" || name == "fruit" || name == "pick") {
+      for (i: usize = 0; i < n && self.hits.asSlice()[next].target.name == name; i++) next = (next + (reverse ? n - 1 : 1)) % n;
+    }
+    self.focus = self.hits.asSlice()[next].target;
+  }
+  fn shape(self: &mut Self, text: str, size: f32, bold: bool) -> Result<bool, AllocError> {
+    if (self.current == self.lines.len()) try self.lines.push(Line.make(self.a));
+    line := &mut self.lines.asMutSlice()[self.current];
+    face := bold ? &self.bold : &self.regular;
+    return line.shape(text, size, bold, face, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
+  }
+  fn draw(self: &mut Self, x: f32, y: f32, color: u32) {
+    line := &self.lines.asSlice()[self.current];
+    mask := graphics.ContentMask.new(self.clip);
+    for (i: usize = 0; i < line.glyphs.len(); i++) {
+      g := line.glyphs.asSlice()[i];
+      b := rect(x + g.x, y + g.y, (f32)g.glyph.width(), (f32)g.glyph.height());
+      if (self.clip.overlaps(b)) {
+        if let .Err(_) = self.scene.submit(graphics.Primitive.glyph(b, mask, g.glyph.tile, color)) { self.failed = true; }
+      }
+    }
+    self.current++;
+  }
+  pub fn text(self: &mut Self, x: f32, y: f32, value: str, size: f32, bold: bool, color: u32) {
+    if (value.len == 0) return;
+    if (match self.shape(value, size, bold) { .Ok(ok) => !ok, .Err(_) => true }) {
+      self.failed = true;
+      return;
+    }
+    self.draw(x, y + size, color);
+  }
+  pub fn label(self: &mut Self, x: f32, y: f32, value: str) {
+    c := self.c;
+    self.text(x, y, value, 14, false, c.text);
+  }
+  pub fn number(self: &mut Self, x: f32, y: f32, prefix: str, n: i64, suffix: str, size: f32) {
+    ink := self.c.text;
+    self.coloredNumber(x, y, prefix, n, suffix, size, ink);
+  }
+  pub fn coloredNumber(self: &mut Self, x: f32, y: f32, prefix: str, n: i64, suffix: str, size: f32, ink: u32) {
+    self.tmp.clear();
+    if let .Err(_) = self.tmp.pushStr(prefix) {
+      self.failed = true;
+      return;
+    }
+    if let .Err(_) = self.tmp.pushI64(n) {
+      self.failed = true;
+      return;
+    }
+    if let .Err(_) = self.tmp.pushStr(suffix) {
+      self.failed = true;
+      return;
+    }
+    // A numeric label borrows tmp only for shaping.
+    if (match self.shapeNumber(size) { .Ok(ok) => !ok, .Err(_) => true }) {
+      self.failed = true;
+      return;
+    }
+    self.draw(x, y + size, ink);
+  }
+  fn shapeNumber(self: &mut Self, size: f32) -> Result<bool, AllocError> {
+    if (self.current == self.lines.len()) try self.lines.push(Line.make(self.a));
+    line := &mut self.lines.asMutSlice()[self.current];
+    return line.shape(self.tmp.asStr(), size, false, &self.regular, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
+  }
+  pub fn button(self: &mut Self, b: graphics.Bounds, title: str, t: Target, tone: Tone) {
+    c := self.c;
+    disabled := tone == Tone.Disabled;
+    if (!disabled) self.hit(b, t);
+    solid := tone == Tone.Primary || tone == Tone.Danger;
+    fill := solid ? (tone == Tone.Danger ? 0xdc2626ffU : c.accent) : (tone == Tone.Ghost ? 0U : c.surface);
+    over := !disabled && self.hover.same(t);
+    if (over && !solid) fill = c.highlight;
+    if (over && solid) fill = tone == Tone.Danger ? 0xb91c1cffU : 0x1d4ed8ffU;
+    self.box(b, fill, 6, (solid || tone == Tone.Ghost) ? 0 : (over ? c.accent : c.border));
+    if (over && self.pressed.same(t)) self.box(b, 0x00000024, 6, 0);
+    self.text(b.xMin + 13, b.yMin + 6, title, 14, false, disabled ? c.muted : (solid ? 0xffffffffU : c.text));
+  }
+  pub fn choice(self: &mut Self, b: graphics.Bounds, title: str, t: Target, on: bool, toggle: bool) {
+    c := self.c;
+    self.hit(b, t);
+    x := b.xMin;
+    y := b.yMin;
+    active := t.name.len != 0;
+    ink := !active ? 0x90b0f5ffU : c.accent;
+    if (toggle) {
+      self.box(rect(x, y, 40, 20), on ? ink : c.border, 10, 0);
+      self.box(rect(x + (on ? 23 : 3), y + 3, 14, 14), 0xffffffff, 7, 0);
+    } else {
+      self.box(rect(x, y + 2, 16, 16), on ? ink : c.surface, 4, on ? 0 : c.border);
+      if (on) {
+        for (i: i32 = 0; i < 9; i++) self.box(rect(x + 3 + (f32)i, y + (f32)(i < 3 ? 9 + i : 15 - i), 2, 2), 0xffffffff, 1, 0);
+      }
+    }
+    self.text(x + (toggle ? 48 : 24), y, title, 14, false, active ? c.text : c.muted);
+  }
+  pub fn slider(self: &mut Self, b: graphics.Bounds, n: usize) {
+    c := self.c;
+    self.label(b.xMin, b.yMin, "Volume");
+    self.coloredNumber(b.xMax - (n >= 100 ? 24 : (n < 10 ? 8 : 16)), b.yMin, "", (i64)n, "", 14, c.muted);
+    self.hit(rect(b.xMin, b.yMin + 23, b.width(), 20), id("volume", 0));
+    x := b.xMin + 8;
+    y := b.yMin + 31;
+    w := b.width() - 16;
+    d := w * (f32)n / 100;
+    self.box(rect(x - 8, y, w + 16, 4), c.border, 2, 0);
+    self.box(rect(x - 8, y, d + 8, 4), c.accent, 2, 0);
+    self.box(rect(x + d - 8, y - 6, 16, 16), c.accent, 8, 0);
+    self.box(rect(x + d - 6, y - 4, 12, 12), c.surface, 6, 0);
+  }
+  // Cursor stops are in UTF-8 bytes, matching silkui.edit.Editor.
+  pub fn field(self: &mut Self, b: graphics.Bounds, name: str<'static>, hint: str, editor: &edit.Editor) {
+    t := id(name, 0);
+    c := self.c;
+    self.hit(b, t);
+    self.box(b, c.surface, 6, c.border);
+    prev := self.clip;
+    self.clip = prev.intersect(b.expanded(-4));
+    if let .Err(_) = editor.display(&mut self.display) {
+      self.failed = true;
+      return;
+    }
+    active := self.focus.same(t);
+    if (self.display.len() == 0) self.text(b.xMin + 9, b.yMin + 6, hint, 14, false, c.muted);
+    s := editor.selection();
+    y := b.yMin + 6;
+    if (active) {
+      // Keep the insertion point visible on multiline edits.
+      bottom := y + 19;
+      for (j: usize = 0; j < s.focus; j++) if (self.display.asStr()[j] == 10) bottom += 19;
+      if (bottom > b.yMax - 5) y -= bottom - b.yMax + 5;
+    }
+    start: usize = 0;
+    while (y < b.yMax) {
+      end := start;
+      while (end < self.display.len() && self.display.asStr()[end] != 10) end++;
+      if (y + 19 > b.yMin) {
+        if (match self.shapeField(start, end) { .Ok(ok) => !ok, .Err(_) => true }) {
+          self.failed = true;
+          return;
+        }
+        selection := s;
+        if (editor.composing()) {
+          selection.anchor = s.low();
+          selection.focus = selection.anchor + self.display.len() - editor.text().len;
+        }
+        if let .Err(_) = self.drawField(b, y, start, end, selection, active, editor.composing()) {
+          self.failed = true;
+          return;
+        }
+      }
+      if (end == self.display.len()) break;
+      y += 19;
+      start = end + 1;
+    }
+    self.clip = prev;
+  }
+  fn shapeField(self: &mut Self, start: usize, end: usize) -> Result<bool, AllocError> {
+    if (self.current == self.lines.len()) try self.lines.push(Line.make(self.a));
+    line := &mut self.lines.asMutSlice()[self.current];
+    return line.shape(self.display.asStr()[start..end], 14, false, &self.regular, &mut self.cache, &mut self.atlas, self.scratch.asMutSlice());
+  }
+  fn drawField(self: &mut Self, b: graphics.Bounds, y: f32, start: usize, end: usize, s: edit.Selection, active: bool, preedit: bool) -> Result<bool, AllocError> {
+    line := &self.lines.asSlice()[self.current];
+    x := b.xMin + 9;
+    c := self.c;
+    caret := active && s.focus >= start && s.focus <= end;
+    at := caret ? line.at(s.focus - start) : 0;
+    if (x + at > b.xMax - 9) x = b.xMax - 9 - at;
+    lo := s.low() <= start ? 0 : line.at(s.low() - start);
+    hi := s.high() >= end ? line.width : (s.high() <= start ? 0 : line.at(s.high() - start));
+    left := b.xMin;
+    for (i: usize = 0; i < line.stops.len(); i++) {
+      stop := line.stops.asSlice()[i];
+      right := i + 1 < line.stops.len() ? x + (stop.x + line.stops.asSlice()[i + 1].x) * 0.5 : b.xMax;
+      area := rect(left, y - 6, right - left, 31).intersect(b);
+      if (area.valid()) try self.cursors.push({ area, start + stop.at });
+      left = right;
+    }
+    if (active && s.low() < end && s.high() > start) {
+      if (preedit) self.box(rect(x + lo, y + 17, hi - lo, 1), c.accent, 0, 0);
+      else self.box(rect(x + lo, y, hi - lo, 19), c.highlight, 0, 0);
+    }
+    if (caret) self.box(rect(x + at, y, 1, 19), c.text, 0, 0);
+    self.draw(x, y + 14, c.text);
+    return .Ok(true);
+  }
+  pub fn position(self: &Self, p: uiRuntime.Point) -> usize {
+    for (i: usize = 0; i < self.cursors.len(); i++) {
+      stop := self.cursors.asSlice()[i];
+      b := stop.bounds;
+      if (p.x >= b.xMin && p.x < b.xMax && p.y >= b.yMin && p.y < b.yMax) return stop.at;
+    }
+    return 0;
+  }
+}

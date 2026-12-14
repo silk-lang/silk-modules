@@ -1,0 +1,114 @@
+# SilkJS runtime and command
+
+This package ports a subset of [SilkJS runtime and CLI at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime) to [the Vel SilkJS engine](../silkjs/). The executable runs JavaScript in that engine. It does not launch another JavaScript runtime. See [the upstream license](LICENSE.silkjs) and [the engine notices](../silkjs/LICENSE.quickjs).
+
+## Build and run
+
+Use the self-hosted compiler with local package support and cross-module private-field Drop linkage. The executable links the system SQLite library and OpenSSL 3 (libssl and libcrypto) for the public package registry. The embedding example only needs SQLite. [SQLite prerequisites](../silkjs_sqlite/README.md) include column metadata, sessions, window functions and serialization. In this directory run the following commands.
+
+```sh
+vel build --target silkjs --backend=direct -O3
+exe="$PWD/.vel-cache/out/silkjs"
+"$exe" --help
+"$exe" -p 'const x = 6; x * 7'
+"$exe" -e "console.log(require('node:path').join('a', 'b'))"
+"$exe" --input-type=module -e "import { setTimeout as wait } from 'node:timers/promises'; console.log(await wait(5, 42))"
+printf '%s\n' 'setImmediate(() => console.log(process.argv.slice(2)))' | "$exe" - abc
+```
+
+An initial package command dispatches before VM startup. Otherwise the first non-option argument selects a file. Prefix files named like package commands with `./` or `--`. Further arguments belong to the script. `--` ends option parsing. Without a file or expression, the command reads stdin to EOF. `--check` parses the entry without evaluating or following imports. `-e` and `-p` evaluate source text. `-p` prints the last expression before draining pending callbacks. `--input-type=module` and `--input-type=commonjs` override automatic entry parsing.
+
+The CLI gives scripts access to the process environment and ordinary OS files, including file writes. Only run trusted code and imports. The engine step budget does not constrain native operations, recursion in all native methods or elapsed time. The builtins and host callbacks are not an isolation boundary.
+
+## Package commands
+
+The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.json, these commands install project dependencies or work with the shared workspace. The examples below assume the workspace contains a package named `app`.
+
+```sh
+"$exe" install
+"$exe" ci --offline
+"$exe" install --filter app...
+"$exe" add --filter app left-pad@1.3.0
+"$exe" update left-pad
+"$exe" remove --filter app left-pad
+"$exe" run --filter app build -- 'two words'
+"$exe" run -r test
+"$exe" exec --filter app sh -c 'echo "$npm_package_name"'
+```
+
+- `install` or `i` reuses a matching sjs.lock, keeping compatible pins during re-resolution. `ci` or `install --frozen-lockfile` requires a matching lockfile. With `--offline`, metadata and verified archives must already be cached. A current lockfile skips metadata requests. Set `SILKJS_STORE` to override `$HOME/.silkjs/store`. The user, workspace root and current directory .npmrc files supply HTTPS registry, offline and save-exact settings, in increasing precedence.
+- `add` accepts package names and explicit ranges. A bare name saves a caret range from latest. Use `-E` for the exact release, `-D` for development, `-O` for optional or `-P` for production. `remove` also accepts the aliases `rm`, `un` and `uninstall`. `update`, `up` and `upgrade` refresh all pins or just the named packages.
+- The CLI discovers the enclosing workspace from package.json and uses its root lockfile. `-w` selects the root for edits and scripts. `--filter name` or `-F name` selects a member. Repeat filters for an install. Append `...` to include workspace dependencies. Unselected workspace links survive filtered installs.
+- `run` or `run-script` lists project scripts or executes one with its pre/post hooks. `-r` runs the named scripts of workspace members in dependency order, excluding the root. `exec` invokes a command directly. Both propagate the child status. Local and root node_modules/.bin precede PATH. The CLI provides a temporary fallback for `node` when it is absent from PATH.
+- Only use trusted scripts and project directories. `run` and `exec` launch processes with the caller's OS permissions. Installation never executes lifecycle scripts. The installer refuses unmanaged node_modules directories. It replaces managed trees, so edits inside them can be lost. See [installation limits](../silkjs_pm/README.md#installing-on-posix).
+
+## Embedding
+
+[The example](example/main.vel) supplies a module as an in-memory string, exports two native host functions, drives timers, runs a SQLite callback on a later turn and checks filesystem, environment and exit behavior. Its command is `cd example && vel run --backend=direct`.
+
+- Call `Runtime.build` with an allocator, normalized absolute entry filename, source, parsing mode, argument strings, `Capabilities` and an empty diagnostic buffer. A compile or link failure returns `.None` with details in the buffer. `Runtime.buildWith` additionally accepts an array of `MemoryModule` values containing a name and source. These sources precede disk lookup.
+- Empty capabilities disable OS file reads and writes, environment enumeration and SQLite. Enable `files`, `writes`, `environment` and `sqlite` as required. SQLite defaults to in-memory databases unless both file permissions are on. The host still exposes the working directory, OS, CPU architecture, process ID and clocks.
+- Use `run()` to drive the runtime through completion. Alternatively call `turn(maxWaitMs)` until it returns `Turn.Finished`. The first call evaluates the entry. Later turns execute one queued callback each, giving priority to next ticks and microtasks. The wait argument limits sleeping for the next timer. A callback or a nested await may run longer. `turn(0)` polls the queue. `timeout()` gives the next delay in milliseconds, or `.None` if no jobs remain. `finish()` dispatches the exit event and closes native database resources.
+- Pass `turnWith(maxWaitMs, name, &mut host)` on every turn, including the first, to install one additional global function backed by a `NativeHost`. The runtime borrows the provider for one turn and never keeps its pointer between calls. Use the same name and host each time. To register multiple hosts, call `turnWithExtensions(maxWaitMs, slots)` on each turn. The mutable slice contains `Extension` entries with distinct names and mutable `NativeHost` references. The example uses `hostAdd` and `hostAgain`.
+- `Runtime.buildWithBuiltins` takes the same arguments as `buildWith` plus a slice of `Builtin` records before the diagnostic buffer. A record such as `{ "arithmetic", "add", "globalThis.__builtin.arithmetic={add:globalThis.hostAdd}" }` registers the names `arithmetic` and `node:arithmetic`. ES imports see a default export and the space-separated named exports. CommonJS uses the same object. Supply an empty name and member list for scripts that only install globals. Each source runs inside a function after the standard prelude and before the entry. Only include trusted provider code.
+- Read `output()`, `errors()` and `status()`. Call `clearOutput()` once both streams have been consumed. `completion(&mut bytes)` formats the entry's completion value. `diagnostic(error, &mut bytes)` adds a source name, byte offset and error description for runtime failures. `process.exit()` ends the runtime without exiting the embedding process.
+
+## Current behavior
+
+[The loader](loader.vel) follows static ES imports and re-exports, literal awaited dynamic imports and literal CommonJS `require` calls. It resolves relative paths, absolute paths and packages in enclosing `node_modules` directories, including simple package.json main entries, index files and JSON data. Disk dependencies resolve symlinks before searching for further imports, so isolated installs resolve transitive dependencies from the virtual store. ES module imports use live bindings. CommonJS factories execute on first use and cache their exports. Default imports of common `.cjs` and JSON files are supported.
+
+[The event loop](loop.vel) uses monotonic deadlines with a timer heap and separate FIFO queues for next ticks, microtasks and immediates. [The bootstrap](bootstrap.vel) provides process arguments, exit and lifecycle listeners, console and process streams, `performance.now`, `Date.now`, timers, promises, event emitters and basic globals. [The native host](host.vel) implements OS and database calls. Builtin subsets include `node:buffer`, `node:util`, `node:util/types`, `node:process`, `node:console`, `node:path`, `node:os`, `node:events`, `node:module`, `node:perf_hooks`, `node:assert`, `node:fs`, `node:fs/promises`, `node:timers`, `node:timers/promises` and [`node:sqlite`](../silkjs_sqlite/). The Node version fields indicate the target API level. `process.versions.silkjs` identifies this implementation.
+
+## Binary data and filesystem access
+
+`Buffer` and `Uint8Array` share VM-backed storage with `ArrayBuffer`, `SharedArrayBuffer`, `DataView` and `Uint8ClampedArray`. A buffer made from an existing ArrayBuffer, or returned by Buffer.slice or subarray, shares its byte range. Buffer.from on another typed view copies the bytes. Supported encodings include UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64 and base64url. Integer methods cover widths of 1–6 bytes. Float and double methods use the chosen byte order. The initial storage limit for an ordinary allocation is 256 MiB. Unsafe allocation methods return zero-filled storage.
+
+The runtime supplies `TextEncoder`, `TextDecoder`, `atob` and `btoa`. UTF-8 decoding handles malformed sequences, fatal decoding, BOM options and split multibyte sequences. The default `node:fs` read returns a Buffer and encoded reads return strings. Writes respect the actual offset and length of a view. Directory listing, stat, lstat and realpath have synchronous, callback and promise forms. POSIX path helpers include relative, parse and format. The util subset includes argument parsing, callback adaptation and byte-type predicates.
+
+[Binary tests](binary_tests.sh) compare the CLI with Node for both compiler backends at `-O0` and `-O3`. Set `SILKJS_RUNTIME_TESTS` to include the unchanged upstream [buffer-codecs-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/buffer-codecs-smoke.cjs). All 3,372 records of that test matched Node on Linux x86-64 across these four builds.
+
+```sh
+SILKJS_RUNTIME_TESTS=../../modules/silkjs/modules/runtime/tests bash binary_tests.sh
+```
+
+## Startup and measurements
+
+The standard bootstrap is compiled once into [image.vel](image.vel). The image includes instructions, source offsets, constants, strings and function metadata for a single dependency-free module. Project-specific code, CommonJS factories and optional host providers still compile at startup. The loader checks the source hash, encoded payload and bytecode version, falling back to compilation of the embedded source when the image is stale. No on-disk cache is consulted. This is a private build artifact. The unpacker requires trusted, matching engine output.
+
+After editing [bootstrap.vel](bootstrap.vel), [util.vel](util.vel) or [the binary prelude](../silkjs/binary.vel), run the generator from this directory. When the emitter, opcode assignments, value tags or module initialization change incompatibly, bump `PRELUDE_VERSION` in [bytecode.vel](../silkjs/bytecode.vel) as well. The generator round-trips the image before writing it. The check command reads and compares the existing file.
+
+```sh
+vel run --target silkjs-image
+vel run --target silkjs-image -- --check
+```
+
+[bench.py](bench.py) builds three optimized configurations, checks the output of each command, then reports median elapsed and child CPU time for separate processes. The source configuration recompiles the bootstrap and uses linear property searches. The image configuration restores the bootstrap and keeps linear searches. The default configuration also caches property indices on larger objects. The benchmark warms each configuration and rotates its position each round. The optional runtime tests directory must contain the trusted upstream codec fixture.
+
+```sh
+VEL=/absolute/path/to/vel python3 bench.py --trials 15 --runtime-tests ../../modules/silkjs/modules/runtime/tests
+```
+
+## Validation
+
+Set `VEL` to an absolute compiler path or use a `vel` on PATH. The CLI script builds executable variants with both backends and optimization levels 0 and 3. It creates a temporary local module graph and removes it on exit. The tests adapt scenarios from upstream [console-direct-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/console-direct-smoke.cjs) and [embed_smoke.silk](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/src/embed_smoke.silk).
+
+```sh
+bash cli_tests.sh
+bash pm_tests.sh
+(cd example && vel run --backend=direct && vel run --backend=llvm)
+```
+
+[pm_tests.sh](pm_tests.sh) takes an optional absolute path to the executable. It uses Python 3 to generate a temporary offline cache and trusted package fixtures adapted from [package-manager-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/package-manager-smoke.cjs). It checks exact manifest edits, lockfile reuse without metadata, stale and missing lock failures, failed adds, isolated dependency loading, nested workspaces, filtered installs, script ordering, node fallback and child exit status. It never requests a registry.
+
+For an optional differential run with the pinned checkout and Node installed, use the following command. The script executes every trusted file named in [the engine fixture list](../silkjs/runtime-fixtures.txt). On Linux x86-64 all 45 scripts matched the output of Node 24.19.0 with both optimized CLI builds. The embedded runtime and CLI smoke checks passed on both backends at `-O0` and `-O3`.
+
+```sh
+SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_tests.sh
+```
+
+## Remaining differences
+
+- Awaiting a pending runtime Promise drives queued jobs synchronously on the current thread. Async functions execute their bodies immediately and return runtime promises. True continuation suspension, general thenable assimilation, rejection tracking, timer handles with ref/unref semantics, worker I/O and exact Node scheduling order remain incomplete. Filesystem callbacks schedule synchronous operations on the immediate queue.
+- Script entry variables are scoped to a compiled source unit. CommonJS dependencies are discovered ahead of time. Computed module requests, full CommonJS wrappers and ESM interoperation, export maps, import attributes, package type rules, entrypoint symlink behavior, loaders and network sources are incomplete. `import.meta.url` is the registered module identifier.
+- The byte APIs omit other typed arrays, BigInt accessors and shared-memory concurrency. DataView and typed-array prototypes, detached state, invalid arguments and type coercion differ in some cases. Streams, watchers, MIME utilities and most OS APIs are still missing. Error subclasses, object inspection, console formatting, stream interleaving and process environment mutation differ from Node. The VM retains JS objects and strings until teardown.
+- Package commands omit dlx, lifecycle builds, local and Git package sources and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, networking, crypto, Web APIs, WebAssembly, native addons, startup images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.

@@ -1,0 +1,343 @@
+// One provider belongs to a single VM. Handles are integers, never host pointers.
+pub import bootstrap { MEMBERS, SOURCE }
+pub import sys
+pub import std.tls
+pub import std.crypto.openssl as aead
+import silkjs { NativeHost, NativeCall, VM, Value, undefined, number }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq, eqIgnoreAsciiCase }
+import std.os.env { strlen }
+
+pub const HOST: str = "__crypto";
+
+struct State { ctx: *u8, mac: bool }
+fn release(s: State) {
+  if (s.mac) unsafe { sys.HMAC_CTX_free(s.ctx); }
+  else unsafe { sys.EVP_MD_CTX_free(s.ctx); }
+}
+
+// The fetched algorithm is retained by initialized contexts. The caller
+// releases its reference even on a failed operation.
+owned struct Digest { ptr: *u8 }
+impl Drop for Digest {
+  fn drop(self: &mut Self) {
+    if (self.ptr != nullptr) unsafe { sys.EVP_MD_free(self.ptr); }
+  }
+}
+
+fn lookup(a: AllocRef, name: str) -> Result<Digest, AllocError> {
+  missing: Digest = { nullptr };
+  if (name.len == 0) return .Ok(missing);
+  for (i: usize = 0; i < name.len; i++) if (name[i] == 0) return .Ok(missing);
+  nameBuf := try ByteBuf.fromStr(a, eqIgnoreAsciiCase(name, "dss1") ? "SHA1" : name);
+  p := try nameBuf.asCStr();
+  out: Digest = { unsafe { sys.EVP_MD_fetch(nullptr, p, nullptr) } };
+  return .Ok(out);
+}
+
+fn start(md: *u8, key: str, mac: bool) -> State {
+  unsafe {
+    s: State = { mac ? sys.HMAC_CTX_new() : sys.EVP_MD_CTX_new(), mac };
+    if (s.ctx == nullptr) return s;
+    empty: u8 = 0;
+    keyPtr := key.len == 0 ? &mut empty : (*u8)key.ptr;
+    rc := mac ? sys.HMAC_Init_ex(s.ctx, keyPtr, (i32)key.len, md, nullptr)
+    : sys.EVP_DigestInit_ex(s.ctx, md, nullptr);
+    if (rc != 1) {
+      release(s);
+      s.ctx = nullptr;
+    }
+    return s;
+  }
+}
+fn update(s: State, data: str) -> bool {
+  if (data.len == 0) return true;
+  unsafe {
+    if (s.mac) return sys.HMAC_Update(s.ctx, (*u8)data.ptr, data.len) == 1;
+    return sys.EVP_DigestUpdate(s.ctx, (*u8)data.ptr, data.len) == 1;
+  }
+}
+fn finish(s: State, out: &mut ByteBuf, xof: i32) -> Result<bool, AllocError> {
+  if (!s.mac && xof >= 0) {
+    try out.pushRepeated(0, (usize)xof);
+    return .Ok(unsafe { sys.EVP_DigestFinalXOF(s.ctx, out.asMutBytes().ptr, (usize)xof) } == 1);
+  }
+  bytes: [64]u8 = {};
+  n: u32 = 0;
+  rc := unsafe {
+    s.mac ? sys.HMAC_Final(s.ctx, &mut bytes[0], &mut n) : sys.EVP_DigestFinal_ex(s.ctx, &mut bytes[0], &mut n)
+  };
+  if (rc != 1 || n > 64) return .Ok(false);
+  return out.pushBytes(bytes[..(usize)n]);
+}
+
+fn hkdf(md: *u8, key: str, salt: str, info: str, dst: &mut [u8]) -> bool {
+  unsafe {
+    ctx := sys.EVP_PKEY_CTX_new_id(1036, nullptr);
+    if (ctx == nullptr) return false;
+    n := dst.len;
+    empty: u8 = 0;
+    keyPtr := key.len == 0 ? &mut empty : (*u8)key.ptr;
+    ok := sys.EVP_PKEY_derive_init(ctx) == 1 && sys.EVP_PKEY_CTX_set_hkdf_md(ctx, md) == 1
+      && sys.EVP_PKEY_CTX_set1_hkdf_key(ctx, keyPtr, (i32)key.len) == 1
+      && sys.EVP_PKEY_CTX_set1_hkdf_salt(ctx, (*u8)salt.ptr, (i32)salt.len) == 1
+      && sys.EVP_PKEY_CTX_add1_hkdf_info(ctx, (*u8)info.ptr, (i32)info.len) == 1
+      && sys.EVP_PKEY_derive(ctx, dst.ptr, &mut n) == 1 && n == dst.len;
+    sys.EVP_PKEY_CTX_free(ctx);
+    return ok;
+  }
+}
+
+fn fail (vm: &mut VM, message: str) -> Result<Value, AllocError> {
+  error := try vm.object(2);
+  code := try vm.string("ERR_CRYPTO_OPERATION_FAILED");
+  msg := try vm.string(message);
+  try vm.setField(error, "code", code);
+  try vm.setField(error, "message", msg);
+  return .Ok(vm.raise(error));
+}
+
+fn integer(v: Value, fallback: i32) -> i32 {
+  if (v.tag != .Number || !(v.number >= 0.0 && v.number <= 2147483647.0) || v.number != (f64)(i32)v.number) return fallback;
+  return (i32)v.number;
+}
+
+fn read(vm: &VM, item: Value, dst: &mut ByteBuf) -> Result<bool, AllocError> {
+  if (vm.hasBytes(item)) return dst.pushBytes(vm.bytes(item));
+  if (item.tag == .String) return dst.pushStr(vm.asText(item));
+  if (item.tag != .Array) return .Ok(false);
+  n := vm.size(item);
+  try dst.reserve(n);
+  for (i: usize = 0; i < n; i++) {
+    byte := integer(vm.valueAt(item, i), -1);
+    if (byte < 0 || byte > 255) return .Ok(false);
+    try dst.push((u8)byte);
+  }
+  return .Ok(true);
+}
+fn binary(vm: &mut VM, buf: ByteBuf, backing: Value) -> Result<Value, AllocError> {
+  if (backing.tag == .Object) {
+    length := buf.len();
+    if (!(try vm.initBuffer(backing, buf, length, false))) return fail (vm, "Invalid destination buffer");
+    return .Ok(backing);
+  }
+  data := buf.asStr();
+  out := try vm.array(data.len);
+  for (i: usize = 0; i < data.len; i++) try vm.push(out, number((f64)data[i]));
+  return .Ok(out);
+}
+
+pub owned struct Crypto {
+  a: AllocRef,
+  handles: HashMap<i32, State>,
+  next: i32,
+}
+impl Drop for Crypto {
+  fn drop(self: &mut Self) {
+    for (i: usize = 0; i < self.handles.slotCount(); i++)
+      if (self.handles.slotOccupied(i)) release(*self.handles.slotVal(i));
+  }
+}
+impl Crypto {
+  pub fn make(a: AllocRef) -> Self {
+    service: Self = { a, HashMap<i32, State>.new(a), 0 };
+    return service;
+  }
+  pub fn openHandles(self: &Self) -> usize { return self.handles.len(); }
+  fn retain(self: &mut Self, vm: &mut VM, s: State) -> Result<Value, AllocError> {
+    if (s.ctx == nullptr) return fail (vm, "Digest initialization failed");
+    if (self.next == 2147483647) {
+      release(s);
+      return fail (vm, "Too many handles");
+    }
+    self.next++;
+    if let .Err(err) = self.handles.insert(self.next, s) {
+      release(s);
+      return .Err(err);
+    }
+    return .Ok(number((f64)self.next));
+  }
+  fn stream(self: &mut Self, vm: &mut VM, operation: Value, first: Value, second: Value, backing: Value) -> Result<Value, AllocError> {
+    op := vm.asText(operation);
+    key := integer(first, -1);
+    s := match self.handles.get(&key) { .Some(p) => *p, .None => { return fail (vm, "Unknown digest handle"); }, };
+    if (eq(op, "close")) {
+      _ := self.handles.remove(&key);
+      release(s);
+      return .Ok(undefined());
+    }
+    if (s.mac != (eq(op, "hmacUpdate") || eq(op, "hmacFinal"))) return fail (vm, "Incorrect digest handle type");
+    if (eq(op, "hashCopy")) {
+      copy: State = { unsafe { sys.EVP_MD_CTX_new() }, false };
+      if (copy.ctx == nullptr || unsafe { sys.EVP_MD_CTX_copy_ex(copy.ctx, s.ctx) } != 1) {
+        release(copy);
+        return fail (vm, "Cannot copy digest");
+      }
+      return self.retain(vm, copy);
+    }
+    buf := ByteBuf.new(self.a);
+    if (eq(op, "hashUpdate") || eq(op, "hmacUpdate")) {
+      if (!(try read(vm, second, &mut buf)) || !update(s, buf.asStr())) return fail (vm, "Digest update failed");
+      return .Ok(undefined());
+    }
+    _ := self.handles.remove(&key);
+    result := finish(s, &mut buf, integer(second, -1));
+    release(s);
+    if (!(try result)) return fail (vm, "Digest finalization failed");
+    return binary(vm, buf, backing);
+  }
+}
+
+fn provider(kind: str, name: *const u8) -> bool {
+  unsafe {
+    if (eq(kind, "digest")) {
+      md := sys.EVP_MD_fetch(nullptr, name, nullptr);
+      ctx := sys.EVP_MD_CTX_new();
+      ok := md != nullptr && ctx != nullptr && sys.EVP_DigestInit_ex(ctx, md, nullptr) == 1;
+      sys.EVP_MD_CTX_free(ctx);
+      sys.EVP_MD_free(md);
+      return ok;
+    }
+    if (eq(kind, "cipher")) {
+      cipher := sys.EVP_CIPHER_fetch(nullptr, (*u8)name, nullptr);
+      ctx := sys.EVP_CIPHER_CTX_new();
+      if (ctx != nullptr) sys.EVP_CIPHER_CTX_set_flags(ctx, 1);
+      ok := cipher != nullptr && ctx != nullptr && sys.EVP_CipherInit_ex(ctx, cipher, nullptr, nullptr, nullptr, 1) == 1;
+      sys.EVP_CIPHER_CTX_free(ctx);
+      sys.EVP_CIPHER_free(cipher);
+      return ok;
+    }
+    if (eq(kind, "mac")) {
+      mac := sys.EVP_MAC_fetch(nullptr, name, nullptr);
+      ok := mac != nullptr;
+      sys.EVP_MAC_free(mac);
+      return ok;
+    }
+    if (eq(kind, "kdf")) {
+      kdf := sys.EVP_KDF_fetch(nullptr, name, nullptr);
+      ok := kdf != nullptr;
+      sys.EVP_KDF_free(kdf);
+      return ok;
+    }
+    ctx := sys.EVP_PKEY_CTX_new_from_name(nullptr, (*u8)name, nullptr);
+    ok := ctx != nullptr && sys.EVP_PKEY_keygen_init(ctx) > 0;
+    sys.EVP_PKEY_CTX_free(ctx);
+    return ok;
+  }
+}
+
+fn derive(a: AllocRef, vm: &VM, op: str, args: Value, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  extract := eq(op, "hkdf");
+  pb := eq(op, "pbkdf2");
+  len := integer(vm.valueAt(args, extract ? 4 : pb ? 3 : 2), -1);
+  if (len < 0) return .Ok(false);
+  key := ByteBuf.new(a);
+  salt := ByteBuf.new(a);
+  if (!(try read(vm, vm.valueAt(args, extract ? 1 : 0), &mut key)) ||
+    !(try read(vm, vm.valueAt(args, extract ? 2 : 1), &mut salt))) return .Ok(false);
+  // Even an empty password must be a non-null input for some providers.
+  pass := try key.asCStr();
+  sp := try salt.asCStr();
+  if (!extract && !pb) {
+    n := integer(vm.valueAt(args, 3), -1);
+    r := integer(vm.valueAt(args, 4), -1);
+    p := integer(vm.valueAt(args, 5), -1);
+    mem := integer(vm.valueAt(args, 6), -1);
+    if (n <= 1 || (n & (n - 1)) != 0 || r <= 0 || p <= 0 || mem < 0) return .Ok(false);
+    try out.pushRepeated(0, (usize)len);
+    return .Ok(unsafe {
+      sys.EVP_PBE_scrypt((*u8)pass, key.len(), (*u8)sp, salt.len(), (u64)n, (u64)r, (u64)p, (u64)mem, out.asMutBytes().ptr, out.len())
+    }
+      == 1);
+  }
+  md := try lookup(a, vm.asText(vm.valueAt(args, extract ? 0 : 4)));
+  if (md.ptr == nullptr) return .Ok(false);
+  if (extract) {
+    info := ByteBuf.new(a);
+    if (!(try read(vm, vm.valueAt(args, 3), &mut info))) return .Ok(false);
+    if (len > 255 * unsafe { sys.EVP_MD_get_size(md.ptr) }) return .Ok(false);
+    if (len == 0) return .Ok(true);
+    try out.pushRepeated(0, (usize)len);
+    return .Ok(hkdf(md.ptr, key.asStr(), salt.asStr(), info.asStr(), out.asMutBytes()));
+  }
+  rounds := integer(vm.valueAt(args, 2), -1);
+  if (rounds <= 0) return .Ok(false);
+  try out.pushRepeated(0, (usize)len);
+  return .Ok(unsafe {
+    sys.PKCS5_PBKDF2_HMAC((*u8)pass, (i32)key.len(), (*u8)sp, (i32)salt.len(), rounds, md.ptr, len, out.asMutBytes().ptr)
+  }
+    == 1);
+}
+
+impl NativeHost for Crypto {
+  fn call(self: &mut Self, vm: &mut VM, call: NativeCall) -> Result<Value, AllocError> {
+    if (call.count == 0) {
+      p := unsafe { sys.OpenSSL_version(6) };
+      version: str = { p, unsafe { strlen(p) } };
+      return vm.string(version);
+    }
+    operation := call.arg(vm, 0);
+    op := vm.asText(operation);
+    backing := call.arg(vm, 2);
+    values := call.arg(vm, 1);
+    if (values.tag != .Array) return fail (vm, "Expected argument array");
+    first := vm.valueAt(values, 0);
+    second := vm.valueAt(values, 1);
+    unsafe { sys.ERR_clear_error(); }
+    if (eq(op, "hashCopy") || eq(op, "hashUpdate") || eq(op, "hashFinal") || eq(op, "hmacFinal") || eq(op, "hmacUpdate") || eq(op, "close"))
+      return self.stream(vm, operation, first, second, backing);
+    out := ByteBuf.new(self.a);
+    if (eq(op, "providerAvailable")) {
+      name := vm.asText(second);
+      for (i: usize = 0; i < name.len; i++) if (name[i] == 0) return .Ok(number(0.0));
+      try out.pushStr(name);
+      ok := provider(vm.asText(first), try out.asCStr());
+      unsafe { sys.ERR_clear_error(); }
+      return .Ok(number(ok ? 1.0 : 0.0));
+    }
+    if (eq(op, "random")) {
+      n := integer(first, -1);
+      if (n < 0) return fail (vm, "Invalid random length");
+      try out.pushRepeated(0, (usize)n);
+      if (n != 0 && unsafe { sys.RAND_bytes(out.asMutBytes().ptr, n) } != 1) return fail (vm, "Random generation failed");
+      return binary(vm, out, backing);
+    }
+    if (eq(op, "equal")) {
+      rhs := ByteBuf.new(self.a);
+      if (!(try read(vm, first, &mut out)) || !(try read(vm, second, &mut rhs)) || out.len() != rhs.len()) return fail (vm, "Expected equal byte lengths");
+      same := out.len() == 0 || unsafe { sys.CRYPTO_memcmp(out.asBytes().ptr, rhs.asBytes().ptr, out.len()) } == 0;
+      return .Ok(number(same ? 1.0 : 0.0));
+    }
+    if (eq(op, "hkdf") || eq(op, "pbkdf2") || eq(op, "scrypt")) {
+      if (!(try derive(self.a, vm, op, values, &mut out))) return fail (vm, "Derivation failed");
+      return binary(vm, out, backing);
+    }
+    create := eq(op, "hmacCreate") || eq(op, "hashCreate");
+    mac := eq(op, "hmac") || eq(op, "hmacCreate");
+    if (!create && !mac && !eq(op, "digest") && !eq(op, "hashSize")) return fail (vm, "Unknown crypto operation");
+    md := try lookup(self.a, vm.asText(first));
+    if (md.ptr == nullptr) return fail (vm, "Unknown digest");
+    if (eq(op, "hashSize")) return .Ok(number((f64) unsafe { sys.EVP_MD_get_size(md.ptr) }));
+    key := ByteBuf.new(self.a);
+    if (mac && !(try read(vm, second, &mut key))) return fail (vm, "Invalid key");
+    if (create) return self.retain(vm, start(md.ptr, key.asStr(), mac));
+    input := ByteBuf.new(self.a);
+    if (!(try read(vm, mac ? vm.valueAt(values, 2) : second, &mut input))) return fail (vm, "Invalid digest input");
+    xof := !mac && integer(vm.valueAt(values, 3), 0) == 1;
+    length := xof ? integer(vm.valueAt(values, 2), -1) : -1;
+    if (xof && length < 0) return fail (vm, "Invalid output length");
+    state := start(md.ptr, key.asStr(), mac);
+    if (state.ctx == nullptr) return fail (vm, "Digest initialization failed");
+    if (!update(state, input.asStr())) {
+      release(state);
+      return fail (vm, "Digest update failed");
+    }
+    result := finish(state, &mut out, length);
+    release(state);
+    if (!(try result)) return fail (vm, "Digest finalization failed");
+    return binary(vm, out, backing);
+  }
+}

@@ -1,7 +1,9 @@
 // The bridge records VM string indices, never pointers into growable pools.
 // The tree borrows strings only after the script has finished execution.
 import silkjs as js { Value, VM, NativeHost, NativeCall, RuntimeError }
-import modules { silkui, css }
+import modules { silkui, css, event, layout }
+import scripts
+import style
 import calls { roleOf, nodeKind, isNamedAttribute }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -10,12 +12,12 @@ import std.collections.bytes { ByteBuf }
 
 enum Operation {
   Create, Append, InsertBefore, Root, SetText, Listen, Attribute, Style, ClearStyle,
-  Capture, Focus, Remove, Destroy, ScrollTo,
+  Capture, Focus, Remove, Destroy, ScrollTo, Blur, Restyle,
 }
 
-const METHODS: [14]str = {
+const METHODS: [16]str = {
   "create", "append", "insertBefore", "root", "setText", "listen", "attribute",
-  "style", "clearStyle", "capture", "focus", "remove", "destroy", "scrollTo",
+  "style", "clearStyle", "capture", "focus", "remove", "destroy", "scrollTo", "blur", "restyle",
 };
 
 struct Record {
@@ -37,6 +39,7 @@ pub fn prelude(a: AllocRef) -> Result<ByteBuf, AllocError> {
     try out.pushStr(",id,x,y)");
   }
   try out.pushStr("};\n");
+  try out.pushStr(scripts.prelude());
   return .Ok(out);
 }
 
@@ -68,6 +71,7 @@ fn attribute(vm: &VM, name: str, val: Value, b: &mut silkui.Behavior) {
   if (name == "role") b.role = match roleOf(s) { .Some(r) => r, .None => .None };
   else if (name == "label" || name == "aria-label") b.label = s;
   else if (name == "aria-description") b.description = s;
+  else if (name == "tabIndex" && (val.tag == .Undefined || val.tag == .Null)) b.tabIndex = silkui.NOT_FOCUSABLE;
   else if (name == "tabIndex" && val.number >= -2147483648.0 && val.number < 2147483648.0) b.tabIndex = (i32)val.number;
   else if (name == "focusTrap") b.focusTrap = truthy(val);
   else if (name == "disabled") b.disabled = truthy(val);
@@ -87,6 +91,7 @@ fn applyOne<'a>(tree: &mut silkui.Tree<'a>, vm: &'a VM, rec: Record, styles: &mu
   id := rec.id;
   x := rec.x;
   y := rec.y;
+  if (rec.op == .Restyle) return .Ok;
   if (rec.op == .Create) {
     status := tree.create(id, nodeKind(index(x)));
     if (status == .Ok && (usize)id < styles.len) styles[id] = (silkui.InlineStyles){};
@@ -100,6 +105,7 @@ fn applyOne<'a>(tree: &mut silkui.Tree<'a>, vm: &'a VM, rec: Record, styles: &mu
   if (rec.op == .Destroy) return tree.destroy(id);
   if (rec.op == .ScrollTo) return tree.scrollTo(id, (f32)x.number, (f32)y.number);
   if (rec.op == .Capture) return tree.setPointerCapture(id) ? silkui.Status.Ok : silkui.Status.UnknownNode;
+  if (rec.op == .Blur) return tree.focus(silkui.NONE);
   if (rec.op == .Focus) return tree.focus(id);
   if (rec.op == .Style || rec.op == .ClearStyle) {
     if ((usize)id >= styles.len) return .OutOfRange;
@@ -121,18 +127,30 @@ fn applyOne<'a>(tree: &mut silkui.Tree<'a>, vm: &'a VM, rec: Record, styles: &mu
 }
 
 pub owned struct Bridge {
+  a: AllocRef,
   records: Vec<Record>,
+  nodes: Vec<Value>,
+  styled: bool,
 }
 
 impl Bridge {
   pub fn new(a: AllocRef) -> Self {
-    host: Self = { Vec<Record>.new(a) };
+    host: Self = { a, Vec<Record>.new(a), Vec<Value>.new(a), false };
     return host;
   }
 
   pub fn run (self: &mut Self, vm: &mut VM) -> Result<Value, RuntimeError> {
     self.records.clear();
-    return vm.runWith("__velUI", self);
+    self.nodes.clear();
+    self.styled = false;
+    value := try vm.runWith("__velUI", self);
+    ui := match vm.globalValue("__ui") { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); }, };
+    if (vm.getField(ui, "pending").id != 0) {
+      callback := vm.getField(ui, "flush");
+      args: [1]Value = {};
+      _ := try vm.callbackWith("__velUI", self, callback, args[..0]);
+    }
+    return .Ok(value);
   }
 
   pub fn len(self: &Self) -> usize { return self.records.len(); }
@@ -156,9 +174,44 @@ impl Bridge {
 
   pub fn apply<'a>(self: &Self, vm: &'a VM, tree: &mut silkui.Tree<'a>, styles: &mut [silkui.InlineStyles],
     metrics: &css.Metrics) -> Option<silkui.Failure> {
+    return self.applyFrom(vm, tree, styles, metrics, 0);
+  }
+
+  pub fn applyFrom<'a>(self: &Self, vm: &'a VM, tree: &mut silkui.Tree<'a>, styles: &mut [silkui.InlineStyles],
+    metrics: &css.Metrics, start: usize) -> Option<silkui.Failure> {
     records := self.records.asSlice();
-    for (i: usize = 0; i < records.len; i++) {
+    for (i := start; i < records.len; i++) {
       reason := applyOne(tree, vm, records[i], styles, metrics);
+      if (reason != .Ok) {
+        failure: silkui.Failure = { i, reason };
+        return .Some(failure);
+      }
+    }
+    if (self.styled && start < records.len) return self.restyle(vm, tree, styles, metrics, silkui.NONE);
+    return .None;
+  }
+
+  pub fn hasSheets(self: &Self) -> bool { return self.styled; }
+
+  pub fn touched(self: &Self, index: usize) -> u32 {
+    return index < self.records.len() ? self.records.asSlice()[index].id : silkui.NONE;
+  }
+
+  pub fn cascade(self: &Self, vm: &VM, tree: &mut silkui.Tree, id: u32, hover: u32, c: &mut css.Cascade,
+                 rules: &silkui.InlineStyles, metrics: &css.Metrics) -> silkui.Status {
+    if (self.styled && id < self.nodes.len() && self.nodes.asSlice()[id].tag == .Object)
+      return style.update(vm, self.nodes.asSlice()[id], id, tree, rules, metrics, hover, c);
+    return tree.applyCss(id, hover, c, rules, metrics);
+  }
+
+  pub fn restyle(self: &Self, vm: &VM, tree: &mut silkui.Tree, styles: &[silkui.InlineStyles],
+    metrics: &css.Metrics, hover: u32) -> Option<silkui.Failure> {
+    for (i: usize = 0; i < styles.len; i++) {
+      id := (u32)i;
+      if (!tree.contains(id)) continue;
+      entries: [128]css.Entry = {};
+      cascade := css.Cascade.make(&mut entries);
+      reason := self.cascade(vm, tree, id, hover, &mut cascade, &styles[i], metrics);
       if (reason != .Ok) {
         failure: silkui.Failure = { i, reason };
         return .Some(failure);
@@ -177,15 +230,29 @@ fn invalid(vm: &mut VM, msg: str) -> Result<Value, AllocError> {
   return .Ok(vm.raise(error));
 }
 
-impl NativeHost for Bridge {
-  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+impl Bridge {
+  pub fn native(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
     code := index(args.arg(vm, 0));
+    if (code == 115) {
+      width := args.arg(vm, 1).number;
+      height := args.arg(vm, 2).number;
+      return self.geometry(vm, width, height);
+    }
+    if (code == 116) return .Ok(js.number((f64)self.records.len()));
+    if (code >= 100 && code < 200) return style.call(vm, args, code);
     id := index(args.arg(vm, 1));
     if (code >= METHODS[..].len || id == silkui.NONE) return invalid(vm, "Invalid UI operation or node");
     x := args.arg(vm, 2);
     y := args.arg(vm, 3);
     op := (Operation)code;
     answer := js.undefined();
+    if (op == .Restyle) self.styled = true;
+    if (op == .Create && y.tag == .Object) {
+      if (id > 1048576) return invalid(vm, "node registry too large");
+      if (id >= self.nodes.len()) try self.nodes.pushRepeated(js.undefined(), (usize)id + 1 - self.nodes.len());
+      self.nodes.asMutSlice()[id] = y;
+    }
+    if (op == .Destroy && id < self.nodes.len()) self.nodes.asMutSlice()[id] = js.undefined();
     if (op == .Attribute) {
       key := vm.asText(x);
       if (key == "role") {
@@ -194,12 +261,67 @@ impl NativeHost for Bridge {
         answer = js.boolean(known);
       } else if (isNamedAttribute(canonical(key))) {
         answer = js.boolean(true);
-      } else if (!booleanAttr(key) && key != "label" && key != "tabIndex") {
+      } else if (!booleanAttr(key) && key != "label" && key != "tabIndex" && key != "cursor" && key != "testId" && key != "href" && key != "viewBox" && key != "src" && key != "element") {
         return invalid(vm, "Unknown UI attribute");
       }
     }
     record: Record = { op, id, x, y };
     try self.records.push(record);
     return .Ok(answer);
+  }
+}
+
+impl NativeHost for Bridge {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    return self.native(vm, args);
+  }
+}
+
+
+// Layout reads share one snapshot in the JS layer until the next mutation.
+// Replaying the log here keeps the client tree free of reentrant mutation.
+impl Bridge {
+  fn geometry(self: &Self, vm: &mut VM, width: f64, height: f64) -> Result<Value, AllocError> {
+    count := self.nodes.len();
+    if (count == 0) return vm.array(0);
+    nodes := Vec<silkui.Node>.new(self.a);
+    styles := Vec<silkui.InlineStyles>.new(self.a);
+    scratch := Vec<layout.Node>.new(self.a);
+    node: silkui.Node = {};
+    inlineStyles: silkui.InlineStyles = {};
+    boxNode: layout.Node = {};
+    try nodes.pushRepeated(node, count);
+    try styles.pushRepeated(inlineStyles, count);
+    try scratch.pushRepeated(boxNode, count);
+    rules: [1]event.KeyRule = {};
+    tree := silkui.Tree.make(nodes.asMutSlice(), rules[..0]);
+    metrics := css.Metrics.viewport(width, height);
+    if let .Some(_) = self.apply(vm, &mut tree, styles.asMutSlice(), &metrics) {
+      return invalid(vm, "invalid mutation before geometry read");
+    }
+    // A scroll request is clamped only after overflow has been measured.
+    if (!tree.frame(scratch.asMutSlice(), (f32)width, (f32)height)) return vm.array(0);
+    for (i: usize = 0; i < self.records.len(); i++) {
+      rec := self.records.asSlice()[i];
+      if (rec.op == .ScrollTo) { _ := tree.scrollTo(rec.id, (f32)rec.x.number, (f32)rec.y.number); }
+    }
+    if (!tree.frame(scratch.asMutSlice(), (f32)width, (f32)height)) return vm.array(0);
+    out := try vm.array(count);
+    for (i: usize = 0; i < count; i++) {
+      rect := match tree.bounds((u32)i) { .Some(v) => v, .None => { try vm.push(out, js.undefined()); continue; }, };
+      row := try vm.array(8);
+      try vm.push(row, js.number((f64)rect.x));
+      try vm.push(row, js.number((f64)rect.y));
+      try vm.push(row, js.number((f64)rect.width));
+      try vm.push(row, js.number((f64)rect.height));
+      if let .Some(current) = tree.view((u32)i) {
+        try vm.push(row, js.number((f64)current.scroll.x));
+        try vm.push(row, js.number((f64)current.scroll.y));
+        try vm.push(row, js.number((f64)current.scroll.maxX));
+        try vm.push(row, js.number((f64)current.scroll.maxY));
+      }
+      try vm.push(out, row);
+    }
+    return .Ok(out);
   }
 }

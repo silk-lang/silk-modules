@@ -1,0 +1,332 @@
+import loop { EventLoop, Kind }
+import silkjs as byteOps { NativeHost, NativeCall, VM, Value, undefined, number, boolean }
+import silkjs_sqlite { SqliteDatabase }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq, findByte }
+import std.fs
+import std.path
+import std.time
+import std.env
+
+pub const HOST: str = "__silkHost";
+pub struct Capabilities {
+  pub files: bool,
+  pub writes: bool,
+  pub environment: bool,
+  pub sqlite: bool,
+}
+
+pub struct Extension<'a> { pub name: str<'a>, pub handler: &'a mut dyn NativeHost }
+
+struct Active { index: usize, previous: *Active }
+
+pub owned struct Host {
+  a: AllocRef,
+  args: Vec<ByteBuf>,
+  file: ByteBuf,
+  caps: Capabilities,
+  pub errors: ByteBuf,
+  pub events: EventLoop,
+  pub status: i32,
+  database: SqliteDatabase,
+  managed: bool,
+  extensions: *void,
+  extensionCount: usize,
+  active: *Active,
+  pub argv0: ByteBuf,
+}
+
+fn field(vm: &mut VM, obj: Value, name: str, text: str) -> Result<bool, AllocError> {
+  value := try vm.string(text);
+  return vm.setField(obj, name, value);
+}
+
+fn raise(vm: &mut VM, code: str, message: str) -> Result<Value, AllocError> {
+  err := try vm.object(3);
+  try field(vm, err, "name", "Error");
+  try field(vm, err, "code", code);
+  try field(vm, err, "message", message);
+  return .Ok(vm.raise(err));
+}
+
+pub fn exitCode(value: Value) -> i32 {
+  if (value.tag != .Number || !(value.number >= -2147483648.0 && value.number <= 2147483647.0)) return 0;
+  return (i32)value.number & 255;
+}
+
+impl Host {
+  pub fn make(a: AllocRef, file: str, argv: &[str], caps: Capabilities) -> Result<Self, AllocError> {
+    args := try Vec<ByteBuf>.withCapacity(a, argv.len);
+    for (i: usize = 0; i < argv.len; i++) try args.push(try ByteBuf.fromStr(a, argv[i]));
+    db := caps.files && caps.writes ? SqliteDatabase.withFiles(a) : SqliteDatabase.make(a);
+    provider: Host = { a, args, try ByteBuf.fromStr(a, file), caps, ByteBuf.new(a), EventLoop.make(a), 0, db, false, nullptr, 0, nullptr, ByteBuf.new(a) };
+    return .Ok(provider);
+  }
+
+  // Only an owning Runtime can guarantee that registrations and callbacks
+  // always refer to the same VM and are closed at the end of execution.
+  pub unsafe fn attach(self: &mut Self, slots: *void, count: usize) {
+    self.extensions = slots;
+    self.extensionCount = count;
+  }
+  pub unsafe fn begin(self: &mut Self) { self.managed = true; }
+  pub fn close(self: &mut Self) { self.database.close(); self.managed = false; }
+
+  fn platform(self: &Self, vm: &mut VM) -> Result<Value, AllocError> {
+    obj := try vm.object(12);
+    if (self.extensionCount > 0) {
+      names := try vm.array(self.extensionCount);
+      callbacks := try vm.array(self.extensionCount);
+      for (i: usize = 0; i < self.extensionCount; i++) {
+        name := unsafe { ((*Extension)self.extensions)[i].name };
+        key := try vm.string(name);
+        fnValue := try vm.nativeFunction(name);
+        try vm.push(names, key);
+        try vm.push(callbacks, fnValue);
+      }
+      try vm.setField(obj, "hostNames", names);
+      try vm.setField(obj, "hostAPIs", callbacks);
+    }
+    try field(vm, obj, "filename", self.file.asStr());
+    cwd := try env.cwd(self.a);
+    try field(vm, obj, "directory", cwd.asStr());
+    static if (Target.os == TargetOs.Darwin) { try field(vm, obj, "platform", "darwin"); }
+    else { try field(vm, obj, "platform", "linux"); }
+    static if (Target.arch == TargetArch.X86_64) { try field(vm, obj, "arch", "x64"); }
+    else { try field(vm, obj, "arch", "arm64"); }
+    try vm.setField(obj, "pid", number((f64)env.pid()));
+    try field(vm, obj, "version", "v24.0.0");
+    versions := try vm.object(2);
+    try field(vm, versions, "node", "24.0.0");
+    try field(vm, versions, "silkjs", "vel-dev");
+    try vm.setField(obj, "versions", versions);
+    argv := try vm.array(self.args.len());
+    for (i: usize = 0; i < self.args.len(); i++) {
+      v := try vm.string(self.args.asSlice()[i].asStr());
+      try vm.push(argv, v);
+      if (i == 0) {
+        try vm.setField(obj, "execPath", v);
+        if (self.argv0.len() > 0) try field(vm, obj, "argv0", self.argv0.asStr());
+        else try vm.setField(obj, "argv0", v);
+      }
+    }
+    try vm.setField(obj, "argv", argv);
+    vars := try vm.object(0);
+    if (self.caps.environment) {
+      entries := try env.listVars(self.a);
+      for (i: usize = 0; i < entries.len(); i++) {
+        pair := &entries.asSlice()[i];
+        try field(vm, vars, pair.key.asStr(), pair.value.asStr());
+      }
+    }
+    try vm.setField(obj, "env", vars);
+    return .Ok(obj);
+  }
+
+  fn fileOp(self: &Self, vm: &mut VM, op: str, input: Value, data: Value) -> Result<Value, AllocError> {
+    if (!self.caps.files) return raise(vm, "ERR_ACCESS_DENIED", "Filesystem access is disabled");
+    if (input.tag != .String) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a path");
+    file := vm.asText(input);
+    if let .Some(_) = findByte(file, 0, 0) { return raise(vm, "ERR_INVALID_ARG_VALUE", "Path contains a null byte"); }
+    if (eq(op, "exists")) return .Ok(boolean(fs.exists(self.a, file)));
+    if (eq(op, "read")) {
+      bytes := match fs.readFile(self.a, file) { .Ok(v) => v, .Err(_) => { return raise(vm, "ENOENT", "Cannot read file"); }, };
+      if (data.tag == .String) {
+        mode := byteOps.codec(vm.asText(data));
+        if (mode == .Unknown) return raise(vm, "ERR_UNKNOWN_ENCODING", "Unknown encoding");
+        if (mode == .Utf8 && byteOps.validBytes(bytes.asBytes(), false)) return vm.string(bytes.asStr());
+        decoded := try byteOps.decodeBytes(self.a, bytes.asBytes(), mode);
+        return vm.string(decoded.asStr());
+      }
+      size := bytes.len();
+      if (!(try vm.initBuffer(data, bytes, size, false))) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected an ArrayBuffer");
+      return .Ok(data);
+    }
+    if (eq(op, "realpath")) {
+      resolved := match path.canonicalize(self.a, file) { .Ok(v) => v, .Err(_) => { return raise(vm, "ENOENT", "Cannot resolve path"); }, };
+      return vm.string(resolved.asStr());
+    }
+    if (eq(op, "list")) {
+      files := match fs.listDir(self.a, file) { .Ok(v) => v, .Err(_) => { return raise(vm, "ENOENT", "Cannot read directory"); }, };
+      result := try vm.array(files.len());
+      for (i: usize = 0; i < files.len(); i++) {
+        name := try vm.string(files.asSlice()[i].asStr());
+        try vm.push(result, name);
+      }
+      return .Ok(result);
+    }
+    if (eq(op, "stat") || eq(op, "lstat")) {
+      resultInfo := eq(op, "lstat") ? fs.lstat(self.a, file) : fs.stat(self.a, file);
+      info := match resultInfo { .Ok(v) => v, .Err(_) => { return raise(vm, "ENOENT", "Cannot stat file"); }, };
+      result := try vm.object(9);
+      try vm.setField(result, "symlink", boolean(info.isSymlink));
+      try vm.setField(result, "mode", number((f64)info.mode));
+      try vm.setField(result, "ino", number((f64)info.ino));
+      try vm.setField(result, "dev", number((f64)info.dev));
+      try vm.setField(result, "mtimeMs", number((f64)info.mtimeSec * 1000.0 + (f64)info.mtimeNsec / 1000000.0));
+      try vm.setField(result, "ctimeMs", number((f64)info.ctimeSec * 1000.0 + (f64)info.ctimeNsec / 1000000.0));
+      try vm.setField(result, "size", number((f64)info.size));
+      try vm.setField(result, "file", boolean(info.isFile));
+      try vm.setField(result, "directory", boolean(info.isDir));
+      return .Ok(result);
+    }
+    if (eq(op, "save")) {
+      if (!self.caps.writes) return raise(vm, "ERR_ACCESS_DENIED", "Writing files is disabled");
+      if (vm.isView(data)) {
+        if let .Err(_) = fs.writeFile(self.a, file, vm.bytes(data)) { return raise(vm, "EIO", "Cannot write file"); }
+        return .Ok(undefined());
+      }
+      bytes := ByteBuf.new(self.a);
+      if (data.tag == .Array) {
+        try bytes.reserve(vm.size(data));
+        for (i: usize = 0; i < vm.size(data); i++) {
+          b := vm.valueAt(data, i);
+          if (b.tag != .Number || !(b.number >= 0.0 && b.number <= 255.0)) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected bytes");
+          try bytes.push((u8)b.number);
+        }
+      } else if (data.tag == .String) bytes = try byteOps.encodeBytes(self.a, vm.asText(data), .Utf8, (usize)-1);
+      else return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a string or byte array");
+      if let .Err(_) = fs.writeFile(self.a, file, bytes.asBytes()) { return raise(vm, "EIO", "Cannot write file"); }
+      return .Ok(undefined());
+    }
+    return raise(vm, "ERR_INVALID_ARG_VALUE", "Unknown operation");
+  }
+}
+
+impl NativeHost for Host {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    if (!eq(args.name(vm), HOST)) {
+      for (i: usize = 0; i < self.extensionCount; i++) {
+        entries := unsafe { (*Extension)self.extensions };
+        if (!eq(args.name(vm), unsafe { entries[i].name })) continue;
+        // A service may re-enter itself only through the dedicated
+        // callback provider it supplied. Reject cycles via other services.
+        current := self.active;
+        while (current != nullptr) {
+          if (unsafe { (*current).index } == i) return raise(vm, "ERR_INVALID_STATE", "Native service already active");
+          current = unsafe { (*current).previous };
+        }
+        active: Active = { i,self.active };
+        unsafe { self.active = &mut active; }
+        result := unsafe { vm.delegateNative(self,entries[i].handler,args) };
+        self.active = active.previous;
+        return result;
+      }
+    }
+    if (eq(args.name(vm), "sqlite")) {
+      if (!self.caps.sqlite) return raise(vm, "ERR_ACCESS_DENIED", "SQLite is disabled");
+      if (self.managed) return unsafe { self.database.callScoped(vm, args) };
+      return self.database.call(vm, args);
+    }
+    command := args.arg(vm, 0);
+    op := vm.asText(command);
+    input := args.arg(vm, 1);
+    data := args.arg(vm, 2);
+    if (op.len > 2 && op.len < 32 && op[0] == 98 && op[1] == 58) {
+      key: [32]u8 = {};
+      for (i: usize = 2; i < op.len; i++) key[i] = op[i];
+      count := op.len;
+      return byteOps.dispatch(self.a, vm, args, key[2..count]);
+    }
+    if (eq(op, "platform")) return self.platform(vm);
+    if (eq(op, "sqlite")) return vm.nativeFunction("sqlite");
+    if (eq(op, "sqliteModule")) {
+      for (i: usize = 0; i < vm.program.modules().len; i++) {
+        name := vm.program.modules()[i].name;
+        if (eq(vm.program.strings.text(name), "node:sqlite")) {
+          if let .Some(mod) = vm.moduleExport((u32)i, "default") { return .Ok(mod); }
+        }
+      }
+      return raise(vm, "ERR_MODULE_NOT_FOUND", "SQLite not loaded");
+    }
+    if (eq(op, "exit")) { self.status = exitCode(input); return .Ok(vm.terminate()); }
+    if (eq(op, "now")) return .Ok(number((f64)self.events.epoch.elapsed().asNs() / 1000000.0));
+    if (eq(op, "date")) return .Ok(number((f64)(time.unixNowNs() / 1000000)));
+    if (eq(op, "log") || eq(op, "warn")) {
+      line := ByteBuf.new(self.a);
+      for (i: usize = 0; i < vm.size(input); i++) {
+        if (i != 0) try line.push(32);
+        value := vm.valueAt(input, i);
+        try vm.formatValue(&mut line, value, value.tag == .Object || value.tag == .Array);
+      }
+      try line.push(10);
+      if (eq(op, "log")) try vm.write(line.asStr());
+      else try self.errors.pushStr(line.asStr());
+      return .Ok(undefined());
+    }
+    if (eq(op, "write") || eq(op, "error")) {
+      if (vm.isView(input)) {
+        if (eq(op, "write")) {
+          raw := try ByteBuf.fromSlice(self.a, vm.bytes(input));
+          try vm.write(raw.asStr());
+        } else try self.errors.pushBytes(vm.bytes(input));
+        return .Ok(boolean(true));
+      }
+      if (eq(op, "write")) {
+        bytes := try ByteBuf.fromStr(self.a, vm.asText(input));
+        try vm.write(bytes.asStr());
+      } else try self.errors.pushStr(vm.asText(input));
+      return .Ok(boolean(true));
+    }
+    if (eq(op, "cancel")) {
+      if (input.tag == .Number && input.number > 0.0 && input.number <= 4294967295.0) self.events.cancel((u32)input.number);
+      return .Ok(undefined());
+    }
+    if (eq(op, "take")) return self.events.take(2147483647);
+    if (eq(op, "tick") || eq(op, "micro") || eq(op, "immediate") || eq(op, "timer") || eq(op, "interval")) {
+      if (input.tag != .Function) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a callback");
+      kind := Kind.Timer;
+      if (eq(op, "tick")) kind = Kind.Tick;
+      if (eq(op, "micro")) kind = Kind.Microtask;
+      if (eq(op, "immediate")) kind = Kind.Immediate;
+      if (eq(op, "interval")) kind = Kind.Interval;
+      ms: u64 = data.tag == .Number && data.number > 0.0 && data.number <= 2147483647.0 ? (u64)data.number : 1;
+      id := try self.events.enqueue(kind, input, ms);
+      return .Ok(number((f64)id));
+    }
+    if (eq(op, "relative")) {
+      relative := try path.relative(self.a, vm.asText(input), vm.asText(data));
+      return vm.string(relative.eqStr(".") ? "" : relative.asStr());
+    }
+    if (eq(op, "normalize") || eq(op, "dirname") || eq(op, "basename") || eq(op, "extname")) {
+      s := vm.asText(input);
+      out := ByteBuf.new(self.a);
+      if (eq(op, "normalize")) {
+        out = try path.normalize(self.a, s);
+        if (s.len > 0 && s[s.len - 1] == '/' && !out.eqStr("/")) try out.push('/');
+      } else if (eq(op, "basename")) {
+        end := s.len;
+        while (end > 0 && s[end - 1] == '/') end--;
+        start := end;
+        while (start > 0 && s[start - 1] != '/') start--;
+        try out.pushStr(s[start..end]);
+      }
+      else if (eq(op, "dirname")) {
+        end := s.len;
+        while (end > 0 && s[end - 1] == '/') end--;
+        while (end > 0 && s[end - 1] != '/') end--;
+        if (end > 1) try out.pushStr(end == 2 && s[0] == '/' ? "//" : s[..end - 1]);
+        else try out.pushStr(path.isAbsolute(s) ? "/" : ".");
+      } else {
+        ext := path.extension(s);
+        if (ext.len > 0) { try out.push(46); try out.pushStr(ext); }
+        else {
+          name := path.fileName(s);
+          if (name.len > 1 && name[name.len - 1] == '.') try out.push('.');
+        }
+      }
+      return vm.string(out.asStr());
+    }
+    if (eq(op, "exists")) return self.fileOp(vm, "exists", input, data);
+    if (eq(op, "save")) return self.fileOp(vm, "save", input, data);
+    if (eq(op, "read")) return self.fileOp(vm, "read", input, data);
+    if (eq(op, "stat")) return self.fileOp(vm, "stat", input, data);
+    if (eq(op, "lstat")) return self.fileOp(vm, "lstat", input, data);
+    if (eq(op, "list")) return self.fileOp(vm, "list", input, data);
+    if (eq(op, "realpath")) return self.fileOp(vm, "realpath", input, data);
+    return raise(vm, "ERR_INVALID_ARG_VALUE", "Unknown operation");
+  }
+}

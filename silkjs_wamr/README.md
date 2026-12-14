@@ -1,0 +1,44 @@
+# SilkJS WebAssembly
+
+This optional package links the pinned WAMR interpreter and the upstream SilkJS native glue. The regular SilkJS engine has no WAMR dependency. The [runtime package](runtime/) connects the provider to the SilkJS event loop and SQLite. Build from the repository root with a Vel compiler that supports native link flags in tasks.
+
+```sh
+python3 silkjs_native/prepare.py wamr
+cd silkjs_wamr
+vel run --backend=direct
+vel run --backend=llvm -O3
+cd runtime
+vel run --backend=direct
+vel run --backend=llvm -O3
+```
+
+[The native build](tasks.vel) needs `libsilkjs_wamr.a`, libm and pthreads. Add the same flags to your executable, adjusting the archive path to your package. [The event-loop example](runtime/tasks.vel) adds the runtime's SQLite and OpenSSL dependencies.
+
+## Embedding
+
+For a standalone VM, prepend `silkjs_wamr.SOURCE` to an ES module before parsing, then create `Realm.open(allocator)` and call `realm.run(&mut vm)`. This installs the JS API via the `__silkWasm` provider. Each realm belongs to one VM on one thread. The run helper closes the realm when script execution returns, including errors. Use `setPollBudget` to limit the number of WAMR interpreter polls when executing guest code. JS instruction limits are separate.
+
+[WasmRuntime.build](runtime/lib.vel) takes the same entry information as a SilkJS module and installs the WebAssembly prelude before the application. `turn` retains the realm for future callbacks. `run` drains the loop and returns the exit code.
+
+For a combined host use `Runtime.buildWithBuiltins` and include `{ "", "", silkjs_wamr.SOURCE }` in the builtins array. [The combined CLI](../silkjs_runtime/native.vel) shows the extension list for all native providers. Register each capability on every turn, including startup. Keep the same realm across turns and call `realm.close()` on completion or error. For example, inside the turn loop with an existing HTTP provider use
+
+```vel
+slots: [2]Extension = {
+  { silkjs_wamr.HOST, &mut realm },
+  { "__http", &mut http }
+};
+stage := try runtime.turnWithExtensions(16,slots[..]);
+```
+
+## Implemented behavior
+
+* `WebAssembly.validate`, module compilation and reflection, custom sections, instantiation, start functions, exports, imports and traps. `compile` and `instantiate` use the VM's Promise support and perform compilation synchronously.
+* i32, i64 BigInt, f32, f64, references, multi-value calls, nested JS imports, exception tags and callback exception propagation.
+* Globals, tables, memory and shared memory. `memory.buffer` retains the native backing directly. Nonshared growth detaches the old buffer. A shared buffer keeps its previous length while subsequent getters return the grown range. `read(offset,count)` and `write(offset,bytes)` support plain arrays even in a bare VM. The module compiler accepts byte arrays and VM-backed buffers and views.
+* Native handles, JS imports and external references stay rooted until the realm closes. Every invocation is released after converting its results. Buffers can outlive the realm via a separate native backing lease. Long-running hosts should account for realm-lifetime retention. The raw [ABI](sys.vel) requires callers to respect native ownership and handle kinds.
+
+The implementation has no WASI host system calls, cross-worker blocking atomic waits, streaming compiler, JS string builtins, host promise suspension or incremental per-object finalization. A bare VM has limited Promise and typed-array support. Nested imported JS functions can reenter this WebAssembly provider. Dispatch to unrelated runtime providers from inside a nested guest callback is not provided. Error prototypes, coercions and reflection details differ from a browser.
+
+[The standalone checks](main.vel) use [generated fixtures](fixtures.vel) derived from the upstream `wasm-fixtures.cjs` builder, interrupt and realm tests, and the WASI reactor binary. The reactor only needs exported memory and its initializer. Regenerate with `node fixtures.cjs /path/to/modules/silkjs/modules/runtime/tests`. Running the checked-in tests needs neither Node nor an external assembler. The tests cover correctness and ownership. Comparative throughput is unmeasured.
+
+The 29 standalone checks passed on x86-64 Linux with the direct backend, direct with `--cfg allocChecks`, direct at `-O3` and LLVM at `-O3`. The [runtime test](runtime/main.vel) passed on direct and LLVM at `-O3`. It checks that a guest function can run on a later event-loop turn with data from SQLite, and that writes through a Uint8Array and WebAssembly memory reach the same backing. It also checks ArrayBuffer and SharedArrayBuffer prototypes and nonshared view detachment on growth.

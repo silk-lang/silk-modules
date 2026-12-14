@@ -4,7 +4,7 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use the accompanying self-hosted Vel compiler at local commit `a2ac953` on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use the accompanying self-hosted Vel compiler at local commit `e89fb56` on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
 (cd ../vel && tools/build-vel.sh)
@@ -66,6 +66,15 @@ fn main() -> i32 {
 
 Only the bare dependency alias belongs in an import. Access the exported namespaces through that alias. Direct-file examples in each library use the checkout as their import root, except `window` and `silkjs`, which use their own directories. Direct-file compilation with `--root` bypasses manifests.
 
+## Optional hosts
+
+The [native build guide](silkjs_native/) lists the pinned dependencies for
+the combined JavaScript CLI. The [terminal demo](ghostty/demo/) requires
+the Ghostty bridge. X11, Node, Dawn and browser integration suites have
+their own prerequisites. Run `vel task ui-packages ../modules` for the
+[upstream npm workspace checks](ui_js/packages/). These optional tests
+are separate from the offline suite.
+
 ## Libraries
 
 | Directory | Coverage |
@@ -99,7 +108,13 @@ Only the bare dependency alias belongs in an import. Access the exported namespa
 | [sqlite](sqlite/) | Bindings, prepared statements, transactions and callbacks |
 | [sqlite_store](sqlite_store/) | Delta log, snapshots, replay and persistent document server |
 | [silkjs](silkjs/) | Lexing, syntax trees, bytecode, interpreter, synchronous modules, source positions and PC2LINE debug tables |
-| [ui_js](ui_js/) | JavaScript calls, recorded UI mutations, attributes and inline styles |
+| [ui_js](ui_js/) | JavaScript UI, [Canvas 2D](ui_js/canvas/), [embedded windows](ui_js/window/), [GPU](ui_js/gpu/), [Node](ui_js/node/) and [npm examples](ui_js/packages/) |
+| [silkjs_runtime](silkjs_runtime/) | CLI, modules, timers, buffers, filesystem and package commands |
+| [silkjs_native](silkjs_native/) | Optional combined runtime with [llhttp](silkjs_llhttp/), [HTTP/2](silkjs_http2/), [crypto](silkjs_openssl/) and [WebAssembly](silkjs_wamr/) |
+| [ghostty_vt](ghostty_vt/), [ghostty](ghostty/) | Terminal emulation and [PTY demo](ghostty/demo/) |
+| [loom/examples](loom/examples/) | Counter, gallery, showcase, Todo and [native X11 rendering](loom/examples/native/) |
+| [graphics/gpu_scene](graphics/gpu_scene/), [svg/gpu](svg/gpu/), [gfx/svg](gfx/svg/) | GPU scene recording, SVG rendering and texture integration |
+| [fonts/wasm](fonts/wasm/), [svg/wasm](svg/wasm/), [gfx/wasm](gfx/wasm/) | Standalone Wasm guests with Node tests |
 | [silkjs_sqlite](silkjs_sqlite/) | Optional SQLite runtime for SilkJS |
 | [silkjs_pm](silkjs_pm/) | Manifest parsing, SemVer, registry cache, peer resolution, lockfiles, integrity and staged installation |
 
@@ -116,6 +131,6 @@ vel task bench fonts both
 vel task timings svg both > timings.csv
 ```
 
-`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `vel task packages` separately to run eleven package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
+`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `vel task packages` separately to run seventeen package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
 
 `bench` runs optimized benchmarks. `timings` measures fresh and unchanged builds. Workloads include `layout`, `fonts`, `svg`, `loom`, `graphics`, `css`, `webfonts`, `crdt_text`, `crdt_sync`, `sqlite_store`, `silkui` and `silkjs`. See [results and methodology](benchmarks/) and the [JPEG comparison](codec/JPEG.md).

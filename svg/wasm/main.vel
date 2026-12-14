@@ -1,0 +1,135 @@
+import std.collections.bytes { ByteBuf }
+// Port of lib/svg/modules/tools/wasm and the CSS object sizing pass in
+// svg_core.resolve. Coordinates are CSS pixels until the final scale.
+import svg
+import svg.style { length, property }
+import fonts
+import fonts.wasm.host { read, send, little }
+import css { Cascade, Entry }
+import std.wasm.memory
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.text.utf8 { isValid }
+import std.math { ceil }
+
+const INVALID_DOCUMENT: i32 = 1;
+const INVALID_FONT: i32 = 2;
+const TOO_LARGE: i32 = 3;
+const OUT_OF_MEMORY: i32 = 4;
+
+struct Dimensions {
+  width: f64, height: f64,
+  pixelsWidth: f64, pixelsHeight: f64,
+}
+
+fn size(attrs: str, width: u32, height: u32, vw: u32, vh: u32) -> Dimensions {
+  entries: [128]Entry = {};
+  cascade := Cascade.make(&mut entries);
+  _ := cascade.inlineStyle(svg.get(attrs,"style"));
+  initialW := vw == 0 ? 300.0 : (f64)vw;
+  initialH := vh == 0 ? 150.0 : (f64)vh;
+  w := length(property(&cascade,attrs,"width"),initialW,0.0);
+  h := length(property(&cascade,attrs,"height"),initialH,0.0);
+  ratio := 0.0;
+  match svg.viewBox(svg.get(attrs,"viewBox")) {
+    .Some(r) => {
+      if (r.xMax > r.xMin && r.yMax > r.yMin) ratio = (r.xMax-r.xMin)/(r.yMax-r.yMin);
+    }, .None => {},
+  };
+  if (w > 0 && h <= 0) h = ratio > 0 ? w/ratio : initialH;
+  else if (h > 0 && w <= 0) w = ratio > 0 ? h*ratio : initialW;
+  else if (w <= 0 && h <= 0) {
+    w = initialW;
+    h = initialH;
+    if (ratio > 0) {
+      if (ratio >= w/h) h = w/ratio;
+      else w = h*ratio;
+    }
+  }
+  pw := w;
+  ph := h;
+  if (width > 0) {
+    pw = (f64)width;
+    ph = height > 0 ? (f64)height : pw*(h/w);
+  } else if (height > 0) {
+    ph = (f64)height;
+    pw = ph*(w/h);
+  }
+  result: Dimensions = { w,h,ceil(pw),ceil(ph) };
+  return result;
+}
+
+fn render(a: AllocRef, svgLength: u32, fontsLength: u32, width: u32, height: u32,
+    viewportWidth: u32, viewportHeight: u32, time: Option<f64>) -> Result<i32,AllocError> {
+  source := try read(a,0,svgLength);
+  files := try read(a,1,fontsLength);
+  records := files.asSlice();
+  faces := Vec<fonts.Font>.new(a);
+  at: usize = 0;
+  while (at < records.len) {
+    if (records.len-at < 4) return .Ok(INVALID_FONT);
+    n := (usize)little(records,at);
+    at += 4;
+    if (n > records.len-at) return .Ok(INVALID_FONT);
+    f := match fonts.parse((str)records[at..at+n],0) {
+      .Some(v) => v, .None => { return .Ok(INVALID_FONT); },
+    };
+    try faces.push(f);
+    at += n;
+  }
+  if (faces.len() == 0) return .Ok(INVALID_FONT);
+  if (svg.compressed((str)source.asSlice())) {
+    decoded := match svg.decompress(a,(str)source.asSlice()) { .Some(v) => v, .None => { return .Ok(INVALID_DOCUMENT); } };
+    source = decoded;
+  }
+  xml := (str)source.asSlice();
+  if (!isValid(xml)) return .Ok(INVALID_DOCUMENT);
+  sampled := ByteBuf.new(a);
+  match time {
+    .Some(t) => {
+      if (svg.animationHint(xml)) {
+        sampled = match svg.sampleAnimations(a,xml,t) {
+          .Ok(v) => v, .Err(_) => { return .Ok(INVALID_DOCUMENT); },
+        };
+        xml = sampled.asStr();
+      }
+    }, .None => {},
+  };
+  tags := Vec<svg.Tag>.new(a);
+  if (!svg.parse(xml,&mut tags)) return .Ok(INVALID_DOCUMENT);
+  dims := size(tags.asSlice()[0].attrs,width,height,viewportWidth,viewportHeight);
+  if (!(dims.pixelsWidth >= 1 && dims.pixelsHeight >= 1)) return .Ok(INVALID_DOCUMENT);
+  if (!(dims.pixelsWidth*dims.pixelsHeight <= 67108864.0)) return .Ok(TOO_LARGE);
+  w := (usize)dims.pixelsWidth;
+  h := (usize)dims.pixelsHeight;
+  pixels := try Vec<u32>.zeroed(a,w*h);
+  if (!svg.renderAtSize(a,xml,w,h,pixels.asMutSlice(),faces.asSlice(),dims.width,dims.height)) return .Ok(INVALID_DOCUMENT);
+  // Vel's integer representation is 0xRRGGBBAA. The wire uses RGBA bytes.
+  words := pixels.asMutSlice();
+  for (i: usize = 0; i < words.len; i++) {
+    c := words[i];
+    words[i] = (c>>24)|((c>>8)&0xff00)|((c<<8)&0xff0000)|(c<<24);
+  }
+  header: [2]u32 = { (u32)w,(u32)h };
+  send<u32>(1,header[..]);
+  send<u32>(0,words);
+  return .Ok(0);
+}
+
+export fn svg_render(svgLength: u32, fontsLength: u32, width: u32, height: u32,
+    viewportWidth: u32, viewportHeight: u32) -> i32 {
+  mem := makeSystemAllocator();
+  return match render(AllocRef.from(&mut mem),svgLength,fontsLength,width,height,viewportWidth,viewportHeight,.None) {
+    .Ok(code) => code, .Err(_) => OUT_OF_MEMORY,
+  };
+}
+
+export fn svg_render_at(svgLength: u32, fontsLength: u32, width: u32, height: u32,
+    viewportWidth: u32, viewportHeight: u32, time: f64) -> i32 {
+  mem := makeSystemAllocator();
+  return match render(AllocRef.from(&mut mem),svgLength,fontsLength,width,height,viewportWidth,viewportHeight,.Some(time)) {
+    .Ok(code) => code, .Err(_) => OUT_OF_MEMORY,
+  };
+}

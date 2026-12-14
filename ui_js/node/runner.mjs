@@ -1,0 +1,83 @@
+import { registerHooks } from 'node:module';
+import { openSync, readFileSync, readSync, closeSync } from 'node:fs';
+import { pathToFileURL,fileURLToPath } from 'node:url';
+import { install, frame, snapshot, testId } from './bridge.mjs';
+
+const [entry,...args] = process.argv.slice(2);
+const url = pathToFileURL(entry).href;
+process.argv.splice(1,2,fileURLToPath(url));
+if (process.env.SILK_UI_HEADLESS && !args.includes('--headless') && !args.includes('--verify'))
+  args.push('--headless',process.env.SILK_UI_HEADLESS);
+if (args.includes('--require-image') && !args.includes('--image'))
+  throw new TypeError('--require-image needs --image');
+if (args.includes('--image')) {
+  const path = args[args.indexOf('--image')+1];
+  if (!path) throw new TypeError('Expected an image path');
+  let fd;
+  try {
+    fd = openSync(path,'r');
+    const prefix = Buffer.alloc(8);
+    if (readSync(fd,prefix)!==0 && prefix.toString()!=='SILKUIBI')
+      throw new Error('Refusing to overwrite an unrelated file '+path);
+  } catch (error) {
+    if (error.code!=='ENOENT') throw error;
+  } finally { if (fd!==undefined) closeSync(fd); }
+}
+
+registerHooks({
+  load(specifier,context,next) {
+    if (specifier===url) return {
+      format:'module',source:readFileSync(new URL(specifier)),shortCircuit:true,
+    };
+    return next(specifier,context);
+  }
+});
+const desktop=globalThis.__desktopAdapter;
+install({manual:!!desktop || args.includes('--headless') || args.includes('--verify')});
+globalThis.innerWidth = 1040;
+globalThis.innerHeight = 720;
+await import('./prelude.js');
+__ui.defineModule('@silkui/core',readFileSync(new URL('../core.js',import.meta.url),'utf8'));
+desktop?.install();
+// A failing entry must be visible to the command line.
+process.removeListener('uncaughtException', __ui.report);
+if (args.includes('--port')) process.env.SILK_TEST_PORT=args[args.indexOf('--port')+1];
+if (args.includes('--image')) {
+  const { entryImage } = await import('./image.mjs');
+  await entryImage(url,args.includes('--require-image'));
+} else await import(url);
+__ui.flush();
+desktop?.poll();
+
+if (args.includes('--headless')) {
+  const script = readFileSync(args[args.indexOf('--headless')+1],'utf8');
+  for (const line of script.split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const [,op,value] = /^(wait --text|click --test-id) (.*)$/.exec(line) ?? [];
+    if (!op) throw new Error("Unknown headless command " + line);
+    const text = value.startsWith('"') ? JSON.parse(value) : value;
+    if (op==='wait --text') {
+      let i=0;
+      while (!snapshot().rows.some(row=>row[1]===text)) {
+        if (++i>=60) throw new Error("Missing UI text "+text);
+        await new Promise(resolve=>setTimeout(resolve,16));
+        frame();
+      }
+      console.log(text);
+    } else {
+      __ui.dispatch(2,testId(text),320,180);
+      await Promise.resolve();
+      frame();
+      desktop?.poll();
+    }
+  }
+}
+if (args.includes('--verify')) await (await import('./verify.mjs')).verify(entry);
+
+if (desktop && !args.includes('--headless')) await desktop.run();
+// A completed headless script owns the process lifetime. Framework
+// schedulers may otherwise keep an idle timer or MessagePort alive.
+if (args.includes('--headless')) {
+  __ui.flush();
+  process.exit(process.exitCode ?? 0);
+}

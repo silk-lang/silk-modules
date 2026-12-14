@@ -1,0 +1,142 @@
+import modules { graphics, window, png }
+import webgpu { Device, Handle, GpuError }
+import renderer { UiRenderer, GpuAtlas, TextSettings, compare, Tolerance }
+import webgpu_sys as sys
+import canvas { Canvas }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.os.dl { DynamicLib, RTLD_NOW }
+import std.fs
+import std.io
+
+pub fn allocated<T>(r: Result<T, AllocError>) -> Result<T, GpuError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+}
+
+pub owned struct Gpu {
+  device: Device, renderer: UiRenderer, atlas: GpuAtlas, surface: Handle,
+  width: u32, height: u32, format: u32,
+}
+impl Gpu {
+  pub fn open(a: AllocRef, p: &window.X11Platform, xid: usize, w: u32, h: u32) -> Result<Self, GpuError> {
+    g := try Device.open(a, "../../../build/gpu/libvel_dawn.so", sys.WGPUBackendType_Vulkan);
+    surface := try unsafe { g.xlibSurface(p.xlibDisplay(), xid) };
+    format := try g.configureSurface(surface, w, h);
+    render := try UiRenderer.make(a, &mut g, format, "../../../graphics/ui_renderer/shaders");
+    render.text = TextSettings.none();
+    host: Self = { g, render, GpuAtlas.make(a), surface, w, h, format };
+    return .Ok(host);
+  }
+  pub fn close(self: &mut Self) -> Result<bool, GpuError> {
+    try self.device.finishWork();
+    return self.device.unconfigureSurface(self.surface);
+  }
+  pub fn handles(self: &Self) -> usize { return self.device.mark(); }
+  pub fn draw(self: &mut Self, p: &Canvas, w: u32, h: u32, check: bool) -> Result<bool, GpuError> {
+    g := &mut self.device;
+    if (check) g.pushValidation();
+    if (w != self.width || h != self.height) {
+      if (try g.configureSurface(self.surface, w, h) != self.format) return .Err(.Incompatible);
+      self.width = w;
+      self.height = h;
+    }
+    try self.atlas.sync(g, &p.atlas);
+    uploads := p.cache.uploads();
+    for (i: usize = 0; i < uploads.len; i++) {
+      u := uploads[i];
+      b := u.tile.bounds;
+      bytes := (usize)u.bytesPerRow * (usize)(b.yMax - b.yMin);
+      try self.atlas.write(g, &p.atlas, u.tile, p.cache.uploadBytes()[u.offset..u.offset + bytes]);
+    }
+    match self.renderer.drawSurface(g, &p.scene, &self.atlas, self.surface, w, h, p.c.bg) {
+      .Ok(_) => {},
+      .Err(e) => {
+        if (!check && (e == GpuError.SurfaceTimeout || e == GpuError.SurfaceOutdated)) {
+          self.width = 0;
+          return .Ok(false);
+        }
+        return .Err(e);
+      }
+    }
+    if (check) {
+      try g.popValidation();
+      try g.finishWork();
+    }
+    return g.checkErrors();
+  }
+}
+
+// Used only for --cpu, --check and --snapshot. Interactive GPU rendering
+// requires no extra pixel buffers and no readback.
+pub owned struct Reference { mono: Vec<u32>, pub pixels: Vec<u32> }
+impl Reference {
+  pub fn make(a: AllocRef) -> Self {
+    r: Self = { Vec<u32>.new(a), Vec<u32>.new(a) };
+    return r;
+  }
+  pub fn draw(self: &mut Self, a: AllocRef, p: &Canvas, w: usize, h: usize) -> Result<bool, GpuError> {
+    if (self.mono.isEmpty()) self.mono = try allocated(Vec<u32>.zeroed(a, 1024 * 1024));
+    if (self.pixels.len() < w * h) self.pixels = try allocated(Vec<u32>.zeroed(a, w * h));
+    uploads := p.cache.uploads();
+    target := self.mono.asMutSlice();
+    bytes := p.cache.uploadBytes();
+    for (i: usize = 0; i < uploads.len; i++) {
+      u := uploads[i];
+      b := u.tile.bounds;
+      for (y := b.yMin; y < b.yMax; y++) {
+        start := u.offset + (usize)(y - b.yMin) * (usize)u.bytesPerRow;
+        for (x := b.xMin; x < b.xMax; x++) target[y * 1024 + x] = bytes[start + (usize)(x - b.xMin)];
+      }
+    }
+    textures: [1]graphics.SceneTexture = { { 0, 1024, self.mono.asSlice() } };
+    pixels := self.pixels.asMutSlice()[..w * h];
+    return allocated(graphics.drawScene(a, &p.scene, w, pixels, textures));
+  }
+  pub fn save(self: &Self, a: AllocRef, w: usize, h: usize, path: str) -> Result<bool, GpuError> {
+    data := try allocated(Vec<u8>.zeroed(a, png.encodedSize(w, h)));
+    if (!png.encodePixels(w, h, self.pixels.asSlice()[..w * h], data.asMutSlice())) return .Err(.Internal);
+    return match fs.writeFile(a, path, data.asSlice()) { .Ok(ok) => .Ok(ok), .Err(_) => .Err(.Internal) };
+  }
+}
+
+// One XGetImage for the whole drawable. Calling readPixel for every pixel
+// would require a separate server round trip per pixel.
+pub fn verify(a: AllocRef, p: &window.X11Platform, xid: usize, w: u32, h: u32, pixels: &[u32], cpu: bool) -> Result<bool, GpuError> {
+  lib := match DynamicLib.open(a, "libX11.so.6", RTLD_NOW) { .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary); } };
+  image := match lib.symbol(a, "XGetImage") {
+    .Some(ptr) => unsafe { (*fn(*void, usize, i32, i32, u32, u32, usize, i32) -> *void) ptr }, .None => { return .Err(.MissingLibrary); }
+  };
+  pixel := match lib.symbol(a, "XGetPixel") {
+    .Some(ptr) => unsafe { (*fn(*void, i32, i32) -> usize) ptr }, .None => { return .Err(.MissingLibrary); }
+  };
+  destroy := match lib.symbol(a, "XDestroyImage") {
+    .Some(ptr) => unsafe { (*fn(*void) -> i32) ptr }, .None => { return .Err(.MissingLibrary); }
+  };
+  n := (usize)w * (usize)h;
+  expected := try allocated(Vec<u8>.zeroed(a, n * 4));
+  actual := try allocated(Vec<u8>.zeroed(a, n * 4));
+  p.sync();
+  ptr := unsafe { image(p.xlibDisplay(), xid, 0, 0, w, h, ~(usize)0, 2) };
+  if (ptr == nullptr) return .Err(.Internal);
+  for (i: usize = 0; i < n; i++) {
+    screen := unsafe { (u32)pixel(ptr, (i32)(i % w), (i32)(i / w)) };
+    rgba := (screen << 8) | 255;
+    for (j: usize = 0; j < 4; j++) {
+      actual.asMutSlice()[i * 4 + j] = (u8)(rgba >> (24 - j * 8));
+      expected.asMutSlice()[i * 4 + j] = (u8)(pixels[i] >> (24 - j * 8));
+    }
+  }
+  unsafe { _ := destroy(ptr); }
+  diff := compare(expected.asSlice(), actual.asSlice(), w);
+  report := ByteBuf.new(a);
+  try allocated(report.pushStr("Compared channels "));
+  try allocated(report.pushU64((u64)diff.channels));
+  try allocated(report.pushStr(", maximum difference "));
+  try allocated(report.pushU64((u64)diff.max));
+  try allocated(report.pushStr(", over 8 "));
+  try allocated(report.pushU64((u64)diff.over));
+  io.println(report.asStr());
+  return .Ok(cpu ? diff.max == 0 : diff.within(Tolerance.frame()));
+}

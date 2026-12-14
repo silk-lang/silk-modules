@@ -1,0 +1,318 @@
+import mod { Graph, Registry, Pin, Manifest, Lock, Packument }
+import workspace { Project, locate }
+import edit
+import scripts
+import std.fs
+import std.env
+import std.path
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.collections.bytes { ByteBuf }
+import std.json { JsonDoc }
+import std.npm.ini { NpmIni, parse }
+import std.npm.config { flag }
+import content as content { Transport, PmError, Cache, InstallOptions, Installed }
+import std.io
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq, startsWith, endsWith, findByte }
+pub fn isCommand(s: str) -> bool {
+  return eq(s, "install") || eq(s, "i") || eq(s, "ci") || eq(s, "add") || eq(s, "remove") ||
+    eq(s, "rm") || eq(s, "un") || eq(s, "uninstall") || eq(s, "update") || eq(s, "up") ||
+    eq(s, "upgrade") || eq(s, "run") || eq(s, "run-script") || eq(s, "exec");
+}
+
+fn fail(message: str, detail: str) -> i32 {
+  io.eprint("silkjs: ");
+  io.eprint(message);
+  if (detail.len > 0) { io.eprint(" "); io.eprint(detail); }
+  io.eprintln("");
+  return 1;
+}
+
+fn problem(error: PmError, detail: str) -> i32 {
+  message: str = match error {
+    .Allocation => "allocation failed",
+    .Io => "filesystem error",
+    .Offline => "package missing from the offline store",
+    .InvalidPackage => "invalid package or registry configuration",
+    .NotFound => "package not found",
+    .Network => "registry download failed",
+    .Integrity => "package digest mismatch",
+    .Archive => "invalid package archive",
+    .Limit => "package too large",
+    .Unmanaged => "refusing to overwrite unmanaged node_modules",
+    .Workspace => "invalid workspace",
+  };
+  return fail(message, detail);
+}
+
+fn npmrc(a: AllocRef, files: &mut Vec<NpmIni>, dir: str) -> Result<bool, AllocError> {
+  if (dir.len == 0) return .Ok(true);
+  file := try path.join(a, dir, ".npmrc");
+  bytes := match fs.readFile(a, file.asStr()) { .Ok(v) => v, .Err(e) => { return .Ok(e == fs.FsError.NotFound); }, };
+  try files.push(try parse(a, bytes.asStr()));
+  return .Ok(true);
+}
+
+struct Counting<'a> {
+  client: &'a mut dyn Transport,
+  downloaded: usize,
+}
+
+impl Transport for Counting {
+  fn get(self: &mut Self, url: str, metadata: bool, tag: str, body: &mut ByteBuf, next: &mut ByteBuf) -> u16 {
+    status := self.client.get(url, metadata, tag, body, next);
+    if (!metadata && status == 200) self.downloaded++;
+    return status;
+  }
+}
+
+fn apply(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Graph, root: str, paths: &[str],
+  lock: str, manifest: str, source: str, changes: str, select: &[str]) -> Result<i32, AllocError> {
+  counter: Counting = { client, 0 };
+  options := InstallOptions.new("linux", "x64", "glibc");
+  static if (Target.os == TargetOs.Darwin) { options.os = "darwin"; options.libc = ""; }
+  static if (Target.arch == TargetArch.Aarch64) { options.cpu = "arm64"; }
+  chosen := Vec<bool>.new(a);
+  if (select.len > 0) {
+    queue := Vec<usize>.new(a);
+    for (i: usize = 0; i < paths.len; i++) try chosen.push(false);
+    for (i: usize = 0; i < select.len; i++) {
+      name := select[i];
+      deep := endsWith(name, "...");
+      if (deep) name = name[..name.len - 3];
+      found := false;
+      for (j: usize = 0; j < paths.len; j++) {
+        node := match graph.node(j) { .Some(v) => v, .None => { continue; }, };
+        if (name.len == 0 || !eq(name, node.name)) continue;
+        chosen.asMutSlice()[j] = true;
+        if (deep) try queue.push(j);
+        found = true;
+        break;
+      }
+      if (!found) return .Ok(fail("no package of the workspace has the name", name));
+    }
+    // A name may be selected both explicitly and as part of a closure.
+    // Traverse every reachable member, including explicitly selected ones.
+    visited := Vec<bool>.new(a);
+    for (i: usize = 0; i < paths.len; i++) try visited.push(false);
+    for (i: usize = 0; i < queue.len(); i++) {
+      current := queue.asSlice()[i];
+      if (visited.asSlice()[current]) continue;
+      visited.asMutSlice()[current] = true;
+      edges := graph.edges(current);
+      for (j: usize = 0; j < edges.len; j++) {
+        to := edges[j].target;
+        if (to >= paths.len || visited.asSlice()[to]) continue;
+        chosen.asMutSlice()[to] = true;
+        try queue.push(to);
+      }
+    }
+  }
+  done := match content.installSelected(a, cache, &mut counter, graph, root, paths, options, chosen.asSlice()) {
+    .Ok(v) => v, .Err(e) => { return .Ok(problem(e, root)); },
+  };
+  if (lock.len > 0) {
+    if let .Err(e) = content.saveLock(a, lock, graph, paths) { return .Ok(problem(e, lock)); }
+  }
+  if (changes.len > 0) {
+    if let .Err(_) = fs.writeFileAtomic(a, manifest, source) { return .Ok(fail("cannot write", manifest)); }
+    io.print(changes);
+  }
+  if (lock.len > 0) io.println("lockfile written");
+  line := ByteBuf.new(a);
+  try line.pushU64((u64)done.packages);
+  try line.pushStr(" packages: ");
+  try line.pushU64((u64)counter.downloaded);
+  try line.pushStr(" downloaded, ");
+  try line.pushU64((u64)done.packages);
+  try line.pushStr(" linked");
+  io.println(line.asStr());
+  if (done.skippedScripts > 0) io.eprintln("silkjs: dependency install scripts skipped");
+  return .Ok(0);
+}
+
+fn fresh(a: AllocRef, cache: &Cache, client: &mut dyn Transport, files: &[NpmIni], root: str,
+  paths: &[str], members: &[Manifest], pins: &[Pin], lock: str, manifest: str, source: str, changes: str, select: &[str]) -> Result<i32, AllocError> {
+  docs := match content.discover(a, cache, client, files, members, pins) {
+    .Ok(v) => v, .Err(e) => { return .Ok(problem(e, "")); },
+  };
+  registry := match try Registry.readDocuments(a, docs.asSlice()) {
+    .Some(v) => v, .None => { return .Ok(fail("invalid registry data", "")); },
+  };
+  graph := match Graph.resolve(a, &registry, members, pins) {
+    .Ok(v) => v, .Err(e) => {
+      reason: str = match e {
+        .Allocation => "allocation failed", .Unsupported => "unsupported dependency",
+        .MissingPackage => "package not found", .NoVersion => "no matching version",
+        .Catalog => "unknown catalog entry", .Workspace => "workspace package not found",
+      };
+      return .Ok(fail(reason, ""));
+    },
+  };
+  return apply(a, cache, client, &graph, root, paths, lock, manifest, source, changes, select);
+}
+
+fn keyOf(request: str) -> str {
+  return match findByte(request, '@', 1) { .Some(i) => request[..i], .None => request };
+}
+
+pub fn execute(a: AllocRef, args: &[str], client: &mut dyn Transport, executable: str) -> Result<i32, AllocError> {
+  if (args.len == 0 || !isCommand(args[0])) return .Ok(fail("unknown package command", ""));
+  verb := args[0];
+  script := eq(verb, "run") || eq(verb, "run-script") || eq(verb, "exec");
+  frozen := eq(verb, "ci");
+  update := eq(verb, "update") || eq(verb, "up") || eq(verb, "upgrade");
+  remove := eq(verb, "remove") || eq(verb, "rm") || eq(verb, "un") || eq(verb, "uninstall");
+  offline := false;
+  exact := false;
+  all := false;
+  optional := false;
+  root := false;
+  filters := Vec<str>.new(a);
+  group: str = "dependencies";
+  list := Vec<str>.new(a);
+  for (i: usize = 1; i < args.len; i++) {
+    opt := args[i];
+    if (eq(opt, "--help") || eq(opt, "-h")) {
+      io.println("silkjs install [--frozen-lockfile] [--offline] [--filter name[...]]...");
+      io.println("silkjs ci | update [package...]");
+      io.println("silkjs add [-D|-O|-E] [--filter name] package[@range]...");
+      io.println("silkjs remove [--filter name] package...");
+      io.println("silkjs run [--filter name] [script [-- args...]]");
+      io.println("silkjs exec [--filter name] command [args...]");
+      return .Ok(0);
+    }
+    if (eq(opt, "--") || script && !startsWith(opt, "-")) {
+      if (eq(opt, "--")) i++;
+      while (i < args.len) try list.push(args[i++]);
+      break;
+    }
+    if (eq(opt, "--offline")) offline = true;
+    else if (eq(opt, "--frozen-lockfile")) frozen = true;
+    else if (eq(opt, "--ignore-scripts")) continue;
+    else if (eq(opt, "--save-dev") || eq(opt, "-D")) group = "devDependencies";
+    else if (eq(opt, "--save-optional") || eq(opt, "-O")) group = "optionalDependencies";
+    else if (eq(opt, "--save-prod") || eq(opt, "-P")) group = "dependencies";
+    else if (eq(opt, "--save-exact") || eq(opt, "-E")) exact = true;
+    else if (eq(opt, "--workspace-root") || eq(opt, "-w")) root = true;
+    else if (script && eq(opt, "--if-present")) optional = true;
+    else if (script && (eq(opt, "--recursive") || eq(opt, "-r"))) all = true;
+    else if (eq(opt, "--filter") || eq(opt, "-F")) {
+      if (i + 1 >= args.len) return .Ok(fail("missing workspace name", ""));
+      i++;
+      try filters.push(args[i]);
+    } else if (startsWith(opt, "--filter=")) try filters.push(opt[9..]);
+    else if (startsWith(opt, "-")) return .Ok(fail("unknown package option", opt));
+    else try list.push(opt);
+  }
+  requests := list.asSlice();
+  add := !script && !update && !remove && (eq(verb, "add") || requests.len > 0);
+  if ((add || remove) && requests.len == 0) return .Ok(fail("missing package name for", verb));
+  if (frozen && (add || remove || update)) return .Ok(fail("cannot edit a frozen lockfile", ""));
+  cwd := try env.cwd(a);
+  project := match try locate(a, cwd.asStr()) {
+    .Some(v) => v, .None => { return .Ok(fail("cannot locate a valid package.json in", cwd.asStr())); },
+  };
+  installs := !script && !add && !remove && !update;
+  if (!installs && filters.len() > 1) return .Ok(fail("this command works in one package, and --filter was given more than once", ""));
+  filter: str = !installs && !root && filters.len() > 0 ? filters.asSlice()[0] : "";
+  for (i: usize = 0; i < filters.len(); i++) if (filters.asSlice()[i].len == 0) return .Ok(fail("missing workspace name", ""));
+  if (root) project.selected = 0;
+  if (filter.len > 0) project.selected = project.dirs.len();
+  paths := Vec<str>.new(a);
+  for (i: usize = 0; i < project.dirs.len(); i++) {
+    try paths.push(project.dirs.asSlice()[i].asStr());
+    if (filter.len > 0) {
+      doc := match JsonDoc.parse(a, project.manifests.asSlice()[i].asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(fail("invalid package.json in", paths.asSlice()[i])); }, };
+      if let .Some(name) = doc.getStr(doc.root(), "name") {
+        if (eq(name, filter)) project.selected = i;
+      }
+    }
+  }
+  index := project.selected;
+  if (index >= project.dirs.len()) return .Ok(fail("no package of the workspace has the name", filter));
+  select := installs ? filters.asSlice() : filters.asSlice()[..0];
+  base := project.root.asStr();
+  if (script) return scripts.dispatch(a, base, paths.asSlice(), project.manifests.asSlice(), index,
+    eq(verb, "exec"), requests, all, optional, executable);
+  home := match try env.get(a, "HOME") { .Some(v) => v, .None => ByteBuf.new(a) };
+  store := match try env.get(a, "SILKJS_STORE") { .Some(v) => v, .None => try path.join(a, home.asStr(), ".silkjs/store") };
+  if (store.len() == 0) store = try path.join(a, home.asStr(), ".silkjs/store");
+  files := Vec<NpmIni>.new(a);
+  if (!(try npmrc(a, &mut files, home.asStr())) || !(try npmrc(a, &mut files, base)) ||
+    !eq(cwd.asStr(), base) && !(try npmrc(a, &mut files, cwd.asStr()))) return .Ok(fail("cannot read .npmrc", ""));
+  cache := Cache.new(store.asStr());
+  cache.offline = offline || (match flag(files.asSlice(), "offline") { .Some(v) => v, .None => false });
+  if (update) cache.freshSeconds = 0;
+  exact = exact || (match flag(files.asSlice(), "save-exact") { .Some(v) => v, .None => false });
+  folder := try path.join(a, base, paths.asSlice()[index]);
+  file := try path.join(a, folder.asStr(), "package.json");
+  log := ByteBuf.new(a);
+  for (i: usize = 0; i < requests.len; i++) {
+    spec := requests[i];
+    name := keyOf(spec);
+    if (!content.validName(name)) return .Ok(fail("invalid package name", name));
+    if (!add && !remove) continue;
+    range := ByteBuf.new(a);
+    if (add) {
+      if (spec.len > name.len + 1) try range.pushStr(spec[name.len + 1..]);
+      else {
+        doc := match cache.document(a, client, files.asSlice(), name) { .Ok(v) => v, .Err(e) => { return .Ok(problem(e, name)); }, };
+        table := match try Packument.read(a, &doc, doc.root()) { .Some(v) => v, .None => { return .Ok(fail("invalid registry entry", name)); }, };
+        version := match table.select("latest") { .Some(v) => v, .None => { return .Ok(fail("no latest release for", name)); }, };
+        if (!exact) try range.push('^');
+        try range.pushStr(version.spelling);
+      }
+    }
+    replacement := match try edit.editDependency(a, project.manifests.asSlice()[index].asStr(), name, remove ? "" : group, range.asStr()) {
+      .Some(v) => v, .None => { return .Ok(fail("cannot edit dependency", name)); },
+    };
+    project.manifests.asMutSlice()[index] = replacement;
+    try log.pushStr(remove ? "- " : "+ ");
+    try log.pushStr(name);
+    if (add) { try log.push(' '); try log.pushStr(range.asStr()); }
+    try log.push(10);
+  }
+  sources := Vec<str>.new(a);
+  for (i: usize = 0; i < paths.len(); i++) try sources.push(project.manifests.asSlice()[i].asStr());
+  docs := match JsonDoc.parseMany(a, sources.asSlice()) { .Ok(v) => v, .Err(_) => { return .Ok(fail("invalid package.json in", base)); }, };
+  members := Vec<Manifest>.new(a);
+  names := HashMap<str, bool>.new(a);
+  iter := docs.entries(docs.root());
+  while (true) {
+    entry := match iter.next() { .Some(v) => v, .None => { break; }, };
+    member := match Manifest.read(&docs, entry.val) { .Some(v) => v, .None => { return .Ok(fail("invalid package.json in", base)); }, };
+    if (member.name.len > 0) {
+      if (names.contains(&member.name)) return .Ok(fail("duplicate workspace package", member.name));
+      try names.insert(member.name, true);
+    }
+    try members.push(member);
+  }
+  lock := try path.join(a, base, "sjs.lock");
+  data := sources.asSlice()[index];
+  match content.loadLock(a, lock.asStr()) {
+    .Ok(doc) => {
+      prior := match try Lock.read(a, &doc) { .Some(v) => v, .None => { return .Ok(fail("invalid lockfile", lock.asStr())); }, };
+      if (!update && !add && (try prior.matches(a, members.asSlice(), paths.asSlice()))) {
+        return apply(a, &cache, client, &prior.graph, base, prior.paths(), "", file.asStr(), data, log.asStr(), select);
+      }
+      if (frozen) return .Ok(fail("the lockfile does not match package.json", ""));
+      pins := try prior.pins(a);
+      keep := Vec<Pin>.new(a);
+      for (i: usize = 0; i < pins.len(); i++) {
+        drop := update && requests.len == 0;
+        for (j: usize = 0; j < requests.len; j++) if (eq(pins.asSlice()[i].name, keyOf(requests[j]))) drop = true;
+        if (!drop) try keep.push(pins.asSlice()[i]);
+      }
+      return fresh(a, &cache, client, files.asSlice(), base, paths.asSlice(), members.asSlice(), keep.asSlice(), lock.asStr(), file.asStr(), data, log.asStr(), select);
+    },
+    .Err(e) => {
+      if (e != PmError.NotFound) return .Ok(problem(e, lock.asStr()));
+      if (frozen) return .Ok(fail("the lockfile does not match package.json", ""));
+    },
+  };
+  empty := Vec<Pin>.new(a);
+  return fresh(a, &cache, client, files.asSlice(), base, paths.asSlice(), members.asSlice(), empty.asSlice(), lock.asStr(), file.asStr(), data, log.asStr(), select);
+}

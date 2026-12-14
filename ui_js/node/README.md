@@ -1,0 +1,43 @@
+# Node UI adapter
+
+This optional package runs application modules on the installed Node runtime and applies UI operations to the same Vel [Bridge](../bridge.vel) as the embedded SilkJS host. It requires a POSIX host and Node 24 on PATH. It has no npm dependencies. The parent package and the [desktop host](../window/) continue to work without Node.
+
+Run from this directory. The working directory determines where the launcher looks for `runner.mjs`.
+
+```sh
+vel run --target tests --backend=direct -O3 --cfg allocChecks
+vel run --target tests --backend=llvm -O3 --cfg allocChecks
+vel run --target demo --backend=direct -O3
+vel run --target demo --backend=llvm -O3
+vel run --target node -- ../examples/app.js
+vel run --target node -- ../examples/demo.js --headless fixtures/headless.script
+```
+
+The demo loads the original 1,000-dot counter and runs its original headless script. It checks for `CLICK ANYWHERE`, clicks the node with test ID `counter`, advances the animation frame and checks for `CLICKED`. Both assertions read the retained Vel tree. The headless driver accepts these two command forms, with either `--headless path` or `SILK_UI_HEADLESS`. Without a driver, animation frames use Node timers. Apps requesting frames continuously keep running until they exit. The CLI propagates the process status and returns 2 if a successful script submitted no mutations.
+
+## Host contract
+
+Use `NodeApp.make(a)` once per realm. Call `app.entry("runner.mjs", args)` where the first argument in the slice is the application file. The call owns a Node child for the life of its event loop. After completion `app.host` and `app.vm` hold the mutation log and values for `Bridge.apply`, `Bridge.applyFrom` or `snapshot`. Keep both alive while the UI borrows text. Each snapshot contains root and focus IDs, mutation count and rows with node ID, value, listener mask and available layout bounds.
+
+For native bindings use `entryWith("runner.mjs", args, &mut provider)` with a SilkJS `NativeHost`. From JS, `__ui.native(id, ...args)` calls the provider and `await __ui.nativeStart(id, ...args)` settles a promise. Argument zero is the ID. The remaining four slots accept scalar values, arrays or plain objects. Return JSON-compatible data or undefined. Use `vm.raise` with a name and message to reject a call. The [native fixture](fixtures/native.mjs) exercises both paths.
+
+The [adapter](bridge.mjs) batches writes, synchronizes changed node references before selector and stylesheet reads, and caches immutable CSS results. Queries, native calls and codec requests are synchronous barriers. UI work and native bindings run on the Vel host thread. The adapter reserves child stdin and stdout for framed traffic and routes console logs to stderr. Do not write to stdout or read stdin directly. The protocol limits each request to 16 MiB, nested argument depth to 16 and node IDs to 65535. Both the mutation log and VM storage grow over the realm's lifetime. Use trusted applications.
+
+## Images and Canvas 2D
+
+The [Canvas 2D package](../canvas/) handles the original JS command stream. The original drawing example and pixel regression checks run in the test target. The Node adapter provides PNG export via canvas `toBlob` and `toDataURL`, full-image `createImageBitmap`, and asynchronous image source loading from local files, data URLs and fetch. Decoding uses the same PNG and JPEG support as the host. For desktop presentation and the real system clipboard, use the separate [X11 package](window/).
+
+## Cached entry modules
+
+```sh
+vel run --target node -- ../examples/app.js --image /tmp/vel-ui-app.image
+vel run --target node -- ../examples/app.js --image /tmp/vel-ui-app.image --require-image
+```
+
+Vel maps the image read-only and validates the upstream `SILKUIBI` envelope, little-endian source length and sampled FNV stamp. Node validates V8 cached data. A miss normally recompiles the entry and replaces the file atomically. `--require-image` makes a miss fail. Use trusted caches. The stamp samples large inputs and cannot authenticate them. V8 images are specific to the engine build and cannot load SilkJS bytecode. Node prints its experimental VM modules warning for image runs. Cached entry imports use synthetic modules backed by Node namespaces and snapshot their exports at link time. Prefer ordinary ESM for cycles or live exports.
+
+## Coverage and remaining differences
+
+The tests run the original network fixture against an ephemeral loopback HTTP and WebSocket server from source, when writing a new cache, and with a required cache hit. They exercise streaming, abort, binary echo, crypto, timers and a worker without UI access. Four scripts compare the resulting native trees against SilkJS. Other checks cover selection, terminal input, scrolling, observer callbacks, CSSOM, media changes, clipboard items, PNG round trips, native exceptions and truncated frames.
+
+The original Node prelude, clipboard implementation, network fixtures and demo script come from `silk-ui/modules/js`. The bridge uses the parent package's port of `@silkui/core`. Node runs in a separate process. Caches cross the pipe into V8. The headless clipboard is local to the application. PNG encoding and color-managed PNG and JPEG decoding use the synchronous codec fallback with premultiplied pixel storage. Low-alpha values can lose precision. The default host is headless. It has no external URL launcher, GPU device, native worker pool, inspector integration or development restart supervisor. The upstream GPU getter returns undefined when no device API is enabled. No equivalent upstream binary was available for a performance comparison.

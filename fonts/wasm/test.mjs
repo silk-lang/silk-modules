@@ -1,0 +1,43 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+
+const root = pathToFileURL(process.argv[2] + '/')
+const { Harfrust, HarfrustError } = await import(new URL('harfrust.mjs', root))
+const { instantiate } = await import(new URL('runtime.mjs', root))
+const bytes = readFileSync(new URL('harfrust.wasm', root))
+const module = new WebAssembly.Module(bytes)
+const shaper = await Harfrust.instantiate(module)
+const fixture = file => readFileSync('fonts/fixtures/' + file)
+const noto = fixture('NotoSans-Regular.subset.ttf')
+const latin = shaper.font(noto)
+const options = { glyphNames: true, outlines: true }
+assert.equal(latin.info.unitsPerEm, 1000)
+assert.throws(() => shaper.font(noto, 1), e => e instanceof HarfrustError && e.code === 'InvalidFont')
+const result = latin.shape('AVA', options)
+assert.equal(result.script, 'Latn')
+assert.equal(result.direction, 'ltr')
+assert.deepEqual(result.glyphs.map(g => g.cluster), [0, 1, 2])
+assert.ok(result.glyphs[0].xAdvance < latin.shape('AVA', { features: ['-kern'] }).glyphs[0].xAdvance)
+assert.equal(result.outlines.size, 2)
+for (const path of result.outlines.values()) assert.match(path, /^M.*Z$/)
+assert.throws(() => latin.shape('hi', { features: ['longtag'] }), /InvalidOption/)
+assert.equal(latin.shape('A', { direction: 'ttb', language: 'ja' }).direction, 'ttb')
+assert.equal(latin.shape('').glyphs.length, 0)
+const arabic = shaper.font(fixture('Amiri-Regular.subset.ttf')).shape('بِسْمِ')
+assert.equal(arabic.direction, 'rtl')
+assert.equal(arabic.script, 'Arab')
+assert.ok(arabic.glyphs[0].cluster > arabic.glyphs.at(-1).cluster)
+const variable = shaper.font(fixture('RobotoFlex.subset.ttf'))
+const weight = variable.info.axes.findIndex(a => a.tag === 'wght')
+assert.ok(weight >= 0)
+assert.ok(variable.shape('W', { variations: { wght: 800 } }).coordinates[weight] > 0)
+assert.deepEqual(latin.shape('AVA', options), result)
+const raw = await instantiate(bytes)
+const empty = new Uint8Array()
+const malformed = Uint8Array.of(255)
+const status = (text, features) => raw('hr_shape', [noto, text, features, empty, empty, empty, empty],
+  [noto.length, 0, text.length, features.length, 0, 0, 0, 0, 0]).status
+assert.equal(status(malformed, empty), 2)
+assert.equal(status(empty, malformed), 3)
+console.log('Shaping, outlines, clusters, axes, language, direction and malformed inputs passed')

@@ -1,0 +1,287 @@
+// Adapt the JS node graph to the borrowed selectors and CSSOM in modules.
+// Never keep VM object references or scratch slices after a native call.
+import silkjs as js { Value, VM, NativeCall }
+import modules { css, cssom, silkui }
+import std.mem.layout { AllocError }
+import std.text { startsWith, trimAscii, findByte }
+
+fn exception(vm: &mut VM, name: str, message: str) -> Result<Value, AllocError> {
+  e := try vm.object(2);
+  kind := try vm.string(name);
+  text := try vm.string(message);
+  try vm.setField(e, "name", kind);
+  try vm.setField(e, "message", text);
+  return .Ok(vm.raise(e));
+}
+
+fn full(vm: &mut VM) -> Result<Value, AllocError> {
+  return exception(vm, "RangeError", "CSS capacity exceeded");
+}
+
+fn position(index: Value) -> usize {
+  if (index.tag != .Number || !(index.number >= 0 && index.number < 4294967295.0)) return ~(usize)0;
+  return (usize)index.number;
+}
+
+fn declaration(vm: &mut VM, args: NativeCall, code: u32) -> Result<Value, AllocError> {
+  source := vm.asText(args.arg(vm, 1));
+  name := vm.asText(args.arg(vm, 2));
+  declarations: [192]css.Declaration = {};
+  style := match cssom.StyleDeclaration.parse(source, &mut declarations) {
+    .Ok(v) => v, .Err(_) => { return full(vm); },
+  };
+  if (code == 101) return .Ok(js.number((f64)style.length()));
+  if (code == 102 || code == 104) {
+    value := code == 102 ? style.item(position(args.arg(vm, 2))) : style.getPropertyPriority(name);
+    copy: [1024]u8 = {};
+    if (value.len > 1024) return full(vm);
+    for (i: usize = 0; i < value.len; i++) copy[i] = value[i];
+    n := value.len;
+    return vm.string(copy[..n]);
+  }
+  if (code == 105) {
+    value := vm.asText(args.arg(vm, 3));
+    priority := vm.asText(args.arg(vm, 4));
+    if let .Err(_) = style.setProperty(name, value, priority) { return full(vm); }
+  }
+  bytes: [16384]u8 = {};
+  result := code == 103 ? style.getPropertyValue(name, &mut bytes) : style.cssText(&mut bytes);
+  return match result { .Some(s) => vm.string(s), .None => full(vm), };
+}
+
+fn textField<'a>(vm: &'a VM, object: Value, name: str) -> str<'a> {
+  return vm.asText(vm.getField(object, name));
+}
+
+fn element<'a>(vm: &'a VM, node: Value, scope: Value, storage: &'a mut [css.Attribute], used: &mut usize) -> css.Element<'a> {
+  attrs := vm.getField(node, "_attrs");
+  begin := *used;
+  for (i: usize = 0; i < vm.size(attrs) && *used < storage.len; i++) {
+    storage[*used] = { vm.asText(vm.keyAt(attrs, i)), vm.asText(vm.valueAt(attrs, i)) };
+    *used += 1;
+  }
+  el: css.Element = {
+    .tag = textField(vm, node, "localName"), .id = textField(vm, attrs, "id"),
+    .classes = textField(vm, attrs, "class"), .language = textField(vm, attrs, "lang"),
+    .states = scope.tag == .Object && node.id == scope.id ? "scope" : "",
+    .attributes = storage[begin..*used],
+  };
+  return el;
+}
+
+struct Path {
+  nodes: [64]Value,
+  rows: [64]css.Element,
+  peers: [512]css.Element,
+  attributes: [1024]css.Attribute,
+  count: usize,
+}
+
+impl Path {
+  fn capture(self: &mut Self, vm: &VM, leaf: Value, scope: Value) -> bool {
+    n := leaf;
+    while (n.tag == .Object) {
+      if (self.count == 64) return false;
+      self.nodes[self.count++] = n;
+      n = vm.getField(n, "parentNode");
+    }
+    if (self.count == 0) return false;
+    used: usize = 0;
+    peers: usize = 0;
+    offsets: [65]usize = {};
+    for (i: usize = 0; i < self.count; i++) {
+      current := self.nodes[self.count - i - 1];
+      row := element(vm, current, scope, &mut self.attributes, &mut used);
+      children := vm.getField(current, "childNodes");
+
+      for (j: usize = 0; j < vm.size(children); j++) {
+        child := vm.valueAt(children, j);
+        if (vm.getField(child, "nodeType").number != 1) continue;
+        if (peers == 512) return false;
+        peer := element(vm, child, scope, &mut self.attributes, &mut used);
+        peer.index = child.id;
+        self.peers[peers++] = peer;
+      }
+      offsets[i+1] = peers;
+      self.rows[i] = row;
+    }
+    all: &[css.Element] = self.peers[..];
+    for (i: usize = 0; i < self.count; i++) {
+      self.rows[i].children = all[offsets[i]..offsets[i+1]];
+      if (i > 0) {
+        current := self.nodes[self.count - i - 1];
+        self.rows[i].siblings = all[offsets[i-1]..offsets[i]];
+        for (j := offsets[i-1]; j < offsets[i]; j++) {
+          if (all[j].index == current.id) self.rows[i].index = j - offsets[i-1];
+        }
+      }
+    }
+    return used < 1024;
+  }
+}
+
+fn selector(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+  subject := args.arg(vm, 1);
+  selector := trimAscii(vm.asText(args.arg(vm, 2)));
+  if (selector.len == 0 || startsWith(selector, "..") || startsWith(selector, "##"))
+    return exception(vm, "SyntaxError", "invalid selector");
+  path: Path = {};
+  if (!path.capture(vm, subject, args.arg(vm, 3))) return full(vm);
+  found := match css.matches(selector, path.rows[..path.count]) { .Some(_) => true, .None => false };
+  return .Ok(js.boolean(found));
+}
+
+fn support(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+  key := trimAscii(vm.asText(args.arg(vm, 1)));
+  value := args.arg(vm, 2);
+  if (value.tag == .String) return .Ok(js.boolean(css.supports(key, vm.asText(value))));
+  if (key.len > 10 && startsWith(key,"selector(") && key[key.len-1] == ')')
+    return .Ok(js.boolean(!startsWith(key[9..], "..")));
+  if (key.len > 0 && key[0] != '(') {
+    if let .Some(pos) = findByte(key, ':', 0) {
+      return .Ok(js.boolean(css.supports(trimAscii(key[..pos]), trimAscii(key[pos+1..]))));
+    }
+  }
+  return .Ok(js.boolean(css.matchesSupports(key)));
+}
+
+// The same scoped sheets feed JS reads and retained-tree style updates.
+fn sheets<'a>(vm: &'a VM, path: &Path, depth: usize, cascade: &mut css.Cascade<'a>, media: &css.Media) -> bool {
+  layers: [64]css.Layer = {};
+  registry := css.Layers.make(&mut layers);
+  for (i: usize = 0; i < depth; i++) {
+    current := path.nodes[path.count - i - 1];
+    list := vm.getField(current, "_sheets");
+    if (list.tag != .Array) continue;
+    for (j: usize = 0; j < vm.size(list); j++) {
+      entry := vm.valueAt(list, j);
+      if (vm.getField(entry, "_disabled").id != 0) continue;
+      text := textField(vm, entry, "_text");
+      if (!cascade.layeredSheet(text, path.rows[..depth], css.Priority.make(.Author), media, &mut registry)) return false;
+    }
+  }
+  return true;
+}
+
+pub fn update(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+              metrics: &css.Metrics, hover: u32, cascade: &mut css.Cascade) -> silkui.Status {
+  path: Path = {};
+  if (!path.capture(vm, target, js.undefined())) return .OutOfRange;
+  for (i: usize = 0; i < path.count; i++) {
+    nodeId := vm.getField(path.nodes[path.count - i - 1], "_id");
+    if (nodeId.number >= 0 && nodeId.number < 4294967295.0) {
+      state := tree.styleState((u32)nodeId.number, hover);
+      path.rows[i].states = state.names();
+    }
+  }
+  media := css.Media.headless(metrics.width, metrics.height);
+  if (!sheets(vm, &path, path.count, cascade, &media)) return .OutOfRange;
+  local := *metrics;
+  for (depth: usize = 1; depth <= path.count; depth++) {
+    parentEntries: [256]css.Entry = {};
+    parent := css.Cascade.make(&mut parentEntries);
+    if (!sheets(vm, &path, depth, &mut parent, &media)) return .OutOfRange;
+    n := path.nodes[path.count - depth];
+    if (!parent.inlineStyle(textField(vm, vm.getField(n, "style"), "_text"))) return .OutOfRange;
+    if let .Some(size) = css.resolveLength(parent.get("font-size"), &local, local.em) {
+      if (size >= 0) local.em = size;
+    }
+    if (depth == 1) local.rem = local.em;
+  }
+  return tree.applyCss(id, hover, cascade, rules, &local);
+}
+
+fn computed(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+  target := args.arg(vm, 1);
+  name := vm.asText(args.arg(vm, 2));
+  custom := startsWith(name,"--");
+  initial: str = "";
+  inherit := custom;
+  if (!custom) {
+    prop := match cssom.lookup(name) { .Some(p) => p, .None => { return vm.string(""); }, };
+    if (prop.longhandCount > 1 && name != "white-space") return vm.string("");
+    inherit = prop.inherited;
+    initial = prop.initial;
+    if (name == "display") initial = "block";
+    if (name == "font-size") initial = "16px";
+    if (name == "white-space") initial = "normal";
+  }
+  path: Path = {};
+  if (!path.capture(vm, target, js.undefined())) return full(vm);
+  media := css.Media.headless(args.arg(vm, 3).number, args.arg(vm, 4).number);
+  depth := path.count;
+  while (depth != 0) {
+    entries: [256]css.Entry = {};
+    cascade := css.Cascade.make(&mut entries);
+    if (!sheets(vm, &path, depth, &mut cascade, &media)) return full(vm);
+    node := path.nodes[path.count-depth];
+    inlineRules := textField(vm, vm.getField(node, "style"), "_text");
+    if (!cascade.inlineStyle(inlineRules)) return full(vm);
+    bytes: [16384]u8 = {};
+    if let .Some(s) = cascade.resolve(name, &mut bytes) {
+      if (s != "inherit" && s != "unset" && s != "initial" && s.len != 0) return vm.string(s);
+      if (s == "initial") break;
+    }
+    if (!inherit) break;
+    depth--;
+  }
+  return vm.string(initial);
+}
+
+fn sheet(vm: &mut VM, args: NativeCall, code: u32) -> Result<Value, AllocError> {
+  text := vm.asText(args.arg(vm, 1));
+  slots: [256]cssom.RuleSlot = {};
+  store := cssom.StyleSheet.make(&mut slots);
+  if let .Err(_) = store.replaceSync(text) { return full(vm); }
+  if (code == 109) {
+    at := position(args.arg(vm, 2));
+    rule := vm.asText(args.arg(vm, 3));
+    if let .Err(reason) = store.insertRule(rule, at) {
+      if (reason == .Index) return exception(vm, "IndexSizeError", "invalid rule index");
+      return exception(vm, "SyntaxError", "invalid rule");
+    }
+  }
+  if (code == 110) {
+    at := position(args.arg(vm, 2));
+    if let .Err(_) = store.deleteRule(at) { return exception(vm, "IndexSizeError", "invalid rule index"); }
+  }
+  if (code == 111) {
+    list := try vm.array(store.length());
+    for (i: usize = 0; i < store.length(); i++) {
+      if let .Some(slot) = store.rule(store.item(i)) {
+        entry := try vm.object(2);
+        selector := try vm.string(slot.rule.selectors);
+        body := try vm.string(slot.rule.body);
+        try vm.setField(entry, "selectorText", selector);
+        try vm.setField(entry, "body", body);
+        try vm.push(list, entry);
+      }
+    }
+    return .Ok(list);
+  }
+  bytes: [65536]u8 = {};
+  return match store.cssText(&mut bytes) { .Some(s) => vm.string(s), .None => full(vm), };
+}
+
+pub fn call(vm: &mut VM, args: NativeCall, code: u32) -> Result<Value, AllocError> {
+  if (code <= 105) return declaration(vm, args, code);
+  if (code == 106) return selector(vm, args);
+  if (code == 107) return support(vm, args);
+  if (code >= 108 && code <= 111) return sheet(vm, args, code);
+  if (code == 112) return computed(vm, args);
+  if (code == 113) {
+    value := vm.asText(args.arg(vm, 1));
+    color := match css.parseColor(value) { .Some(v) => js.number((f64)v), .None => js.undefined(), };
+    return .Ok(color);
+  }
+  if (code == 114) {
+    value := vm.asText(args.arg(vm, 1));
+    m := css.Metrics.viewport(args.arg(vm, 3).number, args.arg(vm, 4).number);
+    m.em = args.arg(vm, 2).number;
+    px := match css.resolveLength(value, &m, args.arg(vm, 5).number) {
+      .Some(v) => js.number(v), .None => js.undefined(),
+    };
+    return .Ok(px);
+  }
+  return exception(vm, "TypeError", "unrecognized CSS operation");
+}

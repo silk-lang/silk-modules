@@ -2,30 +2,30 @@
 
 ## Current results
 
-[Latest paired runtime data](latest.csv) compares 87ca37a with the expanded ports on Linux x86-64, logical CPU 2 in a shared VM. Both used Vel a2ac953 and `-O3`. The [runner](compare.py) discarded a warmup, alternated launch order, checked every output and recorded 21 pairs per workload. The graphics entries use 31 new pairs after the atlas optimization. Negative percentages indicate shorter times.
+[Latest paired runtime data](latest.csv) compares 87ca37a with the expanded ports on Linux x86-64, logical CPU 2 in a shared VM. Both used Vel eb70b51 at `-O3`. The [runner](compare.py) discarded a warmup, alternated launch order, verified matching non-timing output on every run and recorded 21 pairs per workload. Negative percentages indicate shorter times.
 
 | Workload | Direct paired median | LLVM paired median |
 |---|---:|---:|
-| Grid edit | −14.8% | −15.5% |
-| SVG icon | −9.0% | −19.5% |
-| CSS cascade | −8.8% | −18.8% |
-| Atlas packing | −70.3% | −70.5% |
+| Grid edit | −17.4% | −12.0% |
+| SVG icon | −4.5% | −18.4% |
+| CSS cascade | −9.6% | −8.0% |
+| Atlas packing | −70.1% | −70.3% |
 
-Of 26 paired medians, 20 were lower, one rounded to zero and five were higher by 0.1–5.6%. All five increases had interquartile ranges crossing zero. LLVM Loom rotation, the largest increase, measured +2.9% in an additional 31-pair run. [The repeat data](repeats.csv) includes those LLVM Loom runs and the graphics rerun. The earlier unoptimized atlas measured +3.9% on LLVM. Linking shelf endpoints now lets allocation skip incompatible rows without scanning every tile. Two separate 100,000-operation comparisons against the original allocator matched every position, slot and generation on Direct and LLVM.
+Of 26 paired medians, 19 were lower and seven were higher by 0.4–4.3%. All seven increases had interquartile ranges crossing zero. Load on the shared machine varied. The SVG results predate the final raster fast paths and color glyph support. [Previous results](selfhost-a2ac953.csv) and [repeat runs](repeats.csv) cover the earlier atlas optimization. These workloads do not establish parity across all ports.
 
-[Picking](../gfx/engine/bench/) still has a measurable gap against Silk. Scalar geometry queries took 62.42 ms of user CPU versus 21.14 ms. A separate Vel row API took 22.94 ms versus a 20.08 ms Silk scalar reference. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching Silk benchmark. These are separate comparisons from the seven shared Vel benchmark programs.
+[Geometry picking](../gfx/engine/bench/) was tested directly against Silk. After enabling LLVM LTO and inlining geometry queries, the Vel scalar loop used 9.03 ms of user CPU versus 21.18 ms for Silk. The Vel row API used 19.05 ms versus 21.62 ms for individual Silk queries. Without LTO, the earlier Vel scalar loop was slower. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching Silk benchmark.
 
 ### Compiler costs
 
-A separate seven-round measurement used the 20-module workload described below. Each Vel compiler used LLVM at `-O2` and compiled the workload with Direct at `-O0`. Results are medians. The same driver compiled the C translation units in `vel cc` mode.
+A separate seven-round measurement used the 20-module workload described below. Each Vel compiler used LLVM at `-O2` and compiled the workload with Direct at `-O0`. Results are medians. The same driver compiled the C translation.
 
 | Compiler | Cold elapsed | Warm elapsed | Cold CPU | Cold peak RSS |
 |---|---:|---:|---:|---:|
-| Vel 45dbae8 | 145.86 ms | 2.12 ms | 141.46 ms | 27.86 MiB |
-| Vel a2ac953 | 142.03 ms | 1.98 ms | 140.10 ms | 28.78 MiB |
-| C via a2ac953 | 200.58 ms | 2.19 ms | 196.98 ms | 46.33 MiB |
+| Vel 45dbae8 | 164.67 ms | 2.09 ms | 158.71 ms | 27.74 MiB |
+| Vel eb70b51 | 138.60 ms | 2.01 ms | 137.86 ms | 28.70 MiB |
+| C via eb70b51 | 224.55 ms | 2.04 ms | 221.22 ms | 46.35 MiB |
 
-Peak memory for the cold Vel build rose by 0.92 MiB. This workload does not measure large package graphs or link-time optimization.
+Peak memory for the cold Vel build rose by 0.96 MiB. This workload does not measure large package graphs or link-time optimization.
 
 ## Runtime measurements at Vel 05c6267
 
