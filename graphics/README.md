@@ -81,3 +81,17 @@ vel task bench graphics both
 ```
 
 The [native UI renderer](ui_renderer) is a separate WebGPU package with a headless readback suite and dense-frame benchmark.
+
+## Vector painting and strokes
+
+[Paint](paint.vel) supports solid color, gradients with a reusable color
+ramp, and nearest or bilinear image sampling. Use `fill` for sRGB and
+`fillLinearRgb` for linear-light compositing. [Projective paint](projective_paint.vel)
+maps samples through the inverse homography.
+
+[Stroker](stroke_projective.vel) constructs outlines in source space,
+including dashes, caps, round and clipped miter joins, and [arc joins](stroke_arcs.vel).
+Reuse a stroker across paths. `reserve` preallocates workspace for vertices
+and dashes. Use `stroke` and `bounds` with an affine transform or
+`strokeProjective` and `boundsProjective` with a homography.
+These APIs are separate from the existing vector rasterizer.
