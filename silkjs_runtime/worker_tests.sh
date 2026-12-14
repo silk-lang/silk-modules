@@ -5,7 +5,11 @@ cli=${1:-.vel-cache/out/silkjs-native}
 "$cli" worker_tests.cjs
 "$cli" worker_lock_tests.cjs
 "$cli" builtins/diagnostics.cjs
+"$cli" builtins/async.cjs
+"$cli" builtins/performance.cjs
 if [ "$#" -ge 2 ]; then
+  "$cli" "$2/trace-events-smoke.cjs"
+  "$cli" --expose-gc "$2/gc-profiler-smoke.cjs"
   for name in worker-entry worker-options worker-messaging worker-locks worker-resource-controls fs-public; do
     "$cli" "$2/$name-smoke.cjs"
   done

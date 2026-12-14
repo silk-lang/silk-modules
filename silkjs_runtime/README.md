@@ -130,15 +130,44 @@ for remote releases and revocations on a one-millisecond timer.
 registered named channels, scoped store binding, synchronous and asynchronous
 tracing, and callback tracing. Worker locks publish `locks.request.start`,
 `locks.request.grant`, `locks.request.miss` and `locks.request.end` to
-subscribed channels in the requesting runtime. The separate `trace_events`
-file exporter remains unimplemented.
+subscribed channels in the requesting runtime.
+
+[`node:async_hooks`](builtins/async_hooks.vel) instruments promise reactions,
+timeouts, intervals, immediate callbacks, ticks and microtasks while hooks or
+async-local stores are active. `AsyncLocalStorage.run` restores the previous
+context when its callback returns. Queued work inherits its captured context.
+Native resources outside these scheduling paths still lack lifecycle hooks.
+
+[`node:trace_events`](builtins/trace_events.vel) combines category ownership
+across callers. It writes JSON in batches of up to 128 events and flushes on
+disable and process exit. Main-thread producers cover asynchronous hooks,
+filesystem calls, diagnostic channels, explicit GC requests and
+[`perf_hooks`](builtins/perf_hooks.vel) marks, measures and timed functions.
+Remote worker events and inspector trace collection remain unsupported.
+For example, the native CLI accepts the following flags.
+
+```sh
+.vel-cache/out/silkjs-native --trace-event-categories=node.perf.usertiming \
+  '--trace-event-file-pattern=events-${pid}-${rotation}.json' \
+  -e "performance.mark('start')"
+```
+
+With `--expose-gc`, [GCProfiler](builtins/gc_profile.vel) and
+`PerformanceObserver` report explicit GC requests. The profiler measures
+allocated VM storage and bytes retained by a nonmoving reachability pass
+over the active frames, VM roots and event loop. Space names describe the
+measured young, retained and code storage. They do not measure process RSS.
+While native extensions can retain values outside the graph, the VM avoids
+reclaiming slots during a JavaScript call. N-API weak-handle cleanup runs at
+its existing safe boundary. Use `Runtime.collect()` in a traceable host for
+physical reclamation.
 
 Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check isolation, transfer, cancellation, script and module entry,
 options, thread routing, CPU and stack controls, heap limits, live CPU and
 allocation profiles, heap snapshots, locks and file-backed Blob
 behavior against the original tests. Omit the second argument for the
-standalone isolation test. Portable and embedded hosts still provide local
+standalone isolation, context, timing and diagnostic tests. Portable and embedded hosts still provide local
 MessageChannel, MessagePort, receiveMessageOnPort and clone/transfer marks.
 
 [Worker profiling](worker_profiles.vel) runs requests on the owner VM during

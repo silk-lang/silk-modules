@@ -1,0 +1,23 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {performance:p,PerformanceObserver}=require('node:perf_hooks');
+assert.equal(p,performance);
+const seen=[];
+const observer=new PerformanceObserver(entries=>seen.push(...entries.getEntries()));
+observer.observe({entryTypes:['mark','measure','function']});
+p.mark('start',{startTime:2});
+p.mark('end',{startTime:4});
+const span=p.measure('work','start','end');
+assert.equal(span.duration,2);
+assert.equal(p.getEntriesByName('work')[0],span);
+assert.equal(p.measure('options',{start:'start',duration:3}).duration,3);
+assert.equal(p.getEntriesByType('mark').length,2);
+assert.equal(p.timerify((x)=>x*2)(8),16);
+p.clearMarks();
+p.clearMeasures();
+assert.equal(p.getEntries().length,0);
+setImmediate(()=>{
+  assert.equal(seen.length,5);
+  observer.disconnect();
+  console.log('Performance marks, measures and observers passed');
+});
