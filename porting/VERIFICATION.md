@@ -2,7 +2,7 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The source build now needs Vel `949ef8c` for target OS guards in import headers and the associated standard library changes. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The source build uses Vel `a474582` for target OS guards in import headers, x86 byte loads, cached generic destructors and Windows dynamic libraries. The compiler reproduced its binary and passed 35 module, 399 language, 278 C, 182 backend and 327 standard library tests. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
