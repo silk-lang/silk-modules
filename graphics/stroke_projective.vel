@@ -1,0 +1,615 @@
+// Source-space outlines for graphics-vector/src/stroke.silk. Dashes, offsets,
+// joins and caps are constructed before projection and visibility clipping.
+import graphics.geometry as g { Point, Rect, Transform, point }
+import graphics.math as m
+import graphics.stroke_arcs as arcs
+import graphics.projective as proj { Homography, GeometryError }
+import graphics.vector_path { VectorPath, MOVE, LINE, QUAD, CUBIC, CLOSE, ARC }
+import std.collections.vec { Vec }
+import std.mem { AllocRef, AllocError }
+import std.num { f64IsFinite }
+import std.math { rem }
+
+pub const JOIN_MITER: u8 = 0;
+pub const JOIN_MITER_CLIP: u8 = 1;
+pub const JOIN_ROUND: u8 = 2;
+pub const JOIN_BEVEL: u8 = 3;
+pub const JOIN_ARCS: u8 = 4;
+pub const CAP_BUTT: u8 = 0;
+pub const CAP_ROUND: u8 = 1;
+pub const CAP_SQUARE: u8 = 2;
+
+pub owned struct Stroke {
+  pub width: f64,
+  pub join: u8,
+  pub cap: u8,
+  pub miterLimit: f64,
+  pub dashOffset: f64,
+  dashes: Vec<f64>,
+}
+
+impl Stroke {
+  pub fn make(a: AllocRef, width: f64) -> Self {
+    style: Self = { .width = width, .miterLimit = 4.0, .dashes = Vec<f64>.new(a) };
+    return style;
+  }
+
+  pub fn dashArray(self: &Self) -> &[f64] { return self.dashes.asSlice(); }
+
+  pub fn setDashes(self: &mut Self, values: &[f64]) -> Result<bool, AllocError> {
+    self.dashes.clear();
+    total: f64 = 0.0;
+    for (i: usize = 0; i < values.len; i++) {
+      if (!(values[i] >= 0.0)) return .Ok(false);
+      total += values[i];
+    }
+    if (!f64IsFinite(total) || total <= 0.0) return .Ok(false);
+    odd := values.len % 2 != 0;
+    try self.dashes.reserve(odd ? 2 * values.len : values.len);
+    try self.dashes.pushSlice(values);
+    if (odd) try self.dashes.pushSlice(values);
+    return .Ok(true);
+  }
+}
+
+pub struct StrokeBounds { pub empty: bool, pub bounds: Rect }
+struct Pen { half: f64, tolerance: f64, miter: f64, join: u8, cap: u8 }
+const LIMIT: usize = 1048576;
+const ROUND: f64 = 2.8421709430404007e-14;
+
+fn prepare(path: &VectorPath, style: &Stroke, scale: f64, tolerance: f64) -> Result<Pen, GeometryError> {
+  if (!(tolerance > 0.0) || !f64IsFinite(tolerance) || !(style.width >= 0.0) || !f64IsFinite(style.width)
+    || !(style.miterLimit >= 1.0) || !f64IsFinite(style.miterLimit) || !f64IsFinite(style.dashOffset)
+    || style.cap > CAP_SQUARE || style.join > JOIN_ARCS) return .Err(.InvalidInput);
+  if (!f64IsFinite(scale) || !f64IsFinite(style.width * 0.5 * scale)) return .Err(.NumericLimit);
+  budget := scale > 0.0 ? tolerance / scale : tolerance;
+  if (!(budget > 0.0) || !f64IsFinite(budget)) return .Err(.AccuracyLimit);
+  magnitude := style.width * style.miterLimit;
+  if (!f64IsFinite(magnitude)) return .Err(.NumericLimit);
+  pts := path.pointList();
+  verbs := path.verbList();
+  p: usize = 0;
+  for (i: usize = 0; i < verbs.len; i++) {
+    v := verbs[i];
+    n: usize = v == ARC ? 5 : v == CUBIC ? 3 : v == QUAD ? 2 : v == CLOSE ? 0 : 1;
+    if (n > pts.len - p) return .Err(.InvalidInput);
+    for (k: usize = 0; k < n; k++) {
+      q := pts[p + k];
+      if (!g.isFinitePoint(q)) return .Err(.InvalidInput);
+      if (v != ARC || k != 3) magnitude = m.max(magnitude, m.max(m.abs(q.x), m.abs(q.y)));
+    }
+    p += n;
+  }
+  if (magnitude * ROUND > budget * 0.015625) return .Err(.AccuracyLimit);
+  return .Ok((Pen){ style.width * 0.5, budget, style.miterLimit, style.join, style.cap });
+}
+
+fn add(p: Point, d: Point, k: f64) -> Point { return point(p.x + d.x * k, p.y + d.y * k); }
+fn sub(x: Point, y: Point) -> Point { return point(x.x - y.x, x.y - y.y); }
+fn opposite(p: Point) -> Point { return point(-p.x, -p.y); }
+fn normal(d: Point) -> Point { return point(-d.y, d.x); }
+fn norm(p: Point) -> f64 { return m.scaledLength(p.x, p.y); }
+fn dot(x: Point, y: Point) -> f64 { return x.x * y.x + x.y * y.y; }
+fn cross(x: Point, y: Point) -> f64 { return x.x * y.y - x.y * y.x; }
+fn mix(x: Point, y: Point, t: f64) -> Point { return add(x, sub(y, x), t); }
+fn unit(d: Point) -> Point {
+  n := norm(d);
+  if (n == 0.0) return point(0.0, 0.0);
+  return point(d.x / n, d.y / n);
+}
+
+// Each edge retains both exact endpoint tangents. Subdivision points are
+// smooth, and only original segment boundaries can introduce joins.
+struct Sample { p: Point, d: Point, speed: f64, curvature: f64 }
+struct Edge { a: Sample, b: Sample, length: f64, corner: bool }
+
+fn sample(p: Point, derivative: Point) -> Sample {
+  speed := norm(derivative);
+  if (speed == 0.0) return (Sample){ p, {}, 0.0, 0.0 };
+  return (Sample){ p, point(derivative.x / speed, derivative.y / speed), speed, 0.0 };
+}
+
+fn push(edges: &mut Vec<Edge>, edge: Edge) -> Result<bool, GeometryError> {
+  if (edges.len() >= LIMIT) return .Err(.AccuracyLimit);
+  if (!f64IsFinite(edge.length) || !g.isFinitePoint(edge.a.p) || !g.isFinitePoint(edge.b.p)) return .Err(.NumericLimit);
+  if (edge.length == 0.0) return .Ok(false);
+  if let .Err(_) = edges.push(edge) { return .Err(.Allocation); }
+  return .Ok(true);
+}
+
+fn straight(edges: &mut Vec<Edge>, p: Point, q: Point) -> Result<bool, GeometryError> {
+  a := sample(p, sub(q, p));
+  b := a;
+  b.p = q;
+  return push(edges, (Edge){ a, b, a.speed, true });
+}
+
+struct Curve {
+  kind: u8, start: Point, c1: Point, c2: Point, end: Point, center: Point, sweep: f64,
+}
+
+fn at(curve: &Curve, t: f64) -> Sample {
+  if (curve.kind == ARC) {
+    pair := m.sineCosine(curve.sweep * t);
+    p := add(add(curve.center, curve.c1, pair.cosine), curve.c2, pair.sine);
+    d := add(point(-curve.c1.x * pair.sine, -curve.c1.y * pair.sine), curve.c2, pair.cosine);
+    return sample(p, point(d.x * curve.sweep, d.y * curve.sweep));
+  }
+  a := mix(curve.start, curve.c1, t);
+  b := mix(curve.c1, curve.c2, t);
+  if (curve.kind == QUAD) {
+    d := sub(b, a);
+    return sample(mix(a, b, t), point(2.0 * d.x, 2.0 * d.y));
+  }
+  c := mix(curve.c2, curve.end, t);
+  left := mix(a, b, t);
+  right := mix(b, c, t);
+  d := sub(right, left);
+  return sample(mix(left, right, t), point(3.0 * d.x, 3.0 * d.y));
+}
+
+// A centerline chord alone is insufficient for a wide stroke. Account for
+// changes in both position and the unit normal at each interior sample.
+fn error(a: Sample, b: Sample, actual: Sample, t: f64, half: f64) -> f64 {
+  return norm(sub(actual.p, mix(a.p, b.p, t))) + half * norm(sub(actual.d, mix(a.d, b.d, t)));
+}
+
+fn refine(edges: &mut Vec<Edge>, curve: &Curve, lo: f64, hi: f64,
+  a: Sample, b: Sample, mid: Sample, pen: Pen, depth: u32) -> Result<bool, GeometryError> {
+  if (depth >= 40) return .Err(.AccuracyLimit);
+  step := hi - lo;
+  left := at(curve, lo + step * 0.25);
+  right := at(curve, lo + step * 0.75);
+  if (a.speed == 0.0) a.d = left.d;
+  if (b.speed == 0.0) b.d = right.d;
+  if (curve.kind != ARC || m.abs(curve.sweep) * step <= m.PI * 0.5) {
+    limit := pen.tolerance * 0.125;
+    if (error(a, b, mid, 0.5, pen.half) <= limit && error(a, b, left, 0.25, pen.half) <= limit
+      && error(a, b, right, 0.75, pen.half) <= limit) {
+      length := step * (a.speed + 4.0 * left.speed + 2.0 * mid.speed + 4.0 * right.speed + b.speed) / 12.0;
+      return push(edges, (Edge){ a, b, length, lo == 0.0 });
+    }
+  }
+  center := lo + step * 0.5;
+  try refine(edges, curve, lo, center, a, mid, left, pen, depth + 1);
+  return refine(edges, curve, center, hi, mid, b, right, pen, depth + 1);
+}
+
+// Only original segment boundaries need curvature. A cusp with
+// zero velocity has a straight limiting join per SVG 2 §13.5.8.
+fn curvature(c: &Curve, s: Sample, end: bool) -> f64 {
+  if (s.speed == 0.0) return 0.0;
+  q := sub(sub(c.c2, c.c1), sub(c.c1, c.start));
+  factor := 2.0;
+  if (c.kind == ARC) {
+    q = sub(c.center, s.p);
+    factor = c.sweep * c.sweep;
+  } else if (c.kind == CUBIC) {
+    if (end) q = sub(sub(c.end, c.c2), sub(c.c2, c.c1));
+    factor = 6.0;
+  }
+  return cross(s.d, point(q.x * factor / s.speed, q.y * factor / s.speed)) / s.speed;
+}
+
+fn curved(edges: &mut Vec<Edge>, start: Point, pts: &[Point], kind: u8, pen: Pen) -> Result<bool, GeometryError> {
+  curve: Curve = {
+    .kind = kind, .start = start, .c1 = pts[0], .c2 = pts[1], .end = pts[pts.len - 1]
+  };
+  if (kind == ARC) {
+    basis := m.sineCosine(pts[3].x);
+    curve.center = pts[0];
+    curve.c1 = add(point(pts[1].x * basis.cosine, pts[1].y * basis.cosine), pts[2], basis.sine);
+    curve.c2 = add(point(-pts[1].x * basis.sine, -pts[1].y * basis.sine), pts[2], basis.cosine);
+    curve.sweep = pts[3].y;
+    if (m.abs(curve.sweep) > (f64)LIMIT * m.PI * 0.5) return .Err(.AccuracyLimit);
+  }
+  a := at(&curve, 0.0);
+  b := at(&curve, 1.0);
+  if (norm(sub(a.p, start)) + norm(sub(b.p, curve.end)) > pen.tolerance * 0.125) return .Err(.AccuracyLimit);
+  if (pen.join == JOIN_ARCS) {
+    a.curvature = curvature(&curve, a, false);
+    b.curvature = curvature(&curve, b, true);
+    if (!f64IsFinite(a.curvature) || !f64IsFinite(b.curvature)) return .Err(.NumericLimit);
+  }
+  a.p = start;
+  b.p = curve.end;
+  return refine(edges, &curve, 0.0, 1.0, a, b, at(&curve, 0.5), pen, 0);
+}
+
+fn vertex(out: &mut VectorPath, p: Point, move: bool, pen: Pen) -> Result<bool, GeometryError> {
+  if (out.pointList().len >= LIMIT) return .Err(.AccuracyLimit);
+  if (!g.isFinitePoint(p)) return .Err(.NumericLimit);
+  if (m.max(m.abs(p.x), m.abs(p.y)) * ROUND > pen.tolerance * 0.015625) return .Err(.AccuracyLimit);
+  if (move) {
+    if let .Err(_) = out.moveTo(p.x, p.y) { return .Err(.Allocation); }
+  } else if let .Err(_) = out.lineTo(p.x, p.y) { return .Err(.Allocation); }
+  return .Ok(true);
+}
+
+fn close(out: &mut VectorPath) -> Result<bool, GeometryError> {
+  if let .Err(_) = out.close() { return .Err(.Allocation); }
+  return .Ok(true);
+}
+
+// Bisect the circular offset until its sagitta fits the source budget.
+fn arc(out: &mut VectorPath, p: Point, a: Point, b: Point, pen: Pen, depth: u32) -> Result<bool, GeometryError> {
+  if (depth >= 40) return .Err(.AccuracyLimit);
+  // Use the cancellation-free sagitta. A small inscribed polygon can
+  // satisfy the geometric tolerance and still lose a pixel of coverage.
+  d := sub(a, b);
+  q := dot(d, d) * 0.25;
+  if (q * pen.half > pen.tolerance * 0.0078125 * (1.0 + m.sqrt(m.max(0.0, 1.0 - q)))) {
+    mid := unit(add(a, b, 1.0));
+    try arc(out, p, a, mid, pen, depth + 1);
+    return arc(out, p, mid, b, pen, depth + 1);
+  }
+  return vertex(out, add(p, b, pen.half), false, pen);
+}
+
+fn cap(out: &mut VectorPath, p: Point, d: Point, pen: Pen) -> Result<bool, GeometryError> {
+  n := normal(d);
+  if (pen.cap == CAP_SQUARE) {
+    end := add(p, d, pen.half);
+    try vertex(out, add(end, n, pen.half), false, pen);
+    try vertex(out, add(end, n, -pen.half), false, pen);
+  } else if (pen.cap == CAP_ROUND) {
+    try arc(out, p, n, d, pen, 0);
+    return arc(out, p, d, opposite(n), pen, 0);
+  }
+  return vertex(out, add(p, n, -pen.half), false, pen);
+}
+
+fn join(out: &mut VectorPath, left: Sample, right: Sample, pen: Pen, span: f64) -> Result<bool, GeometryError> {
+  p := left.p;
+  a := left.d;
+  b := right.d;
+  na := normal(a);
+  nb := normal(b);
+  from := add(p, na, pen.half);
+  to := add(p, nb, pen.half);
+  if (a.x == b.x && a.y == b.y) return vertex(out, from, false, pen);
+  bisector := unit(add(na, nb, 1.0));
+  cosine := dot(na, bisector);
+  if (cross(a, b) > 0.0) {
+    // Trim the inside of a bend only if the intersection stays within
+    // both adjacent edges. Otherwise include the corner in the winding.
+    if (cosine > 0.0 && pen.half * m.abs(dot(a, bisector)) <= span * 0.5 * cosine)
+      return vertex(out, add(p, bisector, pen.half / cosine), false, pen);
+    try vertex(out, from, false, pen);
+    try vertex(out, p, false, pen);
+    return vertex(out, to, false, pen);
+  }
+  try vertex(out, from, false, pen);
+  if (pen.join == JOIN_ARCS)
+    return arcs.append(out, p, a, b, left.curvature, right.curvature, pen.half, pen.miter, pen.tolerance * 0.03125);
+  if (pen.join == JOIN_ROUND) {
+    if (cosine <= 0.0) bisector = a;
+    try arc(out, p, na, bisector, pen, 0);
+    return arc(out, p, bisector, nb, pen, 0);
+  }
+  if (pen.join == JOIN_MITER || pen.join == JOIN_MITER_CLIP) {
+    if (cosine * pen.miter >= 1.0) {
+      try vertex(out, add(p, bisector, pen.half / cosine), false, pen);
+    } else if (pen.join != JOIN_MITER) {
+      if (cosine > 0.0) {
+        extra := pen.half * (pen.miter - cosine);
+        try vertex(out, add(from, a, extra / dot(a, bisector)), false, pen);
+        try vertex(out, add(to, b, extra / dot(b, bisector)), false, pen);
+      } else {
+        try vertex(out, add(from, a, pen.miter * pen.half), false, pen);
+        try vertex(out, add(to, a, pen.miter * pen.half), false, pen);
+      }
+    }
+  }
+  return vertex(out, to, false, pen);
+}
+
+fn directed(edges: &[Edge], index: usize, reverse: bool) -> Edge {
+  if (!reverse) return edges[index];
+  i := edges.len - 1 - index;
+  e := edges[i];
+  a := e.b;
+  b := e.a;
+  a.d = opposite(a.d);
+  b.d = opposite(b.d);
+  a.curvature = -a.curvature;
+  b.curvature = -b.curvature;
+  return (Edge){ a, b, e.length, edges[(i + 1) % edges.len].corner };
+}
+
+fn side(out: &mut VectorPath, edges: &[Edge], closed: bool, reverse: bool, pen: Pen) -> Result<bool, GeometryError> {
+  first := directed(edges, 0, reverse);
+  edge := first;
+  if (closed || !reverse) try vertex(out, add(first.a.p, normal(first.a.d), pen.half), true, pen);
+  for (i: usize = 1; i < edges.len; i++) {
+    next := directed(edges, i, reverse);
+    if (next.corner) try join(out, edge.b, next.a, pen, m.min(edge.length, next.length));
+    else try vertex(out, add(edge.b.p, normal(edge.b.d), pen.half), false, pen);
+    edge = next;
+  }
+  if (closed) {
+    try join(out, edge.b, first.a, pen, m.min(edge.length, first.length));
+    return close(out);
+  }
+  try vertex(out, add(edge.b.p, normal(edge.b.d), pen.half), false, pen);
+  return cap(out, edge.b.p, edge.b.d, pen);
+}
+
+fn outline(out: &mut VectorPath, edges: &[Edge], closed: bool, pen: Pen) -> Result<bool, GeometryError> {
+  if (edges.len == 0) return .Ok(false);
+  try side(out, edges, closed, false, pen);
+  try side(out, edges, closed, true, pen);
+  if (!closed) try close(out);
+  return .Ok(true);
+}
+
+fn interpolate(e: Edge, t: f64) -> Sample {
+  if (t <= 0.0) return e.a;
+  if (t >= 1.0) return e.b;
+  return (Sample){ mix(e.a.p, e.b.p, t), unit(mix(e.a.d, e.b.d, t)), 0.0, 0.0 };
+}
+
+fn dotted(out: &mut VectorPath, p: Point, pen: Pen) -> Result<bool, GeometryError> {
+  if (pen.cap == CAP_BUTT) return .Ok(false);
+  d := point(1.0, 0.0);
+  try vertex(out, add(p, normal(d), pen.half), true, pen);
+  try cap(out, p, d, pen);
+  try cap(out, p, opposite(d), pen);
+  return close(out);
+}
+
+// Intersect each interval with the dash pattern in source units. Keep the
+// first dash of a closed contour until it can be joined to the final dash.
+fn dashed(out: &mut VectorPath, edges: &[Edge], closed: bool, pen: Pen,
+  pattern: &[f64], offset: f64, piece: &mut Vec<Edge>, first: &mut Vec<Edge>) -> Result<bool, GeometryError> {
+  piece.clear();
+  first.clear();
+  total: f64 = 0.0;
+  for (i: usize = 0; i < pattern.len; i++) total += pattern[i];
+  if (!f64IsFinite(total) || total <= 0.0) return .Err(.NumericLimit);
+  phase := rem(offset, total);
+  if (phase < 0.0) phase += total;
+  index: usize = 0;
+  while (index + 1 < pattern.len && phase > pattern[index]) {
+    phase -= pattern[index];
+    index++;
+  }
+  left := m.max(0.0, pattern[index] - phase);
+  startsOn := closed && index % 2 == 0 && left > 0.0;
+  visits: usize = 0;
+  for (i: usize = 0; i < edges.len; i++) {
+    e := edges[i];
+    atLength: f64 = 0.0;
+    while (atLength < e.length) {
+      if (visits >= LIMIT) return .Err(.AccuracyLimit);
+      visits++;
+      if (left == 0.0) {
+        if (index % 2 == 0 && pattern[index] == 0.0)
+          try dotted(out, interpolate(e, atLength / e.length).p, pen);
+        if (!piece.isEmpty() && index % 2 == 0) {
+          if (startsOn) {
+            if let .Err(_) = first.pushSlice(piece.asSlice()) { return .Err(.Allocation); }
+            startsOn = false;
+          } else try outline(out, piece.asSlice(), false, pen);
+          piece.clear();
+        }
+        index = (index + 1) % pattern.len;
+        left = pattern[index];
+        continue;
+      }
+      take := m.min(left, e.length - atLength);
+      end := atLength + take;
+      if (end == atLength) return .Err(.AccuracyLimit);
+      if (index % 2 == 0) {
+        a := interpolate(e, atLength / e.length);
+        b := interpolate(e, end / e.length);
+        try push(piece, (Edge){ a, b, take, e.corner && atLength == 0.0 });
+      }
+      left -= take;
+      atLength = end;
+    }
+  }
+  if (!first.isEmpty() && left == 0.0 && index % 2 == 0 && pattern[(index + 1) % pattern.len] == 0.0) {
+    try outline(out, piece.asSlice(), false, pen);
+    piece.clear();
+  }
+  if (!first.isEmpty()) {
+    if let .Err(_) = piece.pushSlice(first.asSlice()) { return .Err(.Allocation); }
+  }
+  return outline(out, piece.asSlice(), startsOn, pen);
+}
+
+owned struct Buffers {
+  edges: Vec<Edge>,
+  piece: Vec<Edge>,
+  first: Vec<Edge>,
+}
+
+fn flush(buffers: &mut Buffers, out: &mut VectorPath, pen: Pen, style: &Stroke, closed: bool,
+  start: Point, drawn: bool, ignoreDashes: bool) -> Result<bool, GeometryError> {
+  if (buffers.edges.isEmpty()) {
+    if (drawn) return dotted(out, start, pen);
+    return .Ok(false);
+  }
+  if (ignoreDashes || style.dashArray().len == 0) {
+    try outline(out, buffers.edges.asSlice(), closed, pen);
+  } else {
+    try dashed(out, buffers.edges.asSlice(), closed, pen, style.dashArray(), style.dashOffset,
+      &mut buffers.piece, &mut buffers.first);
+  }
+  buffers.edges.clear();
+  return .Ok(true);
+}
+
+fn emit(buffers: &mut Buffers, path: &VectorPath, out: &mut VectorPath, pen: Pen,
+  style: &Stroke, ignoreDashes: bool) -> Result<bool, GeometryError> {
+  initial := out.verbList().len;
+  buffers.edges.clear();
+  verbs := path.verbList();
+  pts := path.pointList();
+  current := point(0.0, 0.0);
+  start := current;
+  drawn := false;
+  p: usize = 0;
+  for (i: usize = 0; i < verbs.len; i++) {
+    v := verbs[i];
+    if (v == MOVE || v == CLOSE) {
+      if (v == CLOSE && drawn) try straight(&mut buffers.edges, current, start);
+      try flush(buffers, out, pen, style, v == CLOSE, start, drawn, ignoreDashes);
+      if (v == MOVE) {
+        start = pts[p];
+        p++;
+      }
+      current = start;
+      drawn = false;
+    } else {
+      n: usize = v == LINE ? 1 : v == QUAD ? 2 : v == CUBIC ? 3 : 5;
+      if (v == LINE) try straight(&mut buffers.edges, current, pts[p]);
+      else try curved(&mut buffers.edges, current, pts[p..p + n], v, pen);
+      current = pts[p + n - 1];
+      drawn = true;
+      p += n;
+    }
+  }
+  try flush(buffers, out, pen, style, false, start, drawn, ignoreDashes);
+  return .Ok(out.verbList().len > initial);
+}
+
+fn affine(h: &Homography) -> Result<Transform, GeometryError> {
+  t := g.matrix(h.xx / h.ww, h.yx / h.ww, h.xy / h.ww, h.yy / h.ww, h.xw / h.ww, h.yw / h.ww);
+  if (!g.isFiniteTransform(t)) return .Err(.NumericLimit);
+  return .Ok(t);
+}
+
+// Bound the rounding work of each transformed coordinate, including
+// translation and products that cancel in the final point.
+fn checkedPoint(t: Transform, p: Point, tolerance: f64) -> Result<Point, GeometryError> {
+  u := m.abs(t.xx * p.x) + m.abs(t.xy * p.y) + m.abs(t.dx);
+  v := m.abs(t.yx * p.x) + m.abs(t.yy * p.y) + m.abs(t.dy);
+  if (!f64IsFinite(u) || !f64IsFinite(v)) return .Err(.NumericLimit);
+  if (m.max(u, v) * ROUND > tolerance * 0.015625) return .Err(.AccuracyLimit);
+  return .Ok(g.mapPoint(t, p));
+}
+
+fn padded(box: Rect, pad: f64) -> Result<StrokeBounds, GeometryError> {
+  box.xMin -= pad;
+  box.yMin -= pad;
+  box.xMax += pad;
+  box.yMax += pad;
+  if (!g.isValidRect(box)) return .Err(.NumericLimit);
+  return .Ok((StrokeBounds){ false, box });
+}
+
+pub owned struct Stroker {
+  buffers: Buffers,
+  scratch: VectorPath,
+}
+
+impl Stroker {
+  pub fn make(a: AllocRef) -> Self {
+    s: Self = {
+      { Vec<Edge>.new(a), Vec<Edge>.new(a), Vec<Edge>.new(a) }, VectorPath.make(a)
+    };
+    return s;
+  }
+
+  pub fn reserve(self: &mut Self, vertices: usize, dashes: usize) -> Result<bool, AllocError> {
+    try self.buffers.edges.reserve(vertices);
+    try self.buffers.piece.reserve(dashes);
+    return self.buffers.first.reserve(dashes);
+  }
+
+  pub fn stroke(self: &mut Self, path: &VectorPath, style: &Stroke, transform: Transform,
+    tolerance: f64, out: &mut VectorPath) -> Result<bool, GeometryError> {
+    if (!g.isFiniteTransform(transform)) return .Err(.InvalidInput);
+    scale := g.maxScale(transform);
+    pen := try prepare(path, style, scale, tolerance);
+    if (style.width == 0.0 || scale == 0.0) return .Ok(false);
+    added := try emit(&mut self.buffers, path, out, pen, style, false);
+    if (transform.xx != 1.0 || transform.yy != 1.0 || transform.yx != 0.0 || transform.xy != 0.0 ||
+      transform.dx != 0.0 || transform.dy != 0.0) {
+      points := out.pointList();
+      for (i: usize = 0; i < points.len; i++) try checkedPoint(transform, points[i], tolerance);
+    }
+    return .Ok(added);
+  }
+
+  // Transform the outline itself. The corners of its source bounding
+  // rectangle need not lie on the stroke and can overestimate its extent.
+  pub fn bounds(self: &mut Self, path: &VectorPath, style: &Stroke, transform: Transform,
+    tolerance: f64, ignoreDashes: bool) -> Result<StrokeBounds, GeometryError> {
+    if (!g.isFiniteTransform(transform)) return .Err(.InvalidInput);
+    pen := try prepare(path, style, g.maxScale(transform), tolerance);
+    if (style.width == 0.0) return .Ok((StrokeBounds){ .empty = true });
+    self.scratch.clear();
+    try emit(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes);
+    points := self.scratch.pointList();
+    if (points.len == 0) return .Ok((StrokeBounds){ .empty = true });
+    first := try checkedPoint(transform, points[0], tolerance);
+    box := g.rectAt(first.x, first.y, 0.0, 0.0);
+    for (i: usize = 1; i < points.len; i++) {
+      q := try checkedPoint(transform, points[i], tolerance);
+      box.xMin = m.min(box.xMin, q.x);
+      box.yMin = m.min(box.yMin, q.y);
+      box.xMax = m.max(box.xMax, q.x);
+      box.yMax = m.max(box.yMax, q.y);
+    }
+    return padded(box, tolerance * 0.5);
+  }
+
+  // Return a source-space outline. projective.fill applies the homography
+  // and clips the complete outline, including edges that cross w=0.
+  pub fn strokeProjective(self: &mut Self, path: &VectorPath, style: &Stroke, h: &Homography,
+    clip: Rect, tolerance: f64, out: &mut VectorPath) -> Result<bool, GeometryError> {
+    if (!h.isFinite() || !g.isValidRect(clip) || !f64IsFinite(tolerance) || !(tolerance > 0.0))
+      return .Err(.InvalidInput);
+    if (h.wx == 0.0 && h.wy == 0.0) {
+      if (h.ww <= 0.0) {
+        try prepare(path, style, 1.0, tolerance);
+        return .Ok(false);
+      }
+      return self.stroke(path, style, try affine(h), tolerance, out);
+    }
+    scale := try proj.strokeScale(h, clip, tolerance);
+    pen := try prepare(path, style, scale, tolerance);
+    if (style.width == 0.0 || g.isEmptyRect(clip)) return .Ok(false);
+    return emit(&mut self.buffers, path, out, pen, style, false);
+  }
+
+  // Refine against the actual outline, since a source rectangle can
+  // cross the eye plane even when every stroked edge lies in front.
+  pub fn boundsProjective(self: &mut Self, path: &VectorPath, style: &Stroke, h: &Homography,
+    tolerance: f64, ignoreDashes: bool) -> Result<StrokeBounds, GeometryError> {
+    if (!h.isFinite() || !f64IsFinite(tolerance) || !(tolerance > 0.0)) return .Err(.InvalidInput);
+    empty: StrokeBounds = { .empty = true };
+    budget := tolerance;
+    if (h.wx == 0.0 && h.wy == 0.0) {
+      if (h.ww <= 0.0) {
+        try prepare(path, style, 1.0, budget);
+        return .Ok(empty);
+      }
+      return self.bounds(path, style, try affine(h), tolerance, ignoreDashes);
+    }
+    for (iteration: u32 = 0; iteration < 64; iteration++) {
+      pen := try prepare(path, style, 1.0, budget);
+      if (style.width == 0.0) return .Ok(empty);
+      self.scratch.clear();
+      try emit(&mut self.buffers, path, &mut self.scratch, pen, style, ignoreDashes);
+      region := try proj.strokeRegion(&self.scratch, h, budget);
+      if (region.uncertain) {
+        budget *= 0.25;
+      } else {
+        if (region.empty) return .Ok(empty);
+        if (budget * region.scale <= tolerance * 0.0625) {
+          pad := tolerance * 0.25;
+          measured := try proj.bounds(&self.scratch, h, pad);
+          if (measured.empty) return .Ok(empty);
+          return padded(measured.bounds, pad);
+        }
+        budget = m.min(budget * 0.25, tolerance * 0.03125 / region.scale);
+      }
+      if (!(budget > 0.0)) return .Err(.AccuracyLimit);
+    }
+    return .Err(.AccuracyLimit);
+  }
+}
