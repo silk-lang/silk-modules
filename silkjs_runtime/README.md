@@ -249,13 +249,33 @@ SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_tests.sh
 - Async functions suspend at explicit awaits and resume on the microtask queue. Async generators serialize requests and drain outstanding operations after completion. Top-level await, for-await loops and delegation to async iterators still drive queued jobs synchronously while waiting. Unhandled rejection tracking, timer handles with ref/unref semantics, worker I/O and exact Node scheduling order remain incomplete. Filesystem callbacks schedule synchronous operations on the immediate queue.
 - Script entry variables are scoped to a compiled source unit. CommonJS dependencies are discovered ahead of time. Computed module requests, full CommonJS wrappers and ESM interoperation, export maps, import attributes, package type rules, entrypoint symlink behavior, loaders and network sources are incomplete. `import.meta.url` is the registered module identifier.
 - The byte APIs omit shared-memory concurrency and some typed-array prototype methods. DataView and typed-array prototypes, detached state, invalid arguments and type coercion differ in some cases. Full Web Streams backpressure, filesystem watchers, MIME utilities and most OS APIs are still missing. Error subclasses, object inspection, console formatting, stream interleaving and process environment mutation differ from Node. The VM retains JS objects and strings until explicit collection or teardown.
-- Package commands omit shared repository build caching and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, networking, crypto, Fetch, WebAssembly, native addons, application bytecode images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.
+- Package commands omit shared repository build caching and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, crypto, Fetch, WebAssembly, native addons, application bytecode images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.
 
 ## Embedding and packaging
 
 The [embedding examples](smoke/) exercise a minimal core and a host with WAMR and native services. Use `Runtime.setVariable` and `Runtime.setDirectory` before starting the VM. With disk access disabled, `Runtime.addFile` populates a virtual directory tree under the configured path. All three methods copy their inputs. The virtual directory is for file operations. Bundled module resolution still uses `MemoryModule`.
 
 Run `vel task check` in [silkjs](../silkjs/) to exercise the engine, package manager, external runtime host and CLI with both backends. `vel task check-capabilities` checks the [runtime package graph](capabilities/graph.md) independently.
+
+## Socket reactor
+
+The CLI and its workers enable TCP, Unix domain streams and UDP. Embedded
+hosts opt in with `Capabilities.network`. The JS bindings for
+[`net` and `dgram`](builtins/net.vel) load on first use. Each event loop
+owns [its descriptors](builtins/sockets.vel). It polls them with the next
+timer deadline, alternates socket and immediate callbacks when both are
+ready and retains callback roots until the handles close. Unreferenced
+sockets alone do not keep a CLI process alive.
+
+Run `sh network_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+with Node 24 to compare the original reactor test against Node. The local
+test also checks immediate queue fairness and empty UDP datagrams.
+Omit the directory for the local test alone.
+
+The socket layer targets Linux and macOS. Name lookups use the blocking
+system resolver. Multicast controls, descriptor adoption, abstract Unix
+addresses, cluster sharing and automatic fallback across IP families are
+still missing.
 
 ## Address conversion
 
