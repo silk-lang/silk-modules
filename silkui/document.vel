@@ -1,0 +1,307 @@
+// A document is opt-in. The host writes the same local cluster geometry
+// used by its text painter, in reading order. Moving a scrollport never
+// invalidates the geometry. IDs are checked against the tree generation.
+import silkui { Tree, NodeKind, UserSelect, NONE }
+import silkui.visual { Lines }
+import silkui.edit { previousGrapheme }
+import silkui.event as ev
+import std.text { eq }
+import std.text.segmentation { nextGrapheme }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub struct Position { pub node: u32, pub offset: usize }
+pub struct Range { pub anchor: Position, pub focus: Position }
+
+owned struct Run {
+  id: u32, generation: u64, breaks: u8,
+  lines: Lines,
+}
+
+fn selectMode(tree: &Tree, id: u32) -> UserSelect {
+  for (p := id; p != NONE;) {
+    n := match tree.view(p) { .Some(v) => v, .None => { return .None; } };
+    if (n.behavior.userSelect != .Auto) return n.behavior.userSelect;
+    if (n.behavior.role == .Button) return .None;
+    p = n.parent;
+  }
+  return .Text;
+}
+
+fn clamp(text: str, offset: usize) -> usize {
+  if (offset >= text.len) return text.len;
+  while (offset > 0 && (text[offset] & 192) == 128) offset--;
+  return offset;
+}
+
+fn digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
+fn word(s: str, i: usize) -> bool {
+  c := s[i];
+  if (c == '.') return i != 0 && i+1 < s.len && digit(s[i-1]) && digit(s[i+1]);
+  return digit(c) || c == '_' || c >= 128 || ((c | 32) >= 'a' && (c | 32) <= 'z');
+}
+
+pub owned struct Document {
+  alloc: AllocRef,
+  runs: Vec<Run>,
+  count: usize,
+  selected: Range,
+  start: Position, end: Position,
+  aGeneration: u64, fGeneration: u64,
+  pub dragging: bool,
+  clicks: u32,
+  terminal: bool,
+  preferredX: f32,
+  vertical: bool,
+  pub mac: bool,
+}
+
+impl Document {
+  pub fn make(a: AllocRef) -> Self {
+    doc: Self = { .alloc=a, .runs=Vec<Run>.new(a) };
+    doc.clear();
+    return doc;
+  }
+
+  pub fn enabled(self: &Self) -> bool { return self.count != 0; }
+  pub fn beginLayout(self: &mut Self) { self.count = 0; }
+  pub fn add(self: &mut Self, tree: &Tree, id: u32, breaks: u8) -> Result<&mut Lines,AllocError> {
+    n := match tree.view(id) { .Some(v) => v, .None => { return .Err(.InvalidLayout); } };
+    if (n.kind != .Text) return .Err(.InvalidLayout);
+    i := self.count;
+    if (i == self.runs.len()) {
+      run: Run = { .lines=Lines.make(self.alloc) };
+      try self.runs.push(run);
+    }
+    self.count++;
+    r := &mut self.runs.asMutSlice()[i];
+    r.id = id;
+    r.generation = n.generation;
+    r.breaks = breaks;
+    r.lines.clear();
+    return .Ok(&mut r.lines);
+  }
+
+  pub fn clear(self: &mut Self) {
+    self.dragging = false;
+    self.selected.anchor.node = NONE;
+    self.selected.focus.node = NONE;
+  }
+
+  fn index(self: &Self, id: u32) -> usize {
+    for (i: usize = 0; i < self.count; i++) if (self.runs.asSlice()[i].id == id) return i;
+    return self.count;
+  }
+
+  fn current(self: &Self, tree: &Tree, pos: Position, generation: u64) -> Option<Position> {
+    n := match tree.view(pos.node) { .Some(v) => v, .None => { return .None; } };
+    if (n.generation != generation || !tree.within(pos.node,tree.root())) return .None;
+    return .Some({pos.node,clamp(n.value,pos.offset)});
+  }
+
+  pub fn selection(self: &Self, tree: &Tree) -> Option<Range> {
+    a := match self.current(tree,self.selected.anchor,self.aGeneration) { .Some(v) => v, .None => { return .None; } };
+    f := match self.current(tree,self.selected.focus,self.fGeneration) { .Some(v) => v, .None => { return .None; } };
+    return .Some({a,f});
+  }
+
+  pub fn select(self: &mut Self, tree: &Tree, range: Range) -> bool {
+    a := self.index(range.anchor.node);
+    f := self.index(range.focus.node);
+    if (a == self.count || f == self.count) return false;
+    ag := self.runs.asSlice()[a].generation;
+    fg := self.runs.asSlice()[f].generation;
+    anchor := match self.current(tree,range.anchor,ag) { .Some(v) => v, .None => { return false; } };
+    focus := match self.current(tree,range.focus,fg) { .Some(v) => v, .None => { return false; } };
+    self.aGeneration = ag;
+    self.fGeneration = fg;
+    self.selected = {anchor,focus};
+    self.terminal = false;
+    return true;
+  }
+
+  fn before(self: &Self, a: Position, b: Position) -> bool {
+    return a.node == b.node ? a.offset < b.offset : self.index(a.node) < self.index(b.node);
+  }
+
+  pub fn copy(self: &Self, tree: &Tree, out: &mut ByteBuf) -> Result<bool,AllocError> {
+    range := match self.selection(tree) { .Some(v) => v, .None => { return .Ok(false); } };
+    forward := self.before(range.anchor,range.focus);
+    first := forward ? range.anchor : range.focus;
+    last := forward ? range.focus : range.anchor;
+    lo := self.index(first.node);
+    hi := self.index(last.node);
+    if (lo == self.count || hi == self.count) return .Ok(false);
+    initial := out.len();
+    for (i := lo; i <= hi; i++) {
+      run := &self.runs.asSlice()[i];
+      n := match tree.view(run.id) { .Some(v) => v, .None => { continue; } };
+      if (n.generation != run.generation || !tree.within(run.id,tree.root()) || selectMode(tree,run.id) == .None) continue;
+      start := i == lo ? first.offset : 0;
+      end := i == hi ? last.offset : n.value.len;
+      if (end > start) try out.pushStr(n.value[start..end]);
+      if (i != hi || self.terminal) for (j: u8=0; j<run.breaks; j++) try out.pushStr("\n");
+    }
+    return .Ok(out.len() > initial);
+  }
+
+  // A drag may leave the text box. Choose the closest line and clamp
+  // past either end of the document. Presses require a real text hit.
+  fn hit(self: &Self, tree: &Tree, target: u32, x: f32, y: f32, drag: bool) -> Option<Position> {
+    best: f32 = 1e30;
+    point: Position = {NONE,0};
+    for (i: usize=0; i<self.count; i++) {
+      run := &self.runs.asSlice()[i];
+      if (!drag && run.id != target) continue;
+      n := match tree.view(run.id) { .Some(v) => v, .None => { continue; } };
+      if (n.generation != run.generation || !run.lines.valid(n.valueVersion) || selectMode(tree,run.id) == .None) continue;
+      b := match tree.bounds(run.id) { .Some(v) => v, .None => { continue; } };
+      dx := x < b.x ? b.x-x : (x > b.x+b.width ? x-b.x-b.width : 0);
+      dy := y < b.y ? b.y-y : (y > b.y+b.height ? y-b.y-b.height : 0);
+      d := dx*dx+dy*dy;
+      if (d >= best) continue;
+      best = d;
+      at := y < b.y ? 0 : (y >= b.y+b.height ? n.value.len : run.lines.hit(x-b.x,y-b.y));
+      point = {run.id,clamp(n.value,at)};
+      if (best == 0) break;
+    }
+    if (point.node == NONE) return .None;
+    return .Some(point);
+  }
+
+  pub fn pointer(self: &mut Self, tree: &Tree, target: u32, x: f32, y: f32, clicks: u32,
+      shift: bool, drag: bool) -> bool {
+    if (drag && !self.dragging) return false;
+    at := match self.hit(tree,target,x,y,drag) {
+      .Some(v) => v, .None => { if (!drag) self.clear(); return false; },
+    };
+    n := match tree.view(at.node) { .Some(v) => v, .None => { return false; } };
+    lo := at;
+    hi := at;
+    if (!drag) self.clicks = clicks;
+    if (self.clicks >= 3 || selectMode(tree,at.node) == .All) {
+      lo.offset = 0;
+      hi.offset = n.value.len;
+    } else if (self.clicks == 2 && n.value.len != 0) {
+      i := at.offset == n.value.len ? at.offset-1 : at.offset;
+      lo.offset = i;
+      hi.offset = i+1;
+      if (word(n.value,i)) {
+        while (lo.offset>0 && word(n.value,lo.offset-1)) lo.offset--;
+        while (hi.offset<n.value.len && word(n.value,hi.offset)) hi.offset++;
+      }
+    }
+    if (!drag) {
+      self.vertical = false;
+      self.start = lo;
+      self.end = hi;
+      if (shift) {
+        if let .Some(old) = self.selection(tree) {
+          fixed := old.anchor;
+          if (self.mac && old.anchor.node == at.node && old.focus.node == at.node) {
+            da := at.offset > old.anchor.offset ? at.offset-old.anchor.offset : old.anchor.offset-at.offset;
+            df := at.offset > old.focus.offset ? at.offset-old.focus.offset : old.focus.offset-at.offset;
+            if (da < df) fixed = old.focus;
+          }
+          self.start = fixed;
+          self.end = fixed;
+        }
+      }
+      self.dragging = true;
+    }
+    backward := self.before(lo,self.start);
+    result: Range = {backward ? self.end : self.start, backward ? lo : hi};
+    if (!self.select(tree,result)) return false;
+    self.terminal = self.clicks >= 3;
+    return true;
+  }
+
+  fn edge(self: &Self, tree: &Tree, start: usize, down: bool, scope: u32) -> Option<Position> {
+    pos := start;
+    while (pos < self.count) {
+      run := &self.runs.asSlice()[pos];
+      if (tree.within(run.id,scope) && selectMode(tree,run.id) != .None) {
+        if let .Some(n) = tree.view(run.id) {
+          if (n.generation == run.generation) return .Some({run.id,down ? 0 : n.value.len});
+        }
+      }
+      if (!down && pos == 0) break;
+      pos = down ? pos+1 : pos-1;
+    }
+    return .None;
+  }
+
+  pub fn selectAll(self: &mut Self, tree: &Tree) -> bool {
+    if (self.count == 0) return false;
+    scope := tree.root();
+    for (p := tree.focused(); p != NONE;) {
+      n := match tree.view(p) { .Some(v) => v, .None => { return false; } };
+      if (n.behavior.userSelect == .Contain) { scope=p; break; }
+      p=n.parent;
+    }
+    start := match self.edge(tree,0,true,scope) { .Some(v) => v, .None => { return false; } };
+    end := match self.edge(tree,self.count-1,false,scope) { .Some(v) => v, .None => { return false; } };
+    if (!self.select(tree,{start,end})) return false;
+    self.terminal = scope == tree.root();
+    self.vertical = false;
+    return true;
+  }
+
+  pub fn extend(self: &mut Self, tree: &Tree, key: str, modifiers: u32) -> bool {
+    if ((modifiers & ev.MOD_SHIFT) == 0) return false;
+    range := match self.selection(tree) { .Some(v) => v, .None => { return false; } };
+    pos := range.focus;
+    i := self.index(pos.node);
+    if (i == self.count) return false;
+    n := match tree.view(pos.node) { .Some(v) => v, .None => { return false; } };
+    text := n.value;
+    run := &self.runs.asSlice()[i];
+    ctrl := (modifiers & ev.MOD_CONTROL) != 0;
+    right := eq(key,"ArrowRight");
+    down := eq(key,"ArrowDown");
+    end := eq(key,"End");
+    vertical := down || eq(key,"ArrowUp");
+    terminal := false;
+    cross := false;
+    if (right || eq(key,"ArrowLeft")) {
+      if ((right && pos.offset == text.len) || (!right && pos.offset == 0)) {
+        cross = true;
+        down = right;
+      } else if (ctrl) {
+        if (right) {
+          while (pos.offset < text.len && !word(text,pos.offset)) pos.offset++;
+          while (pos.offset < text.len && word(text,pos.offset)) pos.offset++;
+        } else {
+          while (pos.offset > 0 && !word(text,pos.offset-1)) pos.offset--;
+          while (pos.offset > 0 && word(text,pos.offset-1)) pos.offset--;
+        }
+      } else pos.offset = right ? nextGrapheme(text,pos.offset) : previousGrapheme(text,pos.offset);
+    } else if (end || eq(key,"Home")) {
+      if (ctrl) {
+        pos = match self.edge(tree,end ? self.count-1 : 0,!end,tree.root()) { .Some(v) => v, .None => { return false; } };
+        terminal = end;
+      } else {
+        span := run.lines.span(pos.offset);
+        pos.offset = end ? span.end : span.start;
+      }
+    } else if (vertical) {
+      caret := run.lines.caret(pos.offset);
+      if (!self.vertical) self.preferredX = caret.x;
+      line := run.lines.span(pos.offset);
+      offset := run.lines.hit(self.preferredX,caret.y+(down ? 1.5 : -0.5)*caret.height);
+      if (offset >= line.start && offset <= line.end) cross = true;
+      else pos.offset = offset;
+    } else return false;
+    if (cross) {
+      if (!down && i == 0) return false;
+      pos = match self.edge(tree,down ? i+1 : i-1,down,tree.root()) { .Some(v) => v, .None => { return false; } };
+      if (vertical) pos.offset = self.runs.asSlice()[self.index(pos.node)].lines.hit(self.preferredX,down ? 0 : 1e30);
+    }
+    if (!self.select(tree,{range.anchor,pos})) return false;
+    self.vertical = vertical;
+    self.terminal = terminal;
+    return true;
+  }
+}

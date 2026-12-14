@@ -164,3 +164,18 @@ A primary press implicitly captures movement and release. A plain click
 goes to the nearest common ancestor of the press and release targets.
 `Runtime.capture` establishes explicit capture, which also redirects the
 click and reports capture changes. Pass `NONE` to release capture.
+
+## Document selection
+
+For non-input text use `runtime.document`. Call `beginLayout()` and then
+`add(&tree, id, breaks)` for each text node in reading order. Pass the
+returned lines to `Paragraph.writeLines`, using the node's `valueVersion`
+as the revision, and coordinates local to the node. Set `breaks` to the
+number of newlines after a run when copying across its boundary. Refresh
+the runs after reshaping or changing their order. Scrolling reuses them.
+
+Selection endpoints are text node IDs and UTF-8 byte offsets. Paragraph
+and document end positions use the end of the last text run. The controller
+tracks trailing line breaks separately for copy. It handles drag, Shift
+selection, word and paragraph clicks, keyboard extension and copying to a
+host request. Set `document.mac` to move the nearer endpoint on Shift-click.
