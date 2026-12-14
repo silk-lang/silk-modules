@@ -42,6 +42,48 @@ export async function readBoxes(input) {
     return '';
   }
   document.body.replaceChildren();
+  document.fonts.clear();
+  // Calibrate independently of any comparison target. The DOM Range
+  // checks horizontal advances and a zero-height marker locates the
+  // baseline within an isolated line of text.
+  for (const [index,asset] of (input.fontAssets??[]).entries()) {
+    if (!asset) continue;
+    const font=input.fonts[index];
+    const face=new FontFace(asset.family,'url('+asset.dataUrl+')');
+    document.fonts.add(await face.load());
+    const sample=document.createElement('span');
+    sample.style.cssText='position:absolute;white-space:pre;line-height:normal;font-kerning:none;font-variant-ligatures:none';
+    sample.style.fontFamily=asset.family;
+    sample.style.fontSize=font.fontSize+'px';
+    // Chromium rounds the scaled advance internally. Keep the same
+    // independent 256-character calibration as the monospace observer.
+    sample.textContent='0'.repeat(256);
+    document.body.append(sample);
+    const spacing=font.fontSize/2-sample.getBoundingClientRect().width/256;
+    asset.spacing=spacing+'px';
+    sample.style.letterSpacing=asset.spacing;
+    sample.replaceChildren();
+    const text=document.createTextNode('0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz');
+    const marker=document.createElement('span');
+    marker.style.cssText='display:inline-block;width:0;height:0;vertical-align:baseline';
+    sample.append(text,marker);
+    const range=document.createRange();
+    range.selectNodeContents(text);
+    const bounds=range.getBoundingClientRect();
+    const baseline=marker.getBoundingClientRect().top;
+    const near=(a,b)=>Math.abs(a-b)<=0.02;
+    if (!near(baseline-bounds.top,font.ascent)||!near(bounds.bottom-baseline,font.descent))
+      throw new Error('Fixture font baseline mismatch for '+asset.family);
+    // Measure each advance from x=0. Subranges of a long text run
+    // accumulate fractional rounding when Chrome rasterizes 15360 UPEM.
+    for (const char of text.data) {
+      text.data=char;
+      range.selectNodeContents(text);
+      if (!near(range.getBoundingClientRect().width,font.fontSize/2))
+        throw new Error('Fixture font advance mismatch for '+asset.family+' '+char);
+    }
+    sample.remove();
+  }
   // Match the upstream observer's zero-font default. A missing fontKey
   // produces no ambient ascent, descent or leading on empty inlines.
   document.body.style.cssText='margin:0;display:flow-root';
@@ -143,22 +185,21 @@ export async function readBoxes(input) {
         if (!el.style.shapeOutside) return null;
         continue;
       }
+      if (name==='lineHeight' && n.style.fontKey) continue;
       if (name==='fontKey') {
-        const font=input.fonts?.[v-1];
-        if (!font || !CSS.supports('font-size-adjust','ch-width 0.5')) return null;
-        el.style.fontFamily='monospace';
+        const font=input.fonts?.[v-1],asset=input.fontAssets?.[v-1];
+        if (!font || (!asset && font.fontSize)) return null;
+        if (asset) {
+          el.style.fontFamily=asset.family;
+          el.style.letterSpacing=asset.spacing;
+        }
         el.style.fontSize=font.fontSize+'px';
-        el.style.fontSizeAdjust='ch-width 0.5';
-        // Chromium rounds the adjusted font size. Measure that rounding
-        // on a long monospace sample before applying the half-em advance.
-        const sample=document.createElement('span');
-        sample.style.cssText='position:absolute;white-space:pre;font-family:monospace;font-size-adjust:ch-width 0.5';
-        sample.style.fontSize=el.style.fontSize;
-        sample.textContent='0'.repeat(256);
-        document.body.append(sample);
-        el.style.letterSpacing=(font.fontSize/2-sample.getBoundingClientRect().width/256)+'px';
-        sample.remove();
-        el.style.lineHeight=(n.style.lineHeight??(font.ascent+font.descent+font.lineGap))+'px';
+        el.style.fontSynthesis='none';
+        el.style.fontKerning='none';
+        el.style.fontVariantLigatures='none';
+        const height=n.style.lineHeight??'normal';
+        el.style.lineHeight=(height==='normal'?font.ascent+font.descent+font.lineGap:
+          typeof height==='number'?height*font.fontSize:height.length)+'px';
         continue;
       }
       if (name==='aspectRatio') {
