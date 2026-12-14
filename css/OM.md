@@ -39,3 +39,25 @@ All stores borrow source strings and backing arrays. Keep them alive for the lif
 ## Limits
 
 Property validation is partial. Thirteen pair and box shorthands expand into individual entries. Others remain authored values. Serialization preserves most source spelling. Rule insertion checks structure and leaves selector matching to the cascade. Nested rule mutation, specialized at-rule objects, document bindings, automatic owner updates and asynchronous scheduling remain outside this API. Typed values lack computed-style bindings, image and transform objects, a persistent math expression tree and general symbolic simplification. Numeric constructors limit magnitudes to 10¹⁰⁰.
+
+## Geometry and views
+
+The `css_geometry` package supplies DOM points, signed rectangles, quads
+and column-major 4×4 matrices. `DOMMatrix.parse` composes CSS transform
+functions and rejects lengths that require a font or reference box.
+`transformPoint` preserves the homogeneous coordinate. Only view-space
+conversion divides by w. `serialize` writes into caller storage and rejects
+non-finite coefficients. A 512-byte buffer is sufficient for a 3D matrix.
+`DOMRectList` borrows the rectangle slice for its lifetime.
+
+`css_numeric` exposes the numeric operations used by the matrix parser and
+Typed OM. Unit values and matrices share binary64 shortest formatting
+with the JavaScript engine. The existing `css.numeric` import remains valid.
+
+`css.view` provides CSSOM visibility and scroll queries, document routing,
+rectangle aggregation and a `GeometryHost` interface. Implement its node,
+fragment, origin and viewport queries using one stable layout snapshot.
+`getBoxQuads` requires room for all fragments and leaves the output
+untouched on errors. Conversions check every document up to the common
+container. Cyclic parent paths return `InvalidHierarchy`. See
+[the host fixture](view_tests.vel) and [matrix examples](geometry_tests.vel).
