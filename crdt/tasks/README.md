@@ -56,6 +56,7 @@ following from the Vel modules checkout.
 export CRDT_SILK_SERVER="$PWD/../modules/build/x86_64-unknown-linux-gnu/release/crdt-server"
 vel task crdt loopback both --pinned
 python3 crdt/tasks/bench_server.py --rounds 7
+python3 crdt/tasks/bench_server.py --rounds 7 --shared
 ```
 
 [The server benchmark](bench_server.py) uses the binaries from the
@@ -66,6 +67,13 @@ clients on separate documents, then verifies complete replay and row count.
 It includes startup and shutdown. It excludes Python client CPU and time
 spent waiting for disk or network service. Use `--count` to change the
 number of edits per client. Python's POSIX `resource` module is required.
+
+With `--shared`, four actor chains write the same map key in a single
+document. Each wave starts from the preceding frontier. The check verifies
+that concurrent replies describe a consistent prefix order, a full pull
+reproduces that order, and every persisted position holds exactly the
+acknowledged packet. Separate-document and shared-document timings measure
+different response sizes, so compare implementations within each workload.
 
 The optional benchmark checks all six [seeded workloads](../../crdt_sync/README.md)
 at the upstream default size of 20,000 characters. Timings depend on system load.
