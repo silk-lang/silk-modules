@@ -10,6 +10,14 @@ Use [Path](path.vel) to retain absolute segments, or pass the segment slice from
 
 The six geometry test files cover all 67 named tests from the pinned Silk package, including malformed input, extreme scales, transformed curve extrema, and marker placement.
 
+## Projective paths and lengths
+
+[VectorPath](vector_path.vel) stores separate verb and coordinate arrays. Use this representation for center-defined elliptical arcs with oblique axes or a sweep of more than one turn. [Projective fills](projective.vel) append coverage lines after clipping in homogeneous coordinates. `Homography.fromMatrix` restricts a CSS transform to the source plane. The sign of its homogeneous component affects visibility.
+
+[Path metrics](path_metric.vel) measures centerline length before clipping, including explicit closing edges. Use `measureLength` for an SVG segment slice and `measureVectorLength` for a vector path. The corresponding `InSpace` functions accept a homography. Supply an absolute tolerance. Successful results report an estimate and an error bound. Check for `InvalidInput`, `NumericLimit` and `AccuracyLimit` instead of treating a failed measurement as zero.
+
+The [length benchmark](path_metric_bench.vel) verifies each batch against a known length. The [projective](projective_tests.vel) and [length](path_metric_tests.vel) suites cover 24 and 9 upstream tests respectively.
+
 ## Draw and encode
 
 ```vel
@@ -29,7 +37,7 @@ fn main() -> i32 {
 
 All pixel APIs share row-major premultiplied `0xRRGGBBAA` words. The numeric value is independent of host byte order. The `flood` color and the input to `premultiply` use straight alpha. Images must have positive dimensions and at most 2²⁶ pixels.
 
-- [Geometry](geometry.vel) uses `f64`, closed rectangles and column vectors. `multiply(a,b)` applies `b` first. Rotation takes degrees. `inverse` normalizes each row before computing the determinant. `viewport` supports meet, slice and stretch with fractional anchors. An empty intersection returns `.None` while a shared edge keeps its position.
+- [Geometry](geometry.vel) uses `f64`, closed rectangles and column vectors. `multiply(a,b)` applies `b` first. `rotate` takes degrees. `inverse` normalizes each row before computing the determinant. `viewport` supports meet, slice and stretch with fractional anchors. An empty intersection returns `.None` while a shared edge keeps its position.
 - [Bounds](bounds.vel) finds quadratic and cubic Bézier extrema after transforming the controls. Ellipse bounds use the two transformed radii. These functions accept singular transforms and return `.None` for invalid or unrepresentable bounds.
 - [Math](math.vel) supplies paired sine/cosine, atan2, square root and scaled length for geometry. Trigonometric functions take radians. Reduce large degree values with `radians` before calling them. These approximations target graphics precision, including a binary64 period reduction for very large radian arguments.
 - [Compositing](color.vel) includes exact nearest-byte opacity, source-over and the Porter-Duff source operators. [Filters](filter.vel) cover rectangular flood, translation, custom 4×5 color matrices, saturation, hue rotation, luminance-to-alpha, erosion, dilation and Gaussian blur. Filters infer height from length and width. A flood clears pixels outside its half-open rectangle. Morphology and blur work in place with a separate scratch slice of at least `max(width,height)` words. Pixels beyond image boundaries are transparent. Blur uses a quantized Gaussian below σ=2 and three sliding box passes above it. Supported σ ranges from 0 to 1,000,000.
