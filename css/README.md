@@ -266,3 +266,20 @@ retain tokens. To avoid parsing a contextual color on every change, call
 `ColorProgram.compile(value.text, ops)` once, then `evaluate(current)` for
 each new current color. The program borrows only its operation array and
 folds constant mixes. See the [round-trip examples](program_tests.vel).
+
+## Computed property values
+
+Use `dimension(source, &context)` to retain percentages as fractions,
+including sums such as `calc(10px + 50%)`. `fromDimension` converts
+simple dimensions back to [written values](../css_properties/). Use
+`sizeIn` or `edge` with a caller-owned `Bounds` for comparisons that
+depend on an unknown percentage basis. Each bounds table holds up to
+three pairs of limits. Unrepresentable expressions return `None`.
+[Tests](bounds_tests.vel) compare deferred and eager evaluation.
+
+The length parser also evaluates `round`, `rem`, `mod`, `hypot`, `abs`
+and `sign`. Resolve the basis before applying a stepped operation to a
+percentage. `lineHeight` preserves unitless multiples. `blur` accepts
+one radius, and `fill` accepts a solid color or a linear gradient with
+an explicit angle and two colors. The [layout bridge](box.vel) keeps
+display, alignment and scrollbar settings separate from these values.

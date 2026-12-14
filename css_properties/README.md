@@ -38,3 +38,14 @@ See [conversion checks](../css/text_value_tests.vel) and
 The code is derived from [Silk CSS](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules).
 The small forwarding files under `css_properties/` let checkout-root
 and package builds share the implementations.
+
+## Writing values
+
+`Written` represents borrowed text, numbers, lengths, percentages,
+colors, sequences, functions and arithmetic expressions. Its percentage
+uses the authored number, so `Written.Percent(50)` means 50%.
+`writeNumber`, `writeValue` and `writeDeclaration` return the number of
+bytes written to a caller buffer. On failure the buffer may hold a prefix.
+Numbers use at most six fractional digits and half-even rounding.
+Text and unit suffixes are emitted verbatim. Validate untrusted input
+before using these helpers. The recursion limit is 128.
