@@ -160,7 +160,7 @@ bash pm_tests.sh
 
 [pm_tests.sh](pm_tests.sh) takes an optional absolute path to the executable. It uses Python 3 to generate a temporary offline cache and trusted package fixtures adapted from [package-manager-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/package-manager-smoke.cjs). It checks exact manifest edits, lockfile reuse without metadata, stale and missing lock failures, failed adds, isolated dependency loading, nested workspaces, filtered installs, script ordering, node fallback and child exit status. It never requests a registry.
 
-For an optional differential run with the pinned checkout and Node installed, use the following command. The script executes every trusted file named in [the engine fixture list](../silkjs/runtime-fixtures.txt). On Linux x86-64 all 45 scripts matched the output of Node 24.19.0 with both optimized CLI builds. The embedded runtime and CLI smoke checks passed on both backends at `-O0` and `-O3`.
+For an optional differential run with the pinned checkout and Node installed, use the following command. The script executes every trusted file named in [the engine fixture list](../silkjs/runtime-fixtures.txt). On Linux x86-64 all 84 scripts matched the output of Node 24.19.0 with both optimized CLI builds. The embedded runtime and CLI smoke checks passed on both backends at `-O0` and `-O3`.
 
 ```sh
 SILKJS_PCRE2=1 SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_tests.sh
