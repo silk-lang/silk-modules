@@ -44,6 +44,13 @@ It does not induce a physical GPU failure.
   for nodes that can move during a gesture. Use `pushBytes`, `pushPath`
   or `pushInstances` to allocate pooled data. Pool ranges stay valid until
   the next clear. The arenas retain capacity across builds.
+* Use `InstancesSpec.make(count)` for repeated geometry, material and
+  transform lists. `tree.instances(spec)` copies the rows into the arena.
+  Geometry and material lists repeat independently. A missing matrix
+  defaults to identity. `instancesWithWriter` gives the writer reusable,
+  zeroed storage for 16 floats per transform. The node keeps the supplied
+  generation for host-side tracking. Reconciliation still evaluates the
+  batch on each rebuild.
 * `ReconciledFrame` composes parent transforms in insertion order. It
   accepts perspective or orthographic cameras, point and directional
   lights, post effects, primitive and instanced meshes, text, extruded SVG
@@ -66,8 +73,8 @@ It does not induce a physical GPU failure.
 [FullscreenScene](examples/fullscreen_scene.vel) ports the orbiting torus,
 satellite, shaped label, light, bloom, AgX, drag, wheel and click controls.
 [Poster](examples/kinetic_poster.vel) uses the upstream halftone wave and
-edition switch with 20 × 12 dots. The SK3D frame limit of 256 meshes
-precludes the original 24 × 12 dots plus foreground layers. A frame
+edition switch with the original 24 × 12 dot layout. Native scenes have
+room for 296 meshes. The SK3D v1 packet limit stays at 256. A frame
 supports 24 point lights and eight combined text, SVG and path slots.
 Text uses one loaded face, weight, depth and bevel. SVG uses secure static
 geometry and one material. The engine's shadow and post filters apply.

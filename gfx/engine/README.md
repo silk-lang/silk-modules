@@ -4,7 +4,9 @@ Use a path dependency on `gfx/engine`. The [example manifest](example/vel.toml) 
 
 ## Frames
 
-Create a `Frame` with `Frame.make()`. Call `frame.decode(bytes,false)` for a complete SK3D v1 frame. The decoder reads little-endian bytes without alignment requirements. It checks all records before mutating the frame, so malformed updates leave the previous scene intact. The frame holds up to 256 primitive meshes and 24 point lights with optional visible spheres. Mesh order follows the wire format with sphere, box, plane, torus, cylinder and cone at indices 0 through 5. Text geometry uses wire kind 6 and a zero-based slot in 0 through 7. A missing slot returns `PacketError.TextSlot`.
+Create a `Frame` with `Frame.make()`. Native callers can populate up to `MAX_SCENE_MESHES` (296) entries with `setInstance`. SK3D v1 keeps `MAX_MESHES` (256) and its existing maximum packet size. A native scene above that limit cannot be reused by a retained packet. The larger native arrays reserve 40 additional instance records in CPU and GPU storage. Uploads still use only the active records.
+
+Call `frame.decode(bytes,false)` for a complete SK3D v1 frame. The decoder reads little-endian bytes without alignment requirements. It checks all records before mutating the frame, so malformed updates leave the previous scene intact. The frame holds up to 256 primitive meshes and 24 point lights with optional visible spheres. Mesh order follows the wire format with sphere, box, plane, torus, cylinder and cone at indices 0 through 5. Text geometry uses wire kind 6 and a zero-based slot in 0 through 7. A missing slot returns `PacketError.TextSlot`.
 
 Use `frame.decode(bytes,true)` for a camera and light update with zero mesh records. It preserves current meshes and replaces light markers. For manual edits, call `setInstance` to update the draw list input and the packed shader data together. Appending a mesh requires room and no active markers. Use `pickNdc(x,y)` with normalized coordinates or `pick(ray)` to return the closest mesh and world point. The primitive raycaster uses analytic spheres and local bounds for other shapes. It ignores light markers.
 
