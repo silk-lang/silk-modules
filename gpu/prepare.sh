@@ -17,12 +17,12 @@ if [ ! -f "$archive" ]; then
 fi
 echo "$hash  $archive" | sha256sum -c
 tar -xzf "$archive" --strip-components=1 -C "$d/dawn"
-for file in abi callbacks; do
+for file in abi callbacks extensions; do
   "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$d/dawn/include" -c "gpu/webgpu/sys/$file.c" -o "$d/$file.o"
 done
 # Bind internal Dawn calls locally, as in the upstream static link. The
 # exported WebGPU entry points remain available through dlsym.
-"${CXX:-c++}" -shared -o "$d/libvel_dawn.so.tmp" "$d/abi.o" "$d/callbacks.o" \
+"${CXX:-c++}" -shared -o "$d/libvel_dawn.so.tmp" "$d/abi.o" "$d/callbacks.o" "$d/extensions.o" \
   -Wl,--whole-archive "$d/dawn/lib64/libwebgpu_dawn.a" -Wl,--no-whole-archive \
   -pthread -ldl -Wl,-z,defs,-Bsymbolic-functions
 mv "$d/libvel_dawn.so.tmp" "$d/libvel_dawn.so"

@@ -76,3 +76,38 @@ own allocator in place of the test heap. Run `sh gpu/check_host.sh` from
 the repository root with Vel, wasm-ld and Node on PATH. It tests both
 wasm32 backends for alignment, independent payloads, zero-sized requests,
 overflow, allocation failures and storage reuse.
+
+## Device features and shared textures
+
+Use `Device.openConfigured(a, library, backend, features, directory)` to
+require an array of feature IDs and supply Dawn's cache directory. An
+empty path disables the application cache. The native cache creates its
+directory on demand, so give it a stable writable path. Use
+`hasFeature(id)` for the adapter and `enabled(id)` for the device.
+`strictShader(wgsl)` opts into strict math for one shader on a device
+created with `shared.FEATURE_SHADER_COMPILATION_OPTIONS`.
+
+For external memory, import a DMA-BUF, opaque file descriptor, DXGI
+shared handle or IOSurface after requesting the appropriate feature.
+These unsafe imports require the caller to supply live platform handles
+and matching native metadata. The external API is resolved on first
+use. Call `sharedProperties(memory)` to inspect format, usage and size,
+then `sharedTexture(memory, label)` to get a normal texture handle.
+
+Bracket queue access with `beginAccess` and `endAccess`. Pass
+`initialized = false` for newly allocated contents. The returned
+`AccessEnd` includes up to eight fences, their signal values and
+optional Vulkan layouts. Keep these handles alive until the next device
+imports them with `importFenceFrom` and calls `beginAccessAfter` with
+matching slices of length `count`. Exported native handles are borrowed
+from the producer. Release the resources through the usual device
+stack once both sides have finished.
+
+The [native tests](tests/main.vel) open two cached pipelines, exercise
+feature negotiation and reject malformed sharing descriptors. On macOS
+they instead request `shared.imageFeatures()` on two Metal devices and
+check both rows of a 4×2 IOSurface after a producer-to-consumer transfer.
+Run `vel run --target tests -O3` from `gpu/webgpu/tests` after preparing
+the library. The Metal and Windows entry points have been cross-compiled
+for arm64 and x86-64 respectively. Runtime coverage here uses software
+Vulkan, which lacks positive external memory and strict shader support.

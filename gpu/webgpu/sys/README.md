@@ -10,3 +10,11 @@ Use `compatible(&lib)` and `load(&lib,&mut api)` on the library produced by [pre
 python3 gpu/webgpu/sys/generate.py ../modules/lib/native/modules/gpu/webgpu/sys/abi/generated_schema.json
 sh gpu/prepare.sh
 ```
+
+[extensions.c](extensions.c) adapts the native extensions in Silk's
+`gpu/webgpu/sys/native/callbacks.c` at f87d6157. It supplies chained
+descriptors for strict shaders, a disk cache, external texture memory
+and fences, and native IOSurface operations on macOS. These extensions
+are outside the generated WebGPU schema. String-view arguments use
+addresses across the ABI boundary. Rebuild the library after changing
+the bridge or updating the pinned headers.

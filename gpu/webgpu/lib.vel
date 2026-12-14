@@ -1,5 +1,9 @@
 // Native WebGPU device and command recording. All resources are owned by
 // the device. Handles use generations so stale IDs cannot alias new slots.
+pub import shared_texture as shared
+pub import shared_texture { BeginAccess, DmaBufDescriptor, DmaBufPlane, OpaqueFdDescriptor,
+  SharedTextureProperties, FenceExport }
+pub import host_memory
 import webgpu_sys as sys {
   Api, WGPUBlendComponent, WGPUBlendState, WGPUCommandEncoderDescriptor, WGPUCommandBufferDescriptor, WGPUChainedStruct, WGPUAdapterInfo, WGPUSurfaceSourceXlibWindow, WGPUSurfaceDescriptor,
   WGPUSurfaceCapabilities, WGPUSurfaceConfiguration, WGPUSurfaceTexture, WGPUInstanceDescriptor, WGPURequestAdapterOptions, WGPUDeviceDescriptor,
@@ -34,7 +38,7 @@ impl Handle {
   pub fn present(self: &Self) -> bool { return self.generation != 0; }
 }
 
-enum Kind { Buffer, Texture, View, Sampler, Shader, Pipeline, Compute, Group, Surface }
+enum Kind { Buffer, Texture, View, Sampler, Shader, Pipeline, Compute, Group, Surface, SharedMemory, Fence, Image }
 
 struct Resource {
   kind: Kind,
@@ -66,6 +70,7 @@ struct Callbacks {
 
 pub owned struct Device {
   library: DynamicLib,
+  external: shared.Api,
   api: Api,
   instance: *void,
   adapter: *void,
@@ -110,6 +115,16 @@ impl Drop for Device {
 
 impl Device {
   pub fn open(a: AllocRef, path: str, backend: u32) -> Result<Self,GpuError> {
+    empty: &[u32] = {};
+    return Self.openConfigured(a,path,backend,empty,"");
+  }
+
+  // Optional native features and persistent Dawn pipeline cache. An empty
+  // directory leaves caching to the driver and requires no extension symbols.
+  pub fn openConfigured(a: AllocRef,path: str,backend: u32,features: &[u32],directory: str)
+      -> Result<Self,GpuError> {
+    if (directory.len > 4000) return .Err(.InvalidRange);
+    for (i: usize = 0; i < directory.len; i++) if (directory[i] == 0) return .Err(.InvalidRange);
     lib := match DynamicLib.open(a,path,RTLD_NOW) {
       .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary); }
     };
@@ -139,11 +154,11 @@ impl Device {
     if (instance == nullptr) return .Err(.NoInstance);
     gpu: Device = { .library = lib, .api = api, .instance = instance, .callbacks = c,
       .alloc = a, .requests = Vec<PipelineJob>.new(a), .resources = Vec<Resource>.new(a) };
-    try gpu.connect(backend);
+    try gpu.connect(backend,features,directory);
     return .Ok(gpu);
   }
 
-  fn connect(self: &mut Self, backend: u32) -> Result<bool,GpuError> {
+  fn connect(self: &mut Self, backend: u32, features: &[u32], directory: str) -> Result<bool,GpuError> {
     options: WGPURequestAdapterOptions = { .backendType = backend, .featureLevel = sys.WGPUFeatureLevel_Core };
     adapterCb := self.callbacks.adapter;
     adapterCb.userdata1 = unsafe { (*u8)&mut self.result };
@@ -168,6 +183,21 @@ impl Device {
     self.closeMailbox = match self.library.symbolCStr("velCloseMailbox\0") {
       .Some(p) => unsafe { (*fn(*void,*void,u64) -> void)p }, .None => { return .Err(.Incompatible); }
     };
+    if (features.len != 0) {
+      for (i: usize = 0; i < features.len; i++) {
+        if (!self.hasFeature(features[i])) return .Err(.NoDevice);
+      }
+      descriptor.requiredFeatures = features.ptr;
+      descriptor.requiredFeatureCount = features.len;
+    }
+    if (directory.len != 0) {
+      chain := match self.library.symbolCStr("velWebgpuCacheChain\0") {
+        .Some(p)=>unsafe { (*fn(*const u8,usize)->*WGPUChainedStruct)p },
+        .None=>{return .Err(.Incompatible);},
+      };
+      descriptor.nextInChain = unsafe { chain(directory.ptr,directory.len) };
+      if (descriptor.nextInChain == nullptr) return .Err(.Allocation);
+    }
     self.mailbox = unsafe { init(&mut descriptor) };
     if (self.mailbox == nullptr) return .Err(.Allocation);
     deviceCb := self.callbacks.device;
@@ -197,6 +227,10 @@ impl Device {
 
   pub fn hasFeature(self: &Self, feature: u32) -> bool {
     return unsafe { self.api.wgpuAdapterHasFeature(self.adapter,feature) != 0 };
+  }
+
+  pub fn enabled(self: &Self, feature: u32) -> bool {
+    return unsafe { self.api.wgpuDeviceHasFeature(self.device,feature) != 0 };
   }
 
   // Like Silk's device.checkErrors, this processes pending events and
@@ -571,6 +605,21 @@ impl Device {
     desc: WGPUShaderModuleDescriptor = {};
     desc.nextInChain = unsafe { (*WGPUChainedStruct)&mut wgsl.chain };
     ptr := unsafe { self.api.wgpuDeviceCreateShaderModule(self.device,&desc) };
+    release := self.api.wgpuShaderModuleRelease;
+    return self.retain(Kind.Shader,ptr,release);
+  }
+
+  pub fn strictShader(self: &mut Self, code: str) -> Result<Handle,GpuError> {
+    if (!self.enabled(shared.FEATURE_SHADER_COMPILATION_OPTIONS)) return .Err(.InvalidState);
+    create := match self.library.symbolCStr("velWebgpuCreateShaderModuleStrict\0") {
+      .Some(p)=>unsafe { (*fn(*void,*const WGPUShaderModuleDescriptor)->*void)p },
+      .None=>{return .Err(.Incompatible);},
+    };
+    wgsl: WGPUShaderSourceWGSL = { .code=viewOf(code) };
+    wgsl.chain.sType = sys.WGPUSType_ShaderSourceWGSL;
+    desc: WGPUShaderModuleDescriptor = {};
+    desc.nextInChain = unsafe { (*WGPUChainedStruct)&mut wgsl.chain };
+    ptr := unsafe { create(self.device,&desc) };
     release := self.api.wgpuShaderModuleRelease;
     return self.retain(Kind.Shader,ptr,release);
   }
@@ -1247,5 +1296,250 @@ impl Device {
     ptr := try self.get(surface,Kind.Surface);
     unsafe { self.api.wgpuSurfaceUnconfigure(ptr); }
     return .Ok(true);
+  }
+}
+
+// Shared textures participate in the ordinary device resource stack.
+// Releasing a mark drops all acquired references in reverse order.
+pub struct AccessEnd {
+  pub initialized: bool,
+  pub count: usize,
+  pub fences: [8]Handle,
+  pub signaledValues: [8]u64,
+  pub vulkanOldLayout: i32,
+  pub vulkanNewLayout: i32,
+}
+
+impl Device {
+  pub fn sharedApi(self: &mut Self) -> bool {
+    if (self.external.ImportDmaBuf != nullptr) return true;
+    return shared.load(&self.library,&mut self.external);
+  }
+
+  fn requireShared(self: &mut Self,feature: u32) -> Result<bool,GpuError> {
+    if (!self.enabled(feature)) return .Err(.InvalidState);
+    if (!self.sharedApi()) return .Err(.Incompatible);
+    return .Ok(true);
+  }
+
+  // The host supplies live, producer-owned handles and an accurate image
+  // description. Keep the producer allocation live through the last access.
+  pub unsafe fn importDmaBuf(self: &mut Self,label: str,d: &DmaBufDescriptor) -> Result<Handle,GpuError> {
+    n := d.planes.len;
+    if (n == 0 || n > shared.MAX_PLANES || d.width == 0 || d.height == 0) return .Err(.InvalidRange);
+    fds: [4]i32 = {};
+    offsets: [4]u64 = {};
+    strides: [4]u32 = {};
+    for (i: usize = 0; i < n; i++) {
+      if (d.planes[i].fd < 0 || d.planes[i].stride == 0) return .Err(.InvalidRange);
+      fds[i] = d.planes[i].fd;
+      offsets[i] = d.planes[i].offset;
+      strides[i] = d.planes[i].stride;
+    }
+    try self.requireShared(shared.FEATURE_DMA_BUF);
+    name := viewOf(label);
+    memory := self.external.ImportDmaBuf(self.device,&name,d.width,d.height,d.drmFormat,
+      d.drmModifier,n,&fds[0],&offsets[0],&strides[0]);
+    release := self.external.SharedTextureMemoryRelease;
+    return self.retain(Kind.SharedMemory,memory,release);
+  }
+
+  pub unsafe fn importOpaqueFd(self: &mut Self,label: str,d: OpaqueFdDescriptor) -> Result<Handle,GpuError> {
+    if (d.memoryFd < 0 || d.vkImageCreateInfo == nullptr || d.allocationSize == 0) return .Err(.InvalidRange);
+    try self.requireShared(shared.FEATURE_OPAQUE_FD);
+    name := viewOf(label);
+    memory := self.external.ImportOpaqueFd(self.device,&name,d.vkImageCreateInfo,d.memoryFd,
+      d.memoryTypeIndex,d.allocationSize,(u32)d.dedicatedAllocation);
+    release := self.external.SharedTextureMemoryRelease;
+    return self.retain(Kind.SharedMemory,memory,release);
+  }
+
+  pub unsafe fn importDxgiSharedHandle(self: &mut Self,label: str,handle: *void,keyedMutex: bool)
+      -> Result<Handle,GpuError> {
+    if (handle == nullptr) return .Err(.InvalidRange);
+    try self.requireShared(shared.FEATURE_DXGI_SHARED_HANDLE);
+    name := viewOf(label);
+    memory := self.external.ImportDxgiSharedHandle(self.device,&name,handle,(u32)keyedMutex);
+    release := self.external.SharedTextureMemoryRelease;
+    return self.retain(Kind.SharedMemory,memory,release);
+  }
+
+  pub unsafe fn importIOSurface(self: &mut Self,label: str,surface: *void) -> Result<Handle,GpuError> {
+    if (surface == nullptr) return .Err(.InvalidRange);
+    try self.requireShared(shared.FEATURE_IOSURFACE);
+    name := viewOf(label);
+    memory := self.external.ImportIOSurface(self.device,&name,surface);
+    release := self.external.SharedTextureMemoryRelease;
+    return self.retain(Kind.SharedMemory,memory,release);
+  }
+
+  pub fn supportsSharedImage(self: &Self) -> bool {
+    features := shared.imageFeatures();
+    if (features.len == 0) return false;
+    for (i: usize = 0; i < features.len; i++) if (!self.enabled(features[i])) return false;
+    return true;
+  }
+
+  pub fn sharedImage(self: &mut Self,width: u32,height: u32) -> Result<Handle,GpuError> {
+    if (width == 0 || height == 0 || width > 0x7fffffffU || height > 0x7fffffffU)
+      return .Err(.InvalidRange);
+    if (!self.supportsSharedImage()) return .Err(.InvalidState);
+    if (!self.sharedApi()) return .Err(.Incompatible);
+    image := unsafe { self.external.CreateIOSurface(width,height) };
+    release := self.external.ReleaseIOSurface;
+    return self.retain(Kind.Image,image,release);
+  }
+
+  pub fn imageInUse(self: &Self,image: Handle) -> Result<bool,GpuError> {
+    surface := try self.get(image,.Image);
+    return .Ok(unsafe { self.external.IOSurfaceInUse(surface) != 0 });
+  }
+
+  pub unsafe fn ioSurface(self: &Self,image: Handle) -> Result<*void,GpuError> {
+    return self.get(image,.Image);
+  }
+
+  pub fn importImage(self: &mut Self,label: str,image: Handle) -> Result<Handle,GpuError> {
+    surface := try self.get(image,.Image);
+    return unsafe { self.importIOSurface(label,surface) };
+  }
+
+  pub fn importImageFrom(self: &mut Self,label: str,producer: &Device,image: Handle)
+      -> Result<Handle,GpuError> {
+    surface := try producer.get(image,.Image);
+    return unsafe { self.importIOSurface(label,surface) };
+  }
+
+  pub fn sharedProperties(self: &Self,memory: Handle) -> Result<SharedTextureProperties,GpuError> {
+    ptr := try self.get(memory,.SharedMemory);
+    words: [5]u32 = {};
+    status := unsafe { self.external.SharedTextureMemoryProperties(ptr,&mut words[0]) };
+    if (status != sys.WGPUStatus_Success) return .Err(.Validation);
+    p: SharedTextureProperties = { words[0],words[1],words[2],(u64)words[3] | ((u64)words[4]<<32) };
+    return .Ok(p);
+  }
+
+  pub fn sharedTexture(self: &mut Self,memory: Handle,label: str) -> Result<Handle,GpuError> {
+    ptr := try self.get(memory,.SharedMemory);
+    name := viewOf(label);
+    texture := unsafe { self.external.SharedTextureMemoryCreateTexture(ptr,&name) };
+    release := self.api.wgpuTextureRelease;
+    return self.retain(Kind.Texture,texture,release);
+  }
+
+  pub fn sharedDeviceLost(self: &Self,memory: Handle) -> Result<bool,GpuError> {
+    ptr := try self.get(memory,.SharedMemory);
+    return .Ok(unsafe { self.external.SharedTextureMemoryIsDeviceLost(ptr) != 0 });
+  }
+
+  pub fn duplicateShared(self: &mut Self,h: Handle) -> Result<Handle,GpuError> {
+    if (!self.live(h)) return .Err(.InvalidHandle);
+    item := self.resources.asSlice()[h.index];
+    if (item.kind == .SharedMemory) {
+      unsafe { self.external.SharedTextureMemoryAddRef(item.ptr); }
+    } else if (item.kind == .Fence) {
+      unsafe { self.external.SharedFenceAddRef(item.ptr); }
+    } else return .Err(.InvalidHandle);
+    return self.retain(item.kind,item.ptr,item.release);
+  }
+
+  pub unsafe fn rawShared(self: &Self,h: Handle) -> Result<*void,GpuError> {
+    if (!self.live(h)) return .Err(.InvalidHandle);
+    item := self.resources.asSlice()[h.index];
+    if (item.kind != .SharedMemory && item.kind != .Fence) return .Err(.InvalidHandle);
+    return .Ok(item.ptr);
+  }
+
+  // Exported fence descriptors borrow the native object until its handle
+  // is retired. Import before releasing the producing device's resources.
+  pub unsafe fn importFence(self: &mut Self,info: FenceExport) -> Result<Handle,GpuError> {
+    fence: *void = nullptr;
+    if (info.kind == shared.FENCE_SYNC_FD) {
+      if (info.fd < -1) return .Err(.InvalidRange);
+      try self.requireShared(shared.FEATURE_FENCE_SYNC_FD);
+      fence = self.external.ImportSyncFdFence(self.device,info.fd);
+    } else if (info.kind == shared.FENCE_VK_SEMAPHORE_OPAQUE_FD) {
+      if (info.fd < 0) return .Err(.InvalidRange);
+      try self.requireShared(shared.FEATURE_FENCE_VK_SEMAPHORE_OPAQUE_FD);
+      fence = self.external.ImportVkSemaphoreOpaqueFdFence(self.device,info.fd);
+    } else if (info.kind == shared.FENCE_MTL_SHARED_EVENT) {
+      if (info.handle == nullptr) return .Err(.InvalidRange);
+      try self.requireShared(shared.FEATURE_FENCE_MTL_SHARED_EVENT);
+      fence = self.external.ImportMtlSharedEventFence(self.device,info.handle);
+    } else if (info.kind == shared.FENCE_DXGI_SHARED_HANDLE) {
+      if (info.handle == nullptr) return .Err(.InvalidRange);
+      try self.requireShared(shared.FEATURE_FENCE_DXGI_SHARED_HANDLE);
+      fence = self.external.ImportDxgiSharedHandleFence(self.device,info.handle);
+    } else return .Err(.InvalidRange);
+    release := self.external.SharedFenceRelease;
+    return self.retain(Kind.Fence,fence,release);
+  }
+
+  pub fn exportFence(self: &Self,fence: Handle) -> Result<FenceExport,GpuError> {
+    ptr := try self.get(fence,.Fence);
+    out: FenceExport = {};
+    out.kind = unsafe { self.external.SharedFenceExport(ptr,&mut out.fd,&mut out.handle) };
+    return .Ok(out);
+  }
+
+  pub fn importFenceFrom(self: &mut Self,producer: &Device,fence: Handle) -> Result<Handle,GpuError> {
+    info := try producer.exportFence(fence);
+    return unsafe { self.importFence(info) };
+  }
+
+  pub fn pollFence(self: &Self,fence: Handle,value: u64) -> Result<i32,GpuError> {
+    ptr := try self.get(fence,.Fence);
+    return .Ok(unsafe { self.external.SharedFenceIsSignaled(ptr,value) });
+  }
+
+  pub fn beginAccessAfter(self: &Self,memory: Handle,texture: Handle,access: BeginAccess,
+                          fences: &[Handle],values: &[u64]) -> Result<bool,GpuError> {
+    n := fences.len;
+    if (n > shared.MAX_FENCES || n != values.len) return .Err(.InvalidRange);
+    ptr := try self.get(memory,.SharedMemory);
+    image := try self.get(texture,.Texture);
+    handles: [8]*void = {};
+    for (i: usize = 0; i < n; i++) handles[i] = try self.get(fences[i],.Fence);
+    status := unsafe { self.external.SharedTextureMemoryBeginAccess(ptr,image,
+      (u32)access.initialized,(u32)access.concurrentRead,n,&handles[0],values.ptr,
+      (u32)access.useVulkanLayout,access.vulkanOldLayout,access.vulkanNewLayout) };
+    if (status != sys.WGPUStatus_Success) return .Err(.Validation);
+    return .Ok(true);
+  }
+
+  pub fn beginAccess(self: &Self,memory: Handle,texture: Handle,access: BeginAccess)
+      -> Result<bool,GpuError> {
+    empty: &[Handle] = {};
+    values: &[u64] = {};
+    return self.beginAccessAfter(memory,texture,access,empty,values);
+  }
+
+  pub fn endAccess(self: &mut Self,memory: Handle,texture: Handle,vulkanLayout: bool)
+      -> Result<AccessEnd,GpuError> {
+    ptr := try self.get(memory,.SharedMemory);
+    image := try self.get(texture,.Texture);
+    // Reserve before transferring ownership. After ending the access the
+    // producer needs every returned fence, even under memory pressure.
+    if let .Err(_) = self.resources.reserve(shared.MAX_FENCES) { return .Err(.Allocation); }
+    handles: [8]*void = {};
+    words: [4]i32 = {};
+    result: AccessEnd = {};
+    status := unsafe { self.external.SharedTextureMemoryEndAccess(ptr,image,(u32)vulkanLayout,
+      shared.MAX_FENCES,&mut handles[0],&mut result.signaledValues[0],&mut words[0]) };
+    release := self.external.SharedFenceRelease;
+    if (status != sys.WGPUStatus_Success || words[1] < 0 || (usize)words[1] > shared.MAX_FENCES) {
+      for (i: usize = 0; i < shared.MAX_FENCES; i++) {
+        if (handles[i] != nullptr) unsafe { release(handles[i]); }
+      }
+      return .Err(.Validation);
+    }
+    result.initialized = words[0] != 0;
+    result.count = (usize)words[1];
+    result.vulkanOldLayout = words[2];
+    result.vulkanNewLayout = words[3];
+    for (i: usize = 0; i < result.count; i++) {
+      result.fences[i] = try self.retain(Kind.Fence,handles[i],release);
+    }
+    return .Ok(result);
   }
 }
