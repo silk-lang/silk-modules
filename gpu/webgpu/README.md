@@ -41,6 +41,10 @@ Replace each `wait()` with `poll()` in an event loop. A false result means the c
 
 On a device, `hasFeature` checks the adapter and `enabled` checks the negotiated feature set. Use `deviceAdapterInfo()`, `deviceFeatures()`, `instanceFeatures()`, `instanceLimits()` and `wgslLanguageFeatures()` to inspect the implementation. Each returned feature list or description owns its bytes and can outlive the driver. Keep the allocator alive through these snapshots. An absent adapter string is distinct from an empty string.
 
+Use `Device.openWith` or `request.startDeviceWith` for `DeviceOptions`, including required limits, labels, features and the cache directory. Start with `WGPULimits.init()` to leave every unspecified limit at its default. If the driver rejects a requested limit, the asynchronous path drains the failed device's loss callback and returns to `.AdapterReady` for a retry.
+
+SPIR-V input is opt-in. Set `AdapterOptions.shaderSourceSpirV` at instance creation, then use `shaderSpirV(label,words)`. The driver must support `WGPUInstanceFeatureName_ShaderSourceSPIRV`. An ordinary device rejects SPIR-V input before calling Dawn.
+
 ## Resource lifetime
 
 Use one host thread per device. Keep the allocator alive for the lifetime of the device. Handles refer to device-owned objects and can be copied freely. Capture `mark()` after allocating persistent resources and call `resetTo(mark)` to release newer references in reverse order. A released handle cannot name the next object in the same slot. A device releases remaining resources, queue, device, adapter, instance and shared library on drop. Never reuse handles on a later device.
@@ -74,6 +78,10 @@ For asynchronous queries, use these methods on the device. Completion and cancel
 Compile WGSL with `shader`, create a render or compute pipeline, and build bind group zero from buffer, sampler or texture-view bindings. Up to sixteen entries fit on the stack. Larger groups use a temporary array. The render path supports one vertex stream, 16/32-bit indices, direct and indirect draws, instancing, one color attachment, optional depth testing, and four-sample MSAA resolve. In a pass, omitted bindings preserve previous state. No per-draw storage allocation is required. The device supports one active encoder. Pass multiple draws to `render` between `begin` and `submit`.
 
 Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
+
+## Resource descriptors
+
+`createBuffer(label,size,usage,true)` returns a buffer mapped for initialization. Use `writeMapped` and `unmap` before submitting work. `createTexture` accepts label, size, array depth, dimension, mip levels, sample count and alternate view formats in `TextureOptions`. Use `createTextureView` and `createSampler` with `WGPUTextureViewDescriptor.init()` and `WGPUSamplerDescriptor.init()` respectively. The label argument replaces the raw descriptor label. Raw chains are rejected by these entry points.
 
 ## Explicit layouts and command buffers
 
