@@ -6,6 +6,7 @@ import loom.tree { Failure, allocated }
 import ui_inspect_server { Server, Address, Peer }
 import ui_inspect as wire { Reply, field }
 import silkui { Tree }
+import silkui.roots { Roots }
 import silkui.runtime { Runtime }
 import silkui.transport { AtomicSignal }
 import std.collections.bytes { ByteBuf }
@@ -23,6 +24,8 @@ pub owned struct Inspector {
   pub signal: Option<AtomicSignal>,
   pub awaiting: bool,
   pub held: u32,
+  shot: Option<JsonDoc>,
+  caller: u64,
   line: ByteBuf,
   event: Reply,
 }
@@ -36,10 +39,10 @@ fn emit(peer: &mut Peer, line: str) -> bool {
 impl Inspector {
   pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
     s: Self = { .a=a, .state=Protocol.make(a,width,height), .server=Server.make(a),
-                .line=ByteBuf.new(a), .event=Reply.make(a), .signal=.None };
+                .line=ByteBuf.new(a), .event=Reply.make(a), .signal=.None, .shot=.None };
     return s;
   }
-  pub fn close(self: &mut Self) { self.server.close(); self.awaiting=false; }
+  pub fn close(self: &mut Self) { self.server.close(); self.awaiting=false; self.shot=.None; }
   pub fn wantsFrame(self: &Self) -> bool { return self.awaiting || self.state.repaint || self.held!=0; }
   pub fn sessionCount(self: &mut Self) -> usize {
     n:usize=0;
@@ -73,6 +76,14 @@ impl Inspector {
       try allocated<bool>(self.state.reply.start(&doc,true));
       try allocated<bool>(self.state.reply.topics(peer.session.topics));
       try allocated<bool>(self.state.reply.finish());
+    } else if (cmd=="screenshot" && peer.session.reply && self.state.surface.isEmpty()) {
+      // Keep the request and its ID until composition delivers a fresh frame.
+      self.caller=peer.id;
+      self.shot=.Some(doc);
+      self.state.repaint=true;
+      self.state.wantsSurface=true;
+      self.awaiting=true;
+      return .Ok(true);
     } else {
       self.state.held=peer.held;
       try self.state.prepare(tree,hover,doc);
@@ -113,13 +124,33 @@ impl Inspector {
         peer.events=self.state.history.next;
         sent=true;
       }
+      if ((topics & wire.TOPIC_PICK)!=0 && peer.pick!=self.state.design.pickVersion) {
+        try allocated<bool>(out.event("pick"));
+        try allocated<bool>(out.integer("frame",frame));
+        try allocated<bool>(out.boolean("on",self.state.design.picking));
+        if (self.state.design.picked.valid(tree)) try allocated<bool>(out.integer("node",self.state.design.picked.id));
+        try allocated<bool>(out.finish());
+        if (!emit(peer,out.bytes.asStr())) continue;
+        peer.pick=self.state.design.pickVersion;
+        sent=true;
+      }
+      if ((topics & wire.TOPIC_EDITS)!=0 && peer.edits!=self.state.design.seq) {
+        try allocated<bool>(out.event("edits"));
+        try allocated<bool>(out.integer("frame",frame));
+        try allocated<bool>(out.integer("seq",self.state.design.seq));
+        try allocated<bool>(out.integer("open",self.state.design.openCount()));
+        try allocated<bool>(out.finish());
+        if (!emit(peer,out.bytes.asStr())) continue;
+        peer.edits=self.state.design.seq;
+        sent=true;
+      }
       if (peer.frame==frame) continue;
       for (t:usize=0;t<4;t++) {
         if ((topics & ((u32)1<<t))==0 || t==2) continue;
         if (t==0 && peer.revision==tree.layouts) continue;
         if (t==3 && peer.frame!=0) continue;
         try allocated<bool>(out.event(wire.topicName(t)));
-        if (t==3) try allocated<bool>(roots(tree,tree.root(),out));
+        if (t==3) try allocated<bool>(Protocol.writeRoots(self.state.windows.asSlice(),self.state.windowsCount,self.state.primary,tree,out));
         else try allocated<bool>(geometry(tree,(f32)self.state.width/self.state.scale,
             (f32)self.state.height/self.state.scale,self.state.scale,frame,out));
         try allocated<bool>(out.finish());
@@ -141,21 +172,47 @@ impl Inspector {
       try self.request(tree,runtime.hovered(tree),index);
       if (self.state.design.highlightVersion!=highlight) try self.publish(tree);
       self.served++;
-      if (self.state.hasInput()) { self.awaiting=true; break; }
+      if (self.awaiting || self.state.hasInput()) { self.awaiting=true; break; }
     }
     try self.publish(tree);
     return .Ok(self.wantsFrame());
   }
+  pub fn pollRoots(self: &mut Self, roots: &mut Roots) -> Result<bool,Failure> {
+    current:=roots.current();
+    if (roots.isAside(current)) return .Ok(false);
+    try allocated<bool>(self.state.setRoots(roots));
+    before:=self.state.design.seq;
+    runtime:=match roots.runtimeOf(current) { .Some(v)=>v, .None=>{return .Ok(false);} };
+    changed:=try self.poll(roots.currentTree(),runtime);
+    if (before!=self.state.design.seq && !try allocated<bool>(self.state.design.applyRoots(roots))) return .Err(.Layout);
+    return .Ok(changed);
+  }
+
   pub fn dispatchNext(self: &mut Self, tree: &mut Tree, runtime: &mut Runtime) -> Result<bool,Failure> {
     return self.state.dispatchNext(tree,runtime);
   }
+  fn answer(self: &mut Self, tree: &Tree) -> Result<bool,Failure> {
+    if let .Some(doc) = &self.shot {
+      if let .Some(peer) = self.server.peer(self.caller) {
+        if (self.state.surface.isEmpty()) try allocated<bool>(self.state.reply.fail(doc,"drawing the screenshot failed"));
+        else try allocated<bool>(self.state.screenshot(tree,doc));
+        _ := emit(peer,self.state.result());
+        if (peer.session.single) peer.closing=true;
+      }
+      self.shot=.None;
+    }
+    return .Ok(true);
+  }
   pub fn afterFrame(self: &mut Self, tree: &Tree) -> Result<bool,Failure> {
     self.state.afterFrame();
+    try self.answer(tree);
     self.awaiting=self.state.hasInput();
     return self.publish(tree);
   }
   pub fn afterFrameScene(self: &mut Self, tree: &Tree, pixels: &[u32], pending: bool) -> Result<bool,Failure> {
+    if let .Some(_) = &self.shot { self.state.requestSurface(); }
     try allocated<bool>(self.state.afterFrameScene(pixels));
+    try self.answer(tree);
     self.awaiting=pending || self.state.hasInput();
     return self.publish(tree);
   }
