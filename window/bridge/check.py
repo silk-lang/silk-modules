@@ -1,10 +1,14 @@
 """Build and exercise platform-window from source. Run from a checkout with Vel on PATH."""
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 NATIVE = HERE / 'native'
@@ -16,14 +20,33 @@ def run(*cmd, **kwargs):
     subprocess.run(cmd, check=True, **kwargs)
 
 
-def linux(demo):
-    cc = shlex.split(os.environ.get('CC','cc'))
-    flags = shlex.split(os.environ.get('CFLAGS',''))
-    libs = shlex.split(os.environ.get('WINDOW_LIBS','-lX11 -lxkbcommon -lwayland-client -lwayland-cursor'))
-    source = NATIVE / 'linux'
-    run(*cc,'-std=c11','-O2','-fPIC','-shared',*flags,'-I',source/'protocols',
-        NATIVE/'common/core.c',*sorted(source.glob('*.c')),*sorted((source/'protocols').glob('*.c')),
-        *libs,'-lm','-o',OUT/'native/libvelwindow.so')
+@contextmanager
+def wayland_display():
+    # Keep both the compositor and its clients off the desktop's socket.
+    with tempfile.TemporaryDirectory(prefix='vel-wl-') as runtime:
+        env = dict(os.environ, XDG_RUNTIME_DIR=runtime, WAYLAND_DISPLAY='test-west',
+                   SILK_WINDOW_BACKEND='wayland')
+        env.pop('DISPLAY', None)
+        env.pop('WAYLAND_SOCKET', None)
+        # Match the smoke window's requested width in the fullscreen kiosk shell.
+        server = subprocess.Popen([os.environ.get('WESTON','weston'), '-B', 'headless',
+            '-S', env['WAYLAND_DISPLAY'], '-i', '0', '--no-config', '--width=400',
+            '--height=300', '--shell=kiosk-shell.so'], env=env)
+        try:
+            socket = Path(runtime) / env['WAYLAND_DISPLAY']
+            deadline = time.monotonic() + 10
+            while not socket.is_socket():
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError('Weston failed to open the Wayland display')
+                time.sleep(0.02)
+            yield env
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+
+
+@contextmanager
+def x11_display():
     # Never overwrite the interactive desktop's clipboard in automated checks.
     xvfb = subprocess.Popen([os.environ.get('XVFB','Xvfb'),'-displayfd','1','-screen','0',
                              '1024x768x24','-noreset','-nolisten','tcp'],stdout=subprocess.PIPE,text=True)
@@ -31,21 +54,38 @@ def linux(demo):
         display = xvfb.stdout.readline().strip()
         if not display.isdigit():
             raise RuntimeError('Xvfb failed to open a display')
-        env = dict(os.environ,DISPLAY=':'+display,SILK_WINDOW_BACKEND='x11',
-                   SILK_WINDOW_DIALOG='echo /tmp/open-Open.svg',VEL_WINDOW_SMOKE='1',
+        yield dict(os.environ, DISPLAY=':'+display, SILK_WINDOW_BACKEND='x11')
+    finally:
+        xvfb.terminate()
+        xvfb.wait()
+
+
+def linux(demo, wayland, portal):
+    cc = shlex.split(os.environ.get('CC','cc'))
+    flags = shlex.split(os.environ.get('CFLAGS',''))
+    libs = shlex.split(os.environ.get('WINDOW_LIBS','-lX11 -lxkbcommon -lwayland-client -lwayland-cursor'))
+    source = NATIVE / 'linux'
+    run(*cc,'-std=c11','-O2','-fPIC','-shared',*flags,'-I',source/'protocols',
+        NATIVE/'common/core.c',*sorted(source.glob('*.c')),*sorted((source/'protocols').glob('*.c')),
+        *libs,'-lm','-o',OUT/'native/libvelwindow.so')
+    with wayland_display() if wayland else x11_display() as env:
+        env.update(VEL_WINDOW_SMOKE='1',
                    LD_LIBRARY_PATH=str(OUT/'native')+':'+os.environ.get('LD_LIBRARY_PATH',''))
+        smoke = [OUT/'smoke']
+        if portal:
+            env.pop('SILK_WINDOW_DIALOG',None)
+            smoke = ['dbus-run-session','--',sys.executable,HERE/'fake_portal.py',*smoke]
+        else:
+            env['SILK_WINDOW_DIALOG'] = 'printf "/tmp/%s-%s.svg" "$1" "$2"'
         for backend in ('direct','llvm'):
             obj = OUT / ('smoke-'+backend+'.o')
             run(VEL,'--backend='+backend,'-c','-O2','-o',obj,HERE/'smoke.vel')
             run(*cc,obj,'-L',OUT/'native','-lvelwindow','-o',OUT/'smoke')
-            run(OUT/'smoke',env=env,timeout=20)
+            run(*smoke,env=env,timeout=20)
             if demo:
                 run(VEL,'build','--backend='+backend,'-O2',cwd=HERE)
                 run(HERE/'.vel-cache/out/platform_window',env=env,cwd=HERE,timeout=20)
-            print('X11 smoke passed',backend)
-    finally:
-        xvfb.terminate()
-        xvfb.wait()
+            print('Wayland smoke passed' if wayland else ('X11 portal smoke passed' if portal else 'X11 smoke passed'),backend)
 
 
 def windows():
@@ -78,11 +118,11 @@ def macos(hardware):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target',choices=('linux','demo','windows','apple-objects','appkit'))
+    parser.add_argument('target',choices=('linux','demo','wayland','portal','windows','apple-objects','appkit'))
     args = parser.parse_args()
     (OUT/'native').mkdir(parents=True,exist_ok=True)
-    if args.target in ('linux','demo'):
-        linux(args.target == 'demo')
+    if args.target in ('linux','demo','wayland','portal'):
+        linux(args.target == 'demo', args.target == 'wayland', args.target == 'portal')
     elif args.target == 'windows':
         windows()
     else:

@@ -31,6 +31,8 @@ the development packages for X11, libxkbcommon and Wayland.
 
 ```sh
 python3 window/bridge/check.py linux
+python3 window/bridge/check.py wayland
+python3 window/bridge/check.py portal
 python3 window/bridge/check.py demo
 ```
 
@@ -42,9 +44,17 @@ no automated desktop service check. The demo additionally requires the
 [pinned Dawn runtime](../../gpu/README.md) at `build/gpu/libvel_dawn.so`.
 The bounded mode presents three frames through Vulkan and resizes once.
 The tests passed on Linux with both Vel backends, Xvfb and SwiftShader.
-The Wayland backend compiled but has not run against a compositor.
+The Wayland command starts Weston with a headless output and the kiosk
+shell on a private socket. It forces the Wayland backend and runs the same
+smoke, including both open and save dialogs. The portal command starts an
+isolated X11 session and places the [upstream FileChooser test service](fake_portal.py)
+on a private D-Bus session. It checks the X11 parent, file filters, save
+name, request IDs and percent-decoded paths. This requires
+`dbus-run-session` and Python with `dbus` and `gi`. In Debian, install
+`weston`, `dbus-daemon`, `python3-dbus` and `python3-gi`. Both checks
+passed on Direct and LLVM with Weston 14.0.2 and Xvfb respectively.
 
-Use `VEL`, `CC`, `CFLAGS`, `WINDOW_LIBS` and `XVFB` for alternative tool or
+Use `VEL`, `CC`, `CFLAGS`, `WINDOW_LIBS` and `XVFB` or `WESTON` for alternative tool or
 header/library locations. The Linux check builds
 `build/window/native/libvelwindow.so`. To run interactively afterwards:
 
@@ -81,6 +91,6 @@ clipboard. Use a disposable session for testing.
 Linux. Windows execution and Apple SDK compilation, linking and
 hardware tests remain unverified.** These cross-checks cover the
 low-level bridge and smoke executables. Full typed desktop applications
-on those targets and the upstream portal-backed Linux test remain open.
+on those targets still need host verification.
 
 See [browser smoke](../browser/README.md) for Chromium.
