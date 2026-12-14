@@ -379,3 +379,17 @@ Run `silkjs-native --experimental-webstorage storage_tests.cjs` for local
 checks. With `SILKJS_RUNTIME_TESTS` pointing to the upstream runtime tests,
 `native_tests.sh` also checks concurrent processes, worker isolation, quota
 boundaries, lazy initialization and reentrant property replacement.
+
+### Module lookup and preloads
+
+The native runtime supports `module.findPackageJSON`, `isBuiltin`,
+`createRequire`, `globalPaths`, `_initPaths`, caller-specific search paths and
+computed CommonJS loads. Classic global directories apply to CommonJS only.
+Use `--preserve-symlinks-main` for entry identity or `--preserve-symlinks` for
+dependency identity. `--require` preloads run before `--import` preloads,
+including those selected by `NODE_OPTIONS`. Each ESM preload completes before
+the next starts. The native CLI supports both forms with eval and stdin.
+
+Run `sh module_tests.sh .vel-cache/out/silkjs-native` to verify linked file
+identity, late loads, startup and worker preload ordering against the pinned
+upstream tests.
