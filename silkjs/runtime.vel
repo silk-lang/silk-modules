@@ -15,6 +15,7 @@ import string_intrinsics as strings
 import string_unicode as unicodeStrings
 import unicode_normalization as normalization
 import handles { Registry, OwnedValue }
+import heap_recorder { HeapRecorder }
 import cpu_profile { Recorder as CpuRecorder, cpuSince }
 import heap_cycles { cyclicNodes }
 import heap_snapshot { HeapSnapshot, HeapKind, Label }
@@ -333,6 +334,8 @@ pub owned struct VM {
   pub reportingAllocationFailure: bool,
   controls: Vec<DebugSession>,
   cpu: Vec<CpuRecorder>,
+  heapLog: Vec<HeapRecorder>,
+  profileMask: u64,
   debugContext: usize,
   debugNotify: *fn(usize,&mut VM,DebugPause) -> DebugAction,
   pub debugPoll: *fn(usize,&mut VM) -> bool,
@@ -462,7 +465,7 @@ impl VM {
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
       .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .templates = Vec<Value>.new(a),
-      .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
+      .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
   }
   pub fn output(self: &Self) -> str { return self.log.asStr(); }
@@ -593,11 +596,13 @@ impl VM {
       // The sweep already replaced dead objects with empty slots, including
       // dropping their fields. Only the current realm is new at reuse.
       self.objects.asMutSlice()[slot].identity = self.recordingId;
+      if (!self.heapLog.isEmpty()) try self.heapLog.asMutSlice()[0].acquire(slot,sizeof(Object),false);
       if (kind == .Array) try self.attachElements(slot);
       return .Ok(item(kind,slot));
     }
     obj: Object = { .fields = Vec<Field>.new(self.a), .identity = self.recordingId };
     try self.objects.push(obj);
+    if (!self.heapLog.isEmpty()) try self.heapLog.asMutSlice()[0].acquire(id,sizeof(Object),false);
     if (kind == .Array) try self.attachElements((u32)id);
     return .Ok(item(kind, (u32)id));
   }
@@ -650,13 +655,16 @@ impl VM {
   pub fn initBuffer(self: &mut Self, obj: Value, bytes: ByteBuf, maximum: usize, resizable: bool) -> Result<bool, AllocError> {
     if (obj.tag != .Object || obj.id >= self.objects.len() || self.objects.asSlice()[obj.id].storage != 0 ||
       bytes.len() > maximum || self.stores.len() >= 0xffffffffU) return .Ok(false);
+    size:=bytes.cap();
     storage: Store = { .owner = obj, .bytes = bytes, .maximum = maximum, .resizable = resizable, .lease = BufferLease.empty() };
     if let .Some(slot) = self.freeStores.pop() {
       self.stores.asMutSlice()[slot] = storage;
+      if (!self.heapLog.isEmpty()) try self.heapLog.asMutSlice()[0].acquire(slot,size,true);
       self.objects.asMutSlice()[obj.id].storage = slot + 1;
       return .Ok(true);
     }
     try self.stores.push(storage);
+    if (!self.heapLog.isEmpty()) try self.heapLog.asMutSlice()[0].acquire(self.stores.len()-1,size,true);
     self.objects.asMutSlice()[obj.id].storage = (u32)self.stores.len();
     return .Ok(true);
   }
@@ -5744,7 +5752,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
   // Route observed instructions through the budget check, preserving
   // the single fast branch for ordinary execution.
   observer := vm.instructionObserver;
-  observeMask := observer == nullptr && !vm.debugChecked && vm.cpu.isEmpty() ? (u64)0 : ~(u64)0;
+  observeMask := observer == nullptr && !vm.debugChecked ? vm.profileMask : ~(u64)0;
   // Fold periodic host cancellation into the existing budget branch.
   // An unmonitored VM does no extra work inside the dispatch loop.
   checkAt := vm.limit;
@@ -5763,6 +5771,10 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       if (vm.debugChecked && !allowedInstruction(vm,pc,local.receiver)) return .Ok(rejectEffect(vm));
       if (observer!=nullptr) observer(vm.observerContext,vm,f,pc,vm.depth);
       if (!vm.cpu.isEmpty()) vm.cpu.asMutSlice()[0].sample(&vm.program,f,pc,vm.depth);
+      if (vm.profileMask!=0 && !vm.heapLog.isEmpty()) {
+        state:=&mut vm.heapLog.asMutSlice()[0];
+        if (!state.sampling.isEmpty()) state.sampling.asMutSlice()[0].stack.sample(&vm.program,f,pc,vm.depth);
+      }
     }
     vm.steps++;
     // Decode only the fields needed by this path. The instruction vector
@@ -6316,7 +6328,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       }
       vm.stack.truncate(base - operands);
       // The called function may have enabled or disabled sampling.
-      observeMask=observer == nullptr && !vm.debugChecked && vm.cpu.isEmpty() ? (u64)0 : ~(u64)0;
+      observeMask=observer == nullptr && !vm.debugChecked ? vm.profileMask : ~(u64)0;
       if ((mode & 4) != 0 && vm.fault == .None) continue;
     } else if (op == Op.Object || op == Op.Array) {
       out = try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
@@ -11719,6 +11731,7 @@ impl VM {
     for (i := self.objects.len(); i > 0;) {
       i--;
       if (marks.objects.asSlice()[i] == 0) {
+        if (!self.heapLog.isEmpty()) self.heapLog.asMutSlice()[0].release(i,sizeof(Object),false);
         row := self.objects.asSlice()[i].elementSlot;
         if (row != 0) {
           self.elementLists.asMutSlice()[row-1] = Vec<Value>.new(self.a);
@@ -11754,6 +11767,14 @@ impl VM {
     self.freeStores.clear();
     end = self.stores.len();
     while (end > 0 && marks.stores.asSlice()[end-1] == 0) end--;
+    if (!self.heapLog.isEmpty()) {
+      for (i: usize=0;i<self.stores.len();i++) {
+        if (marks.stores.asSlice()[i]==0) {
+          bytes:=self.stores.asSlice()[i].bytes.cap();
+          self.heapLog.asMutSlice()[0].release(i,bytes,true);
+        }
+      }
+    }
     self.stores.truncate(end);
     for (i := end; i>0;) {
       i--;
@@ -11978,12 +11999,68 @@ impl VM {
   pub fn startInspectorCpu(self: &mut Self,interval: u64,clock: *fn() -> u64) -> Result<bool,AllocError> {
     if (clock==nullptr || !self.cpu.isEmpty() || interval==0) return .Ok(false);
     recorder:=try CpuRecorder.make(self.a,&self.program,interval,clock);
-    return self.cpu.push(recorder);
+    try self.cpu.push(recorder);
+    self.profileMask=~(u64)0;
+    return .Ok(true);
   }
   pub fn stopInspectorCpu(self: &mut Self,buf: &mut ByteBuf) -> Result<bool,AllocError> {
     rec:=match self.cpu.pop() { .Some(v)=>v,_=>{return .Ok(false);} };
+    if (self.heapLog.isEmpty() || self.heapLog.asSlice()[0].sampling.isEmpty()) self.profileMask=0;
     rec.finish();
     return cpuSince(buf,&rec.data,0);
+  }
+  pub fn ensureAllocationIds(self: &mut Self) -> Result<bool,AllocError> {
+    if (!self.heapLog.isEmpty()) return .Ok(true);
+    log:=try HeapRecorder.make(self.a,self.objects.len(),self.freeObjects.asSlice(),self.stores.len(),self.freeStores.asSlice());
+    return self.heapLog.push(log);
+  }
+  pub fn startHeapSampling(self: &mut Self,interval: usize,clock: *fn() -> u64) -> Result<bool,AllocError> {
+    try self.ensureAllocationIds();
+    if (!try self.heapLog.asMutSlice()[0].start(self.a,&self.program,interval,clock)) return .Ok(false);
+    self.profileMask=~(u64)0;
+    return .Ok(true);
+  }
+  pub fn readHeapSamples(self: &mut Self,buf: &mut ByteBuf,stop: bool) -> Result<bool,AllocError> {
+    if (self.heapLog.isEmpty()) return .Ok(false);
+    result:=self.heapLog.asMutSlice()[0].read(buf,stop);
+    if (stop && self.cpu.isEmpty()) self.profileMask=0;
+    return result;
+  }
+  pub fn pauseHeapSampling(self: &mut Self,paused: bool) {
+    if (!self.heapLog.isEmpty() && !self.heapLog.asSlice()[0].sampling.isEmpty())
+      self.heapLog.asMutSlice()[0].sampling.asMutSlice()[0].paused=paused;
+  }
+
+  // Each census boundary ends one allocation cohort. Aggregate directly
+  // over the slot tables so observing a heap does not create a second heap
+  // of JS Maps, per-object records and iterator results.
+  pub fn allocationCensus(self: &mut Self,bounds: Value) -> Result<Value,AllocError> {
+    if (bounds.tag!=.Array) return .Ok(undefined());
+    try self.ensureAllocationIds();
+    last:=self.heapLog.asSlice()[0].serial;
+    count:=self.size(bounds);
+    totals:=try Vec<usize>.zeroed(self.a,(count+1)*2);
+    for (pass: usize=0;pass<2;pass++) {
+      limit:=pass==0 ? self.objects.len() : self.stores.len();
+      for (i: usize=0;i<limit;i++) {
+        id:=self.heapLog.asSlice()[0].id(i,pass!=0);
+        if (id==0) continue;
+        lo: usize=0;
+        hi:=count;
+        while (lo<hi) {
+          mid:=lo+(hi-lo)/2;
+          if (self.valueAt(bounds,mid).number<(f64)id) lo=mid+1;
+          else hi=mid;
+        }
+        bytes:=pass==0 ? sizeof(Object)+self.objects.asSlice()[i].fields.cap()*sizeof(Field) : self.stores.asSlice()[i].bytes.cap();
+        totals.asMutSlice()[lo*2]++;
+        totals.asMutSlice()[lo*2+1]+=bytes;
+      }
+    }
+    items:=try self.array(totals.len()+1);
+    try self.push(items,number((f64)last));
+    for (i: usize=0;i<totals.len();i++) try self.push(items,number((f64)totals.asSlice()[i]));
+    return .Ok(items);
   }
   pub fn inspectorSnapshot(self: &Self,a: AllocRef) -> Result<HeapSnapshot,AllocError> {
     roots:=try self.inspectorRoots(a);
@@ -12030,6 +12107,7 @@ impl VM {
 
   fn captureSnapshot(self: &Self,a: AllocRef,roots: &[Value],trace: &Trace) -> Result<HeapSnapshot,AllocError> {
     g := try HeapSnapshot.new(a);
+    g.runtimeIds=!self.heapLog.isEmpty();
     ids: SnapshotIndex = {
       try Vec<usize>.zeroed(a,self.objects.len()),try Vec<usize>.zeroed(a,self.program.strings.count()),
       try Vec<usize>.zeroed(a,self.symbols.len()),try Vec<usize>.zeroed(a,self.stores.len()),0,0,0
@@ -12059,7 +12137,7 @@ impl VM {
       id := try g.node(.Object,bytes,0);
       // Preserve object IDs across captures while their pool slot is
       // occupied, even when the frame and string pools change size.
-      g.nodes.asMutSlice()[id].id = (1ULL << 48)+(u64)i;
+      g.nodes.asMutSlice()[id].id = (1ULL << 48)+(g.runtimeIds ? self.heapLog.asSlice()[0].id(i,false) : (u64)i);
       ids.objects.asMutSlice()[i] = id;
       if (trace.objects.asSlice()[i] == 0) try g.edge(0,id,.Inventory,i,.Borrowed,0);
     }
@@ -12069,6 +12147,7 @@ impl VM {
       store := &self.stores.asSlice()[i];
       bytes := store.lease.valid() ? store.lease.capacity() : store.external == nullptr ? store.bytes.cap() : store.maximum;
       id := try g.node(.Native,sizeof(Store),bytes);
+      if (g.runtimeIds) g.nodes.asMutSlice()[id].id=(1ULL<<48)+self.heapLog.asSlice()[0].id(i,true);
       ids.stores.asMutSlice()[i] = id;
       if (bytes != 0) {
         address := unsafe { store.external == nullptr ? (usize)store.bytes.asStr().ptr : (usize)store.external };
