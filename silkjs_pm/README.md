@@ -85,7 +85,17 @@ and timestamps. `Names.new(alloc)` assigns stable numeric IDs to byte strings.
 
 ## CLI integration
 
-The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `execute(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and launches commands with the caller’s permissions. Use only trusted projects. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
+The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `executeWithRegistry(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and launches commands with the caller’s permissions. Use only trusted projects. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
+
+The CLI uses directory-scoped authentication from npmrc files. The most
+specific matching HTTPS directory can supply a bearer token, a Basic value,
+or a username with a base64-encoded password. A different host, port or path
+does not inherit those settings. Only the user file expands environment
+references. Unset variables remain literal. Project and workspace files never
+read environment values through substitution. The original `execute` entry
+point retains the plain `Transport` API for clients handling their own headers.
+Run `python3 silkjs_pm/registry_tests.py /path/to/silkjs` to test a temporary
+loopback registry with OpenSSL, including a cycle and offline cross-project reuse.
 
 The workspace loader recognizes array and object workspaces, component globs with `*` and `?`, simple `**` patterns and exclusions. It skips symbolic-link directories, node_modules and .git. The manifest editor preserves unrelated JSON source, edits production, development and optional dependency properties and removes emptied groups. It resolves and installs before publishing manifest edits. Each file is replaced atomically. A filesystem failure after installation can leave the lockfile, manifest and installed tree out of sync.
 
@@ -103,4 +113,4 @@ with Bash, passing the absolute path to the SilkJS executable.
 
 ## Remaining scope
 
-The CLI still lacks isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.

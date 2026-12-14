@@ -2,12 +2,13 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The current source build requires Vel `24e1cc2` or newer for atomic file publication. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The current source build requires Vel `ec6a6f4` or newer for generic method lookup and atomic file publication. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
+| Compiler at `ec6a6f4` | Two identical bootstrap builds, 31 runtime module, 399 language and 326 standard library checks, package integrations | Passed |
 | Compiler at `a14aa02` | Two successive self-hosted binaries, 399 Vel frontend, 278 C frontend, 182 backend, 326 standard library and 30 runtime module tests | Binaries byte-identical and tests passed |
 | CSS at `6a21c60` with 091d89d | Geometry, documents, scrolling, cross-document boxes, and the existing CSS tests | Both backends passed at `-O0` and `-O3` with allocation checks |
 | Binary64 | 6,496 finite values including every normal power of two | Both backends matched Node decimal formatting |
