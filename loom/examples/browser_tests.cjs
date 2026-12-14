@@ -60,6 +60,55 @@ async function scenario(browser, name, test) {
 }
 
 async function gallery(browser) {
+  await scenario(browser, "gallery", async ({ page, role, click, key, text, focus, idle }) => {
+    const save = role("button", "Save");
+    const tip = page.getByRole("tooltip");
+    await save.hover();
+    await tip.waitFor();
+    assert.equal(await tip.textContent(), "Saves the draft");
+    await role("button", "Reset").hover();
+    await tip.waitFor({state:"hidden"});
+    await save.focus();
+    await tip.waitFor();
+    await key("Space");
+    await click("Save");
+    assert.equal(await text("saves"), "Saved 2 times");
+    assert.ok(await role("button", "Disabled").isDisabled());
+    await click("I agree", "checkbox");
+    await key("Space");
+    assert.equal(await role("checkbox", "I agree").isChecked(), false);
+    assert.ok(await role("checkbox", "Locked").isDisabled());
+    const slider = role("slider", "Volume");
+    await slider.scrollIntoViewIfNeeded();
+    const box = await slider.boundingBox();
+    // Position relative to the center of the native Chromium range thumb.
+    const x = fraction => box.x + 8 + (box.width - 16) * fraction;
+    const y = box.y + box.height / 2;
+    const check = async value => {
+      await idle();
+      assert.equal(await slider.inputValue(), String(value));
+      assert.equal(await page.locator("label:has([type=range]) output").textContent(), String(value));
+    };
+    await page.mouse.click(x(.8), y);
+    await focus(slider);
+    await check(80);
+    await page.mouse.down();
+    await page.mouse.move(x(.2), y, {steps:4});
+    await check(20);
+    await page.mouse.move(box.x - 50, y);
+    await page.mouse.up();
+    await check(0);
+    await page.mouse.click(x(.5), y);
+    await page.mouse.move(x(.8), y);
+    await check(50);
+    for (const [k,v] of [["ArrowRight",55],["ArrowDown",50],["ArrowDown",45],["PageUp",95],
+                         ["End",100],["ArrowUp",100],["PageDown",50],["Home",0]]) {
+      await key(k);
+      await check(v);
+    }
+    await click("Reset");
+    await check(0);
+  });
   await scenario(browser, "gallery", async ({ page, role, click, key, text, focus }) => {
     await compare(page, "start");
     await click("Notifications", "switch");
@@ -160,6 +209,41 @@ async function gallery(browser) {
     await focus(role("slider", "Volume"));
     await key("ArrowRight");
     assert.equal(await role("slider", "Volume").inputValue(), "45");
+    await key("Tab");
+    await focus(page.getByTestId("name"));
+    await page.keyboard.type("Grace");
+    await key("Enter");
+    assert.equal(await text("submitted"), "Hello, Grace");
+    await key("Tab");
+    await focus(page.getByTestId("notes"));
+    await page.keyboard.type("hi");
+    await key("Tab");
+    await key("Enter");
+    await focus(role("button", "Cancel"));
+    await key("Escape");
+    await key("Tab");
+    await key("Enter");
+    await key("ArrowDown");
+    await key("Enter");
+    assert.equal(await text("status"), "Open");
+    await key("Tab");
+    await key("ArrowDown");
+    await key("ArrowUp");
+    await key("Space");
+    assert.equal(await role("button", "Size").textContent(), "Small");
+    await key("Tab");
+    await key("Space");
+    await focus(role("button", "Close"));
+    await key("Escape");
+    await key("Tab");
+    await key("ArrowRight");
+    await focus(role("tab", "Select"));
+    await key("Tab");
+    await key("ArrowDown");
+    await key("ArrowDown");
+    assert.equal(await role("option", "Banana").getAttribute("aria-selected"), "true");
+    await key("Shift+Tab");
+    await focus(role("tab", "Select"));
     await click("Reset");
     assert.equal(await role("slider", "Volume").inputValue(), "45");
     assert.equal(await text("saves"), "Saved 0 times");

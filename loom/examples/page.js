@@ -109,6 +109,14 @@
     else if (e.ctrlKey && key === "n" && main.querySelector("[data-todo]")) send("add");
     else if (main.querySelector("[data-counter]") && (e.ctrlKey ? key === "r" : ["ArrowUp", "ArrowDown"].includes(key))) send("key", performance.now(), key);
     else if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+    else if (el.matches('input[type="range"][data-bind]') && (key === "PageUp" || key === "PageDown")) {
+      // Loom advances by ten steps. Chromium otherwise advances by ten
+      // percent of the range, which disagrees for non-unit steps.
+      const old = el.value;
+      if (key === "PageUp") el.stepUp(10);
+      else el.stepDown(10);
+      if (el.value !== old) el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
     else if (key === "Enter" && el.dataset.enter) send(el.dataset.enter);
     else if (key === "ArrowDown" && el.dataset.down) send(el.dataset.down);
     else if (keys && (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key) ||
