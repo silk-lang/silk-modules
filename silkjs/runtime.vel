@@ -10,7 +10,7 @@ import date
 import date_parse
 import std.mem.ops { replace }
 import big as integers
-import bytecode { READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
+import bytecode { ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
 import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, nan, infinity, numeric, units }
 import lexer { Lexer }
 import parser { Parser }
@@ -219,8 +219,6 @@ pub owned struct VM {
   shadows: Vec<Shadow>,
   stack: Vec<Value>,
   handlers: Vec<Handler>,
-  generators: Vec<Activation>,
-  activeGenerator: usize,
   resources: Vec<Resource>,
   locals: Vec<Value>,
   log: ByteBuf,
@@ -230,7 +228,6 @@ pub owned struct VM {
   pub steps: u64,
   pub limit: u64,
   depth: usize,
-  callNames: [128]u32,
   // Local symbol IDs index their optional description. Equal descriptions
   // still produce distinct property keys, including after collection.
   symbols: Vec<u32>,
@@ -249,6 +246,9 @@ pub owned struct VM {
   host: *void,
   // Optional dispatcher loaned to an extension during a synchronous call.
   route: *void,
+  generators: Vec<Activation>,
+  activeGenerator: usize,
+  callNames: [128]u32,
 }
 
 pub struct NativeCall {
@@ -2496,16 +2496,31 @@ fn arrayStep(vm: &mut VM, iter: Value) -> Result<Value,AllocError> {
   return iteratorResult(vm,value,false);
 }
 
+fn settleAsync(vm: &mut VM, value: Value) -> Result<Value,AllocError>;
+
 fn startGenerator(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value,
     args: usize, argc: usize, callee: Value) -> Result<Value,AllocError> {
-  if ((f.flags & ast.STRICT) == 0 && !reference(receiver) && receiver.tag != .Native)
+  if (f.arrow) receiver = vm.frames.asSlice()[parent].receiver;
+  else if ((f.flags & ast.STRICT) == 0 && !reference(receiver) && receiver.tag != .Native)
     receiver = nullish(receiver) ? vm.global : try boxed(vm,receiver);
   obj := try vm.make(.Object);
-  protoKey := try vm.string("prototype");
-  proto := try read(vm,callee,protoKey,false);
-  if (vm.fault != .None) return .Ok(undefined());
-  if (!reference(proto)) proto = try generatorBase(vm);
-  vm.objects.asMutSlice()[obj.id].proto = link(proto);
+  if ((f.flags & ast.ASYNC) != 0) {
+    // Internal continuations are not affected by user changes to the
+    // public synchronous generator prototype.
+    vm.objects.asMutSlice()[obj.id].proto = link(item(.Null,0));
+    labels: [3]str = { "Generator.next","Generator.return","Generator.throw" };
+    for (i: usize = 0; i < 3; i++) {
+      key := try vm.string(labels[i][10..]);
+      method := try vm.program.strings.intern(labels[i]);
+      try intrinsicField(vm,obj,key,item(.Native,method),HIDDEN);
+    }
+  } else {
+    protoKey := try vm.string("prototype");
+    proto := try read(vm,callee,protoKey,false);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (!reference(proto)) proto = try generatorBase(vm);
+    vm.objects.asMutSlice()[obj.id].proto = link(proto);
+  }
   index := vm.generators.len();
   try vm.generators.push(Activation.new(vm.a,obj.id,callee));
   vm.objects.asMutSlice()[obj.id].kind = GENERATOR_KIND;
@@ -2546,6 +2561,7 @@ fn resumeGenerator(vm: &mut VM, obj: Value, action: Action, input: Value) -> Res
   local := vm.frames.asSlice()[frame];
   local.args = base;
   vm.generators.asMutSlice()[index].stage = .Running;
+  vm.generators.asMutSlice()[index].awaiting = false;
   vm.generators.asMutSlice()[index].action = action;
   previous := vm.activeGenerator;
   home := vm.home;
@@ -2560,7 +2576,12 @@ fn resumeGenerator(vm: &mut VM, obj: Value, action: Action, input: Value) -> Res
   if (done) vm.generators.asMutSlice()[index].finish(vm.a);
   if (vm.fault != .None) return .Ok(undefined());
   if (!done && vm.generators.asSlice()[index].delegate.object.tag != .Undefined) return .Ok(value);
-  return iteratorResult(vm,value,done);
+  step := try iteratorResult(vm,value,done);
+  if (!done && vm.generators.asSlice()[index].awaiting) {
+    key := try vm.string("awaiting");
+    try assign(vm,step,key,boolean(true),OWN_DATA);
+  }
+  return .Ok(step);
 }
 
 fn suspendGenerator(vm: &mut VM, pc: u32, frame: usize, environment: usize, base: usize,
@@ -2628,7 +2649,6 @@ fn constructWithTarget(vm: &mut VM, callee: Value, receiver: Value, args: usize,
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError> {
   if (vm.depth >= 128) return .Ok(vm.fail(.Limit));
   if (callee.tag != .Function && callee.tag != .Native) return .Ok(vm.fail(.TypeError));
-  vm.callNames[vm.depth] = callee.tag == .Native ? callee.id : NO_NODE;
   vm.depth++;
   // Ordinary synchronous calls do not need the constructor, bound
   // receiver, async or class setup below. Save the routine by value
@@ -2651,6 +2671,9 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
       }
     }
   }
+  // The ordinary path records its compiled name in execute(). Only
+  // native and indirect calls need an entry filled before dispatch.
+  vm.callNames[vm.depth-1] = callee.tag == .Native ? callee.id : NO_NODE;
   result := undefined();
   if (callee.tag == .Native) {
     result = try nativeCall(vm, callee, receiver, args, argc, construct);
@@ -2688,10 +2711,21 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
     parent := vm.objects.asSlice()[callee.id].base;
     f := vm.program.functions()[fid];
     asynchronous := (f.flags & ast.ASYNC) != 0;
-    if ((f.flags & ast.GENERATOR) != 0) {
+    if ((f.flags & (ast.GENERATOR | ASYNC_BODY)) != 0) {
       if (construct) result = vm.fail(.TypeError);
-      else if (asynchronous) result = vm.fail(.Unsupported);
-      else result = try startGenerator(vm,&f,parent,receiver,args,argc,callee);
+      else if (asynchronous && vm.prelude == NO_NODE) result = vm.fail(.Unsupported);
+      else {
+        result = try startGenerator(vm,&f,parent,receiver,args,argc,callee);
+        // Exceptions from defaults and destructuring reject an async
+        // function's promise before the first suspension point.
+        if (asynchronous && vm.fault != .None && (f.flags & ast.GENERATOR) == 0)
+          result = try settleAsync(vm,result);
+        else if (asynchronous && vm.fault == .None) {
+          hook := try vm.globalValue((f.flags & ast.GENERATOR) != 0 ? "__silkAsyncIterator" : "__silkAsyncBody");
+          values: [1]Value = { result };
+          result = try vm.callback(hook,values);
+        }
+      }
     } else if (asynchronous && vm.prelude == NO_NODE) result = vm.fail(.Unsupported);
     else if (asynchronous && construct) result = vm.fail(.TypeError);
     else if ((construct && f.arrow) || (!construct && f.classInitializer)) result = vm.fail(.TypeError);
@@ -2730,14 +2764,7 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
         if (body.tag == .Function) result = try invoke(vm, body, receiver, args, argc, false);
       }
       vm.home = oldHome;
-      if (asynchronous && (vm.fault == .None || vm.fault == .Exception)) {
-        failed := vm.fault == .Exception;
-        values: [2]Value = { boolean(failed), failed ? vm.thrown : result };
-        vm.thrown = undefined();
-        vm.fault = .None;
-        hook := try vm.globalValue("__silkAsync");
-        result = try vm.callback(hook, values);
-      }
+      if (asynchronous) result = try settleAsync(vm,result);
       if (construct && !baseCall && vm.fault == .None) {
         size := vm.objects.asSlice()[receiver.id].fields.len();
         vm.objects.asMutSlice()[callee.id].hint = size <= 128 ? (u8)size : 0;
@@ -3015,6 +3042,16 @@ fn takeException(vm: &mut VM) -> Result<Value,AllocError> {
   return .Ok(out);
 }
 
+fn settleAsync(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
+  if (vm.fault == .Unsupported || vm.fault == .Limit || vm.fault == .Invalid || vm.fault == .Terminated)
+    return .Ok(undefined());
+  failed := vm.fault != .None;
+  if (failed) value = try takeException(vm);
+  args: [2]Value = { boolean(failed), value };
+  hook := try vm.globalValue("__silkAsync");
+  return vm.callback(hook,args);
+}
+
 fn deferredImport(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redirect: u32) -> Result<Value, AllocError> {
   if (vm.prelude == NO_NODE) return .Ok(vm.fail(.Unsupported));
   hook := try vm.globalValue("__silkAsync");
@@ -3109,14 +3146,23 @@ struct Delegation { value: Value, done: bool, returning: bool }
 
 // yield* keeps the iterator's original next method. Return and throw are
 // looked up when sent, and a pending return can itself yield another result.
-fn delegateStep(vm: &mut VM, input: Value) -> Result<Delegation,AllocError> {
+fn delegateStep(vm: &mut VM, input: Value, asynchronous: bool) -> Result<Delegation,AllocError> {
   index := vm.activeGenerator;
   iter := vm.generators.asSlice()[index].delegate;
   action := vm.generators.asSlice()[index].action;
   empty: Delegation = {};
   vm.generators.asMutSlice()[index].delegate = { undefined(),undefined() };
+  kind := vm.generators.asSlice()[index].delegateMode;
   if (iter.object.tag == .Undefined) {
-    method := try read(vm,input,item(.Symbol,ITERATOR),false);
+    method := undefined();
+    kind = .Sync;
+    if (asynchronous) {
+      method = try read(vm,input,item(.Symbol,ASYNC_ITERATOR),false);
+      if (vm.fault != .None) return .Ok(empty);
+      kind = nullish(method) ? IterMode.AsyncFromSync : IterMode.Async;
+    }
+    if (nullish(method)) method = try read(vm,input,item(.Symbol,ITERATOR),false);
+    vm.generators.asMutSlice()[index].delegateMode = kind;
     iter = try openIterator(vm,input,method);
     if (vm.fault != .None) return .Ok(empty);
     action = .Next;
@@ -3129,7 +3175,7 @@ fn delegateStep(vm: &mut VM, input: Value) -> Result<Delegation,AllocError> {
     if (vm.fault != .None) return .Ok(empty);
     if (nullish(method)) {
       if (action == .Return) return .Ok({input,true,true});
-      try closeIterator(vm,iter.object,.Sync);
+      try closeIterator(vm,iter.object,kind);
       if (vm.fault == .None) vm.fail(.TypeError);
       return .Ok(empty);
     }
@@ -3138,6 +3184,7 @@ fn delegateStep(vm: &mut VM, input: Value) -> Result<Delegation,AllocError> {
   try vm.stack.push(input);
   step := try invoke(vm,method,iter.object,base,1,false);
   vm.stack.truncate(base);
+  if (kind == .Async) step = try awaited(vm,step);
   if (vm.fault != .None) return .Ok(empty);
   if (!reference(step)) { vm.fail(.TypeError); return .Ok(empty); }
   doneKey := try vm.string("done");
@@ -3152,13 +3199,30 @@ fn delegateStep(vm: &mut VM, input: Value) -> Result<Delegation,AllocError> {
   return .Ok({value,true,action == .Return});
 }
 
+// A return and a throw both leave iterators owned by the protected
+// statement before its catch/finally body starts. Keep outer loops active.
+fn closeAbove(vm: &mut VM, base: usize, height: usize) -> Result<bool,AllocError> {
+  i := vm.resources.len();
+  while (i > base) {
+    i--;
+    r := vm.resources.asSlice()[i];
+    if (r.iteratorHeight > height) {
+      _ := vm.resources.remove(i);
+      try closeIterator(vm,r.obj,r.mode);
+      if (vm.fault == .Limit || vm.fault == .Unsupported || vm.fault == .Invalid || vm.fault == .Terminated)
+        return .Ok(false);
+    }
+  }
+  return .Ok(true);
+}
+
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
   completion := undefined();
   arguments := undefined();
   environment := frame;
-  if ((f.flags & ast.GENERATOR) != 0) {
+  if ((f.flags & (ast.GENERATOR | ASYNC_BODY)) != 0) {
     state := &vm.generators.asSlice()[vm.activeGenerator];
     if (state.stage == .Running) {
       pc = state.pc;
@@ -3175,30 +3239,10 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     inst := &vm.program.instructions.asSlice()[pc++];
     vm.offset = inst.source;
     op := inst.op;
-    if (op == Op.Resume) {
-      if ((f.flags & ast.GENERATOR) == 0) return .Ok(vm.fail(.Invalid));
-      action := vm.generators.asSlice()[vm.activeGenerator].action;
-      if (action == .Next) continue;
-      op = action == .Throw ? Op.Throw : Op.Return;
-    }
     mode := (i32)inst.mode;
     x := inst.x;
     y := inst.y;
     out: Value = {};
-    if (op == Op.Delegate) {
-      if ((f.flags & ast.GENERATOR) == 0) return .Ok(vm.fail(.Invalid));
-      input := vm.pop();
-      answer := try delegateStep(vm,input);
-      if (vm.fault == .None) {
-        if (!answer.done) {
-          try suspendGenerator(vm,pc-1,frame,environment,local.args,arguments,completion,handlerBase,resourceBase);
-          return .Ok(answer.value);
-        }
-        try vm.stack.push(answer.value);
-        if (!answer.returning) continue;
-        op = .Return;
-      }
-    }
     if ((op == Op.Load || op == Op.LoadField) && environment == frame && local.shadow == 0 &&
         (op == Op.LoadField ? (u32)mode : y) <= 1) {
       // The current and immediate outer activation cover most reads.
@@ -3527,20 +3571,41 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       home := vm.program.functions()[x].classInitializer ? out : vm.home;
       vm.objects.asMutSlice()[out.id].home = link(home);
       vm.frames.asMutSlice()[frame].retained = true;
-    } else if (op == Op.Delegate) {
-      // Only a failed delegation reaches the common exception path.
-      if (vm.fault == .None) return .Ok(vm.fail(.Invalid));
-    } else if (op == Op.Yield) {
-      if ((f.flags & ast.GENERATOR) == 0) return .Ok(vm.fail(.Invalid));
-      value := mode == 0 ? undefined() : vm.pop();
-      try suspendGenerator(vm,pc,frame,environment,local.args,arguments,completion,handlerBase,resourceBase);
-      return .Ok(value);
     } else if (op == Op.Pop) { vm.pop(); continue; }
     else if (op == Op.Dup) out = vm.peek(0);
     else if (op == Op.Completion) { completion = vm.pop(); continue; }
-    else if (op == Op.Return || op == Op.Jump || op == Op.Finish) {
+    else if (op == Op.Return || op == Op.Jump || op == Op.Finish ||
+             op == Op.Resume || op == Op.Delegate || op == Op.Yield) {
       value := undefined();
-      if (op == Op.Finish) {
+      // A sent return or throw must follow the same finally and catch
+      // targets as an explicit control transfer in the generator body.
+      if (op == Op.Yield || op == Op.Resume || op == Op.Delegate) {
+        if ((f.flags & (ast.GENERATOR | ASYNC_BODY)) == 0) return .Ok(vm.fail(.Invalid));
+        if (op == Op.Yield) {
+          vm.generators.asMutSlice()[vm.activeGenerator].awaiting = mode == 2;
+          value = mode == 0 ? undefined() : vm.pop();
+          try suspendGenerator(vm,pc,frame,environment,local.args,arguments,completion,handlerBase,resourceBase);
+          return .Ok(value);
+        }
+        if (op == Op.Resume) {
+          action := vm.generators.asSlice()[vm.activeGenerator].action;
+          if (action == .Next) continue;
+          op = action == .Throw ? Op.Throw : Op.Return;
+          value = vm.pop();
+        } else {
+          input := vm.pop();
+          answer := try delegateStep(vm,input,(f.flags & ast.ASYNC) != 0);
+          if (vm.fault == .None) {
+            if (!answer.done) {
+              try suspendGenerator(vm,pc-1,frame,environment,local.args,arguments,completion,handlerBase,resourceBase);
+              return .Ok(answer.value);
+            }
+            if (!answer.returning) { try vm.stack.push(answer.value); continue; }
+            value = answer.value;
+            op = .Return;
+          }
+        }
+      } else if (op == Op.Finish) {
         if (vm.handlers.len() <= handlerBase) return .Ok(vm.fail(.Invalid));
         prior := match vm.handlers.pop() { .Some(h) => h, .None => { return .Ok(vm.fail(.Invalid)); }, };
         if (prior.action == .Finally) continue;
@@ -3551,11 +3616,15 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       if (op == Op.Throw) {
         vm.thrown = value;
         vm.fault = .Exception;
-      } else {
+      } else if (vm.fault == .None) {
         redirected := false;
         while (vm.handlers.len() > handlerBase) {
           h := vm.handlers.asSlice()[vm.handlers.len()-1];
           if (op == Op.Jump && x >= h.start && x < (h.running ? h.end : h.pc)) break;
+          if (op == Op.Return && vm.resources.len() > resourceBase) {
+            if (!(try closeAbove(vm,resourceBase,h.height))) return .Ok(undefined());
+            if (vm.fault != .None) break;
+          }
           _ := vm.handlers.pop();
           if (h.end != 0 && !h.running) {
             h.running = true;
@@ -3570,9 +3639,11 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
           }
         }
         if (redirected) continue;
-        if (op == Op.Return) return .Ok(value);
-        pc = x;
-        continue;
+        if (vm.fault == .None) {
+          if (op == Op.Return) return .Ok(value);
+          pc = x;
+          continue;
+        }
       }
     }
     else if (op == Op.Unary) {
@@ -3924,16 +3995,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       while (vm.handlers.len() > handlerBase && vm.handlers.asSlice()[vm.handlers.len()-1].running) { _ := vm.handlers.pop(); }
       if (vm.handlers.len() <= handlerBase) return .Ok(undefined());
       handler := match vm.handlers.pop() { .Some(h) => h, .None => { return .Ok(undefined()); }, };
-      i := vm.resources.len();
-      while (i > resourceBase) {
-        i--;
-        r := vm.resources.asSlice()[i];
-        if (r.iteratorHeight > handler.height) {
-          _ := vm.resources.remove(i);
-          try closeIterator(vm, r.obj, r.mode);
-          if (vm.fault == .Limit || vm.fault == .Unsupported || vm.fault == .Invalid || vm.fault == .Terminated) return .Ok(undefined());
-        }
-      }
+      if (!(try closeAbove(vm,resourceBase,handler.height))) return .Ok(undefined());
       out = try takeException(vm);
       vm.stack.truncate(handler.height);
       pc = handler.pc;
@@ -6620,7 +6682,7 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
   // consume its caller's catch handlers, iterators or using declarations.
   handlerBase := vm.handlers.len();
   resourceBase := vm.resources.len();
-  if ((f.flags & ast.GENERATOR) != 0) {
+  if ((f.flags & (ast.GENERATOR | ASYNC_BODY)) != 0) {
     state := &vm.generators.asSlice()[vm.activeGenerator];
     if (state.stage == .Running) {
       handlerBase -= state.handlers.len();
@@ -7599,6 +7661,8 @@ impl SnapshotIndex {
   }
   fn roots(self: &Self, vm: &VM, g: &mut HeapSnapshot, roots: &[Value]) -> Result<bool,AllocError> {
     try self.link(g,0,vm.global,.Global,0);
+    if (vm.generatorPrototype != 0) try self.link(g,0,item(.Object,vm.generatorPrototype-1),.Prototype,0);
+    if (vm.arrayIteratorPrototype != 0) try self.link(g,0,item(.Object,vm.arrayIteratorPrototype-1),.Prototype,1);
     try self.link(g,0,vm.home,.Home,0);
     try self.link(g,0,vm.completion,.Completion,0);
     try self.link(g,0,vm.message,.Message,0);

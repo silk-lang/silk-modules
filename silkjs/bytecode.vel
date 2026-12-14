@@ -17,6 +17,8 @@ import std.mem.layout { AllocError }
 // Only routines that use new.target directly or in a nested arrow need
 // the extra lexical slot. The flag is serialized in existing function flags.
 pub const READS_NEW_TARGET: u32 = 32768;
+pub const ASYNC_BODY: u32 = 65536;
+const CAPTURE_ARGUMENTS: u32 = 131072;
 pub enum Op : u8 {
   Constant, Undefined, This, Load, Store, Init, Global, GlobalStore, Arg, Rest, Arguments, Closure,
   Pop, Dup, Completion, Unary, Binary, Update, UpdateField, Return, Jump, FalseJump, TrueJump,
@@ -145,7 +147,23 @@ impl Builder {
     node := self.tree[id];
     idx := self.scopes.sites()[id].binding;
     if (idx == NO_NODE) {
-      if (op == Op.Load && node.detail == 84) return self.simple(.Arguments);
+      if (op == Op.Load && node.detail == 84) {
+        owner := self.frame;
+        depth: u32 = 0;
+        while (self.tree[owner].kind == Kind.Arrow) {
+          parent := self.scopes.sites()[owner].parent;
+          if (parent == NO_NODE) return .Err(.InvalidLayout);
+          owner = self.scopes.sites()[parent].frame;
+          depth++;
+        }
+        if (depth == 0) return self.simple(.Arguments);
+        target := self.bc.routines.asSlice()[self.functions[owner]];
+        if ((target.flags & CAPTURE_ARGUMENTS) != 0) {
+          slot := target.slots-1;
+          if ((target.flags & READS_NEW_TARGET) != 0) slot--;
+          return self.write(.Load,0,slot,depth);
+        }
+      }
       atom := try self.name(node.detail);
       if (op == .Load) return self.write(.Global, mode, atom, 0);
       if (op == .Store || op == .Init) return self.write(.GlobalStore, mode, atom, 0);
@@ -817,7 +835,10 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   }
   if (k == Kind.Await) {
     try emit(e, left);
-    try e.simple(.Await);
+    if (e.tree[e.frame].kind != Kind.Program && (e.tree[e.frame].flags & ast.ASYNC) != 0) {
+      try e.write(.Yield,2,0,0);
+      try e.simple(.Resume);
+    } else try e.simple(.Await);
     return .Ok(true);
   }
   if (k == Kind.DynamicImport) {
@@ -1065,7 +1086,7 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
   functionId := e.functions[frame];
   data := e.bc.routines.asSlice()[functionId];
   data.start = e.pc();
-  data.flags = n.flags;
+  data.flags = n.flags | (data.flags & (ASYNC_BODY | CAPTURE_ARGUMENTS));
   data.arrow = n.kind == Kind.Arrow;
   e.at = n.start;
   if (n.kind == Kind.Program) try emit(e, frame);
@@ -1092,6 +1113,16 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
     idx: u32 = 0;
     param := e.tree[params].firstChild;
     data.directArgs = data.params != 0 && data.params <= data.slots;
+    // The actual stack arguments are gone when an escaping arrow runs.
+    // Materialize the parent's singleton arguments object before defaults
+    // and capture it through the ordinary lexical environment.
+    if ((data.flags & CAPTURE_ARGUMENTS) != 0) {
+      bcSlot := e.bc.routines.asSlice()[functionId].slots;
+      e.bc.routines.asMutSlice()[functionId].slots++;
+      try e.simple(.Arguments);
+      try e.write(.Init,0,bcSlot,0);
+    }
+    inputs := e.pc();
     while (param != NO_NODE) {
       arg := e.tree[param];
       if (arg.kind != Kind.Identifier) data.directArgs = false;
@@ -1118,10 +1149,10 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
     // A one-to-one prefix of locals can be initialized with the frame.
     // Complex signatures and duplicate bindings retain their instructions.
     if (idx != data.params) data.directArgs = false;
-    if (data.directArgs) e.bc.instructions.truncate(data.start);
+    if (data.directArgs) e.bc.instructions.truncate(inputs);
     // Parameter initialization runs at the call site. The body starts
     // only when the iterator receives its first next().
-    if ((n.flags & ast.GENERATOR) != 0) try e.simple(.Yield);
+    if ((data.flags & (ast.GENERATOR | ASYNC_BODY)) != 0) try e.simple(.Yield);
     try emit(e, body);
     if (e.tree[body].kind != Kind.Block) try e.simple(.Return);
   }
@@ -1147,6 +1178,29 @@ fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, de
   while (i > 0) {
     i--;
     k := tree[i].kind;
+    // The syntax tree is postorder, so enclosing routines already have
+    // IDs here. Async bodies without await need no suspended activation.
+    if (k == Kind.Await) {
+      owner := info.sites()[i].frame;
+      if (owner != NO_NODE && tree[owner].kind != Kind.Program && (tree[owner].flags & ast.ASYNC) != 0) {
+        id := functions.asSlice()[owner];
+        bc.routines.asMutSlice()[id].flags |= ASYNC_BODY;
+      }
+    }
+    if (k == Kind.Identifier && tree[i].detail == 84 && info.sites()[i].binding == NO_NODE) {
+      outer := info.sites()[i].frame;
+      if (outer != NO_NODE && tree[outer].kind == Kind.Arrow) {
+        while (tree[outer].kind == Kind.Arrow) {
+          parent := info.sites()[outer].parent;
+          if (parent == NO_NODE) return .Err(.InvalidLayout);
+          outer = info.sites()[parent].frame;
+        }
+        if (tree[outer].kind == Kind.Function || tree[outer].kind == Kind.Method) {
+          id := functions.asSlice()[outer];
+          bc.routines.asMutSlice()[id].flags |= CAPTURE_ARGUMENTS;
+        }
+      }
+    }
     if (k != Kind.Program && k != Kind.Function && k != Kind.Arrow && k != Kind.Method && k != Kind.Class) continue;
     functions.asMutSlice()[i] = (u32)bc.routines.len();
     data: FunctionCode = { .name = NO_NODE, .selfSlot = NO_NODE, .moduleId = moduleId };
@@ -1415,7 +1469,7 @@ pub fn compile(a: AllocRef, parser: &Parser) -> Result<Bytecode, AllocError> {
 // This compact format is private to the built-in bootstrap. It stores one
 // dependency-free module with IDs starting at zero. Bump when lowering,
 // module initialization, opcode assignments or value tags change.
-pub const PRELUDE_VERSION: u32 = 8;
+pub const PRELUDE_VERSION: u32 = 9;
 
 fn uint(out: &mut ByteBuf, x: u32) -> Result<bool, AllocError> {
   while (x >= 128) {

@@ -78,6 +78,7 @@ for backend in direct llvm; do
     }
     expect 'collections passed' collections.cjs
     expect 'invocation passed' invocation.cjs
+    expect 'async passed' async.cjs
     if [[ "${SILKJS_PCRE2:-0}" == 1 ]]; then
       node semantics.cjs > "$work/expected"
       "$exe" semantics.cjs > "$work/actual"
