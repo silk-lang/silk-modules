@@ -110,8 +110,16 @@ axis conversion for host scrolling. [The harness](harness/state.vel) shows
 the conversions for retained updates, measurement and grid placement.
 For a subgrid with two inherited axes, `WritingAxes.subgridPosition`
 maps definite child cells from a different writing mode into parent
-coordinates. Other mixed writing modes and vertical text shaping remain
-unsupported.
+coordinates.
+
+For a child with perpendicular axes, set `Style.orthogonal` to
+`OrthogonalFlow.Forward` or `OrthogonalFlow.Reverse` to choose the block
+progression. A vertical-rl child in a horizontal parent uses `Reverse`.
+Sizes and offsets stay in parent coordinates. The automatic inline limit
+uses the containing block and the nearest scrollport, with the viewport
+as the fallback. The engine wraps fixed-size inline blocks and handles a
+single flex line. See `orthogonalInline` in [tests.vel](tests.vel).
+General mixed writing modes and vertical text shaping remain unsupported.
 
 ## Text and CSS
 
@@ -198,7 +206,7 @@ empty input, insufficient space or a row larger than its frame. See
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, general float layout, tables, balanced multicolumn layout and complete fragmentation of nested flows. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, arbitrary orthogonal formatting contexts, general float layout, tables, balanced multicolumn layout and complete fragmentation of nested flows. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 

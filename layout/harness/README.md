@@ -131,9 +131,9 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 878 of 1,027 upstream spec and browser inputs.
-All 878 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 587 match and 123 are
+The current native adapter accepts 891 of 1,027 upstream spec and browser inputs.
+All 891 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 600 match and 110 are
 unsupported. Live Chromium comparisons match 284 of 317 fixtures, differ for
 one and exclude 32. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
@@ -153,8 +153,10 @@ using `wrapFlow` and isolate a subtree via `wrapThrough: none`.
 It resolves the exclusion position once against the unwrapped tree.
 The adapter matches all 25 upstream subgrid cases. A template can be the
 string `"subgrid"` or an object with a `subgrid` array of line-name groups
-and repetitions. Orthogonal mapping is limited to explicitly positioned
-items in a subgrid inheriting both axes.
+and repetitions. Within subgrids, orthogonal mapping requires definite
+placement on two inherited axes. Outside grids, perpendicular block and
+single-line flex contents support fixed-size atomic children, with inline
+limits derived from the containing block, viewport and nearest scrollport.
 
 A text run accepts one fixed float on each side. Its outline can be a
 rectangle, circle, ellipse, polygon, uniformly rounded box or inset, or

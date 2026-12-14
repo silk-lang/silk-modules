@@ -81,6 +81,7 @@ are separate from the offline suite.
 |---|---|
 | [layout](layout/) | Block, flexbox, grid, sticky positioning, intrinsic measurement, line breaking and cached reflow |
 | [fonts](fonts/) | Parsing, shaping, variable fonts, fallback, persistent font index, discovery, TrueType, CFF/CFF2, color glyphs, raster and line caches |
+| [font_sets](fonts/int_set/) | Paged integer sets, range iteration and compact Fontations sparse set encoding |
 | [webfonts](webfonts/) | WOFF, WOFF2, SFNT and CSS font faces |
 | [web_url](web_url/) | URL parsing, relative resolution, IDNA, percent encoding and file paths shared by SVG and SilkJS |
 | [svg](svg/) | Static SVG, transforms, curves, paint, nested viewports, clipping, masks, filters, patterns, embedded images, text layout and CPU rasterization |

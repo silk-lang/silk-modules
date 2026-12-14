@@ -115,6 +115,10 @@ function smoke() {
       gridColumnStart:1,gridColumnEnd:4,gridTemplateRows:'subgrid'}),
     node(1,{gridColumnStart:{line:2,name:'inner'},gridColumnEnd:'last'}))).result;
   assert.deepEqual(inherited.sources[2].rects,[{x:78,y:0,width:50,height:16}]);
+  const verticalItems=invoke(doc(node(null,{width:100,maxHeight:45}),
+    node(0,{writingMode:'vertical-rl',width:30}),
+    ...Array.from({length:3},()=>node(1,{display:'inline-block',width:10,height:20})))).result;
+  assert.deepEqual(verticalItems.sources[4].rects,[{x:10,y:0,width:10,height:20}]);
   const gridPages=invoke({fragmentation:columns,...doc(node(null,{display:'grid',
     gridTemplateColumns:[100],gridTemplateRows:[10,20],rowGap:5}),node(0),node(0,{breakBefore:'column'}))}).result;
   assert.deepEqual(gridPages.sources[2].rects,[{x:100,y:0,width:100,height:20}]);

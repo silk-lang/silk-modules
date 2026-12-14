@@ -39,7 +39,11 @@ Rendering defaults to a static image. Use `renderAtTime(a, source, width, height
 - [URL parsing](url.vel) exposes the [shared URL package](../web_url/) for callers resolving document references and registry keys. The caller controls registration and access.
 - `AssetStore.make(a)` creates an explicit URL registry. `registerAsset(url, bytes, mediaType)` accepts up to 16 MiB per asset. Use `renderWithAssets(a, source, width, height, pixels, faces, &store)` or `recordWithAssets(a, source, width, height, faces, &store)`. [Resolution](resources.vel) embeds matching image, feImage and use URLs as data, capped at 64 MiB per snapshot. Only the original document has access to the registry. A nested SVG cannot request additional assets. External use fragments refer to IDs in the registered SVG. Paths are matched literally and the renderer never opens a file or network connection.
 
-The render and record functions also accept [compressed SVG](compressed.vel) roots, including gzip with concatenated members and zlib. Embedded SVG data URLs use the same decoder. The decompressed size limit is 16 MiB. The lower-level XML `parse` function borrows the original bytes and requires plain markup. For namespace resolution, UTF-16, internal DTDs or attribute defaults, use the [XML compatibility package](xml_compatibility/). It has a separate rendering entry point and a W3C XML conformance runner.
+The render and record functions also accept [compressed SVG](compressed.vel) roots, including gzip with concatenated members and zlib. Embedded SVG data URLs use the same decoder. It accepts UTF-16 after decompression and limits each inflated document to 16 MiB.
+
+Use `svg.decompressBounded` and `svg.images.dataBytesBounded` with the same remaining byte count to limit aggregate input across documents. Deduct any uncompressed root markup first. Successful calls deduct the size of the binary payload plus its inflated size if compressed. A failed call leaves the count unchanged. The regular rendering functions apply the per-document limit only. [Compression tests](compressed_tests.vel) cover both exact limits, malformed streams, optional gzip fields and embedded SVG references.
+
+The lower-level XML `parse` function borrows the original bytes and requires plain markup. For namespace resolution, UTF-16, internal DTDs or attribute defaults, use the [XML compatibility package](xml_compatibility/). It has a separate rendering entry point and a W3C XML conformance runner.
 
 ## Retained display lists
 
