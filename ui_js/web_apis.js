@@ -539,6 +539,8 @@
 
   // As the File API's Blob: immutable bytes with a MIME type. No stream().
   const blobBytes = new WeakMap();
+  // Transfer an immutable File snapshot from a synchronous clipboard event.
+  native.clipboardBytes = file => blobBytes.get(file)?.slice();
   const partBytes = (part) => {
     if (part instanceof Blob) return blobBytes.get(part);
     if (part instanceof ArrayBuffer) return new Uint8Array(part.slice(0));

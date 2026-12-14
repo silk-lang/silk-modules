@@ -429,8 +429,9 @@ host.clipboardEvent = function(type, target, text, html, png) {
   if (type === "paste") {
     if (text) data.setData("text/plain", text);
     if (html) data.setData("text/html", html);
-    if (png.length) {
-      const bytes = Uint8Array.from(png, c => c.charCodeAt(0));
+    if (png) {
+      Object.setPrototypeOf(png, ArrayBuffer.prototype);
+      const bytes = new Uint8Array(png);
       const image = FileClass ? new FileClass([bytes], "image.png", {type:"image/png"}) :
         {name:"image.png", type:"image/png", size:bytes.length, arrayBuffer:async () => bytes.buffer};
       data.items.add(image);
@@ -440,7 +441,9 @@ host.clipboardEvent = function(type, target, text, html, png) {
   try {
     const event = new ClipboardEvent(type, {bubbles:true, cancelable:true, clipboardData:data});
     if (node.dispatchEvent(event)) return null;
-    return type === "paste" ? [] : data._entries();
+    if (type === "paste") return [];
+    return data._entries().map(([mime, value]) => [mime,
+      mime === "image/png" ? host.clipboardBytes(value) : value]);
   } finally {
     data._mode = "protected";
   }

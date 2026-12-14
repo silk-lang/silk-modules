@@ -12,6 +12,8 @@ vel run --target realm-tests --backend=llvm -O3
 vel run --target dom-tests --backend=direct -O3
 vel run --target dom-tests --backend=llvm -O3
 vel run --target global-tests --backend=direct -O3
+vel run --target markup-tests --backend=direct
+vel run --target markup-tests --backend=llvm
 (cd workers && vel run --backend=direct -O3)
 vel run --target demo --backend=direct -O3
 vel run --target demo --backend=llvm -O3
@@ -56,6 +58,14 @@ For window and document globals, call `ui.addDom(a, &mut vm)` before running a r
 `Watchdog.run` and `Watchdog.call` provide optional VM polling, a clonable break signal and up to 64 recent long-task samples. Set `SILK_UI_JS_HARD_LIMIT_MS` to apply a time limit. A host should additionally bound any native callbacks it supplies. When rebuilding the app, call `Bridge.unload` while the old VM is still available, then run the new VM.
 
 The VM owns the interned text. String byte buffers are independent of the growing VM tables. Keep the same VM and bytecode alive while the tree or style storage references those strings. Release the tree before replacing the VM. For long-running hosts, the unsafe method `bridge.collect(&mut vm, extra)` traces recorded values and node handles between script turns. Pass all other host-held VM values in `extra`, including owners of borrowed strings. The mutation log still grows. Use trusted scripts. Its instruction limit excludes native work and cannot provide isolation.
+
+## Stylesheets, markup and clipboard
+
+Set `bridge.stylesheetCompiler = true` to enable `__ui.compileStyleSheet(text)` and compile replacements for native styling. The default keeps source-based CSSOM editing available and accepts validated bytes through `sheet.replaceCompiled(bytes)`. A rejected replacement leaves the adopted sheet intact. Changing `adoptedStyleSheets` by index, array methods or length invalidates the connected tree.
+
+For a custom host, create one `ui.Markup.make(a)` per tree. After applying each mutation batch call `markup.sync(&bridge, &vm, &mut tree, start)` before layout, using the same starting offset as `bridge.applyFrom`. Drain `markup.nextImage()` for image loads, or set `externalImages` when a separate adapter handles them. Call `attach` before painting and `detach` immediately afterward to borrow rendered SVG tiles. The desktop window host handles these steps automatically.
+
+A browser realm created by `ui.compileRealm` supports cancellable clipboard events. Start an editor command with `runtime.beginClipboard`, send each queued record through `ui.sendClipboardEvent`, and pass prevention back to `runtime.finishClipboard`. Repeat while `runtime.clipboardPending()` is true. Read requests identify the focused field for `runtime.beginPaste`. Prevented copy and cut events publish the listener's selected formats in `bridge.web.clipboard`. See [the executable examples](markup_tests.vel) for the phase order and the accessibility snapshot API.
 
 ## Regression coverage and limits
 

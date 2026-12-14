@@ -46,6 +46,8 @@ page.opened.then(ok => {
 
 ## Images and Canvas 2D
 
+Use `createNode("svg")` for an inline icon and `createSvgElement("rect")` or another SVG tag for its descendants. The window uses the root's width and height attributes for intrinsic size. CSS controls layout and supplies `currentColor`. The [retained renderer](../markup.vel) reuses the parsed document and sampled pixels across repaints and requests frames for visible animated icons. Descendants participate in the SVG document and share the root's layout and hit target.
+
 [The upstream canvas demo](../canvas/demo.js) exercises text metrics, transformed and stroked text, paths, clipping, gradients, patterns, shadows, blending, checkerboard scaling and pixel readback. Click the drawing to run its pixel checks. The label changes to `CLICKED` on success.
 
 ```js
