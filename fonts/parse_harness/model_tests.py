@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+from struct import unpack_from
 import subprocess
 import tempfile
 
@@ -20,7 +21,39 @@ GROUPS = {
 }
 
 
+def postscript(source):
+    text = (source / 'modules/parse/src/generated_ps_data.silk').read_text()
+    tables = {name: bytes.fromhex(data.replace('\\x', '')) for name, data in
+              re.findall(r'fn (\w+)\(\).*?return b"([^"]+)"', text, re.S)}
+    offsets = unpack_from('>392I', tables['stringsOffsets'])
+    data = tables['stringsData']
+    expected = bytearray()
+    for i, start in enumerate(offsets[:-1]):
+        expected += bytes([offsets[i+1] - start]) + data[start:offsets[i+1]]
+    for table in ('expertCharsetData', 'expertSubsetCharsetData'):
+        expected += tables[table][:128]
+    for table in ('standardEncoding', 'expertEncoding'):
+        expected += tables[table]
+    tests = (source / 'modules/parse/src/cff_basic_tests.silk').read_text()
+    encodings = ['Standard', 'Expert', 'IsoLatin1']
+    entries = re.findall(r'PredefinedEncoding.name\(&PredefinedEncoding\.(\w+), (\d+)\) == "([^"]+)"', tests)
+    if len(entries) < 200:
+        raise ValueError('incomplete predefined encoding cases')
+    for kind, code, name in entries:
+        expected += bytes([encodings.index(kind), int(code), len(name)]) + name.encode()
+    yield 'psData', expected
+    for v2 in range(2):
+        for width, count in enumerate([4, 64, 128, 256], 1):
+            data = bytearray([v2]) + count.to_bytes(4 if v2 else 2, 'big') + bytes([width])
+            for i in range(count + 1):
+                data += (1 + 5*i*(i+1)).to_bytes(width, 'big')
+            for i in range(count):
+                data += bytes([i]) * (10*(i+1))
+            yield f'psIndex{v2}{width}', data
+
+
 def fixtures(source):
+    yield from postscript(source)
     yield from metric_fixtures.fixtures()
     for group, names in GROUPS.items():
         path = source / f'modules/parse/src/generated_{group}_fixtures.silk'
