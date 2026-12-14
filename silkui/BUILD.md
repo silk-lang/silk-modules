@@ -7,6 +7,18 @@ Use the repository root as the `modules` dependency in the app manifest. The roo
 3. Set `plan.stylesheets` to the emitted count. For each native or Canvas `style-N.sheet`, write `uiBuildHost.assetModule(a,bytes,false)` to `style_N.vel`. Use the same helper for a release JS `app_bundle.vel` and optional engine bytecode `app_image.vel` and `core_image.vel`. In development, write `style_updates.vel` with `assetModule(a,path,true)` when sheets are present.
 4. Write `uiBuildHost.source(a,&plan)` to `main.vel`. For browser targets, `uiBuildHost.page(a,&plan)` produces HTML for a colocated `app.wasm` plus the target's JS loader. The DOM loader is in `loom/wasm/web/silk-ui-dom.js`. A Canvas app supplies its own `app-host.js` exporting `runApp`.
 
+## Migrating precompiled styles
+
+`uiBuildStyles.asset` and the optional final `extra` input to `emit` accept
+compact VCS1, VELCSS and [compiler-produced SILKCSS](../css/README.md#reading-existing-stylesheet-assets).
+The build emits compact sheets in input order. For an existing SILKUIST
+update containing a mix of formats, `uiStyleLoader.decodeInto` places the
+converted trees in caller storage. `Watch.poll` stages and validates the
+whole candidate before replacing active roots. A capacity failure can be
+retried with larger storage. Use a separate arena for each live snapshot.
+[The benchmark](style_loader_bench.vel) measures conversion and reload
+separately on the original showcase asset.
+
 ## Application adapters
 
 A native or Canvas entry point receives `&uiBuildHost.Launch`. The app exports `loom`, `canvas`, `engine` or `node`, returning an `i32` exit code. Node receives a second argument of type `&pool.WorkPool`. When `plan.natives` is enabled on a JS host, the final argument is the result of `natives.all()`. The dispatcher type belongs to the project. The launch record supplies window configuration, capability requests, bundle bytes, optional images and the development update path. The adapter applies those settings to the runtime it selects. A DOM adapter exports `open() -> usize` and `call(usize,u32,f64,f64,f64) -> f64`.

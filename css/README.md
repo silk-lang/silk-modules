@@ -263,6 +263,19 @@ The sheet borrows only `output`. The report groups repeated diagnostics.
 It covers the UI compiler's supported subset. Full CSS grammar validation
 and error recovery for malformed tokens are still open.
 
+## Reading existing stylesheet assets
+
+Use `cssSheetLegacy.native(bytes,limits)` to borrow a compact VCS1 tree
+or its versioned VELCSS envelope. To migrate a compiler-produced SILKCSS
+sheet, call `cssSheetLegacy.stage(a,bytes,limits,storage)` and pass the
+returned byte range to `cssSheetLegacy.take(storage[..n])` for validation.
+Keep the compact result for subsequent loads. The [importer](sheet_legacy.vel)
+checks the tables, reserializes the compiler's first token buffer and
+compiles it with Vel's supported CSS grammar. This requires the original
+token stream and supports SILKCSS v9 and the two v8 catalogs shipped with
+the [UI benchmark fixtures](fixtures/silkcss). Hand-built tables without
+a source buffer and arbitrary catalog versions are unsupported.
+
 ## Reusing compiled styles
 
 Call `SheetProgram.make(groups, rules, frames)` and `load(&sheet, &mut layers)`
