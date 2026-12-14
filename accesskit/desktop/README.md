@@ -12,6 +12,17 @@ Add the appropriate package under the app's `[dependencies]`. For example, use `
 
 The portable model can be used without a native sink. Read the current bytes with `model.current.record(id)`. The model exposes the root list, focus, changed and removed IDs, notifications, and encoded old and new UIA property values. Feed test input with `model.enqueue(action)`. Use `ui.desktop.mac` or `ui.desktop.win` for role, tag, flag, pattern, action and event constants.
 
+## Silk UI windows
+
+The optional [silkui_desktop_access package](ui/lib.vel) connects these providers to a retained Silk UI tree. Add a path dependency on `accesskit/desktop/ui` and link the appropriate provider as described below. Keep one session per window on its owning thread.
+
+* On macOS call `Session.forAppKit(allocator, id, focused)` with the native window ID. For Windows call the unsafe `Session.forHwnd(allocator, hwnd, focused)` with the live HWND from the Win32 raw surface. Both constructors return an option. Destroy the session before the window.
+* Call `setFocused` on a host focus change. The session waits for an accessibility client to request the tree, detectable with `wanted()`. After layout, call `publish(&tree, &runtime, scale, title)` for the first full tree and subsequent deltas. A frame with unchanged content and title produces no provider update.
+* Call `pump(&mut tree, &mut runtime)` before replacing a snapshot. It drains platform actions, checks the target generation and delivers input to the application runtime. Process the resulting events and publish another frame as needed.
+* From `accesskit/desktop/ui`, run `vel run --target tests --backend=direct -O3 --cfg allocChecks` and repeat with LLVM. Both backends passed portable AppKit and UIA checks for incremental publication, focus, clicks, text replacement and a recycled ID. The object targets `appkit` and `uia` cross-compiled for macOS arm64 and Windows x64 on Linux. Native screen reader interaction on those operating systems remains unverified.
+
+See the [AT-SPI session](../unix/ui/lib.vel) for Linux.
+
 ## Platform details
 
 * On macOS, `NativeSink.forWindow(window)` takes the window bridge's numeric identifier. The unsafe `NativeSink.forView(pointer)` accepts a live NSView. The provider handles accessibility hit testing, screen coordinates, focused elements, actions, text ranges, announcements, selected rows, and VoiceOver attributes including the heading level and logical position and size of feed articles.
