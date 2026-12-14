@@ -9,12 +9,12 @@ function transfer(from,to){
     to.feed(bytes.subarray(mid))
   }
 }
-function pair(version,name){
+function pair(version,name,rejectUnauthorized=true){
   const options={maxVersion:version,minVersion:version,ALPNProtocols:['h2','http/1.1']}
   const server=tls.createSecureContext({...options,key,cert,ca:cert})
   const client=tls.createSecureContext({...options,key,cert,ca:cert})
   const s=new tls.MemorySession(server,{isServer:true,requestCert:true})
-  const c=new tls.MemorySession(client,{servername:name})
+  const c=new tls.MemorySession(client,{servername:name,rejectUnauthorized})
   try{
     for(let i=0;i<16;i++){
       const left=c.handshake()
@@ -22,6 +22,11 @@ function pair(version,name){
       const right=s.handshake()
       transfer(s,c)
       if(left&&right)break
+    }
+    if(!rejectUnauthorized){
+      ensure(!c.authorized&&c.authorizationError==='ERR_TLS_CERT_ALTNAME_INVALID')
+      ensure(s.authorized)
+      return
     }
     ensure(name==='localhost')
     ensure(s.authorized&&c.authorized)
@@ -39,12 +44,13 @@ function pair(version,name){
     transfer(c,s)
     ensure(s.read().length===0)
   }catch(e){
-    if(name==='localhost'||e.code!=='ERR_SSL_TLS_OPERATION_FAILED')throw e
+    if(!rejectUnauthorized||name==='localhost'||e.code!=='ERR_SSL_TLS_OPERATION_FAILED')throw e
     ensure(!c.authorized)
   }finally{c.close();s.close();client.close();server.close()}
 }
 pair('TLSv1.2','localhost')
 pair('TLSv1.3','localhost')
+pair('TLSv1.3','wrong.test',false)
 pair('TLSv1.3','wrong.test')
 ensure(__tls('openHandles',[])===0)
 console.log('Memory TLS passed')
