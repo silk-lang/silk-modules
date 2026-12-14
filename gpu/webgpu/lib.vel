@@ -21,6 +21,7 @@ import std.os.dl { DynamicLib, RTLD_NOW }
 import std.collections.vec { Vec }
 
 pub import errors { GpuError }
+pub import compilation { CompilationInfo, CompilationMessage }
 pub import capabilities { AdapterInfo, SupportedFeatures }
 
 pub struct Handle {
@@ -56,7 +57,16 @@ impl PipelineRequest {
     return self.serial != 0 && self.serial == other.serial && self.owner == other.owner;
   }
 }
-owned struct PipelineJob { data: Vec<Completion>, kind: Kind, serial: u64, future: u64 }
+pub struct StatusRequest { token: PipelineRequest }
+pub struct CompilationRequest { token: PipelineRequest }
+enum JobKind { Pipeline, Compute, Scope, Queue, Info }
+owned struct PendingJob {
+  data: Vec<Completion>,
+  reports: Vec<CompilationInfo>,
+  kind: JobKind,
+  serial: u64,
+  future: u64,
+}
 enum BuiltPipeline { Immediate(Handle), Deferred(PipelineRequest) }
 
 struct Callbacks {
@@ -84,7 +94,7 @@ pub owned struct Device {
   lostReason: u32,
   resources: Vec<Resource>,
   alloc: AllocRef,
-  requests: Vec<PipelineJob>,
+  requests: Vec<PendingJob>,
   abandoned: usize,
   generation: u64,
   pub backend: u32,
@@ -97,7 +107,7 @@ pub owned struct Device {
 impl Drop for Device {
   fn drop(self: &mut Self) {
     self.discard();
-    self.drainPipelines(true);
+    self.drainRequests(true);
     self.resetTo(0);
     unsafe {
       if (self.queue != nullptr) self.api.wgpuQueueRelease(self.queue);
@@ -177,7 +187,7 @@ impl Device {
     };
     if (instance == nullptr) return .Err(.NoInstance);
     gpu: Device = { .library = lib, .api = api, .instance = instance, .callbacks = c,
-      .alloc = a, .requests = Vec<PipelineJob>.new(a), .resources = Vec<Resource>.new(a) };
+      .alloc = a, .requests = Vec<PendingJob>.new(a), .resources = Vec<Resource>.new(a) };
     return .Ok(gpu);
   }
 
@@ -284,18 +294,35 @@ impl Device {
     return .Err(.Internal);
   }
 
-  pub fn pushValidation(self: &mut Self) {
-    unsafe { self.api.wgpuDevicePushErrorScope(self.device,sys.WGPUErrorFilter_Validation); }
+  pub fn pushErrorScope(self: &mut Self, filter: u32) {
+    unsafe { self.api.wgpuDevicePushErrorScope(self.device,filter); }
   }
 
-  pub fn popValidation(self: &mut Self) -> Result<bool,GpuError> {
+  pub fn pushValidation(self: &mut Self) { self.pushErrorScope(sys.WGPUErrorFilter_Validation); }
+
+  fn scopeResult(self: &Self) -> Result<bool,GpuError> {
+    if (self.result.status == sys.WGPUPopErrorScopeStatus_CallbackCancelled) return .Err(.DeviceLost);
+    if (self.result.status != sys.WGPUPopErrorScopeStatus_Success) return .Err(.Validation);
+    if (self.result.error == sys.WGPUErrorType_NoError) return .Ok(true);
+    if (self.result.error == sys.WGPUErrorType_Validation) return .Err(.Validation);
+    if (self.result.error == sys.WGPUErrorType_OutOfMemory) return .Err(.OutOfMemory);
+    return .Err(.Internal);
+  }
+
+  fn queueResult(self: &Self) -> Result<bool,GpuError> {
+    if (self.result.status == sys.WGPUQueueWorkDoneStatus_CallbackCancelled) return .Err(.DeviceLost);
+    if (self.result.status != sys.WGPUQueueWorkDoneStatus_Success) return .Err(.Queue);
+    return .Ok(true);
+  }
+
+  pub fn popValidation(self: &mut Self) -> Result<bool,GpuError> { return self.popErrorScope(); }
+
+  pub fn popErrorScope(self: &mut Self) -> Result<bool,GpuError> {
     cb := self.callbacks.pop;
     cb.userdata1 = unsafe { (*u8)&mut self.result };
     future := unsafe { self.api.wgpuDevicePopErrorScope(self.device,&cb) };
     try self.wait(future);
-    if (self.result.status != sys.WGPUPopErrorScopeStatus_Success || self.result.error != sys.WGPUErrorType_NoError)
-      return .Err(.Validation);
-    return .Ok(true);
+    return self.scopeResult();
   }
 
   pub fn finishWork(self: &mut Self) -> Result<bool,GpuError> {
@@ -303,8 +330,7 @@ impl Device {
     cb.userdata1 = unsafe { (*u8)&mut self.result };
     future := unsafe { self.api.wgpuQueueOnSubmittedWorkDone(self.queue,&cb) };
     try self.wait(future);
-    if (self.result.status != sys.WGPUQueueWorkDoneStatus_Success) return .Err(.Queue);
-    return .Ok(true);
+    return self.queueResult();
   }
 
   fn retain(self: &mut Self, kind: Kind, ptr: *void, release: *fn(*void) -> void) -> Result<Handle,GpuError> {
@@ -343,7 +369,7 @@ impl Device {
   // remains valid until drop, so checkErrors can still drain its loss event.
   pub fn destroy(self: &mut Self) {
     self.discard();
-    self.drainPipelines(true);
+    self.drainRequests(true);
     self.resetTo(0);
     unsafe { self.api.wgpuDeviceDestroy(self.device); }
   }
@@ -665,7 +691,7 @@ impl Device {
 
   // Each WaitAnyOnly callback writes into its own stable heap allocation.
   // Jobs survive moving Device and ordinary resource-stack rollbacks.
-  fn pipelineSlot(self: &Self, id: PipelineRequest) -> usize {
+  fn requestSlot(self: &Self, id: PipelineRequest) -> usize {
     if (id.owner == self.device && id.serial != 0) {
       for (i: usize = 0; i < self.requests.len(); i++) {
         if (self.requests.asSlice()[i].serial == id.serial) return i;
@@ -674,7 +700,7 @@ impl Device {
     return self.requests.len();
   }
 
-  fn completePipeline(self: &mut Self, index: usize, timeout: u64) -> Result<bool,GpuError> {
+  fn completeRequest(self: &mut Self, index: usize, timeout: u64) -> Result<bool,GpuError> {
     job := &mut self.requests.asMutSlice()[index];
     if (job.future == 0) return .Ok(true);
     info: WGPUFutureWaitInfo = {};
@@ -689,6 +715,7 @@ impl Device {
   fn releaseJob(self: &mut Self, index: usize) {
     if let .Some(job) = self.requests.swapRemove(index) {
       if (job.serial == 0) self.abandoned--;
+      if (job.kind != .Compute && job.kind != .Pipeline) return;
       ptr := job.data.asSlice()[0].handle;
       if (ptr != nullptr) {
         unsafe {
@@ -699,25 +726,30 @@ impl Device {
     }
   }
 
-  fn drainPipelines(self: &mut Self, all: bool) {
+  fn drainRequests(self: &mut Self, all: bool) {
     i := self.requests.len();
     while (i > 0 && (all || self.abandoned > 0)) {
       i--;
       if (!all && self.requests.asSlice()[i].serial != 0) continue;
       timeout: u64 = all ? ~(u64)0 : 0;
-      if (match self.completePipeline(i,timeout) { .Ok(done) => done, .Err(_) => false }) self.releaseJob(i);
+      if (match self.completeRequest(i,timeout) { .Ok(done) => done, .Err(_) => false }) self.releaseJob(i);
     }
   }
 
-  fn request(self: &mut Self, kind: Kind) -> Result<PipelineRequest,GpuError> {
-    self.drainPipelines(false);
-    data := Vec<Completion>.new(self.alloc);
-    if let .Err(_) = data.reserveExact(1) { return .Err(.Allocation); }
+  fn request(self: &mut Self, kind: JobKind) -> Result<PipelineRequest,GpuError> {
+    self.drainRequests(false);
     self.generation++;
-    empty: Completion = {};
-    if let .Err(_) = data.push(empty) { return .Err(.Allocation); }
     id: PipelineRequest = { self.device, self.generation };
-    job: PipelineJob = { .kind = kind, .serial = id.serial, .data = data };
+    job: PendingJob = { .kind=kind, .serial=id.serial,
+      .data=Vec<Completion>.new(self.alloc), .reports=Vec<CompilationInfo>.new(self.alloc) };
+    if (kind == .Info) {
+      if let .Err(_) = job.reports.reserveExact(1) { return .Err(.Allocation); }
+      if let .Err(_) = job.reports.push(CompilationInfo.new(self.alloc)) { return .Err(.Allocation); }
+    } else {
+      if let .Err(_) = job.data.reserveExact(1) { return .Err(.Allocation); }
+      empty: Completion = {};
+      if let .Err(_) = job.data.push(empty) { return .Err(.Allocation); }
+    }
     if let .Err(_) = self.requests.push(job) { return .Err(.Allocation); }
     return .Ok(id);
   }
@@ -740,24 +772,25 @@ impl Device {
     return .Ok(id);
   }
 
-  pub fn pollPipeline(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
-    index := self.pipelineSlot(id);
+  fn pollRequest(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
+    index := self.requestSlot(id);
     if (index == self.requests.len()) return .Err(.InvalidHandle);
-    return self.completePipeline(index,0);
+    return self.completeRequest(index,0);
   }
 
-  pub fn waitPipeline(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
-    index := self.pipelineSlot(id);
+  fn waitRequest(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
+    index := self.requestSlot(id);
     if (index == self.requests.len()) return .Err(.InvalidHandle);
-    return self.completePipeline(index,~(u64)0);
+    return self.completeRequest(index,~(u64)0);
   }
 
   // Borrow an extra reference on the ordinary device stack. The request
   // stays reusable across stack resets until the owner releases it.
   pub fn acquirePipeline(self: &mut Self, id: PipelineRequest) -> Result<Handle,GpuError> {
-    index := self.pipelineSlot(id);
+    index := self.requestSlot(id);
     if (index == self.requests.len()) return .Err(.InvalidHandle);
     job := &self.requests.asSlice()[index];
+    if (job.kind != .Compute && job.kind != .Pipeline) return .Err(.InvalidHandle);
     if (job.future != 0) return .Err(.InvalidState);
     answer := &job.data.asSlice()[0];
     ptr := answer.handle;
@@ -767,27 +800,38 @@ impl Device {
       if (answer.status == sys.WGPUCreatePipelineAsyncStatus_CallbackCancelled) return .Err(.DeviceLost);
       return .Err(.Internal);
     }
-    kind := job.kind;
-    if (kind == .Compute) {
+    if (job.kind == .Compute) {
       unsafe { self.api.wgpuComputePipelineAddRef(ptr); }
       release := self.api.wgpuComputePipelineRelease;
-      return self.retain(kind,ptr,release);
+      return self.retain(Kind.Compute,ptr,release);
     }
     unsafe { self.api.wgpuRenderPipelineAddRef(ptr); }
     release := self.api.wgpuRenderPipelineRelease;
-    return self.retain(kind,ptr,release);
+    return self.retain(Kind.Pipeline,ptr,release);
   }
 
-  pub fn releasePipeline(self: &mut Self, id: PipelineRequest) -> bool {
-    index := self.pipelineSlot(id);
+  fn releaseRequest(self: &mut Self, id: PipelineRequest) -> bool {
+    index := self.requestSlot(id);
     if (index == self.requests.len()) return false;
     if (self.requests.asSlice()[index].future == 0) self.releaseJob(index);
     else {
       self.requests.asMutSlice()[index].serial = 0;
       self.abandoned++;
-      self.drainPipelines(false);
+      self.drainRequests(false);
     }
     return true;
+  }
+
+  pub fn pollPipeline(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
+    return self.pollRequest(id);
+  }
+
+  pub fn waitPipeline(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
+    return self.waitRequest(id);
+  }
+
+  pub fn releasePipeline(self: &mut Self, id: PipelineRequest) -> bool {
+    return self.releaseRequest(id);
   }
 
   pub fn finishPipeline(self: &mut Self, id: PipelineRequest) -> Result<Handle,GpuError> {
@@ -1752,5 +1796,105 @@ impl Drop for DeviceRequest {
     if (self.phase == .AdapterPending || self.phase == .DevicePending) {
       if let .Err(_) = self.wait() {}
     }
+  }
+}
+
+impl Device {
+  pub fn startPopErrorScope(self: &mut Self) -> Result<StatusRequest,GpuError> {
+    id := try self.request(.Scope);
+    index := self.requests.len()-1;
+    job := &mut self.requests.asMutSlice()[index];
+    cb := self.callbacks.pop;
+    unsafe {
+      cb.userdata1 = (*u8)job.data.asMutSlice().ptr;
+      job.future = self.api.wgpuDevicePopErrorScope(self.device,&cb);
+    }
+    request: StatusRequest = { .token=id };
+    return .Ok(request);
+  }
+
+  pub fn startWorkDone(self: &mut Self) -> Result<StatusRequest,GpuError> {
+    id := try self.request(.Queue);
+    index := self.requests.len()-1;
+    job := &mut self.requests.asMutSlice()[index];
+    cb := self.callbacks.done;
+    unsafe {
+      cb.userdata1 = (*u8)job.data.asMutSlice().ptr;
+      job.future = self.api.wgpuQueueOnSubmittedWorkDone(self.queue,&cb);
+    }
+    request: StatusRequest = { .token=id };
+    return .Ok(request);
+  }
+
+  pub fn pollStatus(self: &mut Self, id: StatusRequest) -> Result<bool,GpuError> {
+    return self.pollRequest(id.token);
+  }
+
+  pub fn waitStatus(self: &mut Self, id: StatusRequest) -> Result<bool,GpuError> {
+    return self.waitRequest(id.token);
+  }
+
+  pub fn releaseStatus(self: &mut Self, id: StatusRequest) -> bool {
+    return self.releaseRequest(id.token);
+  }
+
+  pub fn finishStatus(self: &mut Self, id: StatusRequest) -> Result<bool,GpuError> {
+    if (!try self.pollStatus(id)) return .Err(.InvalidState);
+    index := self.requestSlot(id.token);
+    job := &self.requests.asSlice()[index];
+    scope := job.kind == .Scope;
+    self.result = job.data.asSlice()[0];
+    self.releaseJob(index);
+    if (scope) return self.scopeResult();
+    return self.queueResult();
+  }
+
+  pub fn startCompilationInfo(self: &mut Self, shader: Handle) -> Result<CompilationRequest,GpuError> {
+    ptr := try self.get(shader,Kind.Shader);
+    id := try self.request(.Info);
+    index := self.requests.len()-1;
+    job := &mut self.requests.asMutSlice()[index];
+    unsafe {
+      cb := job.reports.asMutSlice()[0].callback();
+      job.future = self.api.wgpuShaderModuleGetCompilationInfo(ptr,&cb);
+    }
+    request: CompilationRequest = { .token=id };
+    return .Ok(request);
+  }
+
+  pub fn pollCompilationInfo(self: &mut Self, id: CompilationRequest) -> Result<bool,GpuError> {
+    return self.pollRequest(id.token);
+  }
+
+  pub fn waitCompilationInfo(self: &mut Self, id: CompilationRequest) -> Result<bool,GpuError> {
+    return self.waitRequest(id.token);
+  }
+
+  pub fn releaseCompilationInfo(self: &mut Self, id: CompilationRequest) -> bool {
+    return self.releaseRequest(id.token);
+  }
+
+  pub fn finishCompilationInfo(self: &mut Self, id: CompilationRequest) -> Result<CompilationInfo,GpuError> {
+    if (!try self.pollCompilationInfo(id)) return .Err(.InvalidState);
+    index := self.requestSlot(id.token);
+    report := self.requests.asMutSlice()[index].reports.pop();
+    self.releaseJob(index);
+    if let .Some(info) = report {
+      try info.check();
+      return .Ok(info);
+    }
+    return .Err(.InvalidHandle);
+  }
+
+  pub fn compilationInfo(self: &mut Self, shader: Handle) -> Result<CompilationInfo,GpuError> {
+    ptr := try self.get(shader,Kind.Shader);
+    info := CompilationInfo.new(self.alloc);
+    future := unsafe {
+      cb := info.callback();
+      self.api.wgpuShaderModuleGetCompilationInfo(ptr,&cb)
+    };
+    try self.wait(future);
+    try info.check();
+    return .Ok(info);
   }
 }

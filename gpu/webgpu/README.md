@@ -47,6 +47,20 @@ Use one host thread per device. Keep the allocator alive for the lifetime of the
 
 WebGPU returns error objects for some invalid descriptors. Surround creation and recording with `pushValidation()` and `popValidation()` when checking new pipelines. On failure inspect `message()` before starting another request. For errors outside a scope, call `checkErrors()` after the queue completes. It processes events and consumes the first uncaptured error since the previous check. Device loss remains visible on subsequent checks. A callback records up to 2,048 diagnostic bytes. The device keeps callback storage alive until Dawn delivers loss during shutdown. Validation scope completion, mapped reads and explicit `finishWork()` synchronously wait for a single future. Submission is nonblocking. Use `discard()` to abandon an unfinished encoder after a recording error.
 
+## Shader messages, error scopes and queue completion
+
+Use `compilationInfo(shader)` to read the complete set of compiler messages. Iterate `messages()` for the WebGPU severity, source line and column, byte offset and source length. Call `text(index)` on the same report to read the message. The report owns the message bytes independently of the shader and the device. Unlike the 2,048-byte diagnostic from `message()`, compilation reports preserve the full text.
+
+For asynchronous queries, use these methods on the device. Completion and cancellation both invalidate a token. A pending query can outlive a resource stack rollback.
+
+| Start | Poll or wait | Consume | Cancel |
+| --- | --- | --- | --- |
+| `startCompilationInfo(shader)` | `pollCompilationInfo`, `waitCompilationInfo` | `finishCompilationInfo` | `releaseCompilationInfo` |
+| `startWorkDone()` | `pollStatus`, `waitStatus` | `finishStatus` | `releaseStatus` |
+| `startPopErrorScope()` | `pollStatus`, `waitStatus` | `finishStatus` | `releaseStatus` |
+
+`pushErrorScope(filter)` and `popErrorScope()` also support out-of-memory and internal errors. A failed operation inside an error scope can still produce a successful compilation report containing individual shader errors.
+
 ## Rendering
 
 Compile WGSL with `shader`, create a render or compute pipeline, and build bind group zero from at most sixteen buffer, sampler or texture-view bindings. The render path supports one vertex stream, 16/32-bit indices, direct and indirect draws, instancing, one color attachment, optional depth testing, and four-sample MSAA resolve. In a pass, omitted bindings preserve previous state. No per-draw storage allocation is required. The device supports one active encoder. Pass multiple draws to `render` between `begin` and `submit`.
