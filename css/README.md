@@ -137,7 +137,15 @@ signed line numbers, so layout no longer needs the index. Re-resolve the items
 after changing the parent template. The index accepts fixed repetitions,
 signed occurrences, named spans and area edge aliases. It supports 256 name
 entries across both axes, including four per named area. Named automatic
-repetition, escaped identifiers and subgrid are unsupported.
+repetition in ordinary templates and escaped identifiers are unsupported.
+
+For a grid item with `grid-template-columns: subgrid` or
+`grid-template-rows: subgrid`, use `names.descend(&child, &s)` to map
+the parent's line names into the explicitly placed child. Then resolve
+grandchildren with `names.place`. Descending changes the index, so save
+a copy when processing siblings. Local subgrid line names can use fixed
+repetition or `repeat(auto-fill, [name])`. Auto-fill consumes the available
+inherited lines after the other names, possibly zero repetitions.
 
 [Grid tests](grid_tests.vel) compare [107 adapted upstream fixtures](grid_cases.vel) from [css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout/tests/fixtures/spec) with parent-relative box geometry. They also check resizing, capacity limits and recovery.
 

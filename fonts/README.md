@@ -31,6 +31,8 @@ For repeated queries, map consecutive code points with `cmap.Lookup.new(subtable
 
 Use `fonts.parse.parseModel(data, index)` for table queries on a complete face or a font containing only selected tables. Shaping continues to use `parse` with its existing metric and mapping checks.
 
+- [`SelectedFeatureVariations.new(&font, &coords)`](variation_features.vel) reports the first matching GSUB and GPOS variation indices independently. [`Os2.read(font.os2)`](directory.vel) exposes the table version, width, weight and typographic line preference.
+- [`morx.Chain.read(fontTable(&font, 0x6d6f7278), index)`](morx.vel) borrows Apple feature records, state machines and substitutions. [`kerning.Kern.read(font.kern)`](kerning.vel) iterates OpenType and Apple subtables. A standalone kerx payload uses `kerning.Subtable.read(payload, format, 12, tupleCount)`. Its `kerning(left, right)` query distinguishes an explicit zero adjustment from a missing pair.
 - [`Charmap.new(&font)`](charmap.vel) combines cmap with DMAP overrides for scalar, batch and variation lookups. The Unicode, variation and raw encoding cursors borrow font bytes.
 - [`GlyphNameMap.new(&font)`](glyph_names.vel) exposes stored PostScript or CFF names, iteration and a reverse index. `GlyphNameIndex.get` returns the first glyph with the full stored name. Display names fit in 63 UTF-8 bytes.
 - [`GlyphMetrics.new(allocator, font, coords)`](model_metrics.vel) shares global measurements, a point buffer and the selected CFF subfont across glyphs. `view.glyph(id)` returns exact signed 48.16 values and supports `scaledF32(ppem)` and `scaled26Dot6(ppem)`. Model heights and vertical advances use positive magnitudes. An absent outline and an empty outline have distinct representations.

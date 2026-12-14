@@ -108,6 +108,13 @@ function smoke() {
   for (const retain of ['copy','fresh','in-place'])
     assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
   const columns={kind:'column',frames:[{x:0,y:0,width:100,height:40}],repeatStep:{x:100,y:0}};
+  const inherited=invoke(doc(node(null,{display:'grid',gridTemplateColumns:[30,40,50],
+      gridTemplateRows:[16],columnGap:4}),
+    node(0,{display:'grid',gridTemplateColumns:{subgrid:[{names:['first']},
+      {repeat:{count:'auto-fill',tracks:[{names:['inner']}]}},{names:['last']}]},
+      gridColumnStart:1,gridColumnEnd:4,gridTemplateRows:'subgrid'}),
+    node(1,{gridColumnStart:{line:2,name:'inner'},gridColumnEnd:'last'}))).result;
+  assert.deepEqual(inherited.sources[2].rects,[{x:78,y:0,width:50,height:16}]);
   const gridPages=invoke({fragmentation:columns,...doc(node(null,{display:'grid',
     gridTemplateColumns:[100],gridTemplateRows:[10,20],rowGap:5}),node(0),node(0,{breakBefore:'column'}))}).result;
   assert.deepEqual(gridPages.sources[2].rects,[{x:100,y:0,width:100,height:20}]);

@@ -51,6 +51,21 @@ and automatic repetition with empty collapsed lanes are simplified.
 
 For four equal grid columns set `style.columns = Template.repeat(4, Track.minmax(0, 1))`. For heterogeneous tracks use `Template.range(start, count)` and pass a shared track slice to `tree.computeWithTracks(width, height, tracks)`. Set `style.rows.implicit` or `style.columns.implicit` to change automatic track sizing. A child uses one-based `gridColumn` and `gridRow` starts, with zero selecting auto placement. Both spans default to one.
 
+## Subgrids
+
+For a nested grid, set `subgridColumns`, `subgridRows` or both on its
+style. A subgrid inherits the tracks covered by its placement in the parent
+and the gaps between them. The local template controls the other axis.
+A grid without a grid parent falls back to implicit tracks. To set a
+different gap, enable `overrideColumnGap` or `overrideRowGap` and supply the
+corresponding size. Interior lines retain their original midpoints.
+
+Nested subgrids pass descendant contributions to automatic parent tracks,
+including edge margins, borders, padding and changes in gap size. Track
+buffers remain local to layout. The ordinary 64-track limit applies on
+each inherited axis. Automatic placement that would create additional
+tracks on an inherited axis is currently rejected.
+
 ## Responsive grids
 
 `Template.autoRepeat(Track.minmax(20, 1), Repeat.Fit)` generates as many columns as fit at a minimum of 20 pixels, collapses unoccupied tracks and shares the remaining space among the occupied tracks. Use `Repeat.Fill` to retain empty tracks. For a repeated subrange of a heterogeneous template, set `mode`, `repeatStart` and `repeatCount` on a `Template.range` containing one copy of the pattern. `implicitStart` and `implicitCount` select a cyclic list of implicit track sizes from the shared track buffer. Leading implicit tracks cycle backwards. Auto-repeat on either axis remains limited to 64 tracks before collapsing empty tracks.
@@ -93,7 +108,10 @@ root edge percentages against the horizontal viewport. Use
 `logicalScroll`, `physicalScroll`, `metrics` and `gutters` handle the same
 axis conversion for host scrolling. [The harness](harness/state.vel) shows
 the conversions for retained updates, measurement and grid placement.
-Mixed writing modes within a tree and vertical text shaping remain unsupported.
+For a subgrid with two inherited axes, `WritingAxes.subgridPosition`
+maps definite child cells from a different writing mode into parent
+coordinates. Other mixed writing modes and vertical text shaping remain
+unsupported.
 
 ## Text and CSS
 
@@ -180,7 +198,7 @@ empty input, insufficient space or a row larger than its frame. See
 
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, general float layout, tables, balanced multicolumn layout, complete fragmentation of nested flows and subgrid. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, general float layout, tables, balanced multicolumn layout and complete fragmentation of nested flows. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 

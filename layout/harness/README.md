@@ -131,9 +131,9 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 853 of 1,027 upstream spec and browser inputs.
-All 853 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 562 match and 148 are
+The current native adapter accepts 878 of 1,027 upstream spec and browser inputs.
+All 878 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 587 match and 123 are
 unsupported. Live Chromium comparisons match 284 of 317 fixtures, differ for
 one and exclude 32. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
@@ -151,6 +151,11 @@ and justification. Fixed inline-block leaves can participate in a text run.
 The adapter can wrap text around one absolutely positioned rectangle
 using `wrapFlow` and isolate a subtree via `wrapThrough: none`.
 It resolves the exclusion position once against the unwrapped tree.
+The adapter matches all 25 upstream subgrid cases. A template can be the
+string `"subgrid"` or an object with a `subgrid` array of line-name groups
+and repetitions. Orthogonal mapping is limited to explicitly positioned
+items in a subgrid inheriting both axes.
+
 A text run accepts one fixed float on each side. Its outline can be a
 rectangle, circle, ellipse, polygon, uniformly rounded box or inset, or
 an image with opaque row spans. The adapter approximates continuous
@@ -160,7 +165,7 @@ insets and safe static alignment for fixed-size leaves.
 The source `rects` array reports separate line fragments. The box and
 fragment arrays still describe the generated container, without individually
 shaped text records. Nested inline splitting, general bidi handling,
-advanced fragmentation, subgrid and mixed writing modes are incomplete. Natural and
+advanced fragmentation and mixed writing modes are incomplete. Natural and
 measured content have simplified sizing. Baselines, scrollable overflow,
 absolute placement, margin collapse and intrinsic sizing remain incomplete.
 The CLI inherits the layout engine's bounds on depth and grid tracks.
