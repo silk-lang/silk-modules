@@ -1,0 +1,205 @@
+// Build the same ordered CSS inputs as native compiled assets or DOM text.
+// Only @font-face src URLs are rewritten. Other source bytes, including
+// comments, quoted URLs, unsupported rules and image references, survive.
+import css { CompiledSheet }
+import css.syntax { Rules, Declarations }
+import css.scan
+import webfonts.stylesheet { FontFaceRule }
+import web_url { Url, schemeEnd }
+import silkui.style_bundle as bundle { MAX_BYTES, MAX_SHEETS }
+import std.collections { Vec, ByteBuf }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.fs
+import std.path as paths
+import std.encoding.base64
+import std.text { eqIgnoreAsciiCase as same, startsWith }
+
+pub enum Failure : u8 { Memory, Read, Write, Limit, MissingFont, InvalidSheet, InvalidPath }
+
+pub fn name(a: AllocRef,index: usize,dom: bool) -> Result<ByteBuf,AllocError> {
+  out:=try ByteBuf.fromStr(a,"style-");
+  try out.pushU64((u64)index);
+  try out.pushStr(dom ? ".css":".sheet");
+  return .Ok(out);
+}
+
+fn join(a: AllocRef,root: str,child: str) -> Result<ByteBuf,Failure> {
+  return match fs.joinPath(a,root,child) { .Ok(s)=>.Ok(s),.Err(_)=>.Err(.Memory) };
+}
+
+fn absolute(a: AllocRef,root: str,path: str) -> Result<ByteBuf,Failure> {
+  if (startsWith(path,"/")) return join(a,"",path);
+  if (startsWith(root,"/")) return join(a,root,path);
+  cwd:=match fs.cwd(a) { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidPath);} };
+  dir:=try join(a,cwd.asStr(),root);
+  return join(a,dir.asStr(),path);
+}
+
+fn read(a: AllocRef,path: str,font: bool) -> Result<ByteBuf,Failure> {
+  meta:=match fs.stat(a,path) { .Ok(v)=>v,.Err(_)=>{return .Err(font ? .MissingFont:.Read);} };
+  if (!meta.isFile || meta.size>MAX_BYTES) return .Err(.Limit);
+  return match fs.readFile(a,path) { .Ok(v)=>.Ok(v),.Err(_)=>.Err(.Read) };
+}
+
+fn local(a: AllocRef,root: str,path: str,url: str) -> Result<ByteBuf,Failure> {
+  if (url.len==0 || startsWith(url,"//") || url[0]=='#' ||
+      (schemeEnd(url)!=0 && (url.len<5 || !same(url[..5],"file:")))) return .Ok(ByteBuf.new(a));
+  normalized:=match paths.normalize(a,path) { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidPath);} };
+  base:=match Url.fromFilePath(a,normalized.asStr()) { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidPath);} };
+  ref:=match base.resolve(a,url) { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidPath);} };
+  if (!same(ref.scheme(),"file") || (ref.host().len!=0 && !same(ref.host(),"localhost"))) return .Ok(ByteBuf.new(a));
+  decoded:=match ref.decodedPath(a) { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidPath);} };
+  if (url[0]=='/' && startsWith(decoded.asStr(),"/")) return join(a,root,decoded.asStr()[1..]);
+  return .Ok(decoded);
+}
+
+fn append(out: &mut ByteBuf,s: str) -> Result<bool,Failure> {
+  if (s.len>MAX_BYTES-out.len()) return .Err(.Limit);
+  return match out.pushStr(s) { .Ok(v)=>.Ok(v),.Err(_)=>.Err(.Memory) };
+}
+
+fn embed(out: &mut ByteBuf,data: &[u8]) -> Result<bool,Failure> {
+  try append(out,"url(\"data:application/octet-stream;base64,");
+  n:=match base64.encodedLength(data.len,.Standard) { .Ok(v)=>v,.Err(_)=>{return .Err(.Limit);} };
+  before:=out.len();
+  if (n>MAX_BYTES-before) return .Err(.Limit);
+  if let .Err(_)=out.pushRepeated(0,n) { return .Err(.Memory); }
+  if let .Err(_)=base64.encode(data,out.asMutBytes()[before..],.Standard) { return .Err(.Limit); }
+  return append(out,"\")");
+}
+
+struct Rewriter<'a> {
+  a: AllocRef, root: str, path: str, source: str, at: usize, out: &'a mut ByteBuf,
+}
+
+impl Rewriter {
+  fn sources(self: &mut Self,value: str) -> Result<bool,Failure> {
+    // Declarations.parse returns a subslice of the original stylesheet.
+    offset:=unsafe { (usize)value.ptr-(usize)self.source.ptr };
+    if (offset>self.source.len || value.len>self.source.len-offset) return .Err(.InvalidSheet);
+    for (i:=scan.skip(value,0);i<value.len;) {
+      part:=scan.segment(value,i,',',',',false);
+      if (!part.valid) break;
+      f: FontFaceRule={.src=value[i..part.contentEnd]};
+      list:=f.sources();
+      if let .Some(s)=list.next() {
+        if (!s.local) {
+          url:=match s.decodedName(self.a) { .Ok(v)=>v,.Err(_)=>{return .Err(.Memory);} };
+          file:=try local(self.a,self.root,self.path,url.asStr());
+          if (!file.isEmpty()) {
+            bytes:=try read(self.a,file.asStr(),true);
+            open:=scan.nameEnd(value,i);
+            arg:=scan.segment(value,open+1,')',')',false);
+            if (!arg.valid || arg.end>=part.contentEnd || offset+i<self.at) return .Err(.InvalidSheet);
+            try append(self.out,self.source[self.at..offset+i]);
+            try embed(self.out,bytes.asBytes());
+            self.at=offset+arg.end+1;
+          }
+        }
+      }
+      i=scan.skip(value,part.end+1);
+    }
+    return .Ok(true);
+  }
+
+  fn rules(self: &mut Self,source: str,depth: usize) -> Result<bool,Failure> {
+    if (depth>64) return .Err(.Limit);
+    it:=Rules.parse(source);
+    while let .Some(rule)=it.nextBlock(true) {
+      if (rule.selectors.len==0 || rule.selectors[0]!='@') continue;
+      if (same(rule.selectors,"@font-face")) {
+        declarations:=Declarations.parse(rule.body);
+        while let .Some(d)=declarations.next() {
+          if (!d.important && same(d.name,"src")) try self.sources(d.value);
+        }
+      } else if (it.hasNestedBlocks()) try self.rules(rule.body,depth+1);
+    }
+    return .Ok(true);
+  }
+}
+
+pub fn bundled(a: AllocRef,root: str,file: str) -> Result<ByteBuf,Failure> {
+  path:=try absolute(a,root,file);
+  css:=try read(a,path.asStr(),false);
+  out:=ByteBuf.new(a);
+  writer: Rewriter={a,root,path.asStr(),css.asStr(),0,&mut out};
+  try writer.rules(css.asStr(),0);
+  if (writer.at==0) return .Ok(css);
+  try append(&mut out,css.asStr()[writer.at..]);
+  return .Ok(out);
+}
+
+pub fn compiled(a: AllocRef,source: str) -> Result<ByteBuf,Failure> {
+  if (source.len>MAX_BYTES) return .Err(.Limit);
+  out:=ByteBuf.new(a);
+  n:=source.len*2+128;
+  // A tiny declaration may require more space for its node header than
+  // for the value. Grow only to the maximum possible encoded size.
+  limit:=source.len*6+128;
+  if (limit>MAX_BYTES) limit=MAX_BYTES;
+  while (true) {
+    if (n>limit) n=limit;
+    if let .Err(_)=out.pushRepeated(0,n-out.len()) { return .Err(.Memory); }
+    if let .Some(sheet)=CompiledSheet.compile(source,out.asMutBytes()) {
+      used:=sheet.encoded().len;
+      out.truncate(used);
+      return .Ok(out);
+    }
+    if (n==limit) return .Err(.InvalidSheet);
+    n*=2;
+  }
+}
+
+pub fn fingerprint(a: AllocRef,root: str,files: &[str]) -> Result<u64,Failure> {
+  hash: u64=2166136261;
+  for (i: usize=0;i<files.len;i++) {
+    path:=try absolute(a,root,files[i]);
+    present:=fs.exists(a,path.asStr());
+    hash=((hash^(present ? 1ULL:0ULL))*16777619)&4294967295ULL;
+    if (present) {
+      css:=try bundled(a,root,files[i]);
+      bytes:=css.asBytes();
+      for (j: usize=0;j<bytes.len;j++) hash=((hash^(u64)bytes[j])*16777619)&4294967295ULL;
+    }
+    hash=((hash^255)*16777619)&4294967295ULL;
+  }
+  return .Ok(hash);
+}
+
+// Build and verify every payload before publishing any file. The update
+// envelope is replaced atomically last so a reader can keep its old set.
+pub fn emit(a: AllocRef,root: str,files: &[str],host: str,dom: bool,extra: str) -> Result<bool,Failure> {
+  count:=files.len+(!dom && extra.len>0 ? 1:0);
+  if (count>MAX_SHEETS) return .Err(.Limit);
+  built:=Vec<ByteBuf>.new(a);
+  total: usize=16;
+  for (i: usize=0;i<count;i++) {
+    if (i==files.len) {
+      data:=try read(a,extra,false);
+      if let .None=CompiledSheet.decode(data.asBytes()) { return .Err(.InvalidSheet); }
+      if let .Err(_)=built.push(data) { return .Err(.Memory); }
+    } else {
+      css:=try bundled(a,root,files[i]);
+      if (!dom) css=try compiled(a,css.asStr());
+      if let .Err(_)=built.push(css) { return .Err(.Memory); }
+    }
+    total+=4+built.asSlice()[i].len();
+    if (!dom && total>MAX_BYTES) return .Err(.Limit);
+  }
+  if let .Err(_)=fs.mkdirAll(a,host) { return .Err(.Write); }
+  payloads:=Vec<str>.new(a);
+  for (i: usize=0;i<count;i++) {
+    filename:=match name(a,i,dom) { .Ok(v)=>v,.Err(_)=>{return .Err(.Memory);} };
+    dest:=try join(a,host,filename.asStr());
+    bytes:=built.asSlice()[i].asStr();
+    if let .Err(_)=fs.writeFileAtomic(a,dest.asStr(),bytes) { return .Err(.Write); }
+    if let .Err(_)=payloads.push(bytes) { return .Err(.Memory); }
+  }
+  if (dom || count==0) return .Ok(true);
+  bytes:=ByteBuf.new(a);
+  if let .Err(_)=bytes.pushRepeated(0,total) { return .Err(.Memory); }
+  if let .None=bundle.encode(payloads.asSlice(),bytes.asMutBytes()) { return .Err(.Limit); }
+  target:=try join(a,host,"styles.update");
+  return match fs.writeFileAtomic(a,target.asStr(),bytes.asBytes()) { .Ok(v)=>.Ok(v),.Err(_)=>.Err(.Write) };
+}
