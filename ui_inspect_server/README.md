@@ -42,3 +42,21 @@ For a live fixture, also build `vel build --target loom-host-tests` and run `pyt
 Register each extension's JSON description through `inspector.state.extensions.extend`. The [registry](../loom/retained_extensions.vel) advertises namespaced commands and topics in the hello response. It suspends reading a requesting peer while its handler is pending. Other peers continue independently. Call `inspector.serveExtension(id, &mut handler)` each turn to process requests, publish changed topics and deliver remote view batches. Frame boundaries release coalesced topic updates.
 
 [The notes example](../loom/retained_extension_tests.vel) includes a data panel and an interactive view. Its MCP integration test calls an extension tool before discovery. [The remote codec](remote.vel) borrows strings from the parsed document. Reuse the ID vector and stylesheet buffer after consuming each mutation, and the path vector after consuming each event.
+
+## Headless scripts
+
+[Headless](../loom/retained_headless.vel) runs inspector commands over a local session. Implement its `Client` callbacks for external work, event handling and drawing. Call `runFile` with a script path or `run` with its contents. A failed line stops the script with status 1 and leaves the line number and diagnostic in `line` and `problem`. The simulation clock advances at 60 frames per second and pauses during external work. The same clock drives `bench`.
+
+```text
+click --test-id counter
+wait --text 1 --timeout 1000
+snapshot "after click.txt"
+screenshot after.png
+size 160 80 1
+record frames/ --show-input
+press Enter
+wait 0.5s
+stop
+```
+
+Recordings are numbered PNGs. The retained host currently omits movie encoding, overview generation and desktop notification or tray commands. [Tests](../loom/retained_headless_tests.vel) replay the counter, decode captured frames and verify that the pointer ring and key caption appear.
