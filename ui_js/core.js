@@ -28,7 +28,8 @@ function syncMask(node) {
   if (node._editable) bits |= (1<<31)|(1<<10)|(1<<9)|(1<<7)|15;
   let active = bits;
   for (const listener of node._handlers) {
-    const i = kinds.indexOf(listener.type);
+    const i = listener.type==="selectstart" ? 27 : kinds.indexOf(listener.type);
+    if (i===27 && host.documentInput && node._kind!==2) host.documentActive=true;
     if (i < 0) continue;
     const bit = i === 18 ? 17 : i >= 38 ? 18 : i >= 34 ? 31 : i >= 30 ? 30 : i;
     bits |= 1 << bit;
@@ -200,6 +201,7 @@ export function editingHostOf(node) {
 export function execCommand(command,_showUI=false,value="") { return editor().command(command,value); }
 function syncEditing(node) {
   node._editable = node.contentEditable==="true" || node.contentEditable==="plaintext-only";
+  if (node._editable && host.documentInput) host.documentActive=true;
   if (!node.hasAttribute("tabIndex") && node._kind!==2 && node.localName!=="button")
     host.attribute(node._id,"tabIndex",node._editable ? 0 : null);
   syncMask(node);
@@ -211,6 +213,17 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   if (!node) return false;
   if (kind >= 30 && kind <= 33 && host.touch) extra=host.touch(kind,node,x,y,extra,cancelable);
   if (type === "click") return activate(node,x,y,extra);
+  if (type==="selectionchange" && host.selection && node._kind!==2) {
+    if (x===1) {
+      const canceled=send(node,"selectstart",0,0);
+      if (canceled) {
+        selection.removeAllRanges();
+        void selection.rangeCount;
+      }
+      return canceled;
+    }
+    return send(node,"selectionchange",0,0,{bubbles:false,cancelable:false});
+  }
   if (type==="beforeinput" && node._editable) return editor().edit(node,extra.inputType,extra.data??extra.value??"",true);
   const prevented = send(node,type,x,y,extra);
   if (type === "keydown" && extra?.key === " ") canceledSpace = prevented ? node : null;
@@ -224,7 +237,7 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   if (type === "pointerup") send(node, "mouseup", x, y, extra);
   if (type==="keydown" && node._editable && editor().move(node,extra.key,extra.shiftKey)) return true;
   if (type === "keydown" && node._onKey && node._onKey(extra.key)) return true;
-  defaultPointer(type, node, x);
+  if (!host.selection && !host.documentInput) defaultPointer(type, node, x);
   return false;
 };
 
@@ -1555,6 +1568,15 @@ export class Text extends Node {
   }
 }
 export function createText(data="") { return new Text(data); }
+export class LineBreak extends Node {
+  constructor() {
+    super(1,"br");
+    this.nodeType=1;
+    host.setText(this._id,"\u2028");
+  }
+  get textContent() { return ""; }
+  set textContent(_text) {}
+}
 export class Image extends Node {
   constructor(src="") { super(3,"img"); if (src) this.src=src; }
   get currentSrc() { return this.src; }
@@ -1562,6 +1584,7 @@ export class Image extends Node {
 export function createInput(style) { const node = new Input("input"); node.style.set(style); return node; }
 export function createElement(tag, options) {
   tag = tag.toLowerCase();
+  if (tag === "br") return new LineBreak();
   if (tag === "canvas") return new Canvas();
   if (tag === "select") return new SelectElement();
   if (tag === "optgroup") return new OptGroupElement();
@@ -2807,39 +2830,563 @@ export function caretPositionFromPoint(x,y) {
   return {offsetNode,offset,getClientRect:()=>box};
 }
 
+// A point the tree has in a `<br>` (its text node), as a point in the br's parent.
+function fromTreePoint(node, offset) {
+  if (!(node instanceof LineBreak) || !node.parentNode) return [node, offset];
+  return [node.parentNode, indexIn(node) + (offset > 0 ? 1 : 0)];
+}
+
+// Caret steps, for the target ranges of deletes and for Selection.modify. A block here is an
+// element whose display is not inline.
+function isBlock(node) {
+  if (node.nodeType !== 1 || node instanceof LineBreak) return false;
+  const display = typeof node.nodeId === "number" ? String(raw(node,"display") ?? "") : "";
+  if (display) return !/^(inline|inline-block|inline-table|none|contents)$/.test(display);
+  return ["div","p","pre","li","section","article","blockquote","ul","ol"].includes(node.localName);
+}
+
+// The block `node` is in, inside `host` (the host itself when there is none).
+function blockIn(host, node) {
+  for (let at = node; at && at !== host; at = at.parentNode) if (isBlock(at)) return at;
+  return host;
+}
+
+// What the caret steps over whole: an element that is not editable (`contenteditable="false"`
+// inside the host), a `<br>`, or a replaced element (an image, a control, a canvas).
+const REPLACED = ["img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "select", "textarea", "button", "meter", "progress"];
+
+function isAtom(node) {
+  if (node.nodeType !== 1) return false;
+  return node instanceof LineBreak || node.contentEditable === "false" || node._kind !== 0 || REPLACED.includes(node.localName);
+}
+
+function isLeaf(node) {
+  return node.nodeType === 3 ? node.length > 0 : isAtom(node);
+}
+
+// The next node in tree order inside `within`, stepping over what is inside an atom.
+function nextOutsideAtoms(node, within) {
+  return following(node, within, isAtom(node));
+}
+
+// The node before `node` in tree order (its previous sibling's last descendant outside atoms,
+// or its parent), inside `within`.
+function preceding(node, within) {
+  if (node === within) return null;
+  let at = node.previousSibling;
+  if (!at) return node.parentNode === within ? null : node.parentNode;
+  while (at.lastChild && !isAtom(at)) at = at.lastChild;
+  return at;
+}
+
+// The leaf before (or after) the point (`container`, `offset`) in tree order, inside `host`.
+function leafBeside(host, container, offset, forward) {
+  let at;
+  if (forward) {
+    at = container.nodeType === 3 ? following(container, host, true) : container.childNodes[offset] ?? following(container, host, true);
+    for (; at; at = nextOutsideAtoms(at, host)) if (isLeaf(at)) return at;
+    return null;
+  }
+  at = container.nodeType === 3 ? null : container.childNodes[offset - 1];
+  if (at) while (at.lastChild && !isAtom(at)) at = at.lastChild;
+  else at = preceding(container, host);
+  for (; at; at = preceding(at, host)) if (isLeaf(at)) return at;
+  return null;
+}
+
+let segmenter;
+
+// The UTF-16 offset of the grapheme boundary before (or after) `offset` in `text`.
+function graphemeStep(text, offset, forward) {
+  if (segmenter===undefined) segmenter=typeof Intl!=="undefined" && Intl.Segmenter ? new Intl.Segmenter() : null;
+  if (segmenter) {
+    let last = 0;
+    for (const { index } of segmenter.segment(text)) {
+      if (forward && index > offset) return index;
+      if (!forward && index >= offset) return last;
+      last = index;
+    }
+    return forward ? text.length : last;
+  }
+  const code = forward ? text.charCodeAt(offset) : text.charCodeAt(offset - 1);
+  const pair = forward ? code >= 0xd800 && code < 0xdc00 : code >= 0xdc00 && code < 0xe000;
+  return forward ? Math.min(text.length, offset + (pair ? 2 : 1)) : Math.max(0, offset - (pair ? 2 : 1));
+}
+
+function wordStep(text, offset, forward) {
+  if (forward) {
+    const rest = /^\s*\S*/.exec(text.slice(offset))[0];
+    return offset + Math.max(rest.length, 1);
+  }
+  const before = /\S*\s*$/.exec(text.slice(0, offset))[0];
+  return offset - Math.max(before.length, 1);
+}
+
+// The first point in text (or the start) inside `node`.
+function startIn(node) {
+  for (let at = node; at; at = nextOutsideAtoms(at, node)) {
+    if (at.nodeType === 3) return [at, 0];
+    if (at !== node && isAtom(at)) return [at.parentNode, indexIn(at)];
+  }
+  return [node, 0];
+}
+
+// The last point in text (or the end) inside `node`; before a `<br>` that ends it.
+function endIn(node) {
+  let at = node;
+  while (at.lastChild && (at === node || !isAtom(at))) at = at.lastChild;
+  if (at === node) return [node, node.childNodes.length];
+  if (at.nodeType === 3) return [at, at.length];
+  return [at.parentNode, indexIn(at) + (at instanceof LineBreak ? 0 : 1)];
+}
+
+// The point one `unit` ("character", "word", "line" to the line's edge, "paragraph" to the
+// block's edge) before or after (`node`, `offset`), inside `host`. A step out of a block
+// crosses only the boundary; a step onto an atom takes it whole.
+function stepFrom(host, node, offset, forward, unit) {
+  if (unit === "line") {
+    const found = nativeLineStep(node, offset, forward, true);
+    if (found && host.contains(found[0])) return found;
+    unit = "paragraph";
+  }
+  const block = blockIn(host, node);
+  if (unit === "paragraph") {
+    const [edgeNode, edgeOffset] = forward ? endIn(block) : startIn(block);
+    if (comparePoints(edgeNode, edgeOffset, node, offset) !== 0) return [edgeNode, edgeOffset];
+  } else if (node.nodeType === 3 && (forward ? offset < node.length : offset > 0)) {
+    const to = unit === "word" ? wordStep(node.data, offset, forward) : graphemeStep(node.data, offset, forward);
+    return [node, Math.max(0, Math.min(node.length, to))];
+  }
+  const leaf = leafBeside(host, node, offset, forward);
+  if (!leaf) return [node, offset];
+  if (blockIn(host, leaf) !== block) return leaf.nodeType === 3 ? [leaf, forward ? 0 : leaf.length] : [leaf.parentNode, indexIn(leaf) + (forward ? 0 : 1)];
+  if (leaf.nodeType === 3) {
+    const edge = forward ? 0 : leaf.length;
+    if (unit === "paragraph") return [leaf, edge];
+    return stepFrom(host, leaf, edge, forward, unit);
+  }
+  return [leaf.parentNode, indexIn(leaf) + (forward ? 1 : 0)];
+}
+
+// A line step the tree lays out: to the line's edge (`boundary`), else to the next line. Null
+// where the tree cannot tell (no layout, or a host without one).
+function nativeLineStep(node, offset, forward, boundary) {
+  if (!host.lineStep || typeof node.nodeId !== "number") return null;
+  if (!host.lineStep(node.nodeId, offset, forward ? 1 : 0, boundary ? 1 : 0)) return null;
+  const found = nodes[host.geometry(0)];
+  return found ? fromTreePoint(found, host.geometry(1)) : null;
+}
+
+function modifySelection(selection, alter, direction, granularity) {
+  alter = String(alter).toLowerCase();
+  direction = String(direction).toLowerCase();
+  granularity = String(granularity).toLowerCase();
+  if (alter !== "move" && alter !== "extend") return;
+  if (!["forward", "backward", "left", "right"].includes(direction)) return;
+  if (!selection.rangeCount) return;
+  const forward = direction === "forward" || direction === "right";
+  const anchor = [selection.anchorNode, selection.anchorOffset];
+  let focus = [selection.focusNode, selection.focusOffset];
+  const host = editingHostOf(focus[0]) ?? rootOf(focus[0]);
+  if (alter === "move" && !selection.isCollapsed) {
+    const range = selection.getRangeAt(0);
+    focus = forward ? [range.endContainer, range.endOffset] : [range.startContainer, range.startOffset];
+    if (granularity === "character") return selection.collapse(focus[0], focus[1]);
+  }
+  let next;
+  switch (granularity) {
+    case "character":
+    case "word":
+      next = stepFrom(host, focus[0], focus[1], forward, granularity);
+      break;
+    case "line":
+      next = nativeLineStep(focus[0], focus[1], forward, false) ?? blockStep(host, focus, forward);
+      break;
+    case "lineboundary":
+      next = nativeLineStep(focus[0], focus[1], forward, true) ?? stepFrom(host, focus[0], focus[1], forward, "paragraph");
+      break;
+    case "sentence":
+    case "sentenceboundary":
+    case "paragraphboundary":
+      next = stepFrom(host, focus[0], focus[1], forward, "paragraph");
+      break;
+    case "paragraph":
+      next = blockStep(host, focus, forward);
+      break;
+    case "documentboundary":
+      next = forward ? endIn(host) : startIn(host);
+      break;
+    default:
+      return;
+  }
+  if (!host.contains(next[0])) return;
+  if (alter === "move") selection.collapse(next[0], next[1]);
+  else selection.setBaseAndExtent(anchor[0], anchor[1], next[0], next[1]);
+}
+
+// The same place in the next (or previous) block: its edge, as a line step falls back to.
+function blockStep(host, [node, offset], forward) {
+  const edge = stepFrom(host, node, offset, forward, "paragraph");
+  const out = stepFrom(host, edge[0], edge[1], forward, "character");
+  return comparePoints(out[0], out[1], edge[0], edge[1]) === 0 ? edge : stepFrom(host, out[0], out[1], forward, "paragraph");
+}
+
+// The document's selection. The tree keeps it (presses, drags, keys, select all) and paints
+// it; the one `Selection` reads it from there and tells the tree what scripts change. Its
+// ranges are live Ranges in tree order, one per stretch: a selection across children that
+// layout reorders (flex order, placed grid cells, positioned boxes) has one per piece seen.
+const SELECTION = {};
+
+function checkOffset(node, offset) {
+  offset = offset >>> 0;
+  if (offset > nodeLength(node)) throw formError("IndexSizeError", "the offset is past the end of the node");
+  return offset;
+}
+
+function inDocument(node) {
+  return rootNode !== null && rootOf(node) === rootNode;
+}
+
+/** The document's selection, as `getSelection()` answers it. */
 export class Selection {
-  constructor() { this.anchorNode = this.focusNode = null; this.anchorOffset = this.focusOffset = 0; }
-  get rangeCount() { return this.anchorNode ? 1 : 0; }
-  get isCollapsed() { return this.anchorNode === this.focusNode && this.anchorOffset === this.focusOffset; }
-  get type() { return !this.anchorNode ? "None" : this.isCollapsed ? "Caret" : "Range"; }
+  #anchor = null;
+  #anchorOffset = 0;
+  #focus = null;
+  #focusOffset = 0;
+  #ranges = [];
+  #backward = false;
+  // Changed by a script and not yet told to the tree.
+  #pending = false;
+
+  constructor(token) {
+    if (token !== SELECTION) throw new TypeError("Illegal constructor");
+  }
+
+  // Reads what the tree has, after telling it what a script changed.
+  #sync() {
+    if (this.#pending) this.#flush();
+    if (!host.selection) {
+      if (this.#anchor && !inDocument(this.#anchor)) this.#forget();
+      return;
+    }
+    const count = host.selection();
+    const rawAnchor = count ? nodes[host.geometry(0)] : null;
+    const rawFocus = count ? nodes[host.geometry(2)] : null;
+    if (!rawAnchor || !rawFocus) {
+      if (this.#anchor) this.#forget();
+      return;
+    }
+    const [anchor, anchorOffset] = fromTreePoint(rawAnchor, host.geometry(1));
+    const [focus, focusOffset] = fromTreePoint(rawFocus, host.geometry(3));
+    const stretches = [];
+    for (let i = 0; i < count; i++) {
+      const at = 4 + 4 * i;
+      const start = nodes[host.geometry(at)];
+      const end = nodes[host.geometry(at + 2)];
+      if (start && end) stretches.push([...fromTreePoint(start, host.geometry(at + 1)), ...fromTreePoint(end, host.geometry(at + 3))]);
+    }
+    const same = anchor === this.#anchor && anchorOffset === this.#anchorOffset && focus === this.#focus
+      && focusOffset === this.#focusOffset && stretches.length === this.#ranges.length
+      && stretches.every(([a, b, c, d], i) => {
+        const range = this.#ranges[i];
+        return range._startNode === a && range._startOffset === b && range._endNode === c && range._endOffset === d;
+      });
+    if (same) return;
+    this.#unhook();
+    this.#anchor = anchor;
+    this.#anchorOffset = anchorOffset;
+    this.#focus = focus;
+    this.#focusOffset = focusOffset;
+    this.#backward = comparePoints(anchor, this.#anchorOffset, focus, this.#focusOffset) > 0;
+    this.#ranges = stretches.map(([a, b, c, d]) => {
+      const range = new Range();
+      range._startNode = a;
+      range._startOffset = b;
+      range._endNode = c;
+      range._endOffset = d;
+      return this.#hook(range);
+    });
+  }
+
+  #flush() {
+    this.#pending = false;
+    if (!this.#anchor) host.setSelection?.(0, 0, 0, 0);
+    else host.setSelection?.(this.#anchor.nodeId, this.#anchorOffset, this.#focus.nodeId, this.#focusOffset);
+  }
+
+  #schedule() {
+    if (!host.setSelection) {
+      if (host.documentInput && !publishingSelection) {
+        const a=treePoint(this.#anchor,this.#anchorOffset);
+        const b=treePoint(this.#focus,this.#focusOffset);
+        host.documentInput(a[0],a[1],b[0],b[1]);
+      }
+      if (rootNode) send(rootNode,"selectionchange",0,0,{bubbles:false,cancelable:false});
+      return;
+    }
+    if (this.#pending) return;
+    this.#pending = true;
+    queueMicrotask(() => {
+      if (this.#pending) this.#flush();
+    });
+  }
+
+  #hook(range) {
+    range._changed();
+    range._onChange = () => this.#moved(range);
+    return range;
+  }
+
+  #unhook() {
+    for (const range of this.#ranges) range._onChange=null;
+  }
+
+  #forget() {
+    this.#unhook();
+    this.#anchor = this.#focus = null;
+    this.#anchorOffset = this.#focusOffset = 0;
+    this.#ranges = [];
+    this.#backward = false;
+  }
+
+  // A script or a mutation moved one of the ranges: the selection becomes that range.
+  #moved(range) {
+    const backward = this.#backward;
+    this.#unhook();
+    this.#ranges = [this.#hook(range)];
+    this.#anchor = backward ? range._endNode : range._startNode;
+    this.#anchorOffset = backward ? range._endOffset : range._startOffset;
+    this.#focus = backward ? range._startNode : range._endNode;
+    this.#focusOffset = backward ? range._startOffset : range._endOffset;
+    this.#schedule();
+  }
+
+  #set(anchor, anchorOffset, focus, focusOffset) {
+    const range = new Range();
+    const forward = comparePoints(anchor, anchorOffset, focus, focusOffset) <= 0;
+    range._startNode = forward ? anchor : focus;
+    range._startOffset = forward ? anchorOffset : focusOffset;
+    range._endNode = forward ? focus : anchor;
+    range._endOffset = forward ? focusOffset : anchorOffset;
+    this.#unhook();
+    this.#ranges = [this.#hook(range)];
+    this.#anchor = anchor;
+    this.#anchorOffset = anchorOffset;
+    this.#focus = focus;
+    this.#focusOffset = focusOffset;
+    this.#backward = !forward;
+    this.#schedule();
+  }
+
+  get anchorNode() { this.#sync(); return this.#anchor; }
+  get anchorOffset() { this.#sync(); return this.#anchorOffset; }
+  get focusNode() { this.#sync(); return this.#focus; }
+  get focusOffset() { this.#sync(); return this.#focusOffset; }
+
+  get isCollapsed() {
+    this.#sync();
+    return this.#anchor === this.#focus && this.#anchorOffset === this.#focusOffset;
+  }
+
+  get rangeCount() { this.#sync(); return this.#ranges.length; }
+
+  /** "None", "Caret" (collapsed) or "Range". */
+  get type() {
+    this.#sync();
+    return !this.#anchor ? "None" : this.isCollapsed ? "Caret" : "Range";
+  }
+
+  /** "forward" when the focus comes after the anchor, "backward" before it, "none" when collapsed. */
+  get direction() {
+    this.#sync();
+    if (!this.#anchor || this.isCollapsed) return "none";
+    return this.#backward ? "backward" : "forward";
+  }
+
   getRangeAt(index) {
-    if (index !== 0 || !this.anchorNode) throw new RangeError("invalid selection range");
-    const backward=comparePoints(this.anchorNode,this.anchorOffset,this.focusNode,this.focusOffset)>0;
-    return backward ? rangeAt(this.focusNode,this.focusOffset,this.anchorNode,this.anchorOffset)
-      : rangeAt(this.anchorNode,this.anchorOffset,this.focusNode,this.focusOffset);
+    this.#sync();
+    index = index >>> 0;
+    if (index >= this.#ranges.length) throw formError("IndexSizeError", "the selection has no range " + index);
+    return this.#ranges[index];
   }
-  setBaseAndExtent(a, start, b, end) {
-    this.anchorNode = a; this.anchorOffset = start; this.focusNode = b; this.focusOffset = end;
-    if (rootNode) send(rootNode, "selectionchange",0,0);
+
+  /** Selects `range`, which then is the selection's own: changing it changes the selection. Does nothing while something is selected. */
+  addRange(range) {
+    if (!(range instanceof Range)) throw new TypeError("addRange takes a Range");
+    this.#sync();
+    if (this.#ranges.length || !inDocument(range._startNode)) return;
+    this.#unhook();
+    this.#ranges = [this.#hook(range)];
+    this.#anchor = range._startNode;
+    this.#anchorOffset = range._startOffset;
+    this.#focus = range._endNode;
+    this.#focusOffset = range._endOffset;
+    this.#backward = false;
+    this.#schedule();
   }
-  collapse(node, offset) { this.setBaseAndExtent(node,offset,node,offset); }
-  extend(node, offset) { this.setBaseAndExtent(this.anchorNode,this.anchorOffset,node,offset); }
-  addRange(r) { this.setBaseAndExtent(r.startContainer,r.startOffset,r.endContainer,r.endOffset); }
-  removeAllRanges() { this.setBaseAndExtent(null,0,null,0); }
+
+  removeRange(range) {
+    this.#sync();
+    if (!this.#ranges.includes(range)) throw formError("NotFoundError", "the range is not in the selection");
+    this.removeAllRanges();
+  }
+
+  removeAllRanges() {
+    if (!this.#anchor && !this.#pending && !this.#ranges.length) {
+      this.#sync();
+      if (!this.#anchor) return;
+    }
+    this.#forget();
+    this.#schedule();
+  }
+
+  empty() { this.removeAllRanges(); }
+
+  /** Puts a caret at (`node`, `offset`); `null` removes the selection. */
+  collapse(node, offset = 0) {
+    if (node === null) return this.removeAllRanges();
+    checkNode(node, "the node");
+    offset = checkOffset(node, offset);
+    if (inDocument(node)) this.#set(node, offset, node, offset);
+  }
+
+  setPosition(node, offset = 0) { return this.collapse(node, offset); }
+
+  collapseToStart() {
+    this.#sync();
+    if (!this.#ranges.length) throw formError("InvalidStateError", "nothing is selected");
+    const first = this.#ranges[0];
+    this.#set(first._startNode, first._startOffset, first._startNode, first._startOffset);
+  }
+
+  collapseToEnd() {
+    this.#sync();
+    if (!this.#ranges.length) throw formError("InvalidStateError", "nothing is selected");
+    const last = this.#ranges[this.#ranges.length - 1];
+    this.#set(last._endNode, last._endOffset, last._endNode, last._endOffset);
+  }
+
+  /** Moves the focus to (`node`, `offset`); the anchor stays. */
+  extend(node, offset = 0) {
+    checkNode(node, "the node");
+    this.#sync();
+    if (!this.#anchor) throw formError("InvalidStateError", "nothing is selected");
+    offset = checkOffset(node, offset);
+    if (inDocument(node)) this.#set(this.#anchor, this.#anchorOffset, node, offset);
+  }
+
+  setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+    checkNode(anchorNode, "the anchor node");
+    checkNode(focusNode, "the focus node");
+    anchorOffset = checkOffset(anchorNode, anchorOffset);
+    focusOffset = checkOffset(focusNode, focusOffset);
+    if (inDocument(anchorNode) && inDocument(focusNode)) this.#set(anchorNode, anchorOffset, focusNode, focusOffset);
+  }
+
+  selectAllChildren(node) {
+    checkNode(node, "the node");
+    if (inDocument(node)) this.#set(node, 0, node, node.childNodes.length);
+  }
+
+  deleteFromDocument() {
+    this.#sync();
+    for (const range of [...this.#ranges]) range.deleteContents();
+  }
+
+  /** Whether the selection holds all of `node`, or any of it with `allowPartialContainment`. */
+  containsNode(node, allowPartialContainment = false) {
+    checkNode(node, "the node");
+    this.#sync();
+    if (!this.#ranges.length || !inDocument(node)) return false;
+    const parent = node.parentNode;
+    const startNode = parent ?? node;
+    const start = parent ? indexIn(node) : 0;
+    const endNode = parent ?? node;
+    const end = parent ? start + 1 : nodeLength(node);
+    return this.#ranges.some((range) => allowPartialContainment
+      ? comparePoints(startNode, start, range._endNode, range._endOffset) < 0 && comparePoints(endNode, end, range._startNode, range._startOffset) > 0
+      : comparePoints(range._startNode, range._startOffset, startNode, start) <= 0 && comparePoints(endNode, end, range._endNode, range._endOffset) <= 0);
+  }
+
+  getComposedRanges() {
+    this.#sync();
+    return this.#ranges.map((range) => new StaticRange({
+      startContainer: range._startNode, startOffset: range._startOffset, endContainer: range._endNode, endOffset: range._endOffset,
+    }));
+  }
+
+  /**
+   * Moves (`alter` "move") or extends ("extend") the selection one `granularity` ("character",
+   * "word", "line", "lineboundary", "paragraph", "paragraphboundary", "sentence",
+   * "sentenceboundary", "documentboundary") "forward", "backward", "left" or "right".
+   */
+  modify(alter, direction, granularity) {
+    modifySelection(this, alter, direction, granularity);
+  }
+
+  // Anchor node, offset, focus node, offset, or null: what a script set without asking the tree again.
+  _ends() {
+    if (!this.#pending) this.#sync();
+    return this.#anchor ? [this.#anchor, this.#anchorOffset, this.#focus, this.#focusOffset] : null;
+  }
+
+  /** The selected text as copying gives it: rendered white space, line breaks between blocks. */
   toString() {
-    if (!this.rangeCount) return "";
+    this.#sync();
+    if (!this.#ranges.length) return "";
+    if (host.selectionText) return host.selectionText();
     let value="", parent=null;
-    for (const piece of this.getRangeAt(0)._pieces()) {
-      if (parent && piece.node.parentNode!==parent) value+="\n";
-      value+=piece.node.data.slice(piece.first,piece.last);
-      parent=piece.node.parentNode;
+    for (const range of this.#ranges) {
+      for (const piece of range._pieces()) {
+        if (parent && piece.node.parentNode!==parent) value+="\n";
+        value+=piece.node.data.slice(piece.first,piece.last);
+        parent=piece.node.parentNode;
+      }
     }
     return value;
   }
 }
-const selection = new Selection();
-export function getSelection() { return selection; }
+
+const selection = new Selection(SELECTION);
+export function getSelection() {
+  if (host.documentInput) host.documentActive=true;
+  return selection;
+}
 globalThis.getSelection = getSelection;
+// Desktop document selection uses UTF-16 offsets at the VM boundary.
+function treePoint(node,offset) {
+  if (!node) return [0,0];
+  if (node.nodeType===3) return [node.nodeId,offset];
+  const after=node.childNodes[offset];
+  if (after) {
+    const leaf=textLeaves(after)[0];
+    if (leaf) return [leaf.nodeId,0];
+  }
+  const before=offset>0 && node.childNodes[offset-1];
+  if (before) {
+    const leaves=textLeaves(before);
+    const leaf=leaves[leaves.length-1];
+    if (leaf) return [leaf.nodeId,leaf.length];
+  }
+  return [node.nodeId,0];
+}
+let publishingSelection=false;
+host.documentMoved = function(a,i,b,j,press) {
+  if (press && nodes[b] && send(nodes[b],"selectstart",0,0)) {
+    selection.removeAllRanges();
+    return true;
+  }
+  publishingSelection=true;
+  try {
+    if (nodes[a] && nodes[b]) {
+      const first=fromTreePoint(nodes[a],i);
+      const last=fromTreePoint(nodes[b],j);
+      selection.setBaseAndExtent(first[0],first[1],last[0],last[1]);
+    } else selection.removeAllRanges();
+  } finally { publishingSelection=false; }
+  return false;
+};
+
 let dragging = false;
 function textOffset(node, x) {
   const box = node.getBoundingClientRect();

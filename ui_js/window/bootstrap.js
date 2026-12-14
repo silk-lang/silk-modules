@@ -3,6 +3,10 @@
 {
   const ui = globalThis.__ui;
   const call = globalThis.__velUI;
+  ui.documentInput = function(a,i,b,j) {
+    ui.documentActive = true;
+    ui.documentRange = [a,i,b,j];
+  };
   ui.rect = function (id) {
     const row = call(115, innerWidth, innerHeight)[id];
     return row && { x: row[0], y: row[1], width: row[2], height: row[3] };

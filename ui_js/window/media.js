@@ -4,10 +4,10 @@ import { createElement } from "@silkui/core";
 const host = globalThis.__ui;
 const native = globalThis.__velUI;
 host.imageSource = function (image, uri) {
-  if (image.currentSrc === uri) return;
+  if (image._requestedSrc === uri) return;
   send();
   const size = native(2200, image.nodeId, uri);
-  image.currentSrc = uri || "";
+  image._requestedSrc = uri || "";
   const request = {};
   image._request = request;
   image.naturalWidth = size ? size[0] : 0;
