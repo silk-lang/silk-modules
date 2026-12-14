@@ -9,6 +9,10 @@ vel run --target tests --backend=direct --cfg allocChecks
 vel run --target tests --backend=llvm -O3 --cfg allocChecks
 vel run --target realm-tests --backend=direct -O3
 vel run --target realm-tests --backend=llvm -O3
+vel run --target dom-tests --backend=direct -O3
+vel run --target dom-tests --backend=llvm -O3
+vel run --target global-tests --backend=direct -O3
+(cd workers && vel run --backend=direct -O3)
 vel run --target demo --backend=direct -O3
 vel run --target demo --backend=llvm -O3
 ```
@@ -43,6 +47,10 @@ The [prelude](prelude.js) also supports raw numeric `__ui` calls, animation fram
 
 Use `compileRealm(a, name, source)` to run a browser application with SilkJS promises, typed arrays, collections, internationalization and asynchronous functions. Register dependencies with `addSource` before calling `Bridge.run`. The full realm loads web and clipboard constructors on demand. The default headless clipboard is local to the realm. A platform host can supply clipboard methods on `__ui`. Full and compact realms share their mutation log format. Keep using `compile` when the smaller prelude suffices.
 
+For window and document globals, call `ui.addDom(a, &mut vm)` before running a realm that imports `@silkui/core/globals`. The module mounts the document element and body. To shape text for headless geometry reads, pass an owned font buffer to `bridge.setLayoutFont`. For your own retained tree call `bridge.measureText` before laying it out. After applying an input mutation batch, call `bridge.applySelections(tree, runtime, savedLength)` to reflect script-driven UTF-16 selections in the native editor. Call `ui.takeException` to consume an uncaught script exception before the next callback.
+
+[Application workers](workers/lib.vel) schedule native exports and PNG/image codecs on a supplied pool. The UI thread takes completed results after its wake signal. The optional GPU module can queue commands for an independently driven service. Return each response to the originating host with `answerGpu`.
+
 `writeEntry` compiles an ES module entry without executing its top-level code. Use `loadEntry` only with trusted engine-produced bytes and the corresponding source. A changed engine build, changed path, or truncated image falls back to compilation. The host supplies dependencies at launch. The checksum catches corruption and cannot establish the provenance of an image.
 
 `Watchdog.run` and `Watchdog.call` provide optional VM polling, a clonable break signal and up to 64 recent long-task samples. Set `SILK_UI_JS_HARD_LIMIT_MS` to apply a time limit. A host should additionally bound any native callbacks it supplies. When rebuilding the app, call `Bridge.unload` while the old VM is still available, then run the new VM.
@@ -57,6 +65,8 @@ See the [benchmarks](bench/) for retained layout, real animation frames, React w
 
 The [realm tests](realm_tests.vel) use the upstream [can I use fixture](examples/caniuse.js) unchanged. All 151 checks compare actual support with the published answers, including features the upstream UI runtime deliberately omits.
 
-The embedded bridge targets a subset of the upstream APIs. It does not implement full HTML parsing, form validation, rich editing, automatic tree-wide style invalidation for every mutation, Markdown or the complete ECMAScript Promise API. Selector snapshots support up to 64 ancestor levels, 1,088 peer elements and 1,023 attribute entries. The selector syntax guard and related-pseudo traversal are partial. CSSOM declaration and sheet edits use bounded scratch storage. Computed values cover selected conversions. Layout reads cache one replay per log revision, with simplified text and range geometry. Intersection measurements handle rectangular scrolling clips and threshold changes. Root margins, transforms, clipping and occlusion are incomplete. Script-side inline updates should use `style.set` or `setProperty`. Timer delay and job ordering are driven by host turns. Performance parity with the original JS engine remains unverified.
+The [DOM tests](dom_tests.vel) replay original HTML and contenteditable fixtures, the upstream React default stylesheet, keyboard activation, modal focus, label forwarding, passive listener registration and native input editing. The [global tests](global_tests.vel) include Markdown and native host queues.
+
+The [fragment parser](html.js) loads on demand and omits scripts and styles in parsed markup. The [editing adapter](editing.js) handles insertion, deletion, composition, paragraph splitting and caret movement. Full editing history, formatting commands, complete form validation and automatic tree-wide style invalidation for every mutation remain incomplete. Selector snapshots support up to 64 ancestor levels, 1,088 peer elements and 1,023 attribute entries. The selector syntax guard and related-pseudo traversal are partial. CSSOM declaration and sheet edits use bounded scratch storage. Computed values cover selected conversions. Layout reads cache one replay per log revision, with simplified text and range geometry. Intersection measurements handle rectangular scrolling clips and threshold changes. Root margins, transforms, clipping and occlusion are incomplete. Script-side inline updates should use `style.set` or `setProperty`. Timer delay and job ordering are driven by host turns. Performance parity with the original JS engine remains unverified.
 
 The [restyle benchmark](bench/README.md#restyle-and-feed) exercises the Node bridge on a real Tailwind application page. The bridge handles up to 512 matched declarations per node, caches decoded VCS selectors and ancestor font sizes within a pass, and skips style matching for plain text and scroll-only updates. `Bridge.applyFromTracked` and `Bridge.restyleTracked` optionally record a hash of the declarations applied to each visited node. Ordinary updates leave tracing disabled.

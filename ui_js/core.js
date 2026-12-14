@@ -19,6 +19,7 @@ function syncMask(node) {
   let bits = node.type === "range" ? 1 << 7 : 0;
   if (node.localName === "label" || (node.localName === "input" && node.type === "checkbox")) bits |= 4;
   if (node._kind===2) bits |= (1<<11)|(1<<27);
+  if (node._editable) bits |= (1<<31)|(1<<10)|(1<<9)|(1<<7)|15;
   let active = bits;
   for (const listener of node._handlers) {
     const i = kinds.indexOf(listener.type);
@@ -157,6 +158,25 @@ function activate(node, x, y, extra) {
   }
   return false;
 }
+let editing;
+function editor() {
+  return editing ??= native("editing")()(createElement,createText,selection,send,raw,textLeaves,editingHostOf);
+}
+export function editingHostOf(node) {
+  let host = null;
+  for (let it=node; it; it=it.parentNode) {
+    if (it.contentEditable==="false") break;
+    if (it._editable) host = it;
+  }
+  return host;
+}
+export function execCommand(command,_showUI=false,value="") { return editor().command(command,value); }
+function syncEditing(node) {
+  node._editable = node.contentEditable==="true" || node.contentEditable==="plaintext-only";
+  if (!node.hasAttribute("tabIndex") && node._kind!==2 && node.localName!=="button")
+    host.attribute(node._id,"tabIndex",node._editable ? 0 : null);
+  syncMask(node);
+}
 let canceledSpace = null;
 host.dispatch = function(kind, target, x, y, extra, cancelable) {
   const node = nodes[target];
@@ -164,6 +184,7 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   if (!node) return false;
   if (kind >= 30 && kind <= 33 && host.touch) extra=host.touch(kind,node,x,y,extra,cancelable);
   if (type === "click") return activate(node,x,y,extra);
+  if (type==="beforeinput" && node._editable) return editor().edit(node,extra.inputType,extra.data??extra.value??"",true);
   const prevented = send(node,type,x,y,extra);
   if (type === "keydown" && extra?.key === " ") canceledSpace = prevented ? node : null;
   if (type === "keyup" && extra?.key === " ") {
@@ -174,6 +195,7 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   if (prevented) return true;
   if (type === "pointerdown" && send(node, "mousedown", x, y, extra)) return true;
   if (type === "pointerup") send(node, "mouseup", x, y, extra);
+  if (type==="keydown" && node._editable && editor().move(node,extra.key,extra.shiftKey)) return true;
   if (type === "keydown" && node._onKey && node._onKey(extra.key)) return true;
   defaultPointer(type, node, x);
   return false;
@@ -472,6 +494,21 @@ export class Node {
     if (this.nodeType === 3) this.data = value;
     else { this.replaceChildren(); if (value) this.appendChild(createText(String(value))); }
   }
+  get contentEditable() {
+    const s = this._attrs.contenteditable?.toLowerCase();
+    return s==="" || s==="true" ? "true" : s==="false" || s==="plaintext-only" ? s : "inherit";
+  }
+  set contentEditable(value) {
+    const s = String(value).toLowerCase();
+    if (s==="inherit") this.removeAttribute("contenteditable");
+    else if (s==="true" || s==="false" || s==="plaintext-only") this.setAttribute("contenteditable",s);
+    else throw new SyntaxError("invalid contentEditable value");
+  }
+  get isContentEditable() { return editingHostOf(this)!==null; }
+  getAttributeNames() { return Object.keys(this._attrs); }
+  get innerHTML() { return this.childNodes.map(htmlCodec().markupOf).join(""); }
+  set innerHTML(html) { this.replaceChildren(); parseHTML(String(html ?? ""),this); }
+  get outerHTML() { return htmlCodec().markupOf(this); }
   get htmlFor() { return this._attrs.for || ""; }
   set htmlFor(value) { this.setAttribute("for", value); }
   get id() { return this._attrs.id || ""; }
@@ -493,10 +530,13 @@ export class Node {
     if (name === "tabindex") name = "tabIndex";
     if (name === "ariaLevel") name = "aria-level";
     const text = String(value);
+    if (name === "precedence" || name === "blocking") { this._attrs[name] = text; return; }
+    if (name === "style") this.style.cssText = text;
     const known = host.attribute(this._id, name, name === "tabIndex" ? Number(value) : text);
     if (name === "role" && known === false) console.warn("Unknown role: " + text);
     this._attrs[name] = text;
     if (name === "type" && this.localName === "input") syncMask(this);
+    if (name === "contenteditable") syncEditing(this);
     if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
@@ -505,8 +545,11 @@ export class Node {
   removeAttribute(name) {
     if (!this.hasAttribute(name)) return;
     delete this._attrs[name];
+    if (name === "precedence" || name === "blocking") return;
+    if (name === "style") this.style.cssText = "";
     host.attribute(this._id, name, null);
     if (name === "type" && this.localName === "input") syncMask(this);
+    if (name === "contenteditable") syncEditing(this);
     if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,null);
   }
@@ -726,6 +769,12 @@ export class FormData {
   entries() { return this._entries.slice(); }
 }
 globalThis.FormData = FormData;
+
+let htmlFragment;
+function htmlCodec() {
+  return htmlFragment ??= native("html")()(createElement, createText, createSvgElement);
+}
+export function parseHTML(html,parent) { return htmlCodec().parseHTML(html,parent); }
 
 export function createBox(style, ...children) {
   const node = new Node(0, "div");

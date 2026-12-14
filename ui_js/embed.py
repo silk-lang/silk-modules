@@ -3,7 +3,7 @@ from pathlib import Path
 import json
 
 root = Path(__file__).parent
-files = {"globals": "globals.js", "browserCore": "browser_core.js", "webApis": "web_apis.js", "clipboard": "node/clipboard.js", "browser": "browser_apis.js",
+files = {"editing": "editing.js", "html": "html.js", "globals": "globals.js", "browserCore": "browser_core.js", "webApis": "web_apis.js", "clipboard": "node/clipboard.js", "browser": "browser_apis.js",
          "prelude": "prelude.js", "core": "core.js", "counter": "examples/counter.js",
          "app": "examples/app.js", "selectors": "examples/selectors.js",
          "computed": "examples/computed-style.js", "geometry": "examples/geometry.js",
