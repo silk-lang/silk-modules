@@ -134,7 +134,7 @@ subscribed channels in the requesting runtime.
 
 [`node:async_hooks`](builtins/async_hooks.vel) instruments promise reactions,
 timeouts, intervals, immediate callbacks, ticks and microtasks while hooks or
-async-local stores are active. `AsyncLocalStorage.run` restores the previous
+async-local stores are active. DNS lookups, service requests and record queries register their own async resources. `AsyncLocalStorage.run` restores the previous
 context when its callback returns. Queued work inherits its captured context.
 Native resources outside these scheduling paths still lack lifecycle hooks.
 
@@ -158,9 +158,38 @@ allocated VM storage and bytes retained by a nonmoving reachability pass
 over the active frames, VM roots and event loop. Space names describe the
 measured young, retained and code storage. They do not measure process RSS.
 While native extensions can retain values outside the graph, the VM avoids
-reclaiming slots during a JavaScript call. N-API weak-handle cleanup runs at
-its existing safe boundary. Use `Runtime.collect()` in a traceable host for
+reclaiming slots during a JavaScript call. At the next turn boundary,
+the VM clears unreachable weak references and queues cleanup callbacks
+before the N-API provider processes its own weak handles. Use `Runtime.collect()` in a traceable host for
 physical reclamation.
+
+[Process diagnostics](builtins/process_script.vel) load when the program
+accesses the report, finalization, reference or active-resource APIs.
+The CLI accepts `--report-directory`, `--report-filename`, `--report-compact`,
+`--report-uncaught-exception`, `--report-on-fatalerror`, `--report-on-signal`
+and `--report-signal`. Reports contain environment variables by default.
+Use `--report-exclude-env` before sharing diagnostic output. Network details
+are omitted when unavailable or when `--report-exclude-network` is set.
+System statistics and heap sizes come from the OS and VM respectively.
+On macOS the current implementation reports peak resident size for RSS.
+
+The event loop polls nonrecursive `fs.watch` handles alongside sockets,
+using inotify on Linux and kqueue on macOS. Darwin reports the watched
+path basename when the OS supplies no child name. Signal reports belong
+to the main CLI thread. This implementation of `process.kill` only supports
+the calling process. PBKDF2 callbacks and system DNS lookups are deferred
+to the event loop, where CPU-intensive or slow calls can delay other jobs.
+
+During a report, each [worker](worker_report.vel) copies its own heap sizes
+and stack at a safe point. A worker blocked inside native code can miss
+the 150 ms deadline. Its entry then records the reason for the missing
+snapshot. The report retains no references into a worker VM.
+
+Run `sh process_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+to check filesystem events, request ownership, startup options, report
+files, signals, exception handling, finalization and worker snapshots.
+An optional provider and addon pair also exercises
+[native fatal reports](../silkjs_napi/README.md#fatal-reports).
 
 Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check isolation, transfer, cancellation, script and module entry,

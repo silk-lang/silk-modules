@@ -34,6 +34,27 @@ LIBUV=1 sh build.sh
 LIBUV=1 sh runtime_tests.sh
 ~~~
 
+## Fatal reports
+
+Rebuild the provider with `sh build.sh` to enable `napi_fatal_error`
+reports. The optional bridge hook keeps a thread-local copy of the output
+path and worker ID. When `process.report.reportOnFatalError` is enabled,
+the [Vel writer](fatal_report.vel) writes fatal location, message, process
+and thread IDs, and peak RSS before the provider aborts. A fixed-size buffer
+keeps the JavaScript VM out of the fatal path. The report records why
+the JavaScript heap cannot be sampled. Older providers keep their existing
+behavior without the hook.
+
+Run the original fatal addon test on Linux from this directory. The test
+intentionally aborts child processes and disables their core dumps.
+
+~~~sh
+tests=../../modules/silkjs/modules/runtime/tests
+sh build.sh
+cc -std=c11 -O2 -shared -fPIC -Iinclude "$tests/fixtures/napi/diagnostic-fatal.c" -o ../build/napi/diagnostic-fatal.node
+sh ../silkjs_runtime/process_tests.sh .vel-cache/out/silkjs-native "$tests" "$PWD/../build/napi/libvelnapi.so" "$PWD/../build/napi/diagnostic-fatal.node"
+~~~
+
 ## Embedding
 
 Create one `Realm.open(allocator, providerPath)` per VM, before creating the runtime. Pass `Builtin { "", "", napi.SOURCE }` to `Runtime.buildWithBuiltins` and `Extension { napi.HOST, &mut realm }` on every `turnWithExtensions`. Keep the realm on the owner thread. Destroy the VM before closing the realm so no views into addon memory survive unloading. For bare VM use see [tests.vel](tests.vel). Install the SilkJS binary prelude before the addon prelude. Bare VM users must call `napiPump()` on the owner thread until it returns false and provide a Promise implementation for deferred values. The full runtime schedules turns and drains microtasks automatically.
