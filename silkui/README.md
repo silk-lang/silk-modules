@@ -424,3 +424,17 @@ action, let `view.wheel` try the inner scrollport before chaining the
 scroll outward. `view.rangeClientRects` uses public child offsets. Text
 content supports strings, CSS escapes and `attr()` with string fallbacks.
 Counter functions still need a list counter provider.
+
+## Motion during incremental updates
+
+Pass the sampled field overrides for each animated node through
+`restyle.Environment.frame`. An unchanged selector match can update
+its sampled fields directly. Children then see the sampled inherited
+values. Removing a field from the samples restores its underlying CSS
+value. Leave the frame slice empty on static trees.
+
+For a generated timeline use the public origin ID and set
+`motion.State.pseudo` or `playback.Playback.pseudo` to `Before` or
+`After`. The runtime reports that target on motion records. Cancel
+each timeline before dropping its generated box so a replacement starts
+with fresh clocks.
