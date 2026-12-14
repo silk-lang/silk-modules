@@ -1,14 +1,22 @@
-// SVG2 painting sections 13.7 and 13.8. The original path, not its
-// flattened polyline, defines marker positions and join directions.
+// SVG 2 painting 13.7 and 13.8. Resolve each marker definition once,
+// then stream its instances from the source path in paint order.
 import svg.path { Segment }
-import svg.xml { get }
+import svg.xml { get, Tag }
 import svg.numeric { number }
 import svg.shapes { viewBox, viewport }
 import svg.images { degrees }
-import svg.style { Style, length }
-import graphics.geometry as g { Point, Transform }
+import svg.layer { find }
+import svg.style { Style, property }
+import svg.projection { Plane, hostMatrix }
+import graphics.geometry as g { Point, Transform, Rect }
+import graphics.markers { MarkerCursor, MarkerVertex, MarkerPosition, MarkerError }
+import graphics.transforms { Matrix }
 import graphics.math as m
-import std.text { eq }
+import std.text { eq, trimAscii, eqIgnoreAsciiCase }
+import std.num { f64IsFinite }
+import css { Cascade, Entry }
+import css.values { Metrics, resolveLength }
+import css.numeric { parseNumeric }
 import css.scan
 
 pub struct Placement {
@@ -17,82 +25,232 @@ pub struct Placement {
   pub width: f64,
   pub height: f64,
   pub clip: bool,
+  pub inHost: bool,
+  pub index: usize,
 }
 
-fn angle(start: Point, end: Point, frame: Transform) -> Option<f64> {
-  a := g.mapPoint(frame,start);
-  b := g.mapPoint(frame,end);
-  if (a.x == b.x && a.y == b.y) return .None;
-  return .Some(m.atan2(b.y-a.y,b.x-a.x)*180.0/m.PI);
+pub struct Layout {
+  pub reference: Rect,
+  width: f64,
+  height: f64,
+  scale: f64,
+  stretch: Point,
+  anchor: Point,
+  offset: Point,
+  automatic: bool,
+  reverse: bool,
+  angle: f64,
+  clip: bool,
+  strokeUnits: bool,
 }
 
-fn direction(path: &[Segment], index: usize, outgoing: bool, frame: Transform) -> Option<f64> {
-  if (index == 0 || index >= path.len) return .None;
-  dest := path[index];
-  if (dest.kind == .Move) return .None;
-  start := path[index-1].to;
-  if (dest.kind == .Cubic || dest.kind == .Quadratic) {
-    control := outgoing || dest.kind == .Quadratic ? dest.control1 : dest.control2;
-    value := outgoing ? angle(start,control,frame) : angle(control,dest.to,frame);
-    match value { .Some(_) => { return value; }, .None => {} };
+fn used(value: str, metrics: &Metrics, basis: f64, fallback: f64) -> Result<f64, MarkerError> {
+  data := trimAscii(value);
+  if (data.len == 0) return .Ok(fallback);
+  if let .Some(n) = number(data) { return .Ok(n); }
+  if let .Some(n) = resolveLength(data, metrics, basis) { return .Ok(n); }
+  // CSS math permits nonfinite constants. Never replace a numeric failure
+  // with a default marker size.
+  for (i: usize = 0; i < data.len;) {
+    i = scan.skip(data,i);
+    if (i == data.len) break;
+    end := scan.nameEnd(data,i);
+    if (end == i) { i++; continue; }
+    token := data[i..end];
+    if (eqIgnoreAsciiCase(token,"infinity") || eqIgnoreAsciiCase(token,"-infinity")
+        || eqIgnoreAsciiCase(token,"NaN")) return .Err(.NumericLimit);
+    i = end;
   }
-  return angle(start,dest.to,frame);
+  return .Ok(fallback);
 }
 
-fn orient(data: str, path: &[Segment], index: usize, frame: Transform) -> f64 {
-  if (!eq(data,"auto") && !eq(data,"auto-start-reverse"))
-    return match number(data) { .Some(v) => v, .None => degrees(data) };
-  before := direction(path,index,false,frame);
-  after := direction(path,index+1,true,frame);
-  incoming := match before { .Some(v) => v, .None => match after { .Some(v) => v, .None => 0.0 } };
-  outgoing := match after { .Some(v) => v, .None => incoming };
-  delta := outgoing-incoming;
-  if (delta >= 180.0) delta -= 360.0;
-  if (delta < -180.0) delta += 360.0;
-  return incoming + delta*0.5 + (index == 0 && eq(data,"auto-start-reverse") ? 180.0 : 0.0);
+// Invalid negative literals are unspecified. Math expressions are
+// range-checked at used-value time and may disable the viewport.
+fn dimension(value: str, metrics: &Metrics, basis: f64) -> Result<f64, MarkerError> {
+  data := trimAscii(value);
+  size := try used(data,metrics,basis,3.0);
+  if (size < 0.0 && data.len > 0 && data[0] == '-') return .Ok(3.0);
+  return .Ok(size);
 }
 
-fn reference(v: str, origin: f64, size: f64) -> f64 {
-  if (eq(v,"center")) return origin+size*0.5;
-  if (eq(v,"left") || eq(v,"top")) return origin;
-  if (eq(v,"right") || eq(v,"bottom")) return origin+size;
-  if (v.len > 0 && v[v.len-1] == '%') return origin+length(v,size,0.0);
-  return length(v,size,0.0);
+fn reference(value: str, metrics: &Metrics, size: f64, horizontal: bool) -> Result<f64, MarkerError> {
+  data := trimAscii(value);
+  if (eq(data,"center")) return .Ok(size*0.5);
+  if (eq(data,horizontal ? "right" : "bottom")) return .Ok(size);
+  return used(data,metrics,size,0.0);
 }
 
+fn orientation(data: str) -> f64 {
+  if (data.len == 0) return 0.0;
+  if let .Some(v) = number(data) { return m.radians(v); }
+  if let .Some(expr) = parseNumeric(data) {
+    if let .Some(value) = expr.to("deg") { return m.radians(value.value); }
+  }
+  return m.radians(degrees(data));
+}
+
+// The physical viewport and viewBox have different origins. A percentage
+// or keyword reference is relative to the extent alone.
+pub fn layout(attrs: str, stroke: f64, width: f64, height: f64) -> Result<Option<Layout>, MarkerError> {
+  if (!f64IsFinite(stroke) || stroke < 0.0 || !f64IsFinite(width) || !f64IsFinite(height)
+      || width < 0.0 || height < 0.0) return .Err(.NumericLimit);
+  units := !eq(get(attrs,"markerUnits"),"userSpaceOnUse");
+  scale := units ? stroke : 1.0;
+  entries: [32]Entry = {};
+  css := Cascade.make(&mut entries);
+  if (!css.inlineStyle(get(attrs,"style"))) return .Err(.NumericLimit);
+  metrics := Metrics.viewport(width,height);
+  metrics.em = try used(property(&css,attrs,"font-size"),&metrics,16.0,16.0);
+  metrics.line = metrics.em*1.2;
+  w := try dimension(get(attrs,"markerWidth"),&metrics,width);
+  h := try dimension(get(attrs,"markerHeight"),&metrics,height);
+  if (scale == 0.0 || w <= 0.0 || h <= 0.0) return .Ok(.None);
+  local := g.identity();
+  box := g.rectAt(0.0,0.0,w,h);
+  if let .Some(r) = viewBox(get(attrs,"viewBox")) {
+    if (g.isEmptyRect(r)) return .Ok(.None);
+    box = r;
+    local = match viewport(r,w,h,get(attrs,"preserveAspectRatio")) {
+      .Some(v) => v, .None => { return .Err(.NumericLimit); }
+    };
+    if (local.xx <= 0.0 || local.yy <= 0.0) return .Err(.NumericLimit);
+  }
+  anchor := g.point(try reference(get(attrs,"refX"),&metrics,box.xMax-box.xMin,true),
+                    try reference(get(attrs,"refY"),&metrics,box.yMax-box.yMin,false));
+  offset := g.mapPoint(local,anchor);
+  if (!g.isFinitePoint(offset)) return .Err(.NumericLimit);
+  orient := trimAscii(get(attrs,"orient"));
+  reverse := eq(orient,"auto-start-reverse");
+  automatic := reverse || eq(orient,"auto");
+  l: Layout = { box,w,h,scale,g.point(local.xx,local.yy),anchor,offset,
+    automatic,reverse,automatic ? 0.0 : orientation(orient),!eq(property(&css,attrs,"overflow"),"visible"),units };
+  return .Ok(.Some(l));
+}
+
+fn align(a: f64, b: f64, c: f64, d: f64, p: Point, anchor: Point) -> Transform {
+  return g.matrix(a,b,c,d,p.x-(a*anchor.x+c*anchor.y),p.y-(b*anchor.x+d*anchor.y));
+}
+
+impl Layout {
+  pub fn place(self: &Self, position: MarkerPosition, frame: Transform) -> Result<Placement, MarkerError> {
+    if (!f64IsFinite(position.angle) || !g.isFinitePoint(position.position)) return .Err(.NumericLimit);
+    r := m.sineCosine(self.automatic ? position.angle : self.angle);
+    scale := self.reverse && position.kind == .Start ? -self.scale : self.scale;
+    a := r.cosine*scale;
+    b := r.sine*scale;
+    clip := align(a,b,-b,a,position.position,self.offset);
+    // ViewBox translation cancels exactly for the content. Applying it
+    // twice would lose precision with large viewBox origins.
+    content := align(a*self.stretch.x,b*self.stretch.x,-b*self.stretch.y,a*self.stretch.y,
+      position.position,self.anchor);
+    if ((content.xx == 0.0 && content.yx == 0.0) || (content.xy == 0.0 && content.yy == 0.0))
+      return .Err(.NumericLimit);
+    clip = g.multiply(frame,clip);
+    content = g.multiply(frame,content);
+    if (!g.isFiniteTransform(content)) return .Err(.NumericLimit);
+    if let .None = g.mapRect(clip,g.rectAt(0.0,0.0,self.width,self.height)) { return .Err(.NumericLimit); }
+    return .Ok({ .frame=clip,.content=content,.width=self.width,.height=self.height,.clip=self.clip });
+  }
+}
+
+pub struct Instances<'a> {
+  cursor: MarkerCursor<'a>,
+  ids: [3]usize,
+  layouts: [3]Layout,
+  frame: Transform,
+  host: Transform,
+  mapped: bool,
+  toHost: Matrix,
+  done: bool,
+}
+
+impl<'a> Instances<'a> {
+  pub fn prepare(path: &'a [Segment], tags: &[Tag], resource: usize, style: &Style,
+      frame: Transform, host: Transform, plane: &Plane, w: f64, h: f64) -> Result<Self,MarkerError> {
+    out: Self = { .frame=frame, .host=host };
+    for (i: usize = 0; i < 3; i++) {
+      id := style.marker[i];
+      if (id.len == 0) continue;
+      // CSS shorthand commonly shares one resource across all three roles.
+      prior: usize = 0;
+      while (prior < i && !eq(id,style.marker[prior])) prior++;
+      if (prior < i) {
+        out.ids[i] = out.ids[prior];
+        out.layouts[i] = out.layouts[prior];
+        continue;
+      }
+      index := find(tags,"marker",id);
+      if (index == 0 || index == resource) continue;
+      l := match try layout(tags[index].attrs,style.stroke.width,w,h) {
+        .Some(v) => v, .None => { continue; }
+      };
+      if (l.strokeUnits && style.nonScaling && !out.mapped) {
+        inv := match g.inverse(host) { .Some(v) => v, .None => { continue; } };
+        out.toHost = hostMatrix(plane,frame,inv);
+        out.mapped = true;
+      }
+      out.ids[i] = index;
+      out.layouts[i] = l;
+    }
+    out.done = out.ids[0] == 0 && out.ids[1] == 0 && out.ids[2] == 0;
+    out.cursor = MarkerCursor.new(path,out.mapped);
+    return .Ok(out);
+  }
+
+  pub fn empty(self: &Self) -> bool { return self.done; }
+
+  pub fn next(self: &mut Self) -> Result<Option<Placement>,MarkerError> {
+    while (!self.done) {
+      endOnly := self.ids[0] == 0 && self.ids[1] == 0;
+      vertex := endOnly ? try self.cursor.last() : try self.cursor.next();
+      v := match vertex { .Some(value) => value, .None => { break; } };
+      role: usize = v.kind == .Start ? 0 : (v.kind == .Mid ? 1 : 2);
+      self.done = role == 2 || (self.ids[1] == 0 && self.ids[2] == 0);
+      if (self.ids[role] == 0) continue;
+      l := &self.layouts[role];
+      inHost := self.mapped && l.strokeUnits;
+      p: MarkerPosition = { .position=v.point, .kind=v.kind };
+      if (inHost) {
+        p = match try v.projected(&self.toHost) { .Some(value) => value, .None => { continue; } };
+      } else if (l.automatic) p = v.position();
+      instance := try l.place(p,inHost ? self.host : self.frame);
+      instance.inHost = inHost;
+      instance.index = self.ids[role];
+      if (role == 0) self.ids[0] = 0;
+      return .Ok(.Some(instance));
+    }
+    return .Ok(.None);
+  }
+}
+
+// Compatibility entry point for callers looking up a single source
+// segment. Renderers should use Instances to amortize the layout and walk.
 pub fn place(attrs: str, path: &[Segment], index: usize, t: Transform, style: &Style,
     host: Transform, width: f64, height: f64) -> Option<Placement> {
-  units := !eq(get(attrs,"markerUnits"),"userSpaceOnUse");
-  scale := units ? style.stroke.width : 1.0;
-  w := length(get(attrs,"markerWidth"),width,3.0);
-  h := length(get(attrs,"markerHeight"),height,3.0);
-  if (scale <= 0.0 || w <= 0.0 || h <= 0.0) return .None;
-  frame := t;
-  toHost := g.identity();
-  if (units && style.nonScaling) {
-    frame = host;
+  if (index >= path.len) return .None;
+  value := match layout(attrs,style.stroke.width,width,height) { .Ok(v) => v, .Err(_) => { return .None; } };
+  l := match value { .Some(v) => v, .None => { return .None; } };
+  inHost := l.strokeUnits && style.nonScaling;
+  cursor := MarkerCursor.new(path,inHost);
+  vertex: MarkerVertex = {};
+  for (i: usize = 0; i <= index; i++) {
+    if (i > 0 && path[i].kind == .Arc && path[i].to.x == path[i-1].to.x && path[i].to.y == path[i-1].to.y) {
+      if (i == index) return .None;
+      continue;
+    }
+    item := match cursor.next() { .Ok(v) => v, .Err(_) => { return .None; } };
+    vertex = match item { .Some(v) => v, .None => { return .None; } };
+  }
+  p := vertex.position();
+  if (inHost) {
     inv := match g.inverse(host) { .Some(v) => v, .None => { return .None; } };
-    toHost = g.multiply(inv,t);
+    plane: Plane = {};
+    matrix := hostMatrix(&plane,t,inv);
+    projected := match vertex.projected(&matrix) { .Ok(v) => v, .Err(_) => { return .None; } };
+    p = match projected { .Some(v) => v, .None => { return .None; } };
   }
-  point := g.mapPoint(toHost,path[index].to);
-  angle := orient(get(attrs,"orient"),path,index,toHost);
-  content := g.identity();
-  box := g.rectAt(0.0,0.0,w,h);
-  match viewBox(get(attrs,"viewBox")) {
-    .Some(r) => {
-      box = r;
-      content = match viewport(r,w,h,get(attrs,"preserveAspectRatio")) { .Some(v) => v, .None => { return .None; } };
-    }, .None => {},
-  }
-  refX := reference(get(attrs,"refX"),box.xMin,box.xMax-box.xMin);
-  refY := reference(get(attrs,"refY"),box.yMin,box.yMax-box.yMin);
-  offset := g.mapPoint(content,g.point(refX,refY));
-  frame = g.multiply(frame,g.translate(point.x,point.y));
-  frame = g.multiply(frame,g.rotate(angle));
-  frame = g.multiply(frame,g.scale(scale,scale));
-  frame = g.multiply(frame,g.translate(-offset.x,-offset.y));
-  if (!g.isFiniteTransform(frame)) return .None;
-  result: Placement = { frame,g.multiply(frame,content),w,h,!eq(get(attrs,"overflow"),"visible") };
+  result := match l.place(p,inHost ? host : t) { .Ok(v) => v, .Err(_) => { return .None; } };
+  result.inHost = inHost;
   return .Some(result);
 }
 
