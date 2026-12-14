@@ -56,6 +56,43 @@ delete globalThis.savedFrame
 assert.equal(pauses,2)
 assert.equal(steps,2)
 session.post('Debugger.disable')
+const steppingSession=new Session()
+steppingSession.connect()
+const stops=[]
+const urls=new Map()
+steppingSession.on('Debugger.scriptParsed',({params})=>urls.set(params.url,params.scriptId))
+steppingSession.on('Debugger.paused',({params})=>{
+  const frame=params.callFrames[0]
+  stops.push(frame.location.lineNumber)
+  const action=['stepInto','stepOut','stepOver','resume'][stops.length-1]
+  steppingSession.post('Debugger.'+action)
+})
+steppingSession.post('Debugger.enable')
+const stepUrl='stepping.js'
+for(const condition of ['false','missingIdentifier','a===1']){
+  steppingSession.post('Debugger.setBreakpointByUrl',{url:stepUrl,lineNumber:4,condition})
+}
+const script=new Script([
+  'function inner(a){',
+  '  return a+1',
+  '}',
+  'let a=1',
+  'a=inner(a)',
+  'a=inner(a)',
+  'a'
+].join('\n'),{filename:stepUrl})
+assert.equal(script.runInThisContext(),3)
+assert.deepEqual(stops,[4,1,5,6])
+let sites
+steppingSession.post('Debugger.getPossibleBreakpoints',{start:{scriptId:urls.get(stepUrl),lineNumber:1},end:{lineNumber:6}},(err,data)=>{
+  assert.ifError(err)
+  sites=data.locations.map(site=>site.lineNumber)
+})
+assert.deepEqual(sites,[1,3,4,5])
+steppingSession.post('Debugger.setBlackboxPatterns',{patterns:['ignored.js']})
+new Script('debugger',{filename:'ignored.js'}).runInThisContext()
+assert.equal(stops.length,4)
+steppingSession.disconnect()
 sample(7)
 assert.equal(pauses,2)
 const response=await promised.post('Runtime.evaluate',{expression:'Promise.resolve(6*7)',awaitPromise:true})
