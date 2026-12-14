@@ -234,3 +234,17 @@ Write the result to `document.compositionLines()` with the node's value
 version, then draw the shaped masks with `renderSelection`. The caret and
 underlines use those clusters. The original run remains available for
 navigation and resumes display when composition ends.
+
+## Scrollbars and wheel input
+
+The runtime handles native scrollbar thumb drags on both axes. Paint a
+port with `runtime.bars.paint` over its scrolled contents. For authored
+parts call `silkui.scrollbar.resolve` with the compiled sheet, element path,
+media and container conditions, and inherited scrollbar colors. Install
+the result with `runtime.bars.set`. Refresh it when those inputs change.
+Installing `silkui.scrollbar.native()` discards the override.
+
+While the wheel scrolls, each wheel record targets the row now under the
+pointer. Hover follows after 100 ms of inactivity. Keep advancing frames
+while `runtime.animating()` is true. Use `runtime.scrolling.reveal` after
+`runtime.scrolling.applyCss` to include scroll margins.
