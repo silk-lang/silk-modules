@@ -1,0 +1,41 @@
+// Port of ui-js-web's stylesheet mutation tests with actual VCS1 output.
+import { readFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+import { compileStylesheet } from '../packages/compiler/compiler.mjs';
+import { JsHost } from './browser/js-host.js';
+
+const host = await new JsHost({width:400,height:300}).load(readFileSync(process.argv[2]));
+const ui = host.ui;
+ui.create(1,0);
+ui.root(1);
+ui.attribute(1,'class','parent');
+ui.create(2,0);
+ui.create(3,0);
+ui.attribute(3,'data-state','active');
+ui.append(1,2);
+ui.append(1,3);
+const active = compileStylesheet('.parent > [data-state=active]:nth-child(2) { width: 123px; height: 45px; color: red }').bytes;
+assert.throws(() => ui.styleSheet(0,0,active.subarray(0,active.length-1)),SyntaxError);
+ui.styleSheet(0,0,active);
+ui.styleSheet(1,42,active);
+assert.deepEqual(host.frame()[3].slice(2,4),[123,45]);
+assert.equal(host.nodes.get(3).color,'red');
+ui.insertBefore(1,3,2);
+assert.notEqual(host.frame()[3][2],123);
+ui.append(1,3);
+assert.equal(host.frame()[3][2],123);
+ui.attribute(3,'data-state','other');
+assert.notEqual(host.frame()[3][2],123);
+const updated = compileStylesheet('[data-state=other]{width:89px}').bytes;
+ui.styleSheet(2,42,Buffer.from(updated).toString('base64'));
+assert.equal(host.frame()[3][2],89);
+ui.create(4,1);
+ui.append(1,4);
+for (let i=0;i<10;i++) {
+  ui.setText(4,'x'.repeat(262144));
+  assert.equal(host.frame()[3][2],89);
+}
+ui.styleSheet(3,42,'');
+assert.notEqual(host.frame()[3][2],89);
+host.close();
+console.log('Compiled stylesheet checks passed');

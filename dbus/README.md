@@ -13,7 +13,7 @@ Independent package adapted from [Silk D-Bus](https://github.com/silk-lang/modul
 
 `send`, `flush` and `pump` never wait. Poll `rawDescriptor()` for reads and for writes when `hasPendingOutput()` is true. Each pump reads at most 64 blocks of 16 KiB for UI fairness. With edge-triggered readiness, repeat while the pump reports progress. Drain packets with `take()`. Blocking `call` leaves unrelated packets queued. `Packet.message()` borrows from the packet. Socket closure and timeout are distinct errors.
 
-Linux filesystem and abstract addresses were tested. Darwin support is unverified. TCP, file descriptor passing and forwarding unconverted big-endian payloads are unsupported. This package provides transport for an eventual Linux accessibility adapter. AT-SPI publication and object service remain open.
+Linux filesystem and abstract addresses were tested. Darwin support is unverified. TCP, file descriptor passing and forwarding unconverted big-endian payloads are unsupported. The [Linux accessibility service](../accesskit/unix/README.md) uses this transport for AT-SPI publication.
 
 ## Verification
 

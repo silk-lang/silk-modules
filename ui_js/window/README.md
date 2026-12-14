@@ -27,6 +27,23 @@ button.addEventListener("click", () => { label.data = "Count " + ++value; });
 mount(createBox({ width: 480, height: 320 }, button));
 ```
 
+## Web views
+
+The [Linux WebView backend](../../ui_webview/) records page state, placement, navigation and input in memory. It has the same headless behavior in X11 and headless windows. It loads no remote content and renders no page overlay. The view tracks its node's clipped layout bounds. Screenshots transfer an opaque white RGBA buffer directly to the VM.
+
+```js
+import { createBox, createWebView, mount } from "@silkui/core";
+
+const node = mount(createBox({ width: 240, height: 100 }));
+const page = createWebView(node);
+page.ontitlechange = event => print(event.title);
+page.opened.then(ok => {
+  if (ok) page.loadHtml("<title>Guest book</title>");
+});
+```
+
+[The integration test](webview_tests.vel) covers navigation approval, snapshot and screenshot promises, input, focus, visibility, unsupported operations and data clearing. The package also exports `clearWebViewData` and `quit` from `@silkui/core`.
+
 ## Images and Canvas 2D
 
 [The upstream canvas demo](../canvas/demo.js) exercises text metrics, transformed and stroked text, paths, clipping, gradients, patterns, shadows, blending, checkerboard scaling and pixel readback. Click the drawing to run its pixel checks. The label changes to `CLICKED` on success.

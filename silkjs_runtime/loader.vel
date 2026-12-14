@@ -3,6 +3,7 @@
 import silkjs as js { Bytecode, Parser, LexicalContext, Kind, NO_NODE }
 import silkjs_sqlite as sqlite
 import bootstrap
+import source as ts { TypeParser, Plain }
 import image
 import std.encoding.base64 as b64
 import std.hash { hashStr }
@@ -217,15 +218,20 @@ impl Loader {
   pub fn provideBuiltin(self: &mut Self, entry: Builtin) -> Result<bool, AllocError> {
     name := entry.name;
     if (name.len > 0) {
-      if (builtinName(name).len > 0 || eq(name, "sqlite")) return self.fail(name, "Reserved builtin");
+      if (builtinName(name).len > 0 && !eq(name, "module")) return self.fail(name, "Reserved builtin");
+      if (eq(name, "sqlite")) return self.fail(name, "Reserved builtin");
       if let .Some(_) = self.provider(name) { return self.fail(name, "Duplicate builtin"); }
-      metadata: Input = { try ByteBuf.fromStr(self.a, name), try ByteBuf.fromStr(self.a, entry.members) };
+      // Optional module methods extend node:module without replacing createRequire.
+      names := try ByteBuf.fromStr(self.a, members(name));
+      if (names.len() > 0) try names.push(32);
+      try names.pushStr(entry.members);
+      metadata: Input = { try ByteBuf.fromStr(self.a, name), names };
       try self.providers.push(metadata);
     }
     try self.boot.pushStr("\n;(function(){\n");
     try self.boot.pushStr(entry.source);
     try self.boot.pushStr("\n})();\n");
-    if (name.len > 0) {
+    if (name.len > 0 && !eq(name, "module")) {
       try self.boot.pushStr("globalThis.__builtin.module.builtinModules.push(");
       try quoted(&mut self.boot, name);
       try self.boot.pushStr(");\n");
@@ -240,10 +246,8 @@ impl Loader {
       return sqlite.addModule(self.a, &mut self.program);
     }
     names := members(name);
-    if (names.len == 0) {
-      index := match self.provider(name) { .Some(i) => i, .None => { return self.fail(id, "Unknown builtin"); }, };
-      names = self.providers.asSlice()[index].source.asStr();
-    }
+    if let .Some(index) = self.provider(name) { names = self.providers.asSlice()[index].source.asStr(); }
+    else if (names.len == 0) return self.fail(id, "Unknown builtin");
     source := try ByteBuf.fromStr(self.a, "const api=globalThis.__builtin[");
     try quoted(&mut source, name);
     try source.pushStr("];export default api;");
@@ -266,7 +270,7 @@ impl Loader {
     return .Ok(true);
   }
 
-  fn factory(self: &mut Self, file: str, input: str, depth: u32) -> Result<bool, AllocError> {
+  fn factory(self: &mut Self, types: &mut dyn TypeParser, file: str, input: str, depth: u32) -> Result<bool, AllocError> {
     id := try self.program.strings.intern(file);
     for (i: usize = 0; i < self.common.len(); i++) if (self.common.asSlice()[i] == id) return .Ok(true);
     try self.common.push(id);
@@ -283,10 +287,10 @@ impl Loader {
     parser := match js.parse(self.a, input, LexicalContext.script()) {
       .Ok(v) => v, .Err(e) => { return self.syntax(file, e); },
     };
-    return self.scan(file, &parser, depth);
+    return self.scan(types, file, &parser, depth);
   }
 
-  fn dependency(self: &mut Self, file: str, spec: str, depth: u32, importer: u32, request: usize, common: bool) -> Result<bool, AllocError> {
+  fn dependency(self: &mut Self, types: &mut dyn TypeParser, file: str, spec: str, depth: u32, importer: u32, request: usize, common: bool) -> Result<bool, AllocError> {
     if (depth > 128) return self.fail(file, "Module nesting limit exceeded");
     name := builtinName(spec);
     if (name.len == 0) {
@@ -328,20 +332,24 @@ impl Loader {
     bytes := memory ? try ByteBuf.fromStr(self.a, self.inputs.asSlice()[sourceId].source.asStr()) : match fs.readFile(self.a, pathName) {
       .Ok(v) => v, .Err(_) => { return self.fail(pathName, "Cannot read module"); },
     };
-    source := trimmed(bytes.asStr());
-    if (common) return self.factory(pathName, source, depth);
-    if (endsWith(pathName, ".json") || endsWith(pathName, ".cjs") ||
-      (endsWith(pathName, ".js") && !js.detectModule(source) && usesCommonJS(source))) {
-      if (!(try self.factory(pathName, source, depth))) return .Ok(false);
+    code := ByteBuf.new(self.a);
+    if (ts.enabled(types.mode()) && ts.typed(pathName)) {
+      if (!(try ts.translate(types,pathName,bytes.asStr(),&mut code,&mut self.message))) return .Ok(false);
+    } else code = bytes;
+    source := trimmed(code.asStr());
+    if (common) return self.factory(types, pathName, source, depth);
+    if (endsWith(pathName, ".json") || endsWith(pathName, ".cjs") || endsWith(pathName, ".cts") ||
+      ((endsWith(pathName, ".js") || endsWith(pathName, ".ts")) && !js.detectModule(source) && usesCommonJS(source))) {
+      if (!(try self.factory(types, pathName, source, depth))) return .Ok(false);
       wrapper := try ByteBuf.fromStr(self.a, "export default globalThis.__load(");
       try quoted(&mut wrapper, pathName);
       try wrapper.pushStr(");");
-      return self.unit(pathName, wrapper.asStr(), .Module, depth);
+      return self.unit(types, pathName, wrapper.asStr(), .Module, depth);
     }
-    return self.unit(pathName, source, .Module, depth);
+    return self.unit(types, pathName, source, .Module, depth);
   }
 
-  fn scan(self: &mut Self, file: str, p: &Parser, depth: u32) -> Result<bool, AllocError> {
+  fn scan(self: &mut Self, types: &mut dyn TypeParser, file: str, p: &Parser, depth: u32) -> Result<bool, AllocError> {
     nodes := p.tree();
     for (i: usize = 0; i < nodes.len; i++) {
       n := nodes[i];
@@ -359,18 +367,18 @@ impl Loader {
       token := p.literals()[nodes[arg].detail];
       if (token.kind != js.TOK_STRING) continue;
       if let .Some(s) = p.lexer.value(token) {
-        if (!(try self.dependency(file, s, depth + 1, NO_NODE, (usize)NO_NODE, n.kind == Kind.Call))) return .Ok(false);
+        if (!(try self.dependency(types, file, s, depth + 1, NO_NODE, (usize)NO_NODE, n.kind == Kind.Call))) return .Ok(false);
       }
     }
     return .Ok(true);
   }
 
-  fn unit(self: &mut Self, file: str, source: str, mode: Mode, depth: u32) -> Result<bool, AllocError> {
-    esm := mode == .Module || (mode == .Auto && (endsWith(file, ".mjs") || js.detectModule(source)));
+  fn unit(self: &mut Self, types: &mut dyn TypeParser, file: str, source: str, mode: Mode, depth: u32) -> Result<bool, AllocError> {
+    esm := mode == .Module || (mode == .Auto && (endsWith(file, ".mjs") || endsWith(file, ".mts") || (!endsWith(file, ".cts") && js.detectModule(source))));
     context := esm ? LexicalContext.moduleSource() : LexicalContext.script();
     parser := match js.parse(self.a, source, context) {
       .Ok(v) => v, .Err(e) => {
-        if (!esm && mode == .Auto && !endsWith(file, ".cjs")) return self.unit(file, source, .Module, depth);
+        if (!esm && mode == .Auto && !endsWith(file, ".cjs") && !endsWith(file, ".cts")) return self.unit(types, file, source, .Module, depth);
         return self.syntax(file, e);
       },
     };
@@ -378,13 +386,26 @@ impl Loader {
     requests := parser.dependencies();
     for (i: usize = 0; i < requests.len; i++) {
       spec := match parser.lexer.value(requests[i].specifier) { .Some(s) => s, .None => { return self.fail(file, "Invalid module name"); }, };
-      if (!(try self.dependency(file, spec, depth + 1, owner, i, false))) return .Ok(false);
+      if (!(try self.dependency(types, file, spec, depth + 1, owner, i, false))) return .Ok(false);
     }
-    return self.scan(file, &parser, depth);
+    return self.scan(types, file, &parser, depth);
   }
 
   pub fn load(self: &mut Self, file: str, source: str, mode: Mode) -> Result<bool, AllocError> {
-    if (!(try self.unit(file, trimmed(source), mode, 0))) return .Ok(false);
+    plain: Plain = {};
+    return self.loadWithParser(file,source,mode,&mut plain);
+  }
+
+  pub fn loadWithParser(self: &mut Self, file: str, source: str, mode: Mode,
+      types: &mut dyn TypeParser) -> Result<bool, AllocError> {
+    if (ts.enabled(types.mode())) {
+      try self.boot.pushStr(types.mode() == .Transform ? "process.features.typescript='transform';\n" : "process.features.typescript='strip';\n");
+    }
+    if (ts.enabled(types.mode()) && ts.typed(file)) {
+      code := ByteBuf.new(self.a);
+      if (!(try ts.translate(types,file,source,&mut code,&mut self.message))) return .Ok(false);
+      if (!(try self.unit(types,file,trimmed(code.asStr()),mode,0))) return .Ok(false);
+    } else if (!(try self.unit(types, file, trimmed(source), mode, 0))) return .Ok(false);
     try self.boot.pushStr("\n});delete globalThis.__silkInit;\n");
     p := match js.parse(self.a, self.boot.asStr(), LexicalContext.moduleSource()) {
       .Ok(v) => v, .Err(e) => { return self.syntax("runtime bootstrap", e); },

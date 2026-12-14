@@ -22,7 +22,7 @@ export class WebGPUHost {
     this.allocations = new Map()
     this.table = new Map()
     this.pending = new Set()
-    this.gen = this.epoch = this.code = this.idle = 0
+    this.gen = this.epoch = this.code = this.idleStatus = 0
     this.stale = null
     this.data = {}
   }
@@ -45,7 +45,7 @@ export class WebGPUHost {
     }
     const value = slot === 0 ? this.code : slot === 1 ? this.gen :
       slot === 2 ? +!!this.lost : slot === 3 ? +(!!this.stale && !this.table.has(this.stale)) :
-      slot === 4 ? this.idle : slot === 8 ? Math.min(0,this.code) : this.data[slot]?.length ?? 0
+      slot === 4 ? this.idleStatus : slot === 8 ? Math.min(0,this.code) : this.data[slot]?.length ?? 0
     new DataView(buf).setInt32(ptr,value,true)
   }
   output(op,ptr,len) {
@@ -188,7 +188,7 @@ export class WebGPUHost {
       this.resize(width,height)
       const error = await device.popErrorScope()
       if (error) throw new Error(error.message)
-    })(),()=>{this.code=1; this.gen++; this.lost=false; this.idle=1})
+    })(),()=>{this.code=1; this.gen++; this.lost=false; this.idleStatus=1})
   }
   pipeline(code,entryPoint) {
     const module = this.device.createShaderModule({code})
@@ -284,8 +284,8 @@ export class WebGPUHost {
     this.invoke(function wgpuQueueSubmit(queue,cmd) { queue.submit([cmd]) },[this.device.queue,enc.finish()])
     if (this.kind==='smoke') {
       const n = this.submission = (this.submission||0)+1
-      this.idle=0
-      this.wait(this.device.queue.onSubmittedWorkDone(),()=>{if(n===this.submission)this.idle=1})
+      this.idleStatus=0
+      this.wait(this.device.queue.onSubmittedWorkDone(),()=>{if(n===this.submission)this.idleStatus=1})
     }
   }
   async readPixels(texture=this.target,w=this.width,h=this.height,bpp=4) {

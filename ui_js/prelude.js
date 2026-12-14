@@ -15,35 +15,54 @@ globalThis.queueMicrotask = function (callback) {
   __ui.pending = true;
 };
 
-// Immediate promise jobs for UI handlers. Fulfilled chains and rejected
-// jobs are settled by the same FIFO as queueMicrotask.
-function settled(ok, value) {
-  return {
-    then(done, failed) {
-      const next = [];
-      let result;
-      let complete = false;
-      queueMicrotask(() => {
-        const fn = ok ? done : failed;
+// Host answers and user jobs share one FIFO, including handlers attached
+// before a native operation resolves.
+class UiPromise {
+  constructor(executor) {
+    this._queue = [];
+    this._done = false;
+    let used = false;
+    const finish = (ok, value) => {
+      if (used) return;
+      used = true;
+      this._finish(ok, value);
+    };
+    try { executor(value => finish(true, value), reason => finish(false, reason)); }
+    catch (error) { finish(false, error); }
+  }
+  _finish(ok, value) {
+    if (this._done) return;
+    if (ok && value === this) return this._finish(false, new TypeError("recursive promise"));
+    if (ok && value && typeof value.then === "function") {
+      try { value.then(v => this._finish(true, v), e => this._finish(false, e)); }
+      catch (error) { this._finish(false, error); }
+      return;
+    }
+    this._done = true;
+    this._ok = ok;
+    this._value = value;
+    for (const run of this._queue) queueMicrotask(run);
+    this._queue = [];
+  }
+  then(done, failed) {
+    return new UiPromise((resolve, reject) => {
+      const run = () => {
+        const fn = this._ok ? done : failed;
         try {
-          const output = typeof fn === "function" ? fn(value) : value;
-          result = typeof fn === "function" ? Promise.resolve(output) : settled(ok, value);
-        } catch (e) { result = settled(false, e); }
-        complete = true;
-        for (const pair of next) result.then(pair[0], pair[1]);
-      });
-      return {
-        then(a, b) { if (complete) return result.then(a, b); next.push([a, b]); },
-        catch(b) { return this.then(undefined, b); },
+          if (typeof fn === "function") resolve(fn(this._value));
+          else if (this._ok) resolve(this._value);
+          else reject(this._value);
+        } catch (error) { reject(error); }
       };
-    },
-    catch(fn) { return this.then(undefined, fn); },
-  };
+      if (this._done) queueMicrotask(run);
+      else this._queue.push(run);
+    });
+  }
+  catch(failed) { return this.then(undefined, failed); }
 }
-globalThis.Promise = {
-  resolve(value) { return value && typeof value.then === "function" ? value : settled(true, value); },
-  reject(value) { return settled(false, value); },
-};
+UiPromise.resolve = value => value instanceof UiPromise ? value : new UiPromise(resolve => resolve(value));
+UiPromise.reject = error => new UiPromise((resolve, reject) => reject(error));
+globalThis.Promise = UiPromise;
 __ui.flush = function () {
   for (let i = 0; i < jobs.length; i++) jobs[i]();
   jobs = [];

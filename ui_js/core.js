@@ -758,3 +758,308 @@ function defaultPointer(type, target, x) {
   }
   if (type === "pointerup" || type === "pointercancel") dragging = false;
 }
+
+
+// WebView API adapted from @silkui/core. Shell replies are asynchronous.
+const shellCalls = new Map();
+let nextShellCall = 0;
+function shellCall(op, fields) {
+  if (!host.webViews) return Promise.resolve(0);
+  const call = ++nextShellCall;
+  return new Promise(resolve => {
+    shellCalls.set(call, resolve);
+    host.shell(call, op, fields.join("\x1f"));
+  });
+}
+if (host.webViews) {
+  host.shellAnswer = function(call, value) {
+    const resolve = shellCalls.get(call);
+    if (!resolve) return;
+    shellCalls.delete(call);
+    resolve(value);
+  };
+  host.shellEvent = function(kind, id, code, y, text, bytes) {
+    if (kind === 20) webViewEvent(id, code, text, bytes);
+  };
+}
+const webViews = new Map();
+let nextWebView = 0;
+let nextWebRequest = 0;
+const webRequests = new Map();
+const dataClears = new Map();
+
+const thousandths = (value) => String(Math.round(Number(value) * 1000));
+
+function webRequest(resolve, reject) {
+  const request = ++nextWebRequest;
+  webRequests.set(request, { resolve, reject });
+  return request;
+}
+
+function settleWebRequest(request, ok, value, error) {
+  const waiting = webRequests.get(request);
+  if (!waiting) return;
+  webRequests.delete(request);
+  if (ok) waiting.resolve(value);
+  else waiting.reject(error instanceof Error ? error : new Error(String(error)));
+}
+
+const CONSOLE_LEVELS = ["debug", "log", "info", "warning", "error"];
+
+/** An event of a {@link WebView}: its `type` and the fields of what happened. */
+export class WebViewEvent {
+  constructor(type, fields) {
+    this.type = type;
+    Object.assign(this, fields);
+  }
+}
+
+/**
+ * A web view: a real browser page shown over a node. The page draws over the node's box
+ * (a native view of the system's engine), follows it as layout moves it, and hides when the
+ * node is not shown. Make one with {@link createWebView}.
+ *
+ * The view keeps the page's state as it reports it: `url`, `title`, `favicon`, `loading`,
+ * `progress`, `canGoBack`, `canGoForward`, `focused`. Listen with `addEventListener(type,
+ * listener)` for `loadstart`, `loadprogress`, `loadend` (`ok`, `error`, `errorCode`, a Chromium net error), `urlchange`,
+ * `titlechange`, `faviconchange`, `historychange`, `navigationrequest` (answer it with
+ * `answerNavigation`), `newwindow`, `focuschange`, `console` (`level`, `message`),
+ * `unsupported` (`command`), `crashed` and `closed`.
+ */
+export class WebView {
+  constructor(node, options = {}) {
+    this._listeners = new Map();
+    this._closed = false;
+    this.id = ++nextWebView;
+    this.node = node;
+    this.url = options.url ?? "";
+    this.title = "";
+    this.favicon = "";
+    this.loading = false;
+    this.progress = 0;
+    this.canGoBack = false;
+    this.canGoForward = false;
+    this.focused = false;
+    webViews.set(this.id, this);
+    const flags = (options.inspectable === false ? 0 : 1) | (options.askBeforeNavigating ? 2 : 0) | (options.transparent ? 4 : 0);
+    /** Resolves to whether the view opened: there are web views only in a desktop window. */
+    this.opened = shellCall(40, [this.id, node.nodeId, this.url, options.profile ?? "", flags]).then((value) => {
+      if (value !== 1) { this._closed = true; webViews.delete(this.id); }
+      return value === 1;
+    });
+  }
+
+  addEventListener(type, listener) {
+    let list = this._listeners.get(type);
+    if (!list) { list = []; this._listeners.set(type, list); }
+    if (!list.includes(listener)) list.push(listener);
+  }
+
+  removeEventListener(type, listener) {
+    const list = this._listeners.get(type);
+    if (list) this._listeners.set(type, list.filter(fn => fn !== listener));
+  }
+
+  _fire(type, fields = {}) {
+    const event = new WebViewEvent(type, fields);
+    const handler = this["on" + type];
+    if (typeof handler === "function") handler.call(this, event);
+    const list = this._listeners.get(type);
+    if (list) for (const listener of list.slice()) listener.call(this, event);
+  }
+
+  _command(name, ...fields) {
+    if (this._closed) return;
+    shellCall(42, [this.id, name, ...fields]);
+  }
+
+  _ask(name, ...fields) {
+    if (this._closed || !host.webViews) return Promise.reject(new Error("the web view is closed"));
+    return new Promise((resolve, reject) => {
+      const request = webRequest(resolve, reject);
+      this._command(name, request, ...fields);
+    });
+  }
+
+  navigate(url) { this.url = String(url); this._command("navigate", this.url); }
+  /** Shows `html` as if loaded from `baseUrl`. */
+  loadHtml(html, baseUrl = "") { this._command("loadHtml", baseUrl, html); }
+  back() { this._command("back"); }
+  forward() { this._command("forward"); }
+  reload() { this._command("reload"); }
+  /** Reloads bypassing the cache. */
+  hardReload() { this._command("hardReload"); }
+  stop() { this._command("stop"); }
+  /** Page zoom, 1 for 100%. */
+  setZoom(factor) { this._command("zoom", thousandths(factor)); }
+  /** Gives the page keyboard focus. */
+  focus() { this._command("focus"); }
+  /** Opens the engine's developer tools (Web Inspector on macOS). */
+  openDevTools() { this._command("devtools"); }
+  setAudioMuted(muted) { this._command("mute", muted ? 1 : 0); }
+  /** The color scheme the page sees: `"system"`, `"light"` or `"dark"`. */
+  setColorScheme(scheme) { this._command("scheme", scheme === "light" || scheme === "dark" ? scheme : "system"); }
+  /** Shows or hides the view; a hidden view keeps its page. */
+  setShown(shown) { if (!this._closed) shellCall(44, [this.id, shown ? 1 : 0]); }
+
+  /** Runs `script` in the page; resolves to its value (a promise is awaited), JSON-cloned. */
+  evaluate(script) {
+    return this._ask("evaluate", String(script)).then((json) => (json === "" ? undefined : JSON.parse(json)));
+  }
+
+  /** A text outline of what the page shows, with refs (`[ref=e12]`) on what an agent can act on. */
+  snapshot() { return this._ask("snapshot"); }
+
+  /** The page's pixels: `{ width, height, data }`, RGBA rows top first, in device pixels. */
+  screenshot() { return this._ask("screenshot"); }
+
+  /** Scrolls element `ref` (a snapshot ref) into view and clicks it with real input. */
+  clickElement(ref) { return this._ask("click", String(ref)); }
+
+  /** Focuses element `ref`, selects its value and types `text` over it with real input. */
+  fillElement(ref, text) { return this._ask("fill", String(ref), String(text)); }
+
+  /** A click at a point of the page's viewport, in CSS pixels. */
+  clickAt(x, y, { button = 0, clickCount = 1, modifiers = 0 } = {}) {
+    this._command("clickAt", thousandths(x), thousandths(y), button, clickCount, modifiers);
+  }
+
+  movePointer(x, y, { modifiers = 0 } = {}) { this._command("move", thousandths(x), thousandths(y), modifiers); }
+
+  /** A wheel turn over a point, deltas in CSS pixels. */
+  scroll(x, y, deltaX, deltaY, { modifiers = 0 } = {}) {
+    this._command("scroll", thousandths(x), thousandths(y), thousandths(deltaX), thousandths(deltaY), modifiers);
+  }
+
+  /** Types `text` into whatever has focus in the page. */
+  typeText(text) { this._command("type", String(text)); }
+
+  /** Presses one key, by its DOM `key` value (`"Enter"`, `"a"`); modifiers shift 1, control 2, alt 4, meta 8. */
+  pressKey(key, modifiers = 0) { this._command("key", modifiers, String(key)); }
+
+  /** Answers a `navigationrequest` event. */
+  answerNavigation(request, allow) { this._command("answer", request, allow ? 1 : 0); }
+
+  /**
+   * Finds `text` in the page (case insensitive) and highlights the next match, or the previous
+   * one when `forward` is false; resolves to `{ matches, activeMatchOrdinal }`.
+   */
+  findInPage(text, { forward = true, newSession = false } = {}) {
+    return this._ask("find", forward ? 1 : 0, newSession ? 1 : 0, String(text));
+  }
+
+  stopFindInPage() { this._command("stopFind"); }
+
+  /** Closes the view; its page goes. */
+  close() {
+    if (this._closed) return;
+    this._closed = true;
+    shellCall(41, [this.id]);
+  }
+}
+
+/**
+ * Shows a web view over `node` (any node: the page covers its border box). Options: `url`,
+ * `profile` (a name keeps cookies and storage between runs; empty forgets them),
+ * `inspectable` (default true), `askBeforeNavigating`, `transparent`.
+ */
+export function createWebView(node, options = {}) {
+  return new WebView(node, options);
+}
+
+/**
+ * Clears what the pages of profile `profile` stored (an empty name: the views opened without
+ * one): `cookies` (cookies and site storage) and `cache`.
+ */
+export function clearWebViewData({ profile = "", cookies = true, cache = true } = {}) {
+  if (!host.webViews) return Promise.resolve();
+  return new Promise((resolve) => {
+    const request = ++nextWebRequest;
+    dataClears.set(request, resolve);
+    shellCall(43, [request, cookies ? 1 : 0, cache ? 1 : 0, profile]);
+  });
+}
+
+function webViewEvent(id, code, text, bytes) {
+  const parts = text === "" ? [] : text.split("\x1f");
+  // The last field of each event may hold the separator itself.
+  const rest = (from) => parts.slice(from).join("\x1f");
+  if (code === 21) {
+    const request = Number(parts[0]);
+    const resolve = dataClears.get(request);
+    dataClears.delete(request);
+    if (resolve) resolve();
+    return;
+  }
+  const view = webViews.get(id);
+  if (!view) return;
+  switch (code) {
+    case 1: view._fire("created"); break;
+    case 2:
+      webViews.delete(id);
+      view._fire("closed");
+      break;
+    case 3:
+      view.loading = true;
+      view._fire("loadstart", { url: rest(0) });
+      break;
+    case 4:
+      view.progress = Number(parts[0]) / 1000;
+      view._fire("loadprogress", { progress: view.progress });
+      break;
+    case 5:
+      view.loading = false;
+      view._fire("loadend", { ok: parts[0] === "1", errorCode: -Number(parts[1] ?? 0), url: parts[2] ?? "", error: rest(3) });
+      break;
+    case 6:
+      view.url = rest(0);
+      view._fire("urlchange", { url: view.url });
+      break;
+    case 7:
+      view.title = rest(0);
+      view._fire("titlechange", { title: view.title });
+      break;
+    case 8:
+      view.canGoBack = parts[0] === "1";
+      view.canGoForward = parts[1] === "1";
+      view._fire("historychange", { canGoBack: view.canGoBack, canGoForward: view.canGoForward });
+      break;
+    case 9:
+      view._fire("navigationrequest", { request: Number(parts[0]), userInitiated: parts[1] === "1", url: rest(2) });
+      break;
+    case 10: view._fire("newwindow", { url: rest(0) }); break;
+    case 11:
+      view.focused = parts[0] === "1";
+      view._fire("focuschange", { focused: view.focused });
+      break;
+    case 12: settleWebRequest(Number(parts[0]), parts[1] === "1", rest(2), rest(2)); break;
+    case 13: settleWebRequest(Number(parts[0]), true, rest(1)); break;
+    case 14:
+      settleWebRequest(Number(parts[0]), true, {
+        width: Number(parts[1]),
+        height: Number(parts[2]),
+        data: new Uint8Array(Object.setPrototypeOf(bytes, ArrayBuffer.prototype)),
+      });
+      break;
+    case 15: settleWebRequest(Number(parts[0]), parts[1] === "1", undefined, rest(2) || "the action failed"); break;
+    case 16: view._fire("console", { level: CONSOLE_LEVELS[Number(parts[0])] ?? "log", message: rest(1) }); break;
+    case 17: {
+      const command = rest(1);
+      if (Number(parts[0])) settleWebRequest(Number(parts[0]), false, undefined, command + " is not supported here");
+      view._fire("unsupported", { command });
+      break;
+    }
+    case 18: view._fire("crashed", { reason: rest(0) }); break;
+    case 19:
+      view.favicon = rest(0);
+      view._fire("faviconchange", { url: view.favicon });
+      break;
+    case 20:
+      settleWebRequest(Number(parts[0]), true, { matches: Number(parts[1]), activeMatchOrdinal: Number(parts[2]) });
+      break;
+  }
+}
+
+export function quit(code = 0) {
+  if (typeof host.quit === "function") host.quit(code);
+}

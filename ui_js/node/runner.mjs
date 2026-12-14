@@ -1,5 +1,5 @@
 import { registerHooks } from 'node:module';
-import { openSync, readFileSync, readSync, closeSync } from 'node:fs';
+import { watchFile, existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
 import { pathToFileURL,fileURLToPath } from 'node:url';
 import { install, frame, snapshot, testId } from './bridge.mjs';
 
@@ -33,12 +33,28 @@ registerHooks({
   }
 });
 const desktop=globalThis.__desktopAdapter;
-install({manual:!!desktop || args.includes('--headless') || args.includes('--verify')});
+install({threaded:args.includes('--native-async'),manual:!!desktop || args.includes('--headless') || args.includes('--verify')});
 globalThis.innerWidth = 1040;
 globalThis.innerHeight = 720;
 await import('./prelude.js');
 __ui.defineModule('@silkui/core',readFileSync(new URL('../core.js',import.meta.url),'utf8'));
 desktop?.install();
+// Reserve a separate ID for the build-time sheet. The core assigns
+// nonnegative IDs to live sheets created by application code.
+const sidecar=new URL(url);
+if (sidecar.pathname.endsWith('.js')) {
+  sidecar.pathname=sidecar.pathname.slice(0,-3)+'.vcs';
+  if (existsSync(sidecar)) __ui.styleSheet(1,-1,readFileSync(sidecar));
+}
+// Read the stamp before importing the bundle. A completed rebuild
+// restarts both the realm and its Vel tree in the supervising launcher.
+if (args.includes('--watch')) {
+  const stamp=entry+'.stamp';
+  const version=readFileSync(stamp,'utf8');
+  watchFile(stamp,{interval:200},()=>{
+    if (existsSync(stamp) && readFileSync(stamp,'utf8')!==version) process.exit(75);
+  });
+}
 // A failing entry must be visible to the command line.
 process.removeListener('uncaughtException', __ui.report);
 if (args.includes('--port')) process.env.SILK_TEST_PORT=args[args.indexOf('--port')+1];
@@ -53,7 +69,7 @@ if (args.includes('--headless')) {
   const script = readFileSync(args[args.indexOf('--headless')+1],'utf8');
   for (const line of script.split(/\r?\n/)) {
     if (!line.trim() || line.trim().startsWith('#')) continue;
-    const [,op,value] = /^(wait --text|click --test-id) (.*)$/.exec(line) ?? [];
+    const [,op,value] = /^(wait --text|click --test-id|click --text) (.*)$/.exec(line) ?? [];
     if (!op) throw new Error("Unknown headless command " + line);
     const text = value.startsWith('"') ? JSON.parse(value) : value;
     if (op==='wait --text') {
@@ -65,7 +81,9 @@ if (args.includes('--headless')) {
       }
       console.log(text);
     } else {
-      __ui.dispatch(2,testId(text),320,180);
+      const id=op==='click --test-id' ? testId(text) : snapshot().rows.find(row=>row[1]===text)?.[0];
+      if (id===undefined) throw new Error('Missing click target '+text);
+      __ui.dispatch(2,id,320,180);
       await Promise.resolve();
       frame();
       desktop?.poll();

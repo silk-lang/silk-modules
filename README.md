@@ -4,7 +4,7 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use the accompanying self-hosted Vel compiler at local commit `e89fb56` on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use the accompanying self-hosted Vel compiler at local commit `f6a82cc` on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
 (cd ../vel && tools/build-vel.sh)
@@ -72,7 +72,7 @@ The [native build guide](silkjs_native/) lists the pinned dependencies for
 the combined JavaScript CLI. The [terminal demo](ghostty/demo/) requires
 the Ghostty bridge. X11, Node, Dawn and browser integration suites have
 their own prerequisites. Run `vel task ui-packages ../modules` for the
-[upstream npm workspace checks](ui_js/packages/). These optional tests
+[upstream npm workspace checks](ui_js/packages/). The [application guide](ui_js/app/) covers the starter projects and watch mode. These optional tests
 are separate from the offline suite.
 
 ## Libraries
@@ -86,7 +86,7 @@ are separate from the offline suite.
 | [loom](loom/) | HTML, components, navigation, controls, subscriptions, DOM hydration and updates, nested instances, event routing, window hosts, mirror, inspection, L0, Notes and DevTools |
 | [silkui](silkui/) | Headless tree, focus, keyboard and pointer interaction, event propagation, editing, transport, workers, virtual lists and [text rendering](silkui/TEXT.md) |
 | [window](window/) | Headless window, frame scheduling, input, menus, clipboard, dialogs, retained canvas layers and an optional Linux X11 host with selection transfers and input methods |
-| [accesskit](accesskit/), [screen_reader](screen_reader/) | Accessibility schema, consumer updates, navigation, speech and tree actions |
+| [accesskit](accesskit/), [screen_reader](screen_reader/) | Accessibility schema, consumer updates, navigation, speech, tree actions and [Linux AT-SPI](accesskit/unix/) |
 | [dbus](dbus/) | D-Bus messages, streaming parser, Unix sockets and session bus communication |
 | [ui_inspect](ui_inspect/), [ui_inspect_server](ui_inspect_server/) | Query filters, JSON replies, subscriptions and nonblocking memory, TCP and Unix socket transports, CLI and MCP tools |
 | [ui_assets](ui_assets/) | Embedded fonts, icons and images with extraction and regeneration tasks |
@@ -108,8 +108,8 @@ are separate from the offline suite.
 | [sqlite](sqlite/) | Bindings, prepared statements, transactions and callbacks |
 | [sqlite_store](sqlite_store/) | Delta log, snapshots, replay and persistent document server |
 | [silkjs](silkjs/) | Lexing, syntax trees, bytecode, interpreter, synchronous modules, source positions and PC2LINE debug tables |
-| [ui_js](ui_js/) | JavaScript UI, [Canvas 2D](ui_js/canvas/), [embedded windows](ui_js/window/), [GPU](ui_js/gpu/), [Node](ui_js/node/) and [npm examples](ui_js/packages/) |
-| [silkjs_runtime](silkjs_runtime/) | CLI, modules, timers, buffers, filesystem and package commands |
+| [ui_js](ui_js/) | JavaScript UI, [Canvas 2D](ui_js/canvas/), [embedded windows](ui_js/window/), [GPU](ui_js/gpu/), [Node](ui_js/node/), [application hosts](ui_js/app/), [WebAssembly](ui_js/web/) and [npm examples](ui_js/packages/) |
+| [silkjs_runtime](silkjs_runtime/) | CLI, modules, timers, buffers, filesystem, package commands and optional [TypeScript loading](silkjs_amaro/) |
 | [silkjs_native](silkjs_native/) | Optional combined runtime with [llhttp](silkjs_llhttp/), [HTTP/2](silkjs_http2/), [crypto](silkjs_openssl/) and [WebAssembly](silkjs_wamr/) |
 | [ghostty_vt](ghostty_vt/), [ghostty](ghostty/) | Terminal emulation and [PTY demo](ghostty/demo/) |
 | [loom/examples](loom/examples/) | Counter, gallery, showcase, Todo and [native X11 rendering](loom/examples/native/) |

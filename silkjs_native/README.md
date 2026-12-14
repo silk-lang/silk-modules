@@ -3,7 +3,7 @@
 The [ordinary CLI](../silkjs_runtime/) uses system libraries. The optional
 `silkjs-native` target also registers the [HTTP parser](../silkjs_llhttp/),
 [HTTP/2 memory sessions](../silkjs_http2/), [crypto provider](../silkjs_openssl/)
-and [WebAssembly interpreter](../silkjs_wamr/) in the same VM. All providers
+[TypeScript parser](../silkjs_amaro/) and [WebAssembly interpreter](../silkjs_wamr/) in the same VM. All providers
 stay registered during scheduled callbacks. A synchronous callback may use
 other services. Re-entry through a cycle of active services is rejected.
 
@@ -14,7 +14,7 @@ Use Python 3.12+, Git, curl, a C compiler, ar, tar, shasum and the
 root with the patched compiler on PATH. The comparison test uses Node 24.
 
 ```sh
-python3 silkjs_native/prepare.py -j 4 openssl wamr
+python3 silkjs_native/prepare.py -j 4 openssl wamr amaro
 sh silkjs_http2/prepare.sh
 (cd silkjs_runtime && vel build --target silkjs-native --backend=llvm -O3)
 silkjs_runtime/.vel-cache/out/silkjs-native -p "require('crypto').hash('sha256','abc')"
@@ -33,6 +33,7 @@ Set `CC` and `AR` to select executables. The optional archives stay under
 | Component | Source | Package check |
 |---|---|---|
 | OpenSSL 3.5.4 | Release, generated headers and native build lists | `(cd silkjs_openssl && vel run)` |
+| Amaro 1.1.11 | Vendored, hash-verified Wasm asset | `(cd silkjs_amaro && vel run)` |
 | WAMR 2.4.5 | Patched runtime and pinned SIMDe | `(cd silkjs_wamr && vel run)` |
 | nghttp2 1.66.0 | Release archive | `(cd silkjs_http2 && vel run)` |
 | llhttp 9.4.3 | Vendored C sources and license | `(cd silkjs_llhttp && vel run)` |

@@ -50,6 +50,11 @@ class Wire {
       this.byte(4);
       this.reserve(8);
       this.at = this.bytes.writeDoubleLE(v,this.at);
+    } else if (Buffer.isBuffer(v)) {
+      // The VM's string pool is byte-addressed. Preserve compiled sheets
+      // exactly, including embedded zeroes and non-UTF8 length words.
+      this.byte(5); this.word(v.length); this.reserve(v.length);
+      v.copy(this.bytes,this.at); this.at+=v.length;
     } else if (typeof v==='string') {
       this.byte(5); this.string(v);
     } else if (Array.isArray(v)) {
@@ -107,7 +112,64 @@ const wire = new Wire();
 // takes the original names, just like the unbundled core module.
 const families = new Map(), icons = new Map(), iconNodes = new Set();
 const contexts = new WeakMap(), parents = new Map(), nodes = new Map(), testIds = new Map(), dirty = new Set(), cache = new Map();
-let styled = false;
+const imported = new Map();
+let styled = false, rootId;
+
+function sheet(action,id,encoded) {
+  if (action===3) imported.delete(id);
+  else {
+    const data = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded,'base64');
+    const flags = data.length && imageRequest(152,data)[0];
+    if (!flags) throw new SyntaxError('Invalid Vel stylesheet');
+    if (action===0) return;
+    if (action!==1 && action!==2) throw new RangeError('Invalid stylesheet action');
+    imported.set(id,{_compiled:data,_needsPeers:flags===2});
+  }
+  if (rootId!==undefined) mutation(15,rootId);
+}
+
+// The upstream npm core sends only numeric IDs. Mirror the selector
+// inputs in that case, just as the embedded core supplies them directly.
+function mirror(id,kind) {
+  return {_id:id, _kind:kind, _mirror:true, _attrs:Object.create(null),
+    localName:['box','#text','input','img','svg','canvas'][kind]??'box',
+    nodeType:kind===1?3:1, style:{_text:''}, parentNode:null, childNodes:[], _sheets:[]};
+}
+// Look.set in the npm core submits only changed declarations. The Vel
+// tree takes a complete declaration block per state. Keep one current
+// value per name even during long animations, including quoted URLs.
+function patchStyle(node,state,delta) {
+  const values=(node._looks??=[])[state]??=new Map();
+  let start=0,quote='',depth=0;
+  for (let i=0;i<=delta.length;i++) {
+    const ch=delta[i];
+    if (ch==='\\') { i++; continue; }
+    if (quote) { if (ch===quote) quote=''; continue; }
+    if (ch==='"' || ch==="'") quote=ch;
+    else if (ch==='(') depth++;
+    else if (ch===')' && depth) depth--;
+    else if ((ch===';' && !depth) || i===delta.length) {
+      const pair=delta.slice(start,i);
+      const colon=pair.indexOf(':');
+      if (colon>0) {
+        const name=pair.slice(0,colon).trim();
+        if (name) values.set(name,pair+';');
+      }
+      start=i+1;
+    }
+  }
+  let css='';
+  for (const pair of values.values()) css+=pair;
+  return css;
+}
+
+function detach(node) {
+  if (!node?._mirror || !node.parentNode) return;
+  const list=node.parentNode.childNodes, index=list.indexOf(node);
+  if (index>=0) list.splice(index,1);
+  node.parentNode=null;
+}
+
 function ref(node) { return node ? new Reference(node._id) : null; }
 
 function syncNodes() {
@@ -115,10 +177,12 @@ function syncNodes() {
     const node = nodes.get(id);
     if (!node) continue;
     const { _id, localName, nodeType, _attrs } = node;
+    const sheets=node._sheets.map(s=>({_text:s._text,_disabled:s._disabled}));
+    if (id===rootId && imported.size) sheets.unshift(...imported.values());
     wire.add(118, [ref(node), {_id,localName,nodeType,_attrs,
       parentNode:ref(node.parentNode), childNodes:node.childNodes.map(ref),
       style:{ _text:node.style._text },
-      _sheets:node._sheets.map(s=>({_text:s._text,_disabled:s._disabled})),
+      _sheets:sheets,
     }]);
     if (wire.at > 524288) wire.flush();
   }
@@ -141,7 +205,7 @@ function mutation(code,id,x,y) {
       }
       Object.defineProperty(y,'style',{configurable:true,enumerable:true,
         get:()=>style,set:v=>{ if (typeof v==='string') style.cssText=v; else style.set(v); }});
-    }
+    } else nodes.set(id,mirror(id,x));
     y = value;
   }
   dirty.add(id);
@@ -149,10 +213,19 @@ function mutation(code,id,x,y) {
     dirty.add(x);
     if (parents.has(x)) dirty.add(parents.get(x));
     parents.set(x,id);
+    const child=nodes.get(x), parent=nodes.get(id);
+    if (parent?._mirror && child?._mirror) {
+      detach(child);
+      child.parentNode=parent;
+      const at=code===2?parent.childNodes.indexOf(nodes.get(y)):-1;
+      if (at<0) parent.childNodes.push(child);
+      else parent.childNodes.splice(at,0,child);
+    }
   }
   if (code===11 || code===12) {
     if (parents.has(id)) dirty.add(parents.get(id));
     parents.delete(id);
+    detach(nodes.get(id));
   }
   if (code===12) {
     const node=nodes.get(id);
@@ -169,6 +242,25 @@ function mutation(code,id,x,y) {
     x=x.replace(/(^|;)font-family:(\d+)(?=;|$)/g,(raw,prefix,id)=>
       families.has(+id) ? prefix+'font-family:'+families.get(+id) : raw);
   if (code===6 && x==='testId') testIds.set(id,y);
+  const target=nodes.get(id);
+  if (target?._mirror) {
+    if (code===6) {
+      if (x==='element') target.localName=y;
+      else if (y==null) delete target._attrs[x];
+      else target._attrs[x]=String(y);
+    } else if (code===7) {
+      x=patchStyle(target,y??0,x);
+      if (!y) target.style._text=x;
+    } else if (code===8) {
+      target._looks?.[x??0]?.clear();
+      if (!x) target.style._text='';
+    }
+  }
+  if (code===3) {
+    if (rootId!==undefined) dirty.add(rootId);
+    rootId=id;
+    if (imported.size) mutation(15,id);
+  }
   wire.add(code,[id,x,y]);
   if (code===6 || wire.at>524288) return wire.flush();
 }
@@ -196,12 +288,18 @@ function invoke(code,...args) {
   return wire.flush();
 }
 let scheduled;
-export function install({manual = false, open, native=(id,...args)=>invoke(122,id,...args), gpu} = {}) {
+export function install({manual = false, threaded = false, open, native=(id,...args)=>invoke(122,id,...args), gpu} = {}) {
   globalThis.window = globalThis;
   globalThis.__velUI = invoke;
   const host = globalThis.__ui = {
     native,
     flush:()=>wire.flush(),
+    compileStyleSheet(source) {
+      const data=imageRequest(151,Buffer.from(source));
+      if (!data.length) throw new SyntaxError("CSS compilation failed");
+      return data.toString('base64');
+    },
+    styleSheet:sheet,
     defineIcon(id,markup) { icons.set(id,Buffer.from(markup)); },
     release(id) { icons.delete(id); },
     source(id,key) {
@@ -210,7 +308,7 @@ export function install({manual = false, open, native=(id,...args)=>invoke(122,i
       if (!xml) throw new RangeError("Undefined SVG icon");
       const prefix = Buffer.allocUnsafe(4);
       prefix.writeUInt32LE(id);
-      if (imageRequest(133,Buffer.concat([prefix,xml]))[0]!==1)
+      if (imageRequest(150,Buffer.concat([prefix,xml]))[0]!==1)
         throw new TypeError("Invalid SVG icon");
       iconNodes.add(id);
     },
@@ -231,8 +329,20 @@ export function install({manual = false, open, native=(id,...args)=>invoke(122,i
     gpuApi:()=>gpu,
     open:address=>open?.(address),
     nativeStart(call,id,...args) {
-      Promise.resolve().then(()=>{
+      Promise.resolve().then(async ()=>{
         if (!native) throw new TypeError("No native provider");
+        if (threaded) {
+          // A zero ticket requests immediate execution. Workers publish
+          // only completed values, leaving the event loop free while busy.
+          const ticket=native(-1,id,args);
+          if (ticket) {
+            for (;;) {
+              await new Promise(resolve=>setTimeout(resolve,2));
+              const value=native(-2,ticket);
+              if (value!==undefined) return value;
+            }
+          }
+        }
         return native(id,...args);
       }).then(value=>host.nativeDone(call,0,value),
               error=>host.nativeDone(call,error instanceof TypeError?1:2,error.message));
@@ -313,7 +423,7 @@ export function testId(name) {
 // the Vel launcher chooses where an application may store an image.
 export function imageRequest(code,data) {
   if (data.length>=limit) throw new RangeError('UI payload exceeds 16 MiB');
-  if (code>=130 && styled) syncNodes();
+  if (code>=130 && code<150 && styled) syncNodes();
   wire.flush();
   wire.byte(code);
   wire.reserve(data.length);

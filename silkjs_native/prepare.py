@@ -9,6 +9,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -118,7 +119,7 @@ def build(name, src, work, jobs):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("names", nargs="+", choices=["brotli", "openssl", "wamr"])
+    cli.add_argument("names", nargs="+", choices=["amaro", "brotli", "openssl", "wamr"])
     cli.add_argument("--modules", type=Path, default=ROOT.parent / "modules")
     cli.add_argument("-j", type=int, default=min(4, os.cpu_count() or 1))
     args = cli.parse_args()
@@ -126,6 +127,11 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
         work = Path(tmp)
         selected = list(dict.fromkeys(args.names))
+        if "amaro" in selected:
+            run(sys.executable, ROOT / "silkjs_amaro/prepare.py", "--out", CACHE)
+            selected.remove("amaro")
+        if not selected:
+            raise SystemExit(0)
         inputs = sources(args.modules, work, selected)
         for name in selected:
             build(name, inputs / name, work / name, args.j)

@@ -91,6 +91,10 @@ The matcher supports `&` as a compound, prefix or suffix, including repeated anc
 
 For repeated matches, `CompiledSheet.compile(source, &mut bytes)` builds a rule tree directly in caller storage. `sheet.encoded()` borrows that prefix of the buffer. `CompiledSheet.decode(bytes)` validates the version, lengths, nesting and counts before borrowing the encoded bytes. This is a Vel-specific format. It preserves rule names, declaration values and importance, omitting comments between rules. Inspect `sheet.stats` for rule, declaration and unknown at-rule counts.
 
+Use `sheet.nodes().next()` and `node.children()` to traverse the tree without copying. A node has a kind, name, body and absolute start and end byte offsets. Font face and palette descriptors survive as ordered children of extension nodes. Upstream prefixed aliases such as `-webkit-user-select` compile to their standard names.
+
+`sheet.rewrite(edits, &mut storage)` validates sorted edits against the original node boundaries and updates all lengths and counts in a separate buffer. Each edit starts with the original node offset and a value length, both little-endian u32. A zero length drops the entire node. A positive length is followed by the replacement declaration value. Duplicate, overlapping, stale and truncated edits fail. The [Node Wasm compiler](../ui_js/packages/compiler/) uses this for font URL relocation and unsupported records.
+
 Pass `sheet.apply(&mut cascade, path, priority, &conditions, &mut layers)` the same inputs as `layeredSheet` with `Conditions.make(media)`. Set `starting` for starting styles. To evaluate size queries supply `hasContainer`, `containerMedia` and an optional `containerName`. The host selects one container. The replay engine skips inactive subtrees by byte length. It recognizes keyframes and property descriptors but does not animate or activate registrations automatically. Both responsive streaming and compiled sheets evaluate `@supports` declarations with boolean combinations. Validation is partial and feature functions such as `selector()` return false.
 
 ## Custom property scopes

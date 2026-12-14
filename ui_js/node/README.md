@@ -13,7 +13,7 @@ vel run --target node -- ../examples/app.js
 vel run --target node -- ../examples/demo.js --headless fixtures/headless.script
 ```
 
-The demo loads the original 1,000-dot counter and runs its original headless script. It checks for `CLICK ANYWHERE`, clicks the node with test ID `counter`, advances the animation frame and checks for `CLICKED`. Both assertions read the retained Vel tree. The headless driver accepts these two command forms, with either `--headless path` or `SILK_UI_HEADLESS`. Without a driver, animation frames use Node timers. Apps requesting frames continuously keep running until they exit. The CLI propagates the process status and returns 2 if a successful script submitted no mutations.
+The demo loads the original 1,000-dot counter and runs its original headless script. It checks for `CLICK ANYWHERE`, clicks the node with test ID `counter`, advances the animation frame and checks for `CLICKED`. Both assertions read the retained Vel tree. The headless driver accepts `wait --text`, `click --text` and `click --test-id`, with either `--headless path` or `SILK_UI_HEADLESS`. Without a driver, animation frames use Node timers. Apps requesting frames continuously keep running until they exit. The CLI propagates the process status and returns 2 if a successful script submitted no mutations.
 
 ## Host contract
 
@@ -22,6 +22,19 @@ Use `NodeApp.make(a)` once per realm. Call `app.entry("runner.mjs", args)` where
 For native bindings use `entryWith("runner.mjs", args, &mut provider)` with a SilkJS `NativeHost`. From JS, `__ui.native(id, ...args)` calls the provider and `await __ui.nativeStart(id, ...args)` settles a promise. Argument zero is the ID. The remaining four slots accept scalar values, arrays or plain objects. Return JSON-compatible data or undefined. Use `vm.raise` with a name and message to reject a call. The [native fixture](fixtures/native.mjs) exercises both paths.
 
 The [adapter](bridge.mjs) batches writes, synchronizes changed node references before selector and stylesheet reads, and caches immutable CSS results. Queries, native calls and codec requests are synchronous barriers. UI work and native bindings run on the Vel host thread. The adapter reserves child stdin and stdout for framed traffic and routes console logs to stderr. Do not write to stdout or read stdin directly. The protocol limits each request to 16 MiB, nested argument depth to 16 and node IDs to 65535. Both the mutation log and VM storage grow over the realm's lifetime. Use trusted applications.
+
+## Stylesheets
+
+The runner loads a sibling `.vcs` file for a JavaScript entry, including
+an image cache hit. [The Vite plugin](../packages/) generates this file.
+The npm core can also construct, validate, adopt, replace and remove sheets
+through the host. A malformed sheet fails before replacing live styles.
+For numeric npm nodes the bridge merges incremental declarations by look.
+A restyle pass can share selector matches between plain siblings when no
+selector needs structural information. Structural selectors currently use
+bounded scratch space for 512 peers, 1,024 attributes and 64 path elements.
+See [the application launcher](../app/) for stamp reloads and a native
+provider with a worker thread.
 
 ## Images and Canvas 2D
 

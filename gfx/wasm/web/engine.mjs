@@ -1,0 +1,264 @@
+// Device owner for the two @silkui/gfx engine profiles. Geometry, packets,
+// grouping, culling, lighting and shader sources come from the Vel guest.
+import {WebGPUHost} from './host.mjs'
+
+const layout={arrayStride:48,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},
+  {shaderLocation:1,offset:12,format:'float32x3'},{shaderLocation:2,offset:24,format:'float32x2'},
+  {shaderLocation:3,offset:32,format:'float32x4'}]}
+const blend={color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}
+const composite=`
+@group(0) @binding(0) var tex:texture_2d<f32>;
+@group(0) @binding(1) var smp:sampler;
+@group(0) @binding(2) var<uniform> model:mat4x4f;
+struct V { @builtin(position) pos:vec4f, @location(0) uv:vec2f }
+@vertex fn vs_main(@builtin(vertex_index) n:u32) -> V {
+  let xy=array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(-1,1),vec2f(1,-1),vec2f(1,1),vec2f(-1,1));
+  let p=xy[n];
+  return V(model*vec4f(p,0,1),p*vec2f(0.5,-0.5)+0.5);
+}
+@fragment fn fs_main(i:V) -> @location(0) vec4f {return textureSample(tex,smp,i.uv);}
+`
+export class EngineHost extends WebGPUHost {
+  constructor(options={}) {
+    super(options,'engine')
+    this.sources=[]
+    this.layers=[]
+    this.sparse=[]
+    this.onWake=options.onWake
+    this.onDeviceLost=options.onDeviceLost
+    this.onUncapturedError=options.onUncapturedError
+    this.options.onError=e=>this.onUncapturedError?.(e.message)
+  }
+  async idle() {
+    await this.drain()
+    await this.device?.queue.onSubmittedWorkDone()
+  }
+  start(w,h) {
+    const gpu=this.options.gpu??globalThis.navigator?.gpu
+    const epoch=++this.epoch
+    this.code=0
+    this.wait((async()=>{
+      if (!gpu) throw new Error('No WebGPU device')
+      const a=await (this.options.prewarm?.adapter??gpu.requestAdapter())
+      if (!a) throw new Error('No WebGPU adapter')
+      const d=await (this.options.prewarm?.device??a.requestDevice())
+      if (epoch!==this.epoch){d.destroy();return}
+      this.device=d
+      d.lost.then(info=>{
+        if(this.epoch===epoch) {
+          this.lost=true
+          this.code=-1
+          this.onDeviceLost?.(info.reason,info.message)
+        }
+      })
+      d.addEventListener('uncapturederror',ev=>{
+        ev.preventDefault?.()
+        if (this.epoch===epoch)this.onUncapturedError?.(ev.error.message)
+      })
+      d.pushErrorScope('validation')
+      if (this.canvas)this.context=this.canvas.getContext('webgpu')
+      const pipe=(code,format,geometry=true,alpha=false)=>{
+        const module=d.createShaderModule({code})
+        return d.createRenderPipeline({layout:'auto',
+          vertex:{module,entryPoint:'vs_main',buffers:geometry?[layout]:[]},
+          fragment:{module,entryPoint:'fs_main',targets:[{format,blend:alpha?blend:undefined}]},
+          depthStencil:geometry?{depthWriteEnabled:true,depthCompare:'less',format:'depth24plus'}:undefined})
+      }
+      this.scene=pipe(this.sources[0],'rgba16float')
+      this.shadow=pipe(this.sources[1],'r8unorm')
+      this.present=pipe(this.sources[2],'rgba8unorm',false)
+      this.composite=pipe(composite,'rgba8unorm',false,true)
+      this.sampler=d.createSampler({minFilter:'linear',magFilter:'linear'})
+      this.buffer('uniforms',1152,GPUBufferUsage.UNIFORM)
+      this.buffer('orbUniforms',224,GPUBufferUsage.UNIFORM)
+      this.tex('scratch','r8unorm',512,512)
+      for(let i=0;i<3;i++){
+        this.tex('map'+i,'depth24plus',512,512,GPUTextureUsage.TEXTURE_BINDING)
+        this.buffer('matrix'+i,64,GPUBufferUsage.UNIFORM)
+      }
+      this.resize(w,h)
+      const error=await d.popErrorScope()
+      if(error)throw new Error(error.message)
+    })(),()=>{this.code=1;this.gen++;this.lost=false})
+  }
+  tex(key,format,w,h,usage=0) {
+    this.keep(key,this.device.createTexture({size:[w,h],format,usage:GPUTextureUsage.RENDER_ATTACHMENT|usage}))
+  }
+  bind(pipeline,...args){
+    return this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:args.map((v,binding)=>({
+      binding,resource:v?.createView?v.createView():v?.mapAsync?{buffer:v}:v,
+    }))})
+  }
+  resize(w,h){
+    const u=GPUTextureUsage
+    this.width=w
+    this.height=h
+    if(this.context){
+      this.canvas.width=w
+      this.canvas.height=h
+      this.context.configure({device:this.device,format:'rgba8unorm',usage:u.RENDER_ATTACHMENT|u.COPY_DST,alphaMode:'premultiplied'})
+    }
+    this.tex('hdr','rgba16float',w,h,u.TEXTURE_BINDING)
+    this.tex('depth','depth24plus',w,h,u.TEXTURE_BINDING)
+    this.tex('target','rgba8unorm',w,h,u.COPY_SRC)
+    this.postGroup=this.bind(this.present,this.uniforms,this.hdr,this.depth)
+  }
+  upload(key,bytes,usage) {
+    if(usage===GPUBufferUsage.INDEX)this[key+'Count']=bytes.length/4
+    if(!this[key]||this[key].size<bytes.byteLength){
+      this.buffer(key,Math.max(256,2**Math.ceil(Math.log2(bytes.byteLength))),usage)
+      if (key==='packed'||key==='ids') this.group=null
+    }
+    this.write(this[key],bytes)
+  }
+  drop(key){
+    const v=this[key]
+    if(v){v.destroy();this.table.delete(v);delete this[key]}
+  }
+  output(op,p,n) {
+    const bytes=new Uint8Array(this.exports.memory.buffer,p,n)
+    if(op>=40&&op<=42){this.sources[op-40]=new TextDecoder().decode(bytes);return}
+    if(op===43){
+      this.flags=new DataView(bytes.buffer,p+116,4).getUint32(0,true)
+      this.write(this.uniforms,bytes)
+      this.currentView=new Float32Array(bytes.buffer,p,56).slice()
+      if(this.flags&1)for(let i=0;i<3;i++)this.write(this['matrix'+i],bytes.subarray(896+i*64,960+i*64))
+    } else if(op===44)this.upload('packed',bytes,GPUBufferUsage.STORAGE)
+    else if(op===45)this.upload('ids',bytes,GPUBufferUsage.STORAGE)
+    else if(op===46)this.frame(new Uint32Array(bytes.buffer,p,n/4))
+    else if(op===47&&this.graph) {
+      const u=this.currentView
+      const matrix=new Float32Array(bytes.buffer,p,16)
+      u.set(u.subarray(16,24),48)
+      u.set(matrix,16)
+      u.set(matrix,32)
+      this.write(this.orbUniforms,u)
+    } else if(op===48||op===49){
+      const k=this.meshKey+(op===48?'v':'i')
+      this.upload(k,bytes,op===48?GPUBufferUsage.VERTEX:GPUBufferUsage.INDEX)
+      if(op===49)this[k+'Count']=n/4
+    } else if(op===50)this.bounds=new Float32Array(bytes.buffer,p,n/4).slice()
+    else if(op===60)this.image=bytes.slice()
+    else if(op===61)this.hit=new Uint32Array(bytes.buffer,p,2).slice()
+    else if(op===62)this.feature=new TextDecoder().decode(bytes)
+    else if(op===8){
+      const module=this.device.createShaderModule({code:new TextDecoder().decode(bytes)})
+      this.graph=this.device.createRenderPipeline({layout:'auto',
+        vertex:{module,entryPoint:'vs_main',buffers:[layout]},fragment:{module,entryPoint:'fs_main',targets:[{format:'rgba16float'}]},
+        depthStencil:{depthWriteEnabled:true,depthCompare:'less',format:'depth24plus'}})
+      this.orbGroup=this.bind(this.graph,this.orbUniforms)
+    } else if(op!==47)super.output(op,p,n)
+  }
+  // Sparse draws can mix uploaded meshes with textured surface materials.
+  // Compile the surface variant only when a draw first needs a sampler.
+  drawSparse(pass,cascade){
+    if(!this.sparse.length)return
+    if(this.lastSparse!==this.sparse){
+      const packed=new Float32Array(this.sparse.length*40)
+      const ids=new Uint32Array(this.sparse.length)
+      this.sparse.forEach((draw,i)=>{
+        const m=draw.material
+        const {baseColor:c,emissive:e,sheenColor:s,attenuationColor:a}=m
+        packed.set(draw.modelMat4,i*40)
+        packed.set([c.r,c.g,c.b,c.a,e.x,e.y,e.z,m.alphaCutoff,m.metallic,m.roughness,m.clearcoat,m.clearcoatRoughness,
+          s.x,s.y,s.z,m.sheenRoughness,m.transmission,m.ior,m.thickness,m.attenuationDistance,a.x,a.y,a.z,+draw.unlit],i*40+16)
+        ids[i]=(i|0x80000000)>>>0
+      })
+      this.upload('sparseObjects',packed,GPUBufferUsage.STORAGE)
+      this.upload('sparseIds',ids,GPUBufferUsage.STORAGE)
+      this.lastSparse=this.sparse
+    }
+    let previous,group
+    this.sparse.forEach((draw,i)=>{
+      const key='mesh'+draw.mesh.slot
+      if(!this[key+'v']||(cascade>=0&&!draw.castShadows))return
+      const tex=cascade<0&&draw.albedoSurface&&this['surface'+draw.albedoSurface.slot]
+      if(tex&&!this.textured){
+        const source=this.sources[0]
+          .replace('struct V {','@group(0) @binding(6) var baseTex:texture_2d<f32>; @group(0) @binding(7) var baseSampler:sampler; struct V { @location(3) uv:vec2f,')
+          .replace('fn vs_main(','fn vs_main(@location(2) uv:vec2f,')
+          .replace('return V(scene.vp','return V(uv,scene.vp')
+          .replace('let m=objects[in.id];','var m=objects[in.id]; m.color *= textureSample(baseTex,baseSampler,in.uv);')
+        const module=this.device.createShaderModule({code:source})
+        this.textured=this.device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vs_main',buffers:[layout]},
+          fragment:{module,entryPoint:'fs_main',targets:[{format:'rgba16float',blend}]},
+          depthStencil:{depthWriteEnabled:true,depthCompare:'less',format:'depth24plus'}})
+      }
+      const pipeline=cascade>=0?this.shadow:tex?this.textured:this.scene
+      if(previous!==pipeline||tex){
+        previous=pipeline
+        group=cascade>=0?this.bind(pipeline,this['matrix'+cascade],this.sparseObjects,this.sparseIds)
+          :this.bind(pipeline,this.uniforms,this.sparseObjects,this.sparseIds,this.map0,this.map1,this.map2,...(tex?[tex,this.sampler]:[]))
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0,group)
+      }
+      pass.setVertexBuffer(0,this[key+'v'])
+      pass.setIndexBuffer(this[key+'i'],'uint32')
+      pass.drawIndexed(this[key+'iCount'],1,0,0,i)
+    })
+  }
+  frame(groups){
+    if (!this.group&&groups.length) {
+      this.group=this.bind(this.scene,this.uniforms,this.packed,this.ids,this.map0,this.map1,this.map2)
+      this.shadowGroups=[0,1,2].map(i=>this.bind(this.shadow,this['matrix'+i],this.packed,this.ids))
+    }
+    const enc=this.device.createCommandEncoder()
+    const draw=(color,depth,cascade)=>{
+      const pass=enc.beginRenderPass({
+        colorAttachments:[{view:color.createView(),loadOp:'clear',storeOp:'store',clearValue:[0.02,0.03,0.055,1]}],
+        depthStencilAttachment:{view:depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'},
+      })
+      pass.setPipeline(cascade<0?this.scene:this.shadow)
+      if(groups.length)pass.setBindGroup(0,cascade<0?this.group:this.shadowGroups[cascade])
+      let current=-1
+      for(let i=0;i<groups.length;i+=3){
+        const id=groups[i],k=id%32
+        if ((id<512?-1:Math.floor((id-512)/32))!==cascade)continue
+        const mesh=k<24?0:k-23
+        const key='text'+(mesh-1)
+        if(mesh&&!this[key+'v'])continue
+        if(current!==mesh){
+          pass.setVertexBuffer(0,mesh?this[key+'v']:this.vertices)
+          pass.setIndexBuffer(mesh?this[key+'i']:this.indices,'uint32')
+          current=mesh
+        }
+        if(mesh)pass.drawIndexed(this[key+'iCount'],groups[i+1],0,0,groups[i+2])
+        else pass.drawIndexed(this.slices[k*3+1],groups[i+1],this.slices[k*3],this.slices[k*3+2],groups[i+2])
+      }
+      if(cascade<0&&this.graph&&(this.flags&128)){
+        pass.setPipeline(this.graph)
+        pass.setBindGroup(0,this.orbGroup)
+        pass.setVertexBuffer(0,this.vertices)
+        pass.setIndexBuffer(this.indices,'uint32')
+        pass.drawIndexed(this.slices[1],1,this.slices[0],this.slices[2])
+      }
+      this.drawSparse(pass,cascade)
+      pass.end()
+    }
+    if(this.flags&1)for(let i=0;i<3;i++)draw(this.scratch,this['map'+i],i)
+    draw(this.hdr,this.depth,-1)
+    const post=enc.beginRenderPass({colorAttachments:[{view:this.target.createView(),loadOp:'clear',storeOp:'store'}]})
+    post.setPipeline(this.present)
+    post.setBindGroup(0,this.postGroup)
+    post.draw(3)
+    if(this.layers.length){
+      post.setPipeline(this.composite)
+      for(let i=0;i<this.layers.length;i++){
+        const layer=this.layers[i]
+        if(!this[layer.key])continue
+        const key='layer'+i
+        if(!this[key])this.buffer(key,64,GPUBufferUsage.UNIFORM)
+        this.write(this[key],layer.matrix)
+        post.setBindGroup(0,this.bind(this.composite,this[layer.key],this.sampler,this[key]))
+        post.draw(6)
+      }
+    }
+    post.end()
+    this.submit(enc)
+  }
+  surface(key,w,h,data){
+    if(!this[key]||this[key].width!==w||this[key].height!==h)
+      this.tex(key,'rgba8unorm',w,h,GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING)
+    this.device.queue.writeTexture({texture:this[key]},data,{bytesPerRow:4*w},[w,h])
+  }
+}

@@ -53,6 +53,8 @@ for backend in direct llvm; do
     diff -u "$work/expected" "$work/result"
     "$exe" "$work/combined.cjs" > "$work/result"
     diff -u "$work/combined" "$work/result"
+    sh typescript_tests.sh "$exe"
+    python3 ../silkjs_amaro/tests.py "$exe"
     echo "Native runtime passed $backend -O$level"
   done
 done

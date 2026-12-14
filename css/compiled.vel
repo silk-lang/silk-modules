@@ -8,6 +8,7 @@ import css.cascade { Cascade, Priority }
 import css.selectors { Element, Nesting, NestedMatch }
 import css.layers { Layers, UNLAYERED }
 import css.scan
+import css.catalog { standardName }
 import std.encoding.endian { readU32Le, writeU32Le }
 import std.text as text { eqIgnoreAsciiCase as eq }
 
@@ -15,7 +16,7 @@ const MAGIC: u32 = 0x01534356;
 const HEADER: usize = 16;
 const NODE: usize = 9;
 
-enum Kind : u8 { Style, Query, Supports, Layer, LayerOrder, Property, Keyframes, Starting, Container, Unknown, Normal, Important }
+pub enum Kind : u8 { Style, Query, Supports, Layer, LayerOrder, Property, Keyframes, Starting, Container, Unknown, Normal, Important }
 
 pub struct Stats {
   pub rules: usize,
@@ -80,7 +81,7 @@ impl<'a> Builder<'a> {
     while (true) {
       d := match it.next() { .Some(v) => v, .None => { return true; }, };
       pos := self.offset;
-      if (!self.header(d.important ? Kind.Important : Kind.Normal, d.name) || !self.write(d.value)) return false;
+      if (!self.header(d.important ? Kind.Important : Kind.Normal, standardName(d.name)) || !self.write(d.value)) return false;
       writeU32Le(self.bytes, pos + 5, (u32)(self.offset - pos));
       self.stats.declarations++;
     }
@@ -99,12 +100,16 @@ impl<'a> Builder<'a> {
         if (!self.declarations(r.body)) return false;
         continue;
       }
+      if (depth == 24) return false;
       k := kindOf(r);
       if (k == Kind.Unknown) self.stats.unknownAtRules++;
       pos := self.offset;
       if (!self.header(k, r.selectors)) return false;
       self.stats.rules++;
-      if (k == Kind.Property) {
+      // Font descriptors are metadata. Preserve their ordered declarations
+      // in an extension node without changing the VCS1 tag numbering.
+      if (k == Kind.Property || (k == Kind.Unknown && (eq(r.selectors,"@font-face") ||
+          eq(r.selectors[..scan.nameEnd(r.selectors,1)],"@font-palette-values")))) {
         if (!self.declarations(r.body)) return false;
       } else if (!r.statement && !self.rules(r.body, mixed || k == Kind.Style, depth + 1)) return false;
       writeU32Le(self.bytes, pos + 5, (u32)(self.offset - pos));
@@ -187,6 +192,84 @@ fn replay<'a>(s: str<'a>, c: &mut Cascade<'a>, path: &[Element], priority: Prior
   return true;
 }
 
+// A zero-copy view over a successfully compiled or validated stream.
+// Offsets include the file header, including for nested records.
+pub struct Node {
+  pub kind: Kind,
+  pub name: str,
+  pub body: str,
+  pub start: usize,
+  pub end: usize,
+}
+
+pub struct Nodes {
+  bytes: str,
+  base: usize,
+  offset: usize,
+}
+
+impl Nodes {
+  pub fn next(self: &mut Self) -> Option<Node> {
+    pos := self.offset;
+    s := self.bytes;
+    if (pos >= s.len || NODE > s.len-pos) return .None;
+    len := (usize)readU32Le(s,pos+1);
+    size := (usize)readU32Le(s,pos+5);
+    if (size > s.len-pos || size < NODE || len > size-NODE) return .None;
+    body := pos+NODE+len;
+    self.offset = pos+size;
+    item: Node = {(Kind)s[pos],s[pos+NODE..body],s[body..pos+size],self.base+pos,self.base+pos+size};
+    return .Some(item);
+  }
+}
+
+impl Node {
+  pub fn isDeclaration(self: &Self) -> bool {
+    return self.kind == .Normal || self.kind == .Important;
+  }
+
+  pub fn children(self: &Self) -> Nodes {
+    list: Nodes = {self.isDeclaration() ? "" : self.body,self.end-self.body.len,0};
+    return list;
+  }
+}
+
+// A compact edit list lets host applications drop unsupported records or
+// relocate font URLs without reparsing CSS. Each entry is [offset, length]
+// in little-endian u32 followed by that many replacement value bytes.
+// The offsets refer to the unmodified sheet and must increase strictly.
+// A zero length removes the whole record, including any descendants.
+fn rewriteNodes(out: &mut Builder, nodes: Nodes, edits: &[u8], at: &mut usize) -> bool {
+  while (true) {
+    node := match nodes.next() { .Some(v) => v, .None => { return true; } };
+    body := node.body;
+    if (*at < edits.len) {
+      if (edits.len-*at < 8) return false;
+      start := (usize)readU32Le(edits,*at);
+      if (start < node.start) return false;
+      if (start == node.start) {
+        len := (usize)readU32Le(edits,*at+4);
+        *at += 8;
+        if (len == 0) continue;
+        if (!node.isDeclaration() || len > edits.len-*at) return false;
+        body = (str)edits[*at..*at+len];
+        *at += len;
+      }
+    }
+    pos := out.offset;
+    if (!out.header(node.kind,node.name)) return false;
+    if (node.isDeclaration()) {
+      if (!out.write(body)) return false;
+      out.stats.declarations++;
+    } else {
+      out.stats.rules++;
+      if (node.kind == .Unknown) out.stats.unknownAtRules++;
+      if (!rewriteNodes(out,node.children(),edits,at)) return false;
+    }
+    writeU32Le(out.bytes,pos+5,(u32)(out.offset-pos));
+  }
+}
+
 pub struct CompiledSheet<'a> {
   data: str<'a>,
   pub stats: Stats,
@@ -203,6 +286,24 @@ impl<'a> CompiledSheet<'a> {
     writeU32Le(storage, 12, (u32)b.stats.declarations);
     out: CompiledSheet<'a> = { storage[..b.offset], b.stats };
     return .Some(out);
+  }
+
+  pub fn rewrite<'b>(self: &Self, edits: &[u8], storage: &'b mut [u8]) -> Option<CompiledSheet<'b>> {
+    if (storage.len < HEADER || storage.len > 0xffffffffU) return .None;
+    b: Builder = { .bytes = storage, .offset = HEADER };
+    at: usize = 0;
+    if (!rewriteNodes(&mut b,self.nodes(),edits,&mut at) || at != edits.len) return .None;
+    writeU32Le(storage,0,MAGIC);
+    writeU32Le(storage,4,(u32)b.offset);
+    writeU32Le(storage,8,(u32)b.stats.rules);
+    writeU32Le(storage,12,(u32)b.stats.declarations);
+    out: CompiledSheet<'b> = {storage[..b.offset],b.stats};
+    return .Some(out);
+  }
+
+  pub fn nodes(self: &Self) -> Nodes {
+    list: Nodes = {self.data.len <= HEADER ? "" : self.data[HEADER..],HEADER,0};
+    return list;
   }
 
   pub fn encoded(self: &Self) -> &'a [u8] { return self.data; }

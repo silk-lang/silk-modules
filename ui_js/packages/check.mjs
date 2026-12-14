@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const host = join(root, 'ui_js/node');
+const launcher = join(root, 'ui_js/app');
 const revision = 'f87d6157f4d38a09894a14c2003acfd984765eb7';
 const [vel = 'vel', checkout = resolve(root, '../modules'), mode = 'check'] = process.argv.slice(2);
 if (!['check', 'prepare', 'upstream'].includes(mode)) throw new Error('Expected check, prepare or upstream');
@@ -30,7 +31,7 @@ const apps = new Map([
 const bundles = [...apps.keys(), 'three-canvas'];
 const entry = name => join(js, 'examples', name, 'dist/app.js');
 const prepared = join(work, 'ready');
-if (mode === 'prepare' || !existsSync(prepared) || bundles.some(name => !existsSync(entry(name)))) {
+if (mode === 'prepare' || !existsSync(prepared) || !existsSync(join(js,'node_modules/vite'))) {
   const temp = mkdtempSync(join(work, 'source-'));
   const archive = join(temp, 'js.tar');
   run('git', ['-C', resolve(checkout), 'archive', '-o', archive, revision+':silk-ui/modules',
@@ -39,14 +40,37 @@ if (mode === 'prepare' || !existsSync(prepared) || bundles.some(name => !existsS
   run('tar', ['-xf', archive], work);
   rmSync(temp, {recursive:true});
   run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], js);
-  for (const app of bundles) run('npm', ['run', 'build', '--workspace', app], js);
+
   writeFileSync(prepared, revision);
+}
+if (mode !== 'upstream') {
+  const bundle = join(root,'ui_js/packages/bundle.mjs');
+  const sheets = new Set(['react-counter','browser-globals','text-showcase','effect-ui-showcase']);
+  run('sh', ['ui_js/packages/compiler/build.sh','direct'], root, {env:{...process.env,VEL:vel}});
+  run(process.execPath,[join(launcher,'starters.mjs'),bundle,work,revision,checkout],root);
+  for (const app of bundles) {
+    const dir = join(js,'examples',app);
+    run(process.execPath,[bundle],dir);
+    if (!existsSync(entry(app)) || existsSync(join(dir,'dist/app.sheet')) ||
+        existsSync(join(dir,'dist/app.vcs'))!==sheets.has(app))
+      throw new Error('Unexpected Vite output for '+app);
+  }
 }
 if (mode === 'upstream') run('npm', ['test'], js);
 if (mode === 'check') {
   const cache = join(work, 'cache');
   for (const backend of ['direct','llvm']) {
     run(vel, ['build', '--target', 'node', '--backend='+backend, '--cache-dir', cache, '--cfg', 'allocChecks', '-O3'], host);
+    for (const target of ['app','native-primes']) {
+      run(vel,['build','--target',target,'--backend='+backend,'--cache-dir',cache,'--cfg','allocChecks','-O3'],launcher);
+    }
+    run(process.execPath,[join(launcher,'watch-test.mjs'),join(cache,'out/app')],root);
+    for (const name of ['js','react','foldkit','native']) {
+      const binary=join(cache,'out',name==='native' ? 'native-primes' : 'app');
+      const script=join(launcher,name==='native' ? 'primes.script' : 'counter.script');
+      run(binary,[join(work,'silkui/examples',name,'dist/app.js'),'--headless',script],host,{timeout:60_000});
+      console.log(backend, 'starter', name, 'passed');
+    }
     for (const [name, script] of apps) {
       const fixture = join(work, name+'.script');
       writeFileSync(fixture, script+'\n');

@@ -3,21 +3,33 @@ set -eu
 vel=${VEL:-vel}
 backend=${2:-direct}
 case ${1:-all} in
-  core|motion|showcase|smoke) targets=$1 ;;
+  core|motion|showcase|smoke|scene|full) targets=$1 ;;
+  engine) targets="scene full" ;;
   all) targets="core motion showcase smoke" ;;
-  *) echo 'usage: sh gfx/wasm/build.sh core|motion|showcase|smoke|all [direct|llvm]' >&2; exit 2 ;;
+  *) echo 'usage: sh gfx/wasm/build.sh core|motion|showcase|smoke|all|engine [direct|llvm]' >&2; exit 2 ;;
 esac
 out=build/wasm/$backend
 mkdir -p "$out"
 # Keep the independently packaged gfx_extrude source unchanged.
 root=$(mktemp -d "$out/gfx-root.XXXXXX")
 trap 'rm -rf "$root"' EXIT
-for package in gfx graphics fonts svg motion codec css compression; do
+for package in gfx graphics fonts svg motion codec css compression webfonts unicode icu xml html url; do
   ln -s "$PWD/$package" "$root/$package"
 done
 cp gfx/wasm/modules.vel "$root/modules.vel"
+echo 'pub import gfx.engine.frame { Frame }' >"$root/frame.vel"
 for name in $targets; do
   entry=gfx/wasm/$name.vel
+  if [ "$name" = full ]; then
+    sed 's/^pub import svg.flatten as svg$/pub import svg/' gfx/wasm/modules.vel >"$root/modules.vel"
+    echo 'pub import graphics.geometry as graphics' >>"$root/modules.vel"
+    echo 'pub import gfx.extrude.lib { ExtrudeConfig, extrudePathToPbrMesh }' >"$root/extrude.vel"
+    entry="$root/full.vel"
+    "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports -O2 -o "$out/gfx-ui.wasm" ui_js/web/app.vel
+    grep "^import " gfx/wasm/full.vel >"$entry"
+    cat gfx/wasm/scene.vel >>"$entry"
+    grep -v "^import " gfx/wasm/full.vel >>"$entry"
+  fi
   guest=gfx-$name
   case "$backend" in
     direct)

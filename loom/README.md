@@ -135,6 +135,12 @@ vel run --target loom-devtools
 
 ## Example applications
 
+The [SilkUI launcher examples](wasm/README.md) run one counter model in
+a browser DOM, on a browser canvas and in an X11 window. The DOM target
+supports the original page and worker entry points, SSR adoption, event
+dispatch, frame and timer scheduling, history, virtual reports and ports.
+The canvas and native versions share a retained SilkUI tree and CSS assets.
+
 The separate [examples package](examples/README.md) runs the interactive
 component gallery, all 15 Showcase cases, Counter and Todo. Run
 `vel run --target tests` and `vel build --target demo` in that directory.
@@ -287,4 +293,4 @@ This interface uses typed sibling lists. The parent still routes events to child
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, full inspector protocol, remaining DevTools panels and browser Ghostty deployment remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol, remaining DevTools panels and browser Ghostty deployment remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.

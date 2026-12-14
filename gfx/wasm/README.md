@@ -72,7 +72,7 @@ The headless test compares frame, shader and geometry results between
 compilers on one adapter, validates no live allocations or pending work
 after disposal, and enforces the upstream compressed and raw size budgets.
 Steady core uploads are 256 bytes per frame versus the upstream 4096-byte
-budget. Telemetry counts instrumented queue operations, not individual
-WebGPU method calls. Timings are CPU submit measurements. Matching hashes
+budget. Telemetry counts instrumented queue operations. Individual
+WebGPU method calls are excluded. Timings are CPU submit measurements. Matching hashes
 on SwiftShader do not establish parity with Silk, browser canvas behavior,
 WebGL2, or hardware GPU performance. Browser testing remains separate.

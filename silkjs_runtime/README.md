@@ -20,6 +20,31 @@ An initial package command dispatches before VM startup. Otherwise the first non
 
 The CLI gives scripts access to the process environment and ordinary OS files, including file writes. Only run trusted code and imports. The engine step budget does not constrain native operations, recursion in all native methods or elapsed time. The builtins and host callbacks are not an isolation boundary.
 
+## Native CLI and TypeScript
+
+[Native preparation](../silkjs_native/) adds pinned dependencies for the optional executable. Run these commands from this package after preparing those libraries.
+
+~~~sh
+python3 ../silkjs_amaro/prepare.py
+vel build --target silkjs-native --backend=direct -O3
+native="$PWD/.vel-cache/out/silkjs-native"
+"$native" -p 'const value: number = 42; value'
+"$native" --experimental-transform-types -p 'enum Answer { Yes = 42 } Answer.Yes'
+"$native" -p "require('node:module').stripTypeScriptTypes('const x: number = 42;')"
+sh native_tests.sh
+~~~
+
+The native executable adds [WAMR](../silkjs_wamr/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations against Node and exercising SQLite and WebAssembly alongside HTTP callbacks.
+
+The native loader uses [a separate parser VM](typescript.vel) without file, environment or SQLite access. It instantiates Amaro only when needed and reuses it across the module graph, then releases it before application code runs. The public stripTypeScriptTypes API has its own lazily initialized parser in the application realm. Embedders can configure a TypeParser, pass it to Runtime.buildWithParser and release it after compilation.
+
+- Files ending in .ts, .mts and .cts are stripped by default, including imports and literal requires. The latter two select ES modules and CommonJS respectively. Explicit file extensions are recommended. Files under node_modules cannot be stripped.
+- Eval and stdin first try JavaScript unless an explicit input type was provided. Both --input-type=module-typescript and --input-type=commonjs-typescript request TypeScript directly. The --check option checks the entry without execution.
+- --strip-types and --experimental-strip-types enable stripping. Their --no- forms disable it. --experimental-transform-types also enables transformation of syntax such as enums and parameter properties. It implies inline source maps unless --no-enable-source-maps is present. --no-experimental-transform-types restores stripping when enabled. The current mode is available in process.features.typescript.
+- The parser omits type checking, tsconfig.json and custom loaders. Diagnostics include the Amaro error code and source snippet. Source-map stack translation, experimental warnings, some eval diagnostics, package format resolution, JSX syntax and the full Node flag surface remain incomplete.
+
+[TypeScript CLI tests](typescript_tests.sh) check mixed module graphs, flags, restricted paths and non-executing checks. The native suite also runs all [28 upstream TypeScript cases](../silkjs_amaro/reference.json), with nine execution checks.
+
 ## Package commands
 
 The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.json, these commands install project dependencies or work with the shared workspace. The examples below assume the workspace contains a package named `app`.
@@ -87,6 +112,18 @@ vel run --target silkjs-image -- --check
 ```sh
 VEL=/absolute/path/to/vel python3 bench.py --trials 15 --runtime-tests ../../modules/silkjs/modules/runtime/tests
 ```
+
+The following Linux x86-64 medians compare the source and default builds over nine alternating rounds at -O3. Times include process startup. Other jobs shared the machine, particularly during the direct array test. CPU time fell in all cases. Elapsed time increased in one direct test. These measurements cover the Vel changes alone and do not establish parity with the original Silk runtime.
+
+| Workload | Direct CPU ms | Direct elapsed ms | LLVM CPU ms | LLVM elapsed ms |
+| --- | --- | --- | --- | --- |
+| Startup | 10.02 → 7.95 | 24.42 → 17.65 | 9.30 → 7.33 | 21.31 → 14.06 |
+| Buffer | 9.37 → 7.42 | 21.32 → 20.51 | 8.60 → 7.58 | 20.26 → 14.03 |
+| 40,000 property reads | 42.49 → 21.37 | 107.98 → 64.63 | 30.77 → 17.06 | 85.09 → 49.19 |
+| 20,000 array reads | 20.50 → 18.96 | 52.72 → 64.42 | 16.00 → 13.92 | 29.95 → 29.45 |
+| Upstream codecs | 136.43 → 109.78 | 424.09 → 304.29 | 88.78 → 82.64 | 236.35 → 202.66 |
+
+The direct executable grew from 2,575,240 to 2,640,624 bytes and the LLVM executable from 1,208,376 to 1,278,008 bytes. The field cache uses 1 KiB per VM. Lookups recheck the key at every hinted index, including after deletion and redefinition.
 
 ## Validation
 

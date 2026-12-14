@@ -75,23 +75,41 @@ struct Path {
   peers: [512]css.Element,
   attributes: [1024]css.Attribute,
   count: usize,
+  peersRequired: bool,
+}
+
+fn needsPeers(vm: &VM, node: Value) -> bool {
+  list := vm.getField(node,"_sheets");
+  for (i: usize = 0; i < vm.size(list); i++) {
+    entry := vm.valueAt(list,i);
+    if (vm.getField(entry,"_disabled").id != 0) continue;
+    // Uncompiled CSSOM sheets do not provide this metadata.
+    flag := vm.getField(entry,"_needsPeers");
+    if (flag.tag != .Boolean || flag.id != 0) return true;
+  }
+  return false;
 }
 
 impl Path {
-  fn capture(self: &mut Self, vm: &VM, leaf: Value, scope: Value) -> bool {
+  fn capture(self: &mut Self, vm: &VM, leaf: Value, scope: Value, selector: str) -> bool {
     n := leaf;
+    includePeers := css.needsPeers(selector);
     while (n.tag == .Object) {
       if (self.count == 64) return false;
       self.nodes[self.count++] = n;
+      if (selector.len == 0 && !includePeers) includePeers = needsPeers(vm,n);
       n = vm.getField(n, "parentNode");
     }
     if (self.count == 0) return false;
+    self.peersRequired = includePeers;
     used: usize = 0;
     peers: usize = 0;
     offsets: [65]usize = {};
     for (i: usize = 0; i < self.count; i++) {
       current := self.nodes[self.count - i - 1];
       row := element(vm, current, scope, &mut self.attributes, &mut used);
+      self.rows[i] = row;
+      if (!includePeers) continue;
       children := vm.getField(current, "childNodes");
 
       for (j: usize = 0; j < vm.size(children); j++) {
@@ -103,8 +121,8 @@ impl Path {
         self.peers[peers++] = peer;
       }
       offsets[i+1] = peers;
-      self.rows[i] = row;
     }
+    if (!includePeers) return used < 1024;
     all: &[css.Element] = self.peers[..];
     for (i: usize = 0; i < self.count; i++) {
       self.rows[i].children = all[offsets[i]..offsets[i+1]];
@@ -126,7 +144,7 @@ fn selector(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
   if (selector.len == 0 || startsWith(selector, "..") || startsWith(selector, "##"))
     return exception(vm, "SyntaxError", "invalid selector");
   path: Path = {};
-  if (!path.capture(vm, subject, args.arg(vm, 3))) return full(vm);
+  if (!path.capture(vm, subject, args.arg(vm, 3), selector)) return full(vm);
   found := match css.matches(selector, path.rows[..path.count]) { .Some(_) => true, .None => false };
   return .Ok(js.boolean(found));
 }
@@ -156,6 +174,15 @@ fn sheets<'a>(vm: &'a VM, path: &Path, depth: usize, cascade: &mut css.Cascade<'
     for (j: usize = 0; j < vm.size(list); j++) {
       entry := vm.valueAt(list, j);
       if (vm.getField(entry, "_disabled").id != 0) continue;
+      encoded := vm.getField(entry, "_compiled");
+      if (encoded.tag == .String) {
+        sheet := match css.CompiledSheet.decode(vm.asText(encoded)) {
+          .Some(v) => v, .None => { return false; },
+        };
+        env := css.Conditions.make(*media);
+        if (!sheet.apply(cascade,path.rows[..depth],css.Priority.make(.Author),&env,&mut registry)) return false;
+        continue;
+      }
       text := textField(vm, entry, "_text");
       if (!cascade.layeredSheet(text, path.rows[..depth], css.Priority.make(.Author), media, &mut registry)) return false;
     }
@@ -163,21 +190,56 @@ fn sheets<'a>(vm: &'a VM, path: &Path, depth: usize, cascade: &mut css.Cascade<'
   return true;
 }
 
-pub fn update(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
-              metrics: &css.Metrics, hover: u32, cascade: &mut css.Cascade) -> silkui.Status {
+// Within one restyle pass the VM and viewport stay fixed. Siblings with
+// identical selector inputs can reuse the matched declarations and parent
+// font metrics. Every node still contributes its own inline declarations.
+pub struct Batch {
+  valid: bool,
+  parent: u32,
+  tag: Value,
+  states: str,
+  inherited: css.Metrics,
+}
+
+fn finish(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+          inherited: &css.Metrics, hover: u32, cascade: &mut css.Cascade, root: bool) -> silkui.Status {
+  local := *inherited;
+  saved := cascade.len();
+  if (!cascade.inlineStyle(textField(vm,vm.getField(target,"style"),"_text"))) return .OutOfRange;
+  if let .Some(size) = css.resolveLength(cascade.get("font-size"), &local, local.em) {
+    if (size >= 0) local.em = size;
+  }
+  if (root) local.rem = local.em;
+  cascade.truncate(saved);
+  result := tree.applyCss(id,hover,cascade,rules,&local);
+  cascade.truncate(saved);
+  return result;
+}
+
+pub fn updateBatch(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+                   metrics: &css.Metrics, hover: u32, cascade: &mut css.Cascade, batch: &mut Batch) -> silkui.Status {
+  ancestor := vm.getField(target,"parentNode");
+  tag := vm.getField(target,"localName");
+  state := tree.styleState(id,hover);
+  share := ancestor.tag == .Object && tag.tag == .String && vm.size(vm.getField(target,"_attrs")) == 0 &&
+           vm.size(vm.getField(target,"_sheets")) == 0 && vm.getField(target,"_id").number == (f64)id;
+  if (batch.valid && share && batch.parent == ancestor.id && batch.tag.id == tag.id && batch.states == state.names())
+    return finish(vm,target,id,tree,rules,&batch.inherited,hover,cascade,false);
+  cascade.clear();
+  batch.valid = false;
   path: Path = {};
-  if (!path.capture(vm, target, js.undefined())) return .OutOfRange;
+  if (!path.capture(vm, target, js.undefined(), "")) return .OutOfRange;
   for (i: usize = 0; i < path.count; i++) {
     nodeId := vm.getField(path.nodes[path.count - i - 1], "_id");
     if (nodeId.number >= 0 && nodeId.number < 4294967295.0) {
-      state := tree.styleState((u32)nodeId.number, hover);
-      path.rows[i].states = state.names();
+      rowState := tree.styleState((u32)nodeId.number, hover);
+      path.rows[i].states = rowState.names();
     }
   }
   media := css.Media.headless(metrics.width, metrics.height);
   if (!sheets(vm, &path, path.count, cascade, &media)) return .OutOfRange;
   local := *metrics;
-  for (depth: usize = 1; depth <= path.count; depth++) {
+  for (depth: usize = 1; depth < path.count; depth++) {
     parentEntries: [256]css.Entry = {};
     parent := css.Cascade.make(&mut parentEntries);
     if (!sheets(vm, &path, depth, &mut parent, &media)) return .OutOfRange;
@@ -188,7 +250,20 @@ pub fn update(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &s
     }
     if (depth == 1) local.rem = local.em;
   }
-  return tree.applyCss(id, hover, cascade, rules, &local);
+  if (share && !path.peersRequired) {
+    batch.valid = true;
+    batch.parent = ancestor.id;
+    batch.tag = tag;
+    batch.states = state.names();
+    batch.inherited = local;
+  }
+  return finish(vm,target,id,tree,rules,&local,hover,cascade,path.count==1);
+}
+
+pub fn update(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+              metrics: &css.Metrics, hover: u32, cascade: &mut css.Cascade) -> silkui.Status {
+  batch: Batch = {};
+  return updateBatch(vm,target,id,tree,rules,metrics,hover,cascade,&mut batch);
 }
 
 fn computed(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
@@ -207,7 +282,7 @@ fn computed(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
     if (name == "white-space") initial = "normal";
   }
   path: Path = {};
-  if (!path.capture(vm, target, js.undefined())) return full(vm);
+  if (!path.capture(vm, target, js.undefined(), "")) return full(vm);
   media := css.Media.headless(args.arg(vm, 3).number, args.arg(vm, 4).number);
   depth := path.count;
   while (depth != 0) {
