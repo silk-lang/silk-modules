@@ -3,6 +3,7 @@
 import string_intrinsics as strings
 import string_unicode as unicodeStrings
 import unicode_normalization as normalization
+import heap_cycles { cyclicNodes }
 import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
 import integer
@@ -216,6 +217,9 @@ pub owned struct VM {
   freeLists: Vec<u32>,
   stores: Vec<Store>,
   freeObjects: Vec<u32>,
+  // Last successful sweep, indexed by stable object slot. Zero means a
+  // new or vacant slot. The high bit marks first-time young survivors.
+  survivors: Vec<u8>,
   freeStores: Vec<u32>,
   pinnedStrings: usize,
   weakPending: bool,
@@ -366,7 +370,7 @@ impl VM {
       .weakRoots = Vec<Value>.new(a), .weakMarks = Vec<u8>.new(a),
       .patterns = patterns.Cache.new(a),
       .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .symbols = Vec<u32>.new(a),
-      .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a),
+      .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
@@ -8980,13 +8984,86 @@ impl VM {
     self.weakMarks.clear();
   }
 
+  // A host can return scratch space after a burst. Stable IDs and live
+  // values survive the resize. The parser owns its own temporary tables.
+  pub fn trimIdle(self: &mut Self) -> Result<bool,AllocError> {
+    if (self.depth!=0 || self.host!=nullptr || self.route!=nullptr || self.weakPending || self.weakReady)
+      return .Ok(false);
+    try self.weakRoots.shrinkToFit();
+    try self.weakMarks.shrinkToFit();
+    try self.survivors.shrinkToFit();
+    try self.freeObjects.shrinkToFit();
+    try self.freeStores.shrinkToFit();
+    try self.freeLists.shrinkToFit();
+    try self.objects.shrinkToFit();
+    try self.stores.shrinkToFit();
+    try self.frames.shrinkToFit();
+    try self.shadows.shrinkToFit();
+    try self.locals.shrinkToFit();
+    try self.stack.shrinkToFit();
+    try self.generators.shrinkToFit();
+    try self.handlers.shrinkToFit();
+    try self.resources.shrinkToFit();
+    return .Ok(true);
+  }
+
+  // New cells start at 1. Promotion follows a full collection or the
+  // second successful young collection. The caller supplies a live value.
+  pub fn generation(self: &Self,value: Value) -> u8 {
+    if (!reference(value) || value.id>=self.objects.len()) return 0;
+    if (value.id>=self.survivors.len()) return 1;
+    code:=self.survivors.asSlice()[value.id];
+    return code==0 ? 1 : ((code&128)!=0 ? 2 : 0);
+  }
+
+  fn retainOldCycles(self: &Self,marks: &mut Trace) -> Result<bool,AllocError> {
+    previous:=self.survivors.asSlice();
+    candidates:=Vec<Value>.new(self.a);
+    for (i: usize=0;i<previous.len;i++) {
+      if (previous[i]==0 || (previous[i]&128)!=0 || marks.objects.asSlice()[i]!=0) continue;
+      cell:=&self.objects.asSlice()[i];
+      if (cell.elementSlot==0 && cell.fields.len()==0 && cell.storage==0 &&
+          cell.proto.tag==.Undefined && cell.home.tag==.Undefined && cell.classBody.tag==.Undefined &&
+          cell.proxy.tag==.Undefined && cell.constructor.tag==.Undefined &&
+          (Tag)previous[i]!=.Function && cell.kind!=GENERATOR_KIND) continue;
+      try candidates.push(item((Tag)previous[i],(u32)i));
+    }
+    // The usual case needs no graph or second mark. When old objects
+    // lost their last external owner, distinguish cycles from dead leaves.
+    if (candidates.len()==0) return .Ok(true);
+    graph:=match (try self.snapshot(self.a,candidates.asSlice())) {
+      .Some(g)=>g, .None=>{return .Err(.InvalidLayout);},
+    };
+    cyclic:=try cyclicNodes(self.a,&graph);
+    candidates.clear();
+    for (i: usize=1;i<graph.nodes.len();i++) {
+      if (cyclic.asSlice()[i]==0) continue;
+      node:=graph.nodes.asSlice()[i];
+      if (node.kind!=.Object) continue;
+      slot:=(usize)(node.id-(1ULL<<48));
+      if (slot>=previous.len || previous[slot]==0 || (previous[slot]&128)!=0 ||
+          marks.objects.asSlice()[slot]!=0) continue;
+      try candidates.push(item((Tag)previous[slot],(u32)slot));
+    }
+    if (candidates.len()!=0) try marks.mark(self,candidates.asSlice());
+    return .Ok(true);
+  }
+
   // Every host-held VM value that can be used after collection must be
   // supplied in roots. This includes callbacks, native handles and bytes
   // borrowed by other subsystems. Never collect while executing script.
   pub unsafe fn collect(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
+    return self.sweep(roots,false);
+  }
+  // Same root and turn-boundary contract as collect.
+  pub unsafe fn collectYoung(self: &mut Self,roots: &[Value]) -> Result<bool,AllocError> {
+    return self.sweep(roots,true);
+  }
+  fn sweep(self: &mut Self,roots: &[Value],young: bool) -> Result<bool,AllocError> {
     if (self.weakPending || self.weakReady || self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(false);
     marks := try Trace.start(self);
     try marks.mark(self,roots);
+    if (young) try self.retainOldCycles(&mut marks);
     try self.freeObjects.reserve(self.objects.len()-self.freeObjects.len());
     // Reserve before changing any ownership. An allocation failure during
     // marking or string collection can then leave all existing lists intact.
@@ -9026,6 +9103,15 @@ impl VM {
         }
       }
     }
+    marks.objects.truncate(end);
+    if (young) {
+      prior:=self.survivors.asSlice();
+      next:=marks.objects.asMutSlice();
+      for (i: usize=0;i<end;i++) {
+        if (next[i]!=0 && (i>=prior.len || prior[i]==0)) next[i]|=128;
+      }
+    }
+    self.survivors=move marks.objects;
     self.objects.truncate(end);
     self.freeStores.clear();
     end = self.stores.len();
