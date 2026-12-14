@@ -10,8 +10,14 @@ The input can be UTF-8 or UTF-16 in either byte order with or without a BOM.
 `doc.tree` exposes the standard Vel document API. The source `encoding`,
 `skippedExternalContent`, normalized prolog comments and instructions in
 `prolog`, and `attributeIsId(node, index)` are available on the wrapper.
-The first node is the document element. Node indexes exclude the prolog.
-Namespace declarations count as attributes. Use `setAttribute` to set a
+Use `doc.prologInstruction("xml-stylesheet", 0)` to borrow the data of
+the first matching instruction. The occurrence index counts only
+instructions with that target. The first tree node is the document
+element. Node indexes exclude the prolog.
+
+`doc.attributeCount()` sums the current attributes across the tree,
+including namespace declarations. `doc.valueAttributeCount(node)`
+excludes declarations on that element. Use `setAttribute` to set a
 value by namespace and local name, then `tree.snapshot` and `tree.restore`
 as needed. Introducing an unbound namespace copies the tree once to add a
 fresh prefix. Existing bindings and unqualified attributes use the ordinary
@@ -49,7 +55,12 @@ python3 svg/xml_conformance/check.py --backend direct --report build/xml-direct.
 python3 svg/xml_conformance/check.py --backend llvm --offline --report build/xml-llvm.json
 ```
 
-The SVG checks include the local compatibility groups and a rendered SVG
+The SVG checks cover the 23 upstream cases in [five groups](tests.vel).
+The content and encoding groups check expanded names, XML declarations,
+processing instructions, internal entities, defaults and ID typing.
+The malformed group checks rejection and resource limits. The remaining
+groups exercise pseudo-attributes and repeated mutation and restoration.
+The [rendering check](../tests.vel) compares a rendered SVG
 with namespace filtering, entity replacement and a defaulted height. The
 [W3C runner](../xml_conformance/main.vel) reads each supplied file and emits
 one verdict per path. The Python 3.12 driver downloads the pinned archive
