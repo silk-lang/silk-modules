@@ -64,6 +64,10 @@ def fixtures(source):
                                ("notoVvar","notoMaxp"), ("amstelvarMvar",None), ("colrColr","colrFvar")):
                 encoded = (values[aux] if aux else "") + values[table]
                 yield "ivs-" + table, bytes.fromhex(encoded.replace("\\x", ""))
+            for name in ('vazirmatn', 'checker', 'amstelvar'):
+                fvar = bytes.fromhex(values[name + 'Fvar'].replace('\\x', ''))
+                avar = bytes.fromhex(values[name + 'Avar'].replace('\\x', ''))
+                yield 'axis-' + name, len(fvar).to_bytes(4, 'big') + fvar + avar
             yield 'gvarSkia', bytes.fromhex((values['skiaSharedTuples'] + values['skiaGlyphI']).replace('\\x', ''))
         if group == 'cff':
             for key in ('notoSerifTable', 'cantarellTable', 'iconsTable', 'iconsMatrixTable', 'exampleCff2',
