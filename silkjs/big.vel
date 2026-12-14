@@ -7,12 +7,12 @@ import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.num { f64ToBits }
+import std.num { f64ToBits, f64FromBits, clz32 }
 import utf8
 import tokens as tok
 
 const MARK: f64 = 4294967296.0;
-const MAX_LIMBS: usize = 32768;
+pub const MAX_LIMBS: usize = 32768;
 
 pub fn wide(v: Value) -> bool { return v.number == MARK || v.number == -MARK; }
 fn digit(ch: u8) -> u32 {
@@ -44,12 +44,144 @@ pub fn low(strings: &Strings,v: Value) -> u64 {
   n := (u64)limb(strings,v,0) | ((u64)limb(strings,v,1)<<32);
   return v.number < 0 ? 0ULL-n : n;
 }
+// Expose canonical signed limbs to embedders without changing the VM's
+// inline value representation. Source algorithms from QuickJS (LICENSE.quickjs).
+pub enum BigIntError : u8 {
+  None, TooLarge, DivisionByZero, NegativeExponent, Fractional, NonFinite,
+  InvalidRadix, InvalidLimbs, DoesNotFit128, PowerTooLarge, InvalidSyntax,
+}
+
+pub struct Checked {
+  pub value: Value,
+  pub error: BigIntError,
+  pub consumed: usize,
+}
+
+fn failed(e: BigIntError, at: usize) -> Checked {
+  result: Checked = { undefined(), e, at };
+  return result;
+}
+
+fn success(v: Value, at: usize) -> Checked {
+  result: Checked = { v, BigIntError.None, at };
+  return result;
+}
+
+pub struct Int128 { pub low: u64, pub high: u64 }
+pub struct Saturated128 { pub value: Int128, pub clamped: bool }
+
+// Top 64 significant bits with bit zero sticky. Keep the integer exponent
+// separate so comparison is exact even beyond binary64's finite range.
+struct Head { exponent: i32, mantissa: u64 }
+
+fn normalizeHead(n: usize, hi: u32, mid: u32, lo: u32) -> Head {
+  shift := clz32(hi);
+  m := (((u64)hi << 32) | mid) << shift;
+  if (shift != 0) m |= (u64)lo >> (32-shift);
+  if ((lo << shift) != 0) m |= 1;
+  h: Head = { (i32)(n*32) - (i32)shift - 1, m };
+  return h;
+}
+
+fn leading(strings: &Strings, v: Value, n: usize) -> Head {
+  h := normalizeHead(n,limb(strings,v,n-1),n >= 2 ? limb(strings,v,n-2) : 0,n >= 3 ? limb(strings,v,n-3) : 0);
+  // Lower limbs affect rounding only at a midpoint and affect comparison
+  // only when the leading 53 bits equal an exact binary64 significand.
+  if ((h.mantissa & 1023) == 0) {
+    for (i: usize = 0; i + 3 < n; i++) {
+      if (limb(strings,v,i) != 0) { h.mantissa |= 1; break; }
+    }
+  }
+  return h;
+}
+
+fn rounded(h: Head, neg: bool) -> f64 {
+  raw := 0x7ff0000000000000ULL;
+  if (h.exponent <= 1023) {
+    raw = ((u64)(h.exponent + 1022) << 52) + (h.mantissa >> 11);
+    discarded := h.mantissa & 2047;
+    if (discarded > 1024 || (discarded == 1024 && (raw & 1) != 0)) raw++;
+  }
+  return f64FromBits(neg ? raw | 0x8000000000000000ULL : raw);
+}
+
 pub fn toNumber(strings: &Strings,v: Value) -> f64 {
   if (!wide(v)) return v.number < 0 ? (f64)bigintValue(v) : (f64)(u64)bigintValue(v);
-  n := 0.0;
-  for (i := count(strings,v); i > 0; i--) n = n*4294967296.0+(f64)limb(strings,v,i-1);
-  return v.number < 0 ? -n : n;
+  n := count(strings,v);
+  if (n > 32) return f64FromBits(v.number < 0 ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL);
+  return rounded(leading(strings,v,n),v.number < 0);
 }
+
+// Preserve QuickJS's internal Float64-tagged comparison, including the
+// unequal-exponent branch. Int-tagged operands use signed integer comparison.
+fn compareHead(h: Head, neg: bool, value: f64) -> i32 {
+  raw := f64ToBits(value);
+  otherNeg := (raw >> 63) != 0;
+  e := (i32)((raw >> 52) & 2047) - 1023;
+  fraction := raw & 0x000fffffffffffffULL;
+  if (e == 1024) return fraction != 0 ? 2 : (otherNeg ? 1 : -1);
+  if (value == 0.0) return h.mantissa == 0 ? 0 : (neg ? -1 : 1);
+  if (h.mantissa == 0) return otherNeg ? 1 : -1;
+  if (neg != otherNeg) return neg ? -1 : 1;
+  if (h.exponent != e) return h.exponent < e ? -1 : 1;
+  target := (fraction | 0x0010000000000000ULL) << 11;
+  if (h.mantissa == target) return 0;
+  return (h.mantissa < target) != neg ? -1 : 1;
+}
+
+pub fn compareFloat64(strings: &Strings, v: Value, value: f64) -> i32 {
+  n := count(strings,v);
+  h: Head = {};
+  if (n != 0) h = leading(strings,v,n);
+  return compareHead(h,v.number < 0,value);
+}
+
+pub fn signedLength(strings: &Strings, v: Value) -> usize {
+  n := count(strings,v);
+  if (n == 0) return 1;
+  top := limb(strings,v,n-1);
+  if (top < 0x80000000U) return n;
+  if (v.number >= 0 || top > 0x80000000U) return n+1;
+  for (i: usize = 0; i + 1 < n; i++) if (limb(strings,v,i) != 0) return n+1;
+  return n;
+}
+
+pub fn signedLimb(strings: &Strings, v: Value, at: usize) -> u32 {
+  n := count(strings,v);
+  if (at >= n) return v.number < 0 ? 0xffffffffU : 0;
+  w := limb(strings,v,at);
+  if (v.number >= 0) return w;
+  for (i: usize = 0; i < at; i++) if (limb(strings,v,i) != 0) return ~w;
+  return 0U-w;
+}
+
+pub fn low128(strings: &Strings, v: Value) -> Int128 {
+  h := (u64)signedLimb(strings,v,2) | ((u64)signedLimb(strings,v,3) << 32);
+  result: Int128 = { low(strings,v), h };
+  return result;
+}
+
+pub fn toI128(strings: &Strings, v: Value) -> Result<Int128,BigIntError> {
+  if (signedLength(strings,v) > 4) return .Err(.DoesNotFit128);
+  return .Ok(low128(strings,v));
+}
+
+pub fn saturatingI128(strings: &Strings, v: Value) -> Saturated128 {
+  result: Saturated128 = {};
+  match toI128(strings,v) {
+    .Ok(bits) => { result.value = bits; },
+    .Err(_) => {
+      result.clamped = true;
+      if (v.number < 0) result.value.high = 0x8000000000000000ULL;
+      else {
+        result.value.low = 0xffffffffffffffffULL;
+        result.value.high = 0x7fffffffffffffffULL;
+      }
+    },
+  };
+  return result;
+}
+
 pub fn pack(a: AllocRef,strings: &mut Strings,neg: bool,words: &[u32]) -> Result<Value,AllocError> {
   n := words.len;
   while (n > 0 && words[n-1] == 0) n--;
@@ -82,9 +214,34 @@ fn trim(words: &mut Vec<u32>) {
   words.truncate(len);
 }
 pub fn format(a: AllocRef,strings: &Strings,v: Value,radix: u32,out: &mut ByteBuf) -> Result<bool,AllocError> {
+  if (radix < 2 || radix > 36) return .Ok(false);
   if (radix == 10 && !wide(v)) {
     if (v.number < 0) return out.pushI64(bigintValue(v));
     return out.pushU64((u64)bigintValue(v));
+  }
+  if ((radix & (radix - 1)) == 0) {
+    n := count(strings,v);
+    if (n == 0) return out.push(48);
+    if (v.number < 0) try out.push(45);
+    width := (usize)(31-clz32(radix));
+    digits := "0123456789abcdefghijklmnopqrstuvwxyz";
+    bits := 32*n - (usize)clz32(limb(strings,v,n-1));
+    needed := (bits+width-1)/width;
+    try out.reserve(needed);
+    high: u32 = 0;
+    lowWord: u32 = 0;
+    prev := n;
+    for (i := needed; i > 0; i--) {
+      bit := (i-1)*width;
+      if (bit/32 != prev) {
+        high = lowWord;
+        prev = bit/32;
+        lowWord = limb(strings,v,prev);
+      }
+      pair := ((u64)high << 32) | lowWord;
+      try out.push(digits[(pair >> (bit%32)) & (radix-1)]);
+    }
+    return .Ok(true);
   }
   words := try limbs(a,strings,v);
   if (words.len() == 0) return out.push(48);
@@ -115,33 +272,160 @@ pub fn format(a: AllocRef,strings: &Strings,v: Value,radix: u32,out: &mut ByteBu
   }
   return .Ok(true);
 }
-pub fn parse(a: AllocRef,strings: &mut Strings,input: str) -> Result<Value,AllocError> {
-  text := utf8.trim(input);
-  if (text.len == 0) return .Ok(bigint(0));
-  neg := text[0] == 45;
-  first: usize = neg || text[0] == 43 ? 1 : 0;
-  radix: u32 = 10;
-  if (first == 0 && text.len >= 2 && text[0] == 48) {
-    kind := text[1]|32;
-    radix = kind == 120 ? 16 : kind == 111 ? 8 : kind == 98 ? 2 : 10;
-    if (radix != 10) first = 2;
+pub const INT_ONLY: u32 = 1;
+pub const ACCEPT_BIN_OCT: u32 = 4;
+pub const ACCEPT_LEGACY_OCTAL: u32 = 16;
+pub const ACCEPT_UNDERSCORES: u32 = 32;
+pub const ACCEPT_SUFFIX: u32 = 64;
+pub const ACCEPT_PREFIX_AFTER_SIGN: u32 = 1024;
+
+fn byte(text: str, i: usize) -> u8 { return i < text.len ? text[i] : 0; }
+
+fn scan(text: str, start: usize, base: u32, separators: bool, integer: bool) -> usize {
+  i := start;
+  while (i < text.len) {
+    if (digit(text[i]) < base) i++;
+    else if (separators && i != start && text[i] == 95 && digit(byte(text,i+1)) < base &&
+             !(integer && base == 10 && i == start + 1 && text[start] == 48)) i++;
+    else break;
   }
-  if (first == text.len) return .Ok(undefined());
-  words := Vec<u32>.new(a);
+  return i;
+}
+
+// Pack groups of base-2^k digits directly, or multiply by a full radix
+// block at once. Small magnitudes stay inline throughout parsing.
+fn parseDigits(a: AllocRef, strings: &mut Strings, text: str, base: u32, neg: bool, at: usize) -> Result<Checked,AllocError> {
+  first: usize = 0;
+  while (first < text.len && (text[first] == 48 || text[first] == 95)) first++;
+  if (first == text.len) return .Ok(success(bigint(0),at));
+  n: usize = 0;
+  raw: u64 = 0;
+  fits := true;
+  threshold := 0xffffffffffffffffULL / (u64)base;
   for (i := first; i < text.len; i++) {
-    d := digit(text[i]);
-    if (d >= radix) return .Ok(undefined());
-    carry := (u64)d;
+    if (text[i] == 95) continue;
+    n++;
+    if (fits) {
+      d := (u64)digit(text[i]);
+      if (raw > threshold || raw*(u64)base > 0xffffffffffffffffULL - d) fits = false;
+      else raw = raw*(u64)base + d;
+    }
+  }
+  if (fits) {
+    words: [2]u32 = { (u32)raw, (u32)(raw >> 32) };
+    value := try pack(a,strings,neg,words[..]);
+    return .Ok(success(value,at));
+  }
+  if (n > MAX_LIMBS*32) return .Ok(failed(.TooLarge,at));
+  width := (usize)(32-clz32(base-1));
+  pow2 := (base & (base-1)) == 0;
+  bound := base == 10 ? (n*27+7)/256+1 : n*width/32+1;
+  if ((pow2 || base == 10) && bound > MAX_LIMBS) return .Ok(failed(.TooLarge,at));
+  if (pow2) {
+    words := try Vec<u32>.zeroed(a,bound);
+    bit: usize = 0;
+    for (i := text.len; i > first; i--) {
+      if (text[i-1] == 95) continue;
+      d := digit(text[i-1]);
+      index := bit/32;
+      shift := bit%32;
+      words.asMutSlice()[index] |= d << shift;
+      if (width+shift > 32) words.asMutSlice()[index+1] |= d >> (32-shift);
+      bit += width;
+    }
+    value := try pack(a,strings,neg,words.asSlice());
+    return .Ok(success(value,at));
+  }
+  words := Vec<u32>.new(a);
+  try words.reserve(bound < MAX_LIMBS ? bound : MAX_LIMBS);
+  i := first;
+  limit := 4294967295U/base;
+  while (i < text.len) {
+    block: u32 = 0;
+    power: u32 = 1;
+    while (i < text.len && power <= limit) {
+      if (text[i] != 95) {
+        power *= base;
+        block = block*base + digit(text[i]);
+      }
+      i++;
+    }
+    carry := (u64)block;
     for (j: usize = 0; j < words.len(); j++) {
-      carry += (u64)words.asSlice()[j]*(u64)radix;
+      carry += (u64)words.asSlice()[j]*(u64)power;
       words.asMutSlice()[j] = (u32)carry;
       carry >>= 32;
     }
     if (carry != 0) try words.push((u32)carry);
-    if (words.len() > MAX_LIMBS) return .Ok(undefined());
+    if (words.len() > MAX_LIMBS) return .Ok(failed(.TooLarge,at));
   }
-  return pack(a,strings,neg,words.asSlice());
+  value := try pack(a,strings,neg,words.asSlice());
+  return .Ok(success(value,at));
 }
+
+// Scan a source token from byte zero. Syntax errors retain the exact
+// consumed offset, including a recognized legacy prefix or suffix.
+fn parseInner(a: AllocRef, strings: &mut Strings, text: str, radix: u32, flags: u32, complete: bool) -> Result<Checked,AllocError> {
+  if (radix != 0 && (radix < 2 || radix > 36)) return .Ok(failed(.InvalidRadix,0));
+  neg := byte(text,0) == 45;
+  hasSign := neg || byte(text,0) == 43;
+  i: usize = hasSign ? 1 : 0;
+  base := radix;
+  separators := (flags & ACCEPT_UNDERSCORES) != 0;
+  legacy := false;
+  if ((!hasSign || (flags & ACCEPT_PREFIX_AFTER_SIGN) != 0) && byte(text,i) == 48) {
+    next := byte(text,i+1);
+    if ((next|32) == 120 && (base == 0 || base == 16)) { base = 16; i += 2; }
+    else if (base == 0 && (flags & ACCEPT_BIN_OCT) != 0 && ((next|32) == 98 || (next|32) == 111)) {
+      base = (next|32) == 98 ? 2 : 8;
+      i += 2;
+    } else if (base == 0 && digit(next) < 10 && (flags & ACCEPT_LEGACY_OCTAL) != 0) {
+      legacy = true;
+      separators = false;
+      j := scan(text,i+1,8,false,true);
+      if (digit(byte(text,j)) >= 10) { i++; base = 8; }
+    }
+  }
+  if (base == 0) base = 10;
+  start := i;
+  i = scan(text,start,base,separators,true);
+  end := i;
+  if ((flags & INT_ONLY) == 0 && base == 10) {
+    if (byte(text,i) == 46 && (i > start || digit(byte(text,i+1)) < 10)) i = scan(text,i+1,10,separators,false);
+    if (i > start && (byte(text,i)|32) == 101) {
+      j := i + 1;
+      if (byte(text,j) == 43 || byte(text,j) == 45) j++;
+      if (digit(byte(text,j)) < 10) i = scan(text,j,10,separators,false);
+    }
+  }
+  if (i == start) return .Ok(failed(.InvalidSyntax,i));
+  fractional := end != i;
+  if ((flags & ACCEPT_SUFFIX) != 0 && byte(text,i) == 110) i++;
+  if (fractional || legacy) return .Ok(failed(.InvalidSyntax,i));
+  if (complete && i != text.len) return .Ok(failed(.InvalidSyntax,text.len-utf8.trimStart(text[i..]).len));
+  return parseDigits(a,strings,text[start..end],base,neg,i);
+}
+
+pub fn parseToken(a: AllocRef, strings: &mut Strings, text: str, radix: u32, flags: u32) -> Result<Checked,AllocError> {
+  return parseInner(a,strings,text,radix,flags,false);
+}
+
+// ECMAScript StringToBigInt accepts surrounding Unicode space, decimal
+// signs and unsigned prefixes. Validate trailing bytes before interning.
+pub fn parseInteger(a: AllocRef, strings: &mut Strings, input: str) -> Result<Checked,AllocError> {
+  text := utf8.trim(input);
+  if (text.len == 0) return .Ok(success(bigint(0),input.len));
+  checked := try parseInner(a,strings,text,0,INT_ONLY | ACCEPT_BIN_OCT,true);
+  if (checked.error != .None) return .Ok(checked);
+  checked.consumed = input.len;
+  return .Ok(checked);
+}
+
+pub fn parse(a: AllocRef, strings: &mut Strings, input: str) -> Result<Value,AllocError> {
+  parsed := try parseInteger(a,strings,input);
+  return .Ok(parsed.value);
+}
+
 pub fn fromNumber(a: AllocRef,strings: &mut Strings,n: f64) -> Result<Value,AllocError> {
   if (n == 0.0) return .Ok(bigint(0));
   bits := f64ToBits(n);
@@ -224,6 +508,14 @@ fn shift(a: AllocRef,x: &[u32],neg: bool,left: bool,n: usize) -> Result<Vec<u32>
 }
 pub fn truncate(a: AllocRef,strings: &mut Strings,v: Value,bits: usize,signExtend: bool) -> Result<Value,AllocError> {
   if (bits == 0) return .Ok(bigint(0));
+  if (bits >= count(strings,v)*32 + 1 && (signExtend || v.number >= 0)) return .Ok(v);
+  if (bits > MAX_LIMBS*32) return .Ok(undefined());
+  if (bits <= 64) {
+    shift := 64 - bits;
+    raw := low(strings,v) << shift;
+    if (signExtend) return .Ok(bigint((i64)raw >> shift));
+    return .Ok(bigintUnsigned(raw >> shift));
+  }
   n := (bits+31)/32;
   if (n > MAX_LIMBS) return .Ok(undefined());
   words := try Vec<u32>.zeroed(a,n);
@@ -237,37 +529,86 @@ pub fn truncate(a: AllocRef,strings: &mut Strings,v: Value,bits: usize,signExten
   return pack(a,strings,neg,words.asSlice());
 }
 
-fn divide(a: AllocRef,x: &[u32],y: &[u32],mod: bool) -> Result<Vec<u32>,AllocError> {
-  quo := try Vec<u32>.zeroed(a,x.len);
-  rest := Vec<u32>.new(a);
-  if (y.len == 1) {
+// QuickJS's normalized long division. Estimate a full 32-bit quotient
+// digit and correct an overestimate with at most two divisor add-backs.
+// The decoded operand vectors double as normalization and remainder storage.
+fn shiftWords(data: &mut [u32], by: u32) -> u32 {
+  carry: u64 = 0;
+  for (i: usize = 0; i < data.len; i++) {
+    carry |= (u64)data[i] << by;
+    data[i] = (u32)carry;
+    carry >>= 32;
+  }
+  return (u32)carry;
+}
+
+fn divide(a: AllocRef, x: &mut Vec<u32>, y: &mut [u32], mod: bool) -> Result<Vec<u32>,AllocError> {
+  n := y.len;
+  digits := x.len()-n+1;
+  quotient := try Vec<u32>.zeroed(a,mod ? 0 : digits);
+  if (n == 1) {
     rem: u64 = 0;
-    for (i := x.len; i > 0; i--) {
-      current := (rem<<32)|(u64)x[i-1];
-      quo.asMutSlice()[i-1] = (u32)(current/(u64)y[0]);
+    for (i := x.len(); i > 0; i--) {
+      current := (rem<<32)|(u64)x.asSlice()[i-1];
+      if (!mod) quotient.asMutSlice()[i-1] = (u32)(current/(u64)y[0]);
       rem = current%(u64)y[0];
     }
-    if (rem != 0) try rest.push((u32)rem);
-  } else {
-    try rest.reserve(y.len+1);
-    for (i := x.len*32; i > 0; i--) {
-      bit := i-1;
-      carry := (x[bit/32]>>(bit%32))&1;
-      for (j: usize = 0; j < rest.len(); j++) {
-        w := rest.asSlice()[j];
-        rest.asMutSlice()[j] = (w<<1)|carry;
-        carry = w>>31;
+    x.truncate(1);
+    x.asMutSlice()[0] = (u32)rem;
+    return .Ok(quotient);
+  }
+  bits := clz32(y[n-1]);
+  _ := shiftWords(y,bits);
+  extra := shiftWords(x.asMutSlice(),bits);
+  try x.push(extra);
+  top := y[n-1];
+  {
+    data := x.asMutSlice();
+    for (step := digits; step > 0; step--) {
+      i := step-1;
+      high := data[i+n];
+      estimate := 0xffffffffU;
+      if (high < top) estimate = (u32)((((u64)high << 32) | data[i+n-1]) / (u64)top);
+      borrow: u64 = 0;
+      for (j: usize = 0; j < n; j++) {
+        prod := (u64)y[j]*(u64)estimate + borrow;
+        old := data[i+j];
+        data[i+j] = old - (u32)prod;
+        borrow = (prod >> 32) + (old < (u32)prod ? 1ULL : 0ULL);
       }
-      if (carry != 0) try rest.push(carry);
-      if (compare(rest.asSlice(),y) >= 0) {
-        subtract(rest.asMutSlice(),y);
-        trim(&mut rest);
-        quo.asMutSlice()[bit/32] |= 1U<<(bit%32);
+      while (borrow > (u64)high) {
+        estimate--;
+        carry: u64 = 0;
+        for (j: usize = 0; j < n; j++) {
+          carry += (u64)data[i+j]+(u64)y[j];
+          data[i+j] = (u32)carry;
+          carry >>= 32;
+        }
+        borrow -= carry;
       }
+      if (!mod) quotient.asMutSlice()[i] = estimate;
+    }
+    if (mod && bits != 0) {
+      data[n] = 0;
+      for (i: usize = 0; i < n; i++) data[i] = (data[i] >> bits) | (data[i+1] << (32-bits));
     }
   }
-  if (mod) return .Ok(rest);
-  return .Ok(quo);
+  x.truncate(n);
+  return .Ok(quotient);
+}
+
+pub fn compareValues(strings: &Strings, left: Value, right: Value) -> i32 {
+  neg := left.number < 0;
+  if (neg != (right.number < 0)) return neg ? -1 : 1;
+  n := count(strings,left);
+  m := count(strings,right);
+  if (n != m) return (n < m) != neg ? -1 : 1;
+  for (i := n; i > 0; i--) {
+    l := limb(strings,left,i-1);
+    r := limb(strings,right,i-1);
+    if (l != r) return (l < r) != neg ? -1 : 1;
+  }
+  return 0;
 }
 
 pub fn binary(a: AllocRef,strings: &mut Strings,op: i32,left: Value,right: Value) -> Result<Value,AllocError> {
@@ -290,16 +631,14 @@ pub fn binary(a: AllocRef,strings: &mut Strings,op: i32,left: Value,right: Value
       if (op == 124) return .Ok(bigint(l|r));
     }
   }
+  if (op >= tok.TOK_LT && op <= tok.TOK_GTE) {
+    cmp := compareValues(strings,left,right);
+    return .Ok(boolean(op == tok.TOK_LT ? cmp < 0 : op == tok.TOK_LTE ? cmp <= 0 : op == tok.TOK_GT ? cmp > 0 : cmp >= 0));
+  }
   x := try limbs(a,strings,left);
   y := try limbs(a,strings,right);
   neg := left.number < 0;
   negativeY := right.number < 0;
-  if (op >= tok.TOK_LT && op <= tok.TOK_GTE) {
-    cmp := compare(x.asSlice(),y.asSlice());
-    if (neg != negativeY) cmp = neg ? -1 : 1;
-    else if (neg) cmp = -cmp;
-    return .Ok(boolean(op == tok.TOK_LT ? cmp < 0 : op == tok.TOK_LTE ? cmp <= 0 : op == tok.TOK_GT ? cmp > 0 : cmp >= 0));
-  }
   if (op == 43 || op == 45) {
     if (op == 45) negativeY = !negativeY;
     if (neg != negativeY) {
@@ -349,8 +688,9 @@ pub fn binary(a: AllocRef,strings: &mut Strings,op: i32,left: Value,right: Value
   if (op == 47 || op == 37) {
     if (y.len() == 0) return .Ok(undefined());
     if (x.len() < y.len()) return .Ok(op == 37 ? left : bigint(0));
-    result := try divide(a,x.asSlice(),y.asSlice(),op == 37);
-    return pack(a,strings,op == 37 ? neg : neg != negativeY,result.asSlice());
+    result := try divide(a,&mut x,y.asMutSlice(),op == 37);
+    if (op == 37) return pack(a,strings,neg,x.asSlice());
+    return pack(a,strings,neg != negativeY,result.asSlice());
   }
   if (op == tok.TOK_POW) {
     if (negativeY) return .Ok(undefined());
@@ -360,6 +700,14 @@ pub fn binary(a: AllocRef,strings: &mut Strings,op: i32,left: Value,right: Value
     if (x.len() == 1 && x.asSlice()[0] == 1) return .Ok(bigint(neg ? -1 : 1));
     if (y.len() != 1) return .Ok(undefined());
     exponent := y.asSlice()[0];
+    if (x.len() == 1 && (x.asSlice()[0] & (x.asSlice()[0]-1)) == 0) {
+      bit := (u64)exponent * (31-clz32(x.asSlice()[0]));
+      if (bit + (neg ? 0ULL : 1ULL) >= MAX_LIMBS*32) return .Ok(undefined());
+      words := try Vec<u32>.zeroed(a,(usize)(bit/32)+1);
+      words.asMutSlice()[bit/32] = 1U << (bit%32);
+      return pack(a,strings,neg,words.asSlice());
+    }
+    if (exponent > MAX_LIMBS*32) return .Ok(undefined());
     result := Vec<u32>.new(a); try result.push(1);
     while (exponent != 0) {
       if ((exponent&1) != 0) {
@@ -376,4 +724,166 @@ pub fn binary(a: AllocRef,strings: &mut Strings,op: i32,left: Value,right: Value
     return pack(a,strings,neg,result.asSlice());
   }
   return .Ok(undefined());
+}
+
+pub fn fromI128(a: AllocRef, strings: &mut Strings, lo: u64, hi: u64) -> Result<Value,AllocError> {
+  words: [4]u32 = { (u32)lo,(u32)(lo>>32),(u32)hi,(u32)(hi>>32) };
+  neg := (hi >> 63) != 0;
+  if (neg) twos(words[..]);
+  return pack(a,strings,neg,words[..]);
+}
+
+pub fn fromU128(a: AllocRef, strings: &mut Strings, lo: u64, hi: u64) -> Result<Value,AllocError> {
+  words: [4]u32 = { (u32)lo,(u32)(lo>>32),(u32)hi,(u32)(hi>>32) };
+  return pack(a,strings,false,words[..]);
+}
+
+fn canonical(words: &[u32]) -> usize {
+  n := words.len;
+  while (n > 1 && words[n-1] == (0U-(words[n-2]>>31))) n--;
+  return n;
+}
+
+pub fn fromLimbs(a: AllocRef, strings: &mut Strings, words: &[u32]) -> Result<Checked,AllocError> {
+  if (words.len == 0) return .Ok(failed(.InvalidLimbs,0));
+  if (words.len > MAX_LIMBS+1) return .Ok(failed(.TooLarge,0));
+  n := canonical(words);
+  if ((words[n-1] >> 31) == 0) {
+    value := try pack(a,strings,false,words[..n]);
+    return .Ok(success(value,0));
+  }
+  if (n <= 2) {
+    hi := n == 1 ? 0xffffffffU : words[1];
+    return .Ok(success(bigint((i64)(((u64)hi << 32) | words[0])),0));
+  }
+  mag := try Vec<u32>.zeroed(a,n);
+  for (i: usize = 0; i < n; i++) mag.asMutSlice()[i] = words[i];
+  twos(mag.asMutSlice());
+  value := try pack(a,strings,true,mag.asSlice());
+  return .Ok(success(value,0));
+}
+
+/// Canonical signed little-endian words borrowed directly from the caller.
+pub struct BigIntView<'a> {
+  words: &'a [u32],
+}
+
+impl<'a> BigIntView<'a> {
+  pub fn fromLimbs(words: &'a [u32]) -> Result<Self,BigIntError> {
+    if (words.len == 0 || canonical(words) != words.len) return .Err(.InvalidLimbs);
+    if (words.len > MAX_LIMBS+1) return .Err(.TooLarge);
+    result: Self = { words };
+    return .Ok(result);
+  }
+
+  pub fn negative(self: &Self) -> bool { return (self.words[self.words.len-1] >> 31) != 0; }
+  pub fn length(self: &Self) -> usize { return self.words.len; }
+  pub fn limb(self: &Self, index: usize) -> u32 {
+    if (index < self.words.len) return self.words[index];
+    return self.negative() ? 0xffffffffU : 0;
+  }
+
+  pub fn compare(self: &Self, other: &BigIntView) -> i32 {
+    if (self.negative() != other.negative()) return self.negative() ? -1 : 1;
+    if (self.words.len != other.words.len) return (self.words.len < other.words.len) != self.negative() ? -1 : 1;
+    for (i := self.words.len; i > 0; i--) {
+      if (self.words[i-1] != other.words[i-1]) return self.words[i-1] < other.words[i-1] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  fn head(self: &Self) -> Head {
+    n := self.words.len;
+    if (n == 1 && self.words[0] == 0) {
+      zero: Head = {};
+      return zero;
+    }
+    neg := self.negative();
+    // Two's-complement negation only carries to the first nonzero limb.
+    first: usize = 0;
+    while (self.words[first] == 0) first++;
+    if (n > 1 && ((!neg && self.words[n-1] == 0) ||
+        (neg && self.words[n-1] == 0xffffffffU && first < n-1))) n--;
+    words: [3]u32 = {};
+    for (i: usize = 0; i < 3 && i < n; i++) {
+      j := n-i-1;
+      v := self.words[j];
+      words[i] = neg ? (j <= first ? 0U-v : ~v) : v;
+    }
+    result := normalizeHead(n,words[0],words[1],words[2]);
+    if (first+3 < n) result.mantissa |= 1;
+    return result;
+  }
+
+  pub fn compareFloat64(self: &Self, value: f64) -> i32 {
+    return compareHead(self.head(),self.negative(),value);
+  }
+
+  pub fn toFloat64(self: &Self) -> f64 {
+    h := self.head();
+    if (h.mantissa == 0) return 0.0;
+    return rounded(h,self.negative());
+  }
+
+  pub fn add(self: &Self, other: &BigIntView, a: AllocRef, strings: &mut Strings) -> Result<Checked,AllocError> {
+    n := self.words.len > other.words.len ? self.words.len : other.words.len;
+    if (n > MAX_LIMBS) return .Ok(failed(.TooLarge,0));
+    if (n == 1) return .Ok(success(bigint((i64)(i32)self.words[0]+(i64)(i32)other.words[0]),0));
+    words := try Vec<u32>.zeroed(a,n+1);
+    carry: u64 = 0;
+    for (i: usize = 0; i <= n; i++) {
+      carry += (u64)self.limb(i)+(u64)other.limb(i);
+      words.asMutSlice()[i] = (u32)carry;
+      carry >>= 32;
+    }
+    negative := (words.asSlice()[n] >> 31) != 0;
+    if (negative) twos(words.asMutSlice());
+    value := try pack(a,strings,negative,words.asSlice());
+    return .Ok(success(value,0));
+  }
+}
+
+pub fn fromFloat64(a: AllocRef, strings: &mut Strings, value: f64) -> Result<Checked,AllocError> {
+  if (((f64ToBits(value)>>52)&2047) == 2047) return .Ok(failed(.NonFinite,0));
+  v := try fromNumber(a,strings,value);
+  if (v.tag != .BigInt) return .Ok(failed(.Fractional,0));
+  return .Ok(success(v,0));
+}
+
+pub fn formatChecked(a: AllocRef, strings: &Strings, value: Value, radix: u32, out: &mut ByteBuf) -> Result<BigIntError,AllocError> {
+  if (radix < 2 || radix > 36) return .Ok(.InvalidRadix);
+  if ((value.number < 0 || (radix & (radix-1)) != 0) && signedLength(strings,value) > MAX_LIMBS) return .Ok(.TooLarge);
+  try format(a,strings,value,radix,out);
+  return .Ok(.None);
+}
+
+pub fn truncateBits(a: AllocRef, strings: &mut Strings, value: Value, bits: u64, extend: bool) -> Result<Checked,AllocError> {
+  if (bits >= (u64)signedLength(strings,value)*32 && (extend || value.number >= 0)) return .Ok(success(value,0));
+  if (bits > MAX_LIMBS*32) return .Ok(failed(.TooLarge,0));
+  v := try truncate(a,strings,value,(usize)bits,extend);
+  return .Ok(success(v,0));
+}
+
+// Distinguish invalid operands from the signed-limb allocation limit. The
+// native API preserves the checks QuickJS makes before simplification.
+pub fn checkedBinary(a: AllocRef, strings: &mut Strings, op: i32, left: Value, right: Value) -> Result<Checked,AllocError> {
+  n := signedLength(strings,left);
+  m := signedLength(strings,right);
+  if (op == 47 || op == 37) {
+    if (count(strings,right) == 0) return .Ok(failed(.DivisionByZero,0));
+    if (n+2 > MAX_LIMBS) return .Ok(failed(.TooLarge,0));
+  } else if (op == 42) {
+    if (m+n > MAX_LIMBS) return .Ok(failed(.TooLarge,0));
+  } else if (op == tok.TOK_POW) {
+    if (right.number < 0) return .Ok(failed(.NegativeExponent,0));
+    if (count(strings,left) > 1 || limb(strings,left,0) > 1) {
+      if (m > 1 || limb(strings,right,0) > MAX_LIMBS*32) return .Ok(failed(.PowerTooLarge,0));
+    }
+  } else if (op == tok.TOK_SHL || op == tok.TOK_SAR) {
+    if ((op == tok.TOK_SHL) != (right.number < 0) && count(strings,left) != 0 &&
+        (count(strings,right) > 1 || (usize)limb(strings,right,0)/32+n > MAX_LIMBS)) return .Ok(failed(.TooLarge,0));
+  } else if (n > MAX_LIMBS || m > MAX_LIMBS) return .Ok(failed(.TooLarge,0));
+  value := try binary(a,strings,op,left,right);
+  if (value.tag == .Undefined) return .Ok(failed(.TooLarge,0));
+  return .Ok(success(value,0));
 }
