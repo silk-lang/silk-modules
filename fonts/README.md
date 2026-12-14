@@ -29,7 +29,13 @@ Each `FontRef` exposes ordered records and tag lookups. `metrics(vertical, exten
 
 For repeated queries, map consecutive code points with `cmap.Lookup.new(subtable).mapRange(first, ids)` and read advances with `metrics.advances(first, widths)`. Both write into caller-owned slices. Missing mappings yield glyph zero. The [TrueType reader](glyf.vel) provides `Loca.open` and `PointIter.new` for unexpanded simple glyphs. Use `read` to decode a batch and `next` for one point, even in the middle of a repeated flag run.
 
-The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation and AAT dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
+Use `fonts.parse.parseModel(data, index)` for table queries on a complete face or a font containing only selected tables. Shaping continues to use `parse` with its existing metric and mapping checks.
+
+- [`Charmap.new(&font)`](charmap.vel) combines cmap with DMAP overrides for scalar, batch and variation lookups. The Unicode, variation and raw encoding cursors borrow font bytes.
+- [`GlyphNameMap.new(&font)`](glyph_names.vel) exposes stored PostScript or CFF names, iteration and a reverse index. `GlyphNameIndex.get` returns the first glyph with the full stored name. Display names fit in 63 UTF-8 bytes.
+- [`GlyphMetrics.new(allocator, font, coords)`](model_metrics.vel) shares global measurements, a point buffer and the selected CFF subfont across glyphs. `view.glyph(id)` returns exact signed 48.16 values and supports `scaledF32(ppem)` and `scaled26Dot6(ppem)`. Model heights and vertical advances use positive magnitudes. An absent outline and an empty outline have distinct representations.
+
+The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation, AAT, CFF/CFF2 and model dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
 
 ## Generate fixtures and run the parser benchmarks
 
@@ -39,6 +45,7 @@ The [maintenance package](maintenance/) collects the native and Wasm checks, fix
 vel task generate-color-fonts --check
 vel task generate-layout
 vel task generate-aat
+vel task generate-cff
 vel task font-list --directory ../fixtures --output ../../build/fonts/list.txt --report ../../build/fonts/report.json
 vel task check both
 vel task check-wasm both
@@ -120,6 +127,7 @@ Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature
 ### Rasterization and caches
 
 - [CFF and CFF2](cff.vel) support Type 2 lines, curves, flex, subroutines, FDSelect and variation blends. A vector run parses the top dictionary once and reuses the local subroutine index while the active subfont stays the same. Use `cff.Drawer.new(face)` to share that state between glyphs. CFF1 endchar composites use Adobe StandardEncoding. Outlines use ordinary font coordinates. Nonstandard FontMatrix transforms, arithmetic operators and hinting remain outside this port. Discard partial path commands on failure.
+- [CFF model queries](cff_model.vel) expose metadata, charstrings, charset and encoding lookups. Use `Model.open(&face)` for an OpenType face, or `Model.read(container, id, .None)` for a font in a [standalone CFF container](cff_index.vel). For each glyph, use `model.selectFont(gid)`, then `Subfont.read(&model, id, &coords)`. Reuse the result while the subfont and location stay the same. [`measure(&model, &sub, gid, &coords)`](cff_eval.vel) returns the optional width and transformed control bounds in signed 16.16 units. Check `widthError` and `boundsError` independently. CFF2 uses external advance metrics.
 - [Color glyphs](color.vel) draw to a premultiplied RGBA buffer. Pass straight 0xRRGGBBAA foreground and palette overrides. Palette choices support numeric indexes, light and dark. Sources include static and variable COLR v1 paints and clip boxes, COLR v0 layers and PNG strikes from sbix or CBDT. Bitmaps use box filtering and fractional placement. The paint graph is limited to 32 levels, 256 stops per gradient and 33,554,432 pixel visits. Use glyph-sized targets. [Gamma](gamma.vel) provides the DirectWrite grayscale correction separately.
 - `fonts.color.drawTransformed` applies an affine placement to scalable COLR paint. [SVG glyphs](svg_glyphs.vel) expose `document(table, glyph)` for borrowed OpenType SVG document bytes and `decompress(a, bytes)` for bounded gzip decoding. The [SVG renderer](../svg/) interprets the selected glyph's element and context paint.
 - [GlyphCache](raster.vel) packs cropped A8 masks or premultiplied RGBA bytes into `graphics.atlas.Atlas`. Quantize the pen with `PenPosition.of`, then use `GlyphCache.glyph` with a font ID unique to the face and variation coordinates. A palette handle comes from `cache.palette`. A successful empty result can represent a space. Copy `uploads()` and `uploadBytes()` before `clearUploads()`. Stale atlas handles cause rerasterization. Use `prune` to remove them or `clear` to forget all entries. For worker jobs use `rasterizeStandalone` then `insertPreRasterized` with the same foreground and palette. Buffers are capped at 8192 per side and 4,194,304 pixels. COLR tiles use the font header bounds, so transforms moving paint outside those bounds can clip. The cache uses the shared `sprites.uploads` queue.

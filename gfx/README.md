@@ -2,6 +2,8 @@
 
 The CPU math layer from [Silk gfx/math](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/math/src), using [graphics.math](../graphics/math.vel) for square roots and angles. The timeline lives in [motion](../motion). Math uses value types and stack storage. Scenes and views reuse growable buffers backed by a caller-supplied allocator.
 
+The [standalone math package](../gfx_math/) includes these CPU types and the owned keyframe timeline. Existing `gfx` imports stay available.
+
 ## Project a point and pick a box
 
 ```vel
@@ -47,7 +49,9 @@ The [scene](scene.vel), [sprite stage](stage.vel), [raycaster](raycaster.vel) an
 - Call `asset.seek(clipIndex, seconds, looping)` for deterministic playback. Each seek resets local transforms and morph weights, samples STEP, LINEAR or CUBICSPLINE channels, applies additive morph deltas and four-influence skinning, then refreshes bounds. After manual joint edits call `asset.updateDeformation()`. Both operations use preallocated storage and return false for a noninvertible skinned mesh transform. Rebuild the BVH after animation and use each geometry's `cpuMesh()` for triangle picking.
 - Keep the asset's vectors and handles intact. The loader targets trusted files. Sparse accessors, compressed geometry, other primitive modes, external image paths, additional UV and joint sets, glTF cameras, lights and most extensions are outside this subset. The loader does no network or file I/O.
 
-Run `vel task check gfx both` and `vel task optimized gfx both` from the repository root. [The tower fixture](fixtures/skinned-tower.glb) was reconstructed from Silk's `buildSampleSkinnedTowerGlb` with the original meshes, checker, binds and tracks. Tests repeat M3b Gate 15's upright and bent ray casts, cube and tower poses, reverse seek and base64 triangle normals. [The curve fixture](fixtures/curve.gltf) takes a buffer constructed by the test and checks cubic tangent scaling, stepped scale, mirrored matrix decomposition and short buffer rejection.
+Call [`buildSampleSkinnedTowerGlb(alloc)`](tower.vel) for an owned in-memory GLB with the original two joints, morph target, checker and animation. It writes into one allocation and needs no filesystem. Its PNG uses Vel's sRGB encoder, so compare decoded data and poses across encoders.
+
+Run `vel task check gfx both` and `vel task optimized gfx both` from the repository root. Tests load both the generated asset and [the independent tower fixture](fixtures/skinned-tower.glb) and repeat M3b Gate 15's upright and bent ray casts, cube and tower poses, reverse seek and base64 triangle normals. [The curve fixture](fixtures/curve.gltf) takes a buffer constructed by the test and checks cubic tangent scaling, stepped scale, mirrored matrix decomposition and short buffer rejection.
 
 ## Planning render passes
 

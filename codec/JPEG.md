@@ -2,6 +2,10 @@
 
 The decoder accepts Huffman-coded 8-bit baseline, extended sequential and progressive grayscale and three-component JPEGs. It handles separate component scans, subsampled chroma, restart intervals, successive approximation and both 8- and 16-bit quantization tables. It reconstructs samples with the separable double-precision inverse DCT from [graphics-codec](https://github.com/silk-lang/modules/tree/f87d615/lib/graphics/modules/codec). Subsampled planes use nearest-neighbor expansion. Adobe transform zero or untagged R/G/B component IDs select direct RGB. Other three-component images use YCbCr conversion.
 
+## Block decoding
+
+For a single 8 × 8 inverse DCT, `jpeg.block(&coefficients, &quantization)` takes two 64-element arrays of `i32` and `u16` in natural order and returns a row-major `[64]u8`. The [exact sample tests](jpeg_idct_tests.vel) compare all 64 outputs with a separate direct-sum calculation from Silk. The full decoder keeps the packed [transform](../jpeg/idct.vel) interface to avoid unpacking intermediate blocks.
+
 ## Caller storage and limits
 
 1. Call `codec.jpeg.inspect(data)` to read dimensions, sampling, first scan offset, JFIF, Adobe transform and EXIF orientation. It stops at the first scan. A valid header alone cannot establish that a complete image will decode.

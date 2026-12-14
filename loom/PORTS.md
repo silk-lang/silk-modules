@@ -37,10 +37,10 @@ and [Wasm](wasm/README.md) for differences and unsupported features.
 | silkui-web-dom | [DOM launcher](wasm/dom.vel) |
 | loom-notes | [Notes](notes.vel), root target `loom-notes` |
 | loom-mirror | [Mirror](mirror.vel), root target `loom-mirror` |
-| loom-inspect | [Inspection](inspect.vel), [transport](inspector.vel), [event history](event_log.vel) |
-| ui-inspect-devtools | [DevTools](devtools.vel), [design editor](design.vel), [Events tab](event_rows.vel) |
+| loom-inspect | [Inspection](inspect.vel), [transport](inspector.vel), [input synthesis](synth.vel), [accessibility audit](audit.vel), [event history](event_log.vel), [session recorder](replay.vel) |
+| ui-inspect-devtools | [DevTools](devtools.vel), [design editor](design.vel), [Events tab](event_rows.vel), [remote views](view_host.vel) |
 | ui-devtools | [DevTools window](devtools_app.vel), root target `loom-devtools` |
-| ui-inspect-devtools-tests | [Inspection](inspect_tests.vel), [transport](inspector_tests.vel), [Notes sessions](notes_debug_tests.vel) |
+| ui-inspect-devtools-tests | [Inspection](inspect_tests.vel), [transport](inspector_tests.vel), [Notes sessions](notes_debug_tests.vel), [session replay](replay_tests.vel) |
 | ghostty-vt | [VT package](../ghostty_vt/README.md) |
 | ui-ghostty | [Terminal model](../ghostty/README.md), [Loom adapter](ghostty.vel) |
 | ui-ghostty-demo | [PTY package](../ghostty/demo), [native demo](ghostty_app.vel), root target `loom-ghostty` |

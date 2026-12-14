@@ -100,6 +100,13 @@ After `Runtime.start()`, use `callText(allocator, name, inputs, slots, out)` to 
 
 ## Binary data and filesystem access
 
+[Blobs and files](../silkjs_blob/) support object URLs, file-backed reads
+and byte streams. [Structured cloning](../silkjs_clone/) handles cyclic
+graphs, transfers ArrayBuffer storage and preserves shared buffers within
+one VM. The `node:worker_threads` subset provides same-realm MessageChannel,
+MessagePort, receiveMessageOnPort and clone/transfer marks. Worker execution
+and cross-thread messaging remain outside this subset.
+
 `Buffer`, `DataView` and numeric typed arrays use VM-backed `ArrayBuffer` and `SharedArrayBuffer` storage. Indexed views support signed and unsigned 8-, 16- and 32-bit integers, clamped bytes, 16-, 32- and 64-bit floating-point values, and 64-bit BigInts. BigInt accessors preserve all 64 bits and distinguish signed and unsigned reads. A buffer made from an existing ArrayBuffer, or returned by Buffer.slice or subarray, shares its byte range. Buffer.from on a typed array converts each element to a byte. Supported encodings include UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64 and base64url. Integer methods cover widths of 1–6 bytes. Float and double methods use the chosen byte order. The initial storage limit for an ordinary allocation is 256 MiB. Unsafe allocation methods return zero-filled storage.
 
 The runtime supplies `TextEncoder`, `TextDecoder`, `atob` and `btoa`. UTF-8 decoding handles malformed sequences, fatal decoding, BOM options and split multibyte sequences. The default `node:fs` read returns a Buffer and encoded reads return strings. Writes respect the actual offset and length of a view. Directory listing, stat, lstat and realpath have synchronous, callback and promise forms. POSIX path helpers include relative, parse and format. The util subset includes argument parsing, callback adaptation and byte-type predicates.
@@ -163,8 +170,8 @@ SILKJS_PCRE2=1 SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_t
 
 - Awaiting a pending runtime Promise drives queued jobs synchronously on the current thread. Async functions execute their bodies immediately and return runtime promises. True continuation suspension, general thenable assimilation, rejection tracking, timer handles with ref/unref semantics, worker I/O and exact Node scheduling order remain incomplete. Filesystem callbacks schedule synchronous operations on the immediate queue.
 - Script entry variables are scoped to a compiled source unit. CommonJS dependencies are discovered ahead of time. Computed module requests, full CommonJS wrappers and ESM interoperation, export maps, import attributes, package type rules, entrypoint symlink behavior, loaders and network sources are incomplete. `import.meta.url` is the registered module identifier.
-- The byte APIs omit shared-memory concurrency and some typed-array prototype methods. DataView and typed-array prototypes, detached state, invalid arguments and type coercion differ in some cases. Streams, watchers, MIME utilities and most OS APIs are still missing. Error subclasses, object inspection, console formatting, stream interleaving and process environment mutation differ from Node. The VM retains JS objects and strings until explicit collection or teardown.
-- Package commands omit dlx, lifecycle builds, local and Git package sources and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, networking, crypto, Web APIs, WebAssembly, native addons, application bytecode images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.
+- The byte APIs omit shared-memory concurrency and some typed-array prototype methods. DataView and typed-array prototypes, detached state, invalid arguments and type coercion differ in some cases. Full Web Streams backpressure, filesystem watchers, MIME utilities and most OS APIs are still missing. Error subclasses, object inspection, console formatting, stream interleaving and process environment mutation differ from Node. The VM retains JS objects and strings until explicit collection or teardown.
+- Package commands omit dlx, lifecycle builds, local and Git package sources and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, networking, crypto, Fetch, WebAssembly, native addons, application bytecode images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.
 
 ## Embedding and packaging
 

@@ -109,6 +109,9 @@ For one repeated track, `box.style` accepts integer, `auto-fill` and `auto-fit` 
 
 A failing parse returns `.None` and leaves the cursor unchanged. Unused storage may have changed. The helper limits the starting cursor to 65,279. The simpler `box.tracks` returns the expanded length of a fixed list and rejects automatic repetition because the result needs template metadata.
 
+A fixed maximum with a content minimum, such as `minmax(min-content, 56px)`,
+uses intrinsic contributions before distributing remaining space.
+
 For named lines and rectangular `grid-template-areas`, use
 `box.styleWithTracks` for the grid and load its cascade into a reusable
 `box.GridNames` index. After parsing each item, resolve it before appending.
@@ -133,7 +136,7 @@ repetition, escaped identifiers and subgrid are unsupported.
 
 This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Functional lists support complex selectors on the supplied path. Inside `:has()`, functional arguments use compound lists. Class and ID escapes decode up to 1,024 UTF-8 bytes. Pseudo-element arms never match ordinary elements. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. Escaped attribute names, namespaces, generated pseudo-element targets, shadow DOM and stylesheet imports remain outside the port.
 
-The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter uses horizontal writing metrics. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. Wide-gamut RGB spaces, system colors and full cross-space missing-channel mapping remain unsupported.
+The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter resolves lengths with horizontal writing metrics. [WritingAxes](../layout/README.md#writing-modes) converts a homogeneous formatting context for vertical or sideways layout. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. Wide-gamut RGB spaces, system colors and full cross-space missing-channel mapping remain unsupported.
 
 ## Verification
 

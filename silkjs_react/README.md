@@ -64,3 +64,7 @@ The earlier Vel builds used a 48-byte property slot and dispatched argument init
 | 200 × 200 stream | llvm | 3,701 | 2,585 | 30.2% | 64.2 | 50.9 |
 
 The collector retains pool capacity between calls. It can keep idle pages until VM teardown. The comparison script builds the current Vel code. To include a prior version, pass its driver binaries to compare.py alongside the current binaries and Silk.
+
+## Follow-up on VM storage
+
+A three-pair CPU comparison against the preceding VM implementation used the same bundle, workload sizes and optimized compiler on Linux. Reusing VM storage reduced median CPU time on the 1,000-item mount by 6.8% on Direct and 4.8% on LLVM, and on the 200 × 200 stream by 2.2% and 3.5%. Sampled peak RSS fell by 5.8% and 5.9% on mount and 3.8% on both streaming runs. The small sample and shared machine limit precision. The gap to Silk remains open.

@@ -1,4 +1,5 @@
 import std.mem.ops { swap }
+import silkui.visual { Lines }
 // ui-protocol.editing and the text value, selection and history of ui-tree.edit.
 // All positions are UTF-8 byte offsets, including IME preedit selection.
 import std.collections.bytes { ByteBuf }
@@ -72,6 +73,11 @@ fn allowed(filter: &InputFilter, scalar: str) -> bool {
   };
 }
 
+fn hasBreak(value: str) -> bool {
+  for (i: usize=0; i<value.len; i++) if (value[i]==10 || value[i]==13) return true;
+  return false;
+}
+
 // A rejected nonempty insertion leaves even a selected range intact.
 fn replacement(filter: &InputFilter, current: str, lo: usize, hi: usize, insert: str,
     multiline: bool, out: &mut ByteBuf) -> Result<bool, AllocError> {
@@ -81,6 +87,10 @@ fn replacement(filter: &InputFilter, current: str, lo: usize, hi: usize, insert:
     remaining = kept >= filter.maxLength ? 0 : filter.maxLength - kept;
   }
   out.clear();
+  // The common unrestricted path can copy UTF-8 in one go. A single-line
+  // control still needs CR, LF and CRLF normalization.
+  if (filter.maxLength==0 && filter.allowedChars==.Any && !filter.rejectWhitespace &&
+      filter.caseTransform==.None && (multiline || !hasBreak(insert))) return out.pushStr(insert);
   i: usize = 0;
   while (i < insert.len && remaining > 0) {
     start := i;
@@ -152,6 +162,9 @@ owned struct Snapshot {
 pub owned struct Editor {
   alloc: AllocRef,
   pub config: EditConfig,
+  pub visual: Lines,
+  dragStart: usize,
+  dragEnd: usize,
   value: ByteBuf,
   _selection: Selection,
   _revision: u64,
@@ -171,7 +184,7 @@ pub owned struct Editor {
 
 impl Editor {
   pub fn make(a: AllocRef) -> Self {
-    editor: Editor = { .alloc = a, .value = ByteBuf.new(a), ._inputType = "",
+    editor: Editor = { .alloc = a, .visual = Lines.make(a), .value = ByteBuf.new(a), ._inputType = "",
       .undo = Vec<Snapshot>.new(a), .redo = Vec<Snapshot>.new(a), .boundaries = Vec<usize>.new(a),
       .insertion = ByteBuf.new(a), .composition = ByteBuf.new(a), .pending = ByteBuf.new(a) };
     static if (Target.os == TargetOs.Darwin) { editor.config.keymap = Keymap.Mac; }
@@ -186,6 +199,7 @@ impl Editor {
   pub fn revision(self: &Self) -> u64 { return self._revision; }
   pub fn inputType(self: &Self) -> str { return self._inputType; }
   pub fn composing(self: &Self) -> bool { return self.composition.len() != 0; }
+  pub fn preeditText(self: &Self) -> str { return self.composition.asStr(); }
   pub fn preeditRange(self: &Self) -> Selection { return self.ime; }
 
   pub fn display(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
@@ -198,8 +212,9 @@ impl Editor {
   }
 
   fn select(self: &mut Self, anchor: usize, focus: usize) {
+    self.visual.forgetColumn();
     self._selection.anchor = snap(self.value.asStr(), anchor);
-    self._selection.focus = snap(self.value.asStr(), focus);
+    self._selection.focus = anchor==focus ? self._selection.anchor : snap(self.value.asStr(), focus);
     self.group = Group.None;
   }
 
@@ -207,6 +222,41 @@ impl Editor {
     prior := try self.endComposition();
     self.select(anchor, focus);
     return .Ok(prior == Outcome.Ignored ? Outcome.SelectionChanged : prior);
+  }
+
+  // Double-click selection uses the same Unicode word boundaries as
+  // keyboard movement. A drag extends by whole units in either direction.
+  pub fn pointerSelection(self: &mut Self, x: f32, y: f32, clicks: u32, shift: bool, drag: bool)
+      -> Result<bool, AllocError> {
+    if (self.composing() || !self.visual.valid(self._revision)) return .Ok(false);
+    at := self.visual.hit(x,y);
+    start := at;
+    end := at;
+    if (clicks>=3) {
+      span := self.visual.span(at);
+      start=span.start;
+      end=span.end;
+    } else if (clicks==2) {
+      self.boundaries.clear();
+      try words(self.value.asStr(),&mut self.boundaries);
+      ends := self.boundaries.asSlice();
+      for (i: usize=1; i<ends.len; i++) {
+        if (at<ends[i] || i+1==ends.len) {
+          start=ends[i-1];
+          end=ends[i];
+          break;
+        }
+      }
+    }
+    before := self._selection;
+    if (!drag) {
+      self.dragStart=shift ? before.anchor : start;
+      self.dragEnd=shift ? before.anchor : end;
+    }
+    backward := start<self.dragStart;
+    anchor := backward ? self.dragEnd : self.dragStart;
+    self.select(anchor,backward ? start : end);
+    return .Ok(self._selection.anchor!=before.anchor || self._selection.focus!=before.focus);
   }
 
   fn snapshot(self: &Self) -> Result<Snapshot, AllocError> {
@@ -291,9 +341,22 @@ impl Editor {
 
   fn replace(self: &mut Self, lo: usize, hi: usize, insert: str, kind: str<'static>, group: Group) -> Result<Outcome, AllocError> {
     if (self.config.readOnly || (lo == hi && insert.len == 0)) return .Ok(Outcome.Ignored);
-    if (!utf8.isValid(insert)) return .Ok(Outcome.Invalid);
+    // insert() validated the supplied text before clearing composition.
+    // The only other callers delete a range using an empty string.
     self._inputType = kind;
     if (self.config.ownership == EditOwnership.AppOwned) return .Ok(Outcome.BeforeInput);
+    // Appending unchanged text needs neither the filter buffer nor a shift.
+    // Reserve before changing history so an allocation failure is atomic.
+    if (self.config.ownership==.EngineOwned && lo==self.value.len() &&
+        (self.config.multiline || !hasBreak(insert))) {
+      try self.value.reserve(insert.len);
+      try self.remember(group);
+      try self.value.pushStr(insert);
+      self._selection.anchor=self.value.len();
+      self._selection.focus=self.value.len();
+      self._revision++;
+      return .Ok(Outcome.Input);
+    }
     filter: InputFilter = {};
     if (self.config.ownership == EditOwnership.Filtered) filter = self.config.filter;
     if (!utf8.isValid(filter.allowed)) return .Ok(Outcome.Invalid);
@@ -392,8 +455,20 @@ impl Editor {
   fn target(self: &mut Self, unit: Unit, forward: bool) -> Result<usize, AllocError> {
     at := self._selection.focus;
     value := self.value.asStr();
-    if (unit == Unit.Grapheme) return .Ok(forward ? nextGrapheme(value, at) : previousGrapheme(value, at));
-    if (unit == Unit.Line) return .Ok(lineEdge(value, at, forward));
+    if (unit == Unit.Grapheme) {
+      if (!forward) return .Ok(previousGrapheme(value, at));
+      // A following non-ASCII byte might begin a combining mark or a ZWJ.
+      if (at<value.len && value[at]>=32 && value[at]<127 &&
+          (at+1==value.len || value[at+1]<128)) return .Ok(at+1);
+      return .Ok(nextGrapheme(value, at));
+    }
+    if (unit == Unit.Line) {
+      if (self.visual.valid(self._revision)) {
+        span := self.visual.span(at);
+        return .Ok(forward ? span.end : span.start);
+      }
+      return .Ok(lineEdge(value, at, forward));
+    }
     if (unit == Unit.Word) {
       self.boundaries.clear();
       try words(value, &mut self.boundaries);
@@ -450,6 +525,14 @@ impl Editor {
     if (primary && text.eqIgnoreAsciiCase(key, "a")) { end := self.value.len(); return self.setSelection(0, end); }
     if (text.eq(key, "ArrowLeft") || text.eq(key, "ArrowRight")) {
       return self.moveBy(unit, text.eq(key, "ArrowRight"), shift);
+    }
+    if (self.config.multiline && self.visual.valid(self._revision) &&
+        (text.eq(key, "ArrowDown") || text.eq(key, "ArrowUp"))) {
+      next := self.visual.step(self._selection.focus, text.eq(key, "ArrowDown"));
+      self._selection.focus = snap(self.value.asStr(), next);
+      if (!shift) self._selection.anchor = self._selection.focus;
+      self.group = Group.None;
+      return .Ok(Outcome.SelectionChanged);
     }
     if (text.eq(key, "Home") || text.eq(key, "End")) {
       return self.moveBy(primary ? Unit.All : Unit.Line, text.eq(key, "End"), shift);

@@ -55,6 +55,8 @@ Close or end each stream. Abandoned handles live until the host drops.
 Callbacks run on the next tick. Compression work currently executes on
 the event-loop thread, so large calls can delay other jobs. This package
 does not provide worker-pool dispatch or AsyncLocalStorage propagation.
-The stream classes implement a subset of Node Transform. When the host
-lacks web streams, Blob or Response, the provider installs byte-stream
-adapters for compression. They do not implement the full Fetch API.
+The stream classes implement a subset of Node Transform. SilkJS provides
+[Blob and byte streams](../silkjs_blob/) in the core runtime. Compression
+uses those constructors or host-provided equivalents. The core Response
+adapter provides a byte reader for compressed bodies. The full Fetch API
+remains outside the adapter's scope.

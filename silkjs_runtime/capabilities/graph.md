@@ -5,16 +5,18 @@
 | Package | Imports |
 |---|---|
 | embed_smoke | silkjs_runtime |
-| silkjs_runtime | silkjs, silkjs_url |
+| silkjs_runtime | silkjs, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs |  |
 | silkjs_url | silkjs |
+| silkjs_clone | silkjs |
+| silkjs_blob | silkjs |
 
 ## embed_smoke_wamr
 
 | Package | Imports |
 |---|---|
 | embed_smoke | silkjs_runtime, silkjs_wamr, silkjs_openssl, silkjs_llhttp, silkjs_http2, silkjs_amaro, silkjs_tls, silkjs_inspector |
-| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_url |
+| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs_amaro | silkjs |
 | silkjs_openssl | silkjs, silkjs_crypto |
 | silkjs_tls | silkjs, silkjs_openssl, silkjs_crypto |
@@ -27,25 +29,29 @@
 | silkjs_h2 | silkjs |
 | silkjs_sqlite | sqlite, silkjs |
 | silkjs_url | silkjs |
+| silkjs_clone | silkjs |
+| silkjs_blob | silkjs |
 | sqlite |  |
 
 ## silkjs
 
 | Package | Imports |
 |---|---|
-| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_url |
+| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs_pm |  |
 | silkjs_pm_network | silkjs_pm |
 | silkjs |  |
 | silkjs_sqlite | sqlite, silkjs |
 | silkjs_url | silkjs |
+| silkjs_clone | silkjs |
+| silkjs_blob | silkjs |
 | sqlite |  |
 
 ## silkjs-vel
 
 | Package | Imports |
 |---|---|
-| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_llhttp, silkjs_http, silkjs_crypto, silkjs_h2, silkjs_url |
+| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_llhttp, silkjs_http, silkjs_crypto, silkjs_h2, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs_h2 | silkjs |
 | silkjs_crypto | silkjs |
 | silkjs_http |  |
@@ -55,13 +61,15 @@
 | silkjs_pm_network | silkjs_pm |
 | silkjs_sqlite | sqlite, silkjs |
 | silkjs_url | silkjs |
+| silkjs_clone | silkjs |
+| silkjs_blob | silkjs |
 | sqlite |  |
 
 ## silkjs-vel-http
 
 | Package | Imports |
 |---|---|
-| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_openssl, silkjs_llhttp, silkjs_http2, silkjs_wamr, silkjs_amaro, silkjs_http, silkjs_inspector, silkjs_tls, silkjs_napi, silkjs_zlib, silkjs_url |
+| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_openssl, silkjs_llhttp, silkjs_http2, silkjs_wamr, silkjs_amaro, silkjs_http, silkjs_inspector, silkjs_tls, silkjs_napi, silkjs_zlib, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs_http |  |
 | silkjs_amaro | silkjs |
 | silkjs_openssl | silkjs, silkjs_crypto |
@@ -80,6 +88,8 @@
 | native_compression | compression |
 | silkjs_sqlite | sqlite, silkjs |
 | silkjs_url | silkjs |
+| silkjs_clone | silkjs |
+| silkjs_blob | silkjs |
 | sqlite |  |
 | compression |  |
 
@@ -87,7 +97,7 @@
 
 | Package | Imports |
 |---|---|
-| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_openssl, silkjs_llhttp, silkjs_http2, silkjs_wamr, silkjs_amaro, silkjs_inspector, silkjs_tls, silkjs_napi, silkjs_zlib, silkjs_url |
+| silkjs_runtime | silkjs, silkjs_sqlite, silkjs_pm, silkjs_pm_network, silkjs_openssl, silkjs_llhttp, silkjs_http2, silkjs_wamr, silkjs_amaro, silkjs_inspector, silkjs_tls, silkjs_napi, silkjs_zlib, silkjs_url, silkjs_blob, silkjs_clone |
 | silkjs_amaro | silkjs |
 | silkjs_openssl | silkjs, silkjs_crypto |
 | silkjs_tls | silkjs, silkjs_openssl, silkjs_crypto |
@@ -105,5 +115,7 @@
 | native_compression | compression |
 | silkjs_sqlite | sqlite, silkjs |
 | silkjs_url | silkjs |
+| silkjs_clone | silkjs |
+| silkjs_blob | silkjs |
 | sqlite |  |
 | compression |  |

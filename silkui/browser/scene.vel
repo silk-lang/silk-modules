@@ -18,6 +18,7 @@ import fonts
 import std.mem.allocator { AllocRef }
 
 import std.mem.layout { AllocError }
+import std.num { f64IsFinite }
 import std.collections.vec { Vec }
 
 
@@ -53,8 +54,12 @@ fn snapped(b: Bounds) -> Bounds {
 }
 
 owned struct Label {
-  generation: u64, version: u64, key: usize, width: f32, mark: Mark,
-  measured: bool, paragraph: Paragraph,
+  generation: u64, version: u64, revision: u64, key: usize, width: f32, mark: Mark,
+  measured: bool, multiline: bool, paragraph: Paragraph,
+}
+struct Blink {
+  id: u32, generation: u64, revision: u64, anchor: usize, focus: usize,
+  hidden: bool, next: f64,
 }
 struct FontStyle { size: f32, bold: bool, lineHeight: f32, key: usize }
 struct Decorated { bounds: Bounds, start: bool, end: bool }
@@ -71,7 +76,10 @@ pub owned struct Painter<'a> {
   tiles: Vec<AtlasTile>,
   display: ByteBuf,
   pub caret: Bounds,
+  pub imeArea: Bounds,
+  blink: Blink,
   selection: Vec<Bounds>,
+  preedit: Vec<Bounds>,
   underlines: Vec<Bounds>,
   decorations: [CAP]Range,
   pub placeholder: [CAP]bool,
@@ -80,9 +88,43 @@ impl<'a> Painter<'a> {
   pub fn make(a: AllocRef,faces: &'a [fonts.Font<'a>]) -> Self {
     p: Self = {.system=TextSystem.make(a,faces),.cache=MaskCache.make(a),.display=ByteBuf.new(a),
       .tiles=Vec<AtlasTile>.new(a),.alloc=a,.styles=Vec<FontStyle>.new(a),
-      .labels=Vec<Label>.new(a),.decorated=Vec<Decorated>.new(a),.selection=Vec<Bounds>.new(a),.underlines=Vec<Bounds>.new(a)};
+      .labels=Vec<Label>.new(a),.decorated=Vec<Decorated>.new(a),.selection=Vec<Bounds>.new(a),.preedit=Vec<Bounds>.new(a),.underlines=Vec<Bounds>.new(a)};
     return p;
   }
+  // Optional frame clock. The host can sleep until the next half-second
+  // edge instead of invalidating a static window at the display refresh rate.
+  pub fn nextBlink(self: &Self) -> f64 { return self.blink.next; }
+  pub fn caretOn(self: &Self) -> bool { return !self.blink.hidden; }
+  pub fn advanceCaret(self: &mut Self, tree: &Tree, runtime: &Runtime, now: f64) -> bool {
+    if (!f64IsFinite(now) || now<0) return false;
+    id := tree.focused();
+    if let .Some(e)=runtime.editor(tree,id) {
+      if (!e.composing() && !e.config.readOnly) {
+        if let .Some(n)=tree.view(id) {
+          s := e.selection();
+          b := &mut self.blink;
+          if (b.next==0 || b.id!=id || b.generation!=n.generation || b.revision!=e.revision() ||
+              b.anchor!=s.anchor || b.focus!=s.focus || now+0.5<b.next) {
+            *b={id,n.generation,e.revision(),s.anchor,s.focus,false,now+0.5};
+            return true;
+          }
+          if (now<b.next) return false;
+          elapsed := now-b.next;
+          // Reset after suspension and avoid an unbounded catch-up loop.
+          if (elapsed>=60) { b.next=now+0.5; b.hidden=false; return true; }
+          ticks := 1+(u32)(elapsed*2);
+          b.next+=(f64)ticks*0.5;
+          if ((ticks&1)==0) return false;
+          b.hidden=!b.hidden;
+          return true;
+        }
+      }
+    }
+    changed := self.blink.hidden;
+    self.blink={};
+    return changed;
+  }
+
   pub fn cached(self: &Self) -> usize { return self.cache.cached(); }
   fn key(self: &mut Self,look: Look) -> Result<usize,AllocError> {
     for (i: usize=0;i<self.styles.len();i++) {
@@ -100,6 +142,7 @@ impl<'a> Painter<'a> {
   pub fn hit(self: &mut Self,tree: &Tree,runtime: &Runtime,id: u32,look: Look,p: Point) -> Result<usize,AllocError> {
     b := match tree.bounds(id) { .Some(v)=>v,.None=>{return .Ok(0);}, };
     e := match runtime.editor(tree,id) { .Some(v)=>v,.None=>{return .Ok(0);}, };
+    if (!e.composing() && e.visual.valid(e.revision())) return .Ok(e.visual.hit(p.x-b.x,p.y-b.y));
     options := Options.make(b.width-18);
     options.whitespace=.PreserveBreaks;
     k := try self.key(look);
@@ -184,6 +227,52 @@ impl<'a> Painter<'a> {
     return .Ok(tree.frame(scratch,width,height));
   }
 
+  // Only editable hosts opt in. The glyphs used for paint and the local
+  // geometry used by input always come from the same shaped paragraph.
+  pub fn prepareEditors(self: &mut Self,tree: &Tree,runtime: &mut Runtime,looks: &[Look]) -> Result<bool,AllocError> {
+    for (id:=tree.root(); id!=NONE; id=tree.nextInTree(id)) {
+      if (id>=CAP || id>=looks.len) return .Ok(false);
+      n := match tree.view(id) { .Some(v)=>v, .None=>{return .Ok(false);}, };
+      if (n.kind!=.Input || looks[id].size==0) continue;
+      e := match try runtime.editorMut(tree,id) { .Some(v)=>v, .None=>{return .Ok(false);}, };
+      if (e.composing()) continue;
+      box := match tree.bounds(id) { .Some(v)=>v, .None=>{return .Ok(false);}, };
+      width := box.width>18 ? box.width-18 : (f32)0;
+      key := try self.key(looks[id]);
+      if (self.keys[id]==0) {
+        entry: Label = {.paragraph=Paragraph.make(self.alloc)};
+        try self.labels.push(entry);
+        self.keys[id]=self.labels.len();
+      }
+      label := &mut self.labels.asMutSlice()[self.keys[id]-1];
+      revision := e.revision();
+      if (label.measured && label.generation==n.generation && label.version==n.valueVersion &&
+          label.key==key && label.revision==revision && label.width==width && label.multiline==e.config.multiline &&
+          e.visual.valid(revision)) {
+        if (!e.config.multiline) e.visual.reveal(e.selection().focus,9,9+width,id==tree.focused());
+        continue;
+      }
+      label.measured=false;
+      options := Options.make(width);
+      options.whitespace=.PreserveBreaks;
+      if (!e.config.multiline) options.wrap=.NoWrap;
+      value := e.text();
+      try text(self.system.reflow(&mut label.paragraph,key,value.len==0 ? "Your name" : value,options));
+      length := value.len;
+      last := length>0 && (value[length-1]==10 || value[length-1]==13);
+      try label.paragraph.writeLines(&mut e.visual,revision,length,last,9,7);
+      if (!e.config.multiline) e.visual.reveal(e.selection().focus,9,9+width,id==tree.focused());
+      label.multiline=e.config.multiline;
+      label.generation=n.generation;
+      label.version=n.valueVersion;
+      label.revision=revision;
+      label.key=key;
+      label.width=width;
+      label.measured=true;
+    }
+    return .Ok(true);
+  }
+
   fn staticLabel(self: &mut Self,id: u32,look: Look,x: f32,y: f32) -> Result<Range,AllocError> {
     para := &self.labels.asSlice()[self.keys[id]-1].paragraph;
     if (look.underline) {
@@ -221,8 +310,10 @@ impl<'a> Painter<'a> {
     if (self.labels.isEmpty() && self.system.glyphs.length()>2048) self.system.glyphs.clear();
     self.decorated.clear();
     self.selection.clear();
+    self.preedit.clear();
     self.underlines.clear();
     self.caret={};
+    self.imeArea={};
     for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
       if (id>=CAP) return .Ok(false);
       look := looks[id];
@@ -237,24 +328,60 @@ impl<'a> Painter<'a> {
       pad: f32 = n.kind==.Input ? 9 : 0;
       top: f32 = n.kind==.Input ? 7 : 0;
       key := try self.key(look);
+      if (n.kind==.Input && self.keys[id]!=0) {
+        label := &self.labels.asSlice()[self.keys[id]-1];
+        if let .Some(e) = runtime.editor(tree,id) {
+          if (label.measured && label.generation==n.generation && label.version==n.valueVersion &&
+              label.revision==e.revision() && label.key==key && label.width==(box.width>18 ? box.width-18 : (f32)0) &&
+              !e.composing() && label.multiline==e.config.multiline && e.visual.valid(e.revision())) {
+            pad-=e.visual.scrollX;
+            self.placeholder[id]=e.text().len==0;
+            if (id==tree.focused()) {
+              selection := e.selection();
+              start := e.visual.caret(selection.low());
+              self.caret=Bounds.rect(box.x+start.x,box.y+start.y,1,start.height).pixels();
+              self.caret.xMax=self.caret.xMin+1;
+              if (!e.config.readOnly) self.imeArea=self.caret;
+              if (selection.low()!=selection.high())
+                try highlight(&mut self.selection,&label.paragraph,box.x+pad,box.y+top,selection.low(),selection.high());
+            }
+            ranges[id]=try text(self.cache.append(&self.system,&label.paragraph,box.x+pad,box.y+top));
+            continue;
+          }
+        }
+      }
       low: usize = 0;
       high: usize = 0;
+      ime: usize = 0;
+      preeditLength: usize = 0;
+      readOnly := false;
+      singleLine := false;
       self.display.clear();
       if let .Some(edit) = runtime.editor(tree,id) {
         try edit.display(&mut self.display);
         low=edit.selection().low();
         high=edit.selection().high();
+        ime=low;
+        readOnly=edit.config.readOnly;
+        singleLine=!edit.config.multiline;
+        if (edit.composing()) {
+          preeditLength=edit.preeditText().len;
+          high=low+edit.preeditRange().high();
+          low+=edit.preeditRange().low();
+        }
       } else {
         try self.display.pushStr(n.value);
         if (n.kind==.Input && id==tree.focused()) {
           low=self.display.len();
           high=low;
+          ime=low;
         }
       }
       self.placeholder[id]=self.display.len()==0;
       label := self.placeholder[id] ? "Your name" : self.display.asStr();
       options := Options.make(box.width-2*pad);
       if (n.kind==.Input) options.whitespace=.PreserveBreaks;
+      if (singleLine) options.wrap=.NoWrap;
       para := try text(self.system.layout(key,label,options));
       if (look.underline) {
         self.decorations[id]={self.underlines.len(),para.fragments().len};
@@ -265,8 +392,21 @@ impl<'a> Painter<'a> {
       }
       if (n.kind==.Input && id==tree.focused()) {
         start := para.caret(low);
+        if (singleLine && start.x+pad+1>box.width-pad) pad=box.width-pad-1-start.x;
         self.caret=Bounds.rect(box.x+pad+start.x,box.y+top+start.y,1,start.height).pixels();
         self.caret.xMax=self.caret.xMin+1;
+        if (!readOnly) {
+          // While composing, the candidate popup stays at the original
+          // insertion point even as the preedit caret advances.
+          self.imeArea=self.caret;
+          if (ime!=low) {
+            origin := para.caret(ime);
+            self.imeArea=Bounds.rect(box.x+pad+origin.x,box.y+top+origin.y,1,origin.height).pixels();
+            self.imeArea.xMax=self.imeArea.xMin+1;
+          }
+        }
+        if (preeditLength>0)
+          try highlight(&mut self.preedit,&para,box.x+pad,box.y+top,ime,ime+preeditLength);
         if (high>low) try highlight(&mut self.selection,&para,box.x+pad,box.y+top,low,high);
       }
       ranges[id]=try text(self.cache.append(&self.system,&para,box.x+pad,box.y+top));
@@ -463,9 +603,15 @@ pub fn paint(a: AllocRef,state: &mut Painter,scene: &mut Scene,tree: &Tree,runti
       try scene.submit(Primitive.ellipse(boxEdges,m.intersect(ContentMask.new(b)),g.Background.linear(135,0x22c55effU,0x0ea5e9ffU)));
       try scene.popLayer();
     }
+    if (item.kind==.Input) m=m.intersect(ContentMask.new(b.expanded(-1)));
     if (id == tree.focused()) {
       for (i: usize=0;i<state.selection.len();i++) try scene.submit(Primitive.quad(state.selection.asSlice()[i],m,0xb4d5feffU));
-      if (state.selection.len()==0 && state.caret.valid()) try scene.submit(Primitive.quad(state.caret,m,look.color));
+      if (state.selection.len()==0 && state.caret.valid() && state.caretOn()) try scene.submit(Primitive.quad(state.caret,m,look.color));
+      for (i: usize=0;i<state.preedit.len();i++) {
+        line := state.preedit.asSlice()[i];
+        line.yMin=line.yMax-1;
+        try scene.submit(Primitive.quad(snapped(line),m,look.color));
+      }
     }
     ink := state.ink[id];
     if (look.mark.end>look.mark.start) {

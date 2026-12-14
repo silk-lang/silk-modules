@@ -63,12 +63,8 @@ def main(path, mode=None):
             return reply
 
         def wait(phrase, present):
-            for _ in range(100):
-                text = command("snapshot")["text"]
-                if (phrase in text) == present:
-                    return
-                time.sleep(.025)
-            raise AssertionError((phrase, present, text))
+            reply = command("wait", name=phrase, exact=True, gone=not present, timeout=2500)
+            assert (reply["node"] is not None) == present and "waited" in reply, reply
 
         hello = command("hello", protocol=3)
         assert len(hello["roots"]) == 1
@@ -79,12 +75,19 @@ def main(path, mode=None):
         text = command("snapshot")["text"]
         assert "Add" in text and "DevTools" not in text and "element-" not in text
         assert command("query", testId="element-1")["count"] == 0
+        assert command("inspect", testId="draft")["node"]["name"] == "New todo"
+        assert command("query", testId="DRAFT")["count"] == 0
+        assert command("query", testId="RAF", exact=False)["count"] == 1
+        assert command("query", testId="footer")["count"] == 1
+        items = command("inspect", query={"testId": "items"})["node"]
+        assert items["role"] == "list"
+        assert command("query", within=items["id"], role="checkbox", name="Buy milk")["count"] == 1
         wait("Buy milk", True)
         add = dict(role="button", name="Add", exact=True)
         assert command("query", **add)["count"] == 1
         before = command("events")["next"]
         target = command("pick", **add)
-        command("click", **add)
+        command("click", query={"testId": "add"})
         wait("Task 4", True)
         history = command("events", since=before - 1)
         events = history["events"]
@@ -97,7 +100,7 @@ def main(path, mode=None):
         screenshot = command("screenshot")
         picture(screenshot)
         assert screenshot["width"] == hello["width"] and screenshot["height"] == hello["height"]
-        crop = command("screenshot", **add)
+        crop = command("screenshot", testId="add")
         picture(crop)
         assert crop["width"] == 57 and crop["height"] == 30, (crop["width"],crop["height"])
         thumb = command("screenshot", maxWidth=128)
@@ -154,6 +157,8 @@ def main(path, mode=None):
         wait("Task 5", False)
         command("click", **add)
         wait("Task 5", True)
+        command("click", testId="add", count=2)
+        wait("Task 7", True)
         print("Todo inspector passed query, click, filter, deletion and stable IDs across restore")
 
 

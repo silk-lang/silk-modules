@@ -1,0 +1,129 @@
+// A runner realm has its own job queue and no Node process, disk or
+// networking providers. All test code and jobs run inside the Vel VM.
+import silkjs as js { Bytecode, LexicalContext, VM, NativeHost, NativeCall, Value, undefined, boolean, number }
+import std.mem { AllocRef, AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text { eq, startsWith }
+import std.env
+import std.thread
+import std.io
+
+pub const HOST: str = "__testHost";
+pub owned struct Host {
+  a: AllocRef, jobs: Vec<Value>, at: usize, noBlock: bool,
+  pub ready: bool, pub complete: usize, pub failed: bool, pub collect: bool,
+}
+impl Host {
+  pub fn make(a: AllocRef, noBlock: bool) -> Self {
+    h: Self = { .a = a, .jobs = Vec<Value>.new(a), .noBlock = noBlock };
+    return h;
+  }
+  pub fn take(self: &mut Self) -> Value {
+    if (self.at == self.jobs.len()) return undefined();
+    result := self.jobs.asSlice()[self.at++];
+    if (self.at == self.jobs.len()) {
+      self.jobs.clear();
+      self.at = 0;
+    }
+    return result;
+  }
+}
+impl NativeHost for Host {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    op := vm.asText(args.arg(vm, 0));
+    value := args.arg(vm, 1);
+    if (startsWith(op, "b:")) {
+      name := try ByteBuf.fromStr(self.a, op[2..]);
+      return js.dispatch(self.a, vm, args, name.asStr());
+    }
+    if (eq(op, "ready")) self.ready = true;
+    else if (eq(op, "micro")) try self.jobs.push(value);
+    else if (eq(op, "take")) return .Ok(self.take());
+    else if (eq(op, "canBlock")) return .Ok(boolean(!self.noBlock));
+    else if (eq(op, "now")) return .Ok(number((f64)env.monotonicNs() / 1000000.0));
+    else if (eq(op, "sleep")) {
+      if (value.tag == .Number && value.number > 0 && value.number < 2147483648.0) thread.sleepMs((u64)value.number);
+    } else if (eq(op, "gc")) self.collect = true;
+    else if (eq(op, "print")) {
+      for (i: usize = 0; i < vm.size(value); i++) {
+        v := vm.valueAt(value, i);
+        if (i != 0) try vm.write(" ");
+        if (v.tag == .String) {
+          text := vm.asText(v);
+          if (eq(text, "Test262:AsyncTestComplete")) self.complete++;
+          if (startsWith(text, "Test262:AsyncTestFailure")) self.failed = true;
+          copy := try ByteBuf.fromStr(self.a, text);
+          try vm.write(copy.asStr());
+        } else {
+          out := ByteBuf.new(self.a);
+          try vm.formatValue(&mut out, v, false);
+          try vm.write(out.asStr());
+        }
+      }
+      try vm.write("\n");
+    } else if (eq(op, "detach")) {
+      if (vm.transferableBuffer(value))
+        try vm.resizeBuffer(value, 0, true);
+    } else if (eq(op, "eval")) {
+      source := try ByteBuf.fromStr(self.a, vm.asText(value));
+      p := match js.parse(self.a, source.asStr(), LexicalContext.script()) {
+        .Ok(v) => v, .Err(_) => {
+          vm.fault = .SyntaxError;
+          return .Ok(undefined());
+        },
+      };
+      return vm.compileDebug(&p, js.NO_NODE, 0);
+    } else if (eq(op, "range")) {
+      end := args.arg(vm, 2);
+      if (value.tag != .Number || end.tag != .Number || !(value.number >= 0 && value.number < 1114112 && end.number > 0))
+        return vm.string("");
+      text := ByteBuf.new(self.a);
+      limit := end.number >= 1114112.0 ? 1114112U : (u32)end.number;
+      for (i: u32 = (u32)value.number; i < limit; i++) {
+        chars: [6]u8 = {};
+        n := js.encode(i, chars);
+        try text.pushBytes(chars[..n]);
+      }
+      return vm.string(text.asStr());
+    }
+    return .Ok(undefined());
+  }
+}
+
+// Build once for the invocation. Each execution restores independent mutable
+// storage from the immutable image, so no globals leak across variants.
+pub fn build(a: AllocRef) -> Result<Bytecode, AllocError> {
+  code := try ByteBuf.fromStr(a,
+    "const native=globalThis.__testHost;\n"
+    "const queueMicrotask=fn=>native('micro',fn);globalThis.queueMicrotask=queueMicrotask;\n"
+    "globalThis.__testString=value=>String(value);\n"
+    "globalThis.print=(...items)=>native('print',items);\n");
+  try js.bootstrapPromises(&mut code);
+  try js.bootstrap(&mut code);
+  try code.pushStr(
+    "globalThis.Function=function Function(...parts){"
+    "const body=parts.length?String(parts.pop()):'';"
+    "return native('eval','(function anonymous('+parts.join(',')+') {\\n'+body+'\\n})')()};\n"
+    "Function.prototype.call=Function.call;Function.prototype.bind=Function.bind;Function.prototype.apply=Function.apply;\n"
+    "globalThis.Atomics={wait(view,index,value,timeout){"
+    "if(!native('canBlock'))throw new TypeError('cannot block');"
+    "if(!(view instanceof Int32Array||view instanceof BigInt64Array))throw new TypeError('invalid array');"
+    "if(index<0||index>=view.length)throw new RangeError('invalid index');"
+    "if(view[index]!==value)return 'not-equal';"
+    "if(!(timeout>=0&&timeout<2147483648))throw new Error('unbounded wait requires agents');"
+    "native('sleep',timeout);return 'timed-out'}};\n"
+    "globalThis.$262={global:globalThis,evalScript(s){return native('eval',String(s))()},"
+    "gc(){native('gc')},detachArrayBuffer(b){if(b instanceof ArrayBuffer)native('detach',b)},"
+    "codePointRange(a,b){return native('range',a>>>0,b>>>0)},"
+    "agent:{sleep(ms){native('sleep',ms)},monotonicNow(){return native('now')}}};\n");
+  parser := match js.parse(a, code.asStr(), LexicalContext.moduleSource()) {
+    .Ok(v) => v, .Err(e) => {
+      io.eprintln(e.message());
+      return .Err(.InvalidLayout);
+    },
+  };
+  program := Bytecode.bundle(a);
+  try program.addModule("test262:host", &parser);
+  return .Ok(program);
+}

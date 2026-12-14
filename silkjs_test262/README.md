@@ -1,0 +1,47 @@
+# Test262 runner
+
+The standalone Vel command ports the selection, metadata, execution and reporting paths in SilkJS's `run_test262.silk`. It depends on the local [silkjs](../silkjs) package. Test execution uses that package's parser, bytecode linker, VM, promise operations and typed array host. The runner needs no Node executable or QuickJS library.
+
+## Run
+
+Build from this directory and point the binary at a Test262 checkout.
+
+```sh
+vel build --backend=direct -O3
+runner="$PWD/.vel-cache/out/run-test262"
+"$runner" -q -T 1 -n -v -a -f /path/to/test262/test/language/expressions/addition/S11.6.1_A2.1_T1.js
+"$runner" -q -T 2 -n -v -d /path/to/test262/test/language/expressions/addition
+"$runner" -N prepared-script.js
+```
+
+Use `-c` for configuration files, `-x` for exclusion lists, `-e` for an existing known-error file, `-E` to rerun only its entries, and `-u` to replace that file. List and configuration paths are relative to their containing files. Numeric ordering uses exact path bytes to break ties. Serial execution supports `-r -` and `-r filename` for the detailed report. Use `-v` in automation. The upstream exit status without verbose error accounting can be zero even when a suite reports failures. Prepared scripts use `-N` or `--test262-harness` and omit the test harness.
+
+Each worker caches its most recent compiled harness. It compares include bytes in order and forks unlinked bytecode into a separate allocator per strict or sloppy variant. Every variant starts with fresh globals and a private queue of promise jobs. The worker count can be set with `-T` or `-j`. Set `SILK_TEST262_LEDGER=1` to report worker and runtime counts plus any allocations remaining after variant teardown. The `-m` tables measure VM object counts and requested bytes. They exclude the shared runner configuration and cached harnesses.
+
+## Verify
+
+```sh
+for backend in direct llvm; do
+  vel build --backend="$backend" -O3
+  python3 check.py .vel-cache/out/run-test262
+done
+```
+
+Pass `--test262 /path/to/test262` to also run six arithmetic scripts against the checkout's original harness. The corpus revision used for this sample was `d53ebc8b1931d9f1541e43d59650776e4b766248`. Adding `--baseline /path/to/earlier-runner` measures alternating pairs of 180 variants per process. This comparison measures repeated use of one harness.
+
+The upstream process acceptance suite uses an independently built reference. Set `quickjs` to a checkout of [bellard/quickjs at 7d1c13c5](https://github.com/bellard/quickjs/tree/7d1c13c5d8f8c6b32893786ed35cdcebd88194d2). The published release with the same date has different CLI behavior.
+
+```sh
+make -C "$quickjs" run-test262
+engine=../../modules/silkjs/modules/engine
+for backend in direct llvm; do
+  vel build --backend="$backend" -O3
+  python3 "$engine/scripts/verify_test262_runner.py" \
+    --source "$quickjs" --reference "$quickjs/run-test262" \
+    --native .vel-cache/out/run-test262 --output ".vel-cache/verify-$backend"
+done
+```
+
+The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Full Test262 conformance remains open. For example, the pinned `Array.prototype.join` length descriptor test still fails an own-property assertion. The VM has partial built-in descriptors and synchronous await hooks. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, and agent timing. Separate realms, HTMLDDA, agent threads, cross-agent broadcasts and blocking atomics remain incomplete.
+
+The command follows QuickJS's runner interface and help text. See [LICENSE.quickjs](LICENSE.quickjs).

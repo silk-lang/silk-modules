@@ -5,7 +5,7 @@ This package adapts [ui-tree-demo](https://github.com/silk-lang/modules/tree/f87
 | Mode | Interaction |
 |---|---|
 | Default | The inbox scrolls, including its nested scroll region. Click New to add and reveal a message. Archive removes the selected message. Tab, Shift+Tab, Enter and Space work on the buttons and messages. |
-| `--editor` | Select text by dragging. Type, use the clipboard, edit multiple lines, undo and redo. The last field is read-only. |
+| `--editor` | Click or drag to select. Double-click for words, triple-click for lines, or Shift-click to extend. Up, Down, Home and End follow wrapped lines. Try the clipboard, undo and redo. Tab selects the next field's text. The last field is read-only. |
 | `--cards`, `--form` | Display the two other browser fixtures, including SVG icons, a photo, clipping, chart paths and rounded dashed edges. |
 | `--counter` | Activate the focusable counter to change Click me to Clicked. |
 | `--list` | Scroll a million uniform rows. |

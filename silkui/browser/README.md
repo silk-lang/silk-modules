@@ -26,7 +26,7 @@ done
 
 The [fixture builder](fixtures.vel) uses block and flex styles for all four trees. The [painter](scene.vel) measures intrinsic text widths with Noto Sans, resolves the available space and reflows constrained paragraphs. The same paragraphs drive painting. The highlighted phrase wraps with its body text, with padding and rounded corners at the two ends. This case supports a single left-to-right decoration. The browser guest uses a preset selection and wheel event. The [native demo](../demo/) handles interactive editing.
 
-[Layout tests](layout_tests.vel) resize each retained tree, check a narrow and wide card body, replace text and remove and reuse an inbox row. The browser snapshots keep the original viewport dimensions for comparison.
+[Layout tests](layout_tests.vel) resize each retained tree, check a narrow and wide card body, replace text and remove and reuse an inbox row. The [editing tests](editing_tests.vel) use glyph coordinates from the same bundled fonts to exercise selection, wrapped-line movement, clipboard requests, composition, graphemes, grouped undo, caret blink timing and horizontal scrolling. They compare every CPU pixel of an edited frame with a freshly constructed tree, then verify that cancelling a composition restores the previous pixels. The browser snapshots keep the original viewport dimensions for comparison.
 
 The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader.
 

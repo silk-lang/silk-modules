@@ -14,6 +14,9 @@ The native form parser splits and decodes all entries in one call, preserving
 order and duplicate keys. `searchParams` stays linked when a URL's search or
 href changes.
 
+The [Blob provider](../silkjs_blob/) installs `URL.createObjectURL` and
+`URL.revokeObjectURL` alongside `node:buffer` resolution.
+
 Filesystem operations accept file URL objects, including promise and callback
 forms. Path conversion and module metadata share the engine's path escaping
 rules. The file operation still passes through mount and capability checks.
@@ -59,5 +62,5 @@ baseline is the initial Vel URL port using the generic URI resolver.
 | Standalone form parsing and lookup | 207.79 | 69.59 | 143.03 | 71.65 |
 
 Full WHATWG conformance, Windows drive and UNC edge cases, URLPattern,
-object URL registration and exact legacy Url formatting remain open.
+and exact legacy Url formatting remain open.
 File I/O tests target POSIX hosts.

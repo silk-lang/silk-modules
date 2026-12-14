@@ -2,7 +2,7 @@
 
 Use `codec.sniff(data)` to distinguish PNG, JPEG and unknown signatures. See [JPEG decoding and metadata](JPEG.md) and [color management and orientation](COLOR.md). `codec.orient(width, height, orientation, src, dst)` applies all eight EXIF orientations to disjoint packed pixel buffers. Unknown values copy the original. Orientations 5–8 exchange width and height.
 
-Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec/) and [JPEG](../jpeg/) and [sRGB decoding](../image_codec/). The original direct-file and workspace APIs remain available.
+Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec/), [JPEG](../jpeg/) and [sRGB decoding](../image_codec/). The original direct-file and workspace APIs remain available.
 
 ## Raw PNG
 
@@ -39,4 +39,6 @@ Supply exactly `info.pixelCount` words and a separate workspace of `info.scratch
 
 ## Verification
 
-Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed inputs including invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
+Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed images plus every strict prefix of another image. These include invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
+
+Run `python3 codec/check_vectors.py ../modules` from the repository root to compare each embedded input, expected pixel and dimension with the pinned Silk files. The script also loads the original profile-size limit case from the Silk checkout and runs all 33 valid and 29 invalid cases with allocation checks under both optimized backends. Set `--vel /path/to/vel` to choose a compiler. See [codec tests by upstream file](UPSTREAM.md).

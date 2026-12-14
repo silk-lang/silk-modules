@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core, layout, variation, AAT and metrics dumps with the corresponding Silk fields.
+"""Compare Vel directory, core, layout, variation, AAT, CFF, model and metrics dumps with the corresponding Silk fields.
 
 The default mode checks frozen hashes of outputs projected by the Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
-The comparison covers the v1 through v5 fields plus the vertical metrics tables.
-CFF and model APIs introduced after v5 remain outside this comparison.
+The comparison covers the v1 through v7 fields plus the vertical metrics tables.
+Tables and source selection introduced after v7 remain outside this comparison.
 """
 import argparse
 import hashlib
@@ -167,13 +167,16 @@ VARIATIONS = re.compile(
 AAT = re.compile(
     rb'^font\[\d+\]\.(?:morx|mort|kerx|trak|ankr|feat|ltag|morxKinds|mortKinds|kerxKinds|'
     rb'kernKinds|trakValues|ankrPoints|featSettings|ltagStrings)[.\[]')
+CFF = re.compile(rb'^font\[\d+\]\.CFF2?\.')
+MODEL = re.compile(rb'^font\[\d+\]\.model\.')
 NODE = re.compile(rb'\.(node|ref)=(\d+)\n$')
 
 
 class GraphDump:
     """Relocate graph IDs around tables added between VORG and glyfLoca after each version."""
     def __init__(self, version, scope):
-        self.data = bytearray(f'font-dump.version={version}\ndump.scope={scope}-tables\n'.encode())
+        scope = 'model-apis' if version == 7 else scope+'-tables'
+        self.data = bytearray(f'font-dump.version={version}\ndump.scope={scope}\n'.encode())
         self.nodes = {}
 
     def add(self, line):
@@ -231,7 +234,7 @@ class Core:
         self.data.extend(line)
 
 
-def profiles(reference, path):
+def profiles(reference, path, include_cff=False):
     with tempfile.TemporaryFile() as output:
         subprocess.run([reference,path],stdout=output,check=True,timeout=120)
         output.seek(0)
@@ -241,7 +244,7 @@ def profiles(reference, path):
         metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
         core = Core()
         variations = GraphDump(4,'variation')
-        aat = GraphDump(5,'aat')
+        aat = GraphDump(6,'cff') if include_cff else GraphDump(5,'aat')
         layout = bytearray(b'font-dump.version=3\ndump.scope=layout-tables\n')
         for line in output:
             if not line.endswith(b'\n') or b'=traversal-limit' in line:
@@ -269,19 +272,59 @@ def profiles(reference, path):
                 elif VARIATIONS.match(line):
                     variations.add(line)
                     aat.add(line)
-                elif AAT.match(line):
+                elif AAT.match(line) or include_cff and CFF.match(line):
                     aat.add(line)
         if b'file.length=' not in directory:
             raise ValueError(f'{path.name}: missing length')
         return directory, metrics, core.data, layout, variations.data, aat.data
 
 
-def build_reference(src, temp):
+def model_profile(reference, path, refresh):
+    """Format 7 queries the base outlines, before bitmap and color selection."""
+    dump = GraphDump(7,'model')
+    with tempfile.TemporaryFile() as output:
+        subprocess.run([reference,path],stdout=output,check=True,timeout=120)
+        output.seek(0)
+        if output.readline() != b'font-dump.version=9\n' or output.readline() != b'dump.scope=all\n':
+            raise ValueError(f'{path.name}: expected Silk dump format 9')
+        for line in output:
+            if not line.endswith(b'\n') or b'=traversal-limit' in line:
+                raise ValueError(f'{path.name}: incomplete Silk dump')
+            if MODEL.match(line):
+                if b'.sourceOrders[' in line or b'.bitmapSizes[' in line:
+                    continue
+                if line.endswith(b'.extentsSourceOrder=default\n'):
+                    if path.name in ('Sbix.ttf','Cbdt.ttf','ColrV0.ttf','ColrV1.ttf'):
+                        if refresh:
+                            raise ValueError('use --build-reference to select the format 7 source order')
+                        print(f'{path.name}: checking frozen base-outline digest for format 7')
+                        return None
+                    line = line.replace(b'=default\n',b'=base-outlines\n')
+                dump.add(line)
+            elif any(pattern.match(line) for pattern in (DIRECTORY,CORE,LAYOUT,VARIATIONS,AAT,CFF)):
+                dump.add(line)
+    if b'.model.glyphProbeLimit=' not in dump.data:
+        raise ValueError(f'{path.name}: missing model observations')
+    return dump.data
+
+
+def build_reference(src, temp, base_outlines=False):
     for pkg in ('modules/types','modules/parse','font-parse-test-harness'):
         (temp/pkg).mkdir(parents=True)
         shutil.copyfile(src/pkg/'silk.toml', temp/pkg/'silk.toml')
         shutil.copytree(src/pkg/'src',temp/pkg/'src')
     harness = temp/'font-parse-test-harness'
+    if base_outlines:
+        # The pinned v9 executable has no source order switch. Use the
+        # upstream public API in the temporary driver to request v7 metrics.
+        extension = harness/'src/extensions_model.silk'
+        text = extension.read_text()
+        original = 'let metrics = metricView(&view, coords)'
+        selected = 'let metrics = GlyphMetrics.withExtentsSourceOrder(metricView(&view, coords), GlyphSourceOrder.baseOutlines())'
+        if text.count(original) != 1:
+            raise ValueError('expected the pinned Silk model driver')
+        extension.write_text(text.replace(original,selected).replace(
+            '"extentsSourceOrder", "default"', '"extentsSourceOrder", "base-outlines"'))
     subprocess.run([os.environ.get('SILKC','silkc'),'build','--ignore-silk-version'],cwd=harness,check=True)
     reference, = (harness/'build').glob('*/dev/font-parse-test-harness')
     return reference
@@ -431,12 +474,37 @@ def source_variations(source):
         yield f'source-{start:04d}.ttc', collection(cases[start:start+96])
 
 
-def probe_dumps(temp, tools, reference, manifest, groups, flag, profile):
+def model_fixtures(source):
+    """Read the standard small OpenType cases from the original model suite."""
+    path = source/'modules/parse/src/generated_model_fixtures.silk'
+    fonts = dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"',path.read_text(),re.S))
+    for name in ('hvarNames','notoSansJp','ahem','negativeVarAdvances','verticalCff2',
+                 'namesOnly','materialSymbols','mplusVertical','glyfComponents','amstelvar',
+                 'cmap12Font','cmap14Font','cmapSymbolFont','cmap6Font','vazirmatn','vorgFont','tinos'):
+        yield name, bytes.fromhex(fonts[name].replace('\\x',''))
+
+
+def cff_fixtures(vel, temp):
+    dest = temp/'cff'
+    subprocess.run([vel, 'task', 'generate-cff', dest], cwd=ROOT/'fonts/maintenance', check=True)
+    paths = sorted(dest.glob('*.otf'))
+    if len(paths) != 78:
+        raise ValueError(f'expected the 78 CFF fixtures, received {len(paths)}')
+    for path in itertools.chain(sorted((ROOT/'fonts/fixtures').glob('*.otf')), paths):
+        yield path.name, path.read_bytes()
+
+
+def probe_dumps(temp, tools, reference, manifest, groups, flag, profile, refresh=False):
     lines = 0
     for name, data in groups:
         path = temp/name
         path.write_bytes(data)
-        expected = profiles(reference,path)[profile] if reference else None
+        expected = None
+        if reference:
+            if flag == '--model':
+                expected = model_profile(reference,path,refresh)
+            else:
+                expected = profiles(reference,path,flag=='--cff')[profile]
         for exe in tools:
             actual = subprocess.run([exe,flag,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
             if expected is None:
@@ -454,13 +522,13 @@ def probe_dumps(temp, tools, reference, manifest, groups, flag, profile):
 def compare(args, temp):
     reference = args.reference
     if args.build_reference:
-        reference = build_reference(args.build_reference, temp)
+        reference = build_reference(args.build_reference, temp, not args.cff_only)
     tools = []
     backends = ('direct','llvm') if args.backend == 'both' else (args.backend,)
     for backend in backends:
         exe = temp/backend
         subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
-        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
+        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--cff'],2),(['--model'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
         if Path('/dev/full').exists():
@@ -469,6 +537,38 @@ def compare(args, temp):
                     if subprocess.run([exe,arg],stdout=full,stderr=subprocess.PIPE,timeout=5).returncode != 2:
                         raise ValueError(f'{backend}: write failure was not reported for {arg}')
         tools.append(exe)
+    if not args.cff_only:
+        models = []
+        fonts = sorted((ROOT/'fonts/fixtures').glob('*.[ot]tf'))
+        groups = ((f.name,f.read_bytes()) for f in fonts)
+        total = probe_dumps(temp,tools,reference,models,groups,'--model',None,args.refresh)
+        frozen = HERE/'model.sha256'
+        if args.refresh:
+            frozen.write_text(''.join(models))
+        elif ''.join(models) != frozen.read_text():
+            raise ValueError('Model fixture hashes changed')
+        print(f'{len(models)} model fixtures, {total} lines per backend, {", ".join(backends)} passed')
+        if args.model_source:
+            extra = []
+            total = probe_dumps(temp,tools,reference,extra,model_fixtures(args.model_source),'--model',None,args.refresh)
+            frozen = HERE/'model-source.sha256'
+            if args.refresh:
+                frozen.write_text(''.join(extra))
+            elif ''.join(extra) != frozen.read_text():
+                raise ValueError('Model source fixture hashes changed')
+            print(f'{len(extra)} model source fixtures, {total} lines per backend passed')
+        if args.model_only:
+            return
+    cff = []
+    total = probe_dumps(temp,tools,reference,cff,cff_fixtures(args.vel,temp),'--cff',5)
+    frozen = HERE/'cff.sha256'
+    if args.refresh:
+        frozen.write_text(''.join(cff))
+    elif ''.join(cff) != frozen.read_text():
+        raise ValueError('CFF fixture hashes changed')
+    print(f'{len(cff)} CFF fixtures, {total} lines per backend, {", ".join(backends)} passed')
+    if args.cff_only:
+        return
     manifest = []
     flags = ('directory','metrics','tables','layout','variations','aat')
     lines = [0]*len(flags)
@@ -518,6 +618,10 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')
     group.add_argument('--build-reference',type=Path,metavar='FONTS',help='path to modules/lib/fonts')
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument('--model-only',action='store_true',help='check format 7 on the bundled TTF and OTF fonts')
+    only.add_argument('--cff-only',action='store_true',help='check format 6 on bundled OTF and official CFF/CFF2 fixtures')
+    parser.add_argument('--model-source',type=Path,metavar='FONTS',help='check 17 model fixtures in modules/lib/fonts')
     parser.add_argument('--variation-source',type=Path,metavar='FONTS',help='test prefix probes from the pinned modules/lib/fonts source')
     parser.add_argument('--refresh',action='store_true',help='refresh projected hashes after exact Silk comparisons')
     args = parser.parse_args()

@@ -2,7 +2,9 @@
 // box and fragment lists follow the final tree's display order.
 import modules { layout }
 import std.math.single { ceil }
-import std.collections { Vec }
+import std.collections { Vec, ByteBuf }
+import std.json { JsonDoc }
+import std.mem.layout { AllocError }
 import state { Model, Source }
 extern fn printf(fmt: *const char, ...) -> i32;
 
@@ -110,6 +112,13 @@ fn limit(row: &mut Source, probe: bool) {
   row.y = clamp(row.y, r.y - pad.y, bottom(r) - bottom(pad));
 }
 
+fn fragment(origin: layout.Rect, bounds: layout.Rect) -> layout.Rect {
+  r := bounds;
+  r.x += origin.x;
+  r.y += origin.y;
+  return r;
+}
+
 fn collect(m: &mut Model, t: &mut layout.Tree, probe: bool) -> layout.Rect {
   viewport: layout.Rect = { 0, 0, m.width, m.height };
   rows := m.nodes.asMutSlice();
@@ -138,6 +147,10 @@ fn collect(m: &mut Model, t: &mut layout.Tree, probe: bool) -> layout.Rect {
     if (row.x != 0 || row.y != 0) { _ := t.setScroll(row.slot, 0, 0); }
     row.bounds = t.sourceBounds(row.slot);
     row.content = t.contentBounds(row.slot);
+    if (row.atomic) {
+      row.bounds = fragment(row.content, m.units.asSlice()[row.start].rect);
+      row.content = row.bounds;
+    }
     if (!probe) {
       if let .Some(baselines) = t.baselineOffsets(row.slot) {
         row.hasFirstBaseline = true;
@@ -203,17 +216,18 @@ fn collect(m: &mut Model, t: &mut layout.Tree, probe: bool) -> layout.Rect {
     row := &mut rows[m.order.asSlice()[i]];
     if (!row.visible) continue;
     b := t.sourceBounds(row.slot);
+    if (row.atomic) b = fragment(b, m.units.asSlice()[row.start].rect);
     row.overflow.x += b.x - row.bounds.x;
     row.overflow.y += b.y - row.bounds.y;
     row.bounds = b;
-    row.content = t.contentBounds(row.slot);
+    row.content = row.atomic ? b : t.contentBounds(row.slot);
   }
   return viewport;
 }
 // Recompute from specified styles after edits. A newly reserved gutter
 // can make the opposite axis overflow, so probe again after each change.
 pub fn compute(m: &mut Model, t: &mut layout.Tree) -> bool {
-  if (!m.withBars) return t.computeWithTracks(m.width, m.height, m.tracks.asSlice()[..m.used]);
+  if (!m.withBars) return m.compute(t);
   for (i: usize = 0; i < m.order.len(); i++) {
     row := &mut m.nodes.asMutSlice()[m.order.asSlice()[i]];
     if (row.bars.horizontal || row.bars.vertical || row.bars.left > 0 || row.bars.right > 0)
@@ -221,7 +235,7 @@ pub fn compute(m: &mut Model, t: &mut layout.Tree) -> bool {
     row.bars = {};
   }
   for (pass: usize = 0; pass < layout.MAX_DEPTH + 3; pass++) {
-    if (!t.computeWithTracks(m.width, m.height, m.tracks.asSlice()[..m.used])) return false;
+    if (!m.compute(t)) return false;
     _ := collect(m, t, true);
     changed := false;
     for (i: usize = 0; i < m.order.len(); i++) {
@@ -229,7 +243,9 @@ pub fn compute(m: &mut Model, t: &mut layout.Tree) -> bool {
       if (!row.visible || row.natural) continue;
       w := row.content.width + row.bars.left + row.bars.right;
       h := row.content.height + row.bars.top + row.bars.bottom;
-      if (row.bars.resolve(&m.host, &row.style, w, h,
+      style := row.style;
+      if (m.axes.vertical) style.direction = .Ltr;
+      if (row.bars.resolve(&m.host, &style, w, h,
           row.overflow.width > row.padded.width, row.overflow.height > row.padded.height)) {
         if (!t.setStyle(row.slot, row.bars.reserve(&row.style))) return false;
         changed = true;
@@ -315,7 +331,46 @@ fn content(n: &Source) {
   emit(",\"contentRect\":");
   rect(r);
 }
-pub fn write(m: &mut Model, t: &mut layout.Tree) {
+fn textSource(t: &layout.Tree, d: &JsonDoc, buf: &mut ByteBuf, n: &Source, rows: &[Source], units: &[layout.InlineUnit]) -> Result<bool, AllocError> {
+  buf.clear();
+  if let .Err(_) = d.stringify(n.textId, buf) { return .Err(.OutOfMemory); }
+  any := false;
+  bounds: layout.Rect = {};
+  id := NONE;
+  if (n.leader < rows.len && rows[n.leader].visible) {
+    id = rows[n.leader].boxId;
+    for (i := n.start; i < n.end; i++) {
+      if (!units[i].fragment) continue;
+      r := fragment(t.contentBounds(rows[n.leader].slot), units[i].rect);
+      if (any) include(&mut bounds, r);
+      else bounds = r;
+      any = true;
+    }
+  }
+  row := *n;
+  row.bounds = bounds;
+  row.visible = any;
+  geometry(&row, rows);
+  emit(",\"kind\":\"text\",\"text\":");
+  emit(buf.asStr());
+  emit(",\"firstBox\":");
+  index(id);
+  emit(",\"rects\":[");
+  if (any) {
+    comma := false;
+    for (i := n.start; i < n.end; i++) {
+      if (!units[i].fragment) continue;
+      if (comma) emit(",");
+      r := fragment(t.contentBounds(rows[n.leader].slot), units[i].rect);
+      rect(r);
+      comma = true;
+    }
+  }
+  emit("]}");
+  return .Ok(true);
+}
+
+pub fn write(m: &mut Model, t: &mut layout.Tree, d: &JsonDoc, buf: &mut ByteBuf) -> Result<bool, AllocError> {
   // A prior scrollbar probe may have visited boxes that an edit removed.
   if (m.withBars) {
     for (i: usize = 0; i < m.nodes.len(); i++) {
@@ -329,11 +384,30 @@ pub fn write(m: &mut Model, t: &mut layout.Tree) {
     }
   }
   viewport := collect(m, t, false);
+  if (m.axes.vertical) {
+    root := t.sourceBounds(0);
+    w := viewport.width;
+    viewport.width = viewport.height;
+    viewport.height = w;
+    for (i: usize = 0; i < m.nodes.len(); i++) {
+      row := &mut m.nodes.asMutSlice()[i];
+      if (!row.visible) continue;
+      row.bounds = m.axes.physical(root, row.bounds);
+      row.content = m.axes.physical(root, row.content);
+      row.overflow = m.axes.physical(root, row.overflow);
+      row.bars = m.axes.gutters(row.bars);
+      m.axes.physicalScroll(&mut row.x, &mut row.y);
+    }
+  }
   rows := m.nodes.asSlice();
   emit("{\"schemaVersion\":4,\"sources\":[");
   for (i: usize = 0; i < rows.len; i++) {
     if (i != 0) emit(",");
     n := &rows[i];
+    if (n.text) {
+      try textSource(t, d, buf, n, rows, m.units.asSlice());
+      continue;
+    }
     geometry(n, rows);
     emit(",\"kind\":\"element\",\"firstBox\":");
     index(n.boxId);
@@ -403,4 +477,5 @@ pub fn write(m: &mut Model, t: &mut layout.Tree) {
   emit("],\"texts\":[],\"viewportOverflow\":");
   rect(viewport);
   emit("}\n");
+  return .Ok(true);
 }

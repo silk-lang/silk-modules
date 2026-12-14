@@ -69,7 +69,12 @@ serialization. Exit 2 indicates unsupported or invalid input.
 Nodes use stable zero-based source IDs. Parents must precede their children.
 A `display: contents` node retains its source ID and promotes its child boxes
 to the nearest ancestor box. Switching to or from `contents` rebuilds those
-links. A hidden subtree generates no boxes.
+links. A `display: none` subtree generates no boxes. Flex and grid items use block
+outer display and ignore floats and clearance. A grid item with
+`visibility: collapse` still occupies its grid cell.
+The root `writingMode` can be `horizontal-tb`, `vertical-rl`, `vertical-lr`,
+`sideways-rl` or `sideways-lr`. A tree uses the same mode throughout.
+Input sizes, scroll offsets, gutters and output geometry use physical axes.
 Supported inputs include block, flex and grid boxes, dimensions in px or
 `{"length": 5, "percent": 0.25}`, grid tracks, fixed intrinsic measurements,
 natural dimensions and used scroll offsets. Grid templates accept bracketed
@@ -100,19 +105,27 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 478 of 1,027 upstream spec and browser inputs.
-All 478 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 269 match and 441 are
-unsupported. Live Chromium comparisons match 197 of 317 fixtures, differ for
-one and exclude 119. For `grid-absolute-static-fixed-content`, the same input
+The current native adapter accepts 611 of 1,027 upstream spec and browser inputs.
+All 611 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 360 match and 350 are
+unsupported. Live Chromium comparisons match 244 of 317 fixtures, differ for
+one and exclude 72. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with a child of the requested size.
-Resource fixtures and custom baselines need an independent browser
-representation and remain excluded.
+Image comparisons decode inline SVG images with the supplied dimensions and
+viewBox. Browser text comparisons calibrate monospace advances to half an em
+using an independent sample and read each text node with a DOM Range.
+Custom text baselines still need an independent browser representation.
 
-The harness emits one box and one fragment per visible element. It does not
-implement text profiles, inline splitting, fragmentation, subgrid or non-horizontal writing modes. Natural and
+A source with `text` uses the ancestor's one-based `fontKey` in `fonts`.
+Adjacent text sources share a measured line layout. The adapter accepts
+ASCII and directional marks, tabs, line breaks, text indentation, alignment
+and justification. Fixed inline-block leaves can participate in a text run.
+The source `rects` array reports separate line fragments. The box and
+fragment arrays still describe the generated container, without individually
+shaped text records. Nested inline splitting, general bidi handling,
+fragmentation, subgrid and mixed writing modes are incomplete. Natural and
 measured content have simplified sizing. Baselines, scrollable overflow,
 absolute placement, margin collapse and intrinsic sizing remain incomplete.
 The CLI inherits the layout engine's bounds on depth and grid tracks.

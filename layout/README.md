@@ -37,7 +37,7 @@ Check the boolean result of each compute before reading geometry. `sourceBounds(
 
 ## Supported layout
 
-- Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining margin collapse across siblings, empty boxes and parent edges, horizontal auto margins and aspect ratios. Atomic inline blocks, flex and grid boxes wrap at box boundaries and align their baselines. Relative, absolute, fixed and sticky positioning support physical insets.
+- Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining margin collapse across siblings, empty boxes and parent edges, horizontal auto margins and aspect ratios. Atomic inline blocks, flex and grid boxes wrap at box boundaries and align their baselines. Set `verticalAlign` to `Top` or `Bottom` for edge alignment, or set `baselineShift` in CSS pixels. Relative, absolute, fixed and sticky positioning support physical insets.
 - Flexbox supports row and column directions, RTL, order, reversal, multiline wrapping, gaps, automatic minimums, auto margins, first and last baseline groups and alignment. The flexible length algorithm repeatedly freezes clamped items and redistributes remaining space with scaled shrink weights and fractional factors.
 - Grid supports row and column flow, dense or sparse packing, explicit placement, spans, gaps, fixed, percent, auto, fractional and pixel-minimum flexible tracks. Linear row-major placement with fixed column counts supports up to 1,024 rows and 64 columns. The occupancy map for explicit placements, spans, column flow and collapsed tracks supports up to 64 tracks per axis including implicit tracks. Invalid spans, out-of-range templates and overflow of the occupancy map make the compute fail.
 
@@ -70,15 +70,61 @@ The CSS bridge supports `scrollbar-width` and `scrollbar-gutter`. The
 
 Block boxes align in-flow children as a group with `alignContent`. Center and end alignment on overflow default to safe alignment for regular blocks and unsafe alignment in scroll containers. Override this with `alignContentSafety` set to `OverflowAlignment.Safe` or `Unsafe`. The CSS adapter accepts `overflow`, `overflow-x`, `overflow-y` and `safe` or `unsafe` alignment prefixes. Scrollable flex items use a zero automatic minimum in the main axis.
 
+## Writing modes
+
+For a tree with one writing mode, use `WritingAxes.make(WritingMode.VerticalRl)`
+or parse the CSS `writing-mode` with `WritingAxes.parse`. Both vertical and
+sideways modes are available. Convert each physical style with `axes.logical`.
+The engine lays out inline distances on x and block distances on y.
+Column and row tracks already use these logical axes.
+
+For a vertical tree, call `axes.root(&logicalRoot, viewportWidth)` to resolve
+root edge percentages against the horizontal viewport. Use
+`tree.compute(viewportHeight, viewportWidth)` and convert results with
+`axes.physical(tree.sourceBounds(0), tree.sourceBounds(id))`.
+`logicalScroll`, `physicalScroll`, `metrics` and `gutters` handle the same
+axis conversion for host scrolling. [The harness](harness/state.vel) shows
+the conversions for retained updates, measurement and grid placement.
+Mixed writing modes within a tree and vertical text shaping remain unsupported.
+
 ## Text and CSS
+
+For an image leaf, start with `size := NaturalSize.unknown()` and set
+`size.width` or `size.height` to `.Some(pixels)` when available. Missing
+dimensions use `.None`, which is distinct from a known zero. The optional
+`size.aspectRatio` gives width divided by height. Call
+`tree.setNaturalSize(id, size)` to retain these values across style updates.
+If there is no size or ratio, the default object size is 300 × 150 CSS
+pixels. A natural ratio applies to the content box. An authored ratio follows
+`boxSizing`, and `aspectRatioAuto` prefers an available natural ratio.
+The CSS bridge accepts `aspect-ratio: auto 3 / 2` for a 3:2 fallback.
 
 A measured leaf accepts a `Measurement` containing min-content width, max-content width, height and first baseline in pixels. To reflow text at its final width, supply a `TextRun` through `tree.setText(id, descriptor)` and pass the associated `TextToken` slice to `tree.computeWithText(width, height, tokens)`. Descriptors use zero-based token offsets and counts. Use `computeWithContent(width, height, tracks, tokens)` when both inputs are present. External slices may change in place, so these calls invalidate cached results when a slice is nonempty.
 
 [The integration example](../integration/tests.vel) parses declarations with `css.box.style`, shapes a real font with `fonts.shape`, converts glyph clusters with `layout.shaping.tokens` and verifies two viewport widths using the same advances. A renderer can call `nextLine` on a run's token slice, using the returned half-open token range and continuing at `line.next`. Tokens preserve source byte offsets. The line fitter collapses spaces and supports explicit soft and hard breaks, unwrapped text, emergency wrapping and anywhere wrapping. The optional font adapter treats ASCII hyphens as soft opportunities and can preserve line feeds. Multiple glyphs with the same byte cluster stay together.
 
+For adjacent text sources, use [InlineProfile](profile.vel). Supply one
+`InlineUnit` per cluster with its shaped `advance`, `source` and `kind`.
+Set `lineHeight`, `baseline`, `spaceWidth` and `tabWidth` in pixels.
+`profile.measure(units)` normalizes whitespace across source boundaries
+and returns intrinsic widths and the unwrapped height. Call
+`profile.layout(units, width)` to get the wrapped height. Units marked
+`fragment` contain the resulting source rectangles in line-local flow
+coordinates. Resize by repeating `layout` on the same storage. Measure
+again after changing input units, metrics or whitespace policy.
+
+Profiles support hanging and per-line indentation, explicit breaks,
+preserved spaces, tabs, alignment and inter-word or inter-character
+justification. A fixed-size `Atomic` unit uses its supplied height as
+its baseline. The RTL option handles reversed placement, override and
+Latin or numeric fields. General Unicode bidi resolution and font shaping
+remain the host's responsibility. See [profile_tests.vel](profile_tests.vel)
+for measured clusters and [the harness](harness/state.vel) for integrating
+mixed runs with tree measurement and invalidation.
+
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, vertical writing modes, floats, tables, multicolumn layout, fragmentation and subgrid. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, floats, tables, multicolumn layout, fragmentation and subgrid. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 

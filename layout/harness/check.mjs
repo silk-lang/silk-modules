@@ -74,6 +74,22 @@ function smoke() {
     node(0,{display:'flex',width:100,height:20,marginTop:50}),
     node(1,{position:'absolute',width:10,height:40,alignSelf:'center',alignSelfSafety:'safe'}));
   assert.equal(invoke(flexStatic).result.sources[2].rects[0].y,40);
+  const vertical=doc(node(null,{display:'grid',width:140,height:120,writingMode:'vertical-rl',
+    gridTemplateColumns:[50,50],gridTemplateRows:[60,60],gap:10,paddingTop:7}),
+    node(0,{gridColumnStart:2,gridRowStart:2}));
+  assert.deepEqual(invoke(vertical).result.sources.map(n=>[n.x,n.y,n.width,n.height]),
+    [[0,0,140,127],[10,67,60,50]]);
+  const upright=doc(node(null,{width:50,height:100,writingMode:'vertical-lr'}),
+    node(0,{display:'inline-block',width:10,height:20,verticalAlign:5}),
+    node(0,{display:'inline-block',width:4,height:20}));
+  assert.deepEqual(invoke(upright).result.sources.map(n=>[n.x,n.y]),[[0,0],[2,0],[0,20]]);
+  const aligned=doc(node(null,{width:100}),node(0,{display:'inline-block',width:10,height:10,verticalAlign:'bottom'}),
+    node(0,{display:'inline-block',width:10,height:20}),node(0,{display:'inline-block',width:10,height:12,verticalAlign:'top'}));
+  assert.deepEqual(invoke(aligned).result.sources.map(n=>n.y),[0,10,0,0]);
+  const items=doc(node(null,{display:'grid',width:80}),
+    node(0,{display:'inline',float:'right',height:10}),node(0,{visibility:'collapse',height:12}),node(0,{clear:'both',height:8}));
+  assert.deepEqual(invoke(items).result.sources.map(n=>[n.width,n.y,n.height]),[[80,0,30],[80,0,10],[80,10,12],[80,22,8]]);
+  assert.equal(invoke(doc(node(null),node(0,{float:'right'})),true),null);
   const named=doc(node(null,{display:'grid',width:60,gridTemplateColumns:[{names:['left']},20,40],
     gridTemplateRows:[15],gridTemplateAreas:[['first','body']]}),node(0,{gridColumnStart:'body',gridColumnEnd:'body'}));
   assert.equal(invoke(named).result.sources[1].x,20);
@@ -91,6 +107,21 @@ function smoke() {
   const toggle=[{set:[{node:1,style:{display:'block'}}]},{set:[{node:1,style:promoted.nodes[1].style}]}];
   for (const retain of ['copy','fresh','in-place'])
     assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
+  const fonts=[{fontSize:10,ascent:8,descent:2,lineGap:0}];
+  const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
+    {parent:0,text:'\n'},{parent:0,text:' cd'})};
+  const lines=invoke(paragraph).result.sources;
+  assert.equal(lines[0].height,20);
+  assert.equal(lines[2].text,'\n');
+  assert.deepEqual(lines[2].rects,[]);
+  assert.deepEqual(lines[3].rects,[{x:0,y:10,width:10,height:10}]);
+  const resize=[{set:[{node:0,style:{width:30,fontKey:1}}]}];
+  for (const retain of ['copy','in-place','fresh']) {
+    const wide=invoke({...paragraph,updates:{iterations:1,retain,cycle:resize}}).result.sources;
+    assert.equal(wide[0].height,10);
+    assert.deepEqual(wide[2].rects,[{x:10,y:0,width:5,height:10}]);
+    assert.equal(wide[3].x,15);
+  }
   const hidden=doc(node(null),node(0,{display:'none'}),node(1,{width:30}),node(0,{height:14}));
   assert.deepEqual(invoke(hidden).result.sources.map(r=>r.firstBox),[0,null,null,1]);
   const ops=[{op:'insert',parent:0,before:1,style:{height:10}},
@@ -168,7 +199,7 @@ function fixtureUpdates() {
     const basic=invoke(input,true);
     if (!basic) {results.unsupported.push(name);continue;}
     const {width,height}=input.viewport;
-    const index=input.nodes.length-1, style=input.nodes[index].style;
+    const index=input.nodes.length-1, style=input.nodes[index].style??{};
     const set=style=>({set:[{node:index,style}]});
     // Hide/show the last leaf and change the viewport. Restoring both must
     // reproduce all geometry, links and overflow metadata byte for byte.

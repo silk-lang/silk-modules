@@ -22,7 +22,7 @@ export function scrollbarMetrics() {
   }
   return {auto:read('auto'),thin:read('thin')};
 }
-export function readBoxes(input) {
+export async function readBoxes(input) {
   const nodes=[];
   const unitless=new Set(['flexGrow','flexShrink','order','aspectRatio','gridColumnStart','gridColumnEnd','gridRowStart','gridRowEnd']);
   function value(v,unit='px') {
@@ -43,8 +43,30 @@ export function readBoxes(input) {
   document.body.style.cssText='margin:0;display:flow-root';
   document.documentElement.style.overflow='hidden';
   for (const n of input.nodes) {
-    if (n.natural||n.text!==undefined) return null;
-    const el=document.createElement('div');
+    if (n.text!==undefined) {
+      const text=document.createTextNode(n.text);
+      nodes[n.parent].appendChild(text);
+      nodes.push(text);
+      continue;
+    }
+    // A decoded SVG lets Chromium compute the intrinsic dimensions and
+    // ratio independently, including the distinction between zero and absent.
+    const image=n.natural!==undefined||n.style.replaced;
+    const el=document.createElement(image?'img':'div');
+    if (image) {
+      const natural=n.natural||{};
+      const attrs=['xmlns="http://www.w3.org/2000/svg"'];
+      for (const key of ['width','height']) {
+        if (natural[key]===undefined) continue;
+        if (!Number.isFinite(natural[key])||natural[key]<0) return null;
+        attrs.push(key+'="'+natural[key]+'"');
+      }
+      if (natural.aspectRatio>0&&Number.isFinite(natural.aspectRatio))
+        attrs.push('viewBox="0 0 '+natural.aspectRatio+' 1"');
+      el.style.display='block';
+      el.src='data:image/svg+xml,'+encodeURIComponent('<svg '+attrs.join(' ')+'/>');
+      await el.decode();
+    }
     if (n.measure) {
       // An unbreakable fixed-size leaf has the same min/max intrinsic
       // contributions as a single block of the requested size.
@@ -56,7 +78,29 @@ export function readBoxes(input) {
       el.appendChild(child);
     }
     for (const [name,v] of Object.entries(n.style)) {
-      if (name.endsWith('Safety')) continue;
+      if (name.endsWith('Safety')||name==='replaced'||name==='aspectRatioAuto') continue;
+      if (name==='fontKey') {
+        const font=input.fonts?.[v-1];
+        if (!font || !CSS.supports('font-size-adjust','ch-width 0.5')) return null;
+        el.style.fontFamily='monospace';
+        el.style.fontSize=font.fontSize+'px';
+        el.style.fontSizeAdjust='ch-width 0.5';
+        // Chromium rounds the adjusted font size. Measure that rounding
+        // on a long monospace sample before applying the half-em advance.
+        const sample=document.createElement('span');
+        sample.style.cssText='position:absolute;white-space:pre;font-family:monospace;font-size-adjust:ch-width 0.5';
+        sample.style.fontSize=el.style.fontSize;
+        sample.textContent='0'.repeat(256);
+        document.body.append(sample);
+        el.style.letterSpacing=(font.fontSize/2-sample.getBoundingClientRect().width/256)+'px';
+        sample.remove();
+        el.style.lineHeight=(n.style.lineHeight??(font.ascent+font.descent+font.lineGap))+'px';
+        continue;
+      }
+      if (name==='aspectRatio') {
+        el.style.aspectRatio=v>0?(n.style.aspectRatioAuto?'auto ':'')+v:'auto';
+        continue;
+      }
       if (name==='gridTemplateAreas') {
         el.style.gridTemplateAreas=v.map(row=>'"'+row.join(' ')+'"').join(' ');
         if (!el.style.gridTemplateAreas) return null;
@@ -88,6 +132,13 @@ export function readBoxes(input) {
     let p=input.nodes[i].parent;
     while (p!==null&&input.nodes[p].style.display==='contents') p=input.nodes[p].parent;
     const parent=nodes[p]?.getBoundingClientRect();
+    if (el.nodeType===Node.TEXT_NODE) {
+      const range=document.createRange();
+      range.selectNodeContents(el);
+      const r=range.getBoundingClientRect();
+      if (!range.getClientRects().length) return {x:0,y:0,width:0,height:0};
+      return {x:r.x-parent.x,y:r.y-parent.y,width:r.width,height:r.height};
+    }
     const r=el.getBoundingClientRect();
     const s=getComputedStyle(el);
     const size=k=>Number.parseFloat(s[k])||0;
