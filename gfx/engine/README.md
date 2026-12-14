@@ -28,7 +28,9 @@ The physical shader supports unlit colors, alpha cutoff, emissive materials, dir
 
 `FLAG_ORB_ENABLED` draws a prism sphere at `scene.prismOrb` using the built-in scene graph. A retained packet can change the transform without a pipeline rebuild. For a different palette, pass `gfx.ShaderGraphSpec.defaults(mood)` with a mood from 0 to 3 to `engine.updateShaderGraphSync(&params, "")`. Use `ShaderGraphSpec.scene()` to restore the initial settings. For a custom shader pass WGSL with the shader graph vertex and uniform layout as the second argument. Sources are limited to 32 KiB. Invalid parameters or compilation errors leave the last valid graph active. Loom's explicit prism layers supply their own graph.
 
-Remaining work includes clustered light lists, environment maps and full refraction, exact post-processing kernels, browser bindings, async compilation and device-loss recovery. Full-renderer performance parity remains unverified. See the [benchmark](bench/README.md) for reproducible comparisons.
+Use `startShaderGraph(&params, source)` to submit the replacement pipeline asynchronously. Keep drawing with the previous graph while `pollShaderGraph(id)` returns `Pending`. A `Ready` result installs the compiled graph and retains it across compatible resizes. A newer submission or synchronous update supersedes an unfinished request. Polling a superseded or consumed ID returns `InactiveOrStale`. Compilation errors leave the last valid graph active. Rebuild the Dawn bridge when upgrading to the asynchronous API.
+
+Remaining work includes clustered light lists, environment maps and full refraction, exact post-processing kernels, browser bindings and device-loss recovery. Full-renderer performance parity remains unverified. See the [benchmark](bench/README.md) for reproducible comparisons.
 
 ## Verification
 

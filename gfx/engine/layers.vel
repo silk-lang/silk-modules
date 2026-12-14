@@ -1,7 +1,7 @@
 // Device-local, retained scene extensions. World layers load the mesh
 // depth attachment. Overlays blend after tone mapping at display resolution.
 import modules { gfx, gfxRenderer }
-import webgpu { Device, GpuError, Handle, Draw, Pass, Binding, PipelineOptions }
+import webgpu { Device, GpuError, Handle, Draw, Pass, Binding, PipelineOptions, PipelineRequest }
 import webgpu_sys as sys
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
@@ -38,7 +38,7 @@ owned struct Layer {
 }
 
 impl Layer {
-  fn compile(self: &mut Self, gpu: &mut Device, format: u32, mesh: Draw) -> Result<bool,GpuError> {
+  fn compile(self: &mut Self, gpu: &mut Device, format: u32, mesh: Draw, prepared: Handle) -> Result<bool,GpuError> {
     u := try gpu.buffer(sizeof(Parameters),sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
     bindings: [3]Binding = { {0,u}, {1,Handle.none()}, {2,Handle.none()} };
     count: usize = 1;
@@ -59,6 +59,9 @@ impl Layer {
       shader := try gpu.shader(SURFACE);
       d: Draw = { .pipeline = try gpu.renderPipeline(shader,p), .count = 6, .instances = 1 };
       self.draw = d;
+    } else if (prepared.present()) {
+      self.draw = mesh;
+      self.draw.pipeline = prepared;
     } else {
       pipeline := try gfxRenderer.ScenePipeline.fromWgsl(gpu,self.code.asStr(),format);
       self.draw = mesh;
@@ -91,16 +94,21 @@ impl Layer {
   }
 }
 
+pub struct ShaderCompileId { request: PipelineRequest }
+pub enum ShaderCompilePoll { InactiveOrStale, Pending, Ready }
+
 pub owned struct Composer {
   alloc: AllocRef, layers: Vec<Layer>, draws: Vec<Draw>,
   pub mark: usize, pub dirty: bool, pub valid: bool, pub format: u32,
   pub count: usize, pub builds: u64, pub uploads: u64,
   orb: ByteBuf, sourceChanged: bool,
+  active: PipelineRequest, activeFormat: u32,
+  pending: PipelineRequest, pendingFormat: u32, pendingSource: ByteBuf,
 }
 
 impl Composer {
   pub fn make(a: AllocRef) -> Self {
-    c: Self = { .alloc = a, .orb = ByteBuf.new(a), .layers = Vec<Layer>.new(a), .draws = Vec<Draw>.new(a) };
+    c: Self = { .alloc = a, .orb = ByteBuf.new(a), .pendingSource = ByteBuf.new(a), .layers = Vec<Layer>.new(a), .draws = Vec<Draw>.new(a) };
     return c;
   }
   pub fn begin(self: &mut Self) { self.count = 0; }
@@ -146,10 +154,7 @@ impl Composer {
     return .Ok(true);
   }
 
-  // Check a replacement in isolation. Keep the last good source and GPU
-  // objects on validation errors, including incompatible binding layouts.
-  pub fn updateOrb(self: &mut Self, gpu: &mut Device, format: u32, mesh: Draw,
-      params: &gfx.ShaderGraphSpec, custom: str) -> Result<bool,GpuError> {
+  fn lower(self: &Self, params: &gfx.ShaderGraphSpec, custom: str) -> Result<ByteBuf,GpuError> {
     if (!params.valid() || custom.len > 32768) return .Err(.InvalidRange);
     code := ByteBuf.new(self.alloc);
     if (custom.len != 0) {
@@ -159,15 +164,85 @@ impl Composer {
         .Ok(v) => v, .Err(e) => { return .Err(e == .OutOfMemory ? GpuError.Allocation : GpuError.Validation); }
       };
     }
+    return .Ok(code);
+  }
+
+  fn cancelPending(self: &mut Self, gpu: &mut Device) {
+    gpu.releasePipeline(self.pending);
+    self.pending = {};
+    self.pendingSource.clear();
+  }
+
+  fn submit(gpu: &mut Device, code: str, format: u32) -> Result<PipelineRequest,GpuError> {
+    gpu.pushValidation();
+    shader := gpu.shader(code);
+    try gpu.popValidation();
+    return gfxRenderer.ScenePipeline.start(gpu,try shader,format);
+  }
+
+  pub fn startOrb(self: &mut Self, gpu: &mut Device, format: u32,
+      params: &gfx.ShaderGraphSpec, custom: str) -> Result<ShaderCompileId,GpuError> {
+    code := try self.lower(params,custom);
+    before := gpu.mark();
+    result := Self.submit(gpu,code.asStr(),format);
+    gpu.resetTo(before);
+    id := try result;
+    self.cancelPending(gpu);
+    self.pending = id;
+    self.pendingSource = code;
+    self.pendingFormat = format;
+    ticket: ShaderCompileId = { id };
+    return .Ok(ticket);
+  }
+
+  // Check that the shader accepts the scene uniform binding before
+  // replacing a live graph. The request keeps the compiled pipeline.
+  fn checkBindings(gpu: &mut Device, id: PipelineRequest) -> Result<bool,GpuError> {
+    pipeline := try gpu.acquirePipeline(id);
+    u := try gpu.buffer(sizeof(Parameters),sys.WGPUBufferUsage_Uniform);
+    bindings: [1]Binding = { {0,u} };
+    gpu.pushValidation();
+    result := gpu.bindGroup(pipeline,bindings);
+    try gpu.popValidation();
+    try result;
+    return .Ok(true);
+  }
+
+  pub fn pollOrb(self: &mut Self, gpu: &mut Device, id: ShaderCompileId) -> Result<ShaderCompilePoll,GpuError> {
+    if (!self.pending.same(id.request)) return .Ok(.InactiveOrStale);
+    if (!try gpu.pollPipeline(id.request)) return .Ok(.Pending);
+    before := gpu.mark();
+    result := Self.checkBindings(gpu,id.request);
+    gpu.resetTo(before);
+    if let .Err(e) = result { self.cancelPending(gpu); return .Err(e); }
+    gpu.releasePipeline(self.active);
+    self.active = self.pending;
+    self.activeFormat = self.pendingFormat;
+    self.pending = {};
+    swap<ByteBuf>(&mut self.orb,&mut self.pendingSource);
+    self.pendingSource.clear();
+    self.sourceChanged = true;
+    return .Ok(.Ready);
+  }
+
+  // Check a replacement in isolation. Keep the last good source and GPU
+  // objects on validation errors, including incompatible binding layouts.
+  pub fn updateOrb(self: &mut Self, gpu: &mut Device, format: u32, mesh: Draw,
+      params: &gfx.ShaderGraphSpec, custom: str) -> Result<bool,GpuError> {
+    code := try self.lower(params,custom);
+    self.cancelPending(gpu);
     if (self.orb.eqStr(code.asStr())) return .Ok(false);
     probe: Layer = { .code = code, .data = ByteBuf.new(self.alloc) };
     before := gpu.mark();
     gpu.pushValidation();
-    compiled := probe.compile(gpu,format,mesh);
+    compiled := probe.compile(gpu,format,mesh,Handle.none());
     validation := gpu.popValidation();
     gpu.resetTo(before);
     try validation;
     try compiled;
+    gpu.releasePipeline(self.active);
+    self.active = {};
+    self.activeFormat = 0;
     swap<ByteBuf>(&mut self.orb,&mut probe.code);
     self.sourceChanged = true;
     return .Ok(true);
@@ -210,9 +285,11 @@ impl Composer {
       if let .Err(_) = self.draws.reserve(self.count) { return .Err(.Allocation); }
       for (i: usize = 0; i < self.count; i++) {
         layer := &mut self.layers.asMutSlice()[i];
-        gpu.pushValidation();
         targetFormat := layer.spec.overlay ? target : format;
-        result := layer.compile(gpu,targetFormat,mesh);
+        prepared := Handle.none();
+        if (layer.automatic && self.activeFormat == targetFormat) prepared = try gpu.acquirePipeline(self.active);
+        gpu.pushValidation();
+        result := layer.compile(gpu,targetFormat,mesh,prepared);
         try gpu.popValidation();
         try result;
         self.builds++;
