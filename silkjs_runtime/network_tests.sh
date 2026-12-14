@@ -24,6 +24,14 @@ if [ "$#" -ge 2 ]; then
   actual=$("$cli" "$2/serve-smoke.cjs")
   test "$actual" = 'serve smoke ok'
   echo "$actual"
+  actual=$("$cli" "$2/crypto-certificates-smoke.cjs")
+  test "$actual" = 'crypto certificates smoke passed'
+  echo "$actual"
+  actual=$("$cli" "$2/tls-contracts-smoke.cjs")
+  for scenario in context revoked signatures versions dh tickets info renegotiate renegotiate-server disable abuse tls13 trace shutdown; do
+    printf '%s\n' "$actual" | grep -Fx "TLS contract passed: $scenario"
+  done
+  node "$2/web-boundaries-smoke.cjs" "$cli"
   script=net-reactor-smoke.cjs
   expected=$(node "$2/$script")
   actual=$("$cli" "$2/$script")

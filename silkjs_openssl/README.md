@@ -14,10 +14,23 @@ supplied, the host transfers its result buffer directly to the VM.
 The raw binding still requires the caller to uphold C lifetimes.
 
 The [native CLI](../silkjs_runtime/native.vel) registers the [Node
-builtin](bootstrap.vel) for both `require('crypto')` and imports from
+builtin](../silkjs_crypto/bootstrap.vel) for both `require('crypto')` and imports from
 `node:crypto`. The [comparison test](../silkjs_runtime/native_tests.sh)
 runs streaming and one-shot digests, SHAKE, copying partial hashes, HMAC,
 PBKDF2, HKDF, scrypt, timing-safe equality and random byte callbacks against
 Node 24. Random generation is synchronous with callback delivery on the
-next tick. Native workers, a complete cipher and key API, high-level
-certificate and TLS operations and Node error compatibility remain open.
+next tick.
+
+The native CLI loads the [certificate API](../silkjs_runtime/builtins/certificates.vel)
+on first access. It supports X.509 inspection, identity checks, signature
+verification, SPKAC and PKCS #12 import. The [OpenSSL operations](certificates.vel)
+keep parsing, verification and key checks independent of the public, mutable
+JavaScript buffers. The caller owns JS certificate and key objects, and the
+provider releases temporary native objects at the end of each operation.
+Keys support unencrypted SPKI and PKCS #8 export and RSA JWK export.
+The full KeyObject, cipher and WebCrypto APIs and exact error messages remain
+open.
+
+Run the [network suite](../silkjs_runtime/network_tests.sh) with a native
+executable and the upstream runtime tests directory for the OpenSSL-generated
+RSA and EC chains, certificate bundles and TLS peer tests.
