@@ -1,0 +1,428 @@
+// Retain selector observations across matching passes. A change to a
+// watched anchor reaches the subjects that queried it, even when their
+// previous selector match failed. No record borrows a transient element.
+import silkui { Tree, NONE }
+import silkui.selectors { Index }
+import silkui.sheets as sheets { Inputs }
+import silkui.computed as computed { Computed }
+import silkui.variables { Scopes }
+import css { Declaration, Registration, Entry, Metrics, Color }
+import layout.style_equal { sameStyle }
+import std.mem.layout { AllocError }
+import std.text { findStr }
+import css as css { MatchTrace, MatchContext, SheetProgram, SheetRule, Cascade, Element,
+  Conditions, Priority, Dependency, SubjectKey, Attribute }
+import css.scan
+import css.attributes { contains }
+import std.hash { splitmix64, hashStr }
+import std.text { eqIgnoreAsciiCase as eq }
+
+pub struct Rule {
+  source: SheetRule,
+  subject: SubjectKey,
+  states: u32,
+  lineage: bool,
+  sibling: bool,
+}
+
+pub struct Plan<'a> {
+  rules: &'a [Rule],
+  probes: &'a [Dependency],
+  lateral: bool,
+  watches: u32,
+}
+
+// Index flat rules after refreshing media and support conditions. For
+// nested declarations or insufficient workspace, use sheets.cascade.
+pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mut [Dependency]) -> Option<Plan<'a>> {
+  used: usize=0;
+  count: usize=0;
+  watched: u32=0;
+  lateral:=false;
+  deps: [64]Dependency={};
+  keys: [16]SubjectKey={};
+  for (i: usize=0;i<programs.len;i++) {
+    table:=programs[i].rules();
+    for (j: usize=0;j<table.len;j++) {
+      source:=table[j];
+      if (!source.enabled || source.node.kind!=.Style) continue;
+      if (used==rules.len) return .None;
+      children:=source.node.children();
+      while let .Some(child)=children.next() {
+        if (!child.isDeclaration()) return .None;
+      }
+      n:=match css.dependencies(source.name,deps[..]) { .Some(v)=>v,.None=>{return .None;} };
+      k:=match css.subjectKeys(source.name,keys[..]) { .Some(v)=>v,.None=>{return .None;} };
+      r: Rule={.source=source};
+      if (k==1) r.subject=keys[0];
+      for (p: usize=0;p<n;p++) {
+        d:=deps[p];
+        if (d.siblings && !d.ancestors) lateral=true;
+        if (d.kind==.Attribute || (d.siblings && !d.subject && !d.ancestors)) {
+          if (count==attrs.len) return .None;
+          attrs[count++]=d;
+        }
+        if (d.kind==.State) {
+          watched|=d.states;
+          if (d.subject) r.states|=d.states;
+        }
+        if (d.siblings && !d.ancestors) r.sibling=true;
+        if ((!d.subject && d.descendants) || d.kind==.Host) r.lineage=true;
+      }
+      rules[used++]=r;
+    }
+  }
+  return .Some({rules[..used],attrs[..count],lateral,watched});
+}
+
+pub struct Record {
+  generation: u64,
+  local: u64,
+  ancestors: u64,
+  lineage: u64,
+  peers: u64,
+  lateral: u64,
+  children: usize,
+  above: u64,
+  places: u64,
+  offset: usize,
+  count: usize,
+  states: u32,
+  watched: u32,
+  change: u32,
+  trace: MatchTrace,
+  lineageReader: bool,
+  peerReader: bool,
+  empty: bool,
+  touched: bool,
+  any: bool,
+  pub dirty: bool,
+  pub resolves: u64,
+  pub scope: usize,
+  owner: usize,
+  custom: bool,
+  readsCustom: bool,
+  explicit: bool,
+  parent: u32,
+  inlineHash: u64,
+  pub propagated: bool,
+  pub inherited: bool,
+  pub variables: bool,
+}
+
+fn mix(k: u64,text: str) -> u64 { return splitmix64(k^hashStr(text).lo); }
+
+fn localKey(plan: &Plan,e: &Element) -> u64 {
+  key:=mix(mix(mix(mix(0,e.tag),e.classes),e.id),e.language);
+  for (i: usize=0;i<e.attributes.len;i++) {
+    a:=e.attributes[i];
+    if (eq(a.name,"dir")) key=mix(key,a.value);
+    for (j: usize=0;j<plan.probes.len;j++) {
+      if (plan.probes[j].affectedBy(.Attribute,a.name,0)) {
+        key=mix(mix(key,a.name),a.value);
+        break;
+      }
+    }
+  }
+  return key;
+}
+
+fn lateralKey(plan: &Plan,e: &Element,bits: u32,empty: bool,generation: u64) -> u64 {
+  key:=mix(generation,e.tag);
+  for (i: usize=0;i<plan.probes.len;i++) {
+    p:=&plan.probes[i];
+    if (!p.siblings || p.subject || p.ancestors) continue;
+    if (p.kind==.Class) {
+      if let .Some(_)=findStr(p.name,"\\",0) { key=mix(key,e.classes); }
+      else if (contains(e.classes,p.name,false)) key=mix(key,p.name);
+    } else if (p.kind==.Id) key=mix(key,e.id);
+    else if (p.kind==.State) key=splitmix64(key^(u64)(p.states&bits));
+    else if (p.kind==.Structure) key=splitmix64(key^(empty ? (u64)1 : (u64)0));
+    else if (p.kind==.Attribute) {
+      for (j: usize=0;j<e.attributes.len;j++) {
+        a:=e.attributes[j];
+        if (p.affectedBy(.Attribute,a.name,0)) key=mix(mix(key,a.name),a.value);
+      }
+    } else key=mix(key,e.states);
+  }
+  return key;
+}
+
+fn stateBits(names: str,key: &mut u64,empty: &mut bool) -> u32 {
+  bits: u32=0;
+  for (i:=scan.skip(names,0);i<names.len;) {
+    start:=i;
+    while (i<names.len && !scan.space(names[i])) i++;
+    name:=names[start..i];
+    if (eq(name,"empty")) *empty=true;
+    else {
+      mask:=css.stateMask(name);
+      if (mask==0) *key=mix(*key,name);
+      bits|=mask;
+    }
+    i=scan.skip(names,i);
+  }
+  return bits;
+}
+
+fn descriptors(plan: &Plan,e: &Element,r: &mut Record,generation: u64,parent: u32,ancestry: u64,
+    above: u64,parentCount: usize,force: bool) {
+  key:=localKey(plan,e);
+  empty:=false;
+  states:=stateBits(e.states,&mut key,&mut empty);
+  if (plan.lateral) r.lateral=lateralKey(plan,e,states,empty,generation);
+  fresh:=generation!=r.generation || r.resolves==0;
+  delta:=states^r.states;
+  different:=r.local!=key || fresh || r.parent!=parent;
+  r.parent=parent;
+  r.change=0;
+  if ((delta&1)!=0) r.change|=css.WATCH_HOVER;
+  if ((delta&2)!=0) r.change|=css.WATCH_ACTIVE;
+  if ((delta&16)!=0) r.change|=css.WATCH_FOCUS_WITHIN;
+  r.touched=different || empty!=r.empty || (delta&plan.watches)!=0;
+  r.any=r.touched;
+  reads:=r.trace.reads;
+  edges:=r.offset!=e.index || r.count!=parentCount;
+  r.dirty=r.dirty || force || different || (delta&r.watched)!=0 ||
+    (r.lineageReader && r.ancestors!=ancestry) || (empty!=r.empty && (reads&css.READS_EMPTY)!=0) ||
+    (edges && (reads&(css.READS_INDEX|css.READS_EDGE))!=0) ||
+    (above!=r.above && (reads>>css.READS_ABOVE)!=0);
+  r.offset=e.index;
+  r.count=parentCount;
+  r.generation=generation;
+  r.ancestors=ancestry;
+  r.local=key;
+  r.states=states;
+  r.empty=empty;
+  r.above=above;
+  r.places=splitmix64(above^(u64)e.index^((u64)parentCount<<32));
+  // Hover, active and focus-within are tracked explicitly through the
+  // match trace, so unaffected descendants need no new style.
+  r.lineage=splitmix64(ancestry^key^((u64)parent<<32)^(u64)(states&plan.watches&~(u32)19));
+}
+
+// Compute local changes, propagate subtree changes bottom-up, then
+// query the watched anchors. Each pass is linear in elements and reads.
+pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) -> Option<usize> {
+  items:=index.items();
+  for (i: usize=0;i<items.len;i++) {
+    e:=&items[i];
+    if (e.node>=records.len) return .None;
+    id:=(u32)e.node;
+    parent:=index.parent(id);
+    ancestry: u64=0;
+    above: u64=0;
+    count: usize=0;
+    if (parent!=NONE) {
+      ancestry=records[parent].lineage;
+      above=records[parent].places;
+      count=(usize)records[parent].children;
+    }
+    descriptors(plan,e,&mut records[id],index.generation(id),parent,ancestry,above,count,force);
+    records[id].children=e.children.len;
+  }
+  any:=false;
+  for (i:=items.len;i>0;i--) {
+    e:=&items[i-1];
+    key: u64=0;
+    changed:=false;
+    for (j: usize=0;j<e.children.len;j++) {
+      c:=&records[e.children[j].node];
+      key=splitmix64(key^(plan.lateral ? c.lateral : c.generation)^e.children[j].node);
+      changed=changed || c.any;
+    }
+    r:=&mut records[e.node];
+    if (changed || key!=r.peers || r.touched) r.change|=css.WATCH_HAS;
+    if (changed || key!=r.peers) r.any=true;
+    any=any || r.any;
+    peerChange:=key!=r.peers;
+    changed=changed || peerChange;
+    r.peers=key;
+    if (changed) {
+      for (j: usize=0;j<e.children.len;j++) {
+        id:=e.children[j].node;
+        records[id].change|=css.WATCH_HAS_SIBLINGS;
+        if (peerChange && records[id].peerReader) records[id].dirty=true;
+      }
+    }
+  }
+  n: usize=0;
+  for (i: usize=0;i<items.len;i++) {
+    id:=items[i].node;
+    dirty:=records[id].dirty || (any && records[id].trace.watchOverflow);
+    {
+      watches:=records[id].trace.watched();
+      for (j: usize=0;j<watches.len;j++) {
+        w:=watches[j];
+        if (w.node>=records.len) dirty=true;
+        else if ((w.bits&records[w.node].change)!=0) {
+          dirty=true;
+          records[w.node].dirty=true;
+        }
+      }
+    }
+    records[id].dirty=dirty;
+  }
+  for (i: usize=0;i<items.len;i++) if (records[items[i].node].dirty) n++;
+  return .Some(n);
+}
+
+pub fn cascade<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: &mut Cascade<'a>,record: &mut Record) -> bool {
+  if (path.len==0) return false;
+  e:=&path[path.len-1];
+  trace: MatchTrace={};
+  states: u32=0;
+  lineage:=false;
+  peer:=false;
+  saved:=target.len();
+  target.variableScope(input.registry,input.inherited);
+  for (i: usize=0;i<plan.rules.len;i++) {
+    rule:=&plan.rules[i];
+    if (!rule.subject.mayMatch(e,path.len==1,.None)) continue;
+    states|=rule.states;
+    lineage=lineage || rule.lineage;
+    peer=peer || rule.sibling;
+    ctx:=MatchContext.make(65536);
+    result:=match ctx.matchElementRecorded(rule.source.name,path,&mut trace) {
+      .Ok(m)=>m,.Err(_)=>{target.truncate(saved);return false;}
+    };
+    if let .Some(spec)=result {
+      p:=Priority.make(.Author);
+      p.specificity=spec;
+      p.layer=rule.source.layer;
+      body:=rule.source.node.children();
+      while let .Some(d)=body.next() {
+        if (!target.declaration(d.name,d.body,d.kind==.Important,p)) {target.truncate(saved);return false;}
+      }
+    }
+  }
+  if (!target.inlineStyle(input.inlineStyle)) { target.truncate(saved); return false; }
+  p:=Priority.make(.Author);
+  p.inlineStyle=true;
+  for (i: usize=0;i<input.custom.len;i++) {
+    d:=input.custom[i];
+    if (!target.declaration(d.name,d.value,d.important,p)) {target.truncate(saved);return false;}
+  }
+  record.trace=trace;
+  record.watched=states;
+  record.lineageReader=lineage;
+  record.peerReader=peer;
+  record.resolves++;
+  record.dirty=false;
+  return true;
+}
+
+pub struct Status {
+  pub visited: usize,
+  pub styled: usize,
+  pub published: usize,
+  pub complete: bool,
+}
+
+pub struct Environment<'a> {
+  pub metrics: Metrics,
+  pub registry: &'a [Registration],
+  pub inlineStyles: &'a [str],
+  pub palette: &'a [Color],
+}
+
+// Caller-sized work storage reused for every node. The two sets of
+// declarations hold the inherited scope and the element's output.
+pub struct Work<'a> {
+  pub entries: &'a mut [Entry],
+  pub resolved: &'a mut [Entry],
+  pub bytes: &'a mut [u8],
+  pub inherited: &'a mut [Declaration],
+  pub values: &'a mut [Declaration],
+  pub offsets: &'a mut [usize],
+  pub variableBytes: &'a mut [u8],
+}
+
+fn dependencies(c: &Cascade,r: &mut Record) {
+  r.custom=false;
+  r.readsCustom=false;
+  r.explicit=false;
+  for (i: usize=0;i<c.len();i++) {
+    d:=match c.declarationAt(i) { .Some(v)=>v,.None=>{continue;} };
+    if (d.name.len>2 && d.name[0]=='-' && d.name[1]=='-') r.custom=true;
+    if (eq(d.value,"inherit")) r.explicit=true;
+    if let .Some(_)=findStr(d.value,"var(",0) { r.readsCustom=true; }
+  }
+}
+
+pub fn inheritedChange(old: &Computed,current: &Computed) -> bool {
+  return old.fontSize!=current.fontSize || old.paint.foreground!=current.paint.foreground ||
+    old.layout.direction!=current.layout.direction || old.layout.display!=current.layout.display || old.xHeight!=current.xHeight;
+}
+
+fn modified(old: &Computed,current: &Computed) -> bool {
+  return inheritedChange(old,current) || !sameStyle(&old.layout,&current.layout) ||
+    old.opacity!=current.opacity || old.paint.background!=current.paint.background ||
+    old.paint.borderColor!=current.paint.borderColor || old.paint.borderWidth!=current.paint.borderWidth ||
+    old.paint.radius!=current.paint.radius || old.translateX!=current.translateX ||
+    old.translateY!=current.translateY || old.blur!=current.blur;
+}
+
+pub fn update<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut [Record],values: &mut [Computed],
+    scopes: &mut Scopes,path: &mut [Element<'a>],env: &Environment,work: &mut Work,force: bool)
+    -> Result<Status,AllocError> {
+  result: Status={};
+  if let .None=invalidate(plan,index,records,force) { return .Ok(result); }
+  items:=index.items();
+  initial:=computed.initial();
+  for (i: usize=0;i<items.len;i++) {
+    id:=(u32)items[i].node;
+    if (id>=values.len) return .Ok(result);
+    result.visited++;
+    parent:=index.parent(id);
+    parentScope:=parent==NONE ? (usize)0 : records[parent].scope;
+    vars:=parent!=NONE && records[parent].variables;
+    inherited:=parent!=NONE && records[parent].inherited;
+    any:=parent!=NONE && records[parent].propagated;
+    input:=id<env.inlineStyles.len ? env.inlineStyles[id] : "";
+    inlineHash:=input.len==0 ? (u64)0 : hashStr(input).lo;
+    cell:=&mut records[id];
+    cell.propagated=false;
+    cell.inherited=false;
+    cell.variables=false;
+    if (!cell.dirty && inlineHash==cell.inlineHash && !inherited && !(any && cell.explicit) &&
+        !(vars && (cell.readsCustom || cell.custom))) {
+      if (!cell.custom) {
+        cell.variables=vars || cell.scope!=parentScope;
+        cell.scope=parentScope;
+      }
+      continue;
+    }
+    n:=index.path(tree,id,path);
+    if (n==0) return .Ok(result);
+    count:=match scopes.read(parentScope,work.inherited) { .Some(v)=>v,.None=>{return .Ok(result);} };
+    c:=Cascade.make(work.entries);
+    inputValues: Inputs={.inlineStyle=input,.registry=env.registry,.inherited=work.inherited[..count]};
+    if (!cascade(plan,path[..n],inputValues,&mut c,cell)) return .Ok(result);
+    cell.dirty=true;
+    dependencies(&c,cell);
+    parentStyle:=parent==NONE ? &initial : &values[parent];
+    projected:=match computed.resolve(&c,parentStyle,env.metrics,env.palette,work.resolved,work.bytes) {
+      .Some(v)=>v,.None=>{return .Ok(result);}
+    };
+    nextScope:=parentScope;
+    if (cell.custom) {
+      total:=match sheets.collect(&c,work.inherited[..count],work.values,work.offsets,work.variableBytes) {
+        .Some(v)=>v,.None=>{return .Ok(result);}
+      };
+      cell.variables=try scopes.write(&mut cell.owner,work.values[..total],env.registry);
+      nextScope=cell.owner;
+    } else cell.variables=vars;
+    cell.variables=cell.variables || cell.scope!=nextScope;
+    cell.scope=nextScope;
+    cell.inlineHash=inlineHash;
+    cell.inherited=inheritedChange(&values[id],&projected);
+    cell.propagated=modified(&values[id],&projected);
+    cell.dirty=false;
+    if (cell.propagated) result.published++;
+    values[id]=projected;
+    result.styled++;
+  }
+  result.complete=true;
+  return .Ok(result);
+}

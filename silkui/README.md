@@ -361,3 +361,21 @@ and an application paint revision. Advance that revision for all other
 paint changes. Reuse an existing scene while `reuse` returns true.
 `direct.frame` schedules focused input wakeups at the next half-second
 boundary even if other frames occur in between.
+
+## Incremental styling
+
+For flat element rules, index the active `css.SheetProgram` tables with
+`silkui.restyle.prepare`. Rebuild on stylesheet and condition changes.
+Use the normal `sheets.cascade` path for nested rules, scoped selectors,
+pseudo-elements or an unavailable plan.
+
+Keep a `restyle.Record` and a computed style per addressable node slot.
+Use one `silkui.variables.Scopes` store per tree. Build the selector
+index and call `restyle.update` with that index and caller-owned work
+buffers. The resolver tracks generation, relevant attributes, element
+positions, inherited fields and selector observations. It updates only
+the styles reached by a change. Nodes without custom declarations can
+reuse their parent's variable scope. Use `force=true` when the plan,
+palette, registrations or viewport metrics change, and after increasing
+workspace to retry an incomplete update. Wait for `complete` before
+publishing styles to the tree.
