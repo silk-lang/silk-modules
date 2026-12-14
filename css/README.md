@@ -296,8 +296,12 @@ folds constant mixes. `evaluateWithPalette` takes the host's colors indexed
 by `SystemColor`. Relative color channel expressions can use up to 64
 instructions each. Direct parsing reserves 272 operations. Compiled
 programs use caller storage. `encode` and `decode` use the Vel-specific
-VCP1 format. Silk's serialized color data needs recompilation from source.
-See the [round-trip examples](color_tests.vel).
+VCP1 format. Legacy SILKCSS color tables can be converted directly with
+`cssSheetColors.toPostfix` and `fromPostfix`. Both conversions take
+caller-owned storage. `ColorProgramStore.load` and `loadTree` retain an
+independent copy for later palette and current-color changes. VCP1 mix
+space tags 13 and 14 support HSL and HWB. Older readers cannot consume
+these two interpolation modes. See the [round-trip examples](sheet_colors_tests.vel).
 
 ## Computed property values
 
