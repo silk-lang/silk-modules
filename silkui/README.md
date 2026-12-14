@@ -342,3 +342,22 @@ surface. It requires one scratch line for blur and a temporary surface
 for drop shadows. As in the original UI motion code, interpolation
 supports up to six functions. URL references are discrete and need a
 host renderer for the referenced filter.
+
+## Composited moves, inspector reads and caret updates
+
+Enable `silkui.compositor.movement` for renderers supporting translated
+groups. When it returns a descriptor, call `open` before submitting that
+subtree, then call `scene.popLayer()`. Use `scene.setScroll` with
+`move.position(secondsSinceStart)` to reposition a finished scene.
+Keep scroll IDs below 0x80000000, which marks a translated group.
+
+Use `silkui.style_access.compile` for inspector overrides. Apply them
+to the frame's computed style after sampling motion. Clearing them then
+reveals the underlying timeline. `style_access.write` serializes a
+computed property. Requests for used width and height flush layout.
+
+The optional `direct.FrameCache` tracks layout, focus, caret visibility
+and an application paint revision. Advance that revision for all other
+paint changes. Reuse an existing scene while `reuse` returns true.
+`direct.frame` schedules focused input wakeups at the next half-second
+boundary even if other frames occur in between.
