@@ -4,6 +4,10 @@ set -eu
 cd "$(dirname "$0")"
 cli=${1:-.vel-cache/out/silkjs-native}
 tests=${2:-../../modules/silkjs/modules/runtime/tests}
+"$cli" --check builtins/common-return.cjs
+test "$("$cli" builtins/common-return.cjs)" = 'return from entry'
+if "$cli" --input-type=module --check builtins/common-return.cjs 2>/dev/null; then exit 1; fi
+if "$cli" -e 'return 1' 2>/dev/null; then exit 1; fi
 "$cli" builtins/dynamic-import.cjs
 "$cli" "$tests/startup-modules-smoke.cjs"
 node "$tests/module-resolution-controls-smoke.cjs" "$cli"
