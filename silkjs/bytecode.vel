@@ -18,6 +18,8 @@ import std.mem.layout { AllocError }
 // the extra lexical slot. The flag is serialized in existing function flags.
 pub const READS_NEW_TARGET: u32 = 32768;
 pub const METHOD: u32 = 262144;
+pub const WAITING: u32 = 524288;
+const HIDDEN_BODY: u32 = 1048576;
 pub const ASYNC_BODY: u32 = 65536;
 const CAPTURE_ARGUMENTS: u32 = 131072;
 pub enum Op : u8 {
@@ -1094,14 +1096,26 @@ fn transient(code: &[Instruction]) -> bool {
   return true;
 }
 
-fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
+// A deferred script owns one immutable source plus the parser payload,
+// binding analysis and slot maps shared by all uncompiled functions.
+pub owned struct Waiting {
+  source: ByteBuf,
+  syntax: Parser<'static>,
+  scopes: ScopeInfo,
+  functions: Vec<u32>,
+  slots: Vec<u32>,
+  targets: Vec<u32>,
+  count: usize,
+}
+
+fn routine(e: &mut Builder, frame: u32, stub: bool) -> Result<bool, AllocError> {
   e.frame = frame;
   e.debugSlots = NO_NODE;
   n := e.tree[frame];
   functionId := e.functions[frame];
   data := e.bc.routines.asSlice()[functionId];
   data.start = e.pc();
-  data.flags = n.flags | (data.flags & (ASYNC_BODY | CAPTURE_ARGUMENTS));
+  data.flags = n.flags | (data.flags & (ASYNC_BODY | CAPTURE_ARGUMENTS | READS_NEW_TARGET));
   if (n.kind == Kind.Method) data.flags |= METHOD;
   data.arrow = n.kind == Kind.Arrow;
   e.at = n.start;
@@ -1125,6 +1139,15 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
       }
     }
     data.params = e.tree[params].detail;
+    if (stub) {
+      data.end = data.start;
+      data.flags |= WAITING | HIDDEN_BODY;
+      e.bc.routines.asMutSlice()[functionId] = data;
+      return .Ok(true);
+    }
+    // A nested arrow may read new.target after this call returns. Its
+    // owner must reserve the hidden slot before that arrow is emitted.
+    if ((data.flags & READS_NEW_TARGET) != 0) e.bc.routines.asMutSlice()[functionId].slots++;
     body := e.next(params);
     idx: u32 = 0;
     param := e.tree[params].firstChild;
@@ -1134,6 +1157,7 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
     // and capture it through the ordinary lexical environment.
     if ((data.flags & CAPTURE_ARGUMENTS) != 0) {
       bcSlot := e.bc.routines.asSlice()[functionId].slots;
+      if ((data.flags & READS_NEW_TARGET) != 0) bcSlot--;
       e.bc.routines.asMutSlice()[functionId].slots++;
       try e.simple(.Arguments);
       try e.write(.Init,0,bcSlot,0);
@@ -1183,19 +1207,38 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
 
 fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError>;
 
-fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, debugId: u32) -> Result<bool, AllocError> {
+fn reveal(bc: &mut Bytecode, start: usize) {
+  code := bc.instructions.asSlice();
+  for (i := start; i < code.len; i++) {
+    if (code[i].op == .Closure) bc.routines.asMutSlice()[code[i].x].flags &= ~HIDDEN_BODY;
+  }
+}
+
+fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, debugId: u32,
+               delayed: bool, pending: &mut Vec<Waiting>) -> Result<bool,AllocError> {
   tree := parser.tree();
   info := try ScopeInfo.build(a, tree);
   bindings := info.bindings();
   functions := try Vec<u32>.zeroed(a, tree.len);
   slots := try Vec<u32>.zeroed(a, bindings.len);
-  try bc.instructions.reserve(tree.len);
+  if (!delayed) try bc.instructions.reserve(tree.len);
+  targets := Vec<u32>.new(a);
   i := tree.len;
   while (i > 0) {
     i--;
     k := tree[i].kind;
     // The syntax tree is postorder, so enclosing routines already have
     // IDs here. Async bodies without await need no suspended activation.
+    if (delayed && k == Kind.MetaProperty && tree[i].op == tok.TOK_NEW) {
+      owner := info.sites()[i].frame;
+      while (owner != NO_NODE && tree[owner].kind == Kind.Arrow) {
+        up := info.sites()[owner].parent;
+        if (up == NO_NODE) return .Err(.InvalidLayout);
+        owner = info.sites()[up].frame;
+      }
+      if (owner == NO_NODE) return .Err(.InvalidLayout);
+      bc.routines.asMutSlice()[functions.asSlice()[owner]].flags |= READS_NEW_TARGET;
+    }
     if (k == Kind.Await) {
       owner := info.sites()[i].frame;
       if (owner != NO_NODE && tree[owner].kind != Kind.Program && (tree[owner].flags & ast.ASYNC) != 0) {
@@ -1218,6 +1261,7 @@ fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, de
       }
     }
     if (k != Kind.Program && k != Kind.Function && k != Kind.Arrow && k != Kind.Method && k != Kind.Class) continue;
+    if (delayed) try targets.push((u32)i);
     functions.asMutSlice()[i] = (u32)bc.routines.len();
     data: FunctionCode = { .name = NO_NODE, .selfSlot = NO_NODE, .moduleId = moduleId };
     try bc.routines.push(data);
@@ -1230,13 +1274,77 @@ fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, de
   }
   emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE, false };
   if (moduleId != NO_NODE) try moduleRecords(&mut emitter, a);
+  count: usize = 0;
   i = tree.len;
   while (i > 0) {
     i--;
     if (functions.asSlice()[i] == 0 && i != tree.len - 1) continue;
-    try routine(&mut emitter, (u32)i);
+    deferBody := delayed && tree[i].kind != Kind.Program && tree[i].kind != Kind.Class;
+    try routine(&mut emitter,(u32)i,deferBody);
+    if (deferBody) count++;
+  }
+  if (count != 0) {
+    reveal(bc,0);
+    data: Waiting = {
+      .source = try ByteBuf.fromStr(a,parser.lexer.sourceBytes()),
+      .syntax = Parser.make(a,"",parser.lexer.context),
+      .scopes = info, .functions = functions, .slots = slots, .targets = targets, .count = count,
+    };
+    try pending.push(data);
   }
   return .Ok(true);
+}
+
+fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, debugId: u32) -> Result<bool, AllocError> {
+  unused := Vec<Waiting>.new(a);
+  return compileUnit(a,parser,bc,moduleId,debugId,false,&mut unused);
+}
+
+pub fn compileWaiting(a: AllocRef, parser: Parser, pending: &mut Vec<Waiting>) -> Result<Bytecode,AllocError> {
+  if (parser.lexer.context.module || pending.len() != 0) return .Err(.InvalidLayout);
+  bc := Bytecode.bundle(a);
+  try compileUnit(a,&parser,&mut bc,NO_NODE,NO_NODE,true,pending);
+  if (pending.len() != 0) unsafe {parser.swapEmissionData(&mut pending.asMutSlice()[0].syntax);}
+  return .Ok(bc);
+}
+
+impl Bytecode {
+  pub fn waitingStubs(self: &Self, ids: &mut Vec<u32>) -> Result<bool,AllocError> {
+    ids.clear();
+    code := self.functions();
+    for (i: usize = 0; i < code.len; i++) {
+      if ((code[i].flags & (WAITING|HIDDEN_BODY)) == WAITING) try ids.push((u32)i);
+    }
+    return .Ok(true);
+  }
+
+  pub fn finishBody(self: &mut Self, pending: &mut Vec<Waiting>, id: u32) -> Result<bool,AllocError> {
+    if (id >= self.routines.len()) return .Err(.InvalidLayout);
+    stub := self.routines.asSlice()[id];
+    if ((stub.flags & WAITING) == 0) return .Ok(false);
+    if ((stub.flags & HIDDEN_BODY) != 0 || pending.len() == 0) return .Err(.InvalidLayout);
+    state := &mut pending.asMutSlice()[0];
+    if (id >= state.targets.len()) return .Err(.InvalidLayout);
+    frame := state.targets.asSlice()[id];
+    parser := Parser.make(self.allocator,state.source.asStr(),state.syntax.lexer.context);
+    unsafe {state.syntax.swapEmissionData(&mut parser);}
+    first := self.instructions.len();
+    pool := self.values.len();
+    emitter: Builder = { self, &parser, &state.scopes, state.functions.asSlice(), state.slots.asSlice(),
+      parser.tree(), 0, 0, NO_NODE, NO_NODE, 0, 0, NO_NODE, NO_NODE, NO_NODE, false };
+    lowered := routine(&mut emitter,frame,false);
+    unsafe {state.syntax.swapEmissionData(&mut parser);}
+    if let .Err(e) = lowered {
+      self.instructions.truncate(first);
+      self.values.truncate(pool);
+      self.routines.asMutSlice()[id] = stub;
+      return .Err(e);
+    }
+    reveal(self,first);
+    state.count--;
+    if (state.count == 0) pending.clear();
+    return .Ok(true);
+  }
 }
 
 fn moduleName(e: &mut Builder, id: u32) -> Result<u32, AllocError> {
