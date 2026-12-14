@@ -431,24 +431,26 @@ export class MutationObserver {
 
 function include(parent, child, before) {
   if (typeof child === "string") child = createText(child);
-  if (child === before && child) return child;
-  if (!child || child.contains(parent) || (before && before.parentNode !== parent)) throw new TypeError("invalid tree insertion");
+  if (!child || child.contains(parent) || parent.nodeType===3) throw formError("HierarchyRequestError","invalid tree insertion");
+  if (before && before.parentNode!==parent) throw formError("NotFoundError","not a child");
+  if (child===before) before=child.nextSibling;
   if (child.nodeType===11) {
     for (const member of child.childNodes.slice()) include(parent,member,before);
     return child;
   }
   const old = child.parentNode;
   if (old) {
+    if (old._rangeRefs || child._rangeBranch) removingRanges(child,old);
     if (childObservers) mutation(old,"childList",childSubtrees,null,null,null,child,child.previousSibling,child.nextSibling);
-    old.childNodes = old.childNodes.filter(n => n !== child);
+    old.childNodes.splice(old.childNodes.indexOf(child),1);
   }
   child.parentNode = parent;
+  if (child._rangeBranch) markRangeAncestors(parent);
   if (before) {
     const index = parent.childNodes.indexOf(before);
-    const list = parent.childNodes.slice(0, index);
-    list.push(child);
-    for (let i = index; i < parent.childNodes.length; i++) list.push(parent.childNodes[i]);
-    parent.childNodes = list;
+    const list=parent.childNodes;
+    list.splice(index,0,child);
+    if (parent._rangeRefs) visitRanges(parent,null,r=>r._inserted(parent,index));
     if (childObservers) mutation(parent,"childList",childSubtrees,null,null,child,null,list[index-1],before);
     host.insertBefore(parent._id, child._id, before._id);
   } else {
@@ -656,7 +658,8 @@ export class Node {
   get nextSibling() { const p = this.parentNode; return p ? p.childNodes[p.childNodes.indexOf(this) + 1] || null : null; }
   get isConnected() { return rootNode !== null && rootNode.contains(this); }
   get data() { return this._data; }
-  set data(value) {
+  set data(value) { this._setData(value); }
+  _setData(value) {
     const text = value == null ? "" : String(value);
     if (textObservers && this.nodeType===3 && text!==this._data)
       mutation(this,"characterData",textSubtrees,null,this._data);
@@ -790,6 +793,38 @@ export class Node {
     if (add) this.setAttribute(name, ""); else this.removeAttribute(name);
     return add;
   }
+  /** Joins adjacent text children and drops empty ones, in the whole subtree. */
+  normalize() {
+    for (let node = this.firstChild; node; ) {
+      if (node.nodeType !== 3) {
+        node.normalize();
+        node = node.nextSibling;
+        continue;
+      }
+      let next = node.nextSibling;
+      if (node.length === 0) {
+        node.remove();
+        node = next;
+        continue;
+      }
+      let joined = "";
+      for (let sibling = next; sibling?.nodeType === 3; sibling = sibling.nextSibling) joined += sibling.data;
+      let length = node.length;
+      node.replaceData(length, 0, joined);
+      for (let current = next; current?.nodeType === 3; current = current.nextSibling) {
+        const index = indexIn(current);
+        if (current._rangeRefs || this._rangeRefs) visitRanges(current,this,(range) => range._joined(current, node, length, index));
+        length += current.length;
+      }
+      while (next?.nodeType === 3) {
+        const after = next.nextSibling;
+        next.remove();
+        next = after;
+      }
+      node = next;
+    }
+  }
+
   contains(node) { for (let n = node; n; n = n.parentNode) if (n === this) return true; return false; }
   appendChild(child) { return include(this, child, null); }
   insertBefore(child, before) { return include(this, child, before); }
@@ -797,13 +832,23 @@ export class Node {
   prepend(...children) { const before = this.firstChild; for (const child of children) include(this, child, before); }
   removeChild(child) {
     if (child.parentNode !== this) throw new TypeError("not a child");
+    if (this._rangeRefs || child._rangeBranch) removingRanges(child,this);
     if (childObservers) mutation(this,"childList",childSubtrees,null,null,null,child,child.previousSibling,child.nextSibling);
-    this.childNodes = this.childNodes.filter(node => node !== child);
+    this.childNodes.splice(this.childNodes.indexOf(child),1);
     child.parentNode = null;
     host.remove(child._id);
     return child;
   }
-  replaceChild(child, old) { this.insertBefore(child, old); return this.removeChild(old); }
+  replaceChild(child,old) {
+    if (old.parentNode!==this) throw formError("NotFoundError","not a child");
+    if (old===child) return old;
+    if (child.contains(this)) throw formError("HierarchyRequestError","invalid replacement");
+    const next=old.nextSibling;
+    const before=next===child ? child.nextSibling : next;
+    this.removeChild(old);
+    this.insertBefore(child,before);
+    return old;
+  }
   replaceChildren(...children) {
     while (this.lastChild) this.removeChild(this.lastChild);
     this.append.apply(this, children);
@@ -1455,18 +1500,57 @@ export function createDocumentFragment() { return new DocumentFragment(); }
 export class Text extends Node {
   constructor(data="") { super(1,"#text"); this.data=data; }
   get length() { return this.data.length; }
-  substringData(offset,count) {
-    offset=offset>>>0;
-    if (offset>this.length) throw formError("IndexSizeError","invalid text offset");
-    return this.data.substring(offset,offset+(count>>>0));
+  get data() { return this._data; }
+  set data(value) {
+    if (this._rangeRefs) this.replaceData(0,this.length,value??"");
+    else this._setData(value);
   }
+  substringData(offset, count) {
+    offset = offset >>> 0;
+    if (offset > this._data.length) throw formError("IndexSizeError", "the offset is past the end of the text");
+    return this._data.substring(offset, offset + (count >>> 0));
+  }
+
+  appendData(data) {
+    this.replaceData(this._data.length, 0, data);
+  }
+
+  insertData(offset, data) {
+    this.replaceData(offset, 0, data);
+  }
+
+  deleteData(offset, count) {
+    this.replaceData(offset, count, "");
+  }
+
+  replaceData(offset, count, data) {
+    offset = offset >>> 0;
+    count = count >>> 0;
+    data = String(data);
+    const old = this._data;
+    if (offset > old.length) throw formError("IndexSizeError", "the offset is past the end of the text");
+    if (offset + count > old.length) count = old.length - offset;
+    if (this._rangeRefs) visitRanges(this,null,(range) => range._replaced(this, offset, count, data.length));
+    const value = old.slice(0, offset) + data + old.slice(offset + count);
+    if (value === old && value !== "") return;
+    this._data = value;
+    host.setText(this._id,value);
+    if (textObservers) mutation(this,"characterData",textSubtrees,null,old);
+  }
+
+  /** Splits at `offset`: this keeps the text before it, and a new next sibling the rest. */
   splitText(offset) {
-    offset=offset>>>0;
-    if (offset>this.length) throw formError("IndexSizeError","invalid text offset");
-    const rest=createText(this.data.slice(offset));
-    if (this.parentNode) this.parentNode.insertBefore(rest,this.nextSibling);
-    if (this.deleteData) this.deleteData(offset,this.length-offset);
-    else this.data=this.data.slice(0,offset);
+    offset = offset >>> 0;
+    const length = this._data.length;
+    if (offset > length) throw formError("IndexSizeError", "the offset is past the end of the text");
+    const rest = new Text(this._data.slice(offset));
+    const parent = this.parentNode;
+    if (parent) {
+      parent.insertBefore(rest, this.nextSibling);
+      const index = indexIn(this);
+      if (this._rangeRefs || parent._rangeRefs) visitRanges(this,parent,(range) => range._split(this, rest, offset, parent, index));
+    }
+    this.replaceData(offset, length - offset, "");
     return rest;
   }
 }
@@ -2047,50 +2131,253 @@ function textLeaves(start) {
   return list;
 }
 
-export class Range {
-  constructor() { this.startContainer = null; this.endContainer = null; this.startOffset = 0; this.endOffset = 0; }
-  setStart(node, offset) { this.startContainer = node; this.startOffset = offset; }
-  setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
-  get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
-  collapse(toStart) {
-    if (toStart) this.setEnd(this.startContainer, this.startOffset);
-    else this.setStart(this.endContainer, this.endOffset);
+// Attach live ranges to their endpoint nodes, so operations in unrelated
+// trees don't have to walk every range ever created. A subtree flag lets
+// removal skip branches with no endpoints. Weak references are pruned on
+// visits and the last registration is cleared as soon as a boundary moves.
+function markRangeAncestors(node) {
+  while (node && !node._rangeBranch) {
+    node._rangeBranch=true;
+    node=node.parentNode;
   }
-  selectNodeContents(node) {
-    const leaves = textLeaves(node);
-    if (leaves.length) { this.setStart(leaves[0],0); this.setEnd(leaves[leaves.length-1],leaves[leaves.length-1].data.length); }
+}
+function trackRange(node, ref) {
+  (node._rangeRefs ??= []).push(ref);
+  markRangeAncestors(node);
+}
+function untrackRange(node, ref) {
+  if (!node?._rangeRefs) return;
+  const list=node._rangeRefs;
+  const i=list.indexOf(ref);
+  if (i>=0) list.splice(i,1);
+  if (!list.length) node._rangeRefs=null;
+}
+function collectRanges(list,node) {
+  const refs=node._rangeRefs;
+  if (!refs) return;
+  let kept=0;
+  for (const ref of refs) {
+    const range=ref.deref();
+    if (!range) continue;
+    refs[kept++]=ref;
+    if (!list.includes(range)) list.push(range);
   }
-  _pieces() {
-    let parent = this.startContainer;
-    if (!parent || !this.endContainer) return [];
-    while (parent.parentNode) parent=parent.parentNode;
-    if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
-      return [{node:this.startContainer,first:Math.min(this.startOffset,this.endOffset),
-        last:Math.max(this.startOffset,this.endOffset)}];
+  refs.length=kept;
+  if (!kept) node._rangeRefs=null;
+}
+function visitRanges(node,other,update) {
+  const ranges=[];
+  collectRanges(ranges,node);
+  if (other) collectRanges(ranges,other);
+  for (const range of ranges) update(range);
+}
+function removingRanges(child,parent) {
+  const ranges=[];
+  collectRanges(ranges,parent);
+  if (child._rangeBranch) {
+    const stack=[child];
+    while (stack.length) {
+      const current=stack.pop();
+      collectRanges(ranges,current);
+      for (const node of current.childNodes) if (node._rangeBranch) stack.push(node);
     }
-    const leaves = textLeaves(parent);
-    const a = leaves.indexOf(this.startContainer);
-    const b = leaves.indexOf(this.endContainer);
-    const pieces = [];
-    if (a < 0 || b < 0) return pieces;
-    const forward = a < b || (a === b && this.startOffset <= this.endOffset);
-    for (let i = Math.min(a,b); i <= Math.max(a,b); i++) {
-      const node = leaves[i];
-      const first = i === Math.min(a,b) ? (forward ? this.startOffset : this.endOffset) : 0;
-      const last = i === Math.max(a,b) ? (forward ? this.endOffset : this.startOffset) : node.data.length;
-      pieces.push({ node,first,last });
+  }
+  if (!ranges.length) return;
+  const index=indexIn(child);
+  for (const range of ranges) range._removing(child,parent,index);
+}
+
+function nodeLength(node) {
+  return node.nodeType === 3 ? node.length : node.childNodes.length;
+}
+
+function indexIn(node) {
+  return node.parentNode ? node.parentNode.childNodes.indexOf(node) : 0;
+}
+
+function rootOf(node) {
+  while (node.parentNode) node = node.parentNode;
+  return node;
+}
+
+function isInclusiveAncestor(ancestor, node) {
+  for (; node; node = node.parentNode) if (node === ancestor) return true;
+  return false;
+}
+
+// -1 when `a` comes before `b` in tree order, 1 after, 0 the same node. One root.
+function treeOrder(a, b) {
+  if (a === b) return 0;
+  const up = [];
+  for (let node = a; node; node = node.parentNode) up.push(node);
+  const other = [];
+  for (let node = b; node; node = node.parentNode) other.push(node);
+  let i = up.length - 1;
+  let j = other.length - 1;
+  while (i >= 0 && j >= 0 && up[i] === other[j]) {
+    i--;
+    j--;
+  }
+  if (i < 0) return -1;
+  if (j < 0) return 1;
+  const siblings = up[i + 1].childNodes;
+  return siblings.indexOf(up[i]) < siblings.indexOf(other[j]) ? -1 : 1;
+}
+
+// The position of boundary point (a, aOffset) relative to (b, bOffset): -1 before, 0 equal,
+// 1 after. Both are in one tree.
+function comparePoints(a, aOffset, b, bOffset) {
+  if (a === b) return aOffset === bOffset ? 0 : aOffset < bOffset ? -1 : 1;
+  if (treeOrder(a, b) > 0) return -comparePoints(b, bOffset, a, aOffset);
+  if (isInclusiveAncestor(a, b)) {
+    let child = b;
+    while (child.parentNode !== a) child = child.parentNode;
+    if (indexIn(child) < aOffset) return 1;
+  }
+  return -1;
+}
+
+// The next node in tree order inside `within`, or null.
+function following(node, within, skipChildren = false) {
+  if (!skipChildren && node.childNodes.length) return node.childNodes[0];
+  for (; node && node !== within; node = node.parentNode) {
+    const next = node.nextSibling;
+    if (next) return next;
+  }
+  return null;
+}
+
+function checkNode(node, what) {
+  if (!(node instanceof Node)) throw new TypeError(what + " is not a node");
+  return node;
+}
+
+/** The fields every range has: two boundary points. */
+export class AbstractRange {
+  constructor() {
+    if (new.target === AbstractRange) throw new TypeError("Illegal constructor");
+  }
+
+  get startContainer() {
+    return this._startNode;
+  }
+
+  get startOffset() {
+    return this._startOffset;
+  }
+
+  get endContainer() {
+    return this._endNode;
+  }
+
+  get endOffset() {
+    return this._endOffset;
+  }
+
+  get collapsed() {
+    return this._startNode === this._endNode && this._startOffset === this._endOffset;
+  }
+}
+
+/** A range that does not follow changes to the tree, and is not checked when made. */
+export class StaticRange extends AbstractRange {
+  constructor(init) {
+    super();
+    if (init == null || typeof init !== "object") throw new TypeError("StaticRange needs its four members");
+    for (const key of ["startContainer", "startOffset", "endContainer", "endOffset"]) {
+      if (init[key] === undefined) throw new TypeError("StaticRange needs " + key);
+    }
+    this._startNode = checkNode(init.startContainer, "startContainer");
+    this._startOffset = init.startOffset >>> 0;
+    this._endNode = checkNode(init.endContainer, "endContainer");
+    this._endOffset = init.endOffset >>> 0;
+  }
+}
+
+// The node a new range starts in: the mounted root, else a detached one of its own.
+let rangeHome = null;
+const geometryOnly = {};
+
+/** A live range: it follows insertions, removals and text changes, as on the web. */
+export class Range extends AbstractRange {
+  static START_TO_START = 0;
+  static START_TO_END = 1;
+  static END_TO_END = 2;
+  static END_TO_START = 3;
+
+  constructor(mode) {
+    super();
+    const home = rootNode ?? (rangeHome ??= createBox());
+    this._startNode = this._endNode = home;
+    this._startOffset = this._endOffset = 0;
+    if (mode===geometryOnly) return;
+    this._live = typeof WeakRef==="function" ? new WeakRef(this) : { deref:()=>this };
+    this._changed();
+  }
+
+  get commonAncestorContainer() {
+    let container = this._startNode;
+    while (!isInclusiveAncestor(container, this._endNode)) container = container.parentNode;
+    return container;
+  }
+
+  _changed() {
+    if (!this._live) return;
+    const a=this._startNode, b=this._endNode;
+    if (this._watchedA!==a || this._watchedB!==b) {
+      untrackRange(this._watchedA,this._live);
+      if (this._watchedB!==this._watchedA) untrackRange(this._watchedB,this._live);
+      trackRange(a,this._live);
+      if (b!==a) trackRange(b,this._live);
+      this._watchedA=a;
+      this._watchedB=b;
+    }
+    if (this._onChange) this._onChange();
+  }
+
+  #set(node, offset, start) {
+    checkNode(node, "the container");
+    offset = offset >>> 0;
+    if (offset > nodeLength(node)) throw formError("IndexSizeError", "the offset is past the end of the node");
+    if (start) {
+      if (rootOf(node) !== rootOf(this._startNode) || comparePoints(node, offset, this._endNode, this._endOffset) > 0) {
+        this._endNode = node;
+        this._endOffset = offset;
+      }
+      this._startNode = node;
+      this._startOffset = offset;
+    } else {
+      if (rootOf(node) !== rootOf(this._startNode) || comparePoints(node, offset, this._startNode, this._startOffset) < 0) {
+        this._startNode = node;
+        this._startOffset = offset;
+      }
+      this._endNode = node;
+      this._endOffset = offset;
+    }
+    this._changed();
+  }
+
+  setStart(node, offset) {
+    this.#set(node, offset, true);
+  }
+
+  setEnd(node, offset) {
+    this.#set(node, offset, false);
+  }
+
+  _pieces() {
+    const start=this._startNode, end=this._endNode;
+    if (start===end && start.nodeType===3)
+      return [{node:start,first:this._startOffset,last:this._endOffset}];
+    const pieces=[];
+    const within=this.commonAncestorContainer;
+    for (let node=following(within,within); node; node=following(node,within)) {
+      if (node.nodeType!==3) continue;
+      if (node===start) pieces.push({node,first:this._startOffset,last:node.length});
+      else if (node===end) pieces.push({node,first:0,last:this._endOffset});
+      else if (this.#contains(node)) pieces.push({node,first:0,last:node.length});
     }
     return pieces;
-  }
-  toString() {
-    let value = "";
-    let parent = null;
-    for (const p of this._pieces()) {
-      if (parent && p.node.parentNode !== parent) value += "\n";
-      value += p.node.data.slice(p.first,p.last);
-      parent = p.node.parentNode;
-    }
-    return value;
   }
   getClientRects() {
     const out = [];
@@ -2119,19 +2406,385 @@ export class Range {
     }
     return new DOMRect(x,y,r-x,b-y);
   }
+
+  setStartBefore(node) {
+    this.#set(parentOf(node), indexIn(node), true);
+  }
+
+  setStartAfter(node) {
+    this.#set(parentOf(node), indexIn(node) + 1, true);
+  }
+
+  setEndBefore(node) {
+    this.#set(parentOf(node), indexIn(node), false);
+  }
+
+  setEndAfter(node) {
+    this.#set(parentOf(node), indexIn(node) + 1, false);
+  }
+
+  collapse(toStart = false) {
+    if (toStart) {
+      this._endNode = this._startNode;
+      this._endOffset = this._startOffset;
+    } else {
+      this._startNode = this._endNode;
+      this._startOffset = this._endOffset;
+    }
+    this._changed();
+  }
+
+  selectNode(node) {
+    const parent = parentOf(node);
+    const index = indexIn(node);
+    this.#select(parent, index, parent, index + 1);
+  }
+
+  selectNodeContents(node) {
+    checkNode(node, "the node");
+    this.#select(node, 0, node, nodeLength(node));
+  }
+
+  #select(startNode, startOffset, endNode, endOffset) {
+    this._startNode = startNode;
+    this._startOffset = startOffset;
+    this._endNode = endNode;
+    this._endOffset = endOffset;
+    this._changed();
+  }
+
+  compareBoundaryPoints(how, sourceRange) {
+    how = Number(how) & 0xffff;
+    if (how > 3) throw formError("NotSupportedError", "compareBoundaryPoints takes 0 to 3");
+    if (!(sourceRange instanceof Range)) throw new TypeError("compareBoundaryPoints takes a Range");
+    if (rootOf(this._startNode) !== rootOf(sourceRange._startNode)) throw formError("WrongDocumentError", "the ranges are in different trees");
+    const thisStart = how === 0 || how === 3;
+    const otherStart = how === 0 || how === 1;
+    return comparePoints(
+      thisStart ? this._startNode : this._endNode,
+      thisStart ? this._startOffset : this._endOffset,
+      otherStart ? sourceRange._startNode : sourceRange._endNode,
+      otherStart ? sourceRange._startOffset : sourceRange._endOffset,
+    );
+  }
+
+  #checkPoint(node, offset) {
+    if (offset > nodeLength(node)) throw formError("IndexSizeError", "the offset is past the end of the node");
+  }
+
+  comparePoint(node, offset) {
+    checkNode(node, "the node");
+    offset = offset >>> 0;
+    if (rootOf(node) !== rootOf(this._startNode)) throw formError("WrongDocumentError", "the node is in a different tree");
+    this.#checkPoint(node, offset);
+    if (comparePoints(node, offset, this._startNode, this._startOffset) < 0) return -1;
+    if (comparePoints(node, offset, this._endNode, this._endOffset) > 0) return 1;
+    return 0;
+  }
+
+  isPointInRange(node, offset) {
+    checkNode(node, "the node");
+    offset = offset >>> 0;
+    if (rootOf(node) !== rootOf(this._startNode)) return false;
+    this.#checkPoint(node, offset);
+    return comparePoints(node, offset, this._startNode, this._startOffset) >= 0
+      && comparePoints(node, offset, this._endNode, this._endOffset) <= 0;
+  }
+
+  intersectsNode(node) {
+    checkNode(node, "the node");
+    if (rootOf(node) !== rootOf(this._startNode)) return false;
+    const parent = node.parentNode;
+    if (!parent) return true;
+    const offset = indexIn(node);
+    return comparePoints(parent, offset, this._endNode, this._endOffset) < 0
+      && comparePoints(parent, offset + 1, this._startNode, this._startOffset) > 0;
+  }
+
+  cloneRange() {
+    const copy = new Range();
+    copy.#select(this._startNode, this._startOffset, this._endNode, this._endOffset);
+    return copy;
+  }
+
+  detach() {}
+
+  #contains(node) {
+    return rootOf(node) === rootOf(this._startNode)
+      && comparePoints(node, 0, this._startNode, this._startOffset) > 0
+      && comparePoints(node, nodeLength(node), this._endNode, this._endOffset) < 0;
+  }
+
+  #partlyContains(node) {
+    return isInclusiveAncestor(node, this._startNode) !== isInclusiveAncestor(node, this._endNode);
+  }
+
+  toString() {
+    const start = this._startNode;
+    const end = this._endNode;
+    if (start === end && start.nodeType === 3) return start.data.slice(this._startOffset, this._endOffset);
+    let text = start.nodeType === 3 ? start.data.slice(this._startOffset) : "";
+    const within = this.commonAncestorContainer;
+    for (let node = following(within, within); node; node = following(node, within)) {
+      if (node.nodeType === 3 && this.#contains(node)) text += node.data;
+    }
+    if (end.nodeType === 3) text += end.data.slice(0, this._endOffset);
+    return text;
+  }
+
+  // The parts of the contents algorithms the three of them share.
+  #split() {
+    const startNode = this._startNode;
+    const endNode = this._endNode;
+    const common = this.commonAncestorContainer;
+    const children = common.childNodes;
+    const first = isInclusiveAncestor(startNode, endNode) ? null : children.find((child) => this.#partlyContains(child)) ?? null;
+    let last = null;
+    if (!isInclusiveAncestor(endNode, startNode)) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        if (this.#partlyContains(children[i])) {
+          last = children[i];
+          break;
+        }
+      }
+    }
+    return { common, first, last, contained: children.filter((child) => this.#contains(child)) };
+  }
+
+  // Where the range collapses after its contents leave.
+  #after() {
+    if (isInclusiveAncestor(this._startNode, this._endNode)) return [this._startNode, this._startOffset];
+    let reference = this._startNode;
+    while (reference.parentNode && !isInclusiveAncestor(reference.parentNode, this._endNode)) reference = reference.parentNode;
+    return [reference.parentNode, indexIn(reference) + 1];
+  }
+
+  deleteContents() {
+    if (this.collapsed) return;
+    const startNode = this._startNode;
+    const startOffset = this._startOffset;
+    const endNode = this._endNode;
+    const endOffset = this._endOffset;
+    if (startNode === endNode && startNode.nodeType === 3) {
+      startNode.replaceData(startOffset, endOffset - startOffset, "");
+      return;
+    }
+    const remove = [];
+    const within = this.commonAncestorContainer;
+    for (let node = following(within, within); node; ) {
+      if (this.#contains(node)) {
+        remove.push(node);
+        node = following(node, within, true);
+      } else {
+        node = following(node, within);
+      }
+    }
+    const [node, offset] = this.#after();
+    if (startNode.nodeType === 3) startNode.replaceData(startOffset, startNode.length - startOffset, "");
+    for (const child of remove) child.remove();
+    if (endNode.nodeType === 3) endNode.replaceData(0, endOffset, "");
+    this.#select(node, offset, node, offset);
+  }
+
+  #contents(extract) {
+    const fragment = new DocumentFragment();
+    if (this.collapsed) return fragment;
+    const startNode = this._startNode;
+    const startOffset = this._startOffset;
+    const endNode = this._endNode;
+    const endOffset = this._endOffset;
+    if (startNode === endNode && startNode.nodeType === 3) {
+      const clone = startNode.cloneNode();
+      clone.data = startNode.substringData(startOffset, endOffset - startOffset);
+      fragment.appendChild(clone);
+      if (extract) startNode.replaceData(startOffset, endOffset - startOffset, "");
+      return fragment;
+    }
+    const { first, last, contained } = this.#split();
+    const after = extract ? this.#after() : null;
+    if (first?.nodeType === 3) {
+      const clone = startNode.cloneNode();
+      clone.data = startNode.substringData(startOffset, startNode.length - startOffset);
+      fragment.appendChild(clone);
+      if (extract) startNode.replaceData(startOffset, startNode.length - startOffset, "");
+    } else if (first) {
+      const clone = first.cloneNode();
+      fragment.appendChild(clone);
+      const inner = new Range();
+      inner.#select(startNode, startOffset, first, nodeLength(first));
+      clone.appendChild(inner.#contents(extract));
+    }
+    for (const child of contained) fragment.appendChild(extract ? child : child.cloneNode(true));
+    if (last?.nodeType === 3) {
+      const clone = endNode.cloneNode();
+      clone.data = endNode.substringData(0, endOffset);
+      fragment.appendChild(clone);
+      if (extract) endNode.replaceData(0, endOffset, "");
+    } else if (last) {
+      const clone = last.cloneNode();
+      fragment.appendChild(clone);
+      const inner = new Range();
+      inner.#select(last, 0, endNode, endOffset);
+      clone.appendChild(inner.#contents(extract));
+    }
+    if (extract) this.#select(after[0], after[1], after[0], after[1]);
+    return fragment;
+  }
+
+  /** Moves the contents into a new fragment and collapses the range where they were. */
+  extractContents() {
+    return this.#contents(true);
+  }
+
+  /** Copies the contents into a new fragment. */
+  cloneContents() {
+    return this.#contents(false);
+  }
+
+  /** The nodes `html` parses to, in a new fragment, as the DOM Parsing spec's createContextualFragment. */
+  createContextualFragment(html) {
+    const fragment = new DocumentFragment();
+    parseHTML(String(html), fragment);
+    return fragment;
+  }
+
+  /** Inserts `node` at the start of the range. */
+  insertNode(node) {
+    checkNode(node, "the node");
+    const start = this._startNode;
+    if ((start.nodeType === 3 && !start.parentNode) || start === node) {
+      throw formError("HierarchyRequestError", "cannot insert the node there");
+    }
+    let reference = start.nodeType === 3 ? start : start.childNodes[this._startOffset] ?? null;
+    const parent = reference ? reference.parentNode : start;
+    if (isInclusiveAncestor(node, parent)) throw formError("HierarchyRequestError", "a node cannot be inserted into itself");
+    if (parent.nodeType === 3) throw formError("HierarchyRequestError", "text has no children");
+    if (start.nodeType === 3) reference = start.splitText(this._startOffset);
+    if (node === reference) reference = node.nextSibling;
+    if (node.parentNode) node.remove();
+    let offset = reference ? indexIn(reference) : nodeLength(parent);
+    offset += node.nodeType === 11 ? node.childNodes.length : 1;
+    parent.insertBefore(node, reference);
+    if (this.collapsed) this.#set(parent, offset, false);
+  }
+
+  /** Wraps the contents in `newParent`. */
+  surroundContents(newParent) {
+    checkNode(newParent, "the new parent");
+    const within = this.commonAncestorContainer;
+    for (let node = within; node; node = following(node, within)) {
+      if (node.nodeType !== 3 && this.#partlyContains(node)) {
+        throw formError("InvalidStateError", "the range splits an element");
+      }
+    }
+    if (newParent.nodeType === 11) throw formError("InvalidNodeTypeError", "a fragment cannot surround the range");
+    const fragment = this.extractContents();
+    while (newParent.firstChild) newParent.removeChild(newParent.firstChild);
+    this.insertNode(newParent);
+    newParent.appendChild(fragment);
+    this.selectNode(newParent);
+  }
+
+  // The DOM Standard's live range steps, run by the nodes as they change.
+
+  _inserted(parent, index) {
+    const a = this._startNode, b = this._startOffset, c = this._endNode, d = this._endOffset;
+    if (this._startNode === parent && this._startOffset > index) this._startOffset++;
+    if (this._endNode === parent && this._endOffset > index) this._endOffset++;
+    if (a !== this._startNode || b !== this._startOffset || c !== this._endNode || d !== this._endOffset) this._changed();
+  }
+
+  _removing(child, parent, index) {
+    const a = this._startNode, b = this._startOffset, c = this._endNode, d = this._endOffset;
+    if (isInclusiveAncestor(child, this._startNode)) {
+      this._startNode = parent;
+      this._startOffset = index;
+    }
+    if (isInclusiveAncestor(child, this._endNode)) {
+      this._endNode = parent;
+      this._endOffset = index;
+    }
+    if (this._startNode === parent && this._startOffset > index) this._startOffset--;
+    if (this._endNode === parent && this._endOffset > index) this._endOffset--;
+    if (a !== this._startNode || b !== this._startOffset || c !== this._endNode || d !== this._endOffset) this._changed();
+  }
+
+  _replaced(node, offset, count, added) {
+    const a = this._startNode, b = this._startOffset, c = this._endNode, d = this._endOffset;
+    if (this._startNode === node) {
+      if (this._startOffset > offset + count) this._startOffset += added - count;
+      else if (this._startOffset > offset) this._startOffset = offset;
+    }
+    if (this._endNode === node) {
+      if (this._endOffset > offset + count) this._endOffset += added - count;
+      else if (this._endOffset > offset) this._endOffset = offset;
+    }
+    if (a !== this._startNode || b !== this._startOffset || c !== this._endNode || d !== this._endOffset) this._changed();
+  }
+
+  _split(node, rest, offset, parent, index) {
+    const a = this._startNode, b = this._startOffset, c = this._endNode, d = this._endOffset;
+    if (this._startNode === node && this._startOffset > offset) {
+      this._startNode = rest;
+      this._startOffset -= offset;
+    }
+    if (this._endNode === node && this._endOffset > offset) {
+      this._endNode = rest;
+      this._endOffset -= offset;
+    }
+    if (this._startNode === parent && this._startOffset === index + 1) this._startOffset++;
+    if (this._endNode === parent && this._endOffset === index + 1) this._endOffset++;
+    if (a !== this._startNode || b !== this._startOffset || c !== this._endNode || d !== this._endOffset) this._changed();
+  }
+
+  _joined(current, node, length, index) {
+    const a = this._startNode, b = this._startOffset, c = this._endNode, d = this._endOffset;
+    if (this._startNode === current) {
+      this._startNode = node;
+      this._startOffset += length;
+    }
+    if (this._endNode === current) {
+      this._endNode = node;
+      this._endOffset += length;
+    }
+    if (this._startNode === current.parentNode && this._startOffset === index) {
+      this._startNode = node;
+      this._startOffset = length;
+    }
+    if (this._endNode === current.parentNode && this._endOffset === index) {
+      this._endNode = node;
+      this._endOffset = length;
+    }
+    if (a !== this._startNode || b !== this._startOffset || c !== this._endNode || d !== this._endOffset) this._changed();
+  }
 }
-export function createRange() { return new Range(); }
-function rangeAt(startNode,startOffset,endNode,endOffset) {
-  const range = new Range();
+
+for (const [name, value] of [["START_TO_START", 0], ["START_TO_END", 1], ["END_TO_END", 2], ["END_TO_START", 3]]) {
+  Object.defineProperty(Range.prototype, name, { value, enumerable: true });
+}
+
+function parentOf(node) {
+  checkNode(node, "the node");
+  if (!node.parentNode) throw formError("InvalidNodeTypeError", "the node has no parent");
+  return node.parentNode;
+}
+
+/** A new live range, collapsed at the start of the root. */
+export function createRange() {
+  return new Range();
+}
+
+function rangeAt(startNode,startOffset,endNode,endOffset,mode) {
+  const range = new Range(mode);
   range.setStart(startNode,startOffset);
   range.setEnd(endNode,endOffset);
   return range;
 }
 export function rangeClientRects(startNode,startOffset,endNode,endOffset) {
-  return rangeAt(startNode,startOffset,endNode,endOffset).getClientRects();
+  return rangeAt(startNode,startOffset,endNode,endOffset,geometryOnly).getClientRects();
 }
 export function rangeBoundingClientRect(startNode,startOffset,endNode,endOffset) {
-  return rangeAt(startNode,startOffset,endNode,endOffset).getBoundingClientRect();
+  return rangeAt(startNode,startOffset,endNode,endOffset,geometryOnly).getBoundingClientRect();
 }
 export function caretPositionFromPoint(x,y) {
   x=Number(x); y=Number(y);
@@ -2161,10 +2814,9 @@ export class Selection {
   get type() { return !this.anchorNode ? "None" : this.isCollapsed ? "Caret" : "Range"; }
   getRangeAt(index) {
     if (index !== 0 || !this.anchorNode) throw new RangeError("invalid selection range");
-    const range = new Range();
-    range.setStart(this.anchorNode,this.anchorOffset);
-    range.setEnd(this.focusNode,this.focusOffset);
-    return range;
+    const backward=comparePoints(this.anchorNode,this.anchorOffset,this.focusNode,this.focusOffset)>0;
+    return backward ? rangeAt(this.focusNode,this.focusOffset,this.anchorNode,this.anchorOffset)
+      : rangeAt(this.anchorNode,this.anchorOffset,this.focusNode,this.focusOffset);
   }
   setBaseAndExtent(a, start, b, end) {
     this.anchorNode = a; this.anchorOffset = start; this.focusNode = b; this.focusOffset = end;
@@ -2174,7 +2826,16 @@ export class Selection {
   extend(node, offset) { this.setBaseAndExtent(this.anchorNode,this.anchorOffset,node,offset); }
   addRange(r) { this.setBaseAndExtent(r.startContainer,r.startOffset,r.endContainer,r.endOffset); }
   removeAllRanges() { this.setBaseAndExtent(null,0,null,0); }
-  toString() { return this.rangeCount ? this.getRangeAt(0).toString() : ""; }
+  toString() {
+    if (!this.rangeCount) return "";
+    let value="", parent=null;
+    for (const piece of this.getRangeAt(0)._pieces()) {
+      if (parent && piece.node.parentNode!==parent) value+="\n";
+      value+=piece.node.data.slice(piece.first,piece.last);
+      parent=piece.node.parentNode;
+    }
+    return value;
+  }
 }
 const selection = new Selection();
 export function getSelection() { return selection; }

@@ -1,6 +1,6 @@
 // Optional DOM globals. Register @silkui/core/globals only for applications
 // which mount a document, leaving ordinary core and worker realms untouched.
-import { MutationObserver, DocumentFragment, Text, Image, createDocumentFragment, createSvgElement,
+import { StaticRange, AbstractRange, MutationObserver, DocumentFragment, Text, Image, createDocumentFragment, createSvgElement,
          Input, FormElement, SelectElement, OptionElement, OptGroupElement, ButtonElement,
          FieldSetElement, LabelElement, ProgressElement, MeterElement, OutputElement, ValidityState,
          Node, createElement, createText, createRange, activeElement, findById,
@@ -60,6 +60,8 @@ globalThis.Node = Node;
 globalThis.Element = Node;
 globalThis.Text = Text;
 globalThis.DocumentFragment = DocumentFragment;
+globalThis.StaticRange = StaticRange;
+globalThis.AbstractRange = AbstractRange;
 globalThis.MutationObserver = MutationObserver;
 globalThis.HTMLImageElement = Image;
 for (const [name,n] of [["ELEMENT_NODE",1],["TEXT_NODE",3],["COMMENT_NODE",8],["DOCUMENT_NODE",9],["DOCUMENT_FRAGMENT_NODE",11]]) {

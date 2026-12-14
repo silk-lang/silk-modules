@@ -31,6 +31,8 @@ check("projected x",Math.abs(transformed.left-10-2*first.left)<0.001,true);
 const projected = caretPositionFromPoint(transformed.left+transformed.width*0.9,transformed.top+transformed.height/2);
 check("inverse mapped caret",projected.offset,1);
 text.data="Wide";
+check("replacing all text collapses the live range",range.collapsed,true);
+range.setEnd(text,1);
 check("new layout invalidates old clusters",range.getBoundingClientRect().width>transformed.width*2,true);
 text.data="A😀B";
 check("surrogate split snaps to the previous boundary",

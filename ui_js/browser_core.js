@@ -380,48 +380,6 @@ Node.prototype.setRangeText = function(replacement,start,end,mode="preserve") {
   this.setSelectionRange(left,right,direction);
 };
 
-// Keep live endpoints attached to their text node, without retaining ranges.
-function endpoint(range,side,node,offset) {
-  if (node !== range[side+"Container"]) {
-    if (node) {
-      if (!node._ranges) node._ranges=[];
-      node._ranges.push({ref:new WeakRef(range),side});
-    }
-    range[side+"Container"]=node;
-  }
-  range[side+"Offset"]=offset;
-}
-Range.prototype.setStart=function(node,offset) { endpoint(this,"start",node,offset); };
-Range.prototype.setEnd=function(node,offset) { endpoint(this,"end",node,offset); };
-Node.prototype.replaceData=function(offset,count,data) {
-  const text=this.data;
-  if (offset<0 || offset>text.length) throw new RangeError("invalid text offset");
-  const end=Math.min(text.length,offset+Math.max(0,count));
-  data=String(data);
-  if(this._ranges)this._ranges=this._ranges.filter(({ref,side})=>{
-    const range=ref.deref();
-    if(!range || range[side+"Container"]!==this)return false;
-    const field=side+"Offset";
-    if(range[field]>end)range[field]+=data.length-(end-offset);
-    else if(range[field]>offset)range[field]=offset;
-    return true;
-  });
-  this.data=text.slice(0,offset)+data+text.slice(end);
-};
-Node.prototype.insertData=function(offset,data) { this.replaceData(offset,0,data); };
-Node.prototype.deleteData=function(offset,count) { this.replaceData(offset,count,""); };
-Node.prototype.appendData=function(data) { this.replaceData(this.data.length,0,data); };
-Range.prototype.extractContents=function() {
-  const fragment=createBox();
-  fragment.nodeType=11;
-  for(const piece of this._pieces()) {
-    fragment.append(createText(piece.node.data.slice(piece.first,piece.last)));
-    piece.node.deleteData(piece.first,piece.last-piece.first);
-  }
-  this.collapse(true);
-  return fragment;
-};
-
 // Clipboard access is limited to the synchronous event dispatch. Returning
 // null allows the editor to perform its default action, [] cancels it.
 host.clipboardEvent = function(type, target, text, html, png) {
