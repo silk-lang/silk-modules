@@ -43,6 +43,7 @@ import bytecode { INSPECTABLE, DEBUG_FRAME, SCRIPT_DECLARATION, Follow, WAITING,
 import value { Strings, Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import json_parse as json
 import parser { Parser, parse }
+import dynamic_source
 import pattern as patterns { Matcher, Run }
 import regexp.types { Error as PatternError }
 import regexp.bridge { Subject }
@@ -215,7 +216,8 @@ owned struct Object {
   uncloneable: bool,
   constructor: Link,
   // On a byte view this link records a cloned shared buffer wrapper.
-  // On a Promise it holds the hidden reaction record.
+  // On a Promise it holds the hidden reaction record. A dynamic
+  // function keeps its canonical source string here for toString().
   classBody: Link,
   // One-based slot in VM.elementLists. Zero means no indexed storage.
   // A proxy keeps its handler at element 0. Bound functions use
@@ -4058,14 +4060,23 @@ fn allowedInstruction(vm: &VM,pc: u32,receiver: Value) -> bool {
   return true;
 }
 
+fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer: u32) -> Result<Value,AllocError>;
 fn evalScript(vm: &mut VM,text: Value,receiver: Value,parent: usize,outer: u32) -> Result<Value,AllocError> {
   if (text.tag!=.String) return .Ok(text);
   // Interning the compiled program may grow the string pool under the lexer.
   source:=try ByteBuf.fromStr(vm.a,vm.asText(text));
   parsed:=match parse(vm.a,source.asStr(),tok.LexicalContext.script()) {
-    .Ok(p)=>p,_=>{return .Ok(vm.fail(.SyntaxError));}
+    .Ok(p)=>p,
+    .Err(e)=>{if (e.fault==.Allocation) return .Err(.OutOfMemory); return .Ok(vm.fail(.SyntaxError));}
   };
-  routine:=try vm.program.appendEvaluation(&parsed,NO_NODE,0,outer);
+  return runEvaluation(vm,&parsed,receiver,parent,outer);
+}
+
+fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer: u32) -> Result<Value,AllocError> {
+  routine:=match vm.program.appendEvaluation(parsed,NO_NODE,0,outer) {
+    .Ok(id)=>id,
+    .Err(e)=>{ if (e==.InvalidLayout) return .Ok(vm.fail(.SyntaxError)); return .Err(e); },
+  };
   vm.pinnedStrings=vm.program.strings.count();
   closure:=try vm.make(.Function);
   vm.objects.asMutSlice()[closure.id].function=routine;
@@ -9166,7 +9177,7 @@ fn constructible(vm: &VM, callable: Value) -> bool {
     callable = vm.objects.asSlice()[callable.id].proxy.value();
   }
   return callable.tag == .Native && named(vm.program.strings.text(callable.id),
-    "Date String Number Boolean Array Object RegExp Error EvalError URIError ReferenceError TypeError RangeError SyntaxError Proxy Intl.NumberFormat Intl.DateTimeFormat Intl.Collator Intl.PluralRules Intl.Segmenter");
+    "Date Function String Number Boolean Array Object RegExp Error EvalError URIError ReferenceError TypeError RangeError SyntaxError Proxy Intl.NumberFormat Intl.DateTimeFormat Intl.Collator Intl.PluralRules Intl.Segmenter");
 }
 
 fn realmPrototype(vm: &mut VM,constructor: Value,intrinsic: str) -> Result<Value,AllocError>;
@@ -9781,6 +9792,56 @@ fn asyncFromSyncStep(vm: &mut VM,receiver: Value,action: Action,args: usize,argc
   return iteratorResult(vm,step.value,step.done!=0);
 }
 
+fn dynamicFunction(vm: &mut VM,constructor: Value,args: usize,argc: usize,construct: bool) -> Result<Value,AllocError> {
+  source:=try ByteBuf.fromStr(vm.a,"(function(");
+  for (i: usize=0;i+1<argc;i++) {
+    if (i!=0) try source.push(44);
+    arg:=vm.arg(args,argc,i);
+    text:=try toPropertyKey(vm,arg);
+    if (vm.fault!=.None) return .Ok(undefined());
+    if (text.tag==.Symbol) return .Ok(vm.fail(.TypeError));
+    try source.pushStr(vm.asText(text));
+  }
+  split:=source.len()+2;
+  try source.pushStr("\n) {\n");
+  if (argc!=0) {
+    arg:=vm.arg(args,argc,argc-1);
+    text:=try toPropertyKey(vm,arg);
+    if (vm.fault!=.None) return .Ok(undefined());
+    if (text.tag==.Symbol) return .Ok(vm.fail(.TypeError));
+    try source.pushStr(vm.asText(text));
+  }
+  try source.pushStr("\n})");
+  parsed:=match parse(vm.a,source.asStr(),tok.LexicalContext.script()) {
+    .Ok(p)=>p,
+    .Err(e)=>{if (e.fault==.Allocation) return .Err(.OutOfMemory); return .Ok(vm.fail(.SyntaxError));}
+  };
+  if (!dynamic_source.valid(&parsed,split,source.len())) return .Ok(vm.fail(.SyntaxError));
+  proto:=undefined();
+  if (construct && !same(vm.newTarget,constructor)) {
+    target:=vm.newTarget;
+    key:=try vm.string("prototype");
+    proto=try read(vm,target,key,false);
+    if (vm.fault!=.None) return .Ok(undefined());
+  }
+  global:=vm.global;
+  bindings:=vm.program.globalBindings();
+  entry:=vm.program.entry==NO_NODE ? 0U : vm.program.entry;
+  result:=try runEvaluation(vm,&parsed,global,entry,bindings);
+  if (vm.fault!=.None) return .Ok(undefined());
+  if (result.tag!=.Function) return .Ok(vm.fail(.Invalid));
+  // "anonymous" is a display name, not a local self-binding.
+  name:=try vm.string("anonymous");
+  try nameMethod(vm,result,name,false,false);
+  canonical:=try ByteBuf.fromStr(vm.a,"function anonymous");
+  try canonical.pushStr(source.asStr()[9..source.len()-1]);
+  text:=try vm.string(canonical.asStr());
+  slot:=&mut vm.objects.asMutSlice()[result.id];
+  slot.classBody=link(text);
+  if (reference(proto) || proto.tag==.Native) slot.proto=link(proto);
+  return .Ok(result);
+}
+
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
   if (callee.number == 1.0) {
     if (vm.host == nullptr || construct) return .Ok(vm.fail(.TypeError));
@@ -9805,11 +9866,14 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  if (eq(label,"Function")) return dynamicFunction(vm,callee,args,argc,construct);
   if (eq(label,"eval")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     source:=vm.arg(args,argc,0);
     global:=vm.global;
-    return evalScript(vm,source,global,0,NO_NODE);
+    bindings:=vm.program.globalBindings();
+    entry:=vm.program.entry==NO_NODE ? 0U : vm.program.entry;
+    return evalScript(vm,source,global,entry,bindings);
   }
   atomic:=atomics.index(label);
   if (atomic!=atomics.COUNT) {
@@ -10328,6 +10392,9 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method,"Object.prototype.toString")) return objectTag(vm,receiver);
   if (eq(method, "toString")) {
+    if (receiver.tag == .Function && vm.objects.asSlice()[receiver.id].function!=NO_NODE &&
+        vm.objects.asSlice()[receiver.id].classBody.tag==.String)
+      return .Ok(vm.objects.asSlice()[receiver.id].classBody.value());
     if (receiver.tag == .Function && !vm.images.isEmpty()) {
       id := vm.objects.asSlice()[receiver.id].function;
       layout := &vm.images.asSlice()[0];
