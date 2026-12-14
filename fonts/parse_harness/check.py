@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core table and metrics dumps with the corresponding Silk fields.
+"""Compare Vel directory, core, layout and metrics dumps with the corresponding Silk fields.
 
 The default mode checks frozen hashes of outputs projected by the Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
-The comparison covers the v1 and v2 fields plus the vertical metrics tables.
-Graph and model APIs introduced after v2 remain outside this comparison.
+The comparison covers the v1 through v3 fields plus the vertical metrics tables.
+Variation and model APIs introduced after v3 remain outside this comparison.
 """
 import argparse
 import hashlib
@@ -158,6 +158,9 @@ def cmaps():
 CORE = re.compile(rb'^font\[\d+\]\.(?:head|maxp|MAXP|cmap|DMAP|hhea|HHEA|hmtx|HMTX|name|OS/2|post)\.')
 
 
+LAYOUT = re.compile(rb'^font\[\d+\]\.(?:GDEF|GSUB|GPOS)\.')
+
+
 class Core:
     """Expand v9 shared views to the independent records of format 2.
 
@@ -206,10 +209,12 @@ def profiles(reference, path):
         directory = bytearray(b'font-dump.version=1\ndump.scope=directory\n')
         metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
         core = Core()
+        layout = bytearray(b'font-dump.version=3\ndump.scope=layout-tables\n')
         for line in output:
             if not line.endswith(b'\n') or b'=traversal-limit' in line:
                 raise ValueError(f'{path.name}: incomplete Silk dump')
             if DIRECTORY.match(line):
+                layout.extend(line)
                 directory.extend(line)
                 metrics.extend(line)
                 core.add(line)
@@ -217,10 +222,14 @@ def profiles(reference, path):
                 if METRICS.match(line):
                     metrics.extend(line)
                 if CORE.match(line):
+                    layout.extend(line)
                     core.add(line)
+                elif LAYOUT.match(line) and b'.intersections[' not in line and b'.evaluated[' not in line:
+                    # Intersections arrived in format 7, store evaluations in 4.
+                    layout.extend(line)
         if b'file.length=' not in directory:
             raise ValueError(f'{path.name}: missing length')
-        return directory, metrics, core.data
+        return directory, metrics, core.data, layout
 
 
 def build_reference(src, temp):
@@ -234,6 +243,34 @@ def build_reference(src, temp):
     return reference
 
 
+def layout_collections(vel, temp):
+    """Batch single-table fixtures as TTC faces to amortize subprocess startup.
+
+    The graph cache must start fresh for each face. Relocate only the one
+    table record in each directory. Its original table bytes stay intact.
+    """
+    dest = temp/'layout'
+    subprocess.run([vel, 'task', 'generate-layout', dest], cwd=ROOT/'fonts/maintenance', check=True)
+    paths = sorted(dest.glob('*.ttf'))
+    if len(paths) != 2650:
+        raise ValueError(f'expected 2650 layout probes, received {len(paths)}')
+    for start in range(0, len(paths), 128):
+        batch = paths[start:start+128]
+        header = bytearray(b'ttcf'+pack('>II',65536,len(batch)))
+        base = len(header)+4*len(batch)
+        data = bytearray()
+        for path in batch:
+            raw = bytearray(path.read_bytes())
+            if (len(raw) < 28 or raw[:6] != pack('>IH',65536,1)
+                    or raw[20:28] != pack('>II',28,len(raw)-28)):
+                raise ValueError(f'invalid layout probe {path.name}')
+            offset = base+len(data)
+            header.extend(pack('>I',offset))
+            raw[20:24] = pack('>I',offset+28)
+            data.extend(raw)
+        yield f'layout-{start:04d}.ttc', header+data
+
+
 def compare(args, temp):
     reference = args.reference
     if args.build_reference:
@@ -243,7 +280,7 @@ def compare(args, temp):
     for backend in backends:
         exe = temp/backend
         subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
-        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
+        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
         if Path('/dev/full').exists():
@@ -253,12 +290,12 @@ def compare(args, temp):
                         raise ValueError(f'{backend}: write failure was not reported for {arg}')
         tools.append(exe)
     manifest = []
-    lines = [0,0,0]
+    lines = [0,0,0,0]
     for name, data in itertools.chain(containers(),cmaps(),tables()):
         path = temp/name
         path.write_bytes(data)
         oracle = profiles(reference,path) if reference else None
-        for profile, flags in enumerate(([],['--metrics'],['--tables'])):
+        for profile, flags in enumerate(([],['--metrics'],['--tables'],['--layout'])):
             expected = oracle[profile] if oracle else None
             for exe in tools:
                 result = subprocess.run([exe,*flags,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
@@ -270,13 +307,30 @@ def compare(args, temp):
                             raise ValueError(f'{name} {flags} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
                     raise ValueError(f'{name}: newline mismatch')
             lines[profile] += expected.count(b'\n')
-            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{("directory","metrics","tables")[profile]}\n')
+            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{("directory","metrics","tables","layout")[profile]}\n')
+    fixtures = len(manifest)//4
+    probe_lines = 0
+    for name, data in layout_collections(args.vel, temp):
+        path = temp/name
+        path.write_bytes(data)
+        expected = profiles(reference,path)[3] if reference else None
+        for exe in tools:
+            actual = subprocess.run([exe,'--layout',path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
+            if expected is None:
+                expected = actual
+            if expected != actual:
+                for i,(a,b) in enumerate(itertools.zip_longest(expected.splitlines(),actual.splitlines()),1):
+                    if a != b:
+                        raise ValueError(f'{name} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
+                raise ValueError(f'{name}: newline mismatch')
+        probe_lines += expected.count(b'\n')
+        manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.layout\n')
     hashes = ''.join(manifest)
     if args.refresh:
         GOLDEN.write_text(hashes)
     elif hashes != GOLDEN.read_text():
         raise ValueError('Projected dump hashes changed. Check with --reference or --build-reference.')
-    print(f'{len(manifest)//3} fixtures, {lines[0]} directory, {lines[1]} metrics and {lines[2]} core-table lines per backend, {", ".join(backends)} passed')
+    print(f'{fixtures} fixtures, {lines[0]} directory, {lines[1]} metrics, {lines[2]} core-table and {lines[3]} layout lines plus {probe_lines} lines for 2650 layout probes per backend, {", ".join(backends)} passed')
 
 
 if __name__ == '__main__':

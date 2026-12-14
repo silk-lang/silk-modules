@@ -45,8 +45,8 @@ The [strict PNG check](browser/goldens.mjs) compares CPU bytes from the
 guest's initial frame to the original unfiltered RGBA images. Set
 `MODULES` to select another modules checkout. It writes
 `build/ui-goldens-BACKEND.json` and exits nonzero on any changed pixel.
-This check currently reports differences on all four images, especially
-text antialiasing and fractional edges. It is an opt-in comparison.
+All four initial frames match the original PNGs byte for byte with both
+Direct and LLVM Wasm. This comparison runs on request.
 The browser renderer test separately scrolls the inbox by 60.25 pixels
 and compares GPU output to Vel's CPU rendering.
 

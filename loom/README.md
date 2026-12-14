@@ -254,7 +254,7 @@ These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, com
 2. Call `poll` periodically even when idle. Each call processes at most one request. Input commands pass through the same SilkUI event dispatcher as window input. The adapter settles model and view changes before the next input. Call `apply` on the next host turn for deferred state restores. Schedule a frame when either reports a change.
 3. After drawing, call `afterFrame(&host, &tree, treeChanged)`. It queues subscribed tree changes, frames, initial roots, program messages and Program panel mutations. Pass a change flag covering application and tree edits.
 
-Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. SilkUI test IDs, multi-root filtering, complete computed styles, arbitrary-depth pick paths, event history, screenshots and generic remote panel input remain open.
+Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. SilkUI test IDs, multi-root filtering, complete computed styles, arbitrary-depth pick paths, event history and generic remote panel input remain open.
 
 [The design adapter](design.vel) handles `setStyle`, `resetStyles`, `edits`, `comment`, `resolve`, `highlight` and `pickMode`. It supports base, hover, active, focus and focus-visible declarations and keeps a shared edit log across inspector connections. Node generations prevent old edits from affecting recycled IDs. The overlay handles dimensions, spacing, position, flex settings, alignment, colors and simple borders and radii. CSS syntax and property support are checked using the Vel CSS parser. Its property catalog includes properties the native renderer cannot display, such as font changes in Notes. The protocol currently returns a reduced change record without full target ancestry or original CSS.
 
@@ -276,7 +276,32 @@ The client retries disconnected sessions once per second. It subscribes to tree,
 - Select a message to inspect the model diff. Restore this step asks the app to restore the saved model on the next host turn. The journal keeps at most 200 steps and skips oversized snapshots.
 - Enter CSS for the selected node, for example `width: 120px; background-color: #1458ac`. Press Enter or Apply. Tab completes a declaration. Up and Down step the last number, with Shift for ten and Alt for a tenth. Reset removes the node's edits. Press Enter in the comment box to leave a comment. Clicking a Changes entry resolves or reopens it.
 
-The standalone client still lacks docking, narrow-window stacking, generic remote extension panels, a full box-model diagram and the complete event and performance timelines. The editor fields use end-of-string editing.
+Embedded DevTools use the same [client and renderer](devtools_panel.vel)
+over a local channel in the application's process. Set
+`SILK_UI_DEVTOOLS=window` or `SILK_UI_DEVTOOLS=dock` for the
+inspectable Todo app or counter. The separate `SILK_UI_INSPECT`
+setting can enable a socket simultaneously. From `loom/tasks`, run
+`vel task native devtools embedded --dock` for Todo or
+`vel task native devtools embedded --check` to test both modes.
+
+[The window host](window_loom.vel) keeps the panel outside the application
+tree. `launchRetained` takes a callback exposing the latest premultiplied
+RGBA frame. The host presents this frame and optionally composites the
+dock below it. The original `launch` supports renderers that present
+their own frames and uses a separate window for DevTools. A retained
+renderer also enables the [screenshot command](frame_capture.vel),
+including node queries and `maxWidth` between 1 and 4096. Only the
+application is captured. PNG encoding is synchronous and uses stored
+deflate blocks. If a reply would exceed the 4 MiB line limit, request a
+smaller width. The screenshot uses the latest completed frame.
+
+Below 820 CSS pixels, the Inspector shares the middle pane with Messages
+and Changes. Use its tab to edit CSS and comments, read the selected
+message or restore a journal step. Widening the window brings back
+the separate inspector pane. DevTools windows support widths down to
+480 pixels.
+
+The standalone client still lacks generic remote extension panels, a full box-model diagram and the complete event and performance timelines. The editor fields use end-of-string editing.
 
 ## DOM hydration
 

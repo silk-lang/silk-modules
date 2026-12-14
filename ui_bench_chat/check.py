@@ -21,7 +21,8 @@ def run(binary, *flags):
 def main():
     os.chdir(Path(__file__).parent)
     backends = sys.argv[1:] or ["direct", "llvm"]
-    expected = None
+    # ui-bench-chat in modules at f87d615, using the bundled fonts.
+    expected = dict(checksum="0x69a01e8ce1e1779f", glyphs="750901", text_fragments="258443")
     for backend in backends:
         subprocess.run([os.environ.get("VEL", "vel"), "build", "--backend=" + backend, "-O3"], check=True)
         binary = Path(".vel-cache/out/ui-bench-chat")
@@ -32,11 +33,8 @@ def main():
         assert int(cached["shaper_calls"]) < int(fresh["shaper_calls"])
         assert int(fresh["glyph_cache_hits"]) == 0
         assert int(fresh["line_cache_hits"]) == 0
-        for field in ("checksum", "glyphs", "text_fragments"):
-            assert cached[field] == fresh[field], (field, cached[field], fresh[field])
-        if expected is not None:
-            assert expected == cached["checksum"]
-        expected = cached["checksum"]
+        for field, source in expected.items():
+            assert cached[field] == fresh[field] == source, (field, cached[field], fresh[field], source)
         for invalid in ("0", "xyz", "257"):
             assert subprocess.run([binary, "--runs", invalid]).returncode == 2
 

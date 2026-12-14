@@ -38,6 +38,25 @@ function smoke() {
   const grid=doc(node(null,{display:'grid',width:300,gridTemplateColumns:[100,{fr:1}]}),
     node(0,{height:12}),node(0,{height:14}));
   assert.deepEqual(invoke(grid).result.sources.map(r=>[r.x,r.width]),[[0,300],[0,100],[100,200]]);
+  // Absolute descendants contribute to their containing block, even when
+  // an intermediate DOM parent clips. Fixed descendants remain in the viewport.
+  const absolute=doc(node(null,{position:'relative',width:100,height:100}),
+    node(0,{width:50,height:50,overflow:'hidden'}),
+    node(1,{position:'absolute',insetLeft:250,insetTop:180,width:20,height:20}),
+    node(1,{position:'fixed',insetLeft:700,insetTop:400,width:20,height:20}));
+  const overflow=invoke(absolute).result.sources;
+  assert.deepEqual(overflow.map(s=>s.scrollableOverflowWidth),[270,50,20,20]);
+  const scrollGrid=doc({...node(null,{display:'grid',width:50,height:20,overflow:'auto',
+    gridTemplateColumns:[120],gridTemplateRows:[20]}),scrollOffset:{x:100,y:0}},
+    node(0,{width:10,height:10}));
+  const scrolled=invoke(scrollGrid).result;
+  assert.equal(scrolled.sources[0].scrollableOverflowWidth,120);
+  assert.equal(scrolled.sources[1].x,-70);
+  assert.deepEqual(scrolled.boxes[0].scrollOffset,{x:70,y:0});
+  const flexStatic=doc(node(null,{position:'relative',width:200,height:200}),
+    node(0,{display:'flex',width:100,height:20,marginTop:50}),
+    node(1,{position:'absolute',width:10,height:40,alignSelf:'center',alignSelfSafety:'safe'}));
+  assert.equal(invoke(flexStatic).result.sources[2].rects[0].y,40);
   const hidden=doc(node(null),node(0,{display:'none'}),node(1,{width:30}),node(0,{height:14}));
   assert.deepEqual(invoke(hidden).result.sources.map(r=>r.firstBox),[0,null,null,1]);
   const ops=[{op:'insert',parent:0,before:1,style:{height:10}},

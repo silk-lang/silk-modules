@@ -22,7 +22,7 @@ vel run --target compression-job-tests --backend=llvm -O3 --cfg allocChecks
 
 [compressionJobs](../integration/compression_jobs.vel) in the root facade adapts codecs to the existing [work pool](../silkui/pool.vel). Use `Work.make` with a thread-safe allocator that outlives the pool and pending operations. `setInput` copies a chunk once. `submit` transfers ownership of the stream and both reusable buffers until `wait()` returns the work. On a partial write, resubmit the work without replacing the input. Read the result with `step()`, `bytes()` and `remaining()`. Cancellation before execution returns `.None`. Running native calls finish normally. A wake handle can notify an event loop. See the [integration test](../integration/compression_tests.vel).
 
-The worker currently accepts basic configuration and size pledges. Use the synchronous API for borrowed dictionaries and extra parameter slices. JavaScript handles, ArrayBuffer leases, native error message conversion, snapshot accounting and JS callbacks still require runtime integration. System codec versions can produce different compressed bytes from Silk's pinned libraries.
+The worker currently accepts basic configuration and size pledges. Use the synchronous API for borrowed dictionaries and extra parameter slices. The [Node zlib binding](../silkjs_zlib/) implements JavaScript handles, callbacks, scoped ArrayBuffer access and native error message conversion. Its callback API schedules codec operations on the event loop. Worker dispatch and snapshot accounting remain separate. For Node-compatible DEFLATE bytes see the optional Chromium build in that package.
 
 ## Command-line workloads
 

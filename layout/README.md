@@ -39,13 +39,13 @@ Check the boolean result of each compute before reading geometry. `sourceBounds(
 
 - Block boxes support automatic widths and heights, min/max bounds, padding, borders, percentages, adjoining sibling margin collapse, horizontal auto margins and aspect ratios. Relative, absolute, fixed and sticky positioning support physical insets.
 - Flexbox supports row and column directions, RTL, order, reversal, multiline wrapping, gaps, automatic minimums, auto margins, first baselines and alignment. The flexible length algorithm repeatedly freezes clamped items and redistributes remaining space with scaled shrink weights and fractional factors.
-- Grid supports row and column flow, dense or sparse packing, explicit placement, spans, gaps, fixed, percent, auto, fractional and pixel-minimum flexible tracks. The occupancy map supports up to 64 tracks per axis including implicit tracks. Invalid spans, out-of-range templates and overflow of the occupancy map make the compute fail.
+- Grid supports row and column flow, dense or sparse packing, explicit placement, spans, gaps, fixed, percent, auto, fractional and pixel-minimum flexible tracks. Linear row-major placement with fixed column counts supports up to 1,024 rows and 64 columns. The occupancy map for explicit placements, spans, column flow and collapsed tracks supports up to 64 tracks per axis including implicit tracks. Invalid spans, out-of-range templates and overflow of the occupancy map make the compute fail.
 
 For four equal grid columns set `style.columns = Template.repeat(4, Track.minmax(0, 1))`. For heterogeneous tracks use `Template.range(start, count)` and pass a shared track slice to `tree.computeWithTracks(width, height, tracks)`. Set `style.rows.implicit` or `style.columns.implicit` to change automatic track sizing. A child uses one-based `gridColumn` and `gridRow` starts, with zero selecting auto placement. Both spans default to one.
 
 ## Responsive grids
 
-`Template.autoRepeat(Track.minmax(20, 1), Repeat.Fit)` generates as many columns as fit at a minimum of 20 pixels, collapses unoccupied tracks and shares the remaining space among the occupied tracks. Use `Repeat.Fill` to retain empty tracks. For a repeated subrange of a heterogeneous template, set `mode`, `repeatStart` and `repeatCount` on a `Template.range` containing one copy of the pattern. `implicitStart` and `implicitCount` select a cyclic list of implicit track sizes from the shared track buffer. Leading implicit tracks cycle backwards. Both logical axes remain limited to 64 tracks before collapsing empty tracks.
+`Template.autoRepeat(Track.minmax(20, 1), Repeat.Fit)` generates as many columns as fit at a minimum of 20 pixels, collapses unoccupied tracks and shares the remaining space among the occupied tracks. Use `Repeat.Fill` to retain empty tracks. For a repeated subrange of a heterogeneous template, set `mode`, `repeatStart` and `repeatCount` on a `Template.range` containing one copy of the pattern. `implicitStart` and `implicitCount` select a cyclic list of implicit track sizes from the shared track buffer. Leading implicit tracks cycle backwards. Auto-repeat on either axis remains limited to 64 tracks before collapsing empty tracks.
 
 Use `columnLines` and `rowLines` for signed CSS lines. Positive numbers count from the start, negative numbers from the end of the explicit grid, and zero means auto. For example, `GridLines { -2, -1, false }` selects the last explicit track. Set `spanned` for an explicit span with one definite line and specify its length in `columnSpan` or `rowSpan`. A positioned grid resolves absolute descendants against existing grid lines without creating extra tracks. An automatic edge on an absolute child reaches the padding edge.
 
@@ -88,3 +88,19 @@ requests against upstream fixtures and live Chromium and compare retained edits
 to fresh layouts. `Tree.reset` starts a new topology in the same storage.
 `Tree.copyInto` copies nodes and computed caches to a second tree of sufficient
 capacity. `Tree.invalidateAll` marks every node for a cold layout.
+
+
+## Scrolling and containment
+
+`setScrollExtent(id, width, height)` supplies the scrollable size for a sticky
+child whose own parent is the scroll container. Apply it with the used scroll
+offsets whenever content size changes. `gridExtent(id)` reports aligned
+in-flow track bounds in content coordinates for scrollable grids. This
+includes empty tracks. The [fixture harness](harness/README.md) uses this
+information to clamp scroll requests before reporting geometry.
+
+`Style.containStrict` prevents descendants from contributing intrinsic size
+to their container, clips overflowing content and establishes a containing
+block for positioned descendants. SilkUI can relayout a contained subtree
+on its own when no stacking, topology, track or viewport change invalidates
+the enclosing tree.

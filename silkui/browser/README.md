@@ -23,18 +23,13 @@ done
 
 [The test page](test-page.html) also provides the upstream `window.runTrees(indices, timeout)` entry point when the repository root is served over localhost. Append `?backend=llvm` to select the LLVM guest. Each result includes the index, dimensions and tightly packed RGBA8 arrays from the CPU and GPU.
 
-The fixtures use explicit box sizes and positions from the Silk layout outputs, including the two highlighted lines and selection. Automatic CSS sizing of every box, exact chart rasterization and interactive editing behavior still differ from the Silk fixtures.
+The fixtures use explicit box sizes and positions from the Silk layout outputs, including the two highlighted lines and selection. Automatic CSS sizing of every box and interactive editing behavior still differ from the Silk fixtures.
 
-The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader. The card chart had eight channel values differing by more than eight levels per channel order, with a peak of 13 out of 255. The other scenes differed by at most one level.
+The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader.
 
-The [optional strict comparison](../TASKS.md) runs with `vel task ui goldens`. It calls `golden_start` to capture the initial frames before the inbox wheel event, compares their CPU RGBA bytes with the original Silk PNGs and exits nonzero for any mismatch. Both backends gave the following results. Text antialiasing and fractional edges still differ.
+The [strict comparison](../TASKS.md) runs with `vel task ui goldens both`. It calls `golden_start` to capture the initial frames before the inbox wheel event. All four CPU images match the original Silk RGBA bytes exactly on both backends. The test fails if any pixel changes. The sibling `../modules` checkout provides the reference images.
 
-| Fixture | Changed pixels | Mean absolute channel difference out of 255 |
-|---|---:|---:|
-| Cards | 14,268 | 0.2993 |
-| Sign-in | 5,152 | 0.1120 |
-| Inbox | 5,647 | 0.1470 |
-| Editor | 3,990 | 0.1721 |
+The painter snaps decoration edges independently of glyph placements, keeps fractional scroll clips and uses the [analytic vector rasterizer](../../vector_coverage) for monochrome glyphs, icon masks and canvas paths. Checks against the GPU use separate tolerances because the shaders approximate corner and stroke coverage.
 
 ## Texture reuse and benchmark
 

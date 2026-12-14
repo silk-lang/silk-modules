@@ -8,7 +8,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.num { f64FromBits, f64ToBits, f64IsFinite, f64IsNan }
 import std.math
-import std.text { trimAscii, findByte }
+import std.text { trimAscii, findByte, eq }
 import utf8 { encode }
 import tokens { LexicalContext }
 import numbers
@@ -95,16 +95,48 @@ pub fn numeric(s: str) -> f64 {
   return negative ? -n.number : n.number;
 }
 
+pub fn units(s: str) -> usize {
+  count: usize = 0;
+  for (i: usize = 0; i < s.len; i++) {
+    if (s[i] < 128 || s[i] >= 192) count++;
+    if (s[i] >= 240) count++;
+  }
+  return count;
+}
+
+// Long concatenations can share immutable prefixes of a backing buffer.
+// A nonzero owner is a one-based item index, always pointing directly at
+// the allocation. No borrowed text is invalidated when more text is added.
+owned struct Entry {
+  bytes: ByteBuf,
+  owner: u32,
+  units: u32,
+  extent: usize,
+  hash: u64,
+}
+
+const SHARED: usize = 128;
+
+fn extendHash(h: u64, suffix: str) -> u64 {
+  for (i: usize = 0; i < suffix.len; i++) h = (h ^ (u64)suffix[i]) * 1099511628211ULL;
+  return h;
+}
+
+fn stringHash(data: str) -> u64 {
+  if (data.len <= SHARED) return hashStr(data).lo;
+  return extendHash(hashStr(data[..SHARED]).lo,data[SHARED..]);
+}
+
 pub owned struct Strings {
   a: AllocRef,
-  items: Vec<ByteBuf>,
+  items: Vec<Entry>,
   index: HashMap<u64, u32>,
   free: Vec<u32>,
 }
 
 impl Strings {
   pub fn new(a: AllocRef) -> Self {
-    s: Self = { a, Vec<ByteBuf>.new(a), HashMap<u64, u32>.new(a), Vec<u32>.new(a) };
+    s: Self = { a, Vec<Entry>.new(a), HashMap<u64, u32>.new(a), Vec<u32>.new(a) };
     return s;
   }
 
@@ -112,31 +144,103 @@ impl Strings {
 
   pub inline fn text(self: &Self, id: u32) -> str {
     if ((usize)id >= self.items.len()) return "";
-    return self.items.asSlice()[id].asStr();
+    entry := &self.items.asSlice()[id];
+    if (entry.owner == 0) return entry.bytes.asStr();
+    return self.items.asSlice()[entry.owner-1].bytes.asStr()[..entry.extent];
   }
 
-  fn canonical(self: &mut Self, text: str) -> Result<u32, AllocError> {
-    h := hashStr(text).lo;
-    while (true) {
-      id := match self.index.get(&h) { .Some(p) => *p, .None => { break; }, };
-      if (self.items.asSlice()[id].eqStr(text)) return .Ok(id);
-      h++;
-    }
+  pub fn length(self: &Self, id: u32) -> usize {
+    if (id >= self.items.len()) return 0;
+    entry := &self.items.asSlice()[id];
+    return entry.owner == 0 ? units(entry.bytes.asStr()) : (usize)entry.units;
+  }
+
+  fn insert(self: &mut Self, h: u64, value: Entry) -> Result<u32, AllocError> {
     if (self.free.len() > 0) {
       id := self.free.asSlice()[self.free.len()-1];
-      bytes := try ByteBuf.fromStr(self.a,text);
       try self.index.insert(h,id);
       _ := self.free.pop();
-      self.items.asMutSlice()[id] = bytes;
+      self.items.asMutSlice()[id] = value;
       return .Ok(id);
     }
     id := (u32)self.items.len();
     if (id == 0xffffffffU) return .Err(.Overflow);
-    bytes := try ByteBuf.fromStr(self.a, text);
     try self.items.reserve(1);
     try self.index.insert(h, id);
-    try self.items.push(bytes);
+    try self.items.push(value);
     return .Ok(id);
+  }
+
+  fn canonical(self: &mut Self, text: str) -> Result<u32, AllocError> {
+    h := stringHash(text);
+    while (true) {
+      id := match self.index.get(&h) { .Some(p) => *p, .None => { break; }, };
+      if (eq(self.text(id),text)) return .Ok(id);
+      h++;
+    }
+    bytes := try ByteBuf.fromStr(self.a,text);
+    entry: Entry = { .bytes = bytes };
+    return self.insert(h,entry);
+  }
+
+  // A branch off an older prefix starts a new buffer, as does an
+  // append that would reallocate a borrowed prefix. Surrogate pairs
+  // spanning the boundary need the normal canonicalization pass.
+  pub fn concat(self: &mut Self, left: u32, right: u32) -> Result<Value,AllocError> {
+    a := self.text(left);
+    b := self.text(right);
+    if (a.len == 0) return .Ok(item(.String,right));
+    if (b.len == 0) return .Ok(item(.String,left));
+    if (a.len < SHARED || a.len >= 0xffffffffU || b.len >= 0xffffffffU-a.len ||
+        (a[a.len-3] == 0xed && b[0] == 0xed)) {
+      copy := try ByteBuf.fromStr(self.a,a);
+      try copy.pushStr(b);
+      return self.string(copy.asStr());
+    }
+    count := (u32)(self.length(left)+self.length(right));
+    prior := &self.items.asSlice()[left];
+    hash := extendHash(prior.owner == 0 ? stringHash(a) : prior.hash,b);
+    owner := prior.owner;
+    if (owner != 0) {
+      part := &self.items.asSlice()[owner-1].bytes;
+      if (part.len() != a.len || part.cap()-part.len() < b.len) owner = 0;
+    }
+    bytes := ByteBuf.new(self.a);
+    width := a.len;
+    total := a.len + b.len;
+    if (owner != 0) {
+      // The suffix may be another prefix of the same backing store.
+      suffix: [64]u8 = {};
+      if (b.len <= 64) {
+        n := b.len;
+        for (i: usize = 0; i < n; i++) suffix[i] = b[i];
+        try self.items.asMutSlice()[owner-1].bytes.pushBytes(suffix[..n]);
+      } else {
+        copy := try ByteBuf.fromStr(self.a,b);
+        try self.items.asMutSlice()[owner-1].bytes.pushStr(copy.asStr());
+      }
+    } else {
+      try bytes.reserve(a.len+b.len);
+      try bytes.pushStr(a);
+      try bytes.pushStr(b);
+    }
+    text := owner != 0 ? self.items.asSlice()[owner-1].bytes.asStr() : bytes.asStr();
+    h := hash;
+    while (true) {
+      id := match self.index.get(&h) { .Some(p) => *p, .None => { break; }, };
+      if (eq(self.text(id),text)) {
+        if (owner != 0) self.items.asMutSlice()[owner-1].bytes.truncate(width);
+        return .Ok(item(.String,id));
+      }
+      h++;
+    }
+    if (owner == 0) {
+      next := self.free.len() != 0 ? self.free.asSlice()[self.free.len()-1] : (u32)self.items.len();
+      if (next == 0xffffffffU) return .Err(.Overflow);
+      owner = next+1;
+    }
+    entry: Entry = { bytes, owner, count, total, hash };
+    return .Ok(item(.String,try self.insert(h,entry)));
   }
 
   pub fn live(self: &Self) -> usize { return self.items.len()-self.free.len(); }
@@ -144,9 +248,20 @@ impl Strings {
   // Rebuild collision chains before freeing bytes. Any allocation failure
   // leaves both the previous lookup table and all its strings intact.
   pub fn sweep(self: &mut Self, keep: &[u8], pinned: usize) -> Result<bool,AllocError> {
+    if (self.items.len() == pinned) return .Ok(true);
+    // A surviving prefix can refer to an owner whose string is no longer
+    // used. Extend the supplied mark bits only when that actually occurs.
+    retained := Vec<u8>.new(self.a);
+    for (i: usize = 0; i < self.items.len(); i++) {
+      if (i >= pinned && keep[i] == 0) continue;
+      owner := self.items.asSlice()[i].owner;
+      if (owner == 0 || owner <= pinned || keep[owner-1] != 0) continue;
+      if (retained.isEmpty()) try retained.pushSlice(keep);
+      retained.asMutSlice()[owner-1] = 1;
+    }
+    marked := retained.isEmpty() ? keep : retained.asSlice();
     end := self.items.len();
-    while (end > pinned && keep[end-1] == 0) end--;
-    if (end <= pinned && self.items.len() == pinned) return .Ok(true);
+    while (end > pinned && marked[end-1] == 0) end--;
     fresh := HashMap<u64,u32>.new(self.a);
     try fresh.reserve(end);
     holes := Vec<u32>.new(self.a);
@@ -156,11 +271,12 @@ impl Strings {
     for (i: usize = end; i > 0;) {
       i--;
       while (old < self.free.len() && self.free.asSlice()[old] > i) old++;
-      if ((old < self.free.len() && self.free.asSlice()[old] == i) || (i >= pinned && keep[i] == 0)) {
+      if ((old < self.free.len() && self.free.asSlice()[old] == i) || (i >= pinned && marked[i] == 0)) {
         try holes.push((u32)i);
         continue;
       }
-      h := hashStr(self.items.asSlice()[i].asStr()).lo;
+      entry := &self.items.asSlice()[i];
+      h := entry.owner == 0 ? stringHash(entry.bytes.asStr()) : entry.hash;
       while (true) {
         if let .None = fresh.get(&h) { break; }
         h++;
@@ -172,7 +288,8 @@ impl Strings {
     self.items.truncate(end);
     for (i: usize = 0; i < self.free.len(); i++) {
       id := self.free.asSlice()[i];
-      self.items.asMutSlice()[id] = ByteBuf.new(self.a);
+      empty: Entry = { .bytes = ByteBuf.new(self.a) };
+      self.items.asMutSlice()[id] = empty;
     }
     return .Ok(true);
   }

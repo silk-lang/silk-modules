@@ -2,19 +2,21 @@
 
 This independent Vel package adapts the CPU workloads from Silk's
 `lib/graphics/modules/vector/bench`. Build a device-space `Path`, optionally
-configure its clip on an empty path, append lines or cubic Béziers, then use
+configure its clip on an empty path, append lines, quadratics or cubic Béziers, then use
 `Rasterizer.fill` on premultiplied RGBA words. The rasterizer implicitly
 closes an open contour. It clips in double precision before narrowing
 when a clip is set. Both nonzero and even-odd winding are supported.
 
-The implementation accumulates analytic signed area differences into a
-reusable work buffer. It resolves constant solid runs in place. Closed
+The shared [vector coverage package](../../vector_coverage) accumulates
+analytic signed area differences into a reusable work buffer. It resolves constant solid runs in place. Closed
 polyline strokes use round joins and the upstream subdivision tolerance.
+Open polylines support butt caps and miter joins with a bevel fallback.
+Single segments also support round caps.
 Paint supports solid colors, linear and centered radial gradients with
 padded stops and a 1,024-entry ramp, and affine, bilinear repeating images.
 The image slice passed to fill is used only for repeating images.
 
-General open-path stroking, arbitrary joins, dashes, two-circle radial
+Arbitrary cap and join combinations, dashes, two-circle radial
 gradients, projective images, aliased coverage and the public strip
 iterator remain outside this package. The [SVG path implementation](../../svg)
 continues to use its existing rasterizer.
@@ -47,7 +49,8 @@ output fidelity for these scenes. Performance parity remains unverified.
 `cd graphics/vector/tests` and run `vel run --backend=direct -O3` and
 `vel run --backend=llvm -O3`. These compare four-pixel even-odd blends
 with the scalar path using a constant gradient at several opacities.
-They also compare full-row draws with independent per-pixel image samples
+They check fractional fills, quadratic segments and stroke endpoints,
+and compare full-row draws with independent per-pixel image samples
 under negative coordinates, wrapped edges and odd widths.
 
 The optimized rasterizer carries the exact endpoint between adjacent

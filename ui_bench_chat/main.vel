@@ -1,5 +1,5 @@
 // ui-bench-chat, measuring the first frame of the original 1,000 messages.
-import modules { silkui, layout, event, uiText, uiPaint, uiTextMask, fonts, css, box }
+import modules { silkui, layout, event, uiText, uiPaint, uiTextMask, fonts, css, box, color }
 import std.collections { Vec, ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
@@ -24,7 +24,8 @@ struct Sample {
 }
 struct Row { parent: usize, depth: usize, first: usize, end: usize, style: usize, width: f32, text: bool, block: usize }
 struct FontSpec { mono: bool, bold: bool, size: f32, line: f32, spacing: f32, nowrap: bool, pre: bool, key: usize }
-struct Rule { row: usize, parent: usize, style: layout.Style, font: FontSpec, ink: uiPaint.Paint<'static>, clip: silkui.Overflow }
+struct Gradient { start: u32, end: u32 }
+struct Rule { row: usize, parent: usize, style: layout.Style, font: FontSpec, ink: uiPaint.Paint<'static>, clip: silkui.Overflow, gradient: Option<Gradient> }
 fn fill<T>(a: AllocRef, n: usize) -> Result<Vec<T>, AllocError> {
   v := Vec<T>.new(a);
   value: T = {};
@@ -85,6 +86,30 @@ fn fontKey(f: &FontSpec, rules: &[Rule], system: &mut uiText.TextSystem) -> Opti
   font.treatment.letterSpacing = f.spacing;
   return match system.addStyle(font) { .Ok(k) => .Some(k), .Err(_) => .None };
 }
+// The fixture uses a two-stop diagonal gradient for the square avatar.
+// Turn this into a premultiplied image once per matching style, so the
+// painter can use its normal shared clipping and corner coverage.
+fn diagonal(input: str) -> Option<Gradient> {
+  prefix := "linear-gradient(to bottom right,";
+  if (!text.startsWith(input,prefix) || !text.endsWith(input,")")) return .None;
+  at := try text.findByte(input,44,prefix.len);
+  from := try css.parseColor(text.trimAscii(input[prefix.len..at]));
+  to := try css.parseColor(text.trimAscii(input[at+1..input.len-1]));
+  g: Gradient = { color.premultiply(from), color.premultiply(to) };
+  return .Some(g);
+}
+fn gradientPixels(g: Gradient, out: &mut [u32]) {
+  for (i: usize = 0; i < out.len; i++) {
+    t := (u32)(i % 32 + i / 32 + 1);
+    rgba: u32 = 0;
+    for (channel: u32 = 0; channel < 32; channel += 8) {
+      a := (g.start >> channel) & 255;
+      b := (g.end >> channel) & 255;
+      rgba |= ((a * (64 - t) + b * t + 32) / 64) << channel;
+    }
+    out[i] = rgba;
+  }
+}
 fn resolve(sheet: &css.CompiledSheet, path: &[css.Element], parentId: usize, known: &[Rule], tracks: &mut [layout.Track],
     cursor: &mut usize, system: &mut uiText.TextSystem) -> Option<Rule> {
   entries: [160]css.Entry = {};
@@ -95,7 +120,6 @@ fn resolve(sheet: &css.CompiledSheet, path: &[css.Element], parentId: usize, kno
   if (!sheet.apply(&mut c,path,css.Priority.make(.Author),&media,&mut layers)) return .None;
   metrics := css.Metrics.viewport(1040,720);
   s := try box.styleWithTracks(&c,&metrics,tracks,cursor);
-  s.boxSizing = .BorderBox;
   parent := &known[parentId];
   f := parent.font;
   family := c.get("font-family");
@@ -112,13 +136,13 @@ fn resolve(sheet: &css.CompiledSheet, path: &[css.Element], parentId: usize, kno
     .clipX = s.overflowX != layout.Overflow.Visible, .clipY = s.overflowY != layout.Overflow.Visible,
     .scrollX = overflow(s.overflowX), .scrollY = overflow(s.overflowY)
   };
-  rule: Rule = { .style = s, .font = f, .ink = paint, .clip = clip };
+  rule: Rule = { .style = s, .font = f, .ink = paint, .clip = clip, .gradient = diagonal(c.get("background-image")) };
   return .Some(rule);
 }
 // These fixtures use class selectors only. Reuse an identical computed
 // style only when its whole ancestor chain also has the same style key.
 fn styles(tree: &mut silkui.Tree, data: str, rows: &mut [Row], sheet: &css.CompiledSheet, rules: &mut [Rule],
-    tracks: &mut [layout.Track], cursor: &mut usize, system: &mut uiText.TextSystem) -> bool {
+    tracks: &mut [layout.Track], cursor: &mut usize, system: &mut uiText.TextSystem) -> usize {
   path: [32]css.Element = {};
   rules[0].font.size = 14;
   rules[0].font.line = 20;
@@ -139,40 +163,70 @@ fn styles(tree: &mut silkui.Tree, data: str, rows: &mut [Row], sheet: &css.Compi
       k++;
     }
     if (k == count) {
-      if (k == rules.len) return false;
+      if (k == rules.len) return 0;
       rules[k] = match resolve(sheet,path[..r.depth+1],parent,rules[..count],tracks,cursor,system) {
-        .Some(v) => v, .None => { return false; }
+        .Some(v) => v, .None => { return 0; }
       };
       rules[k].row = i;
       rules[k].parent = parent;
       count++;
     }
     rows[i].style = k;
-    if (tree.setStyle((u32)i,rules[k].style) != silkui.Status.Ok) return false;
+    if (tree.setStyle((u32)i,rules[k].style) != silkui.Status.Ok) return 0;
     clip := rules[k].clip;
-    if ((clip.clipX || clip.clipY) && tree.setOverflow((u32)i,clip) != silkui.Status.Ok) return false;
+    if ((clip.clipX || clip.clipY) && tree.setOverflow((u32)i,clip) != silkui.Status.Ok) return 0;
   }
-  return true;
+  return count;
 }
-fn digest(p: &uiText.Paragraph, system: &uiText.TextSystem, b: layout.Rect, sample: &mut Sample) {
+// The source layout exposes one run per word or whitespace group. Context
+// shaping may cover multiple tokens, and preserved spaces may have been
+// shaped individually. Keep glyph offsets and reset cluster/pen per token.
+fn digest(p: &uiText.Paragraph, system: &uiText.TextSystem, b: layout.Rect, sample: &mut Sample, input: str) {
   h := sample.hash;
   runs := p.fragments();
-  sample.fragments += runs.len;
-  for (j: usize = 0; j < runs.len; j++) {
-    part := runs[j];
+  cells := p.clusters();
+  i: usize = 0;
+  runPen: f32 = 0;
+  while (i < cells.len) {
+    c := cells[i];
+    part := runs[c.fragment];
     m := system.font(part.fontKey);
-    h = mix(h,(u64)part.sourceStart);
-    h = mix(h,(u64)part.sourceEnd);
-    h = mix(h,(u64)f32ToBits(b.x + part.x));
+    start := c.sourceStart;
+    end := c.sourceEnd;
+    space := input[start] == 32;
+    count := c.count;
+    j := i+1;
+    while (j < cells.len && cells[j].line == c.line) {
+      next := cells[j];
+      if ((input[next.sourceStart] == 32) != space || (!space && next.fragment != c.fragment)) break;
+      end = next.sourceEnd;
+      count += next.count;
+      j++;
+    }
+    run := match system.glyphRun(part.shapeKey) { .Some(v) => v, .None => { return; } };
+    advance := part.advance;
+    whole := start == part.sourceStart && end == part.sourceEnd;
+    if (!whole) {
+      advance = 0;
+      for (k := i; k < j; k++) {
+        cell := cells[k];
+        glyphs := system.runGlyphs(runs[cell.fragment].shapeKey);
+        for (t: usize = 0; t < cell.count; t++) advance += glyphs[cell.first + t].advance;
+      }
+    }
+    sample.fragments++;
+    h = mix(h,(u64)start);
+    h = mix(h,(u64)end);
+    h = mix(h,(u64)f32ToBits(b.x + c.left));
     h = mix(h,(u64)f32ToBits(b.y + (part.baseline - m.ascent)));
-    h = mix(h,(u64)f32ToBits(part.advance));
+    h = mix(h,(u64)f32ToBits(advance));
     h = mix(h,(u64)f32ToBits(m.ascent + m.descent));
     h = mix(h,(u64)part.bidiLevel);
-    if let .Some(run) = system.glyphRun(part.shapeKey) {
-      h = mix(h,(u64)run.face);
+    h = mix(h,(u64)run.face);
+    sample.glyphs += count;
+    sample.faces[run.face < 4 ? run.face : 4] += count;
+    if (whole) {
       glyphs := system.runGlyphs(part.shapeKey);
-      sample.glyphs += glyphs.len;
-      sample.faces[run.face < 4 ? run.face : 4] += glyphs.len;
       for (k: usize = 0; k < glyphs.len; k++) {
         g := glyphs[k];
         h = mix(h,(u64)g.glyph);
@@ -181,7 +235,26 @@ fn digest(p: &uiText.Paragraph, system: &uiText.TextSystem, b: layout.Rect, samp
         h = mix(h,(u64)f32ToBits(g.y));
         h = mix(h,(u64)f32ToBits(g.advance));
       }
+    } else {
+      pen: f32 = 0;
+      for (k := i; k < j; k++) {
+        cell := cells[k];
+        piece := runs[cell.fragment];
+        glyphs := system.runGlyphs(piece.shapeKey);
+        if (cell.first == 0) runPen = 0;
+        for (t: usize = 0; t < cell.count; t++) {
+          g := glyphs[cell.first+t];
+          h = mix(h,(u64)g.glyph);
+          h = mix(h,(u64)(g.cluster + piece.sourceStart - start));
+          h = mix(h,(u64)f32ToBits(pen + (g.x - runPen)));
+          h = mix(h,(u64)f32ToBits(g.y));
+          h = mix(h,(u64)f32ToBits(g.advance));
+          pen += g.advance;
+          runPen += g.advance;
+        }
+      }
     }
+    i = j;
   }
   sample.hash = h;
 }
@@ -200,10 +273,31 @@ fn paint(a: AllocRef, tree: &silkui.Tree, system: &uiText.TextSystem, rows: &[Ro
   }
   masks := match fill<uiPaint.Mask>(a,cache.count()) { .Ok(v) => v, .Err(_) => { return false; } };
   if (!cache.masks(masks.asMutSlice())) return false;
+  offsets: [128]usize = {};
+  needed: usize = 0;
+  for (k: usize = 1; k < rules.len; k++) {
+    if let .Some(_) = rules[k].gradient {
+      offsets[k] = needed;
+      needed += 1024;
+    }
+  }
+  images := match Vec<u32>.zeroed(a,needed) { .Ok(v) => v, .Err(_) => { return false; } };
+  for (k: usize = 1; k < rules.len; k++) {
+    if let .Some(g) = rules[k].gradient {
+      gradientPixels(g,images.asMutSlice()[offsets[k]..offsets[k]+1024]);
+    }
+  }
   styles := match fill<uiPaint.Paint>(a,rows.len) { .Ok(v) => v, .Err(_) => { return false; } };
   for (i: usize = 0; i < rows.len; i++) {
     ink := rules[rows[i].style].ink;
-    if (!rows[i].text) { styles.asMutSlice()[i] = ink; continue; }
+    if (!rows[i].text) {
+      styles.asMutSlice()[i] = ink;
+      if let .Some(_) = rules[rows[i].style].gradient {
+        offset := offsets[rows[i].style];
+        styles.asMutSlice()[i].image = { 32, 32, images.asSlice()[offset..offset+1024] };
+      }
+      continue;
+    }
     styles.asMutSlice()[i].foreground = ink.foreground;
     range := ranges.asSlice()[i];
     if (range.count != 0) styles.asMutSlice()[i].masks = masks.asSlice()[range.first..range.first+range.count];
@@ -231,7 +325,8 @@ fn run(a: AllocRef, data: str, sheet: &css.CompiledSheet, faces: &[fonts.Font], 
   // Compare exact text and all layout inputs before sharing a result.
   lineCache := match Vec<u32>.zeroed(a,16384) { .Ok(v) => v, .Err(_) => { return 5; } };
   start := now();
-  if (!styles(&mut tree,data,rows.asMutSlice(),sheet,rules,&mut tracks,&mut cursor,&mut system)) return 6;
+  ruleCount := styles(&mut tree,data,rows.asMutSlice(),sheet,rules,&mut tracks,&mut cursor,&mut system);
+  if (ruleCount == 0) return 6;
   styled := now();
   // First compute the available widths from the actual flex/grid hierarchy.
   // Read them before mutating measurements, which invalidates tree bounds.
@@ -248,6 +343,22 @@ fn run(a: AllocRef, data: str, sheet: &css.CompiledSheet, faces: &[fonts.Font], 
     row := rows.asSlice()[i];
     if (!row.text) continue;
     f := rules[row.style].font;
+    // A non-shrinking text marker before a growing flex item has an
+    // intrinsic width only after text measurement. Consume that width
+    // before wrapping its sibling, keeping the tree at two layout passes.
+    if (rules[row.style].style.flexGrow > 0 && row.parent > 1) {
+      marker := rows.asSlice()[row.parent - 1];
+      owner := rows.asSlice()[row.parent].parent;
+      container := &rules[rows.asSlice()[owner].style].style;
+      fixed := &rules[marker.style].style;
+      if (marker.text && rows.asSlice()[marker.parent].parent == owner &&
+          container.display == layout.Display.Flex && container.flexDirection == layout.FlexDirection.Row &&
+          fixed.flexShrink == 0 && fixed.width.kind == layout.DimensionKind.Auto) {
+        row.width -= blocks.asSlice()[marker.block].measurement.maxWidth;
+        if (row.width < 0) row.width = 0;
+        rows.asMutSlice()[i].width = row.width;
+      }
+    }
     options := uiText.Options.make(row.width);
     if (f.nowrap) options.wrap = .NoWrap;
     if (f.pre) options.whitespace = .Preserve;
@@ -290,11 +401,11 @@ fn run(a: AllocRef, data: str, sheet: &css.CompiledSheet, faces: &[fonts.Font], 
   for (i: usize = 0; i < count; i++) {
     if (!rows.asSlice()[i].text) continue;
     b := match tree.bounds((u32)i) { .Some(v) => v, .None => { return 13; } };
-    digest(&blocks.asSlice()[rows.asSlice()[i].block],&system,b,sample);
+    digest(&blocks.asSlice()[rows.asSlice()[i].block],&system,b,sample,data[rows.asSlice()[i].first..rows.asSlice()[i].end]);
   }
   if (settings.paint) {
     before := now();
-    if (!paint(a,&tree,&system,rows.asSlice(),rules,blocks.asSlice())) return 14;
+    if (!paint(a,&tree,&system,rows.asSlice(),rules[..ruleCount],blocks.asSlice())) return 14;
     sample.paint = now() - before;
     if (system.shapedLines != sample.lines) return 15;
   }

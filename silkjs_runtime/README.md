@@ -18,6 +18,8 @@ printf '%s\n' 'setImmediate(() => console.log(process.argv.slice(2)))' | "$exe" 
 
 An initial package command dispatches before VM startup. Otherwise the first non-option argument selects a file. Prefix files named like package commands with `./` or `--`. Further arguments belong to the script. `--` ends option parsing. Without a file or expression, the command reads stdin to EOF. `--check` parses the entry without evaluating or following imports. `-e` and `-p` evaluate source text. `-p` prints the last expression before draining pending callbacks. `--input-type=module` and `--input-type=commonjs` override automatic entry parsing.
 
+Use `--max-steps COUNT` to override the application VM limit of 20 million steps for a large workload. The separate TypeScript parser retains its own limit.
+
 The CLI gives scripts access to the process environment and ordinary OS files, including file writes. Only run trusted code and imports. The engine step budget does not constrain native operations, recursion in all native methods or elapsed time. The builtins and host callbacks are not an isolation boundary.
 
 ## Native CLI and TypeScript
@@ -35,6 +37,8 @@ sh native_tests.sh
 ~~~
 
 The native executable adds [an in-process inspector](../silkjs_inspector/) with a limited VM module, [WAMR](../silkjs_wamr/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset, [TLS contexts and memory sessions](../silkjs_tls/), and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations and TLS context diagnostics against Node and exercising SQLite and WebAssembly alongside HTTP callbacks. The TLS pair tests require the openssl command to create temporary certificates. They open no sockets.
+
+[Node compression](../silkjs_zlib/) provides zlib, Brotli, Zstandard and Web compression streams. The default native build links the system zlib, Zstandard and Brotli libraries. Install their development files before linking. To reproduce the reference deflate byte stream, run `python3 ../silkjs_zlib/prepare.py` and add `--cfg nodeZlib` to the build. The core CLI has no dependency on those libraries.
 
 To load trusted native `.node` addons, build the [Node-API provider](../silkjs_napi/) and set `SILKJS_NAPI_PROVIDER` to its absolute shared library path for `silkjs-native`. This enables CommonJS and ES module default imports, `process.dlopen`, and asynchronous native work. Addons run with full host process permissions. Without that setting the CLI leaves native addon loading disabled.
 
@@ -82,7 +86,7 @@ The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.j
 
 ## Current behavior
 
-[The loader](loader.vel) follows static ES imports and re-exports, literal awaited dynamic imports and literal CommonJS `require` calls. It resolves relative paths, absolute paths and packages in enclosing `node_modules` directories, including simple package.json main entries, index files and JSON data. Disk dependencies resolve symlinks before searching for further imports, so isolated installs resolve transitive dependencies from the virtual store. ES module imports use live bindings. CommonJS factories execute on first use and cache their exports. Default imports of common `.cjs` and JSON files are supported.
+[The loader](loader.vel) follows static ES imports and re-exports, literal awaited dynamic imports and literal CommonJS `require` calls. It resolves relative paths, absolute paths and packages in enclosing `node_modules` directories, including package.json main entries, index files and JSON data. [Package lookup](resolution.vel) handles scoped names, self references, relative import maps, conditional exports and wildcard subpaths. Conditions follow package key order, with `node`, `default` and either `require` or `import` enabled. Add more with `-C name`, `--conditions=name` or simple whitespace-separated condition flags in `NODE_OPTIONS`. Supplied memory modules use the same lookup rules and take precedence. Disk fallback requires `Capabilities.files`. Disk dependencies resolve symlinks before searching for further imports, so isolated installs resolve transitive dependencies from the virtual store. ES module imports use live bindings. CommonJS factories execute on first use and cache their exports. Default imports of common `.cjs` and JSON files are supported.
 
 [The event loop](loop.vel) uses monotonic deadlines with a timer heap and separate FIFO queues for next ticks, microtasks and immediates. [The bootstrap](bootstrap.vel) provides process arguments, exit and lifecycle listeners, console and process streams, `performance.now`, `Date.now`, timers, promises, event emitters and basic globals. [The native host](host.vel) implements OS and database calls. Builtin subsets include `node:buffer`, `node:util`, `node:util/types`, `node:process`, `node:console`, `node:path`, `node:os`, `node:events`, `node:module`, `node:perf_hooks`, `node:assert`, `node:fs`, `node:fs/promises`, `node:timers`, `node:timers/promises` and [`node:sqlite`](../silkjs_sqlite/). The Node version fields indicate the target API level. `process.versions.silkjs` identifies this implementation.
 
@@ -116,6 +120,8 @@ After editing [bootstrap.vel](bootstrap.vel), [collections.vel](collections.vel)
 vel run --target silkjs-image
 vel run --target silkjs-image -- --check
 ```
+
+The native CLI has its own image for the always-enabled providers. Node-API stays optional. After editing any of their scripts, run `vel run --target silkjs-native-image` and `vel run --target silkjs-native-image -- --check` with the native dependencies available. A source hash mismatch falls back to compiling the current scripts at startup. On Linux x86-64 with Direct at `-O3`, precompiling these providers reduced median child CPU time for `-p '1 + 1'` from 17.27 ms to 11.90 ms over 31 alternating pairs. The native binary grew by about 1 MiB.
 
 [bench.py](bench.py) builds three optimized configurations, checks the output of each command, then reports median elapsed and child CPU time for separate processes. The source configuration recompiles the bootstrap and uses linear property searches. The image configuration restores the bootstrap and keeps linear searches. The default configuration also caches indices for named properties. The benchmark warms each configuration and rotates its position each round. The optional runtime tests directory must contain the trusted upstream codec fixture.
 

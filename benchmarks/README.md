@@ -1,21 +1,25 @@
 # Vel module benchmarks
 
-## Current results
+## Wall time at Vel modules 38cac1d
 
-[Latest paired runtime data](latest.csv) compares 87ca37a with the expanded ports on Linux x86-64, logical CPU 2 in a shared VM. Both used Vel eb70b51 at `-O3`. The [runner](compare.py) discarded a warmup, alternated launch order, verified matching non-timing output on every run and recorded 21 pairs per workload. Negative percentages indicate shorter times.
+[Paired runtime data](latest.csv) compares 87ca37a with the expanded ports on Linux x86-64, logical CPU 2 in a shared VM. Both used Vel 13652c9 at `-O3`. The candidate graphics and webfont executables include the new DEFLATE decoder from d07c19b. The [runner](compare.py) discarded a warmup, alternated launch order, verified matching non-timing output on every run and recorded 21 pairs per workload. Negative percentages indicate shorter times.
 
 | Workload | Direct paired median | LLVM paired median |
 |---|---:|---:|
-| Grid edit | −17.4% | −12.0% |
-| SVG icon | −4.5% | −18.4% |
-| CSS cascade | −9.6% | −8.0% |
-| Atlas packing | −70.1% | −70.3% |
+| Grid edit | −12.2% | −18.1% |
+| SVG icon | −31.6% | −41.8% |
+| CSS cascade | −13.2% | −7.0% |
+| Blur and dilation | −50.9% | −42.0% |
+| Atlas packing | −73.5% | −75.5% |
+| WOFF1 | −45.1% | −35.2% |
 
-Of 26 paired medians, 19 were lower and seven were higher by 0.4–4.3%. All seven increases had interquartile ranges crossing zero. Load on the shared machine varied. The SVG results predate the final raster fast paths and color glyph support. [Previous results](selfhost-a2ac953.csv) and [repeat runs](repeats.csv) cover the earlier atlas optimization. These workloads do not establish parity across all ports.
+Of 26 paired medians, 22 were lower. The four higher medians ranged from +0.7% to +10.2%, with interquartile ranges crossing zero. A [51-pair repeat](repeat-38cac1d.csv) found Direct ligature shaping 11.2% slower. Loom had byte-identical machine code on both builds despite timing variation. [Earlier results](selfhost-eb70b51.csv) used the same benchmark programs at Vel eb70b51.
+
+The subsequent single-pass ASCII shaper reduced the cost of forming ligatures. In 15 alternating pairs with the same fixture, 240,000 iterations per process, the paired median CPU change against 87ca37a was −26.2% on Direct and −12.1% on LLVM. Both versions produced checksum 2070414. The general shaper remains the fallback for unhandled input.
 
 [Geometry picking](../gfx/engine/bench/) was tested directly against Silk. After enabling LLVM LTO and inlining geometry queries, the Vel scalar loop used 9.03 ms of user CPU versus 21.18 ms for Silk. The Vel row API used 19.05 ms versus 21.62 ms for individual Silk queries. Without LTO, the earlier Vel scalar loop was slower. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching Silk benchmark.
 
-### Compiler costs
+### Compiler costs at eb70b51
 
 A separate seven-round measurement used the 20-module workload described below. Each Vel compiler used LLVM at `-O2` and compiled the workload with Direct at `-O0`. Results are medians. The same driver compiled the C translation.
 

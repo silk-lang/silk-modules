@@ -86,6 +86,7 @@ struct Builder<'a> {
   moduleId: u32,
   debugId: u32,
   debugSlots: u32,
+  inLoop: bool,
 }
 
 impl Builder {
@@ -400,20 +401,42 @@ fn declaration(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   return .Ok(true);
 }
 
-// Copy a captured loop binding into a new environment before assigning
-// the next value. Ordinary loops need no extra VM instruction.
-fn renew(e: &mut Builder, declaration: u32) -> Result<bool, AllocError> {
-  n := e.tree[declaration];
-  if (n.kind != Kind.Declaration || n.op == tok.TOK_VAR) return .Ok(true);
-  child := n.firstChild;
-  while (child != NO_NODE) {
-    id := e.tree[child].firstChild;
+// A for update copies its previous binding. Each re-entry of a block,
+// catch or iterator instead starts with uninitialized lexical cells.
+// Install every captured cell before any initializer or hoisted closure.
+fn renew(e: &mut Builder, id: u32, reset: bool) -> Result<bool, AllocError> {
+  n := e.tree[id];
+  if (n.kind == Kind.Identifier) {
     binding := e.scopes.sites()[id].binding;
     if (binding != NO_NODE && e.scopes.bindings()[binding].captured) {
       slot := e.slots[binding];
-      try e.write(.Renew,0,slot,0);
+      try e.write(.Renew, reset ? 1 : 0, slot, 0);
     }
-    child = e.next(child);
+  } else if (n.kind == Kind.Declarator || n.kind == Kind.Assignment || n.kind == Kind.Spread) {
+    try renew(e,n.firstChild,reset);
+  } else if (n.kind == Kind.Property) {
+    target := (n.flags & ast.SHORTHAND) != 0 ? n.firstChild : e.next(n.firstChild);
+    try renew(e,target,reset);
+  } else if (n.kind == Kind.Array || n.kind == Kind.Object ||
+             (n.kind == Kind.Declaration && n.op != tok.TOK_VAR)) {
+    child := n.firstChild;
+    while (child != NO_NODE) {
+      try renew(e,child,reset);
+      child = e.next(child);
+    }
+  }
+  return .Ok(true);
+}
+
+fn renewStatements(e: &mut Builder, first: u32) -> Result<bool, AllocError> {
+  child := first;
+  while (child != NO_NODE) {
+    n := e.tree[child];
+    if (n.kind == Kind.Declaration) try renew(e,child,true);
+    else if ((n.kind == Kind.Class || n.kind == Kind.Function) && (n.flags & ast.DECLARATION) != 0 &&
+             n.firstChild != NO_NODE && e.tree[n.firstChild].kind == Kind.Identifier)
+      try renew(e,n.firstChild,true);
+    child = n.nextSibling;
   }
   return .Ok(true);
 }
@@ -431,9 +454,13 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   body := second;
   update := NO_NODE;
   iterator := n.kind == Kind.ForOf || n.kind == Kind.ForIn;
+  if (e.inLoop && (iterator || n.kind == Kind.For) && e.tree[first].kind == Kind.Declaration)
+    try renew(e,first,true);
   if (n.kind == Kind.For) {
     if (e.tree[first].kind != Kind.Declaration && e.tree[first].kind != Kind.Empty) try discard(e,first);
     else try emit(e, first);
+    if (e.tree[first].kind == Kind.Declaration && e.tree[first].op == tok.TOK_LET)
+      try renew(e,first,false);
     condition = second;
     update = e.next(second);
     body = e.next(update);
@@ -449,7 +476,7 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   leave := NO_NODE;
   if (iterator) {
     leave = try e.write(.IterNext, n.kind == Kind.ForIn ? 1 : 0, 0, 0);
-    try renew(e,first);
+    if (e.tree[first].kind == Kind.Declaration) try renew(e,first,true);
     target := first;
     if (e.tree[first].kind == Kind.Declaration) target = e.tree[e.tree[first].firstChild].firstChild;
     try bind(e, target, true);
@@ -457,11 +484,15 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     try emit(e, condition);
     leave = try e.simple(.FalseJump);
   }
+  outer := e.inLoop;
+  e.inLoop = true;
   try emit(e, body);
+  e.inLoop = outer;
   resume := e.pc();
   head := e.continues;
   e.patchAll(head);
-  if (n.kind == Kind.For) try renew(e,first);
+  if (n.kind == Kind.For && e.tree[first].kind == Kind.Declaration && e.tree[first].op == tok.TOK_LET)
+    try renew(e,first,false);
   if (update != NO_NODE && e.tree[update].kind != Kind.Empty) {
     try discard(e,update);
   }
@@ -501,6 +532,7 @@ fn branch(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
 }
 
 fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  if (e.inLoop) try renewStatements(e,n.firstChild);
   // Declare all named functions before running the first statement.
   for (pass: usize = 0; pass < 2; pass++) {
     child := n.firstChild;
@@ -754,6 +786,15 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
     saved := e.breaks;
     e.breaks = NO_NODE;
     try emit(e, left);
+    if (e.inLoop) {
+      arm := right;
+      while (arm != NO_NODE) {
+        clause := e.tree[arm];
+        statements := clause.op == tok.TOK_DEFAULT ? clause.firstChild : e.next(clause.firstChild);
+        try renewStatements(e,statements);
+        arm = clause.nextSibling;
+      }
+    }
     first := e.pc();
     size := try switchTable(e,right);
     child := right;
@@ -854,6 +895,7 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       body := e.tree[right].firstChild;
       if (e.tree[body].kind == Kind.Block) try e.simple(.Pop);
       else {
+        if (e.inLoop) try renew(e,body,true);
         try bind(e, body, true);
         body = e.next(body);
       }
@@ -1046,7 +1088,7 @@ fn appendUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, de
     slots.asMutSlice()[j] = slot;
     bc.routines.asMutSlice()[index].slots++;
   }
-  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE };
+  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE, false };
   if (moduleId != NO_NODE) try moduleRecords(&mut emitter, a);
   i = tree.len;
   while (i > 0) {
@@ -1208,6 +1250,24 @@ impl Bytecode {
     id := try self.strings.intern(target);
     dependency: Dependency = { id, NO_NODE, false, false };
     return self.units.asMutSlice()[importer].requests.push(dependency);
+  }
+
+  // A literal awaited import is lazy. Store its resolved name on the
+  // instruction instead of creating an eager static dependency.
+  pub fn redirectDynamic(self: &mut Self, importer: u32, offset: u32, target: str) -> Result<bool, AllocError> {
+    if (self.linked || importer >= self.units.len()) return .Ok(false);
+    units := self.units.asSlice();
+    routines := self.routines.asSlice();
+    first := routines[units[importer].routine].start;
+    end := importer+1 < units.len ? routines[units[importer+1].routine].start : self.instructions.len();
+    for (pc: usize = first; pc < end; pc++) {
+      inst := &mut self.instructions.asMutSlice()[pc];
+      if (inst.op == .DynamicImport && inst.x == importer && inst.source == offset) {
+        inst.y = 1 + try self.strings.intern(target);
+        return .Ok(true);
+      }
+    }
+    return .Ok(false);
   }
 
   pub fn addDebugUnit(self: &mut Self, name: str, parser: &Parser, source: str) -> Result<u32,AllocError> {

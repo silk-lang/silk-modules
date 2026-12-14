@@ -45,16 +45,36 @@ run or one independently shapeable word.
 
 ## Validation
 
-Both optimized backends produced 750,902 glyphs in 259,739 fragments and
-checksum `0xfc1080909ced145b` with and without reuse. The source project
-reports `0x69a01e8ce1e1779f`. The hash includes fragment boundaries and
-geometry as well as glyphs. The exact cause of the difference remains
-unverified. The Vel path records separately shaped words as distinct
-fragments. CPU painting also omits the gradient on the assistant avatar.
+The optimized Direct and LLVM backends reproduce the upstream checksum
+`0x69a01e8ce1e1779f` across 750,901 glyphs and 258,443 text fragments.
+[The checks](check.py) require those values with the caches enabled and
+disabled. The hash covers the source ranges, positions, sizes, bidi levels,
+font faces and each glyph's ID, cluster, position and advance. The CPU
+painter renders the two-stop avatar gradient using a shared 32 × 32 image.
+The checksum excludes painted pixels, and pixel parity is unverified.
 
-On the shared Linux host, caching paragraphs and equivalent font styles
-and reserving paragraph storage reduced shaper calls from 9,182 to 6,097
-with the same Vel checksum. In five alternating before/after process
-pairs using LLVM -O3, two runs per process with `--no-timing`, median CPU
-time per run including setup fell from 627.3 ms to 527.5 ms. Shared CPU
-load varied. Performance against Silk on the same machine is unverified.
+For a direct comparison, pass the upstream release executable and both
+Vel executables to [compare.py](compare.py). It rotates execution order,
+checks the checksum and uses the same fonts and arguments for all three.
+
+```sh
+vel build --backend=direct -O3
+cp .vel-cache/out/ui-bench-chat .vel-cache/out/chat-direct
+vel build --backend=llvm -O3
+python3 compare.py "$SILK_CHAT" .vel-cache/out/chat-direct .vel-cache/out/ui-bench-chat
+```
+
+On a shared x86-64 Linux host pinned to one logical CPU, the median of
+nine rounds with two layouts per process and `--no-timing` was as follows.
+
+| Build | CPU per layout including setup | Style and layout wall time |
+| --- | ---: | ---: |
+| Silk release | 678.04 ms | 689.23 ms |
+| Vel Direct -O3 | 570.88 ms | 542.64 ms |
+| Vel LLVM -O3 | 494.80 ms | 457.32 ms |
+
+Shared load affects wall times. Setup and cache boundaries differ. Silk
+reads its compiled stylesheet and creates a fresh font collection per
+layout. Vel compiles the CSS and parses fonts once per process. Every
+layout creates a fresh tree and text system. Provider counters reflect
+each implementation's caching and shaping decisions.

@@ -86,6 +86,9 @@ vel task native demo modules/loom/demo --release --check --cpu
 vel task native navigation --cpu
 vel task native devtools check
 vel task native devtools todo
+vel task native devtools embedded --window
+vel task native devtools embedded --dock
+vel task native devtools embedded --check
 vel task native devtools run --connect /path/to/app.sock
 vel task native devtools external --app-binary /path/to/app --app-args ...
 ```
@@ -104,10 +107,12 @@ when running the checks without an existing display. The DevTools
 launcher uses a temporary private socket and supervises the application
 while the tools are open. Its [Todo client](examples/native/todo_inspect.vel)
 shares the example model and canvas drawing code. The [live test](tasks/inspect_tests.py)
-queries the tree, clicks Add and Done, restores the initial journal step
-and clicks Add again before checking a live connection in the DevTools
-window. The native task does not yet support the upstream embedded
-window and dock modes, Wayland or parallel package scheduling.
+checks the live socket connection, filters, task deletion and stable IDs
+across journal restores. It also checks the [embedded panel](devtools_panel.vel)
+in its own window and as a dock. The tests verify root isolation, node
+lookup, click delivery, idle frame counts, screenshot dimensions, PNG
+integrity, node cropping and reduction. The native task still lacks
+Wayland support and parallel package scheduling.
 
 `xvfb-run -a sh loom/check goldens direct` first runs the DOM gallery
 checks, then compares the four native scenes against the source PNGs

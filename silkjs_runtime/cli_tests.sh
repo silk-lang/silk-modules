@@ -40,6 +40,26 @@ appendFileSync(file, Buffer.from('bc'))
 await appendFile(file, 'def')
 console.log(readFileSync(file, 'utf8'))
 JS
+mkdir -p "$work/node_modules/choice/sub"
+cat > "$work/node_modules/choice/package.json" <<'JSON'
+{"exports":{".":{"custom":"./custom.cjs","require":"./require.cjs","import":"./import.cjs"},"./sub/*":"./sub/*.json","./blocked":null}}
+JSON
+for name in custom require import; do
+  echo "module.exports='$name'" > "$work/node_modules/choice/$name.cjs"
+done
+echo 'module.exports="should not load"' > "$work/node_modules/choice/blocked.js"
+echo '{"value":42}' > "$work/node_modules/choice/sub/value.json"
+echo '{"imports":{"#choice":{"default":"./data.json","custom":"./absent.cjs"}}}' > "$work/package.json"
+cat > "$work/conditions.mjs" <<'JS'
+import choice from 'choice'
+console.log(choice, require('choice'), require('#choice').message, require('choice/sub/value').value)
+try { require('choice/blocked') } catch (e) { console.log('blocked') }
+JS
+cat > "$work/lazy.mjs" <<'JS'
+console.log(require.resolve('fixture').endsWith('/fixture/lib/index.js'))
+const mod = await import('choice')
+console.log(mod.default, (await import('#choice')).default.message)
+JS
 bad="$work/bad.js"
 printf '%s\n' 'let ; = {' > "$bad"
 for backend in direct llvm; do
@@ -61,6 +81,17 @@ for backend in direct llvm; do
       "$exe" semantics.cjs > "$work/actual"
       diff -u "$work/expected" "$work/actual"
     fi
+    expect $'import require loaded 42\nblocked' "$work/conditions.mjs"
+    expect $'custom custom loaded 42\nblocked' -C custom "$work/conditions.mjs"
+    expect $'custom custom loaded 42\nblocked' --conditions=unused --conditions=custom "$work/conditions.mjs"
+    NODE_OPTIONS=--conditions=custom expect $'custom custom loaded 42\nblocked' "$work/conditions.mjs"
+    expect $'true\nimport loaded' "$work/lazy.mjs"
+    expect $'true\ncustom loaded' --conditions=custom "$work/lazy.mjs"
+    expect 42 --max-steps 1000000 -p 42
+    if "$exe" --max-steps=100 -p 42 2>"$work/budget"; then exit 1; fi
+    grep -q 'execution limit' "$work/budget"
+    if "$exe" --max-steps 0 -p 42 2>"$work/budget"; then exit 1; fi
+    grep -q 'positive integer' "$work/budget"
     expect 42 -p 'const x = 6; x * 7'
     expect 42 - <<< 'console.log(6 * 7)'
     expect 'a/b' -e "console.log(require('node:path').join('a', 'b'))"
