@@ -360,3 +360,18 @@ vel --root files --backend=direct -O3 -o /tmp/silkjs-file-tests files/tests.vel
 vel build --target mount-tests --backend=direct -O3 --cfg allocChecks
 .vel-cache/out/mount-tests
 ```
+
+### Web Storage
+
+Pass `--experimental-webstorage` to enable the Web Storage globals.
+Each runtime and worker has an independent in-memory `sessionStorage`.
+Add `--localstorage-file PATH` to enable a persistent `localStorage`
+shared through SQLite. The file opens on the first operation. The schema
+stores UTF-16LE keys and values, with an atomic 10 MiB quota per store.
+Embedded hosts can call `Runtime.enableStorage` before execution and need
+SQLite, file and write access. Builds with `silkjsNoSqlite` omit the store.
+
+Run `silkjs-native --experimental-webstorage storage_tests.cjs` for local
+checks. With `SILKJS_RUNTIME_TESTS` pointing to the upstream runtime tests,
+`native_tests.sh` also checks concurrent processes, worker isolation, quota
+boundaries, lazy initialization and reentrant property replacement.
