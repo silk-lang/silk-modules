@@ -24,7 +24,8 @@ const viewport={width:800,height:600};
 const node=(parent,style={})=>({parent,style});
 const doc=(...nodes)=>({viewport,nodes});
 function invoke(input,optional=false) {
-  const p=spawnSync(cli,[],{input:JSON.stringify(input),encoding:'utf8',maxBuffer:256*1024*1024});
+  const flags=args.includes('--chromium-grid')?['--chromium-grid']:[];
+  const p=spawnSync(cli,flags,{input:JSON.stringify(input),encoding:'utf8',maxBuffer:256*1024*1024});
   if (p.error) throw p.error;
   if (optional && p.status===2) return null;
   assert.equal(p.status,0,p.signal||p.stderr);

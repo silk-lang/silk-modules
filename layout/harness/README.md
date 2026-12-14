@@ -32,6 +32,7 @@ node check.mjs chrome-diff --only block-box
 node check.mjs spec --json spec.json
 node check.mjs chrome-diff --json browser.json
 node check.mjs chrome-diff --upstream-font --json upstream-browser.json
+node check.mjs chrome-diff --upstream-font --chromium-grid --json compatibility.json
 ```
 
 Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
@@ -177,11 +178,23 @@ inputs containing a fragmentation descriptor.
 Chromium matches 303 of 317 fixtures with the original browser defaults.
 Thirteen differences involve non-atomic inline geometry with the ambient
 browser font. The optional upstream font mode matches 316 of 317. Both
-modes run every fixture and report the same grid difference.
+modes run every fixture and report the same grid difference. With both
+`--upstream-font` and `--chromium-grid`, all 317 fixtures match Chromium 151.
 
-- For `grid-absolute-static-fixed-content`, the same input expects x = 120
-  in the spec fixture and x = 100 in Chromium. The engine uses the grid
-  content box as specified by the spec fixture.
+The input for `grid-absolute-static-fixed-content` appears in both suites.
+The grid has relative positioning and its fixed child uses the viewport
+as its containing block. [CSS Position 3 §3.5.3](https://drafts.csswg.org/css-position-3/#static-position-rect)
+therefore assigns the grid content box to the static-position rectangle.
+The spec fixture expects (120, 95), which is the engine default.
+Chromium 151 uses the specified grid area for static alignment in this
+case, placing the child at (100, 100). A static grid parent produces the
+content-box result in both engines.
+
+Call `Tree.setChromiumGrid(true)` or pass `--chromium-grid` to the native
+CLI to use Chromium's alignment of fixed children of positioned grids.
+This only changes automatic inset placement. Explicit percentages still
+resolve against the actual containing block. The independent Chromium
+comparison and all fixture expectations stay unchanged by default.
 
 Browser runs
 represent fixed, unbreakable measurements with atomic inline boxes.
