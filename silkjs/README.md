@@ -287,6 +287,12 @@ vel --root silkjs --backend=llvm -O3 -o build/silkjs-gc silkjs/gc_bench.vel
 build/silkjs-gc
 ```
 
+## Native strings and atom tables
+
+[Native string owners](string_storage.vel) expose Latin-1 and UTF-16 storage, borrowed or consuming concatenation, code-unit slices, stable snapshots of rope leaves and cached flattening. A prepared builder transfers its allocation at finish. Every owner lives within its allocator's lifetime and is confined to its thread. `Strings.ownedText` copies a VM string into an independent owner and `Strings.fromText` interns an owner in the VM. The VM keeps its existing packed value and extended UTF-8 pool representation.
+
+[AtomTable](atom_table.vel) implements the native atom registry. The 31-bit integer fast path needs no allocation. Permanent names share the [lexer spellings](atoms.vel). Dynamic slots unlink on the last atom or text release. Pair an interned or duplicated atom with `release`. A returned text owner can outlive the table and continues to own its characters. Numeric indices use ECMAScript shortest decimal formatting and distinguish negative zero. Run `python3 silkjs/generate_atoms.py` from the repository root to regenerate permanent IDs from the adjacent pinned source checkout.
+
 ## Unicode strings
 
 [Normalization](unicode_normalization.vel) implements NFC, NFD, NFKC and NFKD with the shared Unicode 17.0.0 tables. Unpaired surrogates survive conversion. Long runs of unordered marks use stable counting sort. The [String methods](string_unicode.vel) use full case mappings, Greek final sigma and locale rules for Turkish, Azeri and Lithuanian. Embedders can install optional `VM.localeLanguage` and `VM.localeCompare` functions. Without a collation service, comparison uses NFC code point order. The built-in locale selector reads a string tag or the first entry of a locale array and performs no full BCP 47 validation.
