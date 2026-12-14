@@ -1,0 +1,156 @@
+// CSSOM transform serialization shares the typed transform grammar. Layout
+// resolution is an explicit step because translation percentages need a box.
+import css.transforms { TransformComponent }
+import css.transform_values { parse, compute, StyleTransform, PositionAxis, Position }
+import css.syntax { Parts }
+import std.text { findStr }
+import css.values { UnitContext }
+import css.numeric { NumericStore, NumericId }
+import css.om_value { numeric }
+import css.om_serialization { number }
+import css_geometry { DOMMatrix }
+import std.collections { ByteBuf }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eqIgnoreAsciiCase as eq }
+
+pub enum Mode { Specified, Computed, Resolved }
+pub struct Box { pub width: f64, pub height: f64 }
+fn literal(s: &NumericStore, id: NumericId, value: f64) -> bool {
+  return match s.unitValue(id) { .Some(v) => v.value == value, .None => false };
+}
+
+fn scalar(out: &mut ByteBuf, s: &NumericStore, id: NumericId, mode: Mode) -> Result<bool,AllocError> {
+  if (mode == .Specified || match s.unitValue(id) { .Some(_) => true, .None => false }) {
+    return match s.appendTo(out,id) { .Ok(_) => .Ok(true), .Err(_) => .Err(.InvalidLayout) };
+  }
+  text := match s.serialize(id) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+  return numeric(out,s.allocator(),"transform",text.asStr(),true);
+}
+
+pub fn matrix(out: &mut ByteBuf, m: DOMMatrix) -> Result<bool,AllocError> {
+  state := m.structuredSerialize();
+  values := state.elements;
+  planar := values[2] == 0 && values[3] == 0 && values[6] == 0 && values[7] == 0 && values[8] == 0 &&
+    values[9] == 0 && values[10] == 1 && values[11] == 0 && values[14] == 0 && values[15] == 1;
+  affine: [6]usize = {0,1,4,5,12,13};
+  try out.pushStr(planar ? "matrix(" : "matrix3d(");
+  for (i: usize = 0; i < (planar ? 6 : 16); i++) {
+    if (i != 0) try out.pushStr(", ");
+    try number(out,values[planar ? affine[i] : i]);
+  }
+  return out.push(')');
+}
+
+fn component(out: &mut ByteBuf, s: &NumericStore, c: &TransformComponent, individual: bool, mode: Mode) -> Result<bool,AllocError> {
+  kind := c.kind();
+  if (kind == .Matrix) {
+    m := match c.matrixValue() { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+    return matrix(out,m);
+  }
+  if (kind == .Perspective) {
+    text := match c.serialize(s) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+    return out.pushStr(text.asStr());
+  }
+  ids: [4]NumericId = {};
+  n: usize = kind == .Rotate ? 4 : (kind == .Scale || kind == .Translate ? 3 : (kind == .Skew ? 2 : 1));
+  for (i: usize = 0; i < n; i++) ids[i] = match c.numeric(i) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+  sep := individual ? " " : ", ";
+  first: usize = 0;
+  if (kind == .Scale || kind == .Translate) {
+    scale := kind == .Scale;
+    if (c.is2D() || (individual && literal(s,ids[2],scale ? 1 : 0))) {
+      n = (scale ? s.equalValue(ids[0],ids[1]) : literal(s,ids[1],0)) ? 1 : 2;
+    }
+    if (!individual) try out.pushStr(scale ? (n == 3 ? "scale3d(" : "scale(") : (n == 3 ? "translate3d(" : "translate("));
+  } else if (kind == .Rotate) {
+    if (c.is2D()) first = 3;
+    if (individual && first == 0) {
+      for (i: usize = 0; i < 3; i++) {
+        if (literal(s,ids[i],1) && literal(s,ids[(i+1)%3],0) && literal(s,ids[(i+2)%3],0)) {
+          if (i != 2) try out.pushStr(i == 0 ? "x " : "y ");
+          first = 3;
+          break;
+        }
+      }
+    }
+    if (!individual) try out.pushStr(first == 3 ? "rotate(" : "rotate3d(");
+  } else {
+    try out.pushStr("skew(");
+    if (kind == .SkewY) try out.pushStr("0deg, ");
+    if (n == 2 && literal(s,ids[1],0)) n = 1;
+  }
+  for (i := first; i < n; i++) {
+    if (i != first) try out.pushStr(sep);
+    if (!try scalar(out,s,ids[i],mode)) return .Ok(false);
+  }
+  if (!individual) try out.push(')');
+  return .Ok(true);
+}
+fn axis(out: &mut ByteBuf, s: &NumericStore, a: PositionAxis, mode: Mode, basis: f64) -> Result<bool,AllocError> {
+  if (mode == .Resolved) {
+    value := match a.resolve(s,basis) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+    try number(out,value);
+    return out.pushStr("px");
+  }
+  if (a.edge == .Center) return out.pushStr("50%");
+  if (a.edge == .Start) return scalar(out,s,a.offset,mode);
+  if (literal(s,a.offset,0)) return out.pushStr("100%");
+  try out.pushStr("calc(100% - ");
+  if (!try scalar(out,s,a.offset,mode)) return .Ok(false);
+  return out.push(')');
+}
+fn position(out: &mut ByteBuf, s: &NumericStore, p: Position, mode: Mode, box: Box) -> Result<bool,AllocError> {
+  if (!try axis(out,s,p.x,mode,box.width)) return .Ok(false);
+  try out.push(' ');
+  return axis(out,s,p.y,mode,box.height);
+}
+
+fn render(out: &mut ByteBuf, s: &NumericStore, value: &StyleTransform, mode: Mode, box: Box) -> Result<bool,AllocError> {
+  match value {
+    .None => { return out.pushStr("none"); },
+    .Origin(p,z) => {
+      if (!try position(out,s,*p,mode,box)) return .Ok(false);
+      if (!literal(s,*z,0)) { try out.push(' '); return scalar(out,s,*z,mode); }
+    },
+    .PerspectiveOrigin(p) => { return position(out,s,*p,mode,box); },
+    .Perspective(id) => { return scalar(out,s,*id,mode); },
+    .Individual(c) => { return component(out,s,c,true,mode); },
+    .List(v) => {
+      if (mode == .Resolved) {
+        m := match v.inBox(s,box.width,box.height) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+        return matrix(out,m);
+      }
+      ops := v.asSlice();
+      for (i: usize = 0; i < ops.len; i++) {
+        if (i > 0) try out.push(' ');
+        if (!try component(out,s,&ops[i],false,mode)) return .Ok(false);
+      }
+    },
+    _ => { return .Ok(false); },
+  }
+  return .Ok(true);
+}
+
+pub fn serialize(out: &mut ByteBuf, a: AllocRef, key: str, raw: str, mode: Mode, box: Box, context: &UnitContext) -> Result<bool,AllocError> {
+  store := NumericStore.new(a);
+  parsed := match parse(&mut store,key,raw,false) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+  // Typed OM reifies percentages as scale factors. Keep the specified
+  // percentage units for CSSOM and only omit a unitless identity axis.
+  if (mode == .Specified && eq(key,"scale")) {
+    if let .Some(_) = findStr(raw,"%",0) {
+      parts := match Parts.parse(raw) { .Some(p) => p, .None => { return .Ok(false); } };
+      n := parts.count;
+      if (n == 3 && eq(parts.items[2],"1")) n--;
+      if (n == 2 && eq(parts.items[0],parts.items[1])) n--;
+      for (i: usize = 0; i < n; i++) {
+        if (i > 0) try out.push(' ');
+        try out.pushStr(parts.items[i]);
+      }
+      return .Ok(true);
+    }
+  }
+  if (mode == .Specified) return render(out,&store,&parsed,mode,box);
+  computed := match compute(&parsed,&mut store,context) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+  return render(out,&store,&computed,mode,box);
+}
