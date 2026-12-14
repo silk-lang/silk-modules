@@ -1,0 +1,244 @@
+// Native exotic objects, live cells and lazy own properties. Registrations
+// live in a VM WeakMap so callback data follows the object's lifetime,
+// including cycles through captured objects. The VM's ordinary property
+// path and prototype links remain authoritative.
+import runtime { VM }
+import value { Value, number, reference, undefined }
+import property_descriptor as p { PropertyDescriptor }
+import shapes { Edge, Slot }
+import std.mem.layout { AllocError }
+
+pub enum Operation : u8 {
+  Has, Own, Get, Set, Define, Delete, OwnKeys, GetPrototype, SetPrototype, PreventExtensions, IsExtensible,
+}
+pub fn method(op: Operation) -> u32 { return 1U<<(u32)op; }
+pub struct Request {
+  pub op: Operation, pub object: Value, pub receiver: Value, pub key: Value,
+  pub value: Value, pub descriptor: PropertyDescriptor, pub existsOnly: bool,
+}
+pub struct Response { pub ok: bool, pub value: Value, pub descriptor: PropertyDescriptor }
+pub interface Hooks {
+  fn invoke(self: &mut Self, vm: &mut VM, request: Request) -> Result<Response,AllocError>;
+}
+
+pub owned struct ObjectHost {
+  registry: Edge, getKey: Edge, setKey: Edge,
+}
+
+fn stored(vm: &mut VM,obj: Value,key: Value,value: Value,flags: u32) -> Result<bool,AllocError> {
+  definition: PropertyDescriptor={.flags=(flags&7)|p.JS_PROP_HAS_VALUE|p.JS_PROP_HAS_ENUMERABLE|
+    p.JS_PROP_HAS_CONFIGURABLE|p.JS_PROP_HAS_WRITABLE,.value=value};
+  return vm.defineOwnDescriptor(obj,key,definition,true);
+}
+
+fn invoke(vm: &mut VM,hooks: &mut dyn Hooks,r: Request) -> Result<Response,AllocError> {
+  // Pin all borrowed values for the duration of a callback. Native
+  // implementations may detach a prototype, reenter the VM and collect.
+  a:=try Edge.retain(vm,r.object);
+  b:=try Edge.retain(vm,r.key);
+  c:=try Edge.retain(vm,r.value);
+  d:=try Edge.retain(vm,r.receiver);
+  desc:=try Slot.retained(vm,r.descriptor);
+  return hooks.invoke(vm,r);
+}
+
+impl ObjectHost {
+  pub fn new(vm: &mut VM) -> Result<Self,AllocError> {
+    table:=try vm.object(0);
+    operation:=try vm.string("map");
+    try vm.weakCollection(table,operation,undefined(),undefined());
+    get:=try vm.string("mapGet");
+    set:=try vm.string("mapSet");
+    return .Ok({try Edge.retain(vm,table),try Edge.retain(vm,get),try Edge.retain(vm,set)});
+  }
+  fn entry(self: &Self,vm: &mut VM,object: Value) -> Result<Value,AllocError> {
+    if (!reference(object)) return .Ok(undefined());
+    return vm.weakCollection(self.registry.get(),self.getKey.get(),object,undefined());
+  }
+  fn ensure(self: &Self,vm: &mut VM,object: Value) -> Result<Value,AllocError> {
+    if (!reference(object)) { vm.fault=.TypeError;return .Ok(undefined()); }
+    entry:=try self.entry(vm,object);
+    if (entry.tag==.Undefined) {
+      entry=try vm.object(2);
+      fields:=try vm.object(0);
+      try vm.setField(entry,"fields",fields);
+      try vm.weakCollection(self.registry.get(),self.setKey.get(),object,entry);
+    }
+    return .Ok(entry);
+  }
+  pub fn install(self: &Self,vm: &mut VM,object: Value,mask: u32,exotic: bool) -> Result<bool,AllocError> {
+    entry:=try self.ensure(vm,object);
+    if (vm.fault!=.None) return .Ok(false);
+    return vm.setField(entry,"mask",number(exotic?(f64)mask:0.0));
+  }
+  pub fn enabled(self: &Self,vm: &mut VM,object: Value,op: Operation) -> Result<bool,AllocError> {
+    entry:=try self.entry(vm,object);
+    return .Ok(entry.tag==.Object && ((u32)vm.getField(entry,"mask").number&method(op))!=0);
+  }
+
+  // Metadata is separate from the object's enumerable value. The ordinary
+  // placeholder fixes insertion order and makes existence checks allocation
+  // free. A live cell carries the same key as the object.
+  fn special(self: &Self,vm: &mut VM,obj: Value,key: Value,flags: u32,payload: Value,lazy: bool) -> Result<bool,AllocError> {
+    entry:=try self.ensure(vm,obj);
+    if (vm.fault!=.None) return .Ok(false);
+    fields:=vm.getField(entry,"fields");
+    info:=try vm.object(2);
+    try vm.setField(info,"payload",payload);
+    try vm.setField(info,"flags",number((f64)((flags&7)|(lazy?8U:0U))));
+    if (!try stored(vm,fields,key,info,7)) return .Ok(false);
+    if (!try stored(vm,obj,key,undefined(),flags|3)) {
+      try vm.deleteProperty(fields,key,false);
+      return .Ok(false);
+    }
+    return .Ok(true);
+  }
+  pub fn lazy(self: &Self,vm: &mut VM,obj: Value,key: Value,flags: u32,initializer: Value) -> Result<bool,AllocError> {
+    return self.special(vm,obj,key,flags,initializer,true);
+  }
+  pub fn binding(self: &Self,vm: &mut VM,obj: Value,key: Value,flags: u32,cell: Value) -> Result<bool,AllocError> {
+    return self.special(vm,obj,key,flags,cell,false);
+  }
+  fn resolve(self: &Self,vm: &mut VM,obj: Value,key: Value,probe: bool) -> Result<Option<PropertyDescriptor>,AllocError> {
+    entry:=try self.entry(vm,obj);
+    if (entry.tag!=.Object) return .Ok(.None);
+    fields:=vm.getField(entry,"fields");
+    if (!try vm.ownsKey(fields,key)) return .Ok(.None);
+    info:=try vm.getProperty(fields,key,fields);
+    payload:=vm.getField(info,"payload");
+    flags:=(u32)vm.getField(info,"flags").number;
+    d: PropertyDescriptor={.flags=flags&7};
+    if ((flags&8)!=0) {
+      if (probe) return .Ok(.Some(d));
+      // Drop the lazy marker before calling into user code. A recursive
+      // read sees undefined and a throw cannot cause a second invocation.
+      try vm.deleteProperty(fields,key,false);
+      empty: &[Value]={};
+      answer:=try vm.call(payload,obj,empty);
+      if (vm.fault!=.None) return .Ok(.None);
+      if (try vm.ownsKey(obj,key)) try stored(vm,obj,key,answer,flags);
+      return vm.ownDescriptor(obj,key);
+    }
+    if (!try vm.ownsKey(payload,key)) {
+      if (vm.fault==.None) vm.fault=.ReferenceError;
+      return .Ok(.None);
+    }
+    if (!probe) d.value=try vm.getProperty(payload,key,payload);
+    return .Ok(.Some(d));
+  }
+
+  pub fn own(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,key: Value,probe: bool) -> Result<Option<PropertyDescriptor>,AllocError> {
+    if (try vm.ownsKey(obj,key)) {
+      if let .Some(d)=try self.resolve(vm,obj,key,probe) { return .Ok(.Some(d)); }
+      if (vm.fault!=.None) return .Ok(.None);
+      if (probe) { empty: PropertyDescriptor={};return .Ok(.Some(empty)); }
+      return vm.ownDescriptor(obj,key);
+    }
+    if (vm.fault==.None && try self.enabled(vm,obj,.Own)) {
+      query: Request={.op=.Own,.object=obj,.key=key,.existsOnly=probe};
+      response:=try invoke(vm,hooks,query);
+      if (response.ok && vm.fault==.None) return .Ok(.Some(response.descriptor));
+    }
+    return .Ok(.None);
+  }
+
+  pub fn has(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,key: Value) -> Result<bool,AllocError> {
+    cursor:=obj;
+    root:=try Edge.retain(vm,obj);
+    while (vm.fault==.None && (reference(cursor) || cursor.tag==.Native)) {
+      if (try self.enabled(vm,cursor,.Has)) {
+        query: Request={.op=.Has,.object=cursor,.key=key};
+        response:=try invoke(vm,hooks,query);
+        return .Ok(vm.fault==.None && response.ok);
+      }
+      active:=try Edge.retain(vm,cursor);
+      if let .Some(_)=try self.own(vm,hooks,cursor,key,true) { return .Ok(true); }
+      if (vm.fault!=.None) break;
+      if (vm.isView(cursor)) return vm.hasKey(cursor,key);
+      cursor=try vm.getPrototype(cursor);
+    }
+    return .Ok(false);
+  }
+
+  pub fn get(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,key: Value,receiver: Value) -> Result<Value,AllocError> {
+    cursor:=obj;
+    root:=try Edge.retain(vm,obj);
+    thisValue:=try Edge.retain(vm,receiver);
+    while (vm.fault==.None && (reference(cursor) || cursor.tag==.Native)) {
+      if (try vm.ownsKey(cursor,key)) {
+        if let .Some(d)=try self.resolve(vm,cursor,key,false) { return .Ok(d.value); }
+        if (vm.fault!=.None) return .Ok(undefined());
+        return vm.getProperty(cursor,key,receiver);
+      }
+      if (vm.fault!=.None) return .Ok(undefined());
+      if (try self.enabled(vm,cursor,.Get)) {
+        query: Request={.op=.Get,.object=cursor,.key=key,.receiver=receiver};
+        response:=try invoke(vm,hooks,query);
+        return .Ok(response.value);
+      }
+      if (vm.isView(cursor)) return vm.getProperty(cursor,key,receiver);
+      active:=try Edge.retain(vm,cursor);
+      if let .Some(d)=try self.own(vm,hooks,cursor,key,false) {
+        if ((d.flags&p.JS_PROP_GETSET)==0) return .Ok(d.value);
+        empty: &[Value]={};
+        return vm.call(d.getter,receiver,empty);
+      }
+      if (vm.fault==.None) cursor=try vm.getPrototype(cursor);
+    }
+    if (vm.fault!=.None) return .Ok(undefined());
+    return vm.getProperty(obj,key,receiver);
+  }
+
+  pub fn prototype(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value) -> Result<Value,AllocError> {
+    if (!try self.enabled(vm,obj,.GetPrototype)) return vm.getPrototype(obj);
+    query: Request={.op=.GetPrototype,.object=obj};
+    return .Ok((try invoke(vm,hooks,query)).value);
+  }
+  pub fn updatePrototype(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,next: Value,throwing: bool) -> Result<bool,AllocError> {
+    if (!try self.enabled(vm,obj,.SetPrototype)) return vm.setPrototype(obj,next,throwing);
+    if (!reference(next) && next.tag!=.Null && next.tag!=.Native) {vm.fault=.TypeError;return .Ok(false);}
+    query: Request={.op=.SetPrototype,.object=obj,.value=next};
+    answer:=try invoke(vm,hooks,query);
+    if (!answer.ok && throwing && vm.fault==.None) vm.fault=.TypeError;
+    return .Ok(answer.ok && vm.fault==.None);
+  }
+  pub fn extensible(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value) -> Result<bool,AllocError> {
+    if (!try self.enabled(vm,obj,.IsExtensible)) return vm.isExtensible(obj);
+    query: Request={.op=.IsExtensible,.object=obj};
+    return .Ok((try invoke(vm,hooks,query)).ok);
+  }
+  pub fn prevent(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value) -> Result<bool,AllocError> {
+    if (!try self.enabled(vm,obj,.PreventExtensions)) return vm.preventExtensions(obj);
+    query: Request={.op=.PreventExtensions,.object=obj};
+    return .Ok((try invoke(vm,hooks,query)).ok);
+  }
+
+  pub fn define(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,key: Value,d: PropertyDescriptor,ordinary: bool) -> Result<bool,AllocError> {
+    if (!ordinary && try self.enabled(vm,obj,.Define)) {
+      query: Request={.op=.Define,.object=obj,.key=key,.descriptor=d};
+      return .Ok((try invoke(vm,hooks,query)).ok);
+    }
+    if (!(try vm.ownsKey(obj,key)) && !try self.extensible(vm,hooks,obj)) return .Ok(false);
+    if (!try vm.defineOwnDescriptor(obj,key,d,false)) return .Ok(false);
+    entry:=try self.entry(vm,obj);
+    if (entry.tag==.Object) {
+      fields:=vm.getField(entry,"fields");
+      try vm.deleteProperty(fields,key,false);
+    }
+    return .Ok(true);
+  }
+  pub fn set(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,key: Value,value: Value,receiver: Value,throwing: bool) -> Result<bool,AllocError> {
+    if (try self.enabled(vm,obj,.Set)) {
+      query: Request={.op=.Set,.object=obj,.key=key,.receiver=receiver,.value=value};
+      return .Ok((try invoke(vm,hooks,query)).ok);
+    }
+    return vm.setProperty(obj,key,value,receiver,throwing);
+  }
+  pub fn delete(self: &Self,vm: &mut VM,hooks: &mut dyn Hooks,obj: Value,key: Value) -> Result<bool,AllocError> {
+    if (try self.enabled(vm,obj,.Delete)) {
+      query: Request={.op=.Delete,.object=obj,.key=key};
+      return .Ok((try invoke(vm,hooks,query)).ok);
+    }
+    return vm.deleteProperty(obj,key,false);
+  }
+}
