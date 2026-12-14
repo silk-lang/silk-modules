@@ -241,6 +241,13 @@ are borrowed. Pass live ranges as roots during collection or hold separate
 pins. Use `FrameSlots.borrow` to update an existing argument slice. A
 `ScopePool` can recycle small buffers once all captures have detached.
 
+For a native activation, `CapturedScope.open` takes a spare buffer when
+available. Move one owned handle per captured closure into `capture` and
+call `share` for each external reference to that handle. The last `leave`
+releases the pins and recycles the slots if every handle belongs solely to
+the scope. If it returns false, keep the scope for a later `enter` and
+`leave`. The VM reclaims unreachable guest objects at its next collection.
+
 `HeapCell<T>` owns a stable, typed native payload. Its `ValueBits` aliases
 encode the QuickJS tag numbers. They refer to this host allocation and cannot
 be passed as VM object indices. Conversion through `immediate` and `unpack`
