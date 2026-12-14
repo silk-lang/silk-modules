@@ -26,7 +26,9 @@ For same-device compositing use `renderShared()` to submit without CPU readback.
 
 The physical shader supports unlit colors, alpha cutoff, emissive materials, direct GGX lighting, clearcoat, Charlie sheen, absorption, nonuniform transforms and point lights. It loops over active lights when the packet's clustered flag is set. Sun shadows use three independently culled 512-pixel depth targets with texel-snapped transforms and five-tap PCF. The optional HDR pass uses RGBA16F and applies AgX with the upstream coefficients. Bloom, ambient occlusion, depth of field and edge smoothing use compact screen-space filters. Their output differs from the full Silk pass chain.
 
-Remaining work includes clustered light lists, environment maps and full refraction, the custom prism shader, exact post-processing kernels, browser bindings, async compilation and device-loss recovery. Full-renderer performance parity remains unverified. See the [benchmark](bench/README.md) for reproducible comparisons.
+`FLAG_ORB_ENABLED` draws a prism sphere at `scene.prismOrb` using the built-in scene graph. A retained packet can change the transform without a pipeline rebuild. For a different palette, pass `gfx.ShaderGraphSpec.defaults(mood)` with a mood from 0 to 3 to `engine.updateShaderGraphSync(&params, "")`. Use `ShaderGraphSpec.scene()` to restore the initial settings. For a custom shader pass WGSL with the shader graph vertex and uniform layout as the second argument. Sources are limited to 32 KiB. Invalid parameters or compilation errors leave the last valid graph active. Loom's explicit prism layers supply their own graph.
+
+Remaining work includes clustered light lists, environment maps and full refraction, exact post-processing kernels, browser bindings, async compilation and device-loss recovery. Full-renderer performance parity remains unverified. See the [benchmark](bench/README.md) for reproducible comparisons.
 
 ## Verification
 
@@ -41,7 +43,7 @@ vel run --backend=llvm -O3
 
 With the native dependencies prepared, `VEL_GFX_CPU_ONLY=1 vel run` runs the packet and picking checks without opening a device.
 
-The 752-byte [fixture](example/frame.bin) comes from the original TypeScript packet writers. To regenerate it, place the upstream `modules` repository beside this checkout and run `node fixture.mjs` from the example using Node 24. Tests include every truncation of the fixture, unaligned reads, invalid fields, full-capacity packets, retained updates, nearest-hit picking and light markers. Rendering checks exact unlit colors on both RGBA and BGRA canvases, checks the lit red channel, exercises alpha cutoff and culling, and verifies stable resource counts, odd-width row padding, compositing alpha, resize and node replacement.
+The 752-byte [fixture](example/frame.bin) comes from the original TypeScript packet writers. To regenerate it, place the upstream `modules` repository beside this checkout and run `node fixture.mjs` from the example using Node 24. Tests include every truncation of the fixture, unaligned reads, invalid fields, full-capacity packets, retained updates, nearest-hit picking and light markers. Rendering tests cover prism transforms, shader replacement, rejection of malformed WGSL and retained pipeline counts. They check exact unlit colors on both RGBA and BGRA canvases, check the lit red channel, exercise alpha cutoff and culling, and verify stable resource counts, odd-width row padding, compositing alpha, resize and node replacement.
 
 ## Picking
 
