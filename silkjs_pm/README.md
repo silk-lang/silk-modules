@@ -111,6 +111,15 @@ starts incomplete builds from clean files. Pass `--ignore-scripts` or set
 Run [local source checks](local_tests.sh) and [lifecycle checks](lifecycle_tests.sh)
 with Bash, passing the absolute path to the SilkJS executable.
 
+When a permitted repository snapshot has a prepare hook, SilkJS copies it
+into a temporary directory under the store, installs its development
+dependencies, and runs the project hooks there. The prepared index is keyed
+by source integrity with the Silk `#prepared` suffix. Another project can
+reuse that build even offline. A generated lockfile and installed modules
+stay out of the captured result. Build commands have the caller’s permissions.
+Run `python3 silkjs_pm/prepare_tests.py /path/to/silkjs` for the offline
+reuse and failure cleanup tests.
+
 ## Remaining scope
 
-The CLI still lacks isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks full glob syntax and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
