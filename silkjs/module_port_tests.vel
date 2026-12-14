@@ -1,0 +1,136 @@
+import lib as js { VM, Bytecode, LexicalContext, Value, ModuleDiagnostic, LinkError }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.mem.metrics { MeteredAllocator }
+import std.mem.layout { AllocError }
+import std.io
+import std.text { eq }
+import test_budget { Budget }
+
+fn add(bc: &mut Bytecode,a: AllocRef,name: str,source: str) -> Result<u32,AllocError> {
+  parser:=match js.parse(a,source,LexicalContext.moduleSource()) {
+    .Ok(v)=>v,_=>{return .Err(.InvalidLayout);},
+  };
+  return bc.addModule(name,&parser);
+}
+
+fn normalize(a: AllocRef) -> Result<bool,AllocError> {
+  bases: [9]str={"a/b/root.js","a/b/root.js","a/b/root.js","root.js","../root.js","./root.js","/root.js","a/root.js","a/b\0/c"};
+  names: [9]str={".././dep.js","./x/../dep.js","package/../dep","../../dep","../dep","../dep","./dep",".","./x\0/y"};
+  expected: [9]str={"a/dep.js","a/b/x/../dep.js","package/../dep","../../dep","../../dep","./../dep","dep","a/.","a/x"};
+  for (i: usize=0;i<9;i++) {
+    resolved:=try js.defaultNormalize(a,bases[i],names[i]);
+    if (!resolved.eqStr(expected[i])) return .Ok(false);
+  }
+  return .Ok(true);
+}
+
+fn duplicate(a: AllocRef) -> Result<ModuleDiagnostic,AllocError> {
+  bc:=Bytecode.bundle(a);
+  try add(&mut bc,a,"a","const duplicate_export=1;export {duplicate_export};export {duplicate_export}");
+  if (!match bc.link(0) { .Err(e)=>e==.DuplicateExport,_=>false }) return .Err(.InvalidLayout);
+  d:=try bc.modules()[0].diagnostic(a,&bc.strings);
+  return match d { .Some(v)=>.Ok(v),_=>.Err(.InvalidLayout) };
+}
+
+fn run(a: AllocRef) -> Result<i32,AllocError> {
+  if (!(try normalize(a))) return .Ok(1);
+  d:=try duplicate(a);
+  if (d.kind!=.DuplicateExport || !d.name.eqStr("duplicate_export")) return .Ok(2);
+  bc:=Bytecode.silkBundle(a);
+  try add(&mut bc,a,"app/main","import * as ns from './x/../a';import {bump} from './b';"
+    "const keys=Reflect.ownKeys(ns);print(keys.slice(0,-1).join(','),keys[keys.length-1]===Symbol.toStringTag);"
+    "print(Object.getPrototypeOf(ns)===null,Object.isExtensible(ns),Object.isSealed(ns),Object.isFrozen(ns));"
+    "const d=Object.getOwnPropertyDescriptor(ns,'v');print(d.value,d.writable,d.enumerable,d.configurable);"
+    "print(Reflect.defineProperty(ns,'v',{value:41}),Reflect.defineProperty(ns,'v',{value:42}),Reflect.defineProperty(ns,'v',{writable:false}));"
+    "print(Reflect.deleteProperty(ns,'v'),Reflect.deleteProperty(ns,'missing'));"
+    "bump(); const again=await import('./x/../a');print(again===ns,ns.v);");
+  try add(&mut bc,a,"app/x/../a","import 'app/b';export let v=41;export {v as '2',v as '10',v as '',v as 'z',v as 'a'};export function inc(){v++}");
+  if (!match bc.link(0) { .Err(e)=>e==.MissingModule,_=>false }) return .Ok(3);
+  try add(&mut bc,a,"app/b","import {inc} from './x/../a';export function bump(){inc()}");
+  match bc.link(0) { .Ok(_)=>{},_=>{return .Ok(4);} };
+  vm:=VM.new(a,bc);
+  match vm.run() { .Ok(_)=>{},.Err(e)=>{io.eprintln(vm.output());return .Ok(30+(i32)e);} };
+  if (!eq(vm.output(),",10,2,a,inc,v,z true\ntrue false true false\n41 true true false\ntrue false false\nfalse true\ntrue 42\n")) {
+    io.eprintln(vm.output());return .Ok(5);
+  }
+  meta:=try vm.moduleMeta(1);
+  again:=try vm.moduleMeta(1);
+  ns:=try vm.moduleNamespace(1);
+  obj:=try vm.object(2);
+  try vm.setField(obj,"self",obj);
+  try vm.setField(obj,"v",js.number(42));
+  pin:=try vm.own(obj);
+  if (!vm.setModulePrivate(1,pin)) return .Ok(6);
+  empty: &[Value]={};
+  try unsafe { vm.collect(empty) };
+  held:=try vm.modulePrivate(1);
+  replacement:=try vm.own(js.undefined());
+  if (!vm.setModulePrivate(1,replacement)) return .Ok(7);
+  try unsafe { vm.collectYoung(empty) };
+  m:=match vm.readOwned(&meta) { .Some(v)=>v,_=>{return .Ok(8);} };
+  if (!match vm.readOwned(&again) { .Some(v)=>v.id==m.id,_=>false }) return .Ok(9);
+  if (!match vm.readOwned(&ns) { .Some(v)=>vm.getField(v,"v").number==42,_=>false }) return .Ok(10);
+  v:=match vm.readOwned(&held) { .Some(x)=>x,_=>{return .Ok(11);} };
+  if (vm.getField(v,"self").id!=v.id || vm.getField(v,"v").number!=42) return .Ok(12);
+  before:=vm.heap();
+  vm.releaseOwned(held);
+  try unsafe { vm.collect(empty) };
+  if (vm.heap().objects>=before.objects) return .Ok(13);
+  return .Ok(0);
+}
+
+// Exhaust each allocation prefix. The same graph, including existing
+// declarations, must still be usable after the allocator recovers.
+fn retry(a: AllocRef,limit: usize) -> Result<i32,AllocError> {
+  budget: Budget={a,limit};
+  mem:=AllocRef.from(&mut budget);
+  bc:=Bytecode.bundle(mem);
+  main:=match js.parse(a,"export * from './dep';export function twice(n){return n*2}",LexicalContext.moduleSource()) {
+    .Ok(v)=>v,_=>{return .Ok(2);},
+  };
+  dep:=match js.parse(a,"export const x=42,y=0,z=3,k=4,t=5;",LexicalContext.moduleSource()) {
+    .Ok(v)=>v,_=>{return .Ok(3);},
+  };
+  failed:=false;
+  if let .Err(e) = bc.addModule("main",&main) {
+    if (e!=.OutOfMemory || bc.modules().len!=0 || bc.code().len!=0 || bc.functions().len!=0) return .Ok(4);
+    failed=true;
+    budget.remaining=10000;
+    try bc.addModule("main",&main);
+  }
+  count:=bc.code().len;
+  if let .Err(e) = bc.addModule("dep",&dep) {
+    if (e!=.OutOfMemory || bc.modules().len!=1 || bc.code().len!=count) return .Ok(5);
+    failed=true;
+    budget.remaining=10000;
+    try bc.addModule("dep",&dep);
+  }
+  if let .Err(e) = bc.link(0) {
+    if (e!=.OutOfMemory || bc.modules()[0].exports.len()!=1) return .Ok(6);
+    failed=true;
+    budget.remaining=10000;
+    if let .Err(_) = bc.link(0) {return .Ok(7);}
+  }
+  budget.remaining=10000;
+  vm:=VM.new(a,bc);
+  if let .Err(_) = vm.run() {return .Ok(8);}
+  if (!match vm.moduleExport(0,"x") { .Some(x)=>x.number==42,_=>false }) return .Ok(9);
+  return .Ok(failed ? 1 : 0);
+}
+
+pub fn check() -> i32 {
+  sys:=SystemAllocator.new();
+  meter:=MeteredAllocator.new(&mut sys);
+  a:=AllocRef.from(&mut meter);
+  status:=match run(a) { .Ok(v)=>v,_=>99 };
+  if (status!=0) return status;
+  if (meter.snapshot().liveBytes!=0) return 15;
+  for (limit: usize=0;limit<1024;limit++) {
+    rc:=match retry(a,limit) { .Ok(v)=>v,_=>99 };
+    if (meter.snapshot().liveBytes!=0) return 16;
+    if (rc==0) return limit>=10 ? 0 : 17;
+    if (rc!=1) return 100+rc;
+  }
+  return 18;
+}

@@ -27,7 +27,7 @@ import std.mem.ops { replace, take }
 import big as integers
 import bigint_coercions as bigCoerce
 import bytecode { METHOD, ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
-import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
+import value { Strings, Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import json_parse as json
 import parser { Parser }
 import pattern as patterns { Matcher, Run }
@@ -218,7 +218,7 @@ struct NativeFields { key: Link, object: u32 }
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, callee: u32, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
 enum Status : u8 { Pending, Evaluating, Completed, Failed }
-struct ModuleState { namespace: Value, meta: Value, state: Status, error: RuntimeError, thrown: Value }
+struct ModuleState { namespace: Value, meta: Value, privateValue: Value, state: Status, error: RuntimeError, thrown: Value }
 
 pub owned struct VM {
   a: AllocRef,
@@ -2308,7 +2308,6 @@ fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
     return .Ok(boolean(false));
   }
   if (obj.tag == .Native) obj = try nativeProperties(vm,obj);
-  if (reference(obj) && vm.objects.asSlice()[obj.id].namespace) return .Ok(vm.fail(.TypeError));
   if (stringProperty(vm,obj,key)) {
     if (vm.strict) return .Ok(vm.fail(.TypeError));
     return .Ok(boolean(false));
@@ -6828,6 +6827,14 @@ fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Resu
   } else {
     field = vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
   }
+  if (vm.objects.asSlice()[obj.id].namespace && field.valueTag==.Binding) {
+    // Validate against the current value without replacing its live cell.
+    if (def.field.accessor || ((def.mask&1)!=0 && def.field.has(HIDDEN)) ||
+        ((def.mask&2)!=0 && !def.field.has(PERMANENT)) ||
+        ((def.mask&8)!=0 && def.field.has(READ_ONLY))) return .Ok(false);
+    current:=vm.unbox(field.data());
+    return .Ok(vm.fault==.None && ((def.mask&4)==0 || identical(current,def.field.data())));
+  }
   cell := field.valueTag == .Binding && vm.objects.asSlice()[obj.id].kind == ARGUMENTS_KIND ? field.payload : NO_NODE;
   if (cell != NO_NODE) field.write(vm.locals.asSlice()[cell]);
   if (!fresh || dense) {
@@ -6956,6 +6963,7 @@ fn enforceLevel(vm: &mut VM, object: Value, method: str) -> Result<Value,AllocEr
   slot.sealed = true;
   if (eq(method,"preventExtensions")) return .Ok(boolean(true));
   frozen := eq(method,"freeze");
+  if (frozen && slot.namespace && slot.fields.len()>1) return .Ok(vm.fail(.TypeError));
   if (frozen) slot.frozen = true;
   if (object.tag == .Array) slot.kind |= LOCKED_ARRAY | (frozen ? LENGTH_READ_ONLY : 0);
   fields := slot.fields.asMutSlice();
@@ -8643,6 +8651,54 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
   return .Ok(result);
 }
 
+// Namespace names always use UTF-16 lexical order, including canonical
+// array indices. Sort the already allocated fields without temporary keys.
+fn siftExport(fields: &mut [Field],strings: &Strings,start: usize) {
+  i:=start;
+  while (i<fields.len/2) {
+    child:=2*i+1;
+    if (child+1<fields.len && comparison.strings(strings.text(fields[child].id),strings.text(fields[child+1].id))<0) child++;
+    if (comparison.strings(strings.text(fields[i].id),strings.text(fields[child].id))>=0) break;
+    tmp:=fields[child];fields[child]=fields[i];fields[i]=tmp;
+    i=child;
+  }
+}
+
+fn orderExports(fields: &mut [Field],strings: &Strings) {
+  for (j: usize=1;j<fields.len;j++) {
+    if (comparison.strings(strings.text(fields[j-1].id),strings.text(fields[j].id))<=0) continue;
+    for (i:=fields.len/2;i>0;i--) siftExport(fields,strings,i-1);
+    for (i:=fields.len-1;i>0;i--) {
+      tmp:=fields[i];fields[i]=fields[0];fields[0]=tmp;
+      siftExport(fields[..i],strings,0);
+    }
+    break;
+  }
+}
+
+fn namespaceFields(vm: &mut VM,id: usize,namespace: Value) -> Result<bool,AllocError> {
+  exports:=vm.program.modules()[id].exports.asSlice();
+  slot:=&mut vm.objects.asMutSlice()[namespace.id];
+  try slot.fields.reserve(exports.len+1);
+  for (j: usize=0;j<exports.len;j++) {
+    binding:=exports[j];
+    if (binding.ambiguous) continue;
+    f: Field={.tag=.String,.id=binding.name,.attributes=PERMANENT};
+    f.write(item(.Binding,(u32)vm.frames.asSlice()[binding.target].base+binding.slot));
+    try slot.fields.push(f);
+    slot.names|=1ULL<<(binding.name&63);
+  }
+  orderExports(slot.fields.asMutSlice(),&vm.program.strings);
+  tag:=try vm.string("Module");
+  symbol: Field={.tag=.Symbol,.id=TO_STRING_TAG,.attributes=HIDDEN|READ_ONLY|PERMANENT};
+  symbol.write(tag);
+  try slot.fields.push(symbol);
+  slot.proto=link(item(.Null,0));
+  slot.namespace=true;
+  slot.sealed=true;
+  return .Ok(true);
+}
+
 // The first N frames are the enduring environments for the N modules.
 // Namespace properties and imports use the same local cells, including
 // when a closure changes an exported binding after initialization.
@@ -8673,14 +8729,7 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
       vm.locals.asMutSlice()[base + b.slot] = value;
     }
     namespace := vm.moduleStates.asSlice()[i].namespace;
-    n := vm.program.modules()[i].exports.len();
-    for (j: usize = 0; j < n; j++) {
-      binding := vm.program.modules()[i].exports.asSlice()[j];
-      if (binding.ambiguous) continue;
-      cell := item(.Binding, (u32)vm.frames.asSlice()[binding.target].base + binding.slot);
-      try assign(vm, namespace, item(.String, binding.name), cell, 0);
-    }
-    vm.objects.asMutSlice()[namespace.id].namespace = true;
+    if (!vm.program.modules()[i].script) try namespaceFields(vm,i,namespace);
     // Initialize declarations for the entire graph before running a body.
     f := vm.program.functions()[vm.program.modules()[i].routine];
     f.end = vm.program.modules()[i].body;
@@ -8756,7 +8805,7 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redirec
   else {
     specifier := try asString(vm, spec);
     path := vm.program.modules()[source].name;
-    name := try linker.resolve(vm.a, vm.program.strings.text(path), vm.program.strings.text(specifier.id));
+    name := try vm.program.resolveName(vm.program.strings.text(path), vm.program.strings.text(specifier.id));
     index = try vm.program.strings.intern(name.asStr());
   }
   id := linker.findModule(vm.program.modules(), index);
@@ -9383,6 +9432,7 @@ impl Trace {
     for (i: usize = 0; i < vm.moduleStates.len(); i++) {
       state := vm.moduleStates.asSlice()[i];
       try self.value(state.meta);
+      try self.value(state.privateValue);
       try self.value(state.namespace);
       try self.value(state.thrown);
       try self.frame(vm,i);
@@ -9604,6 +9654,30 @@ impl VM {
   pub fn releaseOwned(self: &mut Self,v: OwnedValue) {
     drop(v);
     self.drainPending();
+  }
+  // Transferring a pin installs the module root before retiring its
+  // registration. Returned handles stay valid across later replacements.
+  pub fn setModulePrivate(self: &mut Self,id: u32,value: OwnedValue) -> bool {
+    if (id>=self.moduleStates.len()) return false;
+    v:=match self.readOwned(&value) { .Some(x)=>x, _=>{return false;} };
+    self.moduleStates.asMutSlice()[id].privateValue=v;
+    self.releaseOwned(value);
+    return true;
+  }
+  pub fn modulePrivate(self: &mut Self,id: u32) -> Result<OwnedValue,AllocError> {
+    if (id>=self.moduleStates.len()) return .Err(.InvalidLayout);
+    v:=self.moduleStates.asSlice()[id].privateValue;
+    return self.own(v);
+  }
+  pub fn moduleMeta(self: &mut Self,id: u32) -> Result<OwnedValue,AllocError> {
+    if (id>=self.moduleStates.len()) return .Err(.InvalidLayout);
+    v:=try importMeta(self,id);
+    return self.own(v);
+  }
+  pub fn moduleNamespace(self: &mut Self,id: u32) -> Result<OwnedValue,AllocError> {
+    if (id>=self.moduleStates.len() || self.moduleStates.asSlice()[id].state!=.Completed) return .Err(.InvalidLayout);
+    v:=self.moduleStates.asSlice()[id].namespace;
+    return self.own(v);
   }
   pub fn hasException(self: &Self) -> bool {
     return self.fault==.Exception || (self.fault==.Terminated && self.uncatchable);
@@ -9956,6 +10030,7 @@ impl SnapshotIndex {
       id := try g.node(.Module,sizeof(ModuleState),0);
       try g.strong(0,id,.Module,i);
       try self.link(g,id,state.meta,.Meta,0);
+      try self.link(g,id,state.privateValue,.ModulePrivate,0);
       try self.link(g,id,state.namespace,.Namespace,0);
       try self.link(g,id,state.thrown,.Thrown,0);
       try g.strong(id,self.frames+i,.Context,0);
