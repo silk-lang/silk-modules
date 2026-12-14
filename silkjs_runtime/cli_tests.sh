@@ -79,6 +79,7 @@ for backend in direct llvm; do
     expect 'SilkJS assertion checks passed' builtins/assertions.cjs
     expect 'collections passed' collections.cjs
     expect 'invocation passed' invocation.cjs
+    expect '22 42 3 14' --expose-gc capture.cjs
     expect 'async passed' async.cjs
     expect 'promises passed' promises.cjs
     node semantics.cjs > "$work/expected"
