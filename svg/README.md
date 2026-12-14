@@ -170,6 +170,8 @@ vel task render svg both
 
 [Image workloads](bench_images.vel) generate 22 SVG files across nested viewports, sampling, orientation, grayscale PNG and baseline JPEG. Native JPEG generation requires `cjpeg`. Tests supply a deterministic valid JPEG through the runner interface.
 
+After `vel task svg install-lexbor`, run `vel task svg corpus both` to check the corpus tools using local fixtures. [Corpus validation](corpus.vel) compares straight-alpha RGBA, including RGB under transparent pixels. Lexbor 2.5 supplies HTML tree construction and strict XML byte decoding.
+
 ## Sources
 
 Adapted from [silk-lang/modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib), especially `svg/modules/src/{used_geometry,used_paints,vector_path}.silk`, `graphics/modules/geometry/src/{numeric,svg,shapes,arcs}.silk`, `graphics/modules/vector/src/paint.silk` and `svg/src/bench_geometry.silk`. The XML reader and scanline backend are Vel implementations. The layer and filter ports also draw on `svg/modules/filters/src` and `graphics/modules/vector/src/{filter,layer}.silk`. Text layout and geometry draw on `svg/modules/text/src/{layout,lines,areas,on_path,paths}.silk` and `svg/modules/src/used_text.silk`. Fixtures come from `svg/modules/tests/fixtures`. The [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) files are copied from the original SVG library.
