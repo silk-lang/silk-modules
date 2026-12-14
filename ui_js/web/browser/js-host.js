@@ -49,6 +49,7 @@ export class JsHost {
     };
     const icons = new Map();
     this.ui = {
+      nodeObjects:true,
       createFormSupport, createHTML, createEditing,
       create: (id, kind, node) => {
         if (this.slots.has(id)) throw new TypeError('Node already exists');
@@ -129,7 +130,10 @@ export class JsHost {
       scrollTo: (id, x, y) => { write(OP.scrollTo, id); calls.f64(x); calls.f64(y); },
       select: (id, anchor, focus) => {
         const node = this.nodes.get(id).node;
-        if (node) { node.selectionStart = anchor; node.selectionEnd = focus; }
+        if (node) {
+          node._selectionStart = Math.min(anchor,focus);
+          node._selectionEnd = Math.max(anchor,focus);
+        }
       },
       restyle: () => {
         const node = this.nodes.get(this.root)?.node;

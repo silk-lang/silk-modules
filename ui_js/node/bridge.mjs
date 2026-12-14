@@ -334,6 +334,7 @@ export function install({manual = false, threaded = false, open, native=(id,...a
   globalThis.window = globalThis;
   globalThis.__velUI = invoke;
   const host = globalThis.__ui = {
+    nodeObjects:true,
     createFormSupport,
     // These synchronous capabilities stay unloaded in applications without
     // parsed markup or editing commands.

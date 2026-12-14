@@ -283,7 +283,7 @@ function capture(options) {
 }
 function syncMask(node) {
   let bits = node._onKey ? 1 << 7 : 0;
-  if (node.localName === "label" || node.localName === "button" || (node.localName === "input" &&
+  if (node._href || node.localName === "label" || node.localName === "button" || (node.localName === "input" &&
       ["checkbox","radio","submit","reset","image"].includes(node.type))) bits |= 4;
   if (node._kind===2) bits |= (1<<11)|(1<<27);
   if (node._kind===2 && node._handlers.some(h=>h.type==="change")) bits |= (1<<9)|(1<<10);
@@ -348,9 +348,10 @@ function send(target, type, x, y, extra) {
         event.selectionStart = scriptOffset(value, event.selectionStart);
         event.selectionEnd = scriptOffset(value, event.selectionEnd);
       }
-      target.selectionStart = event.selectionStart;
-      target.selectionEnd = event.selectionEnd;
-      target.selectionDirection = event.backward ? "backward" : "forward";
+      target._selectionStart = event.selectionStart;
+      target._selectionEnd = event.selectionEnd;
+      target._direction = event.backward ? "backward" : "forward";
+      if (target instanceof RichInput && type==="selectionchange") target._selected(event.active);
     }
     if (type === "input" && target._kind===2) {
       const before = target._data;
@@ -359,7 +360,12 @@ function send(target, type, x, y, extra) {
       let end = 0;
       while (start < before.length && start < after.length && before[start] === after[start]) start++;
       while (end < before.length-start && end < after.length-start && before[before.length-1-end] === after[after.length-1-end]) end++;
-      event.data = after.slice(start,after.length-end) || null;
+      event.data = event.inputType?.startsWith("delete") ? null : after.slice(start,after.length-end) || null;
+      event.isComposing = event.isComposing ?? event.inputType==="insertCompositionText";
+      if (target instanceof RichInput) {
+        target._changed(after,start,before.length-end,event.data??"",event.marks,event.atoms,event.active);
+        event.document=target.document;
+      }
       target._data = event.value;
       target._hasValue = true;
     }
@@ -433,6 +439,12 @@ function activate(node, x, y, extra) {
     if (target && !target.disabled) {
       target.focus();
       target.click();
+    }
+  } else {
+    for (let target=node; target; target=target.parentNode) if (target._href) {
+      if (globalThis.open) globalThis.open(target._href);
+      else openExternal(target._href);
+      break;
     }
   }
   return false;
@@ -778,9 +790,14 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
       event.value=arguments[7];
       event.inputType=arguments[8];
       event.byteSelection=true;
-      event.backward=!!cancelable;
-      event.selectionStart=x;
-      event.selectionEnd=y;
+      if (node instanceof RichInput) {
+        event.active=cancelable;
+        event.marks=arguments[9];
+        event.atoms=arguments[10];
+      }
+      event.backward=x>y;
+      event.selectionStart=Math.min(x,y);
+      event.selectionEnd=Math.max(x,y);
     } else if (kind===12) {
       event.scrollLeft=x;
       event.scrollTop=y;
@@ -885,6 +902,22 @@ function cssValue(name, value) {
   return value + "px";
 }
 
+// The tree names font family lists by number: each `fontFamily` text is defined once, as a
+// list of its own. The numbers start high, clear of the lists a host defines, and stay
+// small enough to be exact in the 32-bit float a style value is.
+const FAMILIES = new Map();
+let nextFamily = 0x10000;
+
+function familyOf(names) {
+  let id = FAMILIES.get(names);
+  if (id === undefined) {
+    id = nextFamily++;
+    FAMILIES.set(names, id);
+    host.fontFamily(id, names);
+  }
+  return String(id);
+}
+
 export class CSSStyleDeclaration {
   constructor(node, state) { this._node = node; this._state = state; this._text = ""; }
   _commit(text, name, fromAttribute=false) {
@@ -894,13 +927,45 @@ export class CSSStyleDeclaration {
       this._node._attrs.style=text;
     }
     this._text = text;
+    if (!host.nodeObjects && host.fontFamily) {
+      // The package ABI accumulates declarations. Vel hosts consume the
+      // complete block directly and avoid this extra serialization.
+      const next=Object.create(null);
+      const length=this.length;
+      for (let i=0; i<length; i++) {
+        const key=this.item(i);
+        const value=this.getPropertyValue(key);
+        const priority=this.getPropertyPriority(key);
+        next[key]=(key==="font-family" ? familyOf(value) : value)+(priority?" !important":"");
+      }
+      const old=this._sent;
+      const removed=old && Object.keys(old).some(key=>!(key in next));
+      if (removed) host.clearStyle(this._node._id,this._state);
+      let css="";
+      for (const key of Object.keys(next)) {
+        if (!removed && old && old[key]===next[key]) continue;
+        css+=key+":"+next[key]+";";
+      }
+      this._sent=next;
+      if (css) host.style(this._node._id,css,this._state);
+      return;
+    }
     if (!scopedSheets && text.indexOf("var(") >= 0) { scopedSheets = true; refresh(); }
     if (name && registrations[name] && registrations[name].inherits === false) {
       host.localStyle(this._node._id, text, this._state);
     } else if (text) host.style(this._node._id, text, this._state);
     else host.clearStyle(this._node._id, this._state);
   }
-  get cssText() { return this._text; }
+  get(name) { return this.getPropertyValue(cssName(name)); }
+  get cssText() {
+    if (!this._sent) return this._text;
+    let css="";
+    for (const key of Object.keys(this._sent)) {
+      css+=(css?" ":"")+key+": "+this.getPropertyValue(key)+(this.getPropertyPriority(key)?" !important":"")+";";
+    }
+    return css;
+  }
+  replace(properties) { this.cssText=""; this.set(properties); }
   set cssText(value) { this._commit(native(100, String(value))); }
   get length() { return native(101, this._text); }
   item(index) { return native(102, this._text, index); }
@@ -929,30 +994,100 @@ export class CSSStyleDeclaration {
   }
 }
 
+const CLASS_SPACE = /[\t\n\f\r ]/;
+function classToken(value) {
+  const token = String(value);
+  if (!token || CLASS_SPACE.test(token)) {
+    const error = new Error(!token ? "A class token cannot be empty" : "A class token cannot contain whitespace");
+    error.name = !token ? "SyntaxError" : "InvalidCharacterError";
+    throw error;
+  }
+  return token;
+}
+
+/** A live token list backed by the node's class attribute. */
+// `element.dataset`: a DOMStringMap over the `data-*` attributes, `fooBar` for `data-foo-bar`.
+function datasetOf(element) {
+  const attribute = (key) => typeof key === "string" && !/-[a-z]/.test(key) ? "data-" + key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : null;
+  const keys = () => element.getAttributeNames().filter((name) => name.startsWith("data-")).map((name) => name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()));
+  return new Proxy(Object.create(null), {
+    get(_, key) {
+      const name = attribute(key);
+      return name === null ? undefined : element.getAttribute(name) ?? undefined;
+    },
+    set(_, key, value) {
+      const name = attribute(key);
+      if (name === null) throw new (globalThis.DOMException ?? Error)("'" + String(key) + "' is not a valid dataset name", "SyntaxError");
+      element.setAttribute(name, String(value));
+      return true;
+    },
+    deleteProperty(_, key) {
+      const name = attribute(key);
+      if (name !== null) element.removeAttribute(name);
+      return true;
+    },
+    has(_, key) {
+      const name = attribute(key);
+      return name !== null && element.hasAttribute(name);
+    },
+    ownKeys: keys,
+    getOwnPropertyDescriptor(_, key) {
+      const name = attribute(key);
+      const value = name === null ? null : element.getAttribute(name);
+      return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
+    },
+  });
+}
+
 export class ClassList {
-  constructor(owner) { this.owner = owner; }
-  get value() { return this.owner.className; }
-  set value(s) { this.owner.className = s; }
-  list() { return this.value.split(" ").filter(x => x); }
-  get length() { return this.list().length; }
-  item(i) { return this.list()[i] || null; }
-  contains(token) { return this.list().includes(token); }
-  add(...names) {
-    const tokens = this.list();
-    for (const name of names) if (!tokens.includes(name)) tokens.push(name);
-    this.value = tokens.join(" ");
+  #node;
+  constructor(node) { this.#node = node; }
+  #tokens() {
+    const tokens=[];
+    for (const part of this.value.split(/[\t\n\f\r ]+/)) if (part && !tokens.includes(part)) tokens.push(part);
+    return tokens;
   }
-  remove(...names) { this.value = this.list().filter(t => !names.includes(t)).join(" "); }
-  toggle(name, force) {
-    const add = force === undefined ? !this.contains(name) : !!force;
-    if (add) this.add(name); else this.remove(name);
-    return add;
+  #write(tokens) { this.#node.className = tokens.join(" "); }
+  get value() { return this.#node.className; }
+  set value(value) { this.#node.className = value; }
+  get length() { return this.#tokens().length; }
+  item(index) { return this.#tokens()[Number(index) >>> 0] ?? null; }
+  contains(token) { return this.#tokens().includes(classToken(token)); }
+  add(...values) {
+    const tokens = values.map(classToken);
+    const next=this.#tokens();
+    for (const token of tokens) if (!next.includes(token)) next.push(token);
+    this.#write(next);
   }
-  replace(old, name) {
-    if (!this.contains(old)) return false;
-    this.value = this.list().map(t => t === old ? name : t).join(" ");
+  remove(...values) {
+    const tokens = values.map(classToken);
+    this.#write(this.#tokens().filter((token) => !tokens.includes(token)));
+  }
+  toggle(value, force) {
+    const token = classToken(value);
+    const present = this.contains(token);
+    const wanted = force === undefined ? !present : !!force;
+    if (wanted && !present) this.add(token);
+    else if (!wanted && present) this.remove(token);
+    return wanted;
+  }
+  replace(oldValue, newValue) {
+    const oldToken = classToken(oldValue), newToken = classToken(newValue);
+    const tokens = this.#tokens(), index = tokens.indexOf(oldToken);
+    if (index === -1) return false;
+    if (oldToken !== newToken) {
+      if (tokens.includes(newToken)) tokens.splice(index, 1);
+      else tokens[index] = newToken;
+    }
+    this.#write(tokens);
     return true;
   }
+  values() { return this.#tokens().values(); }
+  keys() { return this.#tokens().keys(); }
+  entries() { return this.#tokens().entries(); }
+  forEach(callback, thisArg) { this.#tokens().forEach((value, index) => callback.call(thisArg, value, index, this)); }
+  [Symbol.iterator]() { return this.values(); }
+  toString() { return this.value; }
 }
 
 // Register on the target, so unobserved writes have a single counter check.
@@ -1072,7 +1207,7 @@ export class MutationObserver {
 
 function include(parent, child, before) {
   if (typeof child === "string") child = createText(child);
-  if (!child || child.contains(parent) || parent.nodeType===3) throw formError("HierarchyRequestError","invalid tree insertion");
+  if (!child || child.contains(parent) || parent.nodeType===3) throw formError("HierarchyRequestError","Cannot insert a node into its own subtree or into a text node");
   if (before && before.parentNode!==parent) throw formError("NotFoundError","not a child");
   if (child===before) before=child.nextSibling;
   if (child.nodeType===11) {
@@ -1135,6 +1270,22 @@ host.virtualRows = function (id, indices) {
   host.flush();
 };
 
+function ariaName(name) {
+  if (name.startsWith("aria-")) return name.slice(5).toLowerCase();
+  if (name.length > 4 && name.startsWith("aria") && name[4] >= "A" && name[4] <= "Z") return name.slice(4).toLowerCase();
+  return null;
+}
+
+const unknownRoles = [];
+function attributeName(name) {
+  if (name==="className") return "class";
+  if (name==="tabindex") return "tabIndex";
+  if (!name.startsWith("aria")) return name;
+  const aria=ariaName(name);
+  return aria===null ? name : "aria-"+aria;
+}
+const kindNames = ["box","text","input","image","svg","canvas"];
+
 export class Node {
   constructor(kind, tag) {
     this._id = ++nextId;
@@ -1153,7 +1304,8 @@ export class Node {
     this.style = new CSSStyleDeclaration(this, 0);
     this.classList = new ClassList(this);
     nodes[this._id] = this;
-    host.create(this._id, kind, this);
+    if (host.nodeObjects) host.create(this._id, kind, this);
+    else host.create(this._id, kind);
     if (tag === "label" || kind === 2) syncMask(this);
     if (tag === "button") {
       host.attribute(this._id, "element", tag);
@@ -1161,6 +1313,8 @@ export class Node {
     }
   }
   get nodeId() { return this._id; }
+  get kind() { return kindNames[this._kind]; }
+  get dataset() { return this._dataset ??= datasetOf(this); }
   setVirtualList(options, request) {
     if (typeof request !== "function") throw new TypeError("expected a row callback");
     const estimate = Number(options.estimatedRowHeight);
@@ -1257,13 +1411,17 @@ export class Node {
   hasChildNodes() { return this.childNodes.length>0; }
   cloneNode(deep=false) {
     if (this.nodeType===3) return createText(this.data);
-    const copy=this.nodeType===11 ? createDocumentFragment() : this._svg ? createSvgElement(this.localName) :
+    const copy=this instanceof RichInput ? this._shallowClone() : this.nodeType===11 ? createDocumentFragment() : this._svg ? createSvgElement(this.localName) :
       createElement(this.localName,this._kind===2 && this.constructor!==Input ? { type:this.type } : undefined);
     for (const key of this.getAttributeNames()) copy.setAttribute(key,this._attrs[key]);
     if (this.style.cssText && this.style.cssText!==copy.style.cssText) copy.style.cssText=this.style.cssText;
     if (this._kind===2) {
-      if (this._hasValue && this.type!=="file") copy.value=this.value;
+      if (this._hasValue && this.type!=="file" && !(this instanceof RichInput)) copy.value=this.value;
       if (this._checked!==undefined) copy.checked=this.checked;
+    }
+    for (let state=1; state<this._looks.length; state++) {
+      if (this._looks[state]) copy._looks[state]=new CSSStyleDeclaration(copy,state);
+      if (this._looks[state]) copy._looks[state].cssText=this._looks[state].cssText;
     }
     if (deep) for (const node of this.childNodes) copy.appendChild(node.cloneNode(true));
     return copy;
@@ -1280,6 +1438,10 @@ export class Node {
     const text = value == null ? "" : String(value);
     if (textObservers && this.nodeType===3 && text!==this._data)
       mutation(this,"characterData",textSubtrees,null,this._data);
+    if (this._kind===2 && this._data !== text) {
+      this._selectionStart=this._selectionEnd=text.length;
+      this._direction="forward";
+    }
     this._data = text;
     host.setText(this._id, text);
     if (styleElements.length && this.parentNode instanceof StyleElement) stylesChanged();
@@ -1374,16 +1536,19 @@ export class Node {
     syncValidity(this,"checked");
   }
   setAttribute(name, value) {
-    if (name === "className") name = "class";
-    if (name === "tabindex") name = "tabIndex";
-    if (name === "ariaLevel") name = "aria-level";
+    name = attributeName(name);
+    if (value === null) { this.removeAttribute(name); return; }
     const text = String(value);
+    if (name==="href") { this._href=text; syncMask(this); }
     if (attributeObservers && this.getAttribute(name)!==text)
       mutation(this,"attributes",attributeSubtrees,name==="tabIndex" ? "tabindex" : name,this.getAttribute(name));
     if (name === "precedence" || name === "blocking") { this._attrs[name] = text; return; }
     if (name === "style") this.style._commit(native(100,text),null,true);
     const known = host.attribute(this._id, name, name === "tabIndex" ? Number(value) : text);
-    if (name === "role" && known === false) console.warn("Unknown role: " + text);
+    if (name === "role" && known === false && !unknownRoles.includes(text)) {
+      unknownRoles.push(text);
+      console.warn("the tree has no role '" + text + "': it is ignored");
+    }
     this._attrs[name] = text;
     if (name==="value" && this._kind===2 && !this._hasValue && this.type!=="checkbox" && this.type!=="radio") this.data=text;
     if (name === "type" && this.localName === "input") syncMask(this);
@@ -1392,11 +1557,12 @@ export class Node {
     syncValidity(this,name);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
-  getAttribute(name) { return this._attrs[name==="tabindex" ? "tabIndex" : name] ?? null; }
-  hasAttribute(name) { return this._attrs[name==="tabindex" ? "tabIndex" : name] !== undefined; }
+  getAttribute(name) { return this._attrs[attributeName(name)] ?? null; }
+  hasAttribute(name) { return this._attrs[attributeName(name)] !== undefined; }
   removeAttribute(name) {
-    if (name==="tabindex") name="tabIndex";
+    name=attributeName(name);
     if (!this.hasAttribute(name)) return;
+    if (name==="href") { this._href=""; syncMask(this); }
     if (attributeObservers) mutation(this,"attributes",attributeSubtrees,name==="tabIndex" ? "tabindex" : name,this.getAttribute(name));
     delete this._attrs[name];
     if (name === "precedence" || name === "blocking") return;
@@ -1579,8 +1745,75 @@ function lengthConstraint(node,key) {
   return Number(text);
 }
 
+// Character offsets exposed to scripts count UTF-16 code units.
+function clampIndex(value, length) {
+  const number = Math.trunc(Number(value)) || 0;
+  return Math.min(Math.max(number, 0), length);
+}
+function utf8Offset(text, end) {
+  let length=0;
+  for (let i=0;i<end;i++) {
+    const code=text.codePointAt(i);
+    length+=code<128 ? 1 : code<2048 ? 2 : code<65536 ? 3 : 4;
+    if (code>65535) i++;
+  }
+  return length;
+}
+
 export class Input extends Node {
-  constructor(tag="input") { super(2,tag); }
+  constructor(tag="input") {
+    super(2,tag);
+    this._selectionStart=this._selectionEnd=0;
+    this._direction="forward";
+  }
+  get selectionStart() { return this._selectionStart; }
+  get selectionEnd() { return this._selectionEnd; }
+  get selectionDirection() { return this._direction; }
+  set selectionStart(value) { this.setSelectionRange(value,Math.max(value,this._selectionEnd),this._direction); }
+  set selectionEnd(value) { this.setSelectionRange(this._selectionStart,value,this._direction); }
+  set selectionDirection(value) { this.setSelectionRange(this._selectionStart,this._selectionEnd,value); }
+  setSelectionRange(start,end,direction="none") {
+    const text=this.value;
+    end=clampIndex(end,text.length);
+    start=Math.min(clampIndex(start,text.length),end);
+    this._selectionStart=start;
+    this._selectionEnd=end;
+    this._direction=direction==="backward" ? direction : "forward";
+    if (!host.select) return;
+    // Vel's native editor converts UTF-16 units itself. The package ABI
+    // receives anchor and focus in UTF-8 bytes.
+    if (!host.nodeObjects) {
+      start=utf8Offset(text,start);
+      end=utf8Offset(text,end);
+    }
+    if (direction==="backward") host.select(this._id,end,start);
+    else host.select(this._id,start,end);
+  }
+  select() { this.setSelectionRange(0,this.value.length); };
+  setRangeText(replacement,start,end,mode="preserve") {
+    replacement = String(replacement);
+    const text = this.value;
+    let left = this.selectionStart || 0, right = this.selectionEnd || 0;
+    if (start === undefined) { start = left; end = right; }
+    else if (end === undefined) throw new TypeError("setRangeText needs both start and end");
+    else if (Number(start)>Number(end)) throw domError("IndexSizeError","start is after end");
+    start = clampIndex(start,text.length);
+    end = clampIndex(end,text.length);
+    const next = start + replacement.length;
+    if (mode === "select") { left=start;right=next; }
+    else if (mode === "start") left=right=start;
+    else if (mode === "end") left=right=next;
+    else {
+      if (left>end) left+=next-end;
+      else if (left>start) left=start;
+      if (right>end) right+=next-end;
+      else if (right>start) right=next;
+    }
+    const direction = this.selectionDirection;
+    if (this._replace) this._replace(start,end,replacement);
+    else this.value = text.slice(0,start)+replacement+text.slice(end);
+    this.setSelectionRange(left,right,direction);
+  };
   _reset() {
     if (this.type==="checkbox" || this.type==="radio") {
       this._checked=undefined;
@@ -2200,6 +2433,231 @@ export class Image extends Node {
   constructor(src="") { super(3,"img"); if (src) this.src=src; }
   get currentSrc() { return this.src; }
 }
+function cssTextOf(properties) {
+  let css = "";
+  for (const name of Object.keys(properties ?? {})) {
+    const value = properties[name];
+    if (value === null || value === undefined || value === "") continue;
+    css += cssName(name) + ":" + cssValue(cssName(name), value) + ";";
+  }
+  return css;
+}
+
+/** Where an atom sits in a rich input's text: U+FFFC OBJECT REPLACEMENT CHARACTER. */
+export const OBJECT = "\ufffc";
+
+/**
+ * A rich text field: styled runs (marks) and inline atoms (mentions, chips) over the text the
+ * user edits, with the caret, selection, undo and input method composition of `Input`.
+ *
+ * Its `document` is `{ text, marks, atoms }`. Each atom sits in `text` as one `OBJECT`
+ * character, so the caret steps over it as one unit; `atoms` lists them in text order as
+ * `{ kind, label, data }`. `marks` lists `{ start, end, marks }` spans with mark names.
+ * Offsets here, in `selectionStart` and in `insertAtom`, are string indices.
+ */
+export class RichInput extends Input {
+  #markBits = new Map();
+  #markNames = [];
+  #kinds = new Map();
+  #kindNames = [];
+  #document = { text: "", marks: [], atoms: [] };
+
+  constructor() {
+    super();
+    /** The marks text typed at the caret gets, as of the last change. */
+    this.activeMarks = [];
+    this._markStyles=[];
+    this._atomStyles=[];
+  }
+
+  #bit(name) {
+    let bit = this.#markBits.get(name);
+    if (bit === undefined) {
+      bit = this.#markNames.length;
+      if (bit >= 32) throw new RangeError("a rich input has at most 32 marks");
+      this.#markBits.set(name, bit);
+      this.#markNames.push(name);
+    }
+    return bit;
+  }
+
+  #kind(name) {
+    let kind = this.#kinds.get(name);
+    if (kind === undefined) {
+      kind = this.#kindNames.length;
+      this.#kinds.set(name, kind);
+      this.#kindNames.push(name);
+    }
+    return kind;
+  }
+
+  #names(bits) {
+    const names = [];
+    for (let bit = 0; bit < this.#markNames.length; bit++) if (bits & (1 << bit)) names.push(this.#markNames[bit]);
+    return names;
+  }
+
+  /** What text with mark `name` looks like: properties as `style.set` takes them. */
+  defineMark(name, style) {
+    const bit=this.#bit(name);
+    const css=cssTextOf(style);
+    this._markStyles[bit]=css;
+    host.mark?.(this.nodeId,bit,css);
+  }
+
+  /** What atoms of `kind` look like: the inline block holding the label. */
+  defineAtom(kind, style) {
+    const id=this.#kind(kind);
+    const css=cssTextOf(style);
+    this._atomStyles[id]=css;
+    host.atomStyle?.(this.nodeId,id,css);
+  }
+
+  get document() {
+    return this.#document;
+  }
+
+  _shallowClone() {
+    const copy = new RichInput();
+    for (let i=0;i<this.#markNames.length;i++) {
+      const bit=copy.#bit(this.#markNames[i]);
+      copy._markStyles[bit]=this._markStyles[i];
+      if (this._markStyles[i]) host.mark?.(copy.nodeId,bit,this._markStyles[i]);
+    }
+    for (let i=0;i<this.#kindNames.length;i++) {
+      const kind=copy.#kind(this.#kindNames[i]);
+      copy._atomStyles[kind]=this._atomStyles[i];
+      if (this._atomStyles[i]) host.atomStyle?.(copy.nodeId,kind,this._atomStyles[i]);
+    }
+    copy.document = this.#document;
+    return copy;
+  }
+
+  /** Replaces the document. The caret goes to the end and the undo history is forgotten. */
+  set document(document) {
+    const text = String(document?.text ?? "");
+    const marks = (document?.marks ?? []).map((span) => ({ start: span.start, end: span.end, marks: [...span.marks] }));
+    const atoms = (document?.atoms ?? []).map((atom) => ({ kind: atom.kind, label: String(atom.label ?? ""), data: atom.data ?? "" }));
+    this.#document = { text, marks, atoms };
+    this._hasValue=true;
+    if (!host.richText) {
+      this.data = text;
+      return;
+    }
+    let packedMarks = "";
+    for (const span of marks) {
+      let bits = 0;
+      for (const name of span.marks) bits |= 1 << this.#bit(name);
+      packedMarks += utf8Offset(text, span.start) + "," + utf8Offset(text, span.end) + "," + (bits >>> 0) + ";";
+    }
+    let packedAtoms = "";
+    for (const atom of atoms) packedAtoms += this.#packAtom(atom);
+    host.richText(this.nodeId, text, packedMarks, packedAtoms);
+    this._data=text;
+    this._selectionStart=this._selectionEnd=text.length;
+  }
+
+  #packAtom(atom) {
+    return this.#kind(atom.kind) + "\0" + String(atom.label ?? "") + "\0" + String(atom.data ?? "") + "\0";
+  }
+
+  /** Turns mark `name` on or off over the selection, or for the text typed next. */
+  format(name, on = true) {
+    const bit=this.#bit(name);
+    if (host.format) return host.format(this.nodeId,bit,!!on);
+    const start=this.selectionStart, end=this.selectionEnd;
+    const update=names=>on ? (names.includes(name) ? names : [...names,name]) : names.filter(n=>n!==name);
+    this.activeMarks=update(this.activeMarks);
+    if (start===end) return;
+    const spans=[];
+    let cursor=start;
+    for (const span of this.document.marks) {
+      if (span.end<=start || span.start>=end) { spans.push(span); continue; }
+      if (span.start<start) spans.push({...span,end:start});
+      if (on && span.start>cursor) spans.push({start:cursor,end:span.start,marks:[name]});
+      const names=update(span.marks);
+      if (names.length) spans.push({start:Math.max(start,span.start),end:Math.min(end,span.end),marks:names});
+      if (span.end>end) spans.push({...span,start:end});
+      cursor=Math.max(cursor,span.end);
+    }
+    if (on && cursor<end) spans.push({start:cursor,end,marks:[name]});
+    this.document.marks=spans.sort((a,b)=>a.start-b.start);
+  }
+
+  /** Turns mark `name` off where the caret's text has it, on where it does not. */
+  toggleMark(name) {
+    this.format(name, !this.activeMarks.includes(name));
+  }
+
+  /** Replaces the text from `start` to `end` with `atom` (`{ kind, label, data }`). */
+  insertAtom(start, end, atom) {
+    const text = this.#document.text;
+    start=clampIndex(start,text.length);
+    end=Math.max(start,clampIndex(end,text.length));
+    if (host.insertAtom) return host.insertAtom(this.nodeId,utf8Offset(text,start),utf8Offset(text,end),this.#packAtom(atom));
+    this._replace(start,end,OBJECT,atom);
+    this.setSelectionRange(start+1,start+1);
+  }
+
+  // Marks around the range stay, shifted; the replacement takes none. Atoms in the range go,
+  // and OBJECT characters in the replacement become U+FFFD, since they would name no atom.
+  _replace(start, end, replacement, atom, fromHost=false) {
+    const { text, marks, atoms } = this.#document;
+    if (!atom) replacement = replacement.replaceAll(OBJECT, "\ufffd");
+    const delta = replacement.length - (end - start);
+    const shift = (index, inside) => (index <= start ? index : index >= end ? index + delta : inside);
+    const spans = [];
+    for (const span of marks) {
+      const from = shift(span.start, start + replacement.length);
+      const to = shift(span.end, start);
+      if (to > from) spans.push({ start: from, end: to, marks: span.marks });
+    }
+    let before = 0;
+    let inside = 0;
+    for (let i = 0; i < end; i++) {
+      if (text[i] !== OBJECT) continue;
+      if (i < start) before++;
+      else inside++;
+    }
+    const kept = atoms.slice(0, before).concat(atoms.slice(before + inside));
+    if (atom) kept.splice(before,0,atom);
+    const next={text:text.slice(0,start)+replacement+text.slice(end),marks:spans,atoms:kept};
+    if (fromHost) this.#document=next;
+    else this.document=next;
+  }
+
+  _changed(value,start,end,inserted,marks,atoms,active) {
+    if (marks === undefined) {
+      this._replace(start,end,inserted,undefined,true);
+      return;
+    }
+    const spans = [];
+    for (const part of String(marks).split(";")) {
+      if (!part) continue;
+      const [start, end, bits] = part.split(",").map(Number);
+      spans.push({ start: scriptOffset(value, start), end: scriptOffset(value, end), marks: this.#names(bits) });
+    }
+    const list = [];
+    const fields = String(atoms ?? "").split("\0");
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+      list.push({ kind: this.#kindNames[Number(fields[i])] ?? Number(fields[i]), label: fields[i + 1], data: fields[i + 2] });
+    }
+    this.#document = { text: value, marks: spans, atoms: list };
+    this.activeMarks = this.#names(active ?? 0);
+  }
+
+  _selected(active) {
+    this.activeMarks = this.#names(active ?? 0);
+  }
+}
+
+/** A rich text field with `style` as its base look. */
+export function createRichInput(style) {
+  const input = new RichInput();
+  if (style) input.style.set(style);
+  return input;
+}
+
 export function createInput(style) { const node = new Input("input"); node.style.set(style); return node; }
 export function createElement(tag, options) {
   tag = tag.toLowerCase();
@@ -2241,6 +2699,7 @@ export function createCanvas(width = 300, height = 150) {
   return canvas;
 }
 export function createNode(kind) {
+  if (kind === "richinput") return createRichInput();
   if (kind === "box") return createBox();
   if (kind === "text") return createText();
   if (kind === "image") return createElement("img");

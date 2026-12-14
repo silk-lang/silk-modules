@@ -1,6 +1,7 @@
 // Adapted from ui-js/src/prelude.js. The embedder supplies a monotonic
 // millisecond clock. Jobs requested by a frame wait for the next turn.
 globalThis.__ui = __ui;
+__ui.nodeObjects = true;
 globalThis.window = globalThis;
 if (typeof globalThis.encodeURIComponent !== "function") {
   globalThis.encodeURIComponent = value => globalThis.__velUI(118, String(value));

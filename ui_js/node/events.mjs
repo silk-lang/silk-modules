@@ -5,7 +5,7 @@ const noop = () => {};
 const captured = [];
 const shell = [];
 globalThis.__ui = {
-  create:noop, listen:noop, append:noop, root:noop, capture:id=>captured.push(id),
+  create:noop, setText:noop, listen:noop, append:noop, root:noop, capture:id=>captured.push(id),
   shell:(call,op,text)=>shell.push({call,op,text})
 };
 globalThis.__velUI = cssHost({});
@@ -50,3 +50,15 @@ __ui.shellEvent(4,Number(shell[0].text.split('\x1f')[0]));
 assert.equal(log.at(-1),'key');
 __ui.shellEvent(11,1.25);
 assert.equal(appWindow.getZoomFactor(),1.25);
+
+const {createRichInput,OBJECT}=await import('../core.js');
+const input=createRichInput();
+input.document={text:'hi '+OBJECT+' there',marks:[{start:4,end:10,marks:['bold']}],atoms:[{kind:'mention',label:'Ada'}]};
+input.setRangeText('hello',0,2,'end');
+assert.deepEqual(input.document.marks,[{start:7,end:13,marks:['bold']}]);
+input.insertAtom(6,7,{kind:'mention',label:'Grace'});
+assert.equal(input.document.atoms[0].label,'Grace');
+assert.equal(input.selectionStart,7);
+input.setSelectionRange(7,12);
+input.format('bold',false);
+assert.deepEqual(input.document.marks,[{start:12,end:13,marks:['bold']}]);
