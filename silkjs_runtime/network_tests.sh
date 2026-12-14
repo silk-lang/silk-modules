@@ -11,7 +11,13 @@ echo "$actual"
 actual=$("$cli" builtins/emitter.cjs)
 test "$actual" = 'Emitter identity and one-shot removal passed'
 echo "$actual"
+actual=$("$cli" --expose-gc builtins/dynamic-import.cjs)
+test "$actual" = 'Dynamic import, cyclic live bindings and late CommonJS factories passed'
+echo "$actual"
 if [ "$#" -ge 2 ]; then
+  actual=$("$cli" "$2/ws-native-smoke.cjs")
+  test "$actual" = 'ws native smoke passed'
+  echo "$actual"
   actual=$("$cli" builtins/http.cjs)
   test "$actual" = 'HTTP chunking, trailers and header validation passed'
   echo "$actual"
