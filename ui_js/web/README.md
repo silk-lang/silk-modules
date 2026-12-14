@@ -85,3 +85,18 @@ wasm-ld --no-entry --allow-undefined -z stack-size=2097152 \
 node ui_js/web/tests.mjs "$work/app.wasm"
 node ui_js/web/demo-test.mjs "$work/app.wasm"
 ```
+
+## Local application server
+
+From `ui_js`, use the guest built above with the loopback server.
+
+```sh
+vel run --target web-server-tests --backend=direct -O3
+node --test web/browser/*.test.mjs
+vel run --target web-server --backend=direct -O3 -- /tmp/ui-js-web.wasm 8080
+```
+
+Open `http://127.0.0.1:8080/?small` for the counter or `/` for the demo.
+An optional final argument selects a bundled application module. The server
+also exposes the browser host modules under `/ui/tree/window/browser/` and
+`/ui/js/web/browser/`. Each request reads the current guest and source files.
