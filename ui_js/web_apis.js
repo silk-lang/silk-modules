@@ -301,7 +301,7 @@
     set cancelBubble(value) { if (value) this.#stopped = true; }
     get returnValue() { return !this.#prevented; }
     set returnValue(value) { if (!value) this.preventDefault(); }
-    preventDefault() { if (this.#cancelable) this.#prevented = true; }
+    preventDefault() { if (this.#cancelable && !this.passive) this.#prevented = true; }
     stopPropagation() { this.#stopped = true; }
     stopImmediatePropagation() { this.#stopped = this.#immediate = true; }
     composedPath() { return this.target ? [this.target] : []; }

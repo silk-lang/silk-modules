@@ -17,13 +17,16 @@ function capture(options) {
 }
 function syncMask(node) {
   let bits = node.type === "range" ? 1 << 7 : 0;
+  if (node.localName === "label" || (node.localName === "input" && node.type === "checkbox")) bits |= 4;
+  let active = bits;
   for (const listener of node._handlers) {
     const i = kinds.indexOf(listener.type);
     if (i < 0) continue;
     const bit = i === 18 ? 17 : i >= 38 ? 18 : i >= 34 ? 31 : i >= 30 ? 30 : i;
     bits |= 1 << bit;
+    if (!listener.passive) active |= 1 << bit;
   }
-  host.listen(node._id, bits >>> 0);
+  host.listen(node._id, bits >>> 0, (bits & ~active) >>> 0);
 }
 function deliver(event, node, phase, capturing) {
   event.eventPhase = phase;
@@ -85,12 +88,65 @@ function send(target, type, x, y, extra) {
   event.eventPhase = 0;
   return event.defaultPrevented;
 }
+function labelable(n) {
+  return n.localName === "button" || n.localName === "select" || n.localName === "textarea" ||
+         (n.localName === "input" && n.type !== "hidden");
+}
+export function findById(node, id) {
+  if (!node || !id) return null;
+  if (node.id === id) return node;
+  for (const child of node.childNodes) {
+    const found = findById(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+function labelTarget(label) {
+  if (label.hasAttribute("for")) {
+    const node = findById(root, label.htmlFor);
+    return node && labelable(node) ? node : null;
+  }
+  return label.querySelector("button,input:not([type=hidden]),select,textarea");
+}
+function activate(node, x, y, extra) {
+  let control = node;
+  while (control && !labelable(control) && control.localName !== "label" && control.localName !== "a") control = control.parentNode;
+  if (control?.disabled) return false;
+  const toggle = control?.localName === "input" && control.type === "checkbox";
+  // A checkbox click listener sees the tentative value, even when it
+  // cancels activation. Only a committed value emits input and change.
+  const before = toggle && control.checked;
+  if (toggle) control.checked = !before;
+  if (send(node, "click", x, y, extra)) {
+    if (toggle) control.checked = before;
+    return true;
+  }
+  if (toggle) {
+    send(control, "input", x, y);
+    send(control, "change", x, y);
+  } else if (control?.localName === "label") {
+    const target = labelTarget(control);
+    if (target && !target.disabled) {
+      target.focus();
+      target.click();
+    }
+  }
+  return false;
+}
+let canceledSpace = null;
 host.dispatch = function(kind, target, x, y, extra, cancelable) {
   const node = nodes[target];
   const type = kinds[kind];
   if (!node) return false;
   if (kind >= 30 && kind <= 33 && host.touch) extra=host.touch(kind,node,x,y,extra,cancelable);
+  if (type === "click") return activate(node,x,y,extra);
   const prevented = send(node,type,x,y,extra);
+  if (type === "keydown" && extra?.key === " ") canceledSpace = prevented ? node : null;
+  if (type === "keyup" && extra?.key === " ") {
+    const canceled = canceledSpace === node;
+    canceledSpace = null;
+    if (canceled) return true;
+  }
   if (prevented) return true;
   if (type === "pointerdown" && send(node, "mousedown", x, y, extra)) return true;
   if (type === "pointerup") send(node, "mouseup", x, y, extra);
@@ -256,6 +312,11 @@ export class Node {
     this.classList = new ClassList(this);
     nodes[this._id] = this;
     host.create(this._id, kind, this);
+    if (tag === "label") syncMask(this);
+    if (tag === "button") {
+      host.attribute(this._id, "element", tag);
+      this.tabIndex = 0;
+    }
   }
   get nodeId() { return this._id; }
   setVirtualList(options, request) {
@@ -365,6 +426,8 @@ export class Node {
     if (this.nodeType === 3) this.data = value;
     else { this.replaceChildren(); if (value) this.appendChild(createText(String(value))); }
   }
+  get htmlFor() { return this._attrs.for || ""; }
+  set htmlFor(value) { this.setAttribute("for", value); }
   get id() { return this._attrs.id || ""; }
   set id(value) { this.setAttribute("id", value); }
   get className() { return this._attrs.class || ""; }
@@ -384,6 +447,7 @@ export class Node {
     if (name === "tabindex") name = "tabIndex";
     this._attrs[name] = String(value);
     host.attribute(this._id, name, name === "tabIndex" ? Number(value) : String(value));
+    if (name === "type" && this.localName === "input") syncMask(this);
     if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
@@ -393,6 +457,7 @@ export class Node {
     if (!this.hasAttribute(name)) return;
     delete this._attrs[name];
     host.attribute(this._id, name, null);
+    if (name === "type" && this.localName === "input") syncMask(this);
     if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,null);
   }
@@ -427,7 +492,11 @@ export class Node {
   }
   focus() { host.focus(this._id); focused = this; }
   blur() { if (focused === this) { host.blur(this._id); focused = null; } }
-  click() { if (!this.disabled) send(this, "click", 0, 0); }
+  click() {
+    if (this.disabled || this._clicking) return;
+    this._clicking = true;
+    try { activate(this, 0, 0); } finally { this._clicking = false; }
+  }
   setPointerCapture() { host.capture(this._id); }
   look(state) {
     const index = ["base", "hover", "active", "focus", "focusVisible", "starting"].indexOf(state);
@@ -455,7 +524,7 @@ export class Node {
     if (options?.signal) options.signal.addEventListener("abort",()=>this.removeEventListener(type,fn,options),{once:true});
     const cap = capture(options);
     if (this._handlers.some(h => h.type === type && h.fn === fn && h.capture === cap)) return;
-    this._handlers.push({ type, fn, capture: cap, once: !!(options && options.once), passive: !!(options && options.passive) });
+    this._handlers.push({ type, fn, capture: cap, once: !!(options && options.once), passive: options?.passive ?? (this._rootTarget && (type === "wheel" || type === "touchstart" || type === "touchmove")) });
     syncMask(this);
   }
   removeEventListener(type, fn, options) {
