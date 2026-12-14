@@ -1,5 +1,26 @@
 # Vel module benchmarks
 
+## CPU time at Vel modules 892fdbf
+
+The [21-pair comparison](cpu-892fdbf.csv) includes the new CSS packages, vector filters, ARIA and DOM template support. Both revisions used Vel ef866bb and the same standard library on Linux x86-64 with `-O3` on logical CPU 2. Each pair alternated run order against 87ca37a. Every checked workload produced the same non-timing output. All 26 paired CPU medians were lower. The middle half of the LLVM ligature results crossed zero. All other interquartile ranges were below zero.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −32.6% | −29.0% |
+| Mark shaping | −11.1% | −17.1% |
+| SVG icon | −29.2% | −39.4% |
+| Reversed children | −66.7% | −58.6% |
+| Blur and dilation | −52.2% | −45.1% |
+| Atlas packing | −73.7% | −73.1% |
+| CSS cascade | −31.4% | −23.1% |
+| WOFF1 | −45.6% | −32.1% |
+
+The numbers compare Vel revisions. They predate the new CSS program index and further scope fixes. They cover seven programs and exclude the JavaScript VM. In particular, see [React](#react-mount-and-streaming) for a material gap against Silk.
+
+* The [Loom template workload](../loom/dom_template_bench.vel) reduced a 350-row update from 78,192 to 18,521 bytes. Both guests passed 87 comparisons with the original browser host. On Chromium the median application time in 31 alternating pairs fell from 9.4 to 5.3 ms with the Direct fixture and 8.5 to 4.9 ms with LLVM. Encoding an update has its own cost. The template path is opt-in.
+* The checked stylesheet compiler now shares its validation pass with WebAssembly. Across 31 alternating process CPU pairs relative to aa57804, Direct medians changed by +2.2% on the large Tailwind fixture, −0.1% on the small one and +1.4% on plain CSS. LLVM medians changed by −2.8%, −0.3% and −0.5%. All six interquartile ranges crossed zero. Diagnostics matched. The new compiler removes five unsupported file-selector-button rules from the large fixture. Other records were equivalent.
+* Whole-image filters on 128² inputs used 26.6% less CPU for box blur on Direct and 25.3% less on LLVM. For displacement the reductions were 33.4% and 47.2%. Direct kernel blur and morphology rose 1.7% and 1.2% in these runs. The figures are medians over 112 interleaved pairs per workload. No conclusion about all image sizes or hardware follows from this set.
+
 ## CPU time at Vel modules 7985ed2
 
 [All 26 comparisons](cpu-7985ed2.csv) used Vel ef866bb, Linux x86-64, logical CPU 2 and `-O3`. Each backend ran 21 alternating process CPU pairs against the starting Vel modules revision 87ca37a. The non-timing output matched for every workload. All paired medians were lower. Direct flex's middle half ranged from −27.3% to +9.4%. The other 25 interquartile ranges were below zero.
