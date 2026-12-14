@@ -14,3 +14,15 @@ node "$tests/module-resolution-controls-smoke.cjs" "$cli"
 node "$tests/preloads-smoke.cjs" "$cli"
 node "$tests/module-hooks-smoke.cjs" "$cli"
 "$cli" "$tests/loader-private-builtins-smoke.cjs"
+"$cli" "$tests/source-maps-smoke.cjs"
+node "$tests/module-compile-cache-smoke.cjs" "$cli"
+for name in postgres-query postgres-rows; do
+  expected=$(node "$tests/$name-smoke.cjs")
+  actual=$("$cli" "$tests/$name-smoke.cjs")
+  if [ "$actual" != "$expected" ]; then
+    printf '%s\n' "$name output differs from Node" "$actual" >&2
+    exit 1
+  fi
+  printf '%s\n' "$name smoke passed"
+done
+"$cli" "$tests/idle-cpu-smoke.cjs"
