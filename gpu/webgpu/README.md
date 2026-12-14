@@ -23,11 +23,29 @@ fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
 }
 ```
 
+## Adapter and device selection
+
+`Device.open` and `Device.openConfigured` wait for the requested device. To do other work during selection, start a `DeviceRequest`. Adapter options include the backend, power preference, fallback requirement and feature level. The default level is Core.
+
+```vel
+request := try DeviceRequest.start(a,library,{ .backendType=sys.WGPUBackendType_Vulkan });
+try request.wait();
+features: [1]u32 = { sys.WGPUFeatureName_DepthClipControl };
+count: usize = request.hasFeature(features[0]) ? 1 : 0;
+try request.startDevice(features[..count],"");
+try request.wait();
+gpu := try request.finish();
+```
+
+Replace each `wait()` with `poll()` in an event loop. A false result means the current phase is pending. When `state()` reaches `.AdapterReady`, inspect `adapterInfo()`, `adapterLimits()` and `adapterFeatures()` before calling `startDevice`. When the state reaches `.Ready`, acquire the device once with `finish()`. Dropping an outstanding request drains its callback before releasing host memory.
+
+On a device, `hasFeature` checks the adapter and `enabled` checks the negotiated feature set. Use `deviceAdapterInfo()`, `deviceFeatures()`, `instanceFeatures()`, `instanceLimits()` and `wgslLanguageFeatures()` to inspect the implementation. Each returned feature list or description owns its bytes and can outlive the driver. Keep the allocator alive through these snapshots. An absent adapter string is distinct from an empty string.
+
 ## Resource lifetime
 
 Use one host thread per device. Keep the allocator alive for the lifetime of the device. Handles refer to device-owned objects and can be copied freely. Capture `mark()` after allocating persistent resources and call `resetTo(mark)` to release newer references in reverse order. A released handle cannot name the next object in the same slot. A device releases remaining resources, queue, device, adapter, instance and shared library on drop. Never reuse handles on a later device.
 
-WebGPU returns error objects for some invalid descriptors. Surround creation and recording with `pushValidation()` and `popValidation()` when checking new pipelines. On failure inspect `message()` before starting another request. For errors outside a scope, call `checkErrors()` after the queue completes. It processes events and consumes the first uncaptured error since the previous check. Device loss remains visible on subsequent checks. A callback records up to 2,048 diagnostic bytes. The device keeps callback storage alive until Dawn delivers loss during shutdown. Device creation, validation scope completion, mapped reads and explicit `finishWork()` synchronously wait for a single future. Submission is nonblocking. Use `discard()` to abandon an unfinished encoder after a recording error.
+WebGPU returns error objects for some invalid descriptors. Surround creation and recording with `pushValidation()` and `popValidation()` when checking new pipelines. On failure inspect `message()` before starting another request. For errors outside a scope, call `checkErrors()` after the queue completes. It processes events and consumes the first uncaptured error since the previous check. Device loss remains visible on subsequent checks. A callback records up to 2,048 diagnostic bytes. The device keeps callback storage alive until Dawn delivers loss during shutdown. Validation scope completion, mapped reads and explicit `finishWork()` synchronously wait for a single future. Submission is nonblocking. Use `discard()` to abandon an unfinished encoder after a recording error.
 
 ## Rendering
 
