@@ -105,6 +105,15 @@ export function blockContracts(invoke, doc, node) {
 
 // Engine output retains source identity when the root stops generating a box.
 export function engineContracts(invoke, doc, node) {
+  // Grid item inset changes must reach the generated box through contents.
+  const itemStyle={width:100,height:100,boxSizing:'border-box',flexShrink:0};
+  const itemDoc=doc(node(null,{display:'grid'}),node(0,{display:'contents'}),
+    node(1,itemStyle),node(2,{height:5}));
+  const updated=invoke({...itemDoc,updates:{retain:'in-place',iterations:1,
+    cycle:[{set:[{node:2,style:{...itemStyle,padding:10}}]}]}}).result.sources;
+  assert.equal(updated[1].firstBox,null);
+  assert.deepEqual([updated[2].width,updated[2].height,updated[3].width],[100,100,80]);
+
   const initial={...doc(node(null,{width:100,height:100}),node(0,{width:300,height:200})),
     viewport:{width:100,height:100}};
   const show=invoke(initial).result;
