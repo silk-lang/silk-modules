@@ -435,3 +435,27 @@ and arbitrary reporter modules remain unsupported.
 Run `sh test_runner_tests.sh` for the ESM context and reporter checks and the
 upstream plan, snapshot, mocking, execution and coverage harnesses. Supply
 `NODE` to select the reference executable (tested with Node 24.22.3).
+
+### Single executable applications
+
+The Linux CLI can launch a CommonJS entry and named assets from a single ELF executable.
+For an application with `main.cjs` and `message.txt`, save this configuration in `sea.json`.
+
+```json
+{"main":"main.cjs","output":"app.blob","useCodeCache":true,"assets":{"message":"message.txt"}}
+```
+
+```sh
+runtime="$PWD/.vel-cache/out/silkjs"
+"$runtime" --experimental-sea-config sea.json
+python3 tools/sea.py --runtime "$runtime" --blob app.blob --output app
+./app
+python3 tests/sea-smoke.py "$runtime"
+```
+
+Paths in the config resolve from the working directory. The footer carries the entry source,
+an optional SilkJS expression cache, and the asset table. The runtime verifies the checksum
+before launch. Use `require('node:sea').getAsset('message', 'utf8')` to read the bundled
+text. `getRawAsset`, `getAsset` and `getAssetAsBlob` produce independently owned views.
+The injected require function accepts builtins. Bundle application dependencies into the
+entry beforehand. Snapshot serialization and signed Mach-O packaging are unavailable.
