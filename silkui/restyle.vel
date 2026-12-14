@@ -7,12 +7,15 @@ import silkui.sheets as sheets { Inputs }
 import silkui.computed as computed { Computed }
 import silkui.variables { Scopes }
 import css { Declaration, Registration, Entry, Metrics, Color }
-import layout.style_equal { sameStyle }
+pub import silkui.style_pool { inheritedChange }
+import silkui.style_pool { Storage, modified }
 import std.mem.layout { AllocError }
 import std.text { findStr }
 import css as css { MatchTrace, MatchContext, SheetProgram, SheetRule, Cascade, Element,
-  Conditions, Priority, Dependency, SubjectKey, Attribute }
+  Priority, Dependency, SubjectKey }
 import css.scan
+import css.sharing { Sharing }
+import std.text { eq as exact }
 import css.attributes { contains }
 import std.hash { splitmix64, hashStr }
 import std.text { eqIgnoreAsciiCase as eq }
@@ -23,6 +26,9 @@ pub struct Rule {
   states: u32,
   lineage: bool,
   sibling: bool,
+  reads: u32,
+  share: Sharing,
+  general: bool,
 }
 
 pub struct Plan<'a> {
@@ -30,6 +36,8 @@ pub struct Plan<'a> {
   probes: &'a [Dependency],
   lateral: bool,
   watches: u32,
+  context: bool,
+  general: bool,
 }
 
 // Index flat rules after refreshing media and support conditions. For
@@ -39,6 +47,8 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
   count: usize=0;
   watched: u32=0;
   lateral:=false;
+  context:=false;
+  general:=false;
   deps: [64]Dependency={};
   keys: [16]SubjectKey={};
   for (i: usize=0;i<programs.len;i++) {
@@ -54,7 +64,17 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
       n:=match css.dependencies(source.name,deps[..]) { .Some(v)=>v,.None=>{return .None;} };
       k:=match css.subjectKeys(source.name,keys[..]) { .Some(v)=>v,.None=>{return .None;} };
       r: Rule={.source=source};
-      if (k==1) r.subject=keys[0];
+      if (k!=0) {
+        r.subject=keys[0];
+        for (z: usize=1;z<k;z++) {
+          if (keys[z].kind!=r.subject.kind || keys[z].target!=r.subject.target ||
+              !exact(keys[z].text,r.subject.text)) { r.subject={}; break; }
+        }
+      }
+      analysis:=match css.analyzeSelector(source.name) { .Some(v)=>v,.None=>{return .None;} };
+      r.reads=analysis.reads;
+      r.share=analysis.sharing;
+      if let .Some(_)=findStr(source.name,"~",0) { r.general=true; }
       for (p: usize=0;p<n;p++) {
         d:=deps[p];
         if (d.siblings && !d.ancestors) lateral=true;
@@ -69,10 +89,12 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
         if (d.siblings && !d.ancestors) r.sibling=true;
         if ((!d.subject && d.descendants) || d.kind==.Host) r.lineage=true;
       }
+      context=context || r.lineage;
+      general=general || r.general;
       rules[used++]=r;
     }
   }
-  return .Some({rules[..used],attrs[..count],lateral,watched});
+  return .Some({rules[..used],attrs[..count],lateral,watched,context,general});
 }
 
 pub struct Record {
@@ -98,6 +120,11 @@ pub struct Record {
   any: bool,
   pub dirty: bool,
   pub resolves: u64,
+  pub styleClass: u64,
+  context: u64,
+  pub twin: u32,
+  mixedTags: bool,
+  run: usize,
   pub scope: usize,
   owner: usize,
   custom: bool,
@@ -110,10 +137,14 @@ pub struct Record {
   pub variables: bool,
 }
 
+impl Record {
+  pub fn overflowed(self: &Self) -> bool { return self.trace.watchOverflow; }
+}
+
 fn mix(k: u64,text: str) -> u64 { return splitmix64(k^hashStr(text).lo); }
 
-fn localKey(plan: &Plan,e: &Element) -> u64 {
-  key:=mix(mix(mix(mix(0,e.tag),e.classes),e.id),e.language);
+fn localKey(plan: &Plan,e: &Element,base: u64) -> u64 {
+  key:=base;
   for (i: usize=0;i<e.attributes.len;i++) {
     a:=e.attributes[i];
     if (eq(a.name,"dir")) key=mix(key,a.value);
@@ -149,6 +180,8 @@ fn lateralKey(plan: &Plan,e: &Element,bits: u32,empty: bool,generation: u64) -> 
 }
 
 fn stateBits(names: str,key: &mut u64,empty: &mut bool) -> u32 {
+  if (exact(names,"empty read-only ")) { *empty=true; return 1<<10; }
+  if (exact(names,"read-only ")) return 1<<10;
   bits: u32=0;
   for (i:=scan.skip(names,0);i<names.len;) {
     start:=i;
@@ -165,9 +198,14 @@ fn stateBits(names: str,key: &mut u64,empty: &mut bool) -> u32 {
   return bits;
 }
 
-fn descriptors(plan: &Plan,e: &Element,r: &mut Record,generation: u64,parent: u32,ancestry: u64,
+fn member(plan: &Plan,r: &Record,empty: bool) -> u64 {
+  key:=splitmix64(r.local^(r.states&(plan.watches|12)));
+  return empty && r.empty ? splitmix64(key) : key;
+}
+
+fn descriptors(plan: &Plan,e: &Element,base: u64,r: &mut Record,generation: u64,parent: u32,ancestry: u64,
     above: u64,parentCount: usize,force: bool) {
-  key:=localKey(plan,e);
+  key:=localKey(plan,e,base);
   empty:=false;
   states:=stateBits(e.states,&mut key,&mut empty);
   if (plan.lateral) r.lateral=lateralKey(plan,e,states,empty,generation);
@@ -182,10 +220,12 @@ fn descriptors(plan: &Plan,e: &Element,r: &mut Record,generation: u64,parent: u3
   r.touched=different || empty!=r.empty || (delta&plan.watches)!=0;
   r.any=r.touched;
   reads:=r.trace.reads;
-  edges:=r.offset!=e.index || r.count!=parentCount;
-  r.dirty=r.dirty || force || different || (delta&r.watched)!=0 ||
+  shifted:=r.offset!=e.index || r.count!=parentCount;
+  edges:=(r.offset==0)!=(e.index==0) || (r.offset+1==r.count)!=(e.index+1==parentCount);
+  // Focus and focus-visible also control native rendering.
+  r.dirty=r.dirty || force || different || (delta&(r.watched|12))!=0 ||
     (r.lineageReader && r.ancestors!=ancestry) || (empty!=r.empty && (reads&css.READS_EMPTY)!=0) ||
-    (edges && (reads&(css.READS_INDEX|css.READS_EDGE))!=0) ||
+    (edges && (reads&css.READS_EDGE)!=0) || (shifted && (reads&css.READS_INDEX)!=0) ||
     (above!=r.above && (reads>>css.READS_ABOVE)!=0);
   r.offset=e.index;
   r.count=parentCount;
@@ -218,15 +258,32 @@ pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) 
       above=records[parent].places;
       count=(usize)records[parent].children;
     }
-    descriptors(plan,e,&mut records[id],index.generation(id),parent,ancestry,above,count,force);
+    descriptors(plan,e,index.identityKey(id),&mut records[id],index.generation(id),parent,ancestry,above,count,force);
+    // A changed grandparent can affect the subject even when every
+    // intervening parent keeps its computed style and previous class.
+    if (plan.context) {
+      context:=parent==NONE ? (u64)0 : records[parent].context;
+      records[id].context=splitmix64(context^member(plan,&records[id],true));
+    }
     records[id].children=e.children.len;
+    records[id].mixedTags=false;
   }
   any:=false;
   for (i:=items.len;i>0;i--) {
     e:=&items[i-1];
     key: u64=0;
     changed:=false;
+    run: usize=0;
+    last: u64=0;
     for (j: usize=0;j<e.children.len;j++) {
+      if (plan.general) {
+        child:=e.children[j].node;
+        one:=member(plan,&records[child],true);
+        if (one!=last) run=j;
+        records[child].run=run;
+        last=one;
+      }
+      if (j>0 && !eq(e.children[j].tag,e.children[0].tag)) records[e.node].mixedTags=true;
       c:=&records[e.children[j].node];
       key=splitmix64(key^(plan.lateral ? c.lateral : c.generation)^e.children[j].node);
       changed=changed || c.any;
@@ -267,6 +324,26 @@ pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) 
   return .Some(n);
 }
 
+// An ancestor gate only excludes an arm with an unambiguous leading
+// class followed by a descendant or child combinator. A selector with
+// any other form takes the normal matching path.
+fn possible(name: str,path: &[Element]) -> bool {
+  at:=scan.skip(name,0);
+  while (at<name.len) {
+    if (name[at]!='.') return true;
+    end:=scan.nameEnd(name,at+1);
+    if (end==at+1 || end==name.len || (!scan.space(name[end]) && name[end]!='>')) return true;
+    next:=scan.skip(name,end);
+    if (next==name.len || name[next]=='+' || name[next]=='~' || name[next]==',') return true;
+    for (i: usize=0;i+1<path.len;i++) if (contains(path[i].classes,name[at+1..end],false)) return true;
+    part:=scan.segment(name,next,',',',',false);
+    if (!part.valid) return true;
+    if (part.end==name.len) return false;
+    at=scan.skip(name,part.end+1);
+  }
+  return true;
+}
+
 pub fn cascade<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: &mut Cascade<'a>,record: &mut Record) -> bool {
   if (path.len==0) return false;
   e:=&path[path.len-1];
@@ -281,6 +358,7 @@ pub fn cascade<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: &mut C
     if (!rule.subject.mayMatch(e,path.len==1,.None)) continue;
     states|=rule.states;
     lineage=lineage || rule.lineage;
+    if (rule.lineage && !possible(rule.source.name,path)) continue;
     peer=peer || rule.sibling;
     ctx:=MatchContext.make(65536);
     result:=match ctx.matchElementRecorded(rule.source.name,path,&mut trace) {
@@ -316,6 +394,7 @@ pub struct Status {
   pub visited: usize,
   pub styled: usize,
   pub published: usize,
+  pub reused: usize,
   pub complete: bool,
 }
 
@@ -350,29 +429,98 @@ fn dependencies(c: &Cascade,r: &mut Record) {
   }
 }
 
-pub fn inheritedChange(old: &Computed,current: &Computed) -> bool {
-  return old.fontSize!=current.fontSize || old.paint.foreground!=current.paint.foreground ||
-    old.layout.direction!=current.layout.direction || old.layout.display!=current.layout.display || old.xHeight!=current.xHeight;
+// A match may observe the subject or any ancestor. Rebind those
+// watches to this path. Sibling and descendant probes must resolve for
+// themselves when the original anchor is outside the path.
+fn watches(records: &[Record],source: u32,id: u32) -> Option<MatchTrace> {
+  trace:=&records[source].trace;
+  if (trace.watchOverflow) return .None;
+  out: MatchTrace={.reads=trace.reads};
+  entries:=trace.watched();
+  for (i: usize=0;i<entries.len;i++) {
+    watch:=entries[i];
+    a:=source;
+    b:=id;
+    while (a!=NONE && b!=NONE && a!=watch.node) {
+      a=records[a].parent;
+      b=records[b].parent;
+    }
+    if (a==NONE || b==NONE) return .None;
+    out.watch(b,watch.bits);
+  }
+  return .Some(out);
 }
 
-fn modified(old: &Computed,current: &Computed) -> bool {
-  return inheritedChange(old,current) || !sameStyle(&old.layout,&current.layout) ||
-    old.opacity!=current.opacity || old.paint.background!=current.paint.background ||
-    old.paint.borderColor!=current.paint.borderColor || old.paint.borderWidth!=current.paint.borderWidth ||
-    old.paint.radius!=current.paint.radius || old.translateX!=current.translateX ||
-    old.translateY!=current.translateY || old.blur!=current.blur;
+// Use a bounded table of representatives belonging to this pass. A
+// replacement costs an additional match. The full 64-bit style class,
+// rather than the table slot, determines whether reuse is possible.
+fn styleClass(plan: &Plan,path: &[Element],records: &[Record],inlineHash: u64) -> u64 {
+  e:=&path[path.len-1];
+  r:=&records[e.node];
+  if (r.parent==NONE) return 0;
+  reads: u32=0;
+  summary:=Sharing.none();
+  above:=false;
+  general:=false;
+  for (i: usize=0;i<plan.rules.len;i++) {
+    rule:=&plan.rules[i];
+    if (rule.reads==0 || !rule.subject.mayMatch(e,false,.None) ||
+        (rule.lineage && !possible(rule.source.name,path))) continue;
+    reads|=rule.reads;
+    summary=summary.with(rule.share);
+    above=above || rule.lineage;
+    general=general || rule.general;
+  }
+  if ((reads&css.READS_DESCENDANTS)!=0 || summary.period==0 || summary.siblings>8) return 0;
+  parent:=&records[r.parent];
+  scope:=parent.styleClass;
+  if (above || scope==0 || general) scope=splitmix64((u64)r.parent);
+  if (plan.context) scope=splitmix64(parent.context^scope);
+  empty:=(reads&css.READS_EMPTY)!=0;
+  key:=splitmix64(scope^member(plan,r,empty));
+  key=splitmix64(key^inlineHash);
+  if ((reads&css.READS_INDEX)!=0 && parent.mixedTags) return 0;
+  if ((reads&css.READS_EDGE)!=0) {
+    if (summary.lead==0) summary.lead=1;
+    if (summary.tail==0) summary.tail=1;
+  }
+  // An index test on an adjacent previous sibling extends the leading
+  // run by one. Outside the lead and tail, only the phase matters.
+  if (summary.lead!=0 || summary.tail!=0 || summary.period>1) {
+    if (general) return 0;
+    lead:=summary.lead+summary.siblings;
+    if (r.offset<lead) key=splitmix64(key^(u64)(r.offset+1));
+    else if (r.count-r.offset<=summary.tail) key=splitmix64(key^~(u64)(r.count-r.offset));
+    else {
+      key=splitmix64(key^((u64)(r.offset%summary.period)<<32));
+      if (summary.fromEnd) key=splitmix64(key^((u64)(r.count%summary.period)<<32));
+    }
+  }
+  if (summary.siblings!=0) {
+    previous:=path[path.len-2].children;
+    for (i: usize=0;i<summary.siblings;i++) {
+      if (i>=r.offset) break;
+      p:=&records[previous[r.offset-1-i].node];
+      key=splitmix64(key^member(plan,p,empty));
+    }
+    // A general sibling combinator can see the entire prefix. Limit
+    // reuse to a contiguous run of identical siblings in this parent.
+    if (general) key=splitmix64(key^(u64)r.run);
+  }
+  return key;
 }
 
-pub fn update<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut [Record],values: &mut [Computed],
+pub fn updateStored<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut [Record],values: &mut Storage,
     scopes: &mut Scopes,path: &mut [Element<'a>],env: &Environment,work: &mut Work,force: bool)
     -> Result<Status,AllocError> {
   result: Status={};
   if let .None=invalidate(plan,index,records,force) { return .Ok(result); }
   items:=index.items();
   initial:=computed.initial();
+  cache: [128]u32={};
   for (i: usize=0;i<items.len;i++) {
     id:=(u32)items[i].node;
-    if (id>=values.len) return .Ok(result);
+    if (id>=values.capacity()) return .Ok(result);
     result.visited++;
     parent:=index.parent(id);
     parentScope:=parent==NONE ? (usize)0 : records[parent].scope;
@@ -381,27 +529,63 @@ pub fn update<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut [Recor
     any:=parent!=NONE && records[parent].propagated;
     input:=id<env.inlineStyles.len ? env.inlineStyles[id] : "";
     inlineHash:=input.len==0 ? (u64)0 : hashStr(input).lo;
-    cell:=&mut records[id];
-    cell.propagated=false;
-    cell.inherited=false;
-    cell.variables=false;
-    if (!cell.dirty && inlineHash==cell.inlineHash && !inherited && !(any && cell.explicit) &&
-        !(vars && (cell.readsCustom || cell.custom))) {
-      if (!cell.custom) {
-        cell.variables=vars || cell.scope!=parentScope;
-        cell.scope=parentScope;
+    records[id].propagated=false;
+    records[id].inherited=false;
+    records[id].variables=false;
+    if (!records[id].dirty && inlineHash==records[id].inlineHash && !inherited && !(any && records[id].explicit) &&
+        !(vars && (records[id].readsCustom || records[id].custom))) {
+      if (!records[id].custom) {
+        records[id].variables=vars || records[id].scope!=parentScope;
+        records[id].scope=parentScope;
       }
       continue;
     }
     n:=index.path(tree,id,path);
     if (n==0) return .Ok(result);
+    key:=styleClass(plan,path[..n],records,inlineHash);
+    slot:=(usize)(key&127);
+    records[id].styleClass=key;
+    records[id].twin=NONE;
+    if (key!=0 && cache[slot]!=0) {
+      owner:=cache[slot]-1;
+      if (records[id].offset>0) {
+        prior:=(u32)path[n-2].children[records[id].offset-1].node;
+        if (records[prior].styleClass==key && !records[prior].custom) owner=prior;
+      }
+      source:=records[owner];
+      if (source.styleClass==key && source.scope==parentScope) {
+        if let .Some(trace)=watches(records,owner,id) {
+          records[id].trace=trace;
+          records[id].twin=owner;
+          records[id].watched=source.watched;
+          records[id].lineageReader=source.lineageReader;
+          records[id].peerReader=source.peerReader;
+          records[id].readsCustom=source.readsCustom;
+          records[id].explicit=source.explicit;
+          records[id].custom=false;
+          records[id].variables=vars || records[id].scope!=parentScope;
+          records[id].scope=parentScope;
+          records[id].inlineHash=inlineHash;
+          records[id].inherited=inheritedChange(values.get(id),values.get(owner));
+          records[id].propagated=modified(values.get(id),values.get(owner));
+          if (records[id].propagated) result.published++;
+          if (!values.lend(id,owner)) return .Ok(result);
+          records[id].dirty=false;
+          records[id].resolves++;
+          result.styled++;
+          result.reused++;
+          continue;
+        }
+      }
+    }
+    cell:=&mut records[id];
     count:=match scopes.read(parentScope,work.inherited) { .Some(v)=>v,.None=>{return .Ok(result);} };
     c:=Cascade.make(work.entries);
     inputValues: Inputs={.inlineStyle=input,.registry=env.registry,.inherited=work.inherited[..count]};
     if (!cascade(plan,path[..n],inputValues,&mut c,cell)) return .Ok(result);
     cell.dirty=true;
     dependencies(&c,cell);
-    parentStyle:=parent==NONE ? &initial : &values[parent];
+    parentStyle:=parent==NONE ? &initial : values.get(parent);
     projected:=match computed.resolve(&c,parentStyle,env.metrics,env.palette,work.resolved,work.bytes) {
       .Some(v)=>v,.None=>{return .Ok(result);}
     };
@@ -412,17 +596,27 @@ pub fn update<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut [Recor
       };
       cell.variables=try scopes.write(&mut cell.owner,work.values[..total],env.registry);
       nextScope=cell.owner;
-    } else cell.variables=vars;
+    } else {
+      cell.variables=vars;
+      if (key!=0) cache[slot]=id+1;
+    }
     cell.variables=cell.variables || cell.scope!=nextScope;
     cell.scope=nextScope;
     cell.inlineHash=inlineHash;
-    cell.inherited=inheritedChange(&values[id],&projected);
-    cell.propagated=modified(&values[id],&projected);
+    cell.inherited=inheritedChange(values.get(id),&projected);
+    cell.propagated=modified(values.get(id),&projected);
     cell.dirty=false;
     if (cell.propagated) result.published++;
-    values[id]=projected;
+    if (!values.put(id,&projected)) return .Ok(result);
     result.styled++;
   }
   result.complete=true;
   return .Ok(result);
+}
+
+pub fn update<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut [Record],values: &mut [Computed],
+    scopes: &mut Scopes,path: &mut [Element<'a>],env: &Environment,work: &mut Work,force: bool)
+    -> Result<Status,AllocError> {
+  store:=Storage.direct(values);
+  return updateStored(tree,index,plan,records,&mut store,scopes,path,env,work,force);
 }

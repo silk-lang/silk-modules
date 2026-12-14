@@ -1,0 +1,145 @@
+// The direct representation stores one value per node. A pool instead
+// keeps a reference per node and a bounded number of distinct styles.
+// Entries and backing values are supplied by the caller.
+import silkui.computed { Computed }
+import layout.style_equal { sameStyle }
+import std.hash { splitmix64 }
+import std.num { f32ToBits }
+
+pub fn inheritedChange(a: &Computed,b: &Computed) -> bool {
+  return a.fontSize!=b.fontSize || a.paint.foreground!=b.paint.foreground ||
+    a.layout.direction!=b.layout.direction || a.layout.display!=b.layout.display || a.xHeight!=b.xHeight;
+}
+
+pub fn modified(a: &Computed,b: &Computed) -> bool {
+  if (inheritedChange(a,b) || !sameStyle(&a.layout,&b.layout) ||
+      a.opacity!=b.opacity || a.paint.background!=b.paint.background ||
+      a.paint.borderColor!=b.paint.borderColor || a.paint.borderWidth!=b.paint.borderWidth ||
+      a.paint.radius!=b.paint.radius || a.translateX!=b.translateX ||
+      a.translateY!=b.translateY || a.blur!=b.blur || a.paint.fit!=b.paint.fit) return true;
+  if (a.paint.image.pixels.len!=0 || b.paint.image.pixels.len!=0 ||
+      a.paint.masks.len!=0 || b.paint.masks.len!=0) return true;
+  p:=a.paint.position;
+  q:=b.paint.position;
+  if (p.x!=q.x || p.y!=q.y || p.dx!=q.dx || p.dy!=q.dy) return true;
+  for (i: usize=0;i<4;i++) if (a.borderWidths[i]!=b.borderWidths[i]) return true;
+  return false;
+}
+
+pub struct Reference {
+  // Node -> 1-based style slot. The next two fields are indexed by
+  // style slot, independently of the node reference above.
+  slot: u32,
+  holders: u32,
+  next: u32,
+}
+
+fn bucket(v: &Computed) -> usize {
+  sizes:=((u64)f32ToBits(v.layout.width.pixels)<<32) | (u64)f32ToBits(v.layout.height.pixels);
+  colors:=((u64)v.paint.foreground<<32) | (u64)v.paint.background;
+  return (usize)(splitmix64(sizes^colors)&127);
+}
+
+pub struct Storage<'a> {
+  slots: &'a mut [Computed],
+  refs: &'a mut [Reference],
+  table: [128]u32,
+  free: u32,
+  live: usize,
+  empty: Computed,
+}
+
+impl<'a> Storage<'a> {
+  pub fn direct(slots: &'a mut [Computed]) -> Self { return {.slots=slots}; }
+
+  pub fn pool(slots: &'a mut [Computed],refs: &'a mut [Reference]) -> Option<Self> {
+    if (slots.len==0 || slots.len>refs.len || refs.len>=0xffffffff) return .None;
+    for (i: usize=0;i<refs.len;i++) {
+      refs[i]={};
+      if (i+1<slots.len) refs[i].next=(u32)i+2;
+    }
+    return .Some({.slots=slots,.refs=refs,.free=1});
+  }
+
+  pub fn count(self: &Self) -> usize { return self.refs.len==0 ? self.slots.len : self.live; }
+  pub fn capacity(self: &Self) -> usize { return self.refs.len==0 ? self.slots.len : self.refs.len; }
+
+  pub fn shared(self: &Self,x: u32,y: u32) -> bool {
+    return x<self.refs.len && y<self.refs.len && self.refs[x].slot!=0 && self.refs[x].slot==self.refs[y].slot;
+  }
+
+  pub fn get(self: &Self,id: u32) -> &Computed {
+    if (id>=self.capacity()) return &self.empty;
+    if (self.refs.len==0) return &self.slots[id];
+    n:=self.refs[id].slot;
+    if (n==0) return &self.empty;
+    return &self.slots[n-1];
+  }
+
+  pub fn release(self: &mut Self,id: u32) {
+    if (id>=self.refs.len) return;
+    n:=self.refs[id].slot;
+    if (n==0) return;
+    self.refs[id].slot=0;
+    self.refs[n-1].holders--;
+    if (self.refs[n-1].holders==0) {
+      self.refs[n-1].next=self.free;
+      self.free=n;
+      self.live--;
+    }
+  }
+
+  fn take(self: &mut Self,id: u32,slot: u32) {
+    if (slot==self.refs[id].slot) return;
+    self.release(id);
+    self.refs[id].slot=slot;
+    self.refs[slot-1].holders++;
+  }
+
+  pub fn lend(self: &mut Self,id: u32,owner: u32) -> bool {
+    if (id>=self.capacity() || owner>=self.capacity()) return false;
+    if (self.refs.len==0) self.slots[id]=self.slots[owner];
+    else {
+      target:=self.refs[owner].slot;
+      if (target==0) return false;
+      self.take(id,target);
+    }
+    return true;
+  }
+
+  pub fn put(self: &mut Self,id: u32,value: &Computed) -> bool {
+    if (id>=self.capacity()) return false;
+    if (self.refs.len==0) { self.slots[id]=*value; return true; }
+    key:=bucket(value);
+    found:=self.table[key];
+    // Bucket conflicts can reduce deduplication but never equate styles.
+    if (found!=0 && self.refs[found-1].holders!=0 && !modified(&self.slots[found-1],value)) {
+      self.take(id,found);
+      return true;
+    }
+    old:=self.refs[id].slot;
+    if (old!=0 && self.refs[old-1].holders==1) {
+      self.slots[old-1]=*value;
+      self.table[key]=old;
+      return true;
+    }
+    if (self.free==0) {
+      // A displaced bucket can still have an equal value elsewhere.
+      // Only scan when this would otherwise exhaust caller storage.
+      for (i: u32=0;i<self.slots.len;i++) {
+        if (modified(&self.slots[i],value)) continue;
+        self.table[key]=i+1;
+        self.take(id,i+1);
+        return true;
+      }
+      return false;
+    }
+    n:=self.free;
+    self.free=self.refs[n-1].next;
+    self.live++;
+    self.slots[n-1]=*value;
+    self.table[key]=n;
+    self.take(id,n);
+    return true;
+  }
+}

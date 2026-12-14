@@ -388,3 +388,19 @@ reuse their parent's variable scope. Use `force=true` when the plan,
 palette, registrations or viewport metrics change, and after increasing
 workspace to retry an incomplete update. Wait for `complete` before
 publishing styles to the tree.
+
+During a pass, equal elements may reuse an earlier match and computed
+style. The resolver tracks the relevant sibling window and index period,
+keeps leading and trailing positions separate, and rebinds dynamic
+watches to the borrowing path. Descendant queries and filtered indexes
+resolve individually. `Status.reused` counts borrowed results among the
+`styled` nodes. A nonzero `Record.styleClass` describes a sharing group.
+`Record.twin` names the source at the last resolution, or `NONE` for a
+fresh match.
+
+For repeated lists use `silkui.style_pool.Storage.pool` with a reference
+per node and a smaller buffer of computed values, then call
+`restyle.updateStored`. Read results with `get`. Release a destroyed node
+with `release` and reset its record before reuse. An exhausted pool
+reports an incomplete update. In that case supply more storage and
+force a full update before publishing.
