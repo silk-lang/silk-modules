@@ -53,6 +53,10 @@ def postscript(source):
             yield f'psIndex{v2}{width}', data
 
 
+def with_reference(font, expected):
+    return len(font).to_bytes(4, 'big') + font + expected
+
+
 def fixtures(source):
     yield from postscript(source)
     yield from metric_fixtures.fixtures()
@@ -67,6 +71,20 @@ def fixtures(source):
                 if key.startswith('varc') and not key.endswith('Font'):
                     yield 'vm-' + key[4:], ((len(misc(key)).to_bytes(4, 'big') + misc(key) + material)
                                              if key == 'varcCycle' else misc(key))
+            for name, font in (
+                ('varcCjk', 'varcCjkFont'), ('varcStatic', 'varcStaticFont'),
+                ('varcConditionals', 'varcConditionalsFont'), ('varcPrecision', 'varcDeltaPrecisionFont'),
+                ('colorVariable', 'variableColrFont'), ('colorMoved', 'variableColrFont'),
+                ('colorHalf', 'variableColrFont'), ('colorStatic', 'colrFont'), ('colorV0', 'colrV0Font'),
+                ('colorNoClip', 'unclippedColrFont'), ('colorGradient', 'gradientFont'),
+                ('ordersCbdt', 'cbdtFont'), ('ordersColr', 'variableColrFont'), ('ordersVarc', 'varcCjkFont'),
+                ('bitmap64', 'cbdtMissingGlyph2At16'),
+            ):
+                yield 'ext-' + name, with_reference(misc(font), references[name])
+            yield 'ext-bitmap', with_reference(misc('cbdtFont'), references['bitmapLargest']
+                                               + references['bitmap12'] + tinos)
+            for name in ('colrInvalidCubicFont', 'colrValidCubicFont'):
+                yield 'ext-' + name, with_reference(misc(name), b'')
             yield 'vm-Cjk', misc('varcCjkFont')
             yield 'misc-base', misc('hangingScripts') + misc('ideographicScripts') + misc('baseTable')
             yield 'misc-meta', misc('simpleMeta')
@@ -86,6 +104,10 @@ def fixtures(source):
                 yield 'axis-' + name, len(fvar).to_bytes(4, 'big') + fvar + avar
             yield 'gvarSkia', bytes.fromhex((values['skiaSharedTuples'] + values['skiaGlyphI']).replace('\\x', ''))
         if group == 'cff':
+            for key, name in (('notoSerifFont', 'ordersCff'), ('cantarellFont', 'ordersCantarell'),
+                              ('cantarellFont', 'ordersCantarell650')):
+                font = bytes.fromhex(values[key].replace('\\x', ''))
+                yield 'ext-' + name, with_reference(font, references[name])
             for key in ('notoSerifTable', 'cantarellTable', 'iconsTable', 'iconsMatrixTable', 'exampleCff2',
                         'notoSansCffTable', 'notoSansCff2Table'):
                 value = bytes.fromhex(values[key].replace('\\x', ''))
@@ -99,7 +121,10 @@ def fixtures(source):
             for name, font in [('glyfDrawnBounds', 'vazirmatn'), ('cffDrawnBounds', 'notoSansJp'),
                                ('cff2DrawnBounds', 'verticalCff2')]:
                 yield name, raw(font) + raw(name)
+            references = {key[:-11]: raw(key) for key in values if key.endswith('DrawnBounds')}
             material = raw('materialSymbols')
+            tinos = raw('tinos')
+            yield 'ext-ordersTinos', with_reference(tinos, references['ordersTinos'])
             yield 'misc-stat', metric_fixtures.table(raw('vazirmatn'), b'STAT')
             vorg = metric_fixtures.table(raw('vorgFont'), b'VORG')
             yield 'mixedVorg', raw('verticalCff2') + vorg + len(vorg).to_bytes(4, 'big')
