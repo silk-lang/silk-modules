@@ -2,14 +2,16 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The current toolchain is Vel `41fea53` for Linux x86-64. Earlier runs
-used `ef866bb` with the same standard library. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The current toolchain is Vel `091d89d` for Linux x86-64. Earlier runs
+used `ef866bb` or `41fea53` with the same standard library. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
 | Compiler | Two successive self-hosted binaries, 399 Vel frontend and 278 C frontend tests, 30 runtime module cases | Binaries byte-identical and tests passed |
+| CSS at `6a21c60` with 091d89d | Geometry, documents, scrolling, cross-document boxes, and the existing CSS tests | Both backends passed at `-O0` and `-O3` with allocation checks |
+| Binary64 | 6,496 finite values including every normal power of two | Both backends matched Node decimal formatting |
 | Modules at `13ac8dd` with 41fea53 | 28 suites on Direct and LLVM at both `-O0` and `-O3` | 112 runs passed |
 | Optional integrations at `13ac8dd` with 41fea53 | Nine root targets and 19 package applications, same four configurations with allocation checks | 112 runs passed |
 | Package boundaries | External consumer, package aliases, shared types, compile from plan, rejection of cycles and conflicting roots | Passed |
