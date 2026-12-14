@@ -4,16 +4,23 @@ import fonts.parse { Font, parse }
 import fonts.index as index { FontIndex, Metadata, Stamp }
 import fonts.faces { Request, Selection, Matcher, Range }
 import std.text.unicode_script { Script }
-import std.fs { MappedFile }
+static if (Target.os == TargetOs.Windows) {
+  import fonts.system_windows as fs { MappedFile }
+}
+static if (Target.os != TargetOs.Windows) {
+  import std.fs as fs { MappedFile }
+  import std.env
+}
 import fonts.view { longWord }
 import fonts.directory { FileRef }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
-import std.fs
-import std.env
 import std.text { eqIgnoreAsciiCase }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.system { SystemAllocator }
+import std.sync.arc { Arc }
+import std.sync.atomic { AtomicU32 }
 
 pub struct Options { pub maxFiles: usize, pub maxBytes: usize, pub maxDepth: usize }
 
@@ -28,15 +35,77 @@ pub struct Report {
   pub files: usize,
   pub bytes: usize,
   pub mapped: usize,
+  pub indexed: bool,
   pub indexHits: usize,
   pub indexMisses: usize,
   pub skipped: usize,
   pub truncated: bool,
 }
 
+static if (Target.os == TargetOs.Windows) {
+  extern fn Sleep(milliseconds: u32);
+} else {
+  extern fn sched_yield() -> i32;
+}
+
+// File storage is pinned once. A second collection can clone the handle
+// without copying font bytes, duplicating an OS mapping or reopening a file.
+owned struct Source {
+  path: ByteBuf,
+  data: ByteBuf,
+  map: Option<MappedFile>,
+  state: AtomicU32,
+}
+
+impl Source {
+  fn ownedBytes(a: AllocRef, bytes: ByteBuf) -> Self {
+    source: Self = {ByteBuf.new(a),bytes,.None,AtomicU32.new(2)};
+    return source;
+  }
+  fn bytes(self: &Self) -> str {
+    if (self.state.load(.Acquire) != 2) {
+      // Only the winning reader writes map. Publish the mapping, including
+      // failure, exactly once. A temporary allocator avoids accessing a
+      // thread-confined allocator belonging to the caller from a worker.
+      if let .Ok(_) = self.state.compareExchange(0,1,.AcqRel,.Acquire) {
+        sys := SystemAllocator.new();
+        if let .Ok(mapped) = MappedFile.openReadOnly(AllocRef.from(&mut sys),self.path.asStr()) {
+          unsafe {
+            slot := (*Option<MappedFile>)&self.map;
+            *slot = .Some(mapped);
+          }
+        }
+        self.state.store(2,.Release);
+      } else {
+        while (self.state.load(.Acquire) != 2) {
+          static if (Target.os == TargetOs.Windows) {
+            unsafe { Sleep(0); }
+          } else {
+            unsafe { _ := sched_yield(); }
+          }
+        }
+      }
+    }
+    if let .Some(mapping) = &self.map { return mapping.asSlice(); }
+    return self.data.asStr();
+  }
+}
+
 owned struct File {
-  path: ByteBuf, data: ByteBuf, mapped: bool, slot: usize,
-  stamp: Stamp, first: usize, count: usize,
+  source: Arc<Source>,
+  stamp: Stamp, first: usize, count: usize, record: bool,
+}
+
+fn share(a: AllocRef, source: Source) -> Result<Arc<Source>,AllocError> {
+  // Collections require the original allocator to outlive their shared
+  // sources. They are dropped on the allocator's owner thread.
+  return unsafe { Arc<Source>.newWithAllocRef(a,source) };
+}
+
+fn copyNames(a: AllocRef, list: &Vec<ByteBuf>) -> Result<Vec<ByteBuf>,AllocError> {
+  names := try Vec<ByteBuf>.withCapacity(a,list.len());
+  for (i: usize = 0; i < list.len(); i++) try names.push(try ByteBuf.fromStr(a,list.asSlice()[i].asStr()));
+  return .Ok(names);
 }
 
 pub enum Generic : u8 {
@@ -67,7 +136,6 @@ pub owned struct Collection {
   limits: Options,
   files: Vec<File>,
   faces: Vec<Metadata>,
-  maps: Vec<MappedFile>,
   cache: FontIndex,
   generics: Vec<GenericName>,
   fallbacks: Vec<ByteBuf>,
@@ -78,7 +146,7 @@ pub owned struct Collection {
 impl Collection {
   pub fn new(a: AllocRef, limits: Options) -> Self {
     result: Self = { .a = a, .limits = limits, .files = Vec<File>.new(a), .faces = Vec<Metadata>.new(a),
-      .maps = Vec<MappedFile>.new(a), .cache = FontIndex.new(a),
+      .cache = FontIndex.new(a),
       .generics = Vec<GenericName>.new(a), .fallbacks = Vec<ByteBuf>.new(a), .scripts = Vec<ScriptFamily>.new(a) };
     return result;
   }
@@ -94,8 +162,59 @@ impl Collection {
   pub fn data(self: &Self, id: usize) -> str {
     if (id >= self.len()) return "";
     file := &self.files.asSlice()[self.faces.asSlice()[id].file];
-    if (file.mapped) return self.maps.asSlice()[file.slot].asSlice();
-    return file.data.asStr();
+    return file.source.get().bytes();
+  }
+
+  pub fn sourceCount(self: &Self) -> usize { return self.files.len(); }
+
+  pub fn sourceIdentity(self: &Self, index: usize) -> usize {
+    if (index >= self.files.len()) return 0;
+    return unsafe { (usize)self.files.asSlice()[index].source.asPtr() };
+  }
+
+  pub fn sourceReady(self: &Self, index: usize) -> bool {
+    return index < self.files.len() && self.files.asSlice()[index].source.get().state.load(.Acquire) == 2;
+  }
+
+  // Copies the descriptors and family mappings. Keep registration order
+  // stable and leave both databases unchanged on an allocation failure.
+  pub fn appendFrom(self: &mut Self, other: &Self) -> Result<usize,AllocError> {
+    base := self.files.len();
+    staged := Collection.new(self.a,self.limits);
+    try staged.files.reserve(other.files.len());
+    try staged.faces.reserve(other.len());
+    for (i: usize = 0; i < other.files.len(); i++) {
+      original := &other.files.asSlice()[i];
+      file: File = {original.source.clone(),original.stamp,original.first+self.len(),original.count,false};
+      try staged.files.push(file);
+    }
+    for (i: usize = 0; i < other.len(); i++) {
+      original := &other.faces.asSlice()[i];
+      families := try copyNames(self.a,&original.families);
+      names := try copyNames(self.a,&original.names);
+      entry: Metadata = {original.file+base,original.index,families,names,original.style,original.axes};
+      try staged.faces.push(entry);
+    }
+    for (i: usize = 0; i < other.generics.len(); i++) {
+      item := &other.generics.asSlice()[i];
+      try staged.addGeneric(item.kind,item.name.asStr());
+    }
+    for (i: usize = 0; i < other.scripts.len(); i++) {
+      item := &other.scripts.asSlice()[i];
+      try staged.addScriptFallback(item.script,item.name.asStr());
+    }
+    for (i: usize = 0; i < other.fallbacks.len(); i++) try staged.addFallback(other.fallbacks.asSlice()[i].asStr());
+    try self.files.reserve(staged.files.len());
+    try self.faces.reserve(staged.faces.len());
+    try self.generics.reserve(staged.generics.len());
+    try self.scripts.reserve(staged.scripts.len());
+    try self.fallbacks.reserve(staged.fallbacks.len());
+    try self.files.append(&mut staged.files);
+    try self.faces.append(&mut staged.faces);
+    try self.generics.append(&mut staged.generics);
+    try self.scripts.append(&mut staged.scripts);
+    try self.fallbacks.append(&mut staged.fallbacks);
+    return .Ok(other.len());
   }
 
   pub fn face<'a>(self: &'a Self, id: usize) -> Option<Font<'a>> {
@@ -168,6 +287,7 @@ impl Collection {
   }
 
   pub fn loadIndex(self: &mut Self, path: str) -> Result<bool, AllocError> {
+    self.stats.indexed = true;
     info := match fs.stat(self.a, path) { .Ok(s) => s, .Err(_) => { return .Ok(false); }, };
     if (!info.isFile || info.size > 67108864) return .Ok(false);
     bytes := match fs.readFile(self.a, path) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
@@ -178,8 +298,8 @@ impl Collection {
     out := try index.header(self.a, self.stats.files);
     for (i: usize = 0; i < self.files.len(); i++) {
       f := &self.files.asSlice()[i];
-      if (f.path.len() == 0) continue;
-      try index.record(&mut out, f.path.asStr(), f.stamp, self.faces.asSlice()[f.first..f.first + f.count]);
+      if (!f.record) continue;
+      try index.record(&mut out, f.source.get().path.asStr(), f.stamp, self.faces.asSlice()[f.first..f.first + f.count]);
     }
     if (self.cache.unchanged(out.asStr())) return .Ok(true);
     return match fs.writeFileAtomic(self.a, path, out.asBytes()) { .Ok(_) => .Ok(true), .Err(_) => .Ok(false), };
@@ -203,21 +323,64 @@ impl Collection {
     return .Ok(entries.len() > 0);
   }
 
-  pub fn add(self: &mut Self, bytes: ByteBuf) -> Result<usize, AllocError> {
-    entries := Vec<Metadata>.new(self.a);
-    try self.describe(bytes.asStr(), &mut entries);
+  pub fn usable(a: AllocRef, bytes: str) -> Result<bool,AllocError> {
+    probe := Self.new(a,Options.defaults());
+    entries := Vec<Metadata>.new(a);
+    return probe.describe(bytes,&mut entries);
+  }
+
+  fn registerSource(self: &mut Self, source: Source, entries: Vec<Metadata>) -> Result<usize,AllocError> {
     n := entries.len();
     if (n == 0) return .Ok(0);
     try self.files.reserve(1);
-    file: File = { .path = ByteBuf.new(self.a), .data = bytes, .first = self.len(), .count = n };
+    try self.faces.reserve(n);
+    for (i: usize = 0; i < n; i++) entries.asMutSlice()[i].file = self.files.len();
+    file: File = { .source = try share(self.a,source), .first = self.len(), .count = n };
     try self.faces.append(&mut entries);
     try self.files.push(file);
     return .Ok(n);
   }
 
+  pub fn add(self: &mut Self, bytes: ByteBuf) -> Result<usize, AllocError> {
+    entries := Vec<Metadata>.new(self.a);
+    try self.describe(bytes.asStr(), &mut entries);
+    source := Source.ownedBytes(self.a,bytes);
+    return self.registerSource(source,entries);
+  }
+
+  pub fn addMapped(self: &mut Self, file: MappedFile) -> Result<usize,AllocError> {
+    entries := Vec<Metadata>.new(self.a);
+    try self.describe(file.asSlice(),&mut entries);
+    return self.addMappedFaces(file,entries);
+  }
+
+  pub fn addMappedFaces(self: &mut Self, file: MappedFile, entries: Vec<Metadata>) -> Result<usize,AllocError> {
+    source: Source = {ByteBuf.new(self.a),ByteBuf.new(self.a),.Some(file),AtomicU32.new(2)};
+    return self.registerSource(source,entries);
+  }
+
+  pub fn addLazyFaces(self: &mut Self, path: str, entries: Vec<Metadata>) -> Result<usize,AllocError> {
+    if (entries.isEmpty()) return .Ok(0);
+    name := try ByteBuf.fromStr(self.a,path);
+    source: Source = {name,ByteBuf.new(self.a),.None,AtomicU32.new(0)};
+    return self.registerSource(source,entries);
+  }
+
+  pub fn family(self: &Self, name: str, out: &mut Vec<usize>) -> Result<bool,AllocError> {
+    return self.appendFamily(name,0,out);
+  }
+
+  pub fn generic(self: &Self, kind: Generic, out: &mut Vec<usize>) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < self.generics.len(); i++) {
+      entry := &self.generics.asSlice()[i];
+      if (entry.kind == kind && (try self.family(entry.name.asStr(),out))) return .Ok(true);
+    }
+    return .Ok(false);
+  }
+
   pub fn file(self: &mut Self, path: str) -> Result<bool, AllocError> {
     for (i: usize = 0; i < self.files.len(); i++) {
-      if (self.files.asSlice()[i].path.eqStr(path)) return .Ok(false);
+      if (self.files.asSlice()[i].source.get().path.eqStr(path)) return .Ok(false);
     }
     meta := match fs.stat(self.a, path) { .Ok(v) => v, .Err(_) => { self.stats.skipped++; return .Ok(false); }, };
     if (!meta.isFile) { self.stats.skipped++; return .Ok(false); }
@@ -226,31 +389,34 @@ impl Collection {
     entries := Vec<Metadata>.new(self.a);
     hit := try self.cache.lookup(path, stamp, self.files.len(), &mut entries);
     name := try ByteBuf.fromStr(self.a, path);
-    loaded: File = { name, ByteBuf.new(self.a), false, self.maps.len(), stamp, self.len(), 0 };
+    source: Source = {name,ByteBuf.new(self.a),.None,AtomicU32.new(hit ? 0 : 2)};
+    size := (usize)meta.size;
+    copied := false;
+    if (!hit) {
+      match MappedFile.openReadOnly(self.a, path) {
+        .Ok(mapping) => {
+          try self.describe(mapping.asSlice(), &mut entries);
+          size = mapping.asSlice().len;
+          source.map = .Some(mapping);
+        },
+        .Err(_) => {
+          remaining := self.limits.maxBytes - self.stats.bytes;
+          if (meta.size > (u64)remaining) { self.stats.truncated = true; return .Ok(false); }
+          bytes := match fs.readFile(self.a, path) { .Ok(b) => b, .Err(_) => { self.stats.skipped++; return .Ok(false); }, };
+          if (bytes.len() > remaining) { self.stats.truncated = true; return .Ok(false); }
+          try self.describe(bytes.asStr(), &mut entries);
+          size = bytes.len();
+          source.data = bytes;
+          copied = true;
+        },
+      };
+    }
+    if (entries.isEmpty()) { self.stats.skipped++; return .Ok(false); }
     try self.files.reserve(1);
-    match MappedFile.openReadOnly(self.a, path) {
-      .Ok(mapping) => {
-        if (!hit) try self.describe(mapping.asSlice(), &mut entries);
-        if (entries.len() == 0) { self.stats.skipped++; return .Ok(false); }
-        try self.faces.reserve(entries.len());
-        size := mapping.asSlice().len;
-        try self.maps.push(mapping);
-        loaded.mapped = true;
-        self.stats.mapped += size;
-      },
-      .Err(_) => {
-        remaining := self.limits.maxBytes - self.stats.bytes;
-        if (meta.size > (u64)remaining) { self.stats.truncated = true; return .Ok(false); }
-        bytes := match fs.readFile(self.a, path) { .Ok(b) => b, .Err(_) => { self.stats.skipped++; return .Ok(false); }, };
-        if (bytes.len() > remaining) { self.stats.truncated = true; return .Ok(false); }
-        if (!hit) try self.describe(bytes.asStr(), &mut entries);
-        if (entries.len() == 0) { self.stats.skipped++; return .Ok(false); }
-        try self.faces.reserve(entries.len());
-        self.stats.bytes += bytes.len();
-        loaded.data = bytes;
-      },
-    };
-    loaded.count = entries.len();
+    try self.faces.reserve(entries.len());
+    loaded: File = {try share(self.a,source),stamp,self.len(),entries.len(),true};
+    if (copied) self.stats.bytes += size;
+    else self.stats.mapped += size;
     try self.faces.append(&mut entries);
     try self.files.push(loaded);
     self.stats.files++;
@@ -318,67 +484,92 @@ impl Collection {
 
   pub fn discover(self: &mut Self) -> Result<bool, AllocError> {
     try self.defaultGenerics();
-    option := try env.get(self.a, "SILK_FONT_INDEX");
-    match option { .Some(v) => { if (v.eqStr("0")) return self.scanSystem(); }, .None => {}, };
-    home := try env.get(self.a, "HOME");
-    match home {
-      .Some(base) => {
-        if (base.len() == 0) return self.scanSystem();
-        dir := try ByteBuf.fromStr(self.a, base.asStr());
-        if (Target.os == TargetOs.Darwin) {
-          try dir.pushStr("/Library/Caches/vel-modules");
-        } else {
-          try dir.pushStr("/.cache/vel-modules");
-        }
-        match fs.mkdirAll(self.a, dir.asStr()) { .Ok(_) => {}, .Err(_) => { return self.scanSystem(); }, };
-        try dir.pushStr("/font-index-1");
-        try self.loadIndex(dir.asStr());
-        found := try self.scanSystem();
-        try self.saveIndex(dir.asStr());
-        return .Ok(found);
-      },
-      .None => { return self.scanSystem(); },
-    };
+    static if (Target.os == TargetOs.Windows) {
+      root := try fs.get(self.a,"WINDIR");
+      user := try fs.get(self.a,"LOCALAPPDATA");
+      return self.windowsDirectories(root.asStr(),user.asStr());
+    } else {
+      option := try env.get(self.a, "SILK_FONT_INDEX");
+      match option { .Some(v) => { if (v.eqStr("0")) return self.scanSystem(); }, .None => {}, };
+      home := try env.get(self.a, "HOME");
+      match home {
+        .Some(base) => {
+          if (base.len() == 0) return self.scanSystem();
+          dir := try ByteBuf.fromStr(self.a, base.asStr());
+          if (Target.os == TargetOs.Darwin) {
+            try dir.pushStr("/Library/Caches/vel-modules");
+          } else {
+            try dir.pushStr("/.cache/vel-modules");
+          }
+          match fs.mkdirAll(self.a, dir.asStr()) { .Ok(_) => {}, .Err(_) => { return self.scanSystem(); }, };
+          try dir.pushStr("/font-index-1");
+          try self.loadIndex(dir.asStr());
+          found := try self.scanSystem();
+          try self.saveIndex(dir.asStr());
+          return .Ok(found);
+        },
+        .None => { return self.scanSystem(); },
+      };
+    }
   }
 
-  fn scanSystem(self: &mut Self) -> Result<bool, AllocError> {
+  // The host may supply explicit roots for another user or an offline
+  // Windows installation. The same file budget covers both directories.
+  pub fn windowsDirectories(self: &mut Self, system: str, user: str) -> Result<bool,AllocError> {
     before := self.len();
-    static if (Target.os == TargetOs.Darwin) {
-      try self.file("/System/Library/Fonts/SFNS.ttf");
-      try self.file("/System/Library/Fonts/SFNSItalic.ttf");
-      try self.file("/System/Library/Fonts/Helvetica.ttc");
-      try self.file("/System/Library/Fonts/Menlo.ttc");
-      try self.file("/System/Library/Fonts/Apple Symbols.ttf");
-      try self.file("/System/Library/Fonts/Supplemental/Arial.ttf");
-      try self.file("/System/Library/Fonts/Supplemental/Arial Bold.ttf");
-      try self.file("/System/Library/Fonts/Supplemental/Georgia.ttf");
-      try self.file("/System/Library/Fonts/Supplemental/Georgia Bold.ttf");
-      try self.file("/System/Library/Fonts/Supplemental/Courier New.ttf");
-      try self.file("/System/Library/Fonts/Supplemental/Courier New Bold.ttf");
-      try self.directory("/System/Library/Fonts");
-      try self.directory("/Library/Fonts");
-    } else {
-      try self.directory("/usr/share/fonts");
-      try self.directory("/usr/local/share/fonts");
+    if (system.len != 0) {
+      dir := try ByteBuf.fromStr(self.a,system);
+      try dir.pushStr("/Fonts");
+      try self.directory(dir.asStr());
     }
-    homeDir := try env.get(self.a, "HOME");
-    match homeDir {
-      .Some(basePath) => {
-        if (basePath.len() == 0) return .Ok(self.len() != before);
-        dir := try ByteBuf.fromStr(self.a, basePath.asStr());
-        if (Target.os == TargetOs.Darwin) {
-          try dir.pushStr("/Library/Fonts");
-        } else {
-          try dir.pushStr("/.fonts");
-          try self.directory(dir.asStr());
-          dir.truncate(basePath.len());
-          try dir.pushStr("/.local/share/fonts");
-        }
-        try self.directory(dir.asStr());
-      },
-      .None => {},
-    };
+    if (user.len != 0) {
+      dir := try ByteBuf.fromStr(self.a,user);
+      try dir.pushStr("/Microsoft/Windows/Fonts");
+      try self.directory(dir.asStr());
+    }
     return .Ok(self.len() != before);
+  }
+
+  static if (Target.os != TargetOs.Windows) {
+    fn scanSystem(self: &mut Self) -> Result<bool, AllocError> {
+      before := self.len();
+      static if (Target.os == TargetOs.Darwin) {
+        try self.file("/System/Library/Fonts/SFNS.ttf");
+        try self.file("/System/Library/Fonts/SFNSItalic.ttf");
+        try self.file("/System/Library/Fonts/Helvetica.ttc");
+        try self.file("/System/Library/Fonts/Menlo.ttc");
+        try self.file("/System/Library/Fonts/Apple Symbols.ttf");
+        try self.file("/System/Library/Fonts/Supplemental/Arial.ttf");
+        try self.file("/System/Library/Fonts/Supplemental/Arial Bold.ttf");
+        try self.file("/System/Library/Fonts/Supplemental/Georgia.ttf");
+        try self.file("/System/Library/Fonts/Supplemental/Georgia Bold.ttf");
+        try self.file("/System/Library/Fonts/Supplemental/Courier New.ttf");
+        try self.file("/System/Library/Fonts/Supplemental/Courier New Bold.ttf");
+        try self.directory("/System/Library/Fonts");
+        try self.directory("/Library/Fonts");
+      } else {
+        try self.directory("/usr/share/fonts");
+        try self.directory("/usr/local/share/fonts");
+      }
+      homeDir := try env.get(self.a, "HOME");
+      match homeDir {
+        .Some(basePath) => {
+          if (basePath.len() == 0) return .Ok(self.len() != before);
+          dir := try ByteBuf.fromStr(self.a, basePath.asStr());
+          if (Target.os == TargetOs.Darwin) {
+            try dir.pushStr("/Library/Fonts");
+          } else {
+            try dir.pushStr("/.local/share/fonts");
+            try self.directory(dir.asStr());
+            dir.truncate(basePath.len());
+            try dir.pushStr("/.fonts");
+          }
+          try self.directory(dir.asStr());
+        },
+        .None => {},
+      };
+      return .Ok(self.len() != before);
+    }
   }
 }
 
@@ -411,7 +602,7 @@ impl Collection {
     }
     try self.files.reserve(1);
     try self.faces.reserve(1);
-    file: File = { .path = ByteBuf.new(self.a), .data = bytes, .first = self.len(), .count = 1 };
+    file: File = { .source = try share(self.a,Source.ownedBytes(self.a,bytes)), .first = self.len(), .count = 1 };
     try self.faces.push(face);
     try self.files.push(file);
     return .Ok(true);
