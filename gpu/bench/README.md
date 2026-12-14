@@ -79,3 +79,34 @@ done
 [The compute driver](compute/main.vel) checks the staging buffer after each batch of 256 single-workgroup increments. It prints the pass mode (0 for one pass per dispatch and 1 for a shared pass) and elapsed recording time in nanoseconds. Submission, readback and wait time are excluded. From `gpu/bench/compute`, run `vel run --backend=direct -O3` and repeat with LLVM.
 
 Linux SwiftShader and compiler `28a5f68`, two warmup pairs and 15 alternating measured pairs gave median recording times of 231.4 → 76.7 µs on Direct and 279.1 → 83.5 µs on LLVM. Median within-pair elapsed time fell by 66.6% and 67.0%. These measurements cover CPU command construction. GPU execution depends on the adapter and workload.
+
+## Recording thread CPU time on Linux
+
+The main comparison uses elapsed monotonic time. On a shared machine,
+descheduling during queue submission can dominate the interval. Use
+[thread_compare.sh](thread_compare.sh) for an additional comparison that
+measures CPU time consumed by the recording thread. The script reuses the
+Silk benchmark's compiled object. It recompiles only its C support and
+callback bridge, substitutes `CLOCK_THREAD_CPUTIME_ID` in the support timer
+and links against the same Dawn shared library used by Vel. It builds the
+Vel benchmark with `--cfg threadCpu` to select the same clock. Other driver
+threads and GPU work are excluded. Results from the two clocks are separate
+measurements.
+
+On Linux x86-64, build the release Silk benchmark and Dawn library as
+described above. Set `SILK_BENCH_OBJECT` to the absolute path of the Silk
+object that defines `main` and references `bench_begin`. The Silk build's
+`gpu-webgpu-bench.units/link` lists the object paths. The following
+example runs from the Vel modules repository root.
+
+```sh
+export VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)"
+export LP_NUM_THREADS=2
+export SILK_BENCH_OBJECT=/absolute/path/to/compiled-benchmark.o
+sh gpu/bench/thread_compare.sh --frames 5 --repeats 3 >build/gpu/thread.jsonl
+```
+
+Set `BACKEND=direct` for the Direct backend. Use the same options accepted
+by `compare.py`, including `--cases`, `--count`, `--frames` and
+`--repeats`. The timing variant uses a private temporary cache and leaves
+your normal benchmark executable unchanged.
