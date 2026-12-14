@@ -49,3 +49,28 @@ for(let i=0;i<65536;i++){
   bits[0]=i;again[0]=float[0];
   if(i!==encoded[0]&&float[0]===float[0])throw Error("binary16 round trip "+i);
 }
+// A numeric literal predicate may avoid repeated callback frames. Captured
+// values, callback side effects and a resized view still use full calls.
+{
+  const values=new Uint8Array([1,2,3]);
+  console.log(values.every(x=>x!==9),values.every(x=>x===1),values.some(x=>x===3),values.some(x=>x===5));
+  console.log(values.find(x=>x===2),values.findIndex(x=>x===2),values.findLast(x=>x!==3),values.findLastIndex(x=>x!==3));
+  console.log(values.reduce((x,y)=>x+y),values.reduce((x,y)=>x+y,7),values.reduceRight((x,y)=>x*10+y));
+  const selected=[];
+  values.forEach(function(x,i,v){selected.push(this.tag,x,i,v===values)},{tag:'x'});
+  console.log(selected.join());
+  for(const name of ['every','some','find','findLast','findIndex','findLastIndex','reduce','reduceRight','forEach']){
+    const fn=Uint8Array.prototype[name];
+    try{fn.call([],()=>true);throw Error('missing brand check')}catch(e){console.log(fn.name,fn.length,e.name)}
+  }
+  const store=new ArrayBuffer(4,{maxByteLength:16}),view=new Uint8Array(store),seen=[];
+  view.every((v,i)=>{seen.push(v);if(!i)store.resize(0);return true});
+  console.log(seen.join(),new BigInt64Array([1n,2n]).every(x=>x!==1));
+}
+for(const C of [Uint8Array,Float32Array,BigInt64Array]){
+ const a=C===BigInt64Array?new C([3n,2n,3n,1n]):new C([3,2,3,1])
+ console.log(a.filter(x=>x===a[0]).join(),a.lastIndexOf(a[0]),a.lastIndexOf(a[0],0),a.lastIndexOf(a[0],-1))
+ console.log(a.toSorted().join(),a.toReversed().join(),a.join(),a.reverse().join())
+ console.log(Array.from(a.keys()).join(),Array.from(a.values()).join(),Array.from(a.entries()).join())
+ console.log(a.toLocaleString())
+}

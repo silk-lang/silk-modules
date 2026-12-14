@@ -1659,6 +1659,10 @@ fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   if (id != 0) return vm.string(date.name(id));
   if (vm.name(value,"Array.species") || vm.name(value,"RegExp.species")) return vm.string("get [Symbol.species]");
   if (vm.name(value,"TypedArray.length")) return vm.string("get length");
+  if (vm.program.strings.text(value.id).len>11 && eq(vm.program.strings.text(value.id)[..11],"TypedArray.")) {
+    text:=try ByteBuf.fromStr(vm.a,vm.program.strings.text(value.id)[11..]);
+    return vm.string(text.asStr());
+  }
   if (vm.name(value,"JSON.parse")) return vm.string("parse");
   if (vm.name(value,"Object.prototype.toString")) return vm.string("toString");
   label := vm.program.strings.text(value.id);
@@ -1715,6 +1719,7 @@ fn nativeCallable(vm: &VM, value: Value) -> bool {
 fn nativeArity(method: str) -> u32 {
   if (method.len>=18 && method[0]==65 && named(method,"AsyncFromSync.next AsyncFromSync.return AsyncFromSync.throw")) return 1;
   if (eq(method,"TypedArray.length")) return 0;
+  if (method.len>11 && method[0]==84 && eq(method[..11],"TypedArray.")) return 1;
   if (eq(method,"JSON.parse")) return 2;
   if (method.len > 5 && method[0] == 73 && eq(method[..5],"Intl.")) {
     if (eq(method,"Intl.compare") || eq(method,"Intl.selectRange")) return 2;
@@ -8218,10 +8223,30 @@ fn flatten(vm: &mut VM, source: Value, n: usize, dest: Value, offset: usize,
   return .Ok(offset);
 }
 
-fn walkArray(vm: &mut VM, method: str, obj: Value, first: Value, second: Value, argc: usize) -> Result<Value,AllocError> {
-  n := try indexedLength(vm,obj);
+// A direct one-parameter arrow containing just a strict comparison with
+// a numeric literal cannot execute user code. Preserve the instruction
+// budget and reenter ordinary calls before any debugger or service event.
+fn numericPredicate(vm: &VM, callback: Value) -> Option<Instruction> {
+  if (callback.tag!=.Function || vm.isProxy(callback) || vm.depth>=vm.callLimit ||
+      vm.debugChecked || vm.instructionObserver!=nullptr || vm.profileMask!=0) return .None;
+  obj:=&vm.objects.asSlice()[callback.id];
+  if (obj.function==NO_NODE || obj.classBody.tag==.Null) return .None;
+  f:=vm.program.functions()[obj.function];
+  if (!f.arrow || !f.directArgs || f.params!=1 || f.end!=f.start+3 ||
+      (f.flags & (ast.GENERATOR | ast.ASYNC | WAITING))!=0) return .None;
+  code:=vm.program.instructions.asSlice();
+  load:=code[f.start];
+  cmp:=code[f.start+1];
+  if (load.op!=.Load || load.x!=0 || load.y!=0 || cmp.op!=.Binary || cmp.x!=0 || cmp.y==0 ||
+      (cmp.mode!=tok.TOK_STRICT_EQ && cmp.mode!=tok.TOK_STRICT_NEQ) ||
+      vm.program.constants()[cmp.y-1].tag!=.Number || code[f.start+2].op!=.Return) return .None;
+  return .Some(cmp);
+}
+
+fn walkArray(vm: &mut VM, method: str, obj: Value, first: Value, second: Value, argc: usize, view: bool) -> Result<Value,AllocError> {
+  n := view ? vm.size(obj) : try indexedLength(vm,obj);
   if (vm.fault != .None) return .Ok(undefined());
-  if (n > DENSE_LIMIT) return .Ok(vm.fail(.RangeError));
+  if (!view && n > DENSE_LIMIT) return .Ok(vm.fail(.RangeError));
   flat := eq(method,"flat");
   if (!flat && first.tag != .Function && !(first.tag == .Native && nativeCallable(vm,first)))
     return .Ok(vm.fail(.TypeError));
@@ -8253,9 +8278,30 @@ fn walkArray(vm: &mut VM, method: str, obj: Value, first: Value, second: Value, 
   if (findIndex) result = number(-1);
   if (eq(method, "every") || eq(method, "some")) result = boolean(eq(method, "every"));
   initialized := argc >= 2;
-  for (offset: usize = 0; offset < n; offset++) {
+  offset: usize = 0;
+  if (view && (find || findIndex || eq(method,"every") || eq(method,"some"))) {
+    if let .Some(cmp)=numericPredicate(vm,first) {
+      expected:=vm.program.constants()[cmp.y-1].number;
+      every:=eq(method,"every");
+      negate:=(cmp.mode==tok.TOK_STRICT_NEQ)!=every;
+      budget:=vm.limit;
+      if ((vm.interrupt!=nullptr || vm.service!=nullptr) && vm.interruptAfter<budget) budget=vm.interruptAfter;
+      while (offset<n && vm.steps<budget && budget-vm.steps>=3) {
+        i:=reverse ? n-1-offset : offset;
+        value:=vm.valueAt(obj,i);
+        vm.steps+=3;
+        offset++;
+        if ((value.tag==.Number && value.number==expected)!=negate) {
+          if (find) return .Ok(value);
+          if (findIndex) return .Ok(number((f64)i));
+          return .Ok(boolean(!every));
+        }
+      }
+    }
+  }
+  for (;offset < n;offset++) {
     i := reverse ? n-1-offset : offset;
-    v := find || findIndex ? try read(vm,obj,number((f64)i),false) : try arrayValue(vm,obj,i);
+    v := view ? vm.valueAt(obj,i) : find || findIndex ? try read(vm,obj,number((f64)i),false) : try arrayValue(vm,obj,i);
     if (vm.fault != .None) return .Ok(undefined());
     if (v.tag == .Hole) continue;
     if (reduce && !initialized) { result = v; initialized = true; continue; }
@@ -8283,6 +8329,28 @@ fn walkArray(vm: &mut VM, method: str, obj: Value, first: Value, second: Value, 
   return .Ok(result);
 }
 
+
+fn typedVisitName(key: str,full: bool) -> str<'static> {
+  methods: [9]str={"TypedArray.every","TypedArray.some","TypedArray.find","TypedArray.findIndex",
+                  "TypedArray.findLast","TypedArray.findLastIndex","TypedArray.forEach",
+                  "TypedArray.reduce","TypedArray.reduceRight"};
+  for (i: usize=0;i<9;i++) {
+    method:=methods[i];
+    if (eq(key,method[11..])) return full ? method : method[11..];
+  }
+  return "";
+}
+
+impl VM {
+  // Install ordinary native functions. A callback can re-enter the host,
+  // so run it only after the host borrow used to install this method ends.
+  pub fn typedVisitor(self: &mut Self,key: Value) -> Result<Value,AllocError> {
+    method:=typedVisitName(self.asText(key),true);
+    if (method.len==0) return .Ok(self.fail(.TypeError));
+    id:=try self.program.strings.intern(method);
+    return .Ok(item(.Native,id));
+  }
+}
 
 fn arraySet(vm: &mut VM, obj: Value, key: Value, v: Value) -> Result<bool,AllocError> {
   if (vm.isProxy(obj)) return proxyWrite(vm,obj,key,obj,v);
@@ -8543,7 +8611,7 @@ fn arrayMethod(vm: &mut VM, method: str, obj: Value, args: usize, argc: usize) -
   if (eq(method,"join")) return arrayLikeMethod(vm,method,obj,args,argc);
   if (eq(method,"indexOf") || eq(method,"lastIndexOf") || eq(method,"includes"))
     return arraySearch(vm,obj,method,first,second,argc);
-  return walkArray(vm,method,obj,first,second,argc);
+  return walkArray(vm,method,obj,first,second,argc,false);
 }
 
 // Read traps through ordinary property lookup. The handler can itself be
@@ -10756,6 +10824,13 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     if (construct || vm.viewKind(receiver) >= typed.DATA_VIEW) return .Ok(vm.fail(.TypeError));
     return .Ok(number((f64)vm.len(receiver)));
   }
+  if (label.len>11 && label[0]==84 && eq(label[..11],"TypedArray.")) {
+    if (construct || vm.viewKind(receiver)>=typed.DATA_VIEW || !vm.viewInBounds(receiver)) return .Ok(vm.fail(.TypeError));
+    fnValue:=vm.arg(args,argc,0);
+    arg:=vm.arg(args,argc,1);
+    method:=typedVisitName(label[11..],false);
+    return walkArray(vm,method,receiver,fnValue,arg,argc,true);
+  }
   if (eq(label,"Function")) return dynamicFunction(vm,callee,args,argc,construct);
   if (eq(label,"eval")) {
     if (construct) return .Ok(vm.fail(.TypeError));
@@ -11361,7 +11436,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   if (eq(method,"push") || eq(method,"join")) return arrayLikeMethod(vm,method,receiver,args,argc);
   if (named(method,"shift unshift splice pop")) return spliceIndexed(vm,receiver,method,args,argc);
   if (named(method,"map forEach reduce reduceRight filter some every find findIndex findLast findLastIndex flat flatMap"))
-    return walkArray(vm,method,receiver,first,second,argc);
+    return walkArray(vm,method,receiver,first,second,argc,false);
   if (receiver.tag == .String) return stringMethod(vm, method, receiver, first, second);
   x := first.number;
   if (eq(method,"isNaN") || eq(method,"isFinite")) {
