@@ -174,7 +174,7 @@ export class JsHost {
     };
     const read = (ptr, length) => decoder.decode(new Uint8Array(this.guest.memory.buffer, ptr, length));
     this.imports = {
-      sqrt:Math.sqrt, cbrt:Math.cbrt, sin:Math.sin, cos:Math.cos, atan2:Math.atan2, pow:Math.pow,
+      floor:Math.floor, sqrt:Math.sqrt, cbrt:Math.cbrt, sin:Math.sin, cos:Math.cos, atan2:Math.atan2, pow:Math.pow,
       silkui_take: (ptr, length) => {
         if (length !== calls.length) return 0;
         new Uint8Array(this.guest.memory.buffer, ptr, length).set(calls.bytes.subarray(0, length));
