@@ -113,6 +113,35 @@ const bytes=original.createCachedData()
 assert.equal(new Script('40+3',{cachedData:bytes}).cachedDataRejected,true)
 assert.equal(new Script('40+2',{cachedData:bytes}).cachedDataRejected,false)
 assert.equal(compileFunction('return x+1',['x'])(41),42)
+globalThis.inspectorProto={base:30}
+const child=Object.create(inspectorProto)
+child.n=5
+const grandchild=Object.create(child)
+grandchild.n=7
+const prototypeRef=(await promised.post('Runtime.evaluate',{expression:'inspectorProto'})).result
+const group='query-test'
+const instances=await promised.post('Runtime.queryObjects',{prototypeObjectId:prototypeRef.objectId,objectGroup:group})
+const sum=await promised.post('Runtime.callFunctionOn',{objectId:instances.objects.objectId,functionDeclaration:'function(){return this.reduce((sum,v)=>sum+v.n,0)}'})
+assert.equal(sum.result.value,12)
+await promised.post('Runtime.releaseObjectGroup',{objectGroup:group})
+const chunks=[]
+let finished=0
+session.on('HeapProfiler.addHeapSnapshotChunk',({params})=>chunks.push(params.chunk))
+session.on('HeapProfiler.reportHeapSnapshotProgress',({params})=>{
+  if(params.finished)finished=params.done
+})
+session.post('HeapProfiler.enable')
+session.post('HeapProfiler.takeHeapSnapshot',{reportProgress:true})
+assert.ok(chunks.length>1)
+assert.ok(chunks.every(chunk=>chunk.length<=65536))
+const heapText=chunks.join('')
+assert.equal(heapText.length,finished)
+const heapData=JSON.parse(heapText)
+const {node_count,edge_count,meta}=heapData.snapshot
+assert.ok(node_count>0&&edge_count>0)
+assert.equal(heapData.nodes.length,node_count*meta.node_fields.length)
+assert.equal(heapData.edges.length,edge_count*meta.edge_fields.length)
+session.post('HeapProfiler.disable')
 promised.disconnect()
 session.disconnect()
 console.log('local session passed')
