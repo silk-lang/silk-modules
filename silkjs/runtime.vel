@@ -36,7 +36,8 @@ import date_parse
 import std.mem.ops { replace, take }
 import big as integers
 import bigint_coercions as bigCoerce
-import bytecode { SCRIPT_DECLARATION, Follow, WAITING, Waiting, compileWaiting, METHOD, ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
+import debug_control { Session as DebugSession, Pause as DebugPause, Handle as DebugHandle, Action as DebugAction, Activation as DebugActivation }
+import bytecode { INSPECTABLE, DEBUG_FRAME, SCRIPT_DECLARATION, Follow, WAITING, Waiting, compileWaiting, METHOD, ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
 import value { Strings, Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import json_parse as json
 import parser { Parser, parse }
@@ -329,6 +330,11 @@ pub owned struct VM {
   // context only for the duration of the profiled call.
   pub instructionObserver: *fn(usize,&VM,&FunctionCode,u32,usize),
   pub reportingAllocationFailure: bool,
+  controls: Vec<DebugSession>,
+  debugContext: usize,
+  debugNotify: *fn(usize,&mut VM,DebugPause) -> DebugAction,
+  pub debugPoll: *fn(usize,&mut VM) -> bool,
+  effectRejected: bool,
   debugChecked: bool,
   debugScope: Value,
   debugBoundary: usize,
@@ -453,7 +459,7 @@ impl VM {
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
       .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .templates = Vec<Value>.new(a),
-      .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
+      .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
   }
   pub fn output(self: &Self) -> str { return self.log.asStr(); }
@@ -3837,6 +3843,102 @@ pub struct DebugResult {
   pub rejected: bool,
 }
 
+fn location(vm: &VM, frame: &Frame, slot: u32) -> usize;
+impl VM {
+  // The VM owns the frame table. Callbacks borrow the VM synchronously.
+  pub fn installDebugger(self: &mut Self,context: usize,
+      notify: *fn(usize,&mut VM,DebugPause) -> DebugAction) -> Result<bool,AllocError> {
+    if (self.depth!=0) return .Ok(false);
+    if (self.controls.isEmpty()) try self.controls.push((DebugSession){.breakpoint=NO_NODE});
+    self.debugContext=context;
+    self.debugNotify=notify;
+    return .Ok(true);
+  }
+  pub fn pauseNext(self: &mut Self) {
+    if (!self.controls.isEmpty()) self.controls.asMutSlice()[0].requested=true;
+  }
+  pub fn pauseExceptions(self: &mut Self,enabled: bool,onlyUncaught: bool) {
+    if (self.controls.isEmpty()) return;
+    session:=&mut self.controls.asMutSlice()[0];
+    session.exceptions=enabled;
+    session.onlyUncaught=onlyUncaught;
+  }
+  pub fn debugBreakpoint(self: &mut Self,pc: u32) -> bool {
+    if (self.controls.isEmpty()) return false;
+    code:=self.program.code();
+    if (pc!=NO_NODE && (pc>=code.len || code[pc].op!=.Debug || (code[pc].mode&8)==0)) return false;
+    self.controls.asMutSlice()[0].breakpoint=pc;
+    return true;
+  }
+  pub fn compileInspectable(self: &mut Self,parsed: &Parser) -> Result<Value,AllocError> {
+    return self.compileDebug(parsed,INSPECTABLE,0);
+  }
+  pub fn pausedFrame(self: &Self,index: usize) -> Option<DebugHandle> {
+    if (self.controls.isEmpty()) return .None;
+    return self.controls.asSlice()[0].frame(index);
+  }
+  pub fn evaluateFrame(self: &mut Self,handle: DebugHandle,source: str,checked: bool) -> Result<DebugResult,AllocError> {
+    if (self.controls.isEmpty()) return .Err(.InvalidLayout);
+    frame:=match self.controls.asSlice()[0].activation(handle) {
+      .Some(v)=>v,_=>{return .Err(.InvalidLayout);}
+    };
+    if (frame.environment>=self.frames.len()) return .Err(.InvalidLayout);
+    input:=try ByteBuf.fromStr(self.a,source);
+    parsed:=match parse(self.a,input.asStr(),tok.LexicalContext.script()) {
+      .Ok(p)=>p,_=>{ return .Ok({undefined(),RuntimeError.SyntaxError,false}); }
+    };
+    hidden:=Vec<u32>.new(self.a);
+    pool:=self.program.constants();
+    end:=(u32)pool[frame.table].number;
+    for (i:=frame.table+1;i<end;i+=3) {
+      slot:=(u32)pool[i+1].number&0x3fffffffU;
+      hops:=(usize)pool[i+2].number;
+      env:=frame.environment;
+      while (hops!=0) { env=self.frames.asSlice()[env].parent;hops--; }
+      target:=&self.frames.asSlice()[env];
+      if (slot>=target.slots || self.locals.asSlice()[location(self,target,slot)].tag==.Uninitialized) try hidden.push(i);
+    }
+    outer:=try self.program.debugBindings(frame.table,hidden.asSlice());
+    routine:=try self.program.appendEvaluation(&parsed,NO_NODE,0,outer);
+    self.pinnedStrings=self.program.strings.count();
+    closure:=try self.make(.Function);
+    self.objects.asMutSlice()[closure.id].function=routine;
+    self.objects.asMutSlice()[closure.id].base=frame.environment;
+    self.frames.asMutSlice()[frame.environment].retained=true;
+    empty: &[Value]={};
+    return self.debugCall(closure,frame.receiver,empty,checked);
+  }
+}
+
+fn debugPoint(vm: &mut VM,pc: u32,mode: i32,table: u32,environment: usize,receiver: Value) -> bool {
+  if (vm.controls.isEmpty() || vm.debugNotify==nullptr || vm.controls.asSlice()[0].paused || vm.debugChecked) return true;
+  context:=vm.debugContext;
+  if (vm.debugPoll!=nullptr && vm.debugPoll(context,vm)) return false;
+  depth:=vm.depth;
+  active: DebugActivation={environment,table,pc,receiver,true};
+  session:=&mut vm.controls.asMutSlice()[0];
+  session.stack[depth]=active;
+  reason:=match session.stop(depth,pc,mode,vm.handlers.len()!=0) { .Some(r)=>r,_=>{return true;} };
+  session.paused=true;
+  session.requested=false;
+  session.epoch++;
+  session.depth=depth;
+  frame: DebugHandle={session.epoch,depth};
+  thrown:=reason==.Exception ? vm.peek(0) : undefined();
+  stop: DebugPause={frame,reason,pc,vm.offset,thrown};
+  action:=vm.debugNotify(context,vm,stop);
+  current:=&mut vm.controls.asMutSlice()[0];
+  current.paused=false;
+  current.step=action;
+  current.stepDepth=depth;
+  return action!=.Terminate;
+}
+
+fn rejectEffect(vm: &mut VM) -> Value {
+  vm.effectRejected=true;
+  return vm.fail(.Terminated);
+}
+
 fn writableDebugTarget(vm: &VM,v: Value) -> bool {
   if ((v.tag!=.Object && v.tag!=.Array) || v.id<vm.debugBoundary) return false;
   o:=&vm.objects.asSlice()[v.id];
@@ -3905,12 +4007,12 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   }
   if (vm.debugChecked) {
     if (callee.tag==.Native) {
-      if (!allowedNative(vm,callee,receiver)) return .Ok(vm.fail(.Terminated));
+      if (!allowedNative(vm,callee,receiver)) return .Ok(rejectEffect(vm));
     } else {
-      if (nativeKind(vm,callee) || vm.isProxy(callee)) return .Ok(vm.fail(.Terminated));
+      if (nativeKind(vm,callee) || vm.isProxy(callee)) return .Ok(rejectEffect(vm));
       routine:=vm.objects.asSlice()[callee.id].function;
       if (routine!=NO_NODE && (vm.program.functions()[routine].flags&(ast.ASYNC|ast.GENERATOR|SCRIPT_DECLARATION))!=0)
-        return .Ok(vm.fail(.Terminated));
+        return .Ok(rejectEffect(vm));
     }
   }
   vm.depth++;
@@ -5575,7 +5677,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         // A nested call can already have advanced the poll deadline.
         checkAt = vm.interruptAfter < vm.limit ? vm.interruptAfter : vm.limit;
       }
-      if (vm.debugChecked && !allowedInstruction(vm,pc,local.receiver)) return .Ok(vm.fail(.Terminated));
+      if (vm.debugChecked && !allowedInstruction(vm,pc,local.receiver)) return .Ok(rejectEffect(vm));
       if (observer!=nullptr) observer(vm.observerContext,vm,f,pc,vm.depth);
     }
     vm.steps++;
@@ -6360,6 +6462,10 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         continue;
       }
     } else if (op == Op.Debug) {
+      if ((mode&8)!=0) {
+        if (!debugPoint(vm,pc-1,mode,x,environment,local.receiver)) return .Ok(vm.fail(.Terminated));
+        continue;
+      }
       source := inst.source;
       hook := vm.debugChecked ? undefined() : try vm.globalValue("__silkDebug");
       if (hook.tag == .Function) {
@@ -7609,7 +7715,7 @@ fn proxyTarget(vm: &VM, object: Value) -> Value {
 }
 
 fn trap(vm: &mut VM, object: Value, name: str, extra: &[Value]) -> Result<Option<Value>,AllocError> {
-  if (vm.debugChecked) return .Ok(.Some(vm.fail(.Terminated)));
+  if (vm.debugChecked) return .Ok(.Some(rejectEffect(vm)));
   if ((vm.objects.asSlice()[object.id].kind & PROXY_REVOKED)!=0) return .Ok(.Some(vm.fail(.TypeError)));
   handler := vm.list(object.id).asSlice()[0];
   target := proxyTarget(vm,object);
@@ -8764,7 +8870,7 @@ fn dateOrdinary(vm: &mut VM, object: Value, stringFirst: bool) -> Result<Value,A
 }
 
 fn toPrimitiveHint(vm: &mut VM, value: Value, hint: str) -> Result<Value,AllocError> {
-  if (vm.debugChecked && reference(value)) return .Ok(vm.fail(.Terminated));
+  if (vm.debugChecked && reference(value)) return .Ok(rejectEffect(vm));
   if (!reference(value)) return .Ok(value);
   method := try read(vm,value,item(.Symbol,NO_NODE-13),false);
   if (vm.fault != .None) return .Ok(undefined());
@@ -10213,6 +10319,7 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
   oldStrict := vm.strict;
   vm.strict = (f.flags & ast.STRICT) != 0;
   outcome := instructions(vm, f, frame, local, handlerBase, resourceBase);
+  if ((f.flags&DEBUG_FRAME)!=0 && !vm.controls.isEmpty()) vm.controls.asMutSlice()[0].stack[vm.depth].live=false;
   vm.strict = oldStrict;
   vm.handlers.truncate(handlerBase);
   result := match outcome {
@@ -12007,6 +12114,7 @@ impl VM {
     self.message=undefined();
     self.uncatchable=false;
     self.debugBoundary=self.objects.len();
+    self.effectRejected=false;
     self.debugChecked=restricted;
     // Temporarily avoid recycled IDs so a fresh receiver is identified
     // by one comparison, independently of holes from earlier collections.
@@ -12029,7 +12137,7 @@ impl VM {
     self.completion=oldCompletion;
     self.pendingOwner=owner;
     value:=try result;
-    reply: DebugResult={error==.Exception ? exception : value,error,restricted && error==.Terminated};
+    reply: DebugResult={error==.Exception ? exception : value,error,restricted && self.effectRejected && error==.Terminated};
     return .Ok(reply);
   }
 
