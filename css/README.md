@@ -99,7 +99,12 @@ channels as zero and preserves the missing bits for analogous components.
 For example, HSL saturation corresponds to LCH chroma. Mixing borrows a
 powerless hue after conversion and preserves an explicitly supplied hue
 when the color already uses the interpolation space. Use `toSrgb` at display time for the CSS
-Color 4 local MINDE gamut mapping. See the [numerical checks](space_tests.vel).
+Color 4 local MINDE gamut mapping. `channelNames(space)` returns one ASCII
+channel name per byte in authored order. Use `interpolationMethod` with a
+`css.style_cursor.Cursor` and an `Interpolation.absent()` output. It returns
+`.Some(true)` after consuming a valid method, `.Some(false)` when absent and
+`.None` on malformed input. The cursor and output stay unchanged on failure.
+See the [numerical and parser checks](space_tests.vel).
 
 ## Nested rules
 
@@ -297,7 +302,8 @@ for a block's custom, pending, unit and token values. The VCS1 bytes
 retain tokens. To avoid parsing a contextual color on every change, call
 `ColorProgram.compile(value.text, ops)` once, then `evaluate(current)` for
 each new current color. The program borrows only its operation array and
-folds constant mixes. `evaluateWithPalette` takes the host's colors indexed
+folds constant mixes. `program.copy(storage)` creates an independent program
+in caller-provided space. `evaluateWithPalette` takes the host's colors indexed
 by `SystemColor`. Relative color channel expressions can use up to 64
 instructions each. Direct parsing tries 24 operations for short inputs and supports up to 272 operations. Compiled
 programs use caller storage. `encode` and `decode` use the Vel-specific
