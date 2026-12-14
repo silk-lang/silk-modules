@@ -194,3 +194,10 @@ Use `ctx.matchElementRecorded(sel, path, &mut trace)` with a zero-initialized
 fails. It combines reads on each of up to eight nodes without allocating.
 If `trace.watchOverflow` is set, use the aggregate `trace.reads` for
 conservative invalidation across the tree.
+
+For shadow trees, assign each host a nonzero `node` ID. Set each member's
+`containingHost` to its immediate host and leave document nodes at zero.
+Set `MatchContext.shadowHost` to the active host. Pass the entire root-to-node
+path, including enclosing hosts. Ordinary combinators stop at the current host.
+`:host()` evaluates the host in its containing tree and `:host-context()`
+can also visit ancestors. Both share the caller's work budget.
