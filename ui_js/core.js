@@ -409,8 +409,8 @@ export class Node {
   }
   getBoundingClientRect() { const r = geometry(this); return new DOMRect(r[0],r[1],r[2],r[3]); }
   getClientRects() { return this.isConnected ? [this.getBoundingClientRect()] : []; }
-  get offsetWidth() { return geometry(this)[2]; }
-  get offsetHeight() { return geometry(this)[3]; }
+  get offsetWidth() { const row = geometry(this); return row.length > 8 ? row[8] : row[2]; }
+  get offsetHeight() { const row = geometry(this); return row.length > 9 ? row[9] : row[3]; }
   get clientLeft() { return cssNumber(this,"border-left-width"); }
   get clientTop() { return cssNumber(this,"border-top-width"); }
   get clientWidth() { return this.offsetWidth - this.clientLeft - cssNumber(this,"border-right-width"); }
@@ -897,8 +897,7 @@ function pixels(node, value) {
 function cssNumber(node, name) { return pixels(node, raw(node, name)) || 0; }
 function resolved(node, name) {
   if (name === "width" || name === "height") {
-    const rect = node.getBoundingClientRect();
-    let used = name === "width" ? rect.width : rect.height;
+    let used = name === "width" ? node.offsetWidth : node.offsetHeight;
     if (raw(node, "box-sizing") !== "border-box") {
       const pair = name === "width" ? ["left","right"] : ["top","bottom"];
       for (const edge of pair) {
@@ -977,89 +976,230 @@ export function elementFromPoint(x, y) {
 
 export function activeElement() { return focused; }
 let observers = [];
-function borderBox(node) {
-  const box = node.getBoundingClientRect();
-  const width = node.clientWidth - cssNumber(node,"padding-left") - cssNumber(node,"padding-right");
-  const height = node.clientHeight - cssNumber(node,"padding-top") - cssNumber(node,"padding-bottom");
-  return {
-    target: node, contentRect: new DOMRect(0,0,width,height),
-    borderBoxSize: [{ inlineSize: box.width, blockSize: box.height }],
-    contentBoxSize: [{ inlineSize: width, blockSize: height }],
-  };
-}
-function intersection(node, root) {
-  const box = node.getBoundingClientRect();
-  const clip = root ? root.getBoundingClientRect() : new DOMRect(0,0,innerWidth,innerHeight);
-  let left = Math.max(box.left,clip.left);
-  let top = Math.max(box.top,clip.top);
-  let right = Math.min(box.right,clip.right);
-  let bottom = Math.min(box.bottom,clip.bottom);
-  for (let ancestor = node.parentNode; ancestor && ancestor !== root; ancestor = ancestor.parentNode) {
-    const row = geometry(ancestor);
-    if (row[6] || row[7]) {
-      left = Math.max(left,row[0]); top = Math.max(top,row[1]);
-      right = Math.min(right,row[0]+row[2]); bottom = Math.min(bottom,row[1]+row[3]);
-    }
+let nextObserver = 0;
+const observerById = {};
+function margins(input, label) {
+  const parts = String(input == null ? "0px" : input).trim().split(/\s+/);
+  if (!parts.length || parts.length > 4) throw new SyntaxError("invalid " + label);
+  const values = [], names = [];
+  let bits = 0;
+  for (let side = 0; side < 4; side++) {
+    const token = parts[side < parts.length ? side : side === 3 && parts.length > 1 ? 1 : 0];
+    const m = /^(-?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(token);
+    if (!m || (!m[2] && +m[1] !== 0)) throw new SyntaxError(label + " requires px or %");
+    if (m[2] === "%") bits |= 1 << side;
+    const value = Number(m[1]);
+    values.push(value);
+    names.push(value + (m[2] === "%" ? "%" : "px"));
   }
-  const visible = right >= left && bottom >= top && node.isConnected;
+  return { values, bits, text: names.join(" ") };
+}
+function expanded(rect, margin) {
+  const v = margin.values, bits = margin.bits;
+  const top = v[0] * (bits & 1 ? rect.height / 100 : 1);
+  const right = v[1] * (bits & 2 ? rect.width / 100 : 1);
+  const bottom = v[2] * (bits & 4 ? rect.height / 100 : 1);
+  const left = v[3] * (bits & 8 ? rect.width / 100 : 1);
+  return new DOMRect(rect.left-left,rect.top-top,rect.width+left+right,rect.height+top+bottom);
+}
+function ratioScale() {
+  const scale = globalThis.devicePixelRatio;
+  return scale > 0 ? scale : 1;
+}
+function observerNode(target) {
+  if (target && typeof target.nodeId === "number") return target;
+  if (target && target.node && typeof target.node.nodeId === "number") return target.node;
+  throw new TypeError("expected an element");
+}
+function observerSize(width,height) { return [{inlineSize:width,blockSize:height}]; }
+export class IntersectionObserverEntry {
+  constructor(init) { Object.assign(this,init); }
+}
+export class ResizeObserverEntry {
+  constructor(init) { Object.assign(this,init); }
+}
+// The browser and Node adapters expose rectangles directly. In the Vel
+// host the same tests run in silkui.observers over the live layout cache.
+function resizeEntry(t) {
+  const node = t.node;
+  const x = cssNumber(node,"padding-left"), y = cssNumber(node,"padding-top");
+  const width = Math.max(0,node.clientWidth - x - cssNumber(node,"padding-right"));
+  const height = Math.max(0,node.clientHeight - y - cssNumber(node,"padding-bottom"));
+  const vertical = /^(vertical|sideways)/.test(raw(node,"writing-mode"));
+  const w = vertical ? height : width, h = vertical ? width : height;
+  const scale = ratioScale();
+  const entry = new ResizeObserverEntry({
+    target:t.target,contentRect:new DOMRect(x,y,width,height),
+    borderBoxSize:vertical ? observerSize(node.offsetHeight,node.offsetWidth) : observerSize(node.offsetWidth,node.offsetHeight),
+    contentBoxSize:observerSize(w,h),
+    devicePixelContentBoxSize:observerSize(Math.round(w*scale),Math.round(h*scale))
+  });
+  const size = t.kind === 2 ? entry.borderBoxSize[0] : t.kind === 3 ? entry.devicePixelContentBoxSize[0] : entry.contentBoxSize[0];
+  const old = t.previous;
+  t.previous = size;
+  return !old || size.inlineSize !== old.inlineSize || size.blockSize !== old.blockSize ? entry : null;
+}
+function clipBox(node) {
+  const b = node.getBoundingClientRect();
+  const row = geometry(node);
+  const x = row[6] || /^(auto|scroll|overlay|hidden|clip)$/.test(raw(node,"overflow-x"));
+  const y = row[7] || /^(auto|scroll|overlay|hidden|clip)$/.test(raw(node,"overflow-y"));
+  const rect = x || y ? new DOMRect(b.left+node.clientLeft,b.top+node.clientTop,node.clientWidth,node.clientHeight) : b;
+  return {x,y,rect,scrolls:row[6] || row[7] || /^(auto|scroll|overlay)$/.test(raw(node,"overflow"))};
+}
+function intersectionEntry(t, observer) {
+  const node = t.node, root = observer.root ? observerNode(observer.root) : null;
+  const box = node.getBoundingClientRect();
+  const clip = expanded(root ? clipBox(root).rect : new DOMRect(0,0,innerWidth,innerHeight),observer._margin);
+  let left = Math.max(box.left,clip.left), top = Math.max(box.top,clip.top);
+  let right = Math.min(box.right,clip.right), bottom = Math.min(box.bottom,clip.bottom);
+  let ancestor = node.parentNode;
+  while (ancestor && ancestor !== root) {
+    const limit = clipBox(ancestor);
+    const r = limit.scrolls ? expanded(limit.rect,observer._scroll) : limit.rect;
+    if (limit.x) { left = Math.max(left,r.left); right = Math.min(right,r.right); }
+    if (limit.y) { top = Math.max(top,r.top); bottom = Math.min(bottom,r.bottom); }
+    ancestor = ancestor.parentNode;
+  }
+  const visible = right >= left && bottom >= top && node.isConnected && (!root || ancestor === root);
   const rect = visible ? new DOMRect(left,top,right-left,bottom-top) : new DOMRect(0,0,0,0);
   const area = box.width * box.height;
-  return { target: node, time: performance.now(), rootBounds: clip, boundingClientRect: box,
-    intersectionRect: rect, isIntersecting: visible,
-    intersectionRatio: area > 0 ? rect.width * rect.height / area : visible ? 1 : 0 };
+  const ratio = area > 0 ? Math.min(1,rect.width * rect.height / area) : visible ? 1 : 0;
+  const old = t.previous;
+  if (old && old.isIntersecting === visible &&
+      !observer.thresholds.some(r => (old.intersectionRatio >= r) !== (ratio >= r))) return null;
+  t.previous = new IntersectionObserverEntry({
+    target:t.target,time:performance.now(),rootBounds:clip,boundingClientRect:box,
+    intersectionRect:rect,isIntersecting:visible,intersectionRatio:ratio
+  });
+  return t.previous;
 }
-function observe(observer, node) {
-  if (!observers.includes(observer)) observers.push(observer);
-  if (!observer.targets.some(t => t.node === node)) observer.targets.push({node, previous: null});
+function register(observer,callback) {
+  if (typeof callback !== "function") throw new TypeError("observer requires a callback");
+  observer.callback = callback;
+  observer._id = ++nextObserver;
+  observer.targets = [];
+  observer._byNode = {};
+  observer._records = [];
 }
-function unobserve(observer, node) {
-  observer.targets = observer.targets.filter(t => t.node !== node);
-  if (observer.targets.length === 0) observer.disconnect();
+function observe(observer,target,kind) {
+  const node = observerNode(target), id = node.nodeId;
+  let existing = observer._byNode[id];
+  if (existing && existing.kind === kind) {
+    if (kind) existing.target = target;
+    return;
+  }
+  if (existing && kind) existing.target = target;
+  if (!observer.targets.length) {
+    observers.push(observer);
+    observerById[observer._id] = observer;
+    if (kind === 0 && host.nativeObservers) {
+      const m = observer._margin.values, s = observer._scroll.values;
+      native(120,observer._id,observer.root ? observerNode(observer.root).nodeId : 0,
+        m[0],m[1],m[2],m[3],observer._margin.bits | (observer._scroll.bits << 4),s[0],s[1],s[2],s[3]);
+      for (const threshold of observer.thresholds) native(121,observer._id,threshold);
+    }
+  }
+  if (!existing) {
+    existing = {node,target};
+    observer.targets.push(existing);
+    observer._byNode[id] = existing;
+  }
+  existing.kind = kind;
+  existing.previous = null;
+  if (host.nativeObservers) native(122,observer._id,id,kind);
+}
+function unobserve(observer,target) {
+  const id = observerNode(target).nodeId;
+  if (!observer._byNode[id]) return;
+  delete observer._byNode[id];
+  observer.targets = observer.targets.filter(t => t.node.nodeId !== id);
+  if (observer.targets.length === 0) disconnect(observer);
+  else if (host.nativeObservers) native(123,observer._id,id);
+}
+function disconnect(observer) {
+  if (!observerById[observer._id]) return;
+  if (host.nativeObservers) native(123,observer._id,0);
+  delete observerById[observer._id];
+  observers = observers.filter(o => o !== observer);
+  observer.targets = [];
+  observer._byNode = {};
 }
 export class IntersectionObserver {
-  constructor(callback, options = {}) {
-    this.callback = callback;
-    this.targets = [];
-    this.root = options.root || null;
-    this.thresholds = Array.isArray(options.threshold) ? options.threshold.slice() : [options.threshold || 0];
-    this.rootMargin = options.rootMargin || "0px 0px 0px 0px";
-    for (const t of this.thresholds) if (t < 0 || t > 1) throw new RangeError("invalid threshold");
+  constructor(callback,options = {}) {
+    register(this,callback);
+    this.root = options.root == null ? null : options.root;
+    if (this.root !== null) observerNode(this.root);
+    this._margin = margins(options.rootMargin,"rootMargin");
+    this._scroll = margins(options.scrollMargin,"scrollMargin");
+    const v = options.threshold == null ? 0 : options.threshold;
+    const levels = (Array.isArray(v) ? v : [v]).map(n => Number(n));
+    for (const t of levels) if (!(t >= 0 && t <= 1)) throw new RangeError("invalid threshold");
+    if (!levels.length) levels.push(0);
+    levels.sort((a,b) => a-b);
+    Object.defineProperties(this,{
+      thresholds:{value:Object.freeze(levels),enumerable:true},
+      rootMargin:{value:this._margin.text,enumerable:true},
+      scrollMargin:{value:this._scroll.text,enumerable:true},
+      trackVisibility:{value:false,enumerable:true},
+      delay:{value:0,enumerable:true}
+    });
   }
-  observe(node) { observe(this,node); }
-  unobserve(node) { unobserve(this,node); }
-  disconnect() { observers = observers.filter(o => o !== this); this.targets = []; }
-  takeRecords() {
-    const records = [];
-    for (const t of this.targets) {
-      const current = intersection(t.node,this.root);
-      const old = t.previous;
-      if (!old || current.isIntersecting !== old.isIntersecting ||
-          this.thresholds.some(r => (old.intersectionRatio >= r) !== (current.intersectionRatio >= r))) records.push(current);
-      t.previous = current;
-    }
-    return records;
-  }
+  observe(target) { observe(this,target,0); }
+  unobserve(target) { unobserve(this,target); }
+  disconnect() { disconnect(this); }
+  takeRecords() { const records = this._records; this._records = []; return records; }
 }
 export class ResizeObserver {
-  constructor(callback) { this.targets = []; this.callback = callback; }
-  observe(node) { observe(this,node); }
-  unobserve(node) { unobserve(this,node); }
-  disconnect() { observers = observers.filter(o => o !== this); this.targets = []; }
-  takeRecords() {
-    const records = [];
-    for (const t of this.targets) {
-      const next = borderBox(t.node);
-      if (!t.previous || next.contentRect.width !== t.previous.width || next.contentRect.height !== t.previous.height) records.push(next);
-      t.previous = next.contentRect;
-    }
-    return records;
+  constructor(callback) { register(this,callback); }
+  observe(target,options) {
+    const box = options && options.box != null ? options.box : "content-box";
+    const kind = box === "content-box" ? 1 : box === "border-box" ? 2 : box === "device-pixel-content-box" ? 3 : 0;
+    if (!kind) throw new TypeError("invalid ResizeObserver box");
+    observe(this,target,kind);
   }
+  unobserve(target) { unobserve(this,target); }
+  disconnect() { disconnect(this); }
+  takeRecords() { const records = this._records; this._records = []; return records; }
 }
+function recordRect(values,i) { return new DOMRect(values[i],values[i+1],values[i+2],values[i+3]); }
 host.observe = function () {
+  if (!observers.length) return;
+  if (host.nativeObservers) {
+    const a = native(124,innerWidth,innerHeight,ratioScale());
+    if (!a || !a.length) return;
+    for (let i=0;i<a.length;) {
+      const observer = observerById[a[i+1]];
+      const target = observer._byNode[a[i+2]].target;
+      if (a[i] === 1) {
+        observer._records.push(new IntersectionObserverEntry({
+          target,time:performance.now(),isIntersecting:!!a[i+3],intersectionRatio:a[i+4],
+          boundingClientRect:recordRect(a,i+5),intersectionRect:recordRect(a,i+9),rootBounds:recordRect(a,i+13)
+        }));
+        i+=17;
+      } else {
+        observer._records.push(new ResizeObserverEntry({
+          target,contentRect:recordRect(a,i+3),borderBoxSize:observerSize(a[i+7],a[i+8]),
+          contentBoxSize:observerSize(a[i+9],a[i+10]),devicePixelContentBoxSize:observerSize(a[i+11],a[i+12])
+        }));
+        i+=13;
+      }
+    }
+  } else {
+    for (const observer of observers) for (const t of observer.targets) {
+      const change = t.kind ? resizeEntry(t) : intersectionEntry(t,observer);
+      if (change) observer._records.push(change);
+    }
+  }
+  let failure;
   for (const observer of observers.slice()) {
     const changes = observer.takeRecords();
-    if (changes.length) observer.callback(changes, observer);
+    if (changes.length) {
+      try { observer.callback(changes,observer); }
+      catch (error) { if (!failure) failure = {error}; }
+    }
   }
+  if (failure) throw failure.error;
 };
 
 function textLeaves(start) {
