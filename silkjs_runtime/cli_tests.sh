@@ -76,6 +76,7 @@ for backend in direct llvm; do
         exit 1
       fi
     }
+    expect 'SilkJS assertion checks passed' builtins/assertions.cjs
     expect 'collections passed' collections.cjs
     expect 'invocation passed' invocation.cjs
     expect 'async passed' async.cjs
