@@ -76,6 +76,7 @@ for backend in direct llvm; do
         exit 1
       fi
     }
+    expect 'collections passed' collections.cjs
     if [[ "${SILKJS_PCRE2:-0}" == 1 ]]; then
       node semantics.cjs > "$work/expected"
       "$exe" semantics.cjs > "$work/actual"
