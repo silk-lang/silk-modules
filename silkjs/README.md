@@ -217,6 +217,20 @@ build/silkjs-module "$d/module_using_export.js" "$d/module_using_export_fixture.
 
 [Module tests](module_tests.vel) cover graph instantiation, cyclic imports, function hoisting, read-only live bindings, namespace and default imports, star re-exports, import errors, `import.meta.url`, immediate awaited dynamic imports and module-level synchronous disposal. Static source-phase imports fail before execution because this host has no source objects. Top-level await and `Promise.resolve` handle immediate values synchronously. Pending jobs, general promises, asynchronous disposal, full block-level cleanup, complete namespace descriptors, URL-based host resolution and code-cache workers are outside this subset. The module fixture check evaluates the upstream code-cache library graph directly. It does not execute the worker or code-cache driver.
 
+## Packed SilkJS bytecode
+
+[The QuickJS modules](quickjs/) inspect the original packed instruction format used by the pinned Silk engine. [Stack analysis](quickjs/analyze.vel) visits reachable instructions and reports the maximum stack depth, argument mutation and diagnostic location. Reuse a `StackScratch` across functions to avoid clearing the work tables on each pass.
+
+[Code validation](quickjs/validate.vel) checks every instruction boundary, frame index, fusion prefix and branch destination before tracking iterator markers, catch handlers and return addresses across reachable paths. The caller supplies frame and scope sizes. Separate checks are still needed for a complete serialized object graph, including atom, class and function ownership. The Vel interpreter executes its own instruction format.
+
+Run the [literal vector and metadata tests](quickjs_tests.vel) and check table generation from the pinned checkout.
+
+```sh
+vel --root silkjs --backend=direct -O3 --cfg allocChecks -o build/quickjs-tests silkjs/quickjs_tests.vel
+build/quickjs-tests
+python3 silkjs/quickjs/generate_opcodes.py --check
+```
+
 ## Locations and byte encoding
 
 - [ByteBuffer](byte_buffer.vel) keeps used bytes separate from writable capacity. Use `reserveFilling` to reserve a large allocation while initializing only the next writable region. Self-appends keep offsets valid across growth. Operand reads, writes and patches are little-endian.
