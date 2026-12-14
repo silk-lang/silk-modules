@@ -5,6 +5,7 @@ import typed
 import integer
 import comparison
 import for_in as walk
+import arguments as argsMap
 import generator { Handler, Resource, IterMode, Iterator, Activation, Stage, Action }
 import array_range as ranges { pos }
 import ecma_math as jsmath { SumPrecise }
@@ -180,7 +181,7 @@ owned struct Object {
   // These Values remain visible to the collector like array entries.
   elementSlot: u32,
   // Mutually exclusive according to the value tag. Functions use base
-  // for their enclosing frame. Arrays use the pair for mapped arguments,
+  // for their enclosing frame, weak tables for entry counts,
   // patterns for flags and lastIndex, views for byte offset and size,
   // and Date objects for the two halves of their numeric value.
   base: usize,
@@ -190,7 +191,7 @@ owned struct Object {
 // A mutable property table is needed only when script observes descriptors
 // or edits a builtin. Retain it for the lifetime of the realm.
 struct NativeFields { key: Link, object: u32 }
-struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, shadow: usize, slots: usize }
+struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, callee: u32, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
 enum Status : u8 { Pending, Evaluating, Completed, Failed }
 struct ModuleState { namespace: Value, meta: Value, state: Status, error: RuntimeError, thrown: Value }
@@ -213,6 +214,7 @@ pub owned struct VM {
   arrayPrototype: u32,
   arrayIteratorPrototype: u32,
   generatorPrototype: u32,
+  argumentsThrower: u32,
   protoKey: u32,
   objectPrototypeTable: u32,
   functionPrototypeTable: u32,
@@ -282,10 +284,9 @@ struct Provider<'a> {
 
 
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError>;
-// Date instances have no indexed storage. Use the same two words as array
-// argument mappings for the low and high halves of the clipped binary64.
+// Array descriptor flags and object kinds use separate tag spaces.
 const LOCKED_ARRAY: u8 = 128;
-const ARGUMENTS_ARRAY: u8 = 1;
+const ARGUMENTS_KIND: u8 = 245;
 // Descriptors are sparse. Ordinary arrays use only their dense element
 // vector. A defined index also has an attributes/accessor record in fields.
 const INDEXED_DESCRIPTORS: u8 = 2;
@@ -754,9 +755,7 @@ impl VM {
     if (obj.elementSlot == 0) return undefined();
     values := self.elementLists.asSlice()[obj.elementSlot-1].asSlice();
     if (index >= values.len) return undefined();
-    v := values[index];
-    if (index < obj.mapped && v.tag != .Hole) return self.locals.asSlice()[obj.base + index];
-    return v;
+    return values[index];
   }
   fn add(self: &mut Self, arr: Value, v: Value) -> Result<bool, AllocError> {
     return self.listMut(arr.id).push(v);
@@ -895,6 +894,12 @@ fn quote(out: &mut ByteBuf, s: str) -> Result<bool, AllocError> {
   return out.push(34);
 }
 
+fn fieldData(vm: &VM, field: Field) -> Value {
+  if (field.valueTag == .Binding && field.payload < vm.locals.len())
+    return vm.locals.asSlice()[field.payload];
+  return field.data();
+}
+
 fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Result<bool, AllocError> {
   if (level > 64 || out.len() > 16777216) return .Err(.Overflow);
   if (v.tag == .String) {
@@ -961,11 +966,13 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
     comma := false;
     for (i: usize = 0; i < fields.len; i++) {
       f := fields[i];
-      if (f.has(HIDDEN) || f.tag != .String || f.valueTag == .Undefined || f.valueTag == .Function || f.valueTag == .Symbol) continue;
+      if (f.has(HIDDEN) || f.tag != .String) continue;
+      data := fieldData(vm,f);
+      if (data.tag == .Undefined || data.tag == .Function || data.tag == .Symbol) continue;
       if (comma) try out.push(44);
       try quote(out, vm.program.strings.text(f.id));
       try out.push(58);
-      try append(vm, out, f.data(), true, level + 1);
+      try append(vm, out, data, true, level + 1);
       comma = true;
     }
     return out.push(125);
@@ -1516,8 +1523,7 @@ fn lookupParent(vm: &VM, object: Value) -> Value {
   proto := vm.objects.asSlice()[object.id].proto.value();
   if (proto.tag == .Native) return nativeFields(vm,proto);
   if (proto.tag != .Undefined) return proto;
-  if (object.tag == .Array && vm.arrayPrototype != 0 && object.id+1 != vm.arrayPrototype &&
-      (vm.objects.asSlice()[object.id].kind & ARGUMENTS_ARRAY) == 0)
+  if (object.tag == .Array && vm.arrayPrototype != 0 && object.id+1 != vm.arrayPrototype)
     return item(.Array,vm.arrayPrototype-1);
   if (object.tag == .Function && vm.functionPrototypeTable != 0)
     return item(.Object,vm.functionPrototypeTable-1);
@@ -1535,7 +1541,7 @@ inline fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -
         index := vm.fieldHints[key.id & 255];
         if (index < object.fields.len()) {
           field := &object.fields.asSlice()[index];
-          if (field.tag == .String && field.id == key.id && !field.accessor && !field.has(READ_ONLY)) {
+          if (field.tag == .String && field.id == key.id && !field.accessor && field.valueTag != .Binding && !field.has(READ_ONLY)) {
             vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[index].write(value);
             return .Ok(true);
           }
@@ -1742,10 +1748,6 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
       }
       if (idx >= dense) try elements.pushRepeated(item(.Hole,0),idx+1-dense);
       elements.asMutSlice()[idx] = value;
-      if (idx < vm.objects.asSlice()[obj.id].mapped) {
-        base := vm.objects.asSlice()[obj.id].base;
-        vm.locals.asMutSlice()[base + idx] = value;
-      }
       return .Ok(true);
     }
   }
@@ -1829,7 +1831,9 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
   } else if (field.has(READ_ONLY) || field.getter() != 0) {
     if (vm.strict) vm.fail(.TypeError);
     return .Ok(false);
-  } else field.write(value);
+  } else if (field.valueTag == .Binding && vm.objects.asSlice()[obj.id].kind == ARGUMENTS_KIND)
+    vm.locals.asMutSlice()[field.payload] = value;
+  else field.write(value);
   vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[idx] = field;
   return .Ok(true);
 }
@@ -2107,8 +2111,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (key.tag == .Symbol && key.id == TO_STRING_TAG) return vm.string("Array Iterator");
   }
   if (key.tag == .Symbol && key.id == ITERATOR &&
-      ((obj.tag == .Array && (vm.arrayPrototype == 0 ||
-        (vm.objects.asSlice()[obj.id].kind & ARGUMENTS_ARRAY) != 0)) || obj.tag == .String || vm.isView(obj))) {
+      ((obj.tag == .Array && vm.arrayPrototype == 0) || obj.tag == .String || vm.isView(obj))) {
     id := try vm.program.strings.intern("Array.values");
     return .Ok(item(.Native,id));
   }
@@ -2457,7 +2460,7 @@ fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
   base := vm.locals.len();
   frame := vm.frames.len();
   derived := (f.flags & (ast.CONSTRUCTOR | ast.DERIVED)) == (ast.CONSTRUCTOR | ast.DERIVED);
-  data: Frame = { parent, base, receiver, args, argc, false, 0, f.slots };
+  data: Frame = { parent, base, receiver, args, argc, false, callee.tag == .Function ? callee.id+1 : 0, 0, f.slots };
   if (derived) data.receiver.tag = .Uninitialized;
   // The caller keeps the frame snapshot on its own stack. Only push to
   // the VM pool if an instruction in this routine could retain the frame.
@@ -3275,6 +3278,69 @@ fn closeAbove(vm: &mut VM, base: usize, height: usize) -> Result<bool,AllocError
   return .Ok(true);
 }
 
+// The same thrower is used by every unmapped arguments object in a
+// realm, for both halves of the restricted callee accessor.
+fn argumentsThrower(vm: &mut VM) -> Result<u32,AllocError> {
+  if (vm.argumentsThrower != 0) return .Ok(vm.argumentsThrower);
+  label := try vm.program.strings.intern("Arguments.ThrowTypeError");
+  thrower := try vm.make(.Function);
+  vm.objects.asMutSlice()[thrower.id].function = NO_NODE;
+  vm.objects.asMutSlice()[thrower.id].proxy = link(item(.Native,label));
+  try vm.attachElements(thrower.id);
+  try vm.add(thrower,undefined());
+  name := try vm.string("name");
+  empty := try vm.string("");
+  try intrinsicField(vm,thrower,name,empty,HIDDEN|READ_ONLY|PERMANENT);
+  name = try vm.string("length");
+  try intrinsicField(vm,thrower,name,number(0),HIDDEN|READ_ONLY|PERMANENT);
+  vm.objects.asMutSlice()[thrower.id].sealed = true;
+  vm.argumentsThrower = thrower.id+1;
+  return .Ok(thrower.id+1);
+}
+
+// Mapped data fields refer directly to the formal cells. A deletion,
+// accessor conversion or non-writable definition severs only its own
+// mapping. Object length is an independent, configurable data property.
+fn makeArguments(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame) -> Result<Value,AllocError> {
+  mapped := (f.flags & (ast.STRICT | ast.COMPLEX_PARAMETERS)) == 0;
+  object := try vm.object(local.argc+3);
+  vm.objects.asMutSlice()[object.id].kind = ARGUMENTS_KIND;
+  for (i: usize = 0; i < local.argc; i++) {
+    key := try asString(vm,number((f64)i));
+    v := vm.arg(local.args,local.argc,i);
+    if (mapped && i < f.params) {
+      slot := argsMap.slot(vm.program.instructions.asSlice(),f,(u32)i);
+      if (slot != NO_NODE) {
+        if (local.base+slot >= NO_NODE) return .Err(.Overflow);
+        v = item(.Binding,(u32)(local.base+slot));
+        vm.frames.asMutSlice()[frame].retained = true;
+      }
+    }
+    entry: Field = { .tag = Tag.String, .id = key.id };
+    entry.write(v);
+    record := &mut vm.objects.asMutSlice()[object.id];
+    record.names |= 1ULL << (key.id & 63);
+    try record.fields.push(entry);
+  }
+  length := try vm.string("length");
+  try intrinsicField(vm,object,length,number((f64)local.argc),HIDDEN);
+  callee := try vm.string("callee");
+  if (mapped) {
+    value := local.callee == 0 ? undefined() : item(.Function,local.callee-1);
+    try intrinsicField(vm,object,callee,value,HIDDEN);
+  } else {
+    handle := try argumentsThrower(vm);
+    entry: Field = { .tag = Tag.String, .id = callee.id, .attributes = HIDDEN|PERMANENT };
+    entry.methods(handle,handle);
+    record := &mut vm.objects.asMutSlice()[object.id];
+    record.names |= 1ULL << (callee.id & 63);
+    try record.fields.push(entry);
+  }
+  method := try vm.program.strings.intern("Array.values");
+  try intrinsicField(vm,object,item(.Symbol,ITERATOR),item(.Native,method),HIDDEN);
+  return .Ok(object);
+}
+
 fn forInNext(vm: &mut VM) -> Result<Value,AllocError>;
 
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
@@ -3619,23 +3685,10 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         continue;
       }
     }
-    else if (op == Op.Rest || op == Op.Arguments) {
-      if (op == Op.Arguments && arguments.tag != .Undefined) { try vm.stack.push(arguments); continue; }
-      out = try elements(vm, local.args, local.argc, x);
-      if (op == Op.Arguments) {
-        arguments = out;
-        vm.objects.asMutSlice()[out.id].kind = ARGUMENTS_ARRAY;
-      }
-      if (op == Op.Arguments && (f.flags & (ast.STRICT | ast.COMPLEX_PARAMETERS)) == 0) {
-        vm.objects.asMutSlice()[out.id].base = local.base;
-        count := (usize)(f.params < f.slots ? f.params : f.slots);
-        vm.objects.asMutSlice()[out.id].mapped = count < local.argc ? count : local.argc;
-        if (count != 0) vm.frames.asMutSlice()[frame].retained = true;
-        for (i: usize = 0; i < local.argc && i < f.params && i < f.slots; i++) {
-          param := vm.locals.asSlice()[local.base + i];
-          vm.listMut(out.id).asMutSlice()[i] = param;
-        }
-      }
+    else if (op == Op.Rest) out = try elements(vm,local.args,local.argc,x);
+    else if (op == Op.Arguments) {
+      if (arguments.tag == .Undefined) arguments = try makeArguments(vm,f,frame,local);
+      out = arguments;
     } else if (op == Op.Renew) {
       environment = try renewFrame(vm,environment,x,mode != 0);
       continue;
@@ -3924,7 +3977,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         if (nullish(method) && vm.fault == .None && (!indexed || vm.objects.asSlice()[obj.id].fields.len() != 0 ||
             vm.arrayPrototype != 0 || vm.arrayIteratorPrototype != 0)) {
           method = try read(vm,obj,item(.Symbol,ITERATOR),false);
-          if (method.tag == .Native && vm.name(method,"Array.values") &&
+          if (indexed && method.tag == .Native && vm.name(method,"Array.values") &&
               (vm.arrayIteratorPrototype == 0 || vm.objects.asSlice()[vm.arrayIteratorPrototype-1].fields.len() == 0))
             method = undefined();
           else if (nullish(method)) indexed = false;
@@ -4425,10 +4478,9 @@ fn arraySearch(vm: &mut VM, obj: Value, method: str, first: Value, second: Value
     // No script may run while this slice is borrowed. Resume in the
     // observable-property path at the first potentially inherited hole.
     values := vm.list(obj.id).asSlice();
-    mapped := vm.objects.asSlice()[obj.id].mapped;
     for (; offset < count; offset++) {
       i := reverse ? start-offset : start+offset;
-      v := i < mapped ? vm.at(obj,i) : values[i];
+      v := values[i];
       if (v.tag == .Hole) {
         if (reference(lookupParent(vm,obj))) break;
         if (!includes) continue;
@@ -4457,7 +4509,7 @@ fn arraySearch(vm: &mut VM, obj: Value, method: str, first: Value, second: Value
 
 fn isArray(vm: &VM, value: Value) -> bool {
   while (vm.isProxy(value)) value = vm.objects.asSlice()[value.id].proxy.value();
-  return value.tag == .Array && (vm.objects.asSlice()[value.id].kind & ARGUMENTS_ARRAY) == 0;
+  return value.tag == .Array;
 }
 
 // ArraySpeciesCreate for array-producing walks. Plain arrays without a
@@ -4647,6 +4699,33 @@ fn arrayLikeMethod(vm: &mut VM, method: str, obj: Value, args: usize, argc: usiz
   return .Ok(size);
 }
 
+// Slice snapshots the receiver length before converting either bound.
+// Borrowed arguments objects and inherited sparse elements
+// use the same HasProperty and Get sequence as an ordinary array.
+fn sliceIndexed(vm: &mut VM, obj: Value, first: Value, second: Value) -> Result<Value,AllocError> {
+  if (nullish(obj)) return .Ok(vm.fail(.TypeError));
+  n := try indexedLength(vm,obj);
+  if (vm.fault != .None) return .Ok(undefined());
+  start := first.tag == .Undefined ? 0 : pos(try numberInput(vm,first),n,true);
+  if (vm.fault != .None) return .Ok(undefined());
+  end := second.tag == .Undefined ? n : pos(try numberInput(vm,second),n,true);
+  if (vm.fault != .None) return .Ok(undefined());
+  count := end > start ? end-start : 0;
+  if (count > DENSE_LIMIT) return .Ok(vm.fail(.RangeError));
+  dest := try arrayResult(vm,obj,count);
+  if (vm.fault != .None) return .Ok(undefined());
+  for (i: usize = 0; i < count; i++) {
+    value := try arrayValue(vm,obj,start+i);
+    if (vm.fault != .None || !(try writeResult(vm,dest,i,value))) return .Ok(undefined());
+  }
+  if (dest.tag != .Array || vm.arrayLength(dest) != count ||
+      (vm.objects.asSlice()[dest.id].kind & LENGTH_READ_ONLY) != 0) {
+    length := try vm.string("length");
+    if (!(try assign(vm,dest,length,number((f64)count),0))) return .Ok(vm.fail(.TypeError));
+  }
+  return .Ok(dest);
+}
+
 fn arrayMethod(vm: &mut VM, method: str, obj: Value, args: usize, argc: usize) -> Result<Value, AllocError> {
   first := vm.arg(args, argc, 0);
   second := vm.arg(args, argc, 1);
@@ -4787,16 +4866,6 @@ fn arrayMethod(vm: &mut VM, method: str, obj: Value, args: usize, argc: usize) -
   if (eq(method,"join")) return arrayLikeMethod(vm,method,obj,args,argc);
   if (eq(method,"indexOf") || eq(method,"lastIndexOf") || eq(method,"includes"))
     return arraySearch(vm,obj,method,first,second,argc);
-  if (eq(method, "slice")) {
-    arr := try vm.make(.Array);
-    end := second.tag == .Undefined ? n : pos(vm.num(second), n, true);
-    for (i := pos(vm.num(first), n, true); i < end; i++) {
-      v := try arrayValue(vm,obj,i);
-      if (vm.fault != .None) return .Ok(undefined());
-      try vm.add(arr, v);
-    }
-    return .Ok(arr);
-  }
   return walkArray(vm,method,obj,first,second,argc);
 }
 
@@ -4918,8 +4987,6 @@ fn prototypeOf(vm: &mut VM, object: Value) -> Result<Value,AllocError> {
       table := try nativeProperties(vm,ctor);
       return .Ok(vm.getField(table,"prototype"));
     }
-    if (object.tag == .Array && (vm.objects.asSlice()[object.id].kind & ARGUMENTS_ARRAY) != 0)
-      return objectPrototype(vm);
   }
   if (object.tag == .Function || (object.tag == .Native && nativeCallable(vm,object))) {
     function := vm.getField(vm.global,"Function");
@@ -5094,6 +5161,7 @@ fn describe(vm: &mut VM, object: Value, key: Value) -> Result<Value,AllocError> 
     field.flag(HIDDEN,length);
     if (object.tag == .Function) field.attributes = READ_ONLY | HIDDEN;
   }
+  if (field.valueTag == .Binding) field.write(vm.unbox(field.data()));
   // The four names and their creation order are known here. Install
   // the fields together without repeated generic assignment or lookup.
   names: [4]str = { field.accessor ? "get" : "value", field.accessor ? "set" : "writable",
@@ -5243,6 +5311,8 @@ fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Resu
   } else {
     field = vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
   }
+  cell := field.valueTag == .Binding && vm.objects.asSlice()[obj.id].kind == ARGUMENTS_KIND ? field.payload : NO_NODE;
+  if (cell != NO_NODE) field.write(vm.locals.asSlice()[cell]);
   if (!fresh || dense) {
     if (field.has(PERMANENT)) {
       if ((def.mask & 2) != 0 && !def.field.has(PERMANENT)) return .Ok(false);
@@ -5267,6 +5337,10 @@ fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Resu
     if (field.accessor) { field.accessor = false; field.write(undefined()); }
     if ((def.mask & 4) != 0) field.write(def.field.data());
     if ((def.mask & 8) != 0) field.flag(READ_ONLY,def.field.has(READ_ONLY));
+  }
+  if (cell != NO_NODE && !field.accessor) {
+    if ((def.mask & 4) != 0) vm.locals.asMutSlice()[cell] = field.data();
+    if (!field.has(READ_ONLY)) field.write(item(.Binding,cell));
   }
   if (element != NO_NODE) {
     // The dense slot preserves length, presence and index order. Keep a
@@ -5369,7 +5443,11 @@ fn enforceLevel(vm: &mut VM, object: Value, method: str) -> Result<Value,AllocEr
   fields := slot.fields.asMutSlice();
   for (i: usize = 0; i < fields.len; i++) {
     fields[i].attributes |= PERMANENT;
-    if (frozen && !fields[i].accessor) fields[i].attributes |= READ_ONLY;
+    if (frozen && !fields[i].accessor) {
+      if (slot.kind == ARGUMENTS_KIND && fields[i].valueTag == .Binding)
+        fields[i].write(vm.locals.asSlice()[fields[i].payload]);
+      fields[i].attributes |= READ_ONLY;
+    }
   }
   return .Ok(boolean(true));
 }
@@ -5941,6 +6019,7 @@ fn objectTag(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   if (value.tag == .Array) return vm.string("[object Array]");
   if (value.tag == .Pattern) return vm.string("[object RegExp]");
   if (value.tag == .Function || value.tag == .Native) return vm.string("[object Function]");
+  if (value.tag == .Object && vm.objects.asSlice()[value.id].kind == ARGUMENTS_KIND) return vm.string("[object Arguments]");
   if (value.tag == .Number) return vm.string("[object Number]");
   if (value.tag == .Boolean) return vm.string("[object Boolean]");
   if (value.tag == .String) return vm.string("[object String]");
@@ -6210,6 +6289,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  if (eq(label,"Arguments.ThrowTypeError")) return .Ok(vm.fail(.TypeError));
   first := vm.arg(args, argc, 0);
   second := vm.arg(args, argc, 1);
   if (label.len >= 10 && label[0] == 65) {
@@ -6541,7 +6621,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
           }
           v = try read(vm,first,key,false);
           if (vm.fault != .None) return .Ok(undefined());
-        } else v = f.data();
+        } else v = vm.unbox(f.data());
       } else {
         if (first.tag == .Array && vm.at(first, i).tag == .Hole) continue;
         key = try asString(vm, number((f64)i));
@@ -6755,6 +6835,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return vm.string(out.asStr());
   }
   if (isBox(vm,receiver)) receiver = vm.list(receiver.id).asSlice()[0];
+  if (eq(method,"slice") && receiver.tag != .String) return sliceIndexed(vm,receiver,first,second);
   if (receiver.tag == .Array) return arrayMethod(vm, method, receiver, args, argc);
   if (eq(method,"push") || eq(method,"join")) return arrayLikeMethod(vm,method,receiver,args,argc);
   if (named(method,"map forEach reduce reduceRight filter some every find findIndex findLast findLastIndex flat flatMap"))
@@ -6896,7 +6977,7 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
     try vm.moduleStates.push(state);
     base := vm.locals.len();
     f := vm.program.functions()[vm.program.modules()[i].routine];
-    data: Frame = { i, base, vm.program.modules()[i].script ? vm.global : undefined(), 0, 0, true, 0, f.slots };
+    data: Frame = { i, base, vm.program.modules()[i].script ? vm.global : undefined(), 0, 0, true, 0, 0, f.slots };
     try vm.frames.push(data);
     if (base + (usize)f.slots >= 0xffffffffU) return .Err(.Overflow);
     try vm.locals.reserve(f.slots);
@@ -7343,14 +7424,14 @@ impl VM {
       return typed.read(self.bytes(obj),kind,i*typed.width(kind));
     }
     if (obj.tag != .Object) return undefined();
-    return self.objects.asSlice()[obj.id].fields.asSlice()[i].data();
+    return fieldData(self,self.objects.asSlice()[obj.id].fields.asSlice()[i]);
   }
   pub fn getField(self: &Self, obj: Value, key: str) -> Value {
     if (obj.tag != .Object) return undefined();
     fields := self.objects.asSlice()[obj.id].fields.asSlice();
     for (i: usize = 0; i < fields.len; i++) {
       k := fields[i].key();
-      if (k.tag == .String && self.name(k, key)) return fields[i].data();
+      if (k.tag == .String && self.name(k, key)) return fieldData(self,fields[i]);
     }
     return undefined();
   }
@@ -7592,6 +7673,7 @@ impl Trace {
     try self.value(vm.global);
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i]);
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
+    if (vm.argumentsThrower != 0) try self.value(accessorValue(vm.argumentsThrower));
     if (vm.generatorPrototype != 0) try self.value(item(.Object,vm.generatorPrototype-1));
     if (vm.global.tag == .Object) try self.value(item(.String,vm.protoKey));
     try self.value(vm.home);
@@ -7668,8 +7750,6 @@ impl Trace {
       if (obj.storage != 0) {
         self.stores.asMutSlice()[obj.storage-1] = 1;
         try self.value(vm.stores.asSlice()[obj.storage-1].owner);
-      } else if (tag == .Array) {
-        for (i: usize = 0; i < obj.mapped; i++) try self.cell(vm,obj.base+i);
       }
       // The tags before String are unboxed primitives with no heap
       // references. Compiled strings survive each sweep unconditionally.
@@ -7680,7 +7760,8 @@ impl Trace {
         if (field.accessor) {
           if (field.getter() != 0) try self.value(accessorValue(field.getter()));
           if (field.setter() != 0) try self.value(accessorValue(field.setter()));
-        } else if ((u8)field.valueTag >= (u8)Tag.String) try self.value(field.data());
+        } else if (field.valueTag == .Binding && obj.kind == ARGUMENTS_KIND) try self.cell(vm,field.payload);
+        else if ((u8)field.valueTag >= (u8)Tag.String) try self.value(field.data());
       }
       if (obj.elementSlot != 0) {
         if (tag == .Object && obj.kind == REGISTRY_KIND) {
@@ -7851,7 +7932,13 @@ impl VM {
         obj := &mut self.objects.asMutSlice()[i];
         tag := marks.objects.asSlice()[i];
         if (tag == (u8)Tag.Function && obj.base != 0) obj.base = marks.frames.asSlice()[obj.base]-1;
-        if (tag == (u8)Tag.Array && obj.mapped != 0) obj.base = marks.cells.asSlice()[obj.base]-1;
+        if (tag == (u8)Tag.Object && obj.kind == ARGUMENTS_KIND) {
+          fields := obj.fields.asMutSlice();
+          for (j: usize = 0; j < fields.len; j++) {
+            if (fields[j].valueTag == .Binding)
+              fields[j].payload = (u32)(marks.cells.asSlice()[fields[j].payload]-1);
+          }
+        }
       }
     }
     self.objects.truncate(end);
@@ -7982,8 +8069,6 @@ impl SnapshotIndex {
         wrapper := vm.viewOwner(item(.Object,(u32)i));
         try g.edge(Self.at(&self.objects,wrapper.id),from,.Backing,i,.Borrowed,0);
       }
-    } else if (tag == .Array) {
-      for (j: usize = 0; j < obj.mapped; j++) try g.strong(from,self.cells+obj.base+j,.Mapped,j);
     }
     for (j: usize = 0; j < obj.fields.len(); j++) {
       field := &obj.fields.asSlice()[j];
@@ -7991,7 +8076,9 @@ impl SnapshotIndex {
       if (field.accessor) {
         try self.link(g,from,accessorValue(field.getter()),.Getter,j);
         try self.link(g,from,accessorValue(field.setter()),.Setter,j);
-      } else try self.link(g,from,field.data(),.Property,j);
+      } else if (field.valueTag == .Binding && obj.kind == ARGUMENTS_KIND)
+        try g.strong(from,self.cells+field.payload,.Mapped,j);
+      else try self.link(g,from,field.data(),.Property,j);
     }
     if (obj.elementSlot != 0) {
       list := vm.list((u32)i);
@@ -8007,6 +8094,7 @@ impl SnapshotIndex {
   fn roots(self: &Self, vm: &VM, g: &mut HeapSnapshot, roots: &[Value]) -> Result<bool,AllocError> {
     try self.link(g,0,vm.global,.Global,0);
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.link(g,0,vm.cleanupJobs.asSlice()[i],.External,i);
+    if (vm.argumentsThrower != 0) try self.link(g,0,accessorValue(vm.argumentsThrower),.Getter,0);
     if (vm.generatorPrototype != 0) try self.link(g,0,item(.Object,vm.generatorPrototype-1),.Prototype,0);
     if (vm.arrayIteratorPrototype != 0) try self.link(g,0,item(.Object,vm.arrayIteratorPrototype-1),.Prototype,1);
     try self.link(g,0,vm.home,.Home,0);
