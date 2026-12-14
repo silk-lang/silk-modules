@@ -23,6 +23,8 @@ owned struct Database {
   connection: Option<Connection>,
   options: Options,
   authorizer: *Authorizer,
+  allowed: bool,
+  enabled: bool,
 }
 
 impl Drop for Database {
@@ -97,18 +99,49 @@ fn string(vm: &mut VM, p: *const u8) -> Result<Value, AllocError> {
   return vm.string(data);
 }
 
-fn blob(vm: &mut VM, data: &[u8]) -> Result<Value, AllocError> {
+fn arrayBlob(vm:&mut VM,data:&[u8])->Result<Value,AllocError>{
   out := try vm.array(data.len);
   for (i: usize = 0; i < data.len; i++) try vm.push(out, number((f64)data[i]));
   return .Ok(out);
 }
 
+// The runtime wrapper provides ordinary ArrayBuffer and Uint8Array objects.
+// A bare engine without the binary prelude still receives a number array.
+fn changeView(a: AllocRef, vm: &mut VM, data: &[u8], owner: Value, view: Value) -> Result<Value, AllocError> {
+  if (owner.tag == .Undefined) return arrayBlob(vm,data);
+  bytes := try ByteBuf.fromSlice(a, data);
+  if (!(try vm.initBuffer(owner, bytes, data.len, false)) ||
+      !vm.initView(view, owner, 0, data.len, false, false)) {
+    return raise(vm, "ERR_INVALID_STATE", "Could not attach the changeset", 0);
+  }
+  return .Ok(view);
+}
+
+fn blob(a: AllocRef, vm: &mut VM, data: &[u8]) -> Result<Value, AllocError> {
+  // A bare VM may have no binary prelude. In a hosted runtime create a
+  // proper Uint8Array with its own buffer before advancing SQLite.
+  ctor:=try vm.globalValue("Uint8Array");
+  if(ctor.tag==.Function){
+    storage:=try vm.globalValue("ArrayBuffer");
+    owner:=try vm.object(0);
+    view:=try vm.object(0);
+    bufferProto:=vm.getField(storage,"prototype");
+    viewProto:=vm.getField(ctor,"prototype");
+    try vm.setPrototype(owner,bufferProto,true);
+    try vm.setPrototype(view,viewProto,true);
+    return changeView(a,vm,data,owner,view);
+  }
+  return arrayBlob(vm,data);
+}
 // Copy from JS once into SQLite-owned storage. The caller transfers the
 // buffer to SQLite or calls sqlite3_free. Empty blobs still need a non-null
 // pointer, otherwise SQLite treats them as SQL NULL.
+fn byteSize(vm: &VM,value: Value)->usize {
+  return vm.isView(value) ? vm.byteLength(value) : vm.size(value);
+}
 fn sqlBytes(vm: &VM, value: Value) -> Result<*void, AllocError> {
-  if (value.tag != .Array && vm.viewKind(value) != 1) return .Ok(nullptr);
-  n := vm.size(value);
+  if (value.tag != .Array && !vm.isView(value)) return .Ok(nullptr);
+  n := byteSize(vm,value);
   out := unsafe { sys.sqlite3_malloc64(n == 0 ? 1 : (u64)n) };
   if (out == nullptr) return .Err(.OutOfMemory);
   // Keep a private copy across applyChangeset. Both callbacks may detach
@@ -130,7 +163,7 @@ fn sqlBytes(vm: &VM, value: Value) -> Result<*void, AllocError> {
 }
 
 // Execute each row conversion while SQLite still owns a valid row.
-fn cell(vm: &mut VM, stmt: *void, col: i32, big: bool) -> Result<Value, AllocError> {
+fn cell(a: AllocRef, vm: &mut VM, stmt: *void, col: i32, big: bool) -> Result<Value, AllocError> {
   kind := unsafe { sys.sqlite3_column_type(stmt, col) };
   if (kind == sys.SQLITE_INTEGER) {
     n := unsafe { sys.sqlite3_column_int64(stmt, col) };
@@ -146,7 +179,7 @@ fn cell(vm: &mut VM, stmt: *void, col: i32, big: bool) -> Result<Value, AllocErr
   n := unsafe { sys.sqlite3_column_bytes(stmt, col) };
   if (p == nullptr && n > 0) return .Err(.OutOfMemory);
   data: str = { .ptr = p, .len = (usize)n };
-  if (kind == sys.SQLITE_BLOB) return blob(vm, data);
+  if (kind == sys.SQLITE_BLOB) return blob(a,vm, data);
   return vm.string(data);
 }
 
@@ -167,8 +200,8 @@ fn bind(vm: &mut VM, stmt: *void, i: i32, v: Value) -> Result<i32, AllocError> {
     if (s.len > 2147483647) return .Ok(18);
     return .Ok(unsafe { sys.sqlite3_bind_text(stmt, i, p, (i32)s.len, (*void)(isize)-1) });
   }
-  if (v.tag == .Array) {
-    n := vm.size(v);
+  if (v.tag == .Array || vm.isView(v)) {
+    n := byteSize(vm,v);
     if (n > 2147483647) return .Ok(18);
     buf := try sqlBytes(vm, v);
     if (buf != nullptr) return .Ok(unsafe { sys.sqlite3_bind_blob64(stmt, i, buf, (u64)n, sys.sqlite3_free) });
@@ -186,7 +219,7 @@ fn bindings(vm: &mut VM, statement: &Prepared, args: Value) -> Result<bool, Allo
   count := unsafe { sys.sqlite3_bind_parameter_count(stmt) };
   first := vm.valueAt(args, 0);
   start: usize = 0;
-  if (first.tag == .Object) {
+  if (first.tag == .Object && !vm.isView(first)) {
     start = 1;
     for (j: usize = 0; j < vm.size(first); j++) {
       key := vm.keyAt(first, j);
@@ -241,12 +274,12 @@ fn changes(vm: &mut VM, db: *void, big: bool) -> Result<Value, AllocError> {
   n := unsafe { sys.sqlite3_changes64(db) };
   id := unsafe { sys.sqlite3_last_insert_rowid(db) };
   obj := try vm.object(2);
-  try vm.setField(obj, "lastInsertRowid", big ? bigint(id) : number((f64)id));
   try vm.setField(obj, "changes", big ? bigint(n) : number((f64)n));
+  try vm.setField(obj, "lastInsertRowid", big ? bigint(id) : number((f64)id));
   return .Ok(obj);
 }
 
-fn rows(vm: &mut VM, statement: &mut Prepared, mode: str) -> Result<Value, AllocError> {
+fn rows(a: AllocRef, vm: &mut VM, statement: &mut Prepared, mode: str) -> Result<Value, AllocError> {
   stmt := statement.ptr;
   db := unsafe { sys.sqlite3_db_handle(stmt) };
   one := eq(mode, "get");
@@ -270,7 +303,7 @@ fn rows(vm: &mut VM, statement: &mut Prepared, mode: str) -> Result<Value, Alloc
     }
     row := statement.options.arrays ? try vm.array((usize)count) : try vm.object((usize)count);
     for (i: i32 = 0; i < count; i++) {
-      value := try cell(vm, stmt, i, statement.options.big);
+      value := try cell(a,vm, stmt, i, statement.options.big);
       if (vm.fault != RuntimeError.None) return .Ok(undefined());
       if (statement.options.arrays) try vm.push(row, value);
       else try vm.put(row, statement.names.asSlice()[(usize)i], value);
@@ -304,18 +337,6 @@ fn columns(vm: &mut VM, ptr: *void) -> Result<Value, AllocError> {
   return .Ok(out);
 }
 
-// The runtime wrapper provides ordinary ArrayBuffer and Uint8Array objects.
-// A bare engine without the binary prelude still receives a number array.
-fn changeView(a: AllocRef, vm: &mut VM, data: &[u8], owner: Value, view: Value) -> Result<Value, AllocError> {
-  if (owner.tag == .Undefined) return blob(vm, data);
-  bytes := try ByteBuf.fromSlice(a, data);
-  if (!(try vm.initBuffer(owner, bytes, data.len, false)) ||
-      !vm.initView(view, owner, 0, data.len, false, false)) {
-    return raise(vm, "ERR_INVALID_STATE", "Could not attach the changeset", 0);
-  }
-  return .Ok(view);
-}
-
 fn changeBytes(a: AllocRef, vm: &mut VM, ptr: *void, op: str, owner: Value, view: Value) -> Result<Value, AllocError> {
   n: i32 = 0;
   p: *void = nullptr;
@@ -331,6 +352,19 @@ fn changeBytes(a: AllocRef, vm: &mut VM, ptr: *void, op: str, owner: Value, view
   result := changeView(a, vm, data, owner, view);
   unsafe { sys.sqlite3_free(p); }
   return result;
+}
+
+// Permit callbacks to use the enclosing runtime without re-entering SQLite.
+struct Applying {}
+impl NativeHost for Applying {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    return raise(vm, "ERR_INVALID_STATE", "SQLite is running a callback", 0);
+  }
+}
+
+fn callbackWithServices(vm: &mut VM, fnValue: Value, args: &[Value])->Result<Value,AllocError>{
+  blocked:Applying={ };
+  return vm.callbackScoped("sqlite",&mut blocked,fnValue,args);
 }
 
 // SQLite owns each registration and a separate, zeroed accumulator per
@@ -349,7 +383,7 @@ struct Callback {
 struct Group { initialized: bool, window: bool, value: Value }
 enum Action : u8 { Scalar, Step, Final, Current, Inverse }
 
-fn input(vm: &mut VM, ptr: *void, big: bool) -> Result<Value, AllocError> {
+fn input(a: AllocRef, vm: &mut VM, ptr: *void, big: bool) -> Result<Value, AllocError> {
   kind := unsafe { sys.sqlite3_value_type(ptr) };
   if (kind == sys.SQLITE_INTEGER) {
     n := unsafe { sys.sqlite3_value_int64(ptr) };
@@ -364,7 +398,7 @@ fn input(vm: &mut VM, ptr: *void, big: bool) -> Result<Value, AllocError> {
   n := unsafe { sys.sqlite3_value_bytes(ptr) };
   if (data == nullptr && n > 0) return .Err(.OutOfMemory);
   buf: str = { .ptr = data, .len = (usize)n };
-  if (kind == sys.SQLITE_BLOB) return blob(vm, buf);
+  if (kind == sys.SQLITE_BLOB) return blob(a,vm, buf);
   return vm.string(buf);
 }
 
@@ -389,7 +423,7 @@ fn output(vm: &mut VM, context: *void, value: Value) -> Result<bool, AllocError>
       try raise(vm, "ERR_INVALID_ARG_TYPE", "Unsupported SQL function result", 0);
       return .Ok(false);
     }
-    unsafe { sys.sqlite3_result_blob64(context, buf, (u64)vm.size(value), sys.sqlite3_free); }
+    unsafe { sys.sqlite3_result_blob64(context, buf, (u64)byteSize(vm,value), sys.sqlite3_free); }
   }
   return .Ok(true);
 }
@@ -411,7 +445,7 @@ fn sqlCall(ctx: *void, argc: i32, argv: **void, mode: Action) -> Result<bool, Al
     if (group == nullptr) return .Err(.OutOfMemory);
     if (!unsafe { (*group).initialized }) {
       initial := state.start;
-      if (initial.tag == .Function) initial = try vm.callback(initial, args.asSlice());
+      if (initial.tag == .Function) initial = try callbackWithServices(vm,initial, args.asSlice());
       if (vm.fault != RuntimeError.None) return .Ok(false);
       unsafe { (*group).value = initial; (*group).initialized = true; }
     }
@@ -421,7 +455,7 @@ fn sqlCall(ctx: *void, argc: i32, argv: **void, mode: Action) -> Result<bool, Al
       unsafe { (*group).window = true; }
       if (state.result.tag == .Function) {
         arg: [1]Value = { value };
-        value = try vm.callback(state.result, arg);
+        value = try callbackWithServices(vm,state.result, arg);
       }
       return output(vm, ctx, value);
     }
@@ -432,13 +466,13 @@ fn sqlCall(ctx: *void, argc: i32, argv: **void, mode: Action) -> Result<bool, Al
     if (offset > 0) try args.push(small[0]);
   }
   for (i: i32 = 0; i < argc; i++) {
-    arg := try input(vm, unsafe { argv[i] }, state.big);
+    arg := try input(state.a,vm, unsafe { argv[i] }, state.big);
     if (count <= 8) small[offset + (usize)i] = arg;
     else try args.push(arg);
     if (vm.fault != RuntimeError.None) return .Ok(false);
   }
   callback := mode == Action.Inverse ? state.inverse : state.step;
-  value := count <= 8 ? try vm.callback(callback, small[..count]) : try vm.callback(callback, args.asSlice());
+  value := count <= 8 ? try callbackWithServices(vm,callback, small[..count]) : try callbackWithServices(vm,callback, args.asSlice());
   if (vm.fault != RuntimeError.None) return .Ok(false);
   if (mode == Action.Scalar) return output(vm, ctx, value);
   unsafe { (*group).value = value; }
@@ -507,15 +541,6 @@ fn registerSql(a: AllocRef, vm: &mut VM, active: **VM, db: *void, name: Value, c
   return .Ok(undefined());
 }
 
-// The enclosing runtime may explicitly lend its non-SQL services while
-// SQLite is applying a changeset. Never re-enter the active SQL provider.
-struct Applying {}
-impl NativeHost for Applying {
-  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
-    return raise(vm, "ERR_INVALID_STATE", "SQLite is applying a changeset", 0);
-  }
-}
-
 struct ChangeHandlers {
   vm: *VM,
   filter: Value,
@@ -562,7 +587,7 @@ fn onConflict(opaque: *void, kind: i32, changes: *void) -> i32 {
 }
 
 fn apply(vm: &mut VM, db: *void, argument: Value, opts: Value) -> Result<Value, AllocError> {
-  n := vm.size(argument);
+  n := byteSize(vm,argument);
   if (n > 2147483647) return raise(vm, "ERR_OUT_OF_RANGE", "Changeset too large", 0);
   filter := vm.getField(opts, "filter");
   conflict := vm.getField(opts, "onConflict");
@@ -588,7 +613,7 @@ fn reportProgress(vm: &mut VM, callback: Value, job: *void) -> Result<bool, Allo
   try vm.setField(data, "totalPages", number((f64)unsafe { sys.sqlite3_backup_pagecount(job) }));
   try vm.setField(data, "remainingPages", number((f64)count));
   args: [1]Value = { data };
-  try vm.callback(callback, args);
+  try callbackWithServices(vm,callback, args);
   return .Ok(vm.fault == RuntimeError.None);
 }
 
@@ -640,6 +665,7 @@ fn query(a: AllocRef, vm: &mut VM, prepared: &mut Prepared, op: str, arg: Value,
   }
   if (ptr == nullptr) return raise(vm, "ERR_INVALID_STATE", "statement has been finalized", 0);
   if (prepared.session) return changeBytes(a, vm, ptr, op, arg, extra);
+  if (op=="parameterCount")return .Ok(number((f64)unsafe{sys.sqlite3_bind_parameter_count(ptr)}));
   if (eq(op, "columns")) return columns(vm, ptr);
   if (eq(op, "source")) return string(vm, unsafe { sys.sqlite3_sql(ptr) });
   if (eq(op, "expanded")) {
@@ -658,7 +684,7 @@ fn query(a: AllocRef, vm: &mut VM, prepared: &mut Prepared, op: str, arg: Value,
   if (eq(op, "next") || eq(op, "end")) {
     if (arg.tag != .Object || prepared.iterator.tag != .Object || arg.id != prepared.iterator.id) return .Ok(undefined());
     if (eq(op, "next")) {
-      result := rows(vm, prepared, "get");
+      result := rows(a,vm, prepared, "get");
       match &result {
         .Ok(v) => { if (v.tag != .Undefined && vm.fault == RuntimeError.None) return result; },
         .Err(_) => {},
@@ -675,7 +701,7 @@ fn query(a: AllocRef, vm: &mut VM, prepared: &mut Prepared, op: str, arg: Value,
     prepared.iterator = undefined();
     prepared.names.clear();
     if (!(try bindings(vm, prepared, arg))) return .Ok(undefined());
-    result := rows(vm, prepared, op);
+    result := rows(a,vm, prepared, op);
     unsafe { _ := sys.sqlite3_reset(ptr); }
     return result;
   }
@@ -698,7 +724,7 @@ fn memoryOnly(data: *void, op: i32, a: *const u8, b: *const u8, c: *const u8, d:
 fn checkAction(vm: &mut VM, callback: Value, op: i32, a: *const u8, b: *const u8, db: *const u8, trigger: *const u8) -> Result<i32, AllocError> {
   if (vm.fault != RuntimeError.None) return .Ok(1);
   args: [5]Value = { number((f64)op), try string(vm, a), try string(vm, b), try string(vm, db), try string(vm, trigger) };
-  answer := try vm.callback(callback, args);
+  answer := try callbackWithServices(vm,callback, args);
   if (vm.fault != RuntimeError.None) return .Ok(1);
   if (answer.tag != .Number || !(answer.number == 0.0 || answer.number == 1.0 || answer.number == 2.0)) {
     try raise(vm, "ERR_INVALID_ARG_VALUE", "Invalid authorization code", 0);
@@ -751,7 +777,9 @@ fn limits(vm: &mut VM, db: *void, values: Value) -> Result<Value, AllocError> {
     value := vm.getField(values, names[i]);
     if (value.tag == .Number) {
       if (!(value.number >= 0.0 && value.number <= 2147483647.0)) return raise(vm, "ERR_OUT_OF_RANGE", "Invalid limit", 0);
-      unsafe { _ := sys.sqlite3_limit(db, (i32)i, (i32)value.number); }
+      // Recent SQLite versions clamp SQLITE_LIMIT_LENGTH to 30.
+      limit:=i==0 && value.number<30 ? 30 : (i32)value.number;
+      unsafe { _ := sys.sqlite3_limit(db, (i32)i, limit); }
     }
     current := unsafe { sys.sqlite3_limit(db, (i32)i, -1) };
     try vm.setField(obj, names[i], number((f64)current));
@@ -767,7 +795,7 @@ fn serialize(a: AllocRef, vm: &mut VM, db: *void, target: Value) -> Result<Value
   ptr := unsafe { sys.sqlite3_serialize(db, name, &mut n, 0) };
   if (ptr == nullptr) return raise(vm, "ERR_SQLITE_ERROR", "Could not serialize database", 0);
   data: str = { .ptr = (*const u8)ptr, .len = (usize)n };
-  result := blob(vm, data);
+  result := blob(a,vm, data);
   unsafe { sys.sqlite3_free(ptr); }
   return result;
 }
@@ -777,8 +805,8 @@ fn deserialize(a: AllocRef, vm: &mut VM, db: *void, input: Value, files: bool, a
   if (target.tag != .Undefined && target.tag != .String) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a database name", 0);
   schema := try ByteBuf.fromStr(a, target.tag == .String ? vm.asText(target) : "main");
   name := try schema.asCStr();
-  n := vm.size(input);
-  if (input.tag == .Array && n == 0) return raise(vm, "ERR_INVALID_ARG_VALUE", "Database image must not be empty", 0);
+  n := byteSize(vm,input);
+  if ((input.tag == .Array || vm.isView(input)) && n == 0) return raise(vm, "ERR_INVALID_ARG_VALUE", "Database image must not be empty", 0);
   mem := try sqlBytes(vm, input);
   if (mem == nullptr) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a byte array", 0);
   // FREEONCLOSE transfers ownership even on error. RESIZEABLE allows writes.
@@ -806,6 +834,8 @@ pub owned struct SqliteDatabase {
   databases: Vec<Database>,
   owners: HashMap<u32, usize>,
   queries: HashMap<u32, usize>,
+  pub callbackServices: bool,
+  pub allowExtensions: bool,
 }
 
 impl SqliteDatabase {
@@ -889,7 +919,12 @@ impl SqliteDatabase {
       flag(vm, config, "returnArrays", false), flag(vm, config, "readBigInts", false),
       flag(vm, config, "allowBareNamedParameters", true), flag(vm, config, "allowUnknownNamedParameters", false)
     };
-    slot: Database = { Option<Connection>.Some(connection), options, nullptr };
+    allowed:=self.allowExtensions && self.files && flag(vm,config,"allowExtension",false);
+    if(allowed){
+      rc:=unsafe{sys.sqlite3_db_config(db,1005,1,(*i32)nullptr)};
+      if(rc!=0)return error(vm,db,rc);
+    }
+    slot: Database = { Option<Connection>.Some(connection), options, nullptr, allowed, allowed };
     if (existing == self.databases.len()) {
       try self.databases.reserve(1);
       try self.owners.insert(key, existing);
@@ -950,12 +985,47 @@ impl SqliteDatabase {
     db := unsafe { conn.handle() };
     if (eq(op, "authorizer")) {
       if (self.active == nullptr) return raise(vm, "ERR_INVALID_STATE", "SQL callbacks require a scoped run", 0);
+      self.callbackServices=true;
       return setAuthorizer(vm, self.active, db, &mut self.databases.asMutSlice()[index].authorizer, argument, self.files);
     }
     if (eq(op, "defensive")) {
       if (argument.tag != .Boolean) return raise(vm, "ERR_INVALID_ARG_TYPE", "Expected a boolean", 0);
       rc := unsafe { sys.sqlite3_db_config(db, 1010, (i32)argument.id, (*i32)nullptr) };
       if (rc != 0) return error(vm, db, rc);
+      return .Ok(undefined());
+    }
+    if(eq(op,"enableExtension")){
+      if(argument.tag!=.Boolean)return raise(vm,"ERR_INVALID_ARG_TYPE","Expected a boolean",0);
+      enabled:=argument.id!=0;
+      if(enabled && !self.databases.asSlice()[index].allowed)
+        return raise(vm,"ERR_INVALID_STATE","Cannot enable extension loading because it was disabled at database creation.",0);
+      // SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION enables only the C API.
+      rc:=unsafe{sys.sqlite3_db_config(db,1005,(i32)argument.id,(*i32)nullptr)};
+      if(rc!=0)return error(vm,db,rc);
+      self.databases.asMutSlice()[index].enabled=enabled;
+      return .Ok(undefined());
+    }
+    if(eq(op,"loadExtension")){
+      if(!self.databases.asSlice()[index].enabled)return raise(vm,"ERR_INVALID_STATE","extension loading is not allowed",0);
+      if(argument.tag!=.String || (extra.tag!=.Undefined && extra.tag!=.String))
+        return raise(vm,"ERR_INVALID_ARG_TYPE","Expected an extension path and optional entry point",0);
+      file:=try ByteBuf.fromStr(self.a,vm.asText(argument));
+      symbol:=try ByteBuf.fromStr(self.a,vm.asText(extra));
+      for(i:usize=0;i<file.len();i++)if(file.asStr()[i]==0)return raise(vm,"ERR_INVALID_ARG_VALUE","Invalid extension path",0);
+      for(i:usize=0;i<symbol.len();i++)if(symbol.asStr()[i]==0)return raise(vm,"ERR_INVALID_ARG_VALUE","Invalid entry point",0);
+      path:=try file.asCStr();
+      entry:*const u8=nullptr;
+      if(extra.tag==.String)entry=try symbol.asCStr();
+      message:*void=nullptr;
+      rc:=unsafe{sys.sqlite3_load_extension(db,path,entry,&mut message)};
+      if(rc!=0){
+        if(message==nullptr)return raise(vm,"ERR_LOAD_SQLITE_EXTENSION","Extension load failed",0);
+        p:=unsafe{(*const u8)message};
+        reason:str={.ptr=p,.len=unsafe{strlen(p)}};
+        result:=raise(vm,"ERR_LOAD_SQLITE_EXTENSION",reason,0);
+        unsafe{sys.sqlite3_free(message);}
+        return result;
+      }
       return .Ok(undefined());
     }
     if (eq(op, "transaction")) return .Ok(boolean(!conn.isAutocommit()));
@@ -976,6 +1046,7 @@ impl SqliteDatabase {
     }
     if (eq(op, "function") || eq(op, "aggregate")) {
       if (self.active == nullptr) return raise(vm, "ERR_INVALID_STATE", "SQL callbacks require a scoped run", 0);
+      self.callbackServices=true;
       return registerSql(self.a, vm, self.active, db, argument, extra, eq(op, "aggregate"));
     }
     if (eq(op, "apply")) return apply(vm, db, argument, extra);
