@@ -1,5 +1,40 @@
 # Vel module benchmarks
 
+## CPU time at Vel modules 7985ed2
+
+[All 26 comparisons](cpu-7985ed2.csv) used Vel ef866bb, Linux x86-64, logical CPU 2 and `-O3`. Each backend ran 21 alternating process CPU pairs against the starting Vel modules revision 87ca37a. The non-timing output matched for every workload. All paired medians were lower. Direct flex's middle half ranged from −27.3% to +9.4%. The other 25 interquartile ranges were below zero.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −32.1% | −37.6% |
+| Mark shaping | −14.2% | −12.8% |
+| SVG icon | −25.1% | −39.5% |
+| Reversed children | −63.5% | −48.7% |
+| Blur and dilation | −42.6% | −32.9% |
+| CSS cascade | −23.7% | −14.1% |
+| WOFF1 | −44.4% | −31.4% |
+
+The snapshot predates shadow selectors, analytic stroke curves and DOM template discovery. A separate 23-pair CSS run after adding shadow selectors measured −24.9% Direct and −17.1% LLVM against 87ca37a. The seven programs omit JavaScript. In particular, React mount and streaming still use considerably more CPU than Silk.
+
+### Focused checks
+
+* The revised keyed diff matched the old mutation plans in 32,768 randomized cases. [31 pairs against 87ca37a](loom-primary.csv) found a 66.2% Direct and 59.5% LLVM reduction on reversal. [Additional patterns](loom-extra.csv) show the largest gains for append, prepend and update. LLVM shuffle rose 1.1% with an interquartile range from −3.6% to +7.9%.
+* In nine alternating runs on logical CPU 1, 30,000 arc joins took a median 100.325 ms in Silk, 80.859 ms in Vel Direct and 58.249 ms in Vel LLVM. All emitted 2,205,000 vertices and matched the sampled coordinate sum within 1e-8. This measures joins alone.
+* For 4 × 256² pixels, the new gradient and image spans matched the previous Vel vector paint output. Across 27 interleaved trials, linear gradients fell from 1,986 to 1,030 µs Direct and 1,210 to 748 µs LLVM. Bilinear repeat with translation fell from 9,217 to 98 µs Direct and 4,780 to 47 µs LLVM.
+* The JavaScript VM now fuses discarded loads and keeps observable getters and instruction accounting. A discard-heavy loop used 7.1% less CPU Direct and 9.5% less LLVM. Together with the vector slice change, paired React mount and streaming medians fell 8.1% and 9.0% Direct (three pairs), 0.1% and 0.7% LLVM (seven pairs). Peak memory stayed similar.
+
+### Compiler costs at ef866bb
+
+Seven rotating runs on logical CPU 3 built and ran a 20-module integer workload with 100 functions per module using the Direct backend at `-O0`. The C frontend compiled the equivalent 20 C sources. Each cold build used an empty cache and each warm build reused its own cache. These are medians on a shared host.
+
+| Compiler | Cold wall | Warm wall | Cold CPU | Warm CPU | Cold peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Vel 45dbae8 | 192.34 ms | 2.79 ms | 185.11 ms | 2.51 ms | 27.62 MiB |
+| Vel ef866bb | 156.25 ms | 2.80 ms | 151.81 ms | 2.57 ms | 28.56 MiB |
+| C frontend | 276.83 ms | 2.81 ms | 263.04 ms | 2.49 ms | 46.36 MiB |
+
+Cold CPU fell 18% from the starting compiler. Cold peak memory rose 0.94 MiB. Warm CPU rose by 0.06 ms in this run and fell by 0.25 ms in another seven-run trial.
+
 ## CPU time at Vel modules 3933618
 
 [The 21-pair run](cpu-3933618.csv) compares 3933618 against 87ca37a on Linux x86-64. Both builds used Vel 37d77e0, `-O3` and logical CPU 2. All 26 paired CPU medians fell. The middle half of the LLVM reverse-order Loom samples spans zero (−5.5% to +3.2%). The other 25 interquartile ranges are below zero. Each run also checked the non-timing output. The comparison predates the latest geometry and fragmentation changes. The React workloads and other comparisons with Silk need independent measurements.
