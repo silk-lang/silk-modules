@@ -3,6 +3,7 @@ import argparse
 import csv
 from collections import defaultdict
 import json
+import re
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -11,6 +12,7 @@ parser.add_argument("declarations", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--tests", type=Path, help="optional CSV from porting/test_cases.py")
 parser.add_argument("--companions", type=Path, help="optional CSV from porting/companions.py")
+parser.add_argument("--backlog", type=Path, help="write one review queue row per manifest")
 args = parser.parse_args()
 
 
@@ -84,6 +86,53 @@ if args.companions:
         companions[owner].append([path, item["category"], item["same_content"], item["object_id"]])
 
 
+def subsystem(manifest):
+    parts = manifest.split("/")
+    if len(parts) == 1:
+        return "Root"
+    return "/".join(parts[:2]) if parts[0] == "lib" else parts[0]
+
+
+def work_notes():
+    # Keep one human-maintained account of subsystem limits in README.md.
+    source = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
+    table = source.split("## Remaining work by subsystem", 1)[1].split("\n## ", 1)[0]
+    notes = {}
+    for line in table.splitlines():
+        if not line.startswith(("| `", "| Root,")):
+            continue
+        _, title, _, note, _ = line.split("|")
+        key = title.strip().strip("`") if title.strip().startswith("`") else "Root"
+        if key in notes or not note.strip():
+            parser.error(f"missing or duplicate work note for {key}")
+        notes[key] = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", note.strip()).replace("`", "")
+    return notes
+
+
+notes = work_notes()
+areas = {r[1]: subsystem(r[1]) for r in data}
+for key in areas.values():
+    if key not in notes:
+        parser.error(f"no subsystem work note for {key}")
+
+if args.backlog:
+    if not (args.tests and args.companions):
+        parser.error("--backlog requires both --tests and --companions")
+    with args.backlog.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["subsystem", *fields, "silk_files", "other_entries", "public_declarations",
+                         "no_same_name_candidate", "named_tests", "reviewed_test_mappings",
+                         "unreviewed_tests", "subsystem_notes"])
+        for name, manifest, status, kind, dirs, items, _ in data:
+            key = areas[manifest]
+            declarations = [d for item in items for d in item[1]]
+            cases = [case for item in items for case in item[2]]
+            reviewed = sum(bool(case[4]) for case in cases)
+            writer.writerow([key, name, manifest, status, kind, dirs, len(items), len(companions.get(manifest, ())),
+                             len(declarations), sum(not d[3] for d in declarations), len(cases),
+                             reviewed, len(cases) - reviewed, notes[key]])
+
+
 html = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Silk to Vel · Port inventory</title>
@@ -105,6 +154,11 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <main><small>SILK MODULES · f87d615</small><h1>Port inventory</h1>
 <p>TOTALS</p>
 <p>A partial port has a Vel counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned Silk source.</p>
+<section aria-label="Review scope">
+<select id="area" aria-label="Subsystem"><option value="">All subsystems</option></select>
+<button id="review" hidden>Review unmapped tests</button><button id="reset">Reset filters</button>
+</section>
+<p id="work" hidden></p>
 <nav id="views" aria-label="Inventory view" hidden><button id="declarations">Public declarations</button><button id="tests">Silk tests</button><button id="companions">Other tracked files</button></nav>
 <nav id="filters" aria-label="Package types"></nav>
 <section><input type="search" id="search" aria-label="Search" placeholder="Find a package, source path or declaration">
@@ -118,13 +172,15 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <select id="bytes" aria-label="Content match" hidden><option value="">All contents</option><option value="same">Identical in Vel</option><option value="different">No identical copy</option></select>
 <label id="missingLabel"><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
 <p class="dim" id="count" aria-live="polite"></p>
-<p class="dim" id="testNote" hidden>Reviewed suites were mapped by hand at the file level. A missing mapping means the comparison is still open. Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
+<p class="dim" id="testNote" hidden>Reviewed mappings link whole files or individual tests to Vel checks. A missing mapping means the comparison is still open. Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
 <p class="dim" id="declarationNote">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
 <p class="dim" id="companionNote" hidden>Files are grouped by the nearest manifest. A Git object match shows identical bytes or a shared submodule revision. Rewritten code and generated fixtures can have different bytes. A matching file may still need integration.</p>
 <div id="out"></div></main>
 <script>
 const data=DATA;
 const others=OTHERS;
+const notes=NOTES;
+const areas=AREAS;
 const hasOthers=Object.keys(others).length>0;
 const hasTests=data.some(row=>row.length>6);
 const $=id=>document.getElementById(id);
@@ -135,6 +191,24 @@ function link(path,line){
  n.target='_blank';n.rel='noopener';return n
 }
 let selected='all',tests=false,companions=false;
+for(const key of Object.keys(notes).sort()){
+ const b=el('option',key);
+ b.value=key;$('area').append(b)
+}
+function scoped(path){return !$('area').value || areas[path]===$('area').value}
+$('review').hidden=!hasTests;
+$('review').onclick=()=>{
+ selected='all';$('locations').value='unreviewed';$('order').selectedIndex=1;
+ $('search').value='';view('tests')
+};
+$('reset').onclick=()=>{
+ selected='all';$('area').value='';$('locations').value='all';$('order').selectedIndex=0;
+ $('category').value=$('bytes').value=$('search').value='';$('missing').checked=false;
+ view('declarations')
+};
+$('area').onchange=()=>{
+ selected='all';view(tests?'tests':companions?'companions':'declarations')
+};
 for(const type of [...new Set(Object.values(others).flat().map(item=>item[1]))].sort()){
  $('category').append(el('option',type))
 }
@@ -146,7 +220,7 @@ function view(mode){
  tests=mode==='tests';companions=mode==='companions';
  for(const b of $('filters').children){
   const s=b.dataset.status;
-  const n=data.filter(r=>(s==='all'||r[3]===s)&&(companions?!!others[r[1]]:!tests||r[5].some(file=>file[2].length))).length;
+  const n=data.filter(r=>scoped(r[1])&&(s==='all'||r[3]===s)&&(companions?!!others[r[1]]:!tests||r[5].some(file=>file[2].length))).length;
   b.textContent=s[0].toUpperCase()+s.slice(1)+'  '+n;
  }
  $('declarations').setAttribute('aria-pressed',!tests&&!companions);
@@ -226,12 +300,14 @@ function groupFor(r,unit){
  return group
 }
 function update(){
+ const area=$('area').value;
+ $('work').hidden=!area;$('work').textContent=notes[area]||'';
  for(let b of $('filters').children)b.setAttribute('aria-pressed',selected===b.dataset.status);
  const q=$('search').value.toLowerCase().trim(),missing=$('missing').checked;
  const matches=x=>x.toLowerCase().includes(q);
  let rows=[],totalFiles=0,total=0;
  for(const [name,path,s,kind,dirs,all,suites] of data){
-  if(selected!=='all'&&kind!==selected)continue;
+  if(!scoped(path)||(selected!=='all'&&kind!==selected))continue;
   const wide=matches(name+' '+path+' '+dirs)||(tests&&matches(suites));
   if(companions){
    const type=$('category').value,content=$('bytes').value;
@@ -267,9 +343,12 @@ $('search').oninput=update;$('locations').onchange=update;$('missing').onchange=
 totals = f"{len(data):,} manifests · {len(sources):,} Silk files · {len(decl):,} public declaration lines"
 payload = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
 if args.tests:
-    totals += f" · {len(tests):,} Silk test declarations"
+    reviewed = sum(bool(t.get("reviewed_checks")) for t in tests)
+    totals += f" · {len(tests):,} Silk test declarations · {len(tests)-reviewed:,} without reviewed mappings"
 if args.companions:
     totals += f" · {sum(map(len, companions.values())):,} other tracked entries"
+for key, obj in (("NOTES", notes), ("AREAS", areas)):
+    html = html.replace("=" + key + ";", "=" + json.dumps(obj).replace("<", "\\u003c") + ";", 1)
 other_payload = json.dumps(companions, separators=(",", ":")).replace("<", "\\u003c")
 html = html.replace("TOTALS", totals).replace("=OTHERS;", "=" + other_payload + ";")
 args.output.write_text(html.replace("=DATA;", "=" + payload + ";", 1), encoding="utf-8")

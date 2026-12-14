@@ -2,22 +2,26 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-These results are for Linux x86-64 with Vel `ef866bb`. They measure specific
-inputs and leave the remaining subsystem work in the inventory open.
+The current toolchain is Vel `41fea53` for Linux x86-64. Earlier runs
+used `ef866bb` with the same standard library. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
-| Compiler | Two successive self-hosted binaries, 398 Vel frontend and 278 C frontend tests, 30 runtime module cases | Binaries byte-identical and tests passed |
-| Modules at `892fdbf` | 28 suites on Direct and LLVM at both `-O0` and `-O3` | 112 runs passed |
-| Optional integrations at `892fdbf` | Nine root targets and 19 package applications, same four configurations with allocation checks | 112 runs passed |
+| Compiler | Two successive self-hosted binaries, 399 Vel frontend and 278 C frontend tests, 30 runtime module cases | Binaries byte-identical and tests passed |
+| Modules at `18977cc` with ef866bb | 28 suites on Direct and LLVM at both `-O0` and `-O3` | 112 runs passed |
+| Optional integrations at `18977cc` with ef866bb | Nine root targets and 19 package applications, same four configurations with allocation checks | 112 runs passed |
 | Package boundaries | External consumer, package aliases, shared types, compile from plan, rejection of cycles and conflicting roots | Passed |
 | Layout | Both backends, unchanged 0.02 px comparison tolerance | 710/710 spec fixtures, 1,027/1,027 restore checks, 240/240 generated updates, 98/98 UI workloads |
 | Browser layout | All 317 Chromium references retained | 303 matches with default settings, 316 with the upstream font settings |
 | Loom | Real Chromium DOM, hydration, 87 template comparisons, virtual lists, focus, Canvas, keyboard and pointer | Both WebAssembly backends passed |
 | Graphics | 177 named upstream vector tests mapped to Vel checks | Both backends passed, including allocation checks |
 | CSS compiler | Seven stylesheets compared with the upstream JavaScript package | Diagnostics matched. Direct and LLVM produced identical VCS bytes |
+| CSS colors and feature queries | 16 color groups and 16 supports groups, including deferred programs, gamut mapping and caller budgets | Both backends passed |
+| Retained scenes | All 32 upstream cases, including CPU drawing and cached path coverage | Both backends passed. Software Vulkan passed 32 readbacks per backend |
+| Navigation | 11 Loom scenarios covering scoped loads, clock events, hydration and retained handles | Both backends passed. Native hit testing and exit animation drawing remain separate |
+| Web fonts | Nine tests with local font and HTTP fixtures | Both backends passed. No live HTTP or native adapter verification |
 | CSS properties | All 19 source tests, including 75 shorthand assertions, round trips for 337 keywords, 720 deferred size comparisons and 20,000 formatted numbers | Both backends passed |
 | SVG | All 23 XML compatibility and six conditional-processing groups, plus 1,899 selected W3C reference files | Both backends passed |
 | Texture atlas | Nine atlas and seven shelf tests | Both backends passed |
@@ -69,6 +73,11 @@ for the starting and expanded Vel modules. The 26 measured medians are
 lower. No global performance guarantee follows from this set. Several
 focused measurements have small positive deltas. The most significant
 known gap against Silk is React mount and streaming in the JavaScript VM.
+
+For SVG rasterization, 11 of 17 source tests have reviewed mappings. Six
+use nested pictures, pattern commands or filter validation that differ in
+the Vel representation. The retained path cache uses dense alpha masks.
+Its memory cost relative to Silk’s sparse strips is unmeasured.
 
 The proposed change to link identifier sites during scope discovery was
 left out of the implementation. Although it reduced isolated resolver CPU

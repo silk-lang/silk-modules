@@ -1,5 +1,55 @@
 # Vel module benchmarks
 
+## CPU time at Vel modules 13ac8dd
+
+The [latest comparison](cpu-13ac8dd.csv) ran the same seven programs
+against starting revision 87ca37a. Both used Vel 41fea53 at `-O3` on
+Linux x86-64. Each program ran one warmup, then 21 alternating process
+CPU pairs on logical CPU 2. All checked non-timing outputs matched.
+All 26 paired medians and interquartile ranges were below zero.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −28.2% | −31.6% |
+| Mark shaping | −15.8% | −13.9% |
+| SVG icon | −31.1% | −44.4% |
+| Reversed children | −65.5% | −54.1% |
+| Blur and dilation | −52.1% | −51.9% |
+| Atlas packing | −87.5% | −90.3% |
+| CSS cascade | −29.9% | −20.7% |
+| WOFF1 | −42.4% | −33.4% |
+
+An [earlier run](cpu-18977cc.csv) at 18977cc with Vel ef866bb overlapped
+large builds. LLVM mark shaping was 8.0% slower, with the middle half
+of changes spread from −17.0% to +36.5%. The latest run kept the large
+builds separate. Both revisions and the load changed between runs.
+
+The [React driver](#react-mount-and-streaming) still has a substantial
+performance gap against Silk. The seven-program comparison omits the VM,
+browser rendering, startup, GPU memory and new APIs without prior versions.
+A separate long-gradient check used 11 alternating CPU pairs, three fills
+at 320 × 120 with 511 stops and identical pixel checksums. Binary search
+reduced median CPU from 32.95 to 14.47 ms on Direct and from 24.72 to
+8.58 ms on LLVM compared with the previous linear scan.
+
+### Compiler costs at 41fea53
+
+The 20-module workload described [below](#compiler-costs-at-ef866bb)
+ran 31 times in rotating order on logical CPU 3. Each build produced
+and ran an executable. Median process times include system CPU.
+
+| Compiler | Cold CPU | Warm CPU | Cold peak RSS |
+|---|---:|---:|---:|
+| Vel 45dbae8 | 140.26 ms | 1.98 ms | 27.71 MiB |
+| Vel ef866bb | 144.93 ms | 2.17 ms | 28.02 MiB |
+| Vel 41fea53 | 143.23 ms | 2.11 ms | 28.66 MiB |
+| C frontend | 244.87 ms | 1.90 ms | 46.33 MiB |
+
+Compared with the starting compiler, cold CPU increased by 2.1%, warm CPU
+by 0.13 ms and cold peak memory by 0.95 MiB in this run. Timing varied
+between runs. The latest enum parsing change lowered both CPU medians
+relative to ef866bb in this comparison.
+
 ## CPU time at Vel modules 892fdbf
 
 The [21-pair comparison](cpu-892fdbf.csv) includes the new CSS packages, vector filters, ARIA and DOM template support. Both revisions used Vel ef866bb and the same standard library on Linux x86-64 with `-O3` on logical CPU 2. Each pair alternated run order against 87ca37a. Every checked workload produced the same non-timing output. All 26 paired CPU medians were lower. The middle half of the LLVM ligature results crossed zero. All other interquartile ranges were below zero.
