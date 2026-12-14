@@ -124,9 +124,24 @@ For performance comparisons, run `python3 object_bench.py BASELINE CANDIDATE`
 with two CLI binaries built for the same backend. The benchmark checks
 the output, alternates execution order and reports median child CPU time.
 The [Test262 suite](../silkjs_test262/README.md#object-and-reflect)
-covers every Reflect method and nine Object methods. Remaining differences
-include array length attributes, some built-in function properties and
-proxy invariants.
+covers every Reflect method, nine Object methods and Array length.
+Some built-in function properties and proxy invariants remain incomplete.
+
+### Array length
+
+Assignment, descriptor changes and array mutations share the length rules
+in [the VM](runtime.vel). Shrinking stops at the highest nonconfigurable
+index. A request to lock the length still takes effect after a partial
+truncation. The [Node comparison](array_length_cases.cjs) checks resulting
+elements, keys, descriptors and exceptions.
+
+Arrays retain dense storage through 4,194,304 slots. Larger indices use
+the ordered property table, with the logical length in the existing object
+header. Skipping holes past this limit during indexing and enumeration needs
+no allocation proportional to the highest index. Large-array support is
+partial. Most array methods reject lengths above the dense limit, splice
+operations bound the number of elements moved or deleted, and native
+helpers that walk the dense prefix do not visit sparse entries.
 
 ## Dates and primitive wrappers
 

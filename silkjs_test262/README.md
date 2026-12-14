@@ -84,5 +84,20 @@ done
 
 Direct and LLVM passed all 467 files without skips, including 153 Reflect
 and 314 Object files. The [runtime differential](../silkjs/object_check.py)
-also compares 40 local records and 16 original SilkJS assertions against
-Node 24.
+also compares 40 Object and Reflect records, 174 Array records and 16
+original SilkJS assertions against Node 24.
+
+### Array length
+
+The same pin and feature configuration cover the Array length directory.
+Run this separately from the Object and Reflect selection.
+
+```sh
+for backend in direct llvm; do
+  vel build --backend="$backend" -O3 --cfg allocChecks
+  .vel-cache/out/run-test262 -c object.conf -q -T 1 -v -d "$TEST262/test/built-ins/Array/length"
+done
+```
+
+Both backends passed all 29 enabled files. The remaining file,
+`define-own-prop-length-overflow-realm.js`, requires a separate realm.

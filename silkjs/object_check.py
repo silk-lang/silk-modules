@@ -32,7 +32,7 @@ def main():
     parser.add_argument("--modules", type=Path, help="Include test() and test_enum() from SilkJS")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        cases = [HERE / "object_cases.cjs"]
+        cases = [HERE / "object_cases.cjs", HERE / "array_length_cases.cjs"]
         if args.modules:
             source = args.modules / "silkjs/modules/engine/tests/upstream/test_builtin.js"
             data = source.read_bytes()
