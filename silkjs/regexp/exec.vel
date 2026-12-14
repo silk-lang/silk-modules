@@ -4,6 +4,7 @@ import regexp.types { Program, Error, read16, read32 }
 import regexp.opcodes as op
 import regexp.validate { validateCaptures }
 import unicode_case { canonicalize, isSpace, isWordByte }
+import std.simd.bytes as simd
 import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 
@@ -195,6 +196,108 @@ fn reference<T>(x: &Executor,groups: &[u8],input: &[T],start: usize,reverse: boo
   return .Some(pos);
 }
 
+// Search plans can prove a necessary literal or restrict legal starting
+// units. Never skip into a UTF-16 pair. The prefix itself still handles
+// zero-width matches at the input's end.
+struct Search {
+  kind: u8, at: usize, n: usize, pivot: usize, run: usize, width: usize,
+  first: usize, code: u8, bits: usize,
+}
+fn plan(b: &[u8]) -> Search {
+  r: Search = {};
+  if ((read16(b,0) & op.FLAG_HINT) == 0) return r;
+  i := 8+(usize)read32(b,4)-op.HINT_LENGTH;
+  bits := b[i+1];
+  r.kind = bits & 31;
+  r.at = (usize)read16(b,i+2);
+  r.n = (usize)b[i+4];
+  r.pivot = (usize)b[i+5];
+  r.first = (usize)read16(b,i+6);
+  r.code = b[i+8];
+  if (r.first == 0) r.code = 0;
+  if ((bits & op.HINT_FIRST_SET) != 0) { i -= op.HINT_SET_LENGTH; r.bits = i; }
+  if ((bits & op.HINT_RUN_BYTES) != 0) r.width = 1;
+  else if ((bits & op.HINT_RUN_UNITS) != 0) r.width = 2;
+  r.run = i-r.width*r.n;
+  return r;
+}
+fn findUnit<T>(input: &[T],start: usize,cp: u32) -> usize {
+  static if (sizeof(T) == 1) {
+    if (cp > 255) return input.len;
+    return match simd.findByte(input,(u8)cp,start) { .Some(i) => i, .None => input.len, };
+  } else {
+    for (i := start; i < input.len; i++) if ((u32)input[i] == cp) return i;
+    return input.len;
+  }
+}
+fn literal<T>(b: &[u8],h: &Search,input: &[T],start: usize) -> Option<usize> {
+  if (h.n == 0 || start > input.len || h.n > input.len-start) return .None;
+  pivot := read16(b,h.at+h.pivot*3+1);
+  pos := start;
+  while (pos <= input.len-h.n) {
+    candidate := findUnit<T>(input,pos+h.pivot,pivot);
+    if (candidate == input.len) return .None;
+    pos = candidate-h.pivot;
+    if (pos > input.len-h.n) return .None;
+    if (h.n == 1) return .Some(pos);
+    static if (sizeof(T) == 1) {
+      if (h.width == 1) {
+        if (simd.commonPrefix(input[pos..pos+h.n],b[h.run..h.run+h.n]) == h.n) return .Some(pos);
+        pos++;
+        continue;
+      }
+    }
+    i: usize = 0;
+    while (i < h.n && (u32)input[pos+i] == read16(b,h.at+i*3+1)) i++;
+    if (i == h.n) return .Some(pos);
+    pos++;
+  }
+  return .None;
+}
+pub fn literalCount(p: &Program) -> usize {
+  h := plan(p.asSlice());
+  return h.kind == op.HINT_LITERAL && h.width == 1 ? h.n : 0;
+}
+pub fn findLiteral8(p: &Program,input: &[u8],start: usize) -> Option<usize> {
+  h := plan(p.asSlice());
+  if (h.kind != op.HINT_LITERAL) return .None;
+  return literal<u8>(p.asSlice(),&h,input,start);
+}
+pub fn literalSpots8(p: &Program,input: &[u8],out: &mut [usize]) -> Option<usize> {
+  h := plan(p.asSlice());
+  if (h.kind != op.HINT_LITERAL) return .None;
+  count: usize = 0;
+  pos: usize = 0;
+  while (pos < input.len) {
+    if let .Some(i) = literal<u8>(p.asSlice(),&h,input,pos) {
+      if (count == out.len) return .None;
+      out[count++] = i;
+      pos = i+h.n;
+    } else break;
+  }
+  return .Some(count);
+}
+fn skip<T>(b: &[u8],h: &Search,input: &[T],from: usize,unicode: bool) -> usize {
+  if (h.code == op.OP_LINE_START) return input.len;
+  if (h.code == op.OP_CHAR) return findUnit<T>(input,from,read16(b,h.first+1));
+  if (h.bits != 0) {
+    static if (sizeof(T) == 1) {
+      if (b[h.bits+32] == 1 && b[h.bits+33] == b[h.bits+35]) {
+        return match simd.findEither(input,b[h.bits+33],b[h.bits+34],from) {
+          .Some(i) => i, .None => input.len,
+        };
+      }
+    }
+    for (i := from; i < input.len; i++) {
+      unit := (usize)input[i];
+      if (unit > 255 || (b[h.bits+unit/8] & ((u8)1 << (unit & 7))) != 0) return i;
+    }
+  } else if (h.code != 0) {
+    for (i := from; i < input.len; i++) if (one(b,h.first,(u32)input[i],unicode)) return i;
+  } else return from;
+  return input.len;
+}
+
 fn execute<T>(x: &mut Executor,p: &Program,input: &[T],start: usize) -> Result<bool,Error> {
   x.result = 0;
   if (input.len > 2147483647 || start > input.len) return .Err(Error.invalid(start));
@@ -204,11 +307,31 @@ fn execute<T>(x: &mut Executor,p: &Program,input: &[T],start: usize) -> Result<b
   paired := sizeof(T) == 2 && unicode;
   pos := start;
   if (paired && pos != 0 && pos < input.len && low((u32)input[pos]) && high((u32)input[pos-1])) pos--;
+  search := plan(b);
+  pc: usize = 8;
+  fast := !paired && search.first != 0;
+  if (search.kind == op.HINT_ANCHORED) {
+    if (pos != 0) return .Ok(false);
+    pc = 19;
+    fast = false;
+  } else if (!paired && (search.kind == op.HINT_LITERAL || search.kind == op.HINT_REQUIRED)) {
+    if let .Some(index) = literal<T>(b,&search,input,pos) {
+      if (search.kind == op.HINT_LITERAL && p.captureCount() == 1) {
+        x.slots[0] = (i32)index;
+        x.slots[1] = (i32)(index+search.n);
+        x.result = 2;
+        return .Ok(true);
+      }
+    } else return .Ok(false);
+  }
+  if (fast && search.code != 0 && search.code != op.OP_LINE_START) {
+    pos = skip<T>(b,&search,input,pos,unicode);
+    if (pos == input.len) return .Ok(false);
+  }
   base := 2*p.captureCount();
   x.frames.count = 0;
   x.undo.count = 0;
   for (i: usize = 0; i < base; i++) x.slots[i] = -1;
-  pc: usize = 8;
   interrupt: usize = 10000;
   while (true) {
     code := b[pc];
@@ -225,6 +348,9 @@ fn execute<T>(x: &mut Executor,p: &Program,input: &[T],start: usize) -> Result<b
         pos++;
         pc += 3;
       }
+    } else if (code == op.OP_ANY && pc == 13 && fast) {
+      if (pos == input.len) failed = true;
+      else { pos = skip<T>(b,&search,input,pos+1,unicode); pc++; }
     } else if (code <= op.OP_NOT_SPACE || code >= op.OP_RANGE && code <= op.OP_RANGE32_I ||
                code == op.OP_CLASS || code == op.OP_CLASS_I) {
       if (pos == input.len) failed = true;

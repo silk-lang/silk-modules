@@ -1,0 +1,228 @@
+// ECMAScript class escapes, ranges and Unicode set algebra.
+// Adapted from SilkJS f87d615 and QuickJS. See ../LICENSE.quickjs.
+import regexp.types { Error, checked, unicode, stackAddress }
+import regexp.opcodes as op
+import regexp.escape { at, parseEscape, digit }
+import regexp.strings { Strings }
+import unicode_properties as props
+import unicode_case { canonicalize, isWordByte }
+import unicode_ranges { CharRange, Operation }
+import utf8
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.text { findByte }
+
+pub owned struct Atom {
+  pub set: Strings, pub cp: u32, pub isSet: bool, pub next: usize,
+}
+fn literal(a: AllocRef,cp: u32,next: usize) -> Atom {
+  r: Atom = { .set = Strings.new(a), .cp = cp, .next = next };
+  return r;
+}
+fn group(set: Strings,next: usize) -> Atom {
+  r: Atom = { .set = set, .isSet = true, .next = next };
+  return r;
+}
+
+fn visit(set: &mut Strings,seq: &[u32]) -> Result<bool,AllocError> { return set.add(seq); }
+fn property(a: AllocRef,s: str,offset: usize,flags: u32,inverted: bool,inside: bool) -> Result<Atom,Error> {
+  invalid: str<'static> = inside ? "Invalid property name in character class" : "Invalid property name";
+  if (at(s,offset) != '{') return .Err(Error.syntax(offset,invalid));
+  start := offset+1;
+  p := start;
+  while (isWordByte((u32)at(s,p))) {
+    if (p-start >= 63) return .Err(Error.syntax(p,invalid));
+    p++;
+  }
+  key: str = "";
+  name := s[start..p];
+  if (at(s,p) == '=') {
+    key = name;
+    p++;
+    start = p;
+    while (isWordByte((u32)at(s,p))) {
+      if (p-start >= 63) return .Err(Error.syntax(p,invalid));
+      p++;
+    }
+    if (key.len == 0) return .Err(Error.syntax(offset,invalid));
+    name = s[start..p];
+  }
+  if (at(s,p) != '}') return .Err(Error.syntax(p,invalid));
+  set := Strings.new(a);
+  sets := (flags & op.FLAG_UNICODE_SETS) != 0;
+  fold := (flags & op.FLAG_IGNORECASE) != 0;
+  range := match props.resolve(a,key,name) {
+    .Ok(r) => r, .Err(_) => { return .Err(Error.memory()); },
+  };
+  if let .Some(r) = range { set.ranges = r; }
+  else {
+    if (inverted || !sets || key.len > 0) return .Err(Error.syntax(offset,invalid));
+    if (!(try checked(props.sequences<Strings>(a,name,&mut set,visit)))) return .Err(Error.syntax(offset,invalid));
+  }
+  // With v the complement applies after folding. With u the order reverses.
+  if (fold && sets) try checked(set.fold(true));
+  if (inverted) try checked(set.ranges.invert());
+  if (fold && !sets) try checked(set.fold(true));
+  return .Ok(group(set,p+1));
+}
+
+fn builtin(a: AllocRef,c: u8,next: usize) -> Result<Atom,Error> {
+  set := Strings.new(a);
+  if (c == 'd' || c == 'D') try checked(set.ranges.addInterval(48,58));
+  else if (c == 'w' || c == 'W') {
+    try checked(set.ranges.addInterval(48,58));
+    try checked(set.ranges.addInterval(65,91));
+    try checked(set.ranges.addInterval(95,96));
+    try checked(set.ranges.addInterval(97,123));
+  } else {
+    gaps: [20]u32 = {9,14,32,33,160,161,5760,5761,8192,8203,8232,8234,8239,8240,8287,8288,12288,12289,65279,65280};
+    for (i: usize = 0; i < 20; i+=2) try checked(set.ranges.addInterval(gaps[i],gaps[i+1]));
+  }
+  if (c == 'D' || c == 'S' || c == 'W') try checked(set.ranges.invert());
+  return .Ok(group(set,next));
+}
+fn includes(chars: str,c: u8) -> bool {
+  return match findByte(chars,c,0) { .Some(_) => true, .None => false, };
+}
+
+pub fn parseAtom(a: AllocRef,s: str,offset: usize,flags: u32,inside: bool,allowSets: bool) -> Result<Atom,Error>;
+pub fn parseClass(a: AllocRef,s: str,offset: usize,flags: u32,depth: usize,limit: usize) -> Result<Atom,Error>;
+
+fn disjunction(a: AllocRef,s: str,offset: usize,flags: u32) -> Result<Atom,Error> {
+  if (at(s,offset) != '{') return .Err(Error.syntax(offset,"Invalid escape"));
+  set := Strings.new(a);
+  values := Vec<u32>.new(a);
+  p := offset+1;
+  while (true) {
+    while (at(s,p) != '}' && at(s,p) != '|') {
+      atom := try parseAtom(a,s,p,flags,true,false);
+      try checked(values.push(atom.cp));
+      p = atom.next;
+    }
+    try checked(set.add(values.asSlice()));
+    if (s[p++] == '}') break;
+    values.clear();
+  }
+  if ((flags & op.FLAG_IGNORECASE) != 0) try checked(set.fold(true));
+  return .Ok(group(set,p));
+}
+
+pub fn parseAtom(a: AllocRef,s: str,offset: usize,flags: u32,inside: bool,allowSets: bool) -> Result<Atom,Error> {
+  if (offset >= s.len) return .Err(Error.syntax(offset,"Unterminated character class"));
+  full := unicode(flags);
+  sets := (flags & op.FLAG_UNICODE_SETS) != 0;
+  p := offset;
+  c := s[p];
+  if (c == 92) {
+    p++;
+    if (p == s.len) return .Err(Error.syntax(p,"\\ at end of pattern"));
+    c = s[p++];
+    if (allowSets && includes("dDsSwW",c)) return builtin(a,c,p);
+    if (c == 'c') {
+      control := at(s,p);
+      if (control >= 65 && control <= 90 || control >= 97 && control <= 122 ||
+          inside && !full && (digit(control) || control == 95)) return .Ok(literal(a,(u32)control & 31,p+1));
+      if (full) return .Err(Error.syntax(offset,"Invalid Unicode escape"));
+      return .Ok(literal(a,92,p-1));
+    }
+    if (c == '-') {
+      if (!inside && full) return .Err(Error.syntax(offset,"Invalid escape"));
+      return .Ok(literal(a,45,p));
+    }
+    if (includes("^$\\.*+?()[]{}|/",c)) return .Ok(literal(a,(u32)c,p));
+    if ((c == 'p' || c == 'P') && full && allowSets) return property(a,s,p,flags,c == 'P',inside);
+    if (c == 'q' && sets && allowSets && inside) return disjunction(a,s,p,flags);
+    p--;
+    escaped := parseEscape(s,p,full ? 2 : 0);
+    if (escaped.codePoint >= 0) return .Ok(literal(a,(u32)escaped.codePoint,escaped.next));
+    if (full) return .Err(Error.syntax(offset,c == 'u' ? "Invalid Unicode escape" : "Invalid escape"));
+  } else if (inside && sets) {
+    if (includes("()[]{}/-|",c)) return .Err(Error.syntax(p,"Invalid character in character class"));
+    if (at(s,p+1) == c && includes("&!#$%*+,.:;<=>?@^\x60~",c))
+      return .Err(Error.syntax(p,"Invalid set operation in character class"));
+  }
+  if (c < 128) return .Ok(literal(a,(u32)c,p+1));
+  if let .Some(item) = utf8.decode(s[p..]) {
+    if (item.codePoint <= 0xffff || full && item.codePoint <= 0x10ffff)
+      return .Ok(literal(a,item.codePoint,p+item.length));
+  }
+  return .Err(Error.syntax(p,"malformed unicode char"));
+}
+
+fn include(set: &mut Strings,atom: &Atom,flags: u32) -> Result<bool,Error> {
+  if (atom.isSet) return checked(set.apply(&atom.set,.Union));
+  cp := (flags & op.FLAG_IGNORECASE) != 0 ? canonicalize(atom.cp,unicode(flags)) : atom.cp;
+  return checked(set.ranges.addInterval(cp,cp+1));
+}
+fn operand(a: AllocRef,s: str,p: usize,flags: u32,depth: usize,limit: usize) -> Result<Atom,Error> {
+  if (at(s,p) == '[') return parseClass(a,s,p,flags,depth,limit);
+  atom := try parseAtom(a,s,p,flags,true,true);
+  if (atom.isSet) return .Ok(atom);
+  set := Strings.new(a);
+  try include(&mut set,&atom,flags);
+  return .Ok(group(set,atom.next));
+}
+
+pub fn parseClass(a: AllocRef,s: str,offset: usize,flags: u32,depth: usize,limit: usize) -> Result<Atom,Error> {
+  if (depth == 0 || limit != 0 && stackAddress() < limit) return .Err(Error.stack(offset));
+  if (at(s,offset) != '[') return .Err(Error.syntax(offset,"expecting '['"));
+  p := offset+1;
+  invert := at(s,p) == '^';
+  if (invert) p++;
+  set := Strings.new(a);
+  sets := (flags & op.FLAG_UNICODE_SETS) != 0;
+  full := unicode(flags);
+  first := true;
+  while (at(s,p) != ']') {
+    if (sets && at(s,p) == '[') {
+      nested := try parseClass(a,s,p,flags,depth-1,limit);
+      try checked(set.apply(&nested.set,.Union));
+      p = nested.next;
+    } else {
+      atom := try parseAtom(a,s,p,flags,true,true);
+      p = atom.next;
+      range := false;
+      if (at(s,p) == '-' && at(s,p+1) != ']' && !(sets && first && at(s,p+1) == '-')) {
+        if (atom.isSet) {
+          if (full) return .Err(Error.syntax(p,"Invalid character class"));
+        } else {
+          end := try parseAtom(a,s,p+1,flags,true,true);
+          if (end.isSet) {
+            if (full) return .Err(Error.syntax(p,"Invalid character class"));
+          } else {
+            if (end.cp < atom.cp) return .Err(Error.syntax(p,"Range out of order in character class"));
+            if ((flags & op.FLAG_IGNORECASE) != 0) {
+              r := CharRange.new(a);
+              try checked(r.addInterval(atom.cp,end.cp+1));
+              try checked(r.canonicalize(full));
+              try checked(set.ranges.apply(&r,.Union));
+            } else try checked(set.ranges.addInterval(atom.cp,end.cp+1));
+            range = true;
+            first = false;
+            p = end.next;
+          }
+        }
+      }
+      if (!range) try include(&mut set,&atom,flags);
+    }
+    if (sets && first && (at(s,p) == '&' || at(s,p) == '-') && at(s,p) == at(s,p+1)) {
+      symbol := s[p];
+      operation: Operation = symbol == '&' ? .Intersection : .Subtract;
+      while (at(s,p) != ']') {
+        if (at(s,p) != symbol || at(s,p+1) != symbol)
+          return .Err(Error.syntax(p,"Invalid set operation in character class"));
+        if (symbol == '&' && at(s,p+2) == '&') return .Err(Error.syntax(p+2,"Invalid character in character class"));
+        right := try operand(a,s,p+2,flags,depth-1,limit);
+        try checked(set.apply(&right.set,operation));
+        p = right.next;
+      }
+    }
+    first = false;
+  }
+  if (invert) {
+    if (!set.strings.isEmpty()) return .Err(Error.syntax(p,"Negated character class may contain strings"));
+    try checked(set.ranges.invert());
+  }
+  return .Ok(group(set,p+1));
+}
