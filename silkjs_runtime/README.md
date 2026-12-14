@@ -282,6 +282,14 @@ pipelined responses in request order, supports streaming and trailers,
 and pools idle client sockets by origin. Upgrade handoff, CONNECT tunnels,
 the full Agent option set and Node's timeout policies remain incomplete.
 
+The [`silk:serve`](builtins/serve.vel) factory accepts a Fetch handler,
+listens on an IP address or localhost and provides `url`, `pendingRequests`,
+`ref()`, `unref()` and `stop(force)`. The handler can return a Response
+or a promise. The adapter buffers incoming bodies before calling the
+handler. It streams outgoing ReadableStreams with backpressure, preserving
+the HTTP pipeline order. The native direct-write fast path in Silk has
+no separate Vel implementation yet.
+
 Run `sh network_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 with Node 24 to compare the original reactor test and selected HTTP, TCP and UDP fixtures against Node. The local
 tests also check immediate queue fairness, empty UDP datagrams, resolver

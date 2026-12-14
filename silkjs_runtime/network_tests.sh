@@ -8,12 +8,21 @@ echo "$actual"
 actual=$("$cli" builtins/dns.cjs)
 test "$actual" = 'DNS system lookup, resolver isolation and packet validation passed'
 echo "$actual"
+actual=$("$cli" builtins/emitter.cjs)
+test "$actual" = 'Emitter identity and one-shot removal passed'
+echo "$actual"
 if [ "$#" -ge 2 ]; then
   actual=$("$cli" builtins/http.cjs)
   test "$actual" = 'HTTP chunking, trailers and header validation passed'
   echo "$actual"
   actual=$("$cli" "$2/dns-resolver-smoke.cjs")
   test "$actual" = 'dns resolver smoke ok'
+  echo "$actual"
+  actual=$("$cli" builtins/serve.mjs)
+  test "$actual" = 'Serve validation, binding and shutdown passed'
+  echo "$actual"
+  actual=$("$cli" "$2/serve-smoke.cjs")
+  test "$actual" = 'serve smoke ok'
   echo "$actual"
   script=net-reactor-smoke.cjs
   expected=$(node "$2/$script")
