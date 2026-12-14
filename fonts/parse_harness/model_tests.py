@@ -17,7 +17,7 @@ GROUPS = {
         notoEmoji notoSansJp dmapBatch dmapMappings dmapOnly symbolNotdef macRoman unicodeFormat0
         cmap15Order0 cmap15Order1 cmap15Delta0 cmap15Delta1 dmap15Only'''.split(),
     'variation': ['fontVorg', 'fontCubicGlyf', 'fontLinearGradientRectColr1', 'fontVazirmatnVarTrimmed'],
-    'cff': ['notoSerifFont', 'notoSerifTable'],
+    'cff': ['notoSerifFont', 'iconsFont', 'cantarellFont', 'notoSerifTable'],
 }
 
 
