@@ -1,0 +1,120 @@
+'use strict';
+// Invoke Preview 1 imports from JS against real WAMR memory. These exercise
+// paths not covered by the upstream assembled lifecycle and stdio guests.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { WASI } = require('node:wasi');
+const base = fs.mkdtempSync(join(tmpdir(), 'vel-wasi-'));
+const memory = new WebAssembly.Memory({initial:1, maximum:2});
+const view = new DataView(memory.buffer);
+const u32 = p => view.getUint32(p,true);
+const set = (p,v) => view.setUint32(p,v,true);
+function text(p,s) {
+  for (let i=0;i<s.length;++i) view.setUint8(p+i,s.charCodeAt(i));
+}
+function read(p,n) {
+  let s='';
+  for (let i=0;i<n;++i) s+=String.fromCharCode(view.getUint8(p+i));
+  return s;
+}
+try {
+  assert.throws(()=>new WASI({version:'preview1',preopens:{'/':join(base,'missing')}}),
+                {code:'UVWASI_ENOENT',syscall:'uvwasi_init',errno:44});
+  const wasi = new WASI({version:'preview1',preopens:{'/test':base},args:['a','b']});
+  const w = wasi.wasiImport;
+  assert.equal(Object.keys(w).length,46);
+  assert.throws(()=>w.args_sizes_get(0,4),{code:'ERR_WASI_NOT_STARTED'});
+  wasi.initialize({exports:{memory}});
+  assert.equal(w.fd_prestat_dir_name(3,0,2),42);
+  assert.equal(w.fd_prestat_dir_name(3,0,5),0);
+  assert.equal(read(0,5),'/test');
+  text(100,'alpha'); text(110,'beta'); text(120,'link'); text(130,'dir');
+  text(150,'../bad'); text(170,'dir/../alpha');
+  const open = (path,size,flags,slot) => w.path_open(3,1,path,size,flags,0xe001ffn,0n,0,slot);
+  assert.equal(open(150,6,1,16),76);
+  assert.equal(open(100,5,1,65535),61);
+  assert.equal(fs.existsSync(join(base,'alpha')),false);
+  assert.equal(open(100,5,1,16),0);
+  const fd = u32(16);
+  assert.equal(w.fd_advise(fd,0n,10n,0),0);
+  assert.equal(w.fd_allocate(fd,0n,32n),0);
+  assert.equal(w.fd_filestat_set_size(fd,5n),0);
+  assert.equal(w.fd_fdstat_set_flags(fd,0),0);
+  assert.equal(w.fd_fdstat_get(fd,64),0);
+  assert.equal(view.getUint8(64),4);
+  set(32,100);set(36,5);set(40,65535);set(44,3);
+  assert.equal(w.fd_pwrite(fd,32,2,0n,20),61);
+  assert.equal(read(100,5),'alpha');
+  assert.equal(w.fd_pwrite(fd,32,1,0n,20),0);
+  assert.equal(u32(20),5);
+  assert.equal(w.fd_tell(fd,24),0);
+  assert.equal(u32(24),0);
+  set(32,200);
+  assert.equal(w.fd_pread(fd,32,1,0n,20),0);
+  assert.equal(read(200,5),'alpha');
+  assert.equal(w.fd_datasync(fd),0);
+  assert.equal(w.fd_sync(fd),0);
+  assert.equal(w.fd_filestat_set_times(fd,0n,0n,3),28);
+  assert.equal(w.fd_filestat_set_times(fd,1000000000n,2000000000n,5),0);
+  assert.equal(w.fd_filestat_get(fd,256),0);
+  assert.equal(u32(288),5);
+  assert.equal(u32(296),1000000000);
+  assert.equal(u32(304),2000000000);
+  assert.equal(w.path_filestat_set_times(3,0,100,5,0n,3000000000n,4),0);
+  assert.equal(w.path_filestat_get(3,0,100,5,256),0);
+  assert.equal(u32(304),3000000000);
+  assert.equal(w.path_create_directory(3,130,3),0);
+  assert.equal(open(170,12,0,20),0);
+  const second = u32(20);
+  assert.equal(w.fd_renumber(fd,second),0);
+  assert.equal(w.fd_close(fd),8);
+  assert.equal(w.fd_fdstat_set_rights(second,2n,0n),0);
+  assert.equal(w.fd_fdstat_set_rights(second,64n,0n),76);
+  assert.equal(w.fd_write(second,32,1,20),76);
+  assert.equal(w.fd_close(second),0);
+  assert.equal(w.path_symlink(150,6,3,120,4),76);
+  assert.equal(w.path_symlink(100,5,3,120,4),0);
+  assert.equal(w.path_readlink(3,120,4,256,5,20),42);
+  assert.equal(w.path_readlink(3,120,4,256,6,20),0);
+  assert.equal(read(256,5),'alpha');
+  assert.equal(open(120,4,0,16),0);
+  assert.equal(w.fd_close(u32(16)),0);
+  assert.equal(w.path_unlink_file(3,120,4),0);
+  assert.equal(w.path_link(3,0,100,5,3,110,4),0);
+  assert.equal(w.path_rename(3,110,4,3,120,4),0);
+  assert.equal(w.fd_readdir(3,256,512,0n,20),0);
+  let entries=[];
+  for(let p=256;p<256+u32(20);) {
+    const n=u32(p+16);
+    entries.push(read(p+24,n));
+    p+=24+n;
+  }
+  assert.deepEqual(entries.sort(),['alpha','dir','link']);
+  assert.equal(w.path_remove_directory(3,130,3),0);
+  assert.equal(w.path_unlink_file(3,120,4),0);
+  assert.equal(w.path_unlink_file(3,100,5),0);
+  assert.equal(w.clock_res_get(1,16),0);
+  assert.equal(u32(16),1);
+  assert.equal(w.clock_time_get(0,0n,16),0);
+  assert.equal(w.clock_time_get(4,0n,16),28);
+  assert.equal(w.sched_yield(),0);
+  assert.equal(w.random_get(200,256),0);
+  assert.equal(w.proc_raise(0),52);
+  assert.equal(w.sock_accept(3,0,65535),61);
+  assert.equal(w.sock_send(3,65535,1,0,24),61);
+  assert.equal(w.sock_recv(3,32,1,1,20,24),58);
+  assert.equal(w.sock_shutdown(3,0),76);
+  set(1024,23);
+  assert.equal(w.poll_oneoff(1024,2048,1,24),0);
+  assert.equal(u32(2048),23);
+  assert.equal(u32(24),1);
+  view.setUint8(1032,1);set(1040,300);
+  assert.equal(w.poll_oneoff(1024,2048,1,24),0);
+  assert.equal(u32(2056)&0xffff,8);
+  memory.grow(1);
+  assert.equal(w.args_sizes_get(65536,65540),0);
+  assert.equal(new DataView(memory.buffer).getUint32(65536,true),2);
+  console.log('WASI descriptor, path, clock and memory checks passed');
+} finally { fs.rmSync(base,{recursive:true,force:true}); }

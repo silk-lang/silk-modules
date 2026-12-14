@@ -113,7 +113,12 @@ const WebAssembly = (function(native) {
     if(k==='LinkError')return new LinkError(m);
     if(k==='SuspendError')return new SuspendError(m);
     if(k==='function'){
-      const f=wrapped?function(){return enter(f,arguments)}:function(){return n('call',f,arguments)};
+      // Skip allocating an arguments array for small, synchronous exports.
+      const f=wrapped?function(){return enter(f,arguments)}:
+        length===0?function(){return n('apply',f)}:
+        length===1?function(a){return n('apply',f,a)}:
+        length===2?function(a,b){return n('apply',f,a,b)}:
+        function(){return n('call',f,arguments)};
       Object.defineProperty(f,'name',{value:m,configurable:true});
       Object.defineProperty(f,'length',{value:length,configurable:true});
       return home(f);
@@ -264,10 +269,13 @@ const WebAssembly = (function(native) {
   }
 
   function validate(b,options){
-    if(options===undefined)return n('validate',null,b);
+    if(options===undefined)return n('validate',b);
+    return withOptions(b,options);
+  }
+  function withOptions(b,options){
     let config;
     try{config=parse(options)}catch(_){return false}
-    return n('validate',null,b,config);
+    return n('validate',b,config);
   }
   function compile(b,options){
     try{return Promise.resolve(new Module(b,options))}

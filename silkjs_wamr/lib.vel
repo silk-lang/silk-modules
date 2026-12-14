@@ -40,11 +40,14 @@ owned struct Pending {
   pin: Option<js.OwnedValue>,
   invocation: *u8, handle: *u8, ticket: Value, count: u32, next: *Pending,
 }
+extern fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+
 struct Context {
   a: AllocRef, store: *u8, vm: *VM,
   head: *Owner, roots: *Root, wrappers: [256]*Owner,
   pins: *Vec<js.OwnedValue>, primary: Value, factory: Value, count: usize,
   limited: bool, remaining: usize,
+  validation: *u8, validated: usize,
   callbackOom: bool, jsTag: *u8, pending: *Pending,
 }
 
@@ -154,6 +157,7 @@ impl Realm {
         (*c).roots = (*root).next;
         sys.free((*u8)root);
       }
+      if ((*c).validation != nullptr) sys.free((*c).validation);
       self.pins.clear();
       sys.free((*u8)c);
     }
@@ -556,7 +560,22 @@ fn compileModule(vm: &mut VM, c: *Context, receiver: Value, input: Value, option
   if (vm.hasBytes(input)) {
     bytes := vm.bytes(input);
     if (options.tag == .Undefined) {
+      // Small feature probes recur across libraries. Keep only the last
+      // successful, option-free validation. Compare every byte, including
+      // mutations through aliases. Never reuse concurrently mutable memory.
+      cacheable := validate && bytes.len > 0 && bytes.len <= 4096 && !vm.isShared(input);
+      if (cacheable) unsafe {
+        if ((*c).validated == bytes.len && memcmp((*c).validation,bytes.ptr,bytes.len) == 0)
+          return .Ok(boolean(true));
+      }
       module := unsafe { sys.silk_wasm_compile((*c).store,bytes.ptr,bytes.len,nullptr) };
+      if (cacheable && module != nullptr) unsafe {
+        if ((*c).validation == nullptr) (*c).validation = sys.calloc(1,4096);
+        if ((*c).validation != nullptr) {
+          _ := __builtin_memcpy((*c).validation,bytes.ptr,bytes.len);
+          (*c).validated = bytes.len;
+        }
+      }
       return compiled(vm,c,receiver,module,validate);
     }
     handle := unsafe { sys.silk_wasm_compile((*c).store,bytes.ptr,bytes.len,&config) };
@@ -820,7 +839,7 @@ fn resume(vm: &mut VM, c: *Context, handle: *u8, ticket: Value, input: Value,
   }
 }
 
-fn invoke(vm: &mut VM, c: *Context, handle: *u8, args: Value) -> Result<Value,AllocError> {
+fn invoke(vm: &mut VM, c: *Context, handle: *u8, args: Value, second: Value, direct: bool) -> Result<Value,AllocError> {
   info: TypeInfo = {};
   if (unsafe { sys.silk_wasm_function_type(handle,&mut info) } == 0) return storeError(vm,c);
   // Most function signatures fit on the stack. Large ones spill to the allocator.
@@ -829,7 +848,7 @@ fn invoke(vm: &mut VM, c: *Context, handle: *u8, args: Value) -> Result<Value,Al
   if (info.parameterCount > 8) try large.pushRepeated(local[0],info.parameterCount);
   p := info.parameterCount > 8 ? large.asMutSlice().ptr : local[..].ptr;
   for (i: u32 = 0; i < info.parameterCount; i++) {
-    value := vm.valueAt(args,i);
+    value := direct ? (i == 0 ? args : i == 1 ? second : undefined()) : vm.valueAt(args,i);
     if (!unsafe { toNative(vm,c,info.types[i],value,&mut p[i]) }) return typeError(vm);
   }
   promising := unsafe { sys.silk_wasm_function_promising(handle) };
@@ -1004,7 +1023,6 @@ fn backingBuffer(vm: &mut VM, c: *Context, handle: *u8, size: u64) -> Result<Val
 
 fn memory(vm: &mut VM, c: *Context, handle: *u8, op: str, arg: Value, extra: Value) -> Result<Value,AllocError> {
   size := unsafe { sys.silk_wasm_memory_size(handle) };
-  if (eq(op,"buffer")) return backingBuffer(vm,c,handle,size);
   if (eq(op,"byteLength")) return .Ok(number((f64)size));
   if (eq(op,"shared")) return .Ok(boolean(unsafe { sys.silk_wasm_memory_shared(handle) != 0 }));
   offset := match indexOf(vm,arg) { .Some(v) => v, .None => { return typeError(vm); } };
@@ -1068,10 +1086,31 @@ fn resource(vm: &mut VM, c: *Context, handle: *u8, kind: u32, op: str, arg: Valu
 
 fn dispatchAt(vm: &mut VM, c: *Context, args: NativeCall, offset: usize) -> Result<Value,AllocError> {
   command := args.arg(vm,offset+0);
+  // Most operations return without copying command bytes, looking up
+  // optional arguments or testing unrelated resource types. Read all
+  // string flags before operations which can reenter the VM.
+  name := vm.asText(command);
+  if (eq(name,"validate")) {
+    bytes := args.arg(vm,offset+1);
+    options := args.arg(vm,offset+2);
+    return compileModule(vm,c,undefined(),bytes,options,true);
+  }
+  direct := eq(name,"apply");
+  if (direct || eq(name,"call")) {
+    h := lookup(c,args.arg(vm,offset+1));
+    if (h == nullptr || unsafe { sys.silk_wasm_kind(h) } != FUNCTION) return typeError(vm);
+    one := args.arg(vm,offset+2); two := args.arg(vm,offset+3);
+    return invoke(vm,c,h,one,two,direct);
+  }
+  if (eq(name,"buffer")) {
+    h := lookup(c,args.arg(vm,offset+1));
+    if (h == nullptr || unsafe { sys.silk_wasm_kind(h) } != MEMORY) return typeError(vm);
+    return backingBuffer(vm,c,h,unsafe { sys.silk_wasm_memory_size(h) });
+  }
   data: [24]u8 = {};
-  n := vm.asText(command).len;
+  n := name.len;
   if (n > 24) return typeError(vm);
-  for (i: usize = 0; i < n; i++) data[i] = vm.asText(command)[i];
+  for (i: usize = 0; i < n; i++) data[i] = name[i];
   op: str = data[..n];
   obj := args.arg(vm,offset+1);
   arg := args.arg(vm,offset+2);
@@ -1100,7 +1139,7 @@ fn dispatchAt(vm: &mut VM, c: *Context, args: NativeCall, offset: usize) -> Resu
     return wrapper(vm,c,module);
   }
   if (eq(op,"jsTag")) return wrapper(vm,c,jsTag(c));
-  if (eq(op,"validate") || eq(op,"module")) return compileModule(vm,c,obj,arg,extra,eq(op,"validate"));
+  if (eq(op,"module")) return compileModule(vm,c,obj,arg,extra,false);
   if (eq(op,"instance")) return instantiate(vm,c,obj,arg,extra);
   explicit := args.arg(vm,offset+4).id != 0;
   if (eq(op,"memory") || eq(op,"table") || eq(op,"global") || eq(op,"tag"))
@@ -1162,7 +1201,6 @@ fn dispatchAt(vm: &mut VM, c: *Context, args: NativeCall, offset: usize) -> Resu
     return wrapper(vm,c,promised);
   }
   if (kind == FUNCTION && eq(op,"resume")) return resume(vm,c,handle,arg,extra,explicit);
-  if (kind == FUNCTION && eq(op,"call")) return invoke(vm,c,handle,arg);
   return typeError(vm);
 }
 

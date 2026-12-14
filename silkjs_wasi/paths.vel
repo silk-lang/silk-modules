@@ -1,0 +1,209 @@
+import status
+import os
+import call as op
+import descriptors { Table, Entry }
+import rights as r
+import guest { Guest }
+import std.os.fs as raw
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text { findByte }
+
+owned struct Directory { fd: i32 }
+impl Drop for Directory {
+  fn drop(self: &mut Self) { unsafe { raw.close(self.fd); } }
+}
+
+// Keep every ancestor open while walking the path. '..' can only return to
+// a descriptor already on this stack. Resolve symlinks in userspace and
+// always open with O_NOFOLLOW, including the final component.
+owned struct Path {
+  a: AllocRef,
+  stack: Vec<Directory>,
+  parent: i32,
+  leaf: ByteBuf,
+  directory: bool,
+}
+impl Path {
+  fn make(a: AllocRef) -> Self {
+    path: Self = {a,Vec<Directory>.new(a),-1,ByteBuf.new(a),false};
+    return path;
+  }
+
+  fn resolve(self: &mut Self, root: i32, input: &[u8], follow: bool) -> Result<i32,AllocError> {
+    if (input.len == 0) return .Ok(44);
+    if (input.len >= 4096) return .Ok(37);
+    data := try ByteBuf.fromSlice(self.a,input);
+    if (data.asBytes()[0] == 47) return .Ok(76);
+    if let .Some(_) = findByte(data.asStr(),0,0) { return .Ok(28); }
+    self.directory = data.asBytes()[data.len()-1] == 47;
+    links: usize = 0;
+    offset: usize = 0;
+    self.parent = root;
+    while (true) {
+      while (offset < data.len() && data.asBytes()[offset] == 47) offset++;
+      self.leaf.clear();
+      if (offset >= data.len()) {
+        try self.leaf.push(46);
+        return .Ok(0);
+      }
+      start := offset;
+      while (offset < data.len() && data.asBytes()[offset] != 47) offset++;
+      try self.leaf.pushBytes(data.asBytes()[start..offset]);
+      if (self.leaf.eqStr(".")) continue;
+      if (self.leaf.eqStr("..")) {
+        if (self.stack.isEmpty()) return .Ok(76);
+        self.stack.truncate(self.stack.len()-1);
+        self.parent = self.stack.isEmpty() ? root : self.stack.asSlice()[self.stack.len()-1].fd;
+        continue;
+      }
+      if (offset == data.len() && !follow) return .Ok(0);
+      name := try self.leaf.asCStr();
+      if (offset != data.len()) {
+        fd := unsafe { os.openat(self.parent,name,os.directory | os.nofollow | raw.O_CLOEXEC) };
+        if (fd >= 0) {
+          dir: Directory = {fd};
+          try self.stack.push(dir);
+          self.parent = fd;
+          continue;
+        }
+        code := os.error();
+        if (code != 54 && code != 32) return .Ok(code);
+      }
+      target: [4096]u8 = {};
+      n := unsafe { os.readlinkat(self.parent,name,target[..].ptr,4096) };
+      if (n < 0) {
+        err := os.error();
+        if (err == 28) return .Ok(offset == data.len() ? 0 : 54);
+        if (err == 44 && offset == data.len()) return .Ok(0);
+        return .Ok(err);
+      }
+      links++;
+      if (links > 40) return .Ok(32);
+      if (n == 0 || target[0] == 47) return .Ok(76);
+      if ((usize)n + data.len()-offset >= 4096) return .Ok(37);
+      next := try ByteBuf.fromSlice(self.a,target[..(usize)n]);
+      try next.pushBytes(data.asBytes()[offset..]);
+      _ := ops.replace<ByteBuf>(&mut data,next);
+      offset = 0;
+    }
+  }
+}
+
+fn bytes(g: &Guest, p: u64, n: u64) -> &[u8] {
+  view: &[u8] = { .ptr = unsafe { g.data+p }, .len = n };
+  return view;
+}
+
+fn open(files: &mut Table, g: Guest, x: &[u64]) -> Result<i32,AllocError> {
+  if (!g.has(x[2],x[3]) || !g.has(x[8],4)) return .Ok(61);
+  read := (x[5] & (r.FD_READ | r.FD_READDIR)) != 0;
+  write := (x[5] & (r.FD_DATASYNC | r.FD_WRITE | r.FD_ALLOCATE | r.FD_FILESTAT_SET_SIZE)) != 0;
+  flags := write ? (read ? raw.O_RDWR : raw.O_WRONLY) : raw.O_RDONLY;
+  base := r.PATH_OPEN;
+  inherit := x[5] | x[6];
+  if ((x[4] & 1) != 0) { flags |= raw.O_CREAT; base |= r.PATH_CREATE_FILE; }
+  if ((x[4] & 2) != 0) flags |= os.directory;
+  if ((x[4] & 4) != 0) flags |= raw.O_EXCL;
+  if ((x[4] & 8) != 0) { flags |= raw.O_TRUNC; base |= r.PATH_FILESTAT_SET_SIZE; }
+  flags |= os.flags(x[7]);
+  if ((x[7] & 2) != 0) inherit |= r.FD_DATASYNC;
+  if ((x[7] & 24) != 0) inherit |= r.FD_SYNC;
+  if (write && (flags & (raw.O_APPEND | raw.O_TRUNC)) == 0) inherit |= r.FD_SEEK;
+  found := files.check(x[0],base,inherit);
+  if (found != 0) return .Ok(found);
+  path := Path.make(files.a);
+  result := try path.resolve(files.rows.asSlice()[x[0]].fd,bytes(&g,x[2],x[3]),(x[1] & 1) != 0);
+  if (result != 0) return .Ok(result);
+  if (path.directory) flags |= os.directory;
+  name := try path.leaf.asCStr();
+  entry := Entry.empty(files.a);
+  fd := unsafe { os.openat(path.parent,name,flags | raw.O_CLOEXEC | os.nofollow,0666) };
+  status := entry.bind(fd,flags);
+  if (status != 0) return .Ok(status);
+  entry.base &= x[5];
+  entry.inherit &= x[6];
+  id := try files.insert(entry);
+  g.write(x[8],id,4);
+  return .Ok(0);
+}
+
+fn pair(files: &Table, g: Guest, code: usize, x: &[u64]) -> Result<i32,AllocError> {
+  link := code == op.PATH_LINK;
+  i: usize = link ? 2 : 1;
+  if (!g.has(x[i],x[i+1]) || !g.has(x[i+3],x[i+4])) return .Ok(61);
+  from := files.check(x[0],link ? r.PATH_LINK_SOURCE : r.PATH_RENAME_SOURCE,0);
+  if (from != 0) return .Ok(from);
+  to := files.check(x[i+2],link ? r.PATH_LINK_TARGET : r.PATH_RENAME_TARGET,0);
+  if (to != 0) return .Ok(to);
+  src := Path.make(files.a);
+  dst := Path.make(files.a);
+  err := try src.resolve(files.rows.asSlice()[x[0]].fd,bytes(&g,x[i],x[i+1]),link && (x[1]&1) != 0);
+  if (err != 0) return .Ok(err);
+  err = try dst.resolve(files.rows.asSlice()[x[i+2]].fd,bytes(&g,x[i+3],x[i+4]),false);
+  if (err != 0) return .Ok(err);
+  a := try src.leaf.asCStr();
+  b := try dst.leaf.asCStr();
+  if (link) return .Ok(os.status(unsafe { os.linkat(src.parent,a,dst.parent,b,0) }));
+  return .Ok(os.status(unsafe { os.renameat(src.parent,a,dst.parent,b) }));
+}
+
+fn command(files: &mut Table, g: Guest, code: usize, x: &[u64]) -> Result<i32,AllocError> {
+  if (code == op.PATH_OPEN) return open(files,g,x);
+  if (code == op.PATH_LINK || code == op.PATH_RENAME) return pair(files,g,code,x);
+  symlink := code == op.PATH_SYMLINK;
+  stat := code == op.PATH_FILESTAT_GET || code == op.PATH_FILESTAT_SET_TIMES;
+  i: usize = symlink ? 3 : (stat ? 2 : 1);
+  if (!g.has(x[i],x[i+1])) return .Ok(61);
+  if (symlink && !g.has(x[0],x[1])) return .Ok(61);
+  if (code == op.PATH_FILESTAT_GET && !g.has(x[4],64)) return .Ok(61);
+  if (code == op.PATH_READLINK && (!g.has(x[3],x[4]) || !g.has(x[5],4))) return .Ok(61);
+  base := r.PATH_UNLINK_FILE;
+  if (symlink) base = r.PATH_SYMLINK;
+  if (code == op.PATH_READLINK) base = r.PATH_READLINK;
+  if (code == op.PATH_CREATE_DIRECTORY) base = r.PATH_CREATE_DIRECTORY;
+  if (code == op.PATH_REMOVE_DIRECTORY) base = r.PATH_REMOVE_DIRECTORY;
+  if (code == op.PATH_FILESTAT_GET) base = r.PATH_FILESTAT_GET;
+  if (code == op.PATH_FILESTAT_SET_TIMES) base = r.PATH_FILESTAT_SET_TIMES;
+  index := symlink ? x[2] : x[0];
+  found := files.check(index,base,0);
+  if (found != 0) return .Ok(found);
+  fd := files.rows.asSlice()[index].fd;
+  path := Path.make(files.a);
+  err := try path.resolve(fd,bytes(&g,x[i],x[i+1]),stat && (x[1]&1) != 0);
+  if (err != 0) return .Ok(err);
+  name := try path.leaf.asCStr();
+  if (code == op.PATH_FILESTAT_GET) return .Ok(status.get(g,x[4],path.parent,name));
+  if (code == op.PATH_FILESTAT_SET_TIMES) return .Ok(status.setTimes(path.parent,name,x[4],x[5],x[6]));
+  if (code == op.PATH_CREATE_DIRECTORY) return .Ok(os.status(unsafe { os.mkdirat(path.parent,name,0777) }));
+  if (code == op.PATH_REMOVE_DIRECTORY || code == op.PATH_UNLINK_FILE)
+    return .Ok(os.status(unsafe { os.unlinkat(path.parent,name,code == op.PATH_REMOVE_DIRECTORY ? os.removeDir : 0) }));
+  if (symlink) {
+    if (x[1] >= 4096) return .Ok(37);
+    text := try ByteBuf.fromSlice(files.a,bytes(&g,x[0],x[1]));
+    if (text.len() > 0 && text.asBytes()[0] == 47) return .Ok(63);
+    target := Path.make(files.a);
+    err = try target.resolve(fd,text.asBytes(),false);
+    if (err != 0) return .Ok(err);
+    src := try text.asCStr();
+    return .Ok(os.status(unsafe { os.symlinkat(src,path.parent,name) }));
+  }
+  if (code == op.PATH_READLINK) {
+    dest: [4096]u8 = {};
+    n := unsafe { os.readlinkat(path.parent,name,dest[..].ptr,4096) };
+    if (n < 0) return .Ok(os.error());
+    if ((u64)n >= x[4] || n >= 4096) return .Ok(42);
+    g.copy(x[3],dest[..(usize)n]);
+    g.write(x[3]+(u64)n,0,1);
+    g.write(x[5],(u64)n,4);
+    return .Ok(0);
+  }
+  return .Ok(52);
+}
+
+pub fn dispatch(files: &mut Table, g: Guest, code: usize, x: &[u64]) -> i32 {
+  return match command(files,g,code,x) { .Ok(v)=>v,.Err(_)=>48, };
+}

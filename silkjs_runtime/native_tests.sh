@@ -61,12 +61,14 @@ for backend in direct llvm; do
     "$exe" "$work/combined.cjs" > "$work/result"
     diff -u "$work/combined" "$work/result"
     "$exe" --experimental-webstorage storage_tests.cjs
+    "$exe" ../silkjs_wasi/checks.cjs
     if [ -n "${SILKJS_RUNTIME_TESTS:-}" ]; then
       "$exe" "$SILKJS_RUNTIME_TESTS/webstorage-smoke.cjs"
       "$exe" "$SILKJS_RUNTIME_TESTS/webstorage-reentrancy-smoke.cjs"
       sh network_tests.sh "$exe" "$SILKJS_RUNTIME_TESTS"
       sh http2_tests.sh "$exe" "$SILKJS_RUNTIME_TESTS"
       python3 ../silkjs_wamr/tests.py "$exe" "$SILKJS_RUNTIME_TESTS"
+      python3 ../silkjs_wasi/tests.py "$exe" "$SILKJS_RUNTIME_TESTS"
       python3 ../silkjs_inspector/tests.py "$exe" --upstream "$SILKJS_RUNTIME_TESTS"
     else
       sh network_tests.sh "$exe"
