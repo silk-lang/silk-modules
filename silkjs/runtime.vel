@@ -280,6 +280,10 @@ pub owned struct VM {
   arrayIteratorPrototype: u32,
   stringPrototype: u32,
   numberPrototype: u32,
+  // Native accessor handle, not a heap reference. It survives updates
+  // to the descriptor, including deletion and explicit restoration.
+  typedLengthGetter: u32,
+  lengthKey: u32,
   stringIteratorPrototype: u32,
   asyncIteratorPrototype: u32,
   brandToken: u32,
@@ -1117,6 +1121,12 @@ impl VM {
 
   pub fn toByte(self: &Self, value: Value) -> u8 { return (u8)uint32(self.num(value)); }
 
+  pub fn typedLengthAccessor(self: &mut Self) -> Result<Value,AllocError> {
+    id := try self.program.strings.intern("TypedArray.length");
+    self.typedLengthGetter = id | 0x80000000U;
+    return .Ok(item(.Native,id));
+  }
+
   // Mark the intrinsic class once. A custom new.target prototype getter
   // runs after the source length has been observed by this constructor.
   pub fn markTypedConstructor(self: &mut Self,ctor: Value) -> bool {
@@ -1625,6 +1635,7 @@ fn named(s: str, list: str) -> bool;
 fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   id := date.id(vm.program.strings.text(value.id));
   if (id != 0) return vm.string(date.name(id));
+  if (vm.name(value,"TypedArray.length")) return vm.string("get length");
   if (vm.name(value,"JSON.parse")) return vm.string("parse");
   if (vm.name(value,"Object.prototype.toString")) return vm.string("toString");
   label := vm.program.strings.text(value.id);
@@ -1672,6 +1683,7 @@ fn nativeCallable(vm: &VM, value: Value) -> bool {
 
 fn nativeArity(method: str) -> u32 {
   if (method.len>=18 && method[0]==65 && named(method,"AsyncFromSync.next AsyncFromSync.return AsyncFromSync.throw")) return 1;
+  if (eq(method,"TypedArray.length")) return 0;
   if (eq(method,"JSON.parse")) return 2;
   if (method.len > 5 && method[0] == 73 && eq(method[..5],"Intl.")) {
     if (eq(method,"Intl.compare") || eq(method,"Intl.selectRange")) return 2;
@@ -2579,6 +2591,18 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
       return .Ok(false);
     }
   }
+  // Primitive receivers cannot gain own properties, but a prototype
+  // setter must receive the original unboxed value in strict mode.
+  if (!reference(obj) && !nullish(obj) && mode == 0) {
+    if (key.tag != .String && key.tag != .Symbol) key = try asString(vm,key);
+    if (!stringProperty(vm,obj,key)) {
+      parent := try prototypeOf(vm,obj);
+      if (vm.fault != .None) return .Ok(false);
+      answer := try reflectAccess(vm,parent,key,obj,value,true);
+      if (vm.fault != .None) return .Ok(false);
+      if (vm.truth(answer)) return .Ok(true);
+    }
+  }
   if (!reference(obj)) {
     if (nullish(obj) || vm.strict) vm.fail(.TypeError);
     return .Ok(false);
@@ -2613,7 +2637,7 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
         return .Ok(true);
       }
     }
-    if (key.tag == .String && (vm.name(key, "length") || vm.name(key, "byteLength") ||
+    if (key.tag == .String && ((vm.typedLengthGetter == 0 && vm.name(key, "length")) || vm.name(key, "byteLength") ||
       vm.name(key, "byteOffset") || vm.name(key, "buffer"))) return .Ok(false);
   }
   if (obj.tag == .Array) {
@@ -2690,6 +2714,11 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
       }
       proto := lookupParent(vm,obj);
       while (reference(proto)) {
+        if (vm.isProxy(proto)) {
+          ok := try proxyWrite(vm,proto,key,obj,value);
+          if (!ok && vm.strict && vm.fault == .None) vm.fail(.TypeError);
+          return .Ok(ok);
+        }
         if (stringProperty(vm,proto,key)) {
           if (vm.strict) vm.fail(.TypeError);
           return .Ok(false);
@@ -2957,6 +2986,29 @@ fn generatorBase(vm: &mut VM) -> Result<Value,AllocError> {
   return .Ok(proto);
 }
 
+// A property-name bit can prove absence. A positive mask must still
+// resolve the exact descriptor on that link. In particular a replacement
+// getter can occupy the same slot as the original.
+inline fn directTypedLength(vm: &mut VM, view: &Object, key: Value) -> bool {
+  if (vm.typedLengthGetter == 0 || view.proto.tag == .Undefined) return true;
+  mask := 1ULL << (key.id & 63);
+  if ((view.names & mask) != 0) return false;
+  parent := view.proto;
+  while (parent.tag == .Object) {
+    table := &vm.objects.asSlice()[parent.id];
+    if (table.proxy.tag != .Undefined) return false;
+    if ((table.names & mask) != 0) {
+      fields := table.fields.asSlice();
+      index := vm.fieldHints[key.id & 255];
+      if (index >= fields.len || fields[index].tag != .String || fields[index].id != key.id)
+        index = (u32)vm.field(parent.value(),key);
+      if (index < fields.len) return fields[index].getter() == vm.typedLengthGetter;
+    }
+    parent = table.proto;
+  }
+  return false;
+}
+
 fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, AllocError> {
   if (key.tag==.Private) {
     if let .Some(field)=privateSlot(vm,obj,key) {
@@ -2991,6 +3043,8 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     slot := &vm.objects.asSlice()[obj.id];
     storage := &vm.stores.asSlice()[slot.storage - 1];
     if (slot.view) {
+      if (key.tag == .String && key.id == vm.lengthKey && slot.kind != typed.DATA_VIEW &&
+          directTypedLength(vm,slot,key)) return .Ok(number((f64)vm.len(obj)));
       idx := viewIndex(vm,key);
       if (idx != (usize)-1 && slot.kind != typed.DATA_VIEW) {
         if (storage.shared) return .Ok(vm.valueAt(obj,idx));
@@ -3001,7 +3055,6 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
       if (key.tag == .String) {
         if (slot.kind == typed.DATA_VIEW && (vm.name(key,"byteLength") || vm.name(key,"byteOffset")) &&
             !vm.viewInBounds(obj)) return .Ok(vm.fail(.TypeError));
-        if (vm.name(key, "length") && slot.kind != typed.DATA_VIEW) return .Ok(number((f64)vm.len(obj)));
         if (vm.name(key, "buffer")) return .Ok(vm.viewOwner(obj));
         if (vm.name(key, "byteOffset")) {
           ok := !storage.detached && slot.base <= storage.size() &&
@@ -3049,6 +3102,11 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
   }
   if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
   cursor := obj;
+  // Lazily expose prototype identity on a first primitive lookup. The
+  // pristine built-in method paths below still avoid allocating tables.
+  if (((obj.tag == .String && vm.stringPrototype == 0) || (obj.tag == .Number && vm.numberPrototype == 0)) &&
+      key.tag == .String && (vm.name(key,"constructor") || vm.name(key,"__proto__")))
+    cursor = try prototypeOf(vm,obj);
   if (obj.tag == .String && vm.stringPrototype != 0)
     cursor = item(.Object,vm.stringPrototype-1);
   if (obj.tag == .Number && vm.numberPrototype != 0)
@@ -3069,6 +3127,12 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (idx < vm.objects.asSlice()[cursor.id].fields.len()) {
       field := vm.objects.asSlice()[cursor.id].fields.asSlice()[idx];
       if (field.getter() != 0) {
+        // Only this exact intrinsic is safe after the normal prototype
+        // walk. A shadowing property, new prototype or proxy wins first.
+        if (field.getter() == vm.typedLengthGetter) {
+          if (vm.viewKind(obj) >= typed.DATA_VIEW) return .Ok(vm.fail(.TypeError));
+          return .Ok(number((f64)vm.len(obj)));
+        }
         base := vm.stack.len();
         return invoke(vm, accessorValue(field.getter()), obj, base, 0, false);
       }
@@ -3158,7 +3222,9 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     primitiveValue := vm.list(obj.id).asSlice()[0];
     return readSlow(vm,primitiveValue,key,optional);
   }
-  if (eq(s,"toString") && (obj.tag == .Object || (obj.tag == .Native && (vm.name(obj,"Object.prototype") || vm.name(obj,"Math") || vm.name(obj,"Atomics"))))) {
+  if (eq(s,"toString") && (obj.tag == .Object ||
+      (obj.tag == .Number && vm.numberPrototype != 0) ||
+      (obj.tag == .String && vm.stringPrototype != 0) || (obj.tag == .Native && (vm.name(obj,"Object.prototype") || vm.name(obj,"Math") || vm.name(obj,"Atomics"))))) {
     id := try vm.program.strings.intern("Object.prototype.toString");
     return .Ok(item(.Native,id));
   }
@@ -4044,6 +4110,7 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redirec
 fn start(vm: &mut VM) -> Result<Value, AllocError> {
   obj := try vm.make(.Object);
   vm.protoKey = try vm.program.strings.intern("__proto__");
+  vm.lengthKey = try vm.program.strings.intern("length");
   vm.global = obj;
   if (vm.host != nullptr) {
     name := unsafe { (*(*Provider)vm.host).name };
@@ -10276,6 +10343,10 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  if ((callee.id | 0x80000000U) == vm.typedLengthGetter) {
+    if (construct || vm.viewKind(receiver) >= typed.DATA_VIEW) return .Ok(vm.fail(.TypeError));
+    return .Ok(number((f64)vm.len(receiver)));
+  }
   if (eq(label,"Function")) return dynamicFunction(vm,callee,args,argc,construct);
   if (eq(label,"eval")) {
     if (construct) return .Ok(vm.fail(.TypeError));
@@ -11736,7 +11807,11 @@ impl Trace {
     if (vm.asyncIteratorPrototype != 0) try self.value(item(.Object,vm.asyncIteratorPrototype-1));
     if (vm.argumentsThrower != 0) try self.value(accessorValue(vm.argumentsThrower));
     if (vm.generatorPrototype != 0) try self.value(item(.Object,vm.generatorPrototype-1));
-    if (vm.global.tag == .Object) try self.value(item(.String,vm.protoKey));
+    if (vm.global.tag == .Object) {
+      try self.value(item(.String,vm.protoKey));
+      try self.value(item(.String,vm.lengthKey));
+    }
+    if (vm.typedLengthGetter != 0) try self.value(item(.String,vm.typedLengthGetter & 0x7fffffffU));
     try self.value(vm.home);
     try self.value(vm.completion);
     try self.value(vm.message);
