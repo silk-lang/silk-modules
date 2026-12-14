@@ -175,7 +175,7 @@ SILKJS_PCRE2=1 SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_t
 
 ## Embedding and packaging
 
-The [embedding examples](smoke/) exercise a minimal core and a host with WAMR and native services. Use `Runtime.setVariable` and `Runtime.setDirectory` before starting the VM. With disk access disabled, `Runtime.addFile` populates a single virtual directory under the configured path. All three methods copy their inputs. The virtual directory is for file operations. Bundled module resolution still uses `MemoryModule`.
+The [embedding examples](smoke/) exercise a minimal core and a host with WAMR and native services. Use `Runtime.setVariable` and `Runtime.setDirectory` before starting the VM. With disk access disabled, `Runtime.addFile` populates a virtual directory tree under the configured path. All three methods copy their inputs. The virtual directory is for file operations. Bundled module resolution still uses `MemoryModule`.
 
 Run `vel task check` in [silkjs](../silkjs/) to exercise the engine, package manager, external runtime host and CLI with both backends. `vel task check-capabilities` checks the [runtime package graph](capabilities/graph.md) independently.
 
@@ -188,4 +188,24 @@ The [inet module](inet/mod.vel) parses and formats IPv4 and IPv6 addresses with 
 ```sh
 vel --root inet --backend=direct -O3 -o /tmp/silkjs-inet-tests inet/tests.vel
 /tmp/silkjs-inet-tests
+```
+
+## File providers
+
+The [files module](files/mod.vel) exposes the common `Files.execute` interface and the `FileCall` and `FileOutcome` records. Construct one outcome with `FileOutcome.new(a)` and reuse it across calls. The returned status and `out.code` are zero on success or a negated errno. The input data is borrowed only during the call. The outcome owns any returned text, bytes, or names.
+
+- `MemoryFiles.new(a)` maintains directories, file contents and open descriptors beginning at 1000. `addFile` creates missing parent directories. The runtime uses this provider when the embedder seeds virtual files with disk access disabled. Scripts can read and write files in existing virtual directories subject to their write permission. They cannot reach the host disk through the mount.
+- `OsFiles` uses the supplied allocator and native filesystem. `RootedFiles.new(a,root)` places normalized paths beneath an absolute host directory and strips the prefix from returned paths. It follows symbolic links, so use a trusted tree.
+- `GrantedFiles.new(a)` starts with no allowed paths. `grant` accepts absolute names, including a future save destination. It checks both names for moves and the resolved target when following a link. Checks and operations are separate, so callers must prevent untrusted concurrent filesystem changes.
+- `EmptyFiles` returns the platform's ENOSYS error.
+
+The provider interface is synchronous. Callers must serialize access to a shared instance. Descriptor operations take already-open descriptors. Memory files forward standard streams to the host. A positioned read or write sets `positioned` and provides `position`. Reads take `size` and place their bytes in `out.text`. Ordinary writes consume `data`. The current JS filesystem surface uses a subset of the provider operations.
+
+Run the provider tests and the script-level mount test in this directory.
+
+```sh
+vel --root files --backend=direct -O3 -o /tmp/silkjs-file-tests files/tests.vel
+/tmp/silkjs-file-tests
+vel build --target mount-tests --backend=direct -O3 --cfg allocChecks
+.vel-cache/out/mount-tests
 ```

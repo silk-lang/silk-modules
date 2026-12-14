@@ -1,0 +1,226 @@
+// Native operation adapter for Linux and Darwin. Owned path buffers supply
+// the temporary NUL terminators, and reads never expose an unfilled tail.
+import ops { VolumeStatus, FileCall, FileOutcome, Files, NOT_SUPPORTED, descriptor, destination, valid }
+import std.os.fs as raw { OsStat, Timespec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.text { endsWith }
+import std.math
+import std.fs
+import std.mem.ops { replace }
+
+fn error() -> i32 { return -unsafe { raw.errno() }; }
+
+// Only the documented leading fields are needed. Keep the platform
+// scratch space naturally aligned and large enough for the native suffix.
+extern fn statfs(name: *const u8, buffer: *void) -> i32;
+
+fn volume(name: *const u8, out: &mut FileOutcome) -> i32 {
+  static if (Target.os == TargetOs.Darwin) {
+    info: [272]u64 = {};
+  } else {
+    info: [16]u64 = {};
+  }
+  if (unsafe { statfs(name,(*void)info[..].ptr) } != 0) return error();
+  static if (Target.os == TargetOs.Darwin) {
+    out.volume = { info[7] >> 32, info[0] & 0xffffffffU, info[1], info[2], info[3], info[4], info[5] };
+  } else {
+    out.volume = { info[0], info[1], info[2], info[3], info[4], info[5], info[6] };
+  }
+  return 0;
+}
+
+extern fn access(name: *const u8, mode: i32) -> i32;
+extern fn chown(name: *const u8, owner: u32, group: u32) -> i32;
+extern fn lchown(name: *const u8, owner: u32, group: u32) -> i32;
+extern fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+extern fn fchmod(fd: i32, mode: u32) -> i32;
+extern fn ftruncate(fd: i32, size: i64) -> i32;
+extern fn truncate(name: *const u8, size: i64) -> i32;
+extern fn pread(fd: i32, buffer: *u8, length: usize, pos: i64) -> i64;
+extern fn pwrite(fd: i32, buffer: *const u8, length: usize, pos: i64) -> i64;
+extern fn futimens(fd: i32, times: *const Timespec) -> i32;
+extern fn utimensat(fd: i32, path: *const u8, times: *const Timespec, flags: i32) -> i32;
+static if (Target.os == TargetOs.Darwin) {
+  const EXCLUSIVE: i32 = 0x800;
+  const CWD: i32 = -2;
+  const NOFOLLOW: i32 = 32;
+  extern fn lchmod(name: *const u8, mode: u32) -> i32;
+} else {
+  const EXCLUSIVE: i32 = 128;
+  const CWD: i32 = -100;
+  const NOFOLLOW: i32 = 256;
+  extern fn fchmodat(fd: i32, name: *const u8, mode: u32, flags: i32) -> i32;
+  extern fn ioctl(fd: i32, request: u64, ...) -> i32;
+  extern fn fdatasync(fd: i32) -> i32;
+}
+
+fn time(value: f64) -> Timespec {
+  n := math.floor(value);
+  return { (i64)n, (i64)((value-n)*1000000000.0) };
+}
+
+fn status(rc: i32) -> i32 { return rc < 0 ? error() : 0; }
+
+pub fn byDescriptor(call: FileCall, out: &mut FileOutcome) -> Result<i32,AllocError> {
+  op := call.op;
+  fd := call.fd;
+  if (op == .Read) {
+    try unsafe { out.text.extendUninitialized(call.size) };
+    buf := out.text.asMutBytes();
+    n := unsafe { call.positioned ? pread(fd,buf.ptr,buf.len,(i64)call.position) : raw.read(fd,(*void)buf.ptr,buf.len) };
+    if (n < 0) { out.text.clear(); return .Ok(error()); }
+    out.text.truncate((usize)n);
+    out.count = n;
+    return .Ok(0);
+  }
+  unsafe {
+    if (op == .Write) {
+      n := call.positioned ? pwrite(fd,call.data.ptr,call.data.len,(i64)call.position) :
+          raw.write(fd,(*const void)call.data.ptr,call.data.len);
+      if (n < 0) return .Ok(error());
+      out.count = n;
+      return .Ok(0);
+    }
+    if (op == .Close) return .Ok(status(raw.close(fd)));
+    if (op == .Fstat) return .Ok(raw.fstatFd(fd,&mut out.status) ? 0 : error());
+    if (op == .Fchmod) return .Ok(status(fchmod(fd,call.mode)));
+    if (op == .Fchown) return .Ok(status(fchown(fd,call.uid,call.gid)));
+    if (op == .Ftruncate) return .Ok(status(ftruncate(fd,(i64)call.size)));
+    if (op == .Futimes) {
+      times: [2]Timespec = { time(call.atime), time(call.mtime) };
+      return .Ok(status(futimens(fd,times[..].ptr)));
+    }
+    static if (Target.os == TargetOs.Linux) {
+      if (op == .Fdatasync) return .Ok(status(fdatasync(fd)));
+    }
+    if (op == .Fsync || op == .Fdatasync) return .Ok(status(raw.fsync(fd)));
+  }
+  return .Ok(NOT_SUPPORTED);
+}
+
+owned struct Descriptor { fd: i32 }
+impl Drop for Descriptor {
+  fn drop(self: &mut Self) { _ := unsafe { raw.close(self.fd) }; }
+}
+
+// Check inode identity before truncating a pre-existing destination.
+fn copy(source: *const u8, target: *const u8, flags: i32) -> i32 {
+  static if (Target.os != TargetOs.Linux) {
+    if ((flags & 4) != 0) return NOT_SUPPORTED;
+  }
+  input := unsafe { raw.open(source,raw.O_RDONLY|raw.O_CLOEXEC,0) };
+  if (input < 0) return error();
+  inputGuard: Descriptor = { input };
+  src: OsStat = {};
+  if (!unsafe { raw.fstatFd(input,&mut src) }) return error();
+  if (src.isDir) return -21;
+  mode := raw.O_WRONLY|raw.O_CREAT|raw.O_CLOEXEC;
+  if ((flags & 1) != 0) mode |= EXCLUSIVE;
+  output := unsafe { raw.open(target,mode,src.mode & 0777) };
+  if (output < 0) return error();
+  outputGuard: Descriptor = { output };
+  dst: OsStat = {};
+  if (!unsafe { raw.fstatFd(output,&mut dst) }) return error();
+  if (src.dev == dst.dev && src.ino == dst.ino) return 0;
+  static if (Target.os == TargetOs.Linux) {
+    if ((flags & 6) != 0) {
+      // FICLONE may fall back to streaming unless COPYFILE_FICLONE_FORCE.
+      if (unsafe { ioctl(output,0x40049409ULL,input) } == 0) return 0;
+      if ((flags & 4) != 0) return error();
+    }
+  }
+  if (unsafe { ftruncate(output,0) } < 0) return error();
+  data: [16384]u8 = {};
+  while (true) {
+    n := unsafe { raw.read(input,(*void)data[..].ptr,16384) };
+    if (n < 0) return error();
+    if (n == 0) break;
+    at: usize = 0;
+    while (at < (usize)n) {
+      wrote := unsafe { raw.write(output,(*const void)data[at..].ptr,(usize)n-at) };
+      if (wrote < 0) return error();
+      if (wrote == 0) return -5;
+      at += (usize)wrote;
+    }
+  }
+  return 0;
+}
+
+pub fn perform(a: AllocRef, call: FileCall, out: &mut FileOutcome) -> Result<i32,AllocError> {
+  if (descriptor(call.op)) return byDescriptor(call,out);
+  if (!valid(call)) return .Ok(-22);
+  file := try ByteBuf.fromStr(a,call.path);
+  op := call.op;
+  if (op == .Mkdtemp && !endsWith(call.path,"XXXXXX")) try file.pushStr("XXXXXX");
+  name := try file.asCStr();
+  if (destination(op)) {
+    dest := try ByteBuf.fromStr(a,call.dest);
+    target := try dest.asCStr();
+    if (op == .CopyFile) return .Ok(copy(name,target,call.flags));
+    if (op == .Rename) return .Ok(status(unsafe { raw.rename(name,target) }));
+    if (op == .Link) return .Ok(status(unsafe { raw.link(name,target) }));
+    return .Ok(status(unsafe { raw.symlink(name,target) }));
+  }
+  if (op == .Statfs) return .Ok(volume(name,out));
+  if (op == .Scandir) {
+    entries := match fs.listDir(a,call.path) {
+      .Ok(v) => v, .Err(e) => { return .Ok(e == .NotFound ? -2 : e == .AllocFailed ? -12 : -5); },
+    };
+    _ := replace(&mut out.names,entries);
+    return .Ok(0);
+  }
+  if (op == .Mkdtemp) {
+    len := file.len();
+    try out.text.reserve(len);
+    if (unsafe { raw.mkdtemp(file.asMutBytes().ptr) } == nullptr) return .Ok(error());
+    try out.text.pushStr(file.asStr());
+    return .Ok(0);
+  }
+  if (op == .Realpath || op == .Readlink) {
+    bytes: [4096]u8 = {};
+    n := unsafe { op == .Realpath ? raw.resolveExactPath(name,bytes[..].ptr,4096) : raw.readlink(name,bytes[..].ptr,4096) };
+    if (n < 0) return .Ok(error());
+    try out.text.pushBytes(bytes[..(usize)n]);
+    return .Ok(0);
+  }
+  unsafe {
+    if (op == .Open) {
+      fd := raw.open(name,call.flags|raw.O_CLOEXEC,call.mode);
+      if (fd < 0) return .Ok(error());
+      out.count = (i64)fd;
+      return .Ok(0);
+    }
+    if (op == .Stat) return .Ok(raw.statPath(name,&mut out.status) ? 0 : error());
+    if (op == .Lstat) return .Ok(raw.lstatPath(name,&mut out.status) ? 0 : error());
+    if (op == .Access) return .Ok(status(access(name,(i32)call.mode)));
+    if (op == .Mkdir) return .Ok(status(raw.mkdir(name,call.mode)));
+    if (op == .Rmdir) return .Ok(status(raw.rmdir(name)));
+    if (op == .Unlink) return .Ok(status(raw.unlink(name)));
+    if (op == .Chmod) return .Ok(status(raw.chmod(name,call.mode)));
+    static if (Target.os == TargetOs.Darwin) {
+      if (op == .Lchmod) return .Ok(status(lchmod(name,call.mode)));
+    } else {
+      if (op == .Lchmod) return .Ok(status(fchmodat(CWD,name,call.mode,NOFOLLOW)));
+    }
+    if (op == .Chown) return .Ok(status(chown(name,call.uid,call.gid)));
+    if (op == .Lchown) return .Ok(status(lchown(name,call.uid,call.gid)));
+    if (op == .Truncate) return .Ok(status(truncate(name,(i64)call.size)));
+    if (op == .Utimes || op == .Lutimes) {
+      times: [2]Timespec = { time(call.atime), time(call.mtime) };
+      return .Ok(status(utimensat(CWD,name,times[..].ptr,op == .Lutimes ? NOFOLLOW : 0)));
+    }
+  }
+  return .Ok(NOT_SUPPORTED);
+}
+
+pub struct OsFiles { pub a: AllocRef }
+impl Files for OsFiles {
+  fn execute(self: &mut Self, call: FileCall, out: &mut FileOutcome) -> i32 {
+    out.clear();
+    code := match perform(self.a,call,out) { .Ok(v) => v, .Err(_) => -12, };
+    out.code = code;
+    return code;
+  }
+}
