@@ -1,0 +1,244 @@
+import cpu
+import routing { Endpoint }
+// Only owned bytes travel between isolates. The allocator and the shared
+// mailbox outlive both threads, including cancellation during host teardown.
+import lib { Runtime, Extension, MemoryModule, Builtin, Capabilities, Mode }
+import source { TypeParser }
+import silkjs { VM, NativeHost, NativeCall, Value, number, boolean, undefined }
+import std.sync { Arc, Mutex }
+import std.thread { spawnWithStack, JoinHandle }
+import std.mem.system { SystemAllocator }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.text { eq }
+import std.fs
+import std.io
+
+pub const HOST: str = "__silkWorkers";
+static memory: SystemAllocator = { ._reserved = 0 };
+
+pub fn allocator() -> AllocRef { return memory.syncAllocRef().asAllocRef(); }
+
+owned struct Mail {
+  endpoint: Endpoint,
+  incoming: Vec<ByteBuf>,
+  outgoing: Vec<ByteBuf>,
+  cancelled: bool,
+  done: bool,
+  usage: cpu.Usage,
+}
+
+pub owned struct Job {
+  id: usize,
+  file: ByteBuf,
+  code: ByteBuf,
+  config: ByteBuf,
+  mode: Mode,
+  track: bool,
+  stackMB: f64,
+  channel: Arc<Mutex<Mail>>,
+}
+
+owned struct Child {
+  id: usize,
+  channel: Arc<Mutex<Mail>>,
+  handle: JoinHandle<i32>,
+}
+
+owned struct Parent {
+  id: usize,
+  config: ByteBuf,
+  channel: Arc<Mutex<Mail>>,
+}
+
+pub owned struct Workers {
+  entry: *fn(Job) -> i32,
+  endpoint: Endpoint,
+  children: Vec<Child>,
+  parent: Option<Parent>,
+}
+
+fn enqueue(queue: &mut Vec<ByteBuf>, data: str) -> Result<bool,AllocError> {
+  return queue.push(try ByteBuf.fromStr(memory.syncAllocRef().asAllocRef(),data));
+}
+
+fn receive(queue: &mut Vec<ByteBuf>, vm: &mut VM) -> Result<Value,AllocError> {
+  if let .Some(packet) = queue.remove(0) { return vm.string(packet.asStr()); }
+  return .Ok(undefined());
+}
+
+fn cancel(channel: &Arc<Mutex<Mail>>) {
+  guard := channel.get().lock();
+  guard.get().endpoint.cancel();
+  guard.getMut().cancelled = true;
+}
+
+impl Drop for Workers {
+  fn drop(self: &mut Self) {
+    // Cancel the entire set before waiting for siblings to shut down.
+    for (i: usize=0;i<self.children.len();i++) cancel(&self.children.asSlice()[i].channel);
+    while (self.children.len()!=0) {
+      if let .Some(child)=self.children.pop() { _:=child.handle.join(); }
+    }
+  }
+}
+
+impl Workers {
+  pub fn make(a: AllocRef, entry: *fn(Job) -> i32, job: &Option<Job>) -> Result<Self,AllocError> {
+    parent: Option<Parent> = .None;
+    if let .Some(j)=job {
+      link: Parent = { j.id,try ByteBuf.fromStr(a,j.config.asStr()),j.channel.clone() };
+      parent=.Some(link);
+    }
+    endpoint:=match &parent {
+      .Some(p)=>{ guard:=p.channel.get().lock(); guard.get().endpoint.clone() },
+      .None=>try Endpoint.root(memory.syncAllocRef()),
+    };
+    out: Workers = { entry, endpoint, Vec<Child>.new(a), parent };
+    return .Ok(out);
+  }
+
+  fn start(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
+    sync := memory.syncAllocRef();
+    a := sync.asAllocRef();
+    file := try ByteBuf.fromStr(a,vm.asText(args.arg(vm,1)));
+    code := try ByteBuf.fromStr(a,vm.asText(args.arg(vm,2)));
+    config := try ByteBuf.fromStr(a,vm.asText(args.arg(vm,3)));
+    format:=vm.asText(args.arg(vm,4));
+    mode := Mode.Auto;
+    if(eq(format,"module")) mode=Mode.Module;
+    if(eq(format,"commonjs")) mode=Mode.Script;
+    try self.children.reserve(1);
+    endpoint:=try self.endpoint.child();
+    id:=endpoint.id;
+    shared: Mail = { endpoint, Vec<ByteBuf>.new(a), Vec<ByteBuf>.new(a), false, false };
+    channel := try Arc<Mutex<Mail>>.new(sync,Mutex<Mail>.new(shared));
+    size:=args.arg(vm,6).number;
+    if (!(size>=1 && size<=4096)) size=4;
+    job: Job = { id,file,code,config,mode,args.arg(vm,5).number!=0,size,channel.clone() };
+    handle := match spawnWithStack<Job,i32>(sync,job,self.entry,(usize)(size*1048576.0)) {
+      .Ok(v)=>v, .Err(_)=>{guard:=channel.get().lock();guard.get().endpoint.close(); return .Ok(undefined());},
+    };
+    child: Child = { id,channel,handle };
+    try self.children.push(child);
+
+    return .Ok(number((f64)id));
+  }
+
+  fn poll(self: &mut Self, index: usize, vm: &mut VM) -> Result<Value,AllocError> {
+    {
+      guard := self.children.asSlice()[index].channel.get().lock();
+      if (guard.get().outgoing.len()!=0) return receive(&mut guard.getMut().outgoing,vm);
+      if (!guard.get().done) return .Ok(undefined());
+    }
+    if let .Some(child) = self.children.swapRemove(index) {
+      code := match child.handle.join() { .Ok(v)=>v,.Err(_)=>1 };
+      return .Ok(number((f64)code));
+    }
+    return .Ok(undefined());
+  }
+}
+
+impl NativeHost for Workers {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
+    op := vm.asText(args.arg(vm,0));
+    if (eq(op,"cpu")) return cpu.report(vm,cpu.measure(false));
+    if (eq(op,"lock") || eq(op,"next") || eq(op,"route") || eq(op,"share") || eq(op,"take") || eq(op,"register"))
+      return self.endpoint.dispatch(vm,args);
+    if (eq(op,"start")) return self.start(vm,args);
+    if let .Some(job)=&self.parent {
+      if (eq(op,"id")) return .Ok(number((f64)job.id));
+      if (eq(op,"config")) return vm.string(job.config.asStr());
+      guard := job.channel.get().lock();
+      if (eq(op,"send")) guard.getMut().usage=cpu.measure(true);
+      if (eq(op,"send")) return .Ok(boolean(try enqueue(&mut guard.getMut().outgoing,vm.asText(args.arg(vm,1)))));
+      if (eq(op,"receive")) return receive(&mut guard.getMut().incoming,vm);
+    }
+    id := args.arg(vm,1);
+    if (id.tag!=.Number || !(id.number>=1 && id.number<=4294967295.0)) return .Ok(undefined());
+    for (i: usize=0;i<self.children.len();i++) {
+      if (self.children.asSlice()[i].id!=(usize)id.number) continue;
+      if (eq(op,"poll")) return self.poll(i,vm);
+      guard := self.children.asSlice()[i].channel.get().lock();
+      if (eq(op,"usage")) return cpu.report(vm,guard.get().usage);
+      if (eq(op,"stop")) { guard.get().endpoint.cancel(); guard.getMut().cancelled=true; }
+      if (eq(op,"post") && !guard.get().done)
+        return .Ok(boolean(try enqueue(&mut guard.getMut().incoming,vm.asText(args.arg(vm,2)))));
+      break;
+    }
+    return .Ok(undefined());
+  }
+}
+
+fn interrupt(context: usize, vm: &VM) -> bool {
+  channel:=unsafe { &*(*const Mutex<Mail>)context };
+  guard:=channel.lock();
+  return guard.get().cancelled;
+}
+
+impl Job {
+  pub fn fail(self: &Self, error: str) {
+    guard:=self.channel.get().lock();
+    data:=ByteBuf.new(memory.syncAllocRef().asAllocRef());
+    if let .Err(_) = data.pushStr("E") { return; }
+    if let .Err(_) = data.pushStr(error) { return; }
+    _:=guard.getMut().outgoing.push(data);
+  }
+
+  pub fn run(self: &Self, a: AllocRef, builtins: &[Builtin], slots: &mut [Extension],
+      types: &mut dyn TypeParser, error: &mut ByteBuf) -> Result<i32,AllocError> {
+    file := self.file.asStr();
+    code := ByteBuf.new(a);
+    if (!eq(file,"[worker eval]")) {
+      code = match fs.readFile(a,file) {
+        .Ok(v)=>v, .Err(_)=>{try error.pushStr("Cannot read worker file ");try error.pushStr(file);return .Ok(1);},
+      };
+    }
+    source := eq(file,"[worker eval]") ? self.code.asStr() : code.asStr();
+    argv: [2]str = { "silkjs",file };
+    caps: Capabilities = {true,true,true,true};
+    caps.workerEval=eq(file,"[worker eval]");
+    modules: &[MemoryModule] = {};
+    rt := match try Runtime.buildWithParser(a,file,source,self.mode,argv[..],caps,modules,builtins,types,error) {
+      .Some(v)=>v,.None=>{return .Ok(1);},
+    };
+    types.release();
+    // Job owns the channel for the duration of the nested runtime.
+    unsafe { rt.setInterrupt((usize)self.channel.asPtr(),&interrupt); }
+    rt.setTrackUnmanagedFds(self.track);
+    rt.setCallDepth(self.stackMB>=4 ? 128 : (usize)(self.stackMB*32));
+    while (true) {
+      {
+        guard:=self.channel.get().lock();
+        guard.getMut().usage=cpu.measure(true);
+        if (guard.get().cancelled) return .Ok(1);
+      }
+      step:=rt.turnWithExtensions(10,slots);
+      if (rt.output().len!=0) io.print(rt.output());
+      if (rt.errors().len!=0) io.eprint(rt.errors());
+      rt.clearOutput();
+      match step {
+        .Ok(v)=>{if(v==.Finished) {
+          guard:=self.channel.get().lock();
+          return .Ok(guard.get().cancelled ? 1 : rt.status());
+        }},
+        .Err(e)=>{try rt.diagnostic(e,error);return .Ok(1);},
+      };
+    }
+    return .Ok(1);
+  }
+}
+
+pub owned struct Completion { channel: Arc<Mutex<Mail>> }
+impl Job {
+  pub fn retain(self: &Self) -> Completion { return { self.channel.clone() }; }
+}
+impl Completion {
+  pub fn finish(self: &Self) {
+    guard:=self.channel.get().lock();
+    guard.get().endpoint.close();
+    guard.getMut().done=true;
+  }
+}

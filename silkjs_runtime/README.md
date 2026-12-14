@@ -108,9 +108,26 @@ After `Runtime.start()`, use `callText(allocator, name, inputs, slots, out)` to 
 [Blobs and files](../silkjs_blob/) support object URLs, file-backed reads
 and byte streams. [Structured cloning](../silkjs_clone/) handles cyclic
 graphs, transfers ArrayBuffer storage and preserves shared buffers within
-one VM. The `node:worker_threads` subset provides same-realm MessageChannel,
-MessagePort, receiveMessageOnPort and clone/transfer marks. Worker execution
-and cross-thread messaging remain outside this subset.
+one VM. The native executable also runs [workers](workers.vel) on system
+threads. Each worker has its own runtime, event loop, module graph and
+native providers. The [routing directory](routing.vel) shares no VM values.
+It routes messages, pins shared buffers and coordinates atomic waits and
+[worker locks](worker_locks.vel). The JS worker implementation loads on
+first use in the parent and during worker initialization.
+
+Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+to check isolation, transfer, cancellation, script and module entry,
+options, thread routing, CPU and stack controls, locks and file-backed Blob
+behavior against the original tests. Omit the second argument for the
+standalone isolation test. Portable and embedded hosts still provide local
+MessageChannel, MessagePort, receiveMessageOnPort and clone/transfer marks.
+
+Current limitations include worker profiling, heap limits, remote inspector
+sessions, shared environment updates, full port lifecycle and bidirectional
+transfers, and browser stream transfers. The parent and child use bounded
+polling to service thread messages. CPU usage is sampled at worker turns
+and sends. The JS call limit scales with the configured stack up to the
+engine's normal recursion cap.
 
 `Buffer`, `DataView` and numeric typed arrays use VM-backed `ArrayBuffer` and `SharedArrayBuffer` storage. Indexed views support signed and unsigned 8-, 16- and 32-bit integers, clamped bytes, 16-, 32- and 64-bit floating-point values, and 64-bit BigInts. BigInt accessors preserve all 64 bits and distinguish signed and unsigned reads. A buffer made from an existing ArrayBuffer, or returned by Buffer.slice or subarray, shares its byte range. Buffer.from on a typed array converts each element to a byte. Supported encodings include UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64 and base64url. Integer methods cover widths of 1–6 bytes. Float and double methods use the chosen byte order. The initial storage limit for an ordinary allocation is 256 MiB. Unsafe allocation methods return zero-filled storage.
 

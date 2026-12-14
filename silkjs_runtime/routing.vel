@@ -1,0 +1,119 @@
+import worker_locks { Locks }
+// An isolate tree shares a routing directory, never JS objects. Leases
+// pin shared data independently of the publishing worker's lifetime.
+import silkjs { VM, Value, NativeCall, number, undefined, boolean, BufferLease, RuntimeAllocator, WaiterDomain }
+import std.mem.layout { AllocError }
+import std.mem.allocator { SyncAllocRef }
+import std.sync { Arc, Mutex }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.text { eq }
+
+owned struct Route {
+  id: usize,
+  queue: Vec<ByteBuf>,
+}
+owned struct Ticket {
+  id: usize,
+  lease: BufferLease,
+}
+// A ticket always comes from a native worker runtime backed by the
+// process-wide SystemAllocator. No mutating access to a lease is shared.
+unsafe impl Send for Ticket {}
+owned struct Directory {
+  heap: SyncAllocRef,
+  routes: Vec<Route>,
+  buffers: Vec<Ticket>,
+  next: usize,
+  serial: usize,
+  locks: Locks,
+}
+
+pub owned struct Endpoint {
+  pub id: usize,
+  directory: Arc<Mutex<Directory>>,
+  domain: WaiterDomain,
+}
+
+impl Endpoint {
+  pub fn root(heap: SyncAllocRef) -> Result<Self,AllocError> {
+    a:=heap.asAllocRef();
+    memory:=try RuntimeAllocator.make(heap);
+    waiters:=try WaiterDomain.make(&memory);
+    route: Route={0,Vec<ByteBuf>.new(a)};
+    routes:=Vec<Route>.new(a);
+    try routes.push(route);
+    d: Directory={heap,routes,Vec<Ticket>.new(a),1,1,Locks.new(heap)};
+    table:=try Arc<Mutex<Directory>>.new(heap,Mutex<Directory>.new(d));
+    out: Endpoint={0,table,waiters};
+    return .Ok(out);
+  }
+
+  pub fn child(self: &Self) -> Result<Self,AllocError> {
+    guard:=self.directory.get().lock();
+    d:=guard.getMut();
+    memory:=try RuntimeAllocator.make(d.heap);
+    scope:=try self.domain.cancellable(&memory);
+    route: Route={d.next,Vec<ByteBuf>.new(d.heap.asAllocRef())};
+    try d.routes.push(route);
+    out: Endpoint={d.next,self.directory.clone(),scope};
+    d.next++;
+    return .Ok(out);
+  }
+
+  pub fn clone(self: &Self) -> Self { return {self.id,self.directory.clone(),self.domain.clone()}; }
+  pub fn cancel(self: &Self) { self.domain.cancel(); }
+  pub fn close(self: &Self) {
+    guard:=self.directory.get().lock();
+    guard.getMut().locks.close(self.id);
+    routes:=&mut guard.getMut().routes;
+    for(i: usize=0;i<routes.len();i++) {
+      if(routes.asSlice()[i].id==self.id) { _:=routes.swapRemove(i);return; }
+    }
+  }
+
+  pub fn dispatch(self: &Self, vm: &mut VM,args: NativeCall) -> Result<Value,AllocError> {
+    op:=vm.asText(args.arg(vm,0));
+    guard:=self.directory.get().lock();
+    d:=guard.getMut();
+    if (eq(op,"lock")) return d.locks.dispatch(self.id,vm,args);
+    if (eq(op,"register")) {
+      memory:=try RuntimeAllocator.make(d.heap);
+      return .Ok(boolean(try self.domain.attach(&memory,&mut vm.atomics)));
+    }
+    if (eq(op,"share")) {
+      value:=args.arg(vm,1);
+      if (!vm.sharedBuffer(value)) return .Ok(undefined());
+      lease:=try unsafe { vm.leaseBacking(value) };
+      if (!lease.valid()) return .Ok(undefined());
+      ticket: Ticket={d.serial,lease};
+      try d.buffers.push(ticket);
+      d.serial++;
+      return .Ok(number((f64)(d.serial-1)));
+    }
+    if (eq(op,"take")) {
+      token:=args.arg(vm,1);
+      for(i: usize=0;i<d.buffers.len();i++) {
+        if((f64)d.buffers.asSlice()[i].id!=token.number) continue;
+        if let .Some(t)=d.buffers.swapRemove(i) {
+          value:=args.arg(vm,2);
+          return .Ok(boolean(try unsafe { vm.newSharedFromLease(value,&t.lease) }));
+        }
+      }
+      return .Ok(boolean(false));
+    }
+    target:=args.arg(vm,1);
+    for(i: usize=0;i<d.routes.len();i++) {
+      route:=&mut d.routes.asMutSlice()[i];
+      if (eq(op,"next")) {
+        if (route.id!=self.id) continue;
+        if let .Some(data)=route.queue.remove(0) { return vm.string(data.asStr()); }
+        return .Ok(undefined());
+      }
+      if(target.tag!=.Number || target.number!=(f64)route.id) continue;
+      data:=try ByteBuf.fromStr(d.heap.asAllocRef(),vm.asText(args.arg(vm,2)));
+      return .Ok(boolean(try route.queue.push(data)));
+    }
+    return .Ok(boolean(false));
+  }
+}

@@ -69,9 +69,11 @@ attached, so these timings illustrate the cost of choosing each operation.
 
 ## Scope
 
-This implementation provides local communication within one VM. It lacks
-Worker execution, cross-thread synchronization, exact ref/unref process
-lifetime semantics and full EventTarget behavior. The general clone path
+This package supplies local communication within a VM. The
+[native runtime](../silkjs_runtime/workers.vel) adds independent worker
+threads and [cross-thread routing](../silkjs_runtime/routing.vel).
+Exact ref/unref process lifetime semantics and full EventTarget behavior
+remain open. The general clone path
 uses the JS call stack. Browser-only
 types, FileHandle transfers and additional native transfer hooks remain
 open. Web stream adapters cover local reads and writes with limited
