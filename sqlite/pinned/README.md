@@ -18,6 +18,9 @@ place of the SQLite shared library and link `-lm -lpthread -ldl`. See
 [the standalone test project](tasks.vel) for an example.
 
 The check verifies the SQLite version, native shim, compile options,
-FTS5, median and math functions. It also runs the SQLite and CRDT store
+JSON, FTS5, median and math functions. [Raw API checks](sys_tests.vel)
+exercise tracing, FTS3/4, geopoly, dbstat, percentile, column metadata,
+session changesets, serialization, backups, missing extension diagnostics,
+length-aware binding and direct row reads. The script runs SQLite and CRDT store
 tests against this archive on both Vel backends. Linux is the validation
 host. Apple SDK and Windows import-library packaging remain unverified.

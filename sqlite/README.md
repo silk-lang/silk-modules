@@ -1,6 +1,6 @@
 # SQLite
 
-Port of `lib/sqlite/src/{sqlite,sys}.silk`. Uses the platform SQLite 3.37+ shared library. The Vel tasks pass `-l:libsqlite3.so.0` on Linux and `-lsqlite3` on macOS. Add the same flag when compiling a consumer directly. No amalgamation or header files are required.
+Port of `lib/sqlite/src/{sqlite,sys}.silk`. By default this uses the platform SQLite 3.37+ shared library. The Vel tasks pass `-l:libsqlite3.so.0` on Linux and `-lsqlite3` on macOS. Add the same flag when compiling a consumer directly. No amalgamation or header files are required.
 
 For local package builds, add `sqlite = { path = "../vel-modules/sqlite" }` under `[dependencies]` in a neighboring project. The [package facade](lib.vel) exports all wrapper types and the raw `sys` namespace. Use `import sqlite { sys }` in a package or `import sqlite.sys` when building directly from the repository root. See the [package example](../sqlite_store/example/) for the target's native link flags.
 
@@ -20,9 +20,9 @@ fn demo(a: AllocRef) -> Result<i64, SqliteError> {
 }
 ```
 
-Connections close on drop. Transactions roll back on drop unless explicitly committed or rolled back. Statements borrow a connection and finalize on drop. Use one transaction guard at a time and leave transaction control to it. `execute` accepts scripts on a connection. `prepare` accepts a single nonempty statement, with only whitespace after it. Use parameters for values. `findParameter(name)` returns an optional index. `parameterIndex(name)` reports `RANGE` when the name is absent.
+Connections close on drop. Transactions roll back on drop unless explicitly committed or rolled back. `prepare` borrows the connection, and the resulting statement finalizes on drop. To return a statement from the function that opens a connection, call `db.intoStatement(sql)`. This consumes the connection. The returned `Statement<'static>` finalizes the statement before closing its database. As with other allocator-backed values, keep its allocator alive. Use one transaction guard at a time and leave transaction control to it. `execute` accepts scripts on a connection. `prepare` accepts a single nonempty statement, with only whitespace after it. Use parameters for values. `findParameter(name)` returns an optional index. `parameterIndex(name)` reports `RANGE` when the name is absent.
 
-Parameters are one-based and columns zero-based. Text and blob bindings are copied, including embedded zero bytes. After `step` returns true, use `columnType` to distinguish NULL. Read text and blobs as owned byte buffers that remain valid after stepping. Both conversions return an empty buffer for SQL NULL. `columnText` rejects malformed UTF-8 with `MISMATCH`. At end of rows, `step` keeps returning false until `reset`. `Statement.execute` resets for reuse and returns SQLite's connection change count, appropriate for DML. `SqliteError.code` carries a numeric SQLite result.
+Parameters are one-based and columns zero-based. Text and blob bindings are copied, including embedded zero bytes. After `step` returns true, use `columnType` to distinguish NULL. Read text and blobs as owned byte buffers that remain valid after stepping. Both conversions return an empty buffer for SQL NULL. `columnText` rejects malformed UTF-8 with `MISMATCH`. At end of rows, `step` keeps returning false until `reset`. `Statement.execute` resets for reuse and returns SQLite's connection change count, appropriate for DML. `SqliteError.code` carries a numeric SQLite result. `isBusy()` recognizes both `BUSY` and `LOCKED`. The `std.fmt.Display` and `std.fmt.Debug` implementations write human-readable and escaped diagnostics.
 
 ## Values and native access
 
@@ -30,8 +30,8 @@ Parameters are one-based and columns zero-based. Text and blob bindings are copi
 
 `version()` returns SQLite's version string. `Statement.sql()` exposes the original SQL. `SqliteError` owns the diagnostic captured when SQLite failed, including the extended result code. `message()` borrows that diagnostic or falls back to the generic description for wrapper errors or allocation failures. `Connection.errorMessage()` copies the connection's current diagnostic.
 
-The [raw API](sys.vel) includes SQL functions and window functions, authorizers, tracing, result callbacks, sessions and changesets, backups, serialization, column metadata, limits and extension loading. Use `Connection.handle()` and `Statement.handle()` only in unsafe code. SQLite retains ownership of borrowed handles. Keep callback data alive until SQLite releases it. Availability of optional symbols and compile flags depends on the system SQLite. This port omits Silk's pinned amalgamation, C shim and Windows provisioning. Unlike Silk's independently held statements, Vel statements borrow the connection for their entire lifetime.
+The [raw API](sys.vel) includes SQL functions and window functions, authorizers, tracing, result callbacks, sessions and changesets, backups, serialization, column metadata, limits and extension loading. Use `Connection.handle()` and `Statement.handle()` only in unsafe code. SQLite retains ownership of borrowed handles. Keep callback data alive until SQLite releases it. Availability of optional symbols and compile flags depends on the system SQLite. The seven `sys.silk_sqlite_*` entry points require the [pinned archive](pinned/README.md), including the bulk reader `silk_sqlite_row`. The archive build currently targets Linux and macOS.
 
-[Tests](tests.vel) cover typed row transfer, embedded zeros, SQLite errors, a database backup and a registered scalar function. Run `vel task check sqlite both` and `vel task optimized sqlite both`.
+[Tests](tests.vel) cover typed row transfer, embedded zeros, statement reuse and ownership, transaction modes, WAL readers, read-only files, SQLite errors, a database backup and a registered scalar function. Run `vel task check sqlite both` and `vel task optimized sqlite both`.
 
-For the upstream SQLite 3.54.1 build and feature flags, see the [optional pinned archive](pinned/README.md).
+The [pinned checks](pinned/main.vel) cover the upstream SQLite 3.54.1 version and feature requirements. The [raw API tests](pinned/sys_tests.vel) use the same archive so their optional symbols are available regardless of the host SQLite build.
