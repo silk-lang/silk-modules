@@ -404,3 +404,23 @@ per node and a smaller buffer of computed values, then call
 with `release` and reset its record before reuse. An exhausted pool
 reports an incomplete update. In that case supply more storage and
 force a full update before publishing.
+
+## Generated boxes
+
+Run `silkui.generated.collect` after resolving the ordinary elements.
+It resolves `::before` and `::after` against the public selector index,
+with separate cascades for each side. Pass the returned slices of boxes
+and UTF-8 bytes to `generated.View.make`. Supply a separate node array
+with room for the original slots, each generated box and one additional
+text slot for each scrollable generated box. The original tree retains
+its public IDs and child order.
+
+Use `view.visual` for layout, painting and accessibility. For scrollable
+generated text call `view.measure` with the shaped dimensions before
+layout. Call `view.paints` to append generated paints to the public
+ones. Use `view.hit`, or `view.target` on a private accessibility ID,
+to find the public event target. If a wheel event reaches its default
+action, let `view.wheel` try the inner scrollport before chaining the
+scroll outward. `view.rangeClientRects` uses public child offsets. Text
+content supports strings, CSS escapes and `attr()` with string fallbacks.
+Counter functions still need a list counter provider.
