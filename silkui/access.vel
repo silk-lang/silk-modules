@@ -8,7 +8,9 @@ import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { swap }
-import std.text { eq }
+import std.text { eq, trimAscii }
+pub import silkui.relations { Relation, Relations, Links, Targets }
+import silkui.relations { resolve }
 import std.num { f32IsFinite }
 
 pub const WINDOW_ID: u64 = 4294967296ULL;
@@ -29,7 +31,7 @@ fn namedByContent(role: Role) -> bool {
 
 fn presentationalChildren(role: Role) -> bool {
   return match role {
-    .Button | .Checkbox | .Radio | .Switch | .Tab | .Image | .ProgressBar | .Slider | .Meter => true,
+    .Button | .Checkbox | .Radio | .Switch | .Tab | .Image | .Heading | .ProgressBar | .Slider | .Meter => true,
     _ => false,
   };
 }
@@ -64,6 +66,7 @@ pub struct Accessible {
   pub generation: u64,
   pub parent: u64,
   pub ordinal: usize,
+  pub links: usize,
   pub setSize: usize,
   pub positionInSet: usize,
   pub firstChild: u32,
@@ -92,18 +95,22 @@ owned struct Snapshot {
   records: Vec<Accessible>,
   text: ByteBuf,
   index: Vec<usize>,
+  links: Vec<Links>,
+  targets: Vec<u64>,
   focus: u64,
 }
 
 impl Snapshot {
   fn make(a: AllocRef) -> Self {
-    s: Self = { Vec<Accessible>.new(a), ByteBuf.new(a), Vec<usize>.new(a), WINDOW_ID };
+    s: Self = { Vec<Accessible>.new(a), ByteBuf.new(a), Vec<usize>.new(a), Vec<Links>.new(a), Vec<u64>.new(a), WINDOW_ID };
     return s;
   }
 
   fn clear(self: &mut Self) {
     self.records.clear();
     self.index.clear();
+    self.links.clear();
+    self.targets.clear();
     self.text.clear();
     self.focus = WINDOW_ID;
   }
@@ -135,6 +142,7 @@ impl Snapshot {
       n := match tree.view(i) { .Some(node) => node, .None => { break; }, };
       label := n.behavior.label;
       if (label.len == 0 && n.kind == NodeKind.Text) label = n.value;
+      label = trimAscii(label);
       if (label.len > 0) {
         if (self.text.len() > start) try self.text.push(32);
         try self.text.pushStr(label);
@@ -145,7 +153,25 @@ impl Snapshot {
     return .Ok(span);
   }
 
-  fn collect(self: &mut Self, tree: &Tree, runtime: &Runtime, scale: f32) -> Result<bool, AllocError> {
+  fn relatedText(self: &mut Self, tree: &Tree, targets: Targets) -> Result<Text,AllocError> {
+    start := self.text.len();
+    for (i:=targets.first; i<targets.end; i++) {
+      id := (u32)self.targets.asSlice()[i];
+      n := match tree.view(id) { .Some(v)=>v,.None=>{continue;} };
+      label := trimAscii(n.behavior.label);
+      if (label.len == 0 && n.kind == .Text) label = trimAscii(n.value);
+      before := self.text.len();
+      if (before>start) try self.text.push(32);
+      if (label.len!=0) try self.text.pushStr(label);
+      else {
+        content := try self.nameFromChildren(tree,id);
+        if (content.length == 0 && before>start) self.text.truncate(before);
+      }
+    }
+    return .Ok({start,self.text.len()-start});
+  }
+
+  fn collect(self: &mut Self, tree: &Tree, runtime: &Runtime, scale: f32, relations: &[Relations]) -> Result<bool, AllocError> {
     self.clear();
     root := scope(tree);
     end := tree.nextOutside(root);
@@ -156,6 +182,20 @@ impl Snapshot {
       }
       n := match tree.view(id) { .Some(node) => node, .None => { return .Ok(false); }, };
       r := match tree.bounds(id) { .Some(b) => b, .None => { return .Ok(false); }, };
+      hasMeta := id < relations.len && relations[id].valid(n.generation);
+      transparent := n.kind == .Box && n.behavior.role == .None && n.behavior.tabIndex == NOT_FOCUSABLE &&
+        n.behavior.label.len == 0 && n.behavior.description.len == 0 && n.behavior.live == .Off &&
+        !n.behavior.focusTrap && n.behavior.listeners == 0 && !hasMeta && tree.focused() != id &&
+        !n.scroll.overflow.scrollX && !n.scroll.overflow.scrollY &&
+        match tree.virtualIndex(id) { .Some(_) => false, .None => true } &&
+        match tree.virtualSize(id) { .Some(_) => false, .None => true };
+      if (id != root && (transparent || (n.kind == .Text && trimAscii(n.value).len == 0 && n.behavior.label.len == 0))) {
+        id = tree.nextInTree(id);
+        continue;
+      }
+      parent := id == root ? NONE : n.parent;
+      while (parent != NONE && (parent >= self.index.len() || self.index.asSlice()[parent] == 0))
+        parent = match tree.view(parent) { .Some(v) => v.parent, .None => NONE };
       r.x *= scale;
       r.y *= scale;
       r.width *= scale;
@@ -166,7 +206,7 @@ impl Snapshot {
       if (role == Role.None && n.kind == NodeKind.Image) role = Role.Image;
       if (role == Role.None) role = Role.Generic;
       item: Accessible = {
-        .id = id, .generation = n.generation, .parent = id == root ? WINDOW_ID : accessId(n.parent),
+        .id = id, .generation = n.generation, .parent = parent == NONE ? WINDOW_ID : accessId(parent),
         .ordinal = self.records.len(), .firstChild = NONE, .nextSibling = NONE, .kind = n.kind, .role = role, .bounds = r,
         .setSize = match tree.virtualSize(id) { .Some(v) => v, .None => ~(usize)0 },
         .positionInSet = match tree.virtualIndex(id) { .Some(v) => v+1, .None => 0 },
@@ -175,10 +215,25 @@ impl Snapshot {
         .required = b.required, .live = b.effectiveLive(), .level = b.level,
         .modal = b.focusTrap && (role == .Dialog || role == .AlertDialog)
       };
-      if (b.label.len != 0) item.name = try self.save(b.label);
-      else if (n.kind == NodeKind.Text) item.name = try self.save(n.value);
-      else if (namedByContent(role)) item.name = try self.nameFromChildren(tree, id);
-      item.description = try self.save(b.description);
+      if (hasMeta) {
+        meta := &relations[id];
+        first := self.targets.len();
+        labels := try resolve(tree,root,relations,meta.labelledBy,&mut self.targets);
+        descriptions := try resolve(tree,root,relations,meta.describedBy,&mut self.targets);
+        controls := try resolve(tree,root,relations,meta.controls,&mut self.targets);
+        if (self.targets.len()!=first) {
+          item.name = try self.relatedText(tree,labels);
+          item.description = try self.relatedText(tree,descriptions);
+          try self.links.push({labels,descriptions,controls});
+          item.links = self.links.len();
+        }
+      }
+      if (item.name.length == 0) {
+        if (b.label.len != 0) item.name = try self.save(b.label);
+        else if (n.kind == NodeKind.Text) item.name = try self.save(n.value);
+        else if (namedByContent(role)) item.name = try self.nameFromChildren(tree, id);
+      }
+      if (item.description.length == 0) item.description = try self.save(b.description);
       if (n.kind == NodeKind.Input) {
         match runtime.editor(tree, id) {
           .Some(editor) => {
@@ -220,8 +275,23 @@ fn sameChildren(a: &Accessible, b: &Accessible, current: &Snapshot, previous: &S
   return x == y;
 }
 
+fn sameTargets(a: Targets, b: Targets, current: &Snapshot, previous: &Snapshot) -> bool {
+  if (a.end-a.first != b.end-b.first) return false;
+  for (i: usize=0; i<a.end-a.first; i++)
+    if (current.targets.asSlice()[a.first+i] != previous.targets.asSlice()[b.first+i]) return false;
+  return true;
+}
+
+fn sameLinks(a: usize, b: usize, current: &Snapshot, previous: &Snapshot) -> bool {
+  if (a==0 || b==0) return a==b;
+  x := current.links.asSlice()[a-1];
+  y := previous.links.asSlice()[b-1];
+  return sameTargets(x.labels,y.labels,current,previous) && sameTargets(x.descriptions,y.descriptions,current,previous) &&
+    sameTargets(x.controls,y.controls,current,previous);
+}
+
 fn same(a: &Accessible, b: &Accessible, current: &Snapshot, previous: &Snapshot) -> bool {
-  return sameChildren(a, b, current, previous) && a.generation == b.generation && a.parent == b.parent && a.ordinal == b.ordinal &&
+  return sameLinks(a.links,b.links,current,previous) && sameChildren(a, b, current, previous) && a.generation == b.generation && a.parent == b.parent && a.ordinal == b.ordinal &&
     a.level == b.level && a.modal == b.modal && a.setSize == b.setSize && a.positionInSet == b.positionInSet &&
     a.kind == b.kind && a.role == b.role && a.disabled == b.disabled && a.focusable == b.focusable &&
     a.bounds.x == b.bounds.x && a.bounds.y == b.bounds.y && a.bounds.width == b.bounds.width &&
@@ -262,9 +332,25 @@ impl AccessTree {
 
   // First publish is complete. Further updates only list changed and removed
   // records, plus a separate focus id. A dirty tree waits for the next frame.
+  pub fn links(self: &Self, index: usize) -> Option<Links> {
+    if (index == 0 || index > self.current.links.len()) return .None;
+    return .Some(self.current.links.asSlice()[index-1]);
+  }
+
+  pub fn targets(self: &Self, range: Targets) -> &[u64] {
+    if (range.first>range.end || range.end>self.current.targets.len()) return self.current.targets.asSlice()[..0];
+    return self.current.targets.asSlice()[range.first..range.end];
+  }
+
   pub fn update(self: &mut Self, tree: &Tree, runtime: &Runtime, scale: f32) -> Result<bool, AllocError> {
+    empty: [1]Relations = {};
+    return self.updateWithRelations(tree,runtime,scale,empty[..0]);
+  }
+
+  pub fn updateWithRelations(self: &mut Self, tree: &Tree, runtime: &Runtime, scale: f32,
+      entries: &[Relations]) -> Result<bool, AllocError> {
     if (!(scale > 0) || !f32IsFinite(scale) || (!tree.ready() && tree.root() != NONE)) return .Ok(false);
-    if (!(try self.next.collect(tree, runtime, scale))) return .Ok(false);
+    if (!(try self.next.collect(tree, runtime, scale, entries))) return .Ok(false);
     try self.changes.reserve(self.next.records.len());
     try self.deletions.reserve(self.current.records.len());
     self.changes.clear();
