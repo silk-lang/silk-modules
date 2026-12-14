@@ -87,6 +87,14 @@ arrays of rows of names or dots. A named reference can be a bare name,
 object supplies `auto` and `thin` metrics with numeric `horizontal` and
 `vertical` thicknesses and optional `overlay`, `horizontalOnTop` and
 `verticalOnLeft` flags. The adapter resolves gutter feedback after layout.
+A `fragmentation` object supplies a `kind` of `column`, `page` or `region`
+and a `frames` array of rectangles. An optional `repeatStep` contains x and
+y offsets for additional frames. The adapter supports equal inline sizes,
+sequential block slicing, simple flex flows, continuation margins and
+some forced and avoided breaks. The output reports source rectangles and
+linked box fragments. Inline text reflow across frames, nested contexts,
+positioned content and grid fragmentation remain unsupported.
+
 Update steps can replace a viewport,
 replace a whole style or scroll offset via `set`, and apply structural `ops`
 named `insert`, `move`, `remove` and `destroy`. Structural edits repack the
@@ -108,9 +116,9 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 697 of 1,027 upstream spec and browser inputs.
-All 697 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 408 match and 302 are
+The current native adapter accepts 766 of 1,027 upstream spec and browser inputs.
+All 766 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 477 match and 233 are
 unsupported. Live Chromium comparisons match 282 of 317 fixtures, differ for
 one and exclude 34. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
@@ -137,7 +145,7 @@ insets and safe static alignment for fixed-size leaves.
 The source `rects` array reports separate line fragments. The box and
 fragment arrays still describe the generated container, without individually
 shaped text records. Nested inline splitting, general bidi handling,
-fragmentation, subgrid and mixed writing modes are incomplete. Natural and
+advanced fragmentation, subgrid and mixed writing modes are incomplete. Natural and
 measured content have simplified sizing. Baselines, scrollable overflow,
 absolute placement, margin collapse and intrinsic sizing remain incomplete.
 The CLI inherits the layout engine's bounds on depth and grid tracks.

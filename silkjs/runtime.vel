@@ -141,13 +141,15 @@ inline fn link(v: Value) -> Link {
 
 owned struct Object {
   fields: Vec<Field>,
-  names: u64,
-  proxy: Link,
+  // The common data-property lookup reads storage and proxy.tag along
+  // with the field pointer and count. Keep them adjacent.
   storage: u32,
+  proxy: Link,
   namespace: bool,
   frozen: bool,
   sealed: bool,
   hint: u8,
+  names: u64,
   proto: Link,
   home: Link,
   function: u32,
@@ -2334,7 +2336,9 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
   while (pc < f.end) {
     if (vm.steps >= vm.limit) return .Ok(vm.fail(.Limit));
     vm.steps++;
-    inst := vm.program.instructions.asSlice()[pc++];
+    // Decode only the fields needed by this path. The instruction vector
+    // may grow in callbacks, so finish all reads before calling script.
+    inst := &vm.program.instructions.asSlice()[pc++];
     vm.offset = inst.source;
     op := inst.op;
     mode := (i32)inst.mode;
@@ -2371,10 +2375,13 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
             }
           }
         }
-        if (!hit) out = try readSlow(vm,out,item(.String,y),false);
+        if (!hit) {
+          if (out.tag == .Array && vm.name(item(.String,y),"length")) out = number((f64)vm.len(out));
+          else out = try readSlow(vm,out,item(.String,y),false);
+        }
       }
       if (vm.fault == .None && pc < f.end && vm.steps < vm.limit) {
-        next := vm.program.instructions.asSlice()[pc];
+        next := &vm.program.instructions.asSlice()[pc];
         if (next.op == Op.Load && next.y == 0) {
           index := local.base + (next.x & 0x3fffffffU);
           if (index >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
@@ -2387,13 +2394,14 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
             // comparisons. Move values to the stack only if needed.
             consumed := false;
             if (pc < f.end && vm.steps < vm.limit) {
-              use := vm.program.instructions.asSlice()[pc];
+              use := &vm.program.instructions.asSlice()[pc];
               if (use.op == Op.Set && use.x != 0 && use.y == 0 && (use.mode & 1) == 0) {
                 vm.steps++;
                 vm.offset = use.source;
                 pc++;
+                discard := (use.mode & 2) != 0;
                 try assign(vm,out,item(.String,use.x-1),second,0);
-                if ((use.mode & 2) != 0 && vm.fault == .None) continue;
+                if (discard && vm.fault == .None) continue;
                 out = second;
                 consumed = true;
               } else if (use.op == Op.Binary && use.y == 0 &&
@@ -2421,43 +2429,83 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
           vm.offset = next.source;
           pc++;
           value := vm.program.constants()[next.y-1];
+          discard := (next.mode & 2) != 0;
           try assign(vm,out,item(.String,next.x-1),value,0);
-          if ((next.mode & 2) != 0 && vm.fault == .None) continue;
+          if (discard && vm.fault == .None) continue;
           out = value;
         } else if (next.op == Op.Set && next.x != 0 && next.y == 0) {
           vm.steps++;
           vm.offset = next.source;
           pc++;
           obj := (next.mode & 1) != 0 ? local.receiver : vm.pop();
+          discard := (next.mode & 2) != 0;
           try assign(vm,obj,item(.String,next.x-1),out,0);
-          if ((next.mode & 2) != 0 && vm.fault == .None) continue;
-        } else if (next.op == Op.Binary && next.y != 0 &&
-                   (next.mode == tok.TOK_STRICT_EQ || next.mode == tok.TOK_STRICT_NEQ)) {
-          // A strict comparison with a literal can't run user code.
-          // Count every instruction, including any conditional jump.
-          right := vm.program.constants()[next.y-1];
-          yes := (next.mode == tok.TOK_STRICT_NEQ) != same(out,right);
-          vm.steps++;
-          vm.offset = next.source;
-          pc++;
-          if (next.x != 0) {
-            if (!yes) pc = next.x;
-            continue;
+          if (discard && vm.fault == .None) continue;
+        } else if (next.op == Op.Binary || next.op == Op.Unary) {
+          // Masks, logical negation and type comparisons never call script
+          // with these operand types. Keep the result in a local up to the
+          // branch, charging the normal budget at every boundary.
+          tested := false;
+          yes := false;
+          if (next.op == Op.Unary && next.mode == 33) {
+            tested = true;
+            yes = !vm.program.strings.truth(out);
+          } else if (next.op == Op.Unary && next.mode == tok.TOK_TYPEOF &&
+                     pc+1 < f.end && vm.limit-vm.steps >= 2) {
+            comparison := &vm.program.instructions.asSlice()[pc+1];
+            if (comparison.op == Op.Binary && comparison.y != 0 &&
+                comparison.mode >= tok.TOK_EQ && comparison.mode <= tok.TOK_STRICT_NEQ) {
+              right := vm.program.constants()[comparison.y-1];
+              if (right.tag == .String) {
+                equal := eq(typeName(out),vm.program.strings.text(right.id));
+                yes = equal != (comparison.mode == tok.TOK_NEQ || comparison.mode == tok.TOK_STRICT_NEQ);
+                tested = true;
+                next = comparison;
+                vm.steps++;
+                pc++;
+              }
+            }
+          } else if (next.op == Op.Binary) {
+            if (next.y != 0 && next.x == 0 && next.mode == 38 && out.tag == .Number) {
+              mask := vm.program.constants()[next.y-1];
+              if (mask.tag == .Number) {
+                out = number((f64)(i32)(uint32(out.number) & uint32(mask.number)));
+                vm.steps++;
+                vm.offset = next.source;
+                pc++;
+                if (pc < f.end && vm.steps < vm.limit) next = &vm.program.instructions.asSlice()[pc];
+              }
+            }
+            if (next.op == Op.Binary &&
+                (next.mode == tok.TOK_STRICT_EQ || next.mode == tok.TOK_STRICT_NEQ)) {
+              right := next.y != 0 ? vm.program.constants()[next.y-1] : vm.pop();
+              yes = (next.mode == tok.TOK_STRICT_NEQ) != same(out,right);
+              tested = true;
+            }
           }
-          out = boolean(yes);
-          if (pc < f.end && vm.steps < vm.limit) {
-            jump := vm.program.instructions.asSlice()[pc];
-            if (jump.op == Op.FalseJump || jump.op == Op.TrueJump) {
-              vm.steps++;
-              vm.offset = jump.source;
-              pc = yes == (jump.op == Op.TrueJump) ? jump.x : pc+1;
+          if (tested) {
+            vm.steps++;
+            vm.offset = next.source;
+            pc++;
+            if (next.x != 0) {
+              if (!yes) pc = next.x;
               continue;
             }
-            if (jump.op == Op.ShortCircuit && jump.y == 0 && jump.mode != tok.TOK_DOUBLE_QUESTION_MARK) {
-              vm.steps++;
-              vm.offset = jump.source;
-              if (yes != (jump.mode == tok.TOK_LOR)) { pc++; continue; }
-              pc = jump.x;
+            out = boolean(yes);
+            if (pc < f.end && vm.steps < vm.limit) {
+              jump := &vm.program.instructions.asSlice()[pc];
+              if (jump.op == Op.FalseJump || jump.op == Op.TrueJump) {
+                vm.steps++;
+                vm.offset = jump.source;
+                pc = yes == (jump.op == Op.TrueJump) ? jump.x : pc+1;
+                continue;
+              }
+              if (jump.op == Op.ShortCircuit && jump.y == 0 && jump.mode != tok.TOK_DOUBLE_QUESTION_MARK) {
+                vm.steps++;
+                vm.offset = jump.source;
+                if (yes != (jump.mode == tok.TOK_LOR)) { pc++; continue; }
+                pc = jump.x;
+              }
             }
           }
         } else if (next.y == 0 && (next.op == Op.Init ||
@@ -2491,6 +2539,15 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
     } else if (op == Op.Constant) {
       out = vm.program.constants()[x];
       if (out.tag == .Pattern) out = try makePattern(vm,out.id,(u32)out.number);
+      else if (pc < f.end && vm.steps < vm.limit) {
+        next := &vm.program.instructions.asSlice()[pc];
+        if (next.op == Op.Unary && (next.mode == 33 || next.mode == tok.TOK_VOID)) {
+          vm.offset = next.source;
+          vm.steps++;
+          pc++;
+          out = next.mode == 33 ? boolean(!vm.program.strings.truth(out)) : undefined();
+        }
+      }
     }
     else if (op == Op.Load || op == Op.LoadField || op == Op.Store || op == Op.Init || op == Op.Update) {
       cursor := environment;
@@ -2904,6 +2961,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
         continue;
       }
     } else if (op == Op.Debug) {
+      source := inst.source;
       hook := try vm.globalValue("__silkDebug");
       if (hook.tag == .Function) {
         scope := try vm.make(.Object);
@@ -2916,7 +2974,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
           if (v.tag != .Uninitialized && v.tag != .Binding)
             try assign(vm,scope,item(.String,slot.x),v,0);
         }
-        args: [6]Value = { number((f64)y), number((f64)inst.source),
+        args: [6]Value = { number((f64)y), number((f64)source),
           f.name == NO_NODE ? undefined() : item(.String,f.name), scope, local.receiver, boolean((mode & 1) != 0) };
         _ := try vm.callback(hook,args);
       }

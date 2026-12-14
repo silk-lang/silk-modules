@@ -107,6 +107,14 @@ function smoke() {
   const toggle=[{set:[{node:1,style:{display:'block'}}]},{set:[{node:1,style:promoted.nodes[1].style}]}];
   for (const retain of ['copy','fresh','in-place'])
     assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
+  const columns={kind:'column',frames:[{x:0,y:0,width:100,height:40}],repeatStep:{x:100,y:0}};
+  const continued=invoke({fragmentation:columns,...doc(node(null,{width:100}),
+    node(0,{height:70,marginTop:5,marginBreak:'keep',boxDecorationBreak:'clone'}))}).result;
+  assert.deepEqual(continued.sources[1].rects,[
+    {x:0,y:5,width:100,height:35},{x:100,y:5,width:100,height:35}]);
+  assert.deepEqual(continued.boxes.map(b=>[b.firstFragment,b.lastFragment]),[[0,1],[2,3]]);
+  assert.deepEqual(continued.fragments.map(f=>[f.fragmentainer,f.previousForBox,f.nextForBox]),
+    [[0,null,1],[1,0,null],[0,null,3],[1,2,null]]);
   const fonts=[{fontSize:10,ascent:8,descent:2,lineGap:0}];
   const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
     {parent:0,text:'\n'},{parent:0,text:' cd'})};

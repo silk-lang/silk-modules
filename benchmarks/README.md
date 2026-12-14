@@ -198,3 +198,14 @@ Each row reports medians over 21 alternating launch pairs pinned to CPU 2. Perce
 [The scene loop](scene_seek.vel) generates the skinned tower and runs 12,000 looping seeks, with morphs and skinning. Compile the same source at the checkout root with `vel --root . --backend=direct -O3 -o scene-seek benchmarks/scene_seek.vel` and repeat for LLVM. The expected checksum is 12727538432316. Times include loading the model.
 
 With Vel 139c4d6, 15 alternating Linux process CPU pairs on logical CPU 2 compared the decoder at e99f3f8 with the public mixer and the optimization for meshes without tangents. Direct went from 247.28 to 214.11 ms, with a median paired change of −14.5%. LLVM went from 85.59 to 80.20 ms, with a paired change of −5.7%. The fixture omits tangents. This improvement does not predict timings for meshes with tangent data.
+
+## React mount and streaming
+
+The [React driver](../silkjs_react/) uses the pinned upstream bundle. In five rotating same-core trials the VM optimization for comparisons, masks and negated branches reduced process CPU on both workloads. These figures compare the VM before and after the change with the same Date and string support. They include process startup and collection. Each mount built 1,000 rows. The stream used 200 rows and 200 updates. Both matched Node's tree counts.
+
+| Workload | Silk | Direct before | Direct after | LLVM before | LLVM after |
+|---|---:|---:|---:|---:|---:|
+| Mount | 443 ms | 1,429 ms | 1,300 ms | 1,119 ms | 993 ms |
+| Stream | 372 ms | 1,545 ms | 1,490 ms | 1,183 ms | 1,114 ms |
+
+Even the faster Vel builds use more than twice the CPU time of the Silk baseline on these inputs. Mount peak sampled RSS was 80.7 MiB with Silk, 97.4 MiB with Direct and 96.8 MiB with LLVM.

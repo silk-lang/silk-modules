@@ -140,9 +140,24 @@ remain the host's responsibility. See [profile_tests.vel](profile_tests.vel)
 for measured clusters and [the harness](harness/state.vel) for integrating
 mixed runs with tree measurement and invalidation.
 
+## Fragmentation
+
+[Frames and FrameCursor](fragmentation.vel) project a continuous block flow
+onto sequential pages, columns or regions. Supply logical frame sizes, physical
+origins and writing axes. A repeating final frame uses `stepX` and `stepY`
+to find subsequent origins. Cloned decoration reserves `beforeInset` and
+`afterInset` on each frame.
+
+Start with `FrameCursor.start()`. Call `begin` for each item, then `slice`
+with the consumed block extent, initially zero, until the item's extent is
+covered. A zero-height item gets one fragment. Each fragment records the
+frame index, local logical rectangle and projected bounds. For independently
+positioned flex items, `seek` skips full frames preceding the item. See
+[fragmentation_tests.vel](fragmentation_tests.vel) for examples.
+
 ## Scope
 
-This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, floats, tables, multicolumn layout, fragmentation and subgrid. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
+This port uses one rectangle per source box and an append-only tree. It omits generated boxes, full inline formatting and bidi, orthogonal child formatting contexts, general float layout, tables, balanced multicolumn layout, nested fragmentation and subgrid. The profile and fragmentation APIs use separate storage for inline runs and fragmented geometry. The [CSS adapter](../css/README.md#grid-track-storage) resolves named lines and areas for fixed templates. A bare missing grid line name resolves against implicit lines. Collapsing through nested chains of empty blocks is incomplete. Intrinsic contributions of nested auto-sized containers, text inside complex nested tracks, spanning track growth, baseline alignment and static positions of absolute boxes are simplified. Full CSS conformance and parity with all upstream fixtures remain open.
 
 ## Verification and benchmarks
 
