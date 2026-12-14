@@ -8,6 +8,7 @@ import unicode_normalization as normalization
 import heap_cycles { cyclicNodes }
 import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
+pub import buffer_lease { BufferLease, BufferHooks }
 import integer
 import comparison
 import for_in as walk
@@ -116,6 +117,8 @@ fn accessorValue(handle: u32) -> Value {
 owned struct Store {
   owner: Value,
   bytes: ByteBuf,
+  lease: BufferLease,
+  extent: usize,
   maximum: usize,
   resizable: bool,
   detached: bool,
@@ -123,16 +126,22 @@ owned struct Store {
   external: *u8,
   context: *u8,
   release: *fn(*u8) -> void,
+  hostRelease: *fn(*u8,*u8) -> void,
+  duplicate: *fn(*u8,*u8) -> void,
 }
 
 impl Store {
   fn size(self: &Self) -> usize {
+    if (self.shared || self.hostRelease != nullptr || self.lease.valid()) return self.extent;
     return self.release != nullptr ? self.maximum : self.bytes.len();
   }
   fn relinquish(self: &mut Self) {
+    if (self.hostRelease != nullptr) unsafe { self.hostRelease(self.context,self.external); }
     callback := self.release;
     self.release = nullptr;
     self.external = nullptr;
+    self.lease = BufferLease.empty();
+    self.extent = 0;
     if (callback != nullptr) unsafe { callback(self.context); }
   }
 }
@@ -354,6 +363,7 @@ fn toPrimitiveHint(vm: &mut VM, value: Value, hint: str) -> Result<Value,AllocEr
 fn intrinsicField(vm: &mut VM, obj: Value, key: Value, value: Value, attributes: u8) -> Result<bool,AllocError>;
 fn installDate(vm: &mut VM, table: Value, ctor: Value) -> Result<bool,AllocError>;
 
+fn trap(vm: &mut VM, object: Value, name: str, extra: &[Value]) -> Result<Option<Value>,AllocError>;
 fn constructWithTarget(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, target: Value, baseCall: bool) -> Result<Value,AllocError>;
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError>;
 fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>;
@@ -468,7 +478,7 @@ impl VM {
   pub fn initBuffer(self: &mut Self, obj: Value, bytes: ByteBuf, maximum: usize, resizable: bool) -> Result<bool, AllocError> {
     if (obj.tag != .Object || obj.id >= self.objects.len() || self.objects.asSlice()[obj.id].storage != 0 ||
       bytes.len() > maximum || self.stores.len() >= 0xffffffffU) return .Ok(false);
-    storage: Store = { obj, bytes, maximum, resizable, false, false, nullptr, nullptr, nullptr };
+    storage: Store = { .owner = obj, .bytes = bytes, .maximum = maximum, .resizable = resizable, .lease = BufferLease.empty() };
     if let .Some(slot) = self.freeStores.pop() {
       self.stores.asMutSlice()[slot] = storage;
       self.objects.asMutSlice()[obj.id].storage = slot + 1;
@@ -496,10 +506,41 @@ impl VM {
     return .Ok(true);
   }
 
+  // Hooks and their opaque context must outlive the wrapper and every
+  // duplicate. A successful call takes ownership of the supplied range.
+  // Never re-enter the VM from a native storage callback.
+  pub unsafe fn initHostBuffer(self: &mut Self,obj: Value,data: *u8,len: usize,
+      hooks: BufferHooks,shared: bool) -> Result<bool,AllocError> {
+    finalizer := hooks.release != nullptr ? hooks.release : hooks.fallback;
+    if (finalizer == nullptr || (len != 0 && data == nullptr)) return .Ok(false);
+    bytes := ByteBuf.new(self.a);
+    if (!(try self.initBuffer(obj,bytes,len,false))) return .Ok(false);
+    index := self.objects.asSlice()[obj.id].storage-1;
+    store := &mut self.stores.asMutSlice()[index];
+    store.hostRelease = finalizer;
+    store.duplicate = hooks.duplicate;
+    store.external = data;
+    store.extent = len;
+    store.context = hooks.context;
+    store.shared = shared;
+    return .Ok(true);
+  }
+
+  pub unsafe fn createSharedBuffer(self: &mut Self,obj: Value,length: usize,hooks: BufferHooks) -> Result<bool,AllocError> {
+    finalizer := hooks.release != nullptr ? hooks.release : hooks.fallback;
+    if (hooks.allocate == nullptr || finalizer == nullptr) return .Ok(false);
+    bytes := hooks.allocate(hooks.context,length);
+    if (bytes == nullptr && length != 0) return .Err(.OutOfMemory);
+    result := self.initHostBuffer(obj,bytes,length,hooks,true);
+    if let .Ok(value) = result { if (value) return .Ok(true); }
+    finalizer(hooks.context,bytes);
+    return result;
+  }
+
   pub fn externalBuffer(self: &Self, obj: Value) -> bool {
     if (obj.tag != .Object || obj.id >= self.objects.len()) return false;
     id := self.objects.asSlice()[obj.id].storage;
-    return id != 0 && self.stores.asSlice()[id - 1].release != nullptr;
+    return id != 0 && (self.stores.asSlice()[id-1].release != nullptr || self.stores.asSlice()[id-1].hostRelease != nullptr);
   }
 
   pub fn isView(self: &Self, obj: Value) -> bool {
@@ -523,6 +564,19 @@ impl VM {
       storage.detached = true;
       storage.relinquish();
       storage.bytes = ByteBuf.new(self.a);
+    } else if (storage.shared) {
+      if (size < storage.extent) return .Ok(false);
+      storage.extent = size;
+    } else if (storage.lease.valid()) {
+      if (size == storage.extent) return .Ok(true);
+      fresh := ByteBuf.new(self.a);
+      try fresh.reserve(size);
+      count := size < storage.extent ? size : storage.extent;
+      input: &[u8] = { .ptr = storage.external, .len = count };
+      try fresh.pushBytes(input);
+      try fresh.pushRepeated(0,size-count);
+      storage.relinquish();
+      storage.bytes = fresh;
     } else if (size <= storage.size()) storage.bytes.truncate(size);
     else { delta := size - storage.size(); try storage.bytes.pushRepeated(0, delta); }
     return .Ok(true);
@@ -567,7 +621,15 @@ impl VM {
   pub fn setShared(self: &mut Self, owner: Value) -> bool {
     if (!self.hasBytes(owner) || self.isView(owner) || self.externalBuffer(owner)) return false;
     idx := self.objects.asSlice()[owner.id].storage-1;
-    self.stores.asMutSlice()[idx].shared = true;
+    store := &mut self.stores.asMutSlice()[idx];
+    if (store.detached || store.lease.valid()) return false;
+    if (store.shared) return true;
+    store.extent = store.size();
+    if (store.resizable) {
+      delta := store.maximum-store.extent;
+      if let .Err(_) = store.bytes.pushRepeated(0,delta) { return false; }
+    }
+    store.shared = true;
     return true;
   }
 
@@ -600,17 +662,115 @@ impl VM {
     return self.initBuffer(target,bytes,maximum,resizable);
   }
 
+  // Borrowing publishes a stable address. The allocator supplying the
+  // original bytes and the VM allocator must outlive the returned lease.
+  // Any access across different VMs requires synchronization by the host.
+  pub unsafe fn leaseBacking(self: &mut Self,owner: Value) -> Result<BufferLease,AllocError> {
+    if (!self.hasBytes(owner) || self.isView(owner) || self.detachedBuffer(owner) || self.externalBuffer(owner))
+      return .Ok(BufferLease.empty());
+    index := self.objects.asSlice()[owner.id].storage-1;
+    store := &mut self.stores.asMutSlice()[index];
+    length := store.size();
+    if (!store.lease.valid()) {
+      store.lease = try BufferLease.take(self.a,&mut store.bytes,length);
+      store.external = store.lease.data();
+      store.extent = length;
+    }
+    return .Ok(store.lease.snapshot(length));
+  }
+
+  fn sharedLease(self: &mut Self,target: Value,lease: &BufferLease,growable: bool) -> Result<bool,AllocError> {
+    if (!lease.valid()) return .Ok(false);
+    maximum := growable ? lease.capacity() : lease.length();
+    bytes := ByteBuf.new(self.a);
+    if (!(try self.initBuffer(target,bytes,maximum,growable))) return .Ok(false);
+    index := self.objects.asSlice()[target.id].storage-1;
+    alias := &mut self.stores.asMutSlice()[index];
+    alias.lease = lease.snapshot(lease.length());
+    alias.shared = true;
+    alias.extent = lease.length();
+    alias.external = lease.data();
+    return .Ok(true);
+  }
+
+  // Snapshot wrappers are fixed length. Their backing capacity is the
+  // original allocation's extent for atomic accesses at the right edge.
+  pub unsafe fn newSharedFromLease(self: &mut Self,target: Value,lease: &BufferLease) -> Result<bool,AllocError> {
+    return self.sharedLease(target,lease,false);
+  }
+
+  pub fn duplicateShared(self: &mut Self,source: Value,target: Value) -> Result<bool,AllocError> {
+    if (!self.sharedBuffer(source)) return .Ok(false);
+    index := self.objects.asSlice()[source.id].storage-1;
+    store := &self.stores.asSlice()[index];
+    if (store.hostRelease != nullptr) {
+      if (store.duplicate == nullptr) return .Ok(false);
+      hooks: BufferHooks = { store.context,nullptr,store.duplicate,store.hostRelease,nullptr };
+      data := store.external;
+      length := store.extent;
+      if (!(try unsafe { self.initHostBuffer(target,data,length,hooks,true) })) return .Ok(false);
+      unsafe { hooks.duplicate(hooks.context,data); }
+      return .Ok(true);
+    }
+    policy := self.stores.asSlice()[index].resizable;
+    lease := try unsafe { self.leaseBacking(source) };
+    return self.sharedLease(target,&lease,policy);
+  }
+
+  // Publish the destination only after all fallible work has succeeded.
+  // Equal-length transfer moves the native owner, including a retained
+  // lease, without touching payload bytes or invoking the finalizer.
+  pub fn transferBuffer(self: &mut Self,source: Value,target: Value,size: usize,fixed: bool) -> Result<bool,AllocError> {
+    if (!self.hasBytes(source) || self.isView(source) || self.detachedBuffer(source) ||
+        self.sharedBuffer(source) || self.hasBytes(target)) return .Ok(false);
+    src := self.objects.asSlice()[source.id].storage-1;
+    keep := !fixed && self.stores.asSlice()[src].resizable;
+    maximum := keep ? self.stores.asSlice()[src].maximum : size;
+    if (size > maximum) return .Ok(false);
+    length := self.byteLength(source);
+    copy := ByteBuf.new(self.a);
+    if (size != length) {
+      count := size < length ? size : length;
+      try copy.reserve(size);
+      try copy.pushBytes(self.bytes(source)[..count]);
+      try copy.pushRepeated(0,size-count);
+    }
+    if (!(try self.initBuffer(target,copy,maximum,keep))) return .Ok(false);
+    if (size != length) return self.resizeBuffer(source,0,true);
+    dst := self.objects.asSlice()[target.id].storage-1;
+    self.moveStorage(source,target,src,dst);
+    self.stores.asMutSlice()[dst].resizable = keep;
+    self.stores.asMutSlice()[dst].maximum = maximum;
+    return .Ok(true);
+  }
+
+  fn moveStorage(self: &mut Self,source: Value,target: Value,src: usize,dst: usize) {
+    empty: Store = { .owner = source, .bytes = ByteBuf.new(self.a), .lease = BufferLease.empty(), .detached = true };
+    moved := replace<Store>(&mut self.stores.asMutSlice()[src],empty);
+    if (moved.hostRelease != nullptr) {
+      self.stores.asMutSlice()[src].hostRelease = moved.hostRelease;
+      self.stores.asMutSlice()[src].context = moved.context;
+    }
+    moved.owner = target;
+    self.stores.asMutSlice()[dst] = moved;
+  }
+
   pub fn moveBuffer(self: &mut Self, source: Value, target: Value) -> bool {
     if (!self.transferableBuffer(source) || !self.transferableBuffer(target)) return false;
     src := self.objects.asSlice()[source.id].storage-1;
     dst := self.objects.asSlice()[target.id].storage-1;
     if (src==dst || self.stores.asSlice()[dst].size()!=0 ||
       self.stores.asSlice()[dst].maximum!=self.stores.asSlice()[src].maximum) return false;
-    empty := ByteBuf.new(self.a);
-    bytes := replace<ByteBuf>(&mut self.stores.asMutSlice()[src].bytes,empty);
-    self.stores.asMutSlice()[src].detached = true;
-    self.stores.asMutSlice()[dst].bytes = bytes;
+    self.moveStorage(source,target,src,dst);
     return true;
+  }
+
+  // Silk checks a fixed DataView's requested window before testing if
+  // a resize made the window inaccessible. A detach takes precedence.
+  pub fn viewWindow(self: &Self,view: Value) -> usize {
+    if (!self.isView(view)) return 0;
+    requested := self.objects.asSlice()[view.id].mapped;
+    return requested == (usize)-1 ? self.byteLength(view) : requested;
   }
 
   pub fn viewInBounds(self: &Self, source: Value) -> bool {
@@ -701,7 +861,7 @@ impl VM {
     }
     obj := &self.objects.asSlice()[value.id];
     storage := &self.stores.asSlice()[obj.storage - 1];
-    if (storage.release != nullptr) {
+    if (storage.external != nullptr) {
       external: &[u8] = { .ptr = unsafe { storage.external + obj.base }, .len = size };
       return external;
     }
@@ -716,7 +876,7 @@ impl VM {
     }
     obj := &self.objects.asSlice()[value.id];
     storage := &mut self.stores.asMutSlice()[obj.storage - 1];
-    if (storage.release != nullptr) {
+    if (storage.external != nullptr) {
       external: &mut [u8] = { .ptr = unsafe { storage.external + obj.base }, .len = size };
       return external;
     }
@@ -735,6 +895,14 @@ impl VM {
   }
 
   pub fn toByte(self: &Self, value: Value) -> u8 { return (u8)uint32(self.num(value)); }
+
+  // Mark the intrinsic class once. A custom new.target prototype getter
+  // runs after the source length has been observed by this constructor.
+  pub fn markTypedConstructor(self: &mut Self,ctor: Value) -> bool {
+    if (ctor.tag != .Function || ctor.id >= self.objects.len()) return false;
+    self.objects.asMutSlice()[ctor.id].kind |= 4;
+    return true;
+  }
 
   pub fn setElement(self: &mut Self, view: Value, index: usize, value: Value) -> bool {
     kind := self.viewKind(view);
@@ -1720,6 +1888,7 @@ fn numberInput(vm: &mut VM, value: Value) -> Result<f64,AllocError>;
 fn unicodeText(vm: &mut VM, input: Value) -> Result<Value,AllocError>;
 fn stringNext(vm: &mut VM, source: Value, offset: &mut usize) -> Result<Value,AllocError>;
 fn stringMethod(vm: &mut VM, method: str, receiver: Value, first: Value, second: Value) -> Result<Value, AllocError>;
+fn bigintInput(vm: &mut VM, value: Value, allowNumber: bool) -> Result<Value,AllocError>;
 
 // ArraySetLength first performs ToUint32 and ToNumber in that order.
 // Either conversion can call back into script and change the array's
@@ -1769,6 +1938,21 @@ fn setArrayLength(vm: &mut VM, obj: Value, value: Value, mask: u8, attributes: u
   return .Ok(size == requested);
 }
 
+// A canonical numeric key never creates an ordinary typed-array property.
+// An invalid index still observes the element's conversion hooks.
+fn numericMiss(vm: &mut VM,key: Value) -> Result<bool,AllocError> {
+  if (key.tag == .Number) return .Ok(true);
+  if (key.tag != .String) return .Ok(false);
+  s := vm.asText(key);
+  if (s.len == 0) return .Ok(false);
+  if (eq(s,"-0") || eq(s,"NaN") || eq(s,"Infinity") || eq(s,"-Infinity")) return .Ok(true);
+  if (s[0] != 45 && (s[0] < 48 || s[0] > 57)) return .Ok(false);
+  n := numeric(s);
+  if (f64IsNan(n)) return .Ok(false);
+  canonical := try asString(vm,number(n));
+  return .Ok(canonical.id == key.id);
+}
+
 fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Result<bool, AllocError> {
   if (obj.tag == .Pattern) try patternFields(vm,obj);
   if (!nullish(obj) && (reference(key) || key.tag == .Native)) {
@@ -1798,9 +1982,10 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
   }
   if (vm.isView(obj)) {
     idx := asIndex(vm, key);
-    if (idx != NO_NODE) {
+    if (idx != NO_NODE || (try numericMiss(vm,key))) {
       if (vm.viewKind(obj) != typed.DATA_VIEW) {
-        v := try toPrimitiveHint(vm,value,"number");
+        kind := vm.viewKind(obj);
+        v := (kind == 9 || kind == 10) ? try bigintInput(vm,value,false) : try toPrimitiveHint(vm,value,"number");
         if (vm.fault != .None) return .Ok(false);
         if (!vm.setElement(obj,idx,v)) { vm.fail(.TypeError); return .Ok(false); }
         return .Ok(true);
@@ -2133,6 +2318,8 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
         return .Ok(idx < bytes.len/size ? typed.read(bytes,slot.kind,idx*size) : undefined());
       }
       if (key.tag == .String) {
+        if (slot.kind == typed.DATA_VIEW && (vm.name(key,"byteLength") || vm.name(key,"byteOffset")) &&
+            !vm.viewInBounds(obj)) return .Ok(vm.fail(.TypeError));
         if (vm.name(key, "length") && slot.kind != typed.DATA_VIEW) return .Ok(number((f64)vm.len(obj)));
         if (vm.name(key, "buffer")) return .Ok(vm.viewOwner(obj));
         if (vm.name(key, "byteOffset")) {
@@ -2210,7 +2397,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
           return .Ok(result);
         }
       }
-      if (target.tag == .Array) return read(vm,target,key,optional);
+      if (target.tag == .Array || target.tag == .Function) return read(vm,target,key,optional);
       cursor = target;
       continue;
     }
@@ -2947,6 +3134,21 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
       t := dateValue(vm,result);
       _ := writeDate(vm,receiver,t);
       result = receiver;
+    }
+  }
+  else if (vm.isProxy(callee)) {
+    target := vm.objects.asSlice()[callee.id].proxy.value();
+    if (construct && !constructible(vm,target)) result = vm.fail(.TypeError);
+    else {
+      list := try vm.array(argc);
+      for (i: usize = 0; i < argc; i++) {
+        value := vm.stack.asSlice()[args+i];
+        try vm.add(list,value);
+      }
+      more: [2]Value = { construct ? list : receiver, construct ? vm.newTarget : list };
+      if let .Some(v) = try trap(vm,callee,construct ? "construct" : "apply",more) {
+        result = construct && !reference(v) && v.tag != .Native ? vm.fail(.TypeError) : v;
+      } else result = try invokeAs(vm,target,receiver,args,argc,construct,baseCall);
     }
   }
   else if (vm.objects.asSlice()[callee.id].function == NO_NODE) {
@@ -5772,7 +5974,6 @@ fn walkArray(vm: &mut VM, method: str, obj: Value, first: Value, second: Value, 
   return .Ok(result);
 }
 
-fn trap(vm: &mut VM, object: Value, name: str, extra: &[Value]) -> Result<Option<Value>,AllocError>;
 
 fn arraySet(vm: &mut VM, obj: Value, key: Value, v: Value) -> Result<bool,AllocError> {
   if (vm.isProxy(obj)) {
@@ -7100,9 +7301,23 @@ fn reflectCall(vm: &mut VM, target: Value, receiver: Value, array: Value, newTar
   custom := construct && !same(target,newTarget);
   proto := undefined();
   if (custom) {
+    source := count == 0 ? undefined() : vm.stack.asSlice()[base];
+    typed := target.tag == .Function && (vm.objects.asSlice()[target.id].kind & 4) != 0 &&
+      vm.isView(source) && vm.viewKind(source) < 12;
+    original := typed ? vm.size(source) : 0;
     key := try vm.string("prototype");
     proto = try read(vm,newTarget,key,false);
     if (vm.fault != .None) { vm.stack.truncate(base); return .Ok(undefined()); }
+    if (typed && original != vm.size(source)) {
+      // The old contiguous range is no longer available. Preserve the
+      // count, convert the surviving values and fill missing positions.
+      list := try vm.array(original);
+      for (i: usize = 0; i < original; i++) {
+        value := vm.valueAt(source,i);
+        try vm.add(list,value);
+      }
+      vm.stack.asMutSlice()[base] = list;
+    }
     if (target.tag == .Function) {
       receiver = try vm.object(0);
       if (reference(proto) || proto.tag == .Native) vm.objects.asMutSlice()[receiver.id].proto = link(proto);
@@ -7615,9 +7830,12 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return .Ok(value);
   }
   if (eq(method, "Proxy")) {
-    if (!construct || (first.tag != .Object && first.tag != .Array) || second.tag != .Object)
-      return .Ok(vm.fail(.Unsupported));
-    proxy := try vm.make(.Object);
+    if (!construct || !reference(first) || !reference(second)) return .Ok(vm.fail(.TypeError));
+    proxy := try vm.make(first.tag == .Function ? Tag.Function : Tag.Object);
+    if (proxy.tag == .Function) {
+      vm.objects.asMutSlice()[proxy.id].function = NO_NODE;
+      vm.objects.asMutSlice()[proxy.id].kind = 8;
+    }
     vm.objects.asMutSlice()[proxy.id].proxy = link(first);
     try vm.attachElements(proxy.id);
     try vm.listMut(proxy.id).reserveExact(1);
@@ -8476,7 +8694,8 @@ impl VM {
   }
 
   pub fn isProxy(self: &Self, obj: Value) -> bool {
-    return obj.tag == .Object && obj.id < self.objects.len() &&
+    return obj.id < self.objects.len() && (obj.tag == .Object ||
+      (obj.tag == .Function && (self.objects.asSlice()[obj.id].kind & 8) != 0)) &&
       self.objects.asSlice()[obj.id].proxy.tag != .Undefined;
   }
 
@@ -9143,7 +9362,7 @@ impl VM {
     for (i := end; i>0;) {
       i--;
       if (marks.stores.asSlice()[i] != 0) continue;
-      empty: Store = { .bytes = ByteBuf.new(self.a) };
+      empty: Store = { .bytes = ByteBuf.new(self.a), .lease = BufferLease.empty() };
       self.stores.asMutSlice()[i] = empty;
       try self.freeStores.push((u32)i);
     }
@@ -9356,11 +9575,11 @@ impl VM {
     for (i: usize = 0; i < self.stores.len(); i++) {
       if (ids.stores.asSlice()[i] != 0) { ids.stores.asMutSlice()[i] = 0;continue; }
       store := &self.stores.asSlice()[i];
-      bytes := store.release == nullptr ? store.bytes.cap() : store.maximum;
+      bytes := store.lease.valid() ? store.lease.capacity() : store.external == nullptr ? store.bytes.cap() : store.maximum;
       id := try g.node(.Native,sizeof(Store),bytes);
       ids.stores.asMutSlice()[i] = id;
       if (bytes != 0) {
-        address := unsafe { store.release == nullptr ? (usize)store.bytes.asStr().ptr : (usize)store.external };
+        address := unsafe { store.external == nullptr ? (usize)store.bytes.asStr().ptr : (usize)store.external };
         try g.allocations.push({ id,address,bytes });
       }
     }
