@@ -2,7 +2,7 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The reference compiler build used Vel `c7c049c` with entry-only freestanding exports, generic layout cache dependencies, temporary guard cleanup and optimized Base64 decoding. The compiler reproduced its binary and passed 38 module, 399 language, 278 C, 182 backend and 328 standard library tests. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The reference compiler build used Vel `e3eb987` with entry-only freestanding exports, generic layout cache dependencies, temporary guard cleanup and optimized Base64 decoding. The compiler reproduced its binary and passed 38 module, 399 language, 278 C, 182 backend and 330 standard library tests. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
