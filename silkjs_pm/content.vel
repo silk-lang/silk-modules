@@ -1,7 +1,8 @@
 // Registry acquisition and isolated package installation. The transport is
 // caller supplied, so fully offline users need neither sockets nor OpenSSL.
+import silkjs_pm.directory { isDirectory, directoryIntegrity, DirectoryError }
 import silkjs_pm.git { Repository }
-import silkjs_pm { parseVersion, sourceRecord, Graph, Manifest, Packument, Kind, Pin, writeLock }
+import silkjs_pm { parseVersion, location, sourceRecord, Graph, Manifest, Packument, Kind, Pin, writeLock }
 import std.semver { Version, VersionRange }
 import std.path as paths
 import std.collections.hashmap { HashMap }
@@ -197,12 +198,36 @@ fn download(a: AllocRef, client: &mut dyn Transport, url: str) -> Result<ByteBuf
   return .Ok(body);
 }
 
-fn localArchive(a: AllocRef,root: str,spec: str) -> Result<ByteBuf, PmError> {
+fn localPath(a: AllocRef,root: str,spec: str) -> Result<ByteBuf, PmError> {
   rel := spec[5..];
   if (rel.len == 0) return .Err(.InvalidPackage);
   raw := try join(a,paths.isAbsolute(rel) ? "" : root,rel);
   file := match paths.normalize(a,raw.asStr()) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+  return .Ok(file);
+}
+
+fn localArchive(a: AllocRef,root: str,spec: str) -> Result<ByteBuf, PmError> {
+  file := try localPath(a,root,spec);
   return match fs.readFile(a,file.asStr()) { .Ok(v) => .Ok(v), _ => .Err(.NotFound) };
+}
+
+fn directory(a: AllocRef, source: str, destination: str, limit: usize) -> Result<ByteBuf, PmError> {
+  return match directoryIntegrity(a,source,destination,limit) {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(e == DirectoryError.Limit ? PmError.Limit : (e == DirectoryError.Allocation ? PmError.Allocation : PmError.Io)),
+  };
+}
+
+pub fn sourcesMatch(a: AllocRef, graph: &Graph, root: str) -> Result<bool, PmError> {
+  for (i: usize = graph.importerCount(); i < graph.count(); i++) {
+    node := match graph.node(i) { .Some(v) => v, _ => { return .Err(.InvalidPackage); } };
+    if (isDirectory(node.tarball)) {
+      path := try localPath(a,root,node.tarball);
+      actual := try directory(a,path.asStr(),"",268435456);
+      if (!actual.eqStr(node.integrity)) return .Ok(false);
+    }
+  }
+  return .Ok(true);
 }
 
 pub struct Cache<'a> {
@@ -508,6 +533,36 @@ fn connect(a: AllocRef, graph: &Graph, places: &[Place], index: usize, totals: &
       totals.commands++;
     }
   }
+  if (index < graph.importerCount()) {
+    links := graph.outside();
+    for (j: usize = 0; j < links.len; j++) {
+      link := &links[j];
+      if (link.importer != index) continue;
+      if (!validName(link.alias)) return .Err(.InvalidPackage);
+      target := try localPath(a,places[0].destination.asStr(),link.location.asStr());
+      if (!(match fs.stat(a,target.asStr()) { .Ok(st) => st.isDir, _ => false })) return .Err(.NotFound);
+      try symbolic(a,&places[index],link.alias,target.asStr());
+      totals.linked++;
+      // link: directories are used in place. Never install into them or change their modes.
+      file := try join(a,target.asStr(),"package.json");
+      raw := match fs.readFile(a,file.asStr()) { .Ok(v) => v, _ => { continue; } };
+      doc := match JsonDoc.parse(a,raw.asStr()) { .Ok(v) => v, _ => { continue; } };
+      m := match Manifest.read(&doc,doc.root()) { .Some(v) => v, _ => { continue; } };
+      bins := match m.bins(a) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+      for (k: usize = 0; k < bins.len(); k++) {
+        bin := bins.asSlice()[k];
+        if (!component(bin.name) || commands.contains(&bin.name)) continue;
+        path := bin.path;
+        while (text.startsWith(path,"./")) path = path[2..];
+        if (!isSafePath(path) || containsModules(path)) return .Err(.InvalidPackage);
+        command := try join(a,".bin",bin.name);
+        source := try join(a,target.asStr(),path);
+        try symbolic(a,&places[index],command.asStr(),source.asStr());
+        if let .Err(_) = commands.insert(bin.name,true) { return .Err(.Allocation); }
+        totals.commands++;
+      }
+    }
+  }
   return .Ok(true);
 }
 
@@ -620,11 +675,17 @@ fn populate(a: AllocRef, cache: &Cache, client: &mut dyn Transport, graph: &Grap
       if (places.asSlice()[i].active) continue;
       n := match graph.node(i) { .Some(v) => v, .None => { return .Err(.InvalidPackage); }, };
       if (!n.manifest.supports(options.os, options.cpu, options.libc)) continue;
-      tarball := try cache.acquireAt(a, client, n.tarball, n.integrity, n.shasum, root);
       dest := try join(a, places.asSlice()[i].stage.asStr(), n.name);
       if (fs.exists(a, dest.asStr())) return .Err(.InvalidPackage);
       try mkdir(a, dest.asStr());
-      try unpack(a, dest.asStr(), tarball.asBytes(), options.maxUnpacked);
+      if (isDirectory(n.tarball)) {
+        path := try localPath(a,root,n.tarball);
+        digest := try directory(a,path.asStr(),dest.asStr(),options.maxUnpacked);
+        if (!digest.eqStr(n.integrity)) return .Err(.Integrity);
+      } else {
+        tarball := try cache.acquireAt(a, client, n.tarball, n.integrity, n.shasum, root);
+        try unpack(a, dest.asStr(), tarball.asBytes(), options.maxUnpacked);
+      }
       places.asMutSlice()[i].active = true;
       match queue.push(i) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
       totals.packages++;
@@ -726,6 +787,20 @@ fn sourceVersion(a: AllocRef, version: str, integrity: str) -> Result<ByteBuf, A
 pub fn sourceDocument(a: AllocRef, cache: &Cache, client: &mut dyn Transport, root: str,
     spec: str) -> Result<JsonDoc, PmError> {
   local := text.startsWith(spec,"file:");
+  if (isDirectory(spec) || text.startsWith(spec,"link:")) {
+    path := try localPath(a,root,spec);
+    file := try join(a,path.asStr(),"package.json");
+    manifest := match fs.readFile(a,file.asStr()) { .Ok(v) => v, _ => { return .Err(.NotFound); } };
+    doc := match JsonDoc.parse(a,manifest.asStr()) { .Ok(v) => v, _ => { return .Err(.InvalidPackage); } };
+    m := match Manifest.read(&doc,doc.root()) { .Some(v) => v, _ => { return .Err(.InvalidPackage); } };
+    if (!validName(m.name)) return .Err(.InvalidPackage);
+    sri := try directory(a,path.asStr(),"",268435456);
+    version := match sourceVersion(a,m.version,sri.asStr()) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    record := match sourceRecord(a,spec,spec,version.asStr(),sri.asStr(),manifest.asStr()) {
+      .Ok(v) => v, _ => { return .Err(.Allocation); },
+    };
+    return match JsonDoc.parse(a,record.asStr()) { .Ok(v) => .Ok(v), _ => .Err(.InvalidPackage) };
+  }
   key := Sha256.hash(spec);
   index := match hexFile(a,cache.directory,"source-",key.asBytes()) {
     .Ok(v) => v, _ => { return .Err(.Allocation); },
@@ -773,6 +848,7 @@ struct Request<'a> {
   name: str<'a>,
   selector: str<'a>,
   optional: bool,
+  directory: str<'a>,
 }
 
 fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m: Manifest<'a>, member: bool) -> Result<bool, PmError> {
@@ -801,7 +877,8 @@ fn enqueue<'a>(a: AllocRef, queue: &mut Vec<Request<'a>>, root: Manifest<'a>, m:
       if (optional) continue;
       return .Err(.InvalidPackage);
     }
-    request: Request<'a> = { name, spec, optional };
+    if (member && text.startsWith(spec,"link:")) continue;
+    request: Request<'a> = { name, spec, optional, m.directory };
     match queue.push(request) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
   }
   return .Ok(true);
@@ -824,7 +901,8 @@ pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, file
   for (i: usize = 0; i < queue.len(); i++) {
     entry := queue.asSlice()[i];
     source := directSource(entry.selector);
-    name := source ? entry.selector : entry.name;
+    path := match location(a, entry.directory, entry.selector) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    name := path.len() > 0 ? path.asStr() : (source ? entry.selector : entry.name);
     pos := match seen.get(&name) { .Some(v) => *v, .None => known.len() };
     if (pos == known.len()) {
       response := source ? sourceDocument(a,cache,client,root,name) : cache.document(a, client, files, name);
@@ -837,6 +915,11 @@ pub fn discoverFrom(a: AllocRef, cache: &Cache, client: &mut dyn Transport, file
       };
       row: Seen = { documents.len(), Vec<str>.new(a), Vec<str>.new(a) };
       match documents.push(doc) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+      // The normalized path is temporary. Keep the decoded key in the document.
+      if (path.len() > 0) {
+        record := &documents.asSlice()[row.index];
+        name = match record.getStr(record.root(), "name") { .Some(v) => v, _ => { return .Err(.InvalidPackage); } };
+      }
       match seen.insert(name, pos) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
       match known.push(row) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
     }

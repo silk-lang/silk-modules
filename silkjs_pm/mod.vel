@@ -10,6 +10,7 @@ import std.mem.layout { AllocError }
 import std.mem.ops { Ordering }
 import std.semver { Version, VersionRange, SemverError }
 import std.text
+import std.path as paths
 
 // npm accepts an optional prefix on version strings. Preserve the original
 // spelling in the registry but compare semantic versions without the prefix.
@@ -47,6 +48,9 @@ pub struct Manifest<'a> {
   pub version: str<'a>,
   pub hasInstallScript: bool,
   pub hasPrepare: bool,
+  // Importer path relative to the workspace. Preserve the original dependency
+  // strings for lockfile comparison, resolving local sources at lookup time.
+  pub directory: str<'a>,
 }
 
 impl<'a> Manifest<'a> {
@@ -56,7 +60,7 @@ impl<'a> Manifest<'a> {
     install := flag(doc, at, "hasInstallScript") || child(doc, scripts, "install").isSome() ||
       child(doc, scripts, "preinstall").isSome() || child(doc, scripts, "postinstall").isSome();
     prepare := flag(doc, at, "hasPrepare") || child(doc, scripts, "prepare").isSome();
-    m: Manifest<'a> = { doc, at, field(doc, at, "name"), field(doc, at, "version"), install, prepare };
+    m: Manifest<'a> = { doc, at, field(doc, at, "name"), field(doc, at, "version"), install, prepare, "" };
     return .Some(m);
   }
   pub fn script(self: &Self, name: str) -> Option<str<'a>> {
@@ -355,12 +359,29 @@ fn equivalent(left: &[Binding], right: &[Binding]) -> bool {
   return true;
 }
 
+pub fn location(a: AllocRef, directory: str, spec: str) -> Result<ByteBuf, AllocError> {
+  if (!text.startsWith(spec, "file:") && !text.startsWith(spec, "link:")) return .Ok(ByteBuf.new(a));
+  if (spec.len == 5) return ByteBuf.fromStr(a, spec);
+  raw := try paths.join(a, paths.isAbsolute(spec[5..]) ? "" : directory, spec[5..]);
+  path := try paths.normalize(a, raw.asStr());
+  out := try ByteBuf.fromStr(a, spec[..5]);
+  try out.pushStr(path.asStr());
+  return .Ok(out);
+}
+
+pub owned struct Outside<'a> {
+  pub importer: usize,
+  pub alias: str<'a>,
+  pub location: ByteBuf,
+}
+
 pub owned struct Graph<'a> {
   nodes: Vec<Node<'a>>,
   links: Vec<Edge<'a>>,
   first: HashMap<str<'a>, usize>,
   members: usize,
   suffixes: ByteBuf,
+  external: Vec<Outside<'a>>,
 }
 
 impl<'a> Graph<'a> {
@@ -378,6 +399,7 @@ impl<'a> Graph<'a> {
     try key.pushStr(self.suffix(index));
     return .Ok(key);
   }
+  pub fn outside(self: &Self) -> &[Outside<'a>] { return self.external.asSlice(); }
   pub fn importerCount(self: &Self) -> usize { return self.members; }
   pub fn node(self: &Self, index: usize) -> Option<Node<'a>> {
     if (index >= self.nodes.len()) return .None;
@@ -565,7 +587,12 @@ impl<'a> Graph<'a> {
   // peer environment once, including packages above a peer-sensitive child.
   fn instantiate(self: &Self, a: AllocRef) -> Result<Self, AllocError> {
     needs := try self.peerNeeds(a);
-    out: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), self.members, ByteBuf.new(a) };
+    out: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), self.members, ByteBuf.new(a), Vec<Outside<'a>>.new(a) };
+    for (i: usize = 0; i < self.external.len(); i++) {
+      link := &self.external.asSlice()[i];
+      copy: Outside<'a> = { link.importer, link.alias, try ByteBuf.fromStr(a, link.location.asStr()) };
+      try out.external.push(copy);
+    }
     contexts := Vec<Vec<Binding<'a>>>.new(a);
     newest := try Vec<usize>.withCapacity(a, self.count());
     patches := Vec<Patch>.new(a);
@@ -647,7 +674,7 @@ impl<'a> Graph<'a> {
   // dependencies before transitive dependencies and terminates on cycles.
   pub fn resolve(a: AllocRef, reg: &Registry<'a>, members: &[Manifest<'a>], pins: &[Pin]) -> Result<Self, ResolveError> {
     if (members.len == 0) return .Err(.Workspace);
-    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), members.len, ByteBuf.new(a) };
+    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), members.len, ByteBuf.new(a), Vec<Outside<'a>>.new(a) };
     for (i: usize = 0; i < members.len; i++) {
       m := members[i];
       node: Node<'a> = { m.name, m.version, m, "", "", "", NONE, i, NONE, 0, 0, 0, 0 };
@@ -670,6 +697,34 @@ impl<'a> Graph<'a> {
         if (wide) {
           if (aliases.contains(&dep.name)) continue;
         } else if (match g.target(i, dep.name) { .Some(_) => true, .None => false }) continue;
+        local := ByteBuf.new(a);
+        if (text.startsWith(dep.spec, "link:") || text.startsWith(dep.spec, "file:")) {
+          if (i >= members.len || dep.spec.len == 5) {
+            if (dep.kind == Kind.Optional) continue;
+            return .Err(.Unsupported);
+          }
+          local = match location(a, manifest.directory, dep.spec) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+          dep.spec = local.asStr();
+          if (text.startsWith(dep.spec, "link:")) {
+            member := NONE;
+            for (k: usize = 0; k < members.len; k++) {
+              path := members[k].directory;
+              if (text.eq(dep.spec[5..], k == 0 && path.len == 0 ? "." : path)) member = k;
+            }
+            if (wide) {
+              match aliases.insert(dep.name, member) { .Ok(_) => {}, _ => { return .Err(.Allocation); } };
+            }
+            if (member != NONE) {
+              edge: Edge<'a> = { dep.name, dep.kind, member };
+              match g.links.push(edge) { .Ok(_) => {}, _ => { return .Err(.Allocation); } };
+              g.nodes.asMutSlice()[i].endEdge = g.links.len();
+            } else {
+              outside: Outside<'a> = { i, dep.name, local };
+              match g.external.push(outside) { .Ok(_) => {}, _ => { return .Err(.Allocation); } };
+            }
+            continue;
+          }
+        }
         target := NONE;
         if (dep.kind == Kind.Peer) {
           hasPeers = true;
@@ -841,8 +896,17 @@ fn importer(a: AllocRef, out: &mut ByteBuf, m: Manifest) -> Result<bool, AllocEr
   return .Ok(true);
 }
 
-fn lockLinks(a: AllocRef, out: &mut ByteBuf, edges: &[Edge], keys: &[ByteBuf]) -> Result<bool, AllocError> {
+fn lockLinks(a: AllocRef, out: &mut ByteBuf, graph: &Graph, index: usize, keys: &[ByteBuf]) -> Result<bool, AllocError> {
   items := Vec<Pair>.new(a);
+  edges := graph.edges(index);
+  if (index < graph.importerCount()) {
+    for (j: usize = 0; j < graph.external.len(); j++) {
+      outside := &graph.external.asSlice()[j];
+      if (outside.importer != index) continue;
+      p: Pair = { "", outside.alias, outside.location.asStr() };
+      try items.push(p);
+    }
+  }
   for (i: usize = 0; i < edges.len; i++) {
     e := edges[i];
     p: Pair = { "", e.alias, keys[e.target].asStr(), 0 };
@@ -915,7 +979,7 @@ fn encodeGraph(a: AllocRef, graph: &Graph, paths: &[str], root: Manifest) -> Res
       try out.pushStr(":{");
       if (part == 0) {
         try importer(a, &mut out, n.manifest);
-        try lockLinks(a, &mut out, graph.edges(p.index), keys.asSlice());
+        try lockLinks(a, &mut out, graph, p.index, keys.asSlice());
       } else {
         try stringPair(&mut out, "resolved", n.tarball);
         if (n.integrity.len != 0) {
@@ -927,7 +991,7 @@ fn encodeGraph(a: AllocRef, graph: &Graph, paths: &[str], root: Manifest) -> Res
         }
         if (graph.edges(p.index).len != 0) {
           try out.push(',');
-          try lockLinks(a, &mut out, graph.edges(p.index), keys.asSlice());
+          try lockLinks(a, &mut out, graph, p.index, keys.asSlice());
         }
         try packageFields(a, &mut out, n.manifest, n.tarball);
       }
@@ -987,7 +1051,7 @@ impl<'a> Lock<'a> {
   pub fn read(a: AllocRef, doc: &'a JsonDoc) -> Result<Option<Self>, AllocError> {
     root := match Manifest.read(doc, doc.root()) { .Some(v) => v, .None => { return .Ok(.None); }, };
     if (match doc.getU64(doc.root(), "lockfileVersion") { .Some(v) => v != 1, .None => true }) return .Ok(.None);
-    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), 0, ByteBuf.new(a) };
+    g: Graph<'a> = { Vec<Node<'a>>.new(a), Vec<Edge<'a>>.new(a), HashMap<str<'a>, usize>.new(a), 0, ByteBuf.new(a), Vec<Outside<'a>>.new(a) };
     paths := Vec<str<'a>>.new(a);
     locals := HashMap<str<'a>, usize>.new(a);
     packages := HashMap<str<'a>, usize>.new(a);
@@ -1036,7 +1100,14 @@ impl<'a> Lock<'a> {
         target := NONE;
         if (text.startsWith(ref, "link:")) {
           path := ref[5..];
-          target = match locals.get(&path) { .Some(v) => *v, .None => { return .Ok(.None); }, };
+          if (path.len == 0) return .Ok(.None);
+          target = match locals.get(&path) { .Some(v) => *v, .None => NONE };
+          if (target == NONE) {
+            if (i >= g.members) return .Ok(.None);
+            link: Outside<'a> = { i, e.key, try ByteBuf.fromStr(a, ref) };
+            try g.external.push(link);
+            continue;
+          }
         } else target = match packages.get(&ref) { .Some(v) => *v, .None => { return .Ok(.None); }, };
         kind := Kind.Production;
         if (child(doc, child(doc, obj, "optionalDependencies"), e.key).isSome()) kind = Kind.Optional;
