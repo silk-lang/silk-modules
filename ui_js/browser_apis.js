@@ -10,6 +10,7 @@
   native.scale = () => __velUI(201);
   native.devSend = line => __velUI(207, String(line));
   native.devReload = () => __velUI(208);
+  native.markdown = (text, flags) => __velUI(212, String(text), Number(flags));
   native.imageDecode = bytes => __velUI(209, bytes);
   native.geometry = index => __velUI(210, index);
   native.imageTake = bytes => __velUI(211, bytes);
