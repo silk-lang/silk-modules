@@ -156,6 +156,8 @@ impl Store {
   }
   fn relinquish(self: &mut Self) {
     if (self.hostRelease != nullptr) unsafe { self.hostRelease(self.context,self.external); }
+    self.hostRelease = nullptr;
+    self.duplicate = nullptr;
     callback := self.release;
     self.release = nullptr;
     self.external = nullptr;
@@ -865,8 +867,13 @@ impl VM {
   // original bytes and the VM allocator must outlive the returned lease.
   // Any access across different VMs requires synchronization by the host.
   pub unsafe fn leaseBacking(self: &mut Self,owner: Value) -> Result<BufferLease,AllocError> {
-    if (!self.hasBytes(owner) || self.isView(owner) || self.detachedBuffer(owner) || self.externalBuffer(owner))
-      return .Ok(BufferLease.empty());
+    if (!self.hasBytes(owner) || self.isView(owner) || self.detachedBuffer(owner)) return .Ok(BufferLease.empty());
+    if (self.externalBuffer(owner)) {
+      storage := &self.stores.asSlice()[self.objects.asSlice()[owner.id].storage-1];
+      if (!storage.shared) return .Ok(BufferLease.empty());
+      hooks: BufferHooks = { storage.context,nullptr,storage.duplicate,storage.hostRelease,nullptr };
+      return BufferLease.fromHost(self.a,hooks,storage.external,storage.extent);
+    }
     index := self.objects.asSlice()[owner.id].storage-1;
     store := &mut self.stores.asMutSlice()[index];
     length := store.size();
@@ -895,7 +902,22 @@ impl VM {
   // Snapshot wrappers are fixed length. Their backing capacity is the
   // original allocation's extent for atomic accesses at the right edge.
   pub unsafe fn newSharedFromLease(self: &mut Self,target: Value,lease: &BufferLease) -> Result<bool,AllocError> {
+    hooks := lease.hooks();
+    if (hooks.release != nullptr) {
+      if (!(try self.initHostBuffer(target,lease.data(),lease.length(),hooks,true))) return .Ok(false);
+      hooks.duplicate(hooks.context,lease.data());
+      return .Ok(true);
+    }
     return self.sharedLease(target,lease,false);
+  }
+
+  // A native provider may recover its own context only from a shared
+  // buffer with the matching finalizer. A JS-visible property is never
+  // trusted to name a backing or identify its owner.
+  pub unsafe fn sharedContext(self: &Self,owner: Value,finalizer: *fn(*u8,*u8) -> void) -> *u8 {
+    if (!self.sharedBuffer(owner) || finalizer == nullptr) return nullptr;
+    storage := &self.stores.asSlice()[self.objects.asSlice()[owner.id].storage-1];
+    return storage.hostRelease == finalizer ? storage.context : nullptr;
   }
 
   pub fn duplicateShared(self: &mut Self,source: Value,target: Value) -> Result<bool,AllocError> {
@@ -1545,6 +1567,31 @@ fn asIndex(vm: &VM, k: Value) -> u32 {
   return vm.program.strings.arrayIndex(k.id);
 }
 
+// Array indices stop at 2^32-2. Integer-indexed byte views can cover
+// the last byte of a full Wasm32 memory and larger Memory64 backings.
+// Keep interned array indices on the common path. Only canonical decimal
+// names with at least ten digits can represent a wider index.
+inline fn viewIndex(vm: &VM, key: Value) -> usize {
+  small := asIndex(vm,key);
+  if (small != NO_NODE) return small;
+  if (sizeof(usize) <= 4) return (usize)-1;
+  if (key.tag == .Number) {
+    n := key.number;
+    if (n >= 4294967295.0 && n <= 9007199254740991.0 && (f64)(usize)n == n) return (usize)n;
+  } else if (key.tag == .String) {
+    text := vm.asText(key);
+    if (text.len >= 10 && text.len <= 16 && text[0] != 48) {
+      value: u64 = 0;
+      for (i: usize = 0; i < text.len; i++) {
+        if (text[i] < 48 || text[i] > 57) return (usize)-1;
+        value = value*10+(text[i]-48);
+      }
+      if (value <= 9007199254740991ULL) return (usize)value;
+    }
+  }
+  return (usize)-1;
+}
+
 // Every own-key consumer visits canonical array indices first. Keep that
 // prefix sorted on insertion, leaving all other names in creation order.
 // Field hints always verify the key, so shifting a slot is safe.
@@ -2127,6 +2174,7 @@ fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
     primitiveValue := vm.list(obj.id).asSlice()[0];
     if (primitiveValue.tag == .String && (try own(vm,primitiveValue,key))) return .Ok(true);
   }
+  if (vm.isView(obj) && vm.viewKind(obj) != typed.DATA_VIEW && viewIndex(vm,key) < vm.len(obj)) return .Ok(true);
   if (obj.tag == .Array || obj.tag == .String || vm.isView(obj)) {
     idx := asIndex(vm, key);
     if (idx != NO_NODE) {
@@ -2555,8 +2603,8 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
     return .Ok(false);
   }
   if (vm.isView(obj)) {
-    idx := asIndex(vm, key);
-    if (idx != NO_NODE || (try numericMiss(vm,key))) {
+    idx := viewIndex(vm,key);
+    if (idx != (usize)-1 || (try numericMiss(vm,key))) {
       if (vm.viewKind(obj) != typed.DATA_VIEW) {
         kind := vm.viewKind(obj);
         v := (kind == 9 || kind == 10) ? try bigintInput(vm,value,false) : try toPrimitiveHint(vm,value,"number");
@@ -2745,7 +2793,7 @@ fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
   }
   if (obj.tag == .Native) obj = try nativeProperties(vm,obj);
   if (vm.isView(obj) && vm.viewKind(obj)!=typed.DATA_VIEW && (try numericMiss(vm,key))) {
-    if (asIndex(vm,key)>=vm.len(obj)) return .Ok(boolean(true));
+    if (viewIndex(vm,key)>=vm.len(obj)) return .Ok(boolean(true));
     return rejectDelete(vm,obj,key);
   }
   if (stringProperty(vm,obj,key)) {
@@ -2943,8 +2991,8 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     slot := &vm.objects.asSlice()[obj.id];
     storage := &vm.stores.asSlice()[slot.storage - 1];
     if (slot.view) {
-      idx := asIndex(vm, key);
-      if (idx != NO_NODE && slot.kind != typed.DATA_VIEW) {
+      idx := viewIndex(vm,key);
+      if (idx != (usize)-1 && slot.kind != typed.DATA_VIEW) {
         if (storage.shared) return .Ok(vm.valueAt(obj,idx));
         bytes := vm.bytes(obj);
         size := typed.width(slot.kind);
@@ -8563,8 +8611,8 @@ fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Resu
       unit(vm.asText(scalar),asIndex(vm,key)) == unit(vm.asText(supplied),0));
   }
   if (vm.isView(obj) && vm.viewKind(obj)!=typed.DATA_VIEW) {
-    index:=asIndex(vm,key);
-    if (index!=NO_NODE || (try numericMiss(vm,key))) {
+    index:=viewIndex(vm,key);
+    if (index!=(usize)-1 || (try numericMiss(vm,key))) {
       if (index>=vm.len(obj) || def.field.accessor ||
           ((def.mask&1)!=0 && def.field.has(HIDDEN)) ||
           ((def.mask&2)!=0 && def.field.has(PERMANENT)) ||
@@ -8879,7 +8927,7 @@ fn reflectAccess(vm: &mut VM, target: Value, key: Value, receiver: Value,
     if (vm.isView(cursor) && vm.viewKind(cursor)!=typed.DATA_VIEW && (try numericMiss(vm,key))) {
       if (!writing) return read(vm,cursor,key,false);
       if (same(receiver,cursor)) return .Ok(boolean(try assign(vm,cursor,key,value,0)));
-      if (asIndex(vm,key)>=vm.len(cursor)) return .Ok(boolean(true));
+      if (viewIndex(vm,key)>=vm.len(cursor)) return .Ok(boolean(true));
       break;
     }
     if (stringProperty(vm,cursor,key)) {
@@ -12950,8 +12998,8 @@ impl VM {
   pub fn ownDescriptor(self: &mut Self, object: Value, key: Value) -> Result<Option<PropertyDescriptor>,AllocError> {
     if (!reference(object) && object.tag!=.Native) { self.fail(.TypeError);return .Ok(.None); }
     if (self.isView(object) && self.viewKind(object)!=typed.DATA_VIEW) {
-      index:=asIndex(self,key);
-      if (index!=NO_NODE) {
+      index:=viewIndex(self,key);
+      if (index!=(usize)-1) {
         if (index>=self.len(object)) return .Ok(.None);
         d: PropertyDescriptor={.flags=7,.value=self.valueAt(object,index)};
         return .Ok(.Some(d));
@@ -12978,8 +13026,8 @@ impl VM {
 
   pub fn ownsKey(self: &mut Self, object: Value, key: Value) -> Result<bool,AllocError> {
     if (!reference(object) && object.tag!=.Native) { self.fail(.TypeError);return .Ok(false); }
-    if (self.isView(object) && self.viewKind(object)!=typed.DATA_VIEW && asIndex(self,key)!=NO_NODE)
-      return .Ok(asIndex(self,key)<self.len(object));
+    if (self.isView(object) && self.viewKind(object)!=typed.DATA_VIEW && viewIndex(self,key)!=(usize)-1)
+      return .Ok(viewIndex(self,key)<self.len(object));
     key=try toPropertyKey(self,key);
     if (self.fault!=.None) return .Ok(false);
     return excludedKey(self,object,key);
@@ -12987,8 +13035,8 @@ impl VM {
 
   pub fn hasKey(self: &mut Self, object: Value, key: Value) -> Result<bool,AllocError> {
     if (!reference(object) && object.tag!=.Native) return .Ok(false);
-    if (self.isView(object) && self.viewKind(object)!=typed.DATA_VIEW && asIndex(self,key)!=NO_NODE)
-      return .Ok(asIndex(self,key)<self.len(object));
+    if (self.isView(object) && self.viewKind(object)!=typed.DATA_VIEW && viewIndex(self,key)!=(usize)-1)
+      return .Ok(viewIndex(self,key)<self.len(object));
     key=try toPropertyKey(self,key);
     if (self.fault!=.None) return .Ok(false);
     return hasProperty(self,object,key);
