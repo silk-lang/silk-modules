@@ -66,7 +66,7 @@ class CoreEvent {
   getCoalescedEvents() { return this.type === "pointermove" ? [this] : []; }
   getPredictedEvents() { return []; }
   preventDefault() {
-    if (this.cancelable && !this.passive) this.defaultPrevented = true;
+    if (this.cancelable && !this.passive && !this._inPassive) this.defaultPrevented = true;
   }
 
   stopPropagation() {
@@ -281,8 +281,12 @@ function propagate(event) {
 function capture(options) {
   return options === true || !!(options && options.capture);
 }
+function listenerBit(i) {
+  return i === 18 ? 17 : i >= 38 ? 18 : i >= 34 ? 31 : i >= 30 ? 30 : i;
+}
 function syncMask(node) {
   let bits = node._onKey ? 1 << 7 : 0;
+  if (node._extra) bits |= node._extra;
   if (node._href || node.localName === "label" || node.localName === "button" || (node.localName === "input" &&
       ["checkbox","radio","submit","reset","image"].includes(node.type))) bits |= 4;
   if (node._kind===2) bits |= (1<<11)|(1<<27);
@@ -293,7 +297,7 @@ function syncMask(node) {
     const i = kinds.indexOf(pointerOf[listener.type] ?? listener.type);
     if (i===27 && host.documentInput && node._kind!==2) host.documentActive=true;
     if (i < 0) continue;
-    const bit = i === 18 ? 17 : i >= 38 ? 18 : i >= 34 ? 31 : i >= 30 ? 30 : i;
+    const bit = listenerBit(i);
     bits |= 1 << bit;
     if (!listener.passive) active |= 1 << bit;
   }
@@ -647,7 +651,7 @@ class EditorEvent {
     this.defaultPrevented=false;
     this.data=init.data ?? null;
   }
-  preventDefault() { if (this.cancelable && !this.passive) this.defaultPrevented=true; }
+  preventDefault() { if (this.cancelable && !this.passive && !this._inPassive) this.defaultPrevented=true; }
   stopPropagation() { this._stopped=true; }
   stopImmediatePropagation() { this._stopped=this._immediate=true; }
 }
@@ -815,6 +819,11 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   if (kind>=30 && kind<=33) fillTouch(event,kind,x,y,packed?extra:event.pointerId*256,cancelable??1);
   if (isPointerKind(kind)) fillPointer(event,kind,event.button??0);
   if (kind===16) for (const pointer of pointers.values()) if (pointer.capture===node) pointer.capture=null;
+  if (node._live && node._pointer && isPointerKind(kind)) {
+    event.x=event.clientX=x;
+    event.y=event.clientY=y;
+    return node._pointer(event);
+  }
   if (type==="click") {
     if (event.pointerType==="touch" && event.isPrimary) {
       event.x=event.clientX=x;
@@ -2429,7 +2438,53 @@ export class LineBreak extends Node {
   get textContent() { return ""; }
   set textContent(_text) {}
 }
+// Addresses as image resources, shared and freed as markup is. The tree keeps a load state per
+// number, so these count from 1. The loader tells an SVG file from a bitmap by itself.
+const ADDRESSES = new Map();
+let nextAddress = 1;
+
+function holdAddress(url) {
+  let entry = ADDRESSES.get(url);
+  if (!entry) {
+    entry = { id: nextAddress++, count: 0 };
+    ADDRESSES.set(url, entry);
+    host.load(entry.id, url, false);
+  }
+  entry.count++;
+  return entry.id;
+}
+
+function dropAddress(url) {
+  const entry = ADDRESSES.get(url);
+  if (entry && --entry.count === 0) {
+    ADDRESSES.delete(url);
+    host.release(entry.id);
+  }
+}
+
 export class Image extends Node {
+  setAttribute(name,value) {
+    if (!host.nodeObjects && host.load && name==="src") {
+      const url=value==null ? "" : String(value);
+      if (this._address===url) return;
+      if (this._address) dropAddress(this._address);
+      this._address=url;
+      this._attrs.src=url;
+      host.source(this._id,url?holdAddress(url):0);
+      return;
+    }
+    super.setAttribute(name,value);
+    if (name==="alt" && !host.nodeObjects) host.attribute(this._id,"label",value);
+  }
+  removeAttribute(name) {
+    if (name==="src" && this._address) { this.setAttribute(name,""); delete this._attrs.src; }
+    else super.removeAttribute(name);
+  }
+  destroy() {
+    if (this._address) dropAddress(this._address);
+    this._address="";
+    super.destroy();
+  }
   constructor(src="") { super(3,"img"); if (src) this.src=src; }
   get currentSrc() { return this.src; }
 }
@@ -2699,16 +2754,907 @@ export function createCanvas(width = 300, height = 150) {
   return canvas;
 }
 export function createNode(kind) {
+  if (kind === "icon") throw new TypeError("no node kind 'icon'");
+  if (kind === "svg") return createSvgElement("svg");
   if (kind === "richinput") return createRichInput();
   if (kind === "box") return createBox();
   if (kind === "text") return createText();
   if (kind === "image") return createElement("img");
   return createElement(kind);
 }
+// Hosts accepting SVG mutation records keep shape IDs separate from the
+// node table. Vel retains the actual nodes and renders them in Markup.
+function wireSvg() {
+  const NO_CHILDREN = [];
+  // Inline SVG markup as icon resources: identical markup shares one, freed when no `<svg>`
+  // shows it. The ids start high, clear of resources a host or a URL table numbers from 1.
+  const ICONS = new Map();
+  let nextIcon = 0x40000000;
+
+  function holdIcon(markup) {
+    let entry = ICONS.get(markup);
+    if (!entry) {
+      entry = { id: nextIcon++, count: 0 };
+      ICONS.set(markup, entry);
+      host.defineIcon(entry.id, markup);
+    }
+    entry.count++;
+    return entry.id;
+  }
+
+  function dropIcon(markup) {
+    const entry = ICONS.get(markup);
+    if (entry && --entry.count === 0) {
+      ICONS.delete(markup);
+      host.release(entry.id);
+    }
+  }
+
+  const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+  // SVG attribute names that are camel case in SVG itself. Any other name with a capital letter
+  // is a React-style spelling of a hyphenated one (`strokeWidth` for `stroke-width`).
+  const SVG_CAMEL = new Set([
+    "viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "patternUnits",
+    "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits", "maskContentUnits",
+    "markerUnits", "markerWidth", "markerHeight", "refX", "refY", "spreadMethod", "stdDeviation",
+    "textLength", "lengthAdjust", "startOffset", "pathLength", "baseFrequency", "numOctaves",
+    "filterUnits", "primitiveUnits", "kernelMatrix", "kernelUnitLength", "tableValues",
+    "surfaceScale", "specularConstant", "specularExponent", "diffuseConstant", "limitingConeAngle",
+    "pointsAtX", "pointsAtY", "pointsAtZ", "edgeMode", "targetX", "targetY", "xChannelSelector",
+    "yChannelSelector", "attributeName", "attributeType", "calcMode", "keyTimes", "keySplines",
+    "keyPoints", "repeatCount", "repeatDur", "systemLanguage", "requiredFeatures", "zoomAndPan",
+    "glyphRef", "stitchTiles", "viewTarget", "contentScriptType", "contentStyleType",
+  ]);
+  const SVG_NAMES = new Map([
+    ["className", "class"], ["htmlFor", "for"], ["xlinkHref", "xlink:href"], ["xlinkTitle", "xlink:title"],
+    ["xmlSpace", "xml:space"], ["xmlLang", "xml:lang"], ["xmlnsXlink", "xmlns:xlink"],
+  ]);
+
+  function svgName(name) {
+    name = String(name);
+    const named = SVG_NAMES.get(name);
+    if (named) return named;
+    if (SVG_CAMEL.has(name) || !/[A-Z]/.test(name)) return name;
+    return name.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+  }
+
+  function escaped(text, attribute) {
+    text = String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    return attribute ? text.replace(/"/g, "&quot;") : text;
+  }
+
+  // The svg roots whose markup changed, drawn again once, before the host applies the mutations.
+  const changedSvgs = new Set();
+
+  function drawSvgs() {
+    for (const svg of changedSvgs) svg._draw();
+    changedSvgs.clear();
+  }
+
+  /** The element of `node` in an `<svg>` subtree: its text, or its element. */
+  function svgOwner(node) {
+    for (let at = node; at; at = at.parentNode) if (at instanceof Svg) return at;
+    return null;
+  }
+
+  function svgChanged(node) {
+    const svg = svgOwner(node);
+    if (!svg || changedSvgs.has(svg)) return;
+    if (changedSvgs.size === 0) queueMicrotask(drawSvgs);
+    changedSvgs.add(svg);
+  }
+
+  // A live svg: after its first drawing, an `<svg>` whose elements change sends each change to
+  // the tree as it happens (`svgInsert`, `svgAttribute`, `svgRemove`), and the tree draws its
+  // shapes as paths, so a frame of an animation costs what it changes. This needs content the
+  // tree's live svg draws; anything else keeps the svg drawn as markup.
+  const LIVE_TAGS = new Set([
+    "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "defs", "clipPath",
+    "linearGradient", "radialGradient", "stop", "title", "desc", "metadata",
+  ]);
+  const QUIET_TAGS = new Set(["title", "desc", "metadata"]);
+  const UNLIVE_ATTRIBUTES = new Set(["mask", "filter", "marker", "marker-start", "marker-mid", "marker-end"]);
+  const UNLIVE_STYLE = /(^|;)\s*(mask|filter|marker)[\w-]*\s*:/;
+
+  function liveAttribute(name, text) {
+    return !UNLIVE_ATTRIBUTES.has(name) && !(name === "style" && UNLIVE_STYLE.test(text));
+  }
+
+  /** Whether any element inside `child` carries class/data attributes that page CSS can target. */
+  function hasStyledDescendant(child) {
+    if (!(child instanceof SvgElement)) return false;
+    for (const [name] of child._attributes()) {
+      if (name === "class" || name.startsWith("data-")) return true;
+    }
+    for (const grandchild of child.childNodes) if (hasStyledDescendant(grandchild)) return true;
+    return false;
+  }
+
+  /** Whether the tree's live svg can draw `child` and what is in it. */
+  function liveable(child, quiet = false) {
+    if (!(child instanceof SvgElement)) return quiet;
+    if (!LIVE_TAGS.has(child.localName)) return false;
+    for (const [name, value] of child._attributes()) if (!liveAttribute(name, value)) return false;
+    const inner = quiet || QUIET_TAGS.has(child.localName);
+    for (const grandchild of child.childNodes) if (!liveable(grandchild, inner)) return false;
+    return true;
+  }
+
+  /** The live svg `node` is in, or null. */
+  function liveOwner(node) {
+    const svg = svgOwner(node);
+    return svg?._live ? svg : null;
+  }
+
+  function svgStyle(value) {
+    if (typeof value !== "object" || value === null) return String(value);
+    let css = "";
+    for (const name of Object.keys(value)) {
+      const part = value[name];
+      if (part === null || part === undefined || part === "") continue;
+      css += cssName(name) + ":" + (typeof part === "number" && !unitless.includes(cssName(name)) ? part + "px" : part) + ";";
+    }
+    return css;
+  }
+
+  // Elements of any svg by id, for `<use href="#id">` in another svg: icon sprites define
+  // symbols in one hidden svg and every icon uses them.
+  const SVG_IDS = new Map();
+
+  function nameSvgElement(element, old, id) {
+    if (old !== undefined && SVG_IDS.get(old)?.deref() === element) SVG_IDS.delete(old);
+    if (id !== undefined) SVG_IDS.set(id, new WeakRef(element));
+  }
+
+  const REFERENCE = /href="#([^"]+)"/g;
+
+  // The tree draws each svg as a document of its own, so the elements its `href="#id"`s name
+  // in other svgs go into its markup, in a `<defs>`.
+  function withReferences(markup) {
+    if (!markup.includes('href="#')) return markup;
+    const own = new Set();
+    for (const found of markup.matchAll(/\sid="([^"]+)"/g)) own.add(found[1]);
+    let defs = "";
+    let pending = markup;
+    while (pending) {
+      let next = "";
+      for (const found of pending.matchAll(REFERENCE)) {
+        const id = found[1];
+        if (own.has(id)) continue;
+        own.add(id);
+        const element = SVG_IDS.get(id)?.deref();
+        if (!element || element.getAttribute("id") !== id) continue;
+        const added = element._markup();
+        defs += added;
+        next += added;
+      }
+      pending = next;
+    }
+    if (!defs) return markup;
+    return markup.slice(0, markup.lastIndexOf("</svg>")) + "<defs>" + defs + "</defs></svg>";
+  }
+
+  // The children of an element of an `<svg>`: the markup they write, and how they move.
+  const svgChildren = {
+    insertBefore(child, before = null) {
+      if (before && before.parentNode !== this) throw new Error("the node to insert before is not a child of this node");
+      if (before === child) return child;
+      for (let at = this; at; at = at.parentNode) if (at === child) throw new Error("a node cannot be inserted into itself or its own subtree");
+      const old = child.parentNode;
+      const listening = shapeListeners(child);
+      if (old) {
+        liveOwner(old)?._removed(child);
+        svgChanged(old);
+        old.childNodes.splice(old.childNodes.indexOf(child), 1);
+        if (listening) svgOwner(old)?._listenShapes();
+      }
+      child.parentNode = this;
+      if (before) this.childNodes.splice(this.childNodes.indexOf(before), 0, child);
+      else (this.childNodes === NO_CHILDREN ? (this.childNodes = []) : this.childNodes).push(child);
+      if (child instanceof Text) child._svgText = true;
+      liveOwner(this)?._inserted(child, this, before);
+      svgChanged(this);
+      if (listening) svgOwner(this)?._listenShapes();
+      return child;
+    },
+    appendChild(child) {
+      return this.insertBefore(child, null);
+    },
+    append(...children) {
+      for (const child of children) this.insertBefore(typeof child === "string" ? new SvgText(child) : child, null);
+    },
+    removeChild(child) {
+      if (child.parentNode !== this) throw new Error("the node to remove is not a child of this node");
+      liveOwner(this)?._removed(child);
+      svgChanged(this);
+      this.childNodes.splice(this.childNodes.indexOf(child), 1);
+      child.parentNode = null;
+      if (shapeListeners(child)) svgOwner(this)?._listenShapes();
+      return child;
+    },
+    get textContent() {
+      let text = "";
+      for (const child of this.childNodes) text += child.textContent ?? child.data ?? "";
+      return text;
+    },
+    set textContent(value) {
+      for (const child of this.childNodes.slice()) this.removeChild(child);
+      if (value !== null && value !== undefined && value !== "") this.insertBefore(new SvgText(String(value)), null);
+    },
+    _markupOf(children) {
+      let markup = "";
+      for (const child of children) {
+        if (child instanceof SvgElement) markup += child._markup();
+        else markup += escaped(child.data ?? "", false);
+      }
+      return markup;
+    },
+  };
+
+  // `element` and what is inside it as `__ui.svgMeasure` reads them (ui-tree `live_svg.measure`):
+  // records split by U+001E, each the parent's record number, the tag, then name/value pairs.
+  function svgPacked(element) {
+    const records = [];
+    const visit = (at, parent) => {
+      const number = records.length + 1;
+      let record = parent + "\x1f" + at.localName;
+      for (const [name, value] of at._attributes()) record += "\x1f" + name + "\x1f" + value;
+      records.push(record);
+      for (const child of at.childNodes) if (child instanceof SvgElement) visit(child, number);
+    };
+    visit(element, 0);
+    return records.join("\x1e");
+  }
+
+  function svgBox(element) {
+    const [x, y, width, height] = host.svgMeasure(0, svgPacked(element), 0).split(" ").map(Number);
+    const Rect = globalThis.DOMRect;
+    return Rect ? new Rect(x, y, width, height) : { x, y, width, height };
+  }
+
+  // Whether `element` or an element inside it has listeners.
+  function shapeListeners(element) {
+    if (!(element instanceof SvgElement)) return false;
+    for (const list of element._listeners?.values() ?? []) if (list.length > 0) return true;
+    return element.childNodes.some(shapeListeners);
+  }
+
+  function quietAncestor(element) {
+    for (let at = element; at && at instanceof SvgElement; at = at.parentNode) if (QUIET_TAGS.has(at.localName)) return true;
+    return false;
+  }
+
+  /** The declarations of `element`'s `style` attribute, read and written as properties. */
+  function svgDeclarations(element) {
+    const read = () => {
+      const map = new Map();
+      for (const part of (element.getAttribute("style") ?? "").split(";")) {
+        const colon = part.indexOf(":");
+        if (colon > 0) map.set(part.slice(0, colon).trim(), part.slice(colon + 1).trim());
+      }
+      return map;
+    };
+    const write = (map) => {
+      let css = "";
+      for (const [name, value] of map) css += name + ": " + value + ";";
+      if (css) element.setAttribute("style", css);
+      else element.removeAttribute("style");
+    };
+    const set = (name, value) => {
+      const map = read();
+      if (value === null || value === undefined || value === "") map.delete(name);
+      else map.set(name, String(value));
+      write(map);
+    };
+    const methods = {
+      setProperty: (name, value) => set(String(name), value),
+      removeProperty: (name) => {
+        const old = read().get(String(name)) ?? "";
+        set(String(name), null);
+        return old;
+      },
+      getPropertyValue: (name) => read().get(String(name)) ?? "",
+      getPropertyPriority: () => "",
+      item: (index) => [...read().keys()][index] ?? "",
+    };
+    return new Proxy(methods, {
+      get(target, key) {
+        if (typeof key !== "string") return undefined;
+        if (key in target) return target[key];
+        if (key === "cssText") return element.getAttribute("style") ?? "";
+        if (key === "length") return read().size;
+        if (/^(?:0|[1-9]\d*)$/.test(key)) return [...read().keys()][Number(key)];
+        return read().get(cssName(key)) ?? "";
+      },
+      set(target, key, value) {
+        if (key === "cssText") element.setAttribute("style", String(value));
+        else if (typeof key === "string") set(cssName(key), value);
+        return true;
+      },
+    });
+  }
+
+  /** Text in an `<svg>`: its `<text>` and `<title>` contents. */
+  class SvgText {
+    #data;
+
+    constructor(data = "") {
+      this.#data = String(data);
+      this.parentNode = null;
+      this.childNodes = NO_CHILDREN;
+    }
+
+    get data() {
+      return this.#data;
+    }
+
+    set data(value) {
+      value = String(value);
+      if (value === this.#data) return;
+      this.#data = value;
+      const live = liveOwner(this);
+      if (live && !QUIET_TAGS.has(this.parentNode?.localName)) live._leave();
+      svgChanged(this);
+    }
+
+    get textContent() {
+      return this.#data;
+    }
+
+    set textContent(value) {
+      this.data = value;
+    }
+
+    get nextSibling() {
+      const siblings = this.parentNode?.childNodes;
+      return siblings ? siblings[siblings.indexOf(this) + 1] ?? null : null;
+    }
+
+    get previousSibling() {
+      const siblings = this.parentNode?.childNodes;
+      return siblings ? siblings[siblings.indexOf(this) - 1] ?? null : null;
+    }
+
+    contains(other) {
+      for (let node = other; node; node = node.parentNode) if (node === this) return true;
+      return false;
+    }
+
+    remove() {
+      this.parentNode?.removeChild(this);
+    }
+
+    destroy() {
+      this.remove();
+    }
+
+    cloneNode() {
+      return new SvgText(this.#data);
+    }
+  }
+
+  /**
+   * An element inside an `<svg>`: `path`, `circle`, `g`, `linearGradient` and the rest. It is
+   * no node of the tree: it is markup its `Svg` root draws. Its attributes take SVG's names or
+   * React's spellings (`strokeWidth`, `xlinkHref`).
+   */
+  class SvgElement {
+    #attributes = new Map();
+
+    constructor(tag) {
+      this.localName = String(tag);
+      this._svg = true;
+      this.tagName = this.localName;
+      this.namespaceURI = SVG_NAMESPACE;
+      this.parentNode = null;
+      this.childNodes = [];
+    }
+
+    getAttribute(name) {
+      return this.#attributes.get(svgName(name)) ?? null;
+    }
+
+    hasAttribute(name) {
+      return this.#attributes.has(svgName(name));
+    }
+
+    getAttributeNames() {
+      return [...this.#attributes.keys()];
+    }
+
+    get dataset() {
+      return (this._dataset ??= datasetOf(this));
+    }
+
+    setAttribute(name, value) {
+      name = svgName(name);
+      if (value === null || value === undefined || value === false) {
+        this.removeAttribute(name);
+        return;
+      }
+      const text = name === "style" ? svgStyle(value) : String(value);
+      if (this.#attributes.get(name) === text) return;
+      if (name === "id") nameSvgElement(this, this.#attributes.get(name), text);
+      this.#attributes.set(name, text);
+      this._written(name, text);
+    }
+
+    removeAttribute(name) {
+      name = svgName(name);
+      if (name === "id" && this.#attributes.has(name)) nameSvgElement(this, this.#attributes.get(name), undefined);
+      if (this.#attributes.delete(name)) this._written(name, null);
+    }
+
+    setAttributeNS(namespace, name, value) {
+      this.setAttribute(name, value);
+    }
+
+    getAttributeNS(namespace, name) {
+      return this.getAttribute(name);
+    }
+
+    removeAttributeNS(namespace, name) {
+      this.removeAttribute(name);
+    }
+
+    /** The element's `style` attribute as a declaration object: `style.display = "none"`. */
+    get style() {
+      return this._style ??= svgDeclarations(this);
+    }
+
+    _attributes() {
+      return this.#attributes;
+    }
+
+    _written(name, text) {
+      const live = liveOwner(this);
+      if (!live) svgChanged(this);
+      else if (text !== null && !liveAttribute(name, text)) live._leave();
+      else host.svgAttribute(live.nodeId, this._n, name, text);
+    }
+
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
+
+    get nextSibling() {
+      const siblings = this.parentNode?.childNodes;
+      return siblings ? siblings[siblings.indexOf(this) + 1] ?? null : null;
+    }
+
+    get previousSibling() {
+      const siblings = this.parentNode?.childNodes;
+      return siblings ? siblings[siblings.indexOf(this) - 1] ?? null : null;
+    }
+
+    contains(other) {
+      for (let node = other; node; node = node.parentNode) if (node === this) return true;
+      return false;
+    }
+
+    remove() {
+      this.parentNode?.removeChild(this);
+    }
+
+    cloneNode(deep = false) {
+      const copy = new SvgElement(this.localName);
+      for (const [name, value] of this.#attributes) copy.setAttribute(name, value);
+      if (deep) for (const child of this.childNodes) copy.appendChild(child.cloneNode(true));
+      return copy;
+    }
+
+    /** Takes the element out of its `<svg>`. It is plain markup, so nothing else is freed. */
+    destroy() {
+      this.remove();
+    }
+
+    /**
+     * Hears pointer events on this element's shapes, as on the web: its `<svg>` turns live (see
+     * `Svg`) and the tree tells which shape is under the pointer.
+     */
+    addEventListener(type, listener, options) {
+      if (listener == null) return;
+      const capture = options === true || !!options?.capture;
+      this._listeners ??= new Map();
+      let list = this._listeners.get(type);
+      if (!list) this._listeners.set(type, (list = []));
+      if (list.some((entry) => entry.listener === listener && entry.capture === capture)) return;
+      list.push({ listener, capture, once: !!options?.once, passive: !!options?.passive });
+      svgOwner(this)?._listenShapes();
+    }
+
+    removeEventListener(type, listener, options) {
+      const list = this._listeners?.get(type);
+      if (!list) return;
+      const capture = options === true || !!options?.capture;
+      const index = list.findIndex((entry) => entry.listener === listener && entry.capture === capture);
+      if (index < 0) return;
+      list.splice(index, 1);
+      svgOwner(this)?._listenShapes();
+    }
+
+    dispatchEvent(event) {
+      if (typeof event?.type !== "string") throw new TypeError("dispatchEvent takes an Event");
+      return propagate(event instanceof CoreEvent ? event : adopt(event,this));
+    }
+
+    /** The box of its geometry in its own user space: a shape's fill, a group's children. */
+    getBBox() {
+      return svgBox(this);
+    }
+
+    /** The length of a shape's outline in user units. */
+    getTotalLength() {
+      return Number(host.svgMeasure(1, svgPacked(this), 0));
+    }
+
+    /** The point `distance` along a shape's outline, clamped to its ends. */
+    getPointAtLength(distance) {
+      const [x, y] = host.svgMeasure(2, svgPacked(this), Number(distance) || 0).split(" ").map(Number);
+      return { x, y };
+    }
+
+    _run(event, capture) {
+      const list = this._listeners?.get(event.type);
+      if (!list) return;
+      for (const entry of list.slice()) {
+        if (event._immediate) return;
+        if (entry.capture !== capture) continue;
+        if (entry.once) this.removeEventListener(event.type, entry.listener, entry.capture);
+        if (entry.passive) event._inPassive = (event._inPassive || 0) + 1;
+        try {
+          if (typeof entry.listener === "function") entry.listener.call(this, event);
+          else entry.listener.handleEvent(event);
+        } catch (error) {
+          reportError(error);
+        } finally {
+          if (entry.passive) event._inPassive--;
+        }
+      }
+    }
+
+    _markup() {
+      let markup = "<" + this.localName;
+      for (const [name, value] of this.#attributes) markup += " " + name + '="' + escaped(value, true) + '"';
+      if (this.childNodes.length === 0) return markup + "/>";
+      return markup + ">" + svgChildren._markupOf(this.childNodes) + "</" + this.localName + ">";
+    }
+  }
+
+  for (const name of ["insertBefore", "appendChild", "append", "removeChild"]) SvgElement.prototype[name] = svgChildren[name];
+  Object.defineProperty(SvgElement.prototype, "textContent", Object.getOwnPropertyDescriptor(svgChildren, "textContent"));
+
+  // Attributes of an `<svg>` root the tree has: they go to its node. Every other one is markup.
+  function treeAttribute(name) {
+    return name === "class" || name === "className" || name === "id" || name === "role" || name === "tabIndex"
+      || name === "tabindex" || name === "testId" || name === "label" || name === "cursor" || name === "transition"
+      || name === "inert" || name === "disabled" || name === "element" || name === "lang" || name === "dir"
+      || name.startsWith("data-") || ariaName(name) !== null;
+  }
+
+  /**
+   * An inline `<svg>`, as the web has it: its children are `SvgElement`s and `SvgText`s, and
+   * the tree draws the markup they make as an icon. Its look, class, events and accessibility
+   * are the node's; `viewBox`, `fill`, `width` and the other SVG attributes are markup.
+   * Changes are drawn once, before the host applies the batch.
+   */
+  class Svg extends Node {
+    #attributes = new Map();
+    #markup = "";
+    // Live: element numbers in use, and freed ones to use again.
+    _live = false;
+    _count = 0;
+    _free = [];
+
+    constructor() {
+      // The tree's node for drawn SVG markup is an icon; to code it is an `svg`.
+      super(4,"svg");
+      this._svg=true;
+      this.namespaceURI = SVG_NAMESPACE;
+      // Page selectors such as `button svg` and preflight's `svg { display: block }` name it.
+      host.attribute(this.nodeId, "element", "svg");
+      svgChanged(this);
+    }
+
+    cloneNode(deep=false) {
+      const copy=this._shallowClone();
+      for (const name of Object.keys(this._attrs)) copy.setAttribute(name,this._attrs[name]);
+      if (deep) for (const child of this.childNodes) copy.appendChild(child.cloneNode(true));
+      return copy;
+    }
+
+    destroy() {
+      this._forget();
+      changedSvgs.delete(this);
+      super.destroy();
+    }
+
+    _shallowClone() {
+      const copy = new Svg();
+      for (const [name, value] of this.#attributes) copy.setAttribute(name, value);
+      return copy;
+    }
+
+    getAttribute(name) {
+      return treeAttribute(String(name)) ? super.getAttribute(name) : this.#attributes.get(svgName(name)) ?? null;
+    }
+
+    setAttribute(name, value) {
+      name = String(name);
+      if (treeAttribute(name)) {
+        super.setAttribute(name === "tabindex" ? "tabIndex" : name, value);
+        return;
+      }
+      name = svgName(name);
+      if (name === "xmlns") return;
+      if (value === null || value === undefined || value === false || value === "") {
+        this.removeAttribute(name);
+        return;
+      }
+      const text = name === "style" ? svgStyle(value) : String(value);
+      if (this.#attributes.get(name) === text) return;
+      this.#attributes.set(name, text);
+      this._written(name, text);
+    }
+
+    removeAttribute(name) {
+      name = String(name);
+      if (treeAttribute(name)) super.removeAttribute(name);
+      else if (this.#attributes.delete(svgName(name))) this._written(svgName(name), null);
+    }
+
+    setAttributeNS(namespace, name, value) {
+      this.setAttribute(name, value);
+    }
+
+    getAttributeNS(namespace, name) {
+      return this.getAttribute(name);
+    }
+
+    /** The box of what it draws, in its user space (inside `viewBox`). */
+    getBBox() {
+      return svgBox(this);
+    }
+
+    _attributes() {
+      return this.#attributes;
+    }
+
+    _written(name, text) {
+      if (!this._live) svgChanged(this);
+      else if (text !== null && !liveAttribute(name, text)) this._leave();
+      else host.svgAttribute(this.nodeId, 0, name, text);
+    }
+
+    /** Sends the elements to the tree as a live svg, once its markup was drawn and changed. */
+    _goLive() {
+      this._forget();
+      this._live = true;
+      for (const [name, value] of this.#attributes) host.svgAttribute(this.nodeId, 0, name, value);
+      for (const child of this.childNodes) this._inserted(child, this, null);
+    }
+
+    /** Back to markup: content the live svg does not draw came in. */
+    _leave() {
+      if (!this._live) return;
+      this._live = false;
+      this._count = 0;
+      this._free = [];
+      host.svgRemove(this.nodeId, 0);
+      svgChanged(this);
+    }
+
+    _inserted(child, parent, before) {
+      if (!(child instanceof SvgElement)) {
+        if (!QUIET_TAGS.has(parent.localName) && !(parent !== this && svgOwner(parent) && quietAncestor(parent))) this._leave();
+        return;
+      }
+      if (!liveable(child, quietAncestor(parent))) {
+        this._leave();
+        return;
+      }
+      this._send(child, parent === this ? 0 : parent._n, before instanceof SvgElement ? before._n : -1);
+    }
+
+    _send(element, parent, before) {
+      element._n = this._free.pop() ?? ++this._count;
+      host.svgInsert(this.nodeId, element._n, element.localName, parent, before);
+      for (const [name, value] of element._attributes()) host.svgAttribute(this.nodeId, element._n, name, value);
+      for (const child of element.childNodes) if (child instanceof SvgElement) this._send(child, element._n, -1);
+    }
+
+    _removed(child) {
+      if (!(child instanceof SvgElement) || !child._n) return;
+      host.svgRemove(this.nodeId, child._n);
+      const free = (element) => {
+        if (element._n) this._free.push(element._n);
+        element._n = 0;
+        for (const grandchild of element.childNodes) if (grandchild instanceof SvgElement) free(grandchild);
+      };
+      free(child);
+    }
+
+    /** The markup the tree draws, as `outerHTML` gives it. */
+    get outerHTML() {
+      let markup = '<svg xmlns="' + SVG_NAMESPACE + '"';
+      const children = svgChildren._markupOf(this.childNodes);
+      let xlink = this.#attributes.has("xmlns:xlink");
+      for (const [name, value] of this.#attributes) {
+        markup += " " + name + '="' + escaped(value, true) + '"';
+      }
+      if (!xlink && children.includes("xlink:")) markup += ' xmlns:xlink="http://www.w3.org/1999/xlink"';
+      return markup + ">" + children + "</svg>";
+    }
+
+    _draw() {
+      if (!nodes[this.nodeId] || this._live) return;
+      const canGoLive = this.childNodes.length > 0 && this.childNodes.every((child) => liveable(child));
+      if (canGoLive && (this._extra || !this.#attributes.has("viewBox") || this.childNodes.some(hasStyledDescendant))) {
+        this._goLive();
+        return;
+      }
+      const markup = withReferences(this.outerHTML);
+      if (markup === this.#markup) return;
+      if (this.#markup && this.childNodes.every((child) => liveable(child))) {
+        this._goLive();
+        return;
+      }
+      this._forget();
+      this.#markup = markup;
+      host.source(this.nodeId, holdIcon(markup));
+    }
+
+    _forget() {
+      if (this.#markup) dropIcon(this.#markup);
+      this.#markup = "";
+    }
+
+    /**
+     * Listens for what the listeners on its elements need. Elements are told apart only once
+     * the svg is live, so listeners make it go live.
+     */
+    _listenShapes() {
+      let types = new Set();
+      const visit = (element) => {
+        for (const [type, list] of element._listeners ?? []) if (list.length > 0) types.add(type);
+        for (const child of element.childNodes) if (child instanceof SvgElement) visit(child);
+      };
+      for (const child of this.childNodes) if (child instanceof SvgElement) visit(child);
+      let extra = 0;
+      for (const type of types) {
+        const kind = kinds.indexOf(pointerOf[type] ?? type);
+        if (kind < 0) continue;
+        extra = (extra | (1 << listenerBit(kind))) >>> 0;
+        if (HOVER_TYPES.has(type)) extra |= HOVER_FLAGS;
+      }
+      if (extra === (this._extra ?? 0)) return;
+      this._extra = extra;
+      syncMask(this);
+      if (extra && !this._live) svgChanged(this);
+    }
+
+    /** The element numbered `n`, or null. */
+    _numbered(n) {
+      if (!n) return null;
+      const find = (element) => {
+        if (element._n === n) return element;
+        for (const child of element.childNodes) {
+          if (child instanceof SvgElement) {
+            const found = find(child);
+            if (found) return found;
+          }
+        }
+        return null;
+      };
+      for (const child of this.childNodes) {
+        if (child instanceof SvgElement) {
+          const found = find(child);
+          if (found) return found;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Sends a pointer record that came to the svg to the element under the pointer, with the
+     * over, out, enter and leave events the web sends as the pointer moves between elements.
+     */
+    _pointer(event) {
+      const type = event.type;
+      const leaving = type === "pointerout" || type === "pointerleave" || type === "pointercancel";
+      const shape = leaving ? null : this._numbered(event._element);
+      const old = this._hovered && this._hovered.parentNode && svgOwner(this._hovered) === this ? this._hovered : null;
+      let replaced = false;
+      if (shape !== old && type !== "pointerenter" && type !== "pointerleave") {
+        this._hovered = shape;
+        if (old) {
+          dispatchEvent(pointerCopy("pointerout", old, event));
+          for (let at = old; at instanceof SvgElement && !at.contains(shape); at = at.parentNode) {
+            dispatchEvent(pointerCopy("pointerleave", at, event));
+          }
+          if (type === "pointerout") replaced = true;
+        }
+        if (shape) {
+          dispatchEvent(pointerCopy("pointerover", shape, event));
+          if (type === "pointerover") {
+            replaced = true;
+            this._entering = true;
+          } else {
+            enterChain(shape, old, event);
+          }
+        }
+      }
+      if (replaced) return false;
+      if (type === "pointerenter") {
+        dispatchEvent(event);
+        if (this._entering && this._hovered) enterChain(this._hovered, null, event);
+        this._entering = false;
+        return event.defaultPrevented;
+      }
+      if (shape && type !== "pointerleave") event.target = shape;
+      dispatchEvent(event);
+      return event.defaultPrevented;
+    }
+  }
+
+  // Element listeners for these need the svg's moves, enters and leaves to tell hovering apart.
+  const HOVER_TYPES = new Set(["pointerover", "pointerout", "pointerenter", "pointerleave"]);
+  const HOVER_FLAGS = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 28) | (1 << 29);
+
+  // A pointer event like `base` of type `type` at `target`.
+  function pointerCopy(type, target, base) {
+    const event = new CoreEvent(type,target);
+    for (const key of Object.keys(base)) {
+      if (!(key in event) || key === "clientX" || key === "clientY" || key === "x" || key === "y") event[key] = base[key];
+    }
+    event.type = type;
+    event.target = target;
+    event.bubbles = !noBubble.includes(type);
+    event.cancelable = cancelableEvents.includes(type);
+    return event;
+  }
+
+  // pointerenter at `shape` and its element ancestors not containing `from`, outermost first.
+  function enterChain(shape, from, base) {
+    const chain = [];
+    for (let at = shape; at instanceof SvgElement && !(from && at.contains(from)); at = at.parentNode) chain.push(at);
+    for (let i = chain.length - 1; i >= 0; i--) dispatchEvent(pointerCopy("pointerenter", chain[i], base));
+  }
+
+  for (const name of ["insertBefore", "appendChild", "append", "removeChild"]) Svg.prototype[name] = svgChildren[name];
+  Object.defineProperty(Svg.prototype, "textContent", Object.getOwnPropertyDescriptor(svgChildren, "textContent"));
+
+  return {Svg,SvgElement,SvgText,flush:drawSvgs};
+}
+class TreeSvgElement extends Node {
+  constructor(tag) {
+    super(0,tag);
+    this._svg=true;
+    this.namespaceURI="http://www.w3.org/2000/svg";
+  }
+  setAttributeNS(ns,name,value) { this.setAttribute(name,value); }
+  getAttributeNS(ns,name) { return this.getAttribute(name); }
+  removeAttributeNS(ns,name) { this.removeAttribute(name); }
+}
+class TreeSvg extends TreeSvgElement {
+  constructor() { super("svg"); }
+  get kind() { return "svg"; }
+}
+const shapes = !host.nodeObjects && host.svgInsert ? wireSvg() : null;
+export const Svg = shapes?.Svg ?? TreeSvg;
+export const SvgText = shapes?.SvgText ?? Text;
+export const SvgElement = shapes?.SvgElement ?? TreeSvgElement;
 export function createSvgElement(tag) {
-  const node = new Node(0, tag);
-  node._svg = true;
-  return node;
+  return tag==="svg" ? new Svg() : new SvgElement(tag);
+}
+export function flushSvg() {
+  if (shapes) shapes.flush();
+  else host.flush?.();
 }
 export function createImage(src, style) { const image = new Image(src); image.style.set(style); return image; }
 // The live regions `announce` speaks through, one per politeness, made on first use.

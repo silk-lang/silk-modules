@@ -1,0 +1,19 @@
+// Replay the upstream core tests with Vel declaration and markup adapters.
+import { registerHooks } from "node:module";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { cssHost } from "../web/browser/style.mjs";
+
+import {createHTML} from "../web/browser/html.mjs";
+const style = cssHost({});
+globalThis.__velUI = (op,...args) => op === "html" ? () => createHTML : style(op,...args);
+registerHooks({
+  resolve(name,context,next) {
+    if (name === "../src/index.js") {
+      return {shortCircuit:true,url:new URL("../core.js",import.meta.url).href};
+    }
+    return next(name,context);
+  }
+});
+const tests = resolve(process.argv[2] ?? "../modules","silk-ui/modules/js/packages/core/test");
+await import(pathToFileURL(resolve(tests,"ui.test.js")).href);
