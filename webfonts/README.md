@@ -58,9 +58,15 @@ fn main() -> i32 {
 }
 ```
 
-The stylesheet iterator borrows its CSS. Each rule exposes `family`, `weight`, `width`, `style`, oblique `degrees`, `display`, source and Unicode range text. `covers` accepts single code points, inclusive ranges and trailing wildcards. `sources()` iterates local and URL entries with their format and technology hints. `url()` skips local fonts, unsupported formats and unsupported technologies. Unhinted URLs are allowed. Explicit technologies are limited to `features-opentype`.
+The stylesheet iterator borrows its CSS. Each rule exposes `family`, `weight`, `width`, `style`, oblique `degrees`, `display`, source and Unicode range text. `covers` accepts single code points, inclusive ranges and trailing wildcards. `sources()` iterates local and URL entries with their format and technology hints. `url()` skips local fonts, unsupported formats and unsupported technologies. `loadable()` returns the corresponding source index. Silk’s selection policy accepts unhinted URLs and variation format aliases, skipping Graphite and incremental transfer.
 
-The parser uses [css](../css/) tokenization. Nested at-rules are skipped. Quotes are removed, while CSS escapes and internal whitespace are preserved. URLs remain as written for the caller to resolve and fetch. WOFF2 is eligible in source order. The upstream HTTP client and URL resolution are outside this module.
+The parser uses [css](../css/) tokenization. Nested at-rules are skipped. The borrowed fields preserve escapes and whitespace inside quotes. For owned text, `rule.familyName(allocator)` and `source.decodedName(allocator)` decode CSS escapes and join unquoted name components with a single space.
+
+## Fetch a remote stylesheet
+
+Import [`webfonts.fetch`](fetch.vel) and supply a host implementation of `fetch.Http`. Its `get` method receives the encoded URL, User-Agent, Accept header and a 32 MiB response limit. The host enforces that limit while reading, writes the body and any redirect destination into the provided buffers, and returns the HTTP status. The helper also checks the size and rejects non-2xx statuses. Host code controls network access and redirect policy.
+
+`fetch.stylesheet(allocator, client, url)` returns a sheet owning its body and effective URL. Iterate `sheet.rules()` while the sheet is alive. Resolve the first supported source with `fetch.resolve(allocator, &rule, sheet.finalUrl.asStr())` or load and decode it with `fetch.face(allocator, client, &rule, sheet.finalUrl.asStr())`. Use `fetch.font(allocator, client, url)` for a known URL. The [fixture client](fetch_tests.vel) exercises a redirect, source resolution, WOFF2 decoding and HTTP errors offline.
 
 ## Verification
 
@@ -76,7 +82,7 @@ vel task bench webfonts both
 
 The fonts and stylesheet under `fixtures/` are unchanged from [Silk font-web tests](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/web/tests).
 
-- Noto Sans Regular, copyright 2015 Google Inc., is distributed under the [SIL Open Font License 1.1](fixtures/Noto-LICENSE-OFL.txt).
+- Noto Sans Regular and Bold, copyright 2015 Google Inc., is distributed under the [SIL Open Font License 1.1](fixtures/Noto-LICENSE-OFL.txt).
 - Roboto Flex, copyright 2017 The Roboto Flex Project Authors, is distributed under the [SIL Open Font License 1.1](fixtures/RobotoFlex-LICENSE-OFL.txt).
 - The three-glyph CFF sample was built by the source project's fontTools fixture generator.
 - `inter.css` is the Google Fonts stylesheet snapshot used by Silk. Its 14 subsets exercise rule parsing and Unicode coverage. The tests read the local file and never fetch the linked fonts.
