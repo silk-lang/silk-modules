@@ -1,5 +1,6 @@
 // JavaScript VM. Pool indices survive reallocations and allow cycles. The
 // stack stores call arguments in place. Only captured frames outlive calls.
+import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
 import ecma_math as jsmath { SumPrecise }
 import reflection
@@ -7,7 +8,7 @@ import date
 import date_parse
 import std.mem.ops { replace }
 import big as integers
-import bytecode { Bytecode, FunctionCode, Op, PROTOTYPE_LITERAL }
+import bytecode { Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
 import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, nan, infinity, numeric, units }
 import lexer { Lexer }
 import parser { Parser }
@@ -6166,15 +6167,18 @@ owned struct Trace {
 
 impl Trace {
   fn start(vm: &VM) -> Result<Self,AllocError> {
+    return Self.startWith(vm,vm.a);
+  }
+  fn startWith(vm: &VM, a: AllocRef) -> Result<Self,AllocError> {
     trace: Self = {
-      try Vec<u8>.zeroed(vm.a,vm.objects.len()),
-      try Vec<u8>.zeroed(vm.a,vm.symbols.len()),
-      try Vec<u8>.zeroed(vm.a,vm.stores.len()),
-      try Vec<u8>.zeroed(vm.a,vm.program.strings.count()),
-      try Vec<usize>.zeroed(vm.a,vm.frames.len()),
-      try Vec<usize>.zeroed(vm.a,vm.locals.len()),
-      try Vec<usize>.zeroed(vm.a,vm.shadows.len()),
-      Vec<u32>.new(vm.a), Vec<u32>.new(vm.a), 0,
+      try Vec<u8>.zeroed(a,vm.objects.len()),
+      try Vec<u8>.zeroed(a,vm.symbols.len()),
+      try Vec<u8>.zeroed(a,vm.stores.len()),
+      try Vec<u8>.zeroed(a,vm.program.strings.count()),
+      try Vec<usize>.zeroed(a,vm.frames.len()),
+      try Vec<usize>.zeroed(a,vm.locals.len()),
+      try Vec<usize>.zeroed(a,vm.shadows.len()),
+      Vec<u32>.new(a), Vec<u32>.new(a), 0,
     };
     return .Ok(trace);
   }
@@ -6490,5 +6494,225 @@ impl VM {
       try self.freeStores.push((u32)i);
     }
     return .Ok(true);
+  }
+}
+
+// Pool indices are only needed while capture is running. Flatten them into
+// a single ID space before traversing references, including cycles, weak
+// keys and values whose only owner is the map itself.
+owned struct SnapshotIndex {
+  objects: Vec<usize>,
+  strings: Vec<usize>,
+  symbols: Vec<usize>,
+  stores: Vec<usize>,
+  frames: usize,
+  cells: usize,
+  code: usize,
+}
+impl SnapshotIndex {
+  fn at(table: &Vec<usize>, id: usize) -> usize {
+    if (id >= table.len()) return 0;
+    return table.asSlice()[id];
+  }
+  fn value(self: &Self, g: &mut HeapSnapshot, v: Value) -> usize {
+    if (reference(v)) return Self.at(&self.objects,v.id);
+    if (v.tag == .Symbol) {
+      if (v.id < 0x80000000U) return Self.at(&self.symbols,v.id);
+      if (v.id < FIRST_WELL_KNOWN) return Self.at(&self.strings,v.id & 0x7fffffffU);
+      return 0;
+    }
+    if (v.tag == .String || v.tag == .Native || v.tag == .Private) return Self.at(&self.strings,v.id);
+    if (v.tag == .BigInt && integers.wide(v)) {
+      id := Self.at(&self.strings,v.id);
+      if (id != 0) g.nodes.asMutSlice()[id].kind = .BigInt;
+      return id;
+    }
+    return 0;
+  }
+  fn link(self: &Self, g: &mut HeapSnapshot, from: usize, v: Value, label: Label, index: usize) -> Result<bool,AllocError> {
+    if (v.tag == .Private) try g.strong(from,Self.at(&self.objects,(usize)v.number),.Home,index);
+    id := self.value(g,v);
+    return g.strong(from,id,label,index);
+  }
+  fn entries(self: &Self, g: &mut HeapSnapshot, from: usize, kind: u8, entries: &[Value]) -> Result<bool,AllocError> {
+    if (kind == WEAK_REF) {
+      if (entries.len == 0) return .Ok(false);
+      id := self.value(g,entries[0]);
+      return g.edge(from,id,.Target,0,.Weak,0);
+    }
+    if (kind == WEAK_MAP || kind == WEAK_SET) {
+      for (i: usize = 0; i+1 < entries.len; i += 2) {
+        key := self.value(g,entries[i]);
+        if (key == 0) continue;
+        try g.edge(from,key,.Key,i/2,.Weak,0);
+        if (kind == WEAK_MAP) {
+          value := self.value(g,entries[i+1]);
+          try g.edge(from,value,.Conditional,i/2,.Ephemeron,key);
+        }
+      }
+      return .Ok(true);
+    }
+    for (i: usize = 0; i < entries.len; i++) try self.link(g,from,entries[i],.Element,i);
+    return .Ok(true);
+  }
+  fn object(self: &Self, vm: &VM, g: &mut HeapSnapshot, i: usize, tag: Tag) -> Result<bool,AllocError> {
+    from := self.objects.asSlice()[i];
+    obj := &vm.objects.asSlice()[i];
+    try self.link(g,from,obj.proto.value(),.Prototype,0);
+    try self.link(g,from,obj.home.value(),.Home,0);
+    try self.link(g,from,obj.constructor.value(),.Constructor,0);
+    try self.link(g,from,obj.classBody.value(),.ClassBody,0);
+    try self.link(g,from,obj.proxy.value(),.Proxy,0);
+    if (tag == .Pattern) {
+      try g.strong(from,Self.at(&self.strings,obj.function),.Source,0);
+      try g.strong(from,Self.at(&self.strings,obj.base),.Flags,0);
+    } else if (tag == .Function && obj.function != NO_NODE) {
+      try g.strong(from,self.frames+obj.base,.Context,0);
+      try g.strong(from,self.code+obj.function,.Code,0);
+    }
+    if (obj.storage != 0) {
+      store := obj.storage-1;
+      try g.strong(from,self.stores.asSlice()[store],.Backing,0);
+      owner := vm.stores.asSlice()[store].owner;
+      if (owner.id != i) try self.link(g,from,owner,.Target,0);
+      if (obj.view) {
+        wrapper := vm.viewOwner(item(.Object,(u32)i));
+        try g.edge(Self.at(&self.objects,wrapper.id),from,.Backing,i,.Borrowed,0);
+      }
+    } else if (tag == .Array) {
+      for (j: usize = 0; j < obj.mapped; j++) try g.strong(from,self.cells+obj.base+j,.Mapped,j);
+    }
+    for (j: usize = 0; j < obj.fields.len(); j++) {
+      field := &obj.fields.asSlice()[j];
+      try self.link(g,from,field.key(),.Atom,j);
+      if (field.accessor) {
+        try self.link(g,from,accessorValue(field.getter()),.Getter,j);
+        try self.link(g,from,accessorValue(field.setter()),.Setter,j);
+      } else try self.link(g,from,field.data(),.Property,j);
+    }
+    if (obj.elementSlot != 0) {
+      list := vm.list((u32)i);
+      owner := from;
+      if (obj.kind == WEAK_MAP || obj.kind == WEAK_SET) {
+        owner = try g.node(.Native,sizeof(Vec<Value>),list.cap()*sizeof(Value));
+        try g.strong(from,owner,.Backing,0);
+      }
+      try self.entries(g,owner,obj.kind,list.asSlice());
+    }
+    return .Ok(true);
+  }
+  fn roots(self: &Self, vm: &VM, g: &mut HeapSnapshot, roots: &[Value]) -> Result<bool,AllocError> {
+    try self.link(g,0,vm.global,.Global,0);
+    try self.link(g,0,vm.home,.Home,0);
+    try self.link(g,0,vm.completion,.Completion,0);
+    try self.link(g,0,vm.message,.Message,0);
+    try self.link(g,0,vm.thrown,.Thrown,0);
+    for (i: usize = 0; i < vm.natives.len(); i++) {
+      entry := vm.natives.asSlice()[i];
+      try self.link(g,0,entry.key.value(),.Native,i);
+      try self.link(g,0,item(.Object,entry.object),.Native,i);
+    }
+    for (i: usize = 0; i < roots.len; i++) try self.link(g,0,roots[i],.External,i);
+    for (i: usize = 0; i < vm.stack.len(); i++) try self.link(g,0,vm.stack.asSlice()[i],.Stack,i);
+    if (vm.frames.len() != 0) try g.strong(0,self.frames,.Context,0);
+    for (i: usize = 0; i < vm.moduleStates.len(); i++) {
+      state := vm.moduleStates.asSlice()[i];
+      id := try g.node(.Module,sizeof(ModuleState),0);
+      try g.strong(0,id,.Module,i);
+      try self.link(g,id,state.meta,.Meta,0);
+      try self.link(g,id,state.namespace,.Namespace,0);
+      try self.link(g,id,state.thrown,.Thrown,0);
+      try g.strong(id,self.frames+i,.Context,0);
+    }
+    return .Ok(true);
+  }
+}
+
+impl VM {
+  // Capture between turns. Use separate scratch storage even for tracing
+  // and do not call getters, callbacks, host finalizers or guest allocation.
+  pub fn snapshot(self: &Self, a: AllocRef, roots: &[Value]) -> Result<Option<HeapSnapshot>,AllocError> {
+    if (self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(.None);
+    trace := try Trace.startWith(self,a);
+    try trace.mark(self,roots);
+    g := try HeapSnapshot.new(a);
+    ids: SnapshotIndex = {
+      try Vec<usize>.zeroed(a,self.objects.len()),try Vec<usize>.zeroed(a,self.program.strings.count()),
+      try Vec<usize>.zeroed(a,self.symbols.len()),try Vec<usize>.zeroed(a,self.stores.len()),0,0,0
+    };
+    ids.frames = g.nodes.len();
+    for (i: usize = 0; i < self.frames.len(); i++) try g.node(.Context,sizeof(Frame),0);
+    ids.cells = g.nodes.len();
+    for (i: usize = 0; i < self.locals.len(); i++) try g.node(.Binding,sizeof(Value),0);
+    ids.code = g.nodes.len();
+    for (i: usize = 0; i < self.program.functions().len; i++) {
+      id := try g.node(.Bytecode,sizeof(FunctionCode),0);
+      try g.strong(0,id,.Code,i);
+    }
+    g.nodes.asMutSlice()[0].selfBytes = self.program.instructions.cap()*sizeof(Instruction);
+    for (i: usize = 0; i < self.freeObjects.len(); i++) ids.objects.asMutSlice()[self.freeObjects.asSlice()[i]] = 1;
+    for (i: usize = 0; i < self.objects.len(); i++) {
+      if (ids.objects.asSlice()[i] != 0) { ids.objects.asMutSlice()[i] = 0;continue; }
+      obj := &self.objects.asSlice()[i];
+      bytes := sizeof(Object)+obj.fields.cap()*sizeof(Field);
+      if (obj.elementSlot != 0 && obj.kind != WEAK_MAP && obj.kind != WEAK_SET) bytes += sizeof(Vec<Value>)+self.list((u32)i).cap()*sizeof(Value);
+      id := try g.node(.Object,bytes,0);
+      // Preserve object IDs across captures while their pool slot is
+      // occupied, even when the frame and string pools change size.
+      g.nodes.asMutSlice()[id].id = (1ULL << 48)+(u64)i;
+      ids.objects.asMutSlice()[i] = id;
+      if (trace.objects.asSlice()[i] == 0) try g.edge(0,id,.Inventory,i,.Borrowed,0);
+    }
+    for (i: usize = 0; i < self.freeStores.len(); i++) ids.stores.asMutSlice()[self.freeStores.asSlice()[i]] = 1;
+    for (i: usize = 0; i < self.stores.len(); i++) {
+      if (ids.stores.asSlice()[i] != 0) { ids.stores.asMutSlice()[i] = 0;continue; }
+      store := &self.stores.asSlice()[i];
+      bytes := store.release == nullptr ? store.bytes.cap() : store.maximum;
+      id := try g.node(.Native,sizeof(Store),bytes);
+      ids.stores.asMutSlice()[i] = id;
+      if (bytes != 0) {
+        address := unsafe { store.release == nullptr ? (usize)store.bytes.asStr().ptr : (usize)store.external };
+        try g.allocations.push({ id,address,bytes });
+      }
+    }
+    strings := &self.program.strings;
+    holes := strings.freeSlots();
+    for (i: usize = 0; i < holes.len; i++) ids.strings.asMutSlice()[holes[i]] = 1;
+    for (i: usize = 0; i < strings.count(); i++) {
+      if (ids.strings.asSlice()[i] != 0) { ids.strings.asMutSlice()[i] = 0;continue; }
+      id := try g.node(strings.sharedOwner(i) == 0 ? HeapKind.String : HeapKind.Rope,strings.entrySize(),strings.reservedBytes(i));
+      ids.strings.asMutSlice()[i] = id;
+      if (i < self.pinnedStrings) try g.strong(0,id,.String,i);
+    }
+    for (i: usize = 0; i < strings.count(); i++) {
+      if (ids.strings.asSlice()[i] == 0) continue;
+      owner := strings.sharedOwner(i);
+      if (owner != 0) try g.strong(ids.strings.asSlice()[i],ids.strings.asSlice()[owner-1],.Backing,0);
+    }
+    for (i: usize = 0; i < self.symbols.len(); i++) {
+      id := try g.node(.Native,sizeof(u32),0);
+      ids.symbols.asMutSlice()[i] = id;
+      try g.strong(id,SnapshotIndex.at(&ids.strings,self.symbols.asSlice()[i]),.Symbol,i);
+    }
+    try ids.roots(self,&mut g,roots);
+    for (i: usize = 0; i < self.frames.len(); i++) {
+      env := self.frames.asSlice()[i];
+      from := ids.frames+i;
+      if (env.parent != i) try g.strong(from,ids.frames+env.parent,.Parent,0);
+      try ids.link(&mut g,from,env.receiver,.Receiver,0);
+      for (j: usize = 0; j < env.slots; j++) try g.strong(from,ids.cells+env.base+j,.Slot,j);
+      shadow := env.shadow;
+      while (shadow != 0) {
+        entry := self.shadows.asSlice()[shadow-1];
+        try g.strong(from,ids.cells+entry.at,.Shadow,entry.slot);
+        shadow = entry.next;
+      }
+    }
+    for (i: usize = 0; i < self.locals.len(); i++) try ids.link(&mut g,ids.cells+i,self.locals.asSlice()[i],.Value,0);
+    for (i: usize = 0; i < self.objects.len(); i++) {
+      if (ids.objects.asSlice()[i] == 0) continue;
+      try ids.object(self,&mut g,i,(Tag)trace.objects.asSlice()[i]);
+    }
+    return .Ok(.Some(g));
   }
 }

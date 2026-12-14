@@ -238,6 +238,14 @@ Use `vm.runWith(name, &mut provider)` to install one synchronous global function
 
 Only use VM values from the same execution. Native providers are trusted code. They must validate script arguments and enforce their own resource limits. A VM step limit does not bound the work of a native operation.
 
+## Heap snapshots
+
+Call `vm.snapshot(a, roots)` between turns with live external handles from this VM. The host can use [Runtime.snapshot](../silkjs_runtime/lib.vel) to include queued callbacks. Both return an optional owned [HeapSnapshot](heap_snapshot.vel). An active VM returns `None`. Use a separate allocator for capture and encoding. The graph survives VM teardown and can be queried by prototype node index with `graph.queryObjects(a, index)`. Capture and queries read stored links directly, without invoking user code.
+
+`graph.raw(&mut out)` writes Silk graph JSON v1. `graph.devtools(a, &mut out)` writes a Chrome DevTools snapshot with a Silk v3 extension and returns false before writing on an invalid graph or a node ID outside the JavaScript safe integer range. The compact extension records exact edge labels, strengths, conditional keys and native byte charges. DevTools treats ephemerons as weak, so its retained sizes can be conservative. A backing store is charged once even if multiple views or wrappers share it. The allocation records include numeric backing addresses. Treat snapshots as private diagnostic data.
+
+IDs are scoped to one capture. A live object's pool slot preserves its ID across captures, but collection can recycle a freed slot. Byte totals cover payloads and reserved backing storage. Allocator metadata, spare slots and external host handles are outside this accounting. Names use structural labels and field positions. Unreachable objects awaiting collection appear under borrowed inventory edges.
+
 ## Object lifetime and explicit collection
 
 The VM uses pool indices for JS values. A host may run a tracing collection between completed calls by using the unsafe VM.collect(roots) API. Pass every externally retained value, including any queued callbacks, exported functions, native handles and objects whose byte storage is borrowed. The caller must guarantee that no unsupplied external handle or borrowed byte range will be used afterward. Object and string indices are reused. The collector declines reentrancy. Runtime.collect in [the host package](../silkjs_runtime/) enforces the supported root set for you.
