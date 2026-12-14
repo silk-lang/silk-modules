@@ -53,7 +53,6 @@ def main():
     for name, sig in portable.items():
         output.append('  pub extern '+decl(name,*sig)+';')
     output.append('}')
-    (ROOT/'raw.vel').write_text('\n'.join(output)+'\n')
     (ROOT/'imports.txt').write_text('\n'.join(portable)+'\n')
     # Keep one shared caller for APIs with identical signatures.
     aliases = {'open': 'open_window', 'close': 'close_window'}

@@ -1,12 +1,9 @@
-const { chromium } = require('playwright');
+const { withPage } = require('../../gpu/task_browser/runner.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 async function run() {
   const wasm = fs.readFileSync(process.argv[2]);
-  const browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium'});
-  try {
-    const page = await browser.newPage();
-    page.on('pageerror', console.error);
+  return withPage({}, async page => {
     await page.route('**/*', route => {
       const file = new URL(route.request().url()).pathname;
       if (file === '/') return route.fulfill({ contentType:'text/html', body:'<!doctype html><style>body{margin:0}</style><body>' });
@@ -27,6 +24,6 @@ async function run() {
     });
     if (code) throw new Error('window/bridge/smoke.vel failed with code '+code);
     console.log('Window browser smoke passed',process.argv[2]);
-  } finally { await browser.close(); }
+  });
 }
 run().catch(error=>{console.error(error);process.exitCode=1;});

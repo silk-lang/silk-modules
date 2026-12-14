@@ -41,6 +41,14 @@ function install() {
   if (mode==='xbench') installClock();
   if (mode === 'headless') { globalThis.innerWidth=400; globalThis.innerHeight=300; }
   if (mode === 'frames') { globalThis.devicePixelRatio=2; __ui.scale=()=>2; }
+  if (mode==='restyle') {
+    globalThis.innerWidth=1280;
+    globalThis.innerHeight=800;
+    globalThis.__bench = { frame, quick, args:process.argv.slice(3),
+      snapshot:full=>imageRequest(full?134:133,empty),
+      hover:id=>{const b=Buffer.alloc(4);b.writeUInt32LE(id);imageRequest(135,b);}
+    };
+  }
   if (mode === 'computed') {
     globalThis.innerWidth=800;
     globalThis.innerHeight=600;
@@ -159,7 +167,7 @@ async function run() {
   if (mode==='headless') await headless();
   else if (mode==='frames') await phases();
   else if (mode==='xbench') await xbench();
-  else await __bench.measure();
+  else await __bench.measure(status);
 }
 globalThis.__desktopAdapter = { install, poll() {}, run };
 await import('../node/runner.mjs');

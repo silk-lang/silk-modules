@@ -16,12 +16,14 @@ import std.text { parseUsize }
 import std.io
 import std.fs
 
+extern fn printf(fmt: *const char, ...) -> i32;
 const CAP: usize = 4096;
 owned struct Page<'a> {
   tree: silkui.Tree<'a>,
   styles: Vec<silkui.InlineStyles>,
+  trace: Vec<u64>, force: bool,
   scratch: Vec<layout.Node>,
-  width: f32, height: f32, cursor: usize, count: u32
+  width: f32, height: f32, cursor: usize, count: u32, hover: u32
 }
 impl<'a> Page<'a> {
   fn hasText(self: &Self, text: str) -> bool {
@@ -38,8 +40,9 @@ impl<'a> Page<'a> {
     start := Instant.now();
     if (mutations != 0) {
       metrics := css.Metrics.viewport(self.width,self.height);
-      if let .Some(failure) = host.applyFrom(vm,&mut self.tree,self.styles.asMutSlice(),&metrics,self.cursor) {
+      if let .Some(failure) = host.applyFromTracked(vm,&mut self.tree,self.styles.asMutSlice(),&metrics,self.cursor,self.hover,self.trace.asMutSlice()) {
         io.eprintln("Invalid benchmark UI mutation");
+        unsafe { _:=printf("index=%zu reason=%u\n",failure.index,(u32)failure.reason); }
         return .Ok(false);
       }
       for (i:=self.cursor;i<host.len();i++) {
@@ -47,6 +50,11 @@ impl<'a> Page<'a> {
         if (id<self.styles.len() && id>=self.count) self.count=id+1;
       }
       self.cursor=host.len();
+    }
+    if (self.force) {
+      metrics := css.Metrics.viewport(self.width,self.height);
+      if let .Some(_) = host.restyleTracked(vm,&mut self.tree,self.styles.asSlice(),&metrics,self.hover,self.trace.asMutSlice()) { return .Ok(false); }
+      self.force=false;
     }
     applied := Instant.now();
     if (self.tree.root()!=silkui.NONE && !self.tree.frame(self.scratch.asMutSlice(),self.width,self.height)) return .Ok(false);
@@ -73,6 +81,37 @@ impl<'a> Platform for Page<'a> {
       return .Ok(true);
     }
     if (op==132) return out.push(self.hasText((str)packet[1..])?1:0);
+    if (op==133 || op==134 || op==135) {
+      // Snapshot and independent full-restyle verification for the page
+      // benchmark. Hover targets use the same style path as a window.
+      if (op==135) {
+        if (packet.len!=5) return .Ok(false);
+        self.hover=readU32Le(packet,1);
+        self.force=true;
+        return out.push(1);
+      }
+      if (op==134) {
+        self.force=true;
+        if (!(try self.layout(vm,host,out,false))) return .Ok(false);
+      }
+      query: [5]u8={145,255,255,255,255};
+      if (!(try retainedQuery(&self.tree,self.count,query,out))) return .Ok(false);
+      for (id: u32=0;id<self.count;id++) {
+        if let .Some(node)=self.tree.view(id) {
+          try out.push(1);
+          try out.push((u8)node.kind);
+          try out.push((u8)node.style.display);
+          if (id<self.trace.len()) {
+            offset:=out.len();
+            try out.pushRepeated(0,8);
+            writeU64Le(out.asMutBytes(),offset,self.trace.asSlice()[id]);
+          }
+          try out.pushStr(node.value);
+        }
+        try out.push(0);
+      }
+      return .Ok(true);
+    }
     if (op==145 || op==146) {
       if (!(try self.layout(vm,host,out,false))) return .Ok(false);
       return retainedQuery(&self.tree,self.count,packet,out);
@@ -81,7 +120,6 @@ impl<'a> Platform for Page<'a> {
   }
 }
 
-extern fn printf(fmt: *const char, ...) -> i32;
 
 // Run applications supported by the direct SilkJS embedding with the same
 // retained state as the adapter. VM collection is part of the JS timing.
@@ -154,15 +192,25 @@ fn embedded(a: AllocRef, page: &mut Page, entry: str) -> Result<i32,AllocError> 
 fn run(a: AllocRef, mode: str, values: &[str]) -> Result<i32,AllocError> {
   local := fs.exists(a,"computed.mjs") && fs.exists(a,"runner.mjs");
   entry: str = local ? "computed.mjs" : "ui_js/bench/computed.mjs";
-  if (mode!="computed") {
+  restyle:=mode=="restyle";
+  if (restyle) entry=local?"restyle.mjs":"ui_js/bench/restyle.mjs";
+  else if (mode!="computed") {
     if (values.len<2) { io.eprintln("Pass a bundled JavaScript application"); return .Ok(2); }
     entry=values[1];
   }
   script: str = local ? "runner.mjs" : "ui_js/bench/runner.mjs";
   headless:=mode=="frames" && values.len>2 && values[2]=="--xbench";
-  args: [2]str={ entry,headless?"xbench":mode };
+  args: [12]str={};
+  args[0]=entry;
+  args[1]=headless?"xbench":mode;
+  count:usize=2;
+  if (restyle) {
+    if (values.len>11) return .Ok(2);
+    for (i:usize=1;i<values.len;i++) args[count++]=values[i];
+  }
   capacity:=CAP;
-  if (headless) {
+  if (restyle) capacity=24576;
+  if (headless || restyle) {
     if let .Some(n)=try env.get(a,"UI_BENCH_NODES") {
       capacity=match parseUsize(n.asStr()) { .Some(v)=>v,.None=>0 };
       if (capacity<1 || capacity>65536) return .Ok(2);
@@ -173,15 +221,16 @@ fn run(a: AllocRef, mode: str, values: &[str]) -> Result<i32,AllocError> {
   try nodes.pushRepeated({},capacity);
   rules: [1]event.KeyRule={};
   page: Page={ .tree=silkui.Tree.make(nodes.asMutSlice(),rules[..0]),
-    .width=mode=="frames"?1040:(mode=="computed"?800:400),
-    .height=mode=="frames"?720:(mode=="computed"?600:300),
-    .styles=Vec<silkui.InlineStyles>.new(a),.scratch=Vec<layout.Node>.new(a) };
+    .hover=silkui.NONE,.width=restyle?1280:mode=="frames"?1040:(mode=="computed"?800:400),
+    .height=restyle?800:mode=="frames"?720:(mode=="computed"?600:300),
+    .trace=Vec<u64>.new(a),.styles=Vec<silkui.InlineStyles>.new(a),.scratch=Vec<layout.Node>.new(a) };
+  if (restyle) { try page.trace.pushRepeated(0,capacity); }
   try page.styles.pushRepeated({},capacity);
   try page.scratch.pushRepeated({},capacity);
   if (mode=="frames" && values.len>2 && values[2]=="--embedded") return embedded(a,&mut page,entry);
   app:=try NodeApp.make(a);
   provider: EmptyProvider={};
-  return app.entryOn(script,args,&mut provider,&mut page);
+  return app.entryOn(script,args[..count],&mut provider,&mut page);
 }
 
 pub fn launch(argc: i32, argv: **u8, mode: str) -> i32 {

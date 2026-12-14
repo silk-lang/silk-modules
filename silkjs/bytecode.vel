@@ -9,7 +9,6 @@ import tokens as tok
 import value { Tag, Value, Strings, number, item, boolean, undefined }
 import std.collections.vec { Vec }
 import modules as linker { ModuleUnit, Dependency, LinkError }
-import std.path
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
@@ -18,7 +17,7 @@ pub enum Op : u8 {
   Pop, Dup, Completion, Unary, Binary, Update, UpdateField, Return, Jump, FalseJump, TrueJump,
   ShortCircuit, DefaultArg, Optional, Call, Construct, Object, Array, Get, GetRef, Method, Set, Delete,
   Define, Append, Spread, IterNext, Catch, EndCatch, Throw, Unsupported,
-  Meta, DynamicImport, Using, Await, ClassMember, PrivateKey, IterClose, Renew, Inherit, Super, SuperCall, Finally, Finish, Debug,
+  Meta, DynamicImport, Using, Await, ClassMember, PrivateKey, IterClose, Renew, Inherit, Super, SuperCall, Finally, Finish, Debug, Switch, LoadField,
 }
 
 pub struct Instruction {
@@ -40,6 +39,7 @@ pub struct FunctionCode {
   pub selfSlot: u32,
   pub moduleId: u32,
   pub classInitializer: bool,
+  pub directArgs: bool,
 }
 
 pub owned struct Bytecode {
@@ -256,6 +256,8 @@ fn bind(e: &mut Builder, id: u32, init: bool) -> Result<bool, AllocError> {
   return .Ok(true);
 }
 
+fn memberKey(e: &mut Builder, id: u32) -> Result<u32,AllocError>;
+
 fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
   id := node.firstChild;
   rhs := e.next(id);
@@ -268,7 +270,17 @@ fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
     try e.simple(.Dup);
     return bind(e, id, false);
   }
-  if (field) try member(e, id);
+  keyId: u32 = 0;
+  receiver := false;
+  if (field && op == 61 && node.kind != Kind.Update) {
+    first := e.pc();
+    keyId = try memberKey(e,id);
+    if (keyId != 0 && e.tree[target.firstChild].kind == Kind.This) {
+      // The receiver is immutable within this activation.
+      receiver = true;
+      e.bc.instructions.truncate(first);
+    }
+  } else if (field) try member(e, id);
   if (node.kind == Kind.Update) {
     delta := op == tok.TOK_INC ? 1 : -1;
     if (node.detail == 1) delta *= 2;
@@ -285,12 +297,23 @@ fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
       jump = try e.write(.ShortCircuit, logical, 0, field ? 2 : 0);
     }
   }
+  start := e.pc();
   try emit(e, rhs);
   if (op != 61 && jump == NO_NODE) {
     operations: [12]i32 = { 42, 47, 37, 43, 45, tok.TOK_SHL, tok.TOK_SAR, tok.TOK_SHR, 38, 94, 124, tok.TOK_POW };
     try e.write(.Binary, operations[op - tok.TOK_MUL_ASSIGN], 0, 0);
   }
-  if (field) try e.simple(.Set);
+  if (field) {
+    literal: u32 = 0;
+    if (keyId != 0 && e.tree[rhs].kind == Kind.Literal && e.pc() == start+1) {
+      operand := e.bc.instructions.asSlice()[start];
+      if (operand.op == .Constant && e.bc.values.asSlice()[operand.x].tag != .Pattern) {
+        e.bc.instructions.truncate(start);
+        literal = operand.x+1;
+      }
+    }
+    try e.write(.Set,receiver ? 1 : 0,keyId,literal);
+  }
   else try e.variable(id, .Store, 0);
   if (jump != NO_NODE) e.patch(jump);
   return .Ok(true);
@@ -317,6 +340,7 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   args := e.next(callee);
   optional := NO_NODE;
   parentCall := e.tree[callee].kind == Kind.Super;
+  bare := false;
   if (parentCall) { try e.simple(.This); try e.write(.Super,1,0,0); }
   else if (n.kind == Kind.Call && e.tree[callee].kind == Kind.Member) {
     name := try memberKey(e, callee);
@@ -324,7 +348,9 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     parent := e.tree[e.tree[callee].firstChild].kind == Kind.Super;
     try e.write(.Method,parent ? 1 : 0,name,0);
   } else {
-    try e.simple(.Undefined);
+    // Only guarded calls need a dummy receiver for their cleanup path.
+    bare = (n.flags & ast.OPTIONAL) == 0;
+    if (!bare) try e.simple(.Undefined);
     try emit(e, callee);
   }
   guarded := NO_NODE;
@@ -348,7 +374,7 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
       arg = e.next(arg);
     }
   }
-  try e.write(parentCall ? Op.SuperCall : n.kind == Kind.New ? Op.Construct : Op.Call, packed ? 1 : 0, count, 0);
+  try e.write(parentCall ? Op.SuperCall : n.kind == Kind.New ? Op.Construct : Op.Call, (packed ? 1 : 0) | (bare ? 2 : 0), count, 0);
   if (optional != NO_NODE) e.patch(optional);
   if (guarded != NO_NODE) e.patch(guarded);
   return .Ok(true);
@@ -391,6 +417,8 @@ fn renew(e: &mut Builder, declaration: u32) -> Result<bool, AllocError> {
   return .Ok(true);
 }
 
+fn discard(e: &mut Builder, id: u32) -> Result<bool, AllocError>;
+
 fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   oldBreak := e.breaks;
   oldContinue := e.continues;
@@ -403,8 +431,8 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   update := NO_NODE;
   iterator := n.kind == Kind.ForOf || n.kind == Kind.ForIn;
   if (n.kind == Kind.For) {
-    try emit(e, first);
-    if (e.tree[first].kind != Kind.Declaration && e.tree[first].kind != Kind.Empty) try e.simple(.Pop);
+    if (e.tree[first].kind != Kind.Declaration && e.tree[first].kind != Kind.Empty) try discard(e,first);
+    else try emit(e, first);
     condition = second;
     update = e.next(second);
     body = e.next(update);
@@ -434,8 +462,7 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   e.patchAll(head);
   if (n.kind == Kind.For) try renew(e,first);
   if (update != NO_NODE && e.tree[update].kind != Kind.Empty) {
-    try emit(e, update);
-    try e.simple(.Pop);
+    try discard(e,update);
   }
   if (n.kind == Kind.DoWhile) {
     try emit(e, condition);
@@ -455,7 +482,12 @@ fn branch(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   yes := e.next(n.firstChild);
   no := e.next(yes);
   try emit(e, n.firstChild);
-  fail := try e.simple(.FalseJump);
+  // For a direct equality test, put the false target on Binary. A
+  // logical expression may bypass its last operand and needs its own jump.
+  test := e.tree[n.firstChild];
+  fail := e.pc()-1;
+  if (test.kind != Kind.Binary || test.op < tok.TOK_EQ || test.op > tok.TOK_STRICT_NEQ ||
+      e.bc.instructions.asSlice()[fail].op != .Binary) fail = try e.simple(.FalseJump);
   try emit(e, yes);
   if (no == NO_NODE) e.patch(fail);
   else {
@@ -590,6 +622,60 @@ fn classFields(e: &mut Builder, n: Node, data: &mut FunctionCode) -> Result<bool
   return .Ok(true);
 }
 
+// Only specialize side-effect-free, dense integer labels. Keep static
+// entries as ordinary jumps so case bodies, break and fallthrough still
+// share exactly the same code as the generic switch.
+fn switchTable(e: &mut Builder, child: u32) -> Result<u32, AllocError> {
+  count: u32 = 0;
+  low := NO_NODE;
+  high: u32 = 0;
+  while (child != NO_NODE) {
+    arm := e.tree[child];
+    if (arm.op != tok.TOK_DEFAULT) {
+      expr := e.tree[arm.firstChild];
+      if (expr.kind != Kind.Literal) return .Ok(0);
+      token := e.parser.literals()[expr.detail];
+      if (token.kind != tok.TOK_NUMBER || token.bigint || !(token.number >= 0.0 && token.number < 4294967295.0)) return .Ok(0);
+      key := (u32)token.number;
+      if ((f64)key != token.number) return .Ok(0);
+      if (key < low) low = key;
+      if (key > high) high = key;
+      count++;
+    }
+    child = arm.nextSibling;
+  }
+  if (count < 3 || high-low >= 4096 || high-low >= 6*count) return .Ok(0);
+  size := high-low+1;
+  try e.write(.Switch,0,size,low);
+  for (i: u32 = 0; i < size; i++) try e.simple(.Jump);
+  return .Ok(size);
+}
+
+// An unconditional assignment in effect position can consume its value
+// directly. Logical assignments still need the end-of-expression Pop for
+// the short-circuit path.
+fn discard(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
+  try emit(e,id);
+  n := e.tree[id];
+  // Parentheses and comma expressions propagate the last operand's
+  // result without branching. Its store can also discard the value.
+  while (n.kind == Kind.Group || n.kind == Kind.Sequence)
+    n = e.tree[n.kind == Kind.Sequence ? e.next(n.firstChild) : n.firstChild];
+  if (n.kind == Kind.Assignment && n.op == 61) {
+    last := e.pc()-1;
+    inst := &mut e.bc.instructions.asMutSlice()[last];
+    if (inst.op == .Store) { inst.mode = 1; return .Ok(true); }
+    if (inst.op == .Set) { inst.mode |= 2; return .Ok(true); }
+  }
+  if (n.kind == Kind.Call && (n.flags & ast.OPTIONAL) == 0) {
+    last := e.pc()-1;
+    inst := &mut e.bc.instructions.asMutSlice()[last];
+    if (inst.op == .Call && inst.mode == 2) { inst.mode |= 4; return .Ok(true); }
+  }
+  try e.simple(.Pop);
+  return .Ok(true);
+}
+
 fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   n := e.tree[id];
   k := n.kind;
@@ -668,8 +754,9 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
     e.breaks = NO_NODE;
     try emit(e, left);
     first := e.pc();
+    size := try switchTable(e,right);
     child := right;
-    while (child != NO_NODE) {
+    while (size == 0 && child != NO_NODE) {
       arm := e.tree[child];
       if (arm.op != tok.TOK_DEFAULT) {
         try e.simple(.Dup);
@@ -688,6 +775,11 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       if (arm.op == tok.TOK_DEFAULT) {
         other = true;
         e.patch(fallback);
+      } else if (size != 0) {
+        value := (u32)e.parser.literals()[e.tree[statement].detail].number;
+        index := first+1+(value-e.bc.instructions.asSlice()[first].y);
+        if (e.bc.instructions.asSlice()[index].x == 0) e.patch(index);
+        statement = e.next(statement);
       } else {
         while (first < fallback) {
           ins := e.bc.instructions.asSlice()[first++];
@@ -777,13 +869,12 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       e.bc.instructions.asMutSlice()[cleanup].y = end;
     }
   } else if (k == Kind.ExpressionStatement) {
+    if (e.tree[e.frame].kind != Kind.Program) return discard(e,left);
     try emit(e, left);
-    root := e.tree[e.frame].kind == Kind.Program;
-    try e.simple(root ? Op.Completion : Op.Pop);
+    try e.simple(.Completion);
   } else if (k == Kind.Group || k == Kind.Computed) return emit(e, left);
   else if (k == Kind.Sequence) {
-    try emit(e, left);
-    try e.simple(.Pop);
+    try discard(e,left);
     try emit(e, right);
   } else if (k == Kind.Literal) try e.literal(n);
   else if (k == Kind.This) try e.simple(.This);
@@ -804,7 +895,17 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       child = e.next(child);
     }
   } else if (k == Kind.Member) {
+    first := e.pc();
     name := try memberKey(e, id);
+    if (name != 0 && e.pc() == first+1 && e.tree[left].kind == Kind.Identifier) {
+      load := &mut e.bc.instructions.asMutSlice()[first];
+      if (load.op == .Load && load.y <= 32767) {
+        load.op = .LoadField;
+        load.mode = (i16)load.y;
+        load.y = name-1;
+        return .Ok(true);
+      }
+    }
     try e.write(.Get, (i32)n.flags, name, 0);
   } else if (k == Kind.Unary) {
     if (op == tok.TOK_DELETE && e.tree[left].kind == Kind.Member) {
@@ -822,7 +923,18 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       try emit(e, right);
       e.patch(skip);
     } else {
+      rightStart := e.pc();
       try emit(e, right);
+      // An immediate right operand uses a one-based constant index.
+      // Regex literals are objects and require fresh instantiation.
+      if (e.tree[right].kind == Kind.Literal && e.pc() == rightStart+1) {
+        operand := e.bc.instructions.asSlice()[rightStart];
+        if (operand.op == .Constant && e.bc.values.asSlice()[operand.x].tag != .Pattern) {
+          e.bc.instructions.truncate(rightStart);
+          try e.write(.Binary,op,0,operand.x+1);
+          return .Ok(true);
+        }
+      }
       try e.write(.Binary, op, 0, 0);
     }
   } else try e.write(.Unsupported, (i32)k, 0, 0);
@@ -873,8 +985,10 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
     body := e.next(params);
     idx: u32 = 0;
     param := e.tree[params].firstChild;
+    data.directArgs = data.params != 0 && data.params <= data.slots;
     while (param != NO_NODE) {
       arg := e.tree[param];
+      if (arg.kind != Kind.Identifier) data.directArgs = false;
       if (arg.kind == Kind.Spread) {
         try e.write(.Rest, 0, idx, 0);
         try bind(e, arg.firstChild, true);
@@ -884,8 +998,10 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
           // A simple parameter needs neither a temporary stack value nor
           // an independent Init instruction. The slot is one-based.
           slot := e.slots[binding];
+          if (slot != idx) data.directArgs = false;
           try e.write(.Arg,0,idx,slot+1);
         } else {
+          data.directArgs = false;
           try e.write(.Arg, 0, idx, 0);
           try bind(e, param, true);
         }
@@ -893,6 +1009,10 @@ fn routine(e: &mut Builder, frame: u32) -> Result<bool, AllocError> {
       param = arg.nextSibling;
       idx++;
     }
+    // A one-to-one prefix of locals can be initialized with the frame.
+    // Complex signatures and duplicate bindings retain their instructions.
+    if (idx != data.params) data.directArgs = false;
+    if (data.directArgs) e.bc.instructions.truncate(data.start);
     try emit(e, body);
     if (e.tree[body].kind != Kind.Block) try e.simple(.Return);
   }
@@ -1116,7 +1236,7 @@ impl Bytecode {
   fn addUnit(self: &mut Self, name: str, parser: &Parser, debug: bool) -> Result<u32, AllocError> {
     if (self.linked) return .Err(.InvalidLayout);
     a := self.allocator;
-    pathName := try path.normalize(a, name);
+    pathName := try linker.resolve(a, "", name);
     id := try self.strings.intern(pathName.asStr());
     owner := (u32)self.units.len();
     unit := ModuleUnit.new(a, id, (u32)self.routines.len());
@@ -1136,7 +1256,7 @@ pub fn compile(a: AllocRef, parser: &Parser) -> Result<Bytecode, AllocError> {
 // This compact format is private to the built-in bootstrap. It stores one
 // dependency-free module with IDs starting at zero. Bump when lowering,
 // module initialization, opcode assignments or value tags change.
-pub const PRELUDE_VERSION: u32 = 4;
+pub const PRELUDE_VERSION: u32 = 6;
 
 fn uint(out: &mut ByteBuf, x: u32) -> Result<bool, AllocError> {
   while (x >= 128) {
@@ -1191,7 +1311,7 @@ impl Bytecode {
       try uint(out, f.params);
       try uint(out, f.name + 1U);
       try uint(out, f.selfSlot + 1U);
-      try uint(out, (u32)f.arrow | ((u32)f.classInitializer << 1));
+      try uint(out, (u32)f.arrow | ((u32)f.classInitializer << 1) | ((u32)f.directArgs << 2));
     }
     try uint(out, (u32)self.values.len());
     for (i: usize = 0; i < self.values.len(); i++) {
@@ -1250,6 +1370,7 @@ impl Bytecode {
       bits := try r.next();
       f.arrow = (bits & 1) != 0;
       f.classInitializer = (bits & 2) != 0;
+      f.directArgs = (bits & 4) != 0;
       try self.routines.push(f);
     }
     count = try r.next();

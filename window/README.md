@@ -25,4 +25,11 @@ Run `vel task check window both` and `vel task optimized window both`. With the 
 3. Call `commit()` to publish all updates together, or `cancel()` to discard them. Inspect committed data with `current(id)` and `surface(id)`. Borrowed pixels are valid until mutation. Call `remove(id)` outside transactions to release a layer.
 4. On X11 call `presentLayers(windowId, &mut layers)` for a scene matching the window extent. It uploads the union of changed bounds, retaining damage on failure. Call `invalidate()` when switching presentation sources. For other targets use `render(region, output)` with `damage()` or `extent()` and a tightly packed output buffer, then `presented()` after successful upload.
 
-[Layer tests](canvas_tests.vel) cover clipping, stacking, opacity, frame retention, cancellation and damage. The CPU renderer uses nearest-neighbor sampling and hard-edged rounded clips. The upstream Darwin Core Animation, IOSurface and Metal transaction APIs remain unported.
+[Layer tests](canvas_tests.vel) cover clipping, stacking, opacity, frame retention, cancellation and damage. The CPU renderer uses nearest-neighbor sampling and hard-edged rounded clips. The Darwin-specific transaction bindings are in the separate bridge package.
+
+## Optional desktop and browser hosts
+
+The [native window bridge](bridge/README.md) adds separate Win32, Wayland,
+X11 and AppKit source backends. It includes the Core Animation, IOSurface
+and Metal transaction bindings separately from the CPU compositor. The
+[browser host](browser/README.md) uses WebAssembly and JSPI in Chromium.

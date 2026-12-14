@@ -46,11 +46,11 @@ PTY, resize, terminal queries and interruption.
   normalized input alone.
 - `ghostty_web` implements the in-process demo shell. `loom.ghostty.html`
   emits escaped static SVG with an accessible log. Serve
-  [terminal.css](web/terminal.css) as the page stylesheet.
+  [terminal.css](web/terminal.css) as the page stylesheet. For a live
+  browser shell, see the [Wasm launcher](../loom/wasm/README.md#ghostty-terminal).
 
 ## Remaining platform work
 
-The browser model and static markup still need a live DOM/WASM launcher.
 The native demo uses the bundled Geist Mono face. Italics, complete fallback
 glyph coverage and the distinct underline styles need further renderer work.
 The PTY and window targets were verified on Linux x86_64 only. There is no

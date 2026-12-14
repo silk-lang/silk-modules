@@ -1,6 +1,6 @@
 # JavaScript UI benchmarks
 
-The three Vel targets port [the JS benchmark suite](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/bench) including its React app, Chromium comparison, Linux process sampler and XTest driver. They use the [Vel bridge](../), [retained tree](../../silkui/) and the same [Node adapter](../node/) as the X11 host. The frames target can also run the [embedded VM](../../silkjs/) directly.
+The three JS targets port [the JS benchmark suite](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/bench) including its React app, Chromium comparison, Linux process sampler and XTest driver. They use the [Vel bridge](../), [retained tree](../../silkui/) and the same [Node adapter](../node/) as the X11 host. The frames target can also run the [embedded VM](../../silkjs/) directly.
 
 ## Build and smoke tests
 
@@ -13,7 +13,7 @@ sh ui_js/bench/check.sh direct
 sh ui_js/bench/check.sh llvm
 ```
 
-Set `VEL` to choose another compiler executable. The build reuses the installed modules through a symlink and generates the bundles and the Vel stylesheet under `build/js-bench/dist`. The checks compile all targets with `-O3 --cfg allocChecks` and enable `UI_BENCH_QUICK=1`. This shortens each animation phase to 12 frames, each computed loop to five operations and each scroll test to three frames. It skips memory sampling pauses. Use normal runs for measurements.
+Set `VEL` to choose another compiler executable. The build reuses the installed modules through a symlink and generates the bundles and the Vel stylesheet under `build/js-bench/dist`. The checks compile those targets with `-O3 --cfg allocChecks` and enable `UI_BENCH_QUICK=1`. This shortens each animation phase to 12 frames, each computed loop to five operations and each scroll test to three frames. It skips memory sampling pauses. Use normal runs for measurements.
 
 For the Chromium comparison install Playwright with an accessible `chromium` executable. Set `CHROMIUM` if it is outside `/usr/bin`. The script serves local files through Playwright routing. It clicks ten times, types into the controlled input and verifies the last row. The optional second page runs eight computed style loops. Allow additional time for 7,000 forced layouts.
 
@@ -56,4 +56,34 @@ To test the full npm core's numeric geometry and observer callbacks separately o
 (cd ui_js/node/window && .vel-cache/out/window ../../../build/js-bench/npm-check.mjs --npm-core)
 ```
 
-Pass `../modules/silk-ui/modules/js/bench` as a second path to `build.mjs` to stage the optional upstream Electron and Tauri comparison shells alongside the web bundle. Their own build tools and dependencies are separate. The driver looks for `build/js-bench/electron/node_modules/electron/dist/electron` and `build/js-bench/tauri/target/release/bench-counter-tauri`. Use `--app starter` to measure the prepared React starter or `--starter PATH` to select another starter directory. These optional baselines were not part of the Vel smoke tests.
+Pass `../modules/silk-ui/modules/js/bench` as a second path to `build.mjs` to stage the optional upstream Electron and Tauri comparison shells alongside the web bundle. Their own build tools and dependencies are separate. The driver looks for `build/js-bench/electron/node_modules/electron/dist/electron` and `build/js-bench/tauri/target/release/bench-counter-tauri`. Use `--app starter` to measure the prepared React starter or `--starter PATH` to select another starter directory. The Tauri baseline is untested.
+
+## React comparisons and conditional exports
+
+After preparing the workspace and running `build.mjs`, stage the upstream Electron counter, React starter, Vite conditional fixture and xbench comparison apps. Use a matching [Silk UI tree](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui). Everything builds under `build/js-bench`. The two xbench builds use the original React source and Vite configs. The Silk UI build uses Vel's stylesheet compiler.
+
+```sh
+node ui_js/bench/comparisons.mjs ../modules/silk-ui/xbench feed-12 churn-12
+(cd ui_js/node && vel run --target node -- ../../build/js-bench/conditional/app.js --headless ../../build/js-bench/conditional/check.script)
+node ui_js/bench/xbench.mjs headless feed-12
+node ui_js/bench/xbench.mjs headless churn-12
+node ui_js/bench/xbench.mjs vel feed-12
+```
+
+The conditional test checks Vite's portable export during bundling and again in a mounted Vel app. The original fixture tests compilation only. For the live check we wrap the root text in a box because the retained tree requires a container.
+
+Build the frames and window targets first. The desktop trials use a private Xvfb display. The headless driver advances a synthetic 120 Hz clock for timers and frame callbacks, applies mutations and reads Vel layout without painting. Set `UI_BENCH_NODES` to change the headless capacity from 4,096 to at most 65,536. The xbench wrapper checks the original XB markers for completion. Set `XB_TIMEOUT_MS` to override the 180 second timeout.
+
+Electron is an optional comparison runtime. Install the upstream app's dependencies or set `ELECTRON_DIST` to an existing compatible distribution.
+
+```sh
+(cd build/js-bench/xbench/apps/electron && npm ci)
+export ELECTRON_DIST="$PWD/build/js-bench/xbench/apps/electron/node_modules/electron/dist"
+node ui_js/bench/xbench.mjs electron feed-12
+node ui_js/bench/run.mjs --only electron --runs 1 --cold-runs 0
+node ui_js/bench/run.mjs --app starter --only electron --runs 1 --cold-runs 0
+```
+
+The small feed completed on headless Vel, X11 Vel and Electron. The churn scene was checked headlessly. These checks cover app execution, including the feed scroll and sweep, without comparing screenshots or establishing throughput on larger scenes. Input and WebGPU scenes remain unverified.
+
+See the [stylesheet comparison](stylesheets/) for Chromium checks covering 423 upstream CSS cases.

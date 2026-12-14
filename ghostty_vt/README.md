@@ -24,6 +24,10 @@ runs reuse the prepared upstream library and recompile the C adapters.
 Downloads, headers and archives stay under ignored `native/build`. The library
 license is in `LICENSE-ghostty`.
 
+Use `python3 ghostty_vt/scripts/prepare --wasm-only` for the freestanding
+Wasm archive. The [Loom browser terminal](../loom/wasm/README.md#ghostty-terminal)
+links the archive, the C bridge and a Vel allocator shared by the guest.
+
 Use a path dependency on `ghostty_vt` and import its public types from the
 package root. See `tests.vel` for terminal creation, VT writes, snapshots,
 scrollback, selection, title, response bytes, key and mouse encoding. Native

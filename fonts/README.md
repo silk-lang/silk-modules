@@ -19,6 +19,14 @@ build/shape fonts/fixtures/RobotoFlex.subset.ttf 'AV' --variations=wght=700 --sh
 
 [The renderer](render.vel) produces `build/type.png`. The [shape command](shape.vel) accepts a string or `--text-file=PATH`. It defaults to character clusters like the Silk harness. Pass `--utf8-clusters` for byte offsets.
 
+## Inspect a font file
+
+Use [`fonts.directory.FileRef.read`](directory.vel) to inspect borrowed sfnt or TTC bytes, including incomplete directories. A collection’s `count` and `get(index)` follow the extended v1.1 and v2.1 lists when present. Its `legacyCount`, `legacyOffset(index)` and `dsig(field)` expose the public header. The renderer and system discovery use the same list selection.
+
+Each `FontRef` exposes ordered records and tag lookups. `metrics(vertical, extended)` reads paired metric headers and records, distinguishing absent bearings from zero and repeating the final advance for later glyphs. The [cmap](cmap.vel), [name](name_table.vel) and [post](post.vel) readers expose mapping iterators, language tags and glyph names without requiring a renderable face.
+
+The [font parser harness](parse_harness/) verifies directory and core table dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
+
 ## Shape text
 
 ```vel

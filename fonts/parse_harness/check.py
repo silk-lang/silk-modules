@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Compare Vel directory, core table and metrics dumps with the corresponding Silk fields.
+
+The default mode checks frozen hashes of outputs projected by the Silk oracle.
+With --reference or --build-reference, also compare every emitted byte directly.
+The comparison covers the v1 and v2 fields plus the vertical metrics tables.
+Graph and model APIs introduced after v2 remain outside this comparison.
+"""
+import argparse
+import hashlib
+import itertools
+import os
+from pathlib import Path
+import re
+import shutil
+from struct import pack
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+GOLDEN = HERE / 'expected.sha256'
+DIRECTORY = re.compile(rb'^(?:file\.|ttc\.|font\[\d+\]\.(?:sfntVersion=|numTables=|searchRange=|entrySelector=|rangeShift=|error=|tableRecords[.\[]))')
+METRICS = re.compile(rb'^font\[\d+\]\.(?:head|maxp|MAXP|hhea|HHEA|hmtx|HMTX|name|OS/2|post|vhea|VHEA|vmtx|VMTX)\.(?!node=)')
+
+
+def sfnt(entries=(), version=65536):
+    offset = 12 + len(entries) * 16
+    directory = bytearray(pack('>IHHHH', version, len(entries), 0, 0, 0))
+    data = bytearray()
+    for tag, payload in entries:
+        if isinstance(payload, bytes):
+            start, size = offset + len(data), len(payload)
+            data.extend(payload)
+        else:
+            start, size = payload
+        directory.extend(pack('>4sIII', tag, 0x9abcdef0, start, size))
+    return bytes(directory + data)
+
+
+def containers():
+    yield 'empty', b''
+    yield 'short', bytes(11)
+    yield 'invalid', bytes(12)
+    yield 'truetype', sfnt()
+    yield 'true', sfnt(version=0x74727565)
+    yield 'otto', sfnt(version=0x4f54544f)
+    yield 'truncated', sfnt([(b'head', b'')])[:20]
+    yield 'offsets', sfnt([(b'\xff\0 ?',(0,1)),(b'abcd',(0xffffffff,0)),(b'efgh',(1,0xffffffff)),(b'DONE', b'')])
+    yield 'duplicate-null', sfnt([(b'head',(0,3)),(b'head',bytes(54))])
+    yield 'duplicate-first', sfnt([(b'head',bytes(54)),(b'head',(0,1))])
+    yield 'unsorted', sfnt([(tag, b'a') for tag in [b'post',b'GPOS',b'GDEF',b'CFF2']])
+    yield 'ttc-empty', b'ttcf'+bytes(8)
+    yield 'ttc-count', b'ttcf'+pack('>II',65536,0xffffffff)
+    yield 'ttc-offset', b'ttcf'+pack('>IIIII',65536,3,0,0xffffffff,24)+sfnt()
+    yield 'ttc-two', b'ttcf'+pack('>IIII',65536,2,20,32)+sfnt()+sfnt()
+    yield 'ttc-short-dsig', b'ttcf'+pack('>III',2<<16,0,0x44534947)
+    yield 'ttc-missing-extended', b'ttcf'+pack('>II',0x20001,0)
+    for major, legacy in itertools.product((1,2), (0,1)):
+        first = 24 + legacy*4 + (12 if major == 2 else 0)
+        prefix = b'ttcf' + pack('>HHI',major,1,legacy)
+        if legacy:
+            prefix += pack('>I',first)
+        if major == 2:
+            prefix += pack('>III',0x44534947,8,first+24)
+        yield f'ttc-{major}.1-{legacy}', prefix + pack('>III',2,first+12,first) + sfnt() + sfnt(version=0x4f54544f)
+
+
+def tables():
+    for version in (0,1,2,4,5):
+        number = pack('>I',version<<16)
+        fields = number + b'\xff\xfe'*48
+        entries = [(b'head',fields[:54]), (b'maxp',number+b'\0\x03'+fields[6:32]),
+                   (b'MAXP',number+b'\0\0\x03'+fields[6:32]), (b'OS/2',fields)]
+        if version == 1:
+            entries.append((b'post',number + bytes(28)))
+        yield f'fields-v{version}', sfnt(entries)
+    yield 'optional-fields', sfnt([(b'maxp',pack('>IHH',65536,3,1)),(b'OS/2',pack('>H',5)+bytes(85))])
+    yield 'short-fields', sfnt([(b'head',bytes(53)), (b'maxp',bytes(5)), (b'MAXP',bytes(6)),
+                                (b'hhea',bytes(35)), (b'VHEA',bytes(37)), (b'OS/2',bytes(77))])
+    raw = bytes.fromhex('03200064000000640000')
+    for count, data in [(0,raw), (1,raw), (2,bytes.fromhex('01f400320258003c')), (4,raw)]:
+        entries = []
+        for header, body in [(b'hhea',b'hmtx'), (b'vhea',b'vmtx'), (b'HHEA',b'HMTX'), (b'VHEA',b'VMTX')]:
+            entries += [(header,pack('>I',65536)+b'\xff\xfe'*15+pack('>I' if header.isupper() else '>H',count)), (body,data)]
+        yield f'metrics-{count}', sfnt(entries)
+    yield 'missing-headers', sfnt([(tag,raw) for tag in [b'hmtx',b'vmtx',b'HMTX',b'VMTX']])
+    yield 'large-counts', sfnt([(b'HHEA',bytes(34)+bytes.fromhex('ffffffff')), (b'HMTX',raw)])
+    # From font-parse's post_tests, including missing/custom names and
+    # non-monotonic IDs that exercise both the direct and cached lookup.
+    post = pack('>I',131072) + bytes(4) + pack('>hh',-75,50) + bytes(20)
+    yield 'post-mixed', sfnt([(b'post',post + pack('>11H',10,0,0,3,4,6,7,8,258,259,260)
+                               + bytes.fromhex('0568656c6c6f02686904686f6c61'))])
+    yield 'post-short', sfnt([(b'post',post)])
+    yield 'post-empty', sfnt([(b'post',post + bytes(2))])
+    yield 'post-truncated', sfnt([(b'post',post + pack('>HH',5,1))])
+    yield 'post-unreadable', sfnt([(b'post',post + pack('>6H',5,258,259,260,261,262)
+                                    + bytes.fromhex('010001ff0001610561'))])
+    yield 'post-missing-strings', sfnt([(b'post',post + pack('>4H',3,259,0,65535))])
+    yield 'post-v25', sfnt([(b'post',pack('>IHH',0x25000,0,0) + bytes(24) + pack('>HH',1,4))])
+    ids = [(i*97)%257+258 for i in range(512)]
+    names = b''.join(bytes([1,65+i%26]) for i in range(257))
+    yield 'post-shuffled', sfnt([(b'post',post + pack('>513H',512,*ids) + names)])
+    # NameRecord, UTF-16BE recovery, Macintosh Roman and language tags.
+    strings = bytes.fromhex('d83dde42d8000041dc00d800ff') + bytes(range(256)) + 'en-GB'.encode('utf-16be')
+    records = [(3,10,1033,1,13,0),(1,0,0,2,256,13),(3,2,0xffff,3,7,0),(0,3,0,4,400,0)]
+    header = pack('>HHH',1,len(records),6+12*len(records)+10)
+    names = header+b''.join(pack('>6H',*record) for record in records)
+    names += pack('>5H',2,10,269,10,278)+strings
+    yield 'names-v1', sfnt([(b'name',names)])
+    yield 'names-v1-zero', sfnt([(b'name',pack('>4H',1,0,8,0))])
+    yield 'names-v1-short', sfnt([(b'name',names[:18])])
+    yield 'names-v1-tags', sfnt([(b'name',names[:60])])
+    yield 'names-invalid-offset', sfnt([(b'name',pack('>HHH',0,1,65535)+pack('>6H',3,1,1033,1,10,0))])
+    for path in sorted((ROOT/'fonts/fixtures').iterdir()):
+        if path.suffix in ('.otf','.ttf'):
+            yield path.name, path.read_bytes()
+
+
+
+def cmaps():
+    """Format-specific edge cases adapted from font-parse's cmap_tests.silk."""
+    def one(name, payload, platform=3, encoding=10, offset=12):
+        data = pack('>HHHHI',0,1,platform,encoding,offset) + payload
+        return 'cmap-'+name, sfnt([(b'cmap',data)])
+
+    yield one('null',b'',offset=0)
+    yield one('unknown',pack('>H',1),999)
+    yield one('outside',b'',offset=0xffffffff)
+    yield one('short',pack('>HH',12,0))
+    yield 'cmap-records-short', sfnt([(b'cmap',pack('>HH',0,1))])
+    yield one('0',pack('>HHH',0,262,2)+bytes(range(256)),1,0)
+    yield one('2',pack('>HHH',2,518,4)+bytes(range(256))*2)
+    yield one('4',pack('>20H',4,40,1,4,4,1,0,68,65535,0,65,65535,65535,1,4,0,1,0,3,4))
+    yield one('4-short',pack('>8H',4,16,1,12,4,1,0,68))
+    yield one('4-overlap',pack('>16H',4,32,1,4,4,1,0,67,69,0,65,66,2,4,0,0))
+    yield one('4-underflow',pack('>12H',4,24,1,2,2,0,0,65,0,65,1,1))
+    yield one('6',pack('>8H',6,16,42,65,3,21,0,65535))
+    yield one('6-truncated',pack('>6H',6,10,5,65,2,1))
+    yield one('8',pack('>HHII',8,3,8220,7)+bytes(range(256))*32+pack('>4I',1,32,36,1))
+    yield one('10',pack('>HHIIIIHHH',10,3,26,2,65536,3,9,10,11))
+    yield one('10-wrap',pack('>HHIIIIHHH',10,0,26,1,0xffffffff,3,9,10,11))
+    for f in (12,13):
+        yield one(str(f), pack('>HHIII',f,3,64,5,4)+pack('>12I',65,67,0,67,72,80,65536,65540,65534,1114111,0xffffffff,3))
+        yield one(f'{f}-truncated',pack('>HHIII',f,0,16,1,0xffffffff))
+    for f in (14,15):
+        a = pack('>HII',f,50,2)+bytes.fromhex('00fe0f')+pack('>II',32,40)+bytes.fromhex('00fe1000000000ffffffff')
+        a += pack('>I',1)+bytes.fromhex('00004101')+pack('>I',1)+bytes.fromhex('000043')+(7 if f==14 else 100001).to_bytes(f-12,'big')
+        yield one(str(f),a,0,5)
+        yield one(f'{f}-duplicates',pack('>HII',f,40,2)+2*(bytes.fromhex('00fe0f')+pack('>II',32,0))+pack('>I',1)+bytes.fromhex('00004102'),0,5)
+    shared = pack('>HH',0,4)
+    for platform, encoding in [(1,0),(3,1),(3,0),(3,10)]:
+        shared += pack('>HHI',platform,encoding,36)
+    shared += pack('>8H',6,16,42,65,3,21,0,65535)
+    yield 'cmap-dmap-shared', sfnt([(b'cmap',shared),(b'DMAP',shared)])
+
+
+CORE = re.compile(rb'^font\[\d+\]\.(?:head|maxp|MAXP|cmap|DMAP|hhea|HHEA|hmtx|HMTX|name|OS/2|post)\.')
+
+
+class Core:
+    """Expand v9 shared views to the independent records of format 2.
+
+    Graph nodes inside cmap subtables carry generated fields only. Their
+    handwritten mapping observations follow the node or ref separately.
+    """
+    def __init__(self):
+        self.data = bytearray(b'font-dump.version=2\ndump.scope=core-tables\n')
+        self.active = []
+        self.nodes = {}
+
+    def add(self, line):
+        key, value = line.split(b'=', 1)
+        if key.endswith(b'.mappingLanguage'):
+            self.active.clear()
+        while self.active and not key.startswith(self.active[-1][0]):
+            self.active.pop()
+        if key.endswith(b'.node'):
+            node = int(value)
+            if b'.encodingRecords[' not in key:
+                self.nodes.clear()
+                self.active.clear()
+                return
+            if node in self.nodes:
+                raise ValueError(f'reused node {node}')
+            self.nodes[node] = []
+            self.active.append((key[:-4],node))
+        elif key.endswith(b'.ref'):
+            for field in self.nodes[int(value)]:
+                self.append(key[:-3] + field)
+        else:
+            self.append(line)
+
+    def append(self, line):
+        for prefix, node in self.active:
+            self.nodes[node].append(line[len(prefix):])
+        self.data.extend(line)
+
+
+def profiles(reference, path):
+    with tempfile.TemporaryFile() as output:
+        subprocess.run([reference,path],stdout=output,check=True,timeout=120)
+        output.seek(0)
+        if output.readline() != b'font-dump.version=9\n' or output.readline() != b'dump.scope=all\n':
+            raise ValueError(f'{path.name}: expected Silk dump format 9')
+        directory = bytearray(b'font-dump.version=1\ndump.scope=directory\n')
+        metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
+        core = Core()
+        for line in output:
+            if not line.endswith(b'\n') or b'=traversal-limit' in line:
+                raise ValueError(f'{path.name}: incomplete Silk dump')
+            if DIRECTORY.match(line):
+                directory.extend(line)
+                metrics.extend(line)
+                core.add(line)
+            else:
+                if METRICS.match(line):
+                    metrics.extend(line)
+                if CORE.match(line):
+                    core.add(line)
+        if b'file.length=' not in directory:
+            raise ValueError(f'{path.name}: missing length')
+        return directory, metrics, core.data
+
+
+def build_reference(src, temp):
+    for pkg in ('modules/types','modules/parse','font-parse-test-harness'):
+        (temp/pkg).mkdir(parents=True)
+        shutil.copyfile(src/pkg/'silk.toml', temp/pkg/'silk.toml')
+        shutil.copytree(src/pkg/'src',temp/pkg/'src')
+    harness = temp/'font-parse-test-harness'
+    subprocess.run([os.environ.get('SILKC','silkc'),'build','--ignore-silk-version'],cwd=harness,check=True)
+    reference, = (harness/'build').glob('*/dev/font-parse-test-harness')
+    return reference
+
+
+def compare(args, temp):
+    reference = args.reference
+    if args.build_reference:
+        reference = build_reference(args.build_reference, temp)
+    tools = []
+    for backend in ('direct','llvm'):
+        exe = temp/backend
+        subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
+        for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
+            if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
+                raise ValueError(f'{backend}: unexpected CLI status for {arg}')
+        if Path('/dev/full').exists():
+            with open('/dev/full','wb') as full:
+                for arg in (__file__, '--help', '--version'):
+                    if subprocess.run([exe,arg],stdout=full,stderr=subprocess.PIPE,timeout=5).returncode != 2:
+                        raise ValueError(f'{backend}: write failure was not reported for {arg}')
+        tools.append(exe)
+    manifest = []
+    lines = [0,0,0]
+    for name, data in itertools.chain(containers(),cmaps(),tables()):
+        path = temp/name
+        path.write_bytes(data)
+        oracle = profiles(reference,path) if reference else None
+        for profile, flags in enumerate(([],['--metrics'],['--tables'])):
+            expected = oracle[profile] if oracle else None
+            for exe in tools:
+                result = subprocess.run([exe,*flags,path],stdout=subprocess.PIPE,check=True,timeout=30).stdout
+                if expected is None:
+                    expected = result
+                if result != expected:
+                    for i,(a,b) in enumerate(itertools.zip_longest(expected.splitlines(),result.splitlines()),1):
+                        if a != b:
+                            raise ValueError(f'{name} {flags} {exe.name} line {i}\nexpected {a!r}\nreceived {b!r}')
+                    raise ValueError(f'{name}: newline mismatch')
+            lines[profile] += expected.count(b'\n')
+            manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{("directory","metrics","tables")[profile]}\n')
+    hashes = ''.join(manifest)
+    if args.refresh:
+        GOLDEN.write_text(hashes)
+    elif hashes != GOLDEN.read_text():
+        raise ValueError('Projected dump hashes changed. Check with --reference or --build-reference.')
+    print(f'{len(manifest)//3} fixtures, {lines[0]} directory, {lines[1]} metrics and {lines[2]} core-table lines per backend, direct and LLVM passed')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--vel',default=os.environ.get('VEL','vel'))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')
+    group.add_argument('--build-reference',type=Path,metavar='FONTS',help='path to modules/lib/fonts')
+    parser.add_argument('--refresh',action='store_true',help='refresh projected hashes after exact Silk comparisons')
+    args = parser.parse_args()
+    if args.refresh and not (args.reference or args.build_reference):
+        parser.error('--refresh requires a Silk executable or source tree')
+    with tempfile.TemporaryDirectory(prefix='font-parse-') as tmp:
+        compare(args,Path(tmp))

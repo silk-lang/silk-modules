@@ -1,5 +1,7 @@
 # Loom for Vel
 
+[Source package mappings and test groups](PORTS.md)
+
 Use [Loom's static web backend](mod.vel) to generate HTML pages or fragments from ordinary Vel view functions. A generated page works with browser-native navigation, disclosure widgets, and form controls. The renderer runs on the build machine, with no browser script or Wasm runtime required.
 
 For a stateful application, [loom.runtime](runtime.vel) runs a typed model and message loop. [loom.dispatch](dispatch.vel) connects it to event paths supplied by a host. Opt into [DOM hydration](#dom-hydration) for browser adoption of a server-rendered view.
@@ -95,7 +97,7 @@ Register responses with `subs.port(name, token)`. On completion the host calls `
 
 [The window host](host.vel) requires the package build for the `window` dependency. Call `Host.make` with a driver, window ID and initial content size. Mount the model with the same time origin as the platform. For each event, call `headless` or `native`. The host filters window IDs and delivers resizes, scale changes, focus, appearance, menu actions, file drags and close requests. It advances timers and animation subscriptions on frame ticks and requests further frames while either remains active. A close subscription intercepts the request. The application owns the queue and closes the window when the returned `WindowTurn.close` is true.
 
-When `WindowTurn.frame` is true on X11, `host.present` renders SilkUI paint styles into a caller-owned pixel buffer and presents it. Supply styles indexed by node ID, including any text masks. Both adapters service clipboard requests and position the input method at the focused field. X11 updates the input context when its bounds or activation change. Dialogs, asynchronous engine threads and automatic conversion from HTML views to retained mutations remain open. Timers currently use frame cadence.
+When `WindowTurn.frame` is true on X11, `host.present` renders SilkUI paint styles into a caller-owned pixel buffer and presents it. Supply styles indexed by node ID, including any text masks. Both adapters service clipboard requests and position the input method at the focused field. X11 updates the input context when its bounds or activation change. Native dialogs, automatic startup of a split application thread and automatic conversion from HTML views to retained mutations remain open. Timers currently use frame cadence.
 
 Run the [window tests](host_tests.vel) from the repository root. The optional X11 test needs an unobscured disposable 24-bit X server such as Xvfb on the selected display. It reads back both the button and backdrop pixels, then exercises paste and cut with Japanese text.
 
@@ -105,11 +107,23 @@ vel run --target loom-host-tests --backend=llvm
 LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
 ```
 
+## Application scheduling and canvas frames
+
+[Background commands](compute.vel) run on a SilkUI work pool. Pass a pool handle, group ID, optional wake callback, owned input and worker function to `Compute<T>.start`. The worker should check its cancellation token during long operations. Consume the result once with `poll`. Dropping a task requests cancellation. A `Latest<T>` slot cancels a prior command when a replacement starts successfully. When `T` is the application's message type, `slot.deliver(&mut runtime)` runs the update on the application thread. [The command tests](compute_tests.vel) cover wakeups, delivery, replacement and cancellation before and after the worker finishes.
+
+Use [a split runtime](split.vel) to keep layout, editor state and presentation responsive while application updates block. `Link<M,V>.make` takes a shared allocator and an optional engine wake callback. On the application thread, mount a Loom runtime and pass it to `link.app.run` with a function that projects the model into an owned, transferable view snapshot. On the engine thread, send messages, ticks, geometry changes, port replies and close requests with `link.engine.send`. Call `poll` to apply the newest snapshot, handle the queued port requests in order and clear `requests` after consuming them. Use `schedule.hasPendingInput()` to track acknowledgements independently of frame demand. Call `schedule.layout()` after the requested frame. Close the engine and join the application thread on shutdown. [The two-thread test](split_tests.vel) types into an editor while the application is blocked. The host chooses how to apply snapshots to its tree and which controls use engine-owned state.
+
+[HostClock and HostPools](host_services.vel) let child applications share their parent's clock and pool handles. Mount the runtime at `clock.nowNanos()`. For animation, call `engine.tick(&clock)` on display refreshes while `schedule.flags.wantsFrames` is set. For timers, wait on the engine callback with `clock.waitReady(&waiter, schedule.nextDeadline())` and tick at the deadline. The engine allows one outstanding tick and coalesces missed periods. `HostClock.virtual(sync, now)` advances a shared mark for deterministic tests. A virtual wait consumes an already posted wake or advances immediately to its deadline. A wait without a deadline returns false when no wake is ready.
+
+[CanvasHost and CanvasPresenter](canvas.vel) share a mailbox across renderer and application threads. A `CanvasHost` can attach to a presenter after the application starts. Open a surface, then present an owned `Vec<u32>` of premultiplied RGBA pixels. Allocate transferred buffers with a thread-safe allocator that outlives all handles, jobs and retained frames. A newer frame replaces a pending frame for the same surface. Use `takeInto` to recycle a `TakenCanvases` batch and `apply` to update native canvas layers. For CPU composition, enable `keepLatest` before presenting and call `compose` to stretch, clip and blend the latest frame.
+
+[CanvasRasterizer](canvas_raster.vel) takes device-space graphics primitives. Change the revision key whenever content, scale or subpixel placement changes. Identical requests skip copying. With the default delay the last revision becomes eligible after 250 ms without changes. Schedule `poll` at `nextDue()` and on worker wakeups. Removing or replacing a surface cancels stale work. [The tests](canvas_tests.vel) check coalescing, late attachment, closing, pixel agreement with native layers and a grid of 800 commands. These CPU paths require explicit host calls. Texture resources, shared GPU surfaces, synchronization fences and automatic canvas mutation dispatch remain open.
+
 ## Managed native images
 
 Use [`loom.images`](images.vel) or the `loomImages` package alias. `Images.make(sync)` accepts a thread-safe allocator that must outlive the queue. Enqueue a resource ID with `file` or `url` for PNG and JPEG, or use `fileIcon` and `urlIcon` with a square SVG size. Call `poll()` in the host loop while `pending()` is true. When it returns true a resource changed state. Assign a loaded `image(id)` directly to a SilkUI paint style. The pixels are borrowed until the next queue mutation. [Native Album](guide/native/album.vel) shares the same pixels between thumbnails and the full-size view.
 
-Up to two workers run concurrently. Cancellation, replacement and release invalidate in-flight results. A replacement keeps the old pixels visible until a successful decode. `release(id)` frees them immediately. Missing files, transport errors, HTTP status failures, malformed data, oversized resources and worker startup failures have distinct errors. The queue caps encoded input at 16 MiB and decoded images at 16,777,216 pixels. HTTP uses 15-second I/O timeouts and up to five same-origin redirects. For HTTPS import [`loom.images_https`](images_https.vel), assign `images.secure = images_https.get` and link with `-lssl -lcrypto`. Standard library DNS and in-progress I/O can delay worker shutdown. A cancelled worker checks for cancellation before decoding and its result is discarded. Automatic GPU tile release, shared worker pools and web-font requests remain open.
+By default the queue starts a pool of two workers on demand. To reuse an existing pool and wake the host on completion, use `Images.pooled(&pool, group, wake)`. Up to two requests run concurrently. Cancellation, replacement and release invalidate in-flight results. A replacement keeps the old pixels visible until a successful decode. `release(id)` frees them immediately. Missing files, transport errors, HTTP status failures, malformed data, oversized resources and worker startup failures have distinct errors. The queue caps encoded input at 16 MiB and decoded images at 16,777,216 pixels. HTTP uses 15-second I/O timeouts and up to five same-origin redirects. For HTTPS import [`loom.images_https`](images_https.vel), assign `images.secure = images_https.get` and link with `-lssl -lcrypto`. Standard library DNS and in-progress I/O can delay worker shutdown. A cancelled worker checks for cancellation before decoding and its result is discarded. Automatic GPU tile release and web-font requests remain open.
 
 ```sh
 vel run --target loom-images-tests --backend=direct -O3
@@ -158,6 +172,9 @@ a browser DOM, on a browser canvas and in an X11 window. The DOM target
 supports the original page and worker entry points, SSR adoption, event
 dispatch, frame and timer scheduling, history, virtual reports and ports.
 The canvas and native versions share a retained SilkUI tree and CSS assets.
+The [DOM demo](wasm/feed.vel) mounts an accessible feed of 100,000
+variable-height messages. See the [Wasm commands](wasm/README.md#virtual-message-list)
+for both main-thread and worker checks.
 
 The separate [examples package](examples/README.md) runs the interactive
 component gallery, all 15 Showcase cases, Counter and Todo. Run
@@ -171,7 +188,7 @@ comparison against all four upstream Gallery PNGs. The same package includes the
 
 For terminal emulation, see the optional [Ghostty packages](../ghostty/README.md)
 and [Loom adapter](ghostty.vel). They include the native PTY and X11 demo,
-a standalone shell model for the web and a static HTML view.
+an [interactive browser shell](wasm/README.md#ghostty-terminal) and a static HTML view.
 
 ## L0 scheduling
 
@@ -190,14 +207,32 @@ providers. A full context contains a disk and telemetry. Narrow it to a
 disk-only child, fork an editor with the same disk, or drop all services
 for pure work. `ServiceCx.run` executes inline and queues the mapped result.
 The [tests](services_tests.vel) use both upstream disk providers, a shared
-read counter and a pure leaf. Dynamic disk substitution and two-hop
-narrowing are supported directly in Vel. Silk effect-row polymorphism and
-suspending jobs have no equivalent in this probe.
+read counter and a pure leaf. The [erased provider](neg/erased_service.vel) and [two-hop narrowing](neg/service_row_narrow_2hop.vel)
+probes are valid Vel programs. [The open service tail](neg/service_row_poly_tail.vel)
+executes a pure step with two different contexts and runs disk work
+without exposing the other services to the job. The extra capabilities
+are explicit generic parameters. Implicit Silk effect-row inference
+and suspending jobs have no equivalent in this probe.
 
 From the repository root, `sh loom/neg/check` runs the positive scenarios
 and requires the expected compiler diagnostics for private struct fields,
 private variant fields, telemetry from a disk-only scope and disk access
 from an empty scope. Set `VEL` to override the compiler path.
+
+## Restarting a development session
+
+[Keeper](keeper.vel) saves an application's inspector model, logical window size and [tree state](keeper_tests.vel) in the upstream JSON format. For [Notes](notes_app.vel), opt in at build time and set a trusted local file path. A keep file includes unsaved text in plain JSON. This example uses a private temporary directory.
+
+```sh
+export SILKUI_KEEP="$(mktemp -d)/notes.json"
+vel run --target loom-notes --cfg loomKeep
+```
+
+Restart with the same environment to load the previous session. When there is no keep file, `SILKUI_STATE` can name a state file from `silk-ui.save`. With only `SILKUI_STATE`, the file is read once and never overwritten. Builds without `--cfg loomKeep` ignore both variables. Saving an inspector model is limited to 256 KiB. Notes marks restored text as modified if it differs from the initial document. The inspector server stays off unless separately enabled.
+
+For another application, call `Keeper.fromEnvironment`, apply `size()` before opening the window and call `apply` after mounting the runtime with the same typed restore callback used for inspection. Attach a journal when keeping state. After layout call `resized` and `tree.track`, and request another frame when `track` returns true or `tree.restoring()` is true. Otherwise call `saveRuntime`. It reuses the latest recorded model and skips writes for unchanged state. Alternatively, `save(sequence, modelJson)` takes pre-serialized JSON and a sequence number that changes with the model. Writes use atomic replacement.
+
+Tree paths refer to child positions, so they survive changes in numeric node IDs. The second layout restores focus once. Scroll restoration retries for up to 120 turns while styles and content load. The caller handles any app-specific scroll state outside the tree, such as the Notes text page. Field-level migration of arbitrary model types still needs an application callback.
 
 ## Program inspection
 
@@ -311,4 +346,4 @@ This interface uses typed sibling lists. The parent still routes events to child
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol, remaining DevTools panels and browser Ghostty deployment remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic model migration and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol and remaining DevTools panels remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.

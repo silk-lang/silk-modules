@@ -34,7 +34,7 @@ native="$PWD/.vel-cache/out/silkjs-native"
 sh native_tests.sh
 ~~~
 
-The native executable adds [an in-process inspector](../silkjs_inspector/) with a limited VM module, [WAMR](../silkjs_wamr/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations against Node and exercising SQLite and WebAssembly alongside HTTP callbacks.
+The native executable adds [an in-process inspector](../silkjs_inspector/) with a limited VM module, [WAMR](../silkjs_wamr/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset, [TLS contexts and memory sessions](../silkjs_tls/), and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations and TLS context diagnostics against Node and exercising SQLite and WebAssembly alongside HTTP callbacks. The TLS pair tests require the openssl command to create temporary certificates. They open no sockets.
 
 The native loader uses [a separate parser VM](typescript.vel) without file, environment or SQLite access. It instantiates Amaro only when needed and reuses it across the module graph, then releases it before application code runs. The public stripTypeScriptTypes API has its own lazily initialized parser in the application realm. Embedders can configure a TypeParser, pass it to Runtime.buildWithParser and release it after compilation.
 
@@ -115,23 +115,23 @@ vel run --target silkjs-image
 vel run --target silkjs-image -- --check
 ```
 
-[bench.py](bench.py) builds three optimized configurations, checks the output of each command, then reports median elapsed and child CPU time for separate processes. The source configuration recompiles the bootstrap and uses linear property searches. The image configuration restores the bootstrap and keeps linear searches. The default configuration also caches property indices on larger objects. The benchmark warms each configuration and rotates its position each round. The optional runtime tests directory must contain the trusted upstream codec fixture.
+[bench.py](bench.py) builds three optimized configurations, checks the output of each command, then reports median elapsed and child CPU time for separate processes. The source configuration recompiles the bootstrap and uses linear property searches. The image configuration restores the bootstrap and keeps linear searches. The default configuration also caches indices for named properties. The benchmark warms each configuration and rotates its position each round. The optional runtime tests directory must contain the trusted upstream codec fixture.
 
 ```sh
 VEL=/absolute/path/to/vel python3 bench.py --trials 15 --runtime-tests ../../modules/silkjs/modules/runtime/tests
 ```
 
-The following Linux x86-64 medians compare the source and default builds over fifteen alternating rounds at -O3. Times include process startup. Other jobs shared the machine. CPU time fell in all cases. Elapsed time rose in the direct codec test. The two configurations use the same Vel interpreter. See [the React comparison](../silkjs_react/README.md#comparison-with-silk) for measurements against the original Silk engine.
+The following Linux x86-64 medians compare the source and default builds over fifteen alternating rounds at -O3. Times include process startup. Other jobs shared the machine. The two configurations use the same Vel interpreter. See [the React comparison](../silkjs_react/README.md#comparison-with-silk) for measurements against the original Silk engine.
 
 | Workload | Direct CPU ms | Direct elapsed ms | LLVM CPU ms | LLVM elapsed ms |
 | --- | --- | --- | --- | --- |
-| Startup | 10.65 → 7.97 | 11.02 → 8.69 | 8.90 → 7.50 | 10.19 → 8.20 |
-| Buffer | 10.16 → 8.40 | 11.08 → 8.83 | 9.21 → 7.30 | 20.74 → 14.32 |
-| 40,000 property reads | 40.16 → 22.47 | 68.55 → 41.54 | 34.95 → 16.91 | 56.38 → 19.55 |
-| 20,000 array reads | 23.16 → 19.61 | 60.70 → 57.12 | 16.96 → 15.22 | 52.71 → 30.10 |
-| Upstream codecs | 113.58 → 104.42 | 246.77 → 257.95 | 90.94 → 83.30 | 231.73 → 208.71 |
+| Startup | 6.83 → 5.26 | 10.72 → 13.14 | 9.14 → 7.01 | 22.60 → 14.15 |
+| Buffer | 10.07 → 7.59 | 10.97 → 8.38 | 9.53 → 7.29 | 20.77 → 14.04 |
+| 40,000 property reads | 24.33 → 10.15 | 26.20 → 10.84 | 33.08 → 13.95 | 92.57 → 42.81 |
+| 20,000 array reads | 19.18 → 17.23 | 42.64 → 43.98 | 16.25 → 14.00 | 69.81 → 61.51 |
+| Upstream codecs | 107.70 → 99.48 | 146.06 → 138.82 | 85.75 → 76.46 | 308.68 → 310.24 |
 
-The direct executable grew from 2,714,248 to 2,788,176 bytes and the LLVM executable from 1,280,888 to 1,354,616 bytes. The field cache uses 1 KiB per VM. Lookups recheck the key at every hinted index, including after deletion and redefinition.
+The direct executable grew from 2,721,416 to 2,787,152 bytes and the LLVM executable from 1,281,304 to 1,346,840 bytes. The field cache uses 1 KiB per VM. Lookups recheck the key at every hinted index, including after deletion and redefinition.
 
 ## Validation
 

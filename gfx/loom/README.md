@@ -72,8 +72,27 @@ supports 24 point lights and eight combined text, SVG and path slots.
 Text uses one loaded face, weight, depth and bevel. SVG uses secure static
 geometry and one material. The engine's shadow and post filters apply.
 
-These runners drive a supplied host. Native window creation, generic
-async component jobs, the hybrid studio, shader compilation, custom prism
+## Desktop launcher
+
+Run `vel task graphics prepare` once on x86-64 Linux. With a Vulkan driver
+and an X11 display, run `vel task graphics demo` followed by a mode name.
+
+* `hybrid` opens the orbit scene with mood and finish swatches at top left.
+* `fullscreen` fills the window with the animated scene.
+* `viewer` starts the same model at rest with a matte finish.
+* `spatial` puts a clickable decimal counter on a tilted mesh.
+* `poster` cycles the ink palette when clicked.
+
+Drag to orbit and scroll to zoom in the first three modes. Click the
+torus to toggle motion, press C to cycle mood, M to toggle finish and
+Escape to quit. The X11 launcher presents CPU readbacks and reuses the
+last rendered frame when idle. `vel task graphics demo-smoke both` exercises
+all modes on private Xvfb displays, checks both frames against the window
+and verifies the spatial counter advances after a synthetic click.
+
+The launcher adapts the hybrid controls, viewer and spatial card. The
+full studio panels, generic hosted UI planes, viewer hover styling,
+generic async component jobs, shader compilation, custom prism
 shading, hosted 2D trees and their timers, feedback and keyboard focus
 remain open. UI planes currently participate in picking only. UI text
 uses the same font path as 3D text. The text-overlay, SVG surface,

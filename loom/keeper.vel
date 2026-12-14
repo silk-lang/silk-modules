@@ -1,0 +1,283 @@
+// Adapted from loom/window/src/keeper.silk. The model uses the same
+// serializer and restoration callback as a Loom inspector session.
+import loom.runtime { Runtime, Error }
+import silkui { Tree, Node, NONE, Status }
+import window { Size }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.env
+import std.fs
+import std.json { JsonDoc, JsonId, JsonKind, JsonBufWriter, writeJsonFloat }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.num { f32IsFinite, f32ToBits, f64IsFinite }
+
+pub const VARIABLE: str = "SILKUI_KEEP";
+pub const STATE_VARIABLE: str = "SILKUI_STATE";
+pub const GIVE_UP: u32 = 120;
+
+fn digestOf(tree: &Tree) -> u64 {
+  hash := (u64)(2166136261U ^ tree.focused());
+  for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+    n := match tree.view(id) { .Some(v) => v, .None => { break; } };
+    if (n.scroll.x == 0 && n.scroll.y == 0) continue;
+    hash = ((hash ^ (u64)id) * 16777619) & 4294967295ULL;
+    hash = ((hash ^ (u64)f32ToBits(n.scroll.x)) * 16777619) & 4294967295ULL;
+    hash = ((hash ^ (u64)f32ToBits(n.scroll.y)) * 16777619) & 4294967295ULL;
+  }
+  return hash;
+}
+fn number(out: &mut ByteBuf, n: f64) -> Result<bool, AllocError> {
+  if (n >= 0 && n <= 4294967295.0 && n == (f64)(u32)n) return out.pushU64((u64)n);
+  w := JsonBufWriter.new(out);
+  return match writeJsonFloat(&mut w, n) { .Ok(ok) => .Ok(ok), .Err(_) => .Err(.OutOfMemory) };
+}
+// The saved path counts siblings from the root, never temporary slot ids.
+fn place(tree: &Tree, id: u32, steps: &mut Vec<u32>, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  steps.clear();
+  at := id;
+  while (at != tree.root()) {
+    node := match tree.view(at) { .Some(v) => v, .None => { return .Err(.InvalidLayout); } };
+    prev := node.prev;
+    i: u32 = 0;
+    while (prev != NONE) {
+      prev = match tree.view(prev) { .Some(n) => n.prev, .None => { return .Err(.InvalidLayout); } };
+      i++;
+    }
+    try steps.push(i);
+    at = node.parent;
+  }
+  for (i := steps.len(); i > 0; i--) {
+    try out.push(44);
+    try out.pushU64((u64)steps.asSlice()[i - 1]);
+  }
+  return .Ok(true);
+}
+pub fn stateOf(a: AllocRef, tree: &Tree) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  steps := Vec<u32>.new(a);
+  try out.pushStr("{\"focus\":[");
+  if (tree.focused() != NONE) {
+    try out.push(48);
+    try place(tree, tree.focused(), &mut steps, &mut out);
+  }
+  try out.pushStr("],\"scroll\":[");
+  first := true;
+  for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+    n := match tree.view(id) { .Some(v) => v, .None => { break; } };
+    if (n.scroll.x == 0 && n.scroll.y == 0) continue;
+    if (!first) try out.push(44);
+    first = false;
+    try out.push(91);
+    try number(&mut out, (f64)n.scroll.x);
+    try out.push(44);
+    try number(&mut out, (f64)n.scroll.y);
+    try place(tree, id, &mut steps, &mut out);
+    try out.push(93);
+  }
+  try out.pushStr("]}");
+  return .Ok(out);
+}
+fn slotAt(tree: &Tree, d: &JsonDoc, entry: JsonId, from: usize) -> u32 {
+  if (d.arrayLen(entry) < from) return NONE;
+  items := d.entries(entry);
+  id := tree.root();
+  i: usize = 0;
+  while (true) {
+    item := match items.next() { .Some(e) => e, .None => { break; } };
+    i++;
+    if (i <= from) continue;
+    step := match d.asU64(item.val) { .Some(n) => n, .None => { return NONE; } };
+    id = match tree.view(id) { .Some(n) => n.first, .None => { return NONE; } };
+    while (step > 0 && id != NONE) {
+      id = match tree.view(id) { .Some(n) => n.next, .None => { return NONE; } };
+      step--;
+    }
+    if (id == NONE) return NONE;
+  }
+  return id;
+}
+fn offset(d: &JsonDoc, entry: JsonId, index: usize) -> f32 {
+  key := match d.arrayGet(entry, index) { .Some(k) => k, .None => { return 0; } };
+  v := match d.asF64(key) { .Some(n) => (f32)n, .None => 0.0f };
+  return f32IsFinite(v) && v > 0 ? v : 0;
+}
+fn putBack(t: &mut Tree, d: &JsonDoc, focus: bool) -> bool {
+  complete := true;
+  if let .Some(list) = d.get(d.root(), "scroll") {
+    entries := d.entries(list);
+    while (true) {
+      entry := match entries.next() { .Some(e) => e.val, .None => { break; } };
+      id := slotAt(t, d, entry, 2);
+      if (id == NONE) continue;
+      x := offset(d, entry, 0);
+      y := offset(d, entry, 1);
+      if (t.scrollTo(id, x, y) != Status.Ok) continue;
+      if let .Some(n) = t.view(id) {
+        if (n.scroll.x != x || n.scroll.y != y) complete = false;
+      }
+    }
+  }
+  if (focus) {
+    if let .Some(path) = d.get(d.root(), "focus") {
+      id := slotAt(t, d, path, 1);
+      if (id != NONE) _ := t.focus(id);
+    }
+  }
+  return complete;
+}
+
+pub owned struct TreeKeeper {
+  a: AllocRef, enabled: bool, pending: Option<JsonDoc>, tries: u32, initialized: bool,
+  pub digest: u64, pub json: ByteBuf,
+}
+impl TreeKeeper {
+  pub fn make(a: AllocRef, enabled: bool) -> Self {
+    k: Self = {
+      .a = a, .enabled = enabled, .pending = Option<JsonDoc>.None, .json = ByteBuf.new(a)
+    };
+    return k;
+  }
+  pub fn restore(self: &mut Self, source: str) -> bool {
+    d := match JsonDoc.parse(self.a, source) { .Ok(value) => value, .Err(_) => { return false; } };
+    if (d.kind(d.root()) != JsonKind.Object) return false;
+    self.pending = .Some(d);
+    self.tries = 0;
+    self.initialized = false;
+    return true;
+  }
+  pub fn restoring(self: &Self) -> bool { return match &self.pending { .Some(_) => true, .None => false }; }
+  pub fn track(self: &mut Self, tree: &mut Tree) -> Result<bool, AllocError> {
+    if (!self.enabled || !tree.ready()) return .Ok(false);
+    if let .Some(d) = &self.pending {
+      self.tries++;
+      if (self.tries == 1) return .Ok(false);
+      if (putBack(tree, d, self.tries == 2) || self.tries > GIVE_UP) self.pending = .None;
+      return .Ok(true);
+    }
+    digest := digestOf(tree);
+    if (!self.initialized || digest != self.digest) {
+      self.json = try stateOf(self.a, tree);
+      self.digest = digest;
+      self.initialized = true;
+    }
+    return .Ok(false);
+  }
+}
+
+pub owned struct Keeper {
+  a: AllocRef, path: ByteBuf, pending: Option<JsonDoc>, width: f64, height: f64, pub tree: TreeKeeper,
+  savedWidth: f64, savedHeight: f64, savedDigest: u64, savedSeq: u64, last: ByteBuf, scratch: ByteBuf,
+}
+impl Keeper {
+  pub fn off(a: AllocRef) -> Self {
+    k: Self = {
+      .a = a, .path = ByteBuf.new(a), .pending = Option<JsonDoc>.None, .tree = TreeKeeper.make(a, false),
+      .last = ByteBuf.new(a), .scratch = ByteBuf.new(a)
+    };
+    return k;
+  }
+  pub fn at(a: AllocRef, path: str) -> Result<Self, AllocError> {
+    k := Self.off(a);
+    try k.path.pushStr(path);
+    k.tree.enabled = path.len != 0;
+    return .Ok(k);
+  }
+  pub fn on(self: &Self) -> bool { return !self.path.isEmpty(); }
+  pub fn fromEnvironment(a: AllocRef) -> Result<Self, AllocError> {
+    static if (Build.cfg("loomKeep")) {
+      path := match env.get(a, VARIABLE) {
+        .Ok(v) => match v { .Some(p) => p, .None => ByteBuf.new(a) }, .Err(_) => ByteBuf.new(a)
+      };
+      fallback := match env.get(a, STATE_VARIABLE) {
+        .Ok(v) => match v { .Some(p) => p, .None => ByteBuf.new(a) }, .Err(_) => ByteBuf.new(a)
+      };
+      k := try Self.at(a, path.asStr());
+      try k.load(fallback.asStr());
+      return .Ok(k);
+    } else { return .Ok(Self.off(a)); }
+  }
+  pub fn load(self: &mut Self, fallback: str) -> Result<bool, AllocError> {
+    data := ByteBuf.new(self.a);
+    kept := false;
+    if (self.on()) {
+      if let .Ok(bytes) = fs.readFile(self.a, self.path.asStr()) {
+        data = bytes;
+        kept = true;
+      }
+    }
+    if (!kept) {
+      if (fallback.len == 0) return .Ok(false);
+      data = match fs.readFile(self.a, fallback) { .Ok(b) => b, .Err(_) => { return .Ok(false); } };
+    }
+    d := match JsonDoc.parse(self.a, data.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+    if (kept) {
+      if let .Some(w) = d.get(d.root(), "window") {
+        width := match d.getF64(w, "width") { .Some(v) => v, .None => 0.0 };
+        height := match d.getF64(w, "height") { .Some(v) => v, .None => 0.0 };
+        self.resized(width, height);
+      }
+      if let .Some(t) = d.get(d.root(), "tree") {
+        self.scratch.clear();
+        if let .Ok(_) = d.stringify(t, &mut self.scratch) { _ := self.tree.restore(self.scratch.asStr()); }
+      }
+    }
+    self.pending = .Some(d);
+    return .Ok(true);
+  }
+  pub fn apply<A, M>(self: &mut Self, rt: &mut Runtime<A, M>, restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>) -> Result<bool, Error> {
+    d := match ops.take<JsonDoc>(&mut self.pending) { .Some(v) => v, .None => { return .Ok(false); } };
+    key := match d.get(d.root(), "model") { .Some(k) => k, .None => { return .Ok(false); } };
+    state := match restore(&d, key, rt.model()) { .Some(v) => v, .None => { return .Ok(false); } };
+    return rt.restore(state, "restart");
+  }
+  pub fn size(self: &Self) -> Option<Size> {
+    if (self.width <= 0 || self.height <= 0) return .None;
+    s: Size = { self.width, self.height };
+    return .Some(s);
+  }
+  pub fn resized(self: &mut Self, w: f64, h: f64) {
+    if (w > 0 && h > 0 && f64IsFinite(w) && f64IsFinite(h)) {
+      self.width = w;
+      self.height = h;
+    }
+  }
+  pub fn saveRuntime<A, M>(self: &mut Self, rt: &Runtime<A, M>) -> Result<bool, AllocError> {
+    if (!self.on() || self.tree.restoring()) return .Ok(false);
+    journal := match rt.journal() { .Some(j) => j, .None => { return .Ok(false); } };
+    if (journal.len() == 0) return .Ok(false);
+    step := journal.at(journal.len() - 1);
+    if (step.saved.isEmpty()) return .Ok(false);
+    return self.save(step.seq, step.saved.asStr());
+  }
+  pub fn save(self: &mut Self, seq: u64, modelJson: str) -> Result<bool, AllocError> {
+    if (!self.on() || self.tree.restoring() || modelJson.len == 0) return .Ok(false);
+    if (seq == self.savedSeq && self.width == self.savedWidth && self.height == self.savedHeight &&
+      self.tree.digest == self.savedDigest && !self.last.isEmpty()) return .Ok(false);
+    out := &mut self.scratch;
+    out.clear();
+    try out.pushStr("{\"window\":{\"width\":");
+    try number(out, self.width);
+    try out.pushStr(",\"height\":");
+    try number(out, self.height);
+    try out.push(125);
+    if (!self.tree.json.isEmpty()) {
+      try out.pushStr(",\"tree\":");
+      try out.pushStr(self.tree.json.asStr());
+    }
+    try out.pushStr(",\"model\":");
+    try out.pushStr(modelJson);
+    try out.push(125);
+    changed := !self.last.eqStr(out.asStr());
+    if (changed) {
+      if let .Err(_) = fs.writeFileAtomic(self.a, self.path.asStr(), out.asBytes()) { return .Ok(false); }
+      ops.swap<ByteBuf>(&mut self.last, &mut self.scratch);
+    }
+    self.savedSeq = seq;
+    self.savedDigest = self.tree.digest;
+    self.savedWidth = self.width;
+    self.savedHeight = self.height;
+    return .Ok(changed);
+  }
+}

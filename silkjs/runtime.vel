@@ -12,7 +12,6 @@ import chars { digit, point }
 import utf8 { encode }
 import std.hash { splitmix64 }
 import std.math
-import std.random
 import std.num { f64ToBits, f64IsFinite, f64IsNan }
 import std.text { eq, findStr, trimAscii }
 import modules as linker { LinkError }
@@ -21,12 +20,37 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
+// Available in libc (including WASI Preview 1) and provided by the
+// freestanding host. Avoid pulling filesystem APIs into the engine.
+extern fn getentropy(buf: *void, len: usize) -> i32;
+
 pub enum RuntimeError : u8 { None, OutOfMemory, Unsupported, Exception, TypeError, ReferenceError, RangeError, Limit, Invalid, SyntaxError, Terminated }
 
 const ITERATOR: u32 = NO_NODE - 1;
-// Most data properties have no accessors. Use 1-based function handles
-// for the optional methods instead of two full tagged values per property.
-struct Field { key: Value, value: Value, getter: u32, setter: u32, readOnly: bool, permanent: bool, hidden: bool }
+// A property is either a data cell or a pair of one-based function
+// handles. Accessor handles share the inactive Value payload. The only
+// property key carrying a number is a private name, whose brand is a u32.
+struct Field {
+  tag: Tag, readOnly: bool, permanent: bool, hidden: bool, id: u32, brand: u32,
+  accessor: bool, value: Value,
+}
+
+impl Field {
+  fn key(self: &Self) -> Value {
+    k: Value = { self.tag, self.id, (f64)self.brand };
+    return k;
+  }
+  fn data(self: &Self) -> Value { return self.accessor ? undefined() : self.value; }
+  fn getter(self: &Self) -> u32 { return self.accessor ? self.value.id : 0; }
+  fn setter(self: &Self) -> u32 { return self.accessor ? (u32)self.value.number : 0; }
+  fn methods(self: &mut Self, get: u32, set: u32) {
+    self.accessor = true;
+    self.readOnly = true;
+    self.value.tag = .Undefined;
+    self.value.id = get;
+    self.value.number = (f64)set;
+  }
+}
 
 fn accessorValue(handle: u32) -> Value {
   return handle == 0 ? undefined() : item(.Function,handle-1);
@@ -70,6 +94,7 @@ owned struct Object {
   proto: Value,
   constructor: Value,
   namespace: bool,
+  hint: u8,
   home: Value,
   classBody: Value,
   proxy: Value,
@@ -229,7 +254,8 @@ impl VM {
     if (release == nullptr || (bytes == nullptr && len > 0)) return .Ok(false);
     empty := ByteBuf.new(self.a);
     if (!(try self.initBuffer(obj, empty, len, false))) return .Ok(false);
-    index := self.stores.len() - 1;
+    // initBuffer may recycle a non-final slot after a collection.
+    index := self.objects.asSlice()[obj.id].storage - 1;
     store := &mut self.stores.asMutSlice()[index];
     store.external = bytes;
     store.context = ctx;
@@ -380,16 +406,16 @@ impl VM {
       // Common keys such as a builtin method repeat across thousands of
       // calls. Remember a possible index only. Check the actual key on every
       // hit so deletes, redefinitions and collisions need no invalidation.
-      if (key.tag == .String && fields.len >= 8) {
+      if (key.tag == .String) {
         // A missing bit proves absence. Deletion leaves a harmless stale
         // bit. Key-based hints can serve objects with the same layout.
         if ((self.objects.asSlice()[obj.id].names & (1ULL << (key.id & 63))) == 0) return fields.len;
         slot := key.id & 255;
         index := self.fieldHints[slot];
-        if (index < fields.len && fields[index].key.tag == .String && fields[index].key.id == key.id)
+        if (index < fields.len && fields[index].tag == .String && fields[index].id == key.id)
           return index;
         for (i: usize = 0; i < fields.len; i++) {
-          if (fields[i].key.tag != .String || fields[i].key.id != key.id) continue;
+          if (fields[i].tag != .String || fields[i].id != key.id) continue;
           self.fieldHints[slot] = (u32)i;
           return i;
         }
@@ -398,7 +424,7 @@ impl VM {
         return fields.len;
       }
     }
-    for (i: usize = 0; i < fields.len; i++) if (same(fields[i].key, key)) return i;
+    for (i: usize = 0; i < fields.len; i++) if (same(fields[i].key(), key)) return i;
     return fields.len;
   }
   pub fn string(self: &mut Self, s: str) -> Result<Value, AllocError> { return self.program.strings.string(s); }
@@ -570,9 +596,9 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
     comma := false;
     for (i: usize = 0; i < fields.len; i++) {
       f := fields[i];
-      if (f.hidden || f.key.tag != .String || f.value.tag == .Undefined || f.value.tag == .Function || f.value.tag == .Symbol) continue;
+      if (f.hidden || f.tag != .String || f.value.tag == .Undefined || f.value.tag == .Function || f.value.tag == .Symbol) continue;
       if (comma) try out.push(44);
-      try quote(out, vm.program.strings.text(f.key.id));
+      try quote(out, vm.program.strings.text(f.id));
       try out.push(58);
       try append(vm, out, f.value, true, level + 1);
       comma = true;
@@ -642,7 +668,7 @@ fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
     if (key.tag == .String && vm.name(key, "length")) return .Ok(true);
   }
   if (!reference(obj)) return .Ok(false);
-  if (key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
+  if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
   return .Ok(vm.field(obj, key) < vm.objects.asSlice()[obj.id].fields.len());
 }
 
@@ -745,6 +771,21 @@ fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError>
 }
 
 fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Result<bool, AllocError> {
+  static if (!Build.cfg("silkjsLinearFields")) {
+    if (mode == 0 && obj.tag == .Object && key.tag == .String) {
+      object := &mut vm.objects.asMutSlice()[obj.id];
+      if (!object.frozen && !object.namespace && object.storage == 0 && object.proxy.tag != .Object) {
+        index := vm.fieldHints[key.id & 255];
+        if (index < object.fields.len()) {
+          field := &mut object.fields.asMutSlice()[index];
+          if (field.tag == .String && field.id == key.id && !field.accessor && !field.readOnly) {
+            field.value = value;
+            return .Ok(true);
+          }
+        }
+      }
+    }
+  }
   if (obj.tag == .Pattern && key.tag == .String && vm.name(key,"lastIndex")) {
     n := vm.num(value);
     vm.objects.asMutSlice()[obj.id].mapped = n >= 0.0 && n < 4294967295.0 ? (usize)n : 0;
@@ -785,7 +826,7 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
       return .Ok(true);
     }
   }
-  if (key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
+  if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
   idx := vm.field(obj, key);
   if (key.tag == .Private && (mode & 16384) == 0 && idx == vm.objects.asSlice()[obj.id].fields.len()) {
     if (vm.objects.asSlice()[obj.id].home.tag == .Function && key.number == (f64)vm.objects.asSlice()[obj.id].home.id) {
@@ -793,7 +834,7 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
       if (reference(proto)) {
         pos := vm.field(proto, key);
         if (pos < vm.objects.asSlice()[proto.id].fields.len()) {
-          setter := accessorValue(vm.objects.asSlice()[proto.id].fields.asSlice()[pos].setter);
+          setter := accessorValue(vm.objects.asSlice()[proto.id].fields.asSlice()[pos].setter());
           if (setter.tag == .Function) {
             start := vm.stack.len();
             try vm.stack.push(value);
@@ -818,14 +859,14 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
         pos := vm.field(proto, key);
         if (pos < vm.objects.asSlice()[proto.id].fields.len()) {
           inherited := vm.objects.asSlice()[proto.id].fields.asSlice()[pos];
-          if (inherited.setter != 0) {
+          if (inherited.setter() != 0) {
             start := vm.stack.len();
             try vm.stack.push(value);
-            try invoke(vm, accessorValue(inherited.setter), obj, start, 1, false);
+            try invoke(vm, accessorValue(inherited.setter()), obj, start, 1, false);
             vm.stack.truncate(start);
             return .Ok(true);
           }
-          if (inherited.readOnly || inherited.getter != 0) {
+          if (inherited.readOnly || inherited.getter() != 0) {
             if (vm.strict) vm.fail(.TypeError);
             return .Ok(false);
           }
@@ -834,20 +875,23 @@ fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Resul
         proto = vm.objects.asSlice()[proto.id].proto;
       }
     }
-    f: Field = { .key = key };
+    f: Field = { .tag = key.tag, .id = key.id, .brand = key.tag == .Private ? (u32)key.number : 0 };
     if (key.tag == .String) vm.objects.asMutSlice()[obj.id].names |= 1ULL << (key.id & 63);
-    try vm.objects.asMutSlice()[obj.id].fields.push(f);
+    if ((mode & (i32)ast.GETTER) != 0) f.methods(value.id+1, 0);
+    else if ((mode & (i32)ast.SETTER) != 0) f.methods(0, value.id+1);
+    else f.value = value;
+    return vm.objects.asMutSlice()[obj.id].fields.push(f);
   }
   field := vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
-  if ((mode & (i32)ast.GETTER) != 0) field.getter = value.id+1;
-  else if ((mode & (i32)ast.SETTER) != 0) field.setter = value.id+1;
-  else if (field.setter != 0) {
+  if ((mode & (i32)ast.GETTER) != 0) { previous := field.setter(); field.methods(value.id+1,previous); }
+  else if ((mode & (i32)ast.SETTER) != 0) { previous := field.getter(); field.methods(previous,value.id+1); }
+  else if (field.setter() != 0) {
     base := vm.stack.len();
     try vm.stack.push(value);
-    try invoke(vm, accessorValue(field.setter), obj, base, 1, false);
+    try invoke(vm, accessorValue(field.setter()), obj, base, 1, false);
     vm.stack.truncate(base);
     return .Ok(true);
-  } else if (field.readOnly || field.getter != 0) {
+  } else if (field.readOnly || field.getter() != 0) {
     if (vm.strict) vm.fail(.TypeError);
     return .Ok(false);
   } else field.value = value;
@@ -862,7 +906,7 @@ fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
     if (idx < vm.len(obj)) vm.objects.asMutSlice()[obj.id].elements.asMutSlice()[idx] = item(.Hole, 0);
   }
   if (reference(obj)) {
-    if (key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
+    if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
     i := vm.field(obj, key);
     if (i < vm.objects.asSlice()[obj.id].fields.len()) {
       if (vm.objects.asSlice()[obj.id].fields.asSlice()[i].permanent || vm.objects.asSlice()[obj.id].sealed) {
@@ -890,7 +934,7 @@ fn named(s: str, list: str) -> bool {
 fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Value {
   global := vm.global;
   idx := vm.field(global, key);
-  if (idx < vm.objects.asSlice()[vm.global.id].fields.len()) return vm.objects.asSlice()[vm.global.id].fields.asSlice()[idx].value;
+  if (idx < vm.objects.asSlice()[vm.global.id].fields.len()) return vm.objects.asSlice()[vm.global.id].fields.asSlice()[idx].data();
   s := vm.program.strings.text(key.id);
   if (eq(s, "globalThis")) return vm.global;
   if (eq(s, "undefined")) return undefined();
@@ -901,6 +945,22 @@ fn globalLoad(vm: &mut VM, key: Value, probe: bool) -> Value {
 }
 
 fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, AllocError> {
+  // An own data property on an ordinary object wins without converting
+  // the key, probing byte storage, or entering prototype traversal.
+  static if (!Build.cfg("silkjsLinearFields")) {
+    if (obj.tag == .Object && key.tag == .String) {
+      object := &vm.objects.asSlice()[obj.id];
+      if (object.storage == 0 && object.proxy.tag != .Object) {
+        fields := object.fields.asSlice();
+        index := vm.fieldHints[key.id & 255];
+        if (index < fields.len) {
+          field := &fields[index];
+          if (field.id == key.id && field.tag == .String && !field.accessor && field.value.tag != .Binding)
+            return .Ok(field.value);
+        }
+      }
+    }
+  }
   if (nullish(obj)) return .Ok(optional ? undefined() : vm.fail(.TypeError));
   if (vm.hasBytes(obj)) {
     slot := &vm.objects.asSlice()[obj.id];
@@ -942,7 +1002,7 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
     }
     if (key.tag == .String && vm.name(key, "length")) return .Ok(number((f64)vm.len(obj)));
   }
-  if (key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
+  if (key.tag != .String && key.tag != .Symbol && key.tag != .Private) key = try asString(vm, key);
   if (key.tag == .Private) {
     if (!reference(obj)) return .Ok(vm.fail(.TypeError));
     brand := vm.objects.asSlice()[obj.id].home;
@@ -956,7 +1016,7 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
       name := try vm.string("get");
       pos := vm.field(handler, name);
       if (pos < vm.objects.asSlice()[handler.id].fields.len()) {
-        trap := vm.objects.asSlice()[handler.id].fields.asSlice()[pos].value;
+        trap := vm.objects.asSlice()[handler.id].fields.asSlice()[pos].data();
         if (trap.tag == .Function) {
           start := vm.stack.len();
           try vm.stack.push(target);
@@ -973,11 +1033,11 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
     idx := vm.field(cursor, key);
     if (idx < vm.objects.asSlice()[cursor.id].fields.len()) {
       field := vm.objects.asSlice()[cursor.id].fields.asSlice()[idx];
-      if (field.getter != 0) {
+      if (field.getter() != 0) {
         base := vm.stack.len();
-        return invoke(vm, accessorValue(field.getter), obj, base, 0, false);
+        return invoke(vm, accessorValue(field.getter()), obj, base, 0, false);
       }
-      return .Ok(vm.unbox(field.value));
+      return .Ok(vm.unbox(field.data()));
     }
     if (key.tag == .String && vm.name(key, "constructor")) {
       ctor := vm.objects.asSlice()[cursor.id].constructor;
@@ -1177,9 +1237,9 @@ fn copyOwn(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> 
   }
   for (i: usize = 0; i < count; i++) {
     f := vm.objects.asSlice()[source.id].fields.asSlice()[i];
-    if (f.hidden || (f.key.tag != .String && f.key.tag != .Symbol)) continue;
-    value := f.getter != 0 ? try read(vm,source,f.key,false) : vm.unbox(f.value);
-    if (vm.fault != .None || !(try assign(vm,into,f.key,value,0)) || vm.fault != .None) return .Ok(false);
+    if (f.hidden || (f.tag != .String && f.tag != .Symbol)) continue;
+    value := f.getter() != 0 ? try read(vm,source,f.key(),false) : vm.unbox(f.data());
+    if (vm.fault != .None || !(try assign(vm,into,f.key(),value,0)) || vm.fault != .None) return .Ok(false);
   }
   return .Ok(true);
 }
@@ -1205,6 +1265,15 @@ fn frameCall(vm: &mut VM, f: FunctionCode, parent: usize, receiver: Value, args:
   try vm.frames.push(data);
   try vm.locals.pushRepeated(item(.Uninitialized, 0), f.slots);
   if (f.selfSlot != NO_NODE) vm.locals.asMutSlice()[base + f.selfSlot] = callee;
+  if (f.directArgs) {
+    stack := vm.stack.asSlice();
+    locals := vm.locals.asMutSlice();
+    for (i: usize = 0; i < f.params; i++) {
+      v: Value = {};
+      if (i < argc) v = stack[args + i];
+      locals[base+i] = v;
+    }
+  }
   result := try execute(vm, f, frame);
   vm.stack.truncate(height);
   if (vm.frames.len() == frame + 1 && !vm.frames.asSlice()[frame].retained && frame != 0) {
@@ -1264,6 +1333,10 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
     else {
       if (construct && !baseCall) {
         receiver = try vm.make(.Object);
+        // Keep a bounded capacity hint for repeated constructors. The
+        // shape may differ from one invocation to the next.
+        size := vm.objects.asSlice()[callee.id].hint;
+        if (size != 0) try vm.objects.asMutSlice()[receiver.id].fields.reserveExact(size);
         key := try vm.string("prototype");
         proto := try read(vm, callee, key, false);
         if (reference(proto)) vm.objects.asMutSlice()[receiver.id].proto = proto;
@@ -1294,6 +1367,10 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
         vm.fault = .None;
         hook := try vm.globalValue("__silkAsync");
         result = try vm.callback(hook, values);
+      }
+      if (construct && !baseCall && vm.fault == .None) {
+        size := vm.objects.asSlice()[receiver.id].fields.len();
+        vm.objects.asMutSlice()[callee.id].hint = size <= 128 ? (u8)size : 0;
       }
       if (construct && !reference(result)) result = receiver;
     }
@@ -1506,23 +1583,32 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       out = vm.program.constants()[x];
       if (out.tag == .Pattern) out = try makePattern(vm,out.id,(u32)out.number);
     }
-    else if (op == Op.Load || op == Op.Store || op == Op.Init || op == Op.Update) {
+    else if (op == Op.Load || op == Op.LoadField || op == Op.Store || op == Op.Init || op == Op.Update) {
       cursor := environment;
-      while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
+      keyId := y;
+      if (op == Op.LoadField) y = (u32)mode;
       slot := x & 0x3fffffffU;
-      env := &vm.frames.asSlice()[cursor];
-      idx := env.shadow == 0 ? env.base + slot : location(vm, *env, slot);
+      idx := local.base + slot;
+      if (y != 0 || environment != frame || local.shadow != 0) {
+        while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
+        env := &vm.frames.asSlice()[cursor];
+        idx = env.shadow == 0 ? env.base + slot : location(vm, *env, slot);
+      }
       if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
       out = vm.locals.asSlice()[idx];
-      if (out.tag == .Binding && op == Op.Load) out = vm.unbox(out);
+      if (out.tag == .Binding && (op == Op.Load || op == Op.LoadField)) out = vm.unbox(out);
       if (out.tag == .Uninitialized && (x & 0x80000000U) != 0 && op != Op.Init) out = vm.fail(.ReferenceError);
       else if ((x & 0x40000000U) != 0 && (op == Op.Store || op == Op.Update)) out = vm.fail(.TypeError);
       else if (op == Op.Store || op == Op.Init) {
-        value := op == Op.Store ? vm.peek(0) : vm.pop();
+        value := op == Op.Store && mode == 0 ? vm.peek(0) : vm.pop();
         vm.locals.asMutSlice()[idx] = value;
         continue;
       }
       if (out.tag == .Uninitialized) out = undefined();
+      if (op == Op.LoadField && vm.fault == .None) {
+        key: Value = { Tag.String, keyId, 0.0 };
+        out = try read(vm,out,key,false);
+      }
       if (op == Op.Update && vm.fault == .None) {
         old := vm.num(out);
         value := number(old + (mode > 0 ? 1.0 : -1.0));
@@ -1619,21 +1705,60 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       v := vm.pop();
       out = try unary(vm, mode, v);
     } else if (op == Op.Binary) {
-      b := vm.pop();
-      a := vm.pop();
+      height := vm.stack.len();
+      consumed: usize = y == 0 ? 2 : 1;
+      if (height < consumed) return .Ok(vm.fail(.Invalid));
+      operands := vm.stack.asSlice();
+      b := y == 0 ? operands[height-1] : vm.program.constants()[y-1];
+      base := height-consumed;
+      a := operands[base];
+      if (mode >= tok.TOK_EQ && mode <= tok.TOK_STRICT_NEQ &&
+        (a.tag == b.tag || mode == tok.TOK_STRICT_EQ || mode == tok.TOK_STRICT_NEQ || nullish(a) || nullish(b))) {
+        equal := a.tag == b.tag ? same(a,b) : (mode == tok.TOK_EQ || mode == tok.TOK_NEQ) && nullish(a) && nullish(b);
+        yes := (mode == tok.TOK_NEQ || mode == tok.TOK_STRICT_NEQ) != equal;
+        if (x != 0) {
+          if (!yes) pc = x;
+          vm.stack.truncate(base);
+        } else {
+          vm.stack.asMutSlice()[base] = boolean(yes);
+          if (consumed == 2) vm.stack.truncate(height-1);
+        }
+        continue;
+      }
+      vm.stack.truncate(base);
       out = try binary(vm, mode, a, b);
+      if (x != 0 && vm.fault == .None) {
+        if (out.id == 0) pc = x;
+        continue;
+      }
+    }
+    else if (op == Op.Switch) {
+      // The table contains one Jump per integer. Holes and non-integers
+      // use the trailing default Jump, preserving strict equality.
+      v := vm.peek(0);
+      index := x;
+      if (v.tag == .Number && v.number >= (f64)y && v.number < (f64)y + (f64)x && (f64)(u32)v.number == v.number)
+        index = (u32)v.number - y;
+      target := vm.program.code()[pc+index].x;
+      pc = target == 0 ? vm.program.code()[pc+x].x : target;
+      continue;
     }
     else if (op == Op.FalseJump || op == Op.TrueJump) {
       v := vm.pop();
-      if (vm.program.strings.truth(v) == (op == Op.TrueJump)) pc = x;
+      yes := v.tag == .Boolean ? v.id != 0 : vm.program.strings.truth(v);
+      if (yes == (op == Op.TrueJump)) pc = x;
       continue;
     } else if (op == Op.ShortCircuit) {
-      v := vm.pop();
+      v := vm.peek(0);
       if (mode == tok.TOK_DOUBLE_QUESTION_MARK ? !nullish(v) : vm.program.strings.truth(v) == (mode == tok.TOK_LOR)) {
-        while (y != 0) { vm.pop(); y--; }
-        try vm.stack.push(v);
+        if (y != 0) {
+          if (vm.stack.len() <= y) return .Ok(vm.fail(.Invalid));
+          height := vm.stack.len() - y;
+          vm.stack.asMutSlice()[height-1] = v;
+          vm.stack.truncate(height);
+        }
         pc = x;
-      }
+      } else vm.pop();
       continue;
     } else if (op == Op.DefaultArg) {
       if (vm.peek(0).tag != .Undefined) pc = x;
@@ -1662,16 +1787,18 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         out = try read(vm,out,key,false);
       }
     } else if (op == Op.Call || op == Op.Construct || op == Op.SuperCall) {
-      if (mode == 1) {
+      if ((mode & 1) != 0) {
         packed := vm.pop();
         if (packed.tag != .Array || vm.len(packed) >= NO_NODE) return .Ok(vm.fail(.Invalid));
         x = (u32)vm.len(packed);
         try vm.stack.pushSlice(vm.objects.asSlice()[packed.id].elements.asSlice());
       }
-      if ((usize)x + 2 > vm.stack.len()) return .Ok(vm.fail(.Invalid));
+      operands: usize = (mode & 2) != 0 ? 1 : 2;
+      if ((usize)x + operands > vm.stack.len()) return .Ok(vm.fail(.Invalid));
       base := vm.stack.len() - x;
-      callee := vm.peek(x);
-      receiver := vm.peek(x + 1);
+      callee := vm.stack.asSlice()[base - 1];
+      receiver: Value = {};
+      if (operands == 2) receiver = vm.stack.asSlice()[base - 2];
       out = try invokeAs(vm, callee, receiver, base, x, op != Op.Call, op == Op.SuperCall);
       if (op == Op.SuperCall && vm.fault == .None && vm.home.tag == .Function) {
         // Explicit derived constructors initialize fields at super(), after
@@ -1683,7 +1810,8 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         _ := try frameCall(vm,init,env,receiver,base,x,ctor);
         out = receiver;
       }
-      vm.stack.truncate(base - 2);
+      vm.stack.truncate(base - operands);
+      if ((mode & 4) != 0 && vm.fault == .None) continue;
     } else if (op == Op.Object || op == Op.Array) {
       out = try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
       if (x != 0) {
@@ -1700,12 +1828,18 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
         try vm.stack.push(local.receiver);
       }
     } else if (op == Op.Define || op == Op.Set) {
-      out = vm.pop();
-      key := vm.pop();
-      obj := vm.peek(0);
-      try assign(vm, obj, key, out, mode);
-      if (op == Op.Define && vm.fault == .None) continue;
-      vm.pop();
+      height := vm.stack.len();
+      implicit := op == Op.Set && (mode & 1) != 0;
+      operands: usize = (x == 0 ? 1 : 0) + (y == 0 ? 1 : 0) + (implicit ? 0 : 1);
+      if (height < operands) return .Ok(vm.fail(.Invalid));
+      base := height - operands;
+      stack := vm.stack.asSlice();
+      out = y != 0 ? vm.program.constants()[y-1] : stack[height-1];
+      key := x != 0 ? item(.String,x-1) : stack[base+1];
+      obj := implicit ? local.receiver : stack[base];
+      vm.stack.truncate(op == Op.Define ? base+1 : base);
+      try assign(vm, obj, key, out, op == Op.Define ? mode : 0);
+      if ((op == Op.Define || (mode & 2) != 0) && vm.fault == .None) continue;
     } else if (op == Op.Delete || op == Op.UpdateField) {
       key := vm.pop();
       obj := vm.pop();
@@ -1765,7 +1899,7 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
           else out = try read(vm, obj, number((f64)idx), false);
         } else if ((obj.tag == .Object && !vm.isView(obj)) || obj.tag == .Function) {
           field := vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
-          out = field.key;
+          out = field.key();
           if (out.tag != .String || field.hidden) { pc--; continue; }
         } else {
           if (obj.tag == .Array && vm.at(obj, idx).tag == .Hole) { pc--; continue; }
@@ -2308,7 +2442,7 @@ fn defineProperty(vm: &mut VM, obj: Value, key: Value, desc: Value) -> Result<Va
   if (obj.tag == .Array) return .Ok(vm.fail(.Unsupported));
   if (key.tag != .Symbol) key = try asString(vm, key);
   idx := vm.field(obj, key);
-  field: Field = { .key = key, .readOnly = true, .hidden = true, .permanent = true };
+  field: Field = { .tag = key.tag, .id = key.id, .readOnly = true, .hidden = true, .permanent = true };
   fresh := idx == vm.objects.asSlice()[obj.id].fields.len();
   if (!fresh) {
     field = vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
@@ -2316,22 +2450,26 @@ fn defineProperty(vm: &mut VM, obj: Value, key: Value, desc: Value) -> Result<Va
   }
   data := false;
   accessor := false;
+  get := field.getter();
+  set := field.setter();
+  if (field.accessor) field.value = undefined();
   entries := vm.objects.asSlice()[desc.id].fields.asSlice();
   for (i: usize = 0; i < entries.len; i++) {
     prop := entries[i];
-    if (prop.key.tag != .String) continue;
-    if (vm.name(prop.key,"value")) { field.value = prop.value; data = true; }
-    else if (vm.name(prop.key,"writable")) {
+    if (prop.tag != .String) continue;
+    if (prop.accessor) prop.value = undefined();
+    if (vm.name(prop.key(),"value")) { field.value = prop.value; data = true; }
+    else if (vm.name(prop.key(),"writable")) {
       field.readOnly = !vm.program.strings.truth(prop.value);
       data = true;
-    } else if (vm.name(prop.key,"enumerable")) field.hidden = !vm.program.strings.truth(prop.value);
-    else if (vm.name(prop.key,"configurable")) field.permanent = !vm.program.strings.truth(prop.value);
-    else if (vm.name(prop.key,"get")) { if (prop.value.tag != .Undefined && prop.value.tag != .Function) return .Ok(vm.fail(.TypeError)); field.getter = prop.value.tag == .Function ? prop.value.id+1 : 0; accessor = true; }
-    else if (vm.name(prop.key,"set")) { if (prop.value.tag != .Undefined && prop.value.tag != .Function) return .Ok(vm.fail(.TypeError)); field.setter = prop.value.tag == .Function ? prop.value.id+1 : 0; accessor = true; }
+    } else if (vm.name(prop.key(),"enumerable")) field.hidden = !vm.program.strings.truth(prop.value);
+    else if (vm.name(prop.key(),"configurable")) field.permanent = !vm.program.strings.truth(prop.value);
+    else if (vm.name(prop.key(),"get")) { if (prop.value.tag != .Undefined && prop.value.tag != .Function) return .Ok(vm.fail(.TypeError)); get = prop.value.tag == .Function ? prop.value.id+1 : 0; accessor = true; }
+    else if (vm.name(prop.key(),"set")) { if (prop.value.tag != .Undefined && prop.value.tag != .Function) return .Ok(vm.fail(.TypeError)); set = prop.value.tag == .Function ? prop.value.id+1 : 0; accessor = true; }
   }
   if (data && accessor) return .Ok(vm.fail(.TypeError));
-  if (data) { field.getter = 0; field.setter = 0; }
-  if (accessor) { field.value = undefined(); field.readOnly = true; }
+  if (data) field.accessor = false;
+  else if (accessor || field.accessor) field.methods(get,set);
   if (fresh) {
     if (key.tag == .String) vm.objects.asMutSlice()[obj.id].names |= 1ULL << (key.id & 63);
     try vm.objects.asMutSlice()[obj.id].fields.push(field);
@@ -2395,7 +2533,7 @@ fn revive(vm: &mut VM, holder: Value, key: Value, callback: Value, depth: usize)
     } else {
       fields := vm.objects.asSlice()[value.id].fields.asSlice();
       for (i: usize = 0; i < fields.len; i++) {
-        if (fields[i].key.tag == .String && !fields[i].hidden) try keys.push(fields[i].key);
+        if (fields[i].tag == .String && !fields[i].hidden) try keys.push(fields[i].key());
       }
     }
     for (i: usize = 0; i < keys.len() && vm.fault == .None; i++) {
@@ -2606,14 +2744,19 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method, "getOwnPropertyNames") || eq(method, "keys") || eq(method, "values") || eq(method, "entries")) {
     result := try vm.make(.Array);
-    for (i: usize = 0; i < vm.len(first); i++) {
+    // A getter can append more keys during enumeration.
+    count := vm.len(first);
+    for (i: usize = 0; i < count; i++) {
       key := undefined();
       v := undefined();
       if ((first.tag == .Object && !vm.isView(first)) || first.tag == .Function) {
         f := vm.objects.asSlice()[first.id].fields.asSlice()[i];
-        if (f.key.tag != .String || (f.hidden && !eq(method, "getOwnPropertyNames"))) continue;
-        key = f.key;
-        v = f.value;
+        if (f.tag != .String || (f.hidden && !eq(method, "getOwnPropertyNames"))) continue;
+        key = f.key();
+        if (f.accessor && (eq(method,"entries") || eq(method,"values"))) {
+          v = try read(vm,first,key,false);
+          if (vm.fault != .None) return .Ok(undefined());
+        } else v = f.data();
       } else {
         if (first.tag == .Array && vm.at(first, i).tag == .Hole) continue;
         key = try asString(vm, number((f64)i));
@@ -2650,9 +2793,9 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       field.value = try read(vm,first,key,false);
       field.readOnly = first.tag == .String;
     }
-    if (field.getter != 0 || field.setter != 0) {
-      try vm.setField(out,"get",accessorValue(field.getter));
-      try vm.setField(out,"set",accessorValue(field.setter));
+    if (field.accessor) {
+      try vm.setField(out,"get",accessorValue(field.getter()));
+      try vm.setField(out,"set",accessorValue(field.setter()));
     } else {
       try vm.setField(out,"value",field.value);
       try vm.setField(out,"writable",boolean(!field.readOnly));
@@ -2797,7 +2940,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     // xorshift64* seeded once per VM, for non-cryptographic Math.random.
     state := vm.randomState;
     if (state == 0) {
-      state = match random.nextU64() { .Ok(v) => v, .Err(_) => { return .Ok(vm.fail(.Unsupported)); }, };
+      if (unsafe { getentropy((*void)&mut state, 8) } != 0) return .Ok(vm.fail(.Unsupported));
       if (state == 0) state = 1;
     }
     state ^= state >> 12;
@@ -3068,21 +3211,21 @@ impl VM {
   }
   pub fn keyAt(self: &Self, obj: Value, i: usize) -> Value {
     if (obj.tag != .Object || i >= self.size(obj) || self.isView(obj)) return undefined();
-    return self.objects.asSlice()[obj.id].fields.asSlice()[i].key;
+    return self.objects.asSlice()[obj.id].fields.asSlice()[i].key();
   }
   pub fn valueAt(self: &Self, obj: Value, i: usize) -> Value {
     if (i >= self.size(obj)) return undefined();
     if (obj.tag == .Array) return self.at(obj, i);
     if (self.isView(obj)) return number((f64)self.bytes(obj)[i]);
     if (obj.tag != .Object) return undefined();
-    return self.objects.asSlice()[obj.id].fields.asSlice()[i].value;
+    return self.objects.asSlice()[obj.id].fields.asSlice()[i].data();
   }
   pub fn getField(self: &Self, obj: Value, key: str) -> Value {
     if (obj.tag != .Object) return undefined();
     fields := self.objects.asSlice()[obj.id].fields.asSlice();
     for (i: usize = 0; i < fields.len; i++) {
-      k := fields[i].key;
-      if (k.tag == .String && self.name(k, key)) return fields[i].value;
+      k := fields[i].key();
+      if (k.tag == .String && self.name(k, key)) return fields[i].data();
     }
     return undefined();
   }
@@ -3261,14 +3404,16 @@ impl Trace {
       try self.frame(vm,i);
     }
     while (self.pending.len() != 0) {
-      v := match self.pending.pop() { .Some(t) => t, .None => { break; }, };
+      top := self.pending.len()-1;
+      v := self.pending.asSlice()[top];
+      self.pending.truncate(top);
       obj := &vm.objects.asSlice()[v.id];
-      try self.value(obj.proto);
-      try self.value(obj.constructor);
-      try self.value(obj.home);
-      try self.value(obj.classBody);
-      try self.value(obj.proxy);
-      try self.value(obj.handler);
+      if (obj.proto.tag != .Undefined) try self.value(obj.proto);
+      if (obj.constructor.tag != .Undefined) try self.value(obj.constructor);
+      if (obj.home.tag != .Undefined) try self.value(obj.home);
+      if (obj.classBody.tag != .Undefined) try self.value(obj.classBody);
+      if (obj.proxy.tag != .Undefined) try self.value(obj.proxy);
+      if (obj.handler.tag != .Undefined) try self.value(obj.handler);
       if (v.tag == .Pattern) {
         self.strings.asMutSlice()[obj.function] = 1;
         self.strings.asMutSlice()[obj.mapBase] = 1;
@@ -3280,14 +3425,20 @@ impl Trace {
       } else if (v.tag == .Array) {
         for (i: usize = 0; i < obj.mapped; i++) try self.cell(vm,obj.mapBase+i);
       }
-      for (i: usize = 0; i < obj.fields.len(); i++) {
-        field := obj.fields.asSlice()[i];
-        try self.value(field.key);
-        try self.value(field.value);
-        if (field.getter != 0) try self.value(accessorValue(field.getter));
-        if (field.setter != 0) try self.value(accessorValue(field.setter));
+      // The tags before String are unboxed primitives with no heap
+      // references. Compiled strings survive each sweep unconditionally.
+      fields := obj.fields.asSlice();
+      for (i: usize = 0; i < fields.len; i++) {
+        field := &fields[i];
+        if (field.tag != .String || field.id >= vm.pinnedStrings) try self.value(field.key());
+        if (field.accessor) {
+          if (field.getter() != 0) try self.value(accessorValue(field.getter()));
+          if (field.setter() != 0) try self.value(accessorValue(field.setter()));
+        } else if ((u8)field.value.tag >= (u8)Tag.String) try self.value(field.value);
       }
-      for (i: usize = 0; i < obj.elements.len(); i++) try self.value(obj.elements.asSlice()[i]);
+      elements := obj.elements.asSlice();
+      for (i: usize = 0; i < elements.len; i++)
+        if ((u8)elements[i].tag >= (u8)Tag.String) try self.value(elements[i]);
     }
     return .Ok(true);
   }

@@ -43,14 +43,34 @@ vel run --backend=direct -O3 -- --cpu
   Share to copy the example link. Escape and Back pop the current sheet
   or article. The feed loads in 400 ms and each article in two seconds
   on a cancellable worker. Popping a loading article avoids waiting for
-  completion. The port skips the upstream deliberate 1.2-second stall
-  on article 31 and keeps the UI responsive. Links use in-memory paths.
+  completion. Article 31 also starts a 1.2-second task on a second
+  worker so the UI stays responsive. Links use in-memory paths.
 - In Pad, use Ctrl+N for New, Ctrl+O for Open, Ctrl+Shift+S for Save As,
   Ctrl+Shift+C to copy the whole note and Ctrl+W to request a close.
   Enter a UTF-8 file path and press Enter. Saving to an existing path
   requires confirming replacement. Press Escape to cancel. Pad asks
   before closing an edited note. New and Open replace the current note.
   The Dark and Light buttons change appearance.
+
+## Original demo targets
+
+The following targets open directly into the three upstream demos. The
+default executable and its flags remain available.
+
+```sh
+vel run --target loom-demo --backend=llvm -O3 -- --check
+vel run --target loom-components-demo --backend=direct -O3 -- --check
+vel run --target loom-components-demo --backend=llvm -O3 -- --showcase
+vel run --target loom-navigation-demo --backend=llvm -O3
+```
+
+The Todo check clicks Add and presses Tab. It requires Task 4 and focus on
+the All filter. The Components check clicks Save, presses Tab and requires
+the Saved status and focus on Reset. Both compare that frame and a resized
+frame against CPU output. The default executable's `--check` and
+`--check --todo` still run the longer keyboard and pointer exercises.
+The navigation check exercises the Reader workflow. These examples use
+their own display lists. They do not expose a live inspector tree.
 
 ## Checking the window
 

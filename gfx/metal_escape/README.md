@@ -6,7 +6,7 @@ package. `MetalEscape.isSupported()` checks for a default Metal device.
 `compileAndRunComputeU32(a, source, entry, input)` and
 `runTextureComputeRgba8(a, source, entry, width, height)` take an
 `AllocRef` and return owned vectors. Source and entry are NUL-terminated
-UTF-8 byte slices. Empty or unterminated strings and embedded NULs are
+UTF-8 byte slices. Invalid UTF-8, empty or unterminated strings and embedded NULs are
 rejected before dispatch. The compute kernel reads buffer 0 and writes
 buffer 1. The 2D kernel writes texture 0. Calls wait for command completion.
 

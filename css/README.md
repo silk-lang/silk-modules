@@ -127,3 +127,9 @@ vel task bench css both
 ```
 
 [Tests](tests.vel) adapt the original color, shorthand, cascade and media query cases and check a CSS-sized flex row in the layout engine. The [benchmark](bench.vel) parses and matches a responsive navigation stylesheet for 2,048 link subjects across 16 combinations of width, scheme, hover and active class. Each batch validates a checksum over colors, widths and padding. It reports the median of nine measured batches after one warm-up.
+
+## Computed declaration buffers
+
+`Cascade.customName(index)` enumerates winning local custom properties for parent scope construction. Resolve these values in parent scratch before passing them to a child with `variableScope`. For layout, `Cascade.resolvedInto` substitutes nested variable references in non-custom declarations, then maps logical margin, padding, inset and border edges to physical sides in horizontal writing mode. It respects a local `direction: rtl`. Provide room for both sides of each logical pair and keep the source and scratch alive while using the result. A capacity failure rolls back the destination length. `resolveNumber` evaluates unitless numeric expressions such as line-height ratios.
+
+The [optional Chromium comparison](../ui_js/bench/stylesheets/) checks the computed cascade and resulting geometry of all 423 upstream stylesheet probes. The standard fixture tests run without a browser.

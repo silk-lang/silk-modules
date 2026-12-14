@@ -1,0 +1,41 @@
+# Desktop accessibility adapters
+
+The [AppKit adapter](../macos/lib.vel) and [Windows UI Automation adapter](../windows/lib.vel) accept the [Vel AccessKit](../README.md) schema. Their native providers are the Objective-C and COM C sources from [Silk AccessKit at f87d615](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/accesskit). They retain Silk's C ABI. See [AUTHORS](../AUTHORS), [LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE) and [LICENSE.chromium](../LICENSE.chromium).
+
+## Adding a provider
+
+Add the appropriate package under the app's `[dependencies]`. For example, use `accesskit_windows = { path = "../accesskit/windows" }` or `accesskit_macos = { path = "../accesskit/macos" }`. Import it as `ui`. Link the corresponding native source and platform libraries described below.
+
+1. On the window thread, create one `ui.NativeSink` for the lifetime of the window. Check for `.None` if the platform or window is unavailable. Use `sink.requested()` to defer creating the tree until an accessibility client requests it.
+2. Create `model := ui.make(allocator, focused)`. For the initial tree and each incremental update, call `try model.update(update)`. A false result indicates rejection by the consumer. On success call `sink.publish(&model)` before the next change. The sink checks the adapter platform and revision. Apply changes to host focus with `try model.setHostFocus(focused)` followed by the same publication step. If serialization runs out of memory after the tree update succeeded, retry `try model.sync()` before publishing.
+3. In the window event loop, call `try sink.pump(allocator, &mut model)`. Pass each request from `model.takeRequests()` to the toolkit via its `get()` method. Keep the queue alive until the toolkit finishes reading the borrowed strings. Call `sink.detach()` before destroying the window. Dropping the sink also detaches it.
+
+The portable model can be used without a native sink. Read the current bytes with `model.current.record(id)`. The model exposes the root list, focus, changed and removed IDs, notifications, and encoded old and new UIA property values. Feed test input with `model.enqueue(action)`. Use `ui.desktop.mac` or `ui.desktop.win` for role, tag, flag, pattern, action and event constants.
+
+## Platform details
+
+* On macOS, `NativeSink.forWindow(window)` takes the window bridge's numeric identifier. The unsafe `NativeSink.forView(pointer)` accepts a live NSView. The provider handles accessibility hit testing, screen coordinates, focused elements, actions, text ranges, announcements, selected rows, and VoiceOver attributes including the heading level and logical position and size of feed articles.
+* On Windows, the unsafe `NativeSink.forWindow(hwnd)` accepts a live HWND as a 64-bit integer. The provider handles WM_GETOBJECT, fragment navigation, UIA events and the Toggle, Invoke, Value, RangeValue, ScrollItem, SelectionItem, Selection, Text, ExpandCollapse and Window patterns.
+* Both platforms use length-prefixed UTF-8 data and UTF-16 indices, with individual character bounds and inherited formatting. Selection indices convert to AccessKit character positions, including supplementary-plane characters. A password document emits a bullet for every supplied character and uses uniform metrics. Each span table is limited to 65,536 entries, as in Silk. The root-tree consumer preserves full 64-bit IDs and does not yet support grafting additional trees.
+
+Each publication serializes included elements into a reusable contiguous snapshot. An exact comparison against the previous snapshot avoids hash collisions and limits native updates to changed records. UIA property comparisons index the old record once. Text geometry and offset tables are built in one pass over the characters. Two complete serialized snapshots are retained. The model still traverses the tree on each update, and byte equality of the rendered text cannot detect every change to an individual source run or selection boundary with an identical rendered result. Comparative performance against Silk and native assistive-technology behavior are unverified.
+
+## Verification
+
+Run the following from the module repository root on Linux. Adjust the tool paths to the installed compiler and Zig.
+
+```sh
+export VEL="$PWD/build/selfhost/bin/vel"
+for os in macos windows; do
+  (cd accesskit/$os && "$VEL" run --target tests --backend direct -O3)
+  (cd accesskit/$os && "$VEL" run --target tests --backend llvm -O3)
+done
+ZIG=zig python3 accesskit/check-desktop.py windows
+python3 accesskit/check-desktop.py macos
+```
+
+[Portable conformance tests](conformance/lib.vel) exercise the upstream role, record, text, update, notification, action and selection cases. They also cover invalid updates, truncated fields, UTF-16 surrogate pairs, inherited format data and masked values. The [Windows](../windows/tests.vel) and [macOS](../macos/tests.vel) suites contain additional queries against real detached providers on their corresponding systems.
+
+[The build helper](../check-desktop.py) isolates each object build in a temporary cache. Windows uses Zig cc to link the Vel x64 objects, [uia.c](../windows/native/uia.c), [the MinGW compatibility shim](../windows/native/mingw.c), UIAutomationCore, OleAut32 and User32. Run `build/accesskit/accesskit-windows.exe` on Windows. The shim uses the GNU stack probe and a malloc-compatible alignment fallback for the current Vel CRT interface. Requests for over-aligned allocations can fail.
+
+The macOS mode cross-compiles Vel objects for both Intel and Apple Silicon. On a Mac with the Apple SDK it also links [adapter.m](../macos/native/adapter.m) with Cocoa, ARC and blocks. Use `python3 accesskit/check-desktop.py macos --run` there to execute the native tests. Linux verification covers Vel object generation for macOS and the linked Windows executable. It does not exercise VoiceOver or a running Windows UIA client.

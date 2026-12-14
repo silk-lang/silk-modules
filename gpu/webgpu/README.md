@@ -42,3 +42,9 @@ For X11, pass the host display and XID to the unsafe `xlibSurface` constructor. 
 For command streams, use `beginRenderPass(pass)` inside an encoder instead of prebuilding a draw list. The returned `RenderPassEncoder` exclusively borrows the device. Call `setPipeline`, `setBindGroup`, `setVertexBuffer`, `setIndexBuffer`, `setViewport` or `setScissorRect`, then `draw`, `drawIndexed` or `drawIndirect`. Leaving scope ends and releases the pass, including on early return. Submit the encoder after the pass scope ends. A `writer(buffer, offset, size)` validates a fixed CopyDst range once, accepts repeated writes of that exact length, and borrows the device until the writer leaves scope. Use `submitWrites()` for an empty queue submission. See [the benchmark](../bench/main.vel).
 
 Use `mapAsync(buffer, mode, offset, size)` for a nonempty MapRead or MapWrite range. The returned `BufferMap` holds an exclusive device borrow while pending and while mapped. Poll with `poll()` or block with `wait()`. Once ready, use `read` or `write` with absolute offsets within that range. The wrapper checks transfer direction, alignment and bounds. Dropping the owner unmaps the buffer. Dropping an unfinished request cancels the map and drains its callback before returning the device borrow. `readBuffer` remains the synchronous convenience API.
+
+For other native window systems, `waylandSurface(display,surface)`,
+`metalSurface(layer)` and `win32Surface(hwnd,instance)` accept borrowed
+host handles. Keep these objects alive until the GPU surface is released.
+[The optional window demo](../../window/bridge/README.md) shows dispatch
+based on the native surface kind. Only Xlib presentation has been exercised.

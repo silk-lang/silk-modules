@@ -4,18 +4,23 @@ vel=${VEL:-vel}
 backend=${1:-direct}
 out=build/wasm/$backend
 src=loom/wasm
-guest=$out/loom-dom.wasm
+case ${2:-dom} in
+  dom) entry=dom; name=loom-dom ;;
+  feed) entry=feed; name=loom-feed ;;
+  *) echo 'usage: sh loom/wasm/build.sh direct|llvm [dom|feed]' >&2; exit 2 ;;
+esac
+guest=$out/$name.wasm
 mkdir -p "$out"
 case "$backend" in
   direct)
     "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
-      -O3 -o "$guest" "$src/dom.vel"
+      -O3 -o "$guest" "$src/$entry.vel"
     ;;
   llvm)
     dir=$(mktemp -d "$out/loom-dom.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
     "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
-      -o "$dir/entry.o" "$src/dom.vel"
+      -o "$dir/entry.o" "$src/$entry.vel"
     printf 'apply\nmeasure\nnavigate\n' >"$dir/imports.txt"
     "${WASM_LD:-wasm-ld}" --no-entry --export=silk_ui_open --export=silk_ui_call \
       --export=silk_ui_close --export=silk_ui_heap --allow-undefined-file="$dir/imports.txt" \
@@ -24,5 +29,5 @@ case "$backend" in
   *) echo 'usage: sh loom/wasm/build.sh direct|llvm' >&2; exit 2 ;;
 esac
 node "$src/imports.mjs" "$guest"
-cp "$src/web/silk-ui-dom.js" "$src/web/app.css" "$src/web/theme.css" "$src/web/loom-dom.html" "$out/"
+cp "$src/web/silk-ui-dom.js" "$src/web/app.css" "$src/web/theme.css" "$src/web/$name.html" "$out/"
 echo "$guest"

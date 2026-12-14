@@ -19,3 +19,5 @@ This host handles one window. It does not expose a WebGPU presentation device, m
 
 
 The [retained read adapter](../retained.mjs) supplies current bounds and hit tests to both JS cores. The [npm test](../../bench/npm-check.mjs) also exercises scrolling, numeric metrics, resize and intersection callbacks. Numeric metrics use rectangular border boxes and the immediate parent for offsets. Fragmentation, chrome around the content box, smooth scrolling, scroll snapping, transforms and occlusion remain approximate or unsupported.
+
+Scroll-only frames preserve the prepared scene. They repaint translated bounds, update hit testing and deliver observer changes. Other pending writes, viewport changes and interaction state still invalidate preparation. The [React comparisons](../../bench/README.md#react-comparisons-and-conditional-exports) include an upstream scrolling feed with decoded images.

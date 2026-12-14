@@ -2,7 +2,7 @@
 
 The [ordinary CLI](../silkjs_runtime/) uses system libraries. The optional
 `silkjs-native` target also registers the [HTTP parser](../silkjs_llhttp/),
-[HTTP/2 memory sessions](../silkjs_http2/), [crypto provider](../silkjs_openssl/), [inspector](../silkjs_inspector/),
+[HTTP/2 memory sessions](../silkjs_http2/), [crypto provider](../silkjs_openssl/), [TLS](../silkjs_tls/), [inspector](../silkjs_inspector/),
 [TypeScript parser](../silkjs_amaro/) and [WebAssembly interpreter](../silkjs_wamr/) in the same VM. All providers
 stay registered during scheduled callbacks. A synchronous callback may use
 other services. Re-entry through a cycle of active services is rejected.
@@ -55,6 +55,6 @@ native worker dispatch remain open.
 substitutes the [Vel HTTP/1 parser](../silkjs_http/) for llhttp. Both
 combined executables expose `require('_http_common').HTTPParser`.
 
-For the [Vel crypto](../silkjs_crypto/) and HTTP/1 implementations alone
+For the [Vel crypto](../silkjs_crypto/) and HTTP/1 and [HTTP/2](../silkjs_h2/) implementations
 use `vel build --target silkjs-vel`. This target skips the optional archives.
 The base CLI still uses system SQLite and OpenSSL for HTTPS.

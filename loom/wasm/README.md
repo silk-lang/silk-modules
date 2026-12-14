@@ -95,6 +95,38 @@ changes the module of Vel's freestanding browser imports from `env` to
 `dom`, preserving all Wasm section lengths. Both the worker and the main
 thread use the same guest.
 
+## Virtual message list
+
+[loom-dom-demo](feed.vel) starts with 100,000 messages in the original
+eight-word vocabulary. A browser reports the scroll port and measured
+row heights to the Vel model. It uses SilkUI's variable-height index with
+a 56-pixel estimate, a 4-pixel gap and 200 pixels of overscan. Focused
+and active rows stay mounted even outside that interval. The document
+updates the accessible position and item count when a row is added.
+
+```sh
+for backend in direct llvm
+do
+  sh loom/wasm/build.sh "$backend" feed || exit 1
+  node loom/wasm/feed_tests.mjs "$backend" || exit 1
+done
+```
+
+Serve the output directory and open `loom-feed.html`. Use `?worker=0` for
+the main thread or `?worker=1` for a worker. [The tests](feed_tests.mjs)
+adapt all 13 assertions from the upstream demo's Chromium check, including
+a two-million-pixel scroll, 30 smaller upward steps, focus retention
+through a prepend and Tab order. The model derives message keys from the
+index. It reserves 30,000 leading positions so a prepend can move the
+origin without copying a list or rebuilding its measurements. This demo
+disables Add when those positions are exhausted.
+
+To use the same host for another list, call `html.virtualPort(extent)`
+when decorating an empty container in a hydrated view. On its first
+viewport report, mount rows and send `Batch.virtualList` with the space
+before each row and after the last. Update the mounted range when
+measurements or viewport reports arrive.
+
 ## Canvas and X11
 
 The [canvas guest](canvas.vel) uses Loom's retained driver, SilkUI hit
@@ -138,3 +170,37 @@ generation, native system font discovery, platform title bar customizations,
 Metal HUD, complete accessibility, full inspector editing and upstream
 binary stylesheet compatibility remain open. No timing comparison with
 the Silk implementation has been established.
+
+## Ghostty terminal
+
+The optional [terminal guest](terminal.vel) links Vel and the upstream
+libghostty-vt 1.0.1 archive in one freestanding Wasm module. Its demo
+shell runs entirely inside the page. It supports `help`, `echo`, `colors`,
+`seq N` and `clear`. It has no access to the host shell, PTY or files.
+Use the [native Ghostty demo](../../ghostty/README.md) for a PTY.
+
+Use Zig 0.17, a Vel compiler with LLVM and `wasm-ld` (tested with LLD 19).
+Set `ZIG`, `VEL` and `WASM_LD` for alternate executable paths. This guest
+uses LLVM object output to link the external Zig and C objects.
+
+```sh
+python3 ghostty_vt/scripts/prepare --wasm-only
+sh loom/wasm/build_terminal.sh
+node loom/wasm/terminal_tests.cjs
+```
+
+Serve `build/wasm/terminal/` over HTTP with MIME type `application/wasm`
+for the Wasm file. Open `index.html`. Use the wheel or Shift+Page Up/Down
+to scroll. Drag to select, double-click a word or triple-click a line.
+Copy with Ctrl+Shift+C or Command+C and paste with Ctrl+Shift+V or
+Command+V. The clipboard API requires a secure browser context.
+
+The input textarea stays mounted across SVG updates so composition and
+keyboard focus survive. The polite announcement log keeps existing entries
+by key. The 32 MiB heap is shared between libghostty-vt and Vel. The
+adapter accepts at most 64 KiB of UTF-8 per event. Very large viewports
+and scrollback workloads can exceed this budget. Counter and feed guests
+keep the smaller 4 MiB heap. The [checks](terminal_tests.cjs) run the
+guest directly in Node, assert a stable heap across 128 redraws and
+128 reopenings, and drive the live terminal in Chromium, including
+clipboard events, IME composition and screen reader announcements.

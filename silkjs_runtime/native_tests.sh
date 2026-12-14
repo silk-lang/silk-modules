@@ -40,6 +40,10 @@ setImmediate(()=>{
 })
 JS
 node "$work/crypto.mjs" > "$work/expected"
+node ../silkjs_tls/context.mjs > "$work/tls.expected"
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -x509 \
+  -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+  -keyout "$work/key.pem" -out "$work/cert.pem" 2>"$work/openssl.log"
 cat > "$work/combined" <<'EXPECTED'
 3.5.4 9.4.3 1.66.0 true
 /api
@@ -51,6 +55,9 @@ for backend in direct llvm; do
     exe=.vel-cache/out/silkjs-native
     "$exe" "$work/crypto.mjs" > "$work/result"
     diff -u "$work/expected" "$work/result"
+    "$exe" ../silkjs_tls/context.mjs > "$work/tls.result"
+    diff -u "$work/tls.expected" "$work/tls.result"
+    "$exe" ../silkjs_tls/pair.cjs "$work/cert.pem" "$work/key.pem"
     "$exe" "$work/combined.cjs" > "$work/result"
     diff -u "$work/combined" "$work/result"
     if [ -n "${SILKJS_RUNTIME_TESTS:-}" ]; then

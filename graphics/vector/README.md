@@ -41,3 +41,20 @@ order with a prebuilt upstream binary. Use `--no-build` for repeated timing
 runs after a successful build. A Vel/Silk ratio above 1 indicates a slowdown.
 Avoid concurrent builds during measurements. The checksums establish
 output fidelity for these scenes. Performance parity remains unverified.
+
+## Coverage and sampling checks
+
+`cd graphics/vector/tests` and run `vel run --backend=direct -O3` and
+`vel run --backend=llvm -O3`. These compare four-pixel even-odd blends
+with the scalar path using a constant gradient at several opacities.
+They also compare full-row draws with independent per-pixel image samples
+under negative coordinates, wrapped edges and odd widths.
+
+The optimized rasterizer carries the exact endpoint between adjacent
+scanlines. Its even-odd solid path keeps prefix additions in order and
+groups four independent opacity and source-over operations for SIMD.
+`Paint.repeatSpan` composites a full-coverage prefix of a row and returns
+the number of pixels consumed. It uses four-lane coordinate evaluation
+for power-of-two image dimensions. The rasterizer shades the remaining
+pixels, including non-power-of-two and extreme-coordinate cases, with
+`Paint.sample` in a single pass.

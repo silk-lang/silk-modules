@@ -1,5 +1,5 @@
 // Run a sample guest in Chromium. Only known-local resources are available.
-const { chromium } = require('playwright');
+const { withPage } = require('../../../gpu/task_browser/runner.cjs');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const wasm = readFileSync(process.argv[2]);
@@ -7,14 +7,7 @@ const count = Number(process.argv[3] || 2);
 const inputs = process.argv.slice(4).map(f => readFileSync(f));
 const root = resolve(__dirname,'../../..');
 async function run() {
-  const browser = await chromium.launch({
-    executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
-    args:['--enable-unsafe-webgpu','--use-angle=swiftshader','--enable-features=Vulkan'],
-  });
-  try {
-    const page = await browser.newPage();
-    page.on('console',m=>console.log(m.text()));
-    page.on('pageerror',console.error);
+  return withPage({webgpu:true}, async page => {
     await page.route('**/*',route=>{
       const path = new URL(route.request().url()).pathname;
       if (path === '/') return route.fulfill({ contentType:'text/html',body:'<!DOCTYPE html><title>Vel WebGPU</title>' });
@@ -49,6 +42,6 @@ async function run() {
         if (failed.length) throw new Error('frame tolerance exceeded at '+failed.join(', '));
       } finally { runner.close(); }
     },{count,n:inputs.length,renderer:process.env.VEL_RENDERER_FIXTURES==='1'});
-  } finally { await browser.close(); }
+  });
 }
 run().catch(e=>{ console.error(e); process.exitCode=1; });
