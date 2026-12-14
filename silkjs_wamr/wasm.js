@@ -7,7 +7,7 @@ const WebAssembly = (function(native) {
   function install(realm) {
   // Context-specific constructors close over their own operation realm.
   // Brands and guest handle identity, however, belong to the VM's store.
-  const n=realm?function(op,a,b,c,d){return native('inRealm',make,op,a,b,c,d)}:native;
+  const n=realm?function(op,a,b,c,d){return native(make,op,a,b,c,d)}:native;
   function home(fn){
     if(realm)Object.setPrototypeOf(fn,realm.Function.prototype);
     return fn;
@@ -31,7 +31,8 @@ const WebAssembly = (function(native) {
         else if (b && typeof b.slice === 'function') b = b.slice();
         if ((b.byteLength ?? b.length) === 0) throw new CompileError('Empty WebAssembly binary');
       }
-      n('module',this,b,parse(options));
+      if(options===undefined)n('module',this,b);
+      else n('module',this,b,parse(options));
     }
     static exports(m){return n('exports',m)}
     static imports(m){return n('imports',m)}
@@ -263,6 +264,7 @@ const WebAssembly = (function(native) {
   }
 
   function validate(b,options){
+    if(options===undefined)return n('validate',null,b);
     let config;
     try{config=parse(options)}catch(_){return false}
     return n('validate',null,b,config);
