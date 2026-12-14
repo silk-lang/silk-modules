@@ -9,3 +9,4 @@ tests=${2:-../../modules/silkjs/modules/runtime/tests}
 node "$tests/module-resolution-controls-smoke.cjs" "$cli"
 node "$tests/preloads-smoke.cjs" "$cli"
 node "$tests/module-hooks-smoke.cjs" "$cli"
+"$cli" "$tests/loader-private-builtins-smoke.cjs"
