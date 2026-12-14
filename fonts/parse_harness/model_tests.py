@@ -10,7 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 GROUPS = {
-    'model': '''tinos ahem cmap12Font cmap14Font cmapSymbolFont cmap6Font vazirmatn vorgFont
+    'model': '''tinos hvarNames ahem cmap12Font cmap14Font cmapSymbolFont cmap6Font vazirmatn vorgFont
         notoEmoji notoSansJp dmapBatch dmapMappings dmapOnly symbolNotdef macRoman unicodeFormat0
         cmap15Order0 cmap15Order1 cmap15Delta0 cmap15Delta1 dmap15Only'''.split(),
     'cff': ['notoSerifFont', 'notoSerifTable'],
