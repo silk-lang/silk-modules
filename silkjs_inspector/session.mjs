@@ -142,6 +142,30 @@ assert.ok(node_count>0&&edge_count>0)
 assert.equal(heapData.nodes.length,node_count*meta.node_fields.length)
 assert.equal(heapData.edges.length,edge_count*meta.edge_fields.length)
 session.post('HeapProfiler.disable')
+await promised.post('Profiler.enable')
+await assert.rejects(promised.post('Profiler.setSamplingInterval',{interval:1000000001}),{code:'ERR_INSPECTOR_COMMAND'})
+await promised.post('Profiler.setSamplingInterval',{interval:1})
+await promised.post('Profiler.start')
+await promised.post('Profiler.start')
+session.post('Profiler.enable')
+let competing
+session.post('Profiler.start',e=>competing=e)
+assert.equal(competing.code,'ERR_INSPECTOR_COMMAND')
+function sampledWork(n){
+  let total=0
+  for(let i=0;i<n;i++)total+=i
+  return total
+}
+assert.equal(sampledWork(1000),499500)
+const {profile}=await promised.post('Profiler.stop')
+assert.ok(profile.samples.length>0)
+assert.equal(profile.samples.length,profile.timeDeltas.length)
+assert.ok(profile.nodes.some(node=>node.callFrame.functionName==='sampledWork'&&node.callFrame.url.endsWith('session.mjs')&&node.callFrame.lineNumber>0))
+assert.ok(profile.endTime>=profile.startTime)
+assert.equal(profile.silk.intervalMicroseconds,1)
+session.post('Profiler.start')
+session.post('Profiler.disable')
+await promised.post('Profiler.start')
 promised.disconnect()
 session.disconnect()
 console.log('local session passed')
