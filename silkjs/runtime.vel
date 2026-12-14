@@ -21,6 +21,7 @@ import array_range as ranges { pos }
 import ecma_math as jsmath { SumPrecise }
 import reflection
 import atomics
+import native_protocol { NativeFrame, NativeResult, NativeProtocol, constructorProtocol }
 import shared_memory as shared
 import date
 import date_parse
@@ -285,6 +286,9 @@ pub owned struct VM {
   pub localeLanguage: *fn(&mut VM,Value,Value) -> Result<i32,AllocError>,
   pub localeCompare: *fn(&mut VM,Value,Value,Value,Value) -> Result<Value,AllocError>,
   depth: usize,
+  nativeTop: *void,
+  nativeDepth: usize,
+  pub nativeLimit: usize,
   // Local symbol IDs index their optional description. Equal descriptions
   // still produce distinct property keys, including after collection.
   symbols: Vec<u32>,
@@ -413,7 +417,7 @@ impl VM {
       .pinnedValues = Registry.new(), .pendingOwner = .None,
       .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a), .pendingBodies = Vec<Waiting>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
-      .atomics=atomics.Context.new(),
+      .atomics=atomics.Context.new(), .nativeLimit=128,
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
       .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
@@ -3145,6 +3149,177 @@ fn iteratorResult(vm: &mut VM, value: Value, done: bool) -> Result<Value,AllocEr
   return .Ok(result);
 }
 
+// Native function cells use the slot otherwise occupied by a closure's
+// parent-frame index for the static callback address. A packed word holds
+// protocol, uint8 padding arity and uint16 magic. All script values remain
+// in ordinary GC-visible links and capture slots.
+const HOST_FUNCTION: u8=128;
+pub struct NativeSpec {
+  pub callback: *fn(&mut VM,&NativeFrame) -> Result<NativeResult,AllocError>,
+  pub protocol: NativeProtocol,
+  pub length: i32,
+  pub magic: i32,
+  pub realm: Value,
+}
+
+fn nativeKind(vm: &VM,f: Value) -> bool {
+  return f.tag==.Function && f.id<vm.objects.len() && (vm.objects.asSlice()[f.id].kind & HOST_FUNCTION)!=0;
+}
+fn protocol(vm: &VM,f: Value) -> NativeProtocol {
+  return (NativeProtocol)(u8)vm.objects.asSlice()[f.id].mapped;
+}
+
+impl VM {
+  pub fn nativeFrame(self: &Self) -> Option<NativeFrame> {
+    if (self.nativeTop==nullptr) return .None;
+    return unsafe { .Some(*(*NativeFrame)self.nativeTop) };
+  }
+  pub fn nativeArgument(self: &Self,frame: &NativeFrame,index: usize) -> Value {
+    // Declared padding is virtual and never forces a heap allocation.
+    if (index>=frame.count || frame.base>=self.stack.len() || index>=self.stack.len()-frame.base) return undefined();
+    return self.stack.asSlice()[frame.base+index];
+  }
+  pub fn capture(self: &Self,f: Value,index: usize) -> Value {
+    if (!nativeKind(self,f) || self.objects.asSlice()[f.id].elementSlot==0 || index>=self.list(f.id).len())
+      return undefined();
+    return self.list(f.id).asSlice()[index];
+  }
+  pub fn replaceCapture(self: &mut Self,f: Value,index: usize,v: Value) -> bool {
+    if (!nativeKind(self,f) || self.objects.asSlice()[f.id].elementSlot==0 || index>=self.list(f.id).len())
+      return false;
+    self.listMut(f.id).asMutSlice()[index]=v;
+    return true;
+  }
+  pub fn isConstructor(self: &Self,f: Value) -> bool { return constructible(self,f); }
+  fn nativeMemoryError(self: &mut Self) -> Result<Value,AllocError> {
+    obj:=try self.object(2);
+    name:=try self.string("InternalError");
+    message:=try self.string("out of memory");
+    try self.setField(obj,"name",name);
+    try self.setField(obj,"message",message);
+    return .Ok(obj);
+  }
+  fn nativeFailure(self: &mut Self,error: AllocError) -> Result<Value,AllocError> {
+    if (error!=.OutOfMemory) return .Err(error);
+    obj:=match self.nativeMemoryError() { .Ok(v)=>v,.Err(_)=>item(.Null,0) };
+    return .Ok(self.raise(obj));
+  }
+  pub fn makeNative(self: &mut Self,name: str,spec: NativeSpec,captures: &[Value]) -> Result<Value,AllocError> {
+    return match self.allocateNative(name,spec,captures) {
+      .Ok(v)=>.Ok(v), .Err(error)=>self.nativeFailure(error),
+    };
+  }
+  fn allocateNative(self: &mut Self,name: str,spec: NativeSpec,captures: &[Value]) -> Result<Value,AllocError> {
+    if (spec.callback==nullptr || (spec.realm.tag!=.Undefined &&
+        (spec.realm.tag!=.Object || spec.realm.id>=self.objects.len() || spec.realm.id>=REALM_MASK)))
+      return .Ok(self.fail(.TypeError));
+    calleeRealm:=spec.realm.tag==.Undefined ? self.allocationRealm() : spec.realm;
+    n: usize=0;
+    if (spec.protocol!=.Data) while (n<name.len && name[n]!=0) n++;
+    title:=try self.string(name[..n]);
+    length:=try self.string("length");
+    label:=try self.string("name");
+    f:=try self.make(.Function);
+    slot:=&mut self.objects.asMutSlice()[f.id];
+    slot.function=NO_NODE;
+    slot.kind=HOST_FUNCTION;
+    slot.base=unsafe { (usize)spec.callback };
+    slot.mapped=(usize)(u8)spec.protocol | ((usize)(u8)spec.length<<8) | ((usize)(u16)spec.magic<<16);
+    slot.classBody=link(calleeRealm);
+    if (captures.len!=0) {
+      try self.attachElements(f.id);
+      try self.listMut(f.id).pushSlice(captures);
+    }
+    try intrinsicField(self,f,length,number((f64)spec.length),HIDDEN|READ_ONLY);
+    try intrinsicField(self,f,label,title,HIDDEN|READ_ONLY);
+    try self.stack.reserve((usize)(u8)spec.length);
+    return .Ok(f);
+  }
+}
+
+// Convert float operands in order before publishing the borrowed arguments
+// to the callback. A conversion can recursively enter the same function.
+fn nativeEntry(vm: &mut VM,frame: &mut NativeFrame) -> Result<NativeResult,AllocError> {
+  p:=frame.protocol;
+  addr:=vm.objects.asSlice()[frame.callee.id].base;
+  callback:=unsafe { (*fn(&mut VM,&NativeFrame) -> Result<NativeResult,AllocError>)addr };
+  if (p==.Getter || p==.GetterMagic) frame.count=0;
+  if ((p==.Setter || p==.SetterMagic) && frame.count>1) frame.count=1;
+  if (p!=.FloatUnary && p!=.FloatBinary) return callback(vm,frame);
+  base:=vm.stack.len();
+  count: usize=p==.FloatUnary ? 1 : 2;
+  for (i: usize=0;i<count;i++) {
+    input:=vm.nativeArgument(frame,i);
+    value:=try numberInput(vm,input);
+    if (vm.fault!=.None) { vm.stack.truncate(base);return .Ok({}); }
+    try vm.stack.push(number(value));
+  }
+  frame.base=base;
+  frame.count=count;
+  result:=callback(vm,frame);
+  vm.stack.truncate(base);
+  return result;
+}
+
+fn dispatchHost(vm: &mut VM,f: Value,receiver: Value,base: usize,count: usize,flags: i32,
+                next: bool) -> Result<NativeResult,AllocError> {
+  info:=vm.objects.asSlice()[f.id].mapped;
+  p:=protocol(vm,f);
+  framed:=!next && p!=.Data && p!=.Frameless;
+  if (framed && vm.nativeDepth>=vm.nativeLimit) return .Ok({.value=vm.fail(.RangeError)});
+  if ((flags&1)==0) {
+    if (p==.Constructor || p==.ConstructorMagic) return .Ok({.value=vm.fail(.TypeError)});
+    if (p==.ConstructorOrFunction || p==.ConstructorOrFunctionMagic) receiver=undefined();
+  }
+  readable: usize=(info>>8)&255;
+  if (next) readable=1;
+  if (p==.Frameless || count>readable) readable=count;
+  magic:=p==.Data ? (i32)(u16)(info>>16) : (i32)(i16)(info>>16);
+  if (p!=.Data && p!=.GenericMagic && p!=.ConstructorMagic && p!=.ConstructorOrFunctionMagic &&
+      p!=.GetterMagic && p!=.SetterMagic && p!=.IteratorNext) magic=0;
+  realm:=vm.objects.asSlice()[f.id].classBody.value();
+  if (!framed || realm.tag==.Undefined) realm=vm.allocationRealm();
+  priorRealm:=vm.realm;
+  switchRealm:=framed && realm.tag==.Object && !same(realm,vm.allocationRealm());
+  if (switchRealm) vm.setAllocationRealm(realm);
+  prior:=vm.nativeTop;
+  frame: NativeFrame={f,receiver,realm,p,count,readable,magic,flags,base,vm.nativeDepth};
+  if (framed) {
+    vm.nativeTop=unsafe { (*void)&mut frame };
+    vm.nativeDepth++;
+  }
+  result:=nativeEntry(vm,&mut frame);
+  if (framed) {
+    vm.nativeTop=prior;
+    vm.nativeDepth--;
+  }
+  if (switchRealm) vm.setAllocationRealm(priorRealm==0 ? undefined() : item(.Object,priorRealm-1));
+  return result;
+}
+
+fn hostResult(vm: &mut VM,f: Value,receiver: Value,base: usize,count: usize,flags: i32) -> Result<Value,AllocError> {
+  result:=try dispatchHost(vm,f,receiver,base,count,flags,false);
+  if (vm.fault!=.None) return .Ok(undefined());
+  if (protocol(vm,f)==.IteratorNext && result.done<2) return iteratorResult(vm,result.value,result.done==1);
+  return .Ok(result.value);
+}
+
+impl VM {
+  // Unlike JS construction, this low-level ABI forwards every flag bit.
+  pub fn callNative(self: &mut Self,f: Value,receiver: Value,args: &[Value],flags: i32) -> Result<Value,AllocError> {
+    if (self.fault!=.None) return .Ok(undefined());
+    if (!nativeKind(self,f)) return .Ok(self.fail(.TypeError));
+    base:=self.stack.len();
+    if let .Err(error)=self.stack.pushSlice(args) { return self.nativeFailure(error); }
+    result:=hostResult(self,f,receiver,base,args.len,flags);
+    self.stack.truncate(base);
+    return match result {
+      .Ok(v)=>.Ok(v),
+      .Err(error)=>self.nativeFailure(error),
+    };
+  }
+}
+
 fn indexedLength(vm: &mut VM, obj: Value) -> Result<usize,AllocError>;
 
 // ECMAScript string iteration advances by Unicode scalar, unlike indexed
@@ -3440,6 +3615,10 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
       _ := writeDate(vm,receiver,t);
       result = receiver;
     }
+  }
+  else if (nativeKind(vm,callee)) {
+    if (construct && !constructible(vm,callee)) result=vm.fail(.TypeError);
+    else { incoming:=construct ? vm.newTarget : receiver; result=try hostResult(vm,callee,incoming,args,argc,construct ? 1 : 0); }
   }
   else if (vm.isProxy(callee)) {
     target := vm.objects.asSlice()[callee.id].proxy.value();
@@ -7859,6 +8038,7 @@ fn dateCall(vm: &mut VM, id: u32, ctor: Value, receiver: Value, args: usize,
 fn constructible(vm: &VM, callable: Value) -> bool {
   while (callable.tag == .Function) {
     if ((vm.objects.asSlice()[callable.id].kind & NO_CONSTRUCT)!=0) return false;
+    if (nativeKind(vm,callable)) return constructorProtocol(protocol(vm,callable));
     f := vm.objects.asSlice()[callable.id].function;
     if (f != NO_NODE) {
       def := vm.program.functions()[f];
@@ -9560,7 +9740,7 @@ impl VM {
     return fieldData(self,self.objects.asSlice()[obj.id].fields.asSlice()[i]);
   }
   pub fn getField(self: &Self, obj: Value, key: str) -> Value {
-    if (obj.tag != .Object) return undefined();
+    if (!reference(obj) || obj.id>=self.objects.len()) return undefined();
     fields := self.objects.asSlice()[obj.id].fields.asSlice();
     for (i: usize = 0; i < fields.len; i++) {
       k := fields[i].key();
@@ -9644,6 +9824,10 @@ impl VM {
       if (obj.function != NO_NODE) {
         params := self.program.functions()[obj.function].params;
         return params <= bound ? 0 : (i32)(params-bound);
+      }
+      if (nativeKind(self,function)) {
+        length: usize=(obj.mapped>>8)&255;
+        return length<=bound ? 0 : (i32)(length-bound);
       }
       bound += self.elementLists.asSlice()[obj.elementSlot-1].len()-1;
       function = obj.proxy.value();
@@ -10239,7 +10423,7 @@ impl VM {
       } else {
         obj := &mut self.objects.asMutSlice()[i];
         tag := marks.objects.asSlice()[i];
-        if (tag == (u8)Tag.Function && obj.base != 0) obj.base = marks.frames.asSlice()[obj.base]-1;
+        if (tag == (u8)Tag.Function && obj.function!=NO_NODE && obj.base != 0) obj.base = marks.frames.asSlice()[obj.base]-1;
         if (tag == (u8)Tag.Object && obj.kind == ARGUMENTS_KIND) {
           fields := obj.fields.asMutSlice();
           for (j: usize = 0; j < fields.len; j++) {
