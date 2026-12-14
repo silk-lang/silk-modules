@@ -397,8 +397,28 @@ vel --root "$PWD" --cfg allocChecks -O3 -o build/loom-alloc loom/tests.vel
 build/loom-alloc
 ```
 
-This interface uses typed sibling lists. The parent still routes events to child handles and manages child subscriptions. Heterogeneous runtime registration, cross-instance event propagation, inherited services and per-instance scheduling remain open.
+### Mixing child contracts
+
+Use [`Registry<Parent>`](registry.vel) for a single sibling order containing different child models, props, messages or output types. It uses the same key lookup, move plan and retained handles as `Children`. Registration gives each implementation its own kind. Changing the registration at a key remounts that child, even if both implementations use the same model type.
+
+Bind each component once and retain its registration in the parent. For example, a parent with two counters and a label can build a batch like this. The mappers return the same parent message type.
+
+```vel
+items := Registry<Action>.make(a);
+counters := try items.bind(counterComponent);
+labels := try items.bind(labelComponent);
+try items.child(counters, .Some(1), firstProps, onCount);
+try items.child(labels, .None, labelProps, onLabel);
+try items.child(counters, .Some(2), secondProps, onCount);
+try items.reconcile();
+```
+
+Pass `.Some(key)` for a keyed child or `.None` for unkeyed ordinal matching. Each successful `reconcile()` starts an empty pending batch. Call `begin()` to discard an unfinished batch or restart after a failed initialization. Previous models and mappers remain available on failure. Props, messages and outputs may own buffers. Keep any borrowed resources in props or models valid throughout their mounted lifetime.
+
+Keep registrations and handles with their originating list. `model<Counter>(handle)` borrows a live model of that type. `send<Increment>(handle, message)` checks both the generation and message type before delivery. Stale handles and mismatched types return `.None`. Use `sendTo` to queue mapped outputs in a parent inbox. The regular `Children` implementation stays independent of the registry. The [allocation checks](instances_tests.vel) also cover 200 warmed rotations of 128 children with two contracts.
+
+The parent still routes events to child handles and manages child subscriptions. Cross-instance event propagation, inherited services and per-instance scheduling remain open.
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic model migration and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol and remaining DevTools panels remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed or mixed nested children. Suspending fiber commands, service injection, automatic model migration and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the full JSPI and WebGPU canvas runtime, cross-platform window hosting beyond X11 and headless, full inspector protocol and remaining DevTools panels remain open. The browser widgets use native elements and require a host to forward their changes into the model. The component gallery checks the four upstream role and state snapshots. The native Gallery measures differences from the upstream PNGs. Exact layout and image parity remain open.

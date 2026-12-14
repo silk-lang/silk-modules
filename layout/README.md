@@ -41,6 +41,14 @@ Check the boolean result of each compute before reading geometry. `sourceBounds(
 - Flexbox supports row and column directions, RTL, order, reversal, multiline wrapping, gaps, automatic minimums, auto margins, first and last baseline groups and alignment. The flexible length algorithm repeatedly freezes clamped items and redistributes remaining space with scaled shrink weights and fractional factors.
 - Grid supports row and column flow, dense or sparse packing, explicit placement, spans, gaps, fixed, percent, auto, fractional and pixel-minimum flexible tracks. Linear row-major placement with fixed column counts supports up to 1,024 rows and 64 columns. The occupancy map for explicit placements, spans, column flow and collapsed tracks supports up to 64 tracks per axis including implicit tracks. Invalid spans, out-of-range templates and overflow of the occupancy map make the compute fail.
 
+For Grid Lanes, set `style.display = Display.Grid`, `style.gridLanes = true`
+and supply a column or row template. Set `itemTolerance` in CSS pixels.
+Automatic placement chooses a lane within that distance of the shortest
+available one, starting at the cursor. Each item advances all the lanes
+it spans. Placement supports up to 64 lanes, explicit starts and spans,
+order, RTL, gaps and content alignment. Complex intrinsic contributions
+and automatic repetition with empty collapsed lanes are simplified.
+
 For four equal grid columns set `style.columns = Template.repeat(4, Track.minmax(0, 1))`. For heterogeneous tracks use `Template.range(start, count)` and pass a shared track slice to `tree.computeWithTracks(width, height, tracks)`. Set `style.rows.implicit` or `style.columns.implicit` to change automatic track sizing. A child uses one-based `gridColumn` and `gridRow` starts, with zero selecting auto placement. Both spans default to one.
 
 ## Responsive grids
@@ -119,7 +127,14 @@ justification. A fixed-size `Atomic` unit uses its supplied height as
 its baseline. With `profile.layoutAround(units, width, exclusion)` a
 rectangular `Exclusion` can divide a line into two fragments, restrict
 wrapping to one side, or move the line below the rectangle. Its bounds
-are relative to the text run. The RTL option handles reversed placement, override and
+are relative to the text run. `profile.layoutShaped` projects opaque
+image rows into each line and applies a circular shape margin within the
+float box. Pass one `ShapeRow` per row with normalized left and right
+edges. Inverted edges describe transparent rows.
+Use `ellipse`, `polygon` and `rounded` to project basic outlines onto
+a horizontal interval. `profile.layoutBetween` supports opposing floats. An `Anchor` unit records a hypothetical position without taking inline
+space. Its `anchorOffset` shifts the recorded rectangle from the insertion
+point. The RTL option handles reversed placement, override and
 Latin or numeric fields. General Unicode bidi resolution and font shaping
 remain the host's responsibility. See [profile_tests.vel](profile_tests.vel)
 for measured clusters and [the harness](harness/state.vel) for integrating

@@ -2,6 +2,12 @@
 
 At [modules f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7), **4,094** `test effect fn` declarations occur in **565** Silk files under **72** manifests. The dashboard counts the 46,061 public declaration lines separately.
 
+## Reviewed suites
+
+[The check map](checks.csv) records file-level correspondences separately from function-name guesses. Its first 20 rows cover 136 upstream tests across [graphics codecs](../codec/UPSTREAM.md), [math and animation tracks](../gfx/example/src/tracks.vel) and [editing](../silkui/browser/editing_tests.vel). The generator checks each Vel path and the number of named tests in each listed Silk source it visits. If the upstream pin changes, review the assertions even if the count stays the same.
+
+In the **Silk tests** view choose **Reviewed suite mapping** or **No reviewed mapping**. The latter includes many tests whose behavior is exercised elsewhere. Neither group is a pass rate. The optional `reviewed_checks` column holds the reviewed Vel files. Older CSVs without it still load.
+
 ## Build and explore
 
 Run from the Vel modules checkout with Python 3.9 or newer. Reuse the two source CSVs if they already describe the same checkout and directory mappings.

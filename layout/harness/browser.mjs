@@ -1,9 +1,10 @@
 // Optional Chrome comparison. Only data from the input geometry is used.
 import {createRequire} from 'node:module';
 import {existsSync} from 'node:fs';
-export function openBrowser(path,showBars=false) {
+export function openBrowser(path,showBars=false,experimental=false) {
   const {chromium}=createRequire(import.meta.url)('playwright');
   return chromium.launch({executablePath:path||(existsSync('/usr/bin/chromium')?'/usr/bin/chromium':undefined),headless:true,
+    args:experimental?['--enable-experimental-web-platform-features']:[],
     ignoreDefaultArgs:showBars?['--hide-scrollbars']:[]});
 }
 // Classic scrollbar metrics are platform values. Measure the actual
@@ -80,6 +81,24 @@ export async function readBoxes(input) {
     }
     for (const [name,v] of Object.entries(n.style)) {
       if (name.endsWith('Safety')||name==='replaced'||name==='aspectRatioAuto') continue;
+      if (name==='shapeOutside') {
+        const a=v.values?.map(k=>value(k))||[];
+        const box=v.box||'margin-box';
+        if (v.kind==='circle') el.style.shapeOutside=`circle(${v.radiusX||a[0]} at ${a[1]} ${a[2]}) ${box}`;
+        else if (v.kind==='ellipse') el.style.shapeOutside=`ellipse(${v.radiusX||a[0]} ${v.radiusY||a[1]} at ${a[2]} ${a[3]}) ${box}`;
+        else if (v.kind==='polygon') {
+          const points=[];
+          for (let i=0;i<a.length;i+=2) points.push(a[i]+' '+a[i+1]);
+          el.style.shapeOutside=`polygon(${points.join(',')}) ${box}`;
+        } else if (v.kind==='box') {
+          el.style.borderRadius=a.slice(0,4).join(' ')+' / '+a.slice(4).join(' ');
+          el.style.shapeOutside=box;
+        } else if (v.kind==='inset') {
+          el.style.shapeOutside=`inset(${a.slice(0,4).join(' ')} round ${a.slice(4,8).join(' ')} / ${a.slice(8).join(' ')}) ${box}`;
+        } else return null;
+        if (!el.style.shapeOutside) return null;
+        continue;
+      }
       if (name==='fontKey') {
         const font=input.fonts?.[v-1];
         if (!font || !CSS.supports('font-size-adjust','ch-width 0.5')) return null;
@@ -121,6 +140,11 @@ export async function readBoxes(input) {
       const prefix=safety&&safety!=='default'?safety+' ':'';
       el.style[key]=prefix+value(v,unitless.has(name)?'':'px')+(name.startsWith('border')?' solid':'');
       if (!el.style[key]) return null;
+    }
+    // The root enters its own formatting context in native layout. A
+    // nested div needs flow-root to contain floats in the same way.
+    if (!image && n.parent===null && ['block','flow','block flow','flow block'].includes(n.style.display??'block')) {
+      el.style.display='flow-root';
     }
     (n.parent===null?document.body:nodes[n.parent]).appendChild(el);
     nodes.push(el);

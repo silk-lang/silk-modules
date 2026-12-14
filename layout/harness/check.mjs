@@ -286,7 +286,7 @@ async function chrome() {
   const {readBoxes,openBrowser,scrollbarMetrics}=await import('./browser.mjs');
   const path=option('--chrome',process.env.CHROMIUM);
   const browser=await openBrowser(path);
-  let classic,classicPage,metrics;
+  let classic,classicPage,metrics,experimental,lanesPage;
   const results={passed:[],unsupported:[],failures:[]};
   try {
     const normal=await browser.newPage();
@@ -296,7 +296,12 @@ async function chrome() {
         classicPage=await classic.newPage();
         metrics=await classicPage.evaluate(scrollbarMetrics);
       }
-      const page=input.scrollbars?classicPage:normal;
+      const lanes=input.nodes.some(n=>n.style?.display?.endsWith('grid-lanes'));
+      if (lanes&&!experimental) {
+        experimental=await openBrowser(path,false,true);
+        lanesPage=await experimental.newPage();
+      }
+      const page=lanes?lanesPage:input.scrollbars?classicPage:normal;
       const response=invoke(input.scrollbars?{...input,scrollbars:metrics}:input,true);
       if (!response) {results.unsupported.push(name);continue;}
       await page.setViewportSize(input.viewport);
@@ -306,7 +311,7 @@ async function chrome() {
       if (fail) results.failures.push({name,...fail});
       else results.passed.push(name);
     }
-  } finally {await classic?.close();await browser.close();}
+  } finally {await experimental?.close();await classic?.close();await browser.close();}
   report(results);
 }
 const task=args[0]||'smoke';

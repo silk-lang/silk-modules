@@ -60,7 +60,7 @@ if args.tests:
         if (suites.setdefault(manifest, case["test_files"]) != case["test_files"] or
                 stems.setdefault(file, case["same_file_stem"]) != case["same_file_stem"]):
             parser.error(f"inconsistent Vel test locations for {file}")
-        by_file[file].append([line, case["name"], case["same_name_locations"], case["suffix_locations"]])
+        by_file[file].append([line, case["name"], case["same_name_locations"], case["suffix_locations"], case.get("reviewed_checks") or ""])
     for row in data:
         for item in row[-1]:
             item.extend([by_file[item[0]], stems.get(item[0], "")])
@@ -93,12 +93,13 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <section><input type="search" id="search" aria-label="Search" placeholder="Find a package, source path or declaration">
 <select id="order" aria-label="Sort"><option>Most Silk files</option><option>Most declarations</option><option>Package name</option></select>
 <select id="locations" aria-label="Vel test locations" hidden>
-<option value="all">All tests</option><option value="exact">Same function name</option>
+<option value="all">All tests</option>
+<option value="reviewed">Reviewed suite mapping</option><option value="unreviewed">No reviewed mapping</option><option value="exact">Same function name</option>
 <option value="suffix">Test suffix removed</option><option value="stem">Same file stem</option>
 <option value="none">No function or file name candidate</option><option value="no-suite">No mapped Vel test file</option></select>
 <label id="missingLabel"><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
 <p class="dim" id="count" aria-live="polite"></p>
-<p class="dim" id="testNote" hidden>Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
+<p class="dim" id="testNote" hidden>Reviewed suites were mapped by hand at the file level. A missing mapping means the comparison is still open. Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
 <p class="dim" id="declarationNote">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
 <div id="out"></div></main>
 <script>
@@ -133,6 +134,8 @@ function view(showTests){
 }
 function matchesLocation(row,stem,suites){
  switch($('locations').value){
+  case 'reviewed':return !!row[4];
+  case 'unreviewed':return !row[4];
   case 'exact':return !!row[2];
   case 'suffix':return !!row[3];
   case 'stem':return !!stem;
@@ -148,9 +151,10 @@ function table(file,entries){
   const tr=el('tr'),l=el('td'),right=el('td',undefined,'dim');
   l.append(link(file,row[0]),el('code',' '+(tests?row[1]:row[1]+' '+row[2])));
   if(tests){
+   if(row[4])right.append(el('strong','Reviewed suite · '+row[4]));
    if(row[2])right.append(el('div','Same name · '+row[2]));
    if(row[3])right.append(el('div','Test suffix removed · '+row[3]));
-   if(!row[2]&&!row[3])right.textContent='No function name candidate'
+   if(!row[2]&&!row[3]&&!row[4])right.textContent='No function name candidate'
   }else right.textContent=row[3]||'No same-name candidate';
   tr.append(l,right);t.append(tr)
  }
@@ -194,7 +198,7 @@ function update(){
   let files=[],n=0;
   for(const [file,decl,cases,stem] of all){
    const keep=wide||matches(file);
-   const chosen=tests?cases.filter(d=>matchesLocation(d,stem,suites)&&(keep||matches(file+':'+d[0])||matches(stem)||matches(d[1])||matches(d[2])||matches(d[3])))
+   const chosen=tests?cases.filter(d=>matchesLocation(d,stem,suites)&&(keep||matches(file+':'+d[0])||matches(stem)||matches(d[1])||matches(d[2])||matches(d[3])||matches(d[4])))
                      :decl.filter(d=>(!missing||!d[3])&&(keep||matches(d[2])));
    if(chosen.length||(!tests&&keep&&!missing)){files.push([file,chosen,stem]);n+=chosen.length}
   }

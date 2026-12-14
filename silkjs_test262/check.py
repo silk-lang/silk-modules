@@ -4,7 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import resource
-from statistics import median
+from statistics import median, quantiles
 import subprocess
 import tempfile
 
@@ -91,6 +91,13 @@ def cpu():
     return usage.ru_utime + usage.ru_stime
 
 
+def spread(rows):
+    if len(rows) < 4:
+        return ""
+    q1, _, q3 = quantiles(rows, method="inclusive")
+    return f" (IQR {q1:.1f} to {q3:.1f})"
+
+
 def corpus(binary, root, baseline, runs):
     files = [f"test/language/expressions/{operation}/S11.6.{part}_A2.1_T{n}.js"
              for operation, part in (("addition", 1), ("subtraction", 2))
@@ -120,11 +127,11 @@ def corpus(binary, root, baseline, runs):
             started = cpu()
             expect(invoke(target, root, args + batch), ("", ""))
             samples[target].append((cpu() - started) * 1e6 / len(batch))
-    ratio = median(new / old for old, new in zip(samples[baseline], samples[binary]))
+    changes = [(new / old - 1) * 100 for old, new in zip(samples[baseline], samples[binary])]
     print(f"{runs} alternating pairs, {len(batch)} variants per process")
     for target, rows in samples.items():
-        print(f"{target} median CPU {median(rows):.1f} us per variant")
-    print(f"Paired median CPU change {(ratio - 1) * 100:+.1f}%")
+        print(f"{target} median CPU {median(rows):.1f} us per variant{spread(rows)}")
+    print(f"Paired median CPU change {median(changes):+.1f}%{spread(changes)}")
 
 
 def main():

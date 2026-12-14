@@ -1,0 +1,271 @@
+// Adapted from loom/src/instances.silk. One sibling order can contain
+// unrelated component contracts and still use one minimal movement plan.
+import loom { Html }
+import loom.diff { Mutation, keyed, plain }
+import loom.instances { Component, Children, Description, Handle }
+import loom.runtime { Inbox }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.layout { AllocError }
+import std.mem.ops
+
+// Registration belongs to the list which issued it. The type parameters
+// keep props, messages and output mappers checked at the call site.
+pub struct Registration<A, P, M, O> { index: u32, pool: *void }
+
+pub struct Binding<Parent> {
+  pool: *void,
+  ops: *const Callbacks<Parent>,
+  index: usize,
+  bank: u32,
+}
+
+pub owned struct Model {
+  state: *void,
+  alloc: AllocRef,
+  typeId: u64,
+  messageId: u64,
+  destroy: *fn(AllocRef, *void),
+}
+
+impl Drop for Model {
+  fn drop(self: &mut Self) {
+    if (self.state != nullptr) (self.destroy)(self.alloc, self.state);
+  }
+}
+
+pub struct Callbacks<Parent> {
+  clear: *fn(*void, u32),
+  release: *fn(AllocRef, *void),
+  mount: *fn(AllocRef, &Binding<Parent>) -> Result<Model, AllocError>,
+  same: *fn(&Binding<Parent>, &Binding<Parent>) -> bool,
+  changed: *fn(&mut Model, &Binding<Parent>, &Binding<Parent>),
+  send: *fn(&mut Model, &Binding<Parent>, *void) -> Option<Parent>,
+  view: *fn(&Model, &Binding<Parent>, &mut Html),
+}
+
+pub owned struct Contract<Parent> {
+  id: u64,
+  alloc: AllocRef,
+  pool: *void,
+  ops: *const Callbacks<Parent>,
+}
+
+impl<Parent> Drop for Contract<Parent> {
+  fn drop(self: &mut Self) {
+    if (self.pool != nullptr) unsafe { ((*self.ops).release)(self.alloc, self.pool); }
+  }
+}
+
+pub owned struct Entry<P, O, Parent> {
+  props: P,
+  map: *fn(O) -> Parent,
+}
+
+// Each pool lives at a stable address until Registry drops its contracts.
+// The callbacks next to its component are specialized for exactly that pool.
+// A child kind is the registration index, so a retained pair always belongs
+// to one contract. Bindings index the current or pending vector. Neither
+// vector changes during reconciliation. A failed init keeps the old vector
+// and its model references alive while begin() discards the pending batch.
+pub owned struct Pool<A, P, M, O, Parent> {
+  app: Component<A, P, M, O>,
+  ops: Callbacks<Parent>,
+  first: Vec<Entry<P, O, Parent>>,
+  second: Vec<Entry<P, O, Parent>>,
+}
+
+impl<A, P, M, O, Parent> Pool<A, P, M, O, Parent> {
+  fn release(a: AllocRef, ctx: *void) {
+    unsafe {
+      p := (*Self)ctx;
+      Mem.dropInPlace<Self>(p);
+      freeRawArray<Self>(a, p, 1);
+    }
+  }
+  fn clear(ctx: *void, bank: u32) {
+    unsafe {
+      p := (*Self)ctx;
+      if (bank == 0) (*p).first.clear();
+      else (*p).second.clear();
+    }
+  }
+  fn get(self: &Self, bank: u32, index: usize) -> &Entry<P, O, Parent> {
+    if (bank == 0) return &self.first.asSlice()[index];
+    return &self.second.asSlice()[index];
+  }
+  fn add(self: &mut Self, bank: u32, item: Entry<P, O, Parent>) -> Result<usize, AllocError> {
+    if (bank == 0) {
+      try self.first.push(item);
+      return .Ok(self.first.len() - 1);
+    }
+    try self.second.push(item);
+    return .Ok(self.second.len() - 1);
+  }
+  fn destroy(a: AllocRef, ctx: *void) {
+    unsafe {
+      Mem.dropInPlace<A>((*A)ctx);
+      freeRawArray<A>(a, (*A)ctx, 1);
+    }
+  }
+  fn mount(a: AllocRef, b: &Binding<Parent>) -> Result<Model, AllocError> {
+    unsafe {
+      p := (*Self)b.pool;
+      item := (*p).get(b.bank, b.index);
+      model := try ((*p).app.init)(a, &item.props);
+      storage := try allocRawArray<A>(a, 1);
+      *storage = model;
+      result: Model = { storage, a, Type.id<A>(), Type.id<M>(), Self.destroy };
+      return .Ok(result);
+    }
+  }
+  fn same(old: &Binding<Parent>, next: &Binding<Parent>) -> bool {
+    unsafe {
+      p := (*Self)next.pool;
+      a := (*p).get(old.bank, old.index);
+      b := (*p).get(next.bank, next.index);
+      return ((*p).app.same)(&a.props, &b.props);
+    }
+  }
+  fn changed(model: &mut Model, old: &Binding<Parent>, next: &Binding<Parent>) {
+    unsafe {
+      p := (*Self)next.pool;
+      a := (*p).get(old.bank, old.index);
+      b := (*p).get(next.bank, next.index);
+      ((*p).app.propsChanged)(&mut *(*A)model.state, &a.props, &b.props);
+    }
+  }
+  fn send(model: &mut Model, b: &Binding<Parent>, msg: *void) -> Option<Parent> {
+    unsafe {
+      p := (*Self)b.pool;
+      item := (*p).get(b.bank, b.index);
+      message := match ops.take<M>(&mut *(*Option<M>)msg) { .Some(v) => v, .None => { return .None; } };
+      result := ((*p).app.update)(&mut *(*A)model.state, &item.props, message);
+      return match result { .Some(output) => .Some((item.map)(output)), .None => .None };
+    }
+  }
+  fn view(model: &Model, b: &Binding<Parent>, h: &mut Html) {
+    unsafe {
+      p := (*Self)b.pool;
+      item := (*p).get(b.bank, b.index);
+      ((*p).app.view)(&*(*A)model.state, &item.props, h);
+    }
+  }
+
+  fn make(a: AllocRef, app: Component<A, P, M, O>) -> Result<Contract<Parent>, AllocError> {
+    callbacks: Callbacks<Parent> = { Self.clear, Self.release, Self.mount, Self.same, Self.changed, Self.send, Self.view };
+    pool: Self = { app, callbacks, Vec<Entry<P, O, Parent>>.new(a), Vec<Entry<P, O, Parent>>.new(a) };
+    ptr := try allocRawArray<Self>(a, 1);
+    unsafe {
+      *ptr = pool;
+      contract: Contract<Parent> = { Type.id<Self>(), a, ptr, &(*ptr).ops };
+      return .Ok(contract);
+    }
+  }
+}
+
+pub owned struct Registry<Parent> {
+  alloc: AllocRef,
+  children: Children<Model, Binding<Parent>, *void, Parent, Parent>,
+  contracts: Vec<Contract<Parent>>,
+  pending: Vec<Description<Binding<Parent>, Parent, Parent>>,
+  bank: u32,
+}
+
+impl<Parent> Registry<Parent> {
+  fn dispatchMount(a: AllocRef, b: &Binding<Parent>) -> Result<Model, AllocError> {
+    return unsafe { ((*b.ops).mount)(a, b) };
+  }
+  fn dispatchSame(old: &Binding<Parent>, next: &Binding<Parent>) -> bool {
+    return unsafe { ((*next.ops).same)(old, next) };
+  }
+  fn dispatchChanged(model: &mut Model, old: &Binding<Parent>, next: &Binding<Parent>) {
+    unsafe { ((*next.ops).changed)(model, old, next); }
+  }
+  fn dispatchSend(model: &mut Model, b: &Binding<Parent>, msg: *void) -> Option<Parent> {
+    return unsafe { ((*b.ops).send)(model, b, msg) };
+  }
+  fn dispatchView(model: &Model, b: &Binding<Parent>, h: &mut Html) {
+    unsafe { ((*b.ops).view)(model, b, h); }
+  }
+  fn dispatchIdentity(v: Parent) -> Parent { return v; }
+
+  pub fn make(a: AllocRef) -> Self {
+    app: Component<Model, Binding<Parent>, *void, Parent> = {
+      Self.dispatchMount, Self.dispatchSame, Self.dispatchChanged, Self.dispatchSend, Self.dispatchView
+    };
+    result: Self = {
+      .alloc = a, .children = Children<Model, Binding<Parent>, *void, Parent, Parent>.make(a, app),
+      .contracts = Vec<Contract<Parent>>.new(a), .pending = Vec<Description<Binding<Parent>, Parent, Parent>>.new(a),
+    };
+    return result;
+  }
+
+  // Bind once per component implementation. Props are retained until the
+  // next successful reconciliation, including props with owned resources.
+  pub fn bind<A, P, M, O>(self: &mut Self, app: Component<A, P, M, O>) -> Result<Registration<A, P, M, O>, AllocError> {
+    if (self.contracts.len() >= 0xffffffffU) return .Err(.Overflow);
+    contract := try Pool<A, P, M, O, Parent>.make(self.alloc, app);
+    key: Registration<A, P, M, O> = { (u32)self.contracts.len(), contract.pool };
+    try self.contracts.push(contract);
+    return .Ok(key);
+  }
+
+  // Discard a pending batch, for example after an init error.
+  pub fn begin(self: &mut Self) {
+    self.pending.clear();
+    for (i: usize = 0; i < self.contracts.len(); i++) {
+      c := &self.contracts.asSlice()[i];
+      unsafe { ((*c.ops).clear)(c.pool, self.bank); }
+    }
+  }
+
+  pub fn child<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>, id: Option<u64>,
+      props: P, map: *fn(O) -> Parent) -> Result<bool, AllocError> {
+    if ((usize)key.index >= self.contracts.len()) return .Err(.InvalidLayout);
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return .Err(.InvalidLayout);
+    try self.pending.reserve(1);
+    item: Entry<P, O, Parent> = { props, map };
+    i := unsafe { try (*(*Pool<A, P, M, O, Parent>)c.pool).add(self.bank, item) };
+    row: Binding<Parent> = { c.pool, c.ops, i, self.bank };
+    child := match id { .Some(value) => keyed(value, key.index), .None => plain(key.index) };
+    d: Description<Binding<Parent>, Parent, Parent> = { child, row, Self.dispatchIdentity };
+    return self.pending.push(d);
+  }
+
+  pub fn reconcile(self: &mut Self) -> Result<usize, AllocError> {
+    mutations := try self.children.reconcile(self.pending.asSlice());
+    self.bank ^= 1;
+    self.begin();
+    return .Ok(mutations);
+  }
+  pub fn operations(self: &Self) -> &[Mutation] { return self.children.operations(); }
+  pub fn len(self: &Self) -> usize { return self.children.len(); }
+  pub fn handle(self: &Self, i: usize) -> Option<Handle> { return self.children.handle(i); }
+
+  // The reference is tied to this borrow of the registry. Only the
+  // matching model type can borrow the storage allocated in Pool.mount.
+  pub fn model<A>(self: &Self, handle: Handle) -> Option<&A> {
+    item := match self.children.model(handle) { .Some(v) => v, .None => { return .None; } };
+    if (item.typeId != Type.id<A>()) return .None;
+    return unsafe { Option<&A>.Some(&*(*A)item.state) };
+  }
+
+  pub fn send<M>(self: &mut Self, handle: Handle, msg: M) -> Option<Parent> {
+    item := match self.children.model(handle) { .Some(v) => v, .None => { return .None; } };
+    if (item.messageId != Type.id<M>()) return .None;
+    // Synchronous dispatch moves a matching message out of this option.
+    // Rejected messages and undelivered payloads drop at the caller.
+    payload: Option<M> = .Some(msg);
+    return unsafe { self.children.send(handle, (*void)&mut payload) };
+  }
+
+  pub fn sendTo<M>(self: &mut Self, handle: Handle, msg: M, inbox: &mut Inbox<Parent>) {
+    if let .Some(output) = self.send<M>(handle, msg) { inbox.send(output); }
+  }
+  pub fn render(self: &Self, h: &mut Html) { self.children.render(h); }
+  pub fn renderChanged(self: &mut Self, index: usize, h: &mut Html) -> bool {
+    return self.children.renderChanged(index, h);
+  }
+}

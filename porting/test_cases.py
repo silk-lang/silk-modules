@@ -64,7 +64,24 @@ def index(directories):
     return ' '.join(files), functions, stems
 
 
+def check_map():
+    """Reviewed suites for the pinned source revision. Reject stale paths."""
+    result = {}
+    with Path(__file__).with_name("checks.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            source = row["silk_file"]
+            targets = row["vel_checks"].split()
+            if source in result or not targets or int(row["count"]) < 1:
+                raise ValueError(f"invalid check mapping for {source}")
+            for target in targets:
+                if not relative(ROOT, target).is_file():
+                    raise ValueError(f"missing check for {source}: {target}")
+            result[source] = (int(row["count"]), " ".join(targets))
+    return result
+
+
 def cases(modules, inventory):
+    checks = check_map()
     indexes = {}
     seen = set()
     for row in inventory:
@@ -73,7 +90,11 @@ def cases(modules, inventory):
             raise ValueError(f'duplicate source file: {file}')
         seen.add(file)
         with relative(modules, file).open('rb') as stream:
-            for line, name in heads(stream, SILK):
+            tests = list(heads(stream, SILK))
+            count, targets = checks.get(file, (len(tests), ""))
+            if count != len(tests):
+                raise ValueError(f"review checks.csv for {file}, expected {count} tests, got {len(tests)}")
+            for line, name in tests:
                 dirs = row['vel_directories']
                 if dirs not in indexes:
                     indexes[dirs] = index(dirs.split())
@@ -82,7 +103,7 @@ def cases(modules, inventory):
                 stem = re.sub(r'(?:Test|_test)$', '', name)
                 suffix = functions.get(stem, ()) if stem != name else ()
                 yield (file, line, row['package'], row['source_manifest'], name, dirs,
-                       ' '.join(functions.get(name, ())), ' '.join(suffix), ' '.join(nearby), files)
+                       ' '.join(functions.get(name, ())), ' '.join(suffix), ' '.join(nearby), files, targets)
 
 
 def main():
@@ -94,7 +115,7 @@ def main():
     if not required.issubset(inventory.fieldnames or ()):
         parser.error('expected the output of vel task inventory on stdin')
     out = csv.writer(sys.stdout, lineterminator='\n')
-    out.writerow(FIELDS)
+    out.writerow((*FIELDS, "reviewed_checks"))
     try:
         out.writerows(cases(args.modules.resolve(), inventory))
     except (OSError, ValueError, csv.Error) as error:

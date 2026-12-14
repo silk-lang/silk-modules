@@ -105,6 +105,11 @@ Use `resolve` for scoped lookup, including registered defaults, inheritance, cyc
 
 ## Grid track storage
 
+The adapter recognizes `display: grid-lanes` and `inline-grid-lanes`.
+Use `grid-template-columns` for vertical stacking or `grid-template-rows`
+for horizontal stacking. The default `item-tolerance` is one em. A
+nonnegative length overrides it.
+
 For one repeated track, `box.style` accepts integer, `auto-fill` and `auto-fit` repetition. For a heterogeneous list, use `box.styleWithTracks(&cascade, &metrics, &mut storage, &mut cursor)` with a shared `Track` array and a `usize` cursor initialized to zero. This also handles cyclic lists in `grid-auto-columns` and `grid-auto-rows`. Pass `storage[..cursor]` to `tree.computeWithTracks`. Reuse the same storage on resize. The count of automatic repetitions depends on the new available space.
 
 A failing parse returns `.None` and leaves the cursor unchanged. Unused storage may have changed. The helper limits the starting cursor to 65,279. The simpler `box.tracks` returns the expanded length of a fixed list and rejects automatic repetition because the result needs template metadata.

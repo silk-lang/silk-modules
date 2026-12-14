@@ -1,6 +1,6 @@
 # Graphics codec test inventory
 
-The [upstream source directory](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src) has 126 named tests in 19 files. Counts below refer to Silk. Vel combines related checks and uses different error types and caller-provided buffers in some paths. This table records where to investigate a mismatch. Matching a test family alone does not establish public API parity.
+The [upstream source directory](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src) has 126 named tests in 18 files. Counts below refer to Silk. Vel combines related checks and uses different error types and caller-provided buffers in some paths. This table records where to investigate a mismatch. Matching a test family alone does not establish public API parity.
 
 | Silk files (without `.silk`) | Named tests | Vel checks |
 |---|---:|---|

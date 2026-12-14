@@ -34,7 +34,10 @@ Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
 choose the binary. The runner compares parent-relative x, y, width, height,
 content width and content height to the live DOM. For classic scrollbar
 inputs the runner enables browser scrollbars and independently measures the
-browser's default and thin thicknesses. Spec tests use the host metrics in
+browser's default and thin thicknesses. Grid Lanes cases use a separate
+Chromium instance with `--enable-experimental-web-platform-features`.
+Browsers without support for the display value skip those cases.
+Spec tests use the host metrics in
 the fixture. The spec runner checks the
 expected fields, including nested arrays. Both use a tolerance of 0.02 CSS px.
 An unexpected CLI crash, a mismatch or zero matches fails the run. With
@@ -105,11 +108,11 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 632 of 1,027 upstream spec and browser inputs.
-All 632 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 377 match and 333 are
-unsupported. Live Chromium comparisons match 248 of 317 fixtures, differ for
-one and exclude 68. For `grid-absolute-static-fixed-content`, the same input
+The current native adapter accepts 697 of 1,027 upstream spec and browser inputs.
+All 697 restore the same geometry after a hide, viewport change, restore and
+resize cycle. Of the 710 spec cases, 408 match and 302 are
+unsupported. Live Chromium comparisons match 282 of 317 fixtures, differ for
+one and exclude 34. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with a child of the requested size.
@@ -125,6 +128,12 @@ and justification. Fixed inline-block leaves can participate in a text run.
 The adapter can wrap text around one absolutely positioned rectangle
 using `wrapFlow` and isolate a subtree via `wrapThrough: none`.
 It resolves the exclusion position once against the unwrapped tree.
+A text run accepts one fixed float on each side. Its outline can be a
+rectangle, circle, ellipse, polygon, uniformly rounded box or inset, or
+an image with opaque row spans. The adapter approximates continuous
+outlines at one row per CSS pixel and supports nonnegative shape margins.
+Simple inline containers support positioned inline anchors, explicit
+insets and safe static alignment for fixed-size leaves.
 The source `rects` array reports separate line fragments. The box and
 fragment arrays still describe the generated container, without individually
 shaped text records. Nested inline splitting, general bidi handling,

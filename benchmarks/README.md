@@ -1,8 +1,8 @@
 # Vel module benchmarks
 
-## CPU time at Vel modules 9de1be8
+## CPU time at Vel modules e99f3f8
 
-[Process CPU timings](cpu-9de1be8.csv) compare the modules at 87ca37a with the port on Linux x86-64. Both builds used Vel d96845a with the same standard library and `-O3`. [The runner](cpu.py) makes two temporary copies, replaces the clock import in their seven benchmark drivers with [a Linux process clock](cpu.vel), and uses the same checks and alternating order as the wall timer. Run this from the checkout with Vel on the path, choosing an available logical CPU.
+[Process CPU timings](cpu-e99f3f8.csv) compare the modules at 87ca37a with the port on Linux x86-64. Both builds used Vel ddfc6f5 with the same standard library and `-O3`. [The runner](cpu.py) makes two temporary copies, replaces the clock import in their seven benchmark drivers with [a Linux process clock](cpu.vel), and uses the same checks and alternating order as the wall timer. Run this from the checkout with Vel on the path, choosing an available logical CPU.
 
 ```sh
 taskset -c 2 python3 benchmarks/cpu.py --baseline 87ca37a --pairs 21
@@ -10,15 +10,15 @@ taskset -c 2 python3 benchmarks/cpu.py --baseline 87ca37a --pairs 21
 
 | Workload | Direct paired median | LLVM paired median |
 |---|---:|---:|
-| Grid edit | −22.3% | −28.6% |
-| Ligatures | −26.6% | −14.1% |
-| SVG icon | −27.4% | −41.7% |
-| Blur and dilation | −47.3% | −37.3% |
-| Atlas packing | −71.3% | −72.4% |
-| CSS cascade | −17.4% | −6.3% |
-| WOFF1 | −45.4% | −30.9% |
+| Grid edit | −35.5% | −34.1% |
+| Ligatures | −25.7% | −13.6% |
+| SVG icon | −28.0% | −41.0% |
+| Blur and dilation | −49.1% | −36.6% |
+| Atlas packing | −72.4% | −72.6% |
+| CSS cascade | −17.6% | −4.7% |
+| WOFF1 | −46.0% | −31.8% |
 
-19 of 26 paired medians decreased. The other seven rose by 0.2–1.7% in mark shaping and Loom reconciliation. All seven interquartile ranges crossed zero. These figures compare two versions of the Vel implementations. They do not establish performance against Silk.
+20 of 26 paired medians decreased. The other six rose by 0.4–1.6% in mark shaping and Loom reconciliation. All six interquartile ranges crossed zero. These figures compare two versions of the Vel implementations. They do not establish performance against Silk.
 
 ## Wall time at Vel modules 38cac1d
 
@@ -39,17 +39,17 @@ The subsequent single-pass ASCII shaper reduced the cost of forming ligatures. I
 
 [Geometry picking](../gfx/engine/bench/) was tested directly against Silk. After enabling LLVM LTO and inlining geometry queries, the Vel scalar loop used 9.03 ms of user CPU versus 21.18 ms for Silk. The Vel row API used 19.05 ms versus 21.62 ms for individual Silk queries. Without LTO, the earlier Vel scalar loop was slower. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching Silk benchmark.
 
-### Compiler costs at eb70b51
+### Compiler costs at 139c4d6
 
 A separate seven-round measurement used the 20-module workload described below. Each Vel compiler used LLVM at `-O2` and compiled the workload with Direct at `-O0`. Results are medians. The same driver compiled the C translation.
 
 | Compiler | Cold elapsed | Warm elapsed | Cold CPU | Cold peak RSS |
 |---|---:|---:|---:|---:|
-| Vel 45dbae8 | 164.67 ms | 2.09 ms | 158.71 ms | 27.74 MiB |
-| Vel eb70b51 | 138.60 ms | 2.01 ms | 137.86 ms | 28.70 MiB |
-| C via eb70b51 | 224.55 ms | 2.04 ms | 221.22 ms | 46.35 MiB |
+| Vel 45dbae8 | 321.49 ms | 3.31 ms | 256.51 ms | 27.64 MiB |
+| Vel 139c4d6 | 272.46 ms | 3.00 ms | 212.13 ms | 28.81 MiB |
+| C via 139c4d6 | 370.66 ms | 3.01 ms | 288.12 ms | 46.44 MiB |
 
-Peak memory for the cold Vel build rose by 0.96 MiB. This workload does not measure large package graphs or link-time optimization.
+Peak memory for the cold Vel build rose by 1.17 MiB. This workload does not measure large package graphs or link-time optimization.
 
 ## Runtime measurements at Vel 05c6267
 
