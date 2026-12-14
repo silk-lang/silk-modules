@@ -3,6 +3,7 @@
 import modules { svg, fonts, gfx, shader_graph }
 import scene { Node3dRecord, Node3dTag, SceneError, Scene3dArena }
 import engine
+import gfx_svg { SvgSecurityMode, HostAssetStore, sample }
 import std.mem { AllocRef }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
@@ -26,15 +27,57 @@ fn label(a: AllocRef, text: str, weight: f32, w: u32, h: u32) -> Result<ByteBuf,
   return .Ok(xml);
 }
 
+// Keep the last sampled markup so delayed or frozen animations and
+// changes to unrelated assets skip both rasterization and mesh uploads.
+pub owned struct SvgSample {
+  pub animated: bool, pub usesAssets: bool, mode: SvgSecurityMode, epoch: u64, time: f32, markup: ByteBuf,
+}
+
+impl SvgSample {
+  pub fn make(a: AllocRef) -> Self {
+    r: Self = { .markup = ByteBuf.new(a) };
+    return r;
+  }
+
+  pub fn dynamic(self: &Self) -> bool { return self.animated || self.usesAssets; }
+  pub fn data(self: &Self) -> str { return self.markup.asStr(); }
+
+  pub fn update(self: &mut Self, a: AllocRef, changed: bool, data: str, mode: SvgSecurityMode,
+      assets: &HostAssetStore, time: f32) -> Result<bool,SceneError> {
+    fresh := changed || self.mode != mode;
+    withAssets := self.usesAssets;
+    animation := self.animated;
+    if (fresh) {
+      withAssets = mode == .HostAssetsStatic || mode == .HostAssetsAnimated;
+      animation = (mode == .SecureAnimated || mode == .HostAssetsAnimated) && svg.animationHint(data);
+    } else if ((!self.usesAssets || self.epoch == assets.assetEpoch()) &&
+        (!self.animated || self.time == time)) return .Ok(false);
+    if (animation || withAssets) {
+      sampled := match sample(a,data,mode,time,assets) {
+        .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }
+      };
+      if (!fresh) fresh = !self.markup.eqStr(sampled.asStr());
+      if (fresh) self.markup = sampled;
+    } else self.markup.clear();
+    self.animated = animation;
+    self.usesAssets = withAssets;
+    self.time = time;
+    self.mode = mode;
+    self.epoch = assets.assetEpoch();
+    return .Ok(fresh);
+  }
+}
+
 pub owned struct Surface {
   pub tag: Node3dTag, pub key: u64,
+  pub sampled: SvgSample,
   pub display: Option<svg.DisplayList>, pixels: Vec<u32>, source: ByteBuf, shader: ByteBuf,
   w: u32, h: u32, mood: u32, weight: f32, pub generation: u64,
 }
 
 impl Surface {
   pub fn make(a: AllocRef) -> Self {
-    s: Self = { .display = .None, .source = ByteBuf.new(a), .shader = ByteBuf.new(a), .pixels = Vec<u32>.new(a) };
+    s: Self = { .sampled = SvgSample.make(a), .display = .None, .source = ByteBuf.new(a), .shader = ByteBuf.new(a), .pixels = Vec<u32>.new(a) };
     return s;
   }
 
@@ -53,11 +96,12 @@ impl Surface {
         if let .Err(_) = faces.push(face) { return .Err(.Allocation); }
       }
     }
-    text := r.tag == .Text2d;
-    if (text && faces.isEmpty()) return .Err(.Font);
+    text := r.displayTag() == .Text2d;
+    if (r.tag == .Text2d && faces.isEmpty()) return .Err(.Font);
     xml := ByteBuf.new(a);
     if (text) xml = try label(a,data,r.weight,r.surfWidth,r.surfHeight);
-    list := match svg.record(a,text ? xml.asStr() : data,r.surfWidth,r.surfHeight,faces.asSlice()) {
+    markup := text ? xml.asStr() : self.sampled.dynamic() ? self.sampled.data() : data;
+    list := match svg.record(a,markup,r.surfWidth,r.surfHeight,faces.asSlice()) {
       .Some(v) => v, .None => { return .Err(.Geometry); }
     };
     n := (usize)r.surfWidth*r.surfHeight;
@@ -70,17 +114,20 @@ impl Surface {
   }
 
   pub fn compose(self: &mut Self, a: AllocRef, r: &Node3dRecord, tree: &Scene3dArena,
-      world: gfx.Mat4, canvas: &mut engine.CanvasEngine) -> Result<bool,SceneError> {
+      world: gfx.Mat4, canvas: &mut engine.CanvasEngine, assets: &HostAssetStore, time: f32) -> Result<bool,SceneError> {
     data := try tree.text(r.data);
     graph := r.tag == .ShaderGraph || r.tag == .PrismOrb;
     raster := r.displayTag() == .Svg || r.tag == .Text2d || r.tag == .Svg3d;
     changed := self.tag != r.displayTag() || self.key != r.key || self.w != r.surfWidth || self.h != r.surfHeight ||
       self.weight != r.weight || self.mood != r.mood || !self.source.eqStr(data);
-    if (changed) {
+    refresh := try self.sampled.update(a,changed,data,raster ? r.svgMode : SvgSecurityMode.SecureStatic,assets,time);
+    if (refresh) {
       self.invalidate();
       self.display = .None;
-      self.source.clear();
-      if let .Err(_) = self.source.pushStr(data) { return .Err(.Allocation); }
+      if (changed) {
+        self.source.clear();
+        if let .Err(_) = self.source.pushStr(data) { return .Err(.Allocation); }
+      }
       if (raster) try self.paint(a,r,data,canvas.fontBytes());
       if (graph && data.len == 0) {
         self.shader = match shader_graph.orbWgsl(a,2.2,1.3,r.mood) {
@@ -96,7 +143,8 @@ impl Surface {
       self.generation++;
     }
     options: engine.LayerSpec = { .model = world, .key = r.key, .geometry = r.geometry, .prism = r.tag == .PrismOrb,
-      .overlay = r.overlay || r.tag == .UiOverlay || r.tag == .Text2d, .generation = raster ? self.generation : r.instanceGeneration };
+      .transparency = r.opacity <= 0 ? 1 : r.opacity >= 1 ? 0 : 1-r.opacity, .singleSided = !r.doubleSided,
+      .overlay = r.overlay || r.tag == .UiOverlay || r.displayTag() == .Text2d, .generation = raster ? self.generation : r.instanceGeneration };
     if (!graph) {
       for (i: usize = 0; i < 4; i++) {
         options.model.v[i] *= r.widthWorld;
@@ -109,6 +157,6 @@ impl Surface {
     if let .Err(e) = canvas.composer.add(options,source,raster ? self.pixels.asSlice() : pixels) {
       return .Err(e == .Allocation ? SceneError.Allocation : SceneError.Data);
     }
-    return .Ok(changed);
+    return .Ok(refresh);
   }
 }

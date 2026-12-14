@@ -1,6 +1,6 @@
 import modules { path, fonts }
 import engine
-import surfaces { Surface }
+import surfaces { Surface, SvgSample }
 import gfx_svg
 import webgpu { GpuError }
 import scene { EVENT3D_SVG_HIT, Scene3dArena, SceneError, Node3dRecord, Node3dTag, ShapedStyle }
@@ -61,12 +61,12 @@ fn sameEnds(a: &[usize], b: &[usize]) -> bool {
 owned struct Slot {
   valid: bool, fallbackPlane: bool, tag: Node3dTag, config: engine.ExtrudeConfig, weight: f32,
   fillRule: engine.FillRule2D, shaped: bool, style: ShapedStyle, family: ByteBuf, glyphEnds: Vec<usize>,
-  width: u32, height: u32, bytes: ByteBuf, segments: Vec<path.Segment>,
+  width: u32, height: u32, sampled: SvgSample, bytes: ByteBuf, segments: Vec<path.Segment>,
 }
 
 impl Slot {
   fn make(a: AllocRef) -> Self {
-    s: Self = { .bytes = ByteBuf.new(a), .family = ByteBuf.new(a),
+    s: Self = { .sampled = SvgSample.make(a), .bytes = ByteBuf.new(a), .family = ByteBuf.new(a),
       .glyphEnds = Vec<usize>.new(a), .segments = Vec<path.Segment>.new(a) };
     return s;
   }
@@ -80,7 +80,7 @@ impl Slot {
   }
 
   fn sync(self: &mut Self, a: AllocRef, canvas: &mut engine.CanvasEngine, index: usize,
-      tree: &Scene3dArena, r: &Node3dRecord) -> Result<bool,SceneError> {
+      tree: &Scene3dArena, r: &Node3dRecord, assets: &gfx_svg.HostAssetStore, time: f32) -> Result<bool,SceneError> {
     if (r.textStyle != 0 && r.tag == .UiText3d) {
       data := try tree.segments(r.data);
       ends := try tree.uiGlyphEnds(r.textStyle);
@@ -128,16 +128,27 @@ impl Slot {
       if let .Err(_) = canvas.setMesh(index,&mesh) { return .Err(.Geometry); }
     } else {
       value := try tree.text(r.data);
-      if (self.matches(r) && self.bytes.eqStr(value)) return .Ok(false);
+      svg := r.displayTag() == .Svg3d;
+      changed := !self.matches(r) || !self.bytes.eqStr(value);
+      if (svg) {
+        if (!try self.sampled.update(a,changed,value,r.svgMode,assets,time)) return .Ok(false);
+      } else if (!changed) return .Ok(false);
       self.valid = false;
-      self.bytes.clear();
-      if let .Err(_) = self.bytes.pushStr(value) { return .Err(.Allocation); }
-      if (r.displayTag() == .Svg3d) {
+      if (changed) {
+        self.bytes.clear();
+        if let .Err(_) = self.bytes.pushStr(value) { return .Err(.Allocation); }
+      }
+      if (svg) {
         host := gfx_svg.SvgHost.make(a);
-        assets := gfx_svg.HostAssetStore.make(a);
         faces := Vec<fonts.Font>.new(a);
-        result := match gfx_svg.extrudeSvgToPbrMesh(&mut host,value,.SecureStatic,r.surfWidth,r.surfHeight,
-            0,faces.asSlice(),&assets,r.extrude,r.fallbackPlane) {
+        if (canvas.fontBytes().len != 0) {
+          if let .Some(face) = fonts.parse((str)canvas.fontBytes(),0) {
+            if let .Err(_) = faces.push(face) { return .Err(.Allocation); }
+          }
+        }
+        markup := self.sampled.dynamic() ? self.sampled.data() : value;
+        result := match gfx_svg.extrudeSvgToPbrMesh(&mut host,markup,.SecureStatic,r.surfWidth,r.surfHeight,
+            0,faces.asSlice(),assets,r.extrude,r.fallbackPlane) {
           .Ok(v) => v, .Err(_) => { return .Err(.Geometry); }
         };
         if let .Err(_) = canvas.setMesh(index,&result.mesh) { return .Err(.Geometry); }
@@ -167,6 +178,7 @@ pub owned struct Host3d {
   alloc: AllocRef, library: ByteBuf, backend: u32, surfaceId: u32,
   slots: Vec<Slot>, surfaces: Vec<Surface>,
   pub shaderEvents: Vec<ShaderStatus>,
+  pub assets: gfx_svg.HostAssetStore, animated: bool, usesAssets: bool, assetEpoch: u64, sampleTime: f32,
   pub canvas: engine.CanvasEngine, pub tree: Scene3dArena, pub frame: ReconciledFrame,
   pub gestures: PointerGestureTracker, pub events: PointerActionBatch,
   pub viewport: ViewportInfo, pub bounds: Rect,
@@ -185,7 +197,7 @@ impl Host3d {
         vp.physWidth == 0 ? 1 : vp.physWidth,vp.physHeight == 0 ? 1 : vp.physHeight,shared) {
       .Ok(v) => v, .Err(e) => { return .Err(gpuError(e)); }
     };
-    h: Self = { .alloc = a, .library = lib, .backend = backend, .surfaceId = surfaceId,
+    h: Self = { .alloc = a, .assets = gfx_svg.HostAssetStore.make(a), .library = lib, .backend = backend, .surfaceId = surfaceId,
       .canvas = canvas, .slots = Vec<Slot>.new(a),
       .surfaces = Vec<Surface>.new(a), .shaderEvents = Vec<ShaderStatus>.new(a),
       .tree = Scene3dArena.make(a), .frame = ReconciledFrame.make(a),
@@ -215,7 +227,7 @@ impl Host3d {
     }
     for (i: usize = 0; i < self.slots.len(); i++) {
       s := &mut self.slots.asMutSlice()[i];
-      if (s.tag == .Text3d || (s.tag == .UiText3d && !s.shaped)) s.valid = false;
+      if (s.tag == .Svg3d || s.tag == .Text3d || (s.tag == .UiText3d && !s.shaped)) s.valid = false;
     }
     self.dirty = true;
   }
@@ -236,7 +248,8 @@ impl Host3d {
   pub fn requestRender(self: &mut Self) { self.dirty = true; }
   pub fn requestRecreate(self: &mut Self) { self.recreate = true; self.dirty = true; }
   pub fn needsRender(self: &Self) -> bool {
-    return self.dirty && self.viewport.physWidth > 0 && self.viewport.physHeight > 0;
+    return (self.dirty || self.animated || (self.usesAssets && self.assets.assetEpoch() != self.assetEpoch)) &&
+      self.viewport.physWidth > 0 && self.viewport.physHeight > 0;
   }
 
   fn recover(self: &mut Self) -> Result<bool,SceneError> {
@@ -259,13 +272,19 @@ impl Host3d {
     if (self.recreate) try self.recover();
     if let .Err(e) = self.canvas.resize(v.physWidth,v.physHeight) { return .Err(gpuError(e)); }
     try self.frame.reconcile(&self.tree,&mut self.canvas.scene,(f32)v.physWidth/(f32)v.physHeight,timeSec);
+    animated := false;
+    usesAssets := false;
     for (i: usize = 0; i < self.frame.geometryCount; i++) {
       if (i == self.slots.len()) {
         if let .Err(_) = self.slots.push(Slot.make(self.alloc)) { return .Err(.Allocation); }
       }
       r := &self.tree.node(self.frame.geometryNodes[i]).record;
       slot := &mut self.slots.asMutSlice()[i];
-      if (try slot.sync(self.alloc,&mut self.canvas,i,&self.tree,r)) self.geometryBuildCount++;
+      if (try slot.sync(self.alloc,&mut self.canvas,i,&self.tree,r,&self.assets,timeSec)) self.geometryBuildCount++;
+      if (r.displayTag() == .Svg3d) {
+        animated = animated || slot.sampled.animated;
+        usesAssets = usesAssets || slot.sampled.usesAssets;
+      }
     }
     self.canvas.composer.begin();
     while (self.surfaces.len() > self.frame.layers.len()) { _ := self.surfaces.pop(); }
@@ -276,7 +295,9 @@ impl Host3d {
         if let .Err(_) = self.surfaces.push(Surface.make(self.alloc)) { return .Err(.Allocation); }
       }
       surface := &mut self.surfaces.asMutSlice()[i];
-      changed := try surface.compose(self.alloc,r,&self.tree,self.frame.localToWorld(index),&mut self.canvas);
+      changed := try surface.compose(self.alloc,r,&self.tree,self.frame.localToWorld(index),&mut self.canvas,&self.assets,timeSec);
+      animated = animated || surface.sampled.animated;
+      usesAssets = usesAssets || surface.sampled.usesAssets;
       if (changed && r.tag == .ShaderGraph) {
         status: ShaderStatus = { r.key,surface.generation,.Applied };
         if let .Err(_) = self.shaderEvents.push(status) { return .Err(.Allocation); }
@@ -290,6 +311,10 @@ impl Host3d {
       self.sharedFrame = .None;
       if let .Err(e) = self.canvas.renderAndPresent() { return .Err(gpuError(e)); }
     }
+    self.animated = animated;
+    self.usesAssets = usesAssets;
+    self.assetEpoch = self.assets.assetEpoch();
+    self.sampleTime = timeSec;
     self.presented = self.tree.revision;
     self.renderCount++;
     self.dirty = false;
@@ -321,6 +346,8 @@ impl Host3d {
       }
     }
     if (!self.needsRender()) return .Ok(false);
+    if (!self.dirty && self.animated && self.sampleTime == timeSec &&
+        (!self.usesAssets || self.assetEpoch == self.assets.assetEpoch())) return .Ok(false);
     return match self.render(timeSec) {
       .Ok(v) => .Ok(v), .Err(e) => {
         if (e == .DeviceLost) { self.lost(); self.shaderEvents.clear(); return .Ok(false); }

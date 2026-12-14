@@ -103,8 +103,7 @@ satellite, shaped label, light, bloom, AgX, drag, wheel and click controls.
 edition switch with the original 24 × 12 dot layout. Native scenes have
 room for 296 meshes. The SK3D v1 packet limit stays at 256. A frame
 supports 24 point lights and eight combined text, SVG and path slots.
-Text uses one loaded face per host. SVG uses secure static
-geometry and one material. The engine's shadow and post filters apply.
+Text uses one loaded face per host. Extruded SVG uses one material. The engine's shadow and post filters apply.
 
 ## Desktop launcher
 
@@ -137,10 +136,22 @@ surfaces share mesh depth. Overlays blend after postprocessing.
   physical size in `surfWidth` and `surfHeight`. An explicit nonzero
   `instanceGeneration` skips pixel comparisons. Increase it each time
   those pixels change. The overlay transform uses clip coordinates.
-* Pass markup or text through `tree.pushBytes` for `Svg` and `Text2d`.
-  Each retained SVG display list drives both rasterization and pointer
-  hit testing. Subscribe with `EVENT3D_SVG_HIT` and check `svgHit` and
-  `svgNode` on the event. Text uses the host font.
+* Use `tree.text2d(text, Text2dSpec.defaults())` for centered text on
+  a world plane. Set the raster dimensions and font size with `withSize`.
+  Choose `Text2dSpec.overlayDefaults(width,height)` for a screen overlay.
+  Text uses the host font. The arena escapes text, color and font family
+  before recording the SVG display list.
+* Use `tree.svg(markup,spec)` with `SvgSpec.plane(width,height,w,h)` for
+  a world plane or `SvgSpec.overlayDefaults(width,height)` for an overlay.
+  Changing opacity or double-sided rendering reuses the same texture.
+  The display list also drives pointer hit testing on world planes.
+  Subscribe with `EVENT3D_SVG_HIT` and check `svgHit` and `svgNode`.
+* Use `tree.svg3d(markup,Svg3dSpec.defaults(width,height))` for an
+  extruded mesh. SVG defaults to `SecureStatic`. Select `SecureAnimated`
+  to sample animation at frame time. The `HostAssetsStatic` and
+  `HostAssetsAnimated` modes resolve images registered with
+  `host.assets.registerAsset(url,bytes,mediaType)`. The host tracks
+  asset changes and reuses geometry and textures for identical samples.
 * Use `ShaderGraph` with WGSL from `shader_graph.lowerToWgsl` in
   `data`. Default shader and prism nodes use the shared orb graph.
   Pipeline validation is synchronous. Check `Shader` events for the
