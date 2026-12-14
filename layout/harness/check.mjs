@@ -8,7 +8,7 @@ import {readFileSync,writeFileSync,readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {dirname,join,resolve} from 'node:path';
 import assert from 'node:assert/strict';
-import {blockContracts, positionedContracts} from './contracts.mjs';
+import {blockContracts, engineContracts, positionedContracts} from './contracts.mjs';
 const here=dirname(fileURLToPath(import.meta.url));
 const args=process.argv.slice(2);
 const option=(flag,fallback)=>args.includes(flag)?args[args.indexOf(flag)+1]:fallback;
@@ -47,6 +47,7 @@ function checkFonts() {
   }
 }
 function smoke() {
+  engineContracts(invoke, doc, node);
   blockContracts(invoke, doc, node);
   positionedContracts(invoke, doc, node);
   checkFonts();

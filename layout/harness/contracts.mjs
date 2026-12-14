@@ -102,3 +102,28 @@ export function blockContracts(invoke, doc, node) {
   assert.deepEqual(sources.map(s=>s.firstBox),[0,null,1,2,3]);
   assert.deepEqual([sources[2].y,sources[4].y,sources[0].height],[0,10,25]);
 }
+
+// Engine output retains source identity when the root stops generating a box.
+export function engineContracts(invoke, doc, node) {
+  const initial={...doc(node(null,{width:100,height:100}),node(0,{width:300,height:200})),
+    viewport:{width:100,height:100}};
+  const show=invoke(initial).result;
+  assert.deepEqual(show.viewportOverflow,{x:0,y:0,width:300,height:200});
+  const cycle=[{viewport:{width:60,height:40},set:[{node:0,style:{display:'none'}}]},
+    {set:[{node:0,style:{display:'contents'}}]}];
+  for (const retain of ['in-place','copy']) {
+    const hidden=invoke({...initial,updates:{retain,iterations:1,cycle}}).result;
+    assert.deepEqual(hidden.viewportOverflow,{x:0,y:0,width:60,height:40});
+    assert.deepEqual(hidden.sources.map(s=>[s.firstBox,s.width,s.height]),[[null,0,0],[null,0,0]]);
+    const flat=invoke({...initial,updates:{retain,iterations:2,cycle}}).result;
+    assert.deepEqual(flat.viewportOverflow,show.viewportOverflow);
+    assert.deepEqual(flat.sources.map(s=>[s.firstBox,s.width,s.height]),[[null,0,0],[0,300,200]]);
+  }
+
+  const split=invoke({...doc(node(null,{width:100}),
+    node(0,{display:'inline',boxDecorationBreak:'clone',border:2}),
+    node(1,{width:5,height:15}),node(1,{width:10,height:20})),viewport:{width:100,height:100}}).result;
+  assert.deepEqual(split.sources[1].rects,[
+    {x:0,y:-2,width:4,height:4},{x:0,y:0,width:100,height:35},{x:0,y:33,width:4,height:4}
+  ]);
+}
