@@ -13,7 +13,7 @@ import std.mem.layout { AllocError }
 import std.text { eqIgnoreAsciiCase }
 
 owned struct State {
-  ec:*u8, point:*u8,key:*u8, ctx:*u8, digest:*u8, cipher:*u8, cipherCtx:*u8,
+  dh:*u8,peer:*u8,ec:*u8, point:*u8,key:*u8, ctx:*u8, digest:*u8, cipher:*u8, cipherCtx:*u8,
   kdf:*u8, kdfCtx:*u8, mac:*u8, macCtx:*u8, n:*u8, add:*u8, rem:*u8,
 }
 impl Drop for State {
@@ -23,6 +23,8 @@ impl Drop for State {
       if(self.ec!=nullptr)sys.EC_KEY_free(self.ec);
       if(self.point!=nullptr)sys.EC_POINT_free(self.point);
       sys.EVP_PKEY_free(self.key);
+      sys.EVP_PKEY_free(self.peer);
+      sys.DH_free(self.dh);
       sys.EVP_MD_CTX_free(self.digest);
       sys.EVP_CIPHER_CTX_free(self.cipherCtx);
       sys.EVP_CIPHER_free(self.cipher);
@@ -94,12 +96,16 @@ impl Macs {
     cipher:=try input(a,vm,args,4);
     custom:=try input(a,vm,args,5);
     length:=integer(vm.valueAt(args,6),-1);
-    params:[5]Param={};
+    salt:=try input(a,vm,args,7);
+    iv:=try input(a,vm,args,8);
+    params:[7]Param={};
     k:usize=0;
     size:usize=0;
     unsafe {
       if(digest.len()>0)params[k++]=option("digest\0",4,(*u8)try digest.asCStr(),digest.len());
       if(cipher.len()>0)params[k++]=option("cipher\0",4,(*u8)try cipher.asCStr(),cipher.len());
+      if(salt.len()>0)params[k++]=option("salt\0",5,salt.asMutBytes().ptr,salt.len());
+      if(iv.len()>0)params[k++]=option("iv\0",5,iv.asMutBytes().ptr,iv.len());
       if(custom.len()>0)params[k++]=option("custom\0",5,custom.asMutBytes().ptr,custom.len());
       if(length>=0){
         size=(usize)length;
@@ -265,7 +271,7 @@ fn kem(s:&mut State,enc:bool,data:&mut ByteBuf,out:&mut ByteBuf)->Result<bool,Al
     return .Ok(sys.EVP_PKEY_decapsulate(p,out.asMutBytes().ptr,&mut shared,data.asBytes().ptr,data.len())>0 && shared==out.len());
   }
 }
-fn rsa(s:&mut State,op:str,data:&mut ByteBuf,pad:i32,out:&mut ByteBuf)->Result<bool,AllocError>{
+fn rsa(s:&mut State,hash:*const u8,op:str,data:&mut ByteBuf,pad:i32,out:&mut ByteBuf)->Result<bool,AllocError>{
   unsafe{
     s.ctx=sys.EVP_PKEY_CTX_new(s.key,nullptr);
     p:=s.ctx;
@@ -275,7 +281,12 @@ fn rsa(s:&mut State,op:str,data:&mut ByteBuf,pad:i32,out:&mut ByteBuf)->Result<b
     transform:=op=="privateEncrypt" ? sys.EVP_PKEY_sign : op=="publicDecrypt" ? sys.EVP_PKEY_verify_recover :
       op=="publicEncrypt" ? sys.EVP_PKEY_encrypt : sys.EVP_PKEY_decrypt;
     n:usize=0;
-    if(init(p)<=0 || sys.EVP_PKEY_CTX_set_rsa_padding(p,pad)<=0 || transform(p,nullptr,&mut n,data.asMutBytes().ptr,data.len())<=0)
+    if(init(p)<=0 || sys.EVP_PKEY_CTX_set_rsa_padding(p,pad)<=0)return .Ok(false);
+    if(*hash!=0){
+      md:=sys.EVP_get_digestbyname((*u8)hash);
+      if(md==nullptr || sys.EVP_PKEY_CTX_set_rsa_oaep_md(p,md)<=0)return .Ok(false);
+    }
+    if(transform(p,nullptr,&mut n,data.asMutBytes().ptr,data.len())<=0)
       return .Ok(false);
     try out.pushRepeated(0,n);
     if(transform(p,out.asMutBytes().ptr,&mut n,data.asMutBytes().ptr,data.len())<=0)return .Ok(false);
@@ -293,6 +304,10 @@ fn signature(a:AllocRef,s:&mut State,vm:&mut VM,args:Value,sign:bool,alg:*const 
     md:=*alg==0 ? nullptr : sys.EVP_get_digestbyname((*u8)alg);
     init:=sign ? sys.EVP_DigestSignInit : sys.EVP_DigestVerifyInit;
     if(ctx==nullptr || (*alg!=0 && md==nullptr) || init(ctx,&mut p,md,nullptr,s.key)!=1)return fail(vm,"Signature initialization failed");
+    pad:=integer(vm.valueAt(args,6),0);
+    saltLen:=integer(vm.valueAt(args,7),-2);
+    if(pad>0 && (sys.EVP_PKEY_CTX_set_rsa_padding(p,pad)<=0 ||
+       (pad==6 && sys.EVP_PKEY_CTX_set_rsa_pss_saltlen(p,saltLen)<=0)))return fail(vm,"Invalid RSA parameters");
     if(context.len()!=0){
       params:[2]Param={};
       params[0]=option("context-string\0",5,context.asMutBytes().ptr,context.len());
@@ -307,10 +322,69 @@ fn signature(a:AllocRef,s:&mut State,vm:&mut VM,args:Value,sign:bool,alg:*const 
   }
   return binary(vm,out,backing);
 }
+// Imported groups and generated DH parameters remain local to the call.
+// Transfer the BIGNUMs to DH only after a successful set0.
+fn dhKey(a:AllocRef,vm:&mut VM,args:Value,backing:Value)->Result<Value,AllocError>{
+  s:=empty();
+  out:=ByteBuf.new(a);
+  unsafe{
+    op:=vm.asText(vm.valueAt(args,0));
+    if(op=="group"){
+      group:=integer(vm.valueAt(args,2),0);
+      if(group==1 || group==2 || group==5){
+        s.n=group==1 ? sys.BN_get_rfc2409_prime_768(nullptr) : group==2 ? sys.BN_get_rfc2409_prime_1024(nullptr) : sys.BN_get_rfc3526_prime_1536(nullptr);
+      }else if(group>=14 && group<=18)s.dh=sys.DH_new_by_nid(1213+group-14);
+      p:=s.dh==nullptr ? s.n : sys.DH_get0_p(s.dh);
+      if(p==nullptr)return fail(vm,"Unknown DH group");
+      size:=(sys.BN_num_bits(p)+7)/8;
+      try out.pushRepeated(0,(usize)size);
+      if(sys.BN_bn2binpad(p,out.asMutBytes().ptr,size)!=size)return fail(vm,"Invalid DH group");
+      return binary(vm,out,backing);
+    }
+    primeBytes:=try input(a,vm,args,2);
+    generator:=try input(a,vm,args,3);
+    s.dh=sys.DH_new();
+    if(s.dh==nullptr)return fail(vm,"DH allocation failed");
+    s.add=sys.BN_bin2bn(primeBytes.asMutBytes().ptr,(i32)primeBytes.len(),nullptr);
+    s.rem=sys.BN_bin2bn(generator.asMutBytes().ptr,(i32)generator.len(),nullptr);
+    if(s.add==nullptr || s.rem==nullptr || sys.DH_set0_pqg(s.dh,s.add,nullptr,s.rem)!=1)return fail(vm,"Invalid DH parameters");
+    s.add=nullptr;
+    s.rem=nullptr;
+    if(op=="dhCheck"){
+      codes:i32=0;
+      if(sys.DH_check(s.dh,&mut codes)!=1)return fail(vm,"DH parameter check failed");
+      return .Ok(number((f64)codes));
+    }
+    secret:=try input(a,vm,args,4);
+    if(secret.len()!=0){
+      s.n=sys.BN_bin2bn(secret.asMutBytes().ptr,(i32)secret.len(),nullptr);
+      if(s.n==nullptr || sys.DH_set0_key(s.dh,nullptr,s.n)!=1)return fail(vm,"Invalid private key");
+      s.n=nullptr;
+    }
+    s.key=sys.EVP_PKEY_new();
+    if(s.key==nullptr || sys.DH_generate_key(s.dh)!=1 || sys.EVP_PKEY_set1_DH(s.key,s.dh)!=1 ||
+       !(try privateDER(&mut out,s.key,false)))return fail(vm,"DH key generation failed");
+    return binary(vm,out,backing);
+  }
+}
+fn derive(s:&mut State,der:&mut ByteBuf,out:&mut ByteBuf)->Result<bool,AllocError>{
+  unsafe{
+    s.peer=readKey(der,nullptr,false);
+    s.ctx=sys.EVP_PKEY_CTX_new(s.key,nullptr);
+    n:usize=0;
+    if(s.peer==nullptr || s.ctx==nullptr || sys.EVP_PKEY_derive_init(s.ctx)<=0 ||
+       sys.EVP_PKEY_derive_set_peer(s.ctx,s.peer)<=0 || sys.EVP_PKEY_derive(s.ctx,nullptr,&mut n)<=0)return .Ok(false);
+    try out.pushRepeated(0,n);
+    if(sys.EVP_PKEY_derive(s.ctx,out.asMutBytes().ptr,&mut n)<=0)return .Ok(false);
+    out.truncate(n);
+    return .Ok(true);
+  }
+}
 pub fn dispatch(a:AllocRef,vm:&mut VM,args:Value,backing:Value)->Result<Value,AllocError>{
   op:=vm.asText(vm.valueAt(args,0));
   name:=vm.asText(vm.valueAt(args,1));
   if(op=="check"||op=="prime"){ check:=op=="check"; return prime(a,vm,args,check,backing); }
+  if(op=="group" || op=="dhGenerate" || op=="dhCheck")return dhKey(a,vm,args,backing);
   if(op=="fips")return .Ok(number((f64)unsafe{sys.EVP_default_properties_is_fips_enabled(nullptr)}));
   alg:=try ByteBuf.fromStr(a,name);
   ptr:=try alg.asCStr();
@@ -353,15 +427,16 @@ pub fn dispatch(a:AllocRef,vm:&mut VM,args:Value,backing:Value)->Result<Value,Al
     }
   }else if(!ok && op!="argon"){
     der:=try input(a,vm,args,2);
-    priv:=op=="privateEncrypt"||op=="privateDecrypt"||op=="decap"||op=="sign"||op=="private"||op=="publicFromPrivate";
+    priv:=op=="derive"||op=="privateEncrypt"||op=="privateDecrypt"||op=="decap"||op=="sign"||op=="private"||op=="publicFromPrivate";
     s.key=readKey(&mut der,nullptr,priv);
     if(s.key==nullptr)return fail(vm,"Invalid key");
     data:=try input(a,vm,args,3);
-    if(op=="publicFromPrivate")ok=try appendDER(&mut out,s.key,sys.i2d_PUBKEY,false);
+    if(op=="derive")ok=try derive(&mut s,&mut data,&mut out);
+    else if(op=="publicFromPrivate")ok=try appendDER(&mut out,s.key,sys.i2d_PUBKEY,false);
     else if(op=="private"||op=="public")ok=try raw(&mut s,priv,integer(vm.valueAt(args,3),0)!=0,&mut out);
     else if(op=="sign"||op=="verify"){ sign:=op=="sign";return signature(a,&mut s,vm,args,sign,ptr,&mut data,out,backing); }
     else if(op=="encap"||op=="decap")ok=try kem(&mut s,op=="encap",&mut data,&mut out);
-    else ok=try rsa(&mut s,op,&mut data,integer(vm.valueAt(args,4),1),&mut out);
+    else ok=try rsa(&mut s,ptr,op,&mut data,integer(vm.valueAt(args,4),1),&mut out);
   }
   if(!ok)return fail(vm,"Operation failed");
   return binary(vm,out,backing);
