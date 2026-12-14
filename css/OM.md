@@ -86,3 +86,49 @@ fragment, origin and viewport queries using one stable layout snapshot.
 untouched on errors. Conversions check every document up to the common
 container. Cyclic parent paths return `InvalidHierarchy`. See
 [the host fixture](view_tests.vel) and [matrix examples](geometry_tests.vel).
+
+## Owned declarations and computed styles
+
+Use `css.om_declaration.StyleDeclaration` for mutable declarations with
+owned values. Pick `Style`, `Keyframe`, `FontFace`, `Page` or `Margin` when
+parsing. `css.om_inline.InlineStyle` keeps an element's style attribute in
+sync after successful property edits and tracks its mutation revision.
+`css.om_media.MediaList` canonicalizes queries and keeps an owned copy of
+the result.
+
+`css.om_computed.Engine` builds snapshots from declaration text and an
+optional parent snapshot. Keep the text containing custom property names
+and the variable store's backing arrays alive while using the engine.
+`ComputedStyle` and `ComputedStyleMap` retain the element identity. Supply a
+current `Binding` on each read. A binding includes the snapshot index,
+attachment state, pseudo and optional layout facts. Check `layoutComplete`
+to tell when a resolved value requires additional host measurements.
+The typed map uses computed values, keeping percentages independent of
+layout. Read [the computed examples](om_computed_tests.vel) for details.
+
+## Adopted stylesheets
+
+`css.adopted.StyleSheets` borrows compiled sheets, optional font metadata
+and a shared layer registry. Supply storage for the entire document to
+`StyleSheets.make`. Pass `Fonts.from(&table)` alongside a sheet when the
+host needs `fontFaces`. Adoption IDs stay stable through reorder and
+replacement. The matched rules report those IDs. `keyframes` and
+`fontFaces` return indices into the current order.
+
+Pair a `Scratch` with each worker and registry. `resolveWithInto` reuses
+its selector index, matches, cascade and state dependencies across calls.
+Provide the ancestor filter appropriate to the path. Set `Conditions.starting`
+for a starting-style pass. A container style query needs a `Query` pointing
+to the selected container's variable scope. Use `Scratch.candidates` to
+materialize precedence order when the inspector needs it. Wait for worker
+reads to finish before changing the registry or calling `environment`.
+Call `Scratch.reset` before using its storage with a different registry.
+
+`css.adopted_variables.Scopes` retains custom declaration inputs, including
+inline text. Keep that backing text immutable until `reset`. One record per
+distinct input and parent pair plus room for hash collisions allows partial
+restyles. If `canRetain` becomes false, reset before the next style pass.
+Registration changes invalidate old scope IDs. The cache respects lexer
+limits and compares input bytes and priorities on a hash hit. See
+[the adoption tests](adopted_tests.vel) for storage setup, conditional
+value substitution and serial and worker resolution.

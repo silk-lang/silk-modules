@@ -1,0 +1,189 @@
+// Retained scopes use an open-addressed index. Hash collisions always
+// compare the full inputs. Exhausting the caller's cache leaves variable
+// computation available and signals the need for a full restyle.
+import css.adopted { StyleSheets, NONE }
+import css.adopted_conditions { Query }
+import css.cascade { Cascade, Priority, compare }
+import css.variable_store { VariableStore, Binding, Error }
+import css.variables
+import css.properties { custom }
+import css_lexer { Token, Limits, TokenBuffer }
+import std.hash { splitmix64 }
+import std.text { eq }
+
+pub struct Masks { pub reads: u64, pub declares: u64 }
+pub struct Input { name: str, value: str, priority: Priority }
+pub struct Record { parent: usize, scope: usize, hash: u64, start: usize, end: usize, limits: Limits }
+
+fn hash(h: u64, name: str) -> u64 {
+  v := h ^ (u64)name.len;
+  for (i: usize = 0; i < name.len; i++) v = (v ^ (u64)name[i]) * 1099511628211ULL;
+  return v;
+}
+
+pub fn nameBit(name: str) -> u64 {
+  return 1ULL << (u32)((hash(1103,name) >> 23) & 63);
+}
+
+pub fn masks(c: &Cascade) -> Masks {
+  result: Masks = {};
+  for (i: usize = 0; i < c.len(); i++) {
+    d := match c.declarationAt(i) { .Some(v) => v, .None => { continue; } };
+    if (custom(d.name)) result.declares |= nameBit(d.name);
+    pos: usize = 0;
+    while (pos < d.value.len) {
+      at := variables.next(d.value,pos);
+      if (at == d.value.len) break;
+      if let .Some(v) = variables.parse(d.value,at) { result.reads |= nameBit(v.key); }
+      pos = at+4;
+    }
+  }
+  return result;
+}
+
+pub fn customCandidates(c: &Cascade, out: &mut Cascade) -> bool {
+  saved := out.len();
+  for (i: usize = 0; i < c.len(); i++) {
+    d := match c.declarationAt(i) { .Some(v) => v, .None => { continue; } };
+    if (!custom(d.name)) continue;
+    p := match c.priorityAt(i) { .Some(v) => v, .None => { continue; } };
+    if (!out.declaration(d.name,d.value,d.important,p)) {
+      out.truncate(saved);
+      return false;
+    }
+  }
+  return true;
+}
+
+fn difference(store: &VariableStore, a: &[Binding], b: &[Binding]) -> u64 {
+  bits: u64 = 0;
+  for (i: usize = 0; i < a.len; i++) {
+    if (!store.inherits(a[i].name)) continue;
+    same := false;
+    for (j: usize = 0; j < b.len; j++) {
+      if (eq(a[i].name,b[j].name)) {
+        same = store.sameValue(a[i].value,b[j].value);
+        break;
+      }
+    }
+    if (!same) bits |= nameBit(a[i].name);
+  }
+  return bits;
+}
+
+pub fn differing(store: &VariableStore, a: usize, b: usize) -> u64 {
+  if (a == 0 || b == 0) return ~(u64)0;
+  if (a == b) return 0;
+  left := match store.localBindings(a) { .Some(v) => v, .None => { return ~(u64)0; } };
+  right := match store.localBindings(b) { .Some(v) => v, .None => { return ~(u64)0; } };
+  return difference(store,left,right) | difference(store,right,left);
+}
+
+fn sameLimits(a: Limits, b: Limits) -> bool {
+  return a.maxTokens == b.maxTokens && a.maxDepth == b.maxDepth &&
+    a.maxStorageBytes == b.maxStorageBytes && a.maxInputBytes == b.maxInputBytes;
+}
+
+pub struct Scopes<'a> {
+  pub store: VariableStore<'a>, pub inputs: &'a mut [Input], pub records: &'a mut [Record],
+  used: usize, size: usize, revision: usize, pressure: bool,
+}
+
+impl<'a> Scopes<'a> {
+  pub fn reset(self: &mut Self) {
+    self.store.resetScopes();
+    self.size = 0;
+    self.used = 0;
+    self.pressure = false;
+    for (i: usize = 0; i < self.records.len; i++) self.records[i].scope = 0;
+  }
+
+  pub fn canRetain(self: &Self) -> bool { return !self.pressure; }
+
+  pub fn prepare(self: &mut Self, sheets: &StyleSheets, limits: Limits) -> Result<bool,Error> {
+    revision := sheets.registrationRevision();
+    if (self.revision == revision) return .Ok(false);
+    self.revision = 0;
+    self.reset();
+    self.store.clear();
+    rules := sheets.rules();
+    for (i: usize = 0; i < rules.len; i++) {
+      r := &rules[i];
+      if (r.enabled && r.node.kind == .Property) try self.store.registerProperty(r.registration,limits);
+    }
+    self.revision = revision;
+    return .Ok(true);
+  }
+
+  fn equal(self: &Self, c: &Cascade, record: Record) -> bool {
+    index := record.start;
+    for (i: usize = 0; i < c.len(); i++) {
+      d := match c.declarationAt(i) { .Some(v) => v, .None => { continue; } };
+      if (!custom(d.name)) continue;
+      if (index >= record.end) return false;
+      input := self.inputs[index];
+      if (!eq(input.name,d.name) || !eq(input.value,d.value)) return false;
+      p := match c.priorityAt(i) { .Some(v) => v, .None => { return false; } };
+      p.order = index-record.start;
+      if (compare(input.priority,p) != 0) return false;
+      index++;
+    }
+    return index == record.end;
+  }
+
+  pub fn build(self: &mut Self, sheets: &StyleSheets, c: &Cascade, parent: usize, limits: Limits) -> Result<usize,Error> {
+    try self.prepare(sheets,limits);
+    fingerprint := splitmix64((u64)parent);
+    count: usize = 0;
+    for (i: usize = 0; i < c.len(); i++) {
+      d := match c.declarationAt(i) { .Some(v) => v, .None => { continue; } };
+      if (!custom(d.name)) continue;
+      fingerprint = hash(hash(fingerprint,d.name),d.value);
+      count++;
+    }
+    slot := NONE;
+    if (self.records.len > 0) {
+      pos := (usize)fingerprint % self.records.len;
+      for (i: usize = 0; i < self.records.len; i++) {
+        r := self.records[pos];
+        if (r.scope == 0) { slot = pos; break; }
+        if (r.hash == fingerprint && r.parent == parent && sameLimits(r.limits,limits) && self.equal(c,r)) return .Ok(r.scope);
+        pos++;
+        if (pos == self.records.len) pos = 0;
+      }
+    }
+    scope := try self.store.build(c,parent,limits);
+    if (slot == NONE || count > self.inputs.len-self.used) {
+      self.pressure = true;
+      return .Ok(scope);
+    }
+    start := self.used;
+    if (count != 0) {
+      for (i: usize = 0; i < c.len(); i++) {
+        d := match c.declarationAt(i) { .Some(v) => v, .None => { continue; } };
+        if (!custom(d.name)) continue;
+        p := match c.priorityAt(i) { .Some(v) => v, .None => { continue; } };
+        p.order = self.used-start;
+        self.inputs[self.used++] = {d.name,d.value,p};
+      }
+    }
+    self.records[slot] = {parent,scope,fingerprint,start,self.used,limits};
+    self.size++;
+    return .Ok(scope);
+  }
+
+  pub fn inherited(self: &mut Self, sheets: &StyleSheets, parent: usize, limits: Limits) -> Result<usize,Error> {
+    empty: Cascade = {};
+    return self.build(sheets,&empty,parent,limits);
+  }
+
+  pub fn substitute<'b>(self: &mut Self, sheets: &StyleSheets, scope: usize, value: str, limits: Limits,
+                        data: &'b mut [u8], tokens: &'b mut [Token]) -> Result<Option<TokenBuffer<'b>>,Error> {
+    if (self.revision != sheets.registrationRevision()) return .Err(.Invalid);
+    q: Query = {.vars = &self.store, .scope = scope, .screen = sheets.media(), .scratch = data};
+    result := q.choose(value);
+    if (q.overflow) return .Err(.StorageLimit);
+    raw := match result { .Some(v) => v, .None => { return .Ok(.None); } };
+    return self.store.substitute(scope,value[raw.start..raw.end],limits,data,tokens);
+  }
+}
