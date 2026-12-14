@@ -97,6 +97,7 @@ typedef struct {
     MailboxLock lock;
     Completion failure;
     uint32_t lost;
+    uint32_t delivered;
     _Atomic size_t *failures;
 } DeviceMailbox;
 
@@ -126,18 +127,31 @@ static void uncaptured(WGPUDevice const *d, WGPUErrorType error, WGPUStringView 
     lockLeave(&m->lock);
 }
 
+// A simulated loss must not satisfy the lifetime fence. The real callback
+// still owns the mailbox pointer until it delivers its final notification.
+static void recordLoss(DeviceMailbox *m, uint32_t reason, WGPUStringView msg, uint32_t delivered) {
+    lockEnter(&m->lock);
+    if (delivered) m->delivered = 1;
+    if (!m->lost) {
+        if (m->failures && reason != WGPUDeviceLostReason_Destroyed &&
+            reason != WGPUDeviceLostReason_CallbackCancelled && reason != WGPUDeviceLostReason_FailedCreation)
+            atomic_fetch_add_explicit(m->failures, 1, memory_order_relaxed);
+        m->lost = reason;
+        complete(&m->failure, NULL, reason, 0, msg);
+    }
+    lockLeave(&m->lock);
+}
+
 static void lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGPUStringView msg,
                  void *data, void *unused) {
     (void)d;
     (void)unused;
-    DeviceMailbox *m = data;
-    lockEnter(&m->lock);
-    if (m->failures && !m->lost && reason != WGPUDeviceLostReason_Destroyed &&
-        reason != WGPUDeviceLostReason_CallbackCancelled && reason != WGPUDeviceLostReason_FailedCreation)
-        atomic_fetch_add_explicit(m->failures, 1, memory_order_relaxed);
-    m->lost = reason;
-    complete(&m->failure, NULL, reason, 0, msg);
-    lockLeave(&m->lock);
+    recordLoss(data, reason, msg, 1);
+}
+
+void velSimulateLoss(DeviceMailbox *m, uint32_t reason, const char *text, size_t length) {
+    WGPUStringView msg = { text, length };
+    recordLoss(m, reason, msg, 0);
 }
 
 void *velInitMailbox(WGPUDeviceDescriptor *descriptor) {
@@ -171,7 +185,7 @@ uint32_t velTakeFailure(DeviceMailbox *m, Completion *out) {
 void velCloseMailbox(DeviceMailbox *m, WGPUInstance instance, uint64_t future) {
     for (;;) {
         lockEnter(&m->lock);
-        int delivered = m->lost != 0;
+        int delivered = m->delivered != 0;
         lockLeave(&m->lock);
         if (delivered) break;
         if (future) {

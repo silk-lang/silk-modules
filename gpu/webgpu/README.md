@@ -75,6 +75,8 @@ For asynchronous queries, use these methods on the device. Completion and cancel
 
 `pushErrorScope(filter)` and `popErrorScope()` also support out-of-memory and internal errors. A failed operation inside an error scope can still produce a successful compilation report containing individual shader errors.
 
+For recovery tests, `simulateUnexpectedLossForTest(reason,message)` reports a nonzero loss reason through the native error mailbox. After `isLost()` or `checkErrors()`, `deviceLostReason()` reports the first reason. Errors and later test injections cannot replace it. The simulated event leaves the driver device alive. Device teardown still waits for the actual native loss callback before releasing callback storage.
+
 ## Rendering
 
 Compile WGSL with `shader`, create a render or compute pipeline, and build bind group zero from buffer, sampler or texture-view bindings. Up to sixteen entries fit on the stack. Larger groups use a temporary array. The simple render path supports one vertex stream, 16/32-bit indices, direct and indirect draws, instancing, one color attachment, optional depth testing, and four-sample MSAA resolve. In a pass, omitted bindings preserve previous state. No per-draw storage allocation is required. The device supports one active encoder. Pass multiple draws to `render` between `begin` and `submit`.
