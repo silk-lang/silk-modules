@@ -1,0 +1,152 @@
+// Primitive conversion shared by the VM and native callers. Values borrow
+// their pool by index, so an identity conversion never copies a wide BigInt.
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { f64ToBits }
+import value { Value, Strings, bigint, number, nan, numeric, undefined }
+import big as big { Checked, Int128, Saturated128 }
+import utf8
+
+pub enum Error : u8 { None, TypeError, RangeError, SyntaxError, Exception }
+
+pub struct Pending {
+  pub error: Error,
+  pub thrown: Value,
+  detail: str<'static>,
+}
+
+impl Pending {
+  pub fn new() -> Self {
+    result: Self = { .None, undefined(), "" };
+    return result;
+  }
+
+  pub fn message(self: &Self) -> str<'static> { return self.detail; }
+
+  pub fn raise(self: &mut Self, thrown: Value) -> Value {
+    self.error = .Exception;
+    self.thrown = thrown;
+    self.detail = "";
+    return undefined();
+  }
+
+  fn fail(self: &mut Self, error: Error, detail: str<'static>) -> Value {
+    self.error = error;
+    self.thrown = undefined();
+    self.detail = detail;
+    return undefined();
+  }
+}
+
+fn parse(mem: AllocRef, pool: &mut Strings, id: u32) -> Result<Checked,AllocError> {
+  // Interning the result may grow the pool. Snapshot short inputs on the
+  // stack and trim first, so even long runs of whitespace cost no allocation.
+  source := utf8.trim(pool.text(id));
+  n := source.len;
+  if (n <= 64) {
+    buf: [64]u8 = {};
+    for (i: usize = 0; i < n; i++) buf[i] = source[i];
+    return big.parseInteger(mem,pool,buf[..n]);
+  }
+  text := try ByteBuf.fromStr(mem,source);
+  return big.parseInteger(mem,pool,text.asStr());
+}
+
+pub fn stringToBigInt(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, v: Value) -> Result<Value,AllocError> {
+  if (v.tag != .String) return .Ok(pending.fail(.TypeError,"cannot convert to bigint"));
+  result := try parse(mem,pool,v.id);
+  if (result.error == .InvalidSyntax) return .Ok(number(nan()));
+  if (result.error != .None) return .Ok(pending.fail(.RangeError,"BigInt is too large to allocate"));
+  return .Ok(result.value);
+}
+
+pub fn stringToBigIntErr(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, v: Value) -> Result<Value,AllocError> {
+  out := try stringToBigInt(mem,pool,pending,v);
+  if (out.tag == .Number) return .Ok(pending.fail(.SyntaxError,"invalid bigint literal"));
+  return .Ok(out);
+}
+
+pub fn toBigInt(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, v: Value, constructor: bool) -> Result<Value,AllocError> {
+  if (v.tag == .BigInt) return .Ok(v);
+  if (v.tag == .Boolean) return .Ok(bigint((i64)v.id));
+  if (v.tag == .String) return stringToBigIntErr(mem,pool,pending,v);
+  if (v.tag == .Number && constructor) {
+    result := try big.fromFloat64(mem,pool,v.number);
+    if (result.error == .NonFinite) return .Ok(pending.fail(.RangeError,"cannot convert NaN or Infinity to BigInt"));
+    if (result.error != .None) return .Ok(pending.fail(.RangeError,"cannot convert to BigInt: not an integer"));
+    return .Ok(result.value);
+  }
+  return .Ok(pending.fail(.TypeError,constructor ? "cannot convert to BigInt" : "cannot convert to bigint"));
+}
+
+pub fn toBigInt64(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, v: Value) -> Result<i64,AllocError> {
+  out := try toBigInt(mem,pool,pending,v,false);
+  if (out.tag != .BigInt) return .Ok(0);
+  return .Ok((i64)big.low(pool,out));
+}
+
+pub fn toBigInt128Sat(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, v: Value) -> Result<Saturated128,AllocError> {
+  out := try toBigInt(mem,pool,pending,v,false);
+  if (out.tag != .BigInt) {
+    zero: Saturated128 = {};
+    return .Ok(zero);
+  }
+  return .Ok(big.saturatingI128(pool,out));
+}
+
+pub fn toBigInt128(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, v: Value) -> Result<Int128,AllocError> {
+  out := try toBigInt128Sat(mem,pool,pending,v);
+  if (out.clamped) pending.fail(.RangeError,"BigInt does not fit in 128 bits");
+  return .Ok(out.value);
+}
+
+// Truncate and reduce modulo 2^64. Beyond the signed range, use the
+// binary64 significand directly instead of an out-of-range machine cast.
+fn numberBits(n: f64) -> i64 {
+  if (n >= -9223372036854775808.0 && n < 9223372036854775808.0) return (i64)n;
+  bits := f64ToBits(n);
+  shift := (bits>>52 & 2047)-1075;
+  if (shift >= 64) return 0;
+  raw := ((bits & 0x000fffffffffffffULL)|0x0010000000000000ULL) << shift;
+  return (i64)(n < 0 ? 0ULL-raw : raw);
+}
+
+fn asNumber(pool: &Strings, pending: &mut Pending, v: Value) -> i64 {
+  if (v.tag == .Number) return numberBits(v.number);
+  if (v.tag == .Boolean) return (i64)v.id;
+  if (v.tag == .String) return numberBits(numeric(pool.text(v.id)));
+  if (v.tag == .BigInt) pending.fail(.TypeError,"Cannot convert a BigInt value to a number");
+  else if (v.tag == .Symbol) pending.fail(.TypeError,"Cannot convert a Symbol value to a number");
+  else if (v.tag != .Null && v.tag != .Undefined) pending.fail(.TypeError,"cannot convert to number");
+  return 0;
+}
+
+pub fn toInt64Ext(pool: &Strings, pending: &mut Pending, v: Value) -> i64 {
+  if (v.tag == .BigInt) return (i64)big.low(pool,v);
+  return asNumber(pool,pending,v);
+}
+
+// A host can transfer a receiver and captured values to consume(). Returned
+// primitives and thrown values live in the caller's pool independently.
+pub interface Native {
+  fn primitive(self: &mut Self, pending: &mut Pending, hint: str) -> Result<Value,AllocError>;
+  fn release(self: &mut Self, pending: &Pending);
+}
+
+pub fn consume(mem: AllocRef, pool: &mut Strings, pending: &mut Pending, owner: &mut dyn Native, constructor: bool) -> Result<Value,AllocError> {
+  result := owner.primitive(pending,"number");
+  // Release before converting the primitive. A throwing getter has already
+  // installed its exception and an allocation error still owns the receiver.
+  owner.release(pending);
+  primitive := try result;
+  if (pending.error != .None) return .Ok(undefined());
+  return toBigInt(mem,pool,pending,primitive,constructor);
+}
+
+// Unlike a direct BigInt, a borrowed object always follows ToNumber.
+pub fn toInt64ExtNative(pool: &Strings, pending: &mut Pending, receiver: &mut dyn Native) -> Result<i64,AllocError> {
+  primitive := try receiver.primitive(pending,"number");
+  if (pending.error != .None) return .Ok(0);
+  return .Ok(asNumber(pool,pending,primitive));
+}
