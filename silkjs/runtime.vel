@@ -5,6 +5,7 @@ import number_intrinsics as numbers
 import string_intrinsics as strings
 import string_unicode as unicodeStrings
 import unicode_normalization as normalization
+import handles { Registry, OwnedValue }
 import heap_cycles { cyclicNodes }
 import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
@@ -19,7 +20,7 @@ import ecma_math as jsmath { SumPrecise }
 import reflection
 import date
 import date_parse
-import std.mem.ops { replace }
+import std.mem.ops { replace, take }
 import big as integers
 import bigint_coercions as bigCoerce
 import bytecode { ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL }
@@ -231,6 +232,9 @@ pub owned struct VM {
   // Last successful sweep, indexed by stable object slot. Zero means a
   // new or vacant slot. The high bit marks first-time young survivors.
   survivors: Vec<u8>,
+  pinnedValues: Registry,
+  pendingOwner: Option<OwnedValue>,
+  pub uncatchable: bool,
   freeStores: Vec<u32>,
   pinnedStrings: usize,
   weakPending: bool,
@@ -384,6 +388,7 @@ impl VM {
       .weakRoots = Vec<Value>.new(a), .weakMarks = Vec<u8>.new(a),
       .patterns = patterns.Cache.new(a),
       .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .symbols = Vec<u32>.new(a),
+      .pinnedValues = Registry.new(), .pendingOwner = .None,
       .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
@@ -4256,6 +4261,7 @@ fn takeException(vm: &mut VM) -> Result<Value,AllocError> {
     message := vm.message;
     try captureStack(vm,out,name,message);
   }
+  vm.pendingOwner=.None;
   vm.thrown = undefined();
   vm.message = undefined();
   vm.fault = .None;
@@ -4901,6 +4907,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         value = prior.value;
       } else if (op == Op.Return) value = vm.pop();
       if (op == Op.Throw) {
+        vm.uncatchable=false;
         vm.thrown = value;
         vm.fault = .Exception;
       } else if (vm.fault == .None) {
@@ -5278,7 +5285,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       if (vm.handlers.len() > handlerBase) { _ := vm.handlers.pop(); }
       continue;
     }
-    else if (op == Op.Throw) { thrown := vm.pop(); vm.thrown = thrown; vm.fault = .Exception; }
+    else if (op == Op.Throw) { thrown := vm.pop(); vm.uncatchable=false; vm.thrown = thrown; vm.fault = .Exception; }
     else return .Ok(vm.fail(.Unsupported));
     if (vm.fault != .None) {
       if (vm.fault == .Unsupported || vm.fault == .Limit || vm.fault == .Invalid || vm.fault == .Terminated) return .Ok(undefined());
@@ -8770,6 +8777,12 @@ impl VM {
     return self.program.strings.text(v.id);
   }
   pub fn raise(self: &mut Self, error: Value) -> Value {
+    if (self.hasException()) {
+      self.pendingOwner=.None;
+      self.drainPending();
+      self.fault=.None;
+    }
+    self.uncatchable=false;
     self.thrown = error;
     return self.fail(.Exception);
   }
@@ -9000,6 +9013,11 @@ impl Trace {
   }
 
   fn mark(self: &mut Self, vm: &VM, roots: &[Value]) -> Result<bool,AllocError> {
+    cursor: usize=0;
+    while (true) {
+      value:=match unsafe { vm.pinnedValues.next(&mut cursor) } { .Some(v)=>v,_=>{break;} };
+      try self.value(value);
+    }
     try self.value(vm.global);
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i]);
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
@@ -9226,6 +9244,66 @@ impl VM {
     self.weakMarks.clear();
   }
 
+  // Independent copies can be transferred between scopes. The allocator
+  // supplied at VM creation must remain valid until the last copy drops.
+  pub fn own(self: &mut Self,v: Value) -> Result<OwnedValue,AllocError> {
+    return unsafe { self.pinnedValues.retain(self.a,v,0,nullptr) };
+  }
+  // The callback owns the supplied context after a successful registration.
+  // It releases this handle's native resources and must not reenter the VM.
+  pub unsafe fn ownWithRelease(self: &mut Self,v: Value,ctx: usize,release: *fn(usize)) -> Result<OwnedValue,AllocError> {
+    return self.pinnedValues.retain(self.a,v,ctx,release);
+  }
+  pub fn readOwned(self: &Self,v: &OwnedValue) -> Option<Value> {
+    return self.pinnedValues.read(v);
+  }
+  pub fn drainPending(self: &mut Self) { self.pinnedValues.drain(); }
+  pub fn releaseOwned(self: &mut Self,v: OwnedValue) {
+    drop(v);
+    self.drainPending();
+  }
+  pub fn hasException(self: &Self) -> bool {
+    return self.fault==.Exception || (self.fault==.Terminated && self.uncatchable);
+  }
+  pub fn setUncatchable(self: &mut Self,flag: bool) {
+    if (!self.hasException()) return;
+    self.uncatchable=flag;
+    self.fault=flag ? .Terminated : .Exception;
+  }
+  // Release the old registration before publishing its replacement.
+  pub fn raiseOwned(self: &mut Self,owner: OwnedValue) -> bool {
+    v:=match self.readOwned(&owner) { .Some(x)=>x, _=>{return false;} };
+    if (self.fault!=.None && !self.hasException()) return false;
+    self.pendingOwner=.None;
+    self.drainPending();
+    self.pendingOwner=.Some(owner);
+    self.thrown=v;
+    self.uncatchable=false;
+    self.fault=.Exception;
+    return true;
+  }
+  pub fn takeException(self: &mut Self) -> Option<Value> {
+    if (!self.hasException()) return .None;
+    value:=self.thrown;
+    self.pendingOwner=.None;
+    self.thrown=undefined();
+    self.message=undefined();
+    self.fault=.None;
+    return .Some(value);
+  }
+  // On allocation failure the original exception remains installed.
+  pub fn takeOwnedException(self: &mut Self) -> Result<Option<OwnedValue>,AllocError> {
+    if (!self.hasException()) return .Ok(.None);
+    thrown:=self.thrown;
+    owner:=match take<OwnedValue>(&mut self.pendingOwner) {
+      .Some(v)=>move v, .None=>try self.own(thrown),
+    };
+    self.thrown=undefined();
+    self.message=undefined();
+    self.fault=.None;
+    return .Ok(.Some(owner));
+  }
+
   // A host can return scratch space after a burst. Stable IDs and live
   // values survive the resize. The parser owns its own temporary tables.
   pub fn trimIdle(self: &mut Self) -> Result<bool,AllocError> {
@@ -9303,6 +9381,7 @@ impl VM {
   }
   fn sweep(self: &mut Self,roots: &[Value],young: bool) -> Result<bool,AllocError> {
     if (self.weakPending || self.weakReady || self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(false);
+    self.drainPending();
     marks := try Trace.start(self);
     try marks.mark(self,roots);
     if (young) try self.retainOldCycles(&mut marks);
@@ -9505,6 +9584,12 @@ impl SnapshotIndex {
     return .Ok(true);
   }
   fn roots(self: &Self, vm: &VM, g: &mut HeapSnapshot, roots: &[Value]) -> Result<bool,AllocError> {
+    cursor: usize=0;
+    pin:=roots.len;
+    while (true) {
+      value:=match unsafe { vm.pinnedValues.next(&mut cursor) } { .Some(v)=>v,_=>{break;} };
+      try self.link(g,0,value,.External,pin++);
+    }
     try self.link(g,0,vm.global,.Global,0);
     for (i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.link(g,0,vm.cleanupJobs.asSlice()[i],.External,i);
     if (vm.argumentsThrower != 0) try self.link(g,0,accessorValue(vm.argumentsThrower),.Getter,0);

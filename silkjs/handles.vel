@@ -1,0 +1,140 @@
+// Owning host references for the single-threaded VM. A handle pins one
+// guest value across collections and VM moves. Dropping the last copy
+// unlinks it immediately without running user code or allocating. The
+// owning VM drains native resources in release order between turns.
+import value { Value }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError, of }
+
+struct Slot {
+  value: Value, owners: usize, owner: *void, a: AllocRef,
+  prev: *Slot, next: *Slot,
+  context: usize, release: *fn(usize),
+}
+struct Table {
+  live: *Slot, first: *Slot, last: *Slot,
+  a: AllocRef,
+}
+pub owned struct Registry { table: *Table }
+pub owned struct OwnedValue { slot: *Slot }
+
+unsafe fn notify(s: *Slot) {
+  callback:=s->release;
+  s->release=nullptr;
+  if (callback!=nullptr) callback(s->context);
+}
+unsafe fn relinquish(s: *Slot) {
+  if (s==nullptr) return;
+  s->owners--;
+  if (s->owners!=0) return;
+  t:=(*Table)s->owner;
+  if (t==nullptr) {
+    s->a.free((*void)s,of<Slot>());
+    return;
+  }
+  if (s->prev!=nullptr) s->prev->next=s->next;
+  else t->live=s->next;
+  if (s->next!=nullptr) s->next->prev=s->prev;
+  s->next=nullptr;
+  if (t->last==nullptr) t->first=s;
+  else t->last->next=s;
+  t->last=s;
+}
+
+impl Drop for OwnedValue {
+  fn drop(self: &mut Self) { unsafe { relinquish(self.slot); } }
+}
+impl OwnedValue {
+  pub fn dup(self: &Self) -> Result<Self,AllocError> {
+    unsafe {
+      s:=self.slot;
+      if (s==nullptr || s->owner==nullptr) return .Err(.InvalidLayout);
+      if (s->owners==~(usize)0) return .Err(.Overflow);
+      s->owners++;
+      return .Ok({s});
+    }
+  }
+  pub fn count(self: &Self) -> usize {
+    return unsafe { self.slot==nullptr ? 0 : self.slot->owners };
+  }
+}
+
+impl Registry {
+  pub fn new() -> Self { return {nullptr}; }
+  pub fn read(self: &Self,value: &OwnedValue) -> Option<Value> {
+    s:=value.slot;
+    if (self.table==nullptr || s==nullptr) return .None;
+    unsafe { if (s->owner==(*void)self.table) return .Some(s->value); }
+    return .None;
+  }
+  // The handle's allocator must outlive all copies. The optional resource
+  // cleanup is for this registration, not for the underlying guest object.
+  // It must not reenter the VM and its context must stay valid until drain.
+  pub unsafe fn retain(self: &mut Self,a: AllocRef,v: Value,ctx: usize,release: *fn(usize)) -> Result<OwnedValue,AllocError> {
+    t:=self.table;
+    if (t==nullptr) {
+      t=(*Table)(try a.alloc(of<Table>()));
+      *t={.a=a};
+      self.table=t;
+    }
+    s:=match a.alloc(of<Slot>()) {
+      .Ok(raw)=>(*Slot)raw,
+      .Err(e)=>{
+        if (t->live==nullptr && t->first==nullptr) {
+          self.table=nullptr;
+          a.free((*void)t,of<Table>());
+        }
+        return .Err(e);
+      },
+    };
+    *s={v,1,(*void)t,a,nullptr,t->live,ctx,release};
+    if (t->live!=nullptr) t->live->prev=s;
+    t->live=s;
+    return .Ok({s});
+  }
+  // The caller does not mutate handles or this registry during traversal.
+  pub unsafe fn next(self: &Self,at: &mut usize) -> Option<Value> {
+    if (self.table==nullptr) return .None;
+    s:=*at==0 ? self.table->live : ((*Slot)*at)->next;
+    if (s==nullptr) return .None;
+    *at=(usize)s;
+    return .Some(s->value);
+  }
+  pub fn drain(self: &mut Self) {
+    t:=self.table;
+    if (t==nullptr) return;
+    unsafe {
+      while (t->first!=nullptr) {
+        s:=t->first;
+        t->first=s->next;
+        if (t->first==nullptr) t->last=nullptr;
+        notify(s);
+        t->a.free((*void)s,of<Slot>());
+      }
+      if (t->live==nullptr) {
+        self.table=nullptr;
+        t->a.free((*void)t,of<Table>());
+      }
+    }
+  }
+}
+impl Drop for Registry {
+  fn drop(self: &mut Self) {
+    self.drain();
+    t:=self.table;
+    if (t==nullptr) return;
+    unsafe {
+      // A handle can be dropped after VM teardown. Detach it before the
+      // VM's pools disappear so it cannot read or re-register a stale ID.
+      while (t->live!=nullptr) {
+        s:=t->live;
+        t->live=s->next;
+        if (t->live!=nullptr) t->live->prev=nullptr;
+        s->owner=nullptr;
+        notify(s);
+      }
+      // A cleanup can itself drop a different handle.
+      self.drain();
+    }
+  }
+}
