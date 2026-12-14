@@ -2,12 +2,17 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The current source build requires Vel `bd71b14` or newer for correct incremental builds after nested type changes, local constant shadowing, generic namespace resolution, nested field replacement and destruction and atomic file publication. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The current source build uses Vel `e3f4f33` for generic declarations and cleanup when an aggregate initializer exits early. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
+| Compiler at `e3f4f33` | Two byte-identical self-hosted builds, 34 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed. Both backends release initialized members after a later initializer propagates an error. Repeated cached Direct builds of the embedded UI passed. |
+| Modules at `3412506` and `37cd7ce` with Vel `bd71b14` | 56 standard and 56 optimized core suites at the first revision, 116 optional runs at the second | Passed including the GPU-required window checks on Vulkan SwiftShader. These results predate subsequent engine and UI changes. |
+| JavaScript registry at `01e4998` | 661 core descriptors on 93 tables extracted by running the upstream engine, independently matched against predefined atom names | Both optimized backends passed and a fresh upstream build reproduced the generated data. |
+| JavaScript segmentation at `37daa80` | Unicode grapheme, word and sentence boundaries with UTF-16 indices | Direct and LLVM allocation checks passed. Sentence boundaries follow UAX 29 and segment iterators are iterable. The Silk revision treated the entire string as one sentence and returned non-iterable iterators. |
+| CRDT at `8317240` | Live interoperation with Silk and SQLite restarts, 260 changes, identical snapshot at 256, 7 rounds of 512 edits from four writers | Server CPU medians were 97.25 µs per edit on Direct, 109.49 on LLVM and 116.92 on Silk with pinned SQLite. |
 | Compiler at `bd71b14` | Two identical self-hosted builds, 33 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed. Replacing nested owned fields before moving the parent left zero live bytes on Direct and LLVM at both optimization levels. |
 | Compiler at `fb0fa92` | Two identical bootstrap builds, 33 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed. Editing an indirectly imported field also passed the allocator reproducer on both backends with a populated cache. |
 | Compiler at `4d6af40` | Two identical bootstrap builds, 32 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed |
