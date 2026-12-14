@@ -152,10 +152,10 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 1,006 of 1,027 upstream spec and browser inputs.
-All 1,006 restore the same geometry after a hide, viewport change, restore and
+The current native adapter accepts 1,015 of 1,027 upstream spec and browser inputs.
+All 1,015 restore the same geometry after a hide, viewport change, restore and
 resize cycle. All 202 spec inputs containing a fragmentation descriptor match.
-Of the 710 spec cases, 690 match and 20 are
+Of the 710 spec cases, 699 match and 11 are
 unsupported. The original Chromium comparison matches 302 of 317 fixtures,
 differs for 14 and excludes one. Thirteen differences involve non-atomic
 inline geometry with the ambient browser font. The upstream font mode
@@ -186,7 +186,11 @@ flex lines support orthogonal baseline groups and reversed directions.
 Opposing vertical writing modes can share a baseline using the supplied
 alphabetic and central font metrics. A collapsed, fixed-height flex item
 can retain its cross-size strut on a wrapped row. A numeric `lineHeight`
-multiplies font size and a `{length}` value specifies pixels.
+multiplies font size and a `{length}` value specifies pixels. Inline
+alignment can use the host's alphabetic, central, x-height, superscript
+and subscript metrics. Upright text uses left-to-right inline direction
+in vertical writing modes. A sideways context retains the specified
+direction and applies its own inline-axis reversal.
 
 A leading, fixed-size left float can also constrain measured leaves or
 replaced elements. Unbreakable lines that exceed the available interval

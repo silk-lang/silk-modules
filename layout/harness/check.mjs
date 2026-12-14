@@ -204,6 +204,22 @@ function smoke() {
     node(0,{writingMode:'vertical-rl',gridRowStart:2}))}).result;
   assert.deepEqual(reversed.sources[1].rects,[{x:118,y:0,width:12,height:30}]);
   assert.deepEqual(reversed.sources[2].rects,[{x:32,y:0,width:18,height:30}]);
+  // A smaller upright font must remain centered in the parent strut.
+  // Reverse the writing direction and compare against the same baseline.
+  for (const size of [1,3,4,7.5,10]) {
+    const metrics=[...fonts,{fontSize:size,ascent:size*0.75,descent:size*0.25}];
+    for (const writingMode of ['vertical-lr','vertical-rl']) {
+      const test={fonts:metrics,...doc(node(null,{writingMode,width:41,height:80,fontKey:1}),
+        node(0,{display:'inline',fontKey:2,writingMode,textOrientation:'upright',padding:{top:1}}))};
+      const {sources}=invoke(test).result;
+      const r=sources[1].rects[0];
+      assert.equal(sources[0].firstBaseline,5);
+      assert.equal(r.width,size);
+      assert.equal(r.x+size/2,writingMode==='vertical-lr'?5:36);
+      test.nodes[1].style.fontKey=3;
+      assert.equal(invoke(test,true),null);
+    }
+  }
   const strut=invoke({fonts,...doc(node(null,{width:100,fontKey:1,lineHeight:2}),
     node(0,{display:'inline',fontKey:1}),node(1,{display:'inline-block',width:10,height:6}))}).result;
   assert.deepEqual(strut.sources[1].rects,[{x:0,y:5,width:10,height:10}]);
