@@ -1,0 +1,32 @@
+const assert=require('node:assert/strict');
+const { Readable, Writable, Transform, Duplex, PassThrough, pipeline, finished }=require('node:stream');
+const { text, json }=require('node:stream/consumers');
+const promises=require('node:stream/promises');
+const { StringDecoder }=require('node:string_decoder');
+(async()=>{
+  assert.equal(Readable,require('stream').Readable);
+  assert.equal(require('node:stream').promises,promises);
+  assert.equal(typeof promises.pipeline,'function');
+  assert.equal(typeof promises.finished,'function');
+  assert.equal(await text(Readable.from(['one','-','two'])),'one-two');
+  const chunks=[];
+  const transform=new Transform({transform(data,encoding,callback){callback(null,data.toString().toUpperCase())}});
+  const output=new Writable({highWaterMark:1,write(data,encoding,done){chunks.push(data.toString());setImmediate(done)}});
+  await promises.pipeline(Readable.from(['abc','def']),transform,output);
+  assert.equal(chunks.join(''),'ABCDEF');assert.ok(output.writableFinished);
+  const channel=new PassThrough();
+  assert.ok(channel instanceof Writable);assert.ok(channel instanceof Readable);assert.ok(channel instanceof Duplex);
+  const value=json(channel);
+  channel.write('{"x":');channel.end('17}');
+  assert.deepEqual(await value,{x:17});
+  const decoder=new StringDecoder('utf8');
+  assert.equal(decoder.write(Buffer.from([0xf0,0x9f])), '');
+  assert.equal(decoder.lastNeed,2);
+  assert.equal(decoder.end(Buffer.from([0x92,0xa0])), '💠');
+  const broken=new Readable({read(){this.destroy(new Error('broken'))}});
+  await assert.rejects(promises.finished(broken.resume()),/broken/);
+  const duplex=new Duplex({allowHalfOpen:false,read(){this.push('hello');this.push(null)},write(data,enc,done){done()}});
+  const end=promises.finished(duplex);
+  assert.equal(await text(duplex),'hello');await end;assert.equal(duplex.writableFinished,true);
+  console.log('native stream contracts passed')
+})().catch(err=>{process.stderr.write(String(err.stack||err)+'\n');process.exitCode=1});
