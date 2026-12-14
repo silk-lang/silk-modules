@@ -256,3 +256,15 @@ styles and masks. Increment the revision on paint-only changes. Call
 `invalidate` before assigning the scene to another tree. Nested clips and
 stacking order are preserved. Independently positioned descendants stay
 in the list because they can move without scrolling the parent.
+
+## Element selectors
+
+Create a `silkui.selectors.Identity` per element with `Identity.make`.
+The generation check stops reused slots from inheriting stale IDs or
+attributes. Pass the identities, tree and current hover target to
+`selectors.build` with reusable link, element, attribute and byte buffers.
+It returns an index for this matching pass, or `None` if storage is short.
+Use `index.path` with compiled sheets or `index.matchesSelector` directly.
+`index.changed` compares local selector inputs against the previous pass
+using the same link storage. A relational selector can still change
+because of an ancestor, sibling or descendant.
