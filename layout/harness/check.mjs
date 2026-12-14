@@ -204,6 +204,15 @@ function smoke() {
     node(0,{writingMode:'vertical-rl',gridRowStart:2}))}).result;
   assert.deepEqual(reversed.sources[1].rects,[{x:118,y:0,width:12,height:30}]);
   assert.deepEqual(reversed.sources[2].rects,[{x:32,y:0,width:18,height:30}]);
+  const strut=invoke({fonts,...doc(node(null,{width:100,fontKey:1,lineHeight:2}),
+    node(0,{display:'inline',fontKey:1}),node(1,{display:'inline-block',width:10,height:6}))}).result;
+  assert.deepEqual(strut.sources[1].rects,[{x:0,y:5,width:10,height:10}]);
+  assert.equal(strut.sources[0].firstBaseline,13);
+  const collapsedWrap=invoke(doc(node(null,{display:'flex',width:80,flexWrap:'wrap',alignItems:'flex-start'}),
+    node(0,{width:90,height:10,flexShrink:0}),node(0,{width:45,height:40,visibility:'collapse'}),
+    node(0,{width:15,height:8}))).result;
+  assert.equal(collapsedWrap.sources[0].height,50);
+  assert.deepEqual(collapsedWrap.sources[3].rects,[{x:0,y:10,width:15,height:8}]);
   const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
     {parent:0,text:'\n'},{parent:0,text:' cd'})};
   const lines=invoke(paragraph).result.sources;

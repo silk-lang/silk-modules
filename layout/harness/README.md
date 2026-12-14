@@ -152,10 +152,10 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 1,000 of 1,027 upstream spec and browser inputs.
-All 1,000 restore the same geometry after a hide, viewport change, restore and
+The current native adapter accepts 1,006 of 1,027 upstream spec and browser inputs.
+All 1,006 restore the same geometry after a hide, viewport change, restore and
 resize cycle. All 202 spec inputs containing a fragmentation descriptor match.
-Of the 710 spec cases, 684 match and 26 are
+Of the 710 spec cases, 690 match and 20 are
 unsupported. The original Chromium comparison matches 302 of 317 fixtures,
 differs for 14 and excludes one. Thirteen differences involve non-atomic
 inline geometry with the ambient browser font. The upstream font mode
@@ -183,6 +183,10 @@ and repetitions. Within subgrids, orthogonal mapping requires definite
 placement on two inherited axes. Perpendicular blocks can lay out fixed-size
 atomic children and resolve percentages against a definite grid row. Simple
 flex lines support orthogonal baseline groups and reversed directions.
+Opposing vertical writing modes can share a baseline using the supplied
+alphabetic and central font metrics. A collapsed, fixed-height flex item
+can retain its cross-size strut on a wrapped row. A numeric `lineHeight`
+multiplies font size and a `{length}` value specifies pixels.
 
 A leading, fixed-size left float can also constrain measured leaves or
 replaced elements. Unbreakable lines that exceed the available interval
