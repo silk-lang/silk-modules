@@ -1,0 +1,263 @@
+// A reusable rule index. Resolve only the subject keys present on the host
+// element, then evaluate the matching selector arms in source order.
+import css.selectors { Element, MatchContext, Specificity, collectArmAncestors }
+import css.ancestor_filter { AncestorKeys, AncestorFilter }
+import css.observation { MatchTrace }
+import css.cascade { Cascade, Priority }
+import css.compiled { Node }
+import css.dependencies { Dependency, SubjectKey, SubjectKind, subjectKeys, dependencies }
+import css.targets { PseudoTarget }
+import css.scan
+import css.escapes
+import std.collections.slice { sort }
+import std.hash { splitmix64 }
+import std.text { findStr }
+
+pub enum Error { StorageLimit, MatchLimit, InvalidSelector, InvalidPath, NestingLimit, NotReady }
+
+pub struct Rule {
+  pub sheet: usize, pub index: usize, pub selector: str, pub declarations: str,
+  pub node: Node, pub priority: Priority, pub enabled: bool, pub condition: usize,
+  states: u32, start: usize, end: usize, selected: bool, aside: bool,
+}
+
+pub struct Match { pub sheet: usize, pub rule: usize, pub specificity: Specificity }
+pub struct Key { hash: u64, rule: usize, target: PseudoTarget, next: usize }
+
+pub interface Filter {
+  fn accepts(self: &mut Self, rule: &Rule) -> bool;
+}
+
+struct AcceptAll { }
+impl Filter for AcceptAll {
+  fn accepts(self: &mut Self, rule: &Rule) -> bool { return true; }
+}
+
+fn fingerprint(kind: SubjectKind, name: str) -> u64 {
+  fold := kind == .LocalName || kind == .Attribute;
+  h := splitmix64((u64)kind + ((u64)name.len << 8));
+  for (i: usize = 0; i < name.len; i++) {
+    c := fold ? scan.lower(name[i]) : name[i];
+    h = (h ^ (u64)c) * 1099511628211ULL;
+  }
+  return h;
+}
+
+fn keyOf(subject: SubjectKey) -> u64 {
+  if (subject.kind == .Root || subject.kind == .Any) return fingerprint(subject.kind, "");
+  name := subject.text;
+  if let .Some(_) = findStr(name, "\\", 0) {
+    bytes: [1024]u8 = {};
+    decoded := match escapes.decodeName(name, 0, bytes) { .Some(v) => v, .None => { return fingerprint(.Any, ""); } };
+    return fingerprint(subject.kind, bytes[..decoded.len]);
+  }
+  return fingerprint(subject.kind, name);
+}
+
+fn stateBits(selector: str) -> u32 {
+  deps: [128]Dependency = {};
+  n := match dependencies(selector, deps) { .Some(v) => v, .None => { return ~(u32)0; } };
+  states: u32 = 0;
+  for (i: usize = 0; i < n; i++) states |= deps[i].states;
+  return states;
+}
+
+pub struct Resolver<'a> {
+  pub rules: &'a mut [Rule], pub keys: &'a mut [Key], pub arms: &'a mut [AncestorKeys],
+  pub buckets: &'a mut [usize], pub selected: &'a mut [usize], pub aside: &'a mut [usize],
+  pub matched: &'a mut [Match], pub trace: MatchTrace, pub filtered: usize,
+  count: usize, keyCount: usize, armCount: usize, ready: bool,
+  selections: usize, reached: usize, hits: usize, states: u32,
+}
+
+impl<'a> Resolver<'a> {
+  pub fn add(self: &mut Self, rule: Rule) -> bool {
+    if (self.count == self.rules.len || self.buckets.len == 0) return false;
+    list: [128]SubjectKey = {};
+    n := match subjectKeys(rule.selector, list) {
+      .Some(v) => v,
+      .None => {
+        // Conservative fallback for selectors with unusually many alternatives.
+        list[0] = { .kind = .Any };
+        list[1] = { .kind = .Any, .target = .Before };
+        2
+      },
+    };
+    if (n > self.keys.len - self.keyCount) return false;
+    r := rule;
+    r.start = self.armCount;
+    count := match collectArmAncestors(r.selector, self.arms[r.start..]) {
+      .Some(v) => v, .None => { return false; }
+    };
+    r.end = r.start + count;
+    self.armCount = r.end;
+    r.states = stateBits(r.selector);
+    r.selected = false;
+    r.aside = false;
+    for (i: usize = 0; i < n; i++) {
+      k := list[i];
+      if (k.kind == .Never) continue;
+      self.keys[self.keyCount++] = { .hash = keyOf(k), .target = k.target, .rule = self.count };
+    }
+    self.rules[self.count++] = r;
+    self.ready = false;
+    return true;
+  }
+
+  pub fn finish(self: &mut Self) {
+    for (i: usize = 0; i < self.buckets.len; i++) self.buckets[i] = 0;
+    for (i := self.keyCount; i > 0; i--) {
+      bucket := (usize)self.keys[i - 1].hash % self.buckets.len;
+      self.keys[i - 1].next = self.buckets[bucket];
+      self.buckets[bucket] = i;
+    }
+    self.ready = true;
+  }
+
+  pub fn setEnabled(self: &mut Self, index: usize, enabled: bool) -> bool {
+    if (index >= self.count) return false;
+    self.rules[index].enabled = enabled;
+    return true;
+  }
+
+  pub fn candidates(self: &Self) -> &[usize] { return self.selected[..self.selections]; }
+  pub fn reachedPseudo(self: &Self) -> &[usize] { return self.aside[..self.reached]; }
+  pub fn matches(self: &Self) -> &[Match] { return self.matched[..self.hits]; }
+  pub fn stateDependencies(self: &Self) -> u32 { return self.states; }
+
+  fn clear(self: &mut Self) {
+    for (i: usize = 0; i < self.selections; i++) self.rules[self.selected[i]].selected = false;
+    for (i: usize = 0; i < self.reached; i++) self.rules[self.aside[i]].aside = false;
+    self.selections = 0;
+    self.reached = 0;
+    self.hits = 0;
+    self.states = 0;
+    self.trace = {};
+  }
+
+  fn search(self: &mut Self, kind: SubjectKind, name: str, context: &mut MatchContext) -> Result<bool, Error> {
+    if (context.remainingSteps == 0) return .Err(.MatchLimit);
+    context.remainingSteps--;
+    h := fingerprint(kind, name);
+    head := self.buckets[(usize)h % self.buckets.len];
+    while (head != 0) {
+      if (context.remainingSteps == 0) return .Err(.MatchLimit);
+      context.remainingSteps--;
+      key := self.keys[head - 1];
+      head = key.next;
+      if (key.hash != h) continue;
+      i := key.rule;
+      if (key.target == context.target || (kind == .Any && key.target != .None && context.target != .None)) {
+        if (self.rules[i].selected) continue;
+        if (self.selections == self.selected.len) return .Err(.StorageLimit);
+        self.rules[i].selected = true;
+        self.selected[self.selections++] = i;
+      } else if (context.target == .None && !self.rules[i].aside) {
+        if (self.reached == self.aside.len) return .Err(.StorageLimit);
+        self.rules[i].aside = true;
+        self.aside[self.reached++] = i;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn gather(self: &mut Self, node: &Element, root: bool, context: &mut MatchContext) -> Result<bool, Error> {
+    if (!self.ready || self.buckets.len == 0) return .Err(.NotReady);
+    try self.search(.Any, "", context);
+    if (root) try self.search(.Root, "", context);
+    if (node.tag.len != 0) try self.search(.LocalName, node.tag, context);
+    if (node.id.len != 0) {
+      try self.search(.Id, node.id, context);
+      try self.search(.Attribute, "id", context);
+    }
+    if (node.classes.len != 0) try self.search(.Attribute, "class", context);
+    i: usize = 0;
+    while (i < node.classes.len) {
+      if (scan.space(node.classes[i])) { i++; continue; }
+      start := i;
+      while (i < node.classes.len && !scan.space(node.classes[i])) i++;
+      try self.search(.Class, node.classes[start..i], context);
+    }
+    for (j: usize = 0; j < node.attributes.len; j++) try self.search(.Attribute, node.attributes[j].name, context);
+    for (j: usize = 1; j < self.selections; j++) {
+      if (self.selected[j] >= self.selected[j - 1]) continue;
+      sort<usize>(self.selected[..self.selections]);
+      break;
+    }
+    return .Ok(true);
+  }
+
+  pub fn collect(self: &mut Self, path: &[Element], context: &mut MatchContext) -> Result<bool, Error> {
+    self.clear();
+    if (path.len == 0) return .Err(.InvalidPath);
+    result := self.gather(&path[path.len - 1], path.len == 1, context);
+    if let .Err(_) = result { self.clear(); }
+    return result;
+  }
+
+  fn apply(self: &mut Self, path: &[Element], context: &mut MatchContext, ancestors: &AncestorFilter,
+           filter: &mut dyn Filter, target: &mut Cascade<'a>, inlineText: str<'a>) -> Result<bool, Error> {
+    try self.collect(path, context);
+    for (i: usize = 0; i < self.reached; i++) {
+      r := &self.rules[self.aside[i]];
+      if (r.enabled) self.states |= r.states;
+    }
+    for (i: usize = 0; i < self.selections; i++) {
+      rule := &self.rules[self.selected[i]];
+      if (!rule.enabled) continue;
+      self.states |= rule.states;
+      keys := self.arms[rule.start..rule.end];
+      possible := false;
+      for (j: usize = 0; j < keys.len; j++) if (keys[j].mayMatch(ancestors)) { possible = true; break; }
+      if (!possible) { self.filtered++; continue; }
+      result := match context.matchElementObserved(rule.selector, path, ancestors, keys, &mut self.trace) {
+        .Ok(v) => v,
+        .Err(e) => {
+          if (e == .MatchLimit) return .Err(.MatchLimit);
+          if (e == .NestingLimit) return .Err(.NestingLimit);
+          if (e == .InvalidPath) return .Err(.InvalidPath);
+          return .Err(.InvalidSelector);
+        },
+      };
+      specificity := match result { .Some(v) => v, .None => { continue; } };
+      if (!filter.accepts(rule)) continue;
+      if (self.hits == self.matched.len) return .Err(.StorageLimit);
+      self.matched[self.hits++] = { rule.sheet, rule.index, specificity };
+      p := rule.priority;
+      p.specificity = specificity;
+      saved := target.len();
+      if (rule.node.end != 0) {
+        declarations := rule.node.children();
+        while (true) {
+          d := match declarations.next() { .Some(v) => v, .None => { break; } };
+          if (d.isDeclaration() && !target.declaration(d.name, d.body, d.kind == .Important, p)) return .Err(.StorageLimit);
+        }
+      } else if (!target.block(rule.declarations, p)) return .Err(.StorageLimit);
+      if (target.len() - saved > context.remainingSteps) return .Err(.MatchLimit);
+      context.remainingSteps -= target.len() - saved;
+    }
+    if (inlineText.len != 0) {
+      p := Priority.make(.Author);
+      p.inlineStyle = true;
+      saved := target.len();
+      if (!target.block(inlineText, p)) return .Err(.StorageLimit);
+      if (target.len() - saved > context.remainingSteps) return .Err(.MatchLimit);
+      context.remainingSteps -= target.len() - saved;
+    }
+    return .Ok(true);
+  }
+
+  pub fn resolveWith(self: &mut Self, path: &[Element], context: &mut MatchContext, ancestors: &AncestorFilter,
+                     filter: &mut dyn Filter, target: &mut Cascade<'a>, inlineText: str<'a>) -> Result<bool, Error> {
+    saved := target.len();
+    result := self.apply(path, context, ancestors, filter, target, inlineText);
+    if let .Err(_) = result { self.clear(); target.truncate(saved); }
+    return result;
+  }
+
+  pub fn resolve(self: &mut Self, path: &[Element], context: &mut MatchContext, ancestors: &AncestorFilter,
+                 target: &mut Cascade<'a>, inlineText: str<'a>) -> Result<bool, Error> {
+    all: AcceptAll = {};
+    return self.resolveWith(path, context, ancestors, &mut all, target, inlineText);
+  }
+}
