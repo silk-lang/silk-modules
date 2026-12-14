@@ -218,7 +218,9 @@ Run `vel task check silkjs both` and `vel task optimized silkjs both` from the c
 
 ## CLI and runtime host
 
-[The runtime package](../silkjs_runtime/) builds the `silkjs` command, follows imports, provides Node-style builtins, and schedules timers and promise callbacks. The standalone VM keeps its existing synchronous behavior. A host can register scripts with `Bytecode.addScript`, redirect individual graph dependencies before linking, and set `vm.prelude` to a bootstrap module. Read the entry completion through `vm.completion`. Spread calls, array splice/shift/unshift, string prefix and suffix checks, and Math.sin/cos/exp/random are available without the runtime. Math.random uses a per-VM generator seeded from OS randomness and is unsuitable for cryptography.
+[The runtime package](../silkjs_runtime/) builds the `silkjs` command, follows imports, provides Node-style builtins, and schedules timers and promise callbacks. The standalone VM keeps its existing synchronous behavior. A host can register scripts with `Bytecode.addScript`, redirect individual graph dependencies before linking, and set `vm.prelude` to a bootstrap module. Read the entry completion through `vm.completion`. Spread calls, array splice/shift/unshift, string prefix and suffix checks, and Math.sin/cos/exp/random are available without the runtime. Math.random uses a per-VM generator seeded from OS randomness and is unsuitable for cryptography. Embedders can call `vm.seedRandom(seed)` to replay a stream. Seed zero selects the same stream as one.
+
+`Math.sumPrecise` accumulates binary64 inputs exactly and rounds once, even when intermediate totals exceed the finite range. It accepts arrays, typed arrays and custom iterables. A non-number element throws a TypeError and closes a custom iterator. `Math.hypot` uses a scaled binary step for each successive number. `Math.f16round` and `Math.fround` round directly from binary64.
 
 ## Debugger integration
 
