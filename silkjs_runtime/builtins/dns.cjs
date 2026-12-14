@@ -42,6 +42,10 @@ async function main(){
   assert.deepStrictEqual(await promises.lookup('127.0.0.1',{all:true}),[{address:'127.0.0.1',family:4}]);
   assert.deepStrictEqual(await promises.lookup('::1'),{address:'::1',family:6});
   assert.strictEqual((await promises.lookup('localhost',4)).family,4);
+  assert.throws(()=>dns.lookup('localhost',{hints:1},()=>{}),{code:'ERR_INVALID_ARG_VALUE'});
+  assert.throws(()=>dns.lookup('localhost',{all:1},()=>{}),{code:'ERR_INVALID_ARG_TYPE'});
+  const addresses=await promises.lookup('localhost',{family:6,all:true,hints:dns.V4MAPPED|dns.ALL});
+  assert.ok(addresses.length&&addresses.every(a=>a.family===6));
   const service=await promises.lookupService('127.0.0.1',80);
   assert.ok(service.hostname&&service.service);
   const resolver=new promises.Resolver({timeout:1000,tries:1});
@@ -64,6 +68,27 @@ async function main(){
   try { await resolver.resolveNs('test.invalid'); } catch (e) { bad=e.code; }
   assert.strictEqual(bad,'EBADRESP');
   dns.setServers([servers[0]]);
+  const asyncHooks=require('node:async_hooks');
+  const local=new asyncHooks.AsyncLocalStorage();
+  const resources=[];
+  const hook=asyncHooks.createHook({init(id,type){resources.push(type);}}).enable();
+  const {PerformanceObserver}=require('node:perf_hooks');
+  const entries=[];
+  const monitor=new PerformanceObserver(list=>entries.push(...list.getEntries()));
+  monitor.observe({type:'dns'});
+  await new Promise((ok,no)=>local.run('query',()=>dns.resolve4('test.invalid',(err,result)=>{
+    if(err)return no(err);
+    assert.strictEqual(local.getStore(),'query');
+    ok(result);
+  })));
+  await promises.lookup('localhost',4);
+  await promises.lookupService('127.0.0.1',80);
+  await new Promise(done=>setImmediate(done));
+  hook.disable();
+  monitor.disconnect();
+  for(const type of ['QUERYWRAP','GETADDRINFOREQWRAP','GETNAMEINFOREQWRAP'])assert.ok(resources.includes(type));
+  for(const name of ['queryA','lookup','lookupService'])
+    assert.ok(entries.some(e=>e.name===name&&e.entryType==='dns'&&e.duration>=0));
   const first=promises.resolve4('test.invalid');
   promises.setServers([]);
   assert.deepStrictEqual(dns.getServers(),[]);
