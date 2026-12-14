@@ -41,3 +41,43 @@ test "$(wc -l <node_modules/native/events)" = 3
 test ! -e ../native/events
 "$exe" ci --offline --ignore-scripts
 test ! -e node_modules/native/events
+
+# A package with only binding.gyp needs explicit permission too. Stub the
+# builder in the project so this exercises the package runner without Python
+# headers, an external toolchain or any network access.
+echo '{"name":"native","version":"1.2.3"}' >../native/package.json
+echo '{}' >../native/binding.gyp
+mkdir "$work/tools"
+cat >"$work/tools/node-gyp" <<'SH'
+#!/bin/sh
+set -eu
+test "$npm_package_name@$npm_package_version" = native@1.2.3
+test "$npm_lifecycle_event" = install
+test -f binding.gyp
+test "$PWD/package.json" -ef "$npm_package_json"
+test "$INIT_CWD" -ef "$HOME/app"
+case $PATH in
+  "$PWD/node_modules/.bin:"*"$HOME/app/node_modules/.bin:"*"$HOME/tools:"*"/sjs-bin-"*) ;;
+  *) exit 94 ;;
+esac
+echo "$@" >>built
+SH
+chmod +x "$work/tools/node-gyp"
+export PATH="$work/tools:$PATH"
+echo '{"name":"root","dependencies":{"native":"file:../native"}}' >package.json
+"$exe" install --offline 2>blocked
+grep -F 'native@1.2.3+' blocked
+test ! -e node_modules/native/built
+echo '{"name":"root","dependencies":{"native":"file:../native"},"allowBuilds":{"native":true}}' >package.json
+"$exe" ci --offline
+test "$(cat node_modules/native/built)" = rebuild
+"$exe" ci --offline
+test "$(cat node_modules/native/built)" = rebuild
+test ! -e ../native/built
+cat >../native/package.json <<'JSON'
+{"name":"native","version":"1.2.3","scripts":{"install":"echo 'it broke' >&2; exit 9","postinstall":"touch later"}}
+JSON
+if "$exe" install --offline 2>error; then exit 1; else test "$?" = 9; fi
+grep -F 'it broke' error
+grep -F 'failed install in' error | grep -F 'native@1.2.3'
+test ! -e node_modules/native/later

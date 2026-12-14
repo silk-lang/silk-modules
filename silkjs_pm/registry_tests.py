@@ -17,6 +17,8 @@ def package(name, dependencies):
     manifest = dict(name=name, version="1.0.0", dependencies=dependencies)
     if name == "demo":
         manifest["bin"] = {"demo": "index.js"}
+    if name == "native":
+        manifest["scripts"] = {"install": "echo yes >> built"}
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w:gz") as archive:
         for filename, body in [("package.json", json.dumps(manifest).encode()),
@@ -116,6 +118,56 @@ def verify(root, cli):
                 file.write_text('{"dependencies":{"demo":"1"}}')
                 run("ci", "--offline", fails=True)
             assert sorted(requests) == sorted(routes), requests
+            manifest, data = package("native", {})
+            routes["/files/native.tgz"] = data
+            manifest["dist"] = dict(tarball=origin+"/files/native.tgz", shasum=hashlib.sha1(data).hexdigest())
+            routes["/registry/native"] = json.dumps({
+                "name": "native", "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": manifest}}).encode()
+            project = root / "build"
+            project.mkdir()
+            file = project / "package.json"
+            config = {"dependencies": {"demo": "1", "native": "1"}}
+            file.write_text(json.dumps(config))
+            assert "3 linked" in run("install")
+            native = project / "node_modules/native"
+            demo = project / "node_modules/demo"
+            assert (native / "package.json").stat().st_nlink > 1
+            assert not (native / "built").exists()
+            config["allowBuilds"] = {"native": True, "demo": True}
+            file.write_text(json.dumps(config))
+            assert "1 linked" in run("ci", "--offline")
+            assert (native / "package.json").stat().st_nlink == 1
+            assert (demo / "package.json").stat().st_nlink > 1
+            assert (native.resolve().parent.parent / ".built").exists()
+            assert not (demo.resolve().parent.parent / ".built").exists()
+            assert "0 linked" in run("ci", "--offline")
+            assert (native / "built").read_text() == "yes\n"
+            # A local archive and a remote URL with identical bytes share one
+            # package, then removing the remote alias selects the local source.
+            project = root / "archives"
+            project.mkdir()
+            file = project / "package.json"
+            _, data = package("single", {})
+            routes["/files/single.tgz"] = data
+            (project / "single.tgz").write_bytes(data)
+            config = {"dependencies": {"away": origin+"/files/single.tgz", "near": "file:single.tgz"}}
+            file.write_text(json.dumps(config))
+            out = run("install")
+            assert "1 packages:" in out and "1 linked" in out, out
+            archive = project / "node_modules/near"
+            assert archive.samefile(project / "node_modules/away")
+            lock = project / "sjs.lock"
+            assert '"single@1.0.0+' in lock.read_text() and origin+"/files/single.tgz" in lock.read_text()
+            assert "0 linked" in run("ci", "--offline")
+            del config["dependencies"]["away"]
+            file.write_text(json.dumps(config))
+            run("install", "--offline")
+            assert '"resolved":"file:single.tgz"' in lock.read_text()
+            (project / "node_modules").rename(project / "saved")
+            env["SILKJS_STORE"] = str(root / "empty")
+            assert "1 linked" in run("ci", "--offline")
+            assert (archive / "index.js").is_file()
         finally:
             server.shutdown()
             thread.join()
