@@ -130,6 +130,8 @@ The [integration test](integration/tests.vel) connects CSS, font shaping and fle
 
 ## Tests and performance
 
+See [verification results](porting/VERIFICATION.md) for the test matrix, browser differences and remaining performance gaps.
+
 ```sh
 vel task --list
 vel task inventory ../modules > sources.csv
