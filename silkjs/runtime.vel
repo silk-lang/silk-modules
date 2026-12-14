@@ -21,7 +21,9 @@ import bytecode { ASYNC_BODY, READS_NEW_TARGET, Bytecode, FunctionCode, Instruct
 import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import lexer { Lexer }
 import parser { Parser }
-import pattern as patterns { Matcher }
+import pattern as patterns { Matcher, Run }
+import regexp.types { Error as PatternError }
+import regexp.bridge { Subject }
 import tokens as tok
 import syntax as ast { NO_NODE }
 import format as dtoa { Format }
@@ -102,6 +104,7 @@ impl Field {
 }
 
 fn accessorValue(handle: u32) -> Value {
+  if ((handle & 0x80000000U) != 0) return item(.Native,handle & 0x7fffffffU);
   return handle == 0 ? undefined() : item(.Function,handle-1);
 }
 // Shared byte storage lives in a separate pool. Reallocation and detachment
@@ -184,7 +187,7 @@ owned struct Object {
   elementSlot: u32,
   // Mutually exclusive according to the value tag. Functions use base
   // for their enclosing frame, weak tables for entry counts,
-  // patterns for flags and lastIndex, views for byte offset and size,
+  // patterns for flags, views for byte offset and size,
   // and Date objects for the two halves of their numeric value.
   base: usize,
   mapped: usize,
@@ -203,6 +206,9 @@ pub owned struct VM {
   pub program: Bytecode,
   objects: Vec<Object>,
   natives: Vec<NativeFields>,
+  patterns: patterns.Cache,
+  patternPrototype: u32, patternTable: u32,
+  patternKeys: [21]u32, patternMethods: [21]u32,
   // Most objects have no indexed values. Keep the vector headers only
   // for arrays, proxies and bound functions. Each list has a sole owner.
   elementLists: Vec<Vec<Value>>,
@@ -302,6 +308,7 @@ const DEFINE_INDEX: i32 = 2097152;
 const OWN_DATA: i32 = 1048576;
 const REGISTRY_KIND: u8 = 246;
 const PROMISE_KIND: u8 = 247;
+const REGEXP_ITERATOR_KIND: u8 = 244;
 const ARRAY_ITERATOR_KIND: u8 = 248;
 const GENERATOR_KIND: u8 = 249;
 const DATE_KIND: u8 = 254;
@@ -349,6 +356,7 @@ impl VM {
     vm: Self = {
       .a = a, .program = program, .localeLanguage = nullptr, .localeCompare = nullptr, .pinnedStrings = pinned, .prelude = NO_NODE, .protoKey = NO_NODE,
       .weakRoots = Vec<Value>.new(a), .weakMarks = Vec<u8>.new(a),
+      .patterns = patterns.Cache.new(a),
       .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .symbols = Vec<u32>.new(a),
       .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
@@ -1127,6 +1135,7 @@ fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   if (id != 0) return vm.string(date.name(id));
   if (vm.name(value,"Object.prototype.toString")) return vm.string("toString");
   label := vm.program.strings.text(value.id);
+  if (label.len > 7 && label[0] == 82 && eq(label[..7],"RegExp.")) { suffix := try ByteBuf.fromStr(vm.a,label[7..]); return vm.string(suffix.asStr()); }
   if (reflection.isMethod(label)) {
     index := reflection.index(label);
     name := reflection.method(index);
@@ -1161,6 +1170,11 @@ fn nativeArity(method: str) -> u32 {
   id := date.id(method);
   if (id != 0 || eq(method,"Date")) return date.arity(id);
   if (reflection.isMethod(method)) return reflection.arity(method[8..]);
+  if (method.len > 7 && method[0] == 82 && eq(method[..7],"RegExp.")) {
+    if (named(method[7..],"replace split compile")) return 2;
+    if (named(method[7..],"exec test escape match matchAll search")) return 1;
+    return 0;
+  }
   if (named(method, "defineProperty stringify")) return 3;
   if (named(method, "defineProperties apply splice slice substring substr split replace replaceAll "
                     "parseInt parse pow imul min max hypot getOwnPropertyDescriptor setPrototypeOf "
@@ -1180,6 +1194,7 @@ fn nativeFields(vm: &VM, value: Value) -> Value {
   return undefined();
 }
 
+fn installPattern(vm: &mut VM, table: Value, proto: Value) -> Result<bool,AllocError>;
 fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   table := nativeFields(vm,value);
   if (table.tag != .Undefined) return .Ok(table);
@@ -1241,7 +1256,8 @@ fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
     try intrinsicField(vm,table,key,proto,HIDDEN|READ_ONLY|PERMANENT);
     key = try vm.string("constructor");
     try intrinsicField(vm,proto,key,value,HIDDEN);
-    if (!vm.name(value,"RegExp")) {
+    if (vm.name(value,"RegExp")) try installPattern(vm,table,proto);
+    else {
       if (!vm.name(value,"Error")) {
         id := try vm.program.strings.intern("Error");
         parent := try nativeProperties(vm,item(.Native,id));
@@ -1368,7 +1384,19 @@ impl VM {
   }
 }
 
+// Keep the default integer lastIndex inline until reflection, a user
+// assignment, or a descriptor change needs an ordinary property slot.
+fn patternFields(vm: &mut VM,obj: Value) -> Result<bool,AllocError> {
+  if (!vm.objects.asSlice()[obj.id].fields.isEmpty()) return .Ok(true);
+  key := try vm.string("lastIndex");
+  field: Field = { .tag = Tag.String, .id = key.id, .attributes = HIDDEN|PERMANENT };
+  field.write(number((f64)vm.objects.asSlice()[obj.id].mapped));
+  vm.objects.asMutSlice()[obj.id].names |= 1ULL << (key.id & 63);
+  return insertField(vm,obj,field);
+}
+
 fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
+  if (obj.tag == .Pattern) try patternFields(vm,obj);
   if (!nullish(obj) && (reference(key) || key.tag == .Native)) {
     key = try vm.valueToAtom(key);
     if (vm.fault != .None) return .Ok(false);
@@ -1378,7 +1406,6 @@ fn own(vm: &mut VM, obj: Value, key: Value) -> Result<bool, AllocError> {
     primitiveValue := vm.list(obj.id).asSlice()[0];
     if (primitiveValue.tag == .String && (try own(vm,primitiveValue,key))) return .Ok(true);
   }
-  if (obj.tag == .Pattern && key.tag == .String && vm.name(key,"lastIndex")) return .Ok(true);
   if (obj.tag == .Array || obj.tag == .String || vm.isView(obj)) {
     idx := asIndex(vm, key);
     if (idx != NO_NODE) {
@@ -1700,6 +1727,7 @@ fn setArrayLength(vm: &mut VM, obj: Value, value: Value, mask: u8, attributes: u
 }
 
 fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Result<bool, AllocError> {
+  if (obj.tag == .Pattern) try patternFields(vm,obj);
   if (!nullish(obj) && (reference(key) || key.tag == .Native)) {
     key = try vm.valueToAtom(key);
     if (vm.fault != .None) return .Ok(false);
@@ -1711,11 +1739,6 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
       if (vm.strict) vm.fail(.TypeError);
       return .Ok(false);
     }
-  }
-  if (obj.tag == .Pattern && key.tag == .String && vm.name(key,"lastIndex")) {
-    n := vm.num(value);
-    vm.objects.asMutSlice()[obj.id].mapped = n >= 0.0 && n < 4294967295.0 ? (usize)n : 0;
-    return .Ok(true);
   }
   if (!reference(obj)) {
     if (nullish(obj) || vm.strict) vm.fail(.TypeError);
@@ -1899,6 +1922,7 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
 }
 
 fn remove(vm: &mut VM, obj: Value, key: Value) -> Result<Value, AllocError> {
+  if (obj.tag == .Pattern) try patternFields(vm,obj);
   if (!nullish(obj) && (reference(key) || key.tag == .Native)) {
     key = try vm.valueToAtom(key);
     if (vm.fault != .None) return .Ok(undefined());
@@ -2044,6 +2068,17 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (vm.fault != .None) return .Ok(undefined());
   }
   if (nullish(obj)) return .Ok(optional ? undefined() : vm.fail(.TypeError));
+  if (obj.tag == .Pattern && key.tag == .String) {
+    instance := &vm.objects.asSlice()[obj.id];
+    if (instance.fields.isEmpty()) {
+      if (instance.proto.tag == .Object && instance.proto.id+1 == vm.patternPrototype) {
+        fields := vm.objects.asSlice()[instance.proto.id].fields.asSlice();
+        if (fields.len > 2 && fields[2].tag == .String && fields[2].id == key.id && !fields[2].accessor) return .Ok(fields[2].data());
+        if (fields.len > 1 && fields[1].tag == .String && fields[1].id == key.id && !fields[1].accessor) return .Ok(fields[1].data());
+      }
+      if (vm.name(key,"lastIndex")) return .Ok(number((f64)instance.mapped));
+    }
+  }
   if (vm.hasBytes(obj)) {
     slot := &vm.objects.asSlice()[obj.id];
     storage := &vm.stores.asSlice()[slot.storage - 1];
@@ -2107,7 +2142,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (brand.tag != .Function || key.number != (f64)brand.id) return .Ok(vm.fail(.TypeError));
   }
   cursor := obj;
-  if (obj.tag == .Native && (vm.name(obj,"Date") || (key.tag == .String && vm.name(key,"prototype") &&
+  if (obj.tag == .Native && (vm.name(obj,"Date") || vm.name(obj,"RegExp") || (key.tag == .String && vm.name(key,"prototype") &&
       named(vm.program.strings.text(obj.id),"Array Boolean String Number Symbol BigInt RegExp Error EvalError URIError TypeError ReferenceError SyntaxError RangeError")))) cursor = try nativeProperties(vm,obj);
   else if (obj.tag == .Native && !vm.natives.isEmpty()) cursor = nativeFields(vm,obj);
   while (reference(cursor)) {
@@ -2231,19 +2266,6 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
       return .Ok(proto);
     }
   }
-  if (obj.tag == .Pattern) {
-    if (eq(s, "test") || eq(s, "exec")) return .Ok(item(.Native, key.id));
-    if (eq(s, "source")) { source := vm.objects.asSlice()[obj.id].function; return patternSource(vm,source); }
-    if (eq(s, "lastIndex")) return .Ok(number((f64)vm.objects.asSlice()[obj.id].mapped));
-    flagId := (u32)vm.objects.asSlice()[obj.id].base;
-    if (eq(s, "flags")) return .Ok(item(.String, flagId));
-    flags := vm.program.strings.text(flagId);
-    if (eq(s,"global")) return .Ok(boolean(patterns.flag(flags,103)));
-    if (eq(s,"ignoreCase")) return .Ok(boolean(patterns.flag(flags,105)));
-    if (eq(s,"multiline")) return .Ok(boolean(patterns.flag(flags,109)));
-    if (eq(s,"unicode")) return .Ok(boolean(patterns.flag(flags,117)));
-    if (eq(s,"sticky")) return .Ok(boolean(patterns.flag(flags,121)));
-  }
   if (cursor.tag == .Null) return .Ok(undefined());
   // Inherited Object methods retain their identity when detached and
   // called on a different receiver, including arrays and primitives.
@@ -2312,7 +2334,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
       (obj.tag == .Number && named(s, "toFixed toPrecision toExponential")) ||
       (obj.tag == .Function && named(s, "call apply bind")) ||
       (obj.tag == .Array && named(s, "at push pop shift unshift splice concat fill reverse sort join slice indexOf lastIndexOf includes copyWithin flat flatMap map forEach filter reduce reduceRight some every find findIndex findLast findLastIndex")) ||
-      (obj.tag == .String && named(s, "at charCodeAt charAt slice substring substr startsWith endsWith repeat toLowerCase toUpperCase normalize localeCompare toLocaleLowerCase toLocaleUpperCase indexOf includes split trim trimStart trimEnd padStart padEnd concat replace replaceAll match search")))
+      (obj.tag == .String && named(s, "at charCodeAt charAt slice substring substr startsWith endsWith repeat toLowerCase toUpperCase normalize localeCompare toLocaleLowerCase toLocaleUpperCase indexOf includes split trim trimStart trimEnd padStart padEnd concat replace replaceAll match matchAll search")))
     return .Ok(item(.Native, key.id));
   return .Ok(undefined());
 }
@@ -2940,150 +2962,898 @@ fn renewFrame(vm: &mut VM, frame: usize, slot: u32, reset: bool) -> Result<usize
   return .Ok(vm.frames.len()-1);
 }
 
-fn makePattern(vm: &mut VM, source: u32, flags: u32) -> Result<Value,AllocError> {
-  obj := try vm.make(.Pattern);
-  vm.objects.asMutSlice()[obj.id].function = source;
-  vm.objects.asMutSlice()[obj.id].base = flags;
-  return .Ok(obj);
-}
-
-fn capture(vm: &mut VM, input: str, matcher: &Matcher, index: usize) -> Result<Value,AllocError> {
-  lo := matcher.offset(index*2);
-  hi := matcher.offset(index*2+1);
-  if (lo > hi || hi > input.len) return .Ok(undefined());
-  return vm.string(input[lo..hi]);
-}
-
-fn substitute(out: &mut ByteBuf, text: str, input: str, matcher: &Matcher, count: usize) -> Result<bool,AllocError> {
-  start := matcher.offset(0);
-  end := matcher.offset(1);
-  for (i: usize = 0; i < text.len; i++) {
-    c := text[i];
-    if (c != 36 || i+1 == text.len) { try out.push(c); continue; }
-    next := text[i+1];
-    if (next == 36) try out.push(36);
-    else if (next == 38) try out.pushStr(input[start..end]);
-    else if (next == 96) try out.pushStr(input[..start]);
-    else if (next == 39) try out.pushStr(input[end..]);
-    else if (next >= 49 && next <= 57 && (usize)(next-48) < count) {
-      n := (usize)(next-48);
-      lo := matcher.offset(n*2);
-      hi := matcher.offset(n*2+1);
-      if (lo <= hi && hi <= input.len) try out.pushStr(input[lo..hi]);
-    } else { try out.push(36); continue; }
-    i++;
+fn patternPristine(vm: &VM,obj: Value,split: bool) -> bool;
+fn installPattern(vm: &mut VM, table: Value, proto: Value) -> Result<bool,AllocError> {
+  vm.patternPrototype = proto.id+1;
+  vm.patternTable = table.id;
+  names: [21]str = { "RegExp.exec","RegExp.test","RegExp.toString","RegExp.compile","RegExp.escape",
+    "RegExp.match","RegExp.matchAll","RegExp.replace","RegExp.search","RegExp.split",
+    "RegExp.source","RegExp.flags","RegExp.hasIndices","RegExp.global","RegExp.ignoreCase",
+    "RegExp.multiline","RegExp.dotAll","RegExp.unicode","RegExp.unicodeSets","RegExp.sticky","RegExp.species" };
+  for (i: u32 = 0; i < 21; i++) {
+    id := try vm.program.strings.intern(names[i]);
+    obj := i == 4 || i == 20 ? table : proto;
+    key := i == 20 ? item(.Symbol,SPECIES) : i >= 5 && i <= 9
+      ? item(.Symbol,NO_NODE-(i == 9 ? 12 : i+2)) : try vm.string(names[i][7..]);
+    vm.patternKeys[i] = key.id;
+    vm.patternMethods[i] = id;
+    try intrinsicField(vm,obj,key,item(.Native,id),HIDDEN);
+    if (i >= 10) {
+      pos := vm.field(obj,key);
+      vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[pos].methods(0x80000000U | id,0);
+    }
   }
   return .Ok(true);
 }
 
-fn matchText(vm: &mut VM, method: str, input: Value, pattern: Value, replacement: Value) -> Result<Value,AllocError> {
+fn patternFailure(vm: &mut VM,e: PatternError) -> Result<Value,AllocError> {
+  if (e.reason == .Memory) return .Err(.OutOfMemory);
+  if (e.reason == .Timeout) return .Ok(vm.fail(.Limit));
+  return .Ok(vm.fail(e.reason == .Syntax ? RuntimeError.SyntaxError : RuntimeError.RangeError));
+}
+
+fn patternRead(vm: &mut VM,obj: Value,name: str) -> Result<Value,AllocError> {
+  key := try vm.string(name);
+  return read(vm,obj,key,false);
+}
+
+fn patternString(vm: &mut VM,x: Value) -> Result<Value,AllocError> {
+  if (x.tag == .String) return .Ok(x);
+  v := try toPrimitiveHint(vm,x,"string");
+  if (vm.fault != .None) return .Ok(undefined());
+  if (v.tag == .Symbol) return .Ok(vm.fail(.TypeError));
+  return asString(vm,v);
+}
+
+// Unlike ordinary assignment, builtins must throw on a failed write even
+// in sloppy code and even when resetting a non-writable zero to zero.
+fn patternIndex(vm: &mut VM,obj: Value,v: Value) -> Result<bool,AllocError> {
+  if (obj.tag == .Pattern) {
+    if (vm.objects.asSlice()[obj.id].fields.isEmpty()) {
+      if (v.tag == .Number && v.number >= 0.0 && v.number < 4294967295.0 && (f64)(usize)v.number == v.number &&
+          (v.number != 0 || f64ToBits(v.number) == 0)) {
+        vm.objects.asMutSlice()[obj.id].mapped = (usize)v.number;
+        return .Ok(true);
+      }
+      try patternFields(vm,obj);
+    }
+    // lastIndex is the first non-index own property. Integer keys sort
+    // before it, so do not assume it occupies slot zero.
+    key := try vm.string("lastIndex");
+    i := vm.field(obj,key);
+    field := &mut vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[i];
+    if (!field.has(READ_ONLY)) { field.write(v); return .Ok(true); }
+  } else if (try vm.setField(obj,"lastIndex",v)) return .Ok(true);
+  vm.fail(.TypeError);
+  return .Ok(false);
+}
+
+fn patternLength(vm: &mut VM,obj: Value) -> Result<usize,AllocError> {
+  if (obj.tag == .Pattern && vm.objects.asSlice()[obj.id].fields.isEmpty()) return .Ok(vm.objects.asSlice()[obj.id].mapped);
+  v := try patternRead(vm,obj,"lastIndex");
+  if (vm.fault != .None) return .Ok(0);
+  n := v.tag == .Number ? v.number : try numberInput(vm,v);
+  return .Ok((usize)integer.numberToLength(n));
+}
+
+fn patternInit(vm: &mut VM,receiver: Value,source: u32,flags: u32) -> Result<Value,AllocError> {
+  body := vm.program.strings.text(source);
+  opts := vm.program.strings.text(flags);
+  hint := patterns.hint(body,opts);
+  if (hint == 0) {
+    m := match vm.patterns.acquire(body,opts,false,false) {
+      .Ok(v) => v, .Err(e) => { return patternFailure(vm,e); },
+    };
+    vm.patterns.store(m);
+  }
+  obj := receiver;
+  if (obj.tag != .Pattern) {
+    if (vm.patternPrototype == 0) {
+      id := try vm.program.strings.intern("RegExp");
+      try nativeProperties(vm,item(.Native,id));
+    }
+    obj = try vm.make(.Pattern);
+    vm.objects.asMutSlice()[obj.id].proto = link(item(.Object,vm.patternPrototype-1));
+  }
+  vm.objects.asMutSlice()[obj.id].hint = hint;
+  vm.objects.asMutSlice()[obj.id].function = source;
+  vm.objects.asMutSlice()[obj.id].base = flags;
+  if (receiver.tag == .Pattern) try patternIndex(vm,obj,number(0));
+  return .Ok(obj);
+}
+
+fn makePattern(vm: &mut VM,source: u32,flags: u32) -> Result<Value,AllocError> {
+  return patternInit(vm,undefined(),source,flags);
+}
+
+fn patternConstructor(vm: &mut VM,callee: Value,first: Value,second: Value,construct: bool) -> Result<Value,AllocError> {
+  compile := callee.tag == .Pattern;
+  source := first;
+  opts := second;
+  if (!compile && reference(first)) {
+    marker := try read(vm,first,item(.Symbol,NO_NODE-7),false);
+    if (vm.fault != .None) return .Ok(undefined());
+    regex := marker.tag == .Undefined ? first.tag == .Pattern : vm.program.strings.truth(marker);
+    if (regex && !construct && second.tag == .Undefined) {
+      ctor := try patternRead(vm,first,"constructor");
+      if (vm.fault != .None) return .Ok(undefined());
+      if (same(ctor,callee)) return .Ok(first);
+    }
+    if (regex && first.tag != .Pattern) {
+      source = try patternRead(vm,first,"source");
+      if (vm.fault != .None) return .Ok(undefined());
+      if (opts.tag == .Undefined) opts = try patternRead(vm,first,"flags");
+      if (vm.fault != .None) return .Ok(undefined());
+    }
+  }
+  if (first.tag == .Pattern) {
+    if (compile && second.tag != .Undefined) return .Ok(vm.fail(.TypeError));
+    source = item(.String,vm.objects.asSlice()[first.id].function);
+    if (second.tag == .Undefined) opts = item(.String,(u32)vm.objects.asSlice()[first.id].base);
+  }
+  source = source.tag == .Undefined ? try vm.string("") : try patternString(vm,source);
+  if (vm.fault != .None) return .Ok(undefined());
+  base := vm.stack.len();
+  try vm.stack.push(source);
+  opts = opts.tag == .Undefined ? try vm.string("") : try patternString(vm,opts);
+  vm.stack.truncate(base);
+  if (vm.fault != .None) return .Ok(undefined());
+  return patternInit(vm,compile ? callee : undefined(),source.id,opts.id);
+}
+
+fn patternProperty(vm: &mut VM,method: str,obj: Value) -> Result<Value,AllocError> {
+  if (eq(method,"species")) return .Ok(obj);
+  if (!reference(obj) && obj.tag != .Native) return .Ok(vm.fail(.TypeError));
+  if (eq(method,"toString")) {
+    out := ByteBuf.new(vm.a);
+    for (i: usize = 0; i < 2; i++) {
+      v := try patternRead(vm,obj,i == 0 ? "source" : "flags");
+      if (vm.fault != .None) return .Ok(undefined());
+      s := try patternString(vm,v);
+      if (vm.fault != .None) return .Ok(undefined());
+      try out.push(47);
+      try out.pushStr(vm.asText(s));
+    }
+    return vm.string(out.asStr());
+  }
+  fields: [8]str = { "hasIndices","global","ignoreCase","multiline","dotAll","unicode","unicodeSets","sticky" };
+  letters := "dgimsuvy";
+  if (eq(method,"flags")) {
+    result: [8]u8 = {};
+    n: usize = 0;
+    for (i: usize = 0; i < 8; i++) {
+      v := try patternRead(vm,obj,fields[i]);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (vm.program.strings.truth(v)) result[n++] = letters[i];
+    }
+    return vm.string(result[..n]);
+  }
+  if (obj.tag != .Pattern) {
+    id := try vm.program.strings.intern("RegExp");
+    table := try nativeProperties(vm,item(.Native,id));
+    if (!same(vm.getField(table,"prototype"),obj)) return .Ok(vm.fail(.TypeError));
+    if (eq(method,"source")) return vm.string("(?:)");
+    return .Ok(undefined());
+  }
+  if (eq(method,"source")) { id := vm.objects.asSlice()[obj.id].function; return patternSource(vm,id); }
+  opts := vm.program.strings.text((u32)vm.objects.asSlice()[obj.id].base);
+  for (i: usize = 0; i < 8; i++) if (eq(method,fields[i])) return .Ok(boolean(patterns.flag(opts,letters[i])));
+  return .Ok(undefined());
+}
+
+fn asciiSpan(vm: &mut VM,input: Value,lo: usize,hi: usize) -> Result<Value,AllocError> {
+  if (hi-lo <= 64) {
+    tmp: [64]u8 = {};
+    text := vm.asText(input);
+    for (i: usize = 0; i < hi-lo; i++) tmp[i] = text[lo+i];
+    return vm.string(tmp[..hi-lo]);
+  }
+  buf := try ByteBuf.fromStr(vm.a,vm.asText(input)[lo..hi]);
+  return vm.string(buf.asStr());
+}
+
+fn patternSpan(vm: &mut VM,input: Value,run: &Subject,lo: usize,hi: usize) -> Result<Value,AllocError> {
+  if (lo > hi || hi > run.len) return .Ok(undefined());
+  if (lo == 0 && hi == run.len) return .Ok(input);
+  if (run.wide.isEmpty()) return asciiSpan(vm,input,lo,hi);
+  buf := ByteBuf.new(vm.a);
+  try run.append(&mut buf,vm.asText(input),lo,hi);
+  return vm.string(buf.asStr());
+}
+
+fn patternGroups(vm: &mut VM,names: &[u8]) -> Result<Value,AllocError> {
+  if (names.len == 0) return .Ok(undefined());
+  obj := try vm.make(.Object);
+  vm.objects.asMutSlice()[obj.id].proto = link(item(.Null,0));
+  return .Ok(obj);
+}
+
+fn patternNamed(vm: &mut VM,groups: Value,name: str,value: Value) -> Result<bool,AllocError> {
+  if (name.len == 0 || (value.tag == .Undefined && vm.getField(groups,name).tag != .Undefined)) return .Ok(true);
+  key := try vm.string(name);
+  return assign(vm,groups,key,value,OWN_DATA);
+}
+
+fn patternCaptures(vm: &mut VM,input: Value,m: &Matcher,run: &Run,n: usize,callback: bool) -> Result<Value,AllocError> {
+  names := m.names();
+  result := callback ? undefined() : try vm.make(.Array);
+  indices := m.indices && !callback ? try vm.make(.Array) : undefined();
+  groups := try patternGroups(vm,names);
+  ranges := indices.tag == .Array ? try patternGroups(vm,names) : undefined();
+  cursor: usize = 0;
+  for (i: usize = 0; i < n; i++) {
+    lo := run.offset(i*2);
+    hi := run.offset(i*2+1);
+    value := try patternSpan(vm,input,&run.input,lo,hi);
+    if (callback) try vm.stack.push(value);
+    else try vm.add(result,value);
+    range := undefined();
+    if (indices.tag == .Array) {
+      if (value.tag != .Undefined) {
+        range = try vm.make(.Array);
+        try vm.add(range,number((f64)lo));
+        try vm.add(range,number((f64)hi));
+      }
+      try vm.add(indices,range);
+    }
+    if (i != 0 && cursor < names.len) {
+      name := patterns.nameAt(names,&mut cursor);
+      try patternNamed(vm,groups,name,value);
+      if (indices.tag == .Array) try patternNamed(vm,ranges,name,range);
+    }
+  }
+  index := number((f64)run.offset(0));
+  if (callback) {
+    try vm.stack.push(index);
+    try vm.stack.push(input);
+    if (groups.tag != .Undefined) try vm.stack.push(groups);
+  } else {
+    try vm.setField(result,"index",index);
+    try vm.setField(result,"input",input);
+    try vm.setField(result,"groups",groups);
+    if (indices.tag == .Array) {
+      try vm.setField(indices,"groups",ranges);
+      try vm.setField(result,"indices",indices);
+    }
+  }
+  return .Ok(result);
+}
+
+// The bytecode executor polls every 10,000 backtracking branches. Debit
+// that work from the VM budget even when one exec call spans many polls.
+fn patternInterrupt(ctx: *void) -> bool {
+  unsafe {
+    left := (*u64)ctx;
+    if (*left < 10000) return true;
+    *left -= 10000;
+    return false;
+  }
+}
+
+fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Value,
+    bodyId: u32,m: &Matcher,at: usize,limit: usize) -> Result<Value,AllocError> {
   replace := eq(method,"replace") || eq(method,"replaceAll");
   split := eq(method,"split");
   test := eq(method,"test");
-  exec := eq(method,"exec");
   search := eq(method,"search");
-  regex := pattern.tag == .Pattern;
-  plain := regex ? undefined() : try asString(vm,pattern);
-  bodyId := regex ? vm.objects.asSlice()[pattern.id].function : plain.id;
-  flagsId := regex ? (u32)vm.objects.asSlice()[pattern.id].base : 0;
-  subject := try ByteBuf.fromStr(vm.a,vm.asText(input));
-  bytes := try ByteBuf.fromStr(vm.a,vm.program.strings.text(bodyId));
-  flags := regex ? vm.program.strings.text(flagsId) : "";
-  matcher := match Matcher.make(bytes.asStr(),flags,!regex && (replace || split)) {
-    .Ok(v) => v, .Err(e) => { return .Ok(vm.fail(e == .Syntax ? RuntimeError.SyntaxError : RuntimeError.Unsupported)); },
-  };
-  if (regex && eq(method,"replaceAll") && !matcher.global) return .Ok(vm.fail(.TypeError));
-  all := !exec && !test && !search && (matcher.global || split || eq(method,"replaceAll"));
-  callback := replacement.tag == .Function || replacement.tag == .Native;
-  text := replace && !callback ? try asString(vm,replacement) : undefined();
-  output := ByteBuf.new(vm.a);
-  result := !replace && !search && !test ? try vm.make(.Array) : undefined();
-  limit := split && replacement.tag != .Undefined ? uint32(vm.num(replacement)) : NO_NODE;
+  all := !eq(method,"exec") && !test && !search && (m.global || split || eq(method,"replaceAll"));
+  callback := replace && (replacement.tag == .Function || replacement.tag == .Native);
+  stateful := (m.sticky || m.global) && !split;
+  result := split || (all && !replace) ? try vm.make(.Array) : undefined();
   if (split && limit == 0) return .Ok(result);
-  s := subject.asStr();
+  output := ByteBuf.new(vm.a);
+  run := try Run.new(vm.a,m,vm.asText(input),vm.program.strings.text(bodyId));
+  left := vm.limit-vm.steps;
+  run.setInterrupt(unsafe { (*void)&mut left },patternInterrupt);
   pos: usize = 0;
-  at: usize = 0;
-  stateful := (test || exec) && (matcher.sticky || matcher.global);
-  if (stateful) {
-    wanted := vm.objects.asSlice()[pattern.id].mapped;
-    current: usize = 0;
-    while (at < s.len && current < wanted) {
-      c := point(s,&mut at);
-      current += c > 65535 ? 2 : 1;
+  base := vm.stack.len();
+  argc: usize = 0;
+  while (true) {
+    if (left == 0) return .Ok(vm.fail(.Limit));
+    left--;
+    n := match run.next(m,vm.asText(input),vm.program.strings.text(bodyId),at) { .Ok(v) => v, .Err(e) => { return patternFailure(vm,e); }, };
+    vm.steps = vm.limit-left;
+    if (n == 0) {
+      if (stateful) try patternIndex(vm,pattern,number(0));
+      break;
     }
-    if (current < wanted) at = s.len+1;
-    vm.objects.asMutSlice()[pattern.id].mapped = 0;
-  } else if (regex && matcher.global && (replace || all)) vm.objects.asMutSlice()[pattern.id].mapped = 0;
-  while (at <= s.len) {
-    if (vm.steps++ >= vm.limit) return .Ok(vm.fail(.Limit));
-    n := match matcher.next(s,bytes.asStr(),at) { .Ok(v) => v, .Err(_) => { return .Ok(vm.fail(.RangeError)); }, };
-    if (n == 0) break;
-    start := matcher.offset(0);
-    end := matcher.offset(1);
-    if (start < at || end < start || end > s.len) return .Ok(vm.fail(.RangeError));
-    if (stateful) vm.objects.asMutSlice()[pattern.id].mapped = units(s[..end]);
+    start := run.offset(0);
+    end := run.offset(1);
+    if (start > end || end > run.input.len) return .Ok(vm.fail(.RangeError));
+    // No script executes in this loop. In a multi-match operation only
+    // the initial write and final reset can be observed.
+    if (stateful && !all && !(try patternIndex(vm,pattern,number((f64)end)))) return .Ok(undefined());
     if (test) return .Ok(boolean(true));
-    if (search) return .Ok(number((f64)units(s[..start])));
+    if (search) return .Ok(number((f64)start));
     if (replace) {
-      try output.pushStr(s[pos..start]);
       if (callback) {
-        base := vm.stack.len();
-        for (i: usize = 0; i < n; i++) {
-          arg := try capture(vm,s,&matcher,i);
-          try vm.stack.push(arg);
-        }
-        try vm.stack.push(number((f64)units(s[..start])));
-        try vm.stack.push(input);
-        value := try invoke(vm,replacement,undefined(),base,n+2,false);
-        vm.stack.truncate(base);
-        if (vm.fault != .None) return .Ok(undefined());
-        try append(vm,&mut output,value,false,0);
-      } else try substitute(&mut output,vm.asText(text),s,&matcher,n);
+        before := vm.stack.len();
+        try patternCaptures(vm,input,m,&run,n,true);
+        argc = vm.stack.len()-before;
+      } else {
+        try run.input.append(&mut output,vm.asText(input),pos,start);
+        try patterns.substitute(&mut output,vm.asText(replacement),vm.asText(input),m,&run,n);
+      }
     } else if (split) {
-      if (start == end && (pos == start || start == s.len)) {
-        if (s.len == 0) return .Ok(result);
-        if (start == s.len) break;
-        at = start;
-        point(s,&mut at);
+      if (start == end && (pos == start || start == run.input.len)) {
+        if (run.input.len == 0) return .Ok(result);
+        if (start == run.input.len) break;
+        at = run.input.advance(start,m.full);
         continue;
       }
-      value := try vm.string(s[pos..start]);
+      value := try patternSpan(vm,input,&run.input,pos,start);
       try vm.add(result,value);
       for (i: usize = 1; i < n && vm.len(result)<limit; i++) {
-        value = try capture(vm,s,&matcher,i);
+        value = try patternSpan(vm,input,&run.input,run.offset(i*2),run.offset(i*2+1));
         try vm.add(result,value);
       }
       if (vm.len(result) >= limit) return .Ok(result);
-    } else {
-      for (i: usize = 0; i < (all ? 1 : n); i++) {
-        value := try capture(vm,s,&matcher,i);
-        try vm.add(result,value);
-      }
-      if (!all) {
-        try vm.setField(result,"index",number((f64)units(s[..start])));
-        try vm.setField(result,"input",input);
-        return .Ok(result);
-      }
+    } else if (!all) return patternCaptures(vm,input,m,&run,n,false);
+    else {
+      value := try patternSpan(vm,input,&run.input,start,end);
+      try vm.add(result,value);
     }
     pos = end;
     at = end;
     if (!all) break;
-    if (start == end) {
-      if (at == s.len) break;
-      point(s,&mut at);
-    }
+    if (start == end && !split) at = run.input.advance(end,m.full);
   }
+  if (vm.fault != .None) return .Ok(undefined());
   if (test) return .Ok(boolean(false));
   if (search) return .Ok(number(-1));
   if (replace) {
-    try output.pushStr(s[pos..]);
+    if (callback) {
+      // Keep every result on the VM stack across reentrant calls and GC.
+      // All exec calls finish before invoking the first replacer.
+      pos = 0;
+      count := vm.stack.len();
+      for (i := base; i < count; i += argc) {
+        offset := i+argc-(m.names().len == 0 ? 2 : 3);
+        start := (usize)vm.stack.asSlice()[offset].number;
+        value := vm.stack.asSlice()[i];
+        posNext := start+units(vm.asText(value));
+        try run.input.append(&mut output,vm.asText(input),pos,start);
+        added := try invoke(vm,replacement,undefined(),i,argc,false);
+        if (vm.fault != .None) return .Ok(undefined());
+        text := try patternString(vm,added);
+        if (vm.fault != .None) return .Ok(undefined());
+        try output.pushStr(vm.asText(text));
+        pos = posNext;
+      }
+    }
+    try run.input.append(&mut output,vm.asText(input),pos,run.input.len);
     return vm.string(output.asStr());
   }
   if (split) {
-    value := try vm.string(s[pos..]);
+    value := try patternSpan(vm,input,&run.input,pos,run.input.len);
     try vm.add(result,value);
+    return .Ok(result);
   }
+  return .Ok(!all || vm.len(result) == 0 ? item(.Null,0) : result);
+}
+
+fn matchText(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Value) -> Result<Value,AllocError> {
+  regex := pattern.tag == .Pattern;
+  split := eq(method,"split");
+  replace := eq(method,"replace") || eq(method,"replaceAll");
+  if (replace && replacement.tag != .Function && replacement.tag != .Native) replacement = try patternString(vm,replacement);
+  if (vm.fault != .None) return .Ok(undefined());
+  limit := split && replacement.tag != .Undefined ? uint32(try numberInput(vm,replacement)) : NO_NODE;
+  if (vm.fault != .None) return .Ok(undefined());
+  at: usize = 0;
+  if (regex && !split) {
+    flags := vm.program.strings.text((u32)vm.objects.asSlice()[pattern.id].base);
+    global := patterns.flag(flags,103);
+    sticky := patterns.flag(flags,121);
+    if (global && (replace || eq(method,"match"))) {
+      if (!(try patternIndex(vm,pattern,number(0)))) return .Ok(undefined());
+    } else {
+      wanted := try patternLength(vm,pattern);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (global || sticky) at = wanted;
+    }
+  }
+  bodyId := regex ? vm.objects.asSlice()[pattern.id].function : pattern.id;
+  opts := regex ? vm.program.strings.text((u32)vm.objects.asSlice()[pattern.id].base) : "";
+  body := vm.program.strings.text(bodyId);
+  m := match vm.patterns.acquire(body,opts,!regex,split) {
+    .Ok(v) => v, .Err(e) => { return patternFailure(vm,e); },
+  };
+  base := vm.stack.len();
+  result := patternLoop(vm,method,input,pattern,replacement,bodyId,&m,at,limit);
+  vm.stack.truncate(base);
+  vm.patterns.store(m);
+  return result;
+}
+
+fn patternExec(vm: &mut VM,obj: Value,input: Value,method: str) -> Result<Value,AllocError> {
+  exec := try patternRead(vm,obj,"exec");
+  if (vm.fault != .None) return .Ok(undefined());
+  if (exec.tag == .Function || (exec.tag == .Native && !vm.name(exec,"RegExp.exec"))) {
+    base := vm.stack.len();
+    try vm.stack.push(input);
+    res := try invoke(vm,exec,obj,base,1,false);
+    vm.stack.truncate(base);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (res.tag != .Null && !reference(res) && res.tag != .Native) return .Ok(vm.fail(.TypeError));
+    if (eq(method,"test")) return .Ok(boolean(res.tag != .Null));
+    return .Ok(res);
+  }
+  if (obj.tag != .Pattern) return .Ok(vm.fail(.TypeError));
+  arg := try patternString(vm,input);
+  if (vm.fault != .None) return .Ok(undefined());
+  return matchText(vm,method,arg,obj,undefined());
+}
+
+fn identical(a: Value,b: Value) -> bool;
+fn patternSearch(vm: &mut VM,obj: Value,input: Value) -> Result<Value,AllocError> {
+  prev := try patternRead(vm,obj,"lastIndex");
+  if (vm.fault != .None) return .Ok(undefined());
+  try vm.stack.push(prev);
+  if (!identical(prev,number(0)) && !(try patternIndex(vm,obj,number(0)))) return .Ok(undefined());
+  result := try patternExec(vm,obj,input,"exec");
+  if (vm.fault != .None) return .Ok(undefined());
+  try vm.stack.push(result);
+  current := try patternRead(vm,obj,"lastIndex");
+  if (vm.fault != .None) return .Ok(undefined());
+  if (!identical(prev,current) && !(try patternIndex(vm,obj,prev))) return .Ok(undefined());
+  if (result.tag == .Null) return .Ok(number(-1));
+  return patternRead(vm,result,"index");
+}
+
+// Species constructors may return arbitrary objects, including a splitter
+// with its own exec and observable lastIndex accessors.
+fn customSplit(vm: &mut VM,obj: Value,input: Value,full: bool,limit: usize) -> Result<Value,AllocError> {
+  result := try vm.make(.Array);
+  if (limit == 0) return .Ok(result);
+  try vm.stack.push(result);
+  s := try Subject.new(vm.a,vm.asText(input));
+  if (s.len == 0) {
+    found := try patternExec(vm,obj,input,"exec");
+    if (found.tag == .Null) try vm.add(result,input);
+    return .Ok(result);
+  }
+  pos: usize = 0;
+  at: usize = 0;
+  while (at < s.len) {
+    if (vm.steps++ >= vm.limit) return .Ok(vm.fail(.Limit));
+    if (!(try patternIndex(vm,obj,number((f64)at)))) return .Ok(undefined());
+    found := try patternExec(vm,obj,input,"exec");
+    if (vm.fault != .None) return .Ok(undefined());
+    if (found.tag == .Null) { at = s.advance(at,full); continue; }
+    end := try patternLength(vm,obj);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (end > s.len) end = s.len;
+    if (end == pos) { at = s.advance(at,full); continue; }
+    text := try patternSpan(vm,input,&s,pos,at);
+    try vm.add(result,text);
+    if (vm.len(result) >= limit) return .Ok(result);
+    count := try indexedLength(vm,found);
+    if (vm.fault != .None) return .Ok(undefined());
+    for (i: usize = 1; i < count; i++) {
+      if (vm.steps++ >= vm.limit) return .Ok(vm.fail(.Limit));
+      capture := try read(vm,found,number((f64)i),false);
+      if (vm.fault != .None) return .Ok(undefined());
+      try vm.add(result,capture);
+      if (vm.len(result) >= limit) return .Ok(result);
+    }
+    pos = end;
+    at = end;
+  }
+  tail := try patternSpan(vm,input,&s,pos,s.len);
+  try vm.add(result,tail);
+  return .Ok(result);
+}
+
+// Read custom groups only for tokens encountered in the replacement.
+// Captures are already strings or undefined and are rooted in vm.stack.
+fn customSubstitute(vm: &mut VM,input: Value,s: &Subject,begin: usize,end: usize,base: usize,count: usize,
+    groups: Value,replace: Value) -> Result<Value,AllocError> {
+  if (groups.tag == .Null) return .Ok(vm.fail(.TypeError));
+  text := try ByteBuf.fromStr(vm.a,vm.asText(replace));
+  out := ByteBuf.new(vm.a);
+  t := text.asStr();
+  for (i: usize = 0; i < t.len; i++) {
+    if (t[i] != 36 || i+1 == t.len) { try out.push(t[i]); continue; }
+    c := t[i+1];
+    if (c == 36) try out.push(c);
+    else if (c == 96) try s.append(&mut out,vm.asText(input),0,begin);
+    else if (c == 39) try s.append(&mut out,vm.asText(input),end,s.len);
+    else if (c == 38) try out.pushStr(vm.asText(vm.stack.asSlice()[base]));
+    else if (c == '<' && groups.tag != .Undefined) {
+      j := i+2;
+      while (j < t.len && t[j] != '>') j++;
+      if (j == t.len) { try out.push(36); continue; }
+      capture := try patternRead(vm,groups,t[i+2..j]);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (capture.tag != .Undefined) {
+        v := try patternString(vm,capture);
+        if (vm.fault != .None) return .Ok(undefined());
+        try out.pushStr(vm.asText(v));
+      }
+      i = j;
+      continue;
+    } else if (c >= 48 && c <= 57) {
+      n := (usize)(c-48);
+      if (i+2 < t.len && t[i+2] >= 48 && t[i+2] <= 57) {
+        pair := 10*n+(usize)(t[i+2]-48);
+        if (pair != 0 && pair < count) { n = pair; i++; }
+      }
+      if (n == 0 || n >= count) { try out.push(36); continue; }
+      try out.pushStr(vm.asText(vm.stack.asSlice()[base+n]));
+    } else { try out.push(36); continue; }
+    i++;
+  }
+  return vm.string(out.asStr());
+}
+
+fn customReplacement(vm: &mut VM,input: Value,s: &Subject,results: usize,replace: Value) -> Result<Value,AllocError> {
+  output := ByteBuf.new(vm.a);
+  pos: usize = 0;
+  total := vm.stack.len();
+  for (j := results; j < total; j++) {
+    found := vm.stack.asSlice()[j];
+    count := try indexedLength(vm,found);
+    if (vm.fault != .None) return .Ok(undefined());
+    value := try patternRead(vm,found,"0");
+    if (vm.fault != .None) return .Ok(undefined());
+    text := try patternString(vm,value);
+    if (vm.fault != .None) return .Ok(undefined());
+    try vm.stack.push(text);
+    index := try patternRead(vm,found,"index");
+    if (vm.fault != .None) return .Ok(undefined());
+    start := (usize)integer.numberToLength(try numberInput(vm,index));
+    if (vm.fault != .None) return .Ok(undefined());
+    if (start > s.len) start = s.len;
+    end := start+units(vm.asText(text));
+    if (end > s.len) end = s.len;
+    for (i: usize = 1; i < count; i++) {
+      if (vm.steps++ >= vm.limit) return .Ok(vm.fail(.Limit));
+      capture := try read(vm,found,number((f64)i),false);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (capture.tag != .Undefined) capture = try patternString(vm,capture);
+      if (vm.fault != .None) return .Ok(undefined());
+      try vm.stack.push(capture);
+    }
+    groups := try patternRead(vm,found,"groups");
+    if (vm.fault != .None) return .Ok(undefined());
+    added := undefined();
+    if (replace.tag == .Function || replace.tag == .Native) {
+      try vm.stack.push(number((f64)start));
+      try vm.stack.push(input);
+      if (groups.tag != .Undefined) try vm.stack.push(groups);
+      argc := vm.stack.len()-total;
+      added = try invoke(vm,replace,undefined(),total,argc,false);
+      if (vm.fault != .None) return .Ok(undefined());
+      added = try patternString(vm,added);
+    } else added = try customSubstitute(vm,input,s,start,end,total,count,groups,replace);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (start >= pos) {
+      try s.append(&mut output,vm.asText(input),pos,start);
+      try output.pushStr(vm.asText(added));
+      pos = end;
+    }
+    vm.stack.truncate(total);
+  }
+  try s.append(&mut output,vm.asText(input),pos,s.len);
+  return vm.string(output.asStr());
+}
+
+fn customMatch(vm: &mut VM,obj: Value,input: Value,replace: bool,replacement: Value) -> Result<Value,AllocError> {
+  opts := try patternRead(vm,obj,"flags");
+  if (vm.fault != .None) return .Ok(undefined());
+  flags := try patternString(vm,opts);
+  if (vm.fault != .None) return .Ok(undefined());
+  global := patterns.flag(vm.asText(flags),103);
+  full := patterns.flag(vm.asText(flags),117) || patterns.flag(vm.asText(flags),118);
+  if (global && !(try patternIndex(vm,obj,number(0)))) return .Ok(undefined());
+  if (!global && !replace) return patternExec(vm,obj,input,"exec");
+  result := replace ? undefined() : try vm.make(.Array);
+  try vm.stack.push(result);
+  s := try Subject.new(vm.a,vm.asText(input));
+  base := vm.stack.len();
+  while (true) {
+    if (vm.steps++ >= vm.limit) return .Ok(vm.fail(.Limit));
+    found := try patternExec(vm,obj,input,"exec");
+    if (vm.fault != .None) return .Ok(undefined());
+    if (found.tag == .Null) break;
+    if (replace) try vm.stack.push(found);
+    if (!global) break;
+    value := try patternRead(vm,found,"0");
+    if (vm.fault != .None) return .Ok(undefined());
+    text := try patternString(vm,value);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (!replace) try vm.add(result,text);
+    if (vm.asText(text).len == 0) {
+      at := try patternLength(vm,obj);
+      if (vm.fault != .None || !(try patternIndex(vm,obj,number((f64)s.advance(at,full))))) return .Ok(undefined());
+    }
+  }
+  if (replace) return customReplacement(vm,input,&s,base,replacement);
   return .Ok(vm.len(result) == 0 ? item(.Null,0) : result);
+}
+
+fn patternSpecies(vm: &mut VM,obj: Value,input: Value,split: bool,limit: Value) -> Result<Value,AllocError> {
+  ctor := try patternRead(vm,obj,"constructor");
+  if (vm.fault != .None) return .Ok(undefined());
+  species := undefined();
+  if (ctor.tag != .Undefined) {
+    if (!reference(ctor) && ctor.tag != .Native) return .Ok(vm.fail(.TypeError));
+    species = try read(vm,ctor,item(.Symbol,SPECIES),false);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (!nullish(species) && species.tag != .Function && species.tag != .Native) return .Ok(vm.fail(.TypeError));
+    try vm.stack.push(species);
+  }
+  flags := try patternRead(vm,obj,"flags");
+  if (vm.fault != .None) return .Ok(undefined());
+  flags = try patternString(vm,flags);
+  if (vm.fault != .None) return .Ok(undefined());
+  opts := vm.asText(flags);
+  global := patterns.flag(opts,103);
+  unicode := patterns.flag(opts,117) || patterns.flag(opts,118);
+  if (split && !patterns.flag(opts,121)) {
+    buf := try ByteBuf.fromStr(vm.a,opts);
+    try buf.push(121);
+    flags = try vm.string(buf.asStr());
+  }
+  matcher := undefined();
+  if (nullish(species) || (species.tag == .Native && vm.name(species,"RegExp"))) {
+    id := try vm.program.strings.intern("RegExp");
+    matcher = try patternConstructor(vm,item(.Native,id),obj,flags,true);
+  } else {
+    start := vm.stack.len();
+    try vm.stack.push(obj);
+    try vm.stack.push(flags);
+    matcher = try invoke(vm,species,undefined(),start,2,true);
+    vm.stack.truncate(start);
+  }
+  if (vm.fault != .None) return .Ok(undefined());
+  try vm.stack.push(matcher);
+  if (split) {
+    bound := limit.tag == .Undefined ? NO_NODE : uint32(try numberInput(vm,limit));
+    if (vm.fault != .None) return .Ok(undefined());
+    if (matcher.tag == .Pattern && (nullish(species) || (species.tag == .Native && vm.name(species,"RegExp"))) &&
+        patternPristine(vm,matcher,true)) return matchText(vm,"split",input,matcher,number((f64)bound));
+    return customSplit(vm,matcher,input,unicode,bound);
+  }
+  index := try patternLength(vm,obj);
+  if (vm.fault != .None || !(try patternIndex(vm,matcher,number((f64)index)))) return .Ok(undefined());
+  iterator := try vm.make(.Object);
+  try vm.attachElements(iterator.id);
+  try vm.add(iterator,matcher);
+  try vm.add(iterator,input);
+  vm.objects.asMutSlice()[iterator.id].kind = REGEXP_ITERATOR_KIND;
+  vm.objects.asMutSlice()[iterator.id].hint = (global ? 1 : 0) | (unicode ? 2 : 0);
+  key := try vm.string("next");
+  id := try vm.program.strings.intern("RegExp.next");
+  try intrinsicField(vm,iterator,key,item(.Native,id),HIDDEN);
+  id = try vm.program.strings.intern("Generator.iterator");
+  try intrinsicField(vm,iterator,item(.Symbol,ITERATOR),item(.Native,id),HIDDEN);
+  return .Ok(iterator);
+}
+
+fn patternStep(vm: &mut VM,iter: Value) -> Result<Value,AllocError> {
+  if (iter.tag != .Object || vm.objects.asSlice()[iter.id].kind != REGEXP_ITERATOR_KIND)
+    return .Ok(vm.fail(.TypeError));
+  matcher := vm.list(iter.id).asSlice()[0];
+  if (matcher.tag == .Undefined) return iteratorResult(vm,undefined(),true);
+  input := vm.list(iter.id).asSlice()[1];
+  flags := vm.objects.asSlice()[iter.id].hint;
+  value := try patternExec(vm,matcher,input,"exec");
+  if (vm.fault != .None) return .Ok(undefined());
+  if (value.tag == .Null || (flags & 1) == 0) {
+    vm.listMut(iter.id).asMutSlice()[0] = undefined();
+    vm.listMut(iter.id).asMutSlice()[1] = undefined();
+    if (value.tag == .Null) return iteratorResult(vm,undefined(),true);
+  } else {
+    try vm.stack.push(value);
+    entry := try patternRead(vm,value,"0");
+    if (vm.fault != .None) return .Ok(undefined());
+    text := try patternString(vm,entry);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (vm.asText(text).len == 0) {
+      at := try patternLength(vm,matcher);
+      if (vm.fault != .None) return .Ok(undefined());
+      next := at+1;
+      if ((flags & 2) != 0) {
+        s := vm.asText(input);
+        idx: usize = 0;
+        for (i: usize = 0; i < s.len && idx <= at;) {
+          wide := point(s,&mut i) > 65535;
+          if (idx == at && wide) next++;
+          idx += wide ? 2 : 1;
+        }
+      }
+      if (!(try patternIndex(vm,matcher,number((f64)next)))) return .Ok(undefined());
+    }
+  }
+  return iteratorResult(vm,value,false);
+}
+
+fn patternDispatch(vm: &mut VM,method: str,obj: Value,arg: Value,extra: Value) -> Result<Value,AllocError> {
+  if (eq(method,"escape")) {
+    if (arg.tag != .String) return .Ok(vm.fail(.TypeError));
+    buf := ByteBuf.new(vm.a);
+    try patterns.escape(&mut buf,vm.asText(arg));
+    return vm.string(buf.asStr());
+  }
+  if (eq(method,"next")) return patternStep(vm,obj);
+  if (!named(method,"exec test compile match matchAll replace search split")) return patternProperty(vm,method,obj);
+  if (!reference(obj) && obj.tag != .Native) return .Ok(vm.fail(.TypeError));
+  if (eq(method,"test")) return patternExec(vm,obj,arg,"test");
+  if ((eq(method,"exec") || eq(method,"compile")) && obj.tag != .Pattern) return .Ok(vm.fail(.TypeError));
+  if (eq(method,"compile")) return patternConstructor(vm,obj,arg,extra,true);
+  input := try patternString(vm,arg);
+  if (vm.fault != .None) return .Ok(undefined());
+  try vm.stack.push(input);
+  if (eq(method,"search")) return patternSearch(vm,obj,input);
+  if (eq(method,"matchAll") || eq(method,"split")) return patternSpecies(vm,obj,input,eq(method,"split"),extra);
+  if (!eq(method,"exec")) {
+    replace := eq(method,"replace");
+    if (replace && extra.tag != .Function && extra.tag != .Native) {
+      extra = try patternString(vm,extra);
+      if (vm.fault != .None) return .Ok(undefined());
+    }
+    if (obj.tag != .Pattern || !patternPristine(vm,obj,false)) return customMatch(vm,obj,input,replace,extra);
+  }
+  return matchText(vm,method,input,obj,extra);
+}
+
+fn patternCall(vm: &mut VM,method: str,obj: Value,arg: Value,extra: Value) -> Result<Value,AllocError> {
+  base := vm.stack.len();
+  result := patternDispatch(vm,method,obj,arg,extra);
+  vm.stack.truncate(base);
+  return result;
+}
+
+fn stringMatch(vm: &mut VM,method: str,input: Value,arg: Value,extra: Value) -> Result<Value,AllocError> {
+  replace := eq(method,"replace") || eq(method,"replaceAll");
+  many := eq(method,"matchAll");
+  if (reference(arg) || arg.tag == .Native) {
+    if (many || eq(method,"replaceAll")) {
+      marker := try read(vm,arg,item(.Symbol,NO_NODE-7),false);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (marker.tag == .Undefined ? arg.tag == .Pattern : vm.program.strings.truth(marker)) {
+        flags := try patternRead(vm,arg,"flags");
+        if (vm.fault != .None) return .Ok(undefined());
+        if (nullish(flags)) return .Ok(vm.fail(.TypeError));
+        opts := try patternString(vm,flags);
+        if (vm.fault != .None) return .Ok(undefined());
+        if (!patterns.flag(vm.asText(opts),103)) return .Ok(vm.fail(.TypeError));
+      }
+    }
+    id: u32 = replace ? 9 : many ? 8 : eq(method,"split") ? 12 : eq(method,"search") ? 10 : 7;
+    handler := try read(vm,arg,item(.Symbol,NO_NODE-id),false);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (!nullish(handler)) {
+      if (handler.tag != .Function && handler.tag != .Native) return .Ok(vm.fail(.TypeError));
+      start := vm.stack.len();
+      try vm.stack.push(input);
+      if (replace || id == 12) try vm.stack.push(extra);
+      argc := vm.stack.len()-start;
+      result := try invoke(vm,handler,arg,start,argc,false);
+      vm.stack.truncate(start);
+      return .Ok(result);
+    }
+  }
+  plain := arg.tag == .Undefined && !replace ? try vm.string("") : try patternString(vm,arg);
+  if (vm.fault != .None) return .Ok(undefined());
+  if (replace || eq(method,"split")) return matchText(vm,method,input,plain,extra);
+  flags := try vm.string(many ? "g" : "");
+  pattern := try makePattern(vm,plain.id,flags.id);
+  if (vm.fault != .None) return .Ok(undefined());
+  return patternCall(vm,method,pattern,input,extra);
+}
+
+
+// Fast only for an unmodified instance and unmodified exec data property.
+// A user override, accessor or non-numeric lastIndex uses full dispatch.
+fn patternTest(vm: &mut VM,obj: Value,input: Value) -> Result<Value,AllocError> {
+  if (obj.tag == .Pattern && input.tag == .String) {
+    p := &vm.objects.asSlice()[obj.id];
+    if (p.hint != 0 && p.fields.isEmpty() && p.proto.tag == .Object && p.proto.id+1 == vm.patternPrototype) {
+      fields := vm.objects.asSlice()[p.proto.id].fields.asSlice();
+      if (fields.len > 1 && fields[1].tag == .String && fields[1].id == vm.patternKeys[0] &&
+          fields[1].valueTag == .Native && fields[1].payload == vm.patternMethods[0]) {
+        stateful := (p.hint & 2) != 0;
+        end := patterns.literalTest(vm.asText(input),vm.program.strings.text(p.function),stateful ? p.mapped : 0,p.hint);
+        if (end != (usize)-2) {
+          if (stateful) vm.objects.asMutSlice()[obj.id].mapped = end != (usize)-1 ? end : 0;
+          return .Ok(boolean(end != (usize)-1));
+        }
+      }
+    }
+  }
+  return patternCall(vm,"test",obj,input,undefined());
+}
+
+// A literal delimiter has no captures. With the standard species, flags
+// and symbol methods intact, a split need not allocate an unobservable
+// sticky clone or an executor. Verify descriptors, including native getter
+// identity, before using that shortcut.
+fn patternPristine(vm: &VM,obj: Value,split: bool) -> bool {
+  slot := &vm.objects.asSlice()[obj.id];
+  if (!slot.fields.isEmpty() || slot.proto.tag != .Object || slot.proto.id+1 != vm.patternPrototype) return false;
+  fields := vm.objects.asSlice()[slot.proto.id].fields.asSlice();
+  index: usize = split ? 9 : 7;
+  if (fields.len < 20 || fields[index].tag != .Symbol || fields[index].id != vm.patternKeys[index] ||
+      fields[index].valueTag != .Native || fields[index].payload != vm.patternMethods[index]) return false;
+  if (fields[1].tag != .String || fields[1].id != vm.patternKeys[0] || fields[1].valueTag != .Native ||
+      fields[1].payload != vm.patternMethods[0]) return false;
+  if (split) {
+    if (fields[0].tag != .String || !vm.name(fields[0].key(),"constructor") || fields[0].valueTag != .Native ||
+        !vm.name(fields[0].data(),"RegExp")) return false;
+    props := vm.objects.asSlice()[vm.patternTable].fields.asSlice();
+    if (props.len < 5 || props[4].tag != .Symbol || props[4].id != SPECIES ||
+        props[4].getter() != (vm.patternMethods[20] | 0x80000000U)) return false;
+  }
+  for (i: usize = 11; i < 20; i++) {
+    f := fields[i];
+    if (f.tag != .String || f.id != vm.patternKeys[i] || f.getter() != (0x80000000U | vm.patternMethods[i])) return false;
+  }
+  return true;
+}
+
+fn literalSubstitution(vm: &mut VM,input: Value,body: u32,replacement: Value,global: bool) -> Result<Value,AllocError> {
+  out := ByteBuf.new(vm.a);
+  steps := vm.steps;
+  s := vm.asText(input);
+  needle := vm.program.strings.text(body);
+  value := vm.asText(replacement);
+  at: usize = 0;
+  while (at <= s.len) {
+    index := match findStr(s,needle,at) { .Some(i) => i, .None => { break; }, };
+    if (steps++ >= vm.limit) break;
+    if (at == 0) try out.reserve(s.len-needle.len+value.len);
+    try out.pushStr(s[at..index]);
+    try out.pushStr(value);
+    at = index+needle.len;
+    if (!global) break;
+  }
+  if (at != 0) try out.pushStr(s[at..]);
+  vm.steps = steps;
+  if (steps > vm.limit) return .Ok(vm.fail(.Limit));
+  if (at == 0) return .Ok(input);
+  return vm.string(out.asStr());
+}
+
+fn literalSplit(vm: &mut VM,input: Value,body: u32,limit: usize) -> Result<Value,AllocError> {
+  result := try vm.array(limit < 8 ? limit : 8);
+  pos: usize = 0;
+  while (vm.len(result) < limit) {
+    if (vm.steps++ >= vm.limit) return .Ok(vm.fail(.Limit));
+    s := vm.asText(input);
+    needle := vm.program.strings.text(body);
+    end := match findStr(s,needle,pos) { .Some(i) => i, .None => s.len, };
+    len := s.len;
+    next := end+needle.len;
+    value := try asciiSpan(vm,input,pos,end);
+    try vm.add(result,value);
+    if (end == len) break;
+    pos = next;
+  }
+  return .Ok(result);
+}
+
+fn stringLiteralOp(vm: &mut VM,input: Value,arg: Value,extra: Value,split: bool,all: bool) -> Result<Value,AllocError> {
+  if (arg.tag == .Pattern) {
+    hint := vm.objects.asSlice()[arg.id].hint;
+    body := vm.objects.asSlice()[arg.id].function;
+    if (hint != 0 && !all && vm.program.strings.text(body).len != 0 && patternPristine(vm,arg,split)) {
+      if (split && (extra.tag == .Undefined || extra.tag == .Number) && patterns.ascii(vm.asText(input))) {
+        limit := extra.tag == .Number ? uint32(extra.number) : NO_NODE;
+        return literalSplit(vm,input,body,limit);
+      }
+      if (!split && hint != 7 && extra.tag == .String && !patterns.flag(vm.asText(extra),36)) {
+        if (hint == 3) vm.objects.asMutSlice()[arg.id].mapped = 0;
+        return literalSubstitution(vm,input,body,extra,hint == 3);
+      }
+    }
+  } else if (arg.tag == .String && extra.tag == .String && !split && vm.asText(arg).len != 0 &&
+      patterns.ascii(vm.asText(arg)) && !patterns.flag(vm.asText(extra),36)) {
+    return literalSubstitution(vm,input,arg.id,extra,all);
+  }
+  return stringMatch(vm,split ? "split" : all ? "replaceAll" : "replace",input,arg,extra);
 }
 
 // Materialize metadata only when the module executes import.meta. The
@@ -5194,10 +5964,7 @@ fn snapshotKeys(vm: &mut VM, input: Value) -> Result<Value,AllocError> {
       if (lazyFunctionField(vm,object,key) != 0) try vm.add(keys,key);
     }
   }
-  if (object.tag == .Pattern) {
-    key := try vm.string("lastIndex");
-    try vm.add(keys,key);
-  }
+  if (object.tag == .Pattern) try patternFields(vm,object);
   if (stringBox || (array && vm.objects.asSlice()[object.id].function != 0)) {
     fields := vm.objects.asSlice()[object.id].fields.asSlice();
     for (i: usize = 0; i < fields.len; i++) {
@@ -5230,6 +5997,7 @@ fn convertDefinition(vm: &mut VM, desc: Value) -> Result<Definition,AllocError>;
 fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Result<bool,AllocError>;
 
 fn describe(vm: &mut VM, object: Value, key: Value) -> Result<Value,AllocError> {
+  if (object.tag == .Pattern) try patternFields(vm,object);
   if (object.tag == .Native) object = try nativeProperties(vm,object);
   if (nullish(object)) return .Ok(vm.fail(.TypeError));
   if (vm.isProxy(object)) {
@@ -5259,7 +6027,7 @@ fn describe(vm: &mut VM, object: Value, key: Value) -> Result<Value,AllocError> 
     if (!(try own(vm,object,key))) return .Ok(undefined());
     field.write(try read(vm,object,key,false));
     string := object.tag == .String || (isBox(vm,object) && vm.list(object.id).asSlice()[0].tag == .String);
-    length := key.tag == .String && (vm.name(key,"length") || (object.tag == .Pattern && vm.name(key,"lastIndex")));
+    length := key.tag == .String && vm.name(key,"length");
     field.flag(READ_ONLY,string || (object.tag == .Array && (vm.objects.asSlice()[object.id].frozen ||
       (length && (vm.objects.asSlice()[object.id].kind & LENGTH_READ_ONLY) != 0))));
     field.flag(PERMANENT,string || length || (object.tag == .Array && (vm.objects.asSlice()[object.id].kind & LOCKED_ARRAY) != 0));
@@ -5348,8 +6116,8 @@ fn convertDefinition(vm: &mut VM, desc: Value) -> Result<Definition,AllocError> 
     else if (i == 2) def.field.write(entry);
     else if (i == 3) def.field.flag(READ_ONLY,!vm.program.strings.truth(entry));
     else {
-      if (entry.tag != .Undefined && entry.tag != .Function) { vm.fail(.TypeError); return .Ok(def); }
-      handle := entry.tag == .Function ? entry.id+1 : 0;
+      if (entry.tag != .Undefined && entry.tag != .Function && !(entry.tag == .Native && nativeCallable(vm,entry))) { vm.fail(.TypeError); return .Ok(def); }
+      handle := entry.tag == .Function ? entry.id+1 : entry.tag == .Native ? entry.id | 0x80000000U : 0;
       if (i == 4) get = handle;
       else set = handle;
     }
@@ -5362,6 +6130,7 @@ fn convertDefinition(vm: &mut VM, desc: Value) -> Result<Definition,AllocError> 
 }
 
 fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Result<bool,AllocError> {
+  if (obj.tag == .Pattern) try patternFields(vm,obj);
   if (obj.tag == .Native) obj = try nativeProperties(vm,obj);
   if (vm.fault != .None || !reference(obj)) return .Ok(false);
   if (vm.isProxy(obj)) {
@@ -5398,12 +6167,6 @@ fn applyDefinition(vm: &mut VM, obj: Value, key: Value, def: Definition) -> Resu
     if (length) return .Ok(identical(supplied,number((f64)vm.len(scalar))));
     return .Ok(supplied.tag == .String && vm.len(supplied)==1 &&
       unit(vm.asText(scalar),asIndex(vm,key)) == unit(vm.asText(supplied),0));
-  }
-  if (obj.tag == .Pattern && key.tag == .String && vm.name(key,"lastIndex")) {
-    if (def.field.accessor || ((def.mask & 1) != 0 && !def.field.has(HIDDEN)) ||
-        ((def.mask & 2) != 0 && !def.field.has(PERMANENT))) return .Ok(false);
-    if ((def.mask & 4) != 0) return assign(vm,obj,key,def.field.data(),0);
-    return .Ok(true);
   }
   if (obj.tag == .Array && key.tag == .String && vm.name(key,"length"))
     return setArrayLength(vm,obj,def.field.data(),def.mask,def.field.attributes);
@@ -5506,6 +6269,7 @@ fn defineMany(vm: &mut VM, object: Value, props: Value) -> Result<Value,AllocErr
 }
 
 fn enforceLevel(vm: &mut VM, object: Value, method: str) -> Result<Value,AllocError> {
+  if (object.tag == .Pattern) try patternFields(vm,object);
   if (object.tag == .Native) object = try nativeProperties(vm,object);
   if (!reference(object)) return .Ok(boolean(!eq(method,"isExtensible")));
   if (vm.isProxy(object)) {
@@ -6420,6 +7184,13 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     third := vm.arg(args,argc,2);
     return unicodeMethod(vm,callee.id,receiver,first,second,third);
   }
+  if (receiver.tag == .String && !construct) {
+    if (label.len == 7 && eq(label,"replace")) return stringLiteralOp(vm,receiver,first,second,false,false);
+    if (label.len == 10 && eq(label,"replaceAll")) return stringLiteralOp(vm,receiver,first,second,false,true);
+    if (first.tag == .Pattern && label.len == 5 && eq(label,"split")) return stringLiteralOp(vm,receiver,first,second,true,false);
+  }
+  if (label.len == 11 && label[0] == 82 && eq(label,"RegExp.test") && !construct)
+    return patternTest(vm,receiver,first);
   if (label.len >= 10 && label[0] == 65) {
     if (eq(label,"ArrayIterator.next")) return arrayStep(vm,receiver);
     if (named(label,"Array.values Array.entries Array.keys")) {
@@ -6520,17 +7291,17 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     if (construct || !(receiver.number >= 0 && receiver.number < (f64)vm.moduleStates.len())) return .Ok(vm.fail(.TypeError));
     return metaResolve(vm,(u32)receiver.number,first);
   }
-  if ((eq(method,"test") || eq(method,"exec")) && receiver.tag == .Pattern) {
-    input := try asString(vm,first);
-    return matchText(vm,method,input,receiver,undefined());
+  if (method.len > 7 && method[0] == 82 && eq(method[..7],"RegExp.")) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    return patternCall(vm,method[7..],receiver,first,second);
   }
   if (receiver.tag == .String && eq(method,"concat")) {
     out := try ByteBuf.fromStr(vm.a,vm.asText(receiver));
     for (i: usize = 0; i < argc; i++) try append(vm,&mut out,vm.arg(args,argc,i),false,0);
     return vm.string(out.asStr());
   }
-  if (receiver.tag == .String && (named(method,"match replace replaceAll search") || (first.tag == .Pattern && eq(method,"split"))))
-    return matchText(vm,method,receiver,first,second);
+  if (receiver.tag == .String && (named(method,"match matchAll replace replaceAll search") || (reference(first) && eq(method,"split"))))
+    return stringMatch(vm,method,receiver,first,second);
   if (eq(method, "resolve") && receiver.tag == .Native && vm.name(receiver, "Promise")) return .Ok(first);
   if (eq(method, "log") || eq(method, "print")) {
     out := ByteBuf.new(vm.a);
@@ -6620,9 +7391,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method, "Object")) return boxed(vm,first);
   if (eq(method, "RegExp")) {
-    pattern := first.tag == .Pattern ? item(.String,vm.objects.asSlice()[first.id].function) : first.tag == .Undefined ? try vm.string("(?:)") : try asString(vm,first);
-    flags := second.tag != .Undefined ? try asString(vm,second) : first.tag == .Pattern ? item(.String,(u32)vm.objects.asSlice()[first.id].base) : try vm.string("");
-    return makePattern(vm,pattern.id,flags.id);
+    return patternConstructor(vm,callee,first,second,construct);
   }
   if (eq(method, "Symbol")) {
     if (construct) return .Ok(vm.fail(.TypeError));
@@ -6712,7 +7481,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     names := eq(method,"getOwnPropertyNames");
     pairs := eq(method,"entries");
     onlyKeys := names || eq(method,"keys");
-    if (vm.isProxy(first) || (first.tag == .Array && (vm.objects.asSlice()[first.id].kind & INDEXED_DESCRIPTORS) != 0))
+    if (first.tag == .Pattern || vm.isProxy(first) || (first.tag == .Array && (vm.objects.asSlice()[first.id].kind & INDEXED_DESCRIPTORS) != 0))
       return enumerateKeys(vm,first,names,!onlyKeys,pairs);
     result := try vm.make(.Array);
     indexed := vm.len(first);
