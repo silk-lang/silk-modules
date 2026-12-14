@@ -267,9 +267,19 @@ timer deadline, alternates socket and immediate callbacks when both are
 ready and retains callback roots until the handles close. Unreferenced
 sockets alone do not keep a CLI process alive.
 
+[`dns` and `dns/promises`](builtins/dns_script.vel) load only when requested
+and require the network capability. Resolver instances support independent
+servers, local addresses, cancellation, timeouts and UDP requests with TCP
+fallback. [Vel](builtins/dns.vel) encodes each question, checks incoming
+transactions and calls the system resolver for `lookup` and `lookupService`.
+The system calls run on the event loop and can block it. Explicit record
+queries use the nonblocking socket reactor. Default servers come from
+`/etc/resolv.conf` when readable, otherwise the IPv4 loopback resolver.
+
 Run `sh network_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 with Node 24 to compare the original reactor test against Node. The local
-test also checks immediate queue fairness and empty UDP datagrams.
+tests also check immediate queue fairness, empty UDP datagrams, resolver
+isolation, system lookup and DNS packets against a local test server.
 Omit the directory for the local test alone.
 
 The socket layer targets Linux and macOS. Name lookups use the blocking
