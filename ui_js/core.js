@@ -221,6 +221,12 @@ function query(node, selector, all) {
   return all ? result : null;
 }
 
+host.virtualRows = function (id, indices) {
+  const node = nodes[id];
+  if (node && node._requestRows) node._requestRows(indices);
+  host.flush();
+};
+
 export class Node {
   constructor(kind, tag) {
     this._id = ++nextId;
@@ -241,6 +247,21 @@ export class Node {
     host.create(this._id, kind, this);
   }
   get nodeId() { return this._id; }
+  setVirtualList(options, request) {
+    if (typeof request !== "function") throw new TypeError("expected a row callback");
+    const estimate = Number(options.estimatedRowHeight);
+    const overscan = options.overscan === undefined ? estimate * 3 : Number(options.overscan);
+    if (!native(2010, this._id, Number(options.count), estimate, overscan, Number(options.gap || 0))) {
+      throw new RangeError("invalid virtual list dimensions");
+    }
+    this._requestRows = request;
+  }
+  bindVirtualRows(indices) {
+    if (indices.length !== this.childNodes.length || !native(2011, this._id)) throw new Error("invalid virtual rows");
+    for (let i = 0; i < indices.length; i++) {
+      if (!native(2012, this._id, indices[i], this.childNodes[i]._id)) throw new RangeError("invalid row");
+    }
+  }
   get width() { return this._width === undefined ? this.naturalWidth || 0 : this._width; }
   get height() { return this._height === undefined ? this.naturalHeight || 0 : this._height; }
   set width(value) {

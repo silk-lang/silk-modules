@@ -11,11 +11,13 @@ import events
 import desktop { compileFor }
 import ui_js_gpu { Adapter }
 import std.thread
+import std.time { Instant }
+import std.mem.ops { swap }
 import std.io
 import std.fs
 import modules { window, uiHost, uiRuntime, layout, silkui, css, fonts, event }
 import ui_js as ui
-import silkjs { VM, RuntimeError }
+import silkjs { VM, RuntimeError, number }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.collections.bytes { ByteBuf }
@@ -56,7 +58,7 @@ pub owned struct JsApp<'a> {
   dirty: bool,
   repaint: bool,
   started: bool,
-  pending: bool,
+  pending: bool, framePending: bool, timerDue: f64,
   gpuRevision: u64,
   mediaRevision: u64,
 }
@@ -94,7 +96,14 @@ impl<'a> JsApp<'a> {
       self.mediaRevision = self.desktop.media.revision;
       self.repaint = true;
     }
-    self.pending = ui.pending(&mut self.vm);
+    uiObject := try allocated(self.vm.globalValue("__ui"));
+    self.pending = self.vm.getField(uiObject,"pending").id != 0;
+    self.framePending = self.vm.getField(uiObject,"framePending").id != 0;
+    self.timerDue = self.vm.getField(uiObject,"timerDue").number / 1000;
+    if (self.desktop.lists.changed) {
+      self.dirty = true;
+      self.desktop.lists.changed = false;
+    }
     count := self.desktop.bridge.len();
     if (count == self.applied && self.desktop.media.resized.isEmpty()) return .Ok(false);
     metrics := css.Metrics.viewport(self.host.width, self.host.height);
@@ -119,15 +128,61 @@ impl<'a> JsApp<'a> {
     return .Ok(true);
   }
 
-  fn layout(self: &mut Self, tree: &mut silkui.Tree) -> Result<bool, RuntimeError> {
-    if (!self.dirty && tree.ready()) return .Ok(false);
+  pub fn needsFrame(self: &Self, tree: &silkui.Tree) -> bool {
+    return self.framePending || self.dirty || (tree.root() != silkui.NONE && !tree.ready()) || self.host.runtime.animating();
+  }
+  pub fn nextTimer(self: &Self) -> Option<f64> {
+    if (self.timerDue >= 0 && self.pending) return .Some(self.timerDue);
+    return .None;
+  }
+  pub fn advance(self: &mut Self, seconds: f64) -> Result<bool,RuntimeError> {
+    host := try allocated(self.vm.globalValue("__ui"));
+    now := seconds * 1000;
+    if (self.vm.getField(host,"clock").number >= now) return .Ok(false);
+    return allocated(self.vm.setField(host,"clock",number(now)));
+  }
+  pub fn tick(self: &mut Self, tree: &mut silkui.Tree, seconds: f64, frame: bool) -> Result<bool,RuntimeError> {
+    self.vm.steps = 0;
+    if (!(self.pending || self.dirty)) return self.advance(seconds);
+    _ := try ui.tick(&mut self.desktop,&mut self.vm,seconds*1000,frame);
+    return self.commit(tree);
+  }
+
+  pub fn layout(self: &mut Self, tree: &mut silkui.Tree) -> Result<bool, RuntimeError> {
+    if (!self.dirty && tree.ready() && self.desktop.lists.slots.isEmpty()) return .Ok(false);
     if (tree.root() == silkui.NONE) { self.dirty = false; return .Ok(false); }
     metrics := css.Metrics.viewport(self.host.width, self.host.height);
-    try self.scene.prepare(tree, &self.host.runtime, metrics, &self.vm, &self.desktop.bridge);
-    if (!tree.frame(self.scene.scratch.asMutSlice(), self.host.width, self.host.height)) return .Err(.Invalid);
-    self.dirty = false;
-    self.repaint = true;
-    return .Ok(true);
+    changed := false;
+    for (pass: usize = 0; pass < 8; pass++) {
+      for (i: usize = 0; i < self.desktop.lists.slots.len(); i++) {
+        if (!self.desktop.lists.slots.asMutSlice()[i].publish(tree)) return .Err(.Invalid);
+      }
+      if (self.dirty || !tree.ready()) {
+        try self.scene.prepare(tree, &self.host.runtime, metrics, &self.vm, &self.desktop.bridge);
+        if (!tree.frame(self.scene.scratch.asMutSlice(), self.host.width, self.host.height)) return .Err(.Invalid);
+        self.dirty = false;
+        self.repaint = true;
+        changed = true;
+      }
+      for (i: usize = 0; i < self.desktop.lists.slots.len(); i++) {
+        port := self.desktop.lists.slots.asSlice()[i].id;
+        if (!(try allocated(self.desktop.lists.slots.asMutSlice()[i].request(tree,&mut self.desktop.lists.scratch)))) continue;
+        // The callback can configure another list, relocating the slot vector.
+        request := Vec<usize>.new(self.alloc);
+        swap(&mut request,&mut self.desktop.lists.scratch);
+        _ := try ui.requestRows(&mut self.desktop,&mut self.vm,port,request.asSlice());
+        swap(&mut request,&mut self.desktop.lists.scratch);
+        _ := try self.commit(tree);
+      }
+      if (!self.dirty && tree.ready()) break;
+    }
+    return .Ok(changed);
+  }
+
+  pub fn preload(self: &mut Self, sheet: &css.CompiledSheet) -> Result<bool,RuntimeError> {
+    if (self.started) return .Err(.Invalid);
+    encoded := try allocated(ByteBuf.fromSlice(self.alloc,sheet.encoded()));
+    return allocated(self.desktop.sheets.push(encoded));
   }
 
   pub fn start(self: &mut Self, tree: &mut silkui.Tree) -> Result<bool, RuntimeError> {
@@ -201,8 +256,7 @@ impl<'a> JsApp<'a> {
     if (frame) {
       if let .RequestFrame(_, time) = e {
         if (self.pending || self.dirty) {
-          self.pending = try ui.advance(&mut self.desktop, &mut self.vm, *time * 1000);
-          _ := try self.commit(tree);
+          _ := try self.tick(tree,*time,true);
         }
       }
       _ := try self.layout(tree);
@@ -245,7 +299,7 @@ impl<'a> JsApp<'a> {
       }
       if (!self.desktop.present(self.scene.pixels.asSlice())) return .Err(.Unsupported);
     }
-    if (self.desktop.web.views.queued() != 0 || self.dirty || (self.repaint && tree.ready()) || self.pending || self.host.runtime.animating()) {
+    if (self.desktop.web.views.queued() != 0 || self.dirty || (self.repaint && tree.ready()) || self.framePending || self.host.runtime.animating()) {
       self.desktop.requestFrame();
     }
     return .Ok(true);
@@ -279,16 +333,28 @@ pub fn program(a: AllocRef, platform: Platform, settings: Settings, faces: &[fon
   _ := try allocated(nodes.pushRepeated({}, settings.capacity));
   rules: [1]event.KeyRule = {};
   tree := silkui.Tree.make(nodes.asMutSlice(), rules[..0]);
+  origin := Instant.now();
   _ := try app.start(&mut tree);
   output(&mut app.vm);
   while (!app.desktop.closed) {
     e := match app.desktop.nextEvent() {
       .Some(v) => v, .None => {
-        if let .Headless(_) = &app.desktop.platform { break; }
+        elapsed := (f64)origin.elapsed().asNs()/1e9;
+        headless := match &app.desktop.platform { .Headless(_)=>true,.X11(_)=>false };
+        if let .Some(due) = app.nextTimer() {
+          if (headless || due <= elapsed) {
+            _ := try app.tick(&mut tree,headless ? due : elapsed,false);
+            if (app.needsFrame(&tree) || app.repaint) app.desktop.requestFrame();
+            output(&mut app.vm);
+            continue;
+          }
+        }
+        if (headless) break;
         thread.sleepMs(4);
         continue;
       },
     };
+    if let .X11(_) = &app.desktop.platform { _ := try app.advance((f64)origin.elapsed().asNs()/1e9); }
     _ := try app.feed(&mut tree, &e);
     output(&mut app.vm);
   }

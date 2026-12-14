@@ -2,13 +2,15 @@
 // millisecond clock. Jobs requested by a frame wait for the next turn.
 globalThis.__ui = __ui;
 globalThis.window = globalThis;
-let clock = 0;
+__ui.clock = 0;
+__ui.framePending = false;
+__ui.timerDue = -1;
 let sequence = 0;
 let frames = [];
 let timers = [];
 let jobs = [];
 __ui.pending = false;
-globalThis.performance = { timeOrigin: 0, now: () => clock };
+globalThis.performance = { timeOrigin: 0, now: () => __ui.clock };
 globalThis.queueMicrotask = function (callback) {
   if (typeof callback !== "function") throw new TypeError("expected a callback");
   jobs.push(callback);
@@ -66,23 +68,28 @@ globalThis.Promise = UiPromise;
 __ui.flush = function () {
   for (let i = 0; i < jobs.length; i++) jobs[i]();
   jobs = [];
-  __ui.pending = frames.length > 0 || timers.length > 0;
+  __ui.framePending = frames.length > 0;
+  __ui.pending = __ui.framePending || timers.length > 0;
 };
 globalThis.requestAnimationFrame = function (callback) {
   if (typeof callback !== "function") throw new TypeError("expected a frame callback");
   const id = ++sequence;
   frames.push({ id, callback });
+  __ui.framePending = true;
   __ui.pending = true;
   return id;
 };
 globalThis.cancelAnimationFrame = function (id) {
   frames = frames.filter(f => f.id !== id);
+  __ui.framePending = frames.length > 0;
 };
 function schedule(fn, delay, repeat, args) {
   if (typeof fn !== "function") throw new TypeError("expected a timer callback");
   const id = ++sequence;
   const wait = Math.max(0, Number(delay) || 0);
-  timers.push({ id, fn, wait, due: clock + wait, repeat, args });
+  const due = __ui.clock + wait;
+  timers.push({ id, fn, wait, due, repeat, args });
+  if (__ui.timerDue < 0 || due < __ui.timerDue) __ui.timerDue = due;
   __ui.pending = true;
   return id;
 }
@@ -90,9 +97,16 @@ globalThis.setTimeout = (fn, delay, ...args) => schedule(fn, delay, false, args)
 globalThis.setInterval = (fn, delay, ...args) => schedule(fn, delay, true, args);
 globalThis.clearTimeout = globalThis.clearInterval = function (id) {
   timers = timers.filter(t => t.id !== id);
+  nextTimer();
 };
-__ui.advance = function (now) {
-  clock = Math.max(clock, now);
+function nextTimer() {
+  let due = -1;
+  for (const t of timers) if (due < 0 || t.due < due) due = t.due;
+  __ui.timerDue = due;
+}
+__ui.advance = function (now, frame = true) {
+  const clock = Math.max(__ui.clock, now);
+  __ui.clock = clock;
   __ui.flush();
   const due = timers.slice();
   for (const t of due) {
@@ -103,6 +117,8 @@ __ui.advance = function (now) {
       __ui.flush();
     }
   }
+  nextTimer();
+  if (!frame) return __ui.pending;
   const current = frames;
   frames = [];
   for (const f of current) {
