@@ -371,6 +371,53 @@ node loom/dom_interop.cjs build/loom-dom ../modules/loom/modules/loom/dom/js/sil
 
 This checks node identity through hydration, a Chromium click passed through Silk's event encoder and Vel's model loop, and a second batch applied by Silk's JavaScript. The fixture uses stdin and stdout to exercise the protocol without requiring a Wasm adapter.
 
+### Retained ARIA and server markup
+
+Use [loom.aria](aria.vel) for typed accessibility updates. A zero-initialized
+`AriaValues` represents unset fields. Call
+`next.changes(&before, id, &mut batch)` to emit only the changes. Explicit
+false, mixed, and live off have separate values. `liveRegion` creates
+a visually hidden, atomic region with a stable text node. Send text
+updates to that node even when its initial message is empty.
+
+`batch.classes(id, parts)` joins nonempty class fragments in order.
+`batch.relation(id, name, targets)` accepts node IDs for
+`aria-labelledby`, `aria-describedby`, `aria-controls` and
+`aria-activedescendant`. `namedChanges` and `Look.changes` compare
+borrowed lists of named attributes and style declarations. They remove
+omitted values and keep the last assignment to each name. A style reset
+restores custom declarations needed by the new look.
+
+[Document](document.vel) retains box and text nodes across server renders.
+Create it with `Document.make(allocator)`, apply plain DOM batches with
+`doc.apply(&batch)`, and check the returned `loom.dom.Error`. On success
+`doc.markup()` returns the current fragment, including runtime sheets and
+state rules. The result borrows the document. Node references resolve at
+render time using the target's explicit ID or a generated `silk-N`.
+Use trusted styles and application-provided markup structure.
+
+This backend covers the [ARIA and document property tests](aria_tests.vel).
+It handles box and text tree edits, element names, named attributes,
+ARIA, ordinary declarations, custom properties and runtime stylesheets.
+Apply batches before template compression. Browser-only nodes and
+unsupported mutations return `Invalid`. Processing stops at that point
+and earlier mutations stay applied. The streaming `Html` API remains
+independent and needs no retained document.
+
+In the [button benchmark](aria_bench.vel), an unchanged update emitted
+zero bytes. A pressed-state change emitted 31 bytes and took about
+0.18 µs on Direct and 0.16 µs on LLVM. Rewriting all six fields used
+175 bytes and took about 0.88 µs and 0.74 µs respectively. These Linux
+x86-64 results use version39b at `-O3`, with process CPU medians across
+31 samples of 4,096 updates, including wire encoding and application.
+The benchmark excludes markup serialization.
+
+```sh
+mkdir -p build/loom
+vel --root . --backend=llvm -O3 -o build/loom/aria-bench loom/aria_bench.vel
+build/loom/aria-bench
+```
+
 ### Repeated DOM subtrees
 
 For a list of similar rows, keep one [Templates](dom_templates.vel) per page.

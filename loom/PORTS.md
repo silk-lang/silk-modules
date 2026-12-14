@@ -11,7 +11,7 @@ and [Wasm](wasm/README.md) for differences and unsupported features.
 | --- | --- |
 | loom | [Views](mod.vel), [update loop](runtime.vel), [instances](instances.vel), [mixed sibling registry](registry.vel), [inherited values](shares.vel), [diff](diff.vel), [dispatch](dispatch.vel) |
 | loom-tests | [Core test entry](tests.vel), [retained children](instances_tests.vel), [cross-instance propagation](propagation_tests.vel), [inherited values](shares_tests.vel), [per-instance subscriptions](scheduling_tests.vel) |
-| loom-dom | [Mutations](dom.vel), [automatic templates](dom_templates.vel), [browser checks](dom_template_tests.cjs), [events](dom_event.vel), [page](wasm/page.vel) |
+| loom-dom | [Mutations](dom.vel), [ARIA changes](aria.vel), [retained server markup](document.vel), [automatic templates](dom_templates.vel), [browser checks](dom_template_tests.cjs), [events](dom_event.vel), [page](wasm/page.vel) |
 | loom-dom-demo | [Variable-height message feed](wasm/feed.vel), [Chromium checks](wasm/feed_tests.mjs) |
 | loom-demo | [Todo](examples/todo.vel), native target `loom-demo` |
 | loom-examples | [Examples package](examples/README.md) and [guide](guide/README.md) |
