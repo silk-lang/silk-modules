@@ -91,3 +91,14 @@ export function positionedContracts(invoke, doc, node) {
   assert.equal(tabs(6,{height:80})[2].scrollableOverflowWidth,290);
   assert.equal(tabs(5,{insetLeft:10})[2].scrollableOverflowWidth,200);
 }
+
+// blockContentsFlattensAndOutOfFlowDoesNotStack
+export function blockContracts(invoke, doc, node) {
+  const sources = invoke(doc(
+    node(null,{width:200}), node(0,{display:'contents'}),
+    node(1,{width:20,height:10}), node(1,{position:'absolute',width:10,height:100}),
+    node(0,{width:20,height:15})
+  )).result.sources;
+  assert.deepEqual(sources.map(s=>s.firstBox),[0,null,1,2,3]);
+  assert.deepEqual([sources[2].y,sources[4].y,sources[0].height],[0,10,25]);
+}
