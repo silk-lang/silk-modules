@@ -47,6 +47,15 @@ struct Completion {
   handle: *void, status: u32, error: u32, length: usize, message: [2048]u8,
 }
 
+pub struct PipelineRequest { owner: *void, serial: u64 }
+impl PipelineRequest {
+  pub fn same(self: &Self, other: Self) -> bool {
+    return self.serial != 0 && self.serial == other.serial && self.owner == other.owner;
+  }
+}
+owned struct PipelineJob { data: Vec<Completion>, kind: Kind, serial: u64, future: u64 }
+enum BuiltPipeline { Immediate(Handle), Deferred(PipelineRequest) }
+
 struct Callbacks {
   adapter: WGPURequestAdapterCallbackInfo,
   device: WGPURequestDeviceCallbackInfo,
@@ -69,6 +78,9 @@ pub owned struct Device {
   closeMailbox: *fn(*void,*void,u64) -> void,
   result: Completion,
   resources: Vec<Resource>,
+  alloc: AllocRef,
+  requests: Vec<PipelineJob>,
+  abandoned: usize,
   generation: u64,
   pub backend: u32,
   pub adapterType: u32,
@@ -80,6 +92,7 @@ pub owned struct Device {
 impl Drop for Device {
   fn drop(self: &mut Self) {
     self.discard();
+    self.drainPipelines(true);
     self.resetTo(0);
     unsafe {
       if (self.queue != nullptr) self.api.wgpuQueueRelease(self.queue);
@@ -125,7 +138,7 @@ impl Device {
     };
     if (instance == nullptr) return .Err(.NoInstance);
     gpu: Device = { .library = lib, .api = api, .instance = instance, .callbacks = c,
-      .resources = Vec<Resource>.new(a) };
+      .alloc = a, .requests = Vec<PipelineJob>.new(a), .resources = Vec<Resource>.new(a) };
     try gpu.connect(backend);
     return .Ok(gpu);
   }
@@ -257,6 +270,7 @@ impl Device {
   // remains valid until drop, so checkErrors can still drain its loss event.
   pub fn destroy(self: &mut Self) {
     self.discard();
+    self.drainPipelines(true);
     self.resetTo(0);
     unsafe { self.api.wgpuDeviceDestroy(self.device); }
   }
@@ -561,6 +575,141 @@ impl Device {
     return self.retain(Kind.Shader,ptr,release);
   }
 
+  // Each WaitAnyOnly callback writes into its own stable heap allocation.
+  // Jobs survive moving Device and ordinary resource-stack rollbacks.
+  fn pipelineSlot(self: &Self, id: PipelineRequest) -> usize {
+    if (id.owner == self.device && id.serial != 0) {
+      for (i: usize = 0; i < self.requests.len(); i++) {
+        if (self.requests.asSlice()[i].serial == id.serial) return i;
+      }
+    }
+    return self.requests.len();
+  }
+
+  fn completePipeline(self: &mut Self, index: usize, timeout: u64) -> Result<bool,GpuError> {
+    job := &mut self.requests.asMutSlice()[index];
+    if (job.future == 0) return .Ok(true);
+    info: WGPUFutureWaitInfo = {};
+    info.future.id = job.future;
+    status := unsafe { self.api.wgpuInstanceWaitAny(self.instance,1,&mut info,timeout) };
+    if (status == sys.WGPUWaitStatus_TimedOut) return .Ok(false);
+    if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
+    job.future = 0;
+    return .Ok(true);
+  }
+
+  fn releaseJob(self: &mut Self, index: usize) {
+    if let .Some(job) = self.requests.swapRemove(index) {
+      if (job.serial == 0) self.abandoned--;
+      ptr := job.data.asSlice()[0].handle;
+      if (ptr != nullptr) {
+        unsafe {
+          if (job.kind == .Compute) self.api.wgpuComputePipelineRelease(ptr);
+          else self.api.wgpuRenderPipelineRelease(ptr);
+        }
+      }
+    }
+  }
+
+  fn drainPipelines(self: &mut Self, all: bool) {
+    i := self.requests.len();
+    while (i > 0 && (all || self.abandoned > 0)) {
+      i--;
+      if (!all && self.requests.asSlice()[i].serial != 0) continue;
+      timeout: u64 = all ? ~(u64)0 : 0;
+      if (match self.completePipeline(i,timeout) { .Ok(done) => done, .Err(_) => false }) self.releaseJob(i);
+    }
+  }
+
+  fn request(self: &mut Self, kind: Kind) -> Result<PipelineRequest,GpuError> {
+    self.drainPipelines(false);
+    data := match Vec<Completion>.withCapacity(self.alloc,1) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }
+    };
+    self.generation++;
+    empty: Completion = {};
+    if let .Err(_) = data.push(empty) { return .Err(.Allocation); }
+    id: PipelineRequest = { self.device, self.generation };
+    job: PipelineJob = { .kind = kind, .serial = id.serial, .data = data };
+    if let .Err(_) = self.requests.push(job) { return .Err(.Allocation); }
+    return .Ok(id);
+  }
+
+  pub fn startComputePipeline(self: &mut Self, shader: Handle, entry: str) -> Result<PipelineRequest,GpuError> {
+    desc: WGPUComputePipelineDescriptor = {};
+    desc.compute.shaderModule = try self.get(shader,Kind.Shader);
+    desc.compute.entryPoint = viewOf(entry);
+    callback := match self.library.symbolCStr("velComputePipelineReady\0") {
+      .Some(p) => p, .None => { return .Err(.Incompatible); }
+    };
+    id := try self.request(.Compute);
+    index := self.requests.len()-1;
+    job := &mut self.requests.asMutSlice()[index];
+    cb: sys.WGPUCreateComputePipelineAsyncCallbackInfo = { .mode = sys.WGPUCallbackMode_WaitAnyOnly, .callback = callback };
+    unsafe {
+      cb.userdata1 = (*u8)job.data.asMutSlice().ptr;
+      job.future = self.api.wgpuDeviceCreateComputePipelineAsync(self.device,&desc,&cb);
+    }
+    return .Ok(id);
+  }
+
+  pub fn pollPipeline(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
+    index := self.pipelineSlot(id);
+    if (index == self.requests.len()) return .Err(.InvalidHandle);
+    return self.completePipeline(index,0);
+  }
+
+  pub fn waitPipeline(self: &mut Self, id: PipelineRequest) -> Result<bool,GpuError> {
+    index := self.pipelineSlot(id);
+    if (index == self.requests.len()) return .Err(.InvalidHandle);
+    return self.completePipeline(index,~(u64)0);
+  }
+
+  // Borrow an extra reference on the ordinary device stack. The request
+  // stays reusable across stack resets until the owner releases it.
+  pub fn acquirePipeline(self: &mut Self, id: PipelineRequest) -> Result<Handle,GpuError> {
+    index := self.pipelineSlot(id);
+    if (index == self.requests.len()) return .Err(.InvalidHandle);
+    job := &self.requests.asSlice()[index];
+    if (job.future != 0) return .Err(.InvalidState);
+    answer := &job.data.asSlice()[0];
+    ptr := answer.handle;
+    if (answer.status != sys.WGPUCreatePipelineAsyncStatus_Success || ptr == nullptr) {
+      self.result = *answer;
+      if (answer.status == sys.WGPUCreatePipelineAsyncStatus_ValidationError) return .Err(.Validation);
+      if (answer.status == sys.WGPUCreatePipelineAsyncStatus_CallbackCancelled) return .Err(.DeviceLost);
+      return .Err(.Internal);
+    }
+    kind := job.kind;
+    if (kind == .Compute) {
+      unsafe { self.api.wgpuComputePipelineAddRef(ptr); }
+      release := self.api.wgpuComputePipelineRelease;
+      return self.retain(kind,ptr,release);
+    }
+    unsafe { self.api.wgpuRenderPipelineAddRef(ptr); }
+    release := self.api.wgpuRenderPipelineRelease;
+    return self.retain(kind,ptr,release);
+  }
+
+  pub fn releasePipeline(self: &mut Self, id: PipelineRequest) -> bool {
+    index := self.pipelineSlot(id);
+    if (index == self.requests.len()) return false;
+    if (self.requests.asSlice()[index].future == 0) self.releaseJob(index);
+    else {
+      self.requests.asMutSlice()[index].serial = 0;
+      self.abandoned++;
+      self.drainPipelines(false);
+    }
+    return true;
+  }
+
+  pub fn finishPipeline(self: &mut Self, id: PipelineRequest) -> Result<Handle,GpuError> {
+    if (!try self.pollPipeline(id)) return .Err(.InvalidState);
+    result := self.acquirePipeline(id);
+    self.releasePipeline(id);
+    return result;
+  }
+
   pub fn computePipeline(self: &mut Self, shader: Handle, entry: str) -> Result<Handle,GpuError> {
     desc: WGPUComputePipelineDescriptor = {};
     desc.compute.shaderModule = try self.get(shader,Kind.Shader);
@@ -821,6 +970,18 @@ impl Device {
 
 impl Device {
   pub fn renderPipeline(self: &mut Self, shader: Handle, options: PipelineOptions) -> Result<Handle,GpuError> {
+    return match try self.createPipeline(shader,options,false) {
+      .Immediate(h) => .Ok(h), .Deferred(_) => .Err(.Internal)
+    };
+  }
+
+  pub fn startRenderPipeline(self: &mut Self, shader: Handle, options: PipelineOptions) -> Result<PipelineRequest,GpuError> {
+    return match try self.createPipeline(shader,options,true) {
+      .Deferred(id) => .Ok(id), .Immediate(_) => .Err(.Internal)
+    };
+  }
+
+  fn createPipeline(self: &mut Self, shader: Handle, options: PipelineOptions, deferred: bool) -> Result<BuiltPipeline,GpuError> {
     modulePtr := try self.get(shader,Kind.Shader);
     desc: WGPURenderPipelineDescriptor = {};
     desc.vertex.shaderModule = modulePtr;
@@ -849,9 +1010,23 @@ impl Device {
       .depthCompare = options.reverseZ ? sys.WGPUCompareFunction_Greater : sys.WGPUCompareFunction_Less,
       .stencilReadMask = 0xffffffffU, .stencilWriteMask = 0xffffffffU };
     if (options.depthFormat != 0) desc.depthStencil = unsafe { (*const WGPUDepthStencilState)&depth };
+    if (deferred) {
+      callback := match self.library.symbolCStr("velRenderPipelineReady\0") {
+        .Some(p) => p, .None => { return .Err(.Incompatible); }
+      };
+      id := try self.request(.Pipeline);
+      index := self.requests.len()-1;
+      job := &mut self.requests.asMutSlice()[index];
+      cb: sys.WGPUCreateRenderPipelineAsyncCallbackInfo = { .mode = sys.WGPUCallbackMode_WaitAnyOnly, .callback = callback };
+      unsafe {
+        cb.userdata1 = (*u8)job.data.asMutSlice().ptr;
+        job.future = self.api.wgpuDeviceCreateRenderPipelineAsync(self.device,&desc,&cb);
+      }
+      return .Ok(.Deferred(id));
+    }
     ptr := unsafe { self.api.wgpuDeviceCreateRenderPipeline(self.device,&desc) };
     release := self.api.wgpuRenderPipelineRelease;
-    return self.retain(Kind.Pipeline,ptr,release);
+    return .Ok(.Immediate(try self.retain(Kind.Pipeline,ptr,release)));
   }
 
   pub fn bindGroup(self: &mut Self, pipeline: Handle, bindings: &[Binding]) -> Result<Handle,GpuError> {

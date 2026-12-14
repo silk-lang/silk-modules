@@ -1,4 +1,4 @@
-// Native callbacks receive WGPUStringView by value. The five request callbacks
+// Native callbacks receive WGPUStringView by value. The request callbacks
 // use WaitAnyOnly with a TimedWaitAny instance. Device lifetime callbacks use
 // a separate mailbox whose address remains stable until loss is delivered.
 #include <webgpu/webgpu.h>
@@ -34,6 +34,20 @@ static void device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView 
 static void mapped(WGPUMapAsyncStatus status, WGPUStringView msg, void *out, void *unused) {
     (void)unused;
     complete(out, NULL, status, 0, msg);
+}
+
+// Loaded on the first async pipeline request. These are separate from
+// velInitCallbacks so older bridges can still run synchronous code.
+void velRenderPipelineReady(WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline p,
+                            WGPUStringView msg, void *out, void *unused) {
+    (void)unused;
+    complete(out, p, status, 0, msg);
+}
+
+void velComputePipelineReady(WGPUCreatePipelineAsyncStatus status, WGPUComputePipeline p,
+                             WGPUStringView msg, void *out, void *unused) {
+    (void)unused;
+    complete(out, p, status, 0, msg);
 }
 
 static void popped(WGPUPopErrorScopeStatus status, WGPUErrorType error, WGPUStringView msg, void *out, void *unused) {
