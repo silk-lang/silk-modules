@@ -1,5 +1,5 @@
 // Fontations VARC component evaluation via Silk model/metrics/varc.
-import fonts.varc { Component, Components, Matrix, Varc, MultiItemVariationStore, ConditionList, Condition, Error }
+import fonts.varc { Component, Components, Transform, Matrix, Varc, MultiItemVariationStore, ConditionList, Condition, Error }
 import fonts.variation_store { Coords }
 import fonts.cff_index { Index }
 import fonts.tuple_deltas { Packed }
@@ -14,15 +14,16 @@ fn deltas(store: &MultiItemVariationStore, index: usize, coords: &Coords, values
   stream := match data.deltaSet(index&65535) { .Ok(v) => v, .Err(_) => {return .None;} };
   indices := data.regionIndices();
   if (indices.len != data.regionIndexCount()) return .None;
+  skip: usize = 0;
   for (i: usize = 0; i < indices.len; i++) {
     region := match regions.region(try indices.get(i)) { .Ok(v) => v, .Err(_) => {return .None;} };
-    factor := (f64)region.computeScalarF32(coords.values[..coords.count]);
+    factor := (f64)region.computeScalarF32(coords.values[..coords.count < 64 ? coords.count : 64]);
     // Accumulate full i32 deltas in f64. Adjacent large positive and
     // negative deltas can cancel to a single 2.14 coordinate unit.
-    for (j: usize = 0; j < values.len; j++) {
-      v := try stream.next();
-      values[j] += (f64)v*factor;
-    }
+    if (factor == 0.0) { skip += values.len; continue; }
+    if (skip != 0 && !stream.skip(skip)) return .None;
+    skip = 0;
+    if (!stream.addF64(values,factor)) return .None;
   }
   return .Some(true);
 }
@@ -33,7 +34,7 @@ fn condition(c: &Condition, store: &MultiItemVariationStore, coords: &Coords, de
   kind := c.format;
   if (kind == 1) {
     axis := c.axisIndex();
-    x: i32 = axis < coords.count ? coords.values[axis] : 0;
+    x: i32 = axis < coords.count && axis < 64 ? coords.values[axis] : 0;
     return .Some(x >= c.minValue() && x <= c.maxValue());
   }
   if (kind == 2) {
@@ -42,15 +43,18 @@ fn condition(c: &Condition, store: &MultiItemVariationStore, coords: &Coords, de
     return .Some((f64)c.defaultValue()+change[0] > 0.0);
   }
   for (i: usize = 0; i < c.childCount(); i++) {
-    child := match c.child(i) { .Ok(v) => v, .Err(_) => {return .None;} };
-    matched := try condition(&child,store,coords,depth+1,budget);
+    matched := true;
+    match c.child(i) {
+      .Ok(child) => { matched = try condition(&child,store,coords,depth+1,budget); }
+      .Err(e) => { if (e != Error.NullOffset) return .None; }
+    }
     if (kind == 5) return .Some(!matched);
     if (matched == (kind == 4)) return .Some(matched);
   }
   return .Some(kind == 3);
 }
 
-fn matrix(c: &Component, store: &MultiItemVariationStore, coords: &Coords) -> Option<Matrix> {
+fn varied(c: &Component, store: &MultiItemVariationStore, coords: &Coords) -> Option<Transform> {
   t := c.transform;
   if let .Some(index) = c.transformVariation {
     fields: [9]usize = {16,32,64,256,512,8192,16384,1024,2048};
@@ -75,8 +79,10 @@ fn matrix(c: &Component, store: &MultiItemVariationStore, coords: &Coords) -> Op
     t.cx += v[7];
     t.cy += v[8];
   }
-  return .Some(t.matrix());
+  return .Some(t);
 }
+
+pub enum WalkError { Limit, Malformed }
 
 struct Walk {
   ids: [64]usize, remaining: usize, bounds: Box,
@@ -104,9 +110,33 @@ impl<'a> Outlines<'a> {
     return self.map.len != 0 && coverage(self.map,id) >= 0;
   }
 
-  fn location(self: &Self, c: &Component, coords: &Coords, root: &Coords) -> Option<Coords> {
+  pub fn components(self: &Self, index: usize) -> Option<Components<'a>> {
+    return .Some(Components.new(try self.glyphs.get(index),self.axes));
+  }
+
+  pub fn tupleDeltas(self: &Self, index: usize, coords: &Coords, out: &mut [f64]) -> bool {
+    for (i: usize = 0; i < out.len; i++) out[i] = 0.0;
+    return match deltas(&self.store,index,coords,out) { .Some(_) => true, .None => false };
+  }
+
+  pub fn active(self: &Self, c: &Component, coords: &Coords) -> Option<bool> {
+    if let .Some(k) = c.condition {
+      budget: usize = 65536;
+      match self.conditions.condition(k) {
+        .Ok(cond) => { return condition(&cond,&self.store,coords,0,&mut budget); }
+        .Err(e) => { if (e != Error.NullOffset) return .None; }
+      }
+    }
+    return .Some(true);
+  }
+
+  pub fn transform(self: &Self, c: &Component, coords: &Coords) -> Option<Transform> {
+    return varied(c,&self.store,coords);
+  }
+
+  pub fn location(self: &Self, c: &Component, coords: &Coords, root: &Coords) -> Option<Coords> {
     change := (c.flags&1) == 0 ? *coords : *root;
-    if ((c.flags&3) == 0) return .Some(change);
+    for (i := change.count; i < self.axisCount; i++) change.values[i] = 0;
     change.count = self.axisCount;
     if let .Some(values) = c.axisValues {
       index := try c.axisIndex;
@@ -128,6 +158,37 @@ impl<'a> Outlines<'a> {
     return .Some(change);
   }
 
+  // Check all branches, including components hidden by a condition. The
+  // drawing path only needs a separate walk for inactive subtrees.
+  fn visit(self: &Self, w: &mut Walk, id: usize, index: usize, depth: usize) -> Result<bool,WalkError> {
+    if (depth >= 64 || w.remaining == 0) return .Err(.Limit);
+    w.ids[depth] = id;
+    w.remaining--;
+    components := match self.components(index) { .Some(v) => v, .None => { return .Err(.Malformed); } };
+    while (components.remaining()) {
+      c := match components.next() { .Some(v) => v, .None => { return .Err(.Malformed); } };
+      child := c.glyph == id ? -1 : coverage(self.map,c.glyph);
+      if (child >= 0) {
+        cycle := false;
+        for (i: usize = 0; i < depth; i++) if (w.ids[i] == c.glyph) cycle = true;
+        if (!cycle) {
+          _ := try self.visit(w,c.glyph,(usize)child,depth+1);
+          continue;
+        }
+      }
+      if (w.remaining == 0) return .Err(.Limit);
+      w.remaining--;
+    }
+    return .Ok(true);
+  }
+
+  pub fn measure(self: &Self, id: usize, index: usize, budget: usize) -> Result<usize,WalkError> {
+    w: Walk = {};
+    w.remaining = budget;
+    _ := try self.visit(&mut w,id,index,0);
+    return .Ok(budget-w.remaining);
+  }
+
   fn draw(self: &Self, metrics: &mut GlyphMetrics, w: &mut Walk, id: usize, index: usize,
           coords: &Coords, root: &Coords, transform: Matrix, depth: usize) -> Option<bool> {
     if (depth >= 64 || w.remaining == 0) return .None;
@@ -136,27 +197,28 @@ impl<'a> Outlines<'a> {
     components := Components.new(try self.glyphs.get(index),self.axes);
     while (components.remaining()) {
       c := try components.next();
-      if let .Some(k) = c.condition {
-        budget: usize = 65536;
-        match self.conditions.condition(k) {
-          .Ok(cond) => { if (!(try condition(&cond,&self.store,coords,0,&mut budget))) continue; },
-          .Err(e) => {if (e != Error.NullOffset) return .None;},
-        };
+      active := try self.active(&c,coords);
+      next := *coords;
+      m := transform;
+      if (active) {
+        if ((c.flags&3)!=0) next = try self.location(&c,coords,root);
+        t := try self.transform(&c,coords);
+        m = transform.multiply(t.matrix());
       }
-      next := try self.location(&c,coords,root);
-      m := transform.multiply(try matrix(&c,&self.store,coords));
       child := c.glyph == id ? -1 : coverage(self.map,c.glyph);
       if (child >= 0) {
         cycle := false;
         for (i: usize = 0; i < depth; i++) if (w.ids[i] == c.glyph) cycle = true;
         if (!cycle) {
-          _ := try self.draw(metrics,w,c.glyph,(usize)child,&next,root,m,depth+1);
+          if (active) {
+            _ := try self.draw(metrics,w,c.glyph,(usize)child,&next,root,m,depth+1);
+          } else if (match self.visit(w,c.glyph,(usize)child,depth+1) { .Ok(_) => false, .Err(_) => true }) return .None;
           continue;
         }
       }
       if (w.remaining == 0) return .None;
       w.remaining--;
-      if (child < 0) {
+      if (active && child < 0) {
         points := try metrics.loadPoints(c.glyph,&next);
         for (i: usize = 0; i < points.len; i++) {
           w.bounds.transformedPoint(&m,(f32)points[i].x,(f32)points[i].y);
@@ -167,10 +229,14 @@ impl<'a> Outlines<'a> {
   }
 
   pub fn bounds(self: &Self, metrics: &mut GlyphMetrics, id: usize, coords: &Coords) -> Option<Box> {
+    return self.boundsWithBudget(metrics,id,coords,2048);
+  }
+
+  pub fn boundsWithBudget(self: &Self, metrics: &mut GlyphMetrics, id: usize, coords: &Coords, budget: usize) -> Option<Box> {
     index := coverage(self.map,id);
     if (index < 0 || id >= metrics.global.numGlyphs) return .None;
     w: Walk = {};
-    w.remaining = 2048;
+    w.remaining = budget;
     _ := try self.draw(metrics,&mut w,id,(usize)index,coords,coords,Matrix.identity(),0);
     return .Some(w.bounds);
   }

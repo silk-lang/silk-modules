@@ -13,10 +13,10 @@ import metric_fixtures
 ROOT = Path(__file__).resolve().parents[2]
 
 GROUPS = {
-    'misc_table': ['mathTable'],
     'model': '''tinos materialSymbols mplusVertical negativeVarAdvances verticalCff2 namesOnly amstelvar hvarNames ahem cmap12Font cmap14Font cmapSymbolFont cmap6Font vazirmatn vorgFont
         notoEmoji notoSansJp dmapBatch dmapMappings dmapOnly symbolNotdef macRoman unicodeFormat0
         cmap15Order0 cmap15Order1 cmap15Delta0 cmap15Delta1 dmap15Only'''.split(),
+    'misc_table': ['mathTable'],
     'variation': ['fontVorg', 'fontCubicGlyf', 'fontLinearGradientRectColr1', 'fontVazirmatnVarTrimmed', 'fontGvarUseMyMetrics'],
     'cff': ['notoSerifFont', 'iconsFont', 'cantarellFont', 'notoSerifTable'],
 }
@@ -63,6 +63,11 @@ def fixtures(source):
         if group == 'misc_table':
             def misc(name):
                 return bytes.fromhex(values[name].replace('\\x', ''))
+            for key in values:
+                if key.startswith('varc') and not key.endswith('Font'):
+                    yield 'vm-' + key[4:], ((len(misc(key)).to_bytes(4, 'big') + misc(key) + material)
+                                             if key == 'varcCycle' else misc(key))
+            yield 'vm-Cjk', misc('varcCjkFont')
             yield 'misc-base', misc('hangingScripts') + misc('ideographicScripts') + misc('baseTable')
             yield 'misc-meta', misc('simpleMeta')
             yield 'misc-cpal', metric_fixtures.table(misc('gradientFont'), b'CPAL')
@@ -94,6 +99,7 @@ def fixtures(source):
             for name, font in [('glyfDrawnBounds', 'vazirmatn'), ('cffDrawnBounds', 'notoSansJp'),
                                ('cff2DrawnBounds', 'verticalCff2')]:
                 yield name, raw(font) + raw(name)
+            material = raw('materialSymbols')
             yield 'misc-stat', metric_fixtures.table(raw('vazirmatn'), b'STAT')
             vorg = metric_fixtures.table(raw('vorgFont'), b'VORG')
             yield 'mixedVorg', raw('verticalCff2') + vorg + len(vorg).to_bytes(4, 'big')
