@@ -173,6 +173,21 @@ function smoke() {
   assert.deepEqual(continued.fragments.map(f=>[f.fragmentainer,f.previousForBox,f.nextForBox]),
     [[0,null,1],[1,0,null],[0,null,3],[1,2,null]]);
   const fonts=[{fontSize:10,ascent:8,descent:2,lineGap:0}];
+  const story={kind:'column',frames:[{x:0,y:0,width:10,height:35},{x:30,y:0,width:10,height:35}]};
+  const widow=invoke({fragmentation:story,fonts,...doc(node(null,{fontKey:1}),{parent:0,text:'aa bb cc dd'})}).result;
+  assert.deepEqual(widow.sources[1].rects.map(r=>[r.x,r.y]),[[0,0],[0,10],[30,0],[30,10]]);
+  const inFlow=invoke({fragmentation:columns,fonts,...doc(node(null,{fontKey:1}),node(0,{display:'inline'}),
+    {parent:1,text:'aa'},node(1,{float:'left',width:10,height:50,breakAfter:'column'}),
+    {parent:1,text:'bb'})}).result;
+  assert.deepEqual(inFlow.sources[2].rects,[{x:10,y:0,width:10,height:10}]);
+  assert.deepEqual(inFlow.sources[4].rects,[{x:110,y:0,width:10,height:10}]);
+  const reversed=invoke({fragmentation:{kind:'page',writingMode:'vertical-rl',
+    frames:[{x:0,y:0,width:50,height:30},{x:80,y:0,width:50,height:30}]},
+    ...doc(node(null,{display:'grid',writingMode:'vertical-lr',gridTemplateColumns:[30],gridTemplateRows:[12,18]}),
+    node(0,{writingMode:'vertical-rl',gridRowStart:1,breakBefore:'page'}),
+    node(0,{writingMode:'vertical-rl',gridRowStart:2}))}).result;
+  assert.deepEqual(reversed.sources[1].rects,[{x:118,y:0,width:12,height:30}]);
+  assert.deepEqual(reversed.sources[2].rects,[{x:32,y:0,width:18,height:30}]);
   const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
     {parent:0,text:'\n'},{parent:0,text:' cd'})};
   const lines=invoke(paragraph).result.sources;

@@ -103,8 +103,7 @@ block floats continue independently across frames. Their source break
 requests apply in normal flow. A following formatting context fits into
 the available inline interval or moves below the float. A measured leaf
 without line breaks moves intact and may exceed a fresh frame's height.
-Fixed boxes repeat on pages,
-including blank pages, with dimensions and scrollbars resolved against
+Fixed boxes repeat on pages, including blank pages, with dimensions and scrollbars resolved against
 each page. In a column or region flow with no enclosing page, fixed boxes
 use the viewport once. Absolute boxes can span multiple frames and retain
 their block extent across varying inline sizes. A grid root supports up to 64 explicit
@@ -112,8 +111,16 @@ fixed-height rows, suppression of gutters at frame boundaries, breaks
 shared across each row and absolute items spanning frames. At different
 inline sizes the grid can resolve fractional columns again while preserving
 auto-repeat placement. The output reports source rectangles and linked box
-fragments. Inline text reflow across frames, complex positioned
-inline content and oversized grid rows remain unsupported.
+fragments. If a vertical grid and its enclosing pages have opposite block
+directions, row placement and edge breaks follow the enclosing flow.
+
+Paginated paragraphs fit lines to each frame and check widow and orphan
+counts before committing positions. Inline floats can split the paragraph
+at a source break while their remaining height continues independently.
+Inline containers, atomic children and absolute anchors have separate
+source rectangles. The adapter supports fixed-width positioned paragraphs
+and simple block interruptions. Arbitrarily nested positioned content
+and oversized grid rows remain unsupported.
 
 Update steps can replace a viewport,
 replace a whole style or scroll offset via `set`, and apply structural `ops`
@@ -136,9 +143,10 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 932 of 1,027 upstream spec and browser inputs.
-All 932 restore the same geometry after a hide, viewport change, restore and
-resize cycle. Of the 710 spec cases, 634 match and 76 are
+The current native adapter accepts 961 of 1,027 upstream spec and browser inputs.
+All 961 restore the same geometry after a hide, viewport change, restore and
+resize cycle. All 202 spec inputs containing a fragmentation descriptor match.
+Of the 710 spec cases, 663 match and 47 are
 unsupported. Live Chromium comparisons match 297 of 317 fixtures, differ for
 one and exclude 19. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine

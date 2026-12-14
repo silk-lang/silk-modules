@@ -149,6 +149,17 @@ and returns intrinsic widths and the unwrapped height. Call
 coordinates. Resize by repeating `layout` on the same storage. Measure
 again after changing input units, metrics or whitespace policy.
 
+To fit one line at a time, call
+`profile.fit(units, start, first, forced, width, origin, containing)`.
+The last three arguments give the available width, offset within the line
+and containing width for percentage indentation. The returned `InlineFit`
+contains a half-open unit range, the line height and whether the line
+ends with a hard break. Fitting leaves source fragments untouched.
+Commit the fit with `profile.place(units, fit, x, y, last)`, or retry at
+a different width. For the next fit, pass `fit.end` as the start,
+`false` for the paragraph start and `fit.forced` for the hard-break flag.
+See [line_pages.vel](harness/line_pages.vel) for a paginated example.
+
 Profiles support hanging and per-line indentation, explicit breaks,
 preserved spaces, tabs, alignment and inter-word or inter-character
 justification. A fixed-size `Atomic` unit uses its supplied height as
