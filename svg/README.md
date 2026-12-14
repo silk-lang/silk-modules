@@ -168,6 +168,8 @@ vel task render svg both
 
 [Workload preparation](bench_workloads.vel) accepts a JSON manifest, cache directory, explicit fetch flag, workload selection and [runner](bench_runner.vel). For local measurements, use `Native` with `invoke` for bounded output, a deadline, protocol validation and process wall time. [Protocol helpers](bench_protocol.vel) also parse measurement flags, compute medians, find Callgrind Ir counts and compare compatible JSON reports.
 
+[Image workloads](bench_images.vel) generate 22 SVG files across nested viewports, sampling, orientation, grayscale PNG and baseline JPEG. Native JPEG generation requires `cjpeg`. Tests supply a deterministic valid JPEG through the runner interface.
+
 ## Sources
 
 Adapted from [silk-lang/modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib), especially `svg/modules/src/{used_geometry,used_paints,vector_path}.silk`, `graphics/modules/geometry/src/{numeric,svg,shapes,arcs}.silk`, `graphics/modules/vector/src/paint.silk` and `svg/src/bench_geometry.silk`. The XML reader and scanline backend are Vel implementations. The layer and filter ports also draw on `svg/modules/filters/src` and `graphics/modules/vector/src/{filter,layer}.silk`. Text layout and geometry draw on `svg/modules/text/src/{layout,lines,areas,on_path,paths}.silk` and `svg/modules/src/used_text.silk`. Fixtures come from `svg/modules/tests/fixtures`. The [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) files are copied from the original SVG library.
