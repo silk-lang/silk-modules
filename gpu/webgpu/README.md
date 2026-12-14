@@ -131,7 +131,12 @@ For other native window systems, `waylandSurface(display,surface)`,
 `metalSurface(layer)` and `win32Surface(hwnd,instance)` accept borrowed
 host handles. Keep these objects alive through device shutdown.
 [The optional window demo](../../window/bridge/README.md) shows dispatch
-based on the native surface kind. Only Xlib presentation has been exercised.
+based on the native surface kind. Xlib presentation uses Xvfb and SwiftShader
+in the Linux tests. Wayland presentation uses Weston and Mesa lavapipe.
+SwiftShader can call an unresolved inline protocol function when querying
+Wayland surface support. The adapter reports `Incompatible` on Linux if
+SwiftShader is selected for Wayland and the process cannot provide
+`wl_display_get_registry`.
 
 ## Compute passes
 

@@ -21,7 +21,7 @@ def run(*cmd, **kwargs):
 
 
 @contextmanager
-def wayland_display():
+def wayland_display(width=400, height=300):
     # Keep both the compositor and its clients off the desktop's socket.
     with tempfile.TemporaryDirectory(prefix='vel-wl-') as runtime:
         env = dict(os.environ, XDG_RUNTIME_DIR=runtime, WAYLAND_DISPLAY='test-west',
@@ -30,8 +30,8 @@ def wayland_display():
         env.pop('WAYLAND_SOCKET', None)
         # Match the smoke window's requested width in the fullscreen kiosk shell.
         server = subprocess.Popen([os.environ.get('WESTON','weston'), '-B', 'headless',
-            '-S', env['WAYLAND_DISPLAY'], '-i', '0', '--no-config', '--width=400',
-            '--height=300', '--shell=kiosk-shell.so'], env=env)
+            '-S', env['WAYLAND_DISPLAY'], '-i', '0', '--no-config', f'--width={width}',
+            f'--height={height}', '--shell=kiosk-shell.so'], env=env)
         try:
             socket = Path(runtime) / env['WAYLAND_DISPLAY']
             deadline = time.monotonic() + 10
@@ -86,7 +86,14 @@ def linux(demo, wayland, portal):
             run(*smoke[:-1],HERE/'.vel-cache/out/typed-tests',env=env,cwd=HERE,timeout=20)
             if demo:
                 run(VEL,'build','--target','platform_window','--backend='+backend,'-O2',cwd=HERE)
-                run(HERE/'.vel-cache/out/platform_window',env=env,cwd=HERE,timeout=20)
+                if wayland:
+                    # Kiosk windows may not grow beyond the configured output.
+                    # The GPU demo starts at 800x600 and resizes to 640x480.
+                    with wayland_display(800, 600) as window:
+                        window.update(VEL_WINDOW_SMOKE='1', LD_LIBRARY_PATH=env['LD_LIBRARY_PATH'])
+                        run(HERE/'.vel-cache/out/platform_window',env=window,cwd=HERE,timeout=20)
+                else:
+                    run(HERE/'.vel-cache/out/platform_window',env=env,cwd=HERE,timeout=20)
             print('Wayland smoke passed' if wayland else ('X11 portal smoke passed' if portal else 'X11 smoke passed'),backend)
 
 
@@ -120,11 +127,11 @@ def macos(hardware):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target',choices=('linux','demo','wayland','portal','windows','apple-objects','appkit'))
+    parser.add_argument('target',choices=('linux','demo','wayland','wayland-demo','portal','windows','apple-objects','appkit'))
     args = parser.parse_args()
     (OUT/'native').mkdir(parents=True,exist_ok=True)
-    if args.target in ('linux','demo','wayland','portal'):
-        linux(args.target == 'demo', args.target == 'wayland', args.target == 'portal')
+    if args.target in ('linux','demo','wayland','wayland-demo','portal'):
+        linux(args.target in ('demo','wayland-demo'), args.target in ('wayland','wayland-demo'), args.target == 'portal')
     elif args.target == 'windows':
         windows()
     else:

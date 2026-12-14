@@ -14,7 +14,7 @@ until `closeWindow`. `nextEvent(timeout)` polls at zero, waits indefinitely
 for a negative timeout, or waits up to the supplied seconds. It decodes
 all 34 event variants and copies text and path payloads before the next
 poll. Retain the allocator for their lifetimes. Frame requests coalesce.
-Release all GPU surfaces before closing the windows they reference.
+Release the GPU surfaces and their devices before closing the windows they reference.
 
 [lib.vel](lib.vel) provides typed window, surface, IME, menu, rich clipboard
 and desktop APIs. The unsafe `raw` module exposes 59 cross-platform and
@@ -57,6 +57,7 @@ python3 window/bridge/check.py linux
 python3 window/bridge/check.py wayland
 python3 window/bridge/check.py portal
 python3 window/bridge/check.py demo
+VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)" python3 window/bridge/check.py wayland-demo
 ```
 
 The Linux smoke runs on an isolated Xvfb display with a deterministic
@@ -77,6 +78,15 @@ name, request IDs and percent-decoded paths. This requires
 `weston`, `dbus-daemon`, `python3-dbus` and `python3-gi`. Both checks
 passed on Direct and LLVM with Weston 14.0.2 and Xvfb respectively.
 
+The `wayland-demo` check also selects an adapter for the window's native
+surface, presents three Vulkan frames and resizes from 800×600 to 640×480.
+It uses a second private Weston output large enough for both window sizes.
+On Linux x86-64 the command above uses the [pinned Mesa lavapipe
+driver](../../gpu/bench/lavapipe.sh). Chromium's SwiftShader requires
+inline Wayland protocol functions that ordinary Linux builds omit from the
+shared library. The WebGPU adapter reports `Incompatible` on that combination.
+Use Mesa for this check.
+
 Use `VEL`, `CC`, `CFLAGS`, `WINDOW_LIBS` and `XVFB` or `WESTON` for alternative tool or
 header/library locations. The Linux check builds
 `build/window/native/libvelwindow.so`. To run interactively afterwards:
@@ -89,7 +99,7 @@ LD_LIBRARY_PATH=../../build/window/native vel run --target platform_window --bac
 Move the mouse to adjust the clear color and IME caret, press Space
 to animate, or use Ctrl+O and Ctrl+S to open file dialogs. Text,
 composition and dialog results are logged. The supplied demo target
-loads the Linux Vulkan build of Dawn. The other native surface
+loads the Linux Vulkan build of Dawn. The Metal and Win32 surface
 constructors have not been tested with their platform runtimes.
 
 ## Windows and macOS
