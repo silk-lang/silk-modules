@@ -35,6 +35,18 @@ def fixtures(source):
         raise ValueError(f'expected ten standalone kerning tables, found {count}')
 
 
+def varc_fixtures(source):
+    """Pair the source VARC fonts with Fontations' independent drawing results."""
+    root = source/'modules/parse/src'
+    def values(path):
+        return dict(re.findall(r'pub fn (\w+)\(\).*?return b"([^"]+)"', path.read_text(), re.S))
+    fonts = values(root/'generated_misc_table_fixtures.silk')
+    bounds = values(root/'generated_model_fixtures.silk')
+    for name in ('Cjk', 'Conditionals', 'Static', 'DeltaPrecision'):
+        glyphs = bounds['varc' + name.removeprefix('Delta') + 'DrawnBounds']
+        yield name, bytes.fromhex(fonts['varc' + name + 'Font'].replace('\\x', '')), bytes.fromhex(glyphs.replace('\\x', ''))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='Silk lib/fonts directory')
@@ -47,6 +59,12 @@ def main():
         for name, data in fixtures(args.source):
             (work/name).write_bytes(data)
             inputs.append((name, work/name))
+        varc = []
+        for name, data, bounds in varc_fixtures(args.source):
+            font, reference = work/name, work/(name + '.bounds')
+            font.write_bytes(data)
+            reference.write_bytes(bounds)
+            varc.append((name, font, reference))
         for backend in ('direct', 'llvm') if args.backend == 'both' else (args.backend,):
             exe = work/backend
             subprocess.run([args.vel, '--root', '.', f'--backend={backend}', '-O3', '-o', exe,
@@ -54,7 +72,9 @@ def main():
             subprocess.run([exe], check=True)
             for name, path in inputs:
                 subprocess.run([exe, name, path], check=True)
-            print(backend, 'passed glyph sources, metrics, outlines, feature variations, morx and kerning')
+            for case in varc:
+                subprocess.run([exe, *case], check=True)
+            print(backend, 'passed glyph sources, metrics, outlines, feature variations, morx, kerning and VARC')
 
 
 if __name__ == '__main__':
