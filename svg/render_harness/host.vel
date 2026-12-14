@@ -1,0 +1,151 @@
+// Local file resources and view selection for the native SVG harness.
+import std.collections { Vec, ByteBuf }
+import std.xml { XmlDoc, XmlError }
+import std.mem.allocator { AllocRef }
+import std.text { eq, findByte, startsWith, trimAscii }
+import std.path
+import std.fs
+import svg.render_harness.options { Parsed }
+import svg.xml { Tag, get }
+import svg.resources { AssetStore }
+import svg.shapes { viewBox, aspectRatio, transform }
+import css.scan
+
+fn digit(c: u8) -> u8 {
+  if (c >= '0' && c <= '9') return c-'0';
+  if (c >= 'a' && c <= 'f') return c-'a'+10;
+  if (c >= 'A' && c <= 'F') return c-'A'+10;
+  return 255;
+}
+
+pub fn decode(a: AllocRef, source: str) -> Option<ByteBuf> {
+  out := ByteBuf.new(a);
+  for (i: usize = 0; i < source.len; i++) {
+    c := source[i];
+    if (c == '%') {
+      if (i+2 >= source.len) return .None;
+      hi := digit(source[i+1]);
+      lo := digit(source[i+2]);
+      if (hi > 15 || lo > 15) return .None;
+      c = (hi << 4) | lo;
+      i += 2;
+    }
+    if (c == 0) return .None;
+    match out.push(c) { .Ok(_) => {}, .Err(_) => { return .None; } };
+  }
+  return .Some(out);
+}
+
+fn resource(a: AllocRef, base: str, root: str, url: str, budget: usize) -> Option<ByteBuf> {
+  if (url.len == 0 || url.len > 8192 || startsWith(url,"//")) return .None;
+  decoded := match decode(a,url) { .Some(v) => v, .None => { return .None; } };
+  rel := decoded.asStr();
+  for (i: usize = 0; i < rel.len; i++) if (rel[i] == 58 || rel[i] == 92) return .None;
+  joined := match path.join(a,base,rel) { .Ok(v) => v, .Err(_) => { return .None; } };
+  canonical := match path.canonicalize(a,joined.asStr()) { .Ok(v) => v, .Err(_) => { return .None; } };
+  file := canonical.asStr();
+  if (!path.hasPrefixPath(file,root)) return .None;
+  stat := match fs.stat(a,file) { .Ok(v) => v, .Err(_) => { return .None; } };
+  if (!stat.isFile || stat.size > 16777216 || stat.size > (u64)budget) return .None;
+  return match fs.readFile(a,file) { .Ok(v) => .Some(v), .Err(_) => .None };
+}
+
+pub fn collect(a: AllocRef, args: &[str], opts: &Parsed, tags: &[Tag], store: &mut AssetStore) -> bool {
+  if (opts.secure()) return true;
+  input := match path.canonicalize(a,args[opts.input]) { .Ok(v) => v, .Err(_) => { return false; } };
+  base := path.parent(input.asStr());
+  root := match path.canonicalize(a,opts.resourcesDir == args.len ? base : args[opts.resourcesDir]) {
+    .Ok(v) => v, .Err(_) => { return false; },
+  };
+  budget: usize = 33554432;
+  count: usize = 0;
+  for (i: usize = 0; i < tags.len; i++) {
+    name := tags[i].name;
+    if (!eq(name,"image") && !eq(name,"feImage") && !eq(name,"use")) continue;
+    attrs := tags[i].attrs;
+    url := get(attrs,"href");
+    if (url.len == 0) url = get(attrs,"xlink:href");
+    url = trimAscii(url);
+    if (url.len == 0 || url[0] == 35 || startsWith(url,"data:") || store.lookup(url).len > 0) continue;
+    if (count++ >= 256) return false;
+    key := match findByte(url,35,0) { .Some(v) => url[..v], .None => url };
+    file := match findByte(key,63,0) { .Some(v) => key[..v], .None => key };
+    data := match resource(a,base,root.asStr(),file,budget) { .Some(v) => v, .None => { continue; } };
+    if (data.len() > budget) return false;
+    budget -= data.len();
+    match store.registerAsset(key,data.asBytes(),"") { .Ok(_) => {}, .Err(_) => { return false; } };
+  }
+  return true;
+}
+
+struct View { box: str, aspect: str, matrix: str }
+
+fn parseView(s: str) -> Option<View> {
+  if (s.len < 10 || !startsWith(s,"svgView(") || s[s.len-1] != 41) return .None;
+  body := s[8..s.len-1];
+  seen: [5]bool = {};
+  view: View = {};
+  i: usize = 0;
+  while (i < body.len) {
+    end := scan.nameEnd(body,i);
+    if (end == body.len || body[end] != 40) return .None;
+    name := body[i..end];
+    param := scan.segment(body,end+1,41,41,false);
+    if (!param.valid || param.end >= body.len) return .None;
+    arg := body[end+1..param.contentEnd];
+    k: usize = 0;
+    if (eq(name,"viewBox")) {
+      match viewBox(arg) { .Some(_) => { view.box = arg; }, .None => { return .None; } };
+    } else if (eq(name,"preserveAspectRatio")) {
+      k = 1;
+      match aspectRatio(arg) { .Some(_) => { view.aspect = arg; }, .None => { return .None; } };
+    } else if (eq(name,"transform")) {
+      k = 2;
+      match transform(arg) { .Some(_) => { view.matrix = arg; }, .None => { return .None; } };
+    } else if (eq(name,"zoomAndPan") && (eq(arg,"disable") || eq(arg,"magnify"))) k = 3;
+    else if (eq(name,"viewTarget") && arg.len > 0) k = 4;
+    else return .None;
+    if (seen[k]) return .None;
+    seen[k] = true;
+    i = param.end+1;
+    if (i == body.len) break;
+    if (body[i] != 59 || i+1 == body.len) return .None;
+    i++;
+  }
+  return .Some(view);
+}
+
+pub fn select(a: AllocRef, tree: &mut XmlDoc, fragment: str) -> Result<bool,XmlError> {
+  if (fragment.len == 0) return .Ok(false);
+  view: View = {};
+  if (startsWith(fragment,"svgView(")) {
+    view = match parseView(fragment) { .Some(v) => v, .None => { return .Ok(false); } };
+  } else {
+    for (i: usize = 0; i < tree.nodeCount(); i++) {
+      if (tree.kind(i) != .Element) continue;
+      id := match tree.attribute(i,"id") { .Some(v) => v, .None => { continue; } };
+      if (!eq(id,fragment)) continue;
+      if (!eq(tree.localName(i),"view")) return .Ok(true);
+      // A setAttribute can grow the string pool. Copy the requested
+      // view values to independent storage before changing the root.
+      ns := tree.namespaceUri(i);
+      if (ns.len != 0 && !eq(ns,"http://www.w3.org/2000/svg")) return .Ok(false);
+      box := match tree.attribute(i,"viewBox") { .Some(v) => v, .None => "" };
+      aspect := match tree.attribute(i,"preserveAspectRatio") { .Some(v) => v, .None => "" };
+      copied := match ByteBuf.fromStr(a,box) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+      ratio := match ByteBuf.fromStr(a,aspect) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+      match viewBox(copied.asStr()) {
+        .Some(_) => { try tree.setAttribute(0,"viewBox",copied.asStr()); }, .None => {},
+      };
+      match aspectRatio(ratio.asStr()) {
+        .Some(_) => { try tree.setAttribute(0,"preserveAspectRatio",ratio.asStr()); }, .None => {},
+      };
+      return .Ok(true);
+    }
+    return .Ok(false);
+  }
+  if (view.box.len > 0) try tree.setAttribute(0,"viewBox",view.box);
+  if (view.aspect.len > 0) try tree.setAttribute(0,"preserveAspectRatio",view.aspect);
+  if (view.matrix.len > 0) try tree.setAttribute(0,"transform",view.matrix);
+  return .Ok(false);
+}

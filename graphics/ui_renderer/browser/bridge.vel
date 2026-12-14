@@ -1,0 +1,167 @@
+// Device-independent half of the two-output sample ABI. The host retains
+// snapshots of the streams while WebGPU works. No borrowed pointers survive
+// a call into Wasm. One live sample is allowed per instance.
+import graphics
+import graphics.instances as pack
+import graphics.ui_scene { NO_MASK }
+import fonts.wasm.host { send, read }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.mem.layout { AllocError }
+import std.num { f32FromBits }
+import std.wasm.memory
+
+static token: u32 = 0;
+static active: bool = false;
+static complete: bool = false;
+static width: u32 = 0;
+static height: u32 = 0;
+static swapRed: bool = false;
+
+fn layers(a: AllocRef,scene: &graphics.Scene,packed: &pack.Instances,screen: graphics.Bounds) -> Result<bool,AllocError> {
+  // 60 layer uniform words, 28 adjustment words and host metadata.
+  data := Vec<f32>.new(a);
+  try data.pushRepeated(0,scene.layerCount()*100);
+  for (i: u32 = 0; i < scene.layerCount(); i++) {
+    info := scene.layerInfo(i);
+    span := packed.layers.asSlice()[i];
+    d := data.asMutSlice()[i*100..i*100+100];
+    d[88] = f32FromBits((u32)span.start);
+    d[89] = f32FromBits((u32)span.end);
+    d[90] = f32FromBits(info.maskLayer);
+    d[91] = info.effects.blur;
+    d[92] = info.effects.backdropBlur;
+    d[93] = info.effects.shadowBlur;
+    if (i == 0) continue;
+    // The parent places the layer. Its contents can have an additional scroll.
+    dx := span.dx;
+    dy := span.dy;
+    if (info.scrolling) {
+      pos := scene.scrollPosition(info.scroll.node);
+      dx -= info.scroll.x.at(pos.x);
+      dy -= info.scroll.y.at(pos.y);
+    }
+    mask := info.mask.moved(dx,dy);
+    box := info.bounds.moved(dx,dy);
+    reach := screen.intersect(box.intersect(mask.bounds).pixels());
+    pack.bounds(d,96,reach);
+    mode := info.isolation.blend;
+    d[0] = f32FromBits(mode == .Normal && !(info.effects.backdropBlur > 0) ? 2 : 0);
+    d[1] = f32FromBits((u32)mode);
+    opacity := info.isolation.opacity;
+    d[2] = f32FromBits(opacity >= 1 ? 255 : (u32)(opacity*255+0.5));
+    pack.bounds(d,32,mask.bounds);
+    pack.radii(d,36,mask.radii);
+    d[30] = f32FromBits(mask.radii.rounded() ? 1 : 0);
+    if (info.transformed) {
+      t := match graphics.inverse(info.transform) { .Some(inv) => inv, .None => { d[98] = 0; continue; }, };
+      d[12] = (f32)t.xx; d[13] = (f32)t.xy; d[14] = (f32)t.dx + dx - (f32)t.xx*dx - (f32)t.xy*dy;
+      d[16] = (f32)t.yx; d[17] = (f32)t.yy; d[18] = (f32)t.dy + dy - (f32)t.yx*dx - (f32)t.yy*dy;
+      d[22] = 1;
+      pack.bounds(d,24,screen);
+      d[28] = f32FromBits(1);
+    }
+    if (info.maskLayer != NO_MASK) d[29] = f32FromBits(1);
+    e := &info.effects;
+    if (e.backdropBlur > 0) {
+      if (info.maskLayer != NO_MASK) return .Ok(false);
+      d[3] = f32FromBits(1);
+      pack.bounds(d,4,e.clip.moved(dx,dy));
+      pack.radii(d,52,e.radii);
+    }
+    if (e.hasColor) {
+      for (j: usize = 0; j < 4; j++) {
+        for (k: usize = 0; k < 4; k++) d[60+j*4+k] = (f32)e.color.v[j*5+k];
+        d[76+j] = (f32)e.color.v[j*5+4];
+      }
+      d[86] = f32FromBits(1);
+    }
+    if ((e.shadow&255) != 0) {
+      pack.color(d,80,e.shadow);
+      d[84] = f32FromBits((u32)e.shadowX);
+      d[85] = f32FromBits((u32)e.shadowY);
+    }
+  }
+  send(6,data.asSlice());
+  return .Ok(true);
+}
+fn reverse(c: u32) -> u32 {
+  return (c>>24)|((c>>8)&65280)|((c&65280)<<8)|(c<<24);
+}
+
+pub fn start(a: AllocRef,scene: &graphics.Scene,w: u32,h: u32,bgra: bool,clear: u32,
+    textures: &[graphics.SceneTexture]) -> Result<u32,AllocError> {
+  if (active || !scene.finished() || w == 0 || h == 0 || w > 16384 || h > 16384 || h > 67108864/w) return .Ok(0);
+  packed := try pack.Instances.make(a);
+  if (!try packed.build(scene)) return .Ok(0);
+  if (!try layers(a,scene,&packed,graphics.Bounds.rect(0,0,(f32)w,(f32)h))) return .Ok(0);
+  size: [2]u32 = {w,h};
+  config: [2]u32 = {bgra ? 1 : 0,graphics.premultiply(clear)};
+  send(0,size);
+  send(4,config);
+  send(5,packed.commands.asSlice());
+  for (i: u32 = 0; i < 11; i++) {
+    stream := packed.words(i);
+    if (stream.len != 0) send(16+i,stream);
+  }
+  for (i: usize = 0; i < textures.len; i++) {
+    t := textures[i];
+    if (t.width == 0 || t.pixels.len == 0 || t.pixels.len%t.width != 0) return .Ok(0);
+    descriptor: [3]u32 = {(u32)t.texture,(u32)t.width,(u32)(t.pixels.len/t.width)};
+    send(7,descriptor);
+    send(8,t.pixels);
+  }
+  cpu := Vec<u32>.new(a);
+  try cpu.pushRepeated(graphics.premultiply(clear),w*h);
+  if (!try graphics.drawScene(a,scene,w,cpu.asMutSlice(),textures)) return .Ok(0);
+  pixels := cpu.asMutSlice();
+  for (i: usize = 0; i < pixels.len; i++) pixels[i] = reverse(pixels[i]);
+  send(2,cpu.asSlice());
+  unsafe {
+  token = token == 4294967295U ? 1 : token+1;
+  width = w;
+  height = h;
+  swapRed = bgra;
+  active = true;
+  complete = false;
+  }
+  return .Ok(token);
+}
+
+// The host calls poll on completion of mapAsync with slot zero holding the
+// mapped GPU bytes. Convert padded device rows to tightly packed RGBA8.
+fn finish(a: AllocRef) -> Result<i32,AllocError> {
+  row := width*4;
+  stride := (row+255)&~255U;
+  mapped := try read(a,0,stride*height);
+  data := mapped.asMutSlice();
+  for (y: usize = 0; y < height; y++) {
+    src := y*stride;
+    dst := y*row;
+    if (swapRed) {
+      for (x: usize = 0; x < row; x += 4) {
+        red := data[src+x+2];
+        blue := data[src+x];
+        data[dst+x] = red;
+        data[dst+x+1] = data[src+x+1];
+        data[dst+x+2] = blue;
+        data[dst+x+3] = data[src+x+3];
+      }
+    } else if (src != dst) {
+      unsafe { _ := __builtin_memmove((*void)&mut data[dst],(*const void)&data[src],row); }
+    }
+  }
+  send(1,data[..row*height]);
+  unsafe { complete = true; }
+  return .Ok(1);
+}
+pub fn poll(id: u32) -> i32 {
+  if (!active || id != token) return -1;
+  if (complete) return 1;
+  sys := SystemAllocator.new();
+  return match finish(AllocRef.from(&mut sys)) { .Ok(n) => n, .Err(_) => -1 };
+}
+pub fn dispose(id: u32) {
+  if (id == token) unsafe { active = false; }
+}

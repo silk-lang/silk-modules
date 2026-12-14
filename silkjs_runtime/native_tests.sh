@@ -53,6 +53,11 @@ for backend in direct llvm; do
     diff -u "$work/expected" "$work/result"
     "$exe" "$work/combined.cjs" > "$work/result"
     diff -u "$work/combined" "$work/result"
+    if [ -n "${SILKJS_RUNTIME_TESTS:-}" ]; then
+      python3 ../silkjs_inspector/tests.py "$exe" --upstream "$SILKJS_RUNTIME_TESTS"
+    else
+      python3 ../silkjs_inspector/tests.py "$exe"
+    fi
     sh typescript_tests.sh "$exe"
     python3 ../silkjs_amaro/tests.py "$exe"
     echo "Native runtime passed $backend -O$level"

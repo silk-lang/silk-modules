@@ -41,6 +41,7 @@ export class JsHost {
       calls.op(op, id === NONE ? NONE : this.slot(id));
       this.touch();
     };
+    const icons = new Map();
     this.ui = {
       create: (id, kind, node) => {
         if (this.slots.has(id)) throw new TypeError('Node already exists');
@@ -117,6 +118,16 @@ export class JsHost {
         this.setCSS(node?._sheets.filter(s => !s.disabled).map(s => s._text).join('\n') || '');
       },
       fontFamily: (id, families) => this.families.set(id, String(families)),
+      defineIcon: (id, markup) => {
+        const xml = String(markup);
+        const svg = /<svg\s[^>]*xmlns=/.test(xml) ? xml : xml.replace('<svg','<svg xmlns="http://www.w3.org/2000/svg"');
+        icons.set(id,'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+      },
+      release: id => icons.delete(id),
+      source: (id, key) => {
+        if (key && !icons.has(key)) throw new RangeError('Undefined SVG icon');
+        this.loadImage({nodeId:id}, key ? icons.get(key) : '');
+      },
       imageSource: (node, src) => this.loadImage(node, src),
       imageDecode: node => this.nodes.get(node.nodeId).image.decode(),
       canvasContext: (node, type, options) => this.context(node, type, options),
@@ -124,6 +135,25 @@ export class JsHost {
       canvasBlob: (node, fn) => this.surface(node).toBlob(fn),
       canvas2dLoad: () => ({context:(node,options) => this.context(node,'2d',options)}),
       gpuLoad: () => globalThis.navigator?.gpu ? {context: node => this.context(node, 'webgpu')} : null,
+      pageGlobals: () => {
+        if (this.page) return this.page;
+        const page = { __ui:this.ui, __velUI:this.native, console, performance, localStorage, sessionStorage };
+        for (const key of ['setTimeout','setInterval','clearTimeout','clearInterval','queueMicrotask','requestAnimationFrame',
+          'cancelAnimationFrame','atob','btoa','fetch','matchMedia','structuredClone','reportError']) {
+          if (globalThis[key]) page[key] = globalThis[key].bind(globalThis);
+        }
+        for (const key of ['Promise','Intl','Symbol','URL','URLSearchParams','Map','Set','Array','Object','RegExp','String','Number','BigInt','Uint8Array',
+          'Blob','File','FormData','TextEncoder','TextDecoder','Request','Response','Headers','AbortController',
+          'AbortSignal','ReadableStream','WritableStream','TransformStream','MessageChannel','MessagePort',
+          'WebSocket','Worker','WebAssembly','EventTarget','Event','CustomEvent','DOMException','Error','JSON','crypto','indexedDB','devicePixelRatio']) {
+          page[key] = globalThis[key];
+        }
+        page.globalThis = page;
+        page.navigator = {language:navigator.language,languages:navigator.languages,userAgent:navigator.userAgent,
+          clipboard:navigator.clipboard, hardwareConcurrency:navigator.hardwareConcurrency, gpu:navigator.gpu};
+        this.page = page;
+        return page;
+      },
       log: (level, value) => (level >= 3 ? console.error : level === 2 ? console.warn : console.log)(value),
       now: () => performance.now(),
       memoryUsage: () => this.guest?.memory.buffer.byteLength ?? 0,

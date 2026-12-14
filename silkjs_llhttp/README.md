@@ -19,3 +19,7 @@ Tests cover split frames, trailers, pipelining, empty fields, parser errors,
 reentrant callbacks and cleanup. The [combined CLI](../silkjs_native/)
 also tests callbacks calling another native service. Socket management
 and Node's high-level request and response objects remain separate work.
+
+Use `vel run --target portable` for the same checks against the
+[Vel HTTP/1 implementation](../silkjs_http/). The `bench` and `bench-vel`
+targets exercise both implementations on the same 500,000-message stream.

@@ -1,0 +1,55 @@
+// Run with the npm workspace core on an isolated X11 window.
+import assert from 'node:assert/strict';
+import { createBox, Image, mount, getComputedStyle, elementFromPoint, ResizeObserver, IntersectionObserver } from '@silkui/core';
+const first=createBox({height:40,width:80,opacity:0.5});
+const last=createBox({height:40,width:80});
+const list=createBox({width:100,height:40,overflow:'auto'},first,last);
+const root=mount(createBox({width:300,height:200},list));
+list.className='items';
+first.className='item';
+last.className='item';
+assert(first.matches('.item:first-child'));
+assert.equal(first.closest('.items'),list);
+assert.equal(root.querySelector('.item'),first);
+assert.deepEqual(list.querySelectorAll(':scope > .item'),[first,last]);
+assert.throws(()=>list.querySelector('..invalid'),{name:'SyntaxError'});
+const png=Buffer.alloc(__ui.pngEncode(1,1,new Uint8Array([30,60,90,255])));
+__ui.pngTake(png);
+const source='data:image/png;base64,'+png.toString('base64');
+const image=new Image(source);
+const copy=new Image(source);
+await Promise.all([image.decode(),copy.decode()]);
+assert.equal(image.naturalWidth,1);
+assert.deepEqual(Array.from(copy._readPixels().data),[30,60,90,255]);
+image.src=''; copy.src='';
+assert.equal(list.offsetWidth,100);
+assert.equal(list.scrollHeight,80);
+assert.equal(first.getBoundingClientRect().height,40);
+assert.equal(last.getClientRects()[0].y,40);
+assert.equal(elementFromPoint(10,10),first);
+assert.equal(getComputedStyle(first).opacity,'0.5');
+const widths=[], ratios=[];
+const resize=new ResizeObserver(entries=>widths.push(entries[0].borderBoxSize[0].inlineSize));
+const intersection=new IntersectionObserver(entries=>ratios.push(entries[0].intersectionRatio),{root:list,threshold:[0,0.5,1]});
+resize.observe(first);
+intersection.observe(first);
+requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  first.style.set({width:90,opacity:0.25});
+  assert.equal(first.offsetWidth,90);
+  assert.equal(getComputedStyle(first).opacity,'0.25');
+  list.scrollBy(0,20);
+  assert.equal(list.scrollTop,20);
+  requestAnimationFrame(()=>{
+    last.scrollIntoView({block:'end'});
+    assert.equal(list.scrollTop,40);
+    assert.equal(elementFromPoint(10,10),last);
+    requestAnimationFrame(()=>{
+      assert.deepEqual(widths,[80,90]);
+      assert.deepEqual(ratios,[1,0.5,0]);
+      resize.disconnect();
+      intersection.disconnect();
+      console.log('npm image decode, selectors, geometry, scroll, hit testing and observers passed');
+      desktop.quit();
+    });
+  });
+}));

@@ -12,6 +12,11 @@ vel task check loom both
 vel task bench loom both
 ```
 
+The [SilkUI guide apps](guide/README.md) include Album, Pad, Dice, Search,
+Swatches, Hello, Board, Focus, Stopwatch and the bare tree examples.
+The [guide generator](guide/README.md#live-chapters-and-static-guide) builds the original 34 routes, browser demos and 18 screenshots. Selected
+apps also run in native X11 windows or as a display-free PNG snapshot.
+
 ## Building a view
 
 ```vel
@@ -90,9 +95,9 @@ Register responses with `subs.port(name, token)`. On completion the host calls `
 
 [The window host](host.vel) requires the package build for the `window` dependency. Call `Host.make` with a driver, window ID and initial content size. Mount the model with the same time origin as the platform. For each event, call `headless` or `native`. The host filters window IDs and delivers resizes, scale changes, focus, appearance, menu actions, file drags and close requests. It advances timers and animation subscriptions on frame ticks and requests further frames while either remains active. A close subscription intercepts the request. The application owns the queue and closes the window when the returned `WindowTurn.close` is true.
 
-When `WindowTurn.frame` is true on X11, `host.present` renders SilkUI paint styles into a caller-owned pixel buffer and presents it. Supply styles indexed by node ID, including any text masks. The headless adapter services clipboard requests and IME placement. Native clipboard transfer, IME placement, dialogs, asynchronous engine threads and automatic conversion from HTML views to retained mutations remain open. Timers currently use frame cadence.
+When `WindowTurn.frame` is true on X11, `host.present` renders SilkUI paint styles into a caller-owned pixel buffer and presents it. Supply styles indexed by node ID, including any text masks. Both adapters service clipboard requests and position the input method at the focused field. X11 updates the input context when its bounds or activation change. Dialogs, asynchronous engine threads and automatic conversion from HTML views to retained mutations remain open. Timers currently use frame cadence.
 
-Run the [window tests](host_tests.vel) from the repository root. The optional X11 test needs an unobscured disposable 24-bit X server such as Xvfb on the selected display. It reads back both the button and backdrop pixels.
+Run the [window tests](host_tests.vel) from the repository root. The optional X11 test needs an unobscured disposable 24-bit X server such as Xvfb on the selected display. It reads back both the button and backdrop pixels, then exercises paste and cut with Japanese text.
 
 ```sh
 vel run --target loom-host-tests --backend=direct
@@ -100,9 +105,22 @@ vel run --target loom-host-tests --backend=llvm
 LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
 ```
 
+## Managed native images
+
+Use [`loom.images`](images.vel) or the `loomImages` package alias. `Images.make(sync)` accepts a thread-safe allocator that must outlive the queue. Enqueue a resource ID with `file` or `url` for PNG and JPEG, or use `fileIcon` and `urlIcon` with a square SVG size. Call `poll()` in the host loop while `pending()` is true. When it returns true a resource changed state. Assign a loaded `image(id)` directly to a SilkUI paint style. The pixels are borrowed until the next queue mutation. [Native Album](guide/native/album.vel) shares the same pixels between thumbnails and the full-size view.
+
+Up to two workers run concurrently. Cancellation, replacement and release invalidate in-flight results. A replacement keeps the old pixels visible until a successful decode. `release(id)` frees them immediately. Missing files, transport errors, HTTP status failures, malformed data, oversized resources and worker startup failures have distinct errors. The queue caps encoded input at 16 MiB and decoded images at 16,777,216 pixels. HTTP uses 15-second I/O timeouts and up to five same-origin redirects. For HTTPS import [`loom.images_https`](images_https.vel), assign `images.secure = images_https.get` and link with `-lssl -lcrypto`. Standard library DNS and in-progress I/O can delay worker shutdown. A cancelled worker checks for cancellation before decoding and its result is discarded. Automatic GPU tile release, shared worker pools and web-font requests remain open.
+
+```sh
+vel run --target loom-images-tests --backend=direct -O3
+vel run --target loom-images-tests --backend=llvm -O3
+```
+
+[The tests](images_tests.vel) use the guide assets and a temporary loopback HTTP listener. They cover cancellation before and after starting work, release followed by immediate reuse of the same ID, malformed inputs, startup and shutdown, redirect handling and a missing HTTP image.
+
 ## Multiple windows
 
-[The Mirror application](mirror.vel) drives two windows from one model. Each `loom.host.Window` keeps its own SilkUI dispatcher, geometry and `loom.tree.Surface`. Calling `window.feed` temporarily switches the host to that surface and restores the main window even on error. Mark the secondary surface dirty after updating the model through the main window. The [headless tests](mirror_tests.vel) exercise independent focus, updating the count in both directions, all three close paths and reopening.
+[The Mirror application](mirror.vel) drives two windows from one model. Each `loom.host.Window` keeps its own SilkUI dispatcher, geometry and `loom.tree.Surface`. Capture each root with `host.display()` or `window.display()` and pass their values to [`DisplayMetrics.syncSnapshot`](display.vel). Unknown roots have scale one, and updating a root leaves all others unchanged. Calling `window.feed` temporarily switches the host to that surface and restores the main window even on error. Mark the secondary surface dirty after updating the model through the main window. The [headless tests](mirror_tests.vel) exercise independent focus, updating the count in both directions, all three close paths and reopening.
 
 Run the [native example](mirror_app.vel) from the repository root on X11. The second command opens the secondary window through the UI, checks that the first button changes, and compares every pixel of the primary window against the CPU render. Use an unobscured disposable 24-bit X server for this check.
 
@@ -149,7 +167,7 @@ the gallery or `node browser_tests.cjs` to check the upstream scenes.
 The [optional native package](examples/native/README.md) runs the same
 models in X11 using WebGPU or CPU rendering. It includes real window
 readbacks, interaction tests, a display-free scene benchmark and a
-comparison against all four upstream Gallery PNGs.
+comparison against all four upstream Gallery PNGs. The same package includes the [native navigation Reader](examples/native/reader.vel) with cancellable background loads, push transitions and a Share sheet.
 
 For terminal emulation, see the optional [Ghostty packages](../ghostty/README.md)
 and [Loom adapter](ghostty.vel). They include the native PTY and X11 demo,

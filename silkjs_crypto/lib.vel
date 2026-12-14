@@ -1,0 +1,256 @@
+// Per-VM crypto host. All digest state is stored inline and can be copied
+// without replaying prior input. No external library is required.
+import scrypt
+pub import adapter { HOST, read, integer, fail, binary }
+pub import bootstrap { MEMBERS, SOURCE }
+import silkjs { NativeHost, NativeCall, VM, Value, undefined, number }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.crypto.digest { Algorithm, Hasher, equal }
+import std.crypto.hmac { Hmac }
+import std.crypto.hkdf
+import std.crypto.pbkdf2
+import std.crypto.sha3 { Shake }
+import compat
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.random
+import std.text { eq, eqIgnoreAsciiCase }
+
+enum Method { Fixed(Algorithm), Compat(compat.Kind), Xof128, Xof256, Unknown }
+
+fn lookup(name: str) -> Method {
+  if (eqIgnoreAsciiCase(name,"RSA-SHA256") || eqIgnoreAsciiCase(name,"sha256") || eqIgnoreAsciiCase(name,"sha-256")) return .Fixed(.Sha256);
+  if (eqIgnoreAsciiCase(name,"sha384") || eqIgnoreAsciiCase(name,"sha-384")) return .Fixed(.Sha384);
+  if (eqIgnoreAsciiCase(name,"sha512") || eqIgnoreAsciiCase(name,"sha-512")) return .Fixed(.Sha512);
+  if (eqIgnoreAsciiCase(name,"sha224") || eqIgnoreAsciiCase(name,"sha-224")) return .Fixed(.Sha224);
+  if (eqIgnoreAsciiCase(name,"sha512-224")) return .Fixed(.Sha512_224);
+  if (eqIgnoreAsciiCase(name,"sha512-256")) return .Fixed(.Sha512_256);
+  if (eqIgnoreAsciiCase(name,"sha3-224")) return .Fixed(.Sha3_224);
+  if (eqIgnoreAsciiCase(name,"sha3-256")) return .Fixed(.Sha3_256);
+  if (eqIgnoreAsciiCase(name,"sha3-384")) return .Fixed(.Sha3_384);
+  if (eqIgnoreAsciiCase(name,"sha3-512")) return .Fixed(.Sha3_512);
+  if (eqIgnoreAsciiCase(name,"blake2b512")) return .Fixed(.Blake2b512);
+  if (eqIgnoreAsciiCase(name,"blake2s256")) return .Fixed(.Blake2s256);
+  if (eqIgnoreAsciiCase(name,"md5")) return .Compat(.Md5Only);
+  if (eqIgnoreAsciiCase(name,"sha1") || eqIgnoreAsciiCase(name,"sha-1") || eqIgnoreAsciiCase(name,"dss1")) return .Compat(.Sha1Only);
+  if (eqIgnoreAsciiCase(name,"shake128") || eqIgnoreAsciiCase(name,"shake-128")) return .Xof128;
+  if (eqIgnoreAsciiCase(name,"shake256") || eqIgnoreAsciiCase(name,"shake-256")) return .Xof256;
+  if (eqIgnoreAsciiCase(name,"md5-sha1")) return .Compat(.Pair);
+  if (eqIgnoreAsciiCase(name,"ripemd160") || eqIgnoreAsciiCase(name,"rmd160")) return .Compat(.Ripemd);
+  if (eqIgnoreAsciiCase(name,"sm3")) return .Compat(.Sm3);
+  return .Unknown;
+}
+fn size(method: Method) -> usize {
+  return match method {
+    .Fixed(alg) => alg.digestLength(), .Compat(kind) => kind.size(),
+    .Xof128 => 16, .Xof256 => 32, .Unknown => 0,
+  };
+}
+
+enum State { Hash(Hasher), Mac(Hmac), Extra(compat.Hash), ExtraMac(compat.Mac), Xof(Shake, usize) }
+
+fn start(method: Method, mac: bool, key: str) -> Option<State> {
+  if (mac) {
+    if let .Fixed(algorithm) = method { return .Some(State.Mac(Hmac.new(algorithm,key))); }
+    if let .Compat(kind) = method { return .Some(State.ExtraMac(compat.Mac.new(kind,key))); }
+    return .None;
+  }
+  return match method {
+    .Fixed(alg) => .Some(State.Hash(Hasher.new(alg))),
+    .Compat(kind) => .Some(State.Extra(compat.Hash.new(kind))),
+    .Xof128 => .Some(State.Xof(Shake.new(.Shake128),16)),
+    .Xof256 => .Some(State.Xof(Shake.new(.Shake256),32)),
+    .Unknown => .None,
+  };
+}
+
+fn update(state: &mut State, bytes: &[u8]) {
+  match state {
+    .Hash(s) => { s.update(bytes); },
+    .Mac(s) => { s.update(bytes); },
+    .Extra(s) => { s.update(bytes); },
+    .ExtraMac(s) => { s.update(bytes); },
+    .Xof(s, _) => { s.update(bytes); },
+  }
+}
+
+fn finish(state: &mut State, out: &mut ByteBuf, length: i32) -> Result<bool,AllocError> {
+  match state {
+    .Hash(s) => { h := s.finish(); return out.pushBytes(h.asBytes()); },
+    .Mac(s) => { h := s.finish(); return out.pushBytes(h.asBytes()); },
+    .Extra(s) => { h := s.finish(); return out.pushBytes(h.bytes[..h.length]); },
+    .ExtraMac(s) => { h := s.finish(); return out.pushBytes(h.bytes[..h.length]); },
+    .Xof(s,n) => {
+      try out.pushRepeated(0, length < 0 ? *n : (usize)length);
+      s.finishInto(out.asMutBytes());
+      return .Ok(true);
+    },
+  }
+}
+
+pub owned struct Crypto {
+  a: AllocRef,
+  handles: HashMap<i32,State>,
+  next: i32,
+}
+impl Crypto {
+  pub fn make(a: AllocRef) -> Self {
+    service: Self = { a, HashMap<i32,State>.new(a), 0 };
+    return service;
+  }
+  pub fn openHandles(self: &Self) -> usize { return self.handles.len(); }
+  fn retain(self: &mut Self, vm: &mut VM, state: State) -> Result<Value,AllocError> {
+    if (self.next == 2147483647) return fail (vm, "Too many handles");
+    self.next++;
+    try self.handles.insert(self.next, state);
+    return .Ok(number((f64)self.next));
+  }
+  fn stream(self: &mut Self, vm: &mut VM, operation: Value, id: i32, input: Value, backing: Value) -> Result<Value,AllocError> {
+    op := vm.asText(operation);
+    if (eq(op,"close")) {
+      if let .None = self.handles.remove(&id) { return fail (vm, "Unknown digest handle"); }
+      return .Ok(undefined());
+    }
+    out := ByteBuf.new(self.a);
+    state := match self.handles.getMut(&id) {
+      .Some(v) => v, .None => { return fail (vm, "Unknown digest handle"); },
+    };
+    mac := match *state { .Mac(_) => true, .ExtraMac(_) => true, _ => false };
+    if (mac != (eq(op,"hmacFinal") || eq(op,"hmacUpdate"))) return fail (vm, "Incorrect digest handle type");
+    if (eq(op,"hashCopy")) {
+      duplicate := *state;
+      return self.retain(vm,duplicate);
+    }
+    if (eq(op,"hashUpdate") || eq(op,"hmacUpdate")) {
+      if (vm.hasBytes(input)) update(state,vm.bytes(input));
+      else if (input.tag == .String) update(state,vm.asText(input));
+      else {
+        if (!(try read(vm,input,&mut out))) return fail (vm, "Digest update failed");
+        update(state,out.asStr());
+      }
+      return .Ok(undefined());
+    }
+    result := finish(state,&mut out,integer(input,-1));
+    _ := self.handles.remove(&id);
+    try result;
+    return binary(vm,out,backing);
+  }
+}
+
+fn derive(a: AllocRef, vm: &VM, op: str, args: Value, out: &mut ByteBuf) -> Result<bool,AllocError> {
+  extract := eq(op,"hkdf");
+  n := integer(vm.valueAt(args,extract ? 4 : 3),-1);
+  if (n < 0) return .Ok(false);
+  method := lookup(vm.asText(vm.valueAt(args,extract ? 0 : 4)));
+  if (size(method) == 0) return .Ok(false);
+  key := ByteBuf.new(a);
+  salt := ByteBuf.new(a);
+  if (!(try read(vm,vm.valueAt(args,extract ? 1 : 0),&mut key)) ||
+      !(try read(vm,vm.valueAt(args,extract ? 2 : 1),&mut salt))) return .Ok(false);
+  if (extract) {
+    if ((usize)n > 255 * size(method)) return .Ok(false);
+    info := ByteBuf.new(a);
+    if (!(try read(vm,vm.valueAt(args,3),&mut info))) return .Ok(false);
+    if (n == 0) return .Ok(true);
+    try out.pushRepeated(0,(usize)n);
+    if let .Compat(kind) = method {
+      compat.hkdf(kind,key.asBytes(),salt.asBytes(),info.asBytes(),out.asMutBytes());
+      return .Ok(true);
+    }
+    algorithm := match method { .Fixed(v) => v, _ => { return .Ok(false); }, };
+    return .Ok(match hkdf.derive(algorithm,salt.asBytes(),key.asBytes(),info.asBytes(),out.asMutBytes()) {
+      .Ok(_) => true, .Err(_) => false,
+    });
+  }
+  rounds := integer(vm.valueAt(args,2),-1);
+  if (rounds <= 0) return .Ok(false);
+  if (n == 0) return .Ok(true);
+  try out.pushRepeated(0,(usize)n);
+  if let .Compat(kind) = method {
+    compat.pbkdf(kind,key.asBytes(),salt.asBytes(),(u32)rounds,out.asMutBytes());
+    return .Ok(true);
+  }
+  algorithm := match method { .Fixed(v) => v, _ => { return .Ok(false); }, };
+  return .Ok(match pbkdf2.derive(algorithm,key.asBytes(),salt.asBytes(),(u32)rounds,out.asMutBytes()) {
+    .Ok(_) => true, .Err(_) => false,
+  });
+}
+
+impl NativeHost for Crypto {
+  fn call(self: &mut Self, vm: &mut VM, call: NativeCall) -> Result<Value,AllocError> {
+    if (call.count == 0) return vm.string("Vel");
+    operation := call.arg(vm,0);
+    op := vm.asText(operation);
+    values := call.arg(vm,1);
+    backing := call.arg(vm,2);
+    if (values.tag != .Array) return fail (vm, "Expected argument array");
+    first := vm.valueAt(values,0);
+    second := vm.valueAt(values,1);
+    if (eq(op,"hashCopy") || eq(op,"hashUpdate") || eq(op,"hashFinal") ||
+        eq(op,"hmacFinal") || eq(op,"hmacUpdate") || eq(op,"close"))
+      return self.stream(vm,operation,integer(first,-1),second,backing);
+    out := ByteBuf.new(self.a);
+    if (eq(op,"providerAvailable")) {
+      kind := vm.asText(first);
+      name := vm.asText(second);
+      ok := (eq(kind,"digest") && size(lookup(name)) > 0) ||
+        (eq(kind,"mac") && eqIgnoreAsciiCase(name,"hmac")) ||
+        (eq(kind,"kdf") && (eqIgnoreAsciiCase(name,"pbkdf2") || eqIgnoreAsciiCase(name,"hkdf") || eqIgnoreAsciiCase(name,"scrypt")));
+      return .Ok(number(ok ? 1.0 : 0.0));
+    }
+    if (eq(op,"random")) {
+      len := integer(first,-1);
+      if (len < 0) return fail (vm, "Invalid random length");
+      try out.pushRepeated(0,(usize)len);
+      if let .Err(_) = random.fillBytes(out.asMutBytes()) { return fail (vm, "Random generation failed"); }
+      return binary(vm,out,backing);
+    }
+    if (eq(op,"equal")) {
+      rhs := ByteBuf.new(self.a);
+      if (!(try read(vm,first,&mut out)) || !(try read(vm,second,&mut rhs)) || out.len() != rhs.len())
+        return fail (vm, "Expected equal byte lengths");
+      return .Ok(number(equal(out.asBytes(),rhs.asBytes()) ? 1.0 : 0.0));
+    }
+    if (eq(op,"scrypt")) {
+      len := integer(vm.valueAt(values,2),-1);
+      key := ByteBuf.new(self.a);
+      salt := ByteBuf.new(self.a);
+      if (len < 0 || !(try read(vm,first,&mut key)) || !(try read(vm,second,&mut salt))) return fail (vm, "Derivation failed");
+      try out.pushRepeated(0,(usize)len);
+      if (!(try scrypt.derive(self.a,key.asBytes(),salt.asBytes(),integer(vm.valueAt(values,3),-1),
+          integer(vm.valueAt(values,4),-1),integer(vm.valueAt(values,5),-1),integer(vm.valueAt(values,6),-1),out.asMutBytes())))
+        return fail (vm, "Derivation failed");
+      return binary(vm,out,backing);
+    }
+    if (eq(op,"hkdf") || eq(op,"pbkdf2")) {
+      if (!(try derive(self.a,vm,op,values,&mut out))) return fail (vm, "Derivation failed");
+      return binary(vm,out,backing);
+    }
+    create := eq(op,"hmacCreate") || eq(op,"hashCreate");
+    mac := eq(op,"hmac") || eq(op,"hmacCreate");
+    if (!create && !mac && !eq(op,"digest") && !eq(op,"hashSize")) return fail (vm, "Unknown crypto operation");
+    method := lookup(vm.asText(first));
+    if (size(method) == 0) return fail (vm, "Unknown digest");
+    if (eq(op,"hashSize")) return .Ok(number((f64)size(method)));
+    key := ByteBuf.new(self.a);
+    if (mac && !(try read(vm,second,&mut key))) return fail (vm, "Invalid key");
+    state := match start(method,mac,key.asStr()) {
+      .Some(v) => v, .None => { return fail (vm, "Digest initialization failed"); },
+    };
+    if (create) return self.retain(vm,state);
+    input := mac ? vm.valueAt(values,2) : second;
+    if (vm.hasBytes(input)) update(&mut state,vm.bytes(input));
+    else if (input.tag == .String) update(&mut state,vm.asText(input));
+    else {
+      data := ByteBuf.new(self.a);
+      if (!(try read(vm,input,&mut data))) return fail (vm, "Invalid digest input");
+      update(&mut state,data.asStr());
+    }
+    xof := !mac && integer(vm.valueAt(values,3),0) == 1;
+    length := xof ? integer(vm.valueAt(values,2),-1) : -1;
+    if (xof && length < 0) return fail (vm, "Invalid output length");
+    try finish(&mut state,&mut out,length);
+    return binary(vm,out,backing);
+  }
+}

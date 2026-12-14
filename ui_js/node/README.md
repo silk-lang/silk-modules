@@ -32,9 +32,13 @@ through the host. A malformed sheet fails before replacing live styles.
 For numeric npm nodes the bridge merges incremental declarations by look.
 A restyle pass can share selector matches between plain siblings when no
 selector needs structural information. Structural selectors currently use
-bounded scratch space for 512 peers, 1,024 attributes and 64 path elements.
+bounded scratch space for 1,088 peers, 1,023 attributes and 64 path elements.
 See [the application launcher](../app/) for stamp reloads and a native
 provider with a worker thread.
+
+## Retained reads
+
+A platform with a current tree can handle operations 145 and 146 by flushing pending mutations, completing layout and calling `retainedQuery`. Install [the JS adapter](retained.mjs) before loading the UI module. Use its returned invalidation function after platform-driven input or viewport changes. It caches boxes for one revision, switches from individual to bulk reads on the fourth distinct box and reuses computed declarations across pure scrolling. The [window](window/) and [benchmark](../bench/) hosts use this path. The default headless host keeps its snapshot implementation.
 
 ## Images and Canvas 2D
 
@@ -54,3 +58,17 @@ Vel maps the image read-only and validates the upstream `SILKUIBI` envelope, lit
 The tests run the original network fixture against an ephemeral loopback HTTP and WebSocket server from source, when writing a new cache, and with a required cache hit. They exercise streaming, abort, binary echo, crypto, timers and a worker without UI access. Four scripts compare the resulting native trees against SilkJS. Other checks cover selection, terminal input, scrolling, observer callbacks, CSSOM, media changes, clipboard items, PNG round trips, native exceptions and truncated frames.
 
 The original Node prelude, clipboard implementation, network fixtures and demo script come from `silk-ui/modules/js`. The bridge uses the parent package's port of `@silkui/core`. Node runs in a separate process. Caches cross the pipe into V8. The headless clipboard is local to the application. PNG encoding and color-managed PNG and JPEG decoding use the synchronous codec fallback with premultiplied pixel storage. Low-alpha values can lose precision. The default host is headless. It has no external URL launcher, GPU device, native worker pool, inspector integration or development restart supervisor. The upstream GPU getter returns undefined when no device API is enabled. No equivalent upstream binary was available for a performance comparison.
+
+## WebView
+
+The [default backend](../../ui_webview/) uses the Vel headless implementation. It records commands, navigation and input, reports title, focus and history, and returns white RGBA screenshots sized from the current Vel layout. The [Node fixture](fixtures/webviews.mjs) exercises these behaviors, including a resize and rejected page operations. Shell operations 40–44 go through `WireViews`. Command 45 quits after the current turn. Events use length-prefixed UTF-8 fields and binary RGBA data on the pipe. A screenshot is limited to 16 MiB including framing.
+
+For browser-backed checks add `--chromium-webviews`. This [optional adapter](chromium.mjs) needs existing Playwright and Chromium installations. Set `PLAYWRIGHT_MODULE` for a custom module path and `PLAYWRIGHT_CHROMIUM_EXECUTABLE` for a browser other than `/usr/bin/chromium`. After [preparing the pinned npm workspace](../packages/README.md), run the check from this directory.
+
+```sh
+sh check-webviews.sh
+```
+
+[The script](check-webviews.sh) builds both Vel backends with allocation checks, then runs the upstream `examples/webview-check/app.js` with its npm core (`--npm-core`) and with the embedded core. It verifies script evaluation, the page agent's snapshot, filling and clicking with real input, search, PNG screenshot decoding in Vel, favicon delivery, failed navigation, data clearing and exit.
+
+Chromium runs offscreen with offline contexts. It has no desktop overlay or developer tools UI. Use trusted local app content. The adapter handles inline HTML and data URLs. Network loads fail. It serializes commands, tracks shell-initiated history, checks the document title and icon after actions, and counts simple case-insensitive matches in visible text. It does not continuously monitor DOM mutations, intercept all page-initiated navigation or reproduce every browser find option. Zoom sets CSS zoom. Profiles last while views are open. Clearing affects cookies and accessible local storage, session storage and Cache Storage in open documents. Close all views or quit when done.

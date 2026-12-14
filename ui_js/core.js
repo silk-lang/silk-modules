@@ -5,6 +5,7 @@ const native = globalThis.__velUI;
 const nodes = [];
 let nextId = 0;
 let root = null;
+let scopedSheets = false;
 let focused = null;
 const kinds = "pointerdown pointerup click pointermove pointerenter pointerleave wheel keydown keyup focus blur input scroll layout pointercancel gotpointercapture lostpointercapture load error transitionrun transitionstart transitionend transitioncancel animationstart animationiteration animationend animationcancel selectionchange pointerover pointerout touchstart touchmove touchend touchcancel copy cut paste beforeinput closerequest navigate".split(" ");
 const noBubble = "pointerenter pointerleave focus blur scroll layout load error".split(" ");
@@ -287,8 +288,9 @@ export class Node {
   scrollBy(x, y) { this.scrollTo(this.scrollLeft + x, this.scrollTop + y); }
   scrollIntoView(options) { scrollInto(this, options, false); }
   scrollIntoViewIfNeeded() { scrollInto(this, null, true); }
-  get adoptedStyleSheets() { return this._sheets; }
+  get adoptedStyleSheets() { scopedSheets = true; return this._sheets; }
   set adoptedStyleSheets(value) {
+    scopedSheets = true;
     this._sheets = value;
     if (root && this.isConnected) refresh();
   }
@@ -428,7 +430,7 @@ export function createNode(kind) {
 }
 export function createSvgElement(tag) { return new Node(0, tag); }
 export function createImage(src, style) { const image = new Node(3, "img"); image.setAttribute("src", src); image.style.set(style); return image; }
-export function mount(node) { host.root(node._id); root = node; if (node.adoptedStyleSheets.length) refresh(); return node; }
+export function mount(node) { host.root(node._id); root = node; if (scopedSheets) refresh(); return node; }
 
 if (typeof globalThis.innerWidth !== "number") globalThis.innerWidth = 1024;
 if (typeof globalThis.innerHeight !== "number") globalThis.innerHeight = 768;
@@ -556,7 +558,10 @@ export function elementsFromPoint(x, y) {
   while (hits.length) result.push(hits.pop());
   return result;
 }
-export function elementFromPoint(x, y) { return elementsFromPoint(x,y)[0] || null; }
+export function elementFromPoint(x, y) {
+  if (host.hitTestAt) return host.hitTestAt(x,y);
+  return elementsFromPoint(x,y)[0] || null;
+}
 
 export function activeElement() { return focused; }
 let observers = [];

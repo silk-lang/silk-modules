@@ -48,6 +48,8 @@ function clipboard(host) {
   };
 }
 
+import { installRetainedReads } from '../retained.mjs';
+let invalidate;
 let finished=false;
 const desktop={
   setTitle:title=>{send(135,title);},
@@ -61,6 +63,7 @@ const desktop={
   readPixel:(x,y)=>rpc(138,pair(x,y)).readUInt32LE(),
 };
 function install() {
+  invalidate=installRetainedReads();
   globalThis.desktop=desktop;
   globalThis.close=()=>desktop.quit();
   __ui.quit=desktop.quit;
@@ -73,6 +76,7 @@ function poll() {
   do {
     const [w,h,closed,rows]=JSON.parse(rpc(next).toString());
     next=0;
+    if (rows.length || w!==innerWidth || h!==innerHeight) invalidate();
     if (w!==innerWidth || h!==innerHeight) {
       globalThis.innerWidth=w;
       globalThis.innerHeight=h;

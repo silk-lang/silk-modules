@@ -1,0 +1,41 @@
+# In-process SilkJS inspector
+
+This package implements part of the [SilkJS inspector at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/inspector). The [native CLI](../silkjs_runtime/native.vel) registers `node:inspector`, `node:inspector/promises` and a limited `node:vm` API, including their bare names. The default CLI does not register these extensions.
+
+Use only trusted scripts. Expressions execute in the application VM with access to the host's available globals and capabilities. The context API supplies bindings to expressions and functions. It offers no isolation from the application or operating system. There is no network listener. Calling `url()` returns undefined and `open()` and `waitForDebugger()` throw ERR_INSPECTOR_NOT_ACTIVE.
+
+## Using a session
+
+After [preparing the native libraries](../silkjs_native/), run from this directory.
+
+~~~sh
+(cd ../silkjs_runtime && vel build --target silkjs-native --backend=direct -O3)
+exe=../silkjs_runtime/.vel-cache/out/silkjs-native
+"$exe" --input-type=module -e '
+  import { Session } from "node:inspector/promises"
+  const session = new Session()
+  session.connect()
+  const response = await session.post("Runtime.evaluate", { expression: "21 * 2" })
+  console.log(response.result.value)
+  session.disconnect()
+'
+python3 tests.py "$exe" --upstream ../../modules/silkjs/modules/runtime/tests
+~~~
+
+For embedding, add the three `Builtin` records in [native.vel](../silkjs_runtime/native.vel) to the array passed to `Runtime.buildWithBuiltins`. Initialize one `Inspector.make(allocator)` per runtime. Include `{ inspector.HOST, &mut instance }` among the extensions on every turn. The [provider](lib.vel) depends on the Vel JS engine and standard library. The [JS bindings](bootstrap.vel) use the runtime's EventEmitter, collections, promises and Buffer implementations. No additional compiler link flags are required. The optional URL regular-expression test needs PCRE2-8.
+
+## Supported behavior
+
+- Callback and promise sessions support connection, disconnection, command validation, session-local object IDs, pending promise cancellation, named notifications and `inspectorNotification`. Calls through `inspector.console` forward to the ordinary console and emit `Runtime.consoleAPICalled`.
+- Runtime commands include enable, disable, evaluate, callFunctionOn, awaitPromise, getProperties, releaseObject and releaseObjectGroup. The provider reports special numeric values, BigInt, exceptions and object previews. Property inspection reads own descriptors and skips proxy targets. By-value serialization rejects cycles and accessors.
+- The [compiler](../silkjs/bytecode.vel) emits pause markers only for scripts compiled with debugging enabled. The [VM](../silkjs/runtime.vel) snapshots initialized local slots without running getters. During a pause, listeners can inspect the top frame and evaluate expressions against its local snapshot. Pauses resume synchronously after listeners return. The [session example](session.mjs) covers a direct debugger statement, nested requests, repeated stops, disable and disconnection.
+- Debugger commands cover enable, disable, getScriptSource, evaluateOnCallFrame, resume, pause requests, setting and removing breakpoints, skipping pauses and disabling breakpoints. Source metadata includes SHA-256, UTF-16 locations and per-binding context IDs. Entry scripts and ESM modules support explicit debugger statements. Dynamically bound Script and compileFunction bodies also expose expression and return statement locations for unconditional URL, URL-regex, hash and script-ID breakpoints.
+- The VM module supports Script, createContext, isContext, runInThisContext, runInContext and compileFunction. Creating cached data returns a Buffer identifying an in-memory cache of compiled closures. Restoring a matching script can reuse the compiled closure. Unknown handles and mismatched sources are rejected. Cached data is not a portable bytecode format.
+
+## Scope and tests
+
+The runtime retains loaded script text, compiled debugger expressions, contexts and code caches until VM teardown. Session handles can be released independently. Each script binding observes a snapshot of ordinary data properties from its context. Contexts share the global environment. Independent realms, persistence of context assignments, full statement bodies in a context, writeback to paused locals and live scope-chain traversal are incomplete. Restricted evaluation rejects many expressions including calls, member reads, assignments and updates. It is a conservative compatibility check and cannot provide a security guarantee.
+
+Other gaps include the remote CDP transport, inspector CLI startup flags, execution suspension across turns, stepping, conditional breakpoints, async stack traces, worker routing, CPU and heap profiling, automatic console interception and the remaining CDP domains. Generated CommonJS factories and shared runtime bootstrap functions have no independent source records.
+
+[tests.py](tests.py) verifies the SHA-256 digest of each supplied upstream fixture. It adapts inspector-smoke.cjs by removing the worker import, worker-only code and worker routing assertions. All other main-thread assertions remain, covering context publication, cache restoration, five breakpoint bindings and nested evaluation in a paused function. For inspector-builtin-source-smoke.cjs the test loads twenty supported ESM wrappers instead of requiring unavailable modules and constructing URLSearchParams. It retains the original minimum script count and source checks. Without `--upstream` the local session test runs alone. The native CLI matrix accepts `SILKJS_RUNTIME_TESTS` to include both adaptations.

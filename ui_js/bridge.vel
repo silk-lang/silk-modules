@@ -126,6 +126,27 @@ fn applyOne<'a>(tree: &mut silkui.Tree<'a>, vm: &'a VM, rec: Record, styles: &mu
   return tree.setBehavior(id, b);
 }
 
+// Absolute and fixed roots have the viewport as their containing block.
+// Preserve percentage insets so resizing reuses the same style.
+fn sizeRoot(tree: &mut silkui.Tree) {
+  id := tree.root();
+  box := match tree.view(id) { .Some(n) => n.style, .None => { return; } };
+  if (box.position != .Absolute && box.position != .Fixed) return;
+  inset := box.inset;
+  changed := false;
+  if (box.width.kind == .Auto && inset.left.kind != .Auto && inset.right.kind != .Auto) {
+    box.width = layout.Dimension.calc(-inset.left.pixels-inset.right.pixels,
+      1-inset.left.fraction-inset.right.fraction);
+    changed = true;
+  }
+  if (box.height.kind == .Auto && inset.top.kind != .Auto && inset.bottom.kind != .Auto) {
+    box.height = layout.Dimension.calc(-inset.top.pixels-inset.bottom.pixels,
+      1-inset.top.fraction-inset.bottom.fraction);
+    changed = true;
+  }
+  if (changed) { _ := tree.setStyle(id,box); }
+}
+
 pub owned struct Bridge {
   a: AllocRef,
   records: Vec<Record>,
@@ -154,6 +175,22 @@ impl Bridge {
   }
 
   pub fn len(self: &Self) -> usize { return self.records.len(); }
+
+  // The replay log and live nodes hold VM references outside script reach.
+  // Call between turns only. Include every additional host value in extra,
+  // including values whose strings are borrowed by an external subsystem.
+  pub unsafe fn collect(self: &Self, vm: &mut VM, extra: &[Value]) -> Result<bool,AllocError> {
+    roots := Vec<Value>.new(self.a);
+    try roots.reserve(self.nodes.len() + self.records.len()*2 + extra.len);
+    try roots.pushSlice(self.nodes.asSlice());
+    try roots.pushSlice(extra);
+    for (i: usize = 0; i < self.records.len(); i++) {
+      r := self.records.asSlice()[i];
+      try roots.push(r.x);
+      try roots.push(r.y);
+    }
+    return vm.collect(roots.asSlice());
+  }
 
   // Consult recorded attributes on demand without building a second index.
   pub fn attributeValue<'a>(self: &Self, vm: &'a VM, id: u32, name: str) -> Option<str<'a>> {
@@ -187,8 +224,46 @@ impl Bridge {
         return .Some(failure);
       }
     }
-    if (self.styled && start < records.len) return self.restyle(vm, tree, styles, metrics, silkui.NONE);
+    if (!self.styled) { sizeRoot(tree); return .None; }
+    if (start >= records.len) return .None;
+    // Scroll offsets translate existing boxes. They do not change selectors
+    // or invalidate a completed layout. A single inline change affects only
+    // its subtree, including descendants whose font metrics can inherit.
+    target := silkui.NONE;
+    for (i := start; i < records.len; i++) {
+      r := records[i];
+      if (r.op == .ScrollTo) continue;
+      if ((r.op != .Style && r.op != .ClearStyle) || (target != silkui.NONE && target != r.id))
+        return self.restyle(vm,tree,styles,metrics,silkui.NONE);
+      target = r.id;
+    }
+    if (target == silkui.NONE) return .None;
+    entries: [256]css.Entry = {};
+    cascade := css.Cascade.make(&mut entries);
+    for (id := target; id != silkui.NONE; id = tree.nextInTree(id)) {
+      if (id != target && !tree.within(id,target)) break;
+      if ((usize)id >= styles.len) {
+        failure: silkui.Failure = { (usize)id, silkui.Status.OutOfRange };
+        return .Some(failure);
+      }
+      cascade.clear();
+      reason := self.cascade(vm,tree,id,silkui.NONE,&mut cascade,&styles[id],metrics);
+      if (reason != .Ok) {
+        failure: silkui.Failure = { (usize)id, reason };
+        return .Some(failure);
+      }
+    }
     return .None;
+  }
+
+  // Scrolling only translates already-published bounds. A prepared scene
+  // can reuse its declarations and text runs and repaint at the new origin.
+  pub fn scrollOnly(self: &Self, start: usize) -> bool {
+    if (start >= self.records.len()) return false;
+    for (i:=start; i<self.records.len(); i++) {
+      if (self.records.asSlice()[i].op != .ScrollTo) return false;
+    }
+    return true;
   }
 
   pub fn hasSheets(self: &Self) -> bool { return self.styled; }
@@ -199,9 +274,11 @@ impl Bridge {
 
   pub fn cascade(self: &Self, vm: &VM, tree: &mut silkui.Tree, id: u32, hover: u32, c: &mut css.Cascade,
                  rules: &silkui.InlineStyles, metrics: &css.Metrics) -> silkui.Status {
-    if (self.styled && id < self.nodes.len() && self.nodes.asSlice()[id].tag == .Object)
-      return style.update(vm, self.nodes.asSlice()[id], id, tree, rules, metrics, hover, c);
-    return tree.applyCss(id, hover, c, rules, metrics);
+    reason: silkui.Status = self.styled && id < self.nodes.len() && self.nodes.asSlice()[id].tag == .Object
+      ? style.update(vm, self.nodes.asSlice()[id], id, tree, rules, metrics, hover, c)
+      : tree.applyCss(id, hover, c, rules, metrics);
+    if (id == tree.root() && reason == silkui.Status.Ok) sizeRoot(tree);
+    return reason;
   }
 
   pub fn restyle(self: &Self, vm: &VM, tree: &mut silkui.Tree, styles: &[silkui.InlineStyles],
@@ -209,12 +286,20 @@ impl Bridge {
     entries: [256]css.Entry = {};
     cascade := css.Cascade.make(&mut entries);
     batch: style.Batch = {};
+    textEntries: [256]css.Entry = {};
+    textCascade := css.Cascade.make(&mut textEntries);
+    textBatch: style.Batch = {};
     for (i: usize = 0; i < styles.len; i++) {
       id := (u32)i;
       if (!tree.contains(id)) continue;
       reason := silkui.Status.Ok;
       if (self.styled && i < self.nodes.len() && self.nodes.asSlice()[i].tag == .Object) {
-        reason = style.updateBatch(vm,self.nodes.asSlice()[i],id,tree,&styles[i],metrics,hover,&mut cascade,&mut batch);
+        text := match tree.view(id) { .Some(node) => node.kind == .Text, .None => false };
+        if (text) {
+          reason = style.updateBatch(vm,self.nodes.asSlice()[i],id,tree,&styles[i],metrics,hover,&mut textCascade,&mut textBatch);
+        } else {
+          reason = style.updateBatch(vm,self.nodes.asSlice()[i],id,tree,&styles[i],metrics,hover,&mut cascade,&mut batch);
+        }
       } else {
         batch = (style.Batch){};
         cascade.clear();
@@ -225,6 +310,7 @@ impl Bridge {
         return .Some(failure);
       }
     }
+    sizeRoot(tree);
     return .None;
   }
 }
@@ -269,7 +355,7 @@ impl Bridge {
         answer = js.boolean(known);
       } else if (isNamedAttribute(canonical(key))) {
         answer = js.boolean(true);
-      } else if (!booleanAttr(key) && key != "label" && key != "tabIndex" && key != "cursor" && key != "testId" && key != "href" && key != "viewBox" && key != "src" && key != "element") {
+      } else if (!booleanAttr(key) && key != "label" && key != "tabIndex" && key != "cursor" && key != "testId" && key != "href" && key != "placeholder" && key != "viewBox" && key != "src" && key != "element") {
         return invalid(vm, "Unknown UI attribute");
       }
     }

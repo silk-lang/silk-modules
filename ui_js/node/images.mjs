@@ -46,13 +46,15 @@ export function installImages(host) {
     if (view?._kind!==3) return raw(view);
     return pending.get(view) ?? Promise.reject(new Error("Missing image source"));
   };
-  host.imageSource = (node,src)=>{
+  host.imageSource = (node,src,resource)=>{
     if (pending.has(node)) release(node);
     node.complete=!src;
     node.naturalWidth=node.naturalHeight=0;
     node._pixels=null;
     if (!src) return;
-    const promise=fromUrl(src).then(data=>host.imageDecodeAsync(data)).then(image=>{
+    const load=()=>fromUrl(src).then(data=>host.imageDecodeAsync(data));
+    const decoded=resource ? resource.decoded??=load() : load();
+    const promise=decoded.then(image=>{
       if (pending.get(node)!==promise) throw new DOMException('Image superseded','AbortError');
       const header=Buffer.allocUnsafe(12);
       header.writeUInt32LE(node.nodeId);

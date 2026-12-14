@@ -32,3 +32,7 @@ done
 ```
 
 [Model tests](tests.vel) and [server checks](server_tests.vel) adapt the upstream suites and exercise generated event signatures, paths, malformed requests, multibyte text, copied action data and no-reply behavior. [The live service test](smoke.vel) connects a second independent D-Bus client to read the cache and invoke a button.
+
+The [SilkUI example](ui/smoke.vel) also supports external activation. From `ui/` run `vel run --target smoke -- --live` in a desktop session with AT-SPI enabled. The application publishes an Inbox heading, a Save draft button and a text input containing hello. Activate Save draft through the accessibility bus within 30 seconds. The button changes to Saved for one second before the program exits. Without the argument a second private bus connection activates the same button automatically.
+
+To exercise the external client path on an isolated desktop bus, first build the target in `ui/` using `vel build --target smoke`, then run `sh check-live.sh`. This uses the system `dbus-send` tool. [The script](ui/check-live.sh) discovers the application through the registry, reads the button's name, invokes its action and verifies the updated name independently of Vel's D-Bus client.

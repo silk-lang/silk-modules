@@ -1,0 +1,81 @@
+# Loom 3D
+
+The `gfx_loom` path dependency connects a typed Loom-style component to
+[CanvasEngine](../engine/README.md). See the [examples](examples/main.vel)
+for a complete headless application including frame driving, pointer input,
+scale changes and props. The package uses the same WebGPU device and render
+target for meshes, extruded text, SVG and vector paths.
+
+## Running
+
+Prepare Dawn with `sh gpu/prepare.sh` from the repository root. Run these
+commands from this directory. The programs use Vulkan. Select a software
+driver through `VK_DRIVER_FILES` when needed.
+
+```sh
+(cd tests && vel run --backend=direct)
+(cd tests && vel run --backend=llvm -O3)
+(cd examples && vel run --backend=direct)
+(cd examples && vel run --backend=llvm -O3)
+```
+
+Set `VEL_GFX_CPU_ONLY=1` for the hierarchy and gesture tests without opening
+a device. GPU tests check actual color readback, publication ownership,
+resize, idling, retained geometry, weight changes and explicit device
+recreation with font restoration. The recreation test requests a rebuild.
+It does not induce a physical GPU failure.
+
+## Embedding
+
+* Mount a `Host3d` with a library path, backend, surface ID, CSS bounds,
+  scale and shared-texture preference. Load the font bytes before the
+  first text frame. The host owns copies and reloads them on recreation.
+  Dropping the host releases the canvas and GPU device.
+* Use `run3d` or `run3dWithProps` to construct a `Runtime3d`. A component
+  provides typed scene, update and subscription functions. Returning true
+  from update schedules a rebuild. Call `propsChanged` to deliver new props.
+  `collect` registers native Loom frame, resize and scale subscriptions.
+  The embedding app forwards these events to `stepFrame` and `layout`.
+  Time is monotonic in seconds. A clean static scene still checks for
+  device loss when pumped and submits no rendering work.
+* Append one scene root using `NO_NODE3D`, followed by children using
+  parent indices. The tree computes structural keys with the upstream
+  FNV-1a tag numbering and rejects duplicate keys. Supply explicit keys
+  for nodes that can move during a gesture. Use `pushBytes`, `pushPath`
+  or `pushInstances` to allocate pooled data. Pool ranges stay valid until
+  the next clear. The arenas retain capacity across builds.
+* `ReconciledFrame` composes parent transforms in insertion order. It
+  accepts perspective or orthographic cameras, point and directional
+  lights, post effects, primitive and instanced meshes, text, extruded SVG
+  and filled vector paths. Inactive subtrees are skipped. The host reuses
+  geometry for transform and material changes. Direct edits through
+  `host.tree` require `host.requestRender()` before stepping.
+* `pointer` takes viewport CSS coordinates. Local coordinates, NDC, hit
+  distance, world position and plane UVs are available on dispatches.
+  Hover enters from the root, leaves from the leaf, and button and motion
+  events bubble toward the root. Drag starts at six CSS pixels. A cancel
+  ends the drag and suppresses clicks. The event batch is reused.
+* For zero-copy presentation consume `sharedFrame` on the same device and
+  validate it with `canvas.current`. For readback set `capturePixels` and
+  request a render, then use `canvas.target.image()`. The existing
+  [canvas bridge](../ui_bridge/lib.vel) associates the image with a
+  generation-checked Silk UI canvas node.
+
+## Coverage and limits
+
+[FullscreenScene](examples/fullscreen_scene.vel) ports the orbiting torus,
+satellite, shaped label, light, bloom, AgX, drag, wheel and click controls.
+[Poster](examples/kinetic_poster.vel) uses the upstream halftone wave and
+edition switch with 20 × 12 dots. The SK3D frame limit of 256 meshes
+precludes the original 24 × 12 dots plus foreground layers. A frame
+supports 24 point lights and eight combined text, SVG and path slots.
+Text uses one loaded face, weight, depth and bevel. SVG uses secure static
+geometry and one material. The engine's shadow and post filters apply.
+
+These runners drive a supplied host. Native window creation, generic
+async component jobs, the hybrid studio, shader compilation, custom prism
+shading, hosted 2D trees and their timers, feedback and keyboard focus
+remain open. UI planes currently participate in picking only. UI text
+uses the same font path as 3D text. The text-overlay, SVG surface,
+UI-overlay and shader-graph tags return `SceneError.Unsupported`.
+The original visual and throughput baselines have not been established.

@@ -1,0 +1,248 @@
+import modules { path, fonts }
+import engine
+import gfx_svg
+import webgpu { GpuError }
+import scene { Scene3dArena, SceneError, Node3dRecord, Node3dTag }
+import pointer { Rect, PointerGestureTracker, PointerActionBatch, PointerAction, viewportToLocalAndNdc }
+import reconciler { ReconciledFrame, PickResult }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem { AllocRef }
+import std.math.single as math
+import std.num { f32IsFinite }
+import std.text { eq }
+
+pub struct ViewportInfo {
+  pub cssWidth: f32, pub cssHeight: f32, pub physWidth: u32, pub physHeight: u32,
+  pub scale: f32, pub originX: f32, pub originY: f32,
+}
+
+pub fn computeViewport(bounds: Rect, scale: f32) -> Result<ViewportInfo,SceneError> {
+  w := math.max(0,bounds.xMax-bounds.xMin);
+  h := math.max(0,bounds.yMax-bounds.yMin);
+  s: f32 = scale > 0 ? scale : 1;
+  if (!f32IsFinite(w*s+h*s) || !f32IsFinite(bounds.xMin+bounds.yMin) ||
+      w*s > 8192 || h*s > 8192) return .Err(.Data);
+  vp: ViewportInfo = { w,h,0,0,s,bounds.xMin,bounds.yMin };
+  if (w > 0) vp.physWidth = (u32)math.max(1,math.round(w*s));
+  if (h > 0) vp.physHeight = (u32)math.max(1,math.round(h*s));
+  return .Ok(vp);
+}
+
+fn gpuError(e: GpuError) -> SceneError {
+  if (e == .DeviceLost) return .DeviceLost;
+  if (e == .Allocation || e == .OutOfMemory) return .Allocation;
+  return .Gpu;
+}
+
+fn samePath(a: &[path.Segment], b: &[path.Segment]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) {
+    x := &a[i];
+    y := &b[i];
+    if (x.kind != y.kind || x.to.x != y.to.x || x.to.y != y.to.y ||
+        x.control1.x != y.control1.x || x.control1.y != y.control1.y ||
+        x.control2.x != y.control2.x || x.control2.y != y.control2.y ||
+        x.rx != y.rx || x.ry != y.ry || x.rotation != y.rotation ||
+        x.largeArc != y.largeArc || x.sweep != y.sweep) return false;
+  }
+  return true;
+}
+
+// The geometry cache ignores transforms and paint. Animation of an existing
+// text or vector node never re-parses the source or uploads a new mesh.
+owned struct Slot {
+  valid: bool, tag: Node3dTag, config: engine.ExtrudeConfig, weight: f32,
+  width: u32, height: u32, bytes: ByteBuf, segments: Vec<path.Segment>,
+}
+
+impl Slot {
+  fn make(a: AllocRef) -> Self {
+    s: Self = { .bytes = ByteBuf.new(a), .segments = Vec<path.Segment>.new(a) };
+    return s;
+  }
+
+  fn matches(self: &Self, r: &Node3dRecord) -> bool {
+    c := r.extrude;
+    return self.valid && self.tag == r.tag && self.width == r.surfWidth && self.height == r.surfHeight &&
+      self.weight == r.weight && self.config.depth == c.depth && self.config.bevelSize == c.bevelSize &&
+      self.config.bevelSegments == c.bevelSegments && self.config.scale == c.scale &&
+      self.config.curveTolerance == c.curveTolerance;
+  }
+
+  fn sync(self: &mut Self, a: AllocRef, canvas: &mut engine.CanvasEngine, index: usize,
+      tree: &Scene3dArena, r: &Node3dRecord) -> Result<bool,SceneError> {
+    if (r.tag == .VectorPath) {
+      data := try tree.segments(r.data);
+      if (self.matches(r) && samePath(self.segments.asSlice(),data)) return .Ok(false);
+      self.valid = false;
+      mesh := match engine.extrudePathToPbrMesh(a,data,r.extrude) {
+        .Ok(v) => v, .Err(_) => { return .Err(.Geometry); }
+      };
+      self.segments.clear();
+      if let .Err(_) = self.segments.pushSlice(data) { return .Err(.Allocation); }
+      if let .Err(_) = canvas.setMesh(index,&mesh) { return .Err(.Geometry); }
+    } else {
+      value := try tree.text(r.data);
+      if (self.matches(r) && self.bytes.eqStr(value)) return .Ok(false);
+      self.valid = false;
+      self.bytes.clear();
+      if let .Err(_) = self.bytes.pushStr(value) { return .Err(.Allocation); }
+      if (r.tag == .Svg3d) {
+        host := gfx_svg.SvgHost.make(a);
+        assets := gfx_svg.HostAssetStore.make(a);
+        faces := Vec<fonts.Font>.new(a);
+        result := match gfx_svg.extrudeSvgToPbrMesh(&mut host,value,.SecureStatic,r.surfWidth,r.surfHeight,
+            0,faces.asSlice(),&assets,r.extrude,false) {
+          .Ok(v) => v, .Err(_) => { return .Err(.Geometry); }
+        };
+        if let .Err(_) = canvas.setMesh(index,&result.mesh) { return .Err(.Geometry); }
+      } else {
+        if let .Err(_) = canvas.setText(index,value,r.weight,r.extrude.depth,r.extrude.bevelSize) {
+          return .Err(.Font);
+        }
+      }
+    }
+    self.tag = r.tag;
+    self.config = r.extrude;
+    self.width = r.surfWidth;
+    self.height = r.surfHeight;
+    self.weight = r.weight;
+    self.valid = true;
+    return .Ok(true);
+  }
+}
+
+pub owned struct Host3d {
+  alloc: AllocRef, library: ByteBuf, backend: u32, surfaceId: u32,
+  slots: Vec<Slot>, font: ByteBuf,
+  pub canvas: engine.CanvasEngine, pub tree: Scene3dArena, pub frame: ReconciledFrame,
+  pub gestures: PointerGestureTracker, pub events: PointerActionBatch,
+  pub viewport: ViewportInfo, pub bounds: Rect,
+  pub renderCount: u64, pub geometryBuildCount: u64, pub deviceGeneration: u64,
+  pub sharedFrame: Option<engine.SharedFrame>,
+  pub capturePixels: bool,
+  dirty: bool, recreate: bool, shared: bool,
+}
+
+impl Host3d {
+  pub fn mount(a: AllocRef, library: str, backend: u32, surfaceId: u32,
+      bounds: Rect, scale: f32, shared: bool) -> Result<Self,SceneError> {
+    vp := try computeViewport(bounds,scale);
+    lib := match ByteBuf.fromStr(a,library) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+    canvas := match engine.CanvasEngine.create(a,library,backend,surfaceId,
+        vp.physWidth == 0 ? 1 : vp.physWidth,vp.physHeight == 0 ? 1 : vp.physHeight,shared) {
+      .Ok(v) => v, .Err(e) => { return .Err(gpuError(e)); }
+    };
+    h: Self = { .alloc = a, .library = lib, .backend = backend, .surfaceId = surfaceId,
+      .canvas = canvas, .font = ByteBuf.new(a), .slots = Vec<Slot>.new(a),
+      .tree = Scene3dArena.make(a), .frame = ReconciledFrame.make(a),
+      .gestures = PointerGestureTracker.make(a), .events = PointerActionBatch.make(a),
+      .bounds = bounds, .viewport = vp, .deviceGeneration = 1, .dirty = true,
+      .shared = shared, .capturePixels = !shared };
+    return .Ok(h);
+  }
+
+  pub fn loadFontBytes(self: &mut Self, bytes: &[u8]) -> Result<bool,SceneError> {
+    if (eq(self.font.asStr(),(str)bytes) && bytes.len != 0) return .Ok(false);
+    copy := match ByteBuf.fromSlice(self.alloc,bytes) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+    if let .Err(_) = self.canvas.loadFont(bytes) { return .Err(.Font); }
+    self.font = copy;
+    for (i: usize = 0; i < self.slots.len(); i++) {
+      s := &mut self.slots.asMutSlice()[i];
+      if (s.tag == .Text3d || s.tag == .UiText3d) s.valid = false;
+    }
+    self.dirty = true;
+    return .Ok(true);
+  }
+
+  pub fn layout(self: &mut Self, bounds: Rect, scale: f32) -> Result<bool,SceneError> {
+    v := try computeViewport(bounds,scale);
+    if (self.viewport.scale == v.scale && self.viewport.cssWidth == v.cssWidth &&
+        self.viewport.cssHeight == v.cssHeight && self.viewport.originX == v.originX &&
+        self.viewport.originY == v.originY) return .Ok(false);
+    self.bounds = bounds;
+    self.viewport = v;
+    self.sharedFrame = .None;
+    self.dirty = true;
+    return .Ok(true);
+  }
+
+  pub fn requestRender(self: &mut Self) { self.dirty = true; }
+  pub fn requestRecreate(self: &mut Self) { self.recreate = true; self.dirty = true; }
+  pub fn needsRender(self: &Self) -> bool {
+    return self.dirty && self.viewport.physWidth > 0 && self.viewport.physHeight > 0;
+  }
+
+  fn recover(self: &mut Self) -> Result<bool,SceneError> {
+    next := match engine.CanvasEngine.create(self.alloc,self.library.asStr(),self.backend,self.surfaceId,
+        self.viewport.physWidth,self.viewport.physHeight,self.shared) {
+      .Ok(v) => v, .Err(e) => { return .Err(gpuError(e)); }
+    };
+    if (!self.font.isEmpty()) {
+      if let .Err(_) = next.loadFont(self.font.asBytes()) { return .Err(.Font); }
+    }
+    self.canvas = next;
+    self.slots.clear();
+    self.sharedFrame = .None;
+    self.deviceGeneration++;
+    self.recreate = false;
+    return .Ok(true);
+  }
+
+  fn render(self: &mut Self, timeSec: f32) -> Result<bool,SceneError> {
+    v := self.viewport;
+    if (self.recreate) try self.recover();
+    if let .Err(e) = self.canvas.resize(v.physWidth,v.physHeight) { return .Err(gpuError(e)); }
+    try self.frame.reconcile(&self.tree,&mut self.canvas.scene,(f32)v.physWidth/(f32)v.physHeight,timeSec);
+    for (i: usize = 0; i < self.frame.geometryCount; i++) {
+      if (i == self.slots.len()) {
+        if let .Err(_) = self.slots.push(Slot.make(self.alloc)) { return .Err(.Allocation); }
+      }
+      r := &self.tree.node(self.frame.geometryNodes[i]).record;
+      slot := &mut self.slots.asMutSlice()[i];
+      if (try slot.sync(self.alloc,&mut self.canvas,i,&self.tree,r)) self.geometryBuildCount++;
+    }
+    if (self.shared && !self.capturePixels) {
+      self.sharedFrame = match self.canvas.renderShared() {
+        .Ok(v) => .Some(v), .Err(e) => { return .Err(gpuError(e)); }
+      };
+    } else {
+      self.sharedFrame = .None;
+      if let .Err(e) = self.canvas.renderAndPresent() { return .Err(gpuError(e)); }
+    }
+    self.renderCount++;
+    self.dirty = false;
+    return .Ok(true);
+  }
+
+  pub fn stepFrame(self: &mut Self, timeSec: f32) -> Result<bool,SceneError> {
+    // Pump asynchronous device errors even when a static scene is idle.
+    if (!self.recreate) {
+      if let .Err(e) = self.canvas.device().checkErrors() {
+        if (e != .DeviceLost) return .Err(gpuError(e));
+        self.requestRecreate();
+      }
+    }
+    if (!self.needsRender()) return .Ok(false);
+    return match self.render(timeSec) {
+      .Ok(v) => .Ok(v), .Err(e) => {
+        if (e == .DeviceLost) self.requestRecreate();
+        return .Err(e);
+      }
+    };
+  }
+
+  pub fn pick(self: &Self, x: f32, y: f32) -> Option<PickResult> {
+    pt := viewportToLocalAndNdc(x,y,self.bounds);
+    if (self.dirty || !pt.valid || pt.ndcX < -1 || pt.ndcX > 1 || pt.ndcY < -1 || pt.ndcY > 1) return .None;
+    return self.frame.pick(&self.tree,&self.canvas.scene,pt.ndcX,pt.ndcY);
+  }
+
+  pub fn pointer(self: &mut Self, action: PointerAction, x: f32, y: f32, button: u32,
+      modifiers: u32) -> Result<bool,SceneError> {
+    p := viewportToLocalAndNdc(x,y,self.bounds);
+    hit := self.pick(x,y);
+    return self.gestures.process(&self.tree,action,hit,p,button,modifiers,&mut self.events);
+  }
+}

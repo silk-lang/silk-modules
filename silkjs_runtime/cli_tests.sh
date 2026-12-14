@@ -47,6 +47,11 @@ for backend in direct llvm; do
         exit 1
       fi
     }
+    if [[ "${SILKJS_PCRE2:-0}" == 1 ]]; then
+      node semantics.cjs > "$work/expected"
+      "$exe" semantics.cjs > "$work/actual"
+      diff -u "$work/expected" "$work/actual"
+    fi
     expect 42 -p 'const x = 6; x * 7'
     expect 42 - <<< 'console.log(6 * 7)'
     expect 'a/b' -e "console.log(require('node:path').join('a', 'b'))"

@@ -34,7 +34,7 @@ native="$PWD/.vel-cache/out/silkjs-native"
 sh native_tests.sh
 ~~~
 
-The native executable adds [WAMR](../silkjs_wamr/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations against Node and exercising SQLite and WebAssembly alongside HTTP callbacks.
+The native executable adds [an in-process inspector](../silkjs_inspector/) with a limited VM module, [WAMR](../silkjs_wamr/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations against Node and exercising SQLite and WebAssembly alongside HTTP callbacks.
 
 The native loader uses [a separate parser VM](typescript.vel) without file, environment or SQLite access. It instantiates Amaro only when needed and reuses it across the module graph, then releases it before application code runs. The public stripTypeScriptTypes API has its own lazily initialized parser in the application realm. Embedders can configure a TypeParser, pass it to Runtime.buildWithParser and release it after compilation.
 
@@ -43,7 +43,7 @@ The native loader uses [a separate parser VM](typescript.vel) without file, envi
 - --strip-types and --experimental-strip-types enable stripping. Their --no- forms disable it. --experimental-transform-types also enables transformation of syntax such as enums and parameter properties. It implies inline source maps unless --no-enable-source-maps is present. --no-experimental-transform-types restores stripping when enabled. The current mode is available in process.features.typescript.
 - The parser omits type checking, tsconfig.json and custom loaders. Diagnostics include the Amaro error code and source snippet. Source-map stack translation, experimental warnings, some eval diagnostics, package format resolution, JSX syntax and the full Node flag surface remain incomplete.
 
-[TypeScript CLI tests](typescript_tests.sh) check mixed module graphs, flags, restricted paths and non-executing checks. The native suite also runs all [28 upstream TypeScript cases](../silkjs_amaro/reference.json), with nine execution checks.
+[TypeScript CLI tests](typescript_tests.sh) check mixed module graphs, flags, restricted paths and non-executing checks. The native suite also runs all [28 upstream TypeScript cases](../silkjs_amaro/reference.json), with nine execution checks. Run `SILKJS_RUNTIME_TESTS=../../modules/silkjs/modules/runtime/tests sh native_tests.sh` to include the [adapted inspector tests](../silkjs_inspector/tests.py). Inspector evaluation executes trusted application code in the same VM. No debugger listener is opened.
 
 ## Package commands
 
@@ -84,6 +84,14 @@ The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.j
 
 [The event loop](loop.vel) uses monotonic deadlines with a timer heap and separate FIFO queues for next ticks, microtasks and immediates. [The bootstrap](bootstrap.vel) provides process arguments, exit and lifecycle listeners, console and process streams, `performance.now`, `Date.now`, timers, promises, event emitters and basic globals. [The native host](host.vel) implements OS and database calls. Builtin subsets include `node:buffer`, `node:util`, `node:util/types`, `node:process`, `node:console`, `node:path`, `node:os`, `node:events`, `node:module`, `node:perf_hooks`, `node:assert`, `node:fs`, `node:fs/promises`, `node:timers`, `node:timers/promises` and [`node:sqlite`](../silkjs_sqlite/). The Node version fields indicate the target API level. `process.versions.silkjs` identifies this implementation.
 
+## Embedded calls and object lifetime
+
+After `Runtime.start()`, use `callText(allocator, name, inputs, slots, out)` to call a global function by name with string arguments. The function must return a string. The runtime appends its bytes to the supplied buffer. Call this method between turns, before the runtime finishes. An empty extension slice is valid. The [React driver](../silkjs_react/main.vel) demonstrates repeated calls with one runtime.
+
+`Runtime.collect()` traces queued callbacks and all ordinary VM roots. It returns false before startup, after allocation failure during startup, when SQLite is enabled, or when the host has passed nonempty native extension slots. External providers can retain JS values beyond a turn and have no root enumeration hook yet. Collection only runs on explicit request. See [the engine API](../silkjs/README.md) for lower-level embedding rules. The [embedding example](example/main.vel) checks callback and closure lifetime over repeated collections.
+
+[Collections](collections.vel) implement insertion order, live iteration, deletion, NaN and signed zero keys for Map and Set. Small tables use linear searches. Larger tables use a native hash index which stores positions into ordinary traced arrays. Deletion-heavy tables compact while preserving the insertion order of live iterators. WeakMap and WeakSet retain keys strongly. On Linux and macOS with PCRE2-8 installed, set `SILKJS_PCRE2=1` when running [cli_tests.sh](cli_tests.sh) to compare [semantics.cjs](semantics.cjs) against Node, including collection, descriptor and regular-expression cases.
+
 ## Binary data and filesystem access
 
 `Buffer` and `Uint8Array` share VM-backed storage with `ArrayBuffer`, `SharedArrayBuffer`, `DataView` and `Uint8ClampedArray`. A buffer made from an existing ArrayBuffer, or returned by Buffer.slice or subarray, shares its byte range. Buffer.from on another typed view copies the bytes. Supported encodings include UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64 and base64url. Integer methods cover widths of 1–6 bytes. Float and double methods use the chosen byte order. The initial storage limit for an ordinary allocation is 256 MiB. Unsafe allocation methods return zero-filled storage.
@@ -100,7 +108,7 @@ SILKJS_RUNTIME_TESTS=../../modules/silkjs/modules/runtime/tests bash binary_test
 
 The standard bootstrap is compiled once into [image.vel](image.vel). The image includes instructions, source offsets, constants, strings and function metadata for a single dependency-free module. Project-specific code, CommonJS factories and optional host providers still compile at startup. The loader checks the source hash, encoded payload and bytecode version, falling back to compilation of the embedded source when the image is stale. No on-disk cache is consulted. This is a private build artifact. The unpacker requires trusted, matching engine output.
 
-After editing [bootstrap.vel](bootstrap.vel), [util.vel](util.vel) or [the binary prelude](../silkjs/binary.vel), run the generator from this directory. When the emitter, opcode assignments, value tags or module initialization change incompatibly, bump `PRELUDE_VERSION` in [bytecode.vel](../silkjs/bytecode.vel) as well. The generator round-trips the image before writing it. The check command reads and compares the existing file.
+After editing [bootstrap.vel](bootstrap.vel), [collections.vel](collections.vel), [util.vel](util.vel) or [the binary prelude](../silkjs/binary.vel), run the generator from this directory. When the emitter, opcode assignments, value tags or module initialization change incompatibly, bump `PRELUDE_VERSION` in [bytecode.vel](../silkjs/bytecode.vel) as well. The generator round-trips the image before writing it. The check command reads and compares the existing file.
 
 ```sh
 vel run --target silkjs-image
@@ -113,17 +121,17 @@ vel run --target silkjs-image -- --check
 VEL=/absolute/path/to/vel python3 bench.py --trials 15 --runtime-tests ../../modules/silkjs/modules/runtime/tests
 ```
 
-The following Linux x86-64 medians compare the source and default builds over nine alternating rounds at -O3. Times include process startup. Other jobs shared the machine, particularly during the direct array test. CPU time fell in all cases. Elapsed time increased in one direct test. These measurements cover the Vel changes alone and do not establish parity with the original Silk runtime.
+The following Linux x86-64 medians compare the source and default builds over fifteen alternating rounds at -O3. Times include process startup. Other jobs shared the machine. CPU time fell in all cases. Elapsed time rose in the direct codec test. The two configurations use the same Vel interpreter. See [the React comparison](../silkjs_react/README.md#comparison-with-silk) for measurements against the original Silk engine.
 
 | Workload | Direct CPU ms | Direct elapsed ms | LLVM CPU ms | LLVM elapsed ms |
 | --- | --- | --- | --- | --- |
-| Startup | 10.02 → 7.95 | 24.42 → 17.65 | 9.30 → 7.33 | 21.31 → 14.06 |
-| Buffer | 9.37 → 7.42 | 21.32 → 20.51 | 8.60 → 7.58 | 20.26 → 14.03 |
-| 40,000 property reads | 42.49 → 21.37 | 107.98 → 64.63 | 30.77 → 17.06 | 85.09 → 49.19 |
-| 20,000 array reads | 20.50 → 18.96 | 52.72 → 64.42 | 16.00 → 13.92 | 29.95 → 29.45 |
-| Upstream codecs | 136.43 → 109.78 | 424.09 → 304.29 | 88.78 → 82.64 | 236.35 → 202.66 |
+| Startup | 10.65 → 7.97 | 11.02 → 8.69 | 8.90 → 7.50 | 10.19 → 8.20 |
+| Buffer | 10.16 → 8.40 | 11.08 → 8.83 | 9.21 → 7.30 | 20.74 → 14.32 |
+| 40,000 property reads | 40.16 → 22.47 | 68.55 → 41.54 | 34.95 → 16.91 | 56.38 → 19.55 |
+| 20,000 array reads | 23.16 → 19.61 | 60.70 → 57.12 | 16.96 → 15.22 | 52.71 → 30.10 |
+| Upstream codecs | 113.58 → 104.42 | 246.77 → 257.95 | 90.94 → 83.30 | 231.73 → 208.71 |
 
-The direct executable grew from 2,575,240 to 2,640,624 bytes and the LLVM executable from 1,208,376 to 1,278,008 bytes. The field cache uses 1 KiB per VM. Lookups recheck the key at every hinted index, including after deletion and redefinition.
+The direct executable grew from 2,714,248 to 2,788,176 bytes and the LLVM executable from 1,280,888 to 1,354,616 bytes. The field cache uses 1 KiB per VM. Lookups recheck the key at every hinted index, including after deletion and redefinition.
 
 ## Validation
 
@@ -140,12 +148,12 @@ bash pm_tests.sh
 For an optional differential run with the pinned checkout and Node installed, use the following command. The script executes every trusted file named in [the engine fixture list](../silkjs/runtime-fixtures.txt). On Linux x86-64 all 45 scripts matched the output of Node 24.19.0 with both optimized CLI builds. The embedded runtime and CLI smoke checks passed on both backends at `-O0` and `-O3`.
 
 ```sh
-SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_tests.sh
+SILKJS_PCRE2=1 SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_tests.sh
 ```
 
 ## Remaining differences
 
 - Awaiting a pending runtime Promise drives queued jobs synchronously on the current thread. Async functions execute their bodies immediately and return runtime promises. True continuation suspension, general thenable assimilation, rejection tracking, timer handles with ref/unref semantics, worker I/O and exact Node scheduling order remain incomplete. Filesystem callbacks schedule synchronous operations on the immediate queue.
 - Script entry variables are scoped to a compiled source unit. CommonJS dependencies are discovered ahead of time. Computed module requests, full CommonJS wrappers and ESM interoperation, export maps, import attributes, package type rules, entrypoint symlink behavior, loaders and network sources are incomplete. `import.meta.url` is the registered module identifier.
-- The byte APIs omit other typed arrays, BigInt accessors and shared-memory concurrency. DataView and typed-array prototypes, detached state, invalid arguments and type coercion differ in some cases. Streams, watchers, MIME utilities and most OS APIs are still missing. Error subclasses, object inspection, console formatting, stream interleaving and process environment mutation differ from Node. The VM retains JS objects and strings until teardown.
-- Package commands omit dlx, lifecycle builds, local and Git package sources and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, networking, crypto, Web APIs, WebAssembly, native addons, startup images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.
+- The byte APIs omit other typed arrays, BigInt accessors and shared-memory concurrency. DataView and typed-array prototypes, detached state, invalid arguments and type coercion differ in some cases. Streams, watchers, MIME utilities and most OS APIs are still missing. Error subclasses, object inspection, console formatting, stream interleaving and process environment mutation differ from Node. The VM retains JS objects and strings until explicit collection or teardown.
+- Package commands omit dlx, lifecycle builds, local and Git package sources and registry authentication. REPL, TypeScript, the Node test runner, workers, JavaScript child process APIs, networking, crypto, Web APIs, WebAssembly, native addons, application bytecode images and inspector integration remain outside the default executable. See [the engine limits](../silkjs/README.md) and [SQLite differences](../silkjs_sqlite/README.md). No cross-runtime performance or full compatibility claim has been established.

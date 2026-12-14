@@ -112,7 +112,7 @@ const wire = new Wire();
 // takes the original names, just like the unbundled core module.
 const families = new Map(), icons = new Map(), iconNodes = new Set();
 const contexts = new WeakMap(), parents = new Map(), nodes = new Map(), testIds = new Map(), dirty = new Set(), cache = new Map();
-const imported = new Map();
+const imported = new Map(), addresses = new Map();
 let styled = false, rootId;
 
 function sheet(action,id,encoded) {
@@ -131,7 +131,7 @@ function sheet(action,id,encoded) {
 // The upstream npm core sends only numeric IDs. Mirror the selector
 // inputs in that case, just as the embedded core supplies them directly.
 function mirror(id,kind) {
-  return {_id:id, _kind:kind, _mirror:true, _attrs:Object.create(null),
+  return {_id:id, nodeId:id, _kind:kind, _mirror:true, _attrs:Object.create(null),
     localName:['box','#text','input','img','svg','canvas'][kind]??'box',
     nodeType:kind===1?3:1, style:{_text:''}, parentNode:null, childNodes:[], _sheets:[]};
 }
@@ -189,7 +189,10 @@ function syncNodes() {
   dirty.clear();
 }
 
+let invalidator;
+export function onMutation(callback) { invalidator=callback; }
 function mutation(code,id,x,y) {
+  if (code!==5 && code!==9) invalidator?.(code);
   if (code===0) {
     const value = new Reference(id);
     if (y) {
@@ -274,7 +277,7 @@ function invoke(code,...args) {
   if (styled && (code===115 || code===117)) syncNodes();
   // Only immutable CSS results are shared. Missing and null arguments
   // have different meanings in CSS.supports.
-  if ((code>=100 && code<=105 || code>=108 && code<=110) &&
+  if ((code>=100 && code<=105 || code>=108 && code<=110 || code===113 || code===114) &&
       args.every(v=>typeof v==='string' || Number.isFinite(v))) {
     const key = JSON.stringify([code,...args]);
     if (cache.has(key)) return cache.get(key);
@@ -286,6 +289,36 @@ function invoke(code,...args) {
   }
   wire.add(code,args);
   return wire.flush();
+}
+// Four npm query modes use the same matcher and scope as the embedded
+// core. Keep child order, exclude the query root and return a static list.
+function selectorQuery(mode,id,selector) {
+  const scope=nodes.get(id);
+  if (!scope) return 0;
+  const matches=node=>invoke(106,node,selector,scope);
+  try {
+    const initial=matches(scope);
+    if (mode===0) return +initial;
+    if (mode===1) {
+      if (initial) return id;
+      for (let n=scope.parentNode;n;n=n.parentNode) if (matches(n)) return n._id;
+      return 0;
+    }
+    const ids=[], stack=[...scope.childNodes].reverse();
+    while (stack.length) {
+      const node=stack.pop();
+      if (node.nodeType!==1) continue;
+      if (matches(node)) {
+        if (mode===2) return node._id;
+        ids.push(node._id);
+      }
+      for (let i=node.childNodes.length-1;i>=0;i--) stack.push(node.childNodes[i]);
+    }
+    return mode===3?ids.join(','):0;
+  } catch (error) {
+    if (error.name==='SyntaxError') return -1;
+    throw error;
+  }
 }
 let scheduled;
 export function install({manual = false, threaded = false, open, native=(id,...args)=>invoke(122,id,...args), gpu} = {}) {
@@ -301,8 +334,30 @@ export function install({manual = false, threaded = false, open, native=(id,...a
     },
     styleSheet:sheet,
     defineIcon(id,markup) { icons.set(id,Buffer.from(markup)); },
-    release(id) { icons.delete(id); },
+    load(id,url) { addresses.set(id,{url}); },
+    release(id) { icons.delete(id); addresses.delete(id); },
+    imageInfo(id) {
+      const node=nodes.get(id);
+      if (!node) return 0;
+      geometry=[node.complete?(node._pixels?1:2):0,node.naturalWidth||0,node.naturalHeight||0];
+      return 3;
+    },
+    imagePixels(id) {
+      const image=nodes.get(id)?._pixels;
+      if (!image) return 0;
+      geometry=[image.width,image.height];
+      rgba=Buffer.concat([Buffer.alloc(8),Buffer.from(image.data)]);
+      return 2;
+    },
+    query(mode,id,selector) { return selectorQuery(mode,id,selector); },
     source(id,key) {
+      const image=nodes.get(id);
+      if (image?._kind===3) {
+        const resource=addresses.get(key);
+        if (key && !resource) throw new RangeError("Undefined image");
+        host.imageSource(image,resource?.url,resource);
+        return;
+      }
       if (!key) { iconNodes.delete(id); release({nodeId:id}); return; }
       const xml = icons.get(key);
       if (!xml) throw new RangeError("Undefined SVG icon");
@@ -349,7 +404,7 @@ export function install({manual = false, threaded = false, open, native=(id,...a
     },
   };
   for (const [code,name] of methods.entries()) host[name] = (...args)=>mutation(code,...args);
-  let rgba, png, geometry=[];
+  let rgba, png;
   host.canvas2dColor = text=>{
     const c=invoke(113,text);
     if (c===undefined) return 0;
@@ -413,6 +468,10 @@ export function frame(time=performance.now()) {
   __ui.observe?.();
   wire.flush();
 }
+// Canvas, image loading and retained UI queries share the npm geometry register.
+let geometry=[];
+export function geometryValues(values) { geometry=values; }
+export function nodeById(id) { return nodes.get(id); }
 export function snapshot() { return invoke(117,innerWidth,innerHeight); }
 export function testId(name) {
   for (const [id,idName] of testIds) if (name===idName) return id;
@@ -423,7 +482,7 @@ export function testId(name) {
 // the Vel launcher chooses where an application may store an image.
 export function imageRequest(code,data) {
   if (data.length>=limit) throw new RangeError('UI payload exceeds 16 MiB');
-  if (code>=130 && code<150 && styled) syncNodes();
+  if (((code>=130 && code<150) || code===154) && styled) syncNodes();
   wire.flush();
   wire.byte(code);
   wire.reserve(data.length);

@@ -2,6 +2,7 @@ import { registerHooks } from 'node:module';
 import { watchFile, existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
 import { pathToFileURL,fileURLToPath } from 'node:url';
 import { install, frame, snapshot, testId } from './bridge.mjs';
+import { installWebViews } from './webviews.mjs';
 
 const [entry,...args] = process.argv.slice(2);
 const url = pathToFileURL(entry).href;
@@ -37,7 +38,8 @@ install({threaded:args.includes('--native-async'),manual:!!desktop || args.inclu
 globalThis.innerWidth = 1040;
 globalThis.innerHeight = 720;
 await import('./prelude.js');
-__ui.defineModule('@silkui/core',readFileSync(new URL('../core.js',import.meta.url),'utf8'));
+await installWebViews(__ui,args.includes('--chromium-webviews'));
+if (!args.includes('--npm-core')) __ui.defineModule('@silkui/core',readFileSync(new URL('../core.js',import.meta.url),'utf8'));
 desktop?.install();
 // Reserve a separate ID for the build-time sheet. The core assigns
 // nonnegative IDs to live sheets created by application code.

@@ -37,7 +37,12 @@ const plain = readFileSync(root + 'external/compressed-document.svg')
 for (const name of ['gzip-document.svgz', 'zlib-document.svgz', 'gzip-members.svgz']) {
   cases.push([name, readFileSync(root + 'external/' + name), {}, plain])
 }
-assert.equal(cases.length, 570)
+for (const pair of readFileSync('svg/render_harness/fixtures.pairs', 'utf8').trimEnd().split(/^# /m).slice(1)) {
+  const [name, ...lines] = pair.split('\n')
+  const [source, reference] = lines.join('\n').split('\n---\n')
+  cases.push([name, Buffer.from(source), {}, Buffer.from(reference)])
+}
+assert.equal(cases.length, 640)
 const chunks = []
 for (const data of [...fonts, ...cases.map(([, bytes, , reference]) => reference ?? bytes)]) {
   const size = Buffer.alloc(4)

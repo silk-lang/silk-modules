@@ -36,7 +36,13 @@ VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json \
   node ui_js/web/npm-tests.cjs /tmp/ui-js-web.wasm build/ui-packages/f*/js/examples/ three-canvas
 ```
 
-The desktop builds of `browser-globals`, `effect-ui-showcase` and `prosemirror-editor` attempt to redefine the browser's nonconfigurable `document`. These bundles still need web-specific builds or a different JS realm.
+The desktop builds of `browser-globals`, `effect-ui-showcase` and `prosemirror-editor` use `@silkui/core/globals`, which installs its own document. For these apps the test runs the bundle through [page-globals.mjs](page-globals.mjs) in memory. It uses the installation of Rolldown next to the Vite project to redirect unbound browser identifiers to a separate page object. Chromium keeps its own document and canvas. The adapter does not provide security isolation. To write a browser bundle for a static site, run the conversion after the Vite build and load the output as the app module.
+
+```sh
+node ui_js/web/page-globals.mjs build/ui-packages/f*/js/examples/browser-globals/dist/app.js /tmp/browser-app.js
+```
+
+The tests check the browser globals example's platform checks, keyboard input, history and mutation observers, the Effect showcase's SVG decoding, and a ProseMirror document transaction and rendered change. These checks cover initial integration. Native editing behavior such as IME composition is still incomplete.
 
 The benchmark varies the opacity of 512 fixed-size nodes. It measures the median of 20 frames after five warmups. This includes JS encoding, Wasm layout and JS draw callbacks, excluding rasterization. Supply additional Wasm files on the same invocation for comparison. Paint-only changes to opacity and colors preserve layout when every layout declaration still matches.
 
@@ -59,7 +65,7 @@ Give the container a definite width and height. The host sizes its canvas for th
 
 ## Scope
 
-- Supports create, mount, reparent, destroy, text, inline and state styles, focus, pointer capture, wheel scrolling, listener masks, basic keyboard input, browser image decoding and canvas contexts. Raw calls use the upstream opcodes in `browser/wire.mjs`. Unsupported opcodes fail explicitly. A malformed batch can apply earlier valid records. Discard that instance after failure.
+- Supports create, mount, reparent, destroy, text, inline and state styles, focus, pointer capture, wheel scrolling, listener masks, basic keyboard input, browser image decoding, static SVG icon resources and canvas contexts. Raw calls use the upstream opcodes in `browser/wire.mjs`. Unsupported opcodes fail explicitly. A malformed batch can apply earlier valid records. Discard that instance after failure.
 - `host.setCSS(text)` and root adopted sheets send uncompiled CSS through extension opcode 39. The guest matches ancestor paths with element, id, class, language, interaction state and up to eight other attributes per node. It computes sibling groups only when a selector needs them. Up to 64 compiled sheets of 1 MiB each are supported, subject to the overall page limit. Layout uses the Vel cascade. The renderer uses a subset of paint properties. Precompiled Silk sheets, full CSSOM selector parity, keyframes, virtual list requests, rich editor operations, dynamic SVG and browser accessibility mirroring are open.
 - Text uses browser measurement with a sans-serif fallback and single-line placement. Full shaping, wrapping, IME composition, complex selections, transforms, advanced clipping and synchronization with browser GPU presentation remain open. The browser provides its own clipboard and timers.
 - Up to 4,095 live nodes, 128 ancestors per CSS path and 128 cascade entries per node. A 2 MiB page holds live guest strings and new mutations. On pressure the guest copies live strings to a second page and releases the previous page. Destroyed node slots are reused. Oversized batches raise an error instead of overwriting live strings.

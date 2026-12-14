@@ -1,7 +1,7 @@
 // Reference CPU compositor for the retained display list. Colors in a scene
 // are straight sRGB, texture and destination pixels premultiplied RRGGBBAA.
 import graphics.ui_scene { Scene, Primitive, PrimitiveKind, Background, GradientShape, Bounds, ContentMask, NO_MASK }
-import graphics.scene_bounds { clamp01, high, low, floorPixel }
+import graphics.scene_bounds { Radii, Insets, clamp01, high, low, floorPixel }
 import graphics.math as m
 import graphics.geometry as geo
 import graphics.color { over, opacity, premultiply }
@@ -28,6 +28,34 @@ fn lerp(a: u32, b: u32, weight: f32) -> u32 {
     result |= (u32)(x + t * (y - x) + 0.5) << shift;
   }
   return result;
+}
+// As in layer.wgsl, sample at texel centers with transparent extension.
+// Keep the common case of an integer translation on the single-load path.
+fn texel(p: &[u32], width: usize, x: i32, y: i32) -> u32 {
+  if (x < 0 || y < 0 || (usize)x >= width || (usize)y >= p.len/width) return 0;
+  return p[(usize)y*width+(usize)x];
+}
+fn mapped(p: &[u32], width: usize, x: f32, y: f32) -> u32 {
+  if (!(x >= -1 && x < (f32)width && y >= -1 && y < (f32)(p.len/width))) return 0;
+  ix := (i32)floorPixel(x);
+  iy := (i32)floorPixel(y);
+  u := x-(f32)ix;
+  v := y-(f32)iy;
+  a := texel(p,width,ix,iy);
+  if (u == 0 && v == 0) return a;
+  b := texel(p,width,ix+1,iy);
+  c := texel(p,width,ix,iy+1);
+  d := texel(p,width,ix+1,iy+1);
+  return lerp(lerp(a,b,u),lerp(c,d,u),v);
+}
+// Rounded primitives have one outline. Area and corner coverage both
+// represent that same edge, so multiplying them darkens fractional corners.
+fn outline(shape: &ContentMask, x: f32, y: f32) -> f32 {
+  b := shape.bounds;
+  w := low(b.xMax,x+1)-high(b.xMin,x);
+  h := low(b.yMax,y+1)-high(b.yMin,y);
+  if (w <= 0 || h <= 0) return 0;
+  return low(w*h,shape.cornerCoverage(x+0.5,y+0.5));
 }
 struct Ramp { x: f32, y: f32, length: f32 }
 fn ramp(bg: &Background, b: Bounds) -> Ramp {
@@ -110,21 +138,70 @@ fn wave(p: &Primitive, x: f32, y: f32) -> f32 {
   t := p.thickness;
   if (t <= 0) return 0;
   b := p.bounds;
-  center := b.yMin + b.height() * 0.5 + high(0,b.height()-t)*0.5*(f32)m.sin((x-b.xMin)*m.PI/(2*t));
-  return clamp01(t*0.5 + 0.5 - (f32)m.abs(y-center));
+  // Match underline.wgsl. The wave's wavelength is eight stroke widths.
+  amp := high(0,b.height()-t)*0.5;
+  k := m.PI/(4*t);
+  sc := m.sineCosine((x-b.xMin)*k);
+  gap := y-(b.yMin+b.yMax)*0.5-amp*sc.sine;
+  slope := amp*k*sc.cosine;
+  return clamp01(t*0.5+0.5-(f32)(m.abs(gap)/m.sqrt(1+slope*slope)));
 }
-fn dash(p: &Primitive, x: f32, y: f32) -> bool {
-  b := p.bounds;
-  i := p.borderWidths;
-  d := y - b.yMin;
-  size := x < b.xMin+i.left ? i.left : i.right;
-  if (y < b.yMin+i.top || y > b.yMax-i.bottom) {
-    d = x - b.xMin;
-    size = y < b.yMin+i.top ? i.top : i.bottom;
+// Keep dash phase continuous across corners. Match the centerline and
+// coverage used by ui_renderer/shaders/quad.wgsl. Cache the arc lengths and
+// straight segments once per primitive, and only sample inside its band.
+struct Dashes {
+  size: f32, arc: [4]f32, side: [4]f32, start: [4]f32,
+  cx: [4]f32, cy: [4]f32, bounds: Bounds, radii: Radii,
+}
+impl Dashes {
+  fn prepare(self: &mut Self,shape: ContentMask,w: Insets) {
+    b := shape.bounds;
+    half: Insets = { .top=w.top*0.5,.right=w.right*0.5,.bottom=w.bottom*0.5,.left=w.left*0.5 };
+    self.size = high(high(w.top,w.bottom),high(w.left,w.right));
+    r: Bounds = {b.xMin+half.left,b.yMin+half.top,b.xMax-half.right,b.yMax-half.bottom};
+    self.bounds = r;
+    corners := shape.radii.inset(half);
+    self.radii = corners;
+    for (i: usize = 0; i < 4; i++) {
+      x := corners.x[i];
+      y := corners.y[i];
+      self.cx[i] = i == 0 || i == 3 ? r.xMin+x : r.xMax-x;
+      self.cy[i] = i < 2 ? r.yMin+y : r.yMax-y;
+      if (x > 0 && y > 0) self.arc[i] = 0.7853981634*(3*(x+y)-(f32)m.sqrt((3*x+y)*(x+3*y)));
+    }
+    self.side[0] = high(0,self.cx[1]-self.cx[0]);
+    self.side[1] = high(0,self.cy[2]-self.cy[1]);
+    self.side[2] = high(0,self.cx[2]-self.cx[3]);
+    self.side[3] = high(0,self.cy[3]-self.cy[0]);
+    for (i: usize = 1; i < 4; i++) self.start[i] = self.start[i-1]+self.arc[i-1]+self.side[i-1];
   }
-  if (size <= 0) return false;
-  cycle := d/(size*6);
-  return cycle - floorPixel(cycle) < 0.5;
+  fn at(self: &Self,x: f32,y: f32) -> f32 {
+    for (i: usize = 0; i < 4; i++) {
+      if (!(self.arc[i] > 0)) continue;
+      dx := x-self.cx[i];
+      dy := y-self.cy[i];
+      if ((i==0 || i==3 ? dx>=0 : dx<=0) || (i<2 ? dy>=0 : dy<=0)) continue;
+      angle := m.atan2(dy/self.radii.y[i],dx/self.radii.x[i]);
+      f := (f32)(angle*(2/m.PI)) + 2 - (f32)i;
+      return self.start[i]+clamp01(f)*self.arc[i];
+    }
+    b := self.bounds;
+    top := (f32)m.abs(y-b.yMin);
+    right := (f32)m.abs(x-b.xMax);
+    bottom := (f32)m.abs(y-b.yMax);
+    nearest := low(low(top,right),low(bottom,(f32)m.abs(x-b.xMin)));
+    side: usize = nearest == top ? 0 : (nearest == right ? 1 : (nearest == bottom ? 2 : 3));
+    along := side==0 ? x-self.cx[0] : (side==1 ? y-self.cy[1] : (side==2 ? self.cx[2]-x : self.cy[3]-y));
+    return self.start[side]+self.arc[side]+low(high(0,along),self.side[side]);
+  }
+  fn coverage(self: &Self,x: f32,y: f32) -> f32 {
+    if (!(self.size>0)) return 0;
+    s := self.at(x,y);
+    period := self.size*3;
+    d := s-period*floorPixel(s/period);
+    if (d < self.size*2) return clamp01(0.5+low(d,self.size*2-d));
+    return clamp01(0.5-low(d-self.size*2,period-d));
+  }
 }
 fn blur(a: AllocRef, width: usize, pixels: &mut [u32], sigma: f32) -> Result<bool, AllocError> {
   if (sigma <= 0) return .Ok(true);
@@ -153,10 +230,13 @@ impl<'a> Painter<'a> {
           texture.pixels.len > 16777216) return .Ok(true);
     }
     b := p.bounds;
+    if (p.kind == PrimitiveKind.Underline && !p.wavy) b.yMax = low(b.yMax,b.yMin+high(0,p.thickness));
     shape := ContentMask.rounded(b,p.cornerRadii);
     i := p.borderWidths;
     inside := ContentMask.rounded({ b.xMin+i.left,b.yMin+i.top,b.xMax-i.right,b.yMax-i.bottom },shape.radii.inset(i));
     hasBorder := p.hasBorder();
+    dashes: Dashes = {};
+    if (hasBorder && p.dashed) dashes.prepare(shape,i);
     line := ramp(&p.background,b);
     solid := premultiply(p.background.first);
     coverage := self.scene.coverage(p);
@@ -186,7 +266,7 @@ impl<'a> Painter<'a> {
         y := (f32)row;
         mask := p.mask.coverage(x,y)*p.opacity;
         if (!(mask > 0)) continue;
-        outer := shape.coverage(x,y);
+        outer := outline(&shape,x,y);
         pixel := solid;
         if (shadow) {
           index := (usize)(y-origin.yMin)*stride + (usize)(x-origin.xMin);
@@ -206,8 +286,9 @@ impl<'a> Painter<'a> {
             if (at >= coverage.len) continue;
             outer *= (f32)coverage[at]/255;
           }
-          if (hasBorder && outer > 0 && (!p.dashed || dash(p,x+0.5,y+0.5))) {
-            band := high(0,outer-inside.coverage(x,y));
+          if (hasBorder && outer > 0) {
+            band := high(0,outer-outline(&inside,x,y));
+            if (p.dashed && band > 0) band *= dashes.coverage(x+0.5,y+0.5);
             border := opacity(premultiply(p.borderColor),alpha(mask*band));
             fill := opacity(pixel,alpha(mask*outer));
             index := row*self.width + col;
@@ -292,17 +373,16 @@ impl<'a> Painter<'a> {
         for (y := (usize)region.yMin; y < (usize)region.yMax; y++) {
           for (x := (usize)region.xMin; x < (usize)region.xMax; x++) {
             index := y*self.width+x;
-            source := index;
+            source := content.asSlice()[index];
             if (info.transformed) {
               point := geo.mapPoint(inverse,geo.point((f64)x+0.5-dx,(f64)y+0.5-dy));
               sx := point.x+dx;
               sy := point.y+dy;
-              if (!(sx >= 0 && sy >= 0 && sx < self.screen.xMax && sy < self.screen.yMax)) continue;
-              source = (usize)sy*self.width+(usize)sx;
+              source = mapped(content.asSlice(),self.width,(f32)sx-0.5,(f32)sy-0.5);
             }
             amount := p.opacity * p.mask.coverage((f32)x,(f32)y);
             if (!backdrop.isEmpty()) dst[index] = lerp(dst[index],backdrop.asSlice()[index],amount*glass.coverage((f32)x,(f32)y));
-            pixel := opacity(content.asSlice()[source],alpha(amount));
+            pixel := opacity(source,alpha(amount));
             dst[index] = blend(pixel,dst[index],info.isolation.blend,true);
           }
         }

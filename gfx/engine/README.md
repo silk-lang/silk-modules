@@ -12,6 +12,8 @@ Use `frame.decode(bytes,true)` for a camera and light update with zero mesh reco
 
 Use `CanvasEngine.loadFont(bytes)` and `setText(slot,text,weight,depth,bevel)` before submitting packets that reference text. The returned metrics contain triangle count and local bounds. The engine retains the font bytes and eight independent meshes. Updating or clearing a slot repacks the mesh buffer, preserving the other slots. The CPU copies survive device target resize. Call `scene.setTextInstance(index,slot,item)` for manually placed text. Picking uses the local bounds.
 
+Use `CanvasEngine.setMesh(slot,mesh)` to install prebuilt indexed PBR triangles into the same slots. The method checks the indices and finite positions, copies the geometry and publishes its local bounds. The caller retains ownership of the source mesh.
+
 The [extrusion package](../extrude/lib.vel) also exposes `extrudePathToPbrMesh` for SVG path segments and `extrudeTextToPbrMesh` for shaped runs. They center the resulting geometry, orient Y up and generate indexed PBR vertices. Weight affects variable fonts. Curves are flattened with the SVG tessellator. The bevel follows the Silk miter and inset bounds. Caps are triangulated in horizontal strips across simple nested contours. This preserves holes with a different triangle count from the Silk ear clipping implementation. Self-intersections, overlapping contours and entire SVG display lists are outside this API.
 
 ## Rendering

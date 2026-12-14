@@ -12,6 +12,9 @@ const tests = {
   'react-counter':['CLICK ANYWHERE','CLICKED'],
   'foldkit-counter':['CLICK ANYWHERE','CLICKED'],
   'text-showcase':['of Words'],
+  'browser-globals':['body is an element'],
+  'effect-ui-showcase':['Signal'],
+  'prosemirror-editor':['Hello world'],
   'three-canvas':['THREE.JS ON WEBGPU','CLICKED'],
 };
 async function run() {
@@ -25,6 +28,8 @@ async function run() {
       if (process.argv[4] && process.argv[4] !== name) continue;
       const path = join(examples,name,'dist');
       const styles = existsSync(join(path,'app.vcs'));
+      const adapt = ['browser-globals','effect-ui-showcase','prosemirror-editor'].includes(name);
+      const script = adapt ? await (await import('./page-globals.mjs')).adaptPage(join(path,'app.js')) : readFileSync(join(path,'app.js'));
       const page = await browser.newPage({viewport:{width:1024,height:768}});
       const errors = [];
       page.on('pageerror', e => { errors.push(String(e)); console.error(e); });
@@ -40,7 +45,7 @@ async function run() {
           </script>` });
         if (file === 'app.wasm') return route.fulfill({contentType:'application/wasm',body:wasm});
         if (file === 'app.js' || file === 'app.vcs') {
-          return route.fulfill({contentType:file === 'app.js' ? 'text/javascript':'application/octet-stream',body:readFileSync(join(path,file))});
+          return route.fulfill({contentType:file === 'app.js' ? 'text/javascript':'application/octet-stream',body:file === 'app.js' ? script : readFileSync(join(path,file))});
         }
         if (!['js-host.js','wire.mjs','style.mjs','webgpu.mjs'].includes(file)) return route.abort();
         return route.fulfill({contentType:'text/javascript',body:readFileSync(join(__dirname,'browser',file))});
@@ -52,6 +57,27 @@ async function run() {
       if (failure) throw new Error(name+' '+failure);
       const contains = text => page.waitForFunction(value => [...host.nodes.values()].some(n => n.text.includes(value)),text);
       await contains(before);
+      if (adapt) assert.equal(await page.evaluate(() => host.page.document !== document),true);
+      if (name === 'browser-globals') {
+        await contains('keys 0');
+        assert.equal(await page.evaluate(() => host.page.platformChecks()),'');
+        await page.locator('canvas').focus();
+        await page.keyboard.press('A');
+        await contains('keys 1');
+        await contains('hash #/keys/1');
+        assert.equal(await page.evaluate(() => host.page.document.title),'mutations seen');
+      }
+      if (name === 'effect-ui-showcase') {
+        await page.waitForFunction(() => [...host.nodes.values()].some(n => n.image?.naturalWidth));
+      }
+      if (name === 'prosemirror-editor') {
+        assert.equal(await page.evaluate(() => host.page.paragraphs()),'Hello world / Second paragraph');
+        await page.evaluate(() => {
+          const editor = host.page.editor;
+          editor.dispatch(editor.state.tr.insertText("!",12));
+        });
+        await contains('Hello world!');
+      }
       const info = await page.evaluate(() => ({
         count: host.nodes.size,
         styled: [...host.nodes.values()].filter(n => n.resolved && Object.keys(n.resolved).length).length,

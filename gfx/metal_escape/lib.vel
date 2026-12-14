@@ -1,0 +1,181 @@
+import metal { core, device, encoder, library, resources, runtime, types }
+// Native Apple Metal compute and texture readback. The non-Darwin path
+// deliberately has no references to Objective-C symbols.
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+
+pub enum GfxError { UnsupportedOnBackend, InvalidHandle, OutOfMemory, ValidationFailed, ReadbackFailed }
+
+static if (Target.os == TargetOs.Darwin) {
+
+  fn validString(bytes: &[u8]) -> bool {
+    if (bytes.len < 2 || bytes[bytes.len-1] != 0) return false;
+    i: usize = 0;
+    while (i+1 < bytes.len) {
+      if (bytes[i] == 0) return false;
+      i += 1;
+    }
+    return true;
+  }
+
+  unsafe fn pipeline(dev: *u8, source: &[u8], entry: &[u8]) -> Result<runtime.Object,GfxError> {
+    options := runtime.Object.adopt(library.CompileOptions.new());
+    if (options.is_null()) return .Err(.OutOfMemory);
+    err: *u8 = nullptr;
+    lib := runtime.Object.adopt(device.Device.new_library_with_source(dev,source.ptr,options.get(),&err));
+    if (lib.is_null()) return .Err(.ValidationFailed);
+    err = nullptr;
+    kernel := runtime.Object.adopt(library.Library.get_function(lib.get(),entry.ptr,nullptr,&err));
+    if (kernel.is_null()) return .Err(.ValidationFailed);
+    err = nullptr;
+    pipe := runtime.Object.adopt(device.Device.new_compute_pipeline_state_with_function(dev,kernel.get(),&err));
+    if (pipe.is_null()) return .Err(.ValidationFailed);
+    return .Ok(move pipe);
+  }
+
+  unsafe fn finish(cmd: *u8, readback: *u8) -> Result<*u8,GfxError> {
+    core.CommandBuffer.commit(cmd);
+    core.CommandBuffer.wait_until_completed(cmd);
+    if (core.CommandBuffer.status(cmd) != types.MTLCommandBufferStatus_Completed) return .Err(.ReadbackFailed);
+    raw := resources.Buffer.contents(readback);
+    if (raw == nullptr) return .Err(.ReadbackFailed);
+    return .Ok(raw);
+  }
+
+  pub owned struct MetalEscape {
+    dev: runtime.Object,
+    queue: runtime.Object,
+  }
+  impl MetalEscape {
+    pub fn isSupported() -> bool {
+      unsafe {
+        pool := runtime.AutoreleasePool.new();
+        dev := runtime.Object.adopt(device.Device.system_default());
+        return !dev.is_null();
+      }
+    }
+
+    pub fn create() -> Result<Self,GfxError> {
+      unsafe {
+        pool := runtime.AutoreleasePool.new();
+        dev := runtime.Object.adopt(device.Device.system_default());
+        if (dev.is_null()) return .Err(.UnsupportedOnBackend);
+        queue := runtime.Object.adopt(device.Device.new_command_queue(dev.get()));
+        if (queue.is_null()) return .Err(.ValidationFailed);
+        out: MetalEscape = { .dev = move dev, .queue = move queue };
+        return .Ok(move out);
+      }
+    }
+
+    pub fn deviceName(self: &Self, a: AllocRef) -> Result<Vec<u8>,GfxError> {
+      out := Vec<u8>.new(a);
+      unsafe {
+        pool := runtime.AutoreleasePool.new();
+        raw := device.Device.name(self.dev.get());
+        if (raw != nullptr) {
+          n: usize = 0;
+          while (n < 256 && raw[n] != 0) n += 1;
+          bytes: &[u8] = { .ptr = raw, .len = n };
+          match out.pushSlice(bytes) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+        }
+      }
+      return .Ok(move out);
+    }
+
+    /// The kernel reads input from buffer(0) and writes one u32 per thread to buffer(1).
+    pub fn compileAndRunComputeU32(self: &Self, a: AllocRef, source: &[u8], entry: &[u8],
+                                  input: &[u32]) -> Result<Vec<u32>,GfxError> {
+      if (!validString(source) || !validString(entry)) return .Err(.InvalidHandle);
+      out := Vec<u32>.new(a);
+      if (input.len == 0) return .Ok(move out);
+      if (input.len > 0x3fffffffffffffffULL) return .Err(.InvalidHandle);
+      size := (u64)input.len * 4;
+      unsafe {
+        pool := runtime.AutoreleasePool.new();
+        dev := self.dev.get();
+        pipe := try pipeline(dev,source,entry);
+        inBuf := runtime.Object.adopt(device.Device.new_buffer_with_data(dev,(*const u8)input.ptr,size,types.MTLResourceOptions_StorageModeShared));
+        outBuf := runtime.Object.adopt(device.Device.new_buffer(dev,size,types.MTLResourceOptions_StorageModeShared));
+        if (inBuf.is_null() || outBuf.is_null()) return .Err(.OutOfMemory);
+        cmd := core.CommandQueue.new_command_buffer(self.queue.get());
+        if (cmd == nullptr) return .Err(.ValidationFailed);
+        enc := core.CommandBuffer.new_compute_command_encoder(cmd);
+        if (enc == nullptr) return .Err(.ValidationFailed);
+        encoder.ComputeCommandEncoder.set_compute_pipeline_state(enc,pipe.get());
+        encoder.ComputeCommandEncoder.set_buffer(enc,0,inBuf.get(),0);
+        encoder.ComputeCommandEncoder.set_buffer(enc,1,outBuf.get(),0);
+        encoder.ComputeCommandEncoder.dispatch_threads(enc,types.MTLSize.new((u64)input.len,1,1),types.MTLSize.new(32,1,1));
+        encoder.CommandEncoder.end_encoding(enc);
+
+        // A shared output buffer is CPU-visible upon command completion.
+        raw := try finish(cmd,outBuf.get());
+        data: &[u32] = { .ptr = (*const u32)raw, .len = input.len };
+        match out.pushSlice(data) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+      }
+      return .Ok(move out);
+    }
+
+    /// The 2D kernel writes texture(0). Return tightly packed RGBA8 rows.
+    pub fn runTextureComputeRgba8(self: &Self, a: AllocRef, source: &[u8], entry: &[u8],
+                                 width: u32, height: u32) -> Result<Vec<u8>,GfxError> {
+      if (!validString(source) || !validString(entry) || width == 0 || height == 0) return .Err(.InvalidHandle);
+      w := (u64)width;
+      h := (u64)height;
+      // Preserve row alignment for arbitrary widths on discrete GPUs.
+      pitch := (w*4+255) & ~255ULL;
+      if (h > 0xffffffffffffffffULL/pitch) return .Err(.InvalidHandle);
+      total := pitch*h;
+      out := Vec<u8>.new(a);
+      unsafe {
+        pool := runtime.AutoreleasePool.new();
+        dev := self.dev.get();
+        pipe := try pipeline(dev,source,entry);
+        desc := runtime.Object.adopt(resources.TextureDescriptor.new());
+        if (desc.is_null()) return .Err(.OutOfMemory);
+        resources.TextureDescriptor.set_texture_type(desc.get(),types.MTLTextureType_D2);
+        resources.TextureDescriptor.set_pixel_format(desc.get(),types.MTLPixelFormat_RGBA8Unorm);
+        resources.TextureDescriptor.set_width(desc.get(),w);
+        resources.TextureDescriptor.set_height(desc.get(),h);
+        resources.TextureDescriptor.set_storage_mode(desc.get(),types.MTLStorageMode_Private);
+        resources.TextureDescriptor.set_usage(desc.get(),types.MTLTextureUsage_ShaderRead|types.MTLTextureUsage_ShaderWrite);
+        texture := runtime.Object.adopt(device.Device.new_texture(dev,desc.get()));
+        readback := runtime.Object.adopt(device.Device.new_buffer(dev,total,types.MTLResourceOptions_StorageModeShared));
+        if (texture.is_null() || readback.is_null()) return .Err(.OutOfMemory);
+        cmd := core.CommandQueue.new_command_buffer(self.queue.get());
+        if (cmd == nullptr) return .Err(.ValidationFailed);
+        enc := core.CommandBuffer.new_compute_command_encoder(cmd);
+        if (enc == nullptr) return .Err(.ValidationFailed);
+        grid := types.MTLSize.new(w,h,1);
+        encoder.ComputeCommandEncoder.set_compute_pipeline_state(enc,pipe.get());
+        encoder.ComputeCommandEncoder.set_texture(enc,0,texture.get());
+        encoder.ComputeCommandEncoder.dispatch_threads(enc,grid,types.MTLSize.new(8,8,1));
+        encoder.CommandEncoder.end_encoding(enc);
+        blit := core.CommandBuffer.new_blit_command_encoder(cmd);
+        if (blit == nullptr) return .Err(.ValidationFailed);
+        encoder.BlitCommandEncoder.copy_from_texture_to_buffer(blit,texture.get(),0,0,types.MTLOrigin.defaultValue(),
+          grid,readback.get(),0,pitch,total,types.MTLBlitOption_None);
+        encoder.CommandEncoder.end_encoding(blit);
+        raw := try finish(cmd,readback.get());
+        match out.reserveExact((usize)(w*h*4)) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+        y: usize = 0;
+        while (y < (usize)h) {
+          row: &[u8] = { .ptr = raw + y*(usize)pitch, .len = (usize)w*4 };
+          match out.pushSlice(row) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+          y += 1;
+        }
+      }
+      return .Ok(move out);
+    }
+  }
+} else {
+  pub struct MetalEscape {}
+  impl MetalEscape {
+    pub fn isSupported() -> bool { return false; }
+    pub fn create() -> Result<Self,GfxError> { return .Err(.UnsupportedOnBackend); }
+    pub fn deviceName(self: &Self, a: AllocRef) -> Result<Vec<u8>,GfxError> { return .Ok(Vec<u8>.new(a)); }
+    pub fn compileAndRunComputeU32(self: &Self, a: AllocRef, source: &[u8], entry: &[u8],
+                                  input: &[u32]) -> Result<Vec<u32>,GfxError> { return .Err(.UnsupportedOnBackend); }
+    pub fn runTextureComputeRgba8(self: &Self, a: AllocRef, source: &[u8], entry: &[u8],
+                                 width: u32, height: u32) -> Result<Vec<u8>,GfxError> { return .Err(.UnsupportedOnBackend); }
+  }
+}

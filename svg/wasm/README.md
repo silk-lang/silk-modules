@@ -14,7 +14,7 @@ sh fonts/wasm/build.sh svg llvm
 node svg/wasm/test.mjs build/wasm/native build/wasm/llvm/svg.wasm
 ```
 
-[The parity test](test.mjs) passes 441 base fixtures and seven font faces through the JS host and a [native Vel executable](native.vel). It also renders 63 animation snapshots, 63 extended static cases and three compressed documents in Wasm and compares them against the native rendering of the upstream reference artwork. It compares the declared dimensions and every premultiplied RGBA channel exactly. It also checks output scaling without a viewBox, viewport fitting, straight-alpha conversion, invalid fonts and markup, oversized output and repeated renders. Direct and LLVM optimized Wasm both matched the native executable under Node. This measures native/Wasm agreement on the ported corpus. The separate [CPU suite](../tests.vel) compares inputs to reference artwork.
+[The parity test](test.mjs) passes 441 base fixtures and seven font faces through the JS host and a [native Vel executable](native.vel). It also renders 63 animation snapshots, 63 extended static cases, 70 [render harness pairs](../render_harness/fixtures.pairs) and three compressed documents in Wasm and compares them against the native rendering of the upstream reference artwork. It compares the declared dimensions and every premultiplied RGBA channel exactly. It also checks output scaling without a viewBox, viewport fitting, straight-alpha conversion, invalid fonts and markup, oversized output and repeated renders. Direct and LLVM optimized Wasm both matched all 640 images under Node. This measures native/Wasm agreement on the ported corpus. The separate [CPU suite](../tests.vel) compares inputs to reference artwork.
 
 ## Browser
 

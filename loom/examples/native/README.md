@@ -1,7 +1,7 @@
 # Loom on X11 and WebGPU
 
 This optional package runs the [Gallery, Showcase, Todo and Counter](../README.md)
-models in a native Linux window. The host translates window events with
+models, the [Reader navigation demo](reader.vel) and [Pad](../../guide/README.md) in a native Linux window. The host translates window events with
 SilkUI, uses its editor for the fields and builds a shared display list for
 the [WebGPU renderer](../../../graphics/ui_renderer/README.md) and CPU compositor.
 The browser examples and core Loom package do not require Dawn.
@@ -19,6 +19,8 @@ vel run --backend=llvm -O3
 vel run --backend=llvm -O3 -- --showcase
 vel run --backend=llvm -O3 -- --todo
 vel run --backend=llvm -O3 -- --counter
+vel run --backend=llvm -O3 -- --reader
+vel run --backend=direct -O3 -- --pad --cpu
 vel run --backend=direct -O3 -- --cpu
 ```
 
@@ -36,6 +38,19 @@ vel run --backend=direct -O3 -- --cpu
   synchronously.
 - In Counter, press Up, Down or Ctrl+R. Auto and Stop change the one-second
   subscription in Loom's runtime.
+- In Reader, scroll the 31-article feed with the wheel or Page Up, Page
+  Down, Home and End. Open an article, follow the related link or press
+  Share to copy the example link. Escape and Back pop the current sheet
+  or article. The feed loads in 400 ms and each article in two seconds
+  on a cancellable worker. Popping a loading article avoids waiting for
+  completion. The port skips the upstream deliberate 1.2-second stall
+  on article 31 and keeps the UI responsive. Links use in-memory paths.
+- In Pad, use Ctrl+N for New, Ctrl+O for Open, Ctrl+Shift+S for Save As,
+  Ctrl+Shift+C to copy the whole note and Ctrl+W to request a close.
+  Enter a UTF-8 file path and press Enter. Saving to an existing path
+  requires confirming replacement. Press Escape to cancel. Pad asks
+  before closing an edited note. New and Open replace the current note.
+  The Dark and Light buttons change appearance.
 
 ## Checking the window
 
@@ -49,7 +64,7 @@ export DISPLAY=:77
 export VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json
 vel build --backend=llvm -O3
 demo=.vel-cache/out/loom_examples_native
-for mode in '' --todo --counter --showcase
+for mode in '' --todo --counter --showcase --pad --reader
 do
   "$demo" --check $mode || exit 1
   "$demo" --check --cpu $mode || exit 1
@@ -58,14 +73,13 @@ done
 
 The [fixtures](fixtures.vel) exercise the upstream keyboard sequence, modal
 focus, dismissal, pointer selection and drag, virtual list limits, all
-exhibits, task saves and timer cancellation. The host checks a repeated
+exhibits, task saves, timer cancellation, Reader push and pop, article cancellation, clipboard sharing and Pad file operations.
+The Pad fixture uses a temporary note and the X11 clipboard. The host checks a repeated
 frame for glyph uploads and GPU handle growth. It compares all channels
-of the X11 drawable using one XGetImage per frame, before interaction and
+of the X11 drawable using the shared `X11Platform.readPixels` API, before interaction and
 again after resizing. CPU output must match exactly. WebGPU uses
 `Tolerance.frame()` from the renderer. A Direct and LLVM SwiftShader run
-each passed all eight readbacks. Gallery's maximum channel difference was
-34 with 28 of 2,393,600 channels differing by more than 8 on its first
-readback. The other seven readbacks had no such differences.
+each passed all twelve GPU readbacks and their CPU counterparts. Across these checks the maximum channel difference was one on WebGPU and zero on CPU.
 
 ## Upstream image comparison
 
