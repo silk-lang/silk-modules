@@ -2,6 +2,7 @@
 // stack stores call arguments in place. Only captured frames outlive calls.
 import heap_snapshot { HeapSnapshot, HeapKind, Label }
 import typed
+import generator { Handler, Resource, IterMode, Iterator, Activation, Stage, Action }
 import array_range as ranges { pos }
 import ecma_math as jsmath { SumPrecise }
 import reflection
@@ -186,12 +187,6 @@ owned struct Object {
 struct NativeFields { key: Link, object: u32 }
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
-struct Handler {
-  pc: u32, height: usize, start: u32, end: u32,
-  running: bool, action: Op, target: u32, value: Value,
-}
-enum IterMode : u8 { Sync, Async, AsyncFromSync }
-struct Resource { obj: Value, dispose: Value, iteratorHeight: usize, mode: IterMode }
 enum Status : u8 { Pending, Evaluating, Completed, Failed }
 struct ModuleState { namespace: Value, meta: Value, state: Status, error: RuntimeError, thrown: Value }
 
@@ -211,6 +206,8 @@ pub owned struct VM {
   weakPending: bool,
   weakReady: bool,
   arrayPrototype: u32,
+  arrayIteratorPrototype: u32,
+  generatorPrototype: u32,
   protoKey: u32,
   objectPrototypeTable: u32,
   functionPrototypeTable: u32,
@@ -222,6 +219,8 @@ pub owned struct VM {
   shadows: Vec<Shadow>,
   stack: Vec<Value>,
   handlers: Vec<Handler>,
+  generators: Vec<Activation>,
+  activeGenerator: usize,
   resources: Vec<Resource>,
   locals: Vec<Value>,
   log: ByteBuf,
@@ -231,6 +230,7 @@ pub owned struct VM {
   pub steps: u64,
   pub limit: u64,
   depth: usize,
+  callNames: [128]u32,
   // Local symbol IDs index their optional description. Equal descriptions
   // still produce distinct property keys, including after collection.
   symbols: Vec<u32>,
@@ -287,6 +287,8 @@ const LENGTH_READ_ONLY: u8 = 4;
 const DENSE_LIMIT: u32 = 4194304;
 const DEFINE_INDEX: i32 = 2097152;
 const OWN_DATA: i32 = 1048576;
+const ARRAY_ITERATOR_KIND: u8 = 248;
+const GENERATOR_KIND: u8 = 249;
 const DATE_KIND: u8 = 254;
 const BOX_KIND: u8 = 253;
 fn isDate(vm: &VM, object: Value) -> bool {
@@ -337,7 +339,7 @@ impl VM {
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
+      .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
   }
@@ -1061,6 +1063,13 @@ fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   if (vm.name(value,"Array.indexOf")) return vm.string("indexOf");
   if (vm.name(value,"Array.lastIndexOf")) return vm.string("lastIndexOf");
   if (vm.name(value,"Array.includes")) return vm.string("includes");
+  if (vm.name(value,"Array.values")) return vm.string("values");
+  if (vm.name(value,"Array.entries")) return vm.string("entries");
+  if (vm.name(value,"Array.keys")) return vm.string("keys");
+  if (vm.name(value,"ArrayIterator.next")) return vm.string("next");
+  if (vm.name(value,"Generator.next")) return vm.string("next");
+  if (vm.name(value,"Generator.return")) return vm.string("return");
+  if (vm.name(value,"Generator.throw")) return vm.string("throw");
   if (vm.name(value,"Math.log")) return vm.string("log");
   if (vm.name(value,"Number.isNaN")) return vm.string("isNaN");
   if (vm.name(value,"Number.isFinite")) return vm.string("isFinite");
@@ -1084,6 +1093,7 @@ fn nativeArity(method: str) -> u32 {
   if (named(method, "defineProperties apply splice slice substring substr split replace replaceAll "
                     "parseInt parse pow imul min max hypot getOwnPropertyDescriptor setPrototypeOf "
                     "hasOwn is assign create RegExp Proxy")) return 2;
+  if (named(method,"Array.values Array.keys Array.entries ArrayIterator.next Generator.iterator")) return 0;
   if (named(method, "pop shift reverse valueOf toString Object.prototype.toString trim trimStart trimEnd "
                     "toUpperCase toLowerCase random of log warn print")) return 0;
   return 1;
@@ -1135,11 +1145,13 @@ fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
     try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN);
     key = try vm.string("of");
     try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN);
-    methods: [3]str = { "Array.indexOf", "Array.lastIndexOf", "Array.includes" };
-    for (i: usize = 0; i < 3; i++) {
+    methods: [6]str = { "Array.indexOf", "Array.lastIndexOf", "Array.includes",
+      "Array.values", "Array.keys", "Array.entries" };
+    for (i: usize = 0; i < 6; i++) {
       name := try vm.string(methods[i][6..]);
       method := try vm.string(methods[i]);
       try intrinsicField(vm,proto,name,item(.Native,method.id),HIDDEN);
+      if (i == 3) try intrinsicField(vm,proto,item(.Symbol,ITERATOR),item(.Native,method.id),HIDDEN);
     }
   }
   else if (vm.name(value,"Object")) {
@@ -1891,6 +1903,23 @@ inline fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
   return readSlow(vm, obj, key, optional);
 }
 
+fn generatorBase(vm: &mut VM) -> Result<Value,AllocError> {
+  if (vm.generatorPrototype != 0) return .Ok(item(.Object,vm.generatorPrototype-1));
+  proto := try vm.object(5);
+  labels: [3]str = { "Generator.next","Generator.return","Generator.throw" };
+  for (i: usize = 0; i < 3; i++) {
+    key := try vm.string(labels[i][10..]);
+    method := try vm.program.strings.intern(labels[i]);
+    try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN);
+  }
+  iterator := try vm.program.strings.intern("Generator.iterator");
+  try intrinsicField(vm,proto,item(.Symbol,ITERATOR),item(.Native,iterator),HIDDEN);
+  tag := try vm.string("Generator");
+  try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY);
+  vm.generatorPrototype = proto.id+1;
+  return .Ok(proto);
+}
+
 fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, AllocError> {
   if (obj.tag == .Array && (reference(key) || key.tag == .Native)) {
     key = try toPropertyKey(vm,key);
@@ -2020,6 +2049,19 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     cursor = lookupParent(vm,cursor);
   }
   if (key.tag == .Private) return .Ok(vm.fail(.TypeError));
+  if (obj.tag == .Object && vm.objects.asSlice()[obj.id].kind == ARRAY_ITERATOR_KIND) {
+    if (key.tag == .Symbol && key.id == ITERATOR) {
+      id := try vm.program.strings.intern("Generator.iterator");
+      return .Ok(item(.Native,id));
+    }
+    if (key.tag == .Symbol && key.id == TO_STRING_TAG) return vm.string("Array Iterator");
+  }
+  if (key.tag == .Symbol && key.id == ITERATOR &&
+      ((obj.tag == .Array && (vm.arrayPrototype == 0 ||
+        (vm.objects.asSlice()[obj.id].kind & ARGUMENTS_ARRAY) != 0)) || obj.tag == .String || vm.isView(obj))) {
+    id := try vm.program.strings.intern("Array.values");
+    return .Ok(item(.Native,id));
+  }
   if (key.tag == .Symbol && key.id == HAS_INSTANCE && obj.tag == .Native && vm.name(obj,"Function.prototype")) {
     id := try vm.program.strings.intern("Function.prototype.hasInstance");
     return .Ok(item(.Native,id));
@@ -2027,6 +2069,11 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
   if (key.tag != .String) return .Ok(undefined());
   s := vm.program.strings.text(key.id);
   if (cursor.tag == .Undefined && eq(s,"__proto__")) return prototypeOf(vm,obj);
+  if (obj.tag == .Array && vm.arrayPrototype == 0 && named(s,"values keys entries")) {
+    label := eq(s,"values") ? "Array.values" : eq(s,"keys") ? "Array.keys" : "Array.entries";
+    id := try vm.program.strings.intern(label);
+    return .Ok(item(.Native,id));
+  }
   if (obj.tag == .Symbol && eq(s,"description")) {
     if (obj.id >= FIRST_WELL_KNOWN) {
       text := try ByteBuf.fromStr(vm.a,"Symbol.");
@@ -2053,7 +2100,10 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (eq(s, "prototype")) {
       if (f.arrow) return .Ok(undefined());
       proto := try vm.make(.Object);
-      vm.objects.asMutSlice()[proto.id].constructor = link(obj);
+      if ((f.flags & ast.GENERATOR) != 0) {
+        parent := try generatorBase(vm);
+        vm.objects.asMutSlice()[proto.id].proto = link(parent);
+      } else vm.objects.asMutSlice()[proto.id].constructor = link(obj);
       try assign(vm, obj, key, proto, 0);
       if (vm.fault == .None) hide(vm,obj,key);
       return .Ok(proto);
@@ -2154,7 +2204,6 @@ fn elements(vm: &mut VM, base: usize, len: usize, start: usize) -> Result<Value,
   return .Ok(arr);
 }
 
-struct Iterator { object: Value, next: Value }
 
 fn openIterator(vm: &mut VM, source: Value, method: Value) -> Result<Iterator, AllocError> {
   iter: Iterator = { undefined(), undefined() };
@@ -2256,9 +2305,12 @@ fn collect(vm: &mut VM, into: Value, source: Value, mapper: Value, receiver: Val
   length: usize = 0;
   indexed := false;
   iter: Iterator = { undefined(), undefined() };
-  if (!fast) {
+  if (!fast || (source.tag == .Array && (vm.arrayPrototype != 0 || vm.arrayIteratorPrototype != 0 ||
+      vm.objects.asSlice()[source.id].fields.len() != 0 ||
+      vm.objects.asSlice()[source.id].proto.tag != .Undefined))) {
     method := try read(vm, source, item(.Symbol, ITERATOR), false);
     if (vm.fault != .None) return .Ok(false);
+    fast = fast && vm.arrayIteratorPrototype == 0 && method.tag == .Native && vm.name(method,"Array.values");
     if (nullish(method) && arrayLike) {
       key := try vm.string("length");
       count := try read(vm, source, key, false);
@@ -2267,7 +2319,7 @@ fn collect(vm: &mut VM, into: Value, source: Value, mapper: Value, receiver: Val
       if (n > 0.0) length = (usize)n;
       indexed = true;
       fast = true;
-    } else iter = try openIterator(vm, source, method);
+    } else if (!fast) iter = try openIterator(vm, source, method);
   }
   for (i: usize = 0; vm.fault == .None; i++) {
     value := undefined();
@@ -2336,16 +2388,8 @@ fn copyOwn(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> 
 }
 
 fn spread(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> {
-  n := vm.len(source);
-  if (into.tag == .Array) {
-    if (source.tag == .Object) return collect(vm, into, source, undefined(), undefined(), false);
-    if (source.tag != .Array && source.tag != .String) { vm.fail(.TypeError); return .Ok(false); }
-    for (i: usize = 0; i < n; i++) {
-      val := try read(vm, source, number((f64)i), false);
-      try vm.add(into, val);
-    }
-  } else return copyOwn(vm,into,source);
-  return .Ok(true);
+  if (into.tag == .Array) return collect(vm,into,source,undefined(),undefined(),false);
+  return copyOwn(vm,into,source);
 }
 
 fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError> {
@@ -2389,6 +2433,150 @@ fn frameCall(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
     vm.locals.truncate(base);
   }
   return .Ok(result);
+}
+
+fn iteratorResult(vm: &mut VM, value: Value, done: bool) -> Result<Value,AllocError> {
+  result := try vm.object(2);
+  key := try vm.string("value");
+  try assign(vm,result,key,value,OWN_DATA);
+  key = try vm.string("done");
+  try assign(vm,result,key,boolean(done),OWN_DATA);
+  return .Ok(result);
+}
+
+fn indexedLength(vm: &mut VM, obj: Value) -> Result<usize,AllocError>;
+
+fn arrayIterator(vm: &mut VM, source: Value, mode: u8) -> Result<Value,AllocError> {
+  if (nullish(source)) return .Ok(vm.fail(.TypeError));
+  if (vm.arrayIteratorPrototype == 0) {
+    proto := try vm.make(.Object);
+    parent := try vm.make(.Object);
+    vm.objects.asMutSlice()[proto.id].proto = link(parent);
+    id := try vm.program.strings.intern("Generator.iterator");
+    try intrinsicField(vm,parent,item(.Symbol,ITERATOR),item(.Native,id),HIDDEN);
+    method := try vm.program.strings.intern("ArrayIterator.next");
+    key := try vm.string("next");
+    try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN);
+    vm.arrayIteratorPrototype = proto.id+1;
+  }
+  iter := try vm.make(.Object);
+  try vm.attachElements(iter.id);
+  try vm.add(iter,source);
+  obj := &mut vm.objects.asMutSlice()[iter.id];
+  obj.kind = ARRAY_ITERATOR_KIND;
+  obj.hint = mode;
+  obj.proto = link(item(.Object,vm.arrayIteratorPrototype-1));
+  return .Ok(iter);
+}
+
+fn arrayStep(vm: &mut VM, iter: Value) -> Result<Value,AllocError> {
+  if (iter.tag != .Object || vm.objects.asSlice()[iter.id].kind != ARRAY_ITERATOR_KIND)
+    return .Ok(vm.fail(.TypeError));
+  source := vm.list(iter.id).asSlice()[0];
+  if (source.tag == .Undefined) return iteratorResult(vm,undefined(),true);
+  index := vm.objects.asSlice()[iter.id].base;
+  mode := vm.objects.asSlice()[iter.id].hint;
+  length := try indexedLength(vm,source);
+  if (vm.fault != .None) return .Ok(undefined());
+  if (index >= length) {
+    vm.listMut(iter.id).asMutSlice()[0] = undefined();
+    return iteratorResult(vm,undefined(),true);
+  }
+  vm.objects.asMutSlice()[iter.id].base++;
+  key := number((f64)index);
+  if (mode == 1) return iteratorResult(vm,key,false);
+  value := try read(vm,source,key,false);
+  if (vm.fault != .None) return .Ok(undefined());
+  if (mode == 2) {
+    pair := try vm.make(.Array);
+    try vm.add(pair,key);
+    try vm.add(pair,value);
+    value = pair;
+  }
+  return iteratorResult(vm,value,false);
+}
+
+fn startGenerator(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value,
+    args: usize, argc: usize, callee: Value) -> Result<Value,AllocError> {
+  if ((f.flags & ast.STRICT) == 0 && !reference(receiver) && receiver.tag != .Native)
+    receiver = nullish(receiver) ? vm.global : try boxed(vm,receiver);
+  obj := try vm.make(.Object);
+  protoKey := try vm.string("prototype");
+  proto := try read(vm,callee,protoKey,false);
+  if (vm.fault != .None) return .Ok(undefined());
+  if (!reference(proto)) proto = try generatorBase(vm);
+  vm.objects.asMutSlice()[obj.id].proto = link(proto);
+  index := vm.generators.len();
+  try vm.generators.push(Activation.new(vm.a,obj.id,callee));
+  vm.objects.asMutSlice()[obj.id].kind = GENERATOR_KIND;
+  vm.objects.asMutSlice()[obj.id].base = index;
+  previous := vm.activeGenerator;
+  home := vm.home;
+  vm.home = vm.objects.asSlice()[callee.id].home.value();
+  vm.activeGenerator = index;
+  setup := frameCall(vm,f,parent,receiver,args,argc,callee);
+  vm.activeGenerator = previous;
+  vm.home = home;
+  _ := try setup;
+  if (vm.fault != .None) {
+    vm.generators.asMutSlice()[index].finish(vm.a);
+    return .Ok(undefined());
+  }
+  return .Ok(obj);
+}
+
+fn resumeGenerator(vm: &mut VM, obj: Value, action: Action, input: Value) -> Result<Value,AllocError> {
+  if (obj.tag != .Object || vm.objects.asSlice()[obj.id].kind != GENERATOR_KIND)
+    return .Ok(vm.fail(.TypeError));
+  index := vm.objects.asSlice()[obj.id].base;
+  state := &vm.generators.asSlice()[index];
+  stage := state.stage;
+  if (stage == .Running || stage == .Initializing) return .Ok(vm.fail(.TypeError));
+  if (stage == .Complete || (stage == .Start && action != .Next)) {
+    if (stage != .Complete) vm.generators.asMutSlice()[index].finish(vm.a);
+    if (action == .Throw) return .Ok(vm.raise(input));
+    return iteratorResult(vm,action == .Return ? input : undefined(),true);
+  }
+  base := vm.stack.len();
+  frame := state.frame;
+  callee := state.callee;
+  f := vm.program.functions()[vm.objects.asSlice()[callee.id].function];
+  try state.restore(&mut vm.stack,&mut vm.handlers,&mut vm.resources);
+  if (stage == .Yield) try vm.stack.push(input);
+  local := vm.frames.asSlice()[frame];
+  local.args = base;
+  vm.generators.asMutSlice()[index].stage = .Running;
+  vm.generators.asMutSlice()[index].action = action;
+  previous := vm.activeGenerator;
+  home := vm.home;
+  vm.home = vm.objects.asSlice()[callee.id].home.value();
+  vm.activeGenerator = index;
+  outcome := execute(vm,&f,frame,&mut local);
+  vm.activeGenerator = previous;
+  vm.home = home;
+  vm.stack.truncate(base);
+  value := try outcome;
+  done := vm.generators.asSlice()[index].stage != .Yield;
+  if (done) vm.generators.asMutSlice()[index].finish(vm.a);
+  if (vm.fault != .None) return .Ok(undefined());
+  if (!done && vm.generators.asSlice()[index].delegate.object.tag != .Undefined) return .Ok(value);
+  return iteratorResult(vm,value,done);
+}
+
+fn suspendGenerator(vm: &mut VM, pc: u32, frame: usize, environment: usize, base: usize,
+    arguments: Value, completion: Value, handlerBase: usize, resourceBase: usize) -> Result<bool,AllocError> {
+  vm.frames.asMutSlice()[frame].retained = true;
+  state := &mut vm.generators.asMutSlice()[vm.activeGenerator];
+  state.pc = pc;
+  state.frame = frame;
+  state.environment = environment;
+  state.arguments = arguments;
+  state.completion = completion;
+  try state.capture(base,vm.stack.asSlice()[base..],vm.handlers.asSlice()[handlerBase..],
+    vm.resources.asSlice()[resourceBase..]);
+  vm.handlers.truncate(handlerBase);
+  vm.resources.truncate(resourceBase);
+  return .Ok(true);
 }
 
 fn startModules(vm: &mut VM) -> Result<Value, AllocError>;
@@ -2440,6 +2628,7 @@ fn constructWithTarget(vm: &mut VM, callee: Value, receiver: Value, args: usize,
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError> {
   if (vm.depth >= 128) return .Ok(vm.fail(.Limit));
   if (callee.tag != .Function && callee.tag != .Native) return .Ok(vm.fail(.TypeError));
+  vm.callNames[vm.depth] = callee.tag == .Native ? callee.id : NO_NODE;
   vm.depth++;
   // Ordinary synchronous calls do not need the constructor, bound
   // receiver, async or class setup below. Save the routine by value
@@ -2499,7 +2688,11 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
     parent := vm.objects.asSlice()[callee.id].base;
     f := vm.program.functions()[fid];
     asynchronous := (f.flags & ast.ASYNC) != 0;
-    if ((f.flags & ast.GENERATOR) != 0 || (asynchronous && vm.prelude == NO_NODE)) result = vm.fail(.Unsupported);
+    if ((f.flags & ast.GENERATOR) != 0) {
+      if (construct) result = vm.fail(.TypeError);
+      else if (asynchronous) result = vm.fail(.Unsupported);
+      else result = try startGenerator(vm,&f,parent,receiver,args,argc,callee);
+    } else if (asynchronous && vm.prelude == NO_NODE) result = vm.fail(.Unsupported);
     else if (asynchronous && construct) result = vm.fail(.TypeError);
     else if ((construct && f.arrow) || (!construct && f.classInitializer)) result = vm.fail(.TypeError);
     else {
@@ -2774,6 +2967,27 @@ fn importMeta(vm: &mut VM, id: u32) -> Result<Value,AllocError> {
   return .Ok(meta);
 }
 
+// Use compiled names instead of reading mutable properties or invoking
+// user accessors during error construction. The host can add source details.
+fn captureStack(vm: &mut VM, error: Value, name: str, message: Value) -> Result<bool,AllocError> {
+  text := try ByteBuf.fromStr(vm.a,name);
+  if (message.tag == .String && vm.asText(message).len != 0) {
+    try text.pushStr(": ");
+    try text.pushStr(vm.asText(message));
+  }
+  for (i := vm.depth; i > 0;) {
+    id := vm.callNames[--i];
+    if (id == NO_NODE) continue;
+    label := vm.program.strings.text(id);
+    if (label.len == 0 || (i+1 == vm.depth && errorType(label))) continue;
+    try text.pushStr("\n    at ");
+    try text.pushStr(label);
+  }
+  key := try vm.string("stack");
+  stack := try vm.string(text.asStr());
+  return intrinsicField(vm,error,key,stack,HIDDEN);
+}
+
 fn takeException(vm: &mut VM) -> Result<Value,AllocError> {
   out := vm.thrown;
   if (vm.fault != .Exception) {
@@ -2783,14 +2997,17 @@ fn takeException(vm: &mut VM) -> Result<Value,AllocError> {
     if (vm.fault == .SyntaxError) name = "SyntaxError";
     out = try vm.make(.Object);
     id := try vm.program.strings.intern(name);
-    vm.objects.asMutSlice()[out.id].constructor = link(item(.Native, id));
-    key := try vm.string("name");
-    try assign(vm, out, key, item(.String, id), 0);
+    vm.fault = .None;
+    table := try nativeProperties(vm,item(.Native,id));
+    proto := vm.getField(table,"prototype");
+    vm.objects.asMutSlice()[out.id].proto = link(proto);
+    key := try vm.string("message");
     if (vm.message.tag == .String) {
       message := vm.message;
-      key = try vm.string("message");
-      try assign(vm, out, key, message, 0);
+      try intrinsicField(vm,out,key,message,HIDDEN);
     }
+    message := vm.message;
+    try captureStack(vm,out,name,message);
   }
   vm.thrown = undefined();
   vm.message = undefined();
@@ -2811,12 +3028,145 @@ fn deferredImport(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redi
   return vm.callback(hook,args);
 }
 
+// IteratorBindingInitialization. Keep the iterator record on the
+// operand stack so abrupt completion closes exactly the active iterator.
+fn unpackStep(vm: &mut VM, mode: i32, resourceBase: usize) -> Result<Value,AllocError> {
+  if (mode == 0) {
+    source := vm.pop();
+    method := undefined();
+    plain := source.tag == .Array && vm.arrayIteratorPrototype == 0;
+    if (!plain || vm.arrayPrototype != 0 || vm.objects.asSlice()[source.id].fields.len() != 0 ||
+        vm.objects.asSlice()[source.id].proto.tag != .Undefined) {
+      method = try read(vm,source,item(.Symbol,ITERATOR),false);
+      if (vm.fault != .None) return .Ok(undefined());
+      plain = plain && method.tag == .Native && vm.name(method,"Array.values");
+    }
+    if (plain) {
+      try vm.stack.push(source);
+      try vm.stack.push(number(0.0));
+      return .Ok(undefined());
+    }
+    iter := try openIterator(vm,source,method);
+    if (vm.fault != .None) return .Ok(undefined());
+    try vm.stack.push(iter.object);
+    try vm.stack.push(iter.next);
+    resource: Resource = { iter.object,undefined(),vm.stack.len(),IterMode.Sync };
+    try vm.resources.push(resource);
+    return .Ok(undefined());
+  }
+  iter: Iterator = { vm.peek(1),vm.peek(0) };
+  rest := mode == 2 ? try vm.make(.Array) : undefined();
+  if (iter.next.tag == .Undefined) return .Ok(rest);
+  if (iter.next.tag == .Number) {
+    // A plain array's own iterator cannot be observed. Carry only the
+    // next index, snapshotting neither the length nor the values.
+    index := (usize)iter.next.number;
+    cursor := vm.stack.len()-1;
+    while (index < vm.arrayLength(iter.object)) {
+      if (index >= DENSE_LIMIT) return .Ok(vm.fail(.RangeError));
+      value := try read(vm,iter.object,number((f64)index),false);
+      if (vm.fault != .None) return .Ok(undefined());
+      index++;
+      if (mode != 2) {
+        vm.stack.asMutSlice()[cursor] = number((f64)index);
+        return .Ok(value);
+      }
+      try vm.add(rest,value);
+    }
+    vm.stack.asMutSlice()[cursor] = undefined();
+    return .Ok(rest);
+  }
+  while (true) {
+    base := vm.stack.len();
+    step := try invoke(vm,iter.next,iter.object,base,0,false);
+    if (vm.fault == .None && !reference(step)) vm.fail(.TypeError);
+    done := true;
+    if (vm.fault == .None) {
+      key := try vm.string("done");
+      value := try read(vm,step,key,false);
+      done = vm.program.strings.truth(value);
+    }
+    if (vm.fault != .None || done) {
+      _ := iteratorMode(&mut vm.resources,resourceBase,base,true);
+      vm.stack.asMutSlice()[base-1] = undefined();
+      break;
+    }
+    if (mode == 3) break;
+    key := try vm.string("value");
+    value := try read(vm,step,key,false);
+    if (vm.fault != .None) {
+      _ := iteratorMode(&mut vm.resources,resourceBase,base,true);
+      break;
+    }
+    if (mode == 1) return .Ok(value);
+    if (vm.len(rest) >= DENSE_LIMIT) return .Ok(vm.fail(.RangeError));
+    try vm.add(rest,value);
+  }
+  return .Ok(rest);
+}
+
+struct Delegation { value: Value, done: bool, returning: bool }
+
+// yield* keeps the iterator's original next method. Return and throw are
+// looked up when sent, and a pending return can itself yield another result.
+fn delegateStep(vm: &mut VM, input: Value) -> Result<Delegation,AllocError> {
+  index := vm.activeGenerator;
+  iter := vm.generators.asSlice()[index].delegate;
+  action := vm.generators.asSlice()[index].action;
+  empty: Delegation = {};
+  vm.generators.asMutSlice()[index].delegate = { undefined(),undefined() };
+  if (iter.object.tag == .Undefined) {
+    method := try read(vm,input,item(.Symbol,ITERATOR),false);
+    iter = try openIterator(vm,input,method);
+    if (vm.fault != .None) return .Ok(empty);
+    action = .Next;
+    input = undefined();
+  }
+  method := iter.next;
+  if (action != .Next) {
+    key := try vm.string(action == .Return ? "return" : "throw");
+    method = try read(vm,iter.object,key,false);
+    if (vm.fault != .None) return .Ok(empty);
+    if (nullish(method)) {
+      if (action == .Return) return .Ok({input,true,true});
+      try closeIterator(vm,iter.object,.Sync);
+      if (vm.fault == .None) vm.fail(.TypeError);
+      return .Ok(empty);
+    }
+  }
+  base := vm.stack.len();
+  try vm.stack.push(input);
+  step := try invoke(vm,method,iter.object,base,1,false);
+  vm.stack.truncate(base);
+  if (vm.fault != .None) return .Ok(empty);
+  if (!reference(step)) { vm.fail(.TypeError); return .Ok(empty); }
+  doneKey := try vm.string("done");
+  done := try read(vm,step,doneKey,false);
+  if (vm.fault != .None) return .Ok(empty);
+  if (!vm.program.strings.truth(done)) {
+    vm.generators.asMutSlice()[index].delegate = iter;
+    return .Ok({step,false,false});
+  }
+  key := try vm.string("value");
+  value := try read(vm,step,key,false);
+  return .Ok({value,true,action == .Return});
+}
+
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
   completion := undefined();
   arguments := undefined();
   environment := frame;
+  if ((f.flags & ast.GENERATOR) != 0) {
+    state := &vm.generators.asSlice()[vm.activeGenerator];
+    if (state.stage == .Running) {
+      pc = state.pc;
+      completion = state.completion;
+      arguments = state.arguments;
+      environment = state.environment;
+    }
+  }
   while (pc < f.end) {
     if (vm.steps >= vm.limit) return .Ok(vm.fail(.Limit));
     vm.steps++;
@@ -2825,10 +3175,30 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     inst := &vm.program.instructions.asSlice()[pc++];
     vm.offset = inst.source;
     op := inst.op;
+    if (op == Op.Resume) {
+      if ((f.flags & ast.GENERATOR) == 0) return .Ok(vm.fail(.Invalid));
+      action := vm.generators.asSlice()[vm.activeGenerator].action;
+      if (action == .Next) continue;
+      op = action == .Throw ? Op.Throw : Op.Return;
+    }
     mode := (i32)inst.mode;
     x := inst.x;
     y := inst.y;
     out: Value = {};
+    if (op == Op.Delegate) {
+      if ((f.flags & ast.GENERATOR) == 0) return .Ok(vm.fail(.Invalid));
+      input := vm.pop();
+      answer := try delegateStep(vm,input);
+      if (vm.fault == .None) {
+        if (!answer.done) {
+          try suspendGenerator(vm,pc-1,frame,environment,local.args,arguments,completion,handlerBase,resourceBase);
+          return .Ok(answer.value);
+        }
+        try vm.stack.push(answer.value);
+        if (!answer.returning) continue;
+        op = .Return;
+      }
+    }
     if ((op == Op.Load || op == Op.LoadField) && environment == frame && local.shadow == 0 &&
         (op == Op.LoadField ? (u32)mode : y) <= 1) {
       // The current and immediate outer activation cover most reads.
@@ -3157,6 +3527,14 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       home := vm.program.functions()[x].classInitializer ? out : vm.home;
       vm.objects.asMutSlice()[out.id].home = link(home);
       vm.frames.asMutSlice()[frame].retained = true;
+    } else if (op == Op.Delegate) {
+      // Only a failed delegation reaches the common exception path.
+      if (vm.fault == .None) return .Ok(vm.fail(.Invalid));
+    } else if (op == Op.Yield) {
+      if ((f.flags & ast.GENERATOR) == 0) return .Ok(vm.fail(.Invalid));
+      value := mode == 0 ? undefined() : vm.pop();
+      try suspendGenerator(vm,pc,frame,environment,local.args,arguments,completion,handlerBase,resourceBase);
+      return .Ok(value);
     } else if (op == Op.Pop) { vm.pop(); continue; }
     else if (op == Op.Dup) out = vm.peek(0);
     else if (op == Op.Completion) { completion = vm.pop(); continue; }
@@ -3377,6 +3755,9 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       if (op == Op.Append) try vm.add(obj, v);
       else try spread(vm, obj, v);
       if (vm.fault == .None) continue;
+    } else if (op == Op.Unpack) {
+      out = try unpackStep(vm,mode,resourceBase);
+      if (vm.fault == .None && (mode == 0 || mode == 3)) continue;
     } else if (op == Op.IterNext) {
       obj := vm.peek(1);
       if (mode == 1 && obj.tag == .Native) obj = try nativeProperties(vm,obj);
@@ -3391,8 +3772,14 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
           method = try read(vm,obj,item(.Symbol,ASYNC_ITERATOR),false);
           kind = nullish(method) ? IterMode.AsyncFromSync : IterMode.Async;
         }
-        if (nullish(method) && vm.fault == .None && (!indexed || vm.objects.asSlice()[obj.id].fields.len() != 0))
+        if (nullish(method) && vm.fault == .None && (!indexed || vm.objects.asSlice()[obj.id].fields.len() != 0 ||
+            vm.arrayPrototype != 0 || vm.arrayIteratorPrototype != 0)) {
           method = try read(vm,obj,item(.Symbol,ITERATOR),false);
+          if (method.tag == .Native && vm.name(method,"Array.values") &&
+              (vm.arrayIteratorPrototype == 0 || vm.objects.asSlice()[vm.arrayIteratorPrototype-1].fields.len() == 0))
+            method = undefined();
+          else if (nullish(method)) indexed = false;
+        }
       }
       if (mode != 1 && (!indexed || !nullish(method) || cursor.tag != .Number || vm.fault != .None)) {
         iter: Iterator = { obj, cursor };
@@ -3949,15 +4336,21 @@ fn isArray(vm: &VM, value: Value) -> bool {
 
 // ArraySpeciesCreate for array-producing walks. Plain arrays without a
 // constructor override can be allocated directly.
+fn plainResult(vm: &mut VM, size: usize) -> Result<Value,AllocError> {
+  result := try vm.make(.Array);
+  if (size != 0) try vm.listMut(result.id).pushRepeated(item(.Hole,0),size);
+  return .Ok(result);
+}
+
 fn arrayResult(vm: &mut VM, obj: Value, size: usize) -> Result<Value,AllocError> {
-  if (!isArray(vm,obj)) return vm.make(.Array);
+  if (!isArray(vm,obj)) return plainResult(vm,size);
   if (obj.tag == .Array && vm.objects.asSlice()[obj.id].fields.len() == 0 &&
       vm.objects.asSlice()[obj.id].proto.tag == .Undefined && vm.arrayPrototype == 0)
-    return vm.make(.Array);
+    return plainResult(vm,size);
   key := try vm.string("constructor");
   ctor := try read(vm,obj,key,false);
   if (vm.fault != .None) return .Ok(undefined());
-  if (ctor.tag == .Undefined) return vm.make(.Array);
+  if (ctor.tag == .Undefined) return plainResult(vm,size);
   if (ctor.tag != .Native && !reference(ctor)) return .Ok(vm.fail(.TypeError));
   species := try read(vm,ctor,item(.Symbol,SPECIES),false);
   if (vm.fault != .None) return .Ok(undefined());
@@ -3966,7 +4359,7 @@ fn arrayResult(vm: &mut VM, obj: Value, size: usize) -> Result<Value,AllocError>
     while (parent.tag == .Function) parent = vm.objects.asSlice()[parent.id].proto.value();
     if (parent.tag == .Native && vm.name(parent,"Array")) species = ctor;
   }
-  if (nullish(species) || (species.tag == .Native && vm.name(species,"Array"))) return vm.make(.Array);
+  if (nullish(species) || (species.tag == .Native && vm.name(species,"Array"))) return plainResult(vm,size);
   if (!constructible(vm,species)) return .Ok(vm.fail(.TypeError));
   base := vm.stack.len();
   try vm.stack.push(number((f64)size));
@@ -3977,9 +4370,12 @@ fn arrayResult(vm: &mut VM, obj: Value, size: usize) -> Result<Value,AllocError>
 
 fn writeResult(vm: &mut VM, dest: Value, index: usize, value: Value) -> Result<bool,AllocError> {
   if (index >= DENSE_LIMIT) { vm.fail(.RangeError); return .Ok(false); }
-  if (dest.tag == .Array && index == vm.len(dest) && vm.objects.asSlice()[dest.id].kind == 0 &&
-      !vm.objects.asSlice()[dest.id].sealed && vm.objects.asSlice()[dest.id].function == 0)
-    return vm.add(dest,value);
+  if (dest.tag == .Array && index <= vm.len(dest) && vm.objects.asSlice()[dest.id].kind == 0 &&
+      !vm.objects.asSlice()[dest.id].sealed && vm.objects.asSlice()[dest.id].function == 0) {
+    if (index == vm.len(dest)) return vm.add(dest,value);
+    if (value.tag != .Hole) vm.listMut(dest.id).asMutSlice()[index] = value;
+    return .Ok(true);
+  }
   if (value.tag == .Hole) return .Ok(true);
   if (!(try assign(vm,dest,number((f64)index),value,DEFINE_INDEX))) {
     vm.fail(.TypeError);
@@ -4057,10 +4453,7 @@ fn walkArray(vm: &mut VM, method: str, obj: Value, first: Value, second: Value, 
     i := reverse ? n-1-offset : offset;
     v := find || findIndex ? try read(vm,obj,number((f64)i),false) : try arrayValue(vm,obj,i);
     if (vm.fault != .None) return .Ok(undefined());
-    if (v.tag == .Hole) {
-      if (map && !(try writeResult(vm,result,i,v))) return .Ok(undefined());
-      continue;
-    }
+    if (v.tag == .Hole) continue;
     if (reduce && !initialized) { result = v; initialized = true; continue; }
     base := vm.stack.len();
     if (reduce) try vm.stack.push(result);
@@ -4872,7 +5265,8 @@ fn fromEntries(vm: &mut VM, source: Value) -> Result<Value,AllocError> {
   out := try vm.object(0);
   method := try read(vm,source,item(.Symbol,ITERATOR),false);
   if (vm.fault != .None) return .Ok(undefined());
-  if (method.tag == .Undefined && source.tag == .Array) {
+  if ((method.tag == .Undefined || (vm.arrayIteratorPrototype == 0 && method.tag == .Native &&
+      vm.name(method,"Array.values"))) && source.tag == .Array) {
     for (i: usize = 0; i < vm.len(source); i++) {
       pair := vm.at(source,i);
       if (!(try entryPair(vm,out,pair))) break;
@@ -5499,8 +5893,9 @@ fn sumPrecise(vm: &mut VM, source: Value) -> Result<Value,AllocError> {
 
   // Arrays and typed arrays have implicit iterators in this VM. Observe an
   // explicit override first, and re-read length if an array getter ran.
-  if (method.tag == .Undefined && (source.tag == .Array || vm.isView(source))) {
-    if (try hasProperty(vm,source,key)) return .Ok(vm.fail(.TypeError));
+  if ((method.tag == .Undefined || (vm.arrayIteratorPrototype == 0 && method.tag == .Native &&
+      vm.name(method,"Array.values"))) && (source.tag == .Array || vm.isView(source))) {
+    if (method.tag == .Undefined && (try hasProperty(vm,source,key))) return .Ok(vm.fail(.TypeError));
     if (vm.isView(source)) {
       slot := &vm.objects.asSlice()[source.id];
       store := &vm.stores.asSlice()[slot.storage-1];
@@ -5555,6 +5950,23 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   label := vm.program.strings.text(callee.id);
   first := vm.arg(args, argc, 0);
   second := vm.arg(args, argc, 1);
+  if (label.len >= 10 && label[0] == 65) {
+    if (eq(label,"ArrayIterator.next")) return arrayStep(vm,receiver);
+    if (named(label,"Array.values Array.entries Array.keys")) {
+      if (construct) return .Ok(vm.fail(.TypeError));
+      mode: u8 = eq(label,"Array.keys") ? 1 : eq(label,"Array.entries") ? 2 : 0;
+      return arrayIterator(vm,receiver,mode);
+    }
+  }
+  if (label.len >= 14 && label[0] == 71) {
+    if (eq(label,"Generator.iterator")) return .Ok(receiver);
+    if (named(label,"Generator.next Generator.return Generator.throw")) {
+      if (construct) return .Ok(vm.fail(.TypeError));
+      action := eq(label,"Generator.next") ? Action.Next :
+        eq(label,"Generator.throw") ? Action.Throw : Action.Return;
+      return resumeGenerator(vm,receiver,action,first);
+    }
+  }
   if (label.len == 30 && eq(label,"Function.prototype.hasInstance")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return instanceOf(vm,first,receiver,true);
@@ -5666,12 +6078,15 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     proto := vm.getField(table,"prototype");
     vm.objects.asMutSlice()[obj.id].proto = link(proto);
     key := try vm.string("message");
+    stackMessage := undefined();
     if (first.tag != .Undefined) {
       plain := try toPrimitiveHint(vm,first,"string");
       if (vm.fault != .None || plain.tag == .Symbol) return .Ok(vm.fail(.TypeError));
       message := try asString(vm,plain);
       try intrinsicField(vm,obj,key,message,HIDDEN);
+      stackMessage = message;
     }
+    try captureStack(vm,obj,method,stackMessage);
     if (second.tag == .Object) {
       key = try vm.string("cause");
       if (try own(vm,second,key)) {
@@ -6180,10 +6595,18 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
 // The wrapper also runs on return and uncaught throw. Limit and internal
 // VM failures must not execute more script.
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError> {
+  if (vm.depth != 0) vm.callNames[vm.depth-1] = f.name;
   // Activation boundaries partition reusable stacks. A nested call cannot
   // consume its caller's catch handlers, iterators or using declarations.
   handlerBase := vm.handlers.len();
   resourceBase := vm.resources.len();
+  if ((f.flags & ast.GENERATOR) != 0) {
+    state := &vm.generators.asSlice()[vm.activeGenerator];
+    if (state.stage == .Running) {
+      handlerBase -= state.handlers.len();
+      resourceBase -= state.resources.len();
+    }
+  }
   oldStrict := vm.strict;
   vm.strict = (f.flags & ast.STRICT) != 0;
   outcome := instructions(vm, f, frame, local, handlerBase, resourceBase);
@@ -6320,6 +6743,7 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redirec
   id := linker.findModule(vm.program.modules(), index);
   if (id == NO_NODE) return .Ok(vm.fail(.TypeError));
   if (vm.depth >= 128) return .Ok(vm.fail(.Limit));
+  vm.callNames[vm.depth] = NO_NODE;
   vm.depth++;
   result := try evaluate(vm, id, 0);
   vm.depth--;
@@ -6764,6 +7188,8 @@ impl Trace {
 
   fn mark(self: &mut Self, vm: &VM, roots: &[Value]) -> Result<bool,AllocError> {
     try self.value(vm.global);
+    if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1));
+    if (vm.generatorPrototype != 0) try self.value(item(.Object,vm.generatorPrototype-1));
     if (vm.global.tag == .Object) try self.value(item(.String,vm.protoKey));
     try self.value(vm.home);
     try self.value(vm.completion);
@@ -6817,6 +7243,25 @@ impl Trace {
         self.strings.asMutSlice()[obj.base] = 1;
       }
       if (tag == .Function && obj.function != NO_NODE) try self.frame(vm,obj.base);
+      if (tag == .Object && obj.kind == GENERATOR_KIND) {
+        state := &vm.generators.asSlice()[obj.base];
+        if (state.stage != .Complete) {
+          try self.frame(vm,state.frame);
+          try self.frame(vm,state.environment);
+          try self.value(state.callee);
+          try self.value(state.arguments);
+          try self.value(state.completion);
+          try self.value(state.delegate.object);
+          try self.value(state.delegate.next);
+          for (j: usize = 0; j < state.operands.len(); j++) try self.value(state.operands.asSlice()[j]);
+          for (j: usize = 0; j < state.handlers.len(); j++) try self.value(state.handlers.asSlice()[j].value);
+          for (j: usize = 0; j < state.resources.len(); j++) {
+            r := state.resources.asSlice()[j];
+            try self.value(r.obj);
+            try self.value(r.dispose);
+          }
+        }
+      }
       if (obj.storage != 0) {
         self.stores.asMutSlice()[obj.storage-1] = 1;
         try self.value(vm.stores.asSlice()[obj.storage-1].owner);
@@ -6884,6 +7329,25 @@ impl Trace {
       vm.frames.asMutSlice()[pos-1] = env;
     }
     vm.frames.truncate(frames);
+    // Reclaim dead continuations before recycling object identities.
+    // swapRemove can move a live record, so update its owner immediately.
+    for (i := vm.generators.len(); i > 0;) {
+      i--;
+      owner := vm.generators.asSlice()[i].owner;
+      if (self.objects.asSlice()[owner] == 0) {
+        _ := vm.generators.swapRemove(i);
+        if (i < vm.generators.len()) {
+          moved := vm.generators.asSlice()[i].owner;
+          vm.objects.asMutSlice()[moved].base = i;
+        }
+      } else {
+        state := &mut vm.generators.asMutSlice()[i];
+        if (state.stage != .Complete) {
+          state.frame = self.frames.asSlice()[state.frame]-1;
+          state.environment = self.frames.asSlice()[state.environment]-1;
+        }
+      }
+    }
   }
 }
 
@@ -7056,6 +7520,25 @@ impl SnapshotIndex {
     try self.link(g,from,obj.constructor.value(),.Constructor,0);
     try self.link(g,from,obj.classBody.value(),.ClassBody,0);
     try self.link(g,from,obj.proxy.value(),.Proxy,0);
+    if (tag == .Object && obj.kind == GENERATOR_KIND) {
+      state := &vm.generators.asSlice()[obj.base];
+      if (state.stage != .Complete) {
+        try g.strong(from,self.frames+state.frame,.Context,0);
+        if (state.environment != state.frame) try g.strong(from,self.frames+state.environment,.Context,1);
+        try self.link(g,from,state.callee,.Target,0);
+        try self.link(g,from,state.arguments,.Value,0);
+        try self.link(g,from,state.completion,.Value,1);
+        try self.link(g,from,state.delegate.object,.Value,2);
+        try self.link(g,from,state.delegate.next,.Value,3);
+        for (j: usize = 0; j < state.operands.len(); j++) try self.link(g,from,state.operands.asSlice()[j],.Slot,j);
+        for (j: usize = 0; j < state.handlers.len(); j++) try self.link(g,from,state.handlers.asSlice()[j].value,.Value,j+4);
+        for (j: usize = 0; j < state.resources.len(); j++) {
+          r := state.resources.asSlice()[j];
+          try self.link(g,from,r.obj,.Value,state.handlers.len()+4+j*2);
+          try self.link(g,from,r.dispose,.Value,state.handlers.len()+5+j*2);
+        }
+      }
+    }
     if (tag == .Pattern) {
       try g.strong(from,Self.at(&self.strings,obj.function),.Source,0);
       try g.strong(from,Self.at(&self.strings,obj.base),.Flags,0);
