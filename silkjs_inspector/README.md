@@ -22,7 +22,7 @@ exe=../silkjs_runtime/.vel-cache/out/silkjs-native
 python3 tests.py "$exe" --upstream ../../modules/silkjs/modules/runtime/tests
 ~~~
 
-For embedding, add the three `Builtin` records in [native.vel](../silkjs_runtime/native.vel) to the array passed to `Runtime.buildWithBuiltins`. Initialize one `Inspector.make(allocator)` per runtime. Include `{ inspector.HOST, &mut instance }` among the extensions on every turn. The [provider](lib.vel) depends on the Vel JS engine and standard library. The [JS bindings](bootstrap.vel) use the runtime's EventEmitter, collections, promises and Buffer implementations. No additional compiler link flags are required. The optional URL regular-expression test needs PCRE2-8.
+For embedding, add the three `Builtin` records in [native.vel](../silkjs_runtime/native.vel) to the array passed to `Runtime.buildWithBuiltins`. Initialize one `Inspector.make(allocator)` per runtime. Include `{ inspector.HOST, &mut instance }` among the extensions on every turn. The [provider](lib.vel) depends on the Vel JS engine and standard library. The [JS bindings](bootstrap.vel) use the runtime's EventEmitter, collections, promises and Buffer implementations. No additional compiler link flags are required. URL patterns use the built-in Vel regular-expression engine.
 
 ## Supported behavior
 

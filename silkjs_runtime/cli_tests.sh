@@ -80,11 +80,9 @@ for backend in direct llvm; do
     expect 'invocation passed' invocation.cjs
     expect 'async passed' async.cjs
     expect 'promises passed' promises.cjs
-    if [[ "${SILKJS_PCRE2:-0}" == 1 ]]; then
-      node semantics.cjs > "$work/expected"
-      "$exe" semantics.cjs > "$work/actual"
-      diff -u "$work/expected" "$work/actual"
-    fi
+    node semantics.cjs > "$work/expected"
+    "$exe" semantics.cjs > "$work/actual"
+    diff -u "$work/expected" "$work/actual"
     expect $'import require loaded 42\nblocked' "$work/conditions.mjs"
     expect $'custom custom loaded 42\nblocked' -C custom "$work/conditions.mjs"
     expect $'custom custom loaded 42\nblocked' --conditions=unused --conditions=custom "$work/conditions.mjs"

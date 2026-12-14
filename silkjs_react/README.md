@@ -2,7 +2,7 @@
 
 [This driver](main.vel) ports the [SilkJS React workload](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/bench/react) to the Vel SilkJS VM. The production React 19.3.1 and react-reconciler 0.34.0 bundle runs unchanged. Host operations count elements and text nodes. The benchmark excludes layout and painting.
 
-Use the trusted upstream checkout at revision f87d615. No npm installation or rebuild is needed. The bundle stays in its original checkout. Its SHA-256 digest is 36de4f7d0106df2be861dc59c04fef3b909d3284feb1fa0818256f210949dc93. [tests.py](tests.py) verifies the digest before running that code. On Linux the driver needs the SQLite runtime library and PCRE2-8 for regular expressions used in bundle startup. It uses no browser or Node runtime to render. The differential tests use Python 3 and Node.
+Use the trusted upstream checkout at revision f87d615. No npm installation or rebuild is needed. The bundle stays in its original checkout. Its SHA-256 digest is 36de4f7d0106df2be861dc59c04fef3b909d3284feb1fa0818256f210949dc93. [tests.py](tests.py) verifies the digest before running that code. On Linux the driver needs the SQLite runtime library. It uses no browser or Node runtime to render. The differential tests use Python 3 and Node.
 
 ~~~sh
 cd silkjs_react
