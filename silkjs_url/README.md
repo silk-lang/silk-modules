@@ -2,7 +2,7 @@
 
 The package exposes `URL` and `URLSearchParams` through the SilkJS core
 prelude. CommonJS and ES modules can use `node:url`, `url`,
-`node:querystring` and `querystring`. The Vel parser uses the standard
+`node:querystring` and `querystring`. The [shared parser](../web_url/) uses the standard
 library's IDNA tables, IP address and percent codecs. It resolves relative
 references directly against parsed base components and uses separate
 escaping rules for paths, credentials, queries and fragments.

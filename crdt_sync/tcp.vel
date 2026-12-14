@@ -2,14 +2,14 @@
 // byte count. One deadline covers connecting, sending and receiving.
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
-import std.net { Endpoint, TcpStream, NetError }
+import std.net { Endpoint, TcpListener, TcpStream, NetError }
 import std.time { Instant }
 import crdt_sync { Document, Client }
 
 pub const DEFAULT_PORT: u16 = 7470;
 pub const MAX_MESSAGE: u64 = 268435456;
 pub const TIMEOUT_MS: u64 = 30000;
-pub enum Error { Network(NetError), Allocation, Oversized, Timeout, Protocol }
+pub enum Error { Accept(NetError), Network(NetError), Allocation, Oversized, Timeout, Protocol }
 
 fn budget(start: Instant) -> Result<i32, Error> {
   elapsed := start.elapsed();
@@ -40,28 +40,89 @@ pub fn readMessage(a: AllocRef, stream: &mut TcpStream, start: Instant) -> Resul
   for (i: usize = 8; i > 0; i--) length = (length << 8) | (u64)header[i - 1];
   if (length > MAX_MESSAGE) return .Err(.Oversized);
   out := ByteBuf.new(a);
-  chunk: [16384]u8 = {};
+  // Grow only as data arrives. A header alone can reserve at most one
+  // chunk. readExact fills the appended range or we discard it on error.
   remaining := (usize)length;
   while (remaining > 0) {
-    n := remaining > 16384 ? (usize)16384 : remaining;
+    n := remaining > 65536 ? (usize)65536 : remaining;
     stream.setReadTimeoutMs(try budget(start));
-    match stream.readExact(chunk[..n]) { .Ok(_) => {}, .Err(e) => { return .Err(.Network(e)); }, };
-    match out.pushBytes(chunk[..n]) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    pos := out.len();
+    match unsafe { out.extendUninitialized(n) } { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }, };
+    match stream.readExact(out.asMutBytes()[pos..]) {
+      .Ok(_) => {},
+      .Err(e) => { out.truncate(pos); return .Err(.Network(e)); },
+    };
     remaining -= n;
   }
   return .Ok(out);
 }
 
-pub fn sync(a: AllocRef, client: &mut Client, doc: &mut Document, port: u16) -> Result<bool, Error> {
-  req := match client.request(doc) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
-  start := Instant.now();
-  stream := match TcpStream.connectTimeoutMs(Endpoint.loopback(port), (i32)TIMEOUT_MS) {
-    .Ok(v) => v, .Err(e) => { return .Err(.Network(e)); },
+pub fn listenLocal(port: u16) -> Result<TcpListener, Error> {
+  return match TcpListener.bindReusable(Endpoint.loopback(port), 128) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(.Network(e)),
   };
-  try writeMessage(&mut stream, req.asBytes(), start);
-  match stream.shutdownWrite() { .Ok(_) => {}, .Err(e) => { return .Err(.Network(e)); }, };
-  res := try readMessage(a, &mut stream, start);
-  ok := match client.receive(doc, res.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
-  if (!ok) return .Err(.Protocol);
-  return .Ok(true);
+}
+
+pub fn boundPort(listener: &TcpListener) -> u16 {
+  return match listener.localAddress() { .Ok(ep) => ep.port, .Err(_) => 0 };
+}
+
+pub fn connectLocal(port: u16, start: Instant) -> Result<TcpStream, Error> {
+  return match TcpStream.connectTimeoutMs(Endpoint.loopback(port), try budget(start)) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(.Network(e)),
+  };
+}
+
+// The listener stays open. Each accepted stream is dropped after a single
+// request, including rejected frames and failed database transactions.
+pub fn serveOne<S>(a: AllocRef, listener: &TcpListener, server: &mut S) -> Result<bool, Error> {
+  stream := match listener.accept() { .Ok(v) => v, .Err(e) => { return .Err(.Accept(e)); }, };
+  start := Instant.now();
+  req := match readMessage(a, &mut stream, start) {
+    .Ok(v) => v,
+    .Err(e) => {
+      match e {
+        .Oversized => { return .Ok(false); },
+        .Network(n) => { if (n == NetError.Closed) return .Ok(false); },
+        _ => {},
+      };
+      return .Err(e);
+    },
+  };
+  reply := match server.handle(req.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
+  data := match reply { .Some(v) => v, .None => { return .Ok(false); }, };
+  return writeMessage(&mut stream, data.asBytes(), start);
+}
+
+pub struct TcpTransport {
+  alloc: AllocRef,
+  port: u16,
+}
+
+impl TcpTransport {
+  pub fn to(a: AllocRef, port: u16) -> Self {
+    transport: TcpTransport = { a, port };
+    return transport;
+  }
+  pub fn exchange(self: &Self, request: &[u8]) -> Result<ByteBuf, Error> {
+    start := Instant.now();
+    stream := try connectLocal(self.port, start);
+    try writeMessage(&mut stream, request, start);
+    match stream.shutdownWrite() { .Ok(_) => {}, .Err(e) => { return .Err(.Network(e)); }, };
+    return readMessage(self.alloc, &mut stream, start);
+  }
+  // Client.exchange and in-process servers share this adapter signature.
+  pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>, Error> {
+    reply := try self.exchange(request);
+    return .Ok(.Some(reply));
+  }
+}
+
+pub fn sync(a: AllocRef, client: &mut Client, doc: &mut Document, port: u16) -> Result<bool, Error> {
+  transport := TcpTransport.to(a, port);
+  result := client.exchange<TcpTransport, Error>(doc, &mut transport);
+  return match result {
+    .Ok(ok) => ok ? .Ok(true) : .Err(.Protocol),
+    .Err(e) => match e { .Allocation => .Err(.Allocation), .Transport(reason) => .Err(reason) },
+  };
 }

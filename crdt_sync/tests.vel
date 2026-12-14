@@ -4,14 +4,15 @@ import crdt_sync.conformance as conformance
 import crdt_sync { Document, DeltaPacket, Applied, Client, MemoryServer }
 import crdt_text.rich { RichText }
 import crdt { DeltaId, Map, Reader }
-import std.mem.allocator { AllocRef }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.thread { spawnWith }
 import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 import std.collections.bytes { ByteBuf }
 import std.text
 import std.net { Endpoint, TcpListener, TcpStream }
 import std.time { Instant }
-import crdt_sync.tcp { readMessage, writeMessage }
+import crdt_sync.tcp as tcp { readMessage, writeMessage }
 
 fn check(a: AllocRef) -> Result<i32, AllocError> {
   x := Document.make(a, 1);
@@ -261,9 +262,98 @@ fn serverPersists(a: AllocRef) -> Result<i32, AllocError> {
   return .Ok(0);
 }
 
-fn main() -> i32 {
+// Port of sync/src/tcp_tests.silk. The write precedes accept on purpose.
+// Neither client has to half-close its socket for the server to respond.
+fn roundTrip<S>(a: AllocRef, listener: &TcpListener, server: &mut S, doc: &mut Document) -> Result<bool, AllocError> {
+  client := Client.make(5);
+  start := Instant.now();
+  stream := match tcp.connectLocal(tcp.boundPort(listener), start) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
+  request := try client.request(doc);
+  if let .Err(_) = writeMessage(&mut stream, request.asBytes(), start) { return .Ok(false); }
+  if (match tcp.serveOne<S>(a, listener, server) { .Ok(v) => !v, .Err(_) => true }) return .Ok(false);
+  response := match readMessage(a, &mut stream, start) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
+  return client.receive(doc, response.asStr());
+}
+
+fn roundTripTest(a: AllocRef) -> Result<i32, AllocError> {
+  listener := match tcp.listenLocal(0) { .Ok(v) => v, .Err(_) => { return .Ok(160); }, };
+  port := tcp.boundPort(&listener);
+  if (port == 0) return .Ok(161);
+  server := MemoryServer.make(a);
+  x := Document.make(a, 1);
+  y := Document.make(a, 2);
+  try x.insertText(1, 0, "over the wire");
+  if (!(try roundTrip<MemoryServer>(a, &listener, &mut server, &mut x))) return .Ok(162);
+  if (!(try roundTrip<MemoryServer>(a, &listener, &mut server, &mut y))) return .Ok(163);
+  if (y.textLength(1) != 13 || !(try body(&y, "over the wire")) || server.requests() != 2) return .Ok(164);
+
+  // Reject invalid protocol, oversized and truncated frames. Every failure
+  // must close that connection and leave the listener usable.
+  for (i: usize = 0; i < 3; i++) {
+    start := Instant.now();
+    stream := match tcp.connectLocal(port, start) { .Ok(v) => v, .Err(_) => { return .Ok(165); }, };
+    frame: [8]u8 = {};
+    if (i == 1) frame[4] = 1;
+    if (i == 2) frame[0] = 7;
+    if let .Err(_) = stream.writeAll(frame) { return .Ok(166); }
+    if let .Err(_) = stream.shutdownWrite() { return .Ok(167); }
+    if (match tcp.serveOne<MemoryServer>(a, &listener, &mut server) { .Ok(v) => v, .Err(_) => true }) return .Ok(168);
+    if let .Ok(_) = readMessage(a, &mut stream, start) { return .Ok(169); }
+  }
+  db := MemoryStore.make(a);
+  saved := StoredServer<MemoryStore, AllocError>.over(a, MemoryServer.make(a), db);
+  if (!(try roundTrip<StoredServer<MemoryStore, AllocError>>(a, &listener, &mut saved, &mut y))) return .Ok(170);
+  saved.memory = MemoryServer.make(a);
+  z := Document.make(a, 3);
+  if (!(try roundTrip<StoredServer<MemoryStore, AllocError>>(a, &listener, &mut saved, &mut z))) return .Ok(171);
+  if (!(try body(&z, "over the wire"))) return .Ok(172);
+  listener.close();
+  rebound := match tcp.listenLocal(port) { .Ok(v) => v, .Err(_) => { return .Ok(185); }, };
+  if (tcp.boundPort(&rebound) != port) return .Ok(186);
+  return .Ok(0);
+}
+
+// A peer on a separate thread exercises the blocking TcpTransport client
+// with a request larger than the receive chunk. Bound accept for test failure.
+fn peer(listener: TcpListener) -> i32 {
   sys := SystemAllocator.new();
   a := AllocRef.from(&mut sys);
+  server := MemoryServer.make(a);
+  result := match listener.acceptTimeoutMs(5000) { .Ok(v) => v, .Err(_) => { return 173; }, };
+  stream := match result { .Some(v) => v, .None => { return 174; }, };
+  start := Instant.now();
+  req := match readMessage(a, &mut stream, start) { .Ok(v) => v, .Err(_) => { return 175; }, };
+  res := match server.handle(req.asStr()) { .Ok(v) => v, .Err(_) => { return 176; }, };
+  data := match res { .Some(v) => v, .None => { return 177; }, };
+  if let .Err(_) = writeMessage(&mut stream, data.asBytes(), start) { return 178; }
+  doc := match server.find(5) { .Some(v) => v, .None => { return 179; }, };
+  return doc.textLength(1) == 65537 ? 0 : 180;
+}
+
+fn transportClient(sync: SyncAllocRef) -> Result<i32, AllocError> {
+  a := sync.asAllocRef();
+  x := Document.make(a, 1);
+  c := Client.make(5);
+  bytes := ByteBuf.new(a);
+  for (i: usize = 0; i < 65537; i++) try bytes.push('a');
+  try x.insertText(1, 0, bytes.asStr());
+  listener := match tcp.listenLocal(0) { .Ok(v) => v, .Err(_) => { return .Ok(181); }, };
+  port := tcp.boundPort(&listener);
+  thread := match spawnWith<TcpListener, i32>(sync, listener, peer) { .Ok(v) => v, .Err(_) => { return .Ok(182); }, };
+  ok := match tcp.sync(a, &mut c, &mut x, port) { .Ok(v) => v, .Err(_) => false };
+  code := match thread.join() { .Ok(v) => v, .Err(_) => 183 };
+  if (code != 0) return .Ok(code);
+  if (!ok || c.hasUnsent(&x) || c.exchanges() != 1) return .Ok(184);
+  return .Ok(0);
+}
+
+fn main() -> i32 {
+  sys := SystemAllocator.new();
+  status := match transportClient(sys.syncAllocRef()) { .Ok(v) => v, .Err(_) => 106 };
+  if (status != 0) return status;
+  a := AllocRef.from(&mut sys);
+  status = match roundTripTest(a) { .Ok(v) => v, .Err(_) => 107 };
+  if (status != 0) return status;
   db := MemoryStore.make(a);
   result := match conformance.check<MemoryStore, AllocError>(a, &mut db) { .Ok(v) => v, .Err(_) => 101 };
   if (result != 0) return result;
@@ -275,7 +365,7 @@ fn main() -> i32 {
   if (result != 0) return result;
   result = match serverPersists(a) { .Ok(v) => v, .Err(_) => 105 };
   if (result != 0) return result;
-  status := transport(a);
+  status = transport(a);
   if (status != 0) return status;
   return match check(a) { .Ok(v) => v, .Err(_) => 100 };
 }
