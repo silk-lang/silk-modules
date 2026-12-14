@@ -350,6 +350,23 @@ A replacement using the same name preserves the timeline. Call `cancel`
 when removing a list entry. Keep the name and timing values from the new
 sheet live before releasing replaced declarations.
 
+## Motion paths
+
+Call [`Path.prepare`](motion_paths.vel) after layout. Keep the path while
+the CSS geometry and reference boxes stay unchanged. Sample an animated
+`Computed` style as above, then pass `style.offsetDistance` and
+`&style.offset` to `path.boundsAt` or `path.localAt`. Rotation, anchor and
+position tracks keep percentages until the sample can use the layout
+rectangles. Changing the start of a ray also updates its percentage basis.
+An explicit `at` inside `ray()` pins that origin.
+
+For retained rendering, set an entry in an array of
+[`transform_scene.Local`](transform_scene.vel) at the moving node's ID to
+`{true, path.localAt(style.offsetDistance, &style.offset)}`. Pass the array
+as the last argument to `Scene.syncLocals`. The sampled local matrix affects
+descendants, hit tests and paint for that frame. Clearing `active` or calling
+`Scene.sync` restores the cached stylesheet transform.
+
 ## Filter chains
 
 For a `backdrop-filter` transition between `none` and `blur(...)` or two
