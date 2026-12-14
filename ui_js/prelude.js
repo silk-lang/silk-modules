@@ -12,6 +12,7 @@ let sequence = 0;
 let frames = [];
 let timers = [];
 let jobs = [];
+let jobCursor = 0;
 __ui.pending = false;
 globalThis.performance = { timeOrigin: 0, now: () => __ui.clock };
 globalThis.queueMicrotask = function (callback) {
@@ -69,7 +70,11 @@ UiPromise.resolve = value => value instanceof UiPromise ? value : new UiPromise(
 UiPromise.reject = error => new UiPromise((resolve, reject) => reject(error));
 globalThis.Promise = UiPromise;
 __ui.flush = function () {
-  for (let i = 0; i < jobs.length; i++) jobs[i]();
+  do {
+    while (jobCursor < jobs.length) jobs[jobCursor++]();
+    if (__ui.afterJobs) __ui.afterJobs();
+  } while (jobCursor < jobs.length);
+  jobCursor = 0;
   jobs = [];
   __ui.framePending = frames.length > 0;
   __ui.pending = __ui.framePending || timers.length > 0;
@@ -122,6 +127,7 @@ __ui.advance = function (now, frame = true) {
   }
   nextTimer();
   if (!frame) return __ui.pending;
+  if (__ui.presented) __ui.presented(clock);
   const current = frames;
   frames = [];
   for (const f of current) {

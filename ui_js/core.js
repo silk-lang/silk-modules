@@ -30,7 +30,7 @@ function deliver(event, node, phase, capturing) {
   event.currentTarget = node;
   const snapshot = node._handlers.slice();
   for (const entry of snapshot) {
-    if (event.immediate) break;
+    if (event.immediate || event._immediate) break;
     if (entry.type !== event.type || entry.capture !== capturing || !node._handlers.includes(entry)) continue;
     if (entry.once) node.removeEventListener(entry.type, entry.fn, entry.capture);
     event.passive = entry.passive;
@@ -85,10 +85,11 @@ function send(target, type, x, y, extra) {
   event.eventPhase = 0;
   return event.defaultPrevented;
 }
-host.dispatch = function(kind, target, x, y, extra) {
+host.dispatch = function(kind, target, x, y, extra, cancelable) {
   const node = nodes[target];
   const type = kinds[kind];
   if (!node) return false;
+  if (kind >= 30 && kind <= 33 && host.touch) extra=host.touch(kind,node,x,y,extra,cancelable);
   const prevented = send(node,type,x,y,extra);
   if (prevented) return true;
   if (type === "pointerdown" && send(node, "mousedown", x, y, extra)) return true;
@@ -316,6 +317,7 @@ export class Node {
     if (typeof x === "object") host.scrollTo(this._id, x.left || 0, x.top || 0);
     else host.scrollTo(this._id, x, y);
   }
+  scroll(x,y) { this.scrollTo(x,y); }
   scrollBy(x, y) { this.scrollTo(this.scrollLeft + x, this.scrollTop + y); }
   scrollIntoView(options) { scrollInto(this, options, false); }
   scrollIntoViewIfNeeded() { scrollInto(this, null, true); }
@@ -354,7 +356,7 @@ export class Node {
   reportValidity() { return validate(this, true); }
   setCustomValidity(text) { this._error = String(text); updateControls(this); }
   get validationMessage() { return this._error || ""; }
-  get validity() { return { valid: validControl(this), valueMissing: this.required && !this.value }; }
+  get validity() { return { valid: validControl(this), customError: !!this._error, valueMissing: this.required && !this.value }; }
   get textContent() {
     if (this.nodeType === 3) return this._data;
     return this.childNodes.map(n => n.textContent).join("");
@@ -433,8 +435,24 @@ export class Node {
     if (!this._looks[index]) this._looks[index] = new CSSStyleDeclaration(this, index);
     return this._looks[index];
   }
+  dispatchEvent(event) {
+    if (!event || !event.type) throw new TypeError("expected an event");
+    const path = [];
+    for (let it = this; it; it = it.parentNode) path.push(it);
+    event.target = this;
+    for (let i=path.length-1;i>0&&!event._stopped;i--) deliver(event,path[i],1,true);
+    if (!event._stopped) {
+      deliver(event,this,2,true);
+      deliver(event,this,2,false);
+    }
+    if (event.bubbles) for (let i=1;i<path.length&&!event._stopped;i++) deliver(event,path[i],3,false);
+    event.currentTarget = null;
+    event.eventPhase = 0;
+    return !event.defaultPrevented;
+  }
   addEventListener(type, fn, options) {
-    if (!fn) return;
+    if (!fn || options?.signal?.aborted) return;
+    if (options?.signal) options.signal.addEventListener("abort",()=>this.removeEventListener(type,fn,options),{once:true});
     const cap = capture(options);
     if (this._handlers.some(h => h.type === type && h.fn === fn && h.capture === cap)) return;
     this._handlers.push({ type, fn, capture: cap, once: !!(options && options.once), passive: !!(options && options.passive) });
@@ -509,6 +527,7 @@ function disabledControl(node) {
 }
 function validControl(node) {
   if (disabledControl(node)) return true;
+  if (node._error) return false;
   if (node.type === "checkbox" || node.type === "radio") return !node.required || node.checked;
   const text = node.value;
   if (!text) return !node.required;
@@ -881,7 +900,10 @@ export class Range {
     if (leaves.length) { this.setStart(leaves[0],0); this.setEnd(leaves[leaves.length-1],leaves[leaves.length-1].data.length); }
   }
   _pieces() {
-    const leaves = textLeaves(root);
+    let parent = this.startContainer;
+    if (!parent || !this.endContainer) return [];
+    while (parent.parentNode) parent=parent.parentNode;
+    const leaves = textLeaves(parent);
     const a = leaves.indexOf(this.startContainer);
     const b = leaves.indexOf(this.endContainer);
     const pieces = [];

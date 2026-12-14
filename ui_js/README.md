@@ -7,6 +7,8 @@ Run from this directory.
 ```sh
 vel run --target tests --backend=direct --cfg allocChecks
 vel run --target tests --backend=llvm -O3 --cfg allocChecks
+vel run --target realm-tests --backend=direct -O3
+vel run --target realm-tests --backend=llvm -O3
 vel run --target demo --backend=direct -O3
 vel run --target demo --backend=llvm -O3
 ```
@@ -39,6 +41,12 @@ The [prelude](prelude.js) also supports raw numeric `__ui` calls, animation fram
 4. Call `ui.advance(&mut bridge, &mut vm, milliseconds)` on a frame. Its result and `ui.pending(&mut vm)` report whether jobs, timers or frame callbacks remain. Call `advance` on layout changes to notify observers. A custom native provider can forward UI calls to `bridge.native(vm, args)` and pass itself to the same event functions. In that case run `ui.flush` after the initial `vm.runWith` for pending jobs.
 5. Apply only the new operations with `bridge.applyFrom(&vm, &mut tree, styles, &metrics, savedLength)`. The log is append-only until a new run. `touched(i)` returns a record's node ID. `attributeValue` searches the log backwards, respecting aliases and removals. For state changes, `restyle` updates the tree and `cascade` also exposes the selected node's declarations for painting. Use `hasSheets` to decide whether selector dependencies require a wider refresh.
 
+Use `compileRealm(a, name, source)` to run a browser application with SilkJS promises, typed arrays, collections, internationalization and asynchronous functions. Register dependencies with `addSource` before calling `Bridge.run`. The full realm loads web and clipboard constructors on demand. The default headless clipboard is local to the realm. A platform host can supply clipboard methods on `__ui`. Full and compact realms share their mutation log format. Keep using `compile` when the smaller prelude suffices.
+
+`writeEntry` compiles an ES module entry without executing its top-level code. Use `loadEntry` only with trusted engine-produced bytes and the corresponding source. A changed engine build, changed path, or truncated image falls back to compilation. The host supplies dependencies at launch. The checksum catches corruption and cannot establish the provenance of an image.
+
+`Watchdog.run` and `Watchdog.call` provide optional VM polling, a clonable break signal and up to 64 recent long-task samples. Set `SILK_UI_JS_HARD_LIMIT_MS` to apply a time limit. A host should additionally bound any native callbacks it supplies. When rebuilding the app, call `Bridge.unload` while the old VM is still available, then run the new VM.
+
 The VM owns the interned text. String byte buffers are independent of the growing VM tables. Keep the same VM and bytecode alive while the tree or style storage references those strings. Release the tree before replacing the VM. For long-running hosts, the unsafe method `bridge.collect(&mut vm, extra)` traces recorded values and node handles between script turns. Pass all other host-held VM values in `extra`, including owners of borrowed strings. The mutation log still grows. Use trusted scripts. Its instruction limit excludes native work and cannot provide isolation.
 
 ## Regression coverage and limits
@@ -46,6 +54,8 @@ The VM owns the interned text. String byte buffers are independent of the growin
 [Script tests](script_tests.vel) use the upstream [fixtures](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/tests/fixtures) in [examples](examples/). They exercise the raw and core counters, selectors, computed style, geometry across three observer frames, document selection with prevented selection start, and the terminal textarea with real SilkUI key and text records. [Call conversion tests](main.vel) cover roles, input marks and atoms, binary text, mouse bits, listener codes and the Vel compiled sheet format. Run `python3 embed.py` after editing the JS sources to refresh [the embedded strings](scripts.vel).
 
 See the [benchmarks](bench/) for retained layout, real animation frames, React workloads and Linux process measurements. Separate packages cover [Node](node/), [Canvas 2D](canvas/), [GPU](gpu/), [browser hosting](web/) and [framework bundles](packages/).
+
+The [realm tests](realm_tests.vel) use the upstream [can I use fixture](examples/caniuse.js) unchanged. All 151 checks compare actual support with the published answers, including features the upstream UI runtime deliberately omits.
 
 The embedded bridge targets a subset of the upstream APIs. It does not implement full HTML parsing, form validation, rich editing, automatic tree-wide style invalidation for every mutation, Markdown or the complete ECMAScript Promise API. Selector snapshots support up to 64 ancestor levels, 1,088 peer elements and 1,023 attribute entries. The selector syntax guard and related-pseudo traversal are partial. CSSOM declaration and sheet edits use bounded scratch storage. Computed values cover selected conversions. Layout reads cache one replay per log revision, with simplified text and range geometry. Intersection measurements handle rectangular scrolling clips and threshold changes. Root margins, transforms, clipping and occlusion are incomplete. Script-side inline updates should use `style.set` or `setProperty`. Timer delay and job ordering are driven by host turns. Performance parity with the original JS engine remains unverified.
 
