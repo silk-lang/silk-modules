@@ -83,7 +83,9 @@ For more control, pass `&ComputePipelineOptions` to `createComputePipeline` or `
 
 Use `beginRenderPassWith(&options)` to specify multiple color attachments, individual resolve targets and load/store operations, a depth and stencil attachment, queries and a draw limit. A color attachment clears and stores by default. Supply `.At(index)` for a 3D depth slice and `.AtMost(count)` for a draw limit. The `depth` handle provides the view for `depthStencil`. Leave raw view and extension pointers null. The [pipeline tests](tests/pipelines.vel) use a compute shader with nine override constants and check every pixel of two independently rendered attachments. Up to eight entries in each constant, buffer layout, target or attachment list fit on the stack.
 
-Texture transfers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
+The whole-texture transfer helpers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
+
+For mip levels, array layers, 3D origins or other formats, use `TextureRegion` and `BufferImage` with `writeTextureRegion`, `copyBufferToRegion`, `copyRegionToBuffer` and `copyTextureRegion`. Queue writes accept an explicit byte offset and unaligned row pitch. Encoder copies use a 256-byte pitch when a stride is required. Start with `WGPUTexelCopyBufferLayout.init()` to leave optional strides undefined. The driver validates block alignment, sizes and format compatibility. The [descriptor tests](tests/descriptors.vel) copy two R8 layers between different mip levels and verify padding around each row.
 
 ## Resource descriptors
 
