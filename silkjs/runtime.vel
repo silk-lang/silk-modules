@@ -234,8 +234,8 @@ owned struct Object {
 struct NativeFields { key: Link, object: u32 }
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool, callee: u32, shadow: usize, slots: usize }
 struct Shadow { slot: u32, at: usize, next: usize }
-enum Status : u8 { Pending, Evaluating, Completed, Failed }
-struct ModuleState { namespace: Value, meta: Value, privateValue: Value, state: Status, error: RuntimeError, thrown: Value }
+enum Status : u8 { Pending, Evaluating, Completed, Failed, Released }
+struct ModuleState { previous: u32, next: u32, linked: bool, namespace: Value, meta: Value, privateValue: Value, state: Status, error: RuntimeError, thrown: Value }
 
 pub owned struct VM {
   a: AllocRef,
@@ -307,6 +307,8 @@ pub owned struct VM {
   realm: u32,
   recordingId: u32,
   moduleStates: Vec<ModuleState>,
+  moduleHead: u32,
+  moduleTail: u32,
   templates: Vec<Value>,
   pub moduleId: u32,
   pub completion: Value,
@@ -10272,6 +10274,7 @@ fn namespaceFields(vm: &mut VM,id: usize,namespace: Value) -> Result<bool,AllocE
   try slot.fields.push(symbol);
   slot.proto=link(item(.Null,0));
   slot.namespace=true;
+  slot.base=id;
   slot.sealed=true;
   return .Ok(true);
 }
@@ -10283,8 +10286,11 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
   count := vm.program.modules().len;
   for (i: usize = 0; i < count; i++) {
     namespace := try vm.make(.Object);
-    state: ModuleState = { .namespace = namespace };
+    state: ModuleState = { .namespace = namespace, .previous=vm.moduleTail, .linked=true };
     try vm.moduleStates.push(state);
+    if (vm.moduleTail!=0) vm.moduleStates.asMutSlice()[vm.moduleTail-1].next=(u32)i+1;
+    else vm.moduleHead=(u32)i+1;
+    vm.moduleTail=(u32)i+1;
     base := vm.locals.len();
     f := vm.program.functions()[vm.program.modules()[i].routine];
     data: Frame = { i, base, vm.program.modules()[i].script ? vm.global : undefined(), 0, 0, true, 0, 0, f.slots };
@@ -10319,6 +10325,8 @@ fn instantiate(vm: &mut VM) -> Result<bool, AllocError> {
 
 fn evaluate(vm: &mut VM, moduleId: u32, depth: usize) -> Result<Value, AllocError> {
   if (depth >= 256) return .Ok(vm.fail(.Limit));
+  if (moduleId>=vm.moduleStates.len() || vm.moduleStates.asSlice()[moduleId].state==.Released)
+    return .Ok(vm.fail(.ReferenceError));
   link := vm.program.modules()[moduleId].fault;
   if (link != .None) {
     vm.linkError = link;
@@ -10921,6 +10929,7 @@ impl Trace {
     while (self.frames.asSlice()[id] == 0) {
       self.frames.asMutSlice()[id] = 1;
       env := vm.frames.asSlice()[id];
+      if (id<vm.moduleStates.len()) try self.value(vm.moduleStates.asSlice()[id].namespace);
       try self.value(env.receiver);
       for (i: usize = 0; i < env.slots; i++) try self.cell(vm,env.base+i);
       link := env.shadow;
@@ -11026,14 +11035,19 @@ impl Trace {
     for (i: usize = 0; i < roots.len; i++) try self.value(roots[i]);
     for (i: usize = 0; i < vm.stack.len(); i++) try self.value(vm.stack.asSlice()[i]);
     for (i: usize=0;i<vm.templates.len();i++) try self.value(vm.templates.asSlice()[i]);
-    if (vm.frames.len() != 0) try self.frame(vm,0);
-    for (i: usize = 0; i < vm.moduleStates.len(); i++) {
-      state := vm.moduleStates.asSlice()[i];
-      try self.value(state.meta);
-      try self.value(state.privateValue);
+    if (vm.moduleStates.isEmpty() && vm.frames.len()!=0) try self.frame(vm,0);
+    for (cursor:=vm.moduleHead;cursor!=0;) {
+      state:=vm.moduleStates.asSlice()[cursor-1];
       try self.value(state.namespace);
-      try self.value(state.thrown);
-      try self.frame(vm,i);
+      // Scripts and failed links have no namespace exotic object.
+      // Their frame and host metadata are still owned by the context.
+      if (!vm.objects.asSlice()[state.namespace.id].namespace) {
+        try self.value(state.meta);
+        try self.value(state.privateValue);
+        try self.value(state.thrown);
+        if (cursor<=vm.frames.len()) try self.frame(vm,cursor-1);
+      }
+      cursor=state.next;
     }
     while (true) {
       try self.drain(vm);
@@ -11068,6 +11082,21 @@ impl Trace {
       if (tag == .Pattern) {
         self.strings.asMutSlice()[obj.function] = 1;
         self.strings.asMutSlice()[obj.base] = 1;
+      }
+      if (obj.namespace) {
+        // Follow graph edges through the worklist, not the native call
+        // stack. Module requests can form arbitrarily deep cycles.
+        id:=obj.base;
+        state:=vm.moduleStates.asSlice()[id];
+        try self.frame(vm,id);
+        try self.value(state.meta);
+        try self.value(state.privateValue);
+        try self.value(state.thrown);
+        requests:=vm.program.modules()[id].requests.asSlice();
+        for (j: usize=0;j<requests.len;j++) {
+          target:=requests[j].target;
+          if (target<vm.moduleStates.len()) try self.value(vm.moduleStates.asSlice()[target].namespace);
+        }
       }
       if (tag == .Function && obj.function != NO_NODE) try self.frame(vm,obj.base);
       if (tag == .Object && obj.kind == GENERATOR_KIND) {
@@ -11138,6 +11167,28 @@ impl Trace {
   }
 
   fn compact(self: &mut Self, vm: &mut VM) {
+    // Import cells contain absolute offsets. Preserve their positions
+    // until the last module dies, but release all dead cell values now.
+    if (!vm.moduleStates.isEmpty() && vm.frames.len()>=vm.moduleStates.len()) {
+      anyLive:=false;
+      for (i: usize=0;i<vm.moduleStates.len();i++) {
+        if (self.frames.asSlice()[i]!=0) { anyLive=true; break; }
+      }
+      for (i: usize=0;i<vm.moduleStates.len();i++) {
+        if (self.frames.asSlice()[i]!=0) continue;
+        vm.moduleStates.asMutSlice()[i]=(ModuleState){.state=.Released};
+        if (!anyLive) continue;
+        self.frames.asMutSlice()[i]=1;
+        env:=&mut vm.frames.asMutSlice()[i];
+        env.receiver=undefined();
+        env.shadow=0;
+        for (j: usize=0;j<env.slots;j++) {
+          self.cells.asMutSlice()[env.base+j]=1;
+          vm.locals.asMutSlice()[env.base+j]=undefined();
+        }
+      }
+      if (!anyLive) vm.moduleStates.clear();
+    }
     cells := Trace.relocate(self.cells.asMutSlice());
     frames := Trace.relocate(self.frames.asMutSlice());
     shadows := Trace.relocate(self.shadows.asMutSlice());
@@ -11255,22 +11306,58 @@ impl VM {
     drop(v);
     self.drainPending();
   }
+  // IDs remain bytecode indices. Links use one-based indices so that
+  // removing a module never renumbers imports, namespaces or handles.
+  pub fn firstModule(self: &Self) -> u32 { return self.moduleHead==0 ? NO_NODE : self.moduleHead-1; }
+  pub fn lastModule(self: &Self) -> u32 { return self.moduleTail==0 ? NO_NODE : self.moduleTail-1; }
+  pub fn previousModule(self: &Self,id: u32) -> u32 {
+    if (id>=self.moduleStates.len() || self.moduleStates.asSlice()[id].state==.Released) return NO_NODE;
+    link:=self.moduleStates.asSlice()[id].previous;
+    return link==0 ? NO_NODE : link-1;
+  }
+  pub fn nextModule(self: &Self,id: u32) -> u32 {
+    if (id>=self.moduleStates.len() || self.moduleStates.asSlice()[id].state==.Released) return NO_NODE;
+    link:=self.moduleStates.asSlice()[id].next;
+    return link==0 ? NO_NODE : link-1;
+  }
+  pub fn unlinkModule(self: &mut Self,id: u32) -> bool {
+    if (self.depth!=0 || id>=self.moduleStates.len()) return false;
+    list:=self.moduleStates.asMutSlice();
+    state:=list[id];
+    if (!state.linked) return false;
+    if (state.previous==0) self.moduleHead=state.next;
+    else list[state.previous-1].next=state.next;
+    if (state.next==0) self.moduleTail=state.previous;
+    else list[state.next-1].previous=state.previous;
+    list[id].previous=0;
+    list[id].next=0;
+    list[id].linked=false;
+    return true;
+  }
+  pub fn detachModules(self: &mut Self) -> bool {
+    while (self.moduleHead!=0) {
+      id:=self.moduleHead-1;
+      if (!self.unlinkModule(id)) return false;
+    }
+    return true;
+  }
+
   // Transferring a pin installs the module root before retiring its
   // registration. Returned handles stay valid across later replacements.
   pub fn setModulePrivate(self: &mut Self,id: u32,value: OwnedValue) -> bool {
-    if (id>=self.moduleStates.len()) return false;
+    if (id>=self.moduleStates.len() || self.moduleStates.asSlice()[id].state==.Released) return false;
     v:=match self.readOwned(&value) { .Some(x)=>x, _=>{return false;} };
     self.moduleStates.asMutSlice()[id].privateValue=v;
     self.releaseOwned(value);
     return true;
   }
   pub fn modulePrivate(self: &mut Self,id: u32) -> Result<OwnedValue,AllocError> {
-    if (id>=self.moduleStates.len()) return .Err(.InvalidLayout);
+    if (id>=self.moduleStates.len() || self.moduleStates.asSlice()[id].state==.Released) return .Err(.InvalidLayout);
     v:=self.moduleStates.asSlice()[id].privateValue;
     return self.own(v);
   }
   pub fn moduleMeta(self: &mut Self,id: u32) -> Result<OwnedValue,AllocError> {
-    if (id>=self.moduleStates.len()) return .Err(.InvalidLayout);
+    if (id>=self.moduleStates.len() || self.moduleStates.asSlice()[id].state==.Released) return .Err(.InvalidLayout);
     v:=try importMeta(self,id);
     return self.own(v);
   }
@@ -11630,11 +11717,21 @@ impl SnapshotIndex {
     for (i: usize = 0; i < roots.len; i++) try self.link(g,0,roots[i],.External,i);
     for (i: usize = 0; i < vm.stack.len(); i++) try self.link(g,0,vm.stack.asSlice()[i],.Stack,i);
     for (i: usize=0;i<vm.templates.len();i++) try self.link(g,0,vm.templates.asSlice()[i],.Template,i);
-    if (vm.frames.len() != 0) try g.strong(0,self.frames,.Context,0);
+    if (vm.moduleStates.isEmpty() && vm.frames.len()!=0) try g.strong(0,self.frames,.Context,0);
     for (i: usize = 0; i < vm.moduleStates.len(); i++) {
       state := vm.moduleStates.asSlice()[i];
+      if (state.state==.Released) continue;
+      ns:=self.value(g,state.namespace);
+      if (ns==0) continue;
       id := try g.node(.Module,sizeof(ModuleState),0);
-      try g.strong(0,id,.Module,i);
+      if (state.linked) try g.strong(0,id,.Module,i);
+      try g.strong(ns,id,.Module,i);
+      try g.strong(self.frames+i,id,.Module,i);
+      deps:=vm.program.modules()[i].requests.asSlice();
+      for (j: usize=0;j<deps.len;j++) {
+        target:=deps[j].target;
+        if (target<vm.moduleStates.len()) try self.link(g,id,vm.moduleStates.asSlice()[target].namespace,.Module,j);
+      }
       try self.link(g,id,state.meta,.Meta,0);
       try self.link(g,id,state.privateValue,.ModulePrivate,0);
       try self.link(g,id,state.namespace,.Namespace,0);
