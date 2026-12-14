@@ -248,3 +248,11 @@ While the wheel scrolls, each wheel record targets the row now under the
 pointer. Hover follows after 100 ms of inactivity. Keep advancing frames
 while `runtime.animating()` is true. Use `runtime.scrolling.reveal` after
 `runtime.scrolling.applyCss` to include scroll margins.
+
+For long vertical lists, keep a `silkui.replay.ScrollScene` per scrollport
+and use `scene.render` after layout. It caches the paint order with one
+viewport of extra content on either side. The current frame supplies
+styles and masks. Increment the revision on paint-only changes. Call
+`invalidate` before assigning the scene to another tree. Nested clips and
+stacking order are preserved. Independently positioned descendants stay
+in the list because they can move without scrolling the parent.
