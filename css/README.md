@@ -219,3 +219,27 @@ Use `import css_syntax { Rules, Declarations }` to parse borrowed text.
 [layout_style](../layout_style/) provides the computed layout value types.
 The [external example](../examples/packages/) passes declarations and
 dimensions across the main facade and standalone packages.
+
+## Checked stylesheet compilation
+
+[Diagnostics](diagnostics.vel) uses the same validation pass as the
+[WebAssembly compiler](../ui_js/packages/compiler/). Supply buffers for
+diagnostics, their labels, and edits (eight bytes per omission).
+A strict compile returns `.Rejected` on diagnostics. A permissive one
+keeps supported declarations and selector arms. Insufficient capacity
+returns an error, including in permissive mode. Inspect `report.entries()`
+and `report.name(i)` before reusing the report.
+
+```vel
+items: [16]Diagnostic = {};
+names: [512]u8 = {};
+edits: [512]u8 = {};
+scratch: [4096]u8 = {};
+output: [4096]u8 = {};
+report := Diagnostics.make(items, names, edits);
+result := report.compile(".x {color: red; made-up: 1}", scratch, output, false);
+```
+
+The sheet borrows only `output`. The report groups repeated diagnostics.
+It covers the UI compiler's supported subset. Full CSS grammar validation
+and error recovery for malformed tokens are still open.
