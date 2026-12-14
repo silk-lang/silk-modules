@@ -66,5 +66,15 @@ const { locks } = require('node:worker_threads');
   await Promise.all(queue);
   assert.equal(next, 32);
   assert.deepEqual(await locks.query(), {held:[],pending:[]});
+  const dc = require('node:diagnostics_channel');
+  const events=[];
+  for(const name of ['start','grant','end','miss'])
+    dc.subscribe('locks.request.'+name, (data,key)=>events.push([key,data.name,data.mode]));
+  await locks.request('task',async()=>await locks.request('task',{ifAvailable:true},lock=>assert.equal(lock,null)));
+  assert.deepEqual(events.map(x=>x[0]), [
+    'locks.request.start','locks.request.grant','locks.request.start',
+    'locks.request.miss','locks.request.end','locks.request.end'
+  ]);
+  assert.deepEqual(events[0],['locks.request.start','task','exclusive']);
   console.log('Navigator identity, lock cancellation, revocation and queueing passed');
 })().catch(err=>{console.error(err); process.exitCode = 1});

@@ -126,6 +126,13 @@ writers, supports cancellation and releases locks on worker exit.
 releases wake queued work through microtasks. Outstanding requests poll
 for remote releases and revocations on a one-millisecond timer.
 
+[`node:diagnostics_channel`](builtins/diagnostics.vel) provides weakly
+registered named channels, scoped store binding, synchronous and asynchronous
+tracing, and callback tracing. Worker locks publish `locks.request.start`,
+`locks.request.grant`, `locks.request.miss` and `locks.request.end` to
+subscribed channels in the requesting runtime. The separate `trace_events`
+file exporter remains unimplemented.
+
 Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check isolation, transfer, cancellation, script and module entry,
 options, thread routing, CPU and stack controls, locks and file-backed Blob
