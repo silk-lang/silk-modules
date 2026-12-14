@@ -81,15 +81,36 @@ export async function readBoxes(input) {
       el.src='data:image/svg+xml,'+encodeURIComponent('<svg '+attrs.join(' ')+'/>');
       await el.decode();
     }
-    if (n.measure) {
-      // An unbreakable fixed-size leaf has the same min/max intrinsic
-      // contributions as a single block of the requested size.
+    if (n.measure && n.measure.hasLineBoxes!==false) {
+      // Match the upstream observer's font-independent line boxes. An
+      // empty inline still creates a line and prevents margin collapse.
       const m=n.measure;
-      if (m.wrap||m.minWidth!==m.maxWidth||m.firstBaseline!==undefined||m.lastBaseline!==undefined) return null;
-      const child=document.createElement('div');
-      child.style.width=m.maxWidth+'px';
-      child.style.height=m.height+'px';
-      el.appendChild(child);
+      if (m.wrap||m.minWidth!==m.maxWidth) return null;
+      el.style.fontSize='0';
+      el.style.lineHeight='0';
+      const first=m.firstBaseline??m.lastBaseline??m.height;
+      const last=m.lastBaseline??first;
+      function atomic(base) {
+        const content=document.createElement('span');
+        Object.assign(content.style,{display:'inline-block',verticalAlign:'baseline',
+          width:m.maxWidth+'px',height:m.height+'px',fontSize:'0',lineHeight:'0'});
+        const marker=document.createElement('span');
+        Object.assign(marker.style,{display:'inline-block',verticalAlign:'baseline',width:'0',height:base+'px'});
+        content.append(marker);
+        return content;
+      }
+      if (first===last) el.append(atomic(first));
+      else {
+        // Overlay lines to expose independent first and last baselines
+        // while retaining the supplied intrinsic height.
+        const top=document.createElement('div');
+        const bottom=document.createElement('div');
+        top.style.height=bottom.style.height=m.height+'px';
+        bottom.style.marginTop=-m.height+'px';
+        top.append(atomic(first));
+        bottom.append(atomic(last));
+        el.append(top,bottom);
+      }
     }
     for (const [name,v] of Object.entries(n.style)) {
       if (name.endsWith('Safety')||name==='replaced'||name==='aspectRatioAuto') continue;

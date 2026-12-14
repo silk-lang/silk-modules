@@ -115,6 +115,17 @@ function smoke() {
       gridColumnStart:1,gridColumnEnd:4,gridTemplateRows:'subgrid'}),
     node(1,{gridColumnStart:{line:2,name:'inner'},gridColumnEnd:'last'}))).result;
   assert.deepEqual(inherited.sources[2].rects,[{x:78,y:0,width:50,height:16}]);
+  const alignedMeasure=invoke(doc(node(null,{width:100,justifyItems:'center'}),
+    {parent:0,style:{width:20,height:50,alignContent:'center'},
+      measure:{minWidth:20,maxWidth:60,height:10,firstBaseline:8,wrap:true}})).result.sources[1];
+  assert.equal(alignedMeasure.x,40);
+  assert.equal(alignedMeasure.measurementOffsetY,10);
+  assert.equal(alignedMeasure.firstBaseline,18);
+  assert.equal(alignedMeasure.lastBaseline,38);
+  const perpendicularGrid=invoke(doc(node(null,{display:'grid',gridTemplateColumns:[100],gridTemplateRows:[90]}),
+    node(0,{writingMode:'vertical-rl',direction:'rtl',width:20,height:30,
+      justifySelf:'self-start',alignSelf:'self-start'}))).result;
+  assert.deepEqual(perpendicularGrid.sources[1].rects,[{x:80,y:60,width:20,height:30}]);
   const verticalItems=invoke(doc(node(null,{width:100,maxHeight:45}),
     node(0,{writingMode:'vertical-rl',width:30}),
     ...Array.from({length:3},()=>node(1,{display:'inline-block',width:10,height:20})))).result;

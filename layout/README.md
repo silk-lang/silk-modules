@@ -117,8 +117,10 @@ For a child with perpendicular axes, set `Style.orthogonal` to
 progression. A vertical-rl child in a horizontal parent uses `Reverse`.
 Sizes and offsets stay in parent coordinates. The automatic inline limit
 uses the containing block and the nearest scrollport, with the viewport
-as the fallback. The engine wraps fixed-size inline blocks and handles a
-single flex line. See `orthogonalInline` in [tests.vel](tests.vel).
+as the fallback. The engine wraps fixed-size inline blocks, stacks block
+children across the parent line and handles a single flex line. Use
+`baselineShift` to supply a synthetic baseline offset for an orthogonal
+item in a column flexbox. See `orthogonalInline` in [tests.vel](tests.vel).
 General mixed writing modes and vertical text shaping remain unsupported.
 
 ## Text and CSS
