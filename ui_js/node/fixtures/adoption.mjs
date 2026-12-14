@@ -1,7 +1,12 @@
 import { strict as assert } from 'node:assert';
-import { createBox, createElement, mount, updateStyleSheet, CSSStyleSheet } from '@silkui/core';
+import { defineKeyframes, parseMarkdown, createBox, createElement, mount, updateStyleSheet, CSSStyleSheet } from '@silkui/core';
 import { snapshot } from '../bridge.mjs';
 
+assert.equal(parseMarkdown('# hello').children[0].type,'heading');
+assert.equal(parseMarkdown('~~hello~~').children[0].children[0].type,'delete');
+assert.equal(parseMarkdown('~~hello~~',{gfm:false}).children[0].children[0].type,'text');
+defineKeyframes('blink',{from:{opacity:0},to:{opacity:1}});
+defineKeyframes('blink',null);
 const view=createBox({width:400,height:100});
 const card=createBox();
 card.className='card';

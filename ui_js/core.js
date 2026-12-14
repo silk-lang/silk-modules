@@ -1871,6 +1871,70 @@ export function createSvgElement(tag) {
   return node;
 }
 export function createImage(src, style) { const image = new Image(src); image.style.set(style); return image; }
+// The live regions `announce` speaks through, one per politeness, made on first use.
+const regions = Object.create(null);
+// A box screen readers read and nothing shows, as the web's visually hidden pattern.
+const VISUALLY_HIDDEN = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  margin: -1,
+  overflow: "hidden",
+  clipPath: "inset(50%)",
+  whiteSpace: "nowrap",
+  pointerEvents: "none",
+};
+
+/**
+ * Has screen readers say `message` without showing it, as a toast or a "Saved" would. Polite
+ * messages wait for the reader to finish; `{ politeness: "assertive" }` interrupts it. The
+ * same message twice is said twice. Nothing happens before `mount`.
+ */
+export function announce(message, { politeness = "polite" } = {}) {
+  if (!rootNode) return;
+  const key = politeness === "assertive" ? "assertive" : "polite";
+  let region = regions[key];
+  if (!region || region.parentNode !== rootNode) {
+    region = regions[key] = createBox(VISUALLY_HIDDEN);
+    region.setAttribute("aria-live", key);
+    region.setAttribute("aria-atomic", "true");
+    rootNode.appendChild(region);
+  }
+  // A region announces changes, not what it holds when it appears, so the text waits a
+  // moment; each message is a node of its own so a repeat is a change too.
+  setTimeout(() => {
+    if (region.parentNode !== rootNode) return;
+    for (const child of region.childNodes.slice()) child.destroy();
+    const text = createText(String(message));
+    region.appendChild(text);
+    setTimeout(() => {
+      if (text.parentNode === region) text.destroy();
+    }, ANNOUNCEMENT_LIFETIME);
+  }, ANNOUNCEMENT_DELAY);
+}
+
+const ANNOUNCEMENT_DELAY = 100;
+const ANNOUNCEMENT_LIFETIME = 7000;
+
+// The option bits of `__ui.markdown`.
+const MARKDOWN_FLAGS = { tables: 1, strikethrough: 2, taskLists: 4, autolinkLiterals: 8, footnotes: 16, frontmatter: 32, alerts: 64 };
+const GFM = 1 | 2 | 4 | 8;
+
+/**
+ * The syntax tree of Markdown `text`, in the shape of mdast (what remark gives): plain
+ * objects with `type` and `children`. CommonMark, with GitHub's tables, strikethrough,
+ * task lists and autolinks unless `gfm` is false. `footnotes`, `frontmatter` and
+ * `alerts` (`> [!NOTE]`, a node of type `alert` with a `kind`) turn those on.
+ */
+export function parseMarkdown(text, options = {}) {
+  let flags = options.gfm === false ? 0 : GFM;
+  for (const name in MARKDOWN_FLAGS) {
+    if (options[name] === true) flags |= MARKDOWN_FLAGS[name];
+    else if (options[name] === false) flags &= ~MARKDOWN_FLAGS[name];
+  }
+  return JSON.parse(host.markdown ? host.markdown(String(text), flags) : native(212, String(text), flags));
+}
+
 export function mount(node) {
   unmount();
   host.root(node._id);
@@ -1949,6 +2013,52 @@ if (!host.compileStyleSheet && !host.styleSheet) host.compileStyleSheet = text =
 // The native JS bridge reads the active list from _sheets. In a host with a
 // separate sheet protocol each adoption has its own durable handle, including
 // repeated adoptions of the same sheet and sheets with no rules yet.
+const frameSheets = [];
+/**
+ * Defines `@keyframes name` as CSS would: `{ from: { opacity: 0 }, "50%": {...}, to: {...} }`,
+ * with selectors such as `"0%, 100%"` too. Style objects name it in `animation` or
+ * `animationName`. Defining a name again replaces its rule; `null` removes it.
+ */
+export function defineKeyframes(name, frames) {
+  const entries = [];
+  for (const selector of Object.keys(frames ?? {})) {
+    let css = "";
+    const declarations = frames[selector];
+    for (const property of Object.keys(declarations)) {
+      const value = declarations[property];
+      if (value === null || value === undefined || value === "") continue;
+      css += cssName(property) + ":" + cssValue(cssName(property), value) + ";";
+    }
+    for (const part of selector.split(",")) {
+      const text = part.trim().toLowerCase();
+      const offset = text === "from" ? 0 : text === "to" ? 1 : parseFloat(text) / 100;
+      if (!(offset >= 0 && offset <= 1)) throw new Error(`@silkui/core: bad keyframe selector '${part}'`);
+      entries.push({offset, css});
+    }
+  }
+  name = String(name);
+  if (host.keyframes) {
+    // Validate every selector before appending anything to the host queue.
+    for (const entry of entries) host.keyframe(entry.offset, entry.css);
+    host.keyframes(name);
+    return;
+  }
+  const index = frameSheets.findIndex(entry => entry.name === name);
+  if (!entries.length) {
+    if (index < 0) return;
+    frameSheets.splice(index,1);
+  } else {
+    let css = "@keyframes " + cssEscape(name) + "{";
+    for (const entry of entries) css += entry.offset * 100 + "%{" + entry.css + "}";
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css + "}");
+    if (index < 0) frameSheets.push({name,sheet});
+    else frameSheets[index].sheet = sheet;
+  }
+  scopedSheets = true;
+  syncSheets();
+}
+
 const importedSheets = [];
 const styleElements = [];
 let appliedStyles = [], installedSheets = [], stylesPending = false, nextSheet = 1;
@@ -1962,6 +2072,7 @@ function syncSheets() {
   for (const entry of importedSheets) sheets.push(entry.sheet);
   for (const style of appliedStyles) if (style.sheet) sheets.push(style.sheet);
   if (rootNode._adopted) sheets.push(...rootNode._adopted);
+  for (const entry of frameSheets) sheets.push(entry.sheet);
   rootNode._sheets = sheets;
   if (host.styleSheet && !host.storeStyleSheet) {
     clearInstalled();
@@ -2174,11 +2285,13 @@ function unmount() {
   if (!rootNode) return;
   clearInstalled();
   rootNode._sheets = rootNode._adopted ?? [];
+  regions.polite = regions.assertive = null;
   rootNode = null;
   appliedStyles = [];
 }
 host.unload = () => {
   unmount();
+  frameSheets.length = 0;
   importedSheets.length = 0;
   styleElements.length = 0;
 };
