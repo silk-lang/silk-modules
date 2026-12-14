@@ -103,4 +103,4 @@ with Bash, passing the absolute path to the SilkJS executable.
 
 ## Remaining scope
 
-The CLI still lacks dlx and isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition remains unported. Live registry performance and comparative installation timings have not been verified.
