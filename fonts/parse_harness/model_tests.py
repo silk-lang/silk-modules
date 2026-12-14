@@ -13,6 +13,7 @@ import metric_fixtures
 ROOT = Path(__file__).resolve().parents[2]
 
 GROUPS = {
+    'misc_table': ['mathTable'],
     'model': '''tinos materialSymbols mplusVertical negativeVarAdvances verticalCff2 namesOnly amstelvar hvarNames ahem cmap12Font cmap14Font cmapSymbolFont cmap6Font vazirmatn vorgFont
         notoEmoji notoSansJp dmapBatch dmapMappings dmapOnly symbolNotdef macRoman unicodeFormat0
         cmap15Order0 cmap15Order1 cmap15Delta0 cmap15Delta1 dmap15Only'''.split(),
