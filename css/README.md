@@ -82,6 +82,20 @@ For embedded substitutions such as `width:calc(100% - var(--gap))`, use `c.resol
 
 The optional [CSSOM and Typed OM modules](OM.md) add editable declaration blocks, rule lists, a property catalog, typed values and numeric conversions. [Their tests](om_tests.vel) run in the CSS suite.
 
+## Feature queries and color
+
+Use `evaluate` and `evaluateImport` to distinguish malformed input from a
+valid query that evaluates to false. `evaluateLimited` applies token,
+nesting and storage budgets. Storage is counted in bytes for token offsets.
+`evaluateExpanded` joins references into caller-provided scratch space.
+[Tests](supports_tests.vel) include invalid references and exhausted budgets.
+
+`parseComponents` retains the source color space and floating channels.
+`convertColor` transforms sRGB and its linear form, Display P3 and its
+linear form, Adobe RGB, ProPhoto RGB, Rec. 2020, XYZ D50 and D65,
+Lab, LCH, Oklab and Oklch. Use `toSrgb` at display time for the CSS
+Color 4 local MINDE gamut mapping. See the [numerical checks](space_tests.vel).
+
 ## Nested rules
 
 The three sheet methods preserve the source order of declaration runs interleaved with nested style rules. A nested arm with no explicit `&` uses the parent as an ancestor or the left side of its initial combinator. For example, `.button, #other { &:hover { opacity:.5 } > b { color:blue } }` matches a hovered button itself and its direct `b` children. The parent contributes its greatest selector-list specificity, including nonmatching arms. Nested `@media` and `@layer` use the same options as their top-level counterparts.
@@ -152,9 +166,9 @@ inherited lines after the other names, possibly zero repetitions.
 
 ## Boundaries
 
-This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Functional lists support complex selectors on the supplied path. Inside `:has()`, functional arguments use compound lists. Class and ID escapes decode up to 1,024 UTF-8 bytes. Pseudo-element arms never match ordinary elements. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. Escaped attribute names, namespaces, generated pseudo-element targets, shadow DOM and stylesheet imports remain outside the port.
+This subset targets small in-memory stylesheets. Matching streams rules for each subject and lookup scans matched entries. The selector matcher supports up to 32 compounds per branch. Functional lists support complex selectors on the supplied path. Inside `:has()`, functional arguments use compound lists. Class and ID escapes decode up to 1,024 UTF-8 bytes. Pseudo-element arms never match ordinary elements. Relative selectors in `:has()` allow combinators and up to 128 traversal steps along a path. A match shares a budget of 65,536 compound and sibling checks. Ordinal coefficients and counts have a magnitude limit of 2³¹−1. Escaped attribute names, full shadow tree traversal and stylesheet imports remain incomplete.
 
-The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter resolves lengths with horizontal writing metrics. [WritingAxes](../layout/README.md#writing-modes) converts a homogeneous formatting context for vertical or sideways layout. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. Wide-gamut RGB spaces, system colors and full cross-space missing-channel mapping remain unsupported.
+The scanner bounds grouping to 64 levels. Nested media blocks and math expressions allow 24 levels, color mixes 16, functional selectors 12 and whole-value substitution 32 lookups. `resolve` allows 64 variable entries, 64 levels and 512 lookups. Over-limit or unsupported input may be skipped. Property-specific grammar validation is partial. Empty custom declarations, automatic parent traversal and full token serialization remain unsupported. The box adapter uses `get` and requires preprocessing for embedded substitutions. The layout adapter resolves lengths with horizontal writing metrics. [WritingAxes](../layout/README.md#writing-modes) converts a homogeneous formatting context for vertical or sideways layout. Grid gaps support nonnegative percentage components. Flex gaps use only the pixel component. Missing-component propagation across unrelated spaces is partial. System color roles need a host-supplied palette.
 
 ## Verification
 
@@ -265,7 +279,12 @@ for a block's custom, pending, unit and token values. The VCS1 bytes
 retain tokens. To avoid parsing a contextual color on every change, call
 `ColorProgram.compile(value.text, ops)` once, then `evaluate(current)` for
 each new current color. The program borrows only its operation array and
-folds constant mixes. See the [round-trip examples](program_tests.vel).
+folds constant mixes. `evaluateWithPalette` takes the host's colors indexed
+by `SystemColor`. Relative color channel expressions can use up to 64
+instructions each. Direct parsing reserves 272 operations. Compiled
+programs use caller storage. `encode` and `decode` use the Vel-specific
+VCP1 format. Silk's serialized color data needs recompilation from source.
+See the [round-trip examples](color_tests.vel).
 
 ## Computed property values
 
