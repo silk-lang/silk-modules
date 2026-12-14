@@ -200,3 +200,12 @@ order by row and column. `.Tree` restores DOM order. Use
 `silkui.paint.renderSelection` to paint a highlight under the glyph masks.
 Drags outside a vertical scrollport request frames through
 `runtime.animating()` and scroll on `runtime.advance`.
+
+## Editing text in the tree
+
+Call `behavior.setEditable("true")` or use `"plaintext-only"` and give the
+host a `tabIndex` of zero. Register its runs with `runtime.document` as for
+selection. Apply the requested edits from `BeforeInput` in the application
+and refresh the runs after layout. The runtime keeps the tree unchanged
+until the application accepts an edit. Use `renderSelection` for the
+caret and selection, and `runtime.document.caret` for the text input rectangle.
