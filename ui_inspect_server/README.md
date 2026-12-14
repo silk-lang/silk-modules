@@ -28,3 +28,11 @@ vel build --target ui-inspect-mcp -O3
 [The MCP server](../tools/inspect/mcp.vel) speaks newline-delimited JSON-RPC on standard input and output. It advertises 28 built-ins even offline and learns extension commands and schemas from the connected app. Requests run synchronously. A long capture delays other requests. The schema [generator](../tools/inspect/generate_catalog.py) takes the original Silk `ui-inspect-mcp` executable as its only argument. Regeneration is unnecessary for normal builds. A listed tool still requires support from the app.
 
 Run `vel build --target ui-inspect-cli`, `vel build --target ui-inspect-mcp` and `python3 tools/inspect/test_clients.py` at the root for process-level checks using temporary Unix sockets and TCP loopback. They verify wire commands, timeouts, JSON-RPC errors, extension calls, snapshots and PNG sample placement after a resize.
+
+## Retained tree integration
+
+[The retained inspector](../loom/retained_server.vel) serves a SilkUI tree directly. It shares the query and design implementations with Loom. Create an `Inspector` with the device-pixel width and height, open a local channel or listen on a socket, then call `poll` at each turn. For a host with multiple roots, call `pollRoots` to apply style overrides through the root manager and exclude windows marked aside. A protocol 3 hello negotiates sessions and supported topics.
+
+Drain `dispatchNext` between host reactions or use `state.beginNext` and `state.finishNext` when the host can cancel defaults. Call `state.observe` before clearing each batch of event records. Framing resumes when `afterFrame` or `afterFrameScene` confirms settlement. The latter accepts composed RGBA pixels and a pending flag. The first screenshot requests a fresh frame, and the server retains subsequent scenes for 120 frames after the most recent request. PNG encoding is synchronous. Hosts can supply declaration details, paint samples, style counters and timing data through [Protocol](../loom/retained_inspector.vel).
+
+For a live fixture, also build `vel build --target loom-host-tests` and run `python3 tools/inspect/test_clients.py .vel-cache/out --live` from the repository root. This check starts a local inbox tree and verifies MCP requests, click event delivery, node screenshots, waits and errors through the actual Unix socket.

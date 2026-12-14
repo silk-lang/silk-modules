@@ -1,6 +1,8 @@
 """End-to-end tests for the two inspector executables built by the root project."""
 import base64
 import json
+import os
+import time
 from pathlib import Path
 import socketserver
 import struct
@@ -18,12 +20,12 @@ def chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
-def frame(w, h):
+def frame(w, h, color=b"\x18\x78\x78\xff"):
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress((b"\0" + b"\x18\x78\x78\xff" * w) * h)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress((b"\0" + color * w) * h)) + chunk(b"IEND", b""))
 
 
-def check_sheet(png):
+def check_sheet(png, colors=(b"\x18\x78\x78\xff",) * 2):
     assert struct.unpack_from(">II", png, 16) == (344, 120)
     data = b""
     i = 8
@@ -33,9 +35,9 @@ def check_sheet(png):
             data += png[i+8:i+8+size]
         i += size + 12
     raw = zlib.decompress(data)
-    for x in [9, 177 + 70]:
+    for x, color in zip([88, 256], colors):
         start = 1 + x * 4 + 33 * (344 * 4 + 1)
-        assert raw[start:start+4] == b"\x18\x78\x78\xff"
+        assert raw[start:start+4] == color
 
 
 class App(socketserver.StreamRequestHandler):
@@ -56,9 +58,14 @@ class App(socketserver.StreamRequestHandler):
             answer["text"] = "☀\nsecond line\n"
         elif cmd == "screenshot":
             self.server.frames += 1
+            color = b"\x18\x78\x78\xff"
             w = 4 if self.server.frames % 2 else 1
+            if self.server.frames >= 4:
+                w = 4
+                color = b"\xff\x00\x00\xff" if self.server.frames == 4 else b"\x00\x00\xff\xff"
+                time.sleep(.012)
             answer.update(frame=self.server.frames, width=w, height=2, scale=1,
-                          png=base64.b64encode(frame(w, 2)).decode())
+                          png=base64.b64encode(frame(w, 2, color)).decode())
         elif cmd == "bad":
             self.wfile.write(b"BAD\n")
             return
@@ -100,8 +107,8 @@ def exercise(server, address, directory):
         ("tools/call", {"name": "test_host_query", "arguments": {"id": 8, "cmd": "override", "a": [1]}}),
         ("tools/call", {"name": "ui_snapshot"}), ("tools/call", {"name": "ui_screenshot"}),
         ("tools/call", {"name": "ui_query", "arguments": []}), ("tools/call", {"name": "missing"}),
-        ("tools/call", {"name": "ui_capture", "arguments": {"count": 0}}),
-        ("tools/call", {"name": "ui_capture", "arguments": {"count": 2, "intervalMs": 16, "tileWidth": 160}}),
+        ("tools/call", {"name": "ui_capture", "arguments": {"count": 100000}}),
+        ("tools/call", {"name": "ui_capture", "arguments": {"count": 2, "intervalMs": 100, "columns": 2, "tileWidth": 160}}),
     ]:
         lines.append(json.dumps(dict(jsonrpc="2.0", method=method, id=f"id:{len(lines)}", params=params)))
     result = subprocess.check_output([BIN / "ui-inspect-mcp", "--connect", address], timeout=15,
@@ -119,7 +126,82 @@ def exercise(server, address, directory):
     assert all(r["error"]["code"] == -32602 for r in replies[9:12])
     assert '"frame":5' in replies[12]["result"]["content"][1]["text"]
     assert server.calls[-2:] == [dict(cmd="screenshot", maxWidth=160)] * 2
-    assert struct.unpack_from(">II", base64.b64decode(replies[12]["result"]["content"][0]["data"]), 16) == (344, 360)
+    content = replies[12]["result"]["content"]
+    assert content[0]["type"] == "image" and content[0]["mimeType"] == "image/png"
+    check_sheet(base64.b64decode(content[0]["data"]), (b"\xff\x00\x00\xff", b"\x00\x00\xff\xff"))
+    samples = json.loads(content[1]["text"].split("Samples: ")[1])
+    assert [sample["frame"] for sample in samples] == [4, 5]
+    assert 10 <= samples[0]["elapsedMs"] < samples[1]["elapsedMs"] and samples[1]["elapsedMs"] >= 109
+    assert sum(call["cmd"] == "screenshot" for call in server.calls) == 5
+    source = {"a": [1, -2500.5, True, False, None], "b": 'q"\n', "c": {}}
+    raw = cli("raw", json.dumps(dict(cmd="echo", **source)))
+    assert json.loads(raw)["echo"] == dict(cmd="echo", **source)
+
+
+def live(work):
+    path = Path(work) / "inbox.sock"
+    calls = [
+        ("initialize", {"protocolVersion": "2025-03-26"}),
+        ("initialize", {"protocolVersion": "1999-01-01"}),
+        ("tools/list", {}),
+    ]
+    for name, args in [
+        ("ui_snapshot", {}), ("ui_inspect", {"role": "button", "name": "New"}),
+        ("ui_query", {"label": "New", "exact": True}),
+        ("ui_click", {"label": "New", "modifiers": ["shift"]}), ("ui_events", {}),
+        ("ui_screenshot", {"node": 20}), ("ui_wait", {"role": "button", "name": "Archive"}),
+        ("ui_wait", {"name": "nothing like it", "timeout": 200}),
+        ("ui_click", {"name": "no such button"}), ("fly", {}),
+    ]:
+        calls.append(("tools/call", {"name": name, "arguments": args}))
+
+    def send(batch):
+        lines = [json.dumps(dict(jsonrpc="2.0", method=method, id=f"id:{i}", params=params))
+                 for i, (method, params) in enumerate(batch)]
+        result = subprocess.check_output([BIN / "ui-inspect-mcp", "--connect", path], timeout=15,
+                                         input="\n".join(lines), text=True)
+        replies = list(map(json.loads, result.splitlines()))
+        assert [r["id"] for r in replies] == [f"id:{i}" for i in range(len(batch))]
+        return replies
+
+    app = subprocess.Popen([BIN / "loom-host-tests"], env=dict(os.environ, INSPECT_TEST_SOCKET=str(path)))
+    try:
+        until = time.monotonic() + 10
+        while not path.exists():
+            assert app.poll() is None and time.monotonic() < until, "inbox host unavailable"
+            time.sleep(.01)
+        replies = send(calls)
+        assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
+        assert replies[0]["result"]["serverInfo"]["name"] == "silk-ui-inspect"
+        assert replies[1]["result"]["protocolVersion"] == "2025-06-18"
+        assert len(replies[2]["result"]["tools"]) == 28
+        assert replies[-1]["error"]["code"] == -32602
+        results = [r["result"] for r in replies[3:-1]]
+        assert [r["isError"] for r in results] == [False] * 7 + [True, True], results
+        row = [r["content"][0] for r in results]
+        assert row[0]["text"].startswith("box #1") and "Welcome to the retained tree" in row[0]["text"]
+        assert "style motion {" in row[1]["text"] and "New" in row[1]["text"]
+        assert json.loads(row[2]["text"])["count"] == 1
+        assert json.loads(row[3]["text"])["node"] == 10
+        events = json.loads(row[4]["text"])["events"]
+        assert any(e["kind"] == "click" and e["target"] == 10 for e in events)
+        assert row[5]["type"] == "image" and row[5]["mimeType"] == "image/png"
+        shot = base64.b64decode(row[5]["data"])
+        assert 0 < struct.unpack_from(">I", shot, 16)[0] < 360
+        assert json.loads(row[6]["text"])["node"]["id"] == 20
+        assert row[7]["text"].startswith("Timed out after 200 ms")
+        assert row[8]["text"] == "no node matches"
+    finally:
+        path.unlink(missing_ok=True)
+        try:
+            assert app.wait(timeout=10) == 0
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait()
+            raise
+    result = send([("tools/call", {"name": "ui_status"})])[0]["result"]
+    assert result["isError"] and result["content"][0]["text"].startswith(f"Could not reach the Silk UI at unix:{path}")
+    print("MCP passed against the live retained tree")
 
 
 with tempfile.TemporaryDirectory() as work:
@@ -134,4 +216,6 @@ with tempfile.TemporaryDirectory() as work:
             finally:
                 server.shutdown()
                 thread.join()
+    if "--live" in sys.argv:
+        live(work)
 print("Inspector CLI and MCP passed over Unix and TCP")
