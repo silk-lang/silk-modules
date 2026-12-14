@@ -1,3 +1,4 @@
+import std.collections.hashmap { HashMap }
 import string_storage { Text as NativeText }
 import std.mem.ops { swap }
 import census { Rows }
@@ -1336,8 +1337,20 @@ fn fieldData(vm: &VM, field: Field) -> Value {
   return field.data();
 }
 
+fn appendPlain(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize, mask: u64) -> Result<bool,AllocError>;
+
 fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Result<bool, AllocError> {
-  if (level > 64 || out.len() > 16777216) return .Err(.Overflow);
+  return appendPlain(vm,out,v,json,level,0);
+}
+
+// A nonzero mask is a speculative JSON.stringify pass. Encountering any
+// observable operation returns false before touching user code. The host
+// formatter passes zero and always performs a read-only traversal.
+fn appendPlain(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize, mask: u64) -> Result<bool,AllocError> {
+  if (level > 64 || out.len() > 16777216) {
+    if (mask != 0) return .Ok(false);
+    return .Err(.Overflow);
+  }
   if (v.tag == .String) {
     s := vm.program.strings.text(v.id);
     if (json) return quote(out, s);
@@ -1349,6 +1362,14 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
   }
   if (v.tag == .Boolean) return out.pushStr(v.id != 0 ? "true" : "false");
   if (v.tag == .Null) return out.pushStr("null");
+  if (mask != 0) {
+    if (v.tag == .Native || v.tag == .Function || v.tag == .Pattern || v.tag == .BigInt) return .Ok(false);
+    if (v.tag == .Object || v.tag == .Array) {
+      obj := &vm.objects.asSlice()[v.id];
+      if ((obj.names & mask) != 0 || obj.proxy.tag != .Undefined || obj.proto.tag != .Undefined ||
+          (v.tag == .Array && (obj.kind & INDEXED_DESCRIPTORS) != 0) || isBox(vm,v) || isDate(vm,v)) return .Ok(false);
+    }
+  }
   if (v.tag == .Pattern) {
     if (json) return out.pushStr("{}");
     try out.push(47);
@@ -1360,9 +1381,13 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
   if (v.tag == .Array) {
     if (json) try out.push(91);
     fields := vm.list(v.id).asSlice();
+    if (mask != 0 && fields.len != vm.arrayLength(v)) return .Ok(false);
     for (i: usize = 0; i < fields.len; i++) {
       if (i != 0) try out.push(44);
-      if (json || (!nullish(fields[i]) && fields[i].tag != .Hole)) try append(vm, out, fields[i], json, level + 1);
+      if (mask != 0 && fields[i].tag == .Hole) return .Ok(false);
+      if (json || (!nullish(fields[i]) && fields[i].tag != .Hole)) {
+        if (!(try appendPlain(vm,out,fields[i],json,level+1,mask))) return .Ok(false);
+      }
     }
     if (json) try out.push(93);
     return .Ok(true);
@@ -1404,12 +1429,13 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
     for (i: usize = 0; i < fields.len; i++) {
       f := fields[i];
       if (f.has(HIDDEN) || f.tag != .String) continue;
+      if (mask != 0 && (f.accessor || f.valueTag == .Function)) return .Ok(false);
       data := fieldData(vm,f);
       if (data.tag == .Undefined || data.tag == .Function || data.tag == .Symbol) continue;
       if (comma) try out.push(44);
       try quote(out, vm.program.strings.text(f.id));
       try out.push(58);
-      try append(vm, out, data, true, level + 1);
+      if (!(try appendPlain(vm,out,data,true,level+1,mask))) return .Ok(false);
       comma = true;
     }
     return out.push(125);
@@ -3155,6 +3181,9 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     }
     if (vm.name(obj,"Intl")) return .Ok(undefined());
     if (vm.name(obj,"Object") && named(s,"observe unobserve getNotifier deliverChangeRecords")) return .Ok(undefined());
+    // Native namespace objects do not synthesize a JSON conversion.
+    // Explicit properties and prototype hooks were already read above.
+    if (eq(s,"toJSON")) return .Ok(undefined());
     if (eq(s, "NaN")) return .Ok(number(nan()));
     if (eq(s, "POSITIVE_INFINITY")) return .Ok(number(infinity()));
     if (eq(s, "NEGATIVE_INFINITY")) return .Ok(number(-infinity()));
@@ -8451,7 +8480,8 @@ fn convertDefinition(vm: &mut VM, desc: Value) -> Result<Definition,AllocError> 
   }
   // A plain descriptor without accessors can be read in one pass. Any
   // inherited property or user hook takes the ordered path below.
-  if (desc.tag == .Object && !vm.isProxy(desc) && vm.objects.asSlice()[desc.id].proto.tag == .Undefined) {
+  if (desc.tag == .Object && !vm.isProxy(desc) && vm.objects.asSlice()[desc.id].proto.tag == .Undefined &&
+      (vm.objectPrototypeTable == 0 || vm.objects.asSlice()[vm.objectPrototypeTable-1].fields.isEmpty())) {
     plain := true;
     fields := vm.objects.asSlice()[desc.id].fields.asSlice();
     for (i: usize = 0; i < fields.len; i++) {
@@ -9590,6 +9620,141 @@ fn objectKeys(vm: &mut VM, obj: Value) -> Result<Value, AllocError> {
   return .Ok(result);
 }
 
+// The read-only encoder may decline without observable side effects. Any
+// callback, proxy, boxed conversion or sparse lookup uses this ordered
+// walk instead. Keep only handles across calls that can relocate objects.
+struct JsonWalk {
+  hook: Value,
+  replacer: Value,
+  keys: Value,
+  path: [128]u32,
+}
+
+fn jsonCallable(vm: &VM, v: Value) -> bool {
+  return v.tag == .Function || (v.tag == .Native && nativeCallable(vm,v));
+}
+
+fn jsonKeys(vm: &mut VM, list: Value) -> Result<Value,AllocError> {
+  if (!isArray(vm,list)) return .Ok(undefined());
+  keys := try vm.make(.Array);
+  seen := HashMap<u32,u8>.new(vm.a);
+  count := try indexedLength(vm,list);
+  for (i: usize = 0; i < count; i++) {
+    key := try asString(vm,number((f64)i));
+    val := try read(vm,list,key,false);
+    if (vm.fault != .None) return .Ok(undefined());
+    data := isBox(vm,val) ? vm.boxedData(val) : val;
+    if (data.tag != .String && data.tag != .Number) continue;
+    name := try unicodeText(vm,val);
+    if (vm.fault != .None) return .Ok(undefined());
+    if let .Some(_) = try seen.insert(name.id,0) { continue; }
+    try vm.add(keys,name);
+  }
+  return .Ok(keys);
+}
+
+fn jsonValue(vm: &mut VM, state: &JsonWalk, obj: Value, key: Value) -> Result<Value,AllocError> {
+  v := try read(vm,obj,key,false);
+  if (vm.fault != .None) return .Ok(undefined());
+  if (reference(v) || v.tag == .Native || v.tag == .BigInt) {
+    hook := try read(vm,v,state.hook,false);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (jsonCallable(vm,hook)) {
+      args: [1]Value = {key};
+      v = try vm.call(hook,v,args);
+      if (vm.fault != .None) return .Ok(undefined());
+    }
+  }
+  if (state.replacer.tag != .Undefined) {
+    args: [2]Value = {key,v};
+    v = try vm.call(state.replacer,obj,args);
+    if (vm.fault != .None) return .Ok(undefined());
+  }
+  data := vm.boxedData(v);
+  if (data.tag == .Number) v = number(try numberInput(vm,v));
+  else if (data.tag == .String) v = try unicodeText(vm,v);
+  else if (data.tag == .Boolean || data.tag == .BigInt) v = data;
+  if (v.tag == .BigInt) return .Ok(vm.fail(.TypeError));
+  if (v.tag == .Symbol || v.tag == .Hole || jsonCallable(vm,v)) return .Ok(undefined());
+  return .Ok(v);
+}
+
+fn writeJson(vm: &mut VM, state: &mut JsonWalk, out: &mut ByteBuf, v: Value, depth: usize) -> Result<bool,AllocError> {
+  if (depth >= 128 || out.len() > 16777216) { vm.fail(.RangeError); return .Ok(false); }
+  if (!reference(v) && v.tag != .Native) return append(vm,out,v,true,0);
+  // Only ancestors count as cycles. Sibling properties may share a value.
+  identity := v.tag == .Native ? v.id | 0x80000000U : v.id;
+  for (i: usize = 0; i < depth; i++) {
+    if (state.path[i] == identity) { vm.fail(.TypeError); return .Ok(false); }
+  }
+  state.path[depth] = identity;
+  array := isArray(vm,v);
+  if (vm.fault != .None) return .Ok(false);
+  keys := state.keys;
+  count: usize = 0;
+  if (array) count = try indexedLength(vm,v);
+  else {
+    if (keys.tag == .Undefined) {
+      if (vm.directNames(v)) keys = try objectKeys(vm,v);
+      else keys = try enumerateKeys(vm,v,false,false,false);
+    }
+    count = vm.len(keys);
+  }
+  if (vm.fault != .None) return .Ok(false);
+  try out.push(array ? 91 : 123);
+  comma := false;
+  for (i: usize = 0; i < count; i++) {
+    key := array ? try asString(vm,number((f64)i)) : vm.at(keys,i);
+    child := try jsonValue(vm,state,v,key);
+    if (vm.fault != .None) return .Ok(false);
+    if (child.tag == .Undefined) {
+      if (!array) continue;
+      child = item(.Null,0);
+    }
+    if (comma) try out.push(44);
+    if (!array) {
+      try quote(out,vm.program.strings.text(key.id));
+      try out.push(58);
+    }
+    if (!(try writeJson(vm,state,out,child,depth+1))) return .Ok(false);
+    comma = true;
+  }
+  return out.push(array ? 93 : 125);
+}
+
+fn stringify(vm: &mut VM, first: Value, replacer: Value, space: Value) -> Result<Value,AllocError> {
+  state: JsonWalk = {};
+  state.hook = try vm.string("toJSON");
+  if (jsonCallable(vm,replacer)) state.replacer = replacer;
+  else if (reference(replacer)) state.keys = try jsonKeys(vm,replacer);
+  if (vm.fault != .None) return .Ok(undefined());
+  gap := space;
+  data := vm.boxedData(space);
+  if (data.tag == .Number) gap = number(try numberInput(vm,space));
+  else if (data.tag == .String) gap = try unicodeText(vm,space);
+  if (vm.fault != .None) return .Ok(undefined());
+  out := ByteBuf.new(vm.a);
+  done := false;
+  if (state.replacer.tag == .Undefined && state.keys.tag == .Undefined) {
+    if (first.tag == .Undefined || first.tag == .Symbol) return .Ok(undefined());
+    mask := 1ULL << (state.hook.id & 63);
+    if ((vm.objectPrototypeTable == 0 || (vm.objects.asSlice()[vm.objectPrototypeTable-1].names & mask) == 0) &&
+        (vm.arrayPrototype == 0 || (vm.objects.asSlice()[vm.arrayPrototype-1].names & mask) == 0))
+      done = try appendPlain(vm,&mut out,first,true,0,mask);
+  }
+  if (!done) {
+    out.clear();
+    holder := try vm.object(1);
+    key := try vm.string("");
+    try intrinsicField(vm,holder,key,first,0);
+    root := try jsonValue(vm,&state,holder,key);
+    if (vm.fault != .None || root.tag == .Undefined) return .Ok(undefined());
+    if (!(try writeJson(vm,&mut state,&mut out,root,0))) return .Ok(undefined());
+  }
+  if (gap.tag == .String || gap.tag == .Number) return indentJson(vm,out.asStr(),gap);
+  return vm.string(out.asStr());
+}
+
 // If no ancestor has enumerable names, additions to prototypes must not
 // become visible halfway through the loop. Never probe a proxy eagerly.
 fn forInParent(vm: &VM, object: Value) -> Value {
@@ -10504,15 +10669,9 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return parseJson(vm,first,second);
   }
   if (eq(method, "stringify")) {
-    if (first.tag == .BigInt) return .Ok(vm.fail(.TypeError));
-    out := ByteBuf.new(vm.a);
-    if (first.tag == .Undefined || first.tag == .Function || first.tag == .Symbol) return .Ok(undefined());
-    try append(vm, &mut out, first, true, 0);
-    if (argc > 2) {
-      space := vm.arg(args, argc, 2);
-      return indentJson(vm, out.asStr(), space);
-    }
-    return vm.string(out.asStr());
+    if (construct) return .Ok(vm.fail(.TypeError));
+    space := vm.arg(args,argc,2);
+    return stringify(vm,first,second,space);
   }
   if (eq(method, "parseInt") || eq(method, "parseFloat")) {
     if (construct) return .Ok(vm.fail(.TypeError));
