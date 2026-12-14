@@ -3,6 +3,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 async function run() {
   const wasm = fs.readFileSync(process.argv[2]);
+  const allowed = new Set(fs.readFileSync(path.join(__dirname, '../bridge/imports.txt'), 'utf8').trim().split(/\s+/));
+  const module = new WebAssembly.Module(wasm);
+  for (const { module: origin, name, kind } of WebAssembly.Module.imports(module)) {
+    if (origin !== 'env' || kind !== 'function' || !allowed.has(name))
+      throw new Error('Unexpected WindowHost import '+origin+'.'+name);
+  }
+  const names = WebAssembly.Module.exports(module).map(e => e.name).sort();
+  if (names.join(',') !== 'memory,smoke_main') throw new Error('Unexpected exports '+names);
   return withPage({}, async page => {
     await page.route('**/*', route => {
       const file = new URL(route.request().url()).pathname;

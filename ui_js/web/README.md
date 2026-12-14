@@ -72,18 +72,13 @@ Give the container a definite width and height. The host sizes its canvas for th
 
 ## LLVM cross-check
 
-With LLVM 19's `wasm-ld` on PATH, link only the public guest entry points. A fresh output directory isolates the dependency objects.
+With LLVM 19's `wasm-ld` on PATH, use the same build command with the LLVM backend. Vel exports the guest's explicit entry points, including `tabIndex`, and the WebAssembly memory.
 
 ```sh
-work=$(mktemp -d)
 build/selfhost/bin/vel --root . --backend=llvm --target wasm32-unknown-unknown \
-  --cfg wasmHostImports -O2 -c -o "$work/app.o" ui_js/web/app.vel
-wasm-ld --no-entry --allow-undefined -z stack-size=2097152 \
-  --export=frame --export=motion --export=focused --export=captured --export=press \
-  --export=cancel --export=release --export=hit --export=keyTarget --export=tab \
-  --export=property --export=stylesheet "$work/app.o.units/"*.o -o "$work/app.wasm"
-node ui_js/web/tests.mjs "$work/app.wasm"
-node ui_js/web/demo-test.mjs "$work/app.wasm"
+  --cfg wasmHostImports -O2 -o /tmp/ui-js-web-llvm.wasm ui_js/web/app.vel
+node ui_js/web/tests.mjs /tmp/ui-js-web-llvm.wasm
+node ui_js/web/demo-test.mjs /tmp/ui-js-web-llvm.wasm
 ```
 
 ## Local application server
