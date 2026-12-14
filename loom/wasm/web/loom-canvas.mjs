@@ -43,7 +43,7 @@ async function start({canvas, title, wasm = "./loom-canvas.wasm", onError = cons
     if (!wasm.ok) throw new Error(wasm.statusText);
     wasm = await wasm.arrayBuffer();
   }
-  const env = Object.assign(Object.create(Math), {draw, fabs: Math.abs, fmod: (x, y) => x % y});
+  const env = Object.assign(Object.create(Math), {draw, logf: Math.log, fabs: Math.abs, fmod: (x, y) => x % y});
   const result = await WebAssembly.instantiate(wasm, {env});
   guest = (result.instance ?? result).exports;
   const check = code => {

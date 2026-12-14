@@ -16,7 +16,7 @@ case "$backend" in
     trap 'rm -rf "$dir"' EXIT
     "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
       -o "$dir/entry.o" "$src/canvas.vel"
-    printf 'draw\nsqrt\ncbrt\nsin\ncos\natan2\npow\nfabs\nexp\nfmod\n' >"$dir/imports.txt"
+    printf 'draw\nsqrt\ncbrt\nsin\ncos\natan2\npow\nfabs\nexp\nlogf\nfmod\n' >"$dir/imports.txt"
     exports=$(awk '/^export fn/{split($3,fn,"[(]");print "--export="fn[1]}' "$src/canvas.vel")
     "${WASM_LD:-wasm-ld}" --no-entry $exports --allow-undefined-file="$dir/imports.txt" \
       --strip-all -z stack-size=2097152 "$dir"/entry.o.units/*.o -o "$guest"
