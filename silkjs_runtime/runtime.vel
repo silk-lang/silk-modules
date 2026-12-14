@@ -1,0 +1,384 @@
+// A host may drive a bounded turn at a time or let run drain all jobs.
+pub import files { Files, FileCall, FileOp, FileOutcome, VolumeStatus, MemoryFiles, OsFiles, EmptyFiles, RootedFiles, GrantedFiles, MEMORY_DESCRIPTOR_FIRST }
+pub import inet { ip4Sockaddr, ip6Sockaddr, ip4Text, ip6Text, sockaddrText }
+pub import source { TypeParser, Types }
+pub import source { Plain }
+pub import loader { Loader, Mode, MemoryModule, Builtin, resolve }
+pub import host { Capabilities, Extension }
+pub import loop { EventLoop }
+import worker_report { WorkerReport }
+import host { Host, HOST, exitCode }
+import std.text { eq }
+import std.env
+import std.os.fs as sys
+import loader { quoted }
+pub import silkjs { VM, RuntimeError, HeapStats, HeapSnapshot, Value, NativeHost, NativeCall, number, undefined }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum Turn : u8 { Running, Finished }
+
+pub owned struct Runtime {
+  vm: VM,
+  host: Host,
+  started: bool,
+  finished: bool,
+  traceable: bool,
+  pub uncaughtTrace:Option<ByteBuf>,
+}
+
+fn valid(slots: &mut [Extension]) -> bool {
+    for (i: usize = 0; i < slots.len; i++) {
+      name := slots[i].name;
+      if (name.len == 0 || eq(name, HOST) || eq(name, "sqlite")) return false;
+      for (j: usize = 0; j < i; j++) if (eq(name, slots[j].name)) return false;
+    }
+    return true;
+}
+
+impl Runtime {
+  pub fn build(a: AllocRef, file: str, source: str, mode: Mode, argv: &[str], caps: Capabilities,
+      message: &mut ByteBuf) -> Result<Option<Self>, AllocError> {
+    empty: &[MemoryModule] = { .ptr = nullptr, .len = 0 };
+    return Runtime.buildWith(a, file, source, mode, argv, caps, empty, message);
+  }
+
+  pub fn buildWith(a: AllocRef, file: str, source: str, mode: Mode, argv: &[str], caps: Capabilities,
+      modules: &[MemoryModule], message: &mut ByteBuf) -> Result<Option<Self>, AllocError> {
+    empty: &[Builtin] = { .ptr = nullptr, .len = 0 };
+    return Runtime.buildWithBuiltins(a, file, source, mode, argv, caps, modules, empty, message);
+  }
+
+  pub fn buildWithBuiltins(a: AllocRef, file: str, source: str, mode: Mode, argv: &[str], caps: Capabilities,
+      modules: &[MemoryModule], builtins: &[Builtin], message: &mut ByteBuf) -> Result<Option<Self>, AllocError> {
+    plain: Plain = {};
+    return Runtime.buildWithParser(a,file,source,mode,argv,caps,modules,builtins,&mut plain,message);
+  }
+
+  pub fn buildWithParser(a: AllocRef, file: str, source: str, mode: Mode, argv: &[str], caps: Capabilities,
+      modules: &[MemoryModule], builtins: &[Builtin], types: &mut dyn TypeParser, message: &mut ByteBuf)
+      -> Result<Option<Self>, AllocError> {
+    empty: &[str] = {};
+    return Runtime.buildConfigured(a,file,source,mode,argv,caps,modules,builtins,types,empty,message);
+  }
+
+  pub fn buildConfigured(a: AllocRef, file: str, source: str, mode: Mode, argv: &[str], caps: Capabilities,
+      modules: &[MemoryModule], builtins: &[Builtin], types: &mut dyn TypeParser, conditions: &[str], message: &mut ByteBuf)
+      -> Result<Option<Self>, AllocError> {
+    empty: &[str]={};
+    return Runtime.buildPreloaded(a,file,source,mode,argv,caps,modules,builtins,types,conditions,empty,message);
+  }
+
+  pub fn buildPreloaded(a: AllocRef, file: str, source: str, mode: Mode, argv: &[str], caps: Capabilities,
+      modules: &[MemoryModule], builtins: &[Builtin], types: &mut dyn TypeParser, conditions: &[str],
+      preloads:&[str], message: &mut ByteBuf) -> Result<Option<Self>, AllocError> {
+    static if (Build.cfg("silkjsNoSqlite")) {
+      if (caps.sqlite) {
+        try message.pushStr("SQLite is not linked");
+        return .Ok(.None);
+      }
+    }
+    // The nested TypeScript parser shares this executable but has no native
+    // providers. Only the application host requests the combined image.
+    loader := try Loader.configured(a, caps, builtins.len > 0 && builtins[0].nativePrelude);
+    for (i: usize = 0; i < conditions.len; i++) try loader.conditions.push(try ByteBuf.fromStr(a,conditions[i]));
+    for (i: usize = 0; i < builtins.len; i++) {
+      if (!(try loader.provideBuiltin(builtins[i]))) {
+        try message.pushStr(loader.message.asStr());
+        return .Ok(.None);
+      }
+    }
+    for (i: usize = 0; i < modules.len; i++) try loader.provide(modules[i].path, modules[i].source);
+    if (!(try loader.loadPreloaded(file, source, mode, types, preloads))) {
+      try message.pushStr(loader.message.asStr());
+      return .Ok(.None);
+    }
+    prelude := loader.prelude;
+    vm := VM.new(a, loader.takeProgram());
+    vm.prelude = prelude;
+    // The watch supervisor provides an IPC channel only for dependency
+    // tracking. Worker graphs use the same descriptor, even with a private
+    // JavaScript environment.
+    if(caps.signals)if let .Some(channel)=try env.get(a,"SILKJS_WATCH_CHANNEL"){
+      if(channel.asStr()=="3")if let .Some(fd)=try env.get(a,"NODE_CHANNEL_FD"){
+        if(fd.asStr()=="3"){
+          paths:=try ByteBuf.fromStr(a,"{\"watch\":[");
+          modules:=vm.program.modules();
+          for(i:usize=0;i<modules.len+vm.program.factories.len();i++){
+            id:=i<modules.len ? modules[i].name : vm.program.factories.asSlice()[i-modules.len].name;
+            name:=vm.program.strings.text(id);
+            if(name.len==0 || name[0]!=47)continue;
+            if(paths.len()>10)try paths.push(44);
+            try quoted(&mut paths,name);
+          }
+          try paths.pushStr("]}\n");
+          unsafe { sys.write(3,(*const void)paths.asStr().ptr,paths.len()); }
+        }
+      }
+    }
+    provider := try Host.make(a, file, argv, caps);
+    try provider.resolver.push(loader);
+    runtime: Runtime = { vm, provider, false, false, !caps.sqlite, .None };
+    return .Ok(.Some(runtime));
+  }
+
+  pub fn enableUncaughtTrace(self:&mut Self,a:AllocRef){
+    self.uncaughtTrace=.Some(ByteBuf.new(a));
+    self.vm.traceLocations=true;
+  }
+  pub fn setTrackUnmanagedFds(self: &mut Self, enabled: bool) { self.host.descriptors.track=enabled; }
+  /// Override process.cwd() without changing the enclosing process directory.
+  pub fn setDirectory(self: &mut Self, dir: str) -> Result<bool, AllocError> {
+    if (self.started) return .Ok(false);
+    return self.host.directoryOverride(dir);
+  }
+  /// Override a single process.env value. The input is copied before returning.
+  pub fn setVariable(self: &mut Self, key: str, value: str) -> Result<bool, AllocError> {
+    if (self.started) return .Ok(false);
+    return self.host.setVariable(key, value);
+  }
+  /// Seed a relative virtual file and its parent directories. Requires disk access to be disabled.
+  pub fn addFile(self: &mut Self, name: str, bytes: &[u8]) -> Result<bool, AllocError> {
+    if (self.started) return .Ok(false);
+    return self.host.addFile(name, bytes);
+  }
+  pub fn enableStorage(self:&mut Self,path:str) -> Result<bool,AllocError> {
+    self.host.storageEnabled=true;
+    return self.host.storagePath.pushStr(path);
+  }
+  pub fn setArgv0(self: &mut Self, name: str) -> Result<bool, AllocError> {
+    if (self.started) return .Ok(false);
+    self.host.argv0.clear();
+    return self.host.argv0.pushStr(name);
+  }
+  pub fn output(self: &Self) -> str { return self.vm.output(); }
+  pub fn errors(self: &Self) -> str { return self.host.errors.asStr(); }
+  pub fn clearOutput(self: &mut Self) { self.vm.clearOutput(); self.host.errors.clear(); }
+  /// The callback and its context must remain valid until this runtime is dropped.
+  pub unsafe fn setInterrupt(self: &mut Self, context: usize, cancel: *fn(usize,&VM) -> bool) {
+    self.vm.interruptContext=context;
+    self.vm.service=nullptr;
+    self.vm.interrupt=cancel;
+  }
+  /// Internal worker requests run on the owner thread. As with setInterrupt,
+  /// the caller owns the callback and context until the runtime is dropped.
+  pub unsafe fn setWaitInterrupt(self:&mut Self, context:*void, cancel:*fn(*void)->bool){
+    self.vm.atomics.setInterrupt(cancel,context);
+  }
+  pub unsafe fn setWorkerService(self: &mut Self, context: usize, cancel: *fn(usize,&mut VM) -> bool) {
+    self.vm.interruptContext=context;
+    self.vm.interrupt=nullptr;
+    self.vm.service=cancel;
+  }
+  pub fn setCallDepth(self: &mut Self, depth: usize) { self.vm.setCallDepth(depth); }
+  pub fn setStepLimit(self: &mut Self, steps: u64) { self.vm.limit = steps; }
+  pub fn completion(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    v := self.vm.completion;
+    return self.vm.formatValue(out, v, v.tag == .Object || v.tag == .Array);
+  }
+  pub fn snapshot(self: &Self, a: AllocRef) -> Result<Option<HeapSnapshot>,AllocError> {
+    if (!self.traceable || !self.started) return .Ok(.None);
+    roots := try self.host.events.roots(a);
+    return self.vm.snapshot(a,roots.asSlice());
+  }
+  pub fn workerReport(self: &Self, target: &mut WorkerReport, a: AllocRef) -> Result<bool,AllocError> {
+    return target.service(&self.vm,a);
+  }
+  pub fn heap(self: &Self) -> HeapStats { return self.vm.heap(); }
+
+  // Native extensions and SQLite can retain handles outside our event loop.
+  // Until those providers expose a tracing hook, decline such collections.
+  pub fn collect(self: &mut Self) -> Result<bool,AllocError> {
+    return self.collectGeneration(false);
+  }
+  pub fn collectYoung(self: &mut Self) -> Result<bool,AllocError> {
+    return self.collectGeneration(true);
+  }
+  pub fn trimIdle(self: &mut Self) -> Result<bool,AllocError> {
+    if (!self.traceable || !self.started) return .Ok(false);
+    return self.vm.trimIdle();
+  }
+  fn collectGeneration(self: &mut Self,young: bool) -> Result<bool,AllocError> {
+    if (!self.traceable || !self.started) return .Ok(false);
+    roots := try self.host.roots();
+    if (young) {
+      if (!(try unsafe { self.vm.collectYoung(roots.asSlice()) })) return .Ok(false);
+    } else if (!(try unsafe { self.vm.collect(roots.asSlice()) })) return .Ok(false);
+    if (!young) self.host.collectRequested = false;
+    while (true) {
+      job := self.vm.cleanupJob();
+      if (job.tag == .Undefined) break;
+      try self.host.events.enqueue(.Immediate,job,0);
+      self.vm.cleanupQueued();
+    }
+    return .Ok(true);
+  }
+  pub fn status(self: &Self) -> i32 { return self.host.status; }
+  pub fn timeout(self: &mut Self) -> Option<u64> {
+    if (self.host.collectRequested) return .Some(0);
+    return self.host.events.timeout();
+  }
+
+  fn end(self: &mut Self, reason: RuntimeError) -> Result<Turn, RuntimeError> {
+    // Allocation failure can leave a partially constructed module frame.
+    if (reason == .OutOfMemory) self.traceable = false;
+    self.finished = true;
+    self.host.close();
+    if (reason == .Terminated || reason == .None) return .Ok(.Finished);
+    self.host.status = 1;
+    return .Err(reason);
+  }
+
+  fn exception(self: &mut Self, reason: RuntimeError) -> Result<Turn,RuntimeError> {
+    if(self.vm.interruptedBySignal)self.host.status=130;
+    if(reason!=.Exception)return self.end(reason);
+    if let .Some(text)=&mut self.uncaughtTrace{
+      text.clear();
+      if let .Err(_)=self.vm.appendSourceTrace(text,true){return self.end(.OutOfMemory);}
+    }
+    error:=match self.vm.takeException(){.Some(v)=>v,.None=>{return self.end(reason);},};
+    hook:=match self.vm.globalValue("__uncaught"){.Ok(v)=>v,.Err(_)=>{return self.end(.OutOfMemory);},};
+    if(hook.tag==.Function) {
+      args:[1]Value={error};
+      handled:=match self.vm.callbackWith(HOST,&mut self.host,hook,args[..]){
+        .Ok(v)=>v,.Err(e)=>{return self.end(e);},
+      };
+      if(handled.tag==.Boolean && handled.id!=0)return .Ok(.Running);
+    }
+    _:=self.vm.raise(error);
+    return self.end(reason);
+  }
+
+  pub fn start(self: &mut Self) -> Result<Turn, RuntimeError> {
+    if (self.started) return .Err(.Invalid);
+    self.started = true;
+    unsafe { self.host.begin(); }
+    if let .Err(e) = self.vm.runWith(HOST, &mut self.host) { return self.exception(e); }
+    return .Ok(.Running);
+  }
+
+  fn invoke(self: &mut Self, fnValue: Value) -> Result<Turn, RuntimeError> {
+    empty: &[Value] = { .ptr = nullptr, .len = 0 };
+    if let .Err(e) = self.vm.callbackWith(HOST, &mut self.host, fnValue, empty) { return self.exception(e); }
+    return .Ok(.Running);
+  }
+
+  fn signal(self: &mut Self, name: str) -> Result<Turn, RuntimeError> {
+    hook := match self.vm.globalValue(name) {
+      .Ok(v) => v, .Err(_) => { return self.end(.OutOfMemory); },
+    };
+    if (hook.tag == .Function) return self.invoke(hook);
+    return .Ok(.Running);
+  }
+
+  pub fn finish(self: &mut Self) -> Result<Turn, RuntimeError> {
+    if (self.finished) return .Ok(.Finished);
+    if (!self.started) return .Err(.Invalid);
+    if ((try self.signal("__exit")) == .Finished) return .Ok(.Finished);
+    proc := match self.vm.globalValue("process") {
+      .Ok(v) => v, .Err(_) => { return self.end(.OutOfMemory); },
+    };
+    self.host.status = exitCode(self.vm.getField(proc, "exitCode"));
+    return self.end(.None);
+  }
+
+  pub fn turn(self: &mut Self, maxWaitMs: u64) -> Result<Turn, RuntimeError> {
+    if (self.finished) return .Ok(.Finished);
+    if (!self.started) return self.start();
+    if (self.host.collectRequested) {
+      self.host.collectRequested = false;
+      if let .Err(_) = self.collect() { return self.end(.OutOfMemory); }
+    }
+    callback := match self.host.events.take(maxWaitMs) {
+      .Ok(v) => v, .Err(_) => { return self.end(.OutOfMemory); },
+    };
+    if (callback.tag == .Undefined) return .Ok(.Running);
+    if (callback.tag == .Function) return self.invoke(callback);
+    if ((try self.signal("__beforeExit")) == .Finished) return .Ok(.Finished);
+    if let .Some(_) = self.timeout() { return .Ok(.Running); }
+    return self.finish();
+  }
+
+  // The host extension is borrowed for a single turn, including callbacks.
+  // Provide it on the first turn and on each subsequent turn.
+  pub fn turnWith(self: &mut Self, maxWaitMs: u64, name: str, handler: &mut dyn NativeHost) -> Result<Turn, RuntimeError> {
+    slots: [1]Extension = { { name, handler } };
+    return self.turnWithExtensions(maxWaitMs, slots[..]);
+  }
+
+  pub fn turnWithExtensions(self: &mut Self, maxWaitMs: u64, slots: &mut [Extension]) -> Result<Turn, RuntimeError> {
+    if (!valid(slots)) return .Err(.Invalid);
+    if (slots.len != 0) self.traceable = false;
+    unsafe { self.host.attach((*void)slots.ptr, slots.len); }
+    result := self.turn(maxWaitMs);
+    unsafe { self.host.attach(nullptr, 0); }
+    if (self.vm.tracePending() && !self.finished) {
+      roots := match self.host.roots() { .Ok(v) => v, .Err(_) => { return self.end(.OutOfMemory); } };
+      if let .Err(_) = self.vm.finishTrace(roots.asSlice()) { return self.end(.OutOfMemory); }
+      while (true) {
+        cleanup := self.vm.cleanupJob();
+        if (cleanup.tag == .Undefined) break;
+        if let .Err(_) = self.host.events.enqueue(.Immediate,cleanup,0) { return self.end(.OutOfMemory); }
+        self.vm.cleanupQueued();
+      }
+    }
+    return result;
+  }
+
+  // Invoke a synchronous text service on a started runtime. No VM references
+  // cross the call boundary. The runtime can be reused after a successful call.
+  pub fn callText(self: &mut Self, a: AllocRef, name: str, inputs: &[str], slots: &mut [Extension],
+      out: &mut ByteBuf) -> Result<bool, RuntimeError> {
+    if (!self.started || self.finished || !valid(slots)) return .Err(.Invalid);
+    function := match self.vm.globalValue(name) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); }, };
+    if (function.tag != .Function) return .Err(.TypeError);
+    args := Vec<Value>.new(a);
+    for (i: usize = 0; i < inputs.len; i++) {
+      arg := match self.vm.string(inputs[i]) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); }, };
+      if let .Err(_) = args.push(arg) { return .Err(.OutOfMemory); }
+    }
+    if (slots.len != 0) self.traceable = false;
+    unsafe { self.host.attach((*void)slots.ptr, slots.len); }
+    result := self.vm.callbackWith(HOST,&mut self.host,function,args.asSlice());
+    unsafe { self.host.attach(nullptr, 0); }
+    value := try result;
+    if (value.tag != .String) return .Err(.TypeError);
+    if let .Err(_) = out.pushStr(self.vm.asText(value)) { return .Err(.OutOfMemory); }
+    return .Ok(true);
+  }
+
+  pub fn run(self: &mut Self) -> Result<i32, RuntimeError> {
+    while ((try self.turn(2147483647)) == .Running) {}
+    return .Ok(self.status());
+  }
+
+  pub fn diagnostic(self: &Self, error: RuntimeError, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    id := self.vm.moduleId;
+    if (id < self.vm.program.modules().len) {
+      name := self.vm.program.modules()[id].name;
+      try out.pushStr(self.vm.program.strings.text(name));
+      try out.push(58);
+    }
+    try out.pushU64(self.vm.offset);
+    try out.pushStr(": ");
+    if (self.vm.faultMessage().len!=0) return out.pushStr(self.vm.faultMessage());
+    if (error == .Exception) {
+      message := self.vm.getField(self.vm.thrown, "message");
+      if (message.tag == .String) return out.pushStr(self.vm.asText(message));
+      return self.vm.formatValue(out, self.vm.thrown, false);
+    }
+    text: str = match error {
+      .Unsupported => "Unsupported JavaScript feature",
+      .TypeError => "TypeError",
+      .ReferenceError => "ReferenceError",
+      .RangeError => "RangeError",
+      .Limit => "VM execution limit reached",
+      .SyntaxError => "SyntaxError",
+      .OutOfMemory => "Out of memory",
+      _ => "Cannot execute program",
+    };
+    return out.pushStr(text);
+  }
+}
