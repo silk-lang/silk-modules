@@ -4,7 +4,8 @@
 import svg.edges { Edge }
 import svg.gradient { Brush }
 import svg.raster { paintBrush, paintBinary }
-import svg.pattern_tiles as tiles { Tile, Key }
+import svg.pattern_tiles as tiles { Key }
+import std.mem.ops { swap, replace }
 import graphics.blend { Blend, blend }
 import graphics.color
 import graphics.geometry as geometry { Rect, Transform }
@@ -32,6 +33,7 @@ pub struct Command {
   pub host: usize,
   pub ignoreHit: bool,
   pub binary: bool,
+  pub depth: usize,
 }
 
 pub struct Hit { pub node: usize, pub host: usize }
@@ -49,6 +51,20 @@ pub struct Lowering {
   pub layers: usize,
 }
 
+// A cell retains its own drawing commands and a cached device-resolution
+// image. Pattern indices are shared across cells in child-first order.
+pub owned struct Tile {
+  pub key: Key,
+  pub pixels: Vec<u32>,
+  pub commands: Vec<Command>,
+  pub edges: Vec<Edge>,
+  pub gradients: Vec<Brush>,
+  pub images: Vec<Vec<u32>>,
+  pub copies: usize,
+  pub depth: usize,
+  pub contentBounds: Rect,
+}
+
 pub owned struct DisplayList {
   pub width: usize,
   pub height: usize,
@@ -64,6 +80,12 @@ pub owned struct DisplayList {
   pub maxPatternPixels: usize,
   pub patterns: Vec<Tile>,
   patternPixels: usize,
+  pub maxPatternWork: usize,
+  patternWork: usize,
+  pub maxOccurrenceDepth: usize,
+  pub occurrenceDepth: usize,
+  pub copies: usize,
+  pub contentBounds: Rect,
 }
 
 fn contains(edges: &[Edge], evenOdd: bool, x: f64, y: f64) -> bool {
@@ -81,7 +103,43 @@ fn contains(edges: &[Edge], evenOdd: bool, x: f64, y: f64) -> bool {
 
 // Commands can be built by clients. Check the referenced storage before
 // slicing it, and bound simultaneously live isolated surfaces, including root.
+fn validTile(tile: &Tile, index: usize) -> bool {
+  if (!tile.key.valid(tile.pixels.len()) || !geometry.isValidRect(tile.contentBounds)) return false;
+  commands := tile.commands.asSlice();
+  stack: [64]usize = {};
+  depth: usize = 0;
+  for (i: usize = 0; i < commands.len; i++) {
+    cmd := commands[i];
+    if (cmd.op == .Push) {
+      if (depth >= 63 || cmd.end <= i || cmd.end >= commands.len ||
+          cmd.mask > tile.images.len() || cmd.clip > tile.images.len()) return false;
+      stack[depth++] = i;
+    } else if (cmd.op == .Pop) {
+      if (depth == 0 || stack[depth-1] != cmd.start || commands[cmd.start].end != i) return false;
+      depth--;
+    } else if (cmd.op == .Image) {
+      if (cmd.paint >= tile.images.len() || tile.images.asSlice()[cmd.paint].len() != tile.pixels.len()) return false;
+    } else {
+      if (cmd.start > cmd.end || cmd.end > tile.edges.len()) return false;
+      if (cmd.op == .Gradient && cmd.paint >= tile.gradients.len()) return false;
+      // Child-first construction makes cycles impossible without recursion.
+      if (cmd.op == .Pattern && cmd.paint >= index) return false;
+    }
+  }
+  return depth == 0;
+}
+
 fn validSurface(list: &DisplayList) -> bool {
+  if (list.occurrenceDepth > list.maxOccurrenceDepth || list.patternWork > list.maxPatternWork) return false;
+  work: usize = 0;
+  pixels: usize = 0;
+  for (i: usize = 0; i < list.patterns.len(); i++) {
+    cell := &list.patterns.asSlice()[i];
+    if (!validTile(cell,i) || cell.copies > list.maxPatternWork-work || cell.pixels.len() > list.maxPatternPixels-pixels) return false;
+    work += cell.copies;
+    pixels += cell.pixels.len();
+  }
+  if (work != list.patternWork || pixels != list.patternPixels) return false;
   return list.width > 0 && list.height > 0 && list.width <= 16777216 &&
     list.height <= 16777216 && list.height <= 67108864/list.width &&
     list.patternPixels <= list.maxPatternPixels &&
@@ -144,11 +202,13 @@ fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], dept
 
 impl DisplayList {
   pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
-    out: Self = { .a = a, .maxPatternPixels = 67108864, .width = width, .height = height, .commands = Vec<Command>.new(a),
+    out: Self = { .a = a, .maxPatternPixels = 67108864, .maxPatternWork = 1000000, .maxOccurrenceDepth = 256, .width = width, .height = height, .commands = Vec<Command>.new(a),
       .patterns = Vec<Tile>.new(a), .targets = Vec<Target>.new(a), .hitEdges = Vec<Edge>.new(a),
       .edges = Vec<Edge>.new(a), .gradients = Vec<Brush>.new(a), .images = Vec<Vec<u32>>.new(a) };
     return out;
   }
+
+  pub fn valid(self: &Self) -> bool { return validSurface(self); }
 
   pub fn reject(self: &mut Self, feature: UnsupportedSvgFeature) {
     if (self.unsupported == .None) self.unsupported = feature;
@@ -190,17 +250,44 @@ impl DisplayList {
     return .None;
   }
 
-  pub fn storeTile(self: &mut Self, key: Key, pixels: Vec<u32>) -> bool {
-    if (!key.valid(pixels.len()) || self.patternPixels > self.maxPatternPixels ||
-        pixels.len() > self.maxPatternPixels-self.patternPixels) return false;
-    cell: Tile = {key,pixels};
+  // Lend the texture cache to the child recorder while it resolves
+  // nested references. Restore it before storing the parent picture.
+  pub fn beginTile(self: &mut Self, child: &mut Self, size: usize) -> bool {
+    if (self.patternPixels > self.maxPatternPixels || size > self.maxPatternPixels-self.patternPixels) return false;
+    child.maxPatternPixels = self.maxPatternPixels-size;
+    child.maxPatternWork = self.maxPatternWork;
+    child.maxOccurrenceDepth = self.maxOccurrenceDepth;
+    child.patternPixels = self.patternPixels;
+    child.patternWork = self.patternWork;
+    swap(&mut self.patterns,&mut child.patterns);
+    return true;
+  }
+
+  pub fn storeTile(self: &mut Self, key: Key, pixels: Vec<u32>, child: &mut Self) -> bool {
+    if (!key.valid(pixels.len()) || child.patternPixels > self.maxPatternPixels ||
+        pixels.len() > self.maxPatternPixels-child.patternPixels || child.patternWork > self.maxPatternWork ||
+        child.copies > self.maxPatternWork-child.patternWork) return false;
+    swap(&mut self.patterns,&mut child.patterns);
+    cell: Tile = {key,pixels,replace(&mut child.commands,Vec<Command>.new(self.a)),
+      replace(&mut child.edges,Vec<Edge>.new(self.a)),replace(&mut child.gradients,Vec<Brush>.new(self.a)),
+      replace(&mut child.images,Vec<Vec<u32>>.new(self.a)),child.copies,child.occurrenceDepth,child.contentBounds};
     match self.patterns.push(cell) { .Ok(_) => {}, .Err(_) => { return false; } };
-    self.patternPixels += key.width*key.height;
+    self.patternPixels = child.patternPixels+key.width*key.height;
+    self.patternWork = child.patternWork+child.copies;
+    return true;
+  }
+
+  pub fn occurrence(self: &mut Self, depth: usize) -> bool {
+    if (depth > self.maxOccurrenceDepth) return false;
+    if (depth > self.occurrenceDepth) self.occurrenceDepth = depth;
     return true;
   }
 
   pub fn pattern(self: &mut Self, cmd: Command, edges: &[Edge], evenOdd: bool, opacity: u8, tile: usize) -> bool {
     if (tile >= self.patterns.len() || edges.len > 16777216 || self.edges.len() > 16777216-edges.len) return false;
+    depth := self.patterns.asSlice()[tile].depth;
+    if (cmd.depth >= self.maxOccurrenceDepth || depth >= self.maxOccurrenceDepth-cmd.depth ||
+        !self.occurrence(cmd.depth+1+depth)) return false;
     cmd.start = self.edges.len();
     cmd.end = cmd.start+edges.len;
     match self.edges.pushSlice(edges) { .Ok(_) => {}, .Err(_) => { return false; } };
