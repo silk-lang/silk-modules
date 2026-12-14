@@ -36,6 +36,34 @@ if args.upstream:
     read(name, '7965da49e861914ce3c1b262eb3d99741a37cf9fc2b9eb4c9e4c7b01e34a8e19')
     run(args.upstream / name, 'inspector-builtin-source-smoke ok\n')
 
+    name = 'vm-cache-smoke.cjs'
+    read(name, 'bcfd988d252d2c2df7c979da887aa5a1ee53d8ea99f995b274ac722171cd1da3')
+    run(args.upstream / name, 'Fresh-process VM caches, backing ownership, diagnostics and realm binding smoke passed\n', options=(), timeout=120)
+
+    name = 'vm-diagnostic-offsets-smoke.cjs'
+    read(name, 'a3a8d1575a55520f204b7d6a75c64d46073aff36a1335ec965fb60cfa600c465')
+    run(args.upstream / name, 'vm-diagnostic-offsets smoke passed\n', options=(), timeout=120)
+
+    name = 'util-call-sites-smoke.cjs'
+    read(name, 'b96bf1fe37156e682653e7aaa533f2f56393aed803da37163c8dd774ed978b9d')
+    run(args.upstream / name, 'util-call-sites smoke passed\n', options=('--expose-gc',), timeout=120)
+
+    name = 'vm-modules-smoke.cjs'
+    read(name, 'c4889b5c7b535556d8cd1e316d9e09d568f6c03c2e92de7a0ca83862822d959c')
+    run(args.upstream / name, 'vm modules flag gate: PASS\n', options=(), timeout=120)
+
+    name = 'vm-modules-smoke.cjs'
+    read(name, 'c4889b5c7b535556d8cd1e316d9e09d568f6c03c2e92de7a0ca83862822d959c')
+    run(args.upstream / name, 'vm modules linking and dynamic imports: PASS\n', options=('--experimental-vm-modules',), timeout=120)
+
+    name = 'vm-sigint-smoke.cjs'
+    read(name, '02ab9c9d5d1092f2aa8da3b0b69e1661fc9ba2bec492071a01ebc72e83664e77')
+    run(args.upstream / name, 'VM SIGINT execution, nested ownership, waits, listener restoration and worker teardown smoke passed\n', options=(), timeout=120)
+
+    name = 'loader-private-builtins-smoke.cjs'
+    read(name, 'b911f9b2d81e09d4f9656afae7813bb96f37c16f28ad6aaf9d98f777b5f78981')
+    run(args.upstream / name, 'Private host builtin isolation consumer smoke passed\n', options=('--experimental-vm-modules',), timeout=120)
+
     # Run the original profiler consumer with room for its 200,000
     # iterations, two snapshots and a full traversal of the live graph.
     name = 'inspector-profiles-smoke.cjs'
