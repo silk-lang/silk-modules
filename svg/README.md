@@ -47,6 +47,20 @@ The lower-level XML `parse` function borrows the original bytes and requires pla
 
 ## Retained display lists
 
+The [replay checks](raster_tests.vel) cover invalid handles, layer bounds,
+clip reachability, mask modes and large coordinates. Replay requires paired
+push and pop commands, valid edge and paint ranges, and at most 64 live
+surfaces totaling at most 2²⁶ pixels. Each axis is limited to 2²⁴ pixels.
+The recorder lowers embedded pictures and some effects to device images.
+It does not expose all Silk filter, pattern or nested picture commands.
+
+[Image sampling](image_sampling.vel) offers an optional cache of expanded
+premultiplied pixmaps with an aggregate pixel budget. Keep source IDs
+stable and unique within the cache. The software renderer continues to
+sample the virtual expansion without allocating a larger bitmap.
+[Line validation](checked_lines.vel) checks f32 input for the vector
+rasterizer separately from the native f64 SVG scanline path.
+
 Use `svg.record(a, source, width, height, faces)` to create an owned [display list](display.vel). It stores device-space edges, resolved paints and layer operations. Source bytes and face data can be released after recording. Keep the allocator alive until the list is dropped. Call `list.execute(pixels)` to clear and replay a full buffer, `executeRange(start, end, pixels)` to composite a balanced command range or `hitTest(x, y)` for the topmost recorded element. Recording accepts up to 2²⁶ viewport pixels and 2²⁶ retained image pixels.
 
 The standalone [GPU adapter](gpu/) lowers this list to a WebGPU scene. The [graphics host](../gfx/svg/) adds cached textures, retained documents, in-memory image resources, animation sampling and affine mesh extrusion.
