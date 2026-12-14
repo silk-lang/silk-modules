@@ -2,9 +2,24 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The source build uses Vel `c7c049c` with entry-only freestanding exports, generic layout cache dependencies, temporary guard cleanup and optimized Base64 decoding. The compiler reproduced its binary and passed 38 module, 399 language, 278 C, 182 backend and 328 standard library tests. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The reference compiler build used Vel `c7c049c` with entry-only freestanding exports, generic layout cache dependencies, temporary guard cleanup and optimized Base64 decoding. The compiler reproduced its binary and passed 38 module, 399 language, 278 C, 182 backend and 328 standard library tests. Older verification results below identify their original compiler. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
+
+Linux x86-64 checks using Vel `a7db2ce` cover these revisions.
+
+* Core checks passed for 56 suites in each of the standard and optimized builds at
+  `f9fab3e` with the scene gradients source from `2792a3e`.
+* The 29 extended suites passed all 116 combinations of Direct and LLVM,
+  `-O0` and `-O3`, with `--cfg allocChecks`. Testing started at `c04e356`.
+  After an interrupted run the LLVM UI checks were repeated. The Direct
+  `-O0` window check caught a failed image decode in drawRange. Window and
+  GPU checks were rerun with the UI at `f402f4a`, including the `currentSrc`
+  fix from `ef7ca92`. GPU checks used SwiftShader.
+* At `f6f6fc5`, both optimized backends passed the integrated storage, worker,
+  startup, networking, HTTP/2 and inspector checks with allocation checks
+  enabled. The inspector CPU profile test had one sample attribution failure
+  at `9d14dcd` and passed an unchanged rerun. Sampling is timing sensitive.
 
 | Area | Checks | Result |
 |---|---|---|
