@@ -287,7 +287,7 @@ root.addEventListener("keydown", e => {
   if (!e.isComposing && e.key === "Enter" && e.target.dataset.bind === "task-draft") send("submit");
 });
 if (app === "pages") {
-  const locate = () => send("go", location.hash === "#/about" ? 1 : !location.hash || location.hash === "#/" ? 0 : 2);
+  const locate = () => send("locate", 0, location.hash.slice(1));
   addEventListener("hashchange", locate);
   locate();
 }

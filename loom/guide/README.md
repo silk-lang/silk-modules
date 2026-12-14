@@ -2,9 +2,13 @@
 
 This directory ports the applications in
 [SilkUI's guide](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/docs/examples/apps).
-The [model checks](tests.vel) adapt the original
-[core and native tests](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/docs/tests/src)
-and run with `loom/tests.vel`.
+Run `loom/tests.vel` from the repository root to exercise the
+[14 guide sessions](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/docs/tests/src).
+The [model checks](tests.vel) cover timers, file dialogs, worker replies and
+undo. The [tree sessions](tree_tests.vel) replay Loom hydration batches
+through SilkUI and dispatch pointer, keyboard and text input. The
+[stylesheet sessions](sheet_tests.vel) load the same CSS files as the
+browser, including both generated Tailwind sheets.
 
 | Upstream app | Browser query | Native command |
 | --- | --- | --- |
