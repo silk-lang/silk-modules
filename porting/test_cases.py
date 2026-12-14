@@ -77,11 +77,22 @@ def check_map():
                 if not relative(ROOT, target).is_file():
                     raise ValueError(f"missing check for {source}: {target}")
             result[source] = (int(row["count"]), " ".join(targets))
-    return result
+    individual = {}
+    with Path(__file__).with_name("case_checks.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            source, name = row["silk_file"], row["name"]
+            targets = row["vel_checks"].split()
+            if source in result or (source, name) in individual or not name or not targets:
+                raise ValueError(f"invalid individual mapping for {source} {name}")
+            for target in targets:
+                if not relative(ROOT, target).is_file():
+                    raise ValueError(f"missing check for {source} {name}: {target}")
+            individual[source, name] = " ".join(targets)
+    return result, individual
 
 
 def cases(modules, inventory):
-    checks = check_map()
+    checks, individual = check_map()
     indexes = {}
     seen = set()
     for row in inventory:
@@ -94,7 +105,11 @@ def cases(modules, inventory):
             count, targets = checks.get(file, (len(tests), ""))
             if count != len(tests):
                 raise ValueError(f"review checks.csv for {file}, expected {count} tests, got {len(tests)}")
+            names = set()
             for line, name in tests:
+                if (file, name) in individual and name in names:
+                    raise ValueError(f"ambiguous individual check for {file} {name}")
+                names.add(name)
                 dirs = row['vel_directories']
                 if dirs not in indexes:
                     indexes[dirs] = index(dirs.split())
@@ -103,7 +118,11 @@ def cases(modules, inventory):
                 stem = re.sub(r'(?:Test|_test)$', '', name)
                 suffix = functions.get(stem, ()) if stem != name else ()
                 yield (file, line, row['package'], row['source_manifest'], name, dirs,
-                       ' '.join(functions.get(name, ())), ' '.join(suffix), ' '.join(nearby), files, targets)
+                       ' '.join(functions.get(name, ())), ' '.join(suffix), ' '.join(nearby), files,
+                       individual.get((file, name), targets))
+            missing = [name for src, name in individual if src == file and name not in names]
+            if missing:
+                raise ValueError(f"review case_checks.csv for {file}, missing {missing}")
 
 
 def main():
