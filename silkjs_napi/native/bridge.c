@@ -63,7 +63,28 @@ static _Thread_local napi_module *registration;
 static _Thread_local int legacy_v8;
 void napi_module_register(napi_module *m) { registration=m; }
 void node_module_register(void *m) { (void)m; legacy_v8=1; }
+// Optional extension of the bridge, independent of the existing API table.
+// No allocation, locks, interpreter callbacks or JS pointers at abort time.
+typedef void (*fatal_fn)(const char*,size_t,const char*,size_t,const char*,size_t);
+static _Thread_local struct {
+    fatal_fn write;
+    size_t thread;
+    char path[4096];
+} fatal_target;
+void vel_napi_fatal_target(void *fn,const char *path,size_t length,size_t thread) {
+    fatal_target.write=NULL;
+    if (!path || !length || length>=sizeof(fatal_target.path)) return;
+    memcpy(fatal_target.path,path,length);
+    fatal_target.path[length]='\0';
+    fatal_target.thread=thread;
+    fatal_target.write=(fatal_fn)fn;
+}
 void napi_fatal_error(const char *location, size_t n, const char *message, size_t len) {
+    if (fatal_target.write) {
+        fatal_fn report=fatal_target.write;
+        fatal_target.write=NULL;
+        report(fatal_target.path,fatal_target.thread,location,n,message,len);
+    }
     if (location) fprintf(stderr,"%.*s: ",(int)n,location);
     if (message) fprintf(stderr,"%.*s\n",(int)len,message);
     abort();

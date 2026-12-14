@@ -12,4 +12,13 @@ if [ "$#" -ge 2 ]; then
   actual=$("$cli" "$2/process-report-options-smoke.cjs")
   test "$actual" = 'Report configuration ownership, inheritance, startup precedence and output smoke passed'
   echo "$actual"
+  actual=$("$cli" "$2/process-report-workers-smoke.cjs")
+  test "$actual" = 'Live busy/idle worker snapshots, native-block timeout and exit race passed'
+  echo "$actual"
+  if [ "$#" -ge 4 ]; then
+    ulimit -c 0
+    actual=$(SILKJS_NAPI_PROVIDER="$3" "$cli" "$2/process-report-fatal-smoke.cjs" "$4")
+    test "$actual" = 'Actual native fatal failure writes enabled report and respects disabled setting'
+    echo "$actual"
+  fi
 fi

@@ -1,5 +1,7 @@
 import worker_profiles { Controls }
 import silkjs { RuntimeAllocator }
+import worker_report { WorkerReport }
+import std.os.fs { monotonicNowNs }
 import cpu
 import routing { Endpoint }
 // Only owned bytes travel between isolates. The allocator and the shared
@@ -25,6 +27,7 @@ pub fn allocator() -> AllocRef { return memory.syncAllocRef().asAllocRef(); }
 
 owned struct Mail {
   endpoint: Endpoint,
+  report: WorkerReport,
   controls: Controls,
   incoming: Vec<ByteBuf>,
   outgoing: Vec<ByteBuf>,
@@ -119,7 +122,7 @@ impl Workers {
     if(self.endpoints.isEmpty()) try self.endpoints.push(try Endpoint.root(memory.syncAllocRef()));
     endpoint:=try self.endpoints.asSlice()[0].child();
     id:=endpoint.id;
-    shared: Mail = { endpoint, Controls.new(sync), Vec<ByteBuf>.new(a), Vec<ByteBuf>.new(a), false, false };
+    shared: Mail = { endpoint, WorkerReport.new(a), Controls.new(sync), Vec<ByteBuf>.new(a), Vec<ByteBuf>.new(a), false, false };
     channel := try Arc<Mutex<Mail>>.new(sync,Mutex<Mail>.new(shared));
     size:=args.arg(vm,6).number;
     if (!(size>=1 && size<=4096)) size=4;
@@ -134,6 +137,34 @@ impl Workers {
     try self.children.push(child);
 
     return .Ok(number((f64)id));
+  }
+
+  // One deadline for the entire snapshot. A worker blocked in a native
+  // call cannot inspect its VM until it returns to a safe point.
+  fn reports(self:&Self, vm:&mut VM)->Result<Value,AllocError> {
+    children:=self.children.asSlice();
+    result:=try vm.array(children.len);
+    deadline:=monotonicNowNs()+150000000;
+    for(i:usize=0;i<children.len;i++){
+      guard:=children[i].channel.get().lock();
+      if(!guard.get().done) guard.getMut().report.pending=true;
+    }
+    while(monotonicNowNs()<deadline){
+      waiting:=false;
+      for(i:usize=0;i<children.len;i++){
+        guard:=children[i].channel.get().lock();
+        if(!guard.get().done && guard.get().report.pending) waiting=true;
+      }
+      if(!waiting)break;
+      sleepMs(1);
+    }
+    for(i:usize=0;i<children.len;i++){
+      guard:=children[i].channel.get().lock();
+      if(guard.get().done)continue;
+      data:=try guard.getMut().report.publish(vm,children[i].id);
+      try vm.push(result,data);
+    }
+    return .Ok(result);
   }
 
   fn poll(self: &mut Self, index: usize, vm: &mut VM) -> Result<Value,AllocError> {
@@ -153,6 +184,7 @@ impl Workers {
 impl NativeHost for Workers {
   fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
     op := vm.asText(args.arg(vm,0));
+    if (eq(op,"snapshots")) return self.reports(vm);
     if (eq(op,"statistics")) {
       info:=ByteBuf.new(allocator());
       if let .Some(job)=&self.parent {
@@ -176,6 +208,15 @@ impl NativeHost for Workers {
       if (eq(op,"park")) { sleepMs(1);guard:=job.channel.get().lock();return .Ok(boolean(!guard.get().cancelled)); }
       if (eq(op,"config")) return vm.string(job.config.asStr());
       guard := job.channel.get().lock();
+      if (eq(op,"watchers")) {
+        total:=args.arg(vm,1).number;
+        linked:=args.arg(vm,2).number;
+        if(total>=0 && total<=2147483647 && linked>=0 && linked<=total) {
+          guard.getMut().report.watchers=(usize)total;
+          guard.getMut().report.referenced=(usize)linked;
+        }
+        return .Ok(undefined());
+      }
       if (eq(op,"send")) guard.getMut().usage=cpu.measure(true);
       if (eq(op,"send")) return .Ok(boolean(try enqueue(&mut guard.getMut().outgoing,vm.asText(args.arg(vm,1)))));
       if (eq(op,"receive")) return receive(&mut guard.getMut().incoming,vm);
@@ -207,6 +248,9 @@ fn interrupt(context: usize, vm: &mut VM) -> bool {
   guard:=channel.lock();
   m:=guard.getMut();
   if (m.cancelled) return true;
+  if (m.report.pending) {
+    if let .Err(_) = m.report.service(vm,allocator()) { m.report.pending=false; }
+  }
   if let .Err(_)=m.controls.service(vm,&mut m.outgoing) { return true; }
   return false;
 }
@@ -265,6 +309,9 @@ impl Job {
     while (true) {
       {
         guard:=self.channel.get().lock();
+        if (guard.get().report.pending) {
+          if let .Err(_) = rt.workerReport(&mut guard.getMut().report,allocator()) { guard.getMut().report.pending=false; }
+        }
         guard.getMut().usage=cpu.measure(true);
         if (guard.get().cancelled) return .Ok(1);
       }

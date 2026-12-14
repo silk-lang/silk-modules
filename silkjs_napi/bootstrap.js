@@ -98,6 +98,7 @@
   function load(path,fresh,refresh){
     if(typeof path!=="string"||!path.length)throw new TypeError("Expected addon filename");
     if(!fresh&&!refresh&&cache[path])return cache[path];
+    if(typeof process==="object")void process.report;
     const result=n("load",path,fresh);
     schedule();
     if(!fresh)cache[path]=result;
