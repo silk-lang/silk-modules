@@ -132,3 +132,25 @@ Registration changes invalidate old scope IDs. The cache respects lexer
 limits and compares input bytes and priorities on a hash hit. See
 [the adoption tests](adopted_tests.vel) for storage setup, conditional
 value substitution and serial and worker resolution.
+
+## Binary storage
+
+`css.sheet_archive.encode` and `decode` add a version and property catalog
+fingerprint to the compact Vel rule tree. Persistent archives use the
+`VELCSS` envelope. Keep using `CompiledSheet.encoded` for direct access
+to the existing in-memory format. The decoders check lengths and nesting
+before making the tree available for adoption.
+
+The SILKCSS version 9 header and keyframe section are available separately
+through `readHeader`, `writeHeader`, `readKeyframes` and `writeKeyframes`.
+Pass the enclosing section counts in `Bounds` to validate all references.
+`css.sheet_tokens`, `css.sheet_values` and `css.sheet_colors` implement
+the Silk token, written-value and color program sections. Whole SILKCSS
+archives with Silk selector programs require conversion before use with
+the native tree. The section readers borrow binary input and caller storage.
+Consult [the binary tests](sheet_binary_tests.vel) and
+[archive examples](sheet_archive_tests.vel) for lifetime and error handling.
+
+[The adoption benchmark](adopted_bench.vel) checks a responsive layered sheet
+over 4,096 elements. It measures indexed resolution and compiled replay,
+then compares retained scopes with rebuilding the same sibling scopes.
