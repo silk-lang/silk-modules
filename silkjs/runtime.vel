@@ -37,6 +37,7 @@ pub enum RuntimeError : u8 { None, OutOfMemory, Unsupported, Exception, TypeErro
 // encode a string ID. Reserve the top IDs for the well-known symbols.
 const ITERATOR: u32 = NO_NODE - 1;
 const ASYNC_ITERATOR: u32 = NO_NODE - 2;
+const HAS_INSTANCE: u32 = NO_NODE - 5;
 const TO_STRING_TAG: u32 = NO_NODE - 3;
 const FIRST_WELL_KNOWN: u32 = NO_NODE - 14;
 fn symbolName(id: u32) -> str<'static> {
@@ -959,19 +960,21 @@ fn asString(vm: &mut VM, v: Value) -> Result<Value, AllocError> {
   return vm.string(out.asStr());
 }
 
-fn typeName(v: Value) -> str<'static> {
+fn nativeCallable(vm: &VM, value: Value) -> bool;
+
+fn typeName(vm: &VM, v: Value) -> str<'static> {
   if (v.tag == .String) return "string";
   if (v.tag == .Number) return "number";
   if (v.tag == .Boolean) return "boolean";
   if (v.tag == .Undefined) return "undefined";
   if (v.tag == .BigInt) return "bigint";
   if (v.tag == .Symbol) return "symbol";
-  if (v.tag == .Native || v.tag == .Function) return "function";
+  if (v.tag == .Function || (v.tag == .Native && nativeCallable(vm,v))) return "function";
   return "object";
 }
 
 fn unary(vm: &mut VM, op: i32, a: Value) -> Result<Value, AllocError> {
-  if (op == tok.TOK_TYPEOF) return vm.string(typeName(a));
+  if (op == tok.TOK_TYPEOF) { name := typeName(vm,a); return vm.string(name); }
   if (op == 33) return .Ok(boolean(!vm.program.strings.truth(a)));
   if (op == tok.TOK_VOID) return .Ok(undefined());
   if (op == tok.TOK_DELETE) return .Ok(boolean(true));
@@ -1237,6 +1240,68 @@ fn exactInteger(vm: &mut VM, v: Value) -> Result<Value,AllocError> {
   return .Ok(undefined());
 }
 
+fn hasProperty(vm: &mut VM, object: Value, key: Value) -> Result<bool,AllocError>;
+fn prototypeOf(vm: &mut VM, object: Value) -> Result<Value,AllocError>;
+
+// GetMethod runs even on non-callable RHS objects. A bound function
+// without its own hook delegates the entire protocol to the target.
+fn instanceOf(vm: &mut VM, a: Value, b: Value, ordinary: bool) -> Result<Value,AllocError> {
+  while (true) {
+    if (!ordinary) {
+      if (!reference(b) && b.tag != .Native) return .Ok(vm.fail(.TypeError));
+      hook := try read(vm,b,item(.Symbol,HAS_INSTANCE),false);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (!nullish(hook)) {
+        if (hook.tag == .Native && !nativeCallable(vm,hook)) return .Ok(vm.fail(.TypeError));
+        base := vm.stack.len();
+        try vm.stack.push(a);
+        answer := try invoke(vm,hook,b,base,1,false);
+        vm.stack.truncate(base);
+        if (vm.fault != .None) return .Ok(undefined());
+        return .Ok(boolean(vm.program.strings.truth(answer)));
+      }
+    }
+    if (b.tag != .Function && !(b.tag == .Native && nativeCallable(vm,b)))
+      return .Ok(ordinary ? boolean(false) : vm.fail(.TypeError));
+    if (b.tag != .Function || vm.objects.asSlice()[b.id].function != NO_NODE) break;
+    b = vm.objects.asSlice()[b.id].proxy.value();
+    ordinary = false;
+  }
+  if (!reference(a) && a.tag != .Native) return .Ok(boolean(false));
+  if (b.tag == .Function || vm.name(b,"Date") || vm.name(b,"Object") || vm.name(b,"Function")) {
+    prop := try vm.string("prototype");
+    proto := try read(vm,b,prop,false);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (!reference(proto) && proto.tag != .Native) return .Ok(vm.fail(.TypeError));
+    links: usize = 0;
+    while (reference(a) || a.tag == .Native) {
+      // Include the virtual native prototype links in the walk bound.
+      if (links > vm.objects.len() + 4) return .Ok(vm.fail(.Limit));
+      links++;
+      slow := vm.isProxy(a);
+      a = try prototypeOf(vm,a);
+      if (vm.fault != .None) return .Ok(undefined());
+      if (same(a,proto)) return .Ok(boolean(true));
+      // A proxy can synthesize a cyclic successor even for an acyclic
+      // stored graph. Charge only a nonterminal, unmatched proxy edge.
+      if (slow && !nullish(a)) {
+        links = 0;
+        if (vm.steps >= vm.limit) return .Ok(vm.fail(.Limit));
+        vm.steps++;
+      }
+    }
+    return .Ok(boolean(false));
+  }
+  if (a.tag == .Pattern && b.tag == .Native && vm.name(b, "RegExp")) return .Ok(boolean(true));
+  if (reference(a) && b.tag == .Native) {
+    ctor := vm.objects.asSlice()[a.id].constructor.value();
+    if (same(ctor,b)) return .Ok(boolean(true));
+    if (vm.name(b,"Error") && ctor.tag==.Native && (vm.name(ctor,"TypeError") || vm.name(ctor,"RangeError") ||
+      vm.name(ctor,"SyntaxError") || vm.name(ctor,"ReferenceError") || vm.name(ctor,"URIError") || vm.name(ctor,"EvalError"))) return .Ok(boolean(true));
+  }
+  return .Ok(boolean(vm.name(b,"Array") && a.tag == .Array));
+}
+
 fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError> {
   if (a.tag == .Number && b.tag == .Number) {
     if (op == 38) return .Ok(number((f64)(i32)(uint32(a.number) & uint32(b.number))));
@@ -1247,39 +1312,18 @@ fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocError>
   if (op == 60) op = tok.TOK_LT;
   if (op == 62) op = tok.TOK_GT;
   if (op == tok.TOK_IN) {
-    if (b.tag == .Native) {
-      if (a.tag == .String && nativeCallable(vm,b) && named(vm.asText(a),"name length call bind apply")) return .Ok(boolean(true));
-      b = try nativeProperties(vm,b);
+    // Check the object before ToPropertyKey, and only coerce once for
+    // the whole prototype walk. Share proxy invariants with Reflect.has.
+    if (!reference(b) && b.tag != .Native) return .Ok(vm.fail(.TypeError));
+    if (a.tag != .String && a.tag != .Symbol && a.tag != .Private) {
+      a = try toPropertyKey(vm,a);
+      if (vm.fault != .None) return .Ok(undefined());
     }
-    if (!reference(b)) return .Ok(vm.fail(.TypeError));
-    while (reference(b)) {
-      if (try own(vm, b, a)) return .Ok(boolean(true));
-      b = vm.objects.asSlice()[b.id].proto.value();
-    }
-    return .Ok(boolean(false));
+    if (b.tag == .Native && a.tag == .String && nativeCallable(vm,b) &&
+        named(vm.asText(a),"name length call bind apply")) return .Ok(boolean(true));
+    return .Ok(boolean(try hasProperty(vm,b,a)));
   }
-  if (op == tok.TOK_INSTANCEOF) {
-    while (b.tag == .Function && vm.objects.asSlice()[b.id].function == NO_NODE) b = vm.objects.asSlice()[b.id].proxy.value();
-    if (reference(a) && (b.tag == .Function || (b.tag == .Native && vm.name(b,"Date")))) {
-      prop := try vm.string("prototype");
-      proto := try read(vm, b, prop, false);
-      if (!reference(proto)) return .Ok(vm.fail(.TypeError));
-      while (reference(a)) {
-        a = vm.objects.asSlice()[a.id].proto.value();
-        if (same(a, proto)) return .Ok(boolean(true));
-      }
-      return .Ok(boolean(false));
-    }
-    if (a.tag == .Pattern && b.tag == .Native && vm.name(b, "RegExp")) return .Ok(boolean(true));
-    if (reference(a) && b.tag == .Native) {
-      ctor := vm.objects.asSlice()[a.id].constructor.value();
-      if (same(ctor,b)) return .Ok(boolean(true));
-      if (vm.name(b,"Error") && ctor.tag==.Native && (vm.name(ctor,"TypeError") || vm.name(ctor,"RangeError") ||
-        vm.name(ctor,"SyntaxError") || vm.name(ctor,"ReferenceError") || vm.name(ctor,"URIError") || vm.name(ctor,"EvalError"))) return .Ok(boolean(true));
-    }
-    found := b.tag == .Native && ((vm.name(b, "Array") && a.tag == .Array) || (vm.name(b, "Object") && reference(a)));
-    return .Ok(boolean(found));
-  }
+  if (op == tok.TOK_INSTANCEOF) return instanceOf(vm,a,b,false);
   if (op == tok.TOK_STRICT_EQ || op == tok.TOK_STRICT_NEQ || op == tok.TOK_EQ || op == tok.TOK_NEQ) {
     equal := same(a, b);
     if ((op == tok.TOK_EQ || op == tok.TOK_NEQ) && a.tag != b.tag) {
@@ -1882,6 +1926,10 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     else cursor = vm.objects.asSlice()[cursor.id].proto.value();
   }
   if (key.tag == .Private) return .Ok(vm.fail(.TypeError));
+  if (key.tag == .Symbol && key.id == HAS_INSTANCE && obj.tag == .Native && vm.name(obj,"Function.prototype")) {
+    id := try vm.program.strings.intern("Function.prototype.hasInstance");
+    return .Ok(item(.Native,id));
+  }
   if (key.tag != .String) return .Ok(undefined());
   s := vm.program.strings.text(key.id);
   if (obj.tag == .Symbol && eq(s,"description")) {
@@ -1908,6 +1956,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (eq(s, "length")) return .Ok(number((f64)f.params));
     if (eq(s, "name")) return .Ok(item(.String, f.name));
     if (eq(s, "prototype")) {
+      if (f.arrow) return .Ok(undefined());
       proto := try vm.make(.Object);
       vm.objects.asMutSlice()[proto.id].constructor = link(obj);
       try assign(vm, obj, key, proto, 0);
@@ -2753,7 +2802,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame, hand
                 comparison.mode >= tok.TOK_EQ && comparison.mode <= tok.TOK_STRICT_NEQ) {
               right := vm.program.constants()[comparison.y-1];
               if (right.tag == .String) {
-                equal := eq(typeName(out),vm.program.strings.text(right.id));
+                equal := eq(typeName(vm,out),vm.program.strings.text(right.id));
                 yes = equal != (comparison.mode == tok.TOK_NEQ || comparison.mode == tok.TOK_STRICT_NEQ);
                 tested = true;
                 next = comparison;
@@ -3932,6 +3981,7 @@ fn prototypeOf(vm: &mut VM, object: Value) -> Result<Value,AllocError> {
       if (proto.tag != .Undefined) return .Ok(proto);
     }
     if (vm.name(object,"Object.prototype")) return .Ok(item(.Null,0));
+    if (vm.name(object,"Function.prototype")) return objectPrototype(vm);
     if (named(vm.program.strings.text(object.id),"EvalError ReferenceError TypeError RangeError SyntaxError URIError")) {
       id := try vm.program.strings.intern("Error");
       return .Ok(item(.Native,id));
@@ -5032,6 +5082,10 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   label := vm.program.strings.text(callee.id);
   first := vm.arg(args, argc, 0);
   second := vm.arg(args, argc, 1);
+  if (label.len == 30 && eq(label,"Function.prototype.hasInstance")) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    return instanceOf(vm,first,receiver,true);
+  }
   if (label.len == 2 && eq(label,"is")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return .Ok(boolean(identical(first,second)));
