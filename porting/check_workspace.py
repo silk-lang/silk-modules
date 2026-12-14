@@ -54,6 +54,12 @@ fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configu
     sample.rename(root / "docs/example.vel")
     commit()
     assert selection(*base) == {"core", "macos", "gpu", "browser", "silkjs", "docs"}
+    for pkg in ("css_scan", "css_syntax", "layout_style"):
+        path = root / pkg
+        path.mkdir()
+        (path / "mod.vel").write_text("pub const N: usize = 1;\n")
+        commit()
+        assert selection(*base) == {"core", "macos"}
     output = root / "outputs"
     output.write_text("keep=one\n")
     invoke(vel, "task", "ci-plan", *base, "--github-output", str(output))
