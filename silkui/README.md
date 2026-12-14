@@ -209,3 +209,17 @@ selection. Apply the requested edits from `BeforeInput` in the application
 and refresh the runs after layout. The runtime keeps the tree unchanged
 until the application accepts an edit. Use `renderSelection` for the
 caret and selection, and `runtime.document.caret` for the text input rectangle.
+
+Use `runtime.hosts.setHost` with a view ID, revision and move counter to
+manage an editable document asynchronously. Mark stable paragraph keys
+with `hosts.scope` and inline object byte counts with `hosts.weight`.
+`runtime.hostSnapshot(event)` returns the view, revision, move count and
+scope-relative UTF-8 endpoints captured when the event was queued.
+Consume these values before clearing the queue. Feed selection updates
+back through `hosts.selectText` with the original move count. A stale
+response cannot overwrite a more recent click or a composition.
+
+Managed hosts forward claimed keydowns through the existing key rules.
+Use `runtime.chord(event)` for the normalized chord. Clipboard listeners
+receive copy and paste records. Cut uses a single `BeforeInput` event
+with the selected text and the operation `deleteByCut`.
