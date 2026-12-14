@@ -13,8 +13,8 @@ args = parser.parse_args()
 exe = args.executable.resolve()
 
 
-def run(path, expected):
-    result = subprocess.run([exe, path], timeout=30, check=False, text=True, capture_output=True)
+def run(path, expected, *, options=(), timeout=30):
+    result = subprocess.run([exe, *options, path], timeout=timeout, check=False, text=True, capture_output=True)
     if result.returncode or result.stdout != expected or result.stderr:
         raise RuntimeError(f"{path.name} output {result.stdout!r} {result.stderr!r}")
     print(path.name, "passed")
@@ -51,3 +51,10 @@ if args.upstream:
         script = Path(work) / 'inspector-builtin-sources.mjs'
         script.write_text(source)
         run(script, 'inspector-builtin-source-smoke ok\n')
+
+        # Run the original profiler consumer with room for its 200,000
+        # iterations, two snapshots and a full traversal of the live graph.
+        name = 'inspector-profiles-smoke.cjs'
+        read(name, '3c6c3b38a3b0cb7731de1b997eeea2556c9b702faf0e3e394933e32f34f255b4')
+        run(args.upstream / name, 'inspector native profile consumers passed\n',
+            options=('--max-steps', '2000000000'), timeout=180)
