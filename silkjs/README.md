@@ -271,6 +271,17 @@ vel --root silkjs --backend=llvm -O3 -o build/silkjs-gc silkjs/gc_bench.vel
 build/silkjs-gc
 ```
 
+## Unicode strings
+
+[Normalization](unicode_normalization.vel) implements NFC, NFD, NFKC and NFKD with the shared Unicode 17.0.0 tables. Unpaired surrogates survive conversion. Long runs of unordered marks use stable counting sort. The [String methods](string_unicode.vel) use full case mappings, Greek final sigma and locale rules for Turkish, Azeri and Lithuanian. Embedders can install optional `VM.localeLanguage` and `VM.localeCompare` functions. Without a collation service, comparison uses NFC code point order. The built-in locale selector reads a string tag or the first entry of a locale array and performs no full BCP 47 validation.
+
+To run both Unicode normalization conformance invariants, obtain [NormalizationTest.txt](https://www.unicode.org/Public/17.0.0/ucd/NormalizationTest.txt) for Unicode 17.0.0, then run these commands from the repository root.
+
+```sh
+vel --root silkjs --backend=llvm -O3 -o build/normalization-check silkjs/normalization_check.vel
+build/normalization-check /path/to/NormalizationTest.txt
+```
+
 ## Further execution coverage
 
 The VM implements registered symbols, captured per-iteration identifiers, bound functions, common inheritance and super calls, labeled loops, try/catch/finally, stable array sorting, concatenation and padding, property enumeration and descriptors. The [React driver](../silkjs_react/) exercises them on the upstream production bundle. Full derived-constructor checks, private brands across inheritance, symbol descriptors, per-iteration destructuring and all abrupt completion cases remain incomplete.
