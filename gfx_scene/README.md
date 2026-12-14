@@ -11,6 +11,10 @@ This package uses [gfx_math](../gfx_math/), [gfx_render](../gfx_render/), [textu
 
 ## Animation
 
-[The mixer example](../gfx/example/src/mixer.vel) creates two clips without loading a file. Call `AnimationMixer.bind` to capture a node’s rest pose and get its channel index. Repeated bindings of the same node return that index. Supply strictly increasing times and packed values to `AnimSampler.make`. A clip can share one sampler across several channels. Add clips to `mixer.clips`.
+[The mixer example](../gfx/example/src/mixer.vel) creates three clips without loading a file. Call `AnimationMixer.bind` to capture a node’s rest pose and get its channel index. Repeated bindings of the same node return that index. Supply strictly increasing times and packed values to `AnimSampler.make`. A clip can share one sampler across several channels. Add clips to `mixer.clips`.
 
 `seek` samples a single clip, updates world transforms, applies morph weights and skins CPU geometry. Use the same scene and geometry on each call. Playback reuses pose storage and resets unanimated components to their captured values. Negative looping times wrap. To sample a loaded file directly, use `GltfAsset.seek`. The renderer owns GPU uploads. Clips do not crossfade.
+
+`DeformableMesh` is the same type as `GltfGeometry`. Use `make` with a scene instance and triangle data, `addMorphTarget` with one displacement per vertex and `setSkin` with four joint indices and weights per vertex. The mesh owns copies of the data. Its positions, normals and bounds are refreshed in place on each seek. Use `morphTarget`, `baseWeights` and `morphWeights` to inspect the inputs and sampled output.
+
+`CpuMeshData.unitCube()` and `CpuMeshData.plane(size)` return small value types without heap allocations. Keep each value alive while using its borrowed `cpuMesh()` view. The plane faces up and lies in XZ.

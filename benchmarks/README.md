@@ -192,3 +192,9 @@ Each row reports medians over 21 alternating launch pairs pinned to CPU 2. Perce
 | Alpha sweep | Decode | Direct | 39.311 | 24.340 | −37.9% |
 | Alpha sweep | Encode | LLVM | 71.465 | 53.573 | −29.4% |
 | Alpha sweep | Decode | LLVM | 40.795 | 35.570 | −11.7% |
+
+## Scene animation
+
+[The scene loop](scene_seek.vel) generates the skinned tower and runs 12,000 looping seeks, with morphs and skinning. Compile the same source at the checkout root with `vel --root . --backend=direct -O3 -o scene-seek benchmarks/scene_seek.vel` and repeat for LLVM. The expected checksum is 12727538432316. Times include loading the model.
+
+With Vel 139c4d6, 15 alternating Linux process CPU pairs on logical CPU 2 compared the decoder at e99f3f8 with the public mixer and the optimization for meshes without tangents. Direct went from 247.28 to 214.11 ms, with a median paired change of −14.5%. LLVM went from 85.59 to 80.20 ms, with a paired change of −5.7%. The fixture omits tangents. This improvement does not predict timings for meshes with tangent data.
