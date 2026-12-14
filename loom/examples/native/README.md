@@ -104,25 +104,32 @@ were exact. Across these six demos the maximum SwiftShader channel
 difference was 33. The GPU shader and the analytic CPU rasterizer differ
 at curved edges.
 
-## Upstream image comparison
+## Upstream image and tree comparisons
 
 Use Pillow and the original modules checkout alongside vel-modules.
-`--snapshot` writes the CPU reference image and exits. The optional
-`--scene` flag applies the actions from
-`loom-components/tests/src/goldens.silk` before the first presentation.
+`--snapshot` writes the CPU reference image. `--describe` records the
+example's semantic tree using unsnapped CSS geometry. The optional
+`--scene` flag applies the actions from the Silk golden tests before
+the first presentation.
 
 ```sh
-vel build --backend=llvm -O3
-.vel-cache/out/loom_examples_native --cpu --scene menu --snapshot /tmp/gallery-menu.png
+vel build --target loom_examples_native --backend=llvm -O3
+demo=.vel-cache/out/loom_examples_native
+"$demo" --cpu --scene menu --snapshot /tmp/gallery-menu.png --describe /tmp/gallery-menu.txt
+"$demo" --cpu --todo --scene highlight --snapshot /tmp/todo-highlight.png
 python3 goldens.py --exact
 ```
 
-[goldens.py](goldens.py) reports the channel differences against the four
-Silk PNGs. Supply `--source DIR` to choose another goldens directory.
-The upstream test allows an absolute difference of at most two on every
-channel. Use `--strict` for that threshold or `--exact` for byte equality
-of decoded RGBA. Both optimized backends matched all 9,574,400 channel
-values in the Start, Menu, Dialog and Lists scenes against Silk `f87d615`.
+[goldens.py](goldens.py) compares the four Gallery scenes, two Counter
+scenes, two Todo scenes and the inspector's selection and hover overlay.
+Supply `--source DIR`, `--examples-source DIR` and `--devtools-source DIR`
+to override the three upstream directories. Use `--strict` to enforce the
+upstream per-channel tolerance of two or `--exact` for byte equality of
+decoded RGBA. Both verify the text snapshots byte for byte. Both optimized
+backends matched every text snapshot and all 11,734,400 channels at Silk
+`f87d615`. The overlay comparison selects a button by label and hovers
+a heading in the local semantic tree. The socket round trip runs separately
+in the DevTools task.
 
 The [canvas](canvas.vel) uses font ascenders and quarter-pixel glyph
 positions, snaps both edges of box decorations and stores coverage masks
@@ -140,19 +147,21 @@ tree, live inspection, automatic DPI scaling or non-X11 platform support.
 500 scene builds after one warm-up and fails if a repeated scene queues
 new glyph uploads. This excludes presentation and GPU execution.
 
-The new Gallery submits 249 primitives per frame, down from 266. In 11
-alternating process pairs on a shared Linux host pinned to one logical
-CPU, median process CPU time for `loom-components-demo --bench` including
-startup changed as follows. Both builds used the same self-hosted Vel
-compiler and renderer.
+Shaped runs of at least three glyphs cache their ink bounds. One bounds
+tree insertion orders the whole run. The nine-scene comparison checks
+that this optimization preserves exact pixel values. Nine alternating
+process pairs on one logical CPU measured the following median process
+CPU times in milliseconds, including startup and 500 scene builds. Both
+builds used `-O3 --cfg allocChecks` and the same compiler.
 
-| Backend | Vel modules `9de1be8` | Current |
-| --- | ---: | ---: |
-| Direct -O3 | 267.75 ms | 229.60 ms |
-| LLVM -O3 | 96.29 ms | 83.63 ms |
+| Example | Direct before | Direct after | LLVM before | LLVM after |
+| --- | ---: | ---: | ---: | ---: |
+| Gallery | 154.51 | 63.49 | 51.93 | 27.87 |
+| Todo | 66.79 | 29.77 | 21.85 | 13.88 |
+| Counter | 8.52 | 6.44 | 4.26 | 3.71 |
 
-These numbers compare two Vel revisions. Silk application performance
-remains unmeasured.
+The baseline used the native examples from Vel modules `4b25756`.
+Silk application performance remains unmeasured.
 
 Interactive GPU rendering keeps the atlas, shape plans, shaped label runs
 and instance buffers between frames. The native window requests a new

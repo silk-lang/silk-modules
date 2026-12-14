@@ -1,6 +1,7 @@
 // Device-space component drawing. The CPU and WebGPU paths share a display
 // list, hit targets, font plans and atlas. Cache shaped runs by label slot.
 import modules { graphics, fonts, raster, ui_assets, uiRuntime, edit }
+import capture { Capture }
 import vector_coverage as vc
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
@@ -73,7 +74,7 @@ fn makeFace(data: str<'static>) -> Option<Face> {
 struct Positioned { glyph: raster.RasterGlyph, x: f32, y: f32 }
 struct Stop { x: f32, at: usize }
 owned struct Line {
-  text: ByteBuf, size: f32, bold: bool, phase: f32, ascent: f32, width: f32, glyphs: Vec<Positioned>, stops: Vec<Stop>,
+  text: ByteBuf, size: f32, bold: bool, ink: graphics.Bounds, phase: f32, ascent: f32, width: f32, glyphs: Vec<Positioned>, stops: Vec<Stop>,
 }
 impl Line {
   fn make(a: AllocRef) -> Self {
@@ -89,6 +90,7 @@ impl Line {
     phase := origin - (f32)(i32)origin;
     if (self.phase == phase && self.size == size && self.bold == bold && self.text.asStr() == text) return .Ok(true);
     self.glyphs.clear();
+    self.ink = graphics.Bounds.empty();
     self.stops.clear();
     self.text.clear();
     try self.text.pushStr(text);
@@ -117,6 +119,7 @@ impl Line {
             if let .Some(image) = tile {
               dx := (f32)(pen.x + image.left);
               dy := (f32)(pen.y + image.top);
+              self.ink = self.ink.unite(rect(dx, dy, (f32)image.width(), (f32)image.height()));
               try self.glyphs.push({ image, dx, dy });
             }
           }, .Err(_) => { return .Ok(false); }
@@ -141,6 +144,7 @@ pub owned struct Canvas {
   a: AllocRef, regular: Face, bold: Face, lines: Vec<Line>, scratch: Vec<fonts.Glyph>, current: usize,
   pub scene: graphics.Scene, pub atlas: graphics.Atlas, pub cache: raster.GlyphCache,
   pub hits: Vec<Hit>, pub cursors: Vec<Cursor>, pub focus: Target, pub hover: Target, pub pressed: Target,
+  pub trace: Capture,
   pub c: Colors, pub viewport: graphics.Bounds, pub clip: graphics.Bounds, pub failed: bool,
   tmp: ByteBuf, display: ByteBuf, ticks: Mark, arrow: Mark, pub keyboard: bool,
 }
@@ -152,6 +156,7 @@ impl Canvas {
     empty: fonts.Glyph = {};
     for (i: usize = 0; i < 512; i++) { if let .Err(_) = scratch.push(empty) { return .None; } }
     c: Self = {
+      .trace = Capture.make(a),
       .a = a, .regular = regular, .bold = bold, .scratch = scratch, .lines = Vec<Line>.new(a),
       .scene = graphics.Scene.make(a), .atlas = graphics.Atlas.new(a, { 1024, 1024, 1, 0 }), .cache = raster.GlyphCache.new(a),
       .hits = Vec<Hit>.new(a), .cursors = Vec<Cursor>.new(a), .tmp = ByteBuf.new(a), .display = ByteBuf.new(a),
@@ -160,6 +165,7 @@ impl Canvas {
     return .Some(c);
   }
   pub fn start(self: &mut Self, w: f32, h: f32, dark: bool) {
+    if (self.trace.active) self.trace.start();
     self.scene.clear();
     self.hits.clear();
     self.cursors.clear();
@@ -175,14 +181,43 @@ impl Canvas {
     if let .Err(_) = self.scene.submit(q) { self.failed = true; }
   }
   pub fn box(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32, border: u32) {
+    self.frameBox(b, fill, r, border, 1);
+  }
+  pub fn frameBox(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32, border: u32, thickness: f32) {
     if (!b.valid() || !self.clip.overlaps(b)) return;
     q := graphics.Primitive.quad(snapped(b), graphics.ContentMask.new(self.clip), fill);
     q.cornerRadii = graphics.Radii.uniform(r);
     if (border != 0) {
-      q.borderWidths = graphics.Insets.uniform(1);
+      q.borderWidths = graphics.Insets.uniform(thickness);
       q.borderColor = border;
     }
     self.push(q);
+  }
+  // SilkUI inspector overlays preserve subpixel box edges. Paint all
+  // selected rings first, then each hovered element's wash and outline.
+  pub fn beginHighlights(self: &mut Self) {
+    if let .Err(_) = self.scene.pushIsolatedLayer(self.viewport, graphics.ContentMask.new(self.viewport), graphics.Isolation.normal()) {
+      self.failed = true;
+    }
+  }
+  pub fn highlight(self: &mut Self, b: graphics.Bounds, radius: f32, selected: bool) {
+    if (!b.valid()) return;
+    mask := graphics.ContentMask.new(self.viewport);
+    radii := graphics.Radii.uniform(radius);
+    if (!selected) {
+      wash := graphics.Primitive.quad(b, mask, 0x5ac8fa47);
+      wash.cornerRadii = radii;
+      self.push(wash);
+    }
+    reach: f32 = selected ? 4 : 1;
+    ring := graphics.Primitive.quad(b.expanded(reach), mask, 0);
+    ring.cornerRadii = radii.spread(reach);
+    ring.borderWidths = graphics.Insets.uniform(selected ? 2 : 1);
+    ring.borderColor = selected ? 0xffb020ffU : 0x5ac8faffU;
+    self.push(ring);
+  }
+  pub fn endHighlights(self: &mut Self) {
+    if let .Err(_) = self.scene.popLayer() { self.failed = true; }
   }
   pub fn raised(self: &mut Self, b: graphics.Bounds) {
     q := graphics.Primitive.shadow(snapped(b), graphics.ContentMask.new(self.clip), 0x00000026, 12, 0, 4);
@@ -248,12 +283,24 @@ impl Canvas {
     mask := graphics.ContentMask.new(self.clip);
     left := (f32)(i32)x;
     top := pixel(y) + line.ascent;
+    // Pin one same-color run as a group. Its cached ink bounds include
+    // negative bearings and combining marks, so scene ordering stays
+    // correct without inserting every glyph into the bounds tree.
+    pinned := line.glyphs.len() >= 3;
+    if (pinned) {
+      area := line.ink.moved(left, top).intersect(self.clip);
+      if (!area.valid()) { self.current++; return; }
+      if let .Err(_) = self.scene.pushLayer(area) { self.failed = true; return; }
+    }
     for (i: usize = 0; i < line.glyphs.len(); i++) {
       g := line.glyphs.asSlice()[i];
       b := rect(left + g.x, top + g.y, (f32)g.glyph.width(), (f32)g.glyph.height());
       if (self.clip.overlaps(b)) {
         if let .Err(_) = self.scene.submit(graphics.Primitive.glyph(b, mask, g.glyph.tile, color)) { self.failed = true; }
       }
+    }
+    if (pinned) {
+      if let .Err(_) = self.scene.popLayer() { self.failed = true; }
     }
     self.current++;
   }
@@ -277,6 +324,44 @@ impl Canvas {
   pub fn label(self: &mut Self, x: f32, y: f32, value: str) {
     c := self.c;
     self.text(x, y, value, 14, false, c.text);
+  }
+  pub fn strike(self: &mut Self, x: f32, y: f32, color: u32) {
+    if (self.current == 0) return;
+    line := &self.lines.asSlice()[self.current - 1];
+    thickness := line.size < 16 ? 1 : line.size / 16;
+    top := y + line.ascent - line.size * 0.3;
+    // Keep each CSS word and adjoining space in a separate fragment.
+    left := x;
+    for (i: usize = 1; i < line.stops.len(); i++) {
+      stop := line.stops.asSlice()[i];
+      if (stop.at < line.text.len() && line.text.asStr()[stop.at] != 32 &&
+          line.text.asStr()[line.stops.asSlice()[i - 1].at] != 32) continue;
+      b := rect(left, top, x + stop.x - left, thickness);
+      mask := graphics.ContentMask.new(self.clip.intersect(b));
+      if let .Err(_) = self.scene.submit(graphics.Primitive.underline(b, mask, color, thickness, false)) { self.failed = true; }
+      left = x + stop.x;
+    }
+  }
+  pub fn describeText(self: &mut Self, depth: usize, x: f32, y: f32, h: f32) {
+    if (!self.trace.active || self.current == 0) return;
+    line := &self.lines.asSlice()[self.current - 1];
+    self.trace.label(depth, x, y, line.width, h, line.text.asStr());
+  }
+  // Numeric labels can share one shaped run across several semantic spans.
+  pub fn describeParts(self: &mut Self, depth: usize, x: f32, y: f32, prefix: usize, suffix: usize) {
+    if (self.current == 0) return;
+    line := &self.lines.asSlice()[self.current - 1];
+    value := line.text.asStr();
+    if (value.len < prefix + suffix) { self.failed = true; return; }
+    a := line.at(prefix);
+    b := line.at(value.len - suffix);
+    self.trace.text(depth, rect(x, y, a, 19), value[..prefix]);
+    self.trace.text(depth, rect(x + a, y, b - a, 19), value[prefix..value.len - suffix]);
+    self.trace.text(depth, rect(x + b, y, line.width - b, 19), value[value.len - suffix..]);
+  }
+  pub fn lastWidth(self: &Self) -> f32 {
+    if (self.current == 0) return 0;
+    return self.lines.asSlice()[self.current - 1].width;
   }
   pub fn number(self: &mut Self, x: f32, y: f32, prefix: str, n: i64, suffix: str, size: f32) {
     ink := self.c.text;
@@ -322,6 +407,15 @@ impl Canvas {
     if (over && self.pressed.same(t)) self.box(b, 0x00000024, 6, 0);
     self.text(b.xMin + 13, b.yMin + (b.height() - 19) * 0.5, title, 14, false, solid ? 0xffffffffU : c.text);
     if (disabled) self.endDisabled();
+    if (self.trace.active) {
+      depth := self.trace.buttonDepth;
+      label := t.name == "file" ? "File" : t.name == "size" ? "Size" : "";
+      attrs := disabled ? " disabled" : self.trace.expanded ? " expanded" : "";
+      self.trace.role(depth, b, "button", label, attrs, !disabled && self.focus.same(t));
+      self.trace.expanded = false;
+      self.describeText(depth + 1, b.xMin + 13, b.yMin + (b.height() - 19) * 0.5, 19);
+      if (label.len != 0) self.trace.canvas(depth + 1, rect(b.xMax - 23, b.yMin + 10, 10, 10));
+    }
   }
   // Right-aligned actions need all widths before their origins are known.
   // Width is independent of the subpixel phase. Reuse the matching label
@@ -356,16 +450,43 @@ impl Canvas {
     }
     self.text(x + (toggle ? 48 : 24), y + (toggle ? 0.5 : 0), title, 14, false, c.text);
     if (!active) self.endDisabled();
+    if (self.trace.active) {
+      dx: f32 = toggle ? 48 : 24;
+      attrs := active ? on ? " checked" : "" : on ? " disabled checked" : " disabled";
+      bounds := rect(x, y, dx + self.lastWidth(), b.height());
+      self.trace.role(4, bounds, toggle ? "switch" : "checkbox", title, attrs, active && self.focus.same(t));
+      if (toggle) {
+        self.trace.box(5, rect(x, y, 40, 20), "");
+        self.trace.box(6, rect(x + (on ? 23 : 3), y + 3, 14, 14), "");
+      } else self.trace.canvas(5, rect(x, y + 1.5, 16, 16));
+      self.describeText(5, x + dx, y + (toggle ? 0.5 : 0), 19);
+    }
   }
   pub fn slider(self: &mut Self, b: graphics.Bounds, n: usize) {
     c := self.c;
     self.label(b.xMin, b.yMin, "Volume");
+    labelEnd := b.xMin + self.lastWidth();
+    if (self.trace.active) {
+      self.trace.box(4, b, "");
+      self.trace.box(5, rect(b.xMin, b.yMin, b.width(), 19), "");
+      self.describeText(6, b.xMin, b.yMin, 19);
+    }
     self.coloredNumber(b.xMax - (n >= 100 ? 24 : (n < 10 ? 8 : 16)), b.yMin, "", (i64)n, "", 14, c.muted);
     self.hit(rect(b.xMin, b.yMin + 23, b.width(), 20), id("volume", 0));
     x := b.xMin + 8;
     y := b.yMin + 31;
     w := b.width() - 16;
     d := w * (f32)n / 100;
+    if (self.trace.active) {
+      width := self.lastWidth();
+      self.trace.box(6, rect(labelEnd, b.yMin, b.xMax - width - labelEnd, 19), "");
+      self.trace.box(6, rect(b.xMax - width, b.yMin, width, 19), "");
+      self.describeText(7, b.xMax - width, b.yMin, 19);
+      self.trace.role(5, rect(b.xMin, b.yMin + 23, b.width(), 20), "slider", "Volume", "", self.focus.name == "volume");
+      self.trace.box(6, rect(x, y, w, 4), "");
+      self.trace.box(7, rect(x, y, d, 4), "");
+      self.trace.box(7, rect(x + d - 8, y - 6, 16, 16), "");
+    }
     // The native range control paints beneath Loom's custom rail.
     self.box(rect(x - 8, y, w + 16, 4), 0x8c8c8c59, 2, 0);
     self.box(rect(x - 8, y, d + 8, 4), 0x0075ffff, 2, 0);
@@ -396,9 +517,9 @@ impl Canvas {
       return;
     }
     active := self.focus.same(t);
-    if (self.display.len() == 0) self.text(b.xMin + 9, b.yMin + 7, hint, 14, false, c.muted);
+    y := b.yMin + (b.height() == 29 ? 5 : 7);
+    if (self.display.len() == 0) self.text(b.xMin + 9, y, hint, 14, false, b.height() == 29 ? (c.text & 0xffffff00U) | 128 : c.muted);
     s := editor.selection();
-    y := b.yMin + 7;
     if (active) {
       // Keep the insertion point visible on multiline edits.
       bottom := y + 19;
