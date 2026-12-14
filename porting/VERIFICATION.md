@@ -2,12 +2,13 @@
 
 The [source inventory](README.md) and [checked test mappings](TESTS.md) use
 Silk modules `f87d615`. The reference Vel modules checkout is `87ca37a`.
-The current source build requires Vel `4d6af40` or newer for namespace resolution in generic bodies, nested field destruction and atomic file publication. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
+The current source build requires Vel `fb0fa92` or newer for correct incremental builds after nested type changes, local constant shadowing, generic namespace resolution, nested field destruction and atomic file publication. The checks measure specific inputs and leave the remaining subsystem work in the inventory open.
 
 ## Builds and tests
 
 | Area | Checks | Result |
 |---|---|---|
+| Compiler at `fb0fa92` | Two identical bootstrap builds, 33 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed. Editing an indirectly imported field also passed the allocator reproducer on both backends with a populated cache. |
 | Compiler at `4d6af40` | Two identical bootstrap builds, 32 runtime module, 399 language, 278 C, 182 backend and 326 standard library checks | Passed |
 | Compiler at `ec6a6f4` | Two identical bootstrap builds, 31 runtime module, 399 language and 326 standard library checks, package integrations | Passed |
 | Compiler at `a14aa02` | Two successive self-hosted binaries, 399 Vel frontend, 278 C frontend, 182 backend, 326 standard library and 30 runtime module tests | Binaries byte-identical and tests passed |
