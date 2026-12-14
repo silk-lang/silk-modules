@@ -306,6 +306,12 @@ Use `vm.runWith(name, &mut provider)` to install one synchronous global function
 
 Only use VM values from the same execution. Native providers are trusted code. They must validate script arguments and enforce their own resource limits. A VM step limit does not bound the work of a native operation.
 
+## Native ordered collections
+
+`MapStorage` keeps stable insertion order, normalizes signed zero and uses SameValueZero for lookups. Its cursors continue across deletion and reinsertion until exhausted. Call `close` on any cursor abandoned early. The table stores borrowed VM values, so include `appendRoots` in the host root list before collection.
+
+The table follows pinned SilkJS semantics when an insertion succeeds but hash growth fails. The previous chains remain live and `takeGrowthError` retrieves the allocation error. On a short-circuited set predicate a throwing iterator close leaves the normal false return and the pending exception available separately.
+
 ## Heap snapshots
 
 Call `vm.snapshot(a, roots)` between turns with live external handles from this VM. The host can use [Runtime.snapshot](../silkjs_runtime/lib.vel) to include queued callbacks. Both return an optional owned [HeapSnapshot](heap_snapshot.vel). An active VM returns `None`. Use a separate allocator for capture and encoding. The graph survives VM teardown and can be queried by prototype node index with `graph.queryObjects(a, index)`. Capture and queries read stored links directly, without invoking user code.
