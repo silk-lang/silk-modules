@@ -115,8 +115,26 @@ Use a `std.sync.SyncAllocator` that outlives every handle, queued message and wo
 
 ## Remaining scope
 
-The host bridges window events and renders to caller-provided buffers. Application window lifecycle, platform clipboard and IME adapters beyond X11, native accessibility publication and text-run geometry still require platform integration. The [JavaScript bridge](../ui_js/), [application tooling](../ui_js/app/), [browser fixtures](browser/) and [native demo](demo/) are separate integrations. Automatic style invalidation, starting styles, animation, anchored popups, stacking for opacity, transforms and containment, full clipping, pinch zoom, scroll snap, automatic shaping in the tree, and full host mutation and event payload coverage remain open. The painter uses logical pixels at unit scale and nearest-neighbor image sampling. Word navigation uses Unicode segmentation with simplified classification of non-ASCII segments. The layout and CSS modules' limitations apply.
+The host bridges window events and renders to caller-provided buffers. Application window lifecycle, platform clipboard and IME adapters beyond X11, native accessibility publication and text-run geometry still require platform integration. The [JavaScript bridge](../ui_js/), [application tooling](../ui_js/app/), [browser fixtures](browser/) and [native demo](demo/) are separate integrations. Automatic style invalidation, starting styles, animation, anchored popups, stacking for opacity, transforms and containment, full clipping, pinch zoom, automatic shaping in the tree, and full host mutation and event payload coverage remain open. The painter uses logical pixels at unit scale and nearest-neighbor image sampling. Word navigation uses Unicode segmentation with simplified classification of non-ASCII segments. The layout and CSS modules' limitations apply.
 
 The growable channel uses a mutex and condition variables. Upstream's native unbounded queue is lock-free. Wake signals accept a direct parent wake handle, with no chains of forwarding signals. Work pools separate queues and threads, without platform-specific priority settings or a WebAssembly fallback. Editing, dispatch, accessibility, painting and transport paths have correctness tests. Comparable upstream timing data is still needed for these paths.
 
 See [UI tasks](TASKS.md) for the combined package, desktop and browser checks.
+
+## Scroll snapping and smooth requests
+
+[ScrollMotion](scroll.vel) is part of each runtime. After calling
+`tree.applyCss`, pass the same cascade and metrics to
+`runtime.scrolling.applyCss` for snap containers and their snap areas.
+Alternatively supply computed values with `configure`. Use `runtime.advance`
+after layout with the current time in seconds, and continue while
+`runtime.animating()` is true. Mandatory snap positions are recomputed
+after layout. User gestures honor `scroll-snap-stop: always`. A slowing
+wheel stream can aim early, while ordinary wheel steps wait 120 ms.
+
+`runtime.scrolling.request` returns the request ID for a script scroll.
+The latest request per port can be queried with `result`. Auto uses the
+cascaded `scroll-behavior`. Wheel input interrupts pending smooth motion.
+Offsets and hit testing update without relayout. The controller assumes
+horizontal writing for the logical axes and uses the tree's current box
+geometry. Virtual lists retain their separate index-based controller.
