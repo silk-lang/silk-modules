@@ -243,3 +243,21 @@ result := report.compile(".x {color: red; made-up: 1}", scratch, output, false);
 The sheet borrows only `output`. The report groups repeated diagnostics.
 It covers the UI compiler's supported subset. Full CSS grammar validation
 and error recovery for malformed tokens are still open.
+
+## Reusing compiled styles
+
+Call `SheetProgram.make(groups, rules, frames)` and `load(&sheet, &mut layers)`
+to prepare an index over a checked sheet. Keep the sheet storage alive
+and immutable until the index is discarded. Conditional entries begin
+disabled. `update(&conditions)` returns true when at least one entry
+changes eligibility, including a registration or an animation. This
+index tracks environmental conditions. Element selector matching and
+scope limits are evaluated when applying the sheet.
+
+Each animation's `firstFrame` and `frameCount` select its numeric offsets.
+Offsets from one list share a declaration block. Use `prepareDeclarations`
+for a block's custom, pending, unit and token values. The VCS1 bytes
+retain tokens. To avoid parsing a contextual color on every change, call
+`ColorProgram.compile(value.text, ops)` once, then `evaluate(current)` for
+each new current color. The program borrows only its operation array and
+folds constant mixes. See the [round-trip examples](program_tests.vel).
