@@ -268,3 +268,7 @@ The 4,096-child [benchmark](../loom/bench.vel) checks retained keys, minimal mov
 | Reverse | −4.8% | −8.9 to +0.4% | −3.6% | −9.5 to +1.7% |
 
 For reversal the middle half of the samples crossed zero on both backends. The tests also compare all five-element permutations with an independent quadratic subsequence calculation.
+
+## Mixed text and combining marks
+
+For mixed text, the general shaper now reuses nominal ASCII glyph IDs and classes from the face plan. Substitution and positioning still run on the entire buffer. Compared with the implementation at 51e895c, the 31 paired CPU medians for the marks workload fell by 8.5% Direct and 18.0% LLVM. The ligature workload changed by +1.7% and −3.5% respectively, with both interquartile ranges crossing zero. Each run checked the expected glyph checksum and total advance. This comparison used Vel 4115144 at `-O3` on logical CPU 2.

@@ -19,6 +19,8 @@ fn roundTrip(a: AllocRef) -> Result<bool, AllocError> {
 }
 ```
 
+Use `IntSet<T>` for an ordered domain such as glyph IDs or name IDs. It can represent a set or its complement, with constant-time inversion. Use `IntSetHashSet<T>` when sets themselves are keys. `writeDisplay` formats the set.
+
 Use `U32Set` for sparse unsigned keys, inclusive range edits, double-ended iteration and set operations. Pages cover 512 keys. Use `BitPage` methods for individual fixed-size pages. If you change its public words directly, call `recomputeLength()` before querying the length. For sets, use the seeded hash with `equals` to resolve collisions. Physical storage order can differ between equal sets.
 
 The sparse codec writes a breadth-first tree using two, four, eight or 32 branches. `encode` chooses the smallest byte count and `toSparseBitSetWithBf` requests a particular format. Two-way trees exceeding the header height limit use four branches. `encodeInverted` encodes the gaps in a set without first allocating the entire 32-bit universe. All encodings collapse filled subtrees. The decoder takes an additive bias, inclusive maximum and maximum count. It returns an owned set and the borrowed input suffix on success, `.None` for malformed data or a size violation, and an allocation error if storage fails.
