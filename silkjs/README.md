@@ -221,7 +221,39 @@ d=../modules/silkjs/modules/engine/tests/silkjs
 build/silkjs-module "$d/module_using_export.js" "$d/module_using_export_fixture.mjs"
 ```
 
+Use `js.Bytecode.silkBundle(a)` for the original Silk loader's name resolution.
+It consumes leading `./` and removable `../` segments and preserves internal
+segments in package names. A failed link can be retried after registering a
+missing dependency. `moduleNamespace`, `moduleMeta` and `modulePrivate` return
+independent host pins. `setModulePrivate` consumes its pin. See the
+[module ownership tests](module_port_tests.vel). Tagged templates keep one
+frozen cooked/raw pair for each expression site, including across collections
+and in packed programs.
+
 [Module tests](module_tests.vel) cover graph instantiation, cyclic imports, function hoisting, read-only live bindings, namespace and default imports, star re-exports, import errors, `import.meta.url`, immediate awaited dynamic imports and module-level synchronous disposal. Static source-phase imports fail before execution because this host has no source objects. Top-level await and `Promise.resolve` handle immediate values synchronously. Pending jobs, general promises, asynchronous disposal, full block-level cleanup, complete namespace descriptors, URL-based host resolution and code-cache workers are outside this subset. The module fixture check evaluates the upstream code-cache library graph directly. It does not execute the worker or code-cache driver.
+
+### Native storage and tracing
+
+Use `Value` for ordinary guest values. `VM.own` returns a pin for a host that
+needs a guest reference to survive collection. `ValueSlots` and `StableFrame`
+have fixed backing allocations, even when their owners move. Their contents
+are borrowed. Pass live ranges as roots during collection or hold separate
+pins. Use `FrameSlots.borrow` to update an existing argument slice. A
+`ScopePool` can recycle small buffers once all captures have detached.
+
+`HeapCell<T>` owns a stable, typed native payload. Its `ValueBits` aliases
+encode the QuickJS tag numbers. They refer to this host allocation and cannot
+be passed as VM object indices. Conversion through `immediate` and `unpack`
+is available for booleans, null, undefined, uninitialized values, numbers and
+signed 48-bit BigInts. Native retain and decrement operations require a live
+owner. They adjust the reference count only. The owner must survive until
+all aliases have been released. Dropping it runs the payload destructor.
+
+Use `VM.setAllocationRealm` with a guest context object and `VM.setRecording`
+to track future allocations. `allocationContext` returns the original context
+while the object remains live. Collection can reclaim the context and its
+recorded objects together when no external roots remain.
+
 
 ## Packed SilkJS bytecode
 
