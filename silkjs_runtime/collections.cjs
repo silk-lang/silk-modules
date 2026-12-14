@@ -87,4 +87,20 @@ for(const table of [new Map(),new WeakMap()]){
 check(Map[Symbol.species]===Map&&Set[Symbol.species]===Set,'species')
 const species=Object.getOwnPropertyDescriptor(Map,Symbol.species).get, receiver={}
 check(species.call(receiver)===receiver,"species accessor")
+const brandedMap=new Map([[1,2]]),brandedSet=new Set([1])
+for(const [prototype,wrong] of [[Map.prototype,brandedSet],[Set.prototype,brandedMap]]) {
+  for(const key of ['has','delete','keys','values','entries','forEach','clear',Symbol.iterator]){
+    check(caught(()=>prototype[key].call(wrong,1))==='TypeError','receiver brand '+String(key))
+  }
+  check(caught(()=>Object.getOwnPropertyDescriptor(prototype,'size').get.call(wrong))==='TypeError','size receiver')
+  check(Reflect.ownKeys(wrong).length===0,'state is hidden')
+}
+check(caught(()=>Map.prototype.get.call(brandedSet,1))==='TypeError','get receiver')
+check(caught(()=>Map.prototype.set.call(brandedSet,1,3))==='TypeError','set receiver')
+check(caught(()=>Set.prototype.add.call(brandedMap,2))==='TypeError','add receiver')
+let traps=0
+const wrapped=new Proxy(brandedMap,{get(){traps++}})
+check(caught(()=>Map.prototype.has.call(wrapped,1))==='TypeError'&&traps===0,'no receiver trap')
+check(brandedMap.get(1)===2&&brandedSet.size===1,'wrong receivers cannot mutate')
+check(brandedMap.entries===brandedMap[Symbol.iterator]&&brandedSet.keys===brandedSet.values&&brandedSet.values===brandedSet[Symbol.iterator],'iteration aliases')
 console.log('collections passed')
