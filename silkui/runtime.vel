@@ -52,6 +52,15 @@ pub enum Input {
   Navigate(Request),
 }
 
+// Call finish once after handing the queued records to listeners. Keep
+// the key and code strings alive until then. Runtime.clear is safe.
+pub struct PendingDefault {
+  serial: u64,
+  generation: u64,
+  target: u32,
+  input: Input,
+}
+
 pub struct Span {
   start: usize,
   length: usize,
@@ -208,6 +217,8 @@ pub owned struct Runtime {
   last: Point,
   clicks: u32,
   dragging: bool,
+  defaultSerial: u64,
+  suppressText: bool,
   touches: Vec<Finger>,
   nextPointer: u32,
   gesture: Gesture,
@@ -307,6 +318,7 @@ impl Runtime {
         .None => {},
       };
     }
+    self.suppressText = false;
     self.focusId = id;
     self.focusGeneration = serial;
     if (id != NONE) {
@@ -478,7 +490,7 @@ impl Runtime {
     return self.send(tree, event);
   }
 
-  fn key(self: &mut Self, tree: &mut Tree, input: Key, prevented: bool) -> Result<bool, AllocError> {
+  fn key(self: &mut Self, tree: &mut Tree, input: Key, prevented: bool, emit: bool) -> Result<bool, AllocError> {
     id := tree.keyTarget();
     if (id == NONE) return .Ok(false);
     kind := input.up ? EventKind.KeyUp : EventKind.KeyDown;
@@ -499,7 +511,7 @@ impl Runtime {
         }
       },
     };
-    if (tree.listens(id, kind)) {
+    if (emit && tree.listens(id, kind)) {
       event := record(kind, id);
       event.key = try self.save(input.key);
       event.code = try self.save(input.code);
@@ -509,7 +521,9 @@ impl Runtime {
       event.generation=generation(tree,id);
       try self.queue.push(event);
     }
-    if (prevented || tree.pathPreventsKey(id, input.key, input.code, input.modifiers, composing, ev.platformPrimary())) return .Ok(false);
+    blocked := prevented || tree.pathPreventsKey(id, input.key, input.code, input.modifiers, composing, ev.platformPrimary());
+    if (!input.up) self.suppressText = blocked && !composing;
+    if (blocked) return .Ok(false);
     if (!input.up && !composing) {
       if let .Some(command)=clip.shortcut(primary==ev.MOD_META,input.key,input.modifiers) {
         if (id!=tree.focused()) return .Ok(false);
@@ -581,8 +595,8 @@ impl Runtime {
   }
 
   pub fn capture(self: &mut Self, tree: &mut Tree, id: u32) -> Result<bool, AllocError> {
-    old := tree.captured();
-    if (old == id || !tree.setPointerCapture(id)) return .Ok(false);
+    old := tree.explicitCapture();
+    if ((old == id && tree.captured() == id) || !tree.setPointerCapture(id)) return .Ok(false);
     point := self.last;
     if (old != NONE) try self.mouse(tree, EventKind.LostPointerCapture, old, NONE, point, Button.Primary, 0);
     if (id != NONE) try self.mouse(tree, EventKind.GotPointerCapture, id, NONE, point, Button.Primary, 0);
@@ -619,6 +633,12 @@ impl Runtime {
       count: u32, prevented: bool) -> Result<bool, AllocError> {
     if (!f32IsFinite(point.x) || !f32IsFinite(point.y)) return .Ok(false);
     hit := tree.hitTest(point.x, point.y);
+    if (kind == EventKind.PointerDown && button == Button.Primary && tree.pressed() != NONE) {
+      // A missed up must not redirect a fresh press or extend an old drag.
+      try self.capture(tree, NONE);
+      tree.cancel();
+      self.dragging = false;
+    }
     capture := tree.captured();
     target := capture == NONE ? hit : capture;
     changed := try self.hover(tree, target, point);
@@ -654,9 +674,10 @@ impl Runtime {
       }
     } else if (button == Button.Primary) {
       self.dragging=false;
+      explicit := tree.explicitCapture();
       clicked := tree.release(hit);
       if (capture != NONE) {
-        try self.mouse(tree, EventKind.LostPointerCapture, capture, NONE, point, button, 0);
+        if (explicit != NONE) try self.mouse(tree, EventKind.LostPointerCapture, explicit, NONE, point, button, 0);
         try self.hover(tree, hit, point);
       }
       if (!prevented && clicked != NONE) {
@@ -952,6 +973,69 @@ impl Runtime {
     return .Ok(true);
   }
 
+  // Delay focus, keyboard activation and scrolling without re-hit-testing
+  // after a listener mutates the tree. Other inputs dispatch immediately.
+  pub fn begin(self: &mut Self, tree: &mut Tree, input: Input) -> Result<PendingDefault, AllocError> {
+    try self.syncFocus(tree);
+    self.defaultSerial++;
+    target := NONE;
+    immediate := false;
+    match input {
+      .PointerDown(p, button, count) => {
+        if (button != Button.Primary) immediate = true;
+        else {
+          try self.pointer(tree,EventKind.PointerDown,p,button,count,true);
+          target = tree.pressed();
+        }
+      },
+      .Wheel(p, dx, dy) => {
+        if (f32IsFinite(dx) && f32IsFinite(dy)) {
+          self.stopFling();
+          target = tree.hitTest(p.x,p.y);
+          event := record(EventKind.Wheel,target);
+          event.point = p;
+          event.deltaX = dx;
+          event.deltaY = dy;
+          try self.send(tree,event);
+        }
+      },
+      .KeyEvent(_) => {
+        target = tree.keyTarget();
+        if let .Some(event) = try self.preview(tree,input) { try self.queue.push(event); }
+      },
+      _ => { immediate = true; },
+    };
+    if (immediate) try self.dispatch(tree,input,false);
+    pending: PendingDefault = { self.defaultSerial, generation(tree,target), target, input };
+    return .Ok(pending);
+  }
+
+  pub fn finish(self: &mut Self, tree: &mut Tree, pending: PendingDefault, prevented: bool) -> Result<bool, AllocError> {
+    if (self.defaultSerial != pending.serial) return .Ok(false);
+    self.defaultSerial++;
+    id := pending.target;
+    if (id == NONE || pending.generation != generation(tree,id) || !tree.enabled(id)) return .Ok(false);
+    match pending.input {
+      .PointerDown(point, button, _) => {
+        if (button != Button.Primary || prevented || tree.pressed() != id || tree.pathPrevents(id,ev.PREVENT_FOCUS)) return .Ok(false);
+        tree.focusPress(id);
+        try self.syncFocus(tree);
+        if (!self.editors.isEmpty() && tree.focused() == id && tree.explicitCapture() == NONE)
+          try self.selectAt(tree,id,point,false);
+        return .Ok(true);
+      },
+      .Wheel(_, dx, dy) => {
+        if (prevented || tree.pathPrevents(id,ev.PREVENT_SCROLL)) return .Ok(false);
+        return self.panInput(tree,id,dx,dy,true);
+      },
+      .KeyEvent(k) => {
+        if (tree.keyTarget() != id) return .Ok(false);
+        return self.key(tree,k,prevented,false);
+      },
+      _ => { return .Ok(false); },
+    };
+  }
+
   pub fn dispatch(self: &mut Self, tree: &mut Tree, input: Input, prevented: bool) -> Result<bool, AllocError> {
     try self.syncFocus(tree);
     match input {
@@ -979,8 +1063,11 @@ impl Runtime {
         if (prevented || tree.pathPrevents(id, ev.PREVENT_SCROLL)) return .Ok(false);
         return self.panInput(tree, id, dx, dy,true);
       },
-      .KeyEvent(key) => { return self.key(tree, key, prevented); },
-      .TextInput(value) => { return self.edit(tree, tree.focused(), EditAction.TypeText(value), value, prevented); },
+      .KeyEvent(key) => { return self.key(tree, key, prevented, true); },
+      .TextInput(value) => {
+        if (self.suppressText) { self.suppressText = false; return .Ok(false); }
+        return self.edit(tree, tree.focused(), EditAction.TypeText(value), value, prevented);
+      },
       .ImePreedit(value, start, end) => {
         return self.edit(tree, tree.focused(), EditAction.Preedit(value, start, end), value, prevented);
       },
@@ -1098,7 +1185,8 @@ impl Runtime {
       _ => { return .Ok(.None); },
     };
     if (event.kind == EventKind.PointerMove || event.kind == EventKind.PointerDown || event.kind == EventKind.PointerUp) {
-      event.target = tree.captured() == NONE ? tree.hitTest(event.point.x, event.point.y) : tree.captured();
+      fresh := event.kind == EventKind.PointerDown && event.button == Button.Primary;
+      event.target = fresh || tree.captured() == NONE ? tree.hitTest(event.point.x, event.point.y) : tree.captured();
       event.pointerId = 1;
       event.primary = true;
     }

@@ -149,3 +149,18 @@ pair maps to the beginning of that character. For `caretPositionFromPoint`,
 pass the current paragraph for the text node returned by `elementFromPoint`.
 `rangeClientRects` returns the number of rectangles required for a range
 in a single text node, even when the supplied buffer is smaller.
+
+## Cancelable defaults
+
+Use `Runtime.begin` to queue a primary press, wheel or key event before
+focus, scrolling or keyboard activation. Hand the records to listeners
+and call `Runtime.finish` with the returned token and prevention decision.
+Keep the key and code strings alive through finish. The token can be
+used once. Starting another begin supersedes it. Destroying the target
+or moving keyboard focus during the handler cancels the pending action.
+Other inputs dispatch immediately.
+
+A primary press implicitly captures movement and release. A plain click
+goes to the nearest common ancestor of the press and release targets.
+`Runtime.capture` establishes explicit capture, which also redirects the
+click and reports capture changes. Pass `NONE` to release capture.
