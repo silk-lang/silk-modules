@@ -146,7 +146,10 @@ instruction budget checks. This permits sampling and snapshots while a guest
 loop stays busy. The old-generation size option limits the worker's total VM
 allocation budget. The reported heap space sizes describe a unified heap.
 The young-generation and code-range options are reported without independent
-space budgets. Other limitations include remote inspector sessions, shared
+space budgets. Worker inspector sessions can connect to the main thread and the parent
+can pause startup and send commands through NodeWorker. See the
+[inspector tests](../silkjs_inspector/tests.py) for the full routing check.
+Other limitations include shared
 environment updates, full port lifecycle and bidirectional
 transfers, and browser stream transfers. The parent and child use bounded
 polling to service thread messages. CPU usage is sampled at worker turns

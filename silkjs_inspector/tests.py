@@ -30,17 +30,10 @@ def read(name, digest):
 run(Path(__file__).with_name('session.mjs'), 'local session passed\n')
 if args.upstream:
     with tempfile.TemporaryDirectory() as work:
-        script = Path(work) / 'inspector-in-process.cjs'
-        source = read('inspector-smoke.cjs', '710c00c1e71e72f3a5c496ba3a909a4754e76ddf2a53c385f4bbd7a08a7cbdd0')
-        # Remove the worker-only import, helper, worker branch and routing
-        # assertions. Keep all main-thread assertions, including callbacks,
-        # context binding, cache reuse, source identity and breakpoint counts.
-        source = source[:source.index('const { Worker,')] + source[source.index('const started ='):]
-        source = source[:source.index('function observeWorker(')] + source[source.index('} else {\n  const session = new inspector.Session();') + len('} else '):]
-        source = source[:source.index('    globalThis.inspectorOwnerValue')] + source[source.index("    stage('disconnect pending command')"):]
-        source = source.replace('inspector callbacks, promises, descriptors, VM, debugger and main-thread routing passed', 'inspector in-process checks passed')
-        script.write_text(source)
-        run(script, 'inspector-console-once\ninspector in-process checks passed\n')
+        name = 'inspector-smoke.cjs'
+        read(name, '710c00c1e71e72f3a5c496ba3a909a4754e76ddf2a53c385f4bbd7a08a7cbdd0')
+        run(args.upstream / name, 'inspector-console-once\ninspector callbacks, promises, descriptors, VM, debugger and main-thread routing passed\n')
+
         source = read('inspector-builtin-source-smoke.cjs', '7965da49e861914ce3c1b262eb3d99741a37cf9fc2b9eb4c9e4c7b01e34a8e19')
         # ESM builtins are separate source units in this host. CommonJS
         # builtins share the bootstrap and do not have individual scripts.
