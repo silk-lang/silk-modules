@@ -256,3 +256,15 @@ Streaming RSS was 40.42 MiB in Silk, 40.24 MiB in Direct and 39.73 MiB in LLVM. 
 After warmup, 15 rotating rounds on logical CPU 2 produced median process CPU times of 201.77 ms in Silk release, 141.20 ms in Vel Direct and 111.07 ms in Vel LLVM. Vel used 139c4d6 with `-O3`. Silk used 0.1.0-dev.122 with the unmodified `lib/gfx/modules/motion/src/offline_export.silk` and `graphics-codec` from f87d615. Place the Silk driver and upstream source in a package's `src/` as `main.silk` and `offline_export.silk`, and link the codec under the alias `codec`.
 
 This case benefits from the cached transfer function for opaque channels. Translucent frames and other resolutions can have different costs.
+
+## Loom sibling reconciliation
+
+The 4,096-child [benchmark](../loom/bench.vel) checks retained keys, minimal move counts and insertion targets. In 31 alternating process CPU pairs against 87ca37a at `-O3` on logical CPU 2, unchanged lists bypassed plan allocation and ordered runs extended the longest stable subsequence directly. Vel 4115144 built both versions.
+
+| Reconciliation | Direct median | Direct paired IQR | LLVM median | LLVM paired IQR |
+|---|---:|---:|---:|---:|
+| Unchanged | −88.0% | −89.2 to −86.7% | −81.9% | −83.4 to −81.1% |
+| Rotate by one | −48.6% | −52.1 to −45.6% | −27.0% | −32.7 to −24.0% |
+| Reverse | −4.8% | −8.9 to +0.4% | −3.6% | −9.5 to +1.7% |
+
+For reversal the middle half of the samples crossed zero on both backends. The tests also compare all five-element permutations with an independent quadratic subsequence calculation.
