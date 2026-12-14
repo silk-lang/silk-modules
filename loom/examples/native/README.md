@@ -131,7 +131,7 @@ backends matched every text snapshot and all 11,734,400 channels at Silk
 a heading in the local semantic tree. The socket round trip runs separately
 in the DevTools task.
 
-The [canvas](canvas.vel) uses font ascenders and quarter-pixel glyph
+The [canvas](../../native_canvas.vel) uses font ascenders and quarter-pixel glyph
 positions, snaps both edges of box decorations and stores coverage masks
 for the canvas marks using [vector_coverage](../../../vector_coverage).
 Buttons and tabs use measured label widths. The overall Gallery layout
