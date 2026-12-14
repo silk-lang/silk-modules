@@ -591,12 +591,44 @@ fn byId(a: &Delta, b: &Delta) -> Ordering {
   return .Equal;
 }
 
+// Operation semantics depend on the live objects. A later delta can
+// reference a nonexistent insertion even though every packet and causal
+// edge was valid. Rebuild only on rejection, preserving snapshot boundaries
+// and discarding the entire rejected batch, including any successful prefix.
+fn restoreBatch(doc: &mut Document, before: usize, boundaries: &[usize]) -> Result<bool,AllocError> {
+  if (doc.deltaCount()==before) return .Ok(false);
+  prior:=Document.make(doc.alloc,doc.actor);
+  prior.interval=0;
+  next: usize=0;
+  for (i: usize=0;i<before;i++) {
+    packet:=match doc.delta(i) { .Some(v)=>v,.None=>{return .Err(.Overflow);} };
+    if ((try prior.apply(packet))!=.Added) return .Err(.Overflow);
+    capture:=false;
+    if (boundaries.len!=0) capture=next<boundaries.len && boundaries[next]==i+1;
+    else capture=next<doc.snapshotCount() && doc.snapshots.asSlice()[next].deltas==i+1;
+    if (capture) { try prior.snapshotNow(); next++; }
+  }
+  prior.interval=doc.interval;
+  prior.retention=doc.retention;
+  _:=replace(doc,prior);
+  return .Ok(false);
+}
+
 // Validate the complete batch before changing the log. A Lamport sort is
 // sufficient to topologically order a batch whose parents arrive late.
 fn receiveDeltas(doc: &mut Document, input: &mut Reader) -> Result<bool, AllocError> {
   n := match input.number() { .Some(v) => v, .None => { return .Ok(false); }, };
   if (n > (u64)(input.left() / 5)) return .Ok(false);
+  if (n == 0) return .Ok(input.left() == 0);
   bytes := input.remaining();
+  // A single delta is already a complete packet. apply checks its full
+  // encoding, parents and duplicate ID without a batch index or second scan.
+  if (n == 1) {
+    status := try doc.apply(bytes);
+    if (status != .Added && status != .Known) return .Ok(false);
+    *input = Reader.make("");
+    return .Ok(true);
+  }
   batch := Vec<Delta>.new(doc.alloc);
   ids := HashMap<DeltaId, usize>.new(doc.alloc);
   sort := false;
@@ -644,9 +676,21 @@ fn receiveDeltas(doc: &mut Document, input: &mut Reader) -> Result<bool, AllocEr
     }
     sortBy<Delta>(batch.asMutSlice(), byId);
   }
+  before:=doc.deltaCount();
+  boundaries:=Vec<usize>.new(doc.alloc);
+  // Retention can evict an older snapshot during a batch. Keep just its
+  // position when eviction is possible. The default unbounded retention
+  // requires no additional allocation.
+  if (doc.retention-doc.snapshotCount()<batch.len()) {
+    for (i: usize=0;i<doc.snapshotCount();i++) try boundaries.push(doc.snapshots.asSlice()[i].deltas);
+  }
   for (i: usize = 0; i < batch.len(); i++) {
     d := batch.asSlice()[i];
-    if ((try doc.apply(bytes[d.start..d.end])) != Applied.Added) return .Ok(false);
+    status:=match doc.apply(bytes[d.start..d.end]) {
+      .Ok(v)=>v,
+      .Err(e)=>{ try restoreBatch(doc,before,boundaries.asSlice()); return .Err(e); }
+    };
+    if (status!=Applied.Added) return restoreBatch(doc,before,boundaries.asSlice());
   }
   return .Ok(true);
 }
@@ -779,6 +823,7 @@ owned struct Hosted {
 
 pub owned struct MemoryServer {
   alloc: AllocRef,
+  actor: u64,
   docs: Vec<Hosted>,
   index: HashMap<u64, usize>,
   handled: u64,
@@ -786,9 +831,13 @@ pub owned struct MemoryServer {
 }
 impl MemoryServer {
   pub fn make(a: AllocRef) -> Self {
-    server: MemoryServer = { a, Vec<Hosted>.new(a), HashMap<u64, usize>.new(a), 0, true };
+    return Self.withActor(a,0);
+  }
+  pub fn withActor(a: AllocRef, actor: u64) -> Self {
+    server: MemoryServer = { a, actor, Vec<Hosted>.new(a), HashMap<u64, usize>.new(a), 0, true };
     return server;
   }
+  pub fn actorId(self: &Self) -> u64 { return self.actor; }
   pub fn requests(self: &Self) -> u64 { return self.handled; }
   pub fn count(self: &Self) -> usize { return self.docs.len(); }
   pub fn hosts(self: &Self, doc: u64) -> bool { return self.index.contains(&doc); }
@@ -822,7 +871,7 @@ impl MemoryServer {
   }
   pub fn document(self: &mut Self, id: u64) -> Result<&Document, AllocError> {
     if (!self.hosts(id)) {
-      empty := Document.make(self.alloc, 0);
+      empty := Document.make(self.alloc, self.actor);
       try self.adopt(id, empty, 0);
     }
     slot := match self.index.get(&id) { .Some(v) => *v, .None => { return .Err(.Overflow); }, };
@@ -842,7 +891,7 @@ impl MemoryServer {
       },
       .None => {},
     };
-    doc := Document.make(self.alloc, 0);
+    doc := Document.make(self.alloc, self.actor);
     response := match try respond(&mut doc, id, request) { .Some(v) => v, .None => { return .Ok(.None); }, };
     try self.adopt(id, doc, 0);
     self.handled++;
@@ -852,7 +901,34 @@ impl MemoryServer {
 
 pub enum ExchangeError<E> { Transport(E), Allocation }
 
+// A transport can fail independently of the server and of other clients.
+// The original protocol distinguishes offline (1) from rejected (2).
+pub struct TransportError { pub code: i32 }
+pub struct Loopback<'a,S> {
+  server: &'a mut S,
+  pub online: bool,
+}
+impl<'a,S> Loopback<'a,S> {
+  pub fn to(server: &'a mut S) -> Self { return {server,true}; }
+  pub fn exchange(self: &mut Self, request: &[u8]) -> Result<ByteBuf,TransportError> {
+    if (!self.online) return .Err({1});
+    reply := match self.server.handle(request) { .Ok(v)=>v,.Err(_)=>{return .Err({2});} };
+    return match reply { .Some(v)=>.Ok(v),.None=>.Err({2}) };
+  }
+  pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>,TransportError> {
+    return .Ok(.Some(try self.exchange(request)));
+  }
+}
+
 impl Client {
+  // For a transport that supplies exchange(request), including the TCP
+  // client and loopback. Preserve errors from the selected transport.
+  pub fn transmit<T,E>(self: &mut Self, doc: &mut Document, transport: &mut T) -> Result<bool,ExchangeError<E>> {
+    req := match self.request(doc) { .Ok(v)=>v,.Err(_)=>{return .Err(.Allocation);} };
+    response := match transport.exchange(req.asBytes()) { .Ok(v)=>v,.Err(e)=>{return .Err(.Transport(e));} };
+    return match self.receive(doc,response.asStr()) { .Ok(v)=>.Ok(v),.Err(_)=>.Err(.Allocation) };
+  }
+
   // A transport need only supply handle(request) returning an optional
   // response. Keep its exact error type available to the caller.
   pub fn exchange<S, E>(self: &mut Self, doc: &mut Document, server: &mut S) -> Result<bool, ExchangeError<E>> {

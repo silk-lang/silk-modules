@@ -37,11 +37,35 @@ vel task crdt loopback both --pinned
 vel task crdt bench both
 ```
 
-The optional [loopback test](loopback.py) starts each server on a temporary
-localhost port, sends a Set operation, restarts on a new port and checks the
-exact replay bytes. With both backends selected, direct writes the first
-database and LLVM reads it. A second temporary database tests the other
-direction. It requires Python 3 and uses no persistent application data.
+## Cross-server tests and CPU measurements
+
+The [loopback test](loopback.py) launches each server on a temporary local
+port. Eight simultaneous clients edit the same document. The test retries
+a packet, restarts on a second backend and checks replay order. A separate
+[client](../../crdt_sync/interop.vel) sends 260 deltas with UTF-8 edits,
+marks, embedded data, binary map keys, a 65,537-byte value and concurrent
+branches. The test compares SQLite rows and 256-delta snapshot bytes after
+each restart sequence. It needs Python 3 and uses temporary databases.
+
+To include the original server, build the pinned upstream checkout in a
+sibling directory and supply its executable. On Linux x86-64, run the
+following from the Vel modules checkout.
+
+```sh
+(cd ../modules && silk build --package crdt-server --release)
+export CRDT_SILK_SERVER="$PWD/../modules/build/x86_64-unknown-linux-gnu/release/crdt-server"
+vel task crdt loopback both --pinned
+python3 crdt/tasks/bench_server.py --rounds 7
+```
+
+[The server benchmark](bench_server.py) uses the binaries from the
+loopback task. It rotates launch order, discards the first round and
+reports median process CPU time per committed edit. Each run starts one
+server, processes 128 sequential edits from each of four concurrent
+clients on separate documents, then verifies complete replay and row count.
+It includes startup and shutdown. It excludes Python client CPU and time
+spent waiting for disk or network service. Use `--count` to change the
+number of edits per client. Python's POSIX `resource` module is required.
 
 The optional benchmark checks all six [seeded workloads](../../crdt_sync/README.md)
 at the upstream default size of 20,000 characters. Timings depend on system load.

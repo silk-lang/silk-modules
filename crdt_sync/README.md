@@ -25,21 +25,37 @@ Keep each save cursor tied to its document and store. Saving checks the existing
 
 Use one `Client.make(documentId)` per local document and server pair. `client.sync(&mut doc, &mut server)` exchanges data with a `MemoryServer.make(alloc)`. Set `server.online = false` to simulate an interruption. Every client must poll to see others' changes.
 
+For a single disconnected client, create `Loopback<MemoryServer>.to(&mut server)`
+and set `transport.online = false`. Use
+`client.transmit<Loopback<MemoryServer>, TransportError>(&mut doc, &mut transport)`.
+The transport returns code 1 when offline and code 2 when the server rejects
+a request. Reconnect and retry to send the same pending edits. Release the
+borrow before using the server directly. `transmit` also accepts custom
+transports that provide `exchange(requestBytes)`.
+
+`MemoryServer.withActor(alloc, actor)` selects the local replica ID for
+new and restored documents. Reserve this ID when assigning client IDs.
+`MemoryServer.make(alloc)` keeps the read-only default of zero.
+
 Use `server.hosts(id)` or `server.find(id)` to check for a resident document. `server.document(id)` creates an empty one on demand. `server.adopt(id, doc, cursor)` takes ownership of a committed document. It rejects duplicate IDs, pending edits and cursors past the end. `store.persist<MemoryStore, AllocError>(&mut server, &mut db)` writes all dirty documents, returning the number of newly saved deltas. Only use this generic helper when successful writes are durable immediately. The SQLite adapter provides transactional persistence.
 
 For automatic persistence, `store.handle<MemoryStore, AllocError>(alloc, &mut server, &mut db, request)` restores the document on first use and saves it before returning the reply. A new server can reuse the same store. Alternatively, `store.StoredServer<MemoryStore, AllocError>.over(alloc, server, db)` owns both objects. Use `client.exchange<ServerType, ServerError>(&mut doc, &mut server)` with any matching `handle(request)` method. Transport failures preserve their error type.
 
 `doc.missingFor(peerIds)` returns committed sequence numbers in causal order, ignoring IDs unknown to this replica. A peer that has an ID also has its entire ancestry. Fresh clients and clients that name a known single-tip prefix receive a contiguous suffix copied directly from the wire log. At a fork the server checks ancestry so it includes changes from the other branch.
 
-For other transports, send the bytes from `client.request(&mut doc)` and pass the server's reply to `client.receive(&mut doc, bytes)`. Keep one request outstanding. Retry after failure, discarding stale responses. The request names current tips and logarithmically spaced older deltas and includes unacknowledged edits. A reply contains the missing deltas in causal order. A receiver can reorder a batch whose parents follow their children. Incomplete batches fail without advancing the acknowledgement cursor. Edits made while waiting stay unsent.
+For other transports, send the bytes from `client.request(&mut doc)` and pass the server's reply to `client.receive(&mut doc, bytes)`. Keep one request outstanding. Retry after failure, discarding stale responses. The request names current tips and logarithmically spaced older deltas and includes unacknowledged edits. A reply contains the missing deltas in causal order. A receiver can reorder a batch whose parents follow their children. Incomplete batches fail without advancing the acknowledgement cursor. If an operation in a later delta references an unknown object position, the receiver discards the entire rejected batch and restores prior snapshot boundaries. Edits made while waiting stay unsent.
 
-Use [crdt_sync.tcp](tcp.vel) for local TCP and the [SQLite server](../sqlite_store/#document-storage-and-server) for durability. `tcp.sync(alloc, &mut client, &mut doc, port)` opens one loopback connection per exchange. For the generic client API, construct `tcp.TcpTransport.to(alloc, port)` and pass it to `client.exchange<tcp.TcpTransport, tcp.Error>(&mut doc, &mut transport)`. Call `transport.exchange(requestBytes)` directly for a raw framed exchange.
+Use [crdt_sync.tcp](tcp.vel) for local TCP and the [SQLite server](../sqlite_store/#document-storage-and-server) for durability. `tcp.sync(alloc, &mut client, &mut doc, port)` opens one loopback connection per exchange. For the generic client API, construct `tcp.TcpTransport.to(alloc, port)` and pass it to `client.transmit<tcp.TcpTransport, tcp.Error>(&mut doc, &mut transport)`. Call `transport.exchange(requestBytes)` directly for a raw framed exchange.
 
 Bind with `tcp.listenLocal(port)`. Port zero asks the OS for an available port. Read the actual port with `tcp.boundPort(&listener)`. The listener uses the standard library's `TcpListener.bindReusable` so a restarted server can reclaim its loopback port. Call `tcp.serveOne<MemoryServer>(alloc, &listener, &mut server)` once per client. The same function accepts a stored server, including the [SQLite server](../sqlite_store/server.vel). It waits for one connection, answers one request and closes the stream. A malformed request, short frame or rejected server operation returns `Ok(false)`. Accept failures and socket errors are reported separately. Use `tcp.connectLocal(port, start)`, `writeMessage` and `readMessage` for manual exchanges.
 
 Frames use an eight-byte little-endian length and at most 256 MiB of payload, with a 30-second budget per exchange after accept or from the start of the client connection. Receivers read directly into the destination buffer in chunks of at most 64 KiB. Use trusted peers. Wire and causal checks do not prove operation semantics. Only restore snapshots from trusted storage. A matching frontier and clock cannot establish the authenticity of object contents. There is no authentication or encryption.
 
 Run `vel task check crdt_sync both` and `vel task optimized crdt_sync both`. The [tests](tests.vel) exercise wire bytes, history, retries, reversed delivery, truncated responses, concurrent local editing and loopback TCP framing.
+
+The [restart test and server CPU benchmark](../crdt/tasks/README.md) cover
+concurrent clients, real TCP connections, SQLite logs, and interchange
+with an optional upstream Silk executable.
 
 ## Benchmark
 
