@@ -1,0 +1,368 @@
+// OpenSSL 3.5 provider operations adapted from SilkJS crypto_native.silk.
+// Canonical key bytes are VM owned. All temporary objects have call scope.
+import std.collections.hashmap { HashMap }
+import std.crypto.sha3 { CShake }
+import std.os.env { strlen }
+import sys as sys { Param }
+import certificates { readKey, privateDER, appendDER, text }
+import portable { integer,read,binary,fail }
+import silkjs { VM,Value,undefined,boolean,number }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eqIgnoreAsciiCase }
+
+owned struct State {
+  ec:*u8, point:*u8,key:*u8, ctx:*u8, digest:*u8, cipher:*u8, cipherCtx:*u8,
+  kdf:*u8, kdfCtx:*u8, mac:*u8, macCtx:*u8, n:*u8, add:*u8, rem:*u8,
+}
+impl Drop for State {
+  fn drop(self:&mut Self){
+    unsafe {
+      sys.EVP_PKEY_CTX_free(self.ctx);
+      if(self.ec!=nullptr)sys.EC_KEY_free(self.ec);
+      if(self.point!=nullptr)sys.EC_POINT_free(self.point);
+      sys.EVP_PKEY_free(self.key);
+      sys.EVP_MD_CTX_free(self.digest);
+      sys.EVP_CIPHER_CTX_free(self.cipherCtx);
+      sys.EVP_CIPHER_free(self.cipher);
+      sys.EVP_KDF_CTX_free(self.kdfCtx);
+      sys.EVP_KDF_free(self.kdf);
+      sys.EVP_MAC_CTX_free(self.macCtx);
+      sys.EVP_MAC_free(self.mac);
+      sys.BN_free(self.n);
+      sys.BN_free(self.add);
+      sys.BN_free(self.rem);
+    }
+  }
+}
+fn constant(value:str)->*const u8{return value.ptr;}
+fn empty()->State{unsafe{s:State={};return s;}}
+fn input(a:AllocRef,vm:&VM,args:Value,i:usize)->Result<ByteBuf,AllocError>{
+  buf:=ByteBuf.new(a);
+  value:=vm.valueAt(args,i);
+  if(value.tag!=.Undefined)try read(vm,value,&mut buf);
+  return .Ok(buf);
+}
+fn option(key:str,t:u32,p:*u8,n:usize)->Param{
+  result:Param={key.ptr,t,p,n,~(usize)0};
+  return result;
+}
+fn argon(a:AllocRef,vm:&VM,args:Value,s:&mut State,alg:*const u8,out:&mut ByteBuf)->Result<bool,AllocError>{
+  pass:=try input(a,vm,args,2);
+  salt:=try input(a,vm,args,3);
+  secret:=try input(a,vm,args,4);
+  ad:=try input(a,vm,args,5);
+  length:=integer(vm.valueAt(args,6),0);
+  lanes:=integer(vm.valueAt(args,7),0);
+  memory:=integer(vm.valueAt(args,8),0);
+  rounds:=integer(vm.valueAt(args,9),0);
+  if(length<4 || lanes<1 || lanes>16777215 || rounds<1 || memory<8*lanes || salt.len()<8)return .Ok(false);
+  try out.pushRepeated(0,(usize)length);
+  params:[8]Param={};
+  unsafe {
+    params[0]=option("pass\0",5,pass.asMutBytes().ptr,pass.len());
+    params[1]=option("salt\0",5,salt.asMutBytes().ptr,salt.len());
+    params[2]=option("lanes\0",2,(*u8)&mut lanes,4);
+    params[3]=option("memcost\0",2,(*u8)&mut memory,4);
+    params[4]=option("iter\0",2,(*u8)&mut rounds,4);
+    k:usize=5;
+    if(secret.len()>0)params[k++]=option("secret\0",5,secret.asMutBytes().ptr,secret.len());
+    if(ad.len()>0)params[k]=option("ad\0",5,ad.asMutBytes().ptr,ad.len());
+    s.kdf=sys.EVP_KDF_fetch(nullptr,alg,nullptr);
+    if(s.kdf==nullptr)return .Ok(false);
+    s.kdfCtx=sys.EVP_KDF_CTX_new(s.kdf);
+    return .Ok(s.kdfCtx!=nullptr && sys.EVP_KDF_derive(s.kdfCtx,out.asMutBytes().ptr,out.len(),&params[0])==1);
+  }
+}
+// A MAC keeps only the provider context between updates. Neither key bytes
+// nor past message chunks are retained on the JS stream.
+owned struct Mac { ctx:*u8 }
+impl Drop for Mac {
+  fn drop(self:&mut Self){unsafe {sys.EVP_MAC_CTX_free(self.ctx);}}
+}
+pub owned struct Macs { a:AllocRef, map:HashMap<i32,Mac>, next:i32 }
+impl Macs {
+  pub fn make(a:AllocRef)->Self{return {a,HashMap<i32,Mac>.new(a),0};}
+  fn init(self:&mut Self,vm:&mut VM,args:Value)->Result<Value,AllocError>{
+    a:=self.a;
+    s:=empty();
+    algorithm:=try ByteBuf.fromStr(a,vm.asText(vm.valueAt(args,1)));
+    alg:=try algorithm.asCStr();
+    key:=try input(a,vm,args,2);
+    digest:=try input(a,vm,args,3);
+    cipher:=try input(a,vm,args,4);
+    custom:=try input(a,vm,args,5);
+    length:=integer(vm.valueAt(args,6),-1);
+    params:[5]Param={};
+    k:usize=0;
+    size:usize=0;
+    unsafe {
+      if(digest.len()>0)params[k++]=option("digest\0",4,(*u8)try digest.asCStr(),digest.len());
+      if(cipher.len()>0)params[k++]=option("cipher\0",4,(*u8)try cipher.asCStr(),cipher.len());
+      if(custom.len()>0)params[k++]=option("custom\0",5,custom.asMutBytes().ptr,custom.len());
+      if(length>=0){
+        size=(usize)length;
+        params[k++]=option("size\0",2,(*u8)&mut size,8);
+      }
+      s.mac=sys.EVP_MAC_fetch(nullptr,alg,nullptr);
+      if(s.mac==nullptr)return fail(vm,"Unknown MAC");
+      s.macCtx=sys.EVP_MAC_CTX_new(s.mac);
+      ptr:=try key.asCStr();
+      if(s.macCtx==nullptr || sys.EVP_MAC_init(s.macCtx,ptr,key.len(),&params[0])!=1)
+        return fail(vm,"Invalid MAC parameters");
+      if(self.next==2147483647)return fail(vm,"Too many MACs");
+      self.next++;
+      mac:Mac={s.macCtx};
+      s.macCtx=nullptr;
+      try self.map.insert(self.next,mac);
+      return .Ok(number((f64)self.next));
+    }
+  }
+  pub fn dispatch(self:&mut Self,vm:&mut VM,args:Value,backing:Value)->Result<Value,AllocError>{
+    op:=vm.asText(vm.valueAt(args,0));
+    if(op=="create")return self.init(vm,args);
+    id:=integer(vm.valueAt(args,1),-1);
+    p:=match self.map.get(&id){.Some(v)=>v.ctx,.None=>{return fail(vm,"MAC finalized");},};
+    if(op=="close"){_:=self.map.remove(&id);return .Ok(undefined());}
+    if(op=="update"){
+      msg:=try input(self.a,vm,args,2);
+      if(unsafe{sys.EVP_MAC_update(p,msg.asBytes().ptr,msg.len())}!=1)return fail(vm,"MAC update failed");
+      return .Ok(undefined());
+    }
+    out:=ByteBuf.new(self.a);
+    n:=unsafe{sys.EVP_MAC_CTX_get_mac_size(p)};
+    try out.pushRepeated(0,n);
+    ok:=n==0 || unsafe{sys.EVP_MAC_final(p,out.asMutBytes().ptr,&n,out.len())}==1;
+    _:=self.map.remove(&id);
+    if(!ok || n!=out.len())return fail(vm,"MAC finalization failed");
+    return binary(vm,out,backing);
+  }
+}
+fn prime(a:AllocRef,vm:&mut VM,args:Value,check:bool,backing:Value)->Result<Value,AllocError>{
+  s:=empty();
+  x:=try input(a,vm,args,2);
+  y:=try input(a,vm,args,3);
+  bits:=integer(vm.valueAt(args,4),0);
+  safe:=integer(vm.valueAt(args,5),0);
+  out:=ByteBuf.new(a);
+  unsafe {
+    if(check){
+      s.n=sys.BN_bin2bn(x.asMutBytes().ptr,(i32)x.len(),nullptr);
+      if(s.n==nullptr)return fail(vm,"Invalid prime candidate");
+      result:=sys.BN_is_prime_ex(s.n,bits,nullptr,nullptr);
+      if(result<0)return fail(vm,"Prime test failed");
+      return .Ok(boolean(result==1));
+    }
+    s.n=sys.BN_new();
+    if(x.len()!=0)s.add=sys.BN_bin2bn(x.asMutBytes().ptr,(i32)x.len(),nullptr);
+    if(y.len()!=0)s.rem=sys.BN_bin2bn(y.asMutBytes().ptr,(i32)y.len(),nullptr);
+    if(s.n==nullptr || bits<2 || (x.len()!=0 && s.add==nullptr) || (y.len()!=0 && s.rem==nullptr) ||
+      sys.BN_generate_prime_ex(s.n,bits,safe,s.add,s.rem,nullptr)!=1)return fail(vm,"Prime generation failed");
+    len:=(bits-1)/8+1;
+    try out.pushRepeated(0,(usize)len);
+    if(sys.BN_bn2binpad(s.n,out.asMutBytes().ptr,len)!=len)return fail(vm,"Prime encoding failed");
+  }
+  return binary(vm,out,backing);
+}
+
+fn ecImport(a:AllocRef,s:&mut State,curve:*u8,data:&mut ByteBuf,priv:bool)->Result<bool,AllocError>{
+  unsafe {
+    nid:=sys.OBJ_txt2nid(curve);
+    if(nid==0)nid=sys.EC_curve_nist2nid(curve);
+    if(nid==0)return .Ok(false);
+    s.ec=sys.EC_KEY_new_by_curve_name(nid);
+    if(s.ec==nullptr)return .Ok(false);
+    group:=sys.EC_KEY_get0_group(s.ec);
+    s.point=sys.EC_POINT_new(group);
+    if(s.point==nullptr)return .Ok(false);
+    size:=(sys.EC_GROUP_get_degree(group)+7)/8;
+    if(priv){
+      if(data.len()!=(usize)size)return .Ok(false);
+      s.n=sys.BN_bin2bn(data.asMutBytes().ptr,size,nullptr);
+      if(s.n==nullptr || sys.BN_num_bits(s.n)==0 || sys.BN_cmp(s.n,sys.EC_GROUP_get0_order(group))>=0 ||
+         sys.EC_POINT_mul(group,s.point,s.n,nullptr,nullptr,nullptr)!=1)return .Ok(false);
+    }else if(sys.EC_POINT_oct2point(group,s.point,data.asMutBytes().ptr,data.len(),nullptr)!=1)return .Ok(false);
+    n:=sys.EC_POINT_point2oct(group,s.point,4,nullptr,0,nullptr);
+    if(n<=1)return .Ok(false);
+    scratch:=ByteBuf.new(a);
+    try scratch.pushRepeated(0,n+(usize)size);
+    p:=scratch.asMutBytes().ptr;
+    if(sys.EC_POINT_point2oct(group,s.point,4,p,n,nullptr)!=n)return .Ok(false);
+    name:=sys.OBJ_nid2sn(nid);
+    if(name==nullptr)return .Ok(false);
+    params:[4]Param={};
+    params[0]=option("group\0",4,name,strlen(name));
+    params[1]=option("pub\0",5,p,n);
+    if(priv){
+      if(sys.BN_bn2nativepad(s.n,p+n,size)!=size)return .Ok(false);
+      params[2]=option("priv\0",2,p+n,(usize)size);
+    }
+    s.ctx=sys.EVP_PKEY_CTX_new_from_name(nullptr,(*u8)constant("EC\0"),nullptr);
+    return .Ok(s.ctx!=nullptr && sys.EVP_PKEY_fromdata_init(s.ctx)>0 &&
+      sys.EVP_PKEY_fromdata(s.ctx,&mut s.key,priv?135:134,&mut params[0])>0);
+  }
+}
+fn raw(s:&mut State,priv:bool,compressed:bool,out:&mut ByteBuf)->Result<bool,AllocError>{
+  n:usize=0;
+  unsafe {
+    if(sys.EVP_PKEY_is_a(s.key,constant("EC\0"))==1){
+      s.ec=sys.EVP_PKEY_get1_EC_KEY(s.key);
+      if(s.ec==nullptr)return .Ok(false);
+      group:=sys.EC_KEY_get0_group(s.ec);
+      if(priv){
+        size:=(sys.EC_GROUP_get_degree(group)+7)/8;
+        d:=sys.EC_KEY_get0_private_key(s.ec);
+        if(d==nullptr || size<=0)return .Ok(false);
+        try out.pushRepeated(0,(usize)size);
+        return .Ok(sys.BN_bn2binpad(d,out.asMutBytes().ptr,size)==size);
+      }
+      point:=sys.EC_KEY_get0_public_key(s.ec);
+      form:=compressed ? 2 : 4;
+      if(point==nullptr)return .Ok(false);
+      n=sys.EC_POINT_point2oct(group,point,form,nullptr,0,nullptr);
+      if(n==0)return .Ok(false);
+      try out.pushRepeated(0,n);
+      return .Ok(sys.EC_POINT_point2oct(group,point,form,out.asMutBytes().ptr,n,nullptr)==n);
+    }
+    if(priv && sys.EVP_PKEY_get_octet_string_param(s.key,constant("seed\0"),nullptr,0,&mut n)==1){
+      try out.pushRepeated(0,n);
+      return .Ok(sys.EVP_PKEY_get_octet_string_param(s.key,constant("seed\0"),out.asMutBytes().ptr,out.len(),&mut n)==1);
+    }
+    op:=priv ? sys.EVP_PKEY_get_raw_private_key : sys.EVP_PKEY_get_raw_public_key;
+    if(op(s.key,nullptr,&mut n)!=1)return .Ok(false);
+    try out.pushRepeated(0,n);
+    return .Ok(op(s.key,out.asMutBytes().ptr,&mut n)==1);
+  }
+}
+fn kem(s:&mut State,enc:bool,data:&mut ByteBuf,out:&mut ByteBuf)->Result<bool,AllocError>{
+  unsafe{
+    s.ctx=sys.EVP_PKEY_CTX_new(s.key,nullptr);
+    p:=s.ctx;
+    if(p==nullptr)return .Ok(false);
+    if((enc ? sys.EVP_PKEY_encapsulate_init(p,nullptr):sys.EVP_PKEY_decapsulate_init(p,nullptr))<=0)return .Ok(false);
+    table:=sys.EVP_PKEY_CTX_settable_params(p);
+    if(table!=nullptr && sys.OSSL_PARAM_locate_const(table,constant("operation\0"))!=nullptr){
+      alg:=sys.EVP_PKEY_is_a(s.key,constant("RSA\0"))==1 ? "RSASVE\0" : "DHKEM\0";
+      params:[2]Param={};
+      params[0]=option("operation\0",4,(*u8)alg.ptr,0);
+      if(sys.EVP_PKEY_CTX_set_params(p,&params[0])<=0)return .Ok(false);
+    }
+    shared:usize=0;
+    if(enc){
+      cipher:usize=0;
+      if(sys.EVP_PKEY_encapsulate(p,nullptr,&mut cipher,nullptr,&mut shared)<=0 || shared>65535)return .Ok(false);
+      try out.push((u8)(shared>>8));
+      try out.push((u8)shared);
+      try out.pushRepeated(0,shared+cipher);
+      start:=out.asMutBytes().ptr+2;
+      secretLen:=shared;
+      return .Ok(sys.EVP_PKEY_encapsulate(p,start+shared,&mut cipher,start,&mut shared)>0 &&
+                 shared==secretLen && shared+cipher+2==out.len());
+    }
+    if(sys.EVP_PKEY_decapsulate(p,nullptr,&mut shared,data.asBytes().ptr,data.len())<=0)return .Ok(false);
+    try out.pushRepeated(0,shared);
+    return .Ok(sys.EVP_PKEY_decapsulate(p,out.asMutBytes().ptr,&mut shared,data.asBytes().ptr,data.len())>0 && shared==out.len());
+  }
+}
+fn rsa(s:&mut State,op:str,data:&mut ByteBuf,pad:i32,out:&mut ByteBuf)->Result<bool,AllocError>{
+  unsafe{
+    s.ctx=sys.EVP_PKEY_CTX_new(s.key,nullptr);
+    p:=s.ctx;
+    if(p==nullptr)return .Ok(false);
+    init:=op=="privateEncrypt" ? sys.EVP_PKEY_sign_init : op=="publicDecrypt" ? sys.EVP_PKEY_verify_recover_init :
+      op=="publicEncrypt" ? sys.EVP_PKEY_encrypt_init : sys.EVP_PKEY_decrypt_init;
+    transform:=op=="privateEncrypt" ? sys.EVP_PKEY_sign : op=="publicDecrypt" ? sys.EVP_PKEY_verify_recover :
+      op=="publicEncrypt" ? sys.EVP_PKEY_encrypt : sys.EVP_PKEY_decrypt;
+    n:usize=0;
+    if(init(p)<=0 || sys.EVP_PKEY_CTX_set_rsa_padding(p,pad)<=0 || transform(p,nullptr,&mut n,data.asMutBytes().ptr,data.len())<=0)
+      return .Ok(false);
+    try out.pushRepeated(0,n);
+    if(transform(p,out.asMutBytes().ptr,&mut n,data.asMutBytes().ptr,data.len())<=0)return .Ok(false);
+    out.truncate(n);
+    return .Ok(true);
+  }
+}
+fn signature(a:AllocRef,s:&mut State,vm:&mut VM,args:Value,sign:bool,alg:*const u8,data:&mut ByteBuf,out:ByteBuf,backing:Value)->Result<Value,AllocError>{
+  sig:=try input(a,vm,args,4);
+  context:=try input(a,vm,args,5);
+  unsafe{
+    s.digest=sys.EVP_MD_CTX_new();
+    ctx:=s.digest;
+    p:*u8=nullptr;
+    md:=*alg==0 ? nullptr : sys.EVP_get_digestbyname((*u8)alg);
+    init:=sign ? sys.EVP_DigestSignInit : sys.EVP_DigestVerifyInit;
+    if(ctx==nullptr || (*alg!=0 && md==nullptr) || init(ctx,&mut p,md,nullptr,s.key)!=1)return fail(vm,"Signature initialization failed");
+    if(context.len()!=0){
+      params:[2]Param={};
+      params[0]=option("context-string\0",5,context.asMutBytes().ptr,context.len());
+      if(sys.EVP_PKEY_CTX_set_params(p,&params[0])<=0)return fail(vm,"Invalid signature context");
+    }
+    if(!sign)return .Ok(boolean(sys.EVP_DigestVerify(ctx,sig.asMutBytes().ptr,sig.len(),data.asMutBytes().ptr,data.len())==1));
+    n:usize=0;
+    if(sys.EVP_DigestSign(ctx,nullptr,&mut n,data.asMutBytes().ptr,data.len())!=1)return fail(vm,"Signature failed");
+    try out.pushRepeated(0,n);
+    if(sys.EVP_DigestSign(ctx,out.asMutBytes().ptr,&mut n,data.asMutBytes().ptr,data.len())!=1)return fail(vm,"Signature failed");
+    out.truncate(n);
+  }
+  return binary(vm,out,backing);
+}
+pub fn dispatch(a:AllocRef,vm:&mut VM,args:Value,backing:Value)->Result<Value,AllocError>{
+  op:=vm.asText(vm.valueAt(args,0));
+  name:=vm.asText(vm.valueAt(args,1));
+  if(op=="check"||op=="prime"){ check:=op=="check"; return prime(a,vm,args,check,backing); }
+  if(op=="fips")return .Ok(number((f64)unsafe{sys.EVP_default_properties_is_fips_enabled(nullptr)}));
+  alg:=try ByteBuf.fromStr(a,name);
+  ptr:=try alg.asCStr();
+  s:=empty();
+  out:=ByteBuf.new(a);
+  ok:=false;
+  if(op=="argon")ok=try argon(a,vm,args,&mut s,ptr,&mut out);
+  if(op=="cshake"){
+    data:=try input(a,vm,args,2);
+    custom:=try input(a,vm,args,3);
+    n:=integer(vm.valueAt(args,4),0);
+    fnName:=try input(a,vm,args,5);
+    shake:=CShake.new(name=="cshake128" ? .Shake128 : .Shake256,fnName.asBytes(),custom.asBytes());
+    shake.update(data.asBytes());
+    try out.pushRepeated(0,(usize)n);
+    shake.finishInto(out.asMutBytes());
+    ok=true;
+  }
+  if(op=="generate" || op=="import"){
+    data:=try input(a,vm,args,2);
+    priv:=op=="generate"||integer(vm.valueAt(args,3),0)==1;
+    curve:=try input(a,vm,args,4);
+    cp:=try curve.asCStr();
+    unsafe{
+      if(op=="generate"){
+        s.ctx=sys.EVP_PKEY_CTX_new_from_name(nullptr,(*u8)ptr,nullptr);
+        bits:=integer(vm.valueAt(args,3),0);
+        if(s.ctx==nullptr || sys.EVP_PKEY_keygen_init(s.ctx)<=0 ||
+           (bits>0 && sys.EVP_PKEY_CTX_set_rsa_keygen_bits(s.ctx,bits)<=0) ||
+           (curve.len()>0 && sys.EVP_PKEY_CTX_set_group_name(s.ctx,(*u8)cp)<=0) ||
+           sys.EVP_PKEY_keygen(s.ctx,&mut s.key)<=0)return fail(vm,"Key generation failed");
+      }else if(name=="ec"){
+        if(!(try ecImport(a,&mut s,(*u8)cp,&mut data,priv)))return fail(vm,"Invalid EC key");
+      }else{
+        make:=priv ? sys.EVP_PKEY_new_raw_private_key_ex : sys.EVP_PKEY_new_raw_public_key_ex;
+        s.key=make(nullptr,ptr,nullptr,data.asBytes().ptr,data.len());
+      }
+      if(s.key==nullptr)return fail(vm,"Key import failed");
+      ok=priv ? try privateDER(&mut out,s.key,false) : try appendDER(&mut out,s.key,sys.i2d_PUBKEY,false);
+    }
+  }else if(!ok && op!="argon"){
+    der:=try input(a,vm,args,2);
+    priv:=op=="privateEncrypt"||op=="privateDecrypt"||op=="decap"||op=="sign"||op=="private"||op=="publicFromPrivate";
+    s.key=readKey(&mut der,nullptr,priv);
+    if(s.key==nullptr)return fail(vm,"Invalid key");
+    data:=try input(a,vm,args,3);
+    if(op=="publicFromPrivate")ok=try appendDER(&mut out,s.key,sys.i2d_PUBKEY,false);
+    else if(op=="private"||op=="public")ok=try raw(&mut s,priv,integer(vm.valueAt(args,3),0)!=0,&mut out);
+    else if(op=="sign"||op=="verify"){ sign:=op=="sign";return signature(a,&mut s,vm,args,sign,ptr,&mut data,out,backing); }
+    else if(op=="encap"||op=="decap")ok=try kem(&mut s,op=="encap",&mut data,&mut out);
+    else ok=try rsa(&mut s,op,&mut data,integer(vm.valueAt(args,4),1),&mut out);
+  }
+  if(!ok)return fail(vm,"Operation failed");
+  return binary(vm,out,backing);
+}

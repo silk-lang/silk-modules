@@ -6,7 +6,7 @@ then `vel run` here. See [native prerequisites](../silkjs_native/) and
 version and creates and frees a TLS context.
 
 The [raw ABI](sys.vel) covers the pinned OpenSSL, provider, X.509 and TLS
-declarations. The [host](lib.vel) implements a smaller synchronous subset
+declarations. The [host](lib.vel) implements a synchronous subset
 of the SilkJS `__crypto` protocol. It accepts strings, JS byte arrays,
 ArrayBuffers and views and owns digest and HMAC handles until finalization,
 explicit close or provider destruction. When a destination object is
@@ -27,9 +27,19 @@ verification, SPKAC and PKCS #12 import. The [OpenSSL operations](certificates.v
 keep parsing, verification and key checks independent of the public, mutable
 JavaScript buffers. The caller owns JS certificate and key objects, and the
 provider releases temporary native objects at the end of each operation.
-Keys support unencrypted SPKI and PKCS #8 export and RSA JWK export.
-The full KeyObject, cipher and WebCrypto APIs and exact error messages remain
-open.
+The [provider operations](providers.vel) include key generation, signature
+verification, RSA encryption, ML-KEM, ML-DSA, Argon2, KMAC and cSHAKE.
+MACs and [ciphers](ciphers.vel) stream through per-VM OpenSSL contexts.
+The host releases these contexts on finalization, close or VM teardown.
+WebCrypto keys retain their usages and extractability when cloned or sent
+to another worker. The receiving realm reconstructs keys from internal
+records without calling replaceable JS export methods.
+
+Set `SILKJS_RUNTIME_TESTS` to the upstream runtime tests directory when
+running `sh silkjs_runtime/native_tests.sh` to include the public, provider,
+PQC encoding, modern WebCrypto and key-clone suites. Use Node 24 as the
+reference executable. The complete Node algorithm and encoding matrix and
+exact exception messages are still being compared.
 
 Run the [network suite](../silkjs_runtime/network_tests.sh) with a native
 executable and the upstream runtime tests directory for the OpenSSL-generated
