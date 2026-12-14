@@ -13,6 +13,14 @@ vel run --backend=direct
 vel run --backend=llvm -O3
 ```
 
+## Browser
+
+Run [the browser checks](browser/README.md) with `sh gpu/check_browser.sh`
+from the repository root. The Vel WebAssembly guest drives Chromium
+WebGPU through a JavaScript host. It checks the same six shader workloads
+and 4,096 compute outputs as the native suite, plus actual canvas pixels
+after resizing. Direct and LLVM both passed on Chromium with SwiftShader.
+
 ## Additional native targets
 
 On macOS arm64 or x86-64, run `sh gpu/prepare.sh` with Xcode command line
@@ -42,6 +50,6 @@ The suite also checks invalid shader diagnostics, stale handles, invalid ranges,
 
 The [extension suite](webgpu/tests) tests device feature negotiation, persistent caching, asynchronous pipeline compilation and invalid external memory and fence descriptors. On Linux run it from `gpu/webgpu/tests` with `vel run --target tests --backend=direct -O3` or `--backend=llvm`. The two-device Metal IOSurface check and the Windows D3D12 entry point have only been cross-compiled. The [WebAssembly host allocator](webgpu/README.md#webassembly-host-memory) has separate Node checks for both backends.
 
-The full pixel driver currently targets x86-64 Linux. Browser hosting and canvas surfaces, polling device creation, and complete Silk descriptor and diagnostics wrappers are still outstanding. The example uses SwiftShader for verification in this workspace. Throughput on physical GPUs and performance relative to Silk have not been established.
+The full native pixel driver currently targets x86-64 Linux. Native device creation still waits synchronously. Some higher-level Silk descriptor and diagnostic wrappers remain outstanding. The example uses SwiftShader for verification in this workspace. Throughput on physical GPUs and performance relative to Silk have not been established.
 
 The [benchmark package](bench) ports the five CPU workloads and provides an interleaved comparison against a local Silk release build. It checks the final storage bytes or every rendered channel before emitting a timing record.

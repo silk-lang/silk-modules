@@ -18,3 +18,9 @@ and fences, and native IOSurface operations on macOS. These extensions
 are outside the generated WebGPU schema. String-view arguments use
 addresses across the ABI boundary. Rebuild the library after changing
 the bridge or updating the pinned headers.
+
+For freestanding wasm32 builds the generator provides 202 `extern`
+functions using [the browser host](../../browser/). Pass record arguments
+by address as on the native bridge. Future results use the 64-bit ID.
+Use `--cfg wasmHostImports` when linking. Native dynamic loading and LP64
+layout checks are excluded from freestanding builds.

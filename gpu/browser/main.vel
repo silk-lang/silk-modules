@@ -1,0 +1,252 @@
+// Browser guest entry. Keep the explicit callback exports in this file.
+import gpu.webgpu.sys.lib as sys
+import gpu.browser.samples as samples { Sample }
+import gpu.browser.runtime as gpu { Reply }
+import gpu.webgpu.host_memory
+import loom.wasm.heap
+import std.wasm.memory
+
+export fn webgpu_alloc(size: usize) -> *u8 { return host_memory.hostAllocate(heap.allocator(),size); }
+export unsafe fn webgpu_free(ptr: *u8,size: usize) { host_memory.release(ptr,size); }
+
+// Callback IDs match the pinned schema. The JS driver only enters these
+// exports during ProcessEvents and WaitAny, never during promise settlement.
+export unsafe fn webgpu_callback_adapter(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,0,handle,data,len);
+}
+export unsafe fn webgpu_callback_device(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,0,handle,data,len);
+}
+export unsafe fn webgpu_callback_bufferMap(status: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,0,nullptr,data,len);
+}
+export unsafe fn webgpu_callback_popErrorScope(status: u32,kind: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,kind,nullptr,data,len);
+}
+export unsafe fn webgpu_callback_queueDone(status: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,0,nullptr,data,len);
+}
+export unsafe fn webgpu_callback_deviceLost(device: *const *void,reason: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,1,reason,device==nullptr ? nullptr : *device,data,len);
+}
+export unsafe fn webgpu_callback_uncapturedError(device: *const *void,kind: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,1,kind,device==nullptr ? nullptr : *device,data,len);
+}
+export unsafe fn webgpu_callback_compilation(status: u32,info: *const sys.WGPUCompilationInfo,user: *u8,extra: *u8) {
+  if (user == nullptr) return;
+  reply := (*Reply)user;
+  reply->count = info == nullptr ? 0 : info->messageCount;
+  if (reply->count == 0) { gpu.complete(user,status,0,nullptr,nullptr,0); return; }
+  first := info->messages;
+  reply->line = first->lineNum;
+  reply->column = first->linePos;
+  reply->offset = first->offset;
+  gpu.complete(user,status,first->kind,nullptr,first->message.data,first->message.length);
+}
+export unsafe fn webgpu_callback_computePipeline(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,0,handle,data,len);
+}
+export unsafe fn webgpu_callback_renderPipeline(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  gpu.complete(user,status,0,handle,data,len);
+}
+
+
+extern fn sample_output(kind: u32,data: *const u8,length: usize);
+
+enum Stage : u8 { Empty, Adapter, Device, Ready, Compiling, Drawing, Mapping, Complete, Failed }
+struct Session {
+  stage: Stage, instance: *void, adapter: *void, device: *void, queue: *void,
+  surface: *void, configured: bool, format: u32,
+  work: Sample, pending: u64, validation: u64, reply: Reply, scope: Reply, lost: Reply, error: Reply,
+}
+
+// One application session per module. The JS driver keeps the numeric token
+// until drop. Promise callbacks write only into these stable reply slots.
+static session: Session = {};
+static generation: u32 = 0;
+
+unsafe fn fail(s: *Session,r: *Reply) -> i32 {
+  if (s->stage != .Failed && r != nullptr && r->length != 0) {
+    sample_output(3,&r->message[0],r->length);
+  }
+  s->stage = .Failed;
+  return -1;
+}
+
+unsafe fn start() -> u32 {
+  if (session.stage != .Empty) return 0;
+  session.instance = sys.wgpuCreateInstance(nullptr);
+  if (session.instance == nullptr) return 0;
+  session.pending = gpu.adapter(session.instance,nullptr,&mut session.reply);
+  session.stage = .Adapter;
+  generation++;
+  if (generation == 0) generation++;
+  return generation;
+}
+
+unsafe fn advance(s: *Session) -> i32 {
+  sys.wgpuInstanceProcessEvents(s->instance);
+  if (s->lost.status != 0) return fail(s,&mut s->lost);
+  if (s->error.status != 0) return fail(s,&mut s->error);
+  if (s->stage == .Adapter) {
+    if (s->reply.status == 0) return 0;
+    s->pending = 0;
+    if (s->reply.status != sys.WGPURequestAdapterStatus_Success) return fail(s,&mut s->reply);
+    s->adapter = s->reply.handle;
+    s->pending = gpu.device(s->adapter,{},&mut s->reply,&mut s->lost,&mut s->error);
+    s->stage = .Device;
+    return 0;
+  }
+  if (s->stage == .Device) {
+    if (s->reply.status == 0) return 0;
+    s->pending = 0;
+    if (s->reply.status != sys.WGPURequestDeviceStatus_Success) return fail(s,&mut s->reply);
+    s->device = s->reply.handle;
+    s->queue = sys.wgpuDeviceGetQueue(s->device);
+    s->stage = .Ready;
+  }
+  if (s->stage == .Drawing) {
+    if (s->scope.status == 0 || s->reply.status == 0) return 0;
+    s->pending = 0;
+    s->validation = 0;
+    if (s->scope.kind != sys.WGPUErrorType_NoError || s->scope.status != sys.WGPUPopErrorScopeStatus_Success)
+      return fail(s,&mut s->scope);
+    if (s->reply.status != sys.WGPUQueueWorkDoneStatus_Success) return fail(s,&mut s->reply);
+    s->stage = .Complete;
+  }
+  if (s->stage == .Failed) return -1;
+  return 1;
+}
+
+unsafe fn close(s: *Session) -> i32 {
+  if (s->pending != 0) gpu.webgpu_cancel_future(s->pending);
+  if (s->validation != 0) gpu.webgpu_cancel_future(s->validation);
+  samples.release(&mut s->work);
+  if (s->surface != nullptr) {
+    if (s->configured) sys.wgpuSurfaceUnconfigure(s->surface);
+    sys.wgpuSurfaceRelease(s->surface);
+  }
+  if (s->queue != nullptr) sys.wgpuQueueRelease(s->queue);
+  if (s->device != nullptr) {
+    gpu.webgpu_cancel_device_callbacks(s->device);
+    sys.wgpuDeviceRelease(s->device);
+  }
+  if (s->adapter != nullptr) sys.wgpuAdapterRelease(s->adapter);
+  if (s->instance != nullptr) sys.wgpuInstanceRelease(s->instance);
+  blank: Session = {};
+  *s = blank;
+  return (i32)gpu.webgpu_live_handles();
+}
+
+unsafe fn drawCanvas(s: *Session,width: u32,height: u32) -> bool {
+  if (s->surface == nullptr) {
+    s->surface = gpu.surface(s->instance,"gpu-test",true);
+    if (s->surface == nullptr) return false;
+    caps: sys.WGPUSurfaceCapabilities = {};
+    if (sys.wgpuSurfaceGetCapabilities(s->surface,s->adapter,&mut caps) != sys.WGPUStatus_Success)
+      return false;
+    if (caps.formatCount > 0) s->format = caps.formats[0];
+    sys.wgpuSurfaceCapabilitiesFreeMembers(&caps);
+    if (s->format == 0) return false;
+  }
+  config: sys.WGPUSurfaceConfiguration = { .device=s->device,.format=s->format,
+    .usage=sys.WGPUTextureUsage_RenderAttachment,.width=width,.height=height,
+    .alphaMode=sys.WGPUCompositeAlphaMode_Opaque,.presentMode=sys.WGPUPresentMode_Fifo };
+  sys.wgpuSurfaceConfigure(s->surface,&config);
+  s->configured = true;
+  image: sys.WGPUSurfaceTexture = {};
+  sys.wgpuSurfaceGetCurrentTexture(s->surface,&mut image);
+  if (image.texture == nullptr) return false;
+  view := sys.wgpuTextureCreateView(image.texture,nullptr);
+  encoder := sys.wgpuDeviceCreateCommandEncoder(s->device,nullptr);
+  attachment: sys.WGPURenderPassColorAttachment = { .view=view,.depthSlice=0xffffffff,
+    .loadOp=sys.WGPULoadOp_Clear,.storeOp=sys.WGPUStoreOp_Store,.clearValue={0.25,0.5,0.75,1} };
+  desc: sys.WGPURenderPassDescriptor = { .colorAttachmentCount=1,.colorAttachments=&attachment };
+  pass := sys.wgpuCommandEncoderBeginRenderPass(encoder,&desc);
+  sys.wgpuRenderPassEncoderEnd(pass);
+  sys.wgpuRenderPassEncoderRelease(pass);
+  command := sys.wgpuCommandEncoderFinish(encoder,nullptr);
+  sys.wgpuQueueSubmit(s->queue,1,&command);
+  sys.wgpuCommandBufferRelease(command);
+  sys.wgpuCommandEncoderRelease(encoder);
+  sys.wgpuTextureViewRelease(view);
+  sys.wgpuTextureRelease(image.texture);
+  return sys.wgpuSurfacePresent(s->surface) == sys.WGPUStatus_Success;
+}
+
+export unsafe fn canvas_start() -> u32 { return start(); }
+export unsafe fn canvas_poll(token: u32,width: u32,height: u32) -> i32 {
+  if (session.stage == .Empty || token != generation || width == 0 || height == 0) return -1;
+  s := (*Session)&mut session;
+  status := advance(s);
+  if (status != 1) return status;
+  if (s->stage == .Complete) { s->stage = .Ready; return 1; }
+  sys.wgpuDevicePushErrorScope(s->device,sys.WGPUErrorFilter_Validation);
+  if (!drawCanvas(s,width,height)) return fail(s,nullptr);
+  s->pending = gpu.queueDone(s->queue,&mut s->reply);
+  s->validation = gpu.pop(s->device,&mut s->scope);
+  s->stage = .Drawing;
+  return 0;
+}
+export unsafe fn canvas_drop(token: u32) -> i32 {
+  if (session.stage == .Empty || token != generation) return -1;
+  return close(&mut session);
+}
+
+export unsafe fn sample_start(index: u32) -> u32 {
+  if (index >= 6) return 0;
+  token := start();
+  if (token != 0) session.work.index = (usize)index;
+  return token;
+}
+
+export unsafe fn sample_poll(token: u32) -> i32 {
+  if (session.stage == .Empty || token != generation) return -1;
+  s := (*Session)&mut session;
+  status := advance(s);
+  if (status != 1) return status;
+  work := (*Sample)&mut s->work;
+  if (s->stage == .Ready) {
+    sys.wgpuDevicePushErrorScope(s->device,sys.WGPUErrorFilter_Validation);
+    samples.compile(work,s->device);
+    s->stage = .Compiling;
+  }
+  if (s->stage == .Compiling) {
+    if (work->index != 0) {
+      if (work->info.status == 0 || work->render.status == 0) return 0;
+      if (work->info.status != sys.WGPUCompilationInfoRequestStatus_Success) return fail(s,&mut work->info);
+      if (work->render.status != sys.WGPUCreatePipelineAsyncStatus_Success) return fail(s,&mut work->render);
+      if (work->index == 4) {
+        if (work->compute.status == 0) return 0;
+        if (work->compute.status != sys.WGPUCreatePipelineAsyncStatus_Success) return fail(s,&mut work->compute);
+      }
+    }
+    samples.submit(work,s->device,s->queue);
+    s->pending = gpu.map(work->readback,sys.WGPUMapMode_Read,0,work->size,&mut s->reply);
+    s->validation = gpu.pop(s->device,&mut s->scope);
+    s->stage = .Mapping;
+    return 0;
+  }
+  if (s->stage == .Mapping) {
+    if (s->scope.status == 0 || s->reply.status == 0) return 0;
+    s->pending = 0;
+    s->validation = 0;
+    if (s->scope.kind != sys.WGPUErrorType_NoError || s->scope.status != sys.WGPUPopErrorScopeStatus_Success)
+      return fail(s,&mut s->scope);
+    if (s->reply.status != sys.WGPUMapAsyncStatus_Success) return fail(s,&mut s->reply);
+    data := sys.wgpuBufferGetConstMappedRange(work->readback,0,work->size);
+    if (data == nullptr) return fail(s,nullptr);
+    dimensions: [2]u32 = {64,64};
+    sample_output(0,(*const u8)&dimensions[0],8);
+    sample_output(1,data,16384);
+    if (work->index == 4) sample_output(2,data+16384,16384);
+    sys.wgpuBufferUnmap(work->readback);
+    s->stage = .Complete;
+  }
+  return 1;
+}
+
+export unsafe fn sample_drop(token: u32) -> i32 {
+  if (session.stage == .Empty || token != generation) return -1;
+  return close(&mut session);
+}
