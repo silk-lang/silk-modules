@@ -268,3 +268,24 @@ Use `index.path` with compiled sheets or `index.matchesSelector` directly.
 `index.changed` compares local selector inputs against the previous pass
 using the same link storage. A relational selector can still change
 because of an ancestor, sibling or descendant.
+
+## Compiled sheets
+
+Use `silkui.sheets.Sheets.make` with reusable slot storage. A sheet ID
+belongs to one root. Keep the encoded stylesheet bytes alive and immutable
+until replacement, removal or root closure. Invalid replacements preserve
+the installed sheet and revision. Use `serve` to install application
+assets before the first frame and `close` to release one root's slots.
+
+Apply host preferences to the current media, then call `sheets.cascade`
+for each element path in parent-first order. Pass inline declarations
+in `Inputs`. Use `sheets.collect` to retain inherited variables while
+processing that element's descendants. Supply fresh or reused storage for
+each depth. Project the cascade using `silkui.computed.resolve` with the
+computed parent, or `computed.initial()` for a root. Set the parent's
+`xHeight` from the measured font when available. It defaults to half an em.
+Use the normal computed parent for a starting-style pass as well.
+
+After the matching pass, call `computed.publish` to update layout only
+where computed geometry or layout properties changed. Use the resulting
+paint and transform values when building the scene.
