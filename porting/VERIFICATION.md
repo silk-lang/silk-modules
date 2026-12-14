@@ -107,3 +107,21 @@ left out of the implementation. Although it reduced isolated resolver CPU
 by about 13%, two same-core trials showed small increases in LLVM whole-job
 medians. The added binding and allocation-failure checks run against the
 unchanged resolver.
+
+## Native CLI process CPU time
+
+The earlier inspector build (`00dc528`, Vel `48a1fd7`) and the Fetch server
+build (`f9fab3e`, Vel `a7db2ce`) used `-O3 --cfg allocChecks`. Each cell
+is the median child user plus system CPU time in milliseconds over 31
+paired rounds on Linux x86-64. Rounds alternated execution order and used
+the median of three fresh processes per build with the same CPU affinity.
+
+| Expression or workload | Direct earlier | Direct later | LLVM earlier | LLVM later |
+| --- | ---: | ---: | ---: | ---: |
+| `1+1` | 12.540 | 7.690 | 11.099 | 7.275 |
+| `Buffer.from('hello')` | 13.128 | 7.997 | 10.880 | 6.620 |
+| 20,000 additions of a numeric object field | 16.061 | 11.176 | 13.636 | 9.368 |
+
+All measurements include startup, image decoding and shutdown. The
+compiler and runtime both changed. These comparisons cannot isolate the
+effect of a single patch or predict performance for a long-lived server.
