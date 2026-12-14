@@ -244,6 +244,13 @@ The VM uses pool indices for JS values. A host may run a tracing collection betw
 
 A collection traces the global object, completion and exception values, module namespaces and live bindings, closure environments, mapped arguments, captured iteration cells, accessors, prototypes, proxies, bound calls, shared backing stores and explicit roots. It releases unreachable objects including cycles, removes unreferenced dynamic strings and compacts frames and local cells. A closure conservatively retains other slots in the same activation. The heap method returns counts of allocated pool entries. Immediately after collection they are the corresponding live counts. Collection remains explicit. Synchronous code can still retain temporary allocations until control returns to the host.
 
+The [collector benchmark](gc_bench.vel) retains a cyclic graph of 80,000 objects through a single array root for 128 collections. It checks every edge afterward and verifies that dropping the root restores the baseline live count. The mark queue stores four-byte object IDs and consults the existing mark table for tags.
+
+```sh
+vel --root silkjs --backend=llvm -O3 -o build/silkjs-gc silkjs/gc_bench.vel
+build/silkjs-gc
+```
+
 ## Further execution coverage
 
 The VM implements registered symbols, captured per-iteration identifiers, bound functions, common inheritance and super calls, labeled loops, try/catch/finally, stable array sorting, concatenation and padding, property enumeration and descriptors. The [React driver](../silkjs_react/) exercises them on the upstream production bundle. Full derived-constructor checks, private brands across inheritance, symbol descriptors, per-iteration destructuring and all abrupt completion cases remain incomplete.
