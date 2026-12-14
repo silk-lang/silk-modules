@@ -61,7 +61,17 @@ The system keeps shape plans by font, script and direction. Equal input with the
 
 The default dictionary bundle covers Thai, Lao, Khmer and Myanmar. Set `--cfg ui_text_no_dictionary` to disable dictionary segmentation. The core Unicode line, script and bidi algorithms remain available.
 
-This port supports horizontal text. It uses simple case transforms for ASCII, Latin-1 and selected Greek and Cyrillic letters. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Per-worker cache merging, downloadable and dynamically activated font rules, synthetic faces, language-specific case mapping, vertical layout, automatic tree measurement and comparison against a live browser remain open.
+This port supports horizontal text. It uses simple case transforms for ASCII, Latin-1 and selected Greek and Cyrillic letters. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Synthetic faces, language-specific case mapping, vertical layout, automatic tree measurement and comparison against a live browser remain open.
+
+## Dynamic fonts and worker shaping
+
+Pass local font bytes to `system.fonts.set.addFont` or declare a `FaceRule` with a family, descriptor and optional Unicode ranges. The application supplies bytes and keeps them alive as long as any worker or parent uses the face. Registering a style does not request a download. During layout the first uncovered request for an eligible rule changes it to `Loading`. Drain IDs through `takeWanted`, then provide bytes through `load` or call `markFailed`. A failed active rule can `retry` with another source. Call `setActive` to change eligibility or cascade order, and register new styles after the set generation changes. Inactive and reactivated rules keep their loaded data.
+
+`collectShapeJobs` appends normalized input and byte spans for the paragraph. After collection, workers may call `fonts.shapePreparedReadOnly` with independent glyph scratch vectors and the same immutable font state. Commit the returned glyph slices through `insertPreparedShape` before laying out the paragraph. Treat each job and its byte buffer as a pair.
+
+For independent layouts, `forkForWorker` copies the registered styles, face metadata, completed glyph cache and rule state into the supplied worker allocator. The font data remains borrowed. A snapshot costs time and memory proportional to the retained cache, so batch several paragraphs per fork. Keep the parent styles, faces and previous cache keys intact until the workers finish. Call `mergeWorker` on the parent and apply the resulting key and shape maps through `paragraph.remap` before drawing. The parent deduplicates entries and pending face requests across workers.
+
+When `plainWords` is disabled, whole-run layout can reuse glyphs from existing lines and prefixes. Lookup analysis guards each split, including punctuation substitutions across spaces. `glyphs.taken` counts slices and `glyphs.continued` counts prefix reuses. Set `options.fullAnalysis` to run the full Unicode analysis even for simple Latin input.
 
 [Tests](text_tests.vel) adapt the original unit tests. The Amiri and M PLUS subsets and OFL notices in [fonts/fixtures](../fonts/fixtures/) come from [the upstream test fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/text/tests/fonts). Noto Sans and Roboto Flex use the shared [font fixtures](../fonts/fixtures/).
 
