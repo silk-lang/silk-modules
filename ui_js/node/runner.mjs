@@ -26,6 +26,11 @@ if (args.includes('--image')) {
 }
 
 registerHooks({
+  resolve(name,context,next) {
+    if (name==='@silkui/core/globals' && !args.includes('--npm-core'))
+      return {url:new URL('./window/globals.mjs',import.meta.url).href,shortCircuit:true};
+    return next(name,context);
+  },
   load(specifier,context,next) {
     if (specifier===url) return {
       format:'module',source:readFileSync(new URL(specifier)),shortCircuit:true,

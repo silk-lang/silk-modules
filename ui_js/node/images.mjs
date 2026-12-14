@@ -1,3 +1,4 @@
+import { ImageBitmap, createImageBitmap } from "./window/image-bitmap.mjs";
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { imageRequest } from './bridge.mjs';
@@ -34,12 +35,6 @@ async function fromUrl(src) {
   if (!response.ok) throw new Error('Image fetch failed: '+response.status);
   return response.arrayBuffer();
 }
-class ImageBitmap {
-  constructor(pixels) { this._pixels=pixels; }
-  get width() { return this._pixels?.width??0; }
-  get height() { return this._pixels?.height??0; }
-  close() { this._pixels=null; }
-}
 export function installImages(host) {
   const raw=host.imageDecode;
   host.imageDecode = view=>{
@@ -75,12 +70,5 @@ export function installImages(host) {
     });
   };
   globalThis.ImageBitmap=ImageBitmap;
-  globalThis.createImageBitmap=async source=>{
-    let image;
-    if (source instanceof Blob) image=await host.imageDecodeAsync(await source.arrayBuffer());
-    else if (source?.getContext && source._kind===5) image=source.getContext('2d').getImageData(0,0,source.width,source.height);
-    else image=source?._pixels ?? source;
-    if (!image?.data || !image.width || !image.height) throw new TypeError("Image is unavailable");
-    return new ImageBitmap({width:image.width,height:image.height,data:new Uint8ClampedArray(image.data)});
-  };
+  globalThis.createImageBitmap=createImageBitmap;
 }

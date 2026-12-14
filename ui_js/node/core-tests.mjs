@@ -9,11 +9,13 @@ const style = cssHost({});
 globalThis.__velUI = (op,...args) => op === "html" ? () => createHTML : style(op,...args);
 registerHooks({
   resolve(name,context,next) {
-    if (name === "../src/index.js") {
+    if (name === "../src/url.js") return {shortCircuit:true,url:"node:url"};
+    if (name === "../src/globals.js") return {shortCircuit:true,url:new URL("./window/globals.mjs",import.meta.url).href};
+    if (name === "../src/index.js" || name === "@silkui/core") {
       return {shortCircuit:true,url:new URL("../core.js",import.meta.url).href};
     }
     return next(name,context);
   }
 });
 const tests = resolve(process.argv[2] ?? "../modules","silk-ui/modules/js/packages/core/test");
-await import(pathToFileURL(resolve(tests,"ui.test.js")).href);
+await import(pathToFileURL(resolve(tests,(process.argv[3] ?? "ui")+".test.js")).href);

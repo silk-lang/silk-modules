@@ -9,7 +9,7 @@ import { imageRequest } from './bridge.mjs';
 export async function entryImage(url, requireHit) {
   const source = readFileSync(new URL(url));
   const resolve = name => {
-    if (name==='@silkui/core' || /^(node|file|data):/.test(name)) return name;
+    if (name==='@silkui/core' || name==='@silkui/core/globals' || /^(node|file|data):/.test(name)) return name;
     if (name.startsWith('.') || name.startsWith('/')) return new URL(name,url).href;
     const resolved = createRequire(url).resolve(name);
     return resolved===name ? name : pathToFileURL(resolved).href;
