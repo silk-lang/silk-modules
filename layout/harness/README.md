@@ -14,6 +14,9 @@ node check.mjs smoke
 node check.mjs fuzz-updates --first 1 --seeds 30 --keep copy
 node check.mjs bench --iterations 20 --json cold.json
 node check.mjs bench-updates --small --iterations 20 --keep in-place
+node check.mjs bench-updates --comparison --iterations 40
+node check.mjs bench-scenes --only article --iterations 40
+node check.mjs scene-updates --keep copy
 node check.mjs bench --iterations 20 --baseline cold.json --max-regression 5
 ```
 
@@ -131,10 +134,13 @@ source rectangles. The adapter supports fixed-width positioned paragraphs
 and simple block interruptions. Arbitrarily nested positioned content
 and oversized grid rows remain unsupported.
 
-Update steps can replace a viewport,
-replace a whole style or scroll offset via `set`, and apply structural `ops`
+Update steps can replace the viewport, change a whole style, scroll offset
+or text value via `set`, and apply structural `ops`
 named `insert`, `move`, `remove` and `destroy`. Structural edits repack the
 reachable tree. A detached subtree retains its IDs until destroyed.
+Use `{"set":[{"node":4,"text":"updated paragraph"}]}` to replace a
+text source. This rebuilds the affected document's line profiles before
+the next measurement. A text edit must reference a live text source.
 
 In-place updates keep layout caches. Copy mode snapshots computed nodes and
 their caches into separate storage before each compute. Fresh mode rebuilds
@@ -149,8 +155,16 @@ select the six grid workloads covering fixed, fractional and intrinsic
 columns, nested grids, auto-placement and a named-area shell. Update
 benchmarks exercise no change, style replacement, hide/show and viewport
 resize on those same trees. The `--small` flag skips the grid suite and
-the largest original workloads. The text-heavy upstream update scenes,
-compiler provisioning, PGO, spec harvesting, browser transport cache and
+the largest original workloads. Add `--comparison` to `bench-updates` to
+apply the upstream leaf and container padding edits and viewport sequence.
+
+`bench-scenes` runs the 23 upstream text update scenarios for cards, article,
+rows and grid. Use `--small` for smaller documents or `--only grid/text-grow`
+for one edit. The `scene-updates` check compares the first and final steps
+of every sequence to a cold run built independently from the fully edited
+source document. It checks 42 snapshots for each retention mode.
+
+Compiler provisioning, PGO, spec harvesting, browser transport cache and
 CI generation are outside this runner.
 
 ## Coverage
@@ -189,7 +203,8 @@ contribute to line fitting. Anonymous flex items can contain text, and
 a left float can constrain a following formatting context. The adapter accepts
 ASCII and directional marks, tabs, line breaks, text indentation, alignment
 and justification. Fixed inline-block leaves can participate in a text run.
-The adapter can wrap text around one absolutely positioned rectangle
+A left float between paragraphs can exclude its border and right margin
+from subsequent lines. The adapter can wrap text around one absolutely positioned rectangle
 using `wrapFlow` and isolate a subtree via `wrapThrough: none`.
 It resolves the exclusion position once against the unwrapped tree.
 The adapter matches all 25 upstream subgrid cases. A template can be the

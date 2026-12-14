@@ -300,6 +300,18 @@ function smoke() {
     tracks[998]=4;
     assert.equal(invoke(scene,true),null);
   }
+  const columnsOnly=doc(node(null,{display:'grid',gridAutoFlow:'column dense',gridAutoColumns:5,columnGap:1}),
+    ...Array.from({length:260},()=>node(0,{height:6})));
+  assert.deepEqual(invoke(columnsOnly).result.sources.at(-1).rects,[{x:1554,y:0,width:5,height:6}]);
+  const storyText={fonts,...doc(node(null,{width:60,fontKey:1}),node(0,{height:10}),
+    node(0,{float:'left',width:8,height:8,border:1,marginRight:5}),node(0,{fontKey:1}),
+    {parent:3,text:'ab cd ef gh ij'})};
+  assert.deepEqual(invoke(storyText).result.sources[4].rects,[
+    {x:15,y:10,width:40,height:10},{x:0,y:20,width:25,height:10}]);
+  for (const retain of ['copy','in-place','fresh']) {
+    const updates={iterations:1,retain,cycle:[{set:[{node:4,text:'new'}]}]};
+    assert.deepEqual(invoke({...storyText,updates}).result.sources[4].rects,[{x:15,y:10,width:15,height:10}]);
+  }
   const paragraph={fonts,...doc(node(null,{width:20,fontKey:1}),{parent:0,text:'ab '},
     {parent:0,text:'\n'},{parent:0,text:' cd'})};
   const lines=invoke(paragraph).result.sources;
@@ -325,6 +337,9 @@ function smoke() {
     doc(node(null),node(2)),doc(node(null,{display:'block inline'})),{...page,updates:{iterations:1,cycle:[]}},
     {...page,updates:{iterations:1,cycle:[{ops:[{op:'move',node:1,parent:1}]}]}}];
   for (const bad of invalid) assert.equal(invoke(bad,true),null);
+  for (const change of [{node:0,text:'not a text source'},{node:1,text:12}]) {
+    assert.equal(invoke({...paragraph,updates:{iterations:1,cycle:[{set:[change]}]}},true),null);
+  }
   const trial=invoke({...page,benchmark:{iterations:3}});
   assert.equal(trial.stats.layoutNs.length,3);
   assert.deepEqual(trial.result,invoke(page).result);
@@ -435,18 +450,42 @@ function fuzz() {
   }
   report(results);
 }
+// Materialize edits into an independent document to compare a warm
+// update against an actual one-shot layout. Check both the changed and
+// the restored tree, including the last width of the resize sequence.
+async function sceneUpdates() {
+  const {scenes,scene}=await import('./scenes.mjs');
+  const results={passed:[],unsupported:[],failures:[]};
+  for (const group of scenes) {
+    const {input,scenarios}=scene(group,args.includes('--small'));
+    for (const [id,cycle] of Object.entries(scenarios)) {
+      const name=group+'/'+id;
+      if (!name.includes(only)) continue;
+      const document=structuredClone(input);
+      for (const [i,step] of cycle.entries()) {
+        if (step.viewport) document.viewport=step.viewport;
+        for (const {node,...change} of step.set??[]) Object.assign(document.nodes[node],change);
+        if (!i||i===cycle.length-1) compare(results,name+'/'+(i+1),input,cycle.slice(0,i+1),invoke(document).result);
+      }
+    }
+  }
+  report(results);
+}
 async function bench(incremental) {
   const {names,workload,updates}=await import('./workloads.mjs');
+  const {scenes,scene,comparison}=await import('./scenes.mjs');
+  const stories=task==='bench-scenes';
   const results={};
   const reference=option('--baseline',null);
   const baseline=reference?JSON.parse(readFileSync(reference)):null;
   const limit=Number(option('--max-regression',5));
   assert.ok(Number.isInteger(iterations)&&iterations>0&&Number.isFinite(limit));
-  for (const workloadName of names) {
+  for (const workloadName of stories?scenes:names) {
     if (args.includes('--small')&&(workloadName.endsWith('0k')||workloadName.startsWith('grid-'))) continue;
     if (only && !workloadName.includes(only.split('/')[0])) continue;
-    const input=workload(workloadName);
-    const scenarios=incremental?updates(input):{cold:null};
+    const story=stories?scene(workloadName,args.includes('--small')):null;
+    const input=story?.input??workload(workloadName);
+    const scenarios=story?.scenarios??(incremental?(args.includes('--comparison')?comparison(input):updates(input)):{cold:null});
     for (const [scenario,cycle] of Object.entries(scenarios)) {
       const name=incremental?workloadName+'/'+scenario:workloadName;
       if (!name.includes(only)) continue;
@@ -524,6 +563,7 @@ if (task==='smoke') smoke();
 else if (task==='spec') spec();
 else if (task==='fixture-updates') fixtureUpdates();
 else if (task==='fuzz-updates') fuzz();
-else if (task==='bench'||task==='bench-updates') await bench(task==='bench-updates');
+else if (task==='scene-updates') await sceneUpdates();
+else if (task==='bench'||task==='bench-updates'||task==='bench-scenes') await bench(task!=='bench');
 else if (task==='chrome-diff') await chrome();
 else throw Error('Unknown command '+task);
