@@ -23,7 +23,12 @@ tags, commit IDs and npm SemVer selectors. The installer pins the selected
 commit in its archive URL. It can also read remote tarballs and local
 `file:` archives. Use `discoverFrom` to provide the project root, or `discover`
 for paths relative to the current directory. Local file references are
-accepted from project manifests only.
+accepted from project manifests only. Set each member’s `Manifest.directory`
+to its workspace-relative path before discovery and resolution. The CLI does
+this automatically. A `file:` directory is copied and checked against a digest
+of relative paths, executable flags and SHA-256 file hashes. Symlinks, Git
+history and nested node_modules directories are skipped. A `link:` directory
+is used in place and its bin commands are exposed without installing into it.
 
 Direct sources use the package name from the archive. The version key includes
 Silk's digest suffix. Different aliases of the same bytes share a graph node.
@@ -63,18 +68,28 @@ Pass the workspace directories relative to the project root in importer order, s
 
 Call `install(alloc, &cache, &mut client, &graph, project, paths, InstallOptions.new("linux", "x64", "glibc"))` with the actual host settings. For frozen installs pass `&lock.graph` and `lock.paths()`. The root and member directories must already exist. Use trusted workspace and cache directories, keep the cache outside `node_modules`, and serialize installations targeting the same project.
 
-Packages are staged in a private directory. The installer skips unreachable platform-specific packages, checks integrity, unpacks regular files and directories, then creates relative dependency links and executable `.bin` links. The default uncompressed size limit per archive is 256 MiB. Archive symlinks, unsafe paths and bundled `node_modules` are rejected. The virtual store uses `node_modules/.sjs/name@version/node_modules/name`. Existing `node_modules` directories without the Vel management marker are refused. Managed trees are replaced in full and manual edits inside them are lost. Publication uses a rename per workspace with best-effort rollback. A crash during publication can leave staging or backup directories.
+Packages are staged in a private directory. The installer skips unreachable platform-specific packages, checks integrity, unpacks regular files and directories, then creates relative dependency links and executable `.bin` links. The default uncompressed size limit per archive is 256 MiB. Archive symlinks, unsafe paths and bundled `node_modules` are rejected. The virtual store uses `node_modules/.sjs/name@version/node_modules/name`. Existing `node_modules` directories without the Vel management marker are refused. Matching package directories are reused after checking their recorded digest, outgoing links and build policy. Publication replaces the managed tree and can discard manual edits. Publication uses a rename per workspace with best-effort rollback. A crash during publication can leave staging or backup directories.
 
-The result counts installed package instances, dependency symlinks, command symlinks and skipped install scripts. No lifecycle scripts run. The offline tests use upstream registry documents, a real gzip archive, a cyclic scoped dependency, workspace links, lockfile fixtures and deliberate digest failures. They exercise cold, warm and frozen installation, stale package removal and preservation of the previous tree after failure.
+The result counts installed package instances, relinked packages, dependency symlinks, command symlinks and skipped install scripts. The low-level installer does not execute scripts. The offline tests use upstream registry documents, a real gzip archive, a cyclic scoped dependency, workspace links, lockfile fixtures and deliberate digest failures. They exercise cold, warm and frozen installation, stale package removal and preservation of the previous tree after failure.
 
 ## CLI integration
 
-The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `execute(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and runs project commands only on explicit run or exec. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
+The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `execute(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and launches commands with the caller’s permissions. Use only trusted projects. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
 
 The workspace loader recognizes array and object workspaces, component globs with `*` and `?`, simple `**` patterns and exclusions. It skips symbolic-link directories, node_modules and .git. The manifest editor preserves unrelated JSON source, edits production, development and optional dependency properties and removes emptied groups. It resolves and installs before publishing manifest edits. Each file is replaced atomically. A filesystem failure after installation can leave the lockfile, manifest and installed tree out of sync.
 
 `installSelected` accepts the same parameters as `install` plus a boolean slice in importer order. Empty selects every member. A filtered install still resolves the entire lockfile, links only selected members, and keeps existing virtual-store entries for unselected consumers. The next unfiltered install removes obsolete store entries.
 
+Install commands run the project’s preinstall, install, postinstall and prepare
+hooks in dependency order, finishing with the root. Dependency builds require
+an explicit true rule in the root manifest’s `allowBuilds`. Version-specific
+rules override package-wide rules. A successful build writes a `.built`
+marker. Failed scripts propagate their exit status and a subsequent install
+starts incomplete builds from clean files. Pass `--ignore-scripts` or set
+`ignore-scripts=true` in .npmrc to disable both project and dependency hooks.
+Run [local source checks](local_tests.sh) and [lifecycle checks](lifecycle_tests.sh)
+with Bash, passing the absolute path to the SilkJS executable.
+
 ## Remaining scope
 
-Local directories, external links, dlx, install lifecycle commands and build approval enforcement remain outside the port. The CLI lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives and installation re-extracts them each time. Upstream parallel acquisition, shared extracted files and incremental relinking remain unported. Live registry performance and comparative installation timings have not been verified.
+The CLI still lacks dlx and isolated repository preparation with development dependencies and a reusable build cache. It also lacks full glob syntax, npm authentication and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Requests are serial. The cache stores verified compressed archives. Parallel acquisition and sharing extracted files between projects remain unported. Live registry performance and comparative installation timings have not been verified.
