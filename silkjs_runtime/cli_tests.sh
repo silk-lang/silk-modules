@@ -115,7 +115,13 @@ for backend in direct llvm; do
       while IFS= read -r name; do
         script="$SILKJS_TESTS/silkjs/$name"
         node -e "globalThis.print=console.log;require('node:vm').runInThisContext(require('node:fs').readFileSync(process.argv[1],'utf8'))" "$script" > "$work/expected"
-        "$exe" "$script" > "$work/actual"
+        # The 63,250-case number conversion workload exceeds the default
+        # application instruction budget. Keep the default on all other scripts.
+        if [[ "$name" == number_shortest_text.js ]]; then
+          "$exe" --max-steps 100000000 "$script" > "$work/actual"
+        else
+          "$exe" "$script" > "$work/actual"
+        fi
         cmp "$work/expected" "$work/actual" || { echo "Mismatch on $name" >&2; exit 1; }
         count=$((count+1))
       done < <(cat ../silkjs/runtime-fixtures.txt host-fixtures.txt)

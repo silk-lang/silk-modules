@@ -289,6 +289,7 @@ pub owned struct VM {
   arrayIteratorPrototype: u32,
   stringPrototype: u32,
   numberPrototype: u32,
+  booleanPrototype: u32,
   // Native accessor handle, not a heap reference. It survives updates
   // to the descriptor, including deletion and explicit restoration.
   typedLengthGetter: u32,
@@ -1961,6 +1962,7 @@ fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
       vm.objects.asMutSlice()[proto.id].kind = BOX_KIND;
       try vm.attachElements(proto.id);
       try vm.add(proto,initial);
+      if (initial.tag == .Boolean) vm.booleanPrototype = proto.id+1;
       if (initial.tag == .Number) {
         vm.numberPrototype = proto.id+1;
         for (i: usize = 1; i <= 12; i++) {
@@ -3170,13 +3172,16 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
   cursor := obj;
   // Lazily expose prototype identity on a first primitive lookup. The
   // pristine built-in method paths below still avoid allocating tables.
-  if (((obj.tag == .String && vm.stringPrototype == 0) || (obj.tag == .Number && vm.numberPrototype == 0)) &&
+  if (((obj.tag == .String && vm.stringPrototype == 0) || (obj.tag == .Number && vm.numberPrototype == 0) ||
+       (obj.tag == .Boolean && vm.booleanPrototype == 0)) &&
       key.tag == .String && (vm.name(key,"constructor") || vm.name(key,"__proto__")))
     cursor = try prototypeOf(vm,obj);
   if (obj.tag == .String && vm.stringPrototype != 0)
     cursor = item(.Object,vm.stringPrototype-1);
   if (obj.tag == .Number && vm.numberPrototype != 0)
     cursor = item(.Object,vm.numberPrototype-1);
+  if (obj.tag == .Boolean && vm.booleanPrototype != 0)
+    cursor = item(.Object,vm.booleanPrototype-1);
   if (obj.tag == .Native && (vm.name(obj,"Date") || vm.name(obj,"Intl") || vm.name(obj,"RegExp") || vm.name(obj,"Atomics") || vm.name(obj,"Proxy") ||
       (key.tag == .Symbol && (vm.name(obj,"Math") || vm.name(obj,"JSON"))) || (key.tag == .String && vm.name(key,"prototype") &&
       named(vm.program.strings.text(obj.id),"Array Boolean String Number Symbol BigInt RegExp Error EvalError URIError TypeError ReferenceError SyntaxError RangeError Intl.NumberFormat Intl.DateTimeFormat Intl.Collator Intl.PluralRules Intl.Segmenter")))) cursor = try nativeProperties(vm,obj);
@@ -6247,6 +6252,8 @@ fn superField(vm: &mut VM, target: Value, key: Value, receiver: Value,
   return .Ok(result);
 }
 
+fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>;
+
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
@@ -7150,6 +7157,15 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
     } else if (op == Op.Await) {
       value := vm.pop();
       out = try awaited(vm,value);
+    } else if (op == Op.Using && mode == 1) {
+      if (vm.handlers.len() <= handlerBase) return .Ok(vm.fail(.Invalid));
+      scope := vm.handlers.asSlice()[vm.handlers.len()-1];
+      if (scope.action == .Throw) {
+        vm.thrown = scope.value;
+        vm.fault = .Exception;
+      }
+      try finishResources(vm,resourceBase+scope.resources);
+      if (vm.fault == .None) continue;
     } else if (op == Op.Using) {
       value := vm.peek(0);
       if (nullish(value)) continue;
@@ -7208,7 +7224,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       if ((mode & 132) == 0) pc += x;
       if (vm.fault == .None) continue;
     } else if (op == Op.Catch) {
-      handler: Handler = { .pc = x, .height = vm.stack.len(), .start = pc, .end = y, .action = Op.Finally };
+      handler: Handler = { .pc = x, .height = vm.stack.len(), .resources = vm.resources.len()-resourceBase, .start = pc, .end = y, .action = Op.Finally };
       try vm.handlers.push(handler);
       continue;
     } else if (op == Op.Finally) {
@@ -11361,21 +11377,26 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
   while (vm.resources.len() > resourceBase && vm.fault != .Limit && vm.fault != .Unsupported && vm.fault != .Invalid && vm.fault != .Terminated) {
     resource := match vm.resources.pop() { .Some(r) => r, .None => { break; }, };
     if (resource.iteratorHeight != 0) { try closeIterator(vm, resource.obj, resource.mode); continue; }
-    fault := vm.fault;
-    trace: SavedTrace={};
-    if (fault!=.None) saveTrace(vm,&mut trace);
-    thrown := vm.thrown;
-    message := vm.message;
-    vm.fault = .None;
-    vm.thrown = undefined();
-    vm.message = undefined();
+    // A disposal error suppresses the previous abrupt completion. Each
+    // subsequent failure wraps the preceding one, including thrown primitives.
+    pending := vm.fault != .None;
+    prior := pending ? try takeException(vm) : undefined();
     base := vm.stack.len();
-    try invoke(vm, resource.dispose, resource.obj, base, 0, false);
-    if (vm.fault == .None) {
-      vm.fault = fault;
-      if (fault!=.None) restoreTrace(vm,&trace);
-      vm.thrown = thrown;
-      vm.message = message;
+    try vm.stack.push(resource.obj);
+    if (pending) try vm.stack.push(prior);
+    args := vm.stack.len();
+    try invoke(vm, resource.dispose, resource.obj, args, 0, false);
+    vm.stack.truncate(base);
+    if (pending && vm.fault == .None) vm.raise(prior);
+    else if (pending && vm.fault != .Limit && vm.fault != .Unsupported && vm.fault != .Invalid && vm.fault != .Terminated) {
+      failure := try takeException(vm);
+      combined := try vm.allocateError("SuppressedError");
+      key := try vm.string("error");
+      try intrinsicField(vm,combined,key,failure,HIDDEN);
+      key = try vm.string("suppressed");
+      try intrinsicField(vm,combined,key,prior,HIDDEN);
+      try captureStack(vm,combined,"SuppressedError",undefined(),false);
+      vm.raise(combined);
     }
   }
   return .Ok(true);
