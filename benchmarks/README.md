@@ -342,3 +342,7 @@ For reversal the middle half of the samples crossed zero on both backends. The t
 ## Mixed text and combining marks
 
 For mixed text, the general shaper now reuses nominal ASCII glyph IDs and classes from the face plan. Substitution and positioning still run on the entire buffer. Compared with the implementation at 51e895c, the 31 paired CPU medians for the marks workload fell by 8.5% Direct and 18.0% LLVM. The ligature workload changed by +1.7% and −3.5% respectively, with both interquartile ranges crossing zero. Each run checked the expected glyph checksum and total advance. This comparison used Vel 4115144 at `-O3` on logical CPU 2.
+
+## Resolving contextual colors
+
+[The color program](color_program.vel) resolves a nested sRGB mix against 8,192 changing RGBA inputs. It compares a prepared expression with calling `parseColorWithCurrent` for every element. In 15 alternating runs on logical CPU 2 at `-O3`, median elapsed time fell from 9.71 to 1.28 ms Direct and 7.07 to 0.48 ms LLVM. All four results had the same weighted sum of 67,425,919,496,210,496. The prepared timing excludes the initial compile. This measures repeated use of one expression.
