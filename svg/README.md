@@ -73,6 +73,8 @@ sample the virtual expansion without allocating a larger bitmap.
 rasterizer separately from the native f64 SVG scanline path.
 
 Use `svg.record(a, source, width, height, faces)` to create an owned [display list](display.vel). It stores device-space edges, resolved paints and layer operations. Source bytes and face data can be released after recording. Keep the allocator alive until the list is dropped. Call `list.execute(pixels)` to clear and replay a full buffer, `executeRange(start, end, pixels)` to composite a balanced command range or `hitTest(x, y)` for the topmost recorded element. Recording accepts up to 2²⁶ viewport pixels and 2²⁶ retained image pixels.
+Use [executor.validate](executor.vel) before lowering a retained command stream. The preflight checks child-first references, layer and mask balance, filter-image ordering, depth and live surfaces without allocating buffers. To embed a device-space child picture of the same size, call `list.embed(cmd, .Some(&picture))`. It snapshots the child once and rejects the 64th level before allocating pixels. Passing `.None` creates a transparent slot.
+
 
 The standalone [GPU adapter](gpu/) lowers this list to a WebGPU scene. The [graphics host](../gfx/svg/) adds cached textures, retained documents, in-memory image resources, animation sampling and affine mesh extrusion.
 
