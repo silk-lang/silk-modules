@@ -201,3 +201,11 @@ Set `MatchContext.shadowHost` to the active host. Pass the entire root-to-node
 path, including enclosing hosts. Ordinary combinators stop at the current host.
 `:host()` evaluates the host in its containing tree and `:host-context()`
 can also visit ancestors. Both share the caller's work budget.
+
+The media-aware cascade and compiled sheet support `@scope`, including
+`to (...)` limits, bare declarations, nesting and `:scope`. Scope
+proximity breaks equal-specificity ties before source order. Inspect these
+values through `Cascade.priorityAt`. For compiled sheets, set
+`Conditions.target` and `targetStates` to resolve individual generated boxes
+and host parts separately from their origin. `CompiledSheet.sharing()`
+combines positional sharing bounds over the rule tree.
