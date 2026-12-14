@@ -28,6 +28,7 @@ node check.mjs spec --only block-box
 node check.mjs chrome-diff --only block-box
 node check.mjs spec --json spec.json
 node check.mjs chrome-diff --json browser.json
+node check.mjs chrome-diff --upstream-font --json upstream-browser.json
 ```
 
 Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
@@ -37,6 +38,14 @@ inputs the runner enables browser scrollbars and independently measures the
 browser's default and thin thicknesses. Grid Lanes cases use a separate
 Chromium instance with `--enable-experimental-web-platform-features`.
 Browsers without support for the display value skip those cases.
+
+Plain `chrome-diff` retains the browser's ambient font and normal line height.
+The optional `--upstream-font` mode follows
+`modules/lib/css/modules/layout/browser/observe-dom.js` by setting the
+body's font size and line height to zero. For Grid Lanes it supplies one
+em of the selected font as the tie threshold to both engines. That is
+zero when the document has no font key. Explicit lane thresholds are
+preserved. Both modes compare the same geometry with the same precision.
 Spec tests use the host metrics in
 the fixture. The spec runner checks the
 expected fields, including nested arrays. Both use a tolerance of 0.02 CSS px.
@@ -143,12 +152,14 @@ cache, and CI generation are outside this runner.
 
 ## Coverage
 
-The current native adapter accepts 961 of 1,027 upstream spec and browser inputs.
-All 961 restore the same geometry after a hide, viewport change, restore and
+The current native adapter accepts 990 of 1,027 upstream spec and browser inputs.
+All 990 restore the same geometry after a hide, viewport change, restore and
 resize cycle. All 202 spec inputs containing a fragmentation descriptor match.
-Of the 710 spec cases, 663 match and 47 are
-unsupported. Live Chromium comparisons match 297 of 317 fixtures, differ for
-one and exclude 19. For `grid-absolute-static-fixed-content`, the same input
+Of the 710 spec cases, 677 match and 33 are
+unsupported. The original Chromium comparison matches 300 of 317 fixtures,
+differs for 13 and excludes four. Twelve differences involve non-atomic
+inline geometry with the ambient browser font. The upstream font mode
+matches 312, differs for one and excludes four. For `grid-absolute-static-fixed-content`, the same input
 expects x = 120 in the spec fixture and x = 100 in Chromium. The engine
 uses the grid content box as specified by the spec fixture. Browser runs
 represent fixed, unbreakable measurements with atomic inline boxes.
@@ -177,6 +188,11 @@ A text run accepts one fixed float on each side. Its outline can be a
 rectangle, circle, ellipse, polygon, uniformly rounded box or inset, or
 an image with opaque row spans. The adapter approximates continuous
 outlines at one row per CSS pixel and supports nonnegative shape margins.
+Non-atomic inline boxes support atomic children, empty edge ownership,
+cloned and sliced decoration, nested relative offsets, and block
+interruptions. Consecutive blocks share a continuation and collapse
+adjoining margins. The first and last inline edges supply the containing
+block for positioned children.
 Simple inline containers support positioned inline anchors, explicit
 insets and safe static alignment for fixed-size leaves.
 The source `rects` array reports separate line fragments. The box and

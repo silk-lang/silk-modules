@@ -42,7 +42,13 @@ export async function readBoxes(input) {
     return '';
   }
   document.body.replaceChildren();
+  // Match the upstream observer's zero-font default. A missing fontKey
+  // produces no ambient ascent, descent or leading on empty inlines.
   document.body.style.cssText='margin:0;display:flow-root';
+  if (input.upstreamFont) {
+    document.body.style.fontSize='0';
+    document.body.style.lineHeight='0';
+  }
   document.documentElement.style.overflow='hidden';
   let root=document.body;
   if (input.fragmentation) {
@@ -113,6 +119,11 @@ export async function readBoxes(input) {
       }
     }
     for (const [name,v] of Object.entries(n.style)) {
+      if (name==='itemTolerance' && input.upstreamFont) {
+        el.style.setProperty('flow-tolerance',value(v));
+        if (!el.style.getPropertyValue('flow-tolerance')) return null;
+        continue;
+      }
       if (name.endsWith('Safety')||name==='replaced'||name==='aspectRatioAuto') continue;
       if (name==='shapeOutside') {
         const a=v.values?.map(k=>value(k))||[];

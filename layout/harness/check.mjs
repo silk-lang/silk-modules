@@ -107,6 +107,14 @@ function smoke() {
   const toggle=[{set:[{node:1,style:{display:'block'}}]},{set:[{node:1,style:promoted.nodes[1].style}]}];
   for (const retain of ['copy','fresh','in-place'])
     assert.deepEqual(invoke({...promoted,updates:{retain,iterations:2,cycle:toggle}}).result,boxes);
+  const interrupted=invoke(doc(node(null,{width:120}),node(0,{display:'inline'}),
+    node(1,{display:'inline-block',width:17,height:9}),node(1,{width:44,height:20}),
+    node(1,{display:'inline-block',width:27,height:11}))).result;
+  assert.deepEqual(interrupted.sources[1].rects,[{x:0,y:9,width:17,height:0},
+    {x:0,y:9,width:120,height:20},{x:0,y:40,width:27,height:0}]);
+  const clones=invoke(doc(node(null,{width:70}),node(0,{display:'inline',padding:2,border:1,boxDecorationBreak:'clone'}),
+    node(1,{display:'inline-block',width:33,height:9}),node(1,{display:'inline-block',width:33,height:9}))).result;
+  assert.deepEqual(clones.sources[1].rects,[{x:0,y:6,width:39,height:6},{x:0,y:15,width:39,height:6}]);
   const columns={kind:'column',frames:[{x:0,y:0,width:100,height:40}],repeatStep:{x:100,y:0}};
   const inherited=invoke(doc(node(null,{display:'grid',gridTemplateColumns:[30,40,50],
       gridTemplateRows:[16],columnGap:4}),
@@ -362,7 +370,19 @@ async function bench(incremental) {
   if (json) writeFileSync(json,JSON.stringify(results,null,2)+'\n');
 }
 
+// The upstream observer uses a zero-size ambient font. Grid lanes use
+// one em of the element's selected font as their tie threshold. Supply
+// this used value explicitly to both engines in that observer mode.
+function withFontMetrics(input) {
+  return {...input,nodes:input.nodes.map(node=>{
+    const style=node.style;
+    if (!style?.display?.endsWith('grid-lanes')||style.itemTolerance!==undefined) return node;
+    const em=input.fonts?.[(style.fontKey??0)-1]?.fontSize??0;
+    return {...node,style:{...style,itemTolerance:em}};
+  })};
+}
 async function chrome() {
+  const upstreamFont=args.includes('--upstream-font');
   const {readBoxes,openBrowser,scrollbarMetrics}=await import('./browser.mjs');
   const path=option('--chrome',process.env.CHROMIUM);
   const browser=await openBrowser(path);
@@ -370,7 +390,8 @@ async function chrome() {
   const results={passed:[],unsupported:[],failures:[]};
   try {
     const normal=await browser.newPage();
-    for (const {name,input} of fixtures('chrome')) {
+    for (const {name,input:original} of fixtures('chrome')) {
+      const input=upstreamFont?withFontMetrics(original):original;
       if (input.scrollbars&&!classic) {
         classic=await openBrowser(path,true);
         classicPage=await classic.newPage();
@@ -385,7 +406,7 @@ async function chrome() {
       const response=invoke(input.scrollbars?{...input,scrollbars:metrics}:input,true);
       if (!response) {results.unsupported.push(name);continue;}
       await page.setViewportSize(input.viewport);
-      const boxes=await page.evaluate(readBoxes,input);
+      const boxes=await page.evaluate(readBoxes,upstreamFont?{...input,upstreamFont}:input);
       if (!boxes) {results.unsupported.push(name);continue;}
       const fail=mismatch(boxes,response.result.sources,'sources');
       if (fail) results.failures.push({name,...fail});
