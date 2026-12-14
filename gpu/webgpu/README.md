@@ -109,7 +109,9 @@ Call `resolveQuerySet` into a QueryResolve buffer with a 256-byte-aligned offset
 
 ## Native surfaces
 
-Use the unsafe `xlibSurface`, `waylandSurface`, `metalSurface` or `win32Surface` constructor with live platform objects. Keep the platform connection and the presentation target alive until the WebGPU device has dropped. For example, Vulkan can detach X11 shared-memory buffers during device shutdown, even after `unconfigureSurface` and release of the surface handle.
+For adapter selection on a specific window, call `DeviceRequest.startForSurface(a,path,adapterOptions,target)` in an unsafe block. `NativeSurface` accepts Xlib, Wayland, Win32 and Metal targets. After `finish()`, get the original handle from `device.compatibleSurface()`. This surface is the first retained resource. Save a mark before allocating frame resources and reset to that mark to keep the surface. Resetting to zero permanently invalidates the handle.
+
+To create another surface on an existing device, use the unsafe `xlibSurface`, `waylandSurface`, `metalSurface` or `win32Surface` constructor with live platform objects. Keep the platform connection and the presentation target alive until the WebGPU device has dropped. For example, Vulkan can detach X11 shared-memory buffers during device shutdown, even after `unconfigureSurface` and release of the surface handle.
 
 `surfaceCapabilities(surface)` returns a snapshot of supported formats, usage flags and presentation and alpha modes. Use `configureSurfaceWith` for explicit selection including view formats. `resizeSurface` preserves these settings and rejects zero extents without changing the saved configuration. `currentTexture` exposes the suboptimal presentation flag alongside the texture handle.
 
@@ -123,7 +125,7 @@ Use `mapAsync(buffer, mode, offset, size)` for a nonempty MapRead or MapWrite ra
 
 For other native window systems, `waylandSurface(display,surface)`,
 `metalSurface(layer)` and `win32Surface(hwnd,instance)` accept borrowed
-host handles. Keep these objects alive until the GPU surface is released.
+host handles. Keep these objects alive through device shutdown.
 [The optional window demo](../../window/bridge/README.md) shows dispatch
 based on the native surface kind. Only Xlib presentation has been exercised.
 
