@@ -137,9 +137,25 @@ wheel stream can aim early, while ordinary wheel steps wait 120 ms.
 `runtime.scrolling.request` returns the request ID for a script scroll.
 The latest request per port can be queried with `result`. Auto uses the
 cascaded `scroll-behavior`. Wheel input interrupts pending smooth motion.
-Offsets and hit testing update without relayout. The controller assumes
-horizontal writing for the logical axes and uses the tree's current box
-geometry. Virtual lists retain their separate index-based controller.
+Offsets and hit testing update without relayout. Scroll snapping uses the
+tree's current box geometry and horizontal writing for logical snap axes.
+Virtual lists retain their separate index-based controller.
+
+[CSSOM View](cssom_view.vel) exposes client and scroll extents and
+unscrolled layout offsets relative to the nearest positioned ancestor.
+Call `scrollIntoView` or `scrollIntoViewIfNeeded` with the same motion
+controller to align nested scrollports. Both accept physical scroll
+padding and margins, writing mode, direction and nearest-container
+selection. Request IDs are returned innermost first. For smooth motion,
+the outer alignment uses each inner port's final snapped destination.
+
+[Layout observers](observers.vel) operate on a live tree or cached
+geometry. Register ascending thresholds after configuring an intersection
+observer. For resize registrations, kinds 1, 2 and 3 select content,
+border and device-pixel content sizes. Call `update` after layout or when
+`pending` is true. It appends only changed entries to a reusable buffer.
+The [script adapter](../ui_js/observations.vel) shows how to project
+visual bounds independently of resize measurements.
 
 Scroll anchoring runs on layout updates, using the first eligible child
 visible in the scrollport before relayout. Explicit scroll requests take
