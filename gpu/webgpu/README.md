@@ -60,3 +60,19 @@ Command encoders now expose `clearBuffer` for aligned CopyDst ranges. Command, r
 Use `startRenderPipeline(shader, options)` or `startComputePipeline(shader, entry)` to compile while the device continues accepting work. Rebuild the Dawn bridge with `sh gpu/prepare.sh` from the repository root when upgrading. Each request owns a stable callback destination. The source shader can be released immediately after submission.
 
 Call `pollPipeline(request)` to check completion without waiting, or `waitPipeline(request)` to block. Then call `finishPipeline(request)` to consume the result, including validation failures. The returned handle belongs to the resource stack. Use `message()` for compiler diagnostics. A request can instead supply multiple references with `acquirePipeline(request)` across resource resets. Release such a request with `releasePipeline(request)`. Releasing before completion invalidates the request immediately. The device drains abandoned callbacks on subsequent submissions and on teardown.
+
+## WebAssembly host memory
+
+The standalone [host allocator](host_memory.vel) accepts a durable Vel
+allocator and returns aligned storage for WebGPU records or mapped bytes.
+The trailing allocator record allows the guest to release the original
+block from a pointer and its exact byte count. Release only after all
+callbacks and JavaScript views are done with the payload. On failure,
+`hostAllocate` returns the null pointer.
+
+[The example exports](../host_tests.vel) use the same `webgpu_alloc` and
+`webgpu_free` names as the Silk host. In a guest application use your
+own allocator in place of the test heap. Run `sh gpu/check_host.sh` from
+the repository root with Vel, wasm-ld and Node on PATH. It tests both
+wasm32 backends for alignment, independent payloads, zero-sized requests,
+overflow, allocation failures and storage reuse.
