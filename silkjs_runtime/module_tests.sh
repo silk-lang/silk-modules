@@ -8,3 +8,4 @@ tests=${2:-../../modules/silkjs/modules/runtime/tests}
 "$cli" "$tests/startup-modules-smoke.cjs"
 node "$tests/module-resolution-controls-smoke.cjs" "$cli"
 node "$tests/preloads-smoke.cjs" "$cli"
+node "$tests/module-hooks-smoke.cjs" "$cli"
