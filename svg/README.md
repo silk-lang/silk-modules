@@ -170,7 +170,9 @@ vel task render svg both
 
 [Image workloads](bench_images.vel) generate 22 SVG files across nested viewports, sampling, orientation, grayscale PNG and baseline JPEG. Native JPEG generation requires `cjpeg`. Tests supply a deterministic valid JPEG through the runner interface.
 
-After `vel task svg install-lexbor`, run `vel task svg corpus both` to check the corpus tools using local fixtures. [Corpus validation](corpus.vel) compares straight-alpha RGBA, including RGB under transparent pixels. Lexbor 2.5 supplies HTML tree construction and strict XML byte decoding.
+After `vel task svg install-lexbor`, run `vel task svg corpus both` to check the corpus tools using local fixtures. [Corpus validation](corpus.vel) compares straight-alpha RGBA, including RGB under transparent pixels. Lexbor 2.5 supplies HTML tree construction and strict XML byte decoding. The archive checks link libarchive 13 on Linux or the system libarchive on macOS.
+
+[Reference runs](corpus_runner.vel) check complete own-fixture manifests, renderer exits, malformed rejection contracts and the combination of alternative equalities with every inequality. Pass `validateOnly` to skip renderer calls and count no pixel passes. [Specification downloads](corpus_download.vel) require explicit whole-catalog updates to change pins. [Suite caches](corpus_suites.vel) stage content in a fresh directory, verify download hashes, compare the pinned inventory with the receipt and rehash extracted resources before reuse. Tests use a local provider and temporary fixtures only.
 
 ## Sources
 
