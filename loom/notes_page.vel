@@ -1,0 +1,227 @@
+// Display rows and logical editor positions both use UTF-8 byte offsets.
+// Reflow resumes from the first changed row. Scrolling only shapes visible rows.
+import loom.native_text { Canvas }
+import loom.tree { Failure, allocated }
+import loom.notes { Application, EDITOR, words }
+import silkui { Tree }
+import window { Event }
+import fonts
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+
+struct Row { first: usize, end: usize }
+
+pub owned struct Page {
+  rows: Vec<Row>,
+  cache: ByteBuf,
+  countLabel: ByteBuf,
+  counted: u64,
+  width: i32,
+  height: i32,
+  pub offset: usize,
+  pub dragging: bool,
+  lastCaret: usize,
+  version: u64,
+}
+
+impl Page {
+  pub fn make(a: AllocRef) -> Self {
+    p: Self = { .rows = Vec<Row>.new(a), .cache = ByteBuf.new(a), .countLabel = ByteBuf.new(a), .lastCaret = ~(usize)0 };
+    return p;
+  }
+  pub fn wordLabel(self: &mut Self, text: str, version: u64) -> Result<str, Failure> {
+    if (self.counted != version || self.countLabel.isEmpty()) {
+      n := words(text);
+      self.countLabel.clear();
+      try allocated<bool>(self.countLabel.pushU64((u64)n));
+      try allocated<bool>(self.countLabel.pushStr(n == 1 ? " word" : " words"));
+      self.counted = version;
+    }
+    return .Ok(self.countLabel.asStr());
+  }
+  pub fn count(self: &Self) -> usize { return self.rows.len(); }
+  fn visible(self: &Self) -> usize { return self.height > 32 ? (usize)((self.height - 10) / 22) : 1; }
+  fn maxOffset(self: &Self) -> usize { return self.rows.len() > self.visible() ? self.rows.len() - self.visible() : 0; }
+
+  fn index(self: &Self, at: usize) -> usize {
+    lo: usize = 0;
+    hi := self.rows.len();
+    while (lo + 1 < hi) {
+      mid := lo + (hi - lo) / 2;
+      if (self.rows.asSlice()[mid].first > at) hi = mid;
+      else lo = mid;
+    }
+    return lo;
+  }
+
+  pub fn layout(self: &mut Self, face: &fonts.Font, text: str, version: u64, width: i32, height: i32) -> Result<bool, Failure> {
+    self.height = height;
+    if (self.version == version && self.width == width && !self.rows.isEmpty()) {
+      if (self.offset > self.maxOffset()) self.offset = self.maxOffset();
+      return .Ok(false);
+    }
+    start: usize = 0;
+    if (self.width == width && !self.rows.isEmpty()) {
+      old := self.cache.asStr();
+      while (start < old.len && start < text.len && old[start] == text[start]) start++;
+      i := self.index(start);
+      // The preceding row may absorb text from the changed one.
+      if (i > 0) i--;
+      start = self.rows.asSlice()[i].first;
+      self.rows.truncate(i);
+    } else self.rows.clear();
+    self.cache.truncate(start);
+    try allocated<bool>(self.cache.pushStr(text[start..]));
+    self.width = width;
+    self.version = version;
+    self.lastCaret = ~(usize)0;
+    scale := (f32)15 / (f32)face.unitsPerEm;
+    glyphs: [512]fonts.Glyph = {};
+    pos := start;
+    pen: f32 = 0;
+    while (pos < text.len) {
+      end := pos;
+      while (end < text.len && text[end] != 10 && end - pos < 240) end++;
+      while (end < text.len && end > pos && (text[end] & 192) == 128) end--;
+      if (end > pos) {
+        run := match fonts.shape(face, text[pos..end], glyphs[..]) { .Ok(s) => s, .Err(_) => { return .Err(.Layout); } };
+        for (i: usize = 0; i < run.len; i++) {
+          g := glyphs[i];
+          at := pos + g.cluster;
+          advance := (f32)g.xAdvance * scale;
+          if (at > start && (pen + advance > (f32)width || at - start >= 240)) {
+            row: Row = { start, at };
+            try allocated<bool>(self.rows.push(row));
+            start = at;
+            pen = 0;
+          }
+          pen += advance;
+        }
+      } else if (text[pos] != 10) return .Err(.Layout);
+      pos = end;
+      if (pos < text.len && text[pos] == 10) {
+        row: Row = { start, pos };
+        try allocated<bool>(self.rows.push(row));
+        pos++;
+        start = pos;
+        pen = 0;
+      }
+    }
+    row: Row = { start, text.len };
+    try allocated<bool>(self.rows.push(row));
+    if (self.offset > self.maxOffset()) self.offset = self.maxOffset();
+    return .Ok(true);
+  }
+
+  pub fn hit(self: &Self, face: &fonts.Font, x: f32, y: f32) -> usize {
+    index := self.offset + (y < 0 ? (usize)0 : (usize)(y / 22));
+    if (index >= self.rows.len()) return self.cache.len();
+    row := self.rows.asSlice()[index];
+    if (row.first == row.end || x <= 0) return row.first;
+    glyphs: [512]fonts.Glyph = {};
+    run := match fonts.shape(face, self.cache.asStr()[row.first..row.end], glyphs[..]) { .Ok(s) => s, .Err(_) => { return row.first; } };
+    scale := (f32)15 / (f32)face.unitsPerEm;
+    pen: f32 = 0;
+    for (i: usize = 0; i < run.len; i++) {
+      advance := (f32)glyphs[i].xAdvance * scale;
+      if (pen + advance / 2 > x) return row.first + glyphs[i].cluster;
+      pen += advance;
+    }
+    return row.end;
+  }
+
+  pub fn input(self: &mut Self, face: &fonts.Font, app: &mut Application, tree: &Tree, e: &Event) -> Result<bool, Failure> {
+    b := match tree.bounds(EDITOR) { .Some(v) => v, .None => { return .Ok(false); } };
+    x: f32 = 0;
+    y: f32 = 0;
+    extend := true;
+    match e {
+      .Scroll(_, p, deltas, _, _) => {
+        if (tree.hitTest(p.x, p.y) != EDITOR) return .Ok(false);
+        delta := match deltas { .Lines(d) => d.y, .Points(d) => d.y };
+        if (delta > 0) {
+          self.offset += 3;
+          if (self.offset > self.maxOffset()) self.offset = self.maxOffset();
+        } else self.offset = self.offset > 3 ? self.offset - 3 : 0;
+        return .Ok(true);
+      },
+      .MouseDown(_, button, p, mods, clicks) => {
+        if (tree.hitTest(p.x, p.y) != EDITOR) return .Ok(false);
+        self.dragging = true;
+        extend = mods.shift();
+        x = p.x;
+        y = p.y;
+      },
+      .MouseMoved(_, p, _) => {
+        if (!self.dragging) return .Ok(false);
+        x = p.x;
+        y = p.y;
+      },
+      .MouseUp(_, _, _, _) | .Focused(_, _) => { self.dragging = false; return .Ok(false); },
+      _ => { return .Ok(false); },
+    };
+    m := app.model();
+    try self.layout(face, m.text.asStr(), m.revision, (i32)b.width - 16, (i32)b.height);
+    at := self.hit(face, x - b.x - 10, y - b.y - 6);
+    match app.host.runtime.editorMut(tree, EDITOR) {
+      .Ok(result) => {
+        match result {
+          .Some(editor) => {
+            anchor := extend ? editor.selection().anchor : at;
+            match editor.setSelection(anchor, at) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } };
+          }, .None => {},
+        };
+      },
+      .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    return .Ok(true);
+  }
+
+  pub fn draw(self: &mut Self, c: &mut Canvas, face: &fonts.Font, app: &Application, tree: &Tree, ink: u32) -> Result<bool, Failure> {
+    b := match tree.bounds(EDITOR) { .Some(v) => v, .None => { return .Ok(false); } };
+    m := app.model();
+    try self.layout(face, m.text.asStr(), m.revision, (i32)b.width - 16, (i32)b.height);
+    x := (i32)b.x + 10;
+    top := (i32)b.y + 23;
+    editor := match app.host.runtime.editor(tree, EDITOR) { .Some(v) => v, .None => { return .Ok(false); } };
+    sel := editor.selection();
+    lo := sel.anchor < sel.focus ? sel.anchor : sel.focus;
+    hi := sel.anchor > sel.focus ? sel.anchor : sel.focus;
+    caret := self.index(sel.focus);
+    if (tree.focused() == EDITOR && sel.focus != self.lastCaret) {
+      if (caret < self.offset) self.offset = caret;
+      if (caret >= self.offset + self.visible()) self.offset = caret + 1 - self.visible();
+      self.lastCaret = sel.focus;
+    }
+    for (i := self.offset; i < self.rows.len() && i < self.offset + self.visible(); i++) {
+      row := self.rows.asSlice()[i];
+      y := top + (i32)(i - self.offset) * 22;
+      text := self.cache.asStr()[row.first..row.end];
+      if (lo < hi && row.end > lo && row.first < hi) {
+        glyphs: [512]fonts.Glyph = {};
+        run := match fonts.shape(face, text, glyphs[..]) { .Ok(s) => s, .Err(_) => { return .Err(.Layout); } };
+        scale := (f32)15 / (f32)face.unitsPerEm;
+        pen := (f32)x;
+        for (j: usize = 0; j < run.len; j++) {
+          g := glyphs[j];
+          at := row.first + g.cluster;
+          end := pen + (f32)g.xAdvance * scale;
+          if (at >= lo && at < hi) c.rect((i32)pen, y - 16, (i32)end - (i32)pen, 21, m.dark ? 0x14538affU : 0xb9dbffffU);
+          pen = end;
+        }
+      }
+      at: i64 = i == caret && tree.focused() == EDITOR ? (i64)(sel.focus - row.first) : -1;
+      try c.text(face, text, x, y, self.width + 3, ink, false, at);
+    }
+    if (self.maxOffset() > 0) {
+      h := (usize)b.height * self.visible() / self.rows.len();
+      if (h < 8) h = 8;
+      if (h < (usize)b.height) {
+        y := (i32)b.y + (i32)(self.offset * ((usize)b.height - h) / self.maxOffset());
+        c.rect((i32)(b.x + b.width) - 5, y, 4, (i32)h, 0x9caec2ffU);
+      }
+    }
+    return .Ok(true);
+  }
+}

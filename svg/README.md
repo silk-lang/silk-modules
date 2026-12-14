@@ -26,6 +26,45 @@ fn main() -> i32 {
 - `rectangle`, `ellipse` and `points` also populate a reusable path. `transform`, `viewBox`, `aspectRatio` and `viewport` handle coordinate systems. `flatten` converts curves to user-space vertices with a caller-selected tolerance.
 - `fillPath(a, path.asSlice(), transform, rgba, evenOdd, width, height, pixels)` composites a filled path onto an existing surface. Pass a premultiplied color. The [font integration](../fonts/) can build paths from glyph outlines.
 
+## Text and fonts
+
+Use `svg.renderWithFonts(a, source, width, height, pixels, faces)` for documents with text. The final parameter is a slice of parsed [fonts](../fonts/) faces. The renderer reads no system fonts and makes no network requests. Keep each font’s source bytes alive during the call. The other render functions start with an empty face list. They can still use fonts embedded in the SVG. Text with no available font is skipped.
+
+```vel
+import svg
+import fonts
+import std.mem.allocator { AllocRef }
+
+fn label(a: AllocRef, bytes: str, pixels: &mut [u32]) -> bool {
+  font := match fonts.parse(bytes, 0) {
+    .Some(f) => f, .None => { return false; },
+  };
+  faces: [1]fonts.Font = { font };
+  source: str = "<svg><text x='64' y='32' font-size='24' text-anchor='middle'>AVA</text></svg>";
+  return svg.renderWithFonts(a, source, 128, 48, pixels, faces[..]);
+}
+```
+
+[Text layout](text.vel) is also usable independently through `import svg.text`. Use `Span.regular(size)` and `characters(a, utf8, spanIndex)` to initialize optional fields. Default fallback follows input order. Use `prefer(index)` to give a span its own ordered list. Set OpenType features and variations with `feature(tag, value)` and `axis(tag, value)`. These lists accept up to 16 entries each and shaping runs allow 64 feature ranges. Character positions and cluster owners use scalar indices. Coordinates are user units and rotations are clockwise degrees.
+
+- `simpleLayout(a, faces, spans, characters)` shapes text with the Vel font engine. It resolves fallback, cluster ownership, paragraph direction, visual run order, vertical orientation, positioning lists, baseline alignment and chunk anchoring. Each absolute position begins a new shaping chunk. Compatible spans can share a run, preserving kerning across style changes.
+- `layout(a, faces, spans, characters, lengths, paths)` additionally accepts textLength ranges and measured [text paths](text_path.vel). `OnPath.make` measures transformed flattened geometry. Offset fractions scale with the measured length. Lookup uses binary search. Clusters outside an open path are hidden.
+- Call `wrap` or `wrapInAreas` on a mutable character slice before layout. Vel’s UAX #14 line breaker supplies opportunities. The [area code](text_area.vel) intersects full-height line bands with flattened regions and subtracts exclusion shapes. It supports rounded margins and separate alignment of the last line.
+- `glyphGeometry`, `spanGeometry` and `decorationGeometry` append to a caller-owned segment vector. The renderer sends these outlines through the ordinary fill, stroke, gradient, mask and filter pipeline.
+
+[The XML adapter](text_xml.vel) handles nested tspan, links, local textPath and tref references, position lists, textLength, presentation attributes and CSS. It inherits font declarations from outer groups, supports white-space and xml:space, and decodes numeric references and the five predefined XML entities in text content. It limits each text element to 262,144 characters and 16,384 spans. Wrapped text uses per-line metrics for nested spans. Shape-inside and shape-subtract accept local shape URLs and CSS polygons.
+
+- [Document fonts](text_fonts.vel) resolve top-level `@font-face` rules from embedded stylesheets. `local()` checks full or PostScript names against the supplied faces. Data URLs accept OpenType, TrueType, WOFF and WOFF2 through [webfonts](../webfonts/). A document family takes precedence over an installed one. Font choice includes CSS weight ranges. The renderer permits 128 resolved rules per document and caps encoded data URLs at 32 MiB each.
+- The [legacy font adapter](text_legacy.vel) reads SVG 1.1 font elements, path glyphs, horizontal advances, hkern Unicode pairs, Arabic forms, missing glyphs, ligatures, altGlyph and altGlyphDef. It uses a 1000-unit default line box when there is no binary face.
+- Glyph placement includes synthetic oblique and [synthetic bold](text_bold.vel), variable font axes, automatic optical sizing, font-size-adjust and selected font-variant settings. Object-bounding-box gradients on text use glyph cells. Decoration lines use the declaring span's metrics across its descendants.
+- The renderer paints [COLR v0 and v1](../fonts/color.vel) glyphs and [OpenType SVG glyph documents](../fonts/svg_glyphs.vel), including shared documents, gzip compression, ancestor transforms and solid context-fill/context-stroke. SVG glyph documents are limited to 16 MiB and cannot recursively load font resources.
+
+Remaining differences include full CSS property inheritance and shorthand resets, bidi isolates, nested textLength interactions, some whitespace processing and self-intersecting shape exclusions. Generic families depend on caller-supplied ordering. CSS unicode-range, external font URLs, arbitrary glyph child trees, vertical SVG fonts, legacy glyph arc transforms and all combinations of decoration paint order with nested spans are incomplete. Text painting uses the default COLR palette and omits embedded bitmap strikes. Context gradients, color-glyph opacity and clipping can differ. The layout path uses 64 chords per Bézier segment, with adaptive flattening for paths containing arcs. No performance parity claim is made for text.
+
+[Layout checks](text_tests.vel) port upstream HarfBuzz expectations for AVA kerning, composition, combining marks, fallback, cross-span shaping, positioning, anchor chunks, line breaking, vertical glyph substitution, shape exclusion, margins and alignment. [Pixel tests](text_references.vel) compare all 90 upstream text input/reference pairs at their native viewports. They require every premultiplied pixel to match, including antialiasing. Except for the invalid textPath reference, the reference must also paint at least one pixel. Both sides are rendered by Vel. Additional checks sample COLR v0 and v1 pixels and render a self-contained SVG font without supplied faces.
+
+The [font fixtures](../fonts/fixtures/) include Noto Sans, Noto Serif, Noto Mono, M PLUS 1p, Amiri and Roboto Flex subsets from the pinned SVG suite. See the [Noto](../fonts/fixtures/Noto-LICENSE-OFL.txt), [M PLUS](../fonts/fixtures/MPLUS1p-LICENSE-OFL.txt), [Amiri](../fonts/fixtures/Amiri-LICENSE-OFL.txt) and [Roboto Flex](../fonts/fixtures/RobotoFlex-LICENSE-OFL.txt) licenses. `SvgGlyphs.ttf` was generated by the source suite’s `svg-glyph-font` task.
+
 ## Coverage
 
 | Area | Supported |
@@ -46,9 +85,9 @@ The renderer flattens curves at 1/8 device pixel tolerance. Scan conversion inte
 
 ### Scope and limits
 
-Use this for controlled static artwork. The reader accepts a subset of XML with quoted attributes. It rejects DTDs, skips comments and processing instructions, and does no entity expansion or namespace resolution. The caller sets the output viewport. Without a viewBox, one user unit maps to one pixel. Unsupported elements are skipped.
+Use this for controlled static artwork. The reader accepts a subset of XML with quoted attributes. It rejects DTDs, skips comments and processing instructions, and does no DTD entity expansion or namespace resolution. The caller sets the output viewport. Without a viewBox, one user unit maps to one pixel. Unsupported elements are skipped.
 
-Text, markers, animation, GPU and external resources remain outside this port. Filter resolution resampling, CSS image masks, full use shadow styling and 3D transforms are also missing. Clip shapes composite separately, so overlapping antialiased edges can differ. For effects, rectangles use geometric bounds and other elements generally use the rendered pixel extent. Transformed regions use axis-aligned device bounds. Filter primitives read presentation attributes with limited inline style support. It implements a subset of the original CSS, length and gradient rules. Object bounds and dash positions use flattened geometry. Extreme coordinates, tangential radial gradients and closed dashed seams can differ from Silk.
+Markers, animation, GPU and external resources remain outside this port. Filter resolution resampling, CSS image masks, full use shadow styling and 3D transforms are also missing. Clip shapes composite separately, so overlapping antialiased edges can differ. For effects, rectangles use geometric bounds and other elements generally use the rendered pixel extent. Transformed regions use axis-aligned device bounds. Filter primitives read presentation attributes with limited inline style support. It implements a subset of the original CSS, length and gradient rules. Object bounds and dash positions use flattened geometry. Extreme coordinates, tangential radial gradients and closed dashed seams can differ from Silk.
 
 [Images](images.vel) use the [codec](../codec) decoders. Embedded SVG documents have their own stylesheets and ID resolution. The loader accepts base64 and percent-encoded data, with limited support for CSS image orientation expressions. External resources are ignored. Patterns rasterize a single cell, repeat under shape coverage and support local templates, object and user coordinates, viewBox and affine patternTransform. Overflow copies, full template style inheritance and resource-local non-scaling strokes remain incomplete. Rotated image edges and pattern resampling can differ from Silk.
 
@@ -65,10 +104,10 @@ vel task bench svg both
 vel task render svg both
 ```
 
-[tests.vel](tests.vel) checks parsing and rendering behavior plus 351 reference cases at their declared dimensions. The entire Silk `own` suite contributes 14 SVG pairs and a literal 4×4 RGBA oracle. Eleven additional pairs cover gradients from the `painting` suite. The remaining 325 cases include all 157 filter pairs, 81 images, nine patterns, 23 clipping, 32 masking, 18 compositing and five structure cases. These are reference comparisons, and passing one does not establish support for all behaviors of a feature. Comparisons require exact output across every pixel. The `.pairs` files in [fixtures](fixtures/) group the upstream SVG inputs and references by suite, retaining filenames and normalizing trailing whitespace. Run from the repository root so the test can read the fixtures.
+[tests.vel](tests.vel) checks parsing and rendering behavior plus 441 reference cases at their declared dimensions, including the 90 text pairs above. The entire Silk `own` suite contributes 14 SVG pairs and a literal 4×4 RGBA oracle. Eleven additional pairs cover gradients from the `painting` suite. Another 325 cases include all 157 filter pairs, 81 images, nine patterns, 23 clipping, 32 masking, 18 compositing and five structure cases. These are reference comparisons, and passing one does not establish support for all behaviors of a feature. Comparisons require exact output across every pixel. The `.pairs` files in [fixtures](fixtures/) group the upstream SVG inputs and references by suite, retaining filenames and normalizing trailing whitespace. Run from the repository root so the test can read the fixtures.
 
 [bench.vel](bench.vel) ports the Silk iconset generator with seed 7. It prepares 128 distinct 32×32 documents, warms up once, then times eight batches of XML parsing, style resolution, path construction and rasterization. Source generation, checksum verification and PNG encoding are outside the timed interval. Compare the printed nanoseconds per icon and checksum across backends.
 
 ## Sources
 
-Adapted from [silk-lang/modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib), especially `svg/modules/src/{used_geometry,used_paints,vector_path}.silk`, `graphics/modules/geometry/src/{numeric,svg,shapes,arcs}.silk`, `graphics/modules/vector/src/paint.silk` and `svg/src/bench_geometry.silk`. The XML reader and scanline backend are Vel implementations. The layer and filter ports also draw on `svg/modules/filters/src` and `graphics/modules/vector/src/{filter,layer}.silk`. Fixtures come from `svg/modules/tests/fixtures`. The [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) files are copied from the original SVG library.
+Adapted from [silk-lang/modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib), especially `svg/modules/src/{used_geometry,used_paints,vector_path}.silk`, `graphics/modules/geometry/src/{numeric,svg,shapes,arcs}.silk`, `graphics/modules/vector/src/paint.silk` and `svg/src/bench_geometry.silk`. The XML reader and scanline backend are Vel implementations. The layer and filter ports also draw on `svg/modules/filters/src` and `graphics/modules/vector/src/{filter,layer}.silk`. Text layout and geometry draw on `svg/modules/text/src/{layout,lines,areas,on_path,paths}.silk` and `svg/modules/src/used_text.silk`. Fixtures come from `svg/modules/tests/fixtures`. The [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) files are copied from the original SVG library.

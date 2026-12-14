@@ -1,0 +1,319 @@
+// Reference CPU compositor for the retained display list. Colors in a scene
+// are straight sRGB, texture and destination pixels premultiplied RRGGBBAA.
+import graphics.ui_scene { Scene, Primitive, PrimitiveKind, Background, GradientShape, Bounds, ContentMask, NO_MASK }
+import graphics.scene_bounds { clamp01, high, low, floorPixel }
+import graphics.math as m
+import graphics.geometry as geo
+import graphics.color { over, opacity, premultiply }
+import graphics.blend { Blend, blend }
+import graphics.filter { gaussianBlur }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub struct SceneTexture<'a> {
+  pub texture: usize,
+  pub width: usize,
+  pub pixels: &'a [u32],
+}
+fn alpha(v: f32) -> u8 { return (u8)(clamp01(v) * 255 + 0.5); }
+fn lerp(a: u32, b: u32, weight: f32) -> u32 {
+  t := clamp01(weight);
+  if (t <= 0) return a;
+  if (t >= 1) return b;
+  result: u32 = 0;
+  for (shift: u32 = 0; shift < 32; shift += 8) {
+    x := (f32)((a >> shift) & 255);
+    y := (f32)((b >> shift) & 255);
+    result |= (u32)(x + t * (y - x) + 0.5) << shift;
+  }
+  return result;
+}
+struct Ramp { x: f32, y: f32, length: f32 }
+fn ramp(bg: &Background, b: Bounds) -> Ramp {
+  result: Ramp = {};
+  if (bg.shape == GradientShape.Linear) {
+    angle := m.sineCosine(m.radians(bg.angle));
+    result.x = (f32)angle.sine;
+    result.y = (f32)-angle.cosine;
+    result.length = (f32)(m.abs(result.x) * b.width() + m.abs(result.y) * b.height());
+  }
+  return result;
+}
+fn gradient(scene: &Scene, bg: &Background, b: Bounds, line: Ramp, x: f32, y: f32) -> u32 {
+  dx := x - b.xMin;
+  dy := y - b.yMin;
+  t: f32 = 0;
+  if (bg.shape == GradientShape.Linear) {
+    t = 0.5 + ((dx - b.width() * 0.5) * line.x + (dy - b.height() * 0.5) * line.y) / line.length;
+  } else {
+    dx -= bg.centerX * b.width();
+    dy -= bg.centerY * b.height();
+    if (bg.shape == GradientShape.Radial) {
+      dx /= b.width() * bg.radiusX;
+      dy /= b.height() * bg.radiusY;
+      t = (f32)m.sqrt(dx * dx + dy * dy);
+    } else {
+      t = (f32)(m.atan2(dx, -dy) / (2 * m.PI)) - bg.angle / 360;
+      t -= floorPixel(t);
+    }
+  }
+  if (bg.stops.length == 0) return lerp(premultiply(bg.first),premultiply(bg.last),t);
+  stops := scene.stopsOf(bg.stops);
+  first := stops[0];
+  last := stops[stops.len - 1];
+  if (bg.repeating && last.offset > first.offset) {
+    period := last.offset - first.offset;
+    t -= floorPixel((t - first.offset) / period) * period;
+  }
+  if (t < first.offset) return premultiply(first.color);
+  for (i: usize = 1; i < stops.len; i++) {
+    next := stops[i];
+    if (t < next.offset) return lerp(premultiply(first.color),premultiply(next.color),(t-first.offset)/(next.offset-first.offset));
+    first = next;
+  }
+  return premultiply(last.color);
+}
+fn sample(p: &Primitive, texture: &SceneTexture, x: f32, y: f32) -> u32 {
+  b := p.bounds;
+  u := (x - b.xMin) / b.width();
+  v := (y - b.yMin) / b.height();
+  for (i: u8 = 0; i < (p.quarterTurns & 3); i++) {
+    prev := u;
+    u = v;
+    v = 1 - prev;
+  }
+  tile := p.tile.bounds;
+  w := tile.xMax - tile.xMin;
+  h := tile.yMax - tile.yMin;
+  sx := low((f32)(w-1),high(0,u*(f32)w - (p.nearest ? 0 : 0.5)));
+  sy := low((f32)(h-1),high(0,v*(f32)h - (p.nearest ? 0 : 0.5)));
+  left := (usize)sx;
+  top := (usize)sy;
+  index := (top + tile.yMin) * texture.width + left + tile.xMin;
+  pixels := texture.pixels;
+  value := pixels[index];
+  if (!p.nearest) {
+    right := index + (left+1 < w ? 1 : 0);
+    row := top+1 < h ? texture.width : 0;
+    tx := sx - (f32)left;
+    value = lerp(lerp(value,pixels[right],tx),lerp(pixels[index+row],pixels[right+row],tx),sy-(f32)top);
+  }
+  if (p.kind == PrimitiveKind.Glyph) return opacity(premultiply(p.background.first),(u8)(value & 255));
+  if (p.grayscale) {
+    gray := ((value >> 24)*54 + ((value >> 16)&255)*183 + ((value >> 8)&255)*19 + 128) >> 8;
+    return (gray * 0x01010100U) | (value & 255);
+  }
+  return value;
+}
+fn wave(p: &Primitive, x: f32, y: f32) -> f32 {
+  t := p.thickness;
+  if (t <= 0) return 0;
+  b := p.bounds;
+  center := b.yMin + b.height() * 0.5 + high(0,b.height()-t)*0.5*(f32)m.sin((x-b.xMin)*m.PI/(2*t));
+  return clamp01(t*0.5 + 0.5 - (f32)m.abs(y-center));
+}
+fn dash(p: &Primitive, x: f32, y: f32) -> bool {
+  b := p.bounds;
+  i := p.borderWidths;
+  d := y - b.yMin;
+  size := x < b.xMin+i.left ? i.left : i.right;
+  if (y < b.yMin+i.top || y > b.yMax-i.bottom) {
+    d = x - b.xMin;
+    size = y < b.yMin+i.top ? i.top : i.bottom;
+  }
+  if (size <= 0) return false;
+  cycle := d/(size*6);
+  return cycle - floorPixel(cycle) < 0.5;
+}
+fn blur(a: AllocRef, width: usize, pixels: &mut [u32], sigma: f32) -> Result<bool, AllocError> {
+  if (sigma <= 0) return .Ok(true);
+  height := pixels.len / width;
+  scratch := try Vec<u32>.zeroed(a,width > height ? width : height);
+  return .Ok(gaussianBlur(width,pixels,scratch.asMutSlice(),sigma,sigma));
+}
+struct Painter<'a> {
+  a: AllocRef,
+  scene: &'a Scene,
+  textures: &'a [SceneTexture<'a>],
+  width: usize,
+  screen: Bounds,
+}
+impl<'a> Painter<'a> {
+  fn paint(self: &Self, p: &Primitive, dst: &mut [u32]) -> Result<bool, AllocError> {
+    region := p.paintBounds().intersect(p.mask.bounds).pixels().intersect(self.screen);
+    if (!region.valid()) return .Ok(true);
+    sprite := p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph;
+    tex: usize = 0;
+    if (sprite) {
+      while (tex < self.textures.len && self.textures[tex].texture != p.tile.texture) tex++;
+      if (tex == self.textures.len) return .Ok(true);
+      texture := self.textures[tex];
+      if (texture.width < p.tile.bounds.xMax || texture.pixels.len/texture.width < p.tile.bounds.yMax ||
+          texture.pixels.len > 16777216) return .Ok(true);
+    }
+    b := p.bounds;
+    shape := ContentMask.rounded(b,p.cornerRadii);
+    i := p.borderWidths;
+    inside := ContentMask.rounded({ b.xMin+i.left,b.yMin+i.top,b.xMax-i.right,b.yMax-i.bottom },shape.radii.inset(i));
+    hasBorder := p.hasBorder();
+    line := ramp(&p.background,b);
+    solid := premultiply(p.background.first);
+    coverage := self.scene.coverage(p);
+    shadow := p.kind == PrimitiveKind.Shadow;
+    field := Vec<u32>.new(self.a);
+    origin := region;
+    stride: usize = 0;
+    if (shadow) {
+      // Preserve contributors outside the viewport for three sigma.
+      sigma := high(0,p.blurRadius) * 0.5;
+      origin = region.expanded(sigma*3).pixels();
+      if (!origin.valid() || origin.width()*origin.height() > 67108864) return .Ok(false);
+      stride = (usize)origin.width();
+      field = try Vec<u32>.zeroed(self.a,stride*(usize)origin.height());
+      outline := ContentMask.rounded(p.shadowShape(),p.cornerRadii.spread(p.inset ? -p.spread : p.spread));
+      for (y: usize = 0; y < (usize)origin.height(); y++) {
+        for (x: usize = 0; x < stride; x++) {
+          field.asMutSlice()[y*stride+x] = alpha(outline.coverage(origin.xMin+(f32)x,origin.yMin+(f32)y));
+        }
+      }
+      ok := try blur(self.a,stride,field.asMutSlice(),sigma);
+      if (!ok) return .Ok(false);
+    }
+    for (row := (usize)region.yMin; row < (usize)region.yMax; row++) {
+      for (col := (usize)region.xMin; col < (usize)region.xMax; col++) {
+        x := (f32)col;
+        y := (f32)row;
+        mask := p.mask.coverage(x,y)*p.opacity;
+        if (!(mask > 0)) continue;
+        outer := shape.coverage(x,y);
+        pixel := solid;
+        if (shadow) {
+          index := (usize)(y-origin.yMin)*stride + (usize)(x-origin.xMin);
+          value := (f32)(field.asSlice()[index]&255)/255;
+          if (p.inset) value = outer*(1-value);
+          else if (p.cutout) value *= 1-outer;
+          outer = value;
+        } else if (sprite) {
+          pixel = sample(p,&self.textures[tex],x+0.5,y+0.5);
+        } else {
+          if (p.background.shape != GradientShape.Solid) pixel = gradient(self.scene,&p.background,b,line,x+0.5,y+0.5);
+          if (p.kind == PrimitiveKind.Underline && p.wavy) outer *= wave(p,x+0.5,y+0.5);
+          if (coverage.len > 0) {
+            cx := low(b.width()-1,high(0,x+0.5-b.xMin));
+            cy := low(b.height()-1,high(0,y+0.5-b.yMin));
+            at := (usize)cy * (usize)b.width() + (usize)cx;
+            if (at >= coverage.len) continue;
+            outer *= (f32)coverage[at]/255;
+          }
+          if (hasBorder && outer > 0 && (!p.dashed || dash(p,x+0.5,y+0.5))) {
+            band := high(0,outer-inside.coverage(x,y));
+            border := opacity(premultiply(p.borderColor),alpha(mask*band));
+            fill := opacity(pixel,alpha(mask*outer));
+            index := row*self.width + col;
+            dst[index] = over(over(border,fill),dst[index]);
+            continue;
+          }
+        }
+        at := row*self.width + col;
+        dst[at] = over(opacity(pixel,alpha(mask*outer)),dst[at]);
+      }
+    }
+    return .Ok(true);
+  }
+  fn layer(self: &Self, layer: u32, dst: &mut [u32], dx: f32, dy: f32, depth: usize) -> Result<bool, AllocError> {
+    if (depth >= 64) return .Ok(false);
+    batches := self.scene.batches(layer);
+    for (k: usize = 0; k < batches.len; k++) {
+      batch := batches[k];
+      for (j := batch.start; j < batch.end; j++) {
+        p := *self.scene.primitive(layer,batch.kind,j);
+        p.bounds = p.bounds.moved(dx,dy);
+        p.mask = p.mask.moved(dx,dy);
+        if (p.kind != PrimitiveKind.Layer) {
+          painted := try self.paint(&p,dst);
+          if (!painted) return .Ok(false);
+          continue;
+        }
+        region := p.bounds.intersect(p.mask.bounds).pixels().intersect(self.screen);
+        if (!region.valid()) continue;
+        info := self.scene.layerInfo(p.layer);
+        childX := dx;
+        childY := dy;
+        if (info.scrolling) {
+          scroll := self.scene.scrollPosition(info.scroll.node);
+          childX += info.scroll.x.at(scroll.x);
+          childY += info.scroll.y.at(scroll.y);
+        }
+        content := try Vec<u32>.zeroed(self.a,dst.len);
+        rendered := try self.layer(p.layer,content.asMutSlice(),childX,childY,depth+1);
+        if (!rendered) return .Ok(false);
+        effects := &info.effects;
+        blurred := try blur(self.a,self.width,content.asMutSlice(),effects.blur);
+        if (!blurred) return .Ok(false);
+        if (effects.hasColor) {
+          for (i: usize = 0; i < dst.len; i++) { pixel := content.asSlice()[i]; content.asMutSlice()[i] = effects.color.pixel(pixel); }
+        }
+        if ((effects.shadow & 255) != 0) {
+          cast := Vec<u32>.new(self.a);
+          try cast.pushSlice(content.asSlice());
+          filtered := try blur(self.a,self.width,cast.asMutSlice(),effects.shadowBlur);
+          if (!filtered) return .Ok(false);
+          color := premultiply(effects.shadow);
+          for (i: usize = 0; i < dst.len; i++) {
+            sx := (i64)(i%self.width) - effects.shadowX;
+            sy := (i64)(i/self.width) - effects.shadowY;
+            if (sx < 0 || sy < 0 || (usize)sx >= self.width || (usize)sy >= dst.len/self.width) continue;
+            src := cast.asSlice()[(usize)sy*self.width+(usize)sx];
+            pixel := content.asSlice()[i];
+            content.asMutSlice()[i] = over(pixel,opacity(color,(u8)(src&255)));
+          }
+        }
+        if (info.maskLayer != NO_MASK) {
+          clip := try Vec<u32>.zeroed(self.a,dst.len);
+          clipped := try self.layer(info.maskLayer,clip.asMutSlice(),childX,childY,depth+1);
+          if (!clipped) return .Ok(false);
+          for (i: usize = 0; i < dst.len; i++) {
+            pixel := content.asSlice()[i];
+            content.asMutSlice()[i] = opacity(pixel,(u8)(clip.asSlice()[i]&255));
+          }
+        }
+        backdrop := Vec<u32>.new(self.a);
+        if (effects.backdropBlur > 0) {
+          try backdrop.pushSlice(dst);
+          filtered := try blur(self.a,self.width,backdrop.asMutSlice(),effects.backdropBlur);
+          if (!filtered) return .Ok(false);
+        }
+        glass := ContentMask.rounded(effects.clip.moved(dx,dy),effects.radii);
+        inverse := geo.identity();
+        if (info.transformed) {
+          inverse = match geo.inverse(info.transform) { .Some(t) => t, .None => { continue; } };
+        }
+        for (y := (usize)region.yMin; y < (usize)region.yMax; y++) {
+          for (x := (usize)region.xMin; x < (usize)region.xMax; x++) {
+            index := y*self.width+x;
+            source := index;
+            if (info.transformed) {
+              point := geo.mapPoint(inverse,geo.point((f64)x+0.5-dx,(f64)y+0.5-dy));
+              sx := point.x+dx;
+              sy := point.y+dy;
+              if (!(sx >= 0 && sy >= 0 && sx < self.screen.xMax && sy < self.screen.yMax)) continue;
+              source = (usize)sy*self.width+(usize)sx;
+            }
+            amount := p.opacity * p.mask.coverage((f32)x,(f32)y);
+            if (!backdrop.isEmpty()) dst[index] = lerp(dst[index],backdrop.asSlice()[index],amount*glass.coverage((f32)x,(f32)y));
+            pixel := opacity(content.asSlice()[source],alpha(amount));
+            dst[index] = blend(pixel,dst[index],info.isolation.blend,true);
+          }
+        }
+      }
+    }
+    return .Ok(true);
+  }
+}
+pub fn drawScene(a: AllocRef, scene: &Scene, width: usize, pixels: &mut [u32], textures: &[SceneTexture]) -> Result<bool, AllocError> {
+  if (!scene.finished() || width == 0 || pixels.len == 0 || pixels.len % width != 0 || pixels.len > 67108864 ||
+      width > 16777216 || pixels.len/width > 16777216) return .Ok(false);
+  painter: Painter = { a,scene,textures,width,Bounds.rect(0,0,(f32)width,(f32)(pixels.len/width)) };
+  return painter.layer(0,pixels,0,0,0);
+}

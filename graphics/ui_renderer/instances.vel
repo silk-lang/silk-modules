@@ -1,0 +1,287 @@
+// Device-space storage buffers for shaders/*.wgsl. All records have vec4
+// alignment. One bulk copy per record, one queue write per occupied stream.
+import modules { graphics, uiScene }
+import webgpu { Device, GpuError, Handle }
+import webgpu_sys as sys
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.num { f32FromBits, f32IsFinite }
+import std.math.single as math
+
+pub const SHADOW: usize = 0;
+pub const QUAD: usize = 1;
+pub const PATH: usize = 2;
+pub const UNDERLINE: usize = 3;
+pub const GLYPH: usize = 4;
+pub const IMAGE: usize = 5;
+pub const LAYER: usize = 6;
+pub const ALPHA: usize = 7;
+pub const RAMPS: usize = 8;
+pub const PLACEMENT: usize = 9;
+pub const TRANSFORM: usize = 10;
+const STRIDES: [11]usize = {52,56,8,24,28,40,32,1,1,16,32};
+
+pub fn write(g: &mut Device, buffer: Handle, words: &[f32]) -> Result<bool,GpuError> {
+  unsafe {
+    bytes: &[u8] = { .ptr = (*const u8)words.ptr, .len = words.len*4 };
+    return g.writeBuffer(buffer,0,bytes);
+  }
+}
+pub fn bounds(d: &mut [f32], i: usize, b: graphics.Bounds) {
+  d[i] = b.xMin; d[i+1] = b.yMin; d[i+2] = b.xMax; d[i+3] = b.yMax;
+}
+pub fn radii(d: &mut [f32], i: usize, r: graphics.Radii) {
+  for (j: usize = 0; j < 4; j++) { d[i+j] = r.x[j]; d[i+j+4] = r.y[j]; }
+}
+fn tile(d: &mut [f32], i: usize, b: graphics.PixelRect) {
+  d[i] = (f32)b.xMin; d[i+1] = (f32)b.yMin; d[i+2] = (f32)b.xMax; d[i+3] = (f32)b.yMax;
+}
+pub fn color(d: &mut [f32], i: usize, rgba: u32) {
+  d[i] = (f32)(rgba>>24)/255;
+  d[i+1] = (f32)((rgba>>16)&255)/255;
+  d[i+2] = (f32)((rgba>>8)&255)/255;
+  d[i+3] = (f32)(rgba&255)/255;
+}
+pub struct Command {
+  pub kind: usize,
+  pub first: u32,
+  pub count: u32,
+  pub texture: usize,
+}
+pub struct Span {
+  pub start: usize, pub end: usize,
+  pub dx: f32, pub dy: f32,
+  pub depth: u32, pub page: usize,
+}
+owned struct Stream {
+  data: Vec<f32>,
+  buffer: Handle,
+  capacity: usize,
+}
+impl Stream {
+  fn upload(self: &mut Self, g: &mut Device, minimum: usize) -> Result<usize,GpuError> {
+    n := self.data.len();
+    needed := n > minimum ? n : minimum;
+    if (needed == 0) return .Ok(0);
+    if (needed > self.capacity || !g.live(self.buffer)) {
+      size: usize = 64;
+      while (size < needed) size *= 2;
+      if (size*4 > g.limits.maxStorageBufferBindingSize) return .Err(.InvalidRange);
+      self.buffer = try g.buffer(size*4,sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_CopyDst);
+      self.capacity = size;
+    }
+    if (n != 0) try write(g,self.buffer,self.data.asSlice());
+    return .Ok(n*4);
+  }
+}
+
+pub owned struct Instances {
+  streams: Vec<Stream>,
+  pub commands: Vec<Command>,
+  pub layers: Vec<Span>,
+}
+impl Instances {
+  pub fn make(a: AllocRef) -> Result<Self,AllocError> {
+    streams := Vec<Stream>.new(a);
+    for (i: usize = 0; i < 11; i++) try streams.push({ .data = Vec<f32>.new(a) });
+    result: Self = { streams,Vec<Command>.new(a),Vec<Span>.new(a) };
+    return .Ok(result);
+  }
+  pub fn buffer(self: &Self, index: usize) -> Handle { return self.streams.asSlice()[index].buffer; }
+  pub fn upload(self: &mut Self, g: &mut Device) -> Result<usize,GpuError> {
+    total: usize = 0;
+    for (i: usize = 0; i < self.streams.len(); i++) {
+      minimum := i == TRANSFORM || i == RAMPS ? STRIDES[i] : 0;
+      n := try self.streams.asMutSlice()[i].upload(g,minimum);
+      total += n;
+    }
+    return .Ok(total);
+  }
+  fn length(self: &Self, i: usize) -> usize { return self.streams.asSlice()[i].data.len()/STRIDES[i]; }
+  fn append(self: &mut Self, i: usize, values: &[f32]) -> Result<bool,AllocError> {
+    return self.streams.asMutSlice()[i].data.pushSlice(values);
+  }
+  fn paint(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, d: &mut [f32]) -> Result<bool,AllocError> {
+    bg := p.background;
+    color(d,4,bg.first);
+    if (bg.shape == graphics.GradientShape.Solid) return .Ok(true);
+    b := p.bounds;
+    d[0] = f32FromBits(1);
+    color(d,8,bg.last);
+    if (bg.stops.length > 0) {
+      stops := scene.stopsOf(bg.stops);
+      d[0] = f32FromBits(3);
+      d[1] = f32FromBits((u32)self.length(RAMPS));
+      d[4] = (f32)stops.len;
+      d[5] = bg.repeating ? 1 : 0;
+      d[6] = 0;
+      d[7] = 0;
+      for (i: usize = 0; i < stops.len; i++) {
+        stop: [5]f32 = {stops[i].offset};
+        color(stop,1,stops[i].color);
+        try self.append(RAMPS,stop);
+      }
+    }
+    d[16] = 1;
+    d[18] = 1;
+    if (bg.shape == graphics.GradientShape.Linear) {
+      a := bg.angle * 0.017453292519943295;
+      d[12] = (b.xMin+b.xMax)*0.5;
+      d[13] = (b.yMin+b.yMax)*0.5;
+      d[14] = math.sin(a);
+      d[15] = -math.cos(a);
+      d[16] = (math.abs(d[14])*b.width()+math.abs(d[15])*b.height())*0.5;
+    } else {
+      d[12] = b.xMin+bg.centerX*b.width();
+      d[13] = b.yMin+bg.centerY*b.height();
+      if (bg.shape == graphics.GradientShape.Radial) {
+        d[3] = f32FromBits(1);
+        d[14] = 1/(bg.radiusX*b.width());
+        d[15] = 1/(bg.radiusY*b.height());
+      } else {
+        d[3] = f32FromBits(2);
+        d[14] = bg.angle/360;
+      }
+    }
+    return .Ok(true);
+  }
+  // Convert the CPU's dense A8 masks to four-row column words. Omit
+  // transparent bands. Preserve each path's own integer origin and bottom.
+  fn path(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, pl: f32) -> Result<bool,AllocError> {
+    pathIndex := (u32)self.length(LAYER);
+    record: [32]f32 = {};
+    bounds(record,0,p.mask.bounds);
+    try self.paint(scene,p,record[4..24]);
+    record[23] = pl;
+    radii(record,24,p.mask.radii);
+    try self.append(LAYER,record);
+    w := (usize)p.bounds.width();
+    h := (usize)p.bounds.height();
+    x0 := (i32)math.round(p.bounds.xMin);
+    y0 := (i32)math.round(p.bounds.yMin);
+    src := scene.coverage(p);
+    for (y: usize = 0; y < h; y += 4) {
+      first := (u32)self.length(ALPHA);
+      chunks := &mut self.streams.asMutSlice()[ALPHA].data;
+      try chunks.reserve(w);
+      any: u32 = 0;
+      for (x: usize = 0; x < w; x++) {
+        column: u32 = 0;
+        for (dy: usize = 0; dy < 4 && y+dy < h; dy++) column |= (u32)src[(y+dy)*w+x] << (u32)(dy*8);
+        any |= column;
+        try chunks.push(f32FromBits(column));
+      }
+      if (any == 0) continue;
+      run: [8]f32 = {
+        f32FromBits((u32)x0),f32FromBits((u32)(y0+(i32)y)),f32FromBits((u32)w),f32FromBits(first),
+        f32FromBits(pathIndex),f32FromBits((u32)(y0+(i32)h)),0,0
+      };
+      try self.append(PATH,run);
+    }
+    return .Ok(true);
+  }
+  fn pack(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, kind: usize, pl: f32) -> Result<bool,AllocError> {
+    if (kind == PATH) return self.path(scene,p,pl);
+    d: [56]f32 = {};
+    b := p.bounds;
+    bounds(d,0,b);
+    bounds(d,4,p.mask.bounds);
+    r := p.cornerRadii.fitted(b.width(),b.height());
+    if (kind == QUAD) {
+      radii(d,8,r);
+      i := p.borderWidths;
+      d[16] = i.top; d[17] = i.right; d[18] = i.bottom; d[19] = i.left;
+      color(d,20,p.borderColor);
+      try self.paint(scene,p,d[24..44]);
+      if (p.dashed) d[26] = f32FromBits(1);
+      radii(d,44,p.mask.radii);
+      d[52] = pl;
+    } else if (kind == SHADOW) {
+      shape := p.shadowShape();
+      bounds(d,0,shape);
+      radii(d,8,r.spread(p.inset ? -p.spread : p.spread).fitted(shape.width(),shape.height()));
+      color(d,16,p.background.first);
+      bounds(d,20,b);
+      radii(d,24,r);
+      bounds(d,32,p.paintBounds());
+      d[36] = p.blurRadius*0.5;
+      d[37] = p.inset ? 1 : 0;
+      d[39] = p.cutout ? 1 : 0;
+      radii(d,40,p.mask.radii);
+      d[48] = pl;
+    } else if (kind == UNDERLINE) {
+      color(d,8,p.background.first);
+      d[12] = p.thickness;
+      d[13] = p.wavy ? 1 : 0;
+      d[15] = pl;
+      radii(d,16,p.mask.radii);
+    } else if (kind == GLYPH) {
+      color(d,8,p.background.first);
+      tile(d,12,p.tile.bounds);
+      radii(d,16,p.mask.radii);
+      d[25] = pl;
+    } else {
+      tile(d,8,p.tile.bounds);
+      bounds(d,12,b);
+      radii(d,16,r);
+      d[24] = p.opacity;
+      d[25] = (p.nearest ? 2 : 0)+(p.grayscale ? 1 : 0);
+      d[26] = (f32)(p.quarterTurns & 3);
+      radii(d,28,p.mask.radii);
+      d[36] = pl;
+    }
+    return self.append(kind,d[..STRIDES[kind]]);
+  }
+  pub fn build(self: &mut Self, scene: &graphics.Scene) -> Result<bool,AllocError> {
+    self.commands.clear();
+    self.layers.clear();
+    for (i: usize = 0; i < 11; i++) self.streams.asMutSlice()[i].data.clear();
+    empty: Span = {};
+    try self.layers.pushRepeated(empty,scene.layerCount());
+    for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
+      span := self.layers.asSlice()[layer];
+      span.start = self.commands.len();
+      info := scene.layerInfo(layer);
+      if (info.scrolling) {
+        pos := scene.scrollPosition(info.scroll.node);
+        span.dx += info.scroll.x.at(pos.x);
+        span.dy += info.scroll.y.at(pos.y);
+      }
+      placement: [16]f32 = {span.dx,span.dy,math.round(span.dx),math.round(span.dy),-1e20,-1e20,1e20,1e20};
+      try self.append(PLACEMENT,placement);
+      if (info.maskLayer != uiScene.NO_MASK) {
+        self.layers.asMutSlice()[info.maskLayer] = { .dx = span.dx, .dy = span.dy, .depth = span.depth+1 };
+      }
+      batches := scene.batches(layer);
+      for (k: usize = 0; k < batches.len; k++) {
+        batch := batches[k];
+        for (i := batch.start; i < batch.end; i++) {
+          p := scene.primitive(layer,batch.kind,i);
+          if (batch.kind == graphics.PrimitiveKind.Layer) {
+            self.layers.asMutSlice()[p.layer] = { .dx = span.dx, .dy = span.dy, .depth = span.depth+1 };
+            try self.commands.push({LAYER,p.layer,1,0});
+            continue;
+          }
+          kind := batch.kind == graphics.PrimitiveKind.Path && p.alphaLength == 0 ? QUAD : (usize)batch.kind;
+          first := self.length(kind);
+          try self.pack(scene,p,kind,(f32)layer);
+          count := self.length(kind)-first;
+          if (count == 0) continue;
+          if (self.commands.len() > span.start) {
+            last := self.commands.len()-1;
+            prior := &mut self.commands.asMutSlice()[last];
+            if (prior.kind == kind && prior.texture == batch.texture) {
+              prior.count += (u32)count;
+              continue;
+            }
+          }
+          try self.commands.push({kind,(u32)first,(u32)count,batch.texture});
+        }
+      }
+      span.end = self.commands.len();
+      self.layers.asMutSlice()[layer] = span;
+    }
+    return .Ok(true);
+  }
+}

@@ -1,0 +1,301 @@
+import tools.inspect.capture { collect }
+import std.encoding.base64
+// The stdio transport reuses the bounded inspector line framer. One request
+// at a time keeps extension discovery and calls ordered within a session.
+import tools.inspect.catalog { NAMES, COMMANDS, TOOLS, INFO }
+import ui_inspect_server { Address, Lines, request, Error }
+import ui_inspect { quote, field, value, flag, number }
+import std.json { JsonDoc, JsonId, JsonKind }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.system { SystemAllocator }
+import std.os.fs as os
+import std.io
+import std.env
+
+fn json(out: &mut ByteBuf, doc: &JsonDoc, id: JsonId) -> Result<bool, AllocError> {
+  if let .Err(_) = doc.stringify(id, out) { return .Err(.OutOfMemory); }
+  return .Ok(true);
+}
+
+fn failure(out: &mut ByteBuf, code: str, message: str) -> Result<bool, AllocError> {
+  try out.pushStr(",\"error\":{\"code\":-");
+  try out.pushStr(code);
+  try out.pushStr(",\"message\":");
+  try quote(out, message);
+  return out.pushStr("}}");
+}
+
+fn content(out: &mut ByteBuf, message: str, failed: bool) -> Result<bool, AllocError> {
+  try out.pushStr(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+  try quote(out, message);
+  return out.pushStr(failed ? "}],\"isError\":true}}" : "}],\"isError\":false}}");
+}
+
+fn image(a: AllocRef, out: &mut ByteBuf, doc: &JsonDoc) -> Result<bool, AllocError> {
+  root := doc.root();
+  png := match doc.getStr(root, "png") {
+    .Some(p) => p, .None => { return content(out, "The reply has no PNG.", true); },
+  };
+  summary := ByteBuf.new(a);
+  try summary.pushStr("PNG ");
+  keys: [3]str = { "width", "height", "scale" };
+  for (i: usize = 0; i < 3; i++) {
+    if (i == 1) try summary.push('x');
+    if (i == 2) try summary.pushStr(" device pixels at scale ");
+    if let .Some(n) = doc.get(root, keys[i]) { try json(&mut summary, doc, n); }
+  }
+  if let .Some(samples) = doc.get(root, "samples") {
+    try summary.pushStr(". Contact sheet in reading order. Samples: ");
+    try json(&mut summary, doc, samples);
+  }
+  try out.pushStr(",\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":");
+  try quote(out, png);
+  try out.pushStr("},{\"type\":\"text\",\"text\":");
+  try quote(out, summary.asStr());
+  return out.pushStr("}],\"isError\":false}}");
+}
+
+owned struct Extension {
+  name: ByteBuf,
+  command: ByteBuf,
+  schema: ByteBuf,
+}
+
+fn learn(a: AllocRef, list: &mut Vec<Extension>, doc: &JsonDoc) -> Result<bool, AllocError> {
+  list.clear();
+  extensions := value(doc, doc.root(), "extensions");
+  for (i: usize = 0; i < doc.arrayLen(extensions); i++) {
+    ext := match doc.arrayGet(extensions, i) { .Some(v) => v, .None => { continue; }, };
+    id := field(doc, ext, "id");
+    if (id.len == 0) continue;
+    commands := value(doc, ext, "commands");
+    tools := value(doc, ext, "tools");
+    for (j: usize = 0; j < doc.arrayLen(commands); j++) {
+      entry := match doc.arrayGet(commands, j) { .Some(v) => v, .None => { continue; }, };
+      verb := match doc.asStr(entry) { .Some(s) => s, .None => { continue; }, };
+      if (verb.len == 0) continue;
+      command := ByteBuf.new(a);
+      try command.pushStr(id);
+      try command.push('.');
+      try command.pushStr(verb);
+      name := ByteBuf.new(a);
+      full := command.asStr();
+      for (k: usize = 0; k < full.len; k++) {
+        b := full[k];
+        plain := (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+        try name.push(plain ? b : (u8)95);
+      }
+      desc := JsonId.none();
+      for (k: usize = 0; k < doc.arrayLen(tools); k++) {
+        if let .Some(item) = doc.arrayGet(tools, k) {
+          if (field(doc, item, "command") == verb) desc = item;
+        }
+      }
+      schema := ByteBuf.new(a);
+      try schema.pushStr("{\"name\":");
+      try quote(&mut schema, name.asStr());
+      try schema.pushStr(",\"title\":");
+      if (desc.isNone()) {
+        title := ByteBuf.new(a);
+        try title.pushStr(id);
+        try title.push(' ');
+        try title.pushStr(verb);
+        try quote(&mut schema, title.asStr());
+      } else if let .Some(s) = doc.getStr(desc, "title") { try quote(&mut schema, s); }
+      else try quote(&mut schema, verb);
+      try schema.pushStr(",\"description\":");
+      if (desc.isNone()) {
+        help := ByteBuf.new(a);
+        try help.pushStr("Runs the command ");
+        try help.pushStr(full);
+        try help.pushStr(" of the app's ");
+        try help.pushStr(id);
+        try help.pushStr(" extension; the arguments are its request members.");
+        try quote(&mut schema, help.asStr());
+      } else try quote(&mut schema, field(doc, desc, "description"));
+      try schema.pushStr(",\"inputSchema\":");
+      if let .Some(v) = doc.get(desc, "inputSchema") { try json(&mut schema, doc, v); }
+      else try schema.pushStr("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true}");
+      try schema.pushStr(",\"annotations\":{\"readOnlyHint\":");
+      try schema.pushStr(flag(doc, desc, "readOnly") ? "true" : "false");
+      try schema.pushStr(",\"openWorldHint\":false}}");
+      tool: Extension = { name, command, schema };
+      try list.push(tool);
+    }
+  }
+  return .Ok(true);
+}
+
+fn invoke(a: AllocRef, address: Address, out: &mut ByteBuf, cmd: str, doc: &JsonDoc, args: JsonId) -> Result<bool, AllocError> {
+  if (doc.kind(args) != JsonKind.Null && doc.kind(args) != JsonKind.Object)
+    return failure(out, "32602", "tool arguments must be an object");
+  if (cmd == "capture") {
+    sheet := match collect(a, address, doc, args, number(doc, args, "timeout", 5000)) {
+      .Ok(m) => m,
+      .Err(e) => {
+        if (e == Error.Malformed) return failure(out, "32602",
+          "capture requires count 1..24, intervalMs 16..60000, columns 1..6 (at most count), tileWidth 160..800");
+        return content(out, "Could not capture or decode a frame. Sequence aborted.", true);
+      },
+    };
+    n := match base64.encodedLength(sheet.bytes.len(), .Standard) {
+      .Ok(size) => size, .Err(_) => { return content(out, "PNG too large", true); },
+    };
+    try out.pushStr(",\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"");
+    offset := out.len();
+    try out.pushRepeated(0, n);
+    if let .Err(_) = base64.encode(sheet.bytes.asBytes(), out.asMutBytes()[offset..], .Standard) {
+      return .Err(.Overflow);
+    }
+    try out.pushStr("\"},{\"type\":\"text\",\"text\":");
+    info := ByteBuf.new(a);
+    try info.pushStr("PNG ");
+    try info.pushU64((u64)sheet.width);
+    try info.push('x');
+    try info.pushU64((u64)sheet.height);
+    try info.pushStr(" device pixels at scale 1. Contact sheet in reading order. Captions: sample +elapsed milliseconds, f=source frame. Samples: [");
+    try info.pushStr(sheet.samples.asStr());
+    try info.push(']');
+    try quote(out, info.asStr());
+    return out.pushStr("}],\"isError\":false}}");
+  }
+  line := ByteBuf.new(a);
+  try line.pushStr("{\"cmd\":");
+  try quote(&mut line, cmd);
+  for (i: usize = 0; i < doc.objectLen(args); i++) {
+    if let .Some(e) = doc.objectEntry(args, i) {
+      if (e.key == "cmd" || e.key == "id") continue;
+      try line.push(',');
+      try quote(&mut line, e.key);
+      try line.push(':');
+      try json(&mut line, doc, e.val);
+    }
+  }
+  if (cmd == "wait" && value(doc, args, "timeout").isNone()) try line.pushStr(",\"timeout\":5000");
+  try line.push('}');
+  reply := match request(a, address, line.asStr(), number(doc, args, "timeout", 5000)) {
+    .Ok(d) => d,
+    .Err(e) => {
+      if (e == Error.Timeout) return content(out, "Timed out waiting for the app.", true);
+      if (e == Error.Malformed) return content(out, "The app's reply is not JSON.", true);
+      return content(out, "Could not reach the Silk UI. Check SILK_UI_INSPECT and --connect.", true);
+    },
+  };
+  root := reply.root();
+  if (!flag(&reply, root, "ok")) {
+    if let .Some(s) = reply.getStr(root, "error") { return content(out, s, true); }
+    return content(out, "the command failed", true);
+  }
+  if (cmd == "snapshot" || cmd == "inspect") {
+    if let .Some(s) = reply.getStr(root, "text") { return content(out, s, false); }
+  }
+  if (cmd == "screenshot") return image(a, out, &reply);
+  body := ByteBuf.new(a);
+  try json(&mut body, &reply, root);
+  return content(out, body.asStr(), false);
+}
+
+fn handle(a: AllocRef, addr: Address, line: str, list: &mut Vec<Extension>, learned: &mut bool, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  out.clear();
+  doc := match JsonDoc.parse(a, line) {
+    .Ok(d) => d,
+    .Err(_) => {
+      try out.pushStr("{\"jsonrpc\":\"2.0\",\"id\":null");
+      return failure(out, "32700", "Parse error");
+    },
+  };
+  root := doc.root();
+  id := value(&doc, root, "id");
+  if (id.isNone()) return .Ok(false);
+  try out.pushStr("{\"jsonrpc\":\"2.0\",\"id\":");
+  try json(out, &doc, id);
+  method := match doc.getStr(root, "method") {
+    .Some(s) => s, .None => { return failure(out, "32600", "Invalid Request"); },
+  };
+  params := value(&doc, root, "params");
+  if (method == "ping") return out.pushStr(",\"result\":{}}");
+  if (method == "initialize") {
+    version := field(&doc, params, "protocolVersion");
+    known := version == "2024-11-05" || version == "2025-03-26" || version == "2025-11-25";
+    try out.pushStr(",\"result\":{\"protocolVersion\":");
+    try quote(out, known ? version : "2025-06-18");
+    try out.push(',');
+    try out.pushStr(INFO);
+    return out.pushStr("}}");
+  }
+  if (method != "tools/list" && method != "tools/call") return failure(out, "32601", "Method not found");
+  name := field(&doc, params, "name");
+  args := value(&doc, params, "arguments");
+  if (method == "tools/call") {
+    if (doc.kind(value(&doc, params, "name")) != JsonKind.Str) return failure(out, "32602", "tools/call needs a tool name");
+    for (i: usize = 0; i < NAMES[..].len; i++) {
+      if (NAMES[i] == name) return invoke(a, addr, out, COMMANDS[i], &doc, args);
+    }
+  }
+  if (method == "tools/list" || !*learned) {
+    if let .Ok(reply) = request(a, addr, "{\"cmd\":\"hello\"}", 5000) {
+      try learn(a, list, &reply);
+      *learned = true;
+    }
+  }
+  extra := list.asSlice();
+  if (method == "tools/list") {
+    try out.pushStr(",\"result\":{\"tools\":[");
+    for (i: usize = 0; i < NAMES[..].len; i++) {
+      if (i > 0) try out.push(',');
+      try out.pushStr(TOOLS[i]);
+    }
+    for (i: usize = 0; i < extra.len; i++) {
+      try out.push(',');
+      try out.pushStr(extra[i].schema.asStr());
+    }
+    return out.pushStr("]}}");
+  }
+  for (i: usize = 0; i < extra.len; i++) {
+    if (extra[i].name.asStr() == name) return invoke(a, addr, out, extra[i].command.asStr(), &doc, args);
+  }
+  msg := ByteBuf.new(a);
+  try msg.pushStr("Unknown tool: ");
+  try msg.pushStr(name);
+  return failure(out, "32602", msg.asStr());
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  sys := SystemAllocator.new();
+  a := AllocRef.from(&mut sys);
+  args := match env.argsFromMain(a, argc, argv) { .Ok(v) => v, .Err(_) => { return 2; }, };
+  words := args.asSlice();
+  setting := match env.get(a, "SILK_UI_INSPECT") { .Ok(s) => s, .Err(_) => { return 2; }, };
+  spec: str = "1";
+  if let .Some(s) = &setting { spec = s.asStr(); }
+  if (words.len == 3 && words[1] == "--connect") spec = words[2];
+  else if (words.len != 1) {
+    io.eprintln("usage: ui-inspect-mcp [--connect ADDRESS]");
+    return 2;
+  }
+  addr := match Address.parse(spec) { .Some(v) => v, .None => { return 2; }, };
+  queue := Lines.make(a);
+  line := ByteBuf.new(a);
+  out := ByteBuf.new(a);
+  list := Vec<Extension>.new(a);
+  learned := false;
+  chunk: [8192]u8 = {};
+  while (true) {
+    n := unsafe { os.read(0, (*void)&mut chunk[0], 8192) };
+    if (n < 0) return 1;
+    if (n == 0 && queue.pending() == 0) return 0;
+    if (n == 0) chunk[0] = 10;
+    if let .Err(_) = queue.append(chunk[..(n == 0 ? 1 : (usize)n)]) { return 1; }
+    while (true) {
+      ready := match queue.receive(&mut line) { .Ok(v) => v, .Err(_) => { return 1; }, };
+      if (!ready) break;
+      result := handle(a, addr, line.asStr(), &mut list, &mut learned, &mut out);
+      match result {
+        .Ok(send) => { if (send) io.println(out.asStr()); }, .Err(_) => { return 1; },
+      };
+    }
+  }
+}

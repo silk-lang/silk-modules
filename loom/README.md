@@ -113,6 +113,32 @@ vel run --target loom-mirror -- --check
 
 The example renders text with the packaged font, Vel text shaper and vector rasterizer. The window API uses explicit lifecycle calls. Automatic window declarations, thread separation and multi-platform launchers remain open.
 
+## Notes
+
+[Notes](notes.vel) combines a multiline editor, resizable sidebar, word count, status and dirty indicator with a toolbar for creating, opening, saving, copying and appending notes. The host checks for unsaved work on close. New and Open replace the current note immediately. The default disk adapter reads UTF-8 and writes atomically. Use a custom `Disk` to replace these operations.
+
+```sh
+vel run --target loom-notes
+vel run --target loom-notes -- --check
+```
+
+The [X11 application](notes_app.vel) uses an in-window path prompt. Type a path and press Enter to open or write it, or Escape to cancel. Saving replaces any existing file at that path. The app forwards a worker greeting to the model through a named port. The check opens a real window, waits for the greeting, clicks the editor, types, renders and samples a pixel. Text drawing uses the bundled font and a per-window glyph cache. Use Ctrl+N, Ctrl+O, Ctrl+Shift+S, Ctrl+Shift+C or Ctrl+Shift+V to invoke the toolbar actions. [The editor view](notes_page.vel) wraps glyph clusters, positions the caret by mouse, supports Shift-click and drag selection, and scrolls with the wheel or caret. It caches the word label and row offsets, reflows from the preceding row on text edits and draws visible rows. Bidirectional caret mapping, full IME rendering, desktop menus and native file pickers remain open. The [headless tests](notes_tests.vel) cover menu and dialog events, stale dialog IDs, clipboard, appearance, file drops, multiline UTF-8 save and reopen, pointer capture and both decisions on close.
+
+For interactive inspection on a trusted local machine, run these two commands in separate terminals from the same directory. With no environment setting, Notes opens no listener and keeps no journal.
+
+```sh
+SILK_UI_INSPECT=1 vel run --target loom-notes
+vel run --target loom-devtools
+```
+
+[The debug adapter](notes_debug.vel) records note text, path, status, dirty state and sidebar width. Anyone with access to the socket can read the note, inspect previous text and inject input. Use sample data and a private working directory. Restoring a snapshot cancels a pending path prompt, keeps platform focus and appearance, and marks changed text or paths dirty. It never writes the file. The [debug tests](notes_debug_tests.vel) exercise this path through the same protocol as the standalone inspector, along with CSS, failed edits, comments, resolve, reset and picking.
+
+## L0 scheduling
+
+[loom.l0](l0.vel) implements the input ordering and pool scenarios from Loom's L0 architecture experiments. `OrderLoop` routes Enter based on the current modal generation and settles each input before routing the next. Set input and work budgets in `make`. Use generation zero for root messages. The [tests](l0_tests.vel) check modal dismissal, stale deliveries, fairness and delayed completion.
+
+Each `PoolRuntime` wraps one latest-job slot on a SilkUI work pool. Start a computation with `latest`, check its cancellation token during long operations, and consume progress and completion with `poll`. Replacing a job cancels active work and coalesces pending requests. Older results are filtered by serial number. Jobs use integer payloads and results. The heterogeneous component experiments, service-row type checks and compiler rejection fixtures remain open.
+
 ## Program inspection
 
 [The inspector](inspect.vel) implements the local `silk-ui` program extension. [The counter test](inspect_tests.vel) demonstrates attachment, commands, notifications, state files, live panel rendering and restore. The same test exercises DevTools edits and frame history.
@@ -123,7 +149,7 @@ The example renders text with the packaged font, Vel text shaper and vector rast
 
 [Local DevTools](devtools.vel) offers element picking, hover and selection bounds, searchable element and change lists, edits with comments and resolution, and a 120-frame history. Call `Devtools.apply` with the application's current CSS after a render to layer edits on top. The node generation prevents an edit moving to a recycled ID. `suggest`, `complete`, `step` and `fieldCss` implement the declaration editor and Design field conversions.
 
-These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, complete remote protocol and replay client, native three-column DevTools window, events timeline, accessibility audit and visual golden fixtures remain open. The session reports port requests as work. Full asynchronous command traces, automatic model reflection and automatic mutation and reuse counts remain open.
+These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, complete remote protocol and replay client, full DevTools controls, events timeline, accessibility audit and visual golden fixtures remain open. The session reports port requests as work. Full asynchronous command traces, automatic model reflection and automatic mutation and reuse counts remain open.
 
 ## Inspector transport
 
@@ -133,7 +159,29 @@ These APIs cover a subset of the upstream inspector. The CLI and MCP bridge, com
 2. Call `poll` periodically even when idle. Each call processes at most one request. Input commands pass through the same SilkUI event dispatcher as window input. The adapter settles model and view changes before the next input. Call `apply` on the next host turn for deferred state restores. Schedule a frame when either reports a change.
 3. After drawing, call `afterFrame(&host, &tree, treeChanged)`. It queues subscribed tree changes, frames, initial roots, program messages and Program panel mutations. Pass a change flag covering application and tree edits.
 
-Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. SilkUI test IDs, multi-root filtering, complete computed styles, arbitrary-depth pick paths, event history, screenshots, overlay drawing and remote panel input remain open.
+Send a protocol 3 hello first to keep a socket session open. A different first request gets one reply and disconnects. Supported operations include query, snapshot, tree, basic node inspection, stats, roots, hit testing, hover, click, pointer, scroll, key, press, typing and the program extension. Tree names use an explicit label, node value or the first descendant text of a widget. SilkUI test IDs, multi-root filtering, complete computed styles, arbitrary-depth pick paths, event history, screenshots and generic remote panel input remain open.
+
+[The design adapter](design.vel) handles `setStyle`, `resetStyles`, `edits`, `comment`, `resolve`, `highlight` and `pickMode`. It supports base, hover, active, focus and focus-visible declarations and keeps a shared edit log across inspector connections. Node generations prevent old edits from affecting recycled IDs. The overlay handles dimensions, spacing, position, flex settings, alignment, colors and simple borders and radii. CSS syntax and property support are checked using the Vel CSS parser. Its property catalog includes properties the native renderer cannot display, such as font changes in Notes. The protocol currently returns a reduced change record without full target ancestry or original CSS.
+
+Hosts that use this feature should call `inspector.design.suspend(tree)` before replacing application styles, `design.layout` after rebuilding the tree and `design.paint` over the frame's paint records. For pointer picking, intercept mouse movement and presses using `design.point` while picking is active and render the hover and selected targets. [The Notes launcher](notes_app.vel) demonstrates these steps. It draws one hover and one selection outline. A control that updates its own style while edited may need a fresh render after reset.
+
+## DevTools window
+
+Run [the X11 client](devtools_app.vel) against a trusted protocol 3 inspector. Without `--connect` the address is `1`, the local socket `silk-ui-inspect.sock`. A socket path or loopback TCP port is also accepted.
+
+```sh
+vel run --target loom-devtools -- --connect tcp:9229
+vel run --target loom-devtools -- --check
+vel run --target loom-devtools -- --check-live
+```
+
+The client retries disconnected sessions once per second. It subscribes to tree, frame, pick, edits and message notifications and coalesces refresh requests. `--check` uses an in-memory protocol fixture, verifies outgoing style and restore requests and presents a frame to X11. `--check-live` connects to a running Notes inspector, waits for its tree and message log, selects the root and renders its details.
+
+- Filter the element tree by role, kind or name. Click the disclosure arrow to fold descendants. Up and Down move the selection. Hover and selection highlight the corresponding app nodes. Pick selects the next node pressed in the app. Escape clears a selection and R refreshes.
+- Select a message to inspect the model diff. Restore this step asks the app to restore the saved model on the next host turn. The journal keeps at most 200 steps and skips oversized snapshots.
+- Enter CSS for the selected node, for example `width: 120px; background-color: #1458ac`. Press Enter or Apply. Tab completes a declaration. Up and Down step the last number, with Shift for ten and Alt for a tenth. Reset removes the node's edits. Press Enter in the comment box to leave a comment. Clicking a Changes entry resolves or reopens it.
+
+The standalone client still lacks docking, narrow-window stacking, generic remote extension panels, a full box-model diagram and the complete event and performance timelines. The editor fields use end-of-string editing.
 
 ## DOM hydration
 
@@ -203,4 +251,4 @@ This interface uses typed sibling lists. The parent still routes events to child
 
 ## Scope and origin
 
-Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, full inspector protocol, native DevTools and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.
+Adapted from [Silk Loom at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules), especially `loom/dom/src/html.silk`, `loom/src/ui.silk`, `loom/src/diff.silk`, `loom-components/src` and `loom-navigation/src`. The Vel builder serializes static views directly and can also produce a first DOM batch. The runtime supports one root model with typed nested children. Suspending fiber commands, service injection, automatic persistent state and full command replay, complete tree property diffs, anchor placement, automatic screen mounting and transition drawing, automatic template discovery, the Wasm page and worker entry points, cross-platform window hosting beyond X11 and headless, full inspector protocol, remaining DevTools panels and Ghostty integrations remain open. The browser widgets use native elements and require a host to forward their changes into the model. The docs demo gallery and full Loom Components visual and accessibility fixtures have yet to be ported.

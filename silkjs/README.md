@@ -72,6 +72,8 @@ Call `vm.run()` once. The result is a tagged value or `RuntimeError`. For string
 
 [The interpreter](runtime.vel) supports numeric and text operators, short-circuit evaluation, functions and closures, constructors and prototype lookup, array and object literals, common destructuring and default arguments, loops, switch, try/catch and a subset of builtins. [Decimal conversion](format.vel) rounds the exact binary significand and uses the lexer to check shortest round trips. See [runtime tests](runtime_tests.vel).
 
+Object iterators can implement `[Symbol.iterator]()`, `next()` and `return()`. The VM consumes them through `for...of`, array spread and `Array.from` with an optional mapper. It closes them on early loop exit, return and exceptions in the loop body. Arrays and strings retain their specialized iteration paths. Custom overrides on those types, array-like objects without iterators and Unicode code-point iteration remain incomplete.
+
 The following command runs the original self-checking scripts in [the fixture list](runtime-fixtures.txt) from the adjacent pinned checkout. These 45 scripts passed with matching output on direct and LLVM at `-O3` and Node.js 24.19.0. The selection covers mapped arguments, closures, TDZ checks, exception paths, comparisons, construction, bitwise operations, decimal formatting and string coercion. Passing a script checks observable behavior for that case. It does not establish that the corresponding optimization or garbage collection strategy has been ported.
 
 ```sh
@@ -107,3 +109,13 @@ build/silkjs-module "$d/module_using_export.js" "$d/module_using_export_fixture.
 - `encodePc2Line(alloc, &mut index, mode, definition, positions)` returns an owned QuickJS PC2LINE table. Specify `.Legacy` for statement positions or `.Ecma` for call sites. `Pc2Line.make(table)` borrows the table. Reader `lookup(pc)` returns one-based coordinates, resumes on forward queries and restarts on backward ones. Use `FUNCTION_DEFINITION_PC` for the header. Missing or malformed entries yield (0, 0).
 
 Run `vel task check silkjs both` and `vel task optimized silkjs both` from the checkout root. Tests use independent upstream table bytes. See [LICENSE.quickjs](LICENSE.quickjs). [Registry resolution](../silkjs_pm/) and [compression](../compression/) are separate modules.
+
+## Optional native providers
+
+Use `vm.runWith(name, &mut provider)` to install one synchronous global function for a VM run. Implement `NativeHost.call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError>` in the provider. The host can dispatch to multiple capabilities using the first argument. A regular JS module can expose a public API over that function. The [SQLite provider](../silkjs_sqlite/) is one example. Ordinary `vm.run()` installs no provider.
+
+- Read `args.count` and `args.arg(vm, i)`. Missing arguments yield `undefined()`. Use `vm.asText`, `size`, `keyAt`, `valueAt` and `getField` to inspect strings, arrays and own data properties. These accessors skip prototype lookup, getters and proxy traps.
+- Build return values with `vm.string`, `object`, `array`, `put`, `setField` and `push`. `vm.raise(value)` throws a catchable JS value. `vm.arity(function)` reads the declared parameter count. `vm.callback(function, args)` calls a script function. Check `vm.fault` afterwards. The provider is detached during its call, including callbacks, to prevent recursive borrowing.
+- `bigint(i64)` and `bigintValue(value)` preserve signed 64-bit native integers. Decimal formatting, truthiness and equality use both words. This covers SQLite's integer range. The VM still lacks arbitrary-precision arithmetic.
+
+Only use VM values from the same execution. Native providers are trusted code. They must validate script arguments and enforce their own resource limits. A VM step limit does not bound the work of a native operation.

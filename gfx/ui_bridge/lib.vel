@@ -1,0 +1,173 @@
+// Device-owned offscreen target. The Image borrows tightly packed,
+// premultiplied pixels until the next present or resize.
+import modules { gfxRenderer, uiPaint, color, silkui }
+import webgpu { Device, GpuError, Handle, Pass }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Be }
+
+pub enum BridgeTransport { CpuReadbackCopy, SameDeviceTexture }
+
+// Queue ordering makes the texture available to subsequent submissions on
+// this device. A token describes one publication, not an immutable snapshot.
+pub struct SharedFrame {
+  pub texture: Handle,
+  pub view: Handle,
+  pub width: u32,
+  pub height: u32,
+  pub surfaceId: u32,
+  pub format: u32,
+  pub opaque: bool,
+  owner: usize,
+  serial: u64,
+}
+
+pub struct CanvasNode { pub id: u32, generation: u64, surfaceId: u32 }
+
+pub fn colorFormat(preferZeroCopy: bool) -> u32 {
+  return preferZeroCopy ? sys.WGPUTextureFormat_BGRA8Unorm : sys.WGPUTextureFormat_RGBA8Unorm;
+}
+
+pub owned struct GfxCanvasTarget {
+  surface: u32,
+  serial: u64,
+  shared: bool,
+  pixelWidth: u32,
+  pixelHeight: u32,
+  forceOpaque: bool,
+  colorType: u32,
+  pub pass: Pass,
+  renderTexture: Handle,
+  buffer: Handle,
+  beginMark: usize,
+  endMark: usize,
+  bytes: Vec<u8>,
+  pixels: Vec<u32>,
+}
+
+fn validSize(w: u32, h: u32) -> bool { return w > 0 && h > 0 && w <= 8192 && h <= 8192; }
+
+impl GfxCanvasTarget {
+  fn allocate(self: &mut Self, g: &mut Device, w: u32, h: u32) -> Result<bool,GpuError> {
+    pitch := (w*4+255)&0xffffff00U;
+    self.bytes.clear();
+    self.pixels.clear();
+    match self.bytes.pushRepeated(0,(usize)pitch*h) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } }
+    match self.pixels.pushRepeated(0,(usize)w*h) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } }
+    self.renderTexture = try g.texture(w,h,self.colorType,1,sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc|sys.WGPUTextureUsage_TextureBinding);
+    view := try g.textureView(self.renderTexture);
+    self.pass = try gfxRenderer.scenePass(g,view,w,h);
+    self.buffer = try g.buffer((usize)pitch*h,sys.WGPUBufferUsage_MapRead|sys.WGPUBufferUsage_CopyDst);
+    self.shared = false;
+    self.serial++;
+    self.pixelWidth = w;
+    self.pixelHeight = h;
+    self.endMark = g.mark();
+    return .Ok(true);
+  }
+
+  pub fn createFromDevice(a: AllocRef, g: &mut Device, surfaceId: u32, w: u32, h: u32,
+    preferZeroCopy: bool) -> Result<Self,GpuError> {
+    if (!validSize(w,h)) return .Err(.InvalidRange);
+    target: GfxCanvasTarget = { .surface = surfaceId, .forceOpaque = true, .colorType = colorFormat(preferZeroCopy),
+      .beginMark = g.mark(), .bytes = Vec<u8>.new(a), .pixels = Vec<u32>.new(a) };
+    match target.allocate(g,w,h) {
+      .Ok(_) => { return .Ok(target); },
+      .Err(e) => { g.resetTo(target.beginMark); return .Err(e); }
+    }
+  }
+
+  pub fn width(self: &Self) -> u32 { return self.pixelWidth; }
+  pub fn height(self: &Self) -> u32 { return self.pixelHeight; }
+  pub fn surfaceId(self: &Self) -> u32 { return self.surface; }
+  pub fn format(self: &Self) -> u32 { return self.colorType; }
+  pub fn texture(self: &Self) -> Handle { return self.renderTexture; }
+  pub fn isOpaque(self: &Self) -> bool { return self.forceOpaque; }
+  pub fn setOpaque(self: &mut Self, opaque: bool) { self.forceOpaque = opaque; }
+  pub fn isZeroCopy(self: &Self) -> bool { return self.shared; }
+  pub fn transport(self: &Self) -> BridgeTransport {
+    return self.shared ? BridgeTransport.SameDeviceTexture : BridgeTransport.CpuReadbackCopy;
+  }
+
+  pub fn presentShared(self: &mut Self, g: &mut Device) -> Result<SharedFrame,GpuError> {
+    if (!g.live(self.renderTexture) || !g.live(self.pass.color)) return .Err(.InvalidHandle);
+    try g.submit();
+    self.serial++;
+    self.shared = true;
+    frame: SharedFrame = { self.renderTexture,self.pass.color,self.pixelWidth,self.pixelHeight,self.surface,
+      self.colorType,self.forceOpaque,unsafe { (usize)self.pixels.asSlice().ptr },self.serial };
+    return .Ok(frame);
+  }
+
+  pub fn current(self: &Self, g: &Device, frame: SharedFrame) -> bool {
+    return self.shared && self.serial == frame.serial && self.surface == frame.surfaceId &&
+      g.live(frame.texture) && g.live(frame.view) && frame.owner == unsafe { (usize)self.pixels.asSlice().ptr };
+  }
+
+  // This device uses stack-like resource scopes. Never invalidate resources
+  // owned by an unrelated caller after this target.
+  pub fn resize(self: &mut Self, g: &mut Device, w: u32, h: u32) -> Result<bool,GpuError> {
+    if (!validSize(w,h)) return .Err(.InvalidRange);
+    if (!g.live(self.renderTexture)) return .Err(.InvalidHandle);
+    if (w == self.pixelWidth && h == self.pixelHeight) return .Ok(false);
+    if (g.mark() != self.endMark) return .Err(.InvalidState);
+    // A CPU allocation failure must leave the prior presentation usable.
+    size := (usize)((w*4+255)&0xffffff00U)*h;
+    if (size > self.bytes.len()) {
+      extra := size-self.bytes.len();
+      match self.bytes.reserveExact(extra) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } }
+    }
+    count := (usize)w*h;
+    if (count > self.pixels.len()) {
+      extra := count-self.pixels.len();
+      match self.pixels.reserveExact(extra) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } }
+    }
+    g.resetTo(self.beginMark);
+    self.pixelWidth = 0;
+    self.pixelHeight = 0;
+    match self.allocate(g,w,h) {
+      .Ok(_) => { return .Ok(true); },
+      .Err(e) => { g.resetTo(self.beginMark); return .Err(e); }
+    }
+  }
+
+  pub fn present(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    pitch := try g.copyTexture(self.renderTexture,self.buffer,0);
+    try g.submit();
+    try g.readBuffer(self.buffer,0,self.bytes.asMutSlice());
+    try g.checkErrors();
+    self.serial++;
+    self.shared = false;
+    src := self.bytes.asSlice();
+    dst := self.pixels.asMutSlice();
+    for (y: usize = 0; y < self.pixelHeight; y++) {
+      for (x: usize = 0; x < self.pixelWidth; x++) {
+        rgba := readU32Be(src,y*pitch+4*x);
+        if (self.colorType == sys.WGPUTextureFormat_BGRA8Unorm)
+          rgba = (rgba&0x00ff00ffU) | ((rgba&0xff00U)<<16) | (rgba>>16 & 0xff00U);
+        dst[y*self.pixelWidth+x] = self.forceOpaque ? rgba|255U : color.premultiply(rgba);
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn image(self: &Self) -> uiPaint.Image {
+    value: uiPaint.Image = { (usize)self.pixelWidth,(usize)self.pixelHeight,self.pixels.asSlice() };
+    return value;
+  }
+
+  pub fn attachToCanvasNode(self: &Self, tree: &silkui.Tree, id: u32) -> Option<CanvasNode> {
+    node := match tree.view(id) { .Some(n) => n, .None => { return .None; } };
+    if (node.kind != silkui.NodeKind.Canvas) return .None;
+    token: CanvasNode = { id,node.generation,self.surface };
+    return .Some(token);
+  }
+
+  pub fn attachedImage<'a>(self: &'a Self, tree: &silkui.Tree, token: CanvasNode) -> Option<uiPaint.Image<'a>> {
+    if (self.shared) return .None;
+    live := match self.attachToCanvasNode(tree,token.id) { .Some(n) => n, .None => { return .None; } };
+    if (live.surfaceId != token.surfaceId || live.generation != token.generation) return .None;
+    return .Some(self.image());
+  }
+}

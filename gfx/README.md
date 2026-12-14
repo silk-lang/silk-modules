@@ -76,3 +76,7 @@ The [native scene bridge](renderer.vel) is available as `gfxRenderer` through th
 Upload a `GpuMesh` once from indexed `PbrVertex` slices. Use `packGeometry` with reusable staging storage for glTF meshes. Absent UVs default to zero and absent tangents use a perpendicular to the normal. After animation, repack the vertices and call `mesh.update` to preserve the index buffer. Compile a `ScenePipeline` for the target color format, and create one `SceneObject` per independent uniform block. Supply a texture view and sampler only for graphs with a texture node.
 
 Create a depth attachment with `scenePass` and reuse it while the target dimensions remain unchanged. Extract a `RenderView`, build each object's `Uniforms.fromView` from its draw, time and light vector, then update the object and submit its draw with the others in the pass. Materials are selected by the caller through shader graphs. Automatic glTF material translation, multi-light shadow passes and full render-graph execution remain outstanding.
+
+## Frame packets and UI canvases
+
+The [engine](engine/README.md) consumes SK3D v1 frame packets, picks transformed primitives, groups visible instances, and renders to a [SilkUI canvas target](ui_bridge/README.md). Both packages use path dependencies on the graphics facade and WebGPU packages in this repository. See the [standalone example](engine/example/main.vel) for an end-to-end rendering and readback test.

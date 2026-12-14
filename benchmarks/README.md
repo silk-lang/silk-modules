@@ -1,6 +1,51 @@
 # Vel module benchmarks
 
-## Self-hosted compiler
+## Current results
+
+[Latest paired runtime data](latest.csv) compares 87ca37a with the expanded ports on Linux x86-64, logical CPU 2 in a shared VM. Both used Vel a2ac953 and `-O3`. The [runner](compare.py) discarded a warmup, alternated launch order, checked every output and recorded 21 pairs per workload. The graphics entries use 31 new pairs after the atlas optimization. Negative percentages indicate shorter times.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −14.8% | −15.5% |
+| SVG icon | −9.0% | −19.5% |
+| CSS cascade | −8.8% | −18.8% |
+| Atlas packing | −70.3% | −70.5% |
+
+Of 26 paired medians, 20 were lower, one rounded to zero and five were higher by 0.1–5.6%. All five increases had interquartile ranges crossing zero. LLVM Loom rotation, the largest increase, measured +2.9% in an additional 31-pair run. [The repeat data](repeats.csv) includes those LLVM Loom runs and the graphics rerun. The earlier unoptimized atlas measured +3.9% on LLVM. Linking shelf endpoints now lets allocation skip incompatible rows without scanning every tile. Two separate 100,000-operation comparisons against the original allocator matched every position, slot and generation on Direct and LLVM.
+
+[Picking](../gfx/engine/bench/) still has a measurable gap against Silk. Scalar geometry queries took 62.42 ms of user CPU versus 21.14 ms. A separate Vel row API took 22.94 ms versus a 20.08 ms Silk scalar reference. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching Silk benchmark. These are separate comparisons from the seven shared Vel benchmark programs.
+
+### Compiler costs
+
+A separate seven-round measurement used the 20-module workload described below. Each Vel compiler used LLVM at `-O2` and compiled the workload with Direct at `-O0`. Results are medians. The same driver compiled the C translation units in `vel cc` mode.
+
+| Compiler | Cold elapsed | Warm elapsed | Cold CPU | Cold peak RSS |
+|---|---:|---:|---:|---:|
+| Vel 45dbae8 | 145.86 ms | 2.12 ms | 141.46 ms | 27.86 MiB |
+| Vel a2ac953 | 142.03 ms | 1.98 ms | 140.10 ms | 28.78 MiB |
+| C via a2ac953 | 200.58 ms | 2.19 ms | 196.98 ms | 46.33 MiB |
+
+Peak memory for the cold Vel build rose by 0.92 MiB. This workload does not measure large package graphs or link-time optimization.
+
+## Runtime measurements at Vel 05c6267
+
+[These measurements](selfhost-05c6267.csv) compare Vel modules 7b7809f against 87ca37a on Linux x86-64. Both used the same compiler, standard library and optimization level (`-O3`). [The paired runner](compare.py) pinned both executables to logical CPU 2 in a shared VM. It discarded a warmup, reversed order on alternate pairs, and checked all outputs across 21 pairs. Lower is faster.
+
+| Workload | Direct paired median | LLVM paired median |
+|---|---:|---:|
+| Grid edit | −12.8% | −22.1% |
+| SVG icon | −8.5% | −17.7% |
+| CSS cascade | −9.0% | −19.5% |
+
+Of 26 paired medians, 16 fell, one rounded to zero and nine rose by 0.1–3.7%. All nine increases had interquartile ranges crossing zero. The measurements do not rule out regressions.
+
+[CRDT timings and checksums](crdt-05c6267.csv) compare the seeded editor benchmark against the pinned Silk source with [a clock reporting change](crdt-clock.patch) to avoid millisecond truncation. All six checksums matched. In 33 rounds both Vel backends had lower medians on all six workloads. For example, 50 checkouts took 64.056 ms in Silk, 37.866 ms with Vel Direct, and 33.168 ms with Vel LLVM.
+
+[WebGPU](../gpu/bench/compare.py) compared CPU nanoseconds per frame against the original Silk release executable using Dawn, Mesa 25.0.7 Lavapipe Vulkan and two software rasterizer threads. Five pairs of five frames passed the output checks. Vel to Silk median ratios were 0.915 for draws, 0.963 for writes, 0.932 for binds, 1.312 for 10,000 rectangles and 0.896 for 100,000 rectangles. The 10,000-rectangle case changed direction over seven pairs of 15 frames. It measured 54,540 ns in Vel and 62,667 ns in Silk, ratio 0.870. The shared VM showed considerable variance. These software Vulkan numbers do not characterize discrete GPU performance.
+
+The compiler comparison below was repeated with Vel 05c6267. Median cold elapsed time was 149.79 ms versus 150.77 ms on 45dbae8 and 226.43 ms for C. Cold CPU time increased from 146.39 ms to 147.94 ms, peak memory from 27.61 to 28.84 MiB, and warm elapsed time from 2.21 ms to 2.46 ms. C used 217.94 ms of cold CPU, 46.33 MiB peak memory and 2.40 ms warm elapsed.
+
+## Self-hosted compiler da019c7
 
 [Paired runtime measurements](selfhost.csv) compare the same seven benchmark programs on Vel modules 87ca37a and the expanded ports. Both used the self-hosted compiler `da019c7` from the accompanying Vel patch at `-O3` on Linux x86-64, logical CPU 2 in a shared VM. The [runner](compare.py) checks the output of every launch, excludes a warmup and alternates the order of 21 pairs. A negative percentage means less time on the candidate.
 

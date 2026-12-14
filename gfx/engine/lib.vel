@@ -1,0 +1,231 @@
+pub import text { TextSlotTable, MAX_TEXT_SLOTS }
+pub import extrude { ExtrudeConfig, TextMetricsData, TextSlotError, extrudeTextToPbrMesh, extrudePathToPbrMesh }
+pub import frame {
+  Pick, RaycastHit, RowHit, raycastSphereRow, localBoundsOf, intersectSphere, raycastLocalBounds, raycastGeometry,
+  Frame, Uniforms, PointLight, PackedInstance, PacketCamera, PacketError, validatePacket,
+  HEADER_BYTES, MESH_STRIDE, LIGHT_STRIDE, MAX_MESHES, MAX_LIGHTS, MAX_PACKET_BYTES, ABSENT_TEXT_SLOT,
+  FLAG_SHADOWS, FLAG_CLUSTERED, FLAG_AGX, FLAG_GTAO, FLAG_DOF, FLAG_BLOOM, FLAG_SMAA, FLAG_ORB_ENABLED
+}
+import modules { gfx, gfxRenderer }
+pub import bridge { GfxCanvasTarget, SharedFrame, colorFormat }
+pub import passes { computeCascadeViewProj, SHADOW_RES }
+import passes { SunShadows, PostPass }
+import webgpu { Device, GpuError, Handle, Draw, Pass }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import shader { SOURCE }
+
+pub owned struct CanvasEngine {
+  gpu: Device,
+  mega: gfx.PrimitiveMegaMesh,
+  list: gfx.DrawList,
+  draw: Draw,
+  uniforms: Handle,
+  instances: Handle,
+  visible: Handle,
+  sun: SunShadows,
+  post: PostPass,
+  frameMark: usize,
+  textMark: usize,
+  ownedMark: usize,
+  slots: TextSlotTable,
+  textDraw: Draw,
+  pub shadowDrawCount: usize,
+  pub target: GfxCanvasTarget,
+  pub scene: Frame,
+  pub drawCount: usize,
+  pub visibleCount: usize,
+}
+
+impl CanvasEngine {
+  pub fn create(a: AllocRef, path: str, backend: u32, surfaceId: u32, w: u32, h: u32,
+      preferZeroCopy: bool) -> Result<Self,GpuError> {
+    if (sizeof(Uniforms) != 1152 || sizeof(PackedInstance) != 160) return .Err(.Incompatible);
+    g := try Device.open(a,path,backend);
+    mega := match gfx.createPrimitiveMegaMesh(a) { .Ok(m) => m, .Err(_) => { return .Err(.Allocation); } };
+    mesh := try gfxRenderer.GpuMesh.upload(&mut g,mega.mesh.vertices.asSlice(),mega.mesh.indices.asSlice());
+    g.pushValidation();
+    pipeline := try gfxRenderer.ScenePipeline.fromWgsl(&mut g,SOURCE,colorFormat(preferZeroCopy));
+    u := try g.buffer(sizeof(Uniforms),sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
+    storage := sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_CopyDst;
+    items := try g.buffer(280*sizeof(PackedInstance),storage);
+    ids := try g.buffer(280*4*4,storage);
+    sun := try SunShadows.create(&mut g,items,ids);
+    group := try sun.surfaceGroup(&mut g,pipeline.pipeline,u,items,ids);
+    try g.popValidation();
+    target := try GfxCanvasTarget.createFromDevice(a,&mut g,surfaceId,w,h,preferZeroCopy);
+    mark := g.mark();
+    engine: CanvasEngine = { .gpu = g, .mega = mega, .list = gfx.DrawList.make(a),
+      .draw = mesh.draw(pipeline.pipeline,group), .uniforms = u, .instances = items, .visible = ids,
+      .sun = sun, .frameMark = mark, .textMark = mark, .ownedMark = mark, .slots = TextSlotTable.make(a), .target = target, .scene = Frame.make() };
+    return .Ok(engine);
+  }
+
+  pub fn resize(self: &mut Self, w: u32, h: u32) -> Result<bool,GpuError> {
+    if (w == self.target.width() && h == self.target.height()) return .Ok(false);
+    if (w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.InvalidRange);
+    if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+    self.gpu.resetTo(self.frameMark);
+    self.post.pipeline = Handle.none();
+    self.slots.dirty = true;
+    self.textMark = self.frameMark;
+    self.ownedMark = self.frameMark;
+    try self.target.resize(&mut self.gpu,w,h);
+    self.frameMark = self.gpu.mark();
+    self.textMark = self.frameMark;
+    self.ownedMark = self.frameMark;
+    return .Ok(true);
+  }
+
+  pub fn resourceCount(self: &Self) -> usize { return self.gpu.mark(); }
+  pub fn device(self: &mut Self) -> &mut Device { return &mut self.gpu; }
+  pub fn current(self: &Self, image: SharedFrame) -> bool { return self.target.current(&self.gpu,image); }
+
+  pub fn loadFont(self: &mut Self, bytes: &[u8]) -> Result<bool,TextSlotError> {
+    return self.slots.loadFont(bytes);
+  }
+
+  pub fn setText(self: &mut Self, slot: usize, value: str, weight: f32, depth: f32,
+      bevel: f32) -> Result<TextMetricsData,TextSlotError> {
+    metric := try self.slots.setText(slot,value,weight,depth,bevel);
+    self.scene.textBounds[slot] = metric.bounds;
+    self.scene.textMask |= 1U<<slot;
+    return .Ok(metric);
+  }
+
+  pub fn clearText(self: &mut Self, slot: usize) -> Result<bool,TextSlotError> {
+    changed := try self.slots.clearText(slot);
+    self.scene.textMask &= ~(1U<<slot);
+    return .Ok(changed);
+  }
+
+  fn prepare(self: &mut Self, usePost: bool) -> Result<bool,GpuError> {
+    newPost := usePost && !self.post.pipeline.present();
+    if (newPost || self.slots.dirty) {
+      if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+      self.gpu.resetTo(self.textMark);
+      self.ownedMark = self.textMark;
+      self.slots.dirty = true;
+    }
+    if (newPost) {
+      self.post = match PostPass.create(&mut self.gpu,&self.sun,self.uniforms,self.instances,self.visible,
+        self.target.width(),self.target.height(),self.target.format()) {
+        .Ok(v) => v, .Err(e) => { self.gpu.resetTo(self.ownedMark); return .Err(e); }
+      };
+      self.ownedMark = self.gpu.mark();
+      self.textMark = self.ownedMark;
+    }
+    if (self.slots.dirty) {
+      geometry := &self.slots.geometry;
+      if (!geometry.indices.isEmpty()) {
+        mesh := match gfxRenderer.GpuMesh.upload(&mut self.gpu,geometry.vertices.asSlice(),geometry.indices.asSlice()) {
+          .Ok(v) => v, .Err(e) => { self.gpu.resetTo(self.textMark); return .Err(e); }
+        };
+        self.textDraw = mesh.draw(self.draw.pipeline,self.draw.group);
+      }
+      self.ownedMark = self.gpu.mark();
+      self.slots.dirty = false;
+    }
+    return .Ok(true);
+  }
+
+  fn drawGroups(self: &mut Self, first: usize, end: usize, pass: Pass, pipeline: Handle,
+      group: Handle, draws: &mut [Draw]) -> Result<usize,GpuError> {
+    prevText := false;
+    count: usize = 0;
+    for (i := first; i < end; i++) {
+      if (self.list.groupCount[i] == 0) continue;
+      cmd := match self.list.draw(i,&self.mega,self.slots.slices) { .Some(d) => d, .None => { return .Err(.InvalidRange); } };
+      if (cmd.indexCount == 0) continue;
+      isText := (i%32) >= 24;
+      d := isText ? self.textDraw : self.draw;
+      d.pipeline = pipeline;
+      d.group = count == 0 ? group : Handle.none();
+      if (count > 0 && prevText == isText) d.vertex = Handle.none();
+      prevText = isText;
+      d.count = cmd.indexCount;
+      d.first = cmd.firstIndex;
+      d.instances = cmd.instanceCount;
+      d.firstInstance = cmd.firstInstance;
+      d.baseVertex = cmd.baseVertex;
+      draws[count++] = d;
+    }
+    try self.gpu.render(pass,draws[..count]);
+    return .Ok(count);
+  }
+
+  fn encode(self: &mut Self) -> Result<bool,GpuError> {
+    if (self.scene.meshCount > MAX_MESHES || self.scene.orbCount > MAX_LIGHTS ||
+        self.scene.uniforms.activeLights > MAX_LIGHTS) return .Err(.InvalidRange);
+    usePost := (self.scene.uniforms.flags & (FLAG_GTAO|FLAG_DOF|FLAG_BLOOM|FLAG_SMAA|FLAG_AGX)) != 0;
+    try self.prepare(usePost);
+    n := self.scene.meshCount+self.scene.orbCount;
+    cascades := try self.sun.update(&mut self.gpu,&mut self.scene);
+    total := match self.list.compileDrawList(&self.mega,self.scene.instances[..n],
+      self.scene.uniforms.viewProj,(f32)self.target.height(),self.scene.uniforms.cascades[..cascades],SHADOW_RES) {
+      .Ok(count) => count, .Err(_) => { return .Err(.Allocation); }
+    };
+    self.visibleCount = self.list.groupFirst[512];
+    if (usePost) {
+      self.scene.uniforms.post = gfx.Vec4.new(self.scene.bloomIntensity,self.scene.focusDistance,self.scene.dofBlur,0);
+      self.scene.uniforms.planes = gfx.Vec4.new(self.scene.camera.near,self.scene.camera.far,0,0);
+    }
+    unsafe {
+      if (total > 0 || usePost) {
+        u: &[u8] = { .ptr = (*const u8)&self.scene.uniforms, .len = sizeof(Uniforms) };
+        try self.gpu.writeBuffer(self.uniforms,0,u);
+      }
+      if (total > 0) {
+        items: &[u8] = { .ptr = (*const u8)&self.scene.packed[0], .len = n*sizeof(PackedInstance) };
+        ids: &[u8] = { .ptr = (*const u8)self.list.visibleIds.asSlice().ptr, .len = total*4 };
+        try self.gpu.writeBuffer(self.instances,0,items);
+        try self.gpu.writeBuffer(self.visible,0,ids);
+      }
+    }
+    draws: [280]Draw = {};
+    try self.gpu.begin();
+    self.shadowDrawCount = 0;
+    for (i: usize = 0; i < cascades; i++) {
+      start := 512+i*32;
+      pass := self.sun.pass[i];
+      pipeline := self.sun.pipeline;
+      group := self.sun.group[i];
+      self.shadowDrawCount += try self.drawGroups(start,start+32,pass,pipeline,group,draws);
+    }
+    if (usePost) {
+      self.post.hdr.clear = self.target.pass.clear;
+      pass := self.post.hdr;
+      pipeline := self.post.pipeline;
+      group := self.post.group;
+      self.drawCount = try self.drawGroups(0,512,pass,pipeline,group,draws);
+      composite: Pass = { .color = self.target.pass.color };
+      draws[0] = self.post.quad;
+      try self.gpu.render(composite,draws[..1]);
+    } else {
+      pass := self.target.pass;
+      pipeline := self.draw.pipeline;
+      group := self.draw.group;
+      self.drawCount = try self.drawGroups(0,512,pass,pipeline,group,draws);
+    }
+    return .Ok(true);
+  }
+
+  pub fn renderAndPresent(self: &mut Self) -> Result<bool,GpuError> {
+    match self.encode() { .Ok(_) => {}, .Err(e) => { self.gpu.discard(); return .Err(e); } }
+    match self.target.present(&mut self.gpu) {
+      .Ok(_) => { return .Ok(true); }, .Err(e) => { self.gpu.discard(); return .Err(e); }
+    }
+  }
+
+  pub fn readbackShared(self: &mut Self, frame: SharedFrame) -> Result<bool,GpuError> {
+    if (!self.current(frame)) return .Err(.InvalidHandle);
+    try self.gpu.begin();
+    return self.target.present(&mut self.gpu);
+  }
+
+  pub fn renderShared(self: &mut Self) -> Result<SharedFrame,GpuError> {
+    match self.encode() { .Ok(_) => {}, .Err(e) => { self.gpu.discard(); return .Err(e); } }
+    return self.target.presentShared(&mut self.gpu);
+  }
+}

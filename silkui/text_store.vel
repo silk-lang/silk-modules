@@ -1,0 +1,429 @@
+// Adapted from ui-text/src/fonts.silk, glyphs.silk and token_runs.silk.
+// Face data is borrowed. Styles, shape plans, cache keys and glyphs are owned.
+import fonts { Font, Plan, Glyph, Feature, Variation, ShapeError }
+import fonts
+import fonts.plan { makePlanForScript }
+import fonts.variations as variations { Coords }
+import fonts.view { word, signedWord }
+import fonts.separable { AsciiSet, wordSafeAscii, spaceSeparable }
+import std.text.utf8
+import fonts.faces { Request, Style, regular }
+import fonts.collection
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.hash
+import std.text
+import std.num { f32IsFinite }
+
+// Latin letters and common punctuation with no bidi, script or
+// combining-mark transitions. Keep ignorable characters on the full path.
+pub fn plainLatin(cp: u32) -> bool {
+  return (cp >= 32 && cp <= 126) || (cp >= 0xc0 && cp <= 0x24f) ||
+    (cp >= 0x1e00 && cp <= 0x1eff) || (cp >= 0x2010 && cp <= 0x2015) ||
+    (cp >= 0x2018 && cp <= 0x201f) || cp == 0x2026;
+}
+
+pub enum TextError { Allocation, InvalidStyle, InvalidText, InvalidRange, ShapeFailed, Limit }
+pub enum Transform : u8 { None, Uppercase, Lowercase, Capitalize, FullWidth }
+
+pub fn checked(value: Result<bool, AllocError>) -> Result<bool, TextError> {
+  return match value { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+}
+
+pub struct Treatment {
+  pub lineHeight: f32,
+  pub letterSpacing: f32,
+  pub wordSpacing: f32,
+  pub transform: Transform,
+  pub noKerning: bool,
+  pub noLigatures: bool,
+  pub noOpticalSizing: bool,
+}
+
+pub struct TextStyle<'a> {
+  pub families: &'a [str<'a>],
+  pub size: f32,
+  pub request: Request,
+  pub treatment: Treatment,
+  features: [16]Feature,
+  featureCount: usize,
+  variations: [6]Variation,
+  variationCount: usize,
+}
+
+impl<'a> TextStyle<'a> {
+  pub fn make(families: &'a [str<'a>], size: f32) -> Self {
+    s: TextStyle<'a> = { .families = families, .size = size, .request = regular() };
+    return s;
+  }
+
+  pub fn addFeature(self: &mut Self, spec: str) -> bool {
+    if (self.featureCount == 16) return false;
+    f := match fonts.parseFeature(spec) { .Some(v) => v, .None => { return false; }, };
+    // A subrange would need to be remapped at every script and line break.
+    if (f.start != 0 || f.end != 4294967295) return false;
+    self.features[self.featureCount++] = f;
+    return true;
+  }
+
+  pub fn setVariation(self: &mut Self, axis: str, value: f32) -> bool {
+    tag := fonts.tag(axis);
+    if (axis.len != 4 || tag == 0 || !f32IsFinite(value)) return false;
+    for (i: usize = 0; i < self.variationCount; i++) {
+      if (self.variations[i].tag == tag) { self.variations[i].value = value; return true; }
+    }
+    if (self.variationCount == 6) return false;
+    self.variations[self.variationCount++] = { tag, value };
+    return true;
+  }
+}
+
+pub struct FontMetrics {
+  pub ascent: f32, pub descent: f32, pub lineGap: f32,
+  pub xHeight: f32, pub capHeight: f32,
+  pub zeroAdvance: f32, pub spaceAdvance: f32,
+  pub subscriptOffset: f32, pub superscriptOffset: f32,
+  pub lineHeight: f32, pub baseline: f32,
+}
+
+pub struct KeyInfo {
+  pub style: usize, pub face: usize, pub size: f32,
+}
+
+struct Key {
+  info: KeyInfo,
+  coords: Coords,
+  metrics: FontMetrics,
+}
+
+struct Registered {
+  size: f32,
+  treatment: Treatment,
+  start: usize,
+  count: usize,
+  features: [16]Feature,
+  featureCount: usize,
+  variations: [12]Variation,
+  variationCount: usize,
+}
+
+fn rounded(n: f32) -> f32 { return (f32)(i32)(n < 0 ? n - 0.5 : n + 0.5); }
+
+fn metrics(face: &Font, coords: &Coords, style: &Registered) -> FontMetrics {
+  m: FontMetrics = {};
+  scale := style.size / (f32)face.unitsPerEm;
+  line := variations.line(face, coords);
+  m.ascent = rounded((f32)line.top * scale);
+  m.descent = rounded((f32)(line.height - line.top) * scale);
+  os := face.os2;
+  gap := face.lineGap;
+  if (os.len >= 74 && (word(os, 62) & 128) != 0) gap = signedWord(os, 72);
+  m.lineGap = rounded((f32)gap * scale);
+  m.xHeight = os.len >= 90 ? (f32)signedWord(os, 86) * scale : 0;
+  m.capHeight = os.len >= 90 ? (f32)signedWord(os, 88) * scale : 0;
+  if (m.xHeight <= 0) m.xHeight = style.size * 0.5;
+  if (m.capHeight <= 0) m.capHeight = m.ascent;
+  m.zeroAdvance = (f32)variations.advanceX(face, coords, fonts.glyphId(face, 48)) * scale;
+  m.spaceAdvance = (f32)variations.advanceX(face, coords, fonts.glyphId(face, 32)) * scale;
+  if (os.len >= 26) {
+    m.subscriptOffset = (f32)signedWord(os, 16) * scale;
+    m.superscriptOffset = (f32)signedWord(os, 24) * scale;
+  }
+  m.lineHeight = style.treatment.lineHeight;
+  if (m.lineHeight <= 0) m.lineHeight = m.ascent + m.descent + m.lineGap;
+  if (m.lineHeight <= 0) m.lineHeight = style.size;
+  m.baseline = m.ascent + (m.lineHeight - m.ascent - m.descent) * 0.5;
+  return m;
+}
+
+owned struct Shaper {
+  fontKey: usize,
+  rtl: bool,
+  script: usize,
+  plan: Plan,
+  safe: AsciiSet,
+  separate: bool,
+}
+
+pub struct PositionedGlyph {
+  pub glyph: usize, pub cluster: usize,
+  pub x: f32, pub y: f32, pub advance: f32,
+}
+
+pub struct GlyphRun {
+  pub fontKey: usize, pub face: usize, pub size: f32,
+  pub rtl: bool, pub advance: f32,
+  pub first: usize, pub count: usize,
+}
+
+struct Entry {
+  run: GlyphRun,
+  plan: usize,
+  start: usize,
+  len: usize,
+  bucket: usize,
+  previous: usize,
+}
+
+pub owned struct GlyphStore {
+  entries: Vec<Entry>,
+  positions: Vec<PositionedGlyph>,
+  bytes: ByteBuf,
+  buckets: [1024]usize,
+  pub hits: usize,
+  pub misses: usize,
+  pub shaperBytes: usize,
+  pub reuse: bool,
+}
+
+impl GlyphStore {
+  pub fn make(a: AllocRef) -> Self {
+    store: GlyphStore = { .reuse = true, .entries = Vec<Entry>.new(a), .positions = Vec<PositionedGlyph>.new(a), .bytes = ByteBuf.new(a) };
+    return store;
+  }
+
+  pub fn length(self: &Self) -> usize { return self.entries.len(); }
+
+  pub fn glyphRun(self: &Self, key: usize) -> Option<GlyphRun> {
+    if (key >= self.entries.len()) return .None;
+    return .Some(self.entries.asSlice()[key].run);
+  }
+
+  pub fn runGlyphs(self: &Self, key: usize) -> &[PositionedGlyph] {
+    if (key >= self.entries.len()) return self.positions.asSlice()[..0];
+    run := self.entries.asSlice()[key].run;
+    return self.positions.asSlice()[run.first..run.first + run.count];
+  }
+
+  pub fn truncate(self: &mut Self, count: usize) {
+    while (self.entries.len() > count) {
+      entry := self.entries.asSlice()[self.entries.len() - 1];
+      self.buckets[entry.bucket] = entry.previous;
+      self.positions.truncate(entry.run.first);
+      self.bytes.truncate(entry.start);
+      self.entries.truncate(self.entries.len() - 1);
+    }
+  }
+
+  pub fn clear(self: &mut Self) { self.truncate(0); }
+
+  // Collision chains always verify the complete input, including its plan.
+  fn lookup(self: &Self, plan: usize, input: str, bucket: usize) -> Option<usize> {
+    link := self.buckets[bucket];
+    while (link != 0) {
+      e := &self.entries.asSlice()[link - 1];
+      if (e.plan == plan && e.len == input.len && text.eq(self.bytes.asStr()[e.start..e.start + e.len], input))
+        return .Some(link - 1);
+      link = e.previous;
+    }
+    return .None;
+  }
+
+  fn append(self: &mut Self, index: usize, plan: &Shaper, key: &Key, treatment: Treatment,
+            scale: f32, input: str, bucket: usize, glyphs: &[Glyph]) -> Result<usize, TextError> {
+    try checked(self.entries.reserve(1));
+    try checked(self.positions.reserve(glyphs.len));
+    try checked(self.bytes.reserve(input.len));
+    run: GlyphRun = { plan.fontKey, key.info.face, key.info.size, plan.rtl, 0, self.positions.len(), glyphs.len };
+    for (i: usize = 0; i < glyphs.len; i++) {
+      g := &glyphs[i];
+      advance := (f32)g.xAdvance * scale;
+      if (i + 1 == glyphs.len || glyphs[i+1].cluster != g.cluster) {
+        if (!g.ignorable) advance += treatment.letterSpacing;
+        if (g.cluster < input.len && input[g.cluster] == 32) advance += treatment.wordSpacing;
+      }
+      pos: PositionedGlyph = { g.id, g.cluster, run.advance + (f32)g.xOffset * scale, (f32)(-g.yOffset) * scale, advance };
+      try checked(self.positions.push(pos));
+      run.advance += advance;
+    }
+    keyIndex := self.entries.len();
+    entry: Entry = { run, index, self.bytes.len(), input.len, bucket, self.buckets[bucket] };
+    try checked(self.bytes.pushStr(input));
+    try checked(self.entries.push(entry));
+    self.buckets[bucket] = keyIndex + 1;
+    return .Ok(keyIndex);
+  }
+}
+
+pub owned struct FontState<'a> {
+  alloc: AllocRef,
+  pub faces: &'a [Font<'a>],
+  order: Vec<usize>,
+  styles: Vec<Registered>,
+  keys: Vec<Key>,
+  plans: Vec<Shaper>,
+  scratch: Vec<Glyph>,
+}
+
+fn axis(s: &mut Registered, tag: usize, value: f32) {
+  for (i: usize = 0; i < s.variationCount; i++) {
+    if (s.variations[i].tag == tag) { s.variations[i].value = value; return; }
+  }
+  s.variations[s.variationCount++] = { tag, value };
+}
+
+impl<'a> FontState<'a> {
+  pub fn make(a: AllocRef, faces: &'a [Font<'a>]) -> Self {
+    f: FontState<'a> = { a, faces, Vec<usize>.new(a), Vec<Registered>.new(a), Vec<Key>.new(a),
+      Vec<Shaper>.new(a), Vec<Glyph>.new(a) };
+    return f;
+  }
+
+  pub fn keyCount(self: &Self) -> usize { return self.keys.len(); }
+  pub fn keyInfo(self: &Self, key: usize) -> Option<KeyInfo> {
+    if (key >= self.keys.len()) return .None;
+    return .Some(self.keys.asSlice()[key].info);
+  }
+  pub fn metricsOf(self: &Self, key: usize) -> FontMetrics {
+    zero: FontMetrics = {};
+    if (key >= self.keys.len()) return zero;
+    return self.keys.asSlice()[key].metrics;
+  }
+  pub fn rasterFace(self: &Self, key: usize) -> Option<&Font<'a>> {
+    if (key >= self.keys.len()) return .None;
+    return .Some(&self.faces[self.keys.asSlice()[key].info.face]);
+  }
+  pub fn coords(self: &Self, key: usize) -> Option<&Coords> {
+    if (key >= self.keys.len()) return .None;
+    return .Some(&self.keys.asSlice()[key].coords);
+  }
+  pub fn treatment(self: &Self, key: usize) -> Treatment {
+    return self.styles.asSlice()[self.keys.asSlice()[key].info.style].treatment;
+  }
+
+  fn keyFor(self: &mut Self, style: usize, face: usize) -> Result<usize, TextError> {
+    for (i: usize = 0; i < self.keys.len(); i++) {
+      info := self.keys.asSlice()[i].info;
+      if (info.face == face && info.style == style) return .Ok(i);
+    }
+    s := &self.styles.asSlice()[style];
+    coords := variations.resolve(&self.faces[face], s.variations[..s.variationCount]);
+    key: Key = { { style, face, s.size }, coords, metrics(&self.faces[face], &coords, s) };
+    try checked(self.keys.push(key));
+    return .Ok(self.keys.len() - 1);
+  }
+
+  pub fn addStyle(self: &mut Self, style: TextStyle) -> Result<usize, TextError> {
+    t := style.treatment;
+    if (self.faces.len == 0 || !(style.size > 0 && style.size <= 16384) || !f32IsFinite(t.lineHeight) ||
+        !f32IsFinite(t.letterSpacing) || !f32IsFinite(t.wordSpacing)) return .Err(.InvalidStyle);
+    order := match Vec<usize>.zeroed(self.alloc, style.families.len) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Allocation); },
+    };
+    count := match collection.chain(self.faces, style.families, style.request, order.asMutSlice()) {
+      .Some(n) => n, .None => { return .Err(.InvalidStyle); },
+    };
+    primary := count > 0 ? order.asSlice()[0] : 0;
+    s: Registered = {
+      .size = style.size, .treatment = t, .start = self.order.len(), .count = count,
+      .featureCount = style.featureCount,
+    };
+    for (i: usize = 0; i < style.featureCount; i++) s.features[i] = style.features[i];
+    axis(&mut s, fonts.tag("wght"), (f32)style.request.weight);
+    axis(&mut s, fonts.tag("wdth"), (f32)style.request.width);
+    if (style.request.style == Style.Italic) axis(&mut s, fonts.tag("ital"), 1);
+    if (style.request.style == Style.Oblique) axis(&mut s, fonts.tag("slnt"), -(f32)style.request.degrees);
+    if (!t.noOpticalSizing) axis(&mut s, fonts.tag("opsz"), style.size);
+    for (i: usize = 0; i < style.variationCount; i++) axis(&mut s, style.variations[i].tag, style.variations[i].value);
+    try checked(self.keys.reserve(1));
+    try checked(self.styles.reserve(1));
+    try checked(self.order.pushSlice(order.asSlice()[..count]));
+    try checked(self.styles.push(s));
+    styleId := self.styles.len() - 1;
+    return self.keyFor(styleId, primary);
+  }
+
+  pub fn fallback(self: &mut Self, key: usize, input: str, start: usize, end: &mut usize) -> Result<usize, TextError> {
+    if (key >= self.keys.len()) return .Err(.InvalidStyle);
+    if (self.faces.len == 1) { *end = input.len; return .Ok(key); }
+    style := self.keys.asSlice()[key].info.style;
+    s := &self.styles.asSlice()[style];
+    chain := self.order.asSlice()[s.start..s.start + s.count];
+    span := match collection.nextRun(self.faces, chain, input, start) {
+      .Some(v) => v, .None => { return .Err(.InvalidText); },
+    };
+    *end = span.end;
+    return self.keyFor(style, span.face);
+  }
+
+  pub fn prepare(self: &mut Self, key: usize, script: usize, rtl: bool) -> Result<usize, TextError> {
+    for (i: usize = 0; i < self.plans.len(); i++) {
+      p := &self.plans.asSlice()[i];
+      if (p.fontKey == key && p.script == script && p.rtl == rtl) return .Ok(i);
+    }
+    info := self.keys.asSlice()[key].info;
+    s := &self.styles.asSlice()[info.style];
+    options := fonts.defaults();
+    options.direction = rtl ? fonts.Direction.RightToLeft : fonts.Direction.LeftToRight;
+    options.kerning = !s.treatment.noKerning;
+    options.ligatures = !s.treatment.noLigatures && s.treatment.letterSpacing == 0;
+    options.ptem = info.size;
+    options.featureCount = s.featureCount;
+    for (i: usize = 0; i < s.featureCount; i++) options.features[i] = s.features[i];
+    options.variationCount = s.variationCount;
+    for (i: usize = 0; i < s.variationCount; i++) options.variations[i] = s.variations[i];
+    face := &self.faces[info.face];
+    plan := match makePlanForScript(face, &options, script) { .Some(v) => v, .None => { return .Err(.ShapeFailed); }, };
+    safe: AsciiSet = {};
+    if (!rtl && script == 0x4c61746e) safe = wordSafeAscii(face, &plan);
+    separate := !rtl && script == 0x4c61746e && spaceSeparable(face);
+    shaper: Shaper = { key, rtl, script, plan, safe, separate };
+    try checked(self.plans.push(shaper));
+    return .Ok(self.plans.len() - 1);
+  }
+
+  pub fn safeWords(self: &Self, index: usize, input: str) -> bool {
+    p := &self.plans.asSlice()[index];
+    if (p.rtl || p.script != 0x4c61746e) return false;
+    space := false;
+    for (i: usize = 0; i < input.len; i++) {
+      if (input[i] == 32) space = true;
+      else if (input[i] < 128) {
+        if (!p.safe.has(input[i]) && (!p.separate || input[i] < 33 || input[i] == 127)) return false;
+      } else {
+        if (!p.separate) return false;
+        cp := match utf8.decode(input, i) { .Ok(v) => v, .Err(_) => { return false; }, };
+        if (!plainLatin(cp.cp)) return false;
+        i = cp.nextPos - 1;
+      }
+    }
+    return space;
+  }
+
+  pub fn shape(self: &mut Self, store: &mut GlyphStore, index: usize, input: str) -> Result<usize, TextError> {
+    bucket := ((usize)hash.hashStr(input).lo ^ index) & 1023;
+    if (store.reuse) match store.lookup(index, input, bucket) {
+      .Some(k) => { store.hits++; return .Ok(k); },
+      .None => {},
+    }
+    store.misses++;
+    store.shaperBytes += input.len;
+    p := &self.plans.asSlice()[index];
+    key := &self.keys.asSlice()[p.fontKey];
+    face := &self.faces[key.info.face];
+    t := self.styles.asSlice()[key.info.style].treatment;
+    scale := key.info.size / (f32)face.unitsPerEm;
+    if (input.len > 16777216) return .Err(.Limit);
+    n := input.len + 16;
+    while (true) {
+      if (self.scratch.len() < n) {
+        blank: Glyph = {};
+        missing := n - self.scratch.len();
+        try checked(self.scratch.pushRepeated(blank, missing));
+      }
+      match fonts.shapeWithPlan(face, &p.plan, input, self.scratch.asMutSlice()) {
+        .Ok(run) => {
+          if (!run.successful) return .Err(.ShapeFailed);
+          return store.append(index, p, key, t, scale, input, bucket, self.scratch.asSlice()[..run.len]);
+        },
+        .Err(reason) => {
+          if (reason != ShapeError.BufferFull) return .Err(.ShapeFailed);
+          if (n > 8388608) return .Err(.Limit);
+          n *= 2;
+        },
+      }
+    }
+  }
+}

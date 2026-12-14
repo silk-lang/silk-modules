@@ -1,0 +1,579 @@
+// Device-space display list. Geometry is stored once in insertion order.
+// A layer sorts lightweight references to it, preserving the operation log
+// for replay even after finish() has reordered its batches.
+pub import graphics.scene_bounds { Bounds, BoundsTree, Radii, Insets, ContentMask }
+import graphics.scene_bounds { low, high, floorPixel }
+import graphics.atlas { AtlasTile }
+import graphics.filter { ColorMatrix }
+import graphics.geometry as geo { Transform, Rect }
+import graphics.blend { Blend }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { swap }
+import std.num { f32IsFinite }
+
+pub const NO_MASK: u32 = 4294967295U;
+pub const SURFACE_TEXTURE_BASE: u32 = 134217728U;
+pub fn surfaceOfTexture(index: usize) -> u32 {
+  if (index < SURFACE_TEXTURE_BASE || index > 4294967295U) return NO_MASK;
+  return (u32)(index - SURFACE_TEXTURE_BASE);
+}
+
+pub enum PrimitiveKind : u8 { Shadow, Quad, Path, Underline, Glyph, Image, Layer }
+pub enum GradientShape : u8 { Solid, Linear, Radial, Conic }
+pub struct ColorStop { pub color: u32, pub offset: f32 }
+pub struct StopRange { pub start: usize, pub length: usize }
+pub struct Background {
+  pub shape: GradientShape,
+  pub first: u32,
+  pub last: u32,
+  pub angle: f32,
+  pub stops: StopRange,
+  pub repeating: bool,
+  pub centerX: f32, pub centerY: f32,
+  pub radiusX: f32, pub radiusY: f32,
+}
+impl Background {
+  pub fn solid(color: u32) -> Self {
+    bg: Self = { .first = color, .last = color };
+    return bg;
+  }
+  pub fn linear(angle: f32, first: u32, last: u32) -> Self {
+    bg: Self = { .shape = GradientShape.Linear, .first = first, .last = last, .angle = angle };
+    return bg;
+  }
+  pub fn gradient(shape: GradientShape, angle: f32, stops: StopRange, repeating: bool) -> Self {
+    bg: Self = {
+      .shape = shape, .angle = angle, .stops = stops, .repeating = repeating,
+      .centerX = 0.5, .centerY = 0.5, .radiusX = 0.5, .radiusY = 0.5
+    };
+    return bg;
+  }
+  pub fn transparent(self: &Self) -> bool {
+    return self.stops.length == 0 && ((self.first | self.last) & 255) == 0;
+  }
+}
+
+pub struct Isolation { pub opacity: f32, pub blend: Blend }
+impl Isolation {
+  pub fn normal() -> Self {
+    i: Self = { 1, Blend.Normal };
+    return i;
+  }
+}
+
+pub struct LayerEffects {
+  pub blur: f32,
+  pub backdropBlur: f32,
+  pub clip: Bounds,
+  pub radii: Radii,
+  pub hasColor: bool,
+  pub color: ColorMatrix,
+  pub shadow: u32,
+  pub shadowBlur: f32,
+  pub shadowX: i32,
+  pub shadowY: i32,
+}
+impl LayerEffects {
+  pub fn none() -> Self { e: Self = {}; return e; }
+  pub fn enabled(self: &Self) -> bool {
+    return self.blur > 0 || self.backdropBlur > 0 || self.hasColor || (self.shadow & 255) != 0;
+  }
+  pub fn applyColor(self: &mut Self, next: ColorMatrix) {
+    if (!self.hasColor) {
+      self.color = next;
+      self.hasColor = true;
+      return;
+    }
+    prev := self.color;
+    for (row: usize = 0; row < 4; row++) {
+      for (col: usize = 0; col < 5; col++) {
+        value: f64 = col == 4 ? next.v[row * 5 + 4] : 0;
+        for (k: usize = 0; k < 4; k++) value += next.v[row * 5 + k] * prev.v[k * 5 + col];
+        self.color.v[row * 5 + col] = value;
+      }
+    }
+  }
+}
+
+pub struct ScrollAxis { pub factor: f32, pub base: f32, pub low: f32, pub high: f32 }
+impl ScrollAxis {
+  pub fn scaled(factor: f32) -> Self {
+    axis: Self = { factor, 0, -1e30, 1e30 };
+    return axis;
+  }
+  pub fn fixed() -> Self { return Self.scaled(0); }
+  pub fn content() -> Self { return Self.scaled(-1); }
+  pub fn at(self: &Self, p: f32) -> f32 { return low(self.high, high(self.low, self.factor * p + self.base)); }
+  pub fn inDevice(self: &Self, scale: f32) -> Self {
+    axis: Self = { self.factor, self.base * scale, self.low * scale, self.high * scale };
+    return axis;
+  }
+}
+pub struct ScrollLink { pub node: u32, pub x: ScrollAxis, pub y: ScrollAxis }
+pub struct ScrollPosition {
+  pub node: u32, pub x: f32, pub y: f32,
+  pub minX: f32, pub maxX: f32, pub minY: f32, pub maxY: f32,
+}
+impl ScrollPosition {
+  pub fn movedBy(self: &Self, dx: f32, dy: f32) -> Self {
+    p := *self;
+    p.x = high(p.minX, low(p.maxX, p.x + dx));
+    p.y = high(p.minY, low(p.maxY, p.y + dy));
+    return p;
+  }
+}
+
+// Coverage is either an analytical ellipse or a dense row-major A8 mask
+// with an integer origin. A sprite's tile still belongs to the caller.
+pub struct Primitive {
+  pub kind: PrimitiveKind,
+  pub bounds: Bounds,
+  pub mask: ContentMask,
+  pub background: Background,
+  pub cornerRadii: Radii,
+  pub borderWidths: Insets,
+  pub borderColor: u32,
+  pub dashed: bool,
+  pub opacity: f32,
+  pub tile: AtlasTile,
+  pub grayscale: bool,
+  pub nearest: bool,
+  pub quarterTurns: u8,
+  pub blurRadius: f32,
+  pub offsetX: f32, pub offsetY: f32,
+  pub spread: f32,
+  pub inset: bool,
+  pub cutout: bool,
+  pub wavy: bool,
+  pub thickness: f32,
+  pub layer: u32,
+  pub alphaStart: usize,
+  pub alphaLength: usize,
+}
+impl Primitive {
+  pub fn fill(bounds: Bounds, mask: ContentMask, background: Background) -> Self {
+    p: Self = { .kind = PrimitiveKind.Quad, .bounds = bounds, .mask = mask, .background = background, .opacity = 1 };
+    return p;
+  }
+  pub fn quad(bounds: Bounds, mask: ContentMask, color: u32) -> Self {
+    return Self.fill(bounds, mask, Background.solid(color));
+  }
+  pub fn shadow(bounds: Bounds, mask: ContentMask, color: u32, blur: f32, x: f32, y: f32) -> Self {
+    p := Self.quad(bounds, mask, color);
+    p.kind = PrimitiveKind.Shadow;
+    p.blurRadius = blur;
+    p.offsetX = x;
+    p.offsetY = y;
+    return p;
+  }
+  pub fn underline(bounds: Bounds, mask: ContentMask, color: u32, thickness: f32, wavy: bool) -> Self {
+    p := Self.quad(bounds, mask, color);
+    p.kind = PrimitiveKind.Underline;
+    p.thickness = thickness;
+    p.wavy = wavy;
+    return p;
+  }
+  pub fn ellipse(bounds: Bounds, mask: ContentMask, background: Background) -> Self {
+    p := Self.fill(bounds, mask, background);
+    p.kind = PrimitiveKind.Path;
+    p.cornerRadii = Radii.ellipse(bounds.width() * 0.5, bounds.height() * 0.5);
+    return p;
+  }
+  pub fn glyph(bounds: Bounds, mask: ContentMask, tile: AtlasTile, color: u32) -> Self {
+    p := Self.quad(bounds, mask, color);
+    p.kind = PrimitiveKind.Glyph;
+    p.tile = tile;
+    return p;
+  }
+  pub fn image(bounds: Bounds, mask: ContentMask, tile: AtlasTile, opacity: f32) -> Self {
+    p := Self.glyph(bounds, mask, tile, 0xffffffffU);
+    p.kind = PrimitiveKind.Image;
+    p.opacity = opacity;
+    return p;
+  }
+  pub fn surface(bounds: Bounds, mask: ContentMask, id: u32, width: u32, height: u32) -> Self {
+    tile: AtlasTile = { .texture = (usize)SURFACE_TEXTURE_BASE + id, .bounds = { 0, 0, width, height } };
+    return Self.image(bounds, mask, tile, 1);
+  }
+  pub fn hasBorder(self: &Self) -> bool { return (self.borderColor & 255) != 0 && self.borderWidths.any(); }
+  pub fn shadowShape(self: &Self) -> Bounds {
+    return self.bounds.moved(self.offsetX, self.offsetY).expanded(self.inset ? -self.spread : self.spread);
+  }
+  pub fn paintBounds(self: &Self) -> Bounds {
+    if (self.kind != PrimitiveKind.Shadow || self.inset) return self.bounds;
+    return self.shadowShape().expanded(high(0, self.blurRadius) * 1.5);
+  }
+  fn visible(self: &Self) -> bool {
+    if (!(self.opacity > 0) || !self.bounds.valid() || !self.mask.bounds.valid()) return false;
+    if (self.kind == PrimitiveKind.Glyph || self.kind == PrimitiveKind.Image) {
+      b := self.tile.bounds;
+      if (b.xMin >= b.xMax || b.yMin >= b.yMax) return false;
+    }
+    return !self.background.transparent() || self.hasBorder();
+  }
+}
+
+pub struct Batch { pub kind: PrimitiveKind, pub start: usize, pub end: usize, pub texture: usize }
+struct Key { index: usize, kind: PrimitiveKind, order: u32, texture: usize }
+fn before(a: Key, b: Key) -> bool {
+  if (a.kind != b.kind) return (u8)a.kind < (u8)b.kind;
+  if (a.order != b.order) return a.order < b.order;
+  return a.texture < b.texture;
+}
+
+// Stable bottom-up merge. Already sorted keys need no temporary storage.
+fn sort(keys: &mut Vec<Key>, scratch: &mut Vec<Key>) -> Result<bool, AllocError> {
+  n := keys.len();
+  i: usize = 1;
+  while (i < n && !before(keys.asSlice()[i], keys.asSlice()[i - 1])) i++;
+  if (i >= n) return .Ok(false);
+  scratch.clear();
+  try scratch.reserve(n);
+  for (width: usize = 1; width < n; width *= 2) {
+    scratch.clear();
+    list := keys.asSlice();
+    for (start: usize = 0; start < n; start += 2 * width) {
+      mid := start + width < n ? start + width : n;
+      end := mid + width < n ? mid + width : n;
+      if (mid == end || !before(list[mid], list[mid - 1])) {
+        try scratch.pushSlice(list[start..end]);
+        continue;
+      }
+      a := start;
+      b := mid;
+      while (a < mid && b < end) {
+        if (before(list[b], list[a])) { try scratch.push(list[b]); b++; }
+        else { try scratch.push(list[a]); a++; }
+      }
+      if (a < mid) try scratch.pushSlice(list[a..mid]);
+      if (b < end) try scratch.pushSlice(list[b..end]);
+    }
+    swap(keys, scratch);
+  }
+  return .Ok(true);
+}
+
+pub struct LayerInfo {
+  pub bounds: Bounds,
+  pub mask: ContentMask,
+  pub isolation: Isolation,
+  pub effects: LayerEffects,
+  pub transform: Transform,
+  pub transformed: bool,
+  pub scrolling: bool,
+  pub scroll: ScrollLink,
+  pub maskLayer: u32,
+}
+owned struct LayerData {
+  tree: BoundsTree,
+  keys: Vec<Key>,
+  batches: Vec<Batch>,
+  starts: [8]usize,
+  info: LayerInfo,
+}
+impl LayerData {
+  fn make(a: AllocRef) -> Self {
+    layer: Self = { .tree = BoundsTree.make(a), .keys = Vec<Key>.new(a), .batches = Vec<Batch>.new(a) };
+    return layer;
+  }
+  fn reset(self: &mut Self, info: LayerInfo) {
+    self.tree.clear();
+    self.keys.clear();
+    self.batches.clear();
+    self.info = info;
+  }
+  fn finish(self: &mut Self, scratch: &mut Vec<Key>) -> Result<bool, AllocError> {
+    try sort(&mut self.keys, scratch);
+    self.batches.clear();
+    list := self.keys.asSlice();
+    idx: usize = 0;
+    cursors: [7]usize = {};
+    for (k: usize = 0; k < 7; k++) {
+      self.starts[k] = idx;
+      cursors[k] = idx;
+      while (idx < list.len && (usize)list[idx].kind == k) idx++;
+    }
+    self.starts[7] = idx;
+    // Merge the seven streams. Equal orders have disjoint pixel bounds,
+    // except within pinned groups, where the kind order breaks ties.
+    while (true) {
+      pick: usize = 7;
+      lowest: u32 = NO_MASK;
+      limit: u32 = NO_MASK;
+      for (k: usize = 0; k < 7; k++) {
+        if (cursors[k] == self.starts[k + 1]) continue;
+        order := list[cursors[k]].order;
+        if (pick == 7 || order < lowest) {
+          limit = lowest;
+          lowest = order;
+          pick = k;
+        } else if (order < limit) limit = order;
+      }
+      if (pick == 7) break;
+      start := cursors[pick];
+      texture := list[start].texture;
+      end := start + 1;
+      while (end < self.starts[pick + 1] && list[end].order <= limit && list[end].texture == texture) end++;
+      base := self.starts[pick];
+      try self.batches.push({ list[start].kind, start - base, end - base, texture });
+      cursors[pick] = end;
+    }
+    return .Ok(true);
+  }
+}
+
+enum OpKind : u8 { Draw, Pin, Open, Mask, Pop }
+struct Operation { kind: OpKind, index: usize }
+struct Context { layer: u32, pinned: u32 }
+
+pub owned struct Scene {
+  alloc: AllocRef,
+  primitives: Vec<Primitive>,
+  layers: Vec<LayerData>,
+  used: u32,
+  active: Context,
+  stack: Vec<Context>,
+  pins: Vec<Bounds>,
+  log: Vec<Operation>,
+  scratch: Vec<Key>,
+  alphas: Vec<u8>,
+  stops: Vec<ColorStop>,
+  scrolls: Vec<ScrollPosition>,
+  ready: bool,
+}
+impl Scene {
+  pub fn make(a: AllocRef) -> Self {
+    scene: Self = {
+      .alloc = a, .primitives = Vec<Primitive>.new(a), .layers = Vec<LayerData>.new(a),
+      .stack = Vec<Context>.new(a), .pins = Vec<Bounds>.new(a), .log = Vec<Operation>.new(a),
+      .scratch = Vec<Key>.new(a), .alphas = Vec<u8>.new(a), .stops = Vec<ColorStop>.new(a),
+      .scrolls = Vec<ScrollPosition>.new(a)
+    };
+    return scene;
+  }
+  pub fn clear(self: &mut Self) {
+    self.primitives.clear();
+    self.stack.clear();
+    self.pins.clear();
+    self.log.clear();
+    self.alphas.clear();
+    self.stops.clear();
+    self.scrolls.clear();
+    self.active.layer = 0;
+    self.active.pinned = 0;
+    self.used = 0;
+    self.ready = false;
+  }
+  pub fn finished(self: &Self) -> bool { return self.ready; }
+  pub fn primitiveCount(self: &Self) -> usize { return self.primitives.len(); }
+  pub fn layerCount(self: &Self) -> u32 { return self.used; }
+  pub fn operationCount(self: &Self) -> usize { return self.log.len(); }
+  pub fn layerInfo(self: &Self, layer: u32) -> &LayerInfo { return &self.layers.asSlice()[layer].info; }
+  pub fn maskOf(self: &Self, layer: u32) -> u32 { return self.layerInfo(layer).maskLayer; }
+  pub fn batches(self: &Self, layer: u32) -> &[Batch] { return self.layers.asSlice()[layer].batches.asSlice(); }
+  pub fn count(self: &Self, layer: u32, kind: PrimitiveKind) -> usize {
+    l := &self.layers.asSlice()[layer];
+    return l.starts[(usize)kind + 1] - l.starts[(usize)kind];
+  }
+  fn key(self: &Self, layer: u32, kind: PrimitiveKind, at: usize) -> Key {
+    l := &self.layers.asSlice()[layer];
+    return l.keys.asSlice()[l.starts[(usize)kind] + at];
+  }
+  pub fn order(self: &Self, layer: u32, kind: PrimitiveKind, at: usize) -> u32 {
+    return self.key(layer, kind, at).order;
+  }
+  pub fn primitive(self: &Self, layer: u32, kind: PrimitiveKind, at: usize) -> &Primitive {
+    return &self.primitives.asSlice()[self.key(layer, kind, at).index];
+  }
+  pub fn colorStops(self: &mut Self, stops: &[ColorStop]) -> Result<StopRange, AllocError> {
+    range: StopRange = { self.stops.len(), stops.len };
+    try self.stops.pushSlice(stops);
+    return .Ok(range);
+  }
+  pub fn stopsOf(self: &Self, range: StopRange) -> &[ColorStop] {
+    return self.stops.asSlice()[range.start..range.start + range.length];
+  }
+  pub fn coverage(self: &Self, p: &Primitive) -> &[u8] {
+    return self.alphas.asSlice()[p.alphaStart..p.alphaStart + p.alphaLength];
+  }
+  pub fn setScroll(self: &mut Self, position: ScrollPosition) -> Result<bool, AllocError> {
+    for (i: usize = 0; i < self.scrolls.len(); i++) {
+      if (self.scrolls.asSlice()[i].node == position.node) {
+        self.scrolls.asMutSlice()[i] = position;
+        return .Ok(true);
+      }
+    }
+    return self.scrolls.push(position);
+  }
+  pub fn scrollPosition(self: &Self, node: u32) -> ScrollPosition {
+    for (i: usize = 0; i < self.scrolls.len(); i++) if (self.scrolls.asSlice()[i].node == node) return self.scrolls.asSlice()[i];
+    p: ScrollPosition = { .node = node };
+    return p;
+  }
+  fn newLayer(self: &mut Self, info: LayerInfo) -> Result<u32, AllocError> {
+    layer := self.used;
+    if (layer == NO_MASK) return .Err(.Overflow);
+    if (layer == self.layers.len()) try self.layers.push(LayerData.make(self.alloc));
+    self.layers.asMutSlice()[layer].reset(info);
+    self.used++;
+    return .Ok(layer);
+  }
+  fn root(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.used == 0) try self.newLayer({ .maskLayer = NO_MASK });
+    return .Ok(true);
+  }
+  fn place(self: &mut Self, bounds: Bounds) -> Result<u32, AllocError> {
+    if (self.active.pinned != 0) return .Ok(self.active.pinned);
+    return self.layers.asMutSlice()[self.active.layer].tree.insert(bounds.pixels());
+  }
+  fn append(self: &mut Self, p: Primitive, record: bool) -> Result<u32, AllocError> {
+    if (!p.visible()) return .Ok(0);
+    b := p.paintBounds().intersect(p.mask.bounds);
+    if (!b.valid()) return .Ok(0);
+    range := p.background.stops;
+    if (range.start > self.stops.len() || range.length > self.stops.len() - range.start ||
+        p.alphaStart > self.alphas.len() || p.alphaLength > self.alphas.len() - p.alphaStart) return .Ok(0);
+    try self.root();
+    idx := self.primitives.len();
+    try self.primitives.reserve(1);
+    if (record) try self.log.reserve(1);
+    try self.layers.asMutSlice()[self.active.layer].keys.reserve(1);
+    order := try self.place(b);
+    texture := (p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph) ? p.tile.texture : 0;
+    try self.layers.asMutSlice()[self.active.layer].keys.push({ idx, p.kind, order, texture });
+    try self.primitives.push(p);
+    if (record) try self.log.push({ OpKind.Draw, idx });
+    self.ready = false;
+    return .Ok(order);
+  }
+  pub fn submit(self: &mut Self, p: Primitive) -> Result<u32, AllocError> {
+    if (p.kind == PrimitiveKind.Layer || p.alphaLength != 0) return .Ok(0);
+    return self.append(p, true);
+  }
+  pub fn pathCoverage(self: &mut Self, bounds: Bounds, mask: ContentMask, paint: Background, alpha: &[u8]) -> Result<u32, AllocError> {
+    if (!bounds.valid() || bounds.width() > 67108864 || bounds.height() > 67108864 ||
+        floorPixel(bounds.width()) != bounds.width() || floorPixel(bounds.height()) != bounds.height() ||
+        (u64)bounds.width() * (u64)bounds.height() != alpha.len) return .Ok(0);
+    p := Primitive.fill(bounds, mask, paint);
+    p.kind = PrimitiveKind.Path;
+    p.alphaStart = self.alphas.len();
+    p.alphaLength = alpha.len;
+    if (!p.visible() || !bounds.intersect(mask.bounds).valid()) return .Ok(0);
+    try self.alphas.pushSlice(alpha);
+    return self.append(p, true);
+  }
+
+  pub fn pushLayer(self: &mut Self, bounds: Bounds) -> Result<bool, AllocError> {
+    try self.root();
+    try self.stack.reserve(1);
+    try self.pins.reserve(1);
+    try self.log.reserve(1);
+    pinned := try self.place(bounds);
+    try self.stack.push(self.active);
+    try self.log.push({ OpKind.Pin, self.pins.len() });
+    try self.pins.push(bounds);
+    self.active.pinned = pinned;
+    self.ready = false;
+    return .Ok(true);
+  }
+  fn open(self: &mut Self, info: LayerInfo, maskOnly: bool) -> Result<u32, AllocError> {
+    try self.root();
+    try self.stack.reserve(1);
+    try self.log.reserve(1);
+    layer := try self.newLayer(info);
+    if (maskOnly) self.layers.asMutSlice()[self.active.layer].info.maskLayer = layer;
+    else {
+      p := Primitive.quad(info.bounds, info.mask, 0xffffffffU);
+      p.kind = PrimitiveKind.Layer;
+      p.layer = layer;
+      p.opacity = info.isolation.opacity;
+      try self.append(p, false);
+    }
+    try self.log.push({ maskOnly ? OpKind.Mask : OpKind.Open, layer });
+    try self.stack.push(self.active);
+    self.active.layer = layer;
+    self.active.pinned = 0;
+    self.ready = false;
+    return .Ok(layer);
+  }
+  pub fn pushEffectLayer(self: &mut Self, bounds: Bounds, mask: ContentMask, isolation: Isolation, effects: LayerEffects) -> Result<u32, AllocError> {
+    info: LayerInfo = {
+      .bounds = bounds.pixels(), .mask = mask, .isolation = isolation,
+      .effects = effects, .maskLayer = NO_MASK
+    };
+    return self.open(info, false);
+  }
+  pub fn pushIsolatedLayer(self: &mut Self, bounds: Bounds, mask: ContentMask, isolation: Isolation) -> Result<u32, AllocError> {
+    return self.pushEffectLayer(bounds, mask, isolation, LayerEffects.none());
+  }
+  pub fn pushMaskLayer(self: &mut Self) -> Result<u32, AllocError> {
+    try self.root();
+    source := self.layers.asSlice()[self.active.layer].info;
+    info: LayerInfo = { .bounds = source.bounds, .mask = source.mask, .isolation = Isolation.normal(), .maskLayer = NO_MASK };
+    return self.open(info, true);
+  }
+  pub fn pushTransformLayer(self: &mut Self, bounds: Bounds, mask: ContentMask, isolation: Isolation, transform: Transform) -> Result<u32, AllocError> {
+    r: Rect = { bounds.xMin, bounds.yMin, bounds.xMax, bounds.yMax };
+    mapped := match geo.mapRect(transform, r) { .Some(v) => v, .None => { return .Ok(NO_MASK); }, };
+    b: Bounds = { (f32)mapped.xMin, (f32)mapped.yMin, (f32)mapped.xMax, (f32)mapped.yMax };
+    info: LayerInfo = {
+      .bounds = b.pixels(), .mask = mask, .isolation = isolation, .transform = transform,
+      .transformed = true, .maskLayer = NO_MASK
+    };
+    return self.open(info, false);
+  }
+  pub fn pushScrollGroup(self: &mut Self, link: ScrollLink, clip: ContentMask) -> Result<u32, AllocError> {
+    info: LayerInfo = {
+      .bounds = clip.bounds.pixels(), .mask = clip, .isolation = Isolation.normal(),
+      .scrolling = true, .scroll = link, .maskLayer = NO_MASK
+    };
+    return self.open(info, false);
+  }
+  pub fn popLayer(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.stack.isEmpty()) return .Ok(false);
+    try self.log.push({ OpKind.Pop, 0 });
+    self.active = match self.stack.pop() { .Some(context) => context, .None => { return .Ok(false); }, };
+    return .Ok(true);
+  }
+  pub fn replay(self: &mut Self, previous: &Self, start: usize, end: usize) -> Result<bool, AllocError> {
+    if (start > end || end > previous.operationCount()) return .Ok(false);
+    for (i := start; i < end; i++) {
+      op := previous.log.asSlice()[i];
+      match op.kind {
+        .Draw => {
+          p := previous.primitives.asSlice()[op.index];
+          if (p.background.stops.length > 0) p.background.stops = try self.colorStops(previous.stopsOf(p.background.stops));
+          if (p.alphaLength > 0) {
+            src := previous.coverage(&p);
+            p.alphaStart = self.alphas.len();
+            try self.alphas.pushSlice(src);
+          }
+          try self.append(p, true);
+        },
+        .Pin => { try self.pushLayer(previous.pins.asSlice()[op.index]); },
+        .Open | .Mask => {
+          info := previous.layers.asSlice()[op.index].info;
+          info.maskLayer = NO_MASK;
+          if (info.scrolling) try self.setScroll(previous.scrollPosition(info.scroll.node));
+          try self.open(info, op.kind == OpKind.Mask);
+        },
+        .Pop => { try self.popLayer(); },
+      };
+    }
+    return .Ok(true);
+  }
+  pub fn finish(self: &mut Self) -> Result<bool, AllocError> {
+    try self.root();
+    while (!self.stack.isEmpty()) try self.popLayer();
+    for (i: usize = 0; i < self.used; i++) try self.layers.asMutSlice()[i].finish(&mut self.scratch);
+    self.ready = true;
+    return .Ok(true);
+  }
+  pub fn copyFrom(self: &mut Self, previous: &Self) -> Result<bool, AllocError> {
+    self.clear();
+    try self.replay(previous, 0, previous.operationCount());
+    return self.finish();
+  }
+}

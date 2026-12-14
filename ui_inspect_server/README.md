@@ -9,4 +9,22 @@
 
 The transport supports up to 32 simultaneous peers, 4 MiB per line and 8 MiB per direction per peer. Storage grows on demand. A partial input line keeps its scan cursor. Socket operations are nonblocking, with bounded work per poll. This implementation uses caller polling in place of Silk's pump threads and wake hooks.
 
-The inspector can read application data and generate user input. Enable it only in a trusted local development session. The transport provides no authentication. See [Loom's integration](../loom/inspector.vel) for the application protocol. The CLI, MCP bridge, automatic environment startup and stale socket recovery remain open.
+The inspector can read application data and generate user input. Enable it only in a trusted local development session. The transport provides no authentication. See [Loom's integration](../loom/inspector.vel) for the application protocol. Automatic environment startup and stale socket recovery remain open.
+
+## Clients
+
+Run the following commands from the **repository root**. Use an app that has opted into the inspector. Both clients read `SILK_UI_INSPECT` and accept `--connect` as an override.
+
+```sh
+vel run --target ui-inspect-cli -- --connect app.sock snapshot
+vel run --target ui-inspect-cli -- --connect app.sock query --role button --exact
+vel run --target ui-inspect-cli -- --connect app.sock capture frames.png --count 4 --interval 100
+vel build --target ui-inspect-mcp -O3
+.vel-cache/out/ui-inspect-mcp --connect app.sock
+```
+
+[The CLI](../tools/inspect/cli.vel) handles command translation, snapshots, pending replies, file output, screenshots and [timed contact sheets](../tools/inspect/capture.vel). General replies are JSON. Some Silk formatting, detailed errors, capture selectors and per-command help remain open.
+
+[The MCP server](../tools/inspect/mcp.vel) speaks newline-delimited JSON-RPC on standard input and output. It advertises 28 built-ins even offline and learns extension commands and schemas from the connected app. Requests run synchronously. A long capture delays other requests. The schema [generator](../tools/inspect/generate_catalog.py) takes the original Silk `ui-inspect-mcp` executable as its only argument. Regeneration is unnecessary for normal builds. A listed tool still requires support from the app.
+
+Run `vel build --target ui-inspect-cli`, `vel build --target ui-inspect-mcp` and `python3 tools/inspect/test_clients.py` at the root for process-level checks using temporary Unix sockets and TCP loopback. They verify wire commands, timeouts, JSON-RPC errors, extension calls, snapshots and PNG sample placement after a resize.

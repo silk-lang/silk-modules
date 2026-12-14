@@ -1,7 +1,7 @@
 // JavaScript VM. Pool indices survive reallocations and allow cycles. The
 // stack stores call arguments in place. Only captured frames outlive calls.
 import bytecode { Bytecode, FunctionCode, Op }
-import value { Tag, Value, number, item, boolean, undefined, reference, nullish, uint32, same, nan, infinity, numeric }
+import value { Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, nan, infinity, numeric }
 import tokens as tok
 import syntax as ast { NO_NODE }
 import format as dtoa { Format }
@@ -18,6 +18,7 @@ import std.mem.layout { AllocError }
 
 pub enum RuntimeError : u8 { None, OutOfMemory, Unsupported, Exception, TypeError, ReferenceError, RangeError, Limit, Invalid, SyntaxError }
 
+const ITERATOR: u32 = NO_NODE - 1;
 struct Field { key: Value, value: Value, getter: Value, setter: Value, readOnly: bool, permanent: bool, hidden: bool }
 owned struct Object {
   fields: Vec<Field>,
@@ -38,7 +39,7 @@ owned struct Object {
 }
 struct Frame { parent: usize, base: usize, receiver: Value, args: usize, argc: usize, retained: bool }
 struct Handler { pc: u32, height: usize }
-struct Resource { obj: Value, dispose: Value }
+struct Resource { obj: Value, dispose: Value, iteratorHeight: usize }
 enum Status : u8 { Pending, Evaluating, Completed, Failed }
 struct ModuleState { namespace: Value, meta: Value, state: Status, error: RuntimeError, thrown: Value }
 
@@ -64,7 +65,31 @@ pub owned struct VM {
   message: Value,
   home: Value,
   strict: bool,
+  // Live only during runWith. No host pointer is stored in a script value.
+  host: *void,
 }
+
+pub struct NativeCall {
+  base: usize,
+  pub count: usize,
+}
+
+impl NativeCall {
+  pub fn arg(self: &Self, vm: &VM, i: usize) -> Value {
+    if (i >= self.count || self.base >= vm.stack.len() || i >= vm.stack.len() - self.base) return undefined();
+    return vm.stack.asSlice()[self.base + i];
+  }
+}
+
+pub interface NativeHost {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError>;
+}
+
+struct Provider<'a> {
+  host: &'a mut dyn NativeHost,
+  name: str<'a>,
+}
+
 
 fn execute(vm: &mut VM, f: FunctionCode, frame: usize) -> Result<Value, AllocError>;
 fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>;
@@ -100,7 +125,8 @@ impl VM {
   }
   fn num(self: &Self, x: Value) -> f64 {
     if (x.tag == .Number) return x.number;
-    if (x.tag == .Boolean || x.tag == .BigInt) return (f64)x.id;
+    if (x.tag == .Boolean) return (f64)x.id;
+    if (x.tag == .BigInt) return (f64)bigintValue(x);
     if (x.tag == .Null) return 0.0;
     if (x.tag == .String) return numeric(self.program.strings.text(x.id));
     return nan();
@@ -126,7 +152,7 @@ impl VM {
     for (i: usize = 0; i < fields.len; i++) if (same(fields[i].key, key)) return i;
     return fields.len;
   }
-  fn string(self: &mut Self, s: str) -> Result<Value, AllocError> { return self.program.strings.string(s); }
+  pub fn string(self: &mut Self, s: str) -> Result<Value, AllocError> { return self.program.strings.string(s); }
   fn name(self: &Self, v: Value, s: str) -> bool { return eq(self.program.strings.text(v.id), s); }
   fn arg(self: &Self, base: usize, argc: usize, i: usize) -> Value {
     if (i >= argc) return undefined();
@@ -154,6 +180,17 @@ impl VM {
     }
     return .None;
   }
+  // The host and its name are borrowed for one synchronous execution.
+  // The native trampoline copies no arguments and cannot be re-entered.
+  pub fn runWith(self: &mut Self, name: str, host: &mut dyn NativeHost) -> Result<Value, RuntimeError> {
+    if (self.host != nullptr || name.len == 0) return .Err(.Invalid);
+    slot: Provider = { host, name };
+    unsafe { self.host = (*void)&mut slot; }
+    result := self.run();
+    self.host = nullptr;
+    return result;
+  }
+
   pub fn run(self: &mut Self) -> Result<Value, RuntimeError> {
     if (self.program.functions().len == 0 || self.frames.len() != 0) return .Err(.Invalid);
     if (self.program.modules().len > 0 && !self.program.linked) {
@@ -235,7 +272,7 @@ fn append(vm: &VM, out: &mut ByteBuf, v: Value, json: bool, level: usize) -> Res
   }
   if (v.tag == .Boolean) return out.pushStr(v.id != 0 ? "true" : "false");
   if (v.tag == .Null) return out.pushStr("null");
-  if (v.tag == .BigInt) return out.pushU64(v.id);
+  if (v.tag == .BigInt) return out.pushI64(bigintValue(v));
   if (v.tag == .Array) {
     if (json) try out.push(91);
     fields := vm.objects.asSlice()[v.id].elements.asSlice();
@@ -288,6 +325,11 @@ fn unary(vm: &mut VM, op: i32, a: Value) -> Result<Value, AllocError> {
   if (op == 33) return .Ok(boolean(!vm.program.strings.truth(a)));
   if (op == tok.TOK_VOID) return .Ok(undefined());
   if (op == tok.TOK_DELETE) return .Ok(boolean(true));
+  if (a.tag == .BigInt && op == 45) {
+    value := bigintValue(a);
+    if ((u64)value == 0x8000000000000000ULL) return .Ok(vm.fail(.Unsupported));
+    return .Ok(bigint(-value));
+  }
   x := vm.num(a);
   if (op == 126) return .Ok(number((f64)(i32)(~uint32(x))));
   if (op == 43 || op == 45) return .Ok(number(op == 43 ? x : -x));
@@ -631,6 +673,7 @@ fn read(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, Al
     if (eq(s, "source")) return .Ok(item(.String, obj.id));
   }
   if (obj.tag == .Native) {
+    if (eq(s, "iterator") && vm.name(obj, "Symbol")) return .Ok(item(.Symbol, ITERATOR));
     if (eq(s, "dispose") && vm.name(obj, "Symbol")) return .Ok(item(.Symbol, NO_NODE));
     if (eq(s, "name")) return .Ok(item(.String, obj.id));
     if (eq(s, "MAX_SAFE_INTEGER")) return .Ok(number(9007199254740991.0));
@@ -659,9 +702,105 @@ fn elements(vm: &mut VM, base: usize, len: usize, start: usize) -> Result<Value,
   return .Ok(arr);
 }
 
+struct Iterator { object: Value, next: Value }
+
+fn getIterator(vm: &mut VM, source: Value) -> Result<Iterator, AllocError> {
+  method := try read(vm, source, item(.Symbol, ITERATOR), false);
+  iter: Iterator = { undefined(), undefined() };
+  if (vm.fault != .None) return .Ok(iter);
+  base := vm.stack.len();
+  iter.object = try invoke(vm, method, source, base, 0, false);
+  if (!reference(iter.object)) vm.fail(.TypeError);
+  if (vm.fault == .None) {
+    key := try vm.string("next");
+    iter.next = try read(vm, iter.object, key, false);
+  }
+  return .Ok(iter);
+}
+
+fn pull(vm: &mut VM, iter: Iterator) -> Result<Option<Value>, AllocError> {
+  base := vm.stack.len();
+  result := try invoke(vm, iter.next, iter.object, base, 0, false);
+  if (!reference(result)) vm.fail(.TypeError);
+  if (vm.fault != .None) return .Ok(.None);
+  key := try vm.string("done");
+  done := try read(vm, result, key, false);
+  if (vm.fault != .None || vm.program.strings.truth(done)) return .Ok(.None);
+  key = try vm.string("value");
+  return .Ok(.Some(try read(vm, result, key, false)));
+}
+
+fn closeIterator(vm: &mut VM, obj: Value) -> Result<bool, AllocError> {
+  if (vm.fault == .Limit || vm.fault == .Unsupported || vm.fault == .Invalid) return .Ok(false);
+  fault := vm.fault;
+  thrown := vm.thrown;
+  message := vm.message;
+  vm.fault = .None;
+  vm.thrown = undefined();
+  vm.message = undefined();
+  key := try vm.string("return");
+  method := try read(vm, obj, key, false);
+  if (vm.fault == .None && !nullish(method)) {
+    base := vm.stack.len();
+    result := try invoke(vm, method, obj, base, 0, false);
+    if (!reference(result)) vm.fail(.TypeError);
+  }
+  // An existing throw takes precedence over an error in iterator.return().
+  if (fault != .None && vm.fault != .Limit && vm.fault != .Invalid && vm.fault != .Unsupported) {
+    vm.fault = fault;
+    vm.thrown = thrown;
+    vm.message = message;
+  }
+  return .Ok(vm.fault == .None);
+}
+
+// Track only user iterators. Array/string loops keep their index fast path.
+// A caught throw inside a loop leaves that iterator active.
+fn forgetIterator(resources: &mut Vec<Resource>, height: usize) {
+  i := resources.len();
+  while (i != 0) {
+    i--;
+    if (resources.asSlice()[i].iteratorHeight == height) { _ := resources.remove(i); break; }
+  }
+}
+
+fn collect(vm: &mut VM, into: Value, source: Value, mapper: Value, receiver: Value) -> Result<bool, AllocError> {
+  if (mapper.tag != .Undefined && mapper.tag != .Function && mapper.tag != .Native) {
+    vm.fail(.TypeError);
+    return .Ok(false);
+  }
+  fast := source.tag == .Array || source.tag == .String;
+  iter: Iterator = { undefined(), undefined() };
+  if (!fast) iter = try getIterator(vm, source);
+  for (i: usize = 0; vm.fault == .None; i++) {
+    value := undefined();
+    if (fast) {
+      if (i >= vm.len(source)) break;
+      value = try read(vm, source, number((f64)i), false);
+    } else {
+      value = match try pull(vm, iter) { .Some(v) => v, .None => { break; }, };
+    }
+    if (vm.fault != .None) break;
+    if (mapper.tag != .Undefined) {
+      base := vm.stack.len();
+      try vm.stack.push(value);
+      try vm.stack.push(number((f64)i));
+      value = try invoke(vm, mapper, receiver, base, 2, false);
+      vm.stack.truncate(base);
+      if (vm.fault != .None) {
+        if (!fast) try closeIterator(vm, iter.object);
+        break;
+      }
+    }
+    try vm.add(into, value);
+  }
+  return .Ok(vm.fault == .None);
+}
+
 fn spread(vm: &mut VM, into: Value, source: Value) -> Result<bool, AllocError> {
   n := vm.len(source);
   if (into.tag == .Array) {
+    if (source.tag == .Object) return collect(vm, into, source, undefined(), undefined());
     if (source.tag != .Array && source.tag != .String) { vm.fail(.TypeError); return .Ok(false); }
     for (i: usize = 0; i < n; i++) {
       val := try read(vm, source, number((f64)i), false);
@@ -707,6 +846,13 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool) -> Resu
 fn start(vm: &mut VM) -> Result<Value, AllocError> {
   obj := try vm.make(.Object);
   vm.global = obj;
+  if (vm.host != nullptr) {
+    name := unsafe { (*(*Provider)vm.host).name };
+    key := try vm.string(name);
+    callback := item(.Native, key.id);
+    callback.number = 1.0;
+    try assign(vm, obj, key, callback, 0);
+  }
   if (vm.program.modules().len != 0) return startModules(vm);
   f := vm.program.functions()[0];
   return frameCall(vm, f, 0, obj, 0, 0, undefined());
@@ -895,21 +1041,61 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       else try spread(vm, obj, v);
       if (vm.fault == .None) continue;
     } else if (op == Op.IterNext) {
-      idx := (usize)vm.peek(0).number;
       obj := vm.peek(1);
-      if (idx >= vm.len(obj)) { pc = x; continue; }
-      vm.pop();
-      try vm.stack.push(number((f64)idx + 1.0));
-      if (mode == 0) {
-        if (obj.tag != .Array && obj.tag != .String) out = vm.fail(.TypeError);
-        else out = try read(vm, obj, number((f64)idx), false);
-      } else if (obj.tag == .Object || obj.tag == .Function) {
-        out = vm.objects.asSlice()[obj.id].fields.asSlice()[idx].key;
-        if (out.tag != .String) { pc--; continue; }
+      cursor := vm.peek(0);
+      if (mode == 0 && (obj.tag == .Object || obj.tag == .Function || cursor.tag != .Number)) {
+        iter: Iterator = { obj, cursor };
+        if (cursor.tag == .Number) {
+          iter = try getIterator(vm, obj);
+          vm.pop();
+          vm.pop();
+          try vm.stack.push(iter.object);
+          try vm.stack.push(iter.next);
+        }
+        if (vm.fault == .None) {
+          match try pull(vm, iter) {
+            .Some(v) => {
+              out = v;
+              if (cursor.tag == .Number) {
+                resource: Resource = { iter.object, undefined(), vm.stack.len() };
+                try resources.push(resource);
+              }
+            },
+            .None => {
+              if (cursor.tag != .Number) forgetIterator(resources, vm.stack.len());
+              if (vm.fault == .None) {
+                vm.pop();
+                try vm.stack.push(undefined());
+                pc = x;
+                continue;
+              }
+            },
+          };
+        }
       } else {
-        if (obj.tag == .Array && vm.at(obj, idx).tag == .Hole) { pc--; continue; }
-        out = try asString(vm, number((f64)idx));
+        idx := (usize)vm.peek(0).number;
+        if (idx >= vm.len(obj)) { pc = x; continue; }
+        vm.pop();
+        try vm.stack.push(number((f64)idx + 1.0));
+        if (mode == 0) {
+          if (obj.tag != .Array && obj.tag != .String) out = vm.fail(.TypeError);
+          else out = try read(vm, obj, number((f64)idx), false);
+        } else if (obj.tag == .Object || obj.tag == .Function) {
+          out = vm.objects.asSlice()[obj.id].fields.asSlice()[idx].key;
+          if (out.tag != .String) { pc--; continue; }
+        } else {
+          if (obj.tag == .Array && vm.at(obj, idx).tag == .Hole) { pc--; continue; }
+          out = try asString(vm, number((f64)idx));
+        }
       }
+    } else if (op == Op.IterClose) {
+      cursor := vm.pop();
+      obj := vm.pop();
+      if (cursor.tag == .Function || cursor.tag == .Native) {
+        forgetIterator(resources, vm.stack.len() + 2);
+        try closeIterator(vm, obj);
+      }
+      if (vm.fault == .None) continue;
     } else if (op == Op.PrivateKey) {
       home := mode == 1 ? vm.peek(0) : vm.home;
       if (home.tag != .Function) return .Ok(vm.fail(.Unsupported));
@@ -950,7 +1136,7 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
       dispose := try read(vm, value, item(.Symbol, NO_NODE), false);
       if (dispose.tag != .Function && dispose.tag != .Native) out = vm.fail(.TypeError);
       else {
-        resource: Resource = { value, dispose };
+        resource: Resource = { value, dispose, 0 };
         try resources.push(resource);
         continue;
       }
@@ -964,6 +1150,16 @@ fn instructions(vm: &mut VM, f: FunctionCode, frame: usize, resources: &mut Vec<
     if (vm.fault != .None) {
       if (vm.fault == .Unsupported || vm.fault == .Limit || vm.fault == .Invalid) return .Ok(undefined());
       handler := match handlers.pop() { .Some(h) => h, .None => { return .Ok(undefined()); }, };
+      i := resources.len();
+      while (i != 0) {
+        i--;
+        r := resources.asSlice()[i];
+        if (r.iteratorHeight > handler.height) {
+          _ := resources.remove(i);
+          try closeIterator(vm, r.obj);
+          if (vm.fault == .Limit || vm.fault == .Unsupported || vm.fault == .Invalid) return .Ok(undefined());
+        }
+      }
       out = vm.thrown;
       if (vm.fault != .Exception) {
         name: str = "TypeError";
@@ -1278,6 +1474,17 @@ fn defineProperty(vm: &mut VM, obj: Value, key: Value, desc: Value) -> Result<Va
 }
 
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
+  if (callee.number == 1.0) {
+    if (vm.host == nullptr || construct) return .Ok(vm.fail(.TypeError));
+    call: NativeCall = { args, argc };
+    // Temporarily detach the slot. Even a host that invokes script cannot
+    // recursively obtain another mutable reference to this same provider.
+    slot := vm.host;
+    vm.host = nullptr;
+    answer := unsafe { (*(*Provider)slot).host.call(vm, call) };
+    vm.host = slot;
+    return answer;
+  }
   // Copy only the method name so callbacks may grow the string table.
   bytes: [32]u8 = {};
   size := vm.program.strings.text(callee.id).len;
@@ -1347,6 +1554,12 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   if (eq(method, "hasOwnProperty")) {
     yes := try own(vm, receiver, first);
     return .Ok(boolean(yes));
+  }
+  if (eq(method, "from") && receiver.tag == .Native && vm.name(receiver, "Array")) {
+    arr := try vm.make(.Array);
+    owner := vm.arg(args, argc, 2);
+    try collect(vm, arr, first, second, owner);
+    return .Ok(arr);
   }
   if (eq(method, "keys") || eq(method, "values") || eq(method, "entries")) {
     result := try vm.make(.Array);
@@ -1494,6 +1707,7 @@ fn execute(vm: &mut VM, f: FunctionCode, frame: usize) -> Result<Value, AllocErr
   vm.strict = oldStrict;
   while (resources.len() != 0 && vm.fault != .Limit && vm.fault != .Unsupported && vm.fault != .Invalid) {
     resource := match resources.pop() { .Some(r) => r, .None => { break; }, };
+    if (resource.iteratorHeight != 0) { try closeIterator(vm, resource.obj); continue; }
     fault := vm.fault;
     thrown := vm.thrown;
     message := vm.message;
@@ -1625,4 +1839,78 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool) -> Resu
   result := try evaluate(vm, id, 0);
   vm.depth--;
   return .Ok(result);
+}
+
+// Host-facing helpers use ordinary VM indices. Input inspection reads own
+// data fields only and never invokes JavaScript getters or proxy traps.
+impl VM {
+  pub fn object(self: &mut Self, capacity: usize) -> Result<Value, AllocError> {
+    value := try self.make(.Object);
+    try self.objects.asMutSlice()[value.id].fields.reserve(capacity);
+    return .Ok(value);
+  }
+  pub fn array(self: &mut Self, capacity: usize) -> Result<Value, AllocError> {
+    value := try self.make(.Array);
+    try self.objects.asMutSlice()[value.id].elements.reserve(capacity);
+    return .Ok(value);
+  }
+  pub fn push(self: &mut Self, array: Value, value: Value) -> Result<bool, AllocError> {
+    if (array.tag != .Array || array.id >= self.objects.len()) return .Ok(false);
+    return self.add(array, value);
+  }
+  pub fn put(self: &mut Self, obj: Value, key: Value, value: Value) -> Result<bool, AllocError> {
+    if (obj.tag != .Object || obj.id >= self.objects.len() || key.tag != .String) return .Ok(false);
+    return assign(self, obj, key, value, 0);
+  }
+  pub fn setField(self: &mut Self, obj: Value, key: str, value: Value) -> Result<bool, AllocError> {
+    name := try self.string(key);
+    return self.put(obj, name, value);
+  }
+  pub fn size(self: &Self, obj: Value) -> usize {
+    if (!reference(obj) || obj.id >= self.objects.len()) return 0;
+    return self.len(obj);
+  }
+  pub fn keyAt(self: &Self, obj: Value, i: usize) -> Value {
+    if (obj.tag != .Object || i >= self.size(obj)) return undefined();
+    return self.objects.asSlice()[obj.id].fields.asSlice()[i].key;
+  }
+  pub fn valueAt(self: &Self, obj: Value, i: usize) -> Value {
+    if (i >= self.size(obj)) return undefined();
+    if (obj.tag == .Array) return self.at(obj, i);
+    if (obj.tag != .Object) return undefined();
+    return self.objects.asSlice()[obj.id].fields.asSlice()[i].value;
+  }
+  pub fn getField(self: &Self, obj: Value, key: str) -> Value {
+    if (obj.tag != .Object) return undefined();
+    for (i: usize = 0; i < self.size(obj); i++) {
+      k := self.keyAt(obj, i);
+      if (k.tag == .String && self.name(k, key)) return self.valueAt(obj, i);
+    }
+    return undefined();
+  }
+  pub fn asText(self: &Self, v: Value) -> str {
+    if (v.tag != .String) return "";
+    return self.program.strings.text(v.id);
+  }
+  pub fn raise(self: &mut Self, error: Value) -> Value {
+    self.thrown = error;
+    return self.fail(.Exception);
+  }
+}
+
+impl VM {
+  pub fn arity(self: &Self, function: Value) -> i32 {
+    if (function.tag != .Function || function.id >= self.objects.len()) return 0;
+    return (i32)self.program.functions()[self.objects.asSlice()[function.id].function].params;
+  }
+  // The host bridge stays detached during script callbacks. A script
+  // exception remains pending for the normal catch path.
+  pub fn callback(self: &mut Self, function: Value, args: &[Value]) -> Result<Value, AllocError> {
+    if (function.tag != .Function || function.id >= self.objects.len()) return .Ok(self.fail(.TypeError));
+    base := self.stack.len();
+    try self.stack.pushSlice(args);
+    result := invoke(self, function, undefined(), base, args.len, false);
+    self.stack.truncate(base);
+    return result;
+  }
 }
