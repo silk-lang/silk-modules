@@ -5842,6 +5842,109 @@ fn keyBucket(key: Value, mask: usize) -> usize {
   return (usize)splitmix64(bits) & mask;
 }
 
+// Weak map/set entries are private alternating key/value slots. Undefined
+// keys end a probe. Hole marks a deletion, including one made by the GC.
+// base counts live entries and mapped counts occupied slots (live + holes).
+const WEAK_MAP: u8 = 252;
+const WEAK_SET: u8 = 251;
+const WEAK_REF: u8 = 250;
+
+fn weakTarget(v: Value) -> bool {
+  return reference(v) || v.tag == .Native ||
+    (v.tag == .Symbol && (v.id < 0x80000000U || v.id >= FIRST_WELL_KNOWN));
+}
+
+fn weakSlot(entries: &[Value], key: Value) -> usize {
+  mask := entries.len-1;
+  pos := keyBucket(key,mask>>1)*2;
+  hole := entries.len;
+  while (true) {
+    old := entries[pos];
+    if (old.tag == .Undefined) return hole < entries.len ? hole : pos;
+    if (old.tag == .Hole) {
+      if (hole == entries.len) hole = pos;
+    } else if (same(old,key)) return pos;
+    pos = (pos+2) & mask;
+  }
+  return entries.len;
+}
+
+impl VM {
+  fn growWeak(self: &mut Self, id: u32) -> Result<bool,AllocError> {
+    entries := self.list(id).asSlice();
+    live := self.objects.asSlice()[id].base;
+    cap := entries.len;
+    if (cap > ((usize)-1)>>1) return .Err(.Overflow);
+    if (cap == 0) cap = 8;
+    else if (live*4 >= cap) cap *= 2;
+    fresh := Vec<Value>.new(self.a);
+    try fresh.pushRepeated(undefined(),cap);
+    for (i: usize = 0; i < entries.len; i += 2) {
+      key := entries[i];
+      if (!weakTarget(key)) continue;
+      pos := weakSlot(fresh.asSlice(),key);
+      fresh.asMutSlice()[pos] = key;
+      fresh.asMutSlice()[pos+1] = entries[i+1];
+    }
+    _ := replace(self.listMut(id),fresh);
+    self.objects.asMutSlice()[id].mapped = live;
+    return .Ok(true);
+  }
+
+  pub fn weakCollection(self: &mut Self, owner: Value, method: Value, key: Value, value: Value) -> Result<Value,AllocError> {
+    if (owner.tag != .Object || owner.id >= self.objects.len() || method.tag != .String) return .Ok(self.fail(.TypeError));
+    id := owner.id;
+    current := &self.objects.asSlice()[id];
+    name := self.asText(method);
+    if (eq(name,"map") || eq(name,"set") || eq(name,"ref")) {
+      kind := eq(name,"ref") ? WEAK_REF : (eq(name,"map") ? WEAK_MAP : WEAK_SET);
+      if (current.kind != 0 || current.storage != 0 || current.elementSlot != 0 || current.namespace ||
+          (kind == WEAK_REF && !weakTarget(key))) return .Ok(self.fail(.TypeError));
+      try self.attachElements(id);
+      if (kind == WEAK_REF) try self.listMut(id).push(key);
+      obj := &mut self.objects.asMutSlice()[id];
+      obj.kind = kind;
+      obj.uncloneable = true;
+      return .Ok(owner);
+    }
+    if (eq(name,"deref")) {
+      if (current.kind != WEAK_REF) return .Ok(self.fail(.TypeError));
+      return .Ok(self.list(id).asSlice()[0]);
+    }
+    map := current.kind == WEAK_MAP;
+    insert := map ? eq(name,"mapSet") : eq(name,"setAdd");
+    remove := map ? eq(name,"mapDelete") : eq(name,"setDelete");
+    has := map ? eq(name,"mapHas") : eq(name,"setHas");
+    if ((!map && current.kind != WEAK_SET) || !(insert || remove || has || (map && eq(name,"mapGet"))))
+      return .Ok(self.fail(.TypeError));
+    if (!weakTarget(key)) {
+      if (insert) return .Ok(self.fail(.TypeError));
+      return .Ok(has || remove ? boolean(false) : undefined());
+    }
+    if (insert && current.mapped*4 >= self.list(id).len()) try self.growWeak(id);
+    entries := self.listMut(id).asMutSlice();
+    if (entries.len == 0) return .Ok(has || remove ? boolean(false) : undefined());
+    pos := weakSlot(entries,key);
+    old := entries[pos].tag;
+    found := old != .Undefined && old != .Hole;
+    if (insert) {
+      entries[pos] = key;
+      entries[pos+1] = map ? value : undefined();
+      obj := &mut self.objects.asMutSlice()[id];
+      if (!found) obj.base++;
+      if (old == .Undefined) obj.mapped++;
+      return .Ok(owner);
+    }
+    if (!remove && !has) return .Ok(found ? entries[pos+1] : undefined());
+    if (remove && found) {
+      entries[pos] = item(.Hole,0);
+      entries[pos+1] = undefined();
+      self.objects.asMutSlice()[id].base--;
+    }
+    return .Ok(boolean(found));
+  }
+}
+
 impl VM {
   // For the ordered collection prelude only. The caller canonicalizes
   // signed zero and NaN, and appends the key immediately on an insert miss.
@@ -6056,6 +6159,8 @@ owned struct Trace {
   shadows: Vec<usize>,
   // The mark table already stores the tag. Queue object IDs only.
   pending: Vec<u32>,
+  weak: Vec<u32>,
+  markedSymbols: usize,
 }
 
 impl Trace {
@@ -6068,7 +6173,7 @@ impl Trace {
       try Vec<usize>.zeroed(vm.a,vm.frames.len()),
       try Vec<usize>.zeroed(vm.a,vm.locals.len()),
       try Vec<usize>.zeroed(vm.a,vm.shadows.len()),
-      Vec<u32>.new(vm.a),
+      Vec<u32>.new(vm.a), Vec<u32>.new(vm.a), 0,
     };
     return .Ok(trace);
   }
@@ -6077,7 +6182,10 @@ impl Trace {
     if (v.tag == .String || v.tag == .Native || v.tag == .Private || (v.tag == .BigInt && integers.wide(v))) {
       if (v.id < self.strings.len()) self.strings.asMutSlice()[v.id] = 1;
     }
-    if (v.tag == .Symbol && v.id < self.localSymbols.len()) self.localSymbols.asMutSlice()[v.id] = 1;
+    if (v.tag == .Symbol && v.id < self.localSymbols.len() && self.localSymbols.asSlice()[v.id] == 0) {
+      self.localSymbols.asMutSlice()[v.id] = 1;
+      self.markedSymbols++;
+    }
     if (v.tag == .Symbol && v.id >= 0x80000000U && v.id < FIRST_WELL_KNOWN)
       self.strings.asMutSlice()[v.id & 0x7fffffffU] = 1;
     if (v.tag == .Private) v = item(.Function,(u32)v.number);
@@ -6112,6 +6220,51 @@ impl Trace {
     return .Ok(true);
   }
 
+  fn live(self: &Self, key: Value) -> bool {
+    if (reference(key)) return key.id < self.objects.len() && self.objects.asSlice()[key.id] != 0;
+    if (key.tag == .Symbol) return key.id >= FIRST_WELL_KNOWN ||
+      (key.id < self.localSymbols.len() && self.localSymbols.asSlice()[key.id] != 0);
+    return key.tag == .Native;
+  }
+
+  // A WeakMap value is reachable only if both its map and its key are
+  // reachable. Newly discovered values can unlock other maps or keys.
+  fn retainWeakValues(self: &mut Self, vm: &VM) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < self.weak.len(); i++) {
+      id := self.weak.asSlice()[i];
+      kind := vm.objects.asSlice()[id].kind;
+      entries := vm.list(id).asSlice();
+      for (j: usize = 0; j < entries.len; j += 2) {
+        key := entries[j];
+        if (key.tag == .Native) try self.value(key);
+        if (kind == WEAK_MAP && self.live(key)) try self.value(entries[j+1]);
+      }
+    }
+    return .Ok(true);
+  }
+
+  // Unlink dead handles before the object and string pools can reuse IDs.
+  // Never run this during an observational trace or a failed collection.
+  fn sweepWeak(self: &Self, vm: &mut VM) {
+    for (i: usize = 0; i < self.weak.len(); i++) {
+      id := self.weak.asSlice()[i];
+      kind := vm.objects.asSlice()[id].kind;
+      entries := vm.listMut(id).asMutSlice();
+      if (kind == WEAK_REF) {
+        if (!self.live(entries[0])) entries[0] = undefined();
+        continue;
+      }
+      removed: usize = 0;
+      for (j: usize = 0; j < entries.len; j += 2) {
+        if (!weakTarget(entries[j]) || self.live(entries[j])) continue;
+        entries[j] = item(.Hole,0);
+        entries[j+1] = undefined();
+        removed++;
+      }
+      vm.objects.asMutSlice()[id].base -= removed;
+    }
+  }
+
   fn mark(self: &mut Self, vm: &VM, roots: &[Value]) -> Result<bool,AllocError> {
     try self.value(vm.global);
     try self.value(vm.home);
@@ -6133,6 +6286,23 @@ impl Trace {
       try self.value(state.thrown);
       try self.frame(vm,i);
     }
+    while (true) {
+      try self.drain(vm);
+      if (self.weak.len() == 0) break;
+      marked := self.markedSymbols;
+      try self.retainWeakValues(vm);
+      if (self.pending.len() == 0 && self.markedSymbols == marked) break;
+    }
+    for (i: usize = 0; i < self.localSymbols.len(); i++) {
+      if (self.localSymbols.asSlice()[i] != 0) {
+        id := vm.symbols.asSlice()[i];
+        if (id != NO_NODE) self.strings.asMutSlice()[id] = 1;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn drain(self: &mut Self, vm: &VM) -> Result<bool,AllocError> {
     while (self.pending.len() != 0) {
       top := self.pending.len()-1;
       id := self.pending.asSlice()[top];
@@ -6167,15 +6337,13 @@ impl Trace {
         } else if ((u8)field.valueTag >= (u8)Tag.String) try self.value(field.data());
       }
       if (obj.elementSlot != 0) {
+        if (tag == .Object && (obj.kind == WEAK_REF || obj.kind == WEAK_SET || obj.kind == WEAK_MAP)) {
+          try self.weak.push(id);
+          continue;
+        }
         elements := vm.elementLists.asSlice()[obj.elementSlot-1].asSlice();
         for (i: usize = 0; i < elements.len; i++)
           if ((u8)elements[i].tag >= (u8)Tag.String) try self.value(elements[i]);
-      }
-    }
-    for (i: usize = 0; i < self.localSymbols.len(); i++) {
-      if (self.localSymbols.asSlice()[i] != 0) {
-        id := vm.symbols.asSlice()[i];
-        if (id != NO_NODE) self.strings.asMutSlice()[id] = 1;
       }
     }
     return .Ok(true);
@@ -6282,6 +6450,7 @@ impl VM {
     try self.freeLists.reserve(self.elementLists.len()-self.freeLists.len());
     try self.freeStores.reserve(self.stores.len()-self.freeStores.len());
     try self.program.strings.sweep(marks.strings.asSlice(),self.pinnedStrings);
+    marks.sweepWeak(self);
     marks.compact(self);
     self.freeObjects.clear();
     end := self.objects.len();
