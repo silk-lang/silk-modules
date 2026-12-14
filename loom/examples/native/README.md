@@ -70,7 +70,45 @@ the Saved status and focus on Reset. Both compare that frame and a resized
 frame against CPU output. The default executable's `--check` and
 `--check --todo` still run the longer keyboard and pointer exercises.
 The navigation check exercises the Reader workflow. These examples use
-their own display lists. They do not expose a live inspector tree.
+their own display lists. A host can opt into semantic capture through
+`Canvas.trace.collect` and `Canvas.trace.active`.
+
+## Inspector scenes
+
+The [native inspector view](../../devtools_view/mod.vel) builds a display
+list from a captured semantic tree. It runs without a window or GPU. An
+embedding host can draw it alongside an application, pass hits to
+`activate` and forward edits to the target. Its local compact-button adapter
+supports padding, border radius and font weight. The [socket inspector](../../devtools_panel.vel)
+handles the full editing protocol independently.
+
+```sh
+vel build --target inspector --backend=direct -O3
+.vel-cache/out/inspector styles-edited /tmp/styles.txt /tmp/styles.png
+.vel-cache/out/inspector frames /tmp/live.txt /tmp/live.png
+.vel-cache/out/inspector frames /tmp/remote.txt /tmp/remote.png frames.jsonl
+python3 inspector_goldens.py --exact
+```
+
+[inspector_goldens.py](inspector_goldens.py) selects elements and tabs by hit
+testing the rendered panel. It drives the native Todo example and compares
+the twelve inspector scenes with the Silk tree and CPU image fixtures. The
+Program scenarios supply the journal from Silk's `Inspected.reportProgram`
+through a typed in-process interface. The socket and generic view-batch
+paths have separate tests.
+
+The Frames check first verifies counters taken from the live Vel display
+list. It then replays [two protocol replies](frames.jsonl) from the Silk
+reference host to compare the same timeline and statistics. Internal
+counters such as style cache hits and layout probes depend on the host
+implementation. The optional fourth argument supplies a recording in JSON
+Lines format with the `stats` and `frames` replies. Omit it for live metrics.
+
+To regenerate the reference replies from the sibling modules checkout
+at `f87d615`, run `python3 record_frames.py --silkc /path/to/silkc` with
+Silk 0.1.0-dev.122. The recorder builds a temporary copy that excludes the
+unrelated window integration tests. It records the replies from the live
+protocol and runs the original golden assertions.
 
 ## Checking the window
 

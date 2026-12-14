@@ -16,6 +16,29 @@ SCENES = (
 SOURCE = HERE.parents[3] / "modules/loom/modules"
 
 
+def compare(key, path, source, tolerance):
+    tree = path.with_suffix(".txt")
+    expected = source / tree.name
+    match = tree.read_bytes() == expected.read_bytes()
+    if not match:
+        print("".join(unified_diff(
+            expected.read_text().splitlines(True), tree.read_text().splitlines(True),
+            fromfile=str(expected), tofile=str(tree),
+        )))
+    with Image.open(source / path.name) as golden, Image.open(path) as actual:
+        if golden.size != actual.size:
+            raise ValueError(f"{key} dimensions differ")
+        counts = ImageChops.difference(
+            golden.convert("RGBA"), actual.convert("RGBA")
+        ).histogram()
+    total = sum(counts)
+    over = sum(n for i, n in enumerate(counts) if i % 256 > tolerance)
+    mean = sum((i % 256) * n for i, n in enumerate(counts)) / total
+    print(f"{key:18} tree {'matched' if match else 'differs'}, "
+          f"{over}/{total} channels differ by more than {tolerance} ({over/total:.3%}), mean {mean:.4f}")
+    return match and over == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=SOURCE / "loom-components/tests/goldens")
@@ -42,25 +65,7 @@ def main():
                  "--snapshot", path, "--describe", tree],
                 cwd=HERE, check=True, timeout=60,
             )
-            expected = source / tree.name
-            match = tree.read_bytes() == expected.read_bytes()
-            if not match:
-                print("".join(unified_diff(
-                    expected.read_text().splitlines(True), tree.read_text().splitlines(True),
-                    fromfile=str(expected), tofile=str(tree),
-                )))
-            with Image.open(source / name) as golden, Image.open(path) as actual:
-                if golden.size != actual.size:
-                    raise ValueError(f"{key} dimensions differ")
-                counts = ImageChops.difference(
-                    golden.convert("RGBA"), actual.convert("RGBA")
-                ).histogram()
-            total = sum(counts)
-            over = sum(n for i, n in enumerate(counts) if i % 256 > tolerance)
-            mean = sum((i % 256) * n for i, n in enumerate(counts)) / total
-            print(f"{key:18} tree {'matched' if match else 'differs'}, "
-                  f"{over}/{total} channels differ by more than {tolerance} ({over/total:.3%}), mean {mean:.4f}")
-            passed &= match and over == 0
+            passed &= compare(key, path, source, tolerance)
     if (args.strict or args.exact) and not passed:
         raise SystemExit(1)
 
