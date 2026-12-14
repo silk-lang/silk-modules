@@ -2,6 +2,9 @@
 // millisecond clock. Jobs requested by a frame wait for the next turn.
 globalThis.__ui = __ui;
 globalThis.window = globalThis;
+if (typeof globalThis.encodeURIComponent !== "function") {
+  globalThis.encodeURIComponent = value => globalThis.__velUI(118, String(value));
+}
 __ui.clock = 0;
 __ui.framePending = false;
 __ui.timerDue = -1;

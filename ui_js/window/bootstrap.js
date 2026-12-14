@@ -54,6 +54,30 @@
       }
       return append(id, child);
     };
+    const remove = ui.remove;
+    const destroy = ui.destroy;
+    const insertBefore = ui.insertBefore;
+    ui.remove = function (id) {
+      if (nodes[id] && nodes[id]._raw) detach(nodes[id]);
+      return remove(id);
+    };
+    ui.destroy = function (id) {
+      if (nodes[id] && nodes[id]._raw) detach(nodes[id]);
+      nodes[id] = null;
+      return destroy(id);
+    };
+    ui.insertBefore = function (id, child, before) {
+      const node = nodes[id];
+      const row = nodes[child];
+      if (node && node._raw && row && child !== before) {
+        detach(row);
+        const index = node.childNodes.indexOf(nodes[before]);
+        if (index < 0) node.childNodes.push(row);
+        else node.childNodes.splice(index, 0, row);
+        row.parentNode = node;
+      }
+      return insertBefore(id, child, before);
+    };
     ui.root = function (id) {
       const node = nodes[id];
       if (node) {

@@ -3,9 +3,11 @@
 const host = globalThis.__ui;
 const native = globalThis.__velUI;
 const nodes = [];
+const registrations = {};
 let nextId = 0;
 let root = null;
 let scopedSheets = false;
+let hasControls = false;
 let focused = null;
 const kinds = "pointerdown pointerup click pointermove pointerenter pointerleave wheel keydown keyup focus blur input scroll layout pointercancel gotpointercapture lostpointercapture load error transitionrun transitionstart transitionend transitioncancel animationstart animationiteration animationend animationcancel selectionchange pointerover pointerout touchstart touchmove touchend touchcancel copy cut paste beforeinput closerequest navigate".split(" ");
 const noBubble = "pointerenter pointerleave focus blur scroll layout load error".split(" ");
@@ -14,7 +16,7 @@ function capture(options) {
   return options === true || !!(options && options.capture);
 }
 function syncMask(node) {
-  let bits = 0;
+  let bits = node.type === "range" ? 1 << 7 : 0;
   for (const listener of node._handlers) {
     const i = kinds.indexOf(listener.type);
     if (i < 0) continue;
@@ -67,6 +69,10 @@ function send(target, type, x, y, extra) {
       target.selectionEnd = event.selectionEnd;
     }
   }
+  if (type === "input" && target._controlStates) {
+    const states = statesFor(target, false);
+    if (states !== target._controlStates) { target._controlStates = states; if (scopedSheets || (root && root._buildSheets)) refresh(); }
+  }
   if (type === "focus") focused = target;
   if (type === "blur" && focused === target) focused = null;
   for (let i = path.length - 1; i > 0 && !event.stopped; i--) deliver(event, path[i], 1, true);
@@ -87,6 +93,7 @@ host.dispatch = function(kind, target, x, y, extra) {
   if (prevented) return true;
   if (type === "pointerdown" && send(node, "mousedown", x, y, extra)) return true;
   if (type === "pointerup") send(node, "mouseup", x, y, extra);
+  if (type === "keydown" && node._onKey && node._onKey(extra.key)) return true;
   defaultPointer(type, node, x);
   return false;
 };
@@ -113,10 +120,12 @@ function cssValue(name, value) {
 
 export class CSSStyleDeclaration {
   constructor(node, state) { this._node = node; this._state = state; this._text = ""; }
-  _commit(text) {
+  _commit(text, name) {
     if (this._text === text) return;
     this._text = text;
-    if (text) host.style(this._node._id, text, this._state);
+    if (name && registrations[name] && registrations[name].inherits === false) {
+      host.localStyle(this._node._id, text, this._state);
+    } else if (text) host.style(this._node._id, text, this._state);
     else host.clearStyle(this._node._id, this._state);
   }
   get cssText() { return this._text; }
@@ -126,11 +135,11 @@ export class CSSStyleDeclaration {
   getPropertyValue(name) { return native(103, this._text, name); }
   getPropertyPriority(name) { return native(104, this._text, name); }
   setProperty(name, value, priority = "") {
-    this._commit(native(105, this._text, name, String(value), priority));
+    this._commit(native(105, this._text, name, String(value), priority), name);
   }
   removeProperty(name) {
     const old = this.getPropertyValue(name);
-    this._commit(native(105, this._text, name, "", ""));
+    this._commit(native(105, this._text, name, "", ""), name);
     return old;
   }
   set(properties) {
@@ -233,6 +242,7 @@ export class Node {
     this._kind = kind;
     if (kind === 5) { this.width = 300; this.height = 150; }
     this.localName = tag;
+    if (kind === 2 || tag === "button" || tag === "select") hasControls = true;
     this.nodeType = kind === 1 ? 3 : 1;
     this._data = "";
     this._attrs = {};
@@ -328,8 +338,23 @@ export class Node {
   get isConnected() { return root !== null && root.contains(this); }
   get data() { return this._data; }
   set data(value) { this._data = String(value); host.setText(this._id, this._data); }
-  get value() { return this._data; }
-  set value(value) { this.data = value; }
+  get value() {
+    if (this.localName === "select" && !this._hasValue && this.firstChild) return this.firstChild.value;
+    return this._data;
+  }
+  set value(value) {
+    this._hasValue = true;
+    if (this._kind === 2 || this.nodeType === 3) this.data = value;
+    else this._data = String(value);
+    if (this._controlStates) updateControls(this);
+  }
+  get required() { return this.hasAttribute("required"); }
+  set required(value) { this.toggleAttribute("required", value); }
+  checkValidity() { return validate(this, false); }
+  reportValidity() { return validate(this, true); }
+  setCustomValidity(text) { this._error = String(text); updateControls(this); }
+  get validationMessage() { return this._error || ""; }
+  get validity() { return { valid: validControl(this), valueMissing: this.required && !this.value }; }
   get textContent() {
     if (this.nodeType === 3) return this._data;
     return this.childNodes.map(n => n.textContent).join("");
@@ -357,6 +382,7 @@ export class Node {
     if (name === "tabindex") name = "tabIndex";
     this._attrs[name] = String(value);
     host.attribute(this._id, name, name === "tabIndex" ? Number(value) : String(value));
+    if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,this.src);
   }
   getAttribute(name) { return this.hasAttribute(name) ? this._attrs[name] : null; }
@@ -365,6 +391,7 @@ export class Node {
     if (!this.hasAttribute(name)) return;
     delete this._attrs[name];
     host.attribute(this._id, name, null);
+    if (this._controlStates && (name === "required" || name === "disabled" || name === "checked" || name === "type")) updateControls(this);
     if (this._kind === 3 && name === "src" && host.imageSource) host.imageSource(this,null);
   }
   toggleAttribute(name, force) {
@@ -424,6 +451,144 @@ export class Node {
   querySelector(selector) { return query(this, selector, false); }
   querySelectorAll(selector) { return query(this, selector, true); }
 }
+export class Canvas extends Node {
+  constructor() { super(5, "canvas"); }
+}
+
+export class RangeInput extends Node {
+  constructor() {
+    super(2, "input");
+    this.type = "range";
+    this.min = "0";
+    this.max = "100";
+    this.step = "1";
+    syncMask(this);
+  }
+  get value() { return this._data || String((Number(this.min) + Number(this.max)) / 2); }
+  set value(raw) {
+    const min = Number(this.min);
+    const max = Math.max(min, Number(this.max));
+    let n = Number(raw);
+    if (!Number.isFinite(n)) n = (min + max) / 2;
+    const step = Number(this.step);
+    if (step > 0) n = min + Math.round((n - min) / step) * step;
+    this.data = String(Math.max(min, Math.min(max, n)));
+  }
+  get valueAsNumber() { return Number(this.value); }
+  set valueAsNumber(n) { this.value = n; }
+  stepUp(n = 1) { this.value = this.valueAsNumber + n * (Number(this.step) || 1); }
+  stepDown(n = 1) { this.stepUp(-n); }
+  _onKey(key) {
+    if (this.disabled) return false;
+    const old = this.value;
+    if (key === "ArrowRight" || key === "ArrowUp") this.stepUp();
+    else if (key === "ArrowLeft" || key === "ArrowDown") this.stepDown();
+    else if (key === "Home") this.value = this.min;
+    else if (key === "End") this.value = this.max;
+    else return false;
+    if (this.value !== old) {
+      send(this, "input", 0, 0);
+      send(this, "change", 0, 0);
+    }
+    return true;
+  }
+}
+
+function control(node) {
+  const name = node.localName;
+  return name === "input" || name === "textarea" || name === "select" || name === "button";
+}
+function disabledControl(node) {
+  if (node.disabled) return true;
+  for (let p = node.parentNode; p; p = p.parentNode) {
+    if (p.localName !== "fieldset" || !p.disabled) continue;
+    const legend = p.childNodes.find(child => child.localName === "legend");
+    if (!legend || !legend.contains(node)) return true;
+  }
+  return false;
+}
+function validControl(node) {
+  if (disabledControl(node)) return true;
+  if (node.type === "checkbox" || node.type === "radio") return !node.required || node.checked;
+  const text = node.value;
+  if (!text) return !node.required;
+  if (node.type === "email") {
+    const at = text.indexOf("@");
+    if (at < 1 || at + 1 >= text.length || text.indexOf("@", at + 1) !== -1 || text.includes(" ")) return false;
+  }
+  return !node._error;
+}
+function visitControls(root, visit) {
+  if (control(root)) visit(root);
+  for (const child of root.childNodes) visitControls(child, visit);
+}
+function statesFor(node, isDefault) {
+  let states = disabledControl(node) ? "disabled" : "enabled";
+  if (isDefault) states += " default";
+  if (node.required) states += " required";
+  else states += " optional";
+  if (node.checked) states += " checked";
+  if (node.localName !== "button" && !disabledControl(node)) {
+    if (validControl(node)) states += node._tested ? " valid user-valid" : " valid";
+    else states += node._tested ? " invalid user-invalid" : " invalid";
+  }
+  return states;
+}
+function updateControls(node) {
+  const submits = [];
+  let changed = false;
+  visitControls(node, child => {
+    let first = false;
+    if ((child.localName === "button" && !child.type) || child.type === "submit") {
+      let parent = child.parentNode;
+      while (parent && parent.localName !== "form") parent = parent.parentNode;
+      if (parent && !submits.includes(parent)) {
+        submits.push(parent);
+        first = true;
+      }
+    }
+    const states = statesFor(child, first);
+    if (states !== child._controlStates) {
+      child._controlStates = states;
+      changed = true;
+    }
+  });
+  if (changed && root && (scopedSheets || root._buildSheets)) refresh();
+}
+function validate(node, report) {
+  let valid = true;
+  visitControls(node, child => {
+    if (report) child._tested = true;
+    if (!validControl(child)) {
+      valid = false;
+      send(child, "invalid", 0, 0);
+    }
+  });
+  if (report) updateControls(node);
+  return valid;
+}
+export class FormData {
+  constructor(form) {
+    this._entries = [];
+    if (!form) return;
+    visitControls(form, node => {
+      const name = node.getAttribute("name");
+      if (!name || disabledControl(node) || node.localName === "button") return;
+      if (node.type === "reset" || node.type === "submit" || node.type === "button") return;
+      if ((node.type === "checkbox" || node.type === "radio") && !node.checked) return;
+      this.append(name, node.value);
+    });
+  }
+  append(name, value) { this._entries.push([String(name), String(value)]); }
+  get(name) { for (const entry of this._entries) if (entry[0] === name) return entry[1]; return null; }
+  getAll(name) { return this._entries.filter(entry => entry[0] === name).map(entry => entry[1]); }
+  has(name) { return this.get(name) !== null; }
+  delete(name) { this._entries = this._entries.filter(entry => entry[0] !== name); }
+  set(name, value) { this.delete(name); this.append(name, value); }
+  entries() { return this._entries.slice(); }
+}
+globalThis.FormData = FormData;
+
 export function createBox(style, ...children) {
   const node = new Node(0, "div");
   node.style.set(style);
@@ -432,9 +597,16 @@ export function createBox(style, ...children) {
 }
 export function createText(data = "") { const node = new Node(1, "#text"); node.data = data; return node; }
 export function createInput(style) { const node = new Node(2, "input"); node.style.set(style); return node; }
-export function createElement(tag) {
-  if (tag === "input" || tag === "textarea") return new Node(2, tag);
-  return new Node(tag === "img" ? 3 : tag === "canvas" ? 5 : 0, tag.toLowerCase());
+export function createElement(tag, options) {
+  tag = tag.toLowerCase();
+  if (tag === "canvas") return new Canvas();
+  if (tag === "input" && options && options.type === "range") return new RangeInput();
+  if (tag === "input" || tag === "textarea") {
+    const node = new Node(2, tag);
+    if (options && options.type) node.type = options.type;
+    return node;
+  }
+  return new Node(tag === "img" ? 3 : 0, tag);
 }
 export function createCanvas(width = 300, height = 150) {
   const canvas = createElement("canvas");
@@ -451,7 +623,7 @@ export function createNode(kind) {
 }
 export function createSvgElement(tag) { return new Node(0, tag); }
 export function createImage(src, style) { const image = new Node(3, "img"); image.setAttribute("src", src); image.style.set(style); return image; }
-export function mount(node) { host.root(node._id); root = node; if (scopedSheets) refresh(); return node; }
+export function mount(node) { host.root(node._id); root = node; if (hasControls) updateControls(node); if (scopedSheets) refresh(); return node; }
 
 if (typeof globalThis.innerWidth !== "number") globalThis.innerWidth = 1024;
 if (typeof globalThis.innerHeight !== "number") globalThis.innerHeight = 768;
@@ -495,10 +667,22 @@ export class CSSStyleSheet {
   }
 }
 export function supports(key, value) { return native(107, key, value); }
-globalThis.CSS = { supports };
+function registerProperty(descriptor) {
+  const name = String(descriptor.name);
+  const syntax = descriptor.syntax === undefined ? "*" : String(descriptor.syntax);
+  if (typeof descriptor.inherits !== "boolean") throw new TypeError("expected inherits");
+  if (registrations[name]) throw new Error("property is already registered");
+  const initial = descriptor.initialValue === undefined ? "" : String(descriptor.initialValue);
+  const text = "@property " + name + " { syntax: '" + syntax + "'; inherits: " +
+    descriptor.inherits + ";" + (initial ? " initial-value: " + initial + ";" : "") + " }";
+  if (!native(117, text, name)) throw new SyntaxError("invalid custom property registration");
+  registrations[name] = { inherits: descriptor.inherits, initial };
+  refresh();
+}
+globalThis.CSS = { supports, registerProperty };
 globalThis.CSSStyleSheet = CSSStyleSheet;
 
-function raw(node, name) { return native(112, node, name, innerWidth, innerHeight); }
+function raw(node, name) { return native(112, node, name, innerWidth, innerHeight, registrations[name]); }
 function pixels(node, value) {
   const em = parseFloat(raw(node, "font-size")) || 16;
   return native(114, value, em, innerWidth, innerHeight, innerWidth);
