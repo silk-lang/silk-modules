@@ -289,3 +289,21 @@ Use the normal computed parent for a starting-style pass as well.
 After the matching pass, call `computed.publish` to update layout only
 where computed geometry or layout properties changed. Use the resulting
 paint and transform values when building the scene.
+
+## Transitions
+
+Compile the resolved declarations with `silkui.transitions.compile`.
+Supply the computed parent rules for explicit inheritance and caller-owned
+rule storage. Rules borrow names from the cascade. Keep one
+`silkui.motion.State` per element that uses transitions. Call `change`
+when styles change with the old and new styles before interpolation, the
+starting style and the new rule list. Pass the new style twice if there
+is no starting style.
+
+Use seconds on a monotonic clock. For each frame, initialize a copy of
+the new style and pass it to `sample`, then use that copy for child
+inheritance and `computed.publish`. Schedule another frame while
+`waiting` is true. Runtime events carry the property name in
+`runtime.text(record.value)`. The currently supported properties are
+listed in `silkui.fields.NAMES`. Border color and radius each use one
+shared value in the painter.
