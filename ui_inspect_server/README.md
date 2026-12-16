@@ -14,6 +14,8 @@ The inspector can read application data and generate user input. Enable it only 
 
 ## Clients
 
+[PARITY.md](PARITY.md) lists each upstream command, option and tool and how the Vel inspector compares.
+
 Run the following commands from the **repository root**. Use an app that has opted into the inspector. Both clients read `SILK_UI_INSPECT` and accept `--connect` as an override.
 
 ```sh
