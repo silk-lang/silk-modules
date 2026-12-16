@@ -6452,6 +6452,238 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
     x := inst.x;
     y := inst.y;
     out: Value = {};
+    load := inst.loadClass;
+    if (load != 0 && environment == frame && local.shadow == 0) {
+      // The current and immediate outer activation cover most reads.
+      // Preserve temporal dead zones, live imports and per-loop cells.
+      idx := local.base + (x & 0x3fffffffu32);
+      if ((load & 7) > 2) {
+        parent := &vm.frames.asSlice()[local.parent];
+        idx = parent.shadow == 0 ? parent.base + (x & 0x3fffffffu32) : location(vm,parent,x & 0x3fffffffu32);
+      }
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      out = vm.locals.asSlice()[idx];
+      if (out.tag == .Binding) out = vm.unbox(out);
+      else if (out.tag == .Uninitialized) out = (x & 0x80000000u32) != 0 ? vm.fail(.ReferenceError) : undefined();
+      if ((load & 1) == 0 && vm.fault == .None) {
+        // Keep named loads in the dispatch loop. All misses, including
+        // accessors and imported bindings, retain the ordinary read path.
+        hit := false;
+        static if (!Build.cfg("silkjsLinearFields")) {
+          if (out.tag == .Object) {
+            obj := &vm.objects.asSlice()[out.id];
+            index := vm.fieldHints[y & 255];
+            if (obj.storage == 0 && obj.proxy.tag == .Undefined && index < obj.fields.len()) {
+              prop := &obj.fields.asSlice()[index];
+              if (prop.id == y && prop.tag == .String && !prop.accessor && prop.valueTag != .Binding) {
+                out = prop.data();
+                hit = true;
+              }
+            }
+          }
+        }
+        if (!hit) {
+          if (out.tag == .Array && vm.name(item(.String,y),"length")) out = number(@cast<f64>(vm.arrayLength(out)));
+          else out = try readSlow(vm,out,item(.String,y),false);
+        }
+      }
+      follow := @cast<Follow>(load >> 3);
+      if (vm.fault == .None && vm.steps < checkAt) {
+        if (follow == .None) {
+          try vm.stack.push(out);
+          continue;
+        }
+        next := &vm.program.instructions.asSlice()[pc];
+        if (@cast<u8>(follow) <= @cast<u8>(Follow.EqualField)) {
+          index := local.base + (next.x & 0x3fffffffu32);
+          if (index >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+          second := vm.locals.asSlice()[index];
+          plain := (@cast<u8>(follow) & 1) != 0;
+          static if (!Build.cfg("silkjsLinearFields")) {
+            if (!plain && second.tag == .Object) {
+              object := &vm.objects.asSlice()[second.id];
+              key := next.y;
+              hint := vm.fieldHints[key & 255];
+              if (object.storage == 0 && object.proxy.tag == .Undefined && hint < object.fields.len()) {
+                field := &object.fields.asSlice()[hint];
+                if (field.id == key && field.tag == .String && !field.accessor) {
+                  second = field.data();
+                  plain = true;
+                }
+              }
+            }
+          }
+          if (plain && second.tag != .Binding && second.tag != .Uninitialized) {
+            vm.steps++;
+            vm.offset = next.source;
+            pc++;
+            // Local pairs are frequent operands for assignments and
+            // comparisons. Move values to the stack only if needed.
+            consumed := false;
+            if (@cast<u8>(follow) > @cast<u8>(Follow.Field) && vm.steps < checkAt) {
+              use := &vm.program.instructions.asSlice()[pc];
+              if (follow == .SetLocal || follow == .SetField) {
+                vm.steps++;
+                vm.offset = use.source;
+                pc++;
+                discard := (use.mode & 2) != 0;
+                try assign(vm,out,item(.String,use.x-1),second,0);
+                if (discard && vm.fault == .None) continue;
+                out = second;
+                consumed = true;
+              } else if ((follow == .MaskLocal || follow == .MaskField) && out.tag == .Number && second.tag == .Number) {
+                vm.steps++;
+                vm.offset = use.source;
+                pc++;
+                a := uint32(out.number);
+                b := uint32(second.number);
+                out = number(@cast<f64>(@cast<i32>(use.mode == 124 ? a|b : a&b)));
+                consumed = true;
+              } else if (follow == .EqualLocal || follow == .EqualField) {
+                vm.steps++;
+                vm.offset = use.source;
+                pc++;
+                yes := (use.mode == tok.TOK_STRICT_NEQ) != same(out,second);
+                if (use.x != 0) {
+                  if (!yes) pc = use.x;
+                  continue;
+                }
+                out = boolean(yes);
+                consumed = true;
+              }
+            }
+            if (!consumed) {
+              // Both operands are live values. Reserve the entire pair
+              // before publishing either member on the operand stack.
+              unsafe {
+                pair := try vm.stack.extendUninitialized(2);
+                *pair = out;
+                *(pair+1) = second;
+              }
+              continue;
+            }
+          }
+        } else if (follow == .Pop) {
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          continue;
+        } else if (follow == .SetConstant) {
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          value := vm.program.constants()[next.y-1];
+          discard := (next.mode & 2) != 0;
+          try assign(vm,out,item(.String,next.x-1),value,0);
+          if (discard && vm.fault == .None) continue;
+          out = value;
+        } else if (follow == .Set) {
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          obj := (next.mode & 1) != 0 ? local.receiver : vm.pop();
+          discard := (next.mode & 2) != 0;
+          try assign(vm,obj,item(.String,next.x-1),out,0);
+          if (discard && vm.fault == .None) continue;
+        } else if (follow == .Binary || follow == .Unary) {
+          // Masks, logical negation and type comparisons never call script
+          // with these operand types. Keep the result in a local up to the
+          // branch, charging the normal budget at every boundary.
+          tested := false;
+          yes := false;
+          if (follow == .Unary && next.mode == 33) {
+            tested = true;
+            yes = !vm.truth(out);
+          } else if (follow == .Unary && next.mode == tok.TOK_TYPEOF &&
+                     pc+1 < f.end && vm.steps + 1 < checkAt) {
+            comparison := &vm.program.instructions.asSlice()[pc+1];
+            if (comparison.op == Op.Binary && comparison.y != 0 &&
+                comparison.mode >= tok.TOK_EQ && comparison.mode <= tok.TOK_STRICT_NEQ) {
+              right := vm.program.constants()[comparison.y-1];
+              if (right.tag == .String) {
+                equal := eq(typeName(vm,out),vm.program.strings.text(right.id));
+                yes = equal != (comparison.mode == tok.TOK_NEQ || comparison.mode == tok.TOK_STRICT_NEQ);
+                tested = true;
+                vm.steps++;
+                pc++;
+              }
+            }
+          } else if (follow == .Binary) {
+            if (next.y != 0 && next.x == 0 && next.mode == 38 && out.tag == .Number) {
+              mask := vm.program.constants()[next.y-1];
+              if (mask.tag == .Number) {
+                out = number(@cast<f64>(@cast<i32>(uint32(out.number) & uint32(mask.number))));
+                vm.steps++;
+                vm.offset = next.source;
+                pc++;
+              }
+            }
+            if (pc < f.end && vm.steps < checkAt) {
+              check := &vm.program.instructions.asSlice()[pc];
+              if (check.op == Op.Binary &&
+                  (check.mode == tok.TOK_STRICT_EQ || check.mode == tok.TOK_STRICT_NEQ)) {
+                right := check.y != 0 ? vm.program.constants()[check.y-1] : vm.pop();
+                yes = (check.mode == tok.TOK_STRICT_NEQ) != same(out,right);
+                tested = true;
+              }
+            }
+          }
+          if (tested) {
+            action := &vm.program.instructions.asSlice()[pc++];
+            vm.steps++;
+            vm.offset = action.source;
+            if (action.x != 0) {
+              if (!yes) pc = action.x;
+              continue;
+            }
+            out = boolean(yes);
+            if (pc < f.end && vm.steps < checkAt) {
+              jump := &vm.program.instructions.asSlice()[pc];
+              if (jump.op == Op.FalseJump || jump.op == Op.TrueJump) {
+                vm.steps++;
+                vm.offset = jump.source;
+                pc = yes == (jump.op == Op.TrueJump) ? jump.x : pc+1;
+                continue;
+              }
+              if (jump.op == Op.ShortCircuit && jump.y == 0 && jump.mode != tok.TOK_DOUBLE_QUESTION_MARK) {
+                vm.steps++;
+                vm.offset = jump.source;
+                if (yes != (jump.mode == tok.TOK_LOR)) { pc++; continue; }
+                pc = jump.x;
+              }
+            }
+          }
+        } else if (follow == .Store) {
+          index := local.base + (next.x & 0x3fffffffu32);
+          if (index >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+          vm.locals.asMutSlice()[index] = out;
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          continue;
+        } else if (follow == .ShortCircuit) {
+          vm.steps++;
+          vm.offset = next.source;
+          pc++;
+          if (next.mode == tok.TOK_DOUBLE_QUESTION_MARK ? nullish(out) :
+              vm.truth(out) != (next.mode == tok.TOK_LOR)) continue;
+          pc = next.x;
+        } else if (follow == .Return && vm.handlers.len() == handlerBase) {
+          vm.steps++;
+          vm.offset = next.source;
+          return .Ok(out);
+        } else if (follow == .Jump) {
+          vm.steps++;
+          vm.offset = next.source;
+          yes := out.tag == .Boolean ? out.id != 0 : vm.truth(out);
+          pc = yes == (next.op == Op.TrueJump) ? next.x : pc+1;
+          continue;
+        }
+      }
+      if (vm.fault != .None) return .Ok(undefined());
+      try vm.stack.push(out);
+      continue;
+    }
     match op {
       .Constant => {
       out = vm.program.constants()[x];
@@ -6489,7 +6721,64 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       try vm.stack.push(out);
       continue;
       },
-      .LoadField | .Store | .Init | .Update => {
+      .LoadField => {
+      depth := @cast<u32>(mode);
+      slot := x & 0x3fffffffu32;
+      idx := local.base + slot;
+      if (depth != 0 || environment != frame || local.shadow != 0) {
+        cursor := environment;
+        if (depth != 0 && cursor == frame) { cursor = local.parent; depth--; }
+        while (depth != 0) { cursor = vm.frames.asSlice()[cursor].parent; depth--; }
+        env := &vm.frames.asSlice()[cursor];
+        idx = env.shadow == 0 ? env.base + slot : location(vm, env, slot);
+      }
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      base := vm.locals.asSlice()[idx];
+      if (base.tag == .Binding) {
+        base = vm.unbox(base);
+        if (vm.fault != .None) return .Ok(undefined());
+      }
+      if (base.tag == .Uninitialized) {
+        if ((x & 0x80000000u32) != 0) { vm.fail(.ReferenceError); return .Ok(undefined()); }
+        base = undefined();
+      }
+      key: Value = { Tag.String, y, 0.0 };
+      out = try read(vm,base,key,false);
+      },
+      .Store => {
+      slot := x & 0x3fffffffu32;
+      idx := local.base + slot;
+      if (y != 0 || environment != frame || local.shadow != 0) {
+        cursor := environment;
+        if (y != 0 && cursor == frame) { cursor = local.parent; y--; }
+        while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
+        env := &vm.frames.asSlice()[cursor];
+        idx = env.shadow == 0 ? env.base + slot : location(vm, env, slot);
+      }
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      current := vm.locals.asSlice()[idx];
+      if (current.tag == .Uninitialized && (x & 0x80000000u32) != 0) { vm.fail(.ReferenceError); return .Ok(undefined()); }
+      if ((x & 0x40000000u32) != 0) { vm.fail(.TypeError); return .Ok(undefined()); }
+      value := mode == 0 ? vm.peek(0) : vm.pop();
+      vm.locals.asMutSlice()[idx] = value;
+      continue;
+      },
+      .Init => {
+      slot := x & 0x3fffffffu32;
+      idx := local.base + slot;
+      if (y != 0 || environment != frame || local.shadow != 0) {
+        cursor := environment;
+        if (y != 0 && cursor == frame) { cursor = local.parent; y--; }
+        while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
+        env := &vm.frames.asSlice()[cursor];
+        idx = env.shadow == 0 ? env.base + slot : location(vm, env, slot);
+      }
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      value := vm.pop();
+      vm.locals.asMutSlice()[idx] = value;
+      continue;
+      },
+      .Update => {
       cursor := environment;
       keyId := y;
       if (op == Op.LoadField) y = @cast<u32>(mode);
