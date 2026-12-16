@@ -128,7 +128,9 @@ The easiest host is the [tree driver](tree.vel): `Driver<A, M>.declarative(alloc
 * **Overlays and anchors.** `h.overlay(key)` makes a layer over the whole view, mounted under the container wherever the view declares it, so its events do not bubble into the declaring node. `anchor(key)` names a node and `anchored(key, options)` places a node below or above it with [silkui.anchors](../silkui/anchors.vel) after each layout.
 * **Virtual lists.** `h.virtualList(key, count, options, itemKey, row)` mounts only the rows near its viewport. Give it a height. After each layout `ui.settle` measures the rows and asks for a new render when the window moves, which the driver does on its own.
 
-[The tests](ui_tests.vel) port upstream's chained builder, control flow and event trace view tests, and cover the driver, lazy subtrees, overlays and virtual lists. Grid track sizes, text measurement, child components with their own models, shared values, canvases and image sources are not in `loom.ui` yet.
+* **Child components.** A `Part<A, P, CM, O>` gives a component's `init`, `same`, `propsChanged`, `update` and `view`. `h.child(part, key, props, map)` mounts it with its own model and messages, keeps the model while the key and part stay, calls `propsChanged` when `same` says the props differ, and passes each output through `map` to the parent. Child handlers take part in the same capture and bubble walk as the parent's; a parent sees child updates as rendered messages. Use `h.allocator()` for props that own their data.
+
+[The tests](ui_tests.vel) port upstream's chained builder, control flow and event trace view tests, and cover the driver, lazy subtrees, overlays, virtual lists and child components. Grid track sizes, text measurement, shared values, child subscriptions, canvases and image sources are not in `loom.ui` yet.
 
 ## Application scheduling and canvas frames
 
