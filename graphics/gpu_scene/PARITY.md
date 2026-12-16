@@ -39,15 +39,11 @@ channels each.
   that share plans and tables with the CPU filter.
 
 The two filter source images are also built with the Vel rasterizer and must
-equal the Silk sources byte for byte.
+equal the Silk sources byte for byte. All seven scenes, including the
+dashed curve strokes of `solids`, equal Silk's CPU pixels exactly.
 
 ## Remaining differences
 
-* The first scene (`solids`) differs from Silk in 83 pixels by at most five
-  levels. All of them lie on the dashed cubic and quadratic stroke, so the
-  cause is curve offsetting in the Vel stroker, not this package. The test
-  bounds the difference and prints it. It should be tightened to equality
-  once the stroker matches.
 * The strict-math path needs a Metal device to exercise. It compiles and is
   selected by feature here, but has not run.
 * Silk also type checks this package for `wasm32`, where its WebGPU package
