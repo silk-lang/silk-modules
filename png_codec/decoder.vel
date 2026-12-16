@@ -1,6 +1,7 @@
 // Memory-bounded PNG decoder. Parsing validates the complete chunk stream
 // before deriving any workspace sizes. No offsets pass through the public API.
 import std.compress as compression
+import png_codec.inflate as fast { Crc }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import rgba_image { Image, premultiply }
@@ -166,6 +167,10 @@ fn parse(data: &[u8], h: &mut Header) -> bool {
   frames: u32 = 0;
   sequence: u32 = 0;
   frameData := false;
+  // Slicing tables pay for themselves from a few kilobytes of chunk data.
+  sliced := data.len >= 16384;
+  crc: Crc = {};
+  if (sliced) crc = Crc.make();
   while (position < data.len) {
     if (data.len - position < 12) return false;
     n := @cast<usize>(readU32Be(data, position));
@@ -177,7 +182,7 @@ fn parse(data: &[u8], h: &mut Header) -> bool {
       ch := data[j];
       if (!((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))) return false;
     }
-    if (data[position + 6] >= 97 || compression.crc32(data[position + 4..end]) != readU32Be(data, end)) return false;
+    if (data[position + 6] >= 97 || (sliced ? crc.sum(data[position + 4..end]) : compression.crc32(data[position + 4..end])) != readU32Be(data, end)) return false;
     if (position == 8 && tag != IHDR) return false;
     if (sawData && tag != IDAT) endedData = true;
     color := h.info.colorType;
@@ -283,7 +288,7 @@ pub fn inspect(data: &[u8]) -> Option<Info> {
 fn profile(h: &Header, data: &[u8], out: &mut [u8]) -> Option<usize> {
   if (!h.info.hasProfile) return .None;
   limit := out.len < MAX_PROFILE_BYTES ? out.len : MAX_PROFILE_BYTES;
-  return compression.inflateZlib(data[h.profileStart..h.profileEnd], out[0..limit]);
+  return fast.inflateZlib(data[h.profileStart..h.profileEnd], out[0..limit]);
 }
 
 // Extract embedded ICC data without interpreting it or converting the image.
@@ -297,7 +302,7 @@ pub fn decodeProfile(data: &[u8], out: &mut [u8]) -> Option<usize> {
 // blocks are concatenated into the end of the caller's workspace first.
 fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
   if (h.blocks == 1) {
-    return match compression.inflateZlib(data[h.payload..h.payload + h.compressed], scratch[0..h.raw]) {
+    return match fast.inflateZlib(data[h.payload..h.payload + h.compressed], scratch[0..h.raw]) {
       .Some(size) => size == h.raw, .None => false,
     };
   }
@@ -309,9 +314,11 @@ fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
     if ((!h.firstSeparate && tag == IDAT) || (h.firstSeparate && tag == FDAT)) {
       start := at + 8;
       if (h.firstSeparate) start += 4;
-      for (j := start; j < at + 8 + n; j++) {
-        scratch[out] = data[j];
-        out++;
+      count := at + 8 + n > start ? at + 8 + n - start : 0usize;
+      if (count != 0) {
+        if (count > scratch.len - out) return false;
+        unsafe { _ := @memcpy(@cast<*void>(scratch.ptr + out), @cast<*const void>(data.ptr + start), count); }
+        out += count;
       }
     }
     at += 12 + n;
@@ -320,7 +327,7 @@ fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
   // The compressed tail [raw,out) and mutable prefix [0,raw) are disjoint.
   // Both ends were checked against scratch.len before assembling the tail.
   input: &[u8] = { .ptr = unsafe { scratch.ptr + h.raw }, .len = out - h.raw };
-  return match compression.inflateZlib(input, scratch[0..h.raw]) {
+  return match fast.inflateZlib(input, scratch[0..h.raw]) {
     .Some(size) => size == h.raw, .None => false,
   };
 }
@@ -361,21 +368,34 @@ fn reconstruct(h: &Header, raw: &mut [u8]) -> bool {
       if (filter > 4) return false;
       start := offset + 1;
       if (filter != 0) {
-        for (x: usize = 0; x < p.stride; x++) {
-          j := start + x;
-          left: u32 = 0;
-          above: u32 = 0;
-          diagonal: u32 = 0;
-          if (x >= bpp) left = @cast<u32>(raw[j - bpp]);
-          if (y > 0) {
-            above = @cast<u32>(raw[j - p.stride - 1]);
-            if (x >= bpp) diagonal = @cast<u32>(raw[j - p.stride - 1 - bpp]);
+        // One loop per filter type. `row` is the current scanline and `up`
+        // the reconstructed one before it; they never overlap.
+        row: &mut [u8] = { .ptr = unsafe { raw.ptr + start }, .len = p.stride };
+        if (y == 0) {
+          // A missing row reads as zero: Up is a no-op, Paeth reduces to Sub.
+          if (filter == 1 || filter == 4) {
+            for (x := bpp; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(row[x - bpp])) & 255);
+          } else if (filter == 3) {
+            for (x := bpp; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(row[x - bpp] >> 1)) & 255);
           }
-          predictor := left;
-          if (filter == 2) predictor = above;
-          else if (filter == 3) predictor = (left + above) / 2;
-          else if (filter == 4) predictor = paeth(left, above, diagonal);
-          raw[j] = @cast<u8>((@cast<u32>(raw[j]) + predictor) & 255);
+        } else {
+          up: &[u8] = { .ptr = unsafe { raw.ptr + (start - p.stride - 1) }, .len = p.stride };
+          head := bpp < p.stride ? bpp : p.stride;
+          if (filter == 1) {
+            for (x := bpp; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(row[x - bpp])) & 255);
+          } else if (filter == 2) {
+            for (x: usize = 0; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(up[x])) & 255);
+          } else if (filter == 3) {
+            for (x: usize = 0; x < head; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(up[x] >> 1)) & 255);
+            for (x := bpp; x < p.stride; x++) {
+              row[x] = @cast<u8>((@cast<u32>(row[x]) + ((@cast<u32>(row[x - bpp]) + @cast<u32>(up[x])) >> 1)) & 255);
+            }
+          } else {
+            for (x: usize = 0; x < head; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(up[x])) & 255);
+            for (x := bpp; x < p.stride; x++) {
+              row[x] = @cast<u8>((@cast<u32>(row[x]) + paeth(@cast<u32>(row[x - bpp]), @cast<u32>(up[x]), @cast<u32>(up[x - bpp]))) & 255);
+            }
+          }
         }
       }
       offset = start + p.stride;
@@ -463,6 +483,30 @@ fn decodePixels<T,Alpha>(h: &Header, data: &[u8], pixels: &mut [T], scratch: &mu
           value := (source & 255) == 255 ? source : color<Alpha>(source);
           index := row + x * p.dx;
           putPixel<T>(pixels, index, value);
+        }
+        continue;
+      }
+      // Eight-bit gray and RGB without a transparency key need no scaling.
+      if (h.info.depth == 8 && h.transparency == 0 && (h.info.colorType == 2 || h.info.colorType == 0)) {
+        line := scratch[start..offset];
+        if (h.info.colorType == 2) {
+          for (x: usize = 0; x < p.width; x++) {
+            value := (@cast<u32>(line[x * 3]) << 24) | (@cast<u32>(line[x * 3 + 1]) << 16) | (@cast<u32>(line[x * 3 + 2]) << 8) | 255;
+            putPixel<T>(pixels, row + x * p.dx, value);
+          }
+        } else {
+          for (x: usize = 0; x < p.width; x++) {
+            putPixel<T>(pixels, row + x * p.dx, @cast<u32>(line[x]) * 0x01010100u32 | 255);
+          }
+        }
+        continue;
+      }
+      if (h.info.depth == 8 && h.info.colorType == 4) {
+        line := scratch[start..offset];
+        for (x: usize = 0; x < p.width; x++) {
+          alpha := @cast<u32>(line[x * 2 + 1]);
+          source := @cast<u32>(line[x * 2]) * 0x01010100u32 | alpha;
+          putPixel<T>(pixels, row + x * p.dx, alpha == 255 ? source : color<Alpha>(source));
         }
         continue;
       }
