@@ -70,6 +70,26 @@ On Linux x86-64 with the pinned corpus and QuickJS's unmodified `test262.conf`, 
 
 The command follows QuickJS's runner interface and help text. See [LICENSE.quickjs](LICENSE.quickjs).
 
+## Built-ins sweep
+
+[builtins.py](builtins.py) runs every directory of `test/built-ins` and
+`test/intl402` with the feature list and exclusions of the pinned QuickJS
+`test262.conf`. The original SilkJS engine passes that configuration with
+19 known failures across the whole corpus, so each failure here is a gap
+in the port.
+
+```sh
+vel build --backend=llvm -O3
+python3 builtins.py .vel-cache/out/run-test262 --test262 "$TEST262" --quickjs "$quickjs" --failures failures.txt
+```
+
+At Test262 `d53ebc8b` the sweep executes 26,715 files and 10,659 fail.
+Temporal accounts for 6,619 of them and the rest of Intl for another 1,078. The host
+installs the engine's Map, Set, WeakMap, WeakSet, WeakRef and
+FinalizationRegistry and the [Iterator prelude](../silkjs/prelude/iterator.js).
+Those eight directories and Iterator pass except for cross-realm cases
+and two `newTarget.prototype` fallbacks.
+
 ## Dates
 
 Use the [Date feature configuration](date.conf) with an unmodified Test262
