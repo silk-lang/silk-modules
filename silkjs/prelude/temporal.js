@@ -7769,7 +7769,6 @@
     configurable: true
   });
   copy(globalThis.Temporal.Now, Now);
-  copy(globalThis.Intl, intl_exports);
   ObjectDefineProperty(globalThis.Date.prototype, "toTemporalInstant", {
     value: toTemporalInstant,
     writable: true,

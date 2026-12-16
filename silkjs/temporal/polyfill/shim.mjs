@@ -27,7 +27,8 @@ ObjectDefineProperty(globalThis.Temporal, SymbolToStringTag, {
   configurable: true
 });
 copy(globalThis.Temporal.Now, Temporal.Now);
-copy(globalThis.Intl, Intl);
+// The engine's own Intl.DateTimeFormat stays in place. Temporal's
+// toLocaleString methods use the polyfill's wrapper internally.
 ObjectDefineProperty(globalThis.Date.prototype, 'toTemporalInstant', {
   value: toTemporalInstant,
   writable: true,
