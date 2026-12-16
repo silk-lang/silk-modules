@@ -69,6 +69,12 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     this.put(bytes)
     if(this.run('font',bytes.length)<1)throw new Api.FontInvalidError({detail:'Invalid font'})
     this.fontCount++
+    if(this.mod.exports.vel_register_font){
+      this.put(bytes)
+      const id=this.run('register_font',bytes.length)
+      if(id===-3)throw new Api.OutOfMemoryErrorError()
+      if(id<1)throw new Api.FontInvalidError({detail:'invalid font binary'})
+    }
   }
   private textMesh(key:string,slot:number,text:string,weight:number,depth:number,bevel:number,segments:number,scale:number){
     if(!this.fontCount)throw new Api.FontNotLoadedError({slot})
@@ -172,9 +178,10 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       o?.depth??0,o?.bevelSize??0,o?.bevelSegments??0,o?.scale??1,o?.fallbackPlane?1:0)
   }
   private raster(s:Surface,wire?:Uint8Array){
-    const w=Math.round(s.width*s.scale),h=Math.round(s.height*s.scale)
+    // Extents are physical pixels. The scale only sets the UI layout viewport.
+    const w=s.width,h=s.height
     validateSize(w,h)
-    const source=s.ui?.frame(s.width,s.height,wire)??s.markup
+    const source=s.ui?.frame(w/s.scale,h/s.scale,w,h,wire)??s.markup
     if(source?.length && (!s.ui||s.ui.hits.length)){
       if(this.svg(source,s.mode??'SecureStatic',w,h,s.time??0,0)<0)throw new Api.InvalidSvgError({detail:'Invalid SVG'})
       s.pixels=this.host.image
@@ -288,7 +295,7 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     this.full('svgHitTest')
     const s=this.surface(id)
     if(!s.markup)throw new Api.InvalidSvgError({detail:'Not an SVG surface'})
-    const hit=this.svg(s.markup,s.mode??'SecureStatic',Math.round(s.width*s.scale),Math.round(s.height*s.scale),s.time??0,1,x*s.scale,y*s.scale)>0
+    const hit=this.svg(s.markup,s.mode??'SecureStatic',s.width,s.height,s.time??0,1,x,y)>0
     const host=hit?this.host.hit[1]!:0
     return {hit,documentId:id.slot,nodeId:hit?this.host.hit[0]!:0,hasHost:!!host,hostDocumentId:host?id.slot:0,hostNodeId:host}
   }
@@ -334,10 +341,31 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   }
   extrudeShapedText(text:string,o:Api.ShapedTextExtrudeOptions){
     this.full('extrudeShapedText')
+    const body=encode(text),family=encode(o.family),axes=o.variations
+    const bytes=new Uint8Array(body.length+family.length+axes.length*8)
+    bytes.set(body);bytes.set(family,body.length)
+    const view=new DataView(bytes.buffer)
+    axes.forEach((axis,i)=>{
+      const tag=axis.tag
+      if(tag.length!==4||[...tag].some(c=>c.charCodeAt(0)<0x20||c.charCodeAt(0)>0x7e))invalid('font axis tag must be 4 ASCII bytes')
+      const at=body.length+family.length+i*8
+      view.setUint32(at,(tag.charCodeAt(0)<<24|tag.charCodeAt(1)<<16|tag.charCodeAt(2)<<8|tag.charCodeAt(3))>>>0,true)
+      view.setFloat32(at+4,axis.value,true)
+    })
     const mesh=this.handle()
-    const bounds=this.textMesh('mesh'+mesh.slot,mesh.slot,text,o.weight,o.depth,o.bevelSize,o.bevelSegments,o.scale)
+    this.put(bytes)
+    this.host.meshKey='mesh'+mesh.slot
+    const triangleCount=this.run('shaped_text',body.length,family.length,axes.length,o.fontSizePx,o.maxWidthPx,
+      o.rtl?1:0,o.weight,o.depth,o.bevelSize,o.bevelSegments,o.scale)
+    if(triangleCount===-3)throw new Api.OutOfMemoryErrorError()
+    if(triangleCount===-4)invalid('extrudeShapedText')
+    if(triangleCount===-5)throw new Api.FontNotLoadedError({slot:undefined})
+    if(triangleCount===-6)throw new Api.FontInvalidError({detail:'invalid font binary'})
+    if(triangleCount<1)throw new Api.FontExtrudeFailedError({slot:0,text:undefined,detail:'failed to shape or extrude text'})
     this.meshes.set(mesh.slot,mesh)
-    return {...bounds,mesh,glyphCount:[...text].length,lineCount:1,nonOutlineGlyphCount:0}
+    const b=this.host.bounds,c=this.host.counts
+    return {mesh,triangleCount,minX:b[0]!,minY:b[1]!,minZ:b[2]!,maxX:b[3]!,maxY:b[4]!,maxZ:b[5]!,
+      glyphCount:c[0]!,lineCount:c[1]!,nonOutlineGlyphCount:c[2]!}
   }
   extrudeUiSurface(id:Handle,options:Api.UiSurfaceExtrudeOptions):Api.ShapedTextMeshResult{
     this.full('extrudeUiSurface');this.surface(id)
@@ -358,7 +386,10 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       fellBackToPlane:!!this.host.feature,unsupportedFeature:this.host.feature||undefined}
   }
   dispose(){
-    if(this.token)this.run('dispose')
+    if(this.token){
+      if(this.mod.exports.vel_release_fonts)this.run('release_fonts')
+      this.run('dispose')
+    }
     this.token=0
     this.assets.clear();this.surfaces.clear();this.meshes.clear()
   }

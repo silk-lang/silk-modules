@@ -150,6 +150,7 @@ export class EngineHost extends WebGPUHost {
     else if(op===60)this.image=bytes.slice()
     else if(op===61)this.hit=new Uint32Array(bytes.buffer,p,2).slice()
     else if(op===62)this.feature=new TextDecoder().decode(bytes)
+    else if(op===63)this.counts=new Uint32Array(bytes.buffer,p,n/4).slice()
     else if(op===8){
       const module=this.device.createShaderModule({code:new TextDecoder().decode(bytes)})
       this.graph=this.device.createRenderPipeline({layout:'auto',
