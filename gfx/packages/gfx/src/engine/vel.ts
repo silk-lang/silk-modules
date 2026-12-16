@@ -112,7 +112,11 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   }
   pollShaderGraph(id:number){return id===this.compiler?1:2}
   private render(packet:Uint8Array,n:number,retained:boolean){
-    if(this.planes.length||this.overlays.length||this.root)this.updateLayers(packet)
+    if(this.planes.length||this.overlays.length||this.root){
+      // Animated surfaces rasterize through the slab, which may hold the packet.
+      if(packet.buffer===this.mod.memory.buffer)packet=packet.slice()
+      this.updateLayers(packet)
+    }
     this.put(packet)
     const result=this.run('render',packet.length,n,+retained,this.textMask)
     if(result===-2)throw new Api.OutOfMemoryErrorError()
