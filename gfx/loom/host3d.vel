@@ -6,12 +6,14 @@ import modules { runtime, loomCompute }
 import engine
 import host
 import scene { Scene3dArena, SceneError, EVENT3D_SVG_HIT, NO_NODE3D }
+import reconciler { PickResult }
 import pointer { Rect, PointerAction, Dispatch3dItem, CanvasDragEvent, viewportToLocalAndNdc }
 import component { Wheel3dEvent }
 import view3d { View3d, Node3d, ViewPass, SvgHitEvent, buildScene3d, dispatchScene3d, dispatchSvgScene3d }
 import subscriptions3d { Event3d, Host3dMsg, Subscriptions3d, ShaderStatus, ShaderStatusEvent, NativeEvent,
   FrameTick, PointerInput }
 import component3d { Component3d, Cx3d, Cx3dActions, PendingEngineOp, Work3d }
+import ui_host_bridge { HostedUiManager }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem { AllocRef }
@@ -32,16 +34,16 @@ pub struct HeadlessState {
 
 // Counters shared between a test and the hosts it mounts. Clones refer
 // to the same record.
-pub owned struct HeadlessHost3d { state: Arc<Mutex<HeadlessState>> }
+pub owned struct HeadlessHost3d { state: Arc<Mutex<HeadlessState>>, pub sync: SyncAllocRef }
 
 impl HeadlessHost3d {
   pub fn make(sync: SyncAllocRef) -> Result<Self,AllocError> {
     s: HeadlessState = { .nextHostId = 1, .scale = 1 };
-    h: Self = { try Arc<Mutex<HeadlessState>>.new(sync,Mutex<HeadlessState>.new(s)) };
+    h: Self = { try Arc<Mutex<HeadlessState>>.new(sync,Mutex<HeadlessState>.new(s)), sync };
     return .Ok(h);
   }
   pub fn clone(self: &Self) -> Self {
-    h: Self = { self.state.clone() };
+    h: Self = { self.state.clone(), self.sync };
     return h;
   }
   pub fn snapshot(self: &Self) -> HeadlessState {
@@ -159,6 +161,7 @@ pub owned struct Host3d<C,P,M,O> {
   pub sceneDirty: bool, pub viewportDirty: bool, pub surfaceNeedsFrame: bool, pub awaitingDevice: bool,
   pub passId: u64, pub pass: ViewPass, pub replayPass: ViewPass, pub replay: Scene3dArena,
   pub hasLastTickNanos: bool, pub lastTickNanos: u64, pub elapsedSec: f32, pub failed: bool,
+  pub hostedUi: HostedUiManager,
 }
 
 impl<C,P,M,O> Host3d<C,P,M,O> {
@@ -183,7 +186,8 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
       .base = .None, .alloc = a, .pendingOps = Vec<PendingEngineOp>.new(a), .outs = outs, .queue = queue,
       .scratch = Vec<M>.new(a), .items = Vec<Dispatch3dItem>.new(a), .work = work,
       .scale = env.scale > 0 ? env.scale : 1, .sceneDirty = true,
-      .pass = ViewPass.make(a), .replayPass = ViewPass.make(a), .replay = Scene3dArena.make(a) };
+      .pass = ViewPass.make(a), .replayPass = ViewPass.make(a), .replay = Scene3dArena.make(a),
+      .hostedUi = HostedUiManager.make(a) };
     h.keepOps(&mut actions);
     h.failed = actions.failed;
     return h;
@@ -377,6 +381,10 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
       self.deliverEvent3d(props,env,.Error(.ReconcileFailed));
       return false;
     }
+    if let .Err(_) = self.syncHostedUi(env,timeSec) {
+      self.deliverEvent3d(props,env,.Error(.ReconcileFailed));
+      return false;
+    }
     if let .Some(hook) = env.headless { hook.onReconcile(); }
     lost := false;
     recreated := false;
@@ -431,6 +439,33 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
     return rendered;
   }
 
+  // Mount, keep or close the hosted Loom roots the build asked for, paint
+  // the ones with work and write their pixels into the placed planes.
+  pub fn syncHostedUi(self: &mut Self, env: &Host3dEnv, timeSec: f32) -> Result<bool,SceneError> {
+    self.hostedUi.beginPass();
+    hook := match env.headless { .Some(h) => h, .None => {
+      self.hostedUi.closeAllWithoutEngine();
+      return .Ok(false);
+    } };
+    now := @cast<u64>((timeSec < 0 ? 0 : timeSec)*1000000000);
+    if let .Some(base) = &mut self.base {
+      for (i: usize = 0; i < self.pass.hosted.len(); i++) {
+        req := self.pass.hosted.asSlice()[i];
+        placed := self.pass.placedOf(req.staged);
+        if (placed == NO_NODE3D || @cast<usize>(placed) >= base.tree.len()) continue;
+        record := base.tree.node(@cast<usize>(placed)).record;
+        if (!record.hasKey) return .Err(.Data);
+        idx := try self.hostedUi.syncEntry(hook.sync,record.key,&req.factory,req.width,req.height,self.scale);
+        entry := &mut self.hostedUi.entries.asMutSlice()[idx];
+        _ := try entry.frame(now);
+        patched := try entry.plane(&mut base.tree,record);
+        *base.tree.recordMut(@cast<usize>(placed)) = patched;
+      }
+    }
+    _ := self.hostedUi.sweepExpired();
+    return .Ok(true);
+  }
+
   pub fn layoutChanged(self: &mut Self, props: &P, env: &Host3dEnv, scaleEvent: Option<f32>) {
     vp := self.currentViewport();
     if (vp.physWidth == 0 || vp.physHeight == 0) return;
@@ -475,6 +510,14 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
       if let .Err(_) = base.pointer(action,p.x,p.y,p.button,p.modifiers) { return; }
       if let .Err(_) = self.items.pushSlice(base.events.dispatches.asSlice()) { self.failed = true; }
       drag = base.events.drag;
+    }
+    if (self.hostedUi.len() > 0) {
+      hit: Option<PickResult> = .None;
+      if let .Some(base) = &self.base { hit = base.pick(p.x,p.y); }
+      match self.hostedUi.routePointer(hit,action,p.modifiers) {
+        .Ok(used) => { if (used) self.sceneDirty = true; },
+        .Err(_) => { self.deliverEvent3d(props,env,.Error(.ReconcileFailed)); },
+      };
     }
     passId := self.passId;
     for (i: usize = 0; i < self.items.len(); i++) {
@@ -540,7 +583,8 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
           self.deliverEvent3d(props,env,.FrameTick(t));
         }
         if (self.phase != .Ready) return;
-        if (self.sceneDirty || self.viewportDirty || frame || self.surfaceNeedsFrame || self.awaitingDevice) {
+        if (self.sceneDirty || self.viewportDirty || frame || self.surfaceNeedsFrame || self.awaitingDevice ||
+            self.hostedUi.hasWantsFrames() || self.hostedUi.hasRunnableWork()) {
           _ := self.reconcileAndRender(props,env,time);
         }
       },
@@ -598,7 +642,7 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
     if (self.work.len() > 0) return true;
     if (self.phase != .Ready) return false;
     return self.sceneDirty || self.viewportDirty || self.surfaceNeedsFrame || self.awaitingDevice ||
-      self.probe(props).hasUserFrameSub;
+      self.hostedUi.hasWantsFrames() || self.hostedUi.hasRunnableWork() || self.probe(props).hasUserFrameSub;
   }
   pub fn wantsLossPoll(self: &Self, props: &P) -> bool {
     return self.phase == .Ready && self.probe(props).hasDeviceLostSub;
@@ -613,6 +657,7 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
     subs := Subscriptions3d<M>.makeCollect(self.alloc,native,token);
     (self.component.subscriptions)(&self.model,props,&mut subs);
     frames := self.phase == .Initializing || self.work.len() > 0 || (self.phase == .Ready && (subs.hasUserFrameSub || self.sceneDirty ||
+      self.hostedUi.hasWantsFrames() || self.hostedUi.hasRunnableWork() ||
       self.viewportDirty || self.surfaceNeedsFrame || self.awaitingDevice));
     if (frames) native.listen(.AnimationFrame,token);
     if (self.phase == .Ready && subs.hasDeviceLostSub) {
@@ -638,6 +683,7 @@ impl<C,P,M,O> Host3d<C,P,M,O> {
   pub fn teardown(self: &mut Self, env: &Host3dEnv) -> usize {
     left: usize = 0;
     live := self.phase == .Ready || self.phase == .Initializing && !self.awaitingDevice;
+    self.hostedUi.disposeAll();
     if let .Some(base) = take<host.Host3d>(&mut self.base) {
       left = base.unmount();
       if (live && !self.awaitingDevice) {
