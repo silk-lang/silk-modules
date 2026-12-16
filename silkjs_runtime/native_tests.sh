@@ -40,6 +40,7 @@ setImmediate(()=>{
 })
 JS
 node "$work/crypto.mjs" > "$work/expected"
+node builtins/v8-serialization.cjs > "$work/wire"
 node ../silkjs_tls/context.mjs > "$work/tls.expected"
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -x509 \
   -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
@@ -55,6 +56,9 @@ for backend in direct llvm; do
     exe=.vel-cache/out/silkjs-native
     "$exe" "$work/crypto.mjs" > "$work/result"
     diff -u "$work/expected" "$work/result"
+    "$exe" ../silkjs_openssl/interop.cjs
+    "$exe" builtins/v8-serialization.cjs > "$work/wire.result"
+    diff -u "$work/wire" "$work/wire.result"
     "$exe" ../silkjs_tls/context.mjs > "$work/tls.result"
     diff -u "$work/tls.expected" "$work/tls.result"
     "$exe" ../silkjs_tls/pair.cjs "$work/cert.pem" "$work/key.pem"
@@ -79,6 +83,7 @@ for backend in direct llvm; do
       done
       "$exe" "$SILKJS_RUNTIME_TESTS/webstorage-smoke.cjs"
       "$exe" "$SILKJS_RUNTIME_TESTS/webstorage-reentrancy-smoke.cjs"
+      "$exe" "$SILKJS_RUNTIME_TESTS/v8-public-smoke.cjs"
       for suite in public provider pqc-encoding webcrypto-modern key-clone; do
         OPENSSL="${OPENSSL:-$(command -v openssl)}" NODE_REFERENCE="${NODE_REFERENCE:-$(command -v node)}" \
           "$exe" "$SILKJS_RUNTIME_TESTS/crypto-$suite-smoke.cjs"

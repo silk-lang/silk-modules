@@ -198,6 +198,16 @@ For example, the native CLI accepts the following flags.
   -e "performance.mark('start')"
 ```
 
+The native [`node:v8` module](builtins/v8.vel) writes V8 wire format 15 and
+reads formats 13 through 15. Its default serializer copies only the visible
+portion of a view. The [wire tests](builtins/v8-serialization.cjs) compare
+serialized values directly with Node. Object queries walk the reachable VM
+graph. Heap snapshots use the inspector's DevTools projection, with borrowed
+parent references identified when a promise hook captures a snapshot.
+CPU profiling and promise hooks share the runtime's existing instrumentation.
+V8-specific heap code statistics, C++ heap statistics and unsupported engine
+flags report `ERR_NOT_SUPPORTED`.
+
 With `--expose-gc`, [GCProfiler](builtins/gc_profile.vel) and
 `PerformanceObserver` report explicit GC requests. The profiler measures
 allocated VM storage and bytes retained by a nonmoving reachability pass
@@ -444,9 +454,29 @@ dependency identity. `--require` preloads run before `--import` preloads,
 including those selected by `NODE_OPTIONS`. Each ESM preload completes before
 the next starts. The native CLI supports both forms with eval and stdin.
 
+Synchronous `module.registerHooks` callbacks intercept require, resolve and
+import. The asynchronous `module.register` API runs resolve, load and
+initialize callbacks on a dedicated worker and supports transferred ports.
+An ES module entry with preloads links after those preloads have completed.
+
+`NODE_COMPILE_CACHE` or `module.enableCompileCache()` enables an on-disk
+cache for module compilations. Each file contains a Node-compatible CRC
+header and a versioned SilkJS payload. Validated expression bytecode can be
+reused across processes. The compiler still parses source and reconstructs
+bindings, control flow, references and debug locations in the new program.
+Entries publish atomically at completion. `NODE_COMPILE_CACHE_PORTABLE=1`
+keys files relative to the cache, and `NODE_DISABLE_COMPILE_CACHE` disables it.
+
+`--enable-source-maps` also enables mapping of error stacks and call sites.
+Use `module.setSourceMapsSupport` to change map collection at runtime. The
+registry understands inline base64 and local relative source-map files.
+Installed postgres.js packages can accelerate complete DataRow batches.
+Unknown package layouts, transformed rows and custom parsers retain the
+package decoder.
+
 Run `sh module_tests.sh .vel-cache/out/silkjs-native` to verify linked file
-identity, late loads, startup and worker preload ordering against the pinned
-upstream tests.
+identity, startup and worker preloads, hooks, cache reuse, source maps, idle
+CPU and PostgreSQL output against the upstream tests.
 
 ### Native test runner
 
@@ -484,3 +514,23 @@ before launch. Use `require('node:sea').getAsset('message', 'utf8')` to read the
 text. `getRawAsset`, `getAsset` and `getAssetAsBlob` produce independently owned views.
 The injected require function accepts builtins. Bundle application dependencies into the
 entry beforehand. Snapshot serialization and signed Mach-O packaging are unavailable.
+
+### Runtime internationalization
+
+The native runtime installs a separate lazy `Intl` namespace in each VM context.
+On Linux, the first locale-sensitive operation tries the versioned ICU4C
+libraries `libicui18n.so.80` down through `.70` using their corresponding
+versioned C symbols. The provider requires a complete compatible symbol set.
+It closes the library with the host. No ICU headers or link flags are needed.
+
+Set `SILKJS_NO_ICU=1` to exercise the built-in path. Hosts without environment
+access, hosts without ICU and other platforms use that path automatically.
+The built-in CLDR data covers decimal formatting, calendar patterns, plural
+rules and segmentation. Its extra display names, time-zone offsets, list
+patterns and relative-time vocabulary cover fewer locales than ICU. In
+particular, built-in named zone offsets do not track historical daylight
+saving changes. The runtime's `supportedValuesOf` lists, part splitting and
+duration options are subsets of ECMA-402.
+
+Run `NODE=/path/to/node sh intl_tests.sh .vel-cache/out/silkjs-native` with
+Node 24 to compare both paths against the upstream 48-report test in UTC.

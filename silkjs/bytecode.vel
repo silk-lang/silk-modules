@@ -134,6 +134,10 @@ pub owned struct FragmentCache {
   pub warm:bool,
   cursor:usize,
 }
+// Kept outside FunctionCode so invocation does not copy source metadata.
+// Offsets refer to one interned source, or a host-installed factory span.
+struct FunctionSource { routine: u32, source: u32, begin: u32, end: u32 }
+
 pub owned struct Bytecode {
   // The VM fetches directly from the live vector: debugger callbacks can
   // append bytecode, invalidating a cached slice across script calls.
@@ -156,9 +160,50 @@ pub owned struct Bytecode {
   // appends a new batch with its own source and instruction offsets.
   pub factories:Vec<FactorySource>,
   pub fragments:Vec<FragmentCache>,
+  bodies:Vec<FunctionSource>,
+  // Only retained activation exits consult these ranges. Keep them separate
+  // from the function records copied on every call and the serialized core.
+  releaseOffsets: Vec<u32>,
+  releaseSlots: Vec<u32>,
 }
 
 impl Bytecode {
+  fn truncateFunctions(self:&mut Self,count:usize) {
+    self.routines.truncate(count);
+    if (count<self.releaseOffsets.len()) {
+      limit:=self.releaseOffsets.asSlice()[count];
+      self.releaseSlots.truncate(limit);
+      self.releaseOffsets.truncate(count+1);
+    }
+    n:=self.bodies.len();
+    while (n>0 && self.bodies.asSlice()[n-1].routine>=count) n--;
+    self.bodies.truncate(n);
+  }
+  pub fn releasedLocals(self: &Self, routine: u32) -> &[u32] {
+    ranges:=self.releaseOffsets.asSlice();
+    if (routine==NO_NODE || routine+1>=ranges.len) return self.releaseSlots.asSlice()[..0];
+    return self.releaseSlots.asSlice()[ranges[routine]..ranges[routine+1]];
+  }
+  pub fn functionSource(self:&Self,id:u32) -> str {
+    from:usize=0;
+    to:=self.bodies.len();
+    while (from<to) {
+      mid:=from+(to-from)/2;
+      body:=self.bodies.asSlice()[mid];
+      if (body.routine<id) { from=mid+1; continue; }
+      if (body.routine>id) { to=mid; continue; }
+      if (body.source!=NO_NODE) return self.strings.text(body.source)[body.begin..body.end];
+      start:=self.functions()[id].start;
+      for (i:=self.factories.len();i>0;) {
+        file:=self.factories.asSlice()[--i];
+        if (start<file.start || start>=file.end || body.begin<file.offset || body.end-file.offset>file.length) continue;
+        return self.strings.text(file.source)[body.begin-file.offset..body.end-file.offset];
+      }
+      break;
+    }
+    return "";
+  }
+
   pub fn factorySource(self:&mut Self,file:u32,input:str,offset:usize)->Result<bool,AllocError>{
     source:=try self.strings.intern(input);
     span:FactorySource={file,source,(u32)offset,(u32)input.len,0,0};
@@ -192,7 +237,7 @@ impl Bytecode {
   pub fn cancelExtension(self: &mut Self, mark: ExtensionMark) {
     self.units.truncate(mark.units);
     self.instructions.truncate(mark.code);
-    self.routines.truncate(mark.routines);
+    self.truncateFunctions(mark.routines);
     self.values.truncate(mark.values);
     self.sites=mark.sites;
     self.linked=true;
@@ -1911,6 +1956,69 @@ fn reveal(bc: &mut Bytecode, start: usize) {
   }
 }
 
+// Group dead bindings by routine in linear time. A descendant's direct
+// eval may reference any enclosing local, including one that has no static
+// references. Mapped parameters, hidden slots and suspended frames must
+// retain their values independently of the lexical capture analysis.
+fn planRelease(e: &mut Builder, first: usize) -> Result<bool,AllocError> {
+  functions:=e.bc.routines.asSlice();
+  count:=functions.len-first;
+  keep:=try Vec<u8>.zeroed(e.bc.allocator,count);
+  sites:=e.scopes.sites();
+  for (i:usize=0;i<e.tree.len;i++) {
+    n:=e.tree[i];
+    if (n.kind==.Identifier && n.detail==84 && sites[i].binding==NO_NODE) {
+      owner:=e.functions[sites[i].frame];
+      if (owner>=first) keep.asMutSlice()[owner-first]|=2;
+    }
+    if (n.kind!=.Call || n.firstChild==NO_NODE) continue;
+    callee:=e.tree[n.firstChild];
+    if (callee.kind!=.Identifier || !eq(e.parser.lexer.atomName(callee.detail),"eval")) continue;
+    frame:=sites[i].frame;
+    while (frame!=NO_NODE) {
+      id:=e.functions[frame];
+      if (id<first || (keep.asSlice()[id-first]&1)!=0) break;
+      keep.asMutSlice()[id-first]=1;
+      parent:=sites[frame].parent;
+      if (parent==NO_NODE) break;
+      frame=sites[parent].frame;
+    }
+  }
+  bindings:=e.scopes.bindings();
+  ranges:=&mut e.bc.releaseOffsets;
+  slots:=&mut e.bc.releaseSlots;
+  offset:=(u32)slots.len();
+  old:=ranges.len();
+  if (old<=first) try ranges.pushRepeated(offset,first+1-old);
+  try ranges.pushRepeated(0,count);
+  for (pass:u32=0;pass<2;pass++) {
+    if (pass==1) {
+      total:=offset;
+      for (i:=first+1;i<ranges.len();i++) {
+        size:=ranges.asSlice()[i];
+        ranges.asMutSlice()[i]=total;
+        total+=size;
+      }
+      try slots.pushRepeated(0,total-offset);
+    }
+    for (i:usize=0;i<bindings.len;i++) {
+      b:=bindings[i];
+      if (b.captured || e.tree[b.frame].kind==.Program) continue;
+      id:=e.functions[b.frame];
+      f:=functions[id];
+      mode:=keep.asSlice()[id-first];
+      if (f.transient || (mode&1)!=0 || (f.flags&(ast.GENERATOR|ast.ASYNC|DEBUG_FRAME))!=0) continue;
+      if (b.role==.Parameter && ((mode&2)!=0 || (f.flags&CAPTURE_ARGUMENTS)!=0)) continue;
+      if (pass==1) {
+        at:=ranges.asSlice()[id+1];
+        slots.asMutSlice()[at]=e.slots[i];
+      }
+      ranges.asMutSlice()[id+1]++;
+    }
+  }
+  return .Ok(true);
+}
+
 fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, debugId: u32,
                outer: u32, delayed: bool, detailed: bool, pending: &mut Vec<Waiting>) -> Result<bool,AllocError> {
   tree := parser.tree();
@@ -1922,6 +2030,13 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
   slots := try Vec<u32>.zeroed(a, bindings.len);
   if (!delayed) try bc.instructions.reserve(tree.len);
   targets := Vec<u32>.new(a);
+  firstRoutine:=bc.routines.len();
+  unitName:=moduleId==NO_NODE ? "" : bc.strings.text(bc.units.asSlice()[moduleId].name);
+  internal:=unitName.len>=7 && eq(unitName[..7],"silkjs:");
+  pendingFactory:=(moduleId==NO_NODE || eq(unitName,"silkjs:bootstrap")) &&
+                  !bc.factories.isEmpty() && bc.factories.asSlice()[bc.factories.len()-1].end==0;
+  retain:=!delayed && !detailed && (pendingFactory || !internal);
+  original:=NO_NODE;
   i := tree.len;
   while (i > 0) {
     i--;
@@ -1962,6 +2077,11 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
     }
     if (k != Kind.Program && k != Kind.Function && k != Kind.Arrow && k != Kind.Method && k != Kind.Class && k != Kind.StaticBlock) continue;
     if (delayed) try targets.push((u32)i);
+    if (retain && (k==Kind.Function || k==Kind.Arrow || k==Kind.Method || k==Kind.Class)) {
+      if (!pendingFactory && original==NO_NODE) original=try bc.strings.intern(parser.lexer.sourceBytes());
+      span:FunctionSource={(u32)bc.routines.len(),original,tree[i].start,tree[i].end};
+      try bc.bodies.push(span);
+    }
     functions.asMutSlice()[i] = (u32)bc.routines.len();
     data: FunctionCode = { .name = NO_NODE, .selfSlot = NO_NODE, .moduleId = moduleId };
     try bc.routines.push(data);
@@ -1983,6 +2103,7 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
     try routine(&mut emitter,(u32)i,deferBody);
     if (deferBody) count++;
   }
+  if (retain && debugId!=INSPECTABLE) try planRelease(&mut emitter,firstRoutine);
   // Save the script's top-level lexical slots in the same format as a
   // direct eval site. Appended evaluations cannot replace this table.
   // Named images install their globals separately during loading.
@@ -2190,7 +2311,7 @@ fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError> {
 impl Bytecode {
   pub fn bundle(a: AllocRef) -> Self {
     bc: Self = { Vec<Instruction>.new(a), Vec<Value>.new(a), Vec<FunctionCode>.new(a), Strings.new(a),
-      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a) };
+      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a), Vec<FunctionSource>.new(a), Vec<u32>.new(a), Vec<u32>.new(a) };
     return bc;
   }
 
@@ -2218,6 +2339,9 @@ impl Bytecode {
     bc.globalScript=self.globalScript;
     try bc.globalSlots.pushSlice(self.globalSlots.asSlice());
     try bc.factories.pushSlice(self.factories.asSlice());
+    try bc.bodies.pushSlice(self.bodies.asSlice());
+    try bc.releaseOffsets.pushSlice(self.releaseOffsets.asSlice());
+    try bc.releaseSlots.pushSlice(self.releaseSlots.asSlice());
     try bc.instructions.pushSlice(self.code());
     try bc.routines.pushSlice(self.functions());
     try bc.values.pushSlice(self.constants());
@@ -2314,7 +2438,7 @@ impl Bytecode {
     if let .Err(e) = compileUnit(a,parser,self,NO_NODE,id,outer,false,false,&mut unused) {
       self.instructions.truncate(start);
       self.values.truncate(pool);
-      self.routines.truncate(index);
+      self.truncateFunctions(index);
       self.sites = sites;
       return .Err(e);
     }
@@ -2357,7 +2481,7 @@ impl Bytecode {
     if let .Err(e) = appendUnit(a,parser,self,owner,steps ? owner|0x80000000U : debug ? owner : NO_NODE) {
       self.instructions.truncate(start);
       self.values.truncate(values);
-      self.routines.truncate(routines);
+      self.truncateFunctions(routines);
       self.sites=sites;
       self.units.truncate(owner);
       return .Err(e);
