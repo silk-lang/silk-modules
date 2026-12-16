@@ -5,9 +5,9 @@
 //
 // Run from this directory after `sh gpu/prepare.sh` at the repository root.
 // Set VK_DRIVER_FILES to select a software Vulkan driver.
-import gfx_gpu { GfxDevice, GfxError, readbackRgba8, f32ToF16 }
+import gfx_gpu { GfxDevice, GfxError, readbackRgba8, gpu, gpuError }
 import gfx_render {
-  GfxRenderer, ResourceStore, RenderGraph, RenderView, RenderPass, PassKind, TextureFormat, TargetId,
+  GfxRenderer, PassEncoder, EncodeTarget, GpuSceneEncodeContext, ResourceStore, RenderGraph, RenderView, RenderPass, PassKind, TextureFormat, TargetId,
   MeshDraw, SpriteDraw, PbrMaterial, TextureHandle, MipData, GraphError, verifyShaderLayouts,
   FrameUniforms, SpriteUniforms, SpriteInstance, ToneMapUniforms, ShadowUniforms, PbrFrameUniforms,
   PbrMaterialUniforms, PbrDrawUniforms, BloomUniforms, FxaaUniforms
@@ -16,6 +16,7 @@ import gfx_math { Vec2, Vec3, Vec4, Mat4, Quat, Transform, Aabb, lookAtRh, mat4M
 import gfx_scene { Scene3D, Camera3D, Light3D }
 import textures { generateStudioEnvironment }
 import png_codec { decodeOwned }
+import webgpu { ColorAttachment, ColorTarget, Handle, RenderPassOptions, RenderPipelineOptions }
 import webgpu_sys as sys
 import std.collections.vec { Vec }
 import std.mem { AllocRef, makeSystemAllocator }
@@ -133,6 +134,8 @@ fn renderSceneFree(gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore, 
 fn gateSceneFree(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
     renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
   pixels := try renderSceneFree(gfx,a,store,renderer);
+  uploaded := renderer.lastFrameStats.uploadBytes;
+  r.expect(uploaded > 0 && uploaded <= 4096,"Gate 10 scene-free FrameStats.uploadBytes within 4096 B/frame budget");
   raw := pixels.asSlice();
   c: usize = (64*128+64)*4;
   r.expect(raw[c] > 80 && raw[c+1] > 70 && raw[c+3] == 255,"scene-free 3D mesh renders warm gold cube center pixel");
@@ -458,6 +461,133 @@ fn gateBloomAgxFxaa(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mu
   return .Ok(true);
 }
 
+// A stand-in for the graphics GPU vector renderer: the gate 16 panel,
+// cyan badge and amber ring as analytic coverage in one fullscreen pass.
+const VECTOR_WGSL: str =
+  "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+  "  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n"
+  "  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);\n"
+  "}\n"
+  "fn over(dst: vec4f, rgb: vec3f, a: f32) -> vec4f { return vec4f(rgb * a, a) + dst * (1.0 - a); }\n"
+  "@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {\n"
+  "  var c = vec4f(0.06, 0.08, 0.14, 1.0);\n"
+  "  let p = pos.xy;\n"
+  "  let panel = clamp(min(min(p.x - 20.0, 236.0 - p.x), min(p.y - 18.0, 174.0 - p.y)) + 0.5, 0.0, 1.0);\n"
+  "  c = over(c, vec3f(24.0, 52.0, 88.0) / 255.0, panel);\n"
+  "  let d = length(p - vec2f(128.0, 96.0));\n"
+  "  c = over(c, vec3f(30.0, 210.0, 235.0) / 255.0, clamp(56.5 - d, 0.0, 1.0));\n"
+  "  c = over(c, vec3f(255.0, 195.0, 40.0) / 255.0, clamp(5.5 - abs(d - 42.0), 0.0, 1.0) * 210.0 / 255.0);\n"
+  "  return c;\n"
+  "}\n";
+
+struct VectorStandIn { pipeline: Handle, encoded: u32 }
+
+impl VectorStandIn {
+  fn make(gfx: &mut GfxDevice) -> Result<Self,GfxError> {
+    shader := try gfx.compileShaderModule("g16-vector",VECTOR_WGSL);
+    groups: &[Handle] = {};
+    layout := try gpu<Handle>(gfx.device.pipelineLayout(groups,0,"g16-vector"));
+    targets: [1]ColorTarget = { ColorTarget.color(sys.WGPUTextureFormat_RGBA8Unorm) };
+    primitive := sys.WGPUPrimitiveState.init();
+    primitive.topology = sys.WGPUPrimitiveTopology_TriangleList;
+    options: RenderPipelineOptions = { .label="g16-vector", .layout=layout, .vertex={ .shader=shader, .entry="vs" },
+      .fragment={ .shader=shader, .entry="fs" }, .targets=targets[..1], .primitive=primitive,
+      .multisample=sys.WGPUMultisampleState.init() };
+    pipeline := try gpu<Handle>(gfx.device.createRenderPipeline(&options));
+    out: VectorStandIn = { pipeline,0 };
+    return .Ok(out);
+  }
+}
+
+impl PassEncoder for VectorStandIn {
+  fn encode(self: &mut Self, gfx: &mut GfxDevice, pass: &RenderPass, target: EncodeTarget) -> Result<bool,GfxError> {
+    _ := pass;
+    colors: [1]ColorAttachment = { { .view=target.view, .loadOp=sys.WGPULoadOp_Clear, .storeOp=sys.WGPUStoreOp_Store,
+      .clear={ target.clearColor.x,target.clearColor.y,target.clearColor.z,target.clearColor.w } } };
+    options: RenderPassOptions = { .colors=colors[..1] };
+    encoder := match gfx.device.beginRenderPassWith(&options) { .Ok(v) => v, .Err(e) => { return .Err(gpuError(e)); } };
+    try gpu<bool>(encoder.setPipeline(self.pipeline));
+    encoder.draw(3,1,0,0);
+    self.encoded++;
+    return .Ok(true);
+  }
+}
+
+// Gate 16: GpuSceneEncode in the render graph, single-encode enforcement
+// and a 3D card sampling the linearized vector target.
+fn gateGpuSceneEncode(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  w: u32 = 256;
+  h: u32 = 192;
+  views0: &[RenderView] = {};
+  dummy := try store.createRenderTarget(gfx,"g16-dummy",16,16,sys.WGPUTextureFormat_RGBA8Unorm);
+  dupGraph := RenderGraph.make(a);
+  dt := try graph<TargetId>(dupGraph.importExternal(dummy,16,16,.Rgba8Unorm));
+  e1 := pass(.GpuSceneEncode,dt,0,true);
+  e1.rendererTag = 7;
+  e2 := e1;
+  e2.sceneIndex = 1;
+  try graph<usize>(dupGraph.addPass(e1));
+  try graph<usize>(dupGraph.addPass(e2));
+  dup := match dupGraph.validate(views0) { .Err(e) => e == GraphError.DuplicateGpuSceneEncode, .Ok(_) => false };
+  r.expect(dup,"Gate 16 rejects duplicate GpuSceneEncode rendererTag");
+  badGraph := RenderGraph.make(a);
+  bad := try graph<TargetId>(badGraph.declareTransient(16,16,.Rgba16Float));
+  e3 := pass(.GpuSceneEncode,bad,0,true);
+  e3.rendererTag = 2;
+  try graph<usize>(badGraph.addPass(e3));
+  fmt := match badGraph.validate(views0) { .Err(e) => e == GraphError.UnsupportedFormat, .Ok(_) => false };
+  r.expect(fmt,"Gate 16 rejects non-RGBA8Unorm target for GpuSceneEncode");
+
+  vector := try VectorStandIn.make(gfx);
+  vecTex := try store.createRenderTarget(gfx,"g16-vec-srgb",w,h,sys.WGPUTextureFormat_RGBA8Unorm);
+  outTex := try store.createRenderTarget(gfx,"g16-out-srgb",w,h,sys.WGPUTextureFormat_RGBA8Unorm);
+  card := try store.createFullscreenQuadMesh(gfx);
+  g := RenderGraph.make(a);
+  vecTarget := try graph<TargetId>(g.importExternal(vecTex,w,h,.Rgba8Unorm));
+  linear := try graph<TargetId>(g.declareTransient(w,h,.Rgba16Float));
+  hdr := try graph<TargetId>(g.declareTransient(w,h,.Rgba16Float));
+  outSrgb := try graph<TargetId>(g.importExternal(outTex,w,h,.Rgba8Unorm));
+  enc := pass(.GpuSceneEncode,vecTarget,0,true);
+  enc.rendererTag = 1;
+  enc.clearColor = Vec4.new(0.06,0.08,0.14,1.0);
+  pVec := try graph<usize>(g.addPass(enc));
+  pLin := try graph<usize>(g.addPass(RenderPass.image(.LinearizePremulSrgbUi,vecTarget,linear)));
+  p3d := try graph<usize>(g.addPass(pass(.Opaque3D,hdr,0,true)));
+  tm := RenderPass.image(.ToneMapToPremulSrgb,hdr,outSrgb);
+  tm.strength = 0.0;
+  pTm := try graph<usize>(g.addPass(tm));
+  try graph<bool>(g.addEdge(pVec,pLin));
+  try graph<bool>(g.addEdge(pLin,p3d));
+  try graph<bool>(g.addEdge(p3d,pTm));
+
+  views: [1]RenderView = { RenderView.make(a,w,h) };
+  views[0].clearColor = Vec4.new(0.04,0.05,0.09,1.0);
+  views[0].viewProj = mat4Mul(perspectiveRhZo(0.8,256.0/192.0,0.1,50.0),
+    lookAtRh(Vec3.new(0.0,0.15,3.0),Vec3.zero(),Vec3.new(0.0,1.0,0.0)));
+  cardXf: Transform = { Vec3.zero(),Quat.fromAxisAngle(Vec3.new(0.0,1.0,0.0),0.30),Vec3.new(1.3,0.98,1.0) };
+  try oom<bool>(views[0].meshes.push(MeshDraw.samplingTarget(card,linear,cardXf.toMat4(),Vec4.new(1.0,1.0,1.0,1.0))));
+  ctx: GpuSceneEncodeContext = { &mut vector };
+  try renderer.executeGraphWithPasses(gfx,store,&mut g,views,.None,.Some(ctx),Handle.none());
+  r.expect(vector.encoded == 1,"Gate 16 GpuSceneEncode runs the host renderer once");
+
+  vecPixels := try readTarget(gfx,a,store,vecTex,w,h);
+  vr := vecPixels.asSlice();
+  center := @cast<usize>(((h/2)*w+(w/2))*4);
+  bgIdx := @cast<usize>((4*w+4)*4);
+  r.expect(vr[center+1] > 170 && vr[center+2] > 190 && vr[bgIdx] < 35,
+    "Gate 16 direct gpu_scene target renders cyan circle inside dark background");
+  outPixels := try readTarget(gfx,a,store,outTex,w,h);
+  o := outPixels.asSlice();
+  amber: u32 = 0;
+  for (i: usize = 0; i < @cast<usize>(w*h); i++) {
+    if (o[i*4] > 180 && o[i*4+1] > 150 && o[i*4+2] < 130) amber++;
+  }
+  r.expect(o[center+2] > 170 && amber > 400,"Gate 16 composited 3D card displays linearized cyan circle and amber ring");
+  io.println("PASS gate 16: GpuSceneEncode RenderGraph integration and single-encode enforcement");
+  return .Ok(true);
+}
+
 fn run(a: AllocRef, r: &mut Report) -> Result<bool,GfxError> {
   gateShaderAbi(r);
   gfx := try GfxDevice.create(a,DAWN,sys.WGPUBackendType_Vulkan);
@@ -469,6 +599,7 @@ fn run(a: AllocRef, r: &mut Report) -> Result<bool,GfxError> {
   try gatePbrIbl(r,&mut gfx,a,&mut store,&mut renderer);
   try gateShadow(r,&mut gfx,a,&mut store,&mut renderer);
   try gateBloomAgxFxaa(r,&mut gfx,a,&mut store,&mut renderer);
+  try gateGpuSceneEncode(r,&mut gfx,a,&mut store,&mut renderer);
   return .Ok(true);
 }
 
