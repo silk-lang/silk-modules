@@ -117,6 +117,53 @@ fn rowsOf(a: AllocRef,d: &JsonDoc,id: JsonId) -> Result<Vec<JsonId>,GltfError> {
   return .Ok(ids);
 }
 
+// Sparse indices and values are tightly packed, even when their base accessor
+// is interleaved. Validate all ranges before allocating the replacement buffer.
+fn sparseSpan(s: &Source, d: &JsonDoc, id: JsonId, rows: usize, width: usize, alignment: usize) -> Result<BufferView,GltfError> {
+  view := idx(d,id,"bufferView");
+  if (view >= s.views.len()) return .Err(.InvalidData);
+  v := s.views.asSlice()[view];
+  offset := count(d,id,"byteOffset",0);
+  if (v.stride != 0 || offset > v.size || rows > (v.size-offset)/width ||
+      offset%alignment != 0 || (v.offset+offset)%alignment != 0) return .Err(.InvalidData);
+  v.offset += offset;
+  v.size = width*rows;
+  return .Ok(v);
+}
+
+fn sparseData(a: AllocRef, s: &Source, d: &JsonDoc, id: JsonId, base: Accessor, width: usize) -> Result<Vec<u8>,GltfError> {
+  entries := idx(d,id,"count");
+  indices := field(d,id,"indices");
+  kind := idx(d,indices,"componentType");
+  if (entries == 0 || entries > base.rows || (kind != 5121 && kind != 5123 && kind != 5125)) return .Err(.InvalidData);
+  stride: usize = kind == 5121 ? 1 : kind == 5123 ? 2 : 4;
+  iv := try sparseSpan(s,d,indices,entries,stride,stride);
+  vv := try sparseSpan(s,d,field(d,id,"values"),entries,width,width/base.cols);
+  index: Accessor = { iv.buffer, iv.offset, stride, entries, 1, kind, false };
+  keys := s.bytes(index);
+  values := s.buffers.asSlice()[vv.buffer].asSlice();
+  prev: usize = 0;
+  for (i: usize = 0; i < entries; i++) {
+    key := index.integer(keys,i,0);
+    if (key >= base.rows || (i != 0 && key <= prev)) return .Err(.InvalidData);
+    prev = key;
+  }
+  packed := try allocResult(Vec<u8>.zeroed(a,width*base.rows));
+  target := packed.asMutSlice();
+  if (base.buffer != INVALID && entries != base.rows) {
+    bytes := s.bytes(base);
+    for (i: usize = 0; i < base.rows; i++) {
+      src := base.offset+i*base.stride;
+      for (j: usize = 0; j < width; j++) target[i*width+j] = bytes[src+j];
+    }
+  }
+  for (i: usize = 0; i < entries; i++) {
+    dst := (usize)index.integer(keys,i,0)*width;
+    for (j: usize = 0; j < width; j++) target[dst+j] = values[vv.offset+i*width+j];
+  }
+  return .Ok(packed);
+}
+
 fn readSource(a: AllocRef,d: &JsonDoc,external: &[&[u8]]) -> Result<Source,GltfError> {
   src: Source = { Vec<Vec<u8>>.new(a), Vec<BufferView>.new(a), Vec<Accessor>.new(a) };
   buffers := try rowsOf(a,d,table(d,"buffers"));
@@ -146,9 +193,7 @@ fn readSource(a: AllocRef,d: &JsonDoc,external: &[&[u8]]) -> Result<Source,GltfE
   for (i: usize = 0; i < accessors.len(); i++) {
     id := accessors.asSlice()[i];
     view := idx(d,id,"bufferView");
-    if (field(d,id,"sparse").isSome()) return .Err(.Unsupported);
-    if (view >= src.views.len()) return .Err(.InvalidData);
-    v := src.views.asSlice()[view];
+    sparse := field(d,id,"sparse");
     kind := idx(d,id,"componentType");
     if (kind < 5120 || kind > 5126 || kind == 5124) return .Err(.InvalidData);
     typ := string(d,id,"type");
@@ -156,12 +201,28 @@ fn readSource(a: AllocRef,d: &JsonDoc,external: &[&[u8]]) -> Result<Source,GltfE
     width: usize = cols * (kind <= 5121 ? 1 : kind <= 5123 ? 2 : 4);
     off := count(d,id,"byteOffset",0);
     rows := idx(d,id,"count");
-    stride := v.stride == 0 ? width : v.stride;
-    if (cols == 0 || rows == 0 || rows == INVALID || off > v.size || width > v.size-off || stride < width
-      || rows-1 > (v.size-off-width)/stride) return .Err(.InvalidData);
+    if (cols == 0 || rows == 0 || rows == INVALID || rows > INVALID/width) return .Err(.InvalidData);
     norm := match d.getBool(id,"normalized") { .Some(n) => n, .None => false };
     if (norm && kind > 5123) return .Err(.InvalidData);
-    ac: Accessor = { v.buffer, v.offset+off, stride, rows, cols, kind, norm };
+    ac: Accessor = { INVALID, 0, width, rows, cols, kind, norm };
+    if (view < src.views.len()) {
+      v := src.views.asSlice()[view];
+      stride := v.stride == 0 ? width : v.stride;
+      if (off > v.size || width > v.size-off || stride < width ||
+          rows-1 > (v.size-off-width)/stride) return .Err(.InvalidData);
+      ac.buffer = v.buffer;
+      ac.offset = v.offset+off;
+      ac.stride = stride;
+    } else if (field(d,id,"bufferView").isSome() || off != 0) return .Err(.InvalidData);
+    if (sparse.isSome() || ac.buffer == INVALID) {
+      // Densify once for all readers. Ordinary accessors keep the original
+      // backing storage, including when another accessor patches the same view.
+      data := sparse.isSome() ? try sparseData(a,&src,d,sparse,ac,width) : try allocResult(Vec<u8>.zeroed(a,rows*width));
+      ac.buffer = src.buffers.len();
+      ac.offset = 0;
+      ac.stride = width;
+      try allocResult(src.buffers.push(data));
+    }
     try allocResult(src.accessors.push(ac));
   }
   return .Ok(src);
@@ -645,7 +706,8 @@ fn generateNormals(g: &mut GltfGeometry) {
 }
 
 fn primitive(a: AllocRef,d: &JsonDoc,s: &Source,out: &mut GltfAsset,node: usize,row: JsonId,meshId: JsonId,id: JsonId,mat: MaterialHandle) -> Result<bool,GltfError> {
-  if (count(d,id,"mode",4) != 4) return .Err(.Unsupported);
+  mode := count(d,id,"mode",4);
+  if (mode < 4 || mode > 6) return .Err(.Unsupported);
   attrs := field(d,id,"attributes");
   p := try s.access(idx(d,attrs,"POSITION"),3,0);
   n := p.rows;
@@ -655,10 +717,12 @@ fn primitive(a: AllocRef,d: &JsonDoc,s: &Source,out: &mut GltfAsset,node: usize,
   ix := try attribute(s,d,id,"indices",1,0);
   if (ix.rows > 0 && (ix.normalized || (ix.kind != 5121 && ix.kind != 5123 && ix.kind != 5125))) return .Err(.InvalidData);
   length := ix.rows == 0 ? n : ix.rows;
-  if (length%3 != 0) return .Err(.InvalidData);
+  if (length < 3 || (mode == 4 && length%3 != 0)) return .Err(.InvalidData);
+  outputLength := mode == 4 ? length : (length-2)*3;
+  if (outputLength > INVALID) return .Err(.InvalidData);
   g: GltfGeometry = {
     Vec<Vec3>.new(a), Vec<Vec3>.new(a), Vec<Vec4>.new(a),
-    Vec<Vec2>.new(a), try allocResult(Vec<u32>.zeroed(a,length)),
+    Vec<Vec2>.new(a), try allocResult(Vec<u32>.zeroed(a,outputLength)),
     out.nodes.asSlice()[node], 0, Vec<MorphTargetDelta>.new(a), Vec<MorphTargetDelta>.new(a),
     Vec<f32>.new(a), Vec<f32>.new(a), Vec<Joint>.new(a), Vec<SkinInfluence>.new(a)
   };
@@ -679,10 +743,32 @@ fn primitive(a: AllocRef,d: &JsonDoc,s: &Source,out: &mut GltfAsset,node: usize,
       try allocResult(g.tangents.push(Vec4.new(t.x,t.y,t.z,tangent.value(s.bytes(tangent),i,3))));
     }
   }
-  for (i: usize = 0; i < length; i++) {
-    v := ix.rows == 0 ? (u32)i : ix.integer(s.bytes(ix),i,0);
-    if (v >= n) return .Err(.InvalidData);
-    g.indices.asMutSlice()[i] = v;
+  if (mode == 4) {
+    for (i: usize = 0; i < length; i++) {
+      v := ix.rows == 0 ? (u32)i : ix.integer(s.bytes(ix),i,0);
+      if (v >= n) return .Err(.InvalidData);
+      g.indices.asMutSlice()[i] = v;
+    }
+  } else {
+    // Preserve front-face winding across adjacent strip triangles. A fan
+    // instead keeps the first index as its fixed center.
+    first: u32 = 0;
+    last: u32 = 0;
+    for (i: usize = 0; i < length; i++) {
+      v := ix.rows == 0 ? (u32)i : ix.integer(s.bytes(ix),i,0);
+      if (v >= n) return .Err(.InvalidData);
+      if (i >= 2) {
+        offset := (i-2)*3;
+        reverse := mode == 5 && i%2 == 1;
+        dst := g.indices.asMutSlice();
+        dst[offset] = reverse ? last : first;
+        dst[offset+1] = reverse ? first : last;
+        dst[offset+2] = v;
+      }
+      if (i == 0) first = v;
+      else if (mode == 5) first = last;
+      last = v;
+    }
   }
   if (normal.rows == 0) generateNormals(&mut g);
   if (field(d,row,"skin").isSome()) {
