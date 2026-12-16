@@ -43,6 +43,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `union U { A { x: T }, B }` | `enum U { A { x: T }, B }` |
 | `impl Copy for T {}` | delete it (plain structs copy) |
 | `x.length` on a slice | `x.len` |
+| `x.length` on a local array | `x[..].len` (an array has no `.len`) |
 | `list.length()` | `list.length()` (unchanged) |
 | `u32.toF32(x)`, `usize.toU64(x)` (exact) | `@cast<f32>(x)`, `@cast<u64>(x)` |
 | `f32.toU32(x)`, `usize.toU32(x)` (can fail) | `f32ToU32(x)`, `usizeToU32(x)` from `num.vel` (they trap) |
