@@ -374,7 +374,11 @@ Omit the directory for the local test alone.
 The native CLI supports `node:cluster` over child-process IPC. The primary
 binds shared ports. It passes duplicate socket descriptors for UDP and
 `SCHED_NONE` listeners via a separate Unix socket pair. Under `SCHED_RR`
-it hands each incoming TCP connection to the next worker. Workers negotiate
+it queues incoming TCP connections and hands the oldest to the worker that
+has been idle longest, as Node's `RoundRobinHandle` does. A worker rejoins
+the back of the idle queue once it acknowledges the connection. The primary
+keeps its descriptor until then, so a connection refused by a closing server
+or held by a worker that exits goes to another worker. Workers negotiate
 TLS and select the secure context through `SNICallback`. The local
 [rotation test](builtins/cluster.cjs) verifies eight successive connections.
 The upstream transport tests also check close, disconnect and worker death.
