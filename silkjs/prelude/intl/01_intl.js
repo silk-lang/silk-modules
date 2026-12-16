@@ -56,3 +56,28 @@ methods(stringProto,{
     return native('case',thisString(this),true,language);
   },
 });
+// ECMA-402 Array.prototype.toLocaleString passes locales and options on to
+// each element.
+methods(A.prototype,{
+  toLocaleString(){
+    'use strict';
+    const locales=arguments[0],options=arguments[1];
+    const o=toObj(this);
+    let len=+o.length;
+    len=len!==len||len<=0?0:len===Infinity?9007199254740991:Mth.floor(len);
+    let out='';
+    for(let k=0;k<len;k++){
+      if(k>0)out+=',';
+      const v=o[k];
+      if(v!==undefined&&v!==null)out+=toStr(v.toLocaleString(locales,options));
+    }
+    return out;
+  },
+});
+// Object.prototype.toLocaleString keeps a primitive receiver.
+methods(O.prototype,{
+  toLocaleString(){
+    'use strict';
+    return this.toString();
+  },
+});
