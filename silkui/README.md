@@ -49,6 +49,10 @@ With `Roots`, the tree owns the controller, as in ui-protocol. Send `SetVirtualL
 
 `Roots` also keeps live svgs for icon nodes, as ui-protocol does. `SvgInsert`, `SvgRemove` and `SvgAttribute` edit the elements of an icon's svg, element 0 being the `svg` root. The first insert makes the icon live, and removing element 0 or destroying the node ends it. Read it with `liveSvg`, and use `liveSvgMut` for `frame` and drawing, with `svg_host` placing it. A single `Tree` answers `NeedsRoots`.
 
+Canvas nodes work the same way. `SetCanvasSurface` shows a client GPU surface with its natural size, and `Roots.setCanvas` and `Roots.setCanvasPixels` replace the drawing with commands or straight RGBA8 pixels (a mutation carries no slices). The host paints and rasterizes the slot from `canvas` or `canvasMut`. A destroyed or recycled node loses its slot.
+
+Image and icon resources live in `Roots` too (`silkui.resource_table`). `defineImage` decodes PNG or JPEG bytes, `defineDecodedImage` installs pixels, and `defineIcon` keeps SVG markup. `LoadImage` and `LoadIcon` queue a URL: the host takes it with `nextLoad`, fetches it with its own loader and answers with `supplyLoad` or `failLoad`, which queue load or error records on the nodes showing the resource. `ReleaseResource` empties those nodes. An image node takes the natural size of its decoded resource.
+
 Uniform lists seek without per-row storage. The first changed measurement builds a Fenwick tree. Prefix queries, seeking and updates then take logarithmic time. `measure` takes the box height excluding the gap. `remap` preserves measurements and the scroll anchor across count changes using common row IDs. Revisions and width changes discard measurements. The [benchmark](bench.vel) validates and times uniform and measured seeks over 65,536 rows.
 
 ## Editing
