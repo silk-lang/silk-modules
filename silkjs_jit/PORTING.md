@@ -55,3 +55,34 @@ names and the same comments, so a reader can diff a module against its Silk orig
 - Silk names that are Vel keywords are renamed: `short` -> `isShort` (asm_x64 `Fixup`), and locals
   `signed`, `asm`, `as` take other names. Silk's `wrapping*` conversions are plain `@cast` (it
   truncates) and Vel's `+`/`-` wrap.
+- ssa_translate.vel is the translator's interface only (FunctionInput, CallTarget, ConstructTarget,
+  SiteShape, RecordSlot, NumberConstant, Refusal, LoopRegion, the FIELD_/CONSTANT_/CLOSURE_/
+  CONSTRUCT_PLAN_/RCONST_/RECIPE_/SLOT_ constants, unseenRead, shuffleOf); the Silk bytecode
+  translator is not ported. `FunctionInput.make(a)` (an empty input) is a Vel addition.
+  `CallTarget.owned` is `ownedBits` (`owned` is a keyword). Two structs that hold each other
+  (FunctionInput's `Vec<CallTarget>`, CallTarget's FunctionInput) need a forward declaration
+  (`pub owned struct CallTarget;`): in 687 a `Vec<T>` field whose T is declared later breaks
+  every later `Vec<T>.new(a)`.
+- Silk passes returning `()` with errors (`ssa_ownership.optimize`, `simplify`, `dropParams`)
+  return `Result<bool, AllocError>`; passes returning `bool` with errors (`borrowReads`,
+  `borrowFields`, `commonValues`, `fixSlots`, `threadConditions`) return `Result<bool, AllocError>`
+  with Silk's answer. `ssa_shapes.analyze`/`analyzeSites` give `Result<Shapes, AllocError>`;
+  `Shapes.none(a)`; `ssa_ownership.Forward.make(f)` allocates from `f.a`.
+- Locals named like integer types (`i0`, `u1`, ...) are types in Vel: rename them. Write
+  through a pointer parameter as `*p = x` (Silk `p.* = x`). The borrow checker rejects
+  `v.asMutSlice()[i] = v.asSlice()[i] | x`: read into a local first.
+- Opcode numbers the passes need (`ssa_translate.shuffleOf`) are in engine_facts with Silk's
+  values (js_opcode_data `OP_*`); `op` does not work as an import alias (`as opcodes`).
+- x64_regalloc: `Allocation.register` is `registerOf` (`register` and `double` are keywords;
+  locals named `double` are `isDouble`). `allocate(f)`, `allocateIn`, `useCounts`, `shortcuts`
+  take their allocator from `f.a`; `noShortcuts(a)`. Emitters (getI32, putF64, ...) return
+  `Result<bool, AllocError>`. `sumFunction(a)` lives in x64_test_functions.vel.
+- value_layout targets the Vel engine's 16-byte `Value` (tag u8 @0, id u32 @4, number f64 @8),
+  not Silk's NaN-boxed word; its header lists every changed meaning. Kinds are
+  `value_layout.ValueKind` (Silk's js_value.ValueKind, Silk tag numbers via engineTag). A value
+  in registers is `first` (id | tag << 32) and `second` (the number's bits): loadValue,
+  storeValue, boxWords, immediateFirst, objectWords, testKindIn, jumpIfKindIn and
+  jumpUnlessKindIn take `second` after `first`. int32At/int32In die (an Int is a double): use
+  loadInt32/int32FromIn. Int/Float64/BigInt tests and Int writes clobber xmm1 (INT_TEST_XMM).
+- `vel --root silkjs_jit` cannot import the silkjs package (dependencies resolve only in package
+  mode), so value_layout_tests checks a field-for-field mirror of value.vel's `Value`.
