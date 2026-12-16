@@ -1,23 +1,165 @@
 // A runner realm has its own job queue and no Node process, disk or
 // networking providers. All test code and jobs run inside the Vel VM.
-import silkjs as js { Bytecode, LexicalContext, VM, NativeHost, NativeCall, Value, undefined, boolean, number }
+import silkjs as js { Bytecode, LexicalContext, VM, NativeHost, NativeCall, Value, BufferLease, WaiterDomain, RuntimeError, undefined, boolean, number, item }
+import agent as agent { Link }
+import std.mem { SystemAllocator }
+import std.mem.allocator { SyncAllocRef }
+import std.thread { JoinHandle }
 import std.mem { AllocRef, AllocError }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.text { eq, startsWith }
 import std.env
-import std.thread
+import std.thread as thread
 import std.io
 
 pub const HOST: str = "__testHost";
+// VM step budget for one variant or agent. The upstream runner has none;
+// this only stops a runaway loop from holding a worker forever.
+pub const STEP_LIMIT: u64 = 4000000000;
+
 pub owned struct Host {
   a: AllocRef, jobs: Vec<Value>, at: usize, noBlock: bool,
   pub ready: bool, pub complete: usize, pub failed: bool, pub collect: bool,
+  // Agents. The main realm creates the root link at the first start call
+  // and owns every thread it spawns. An agent owns its child link.
+  heap: SyncAllocRef, image: *const Bytecode, link: Option<Link>,
+  threads: Vec<JoinHandle<i32>>, scopes: Vec<WaiterDomain>, kept: Vec<BufferLease>,
+  receiver: Value, inbox: BufferLease,
 }
+struct Launch { image: *const Bytecode, link: Link, source: ByteBuf }
+// The image is immutable and outlives the join in Host.finish. The source
+// text and link are allocated from the synchronized heap.
+unsafe impl Send for Launch {}
+
+fn interrupted(context: usize, vm: &VM) -> bool { return agent.stopped(context); }
+
+fn agentRun(a: AllocRef, l: Launch) -> Result<bool, AllocError> {
+  image := unsafe { &*l.image };
+  program := try image.fork(a);
+  entry: u32 = @cast<u32>(program.modules().len);
+  parsed := match js.parse(a, l.source.asStr(), LexicalContext.script()) {
+    .Ok(v) => v, .Err(e) => {
+      io.eprintln(e.message());
+      l.link.leave();
+      return .Ok(false);
+    },
+  };
+  _ := try program.addScript("<evalScript>", &parsed);
+  if let .Err(_) = program.link(entry) {
+    l.link.leave();
+    return .Ok(false);
+  }
+  vm := VM.new(a, program);
+  vm.prelude = entry - 1;
+  vm.limit = STEP_LIMIT;
+  vm.interrupt = &interrupted;
+  vm.interruptContext = l.link.stopAddress();
+  _ := try l.link.domain.attach(&l.link.memory, &mut vm.atomics);
+  provider := Host.make(a, false, l.link.heap, l.image);
+  provider.link = .Some(l.link);
+  fault := RuntimeError.None;
+  if let .Err(e) = vm.runWith(HOST, &mut provider) { fault = e; }
+  // Like the upstream agent loop: run jobs, then wait for one broadcast
+  // if a callback is registered, until neither remains.
+  empty: &[Value] = {};
+  while (fault == .None) {
+    job := provider.take();
+    if (job.tag != .Undefined) {
+      if let .Err(e) = vm.callbackWith(HOST, &mut provider, job, empty) { fault = e; }
+      continue;
+    }
+    if (provider.receiver.tag == .Undefined) break;
+    message := match provider.peer().receive() { .Some(v) => v, .None => { break; }, };
+    callback := provider.receiver;
+    provider.receiver = undefined();
+    provider.inbox = message.lease;
+    input: [1]Value = { number(message.value) };
+    if let .Err(e) = vm.callbackWith(HOST, &mut provider, callback, input) { fault = e; }
+  }
+  if (fault != .None && !provider.peer().stopping()) {
+    out := ByteBuf.new(a);
+    if (fault == .Exception) try vm.formatValue(&mut out, vm.thrown, false);
+    else try out.pushStr("agent failed");
+    io.eprintln(out.asStr());
+  }
+  provider.peer().leave();
+  return .Ok(fault == .None);
+}
+fn agentMain(l: Launch) -> i32 {
+  system := SystemAllocator.new();
+  return match agentRun(AllocRef.from(&mut system), l) { .Ok(v) => v ? 0 : 1, .Err(_) => 2 };
+}
+
 impl Host {
-  pub fn make(a: AllocRef, noBlock: bool) -> Self {
-    h: Self = { .a = a, .jobs = Vec<Value>.new(a), .noBlock = noBlock };
+  pub fn make(a: AllocRef, noBlock: bool, heap: SyncAllocRef, image: *const Bytecode) -> Self {
+    h: Self = {
+      .a = a, .jobs = Vec<Value>.new(a), .noBlock = noBlock, .heap = heap, .image = image, .link = .None,
+      .threads = Vec<JoinHandle<i32>>.new(heap.asAllocRef()), .scopes = Vec<WaiterDomain>.new(heap.asAllocRef()),
+      .kept = Vec<BufferLease>.new(a), .receiver = undefined(), .inbox = BufferLease.empty(),
+    };
     return h;
+  }
+  fn peer(self: &Self) -> &Link {
+    if let .Some(l) = &self.link { return l; }
+    @trap();
+  }
+  // Stop and join every agent before the realm that started them dies.
+  // Blocked waits are cancelled and running scripts are interrupted.
+  pub fn finish(self: &mut Self) {
+    if (self.threads.len() == 0) return;
+    self.peer().halt();
+    for (i: usize = 0; i < self.scopes.len(); i++) self.scopes.asSlice()[i].cancel();
+    while (true) {
+      match self.threads.pop() {
+        .Some(t) => { _ := t.join(); },
+        .None => { break; },
+      }
+    }
+    self.scopes.clear();
+  }
+  fn agentCall(self: &mut Self, vm: &mut VM, op: str, value: Value, data: Value) -> Result<Value, AllocError> {
+    inside := false;
+    if let .Some(l) = &self.link { inside = l.inside(); }
+    if (eq(op, "Inside")) return .Ok(boolean(inside));
+    if (eq(op, "Start")) {
+      if (self.threads.len() == 0 && !inside) {
+        root := try Link.root(self.heap);
+        _ := try root.domain.attach(&root.memory, &mut vm.atomics);
+        self.link = .Some(root);
+      }
+      child := try self.peer().child();
+      scope := child.domain.clone();
+      source := try ByteBuf.fromStr(self.heap.asAllocRef(), vm.asText(value));
+      l: Launch = { self.image, child, source };
+      handle := match thread.spawnWith<Launch, i32>(self.heap, l, agentMain) {
+        .Ok(v) => v, .Err(_) => { return .Ok(boolean(false)); },
+      };
+      try self.threads.push(handle);
+      try self.scopes.push(scope);
+      return .Ok(boolean(true));
+    }
+    if (eq(op, "Broadcast")) {
+      if (!vm.sharedBuffer(value)) return .Ok(boolean(false));
+      lease := try unsafe { vm.leaseBacking(value) };
+      if (!lease.valid()) return .Ok(boolean(false));
+      if let .Some(l) = &self.link { l.broadcast(&lease, data.tag == .Number ? data.number : 0.0); }
+      // Keep the sender's reference until the agents have been joined, so
+      // the backing is always returned to this realm's allocator here.
+      try self.kept.push(lease);
+      return .Ok(boolean(true));
+    }
+    if (eq(op, "GetReport")) {
+      if let .Some(l) = &self.link {
+        if let .Some(text) = l.takeReport() { return vm.string(text.asStr()); }
+      }
+      return .Ok(item(.Null, 0));
+    }
+    if (eq(op, "Report")) {
+      if let .Some(l) = &self.link { try l.report(vm.asText(value)); }
+    } else if (eq(op, "Receive")) self.receiver = value;
+    else if (eq(op, "Take")) return .Ok(boolean(try unsafe { vm.newSharedFromLease(value, &self.inbox) }));
+    return .Ok(undefined());
   }
   pub fn take(self: &mut Self) -> Value {
     if (self.at == self.jobs.len()) return undefined();
@@ -33,6 +175,7 @@ impl NativeHost for Host {
   fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
     op := vm.asText(args.arg(vm, 0));
     value := args.arg(vm, 1);
+    data := args.arg(vm, 2);
     if (startsWith(op, "b:")) {
       name := try ByteBuf.fromStr(self.a, op[2..]);
       return js.dispatch(self.a, vm, args, name.asStr());
@@ -60,6 +203,10 @@ impl NativeHost for Host {
       token := args.arg(vm, 5);
       action := args.arg(vm, 2);
       return vm.registry(value, action, target, holding, token);
+    }
+    if (startsWith(op, "agent")) {
+      name := try ByteBuf.fromStr(self.a, op[5..]);
+      return self.agentCall(vm, name.asStr(), value, data);
     }
     if (eq(op, "ready")) self.ready = true;
     else if (eq(op, "micro")) try self.jobs.push(value);
@@ -89,6 +236,14 @@ impl NativeHost for Host {
     } else if (eq(op, "detach")) {
       if (vm.transferableBuffer(value))
         try vm.resizeBuffer(value, 0, true);
+    } else if (eq(op, "htmldda")) {
+      return .Ok(boolean(vm.setHtmlDda(value, true)));
+    } else if (eq(op, "scope")) {
+      // Scripts and the functions they create resolve globals in this
+      // object first. Returns the previous scope for the caller to restore.
+      prior := vm.scriptScope;
+      vm.scriptScope = value;
+      return .Ok(prior);
     } else if (eq(op, "eval")) {
       source := try ByteBuf.fromStr(self.a, vm.asText(value));
       p := match js.parse(self.a, source.asStr(), LexicalContext.script()) {
@@ -115,6 +270,15 @@ impl NativeHost for Host {
   }
 }
 
+// The engine's JS-defined built-ins.
+fn intrinsics(code: &mut ByteBuf) -> Result<bool, AllocError> {
+  try js.bootstrapPromises(code);
+  try js.bootstrap(code);
+  try code.pushStr(js.collectionSource);
+  try code.pushStr("\n");
+  return code.pushStr(js.iteratorSource);
+}
+
 // Build once for the invocation. Each execution restores independent mutable
 // storage from the immutable image, so no globals leak across variants.
 pub fn build(a: AllocRef) -> Result<Bytecode, AllocError> {
@@ -123,26 +287,42 @@ pub fn build(a: AllocRef) -> Result<Bytecode, AllocError> {
     "const queueMicrotask=fn=>native('micro',fn);globalThis.queueMicrotask=queueMicrotask;\n"
     "globalThis.__testString=value=>String(value);\n"
     "globalThis.print=(...items)=>native('print',items);\n");
-  try js.bootstrapPromises(&mut code);
-  try js.bootstrap(&mut code);
-  try code.pushStr(js.collectionSource);
-  try code.pushStr(js.iteratorSource);
+  try intrinsics(&mut code);
   try code.pushStr(
     "Object.defineProperty(globalThis,'Function',{value:function Function(...parts){"
     "const body=parts.length?String(parts.pop()):'';"
     "return native('eval','(function anonymous('+parts.join(',')+') {\\n'+body+'\\n})')()},writable:true,configurable:true});\n"
     "Function.prototype.call=Function.call;Function.prototype.bind=Function.bind;Function.prototype.apply=Function.apply;\n"
-    "globalThis.Atomics={wait(view,index,value,timeout){"
-    "if(!native('canBlock'))throw new TypeError('cannot block');"
-    "if(!(view instanceof Int32Array||view instanceof BigInt64Array))throw new TypeError('invalid array');"
-    "if(index<0||index>=view.length)throw new RangeError('invalid index');"
-    "if(view[index]!==value)return 'not-equal';"
-    "if(!(timeout>=0&&timeout<2147483648))throw new Error('unbounded wait requires agents');"
-    "native('sleep',timeout);return 'timed-out'}};\n"
-    "globalThis.$262={global:globalThis,evalScript(s){return native('eval',String(s))()},"
-    "gc(){native('gc')},detachArrayBuffer(b){if(b instanceof ArrayBuffer)native('detach',b)},"
+    // A created realm has its own global object, global declarations and
+    // Function constructor. Functions made there report it as their realm.
+    // The engine has one set of native intrinsics, which every realm shares.
+    "const shared=Object.getOwnPropertyNames(globalThis).filter(k=>k[0]!=='_'&&k!=='$262'&&k!=='print'&&k!=='Function');\n"
+    "const lazy='Object Array String Number Boolean Symbol BigInt Error EvalError RangeError ReferenceError SyntaxError TypeError URIError "
+    "Math JSON Proxy RegExp Iterator eval parseInt parseFloat isNaN isFinite decodeURI decodeURIComponent encodeURI encodeURIComponent "
+    "Temporal DisposableStack AsyncDisposableStack SuppressedError'.split(' ');\n"
+    "function host(global,inside){\n"
+    "const run=s=>{const f=native('eval',s);if(!inside)return f();const prior=native('scope',global);try{return f()}finally{native('scope',prior)}};\n"
+    "const record={global,evalScript(s){return run(String(s))},"
+    "createRealm(){const g={};for(const k of shared.concat(lazy)){let v;try{v=globalThis[k]}catch(e){continue}"
+    "if(v!==undefined||k==='undefined')Object.defineProperty(g,k,{value:v,writable:k!=='undefined'&&k!=='NaN'&&k!=='Infinity',enumerable:false,configurable:k!=='undefined'&&k!=='NaN'&&k!=='Infinity'})}\n"
+    "const F=function Function(...parts){const body=parts.length?String(parts.pop()):'';"
+    "const prior=native('scope',g);try{return native('eval','(function anonymous('+parts.join(',')+') {\\n'+body+'\\n})')()}finally{native('scope',prior)}};\n"
+    "F.prototype=Function.prototype;const define=(k,v)=>Object.defineProperty(g,k,{value:v,writable:true,enumerable:false,configurable:true});\n"
+    "define('Function',F);define('globalThis',g);define('print',globalThis.print);const inner=host(g,true);define('$262',inner);return inner},\n"
+    "IsHTMLDDA:(()=>{const f=function(){return null};native('htmldda',f);return f})(),"
+    "gc(){native('gc')},detachArrayBuffer(b){native('detach',b)},"
     "codePointRange(a,b){return native('range',a>>>0,b>>>0)},"
-    "agent:{sleep(ms){native('sleep',ms)},monotonicNow(){return native('now')}}};\n");
+    "agent:(()=>{const inside=native('agentInside');"
+    "const outside=()=>{if(inside)throw new TypeError('cannot be called inside an agent')};"
+    "const within=()=>{if(!inside)throw new TypeError('must be called inside an agent')};"
+    "return {start(script){outside();if(!native('agentStart',String(script)))throw new Error('could not create agent')},"
+    "broadcast(buffer,value){outside();if(!native('agentBroadcast',buffer,value|0))throw new TypeError('not a SharedArrayBuffer')},"
+    "getReport(){return native('agentGetReport')},"
+    "receiveBroadcast(fn){within();if(typeof fn!=='function')throw new TypeError('expecting function');"
+    "native('agentReceive',value=>{const buffer=Object.create(SharedArrayBuffer.prototype);native('agentTake',buffer);fn(buffer,value)})},"
+    "report(value){native('agentReport',String(value))},leaving(){within()},"
+    "sleep(ms){native('sleep',ms)},monotonicNow(){return native('now')}}})()};\n"
+    "return record}\nglobalThis.$262=host(globalThis,false);\n");
   parser := match js.parse(a, code.asStr(), LexicalContext.moduleSource()) {
     .Ok(v) => v, .Err(e) => {
       io.eprintln(e.message());

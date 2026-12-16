@@ -28,6 +28,8 @@ LLVM at `-O3` with allocation checking enabled.
 | JS, React and Foldkit [starters](../app/) | Two clicks by text with updates |
 | Native primes | JS calls to Vel, division errors, BigInt, threaded sieve |
 | Watch mode | Bundle replacement and realm restart |
+| Dev server | [Hot replacement with kept state, full reload](../app/dev-test.mjs) |
+| Original plugin | React counter with its SILKCSS `app.sheet` |
 
 Use `prepare` as the second argument to repeat the install and build.
 The `upstream` mode runs the workspace's own package tests in the
@@ -39,12 +41,14 @@ Node process connected over binary pipes to the Vel tree.
 the installed Silk plugin's asset resolver and reporting functions,
 then replaces the CSS with an `app.vcs` sheet produced by the
 [Vel Wasm compiler](compiler/). This avoids a second compilation in the
-original plugin's final hook. VCS1 and the original SILKCSS v9 files are
-different formats. Rebuild a project with the Vel plugin before running it.
+original plugin's final hook. A project built with the original plugin
+alone still runs: the host converts its `app.sheet` (SILKCSS v8 or v9) to
+VCS1 once when it loads the bundle, and converts the sheets the development
+server sends the same way.
 
 The pinned JavaScript tooling still contains the original compiler
-for upstream tests. The production integration uses VCS1. DOM editing,
-a Vite hot reload server and the Three.js GPU runtime remain open.
+for upstream tests. The production integration uses VCS1. DOM editing
+and the Three.js GPU runtime remain open.
 The headless checks cover tree state and event delivery. Pixel parity
 needs separate validation.
 
