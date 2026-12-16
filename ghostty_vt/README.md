@@ -34,6 +34,8 @@ scrollback, selection, title, response bytes, key and mouse encoding. Native
 executables must include the linker flags from `tasks.vel`, adjusting the
 library search path relative to the build directory.
 
-Only Linux/glibc host linking has been exercised. The inherited upstream
-preparation paths for other operating systems and WebAssembly do not provide
-complete Vel build targets for those platforms.
+Only Linux/glibc host linking has been run. `tasks.vel` also names the
+archives `scripts/prepare` leaves on macOS (the release's xcframework library
+and the bridge) and on Windows (`ghostty-vt-static.lib`, `ghostty-bridge.lib`
+and the system import libraries), as the upstream build plan does. Neither
+has been linked on a real machine yet.
