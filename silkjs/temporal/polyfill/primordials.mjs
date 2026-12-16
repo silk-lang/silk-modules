@@ -104,7 +104,7 @@ export const { get: IntlNumberFormatPrototypeGetFormat } =
   ObjectGetOwnPropertyDescriptor(IntlNumberFormat?.prototype || ObjectCreate(null), 'format') || ObjectCreate(null);
 export const { stringify: JSONStringify } = JSON;
 export const {
-  prototype: { entries: MapPrototypeEntries, get: MapPrototypeGet, has: MapPrototypeHas, set: MapPrototypeSet }
+  prototype: { clear: MapPrototypeClear, entries: MapPrototypeEntries, get: MapPrototypeGet, has: MapPrototypeHas, set: MapPrototypeSet }
 } = Map;
 export const {
   abs: MathAbs,

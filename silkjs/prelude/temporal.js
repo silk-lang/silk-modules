@@ -225,7 +225,7 @@
   var { get: IntlNumberFormatPrototypeGetFormat } = ObjectGetOwnPropertyDescriptor(IntlNumberFormat?.prototype || ObjectCreate(null), "format") || ObjectCreate(null);
   var { stringify: JSONStringify } = JSON;
   var {
-    prototype: { entries: MapPrototypeEntries, get: MapPrototypeGet, has: MapPrototypeHas, set: MapPrototypeSet }
+    prototype: { clear: MapPrototypeClear, entries: MapPrototypeEntries, get: MapPrototypeGet, has: MapPrototypeHas, set: MapPrototypeSet }
   } = Map2;
   var {
     abs: MathAbs,
@@ -885,6 +885,10 @@
     return hook("now");
   }
   __name(nowNanoseconds, "nowNanoseconds");
+  function calendar(op, a, b, c, d, e, f) {
+    return hook(op, a, b, c, d, e, f);
+  }
+  __name(calendar, "calendar");
 
   // polyfill/ecmascript.mjs
   var MILLISECONDS_PER_DAY = 864e5;
@@ -1067,15 +1071,15 @@
   }
   __name(FormatCalendarAnnotation, "FormatCalendarAnnotation");
   function processAnnotations(annotations) {
-    let calendar;
+    let calendar2;
     let calendarWasCritical = false;
     let match;
     annotation.lastIndex = 0;
     while (match = Call(RegExpPrototypeExec, annotation, [annotations])) {
       const { 1: critical, 2: key, 3: value } = match;
       if (key === "u-ca") {
-        if (calendar === void 0) {
-          calendar = value;
+        if (calendar2 === void 0) {
+          calendar2 = value;
           calendarWasCritical = critical === "!";
         } else if (critical === "!" || calendarWasCritical) {
           throw new RangeError2(
@@ -1086,13 +1090,13 @@
         throw new RangeError2(`Unrecognized annotation: !${key}=${value}`);
       }
     }
-    return calendar;
+    return calendar2;
   }
   __name(processAnnotations, "processAnnotations");
   function ParseISODateTime(isoString) {
     const match = Call(RegExpPrototypeExec, zoneddatetime, [isoString]);
     if (!match) throw new RangeError2(`invalid RFC 9557 string: ${isoString}`);
-    const calendar = processAnnotations(match.groups.annotation);
+    const calendar2 = processAnnotations(match.groups.annotation);
     let yearString = match.groups.yearpart;
     if (yearString === "-000000") throw new RangeError2(`invalid RFC 9557 string: ${isoString}`);
     const year = +yearString;
@@ -1133,7 +1137,7 @@
       tzAnnotation,
       offset: offset2,
       z,
-      calendar
+      calendar: calendar2
     };
   }
   __name(ParseISODateTime, "ParseISODateTime");
@@ -1159,9 +1163,9 @@
   __name(ParseTemporalDateString, "ParseTemporalDateString");
   function ParseTemporalTimeString(isoString) {
     const match = Call(RegExpPrototypeExec, time, [isoString]);
-    let hour2, minute2, second2, millisecond, microsecond, nanosecond, calendar;
+    let hour2, minute2, second2, millisecond, microsecond, nanosecond, calendar2;
     if (match) {
-      calendar = processAnnotations(match.groups.annotation);
+      calendar2 = processAnnotations(match.groups.annotation);
       const hasFraction = match.groups.fraction !== void 0;
       const hasSecond = match.groups.second !== void 0;
       const hasMinute = match.groups.minute !== void 0;
@@ -1189,7 +1193,7 @@
       ({ hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond } = time2);
     }
     if (Call(RegExpPrototypeTest, /[tT ][0-9][0-9]/, [isoString])) {
-      return { hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond, calendar };
+      return { hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond, calendar: calendar2 };
     }
     try {
       ParseTemporalMonthDayString(isoString);
@@ -1197,7 +1201,7 @@
       try {
         ParseTemporalYearMonthString(isoString);
       } catch {
-        return { hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond, calendar };
+        return { hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond, calendar: calendar2 };
       }
     }
     throw new RangeError2(`invalid RFC 9557 time-only string ${isoString}; may need a T prefix`);
@@ -1205,40 +1209,40 @@
   __name(ParseTemporalTimeString, "ParseTemporalTimeString");
   function ParseTemporalYearMonthString(isoString) {
     const match = Call(RegExpPrototypeExec, yearmonth, [isoString]);
-    let year, month, calendar, referenceISODay;
+    let year, month, calendar2, referenceISODay;
     if (match) {
-      calendar = processAnnotations(match[3]);
+      calendar2 = processAnnotations(match[3]);
       let yearString = match[1];
       if (yearString === "-000000") throw new RangeError2(`invalid RFC 9557 string: ${isoString}`);
       year = +yearString;
       month = +match[2];
       referenceISODay = 1;
-      if (calendar !== void 0) {
-        calendar = ASCIILowercase(calendar);
-        if (calendar !== "iso8601") {
+      if (calendar2 !== void 0) {
+        calendar2 = ASCIILowercase(calendar2);
+        if (calendar2 !== "iso8601") {
           throw new RangeError2("YYYY-MM format is only valid with iso8601 calendar");
         }
       }
       assert(IsValidISODate(year, month, referenceISODay), "YYYY-MM is enforced by PlainYearMonth regex");
     } else {
       let z;
-      ({ year, month, calendar, day: referenceISODay, z } = ParseISODateTime(isoString));
+      ({ year, month, calendar: calendar2, day: referenceISODay, z } = ParseISODateTime(isoString));
       if (z) throw new RangeError2("Z designator not supported for PlainYearMonth");
     }
-    return { year, month, calendar, referenceISODay };
+    return { year, month, calendar: calendar2, referenceISODay };
   }
   __name(ParseTemporalYearMonthString, "ParseTemporalYearMonthString");
   function ParseTemporalMonthDayString(isoString) {
     const match = Call(RegExpPrototypeExec, monthday, [isoString]);
-    let month, day, calendar, referenceISOYear;
+    let month, day, calendar2, referenceISOYear;
     if (match) {
-      calendar = processAnnotations(match[3]);
+      calendar2 = processAnnotations(match[3]);
       month = +match[1];
       day = +match[2];
       referenceISOYear = 1972;
-      if (calendar !== void 0) {
-        calendar = ASCIILowercase(calendar);
-        if (calendar !== "iso8601") {
+      if (calendar2 !== void 0) {
+        calendar2 = ASCIILowercase(calendar2);
+        if (calendar2 !== "iso8601") {
           throw new RangeError2("MM-DD format is only valid with iso8601 calendar");
         }
       }
@@ -1247,10 +1251,10 @@
       }
     } else {
       let z;
-      ({ month, day, calendar, year: referenceISOYear, z } = ParseISODateTime(isoString));
+      ({ month, day, calendar: calendar2, year: referenceISOYear, z } = ParseISODateTime(isoString));
       if (z) throw new RangeError2("Z designator not supported for PlainMonthDay");
     }
-    return { month, day, calendar, referenceISOYear };
+    return { month, day, calendar: calendar2, referenceISOYear };
   }
   __name(ParseTemporalMonthDayString, "ParseTemporalMonthDayString");
   var TIMEZONE_IDENTIFIER = new RegExp(`^${timeZoneID.source}$`, "i");
@@ -1641,7 +1645,7 @@
     if (relativeTo === void 0) return {};
     let offsetBehaviour = "option";
     let matchMinutes = false;
-    let isoDate, time2, calendar, timeZone, offset2;
+    let isoDate, time2, calendar2, timeZone, offset2;
     if (Type(relativeTo) === "Object") {
       if (IsTemporalZonedDateTime(relativeTo)) {
         return { zonedRelativeTo: relativeTo };
@@ -1652,20 +1656,20 @@
           plainRelativeTo: CreateTemporalDate(GetSlot(relativeTo, ISO_DATE_TIME).isoDate, GetSlot(relativeTo, CALENDAR))
         };
       }
-      calendar = GetTemporalCalendarIdentifierWithISODefault(relativeTo);
+      calendar2 = GetTemporalCalendarIdentifierWithISODefault(relativeTo);
       const fields = PrepareCalendarFields(
-        calendar,
+        calendar2,
         relativeTo,
         "date-fields",
         "time-fields-with-time-zone-and-offset",
         "no-required-fields"
       );
-      ({ isoDate, time: time2 } = InterpretTemporalDateTimeFields(calendar, fields, "constrain"));
+      ({ isoDate, time: time2 } = InterpretTemporalDateTimeFields(calendar2, fields, "constrain"));
       ({ offset: offset2, timeZone } = fields);
       if (offset2 === void 0) offsetBehaviour = "wall";
     } else {
       let tzAnnotation, z, year, month, day;
-      ({ year, month, day, time: time2, calendar, tzAnnotation, offset: offset2, z } = ParseISODateTime(RequireString(relativeTo)));
+      ({ year, month, day, time: time2, calendar: calendar2, tzAnnotation, offset: offset2, z } = ParseISODateTime(RequireString(relativeTo)));
       if (tzAnnotation) {
         timeZone = ToTemporalTimeZoneIdentifier(tzAnnotation);
         if (z) {
@@ -1685,12 +1689,12 @@
           "Z designator not supported for PlainDate relativeTo; either remove the Z or add a bracketed time zone"
         );
       }
-      if (!calendar) calendar = "iso8601";
-      calendar = CanonicalizeCalendar(calendar);
+      if (!calendar2) calendar2 = "iso8601";
+      calendar2 = CanonicalizeCalendar(calendar2);
       isoDate = CreateISODateRecordInfallible(year, month, day);
     }
     if (timeZone === void 0) {
-      return { plainRelativeTo: CreateTemporalDate(isoDate, calendar) };
+      return { plainRelativeTo: CreateTemporalDate(isoDate, calendar2) };
     }
     const offsetNs = offsetBehaviour === "option" ? ParseDateTimeUTCOffset(offset2) : 0;
     const epochNanoseconds = InterpretISODateTimeOffset(
@@ -1703,7 +1707,7 @@
       "reject",
       matchMinutes
     );
-    return { zonedRelativeTo: CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar) };
+    return { zonedRelativeTo: CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar2) };
   }
   __name(GetTemporalRelativeToOption, "GetTemporalRelativeToOption");
   function DefaultTemporalLargestUnit(duration2) {
@@ -1744,17 +1748,17 @@
     return !IsDateUnit(unit);
   }
   __name(IsTimeUnit, "IsTimeUnit");
-  function calendarImplForID(calendar) {
-    return GetIntrinsic2("%calendarImpl%")(calendar);
+  function calendarImplForID(calendar2) {
+    return GetIntrinsic2("%calendarImpl%")(calendar2);
   }
   __name(calendarImplForID, "calendarImplForID");
   function calendarImplForObj(temporalObj) {
     return GetIntrinsic2("%calendarImpl%")(GetSlot(temporalObj, CALENDAR));
   }
   __name(calendarImplForObj, "calendarImplForObj");
-  function ISODateToFields(calendar, isoDate, type = "date") {
+  function ISODateToFields(calendar2, isoDate, type = "date") {
     const fields = ObjectCreate(null);
-    const calendarImpl2 = calendarImplForID(calendar);
+    const calendarImpl2 = calendarImplForID(calendar2);
     const calendarDate = calendarImpl2.isoToDate(isoDate, { year: true, monthCode: true, day: true });
     fields.monthCode = calendarDate.monthCode;
     if (type === "month-day" || type === "date") {
@@ -1766,7 +1770,7 @@
     return fields;
   }
   __name(ISODateToFields, "ISODateToFields");
-  function PrepareCalendarFields(calendar, bag, calendarFields, nonCalendarFields, requiredFields) {
+  function PrepareCalendarFields(calendar2, bag, calendarFields, nonCalendarFields, requiredFields) {
     let propertyNames;
     switch (calendarFields) {
       case "date-fields":
@@ -1785,7 +1789,7 @@
       default:
         assertNotReached(`invalid calendarFields ${calendarFields}`);
     }
-    const extraFieldNames = calendarImplForID(calendar).extraFields(propertyNames);
+    const extraFieldNames = calendarImplForID(calendar2).extraFields(propertyNames);
     switch (nonCalendarFields) {
       case "time-fields-with-time-zone-and-offset":
         Call(ArrayPrototypePush, propertyNames, ["timeZone"]);
@@ -1904,23 +1908,23 @@
         GetTemporalOverflowOption(GetOptionsObject(options));
         return CreateTemporalDate(GetSlot(item, ISO_DATE_TIME).isoDate, GetSlot(item, CALENDAR));
       }
-      const calendar2 = GetTemporalCalendarIdentifierWithISODefault(item);
-      const fields = PrepareCalendarFields(calendar2, item, "date-fields", "no-non-calendar-fields", "no-required-fields");
+      const calendar3 = GetTemporalCalendarIdentifierWithISODefault(item);
+      const fields = PrepareCalendarFields(calendar3, item, "date-fields", "no-non-calendar-fields", "no-required-fields");
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const isoDate2 = CalendarDateFromFields(calendar2, fields, overflow);
-      return CreateTemporalDate(isoDate2, calendar2);
+      const isoDate2 = CalendarDateFromFields(calendar3, fields, overflow);
+      return CreateTemporalDate(isoDate2, calendar3);
     }
-    let { year, month, day, calendar, z } = ParseTemporalDateString(RequireString(item));
+    let { year, month, day, calendar: calendar2, z } = ParseTemporalDateString(RequireString(item));
     if (z) throw new RangeError2("Z designator not supported for PlainDate");
-    if (!calendar) calendar = "iso8601";
-    calendar = CanonicalizeCalendar(calendar);
+    if (!calendar2) calendar2 = "iso8601";
+    calendar2 = CanonicalizeCalendar(calendar2);
     GetTemporalOverflowOption(GetOptionsObject(options));
     const isoDate = CreateISODateRecordInfallible(year, month, day);
-    return CreateTemporalDate(isoDate, calendar);
+    return CreateTemporalDate(isoDate, calendar2);
   }
   __name(ToTemporalDate, "ToTemporalDate");
-  function InterpretTemporalDateTimeFields(calendar, fields, overflow) {
-    const isoDate = CalendarDateFromFields(calendar, fields, overflow);
+  function InterpretTemporalDateTimeFields(calendar2, fields, overflow) {
+    const isoDate = CalendarDateFromFields(calendar2, fields, overflow);
     const time2 = RegulateTime(
       fields.hour,
       fields.minute,
@@ -1934,7 +1938,7 @@
   }
   __name(InterpretTemporalDateTimeFields, "InterpretTemporalDateTimeFields");
   function ToTemporalDateTime(item, options = void 0) {
-    let isoDate, time2, calendar;
+    let isoDate, time2, calendar2;
     if (Type(item) === "Object") {
       if (IsTemporalDateTime(item)) {
         GetTemporalOverflowOption(GetOptionsObject(options));
@@ -1952,21 +1956,21 @@
           GetSlot(item, CALENDAR)
         );
       }
-      calendar = GetTemporalCalendarIdentifierWithISODefault(item);
-      const fields = PrepareCalendarFields(calendar, item, "date-fields", "time-fields", "no-required-fields");
+      calendar2 = GetTemporalCalendarIdentifierWithISODefault(item);
+      const fields = PrepareCalendarFields(calendar2, item, "date-fields", "time-fields", "no-required-fields");
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      ({ isoDate, time: time2 } = InterpretTemporalDateTimeFields(calendar, fields, overflow));
+      ({ isoDate, time: time2 } = InterpretTemporalDateTimeFields(calendar2, fields, overflow));
     } else {
       let z, year, month, day;
-      ({ year, month, day, time: time2, calendar, z } = ParseTemporalDateTimeString(RequireString(item)));
+      ({ year, month, day, time: time2, calendar: calendar2, z } = ParseTemporalDateTimeString(RequireString(item)));
       if (z) throw new RangeError2("Z designator not supported for PlainDateTime");
       if (time2 === "start-of-day") time2 = MidnightTimeRecord();
-      if (!calendar) calendar = "iso8601";
-      calendar = CanonicalizeCalendar(calendar);
+      if (!calendar2) calendar2 = "iso8601";
+      calendar2 = CanonicalizeCalendar(calendar2);
       GetTemporalOverflowOption(GetOptionsObject(options));
       isoDate = CreateISODateRecordInfallible(year, month, day);
     }
-    return CreateTemporalDateTime({ isoDate, time: time2 }, calendar);
+    return CreateTemporalDateTime({ isoDate, time: time2 }, calendar2);
   }
   __name(ToTemporalDateTime, "ToTemporalDateTime");
   function ToTemporalDuration(item) {
@@ -2057,33 +2061,33 @@
         GetTemporalOverflowOption(GetOptionsObject(options));
         return CreateTemporalMonthDay(GetSlot(item, ISO_DATE), GetSlot(item, CALENDAR));
       }
-      let calendar2;
+      let calendar3;
       if (HasSlot(item, CALENDAR)) {
-        calendar2 = GetSlot(item, CALENDAR);
+        calendar3 = GetSlot(item, CALENDAR);
       } else {
-        calendar2 = item.calendar;
-        if (calendar2 === void 0) calendar2 = "iso8601";
-        calendar2 = ToTemporalCalendarIdentifier(calendar2);
+        calendar3 = item.calendar;
+        if (calendar3 === void 0) calendar3 = "iso8601";
+        calendar3 = ToTemporalCalendarIdentifier(calendar3);
       }
-      const fields = PrepareCalendarFields(calendar2, item, "date-fields", "no-non-calendar-fields", "no-required-fields");
+      const fields = PrepareCalendarFields(calendar3, item, "date-fields", "no-non-calendar-fields", "no-required-fields");
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const isoDate2 = CalendarMonthDayFromFields(calendar2, fields, overflow);
-      return CreateTemporalMonthDay(isoDate2, calendar2);
+      const isoDate2 = CalendarMonthDayFromFields(calendar3, fields, overflow);
+      return CreateTemporalMonthDay(isoDate2, calendar3);
     }
-    let { month, day, referenceISOYear, calendar } = ParseTemporalMonthDayString(RequireString(item));
-    if (calendar === void 0) calendar = "iso8601";
-    calendar = CanonicalizeCalendar(calendar);
+    let { month, day, referenceISOYear, calendar: calendar2 } = ParseTemporalMonthDayString(RequireString(item));
+    if (calendar2 === void 0) calendar2 = "iso8601";
+    calendar2 = CanonicalizeCalendar(calendar2);
     GetTemporalOverflowOption(GetOptionsObject(options));
-    if (calendar === "iso8601") {
+    if (calendar2 === "iso8601") {
       const isoCalendarReferenceYear = 1972;
       const isoDate2 = CreateISODateRecordInfallible(isoCalendarReferenceYear, month, day);
-      return CreateTemporalMonthDay(isoDate2, calendar);
+      return CreateTemporalMonthDay(isoDate2, calendar2);
     }
     let isoDate = CreateISODateRecordInfallible(referenceISOYear, month, day);
     RejectDateRange(isoDate);
-    const result = ISODateToFields(calendar, isoDate, "month-day");
-    isoDate = CalendarMonthDayFromFields(calendar, result, "constrain");
-    return CreateTemporalMonthDay(isoDate, calendar);
+    const result = ISODateToFields(calendar2, isoDate, "month-day");
+    isoDate = CalendarMonthDayFromFields(calendar2, result, "constrain");
+    return CreateTemporalMonthDay(isoDate, calendar2);
   }
   __name(ToTemporalMonthDay, "ToTemporalMonthDay");
   function ToTemporalTime(item, options = void 0) {
@@ -2123,26 +2127,26 @@
         GetTemporalOverflowOption(GetOptionsObject(options));
         return CreateTemporalYearMonth(GetSlot(item, ISO_DATE), GetSlot(item, CALENDAR));
       }
-      const calendar2 = GetTemporalCalendarIdentifierWithISODefault(item);
+      const calendar3 = GetTemporalCalendarIdentifierWithISODefault(item);
       const fields = PrepareCalendarFields(
-        calendar2,
+        calendar3,
         item,
         "year-month-fields",
         "no-non-calendar-fields",
         "no-required-fields"
       );
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const isoDate2 = CalendarYearMonthFromFields(calendar2, fields, overflow);
-      return CreateTemporalYearMonth(isoDate2, calendar2);
+      const isoDate2 = CalendarYearMonthFromFields(calendar3, fields, overflow);
+      return CreateTemporalYearMonth(isoDate2, calendar3);
     }
-    let { year, month, referenceISODay, calendar } = ParseTemporalYearMonthString(RequireString(item));
-    if (calendar === void 0) calendar = "iso8601";
-    calendar = CanonicalizeCalendar(calendar);
+    let { year, month, referenceISODay, calendar: calendar2 } = ParseTemporalYearMonthString(RequireString(item));
+    if (calendar2 === void 0) calendar2 = "iso8601";
+    calendar2 = CanonicalizeCalendar(calendar2);
     GetTemporalOverflowOption(GetOptionsObject(options));
     let isoDate = CreateISODateRecordInfallible(year, month, referenceISODay);
-    const result = ISODateToFields(calendar, isoDate, "year-month");
-    isoDate = CalendarYearMonthFromFields(calendar, result, "constrain");
-    return CreateTemporalYearMonth(isoDate, calendar);
+    const result = ISODateToFields(calendar2, isoDate, "year-month");
+    isoDate = CalendarYearMonthFromFields(calendar2, result, "constrain");
+    return CreateTemporalYearMonth(isoDate, calendar2);
   }
   __name(ToTemporalYearMonth, "ToTemporalYearMonth");
   function InterpretISODateTimeOffset(isoDate, time2, offsetBehaviour, offsetNs, timeZone, disambiguation, offsetOpt, matchMinute) {
@@ -2192,7 +2196,7 @@
   }
   __name(InterpretISODateTimeOffset, "InterpretISODateTimeOffset");
   function ToTemporalZonedDateTime(item, options = void 0) {
-    let isoDate, time2, timeZone, offset2, calendar;
+    let isoDate, time2, timeZone, offset2, calendar2;
     let matchMinute = false;
     let hasUTCDesignator = false;
     let disambiguation, offsetOpt;
@@ -2208,9 +2212,9 @@
           GetSlot(item, CALENDAR)
         );
       }
-      calendar = GetTemporalCalendarIdentifierWithISODefault(item);
+      calendar2 = GetTemporalCalendarIdentifierWithISODefault(item);
       const fields = PrepareCalendarFields(
-        calendar,
+        calendar2,
         item,
         "date-fields",
         "time-fields-with-time-zone-and-offset",
@@ -2221,16 +2225,16 @@
       disambiguation = GetTemporalDisambiguationOption(resolvedOptions2);
       offsetOpt = GetTemporalOffsetOption(resolvedOptions2, "reject");
       const overflow = GetTemporalOverflowOption(resolvedOptions2);
-      ({ isoDate, time: time2 } = InterpretTemporalDateTimeFields(calendar, fields, overflow));
+      ({ isoDate, time: time2 } = InterpretTemporalDateTimeFields(calendar2, fields, overflow));
     } else {
       let tzAnnotation, z, year, month, day;
-      ({ year, month, day, time: time2, tzAnnotation, offset: offset2, z, calendar } = ParseTemporalZonedDateTimeString(
+      ({ year, month, day, time: time2, tzAnnotation, offset: offset2, z, calendar: calendar2 } = ParseTemporalZonedDateTimeString(
         RequireString(item)
       ));
       timeZone = ToTemporalTimeZoneIdentifier(tzAnnotation);
       if (z) hasUTCDesignator = true;
-      if (!calendar) calendar = "iso8601";
-      calendar = CanonicalizeCalendar(calendar);
+      if (!calendar2) calendar2 = "iso8601";
+      calendar2 = CanonicalizeCalendar(calendar2);
       matchMinute = true;
       if (offset2) {
         const offsetParseResult = Call(RegExpPrototypeExec, OFFSET_WITH_PARTS, [offset2]);
@@ -2262,14 +2266,14 @@
       offsetOpt,
       matchMinute
     );
-    return CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar);
+    return CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar2);
   }
   __name(ToTemporalZonedDateTime, "ToTemporalZonedDateTime");
-  function CreateTemporalDateSlots(result, isoDate, calendar) {
+  function CreateTemporalDateSlots(result, isoDate, calendar2) {
     RejectDateRange(isoDate);
     CreateSlots(result);
     SetSlot(result, ISO_DATE, isoDate);
-    SetSlot(result, CALENDAR, calendar);
+    SetSlot(result, CALENDAR, calendar2);
     SetSlot(result, DATE_BRAND, true);
     if (typeof __debug__ !== "undefined" && __debug__) {
       const repr = TemporalDateToString(result, "auto");
@@ -2282,20 +2286,20 @@
     }
   }
   __name(CreateTemporalDateSlots, "CreateTemporalDateSlots");
-  function CreateTemporalDate(isoDate, calendar = "iso8601") {
+  function CreateTemporalDate(isoDate, calendar2 = "iso8601") {
     const TemporalPlainDate = GetIntrinsic2("%Temporal.PlainDate%");
     const result = ObjectCreate(TemporalPlainDate.prototype);
-    CreateTemporalDateSlots(result, isoDate, calendar);
+    CreateTemporalDateSlots(result, isoDate, calendar2);
     return result;
   }
   __name(CreateTemporalDate, "CreateTemporalDate");
-  function CreateTemporalDateTimeSlots(result, isoDateTime, calendar) {
+  function CreateTemporalDateTimeSlots(result, isoDateTime, calendar2) {
     RejectDateTimeRange(isoDateTime);
     CreateSlots(result);
     SetSlot(result, ISO_DATE_TIME, isoDateTime);
-    SetSlot(result, CALENDAR, calendar);
+    SetSlot(result, CALENDAR, calendar2);
     if (typeof __debug__ !== "undefined" && __debug__) {
-      let repr = ISODateTimeToString(isoDateTime, calendar, "auto");
+      let repr = ISODateTimeToString(isoDateTime, calendar2, "auto");
       ObjectDefineProperty(result, "_repr_", {
         value: `Temporal.PlainDateTime <${repr}>`,
         writable: false,
@@ -2305,18 +2309,18 @@
     }
   }
   __name(CreateTemporalDateTimeSlots, "CreateTemporalDateTimeSlots");
-  function CreateTemporalDateTime(isoDateTime, calendar = "iso8601") {
+  function CreateTemporalDateTime(isoDateTime, calendar2 = "iso8601") {
     const TemporalPlainDateTime = GetIntrinsic2("%Temporal.PlainDateTime%");
     const result = ObjectCreate(TemporalPlainDateTime.prototype);
-    CreateTemporalDateTimeSlots(result, isoDateTime, calendar);
+    CreateTemporalDateTimeSlots(result, isoDateTime, calendar2);
     return result;
   }
   __name(CreateTemporalDateTime, "CreateTemporalDateTime");
-  function CreateTemporalMonthDaySlots(result, isoDate, calendar) {
+  function CreateTemporalMonthDaySlots(result, isoDate, calendar2) {
     RejectDateRange(isoDate);
     CreateSlots(result);
     SetSlot(result, ISO_DATE, isoDate);
-    SetSlot(result, CALENDAR, calendar);
+    SetSlot(result, CALENDAR, calendar2);
     SetSlot(result, MONTH_DAY_BRAND, true);
     if (typeof __debug__ !== "undefined" && __debug__) {
       const repr = TemporalMonthDayToString(result, "auto");
@@ -2329,10 +2333,10 @@
     }
   }
   __name(CreateTemporalMonthDaySlots, "CreateTemporalMonthDaySlots");
-  function CreateTemporalMonthDay(isoDate, calendar) {
+  function CreateTemporalMonthDay(isoDate, calendar2) {
     const TemporalPlainMonthDay = GetIntrinsic2("%Temporal.PlainMonthDay%");
     const result = ObjectCreate(TemporalPlainMonthDay.prototype);
-    CreateTemporalMonthDaySlots(result, isoDate, calendar);
+    CreateTemporalMonthDaySlots(result, isoDate, calendar2);
     return result;
   }
   __name(CreateTemporalMonthDay, "CreateTemporalMonthDay");
@@ -2356,11 +2360,11 @@
     return result;
   }
   __name(CreateTemporalTime, "CreateTemporalTime");
-  function CreateTemporalYearMonthSlots(result, isoDate, calendar) {
+  function CreateTemporalYearMonthSlots(result, isoDate, calendar2) {
     RejectYearMonthRange(isoDate);
     CreateSlots(result);
     SetSlot(result, ISO_DATE, isoDate);
-    SetSlot(result, CALENDAR, calendar);
+    SetSlot(result, CALENDAR, calendar2);
     SetSlot(result, YEAR_MONTH_BRAND, true);
     if (typeof __debug__ !== "undefined" && __debug__) {
       const repr = TemporalYearMonthToString(result, "auto");
@@ -2373,19 +2377,19 @@
     }
   }
   __name(CreateTemporalYearMonthSlots, "CreateTemporalYearMonthSlots");
-  function CreateTemporalYearMonth(isoDate, calendar) {
+  function CreateTemporalYearMonth(isoDate, calendar2) {
     const TemporalPlainYearMonth = GetIntrinsic2("%Temporal.PlainYearMonth%");
     const result = ObjectCreate(TemporalPlainYearMonth.prototype);
-    CreateTemporalYearMonthSlots(result, isoDate, calendar);
+    CreateTemporalYearMonthSlots(result, isoDate, calendar2);
     return result;
   }
   __name(CreateTemporalYearMonth, "CreateTemporalYearMonth");
-  function CreateTemporalZonedDateTimeSlots(result, epochNanoseconds, timeZone, calendar) {
+  function CreateTemporalZonedDateTimeSlots(result, epochNanoseconds, timeZone, calendar2) {
     ValidateEpochNanoseconds(epochNanoseconds);
     CreateSlots(result);
     SetSlot(result, EPOCHNANOSECONDS, epochNanoseconds);
     SetSlot(result, TIME_ZONE, timeZone);
-    SetSlot(result, CALENDAR, calendar);
+    SetSlot(result, CALENDAR, calendar2);
     if (typeof __debug__ !== "undefined" && __debug__) {
       const repr = TemporalZonedDateTimeToString(result, "auto");
       ObjectDefineProperty(result, "_repr_", {
@@ -2397,10 +2401,10 @@
     }
   }
   __name(CreateTemporalZonedDateTimeSlots, "CreateTemporalZonedDateTimeSlots");
-  function CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar = "iso8601") {
+  function CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar2 = "iso8601") {
     const TemporalZonedDateTime = GetIntrinsic2("%Temporal.ZonedDateTime%");
     const result = ObjectCreate(TemporalZonedDateTime.prototype);
-    CreateTemporalZonedDateTimeSlots(result, epochNanoseconds, timeZone, calendar);
+    CreateTemporalZonedDateTimeSlots(result, epochNanoseconds, timeZone, calendar2);
     return result;
   }
   __name(CreateTemporalZonedDateTime, "CreateTemporalZonedDateTime");
@@ -2408,9 +2412,9 @@
     return Call(ArrayPrototypeFilter, CALENDAR_FIELD_KEYS, [(key) => fields[key] !== void 0]);
   }
   __name(CalendarFieldKeysPresent, "CalendarFieldKeysPresent");
-  function CalendarMergeFields(calendar, fields, additionalFields) {
+  function CalendarMergeFields(calendar2, fields, additionalFields) {
     const additionalKeys = CalendarFieldKeysPresent(additionalFields);
-    const overriddenKeys = calendarImplForID(calendar).fieldKeysToIgnore(additionalKeys);
+    const overriddenKeys = calendarImplForID(calendar2).fieldKeysToIgnore(additionalKeys);
     const merged = ObjectCreate(null);
     const fieldsKeys = CalendarFieldKeysPresent(fields);
     for (let ix = 0; ix < CALENDAR_FIELD_KEYS.length; ix++) {
@@ -2427,17 +2431,17 @@
     return merged;
   }
   __name(CalendarMergeFields, "CalendarMergeFields");
-  function CalendarDateAdd(calendar, isoDate, dateDuration, overflow) {
-    const result = calendarImplForID(calendar).dateAdd(isoDate, dateDuration, overflow);
+  function CalendarDateAdd(calendar2, isoDate, dateDuration, overflow) {
+    const result = calendarImplForID(calendar2).dateAdd(isoDate, dateDuration, overflow);
     RejectDateRange(result);
     return result;
   }
   __name(CalendarDateAdd, "CalendarDateAdd");
-  function CalendarDateUntil(calendar, isoDate, isoOtherDate, largestUnit) {
+  function CalendarDateUntil(calendar2, isoDate, isoOtherDate, largestUnit) {
     if (CompareISODate(isoDate, isoOtherDate) === 0) {
       return { years: 0, months: 0, weeks: 0, days: 0 };
     }
-    return calendarImplForID(calendar).dateUntil(isoDate, isoOtherDate, largestUnit);
+    return calendarImplForID(calendar2).dateUntil(isoDate, isoOtherDate, largestUnit);
   }
   __name(CalendarDateUntil, "CalendarDateUntil");
   function ToTemporalCalendarIdentifier(calendarLike) {
@@ -2449,45 +2453,45 @@
       return CanonicalizeCalendar(identifier);
     } catch {
     }
-    let calendar;
+    let calendar2;
     try {
-      ({ calendar } = ParseISODateTime(identifier));
+      ({ calendar: calendar2 } = ParseISODateTime(identifier));
     } catch {
       try {
-        ({ calendar } = ParseTemporalTimeString(identifier));
+        ({ calendar: calendar2 } = ParseTemporalTimeString(identifier));
       } catch {
         try {
-          ({ calendar } = ParseTemporalYearMonthString(identifier));
+          ({ calendar: calendar2 } = ParseTemporalYearMonthString(identifier));
         } catch {
-          ({ calendar } = ParseTemporalMonthDayString(identifier));
+          ({ calendar: calendar2 } = ParseTemporalMonthDayString(identifier));
         }
       }
     }
-    if (!calendar) calendar = "iso8601";
-    return CanonicalizeCalendar(calendar);
+    if (!calendar2) calendar2 = "iso8601";
+    return CanonicalizeCalendar(calendar2);
   }
   __name(ToTemporalCalendarIdentifier, "ToTemporalCalendarIdentifier");
   function GetTemporalCalendarIdentifierWithISODefault(item) {
     if (HasSlot(item, CALENDAR)) return GetSlot(item, CALENDAR);
-    const { calendar } = item;
-    if (calendar === void 0) return "iso8601";
-    return ToTemporalCalendarIdentifier(calendar);
+    const { calendar: calendar2 } = item;
+    if (calendar2 === void 0) return "iso8601";
+    return ToTemporalCalendarIdentifier(calendar2);
   }
   __name(GetTemporalCalendarIdentifierWithISODefault, "GetTemporalCalendarIdentifierWithISODefault");
   function CalendarEquals(one, two) {
     return CanonicalizeCalendar(one) === CanonicalizeCalendar(two);
   }
   __name(CalendarEquals, "CalendarEquals");
-  function CalendarDateFromFields(calendar, fields, overflow) {
-    const calendarImpl2 = calendarImplForID(calendar);
+  function CalendarDateFromFields(calendar2, fields, overflow) {
+    const calendarImpl2 = calendarImplForID(calendar2);
     calendarImpl2.resolveFields(fields, "date");
     const result = calendarImpl2.dateToISO(fields, overflow);
     RejectDateRange(result);
     return result;
   }
   __name(CalendarDateFromFields, "CalendarDateFromFields");
-  function CalendarYearMonthFromFields(calendar, fields, overflow) {
-    const calendarImpl2 = calendarImplForID(calendar);
+  function CalendarYearMonthFromFields(calendar2, fields, overflow) {
+    const calendarImpl2 = calendarImplForID(calendar2);
     calendarImpl2.resolveFields(fields, "year-month");
     fields.day = 1;
     const result = calendarImpl2.dateToISO(fields, overflow);
@@ -2495,8 +2499,8 @@
     return result;
   }
   __name(CalendarYearMonthFromFields, "CalendarYearMonthFromFields");
-  function CalendarMonthDayFromFields(calendar, fields, overflow) {
-    const calendarImpl2 = calendarImplForID(calendar);
+  function CalendarMonthDayFromFields(calendar2, fields, overflow) {
+    const calendarImpl2 = calendarImplForID(calendar2);
     calendarImpl2.resolveFields(fields, "month-day");
     const result = calendarImpl2.monthDayToISOReferenceDate(fields, overflow);
     RejectDateRange(result);
@@ -2761,8 +2765,8 @@
   __name(ISODateToString, "ISODateToString");
   function TemporalDateToString(date, showCalendar = "auto") {
     const dateString = ISODateToString(GetSlot(date, ISO_DATE));
-    const calendar = FormatCalendarAnnotation(GetSlot(date, CALENDAR), showCalendar);
-    return dateString + calendar;
+    const calendar2 = FormatCalendarAnnotation(GetSlot(date, CALENDAR), showCalendar);
+    return dateString + calendar2;
   }
   __name(TemporalDateToString, "TemporalDateToString");
   function TimeRecordToString({ hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond }, precision) {
@@ -2770,7 +2774,7 @@
     return FormatTimeString(hour2, minute2, second2, subSecondNanoseconds, precision);
   }
   __name(TimeRecordToString, "TimeRecordToString");
-  function ISODateTimeToString(isoDateTime, calendar, precision, showCalendar = "auto") {
+  function ISODateTimeToString(isoDateTime, calendar2, precision, showCalendar = "auto") {
     const {
       isoDate: { year, month, day },
       time: { hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond }
@@ -2780,7 +2784,7 @@
     const dayString = ISODateTimePartString(day);
     const subSecondNanoseconds = millisecond * 1e6 + microsecond * 1e3 + nanosecond;
     const timeString = FormatTimeString(hour2, minute2, second2, subSecondNanoseconds, precision);
-    const calendarString = FormatCalendarAnnotation(calendar, showCalendar);
+    const calendarString = FormatCalendarAnnotation(calendar2, showCalendar);
     return `${yearString}-${monthString}-${dayString}T${timeString}${calendarString}`;
   }
   __name(ISODateTimeToString, "ISODateTimeToString");
@@ -2789,12 +2793,12 @@
     const monthString = ISODateTimePartString(month);
     const dayString = ISODateTimePartString(day);
     let resultString = `${monthString}-${dayString}`;
-    const calendar = GetSlot(monthDay, CALENDAR);
-    if (showCalendar === "always" || showCalendar === "critical" || calendar !== "iso8601") {
+    const calendar2 = GetSlot(monthDay, CALENDAR);
+    if (showCalendar === "always" || showCalendar === "critical" || calendar2 !== "iso8601") {
       const yearString = ISOYearString(year);
       resultString = `${yearString}-${resultString}`;
     }
-    const calendarString = FormatCalendarAnnotation(calendar, showCalendar);
+    const calendarString = FormatCalendarAnnotation(calendar2, showCalendar);
     if (calendarString) resultString += calendarString;
     return resultString;
   }
@@ -2804,12 +2808,12 @@
     const yearString = ISOYearString(year);
     const monthString = ISODateTimePartString(month);
     let resultString = `${yearString}-${monthString}`;
-    const calendar = GetSlot(yearMonth, CALENDAR);
-    if (showCalendar === "always" || showCalendar === "critical" || calendar !== "iso8601") {
+    const calendar2 = GetSlot(yearMonth, CALENDAR);
+    if (showCalendar === "always" || showCalendar === "critical" || calendar2 !== "iso8601") {
       const dayString = ISODateTimePartString(day);
       resultString += `-${dayString}`;
     }
-    const calendarString = FormatCalendarAnnotation(calendar, showCalendar);
+    const calendarString = FormatCalendarAnnotation(calendar2, showCalendar);
     if (calendarString) resultString += calendarString;
     return resultString;
   }
@@ -3485,7 +3489,7 @@
     return CombineDateAndTimeDuration(ZeroDateDuration(), timeDuration);
   }
   __name(DifferenceEpochNanoseconds, "DifferenceEpochNanoseconds");
-  function DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar, largestUnit) {
+  function DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar2, largestUnit) {
     AssertISODateTimeWithinLimits(isoDateTime1);
     AssertISODateTimeWithinLimits(isoDateTime2);
     let timeDuration = DifferenceTime(isoDateTime1.time, isoDateTime2.time);
@@ -3497,7 +3501,7 @@
       timeDuration = timeDuration.add24HourDays(-timeSign);
     }
     const dateLargestUnit = LargerOfTwoTemporalUnits("day", largestUnit);
-    const dateDifference = CalendarDateUntil(calendar, isoDateTime1.isoDate, adjustedDate, dateLargestUnit);
+    const dateDifference = CalendarDateUntil(calendar2, isoDateTime1.isoDate, adjustedDate, dateLargestUnit);
     if (largestUnit !== dateLargestUnit) {
       timeDuration = timeDuration.add24HourDays(dateDifference.days);
       dateDifference.days = 0;
@@ -3505,7 +3509,7 @@
     return CombineDateAndTimeDuration(dateDifference, timeDuration);
   }
   __name(DifferenceISODateTime, "DifferenceISODateTime");
-  function DifferenceZonedDateTime(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar, largestUnit) {
+  function DifferenceZonedDateTime(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar2, largestUnit) {
     const nsDiff = epochNanosecondsTo.subtract(epochNanosecondsFrom);
     if (nsDiff.isZero()) return { date: ZeroDateDuration(), time: TimeDuration.ZERO };
     const sign2 = nsDiff.lt(0) ? 1 : -1;
@@ -3533,11 +3537,11 @@
     }
     assert(dayCorrection <= maxDayCorrection, `more than ${maxDayCorrection} day correction needed`);
     const dateLargestUnit = LargerOfTwoTemporalUnits("day", largestUnit);
-    const dateDifference = CalendarDateUntil(calendar, isoDtStart.isoDate, intermediateDateTime.isoDate, dateLargestUnit);
+    const dateDifference = CalendarDateUntil(calendar2, isoDtStart.isoDate, intermediateDateTime.isoDate, dateLargestUnit);
     return CombineDateAndTimeDuration(dateDifference, timeDuration);
   }
   __name(DifferenceZonedDateTime, "DifferenceZonedDateTime");
-  function ComputeNudgeWindow(sign2, duration2, originEpochNs, isoDateTime, timeZone, calendar, increment, unit, additionalShift) {
+  function ComputeNudgeWindow(sign2, duration2, originEpochNs, isoDateTime, timeZone, calendar2, increment, unit, additionalShift) {
     let r1, r2, startDuration, endDuration;
     switch (unit) {
       case "year": {
@@ -3558,9 +3562,9 @@
       }
       case "week": {
         const yearsMonths = AdjustDateDurationRecord(duration2.date, 0, 0);
-        const weeksStart = CalendarDateAdd(calendar, isoDateTime.isoDate, yearsMonths, "constrain");
+        const weeksStart = CalendarDateAdd(calendar2, isoDateTime.isoDate, yearsMonths, "constrain");
         const weeksEnd = AddDaysToISODate(weeksStart, duration2.date.days);
-        const untilResult = CalendarDateUntil(calendar, weeksStart, weeksEnd, "week");
+        const untilResult = CalendarDateUntil(calendar2, weeksStart, weeksEnd, "week");
         const weeks = RoundNumberToIncrement(duration2.date.weeks + untilResult.weeks, increment, "trunc");
         r1 = weeks;
         r2 = weeks + increment * sign2;
@@ -3585,17 +3589,17 @@
     if (DateDurationSign(startDuration) === 0) {
       startEpochNs = originEpochNs;
     } else {
-      const start = CalendarDateAdd(calendar, isoDateTime.isoDate, startDuration, "constrain");
+      const start = CalendarDateAdd(calendar2, isoDateTime.isoDate, startDuration, "constrain");
       const startDateTime = { isoDate: start, time: isoDateTime.time };
       startEpochNs = timeZone ? GetEpochNanosecondsFor(timeZone, startDateTime, "compatible") : GetUTCEpochNanoseconds(startDateTime);
     }
-    const end = CalendarDateAdd(calendar, isoDateTime.isoDate, endDuration, "constrain");
+    const end = CalendarDateAdd(calendar2, isoDateTime.isoDate, endDuration, "constrain");
     const endDateTime = { isoDate: end, time: isoDateTime.time };
     const endEpochNs = timeZone ? GetEpochNanosecondsFor(timeZone, endDateTime, "compatible") : GetUTCEpochNanoseconds(endDateTime);
     return { r1, r2, startEpochNs, endEpochNs, startDuration, endDuration };
   }
   __name(ComputeNudgeWindow, "ComputeNudgeWindow");
-  function NudgeToCalendarUnit(sign2, duration2, originEpochNs, destEpochNs, isoDateTime, timeZone, calendar, increment, unit, roundingMode) {
+  function NudgeToCalendarUnit(sign2, duration2, originEpochNs, destEpochNs, isoDateTime, timeZone, calendar2, increment, unit, roundingMode) {
     var didExpandCalendarUnit = false;
     let nudgeWindow = ComputeNudgeWindow(
       sign2,
@@ -3603,7 +3607,7 @@
       originEpochNs,
       isoDateTime,
       timeZone,
-      calendar,
+      calendar2,
       increment,
       unit,
       false
@@ -3617,7 +3621,7 @@
           originEpochNs,
           isoDateTime,
           timeZone,
-          calendar,
+          calendar2,
           increment,
           unit,
           true
@@ -3636,7 +3640,7 @@
           originEpochNs,
           isoDateTime,
           timeZone,
-          calendar,
+          calendar2,
           increment,
           unit,
           true
@@ -3672,8 +3676,8 @@
     return { nudgeResult, total };
   }
   __name(NudgeToCalendarUnit, "NudgeToCalendarUnit");
-  function NudgeToZonedTime(sign2, duration2, isoDateTime, timeZone, calendar, increment, unit, roundingMode) {
-    const start = CalendarDateAdd(calendar, isoDateTime.isoDate, duration2.date, "constrain");
+  function NudgeToZonedTime(sign2, duration2, isoDateTime, timeZone, calendar2, increment, unit, roundingMode) {
+    const start = CalendarDateAdd(calendar2, isoDateTime.isoDate, duration2.date, "constrain");
     const startDateTime = { isoDate: start, time: isoDateTime.time };
     const endDate = AddDaysToISODate(start, sign2);
     const endDateTime = { isoDate: endDate, time: isoDateTime.time };
@@ -3726,7 +3730,7 @@
     };
   }
   __name(NudgeToDayOrTime, "NudgeToDayOrTime");
-  function BubbleRelativeDuration(sign2, duration2, nudgedEpochNs, isoDateTime, timeZone, calendar, largestUnit, smallestUnit) {
+  function BubbleRelativeDuration(sign2, duration2, nudgedEpochNs, isoDateTime, timeZone, calendar2, largestUnit, smallestUnit) {
     if (smallestUnit === largestUnit) return duration2;
     const largestUnitIndex = Call(ArrayPrototypeIndexOf, UNITS_DESCENDING, [largestUnit]);
     const smallestUnitIndex = Call(ArrayPrototypeIndexOf, UNITS_DESCENDING, [smallestUnit]);
@@ -3755,7 +3759,7 @@
         default:
           assertNotReached();
       }
-      const end = CalendarDateAdd(calendar, isoDateTime.isoDate, endDuration, "constrain");
+      const end = CalendarDateAdd(calendar2, isoDateTime.isoDate, endDuration, "constrain");
       const endDateTime = { isoDate: end, time: isoDateTime.time };
       let endEpochNs;
       if (timeZone) {
@@ -3773,7 +3777,7 @@
     return duration2;
   }
   __name(BubbleRelativeDuration, "BubbleRelativeDuration");
-  function RoundRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime, timeZone, calendar, largestUnit, increment, smallestUnit, roundingMode) {
+  function RoundRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime, timeZone, calendar2, largestUnit, increment, smallestUnit, roundingMode) {
     const irregularLengthUnit = IsCalendarUnit(smallestUnit) || timeZone && smallestUnit === "day";
     const sign2 = InternalDurationSign(duration2) < 0 ? -1 : 1;
     let nudgeResult;
@@ -3785,7 +3789,7 @@
         destEpochNs,
         isoDateTime,
         timeZone,
-        calendar,
+        calendar2,
         increment,
         smallestUnit,
         roundingMode
@@ -3796,7 +3800,7 @@
         duration2,
         isoDateTime,
         timeZone,
-        calendar,
+        calendar2,
         increment,
         smallestUnit,
         roundingMode
@@ -3813,7 +3817,7 @@
         // The destEpochNs after expanding/contracting
         isoDateTime,
         timeZone,
-        calendar,
+        calendar2,
         largestUnit,
         // where to STOP bubbling
         LargerOfTwoTemporalUnits(smallestUnit, "day")
@@ -3823,7 +3827,7 @@
     return duration2;
   }
   __name(RoundRelativeDuration, "RoundRelativeDuration");
-  function TotalRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime, timeZone, calendar, unit) {
+  function TotalRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime, timeZone, calendar2, unit) {
     if (IsCalendarUnit(unit) || timeZone && unit === "day") {
       const sign2 = InternalDurationSign(duration2) < 0 ? -1 : 1;
       return NudgeToCalendarUnit(
@@ -3833,7 +3837,7 @@
         destEpochNs,
         isoDateTime,
         timeZone,
-        calendar,
+        calendar2,
         1,
         unit,
         "trunc"
@@ -3843,13 +3847,13 @@
     return TotalTimeDuration(timeDuration, unit);
   }
   __name(TotalRelativeDuration, "TotalRelativeDuration");
-  function DifferencePlainDateTimeWithRounding(isoDateTime1, isoDateTime2, calendar, largestUnit, roundingIncrement, smallestUnit, roundingMode) {
+  function DifferencePlainDateTimeWithRounding(isoDateTime1, isoDateTime2, calendar2, largestUnit, roundingIncrement, smallestUnit, roundingMode) {
     if (CompareISODateTime(isoDateTime1, isoDateTime2) == 0) {
       return { date: ZeroDateDuration(), time: TimeDuration.ZERO };
     }
     RejectDateTimeRange(isoDateTime1);
     RejectDateTimeRange(isoDateTime2);
-    const duration2 = DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar, largestUnit);
+    const duration2 = DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar2, largestUnit);
     if (smallestUnit === "nanosecond" && roundingIncrement === 1) return duration2;
     const originEpochNs = GetUTCEpochNanoseconds(isoDateTime1);
     const destEpochNs = GetUTCEpochNanoseconds(isoDateTime2);
@@ -3859,7 +3863,7 @@
       destEpochNs,
       isoDateTime1,
       null,
-      calendar,
+      calendar2,
       largestUnit,
       roundingIncrement,
       smallestUnit,
@@ -3867,22 +3871,22 @@
     );
   }
   __name(DifferencePlainDateTimeWithRounding, "DifferencePlainDateTimeWithRounding");
-  function DifferencePlainDateTimeWithTotal(isoDateTime1, isoDateTime2, calendar, unit) {
+  function DifferencePlainDateTimeWithTotal(isoDateTime1, isoDateTime2, calendar2, unit) {
     if (CompareISODateTime(isoDateTime1, isoDateTime2) == 0) return 0;
     RejectDateTimeRange(isoDateTime1);
     RejectDateTimeRange(isoDateTime2);
-    const duration2 = DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar, unit);
+    const duration2 = DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar2, unit);
     if (unit === "nanosecond") return duration2.time.totalNs.toJSNumber();
     const originEpochNs = GetUTCEpochNanoseconds(isoDateTime1);
     const destEpochNs = GetUTCEpochNanoseconds(isoDateTime2);
-    return TotalRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime1, null, calendar, unit);
+    return TotalRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime1, null, calendar2, unit);
   }
   __name(DifferencePlainDateTimeWithTotal, "DifferencePlainDateTimeWithTotal");
-  function DifferenceZonedDateTimeWithRounding(ns1, ns2, timeZone, calendar, largestUnit, roundingIncrement, smallestUnit, roundingMode) {
+  function DifferenceZonedDateTimeWithRounding(ns1, ns2, timeZone, calendar2, largestUnit, roundingIncrement, smallestUnit, roundingMode) {
     if (IsTimeUnit(largestUnit)) {
       return DifferenceEpochNanoseconds(ns1, ns2, roundingIncrement, smallestUnit, roundingMode);
     }
-    const duration2 = DifferenceZonedDateTime(ns1, ns2, timeZone, calendar, largestUnit);
+    const duration2 = DifferenceZonedDateTime(ns1, ns2, timeZone, calendar2, largestUnit);
     if (smallestUnit === "nanosecond" && roundingIncrement === 1) return duration2;
     const dateTime2 = GetISODateTimeFor(timeZone, ns1);
     return RoundRelativeDuration(
@@ -3891,7 +3895,7 @@
       ns2,
       dateTime2,
       timeZone,
-      calendar,
+      calendar2,
       largestUnit,
       roundingIncrement,
       smallestUnit,
@@ -3899,13 +3903,13 @@
     );
   }
   __name(DifferenceZonedDateTimeWithRounding, "DifferenceZonedDateTimeWithRounding");
-  function DifferenceZonedDateTimeWithTotal(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar, unit) {
+  function DifferenceZonedDateTimeWithTotal(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar2, unit) {
     if (IsTimeUnit(unit)) {
       return TotalTimeDuration(TimeDuration.fromEpochNsDiff(epochNanosecondsFrom, epochNanosecondsTo), unit);
     }
-    const duration2 = DifferenceZonedDateTime(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar, unit);
+    const duration2 = DifferenceZonedDateTime(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar2, unit);
     const dateTime2 = GetISODateTimeFor(timeZone, epochNanosecondsFrom);
-    return TotalRelativeDuration(duration2, epochNanosecondsFrom, epochNanosecondsTo, dateTime2, timeZone, calendar, unit);
+    return TotalRelativeDuration(duration2, epochNanosecondsFrom, epochNanosecondsTo, dateTime2, timeZone, calendar2, unit);
   }
   __name(DifferenceZonedDateTimeWithTotal, "DifferenceZonedDateTimeWithTotal");
   function GetDifferenceSettings(op, options, group, disallowed, fallbackSmallest, smallestLargestDefaultUnit) {
@@ -3973,10 +3977,10 @@
   __name(DifferenceTemporalInstant, "DifferenceTemporalInstant");
   function DifferenceTemporalPlainDate(operation, plainDate, other, options) {
     other = ToTemporalDate(other);
-    const calendar = GetSlot(plainDate, CALENDAR);
+    const calendar2 = GetSlot(plainDate, CALENDAR);
     const otherCalendar = GetSlot(other, CALENDAR);
-    if (!CalendarEquals(calendar, otherCalendar)) {
-      throw new RangeError2(`cannot compute difference between dates of ${calendar} and ${otherCalendar} calendars`);
+    if (!CalendarEquals(calendar2, otherCalendar)) {
+      throw new RangeError2(`cannot compute difference between dates of ${calendar2} and ${otherCalendar} calendars`);
     }
     const resolvedOptions2 = GetOptionsObject(options);
     const settings = GetDifferenceSettings(operation, resolvedOptions2, "date", [], "day", "day");
@@ -3984,7 +3988,7 @@
     const isoDate = GetSlot(plainDate, ISO_DATE);
     const isoOther = GetSlot(other, ISO_DATE);
     if (CompareISODate(isoDate, isoOther) === 0) return new Duration2();
-    const dateDifference = CalendarDateUntil(calendar, isoDate, isoOther, settings.largestUnit);
+    const dateDifference = CalendarDateUntil(calendar2, isoDate, isoOther, settings.largestUnit);
     let duration2 = { date: dateDifference, time: TimeDuration.ZERO };
     const roundingIsNoop = settings.smallestUnit === "day" && settings.roundingIncrement === 1;
     if (!roundingIsNoop) {
@@ -3998,7 +4002,7 @@
         destEpochNs,
         isoDateTime,
         null,
-        calendar,
+        calendar2,
         settings.largestUnit,
         settings.roundingIncrement,
         settings.smallestUnit,
@@ -4012,10 +4016,10 @@
   __name(DifferenceTemporalPlainDate, "DifferenceTemporalPlainDate");
   function DifferenceTemporalPlainDateTime(operation, plainDateTime, other, options) {
     other = ToTemporalDateTime(other);
-    const calendar = GetSlot(plainDateTime, CALENDAR);
+    const calendar2 = GetSlot(plainDateTime, CALENDAR);
     const otherCalendar = GetSlot(other, CALENDAR);
-    if (!CalendarEquals(calendar, otherCalendar)) {
-      throw new RangeError2(`cannot compute difference between dates of ${calendar} and ${otherCalendar} calendars`);
+    if (!CalendarEquals(calendar2, otherCalendar)) {
+      throw new RangeError2(`cannot compute difference between dates of ${calendar2} and ${otherCalendar} calendars`);
     }
     const resolvedOptions2 = GetOptionsObject(options);
     const settings = GetDifferenceSettings(operation, resolvedOptions2, "datetime", [], "nanosecond", "day");
@@ -4026,7 +4030,7 @@
     const duration2 = DifferencePlainDateTimeWithRounding(
       isoDateTime1,
       isoDateTime2,
-      calendar,
+      calendar2,
       settings.largestUnit,
       settings.roundingIncrement,
       settings.smallestUnit,
@@ -4056,10 +4060,10 @@
   __name(DifferenceTemporalPlainTime, "DifferenceTemporalPlainTime");
   function DifferenceTemporalPlainYearMonth(operation, yearMonth, other, options) {
     other = ToTemporalYearMonth(other);
-    const calendar = GetSlot(yearMonth, CALENDAR);
+    const calendar2 = GetSlot(yearMonth, CALENDAR);
     const otherCalendar = GetSlot(other, CALENDAR);
-    if (!CalendarEquals(calendar, otherCalendar)) {
-      throw new RangeError2(`cannot compute difference between months of ${calendar} and ${otherCalendar} calendars`);
+    if (!CalendarEquals(calendar2, otherCalendar)) {
+      throw new RangeError2(`cannot compute difference between months of ${calendar2} and ${otherCalendar} calendars`);
     }
     const resolvedOptions2 = GetOptionsObject(options);
     const settings = GetDifferenceSettings(operation, resolvedOptions2, "date", ["week", "day"], "month", "year");
@@ -4067,13 +4071,13 @@
     if (CompareISODate(GetSlot(yearMonth, ISO_DATE), GetSlot(other, ISO_DATE)) == 0) {
       return new Duration2();
     }
-    const thisFields = ISODateToFields(calendar, GetSlot(yearMonth, ISO_DATE), "year-month");
+    const thisFields = ISODateToFields(calendar2, GetSlot(yearMonth, ISO_DATE), "year-month");
     thisFields.day = 1;
-    const thisDate = CalendarDateFromFields(calendar, thisFields, "constrain");
-    const otherFields = ISODateToFields(calendar, GetSlot(other, ISO_DATE), "year-month");
+    const thisDate = CalendarDateFromFields(calendar2, thisFields, "constrain");
+    const otherFields = ISODateToFields(calendar2, GetSlot(other, ISO_DATE), "year-month");
     otherFields.day = 1;
-    const otherDate = CalendarDateFromFields(calendar, otherFields, "constrain");
-    const dateDifference = CalendarDateUntil(calendar, thisDate, otherDate, settings.largestUnit);
+    const otherDate = CalendarDateFromFields(calendar2, otherFields, "constrain");
+    const dateDifference = CalendarDateUntil(calendar2, thisDate, otherDate, settings.largestUnit);
     let duration2 = { date: AdjustDateDurationRecord(dateDifference, 0, 0), time: TimeDuration.ZERO };
     if (settings.smallestUnit !== "month" || settings.roundingIncrement !== 1) {
       const isoDateTime = { isoDate: thisDate, time: MidnightTimeRecord() };
@@ -4086,7 +4090,7 @@
         destEpochNs,
         isoDateTime,
         null,
-        calendar,
+        calendar2,
         settings.largestUnit,
         settings.roundingIncrement,
         settings.smallestUnit,
@@ -4100,10 +4104,10 @@
   __name(DifferenceTemporalPlainYearMonth, "DifferenceTemporalPlainYearMonth");
   function DifferenceTemporalZonedDateTime(operation, zonedDateTime, other, options) {
     other = ToTemporalZonedDateTime(other);
-    const calendar = GetSlot(zonedDateTime, CALENDAR);
+    const calendar2 = GetSlot(zonedDateTime, CALENDAR);
     const otherCalendar = GetSlot(other, CALENDAR);
-    if (!CalendarEquals(calendar, otherCalendar)) {
-      throw new RangeError2(`cannot compute difference between dates of ${calendar} and ${otherCalendar} calendars`);
+    if (!CalendarEquals(calendar2, otherCalendar)) {
+      throw new RangeError2(`cannot compute difference between dates of ${calendar2} and ${otherCalendar} calendars`);
     }
     const resolvedOptions2 = GetOptionsObject(options);
     const settings = GetDifferenceSettings(operation, resolvedOptions2, "datetime", [], "nanosecond", "hour");
@@ -4132,7 +4136,7 @@
         ns1,
         ns2,
         timeZone,
-        calendar,
+        calendar2,
         settings.largestUnit,
         settings.roundingIncrement,
         settings.smallestUnit,
@@ -4163,10 +4167,10 @@
     return result;
   }
   __name(AddInstant, "AddInstant");
-  function AddZonedDateTime(epochNs, timeZone, calendar, duration2, overflow = "constrain") {
+  function AddZonedDateTime(epochNs, timeZone, calendar2, duration2, overflow = "constrain") {
     if (DateDurationSign(duration2.date) === 0) return AddInstant(epochNs, duration2.time);
     const dt = GetISODateTimeFor(timeZone, epochNs);
-    const addedDate = CalendarDateAdd(calendar, dt.isoDate, duration2.date, overflow);
+    const addedDate = CalendarDateAdd(calendar2, dt.isoDate, duration2.date, overflow);
     const dtIntermediate = { isoDate: addedDate, time: dt.time };
     const intermediateNs = GetEpochNanosecondsFor(timeZone, dtIntermediate, "compatible");
     return AddInstant(intermediateNs, duration2.time);
@@ -4205,14 +4209,14 @@
   }
   __name(AddDurationToInstant, "AddDurationToInstant");
   function AddDurationToDate(operation, plainDate, durationLike, options) {
-    const calendar = GetSlot(plainDate, CALENDAR);
+    const calendar2 = GetSlot(plainDate, CALENDAR);
     let duration2 = ToTemporalDuration(durationLike);
     if (operation === "subtract") duration2 = CreateNegatedTemporalDuration(duration2);
     const dateDuration = ToDateDurationRecordWithoutTime(duration2);
     const resolvedOptions2 = GetOptionsObject(options);
     const overflow = GetTemporalOverflowOption(resolvedOptions2);
-    const addedDate = CalendarDateAdd(calendar, GetSlot(plainDate, ISO_DATE), dateDuration, overflow);
-    return CreateTemporalDate(addedDate, calendar);
+    const addedDate = CalendarDateAdd(calendar2, GetSlot(plainDate, ISO_DATE), dateDuration, overflow);
+    return CreateTemporalDate(addedDate, calendar2);
   }
   __name(AddDurationToDate, "AddDurationToDate");
   function AddDurationToDateTime(operation, dateTime2, durationLike, options) {
@@ -4220,14 +4224,14 @@
     if (operation === "subtract") duration2 = CreateNegatedTemporalDuration(duration2);
     const resolvedOptions2 = GetOptionsObject(options);
     const overflow = GetTemporalOverflowOption(resolvedOptions2);
-    const calendar = GetSlot(dateTime2, CALENDAR);
+    const calendar2 = GetSlot(dateTime2, CALENDAR);
     const internalDuration = ToInternalDurationRecordWith24HourDays(duration2);
     const isoDateTime = GetSlot(dateTime2, ISO_DATE_TIME);
     const timeResult = AddTime(isoDateTime.time, internalDuration.time);
     const dateDuration = AdjustDateDurationRecord(internalDuration.date, timeResult.deltaDays);
     RejectDuration(dateDuration.years, dateDuration.months, dateDuration.weeks, dateDuration.days, 0, 0, 0, 0, 0, 0);
-    const addedDate = CalendarDateAdd(calendar, isoDateTime.isoDate, dateDuration, overflow);
-    return CreateTemporalDateTime({ isoDate: addedDate, time: timeResult }, calendar);
+    const addedDate = CalendarDateAdd(calendar2, isoDateTime.isoDate, dateDuration, overflow);
+    return CreateTemporalDateTime({ isoDate: addedDate, time: timeResult }, calendar2);
   }
   __name(AddDurationToDateTime, "AddDurationToDateTime");
   function AddDurationToTime(operation, temporalTime, durationLike) {
@@ -4252,14 +4256,14 @@
     if (durationToAdd.weeks !== 0 || durationToAdd.days !== 0 || !internalDuration.time.isZero()) {
       throw new RangeError2("only years and months can be added to Temporal.PlainYearMonth");
     }
-    const calendar = GetSlot(yearMonth, CALENDAR);
-    const fields = ISODateToFields(calendar, GetSlot(yearMonth, ISO_DATE), "year-month");
+    const calendar2 = GetSlot(yearMonth, CALENDAR);
+    const fields = ISODateToFields(calendar2, GetSlot(yearMonth, ISO_DATE), "year-month");
     fields.day = 1;
-    const date = CalendarDateFromFields(calendar, fields, "constrain");
-    const addedDate = CalendarDateAdd(calendar, date, durationToAdd, overflow);
-    const addedDateFields = ISODateToFields(calendar, addedDate, "year-month");
-    const isoDate = CalendarYearMonthFromFields(calendar, addedDateFields, overflow);
-    return CreateTemporalYearMonth(isoDate, calendar);
+    const date = CalendarDateFromFields(calendar2, fields, "constrain");
+    const addedDate = CalendarDateAdd(calendar2, date, durationToAdd, overflow);
+    const addedDateFields = ISODateToFields(calendar2, addedDate, "year-month");
+    const isoDate = CalendarYearMonthFromFields(calendar2, addedDateFields, overflow);
+    return CreateTemporalYearMonth(isoDate, calendar2);
   }
   __name(AddDurationToYearMonth, "AddDurationToYearMonth");
   function AddDurationToZonedDateTime(operation, zonedDateTime, durationLike, options) {
@@ -4268,16 +4272,16 @@
     const resolvedOptions2 = GetOptionsObject(options);
     const overflow = GetTemporalOverflowOption(resolvedOptions2);
     const timeZone = GetSlot(zonedDateTime, TIME_ZONE);
-    const calendar = GetSlot(zonedDateTime, CALENDAR);
+    const calendar2 = GetSlot(zonedDateTime, CALENDAR);
     const internalDuration = ToInternalDurationRecord(duration2);
     const epochNanoseconds = AddZonedDateTime(
       GetSlot(zonedDateTime, EPOCHNANOSECONDS),
       timeZone,
-      calendar,
+      calendar2,
       internalDuration,
       overflow
     );
-    return CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar);
+    return CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar2);
   }
   __name(AddDurationToZonedDateTime, "AddDurationToZonedDateTime");
   function RoundNumberToIncrement(quantity, increment, mode) {
@@ -4517,9 +4521,9 @@
   __name(arrayFromSet, "arrayFromSet");
   function calendarDateWeekOfYear(id, isoDate) {
     if (id !== "iso8601") return { week: void 0, year: void 0 };
-    const calendar = impl[id];
+    const calendar2 = impl[id];
     let yow = isoDate.year;
-    const { dayOfWeek, dayOfYear, daysInYear } = calendar.isoToDate(isoDate, {
+    const { dayOfWeek, dayOfYear, daysInYear } = calendar2.isoToDate(isoDate, {
       dayOfWeek: true,
       dayOfYear: true,
       daysInYear: true
@@ -4533,7 +4537,7 @@
       ++woy;
     }
     if (woy == 0) {
-      const prevYearCalendar = calendar.isoToDate(calendar.dateAdd(isoDate, { years: -1 }, "constrain"), {
+      const prevYearCalendar = calendar2.isoToDate(calendar2.dateAdd(isoDate, { years: -1 }, "constrain"), {
         daysInYear: true
       });
       var prevDoy = dayOfYear + prevYearCalendar.daysInYear;
@@ -4711,58 +4715,24 @@
       cycleInfo: { years: 19, months: 19 * 12 + 7 }
     }
   };
-  var calendarMinYear = {
-    buddhist: -271278,
-    chinese: -271821,
-    coptic: -272099,
-    dangi: -271821,
-    ethioaa: -266323,
-    ethiopic: -271823,
-    gregory: -271821,
-    hebrew: -268058,
-    indian: -271899,
-    "islamic-civil": -280804,
-    "islamic-tbla": -280804,
-    "islamic-umalqura": -280804,
-    japanese: -271821,
-    persian: -272442,
-    roc: -273732
-  };
-  var calendarMaxYear = {
-    buddhist: 276303,
-    chinese: 275760,
-    coptic: 275471,
-    dangi: 275760,
-    ethioaa: 281247,
-    ethiopic: 275747,
-    gregory: 275760,
-    hebrew: 279517,
-    indian: 275682,
-    "islamic-civil": 283583,
-    "islamic-tbla": 283583,
-    "islamic-umalqura": 283583,
-    japanese: 275760,
-    persian: 275139,
-    roc: 273849
-  };
-  function IsValidMonthCodeForCalendar(calendar, monthCode) {
+  function IsValidMonthCodeForCalendar(calendar2, monthCode) {
     const { monthNumber, isLeapMonth } = ParseMonthCode(monthCode);
     if (!isLeapMonth && monthNumber >= 1 && monthNumber <= 12) return true;
-    if (!ObjectHasOwn(monthCodeInfo, calendar)) return false;
-    return Call(ArrayPrototypeIncludes, monthCodeInfo[calendar].additionalMonths, [monthCode]);
+    if (!ObjectHasOwn(monthCodeInfo, calendar2)) return false;
+    return Call(ArrayPrototypeIncludes, monthCodeInfo[calendar2].additionalMonths, [monthCode]);
   }
   __name(IsValidMonthCodeForCalendar, "IsValidMonthCodeForCalendar");
-  function resolveNonLunisolarMonth(calendarDate, calendar, overflow = void 0) {
+  function resolveNonLunisolarMonth(calendarDate, calendar2, overflow = void 0) {
     let { month, monthCode } = calendarDate;
     if (monthCode === void 0) {
       if (month === void 0) throw new TypeError2("Either month or monthCode are required");
-      const monthsPerYear = 12 + (ObjectHasOwn(monthCodeInfo, calendar) ? monthCodeInfo[calendar].additionalMonths.length : 0);
+      const monthsPerYear = 12 + (ObjectHasOwn(monthCodeInfo, calendar2) ? monthCodeInfo[calendar2].additionalMonths.length : 0);
       if (overflow === "reject") RejectToRange(month, 1, monthsPerYear);
       if (overflow === "constrain") month = ConstrainToRange(month, 1, monthsPerYear);
       monthCode = CreateMonthCode(month, false);
     } else {
-      if (!IsValidMonthCodeForCalendar(calendar, monthCode)) {
-        throw new RangeError2(`Invalid monthCode: ${monthCode} does not exist in calendar ${calendar}`);
+      if (!IsValidMonthCodeForCalendar(calendar2, monthCode)) {
+        throw new RangeError2(`Invalid monthCode: ${monthCode} does not exist in calendar ${calendar2}`);
       }
       const { monthNumber } = ParseMonthCode(monthCode);
       if (month !== void 0 && month !== monthNumber) {
@@ -4836,12 +4806,12 @@
       broc: { aliases: ["before-roc", "minguo-qian"] }
     })
   };
-  function CalendarSupportsEra(calendar) {
-    return ObjectHasOwn(eraInfoEntries, calendar);
+  function CalendarSupportsEra(calendar2) {
+    return ObjectHasOwn(eraInfoEntries, calendar2);
   }
   __name(CalendarSupportsEra, "CalendarSupportsEra");
-  function CanonicalizeEraInCalendar(calendar, era) {
-    const entries = eraInfoEntries[calendar];
+  function CanonicalizeEraInCalendar(calendar2, era) {
+    const entries = eraInfoEntries[calendar2];
     for (let ix = 0; ix < entries.length; ix++) {
       const canonicalName = entries[ix][0];
       if (era === canonicalName) return era;
@@ -4851,1555 +4821,316 @@
     return void 0;
   }
   __name(CanonicalizeEraInCalendar, "CanonicalizeEraInCalendar");
-  var OneObjectCache = class _OneObjectCache {
-    static {
-      __name(this, "OneObjectCache");
-    }
-    constructor(id, cacheToClone = void 0) {
-      this.id = id;
-      this.map = new Map2();
-      this.calls = 0;
-      this.now = now();
-      this.hits = 0;
-      this.misses = 0;
-      if (cacheToClone !== void 0) {
-        assert(cacheToClone.id === this.id, "should not clone cache from a different calendar");
-        let i = 0;
-        const entriesIterator = Call(MapPrototypeEntries, cacheToClone.map, []);
-        for (; ; ) {
-          const iterResult = Call(MapIteratorPrototypeNext, entriesIterator, []);
-          if (iterResult.done) break;
-          if (++i > _OneObjectCache.MAX_CACHE_ENTRIES) break;
-          Call(MapPrototypeSet, this.map, iterResult.value);
-        }
-      }
-    }
-    get(key) {
-      const result = Call(MapPrototypeGet, this.map, [key]);
-      if (result) {
-        this.hits++;
-        this.report();
-      }
-      this.calls++;
-      return result;
-    }
-    set(key, value) {
-      Call(MapPrototypeSet, this.map, [key, value]);
-      this.misses++;
-      this.report();
-    }
-    report() {
-    }
-    setObject(obj) {
-      if (Call(WeakMapPrototypeGet, _OneObjectCache.objectMap, [obj])) throw new RangeError2("object already cached");
-      Call(WeakMapPrototypeSet, _OneObjectCache.objectMap, [obj, this]);
-      this.report();
-    }
-    // Cache keys are int32
-    // int32 msb fedcba9876543210fedcba9876543210 lsb
-    //           uyyyyyyyyyyyyyyyyyyyymmmmdddddff
-    // u = unused (1 bit)
-    // y = year + 280804 (20 bits; max is 564387)
-    // m = month (4 bits; max is 13)
-    // d = day (5 bits; max is 31)
-    // f = flags (indicates type of key, and overflow for calendar-to-ISO type)
-    //     00 = Chinese/Dangi month list
-    //     01 = ISO-to-calendar
-    //     10 = calendar-to-ISO, overflow constrain
-    //     11 = calendar-to-ISO, overflow reject
-    static privKey(year, month, day, flags) {
-      const unsignedYear = year + 280804;
-      return unsignedYear << 11 | month << 7 | day << 2 | flags;
-    }
-    static generateCalendarToISOKey({ year, month, day }, overflow) {
-      const flags = overflow === "constrain" ? 2 : 3;
-      return this.privKey(year, month, day, flags);
-    }
-    static generateISOToCalendarKey({ year, month, day }) {
-      return this.privKey(year, month, day, 1);
-    }
-    static generateMonthListKey(year) {
-      return this.privKey(year, 0, 0, 0);
-    }
-  };
-  OneObjectCache.objectMap = new WeakMap();
-  OneObjectCache.MAX_CACHE_ENTRIES = 1e3;
-  OneObjectCache.getCacheForObject = function(id, obj) {
-    let cache = Call(WeakMapPrototypeGet, OneObjectCache.objectMap, [obj]);
-    if (!cache) {
-      cache = new OneObjectCache(id);
-      Call(WeakMapPrototypeSet, OneObjectCache.objectMap, [obj, cache]);
-    }
-    return cache;
-  };
-  function toUtcIsoDateString(isoYear, isoMonth, isoDay) {
-    const yearString = ISOYearString(isoYear);
-    const monthString = ISODateTimePartString(isoMonth);
-    const dayString = ISODateTimePartString(isoDay);
-    return `${yearString}-${monthString}-${dayString}T00:00Z`;
+  var ERA_NAMES = [
+    "ce",
+    "bce",
+    "be",
+    "am",
+    "aa",
+    "shaka",
+    "ap",
+    "ah",
+    "bh",
+    "roc",
+    "broc",
+    "meiji",
+    "taisho",
+    "showa",
+    "heisei",
+    "reiwa"
+  ];
+  var UNIT_CODES = { year: 0, month: 1, week: 2, day: 3 };
+  function isoFromEpochDays(epochDays) {
+    const z = epochDays + 719468;
+    const era = MathFloor(z / 146097);
+    const doe = z - era * 146097;
+    const yoe = MathFloor((doe - MathFloor(doe / 1460) + MathFloor(doe / 36524) - MathFloor(doe / 146096)) / 365);
+    const doy = doe - (365 * yoe + MathFloor(yoe / 4) - MathFloor(yoe / 100));
+    const mp = MathFloor((5 * doy + 2) / 153);
+    const day = doy - MathFloor((153 * mp + 2) / 5) + 1;
+    const month = mp < 10 ? mp + 3 : mp - 9;
+    const year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+    return { year, month, day };
   }
-  __name(toUtcIsoDateString, "toUtcIsoDateString");
-  function simpleDateDiff(one, two) {
-    return {
-      years: one.year - two.year,
-      months: one.month - two.month,
-      days: one.day - two.day
+  __name(isoFromEpochDays, "isoFromEpochDays");
+  function epochDaysOf(isoDate) {
+    return ISODateToEpochDays(isoDate.year, isoDate.month, isoDate.day);
+  }
+  __name(epochDaysOf, "epochDaysOf");
+  function nativeFailure(result, what) {
+    if (result === "month") return new RangeError2(`${what}: month out of range`);
+    if (result === "day") return new RangeError2(`${what}: day out of range`);
+    return new RangeError2(`${what}: date outside the supported range`);
+  }
+  __name(nativeFailure, "nativeFailure");
+  function nativeDays(result, what) {
+    if (typeof result !== "number") throw nativeFailure(result, what);
+    return result;
+  }
+  __name(nativeDays, "nativeDays");
+  var nativeDateCache = new Map2();
+  var nativeDateCacheSize = 0;
+  function nativeDate(kind, epochDays) {
+    const key = kind * 1e9 + epochDays;
+    let date = Call(MapPrototypeGet, nativeDateCache, [key]);
+    if (date !== void 0) return date;
+    const result = calendar("calDate", kind, epochDays);
+    if (typeof result !== "string" || result === "month" || result === "day" || result === "range") {
+      throw nativeFailure(result, "date");
+    }
+    const p = Call(StringPrototypeSplit, result, [","]);
+    const era = +p[5];
+    date = {
+      year: +p[0],
+      month: +p[1],
+      monthNumber: +p[2],
+      leap: p[3] === "1",
+      day: +p[4],
+      era: era < 0 ? void 0 : ERA_NAMES[era],
+      eraYear: era < 0 ? void 0 : +p[6],
+      dayOfYear: +p[7],
+      daysInMonth: +p[8],
+      daysInYear: +p[9],
+      monthsInYear: +p[10],
+      inLeapYear: p[11] === "1"
     };
-  }
-  __name(simpleDateDiff, "simpleDateDiff");
-  function clampISODate(iso) {
-    const cmp = compareISODateToLegacyDateRange(iso);
-    if (cmp < 0) return { year: -271821, month: 4, day: 19 };
-    if (cmp > 0) return { year: 275760, month: 9, day: 13 };
-    return iso;
-  }
-  __name(clampISODate, "clampISODate");
-  function compareISODateToLegacyDateRange(isoDate) {
-    const { year, month, day } = isoDate;
-    if (year < -271821 || year === -271821 && (month < 4 || month === 4 && day < 19)) return -1;
-    if (year > 275760 || year === 275760 && (month > 9 || month === 9 && day > 13)) return 1;
-    return 0;
-  }
-  __name(compareISODateToLegacyDateRange, "compareISODateToLegacyDateRange");
-  function makeShiftedIsoToCalendarDate(cycleYears) {
-    return /* @__PURE__ */ __name(function isoToCalendarDate(isoDate, cache) {
-      if (compareISODateToLegacyDateRange(isoDate) === 0) {
-        return nonIsoHelperBase.isoToCalendarDate.call(this, isoDate, cache);
-      }
-      const offset2 = MathRound((isoDate.year - 2e3) / cycleYears) * cycleYears;
-      const safeIsoDate = { ...isoDate, year: isoDate.year - offset2 };
-      const result = nonIsoHelperBase.isoToCalendarDate.call(this, safeIsoDate, cache);
-      const adjusted = { ...result, year: result.year + offset2 };
-      if (adjusted.eraYear !== void 0) adjusted.eraYear += offset2;
-      const key = OneObjectCache.generateISOToCalendarKey(isoDate);
-      cache.set(key, adjusted);
-      Call(
-        ArrayPrototypeForEach,
-        ["constrain", "reject"],
-        [
-          (overflow) => {
-            cache.set(OneObjectCache.generateCalendarToISOKey(adjusted, overflow), isoDate);
-          }
-        ]
-      );
-      return adjusted;
-    }, "isoToCalendarDate");
-  }
-  __name(makeShiftedIsoToCalendarDate, "makeShiftedIsoToCalendarDate");
-  function makeDayShiftedIsoToCalendarDate(cycleDays, cycleYears) {
-    return /* @__PURE__ */ __name(function isoToCalendarDate(isoDate, cache) {
-      if (compareISODateToLegacyDateRange(isoDate) === 0) {
-        return nonIsoHelperBase.isoToCalendarDate.call(this, isoDate, cache);
-      }
-      const direction = isoDate.year > 0 ? 1 : -1;
-      const approxDaysBeyond = MathAbs(isoDate.year - direction * 2e3) * 365;
-      let numCycles = MathMax(1, MathFloor(approxDaysBeyond / cycleDays));
-      let safeIsoDate = AddDaysToISODate(isoDate, -numCycles * cycleDays * direction);
-      assert(compareISODateToLegacyDateRange(safeIsoDate) === 0, "numCycles calculation should be correct");
-      const yearShift = numCycles * cycleYears * direction;
-      const result = nonIsoHelperBase.isoToCalendarDate.call(this, safeIsoDate, cache);
-      const adjusted = { ...result, year: result.year + yearShift };
-      if (adjusted.eraYear !== void 0) adjusted.eraYear += yearShift;
-      const key = OneObjectCache.generateISOToCalendarKey(isoDate);
-      cache.set(key, adjusted);
-      Call(
-        ArrayPrototypeForEach,
-        ["constrain", "reject"],
-        [
-          (overflow) => {
-            cache.set(OneObjectCache.generateCalendarToISOKey(adjusted, overflow), isoDate);
-          }
-        ]
-      );
-      return adjusted;
-    }, "isoToCalendarDate");
-  }
-  __name(makeDayShiftedIsoToCalendarDate, "makeDayShiftedIsoToCalendarDate");
-  var nonIsoHelperBase = {
-    // The properties and methods below here should be the same for all lunar/lunisolar calendars.
-    getFormatter() {
-      if (typeof this.formatter === "undefined") {
-        this.formatter = new IntlDateTimeFormat(`en-US-u-ca-${this.id}`, {
-          day: "numeric",
-          month: "numeric",
-          year: "numeric",
-          era: "short",
-          timeZone: "UTC"
-        });
-      }
-      return this.formatter;
-    },
-    getCalendarParts(isoString) {
-      let dateTimeFormat = this.getFormatter();
-      let legacyDate = new Date(isoString);
-      if (isoString === "-271821-04-19T00:00Z") {
-        const options = dateTimeFormat.resolvedOptions();
-        dateTimeFormat = new IntlDateTimeFormat(options.locale, { ...options, timeZone: "Etc/GMT+1" });
-        legacyDate = new Date("-271821-04-20T00:00Z");
-      }
-      try {
-        return Call(IntlDateTimeFormatPrototypeFormatToParts, dateTimeFormat, [legacyDate]);
-      } catch (e) {
-        if (e instanceof RangeError2) throw new RangeError2(`Invalid ISO date: ${isoString}`);
-        throw e;
-      }
-    },
-    isoToCalendarDate(isoDate, cache) {
-      const { year: isoYear, month: isoMonth, day: isoDay } = isoDate;
-      const key = OneObjectCache.generateISOToCalendarKey(isoDate);
-      const cached = cache.get(key);
-      if (cached) return cached;
-      const isoString = toUtcIsoDateString(isoYear, isoMonth, isoDay);
-      const parts = this.getCalendarParts(isoString);
-      const hasEra = CalendarSupportsEra(this.id);
-      const result = {};
-      for (let i = 0; i < parts.length; i++) {
-        let { type, value } = parts[i];
-        if (type === "year" || type === "relatedYear") {
-          if (hasEra) {
-            result.eraYear = +value;
-          } else {
-            result.year = +value;
-          }
-        }
-        if (type === "month") {
-          const matches = Call(RegExpPrototypeExec, /^(?:Mo)?([0-9]*)(.*?)$/, [value]);
-          if (!matches || matches.length != 3 || !matches[1] && !matches[2]) {
-            throw new RangeError2(`Unexpected month: ${value}`);
-          }
-          result.month = matches[1] ? +matches[1] : 1;
-          if (result.month < 1) {
-            throw new RangeError2(
-              `Invalid month ${value} from ${isoString}[u-ca-${this.id}] (probably due to https://bugs.chromium.org/p/v8/issues/detail?id=10527)`
-            );
-          }
-          if (result.month > 13) {
-            throw new RangeError2(
-              `Invalid month ${value} from ${isoString}[u-ca-${this.id}] (probably due to https://bugs.chromium.org/p/v8/issues/detail?id=10529)`
-            );
-          }
-          if (matches[2]) result.monthExtra = matches[2];
-        }
-        if (type === "day") result.day = +value;
-        if (hasEra && type === "era" && value != null && value !== "") {
-          value = Call(StringPrototypeSplit, value, [" ("])[0];
-          value = Call(StringPrototypeNormalize, value, ["NFD"]);
-          value = Call(StringPrototypeReplace, value, [/[^-0-9 \p{L}]/gu, ""]);
-          value = Call(StringPrototypeReplace, value, [/ /g, "-"]);
-          value = Call(StringPrototypeToLowerCase, value, []);
-          result.era = value;
-        }
-      }
-      if (hasEra && !result.era) {
-        if (this.id !== "coptic") {
-          throw new RangeError2(`Intl.DateTimeFormat.formatToParts lacks era in ${this.id} calendar.`);
-        }
-        result.era = "era0";
-      }
-      if (hasEra && result.eraYear === void 0) {
-        throw new RangeError2(
-          `Intl.DateTimeFormat.formatToParts lacks relatedYear in ${this.id} calendar. Try Node 14+ or modern browsers.`
-        );
-      }
-      if (hasEra) {
-        const replacement = Call(ArrayPrototypeFind, this.eras, [(e) => result.era === e.genericName]);
-        if (replacement) result.era = replacement.code;
-      }
-      if (this.reviseIntlEra) {
-        const { era, eraYear } = this.reviseIntlEra(result, isoDate);
-        result.era = era;
-        result.eraYear = eraYear;
-      }
-      if (this.checkIcuBugs) this.checkIcuBugs(isoDate);
-      const calendarDate = this.adjustCalendarDate(result, cache, "constrain", true);
-      assert(calendarDate.year !== void 0, `Missing year converting ${JSONStringify(isoDate)}`);
-      assert(calendarDate.month !== void 0, `Missing month converting ${JSONStringify(isoDate)}`);
-      assert(calendarDate.day !== void 0, `Missing day converting ${JSONStringify(isoDate)}`);
-      cache.set(key, calendarDate);
-      const cacheReverse = /* @__PURE__ */ __name((overflow) => {
-        const keyReverse = OneObjectCache.generateCalendarToISOKey(calendarDate, overflow);
-        cache.set(keyReverse, isoDate);
-      }, "cacheReverse");
-      Call(ArrayPrototypeForEach, ["constrain", "reject"], [cacheReverse]);
-      return calendarDate;
-    },
-    validateCalendarDate(calendarDate) {
-      const { month, year, day, eraYear, monthCode, monthExtra } = calendarDate;
-      if (monthExtra !== void 0) throw new RangeError2("Unexpected `monthExtra` value");
-      if (year === void 0 && eraYear === void 0) throw new TypeError2("year or eraYear is required");
-      if (month === void 0 && monthCode === void 0) throw new TypeError2("month or monthCode is required");
-      if (day === void 0) throw new RangeError2("Missing day");
-      if (monthCode !== void 0) {
-        assert(typeof monthCode === "string", `monthCode must be a string, not ${typeof monthCode}`);
-        const { monthNumber } = ParseMonthCode(monthCode);
-        if (monthNumber < 1 || monthNumber > 13) throw new RangeError2(`Invalid monthCode: ${monthCode}`);
-      }
-      if (CalendarSupportsEra(this.id)) {
-        if (calendarDate["era"] === void 0 !== (calendarDate["eraYear"] === void 0)) {
-          throw new TypeError2("properties era and eraYear must be provided together");
-        }
-      }
-    },
-    /** Private helper function */
-    eraFromYear(calendarDate) {
-      const { year } = calendarDate;
-      let eraYear;
-      const ix = Call(ArrayPrototypeFindIndex, this.eras, [
-        (e, i) => {
-          if (i === this.eras.length - 1) {
-            if (e.skip) {
-              e = this.eras[i - 1];
-            }
-            if (e.reverseOf) {
-              assert(year <= 0, "year must not be positive in eraFromYear");
-              eraYear = e.anchorEpoch.year - year;
-              return true;
-            }
-            eraYear = year - e.anchorEpoch.year + e.startingYear;
-            return true;
-          }
-          const comparison = nonIsoHelperBase.compareCalendarDates(calendarDate, e.anchorEpoch);
-          if (comparison >= 0) {
-            eraYear = year - e.anchorEpoch.year + e.startingYear;
-            return true;
-          }
-          return false;
-        }
-      ]);
-      assert(ix >= 0, `Year ${year} was not matched by any era`);
-      let matchingEra = this.eras[ix];
-      if (matchingEra.skip) matchingEra = this.eras[ix - 1];
-      return { eraYear, era: matchingEra.code };
-    },
-    /** Fill in missing parts of the (year, era, eraYear) tuple */
-    completeEraYear(calendarDate) {
-      let { year, eraYear, era } = calendarDate;
-      if (year !== void 0) {
-        const matchData = this.eraFromYear(calendarDate);
-        ({ eraYear, era } = matchData);
-        if (calendarDate.era !== void 0 && CanonicalizeEraInCalendar(this.id, calendarDate.era) !== era) {
-          throw new RangeError2(`Input era ${calendarDate.era} doesn't match calculated value ${era}`);
-        }
-        if (calendarDate.eraYear !== void 0 && calendarDate.eraYear !== eraYear) {
-          throw new RangeError2(`Input eraYear ${calendarDate.eraYear} doesn't match calculated value ${eraYear}`);
-        }
-      } else if (eraYear !== void 0) {
-        const canonicalName = CanonicalizeEraInCalendar(this.id, era);
-        const matchingEra = Call(ArrayPrototypeFind, this.eras, [({ code }) => code === canonicalName]);
-        if (!matchingEra) throw new RangeError2(`Era ${era} (ISO year ${eraYear}) was not matched by any era`);
-        if (matchingEra.reverseOf) {
-          year = matchingEra.anchorEpoch.year - eraYear;
-        } else {
-          year = eraYear + matchingEra.anchorEpoch.year - matchingEra.startingYear;
-        }
-        const adjustedCalendarDate = { year, month: calendarDate.month, day: calendarDate.day };
-        ({ eraYear, era } = this.eraFromYear(adjustedCalendarDate));
-      }
-      return { ...calendarDate, year, eraYear, era };
-    },
-    /**
-     * Allows derived calendars to add additional fields and/or to make
-     * adjustments e.g. to set the era based on the date or to revise the month
-     * number in lunisolar calendars per
-     * https://github.com/tc39/proposal-temporal/issues/1203.
-     *
-     * The base implementation fills in missing values by assuming the simplest
-     * possible calendar:
-     * - non-lunisolar calendar (no leap months)
-     * */
-    adjustCalendarDate(calendarDate, cache, overflow) {
-      if (this.calendarType === "lunisolar") throw new RangeError2("Override required for lunisolar calendars");
-      this.validateCalendarDate(calendarDate);
-      let { month, monthCode } = calendarDate;
-      ({ month, monthCode } = resolveNonLunisolarMonth(calendarDate, this.id, overflow));
-      calendarDate = { ...calendarDate, month, monthCode };
-      if (CalendarSupportsEra(this.id)) calendarDate = this.completeEraYear(calendarDate);
-      return calendarDate;
-    },
-    regulateMonthDayNaive(calendarDate, overflow, cache) {
-      const largestMonth = this.monthsInYear(calendarDate, cache);
-      let { month, day } = calendarDate;
-      if (overflow === "reject") {
-        RejectToRange(month, 1, largestMonth);
-        RejectToRange(day, 1, this.maximumMonthLength(calendarDate));
-      } else {
-        month = ConstrainToRange(month, 1, largestMonth);
-        day = ConstrainToRange(day, 1, this.maximumMonthLength({ ...calendarDate, month }));
-      }
-      return { ...calendarDate, month, day };
-    },
-    calendarToIsoDate(date, overflow = "constrain", cache) {
-      const originalDate = date;
-      date = this.adjustCalendarDate(date, cache, overflow, false);
-      if (date.year > calendarMaxYear[this.id] || date.year < calendarMinYear[this.id]) {
-        throw new RangeError(`Year ${date.year} out of range for calendar ${this.id}`);
-      }
-      date = this.regulateMonthDayNaive(date, overflow, cache);
-      const { year, month, day } = date;
-      const key = OneObjectCache.generateCalendarToISOKey(date, overflow);
-      let cached = cache.get(key);
-      if (cached) return cached;
-      let keyOriginal;
-      if (originalDate.year !== void 0 && originalDate.month !== void 0 && originalDate.day !== void 0 && (originalDate.year !== date.year || originalDate.month !== date.month || originalDate.day !== date.day)) {
-        keyOriginal = OneObjectCache.generateCalendarToISOKey(originalDate, overflow);
-        cached = cache.get(keyOriginal);
-        if (cached) return cached;
-      }
-      let isoEstimate = clampISODate(this.estimateIsoDate({ year, month, day }));
-      const calculateSameMonthResult = /* @__PURE__ */ __name((diffDays) => {
-        let testIsoEstimate = AddDaysToISODate(isoEstimate, diffDays);
-        if (date.day > this.minimumMonthLength(date)) {
-          let testCalendarDate = this.isoToCalendarDate(testIsoEstimate, cache);
-          while (testCalendarDate.month !== month || testCalendarDate.year !== year) {
-            if (overflow === "reject") {
-              throw new RangeError2(`day ${day} does not exist in month ${month} of year ${year}`);
-            }
-            testIsoEstimate = AddDaysToISODate(testIsoEstimate, -1);
-            testCalendarDate = this.isoToCalendarDate(testIsoEstimate, cache);
-          }
-        }
-        return testIsoEstimate;
-      }, "calculateSameMonthResult");
-      let sign2 = 0;
-      let roundtripEstimate = this.isoToCalendarDate(isoEstimate, cache);
-      let diff = simpleDateDiff(date, roundtripEstimate);
-      if (diff.years !== 0 || diff.months !== 0 || diff.days !== 0) {
-        const diffTotalDaysEstimate = diff.years * 365 + diff.months * 30 + diff.days;
-        isoEstimate = clampISODate(AddDaysToISODate(isoEstimate, diffTotalDaysEstimate));
-        roundtripEstimate = this.isoToCalendarDate(isoEstimate, cache);
-        diff = simpleDateDiff(date, roundtripEstimate);
-        if (diff.years === 0 && diff.months === 0) {
-          isoEstimate = calculateSameMonthResult(diff.days);
-        } else {
-          sign2 = this.compareCalendarDates(date, roundtripEstimate);
-        }
-      }
-      const increment = 8;
-      const oldSign = sign2;
-      while (sign2) {
-        isoEstimate = AddDaysToISODate(isoEstimate, sign2 * increment);
-        roundtripEstimate = this.isoToCalendarDate(isoEstimate, cache);
-        sign2 = this.compareCalendarDates(date, roundtripEstimate);
-        if (sign2 === 0) break;
-        diff = simpleDateDiff(date, roundtripEstimate);
-        if (diff.years === 0 && diff.months === 0) {
-          isoEstimate = calculateSameMonthResult(diff.days);
-          break;
-        }
-        assert(sign2 === oldSign, "calendarToIsoDate search should not overshoot a month entirely");
-      }
-      cache.set(key, isoEstimate);
-      if (keyOriginal) cache.set(keyOriginal, isoEstimate);
-      assert(date.year !== void 0, "Missing year");
-      assert(date.month !== void 0, "Missing month");
-      assert(date.day !== void 0, "Missing day");
-      assert(date.monthCode !== void 0, "Missing monthCode");
-      assert(
-        !CalendarSupportsEra(this.id) || date.era !== void 0 && date.eraYear !== void 0,
-        "Unexpected missing property"
-      );
-      return isoEstimate;
-    },
-    compareCalendarDates(date1, date2) {
-      if (date1.year !== date2.year) return ComparisonResult(date1.year - date2.year);
-      if (date1.month !== date2.month) return ComparisonResult(date1.month - date2.month);
-      if (date1.day !== date2.day) return ComparisonResult(date1.day - date2.day);
-      return 0;
-    },
-    /** Ensure that a calendar date actually exists. If not, return the closest earlier date. */
-    regulateDate(calendarDate, overflow = "constrain", cache) {
-      const isoDate = this.calendarToIsoDate(calendarDate, overflow, cache);
-      return this.isoToCalendarDate(isoDate, cache);
-    },
-    addDaysCalendar(calendarDate, days, cache) {
-      const isoDate = this.calendarToIsoDate(calendarDate, "constrain", cache);
-      const addedIso = AddDaysToISODate(isoDate, days);
-      const addedCalendar = this.isoToCalendarDate(addedIso, cache);
-      return addedCalendar;
-    },
-    addMonthsCalendar(calendarDate, months, overflow, cache) {
-      const { day } = calendarDate;
-      for (let i = 0, absMonths = MathAbs(months); i < absMonths; i++) {
-        const { month } = calendarDate;
-        const oldCalendarDate = calendarDate;
-        const days = months < 0 ? -MathMax(day, this.daysInPreviousMonth(calendarDate, cache)) : this.daysInMonth(calendarDate, cache);
-        const isoDate = this.calendarToIsoDate(calendarDate, "constrain", cache);
-        let addedIso = AddDaysToISODate(isoDate, days);
-        calendarDate = this.isoToCalendarDate(addedIso, cache);
-        if (months > 0) {
-          const monthsInOldYear = this.monthsInYear(oldCalendarDate, cache);
-          while (calendarDate.month - 1 !== month % monthsInOldYear) {
-            addedIso = AddDaysToISODate(addedIso, -1);
-            calendarDate = this.isoToCalendarDate(addedIso, cache);
-          }
-        }
-        if (calendarDate.day !== day) {
-          calendarDate = this.regulateDate({ ...calendarDate, day }, "constrain", cache);
-        }
-      }
-      if (overflow === "reject" && calendarDate.day !== day) {
-        throw new RangeError2(`Day ${day} does not exist in resulting calendar month`);
-      }
-      return this.regulateDate(calendarDate, overflow, cache);
-    },
-    addCalendar(calendarDate, { years = 0, months = 0, weeks = 0, days = 0 }, overflow, cache) {
-      const { year, day, monthCode } = calendarDate;
-      const monthInfo = monthCodeInfo[this.id];
-      const cycleInfo = monthInfo ? monthInfo.cycleInfo : { years: 1, months: 12 };
-      if (cycleInfo && MathAbs(months) > cycleInfo.months) {
-        const cycleCount = MathTrunc(months / cycleInfo.months);
-        years += cycleCount * cycleInfo.years;
-        months %= cycleInfo.months;
-      }
-      const addedYears = this.adjustCalendarDate({ year: year + years, monthCode, day }, cache, overflow);
-      const addedMonths = this.addMonthsCalendar(addedYears, months, overflow, cache);
-      days += weeks * 7;
-      const addedDays = this.addDaysCalendar(addedMonths, days, cache);
-      return addedDays;
-    },
-    untilCalendar(calendarOne, calendarTwo, largestUnit, cache) {
-      let months = 0;
-      let years = 0;
-      assert(largestUnit === "month" || largestUnit === "year", "weeks and days handed in dateUntil");
-      const sign2 = this.compareCalendarDates(calendarTwo, calendarOne);
-      assert(sign2, "equal dates should have been checked earlier");
-      const diffYears = calendarTwo.year - calendarOne.year;
-      const diffDays = calendarTwo.day - calendarOne.day;
-      const monthInfo = monthCodeInfo[this.id];
-      const cycleInfo = monthInfo ? monthInfo.cycleInfo : { years: 1, months: 12 };
-      if (diffYears && (largestUnit === "year" || cycleInfo)) {
-        let diffInYearSign = 0;
-        if (calendarTwo.monthCode > calendarOne.monthCode) diffInYearSign = 1;
-        if (calendarTwo.monthCode < calendarOne.monthCode) diffInYearSign = -1;
-        if (!diffInYearSign) diffInYearSign = MathSign(diffDays);
-        const isCalendarOneFurtherInYear = diffInYearSign * sign2 < 0;
-        years = isCalendarOneFurtherInYear ? diffYears - sign2 : diffYears;
-      }
-      if (largestUnit === "month") {
-        if (cycleInfo && MathAbs(years) >= cycleInfo.years) {
-          const cycleCount = MathTrunc(years / cycleInfo.years);
-          months = cycleCount * cycleInfo.months;
-        }
-        years = 0;
-      }
-      const intermediate = years || months ? this.addCalendar(calendarOne, { years, months }, "constrain", cache) : calendarOne;
-      if (CompareSurpasses(sign2, intermediate.year, intermediate.month, calendarOne.day, calendarTwo)) {
-        years -= sign2;
-      }
-      let current;
-      let next = years || months ? this.addCalendar(calendarOne, { years, months }, "constrain", cache) : calendarOne;
-      next.day = calendarOne.day;
-      do {
-        months += sign2;
-        current = next;
-        next = this.addMonthsCalendar(current, sign2, "constrain", cache);
-        next.day = calendarOne.day;
-      } while (!CompareSurpasses(sign2, next.year, next.month, next.day, calendarTwo));
-      months -= sign2;
-      const days = this.calendarDaysUntil(current, calendarTwo, cache);
-      return { years, months, weeks: 0, days };
-    },
-    daysInMonth(calendarDate, cache) {
-      const { day } = calendarDate;
-      const max = this.maximumMonthLength(calendarDate);
-      const min = this.minimumMonthLength(calendarDate);
-      if (min === max) return min;
-      const increment = day <= max - min ? max : min;
-      const isoDate = this.calendarToIsoDate(calendarDate, "constrain", cache);
-      const addedIsoDate = AddDaysToISODate(isoDate, increment);
-      const addedCalendarDate = this.isoToCalendarDate(addedIsoDate, cache);
-      const endOfMonthIso = AddDaysToISODate(addedIsoDate, -addedCalendarDate.day);
-      const endOfMonthCalendar = this.isoToCalendarDate(endOfMonthIso, cache);
-      return endOfMonthCalendar.day;
-    },
-    daysInPreviousMonth(calendarDate, cache) {
-      const { day, month, year } = calendarDate;
-      const previousMonthYear = month > 1 ? year : year - 1;
-      let previousMonthDate = { year: previousMonthYear, month, day: 1 };
-      const previousMonth = month > 1 ? month - 1 : this.monthsInYear(previousMonthDate, cache);
-      previousMonthDate = { ...previousMonthDate, month: previousMonth };
-      const min = this.minimumMonthLength(previousMonthDate);
-      const max = this.maximumMonthLength(previousMonthDate);
-      if (min === max) return max;
-      const isoDate = this.calendarToIsoDate(calendarDate, "constrain", cache);
-      const lastDayOfPreviousMonthIso = AddDaysToISODate(isoDate, -day);
-      const lastDayOfPreviousMonthCalendar = this.isoToCalendarDate(lastDayOfPreviousMonthIso, cache);
-      return lastDayOfPreviousMonthCalendar.day;
-    },
-    startOfCalendarYear(calendarDate) {
-      return { year: calendarDate.year, month: 1, monthCode: "M01", day: 1 };
-    },
-    calendarDaysUntil(calendarOne, calendarTwo, cache) {
-      const oneIso = this.calendarToIsoDate(calendarOne, "constrain", cache);
-      const twoIso = this.calendarToIsoDate(calendarTwo, "constrain", cache);
-      return ISODateToEpochDays(twoIso.year, twoIso.month, twoIso.day) - ISODateToEpochDays(oneIso.year, oneIso.month, oneIso.day);
-    },
-    // This must be overridden to provide a hardcoded ISO reference year for the
-    // given month and day.
-    monthDayISOReferenceYear() {
-      assertNotReached(`monthDayISOReferenceYear() should be implemented for ${this.id}`);
-    },
-    // This must be overridden to give the maximum month length of the month code
-    // in any year, for the purposes of overflow in ToTemporalMonthDay. There is
-    // special behaviour specified for 'chinese' and 'dangi' calendars which may
-    // adjust the month code or throw an exception. Returns an array of length 2
-    // consisting of [new month code, max days in month].
-    maxLengthOfAdjustedMonthCodeInAnyYear() {
-      assertNotReached(
-        `maxLengthOfAdjustedMonthCodeInAnyYear() should be implemented for ${this.id}`
-      );
-    },
-    monthDayFromFields(fields, overflow, cache) {
-      let { eraYear, year, monthCode, day } = fields;
-      const hasEra = CalendarSupportsEra(this.id);
-      if (monthCode === void 0 || year !== void 0 || hasEra && eraYear !== void 0) {
-        ({ monthCode, day } = this.isoToCalendarDate(this.calendarToIsoDate(fields, overflow, cache), cache));
-      }
-      if (!IsValidMonthCodeForCalendar(this.id, monthCode)) {
-        throw new RangeError2(`Invalid monthCode: ${monthCode} does not exist in calendar ${this.id}`);
-      }
-      let maxDayForMonthCode;
-      [monthCode, maxDayForMonthCode] = this.maxLengthOfAdjustedMonthCodeInAnyYear(monthCode, day, overflow);
-      if (day > maxDayForMonthCode) {
-        if (overflow === "reject") {
-          throw new RangeError2(`No ${this.id} year with month code ${monthCode} and day ${day}`);
-        }
-        day = maxDayForMonthCode;
-      }
-      const startDateIso = {
-        year: this.monthDayISOReferenceYear(monthCode, day),
-        month: 12,
-        day: 31
-      };
-      const calendarOfStartDateIso = this.isoToCalendarDate(startDateIso, cache);
-      const calendarYear = calendarOfStartDateIso.monthCode > monthCode || calendarOfStartDateIso.monthCode === monthCode && calendarOfStartDateIso.day >= day ? calendarOfStartDateIso.year : calendarOfStartDateIso.year - 1;
-      for (let i = 0; i < 2; i++) {
-        let testCalendarDate = this.adjustCalendarDate({ day, monthCode, year: calendarYear - i }, cache);
-        const isoDate = this.calendarToIsoDate(testCalendarDate, "constrain", cache);
-        const roundTripCalendarDate = this.isoToCalendarDate(isoDate, cache);
-        if (roundTripCalendarDate.monthCode === monthCode && roundTripCalendarDate.day === day) {
-          return isoDate;
-        }
-      }
-      assertNotReached(
-        `reference year ${startDateIso.year} should be correct for ${monthCode}-${day}`
-      );
+    if (nativeDateCacheSize >= 4096) {
+      Call(MapPrototypeClear, nativeDateCache, []);
+      nativeDateCacheSize = 0;
     }
-  };
-  function makeNonISOHelper(eras, helper) {
-    return ObjectAssign({}, nonIsoHelperBase, helper, adjustEras(eras));
+    Call(MapPrototypeSet, nativeDateCache, [key, date]);
+    nativeDateCacheSize++;
+    return date;
   }
-  __name(makeNonISOHelper, "makeNonISOHelper");
-  var helperHebrew = makeNonISOHelper([{ code: "am", isoEpoch: { year: -3760, month: 9, day: 8 } }], {
-    id: "hebrew",
-    calendarType: "lunisolar",
-    inLeapYear(calendarDate) {
-      const { year } = calendarDate;
-      let cycleYear = (7 * year + 1) % 19;
-      if (cycleYear < 0) cycleYear += 19;
-      return cycleYear < 7;
-    },
-    monthsInYear(calendarDate) {
-      return this.inLeapYear(calendarDate) ? 13 : 12;
-    },
-    minimumMonthLength(calendarDate) {
-      return this.minMaxMonthLength(calendarDate, 0);
-    },
-    maximumMonthLength(calendarDate) {
-      return this.minMaxMonthLength(calendarDate, 1);
-    },
-    minMaxMonthLength(calendarDate, minOrMax) {
-      const { month, year } = calendarDate;
-      const monthCode = calendarDate.monthCode ?? this.getMonthCode(year, month);
-      const daysInMonth = this.monthLengths[monthCode];
-      assert(daysInMonth, `missing daysInMonth for Hebrew month ${monthCode}`);
-      return typeof daysInMonth === "number" ? daysInMonth : daysInMonth[minOrMax];
-    },
-    monthDayISOReferenceYear(monthCode, day) {
-      if (monthCode === "M05L") return 1970;
-      if ((monthCode === "M02" || monthCode === "M03") && day === 30) return 1971;
-      return 1972;
-    },
-    maxLengthOfAdjustedMonthCodeInAnyYear(monthCode) {
-      const daysInMonth = this.monthLengths[monthCode];
-      return [monthCode, typeof daysInMonth === "number" ? daysInMonth : daysInMonth[1]];
-    },
-    /** Take a guess at what ISO date a particular calendar date corresponds to */
-    estimateIsoDate(calendarDate) {
-      const { year } = calendarDate;
-      return { year: year - 3760, month: 1, day: 1 };
-    },
-    months: {
-      Tishri: { leap: 1, regular: 1 },
-      Heshvan: { leap: 2, regular: 2 },
-      Kislev: { leap: 3, regular: 3 },
-      Tevet: { leap: 4, regular: 4 },
-      Shevat: { leap: 5, regular: 5 },
-      Adar: { leap: void 0, regular: 6 },
-      "Adar I": { leap: 6, regular: void 0 },
-      "Adar II": { leap: 7, regular: void 0 },
-      Nisan: { leap: 8, regular: 7 },
-      Iyar: { leap: 9, regular: 8 },
-      Sivan: { leap: 10, regular: 9 },
-      Tamuz: { leap: 11, regular: 10 },
-      Av: { leap: 12, regular: 11 },
-      Elul: { leap: 13, regular: 12 }
-    },
-    monthLengths: {
-      // monthCode: len | [min, max]
-      M01: 30,
-      M02: [29, 30],
-      M03: [29, 30],
-      M04: 29,
-      M05: 30,
-      M05L: 30,
-      M06: 29,
-      M07: 30,
-      M08: 29,
-      M09: 30,
-      M10: 29,
-      M11: 30,
-      M12: 29
-    },
-    getMonthCode(year, month) {
-      if (this.inLeapYear({ year })) {
-        return month === 6 ? CreateMonthCode(5, true) : CreateMonthCode(month < 6 ? month : month - 1, false);
-      } else {
-        return CreateMonthCode(month, false);
-      }
-    },
-    adjustCalendarDate(calendarDate, cache, overflow = "constrain", fromLegacyDate = false) {
-      let { era, eraYear, year, month, monthCode, day, monthExtra } = this.completeEraYear(calendarDate);
-      if (fromLegacyDate) {
-        if (monthExtra) {
-          const monthInfo = this.months[monthExtra];
-          if (!monthInfo) throw new RangeError2(`Unrecognized month from formatToParts: ${monthExtra}`);
-          month = this.inLeapYear({ year }) ? monthInfo.leap : monthInfo.regular;
+  __name(nativeDate, "nativeDate");
+  function makeNativeImpl(id) {
+    const kind = calendar("calendar", id);
+    const supportsEra = CalendarSupportsEra(id);
+    const lunisolar = id === "hebrew" || id === "chinese" || id === "dangi";
+    const erasBeginMidYear = id === "japanese";
+    return {
+      id,
+      kind,
+      extraFields(fields) {
+        if (supportsEra && Call(ArrayPrototypeIncludes, fields, ["year"])) {
+          return ["era", "eraYear"];
         }
-        monthCode = this.getMonthCode(year, month);
-        return { year, month, day, monthCode, era, eraYear };
-      } else {
-        this.validateCalendarDate(calendarDate);
-        if (month === void 0) {
-          const { monthNumber, isLeapMonth } = ParseMonthCode(monthCode);
-          if (isLeapMonth) {
-            if (monthNumber !== 5) {
-              throw new RangeError2(`Hebrew leap month must have monthCode M05L, not ${monthCode}`);
+        return [];
+      },
+      resolveFields(fields, type) {
+        if ((type === "date" || type === "year-month") && fields.year === void 0) {
+          if (!supportsEra) {
+            throw new TypeError2("year is required");
+          } else if (fields.era === void 0 || fields.eraYear === void 0) {
+            throw new TypeError2("year (or era and eraYear) are required");
+          }
+        }
+        if ((type === "date" || type === "month-day") && fields.day === void 0) {
+          throw new TypeError2("day is required");
+        }
+        if (type === "month-day" && fields.month !== void 0 && fields.year === void 0) {
+          if (!supportsEra) {
+            throw new TypeError2("when month is present, year is required");
+          } else if (fields.era === void 0 || fields.eraYear === void 0) {
+            throw new TypeError2("when month is present, year (or era and eraYear) are required");
+          }
+        }
+        if (fields.month === void 0 && fields.monthCode === void 0) {
+          throw new TypeError2("Either month or monthCode are required");
+        }
+        if (supportsEra) {
+          if (fields.era === void 0 !== (fields.eraYear === void 0)) {
+            throw new TypeError2("era and eraYear must be provided together");
+          }
+          if (fields.era !== void 0) {
+            const era = CanonicalizeEraInCalendar(id, fields.era);
+            if (era === void 0) throw new RangeError2(`era ${fields.era} is not valid for calendar ${id}`);
+            const year = calendar(
+              "calYearOfEra",
+              kind,
+              Call(ArrayPrototypeIndexOf, ERA_NAMES, [era]),
+              fields.eraYear
+            );
+            if (year === void 0) throw new RangeError2(`eraYear ${fields.eraYear} is out of range`);
+            if (fields.year !== void 0 && fields.year !== year) {
+              throw new RangeError2(`year ${fields.year} does not match era ${era} and eraYear ${fields.eraYear}`);
             }
-            month = 6;
-            if (!this.inLeapYear({ year })) {
-              if (overflow === "reject") {
-                throw new RangeError2(`Hebrew monthCode M05L is invalid in year ${year} which is not a leap year`);
-              } else {
-                month = 6;
-                monthCode = "M06";
+            fields.year = year;
+          }
+        }
+        if (fields.monthCode !== void 0) {
+          if (!IsValidMonthCodeForCalendar(id, fields.monthCode)) {
+            throw new RangeError2(`Invalid monthCode: ${fields.monthCode} does not exist in calendar ${id}`);
+          }
+          if (fields.month !== void 0) {
+            const { monthNumber, isLeapMonth } = ParseMonthCode(fields.monthCode);
+            let month = monthNumber;
+            if (lunisolar) {
+              month = 0;
+              if (fields.year !== void 0) {
+                const found = calendar("calMonth", kind, fields.year, monthNumber, isLeapMonth ? 1 : 0);
+                if (found === void 0) throw new RangeError2(`year ${fields.year} is out of range`);
+                month = found;
               }
             }
-          } else {
-            month = monthNumber;
-            if (this.inLeapYear({ year }) && month >= 6) month++;
-            const largestMonth = this.monthsInYear({ year });
-            if (month < 1 || month > largestMonth) throw new RangeError2(`Invalid monthCode: ${monthCode}`);
-          }
-        } else {
-          if (overflow === "reject") {
-            RejectToRange(month, 1, this.monthsInYear({ year }));
-            RejectToRange(day, 1, this.maximumMonthLength({ year, month }));
-          } else {
-            month = ConstrainToRange(month, 1, this.monthsInYear({ year }));
-            day = ConstrainToRange(day, 1, this.maximumMonthLength({ year, month }));
-          }
-          if (monthCode === void 0) {
-            monthCode = this.getMonthCode(year, month);
-          } else {
-            const calculatedMonthCode = this.getMonthCode(year, month);
-            if (calculatedMonthCode !== monthCode) {
-              throw new RangeError2(
-                `monthCode ${monthCode} doesn't correspond to month ${month} in Hebrew year ${year}`
-              );
+            if (month !== 0 && month !== fields.month) {
+              throw new RangeError2(`monthCode ${fields.monthCode} and month ${fields.month} must match if both are present`);
             }
           }
         }
-        return { ...calendarDate, day, month, monthCode, year, era, eraYear };
-      }
-    }
-  });
-  var helperIslamic = makeNonISOHelper(
-    [
-      { code: "ah", isoEpoch: { year: 622, month: 7 } },
-      { code: "bh", reverseOf: "ah" }
-    ],
-    {
-      calendarType: "lunar",
-      inLeapYear(calendarDate, cache) {
-        const startOfYearCalendar = { year: calendarDate.year, month: 1, monthCode: "M01", day: 1 };
-        const startOfNextYearCalendar = { year: calendarDate.year + 1, month: 1, monthCode: "M01", day: 1 };
-        const result = this.calendarDaysUntil(startOfYearCalendar, startOfNextYearCalendar, cache);
-        return result === 355;
       },
-      monthsInYear() {
-        return 12;
+      dateToISO(fields, overflow) {
+        return isoFromEpochDays(this.epochDaysFromFields(fields, overflow));
       },
-      minimumMonthLength: /* @__PURE__ */ __name(() => 29, "minimumMonthLength"),
-      maximumMonthLength: /* @__PURE__ */ __name(() => 30, "maximumMonthLength"),
-      observationalDay30ISOReferenceYears: {
-        M01: 1972,
-        M02: 1970,
-        M03: 1971,
-        M04: 1972,
-        M05: 1971,
-        M06: 1972,
-        M07: 1969,
-        M08: 1972,
-        M09: 1972,
-        M10: 1970,
-        M11: 1972,
-        M12: 1971
-      },
-      monthDayISOReferenceYear(monthCode, day) {
-        if (this.tabular && monthCode === "M12" && day === 30) return 1971;
-        if (!this.tabular && day === 30) return this.observationalDay30ISOReferenceYears[monthCode];
-        return 1972;
-      },
-      maxLengthOfAdjustedMonthCodeInAnyYear(monthCode) {
-        if (!this.tabular) return [monthCode, 30];
-        const month = ParseMonthCode(monthCode).monthNumber;
-        const daysInMonth = [0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30][month];
-        return [monthCode, daysInMonth];
-      },
-      DAYS_PER_ISLAMIC_YEAR: 354 + 11 / 30,
-      DAYS_PER_ISO_YEAR: 365.2425,
-      estimateIsoDate(calendarDate) {
-        const { year } = this.adjustCalendarDate(calendarDate);
-        return { year: MathFloor(year * this.DAYS_PER_ISLAMIC_YEAR / this.DAYS_PER_ISO_YEAR) + 622, month: 1, day: 1 };
-      },
-      isoToCalendarDate: makeDayShiftedIsoToCalendarDate(10631, 30)
-    }
-  );
-  var helperPersian = makeNonISOHelper([{ code: "ap", isoEpoch: { year: 622, month: 3, day: 22 } }], {
-    id: "persian",
-    calendarType: "solar",
-    inLeapYear(calendarDate, cache) {
-      return this.daysInMonth({ year: calendarDate.year, month: 12, day: 1 }, cache) === 30;
-    },
-    monthsInYear() {
-      return 12;
-    },
-    minimumMonthLength(calendarDate) {
-      const { month } = calendarDate;
-      if (month === 12) return 29;
-      return month <= 6 ? 31 : 30;
-    },
-    maximumMonthLength(calendarDate) {
-      const { month } = calendarDate;
-      if (month === 12) return 30;
-      return month <= 6 ? 31 : 30;
-    },
-    monthDayISOReferenceYear() {
-      return 1972;
-    },
-    maxLengthOfAdjustedMonthCodeInAnyYear(monthCode) {
-      const daysInMonth = ParseMonthCode(monthCode).monthNumber <= 6 ? 31 : 30;
-      return [monthCode, daysInMonth];
-    },
-    estimateIsoDate(calendarDate) {
-      const { year } = this.adjustCalendarDate(calendarDate);
-      return { year: year + 621, month: 1, day: 1 };
-    }
-  });
-  var helperIndian = makeNonISOHelper([{ code: "shaka", isoEpoch: { year: 79, month: 3, day: 23 } }], {
-    id: "indian",
-    calendarType: "solar",
-    inLeapYear(calendarDate) {
-      return isGregorianLeapYear(calendarDate.year + 78);
-    },
-    monthsInYear() {
-      return 12;
-    },
-    minimumMonthLength(calendarDate) {
-      return this.getMonthInfo(calendarDate).length;
-    },
-    maximumMonthLength(calendarDate) {
-      return this.getMonthInfo(calendarDate).length;
-    },
-    monthDayISOReferenceYear() {
-      return 1972;
-    },
-    maxLengthOfAdjustedMonthCodeInAnyYear(monthCode) {
-      let monthInfo = this.months[ParseMonthCode(monthCode).monthNumber];
-      monthInfo = monthInfo.leap ?? monthInfo;
-      return [monthCode, monthInfo.length];
-    },
-    // Indian months always start at the same well-known Gregorian month and
-    // day. So this conversion is easy and fast. See
-    // https://en.wikipedia.org/wiki/Indian_national_calendar
-    months: {
-      1: { length: 30, month: 3, day: 22, leap: { length: 31, month: 3, day: 21 } },
-      2: { length: 31, month: 4, day: 21 },
-      3: { length: 31, month: 5, day: 22 },
-      4: { length: 31, month: 6, day: 22 },
-      5: { length: 31, month: 7, day: 23 },
-      6: { length: 31, month: 8, day: 23 },
-      7: { length: 30, month: 9, day: 23 },
-      8: { length: 30, month: 10, day: 23 },
-      9: { length: 30, month: 11, day: 22 },
-      10: { length: 30, month: 12, day: 22 },
-      11: { length: 30, month: 1, nextYear: true, day: 21 },
-      12: { length: 30, month: 2, nextYear: true, day: 20 }
-    },
-    getMonthInfo(calendarDate) {
-      const { month } = calendarDate;
-      let monthInfo = this.months[month];
-      assert(monthInfo, `getMonthInfo called on date with invalid month ${month}`);
-      if (this.inLeapYear(calendarDate) && monthInfo.leap) monthInfo = monthInfo.leap;
-      return monthInfo;
-    },
-    estimateIsoDate(calendarDate) {
-      calendarDate = this.adjustCalendarDate(calendarDate);
-      const monthInfo = this.getMonthInfo(calendarDate);
-      const isoYear = calendarDate.year + 78 + (monthInfo.nextYear ? 1 : 0);
-      const isoMonth = monthInfo.month;
-      const isoDay = monthInfo.day;
-      const isoDate = AddDaysToISODate({ year: isoYear, month: isoMonth, day: isoDay }, calendarDate.day - 1);
-      return isoDate;
-    },
-    // https://bugs.chromium.org/p/v8/issues/detail?id=10529 causes Intl's Indian
-    // calendar output to fail for all dates before 0001-01-01 ISO.  For example,
-    // in Node 12 0000-01-01 is calculated as 6146/12/-583 instead of 10/11/-79 as
-    // expected.
-    vulnerableToBceBug: !Call(
-      StringPrototypeStartsWith,
-      Call(DatePrototypeToLocaleDateString, new Date("0000-01-01T00:00Z"), [
-        "en-US-u-ca-indian",
-        { timeZone: "UTC" }
-      ]),
-      ["10/11/-79"]
-    ),
-    checkIcuBugs(isoDate) {
-      if (this.vulnerableToBceBug && isoDate.year < 1) {
-        throw new RangeError2(
-          `calendar '${this.id}' is broken for ISO dates before 0001-01-01 (see https://bugs.chromium.org/p/v8/issues/detail?id=10529)`
-        );
-      }
-    },
-    reviseIntlEra(calendarDate) {
-      return { era: "shaka", eraYear: calendarDate.eraYear };
-    },
-    isoToCalendarDate: makeShiftedIsoToCalendarDate(4)
-  });
-  function adjustEras(eras) {
-    assert(eras.length > 0, "Invalid era data: eras are required");
-    assert(!(eras.length === 1 && eras[0].reverseOf), "Invalid era data: anchor era cannot count years backwards");
-    assert(!(eras.length === 1 && !eras[0].code), "Invalid era data: at least one named era is required");
-    const moreThanOneReverseOf = Call(ArrayPrototypeFilter, eras, [(e) => e.reverseOf != null]).length > 1;
-    assert(!moreThanOneReverseOf, "Invalid era data: only one era can count years backwards");
-    let anchorEra;
-    Call(ArrayPrototypeForEach, eras, [
-      (e) => {
-        e.startingYear ??= 1;
-        if (e.isAnchor || !e.anchorEpoch && !e.reverseOf) {
-          assert(!anchorEra, "Invalid era data: cannot have multiple anchor eras");
-          anchorEra = e;
-          e.anchorEpoch = { year: e.startingYear };
-        } else {
-          assert(e.code, "Invalid era data: if era name is blank, it must be the anchor era");
-        }
-      }
-    ]);
-    eras = Call(ArrayPrototypeFilter, eras, [(e) => e.code]);
-    Call(ArrayPrototypeForEach, eras, [
-      (e) => {
-        const { reverseOf } = e;
-        if (reverseOf) {
-          const reversedEra = Call(ArrayPrototypeFind, eras, [(era) => era.code === reverseOf]);
-          assert(reversedEra, `Invalid era data: unmatched reverseOf era: ${reverseOf}`);
-          e.reverseOf = reversedEra;
-          e.anchorEpoch = reversedEra.anchorEpoch;
-          e.isoEpoch = reversedEra.isoEpoch;
-        }
-        if (e.anchorEpoch.month === void 0) e.anchorEpoch.month = 1;
-        if (e.anchorEpoch.day === void 0) e.anchorEpoch.day = 1;
-      }
-    ]);
-    Call(ArrayPrototypeSort, eras, [
-      (e1, e2) => {
-        if (e1.reverseOf) return 1;
-        if (e2.reverseOf) return -1;
-        assert(e1.isoEpoch && e2.isoEpoch, "Invalid era data: missing ISO epoch");
-        return e2.isoEpoch.year - e1.isoEpoch.year;
-      }
-    ]);
-    const lastEraReversed = eras[eras.length - 1].reverseOf;
-    if (lastEraReversed) {
-      assert(lastEraReversed === eras[eras.length - 2], "Invalid era data: invalid reverse-sign era");
-    }
-    Call(ArrayPrototypeForEach, eras, [
-      (e, i) => {
-        e.genericName = `era${eras.length - 1 - i}`;
-      }
-    ]);
-    return { eras, anchorEra: anchorEra || eras[0] };
-  }
-  __name(adjustEras, "adjustEras");
-  function isGregorianLeapYear(year) {
-    return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  }
-  __name(isGregorianLeapYear, "isGregorianLeapYear");
-  var makeHelperGregorian = /* @__PURE__ */ __name((id, originalEras) => {
-    const { eras, anchorEra } = adjustEras(originalEras);
-    return ObjectAssign({}, nonIsoHelperBase, {
-      id,
-      eras,
-      anchorEra,
-      calendarType: "solar",
-      inLeapYear(calendarDate) {
-        const { year } = this.estimateIsoDate(calendarDate);
-        return isGregorianLeapYear(year);
-      },
-      monthsInYear() {
-        return 12;
-      },
-      minimumMonthLength(calendarDate) {
-        const { month } = calendarDate;
-        if (month === 2) return this.inLeapYear(calendarDate) ? 29 : 28;
-        return Call(ArrayPrototypeIndexOf, [4, 6, 9, 11], [month]) >= 0 ? 30 : 31;
-      },
-      maximumMonthLength(calendarDate) {
-        return this.minimumMonthLength(calendarDate);
-      },
-      monthDayISOReferenceYear() {
-        return 1972;
-      },
-      maxLengthOfAdjustedMonthCodeInAnyYear(monthCode) {
-        const month = ParseMonthCode(monthCode).monthNumber;
-        const daysInMonth = [void 0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month];
-        return [monthCode, daysInMonth];
-      },
-      estimateIsoDate(calendarDate) {
-        calendarDate = this.adjustCalendarDate(calendarDate);
-        const { year, month, day } = calendarDate;
-        const { anchorEra: anchorEra2 } = this;
-        const isoYearEstimate = year + anchorEra2.isoEpoch.year - anchorEra2.startingYear;
-        return RegulateISODate(isoYearEstimate, month, day, "constrain");
-      }
-    });
-  }, "makeHelperGregorian");
-  var makeHelperSameMonthDayAsGregorian = /* @__PURE__ */ __name((id, originalEras) => {
-    const base = makeHelperGregorian(id, originalEras);
-    return ObjectAssign(base, {
-      isoToCalendarDate(isoDate) {
-        const { year: isoYear, month, day } = isoDate;
-        const monthCode = CreateMonthCode(month, false);
-        const year = isoYear - this.anchorEra.isoEpoch.year + 1;
-        return this.completeEraYear({ year, month, monthCode, day });
-      }
-    });
-  }, "makeHelperSameMonthDayAsGregorian");
-  var makeHelperOrthodox = /* @__PURE__ */ __name((id, originalEras) => {
-    const base = makeHelperGregorian(id, originalEras);
-    return ObjectAssign(base, {
-      inLeapYear(calendarDate) {
-        const { year } = calendarDate;
-        return (year + 1) % 4 === 0;
-      },
-      monthsInYear() {
-        return 13;
-      },
-      minimumMonthLength(calendarDate) {
-        const { month } = calendarDate;
-        if (month === 13) return this.inLeapYear(calendarDate) ? 6 : 5;
-        return 30;
-      },
-      maximumMonthLength(calendarDate) {
-        return this.minimumMonthLength(calendarDate);
-      },
-      monthDayISOReferenceYear(monthCode, day) {
-        if (monthCode === "M13" && day === 6) return 1971;
-        return 1972;
-      },
-      maxLengthOfAdjustedMonthCodeInAnyYear(monthCode) {
-        return [monthCode, monthCode === "M13" ? 6 : 30];
-      },
-      isoToCalendarDate: makeDayShiftedIsoToCalendarDate(1461, 4)
-    });
-  }, "makeHelperOrthodox");
-  var helperEthioaa = ObjectAssign(
-    makeHelperOrthodox("ethioaa", [{ code: "aa", isoEpoch: { year: -5492, month: 7, day: 17 } }])
-  );
-  var copticLegacyEra0 = Symbol("era0");
-  var helperCoptic = ObjectAssign(
-    makeHelperOrthodox("coptic", [
-      // Empty era to accommodate old versions of ICU data having ERA0 and ERA1.
-      // Both map to AM
-      { code: "am", isoEpoch: { year: 284, month: 8, day: 29 } },
-      { code: copticLegacyEra0, reverseOf: "am", skip: true }
-    ]),
-    {
-      reviseIntlEra(calendarDate) {
-        let { era, eraYear } = calendarDate;
-        return { era: "am", eraYear: era === copticLegacyEra0 ? 1 - eraYear : eraYear };
-      }
-    }
-  );
-  var helperEthiopic = makeHelperOrthodox("ethiopic", [
-    { code: "aa", isoEpoch: { year: -5492, month: 7, day: 17 }, anchorEpoch: { year: -5499 } },
-    { code: "am", isoEpoch: { year: 8, month: 8, day: 27 } }
-  ]);
-  var helperRoc = makeHelperSameMonthDayAsGregorian("roc", [
-    { code: "roc", isoEpoch: { year: 1912, month: 1, day: 1 } },
-    { code: "broc", reverseOf: "roc" }
-  ]);
-  var helperBuddhist = ObjectAssign(
-    makeHelperSameMonthDayAsGregorian("buddhist", [{ code: "be", isoEpoch: { year: -542, month: 1, day: 1 } }])
-  );
-  var helperGregory = makeHelperSameMonthDayAsGregorian("gregory", [
-    { code: "ce", isoEpoch: { year: 1, month: 1, day: 1 } },
-    { code: "bce", reverseOf: "ce" }
-  ]);
-  var helperJapanese = ObjectAssign(
-    // NOTE: Only the 5 modern eras (Meiji and later) are included. For dates
-    // before Meiji 6, the `ce` and `bce` eras are used. Challenges with pre-Meiji
-    // eras include:
-    // - Start/end dates of older eras are not precisely defined, which is
-    //   challenging given Temporal's need for precision
-    // - Some era dates and/or names are disputed by historians
-    // - As historical research proceeds, new eras are discovered and existing era
-    //   dates are modified, leading to considerable churn which is not good for
-    //   Temporal use.
-    // - The earliest era (in 645 CE) may not end up being the earliest depending
-    //   on future historical scholarship
-    // - Before Meiji, Japan used a lunisolar calendar but that's not reflected in
-    //   the ICU implementation.
-    //
-    // For more discussion: https://github.com/tc39/proposal-temporal/issues/526.
-    //
-    // Here's a full list of CLDR/ICU eras:
-    // https://github.com/unicode-org/icu/blob/master/icu4c/source/data/locales/root.txt#L1582-L1818
-    // https://github.com/unicode-org/cldr/blob/master/common/supplemental/supplementalData.xml#L4310-L4546
-    //
-    // NOTE: Japan started using the Gregorian calendar in 6 Meiji, replacing a
-    // lunisolar calendar. So the day before January 1 of 6 Meiji (1873) was not
-    // December 31, but M12-02, of 5 Meiji (1872). To avoid confusion between
-    // lunisolar and solar dates we count years prior to 1872 as CE.
-    makeHelperSameMonthDayAsGregorian("japanese", [
-      // The Japanese calendar `year` is just the ISO year, because (unlike other
-      // ICU calendars) there's no obvious "default era", we use the ISO year.
-      { code: "reiwa", isoEpoch: { year: 2019, month: 5, day: 1 }, anchorEpoch: { year: 2019, month: 5, day: 1 } },
-      { code: "heisei", isoEpoch: { year: 1989, month: 1, day: 8 }, anchorEpoch: { year: 1989, month: 1, day: 8 } },
-      { code: "showa", isoEpoch: { year: 1926, month: 12, day: 25 }, anchorEpoch: { year: 1926, month: 12, day: 25 } },
-      { code: "taisho", isoEpoch: { year: 1912, month: 7, day: 30 }, anchorEpoch: { year: 1912, month: 7, day: 30 } },
-      { code: "meiji", isoEpoch: { year: 1873, month: 1, day: 1 }, anchorEpoch: { year: 1873 }, startingYear: 6 },
-      { code: "ce", isoEpoch: { year: 1, month: 1, day: 1 } },
-      { code: "bce", reverseOf: "ce" }
-    ]),
-    {
-      erasBeginMidYear: true,
-      reviseIntlEra(calendarDate, isoDate) {
-        const { era, eraYear } = calendarDate;
-        const { year: isoYear } = isoDate;
-        if (Call(ArrayPrototypeFind, this.eras, [(e) => e.code === era])) return { era, eraYear };
-        return isoYear < 1 ? { era: "bce", eraYear: 1 - isoYear } : { era: "ce", eraYear: isoYear };
-      }
-    }
-  );
-  var CHINESE_ICU_SAFE_LOW = -29e3;
-  var CHINESE_ICU_SAFE_HIGH = 7e4;
-  var helperChinese = ObjectAssign({}, nonIsoHelperBase, {
-    id: "chinese",
-    calendarType: "lunisolar",
-    isVulnerableTo70000Bug() {
-      if (this.vulnerableTo70000Bug === void 0) {
-        const formatter = this.getFormatter();
-        try {
-          Call(IntlDateTimeFormatPrototypeFormatToParts, formatter, [2146851043199999 + 1]);
-          this.vulnerableTo70000Bug = false;
-        } catch {
-          this.vulnerableTo70000Bug = true;
-        }
-      }
-      return this.vulnerableTo70000Bug;
-    },
-    metonicOffset(year) {
-      if (!this.isVulnerableTo70000Bug()) return 0;
-      if (year >= CHINESE_ICU_SAFE_LOW && year <= CHINESE_ICU_SAFE_HIGH) return 0;
-      return MathRound((year - 2e3) / 19) * 19;
-    },
-    isoToCalendarDate(isoDate, cache) {
-      const offset2 = this.metonicOffset(isoDate.year);
-      if (offset2 === 0) {
-        return nonIsoHelperBase.isoToCalendarDate.call(this, isoDate, cache);
-      }
-      const safeIsoDate = { ...isoDate, year: isoDate.year - offset2 };
-      const result = nonIsoHelperBase.isoToCalendarDate.call(this, safeIsoDate, cache);
-      const adjusted = { ...result, year: result.year + offset2 };
-      const key = OneObjectCache.generateISOToCalendarKey(isoDate);
-      cache.set(key, adjusted);
-      const cacheReverse = /* @__PURE__ */ __name((overflow) => {
-        const keyReverse = OneObjectCache.generateCalendarToISOKey(adjusted, overflow);
-        cache.set(keyReverse, isoDate);
-      }, "cacheReverse");
-      Call(ArrayPrototypeForEach, ["constrain", "reject"], [cacheReverse]);
-      return adjusted;
-    },
-    inLeapYear(calendarDate, cache) {
-      return this.getMonthList(calendarDate.year, cache).monthsInYear === 13;
-    },
-    monthsInYear(calendarDate, cache) {
-      return this.getMonthList(calendarDate.year, cache).monthsInYear;
-    },
-    daysInMonth(calendarDate, cache) {
-      const { month, year } = calendarDate;
-      const matchingMonthEntry = this.getMonthList(year, cache)[month];
-      assert(matchingMonthEntry, `Invalid month ${month} in ${this.id} year ${year}`);
-      return matchingMonthEntry.daysInMonth;
-    },
-    daysInPreviousMonth(calendarDate, cache) {
-      const { month, year } = calendarDate;
-      const previousMonthYear = month > 1 ? year : year - 1;
-      const previousMonthDate = { year: previousMonthYear, month, day: 1 };
-      const previousMonth = month > 1 ? month - 1 : this.monthsInYear(previousMonthDate, cache);
-      return this.daysInMonth({ year: previousMonthYear, month: previousMonth }, cache);
-    },
-    minimumMonthLength: /* @__PURE__ */ __name(() => 29, "minimumMonthLength"),
-    maximumMonthLength: /* @__PURE__ */ __name(() => 30, "maximumMonthLength"),
-    monthDayISOReferenceYears: {
-      M01: [1972, 1970],
-      M01L: [null, null],
-      M02: [1972, 1972],
-      M02L: [1947, null],
-      M03: [1972, 1966],
-      M03L: [1966, 1955],
-      M04: [1972, 1970],
-      M04L: [1963, 1944],
-      M05: [1972, 1972],
-      M05L: [1971, 1952],
-      M06: [1972, 1971],
-      M06L: [1960, 1941],
-      M07: [1972, 1972],
-      M07L: [1968, 1938],
-      M08: [1972, 1971],
-      M08L: [1957, null],
-      M09: [1972, 1972],
-      M09L: [2014, null],
-      M10: [1972, 1972],
-      M10L: [1984, null],
-      M11: [1972, 1970],
-      M11L: [2034, null],
-      M12: [1972, 1972],
-      M12L: [null, null]
-    },
-    monthDayISOReferenceYear(monthCode, day) {
-      return this.monthDayISOReferenceYears[monthCode][day === 30 ? 1 : 0];
-    },
-    maxLengthOfAdjustedMonthCodeInAnyYear(monthCode, day, overflow) {
-      let [refYear29, refYear30] = this.monthDayISOReferenceYears[monthCode];
-      if (refYear29 === null || day >= 30 && refYear30 === null) {
-        if (overflow === "reject") {
-          throw new RangeError2(
-            `No ${this.id} year known to exist historically with month code ${monthCode} and day ${day}`
+      epochDaysFromFields(fields, overflow) {
+        const constrain = overflow === "reject" ? 0 : 1;
+        if (fields.monthCode !== void 0) {
+          const { monthNumber, isLeapMonth } = ParseMonthCode(fields.monthCode);
+          const result2 = calendar(
+            "calFromCode",
+            kind,
+            fields.year,
+            monthNumber,
+            isLeapMonth ? 1 : 0,
+            fields.day,
+            constrain
           );
+          return nativeDays(result2, `${id} date`);
         }
-        monthCode = CreateMonthCode(ParseMonthCode(monthCode).monthNumber, false);
-      }
-      return [monthCode, 30];
-    },
-    getMonthList(calendarYear, cache) {
-      assert(calendarYear !== void 0, "getMonthList called on undefined year");
-      const key = OneObjectCache.generateMonthListKey(calendarYear);
-      const cached = cache.get(key);
-      if (cached) return cached;
-      const offset2 = this.metonicOffset(calendarYear);
-      const effectiveYear = calendarYear - offset2;
-      let daysPastJan31 = 17;
-      const calendarFields = { day: void 0, monthString: void 0, relatedYear: void 0 };
-      const dateTimeFormat = this.getFormatter();
-      const updateCalendarFields = /* @__PURE__ */ __name(() => {
-        const ms = ISODateToEpochDays(effectiveYear, 2, daysPastJan31) * MILLISECONDS_PER_DAY;
-        const fieldEntries = Call(IntlDateTimeFormatPrototypeFormatToParts, dateTimeFormat, [ms]);
-        for (let i = 0; i < fieldEntries.length; i++) {
-          const { type, value } = fieldEntries[i];
-          if (type === "day" || type === "relatedYear") {
-            calendarFields[type] = +value;
-          } else if (type === "month") {
-            if (Call(StringPrototypeStartsWith, value, ["Mo"])) {
-              calendarFields.monthString = Call(StringPrototypeSlice, value, [2]);
-            } else {
-              calendarFields.monthString = value;
-            }
-          }
-        }
-        if (calendarFields.relatedYear === void 0) {
-          throw new RangeError2(
-            `Intl.DateTimeFormat.formatToParts lacks relatedYear in ${this.id} calendar. Try Node 14+ or modern browsers.`
-          );
-        }
-        return calendarFields;
-      }, "updateCalendarFields");
-      updateCalendarFields();
-      if (calendarFields.monthString === "2") {
-        daysPastJan31 -= 30;
-        updateCalendarFields();
-      }
-      if (calendarFields.monthString === "1bis") {
-        daysPastJan31 -= 30;
-        updateCalendarFields();
-      }
-      if (calendarFields.monthString !== "1") {
-        daysPastJan31 += 29;
-        updateCalendarFields();
-      }
-      daysPastJan31 -= calendarFields.day - 5;
-      const monthList = {};
-      let monthIndex = 1;
-      let oldDay;
-      for (; ; ) {
-        const { day, monthString, relatedYear } = updateCalendarFields();
-        if (monthIndex === 1) assert(monthString === "1", `we didn't back up to the beginning of year ${calendarYear}`);
-        const isLeapMonth = Call(StringPrototypeEndsWith, monthString, ["bis"]);
-        const monthCode = CreateMonthCode(
-          isLeapMonth ? Call(StringPrototypeSlice, monthString, [0, -3]) : monthString,
-          isLeapMonth
-        );
-        if (oldDay) {
-          monthList[monthIndex - 1].daysInMonth = oldDay + 30 - day;
-        }
-        oldDay = day;
-        if (relatedYear !== effectiveYear) break;
-        monthList[monthIndex] = { monthCode };
-        monthList[monthCode] = monthIndex++;
-        daysPastJan31 += 30;
-      }
-      monthList.monthsInYear = monthIndex - 1;
-      cache.set(key, monthList);
-      return monthList;
-    },
-    estimateIsoDate(calendarDate) {
-      const { year, month } = calendarDate;
-      return { year, month: month >= 12 ? 12 : month + 1, day: 1 };
-    },
-    adjustCalendarDate(calendarDate, cache, overflow = "constrain", fromLegacyDate = false) {
-      let { year, month, monthExtra, day, monthCode } = calendarDate;
-      assert(
-        year !== void 0,
-        `adjustCalendarDate called on date ${JSONStringify(calendarDate)} with undefined year property`
-      );
-      if (fromLegacyDate) {
-        if (monthExtra && monthExtra !== "bis") throw new RangeError2(`Unexpected leap month suffix: ${monthExtra}`);
-        const monthCode2 = CreateMonthCode(month, monthExtra !== void 0);
-        const months = this.getMonthList(year, cache);
-        month = months[monthCode2];
-        assert(month !== void 0, `Unmatched month ${month}${monthExtra || ""} in ${this.id} year ${year}`);
-        return { year, month, day, monthCode: monthCode2 };
-      } else {
-        this.validateCalendarDate(calendarDate);
-        if (month === void 0) {
-          const months = this.getMonthList(year, cache);
-          const { monthNumber, isLeapMonth } = ParseMonthCode(monthCode);
-          month = months[monthCode];
-          if (month === void 0 && isLeapMonth && overflow === "constrain") {
-            const adjustedMonthCode = CreateMonthCode(monthNumber, false);
-            month = months[adjustedMonthCode];
-            monthCode = adjustedMonthCode;
-          }
-          if (month === void 0) {
-            throw new RangeError2(`Unmatched month ${monthCode} in ${this.id} year ${year}`);
-          }
-        } else if (monthCode === void 0) {
-          const months = this.getMonthList(year, cache);
-          const largestMonth = months.monthsInYear;
-          if (overflow === "reject") {
-            RejectToRange(month, 1, largestMonth);
-            RejectToRange(day, 1, this.maximumMonthLength());
-          } else {
-            month = ConstrainToRange(month, 1, largestMonth);
-            day = ConstrainToRange(day, 1, this.maximumMonthLength());
-          }
-          monthCode = months[month].monthCode;
-          assert(monthCode !== void 0, `Invalid month ${month} in ${this.id} year ${year}`);
+        const result = calendar("calFromFields", kind, fields.year, fields.month, fields.day, constrain);
+        return nativeDays(result, `${id} date`);
+      },
+      monthDayToISOReferenceDate(fields, overflow) {
+        let monthNumber, isLeapMonth, day;
+        if (fields.year !== void 0) {
+          const date = nativeDate(kind, this.epochDaysFromFields(fields, overflow));
+          monthNumber = date.monthNumber;
+          isLeapMonth = date.leap;
+          day = date.day;
         } else {
-          const months = this.getMonthList(year, cache);
-          const monthIndex = months[monthCode];
-          assert(monthIndex, `Unmatched monthCode ${monthCode} in ${this.id} year ${year}`);
-          if (month !== monthIndex) {
-            throw new RangeError2(
-              `monthCode ${monthCode} doesn't correspond to month ${month} in ${this.id} year ${year}`
-            );
+          ({ monthNumber, isLeapMonth } = ParseMonthCode(fields.monthCode));
+          day = fields.day;
+        }
+        const constrain = overflow === "reject" ? 0 : 1;
+        const result = calendar("calMonthDay", kind, monthNumber, isLeapMonth ? 1 : 0, day, constrain);
+        if (result === void 0) {
+          throw new RangeError2(`no reference year for ${CreateMonthCode(monthNumber, isLeapMonth)}-${day} in ${id}`);
+        }
+        return isoFromEpochDays(result);
+      },
+      fieldKeysToIgnore(keys) {
+        const result = new Set();
+        for (let ix = 0; ix < keys.length; ix++) {
+          const key = keys[ix];
+          Call(SetPrototypeAdd, result, [key]);
+          switch (key) {
+            case "era":
+              Call(SetPrototypeAdd, result, ["eraYear"]);
+              Call(SetPrototypeAdd, result, ["year"]);
+              break;
+            case "eraYear":
+              Call(SetPrototypeAdd, result, ["era"]);
+              Call(SetPrototypeAdd, result, ["year"]);
+              break;
+            case "year":
+              Call(SetPrototypeAdd, result, ["era"]);
+              Call(SetPrototypeAdd, result, ["eraYear"]);
+              break;
+            case "month":
+              Call(SetPrototypeAdd, result, ["monthCode"]);
+              if (erasBeginMidYear) {
+                Call(SetPrototypeAdd, result, ["era"]);
+                Call(SetPrototypeAdd, result, ["eraYear"]);
+              }
+              break;
+            case "monthCode":
+              Call(SetPrototypeAdd, result, ["month"]);
+              if (erasBeginMidYear) {
+                Call(SetPrototypeAdd, result, ["era"]);
+                Call(SetPrototypeAdd, result, ["eraYear"]);
+              }
+              break;
+            case "day":
+              if (erasBeginMidYear) {
+                Call(SetPrototypeAdd, result, ["era"]);
+                Call(SetPrototypeAdd, result, ["eraYear"]);
+              }
+              break;
           }
         }
-        return { ...calendarDate, year, month, monthCode, day };
-      }
-    }
-  });
-  var helperDangi = {
-    ...helperChinese,
-    id: "dangi",
-    monthDayISOReferenceYears: { ...helperChinese.monthDayISOReferenceYears, M03: [1972, 1968] }
-  };
-  var nonIsoGeneralImpl = {
-    extraFields(fields) {
-      if (CalendarSupportsEra(this.helper.id) && Call(ArrayPrototypeIncludes, fields, ["year"])) {
-        return ["era", "eraYear"];
-      }
-      return [];
-    },
-    resolveFields(fields, type) {
-      if ((type === "date" || type === "year-month") && fields.year === void 0) {
-        if (!CalendarSupportsEra(this.helper.id)) {
-          throw new TypeError2("year is required");
-        } else if (fields.era === void 0 || fields.eraYear === void 0) {
-          throw new TypeError2("year (or era and eraYear) are required");
+        return arrayFromSet(result);
+      },
+      dateAdd(isoDate, { years = 0, months = 0, weeks = 0, days = 0 }, overflow) {
+        const constrain = overflow === "reject" ? 0 : 1;
+        const result = calendar(
+          "calAdd",
+          kind,
+          epochDaysOf(isoDate),
+          years,
+          months,
+          weeks * 7 + days,
+          constrain
+        );
+        return isoFromEpochDays(nativeDays(result, `${id} date arithmetic`));
+      },
+      dateUntil(one, two, largestUnit) {
+        if (largestUnit === "week" || largestUnit === "day") {
+          let weeks = 0;
+          let days = epochDaysOf(two) - epochDaysOf(one);
+          if (largestUnit === "week") {
+            weeks = MathTrunc(days / 7);
+            days %= 7;
+          }
+          return { years: 0, months: 0, weeks, days };
         }
-      }
-      if ((type === "date" || type === "month-day") && fields.day === void 0) {
-        throw new TypeError2("day is required");
-      }
-      if (type === "month-day" && fields.month !== void 0 && fields.year === void 0) {
-        if (!CalendarSupportsEra(this.helper.id)) {
-          throw new TypeError2("when month is present, year is required");
-        } else if (fields.era === void 0 || fields.eraYear === void 0) {
-          throw new TypeError2("when month is present, year (or era and eraYear) are required");
+        const result = calendar("calUntil", kind, epochDaysOf(one), epochDaysOf(two), UNIT_CODES[largestUnit]);
+        if (typeof result !== "string" || result === "range") throw nativeFailure(result, `${id} difference`);
+        const p = Call(StringPrototypeSplit, result, [","]);
+        return { years: +p[0], months: +p[1], weeks: +p[2], days: +p[3] };
+      },
+      isoToDate(isoDate, requestedFields) {
+        const date = nativeDate(kind, epochDaysOf(isoDate));
+        const result = {
+          era: date.era,
+          eraYear: date.eraYear,
+          year: date.year,
+          month: date.month,
+          monthCode: CreateMonthCode(date.monthNumber, date.leap),
+          day: date.day,
+          daysInWeek: 7,
+          dayOfYear: date.dayOfYear,
+          daysInMonth: date.daysInMonth,
+          daysInYear: date.daysInYear,
+          monthsInYear: date.monthsInYear,
+          inLeapYear: date.inLeapYear
+        };
+        if (requestedFields.dayOfWeek) {
+          result.dayOfWeek = impl["iso8601"].isoToDate(isoDate, { dayOfWeek: true }).dayOfWeek;
         }
+        if (requestedFields.weekOfYear) result.weekOfYear = calendarDateWeekOfYear(id, isoDate);
+        return result;
       }
-      if (this.helper.calendarType !== "lunisolar") {
-        resolveNonLunisolarMonth(fields, this.helper.id);
-      }
-    },
-    dateToISO(fields, overflow) {
-      const cache = new OneObjectCache(this.id);
-      const result = this.helper.calendarToIsoDate(fields, overflow, cache);
-      cache.setObject(result);
-      return result;
-    },
-    monthDayToISOReferenceDate(fields, overflow) {
-      const cache = new OneObjectCache(this.id);
-      const result = this.helper.monthDayFromFields(fields, overflow, cache);
-      cache.setObject(result);
-      return result;
-    },
-    fieldKeysToIgnore(keys) {
-      const result = new Set();
-      for (let ix = 0; ix < keys.length; ix++) {
-        const key = keys[ix];
-        Call(SetPrototypeAdd, result, [key]);
-        switch (key) {
-          case "era":
-            Call(SetPrototypeAdd, result, ["eraYear"]);
-            Call(SetPrototypeAdd, result, ["year"]);
-            break;
-          case "eraYear":
-            Call(SetPrototypeAdd, result, ["era"]);
-            Call(SetPrototypeAdd, result, ["year"]);
-            break;
-          case "year":
-            Call(SetPrototypeAdd, result, ["era"]);
-            Call(SetPrototypeAdd, result, ["eraYear"]);
-            break;
-          case "month":
-            Call(SetPrototypeAdd, result, ["monthCode"]);
-            if (this.helper.erasBeginMidYear) {
-              Call(SetPrototypeAdd, result, ["era"]);
-              Call(SetPrototypeAdd, result, ["eraYear"]);
-            }
-            break;
-          case "monthCode":
-            Call(SetPrototypeAdd, result, ["month"]);
-            if (this.helper.erasBeginMidYear) {
-              Call(SetPrototypeAdd, result, ["era"]);
-              Call(SetPrototypeAdd, result, ["eraYear"]);
-            }
-            break;
-          case "day":
-            if (this.helper.erasBeginMidYear) {
-              Call(SetPrototypeAdd, result, ["era"]);
-              Call(SetPrototypeAdd, result, ["eraYear"]);
-            }
-            break;
-        }
-      }
-      return arrayFromSet(result);
-    },
-    dateAdd(isoDate, { years, months, weeks, days }, overflow) {
-      const cache = OneObjectCache.getCacheForObject(this.id, isoDate);
-      const calendarDate = this.helper.isoToCalendarDate(isoDate, cache);
-      const added = this.helper.addCalendar(calendarDate, { years, months, weeks, days }, overflow, cache);
-      const isoAdded = this.helper.calendarToIsoDate(added, "constrain", cache);
-      if (!OneObjectCache.getCacheForObject(this.id, isoAdded)) {
-        const newCache = new OneObjectCache(this.id, cache);
-        newCache.setObject(isoAdded);
-      }
-      return isoAdded;
-    },
-    dateUntil(one, two, largestUnit) {
-      const cacheOne = OneObjectCache.getCacheForObject(this.id, one);
-      const cacheTwo = OneObjectCache.getCacheForObject(this.id, two);
-      if (largestUnit === "week" || largestUnit === "day") {
-        let weeks = 0;
-        let days = ISODateToEpochDays(two.year, two.month, two.day) - ISODateToEpochDays(one.year, one.month, one.day);
-        if (largestUnit === "week") {
-          weeks = MathTrunc(days / 7);
-          days %= 7;
-        }
-        return { years: 0, months: 0, weeks, days };
-      }
-      const calendarOne = this.helper.isoToCalendarDate(one, cacheOne);
-      const calendarTwo = this.helper.isoToCalendarDate(two, cacheTwo);
-      const result = this.helper.untilCalendar(calendarOne, calendarTwo, largestUnit, cacheOne);
-      return result;
-    },
-    isoToDate(isoDate, requestedFields) {
-      const cache = OneObjectCache.getCacheForObject(this.id, isoDate);
-      const calendarDate = this.helper.isoToCalendarDate(isoDate, cache);
-      if (requestedFields.dayOfWeek) {
-        calendarDate.dayOfWeek = impl["iso8601"].isoToDate(isoDate, { dayOfWeek: true }).dayOfWeek;
-      }
-      if (requestedFields.dayOfYear) {
-        const startOfYear = this.helper.startOfCalendarYear(calendarDate);
-        const diffDays = this.helper.calendarDaysUntil(startOfYear, calendarDate, cache);
-        calendarDate.dayOfYear = diffDays + 1;
-      }
-      if (requestedFields.weekOfYear) calendarDate.weekOfYear = calendarDateWeekOfYear(this.helper.id, isoDate);
-      calendarDate.daysInWeek = 7;
-      if (requestedFields.daysInMonth) calendarDate.daysInMonth = this.helper.daysInMonth(calendarDate, cache);
-      if (requestedFields.daysInYear) {
-        const startOfYearCalendar = this.helper.startOfCalendarYear(calendarDate);
-        const startOfNextYearCalendar = this.helper.addCalendar(startOfYearCalendar, { years: 1 }, "constrain", cache);
-        calendarDate.daysInYear = this.helper.calendarDaysUntil(startOfYearCalendar, startOfNextYearCalendar, cache);
-      }
-      if (requestedFields.monthsInYear) calendarDate.monthsInYear = this.helper.monthsInYear(calendarDate, cache);
-      if (requestedFields.inLeapYear) calendarDate.inLeapYear = this.helper.inLeapYear(calendarDate, cache);
-      return calendarDate;
-    }
-  };
-  impl["hebrew"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperHebrew });
-  Call(
-    ArrayPrototypeForEach,
-    [
-      { id: "islamic-umalqura", firstDay: 20, tabular: false },
-      { id: "islamic-tbla", firstDay: 19, tabular: true },
-      { id: "islamic-civil", firstDay: 20, tabular: true },
-      { id: "islamicc", firstDay: 20, tabular: true }
-    ],
-    [
-      ({ id, firstDay, tabular }) => {
-        const helper = { ...helperIslamic, id, tabular };
-        helper.eras[0].isoEpoch.day = firstDay;
-        impl[id] = ObjectAssign({}, nonIsoGeneralImpl, { helper });
-      }
-    ]
-  );
-  impl["persian"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperPersian });
-  impl["ethiopic"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperEthiopic });
-  impl["ethioaa"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperEthioaa });
-  impl["coptic"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperCoptic });
-  impl["chinese"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperChinese });
-  impl["dangi"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperDangi });
-  impl["roc"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperRoc });
-  impl["indian"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperIndian });
-  impl["buddhist"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperBuddhist });
-  impl["japanese"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperJapanese });
-  impl["gregory"] = ObjectAssign({}, nonIsoGeneralImpl, { helper: helperGregory });
-  function calendarImpl(calendar) {
-    return impl[calendar];
+    };
+  }
+  __name(makeNativeImpl, "makeNativeImpl");
+  impl["hebrew"] = makeNativeImpl("hebrew");
+  impl["islamic-umalqura"] = makeNativeImpl("islamic-umalqura");
+  impl["islamic-tbla"] = makeNativeImpl("islamic-tbla");
+  impl["islamic-civil"] = makeNativeImpl("islamic-civil");
+  impl["islamicc"] = makeNativeImpl("islamic-civil");
+  impl["persian"] = makeNativeImpl("persian");
+  impl["ethiopic"] = makeNativeImpl("ethiopic");
+  impl["ethioaa"] = makeNativeImpl("ethioaa");
+  impl["coptic"] = makeNativeImpl("coptic");
+  impl["chinese"] = makeNativeImpl("chinese");
+  impl["dangi"] = makeNativeImpl("dangi");
+  impl["roc"] = makeNativeImpl("roc");
+  impl["indian"] = makeNativeImpl("indian");
+  impl["buddhist"] = makeNativeImpl("buddhist");
+  impl["japanese"] = makeNativeImpl("japanese");
+  impl["gregory"] = makeNativeImpl("gregory");
+  function calendarImpl(calendar2) {
+    return impl[calendar2];
   }
   __name(calendarImpl, "calendarImpl");
   DefineIntrinsic("calendarImpl", calendarImpl);
@@ -7078,11 +5809,11 @@
       };
     }
     if (IsTemporalYearMonth(temporalObj)) {
-      const calendar = GetSlot(temporalObj, CALENDAR);
+      const calendar2 = GetSlot(temporalObj, CALENDAR);
       const mainCalendar = GetSlot(main, CAL_ID);
-      if (calendar !== mainCalendar) {
+      if (calendar2 !== mainCalendar) {
         throw new RangeError2(
-          `cannot format PlainYearMonth with calendar ${calendar} in locale with calendar ${mainCalendar}`
+          `cannot format PlainYearMonth with calendar ${calendar2} in locale with calendar ${mainCalendar}`
         );
       }
       const isoDateTime = { isoDate: GetSlot(temporalObj, ISO_DATE), time: NoonTimeRecord() };
@@ -7096,11 +5827,11 @@
       };
     }
     if (IsTemporalMonthDay(temporalObj)) {
-      const calendar = GetSlot(temporalObj, CALENDAR);
+      const calendar2 = GetSlot(temporalObj, CALENDAR);
       const mainCalendar = GetSlot(main, CAL_ID);
-      if (calendar !== mainCalendar) {
+      if (calendar2 !== mainCalendar) {
         throw new RangeError2(
-          `cannot format PlainMonthDay with calendar ${calendar} in locale with calendar ${mainCalendar}`
+          `cannot format PlainMonthDay with calendar ${calendar2} in locale with calendar ${mainCalendar}`
         );
       }
       const isoDateTime = { isoDate: GetSlot(temporalObj, ISO_DATE), time: NoonTimeRecord() };
@@ -7112,11 +5843,11 @@
       };
     }
     if (IsTemporalDate(temporalObj)) {
-      const calendar = GetSlot(temporalObj, CALENDAR);
+      const calendar2 = GetSlot(temporalObj, CALENDAR);
       const mainCalendar = GetSlot(main, CAL_ID);
-      if (calendar !== "iso8601" && calendar !== mainCalendar) {
+      if (calendar2 !== "iso8601" && calendar2 !== mainCalendar) {
         throw new RangeError2(
-          `cannot format PlainDate with calendar ${calendar} in locale with calendar ${mainCalendar}`
+          `cannot format PlainDate with calendar ${calendar2} in locale with calendar ${mainCalendar}`
         );
       }
       const isoDateTime = { isoDate: GetSlot(temporalObj, ISO_DATE), time: NoonTimeRecord() };
@@ -7130,11 +5861,11 @@
       };
     }
     if (IsTemporalDateTime(temporalObj)) {
-      const calendar = GetSlot(temporalObj, CALENDAR);
+      const calendar2 = GetSlot(temporalObj, CALENDAR);
       const mainCalendar = GetSlot(main, CAL_ID);
-      if (calendar !== "iso8601" && calendar !== mainCalendar) {
+      if (calendar2 !== "iso8601" && calendar2 !== mainCalendar) {
         throw new RangeError2(
-          `cannot format PlainDateTime with calendar ${calendar} in locale with calendar ${mainCalendar}`
+          `cannot format PlainDateTime with calendar ${calendar2} in locale with calendar ${mainCalendar}`
         );
       }
       const isoDateTime = GetSlot(temporalObj, ISO_DATE_TIME);
@@ -7337,14 +6068,14 @@
     static {
       __name(this, "PlainDate");
     }
-    constructor(isoYear, isoMonth, isoDay, calendar = "iso8601") {
+    constructor(isoYear, isoMonth, isoDay, calendar2 = "iso8601") {
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
-      calendar = calendar === void 0 ? "iso8601" : RequireString(calendar);
-      calendar = CanonicalizeCalendar(calendar);
+      calendar2 = calendar2 === void 0 ? "iso8601" : RequireString(calendar2);
+      calendar2 = CanonicalizeCalendar(calendar2);
       const isoDate = CreateISODateRecord(year, month, day);
-      CreateTemporalDateSlots(this, isoDate, calendar);
+      CreateTemporalDateSlots(this, isoDate, calendar2);
     }
     get calendarId() {
       if (!IsTemporalDate(this)) throw new TypeError2("invalid receiver");
@@ -7431,25 +6162,25 @@
         throw new TypeError2("invalid argument");
       }
       RejectTemporalLikeObject(temporalDateLike);
-      const calendar = GetSlot(this, CALENDAR);
-      let fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE));
+      const calendar2 = GetSlot(this, CALENDAR);
+      let fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE));
       const partialDate = PrepareCalendarFields(
-        calendar,
+        calendar2,
         temporalDateLike,
         "date-fields",
         "no-non-calendar-fields",
         "partial"
       );
-      fields = CalendarMergeFields(calendar, fields, partialDate);
+      fields = CalendarMergeFields(calendar2, fields, partialDate);
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const isoDate = CalendarDateFromFields(calendar, fields, overflow);
-      return CreateTemporalDate(isoDate, calendar);
+      const isoDate = CalendarDateFromFields(calendar2, fields, overflow);
+      return CreateTemporalDate(isoDate, calendar2);
     }
-    withCalendar(calendar) {
+    withCalendar(calendar2) {
       if (!IsTemporalDate(this)) throw new TypeError2("invalid receiver");
-      calendar = ToTemporalCalendarIdentifier(calendar);
+      calendar2 = ToTemporalCalendarIdentifier(calendar2);
       const { year, month, day } = GetSlot(this, ISO_DATE);
-      return CreateTemporalDate({ year, month, day }, calendar);
+      return CreateTemporalDate({ year, month, day }, calendar2);
     }
     add(temporalDurationLike, options = void 0) {
       if (!IsTemporalDate(this)) throw new TypeError2("invalid receiver");
@@ -7523,17 +6254,17 @@
     }
     toPlainYearMonth() {
       if (!IsTemporalDate(this)) throw new TypeError2("invalid receiver");
-      const calendar = GetSlot(this, CALENDAR);
-      const fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE));
-      const isoDate = CalendarYearMonthFromFields(calendar, fields, "constrain");
-      return CreateTemporalYearMonth(isoDate, calendar);
+      const calendar2 = GetSlot(this, CALENDAR);
+      const fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE));
+      const isoDate = CalendarYearMonthFromFields(calendar2, fields, "constrain");
+      return CreateTemporalYearMonth(isoDate, calendar2);
     }
     toPlainMonthDay() {
       if (!IsTemporalDate(this)) throw new TypeError2("invalid receiver");
-      const calendar = GetSlot(this, CALENDAR);
-      const fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE));
-      const isoDate = CalendarMonthDayFromFields(calendar, fields, "constrain");
-      return CreateTemporalMonthDay(isoDate, calendar);
+      const calendar2 = GetSlot(this, CALENDAR);
+      const fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE));
+      const isoDate = CalendarMonthDayFromFields(calendar2, fields, "constrain");
+      return CreateTemporalMonthDay(isoDate, calendar2);
     }
     static from(item, options = void 0) {
       return ToTemporalDate(item, options);
@@ -7551,7 +6282,7 @@
     static {
       __name(this, "PlainDateTime");
     }
-    constructor(isoYear, isoMonth, isoDay, hour2 = 0, minute2 = 0, second2 = 0, millisecond = 0, microsecond = 0, nanosecond = 0, calendar = "iso8601") {
+    constructor(isoYear, isoMonth, isoDay, hour2 = 0, minute2 = 0, second2 = 0, millisecond = 0, microsecond = 0, nanosecond = 0, calendar2 = "iso8601") {
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
@@ -7561,11 +6292,11 @@
       millisecond = SnapToInteger(millisecond, "truncate", "millisecond");
       microsecond = SnapToInteger(microsecond, "truncate", "microsecond");
       nanosecond = SnapToInteger(nanosecond, "truncate", "nanosecond");
-      calendar = RequireString(calendar);
-      calendar = CanonicalizeCalendar(calendar);
+      calendar2 = RequireString(calendar2);
+      calendar2 = CanonicalizeCalendar(calendar2);
       const isoDate = CreateISODateRecord(year, month, day);
       const time2 = CreateTimeRecord(hour2, minute2, second2, millisecond, microsecond, nanosecond);
-      CreateTemporalDateTimeSlots(this, { isoDate, time: time2 }, calendar);
+      CreateTemporalDateTimeSlots(this, { isoDate, time: time2 }, calendar2);
     }
     get calendarId() {
       if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
@@ -7676,21 +6407,21 @@
         throw new TypeError2("invalid argument");
       }
       RejectTemporalLikeObject(temporalDateTimeLike);
-      const calendar = GetSlot(this, CALENDAR);
-      let fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE_TIME).isoDate);
+      const calendar2 = GetSlot(this, CALENDAR);
+      let fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE_TIME).isoDate);
       const isoDateTime = GetSlot(this, ISO_DATE_TIME);
       fields = { ...fields, ...isoDateTime.time };
       const partialDateTime = PrepareCalendarFields(
-        calendar,
+        calendar2,
         temporalDateTimeLike,
         "date-fields",
         "time-fields",
         "partial"
       );
-      fields = CalendarMergeFields(calendar, fields, partialDateTime);
+      fields = CalendarMergeFields(calendar2, fields, partialDateTime);
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const newDateTime = InterpretTemporalDateTimeFields(calendar, fields, overflow);
-      return CreateTemporalDateTime(newDateTime, calendar);
+      const newDateTime = InterpretTemporalDateTimeFields(calendar2, fields, overflow);
+      return CreateTemporalDateTime(newDateTime, calendar2);
     }
     withPlainTime(temporalTime = void 0) {
       if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
@@ -7698,14 +6429,14 @@
       const isoDateTime = { isoDate: GetSlot(this, ISO_DATE_TIME).isoDate, time: time2 };
       return CreateTemporalDateTime(isoDateTime, GetSlot(this, CALENDAR));
     }
-    withCalendar(calendar) {
+    withCalendar(calendar2) {
       if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      calendar = ToTemporalCalendarIdentifier(calendar);
+      calendar2 = ToTemporalCalendarIdentifier(calendar2);
       const {
         isoDate: { year, month, day },
         time: time2
       } = GetSlot(this, ISO_DATE_TIME);
-      return CreateTemporalDateTime({ isoDate: { year, month, day }, time: time2 }, calendar);
+      return CreateTemporalDateTime({ isoDate: { year, month, day }, time: time2 }, calendar2);
     }
     add(temporalDurationLike, options = void 0) {
       if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
@@ -7994,14 +6725,14 @@
       if (zonedRelativeTo) {
         let duration2 = ToInternalDurationRecord(this);
         const timeZone = GetSlot(zonedRelativeTo, TIME_ZONE);
-        const calendar = GetSlot(zonedRelativeTo, CALENDAR);
+        const calendar2 = GetSlot(zonedRelativeTo, CALENDAR);
         const relativeEpochNs = GetSlot(zonedRelativeTo, EPOCHNANOSECONDS);
-        const targetEpochNs = AddZonedDateTime(relativeEpochNs, timeZone, calendar, duration2);
+        const targetEpochNs = AddZonedDateTime(relativeEpochNs, timeZone, calendar2, duration2);
         duration2 = DifferenceZonedDateTimeWithRounding(
           relativeEpochNs,
           targetEpochNs,
           timeZone,
-          calendar,
+          calendar2,
           largestUnit,
           roundingIncrement,
           smallestUnit,
@@ -8014,15 +6745,15 @@
         let duration2 = ToInternalDurationRecordWith24HourDays(this);
         const targetTime = AddTime(MidnightTimeRecord(), duration2.time);
         const isoRelativeToDate = GetSlot(plainRelativeTo, ISO_DATE);
-        const calendar = GetSlot(plainRelativeTo, CALENDAR);
+        const calendar2 = GetSlot(plainRelativeTo, CALENDAR);
         const dateDuration = AdjustDateDurationRecord(duration2.date, targetTime.deltaDays);
-        const targetDate = CalendarDateAdd(calendar, isoRelativeToDate, dateDuration, "constrain");
+        const targetDate = CalendarDateAdd(calendar2, isoRelativeToDate, dateDuration, "constrain");
         const isoDateTime = { isoDate: isoRelativeToDate, time: MidnightTimeRecord() };
         const targetDateTime = { isoDate: targetDate, time: targetTime };
         duration2 = DifferencePlainDateTimeWithRounding(
           isoDateTime,
           targetDateTime,
-          calendar,
+          calendar2,
           largestUnit,
           roundingIncrement,
           smallestUnit,
@@ -8065,21 +6796,21 @@
       if (zonedRelativeTo) {
         const duration3 = ToInternalDurationRecord(this);
         const timeZone = GetSlot(zonedRelativeTo, TIME_ZONE);
-        const calendar = GetSlot(zonedRelativeTo, CALENDAR);
+        const calendar2 = GetSlot(zonedRelativeTo, CALENDAR);
         const relativeEpochNs = GetSlot(zonedRelativeTo, EPOCHNANOSECONDS);
-        const targetEpochNs = AddZonedDateTime(relativeEpochNs, timeZone, calendar, duration3);
-        return DifferenceZonedDateTimeWithTotal(relativeEpochNs, targetEpochNs, timeZone, calendar, unit);
+        const targetEpochNs = AddZonedDateTime(relativeEpochNs, timeZone, calendar2, duration3);
+        return DifferenceZonedDateTimeWithTotal(relativeEpochNs, targetEpochNs, timeZone, calendar2, unit);
       }
       if (plainRelativeTo) {
         const duration3 = ToInternalDurationRecordWith24HourDays(this);
         let targetTime = AddTime(MidnightTimeRecord(), duration3.time);
         const isoRelativeToDate = GetSlot(plainRelativeTo, ISO_DATE);
-        const calendar = GetSlot(plainRelativeTo, CALENDAR);
+        const calendar2 = GetSlot(plainRelativeTo, CALENDAR);
         const dateDuration = AdjustDateDurationRecord(duration3.date, targetTime.deltaDays);
-        const targetDate = CalendarDateAdd(calendar, isoRelativeToDate, dateDuration, "constrain");
+        const targetDate = CalendarDateAdd(calendar2, isoRelativeToDate, dateDuration, "constrain");
         const isoDateTime = { isoDate: isoRelativeToDate, time: MidnightTimeRecord() };
         const targetDateTime = { isoDate: targetDate, time: targetTime };
-        return DifferencePlainDateTimeWithTotal(isoDateTime, targetDateTime, calendar, unit);
+        return DifferencePlainDateTimeWithTotal(isoDateTime, targetDateTime, calendar2, unit);
       }
       const largestUnit = DefaultTemporalLargestUnit(this);
       if (IsCalendarUnit(largestUnit)) {
@@ -8146,10 +6877,10 @@
       const duration2 = ToInternalDurationRecord(two);
       if (zonedRelativeTo && (IsDateUnit(largestUnit1) || IsDateUnit(largestUnit2))) {
         const timeZone = GetSlot(zonedRelativeTo, TIME_ZONE);
-        const calendar = GetSlot(zonedRelativeTo, CALENDAR);
+        const calendar2 = GetSlot(zonedRelativeTo, CALENDAR);
         const epochNs = GetSlot(zonedRelativeTo, EPOCHNANOSECONDS);
-        const after1 = AddZonedDateTime(epochNs, timeZone, calendar, duration1);
-        const after2 = AddZonedDateTime(epochNs, timeZone, calendar, duration2);
+        const after1 = AddZonedDateTime(epochNs, timeZone, calendar2, duration1);
+        const after2 = AddZonedDateTime(epochNs, timeZone, calendar2, duration2);
         return ComparisonResult(after1.minus(after2).toJSNumber());
       }
       let d1 = duration1.date.days;
@@ -8173,14 +6904,14 @@
     static {
       __name(this, "PlainMonthDay");
     }
-    constructor(isoMonth, isoDay, calendar = "iso8601", referenceISOYear = 1972) {
+    constructor(isoMonth, isoDay, calendar2 = "iso8601", referenceISOYear = 1972) {
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
-      calendar = RequireString(calendar);
-      calendar = CanonicalizeCalendar(calendar);
+      calendar2 = RequireString(calendar2);
+      calendar2 = CanonicalizeCalendar(calendar2);
       const year = SnapToInteger(referenceISOYear, "truncate", "referenceISOYear");
       const isoDate = CreateISODateRecord(year, month, day);
-      CreateTemporalMonthDaySlots(this, isoDate, calendar);
+      CreateTemporalMonthDaySlots(this, isoDate, calendar2);
     }
     get monthCode() {
       if (!IsTemporalMonthDay(this)) throw new TypeError2("invalid receiver");
@@ -8202,19 +6933,19 @@
         throw new TypeError2("invalid argument");
       }
       RejectTemporalLikeObject(temporalMonthDayLike);
-      const calendar = GetSlot(this, CALENDAR);
-      let fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE), "month-day");
+      const calendar2 = GetSlot(this, CALENDAR);
+      let fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE), "month-day");
       const partialMonthDay = PrepareCalendarFields(
-        calendar,
+        calendar2,
         temporalMonthDayLike,
         "date-fields",
         "no-non-calendar-fields",
         "partial"
       );
-      fields = CalendarMergeFields(calendar, fields, partialMonthDay);
+      fields = CalendarMergeFields(calendar2, fields, partialMonthDay);
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const isoDate = CalendarMonthDayFromFields(calendar, fields, overflow);
-      return CreateTemporalMonthDay(isoDate, calendar);
+      const isoDate = CalendarMonthDayFromFields(calendar2, fields, overflow);
+      return CreateTemporalMonthDay(isoDate, calendar2);
     }
     equals(other) {
       if (!IsTemporalMonthDay(this)) throw new TypeError2("invalid receiver");
@@ -8242,18 +6973,18 @@
     toPlainDate(item) {
       if (!IsTemporalMonthDay(this)) throw new TypeError2("invalid receiver");
       if (Type(item) !== "Object") throw new TypeError2("argument should be an object");
-      const calendar = GetSlot(this, CALENDAR);
-      const fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE), "month-day");
+      const calendar2 = GetSlot(this, CALENDAR);
+      const fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE), "month-day");
       const inputFields = PrepareCalendarFields(
-        calendar,
+        calendar2,
         item,
         "only-year",
         "no-non-calendar-fields",
         "no-required-fields"
       );
-      let mergedFields = CalendarMergeFields(calendar, fields, inputFields);
-      const isoDate = CalendarDateFromFields(calendar, mergedFields, "constrain");
-      return CreateTemporalDate(isoDate, calendar);
+      let mergedFields = CalendarMergeFields(calendar2, fields, inputFields);
+      const isoDate = CalendarDateFromFields(calendar2, mergedFields, "constrain");
+      return CreateTemporalDate(isoDate, calendar2);
     }
     static from(item, options = void 0) {
       return ToTemporalMonthDay(item, options);
@@ -8453,14 +7184,14 @@
     static {
       __name(this, "PlainYearMonth");
     }
-    constructor(isoYear, isoMonth, calendar = "iso8601", referenceISODay = 1) {
+    constructor(isoYear, isoMonth, calendar2 = "iso8601", referenceISODay = 1) {
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
-      calendar = RequireString(calendar);
-      calendar = CanonicalizeCalendar(calendar);
+      calendar2 = RequireString(calendar2);
+      calendar2 = CanonicalizeCalendar(calendar2);
       const day = SnapToInteger(referenceISODay, "truncate", "referenceISODay");
       const isoDate = CreateISODateRecord(year, month, day);
-      CreateTemporalYearMonthSlots(this, isoDate, calendar);
+      CreateTemporalYearMonthSlots(this, isoDate, calendar2);
     }
     get year() {
       if (!IsTemporalYearMonth(this)) throw new TypeError2("invalid receiver");
@@ -8517,19 +7248,19 @@
         throw new TypeError2("invalid argument");
       }
       RejectTemporalLikeObject(temporalYearMonthLike);
-      const calendar = GetSlot(this, CALENDAR);
-      let fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE), "year-month");
+      const calendar2 = GetSlot(this, CALENDAR);
+      let fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE), "year-month");
       const partialYearMonth = PrepareCalendarFields(
-        calendar,
+        calendar2,
         temporalYearMonthLike,
         "year-month-fields",
         "no-non-calendar-fields",
         "partial"
       );
-      fields = CalendarMergeFields(calendar, fields, partialYearMonth);
+      fields = CalendarMergeFields(calendar2, fields, partialYearMonth);
       const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const isoDate = CalendarYearMonthFromFields(calendar, fields, overflow);
-      return CreateTemporalYearMonth(isoDate, calendar);
+      const isoDate = CalendarYearMonthFromFields(calendar2, fields, overflow);
+      return CreateTemporalYearMonth(isoDate, calendar2);
     }
     add(temporalDurationLike, options = void 0) {
       if (!IsTemporalYearMonth(this)) throw new TypeError2("invalid receiver");
@@ -8573,18 +7304,18 @@
     toPlainDate(item) {
       if (!IsTemporalYearMonth(this)) throw new TypeError2("invalid receiver");
       if (Type(item) !== "Object") throw new TypeError2("argument should be an object");
-      const calendar = GetSlot(this, CALENDAR);
-      const fields = ISODateToFields(calendar, GetSlot(this, ISO_DATE), "year-month");
+      const calendar2 = GetSlot(this, CALENDAR);
+      const fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE), "year-month");
       const inputFields = PrepareCalendarFields(
-        calendar,
+        calendar2,
         item,
         "only-day",
         "no-non-calendar-fields",
         "no-required-fields"
       );
-      const mergedFields = CalendarMergeFields(calendar, fields, inputFields);
-      const isoDate = CalendarDateFromFields(calendar, mergedFields, "constrain");
-      return CreateTemporalDate(isoDate, calendar);
+      const mergedFields = CalendarMergeFields(calendar2, fields, inputFields);
+      const isoDate = CalendarDateFromFields(calendar2, mergedFields, "constrain");
+      return CreateTemporalDate(isoDate, calendar2);
     }
     static from(item, options = void 0) {
       return ToTemporalYearMonth(item, options);
@@ -8603,7 +7334,7 @@
     static {
       __name(this, "ZonedDateTime");
     }
-    constructor(epochNanoseconds, timeZone, calendar = "iso8601") {
+    constructor(epochNanoseconds, timeZone, calendar2 = "iso8601") {
       if (arguments.length < 1) {
         throw new TypeError2("missing argument: epochNanoseconds is required");
       }
@@ -8617,9 +7348,9 @@
       } else {
         timeZone = FormatOffsetTimeZoneIdentifier(offsetMinutes);
       }
-      calendar = RequireString(calendar);
-      calendar = CanonicalizeCalendar(calendar);
-      CreateTemporalZonedDateTimeSlots(this, epochNanoseconds, timeZone, calendar);
+      calendar2 = RequireString(calendar2);
+      calendar2 = CanonicalizeCalendar(calendar2);
+      CreateTemporalZonedDateTimeSlots(this, epochNanoseconds, timeZone, calendar2);
     }
     get calendarId() {
       if (!IsTemporalZonedDateTime(this)) throw new TypeError2("invalid receiver");
@@ -8747,30 +7478,30 @@
         throw new TypeError2("invalid zoned-date-time-like");
       }
       RejectTemporalLikeObject(temporalZonedDateTimeLike);
-      const calendar = GetSlot(this, CALENDAR);
+      const calendar2 = GetSlot(this, CALENDAR);
       const timeZone = GetSlot(this, TIME_ZONE);
       const epochNs = GetSlot(this, EPOCHNANOSECONDS);
       const offsetNs = GetOffsetNanosecondsFor(timeZone, epochNs);
       const isoDateTime = dateTime(this);
-      let fields = ISODateToFields(calendar, isoDateTime.isoDate);
+      let fields = ISODateToFields(calendar2, isoDateTime.isoDate);
       fields = {
         ...fields,
         ...isoDateTime.time,
         offset: FormatUTCOffsetNanoseconds(offsetNs)
       };
       const partialZonedDateTime = PrepareCalendarFields(
-        calendar,
+        calendar2,
         temporalZonedDateTimeLike,
         "date-fields",
         "time-fields-with-offset",
         "partial"
       );
-      fields = CalendarMergeFields(calendar, fields, partialZonedDateTime);
+      fields = CalendarMergeFields(calendar2, fields, partialZonedDateTime);
       const resolvedOptions2 = GetOptionsObject(options);
       const disambiguation = GetTemporalDisambiguationOption(resolvedOptions2);
       const offset2 = GetTemporalOffsetOption(resolvedOptions2, "prefer");
       const overflow = GetTemporalOverflowOption(resolvedOptions2);
-      const newDateTime = InterpretTemporalDateTimeFields(calendar, fields, overflow);
+      const newDateTime = InterpretTemporalDateTimeFields(calendar2, fields, overflow);
       const newOffsetNs = ParseDateTimeUTCOffset(fields.offset);
       const epochNanoseconds = InterpretISODateTimeOffset(
         newDateTime.isoDate,
@@ -8783,12 +7514,12 @@
         /* matchMinute = */
         false
       );
-      return CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar);
+      return CreateTemporalZonedDateTime(epochNanoseconds, timeZone, calendar2);
     }
     withPlainTime(temporalTime = void 0) {
       if (!IsTemporalZonedDateTime(this)) throw new TypeError2("invalid receiver");
       const timeZone = GetSlot(this, TIME_ZONE);
-      const calendar = GetSlot(this, CALENDAR);
+      const calendar2 = GetSlot(this, CALENDAR);
       const iso = dateTime(this).isoDate;
       let epochNs;
       if (temporalTime === void 0) {
@@ -8798,17 +7529,17 @@
         const dt = { isoDate: iso, time: GetSlot(temporalTime, TIME) };
         epochNs = GetEpochNanosecondsFor(timeZone, dt, "compatible");
       }
-      return CreateTemporalZonedDateTime(epochNs, timeZone, calendar);
+      return CreateTemporalZonedDateTime(epochNs, timeZone, calendar2);
     }
     withTimeZone(timeZone) {
       if (!IsTemporalZonedDateTime(this)) throw new TypeError2("invalid receiver");
       timeZone = ToTemporalTimeZoneIdentifier(timeZone);
       return CreateTemporalZonedDateTime(GetSlot(this, EPOCHNANOSECONDS), timeZone, GetSlot(this, CALENDAR));
     }
-    withCalendar(calendar) {
+    withCalendar(calendar2) {
       if (!IsTemporalZonedDateTime(this)) throw new TypeError2("invalid receiver");
-      calendar = ToTemporalCalendarIdentifier(calendar);
-      return CreateTemporalZonedDateTime(GetSlot(this, EPOCHNANOSECONDS), GetSlot(this, TIME_ZONE), calendar);
+      calendar2 = ToTemporalCalendarIdentifier(calendar2);
+      return CreateTemporalZonedDateTime(GetSlot(this, EPOCHNANOSECONDS), GetSlot(this, TIME_ZONE), calendar2);
     }
     add(temporalDurationLike, options = void 0) {
       if (!IsTemporalZonedDateTime(this)) throw new TypeError2("invalid receiver");

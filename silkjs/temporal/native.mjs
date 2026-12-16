@@ -57,3 +57,9 @@ export function localZone() {
 export function nowNanoseconds() {
   return hook('now');
 }
+
+// Calendar services: hook('cal...', kind, ...) as documented beside
+// calendarNative in runtime.vel.
+export function calendar(op, a, b, c, d, e, f) {
+  return hook(op, a, b, c, d, e, f);
+}
