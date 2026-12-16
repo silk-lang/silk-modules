@@ -206,6 +206,25 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       const width=this.run('measure_text',body.length,face.length,size,weight)
       return width>=0?width:undefined
     }
+    if(this.mod.exports.vel_text_path)ui.textPath=(text,family,size,weight,width,rtl)=>{
+      if(!this.token||!this.fontCount)return undefined
+      const body=encode(text),face=encode(family),bytes=new Uint8Array(body.length+face.length)
+      bytes.set(body);bytes.set(face,body.length)
+      this.put(bytes)
+      const n=this.run('text_path',body.length,face.length,size,weight,width,rtl?1:0)
+      if(n<0)return undefined
+      const v=this.host.outline,f=(x:number)=>Math.round(x*100)/100
+      let d=''
+      for(let i=0;i<n;i++){
+        const k=v[i*7]!,a=i*7
+        if(k===0)d+=`M${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===1)d+=`L${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===2)d+=`Q${f(v[a+3]!)} ${f(v[a+4]!)} ${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===3)d+=`C${f(v[a+3]!)} ${f(v[a+4]!)} ${f(v[a+5]!)} ${f(v[a+6]!)} ${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===5)d+='Z'
+      }
+      return d
+    }
     return ui
   }
   createUiSurface(w:number,h:number){this.full('createUiSurface');return this.makeSurface(w,h)}

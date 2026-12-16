@@ -87,6 +87,8 @@ export class VelUi {
   private effective=new Map<number,Map<string,string>>()
   /** Measures with the engine's registered faces when set. */
   measure?:UiMeasure
+  /** SVG path data of a wrapped run at its box origin, when the engine can shape it. */
+  textPath?:(text:string,family:string,size:number,weight:number,width:number,rtl:boolean)=>string|undefined
   constructor(module:WebAssembly.Module){
     const read=(p:number,n:number)=>new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(this.memory.buffer,p,n))
     this.instance=new WebAssembly.Instance(module,{env:{
@@ -138,7 +140,10 @@ export class VelUi {
           const size=parseFloat(props.get('font-size')??'')||16
           const family=props.get('font-family')??'',weight=parseFloat(props.get('font-weight')??'')||400
           const face=family?` font-family="${xml(family)}"`:''
-          svg.push(`<text x="${x}" y="${y+size}" font-size="${size}" font-weight="${weight}"${face} fill="${xml(props.get('color')||'black')}">${xml(node.text)}</text>`)
+          const d=this.textPath?.(node.text,family,size,weight,w,props.get('direction')==='rtl')
+          if(d!==undefined){
+            if(d)svg.push(`<path transform="translate(${x} ${y})" d="${d}" fill="${xml(props.get('color')||'black')}"/>`)
+          }else svg.push(`<text x="${x}" y="${y+size}" font-size="${size}" font-weight="${weight}"${face} fill="${xml(props.get('color')||'black')}">${xml(node.text)}</text>`)
           this.text.push(node.text)
           this.runs.push({text:node.text,family,size,weight,x,y,width:w,rtl:props.get('direction')==='rtl'})
         }
