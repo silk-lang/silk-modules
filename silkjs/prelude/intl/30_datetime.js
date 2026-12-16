@@ -6,10 +6,10 @@
 // intl/datetimeformat.c. CLDR tables: dtskel, dtglue, dtperiod, dtzone and
 // dtmisc (intl_gen/datetime.py). Time zones: intl_native_datetime.vel.
 //
-// Temporal objects are not formatted yet: temporalKind() is the hook point
-// that classifies a value as Temporal.Instant (1), PlainDate (3),
+// temporalKind() classifies a value as Temporal.Instant (1), PlainDate (3),
 // PlainDateTime (4), PlainTime (5), PlainYearMonth (6), PlainMonthDay (7) or
-// ZonedDateTime (8), and temporalFormattable() reads its epoch milliseconds.
+// ZonedDateTime (8), and temporalFormattable() reads its epoch milliseconds,
+// through the Temporal prelude's handshake in 62_temporal.js.
 
 // Option values, js_intl_datetimeformat_options_tables.silk.
 const DT_WIDTH=['narrow','short','long'];
@@ -1378,12 +1378,27 @@ function renderFormat(record,s,zone,ms,wantParts){
 }
 
 // ---------------------------------------------------------------------------
-// Temporal hook points (js_intl_datetimeformat_temporal.silk). Until a
-// Temporal implementation registers here, no value is a Temporal object.
+// Temporal objects (js_intl_datetimeformat_temporal.silk). Until the Temporal
+// prelude registers (62_temporal.js), no value is a Temporal object.
 
-function temporalKind(value){return 0}
-function temporalFormattable(value,kind){return {ms:NaN_,isTemporal:true,needsClip:kind===1||kind===8}}
-function temporalCalendar(value,kind){return -1}
+// Brand checks and slot reads from the Temporal prelude (62_temporal.js).
+let dtTemporal;
+function dtIsoMs(f){
+  return daysFromCivil(f[0],f[1],f[2])*86400000+f[3]*3600000+f[4]*60000+f[5]*1000+f[6];
+}
+function temporalKind(value){
+  if(!isObject(value))return 0;
+  if(dtTemporal===undefined)return 2;
+  const kind=dtTemporal.kind(value);
+  return kind===9?2:kind;
+}
+function temporalFormattable(value,kind){
+  const ms=kind===1||kind===8?dtTemporal.epochMs(value):dtIsoMs(dtTemporal.fields(value));
+  return {ms,isTemporal:true,needsClip:kind===1||kind===8};
+}
+function temporalCalendar(value,kind){
+  return kind===1||kind===5?'iso8601':dtTemporal.calendar(value);
+}
 function timeClip(ms){
   if(ms>=-8.64e15&&ms<=8.64e15)return trunc(ms)+0;
   return NaN_;
