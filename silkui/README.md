@@ -47,6 +47,8 @@ Use a bounded vertical box with no padding, and box rows without vertical margin
 
 With `Roots`, the tree owns the controller, as in ui-protocol. Send `SetVirtualList(port, count, options)` to create or reconfigure it and `ClearVirtualList(port)` to drop it. Bind mounted rows with `Roots.bindList`, since a mutation carries no slices. `frameRoot` sets the viewport, measures, settles and lays out again until rows rest, and bumps the root revision when the list moves. Read `virtualRange` and `virtualIndices` to know which rows to mount next. A single `Tree` rejects `SetVirtualList` with `BadVirtualList`.
 
+`Roots` also keeps live svgs for icon nodes, as ui-protocol does. `SvgInsert`, `SvgRemove` and `SvgAttribute` edit the elements of an icon's svg, element 0 being the `svg` root. The first insert makes the icon live, and removing element 0 or destroying the node ends it. Read it with `liveSvg`, and use `liveSvgMut` for `frame` and drawing, with `svg_host` placing it. A single `Tree` answers `NeedsRoots`.
+
 Uniform lists seek without per-row storage. The first changed measurement builds a Fenwick tree. Prefix queries, seeking and updates then take logarithmic time. `measure` takes the box height excluding the gap. `remap` preserves measurements and the scroll anchor across count changes using common row IDs. Revisions and width changes discard measurements. The [benchmark](bench.vel) validates and times uniform and measured seeks over 65,536 rows.
 
 ## Editing
