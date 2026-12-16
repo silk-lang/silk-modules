@@ -1,0 +1,330 @@
+// Active font-face rules, lazy load requests and CSS cascading. Installed
+// fonts borrow their original bytes. Loaded files have the same lifetime.
+import webfonts.stylesheet as web { FontDisplay, FontFaceRule }
+import css.scan
+import fonts { Font, parse, glyphId }
+import fonts.faces { Face, Request, Matcher, fixedFace, describe, isFamily, isLocalName }
+import fonts.directory { FileRef }
+import fonts.casefold { same }
+import fonts.collection { continuesCluster, ignoredForFallback }
+import fonts.buffer { next }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum FaceState : u8 { Unloaded, Loading, Ready, Failed }
+pub struct UnicodeRange { pub first: u32, pub last: u32 }
+
+pub owned struct FaceRule {
+  family: ByteBuf,
+  pub descriptor: Face,
+  pub ranges: Vec<UnicodeRange>,
+  face: usize, order: usize, active: bool, state: FaceState, wanted: bool,
+  pub display: FontDisplay,
+  requested: f64, expired: bool,
+}
+impl FaceRule {
+  pub fn make(a: AllocRef, family: str, weight: f64) -> Result<Self,AllocError> {
+    name := try ByteBuf.fromStr(a,family);
+    r: Self = { name,fixedFace(weight,100,.Normal,0),Vec<UnicodeRange>.new(a),0,0,true,.Unloaded,false,.Swap,0,false };
+    return .Ok(r);
+  }
+  fn begin(self: &mut Self,now: f64) {
+    self.requested=now;
+    self.wanted=true;
+    self.state=.Loading;
+  }
+  fn blockUntil(self: &Self) -> f64 {
+    if (self.display==.Swap) return self.requested;
+    if (self.display==.Optional || self.display==.Fallback) return self.requested+0.1;
+    return self.requested+3;
+  }
+  fn expiredAt(self: &Self,now: f64) -> bool {
+    if (self.display==.Fallback) return now>=self.requested+3.1;
+    if (self.display==.Optional) return now>=self.requested+0.1;
+    return false;
+  }
+  fn covers(self: &Self, cp: usize) -> bool {
+    ranges := self.ranges.asSlice();
+    for (j: usize = 0; j < ranges.len; j++) if (cp >= ranges[j].first && cp <= ranges[j].last) return true;
+    return ranges.len == 0;
+  }
+}
+
+pub struct Choice { pub rule: bool, pub index: usize }
+
+pub owned struct FontSet<'a> {
+  alloc: AllocRef,
+  installed: &'a [Font<'a>],
+  added: Vec<Font<'a>>,
+  unrestricted: Vec<usize>,
+  rules: Vec<FaceRule>,
+  pub generation: usize,
+  now: f64, lastBlock: f64,
+}
+
+impl<'a> FontSet<'a> {
+  pub fn make(a: AllocRef, faces: &'a [Font<'a>]) -> Self {
+    set: Self = { a,faces,Vec<Font<'a>>.new(a),Vec<usize>.new(a),Vec<FaceRule>.new(a),0,0,0 };
+    return set;
+  }
+  // Time in seconds advances once per frame. Expiring a block period
+  // needs a repaint only. A successful swap invalidates measurements.
+  pub fn advance(self: &mut Self,now: f64) {
+    if (now>self.now) self.now=now;
+  }
+  pub fn wake(self: &Self) -> Option<f64> {
+    if (self.lastBlock<=self.now) return .None;
+    soon: f64=-1;
+    for (i: usize=0;i<self.rules.len();i++) {
+      rule:=&self.rules.asSlice()[i];
+      if (!rule.active || rule.state!=.Loading) continue;
+      deadline:=rule.blockUntil();
+      if (deadline>self.now && (soon<0 || deadline<soon)) soon=deadline;
+    }
+    if (soon<0) return .None;
+    return .Some(soon);
+  }
+  pub fn visible(self: &Self,order: &[Choice],cp: usize) -> bool {
+    for (i: usize=0;i<order.len;i++) {
+      choice:=order[i];
+      if (!choice.rule) {
+        if (glyphId(self.face(choice.index),cp)!=0) return true;
+        continue;
+      }
+      r:=&self.rules.asSlice()[choice.index];
+      if (!r.active || !r.covers(cp)) continue;
+      if (r.state==.Loading && self.now<r.blockUntil()) return false;
+      if (r.state==.Ready && !r.expired && glyphId(self.face(r.face),cp)!=0) return true;
+    }
+    return true;
+  }
+  pub fn faceCount(self: &Self) -> usize { return self.installed.len + self.added.len(); }
+  pub fn face(self: &Self, id: usize) -> &Font<'a> {
+    if (id < self.installed.len) return &self.installed[id];
+    return &self.added.asSlice()[id-self.installed.len];
+  }
+  pub fn hasFamily(self: &Self, family: str) -> bool {
+    for (i: usize = 0; i < self.rules.len(); i++) {
+      rule := &self.rules.asSlice()[i];
+      if (rule.active && same(rule.family.asStr(),family)) return true;
+    }
+    for (i: usize = 0; i < self.installed.len; i++) if (isFamily(self.face(i),family)) return true;
+    for (i: usize = 0; i < self.unrestricted.len(); i++)
+      if (isFamily(self.face(self.unrestricted.asSlice()[i]),family)) return true;
+    return false;
+  }
+  pub fn addFont(self: &mut Self, bytes: str<'a>) -> Result<usize,AllocError> {
+    file := match FileRef.read(bytes) { .Ok(v) => v, .Err(_) => { return .Ok(0); } };
+    before := self.faceCount();
+    try self.added.reserve(file.count);
+    try self.unrestricted.reserve(file.count);
+    for (i: usize = 0; i < file.count; i++) {
+      if let .Some(font) = parse(bytes,i) {
+        id := self.faceCount();
+        try self.unrestricted.push(id);
+        try self.added.push(font);
+      }
+    }
+    if (self.faceCount() != before) self.generation++;
+    return .Ok(self.faceCount()-before);
+  }
+  pub fn declare(self: &mut Self, rule: FaceRule) -> Result<usize,AllocError> {
+    id := self.rules.len();
+    rule.order = id;
+    try self.rules.push(rule);
+    self.generation++;
+    return .Ok(id);
+  }
+  pub fn state(self: &Self, id: usize) -> FaceState {
+    if (id >= self.rules.len()) return .Failed;
+    return self.rules.asSlice()[id].state;
+  }
+  pub fn setActive(self: &mut Self, id: usize, active: bool, order: usize) -> bool {
+    if (id >= self.rules.len()) return false;
+    r := &mut self.rules.asMutSlice()[id];
+    if (r.active == active && r.order == order) return false;
+    r.active = active;
+    r.order = order;
+    self.generation++;
+    return true;
+  }
+  // Installed files and unrestricted additions can satisfy local().
+  // Files downloaded for another rule retain their restricted scope.
+  pub fn local(self: &mut Self,id: usize,name: str) -> bool {
+    if (id>=self.rules.len() || self.state(id)==.Ready) return false;
+    for (i: usize=0;i<self.installed.len+self.unrestricted.len();i++) {
+      face:=i<self.installed.len ? i:self.unrestricted.asSlice()[i-self.installed.len];
+      if (!isLocalName(self.face(face),name)) continue;
+      r:=&mut self.rules.asMutSlice()[id];
+      r.face=face;
+      r.state=.Ready;
+      r.wanted=false;
+      self.generation++;
+      return true;
+    }
+    return false;
+  }
+  pub fn consumeWanted(self: &mut Self,id: usize) -> bool {
+    if (id>=self.rules.len()) return false;
+    rule:=&mut self.rules.asMutSlice()[id];
+    if (!rule.active || !rule.wanted) return false;
+    rule.wanted=false;
+    return true;
+  }
+  pub fn markFailed(self: &mut Self, id: usize) {
+    if (id >= self.rules.len() || self.state(id) == .Ready) return;
+    self.rules.asMutSlice()[id].state = .Failed;
+    self.rules.asMutSlice()[id].wanted = false;
+  }
+  pub fn retry(self: &mut Self, id: usize) -> bool {
+    if (id >= self.rules.len() || self.state(id) != .Failed || !self.rules.asSlice()[id].active) return false;
+    self.rules.asMutSlice()[id].state = .Loading;
+    return true;
+  }
+  pub fn load(self: &mut Self, id: usize, bytes: str<'a>, index: usize) -> Result<bool,AllocError> {
+    if (id >= self.rules.len() || self.state(id) == .Ready) return .Ok(false);
+    face := match parse(bytes,index) {
+      .Some(v) => v, .None => { self.markFailed(id); return .Ok(false); }
+    };
+    number := self.faceCount();
+    try self.added.push(face);
+    r := &mut self.rules.asMutSlice()[id];
+    r.expired=r.state==.Loading && r.expiredAt(self.now);
+    r.face = number;
+    r.state = .Ready;
+    r.wanted = false;
+    if (!r.expired) self.generation++;
+    return .Ok(true);
+  }
+  pub fn hasWanted(self: &Self) -> bool {
+    for (i: usize = 0; i < self.rules.len(); i++) {
+      r := &self.rules.asSlice()[i];
+      if (r.active && r.wanted) return true;
+    }
+    return false;
+  }
+  pub fn takeWanted(self: &mut Self, out: &mut Vec<usize>) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < self.rules.len(); i++) {
+      r := &mut self.rules.asMutSlice()[i];
+      if (r.active && r.wanted) { try out.push(i); r.wanted = false; }
+    }
+    return .Ok(true);
+  }
+
+  // Resolve CSS preference once per style. Range membership and missing
+  // glyphs are the only remaining selection decisions for each cluster.
+  pub fn cascade(self: &Self, families: &[str], request: Request, out: &mut Vec<Choice>) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < families.len; i++) {
+      name := families[i];
+      start := out.len();
+      for (j: usize = 0; j < self.rules.len(); j++) {
+        r := &self.rules.asSlice()[j];
+        if (!r.active || !same(r.family.asStr(),name)) continue;
+        k := start;
+        while (k < out.len()) {
+          other := &self.rules.asSlice()[out.asSlice()[k].index];
+          rank: Matcher = {};
+          if (other.order > r.order) rank.consider(other.descriptor,0,request);
+          rank.consider(r.descriptor,1,request);
+          if (other.order <= r.order) rank.consider(other.descriptor,0,request);
+          if (match rank.result() { .Some(v) => v.face == 1, .None => false }) break;
+          k++;
+        }
+        try out.insert(k,{true,j});
+      }
+      best: Matcher = {};
+      for (j: usize = 0; j < self.installed.len+self.unrestricted.len(); j++) {
+        id := j < self.installed.len ? j : self.unrestricted.asSlice()[j-self.installed.len];
+        face := self.face(id);
+        if (isFamily(face,name)) best.consider(describe(face),id,request);
+      }
+      if let .Some(v) = best.result() { try out.push({false,v.face}); }
+    }
+    return .Ok(true);
+  }
+  pub fn choose(self: &mut Self, order: &[Choice], cp: usize, request: bool) -> usize {
+    for (i: usize = 0; i < order.len; i++) {
+      choice := order[i];
+      face := choice.index;
+      if (choice.rule) {
+        r := &mut self.rules.asMutSlice()[choice.index];
+        if (!r.active || !r.covers(cp)) continue;
+        if (request && r.state == .Unloaded) { r.begin(self.now); if (r.blockUntil()>self.lastBlock) self.lastBlock=r.blockUntil(); }
+        if (r.state != .Ready || r.expired) continue;
+        face = r.face;
+      }
+      if (ignoredForFallback(cp) || glyphId(self.face(face),cp) != 0) return face;
+    }
+    for (i: usize = 0; i < self.installed.len+self.unrestricted.len(); i++) {
+      face := i < self.installed.len ? i : self.unrestricted.asSlice()[i-self.installed.len];
+      if (glyphId(self.face(face),cp) != 0) return face;
+    }
+    return 0;
+  }
+  pub fn nextRun(self: &mut Self, order: &[Choice], input: str, start: usize, end: &mut usize) -> Option<usize> {
+    pos := start;
+    face: usize = 0;
+    while (pos < input.len) {
+      before := pos;
+      cp := next(input,&mut pos);
+      if (cp > 0x10ffff) return .None;
+      if (before != start && (continuesCluster(cp) || ignoredForFallback(cp))) continue;
+      candidate := self.choose(order,cp,true);
+      if (before == start) face = candidate;
+      else if (candidate != face) { pos = before; break; }
+    }
+    *end = pos;
+    return .Some(face);
+  }
+}
+
+impl<'a> FontSet<'a> {
+  pub fn fork(self: &Self, a: AllocRef) -> Result<Self,AllocError> {
+    copy := Self.make(a,self.installed);
+    copy.generation = self.generation;
+    copy.now=self.now;
+    copy.lastBlock=self.lastBlock;
+    try copy.added.pushSlice(self.added.asSlice());
+    try copy.unrestricted.pushSlice(self.unrestricted.asSlice());
+    for (i: usize = 0; i < self.rules.len(); i++) {
+      rule := &self.rules.asSlice()[i];
+      name := try rule.family.clone(a);
+      ranges := try Vec<UnicodeRange>.fromSlice(a,rule.ranges.asSlice());
+      cloned: FaceRule = { name,rule.descriptor,ranges,rule.face,rule.order,rule.active,rule.state,false,
+        rule.display,rule.requested,rule.expired };
+      try copy.rules.push(cloned);
+    }
+    return .Ok(copy);
+  }
+  pub fn mergeRequests(self: &mut Self, worker: &Self) -> bool {
+    if (self.generation != worker.generation || self.rules.len() != worker.rules.len()) return false;
+    for (i: usize = 0; i < self.rules.len(); i++) {
+      if (!worker.rules.asSlice()[i].wanted) continue;
+      r := &mut self.rules.asMutSlice()[i];
+      if (r.state == .Unloaded && r.active) { r.begin(self.now); if (r.blockUntil()>self.lastBlock) self.lastBlock=r.blockUntil(); }
+    }
+    return true;
+  }
+}
+
+pub fn faceRule(a: AllocRef, source: &FontFaceRule) -> Result<FaceRule,AllocError> {
+  family := try source.familyName(a);
+  result := try FaceRule.make(a,family.asStr(),400);
+  result.display=source.display;
+  if (source.style == .Italic) result.descriptor = fixedFace(400,100,.Italic,0);
+  if (source.style == .Oblique) {
+    result.descriptor = fixedFace(400,100,.Oblique,0);
+    result.descriptor.oblique = {source.degrees.min,source.degrees.max};
+  }
+  if let .Some(r) = source.weight { result.descriptor.weight = {r.min,r.max}; }
+  if let .Some(r) = source.width { result.descriptor.width = {r.min,r.max}; }
+  for (i: usize = 0; i < source.ranges.len;) {
+    next := scan.segment(source.ranges,i,',',',',false);
+    if (!next.valid) break;
+    if let .Some(r) = web.unicodeRange(source.ranges[i..next.contentEnd]) { try result.ranges.push({r.start,r.end}); }
+    i = next.end+1;
+  }
+  return .Ok(result);
+}

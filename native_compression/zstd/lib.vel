@@ -1,0 +1,246 @@
+// Adapted from silkjs/modules/zstd/tools/{cli,dcli}. This layer intentionally
+// preserves per-call return hints, relative offsets and dictionary operations.
+import sys as z
+import std.os.env
+import std.fs
+import std.io
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem { AllocRef, makeSystemAllocator }
+import std.text
+
+extern fn clock() -> i64;
+extern fn printf(fmt: *const char, ...) -> i32;
+extern fn fprintf(stream: *void, fmt: *const char, ...) -> i32;
+extern fn fopen(path: *const u8, mode: *const u8) -> *void;
+extern fn fwrite(bytes: *const u8, size: usize, n: usize, file: *void) -> usize;
+extern fn fclose(file: *void) -> i32;
+
+// All callers pass a NUL-terminated constant. Environment storage remains
+// valid for the process lifetime because these commands never call setenv.
+fn variable(name: str) -> str<'static> {
+  p := unsafe { env.getenv(name.ptr) };
+  if (p == nullptr) return "";
+  return unsafe { @cast<str>(env.cstrToStaticStr(p)) };
+}
+
+fn numbers(value: str, dest: &mut [i64]) -> usize {
+  i: usize = 0;
+  n: usize = 0;
+  while (i < value.len && n < dest.len) {
+    if (value[i] == ' ' || value[i] == ',') { i++; continue; }
+    start := i;
+    while (i < value.len && value[i] != ' ' && value[i] != ',') i++;
+    if let .Some(v) = text.parseI64(value[start..i]) {
+      dest[n] = v;
+      n++;
+    } else { break; }
+  }
+  return n;
+}
+fn number(name: str, fallback: i64) -> i64 {
+  values: [1]i64 = {};
+  return numbers(variable(name),&mut values) > 0 ? values[0] : fallback;
+}
+
+owned struct Session {
+  ctx: *void, encoder: bool, file: *void, trace: *void, total: usize, ioError: bool,
+}
+impl Session {
+  fn finish(self: &mut Self) {
+    unsafe {
+      if (self.file != nullptr && fclose(self.file) != 0) self.ioError = true;
+      if (self.trace != nullptr && fclose(self.trace) != 0) self.ioError = true;
+      self.file = nullptr;
+      self.trace = nullptr;
+      if (self.ctx != nullptr) {
+        if (self.encoder) { _ := z.ZSTD_freeCStream(self.ctx); }
+        else { _ := z.ZSTD_freeDStream(self.ctx); }
+        self.ctx = nullptr;
+      }
+    }
+  }
+  fn drop(self: &mut Self) { self.finish(); }
+
+  fn operation(self: &Self, fmt: *const char, rc: usize) -> bool {
+    unsafe {
+      if (self.trace != nullptr) { _ := fprintf(self.trace,fmt,@cast<i64>(rc)); }
+      return z.ZSTD_isError(rc) == 0;
+    }
+  }
+  fn dictionary(self: &Self, bytes: &[u8]) -> bool {
+    return unsafe { self.operation("D %ld\n",z.ZSTD_CCtx_loadDictionary(self.ctx,bytes.ptr,bytes.len)) };
+  }
+
+  fn chunk(self: &mut Self, bytes: &[u8], buffer: &mut [u8], directive: i32) -> bool {
+    input: z.Input = { bytes.ptr,bytes.len,0 };
+    while (true) {
+      out: z.Output = { buffer.ptr,buffer.len,0 };
+      unsafe {
+        rc := z.ZSTD_compressStream2(self.ctx,&mut out,&mut input,directive);
+        if (self.trace != nullptr) {
+          _ := fprintf(self.trace,"C %ld %ld %ld %ld\n",@cast<i64>(directive),@cast<i64>(rc),@cast<i64>(input.pos),@cast<i64>(out.pos));
+        }
+        if (out.pos != 0 && fwrite(buffer.ptr,1,out.pos,self.file) != out.pos) {
+          self.ioError = true;
+          return false;
+        }
+        self.total += out.pos;
+        if (z.ZSTD_isError(rc) != 0) return false;
+        if (input.pos == bytes.len && (directive == 0 || rc == 0)) return true;
+      }
+    }
+    return false;
+  }
+}
+
+fn compress(a: AllocRef, s: &mut Session, input: &[u8], dict: &[u8], hasDict: bool) -> i32 {
+  ichunk := number("ZICHUNK\0",0);
+  ochunk := number("ZOCHUNK\0",16384);
+  every := number("ZFLUSH\0",0);
+  pledge := number("ZPLEDGE\0",-1);
+  repeat := number("ZREPEAT\0",1);
+  loops := number("ZLOOPS\0",1);
+  reset := number("ZRESET\0",0)==1;
+  dropAt := number("ZDROP\0",-1);
+  midload := number("ZMIDLOAD\0",0)==1;
+  if (ichunk < 0 || ochunk <= 0 || every < 0 || loops < 0 || repeat < 0) return 2;
+  buffer := match Vec<u8>.zeroed(a,@cast<usize>(ochunk)) { .Ok(v) => v, .Err(_) => { return 2; } };
+  params: [128]i64 = {};
+  n := numbers(variable("ZPARAMS\0"),&mut params);
+  failed := false;
+  unsafe {
+    for (i: usize=0;i+1<n;i+=2) {
+      rc := z.ZSTD_CCtx_setParameter(s.ctx,@cast<i32>(params[i]),@cast<i32>(params[i+1]));
+      if (s.trace != nullptr) { _ := fprintf(s.trace,"P %ld %ld %ld\n",params[i],params[i+1],@cast<i64>(rc)); }
+      if (z.ZSTD_isError(rc) != 0) failed = true;
+    }
+    if (hasDict && !failed) failed = !s.dictionary(dict);
+    start := clock();
+    for (frame: i64=0;frame<repeat && !failed;frame++) {
+      if (frame>0 && reset && !s.operation("R %ld\n",z.ZSTD_CCtx_reset(s.ctx,1))) failed = true;
+      if (frame==dropAt && !s.operation("D %ld\n",z.ZSTD_CCtx_loadDictionary(s.ctx,nullptr,0))) failed = true;
+      if (pledge>=0 && !s.operation("S %ld\n",z.ZSTD_CCtx_setPledgedSrcSize(s.ctx,@cast<u64>(pledge)))) failed = true;
+      if (failed) break;
+      if (ichunk == 0) {
+        failed = !s.chunk(input,buffer.asMutSlice(),2);
+        continue;
+      }
+      index: usize = 0;
+      for (iteration: i64=0;iteration<loops && !failed && input.len>0;iteration++) {
+        offset: usize = 0;
+        while (offset<input.len && !failed) {
+          size := input.len-offset < @cast<usize>(ichunk) ? input.len-offset : @cast<usize>(ichunk);
+          index++;
+          op: i32 = every>0 && index%@cast<usize>(every)==0 ? 1 : 0;
+          failed = !s.chunk(input[offset..offset+size],buffer.asMutSlice(),op);
+          // Probe only. Reload during an active frame is expected to fail.
+          if (midload && frame==0 && index==1 && hasDict) { _ := s.dictionary(dict); }
+          offset += size;
+        }
+      }
+      if (!failed) failed = !s.chunk(input[..0],buffer.asMutSlice(),2);
+    }
+    _ := printf("in %ld out %ld usec %ld\n",@cast<i64>(input.len),@cast<i64>(s.total),clock()-start);
+  }
+  return failed ? 1 : 0;
+}
+
+fn expand(a: AllocRef, s: &mut Session, bytes: &[u8], dict: &[u8], hasDict: bool) -> i32 {
+  ichunk := number("ZINCHUNK\0",@cast<i64>(bytes.len)+1);
+  ochunk := number("ZOUTCHUNK\0",16384);
+  repeat := number("ZREPEAT\0",1);
+  maxLog := number("ZWLM\0",0);
+  trace := unsafe { env.getenv("ZTRACE\0") } != nullptr;
+  if (ichunk <= 0 || ochunk <= 0 || repeat < 0) return 2;
+  storage := Vec<u8>.new(a);
+  elapsed: i64 = 0;
+  written: usize = 0;
+  last: usize = 0;
+  capacity: usize = 4294967296u64;
+  unsafe {
+    if (maxLog != 0) {
+      r := z.ZSTD_DCtx_setParameter(s.ctx,100,@cast<i32>(maxLog));
+      if (z.ZSTD_isError(r) != 0) {
+        _ := printf("parameter error %zu: %s\n",@cast<usize>(z.ZSTD_getErrorCode(r)),z.ZSTD_getErrorName(r));
+        return 1;
+      }
+    }
+    if (hasDict) {
+      r := z.ZSTD_DCtx_loadDictionary(s.ctx,dict.ptr,dict.len);
+      if (z.ZSTD_isError(r) != 0) {
+        _ := printf("dictionary error %zu: %s\n",@cast<usize>(z.ZSTD_getErrorCode(r)),z.ZSTD_getErrorName(r));
+        return 1;
+      }
+    }
+    for (round: i64=0;round<repeat;round++) {
+      _ := z.ZSTD_DCtx_reset(s.ctx,1);
+      start := clock();
+      src: z.Input = { bytes.ptr,0,0 };
+      dst: z.Output = {};
+      while (true) {
+        if (src.pos == src.size) {
+          src.size += @cast<usize>(ichunk) < bytes.len-src.size ? @cast<usize>(ichunk) : bytes.len-src.size;
+        }
+        dst.size = dst.pos+(@cast<usize>(ochunk) < capacity-dst.pos ? @cast<usize>(ochunk) : capacity-dst.pos);
+        if (dst.size > storage.len()) {
+          if let .Err(_) = storage.pushRepeated(0,dst.size-storage.len()) { return 2; }
+        }
+        dst.ptr = storage.asMutSlice().ptr;
+        beforeIn := src.pos;
+        beforeOut := dst.pos;
+        last = z.ZSTD_decompressStream(s.ctx,&mut dst,&mut src);
+        if (trace) {
+          _ := printf("call in %zu->%zu out %zu->%zu ret %zu\n",beforeIn,src.pos,beforeOut,dst.pos,last);
+        }
+        if (z.ZSTD_isError(last)!=0 || (src.pos==bytes.len && last==0)) break;
+        if (src.pos == beforeIn && dst.pos == beforeOut) break;
+      }
+      elapsed = clock()-start;
+      written = dst.pos;
+    }
+    if (z.ZSTD_isError(last) != 0) {
+      _ := printf("error %zu after %zu bytes (usec %zu): %s\n",@cast<usize>(z.ZSTD_getErrorCode(last)),written,elapsed,z.ZSTD_getErrorName(last));
+    } else {
+      _ := printf("in %zu out %zu usec %zu\n",bytes.len,written,elapsed);
+      if (last!=0) { _ := printf("unfinished: hint %zu\n",last); }
+    }
+    if (written>0 && fwrite(storage.asSlice().ptr,1,written,s.file)!=written) return 2;
+  }
+  return last==0 ? 0 : 1;
+}
+
+fn run(encoder: bool) -> i32 {
+  alloc := makeSystemAllocator();
+  a := AllocRef.from(&mut alloc);
+  input := match fs.readFile(a,variable("ZIN\0")) {
+    .Ok(v) => v, .Err(_) => { io.println("cannot open ZIN"); return 2; }
+  };
+  dict := ByteBuf.new(a);
+  hasDict := unsafe { env.getenv("ZDICT\0") } != nullptr;
+  if (hasDict) {
+    dict = match fs.readFile(a,variable("ZDICT\0")) {
+      .Ok(v) => v, .Err(_) => { io.println("cannot open ZDICT"); return 2; }
+    };
+  }
+  session: Session = { .encoder=encoder };
+  unsafe {
+    path := env.getenv("ZOUT\0");
+    if (path == nullptr) return 2;
+    session.file = fopen(path,"wb\0");
+    if (session.file == nullptr) { io.println("cannot open ZOUT"); return 2; }
+    trace := env.getenv("ZTRACE\0");
+    if (encoder && trace != nullptr) {
+      session.trace = fopen(trace,"wb\0");
+      if (session.trace == nullptr) return 2;
+    }
+    session.ctx = encoder ? z.ZSTD_createCStream() : z.ZSTD_createDStream();
+    if (session.ctx == nullptr) return 1;
+  }
+  rc := encoder ? compress(a,&mut session,input.asBytes(),dict.asBytes(),hasDict)
+                : expand(a,&mut session,input.asBytes(),dict.asBytes(),hasDict);
+  session.finish();
+  return session.ioError ? 2 : rc;
+}
+pub fn encode() -> i32 { return run(true); }
+pub fn decode() -> i32 { return run(false); }

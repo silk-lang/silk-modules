@@ -23,4 +23,8 @@ fn main() -> i32 {
 
 The parser accepts ATX headings, paragraphs, triple-backtick fences, lists with two-space indentation, notes, leading-pipe tables, horizontal rules and `::name argument` directives. Use `markdown.Cursor.make(source).next()` on a mutable cursor to handle directives yourself. The built-in renderer displays them as text. It disambiguates heading IDs within each render, recognizes links, images, code, emphasis and strong spans, and routes text and URLs through Loom. Raw HTML is escaped. Check both return values before using output.
 
-This is a small dialect. Inline markup is single-level, tables split at every pipe, lists nest up to 32 levels, and code blocks carry the language class without syntax highlighting.
+Use `renderHighlighted` instead of `render` for token spans in fenced code. Both functions render a fence's `title="..."` as an escaped caption. `listing` renders one highlighted block. The lexer recognizes Silk, Vel, JS, TS, HTML, JSON, TOML, YAML and shell (`sh`) using simple lexical rules. Other languages fall back to escaped plain code. Use Loom's theme or style the `token-keyword`, `token-type`, `token-call`, `token-text`, `token-comment` and `token-number` classes.
+
+`excerpt(source, needle)` borrows the first matching declaration, preceding doc lines and its body using indentation. A missing needle returns the entire source. This helper targets the source layout of the docs site.
+
+This is a small dialect. Inline markup is single-level, tables split at every pipe, lists nest up to 32 levels, and the site-specific interactive demos, screenshot directives, copy button and source resolver require an application host.

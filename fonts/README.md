@@ -2,7 +2,9 @@
 
 Native Vel text shaping based on [Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/shape). The library takes borrowed font bytes and a UTF-8 run and returns glyphs, clusters, advances, offsets and flags. It uses Vel’s Unicode modules. No system fonts, external shaper or FFI are required.
 
-Follow the [toolchain setup](../README.md#quick-start) first. Release 72 needs the newer standard library. Run these commands from the repository root with the included font subsets.
+The [WebAssembly package](wasm/) exposes shaping, glyph names, variable axes and outlines in browsers and Node.
+
+Follow the [toolchain setup](../README.md#quick-start) first. Run these commands from the repository root with the included font subsets.
 
 ```sh
 vel task check fonts both
@@ -16,6 +18,51 @@ build/shape fonts/fixtures/RobotoFlex.subset.ttf 'AV' --variations=wght=700 --sh
 ```
 
 [The renderer](render.vel) produces `build/type.png`. The [shape command](shape.vel) accepts a string or `--text-file=PATH`. It defaults to character clusters like the Silk harness. Pass `--utf8-clusters` for byte offsets.
+
+The [shaping tools](tools/) inspect space and word boundaries, check line growth and concatenation and compare benchmark output with Silk. Run `(cd fonts/tools && vel task check)` for the bundled cases.
+
+## Inspect a font file
+
+Use [`fonts.directory.FileRef.read`](directory.vel) to inspect borrowed sfnt or TTC bytes, including incomplete directories. A collection’s `count` and `get(index)` follow the extended v1.1 and v2.1 lists when present. Its `legacyCount`, `legacyOffset(index)` and `dsig(field)` expose the public header. The renderer and system discovery use the same list selection.
+
+Each `FontRef` exposes ordered records and tag lookups. `metrics(vertical, extended)` reads paired metric headers and records, distinguishing absent bearings from zero and repeating the final advance for later glyphs. The [cmap](cmap.vel), [name](name_table.vel) and [post](post.vel) readers expose mapping iterators, language tags and glyph names without requiring a renderable face.
+
+For clustered scalar lookups, `cmap.CachedLookup.new(subtable)` caches the most recent segment or group without allocating. Its `mapCodepoint(cp)` preserves the distinction between glyph zero and a missing mapping, including in overlapping ranges. Use `cmap.Limits.defaultForFont(&fontRef)` with `Mappings.new` or `Variants.new` to apply the selected MAXP or maxp glyph budget. Reserve `Mappings.unbounded` and `Variants.unbounded` for trusted tables. Raw groups may cover all 2³² code points. [The cmap regression tests](cmap_tests.vel) use the original Silk fixtures.
+
+For repeated queries, map consecutive code points with `cmap.Lookup.new(subtable).mapRange(first, ids)` and read advances with `metrics.advances(first, widths)`. Both write into caller-owned slices. Missing mappings yield glyph zero. The [TrueType reader](glyf.vel) provides `Loca.open` and `PointIter.new` for unexpanded simple glyphs. Use `read` to decode a batch and `next` for one point, even in the middle of a repeated flag run.
+
+Use `fonts.parse.parseModel(data, index)` for table queries on a complete face or a font containing only selected tables. Shaping continues to use `parse` with its existing metric and mapping checks.
+
+- [`SelectedFeatureVariations.new(&font, &coords)`](variation_features.vel) reports the first matching GSUB and GPOS variation indices independently. [`Os2.read(font.os2)`](directory.vel) exposes the table version, width, weight and typographic line preference.
+- [`morx.Chain.read(fontTable(&font, 0x6d6f7278), index)`](morx.vel) borrows Apple feature records, state machines and substitutions. [`kerning.Kern.read(font.kern)`](kerning.vel) iterates OpenType and Apple subtables. A standalone kerx payload uses `kerning.Subtable.read(payload, format, 12, tupleCount)`. Its `kerning(left, right)` query distinguishes an explicit zero adjustment from a missing pair.
+- [`Charmap.new(&font)`](charmap.vel) combines cmap with DMAP overrides for scalar, batch and variation lookups. The Unicode, variation and raw encoding cursors borrow font bytes.
+- [`GlyphNameMap.new(&font)`](glyph_names.vel) exposes stored PostScript or CFF names, iteration and a reverse index. `GlyphNameIndex.get` returns the first glyph with the full stored name. Display names fit in 63 UTF-8 bytes.
+- [`GlyphMetrics.new(allocator, font, coords)`](model_metrics.vel) shares global measurements, a point buffer and the selected CFF subfont across glyphs. `view.glyph(id)` returns exact signed 48.16 values and supports `scaledF32(ppem)` and `scaled26Dot6(ppem)`. Model heights and vertical advances use positive magnitudes. An absent outline and an empty outline have distinct representations.
+- [`GlyphSources.new(allocator, font, coords)`](glyph_sources.vel) adds source selection to these metrics. Call `view.glyph(id, GlyphSourceOrder.standard(), ppem)` for sbix, CBDT, COLR, VARC and base outline fallback. Use zero for the largest bitmap strike or supply the same positive size as the scaling call. The view caches the largest and most recent strike for each bitmap table. [Custom orders](glyph_source_order.vel) accept up to nine distinct sources, including monochrome EBDT. The standard order skips EBDT. Type 1 has an order entry only.
+- [COLR bounds](colr_metrics.vel) honor root and nested clips, transformed layers, gradients and composite modes. [VARC bounds](varc_metrics.vel) apply component conditions, sparse variation deltas and affine transforms to outline control points. Axis storage is limited to 64 normalized coordinates. These queries measure glyphs independently of the rasterizer.
+
+The parser also exposes [embedded bitmap locations and payloads](bitmap_strike.vel), [math constants and kerning](math_table.vel), and [variable composite components and transforms](varc.vel). The components reference packed axis values, conditions and variation indexes in the original font.
+
+The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation, AAT, CFF/CFF2, model, phase 2 and full format 9 dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
+
+## Generate fixtures and run the parser benchmarks
+
+The [maintenance package](maintenance/) collects the native and Wasm checks, fixture generators and comparisons. Run these commands in `fonts/maintenance`. Relative arguments use that directory.
+
+```sh
+vel task generate-color-fonts --check
+vel task generate-layout
+vel task generate-aat
+vel task generate-cff
+vel task font-list --directory ../fixtures --output ../../build/fonts/list.txt --report ../../build/fonts/report.json
+vel task check both
+vel task check-wasm both
+vel task bench-library --iterations 5 --rounds 7
+```
+
+Use `generate-color-fonts` without flags to write the COLR, sbix and CBDT examples to `build/fonts/generated`. The Silk generator uses a different table order and compressed PNG stream from the bundled files. The no-path check verifies its three output checksums. Pass `--check DIR` to compare exact bytes in a directory.
+
+The [parser benchmark](parse_bench/) reads the best cmap over the Unicode range, scans all 65,536 horizontal advances, decodes every TrueType glyph and exercises CFF outlines and subfont selection. It verifies checksums before reporting timings. Pass `--build-reference /path/to/modules/lib/fonts` to compare the five workloads to Silk and `--fonts DIR` for additional full fonts. The optional `--harfrust DIR` compares the two CFF workloads on all OTF files under `DIR/tests/fonts`.
 
 ## Shape text
 
@@ -48,7 +95,7 @@ fn main() -> i32 {
 
 Only read `glyphs[..shaped.len]` after success. The library defaults to UTF-8 byte clusters. Several glyphs can share one cluster. Missing characters normally map to glyph zero. Positions default to font units with positive Y upwards. Use `shaped.xAdvance` and `shaped.yAdvance` for the total movement. To measure a horizontal line in pixels, multiply its advance by the pixel size and divide by `face.unitsPerEm`.
 
-Decomposition and substitution can produce more glyphs than the input has bytes. Retry with more space on `.BufferFull` and discard partial output on errors. For growable storage, import `fonts.run_buffer { Buffer }`, create `Buffer.new(a)`, call `pushStr`, then `shape(&face)` and read `glyphData()`. The [buffer](run_buffer.vel) also accepts codepoints, explicit clusters and surrounding context. `clear()` retains capacity and clears segment properties. `reset()` also restores default options.
+Decomposition and substitution can produce more glyphs than the input has bytes. Retry with more space on `.BufferFull` and discard partial output on errors. For growable storage, import `fonts.run_buffer { Buffer }`, create `Buffer.new(a)`, call `pushStr`, then `shape(&face)` and read `glyphData()`. A run’s `leansOnBefore` flag records whether an Apple state machine could rely on preceding text. The [buffer](run_buffer.vel) also accepts codepoints, explicit clusters and surrounding context. `clear()` retains capacity and clears segment properties. `reset()` also restores default options.
 
 ## Run settings and reuse
 
@@ -66,9 +113,9 @@ Decomposition and substitution can produce more glyphs than the input has bytes.
 | Scripts | Arabic and Syriac joining, Hebrew, Hangul, Indic, Khmer, Myanmar, Thai, Lao and the Universal Shaping Engine |
 | Apple Advanced Typography | `morx`, `mort`, `kerx`, `kern` and `trak` |
 | Text and metrics | Normalization, variation selectors, fallback marks and substitutions, all four directions and cluster levels, horizontal and vertical metrics, variable advances and TrueType deltas |
-| `fonts.faces` | `describe` reads static style metadata and registered variable axis ranges. `matchFamily` compares Unicode and Windows family name records, folds ASCII case, and ranks by CSS Fonts 4 width, style and weight. `select` also accepts explicit face descriptors |
-| `fonts.collection` | `chain` resolves named families in priority order. `nextRun` selects maximal byte spans by coverage, falling back through remaining faces in input order. Combining marks with nonzero combining class, joiners, variation selectors and emoji modifiers stay with the preceding face |
-| `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic contours to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
+| `fonts.faces` | `describe` reads static style metadata and registered variable axis ranges. `matchFamily` compares Unicode, Windows and Macintosh Roman family name records, applies Unicode 18 full case folding, and ranks by CSS Fonts 4 width, style and weight. `select` also accepts explicit face descriptors |
+| `fonts.collection` | `chain` resolves named families in priority order. `nextRun` selects maximal byte spans by coverage, falling back through remaining faces in input order. Unicode marks, joiners, variation selectors and emoji modifiers stay with the preceding face |
+| `fonts.outline` | `load` decodes unhinted simple and composite glyf points, including transformed and point-attached components. `draw` streams quadratic and cubic TrueType contours and Type 2 charstrings to a PathSink. Recorder stores the original flat f32 opcodes and coordinates |
 | `fonts.vector` | `appendRun` adds SVG segments with scaling, pen advances, placement and Y inversion around the baseline |
 
 ### Memory and reuse
@@ -83,7 +130,27 @@ For repeated runs, the plan can resolve common Latin glyphs, ordered ligatures a
 
 Each plan supports 512 lookup steps per layout table, a budget of 16,384 feature lookup references per table, 64 user features, 64 variation axes, 64 bytes of language and five context scalars on each side. Check `Run.successful` before using the output. Exhausting the GSUB or GPOS lookup budget can return a partial run with `successful` set to false. Indexed plans can skip impossible lookups and finish within the budget where an unindexed run would stop early. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 
-`fonts.glyf.loadAt` accepts variation coordinates. The SVG renderer uses the default instance. CFF/CFF2 outline drawing, hinting, color glyph rendering and platform font discovery are outside this module. See [webfonts](../webfonts/) for WOFF 1.0.
+`fonts.glyf.loadAt` accepts variation coordinates. Use `fonts.outline.drawAt` and `fonts.vector.appendRunAt` with the same normalized coordinates as the shaping plan. The default `draw` and `appendRun` use the default instance. Custom implementations of `PathSink` must supply `curveTo(cx0, cy0, cx1, cy1, x, y)` for cubic segments. Recorder uses opcode 3 for this operation. See [webfonts](../webfonts/) for WOFF 1 and 2.
+
+For repeated glyphs use [`Outlines.new(allocator, &font)`](outline.vel) and `outlines.draw(id, &coords, &mut sink)`. Each view borrows the face and reuses its point buffer and CFF subroutine index. Use [`PathRecorder.new(&mut path, scale, originX, originY)`](vector.vel) for pixel coordinates with the pen on the baseline. The vector and Wasm adapters share the same outline reader. A sink returns `false` on failure.
+
+For raw TrueType points, `outlineToPathFrom(points, .ScanForward, sink)` looks to the second point to choose the start of a quadratic contour with an off-curve first point. `outlineToPath` defaults to `.ScanBackward`. Cubic controls use flag bit 7 and occur in pairs. Consecutive pairs share the midpoint of their adjacent handles.
+
+### Rasterization and caches
+
+- [CFF and CFF2](cff.vel) support Type 2 lines, curves, flex, subroutines, FDSelect and variation blends. A vector run parses the top dictionary once and reuses the local subroutine index and combined font matrix while the active subfont stays the same. Use `cff.Drawer.new(face)` to share that state between glyphs. CFF1 endchar composites use Adobe StandardEncoding. Outlines honor top and subfont FontMatrix transforms. For pixel coordinates, use `drawer.drawAtSize(&coords, gid, ppem, sink)` to apply the fixed-point scale to each control point. Deprecated arithmetic operators and grid fitting remain outside this port. Discard partial path commands on failure.
+- [CFF model queries](cff_model.vel) expose metadata, charstrings, charset and encoding lookups. Use `Model.open(&face)` for an OpenType face, or `Model.read(container, id, .None)` for a font in a [standalone CFF container](cff_index.vel). For each glyph, use `model.selectFont(gid)`, then `Subfont.read(&model, id, &coords)`. Reuse the result while the subfont and location stay the same. [`measure(&model, &sub, gid, &coords)`](cff_eval.vel) returns the optional width and transformed control bounds in signed 16.16 units. Call `measureAt(&model, &sub, gid, &coords, .Some(ppem))` for the scaled width and control bounds. Check `widthError` and `boundsError` independently. CFF2 uses external advance metrics.
+- [Color glyphs](color.vel) draw to a premultiplied RGBA buffer. Pass straight 0xRRGGBBAA foreground and palette overrides. Palette choices support numeric indexes, light and dark. Sources include static and variable COLR v1 paints and clip boxes, COLR v0 layers and PNG strikes from sbix or CBDT. Bitmaps use box filtering and fractional placement. The paint graph is limited to 32 levels, 256 stops per gradient and 33,554,432 pixel visits. Use glyph-sized targets. [Gamma](gamma.vel) provides the DirectWrite grayscale correction separately.
+- `fonts.color.drawTransformed` applies an affine placement to scalable COLR paint. [SVG glyphs](svg_glyphs.vel) expose `document(table, glyph)` for borrowed OpenType SVG document bytes and `decompress(a, bytes)` for bounded gzip decoding. The [SVG renderer](../svg/) interprets the selected glyph's element and context paint.
+- [GlyphCache](raster.vel) packs cropped A8 masks or premultiplied RGBA bytes into `graphics.atlas.Atlas`. Quantize the pen with `PenPosition.of`, then use `GlyphCache.glyph` with a font ID unique to the face and variation coordinates. A palette handle comes from `cache.palette`. A successful empty result can represent a space. Copy `uploads()` and `uploadBytes()` before `clearUploads()`. Stale atlas handles cause rerasterization. Use `prune` to remove them or `clear` to forget all entries. For worker jobs use `rasterizeStandalone` then `insertPreRasterized` with the same foreground and palette. Buffers are capped at 8192 per side and 4,194,304 pixels. COLR v1 tiles with transformed clips use graph bounds, so translated layers can extend beyond the font header bounds. A root clip box takes precedence. Plain, untransformed outlines use the font header as a conservative bound before cropping. The cache uses the shared `sprites.uploads` queue.
+- [LineCache](lines.vel) retains compact positioned glyphs and owned text. Call `beginFrame` once per frame. A line survives while used in the current or previous frame. Use a distinct font ID for every combination of face, features and settings passed to `shape` or `shapeWithPlan`. Reused slots invalidate previous handles. Shape errors are returned to the caller.
+- [Native discovery](system.vel) loads TTF, OTF, TTC and OTC files into an owned collection. Use `Collection.new(a, Options.defaults())`, then `directory(path)` for a test directory or `discover()` for Linux, macOS and Windows. Windows scans `%WINDIR%/Fonts` and `%LOCALAPPDATA%/Microsoft/Windows/Fonts` through [wide-character file APIs](system_windows.vel). Use `windowsDirectories(system, user)` to scan explicit roots, including offline installations. Linux prefers `~/.local/share/fonts` over the legacy `~/.fonts` directory. Recursive scans skip symlinks and Windows reparse points. Inspect `report()` for skipped files and truncation.
+- [Persistent index](index.vel) caches family names, local names, style ranges and axis flags in SilkFIx1 format. `discover()` uses `~/.cache/vel-modules/font-index-1` on Linux and `~/Library/Caches/vel-modules/font-index-1` on macOS. Set `SILK_FONT_INDEX=0` to skip automatic caching. Windows and custom directories can call `loadIndex(path)` before scanning and `saveIndex(path)` afterward. Path, size and nanosecond modification time determine hits. An index hit loads only the descriptor. The first call to `data(id)` or `face(id)` opens the read-only mapping once, shared by all readers. A failed lazy mapping yields empty bytes. Keep files unchanged during use. Mapped file sizes, including deferred mappings, count toward `report().mapped`. When initial discovery falls back to copying, `maxBytes` limits heap storage.
+- Add an owned application font with `add(bytes)` or a read-only mapping with `addMapped(file)`. If the host already has descriptors it can use `addMappedFaces` or `addLazyFaces`. `appendFrom(&other)` copies descriptors, generic families and fallback registrations, sharing the underlying font storage by reference. Existing IDs stay stable. The original allocator must outlive all copies. `sourceIdentity` and `sourceReady` expose backing identity and readiness without forcing a mapping.
+- [DocumentFonts](system.vel) borrows the installed collection and owns a document-local collection. Register web fonts with `local.addFace` and optional CSS family, weight, width and style descriptors. A document family shadows its installed counterpart. `installed(name)` always searches the host, as required by CSS `local()`. Local face IDs follow the installed IDs.
+- [Fallback](fallback.vel) uses the collection's CSS family matching and caches character maps and script chains. Configure generic names with `addGeneric` or `defaultGenerics` (included in discovery), then register fallback families with `addScriptFallback` and `addFallback`. Use `chain` for named families or `matchGeneric` for a generic family. Pass selections to `FontMatcher.new(a, &collection)` through its `select` or `nextRun` methods. Script-specific fallbacks take precedence over general fallbacks, followed by remaining families in insertion order.
+- [Generated table readers](tables/) cover 52 OpenType families. Import individual modules such as `fonts.tables.cmap` to read borrowed layouts, record ranges and format unions. Arrays use byte slices, with native integers for offsets and fixed-point wire values. See the [API scope and reproduction commands](tables/README.md).
+- The [Wasm wrapper](wasm/) exposes shaping and font information.
 
 ## Verify against Silk
 
@@ -119,3 +186,6 @@ build/shaping-bench --bench "$data/fonts/Roboto-Regular.ttf" "$data/texts/en-wor
 ## Sources and licenses
 
 The Vel modules adapt Silk's `parse`, `shape`, `outline`, `faces` and `collection` sources. See [Fontations MIT](LICENSE-MIT), [Apache 2.0](LICENSE-APACHE) and [HarfBuzz / harfrust MIT](LICENSE-shape) notices. The Noto Sans, Noto Serif and Roboto Flex subsets are unchanged copies from [Silk's test-support fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/test-support/fonts), distributed under the SIL Open Font License for [Noto](fixtures/Noto-LICENSE-OFL.txt) and [Roboto Flex](fixtures/RobotoFlex-LICENSE-OFL.txt).
+
+
+The CFF font subsets come from Silk font-parse's [generated fixtures](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src/generated_cff_fixtures.silk). Noto Serif Display (Copyright 2022 The Noto Project Authors), Noto Sans CJK JP (Copyright 2014–2021 Adobe, reserved name Source) and Cantarell (Copyright 2019 The Cantarell Project Authors) use the [SIL Open Font License 1.1](fixtures/Noto-LICENSE-OFL.txt). The four small color fixtures come from Silk font-raster's tests. The raster tests verify palette and layer compositing, bitmap scaling, glyph upload reuse, and frame eviction. CFF tests compare command fingerprints from fontTools RecordingPen.

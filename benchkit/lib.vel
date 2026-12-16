@@ -1,0 +1,154 @@
+// Port of the Linux child measurement and statistics core in
+// silkjs/modules/benchkit/src/kit.silk. All argv data is built before fork.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { findStr }
+import std.time { Instant }
+
+static if (Target.os != TargetOs.Linux || Target.ptrSize != 8) {
+  compileError("benchkit requires a 64-bit Linux rusage ABI");
+}
+
+extern fn tmpfile() -> *void;
+extern fn fileno(file: *void) -> i32;
+extern fn fclose(file: *void) -> i32;
+extern fn fork() -> i32;
+extern fn dup2(old: i32, newFd: i32) -> i32;
+extern fn close(fd: i32) -> i32;
+extern fn execve(name: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
+extern fn _exit(status: i32);
+extern fn wait4(pid: i32, status: *i32, flags: i32, usage: *void) -> i32;
+extern fn __errno_location() -> *i32;
+extern fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+extern fn read(fd: i32, data: *void, len: usize) -> i64;
+
+pub struct Sample {
+  pub wallNs: u64,
+  pub cpuNs: u64,
+  pub maxRssKiB: u64,
+  pub minorFaults: u64,
+  pub majorFaults: u64,
+  pub computeNs: u64,
+}
+
+pub owned struct Run {
+  pub stats: Sample,
+  pub status: i32,
+  pub stdout: ByteBuf,
+  pub stderr: ByteBuf,
+}
+
+pub fn parseU64(s: str) -> Option<u64> {
+  if (s.len == 0) return .None;
+  n: u64 = 0;
+  for (i: usize = 0; i < s.len; i++) {
+    if (s[i] < '0' || s[i] > '9') return .None;
+    digit := @cast<u64>(s[i] - '0');
+    if (n > (0xffffffffffffffffu64 - digit) / 10) return .None;
+    n = n * 10 + digit;
+  }
+  return .Some(n);
+}
+
+pub fn numberAfter(s: str, marker: str) -> Option<u64> {
+  pos := match findStr(s, marker, 0) { .Some(p) => p, .None => { return .None; }, };
+  i := pos + marker.len;
+  while (i < s.len && (s[i] == ' ' || s[i] == 9)) i++;
+  start := i;
+  while (i < s.len && s[i] >= '0' && s[i] <= '9') i++;
+  return parseU64(s[start..i]);
+}
+
+fn capture(a: AllocRef, fd: i32) -> Result<ByteBuf, AllocError> {
+  if (unsafe { lseek(fd, 0, 0) } < 0) return .Err(.InvalidLayout);
+  out := ByteBuf.new(a);
+  chunk: [4096]u8 = {};
+  while (true) {
+    n := unsafe { read(fd, @cast<*void>(&mut chunk), 4096) };
+    if (n < 0) {
+      if (unsafe { *__errno_location() } == 4) continue;
+      return .Err(.InvalidLayout);
+    }
+    if (n == 0) break;
+    try out.pushBytes(chunk[0..@cast<usize>(n)]);
+  }
+  return .Ok(out);
+}
+
+fn startChild(a: AllocRef, args: &[str], out: i32, err: i32) -> Result<Run, AllocError> {
+  if (args.len == 0 || out <= 2 || err <= 2) return .Err(.InvalidLayout);
+  ownedArgs := Vec<ByteBuf>.new(a);
+  argv := Vec<*const u8>.new(a);
+  for (i: usize = 0; i < args.len; i++) {
+    if let .Some(_) = findStr(args[i], "\0", 0) { return .Err(.InvalidLayout); }
+    s := try ByteBuf.fromStr(a, args[i]);
+    ptr := try s.asCStr();
+    try argv.push(ptr);
+    try ownedArgs.push(s);
+  }
+  try argv.push(nullptr);
+  path: str = "PATH=/usr/bin:/bin\0";
+  locale: str = "LC_ALL=C\0";
+  zone: str = "TZ=UTC\0";
+  env: [4]*const u8 = { &path[0], &locale[0], &zone[0], nullptr };
+  argsPtr := argv.asSlice();
+  usage: [18]i64 = {};
+  status: i32 = 0;
+  begin := Instant.now();
+  pid := unsafe { fork() };
+  if (pid < 0) return .Err(.InvalidLayout);
+  if (pid == 0) {
+    unsafe {
+      if (dup2(out, 1) != 1 || dup2(err, 2) != 2) _exit(126);
+      _ := close(out);
+      _ := close(err);
+      _ := execve(argsPtr[0], &argsPtr[0], &env[0]);
+      _exit(127);
+    }
+  }
+  while (true) {
+    rc := unsafe { wait4(pid, &mut status, 0, @cast<*void>(&mut usage)) };
+    if (rc == pid) break;
+    if (rc < 0 && unsafe { *__errno_location() } == 4) continue;
+    return .Err(.InvalidLayout);
+  }
+  elapsed := begin.elapsed().asNs();
+  stdout := try capture(a, out);
+  stderr := try capture(a, err);
+  compute := match numberAfter(stderr.asStr(), "compute_ns ") { .Some(n) => n, .None => 0, };
+  // Linux LP64 rusage begins with ru_utime, ru_stime, ru_maxrss.
+  cpu := @cast<u64>(usage[0] + usage[2]) * 1000000000 + @cast<u64>(usage[1] + usage[3]) * 1000;
+  stats: Sample = { elapsed, cpu, @cast<u64>(usage[4]), @cast<u64>(usage[8]), @cast<u64>(usage[9]), compute };
+  result: Run = { stats, (status & 127) == 0 ? (status >> 8) & 255 : 128 + (status & 127), stdout, stderr };
+  return .Ok(result);
+}
+
+// Temporary streams avoid pipe capacity deadlocks if either output is large.
+// Start and finish timestamps bracket only fork through wait4.
+pub fn measure(a: AllocRef, args: &[str]) -> Result<Run, AllocError> {
+  out := unsafe { tmpfile() };
+  if (out == nullptr) return .Err(.InvalidLayout);
+  err := unsafe { tmpfile() };
+  if (err == nullptr) { unsafe { _ := fclose(out); } return .Err(.InvalidLayout); }
+  result := startChild(a, args, unsafe { fileno(out) }, unsafe { fileno(err) });
+  unsafe { _ := fclose(out); _ := fclose(err); }
+  return result;
+}
+
+pub fn median(values: &mut [u64]) -> u64 {
+  if (values.len == 0) return 0;
+  for (i: usize = 1; i < values.len; i++) {
+    v := values[i];
+    j := i;
+    while (j > 0 && values[j - 1] > v) {
+      values[j] = values[j - 1];
+      j--;
+    }
+    values[j] = v;
+  }
+  mid := values.len / 2;
+  if (values.len % 2 != 0) return values[mid];
+  return values[mid - 1] + (values[mid] - values[mid - 1]) / 2;
+}

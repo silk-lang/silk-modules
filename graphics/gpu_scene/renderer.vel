@@ -1,0 +1,217 @@
+// Device owns the resources. Allocate persistent uniforms, layer textures
+// and storage once per high water mark and release transient groups after
+// recording (the command encoder keeps its own references).
+import scene { Scene, allocated, OP_DRAW, OP_PUSH, OP_POP_MASK, MASK_LUMINANCE, NO_MASK }
+import generated_shaders { SCENE, COMPOSE }
+import modules { color }
+import std.mem { AllocRef }
+import std.collections.vec { Vec }
+import webgpu { Device, GpuError, Handle, PipelineOptions, Binding, Pass, Draw }
+import webgpu_sys as sys { WGPUColor }
+
+pub const FORMAT: u32 = sys.WGPUTextureFormat_RGBA8Unorm;
+
+pub fn pipeline(g: &mut Device, source: str, blend: bool, format: u32) -> Result<Handle,GpuError> {
+  code := try g.shader(source);
+  opts: PipelineOptions = { .vertexEntry = "vs", .fragmentEntry = "fs", .format = format,
+    .samples = 1, .premultiplied = blend };
+  return g.renderPipeline(code,opts);
+}
+
+pub fn write(g: &mut Device, buffer: Handle, words: &[u32]) -> Result<bool,GpuError> {
+  unsafe {
+    data: &[u8] = { .ptr = @cast<*const u8>(words.ptr), .len = words.len*4 };
+    return g.writeBuffer(buffer,0,data);
+  }
+}
+
+pub struct Storage {
+  pub handle: Handle,
+  pub size: usize,
+}
+
+impl Storage {
+  pub fn ensure(self: &mut Self, g: &mut Device, length: usize) -> Result<bool,GpuError> {
+    if (length <= self.size && g.live(self.handle)) return .Ok(false);
+    if (length > 0x7fffffffu32) return .Err(.InvalidRange);
+    n: usize = 32;
+    while (n < length) n *= 2;
+    self.handle = try g.buffer(n,sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_CopyDst);
+    self.size = n;
+    return .Ok(true);
+  }
+
+  pub fn upload(self: &mut Self, g: &mut Device, bytes: &[u8]) -> Result<bool,GpuError> {
+    changed := try self.ensure(g,bytes.len);
+    if (bytes.len != 0) try g.writeBuffer(self.handle,0,bytes);
+    return .Ok(changed);
+  }
+}
+
+fn clearColor(c: u32) -> WGPUColor {
+  v := color.premultiply(c);
+  value: WGPUColor = { @cast<f64>(v>>24)/255,@cast<f64>((v>>16)&255)/255,@cast<f64>((v>>8)&255)/255,@cast<f64>(v&255)/255 };
+  return value;
+}
+
+fn draw(g: &mut Device, view: Handle, clear: WGPUColor, load: bool, pipe: Handle,
+    group: Handle, from: u32, to: u32) -> Result<bool,GpuError> {
+  pass: Pass = { .color = view, .load = load, .clear = clear };
+  runs: [1]Draw = { { .pipeline = pipe, .group = group, .count = 6, .firstInstance = from, .instances = to-from } };
+  return g.render(pass,runs[..(from == to ? 0 : 1)]);
+}
+
+fn compose(g: &mut Device, pipeline: Handle, uniform: Handle, output: Handle, op: u32, mode: u32,
+    opacity: u32, flags: u32, backdrop: Handle, layer: Handle, mask: Handle) -> Result<bool,GpuError> {
+  header: [4]u32 = { op,mode,opacity,flags };
+  try write(g,uniform,header);
+  bindings: [4]Binding = { {0,uniform}, {1,backdrop}, {2,layer}, {3,mask} };
+  mark := g.mark();
+  group := try g.bindGroup(pipeline,bindings);
+  pass: Pass = { .color = output };
+  quad: [1]Draw = { { .pipeline = pipeline, .group = group, .count = 3, .instances = 1 } };
+  result := g.render(pass,quad);
+  g.resetTo(mark);
+  return result;
+}
+
+pub owned struct SceneRenderer {
+  pipe: Handle, composite: Handle,
+  canvas: Handle, group: Handle,
+  buffers: [4]Storage,
+  layers: Vec<Handle>,
+  params: Vec<Handle>,
+  width: u32, height: u32,
+  layerMark: usize, layerEnd: usize, layerTail: Handle,
+}
+
+impl SceneRenderer {
+  pub fn make(a: AllocRef, g: &mut Device) -> Result<Self,GpuError> {
+    pipe := try pipeline(g,SCENE,true,FORMAT);
+    composite := try pipeline(g,COMPOSE,false,FORMAT);
+    canvas := try g.buffer(16,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
+    out: SceneRenderer = { .pipe = pipe, .composite = composite, .canvas = canvas,
+      .layers = Vec<Handle>.new(a), .params = Vec<Handle>.new(a) };
+    return .Ok(out);
+  }
+
+  fn prepare(self: &mut Self, g: &mut Device, scene: &Scene) -> Result<usize,GpuError> {
+    header: [4]u32 = { scene.width(),scene.height(),scene.runCount(),0 };
+    try write(g,self.canvas,header);
+    ops := scene.stream();
+    high: usize = 0;
+    depth: usize = 0;
+    passes: usize = 1;
+    for (i: usize = 0; i < ops.len; i += 4) {
+      if (ops[i] == OP_PUSH) {
+        depth++;
+        if (depth > high) high = depth;
+      } else if (ops[i] != OP_DRAW) {
+        depth--;
+        passes++;
+      }
+    }
+    // Index zero is the root, followed by isolated layers, a spare target
+    // and a distinct persistent image for each mask.
+    need := high+2+scene.maskCount();
+    // A caller can release a frame allocation and replace it with an
+    // unrelated texture at the same stack index. Check the generation too.
+    if (ops.len > 0 && self.layerEnd != 0 && !g.live(self.layerTail)) {
+      self.layers.clear();
+      self.params.clear();
+      self.layerEnd = 0;
+    }
+    if (ops.len > 0 && (self.width != scene.width() || self.height != scene.height() ||
+        self.layers.len() < need || self.params.len() < passes)) {
+      if (self.layerEnd != 0 && g.mark() == self.layerEnd) {
+        g.resetTo(self.layerMark);
+        self.layers.clear();
+        self.params.clear();
+      }
+      if (self.width != scene.width() || self.height != scene.height()) {
+        self.layers.clear();
+        self.params.clear();
+      }
+      if (self.layers.isEmpty()) self.layerMark = g.mark();
+      else if (self.layerEnd != g.mark()) self.layerMark = g.mark();
+      self.width = scene.width();
+      self.height = scene.height();
+      while (self.layers.len() < need) {
+        t := try g.texture(self.width,self.height,FORMAT,1,sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_TextureBinding);
+        view := try g.textureView(t);
+        try allocated(self.layers.push(view));
+        self.layerTail = view;
+      }
+      while (self.params.len() < passes) {
+        p := try g.buffer(16,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
+        try allocated(self.params.push(p));
+        self.layerTail = p;
+      }
+      self.layerEnd = g.mark();
+    }
+    changed := try self.buffers[0].upload(g,scene.runs());
+    if (try self.buffers[1].upload(g,scene.alphas())) changed = true;
+    if (try self.buffers[2].upload(g,scene.paints())) changed = true;
+    if (try self.buffers[3].upload(g,scene.ramps())) changed = true;
+    if (changed || !g.live(self.group)) {
+      b: [5]Binding = { {0,self.canvas}, {1,self.buffers[0].handle}, {2,self.buffers[1].handle},
+        {3,self.buffers[2].handle}, {4,self.buffers[3].handle} };
+      self.group = try g.bindGroup(self.pipe,b);
+    }
+    return .Ok(high+1);
+  }
+
+  // Encode into an active encoder. Use one renderer per unsubmitted scene,
+  // since storage writes are queued before the next submission.
+  pub fn encode(self: &mut Self, g: &mut Device, scene: &Scene, target: Handle, background: u32) -> Result<bool,GpuError> {
+    if (scene.openLayers() != 0 || !g.live(target)) return .Err(.InvalidState);
+    if (scene.width() == 0 || scene.height() == 0) return .Err(.InvalidRange);
+    spare := try self.prepare(g,scene);
+    ops := scene.stream();
+    bg := clearColor(background);
+    if (ops.len == 0) return draw(g,target,bg,false,self.pipe,self.group,0,scene.runCount());
+    stack := self.layers.asMutSlice();
+    uniform := self.params.asSlice();
+    blank: WGPUColor = {};
+    try draw(g,stack[0],bg,false,self.pipe,self.group,0,0);
+    pass: usize = 0;
+    current: usize = 0;
+    drawn: u32 = 0;
+    for (i: usize = 0; i < ops.len; i += 4) {
+      op := ops[i];
+      a := ops[i+1];
+      b := ops[i+2];
+      c := ops[i+3];
+      if (op == OP_DRAW) {
+        try draw(g,stack[current],blank,true,self.pipe,self.group,a,b);
+        drawn = b;
+      } else if (op == OP_PUSH) {
+        current++;
+        try draw(g,stack[current],blank,false,self.pipe,self.group,0,0);
+      } else {
+        layer := stack[current--];
+        mask := c == NO_MASK ? layer : stack[spare+1+c];
+        flags: u32 = c == NO_MASK ? 0 : 1;
+        if (op == OP_POP_MASK) {
+          if (b == MASK_LUMINANCE) flags |= 2;
+          try compose(g,self.composite,uniform[pass++],stack[spare+1+a],1,0,255,flags,layer,layer,mask);
+        } else {
+          parent := stack[current];
+          try compose(g,self.composite,uniform[pass++],stack[spare],0,a,b,flags,parent,layer,mask);
+          stack[current] = stack[spare];
+          stack[spare] = parent;
+        }
+      }
+    }
+    if (drawn < scene.runCount()) try draw(g,stack[0],blank,true,self.pipe,self.group,drawn,scene.runCount());
+    return compose(g,self.composite,uniform[pass],target,2,0,255,0,stack[0],stack[0],stack[0]);
+  }
+
+  pub fn render(self: &mut Self, g: &mut Device, scene: &Scene, target: Handle, background: u32) -> Result<bool,GpuError> {
+    try g.begin();
+    match self.encode(g,scene,target,background) {
+      .Ok(_) => {}, .Err(e) => { g.discard(); return .Err(e); }
+    }
+    return g.submit();
+  }
+}

@@ -1,0 +1,203 @@
+// Borrowed messages keep both encode and decode paths free of per-field
+// allocations. A Packet owns the bytes received by the connection.
+import wire { Reader, Writer, DBusError, MAX_ARRAY, MAX_MESSAGE, validateSignature }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.text { eq }
+
+pub enum MessageType : u8 { Invalid, MethodCall, MethodReturn, Error, Signal }
+pub const NO_REPLY_EXPECTED: u8 = 1;
+pub const NO_AUTO_START: u8 = 2;
+
+pub struct Message<'a> {
+  pub kind: MessageType,
+  pub flags: u8,
+  pub serial: u32,
+  pub path: str<'a>,
+  pub interfaceName: str<'a>,
+  pub member: str<'a>,
+  pub errorName: str<'a>,
+  pub replySerial: u32,
+  pub destination: str<'a>,
+  pub sender: str<'a>,
+  pub signature: str<'a>,
+  pub body: &'a [u8],
+  pub bigEndian: bool,
+}
+pub struct Decoded<'a> { pub message: Message<'a>, pub length: usize }
+
+fn stringField(out: &mut Writer, code: u8, signature: str, value: str) -> Result<bool, DBusError> {
+  if (value.len == 0) return .Ok(false);
+  try out.beginStruct();
+  try out.byte(code);
+  try out.variant(signature);
+  if (code == 8) return out.signature(value);
+  return out.string(value);
+}
+
+impl<'a> Message<'a> {
+  pub fn methodCall(destination: str<'a>, path: str<'a>, interfaceName: str<'a>, member: str<'a>) -> Self {
+    m: Self = { .kind = MessageType.MethodCall, .path = path, .interfaceName = interfaceName,
+                .member = member, .destination = destination };
+    return m;
+  }
+  pub fn signal(path: str<'a>, interfaceName: str<'a>, member: str<'a>) -> Self {
+    m: Self = { .kind = MessageType.Signal, .path = path, .interfaceName = interfaceName, .member = member };
+    return m;
+  }
+  pub fn methodReturn(call: &Message<'a>) -> Self {
+    m: Self = { .kind = MessageType.MethodReturn, .flags = NO_AUTO_START,
+                .destination = call.sender, .replySerial = call.serial };
+    return m;
+  }
+  pub fn errorReply(call: &Message<'a>, name: str<'a>, text: str, body: &'a mut Writer) -> Result<Self, DBusError> {
+    body.clear();
+    try body.string(text);
+    m: Self = { .kind = MessageType.Error, .flags = NO_AUTO_START, .errorName = name,
+                .destination = call.sender, .replySerial = call.serial, .signature = "s", .body = body.asSlice() };
+    return .Ok(m);
+  }
+  pub fn setBody(self: &mut Self, signature: str<'a>, body: &'a Writer) {
+    self.signature = signature;
+    self.body = body.asSlice();
+    self.bigEndian = false;
+  }
+  pub fn reader(self: &Self) -> Reader<'a> { return Reader.make(self.body, self.bigEndian); }
+  pub fn isCall(self: &Self, interfaceName: str, member: str) -> bool {
+    return self.kind == MessageType.MethodCall && eq(self.interfaceName, interfaceName) && eq(self.member, member);
+  }
+  pub fn isSignal(self: &Self, interfaceName: str, member: str) -> bool {
+    return self.kind == MessageType.Signal && eq(self.interfaceName, interfaceName) && eq(self.member, member);
+  }
+  pub fn validHeader(self: &Self) -> bool {
+    if ((self.signature.len == 0) != (self.body.len == 0)) return false;
+    return match self.kind {
+      .MethodCall => self.path.len > 0 && self.member.len > 0,
+      .Signal => self.path.len > 0 && self.interfaceName.len > 0 && self.member.len > 0,
+      .MethodReturn => self.replySerial != 0,
+      .Error => self.replySerial != 0 && self.errorName.len > 0,
+      .Invalid => false,
+    };
+  }
+  pub fn validateBody(self: &Self) -> Result<bool, DBusError> {
+    r := self.reader();
+    try r.skipAll(self.signature);
+    if (!r.atEnd()) return .Err(.Malformed);
+    return .Ok(true);
+  }
+  // Serialize one message to reusable storage. Reject big-endian body
+  // forwarding rather than marking it little endian without conversion.
+  pub fn encodeInto(self: &Self, serial: u32, out: &mut Writer) -> Result<bool, DBusError> {
+    if (serial == 0 || !self.validHeader() || self.body.len > MAX_MESSAGE) return .Err(.Malformed);
+    if (self.bigEndian && self.body.len > 0) return .Err(.Unsupported);
+    out.clear();
+    try out.byte('l');
+    try out.byte(@cast<u8>(self.kind));
+    try out.byte(self.flags);
+    try out.byte(1);
+    try out.uint32(@cast<u32>(self.body.len));
+    try out.uint32(serial);
+    fields := try out.beginArray(8);
+    try stringField(out, 1, "o", self.path);
+    try stringField(out, 2, "s", self.interfaceName);
+    try stringField(out, 3, "s", self.member);
+    try stringField(out, 4, "s", self.errorName);
+    if (self.replySerial != 0) {
+      try out.beginStruct();
+      try out.byte(5);
+      try out.variant("u");
+      try out.uint32(self.replySerial);
+    }
+    try stringField(out, 6, "s", self.destination);
+    try stringField(out, 7, "s", self.sender);
+    try stringField(out, 8, "g", self.signature);
+    try out.endArray(fields);
+    try out.pad(8);
+    if (out.length() > MAX_MESSAGE - self.body.len) return .Err(.Malformed);
+    return out.raw(self.body);
+  }
+  pub fn encode(self: &Self, a: AllocRef, serial: u32) -> Result<ByteBuf, DBusError> {
+    writer := Writer.make(a);
+    try self.encodeInto(serial, &mut writer);
+    return .Ok(writer.finish());
+  }
+}
+
+// The fixed header is 16 bytes including the header fields' array length.
+fn readU32(data: &[u8], at: usize, big: bool) -> u32 {
+  value: u32 = 0;
+  for (i: usize = 0; i < 4; i++) value |= @cast<u32>(data[at + i]) << ((big ? 3 - i : i) * 8);
+  return value;
+}
+
+pub fn messageLength(data: &[u8]) -> Result<usize, DBusError> {
+  if (data.len < 16) return .Ok(0);
+  if ((data[0] != 'l' && data[0] != 'B') || data[3] != 1) return .Err(.Malformed);
+  big := data[0] == 'B';
+  body: usize = readU32(data, 4, big);
+  fields: usize = readU32(data, 12, big);
+  if (fields > MAX_ARRAY || body > MAX_MESSAGE) return .Err(.Malformed);
+  header := (16 + fields + 7) & ~7usize;
+  if (body > MAX_MESSAGE - header) return .Err(.Malformed);
+  return .Ok(header + body);
+}
+
+// Only the first complete frame is decoded. Header fields are checked now,
+// body values on demand through reader() or all at once via validateBody().
+pub fn decode<'a>(data: &'a [u8]) -> Result<Option<Decoded<'a>>, DBusError> {
+  total := try messageLength(data);
+  if (total == 0 || total > data.len) return .Ok(.None);
+  big := data[0] == 'B';
+  bodySize := readU32(data, 4, big);
+  kind := match data[1] {
+    1 => MessageType.MethodCall, 2 => MessageType.MethodReturn, 3 => MessageType.Error,
+    4 => MessageType.Signal, _ => { return .Err(.Malformed); },
+  };
+  m: Message<'a> = { .kind = kind, .flags = data[2], .serial = readU32(data, 8, big),
+                     .body = data[total - bodySize..total], .bigEndian = big };
+  if (m.serial == 0) return .Err(.Malformed);
+  r := Reader.make(data[..total - bodySize], big);
+  r.position = 12;
+  end := try r.beginArray(8);
+  seen: [256]bool = {};
+  while (r.position < end) {
+    try r.beginStruct();
+    code := try r.byte();
+    if (code == 0 || seen[code]) return .Err(.Malformed);
+    seen[code] = true;
+    sig := try r.signature();
+    expected: str = match code {
+      1 => "o", 2 | 3 | 4 | 6 | 7 => "s", 5 | 9 => "u", 8 => "g", _ => "",
+    };
+    if (expected.len > 0 && !eq(sig, expected)) return .Err(.Malformed);
+    match code {
+      1 => { m.path = try r.objectPath(); },
+      2 => { m.interfaceName = try r.string(); },
+      3 => { m.member = try r.string(); },
+      4 => { m.errorName = try r.string(); },
+      5 => { m.replySerial = try r.uint32(); },
+      6 => { m.destination = try r.string(); },
+      7 => { m.sender = try r.string(); },
+      8 => { m.signature = try r.signature(); },
+      9 => { if ((try r.uint32()) != 0) return .Err(.Unsupported); },
+      _ => { try r.skip(sig); },
+    };
+  }
+  if (r.position != end || !m.validHeader()) return .Err(.Malformed);
+  try r.align(8);
+  d: Decoded<'a> = { m, total };
+  return .Ok(.Some(d));
+}
+
+pub owned struct Packet {
+  pub bytes: ByteBuf,
+  pub kind: MessageType,
+  pub replySerial: u32,
+}
+impl Packet {
+  pub fn message<'a>(self: &'a Self) -> Result<Message<'a>, DBusError> {
+    return match try decode(self.bytes.asBytes()) {
+      .Some(d) => .Ok(d.message), .None => .Err(.Malformed),
+    };
+  }
+}

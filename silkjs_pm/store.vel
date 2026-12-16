@@ -1,0 +1,248 @@
+// File and package records compatible with Silk pkg/store.silk.
+import std.fs
+import std.text
+import std.path
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.crypto.sha2 { Sha256, Sha256Digest }
+import std.encoding.hex
+import std.compress { inflateGzip }
+import std.compress.archive { isSafePath }
+import std.compress.tar { Reader }
+import std.encoding.endian { readU32Le }
+
+pub enum StoreError { Io, Allocation, Archive, Limit }
+
+pub struct FileEntry {
+  start: usize,
+  end: usize,
+  pub key: Sha256Digest,
+  pub size: u64,
+  pub executable: bool,
+}
+
+pub owned struct PackageFiles {
+  names: ByteBuf,
+  files: Vec<FileEntry>,
+}
+
+fn valid(name: str) -> bool {
+  if (!isSafePath(name)) return false;
+  start: usize = 0;
+  for (i: usize = 0; i <= name.len; i++) {
+    if (i < name.len && (name[i] == 10 || name[i] == 13)) return false;
+    if (i < name.len && name[i] != '/') continue;
+    if (text.eq(name[start..i],"node_modules")) return false;
+    start = i+1;
+  }
+  return true;
+}
+
+impl PackageFiles {
+  pub fn new(a: AllocRef) -> Self {
+    files: Self = { ByteBuf.new(a), Vec<FileEntry>.new(a) };
+    return files;
+  }
+  fn append(self: &mut Self, name: str, key: Sha256Digest, size: u64, executable: bool) -> Result<bool, AllocError> {
+    start := self.names.len();
+    try self.names.pushStr(name);
+    item: FileEntry = { start,self.names.len(),key,size,executable };
+    return self.files.push(item);
+  }
+  pub fn all(self: &Self) -> &[FileEntry] { return self.files.asSlice(); }
+  pub fn name(self: &Self, entry: &FileEntry) -> str {
+    return self.names.asStr()[entry.start..entry.end];
+  }
+  pub fn encode(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    index := ByteBuf.new(a);
+    for (i: usize = 0; i < self.files.len(); i++) {
+      file := &self.files.asSlice()[i];
+      key: [64]u8 = {};
+      file.key.toHex(&mut key);
+      try index.pushBytes(key);
+      try index.pushStr(file.executable ? " x " : " - ");
+      try index.pushU64(file.size);
+      try index.push(' ');
+      try index.pushStr(self.name(file));
+      try index.push(10);
+    }
+    try index.pushStr("end ");
+    try index.pushU64(@cast<u64>(self.files.len()));
+    try index.push(10);
+    return .Ok(index);
+  }
+  pub fn decode(a: AllocRef, raw: str) -> Result<Option<Self>, AllocError> {
+    files := PackageFiles.new(a);
+    cursor: usize = 0;
+    while (cursor < raw.len) {
+      stop := match text.findByte(raw,10,cursor) { .Some(v) => v, _ => { return .Ok(.None); } };
+      line := raw[cursor..stop];
+      cursor = stop+1;
+      if (text.startsWith(line,"end ")) {
+        count := match text.parseU64(line[4..]) { .Some(v) => v, _ => { return .Ok(.None); } };
+        if (cursor != raw.len || count != @cast<u64>(files.files.len())) return .Ok(.None);
+        return .Ok(.Some(files));
+      }
+      if (line.len < 70 || line[64] != ' ' || line[66] != ' ' || (line[65] != 'x' && line[65] != '-')) return .Ok(.None);
+      digest: Sha256Digest = {};
+      if let .Err(_) = hex.decode(line[..64],digest.bytes[..]) { return .Ok(.None); }
+      sep := match text.findByte(line,' ',67) { .Some(v) => v, _ => { return .Ok(.None); } };
+      size := match text.parseU64(line[67..sep]) { .Some(v) => v, _ => { return .Ok(.None); } };
+      name := line[sep+1..];
+      if (!valid(name)) return .Ok(.None);
+      try files.append(name,digest,size,line[65] == 'x');
+    }
+    return .Ok(.None);
+  }
+}
+
+pub fn decompress(a: AllocRef, data: &[u8], limit: usize) -> Result<ByteBuf, StoreError> {
+  if (data.len < 18) return .Err(.Archive);
+  length := @cast<usize>(readU32Le(data, data.len - 4));
+  if (length > limit) return .Err(.Limit);
+  tar := ByteBuf.new(a);
+  if let .Err(_) = tar.pushRepeated(0,length) { return .Err(.Allocation); }
+  if (match inflateGzip(data, tar.asMutBytes()) { .Some(size) => size != length, .None => true }) return .Err(.Archive);
+  return .Ok(tar);
+}
+
+fn storePath(a: AllocRef, root: str, area: str, key: &Sha256Digest, executable: bool) -> Result<ByteBuf, AllocError> {
+  hexKey: [64]u8 = {};
+  key.toHex(&mut hexKey);
+  file := try path.join(a,root,area);
+  try file.push('/');
+  try file.pushBytes(hexKey[..2]);
+  try file.push('/');
+  try file.pushBytes(hexKey[2..]);
+  if (executable) try file.pushStr("-x");
+  return .Ok(file);
+}
+
+fn publish(a: AllocRef, file: str, data: str, mode: u32) -> Result<bool, StoreError> {
+  parts: [1]str = { data };
+  if let .Ok(_) = fs.writeFileAtomicMode(a,file,parts[..],mode) { return .Ok(true); }
+  if let .Err(_) = fs.mkdirAll(a,path.parent(file)) { return .Err(.Io); }
+  return match fs.writeFileAtomicMode(a,file,parts[..],mode) { .Ok(_) => .Ok(true), _ => .Err(.Io) };
+}
+
+pub struct Store<'a> {
+  alloc: AllocRef,
+  root: str<'a>,
+}
+
+impl<'a> Store<'a> {
+  pub fn at(a: AllocRef, root: str<'a>) -> Self {
+    store: Self = { a,root };
+    return store;
+  }
+  pub fn filePath(self: &Self, key: &Sha256Digest, executable: bool) -> Result<ByteBuf, StoreError> {
+    return match storePath(self.alloc,self.root,"files",key,executable) { .Ok(v) => .Ok(v), _ => .Err(.Allocation) };
+  }
+  pub fn addFile(self: &Self, data: str, executable: bool) -> Result<Sha256Digest, StoreError> {
+    key := Sha256.hash(data);
+    file := try self.filePath(&key,executable);
+    if let .Ok(st) = fs.lstat(self.alloc,file.asStr()) {
+      if (st.isFile && st.size == data.len && ((st.mode & 0o111) != 0) == executable) {
+        if let .Ok(current) = fs.readFile(self.alloc,file.asStr()) {
+          if (current.eqStr(data)) return .Ok(key);
+        }
+      }
+    }
+    try publish(self.alloc,file.asStr(),data,executable ? 0o555 : 0o444);
+    return .Ok(key);
+  }
+  pub fn capture(self: &Self, files: &mut PackageFiles, name: str, data: str, executable: bool) -> Result<bool, StoreError> {
+    if (!valid(name)) return .Err(.Archive);
+    key := try self.addFile(data,executable);
+    if let .Err(_) = files.append(name,key,@cast<u64>(data.len),executable) { return .Err(.Allocation); }
+    return .Ok(true);
+  }
+  pub fn addTarball(self: &Self, data: str, limit: usize) -> Result<PackageFiles, StoreError> {
+    tar := try decompress(self.alloc,data,limit);
+    reader := match Reader.open(tar.asBytes(),@cast<u64>(limit)) { .Ok(v) => v, _ => { return .Err(.Archive); } };
+    files := PackageFiles.new(self.alloc);
+    name: [4096]u8 = {};
+    while (true) {
+      item := match reader.next() { .Ok(v) => v, _ => { return .Err(.Archive); } };
+      member := match item { .Some(v) => v, _ => { break; } };
+      if (member.directory) continue;
+      len := match member.path(name[..]) { .Ok(v) => v, _ => { return .Err(.Archive); } };
+      slash := match text.findByte(name[..len],'/',0) { .Some(i) => i, _ => { return .Err(.Archive); } };
+      relative: str = name[slash+1..len];
+      try self.capture(&mut files,relative,member.data,member.executable);
+    }
+    return .Ok(files);
+  }
+  pub fn record(self: &Self, id: str, files: &PackageFiles) -> Result<bool, StoreError> {
+    key := Sha256.hash(id);
+    file := match storePath(self.alloc,self.root,"index",&key,false) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    bytes := match files.encode(self.alloc) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    return publish(self.alloc,file.asStr(),bytes.asStr(),0o644);
+  }
+  pub fn recorded(self: &Self, id: str) -> Result<Option<PackageFiles>, StoreError> {
+    key := Sha256.hash(id);
+    file := match storePath(self.alloc,self.root,"index",&key,false) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+    bytes := match fs.readFile(self.alloc,file.asStr()) { .Ok(v) => v, _ => { return .Ok(.None); } };
+    return match PackageFiles.decode(self.alloc,bytes.asStr()) { .Ok(v) => .Ok(v), _ => .Err(.Allocation) };
+  }
+  pub fn makeExecutable(self: &Self, key: &Sha256Digest) -> Result<bool, StoreError> {
+    file := try self.filePath(key,false);
+    data := match fs.readFile(self.alloc,file.asStr()) { .Ok(v) => v, _ => { return .Err(.Io); } };
+    actual := try self.addFile(data.asStr(),true);
+    if (!actual.eq(key)) return .Err(.Archive);
+    return .Ok(true);
+  }
+
+  // Check the whole record before publishing any links. A missing file
+  // permits recovery from the verified compressed archive.
+  pub fn complete(self: &Self, files: &PackageFiles, limit: usize) -> Result<bool, StoreError> {
+    left := limit;
+    items := files.all();
+    for (i: usize = 0; i < items.len; i++) {
+      entry := &items[i];
+      if (entry.size > @cast<u64>(left)) return .Err(.Limit);
+      left -= @cast<usize>(entry.size);
+      file := try self.filePath(&entry.key,entry.executable);
+      stat := match fs.lstat(self.alloc,file.asStr()) { .Ok(v) => v, _ => { return .Ok(false); } };
+      if (!stat.isFile || stat.size != entry.size || ((stat.mode & 0o111) != 0) != entry.executable) return .Ok(false);
+      data := match fs.readFile(self.alloc,file.asStr()) { .Ok(v) => v, _ => { return .Ok(false); } };
+      digest := Sha256.hash(data.asBytes());
+      if (!digest.eq(&entry.key)) return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  pub fn materialize(self: &Self, files: &PackageFiles, dir: str, bins: &[str], privateCopy: bool) -> Result<bool, StoreError> {
+    items := files.all();
+    a := self.alloc;
+    found := false;
+    for (i: usize = 0; i < items.len; i++) {
+      entry := &items[i];
+      name := files.name(entry);
+      if (text.eq(name,"package.json")) found = true;
+      executable := entry.executable;
+      for (j: usize = 0; j < bins.len && !executable; j++) {
+        bin := bins[j];
+        while (text.startsWith(bin,"./")) bin = bin[2..];
+        if (text.eq(name,bin)) executable = true;
+      }
+      if (executable && !entry.executable) try self.makeExecutable(&entry.key);
+      src := try self.filePath(&entry.key,executable);
+      dest := match path.join(a,dir,name) { .Ok(v) => v, _ => { return .Err(.Allocation); } };
+      if (!privateCopy) {
+        if let .Ok(_) = fs.hardLink(a,src.asStr(),dest.asStr()) { continue; }
+      }
+      if let .Err(_) = fs.mkdirAll(a,path.parent(dest.asStr())) { return .Err(.Io); }
+      if (!privateCopy) {
+        if let .Ok(_) = fs.hardLink(a,src.asStr(),dest.asStr()) { continue; }
+      }
+      // Cross-filesystem installations and builds get independent inodes.
+      data := match fs.readFile(a,src.asStr()) { .Ok(v) => v, _ => { return .Err(.Io); } };
+      try publish(a,dest.asStr(),data.asStr(),executable ? 0o755 : 0o644);
+    }
+    if (!found) return .Err(.Archive);
+    return .Ok(true);
+  }
+}

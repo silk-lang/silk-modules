@@ -1,0 +1,193 @@
+// Standalone run-test262 command. Parallel workers share only immutable
+// configuration and bytecode. Reports and all VM allocations are thread-local.
+import config as config { Options, compare }
+import metadata
+import silkjs { Bytecode }
+import execution as execution { Harness }
+import report as report { Report }
+import host
+import std.collections.slice
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem { AllocRef, AllocError, SystemAllocator }
+import std.thread as thread { ThreadScope }
+import std.fs
+import std.env
+import std.io
+
+extern fn clock() -> i64;
+extern fn isatty(fd: i32) -> i32;
+fn cpuMs() -> u64 { return @cast<u64>(unsafe { clock() }) / 1000; }
+
+fn test(a: AllocRef, o: &Options, image: &Bytecode, cached: &mut Harness, known: str, index: usize, r: &mut Report) -> Result<bool, AllocError> {
+  path := &o.tests.asSlice()[index];
+  single := o.single || o.prepared;
+  if (!single) {
+    if let .Some(_) = slice.binarySearchBy<ByteBuf>(o.excludes.asSlice(), path, compare) {
+      r.excluded++;
+      return .Ok(true);
+    }
+    if (@cast<i64>(index) < o.start || (o.stop >= 0 && @cast<i64>(index) > o.stop)) {
+      r.skipped++;
+      return .Ok(true);
+    }
+  }
+  file := path.asStr();
+  input := match fs.readFile(a, file) {
+    .Ok(v) => v, .Err(_) => {
+      config.fileError(file);
+      r.fatal = true;
+      return .Ok(false);
+    },
+  };
+  m := try metadata.parse(a, o, file, input.asStr(), r.counts.asMutSlice(), &mut r.stdout);
+  log := single || (o.threads == 1 && o.report.len() != 0 && !o.report.eqStr("none"));
+  console := single || o.report.eqStr("-");
+  // Metadata warnings precede the corresponding serial report heading.
+  if (r.stdout.len() > 0) try r.flush(false);
+  if (log && !single) try r.describe(index, file, &m);
+  if (m.skip) {
+    r.skipped++;
+    return r.flush(console);
+  }
+  start := env.monotonicNs();
+  cpu := cpuMs();
+  if (!(try cached.prepare(a, image, &m))) {
+    r.fatal = true;
+    return .Ok(false);
+  }
+  failed := false;
+  for (pass := 0; pass < 2; pass++) {
+    strict := pass == 1;
+    if (strict ? !m.strict : !m.sloppy) continue;
+    observation := try execution.run (a, cached, &m, strict, o.prepared, file, input.asStr());
+    if (!(try r.observe(o, index, &m, strict, &observation, known, log))) return .Ok(false);
+    if (observation.failed) {
+      failed = true;
+      break;
+    }
+  }
+  r.tests++;
+  try r.flush(console);
+  if (failed) {
+    r.failed++;
+    if (!o.prepared && log) try r.log.pushStr("  FAILED\n");
+  }
+  elapsed := (env.monotonicNs() - start) / 1000000;
+  used := cpuMs() - cpu;
+  if (log && !single && used >= 100) {
+    try r.log.pushStr(" time: ");
+    try r.log.pushU64(used);
+    try r.log.pushStr(" ms\n");
+  }
+  if (o.slow > 0 && elapsed >= @cast<u64>(o.slow)) {
+    try r.stderr.push(10);
+    try r.stderr.pushStr(file);
+    try r.stderr.pushStr(" (");
+    try r.stderr.pushU64(elapsed);
+    try r.stderr.pushStr(" ms)\n");
+  }
+  return r.flush(console);
+}
+
+fn work(a: AllocRef, o: &Options, image: &Bytecode, known: str, worker: usize, r: &mut Report) -> Result<bool, AllocError> {
+  cached := Harness.empty(a);
+  for (i := worker; i < o.tests.len(); i += @cast<usize>(o.threads)) {
+    if (!(try test(a, o, image, &mut cached, known, i, r))) return .Ok(false);
+    if (o.progress != 0 && worker == 0 && (i % 64 == 0 || i + 1 == o.tests.len())) {
+      line := ByteBuf.new(a);
+      try line.pushU64(i + 1);
+      try line.push(47);
+      try line.pushU64(o.tests.len());
+      if (!o.compact) {
+        try line.pushStr("  ");
+        try line.pushStr(o.tests.asSlice()[i].asStr());
+      }
+      try line.pushStr("\x1b[K\r");
+      io.eprint(line.asStr());
+    }
+  }
+  return .Ok(true);
+}
+
+// The scoped joins below guarantee that the pointers outlive every worker.
+// No two workers have the same output slot, and the shared inputs are never
+// mutated while a scope is active.
+struct Worker {
+  options: *const Options, image: *const Bytecode, known: *const ByteBuf, index: usize, result: *Report,
+}
+unsafe impl Send for Worker {}
+fn workerEntry(w: Worker) {
+  system := SystemAllocator.new();
+  a := AllocRef.from(&mut system);
+  unsafe {
+    if let .Err(_) = work(a, &*w.options, &*w.image, (*w.known).asStr(), w.index, &mut *w.result) { (*w.result).fatal = true; }
+  }
+}
+fn run (a: AllocRef, o: &mut Options) -> Result<i32, AllocError> {
+  known := ByteBuf.new(a);
+  if (!o.prepared && o.errors.len() != 0) {
+    known = match fs.readFile(a, o.errors.asStr()) {
+      .Ok(v) => v, .Err(_) => {
+        config.fileError(o.errors.asStr());
+        return .Ok(1);
+      },
+    };
+  }
+  try config.prepare(a, o, known.asStr());
+  if (o.update) known.clear();
+  if (o.progress < 0) o.progress = unsafe { isatty(2) };
+  if (o.threads == 0) o.threads = @cast<i32>(thread.availableParallelism());
+  if (o.threads < 1) o.threads = 1;
+  if (@cast<usize>(o.threads) > o.tests.len()) o.threads = o.tests.len() == 0 ? 1 : @cast<i32>(o.tests.len());
+  if (o.prepared) o.threads = 1;
+  ledger := false;
+  if let .Some(value) = try env.get(a, "SILK_TEST262_LEDGER") { ledger = value.eqStr("1"); }
+  result := try Report.make(a, o);
+  start := cpuMs();
+  image := try host.build(a);
+  if (o.threads == 1) try work(a, o, &image, known.asStr(), 0, &mut result);
+  else {
+    pool := SystemAllocator.new();
+    reports := Vec<Report>.new(a);
+    for (i := 0; i < o.threads; i++) try reports.push(try Report.make(a, o));
+    {
+      scope := ThreadScope.new(pool.syncAllocRef());
+      slots := reports.asMutSlice();
+      for (i: usize = 0; i < slots.len; i++) {
+        w: Worker = {};
+        unsafe {
+          w.options = @cast<*const Options>(o);
+          w.image = @cast<*const Bytecode>(&image);
+          w.known = @cast<*const ByteBuf>(&known);
+          w.index = i;
+          w.result = slots.ptr + i;
+        }
+        if let .Err(_) = scope.spawnWith<Worker>(w, workerEntry){
+          io.eprintln("run-test262: unable to start worker");
+          return .Ok(1);
+        }
+      }
+      scope.joinAll();
+    }
+    for (i: usize = 0; i < reports.len(); i++) try result.merge(&mut reports.asMutSlice()[i]);
+  }
+  if (!(try result.save(o))) return .Ok(1);
+  return report.summary(a, o, &result, cpuMs() - start, ledger);
+}
+
+fn program(a: AllocRef, args: &[str]) -> Result<i32, AllocError> {
+  o := config.options(a);
+  status := try config.parse(a, &mut o, args);
+  if (status != 0) return .Ok(status);
+  try env.setVar(a, "TZ", "America/Los_Angeles");
+  return run (a, &mut o);
+}
+fn main(argc: i32, argv: **u8) -> i32 {
+  system := SystemAllocator.new();
+  a := system.syncAllocRef().asAllocRef();
+  args := match env.argsFromMain(a, argc, argv) { .Ok(v) => v, .Err(_) => { return 2; }, };
+  return match program(a, args.asSlice()) {
+    .Ok(v) => v, .Err(_) => { io.eprintln("run-test262: allocation or internal error"); 1 },
+  };
+}

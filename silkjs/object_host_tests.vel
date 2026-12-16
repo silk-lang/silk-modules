@@ -1,0 +1,298 @@
+// Port of the native property hook, lazy initialization and live cell
+// tests. Calls run against real VM objects, callbacks and weak tables.
+import lib as js { VM, Value, PropertyDescriptor }
+import object_host { ObjectHost, Operation, Request, Response, Hooks, method }
+import shapes { Slot }
+import value { same }
+import std.io
+import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
+import std.mem.metrics { MeteredAllocator }
+import std.mem.system { SystemAllocator }
+import test_budget { Budget }
+
+struct State {
+  events: usize, calls: usize, mode: usize, outer: Value, result: Value,
+  extensible: bool, nested: bool, seen: Value,
+}
+
+impl Hooks for State {
+  fn invoke(self: &mut Self, vm: &mut VM, request: Request) -> Result<Response,AllocError> {
+    self.events=self.events*16+@cast<usize>(request.op)+1;
+    self.calls++;
+    self.seen=request.receiver;
+    if (self.mode==3) try vm.setPrototype(self.outer,js.item(.Null,0),true);
+    if (self.mode==2 || self.mode==3 || self.mode==7) {
+      empty: &[Value]={};
+      if (!try unsafe {vm.collect(empty)}) return .Err(.InvalidLayout);
+    }
+    if (self.mode==2) { vm.raise(js.number(707));return .Ok({}); }
+    if (self.mode==4) return .Err(.OutOfMemory);
+    if (request.op==.IsExtensible) return .Ok({.ok=self.extensible});
+    if (request.op==.PreventExtensions) {
+      if (self.mode!=1) self.extensible=false;
+      return .Ok({.ok=self.mode!=1});
+    }
+    if (request.op==.GetPrototype) {
+      current:=try vm.getPrototype(request.object);
+      self.nested=current.tag!=.Undefined;
+      return .Ok({.ok=true,.value=current});
+    }
+    if (request.op==.SetPrototype) return .Ok({.ok=true});
+    if (request.op==.Get) return .Ok({.ok=true,.value=js.number(61)});
+    if (request.op==.Set) return .Ok({.ok=try vm.put(request.object,request.key,request.value)});
+    if (request.op==.Define) return .Ok({.ok=try vm.defineOwnDescriptor(request.object,request.key,request.descriptor,false)});
+    if (request.op==.Delete) return .Ok({.ok=try vm.deleteProperty(request.object,request.key,false)});
+    if (request.op==.Own && self.mode!=3) {
+      if (self.mode==5) return .Ok({.ok=true,.descriptor={.flags=16,.getter=self.result}});
+      return .Ok({.ok=true,.descriptor={.flags=7,.value=js.number(67)}});
+    }
+    return .Ok({});
+  }
+}
+
+fn start(a: AllocRef, source: str) -> Result<VM,AllocError> {
+  ast:=match js.parse(a,source,js.LexicalContext.script()) { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidLayout);} };
+  vm:=VM.new(a,try js.compile(a,&ast));
+  vm.completion=match vm.run() { .Ok(v)=>v,.Err(_)=>{return .Err(.InvalidLayout);} };
+  return .Ok(vm);
+}
+
+fn virtual(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"0");
+  host:=try ObjectHost.new(&mut vm);
+  obj:=try vm.object(0);
+  mask:=method(.IsExtensible)|method(.PreventExtensions);
+  try host.install(&mut vm,obj,mask,true);
+  state: State={.extensible=true,.mode=1};
+  if (try host.prevent(&mut vm,&mut state,obj) || !try host.extensible(&mut vm,&mut state,obj)) return .Ok(false);
+  state.mode=2;
+  for (i: usize=0;i<2;i++) {
+    if (try host.prevent(&mut vm,&mut state,obj)) return .Ok(false);
+    value:=match vm.takeException() { .Some(v)=>v,.None=>{return .Ok(false);} };
+    if (value.number!=707) return .Ok(false);
+  }
+  state.mode=4;
+  if let .Ok(_)=host.prevent(&mut vm,&mut state,obj) {return .Ok(false);}
+  state.mode=0;
+  if (!try host.prevent(&mut vm,&mut state,obj) || try host.extensible(&mut vm,&mut state,obj) ||
+      !try vm.isExtensible(obj)) return .Ok(false);
+  return .Ok(state.calls==7 && vm.fault==.None);
+}
+
+fn lookup(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"(function(){return 68})");
+  host:=try ObjectHost.new(&mut vm);
+  obj:=try vm.object(0);
+  key:=try vm.string("key");
+  miss:=try vm.string("other");
+  try vm.put(obj,key,js.number(62));
+  state: State={};
+  try host.install(&mut vm,obj,method(.Has)|method(.Own),true);
+  if (try host.has(&mut vm,&mut state,obj,key) || state.events!=1) return .Ok(false);
+  try host.install(&mut vm,obj,method(.Own),true);
+  if (!try host.has(&mut vm,&mut state,obj,key) || state.calls!=1) return .Ok(false);
+  try host.install(&mut vm,obj,method(.Has),false);
+  if (!try host.has(&mut vm,&mut state,obj,key) || state.calls!=1) return .Ok(false);
+  try host.install(&mut vm,obj,method(.Get)|method(.Own),true);
+  if ((try host.get(&mut vm,&mut state,obj,miss,obj)).number!=61 || state.calls!=2) return .Ok(false);
+  if ((try host.get(&mut vm,&mut state,obj,key,obj)).number!=62 || state.calls!=2) return .Ok(false);
+  own:=match try host.own(&mut vm,&mut state,obj,miss,false) { .Some(d)=>d,_=>{return .Ok(false);} };
+  if (own.flags!=7 || own.value.number!=67 || state.calls!=3) return .Ok(false);
+  try host.install(&mut vm,obj,method(.Own),true);
+  state.mode=5;
+  state.result=vm.completion;
+  if ((try host.get(&mut vm,&mut state,obj,miss,obj)).number!=68) return .Ok(false);
+  state.result=js.undefined();
+  try host.get(&mut vm,&mut state,obj,miss,obj);
+  if (vm.fault!=.TypeError) return .Ok(false);
+  vm.fault=.None;
+  try host.install(&mut vm,obj,method(.Has),true);
+  state.mode=2;
+  if (try host.has(&mut vm,&mut state,obj,key)) return .Ok(false);
+  return .Ok(match vm.takeException() { .Some(v)=>v.number==707,_=>false });
+}
+
+fn destructive(a: AllocRef, get: bool) -> Result<bool,AllocError> {
+  vm:=try start(a,"0");
+  host:=try ObjectHost.new(&mut vm);
+  root:=try vm.object(0);
+  middle:=try vm.object(0);
+  base:=try vm.object(0);
+  key:=try vm.string("key");
+  try vm.put(base,key,js.number(74));
+  try vm.setPrototype(root,middle,true);
+  try vm.setPrototype(middle,base,true);
+  try host.install(&mut vm,middle,method(.Own),true);
+  state: State={.mode=3,.outer=root};
+  if (get) {
+    if ((try host.get(&mut vm,&mut state,root,key,root)).number!=74) return .Ok(false);
+  } else if (!try host.has(&mut vm,&mut state,root,key)) return .Ok(false);
+  if (state.calls!=1 || state.events!=2) return .Ok(false);
+  roots: [2]Value={root,key};
+  vm.requestTrace();
+  if (!try vm.finishTrace(roots) || !vm.unreachable(middle)) return .Ok(false);
+  vm.clearTrace();
+  if (!try unsafe {vm.collect(roots)}) return .Ok(false);
+  return .Ok(!try host.has(&mut vm,&mut state,root,key) && vm.fault==.None);
+}
+
+fn lazyProperties(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"[function(){for(let i=0;i<80;i++)this['x'+i]=i;print('once');return 'done'},function(){throw 777}]");
+  host:=try ObjectHost.new(&mut vm);
+  root:=vm.completion;
+  init:=vm.valueAt(root,0);
+  fail:=vm.valueAt(root,1);
+  obj:=try vm.object(0);
+  parent:=try vm.object(0);
+  try vm.setPrototype(obj,parent,true);
+  state: State={};
+  key:=try vm.string("deferred");
+  try host.lazy(&mut vm,parent,key,1,init);
+  if (!try host.has(&mut vm,&mut state,obj,key) || vm.output()!="") return .Ok(false);
+  value:=try host.get(&mut vm,&mut state,obj,key,obj);
+  if (vm.asText(value)!="done" || vm.output()!="once\n") return .Ok(false);
+  desc:=match try host.own(&mut vm,&mut state,parent,key,false) { .Some(v)=>v,_=>{return .Ok(false);} };
+  if (desc.flags!=1 || !same(desc.value,value) || vm.output()!="once\n") return .Ok(false);
+  failed:=try vm.string("bad");
+  try host.lazy(&mut vm,obj,failed,3,fail);
+  if let .Some(_)=try host.own(&mut vm,&mut state,obj,failed,false) {return .Ok(false);}
+  if (match vm.takeException() { .Some(v)=>v.number!=777,_=>true }) return .Ok(false);
+  after:=match try host.own(&mut vm,&mut state,obj,failed,false) { .Some(v)=>v,_=>{return .Ok(false);} };
+  return .Ok(after.flags==3 && after.value.tag==.Undefined && vm.fault==.None);
+}
+
+fn cells(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"0");
+  host:=try ObjectHost.new(&mut vm);
+  obj:=try vm.object(0);
+  parent:=try vm.object(0);
+  cell:=try vm.object(0);
+  key:=try vm.string("binding");
+  try vm.setPrototype(obj,parent,true);
+  try vm.put(cell,key,js.item(.Uninitialized,0));
+  try host.binding(&mut vm,parent,key,4,cell);
+  state: State={};
+  if (try host.has(&mut vm,&mut state,obj,key) || vm.fault!=.ReferenceError) return .Ok(false);
+  vm.fault=.None;
+  try vm.put(cell,key,js.number(42));
+  desc:=match try host.own(&mut vm,&mut state,parent,key,false) { .Some(v)=>v,_=>{return .Ok(false);} };
+  if (desc.flags!=4 || desc.value.number!=42) return .Ok(false);
+  try vm.put(cell,key,js.item(.Uninitialized,0));
+  vm.completion=obj;
+  empty: &[Value]={};
+  if (!try unsafe {vm.collect(empty)}) return .Ok(false);
+  if let .Some(_)=try host.own(&mut vm,&mut state,parent,key,true) { return .Ok(false); }
+  return .Ok(vm.fault==.ReferenceError);
+}
+
+fn prototypes(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"0");
+  host:=try ObjectHost.new(&mut vm);
+  obj:=try vm.object(0);
+  proto:=try vm.object(0);
+  try vm.setPrototype(obj,proto,true);
+  state: State={.mode=7};
+  mask:=method(.GetPrototype)|method(.SetPrototype);
+  try host.install(&mut vm,obj,mask,false);
+  if (!same(try host.prototype(&mut vm,&mut state,obj),proto) || state.calls!=0) return .Ok(false);
+  try host.install(&mut vm,obj,mask,true);
+  if (!same(try host.prototype(&mut vm,&mut state,obj),proto) || !state.nested) return .Ok(false);
+  try vm.preventExtensions(obj);
+  if (!try host.updatePrototype(&mut vm,&mut state,obj,js.item(.Null,0),true) ||
+      !same(try vm.getPrototype(obj),proto)) return .Ok(false);
+  state.mode=2;
+  try host.prototype(&mut vm,&mut state,obj);
+  if (match vm.takeException() { .Some(v)=>v.number!=707,_=>true }) return .Ok(false);
+  state.mode=4;
+  if let .Ok(_)=host.prototype(&mut vm,&mut state,obj) {return .Ok(false);}
+  return .Ok(vm.fault==.None);
+}
+
+fn mutations(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"0");
+  host:=try ObjectHost.new(&mut vm);
+  obj:=try vm.object(0);
+  key:=try vm.string("x");
+  mask:=method(.Define)|method(.Set)|method(.Delete);
+  state: State={};
+  try host.install(&mut vm,obj,mask,true);
+  if (!try host.set(&mut vm,&mut state,obj,key,js.number(7),js.number(41),true) ||
+      state.seen.number!=41 || vm.getField(obj,"x").number!=7) return .Ok(false);
+  d: PropertyDescriptor={.flags=js.JS_PROP_HAS_VALUE,.value=js.number(5)};
+  if (!try host.define(&mut vm,&mut state,obj,key,d,false) || vm.getField(obj,"x").number!=5) return .Ok(false);
+  if (!try host.delete(&mut vm,&mut state,obj,key) || try vm.ownsKey(obj,key)) return .Ok(false);
+  if (state.calls!=3 || !try host.define(&mut vm,&mut state,obj,key,d,true) || state.calls!=3) return .Ok(false);
+  state.mode=2;
+  if (try host.set(&mut vm,&mut state,obj,key,js.number(1),obj,true)) return .Ok(false);
+  return .Ok(match vm.takeException() { .Some(v)=>v.number==707,_=>false });
+}
+
+fn descriptors(a: AllocRef) -> Result<bool,AllocError> {
+  vm:=try start(a,"let f=function(){};let obj={name:'owned'};Object.defineProperty(obj,'both',{get:f,set:f,enumerable:true});"
+    "Object.defineProperty(obj,'empty',{get:undefined,set:undefined,enumerable:true});[obj,f]");
+  target:=vm.valueAt(vm.completion,0);
+  methodValue:=vm.valueAt(vm.completion,1);
+  host:=try ObjectHost.new(&mut vm);
+  state: State={};
+  n:=try vm.string("name");
+  g:=try vm.string("both");
+  e:=try vm.string("empty");
+  if let .None=try host.own(&mut vm,&mut state,target,g,true) {return .Ok(false);}
+  name:=match try host.own(&mut vm,&mut state,target,n,false) { .Some(d)=>d,_=>{return .Ok(false);} };
+  both:=match try host.own(&mut vm,&mut state,target,g,false) { .Some(d)=>d,_=>{return .Ok(false);} };
+  empty:=match try host.own(&mut vm,&mut state,target,e,false) { .Some(d)=>d,_=>{return .Ok(false);} };
+  if (name.flags!=7 || both.flags!=20 || !same(both.getter,methodValue) || !same(both.setter,methodValue) ||
+      empty.flags!=20 || empty.getter.tag!=.Undefined || empty.setter.tag!=.Undefined) return .Ok(false);
+  hold:=try Slot.retained(&mut vm,name);
+  functions:=try Slot.retained(&mut vm,both);
+  vm.completion=js.undefined();
+  roots: &[Value]={};
+  if (!try unsafe {vm.collect(roots)}) return .Ok(false);
+  return .Ok(vm.asText(hold.value.get())=="owned" && same(functions.getter.get(),methodValue) && same(functions.setter.get(),methodValue));
+}
+
+fn attempt(child: AllocRef,limit: usize) -> Result<i32,AllocError> {
+  budget: Budget={child,10000};
+  a:=AllocRef.from(&mut budget);
+  vm:=try start(a,"(function(){for(let i=0;i<20;i++)this['x'+i]=i;return 'done'})");
+  initializer:=vm.completion;
+  target:=try vm.object(0);
+  host:=try ObjectHost.new(&mut vm);
+  key:=try vm.string("key");
+  try host.lazy(&mut vm,target,key,1,initializer);
+  state: State={};
+  budget.remaining=limit;
+  match host.own(&mut vm,&mut state,target,key,false) {
+    .Err(error)=>{return .Ok(error==.OutOfMemory?0:-1);},
+    .Ok(result)=>{
+      if (vm.fault==.Exception) return .Ok(0);
+      if (vm.fault!=.None) return .Ok(-2);
+      return .Ok(match result { .Some(d)=>vm.asText(d.value)=="done"?1:-3,_=>-4 });
+    },
+  }
+}
+fn faults(meter: &mut MeteredAllocator) -> bool {
+  for (limit: usize=0;limit<=256;limit++) {
+    code:=match attempt(AllocRef.from(meter),limit) { .Ok(v)=>v,.Err(_)=>-5 };
+    if (code<0 || meter.snapshot().liveBytes!=0 || limit==256) return false;
+    if (code==1) return limit>0;
+  }
+  return false;
+}
+pub fn check() -> bool {
+  sys:=SystemAllocator.new();
+  meter:=MeteredAllocator.new(&mut sys);
+  a:=AllocRef.from(&mut meter);
+  if (!faults(&mut meter)) {io.eprintln("allocations");return false;}
+  if (!match descriptors(a) { .Ok(v)=>v,_=>false }) {io.eprintln("descriptors");return false;}
+  if (!match virtual(a) { .Ok(v)=>v,_=>false }) {io.eprintln("virtual");return false;}
+  if (!match lookup(a) { .Ok(v)=>v,_=>false }) {io.eprintln("lookup");return false;}
+  if (!match destructive(a,false) { .Ok(v)=>v,_=>false }) {io.eprintln("unlink has");return false;}
+  if (!match destructive(a,true) { .Ok(v)=>v,_=>false }) {io.eprintln("unlink get");return false;}
+  if (!match lazyProperties(a) { .Ok(v)=>v,_=>false }) {io.eprintln("lazy");return false;}
+  if (!match cells(a) { .Ok(v)=>v,_=>false }) {io.eprintln("cells");return false;}
+  if (!match prototypes(a) { .Ok(v)=>v,_=>false }) {io.eprintln("prototypes");return false;}
+  if (!match mutations(a) { .Ok(v)=>v,_=>false }) {io.eprintln("mutations");return false;}
+  return meter.snapshot().liveBytes==0;
+}

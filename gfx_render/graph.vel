@@ -1,0 +1,320 @@
+// Port of gfx/modules/render/src/graph.silk. The graph owns its reusable
+// scheduling storage. A host encoder consumes the validated pass order.
+import gfx_math { Vec4, Mat4, mat4Identity }
+import gfx_render.view { RenderView, TargetId, TextureHandle }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum BackendKind { WebGpu, WebGl2Sdr }
+pub enum TextureFormat { Rgba8Unorm, Bgra8Unorm, Rgba16Float, Depth32Float }
+pub enum GraphError {
+  InvalidHandle, UnsupportedFormat, DuplicateUiEncode, DuplicateGpuSceneEncode,
+  GraphCycle, UnsupportedOnBackend, OutOfMemory
+}
+
+pub struct TargetDesc {
+  pub width: u32,
+  pub height: u32,
+  pub format: TextureFormat,
+  pub external: bool,
+  pub isSurface: bool,
+  pub externalHandle: TextureHandle,
+};
+
+pub enum PassKind {
+  Opaque3D, ShadowDepth, Pbr3D, Bloom, ToneMapToPremulSrgb, ToneMapAgxToPremulSrgb,
+  Fxaa, Sprites2D, LinearizePremulSrgbUi, UiEncode, GpuSceneEncode
+}
+
+pub struct RenderPass {
+  pub kind: PassKind,
+  pub target: TargetId,
+  // Optional shadow map on Pbr3D, source target on image operations.
+  pub input: TargetId,
+  pub viewIndex: usize,
+  pub lightViewProj: Mat4,
+  pub envMap: TextureHandle,
+  pub clear: bool,
+  pub clearColor: Vec4,
+  pub threshold: f32,
+  pub intensity: f32,
+  pub strength: f32,
+  pub exposure: f32,
+  pub rendererTag: u32,
+  pub uiIndex: usize,
+  pub sceneIndex: usize,
+};
+
+impl RenderPass {
+  pub fn make(kind: PassKind, target: TargetId) -> Self {
+    pass: RenderPass = {};
+    pass.kind = kind;
+    pass.target = target;
+    pass.input = TargetId.none();
+    pass.lightViewProj = mat4Identity();
+    pass.strength = 1.0;
+    pass.exposure = 1.0;
+    pass.intensity = 1.0;
+    pass.threshold = 1.0;
+    return pass;
+  }
+  pub fn image(kind: PassKind, src: TargetId, target: TargetId) -> Self {
+    pass := RenderPass.make(kind, target);
+    pass.input = src;
+    return pass;
+  }
+}
+
+pub struct GraphEdge { pub before: usize, pub after: usize, };
+
+struct Link { after: usize, next: usize, };
+struct Vertex { head: usize, degree: usize, };
+struct Tag { used: bool, scene: bool, id: u32, };
+
+fn checked<T>(r: Result<T, AllocError>) -> Result<T, GraphError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+fn srgb(f: TextureFormat) -> bool {
+  return f == TextureFormat.Rgba8Unorm || f == TextureFormat.Bgra8Unorm;
+}
+
+fn needsInput(kind: PassKind) -> bool {
+  return kind == PassKind.Bloom || kind == PassKind.ToneMapToPremulSrgb || kind == PassKind.ToneMapAgxToPremulSrgb
+    || kind == PassKind.Fxaa || kind == PassKind.LinearizePremulSrgbUi;
+}
+
+fn outputMatches(kind: PassKind, format: TextureFormat) -> bool {
+  if (kind == PassKind.ShadowDepth) return format == TextureFormat.Depth32Float;
+  if (kind == PassKind.Bloom || kind == PassKind.Pbr3D || kind == PassKind.LinearizePremulSrgbUi)
+    return format == TextureFormat.Rgba16Float;
+  if (kind == PassKind.GpuSceneEncode) return format == TextureFormat.Rgba8Unorm;
+  if (kind == PassKind.UiEncode || kind == PassKind.Fxaa || kind == PassKind.ToneMapAgxToPremulSrgb)
+    return srgb(format);
+  return true;
+}
+
+fn inputMatches(kind: PassKind, format: TextureFormat) -> bool {
+  if (kind == PassKind.Pbr3D) return format == TextureFormat.Depth32Float;
+  if (kind == PassKind.Bloom) return format == TextureFormat.Rgba16Float;
+  if (kind == PassKind.Fxaa || kind == PassKind.LinearizePremulSrgbUi) return srgb(format);
+  return true;
+}
+
+pub owned struct RenderGraph {
+  pub targets: Vec<TargetDesc>,
+  pub passes: Vec<RenderPass>,
+  pub edges: Vec<GraphEdge>,
+  producers: Vec<usize>,
+  links: Vec<Link>,
+  vertices: Vec<Vertex>,
+  ready: Vec<usize>,
+  tags: Vec<Tag>,
+  order: Vec<usize>,
+};
+
+impl RenderGraph {
+  pub fn make(a: AllocRef) -> Self {
+    graph: RenderGraph = {
+      Vec<TargetDesc>.new(a), Vec<RenderPass>.new(a), Vec<GraphEdge>.new(a),
+      Vec<usize>.new(a), Vec<Link>.new(a), Vec<Vertex>.new(a), Vec<usize>.new(a),
+      Vec<Tag>.new(a), Vec<usize>.new(a)
+    };
+    return graph;
+  }
+  pub fn clear(self: &mut Self) {
+    self.targets.clear();
+    self.passes.clear();
+    self.edges.clear();
+    self.order.clear();
+  }
+
+  fn target(self: &mut Self, desc: TargetDesc) -> Result<TargetId, GraphError> {
+    if (self.targets.len() >= 0xfffffffeu32 || desc.width == 0 || desc.height == 0) return .Err(.InvalidHandle);
+    id: TargetId = { @cast<u32>(self.targets.len()) };
+    try checked(self.targets.push(desc));
+    return .Ok(id);
+  }
+
+  pub fn declareTransient(self: &mut Self, w: u32, h: u32, format: TextureFormat) -> Result<TargetId, GraphError> {
+    desc: TargetDesc = { w, h, format, false, false, TextureHandle.invalid() };
+    return self.target(desc);
+  }
+  pub fn importExternal(self: &mut Self, handle: TextureHandle, w: u32, h: u32,
+    format: TextureFormat) -> Result<TargetId, GraphError> {
+    if (!handle.isValid()) return .Err(.InvalidHandle);
+    desc: TargetDesc = { w, h, format, true, false, handle };
+    return self.target(desc);
+  }
+  pub fn importSurface(self: &mut Self, w: u32, h: u32, format: TextureFormat) -> Result<TargetId, GraphError> {
+    desc: TargetDesc = { w, h, format, true, true, TextureHandle.invalid() };
+    return self.target(desc);
+  }
+
+  pub fn addPass(self: &mut Self, pass: RenderPass) -> Result<usize, GraphError> {
+    index := self.passes.len();
+    try checked(self.passes.push(pass));
+    return .Ok(index);
+  }
+  pub fn addEdge(self: &mut Self, before: usize, after: usize) -> Result<bool, GraphError> {
+    edge: GraphEdge = { before, after };
+    return checked(self.edges.push(edge));
+  }
+
+  fn link(self: &mut Self, from: usize, to: usize) -> Result<bool, GraphError> {
+    if (from == to) return .Err(.GraphCycle);
+    vertices := self.vertices.asMutSlice();
+    edge: Link = { to, vertices[from].head };
+    try checked(self.links.push(edge));
+    vertices[from].head = self.links.len();
+    vertices[to].degree++;
+    return .Ok(true);
+  }
+
+  fn dependency(self: &mut Self, id: TargetId, pass: usize) -> Result<bool, GraphError> {
+    if (id.index >= self.producers.len()) return .Err(.InvalidHandle);
+    producer := self.producers.asSlice()[id.index];
+    if (producer == 0) return .Ok(true);
+    return self.link(producer-1, pass);
+  }
+
+  // Open-addressed set, separate namespaces for UI and GPU scene tags.
+  fn unique(self: &mut Self, id: u32, scene: bool) -> bool {
+    tags := self.tags.asMutSlice();
+    mask := tags.len-1;
+    i := @cast<usize>(@cast<u64>(id) * 2654435761u64) & mask;
+    if (scene) i ^= 1;
+    while (tags[i].used) {
+      if (tags[i].id == id && tags[i].scene == scene) return false;
+      i = (i+1)&mask;
+    }
+    t: Tag = { true, scene, id };
+    tags[i] = t;
+    return true;
+  }
+
+  fn prepare(self: &mut Self, views: &[RenderView]) -> Result<bool, GraphError> {
+    n := self.passes.len();
+    self.producers.clear();
+    self.links.clear();
+    self.vertices.clear();
+    self.ready.clear();
+    self.tags.clear();
+    self.order.clear();
+    try checked(self.producers.pushRepeated(0, self.targets.len()));
+    vertex: Vertex = {};
+    try checked(self.vertices.pushRepeated(vertex, n));
+    tag: Tag = {};
+    capacity: usize = 2;
+    while (capacity < 2*n) capacity *= 2;
+    try checked(self.tags.pushRepeated(tag, capacity));
+    try checked(self.ready.reserve(n));
+    try checked(self.order.reserve(n));
+    for (i: usize = 0; i < self.edges.len(); i++) {
+      edge := self.edges.asSlice()[i];
+      if (edge.before >= n || edge.after >= n) return .Err(.InvalidHandle);
+      try self.link(edge.before, edge.after);
+    }
+    for (i: usize = 0; i < n; i++) {
+      pass := self.passes.asSlice()[i];
+      kind := pass.kind;
+      if (kind == PassKind.UiEncode && !self.unique(pass.rendererTag, false)) return .Err(.DuplicateUiEncode);
+      if (kind == PassKind.GpuSceneEncode && !self.unique(pass.rendererTag, true)) return .Err(.DuplicateGpuSceneEncode);
+      dst := pass.target.index;
+      if (dst >= self.targets.len()) return .Err(.InvalidHandle);
+      if (!outputMatches(kind, self.targets.asSlice()[dst].format)) return .Err(.UnsupportedFormat);
+      if (needsInput(kind) || (kind == PassKind.Pbr3D && pass.input.isValid())) {
+        try self.dependency(pass.input, i);
+        if (!inputMatches(kind, self.targets.asSlice()[pass.input.index].format)) return .Err(.UnsupportedFormat);
+      }
+      if (kind == PassKind.Opaque3D && pass.viewIndex < views.len) {
+        meshes := views[pass.viewIndex].meshes.asSlice();
+        for (j: usize = 0; j < meshes.len; j++) {
+          src := meshes[j].graphTexture;
+          if (src.isValid()) try self.dependency(src, i);
+        }
+      }
+      try self.dependency(pass.target, i);
+      self.producers.asMutSlice()[dst] = i+1;
+    }
+    return .Ok(true);
+  }
+
+  // A min heap gives declaration-order tie breaking even if a lower
+  // index becomes ready after a higher one. Each link is visited once.
+  fn enqueue(self: &mut Self, pass: usize) -> Result<bool, GraphError> {
+    i := self.ready.len();
+    try checked(self.ready.push(pass));
+    heap := self.ready.asMutSlice();
+    while (i > 0) {
+      parent := (i-1)/2;
+      if (heap[parent] <= pass) break;
+      heap[i] = heap[parent];
+      i = parent;
+    }
+    heap[i] = pass;
+    return .Ok(true);
+  }
+
+  fn dequeue(self: &mut Self) -> usize {
+    heap := self.ready.asMutSlice();
+    first := heap[0];
+    n := heap.len-1;
+    last := heap[n];
+    i: usize = 0;
+    while (2*i+1 < n) {
+      child := 2*i+1;
+      if (child+1 < n && heap[child+1] < heap[child]) child++;
+      if (last <= heap[child]) break;
+      heap[i] = heap[child];
+      i = child;
+    }
+    heap[i] = last;
+    self.ready.truncate(n);
+    return first;
+  }
+
+  pub fn validate(self: &mut Self, views: &[RenderView]) -> Result<bool, GraphError> {
+    try self.prepare(views);
+    n := self.passes.len();
+    for (i: usize = 0; i < n; i++) {
+      if (self.vertices.asSlice()[i].degree == 0) try self.enqueue(i);
+    }
+    while (!self.ready.isEmpty()) {
+      index := self.dequeue();
+      try checked(self.order.push(index));
+      link := self.vertices.asSlice()[index].head;
+      while (link != 0) {
+        e := self.links.asSlice()[link-1];
+        self.vertices.asMutSlice()[e.after].degree--;
+        if (self.vertices.asSlice()[e.after].degree == 0) try self.enqueue(e.after);
+        link = e.next;
+      }
+    }
+    if (self.order.len() != n) {
+      self.order.clear();
+      return .Err(.GraphCycle);
+    }
+    return .Ok(true);
+  }
+
+  pub fn validateForBackend(self: &mut Self, backend: BackendKind, views: &[RenderView]) -> Result<bool, GraphError> {
+    try self.validate(views);
+    if (backend == BackendKind.WebGl2Sdr) {
+      for (i: usize = 0; i < self.targets.len(); i++) {
+        if (!srgb(self.targets.asSlice()[i].format)) { self.order.clear(); return .Err(.UnsupportedOnBackend); }
+      }
+      for (i: usize = 0; i < self.passes.len(); i++) {
+        k := self.passes.asSlice()[i].kind;
+        if (k != PassKind.Opaque3D && k != PassKind.Sprites2D) {
+          self.order.clear();
+          return .Err(.UnsupportedOnBackend);
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn passOrder(self: &Self) -> &[usize] { return self.order.asSlice(); }
+}

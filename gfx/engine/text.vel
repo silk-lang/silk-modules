@@ -1,0 +1,151 @@
+import modules { gfx }
+import extrude { ExtrudeConfig, TextMetricsData, TextSlotError, extrudeTextToPbrMesh }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.sync.arc { Arc }
+import std.mem.ops { swap }
+import std.mem.layout { AllocError }
+import std.num { f32IsFinite }
+import std.math.single as math
+
+pub const MAX_TEXT_SLOTS: usize = 8;
+
+fn validateFace(a: AllocRef, bytes: &[u8]) -> Result<bool,TextSlotError> {
+  probe := try extrudeTextToPbrMesh(a,@cast<str>(bytes),"A",400,ExtrudeConfig.defaults());
+  if (probe.indices.isEmpty()) return .Err(.FontInvalid);
+  return .Ok(true);
+}
+
+// An immutable validated font. Multiple canvases may hold independent
+// references, including while a previous device is being replaced.
+pub owned struct HostFonts { face: Arc<Vec<u8>> }
+
+impl HostFonts {
+  pub fn load(sync: SyncAllocRef, bytes: &[u8]) -> Result<Self,TextSlotError> {
+    a := sync.asAllocRef();
+    try validateFace(a,bytes);
+    copy := match Vec<u8>.fromSlice(a,bytes) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    face := match Arc<Vec<u8>>.new(sync,copy) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    value: Self = { face };
+    return .Ok(value);
+  }
+
+  pub fn bytes(self: &Self) -> &[u8] { return self.face.get().asSlice(); }
+  pub fn references(self: &Self) -> usize { return self.face.strongCount(); }
+}
+
+// Retain geometry across target resizes. All slots share one vertex/index
+// pair and store local indices, just like the primitive mega mesh.
+pub owned struct TextSlotTable {
+  alloc: AllocRef,
+  font: Vec<u8>,
+  shared: Option<Arc<Vec<u8>>>,
+  epoch: u64,
+  pub slices: [8]gfx.PrimitiveSlice,
+  pub metrics: [8]TextMetricsData,
+  pub geometry: gfx.PrimitiveMesh,
+  pub dirty: bool,
+}
+
+impl TextSlotTable {
+  pub fn make(a: AllocRef) -> Self {
+    table: TextSlotTable = { .alloc = a, .font = Vec<u8>.new(a), .shared = .None, .geometry = gfx.PrimitiveMesh.make(a) };
+    return table;
+  }
+
+  pub fn fontBytes(self: &Self) -> &[u8] {
+    if let .Some(face) = &self.shared { return face.get().asSlice(); }
+    return self.font.asSlice();
+  }
+
+  pub fn hasFont(self: &Self) -> bool { return self.fontBytes().len != 0; }
+
+  pub fn shareFont(self: &mut Self, fonts: &HostFonts) -> bool {
+    if (self.fontBytes().ptr == fonts.bytes().ptr) return false;
+    self.font = Vec<u8>.new(self.alloc);
+    self.shared = .Some(fonts.face.clone());
+    self.epoch++;
+    return true;
+  }
+
+  pub fn swapFonts(self: &mut Self, other: &mut Self) {
+    swap<Vec<u8>>(&mut self.font,&mut other.font);
+    swap<Option<Arc<Vec<u8>>>>(&mut self.shared,&mut other.shared);
+    self.epoch++;
+    other.epoch++;
+  }
+  pub fn fontEpoch(self: &Self) -> u64 { return self.epoch; }
+
+  pub fn loadFont(self: &mut Self, bytes: &[u8]) -> Result<bool,TextSlotError> {
+    try validateFace(self.alloc,bytes);
+    self.font = match Vec<u8>.fromSlice(self.alloc,bytes) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    self.shared = .None;
+    self.epoch++;
+    return .Ok(true);
+  }
+
+  fn replace(self: &mut Self, slot: usize, mesh: &gfx.PrimitiveMesh) -> Result<TextMetricsData,AllocError> {
+    next := gfx.PrimitiveMesh.make(self.alloc);
+    slices: [8]gfx.PrimitiveSlice = {};
+    for (i: usize = 0; i < MAX_TEXT_SLOTS; i++) {
+      slices[i].firstIndex = @cast<u32>(next.indices.len());
+      slices[i].baseVertex = @cast<i32>(next.vertices.len());
+      if (i == slot) {
+        try next.vertices.pushSlice(mesh.vertices.asSlice());
+        try next.indices.pushSlice(mesh.indices.asSlice());
+        slices[i].indexCount = @cast<u32>(mesh.indices.len());
+      } else {
+        old := self.slices[i];
+        if (old.indexCount == 0) continue;
+        end := i == 7 ? self.geometry.vertices.len() : @cast<usize>(self.slices[i+1].baseVertex);
+        try next.vertices.pushSlice(self.geometry.vertices.asSlice()[@cast<usize>(old.baseVertex)..end]);
+        try next.indices.pushSlice(self.geometry.indices.asSlice()[old.firstIndex..old.firstIndex+old.indexCount]);
+        slices[i].indexCount = old.indexCount;
+      }
+    }
+    bounds := gfx.Aabb.empty();
+    points := mesh.vertices.asSlice();
+    for (i: usize = 0; i < points.len; i++) bounds = bounds.expandPoint(points[i].position);
+    metric: TextMetricsData = { @cast<u32>(mesh.indices.len()/3),bounds };
+    self.geometry = next;
+    self.slices = slices;
+    self.metrics[slot] = metric;
+    self.dirty = true;
+    return .Ok(metric);
+  }
+
+  // Text, paths and SVG share the same packed geometry and draw pipeline.
+  pub fn setMesh(self: &mut Self, slot: usize, mesh: &gfx.PrimitiveMesh) -> Result<TextMetricsData,TextSlotError> {
+    if (slot >= MAX_TEXT_SLOTS) return .Err(.InvalidSlot);
+    indices := mesh.indices.asSlice();
+    points := mesh.vertices.asSlice();
+    if (indices.len == 0 || indices.len % 3 != 0 || indices.len > 0xffffffffu32 ||
+        points.len > 0x7fffffffu32 || self.geometry.vertices.len() > 0x7fffffffu32-points.len ||
+        self.geometry.indices.len() > 0xffffffffu32-indices.len) return .Err(.ExtrudeFailed);
+    for (i: usize = 0; i < indices.len; i++) if (indices[i] >= points.len) return .Err(.ExtrudeFailed);
+    for (i: usize = 0; i < points.len; i++) {
+      p := points[i].position;
+      if (!f32IsFinite(p.x) || !f32IsFinite(p.y) || !f32IsFinite(p.z)) return .Err(.ExtrudeFailed);
+    }
+    return match self.replace(slot,mesh) { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+  }
+
+  pub fn setText(self: &mut Self, slot: usize, text: str, weight: f32, depth: f32,
+      bevel: f32) -> Result<TextMetricsData,TextSlotError> {
+    if (slot >= MAX_TEXT_SLOTS) return .Err(.InvalidSlot);
+    if (!self.hasFont()) return .Err(.FontNotLoaded);
+    if (!f32IsFinite(depth) || depth <= 0 || !f32IsFinite(bevel) || bevel < 0) return .Err(.ExtrudeFailed);
+    cfg := ExtrudeConfig.defaults();
+    cfg.depth = math.max(0.02,math.min(1,depth));
+    cfg.bevelSize = math.min(0.15,bevel);
+    mesh := try extrudeTextToPbrMesh(self.alloc,@cast<str>(self.fontBytes()),text,weight,cfg);
+    return match self.replace(slot,&mesh) { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+  }
+
+  pub fn clearText(self: &mut Self, slot: usize) -> Result<bool,TextSlotError> {
+    if (slot >= MAX_TEXT_SLOTS) return .Err(.InvalidSlot);
+    if (self.slices[slot].indexCount == 0) return .Ok(false);
+    empty := gfx.PrimitiveMesh.make(self.alloc);
+    return match self.replace(slot,&empty) { .Ok(_) => .Ok(true), .Err(_) => .Err(.OutOfMemory) };
+  }
+}

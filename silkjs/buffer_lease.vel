@@ -1,0 +1,117 @@
+// Retain native bytes without relocating views. Allocate the reference
+// counter on publication, so ordinary private buffers cost no extra heap
+// allocation. A lease fixes the visible extent at publication time.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError, of }
+import std.mem.ops { replace }
+import std.collections.bytes { ByteBuf }
+import std.sync.atomic { AtomicUsize }
+
+// Host-backed buffers use explicit callbacks distinct from ordinary
+// external N-API buffers. A transferred wrapper is finalized with null.
+// When no custom release is installed the native fallback owns cleanup.
+pub struct BufferHooks {
+  pub context: *u8,
+  pub allocate: *fn(*u8,usize) -> *u8,
+  pub duplicate: *fn(*u8,*u8) -> void,
+  pub release: *fn(*u8,*u8) -> void,
+  pub fallback: *fn(*u8,*u8) -> void,
+}
+
+owned struct Block {
+  refs: AtomicUsize,
+  allocator: AllocRef,
+  bytes: ByteBuf,
+  callbacks: BufferHooks,
+  external: *u8,
+  capacity: usize,
+}
+
+pub owned struct BufferLease {
+  block: *Block,
+  extent: usize,
+}
+
+impl Drop for BufferLease {
+  fn drop(self: &mut Self) {
+    p := self.block;
+    if (p == nullptr) return;
+    self.block = nullptr;
+    unsafe {
+      static if (Target.arch == TargetArch.Wasm32) {
+        if ((*(*p).refs.getMut())-- != 1) return;
+      } else { if ((*p).refs.fetchSub(1,.AcqRel) != 1) return; }
+      if ((*p).callbacks.release != nullptr) (*p).callbacks.release((*p).callbacks.context,(*p).external);
+      a := (*p).allocator;
+      @dropInPlace<Block>(p);
+      a.free(@cast<*void>(p),of<Block>());
+    }
+  }
+}
+
+impl BufferLease {
+  pub fn empty() -> Self {
+    r: Self = { nullptr,0 };
+    return r;
+  }
+
+  // The allocator must outlive every lease and every alias created from it.
+  pub unsafe fn take(a: AllocRef,bytes: &mut ByteBuf,length: usize) -> Result<Self,AllocError> {
+    if (length > bytes.len()) return .Err(.Overflow);
+    p := @cast<*Block>(try a.alloc(of<Block>()));
+    (*p).callbacks = {};
+    (*p).external = nullptr;
+    (*p).capacity = bytes.len();
+    (*p).refs = AtomicUsize.new(1);
+    (*p).allocator = a;
+    (*p).bytes = replace<ByteBuf>(bytes,ByteBuf.new(a));
+    lease: Self = { p,length };
+    return .Ok(lease);
+  }
+
+  // Retain a shared host backing in a worker message. The callbacks and
+  // allocator must remain valid in both isolates, even if the publisher
+  // terminates before the receiver dequeues the message.
+  pub unsafe fn fromHost(a: AllocRef,hooks: BufferHooks,data: *u8,length: usize) -> Result<Self,AllocError> {
+    if (hooks.release == nullptr || hooks.duplicate == nullptr) return .Ok(Self.empty());
+    p := @cast<*Block>(try a.alloc(of<Block>()));
+    (*p).refs = AtomicUsize.new(1);
+    (*p).allocator = a;
+    (*p).bytes = ByteBuf.new(a);
+    (*p).callbacks = hooks;
+    (*p).external = data;
+    (*p).capacity = length;
+    hooks.duplicate(hooks.context,data);
+    lease: Self = { p,length };
+    return .Ok(lease);
+  }
+
+  pub fn hooks(self: &Self) -> BufferHooks {
+    none: BufferHooks = {};
+    if (!self.valid()) return none;
+    return unsafe { (*self.block).callbacks };
+  }
+
+  pub fn valid(self: &Self) -> bool { return self.block != nullptr; }
+  pub fn length(self: &Self) -> usize { return self.extent; }
+  pub fn capacity(self: &Self) -> usize {
+    if (!self.valid()) return 0;
+    return unsafe { (*self.block).capacity };
+  }
+  pub fn data(self: &Self) -> *u8 {
+    if (!self.valid()) return nullptr;
+    if (unsafe { (*self.block).callbacks.release } != nullptr) return unsafe { (*self.block).external };
+    return unsafe { @cast<*u8>((*self.block).bytes.asBytes().ptr) };
+  }
+
+  pub fn snapshot(self: &Self,length: usize) -> Self {
+    if (!self.valid() || length > self.capacity()) return Self.empty();
+    p := self.block;
+    unsafe {
+      static if (Target.arch == TargetArch.Wasm32) { (*(*p).refs.getMut())++; }
+      else { _ := (*p).refs.fetchAdd(1,.Relaxed); }
+    }
+    lease: Self = { p,length };
+    return lease;
+  }
+}

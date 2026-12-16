@@ -1,0 +1,473 @@
+// Native WebGPU renderer. Layouts and WGSL follow graphics/modules/ui_renderer.
+// Device owns GPU handles, including the reusable storage buffers and pages.
+import modules { graphics, uiScene }
+import webgpu_sys as sys { WGPUColor }
+import webgpu { Device, GpuError, Handle, PipelineOptions, Binding, Pass, Draw }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.fs
+import std.path
+import std.num { f32FromBits, f32IsFinite }
+import std.math.single as math
+import atlas_textures { GpuAtlas }
+import text { TextSettings }
+import instances { Instances, write }
+import modules { graphicsInstances }
+
+const BLIT: usize = 6;
+const BLEND: usize = 7;
+const BLUR: usize = 8;
+const ADJUST: usize = 9;
+const SOURCES: [10]str = { "shadow.wgsl","quad.wgsl","path.wgsl","underline.wgsl","mono.wgsl","poly.wgsl",
+  "layer.wgsl","layer.wgsl","blur.wgsl","adjust.wgsl" };
+
+fn check(v: Result<bool,AllocError>) -> Result<bool,GpuError> {
+  return match v { .Ok(ok) => .Ok(ok), .Err(_) => .Err(.Allocation) };
+}
+fn appendFile(a: AllocRef, src: &mut ByteBuf, dir: str, file: str) -> Result<bool,GpuError> {
+  name := match path.join(a,dir,file) { .Ok(n) => n, .Err(_) => { return .Err(.Allocation); } };
+  text := match fs.readFile(a,name.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary); } };
+  try check(src.pushBytes(text.asBytes()));
+  return check(src.push(10));
+}
+struct Pipelines { handles: [10]Handle }
+fn pipelines(a: AllocRef, g: &mut Device, format: u32, dir: str) -> Result<Pipelines,GpuError> {
+  compiled: Pipelines = {};
+  src := ByteBuf.new(a);
+  common := ByteBuf.new(a);
+  try appendFile(a,&mut common,dir,"common.wgsl");
+  shader := Handle.none();
+  for (i: usize = 0; i < 10; i++) {
+    if (i != BLEND) {
+      src.clear();
+      if (i < BLIT) try check(src.pushBytes(common.asBytes()));
+      if (i == graphicsInstances.GLYPH || i == graphicsInstances.IMAGE) try appendFile(a,&mut src,dir,"sprite.wgsl");
+      if (i == BLIT) try appendFile(a,&mut src,dir,"blend.wgsl");
+      try appendFile(a,&mut src,dir,SOURCES[i]);
+      shader = try g.shader(src.asStr());
+    }
+    options: PipelineOptions = {
+      .vertexEntry = "vs", .fragmentEntry = "fs", .format = format, .samples = 1, .premultiplied = i <= BLIT
+    };
+    compiled.handles[i] = try g.renderPipeline(shader,options);
+  }
+  return .Ok(compiled);
+}
+fn clearColor(c: u32) -> WGPUColor {
+  v := graphics.premultiply(c);
+  color: WGPUColor = { @cast<f64>(v>>24)/255,@cast<f64>((v>>16)&255)/255,@cast<f64>((v>>8)&255)/255,@cast<f64>(v&255)/255 };
+  return color;
+}
+fn uniform(g: &mut Device, data: &[f32]) -> Result<Handle,GpuError> {
+  buffer := try g.buffer(data.len*4,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
+  try write(g,buffer,data);
+  return .Ok(buffer);
+}
+struct Surface { id: u32, view: Handle }
+struct Target { texture: Handle, view: Handle }
+struct Job {
+  pipe: Handle, group: Handle, first: u32, count: u32, vertices: u32, clip: graphics.Bounds,
+}
+struct Page {
+  target: Target, depth: u32, unique: bool, occupied: graphics.Bounds,
+}
+pub struct FrameStats {
+  pub passes: usize, pub pages: usize, pub draws: usize, pub uploaded: usize,
+}
+pub struct ImageCamera { pub scale: f32, pub x: f32, pub y: f32 }
+
+pub owned struct UiRenderer {
+  pub text: TextSettings,
+  pub camera: ImageCamera,
+  pub stats: FrameStats,
+  format: u32,
+  pipes: Pipelines,
+  globals: Handle,
+  instances: Instances,
+  surfaces: Vec<Surface>,
+  jobs: Vec<Job>,
+  pages: Vec<Page>,
+  pool: Vec<Target>,
+  used: usize,
+  width: u32,
+  height: u32,
+  screen: graphics.Bounds,
+  rootCopy: bool,
+  loaded: bool,
+  clear: u32,
+}
+impl UiRenderer {
+  pub fn make(a: AllocRef, g: &mut Device, format: u32, shaderDir: str) -> Result<Self,GpuError> {
+    if (format != sys.WGPUTextureFormat_RGBA8Unorm && format != sys.WGPUTextureFormat_BGRA8Unorm) return .Err(.InvalidRange);
+    pipes := try pipelines(a,g,format,shaderDir);
+    data := match Instances.make(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+    globals := try g.buffer(64,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
+    renderer: Self = {
+      .text = TextSettings.defaults(), .camera = {1,0,0}, .format = format, .pipes = pipes, .globals = globals,
+      .instances = data, .surfaces = Vec<Surface>.new(a), .jobs = Vec<Job>.new(a),
+      .pages = Vec<Page>.new(a), .pool = Vec<Target>.new(a)
+    };
+    return .Ok(renderer);
+  }
+  pub fn setSurface(self: &mut Self, id: u32, view: Handle) -> Result<bool,GpuError> {
+    if (!view.present() || id >= uiScene.NO_MASK-uiScene.SURFACE_TEXTURE_BASE) return .Err(.InvalidRange);
+    for (i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == id) { self.surfaces.asMutSlice()[i].view = view; return .Ok(true); }
+    }
+    return check(self.surfaces.push({id,view}));
+  }
+  pub fn removeSurface(self: &mut Self, id: u32) -> bool {
+    for (i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == id) {
+        last := match self.surfaces.pop() { .Some(v) => v, .None => { return false; } };
+        if (i < self.surfaces.len()) self.surfaces.asMutSlice()[i] = last;
+        return true;
+      }
+    }
+    return false;
+  }
+  fn image(self: &Self, atlas: &GpuAtlas, texture: usize) -> Handle {
+    id := uiScene.surfaceOfTexture(texture);
+    if (id == uiScene.NO_MASK) return atlas.view(texture);
+    for (i: usize = 0; i < self.surfaces.len(); i++) {
+      entry := self.surfaces.asSlice()[i];
+      if (entry.id == id) return entry.view;
+    }
+    return Handle.none();
+  }
+  fn graphicsJob(self: &mut Self, g: &mut Device, atlas: &GpuAtlas, cmd: graphicsInstances.Command, clip: graphics.Bounds) -> Result<bool,GpuError> {
+    pipe := self.pipes.handles[cmd.kind];
+    bindings: [7]Binding = {
+      {0,self.globals},{1,self.instances.buffer(cmd.kind)},{9,self.instances.buffer(graphicsInstances.PLACEMENT)}
+    };
+    n: usize = 3;
+    if (cmd.kind == graphicsInstances.PATH) {
+      bindings[n] = {2,self.instances.buffer(graphicsInstances.LAYER)}; n++;
+      bindings[n] = {3,self.instances.buffer(graphicsInstances.ALPHA)}; n++;
+    } else {
+      bindings[n] = {8,self.instances.buffer(graphicsInstances.TRANSFORM)}; n++;
+    }
+    if (cmd.kind == graphicsInstances.QUAD || cmd.kind == graphicsInstances.PATH) {
+      bindings[n] = {7,self.instances.buffer(graphicsInstances.RAMPS)}; n++;
+    }
+    if (cmd.kind == graphicsInstances.GLYPH || cmd.kind == graphicsInstances.IMAGE) {
+      view := self.image(atlas,cmd.texture);
+      if (!view.present()) return .Ok(false);
+      bindings[n] = {2,view}; n++;
+    }
+    group := try g.bindGroup(pipe,bindings[..n]);
+    return check(self.jobs.push({pipe,group,cmd.first,cmd.count,6,clip}));
+  }
+  fn flush(self: &mut Self, g: &mut Device, target: Target) -> Result<bool,GpuError> {
+    if (self.jobs.isEmpty() && self.loaded) return .Ok(true);
+    pass: Pass = { .color = target.view, .load = self.loaded, .clear = clearColor(self.clear) };
+    encoder := try g.beginRenderPass(pass);
+    offsets: [1]u32 = {};
+    for (i: usize = 0; i < self.jobs.len(); i++) {
+      j := self.jobs.asSlice()[i];
+      b := j.clip;
+      if (!b.valid()) continue;
+      try encoder.setPipeline(j.pipe);
+      try encoder.setBindGroup(0,j.group,offsets[..0]);
+      encoder.setScissorRect(@cast<u32>(b.xMin),@cast<u32>(b.yMin),@cast<u32>(b.width()),@cast<u32>(b.height()));
+      encoder.draw(j.vertices,j.count,0,j.first);
+      self.stats.draws++;
+    }
+    self.jobs.clear();
+    self.loaded = true;
+    self.stats.passes++;
+    return .Ok(true);
+  }
+  fn newTarget(self: &Self, g: &mut Device) -> Result<Target,GpuError> {
+    usage := sys.WGPUTextureUsage_TextureBinding|sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopyDst|sys.WGPUTextureUsage_CopySrc;
+    tex := try g.texture(self.width,self.height,self.format,1,usage);
+    view := try g.textureView(tex);
+    target: Target = {tex,view};
+    return .Ok(target);
+  }
+  fn pooled(self: &mut Self, g: &mut Device) -> Result<Target,GpuError> {
+    i := self.used;
+    if (i == self.pool.len()) {
+      t := try self.newTarget(g);
+      try check(self.pool.push(t));
+    }
+    self.used++;
+    return .Ok(self.pool.asSlice()[i]);
+  }
+  fn plan(self: &mut Self, g: &mut Device, scene: &graphics.Scene, view: Handle) -> Result<bool,GpuError> {
+    self.used = 0;
+    self.pages.clear();
+    self.rootCopy = false;
+    root: Target = { .view = view };
+    try check(self.pages.push({root,0,true,self.screen}));
+    for (i: u32 = 1; i < scene.layerCount(); i++) {
+      info := scene.layerInfo(i);
+      span := self.instances.packed.layers.asSlice()[i];
+      unique := info.transformed || info.scrolling || info.effects.enabled() || info.isolation.blend != graphics.Blend.Normal;
+      if (span.depth == 1 && (info.isolation.blend != graphics.Blend.Normal || info.effects.backdropBlur > 0)) self.rootCopy = true;
+      b := info.bounds.moved(span.dx,span.dy).pixels();
+      index := self.pages.len();
+      if (!unique) {
+        for (j: usize = 1; j < self.pages.len(); j++) {
+          page := self.pages.asSlice()[j];
+          if (page.unique || page.depth != span.depth) continue;
+          if (page.occupied.overlaps(b)) {
+            conflict := false;
+            for (prev: u32 = 1; prev < i; prev++) {
+              prior := self.instances.packed.layers.asSlice()[prev];
+              if (prior.page == j && scene.layerInfo(prev).bounds.moved(prior.dx,prior.dy).pixels().overlaps(b)) {
+                conflict = true;
+                break;
+              }
+            }
+            if (conflict) continue;
+          }
+          self.pages.asMutSlice()[j].occupied = page.occupied.unite(b);
+          index = j;
+          break;
+        }
+      }
+      if (index == self.pages.len()) {
+        target := try self.pooled(g);
+        try check(self.pages.push({target,span.depth,unique,b}));
+      }
+      self.instances.packed.layers.asMutSlice()[i].page = index;
+    }
+    if (self.rootCopy) {
+      target := try self.pooled(g);
+      self.pages.asMutSlice()[0].target = target;
+    }
+    self.stats.pages = self.pages.len()-1;
+    return .Ok(true);
+  }
+  fn filter(self: &mut Self, g: &mut Device, input: Target, silhouette: Target, words: &[f32], kind: usize) -> Result<Target,GpuError> {
+    output := try self.newTarget(g);
+    params := try uniform(g,words);
+    bindings: [3]Binding = { {0,params},{1,input.view},{2,silhouette.view} };
+    pipe := self.pipes.handles[kind];
+    group := try g.bindGroup(pipe,bindings[..(kind == BLUR ? 2 : 3)]);
+    draws: [1]Draw = { { .pipeline = pipe, .group = group, .count = 3, .instances = 1 } };
+    try g.render({.color=output.view},draws);
+    self.stats.passes++;
+    self.stats.draws++;
+    return .Ok(output);
+  }
+  fn blur(self: &mut Self, g: &mut Device, input: Target, sigma: f32, clamped: bool) -> Result<Target,GpuError> {
+    if (!(sigma > 0)) return .Ok(input);
+    if (!f32IsFinite(sigma) || sigma > 1000000) return .Err(.InvalidRange);
+    data: [28]f32 = {};
+    data[2] = f32FromBits(clamped ? 1 : 0);
+    data[6] = f32FromBits(self.width);
+    data[7] = f32FromBits(self.height);
+    src := input;
+    scale: u32 = 1;
+    while (sigma/@cast<f32>(scale) > 5) {
+      src = try self.filter(g,src,src,data,BLUR);
+      scale *= 2;
+      data[6] = f32FromBits((self.width+scale-1)/scale);
+      data[7] = f32FromBits((self.height+scale-1)/scale);
+    }
+    s := sigma/@cast<f32>(scale);
+    radius := @cast<u32>(math.ceil(s*3));
+    data[1] = f32FromBits(radius);
+    total: f32 = 1;
+    data[12] = 1;
+    for (i: u32 = 1; i <= radius; i++) {
+      value := math.exp(-@cast<f32>(i*i)/(2*s*s));
+      data[12+i] = value;
+      total += value*2;
+    }
+    for (i: u32 = 0; i <= radius; i++) data[12+i] /= total;
+    data[0] = f32FromBits(1);
+    src = try self.filter(g,src,src,data,BLUR);
+    data[0] = f32FromBits(2);
+    src = try self.filter(g,src,src,data,BLUR);
+    if (scale > 1) {
+      data[0] = f32FromBits(3);
+      data[1] = f32FromBits(scale);
+      src = try self.filter(g,src,src,data,BLUR);
+    }
+    return .Ok(src);
+  }
+  fn adjust(self: &mut Self, g: &mut Device, input: Target, e: &graphics.LayerEffects) -> Result<Target,GpuError> {
+    src := try self.blur(g,input,e.blur,false);
+    if (!e.hasColor && (e.shadow&255) == 0) return .Ok(src);
+    data: [28]f32 = {};
+    if (e.hasColor) {
+      for (i: usize = 0; i < 4; i++) {
+        for (j: usize = 0; j < 4; j++) data[i*4+j] = @cast<f32>(e.color.v[i*5+j]);
+        data[16+i] = @cast<f32>(e.color.v[i*5+4]);
+      }
+      data[26] = f32FromBits(1);
+    }
+    shadow := src;
+    if ((e.shadow&255) != 0) {
+      shadow = try self.blur(g,src,e.shadowBlur,false);
+      graphicsInstances.color(data,20,e.shadow);
+      data[24] = f32FromBits(@cast<u32>(e.shadowX));
+      data[25] = f32FromBits(@cast<u32>(e.shadowY));
+    }
+    return self.filter(g,src,shadow,data,ADJUST);
+  }
+  fn compose(self: &mut Self, g: &mut Device, scene: &graphics.Scene, target: Target, layer: u32,
+      dx: f32, dy: f32, clip: graphics.Bounds) -> Result<bool,GpuError> {
+    info := scene.layerInfo(layer);
+    span := self.instances.packed.layers.asSlice()[layer];
+    box := info.bounds.moved(dx,dy);
+    mask := info.mask.moved(dx,dy);
+    reach := clip.intersect(box.intersect(mask.bounds).pixels());
+    if (!reach.valid()) return .Ok(false);
+    src := self.pages.asSlice()[span.page].target;
+    source := try self.adjust(g,src,&info.effects);
+    backdrop := source;
+    extra := source;
+    data: [60]f32 = {};
+    mode := info.isolation.blend;
+    data[0] = f32FromBits(2);
+    data[1] = f32FromBits(@cast<u32>(mode));
+    opacity := info.isolation.opacity;
+    data[2] = f32FromBits(opacity >= 1 ? 255 : @cast<u32>(opacity*255+0.5));
+    graphicsInstances.bounds(data,32,mask.bounds);
+    graphicsInstances.radii(data,36,mask.radii);
+    data[30] = f32FromBits(mask.radii.rounded() ? 1 : 0);
+    if (info.transformed) {
+      t := match graphics.inverse(info.transform) { .Some(inv) => inv, .None => { return .Ok(false); } };
+      data[12] = @cast<f32>(t.xx); data[13] = @cast<f32>(t.xy); data[14] = @cast<f32>(t.dx) + dx - @cast<f32>(t.xx)*dx - @cast<f32>(t.xy)*dy;
+      data[16] = @cast<f32>(t.yx); data[17] = @cast<f32>(t.yy); data[18] = @cast<f32>(t.dy) + dy - @cast<f32>(t.yx)*dx - @cast<f32>(t.yy)*dy;
+      data[22] = 1;
+      graphicsInstances.bounds(data,24,self.screen);
+      data[28] = f32FromBits(1);
+    }
+    if (info.maskLayer != uiScene.NO_MASK) {
+      extra = self.pages.asSlice()[self.instances.packed.layers.asSlice()[info.maskLayer].page].target;
+      data[29] = f32FromBits(1);
+    }
+    kind := BLIT;
+    if (mode != graphics.Blend.Normal || info.effects.backdropBlur > 0) {
+      try self.flush(g,target);
+      kind = BLEND;
+      data[0] = 0;
+      backdrop = try self.newTarget(g);
+      try g.copyTextureToTexture(target.texture,backdrop.texture,self.width,self.height);
+      if (info.effects.backdropBlur > 0) {
+        if (info.maskLayer != uiScene.NO_MASK) return .Err(.Incompatible);
+        extra = try self.blur(g,backdrop,info.effects.backdropBlur,true);
+        data[3] = f32FromBits(1);
+        graphicsInstances.bounds(data,4,info.effects.clip.moved(dx,dy));
+        graphicsInstances.radii(data,52,info.effects.radii);
+      }
+    }
+    params := try uniform(g,data);
+    bindings: [4]Binding = { {0,params},{1,backdrop.view},{2,source.view},{3,extra.view} };
+    group := try g.bindGroup(self.pipes.handles[kind],bindings);
+    return check(self.jobs.push({self.pipes.handles[kind],group,0,1,3,reach}));
+  }
+  fn record(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, view: Handle, clear: u32) -> Result<bool,GpuError> {
+    self.jobs.clear();
+    deepest: u32 = 0;
+    for (i: usize = 0; i < self.pages.len(); i++) {
+      depth := self.pages.asSlice()[i].depth;
+      if (depth > deepest) deepest = depth;
+    }
+    depth := deepest;
+    while (true) {
+      for (i: usize = 0; i < self.pages.len(); i++) {
+        page := self.pages.asSlice()[i];
+        if (page.depth != depth) continue;
+        self.loaded = false;
+        self.clear = i == 0 ? clear : 0;
+        for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
+          range := self.instances.packed.layers.asSlice()[layer];
+          if (range.page != i) continue;
+          clip := self.screen;
+          if (!page.unique) clip = clip.intersect(scene.layerInfo(layer).bounds.moved(range.dx,range.dy).pixels());
+          if (!clip.valid()) continue;
+          for (j := range.start; j < range.end; j++) {
+            cmd := self.instances.packed.commands.asSlice()[j];
+            if (cmd.kind == graphicsInstances.LAYER) try self.compose(g,scene,page.target,cmd.first,range.dx,range.dy,clip);
+            else try self.graphicsJob(g,atlas,cmd,clip);
+          }
+        }
+        try self.flush(g,page.target);
+      }
+      if (depth == 0) break;
+      depth--;
+    }
+    if (self.rootCopy) {
+      data: [60]f32 = {};
+      data[0] = f32FromBits(1);
+      params := try uniform(g,data);
+      src := self.pages.asSlice()[0].target.view;
+      bindings: [4]Binding = { {0,params},{1,src},{2,src},{3,src} };
+      group := try g.bindGroup(self.pipes.handles[BLEND],bindings);
+      try check(self.jobs.push({self.pipes.handles[BLEND],group,0,1,3,self.screen}));
+      self.loaded = false;
+      try self.flush(g,{.view=view});
+    }
+    return .Ok(true);
+  }
+  fn prepare(self: &mut Self, g: &mut Device, scene: &graphics.Scene, target: Handle,
+      width: u32, height: u32) -> Result<bool,GpuError> {
+    if (!scene.finished() || !g.live(self.globals)) return .Err(.InvalidState);
+    if (width == 0 || height == 0 || width > g.limits.maxTextureDimension2D || height > g.limits.maxTextureDimension2D) return .Err(.InvalidRange);
+    if (width != self.width || height != self.height) self.pool.clear();
+    self.width = width;
+    self.height = height;
+    self.screen = graphics.Bounds.rect(0,0,@cast<f32>(width),@cast<f32>(height));
+    self.stats = {};
+    gamma := self.text.gammaRatios();
+    data: [16]f32 = {
+      @cast<f32>(width),@cast<f32>(height),self.text.contrast,0,gamma.a,gamma.b,gamma.c,gamma.d,
+      self.camera.scale,0,self.camera.x,self.camera.y,0,0,0,0
+    };
+    try write(g,self.globals,data);
+    try check(self.instances.packed.build(scene));
+    self.stats.uploaded = try self.instances.upload(g);
+    self.stats.uploaded += 64;
+    return self.plan(g,scene,target);
+  }
+  pub fn encode(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    try self.prepare(g,scene,target,width,height);
+    // Recorded WebGPU commands retain all referenced resources. Temporary
+    // bind groups, filter targets and parameters can be released immediately.
+    mark := g.mark();
+    result := self.record(g,scene,atlas,target,clear);
+    g.resetTo(mark);
+    return result;
+  }
+  pub fn draw(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    try g.begin();
+    match self.encode(g,scene,atlas,target,width,height,clear) {
+      .Ok(_) => {}, .Err(e) => { g.discard(); return .Err(e); }
+    }
+    return g.submit();
+  }
+
+  // The surface frame and view are scoped to this submission. Plan the
+  // persistent buffers and reusable layer targets before taking the mark.
+  pub fn drawSurface(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, surface: Handle,
+      width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    try self.prepare(g,scene,Handle.none(),width,height);
+    mark := g.mark();
+    result := self.present(g,scene,atlas,surface,clear);
+    g.resetTo(mark);
+    return result;
+  }
+
+  fn present(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas,
+      surface: Handle, clear: u32) -> Result<bool,GpuError> {
+    frame := try g.acquire(surface);
+    target := try g.textureView(frame);
+    if (!self.rootCopy) self.pages.asMutSlice()[0].target.view = target;
+    try g.begin();
+    match self.record(g,scene,atlas,target,clear) {
+      .Ok(_) => {}, .Err(e) => { g.discard(); return .Err(e); }
+    }
+    try g.submit();
+    return g.present(surface);
+  }
+}

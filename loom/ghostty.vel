@@ -1,0 +1,215 @@
+// Optional adapter. The Loom runtime itself never links against libghostty.
+// The native host and the retained tree use the same normalized input.
+import ghostty as term { Screen, TerminalView, KeyAction, keyAction, TerminalMessage, Bounds }
+import ghostty_vt as vt { CursorStyle, GhosttyError }
+import loom { Html }
+import silkui as ui { Tree, NodeKind, Status, Behavior, NONE }
+import silkui.event { listenFlag }
+import silkui.runtime { Input, Runtime, Command }
+import silkui.paint { Paint }
+import layout { Style, Dimension }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const ROOT: u32 = 1;
+pub const EDITOR: u32 = 2;
+pub const CURSOR: u32 = 3;
+pub const SCROLLBAR: u32 = 4;
+pub const FIRST_RUN: u32 = 5;
+
+fn place(x: f32, y: f32, width: f32, height: f32) -> Style {
+  s := Style.sized(width, height);
+  s.position = .Absolute;
+  s.inset.left = Dimension.px(x);
+  s.inset.top = Dimension.px(y);
+  return s;
+}
+fn node(tree: &mut Tree, id: u32, kind: NodeKind, style: Style) -> bool {
+  if (!tree.contains(id)) {
+    if (tree.create(id, kind) != Status.Ok) return false;
+    if (id == ROOT) {
+      if (tree.setRoot(id) != Status.Ok) return false;
+    } else if (tree.append(ROOT, id) != Status.Ok) return false;
+  }
+  return tree.setStyle(id, style) == Status.Ok;
+}
+pub fn rgba(rgb: u32) -> u32 { return (rgb << 8) | 255; }
+
+// The screen owns all run strings. Keep it alive until the tree is
+// unmounted. This adapter reserves a dedicated tree and reuses node slots.
+pub fn mount(screen: &Screen, focused: bool, tree: &mut Tree, paints: &mut [Paint]) -> Status {
+  width := screen.cellWidth * @cast<f32>(screen.columns);
+  height := screen.cellHeight * @cast<f32>(screen.rows);
+  count := screen.runs().len;
+  if (count + FIRST_RUN > paints.len) return .OutOfRange;
+  root := Style.sized(width, height);
+  root.position = .Relative;
+  if (!node(tree, ROOT, .Box, root)) return .OutOfRange;
+  paints[ROOT].background = rgba(screen.background);
+  b := Behavior.make(.Box);
+  b.role = .Group;
+  b.label = "Terminal";
+  b.listeners = listenFlag(.PointerDown) | listenFlag(.PointerUp) | listenFlag(.PointerMove) | listenFlag(.PointerCancel) | listenFlag(.Wheel);
+  _ := tree.setBehavior(ROOT, b);
+  for (i: usize = 0; i < count; i++) {
+    id := FIRST_RUN + @cast<u32>(i);
+    r := screen.runs()[i];
+    s := place(@cast<f32>(r.column) * screen.cellWidth, @cast<f32>(r.row) * screen.cellHeight, @cast<f32>(r.cells) * screen.cellWidth, screen.cellHeight);
+    if (!node(tree, id, .Text, s)) return .OutOfRange;
+    if (tree.setText(id, screen.text(i)) != Status.Ok) return .WrongKind;
+    paints[id].background = rgba(r.look.background);
+    paints[id].foreground = rgba(r.look.foreground);
+  }
+  for (id := FIRST_RUN + @cast<u32>(count); tree.contains(id); id++) {
+    if (tree.destroy(id) != Status.Ok) return .BadMove;
+  }
+  c := screen.caret;
+  style := place(c.x, c.y, c.width, c.height);
+  if (!c.visible) style.display = .None;
+  if (!node(tree, CURSOR, .Box, style)) return .OutOfRange;
+  cursor := Behavior.make(.Box);
+  cursor.label = "terminal-cursor";
+  cursor.ariaHidden = true;
+  _ := tree.setBehavior(CURSOR, cursor);
+  paints[CURSOR].borderWidth = c.style == CursorStyle.BlockHollow ? 1 : 0;
+  paints[CURSOR].borderColor = rgba(c.color);
+  paints[CURSOR].background = c.style == CursorStyle.BlockHollow ? 0 : rgba(c.color);
+  match screen.thumb {
+    .Some(t) => {
+      if (!node(tree, SCROLLBAR, .Box, place(width - 8, t.top, 6, t.height))) return .OutOfRange;
+      bar := Behavior.make(.Box);
+      bar.label = "terminal-scrollbar";
+      _ := tree.setBehavior(SCROLLBAR, bar);
+      paints[SCROLLBAR].background = rgba(t.color);
+      paints[SCROLLBAR].radius = 3;
+    },
+    .None => { if (tree.contains(SCROLLBAR)) { _ := tree.destroy(SCROLLBAR); } },
+  };
+  if (!node(tree, EDITOR, .Input, place(c.x, c.y, screen.cellWidth, screen.cellHeight))) return .OutOfRange;
+  input := Behavior.make(.Input);
+  input.label = "Terminal input";
+  input.role = .TextBox;
+  input.listeners = listenFlag(.KeyDown) | listenFlag(.Input) | listenFlag(.Focus) | listenFlag(.Blur) | listenFlag(.Paste);
+  _ := tree.setBehavior(EDITOR, input);
+  return tree.focus(focused ? EDITOR : NONE);
+}
+
+pub struct Turn { pub redraw: bool, pub paste: bool, pub consumed: bool }
+
+pub fn route(v: &mut TerminalView, event: Input) -> Result<Turn, GhosttyError> {
+  t: Turn = { .consumed = true };
+  focused := v.focused;
+  revision := v.revision;
+  match event {
+    .PointerDown(p, button, clicks) => { try v.update(.Pressed(p.x, p.y, @cast<u32>(button), p.modifiers, clicks)); },
+    .PointerUp(p, button) => { try v.update(.Released(p.x, p.y, @cast<u32>(button), p.modifiers)); },
+    .PointerMove(p) => { try v.update(.Moved(p.x, p.y, p.modifiers)); },
+    .PointerCancel => { try v.update(.Cancelled); },
+    .Wheel(p, _, y) => { try v.update(.Wheel(p.x, p.y, y, p.modifiers)); },
+    .KeyEvent(k) => {
+      if (k.up || k.composing) t.consumed = false;
+      else if (keyAction(k.key, k.modifiers, v.terminal.hasSelection()) == KeyAction.Paste) t.paste = true;
+      else t.consumed = try v.handleKey(k.key, k.modifiers);
+    },
+    .TextInput(text) => { if (text.len != 0) try v.update(.Typed(text)); },
+    .Paste(_, text) => { try v.update(.Pasted(text)); },
+    .Edit(cmd) => {
+      if (cmd == Command.Paste) t.paste = true;
+      else if (cmd == Command.Copy) try v.update(.CopySelection);
+      else if (cmd == Command.SelectAll) try v.update(.SelectAll);
+      else t.consumed = false;
+    },
+    _ => { t.consumed = false; },
+  };
+  t.redraw = v.revision != revision || v.focused != focused;
+  return .Ok(t);
+}
+
+// A transparent editor captures commits and paste while the program owns
+// the visible text. Let SilkUI manage pointer focus and capture only.
+pub fn dispatch(v: &mut TerminalView, tree: &mut Tree, rt: &mut Runtime, event: Input) -> Result<Turn, GhosttyError> {
+  rt.clear();
+  turn := try route(v, event);
+  pointer := match event { .PointerDown(_, _, _) | .PointerUp(_, _) | .PointerCancel | .PointerMove(_) => true, _ => false };
+  match rt.dispatch(tree, event, !pointer && turn.consumed) {
+    .Ok(_) => {}, .Err(_) => { return .Err(vt.error(-1)); },
+  };
+  if (match event { .PointerDown(_, _, _) => true, _ => false }) {
+    _ := tree.focus(EDITOR);
+    match rt.capture(tree, ROOT) { .Ok(_) => {}, .Err(_) => { return .Err(vt.error(-1)); } };
+  }
+  return .Ok(turn);
+}
+
+fn color(h: &mut Html, name: str, rgb: u32) {
+  digits: str = "0123456789abcdef";
+  data: [7]u8 = { 35 };
+  for (i: u32 = 0; i < 6; i++) data[i + 1] = digits[(rgb >> (20 - i * 4)) & 15];
+  h.attr(name, @cast<str>(data[..]));
+}
+fn rect(h: &mut Html, x: u32, y: u32, w: u32, height: u32, rgb: u32, label: str, hollow: bool) {
+  h.open("rect");
+  h.attrNumber("x", x);
+  h.attrNumber("y", y);
+  h.attrNumber("width", w);
+  h.attrNumber("height", height);
+  if (label.len != 0) h.testId(label);
+  if (hollow) { h.attr("fill", "none"); color(h, "stroke", rgb); }
+  else color(h, "fill", rgb);
+  h.close();
+}
+
+// Static HTML view. Text always goes through Loom's escaping. No strings
+// produced by a program become markup, CSS or URL attributes.
+pub fn html(h: &mut Html, view: &TerminalView, screen: &Screen) {
+  w := @cast<u32>(@cast<f32>(screen.columns) * screen.cellWidth);
+  height := @cast<u32>(@cast<f32>(screen.rows) * screen.cellHeight);
+  h.box();
+  h.testId("terminal");
+  h.label("Terminal");
+  h.open("svg");
+  h.attrNumber("width", w);
+  h.attrNumber("height", height);
+  h.attr("aria-hidden", "true");
+  rect(h, 0, 0, w, height, screen.background, "", false);
+  for (i: usize = 0; i < screen.runs().len; i++) {
+    r := screen.runs()[i];
+    x := @cast<u32>(@cast<f32>(r.column) * screen.cellWidth);
+    y := @cast<u32>(@cast<f32>(r.row) * screen.cellHeight);
+    width := @cast<u32>(@cast<f32>(r.column + r.cells) * screen.cellWidth) - x;
+    if (r.look.background != screen.background) rect(h, x, y, width, @cast<u32>(screen.cellHeight), r.look.background, "", false);
+    h.open("text");
+    h.attrNumber("x", x);
+    h.attrNumber("y", y + @cast<u32>(view.options.fontSize));
+    h.className("terminal-text");
+    h.attrNumber("font-size", @cast<u32>(view.options.fontSize));
+    if ((r.look.flags & vt.BOLD) != 0) h.className("terminal-bold");
+    if ((r.look.flags & vt.ITALIC) != 0) h.className("terminal-italic");
+    color(h, "fill", r.look.foreground);
+    h.text(screen.text(i));
+    h.close();
+    if ((r.look.flags & vt.UNDERLINE_MASK) != 0) rect(h, x, y + @cast<u32>(screen.cellHeight) - 1, width, 1, r.look.foreground, "", false);
+    if ((r.look.flags & vt.STRIKETHROUGH) != 0) rect(h, x, y + @cast<u32>(screen.cellHeight) / 2, width, 1, r.look.foreground, "", false);
+  }
+  caret := screen.caret;
+  if (caret.visible) rect(h, @cast<u32>(caret.x), @cast<u32>(caret.y), @cast<u32>(caret.width), @cast<u32>(caret.height), caret.color, "terminal-cursor", caret.style == CursorStyle.BlockHollow);
+  match screen.thumb {
+    .Some(t) => { rect(h, w > 8 ? w - 8 : 0, @cast<u32>(t.top), 6, @cast<u32>(t.height), t.color, "terminal-scrollbar", false); },
+    .None => {},
+  };
+  h.close();
+  h.box();
+  h.accessRole("log");
+  h.attr("aria-live", "polite");
+  h.className("sr-only");
+  chunks := view.speech.chunks();
+  for (i: usize = 0; i < chunks.len; i++) {
+    h.open("span");
+    h.attrNumber("data-key", view.speech.first() + @cast<u64>(i));
+    h.text(chunks[i].asStr());
+    h.close();
+  }
+  h.close();
+  h.close();
+}

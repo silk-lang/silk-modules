@@ -1,4 +1,10 @@
-# PNG decoding
+# PNG and JPEG decoding
+
+Use `codec.sniff(data)` to distinguish PNG, JPEG and unknown signatures. See [JPEG decoding and metadata](JPEG.md) and [color management and orientation](COLOR.md). `codec.orient(width, height, orientation, src, dst)` applies all eight EXIF orientations to disjoint packed pixel buffers. Unknown values copy the original. Orientations 5–8 exchange width and height.
+
+Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec/), [JPEG](../jpeg/) and [sRGB decoding](../image_codec/). The original direct-file and workspace APIs remain available.
+
+## Raw PNG
 
 A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It shares the [compression](../compression) module's CRC-32 and zlib implementation and the [graphics](../graphics) module's premultiplied pixel format.
 
@@ -30,8 +36,9 @@ Supply exactly `info.pixelCount` words and a separate workspace of `info.scratch
 - APNG returns the first animation frame over transparent pixels on the full canvas. The decoder checks later frame controls and chunk CRCs. It skips decompression of subsequent frames and a separate fallback image. `info.frames` is zero for a static PNG.
 - `info.gamma` and `info.chromaticities` preserve PNG integer units. `info.srgbIntent` contains the rendering intent. For an embedded ICC profile, `codec.decodeProfile(bytes, out)` returns the number of decompressed bytes in `.Some` or `.None` if absent, invalid or too large. Color conversion and ICC interpretation are left to the caller.
 - The input limit is 256 MiB and the canvas limit is 2²⁶ pixels. For files with an ICC profile, the workspace recommendation includes a 16 MiB minimum because PNG omits the uncompressed profile size. A smaller workspace works if both the image data and the profile fit individually. Inflated profiles exceeding 16 MiB are rejected.
-- This module handles PNG and APNG. Other upstream formats such as JPEG are outside this port.
 
 ## Verification
 
-Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed inputs including invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
+Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed images plus every strict prefix of another image. These include invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
+
+Run `python3 codec/check_vectors.py ../modules` from the repository root to compare each embedded input, expected pixel and dimension with the pinned Silk files. The script also loads the original profile-size limit case from the Silk checkout and runs all 33 valid and 29 invalid cases with allocation checks under both optimized backends. Set `--vel /path/to/vel` to choose a compiler. See [codec tests by upstream file](UPSTREAM.md).

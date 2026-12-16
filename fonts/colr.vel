@@ -1,0 +1,340 @@
+import fonts.colr_view
+// COLR v1 paint graphs from font-raster/src/colr.silk. Each graph
+// evaluates in isolation. Glyph masks clip child paints before compositing.
+import fonts.parse { Font }
+import fonts.buffer { Glyph }
+import fonts.view { word, signedWord, longWord, fits, tail, subWide, wide }
+import fonts.variation_store { Coords, signedLong, delta, deltaIndex }
+import fonts.vector
+import graphics.geometry as g { Transform }
+import graphics.math as m
+import graphics.color { over, premultiply, opacity, composite, Operator }
+import graphics.blend { Blend, blend }
+import svg.path { Segment }
+import svg.fill { fillPath }
+import svg.path { Kind }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.arena { makeArena, allocSlice }
+import std.num { f64IsFinite }
+
+pub interface Colors {
+  fn color(self: &Self, index: usize) -> u32;
+}
+
+struct Context<'a> {
+  a: AllocRef,
+  face: &'a Font,
+  coords: &'a Coords,
+  colors: &'a dyn Colors,
+  data: str<'a>,
+  width: usize,
+  height: usize,
+}
+
+pub fn root(data: str, glyph: usize) -> str {
+  return colr_view.root(data,glyph);
+}
+
+fn number(data: str, pos: usize) -> f64 {
+  return @cast<f64>(signedWord(data, pos));
+}
+
+// A VarIndexBase indexes consecutive deltas. A missing map means
+// the variation index itself is the outer/inner pair.
+fn adjustment(ctx: &Context, base: usize, field: usize) -> f64 {
+  if (base >= 0xffffffff - field || ctx.coords.count == 0) return 0.0;
+  store := longWord(ctx.data, 30);
+  if (store == 0) return 0.0;
+  map := longWord(ctx.data, 26);
+  index := map == 0 ? base + field : deltaIndex(tail(ctx.data, map), base + field);
+  return @cast<f64>(delta(tail(ctx.data, store), ctx.coords, index)) / 65536.0;
+}
+
+fn transform(ctx: &Context, p: str) -> Option<Transform> {
+  op := p[0] & 0xfe;
+  variable := (p[0] & 1) != 0;
+  if (op == 12 && p.len >= 7) {
+    a := subWide(p, 4, 3);
+    if (a.len < (variable ? 28 : 24)) return .None;
+    base := variable ? longWord(a, 24) : 0xffffffff;
+    v: [6]f64 = {};
+    for (i: usize = 0; i < 6; i++) v[i] = (@cast<f64>(signedLong(a, 4 * i)) + adjustment(ctx, base, i)) / 65536.0;
+    return .Some(g.matrix(v[0], v[1], v[2], v[3], v[4], v[5]));
+  }
+  if (op < 14 || op > 30) return .None;
+  fields: usize = op < 20 || op >= 28 ? 2 : 1;
+  centered := op != 14 && (op & 2) != 0;
+  count := fields + (centered ? 2 : 0);
+  size := 4 + 2 * count;
+  if (p.len < size + (variable ? 4 : 0)) return .None;
+  base := variable ? longWord(p, size) : 0xffffffff;
+  v: [4]f64 = {};
+  for (i: usize = 0; i < count; i++) v[i] = number(p, 4 + 2 * i) + adjustment(ctx, base, i);
+  if (op == 14) return .Some(g.translate(v[0], v[1]));
+  x := v[0] / 16384.0;
+  y := v[1] / 16384.0;
+  t := g.scale(x, op < 20 ? y : x);
+  if (op >= 28) {
+    a := m.sineCosine(x * m.PI);
+    b := m.sineCosine(y * m.PI);
+    if (a.cosine == 0.0 || b.cosine == 0.0) return .None;
+    t = g.matrix(1.0, b.sine / b.cosine, -a.sine / a.cosine, 1.0, 0.0, 0.0);
+  } else if (op >= 24) t = g.rotate(180.0 * x);
+  if (centered) {
+    cx := v[fields];
+    cy := v[fields + 1];
+    t = g.multiply(g.translate(cx, cy), g.multiply(t, g.translate(-cx, -cy)));
+  }
+  return .Some(t);
+}
+
+fn combine(src: u32, dst: u32, mode: u8) -> u32 {
+  if (mode == 0) return 0;
+  if (mode == 1) return src;
+  if (mode == 2) return dst;
+  if (mode == 3) return over(src, dst);
+  if (mode == 4) return over(dst, src);
+  if (mode == 5 || mode == 6) return mode == 5 ? composite(src, dst, Operator.In) : composite(dst, src, Operator.In);
+  if (mode == 7 || mode == 8) return mode == 7 ? composite(src, dst, Operator.Out) : composite(dst, src, Operator.Out);
+  if (mode == 9 || mode == 10) return mode == 9 ? composite(src, dst, Operator.Atop) : composite(dst, src, Operator.Atop);
+  if (mode == 11) return composite(src, dst, Operator.Xor);
+  if (mode == 12) return composite(src, dst, Operator.Lighter);
+  modes: [15]Blend = {
+    Blend.Screen, Blend.Overlay, Blend.Darken, Blend.Lighten, Blend.ColorDodge, Blend.ColorBurn,
+    Blend.HardLight, Blend.SoftLight, Blend.Difference, Blend.Exclusion, Blend.Multiply,
+    Blend.Hue, Blend.Saturation, Blend.Color, Blend.Luminosity,
+  };
+  return blend(src, dst, modes[mode - 13], true);
+}
+
+fn resolved(colors: &dyn Colors, data: str, pos: usize, change: f64) -> u32 {
+  c := colors.color(word(data, pos));
+  alpha := m.max(0.0, m.min(1.0, (number(data, pos + 2) + change) / 16384.0));
+  return opacity(premultiply(c), @cast<u8>(alpha * 255.0 + 0.5));
+}
+
+struct Stop { at: f64, rgba: u32 }
+
+fn interpolate(stops: &[Stop], t: f64, extend: u8) -> u32 {
+  last := stops.len - 1;
+  span := stops[last].at - stops[0].at;
+  if (extend != 0 && span > 0.0) {
+    v := (t - stops[0].at) / span;
+    if (v > 1e15 || v < -1e15) return 0;
+    floor := @cast<i64>(v);
+    if (v < @cast<f64>(floor)) floor--;
+    u := v - @cast<f64>(floor);
+    if (extend == 2 && (floor & 1) != 0) u = 1.0 - u;
+    t = stops[0].at + u * span;
+  }
+  if (t <= stops[0].at) return stops[0].rgba;
+  if (t >= stops[last].at) return stops[last].rgba;
+  lo: usize = 0;
+  hi := last;
+  while (hi - lo > 1) {
+    mid := (lo + hi) / 2;
+    if (t >= stops[mid].at) lo = mid;
+    else hi = mid;
+  }
+  u := (t - stops[lo].at) / (stops[hi].at - stops[lo].at);
+  pixel: u32 = 0;
+  for (shift: usize = 0; shift < 32; shift += 8) {
+    x := @cast<f64>((stops[lo].rgba >> shift) & 255);
+    y := @cast<f64>((stops[hi].rgba >> shift) & 255);
+    pixel |= @cast<u32>(x + (y - x) * u + 0.5) << shift;
+  }
+  return pixel;
+}
+
+// Solve |P - C0 - t(C1-C0)|² = (r0 + t(r1-r0))². The larger
+// solution with a nonnegative radius is painted on top.
+fn radial(x: f64, y: f64, dx: f64, dy: f64, r: f64, dr: f64) -> Option<f64> {
+  a := dx * dx + dy * dy - dr * dr;
+  b := x * dx + y * dy + r * dr;
+  c := x * x + y * y - r * r;
+  if (a == 0.0) {
+    if (b == 0.0) return .None;
+    t := c / (2.0 * b);
+    if (r + t * dr >= 0.0) return .Some(t);
+    return .None;
+  }
+  d := b * b - a * c;
+  if (d < 0.0) return .None;
+  delta := m.sqrt(d) / m.abs(a);
+  t := b / a + delta;
+  if (r + t * dr >= 0.0) return .Some(t);
+  t = b / a - delta;
+  if (r + t * dr >= 0.0) return .Some(t);
+  return .None;
+}
+
+fn gradient(ctx: &Context, p: str, t: Transform, width: usize, out: &mut [u32]) -> bool {
+  op := p[0] & 0xfe;
+  variable := (p[0] & 1) != 0;
+  size: usize = op == 8 ? 12 : 16;
+  if (p.len < size + (variable ? 4 : 0)) return false;
+  base := variable ? longWord(p, size) : 0xffffffff;
+  inv := match g.inverse(t) { .Some(v) => v, .None => { return false; }, };
+  line := subWide(p, 1, 3);
+  n := word(line, 1);
+  stride: usize = variable ? 10 : 6;
+  if (n == 0 || n > 256 || !fits(line, 3, n * stride) || line[0] > 2) return false;
+  stops: [256]Stop = {};
+  for (i: usize = 0; i < n; i++) {
+    pos := 3 + i * stride;
+    stopBase := variable ? longWord(line, pos + 6) : 0xffffffff;
+    stop: Stop = {
+      (number(line, pos) + adjustment(ctx, stopBase, 0)) / 16384.0,
+      resolved(ctx.colors, line, pos + 2, adjustment(ctx, stopBase, 1)),
+    };
+    // Variation deltas can reorder stops. Keep equal offsets stable.
+    j := i;
+    while (j > 0 && stop.at < stops[j - 1].at) { stops[j] = stops[j - 1]; j--; }
+    stops[j] = stop;
+  }
+  v: [6]f64 = {};
+  for (i: usize = 0; i < (size - 4) / 2; i++) {
+    pos := 4 + i * 2;
+    value := op == 6 && (i == 2 || i == 5) ? @cast<f64>(word(p, pos)) : number(p, pos);
+    v[i] = value + adjustment(ctx, base, i);
+  }
+  x0 := v[0];
+  y0 := v[1];
+  dx := v[3] - x0;
+  dy := v[4] - y0;
+  r := v[2];
+  dr := v[5] - r;
+  start := v[2] / 16384.0 + 1.0;
+  span := v[3] / 16384.0 + 1.0 - start;
+  if (op == 4) {
+    nx := v[5] - y0;
+    ny := x0 - v[4];
+    det := nx * (v[2] - x0) + ny * (v[3] - y0);
+    if (det == 0.0) return false;
+    dx = nx / det;
+    dy = ny / det;
+  }
+  for (i: usize = 0; i < out.len; i++) {
+    pt := g.mapPoint(inv, g.point(@cast<f64>(i % width) + 0.5, @cast<f64>(i / width) + 0.5));
+    x := pt.x - x0;
+    y := pt.y - y0;
+    value: f64 = 0.0;
+    if (op == 4) value = x * dx + y * dy;
+    else if (op == 6) {
+      value = match radial(x, y, dx, dy, r, dr) { .Some(v) => v, .None => { continue; }, };
+    } else {
+      angle := m.atan2(y, x) / m.PI;
+      if (angle < 0.0) angle += 2.0;
+      value = span == 0.0 ? (angle < start ? 0.0 : 1.0) : (angle - start) / span;
+    }
+    if (f64IsFinite(value)) out[i] = over(interpolate(stops[..n], value, line[0]), out[i]);
+  }
+  return true;
+}
+
+fn glyphPaint(ctx: &Context, glyph: usize, graph: str, t: Transform, out: &mut [u32], depth: usize, budget: &mut usize) -> bool;
+
+fn paint(ctx: &Context, p: str, t: Transform, out: &mut [u32], depth: usize, budget: &mut usize) -> bool {
+  if (p.len == 0 || depth > 32 || *budget < out.len || !g.isFiniteTransform(t)) return false;
+  *budget = *budget - out.len;
+  op := p[0];
+  if (op == 1 && p.len >= 6) {
+    list := tail(ctx.data, longWord(ctx.data, 18));
+    first := longWord(p, 2);
+    count := @cast<usize>(p[1]);
+    if (first + count > longWord(list, 0) || !fits(list, 4 + first * 4, count * 4)) return false;
+    for (i: usize = 0; i < count; i++) {
+      if (!paint(ctx, tail(list, longWord(list, 4 + (first + i) * 4)), t, out, depth + 1, budget)) return false;
+    }
+    return true;
+  }
+  if ((op == 2 && p.len >= 5) || (op == 3 && p.len >= 9)) {
+    change := op == 3 ? adjustment(ctx, longWord(p, 5), 0) : 0.0;
+    c := resolved(ctx.colors, p, 1, change);
+    for (i: usize = 0; i < out.len; i++) out[i] = over(c, out[i]);
+    return true;
+  }
+  if (op >= 4 && op <= 9) return gradient(ctx, p, t, ctx.width, out);
+  if (op == 11 && p.len >= 3) return glyphPaint(ctx, word(p, 1), root(ctx.data, word(p, 1)), t, out, depth + 1, budget);
+  if (op >= 12 && op <= 31) {
+    next := match transform(ctx, p) { .Some(v) => v, .None => { return false; }, };
+    return paint(ctx, subWide(p, 1, 3), g.multiply(t, next), out, depth + 1, budget);
+  }
+  if (op != 10 && op != 32 && op != 33) return false;
+  backing := ctx.a;
+  arena := makeArena(&mut backing);
+  dst := match allocSlice<u32>(&mut arena, out.len, 0u32) { .Ok(v) => v, .Err(_) => { return false; }, };
+  mode: u8 = 5; // src-in applies a glyph mask.
+  if (op == 10 || op == 33) {
+    if (p.len < (op == 33 ? 7 : 6)) return false;
+    glyph: [1]Glyph = {};
+    glyph[0].id = wide(p, 4, op == 33 ? 3 : 2);
+    path := Vec<Segment>.new(ctx.a);
+    if (!vector.appendRunAt(ctx.a, ctx.face, ctx.coords, glyph[..], 0.0, 0.0, @cast<f64>(ctx.face.unitsPerEm), &mut path)) return false;
+    flip := g.multiply(t, g.scale(1.0, -1.0));
+    if (!fillPath(ctx.a, path.asSlice(), flip, 0xffffffff, false, ctx.width, ctx.height, dst)) return false;
+  } else {
+    if (p.len < 8 || p[4] > 27) return false;
+    mode = p[4];
+    if (!paint(ctx, subWide(p, 5, 3), t, dst, depth + 1, budget)) return false;
+  }
+  other := ctx.a;
+  second := makeArena(&mut other);
+  src := match allocSlice<u32>(&mut second, out.len, 0u32) { .Ok(v) => v, .Err(_) => { return false; }, };
+  if (!paint(ctx, subWide(p, 1, 3), t, src, depth + 1, budget)) return false;
+  for (i: usize = 0; i < out.len; i++) out[i] = over(combine(src[i], dst[i], mode), out[i]);
+  return true;
+}
+
+pub fn draw(a: AllocRef, face: &Font, coords: &Coords, colors: &dyn Colors, data: str, graph: str,
+  t: Transform, width: usize, height: usize, pixels: &mut [u32]) -> bool {
+  if (width == 0 || height == 0 || height > pixels.len / width || width * height > 4194304) return false;
+  ctx: Context = { a, face, coords, colors, data, width, height };
+  budget: usize = 33554432;
+  return paint(&ctx, graph, t, pixels[..width * height], 0, &mut budget);
+}
+
+
+// ClipList offsets are relative to the list. A clip applies to the
+// complete subgraph, including PaintColrGlyph references.
+fn glyphPaint(ctx: &Context, glyph: usize, graph: str, t: Transform, out: &mut [u32], depth: usize, budget: &mut usize) -> bool {
+  box := colr_view.clipBox(ctx.data, glyph);
+  if (box.len == 0) return paint(ctx, graph, t, out, depth, budget);
+  if (*budget < out.len || depth > 32 || box.len < 9 || (box[0] != 1 && box[0] != 2)) return false;
+  if (box[0] == 2 && box.len < 13) return false;
+  *budget -= out.len;
+  base := box[0] == 2 ? longWord(box, 9) : 0xffffffff;
+  v: [4]f64 = {};
+  for (i: usize = 0; i < 4; i++) v[i] = number(box, 1 + 2 * i) + adjustment(ctx, base, i);
+  if (v[0] >= v[2] || v[1] >= v[3]) return true;
+  rect: [5]Segment = {};
+  rect[0].kind = Kind.Move;
+  rect[0].to = g.point(v[0], v[1]);
+  rect[1].kind = Kind.Line;
+  rect[1].to = g.point(v[2], v[1]);
+  rect[2].kind = Kind.Line;
+  rect[2].to = g.point(v[2], v[3]);
+  rect[3].kind = Kind.Line;
+  rect[3].to = g.point(v[0], v[3]);
+  rect[4].kind = Kind.Close;
+  rect[4].to = rect[0].to;
+  a := ctx.a;
+  arena := makeArena(&mut a);
+  mask := match allocSlice<u32>(&mut arena, out.len, 0u32) { .Ok(s) => s, .Err(_) => { return false; }, };
+  if (!fillPath(ctx.a, rect[..], t, 0xffffffff, false, ctx.width, ctx.height, mask)) return false;
+  b := ctx.a;
+  temp := makeArena(&mut b);
+  src := match allocSlice<u32>(&mut temp, out.len, 0u32) { .Ok(s) => s, .Err(_) => { return false; }, };
+  if (!paint(ctx, graph, t, src, depth, budget)) return false;
+  for (i: usize = 0; i < out.len; i++) out[i] = over(opacity(src[i], @cast<u8>(mask[i] & 255)), out[i]);
+  return true;
+}
+
+pub fn drawGlyph(a: AllocRef, face: &Font, coords: &Coords, colors: &dyn Colors, data: str, glyph: usize,
+  t: Transform, width: usize, height: usize, pixels: &mut [u32]) -> bool {
+  if (width == 0 || height == 0 || height > pixels.len / width || width * height > 4194304) return false;
+  ctx: Context = { a, face, coords, colors, data, width, height };
+  budget: usize = 33554432;
+  return glyphPaint(&ctx, glyph, root(data, glyph), t, pixels[..width * height], 0, &mut budget);
+}

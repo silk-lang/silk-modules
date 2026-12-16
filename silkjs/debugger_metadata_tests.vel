@@ -1,0 +1,176 @@
+// Consumer-level metadata tests from js_debugger_metadata_consumer.silk.
+import bytecode as bc { Bytecode, INSPECTABLE }
+import debug_control { Action, Pause }
+import debug_scopes as scopes
+import debugger_metadata as metadata { Metadata }
+import parser { Parser, parse }
+import runtime { VM }
+import tokens { LexicalContext }
+import value { Value, undefined }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
+import std.text { eq }
+
+fn script(a: AllocRef, text: str) -> Result<Parser,AllocError> {
+  return match parse(a,text,LexicalContext.script()) { .Ok(p)=>.Ok(p), _=>.Err(.InvalidLayout) };
+}
+
+fn boundaries(a: AllocRef, source: str, bounds: &[u32]) -> Result<bool,AllocError> {
+  parser := try script(a,source);
+  unit := Bytecode.bundle(a);
+  root := try unit.appendDebug(&parser,INSPECTABLE,0);
+  f := unit.functions()[root+1];
+  m := try scopes.build(a,&parser,&unit,root,root+1);
+  wire := try m.encode(a);
+  code := unit.code()[f.start..f.end];
+  restored := try metadata.decode(a,wire.asSlice(),code,f.slots,source.len);
+  starts: usize = 0;
+  intermediate: usize = 0;
+  for (i: usize = 0; i < m.locations.len(); i++) {
+    point := m.locations.asSlice()[i];
+    if (point.statementStart != restored.locations.asSlice()[i].statementStart) return .Ok(false);
+    if (!point.statementStart) { intermediate++; continue; }
+    if (starts+1 >= bounds.len || point.sourcePosition < bounds[starts] ||
+        point.sourcePosition >= bounds[starts+1] || code[point.pc].op != .Debug) return .Ok(false);
+    starts++;
+  }
+  return .Ok(starts+1 == bounds.len && intermediate > starts);
+}
+
+struct Trial { hits: usize, entry: bool, early: bool, offset: u32 }
+fn stopped(context: usize, vm: &mut VM, at: Pause) -> Action {
+  unsafe {
+    trial := @cast<*Trial>(context);
+    (*trial).hits++;
+    (*trial).offset = at.offset;
+    if ((*trial).entry) {
+      value := match vm.globalValue("entryRan") { .Ok(v)=>v, _=>{return .Terminate;} };
+      (*trial).early = value.tag == .Number && value.number == 0;
+      _ := vm.debugBreakpoint(0xffffffffu32);
+    }
+  }
+  return .Continue;
+}
+
+fn entryRange(a: AllocRef, source: str, position: u32) -> Result<bool,AllocError> {
+  parser := try script(a,source);
+  base := try script(a,"globalThis.entryRan=0");
+  vm := VM.new(a,try bc.compile(a,&base));
+  if let .Err(_) = vm.run() { return .Ok(false); }
+  root := @cast<u32>(vm.program.functions().len);
+  task := try vm.compileInspectable(&parser);
+  m := try scopes.build(a,&parser,&vm.program,root,root+1);
+  start := vm.program.functions()[root+1].start;
+  end := @cast<u32>(source.len)-4;
+  last := m.locations.asSlice()[m.locations.len()-1];
+  if (!last.statementStart || last.sourcePosition != end) return .Ok(false);
+  choice := match scopes.entry(&m,12,end) { .Some(pc)=>pc, _=>{return .Ok(false);} };
+  trial: Trial = { .entry=true };
+  ctx := unsafe { @cast<usize>(@cast<*Trial>(&mut trial)) };
+  try vm.installDebugger(ctx,&stopped);
+  if (!vm.debugBreakpoint(start+choice)) return .Ok(false);
+  other := try script(a,"0");
+  unrelated := try vm.compileInspectable(&other);
+  empty: &[Value] = {};
+  _ := try vm.call(unrelated,undefined(),empty);
+  if (trial.hits != 0) return .Ok(false);
+  _ := try vm.call(task,undefined(),empty);
+  return .Ok(vm.fault == .None && trial.hits == 1 && trial.early && trial.offset == position);
+}
+
+fn origins(a: AllocRef) -> Result<bool,AllocError> {
+  source: str = "(function(){let x=1;{let x=2;return ()=>eval('x')}})()";
+  parser := try script(a,source);
+  unit := Bytecode.bundle(a);
+  root := try unit.appendDebug(&parser,INSPECTABLE,0);
+  m := try scopes.build(a,&parser,&unit,root,root+2);
+  if (m.closureScopes.len() != 2) return .Ok(false);
+  first := m.closureScopes.asSlice()[0];
+  second := m.closureScopes.asSlice()[1];
+  return .Ok(first.depth == 1 && second.depth == first.depth && first.scope != second.scope);
+}
+
+fn cache(a: AllocRef) -> Result<i32,AllocError> {
+  source: str = "(function(flag=true){let x=0;if(flag){debugger;debugger;x=1;}for(let i=0;i<2;i++){x+=i;}try{x+=0}catch(e){x=9}try{x+=0}finally{x+=0}return x})()";
+  parser := try script(a,source);
+  baseline := try bc.writeImage(a,&parser,"test.js");
+  ordinary := try bc.compile(a,&parser);
+  disabled := try scopes.build(a,&parser,&ordinary,0,1);
+  if (disabled.enabled || !disabled.locations.isEmpty()) return .Ok(51);
+  image := try bc.writeInspectableImage(a,&parser,"test.js");
+  vm := try VM.loadNamed(a,image,"test.js");
+  work := Vec<u32>.new(a);
+  try vm.waitingStubs(&mut work);
+  budget := work.len();
+  _ := try vm.finishWaiting(&mut work,budget);
+  f := vm.program.functions()[1];
+  m := try scopes.build(a,&parser,&vm.program,0,1);
+  code := vm.program.code()[f.start..f.end];
+  if (!m.validate(code,f.slots,source.len) || !m.hasParameterExpressions || m.catchTargets.len()!=1 ||
+      !m.catches(m.catchTargets.asSlice()[0]) || !m.closureScopes.isEmpty()) return .Ok(52);
+  sites: u32 = 0;
+  previous: u32 = 0;
+  branch := false;
+  picked := false;
+  target: u32 = 0;
+  for (i: usize = 0; i < m.locations.len(); i++) {
+    site := m.locations.asSlice()[i];
+    inst := code[site.pc];
+    if (site.debuggerStatement) {
+      if (!site.statementStart || (sites == 1 && site.pc != previous+1)) return .Ok(53);
+      if (!m.argumentVisible(site.pc) || !m.localVisible(site.pc,0) || m.evalScopeAt(site.pc) < 0) return .Ok(54);
+      sites++;
+      previous = site.pc;
+    } else if (site.statementStart && !picked) {
+      picked = true;
+      target = site.pc;
+    }
+    if (inst.op == .FalseJump && inst.x > f.start && inst.x < f.end) {
+      if let .Some(_) = m.locationAt(inst.x-f.start) { branch = true; }
+    }
+  }
+  if (sites != 2 || !picked || !branch) return .Ok(55);
+  copied := try m.clone(a);
+  copied.sourceDeferred = true;
+  wire := try copied.encode(a);
+  if (metadata.encodedSourceLength(wire.asSlice()) != source.len) return .Ok(56);
+  restored := try metadata.decode(a,wire.asSlice(),code,f.slots,source.len);
+  encoded := try restored.encode(a);
+  if (restored.sourceDeferred || !eq(encoded.asSlice(),wire.asSlice())) return .Ok(57);
+  wire.set(0,3);
+  if let .Ok(_) = metadata.decode(a,wire.asSlice(),code,f.slots,source.len) { return .Ok(58); }
+  wire.set(0,4);
+  wire.set(4,8);
+  if let .Ok(_) = metadata.decode(a,wire.asSlice(),code,f.slots,source.len) { return .Ok(59); }
+  for (i: usize = 0; i < encoded.length(); i++) {
+    if let .Ok(_) = metadata.decode(a,encoded.asSlice()[..i],code,f.slots,source.len) { return .Ok(60); }
+  }
+  if let .Ok(_) = metadata.decode(a,encoded.asSlice(),code,f.slots,source.len+1) { return .Ok(61); }
+  plain := try bc.writeImage(a,&parser,"test.js");
+  if (!eq(plain.bytes(),baseline.bytes())) return .Ok(62);
+  trial: Trial = {};
+  context := unsafe { @cast<usize>(@cast<*Trial>(&mut trial)) };
+  try vm.installDebugger(context,&stopped);
+  if (!vm.debugBreakpoint(f.start+target)) return .Ok(63);
+  result := match vm.run() { .Ok(v)=>v, _=>{return .Ok(64);} };
+  if (result.tag != .Number || result.number != 2 || trial.hits != 3) return .Ok(65);
+  return .Ok(0);
+}
+
+pub fn check(a: AllocRef) -> Result<i32,AllocError> {
+  first: [4]u32 = {13,23,33,47};
+  arrow: [2]u32 = {4,11};
+  loop: [4]u32 = {13,26,37,45};
+  fallback: [2]u32 = {19,31};
+  if (!(try boundaries(a,"(function(x){x=fn(x+1);x=fn(x+2);return fn(x+3)})",first[..]))) return .Ok(41);
+  if (!(try boundaries(a,"(x=>fn(x+1))",arrow[..]))) return .Ok(42);
+  if (!(try boundaries(a,"(function(x){while(fn(x)){x=fn(x+1);}return x})",loop[..]))) return .Ok(43);
+  if (!(try boundaries(a,"(function(x=fn(0)){return fn(x)})",fallback[..]))) return .Ok(44);
+  if (!(try origins(a))) return .Ok(45);
+  if (!(try entryRange(a,"(function(){entryRan=1;})()",12))) return .Ok(46);
+  if (!(try entryRange(a,"(function(){'use strict';\n/* é😀 */entryRan=1;\n})()",12))) return .Ok(47);
+  if (!(try entryRange(a,"(function(){/* empty user source */})()",35))) return .Ok(48);
+  if (!(try entryRange(a,"(function(){'use strict';})()",12))) return .Ok(49);
+  return cache(a);
+}

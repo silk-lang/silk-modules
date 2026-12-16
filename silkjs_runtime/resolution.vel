@@ -1,0 +1,248 @@
+// A supplied module graph is resolved without probing the host filesystem.
+// Both sources use the same extension, directory and package lookup rules.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.json { JsonDoc, JsonId }
+import std.text { eq, startsWith, endsWith, findByte }
+import std.path
+import std.fs
+import std.env
+
+pub owned struct Input { pub path: ByteBuf, pub source: ByteBuf }
+
+pub struct Resolver<'a> {
+  pub a: AllocRef,
+  pub memory: bool,
+  pub inputs: &'a [Input],
+  pub common: bool,
+  pub conditions: &'a [ByteBuf],
+  pub environment: bool,
+  pub preserveLinks: bool,
+}
+
+fn relative(spec: str) -> bool {
+  return startsWith(spec, "./") || startsWith(spec, "../") || eq(spec, ".") || eq(spec, "..");
+}
+
+fn packageEnd(spec: str) -> usize {
+  start: usize = 0;
+  if (startsWith(spec, "@")) {
+    start = match findByte(spec, 47, 1) { .Some(i) => i+1, .None => { return spec.len; } };
+  }
+  return match findByte(spec, 47, start) { .Some(i) => i, .None => spec.len };
+}
+
+fn allowed(target: str) -> bool {
+  if (!startsWith(target, "./")) return false;
+  start: usize = 2;
+  for (i := start; i <= target.len; i++) {
+    if (i != target.len && target[i] != 47) continue;
+    part := target[start..i];
+    if (eq(part, "..") || eq(part, ".") || eq(part, "node_modules")) return false;
+    start = i+1;
+  }
+  return true;
+}
+
+impl Resolver {
+  pub fn supplied(self: &Self, name: str) -> Option<usize> {
+    for (i: usize = 0; i < self.inputs.len; i++)
+      if (self.inputs[i].path.eqStr(name)) return .Some(i);
+    return .None;
+  }
+
+  fn file(self: &Self, name: str) -> Result<Option<ByteBuf>, AllocError> {
+    if (self.memory) {
+      if let .Some(_) = self.supplied(name) { return .Ok(.Some(try ByteBuf.fromStr(self.a, name))); }
+      return .Ok(.None);
+    }
+    if let .Ok(s) = fs.stat(self.a, name) {
+      if (s.isFile) {
+        // Isolated installations symlink dependencies into the package store.
+        // Use physical identity unless the host explicitly preserves links.
+        if (self.preserveLinks) return .Ok(.Some(try path.normalize(self.a,name)));
+        if let .Ok(v) = path.canonicalize(self.a, name) { return .Ok(.Some(v)); }
+        return .Ok(.Some(try path.normalize(self.a, name)));
+      }
+    }
+    return .Ok(.None);
+  }
+
+  fn manifest(self: &Self, dir: str) -> Result<Option<JsonDoc>, AllocError> {
+    pkg := try path.join(self.a, dir, "package.json");
+    if (self.memory) {
+      if let .Some(i) = self.supplied(pkg.asStr()) {
+        if let .Ok(doc) = JsonDoc.parse(self.a, self.inputs[i].source.asStr()) { return .Ok(.Some(doc)); }
+      }
+    } else if let .Ok(bytes) = fs.readFile(self.a, pkg.asStr()) {
+      if let .Ok(doc) = JsonDoc.parse(self.a, bytes.asStr()) { return .Ok(.Some(doc)); }
+    }
+    return .Ok(.None);
+  }
+
+  fn condition(self: &Self, name: str) -> bool {
+    if (eq(name, "default") || eq(name, "node") || eq(name, self.common ? "require" : "import")) return true;
+    for (i: usize = 0; i < self.conditions.len; i++)
+      if (self.conditions[i].eqStr(name)) return true;
+    return false;
+  }
+
+  fn select(self: &Self, doc: &JsonDoc, node: JsonId, depth: u32) -> Option<str> {
+    if (depth > 32) return .None;
+    if let .Some(value) = doc.asStr(node) { return .Some(value); }
+    if (doc.isNull(node)) return .Some("");
+    for (i: usize = 0; i < doc.arrayLen(node); i++) {
+      if let .Some(item) = doc.arrayGet(node, i) {
+        if let .Some(value) = self.select(doc, item, depth+1) { return .Some(value); }
+      }
+    }
+    // Insertion order matters, even if "default" comes first.
+    for (i: usize = 0; i < doc.objectLen(node); i++) {
+      if let .Some(item) = doc.objectEntry(node, i) {
+        if (self.condition(item.key)) {
+          if let .Some(value) = self.select(doc, item.val, depth+1) { return .Some(value); }
+        }
+      }
+    }
+    return .None;
+  }
+
+  fn mapped(self: &Self, dir: str, doc: &JsonDoc, map: JsonId, key: str) -> Result<Option<ByteBuf>, AllocError> {
+    entry := map;
+    replace := false;
+    part := "";
+    if let .Some(id) = doc.get(map, key) { entry = id; }
+    else {
+      // Prefer the longest prefix and then the longest matching suffix.
+      prefix: usize = 0;
+      width: usize = 0;
+      for (i: usize = 0; i < doc.objectLen(map); i++) {
+        if let .Some(item) = doc.objectEntry(map, i) {
+          pattern := item.key;
+          if let .Some(pos) = findByte(pattern, 42, 0) {
+            if (pos < prefix || (pos == prefix && pattern.len <= width) || key.len < pattern.len) continue;
+            if (!startsWith(key, pattern[..pos]) || !endsWith(key, pattern[pos+1..])) continue;
+            part = key[pos..key.len-(pattern.len-pos-1)];
+            replace = true;
+            prefix = pos;
+            width = pattern.len;
+            entry = item.val;
+          }
+        }
+      }
+      if (!replace && !eq(key, ".")) return .Ok(.None);
+    }
+    target := match self.select(doc, entry, 0) { .Some(v) => v, .None => { return .Ok(.None); } };
+    expanded := ByteBuf.new(self.a);
+    if (replace) {
+      for (i: usize = 0; i < target.len; i++) {
+        if (target[i] == 42) try expanded.pushStr(part);
+        else try expanded.push(target[i]);
+      }
+      target = expanded.asStr();
+    }
+    if (!allowed(target)) return .Ok(.None);
+    full := try path.join(self.a, dir, target[2..]);
+    return self.file(full.asStr());
+  }
+
+  fn probe(self: &Self, base: str) -> Result<Option<ByteBuf>, AllocError> {
+    extensions: [5]str = { ".js", ".json", ".cjs", ".mjs", ".node" };
+    p := try ByteBuf.fromStr(self.a, base);
+    for (i: usize = 0; i < 5; i++) {
+      p.truncate(base.len);
+      try p.pushStr(extensions[i]);
+      if let .Some(v) = try self.file(p.asStr()) { return .Ok(.Some(v)); }
+    }
+    return .Ok(.None);
+  }
+
+  fn candidate(self: &Self, base: str, depth: u32) -> Result<Option<ByteBuf>, AllocError> {
+    if (depth > 8) return .Ok(.None);
+    if let .Some(v) = try self.file(base) { return .Ok(.Some(v)); }
+    if let .Some(v) = try self.probe(base) { return .Ok(.Some(v)); }
+    if (!self.memory && !(match fs.stat(self.a, base) { .Ok(s) => s.isDir, .Err(_) => false })) return .Ok(.None);
+    if let .Some(doc) = try self.manifest(base) {
+      if let .Some(main) = doc.getStr(doc.root(), "main") {
+        if (main.len > 0 && !eq(main, ".")) {
+          target := try path.join(self.a, base, main);
+          name := try path.normalize(self.a, target.asStr());
+          if let .Some(v) = try self.candidate(name.asStr(), depth+1) { return .Ok(.Some(v)); }
+        }
+      }
+    }
+    index := try path.join(self.a, base, "index");
+    return self.probe(index.asStr());
+  }
+
+  pub fn lookup(self: &Self, referrer: str, spec: str) -> Result<Option<ByteBuf>, AllocError> {
+    if (self.memory && self.inputs.len == 0) return .Ok(.None);
+    if (relative(spec) || path.isAbsolute(spec) || startsWith(spec, "file:///")) {
+      base := try path.join(self.a, path.parent(referrer), startsWith(spec, "file:///") ? spec[7..] : spec);
+      if (!self.memory) return self.candidate(base.asStr(), 0);
+      name := try path.normalize(self.a, base.asStr());
+      return self.candidate(name.asStr(), 0);
+    }
+    if (self.memory) {
+      if let .Some(v) = try self.file(spec) { return .Ok(.Some(v)); }
+    }
+    dir := path.parent(referrer);
+    stop := packageEnd(spec);
+    key := try ByteBuf.fromStr(self.a, ".");
+    try key.pushStr(spec[stop..]);
+    privateName := startsWith(spec, "#");
+    while (dir.len > 0 && !eq(path.fileName(dir), "node_modules")) {
+      if let .Some(doc) = try self.manifest(dir) {
+        if (privateName) {
+          if let .Some(id) = doc.get(doc.root(), "imports") { return self.mapped(dir, &doc, id, spec); }
+        } else if let .Some(name) = doc.getStr(doc.root(), "name") {
+          if (eq(name, spec[..stop])) {
+            if let .Some(id) = doc.get(doc.root(), "exports") { return self.mapped(dir, &doc, id, key.asStr()); }
+          }
+        }
+        break;
+      }
+      dir = path.parent(dir);
+    }
+    if (privateName) return .Ok(.None);
+    dir = path.parent(referrer);
+    while (dir.len != 0) {
+      if (!eq(path.fileName(dir), "node_modules")) {
+        modules := try path.join(self.a, dir, "node_modules");
+        pkg := try path.join(self.a, modules.asStr(), spec[..stop]);
+        if let .Some(doc) = try self.manifest(pkg.asStr()) {
+          if let .Some(id) = doc.get(doc.root(), "exports") { return self.mapped(pkg.asStr(), &doc, id, key.asStr()); }
+        }
+        base := try path.join(self.a, modules.asStr(), spec);
+        if let .Some(v) = try self.candidate(base.asStr(), 0) { return .Ok(.Some(v)); }
+      }
+      dir = path.parent(dir);
+    }
+    // NODE_PATH is a final fallback only for disk-backed CommonJS requests.
+    if (self.common && !self.memory && self.environment) {
+      if let .Some(paths)=try env.get(self.a,"NODE_PATH") {
+        dirs:=paths.asStr();
+        offset:usize=0;
+        while (offset<dirs.len) {
+          stopAt:=match findByte(dirs,58,offset) { .Some(at)=>at, .None=>dirs.len };
+          if (stopAt!=offset) {
+            directory:=dirs[offset..stopAt];
+            cwd:=try env.cwd(self.a);
+            root:=try path.join(self.a,cwd.asStr(),directory);
+            name:=try path.join(self.a,root.asStr(),spec);
+            base:=try path.normalize(self.a,name.asStr());
+            if let .Some(v)=try self.candidate(base.asStr(),0) {return .Ok(.Some(v));}
+          }
+          offset=stopAt+1;
+        }
+      }
+    }
+    return .Ok(.None);
+  }
+}
+
+pub fn resolve(a: AllocRef, referrer: str, spec: str) -> Result<Option<ByteBuf>, AllocError> {
+  disk: Resolver = { .a = a, .common = true };
+  return disk.lookup(referrer, spec);
+}

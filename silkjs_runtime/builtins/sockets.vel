@@ -1,0 +1,373 @@
+// One owner per JS runtime. Only opaque, monotonic ids cross into JS.
+// Polling shares the timer deadline and never starts a helper thread.
+import std.os.signal_watch { SignalWatch }
+import builtins.watch as watcher
+import std.os.fs as fs
+import std.os.thread as os { PollFd }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.net.native { AF_INET6, resolve }
+import std.net.address { Endpoint }
+import silkjs { NativeCall, VM, Value, undefined, number }
+import inet
+
+static if (Target.os==TargetOs.Darwin) {
+  const FLAGS:i32=0;
+  const NOSIGNAL:i32=0;
+  const SOL:i32=65535;
+  const REUSE:i32=4;
+  const ERROR:i32=4103;
+  const PROGRESS:i32=36;
+  const KEEPALIVE:i32=8;
+  const BROADCAST:i32=32;
+  const TTL:i32=4;
+  extern fn accept(fd:i32,addr:*void,len:*u32)->i32;
+} else {
+  const FLAGS:i32=524288|2048;
+  const NOSIGNAL:i32=16384;
+  const SOL:i32=1;
+  const REUSE:i32=2;
+  const ERROR:i32=4;
+  const PROGRESS:i32=115;
+  const KEEPALIVE:i32=9;
+  const BROADCAST:i32=6;
+  const TTL:i32=2;
+  extern fn accept4(fd:i32,addr:*void,len:*u32,flags:i32)->i32;
+}
+extern fn socket(family:i32,kind:i32,protocol:i32)->i32;
+extern fn bind(fd:i32,addr:*const void,len:u32)->i32;
+extern fn listen(fd:i32,backlog:i32)->i32;
+extern fn connect(fd:i32,addr:*const void,len:u32)->i32;
+extern fn getpeername(fd:i32,addr:*void,len:*u32)->i32;
+extern fn getsockname(fd:i32,addr:*void,len:*u32)->i32;
+extern fn setsockopt(fd:i32,level:i32,key:i32,value:*const void,len:u32)->i32;
+extern fn getsockopt(fd:i32,level:i32,key:i32,value:*void,len:*u32)->i32;
+extern fn shutdown(fd:i32,mode:i32)->i32;
+extern fn recvfrom(fd:i32,bytes:*void,size:usize,flags:i32,addr:*void,len:*u32)->i64;
+extern fn sendto(fd:i32,bytes:*const void,size:usize,flags:i32,addr:*const void,len:u32)->i64;
+
+// A private socketpair transfers a single duplicate descriptor per message.
+// The worker's ordinary JSON IPC stream carries the matching group key.
+// No ancillary data is mixed into that byte stream.
+struct IOVec { base:*void, len:usize }
+static if (Target.os==TargetOs.Darwin) {
+  struct Header { len:u32,level:i32,kind:i32,fd:i32 }
+  struct Message { name:*void,addrLen:u32,vec:*IOVec,count:i32,control:*void,size:u32,flags:i32 }
+  const RECEIVE:i32=0;
+} else {
+  struct Header { len:usize,level:i32,kind:i32,fd:i32 }
+  struct Message { name:*void,addrLen:u32,vec:*IOVec,count:usize,control:*void,size:usize,flags:i32 }
+  const RECEIVE:i32=0x40000000;
+}
+extern fn sendmsg(fd:i32,msg:*const Message,flags:i32)->i64;
+extern fn recvmsg(fd:i32,msg:*Message,flags:i32)->i64;
+
+fn transfer(channel:i32,fd:i32)->i32 {
+  byte:u8=0;
+  control:Header={};
+  control.len=Type.sizeOf<Header>();
+  static if (Target.os==TargetOs.Linux) { control.len=20; }
+  control.level=SOL;
+  control.kind=1;
+  control.fd=fd;
+  item:IOVec={unsafe{@cast<*void>(&mut byte)},1};
+  msg:Message={nullptr,0,&mut item,1,unsafe{@cast<*void>(&mut control)},Type.sizeOf<Header>(),0};
+  if(fd>=0){
+    if(unsafe{sendmsg(channel,&msg,NOSIGNAL)}==1)return 0;
+    return -1;
+  }
+  if(unsafe{recvmsg(channel,&mut msg,RECEIVE)}!=1)return -1;
+  if(msg.size<control.len || control.level!=SOL || control.kind!=1)return -1;
+  return control.fd;
+}
+
+fn set(fd:i32,level:i32,key:i32,value:i32)->i32 {
+  return unsafe { setsockopt(fd,level,key,@cast<*const void>(&value),4) };
+}
+fn error()->Value { return number(-@cast<f64>(unsafe {fs.errno()})); }
+fn result(n:i32)->Value { return n<0 ? error() : number(@cast<f64>(n)); }
+fn failure()->Value {
+  code:=unsafe {fs.errno()};
+  return code==os.EAGAIN || code==fs.EINTR ? undefined() : number(-@cast<f64>(code));
+}
+fn integer(v:Value)->i32 {
+  if(v.tag!=.Number || !(v.number>=0 && v.number<=2147483647)) return -1;
+  return @cast<i32>(v.number);
+}
+
+struct Address { bytes:[128]u8 }
+fn address(host:str,port:i32,raw:&mut Address)->u32 {
+  if(port == -1) {
+    if(host.len==0 || host.len>103) return 0;
+    static if(Target.os==TargetOs.Darwin) {
+      raw.bytes[0]=@cast<u8>(host.len+3);
+      raw.bytes[1]=1;
+    } else { raw.bytes[0]=1; }
+    for(i:usize=0;i<host.len;i++) {
+      if(host[i]==0) return 0;
+      raw.bytes[i+2]=host[i];
+    }
+    return @cast<u32>(host.len)+3;
+  }
+  if(port<0 || port>65535) return 0;
+  if(inet.ip4Sockaddr(host,port,raw.bytes[..])==0) return 16;
+  if(inet.ip6Sockaddr(host,port,raw.bytes[..])==0) return 28;
+  return 0;
+}
+
+fn endpoint(vm:&mut VM,raw:&Address,len:u32)->Result<Value,AllocError> {
+  text:[48]u8={};
+  n:=inet.sockaddrText(raw.bytes[..],text[..]);
+  if(n<=0) return .Ok(undefined());
+  ip:=try vm.string(text[..@cast<usize>(n)]);
+  family:=try vm.string(len==28 ? "IPv6":"IPv4");
+  obj:=try vm.object(3);
+  try vm.setField(obj,"address",ip);
+  try vm.setField(obj,"family",family);
+  try vm.setField(obj,"port",number(@cast<f64>(@cast<u32>(raw.bytes[2])*256+@cast<u32>(raw.bytes[3]))));
+  return .Ok(obj);
+}
+
+owned struct Handle { fd:i32, id:i32, callback:Value, mask:i16, linked:bool, file:bool, owner:i32, signal:bool }
+impl Drop for Handle {
+  fn drop(self:&mut Self) { if(self.fd>=0 && !self.signal) unsafe { fs.close(self.fd); } if(self.file && self.owner>=0) unsafe { fs.close(self.owner); } }
+}
+
+pub owned struct Sockets {
+  a:AllocRef, handles:Vec<Handle>, watch:Vec<PollFd>, sequence:i32, cursor:usize, signals:Option<SignalWatch>,
+}
+impl Sockets {
+  pub fn make(a:AllocRef)->Self {
+    pool:Sockets={a,Vec<Handle>.new(a),Vec<PollFd>.new(a),0,0,.None};
+    return pool;
+  }
+  pub fn clear(self:&mut Self) { self.signals=.None; self.handles.clear(); self.watch.clear(); }
+  pub fn roots(self:&Self,out:&mut Vec<Value>)->Result<bool,AllocError> {
+    for(i:usize=0;i<self.handles.len();i++) try out.push(self.handles.asSlice()[i].callback);
+    return .Ok(true);
+  }
+  pub fn alive(self:&Self)->bool {
+    for(i:usize=0;i<self.handles.len();i++) if(self.handles.asSlice()[i].linked) return true;
+    return false;
+  }
+  pub fn active(self:&Self)->bool { return self.handles.len()!=0; }
+
+  pub fn take(self:&mut Self,ms:u64)->Result<Value,AllocError> {
+    self.watch.clear();
+    count:=self.handles.len();
+    if(count==0) return .Ok(undefined());
+    for(i:usize=0;i<count;i++) {
+      h:=&self.handles.asSlice()[i];
+      item:PollFd={h.mask==0 ? -1 : h.fd,h.mask,0};
+      try self.watch.push(item);
+    }
+    delay:=ms>2147483647 ? 2147483647 : @cast<i32>(ms);
+    if(unsafe {os.poll(self.watch.asMutSlice().ptr,@cast<u64>(count),delay)}<=0) return .Ok(undefined());
+    for(j:usize=0;j<count;j++) {
+      k:=(self.cursor+j)%count;
+      if(self.watch.asSlice()[k].revents!=0) {
+        self.cursor=k+1;
+        return .Ok(self.handles.asSlice()[k].callback);
+      }
+    }
+    return .Ok(undefined());
+  }
+
+  pub fn reportSignal(self:&mut Self,op:str,arg:Value,cb:Value)->Result<Value,AllocError> {
+    if(op=="readSignal"){
+      if let .Some(s)=&mut self.signals {
+        pending:[1]i32={};
+        if let .Ok(n)=s.read(&mut pending) { if(n!=0)return .Ok(number(@cast<f64>(pending[0]))); }
+      }
+      return .Ok(number(0));
+    }
+    for(i:usize=0;i<self.handles.len();i++) {
+      if(self.handles.asSlice()[i].signal){self.handles.swapRemove(i);break;}
+    }
+    self.signals=.None;
+    mask: u32=@cast<u32>(arg.number);
+    if(mask==0)return .Ok(number(0));
+    if(cb.tag!=.Function)return .Ok(number(-22));
+    s:=match SignalWatch.open() { .Ok(value)=>value, .Err(e)=>{return .Ok(number(-@cast<f64>(e.code)));}, };
+    for(i:i32=1;i<32;i++)if((mask & (1u32 << i))!=0){
+      if let .Err(e)=s.add(i) {return .Ok(number(-@cast<f64>(e.code)));}
+    }
+    h:Handle={s.descriptor(),0,cb,os.POLLIN,false,false,-1,true};
+    try self.handles.push(h);
+    self.signals=.Some(s);
+    return .Ok(number(0));
+  }
+
+  pub fn watchCount(self:&Self)->usize {
+    n:usize=0;
+    for(i:usize=0;i<self.handles.len();i++) if(self.handles.asSlice()[i].file)n++;
+    return n;
+  }
+
+  pub fn watchFile(self:&mut Self,vm:&mut VM,args:NativeCall)->Result<Value,AllocError> {
+    op:=vm.asText(args.arg(vm,1));
+    value:=args.arg(vm,2);
+    arg:=args.arg(vm,3);
+    if(op=="start") {
+      if(arg.tag!=.Function || self.sequence==2147483647)return .Ok(number(-22));
+      owner:i32= -1;
+      fd:=watcher.start(vm.asText(value),&mut owner);
+      if(fd<0)return .Ok(number(@cast<f64>(fd)));
+      h:Handle={fd,++self.sequence,arg,os.POLLIN,integer(args.arg(vm,4))==1,true,owner};
+      try self.handles.push(h);
+      return .Ok(number(@cast<f64>(self.sequence)));
+    }
+    id:=integer(value);
+    for(i:usize=0;i<self.handles.len();i++) {
+      if(!self.handles.asSlice()[i].file || self.handles.asSlice()[i].id!=id)continue;
+      if(op=="receive")return watcher.events(self.handles.asSlice()[i].fd,vm);
+      if(op=="close")self.handles.swapRemove(i);
+      if(op=="ref")self.handles.asMutSlice()[i].linked=integer(arg)==1;
+      return .Ok(number(0));
+    }
+    return .Ok(number(-9));
+  }
+
+  fn own(self:&mut Self,fd:i32,cb:Value)->Result<Value,AllocError> {
+    if(fd<0) return .Ok(failure());
+    h:Handle={fd,0,cb,os.POLLIN,true};
+    static if(Target.os==TargetOs.Darwin) {
+      if(unsafe {os.fcntl(fd,2,1)}!=0 || !unsafe {os.setNonBlocking(fd)} || set(fd,SOL,4130,1)!=0)
+        return .Ok(error());
+    }
+    if(cb.tag!=.Function || self.sequence==2147483647) return .Ok(number(-22));
+    h.id= ++self.sequence;
+    try self.handles.push(h);
+    return .Ok(number(@cast<f64>(self.sequence)));
+  }
+
+  pub fn adopt(self:&mut Self,fd:i32,callback:Value)->Result<Value,AllocError> {
+    if(fd<0)return .Ok(number(-9));
+    if(unsafe {os.fcntl(fd,2,1)}!=0 || !unsafe {os.setNonBlocking(fd)}) {
+      unsafe {fs.close(fd);}
+      return .Ok(number(-9));
+    }
+    return self.own(fd,callback);
+  }
+
+  pub fn dispatch(self:&mut Self,vm:&mut VM,args:NativeCall)->Result<Value,AllocError> {
+    op:=vm.asText(args.arg(vm,1));
+    key:=args.arg(vm,2);
+    id:=integer(key);
+    x:=args.arg(vm,3);
+    y:=args.arg(vm,4);
+    raw:Address={};
+    if(op=="ip") {
+      len:=address(vm.asText(key),0,&mut raw);
+      return .Ok(number(len==28 ? 6 : len==16 ? 4 : 0));
+    }
+    if(op=="lookup") {
+      list:[32]Endpoint={};
+      count:=match resolve(vm.asText(key),0,list[..]) { .Ok(n)=>n,.Err(_)=>0, };
+      family:=integer(x);
+      for(i:usize=0;i<count;i++) {
+        if((family==6 && !list[i].ip.v6) || (family==4 && list[i].ip.v6)) continue;
+        text:[48]u8={};
+        n:=match list[i].ip.formatInto(text[..]) { .Ok(v)=>v,.Err(_)=>{continue;}, };
+        return vm.string(text[..n]);
+      }
+      return .Ok(undefined());
+    }
+    if(op=="open") {
+      if(id!=4 && id!=6 && id!=1) return .Ok(number(-22));
+      fd:=unsafe {socket(id==4 ? 2 : id==6 ? AF_INET6 : 1,(integer(x)==2 ? 2:1)|FLAGS,0)};
+      return self.own(fd,y);
+    }
+    i:usize=0;
+    while(i<self.handles.len() && self.handles.asSlice()[i].id!=id) i++;
+    if(i==self.handles.len() || self.handles.asSlice()[i].file || self.handles.asSlice()[i].signal) return .Ok(number(-9));
+    fd:=self.handles.asSlice()[i].fd;
+    if(op=="close") { self.handles.swapRemove(i); return .Ok(number(0)); }
+    if(op=="watch") {
+      self.handles.asMutSlice()[i].mask=@cast<i16>(integer(x)&5);
+      self.handles.asMutSlice()[i].linked=integer(y)==1;
+      return .Ok(number(0));
+    }
+    if(op=="pass") {
+      target:=integer(x);
+      for(j:usize=0;j<self.handles.len();j++){
+        other:=&self.handles.asSlice()[j];
+        if(other.id==target && !other.signal && !other.file)
+          return .Ok(number(@cast<f64>(transfer(fd,other.fd))));
+      }
+      return .Ok(number(-9));
+    }
+    if(op=="receive")return self.adopt(transfer(fd,-1),x);
+    if(op=="accept") {
+      static if(Target.os==TargetOs.Darwin) {
+        return self.own(unsafe {accept(fd,nullptr,nullptr)},x);
+      } else { return self.own(unsafe {accept4(fd,nullptr,nullptr,FLAGS)},x); }
+    }
+    if(op=="bind" || op=="connect") {
+      len:=address(vm.asText(x),integer(y),&mut raw);
+      if(len==0) return .Ok(number(-22));
+      if(op=="bind") {
+        if(integer(args.arg(vm,5))==1) set(fd,SOL,REUSE,1);
+        return .Ok(result(unsafe {bind(fd,@cast<*const void>(&raw),len)}));
+      }
+      rc:=unsafe {connect(fd,@cast<*const void>(&raw),len)};
+      if(rc<0 && unsafe {fs.errno()}==PROGRESS) return .Ok(number(1));
+      return .Ok(result(rc));
+    }
+    if(op=="listen") return .Ok(result(unsafe {listen(fd,integer(x))}));
+    if(op=="shutdown") return .Ok(result(unsafe {shutdown(fd,1)}));
+    if(op=="status") {
+      status:i32=0;
+      size:u32=4;
+      if(unsafe {getsockopt(fd,SOL,ERROR,@cast<*void>(&mut status),&mut size)}!=0) return .Ok(error());
+      return .Ok(number(-@cast<f64>(status)));
+    }
+    if(op=="peer" || op=="local") {
+      size:u32=128;
+      rc:=op=="peer" ? unsafe {getpeername(fd,@cast<*void>(&mut raw),&mut size)}
+          : unsafe {getsockname(fd,@cast<*void>(&mut raw),&mut size)};
+      if(rc<0) return .Ok(error());
+      return endpoint(vm,&raw,size);
+    }
+    if(op=="option") {
+      field:=vm.asText(x);
+      val:=integer(y);
+      if(field=="delay") return .Ok(result(set(fd,6,1,val)));
+      if(field=="keep") return .Ok(result(set(fd,SOL,KEEPALIVE,val)));
+      if(field=="broadcast") return .Ok(result(set(fd,SOL,BROADCAST,val)));
+      if(field=="ttl") return .Ok(result(set(fd,0,TTL,val)));
+    }
+    if(op=="write") {
+      if(!vm.isView(x)) return .Ok(number(-22));
+      data:=vm.bytes(x);
+      off:=@cast<usize>(integer(y));
+      if(off>data.len) return .Ok(number(-22));
+      dest:=args.arg(vm,5);
+      len:u32=0;
+      if(dest.tag==.String) {
+        len=address(vm.asText(dest),integer(args.arg(vm,6)),&mut raw);
+        if(len==0) return .Ok(number(-22));
+      }
+      n:=unsafe {sendto(fd,@cast<*const void>(data[off..].ptr),data.len-off,NOSIGNAL,
+        len==0 ? nullptr : @cast<*const void>(&raw),len)};
+      if(n<0) return .Ok(failure());
+      return .Ok(number(@cast<f64>(n)));
+    }
+    if(op=="read") {
+      bytes:[65536]u8={};
+      size:u32=128;
+      n:=unsafe {recvfrom(fd,@cast<*void>(bytes[..].ptr),65536,0,@cast<*void>(&mut raw),&mut size)};
+      if(n<0) return .Ok(failure());
+      if(integer(y)==1) {
+        remote:=try endpoint(vm,&raw,size);
+        try vm.setField(x,"remote",remote);
+      }
+      data:=try ByteBuf.fromSlice(self.a,bytes[..@cast<usize>(n)]);
+      if(!(try vm.initBuffer(x,data,@cast<usize>(n),false))) return .Ok(number(-22));
+      return .Ok(number(@cast<f64>(n)));
+    }
+    return .Ok(number(-22));
+  }
+}

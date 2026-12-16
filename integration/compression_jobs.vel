@@ -1,0 +1,96 @@
+// Adapt streaming codecs to the existing blocking pool. A pending job owns
+// both buffers and the stream until the caller collects the completion.
+import native_compression { Stream, Step, Mode, Config, Parameter, INVALID, NO_MEMORY }
+import silkui.pool { ClaimHandle, WorkPoolHandle }
+import silkui.transport { CancellationToken, WakeHandle }
+import std.collections.vec { Vec }
+import std.sync { Mutex, Arc, SyncAllocRef }
+import std.mem.ops { take }
+import std.mem.layout { AllocError }
+
+pub enum Operation : u8 { Write, Params, Reset }
+
+pub owned struct Work {
+  stream: Stream<'static>,
+  input: Vec<u8>,
+  output: Vec<u8>,
+  offset: usize,
+  result: Step,
+}
+
+owned struct Slot { work: Option<Work>, ran: bool }
+
+pub owned struct Pending {
+  job: ClaimHandle,
+  shared: Arc<Mutex<Slot>>,
+}
+
+impl Work {
+  pub fn make(a: SyncAllocRef, mode: Mode, config: Config, capacity: usize) -> Result<Self, i32> {
+    if (capacity == 0) return .Err(INVALID);
+    empty: &'static [Parameter] = { .ptr = nullptr, .len = 0 };
+    stream := try Stream.open(mode, config, "", empty);
+    out := Vec<u8>.new(a.asAllocRef());
+    if let .Err(_) = out.pushRepeated(0, capacity) { return .Err(NO_MEMORY); }
+    work: Work = { .stream = stream, .input = Vec<u8>.new(a.asAllocRef()), .output = out };
+    return .Ok(work);
+  }
+
+  pub fn setInput(self: &mut Self, bytes: &[u8]) -> Result<bool, AllocError> {
+    self.offset = 0;
+    self.input.clear();
+    return self.input.pushSlice(bytes);
+  }
+
+  pub fn finish(self: &Self) -> i32 { return self.stream.finish(); }
+  pub fn setPledgedSize(self: &mut Self, size: u64) -> i32 { return self.stream.setPledgedSize(size); }
+  pub fn remaining(self: &Self) -> usize { return self.input.len() - self.offset; }
+  pub fn step(self: &Self) -> Step { return self.result; }
+
+  pub fn bytes(self: &Self) -> &[u8] {
+    return self.output.asSlice()[..self.result.written];
+  }
+
+  fn execute(self: &mut Self, op: Operation, arg: i32, strategy: i32) {
+    if (op == Operation.Write) {
+      self.result = self.stream.write(self.input.asSlice()[self.offset..], self.output.asMutSlice(), arg);
+      self.offset += self.result.consumed;
+    } else if (op == Operation.Params) self.result = self.stream.params(arg, strategy, self.output.asMutSlice());
+    else {
+      step: Step = { .status = self.stream.reset() };
+      self.input.clear();
+      self.offset = 0;
+      self.result = step;
+    }
+  }
+
+  // The pool signals wake after releasing the result lock, including on cancellation.
+  pub fn submit(self: Self, pool: &WorkPoolHandle, id: u32, op: Operation, arg: i32, strategy: i32,
+      wake: Option<Arc<WakeHandle>>) -> Result<Pending, AllocError> {
+    a := pool.allocator();
+    state: Slot = { .work = Option<Work>.Some(self) };
+    shared := try Arc<Mutex<Slot>>.new(a, Mutex<Slot>.new(state));
+    next := shared.clone();
+    job := try pool.submit(id, try CancellationToken.make(a), wake, Closure.alloc(&mut a, move || {
+      lock := next.get().lock();
+      lock.getMut().ran = true;
+      match &mut lock.getMut().work {
+        .Some(work) => { work.execute(op, arg, strategy); },
+        .None => {},
+      };
+    }));
+    pending: Pending = { job, shared };
+    return .Ok(pending);
+  }
+}
+
+impl Pending {
+  pub fn cancel(self: &Self) { self.job.cancel(); }
+  pub fn isDone(self: &Self) -> bool { return self.job.isDone(); }
+  pub fn wait(self: Self) -> Option<Work> {
+    self.job.wait();
+    guard := self.shared.get().lock();
+    if (!guard.get().ran) return .None;
+    return take(&mut guard.getMut().work);
+  }
+}

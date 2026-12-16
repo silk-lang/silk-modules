@@ -1,0 +1,7 @@
+#define llhttp__on_message_begin silk_llhttp_base_on_message_begin
+#define llhttp__on_header_value_complete silk_llhttp_base_on_header_value_complete
+#define llhttp__on_headers_complete silk_llhttp_base_on_headers_complete
+#define llhttp__on_message_complete silk_llhttp_base_on_message_complete
+#define llhttp__on_chunk_header silk_llhttp_base_on_chunk_header
+#define llhttp__on_chunk_complete silk_llhttp_base_on_chunk_complete
+#include "vendor/src/api.c"

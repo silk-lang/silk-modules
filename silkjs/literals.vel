@@ -1,0 +1,199 @@
+// Adapted from js_lexer_strings.silk. Unescaped values and regexp parts
+// reference their source slices. Store decoded strings only on demand.
+import tokens as tok { Token, LexicalContext, LexError }
+import chars { byte, digit, point, line, unicodeEscape }
+import identifier { more }
+import utf8 { encode }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+pub fn append(out: &mut ByteBuf, data: str, pos: usize) -> Result<bool, LexError> {
+  if (data.len == 0) return .Ok(true);
+  return match out.pushStr(data) {
+    .Ok(_) => .Ok(true), .Err(_) => .Err(LexError.allocation(pos)),
+  };
+}
+
+pub fn emit(out: &mut ByteBuf, cp: u32, pos: usize) -> Result<bool, LexError> {
+  buf: [6]u8 = {};
+  n := encode(cp, buf);
+  return append(out, buf[..n], pos);
+}
+
+fn hold(pool: &mut Vec<ByteBuf>, value: ByteBuf, pos: usize) -> Result<usize, LexError> {
+  match pool.push(value) { .Ok(_) => {}, .Err(_) => { return .Err(LexError.allocation(pos)); }, };
+  return .Ok(pool.len());
+}
+
+const CONTINUATION: u32 = 0x110000;
+const INVALID: u32 = 0x110001;
+
+fn escape(s: str, cursor: &mut usize, ctx: LexicalContext, template: bool, start: usize) -> Result<u32, LexError> {
+  i := *cursor;
+  c := @cast<u32>(s[i]);
+  *cursor = i + 1;
+  if (c == 'n') return .Ok(10);
+  if (c == 'r') return .Ok(13);
+  if (c == 't') return .Ok(9);
+  if (c == 'b') return .Ok(8);
+  if (c == 'f') return .Ok(12);
+  if (ctx.json) {
+    if (c == 'u') {
+      cp: u32 = 0;
+      for (j := i + 1; j <= i + 4; j++) {
+        h := digit(byte(s, j));
+        if (h >= 16) return .Err(LexError.at(j, .JsonUnicode));
+        cp = cp * 16 + h;
+      }
+      *cursor = i + 5;
+      return .Ok(cp);
+    }
+    if (ctx.extendedJson && c == 10) return .Ok(CONTINUATION);
+    if (ctx.extendedJson && c == 'v') return .Ok(11);
+    if (c == 92 || c == '/' || c == s[start]) return .Ok(c);
+    return .Err(LexError.at(i, .JsonEscape));
+  }
+  if (c == 'v') return .Ok(11);
+  if (c == 13 || c == 10) {
+    if (c == 13 && byte(s, i + 1) == 10) *cursor = i + 2;
+    return .Ok(CONTINUATION);
+  }
+  if (c >= 128) {
+    *cursor = i;
+    cp := point(s, cursor);
+    if (cp > 0x10ffff) return .Err(LexError.at(template ? i : start, .Utf8));
+    return .Ok(line(cp) ? CONTINUATION : cp);
+  }
+  if (c == 'u' || c == 'x') {
+    p := i;
+    cp := unicodeEscape(s, &mut p);
+    if (cp > 0x10ffff) {
+      if (template) return .Ok(INVALID);
+      if (c == 'x') return .Err(LexError.at(i - 1, .Hex));
+      return .Err(LexError.at(i - 1, .Unicode));
+    }
+    *cursor = p;
+    return .Ok(cp);
+  }
+  if (digit(c) < 10) {
+    if (c == '0' && digit(byte(s, i + 1)) >= 10) return .Ok(0);
+    if (template) return .Ok(INVALID);
+    if (ctx.strict) return .Err(LexError.at(i - 1, .OctalEscape));
+    if (c < '8') {
+      cp := digit(c);
+      p := i + 1;
+      while (p <= i + 2 && cp < 32 && digit(byte(s, p)) < 8) cp = cp * 8 + digit(s[p++]);
+      *cursor = p;
+      return .Ok(cp);
+    }
+  }
+  return .Ok(c);
+}
+
+pub fn scan(a: AllocRef, pool: &mut Vec<ByteBuf>, s: str, start: usize, ctx: LexicalContext,
+    template: bool, skip: bool) -> Result<Token, LexError> {
+  quote: u8 = template ? 96 : s[start];
+  t := Token.make(template ? tok.TOK_TEMPLATE : tok.TOK_STRING, start, start + 1);
+  t.separator = quote;
+  t.cookedValid = true;
+  cooked := ByteBuf.new(a);
+  chunk := start + 1;
+  p := chunk;
+  changed := false;
+  while (true) {
+    if (p >= s.len) {
+      if (template) return .Err(LexError.at(start, .End));
+      if (ctx.json) return .Err(LexError.at(p, .String));
+      return .Err(LexError.invalid(start));
+    }
+    at := p;
+    c := s[p++];
+    if (c == quote || (template && c == '$' && byte(s, p) == '{')) {
+      if (c != quote) { t.separator = '$'; p++; }
+      t.end = p;
+      if (!skip && changed && t.cookedValid) {
+        try append(&mut cooked, s[chunk..at], start);
+        t.payload = try hold(pool, cooked, start);
+      }
+      // Raw template text keeps backslashes but normalizes CR and CRLF.
+      if (!skip && template && changed) {
+        raw := ByteBuf.new(a);
+        first := start + 1;
+        for (j := first; j < at; j++) {
+          if (s[j] != 13) continue;
+          try append(&mut raw, s[first..j], start);
+          try emit(&mut raw, 10, start);
+          if (j + 1 < at && s[j + 1] == 10) j++;
+          first = j + 1;
+        }
+        if (first != start + 1) {
+          try append(&mut raw, s[first..at], start);
+          t.extra = try hold(pool, raw, start);
+        }
+      }
+      return .Ok(t);
+    }
+    if (ctx.json && c < 32) return .Err(LexError.at(at, .Control));
+    if (!template && (c == 10 || c == 13)) return .Err(LexError.invalid(start));
+    if (c == 92 || c == 13) {
+      changed = true;
+      cp: u32 = 10;
+      if (c == 13) {
+        if (byte(s, p) == 10) p++;
+      } else {
+        t.hasEscape = true;
+        if (p >= s.len) {
+          if (template) return .Err(LexError.at(start, .End));
+          if (ctx.json) return .Err(LexError.at(start, .JsonEnd));
+          return .Err(LexError.invalid(start));
+        }
+        cp = try escape(s, &mut p, ctx, template, start);
+        if (cp == INVALID) t.cookedValid = false;
+      }
+      if (!skip && t.cookedValid) {
+        try append(&mut cooked, s[chunk..at], start);
+        if (cp != CONTINUATION) try emit(&mut cooked, cp, start);
+      }
+      chunk = p;
+    } else if (c >= 128) {
+      p = at;
+      if (point(s, &mut p) > 0x10ffff) {
+        if (ctx.json) return .Err(LexError.at(at, .JsonUtf8));
+        return .Err(LexError.at(template ? at : start, .Utf8));
+      }
+    }
+  }
+  return .Err(LexError.invalid(start));
+}
+
+pub fn regexp(s: str, start: usize) -> Result<Token, LexError> {
+  p := start + 1;
+  inClass := false;
+  while (p < s.len) {
+    at := p;
+    cp := point(s, &mut p);
+    if (cp == '/' && !inClass) {
+      t := Token.make(tok.TOK_REGEXP, start, p);
+      t.payload = at;
+      while (p < s.len) {
+        before := p;
+        next := point(s, &mut p);
+        if (next > 0x10ffff) return .Err(LexError.at(before, .Utf8));
+        if (!more(next)) break;
+        t.end = p;
+      }
+      return .Ok(t);
+    }
+    if (cp == '[') inClass = true;
+    if (cp == ']') inClass = false;
+    if (cp == 92) {
+      if (p >= s.len) break;
+      at = p;
+      cp = point(s, &mut p);
+    }
+    if (cp > 0x10ffff) return .Err(LexError.at(at, .Utf8));
+    if (line(cp)) break;
+  }
+  return .Err(LexError.at(start, .RegExp));
+}

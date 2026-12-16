@@ -1,0 +1,204 @@
+import svg.compressed { compressed, decompress }
+// SVG 2 and SMIL time sampling. The XML stays borrowed until the final
+// opening-tag substitutions. Hidden animation elements retain node indices.
+import svg.xml { Tag, get, parse }
+import svg.numeric { number }
+import svg.timing { Phase, phase, href, reference, values, select }
+import svg.keyframes
+import svg.motion
+import svg.anim_value { Change, allowed, current, change, write, appendTag, interpolate }
+import css { Element, Cascade, Entry }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.text { eq, findStr, trimAscii }
+import std.num { f64IsFinite }
+
+struct Track { index: usize, time: Phase, next: usize }
+
+fn active(node: str) -> bool {
+  return eq(node,"set") || eq(node,"animate") || eq(node,"animateColor") ||
+    eq(node,"animateMotion") || eq(node,"animateTransform");
+}
+
+pub fn animationHint(markup: str) -> bool {
+  match findStr(markup,"<animate",0) { .Some(_) => { return true; }, .None => {}, };
+  match findStr(markup,"<set",0) { .Some(_) => { return true; }, .None => {}, };
+  return match findStr(markup,"@keyframes",0) { .Some(_) => true, .None => false };
+}
+
+fn trackFor(nodes: &[Tag], target: usize, index: usize, time: f64, slots: &mut [usize],
+    tracks: &mut Vec<Track>) -> Result<bool,AllocError> {
+  tag := nodes[index];
+  if (!active(tag.name)) return .Ok(false);
+  attrs := tag.attrs;
+  url := href(attrs);
+  if (url.len > 0) {
+    if (url.len < 2 || url[0] != 35) return .Ok(false);
+    target = reference(nodes,url[1..]);
+    if (target == nodes.len) return .Ok(false);
+  }
+  p := match phase(nodes,attrs,time) { .Some(v) => v, .None => { return .Ok(false); } };
+  next := slots[target];
+  previous: usize = 0;
+  count: usize = 0;
+  // Stable begin-time ordering implements the animation sandwich.
+  while (next != 0 && tracks.asSlice()[next-1].time.begin <= p.begin) {
+    if (count++ >= 1024) return .Err(.Overflow);
+    previous = next;
+    next = tracks.asSlice()[next-1].next;
+  }
+  item: Track = {index,p,next};
+  try tracks.push(item);
+  latest := tracks.len();
+  if (previous == 0) slots[target] = latest;
+  else tracks.asMutSlice()[previous-1].next = latest;
+  return .Ok(true);
+}
+
+fn scalar(v: str) -> f64 {
+  return match number(trimAscii(v)) { .Some(n) => n, .None => 0 };
+}
+
+fn animate(a: AllocRef, tag: Tag, parent: Tag, cascade: &Cascade, p: Phase,
+    changes: &mut Vec<Change>) -> Result<bool,AllocError> {
+  attrs := tag.attrs;
+  name := get(attrs,"attributeName");
+  if (!allowed(name) && !(eq(name,"href") && eq(parent.name,"image") && eq(tag.name,"set"))) return .Ok(false);
+  base := cascade.get(name);
+  if (base.len == 0) base = get(parent.attrs,name);
+  base = current(changes.asSlice(),name,base);
+  transform := eq(tag.name,"animateTransform");
+  set := eq(tag.name,"set");
+  by := trimAscii(get(attrs,"by"));
+  items: [64]str = {};
+  n := values(get(attrs,"values"),items);
+  additive := eq(get(attrs,"additive"),"sum");
+  sum := eq(get(attrs,"accumulate"),"sum") ? p.completed : 0.0;
+  if (n == 0) {
+    items[0] = trimAscii(get(attrs,"from"));
+    items[1] = trimAscii(get(attrs,"to"));
+    if (items[1].len == 0 && by.len > 0) {
+      initial := items[0].len > 0 ? scalar(items[0]) : scalar(base);
+      delta := scalar(by);
+      value := ByteBuf.new(a);
+      if (!(try write(&mut value,initial+delta*p.progress+(initial+delta)*sum))) return .Ok(false);
+      return change(changes,name,value);
+    }
+    if (items[0].len == 0 && !set) items[0] = base.len == 0 ? "0" : base;
+    n = 2;
+  }
+  if (n == 1) { items[1] = items[0]; n = 2; }
+  iv := match select(attrs,items[..n],n,p.progress) { .Some(v) => v, .None => { return .Ok(false); } };
+  from := items[iv.index];
+  to := items[iv.index+1];
+  value := ByteBuf.new(a);
+  if (transform) {
+    op := get(attrs,"type");
+    if (!eq(op,"translate") && !eq(op,"rotate") && !eq(op,"scale") && !eq(op,"skewX") && !eq(op,"skewY")) return .Ok(false);
+    if (additive && base.len > 0) { try value.pushStr(base); try value.push(32); }
+    try value.pushStr(op);
+    try value.push(40);
+    if (!(try interpolate(&mut value,name,from,to,iv.progress))) return .Ok(false);
+    try value.push(41);
+  } else if (additive || sum > 0) {
+    x := scalar(from);
+    y := scalar(to);
+    result := (additive ? scalar(base) : 0)+x+(y-x)*iv.progress+sum*scalar(items[n-1]);
+    if (!(try write(&mut value,result))) return .Ok(false);
+  } else if (!(try interpolate(&mut value,name,from,to,iv.progress))) return .Ok(false);
+  return change(changes,name,value);
+}
+
+// Only changed opening tags need storage for retained frame sampling.
+pub owned struct Edit { pub index: usize, pub attrs: ByteBuf }
+
+fn collect(a: AllocRef, nodes: &[Tag], time: f64, edits: &mut Vec<Edit>,
+    markup: str, out: &mut ByteBuf) -> Result<bool,AllocError>;
+
+pub fn sampleAnimations(a: AllocRef, markup: str, time: f64) -> Result<ByteBuf,AllocError> {
+  if (!f64IsFinite(time)) return .Err(.InvalidLayout);
+  decoded := Vec<u8>.new(a);
+  if (compressed(markup)) {
+    decoded = match decompress(a,markup) { .Some(v) => v, .None => { return .Err(.InvalidLayout); } };
+    markup = @cast<str>(decoded.asSlice());
+  }
+  tags := Vec<Tag>.new(a);
+  if (!parse(markup,&mut tags)) return .Err(.InvalidLayout);
+  edits := Vec<Edit>.new(a);
+  out := try ByteBuf.withCapacity(a,markup.len);
+  try collect(a,tags.asSlice(),time,&mut edits,markup,&mut out);
+  return .Ok(out);
+}
+
+pub fn sampleTags(a: AllocRef, nodes: &[Tag], time: f64, edits: &mut Vec<Edit>) -> Result<bool,AllocError> {
+  if (!f64IsFinite(time)) return .Err(.InvalidLayout);
+  edits.clear();
+  empty := ByteBuf.new(a);
+  return collect(a,nodes,time,edits,"",&mut empty);
+}
+
+// Serialize directly when sampling to markup. A retained tree needs only
+// the changed attributes and can share every other byte of the input.
+fn collect(a: AllocRef, nodes: &[Tag], time: f64, edits: &mut Vec<Edit>,
+    markup: str, out: &mut ByteBuf) -> Result<bool,AllocError> {
+  slots := try Vec<usize>.zeroed(a,nodes.len);
+  tracks := Vec<Track>.new(a);
+  sheets := Vec<str>.new(a);
+  hasKeys := false;
+  for (i: usize = 0; i < nodes.len; i++) {
+    tag := nodes[i];
+    if (eq(tag.name,"style")) {
+      try sheets.push(tag.body);
+      match findStr(tag.body,"@keyframes",0) { .Some(_) => { hasKeys = true; }, .None => {}, };
+    }
+    for (j := i+1; j < tag.end; j = nodes[j].end)
+      try trackFor(nodes,i,j,time,slots.asMutSlice(),&mut tracks);
+  }
+  if (!hasKeys && tracks.len() == 0) return out.pushStr(markup);
+  changes := Vec<Change>.new(a);
+  ancestry: [64]Element = {};
+  end: [64]usize = {};
+  depth: usize = 0;
+  previous: usize = 0;
+  total: usize = 0;
+  for (i: usize = 0; i < nodes.len; i++) {
+    tag := nodes[i];
+    while (depth > 0 && i >= end[depth-1]) depth--;
+    element: Element = {tag.name,get(tag.attrs,"id"),get(tag.attrs,"class"),""};
+    ancestry[depth] = element;
+    end[depth++] = tag.end;
+    idx := slots.asSlice()[i];
+    if (!hasKeys && idx == 0) continue;
+    if (active(tag.name) || eq(tag.name,"style")) continue;
+    changes.clear();
+    entries: [128]Entry = {};
+    cascade := Cascade.make(&mut entries);
+    if (!keyframes.cascade(&mut cascade,sheets.asSlice(),ancestry[..depth],tag.attrs)) return .Err(.Overflow);
+    if (hasKeys) try keyframes.apply(a,sheets.asSlice(),tag.attrs,&cascade,time,&mut changes);
+    while (idx != 0) {
+      tr := tracks.asSlice()[idx-1];
+      if (eq(nodes[tr.index].name,"animateMotion"))
+        try motion.apply(a,nodes,sheets.asSlice(),tr.index,tag,tr.time,&mut changes);
+      else try animate(a,nodes[tr.index],tag,&cascade,tr.time,&mut changes);
+      idx = tr.next;
+    }
+    if (changes.len() == 0) continue;
+    if (markup.len > 0) {
+      start := tag.start+tag.name.len+1;
+      try out.pushStr(markup[previous..start]);
+      try appendTag(out,tag.attrs,changes.asSlice());
+      if (out.len() > 67108864) return .Err(.Overflow);
+      previous = start+tag.attrs.len;
+      continue;
+    }
+    attrs := try ByteBuf.withCapacity(a,tag.attrs.len+32);
+    try appendTag(&mut attrs,tag.attrs,changes.asSlice());
+    total += attrs.len();
+    if (total > 67108864) return .Err(.Overflow);
+    edit: Edit = {i,attrs};
+    try edits.push(edit);
+  }
+  return out.pushStr(markup[previous..]);
+}

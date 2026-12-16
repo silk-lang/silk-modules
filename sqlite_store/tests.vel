@@ -1,3 +1,8 @@
+import crdt_sync.conformance as conformance
+import sqlite_store.document { StoredServer, load, saveAtomic, persist }
+import crdt_sync { Document, MemoryServer, Client }
+import std.fs
+import std.text
 import sqlite_store.text as stored
 import crdt_text { Text }
 import std.collections.bytes { ByteBuf }
@@ -66,10 +71,151 @@ fn replay(a: AllocRef) -> Result<i32, SqliteError> {
   return .Ok(0);
 }
 
+fn exchange(a: AllocRef, db: &Connection) -> Result<i32, SqliteError> {
+  store := try SqliteStore.prepare(db);
+  server := StoredServer.make(a, store);
+  // One delta with one Set operation, "k" -> "v".
+  req: str = "\x01\x05\x02\x01\x02\x01\x02\x01\x01\x01\x02\0\x01\x04\x09\x01\x02\x01k\x01v\0\0";
+  res := match server.handle(req) { .Ok(v) => v, .Err(_) => { return .Ok(21); }, };
+  if (match res { .Some(v) => !v.eqStr("\x01\0"), .None => true }) return .Ok(22);
+  return .Ok(0);
+}
+
+fn persisted(a: AllocRef) -> Result<i32, SqliteError> {
+  db := try Connection.openMemory(a);
+  testStore := try SqliteStore.prepare(&db);
+  status := match conformance.check<SqliteStore, SqliteError>(a, &mut testStore) { .Ok(v) => v, .Err(_) => 101 };
+  if (status != 0) return .Ok(status);
+  first := try exchange(a, &db);
+  if (first != 0) return .Ok(first);
+  store := try SqliteStore.prepare(&db);
+  doc := match load(a, &mut store, 5, 4) { .Ok(v) => v, .Err(_) => { return .Ok(23); }, };
+  if (doc.deltaCount() != 1) return .Ok(24);
+  server := StoredServer.over(a,MemoryServer.withActor(a,123),store);
+  res := match server.handle("\x01\x05\0\0") { .Ok(v) => v, .Err(_) => { return .Ok(25); }, };
+  expected: str = "\x01\x01\x01\x01\x02\0\x01\x04\x09\x01\x02\x01k\x01v\0\0";
+  if (match res { .Some(v) => !v.eqStr(expected), .None => true }) return .Ok(26);
+  if (match server.memory.find(5) { .Some(v) => v.actorId()!=123, .None => true }) return .Ok(27);
+  return .Ok(0);
+}
+
+fn writeOnce(a: AllocRef, path: str) -> Result<i32, SqliteError> {
+  db := try Connection.open(a, path);
+  store := try SqliteStore.prepare(&db);
+  doc := Document.make(a, 5);
+  doc.setSnapshotInterval(1);
+  if let .Err(_) = doc.insertText(1, 0, "kept on disk") { return .Ok(31); }
+  if let .Err(_) = doc.commit() { return .Ok(32); }
+  if (match saveAtomic(&mut store, 3, &doc, 0) { .Ok(n) => n != 1, .Err(_) => true }) return .Ok(33);
+  return .Ok(0);
+}
+
+// store-sqlite/src/sqlite_store_tests.silk, fileKeepsDeltasTest. Keep a
+// reader pinned while a second connection writes the next committed delta.
+fn reopen(a: AllocRef, path: str) -> Result<i32, SqliteError> {
+  status := try writeOnce(a, path);
+  if (status != 0) return .Ok(status);
+  db := try Connection.open(a, path);
+  store := try SqliteStore.prepare(&db);
+  other := try Connection.open(a, path);
+  second := try SqliteStore.prepare(&other);
+  tx := try db.begin(.Deferred);
+  doc := match load(a, &mut store, 3, 6) { .Ok(v) => v, .Err(_) => { return .Ok(34); }, };
+  if (doc.textLength(1) != 12 || doc.latestSnapshot() != 1 || doc.frontier().len != 1 ||
+      !doc.frontier()[0].same(DeltaId.make(1, 5))) return .Ok(35);
+  if let .Err(_) = doc.insertText(1, 12, "!") { return .Ok(36); }
+  if let .Err(_) = doc.commit() { return .Ok(37); }
+  if (match saveAtomic(&mut second, 3, &doc, 1) { .Ok(n) => n != 2, .Err(_) => true }) return .Ok(38);
+  prior := match load(a, &mut store, 3, 7) { .Ok(v) => v, .Err(_) => { return .Ok(39); }, };
+  if (prior.deltaCount() != 1 || prior.textLength(1) != 12) return .Ok(40);
+  try tx.commit();
+  fresh := match load(a, &mut store, 3, 7) { .Ok(v) => v, .Err(_) => { return .Ok(41); }, };
+  if (fresh.deltaCount() != 2 || fresh.textLength(1) != 13 || fresh.latestSnapshot() != 1) return .Ok(42);
+  // A damaged snapshot falls back to replay. Corrupt row identity fails,
+  // both in a snapshot prefix and in the tail.
+  try db.execute("UPDATE crdt_deltas SET actor=11 WHERE doc=3 AND position=0");
+  if (match load(a, &mut store, 3, 7) { .Ok(_) => true, .Err(_) => false }) return .Ok(43);
+  if (!db.isAutocommit()) return .Ok(44);
+  try db.execute("UPDATE crdt_deltas SET actor=5 WHERE doc=3 AND position=0; UPDATE crdt_snapshots SET bytes=x'ff' WHERE doc=3");
+  rebuilt := match load(a, &mut store, 3, 7) { .Ok(v) => v, .Err(_) => { return .Ok(45); }, };
+  if (rebuilt.latestSnapshot() != 0 || rebuilt.textLength(1) != 13) return .Ok(46);
+  try db.execute("UPDATE crdt_deltas SET actor=9 WHERE doc=3 AND position=1");
+  if (match load(a, &mut store, 3, 7) { .Ok(_) => true, .Err(_) => false }) return .Ok(47);
+  try db.execute("DELETE FROM crdt_deltas WHERE position=0");
+  if (match load(a, &mut store, 3, 7) { .Ok(_) => true, .Err(_) => false }) return .Ok(48);
+  return .Ok(0);
+}
+
+fn onDisk(a: AllocRef) -> i32 {
+  temp := match fs.createTempDir(a, "crdt-sqlite-") { .Ok(v) => v, .Err(_) => { return 49; }, };
+  path := match fs.joinPath(a, temp.asStr(), "store.db") { .Ok(v) => v, .Err(_) => { return 50; }, };
+  result := match reopen(a, path.asStr()) { .Ok(n) => n, .Err(e) => 100 + e.primary() };
+  if let .Err(_) = fs.removeDirAll(a, temp.asStr()) { return 51; }
+  return result;
+}
+
+fn atomic(a: AllocRef) -> Result<i32, SqliteError> {
+  db := try Connection.openMemory(a);
+  store := try SqliteStore.prepare(&db);
+  server := MemoryServer.make(a);
+  for (id: u64 = 10; id < 12; id++) {
+    doc := Document.make(a, id);
+    doc.setSnapshotInterval(1);
+    if let .Err(_) = doc.insertText(1, 0, "two documents") { return .Ok(52); }
+    if let .Err(_) = doc.commit() { return .Ok(53); }
+    if let .Err(_) = server.adopt(id, doc, 0) { return .Ok(54); }
+  }
+  try db.execute("CREATE TRIGGER reject_snapshot BEFORE INSERT ON crdt_snapshots WHEN new.doc=11 BEGIN SELECT RAISE(ABORT,'test failure'); END");
+  if (match persist(&mut server, &mut store) { .Ok(_) => true, .Err(_) => false }) return .Ok(55);
+  if (!db.isAutocommit() || (try store.deltaCount(10)) != 0 || (try store.deltaCount(11)) != 0) return .Ok(56);
+  if (match server.saved(10) { .Some(n) => n != 0, .None => true }) return .Ok(57);
+  try db.execute("DROP TRIGGER reject_snapshot");
+  if (match persist(&mut server, &mut store) { .Ok(n) => n != 2, .Err(_) => true }) return .Ok(58);
+  if (match persist(&mut server, &mut store) { .Ok(n) => n != 0, .Err(_) => true }) return .Ok(59);
+  if (match server.saved(10) { .Some(n) => n != 1, .None => true }) return .Ok(96);
+  if ((try store.deltaCount(10)) != 1 || (try store.deltaCount(11)) != 1) return .Ok(97);
+  return .Ok(0);
+}
+
+fn cursorAppend(a: AllocRef) -> Result<i32,SqliteError> {
+  db:=try Connection.openMemory(a);
+  store:=try SqliteStore.prepare(&db);
+  first:=Document.make(a,11);
+  other:=Document.make(a,22);
+  if let .Err(_)=first.set(1,"key","one") { return .Ok(60); }
+  if let .Err(_)=other.set(1,"key","two") { return .Ok(61); }
+  if let .Err(_)=first.commit() { return .Ok(62); }
+  if let .Err(_)=other.commit() { return .Ok(63); }
+  try db.execute("CREATE TRIGGER reject_delta BEFORE INSERT ON crdt_deltas BEGIN SELECT RAISE(ABORT,'test failure'); END");
+  if let .Ok(_)=saveAtomic(&mut store,15,&first,0) { return .Ok(64); }
+  if (!db.isAutocommit() || try store.deltaCount(15)!=0) return .Ok(65);
+  try db.execute("DROP TRIGGER reject_delta");
+  // A retry can lag a completed write. Another writer at the same
+  // position must never be treated as an acknowledgement.
+  for (i: usize=0;i<2;i++) {
+    if (match saveAtomic(&mut store,15,&first,0) { .Ok(n)=>n!=1,.Err(_)=>true }) return .Ok(66);
+  }
+  if (!match saveAtomic(&mut store,15,&other,0) {
+    .Err(e)=>match e { .Conflict=>true,_=>false },.Ok(_)=>false
+  }) return .Ok(67);
+  if (try store.appendAt(15,DeltaId.make(2,11),3,"gap") || try store.deltaCount(15)!=1) return .Ok(68);
+  result:=match load(a,&mut store,15,99) { .Ok(v)=>v,.Err(_)=>{return .Ok(69);} };
+  m:=match result.map(1) { .Some(v)=>v,.None=>{return .Ok(70);} };
+  return .Ok(match m.get("key") { .Some(v)=>text.eq(v,"one") ? 0:71,.None=>72 });
+}
+
 fn main() -> i32 {
   sys := SystemAllocator.new();
   a := AllocRef.from(&mut sys);
   result := match verify(a) { .Ok(n) => n, .Err(e) => 100 + e.primary() };
+  if (result != 0) return result;
+  result = match cursorAppend(a) { .Ok(v)=>v,.Err(e)=>100+e.primary() };
+  if (result != 0) return result;
+  result = onDisk(a);
+  if (result != 0) return result;
+  result = match atomic(a) { .Ok(n) => n, .Err(e) => 100 + e.primary() };
+  if (result != 0) return result;
+  result = match persisted(a) { .Ok(n) => n, .Err(e) => 100 + e.primary() };
   if (result != 0) return result;
   return match replay(a) { .Ok(n) => n, .Err(e) => 100 + e.primary() };
 }

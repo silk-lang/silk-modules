@@ -1,0 +1,569 @@
+// Memory-bounded PNG decoder. Parsing validates the complete chunk stream
+// before deriving any workspace sizes. No offsets pass through the public API.
+import std.compress as compression
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import rgba_image { Image, premultiply }
+import std.encoding.endian { readU16Be, readU32Be }
+
+pub enum Format { Unknown, Png, Jpeg }
+
+pub fn sniff(data: &[u8]) -> Format {
+  if (data.len >= 8 && readU32Be(data, 0) == 0x89504e47u32 && readU32Be(data, 4) == 0x0d0a1a0au32) return .Png;
+  if (data.len >= 3 && data[0] == 255 && data[1] == 216 && data[2] == 255) return .Jpeg;
+  return .Unknown;
+}
+
+pub const MAX_PROFILE_BYTES: usize = 16777216;
+
+pub struct Chromaticities {
+  pub whiteX: u32, pub whiteY: u32, pub redX: u32, pub redY: u32,
+  pub greenX: u32, pub greenY: u32, pub blueX: u32, pub blueY: u32,
+};
+
+pub struct Info {
+  pub width: usize,
+  pub height: usize,
+  pub depth: usize,
+  pub colorType: u8,
+  pub interlaced: bool,
+  pub frames: u32,
+  pub gamma: Option<u32>,
+  pub srgbIntent: Option<u8>,
+  pub chromaticities: Option<Chromaticities>,
+  pub hasProfile: bool,
+  pub pixelCount: usize,
+  pub scratchSize: usize,
+};
+
+pub enum PngError { InvalidData, TooLarge, Unsupported, OutOfMemory }
+
+struct Header {
+  unsupported: bool,
+  info: Info,
+  channels: usize,
+  palette: usize,
+  entries: usize,
+  transparency: usize,
+  transparencyLen: usize,
+  frameWidth: usize,
+  frameHeight: usize,
+  frameX: usize,
+  frameY: usize,
+  firstSeparate: bool,
+  payload: usize,
+  blocks: usize,
+  compressed: usize,
+  raw: usize,
+  imageSpace: usize,
+  profileStart: usize,
+  profileEnd: usize,
+};
+
+struct Pass {
+  x: usize, y: usize, dx: usize, dy: usize,
+  width: usize, height: usize, stride: usize,
+};
+
+fn pass(h: &Header, i: usize) -> Pass {
+  xs: [7]usize = { 0, 4, 0, 2, 0, 1, 0 };
+  ys: [7]usize = { 0, 0, 4, 0, 2, 0, 1 };
+  dx: [7]usize = { 8, 8, 4, 4, 2, 2, 1 };
+  dy: [7]usize = { 8, 8, 8, 4, 4, 2, 2 };
+  p: Pass = { .dx = 1, .dy = 1 };
+  if (h.info.interlaced) {
+    p.x = xs[i];
+    p.y = ys[i];
+    p.dx = dx[i];
+    p.dy = dy[i];
+  }
+  if (h.frameWidth <= p.x || h.frameHeight <= p.y) return p;
+  p.width = (h.frameWidth - p.x + p.dx - 1) / p.dx;
+  p.height = (h.frameHeight - p.y + p.dy - 1) / p.dy;
+  depth := h.info.depth;
+  // Divide first for 16-bit samples so intermediate values fit wasm32.
+  p.stride = depth >= 8 ? p.width * h.channels * (depth / 8) : (p.width * depth + 7) / 8;
+  return p;
+}
+
+fn header(data: &[u8], h: &mut Header) -> bool {
+  width := @cast<usize>(readU32Be(data, 16));
+  height := @cast<usize>(readU32Be(data, 20));
+  if (width == 0 || height == 0 || width > 67108864 / height) return false;
+  depth := @cast<usize>(data[24]);
+  color := data[25];
+  if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) return false;
+  if (color == 0 || color == 3) {
+    if (color == 3 && depth == 16) return false;
+    h.channels = 1;
+  } else {
+    if (depth < 8) return false;
+    if (color == 2) h.channels = 3;
+    else if (color == 4) h.channels = 2;
+    else if (color == 6) h.channels = 4;
+    else return false;
+  }
+  if (data[26] != 0 || data[27] != 0 || data[28] > 1) return false;
+  h.info.width = width;
+  h.info.height = height;
+  h.info.pixelCount = width * height;
+  h.info.depth = depth;
+  h.info.colorType = color;
+  h.info.interlaced = data[28] != 0;
+  h.info.gamma = .None;
+  h.info.srgbIntent = .None;
+  h.info.chromaticities = .None;
+  h.frameWidth = width;
+  h.frameHeight = height;
+  return true;
+}
+
+const IHDR: u32 = 0x49484452;
+const PLTE: u32 = 0x504c5445;
+const TRNS: u32 = 0x74524e53;
+const IDAT: u32 = 0x49444154;
+const IEND: u32 = 0x49454e44;
+const GAMA: u32 = 0x67414d41;
+const CHRM: u32 = 0x6348524d;
+const SRGB: u32 = 0x73524742;
+const ICCP: u32 = 0x69434350;
+const ACTL: u32 = 0x6163544c;
+const FCTL: u32 = 0x6663544c;
+const FDAT: u32 = 0x66644154;
+
+fn addBlock(h: &mut Header, start: usize, n: usize) {
+  if (n == 0) return;
+  if (h.blocks == 0) h.payload = start;
+  h.blocks++;
+  h.compressed += n;
+}
+
+fn profileHeader(h: &mut Header, data: &[u8], start: usize, end: usize) -> bool {
+  pos := start;
+  while (pos < end && data[pos] != 0) {
+    c := data[pos];
+    if (pos - start >= 79 || c < 32 || (c > 126 && c < 161)) return false;
+    if (c == 32 && (pos == start || data[pos - 1] == 32)) return false;
+    pos++;
+  }
+  if (pos == start || pos + 2 >= end || data[pos - 1] == 32 || data[pos + 1] != 0) return false;
+  h.info.hasProfile = true;
+  h.profileStart = pos + 2;
+  h.profileEnd = end;
+  return true;
+}
+
+// Only the first animation frame contributes pixels. A separate static
+// fallback image can precede that frame. Validate all control chunks.
+fn parse(data: &[u8], h: &mut Header) -> bool {
+  if (data.len < 33 || data.len > 268435456 || sniff(data) != Format.Png) return false;
+  position: usize = 8;
+  sawData := false;
+  endedData := false;
+  gamma := false;
+  srgb := false;
+  chroma := false;
+  frames: u32 = 0;
+  sequence: u32 = 0;
+  frameData := false;
+  while (position < data.len) {
+    if (data.len - position < 12) return false;
+    n := @cast<usize>(readU32Be(data, position));
+    if (n > data.len - position - 12) return false;
+    start := position + 8;
+    end := start + n;
+    tag := readU32Be(data, position + 4);
+    for (j: usize = position + 4; j < start; j++) {
+      ch := data[j];
+      if (!((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))) return false;
+    }
+    if (data[position + 6] >= 97 || compression.crc32(data[position + 4..end]) != readU32Be(data, end)) return false;
+    if (position == 8 && tag != IHDR) return false;
+    if (sawData && tag != IDAT) endedData = true;
+    color := h.info.colorType;
+    if (tag == IHDR) {
+      if (position != 8 || n != 13 || !header(data, h)) return false;
+    } else if (tag == ACTL) {
+      if (h.info.frames != 0 || sawData || n != 8) return false;
+      declared := readU32Be(data, start);
+      if (declared == 0 || declared > 2147483647 || readU32Be(data, start + 4) > 2147483647) return false;
+      h.info.frames = declared;
+    } else if (tag == FCTL) {
+      if (n != 26 || frames >= h.info.frames || (frames > 0 && !frameData) || readU32Be(data, start) != sequence) return false;
+      w := @cast<usize>(readU32Be(data, start + 4));
+      height := @cast<usize>(readU32Be(data, start + 8));
+      x := @cast<usize>(readU32Be(data, start + 12));
+      y := @cast<usize>(readU32Be(data, start + 16));
+      if (w == 0 || height == 0 || x > h.info.width || y > h.info.height || w > h.info.width - x
+        || height > h.info.height - y || data[start + 24] > 2 || data[start + 25] > 1) return false;
+      if (!sawData && (w != h.info.width || height != h.info.height || x != 0 || y != 0)) return false;
+      if (frames == 0) {
+        h.frameWidth = w;
+        h.frameHeight = height;
+        h.frameX = x;
+        h.frameY = y;
+        h.firstSeparate = sawData;
+        if (sawData) {
+          if (h.compressed == 0) return false;
+          h.compressed = 0;
+          h.blocks = 0;
+        }
+      }
+      sequence++;
+      frames++;
+      frameData = false;
+    } else if (tag == FDAT) {
+      if (!sawData || frames == 0 || (frames == 1 && !h.firstSeparate) || n < 4 || readU32Be(data, start) != sequence) return false;
+      if (frames == 1) addBlock(h, start + 4, n - 4);
+      sequence++;
+      if (n > 4) frameData = true;
+    } else if (tag == GAMA) {
+      if (h.palette != 0 || sawData || gamma || n != 4 || readU32Be(data, start) == 0) return false;
+      gamma = true;
+      h.info.gamma = .Some(readU32Be(data, start));
+    } else if (tag == CHRM) {
+      if (h.palette != 0 || sawData || chroma || n != 32) return false;
+      chroma = true;
+      coords: Chromaticities = {
+        readU32Be(data, start), readU32Be(data, start + 4), readU32Be(data, start + 8), readU32Be(data, start + 12),
+        readU32Be(data, start + 16), readU32Be(data, start + 20), readU32Be(data, start + 24), readU32Be(data, start + 28),
+      };
+      h.info.chromaticities = .Some(coords);
+    } else if (tag == ICCP) {
+      if (h.palette != 0 || sawData || h.info.hasProfile || srgb || !profileHeader(h, data, start, end)) return false;
+    } else if (tag == SRGB) {
+      if (h.palette != 0 || sawData || h.info.hasProfile || srgb || n != 1 || data[start] > 3) return false;
+      srgb = true;
+      h.info.srgbIntent = .Some(data[start]);
+    } else if (tag == PLTE) {
+      if (h.palette != 0 || sawData || h.transparency != 0 || color == 0 || color == 4 || n == 0 || n > 768 || n % 3 != 0) return false;
+      if (color == 3 && n / 3 > (1usize << h.info.depth)) return false;
+      h.palette = start;
+      h.entries = n / 3;
+    } else if (tag == TRNS) {
+      if (h.transparency != 0 || sawData || (color == 0 && n != 2) || (color == 2 && n != 6)
+        || (color == 3 && (n == 0 || n > h.entries)) || color == 4 || color == 6) return false;
+      h.transparency = start;
+      h.transparencyLen = n;
+    } else if (tag == IDAT) {
+      if (endedData || (color == 3 && h.palette == 0)) return false;
+      sawData = true;
+      addBlock(h, start, n);
+      if (frames == 1 && n != 0) frameData = true;
+    } else if (tag == IEND) {
+      if (!sawData || n != 0 || end + 4 != data.len || h.compressed == 0 || frames != h.info.frames
+        || (frames != 0 && !frameData)) return false;
+      passes: usize = h.info.interlaced ? 7 : 1;
+      for (i: usize = 0; i < passes; i++) {
+        p := pass(h, i);
+        h.raw += (p.stride + 1) * p.height;
+      }
+      h.imageSpace = h.raw;
+      if (h.blocks > 1) h.imageSpace += h.compressed;
+      h.info.scratchSize = h.imageSpace;
+      // iCCP has no uncompressed length field. Offer a safe upper bound.
+      if (h.info.hasProfile && h.imageSpace < MAX_PROFILE_BYTES) h.info.scratchSize = MAX_PROFILE_BYTES;
+      return true;
+    } else if (data[position + 4] < 97) {
+      h.unsupported = true;
+      return false;
+    }
+    position = end + 4;
+  }
+  return false;
+}
+
+// Validate framing, bounds, CRCs and pass sizes without inflating samples.
+pub fn inspect(data: &[u8]) -> Option<Info> {
+  h: Header = {};
+  if (!parse(data, &mut h)) return .None;
+  return .Some(h.info);
+}
+
+fn profile(h: &Header, data: &[u8], out: &mut [u8]) -> Option<usize> {
+  if (!h.info.hasProfile) return .None;
+  limit := out.len < MAX_PROFILE_BYTES ? out.len : MAX_PROFILE_BYTES;
+  return compression.inflateZlib(data[h.profileStart..h.profileEnd], out[0..limit]);
+}
+
+// Extract embedded ICC data without interpreting it or converting the image.
+pub fn decodeProfile(data: &[u8], out: &mut [u8]) -> Option<usize> {
+  h: Header = {};
+  if (!parse(data, &mut h)) return .None;
+  return profile(&h, data, out);
+}
+
+// A single IDAT/fdAT can be inflated directly from the input. Multiple
+// blocks are concatenated into the end of the caller's workspace first.
+fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
+  if (h.blocks == 1) {
+    return match compression.inflateZlib(data[h.payload..h.payload + h.compressed], scratch[0..h.raw]) {
+      .Some(size) => size == h.raw, .None => false,
+    };
+  }
+  at: usize = 8;
+  out := h.raw;
+  while (at < data.len && out < h.imageSpace) {
+    n := @cast<usize>(readU32Be(data, at));
+    tag := readU32Be(data, at + 4);
+    if ((!h.firstSeparate && tag == IDAT) || (h.firstSeparate && tag == FDAT)) {
+      start := at + 8;
+      if (h.firstSeparate) start += 4;
+      for (j := start; j < at + 8 + n; j++) {
+        scratch[out] = data[j];
+        out++;
+      }
+    }
+    at += 12 + n;
+  }
+  if (out != h.imageSpace) return false;
+  // The compressed tail [raw,out) and mutable prefix [0,raw) are disjoint.
+  // Both ends were checked against scratch.len before assembling the tail.
+  input: &[u8] = { .ptr = unsafe { scratch.ptr + h.raw }, .len = out - h.raw };
+  return match compression.inflateZlib(input, scratch[0..h.raw]) {
+    .Some(size) => size == h.raw, .None => false,
+  };
+}
+
+fn distance(x: u32, y: u32) -> u32 { return x > y ? x - y : y - x; }
+
+// Tie breaking favors the left predictor, then above, then upper left.
+fn paeth(a: u32, b: u32, c: u32) -> u32 {
+  da := distance(b, c);
+  db := distance(a, c);
+  dc := distance(a + b, c * 2);
+  if (da <= db && da <= dc) return a;
+  return db <= dc ? b : c;
+}
+
+fn sample(row: &[u8], index: usize, depth: usize) -> u32 {
+  if (depth == 16) return @cast<u32>(readU16Be(row, 2 * index));
+  if (depth == 8) return @cast<u32>(row[index]);
+  bit := index * depth;
+  shift := 8 - depth - bit % 8;
+  return (@cast<u32>(row[bit / 8]) >> shift) & ((1u32 << depth) - 1);
+}
+
+fn scale(value: u32, maximum: u32) -> u32 {
+  return (value * 255 + maximum / 2) / maximum;
+}
+
+// Reset the previous row at every Adam7 pass. Check all palette indices
+// before emitting any pixels so a failed decode never produces a partial image.
+fn reconstruct(h: &Header, raw: &mut [u8]) -> bool {
+  bpp := (h.channels * h.info.depth + 7) / 8;
+  passes: usize = h.info.interlaced ? 7 : 1;
+  offset: usize = 0;
+  for (i: usize = 0; i < passes; i++) {
+    p := pass(h, i);
+    for (y: usize = 0; y < p.height; y++) {
+      filter := raw[offset];
+      if (filter > 4) return false;
+      start := offset + 1;
+      if (filter != 0) {
+        for (x: usize = 0; x < p.stride; x++) {
+          j := start + x;
+          left: u32 = 0;
+          above: u32 = 0;
+          diagonal: u32 = 0;
+          if (x >= bpp) left = @cast<u32>(raw[j - bpp]);
+          if (y > 0) {
+            above = @cast<u32>(raw[j - p.stride - 1]);
+            if (x >= bpp) diagonal = @cast<u32>(raw[j - p.stride - 1 - bpp]);
+          }
+          predictor := left;
+          if (filter == 2) predictor = above;
+          else if (filter == 3) predictor = (left + above) / 2;
+          else if (filter == 4) predictor = paeth(left, above, diagonal);
+          raw[j] = @cast<u8>((@cast<u32>(raw[j]) + predictor) & 255);
+        }
+      }
+      offset = start + p.stride;
+      if (h.info.colorType == 3) {
+        for (x: usize = 0; x < p.width; x++) {
+          if (@cast<usize>(sample(raw[start..offset], x, h.info.depth)) >= h.entries) return false;
+        }
+      }
+    }
+  }
+  return offset == h.raw;
+}
+
+struct Straight {}
+struct Premultiplied {}
+
+[[gnu::always_inline]]
+fn color<Alpha>(rgba: u32) -> u32 {
+  static if (Type.same<Alpha,Straight>()) { return rgba; }
+  else { return premultiply(rgba); }
+}
+
+fn pixel<Alpha>(h: &Header, data: &[u8], row: &[u8], x: usize) -> u32 {
+  depth := h.info.depth;
+  kind := h.info.colorType;
+  index := x * h.channels;
+  first := sample(row, index, depth);
+  tr := h.transparency;
+  alpha: u32 = 255;
+  if (kind == 3) {
+    entry := @cast<usize>(first);
+    base := h.palette + 3 * entry;
+    if (entry < h.transparencyLen) alpha = @cast<u32>(data[tr + entry]);
+    return color<Alpha>((@cast<u32>(data[base]) << 24) | (@cast<u32>(data[base + 1]) << 16) | (@cast<u32>(data[base + 2]) << 8) | alpha);
+  }
+  maximum := (1u32 << depth) - 1;
+  red := scale(first, maximum);
+  green := red;
+  blue := red;
+  if (kind == 2 || kind == 6) {
+    second := sample(row, index + 1, depth);
+    third := sample(row, index + 2, depth);
+    green = scale(second, maximum);
+    blue = scale(third, maximum);
+    if (kind == 6) alpha = scale(sample(row, index + 3, depth), maximum);
+    else if (tr != 0 && first == (@cast<u32>(readU16Be(data, tr)) & maximum)
+      && second == (@cast<u32>(readU16Be(data, tr + 2)) & maximum)
+      && third == (@cast<u32>(readU16Be(data, tr + 4)) & maximum)) alpha = 0;
+  } else if (kind == 4) {
+    alpha = scale(sample(row, index + 1, depth), maximum);
+  } else if (tr != 0 && first == (@cast<u32>(readU16Be(data, tr)) & maximum)) alpha = 0;
+  return color<Alpha>((red << 24) | (green << 16) | (blue << 8) | alpha);
+}
+
+[[gnu::always_inline]]
+fn putPixel<T>(pixels: &mut [T], index: usize, value: u32) {
+  static if (Type.sizeOf<T>() == 1) {
+    pixels[index * 4] = @cast<T>(value >> 24);
+    pixels[index * 4 + 1] = @cast<T>(value >> 16);
+    pixels[index * 4 + 2] = @cast<T>(value >> 8);
+    pixels[index * 4 + 3] = @cast<T>(value);
+  } else {
+    pixels[index] = @cast<T>(value);
+  }
+}
+
+fn decodePixels<T,Alpha>(h: &Header, data: &[u8], pixels: &mut [T], scratch: &mut [u8]) -> bool {
+  if (!inflate(h, data, scratch) || !reconstruct(h, scratch[0..h.raw])) return false;
+  if (h.firstSeparate) {
+    for (i: usize = 0; i < pixels.len; i++) pixels[i] = @cast<T>(0);
+  }
+  passes: usize = h.info.interlaced ? 7 : 1;
+  offset: usize = 0;
+  for (i: usize = 0; i < passes; i++) {
+    p := pass(h, i);
+    for (y: usize = 0; y < p.height; y++) {
+      start := offset + 1;
+      offset = start + p.stride;
+      row := (h.frameY + p.y + y * p.dy) * h.info.width + h.frameX + p.x;
+      // RGBA8 already has the destination sample width. Avoid the generic
+      // channel reader and skip premultiplication for opaque pixels.
+      if (h.info.colorType == 6 && h.info.depth == 8) {
+        for (x: usize = 0; x < p.width; x++) {
+          source := readU32Be(scratch, start + x * 4);
+          value := (source & 255) == 255 ? source : color<Alpha>(source);
+          index := row + x * p.dx;
+          putPixel<T>(pixels, index, value);
+        }
+        continue;
+      }
+      for (x: usize = 0; x < p.width; x++) {
+        value := pixel<Alpha>(h, data, scratch[start..offset], x);
+        index := row + x * p.dx;
+        putPixel<T>(pixels, index, value);
+      }
+    }
+  }
+  return true;
+}
+
+// Decode the first displayed frame to premultiplied 0xRRGGBBAA words.
+// Only scratch can be modified on failure. The enclosing canvas is cleared
+// before a smaller animation frame is scattered into its final position.
+pub fn decode(data: &[u8], pixels: &mut [u32], scratch: &mut [u8]) -> bool {
+  h: Header = {};
+  if (!parse(data, &mut h) || pixels.len != h.info.pixelCount || scratch.len < h.imageSpace) return false;
+  if (h.info.hasProfile) {
+    match profile(&h, data, scratch) { .Some(_) => {}, .None => { return false; } }
+  }
+  return decodePixels<u32,Premultiplied>(&h, data, pixels, scratch);
+}
+
+// Read straight-alpha RGBA bytes for image comparisons and lossless
+// inspection. Preserve all three source channels even when alpha is zero.
+pub fn decodeStraight(data: &[u8], rgba: &mut [u8], scratch: &mut [u8]) -> bool {
+  h: Header = {};
+  if (!parse(data,&mut h) || rgba.len != h.info.pixelCount*4 || scratch.len < h.imageSpace) return false;
+  if (h.info.hasProfile) {
+    if let .None = profile(&h,data,scratch) { return false; }
+  }
+  return decodePixels<u8,Straight>(&h,data,rgba,scratch);
+}
+
+// Return the profile length and leave its bytes at the start of scratch.
+// Keep a single parse and a single inflate of each stream whenever both fit.
+pub fn decodeWithMetadata(data: &[u8], pixels: &mut [u32], scratch: &mut [u8],
+                          info: &mut Info) -> Option<usize> {
+  h: Header = {};
+  if (!parse(data, &mut h) || pixels.len != h.info.pixelCount || scratch.len < h.imageSpace) return .None;
+  n: usize = 0;
+  if (h.info.hasProfile) {
+    n = match profile(&h, data, scratch) { .Some(size) => size, .None => { return .None; }, };
+  }
+  keep := n <= scratch.len - h.imageSpace;
+  start := keep ? n : 0usize;
+  if (!decodePixels<u32,Premultiplied>(&h, data, pixels, scratch[start..])) return .None;
+  *info = h.info;
+  if (!keep) return profile(&h, data, scratch);
+  return .Some(n);
+}
+
+pub owned struct Metadata {
+  pub gamma: Option<u32>,
+  pub chromaticities: Option<Chromaticities>,
+  pub srgbIntent: Option<u8>,
+  pub iccProfile: Vec<u8>,
+}
+
+impl Metadata {
+  pub fn profile(self: &Self) -> &[u8] { return self.iccProfile.asSlice(); }
+}
+
+pub owned struct Decoded {
+  pub image: Image,
+  pub metadata: Metadata,
+}
+
+// Parse once, reuse the inflate workspace, and retain only the exact profile
+// bytes. The low-level API also supports caller-managed workspace reuse.
+pub fn decodeOwnedWithMetadata(a: AllocRef, data: &[u8]) -> Result<Decoded, PngError> {
+  if (data.len > 268435456) return .Err(.TooLarge);
+  h: Header = {};
+  if (!parse(data, &mut h)) {
+    if (h.unsupported) return .Err(.Unsupported);
+    return .Err(.InvalidData);
+  }
+  scratch := match Vec<u8>.zeroed(a, h.info.scratchSize) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  n: usize = 0;
+  if (h.info.hasProfile) {
+    n = match profile(&h, data, scratch.asMutSlice()) {
+      .Some(v) => v, .None => { return .Err(.InvalidData); },
+    };
+  }
+  icc := match Vec<u8>.fromSlice(a, scratch.asSlice()[..n]) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  metadata: Metadata = { h.info.gamma, h.info.chromaticities, h.info.srgbIntent, icc };
+  image := match Image.make(a, @cast<u32>(h.info.width), @cast<u32>(h.info.height)) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  if (!decodePixels<u8,Premultiplied>(&h, data, image.dataMut(), scratch.asMutSlice())) return .Err(.InvalidData);
+  result: Decoded = { image, metadata };
+  return .Ok(result);
+}
+
+pub fn decodeOwned(a: AllocRef, data: &[u8]) -> Result<Image, PngError> {
+  result := try decodeOwnedWithMetadata(a, data);
+  return .Ok(result.image);
+}

@@ -1,0 +1,523 @@
+// Adapted from loom/src/instances.silk. One sibling order can contain
+// unrelated component contracts and still use one minimal movement plan.
+import loom { Html }
+import loom.diff { Mutation, keyed, plain }
+import loom.shares { Shares, View, Reads }
+import loom.dispatch { Input, Reply }
+import silkui.event { Step }
+import std.collections.hashmap { HashMap }
+import loom.instances { Component, Children, Description, Handle }
+import loom.runtime { Event, Inbox, Subscriptions }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.layout { AllocError }
+import std.mem.ops
+
+// Registration belongs to the list which issued it. The type parameters
+// keep props, messages and output mappers checked at the call site.
+pub struct Registration<A, P, M, O> { index: u32, pool: *void }
+
+pub struct Binding<Parent> {
+  pool: *void,
+  ops: *const Callbacks<Parent>,
+  index: usize,
+  bank: u32,
+}
+
+pub struct Ancestors<'a> { layers: &'a [&'a Shares] }
+
+pub owned struct Model {
+  reads: *Reads,
+  state: *void,
+  alloc: AllocRef,
+  typeId: u64,
+  messageId: u64,
+  destroy: *fn(AllocRef, *void),
+}
+
+impl Drop for Model {
+  fn drop(self: &mut Self) {
+    if (self.reads != nullptr) unsafe {
+      @dropInPlace<Reads>(self.reads);
+      freeRawArray<Reads>(self.alloc, self.reads, 1);
+    }
+    if (self.state != nullptr) (self.destroy)(self.alloc, self.state);
+  }
+}
+
+pub struct Callbacks<Parent> {
+  clear: *fn(*void, u32),
+  release: *fn(AllocRef, *void),
+  mount: *fn(AllocRef, &Binding<Parent>) -> Result<Model, AllocError>,
+  same: *fn(&Binding<Parent>, &Binding<Parent>) -> bool,
+  changed: *fn(&mut Model, &Binding<Parent>, &Binding<Parent>),
+  send: *fn(&mut Model, &Binding<Parent>, *void) -> Option<Parent>,
+  view: *fn(&Model, &Binding<Parent>, &mut Html),
+  shared: *fn(&mut Model, &Binding<Parent>, bool, &Ancestors, &mut Html) -> Result<bool, AllocError>,
+  collect: *fn(&Model, &Binding<Parent>, Handle, &mut Subscriptions),
+  deliver: *fn(&Model, &Binding<Parent>, Handle, u64, &Event) -> Option<Parent>,
+  route: *fn(&Model, &Binding<Parent>, Handle, &Input, Step, bool) -> Reply<Parent>,
+}
+
+pub owned struct Contract<Parent> {
+  id: u64,
+  alloc: AllocRef,
+  pool: *void,
+  ops: *const Callbacks<Parent>,
+}
+
+impl<Parent> Drop for Contract<Parent> {
+  fn drop(self: &mut Self) {
+    if (self.pool != nullptr) unsafe { ((*self.ops).release)(self.alloc, self.pool); }
+  }
+}
+
+// Allocate the closure with the registry allocator. A successful reconcile
+// drops the previous bank of sinks immediately, including removed children.
+pub owned struct Sink<O, Parent> {
+  alloc: AllocRef,
+  map: HeapClosure<fn(O) -> Parent>,
+}
+
+impl<O, Parent> Drop for Sink<O, Parent> {
+  fn drop(self: &mut Self) {
+    a := self.alloc;
+    self.map.free(&mut a);
+  }
+}
+
+pub owned struct Entry<P, O, Parent> {
+  props: P,
+  map: *fn(O) -> Parent,
+}
+
+pub struct Listener<A, P, M, Parent> {
+  on: *fn(&A, &P, &Input, Step, bool) -> Reply<M>,
+  lift: *fn(Handle, M) -> Parent,
+}
+
+pub struct Subscriber<A, P, M, Parent> {
+  collect: *fn(&A, &P, &mut Subscriptions),
+  handle: *fn(&A, &P, u64, &Event) -> Option<M>,
+  lift: *fn(Handle, M) -> Parent,
+}
+
+// Each pool lives at a stable address until Registry drops its contracts.
+// The callbacks next to its component are specialized for exactly that pool.
+// A child kind is the registration index, so a retained pair always belongs
+// to one contract. Bindings index the current or pending vector. Neither
+// vector changes during reconciliation. A failed init keeps the old vector
+// and its model references alive while begin() discards the pending batch.
+pub owned struct Pool<A, P, M, O, Parent> {
+  app: Component<A, P, M, O>,
+  ops: Callbacks<Parent>,
+  first: Vec<Entry<P, O, Parent>>,
+  second: Vec<Entry<P, O, Parent>>,
+  firstSinks: Vec<Option<Sink<O, Parent>>>,
+  secondSinks: Vec<Option<Sink<O, Parent>>>,
+  listener: Option<Listener<A, P, M, Parent>>,
+  subscriber: Option<Subscriber<A, P, M, Parent>>,
+  sharedView: *fn(&A, &P, &mut View, &mut Html),
+}
+
+impl<A, P, M, O, Parent> Pool<A, P, M, O, Parent> {
+  fn release(a: AllocRef, ctx: *void) {
+    unsafe {
+      p := @cast<*Self>(ctx);
+      @dropInPlace<Self>(p);
+      freeRawArray<Self>(a, p, 1);
+    }
+  }
+  fn clear(ctx: *void, bank: u32) {
+    unsafe {
+      p := @cast<*Self>(ctx);
+      if (bank == 0) { (*p).first.clear(); (*p).firstSinks.clear(); }
+      else { (*p).second.clear(); (*p).secondSinks.clear(); }
+    }
+  }
+  fn get(self: &Self, bank: u32, index: usize) -> &Entry<P, O, Parent> {
+    if (bank == 0) return &self.first.asSlice()[index];
+    return &self.second.asSlice()[index];
+  }
+  fn add(self: &mut Self, bank: u32, item: Entry<P, O, Parent>) -> Result<usize, AllocError> {
+    if (bank == 0) {
+      try self.first.push(item);
+      return .Ok(self.first.len() - 1);
+    }
+    try self.second.push(item);
+    return .Ok(self.second.len() - 1);
+  }
+  // Only entries with captures need auxiliary storage. Preserve the small
+  // entry layout and allocation-free static mapper path for normal children.
+  fn addSink(self: &mut Self, bank: u32, sink: Sink<O, Parent>) -> Result<bool, AllocError> {
+    index := bank == 0 ? self.first.len() : self.second.len();
+    sinks := bank == 0 ? &mut self.firstSinks : &mut self.secondSinks;
+    extra := index+1-sinks.len();
+    try sinks.reserve(extra);
+    while (sinks.len() < index) try sinks.push(.None);
+    return sinks.push(.Some(sink));
+  }
+  fn mapped(self: &Self, b: &Binding<Parent>, item: &Entry<P,O,Parent>, output: O) -> Option<Parent> {
+    if (item.map != nullptr) return .Some((item.map)(output));
+    sinks := b.bank == 0 ? self.firstSinks.asSlice() : self.secondSinks.asSlice();
+    if (b.index >= sinks.len) return .None;
+    return match &sinks[b.index] { .Some(s) => .Some(s.map.asClosure()(output)), .None => .None };
+  }
+  fn destroy(a: AllocRef, ctx: *void) {
+    unsafe {
+      @dropInPlace<A>(@cast<*A>(ctx));
+      freeRawArray<A>(a, @cast<*A>(ctx), 1);
+    }
+  }
+  fn mount(a: AllocRef, b: &Binding<Parent>) -> Result<Model, AllocError> {
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      item := (*p).get(b.bank, b.index);
+      model := try ((*p).app.init)(a, &item.props);
+      storage := try allocRawArray<A>(a, 1);
+      *storage = model;
+      result: Model = { nullptr, storage, a, Type.id<A>(), Type.id<M>(), Self.destroy };
+      return .Ok(result);
+    }
+  }
+  fn same(old: &Binding<Parent>, next: &Binding<Parent>) -> bool {
+    unsafe {
+      p := @cast<*Self>(next.pool);
+      a := (*p).get(old.bank, old.index);
+      b := (*p).get(next.bank, next.index);
+      return ((*p).app.same)(&a.props, &b.props);
+    }
+  }
+  fn changed(model: &mut Model, old: &Binding<Parent>, next: &Binding<Parent>) {
+    unsafe {
+      p := @cast<*Self>(next.pool);
+      a := (*p).get(old.bank, old.index);
+      b := (*p).get(next.bank, next.index);
+      ((*p).app.propsChanged)(&mut *@cast<*A>(model.state), &a.props, &b.props);
+    }
+  }
+  fn send(model: &mut Model, b: &Binding<Parent>, msg: *void) -> Option<Parent> {
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      item := (*p).get(b.bank, b.index);
+      message := match ops.take<M>(&mut *@cast<*Option<M>>(msg)) { .Some(v) => v, .None => { return .None; } };
+      result := ((*p).app.update)(&mut *@cast<*A>(model.state), &item.props, message);
+      return match result { .Some(output) => (*p).mapped(b,item,output), .None => .None };
+    }
+  }
+  fn view(model: &Model, b: &Binding<Parent>, h: &mut Html) {
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      item := (*p).get(b.bank, b.index);
+      ((*p).app.view)(&*@cast<*A>(model.state), &item.props, h);
+    }
+  }
+
+  // Lift the local action into the parent's inbox before the next step
+  // of the path. No child update runs until the whole walk is complete.
+  fn route(model: &Model, b: &Binding<Parent>, handle: Handle, ev: &Input, step: Step, capture: bool) -> Reply<Parent> {
+    out: Reply<Parent> = { .message = Option<Parent>.None };
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      listener := match (*p).listener { .Some(v) => v, .None => { return out; } };
+      item := (*p).get(b.bank, b.index);
+      reply := (listener.on)(&*@cast<*A>(model.state), &item.props, ev, step, capture);
+      out.stop = reply.stop;
+      out.prevent = reply.prevent;
+      if let .Some(msg) = reply.message { out.message = .Some((listener.lift)(handle, msg)); }
+    }
+    return out;
+  }
+
+  fn shared(model: &mut Model, b: &Binding<Parent>, dirty: bool, ctx: &Ancestors, h: &mut Html) -> Result<bool, AllocError> {
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      if ((*p).sharedView == nullptr) {
+        if (dirty) Self.view(model, b, h);
+        return .Ok(dirty);
+      }
+      if (model.reads == nullptr) {
+        model.reads = try allocRawArray<Reads>(model.alloc, 1);
+        *model.reads = Reads.make(model.alloc);
+      } else if (!dirty && !(*model.reads).changed(ctx.layers)) return .Ok(false);
+      item := (*p).get(b.bank, b.index);
+      view := View.begin(ctx.layers, &mut *model.reads);
+      ((*p).sharedView)(&*@cast<*A>(model.state), &item.props, &mut view, h);
+      if (!(*model.reads).ok()) return .Err(.OutOfMemory);
+      return .Ok(true);
+    }
+  }
+
+  fn collect(model: &Model, b: &Binding<Parent>, h: Handle, subs: &mut Subscriptions) {
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      subscriber := match (*p).subscriber { .Some(v) => v, .None => { return; } };
+      if (!subs.enter(h)) return;
+      item := (*p).get(b.bank, b.index);
+      (subscriber.collect)(&*@cast<*A>(model.state), &item.props, subs);
+      subs.leave();
+    }
+  }
+  fn deliver(model: &Model, b: &Binding<Parent>, h: Handle, token: u64, ev: &Event) -> Option<Parent> {
+    unsafe {
+      p := @cast<*Self>(b.pool);
+      subscriber := match (*p).subscriber { .Some(v) => v, .None => { return .None; } };
+      item := (*p).get(b.bank, b.index);
+      local := *ev;
+      local.route = ev.route[1..];
+      msg := (subscriber.handle)(&*@cast<*A>(model.state), &item.props, token, &local);
+      return match msg { .Some(v) => .Some((subscriber.lift)(h, v)), .None => .None };
+    }
+  }
+
+  fn make(a: AllocRef, app: Component<A, P, M, O>) -> Result<Contract<Parent>, AllocError> {
+    callbacks: Callbacks<Parent> = {
+      Self.clear, Self.release, Self.mount, Self.same, Self.changed, Self.send, Self.view, Self.shared, Self.collect, Self.deliver, Self.route
+    };
+    pool: Self = {
+      app, callbacks, Vec<Entry<P, O, Parent>>.new(a), Vec<Entry<P, O, Parent>>.new(a),
+      Vec<Option<Sink<O, Parent>>>.new(a), Vec<Option<Sink<O, Parent>>>.new(a),
+      Option<Listener<A, P, M, Parent>>.None, Option<Subscriber<A, P, M, Parent>>.None, nullptr
+    };
+    ptr := try allocRawArray<Self>(a, 1);
+    unsafe {
+      *ptr = pool;
+      contract: Contract<Parent> = { Type.id<Self>(), a, ptr, &(*ptr).ops };
+      return .Ok(contract);
+    }
+  }
+}
+
+pub owned struct Delivery<Parent> { pub found: bool, pub output: Option<Parent> }
+
+pub owned struct Registry<Parent> {
+  alloc: AllocRef,
+  children: Children<Model, Binding<Parent>, *void, Parent, Parent>,
+  contracts: Vec<Contract<Parent>>,
+  pending: Vec<Description<Binding<Parent>, Parent, Parent>>,
+  owners: HashMap<u32, Handle>,
+  pub danglingWarnings: usize,
+  bank: u32,
+}
+
+impl<Parent> Registry<Parent> {
+  fn dispatchMount(a: AllocRef, b: &Binding<Parent>) -> Result<Model, AllocError> {
+    return unsafe { ((*b.ops).mount)(a, b) };
+  }
+  fn dispatchSame(old: &Binding<Parent>, next: &Binding<Parent>) -> bool {
+    return unsafe { ((*next.ops).same)(old, next) };
+  }
+  fn dispatchChanged(model: &mut Model, old: &Binding<Parent>, next: &Binding<Parent>) {
+    unsafe { ((*next.ops).changed)(model, old, next); }
+  }
+  fn dispatchSend(model: &mut Model, b: &Binding<Parent>, msg: *void) -> Option<Parent> {
+    return unsafe { ((*b.ops).send)(model, b, msg) };
+  }
+  fn dispatchView(model: &Model, b: &Binding<Parent>, h: &mut Html) {
+    unsafe { ((*b.ops).view)(model, b, h); }
+  }
+  fn dispatchIdentity(v: Parent) -> Parent { return v; }
+
+  pub fn make(a: AllocRef) -> Self {
+    app: Component<Model, Binding<Parent>, *void, Parent> = {
+      Self.dispatchMount, Self.dispatchSame, Self.dispatchChanged, Self.dispatchSend, Self.dispatchView
+    };
+    result: Self = {
+      .owners = HashMap<u32, Handle>.new(a),
+      .alloc = a, .children = Children<Model, Binding<Parent>, *void, Parent, Parent>.make(a, app),
+      .contracts = Vec<Contract<Parent>>.new(a), .pending = Vec<Description<Binding<Parent>, Parent, Parent>>.new(a),
+    };
+    return result;
+  }
+
+  // Bind once per component implementation. Props are retained until the
+  // next successful reconciliation, including props with owned resources.
+  pub fn bind<A, P, M, O>(self: &mut Self, app: Component<A, P, M, O>) -> Result<Registration<A, P, M, O>, AllocError> {
+    if (self.contracts.len() >= 0xffffffffu32) return .Err(.Overflow);
+    contract := try Pool<A, P, M, O, Parent>.make(self.alloc, app);
+    key: Registration<A, P, M, O> = { @cast<u32>(self.contracts.len()), contract.pool };
+    try self.contracts.push(contract);
+    return .Ok(key);
+  }
+
+  // The lift function wraps a local message with its handle for delivery
+  // by the parent update. It is distinct from mapping a child output.
+  pub fn listen<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>,
+      on: *fn(&A, &P, &Input, Step, bool) -> Reply<M>, lift: *fn(Handle, M) -> Parent) -> bool {
+    if (@cast<usize>(key.index) >= self.contracts.len()) return false;
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return false;
+    listener: Listener<A, P, M, Parent> = { on, lift };
+    unsafe { (*@cast<*Pool<A, P, M, O, Parent>>(c.pool)).listener = .Some(listener); }
+    return true;
+  }
+
+  pub fn watch<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>,
+      view: *fn(&A, &P, &mut View, &mut Html)) -> bool {
+    if (@cast<usize>(key.index) >= self.contracts.len()) return false;
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return false;
+    unsafe { (*@cast<*Pool<A, P, M, O, Parent>>(c.pool)).sharedView = view; }
+    return true;
+  }
+
+  fn dispatchShared(model: &mut Model, b: &Binding<Parent>, dirty: bool, ctx: &Ancestors,
+      h: &mut Html) -> Result<bool, AllocError> {
+    return unsafe { ((*b.ops).shared)(model, b, dirty, ctx, h) };
+  }
+
+  pub fn renderShared(self: &mut Self, index: usize, layers: &[&Shares], h: &mut Html) -> Result<bool, AllocError> {
+    ctx: Ancestors = { layers };
+    return self.children.renderWith<Ancestors>(index, &ctx, h, Self.dispatchShared);
+  }
+
+  // Each mounted subscriber has a distinct timer namespace even when
+  // its siblings bind the same contract and use the same timer names.
+  pub fn subscribe<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>,
+      collect: *fn(&A, &P, &mut Subscriptions), handle: *fn(&A, &P, u64, &Event) -> Option<M>,
+      lift: *fn(Handle, M) -> Parent) -> bool {
+    if (@cast<usize>(key.index) >= self.contracts.len()) return false;
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return false;
+    subscriber: Subscriber<A, P, M, Parent> = { collect, handle, lift };
+    unsafe { (*@cast<*Pool<A, P, M, O, Parent>>(c.pool)).subscriber = .Some(subscriber); }
+    return true;
+  }
+
+  pub fn subscriptions(self: &Self, subs: &mut Subscriptions) {
+    for (i: usize = 0; i < self.len(); i++) {
+      h := match self.children.handle(i) { .Some(v) => v, .None => { continue; } };
+      item := match self.children.mounted(h) { .Some(v) => v, .None => { continue; } };
+      b := &item.props;
+      unsafe { ((*b.ops).collect)(&item.model, b, h, subs); }
+    }
+  }
+
+  pub fn deliver(self: &Self, token: u64, ev: &Event) -> Option<Parent> {
+    if (ev.route.len == 0) return .None;
+    h := ev.route[0];
+    item := match self.children.mounted(h) { .Some(v) => v, .None => { return .None; } };
+    b := &item.props;
+    return unsafe { ((*b.ops).deliver)(&item.model, b, h, token, ev) };
+  }
+
+  // Map physical event nodes to their immediate child. A nested child
+  // repeats the lookup in its own registry. Overlay paths need no special
+  // handling because dispatch supplies only the physical ancestors.
+  pub fn own(self: &mut Self, handle: Handle, node: u32) -> Result<bool, AllocError> {
+    if (node == 0xffffffffu32 || match self.children.mounted(handle) { .None => true, .Some(_) => false }) return .Ok(false);
+    try self.owners.insert(node, handle);
+    return .Ok(true);
+  }
+
+  pub fn releaseNode(self: &mut Self, node: u32) { self.owners.remove(&node); }
+  pub fn clearOwners(self: &mut Self) { self.owners.clear(); }
+
+  // An unclaimed step falls through to this component's own handlers.
+  pub fn route(self: &Self, ev: &Input, step: Step, capture: bool) -> Option<Reply<Parent>> {
+    handle := match self.owners.get(&step.node) { .Some(v) => *v, .None => { return .None; } };
+    item := match self.children.mounted(handle) { .Some(v) => v, .None => { return .None; } };
+    b := &item.props;
+    return unsafe { Option<Reply<Parent>>.Some(((*b.ops).route)(&item.model, b, handle, ev, step, capture)) };
+  }
+
+  // Discard a pending batch, for example after an init error.
+  pub fn begin(self: &mut Self) {
+    self.pending.clear();
+    for (i: usize = 0; i < self.contracts.len(); i++) {
+      c := &self.contracts.asSlice()[i];
+      unsafe { ((*c.ops).clear)(c.pool, self.bank); }
+    }
+  }
+
+  pub fn child<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>, id: Option<u64>,
+      props: P, map: *fn(O) -> Parent) -> Result<bool, AllocError> {
+    if (@cast<usize>(key.index) >= self.contracts.len()) return .Err(.InvalidLayout);
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return .Err(.InvalidLayout);
+    try self.pending.reserve(1);
+    item: Entry<P, O, Parent> = { props, map };
+    i := unsafe { try (*@cast<*Pool<A, P, M, O, Parent>>(c.pool)).add(self.bank, item) };
+    row: Binding<Parent> = { c.pool, c.ops, i, self.bank };
+    child := match id { .Some(value) => keyed(value, key.index), .None => plain(key.index) };
+    d: Description<Binding<Parent>, Parent, Parent> = { child, row, Self.dispatchIdentity };
+    return self.pending.push(d);
+  }
+
+  // Like child, but takes ownership of a capturing mapper built with
+  // Closure.alloc using this registry's allocator.
+  pub fn childWith<A, P, M, O>(self: &mut Self, key: Registration<A, P, M, O>, id: Option<u64>,
+      props: P, map: HeapClosure<fn(O) -> Parent>) -> Result<bool, AllocError> {
+    sink: Sink<O,Parent> = { self.alloc,map };
+    if (@cast<usize>(key.index) >= self.contracts.len()) return .Err(.InvalidLayout);
+    c := &self.contracts.asSlice()[key.index];
+    if (key.pool != c.pool || c.id != Type.id<Pool<A, P, M, O, Parent>>()) return .Err(.InvalidLayout);
+    try self.pending.reserve(1);
+    unsafe {
+      p := @cast<*Pool<A,P,M,O,Parent>>(c.pool);
+      if (self.bank == 0) try (*p).first.reserve(1);
+      else try (*p).second.reserve(1);
+      try (*p).addSink(self.bank,sink);
+    }
+    return self.child(key,id,props,nullptr);
+  }
+
+  pub fn reconcile(self: &mut Self) -> Result<usize, AllocError> {
+    mutations := try self.children.reconcile(self.pending.asSlice());
+    self.bank ^= 1;
+    self.begin();
+    return .Ok(mutations);
+  }
+  pub fn operations(self: &Self) -> &[Mutation] { return self.children.operations(); }
+  pub fn len(self: &Self) -> usize { return self.children.len(); }
+  pub fn handle(self: &Self, i: usize) -> Option<Handle> { return self.children.handle(i); }
+
+  // The reference is tied to this borrow of the registry. Only the
+  // matching model type can borrow the storage allocated in Pool.mount.
+  pub fn model<A>(self: &Self, handle: Handle) -> Option<&A> {
+    item := match self.children.model(handle) { .Some(v) => v, .None => { return .None; } };
+    if (item.typeId != Type.id<A>()) return .None;
+    return unsafe { Option<&A>.Some(&*@cast<*A>(item.state)) };
+  }
+
+  pub fn send<M>(self: &mut Self, handle: Handle, msg: M) -> Option<Parent> {
+    item := match self.children.model(handle) { .Some(v) => v, .None => { return .None; } };
+    if (item.messageId != Type.id<M>()) return .None;
+    // Synchronous dispatch moves a matching message out of this option.
+    // Rejected messages and undelivered payloads drop at the caller.
+    payload: Option<M> = .Some(msg);
+    return unsafe { self.children.send(handle, @cast<*void>(&mut payload)) };
+  }
+
+  // Walk the event path from the closest ancestor towards the root. The
+  // registration identifies the complete contract even when two components
+  // share a model type, message type or both. Ignore stale generations.
+  pub fn sendAncestor<A, P, M, O>(self: &mut Self, nearestFirst: &[Handle],
+      key: Registration<A, P, M, O>, msg: M) -> Delivery<Parent> {
+    if (@cast<usize>(key.index) < self.contracts.len()) {
+      c := &self.contracts.asSlice()[key.index];
+      if (key.pool == c.pool && c.id == Type.id<Pool<A, P, M, O, Parent>>()) {
+        for (i: usize = 0; i < nearestFirst.len; i++) {
+          handle := nearestFirst[i];
+          if let .Some(child) = self.children.mounted(handle) {
+            if (child.props.pool == key.pool) {
+              result: Delivery<Parent> = { true, self.send<M>(handle,msg) };
+              return result;
+            }
+          }
+        }
+      }
+    }
+    self.danglingWarnings++;
+    missing: Delivery<Parent> = { false, .None };
+    return missing;
+  }
+
+  pub fn sendTo<M>(self: &mut Self, handle: Handle, msg: M, inbox: &mut Inbox<Parent>) {
+    if let .Some(output) = self.send<M>(handle, msg) { inbox.send(output); }
+  }
+  pub fn render(self: &Self, h: &mut Html) { self.children.render(h); }
+  pub fn renderChanged(self: &mut Self, index: usize, h: &mut Html) -> bool {
+    return self.children.renderChanged(index, h);
+  }
+}

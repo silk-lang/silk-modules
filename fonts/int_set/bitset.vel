@@ -1,0 +1,438 @@
+// Copyright 2022 the Fontations Authors. Licensed under Apache-2.0 or MIT.
+// Adapted from font-parse collections/int_set/bitset.silk. The sorted
+// directory moves small indices on insertion, keeping page slots stable.
+import bitpage { BitPage, U32Range, combineHash, mixHash }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { Ordering }
+
+const MAX: u32 = 0xffffffffu32;
+const END: u64 = 4294967296u64;
+
+// There are only 2^23 possible pages, even with the whole u32 space in use.
+struct PageInfo { major: u32, index: u32 }
+
+pub owned struct U32Set {
+  alloc: AllocRef,
+  pages: Vec<BitPage>,
+  map: Vec<PageInfo>,
+  length: u64,
+}
+
+pub struct U32SetIter<'a> {
+  set: &'a U32Set,
+  frontMap: usize,
+  backMap: usize,
+  front: u64,
+  end: u64,
+}
+pub struct U32SetRangeIter<'a> { set: &'a U32Set, nextValue: u64 }
+pub struct U32SetBuilder<'a> { set: &'a mut U32Set, lastMajor: u32, lastPage: u32 }
+
+enum Operation { Union, Intersect, Subtract, ReversedSubtract }
+
+impl U32Set {
+  pub fn empty(a: AllocRef) -> Self {
+    out: U32Set = { a, Vec<BitPage>.new(a), Vec<PageInfo>.new(a), 0 };
+    return out;
+  }
+
+  pub fn defaults(a: AllocRef) -> Self { return U32Set.empty(a); }
+  pub fn len(self: &Self) -> u64 { return self.length; }
+  pub fn isEmpty(self: &Self) -> bool { return self.length == 0; }
+  pub fn numPages(self: &Self) -> usize { return self.pages.len(); }
+
+  pub fn clear(self: &mut Self) {
+    self.pages.clear();
+    self.map.clear();
+    self.length = 0;
+  }
+
+  fn lowerBound(self: &Self, major: u32) -> usize {
+    map := self.map.asSlice();
+    hi := map.len;
+    if (hi == 0 || map[hi-1].major < major) return hi;
+    if (map[hi-1].major == major) return hi-1;
+    lo: usize = 0;
+    while (lo < hi) {
+      mid := lo + (hi-lo)/2;
+      if (map[mid].major < major) lo = mid+1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  fn lookup(self: &Self, value: u32) -> Option<u32> {
+    key := value >> 9;
+    at := self.lowerBound(key);
+    map := self.map.asSlice();
+    if (at == map.len || map[at].major != key) return .None;
+    return .Some(map[at].index);
+  }
+
+  fn ensurePage(self: &mut Self, major: u32) -> Result<u32,AllocError> {
+    at := self.lowerBound(major);
+    if (at < self.map.len() && self.map.asSlice()[at].major == major) return .Ok(self.map.asSlice()[at].index);
+    // Either allocation can fail. Publish a link only after both succeed.
+    try self.pages.reserve(1);
+    try self.map.reserve(1);
+    index := @cast<u32>(self.pages.len());
+    try self.pages.push(BitPage.newZeroes());
+    try self.map.insert(at,{major,index});
+    return .Ok(index);
+  }
+
+  fn insertInPage(self: &mut Self, index: u32, value: u32) -> bool {
+    if (!self.pages.asMutSlice()[index].insert(value)) return false;
+    self.length++;
+    return true;
+  }
+
+  pub fn insert(self: &mut Self, value: u32) -> Result<bool,AllocError> {
+    index := try self.ensurePage(value >> 9);
+    return .Ok(self.insertInPage(index,value));
+  }
+
+  pub fn remove(self: &mut Self, value: u32) -> bool {
+    index := match self.lookup(value) { .Some(i) => i, .None => { return false; }, };
+    if (!self.pages.asMutSlice()[index].remove(value)) return false;
+    self.length--;
+    return true;
+  }
+
+  pub fn contains(self: &Self, value: u32) -> bool {
+    return match self.lookup(value) { .Some(i) => self.pages.asSlice()[i].contains(value), .None => false };
+  }
+
+  // Inclusive bounds throughout. Count all missing pages before mutating
+  // either vector so an allocation failure leaves the original set intact.
+  pub fn insertRange(self: &mut Self, first: u32, last: u32) -> Result<bool,AllocError> {
+    if (first > last) return .Ok(false);
+    lo := first >> 9;
+    hi := last >> 9;
+    if (lo == hi) {
+      index := try self.ensurePage(lo);
+      page := &mut self.pages.asMutSlice()[index];
+      n := page.len();
+      if (n == 512) return .Ok(false);
+      page.insertRange(first,last);
+      self.length += @cast<u64>(page.len()-n);
+      return .Ok(page.len() != n);
+    }
+    at := self.lowerBound(lo);
+    end := self.lowerBound(hi+1);
+    missing := @cast<usize>(hi-lo+1) - (end-at);
+    if (missing > 0) {
+      try self.pages.reserve(missing);
+      try self.map.reserve(missing);
+      // Open a single gap for all missing keys, then fill it backwards.
+      old := self.map.len();
+      empty: PageInfo = {};
+      try self.map.pushRepeated(empty,missing);
+      for (i := old; i > end; i--) {
+        previous := self.map.asSlice()[i-1];
+        self.map.asMutSlice()[i-1+missing] = previous;
+      }
+      read := end;
+      for (key := hi+1; key > lo; key--) {
+        dest := at + @cast<usize>(key-lo-1);
+        if (read > at && self.map.asSlice()[read-1].major == key-1) {
+          read--;
+          previous := self.map.asSlice()[read];
+          self.map.asMutSlice()[dest] = previous;
+        } else {
+          link: PageInfo = {key-1,@cast<u32>(self.pages.len())};
+          try self.pages.push(BitPage.newZeroes());
+          self.map.asMutSlice()[dest] = link;
+        }
+      }
+    }
+    before := self.length;
+    for (i := at; i < end+missing; i++) {
+      info := self.map.asSlice()[i];
+      page := &mut self.pages.asMutSlice()[info.index];
+      n := page.len();
+      if (n == 512) continue;
+      if (info.major > lo && info.major < hi) *page = BitPage.newOnes();
+      else page.insertRange(info.major == lo ? first : 0,info.major == hi ? last : 511);
+      self.length += @cast<u64>(page.len()-n);
+    }
+    return .Ok(self.length != before);
+  }
+
+  pub fn removeRange(self: &mut Self, first: u32, last: u32) {
+    if (first > last) return;
+    lo := first >> 9;
+    hi := last >> 9;
+    for (i := self.lowerBound(lo); i < self.map.len(); i++) {
+      info := self.map.asSlice()[i];
+      if (info.major > hi) break;
+      page := &mut self.pages.asMutSlice()[info.index];
+      n := page.len();
+      if (info.major > lo && info.major < hi) page.clear();
+      else page.removeRange(info.major == lo ? first : 0,info.major == hi ? last : 511);
+      self.length -= @cast<u64>(n-page.len());
+    }
+  }
+
+  pub fn extend(self: &mut Self, values: &[u32]) -> Result<bool,AllocError> {
+    old := self.length;
+    key := MAX;
+    index: u32 = 0;
+    for (i: usize = 0; i < values.len; i++) {
+      current := values[i] >> 9;
+      if (current != key) {
+        index = try self.ensurePage(current);
+        key = current;
+      }
+      _ := self.insertInPage(index,values[i]);
+    }
+    return .Ok(self.length != old);
+  }
+
+  pub fn extendUnsorted(self: &mut Self, values: &[u32]) -> Result<bool,AllocError> {
+    return self.extend(values);
+  }
+
+  pub fn removeAll(self: &mut Self, values: &[u32]) {
+    for (i: usize = 0; i < values.len; i++) { _ := self.remove(values[i]); }
+  }
+
+  pub fn fromValues(a: AllocRef, values: &[u32]) -> Result<Self,AllocError> {
+    out := U32Set.empty(a);
+    try out.extend(values);
+    return .Ok(out);
+  }
+
+  pub fn clone(self: &Self) -> Result<Self,AllocError> {
+    out := U32Set.empty(self.alloc);
+    try out.pages.pushSlice(self.pages.asSlice());
+    try out.map.pushSlice(self.map.asSlice());
+    out.length = self.length;
+    return .Ok(out);
+  }
+
+  pub fn firstFrom(self: &Self, value: u32) -> Option<u32> {
+    it := self.iterFrom(value);
+    return it.next();
+  }
+
+  pub fn lastFrom(self: &Self, value: u32) -> Option<u32> {
+    it: U32SetIter = { self, 0, self.lowerBound((value >> 9)+1), 0, @cast<u64>(value)+1 };
+    return it.nextBack();
+  }
+
+  pub fn first(self: &Self) -> Option<u32> { return self.firstFrom(0); }
+  pub fn last(self: &Self) -> Option<u32> { return self.lastFrom(MAX); }
+
+  pub fn lastAbsentFrom(self: &Self, value: u32) -> Option<u32> {
+    candidate := value;
+    for (i := self.lowerBound((value >> 9)+1); i > 0; i--) {
+      info := self.map.asSlice()[i-1];
+      if (info.major != candidate >> 9) break;
+      match self.pages.asSlice()[info.index].lastAbsentFrom(candidate) {
+        .Some(n) => { return .Some((info.major << 9)+n); }, .None => {},
+      }
+      if (info.major == 0) return .None;
+      candidate = (info.major << 9)-1;
+    }
+    return .Some(candidate);
+  }
+
+  pub fn nextAfter(self: &Self, value: u32) -> Option<u32> {
+    if (value == MAX) return .None;
+    return self.firstFrom(value+1);
+  }
+
+  pub fn firstAbsentFrom(self: &Self, value: u32) -> Option<u32> {
+    candidate := value;
+    for (i := self.lowerBound(value >> 9); i < self.map.len(); i++) {
+      info := self.map.asSlice()[i];
+      if (info.major != candidate >> 9) break;
+      match self.pages.asSlice()[info.index].firstAbsentFrom(candidate) {
+        .Some(n) => { return .Some((info.major << 9)+n); }, .None => {},
+      }
+      if (info.major == MAX >> 9) return .None;
+      candidate = (info.major+1) << 9;
+    }
+    return .Some(candidate);
+  }
+
+  pub fn nextAbsentAfter(self: &Self, value: u32) -> Option<u32> {
+    if (value == MAX) return .None;
+    return self.firstAbsentFrom(value+1);
+  }
+
+  fn common(self: &Self, other: &Self, one: bool) -> u64 {
+    a := self.map.asSlice();
+    b := other.map.asSlice();
+    i: usize = 0;
+    j: usize = 0;
+    n: u64 = 0;
+    while (i < a.len && j < b.len) {
+      if (a[i].major < b[j].major) { i++; continue; }
+      if (a[i].major > b[j].major) { j++; continue; }
+      left := &self.pages.asSlice()[a[i].index];
+      right := &other.pages.asSlice()[b[j].index];
+      if (one) { if (left.intersectsSet(right)) return 1; }
+      else n += @cast<u64>(left.intersectionLen(right));
+      i++;
+      j++;
+    }
+    return n;
+  }
+
+  pub fn intersectsSet(self: &Self, other: &Self) -> bool { return self.common(other,true) != 0; }
+  pub fn intersectionLen(self: &Self, other: &Self) -> u64 { return self.common(other,false); }
+  pub fn isSubset(self: &Self, other: &Self) -> bool {
+    return self.length <= other.length && self.intersectionLen(other) == self.length;
+  }
+  pub fn equals(self: &Self, other: &Self) -> bool { return self.length == other.length && self.isSubset(other); }
+
+  fn appendPage(self: &mut Self, key: u32, page: BitPage) -> Result<bool,AllocError> {
+    idx := @cast<u32>(self.pages.len());
+    try self.map.push({key,idx});
+    try self.pages.push(page);
+    self.length += @cast<u64>(page.len());
+    return .Ok(true);
+  }
+
+  fn process(self: &mut Self, other: &Self, op: Operation) -> Result<bool,AllocError> {
+    // Merge into fresh storage. No partial result escapes on allocation failure.
+    out := U32Set.empty(self.alloc);
+    a := self.map.asSlice();
+    b := other.map.asSlice();
+    i: usize = 0;
+    j: usize = 0;
+    while (i < a.len || j < b.len) {
+      if (j == b.len || (i < a.len && a[i].major < b[j].major)) {
+        if (op == .Union || op == .Subtract) try out.appendPage(a[i].major,self.pages.asSlice()[a[i].index]);
+        i++;
+      } else if (i == a.len || b[j].major < a[i].major) {
+        if (op == .Union || op == .ReversedSubtract) try out.appendPage(b[j].major,other.pages.asSlice()[b[j].index]);
+        j++;
+      } else {
+        left := &self.pages.asSlice()[a[i].index];
+        right := &other.pages.asSlice()[b[j].index];
+        page := match op {
+          .Union => BitPage.unionValue(left,right), .Intersect => BitPage.intersect(left,right),
+          .Subtract => BitPage.subtract(left,right), .ReversedSubtract => BitPage.subtract(right,left),
+        };
+        try out.appendPage(a[i].major,page);
+        i++;
+        j++;
+      }
+    }
+    *self = out;
+    return .Ok(true);
+  }
+
+  pub fn unionValue(self: &mut Self, other: &Self) -> Result<bool,AllocError> { return self.process(other,.Union); }
+  pub fn intersect(self: &mut Self, other: &Self) -> Result<bool,AllocError> { return self.process(other,.Intersect); }
+  pub fn subtract(self: &mut Self, other: &Self) -> Result<bool,AllocError> { return self.process(other,.Subtract); }
+  pub fn reversedSubtract(self: &mut Self, other: &Self) -> Result<bool,AllocError> { return self.process(other,.ReversedSubtract); }
+
+  pub fn iter<'a>(self: &'a Self) -> U32SetIter<'a> { return self.iterFrom(0); }
+  pub fn iterFrom<'a>(self: &'a Self, value: u32) -> U32SetIter<'a> {
+    return {self,self.lowerBound(value >> 9),self.map.len(),value,END};
+  }
+  // Start both ends on the pages intersecting the half-open interval.
+  // A u64 end can represent the point immediately after u32.MAX.
+  pub fn iterBounds<'a>(self: &'a Self, front: u64, end: u64) -> U32SetIter<'a> {
+    if (front >= end || front >= END) return {self,0,0,0,0};
+    lo := front == 0 ? 0 : self.lowerBound(@cast<u32>(front >> 9));
+    hi := end >= END ? self.map.len() : self.lowerBound(@cast<u32>((end+511) >> 9));
+    return {self,lo,hi,front,end < END ? end : END};
+  }
+
+  pub fn iterRanges<'a>(self: &'a Self) -> U32SetRangeIter<'a> { return {self,0}; }
+
+  pub fn compare(self: &Self, other: &Self) -> Ordering {
+    a := self.iter();
+    b := other.iter();
+    while (true) {
+      left := match a.next() { .Some(n) => n, .None => { break; }, };
+      right := match b.next() { .Some(n) => n, .None => { break; }, };
+      if (left < right) return .Less;
+      if (left > right) return .Greater;
+    }
+    if (self.length < other.length) return .Less;
+    if (self.length > other.length) return .Greater;
+    return .Equal;
+  }
+
+  pub fn hash(self: &Self, seed: u64) -> u64 {
+    h := mixHash(seed,0);
+    for (i: usize = 0; i < self.map.len(); i++) {
+      info := self.map.asSlice()[i];
+      page := &self.pages.asSlice()[info.index];
+      if (!page.isEmpty()) h = combineHash(combineHash(h,@cast<u64>(info.major)),page.hash(seed));
+    }
+    return h;
+  }
+}
+
+impl<'a> U32SetIter<'a> {
+  pub fn next(self: &mut Self) -> Option<u32> {
+    while (self.front < self.end && self.frontMap < self.backMap) {
+      info := self.set.map.asSlice()[self.frontMap];
+      start := info.major << 9;
+      if (self.front < @cast<u64>(start)+512) {
+        from := self.front > start ? @cast<u32>(self.front)-start : 0;
+        if let .Some(bit) = self.set.pages.asSlice()[info.index].firstFrom(from) {
+          value := start+bit;
+          if (value >= self.end) break;
+          self.front = @cast<u64>(value)+1;
+          return .Some(value);
+        }
+      }
+      self.frontMap++;
+    }
+    self.front = self.end;
+    return .None;
+  }
+
+  pub fn nextBack(self: &mut Self) -> Option<u32> {
+    while (self.front < self.end && self.frontMap < self.backMap) {
+      info := self.set.map.asSlice()[self.backMap-1];
+      start := info.major << 9;
+      if (self.end > start) {
+        from := self.end <= @cast<u64>(start)+512 ? @cast<u32>(self.end-1)-start : 511;
+        if let .Some(bit) = self.set.pages.asSlice()[info.index].lastFrom(from) {
+          value := start+bit;
+          if (value < self.front) break;
+          self.end = value;
+          return .Some(value);
+        }
+      }
+      self.backMap--;
+    }
+    self.end = self.front;
+    return .None;
+  }
+}
+
+impl<'a> U32SetRangeIter<'a> {
+  pub fn next(self: &mut Self) -> Option<U32Range> {
+    if (self.nextValue == END) return .None;
+    first := match self.set.firstFrom(@cast<u32>(self.nextValue)) {
+      .Some(v) => v, .None => { self.nextValue = END; return .None; },
+    };
+    self.nextValue = match self.set.firstAbsentFrom(first) { .Some(v) => @cast<u64>(v), .None => END };
+    return .Some({first,@cast<u32>(self.nextValue-1)});
+  }
+}
+
+impl<'a> U32SetBuilder<'a> {
+  pub fn start(set: &'a mut U32Set) -> Self { return {set,MAX,0}; }
+  pub fn insert(self: &mut Self, value: u32) -> Result<bool,AllocError> {
+    key := value >> 9;
+    if (key != self.lastMajor) {
+      self.lastPage = try self.set.ensurePage(key);
+      self.lastMajor = key;
+    }
+    return .Ok(self.set.insertInPage(self.lastPage,value));
+  }
+  pub fn finish(self: Self) {}
+}

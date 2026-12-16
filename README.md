@@ -1,80 +1,147 @@
 # Vel modules
 
-Selected ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Start with [Loom](loom/) for static HTML or [layout](layout/) for measured UI geometry. Each library links to runnable examples or tests and describes the limits of its port.
+Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
 
 ## Quick start
 
-Run from this checkout on Linux x86-64. The pinned compiler can build the Loom example with its bundled standard library.
+Use Vel release [687-5adadacfbff2](https://releases.silklang.org/releases.json) or newer, the first release that builds every module here. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 72-275ca8f85268
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 687-5adadacfbff2
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
+vel task render fonts
+vel task check all both
 ```
 
-Font shaping needs the Unicode modules merged after release 72. Use a Vel build with its matching recent standard library, or pair release 72 with the tested standard library in a local directory. This also applies to the integration, webfont and full test suites.
+[The Loom example](loom/example.vel) produces a self-contained HTML page. The render tasks write `build/illustration.png` and `build/type.png`.
+
+## Local packages
+
+Vel’s [local package system](https://github.com/silk-lang/vel/blob/45dbae8/docs/package-build-plan.md) resolves dependencies from `vel.toml` and exposes each package through `lib.vel`. The [root facade](lib.vel) exports namespaces for the main libraries. Applications can also depend directly on the packages listed in the [root manifest](vel.toml), [gfx textures](gfx/textures/), [frame DAG](gfx/frame_dag/) and [shader graph](gfx/shader_graph/). The CRDT core, text, persistent tree, sync and storage packages share types. An in-memory editor can omit SQLite and its native link flags.
+
+The patch to the self-hosted compiler adds manifest resolution, scoped imports and replayable package plans. The unmodified 363 seed can bootstrap the compiler. Use the resulting compiler for package commands.
 
 ```sh
-git clone https://github.com/silk-lang/vel.git build/vel-src
-git -C build/vel-src checkout --detach 38ee01663b1184fbc369aef614c7be801a606ff3
-mkdir -p build/font-tools/bin build/font-tools/lib/vel
-cp -L "$(command -v vel)" build/font-tools/bin/vel
-ln -s "$PWD/build/vel-src/stdlib" build/font-tools/lib/vel/stdlib
-export PATH="$PWD/build/font-tools/bin:$PATH"
-vel task render fonts
+vel run --target preview
+vel task packages
+vel run --target loom-host-tests
+vel run --target ui-host-tests
+vel run --target ui-access-tests
+vel run --target ui-text-tests
+vel build --target ui-inspect-cli
+vel build --target ui-inspect-mcp
+vel plan --target site > site.json
+vel compile site.json
 ```
 
-[The Loom example](loom/example.vel) produces a self-contained HTML page with navigation, native disclosure controls, SVG, a code block and a light/dark theme. It works as a local file. The SVG renderer writes `build/illustration.png` and the font renderer writes `build/type.png`.
+The [preview](integration/preview.vel) coalesces window events into a layout pass. The [external application](examples/packages/src/main.vel) imports the root facade as `ui`, shares window types across packages, renders Markdown through Loom, round-trips gzip, decodes a PNG, parses a CSS declaration and saves and reloads a CRDT document. Its [manifest](examples/packages/vel.toml) uses relative paths. For a project next to this checkout, use the following `vel.toml`.
+
+```toml
+[package]
+name = "my_app"
+
+[dependencies]
+ui = { path = "../vel-modules" }
+```
+
+Create `src/main.vel` and run `vel run` from the application directory.
+
+```vel
+import ui
+import std.io
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+
+fn main() -> i32 {
+  sys := SystemAllocator.new();
+  html := ui.loom.Html.make(AllocRef.from(&mut sys));
+  ui.components.paragraph(&mut html, "Hello from Vel");
+  if (!html.finish()) return 1;
+  io.println(html.markup());
+  return 0;
+}
+```
+
+Only the bare dependency alias belongs in an import. Access the exported namespaces through that alias. Direct-file examples in each library use the checkout as their import root, except `window` and `silkjs`, which use their own directories. Direct-file compilation with `--root` bypasses manifests.
+
+## Optional hosts
+
+The [native build guide](silkjs_native/) lists the pinned dependencies for
+the combined JavaScript CLI. The [terminal demo](ghostty/demo/) requires
+the Ghostty bridge. X11, Node, Dawn and browser integration suites have
+their own prerequisites. Run `vel task ui-packages ../modules` for the
+[upstream npm workspace checks](ui_js/packages/). The [application guide](ui_js/app/) covers the starter projects and watch mode. These optional tests
+are separate from the offline suite.
 
 ## Libraries
 
-| Import | Coverage |
+| Directory | Coverage |
 |---|---|
-| [layout](layout/) | Block, flexbox, grid, positioning, intrinsic measurements, line breaking and cached reflow |
-| [fonts](fonts/) | SFNT and TTC parsing, OpenType and AAT shaping, complex scripts, variable fonts, face selection, fallback and TrueType outlines |
-| [webfonts](webfonts/) | WOFF 1.0, SFNT pass-through and CSS `@font-face` rules |
-| [svg](svg/) | Static SVG, transforms, curves, fills, strokes, gradients, CSS and CPU rasterization |
-| [loom](loom/) | Static HTML, components, navigation, controls, theme and keyed child reconciliation |
-| [sprites](sprites/) | Loom icons, mask and color caches, PNG image storage and atlas upload queues |
-| [tailwind](tailwind/) | Offline utility CSS generation and an optional pinned Tailwind CLI runner |
-| [css](css/) | Selectors, cascade, media queries, colors, lengths, calc and layout style conversion |
-| [graphics](graphics/) | Geometry, compositing, filters, PNG encoding and texture atlas management |
-| [codec](codec/) | PNG decoding, Adam7, APNG first frames and color metadata |
-| [compression](compression/) | DEFLATE, zlib, gzip, CRC-32 and Adler-32 |
-| [gfx](gfx/) | Vectors, quaternions, matrices, transforms, projections, bounds and picking |
-| [motion](motion/) | Keyframe tracks, easing, analytic springs and FLIP layout transitions |
-| [markdown](markdown/) | Borrowed block iterator and Markdown fragment rendering through Loom |
+| [layout](layout/) | Block, flexbox, grid, sticky positioning, intrinsic measurement, line breaking and cached reflow |
+| [fonts](fonts/) | Parsing, shaping, variable fonts, fallback, persistent font index, discovery, TrueType, CFF/CFF2, color glyphs, raster and line caches |
+| [font_sets](fonts/int_set/) | Paged integer sets, range iteration and compact Fontations sparse set encoding |
+| [font_types](fonts/types/) | Big-endian font scalars, typed offsets, tags, fixed-point values and formatting |
+| [webfonts](webfonts/) | WOFF, WOFF2, SFNT and CSS font faces |
+| [web_url](web_url/) | URL parsing, relative resolution, IDNA, percent encoding and file paths shared by SVG and SilkJS |
+| [svg](svg/) | Static SVG, transforms, curves, paint, nested viewports, clipping, masks, filters, patterns, embedded images, text layout and CPU rasterization |
+| [loom](loom/) | HTML, components, navigation, controls, subscriptions, DOM hydration and updates, nested instances, event routing, window hosts, mirror, inspection, L0, Notes and DevTools |
+| [silkui](silkui/) | Headless tree, focus, keyboard and pointer interaction, event propagation, editing, transport, workers, virtual lists and [text rendering](silkui/TEXT.md) |
+| [window](window/) | Headless window, frame scheduling, input, menus, clipboard, dialogs, retained canvas layers and an optional Linux X11 host with selection transfers and input methods |
+| [accesskit](accesskit/), [screen_reader](screen_reader/) | Accessibility schema, consumer updates, navigation, speech, tree actions and [Linux AT-SPI](accesskit/unix/) |
+| [dbus](dbus/) | D-Bus messages, streaming parser, Unix sockets and session bus communication |
+| [ui_inspect](ui_inspect/), [ui_inspect_server](ui_inspect_server/) | Query filters, JSON replies, subscriptions and nonblocking memory, TCP and Unix socket transports, CLI and MCP tools |
+| [ui_assets](ui_assets/) | Embedded fonts, icons and images with extraction and regeneration tasks |
+| [sprites](sprites/) | Icons, mask and color caches, PNG and JPEG storage and atlas upload queues |
+| [tailwind](tailwind/) | Offline utility generation and a pinned CLI downloader, builder and watcher |
+| [css_scan](css_scan/) | CSS numbers, identifiers and component scanning |
+| [css_syntax](css_syntax/) | Streaming declarations, stylesheet rules and nested blocks |
+| [css_properties](css_properties/) | Property catalog, keywords and allocation-free shorthand expansion |
+| [layout_style](layout_style/) | Computed box styles, dimensions, tracks and geometry |
+| [css](css/) | Selectors, cascade layers, media queries, variables, CSSOM, Typed OM, colors, lengths, math and layout conversion |
+| [graphics](graphics/) | Geometry, compositing, blending, filters, PNG encoding, texture atlas management, UI scenes, editor and [native renderer](graphics/ui_renderer/) |
+| [codec](codec/), [sRGB decoding](image_codec/), [RGBA](rgba_image/), [PNG](png_codec/) and [JPEG](jpeg/) | PNG, Adam7, APNG first frames, sequential and progressive JPEG, EXIF orientation and ICC conversion |
+| [compression](compression/) | DEFLATE, zlib, gzip, Brotli, Zstandard, CRC-32 and Adler-32 |
+| [native_compression](native_compression/) | Streaming zlib, gzip, raw DEFLATE, Brotli and Zstandard, dictionaries and background jobs |
+| [gpu](gpu/) | Dawn WebGPU, X11 surfaces, readback, compute, indexed rendering and streaming passes |
+| [gfx](gfx/) | Math, transforms, projections, retained scenes and sprites, bounds, culling, BVH picking, glTF loading, animation, CPU skinning, [SK3D engine](gfx/engine/) and [canvas bridge](gfx/ui_bridge/) |
+| [gfx_gpu](gfx_gpu/) | Generation-checked handles, staging memory and padded RGBA readback |
+| [motion_export](motion_export/) | Frame timing, linear-light shutter blending, PNG export and pixel comparisons |
+| [motion](motion/) | Keyframe tracks, easing, analytic springs, FLIP, path trimming and OKLCH interpolation |
+| [markdown](markdown/) | Block iterator, highlighted code, excerpts and rendering through Loom |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
-| [crdt_text](crdt_text/) | YATA collaborative text, tombstones, stable carets and snapshots |
-| [sqlite](sqlite/) | SQLite bindings, prepared statements and transactions |
-| [sqlite_store](sqlite_store/) | Delta log, snapshots and text replay using the Silk CRDT store schema |
+| [crdt_btree](crdt_btree/) | Persistent B+ tree with shared roots, summaries and seeks |
+| [crdt_text](crdt_text/) | YATA text, tombstones, stable carets, rich formatting and snapshots |
+| [crdt_sync](crdt_sync/) | Document history, replication, in-memory server and TCP transport |
+| [sqlite](sqlite/) | Bindings, prepared statements, transactions and callbacks |
+| [sqlite_store](sqlite_store/) | Delta log, snapshots, replay and persistent document server |
+| [silkjs](silkjs/) | Lexing, syntax trees, bytecode, interpreter, synchronous modules, source positions and PC2LINE debug tables |
+| [ui_js](ui_js/) | JavaScript UI, [Canvas 2D](ui_js/canvas/), [embedded windows](ui_js/window/), [GPU](ui_js/gpu/), [Node](ui_js/node/), [application hosts](ui_js/app/), [WebAssembly](ui_js/web/) and [npm examples](ui_js/packages/) |
+| [silkjs_runtime](silkjs_runtime/) | CLI, modules, timers, buffers, filesystem, package commands and optional [TypeScript loading](silkjs_amaro/) |
+| [silkjs_native](silkjs_native/) | Optional combined runtime with [llhttp](silkjs_llhttp/), [HTTP/2](silkjs_http2/), [crypto](silkjs_openssl/) and [WebAssembly](silkjs_wamr/) |
+| [ghostty_vt](ghostty_vt/), [ghostty](ghostty/) | Terminal emulation and [PTY demo](ghostty/demo/) |
+| [loom/examples](loom/examples/) | Counter, gallery, showcase, Todo and [native X11 rendering](loom/examples/native/) |
+| [graphics/gpu_scene](graphics/gpu_scene/), [svg/gpu](svg/gpu/), [gfx/svg](gfx/svg/) | GPU scene recording, SVG rendering and texture integration |
+| [fonts/wasm](fonts/wasm/), [svg/wasm](svg/wasm/), [gfx/wasm](gfx/wasm/) | Standalone Wasm guests with Node tests |
+| [silkjs_sqlite](silkjs_sqlite/) | Optional SQLite runtime for SilkJS |
+| [silkjs_pm](silkjs_pm/) | Manifest parsing, SemVer, registry cache, peer resolution, lockfiles, integrity and staged installation |
 
 The [integration test](integration/tests.vel) connects CSS, font shaping and flex layout. A viewport change wraps the same shaped run without reshaping.
 
-## Using the modules from another project
-
-Vel supports imports under one root. Until workspace dependencies are available, link only the library directories you need into your own import root. Keep the imports in your code unchanged when replacing these links with workspace dependencies later. For example, from a clean application directory next to a `vel-modules` checkout, run the following.
-
-```sh
-ln -s ../vel-modules/loom loom
-cp ../vel-modules/loom/example.vel main.vel
-vel --root "$PWD" -o site main.vel
-./site > index.html
-```
-
-Use an absolute root with the pinned compiler. For Markdown, link both `markdown` and `loom`. For SVG, link `svg`, `graphics` and `css`. Some bridges have extra imports, such as `layout.shaping` using `fonts`. Vel follows reachable imports, so you can also keep the libraries together and build from this checkout with `vel --root "$PWD" -o app path/to/main.vel`.
-
 ## Tests and performance
+
+See [verification results](porting/VERIFICATION.md) for the test matrix, browser differences and remaining performance gaps.
 
 ```sh
 vel task --list
+vel task inventory ../modules > sources.csv
 vel task check all both
-vel task optimized layout both
+vel task optimized all both
 vel task bench fonts both
 vel task timings svg both > timings.csv
 ```
 
-`check` runs tests at `-O0` and `optimized` at `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. The full suite needs a system SQLite 3.37+ library. Individual non-SQLite tests work without it. See [SQLite linking](sqlite/) for consumer flags.
+`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `vel task packages` separately to run seventeen package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
 
-`bench` runs the optimized benchmarks. `timings` measures fresh and unchanged builds of the benchmark programs. The available workloads are `layout`, `fonts`, `svg`, `loom`, `graphics`, `css` and `webfonts`. See the [results and methodology](benchmarks/) for both backends.
+`bench` runs optimized benchmarks. `timings` measures fresh and unchanged builds. Workloads include `layout`, `fonts`, `svg`, `loom`, `graphics`, `css`, `webfonts`, `crdt_text`, `crdt_sync`, `sqlite_store`, `silkui` and `silkjs`. See [results and methodology](benchmarks/) and the [JPEG comparison](codec/JPEG.md).

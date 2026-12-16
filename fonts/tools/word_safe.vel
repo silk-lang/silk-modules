@@ -1,0 +1,228 @@
+// Port of font-shape/tools/word-safe, including --words. Whitespace is
+// compared as its own shaped run and byte clusters are deliberately ignored.
+import modules { fonts, fontSeparable, fontRunBuffer }
+import std.collections { Vec, ByteBuf }
+import std.env
+import std.fs
+import std.io
+import std.io.writer { FdWriter, writeAll }
+import std.mem { AllocRef, makeSystemAllocator }
+import std.mem.layout { AllocError }
+import std.text { eq, findByte }
+import std.text.utf8
+
+fn tag(out: &mut ByteBuf, id: usize) -> Result<bool,AllocError> {
+  for (i: usize = 0; i < 4; i++) {
+    c := @cast<u8>(id>>(24-8*i));
+    try out.push(c < 32 || c > 126 ? 63 : c);
+  }
+  return .Ok(true);
+}
+
+fn number(out: &mut ByteBuf, label: str, value: usize) -> Result<bool,AllocError> {
+  try out.pushStr(label);
+  return out.pushU64(value);
+}
+
+fn describe(out: &mut ByteBuf, font: &fonts.Font, use: fontSeparable.LayoutUse) -> Result<bool,AllocError> {
+  try out.pushStr("  ");
+  try tag(out,use.table);
+  if (use.lookup != fontSeparable.NO_LOOKUP) {
+    try number(out," lookup ",use.lookup);
+    try number(out," type ",use.kind);
+    try number(out," subtable ",use.subtable);
+    try number(out," format ",use.format);
+  }
+  try out.pushStr(": ");
+  try out.pushStr(fontSeparable.reasonText(use.reason));
+  if (use.lookup != fontSeparable.NO_LOOKUP) {
+    positioning := use.table == 0x47504f53;
+    layout := positioning ? font.gpos : font.gsub;
+    ids: [32]usize = {};
+    n := fontSeparable.lookupFeatureTags(layout,use.lookup,ids[..]);
+    try out.pushStr("; features [");
+    for (i: usize = 0; i < n && i < 32; i++) {
+      if (i != 0) try out.push(32);
+      try tag(out,ids[i]);
+    }
+    try out.push(93);
+    n = fontSeparable.lookupNestingLookups(layout,positioning,use.lookup,ids[..]);
+    if (n != 0) {
+      try out.pushStr("; nested from lookups [");
+      for (i: usize = 0; i < n && i < 32; i++) {
+        if (i != 0) try out.push(32);
+        try out.pushU64(ids[i]);
+      }
+      if (n > 32) try out.pushStr(" ...");
+      try out.push(93);
+    }
+  }
+  return out.push(10);
+}
+
+fn involvement(out: &mut ByteBuf, font: &fonts.Font) -> Result<bool,AllocError> {
+  space := match fontSeparable.spaceGlyph(font) {
+    .Some(g) => g, .None => { return out.pushStr(": no space glyph -> not separable\n"); },
+  };
+  try number(out,": space glyph ",space);
+  use := fontSeparable.glyphLayoutUse(font,space);
+  if (!use.involved) return out.pushStr(" -> SEPARABLE\n");
+  try out.pushStr(" -> involved\n");
+  for (i: usize = 0; i < 400 && use.involved; i++) {
+    try describe(out,font,use);
+    use = fontSeparable.glyphLayoutUseAfter(font,space,use);
+  }
+  if (use.involved) try out.pushStr("  ...\n");
+  return .Ok(true);
+}
+
+fn unsafeAscii(out: &mut ByteBuf, label: str, safe: &fontSeparable.AsciiSet) -> Result<bool,AllocError> {
+  try out.pushStr("  word-unsafe ASCII (");
+  try out.pushStr(label);
+  try out.pushStr("): ");
+  count: usize = 0;
+  for (c: usize = 33; c <= 126; c++) {
+    if (!safe.has(c)) { try out.push(@cast<u8>(c)); count++; }
+  }
+  if (count == 0) try out.pushStr("(none)");
+  if (count == 94) try out.pushStr(" (all)");
+  return out.push(10);
+}
+
+fn shape(font: &fonts.Font, plan: &fonts.Plan, latin: bool, text: str,
+    buf: &mut fontRunBuffer.Buffer) -> bool {
+  buf.clear();
+  match buf.pushStr(text) { .Ok(_) => {}, .Err(_) => { return false; } }
+  buf.options.direction = .LeftToRight;
+  if (latin) buf.options.script = "Latn";
+  buf.guessSegmentProperties();
+  return match buf.shapeWithPlan(font,plan) { .Ok(_) => true, .Err(_) => false };
+}
+
+// Keep the two buffers across lines and compare parts in place. A failed
+// shape contributes one error marker in the source harness. It can only
+// equal another failure if the line was already a single part.
+fn wordsAgree(font: &fonts.Font, plan: &fonts.Plan, latin: bool, text: str,
+    whole: &mut fontRunBuffer.Buffer, part: &mut fontRunBuffer.Buffer) -> bool {
+  valid := shape(font,plan,latin,text,whole);
+  start: usize = 0;
+  matched: usize = 0;
+  while (start < text.len) {
+    end := start+1;
+    while (end < text.len && (text[end] == 32) == (text[start] == 32)) end++;
+    if (end == text.len && start == 0) return true;
+    if (!valid || !shape(font,plan,latin,text[start..end],part)) return false;
+    all := whole.glyphData();
+    glyphs := part.glyphData();
+    if (glyphs.len > all.len-matched) return false;
+    for (i: usize = 0; i < glyphs.len; i++) {
+      x := &all[matched+i];
+      y := &glyphs[i];
+      if (x.id != y.id || x.xAdvance != y.xAdvance || x.xOffset != y.xOffset || x.yOffset != y.yOffset) return false;
+    }
+    matched += glyphs.len;
+    start = end;
+  }
+  return matched == whole.len();
+}
+
+fn checkWords(a: AllocRef, out: &mut ByteBuf, font: &fonts.Font, plan: &fonts.Plan,
+    label: str, latin: bool, safe: &fontSeparable.AsciiSet, corpus: str) -> Result<bool,AllocError> {
+  whole := fontRunBuffer.Buffer.new(a);
+  part := fontRunBuffer.Buffer.new(a);
+  kept := ByteBuf.new(a);
+  total: [3]usize = {};
+  wrong: [3]usize = {};
+  start: usize = 0;
+  while (start < corpus.len) {
+    end := match findByte(corpus,10,start) { .Some(n) => n, .None => corpus.len };
+    line := corpus[start..end];
+    start = end+1;
+    if (line.len == 0) continue;
+    kept.clear();
+    for (i: usize = 0; i < line.len; i++) {
+      c := line[i];
+      letter := (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+      if (c == 32 || (c >= 33 && c <= 126 && safe.has(c) && (latin || !letter))) try kept.push(c);
+    }
+    allSafe := kept.len() == line.len;
+    if (!allSafe) {
+      total[2]++;
+      if (!wordsAgree(font,plan,latin,line,&mut whole,&mut part)) wrong[2]++;
+    }
+    if (kept.len() == 0) continue;
+    which: usize = allSafe ? 0 : 1;
+    total[which]++;
+    if (!wordsAgree(font,plan,latin,kept.asStr(),&mut whole,&mut part)) {
+      wrong[which]++;
+      try out.pushStr(allSafe ? "    WRONG safe line: " : "    WRONG filtered line: ");
+      try out.pushStr(kept.asStr());
+      try out.push(10);
+    }
+  }
+  try out.pushStr("  words check (");
+  try out.pushStr(label);
+  try number(out,"): safe lines ",total[0]);
+  try number(out," wrong ",wrong[0]);
+  try number(out,"; filtered lines ",total[1]);
+  try number(out," wrong ",wrong[1]);
+  try number(out,"; other lines ",total[2]);
+  try number(out," of which differ ",wrong[2]);
+  return out.push(10);
+}
+
+fn report(a: AllocRef, out: &mut ByteBuf, path: str, bytes: str,
+    checking: bool, corpus: str) -> Result<bool,AllocError> {
+  font := match fonts.parse(bytes,0) {
+    .Some(v) => v, .None => {
+      if (checking) return .Ok(true);
+      try out.pushStr(path);
+      return out.pushStr(": unreadable font\n");
+    },
+  };
+  try out.pushStr(path);
+  if (checking) try out.push(10);
+  else try involvement(out,&font);
+  for (i: usize = 0; i < 2; i++) {
+    latin := i == 0;
+    label := latin ? "Latn" : "Common";
+    opts := fonts.defaults();
+    opts.direction = .LeftToRight;
+    if (latin) opts.script = "Latn";
+    plan := match fonts.makePlanFor(&font,&opts," ") { .Some(v) => v, .None => { return .Ok(false); } };
+    safe := fontSeparable.wordSafeAscii(&font,&plan);
+    if (checking) try checkWords(a,out,&font,&plan,label,latin,&safe,corpus);
+    else try unsafeAscii(out,label,&safe);
+  }
+  return .Ok(true);
+}
+
+fn failed() -> i32 {
+  io.eprintln("font-shape-word-safe: unable to process input");
+  return 2;
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  if (argc < 2) { io.println("Usage: font-shape-word-safe FONT..."); return 2; }
+  sys := makeSystemAllocator();
+  a := AllocRef.from(&mut sys);
+  raw := match env.argsFromMain(a,argc,argv) { .Ok(v) => v, .Err(_) => { return failed(); } };
+  args := raw.asSlice();
+  checking := eq(args[1],"--words");
+  corpus := ByteBuf.new(a);
+  if (checking) {
+    if (argc < 4) return failed();
+    corpus = match fs.readFile(a,args[2]) { .Ok(v) => v, .Err(_) => { return failed(); } };
+    if (!utf8.isValid(corpus.asStr())) corpus.clear();
+  }
+  fd := FdWriter.new(1);
+  out := ByteBuf.new(a);
+  for (i: usize = checking ? 3 : 1; i < args.len; i++) {
+    data := match fs.readFile(a,args[i]) { .Ok(v) => v, .Err(_) => { return failed(); } };
+    out.clear();
+    ok := match report(a,&mut out,args[i],data.asStr(),checking,corpus.asStr()) { .Ok(v) => v, .Err(_) => false };
+    if (!ok) return failed();
+    match writeAll(&mut fd,out.asBytes()) { .Ok(_) => {}, .Err(_) => { return failed(); } }
+  }
+  return 0;
+}

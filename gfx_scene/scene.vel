@@ -1,0 +1,374 @@
+// Retained hierarchy and draw extraction adapted from gfx/modules/scene/src/scene3d.silk.
+import gfx_math { Vec2, Vec3, Vec4, Transform, Mat4, mat4Identity, mat4Mul, mat4Inverse, mat4NormalMatrix, lookAtRh, perspectiveRhZo, orthographicRhZo, Frustum, Aabb }
+import gfx_render { RenderView, MeshHandle, PbrMaterial, AlphaMode, PbrDraw, LightData }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+
+pub struct Camera3D {
+  pub eye: Vec3, pub target: Vec3, pub up: Vec3,
+  pub fovYRad: f32, pub aspect: f32, pub near: f32, pub far: f32,
+  pub ortho: bool, pub orthoHalfH: f32,
+};
+
+impl Camera3D {
+  pub fn perspective(eye: Vec3, target: Vec3, up: Vec3, fovYRad: f32, aspect: f32, near: f32, far: f32) -> Self {
+    camera: Camera3D = { eye, target, up, fovYRad, aspect, near, far, false, 1.0 };
+    return camera;
+  }
+
+  pub fn orthographic(eye: Vec3, target: Vec3, up: Vec3, halfHeight: f32, aspect: f32, near: f32, far: f32) -> Self {
+    camera: Camera3D = { eye, target, up, 0.785398, aspect, near, far, true, halfHeight };
+    return camera;
+  }
+
+  pub fn viewProj(self: &Self) -> Mat4 {
+    view := lookAtRh(self.eye, self.target, self.up);
+    aspect: f32 = self.aspect > 0.001 ? self.aspect : 0.001;
+    if (self.ortho) {
+      h := self.orthoHalfH;
+      w := h * aspect;
+      return mat4Mul(orthographicRhZo(-w, w, -h, h, self.near, self.far), view);
+    }
+    return mat4Mul(perspectiveRhZo(self.fovYRad, aspect, self.near, self.far), view);
+  }
+
+  pub fn invViewProj(self: &Self) -> Mat4 {
+    return match mat4Inverse(self.viewProj()) { .Some(m) => m, .None => mat4Identity() };
+  }
+
+  pub fn frustum(self: &Self) -> Frustum { return Frustum.fromViewProjRhZo(self.viewProj()); }
+}
+
+pub enum LightKind : u8 { Directional, Point, Spot }
+
+pub struct Light3D {
+  pub kind: LightKind,
+  pub position: Vec3, pub direction: Vec3, pub color: Vec3,
+  pub intensity: f32, pub range: f32, pub innerCos: f32, pub outerCos: f32,
+  pub castsShadow: bool,
+};
+
+impl Light3D {
+  pub fn directional(dir: Vec3, color: Vec3, intensity: f32, castsShadow: bool) -> Self {
+    light: Light3D = { LightKind.Directional, Vec3.zero(), dir.normalized(), color, intensity, 0.0, 1.0, 0.0, castsShadow };
+    return light;
+  }
+
+  pub fn point(pos: Vec3, color: Vec3, intensity: f32, range: f32) -> Self {
+    light: Light3D = { LightKind.Point, pos, Vec3.new(0.0, -1.0, 0.0), color, intensity, range, 1.0, 0.0, false };
+    return light;
+  }
+
+  pub fn spot(pos: Vec3, dir: Vec3, color: Vec3, intensity: f32, range: f32, coneCos: Vec2) -> Self {
+    light: Light3D = { LightKind.Spot, pos, dir.normalized(), color, intensity, range, coneCos.x, coneCos.y, false };
+    return light;
+  }
+
+  pub fn toLightData(self: &Self) -> LightData {
+    p := self.position;
+    d := self.direction;
+    c := self.color;
+    out: LightData = {
+      Vec4.new(p.x, p.y, p.z, @cast<f32>(@cast<u8>(self.kind))), Vec4.new(d.x, d.y, d.z, self.range),
+      Vec4.new(c.x, c.y, c.z, self.intensity), Vec4.zero()
+    };
+    if (self.kind == LightKind.Spot) out.spotParams = Vec4.new(self.innerCos, self.outerCos, 0.0, 0.0);
+    return out;
+  }
+}
+
+// Slots live for the scene lifetime. Zero-initialized handles are invalid.
+pub struct NodeHandle { slot: usize, };
+pub struct MaterialHandle { slot: usize, };
+
+impl NodeHandle {
+  pub fn invalid() -> Self { h: NodeHandle = {}; return h; }
+  pub fn isValid(self: Self) -> bool { return self.slot != 0; }
+  pub fn same(self: Self, other: NodeHandle) -> bool { return self.slot == other.slot; }
+}
+impl MaterialHandle {
+  pub fn invalid() -> Self { h: MaterialHandle = {}; return h; }
+  pub fn isValid(self: Self) -> bool { return self.slot != 0; }
+}
+
+// A public copy keeps the parent's internal list links private.
+pub struct NodeRow {
+  pub generation: u32,
+  pub alive: bool,
+  pub parentIndex: u32,
+  pub local: Transform,
+  pub world: Mat4,
+  pub normalMatrix: Mat4,
+  pub dirty: bool,
+}
+
+struct Node {
+  local: Transform,
+  world: Mat4,
+  normal: Mat4,
+  parent: usize,
+  firstChild: usize,
+  previous: usize,
+  next: usize,
+  dirty: bool,
+  changed: bool,
+};
+
+pub struct MeshInstance3D {
+  pub node: NodeHandle,
+  pub mesh: MeshHandle,
+  pub material: MaterialHandle,
+  pub localBounds: Aabb,
+  pub worldBounds: Aabb,
+  pub castShadow: bool,
+  pub visible: bool,
+  pub geometryId: u32,
+};
+
+struct Transparent { index: usize, distance: f32, };
+
+// Order small keys, then materialize each transparent draw just once.
+// Break equal-distance ties by insertion order to match stable sorting.
+fn later(a: Transparent, b: Transparent) -> bool {
+  if (a.distance == b.distance) return a.index > b.index;
+  return a.distance < b.distance;
+}
+
+fn sift(keys: &mut [Transparent], from: usize, end: usize) {
+  key := keys[from];
+  parent := from;
+  while (parent * 2 + 1 < end) {
+    child := parent * 2 + 1;
+    if (child + 1 < end && later(keys[child + 1], keys[child])) child++;
+    if (!later(keys[child], key)) break;
+    keys[parent] = keys[child];
+    parent = child;
+  }
+  keys[parent] = key;
+}
+
+fn backToFront(keys: &mut [Transparent]) {
+  for (i := keys.len / 2; i > 0; i--) sift(keys, i - 1, keys.len);
+  for (end := keys.len; end > 1; end--) {
+    last := keys[0];
+    keys[0] = keys[end - 1];
+    keys[end - 1] = last;
+    sift(keys, 0, end - 1);
+  }
+}
+
+pub owned struct Scene3D {
+  nodes: Vec<Node>,
+  materials: Vec<PbrMaterial>,
+  instances: Vec<MeshInstance3D>,
+  transparent: Vec<Transparent>,
+  dirty: bool,
+  pub lights: Vec<Light3D>,
+  pub camera: Camera3D,
+  pub ambientColor: Vec4,
+  pub envIntensity: f32,
+  pub shadowBias: f32,
+  pub lastVisibleCount: usize,
+  pub lastCulledCount: usize,
+};
+
+impl Scene3D {
+  pub fn make(alloc: AllocRef) -> Self {
+    camera := Camera3D.perspective(Vec3.new(0.0, 0.5, 3.0), Vec3.zero(), Vec3.new(0.0, 1.0, 0.0), 0.8, 1.0, 0.1, 100.0);
+    scene: Scene3D = {
+      Vec<Node>.new(alloc), Vec<PbrMaterial>.new(alloc), Vec<MeshInstance3D>.new(alloc),
+      Vec<Transparent>.new(alloc), false, Vec<Light3D>.new(alloc), camera,
+      Vec4.new(0.03, 0.03, 0.05, 1.0), 1.0, 0.0025, 0, 0
+    };
+    return scene;
+  }
+
+  pub fn createNode(self: &mut Self, local: Transform) -> Result<NodeHandle, AllocError> {
+    world := local.toMat4();
+    row: Node = { local, world, mat4NormalMatrix(world), 0, 0, 0, 0, false, false };
+    try self.nodes.push(row);
+    handle: NodeHandle = { self.nodes.len() };
+    return .Ok(handle);
+  }
+
+  pub fn setParent(self: &mut Self, child: NodeHandle, parent: NodeHandle) -> bool {
+    c := child.slot;
+    p := parent.slot;
+    nodes := self.nodes.asMutSlice();
+    if (c == 0 || c > nodes.len || p > nodes.len) return false;
+    old := nodes[c - 1].parent;
+    if (old == p) return true;
+    // Reject cycles before unlinking, including indirect descendants.
+    for (i := p; i != 0; i = nodes[i - 1].parent) {
+      if (i == c) return false;
+    }
+    prev := nodes[c - 1].previous;
+    next := nodes[c - 1].next;
+    if (prev != 0) nodes[prev - 1].next = next;
+    else if (old != 0) nodes[old - 1].firstChild = next;
+    if (next != 0) nodes[next - 1].previous = prev;
+    first := p != 0 ? nodes[p - 1].firstChild : 0;
+    if (first != 0) nodes[first - 1].previous = c;
+    if (p != 0) nodes[p - 1].firstChild = c;
+    nodes[c - 1].parent = p;
+    nodes[c - 1].previous = 0;
+    nodes[c - 1].next = first;
+    nodes[c - 1].dirty = true;
+    self.dirty = true;
+    return true;
+  }
+
+  pub fn setLocalTransform(self: &mut Self, node: NodeHandle, local: Transform) -> bool {
+    if (!node.isValid() || node.slot > self.nodes.len()) return false;
+    row := &mut self.nodes.asMutSlice()[node.slot - 1];
+    row.local = local;
+    row.dirty = true;
+    self.dirty = true;
+    return true;
+  }
+
+  pub fn nodeRow(self: &Self, node: NodeHandle) -> Option<NodeRow> {
+    if (!node.isValid() || node.slot > self.nodes.len()) return .None;
+    row := &self.nodes.asSlice()[node.slot-1];
+    // Slots are append-only. The first generation remains live.
+    parent := row.parent == 0 ? 0xffffffffu32 : @cast<u32>(row.parent-1);
+    copy: NodeRow = { 1, true, parent, row.local, row.world, row.normal, row.dirty };
+    return .Some(copy);
+  }
+
+  pub fn getLocalTransform(self: &Self, node: NodeHandle) -> Option<Transform> {
+    if (!node.isValid() || node.slot > self.nodes.len()) return .None;
+    return .Some(self.nodes.asSlice()[node.slot - 1].local);
+  }
+
+  pub fn worldMatrix(self: &Self, node: NodeHandle) -> Mat4 {
+    if (!node.isValid() || node.slot > self.nodes.len()) return mat4Identity();
+    return self.nodes.asSlice()[node.slot - 1].world;
+  }
+
+  // Visit parents before children, independent of creation order. The
+  // sibling links double as a traversal stack even for deep hierarchies.
+  pub fn updateWorldTransforms(self: &mut Self) {
+    if (!self.dirty) return;
+    nodes := self.nodes.asMutSlice();
+    for (root: usize = 0; root < nodes.len; root++) {
+      if (nodes[root].parent != 0) continue;
+      slot := root + 1;
+      while (slot != 0) {
+        i := slot - 1;
+        p := nodes[i].parent;
+        nodes[i].changed = nodes[i].dirty || (p != 0 && nodes[p - 1].changed);
+        if (nodes[i].changed) {
+          local := nodes[i].local.toMat4();
+          world := p == 0 ? local : mat4Mul(nodes[p - 1].world, local);
+          nodes[i].world = world;
+          nodes[i].normal = mat4NormalMatrix(world);
+          nodes[i].dirty = false;
+        }
+        if (nodes[i].firstChild != 0) slot = nodes[i].firstChild;
+        else {
+          while (slot != 0 && nodes[slot - 1].next == 0) slot = nodes[slot - 1].parent;
+          if (slot != 0) slot = nodes[slot - 1].next;
+        }
+      }
+    }
+    items := self.instances.asMutSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      slot := items[i].node.slot;
+      if (slot > 0 && slot <= nodes.len && nodes[slot - 1].changed) {
+        items[i].worldBounds = items[i].localBounds.transformByMat4(nodes[slot - 1].world);
+      }
+    }
+    self.dirty = false;
+  }
+
+  pub fn addMaterial(self: &mut Self, material: PbrMaterial) -> Result<MaterialHandle, AllocError> {
+    try self.materials.push(material);
+    handle: MaterialHandle = { self.materials.len() };
+    return .Ok(handle);
+  }
+
+  pub fn getMaterial(self: &Self, handle: MaterialHandle) -> Option<&PbrMaterial> {
+    if (!handle.isValid()) return .None;
+    return self.materials.get(handle.slot - 1);
+  }
+
+  pub fn addLight(self: &mut Self, light: Light3D) -> Result<bool, AllocError> {
+    return self.lights.push(light);
+  }
+
+  pub fn addMeshInstance(self: &mut Self, node: NodeHandle, mesh: MeshHandle, material: MaterialHandle,
+    bounds: Aabb, castShadow: bool, geometryId: u32) -> Result<usize, AllocError> {
+    worldBounds := bounds.transformByMat4(self.worldMatrix(node));
+    item: MeshInstance3D = { node, mesh, material, bounds, worldBounds, castShadow, true, geometryId };
+    idx := self.instances.len();
+    try self.instances.push(item);
+    return .Ok(idx);
+  }
+
+  pub fn meshInstances(self: &Self) -> &[MeshInstance3D] { return self.instances.asSlice(); }
+
+  pub fn setLocalBounds(self: &mut Self, index: usize, box: Aabb) -> bool {
+    if (index >= self.instances.len()) return false;
+    world := self.worldMatrix(self.instances.asSlice()[index].node);
+    self.instances.asMutSlice()[index].localBounds = box;
+    self.instances.asMutSlice()[index].worldBounds = box.transformByMat4(world);
+    return true;
+  }
+
+  pub fn setVisible(self: &mut Self, index: usize, visible: bool) -> bool {
+    if (index >= self.instances.len()) return false;
+    self.instances.asMutSlice()[index].visible = visible;
+    return true;
+  }
+
+  pub fn computeShadowViewProj(self: &Self, index: usize, focus: Vec3, halfExtent: f32, near: f32, far: f32) -> Mat4 {
+    if (index >= self.lights.len()) return mat4Identity();
+    dir := self.lights.asSlice()[index].direction.normalized();
+    eye := focus.sub(dir.scale(far * 0.5));
+    up := dir.y < -0.98 || dir.y > 0.98 ? Vec3.new(0.0, 0.0, 1.0) : Vec3.new(0.0, 1.0, 0.0);
+    return mat4Mul(orthographicRhZo(-halfExtent, halfExtent, -halfExtent, halfExtent, near, far), lookAtRh(eye, focus, up));
+  }
+
+  fn draw(self: &Self, item: MeshInstance3D) -> PbrDraw {
+    node := &self.nodes.asSlice()[item.node.slot - 1];
+    mat := match self.getMaterial(item.material) { .Some(m) => *m, .None => PbrMaterial.defaults() };
+    result: PbrDraw = { item.mesh, node.world, node.normal, mat, item.castShadow };
+    return result;
+  }
+
+  pub fn extractView(self: &mut Self, frustumCull: bool, view: &mut RenderView) -> Result<bool, AllocError> {
+    self.updateWorldTransforms();
+    view.pbrDraws.clear();
+    view.lights.clear();
+    view.viewProj = self.camera.viewProj();
+    view.cameraPos = self.camera.eye;
+    view.ambientColor = self.ambientColor;
+    view.envIntensity = self.envIntensity;
+    view.shadowBias = self.shadowBias;
+    for (i: usize = 0; i < self.lights.len() && i < 8; i++) try view.lights.push(self.lights.asSlice()[i].toLightData());
+    fr := Frustum.fromViewProjRhZo(view.viewProj);
+    self.transparent.clear();
+    items := self.instances.asSlice();
+    for (i: usize = 0; i < items.len; i++) {
+      item := items[i];
+      if (!item.visible || !item.node.isValid() || item.node.slot > self.nodes.len()) continue;
+      if (frustumCull && !fr.intersectsAabb(item.worldBounds)) continue;
+      alpha := match self.getMaterial(item.material) { .Some(m) => m.alphaMode, .None => AlphaMode.Opaque };
+      if (alpha == AlphaMode.Blend) {
+        d := item.worldBounds.center().sub(self.camera.eye);
+        key: Transparent = { i, d.dot(d) };
+        try self.transparent.push(key);
+      } else {
+        try view.pbrDraws.push(self.draw(item));
+      }
+    }
+    backToFront(self.transparent.asMutSlice());
+    order := self.transparent.asSlice();
+    for (i: usize = 0; i < order.len; i++) try view.pbrDraws.push(self.draw(items[order[i].index]));
+    self.lastVisibleCount = view.pbrDraws.len();
+    self.lastCulledCount = items.len - self.lastVisibleCount;
+    return .Ok(true);
+  }
+}

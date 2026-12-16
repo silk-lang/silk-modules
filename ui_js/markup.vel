@@ -1,0 +1,240 @@
+// SVG roots participate in layout as icons. Their descendants stay in
+// the JS DOM for selectors and serialization into an independent document.
+import modules { silkui, sprites, uiIcons, uiPaint }
+import bridge { Bridge }
+import silkjs { Value, VM }
+import std.mem { AllocRef, AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+
+fn validName(s: str) -> bool {
+  if (s.len==0) return false;
+  for (i:usize=0; i<s.len; i++) {
+    c:=s[i];
+    if ((c>='a' && c<='z') || (c>='A' && c<='Z') || c=='_' || c==':') continue;
+    if (i==0 || (!(c>='0' && c<='9') && c!='-' && c!='.')) return false;
+  }
+  return true;
+}
+
+fn escape(out: &mut ByteBuf,s: str) -> Result<bool,AllocError> {
+  start:usize=0;
+  for (i:usize=0; i<s.len; i++) {
+    code:=s[i];
+    if (code!='&' && code!='<' && code!='>' && code!=34) continue;
+    try out.pushStr(s[start..i]);
+    try out.pushStr(code=='&' ? "&amp;" : (code=='<' ? "&lt;" : (code=='>' ? "&gt;" : "&quot;")));
+    start=i+1;
+  }
+  return out.pushStr(s[start..]);
+}
+
+fn attr(out: &mut ByteBuf,name: str,text: str) -> Result<bool,AllocError> {
+  try out.push(32);
+  try out.pushStr(name);
+  try out.pushStr("=\"");
+  try escape(out,text);
+  return out.push(34);
+}
+
+// IDs are one-based in the script bridge. Keep the last serialized owner
+// so a removed descendant still invalidates its former document.
+struct Binding { owner: u32, slot: u32, queued: bool }
+
+fn ensure(bindings: &mut Vec<Binding>,id: u32) -> Result<bool,AllocError> {
+  if (id>1048576) return .Err(.Overflow);
+  n:=bindings.len();
+  if (id>=n) try bindings.pushRepeated({},@cast<usize>(id)+1-n);
+  return .Ok(true);
+}
+
+fn serialize(vm: &VM,node: Value,out: &mut ByteBuf,depth: usize,bindings: &mut Vec<Binding>,root: u32)
+    -> Result<bool,AllocError> {
+  if (depth>=128 || out.len()>16777216) return .Err(.Overflow);
+  raw:=vm.getField(node,"_id");
+  if (raw.tag!=.Number || !(raw.number>=1 && raw.number<=1048576)) return .Ok(false);
+  id:=@cast<u32>(raw.number);
+  try ensure(bindings,id);
+  bindings.asMutSlice()[id].owner=root;
+  if (vm.getField(node,"nodeType").number==3) return escape(out,vm.asText(vm.getField(node,"_data")));
+  tag:=vm.asText(vm.getField(node,"localName"));
+  if (!validName(tag)) return .Ok(false);
+  try out.push('<');
+  try out.pushStr(tag);
+  if (depth==0) try attr(out,"xmlns","http://www.w3.org/2000/svg");
+  attrs:=vm.getField(node,"_attrs");
+  style:=vm.asText(vm.getField(vm.getField(node,"style"),"_text"));
+  for (i:usize=0;i<vm.size(attrs);i++) {
+    name:=vm.asText(vm.keyAt(attrs,i));
+    if (!validName(name) || (name=="xmlns" && depth==0) || (name=="style" && style.len!=0)) continue;
+    try attr(out,name,vm.asText(vm.valueAt(attrs,i)));
+  }
+  if (style.len!=0) try attr(out,"style",style);
+  children:=vm.getField(node,"childNodes");
+  if (vm.size(children)==0) return out.pushStr("/>");
+  try out.push('>');
+  for (i:usize=0;i<vm.size(children);i++) {
+    _:=try serialize(vm,vm.valueAt(children,i),out,depth+1,bindings,root);
+  }
+  try out.pushStr("</");
+  try out.pushStr(tag);
+  return out.push('>');
+}
+
+owned struct Icon {
+  node: u32,
+  source: ByteBuf,
+  cache: sprites.IconCache,
+  asset: uiIcons.IconAsset,
+  pixels: Vec<u32>,
+  tint: u32,
+  width: usize,
+}
+pub owned struct ImageLoad {
+  pub node: u32,
+  pub url: ByteBuf,
+}
+
+pub owned struct Markup {
+  a: AllocRef,
+  icons: Vec<Icon>,
+  loads: Vec<ImageLoad>,
+  cursor: usize,
+  changed: Vec<u32>,
+  bindings: Vec<Binding>,
+  scratch: ByteBuf,
+  pub externalImages: bool,
+  pub animating: bool,
+}
+
+impl Markup {
+  pub fn make(a: AllocRef) -> Self {
+    return {a,Vec<Icon>.new(a),Vec<ImageLoad>.new(a),0,Vec<u32>.new(a),Vec<Binding>.new(a),ByteBuf.new(a),false,false};
+  }
+
+  pub fn nextImage(self: &mut Self) -> Option<&ImageLoad> {
+    if (self.cursor>=self.loads.len()) return .None;
+    return .Some(&self.loads.asSlice()[self.cursor++]);
+  }
+
+  pub fn iconCount(self: &Self) -> usize {return self.icons.len();}
+
+  fn mark(self: &mut Self,id: u32) -> Result<bool,AllocError> {
+    try ensure(&mut self.bindings,id);
+    if (self.bindings.asSlice()[id].queued) return .Ok(false);
+    try self.changed.push(id);
+    self.bindings.asMutSlice()[id].queued=true;
+    return .Ok(true);
+  }
+
+  fn forget(self: &mut Self,tree: &mut silkui.Tree,id: u32) {
+    bound:=self.bindings.asSlice()[id].slot;
+    self.bindings.asMutSlice()[id]={};
+    if (bound==0) return;
+    index:=@cast<usize>(bound)-1;
+    _:=self.icons.swapRemove(index);
+    if (index<self.icons.len()) {
+      moved:=self.icons.asSlice()[index].node;
+      self.bindings.asMutSlice()[moved].slot=bound;
+      _:=tree.setSource(moved,@cast<u32>(index));
+    }
+  }
+
+  // Call after applying the mutation log, before layout. A batch that
+  // touches a vector many times needs only one parse of its final state.
+  pub fn sync(self: &mut Self,host: &Bridge,vm: &VM,tree: &mut silkui.Tree,start: usize) -> Result<bool,AllocError> {
+    for (i:usize=0;i<self.changed.len();i++) {
+      self.bindings.asMutSlice()[self.changed.asSlice()[i]].queued=false;
+    }
+    self.changed.clear();
+    for (i:=start; i<host.len(); i++) {
+      id:=host.touched(i);
+      if (id==silkui.NONE) continue;
+      if (id<self.bindings.len()) {
+        owner:=self.bindings.asSlice()[id].owner;
+        if (owner!=0) try self.mark(owner);
+      }
+      if let .Some(n)=tree.view(id) {
+        if (n.kind==.Icon || (!self.externalImages && n.kind==.Image)) try self.mark(id);
+      }
+    }
+    for (i:usize=0;i<self.changed.len();i++) {
+      id:=self.changed.asSlice()[i];
+      node:=host.node(id);
+      if (node.tag!=.Object) { self.forget(tree,id);continue; }
+      n:=match tree.view(id) { .Some(v)=>v,.None=>{self.forget(tree,id);continue;} };
+      if (n.kind==.Image) {
+        url:=vm.asText(vm.getField(vm.getField(node,"_attrs"),"src"));
+        if (url.len==0) { _:=tree.setSource(id,silkui.NONE);continue; }
+        if (n.source<self.loads.len() && self.loads.asSlice()[n.source].url.asStr()==url) continue;
+        load:ImageLoad={id,try ByteBuf.fromStr(self.a,url)};
+        try self.loads.push(load);
+        if (tree.setSource(id,@cast<u32>(self.loads.len())-1)!=.Ok) return .Ok(false);
+        continue;
+      }
+      if (n.kind!=.Icon) continue;
+      self.scratch.clear();
+      if (!try serialize(vm,node,&mut self.scratch,0,&mut self.bindings,id)) return .Ok(false);
+      bound:=self.bindings.asSlice()[id].slot;
+      slot:=bound==0 ? self.icons.len() : @cast<usize>(bound)-1;
+      xml:=self.scratch.asStr();
+      if (slot<self.icons.len() && self.icons.asSlice()[slot].source.asStr()==xml && n.source==slot) continue;
+      cache:=sprites.IconCache.make(self.a);
+      asset:=match uiIcons.IconAsset.load(&mut cache,xml) {
+        .Ok(v)=>v,.Err(e)=>{if(e==.OutOfMemory)return .Err(.OutOfMemory);return .Ok(false);},
+      };
+      w:=@cast<f32>(sprites.rootLength(xml,"width"));
+      h:=@cast<f32>(sprites.rootLength(xml,"height"));
+      icon:Icon={id,try ByteBuf.fromStr(self.a,xml),cache,asset,Vec<u32>.new(self.a),0,0};
+      if (slot<self.icons.len()) self.icons.asMutSlice()[slot]=icon;
+      else try self.icons.push(icon);
+      self.bindings.asMutSlice()[id].slot=@cast<u32>(slot)+1;
+      if (tree.setSource(id,@cast<u32>(slot))!=.Ok ||
+          tree.setMeasurement(id,{.minWidth=w,.maxWidth=w,.height=h})!=.Ok) return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  // Attach only while the scene borrows the pixel slices. The normal
+  // compositor then applies opacity, clipping, object-fit and paint order.
+  pub fn attach(self: &mut Self,tree: &silkui.Tree,time: f64,paints: &mut [uiPaint.Paint])
+      -> Result<bool,sprites.SpriteError> {
+    self.animating=false;
+    for (i:usize=0;i<self.icons.len();i++) {
+      icon:=&mut self.icons.asMutSlice()[i];
+      id:=icon.node;
+      icon.width=0;
+      if (id>=paints.len) continue;
+      if (match tree.view(id) {.Some(n)=>n.kind!=.Icon || n.source!=i,.None=>true}) continue;
+      box:=match tree.bounds(id) { .Some(v)=>v,.None=>{continue;} };
+      if let .None=tree.visibleBounds(id) {continue;}
+      ink:=paints[id].foreground;
+      if (try icon.asset.texture(self.a,&mut icon.cache,box.width,box.height,time,ink,icon.tint,&mut icon.pixels)) {
+        icon.tint=ink;
+        if (icon.cache.anyAnimated()) self.animating=true;
+        icon.width=@cast<usize>(box.width+0.5);
+      }
+    }
+    for (i:usize=0;i<self.icons.len();i++) {
+      item:=&self.icons.asSlice()[i];
+      if (item.width!=0) paints[item.node].image={item.width,item.pixels.len()/item.width,item.pixels.asSlice()};
+    }
+    return .Ok(true);
+  }
+
+  pub fn detach(self: &Self,paints: &mut [uiPaint.Paint]) {
+    for (i:usize=0;i<self.icons.len();i++) {
+      id:=self.icons.asSlice()[i].node;
+      if (id<paints.len) paints[id].image={};
+    }
+  }
+
+  pub fn draw(self: &mut Self,tree: &silkui.Tree,id: u32,time: f64,current: u32,pixels: &mut [u32],
+      width: usize) -> Result<bool,sprites.SpriteError> {
+    n:=match tree.view(id) { .Some(v)=>v,.None=>{return .Ok(false);} };
+    if (n.kind!=.Icon || n.source>=self.icons.len()) return .Ok(false);
+    icon:=&mut self.icons.asMutSlice()[n.source];
+    if (icon.node!=id) return .Ok(false);
+    return icon.asset.draw(self.a,&mut icon.cache,tree,id,time,current,pixels,width);
+  }
+}

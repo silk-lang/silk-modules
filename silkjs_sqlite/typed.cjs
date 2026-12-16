@@ -1,0 +1,28 @@
+'use strict'
+const assert = require('node:assert/strict')
+const { DatabaseSync } = require('node:sqlite')
+const db = new DatabaseSync(':memory:')
+assert.throws(() => db.enableLoadExtension(true), { code: 'ERR_INVALID_STATE' })
+assert.throws(() => db.loadExtension('missing'), { code: 'ERR_INVALID_STATE' })
+const tags = db.createTagStore(2)
+assert.equal(tags.db, db)
+assert.equal(tags.capacity, 2)
+tags.run`CREATE TABLE bytes (value BLOB)`
+const data = Uint8Array.of(0, 1, 2, 3)
+const view = new DataView(data.buffer, 1, 2)
+tags.run`INSERT INTO bytes VALUES (${view})`
+const bytes = tags.get`SELECT value FROM bytes`.value
+assert.ok(bytes instanceof Uint8Array)
+assert.deepEqual([...bytes], [1, 2])
+assert.equal(tags.size, 2)
+assert.deepEqual(tags.all`SELECT hex(value) AS h FROM bytes`.map(row => row.h), ['0102'])
+tags.clear()
+assert.equal(tags.size, 0)
+db.function('twice', x => new Uint8Array([...x, ...x]))
+assert.deepEqual([...db.prepare('SELECT twice(value) AS x FROM bytes').get().x], [1, 2, 1, 2])
+const image = db.serialize()
+assert.ok(image instanceof Uint8Array)
+db.deserialize(image)
+assert.equal(tags.get`SELECT count(*) AS n FROM bytes`.n, 1)
+db.close()
+console.log('SQLite typed bindings, callbacks, tag cache and extension gates passed')

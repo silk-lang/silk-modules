@@ -1,0 +1,192 @@
+// Native indexed storage. Dense length and declared length are independent.
+// Mapped entries own cells with a 'value' field and keep observing writes
+// to those cells after interior deletion switches to descriptor storage.
+import shapes { ShapePool, Properties, Slot, Edge }
+import runtime { VM }
+import handles { OwnedValue }
+import value { Value, number, undefined }
+import property_descriptor as p { PropertyDescriptor }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+
+pub enum StorageOutcome : u8 { Accepted, ReadOnlyLength, NonConfigurable }
+const DATA: u32 = 7;
+const VARREF: u32 = 32;
+
+pub owned struct ArrayStorage {
+  a: AllocRef,
+  dense: Vec<Edge>,
+  indices: Properties,
+  declared: u32,
+  sparse: bool,
+  mapped: bool,
+  readonly: bool,
+  pub standardPrototype: bool,
+}
+impl ArrayStorage {
+  pub fn make(a: AllocRef, pool: &mut ShapePool, count: u32, mapped: bool) -> Result<Self,AllocError> {
+    if (count>0x7fffffff) return .Err(.Overflow);
+    if (mapped && count!=0) return .Err(.InvalidLayout);
+    table:=try Properties.fromShape(try pool.empty(Edge.empty()));
+    values:=try Vec<Edge>.withCapacity(a,count);
+    for (i: u32=0;i<count;i++) try values.push(Edge.empty());
+    return .Ok({a,values,table,count,false,mapped,false,false});
+  }
+  pub fn copy(self: &Self) -> Result<Self,AllocError> {
+    values:=try Vec<Edge>.withCapacity(self.a,self.count());
+    for (i: usize=0;i<self.count();i++) try values.push(try self.dense.asSlice()[i].copy());
+    table:=try self.indices.copy();
+    return .Ok({self.a,values,table,self.declared,self.sparse,self.mapped,self.readonly,self.standardPrototype});
+  }
+  pub fn fast(self: &Self) -> bool { return !self.sparse; }
+  pub fn length(self: &Self) -> u32 { return self.declared; }
+  pub fn count(self: &Self) -> usize { return self.dense.len(); }
+  pub fn lockLength(self: &mut Self) { self.readonly=true; }
+  pub fn descriptor(self: &Self, index: u32) -> Option<PropertyDescriptor> {
+    if (self.sparse) {
+      at:=self.indices.metadata().find(number(@cast<f64>(index)));
+      if (at==self.indices.len()) return .None;
+      return .Some(self.indices.at(at));
+    }
+    if (index>=self.count()) return .None;
+    value:=self.dense.asSlice()[index].get();
+    return .Some({self.mapped?DATA|VARREF:DATA,value,undefined(),undefined()});
+  }
+  pub fn get(self: &Self, vm: &VM, index: u32) -> Option<Value> {
+    d:=match self.descriptor(index) { .Some(v)=>v,.None=>{return .None;} };
+    if ((d.flags&VARREF)!=0) return .Some(vm.getField(d.value,"value"));
+    return .Some(d.value);
+  }
+  pub fn append(self: &mut Self, value: Edge) -> Result<StorageOutcome,AllocError> {
+    if (self.sparse || (self.mapped && value.get().tag!=.Object)) return .Err(.InvalidLayout);
+    n:=self.count();
+    if (n>=self.declared) {
+      if (self.readonly) return .Ok(.ReadOnlyLength);
+      if (n>=0xffffffff) return .Err(.Overflow);
+      // Length is committed before the fallible growth, as in SilkJS.
+      self.declared=@cast<u32>(n)+1;
+    }
+    try self.dense.push(value);
+    return .Ok(.Accepted);
+  }
+  pub fn convert(self: &mut Self) -> Result<bool,AllocError> {
+    if (self.sparse) return .Ok(false);
+    self.indices=try self.indices.indices(&mut self.dense,self.mapped?DATA|VARREF:DATA);
+    self.dense=Vec<Edge>.new(self.a);
+    self.sparse=true;
+    self.standardPrototype=false;
+    return .Ok(true);
+  }
+  pub fn put(self: &mut Self, index: u32, flags: u32, value: Edge) -> Result<StorageOutcome,AllocError> {
+    if (index==0xffffffff || (flags&~DATA)!=0 || (self.mapped && value.get().tag!=.Object)) return .Err(.InvalidLayout);
+    if (index>=self.declared && self.readonly) return .Ok(.ReadOnlyLength);
+    if (!self.sparse && flags==DATA) {
+      if (index==self.count()) return self.append(value);
+      if (index<self.count()) { self.dense.asMutSlice()[index]=value; return .Ok(.Accepted); }
+    }
+    try self.convert();
+    pos:=self.indices.metadata().find(number(@cast<f64>(index)));
+    if (self.mapped) flags|=VARREF;
+    if (pos==self.indices.len()) {
+      drop(try self.indices.append(Edge.index(index),flags,Slot.data(value)));
+      if (index>=self.declared) self.declared=index+1;
+    } else {
+      old:=self.indices.metadata().flags(pos);
+      if ((old&1)==0 && (((old^flags)&5)!=0 || (old&2)==0)) return .Ok(.NonConfigurable);
+      drop(try self.indices.reset(pos,flags,Slot.data(value)));
+    }
+    return .Ok(.Accepted);
+  }
+  pub fn erase(self: &mut Self, index: u32) -> Result<StorageOutcome,AllocError> {
+    if (!self.sparse) {
+      if (index>=self.count()) return .Ok(.Accepted);
+      if (index+1==self.count()) {
+        drop(self.dense.pop());
+        return .Ok(.Accepted);
+      }
+      try self.convert();
+    }
+    key:=number(@cast<f64>(index));
+    pos:=self.indices.metadata().find(key);
+    if (pos==self.indices.len()) return .Ok(.Accepted);
+    if ((self.indices.metadata().flags(pos)&1)==0) return .Ok(.NonConfigurable);
+    drop(try self.indices.erase(key));
+    return .Ok(.Accepted);
+  }
+  pub fn setLength(self: &mut Self, requested: u32) -> Result<StorageOutcome,AllocError> {
+    if (self.readonly) return .Ok(.ReadOnlyLength);
+    next:=requested;
+    if (!self.sparse) self.dense.truncate(requested);
+    else if (requested<self.declared) {
+      if (self.declared-requested<=self.indices.len()+1) {
+        next=self.declared;
+        while (next>requested) {
+          if (try self.erase(next-1)==.NonConfigurable) break;
+          next--;
+        }
+      } else {
+        for (i: usize=0;i<self.indices.len();i++) {
+          key:=self.indices.metadata().key(i);
+          if (key.tag==.Number && @cast<u32>(key.number)>=next && (self.indices.metadata().flags(i)&1)==0)
+            next=@cast<u32>(key.number)+1;
+        }
+        // Preserve the upstream compaction scan order. Deletion can shift
+        // live slots, so renew the shape and the bound on each iteration.
+        for (i: usize=0;i<self.indices.len();i++) {
+          key:=self.indices.metadata().key(i);
+          if (key.tag==.Number && @cast<u32>(key.number)>=next) drop(try self.indices.erase(key));
+        }
+      }
+    }
+    self.declared=next;
+    return .Ok(next>requested?.NonConfigurable:.Accepted);
+  }
+  // Recover dense storage after filling a sparse array in reverse order.
+  pub fn densify(self: &mut Self, pool: &mut ShapePool) -> Result<bool,AllocError> {
+    n:=self.declared;
+    if (!self.sparse || self.mapped || n>16777216 || self.indices.len()-self.indices.metadata().deleted()!=n)
+      return .Ok(false);
+    for (i: usize=0;i<self.indices.len();i++) {
+      key:=self.indices.metadata().key(i);
+      if (key.tag==.Number && (@cast<u32>(key.number)>=n || self.indices.metadata().flags(i)!=DATA)) return .Ok(false);
+    }
+    empty:=try Properties.fromShape(try pool.empty(Edge.empty()));
+    dense:=try Vec<Edge>.withCapacity(self.a,n);
+    for (i: u32=0;i<n;i++) try dense.push(Edge.empty());
+    for (i: usize=0;i<self.indices.len();i++) {
+      key:=self.indices.metadata().key(i);
+      if (key.tag!=.Number) continue;
+      retired:=try self.indices.reset(i,DATA,Slot.empty());
+      dense.asMutSlice()[@cast<u32>(key.number)]=replace<Edge>(&mut retired.slot.value,Edge.empty());
+    }
+    self.dense=dense;
+    self.indices=empty;
+    self.sparse=false;
+    return .Ok(true);
+  }
+  // Snapshot current values into a guest array. Mapped cells remain live
+  // on this native object. The guest snapshot retains its own references.
+  pub fn materialize(self: &Self, vm: &mut VM) -> Result<Option<OwnedValue>,AllocError> {
+    array:=try vm.array(self.count());
+    for (i: u32=0;i<self.count();i++) {
+      v:=match self.get(vm,i) { .Some(value)=>value,_=>{return .Err(.InvalidLayout);} };
+      if (!try vm.push(array,v)) return .Ok(.None);
+    }
+    for (i: usize=0;i<self.indices.len();i++) {
+      key:=self.indices.metadata().key(i);
+      if (key.tag!=.Number) continue;
+      desc:=self.indices.at(i);
+      if (self.mapped) desc.value=vm.getField(desc.value,"value");
+      desc.flags=(desc.flags&DATA)|p.JS_PROP_HAS_VALUE|p.JS_PROP_HAS_WRITABLE|p.JS_PROP_HAS_CONFIGURABLE|p.JS_PROP_HAS_ENUMERABLE;
+      if (!try vm.defineOwnDescriptor(array,key,desc,true)) return .Ok(.None);
+    }
+    length:=try vm.string("length");
+    flags:=p.JS_PROP_HAS_VALUE|p.JS_PROP_HAS_WRITABLE;
+    if (!self.readonly) flags|=p.JS_PROP_WRITABLE;
+    desc: PropertyDescriptor={flags,number(@cast<f64>(self.declared)),undefined(),undefined()};
+    if (!try vm.defineOwnDescriptor(array,length,desc,true)) return .Ok(.None);
+    return .Ok(.Some(try vm.own(array)));
+  }
+}

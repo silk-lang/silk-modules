@@ -1,0 +1,262 @@
+// The pixel path from ui_tree_window.canvas_frames. Cloned handles share a
+// mailbox. The renderer takes at most one frame per surface, oldest first.
+import window { CanvasLayers, CanvasLayerState, CanvasSurface }
+import silkui.transport { WakeHandle }
+import graphics.color
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.num { f32IsFinite }
+import std.sync { Arc, Mutex }
+
+pub owned struct CanvasFrame {
+  pub surface: u32, pub width: usize, pub height: usize, pixels: Arc<Vec<u32>>,
+}
+impl CanvasFrame {
+  pub fn bitmap(a: SyncAllocRef, width: usize, height: usize, pixels: Vec<u32>) -> Result<Self, AllocError> {
+    if (width == 0 || height == 0 || width > 32767 || height > 32767 || width * height != pixels.len()) return .Err(.InvalidLayout);
+    frame: Self = { 0,width,height,try Arc<Vec<u32>>.new(a,pixels) };
+    return .Ok(frame);
+  }
+  pub fn samePixels(self: &Self, other: &Self) -> bool {
+    return self.width == other.width && self.height == other.height && Arc<Vec<u32>>.ptrEq(&self.pixels,&other.pixels);
+  }
+  pub fn clone(self: &Self) -> Self {
+    f: Self = { self.surface, self.width, self.height, self.pixels.clone() };
+    return f;
+  }
+  pub fn image(self: &Self) -> CanvasSurface {
+    img: CanvasSurface = { self.width, self.height, self.pixels.get().asSlice() };
+    return img;
+  }
+}
+pub struct Layer {
+  pub surface: u32, pub id: u32, pub state: CanvasLayerState,
+}
+
+pub owned struct TakenCanvases {
+  pub frames: Vec<CanvasFrame>, pub closed: Vec<u32>,
+}
+impl TakenCanvases {
+  pub fn make(a: SyncAllocRef) -> Self {
+    batch: Self = { Vec<CanvasFrame>.new(a.asAllocRef()), Vec<u32>.new(a.asAllocRef()) };
+    return batch;
+  }
+  pub fn apply(self: &Self, layers: &mut CanvasLayers, bindings: &[Layer]) -> Result<usize, AllocError> {
+    if (!layers.begin()) return .Err(.InvalidLayout);
+    count: usize = 0;
+    for (i: usize = 0; i < self.frames.len(); i++) {
+      f := &self.frames.asSlice()[i];
+      shown := false;
+      for (j: usize = 0; j < bindings.len; j++) {
+        b := bindings[j];
+        if (b.surface != f.surface) continue;
+        match layers.set(b.id, b.state, .Some(f.image())) {
+          .Ok(ok) => {
+            if (!ok) {
+              layers.cancel();
+              return .Err(.InvalidLayout);
+            }
+          },
+          .Err(e) => {
+            layers.cancel();
+            return .Err(e);
+          }
+        }
+        shown = true;
+      }
+      if (shown) count++;
+    }
+    if (!layers.commit()) return .Err(.InvalidLayout);
+    for (i: usize = 0; i < self.closed.len(); i++) {
+      for (j: usize = 0; j < bindings.len; j++) {
+        if (bindings[j].surface == self.closed.asSlice()[i]) { _ := layers.remove(bindings[j].id); }
+      }
+    }
+    return .Ok(count);
+  }
+}
+pub struct Counts { pub copied: u64, pub layered: u64, pub shown: u64 }
+owned struct Table {
+  next: u32, active: Vec<u32>, pending: TakenCanvases,
+  keep: bool, latest: Vec<CanvasFrame>, counts: Counts,
+}
+fn index(frames: &[CanvasFrame], surface: u32) -> usize {
+  for (i: usize = 0; i < frames.len; i++) if (frames[i].surface == surface) return i;
+  return frames.len;
+}
+fn find(active: &[u32], surface: u32) -> usize {
+  for (i: usize = 0; i < active.len; i++) if (active[i] == surface) return i;
+  return active.len;
+}
+fn forget(frames: &mut Vec<CanvasFrame>, surface: u32) {
+  i := index(frames.asSlice(), surface);
+  if (i < frames.len()) { _ := frames.remove(i); }
+}
+fn edge(v: f32, limit: usize) -> usize { return v <= 0 ? 0 : v + 0.5 >= @cast<f32>(limit) ? limit : @cast<usize>(v + 0.5); }
+fn texel(t: f32, n: usize) -> usize { return t <= 0 ? 0 : t >= 1 ? n - 1 : @cast<usize>(t * @cast<f32>(n)); }
+pub owned struct CanvasPresenter {
+  sync: SyncAllocRef, table: Arc<Mutex<Table>>, wake: Option<Arc<WakeHandle>>,
+}
+impl CanvasPresenter {
+  pub fn make(a: SyncAllocRef, wake: Option<Arc<WakeHandle>>) -> Result<Self, AllocError> {
+    table: Table = {
+      .next = 1, .active = Vec<u32>.new(a.asAllocRef()), .pending = TakenCanvases.make(a), .latest = Vec<CanvasFrame>.new(a.asAllocRef())
+    };
+    p: Self = { a, try Arc<Mutex<Table>>.new(a, Mutex<Table>.new(table)), wake };
+    return .Ok(p);
+  }
+  pub fn detached(a: SyncAllocRef) -> Result<Self, AllocError> { return Self.make(a, .None); }
+  pub fn clone(self: &Self) -> Self {
+    wake: Option<Arc<WakeHandle>> = match &self.wake { .Some(w) => .Some(w.clone()), .None => .None };
+    p: Self = { self.sync, self.table.clone(), wake };
+    return p;
+  }
+  pub fn open(self: &Self) -> Result<u32, AllocError> {
+    g := self.table.get().lock();
+    t := g.getMut();
+    if (t.next == 0) return .Err(.Overflow);
+    id := t.next;
+    try t.active.push(id);
+    t.next = id == 0xffffffffu32 ? 0 : id + 1;
+    return .Ok(id);
+  }
+  fn signal(self: &Self) {
+    if let .Some(w) = &self.wake { w.get().wake(); }
+  }
+  pub fn present(self: &Self, surface: u32, width: usize, height: usize, pixels: Vec<u32>) -> Result<bool, AllocError> {
+    if (width == 0 || height == 0 || width > 32767 || height > 32767 || width * height != pixels.len()) return .Ok(false);
+    f: CanvasFrame = { surface, width, height, try Arc<Vec<u32>>.new(self.sync, pixels) };
+    {
+      g := self.table.get().lock();
+      t := g.getMut();
+      if (find(t.active.asSlice(), surface) == t.active.len()) return .Ok(false);
+      pending := &mut t.pending.frames;
+      try pending.reserve(1);
+      if (t.keep) {
+        try t.latest.reserve(1);
+        forget(&mut t.latest, surface);
+        try t.latest.push(f.clone());
+      }
+      forget(pending, surface);
+      try pending.push(f);
+      t.counts.copied++;
+    }
+    self.signal();
+    return .Ok(true);
+  }
+  pub fn close(self: &Self, surface: u32) -> Result<bool, AllocError> {
+    {
+      g := self.table.get().lock();
+      t := g.getMut();
+      i := find(t.active.asSlice(), surface);
+      if (i == t.active.len()) return .Ok(false);
+      try t.pending.closed.push(surface);
+      _ := t.active.swapRemove(i);
+      forget(&mut t.latest, surface);
+      forget(&mut t.pending.frames, surface);
+    }
+    self.signal();
+    return .Ok(true);
+  }
+  pub fn keepLatest(self: &Self) {
+    g := self.table.get().lock();
+    g.getMut().keep = true;
+  }
+  pub fn keeps(self: &Self) -> bool {
+    g := self.table.get().lock();
+    return g.get().keep;
+  }
+  pub fn counts(self: &Self) -> Counts {
+    g := self.table.get().lock();
+    return g.get().counts;
+  }
+  pub fn layerShown(self: &Self) {
+    g := self.table.get().lock();
+    g.getMut().counts.layered++;
+  }
+  pub fn noteShown(self: &Self, count: u64) {
+    g := self.table.get().lock();
+    g.getMut().counts.shown += count;
+  }
+  pub fn waiting(self: &Self) -> bool {
+    g := self.table.get().lock();
+    b := &g.get().pending;
+    return !b.frames.isEmpty() || !b.closed.isEmpty();
+  }
+  // Recycling the previous batch avoids allocating frame lists on each turn.
+  pub fn takeInto(self: &Self, batch: &mut TakenCanvases) {
+    batch.frames.clear();
+    batch.closed.clear();
+    g := self.table.get().lock();
+    ops.swap<TakenCanvases>(&mut g.getMut().pending, batch);
+  }
+  pub fn take(self: &Self) -> TakenCanvases {
+    batch := TakenCanvases.make(self.sync);
+    self.takeInto(&mut batch);
+    return batch;
+  }
+  pub fn latest(self: &Self, surface: u32) -> Option<CanvasFrame> {
+    g := self.table.get().lock();
+    frames := g.get().latest.asSlice();
+    i := index(frames, surface);
+    if (i == frames.len) return .None;
+    return .Some(frames[i].clone());
+  }
+  pub fn compose(self: &Self, surface: u32, dst: &mut [u32], w: usize, h: usize, left: f32, top: f32, right: f32, bottom: f32) -> bool {
+    if (w == 0 || h == 0 || dst.len / w < h || !f32IsFinite(left) || !f32IsFinite(top) ||
+      !f32IsFinite(right - left) || !f32IsFinite(bottom - top) || right <= left || bottom <= top) return false;
+    f := match self.latest(surface) { .Some(frame) => frame, .None => { return false; } };
+    src := f.pixels.get().asSlice();
+    x0 := edge(left, w);
+    x1 := edge(right, w);
+    y0 := edge(top, h);
+    y1 := edge(bottom, h);
+    for (y := y0; y < y1; y++) {
+      row := f.width * texel((@cast<f32>(y) + 0.5 - top) / (bottom - top), f.height);
+      for (x := x0; x < x1; x++) {
+        i := y * w + x;
+        dst[i] = color.over(src[row + texel((@cast<f32>(x) + 0.5 - left) / (right - left), f.width)], dst[i]);
+      }
+    }
+    return true;
+  }
+}
+
+// A program may receive the handle before its renderer exists.
+pub owned struct CanvasHost { cell: Arc<Mutex<Option<CanvasPresenter>>> }
+impl CanvasHost {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    cell := try Arc<Mutex<Option<CanvasPresenter>>>.new(a, Mutex<Option<CanvasPresenter>>.new(.None));
+    host: Self = { cell };
+    return .Ok(host);
+  }
+  pub fn clone(self: &Self) -> Self {
+    h: Self = { self.cell.clone() };
+    return h;
+  }
+  pub fn attach(self: &Self, presenter: CanvasPresenter) {
+    g := self.cell.get().lock();
+    *g.getMut() = .Some(presenter);
+  }
+  pub fn isAttached(self: &Self) -> bool {
+    g := self.cell.get().lock();
+    return match g.get() { .Some(_) => true, .None => false };
+  }
+  pub fn presenter(self: &Self) -> Option<CanvasPresenter> {
+    g := self.cell.get().lock();
+    return match g.get() { .Some(p) => .Some(p.clone()), .None => .None };
+  }
+}
+
+pub fn attachCanvasHost(service: &mut Option<CanvasHost>, a: SyncAllocRef, presenter: CanvasPresenter) -> Result<bool, AllocError> {
+  if let .Some(host) = service {
+    host.attach(presenter);
+    return .Ok(false);
+  }
+  host := try CanvasHost.make(a);
+  host.attach(presenter);
+  *service = .Some(host);
+  return .Ok(true);
+}

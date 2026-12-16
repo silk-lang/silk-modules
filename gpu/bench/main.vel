@@ -1,0 +1,190 @@
+// Native gpu/webgpu/bench/protocol.json. Timed sections include wrapper
+// calls, encoding, submission and temporary object release only.
+import webgpu { Device, GpuError, Handle, Pass, Binding, PipelineOptions }
+import webgpu_sys as sys { WGPUVertexAttribute }
+import std.mem { AllocRef, makeSystemAllocator }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.encoding.endian { writeU32Le }
+import std.num { f32ToBits }
+import std.math.single as math
+import std.time { Instant }
+static if (Build.cfg("threadCpu")) { import std.os.fs { Timespec, clock_gettime } }
+import std.os.env
+import std.fs
+import std.fmt
+import std.io
+
+const NAMES: [5]str = { "draws", "writes", "binds", "rects10k", "rects100k" };
+const BYTES: [16]u8 = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+
+fn setting(key: str, fallback: u32, maximum: u32) -> u32 {
+  raw := unsafe { env.getenv(key.ptr) };
+  if (raw == nullptr) return fallback;
+  if (unsafe { raw[0] } == 0) return maximum+1;
+  value: u32 = 0;
+  for (i: usize = 0; ; i++) {
+    c := unsafe { raw[i] };
+    if (c == 0) return value;
+    if (c < 48 || c > 57) return maximum+1;
+    value = value*10 + c-48;
+    if (value > maximum) return maximum+1;
+  }
+}
+
+struct Fixture {
+  storage: Handle,
+  writes: Handle,
+  readback: Handle,
+  texture: Handle,
+  pass: Pass,
+  pipeline: Handle,
+  groups: [2]Handle,
+}
+
+fn setup(a: AllocRef, g: &mut Device, code: str) -> Result<Fixture,GpuError> {
+  storage := try g.buffer(4800000,sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_CopyDst);
+  rects := match Vec<u8>.zeroed(a,4800000) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+  data := rects.asMutSlice();
+  for (i: usize = 0; i < 100000; i++) {
+    tile := i%64;
+    values: [9]f32 = { @cast<f32>((tile%8)*8+1), @cast<f32>((tile/8)*8+1), 6,6,1,0.5,0.25,1,2 };
+    for (j: usize = 0; j < 9; j++) writeU32Le(data,48*i+4*j,f32ToBits(values[j]));
+  }
+  try g.writeBuffer(storage,0,rects.asSlice());
+  writes := try g.buffer(16,sys.WGPUBufferUsage_CopyDst|sys.WGPUBufferUsage_CopySrc);
+  readback := try g.buffer(16384,sys.WGPUBufferUsage_CopyDst|sys.WGPUBufferUsage_MapRead);
+  texture := try g.texture(64,64,sys.WGPUTextureFormat_RGBA8Unorm,1,
+    sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
+  view := try g.textureView(texture);
+  shader := try g.shader(code);
+  empty: [1]WGPUVertexAttribute = {};
+  options: PipelineOptions = { .vertexEntry = "vs", .fragmentEntry = "fs", .attributes = empty[..0],
+    .format = sys.WGPUTextureFormat_RGBA8Unorm, .samples = 1 };
+  pipeline := try g.renderPipeline(shader,options);
+  bindings: [1]Binding = { { 0,storage } };
+  group0 := try g.bindGroup(pipeline,bindings);
+  group1 := try g.bindGroup(pipeline,bindings);
+  pass: Pass = { .color = view, .clear = { 0,0,0,1 } };
+  f: Fixture = { storage,writes,readback,texture,pass,pipeline,{ group0,group1 } };
+  return .Ok(f);
+}
+
+fn frame(g: &mut Device, f: &Fixture, kind: u32, n: u32) -> Result<bool,GpuError> {
+  if (kind == 1) {
+    {
+      writer := try g.writer(f.writes,0,16);
+      for (i: u32 = 0; i < n; i++) try writer.write(BYTES);
+    }
+    g.submitWrites();
+  } else {
+    try g.begin();
+    {
+      pass := try g.beginRenderPass(f.pass);
+      offsets: [1]u32 = {};
+      try pass.setPipeline(f.pipeline);
+      try pass.setBindGroup(0,f.groups[0],offsets[..0]);
+      if (kind == 0 || kind == 2) {
+        for (i: u32 = 0; i < n; i++) {
+          if (kind == 2) try pass.setBindGroup(0,f.groups[i%2],offsets[..0]);
+          pass.draw(6,1,0,i%64);
+        }
+      } else pass.draw(6,n,0,0);
+    }
+    try g.submit();
+  }
+  return .Ok(true);
+}
+
+fn expected(i: usize) -> u8 {
+  x := (i/4)%64;
+  y := (i/4)/64;
+  qx := math.abs(@cast<f32>(x%8) + 0.5 - 4) - 1;
+  qy := math.abs(@cast<f32>(y%8) + 0.5 - 4) - 1;
+  dx := math.max(qx,0);
+  dy := math.max(qy,0);
+  inside := math.sqrt(dx*dx+dy*dy) + math.min(math.max(qx,qy),0) <= 2;
+  color: [4]u8 = { 255,128,64,255 };
+  return i%4 == 3 || inside ? color[i%4] : 0;
+}
+
+fn check(g: &mut Device, f: &Fixture, writes: bool) -> Result<u64,GpuError> {
+  try g.begin();
+  if (writes) try g.copyBuffer(f.writes,0,f.readback,0,16);
+  else try g.copyTexture(f.texture,f.readback,0);
+  try g.submit();
+  pixels: [16384]u8 = {};
+  size: usize = writes ? 16 : 16384;
+  try g.readBuffer(f.readback,0,pixels[..size]);
+  checksum: u64 = 14695981039346656037u64;
+  tolerance: i32 = writes ? 0 : 1;
+  for (i: usize = 0; i < size; i++) {
+    value := writes ? @cast<u8>(i+1) : expected(i);
+    delta := @cast<i32>(pixels[i]) - @cast<i32>(value);
+    if (delta < -tolerance || delta > tolerance) return .Err(.Validation);
+    checksum = (checksum ^ value)*1099511628211u64;
+  }
+  return .Ok(checksum);
+}
+
+struct Report { workload: str, n: u32, frames: u32, elapsed: u64, checksum: u64 }
+
+fn now() -> Instant {
+  static if (Build.cfg("threadCpu")) {
+    static if (Target.os != TargetOs.Linux) { compileError("threadCpu requires Linux"); }
+    stamp: Timespec = {};
+    if (unsafe { clock_gettime(3,@cast<*void>(&mut stamp)) } != 0) return {};
+    return { .ns=@cast<u64>(stamp.tvSec)*1000000000u64+@cast<u64>(stamp.tvNsec) };
+  } else { return Instant.now(); }
+}
+
+fn measure(a: AllocRef, g: &mut Device, kind: u32, n: u32, frames: u32) -> Result<bool,GpuError> {
+  source := match fs.readFile(a,"../shaders/instanced-rects.wgsl") {
+    .Ok(v) => v, .Err(_) => { return .Err(.CreationFailed); }
+  };
+  f := try setup(a,g,source.asStr());
+  try g.finishWork();
+  try g.checkErrors();
+  elapsed: u64 = 0;
+  for (i: u32 = 0; i < frames+2; i++) {
+    start := now();
+    try frame(g,&f,kind,n);
+    if (i >= 2) {
+      end := now();
+      if (end.ns == 0 || start.ns == 0) return .Err(.Internal);
+      elapsed += end.since(start).asNs();
+    }
+    try g.finishWork();
+    g.processEvents();
+    try g.checkErrors();
+  }
+  checksum := try check(g,&f,kind == 1);
+  try g.checkErrors();
+  report: Report = { NAMES[kind],n,frames,elapsed,checksum };
+  buf := ByteBuf.new(a);
+  template: str = "{{\"schema\":1,\"language\":\"vel\",\"workload\":\"{workload}\",\"n\":{n},\"frames\":{frames},\"cpu_ns\":{elapsed},\"checksum\":{checksum},\"checked\":true,\"callgrind_markers\":false}}";
+  match fmt.formatToBuf(&mut buf,template,&report) {
+    .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }
+  }
+  io.println(buf.asStr());
+  return .Ok(true);
+}
+
+fn main() -> i32 {
+  kind := setting("BENCH_CASE\0",0,4);
+  count := setting("BENCH_N\0",10000,1000000);
+  frames := setting("BENCH_FRAMES\0",10,10000);
+  if (kind > 4 || count < 64 || count > 1000000 || frames == 0 || frames > 10000) {
+    io.eprintln("Invalid BENCH_CASE (0–4), BENCH_N (64–1000000) or BENCH_FRAMES (1–10000)");
+    return 1;
+  }
+  n := kind == 3 ? 10000u32 : (kind == 4 ? 100000u32 : count);
+  allocator := makeSystemAllocator();
+  a := AllocRef.from(&mut allocator);
+  g := match Device.open(a,"../../build/gpu/libvel_dawn.so",sys.WGPUBackendType_Vulkan) {
+    .Ok(v) => v, .Err(e) => { return 2+@cast<i32>(e); }
+  };
+  return match measure(a,&mut g,kind,n,frames) {
+    .Ok(_) => 0, .Err(e) => { io.eprintln(g.message()); return 30+@cast<i32>(e); }
+  };
+}

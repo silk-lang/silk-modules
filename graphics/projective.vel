@@ -1,0 +1,1357 @@
+// Homogeneous fill and stroke geometry from graphics-vector/src/projective.silk.
+// Clip whole closed contours before perspective division so crossing an
+// eye plane retains multiplicity and the winding around every visible hole.
+// Row-major maps of the source plane (x,y,1), with signed homogeneous w.
+// A negative common scale reverses visibility, so it cannot be discarded.
+import graphics.geometry as g { Point, Transform, Rect }
+import graphics.transforms as transforms { Matrix }
+import graphics.math as m
+import std.num { f64IsFinite, f32IsFinite, f64ToBits, f64FromBits }
+import std.mem { AllocRef }
+import std.collections.vec { Vec }
+import graphics.vector_path { MOVE, LINE, QUAD, CUBIC, CLOSE, ARC }
+pub import graphics.vector_path { VectorPath }
+pub import vector_coverage { Line }
+
+pub enum GeometryError : u8 { InvalidInput = 0, NumericLimit = 1, AccuracyLimit = 2, Allocation = 3 }
+
+pub struct Homography {
+  pub xx: f64, pub xy: f64, pub xw: f64,
+  pub yx: f64, pub yy: f64, pub yw: f64,
+  pub wx: f64, pub wy: f64, pub ww: f64,
+}
+
+fn maxRow(x: f64, y: f64, z: f64) -> f64 {
+  return m.max(m.abs(x), m.max(m.abs(y), m.abs(z)));
+}
+
+const ROUND: f64 = 7.105427357601002e-15;
+const TINY: f64 = 1.5810100666919889e-322;
+const MAX_WORK: u32 = 1048576;
+const MAX_VERTICES: usize = 1048576;
+const MAX_DEPTH: u32 = 48;
+const HALF_PI: f64 = 1.5707963267948966;
+
+fn max3(a: f64, b: f64, c: f64) -> f64 {
+  return m.max(a, m.max(b, c));
+}
+
+fn magnitude(h: &Homography) -> f64 {
+  return max3(maxRow(h.xx, h.xy, h.xw), maxRow(h.yx, h.yy, h.yw), maxRow(h.wx, h.wy, h.ww));
+}
+
+fn divided(h: &Homography, s: f64) -> Homography {
+  return Homography {
+    h.xx / s, h.xy / s, h.xw / s, h.yx / s, h.yy / s, h.yw / s, h.wx / s, h.wy / s, h.ww / s
+  };
+}
+
+fn lost(original: &Homography, scaled: &Homography) -> bool {
+  return (original.xx != 0.0 && scaled.xx == 0.0)
+      || (original.xy != 0.0 && scaled.xy == 0.0)
+      || (original.xw != 0.0 && scaled.xw == 0.0)
+      || (original.yx != 0.0 && scaled.yx == 0.0)
+      || (original.yy != 0.0 && scaled.yy == 0.0)
+      || (original.yw != 0.0 && scaled.yw == 0.0)
+      || (original.wx != 0.0 && scaled.wx == 0.0)
+      || (original.wy != 0.0 && scaled.wy == 0.0)
+      || (original.ww != 0.0 && scaled.ww == 0.0);
+}
+
+fn compositionPower(maximum: f64) -> f64 {
+  bits := f64ToBits(maximum) & 0x7ff0000000000000u64;
+  return f64FromBits(bits == 0 ? 0x0010000000000000u64 : bits);
+}
+
+struct Product { value: f64, residual: f64 }
+
+fn exactCompositionScale(original: &Homography, scaled: &Homography, scale: f64) -> bool {
+  return scaled.xx * scale == original.xx
+      && scaled.xy * scale == original.xy
+      && scaled.xw * scale == original.xw
+      && scaled.yx * scale == original.yx
+      && scaled.yy * scale == original.yy
+      && scaled.yw * scale == original.yw
+      && scaled.wx * scale == original.wx
+      && scaled.wy * scale == original.wy
+      && scaled.ww * scale == original.ww;
+}
+
+fn compositionPowerOfTwo(value: f64) -> bool {
+  bits := f64ToBits(m.abs(value));
+  return (bits & 0x7ff0000000000000u64) != 0 && (bits & 0x000fffffffffffffu64) == 0;
+}
+
+// Used only for cancellation-sensitive dots. Dekker decomposition is exact in
+// this range. Reject smaller products to avoid losing the residual.
+fn compositionProduct(a: f64, b: f64) -> Option<Product> {
+  if (a == 0.0 || b == 0.0) {
+    return .Some(Product { 0.0, 0.0 });
+  }
+  p := a * b;
+  if (!f64IsFinite(p) || p == 0.0) {
+    return .None;
+  }
+  if ((compositionPowerOfTwo(a) && p / a == b) || (compositionPowerOfTwo(b) && p / b == a)) {
+    return .Some(Product { p, 0.0 });
+  }
+  if (m.abs(p) < 1.0e-250 || m.abs(a) > 1.0e280 || m.abs(b) > 1.0e280) {
+    return .None;
+  }
+  sa := 134217729.0 * a;
+  sb := 134217729.0 * b;
+  ah := sa - (sa - a);
+  bh := sb - (sb - b);
+  al := a - ah;
+  bl := b - bh;
+  error := ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+  if (!f64IsFinite(error)) {
+    return .None;
+  }
+  return .Some(Product { p, error });
+}
+
+fn addCompositionExpansion(e: &mut [6]f64, length: usize, value: f64) -> usize {
+  sum := value;
+  count: usize = 0;
+  i: usize = 0;
+  while (i < length) {
+    next := sum + e[i];
+    virtual := next - sum;
+    residual := (sum - (next - virtual)) + (e[i] - virtual);
+    if (residual != 0.0) {
+      e[count] = residual;
+      count++;
+    }
+    sum = next;
+    i++;
+  }
+  if (sum != 0.0) {
+    e[count] = sum;
+    count++;
+  }
+  return count;
+}
+
+fn compositionDot(a: &[3]f64, b: &[3]f64) -> Option<f64> {
+  products: [3]f64 = {};
+  work := 0.0;
+  i: usize = 0;
+  while (i < 3) {
+    p := a[i] * b[i];
+    if (!f64IsFinite(p) || (p == 0.0 && a[i] != 0.0 && b[i] != 0.0)) {
+      return .None;
+    }
+    if (p != 0.0 && m.abs(p) < 2.2250738585072014e-308 && !((compositionPowerOfTwo(a[i]) && p / a[i] == b[i]) || (compositionPowerOfTwo(b[i]) && p / b[i] == a[i]))) {
+      return .None;
+    }
+    products[i] = p;
+    work = work + m.abs(p);
+    i++;
+  }
+  if (!f64IsFinite(work)) {
+    return .None;
+  }
+  sum := products[0] + products[1] + products[2];
+  if (!f64IsFinite(sum)) {
+    return .None;
+  }
+
+  // gamma(5) times the absolute product sum bounds ordinary dot arithmetic.
+  // With cancellation <=4 the coefficient's relative error is below ROUND.
+  if (work == 0.0 || m.abs(sum) >= work * 0.25) {
+    return .Some(sum);
+  }
+  expansion: [6]f64 = {};
+  length: usize = 0;
+  i = 0;
+  while (i < 3) {
+    if let .Some(product) = compositionProduct(a[i], b[i]) {
+      length = addCompositionExpansion(&mut expansion, length, product.residual);
+      length = addCompositionExpansion(&mut expansion, length, product.value);
+    } else {
+      return .None;
+    }
+    i++;
+  }
+  result := 0.0;
+  i = 0;
+  while (i < length) {
+    result = result + expansion[i];
+    i++;
+  }
+  if (!f64IsFinite(result) || (length > 0 && result == 0.0)) {
+    return .None;
+  }
+  return .Some(result);
+}
+
+fn composed(left: &Homography, right: &Homography) -> Option<Homography> {
+  rows: [3][3]f64 = {
+    { left.xx, left.xy, left.xw }, { left.yx, left.yy, left.yw }, { left.wx, left.wy, left.ww }
+  };
+  cols: [3][3]f64 = {
+    { right.xx, right.yx, right.wx }, { right.xy, right.yy, right.wy }, { right.xw, right.yw, right.ww }
+  };
+  values: [9]f64 = {};
+  for (r: usize = 0; r < 3; r++) {
+    for (c: usize = 0; c < 3; c++) {
+      values[r * 3 + c] = match compositionDot(&rows[r], &cols[c]) { .Some(v) => v, .None => { return .None; } };
+    }
+  }
+  return .Some(Homography {
+    values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8]
+  });
+}
+
+impl Homography {
+  pub fn fromAffine(a: Transform) -> Self {
+    h: Self = { a.xx, a.xy, a.dx, a.yx, a.yy, a.dy, 0.0, 0.0, 1.0 };
+    return h;
+  }
+
+  // Extract z=0 after 3D composition, retaining the complete denominator.
+  pub fn fromMatrix(a: &Matrix) -> Self {
+    v := transforms.coefficients(a);
+    h: Self = { v[0], v[1], v[3], v[4], v[5], v[7], v[12], v[13], v[15] };
+    return h;
+  }
+
+  pub fn isFinite(self: &Self) -> bool {
+    return f64IsFinite(self.xx) && f64IsFinite(self.xy) && f64IsFinite(self.xw)
+    && f64IsFinite(self.yx) && f64IsFinite(self.yy) && f64IsFinite(self.yw)
+    && f64IsFinite(self.wx) && f64IsFinite(self.wy) && f64IsFinite(self.ww);
+  }
+
+  // Point lookup allows negative w. Visibility is a property of the caller.
+  pub fn project(self: &Self, p: Point) -> Option<Point> {
+    if (!self.isFinite() || !g.isFinitePoint(p)) return .None;
+    x := self.xx * p.x + self.xy * p.y + self.xw;
+    y := self.yx * p.x + self.yy * p.y + self.yw;
+    w := self.wx * p.x + self.wy * p.y + self.ww;
+    if (w != 0.0 && f64IsFinite(w)) {
+      q := g.point(x / w, y / w);
+      if (g.isFinitePoint(q)) return .Some(q);
+    }
+    // Retry using positive scales if a product overflowed before division.
+    k := magnitude(self);
+    if (k == 0.0) return .None;
+    h := divided(self, k);
+    if (lost(self, &h)) return .None;
+    s := maxRow(p.x, p.y, 1.0);
+    u := p.x / s;
+    v := p.y / s;
+    z := 1.0 / s;
+    w = h.wx * u + h.wy * v + h.ww * z;
+    if (w == 0.0 || !f64IsFinite(w)) return .None;
+    x = h.xx * u + h.xy * v + h.xw * z;
+    y = h.yx * u + h.yy * v + h.yw * z;
+    q := g.point(x / w, y / w);
+    if (!g.isFinitePoint(q)) return .None;
+    return .Some(q);
+  }
+
+  /// Compose parent * child. Recover small cancellation residuals using
+  /// exact product expansions. Retry range errors after scaling each matrix
+  /// by a positive power of two to preserve the signed visibility plane.
+  pub fn compose(self: &Self, right: &Homography) -> Result<Homography, GeometryError> {
+    if (!self.isFinite() || !right.isFinite()) {
+      return .Err(.InvalidInput);
+    }
+    if let .Some(result) = composed(self, right) {
+      return .Ok(result);
+    }
+    leftScale := compositionPower(magnitude(self));
+    rightScale := compositionPower(magnitude(right));
+    left := divided(self, leftScale);
+    rhs := divided(right, rightScale);
+    if (!exactCompositionScale(self, &left, leftScale) || !exactCompositionScale(right, &rhs, rightScale)) {
+      return .Err(.NumericLimit);
+    }
+    if let .Some(result) = composed(&left, &rhs) {
+      return .Ok(result);
+    }
+    return .Err(.NumericLimit);
+  }
+
+  /// A positively scaled representative of the inverse. Independent row
+  /// scaling prevents overflow/underflow of the unscaled determinant. None
+  /// means singular, nonfinite, or an inverse not representable in f64.
+  pub fn inverse(self: &Self) -> Option<Homography> {
+    if (!self.isFinite()) {
+      return .None;
+    }
+    sx := max3(m.abs(self.xx), m.abs(self.xy), m.abs(self.xw));
+    sy := max3(m.abs(self.yx), m.abs(self.yy), m.abs(self.yw));
+    sw := max3(m.abs(self.wx), m.abs(self.wy), m.abs(self.ww));
+    if (sx == 0.0 || sy == 0.0 || sw == 0.0) {
+      return .None;
+    }
+    a := self.xx / sx;
+    b := self.xy / sx;
+    c := self.xw / sx;
+    d := self.yx / sy;
+    e := self.yy / sy;
+    f := self.yw / sy;
+    g := self.wx / sw;
+    h := self.wy / sw;
+    i := self.ww / sw;
+    normalized := Homography { a, b, c, d, e, f, g, h, i };
+    if (lost(self, &normalized)) {
+      return .None;
+    }
+    aa := e * i - f * h;
+    ba := f * g - d * i;
+    ca := d * h - e * g;
+    det := a * aa + b * ba + c * ca;
+    if (det == 0.0 || !f64IsFinite(det)) {
+      return .None;
+    }
+    small := m.min(sx, m.min(sy, sw));
+    large := max3(sx, sy, sw);
+
+    // Center the inverse's exponent range instead of normalizing its largest
+    // entry to one (which would erase a representable 1e-300 diagonal entry).
+    scale := m.min(large, m.sqrt(small) * m.sqrt(large));
+    if (small < 1.0) {
+      scale = m.min(scale, small * 1.0e307);
+    }
+    sign := det < 0.0 ? -1.0 : 1.0;
+    kx := (scale / sx) * sign;
+    ky := (scale / sy) * sign;
+    kw := (scale / sw) * sign;
+    if (kx == 0.0 || ky == 0.0 || kw == 0.0) {
+      return .None;
+    }
+    result := Homography {
+      aa * kx, (c * h - b * i) * ky, (b * f - c * e) * kw, ba * kx, (a * i - c * g) * ky, (c * d - a * f) * kw, ca * kx, (b * g - a * h) * ky, (a * e - b * d) * kw
+    };
+    if (!result.isFinite()) {
+      return .None;
+    }
+
+    // Detect lost nonzero cofactors rather than silently returning a singular map.
+    if ((aa != 0.0 && result.xx == 0.0)
+        || (c * h - b * i != 0.0 && result.xy == 0.0)
+        || (b * f - c * e != 0.0 && result.xw == 0.0)
+        || (ba != 0.0 && result.yx == 0.0)
+        || (a * i - c * g != 0.0 && result.yy == 0.0)
+        || (c * d - a * f != 0.0 && result.yw == 0.0)
+        || (ca != 0.0 && result.wx == 0.0)
+        || (b * g - a * h != 0.0 && result.wy == 0.0)
+        || (a * e - b * d != 0.0 && result.ww == 0.0)) {
+      return .None;
+    }
+    return .Some(result);
+  }
+}
+
+fn norm(x: f64, y: f64) -> f64 {
+  s := m.max(m.abs(x), m.abs(y));
+  if (s == 0.0) {
+    return 0.0;
+  }
+  a := x / s;
+  b := y / s;
+  return s * m.sqrt(a * a + b * b);
+}
+
+// Componentwise absolute errors avoid inventing w uncertainty from a large x.
+// Normalize the entire path together. Scaling individual controls would
+// change the rational weights and therefore the curve.
+struct HPoint {
+  x: f64,
+  y: f64,
+  w: f64,
+  ex: f64,
+  ey: f64,
+  ew: f64
+}
+
+fn mapped(h: &Homography, x: f64, y: f64, w: f64) -> HPoint {
+  a := h.xx * x + h.xy * y + h.xw * w;
+  b := h.yx * x + h.yy * y + h.yw * w;
+  c := h.wx * x + h.wy * y + h.ww * w;
+  return HPoint {
+    a, b, c,
+    (m.abs(h.xx * x) + m.abs(h.xy * y) + m.abs(h.xw * w)) * ROUND + TINY,
+    (m.abs(h.yx * x) + m.abs(h.yy * y) + m.abs(h.yw * w)) * ROUND + TINY,
+    (m.abs(h.wx * x) + m.abs(h.wy * y) + m.abs(h.ww * w)) * ROUND + TINY
+  };
+}
+
+fn point(h: &Homography, p: Point, s: f64) -> HPoint {
+  return mapped(h, p.x / s, p.y / s, 1.0 / s);
+}
+
+fn mix(a: HPoint, b: HPoint, t: f64) -> HPoint {
+  u := 1.0 - t;
+  return HPoint {
+    u * a.x + t * b.x, u * a.y + t * b.y, u * a.w + t * b.w,
+    u * a.ex + t * b.ex + (u * m.abs(a.x) + t * m.abs(b.x)) * ROUND + TINY,
+    u * a.ey + t * b.ey + (u * m.abs(a.y) + t * m.abs(b.y)) * ROUND + TINY,
+    u * a.ew + t * b.ew + (u * m.abs(a.w) + t * m.abs(b.w)) * ROUND + TINY
+  };
+}
+
+fn anchor(actual: HPoint, analytic: HPoint) -> HPoint {
+  return HPoint {
+    actual.x, actual.y, actual.w,
+    actual.ex + analytic.ex + m.abs(actual.x - analytic.x),
+    actual.ey + analytic.ey + m.abs(actual.y - analytic.y),
+    actual.ew + analytic.ew + m.abs(actual.w - analytic.w)
+  };
+}
+
+fn projected(p: HPoint) -> Point {
+  return g.point(p.x / p.w, p.y / p.w);
+}
+
+fn projectionError(p: HPoint, q: Point) -> f64 {
+  if (!(p.w > p.ew) || !g.isFinitePoint(q)) {
+    return 1.0e308;
+  }
+  x := (p.ex + m.abs(q.x) * p.ew) / (p.w - p.ew);
+  y := (p.ey + m.abs(q.y) * p.ew) / (p.w - p.ew);
+  return norm(x, y) + ROUND * norm(q.x, q.y);
+}
+
+/// A device-space visibility plane accepts x*X + y*Y + w*W >= 0.
+/// Multiplying all coefficients by a negative factor reverses visibility.
+pub struct HalfPlane {
+  pub x: f64,
+  pub y: f64,
+  pub w: f64,
+}
+
+// Normalize viewport half-spaces without introducing an epsilon eye plane.
+fn plane(index: u32, r: Rect) -> HalfPlane {
+  if (index == 0) return HalfPlane { 0.0, 0.0, 1.0 };
+  v := index == 1 ? r.xMin : index == 2 ? r.xMax : index == 3 ? r.yMin : r.yMax;
+  scale := m.max(1.0, m.abs(v));
+  sign := index == 1 || index == 3 ? 1.0 : -1.0;
+  return HalfPlane { index <= 2 ? sign / scale : 0.0, index >= 3 ? sign / scale : 0.0, -sign * (v / scale) };
+}
+
+struct Work {
+  visits: u32
+}
+
+fn spend(work: &mut Work) -> Result<bool, GeometryError> {
+  if (work.visits >= MAX_WORK) {
+    return .Err(.AccuracyLimit);
+  }
+  work.visits++;
+  return .Ok(true);
+}
+
+fn side(p: HPoint, c: HalfPlane) -> f64 {
+  return c.x * p.x + c.y * p.y + c.w * p.w;
+}
+
+fn sideError(p: HPoint, c: HalfPlane) -> f64 {
+  return m.abs(c.x) * p.ex + m.abs(c.y) * p.ey + m.abs(c.w) * p.ew + (m.abs(c.x * p.x) + m.abs(c.y * p.y) + m.abs(c.w * p.w)) * ROUND + TINY;
+}
+
+struct Curve {
+  a: HPoint,
+  b: HPoint,
+  c: HPoint,
+  d: HPoint
+}
+
+fn quadratic(a: HPoint, b: HPoint, c: HPoint) -> Curve {
+  return Curve { a, mix(a, b, 0.6666666666666666), mix(c, b, 0.6666666666666666), c };
+}
+
+fn outside(q: Curve, clip: Rect, planes: &[HalfPlane], work: &mut Work) -> Result<bool, GeometryError> {
+  i: u32 = 0;
+  while (i < 5) {
+    p := plane(i, clip);
+    if (side(q.a, p) < -sideError(q.a, p)
+        && side(q.b, p) < -sideError(q.b, p)
+        && side(q.c, p) < -sideError(q.c, p)
+        && side(q.d, p) < -sideError(q.d, p)) {
+      return .Ok(true);
+    }
+    i++;
+  }
+  j: usize = 0;
+  while (j < planes.len) {
+    try spend(work);
+    p := planes[j];
+    if (side(q.a, p) < -sideError(q.a, p)
+        && side(q.b, p) < -sideError(q.b, p)
+        && side(q.c, p) < -sideError(q.c, p)
+        && side(q.d, p) < -sideError(q.d, p)) {
+      return .Ok(true);
+    }
+    j++;
+  }
+  return .Ok(false);
+}
+
+fn chordDistance(p: Point, a: Point, b: Point) -> f64 {
+  dx := b.x - a.x;
+  dy := b.y - a.y;
+  length := norm(dx, dy);
+  if (length == 0.0) {
+    return norm(p.x - a.x, p.y - a.y);
+  }
+  if (!f64IsFinite(length)) {
+    return 1.0e308;
+  }
+  ux := dx / length;
+  uy := dy / length;
+  along := (p.x - a.x) * ux + (p.y - a.y) * uy;
+  if (along <= 0.0) {
+    return norm(p.x - a.x, p.y - a.y);
+  }
+  if (along >= length) {
+    return norm(p.x - b.x, p.y - b.y);
+  }
+  return m.abs((p.x - a.x) * uy - (p.y - a.y) * ux);
+}
+
+fn append(out: &mut Vec<HPoint>, p: HPoint) -> Result<bool, GeometryError> {
+  if (out.len() >= MAX_VERTICES) {
+    return .Err(.AccuracyLimit);
+  }
+  if (!f64IsFinite(p.x)
+      || !f64IsFinite(p.y)
+      || !f64IsFinite(p.w)
+      || !f64IsFinite(p.ex)
+      || !f64IsFinite(p.ey)
+      || !f64IsFinite(p.ew)) {
+    return .Err(.NumericLimit);
+  }
+  if let .Err(_) = out.push(p) { return .Err(.Allocation); }
+  return .Ok(true);
+}
+
+fn flatten(q: Curve, clip: Rect, planes: &[HalfPlane], tolerance: f64, depth: u32, work: &mut Work,
+    out: &mut Vec<HPoint>) -> Result<bool, GeometryError> {
+  try spend(work);
+  if (try outside(q, clip, planes, work)) {
+    try append(out, q.d);
+    return .Ok(true);
+  }
+  if (q.a.w > q.a.ew && q.b.w > q.b.ew && q.c.w > q.c.ew && q.d.w > q.d.ew) {
+    a := projected(q.a);
+    b := projected(q.b);
+    c := projected(q.c);
+    d := projected(q.d);
+    error := m.max(m.max(projectionError(q.a, a), projectionError(q.b, b)), m.max(projectionError(q.c, c), projectionError(q.d, d)));
+    deviation := m.max(chordDistance(b, a, d), chordDistance(c, a, d));
+
+    // The rational Bezier lies in its projected control hull for positive
+    // weights. Convexity bounds the distance to the chord by the largest control distance.
+    if (error + deviation <= tolerance * 0.5) {
+      try append(out, q.d);
+      return .Ok(true);
+    }
+  }
+  if (depth >= MAX_DEPTH) {
+    return .Err(.AccuracyLimit);
+  }
+  ab := mix(q.a, q.b, 0.5);
+  bc := mix(q.b, q.c, 0.5);
+  cd := mix(q.c, q.d, 0.5);
+  abc := mix(ab, bc, 0.5);
+  bcd := mix(bc, cd, 0.5);
+  middle := mix(abc, bcd, 0.5);
+  try flatten(Curve { q.a, ab, abc, middle }, clip, planes, tolerance, depth + 1, work, out);
+  try flatten(Curve { middle, bcd, cd, q.d }, clip, planes, tolerance, depth + 1, work, out);
+  return .Ok(true);
+}
+
+struct PlaneVertex {
+  point: HPoint,
+  distance: f64,
+  uncertainty: f64,
+}
+
+// A nearly coincident edge has an ill-conditioned intersection parameter even
+// when its entire positional uncertainty is tiny. Snap only an uncertain vertex
+// to the actual finite-device plane, charging the displacement to its existing
+// error budget. Never apply this to the projective horizon or viewport bootstrap.
+fn planeVertex(point: HPoint, plane: HalfPlane, targetGuard: f64) -> Result<PlaneVertex, GeometryError> {
+  distance := side(point, plane);
+  uncertainty := sideError(point, plane);
+  if (!f64IsFinite(distance) || !f64IsFinite(uncertainty)) {
+    return .Err(.NumericLimit);
+  }
+  snapped := point;
+  if (targetGuard > 0.0 && m.abs(distance) <= uncertainty) {
+    if (!(point.w > point.ew) || projectionError(point, projected(point)) > targetGuard * 0.125) {
+      return .Err(.AccuracyLimit);
+    }
+    if (plane.x != 0.0 || plane.y != 0.0) {
+      if (m.abs(plane.x) >= m.abs(plane.y)) {
+        y := plane.y / plane.x;
+        w := plane.w / plane.x;
+        snapped.x = -(y * point.y + w * point.w);
+        snapped.ex = point.ex + m.abs(snapped.x - point.x) + (m.abs(y * point.y) + m.abs(w * point.w)) * ROUND + TINY;
+      } else {
+        x := plane.x / plane.y;
+        w := plane.w / plane.y;
+        snapped.y = -(x * point.x + w * point.w);
+        snapped.ey = point.ey + m.abs(snapped.y - point.y) + (m.abs(x * point.x) + m.abs(w * point.w)) * ROUND + TINY;
+      }
+      if (projectionError(snapped, projected(snapped)) > targetGuard * 0.125) {
+        return .Err(.AccuracyLimit);
+      }
+      return .Ok(PlaneVertex { snapped, 0.0, 0.0 });
+    }
+  }
+  return .Ok(PlaneVertex { point, distance, uncertainty });
+}
+
+// Sutherland-Hodgman in homogeneous coordinates, including actual w=0.
+// The closing edge is processed on every plane. Disconnected components may
+// have coincident, opposite boundary bridges whose winding cancels exactly.
+fn clipPlane(input: &[HPoint], out: &mut Vec<HPoint>, p: HalfPlane, targetGuard: f64,
+    work: &mut Work) -> Result<bool, GeometryError> {
+  out.clear();
+  if (input.len == 0) {
+    return .Ok(true);
+  }
+  last := try planeVertex(input[input.len - 1], p, targetGuard);
+  previous := last.point;
+  dp := last.distance;
+  previousUncertainty := last.uncertainty;
+  i: usize = 0;
+  while (i < input.len) {
+    try spend(work);
+    vertex := try planeVertex(input[i], p, targetGuard);
+    current := vertex.point;
+    dc := vertex.distance;
+    sideUncertainty := vertex.uncertainty;
+    if ((dp < 0.0 && dc >= 0.0) || (dp >= 0.0 && dc < 0.0)) {
+      denominator := m.abs(dp) + m.abs(dc);
+      if (denominator == 0.0 || !f64IsFinite(denominator)) {
+        return .Err(.NumericLimit);
+      }
+      intersection := dc >= 0.0 ? current : previous;
+      // If the entire edge lies on the plane within its uncertainty,
+      // keep the inside endpoint without amplifying its positional error.
+      if (m.abs(dp) > previousUncertainty || m.abs(dc) > sideUncertainty) {
+        t := m.abs(dp) / denominator;
+        mixed := mix(previous, current, t);
+        uncertainty := (previousUncertainty + sideUncertainty) / denominator + ROUND;
+        mixed.ex = mixed.ex + 2.0 * (m.abs(current.x - previous.x) + previous.ex + current.ex) * uncertainty;
+        mixed.ey = mixed.ey + 2.0 * (m.abs(current.y - previous.y) + previous.ey + current.ey) * uncertainty;
+        mixed.ew = mixed.ew + 2.0 * (m.abs(current.w - previous.w) + previous.ew + current.ew) * uncertainty;
+        intersection = mixed;
+      }
+
+      // Snap only the algebraically known clipping plane, not w to an epsilon.
+      if (p.y == 0.0 && p.x != 0.0) {
+        intersection.x = -p.w * intersection.w / p.x;
+        intersection.ex = m.abs(p.w / p.x) * intersection.ew + m.abs(intersection.x) * ROUND + TINY;
+      } else if (p.x == 0.0 && p.y != 0.0) {
+        intersection.y = -p.w * intersection.w / p.y;
+        intersection.ey = m.abs(p.w / p.y) * intersection.ew + m.abs(intersection.y) * ROUND + TINY;
+      } else if (p.x == 0.0 && p.y == 0.0) {
+        intersection.w = 0.0;
+        intersection.ew = 0.0;
+      } else if (m.abs(p.x) >= m.abs(p.y) && m.abs(p.x) >= m.abs(p.w)) {
+        y := p.y / p.x;
+        w := p.w / p.x;
+        intersection.x = -(y * intersection.y + w * intersection.w);
+        intersection.ex = m.abs(y) * intersection.ey + m.abs(w) * intersection.ew + (m.abs(y * intersection.y) + m.abs(w * intersection.w)) * ROUND + TINY;
+      } else if (m.abs(p.y) >= m.abs(p.w)) {
+        x := p.x / p.y;
+        w := p.w / p.y;
+        intersection.y = -(x * intersection.x + w * intersection.w);
+        intersection.ey = m.abs(x) * intersection.ex + m.abs(w) * intersection.ew + (m.abs(x * intersection.x) + m.abs(w * intersection.w)) * ROUND + TINY;
+      } else {
+        x := p.x / p.w;
+        y := p.y / p.w;
+        intersection.w = -(x * intersection.x + y * intersection.y);
+        intersection.ew = m.abs(x) * intersection.ex + m.abs(y) * intersection.ey + (m.abs(x * intersection.x) + m.abs(y * intersection.y)) * ROUND + TINY;
+      }
+      try append(out, intersection);
+    }
+    if (dc >= 0.0) {
+      try append(out, current);
+    }
+    previous = current;
+    dp = dc;
+    previousUncertainty = sideUncertainty;
+    i++;
+  }
+  return .Ok(true);
+}
+
+fn outputPoint(p: HPoint, clip: Rect, tolerance: f64) -> Result<Point, GeometryError> {
+  if (!(p.w > 0.0)) {
+    return .Err(.NumericLimit);
+  }
+  raw := projected(p);
+  if (!g.isFinitePoint(raw)) {
+    return .Err(.NumericLimit);
+  }
+  q := g.point(m.max(clip.xMin, m.min(clip.xMax, raw.x)), m.max(clip.yMin, m.min(clip.yMax, raw.y)));
+  error := projectionError(p, raw) + norm(q.x - raw.x, q.y - raw.y);
+  x := @cast<f32>(q.x);
+  y := @cast<f32>(q.y);
+  if (!f32IsFinite(x) || !f32IsFinite(y)) {
+    return .Err(.NumericLimit);
+  }
+  if (error + norm(q.x - @cast<f64>(x), q.y - @cast<f64>(y)) > tolerance * 0.5) {
+    return .Err(.AccuracyLimit);
+  }
+  return .Ok(g.point(@cast<f64>(x), @cast<f64>(y)));
+}
+
+fn finish(a: &mut Vec<HPoint>, b: &mut Vec<HPoint>, clip: Rect, planes: &[HalfPlane], tolerance: f64,
+    work: &mut Work, lines: &mut Vec<Line>) -> Result<bool, GeometryError> {
+  if (a.len() < 2) {
+    a.clear();
+    return .Ok(true);
+  }
+  positive := false;
+  uncertainFront := false;
+  k: usize = 0;
+  while (k < a.len()) {
+    if (a.asSlice()[k].w > 0.0) {
+      positive = true;
+    }
+    if (a.asSlice()[k].w + a.asSlice()[k].ew > 0.0) {
+      uncertainFront = true;
+    }
+    k++;
+  }
+  if (!positive) {
+    if (uncertainFront) {
+      return .Err(.AccuracyLimit);
+    }
+    a.clear();
+    return .Ok(true);
+  }
+  try clipPlane(a.asSlice(), b, plane(0, clip), 0.0, work);
+  try clipPlane(b.asSlice(), a, plane(1, clip), 0.0, work);
+  try clipPlane(a.asSlice(), b, plane(2, clip), 0.0, work);
+  try clipPlane(b.asSlice(), a, plane(3, clip), 0.0, work);
+  try clipPlane(a.asSlice(), b, plane(4, clip), 0.0, work);
+  inB := true;
+  j: usize = 0;
+  while (j < planes.len) {
+    try spend(work);
+    if ((inB && b.len() == 0) || (!inB && a.len() == 0)) {
+      break;
+    }
+    if (inB) {
+      try clipPlane(b.asSlice(), a, planes[j], tolerance, work);
+    } else {
+      try clipPlane(a.asSlice(), b, planes[j], tolerance, work);
+    }
+    inB = !inB;
+    j++;
+  }
+  polygon := inB ? b.asSlice() : a.asSlice();
+  if (polygon.len >= 2) {
+    from := try outputPoint(polygon[polygon.len - 1], clip, tolerance);
+    i: usize = 0;
+    while (i < polygon.len) {
+      to := try outputPoint(polygon[i], clip, tolerance);
+
+      // Closed contours include horizontal edges.
+      if (from.x != to.x || from.y != to.y) {
+        if let .Err(_) = lines.push(Line { @cast<f32>(from.x), @cast<f32>(from.y), @cast<f32>(to.x), @cast<f32>(to.y) }) { return .Err(.Allocation); }
+      }
+      from = to;
+      i++;
+    }
+  }
+  a.clear();
+  b.clear();
+  return .Ok(true);
+}
+
+fn ellipsePoint(center: Point, x: Point, y: Point, angle: f64, weight: f64) -> Point {
+  pair := m.sineCosine(angle);
+  c := pair.cosine;
+  s := pair.sine;
+  return g.point(center.x * weight + x.x * c + y.x * s, center.y * weight + x.y * c + y.y * s);
+}
+
+fn ellipseError(p: HPoint, h: &Homography, xy: f64, w: f64) -> HPoint {
+  return HPoint {
+    p.x, p.y, p.w,
+    p.ex + (m.abs(h.xx) + m.abs(h.xy)) * xy + m.abs(h.xw) * w,
+    p.ey + (m.abs(h.yx) + m.abs(h.yy)) * xy + m.abs(h.yw) * w,
+    p.ew + (m.abs(h.wx) + m.abs(h.wy)) * xy + m.abs(h.ww) * w
+  };
+}
+
+struct Ellipse {
+  center: Point,
+  x: Point,
+  y: Point,
+  z: f64,
+  sweep: f64,
+  count: u32,
+  error: f64,
+  weightError: f64,
+  first: HPoint,
+}
+
+fn ellipseSetup(h: &Homography, sourceScale: f64, start: HPoint, center: Point, axisX: Point, axisY: Point,
+    angles: Point) -> Result<Ellipse, GeometryError> {
+  // At most a quarter turn per rational quadratic keeps its weight positive.
+  turns := m.max(1.0, m.abs(angles.y) / HALF_PI);
+  if (!f64IsFinite(turns) || turns > @cast<f64>(MAX_WORK)) return .Err(.AccuracyLimit);
+  count := @cast<u32>(turns);
+  if (@cast<f64>(count) < turns) count++;
+  c := g.point(center.x / sourceScale, center.y / sourceScale);
+  ax := g.point(axisX.x / sourceScale, axisX.y / sourceScale);
+  ay := g.point(axisY.x / sourceScale, axisY.y / sourceScale);
+  pair := m.sineCosine(angles.x);
+  co := pair.cosine;
+  si := pair.sine;
+  x := g.point(ax.x * co + ay.x * si, ax.y * co + ay.y * si);
+  y := g.point(-ax.x * si + ay.x * co, -ax.y * si + ay.y * co);
+  z := 1.0 / sourceScale;
+  error := 16.0 * ROUND * (m.abs(c.x) + m.abs(c.y) + m.abs(ax.x) + m.abs(ax.y) + m.abs(ay.x) + m.abs(ay.y) + z) * (1.0 + m.abs(angles.y));
+  weightError := 16.0 * ROUND * z * (1.0 + m.abs(angles.y));
+  first := ellipsePoint(c, x, y, 0.0, 1.0);
+  return .Ok(Ellipse {
+    c, x, y, z, angles.y, count, error, weightError, ellipseError(anchor(start, mapped(h, first.x, first.y, z)), h, error, weightError)
+  });
+}
+
+fn ellipseCurve(h: &Homography, e: Ellipse, previous: HPoint, end: HPoint, i: u32) -> Curve {
+  count := @cast<f64>(e.count);
+  a := e.sweep * (@cast<f64>(i) / count);
+  b := e.sweep * (@cast<f64>(i + 1) / count);
+  weight := m.cos((b - a) * 0.5);
+  control := ellipsePoint(e.center, e.x, e.y, (a + b) * 0.5, weight);
+  target := ellipsePoint(e.center, e.x, e.y, b, 1.0);
+  analytic := ellipseError(mapped(h, target.x, target.y, e.z), h, e.error, e.weightError);
+  next := i + 1 == e.count ? anchor(end, analytic) : analytic;
+  middle := ellipseError(mapped(h, control.x, control.y, e.z * weight), h, e.error, e.weightError);
+  return quadratic(previous, middle, next);
+}
+fn arc(h: &Homography, sourceScale: f64, start: HPoint, center: Point, axisX: Point, axisY: Point, angles: Point,
+    end: HPoint, clip: Rect, planes: &[HalfPlane], tolerance: f64, work: &mut Work,
+    out: &mut Vec<HPoint>) -> Result<bool, GeometryError> {
+  ellipse := try ellipseSetup(h, sourceScale, start, center, axisX, axisY, angles);
+  previous := ellipse.first;
+  i: u32 = 0;
+  while (i < ellipse.count) {
+    q := ellipseCurve(h, ellipse, previous, end, i);
+    try flatten(q, clip, planes, tolerance, 0, work, out);
+    previous = q.d;
+    i++;
+  }
+  return .Ok(true);
+}
+
+// The packed stream is common to fill and unclipped bounds. Arc angle
+// pairs must be finite but are dimensionless and do not affect the scale.
+fn pathScale(verbs: &[u8], points: &[Point]) -> Result<f64, GeometryError> {
+  scale: f64 = 1.0;
+  p: usize = 0;
+  for (i: usize = 0; i < verbs.len; i++) {
+    v := verbs[i];
+    n: usize = 0;
+    if (v == MOVE || v == LINE) n = 1;
+    else if (v == QUAD) n = 2;
+    else if (v == CUBIC) n = 3;
+    else if (v == ARC) n = 5;
+    else if (v != CLOSE) return .Err(.InvalidInput);
+    if (n > points.len - p) return .Err(.InvalidInput);
+    for (k: usize = 0; k < n; k++) {
+      q := points[p + k];
+      if (!g.isFinitePoint(q)) return .Err(.InvalidInput);
+      if (v != ARC || k != 3) scale = max3(scale, m.abs(q.x), m.abs(q.y));
+    }
+    p += n;
+  }
+  if (p != points.len) return .Err(.InvalidInput);
+  return .Ok(scale);
+}
+
+fn fillImpl(alloc: AllocRef, path: &VectorPath, transform: &Homography, clip: Rect, planes: &[HalfPlane],
+    tolerance: f64, lines: &mut Vec<Line>) -> Result<bool, GeometryError> {
+  if (!transform.isFinite() || !f64IsFinite(tolerance) || tolerance <= 0.0 || !g.isValidRect(clip)) {
+    return .Err(.InvalidInput);
+  }
+  if (tolerance * 0.5 == 0.0) {
+    return .Err(.AccuracyLimit);
+  }
+  verbs := path.verbList();
+  points := path.pointList();
+  sourceScale := try pathScale(verbs, points);
+  p: usize = 0;
+  i: usize = 0;
+  if (clip.xMin == clip.xMax || clip.yMin == clip.yMax || verbs.len == 0) {
+    return .Ok(true);
+  }
+  planeIndex: usize = 0;
+  while (planeIndex < planes.len) {
+    p := planes[planeIndex];
+    if (p.x == 0.0 && p.y == 0.0 && p.w < 0.0) {
+      // W <= 0 has empty intersection with the visible W > 0 halfspace.
+      return .Ok(true);
+    }
+    planeIndex++;
+  }
+  matrixScale := magnitude(transform);
+  if (matrixScale == 0.0) {
+    return .Ok(true);
+  }
+  h := divided(transform, matrixScale);
+  if (lost(transform, &h)) {
+    return .Err(.NumericLimit);
+  }
+  if (h.wx == 0.0 && h.wy == 0.0 && h.ww <= 0.0) {
+    return .Ok(true);
+  }
+  a := Vec<HPoint>.new(alloc);
+  b := Vec<HPoint>.new(alloc);
+  current := point(&h, g.point(0.0, 0.0), sourceScale);
+  start := current;
+  work := Work { 0 };
+
+  while (i < verbs.len) {
+    v := verbs[i];
+    if (v == MOVE) {
+      try finish(&mut a, &mut b, clip, planes, tolerance, &mut work, lines);
+      current = point(&h, points[p], sourceScale);
+      start = current;
+      try append(&mut a, current);
+      p++;
+    } else if (v == CLOSE) {
+      try finish(&mut a, &mut b, clip, planes, tolerance, &mut work, lines);
+      current = start;
+    } else {
+      if (a.len() == 0) {
+        try append(&mut a, current);
+      }
+      if (v == LINE) {
+        current = point(&h, points[p], sourceScale);
+        try append(&mut a, current);
+        p++;
+      } else if (v == QUAD) {
+        control := point(&h, points[p], sourceScale);
+        end := point(&h, points[p + 1], sourceScale);
+        try flatten(quadratic(current, control, end), clip, planes, tolerance, 0, &mut work, &mut a);
+        current = end;
+        p = p + 2;
+      } else if (v == CUBIC) {
+        control1 := point(&h, points[p], sourceScale);
+        control2 := point(&h, points[p + 1], sourceScale);
+        end := point(&h, points[p + 2], sourceScale);
+        try flatten(Curve { current, control1, control2, end }, clip, planes, tolerance, 0, &mut work, &mut a);
+        current = end;
+        p = p + 3;
+      } else if (v == ARC) {
+        end := point(&h, points[p + 4], sourceScale);
+        try arc(&h, sourceScale, current, points[p], points[p + 1], points[p + 2], points[p + 3], end, clip, planes, tolerance, &mut work, &mut a);
+        current = end;
+        p = p + 5;
+      }
+    }
+    i++;
+  }
+  try finish(&mut a, &mut b, clip, planes, tolerance, &mut work, lines);
+  return .Ok(true);
+}
+
+// Restore any boundaries supplied by the caller on failure. A partially
+// appended contour could produce a different winding if used for rasterization.
+fn appendFill(alloc: AllocRef, path: &VectorPath, transform: &Homography,
+  clip: Rect, planes: &[HalfPlane], tolerance: f64, lines: &mut Vec<Line>) -> Result<bool, GeometryError> {
+  start := lines.len();
+  if let .Err(error) = fillImpl(alloc, path, transform, clip, planes, tolerance, lines) {
+    lines.truncate(start);
+    return .Err(error);
+  }
+  return .Ok(true);
+}
+
+/// Append closed boundaries clipped in homogeneous coordinates. The error
+/// budget covers projection, curve subdivision and conversion to f32. A fill
+/// permits up to 2^20 work items, 2^20 scratch vertices and depth 48.
+/// A zero-area viewport is empty. Errors leave existing lines unchanged.
+pub fn fill(alloc: AllocRef, path: &VectorPath, transform: &Homography, clip: Rect, tolerance: f64,
+    lines: &mut Vec<Line>) -> Result<bool, GeometryError> {
+  empty: [1]HalfPlane = {};
+  return appendFill(alloc, path, transform, clip, empty[..0], tolerance, lines);
+}
+
+/// Clip entire contours against nested visibility planes, preserving winding.
+/// Input planes are normalized once using positive scales.
+/// The ordinary fill entry point adds no allocation for an empty plane chain.
+pub fn fillWithPlanes(alloc: AllocRef, path: &VectorPath, transform: &Homography, clip: Rect,
+    planes: &[HalfPlane], tolerance: f64, lines: &mut Vec<Line>) -> Result<bool, GeometryError> {
+  if (planes.len > MAX_VERTICES) {
+    return .Err(.AccuracyLimit);
+  }
+  normalized := Vec<HalfPlane>.new(alloc);
+  i: usize = 0;
+  while (i < planes.len) {
+    p := planes[i];
+    if (!f64IsFinite(p.x) || !f64IsFinite(p.y) || !f64IsFinite(p.w)) {
+      return .Err(.InvalidInput);
+    }
+    s := max3(m.abs(p.x), m.abs(p.y), m.abs(p.w));
+    if (s > 0.0) {
+      q := HalfPlane { p.x / s, p.y / s, p.w / s };
+      if ((p.x != 0.0 && q.x == 0.0) || (p.y != 0.0 && q.y == 0.0) || (p.w != 0.0 && q.w == 0.0)) {
+        return .Err(.NumericLimit);
+      }
+      if (q.x != 0.0 || q.y != 0.0 || q.w < 0.0) {
+        if let .Err(_) = normalized.push(q) { return .Err(.Allocation); }
+      }
+    }
+    i++;
+  }
+  return appendFill(alloc, path, transform, clip, normalized.asSlice(), tolerance, lines);
+}
+
+fn upperAdd(a: f64, b: f64) -> f64 {
+  return (a + b) * (1.0 + ROUND) + TINY;
+}
+
+fn upperMul(a: f64, b: f64) -> f64 {
+  return (a * b)*(1.0 + ROUND) + TINY;
+}
+
+/// Certified source-to-target Lipschitz bound on the positive-w preimage of a
+/// tolerance-expanded viewport. This does not need a source stroke envelope.
+///
+/// For N = H/maxAbs(H), adj(N)'s last row c satisfies
+/// w * (c.x*u + c.y*v + c.w) = det(N). Consequently 1/w is at most
+/// (|c.x|*U + |c.y|*V + |c.w|)/|det(N)|. Each Jacobian entry is
+/// (N.ij - target.i*N.wj)/w. Its entrywise absolute sum bounds its spectral norm.
+/// These identities hold throughout the visible preimage, even when the source
+/// outline crosses the eye plane. No positive epsilon-w is introduced.
+///
+/// Normalized entries have absolute division error at most
+/// 2^-52 (also covering subnormals). Cofactor error is below 16*2^-52 and
+/// the six determinant products and additions have error < 128*2^-52.
+/// ROUND = 32*2^-52, so the guards below exceed these bounds, including the
+/// rounding of the guards themselves. Nonnegative sums/products are inflated
+/// by ROUND and TINY after each operation. A failed determinant certificate is
+/// reported as NumericLimit.
+pub fn strokeScale(h: &Homography, clip: Rect, tolerance: f64) -> Result<f64, GeometryError> {
+  if (!h.isFinite() || !(tolerance > 0.0) || !f64IsFinite(tolerance) || !g.isValidRect(clip)) {
+    return .Err(.InvalidInput);
+  }
+  s := magnitude(h);
+  if (!(s > 0.0)) {
+    return .Err(.NumericLimit);
+  }
+  n := divided(h, s);
+  cx := n.yx * n.wy - n.yy * n.wx;
+  cy := n.xy * n.wx - n.xx * n.wy;
+  cw := n.xx * n.yy - n.xy * n.yx;
+  det := n.xw * cx + n.yw * cy + n.ww * cw;
+  lower := (m.abs(det) - ROUND * 8.0) * (1.0 - ROUND);
+  if (!(lower > 0.0)) {
+    return .Err(.NumericLimit);
+  }
+  u := upperAdd(m.max(m.abs(clip.xMin), m.abs(clip.xMax)), tolerance);
+  v := upperAdd(m.max(m.abs(clip.yMin), m.abs(clip.yMax)), tolerance);
+  denominator := upperAdd(upperAdd(upperMul(upperAdd(m.abs(cx), ROUND), u), upperMul(upperAdd(m.abs(cy), ROUND), v)), upperAdd(m.abs(cw), ROUND));
+  rowX := upperAdd(upperAdd(m.abs(n.xx), ROUND), upperAdd(m.abs(n.xy), ROUND));
+  rowY := upperAdd(upperAdd(m.abs(n.yx), ROUND), upperAdd(m.abs(n.yy), ROUND));
+  rowW := upperAdd(upperAdd(m.abs(n.wx), ROUND), upperAdd(m.abs(n.wy), ROUND));
+  numerator := upperAdd(upperAdd(rowX, rowY), upperMul(upperAdd(u, v), rowW));
+  reciprocalW := (denominator / lower) * (1.0 + ROUND) + TINY;
+  scale := upperMul(numerator, reciprocalW);
+  if (!(scale > 0.0) || !f64IsFinite(scale)) {
+    return .Err(.NumericLimit);
+  }
+
+  // A source error <= tolerance/scale cannot cross the expanded preimage's
+  // boundary from the viewport. The image would first have to travel tolerance.
+  // Existing source stroking uses only a fraction of that budget. This argument
+  // applies in both directions, including an approximant initially behind w=0.
+  return .Ok(scale);
+}
+
+/// Unclipped positive-w source-geometry bounds (SVG 2 §8.10 / CSS Transforms 2).
+/// Each successful face is conservative and at most tolerance outside the true
+/// face. Empty means no drawable visible segment, not a zero-area rectangle.
+pub struct Bounds {
+  pub empty: bool,
+  pub bounds: Rect,
+}
+
+fn boundsCurve(q: Curve, tolerance: f64, depth: u32, work: &mut Work, out: &mut Bounds) -> Result<bool,
+    GeometryError> {
+  if (work.visits >= MAX_WORK || depth >= MAX_DEPTH) {
+    return .Err(.AccuracyLimit);
+  }
+  work.visits++;
+  if (q.a.w < -q.a.ew && q.b.w < -q.b.ew && q.c.w < -q.c.ew && q.d.w < -q.d.ew) {
+    return .Ok(true);
+  }
+  if ((q.a.w > q.a.ew && q.d.w < -q.d.ew) || (q.d.w > q.d.ew && q.a.w < -q.a.ew)) {
+    // A continuous denominator changes sign. There is no finite unclipped
+    // bound in the general case. Do not substitute a viewport-clipped box.
+    return .Err(.NumericLimit);
+  }
+  if (q.a.w > q.a.ew && q.b.w > q.b.ew && q.c.w > q.c.ew && q.d.w > q.d.ew) {
+    a := projected(q.a);
+    b := projected(q.b);
+    c := projected(q.c);
+    d := projected(q.d);
+    error := m.max(m.max(projectionError(q.a, a), projectionError(q.b, b)), m.max(projectionError(q.c, c), projectionError(q.d, d)));
+    deviation := m.max(chordDistance(b, a, d), chordDistance(c, a, d));
+    if (error + deviation <= tolerance * 0.25) {
+      // Positive rational hull is within deviation of the endpoint chord.
+      // Half a tolerance covers that plus projection and rounding errors.
+      // Each face stays within one tolerance of an actual endpoint.
+      pad := tolerance * 0.5;
+      box := Rect {
+        m.min(a.x, d.x) - pad, m.min(a.y, d.y) - pad, m.max(a.x, d.x) + pad, m.max(a.y, d.y) + pad
+      };
+      if (!g.isFinitePoint(g.point(box.xMin, box.yMin)) || !g.isFinitePoint(g.point(box.xMax, box.yMax))) {
+        return .Err(.NumericLimit);
+      }
+      if (out.empty) {
+        out.bounds = box;
+        out.empty = false;
+      } else {
+        out.bounds.xMin = m.min(out.bounds.xMin, box.xMin);
+        out.bounds.yMin = m.min(out.bounds.yMin, box.yMin);
+        out.bounds.xMax = m.max(out.bounds.xMax, box.xMax);
+        out.bounds.yMax = m.max(out.bounds.yMax, box.yMax);
+      }
+      return .Ok(true);
+    }
+  }
+  ab := mix(q.a, q.b, 0.5);
+  bc := mix(q.b, q.c, 0.5);
+  cd := mix(q.c, q.d, 0.5);
+  abc := mix(ab, bc, 0.5);
+  bcd := mix(bc, cd, 0.5);
+  middle := mix(abc, bcd, 0.5);
+  try boundsCurve(Curve { q.a, ab, abc, middle }, tolerance, depth + 1, work, out);
+  try boundsCurve(Curve { middle, bcd, cd, q.d }, tolerance, depth + 1, work, out);
+  return .Ok(true);
+}
+
+/// Bounds actual rational curves in f64 without viewport clipping or f32 lines.
+/// Positioned degenerate LINE/QUAD/CUBIC/ARC segments are retained. MOVE alone
+/// is empty. Entirely negative-w geometry is empty. Eye-plane singularities,
+/// insufficient arithmetic precision, depth 48 or 2^20 visits fail explicitly.
+/// No allocation is needed, including for exact rational elliptical arcs.
+pub fn bounds(path: &VectorPath, transform: &Homography, tolerance: f64) -> Result<Bounds, GeometryError> {
+  if (!transform.isFinite() || !(tolerance > 0.0) || !f64IsFinite(tolerance)) {
+    return .Err(.InvalidInput);
+  }
+  if (tolerance * 0.25 == 0.0) {
+    return .Err(.AccuracyLimit);
+  }
+  result := Bounds { true, g.rectAt(0.0, 0.0, 0.0, 0.0) };
+  verbs := path.verbList();
+  points := path.pointList();
+  sourceScale := try pathScale(verbs, points);
+  p: usize = 0;
+  i: usize = 0;
+  matrixScale := magnitude(transform);
+  if (matrixScale == 0.0 || verbs.len == 0) {
+    return .Ok(result);
+  }
+  h := divided(transform, matrixScale);
+  if (lost(transform, &h)) {
+    return .Err(.NumericLimit);
+  }
+  if (h.wx == 0.0 && h.wy == 0.0 && h.ww <= 0.0) {
+    return .Ok(result);
+  }
+  current := point(&h, g.point(0.0, 0.0), sourceScale);
+  start := current;
+  drawn := false;
+  work := Work { 0 };
+
+  while (i < verbs.len) {
+    v := verbs[i];
+    if (v == MOVE) {
+      current = point(&h, points[p], sourceScale);
+      start = current;
+      drawn = false;
+      p++;
+    } else if (v == CLOSE) {
+      if (drawn) {
+        try boundsCurve(Curve { current, current, start, start }, tolerance, 0, &mut work, &mut result);
+      }
+      current = start;
+    } else {
+      if (v == LINE) {
+        end := point(&h, points[p], sourceScale);
+        try boundsCurve(Curve { current, current, end, end }, tolerance, 0, &mut work, &mut result);
+        current = end;
+        p++;
+      } else if (v == QUAD) {
+        control := point(&h, points[p], sourceScale);
+        end := point(&h, points[p + 1], sourceScale);
+        try boundsCurve(quadratic(current, control, end), tolerance, 0, &mut work, &mut result);
+        current = end;
+        p = p + 2;
+      } else if (v == CUBIC) {
+        b := point(&h, points[p], sourceScale);
+        c := point(&h, points[p + 1], sourceScale);
+        end := point(&h, points[p + 2], sourceScale);
+        try boundsCurve(Curve { current, b, c, end }, tolerance, 0, &mut work, &mut result);
+        current = end;
+        p = p + 3;
+      } else if (v == ARC) {
+        end := point(&h, points[p + 4], sourceScale);
+        e := try ellipseSetup(&h, sourceScale, current, points[p], points[p + 1], points[p + 2], points[p + 3]);
+        previous := e.first;
+        j: u32 = 0;
+        while (j < e.count) {
+          q := ellipseCurve(&h, e, previous, end, j);
+          try boundsCurve(q, tolerance, 0, &mut work, &mut result);
+          previous = q.d;
+          j++;
+        }
+        current = end;
+        p = p + 5;
+      }
+      drawn = true;
+    }
+    i++;
+  }
+  return .Ok(result);
+}
+
+/// Conservative bounds for a stroke outline and its source approximation error.
+/// `uncertain` requests source refinement. Empty means every contour is behind.
+pub struct StrokeRegion {
+  pub empty: bool,
+  pub uncertain: bool,
+  pub scale: f64,
+}
+
+struct ContourRegion {
+  active: bool,
+  lower: f64,
+  upper: f64,
+  x: f64,
+  y: f64,
+  positive: bool,
+  negative: bool,
+}
+
+fn emptyContourRegion() -> ContourRegion {
+  return ContourRegion { false, 0.0, 0.0, 0.0, 0.0, false, false };
+}
+
+fn finishStrokeRegion(c: &ContourRegion, h: &Homography, result: &mut StrokeRegion) -> Result<bool,
+    GeometryError> {
+  if (!c.active) {
+    return .Ok(true);
+  }
+  if (c.positive && c.negative) {
+    // The corresponding true connected contour also has both signs. Its
+    // positive-w image has no certifiable finite, unclipped reference box.
+    return .Err(.NumericLimit);
+  }
+  if (c.upper < 0.0) {
+    return .Ok(true);
+  }
+  if (!(c.lower > 0.0)) {
+    result.uncertain = true;
+    return .Ok(true);
+  }
+  u := (c.x / c.lower) * (1.0 + ROUND) + TINY;
+  v := (c.y / c.lower) * (1.0 + ROUND) + TINY;
+  rowX := upperAdd(m.abs(h.xx), m.abs(h.xy));
+  rowY := upperAdd(m.abs(h.yx), m.abs(h.yy));
+  rowW := upperAdd(m.abs(h.wx), m.abs(h.wy));
+  numerator := upperAdd(upperAdd(rowX, rowY), upperMul(upperAdd(u, v), rowW));
+  scale := (numerator / c.lower) * (1.0 + ROUND) + TINY;
+  if (!f64IsFinite(scale) || !(scale > 0.0)) {
+    return .Err(.NumericLimit);
+  }
+  result.empty = false;
+  result.scale = m.max(result.scale, scale);
+  return .Ok(true);
+}
+
+/// Certifies each connected source-outline contour separately, not its AABB.
+/// The 2*sourceError tube covers both the exact source stroke and its polygon.
+/// Affine homogeneous coordinates attain extrema on polygon vertices. Their
+/// interval bounds plus the tube's row-norm margin therefore cover whole edges.
+/// Positive and negative disconnected contours may coexist. Uncertain eye-plane
+/// proximity requests refinement. A certified crossing returns NumericLimit.
+/// This accepts only the MOVE/LINE/CLOSE outlines emitted by Stroker.
+pub fn strokeRegion(outline: &VectorPath, transform: &Homography, sourceError: f64) -> Result<StrokeRegion,
+    GeometryError> {
+  if (!transform.isFinite() || !(sourceError > 0.0) || !f64IsFinite(sourceError)) {
+    return .Err(.InvalidInput);
+  }
+  result := StrokeRegion { true, false, 0.0 };
+  matrixScale := magnitude(transform);
+  if (matrixScale == 0.0) {
+    return .Ok(result);
+  }
+  h := divided(transform, matrixScale);
+  if (lost(transform, &h)) {
+    return .Err(.NumericLimit);
+  }
+  radius := upperMul(2.0, sourceError);
+  rowX := upperAdd(m.abs(h.xx), m.abs(h.xy));
+  rowY := upperAdd(m.abs(h.yx), m.abs(h.yy));
+  rowW := upperAdd(m.abs(h.wx), m.abs(h.wy));
+  marginX := upperMul(radius, rowX);
+  marginY := upperMul(radius, rowY);
+  marginW := upperMul(radius, rowW);
+  verbs := outline.verbList();
+  points := outline.pointList();
+  p: usize = 0;
+  i: usize = 0;
+  contour := emptyContourRegion();
+  while (i < verbs.len) {
+    v := verbs[i];
+    if (v == MOVE || v == CLOSE) {
+      try finishStrokeRegion(&contour, &h, &mut result);
+      contour = emptyContourRegion();
+    }
+    if (v == MOVE || v == LINE) {
+      if (p >= points.len || !g.isFinitePoint(points[p])) {
+        return .Err(.InvalidInput);
+      }
+      q := mapped(&h, points[p].x, points[p].y, 1.0);
+      ew := upperAdd(q.ew, marginW);
+      round := upperMul(upperAdd(m.abs(q.w), ew), ROUND);
+      lower := q.w - ew - round - TINY;
+      upper := q.w + ew + round + TINY;
+      x := upperAdd(upperAdd(m.abs(q.x), q.ex), marginX);
+      y := upperAdd(upperAdd(m.abs(q.y), q.ey), marginY);
+      if (!f64IsFinite(lower) || !f64IsFinite(upper) || !f64IsFinite(x) || !f64IsFinite(y)) {
+        return .Err(.NumericLimit);
+      }
+      if (!contour.active) {
+        contour.lower = lower;
+        contour.upper = upper;
+        contour.active = true;
+      } else {
+        contour.lower = m.min(contour.lower, lower);
+        contour.upper = m.max(contour.upper, upper);
+      }
+      contour.x = m.max(contour.x, x);
+      contour.y = m.max(contour.y, y);
+      contour.positive = contour.positive || lower > 0.0;
+      contour.negative = contour.negative || upper < 0.0;
+      p++;
+    } else if (v != CLOSE) {
+      return .Err(.InvalidInput);
+    }
+    i++;
+  }
+  if (p != points.len) {
+    return .Err(.InvalidInput);
+  }
+  try finishStrokeRegion(&contour, &h, &mut result);
+  return .Ok(result);
+}

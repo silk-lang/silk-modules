@@ -1,0 +1,227 @@
+// JPEG marker framing and metadata, adapted from graphics-codec.
+import std.encoding.endian { readU16Be, readU16Le, readU32Be, readU32Le }
+import std.text
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+pub enum JpegError { InvalidData, Unsupported, TooLarge, OutOfMemory }
+
+pub owned struct Metadata {
+  pub orientation: u8,
+  pub iccProfile: Vec<u8>,
+}
+
+impl Metadata {
+  pub fn profile(self: &Self) -> &[u8] { return self.iccProfile.asSlice(); }
+}
+
+pub struct Component {
+  pub id: u8,
+  pub horizontal: u8,
+  pub vertical: u8,
+  pub quantization: u8,
+}
+
+pub struct Header {
+  pub width: usize,
+  pub height: usize,
+  pub progressive: bool,
+  pub components: [4]Component,
+  pub componentCount: usize,
+  pub scanOffset: usize,
+  pub orientation: u8,
+  pub jfif: bool,
+  pub adobeTransform: Option<u8>,
+}
+
+fn word(bytes: &[u8], at: usize, little: bool) -> u16 {
+  return little ? readU16Le(bytes, at) : readU16Be(bytes, at);
+}
+
+fn integer(bytes: &[u8], at: usize, little: bool) -> u32 {
+  return little ? readU32Le(bytes, at) : readU32Be(bytes, at);
+}
+
+// Only the IFD0 orientation entry is needed. Ignore unrelated TIFF pointers.
+fn orientation(tiff: &[u8]) -> u8 {
+  if (tiff.len < 8) return 1;
+  little := tiff[0] == 'I' && tiff[1] == 'I';
+  if (!little && (tiff[0] != 'M' || tiff[1] != 'M')) return 1;
+  if (word(tiff, 2, little) != 42) return 1;
+  offset := @cast<usize>(integer(tiff, 4, little));
+  if (offset > tiff.len - 2) return 1;
+  count := @cast<usize>(word(tiff, offset, little));
+  if (count > (tiff.len - offset - 2) / 12) return 1;
+  for (i: usize = 0; i < count; i++) {
+    pos := offset + 2 + i * 12;
+    if (word(tiff, pos, little) != 274 || word(tiff, pos + 2, little) != 3
+        || integer(tiff, pos + 4, little) != 1) continue;
+    value := word(tiff, pos + 8, little);
+    if (value >= 1 && value <= 8) return @cast<u8>(value);
+    return 1;
+  }
+  return 1;
+}
+
+fn frame(h: &mut Header, p: &[u8]) -> bool {
+  h.height = readU16Be(p, 1);
+  h.width = readU16Be(p, 3);
+  h.componentCount = p[5];
+  if (h.height == 0 || h.width == 0 || p.len != 6 + h.componentCount * 3) return false;
+  blocks: usize = 0;
+  for (i: usize = 0; i < h.componentCount; i++) {
+    pos := 6 + i * 3;
+    x := p[pos + 1] >> 4;
+    y := p[pos + 1] & 15;
+    if (x == 0 || x > 4 || y == 0 || y > 4 || p[pos + 2] > 3) return false;
+    for (j: usize = 0; j < i; j++) if (h.components[j].id == p[pos]) return false;
+    blocks += @cast<usize>(x) * y;
+    part: Component = { p[pos], @cast<u8>(x), @cast<u8>(y), p[pos + 2] };
+    h.components[i] = part;
+  }
+  return blocks <= 10;
+}
+
+fn scan(h: &Header, p: &[u8]) -> bool {
+  if (p.len < 4 || p[0] == 0 || p[0] > h.componentCount || p.len != @cast<usize>(p[0]) * 2 + 4) return false;
+  seen: u32 = 0;
+  for (i: usize = 0; i < p[0]; i++) {
+    selector := p[i * 2 + 2];
+    if ((selector & 0xcc) != 0) return false;
+    j: usize = 0;
+    while (j < h.componentCount && p[i * 2 + 1] != h.components[j].id) j++;
+    if (j == h.componentCount || (seen & (1u32 << j)) != 0) return false;
+    seen |= 1u32 << j;
+  }
+  return true;
+}
+
+struct Markers {
+  at: usize,
+  marker: u8,
+  entropy: bool,
+  start: usize,
+}
+impl Markers {
+  fn next(self: &mut Self, bytes: &[u8]) -> bool {
+    while (self.at < bytes.len) {
+      if (self.entropy) {
+        while (self.at < bytes.len && bytes[self.at] != 255) self.at++;
+      }
+      if (self.at == bytes.len || bytes[self.at] != 255) return false;
+      while (self.at < bytes.len && bytes[self.at] == 255) self.at++;
+      if (self.at == bytes.len) return false;
+      m := bytes[self.at++];
+      if (self.entropy && (m == 0 || (m >= 208 && m <= 215))) continue;
+      self.marker = m;
+      self.entropy = m == 218;
+      if (m == 217) return true;
+      if (m < 2 || (m >= 208 && m <= 216) || bytes.len - self.at < 2) return false;
+      n := @cast<usize>(readU16Be(bytes, self.at));
+      if (n < 2 || n > bytes.len - self.at) return false;
+      self.start = self.at + 2;
+      self.at += n;
+      return true;
+    }
+    return false;
+  }
+}
+
+pub fn inspectChecked(bytes: &[u8]) -> Result<Header, JpegError> {
+  if (bytes.len > 268435456) return .Err(.TooLarge);
+  if (bytes.len < 2 || bytes[0] != 255 || bytes[1] != 216) return .Err(.InvalidData);
+  it: Markers = { .at = 2 };
+  h: Header = { .orientation = 1, .adobeTransform = Option<u8>.None };
+  while (it.next(bytes)) {
+    m := it.marker;
+    if (m == 217) return .Err(.InvalidData);
+    p := bytes[it.start..it.at];
+    if (m >= 192 && m <= 194) {
+      if (h.componentCount != 0 || p.len < 6) return .Err(.InvalidData);
+      if (p[0] != 8 || p[5] == 0 || p[5] > 4) return .Err(.Unsupported);
+      if (@cast<u32>(readU16Be(p, 1)) * @cast<u32>(readU16Be(p, 3)) > 67108864) return .Err(.TooLarge);
+      if (!frame(&mut h, p)) return .Err(.InvalidData);
+      h.progressive = m == 194;
+    } else if (m >= 192 && m <= 207 && m != 196 && m != 204) {
+      return .Err(.Unsupported);
+    } else if (m == 224 && text.startsWith(@cast<str>(p), "JFIF\x00")) {
+      if (p.len < 14) return .Err(.InvalidData);
+      h.jfif = true;
+    } else if (m == 225 && text.startsWith(@cast<str>(p), "Exif\x00\x00")) {
+      h.orientation = orientation(p[6..]);
+    } else if (m == 238 && text.startsWith(@cast<str>(p), "Adobe")) {
+      if (p.len < 12) return .Err(.InvalidData);
+      h.adobeTransform = .Some(p[11]);
+    } else if (m == 218) {
+      if (!scan(&h, p)) return .Err(.InvalidData);
+      h.scanOffset = it.start - 4;
+      return .Ok(h);
+    }
+  }
+  return .Err(.InvalidData);
+}
+
+// Stop at the first scan, without decoding coefficients or allocating.
+pub fn inspect(bytes: &[u8]) -> Option<Header> {
+  return match inspectChecked(bytes) { .Ok(h) => .Some(h), .Err(_) => .None };
+}
+
+// Collect split ICC chunks even when they straddle scans. The 255 segment
+// limit bounds the combined size below 16 MiB. Allocate only after validation.
+struct Profile {
+  offsets: [256]usize,
+  sizes: [256]usize,
+  total: usize,
+  count: usize,
+}
+
+fn collect(bytes: &[u8], chunks: &mut Profile) -> bool {
+  count: usize = 0;
+  found: usize = 0;
+  it: Markers = { .at = 2 };
+  while (it.next(bytes)) {
+    if (it.marker == 217) {
+      return count == found;
+    }
+    if (it.marker != 226) continue;
+    p := bytes[it.start..it.at];
+    if (!text.startsWith(@cast<str>(p), "ICC_PROFILE\x00")) continue;
+    if (p.len < 14) return false;
+    index := @cast<usize>(p[12]);
+    if (index == 0 || index > p[13] || (count != 0 && count != p[13]) || chunks.offsets[index] != 0) return false;
+    count = p[13];
+    chunks.count = count;
+    found++;
+    chunks.offsets[index] = it.start + 14;
+    chunks.sizes[index] = p.len - 14;
+    chunks.total += chunks.sizes[index];
+  }
+  return false;
+}
+
+fn writeProfile(bytes: &[u8], chunks: &Profile, out: &mut [u8]) {
+  pos: usize = 0;
+  for (i: usize = 1; i <= chunks.count; i++) {
+    for (j: usize = 0; j < chunks.sizes[i]; j++) out[pos++] = bytes[chunks.offsets[i] + j];
+  }
+}
+
+pub fn readProfile(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+  if (match inspect(bytes) { .None => true, .Some(_) => false }) return .None;
+  chunks: Profile = {};
+  if (!collect(bytes, &mut chunks) || chunks.total > out.len) return .None;
+  writeProfile(bytes, &chunks, out);
+  return .Some(chunks.total);
+}
+
+pub fn read(a: AllocRef, bytes: &[u8]) -> Result<Metadata, JpegError> {
+  h := try inspectChecked(bytes);
+  chunks: Profile = {};
+  if (!collect(bytes, &mut chunks)) return .Err(.InvalidData);
+  profile := match Vec<u8>.zeroed(a, chunks.total) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  writeProfile(bytes, &chunks, profile.asMutSlice());
+  meta: Metadata = { h.orientation, profile };
+  return .Ok(meta);
+}

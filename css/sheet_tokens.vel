@@ -1,0 +1,149 @@
+// Token tags are in the same order as css_lexer.Kind. Text is relocated
+// into the caller's arena. Source spans stay empty, including punctuation.
+import css.sheet_binary { Writer, Reader, DecodeError }
+import css_lexer { TokenBuffer, Token, Span, Limits, Kind }
+import std.mem.layout { AllocError }
+import std.mem { AllocRef }
+import std.collections { ByteBuf, Vec }
+
+fn hasText(kind: Kind) -> bool {
+  return kind == .Ident || kind == .Function || kind == .AtKeyword || kind == .Url || kind == .Hash || kind == .String;
+}
+
+pub fn encode(w: &mut Writer, b: &TokenBuffer) -> Result<bool,AllocError> {
+  try w.index(b.tokens.len);
+  for (i: usize = 0; i < b.tokens.len; i++) {
+    t := &b.tokens[i];
+    try w.index(t.matching);
+    try w.byte(@cast<u8>(t.kind));
+    if (hasText(t.kind)) {
+      try w.data(b.text(t.text));
+      if (t.kind == .Hash) try w.flag(t.identifier);
+    } else if (t.kind == .Number || t.kind == .Dimension || t.kind == .Percentage) {
+      try w.number(t.value);
+      try w.flag(t.integer);
+      if (t.kind == .Dimension) try w.data(b.text(t.text));
+    } else if (t.kind == .Delim) try w.word(t.scalar);
+  }
+  return .Ok(true);
+}
+
+pub fn readText(r: &mut Reader, data: &mut [u8], used: &mut usize) -> Result<Span,DecodeError> {
+  s := try r.data();
+  start := *used;
+  if (start > data.len || data.len-start < s.len) return .Err(r.error(.Limit));
+  for (i: usize = 0; i < s.len; i++) data[start+i] = s[i];
+  *used += s.len;
+  return .Ok({start,*used});
+}
+
+pub fn decode<'a>(r: &mut Reader, limits: Limits, data: &'a mut [u8],
+                  tokens: &'a mut [Token]) -> Result<TokenBuffer<'a>,DecodeError> {
+  count := try r.count(limits.maxTokens);
+  if (count == 0) return .Err(r.error(.Invalid));
+  if (count > tokens.len || count > (r.bytes.len-r.at)/5) return .Err(r.error(.Limit));
+  end := limits.maxStorageBytes < data.len ? limits.maxStorageBytes : data.len;
+  used: usize = 0;
+  top := count;
+  depth: usize = 0;
+  maxDepth: usize = 0;
+  for (i: usize = 0; i < count; i++) {
+    link := try r.index();
+    tag := try r.byte();
+    if (link >= count || tag > @cast<u8>(Kind.Eof)) return .Err(r.error(.Invalid));
+    k := @cast<Kind>(tag);
+    if ((k == .Eof) != (i == count-1)) return .Err(r.error(.Invalid));
+    t: Token = {.matching = link, .kind = k};
+    if (hasText(k)) {
+      t.text = try readText(r,data[..end],&mut used);
+      if (k == .Hash) t.identifier = try r.flag();
+    } else if (k == .Number || k == .Dimension || k == .Percentage) {
+      t.value = try r.number();
+      t.integer = try r.flag();
+      if (k == .Dimension) t.text = try readText(r,data[..end],&mut used);
+    } else if (k == .Delim) {
+      t.scalar = try r.word();
+      if (t.scalar > 0x10ffffu32 || (t.scalar >= 0xd800u32 && t.scalar <= 0xdfffu32)) return .Err(r.error(.Invalid));
+    }
+    if (k == .Function || k == .OpenBrace || k == .OpenParen || k == .OpenSquare) {
+      if (link <= i) return .Err(r.error(.Invalid));
+      t.source.start = top;
+      top = i;
+      depth++;
+      if (depth > limits.maxDepth) return .Err(r.error(.Limit));
+      if (depth > maxDepth) maxDepth = depth;
+    } else {
+      if (link != i) return .Err(r.error(.Invalid));
+      if (depth > 0) {
+        open := tokens[top].kind;
+        closes := (k == .CloseBrace && open == .OpenBrace) || (k == .CloseSquare && open == .OpenSquare) ||
+                  (k == .CloseParen && (open == .Function || open == .OpenParen));
+        if (closes || k == .Eof) {
+          while (depth > 0) {
+            if (tokens[top].matching != i) return .Err(r.error(.Invalid));
+            parent := tokens[top].source.start;
+            tokens[top].source.start = 0;
+            top = parent;
+            depth--;
+            if (k != .Eof) break;
+          }
+        }
+      }
+    }
+    tokens[i] = t;
+  }
+  return .Ok({data[..used],0,tokens[..count],maxDepth});
+}
+
+struct Run<'a> { start: usize, buffers: &'a [TokenBuffer<'a>] }
+owned struct Data { bytes: ByteBuf, tokens: Vec<Token>, sourceLength: usize, depth: usize }
+impl Data {
+  fn view(self: &Self) -> TokenBuffer {
+    return {self.bytes.asStr(),self.sourceLength,self.tokens.asSlice(),self.depth};
+  }
+}
+pub owned struct Buffers<'a> {
+  a: AllocRef, runs: Vec<Run<'a>>, borrowed: usize, ownedData: Vec<Data>,
+}
+impl<'a> Buffers<'a> {
+  pub fn make(a: AllocRef) -> Self {
+    b: Self = {a,Vec<Run<'a>>.new(a),0,Vec<Data>.new(a)};
+    return b;
+  }
+  pub fn len(self: &Self) -> usize { return self.borrowed+self.ownedData.len(); }
+  pub fn ownedCount(self: &Self) -> usize { return self.ownedData.len(); }
+  pub fn borrow(self: &mut Self, views: &'a [TokenBuffer<'a>]) -> Result<bool,AllocError> {
+    if (views.len == 0) return .Ok(false);
+    if (!self.ownedData.isEmpty() || views.len > ~0usize -self.borrowed) return .Err(.InvalidLayout);
+    item: Run = {self.borrowed,views};
+    try self.runs.push(item);
+    self.borrowed += views.len;
+    return .Ok(true);
+  }
+  pub fn append(self: &mut Self, b: &TokenBuffer) -> Result<bool,AllocError> {
+    entry: Data = {try ByteBuf.fromStr(self.a,b.data),Vec<Token>.new(self.a),b.sourceLength,b.depth};
+    try entry.tokens.pushSlice(b.tokens);
+    return self.ownedData.push(entry);
+  }
+  pub fn one(self: &Self, index: usize) -> Option<TokenBuffer> {
+    if (index >= self.len()) return .None;
+    if (index >= self.borrowed) return .Some(self.ownedData.asSlice()[index-self.borrowed].view());
+    left: usize = 0;
+    right := self.runs.len();
+    while (right-left > 1) {
+      mid := left+(right-left)/2;
+      if (self.runs.asSlice()[mid].start <= index) left = mid;
+      else right = mid;
+    }
+    run := &self.runs.asSlice()[left];
+    return .Some(run.buffers[index-run.start]);
+  }
+  pub fn reading<'b>(self: &'b Self, storage: &'b mut [TokenBuffer<'b>]) -> Result<Buffers<'b>,AllocError> {
+    if (storage.len < self.ownedData.len()) return .Err(.Overflow);
+    b := Buffers.make(self.a);
+    for (i: usize = 0; i < self.runs.len(); i++) try b.borrow(self.runs.asSlice()[i].buffers);
+    for (i: usize = 0; i < self.ownedData.len(); i++) storage[i] = self.ownedData.asSlice()[i].view();
+    try b.borrow(storage[..self.ownedData.len()]);
+    return .Ok(b);
+  }
+}

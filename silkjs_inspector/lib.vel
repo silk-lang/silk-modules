@@ -1,0 +1,399 @@
+import silkjs { PRELUDE_VERSION }
+import modules
+import script_errors
+import std.io
+import terminal as terminal { Terminal }
+import transport { Transport }
+import std.thread { sleepMs }
+pub import bootstrap { SOURCE, MEMBERS, VM_MEMBERS }
+import silkjs as js { Value, VM, NativeCall, NativeHost, LexicalContext, SourceIndex, undefined, number, boolean }
+import std.crypto.sha2 { Sha256 }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.text { eq }
+import std.os.fs { monotonicNowNs }
+
+pub const HOST: str = "__silkInspector";
+
+pub owned struct Inspector {
+  a: AllocRef,
+  transport:Option<Transport>,
+  pub allowTransport:bool,
+  tty:Terminal,
+}
+
+impl Inspector {
+  pub fn make(a: AllocRef) -> Self { return { a,.None,false,Terminal.make() }; }
+}
+
+fn micros() -> u64 { return monotonicNowNs()/1000; }
+
+fn ident(name: str) -> bool {
+  if (name.len == 0) return false;
+  for (i: usize = 0; i<name.len; i++) {
+    c := name[i];
+    if (c == 95 || c == 36 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) continue;
+    if (i == 0 || c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+fn position(a: AllocRef, source: str, offset: usize) -> Result<js.SourceLocation,AllocError> {
+  index := try SourceIndex.build(a,source);
+  return match index.locateBoth(offset) { .Some(p) => .Ok(p.ecma), .None => .Err(.InvalidLayout), };
+}
+
+// A deadline is borrowed for exactly one synchronous script. Preserve
+// the enclosing worker service so termination and profiling still work.
+struct Deadline {
+  end: u64,
+  elapsed: bool,
+  sigint: bool,
+  flush: bool,
+  stopped: bool,
+  wait:js.WaitInterrupt,
+  context: usize,
+  service: *fn(usize,&mut VM) -> bool,
+  cancel: *fn(usize,&VM) -> bool,
+}
+
+fn stop(d:&mut Deadline)->bool{
+  if(d.sigint && terminal.take(true)){d.stopped=true;return true;}
+  if(monotonicNowNs()<d.end)return false;
+  d.elapsed=true;
+  return true;
+}
+fn pollWait(ptr:*void)->bool{
+  unsafe{
+    d:=@cast<*Deadline>(ptr);
+    if(stop(&mut *d))return true;
+    return (*d).wait.fnPtr!=nullptr && (*d).wait.fnPtr((*d).wait.opaque);
+  }
+}
+fn pollDeadline(context: usize, vm: &mut VM) -> bool {
+
+  unsafe {
+    d := @cast<*Deadline>(context);
+    if((*d).flush && vm.output().len>0){io.print(vm.output());vm.clearOutput();}
+    if(stop(&mut *d))return true;
+    if (((*d).service != nullptr && (*d).service((*d).context,vm)) ||
+        ((*d).cancel != nullptr && (*d).cancel((*d).context,vm))) return true;
+    return false;
+  }
+}
+
+impl Inspector {
+  fn timed(self: &mut Self, vm: &mut VM, callback: Value, timeout: Value, sigint: bool) -> Result<Value,AllocError> {
+    if ((!sigint || timeout.tag!=.Undefined) && (timeout.tag != .Number || !(timeout.number >= 1 && timeout.number <= 4294967295.0))) {
+      error := try vm.formatError("RangeError","Invalid script timeout",true);
+      return .Ok(vm.raise(error));
+    }
+    end:=timeout.tag==.Undefined ? ~0u64 : monotonicNowNs()+@cast<u64>(timeout.number)*1000000;
+    d: Deadline = { end, false, sigint,self.allowTransport, false, vm.atomics.waitInterrupt(),vm.interruptContext,vm.service,vm.interrupt };
+    if(sigint)terminal.enter(true);
+    unsafe{vm.atomics.setInterrupt(&pollWait,@cast<*void>(&mut d));}
+    after := vm.interruptAfter;
+    vm.interruptContext = unsafe { @cast<usize>(@cast<*Deadline>(&mut d)) };
+    vm.interrupt = nullptr;
+    vm.service = pollDeadline;
+    vm.interruptAfter = vm.steps;
+    empty: [1]Value = {};
+    result := vm.callbackScoped(HOST,self,callback,empty[..0]);
+    if(sigint)terminal.leave(true);
+    unsafe {vm.atomics.setInterrupt(d.wait.fnPtr,d.wait.opaque);}
+    vm.interruptContext = d.context;
+    vm.interrupt = d.cancel;
+    vm.service = d.service;
+    vm.interruptAfter = after;
+    if ((!d.elapsed && !d.stopped) || vm.fault != .Terminated) return result;
+    vm.setUncatchable(false);
+    vm.fault = .None;
+    error := try vm.formatError("Error",d.stopped ? "Script execution was interrupted by SIGINT" : "Script execution timed out",true);
+    code := try vm.string(d.stopped ? "ERR_SCRIPT_EXECUTION_INTERRUPTED" : "ERR_SCRIPT_EXECUTION_TIMEOUT");
+    try vm.setField(error,"code",code);
+    return .Ok(vm.raise(error));
+  }
+}
+
+fn signalService(context:usize,vm:&mut VM)->bool{
+  if(vm.output().len!=0){io.print(vm.output());vm.clearOutput();}
+  if(context!=2 || !terminal.take(false))return false;
+  vm.interruptedBySignal=true;
+  io.eprint("KEYBOARD_INTERRUPT: Script execution was interrupted by `SIGINT`");
+  if let .Ok(stack)=vm.sourceTrace(){io.eprint(stack.asStr());}
+  io.eprintln("");
+  return true;
+}
+impl NativeHost for Inspector {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
+    command := args.arg(vm,0);
+    data := args.arg(vm,1);
+    param := args.arg(vm,2);
+    op := vm.asText(command);
+    if(op=="stackSetup"){
+      setter:=args.arg(vm,3);
+      return .Ok(boolean(try vm.installStack(data,param,setter)));
+    }
+    if(op=="stackRecord")return .Ok(vm.stackData(data));
+    if(op=="capture"){
+      limit:=args.arg(vm,3);
+      depth:usize=js.NO_NODE;
+      try vm.captureFrames(data,param,limit,depth);
+      return .Ok(undefined());
+    }
+    if(op=="stackFrame"){
+      offset:=args.arg(vm,3);
+      return vm.frameLocation(data,param,offset);
+    }
+    if(op=="importer"){
+      vm.scriptImport=data;
+      return .Ok(undefined());
+    }
+    if(op=="namespace")return .Ok(boolean(vm.moduleObject(data)));
+    if(op=="module"){
+      if(data.tag!=.String || param.tag!=.String)return .Ok(undefined());
+      source:=try ByteBuf.fromStr(self.a,vm.asText(data));
+      parsed:=match js.parse(self.a,source.asStr(),LexicalContext.moduleSource()){
+        .Ok(p)=>p,.Err(_)=>{return .Ok(undefined());},
+      };
+      return modules.describe(self.a,vm,&parsed,param);
+    }
+    if(op=="scope"){
+      prior:=vm.scriptScope;
+      vm.scriptScope=data;
+      return .Ok(prior);
+    }
+    if(op=="callSites"){
+      if(data.tag!=.Number || !(data.number>0 && data.number<=200))return .Ok(undefined());
+      return vm.callSites(@cast<usize>(data.number));
+    }
+    if(op=="cacheText"){
+      n:=vm.byteLength(data);
+      if(!vm.isView(data) || n==0 || n>128)return .Ok(undefined());
+      buf:[128]u8={};
+      if(vm.isShared(data)){
+        for(i:usize=0;i<n;i++)buf[i]=@cast<u8>(unsafe{vm.sharedRead(data,i,1)});
+      }else{
+        bytes:=vm.bytes(data);
+        if(bytes.len!=n)return .Ok(undefined());
+        for(i:usize=0;i<n;i++)buf[i]=bytes[i];
+      }
+      for(i:usize=0;i<n;i++)if(buf[i]<32 || buf[i]>126)return .Ok(undefined());
+      return vm.string(buf[..n]);
+    }
+    if(op=="open"){
+      if(!self.allowTransport)return .Ok(undefined());
+      if let .Some(_)=&self.transport{return .Ok(undefined());}
+      if(data.tag!=.String || !(param.number>=0 && param.number<=65535))return .Ok(undefined());
+      self.transport=try Transport.start(vm.asText(data),@cast<u16>(param.number));
+      if let .Some(t)=&self.transport{
+        io.eprint("Debugger listening on ");
+        io.eprintln(t.url.asStr());
+        return vm.string(t.url.asStr());
+      }
+      return .Ok(undefined());
+    }
+    if(op=="close"){self.transport=.None;return .Ok(undefined());}
+    if(op=="receive"){
+      if let .Some(t)=&self.transport{return t.receive(vm);}
+      return .Ok(undefined());
+    }
+    if(op=="wait"){sleepMs(1);return .Ok(undefined());}
+    if(op=="send"){
+      if let .Some(t)=&self.transport{
+        if(data.number>=1 && data.number<4294967295.0)return t.send(@cast<usize>(data.number),vm.asText(param));
+      }
+      return .Ok(boolean(false));
+    }
+    if(op=="tty" && self.allowTransport){
+      action:=data;
+      return self.tty.dispatch(vm,action);
+    }
+    if(op=="signal" && self.allowTransport){
+      if(vm.service==nullptr || vm.service==&signalService){
+        if(data.number==2)vm.traceLocations=true;
+        vm.interruptContext=@cast<usize>(data.number);
+        vm.service=signalService;
+        vm.interruptAfter=vm.steps;
+      }
+      enabled:=data.number!=0;
+      if(enabled!=self.tty.listening){
+        if(enabled)terminal.enter(false);else terminal.leave(false);
+        self.tty.listening=enabled;
+      }
+      return .Ok(boolean(true));
+    }
+    if(op=="pending")return .Ok(boolean(self.tty.listening && terminal.take(false)));
+    if (eq(op,"timed")){sig:=args.arg(vm,3).number!=0;return self.timed(vm,data,param,sig);}
+    if (eq(op,"isProxy")) return .Ok(boolean(vm.isUserProxy(data)));
+    if (eq(op,"identifier")) return .Ok(boolean(ident(vm.asText(data))));
+    if (eq(op,"locations")) {
+      if (data.tag!=.Number || !(data.number>=0 && data.number<4294967295.0)) return .Ok(undefined());
+      id:=@cast<u32>(data.number);
+      out:=try vm.array(0);
+      for (i: usize=0;i<vm.program.code().len;i++) {
+        at:=vm.program.code()[i];
+        if (at.op==.Debug && (at.mode&128)!=0 && at.y==id) try vm.push(out,number(@cast<f64>(at.source)));
+      }
+      return .Ok(out);
+    }
+    if (eq(op,"cpuStart")) {
+      if (data.tag!=.Number || !(data.number>=1 && data.number<=2147483647)) return .Ok(boolean(false));
+      started:=try vm.startInspectorCpu(@cast<u64>(data.number),&micros);
+      return .Ok(boolean(started));
+    }
+    if (eq(op,"cpuStop")) {
+      buf:=ByteBuf.new(self.a);
+      if (!try vm.stopInspectorCpu(&mut buf)) return .Ok(undefined());
+      return vm.string(buf.asStr());
+    }
+    if (eq(op,"queryObjects")) return vm.inspectorQuery(self.a,data);
+    if (eq(op,"heapStart")) {
+      if (data.tag!=.Number || !(data.number>=1 && data.number<=1073741824)) return .Ok(boolean(false));
+      active:=try vm.startHeapSampling(@cast<usize>(data.number),&monotonicNowNs);
+      return .Ok(boolean(active));
+    }
+    if (eq(op,"heapRead")) {
+      buf:=ByteBuf.new(self.a);
+      if (!try vm.readHeapSamples(&mut buf,data.tag==.Boolean && data.id!=0)) return .Ok(undefined());
+      return vm.string(buf.asStr());
+    }
+    if (eq(op,"heapPause")) { vm.pauseHeapSampling(data.tag==.Boolean && data.id!=0); return .Ok(undefined()); }
+    if (eq(op,"heapCensus")) return vm.allocationCensus(data);
+    if (eq(op,"heapTime")) return .Ok(number(@cast<f64>(monotonicNowNs())/1000000));
+    if (eq(op,"trace")) { vm.requestTrace(); return .Ok(undefined()); }
+    if (eq(op,"isAsyncFunction")) return .Ok(boolean(vm.isAsyncFunction(data)));
+    if (eq(op,"dataVersion")) return .Ok(number(@cast<f64>(PRELUDE_VERSION)));
+    if (eq(op,"usage")) {
+      roots: [1]Value={};
+      return vm.profileUsage(roots[..0],false);
+    }
+    if (eq(op,"snapshot")) {
+      try vm.ensureAllocationIds();
+      graph:=try vm.inspectorSnapshotWithParent(self.a,data);
+      buf:=ByteBuf.new(self.a);
+      if (!try graph.devtools(self.a,&mut buf)) return .Ok(undefined());
+      return vm.string(buf.asStr());
+    }
+    if (eq(op,"scripts")) {
+      out := try vm.array(0);
+      for (i: usize = 0; i < vm.program.modules().len; i++) {
+        id := vm.program.modules()[i].source;
+        if (id == 0) continue;
+        name := vm.program.modules()[i].name;
+        values := try vm.array(3);
+        try vm.push(values,number(@cast<f64>(i)));
+        try vm.push(values,js.item(.String,name));
+        try vm.push(values,js.item(.String,id-1));
+        try vm.push(out,values);
+      }
+      return .Ok(out);
+    }
+    if (eq(op,"hash")) {
+      digest := Sha256.hash(vm.asText(data));
+      hex: [64]u8 = {};
+      digest.toHex(&mut hex);
+      return vm.string(hex[..]);
+    }
+    if(op=="position"){
+      source:=vm.asText(data);
+      if(param.tag!=.Number || !(param.number>=0 && param.number<=@cast<f64>(source.len)))return .Ok(number(0));
+      count:usize=0;
+      for(i:usize=0;i<@cast<usize>(param.number);i++){
+        b:=source[i];
+        if(b<128 || b>=192)count++;
+        if(b>=240)count++;
+      }
+      return .Ok(number(@cast<f64>(count)));
+    }
+    if (eq(op,"location")) {
+      source := vm.asText(data);
+      offset := source.len;
+      if (param.tag == .Number && param.number >= 0.0 && param.number <= @cast<f64>(source.len)) offset = @cast<usize>(param.number);
+      coord := try position(self.a,source,offset);
+      out := try vm.object(2);
+      try vm.setField(out,"lineNumber",number(@cast<f64>(coord.line)));
+      try vm.setField(out,"columnNumber",number(@cast<f64>(coord.column)));
+      return .Ok(out);
+    }
+    if (eq(op,"checked") || eq(op,"frame")) {
+      result: js.DebugResult={};
+      if (eq(op,"frame")) {
+        if (data.tag!=.String || vm.asText(data).len>8388608) return .Ok(undefined());
+        source:=try ByteBuf.fromStr(self.a,vm.asText(data));
+        result=try vm.evaluateInspectorFrame(source.asStr(),param.tag==.Boolean && param.id!=0);
+      } else {
+        array:=args.arg(vm,3);
+        if (array.tag!=.Array) return .Ok(undefined());
+        inputs:=Vec<Value>.new(self.a);
+        count:=vm.size(array);
+        try inputs.reserveExact(count);
+        for (i: usize=0;i<count;i++) try inputs.push(vm.valueAt(array,i));
+        scope:=args.arg(vm,4);
+        result=try vm.debugScoped(data,param,inputs.asSlice(),true,scope);
+      }
+      if (result.rejected) return .Ok(undefined());
+      response:=try vm.array(4);
+      error:=match result.error {
+        .None=>undefined(), .Exception=>result.value,
+        .TypeError=>try vm.string("TypeError"), .ReferenceError=>try vm.string("ReferenceError"),
+        .RangeError=>try vm.string("RangeError"), .SyntaxError=>try vm.string("SyntaxError"),
+        _=>try vm.string("Error")
+      };
+      try vm.push(response,boolean(result.error==.None));
+      try vm.push(response,boolean(result.error==.Exception));
+      try vm.push(response,error);
+      try vm.push(response,result.value);
+      return .Ok(response);
+    }
+    if (eq(op,"compile")) {
+      if (data.tag != .String || vm.asText(data).len > 8388608) return .Ok(undefined());
+      source := try ByteBuf.fromStr(self.a,vm.asText(data));
+      parsed:=js.Parser.make(self.a,source.asStr(),LexicalContext.script());
+      nodes:=args.arg(vm,8);
+      literals:=args.arg(vm,9);
+      if(nodes.tag==.Number && literals.tag==.Number &&
+         nodes.number>0 && nodes.number<=@cast<f64>(source.len()*2+16) &&
+         literals.number>=0 && literals.number<=@cast<f64>(source.len())){
+        try parsed.reserveScript(@cast<usize>(nodes.number),@cast<usize>(literals.number));
+      }
+      match parsed.parseProgram() {
+        .Ok(_) => {},
+        .Err(e) => {
+          if (e.fault==.Allocation) return .Err(.OutOfMemory);
+          return script_errors.syntax(vm,self.a,&parsed,e);
+        },
+      };
+      id: u32 = js.NO_NODE;
+      if (param.tag == .Number && param.number >= 2147483648.0 && param.number < 4294967295.0) id = @cast<u32>(param.number);
+      start := args.arg(vm,3);
+      prefix := start.tag == .Number && start.number > 0.0 && start.number <= @cast<f64>(source.len()) ? @cast<u32>(start.number) : 0;
+      fnValue:=match vm.compileDebug(&parsed,id,prefix) {
+        .Ok(f)=>f,
+        .Err(e)=>{
+          if (e!=.InvalidLayout) return .Err(e);
+          return script_errors.declaration(vm,self.a,&parsed);
+        }
+      };
+      original:=args.arg(vm,4);
+      if(original.tag==.String){
+        path:=args.arg(vm,5);
+        line:=args.arg(vm,6);
+        column:=args.arg(vm,7);
+        ln:u32=0;col:u32=0;
+        if(line.tag==.Number && line.number>=0 && line.number<=4294967295.0)ln=@cast<u32>(line.number);
+        if(column.tag==.Number && column.number>=0 && column.number<=4294967295.0)col=@cast<u32>(column.number);
+        try vm.scriptOrigin(fnValue,id,original,path,ln,col);
+        out:=try vm.array(3);
+        try vm.push(out,fnValue);
+        try vm.push(out,number(@cast<f64>(parsed.tree().len)));
+        try vm.push(out,number(@cast<f64>(parsed.literals().len)));
+        return .Ok(out);
+      }
+      return .Ok(fnValue);
+    }
+    return .Ok(undefined());
+  }
+}

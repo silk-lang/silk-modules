@@ -1,0 +1,248 @@
+// SilkFIx1, shared with font-collection/src/index.silk. Index entries
+// contain descriptors only. The original font remains the glyph source.
+import fonts.parse { Font }
+import fonts.faces { Face, Range, describe, nameEncoding }
+import fonts.view { word, longWord, fits }
+import fonts.casefold { scalar, same }
+import std.text.utf8
+import std.text { eq }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.hash { hashStr }
+import std.encoding.endian { readU32Le, readU64Le, appendU32Le, appendU64Le, writeU32Le }
+import std.num { f64FromBits, f64ToBits, f64IsFinite }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub struct Stamp { pub size: u64, pub seconds: i64, pub nanoseconds: u32 }
+
+pub owned struct Metadata {
+  pub file: usize,
+  pub index: usize,
+  pub families: Vec<ByteBuf>,
+  pub names: Vec<ByteBuf>,
+  pub style: Face,
+  pub axes: u32,
+}
+
+pub fn contains(names: &Vec<ByteBuf>, name: str) -> bool {
+  for (i: usize = 0; i < names.len(); i++) {
+    if (same(names.asSlice()[i].asStr(), name)) return true;
+  }
+  return false;
+}
+
+fn names(a: AllocRef, table: str, id: usize, out: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  count := word(table, 2);
+  if (!fits(table, 6, 12 * count)) return .Ok(false);
+  for (i: usize = 0; i < count && out.len() < 4096; i++) {
+    at := 6 + 12 * i;
+    if (word(table, at + 6) != id) continue;
+    enc := match nameEncoding(word(table, at), word(table, at + 2)) {
+      .Some(v) => v, .None => { continue; },
+    };
+    start := word(table, 4) + word(table, at + 10);
+    n := word(table, at + 8);
+    if (n == 0 || !fits(table, start, n)) continue;
+    bytes := table[start..start + n];
+    text := ByteBuf.new(a);
+    pos: usize = 0;
+    while (pos < n) {
+      cp := scalar(bytes, &mut pos, enc);
+      tmp: [4]u8 = {};
+      len := match utf8.encode(cp, tmp[..]) { .Ok(v) => v, .Err(_) => { continue; }, };
+      try text.pushBytes(tmp[..len]);
+    }
+    if (text.len() > 0 && !contains(out, text.asStr())) try out.push(text);
+  }
+  return .Ok(true);
+}
+
+pub fn metadata(a: AllocRef, file: usize, font: &Font) -> Result<Metadata, AllocError> {
+  m: Metadata = { file, font.index, Vec<ByteBuf>.new(a), Vec<ByteBuf>.new(a), describe(font), 0 };
+  try names(a, font.name, 16, &mut m.families);
+  try names(a, font.name, 1, &mut m.families);
+  try names(a, font.name, 4, &mut m.names);
+  try names(a, font.name, 6, &mut m.names);
+  t := font.fvar;
+  start := word(t, 4);
+  count := word(t, 8);
+  size := word(t, 10);
+  if (size >= 20 && fits(t, start, count * size)) {
+    for (i: usize = 0; i < count; i++) {
+      tag := longWord(t, start + size * i);
+      if (tag == 0x77676874) m.axes |= 1;
+      if (tag == 0x77647468) m.axes |= 2;
+      if (tag == 0x6974616c) m.axes |= 4;
+      if (tag == 0x736c6e74) m.axes |= 8;
+      if (tag == 0x6f70737a) m.axes |= 16;
+    }
+  }
+  return .Ok(m);
+}
+
+struct Reader<'a> { data: str<'a>, pos: usize, ok: bool }
+
+impl Reader {
+  fn take<'a>(self: &mut Reader<'a>, size: usize) -> str<'a> {
+    if (!self.ok || size > self.data.len - self.pos) { self.ok = false; return ""; }
+    self.pos += size;
+    return self.data[self.pos - size..self.pos];
+  }
+
+  fn number(self: &mut Self) -> usize {
+    b := self.take(4);
+    return b.len == 4 ? @cast<usize>(readU32Le(b, 0)) : 0;
+  }
+
+  fn wide(self: &mut Self) -> u64 {
+    b := self.take(8);
+    return b.len == 8 ? readU64Le(b, 0) : 0;
+  }
+
+  fn field<'a>(self: &mut Reader<'a>) -> str<'a> {
+    n := self.number();
+    return self.take(n);
+  }
+
+  fn list(self: &mut Self, a: AllocRef) -> Result<Vec<ByteBuf>, AllocError> {
+    out := Vec<ByteBuf>.new(a);
+    n := self.number();
+    if (n > 4096) self.ok = false;
+    for (i: usize = 0; self.ok && i < n; i++) {
+      s := self.field();
+      if (s.len == 0 || !utf8.isValid(s)) { self.ok = false; break; }
+      try out.push(try ByteBuf.fromStr(a, s));
+    }
+    return .Ok(out);
+  }
+
+  fn range(self: &mut Self, optional: bool) -> Range {
+    empty: Range = { 1.0, 0.0 };
+    if (optional) {
+      flag := self.take(1);
+      if (flag.len == 0 || flag[0] == 0) return empty;
+      if (flag[0] != 1) self.ok = false;
+    }
+    lo := f64FromBits(self.wide());
+    hi := f64FromBits(self.wide());
+    if (!f64IsFinite(lo) || !f64IsFinite(hi) || hi < lo) self.ok = false;
+    result: Range = { lo, hi };
+    return result;
+  }
+}
+
+pub owned struct FontIndex {
+  a: AllocRef,
+  bytes: ByteBuf,
+  offsets: HashMap<u64, usize>,
+}
+
+impl FontIndex {
+  pub fn new(a: AllocRef) -> Self {
+    idx: Self = { a, ByteBuf.new(a), HashMap<u64, usize>.new(a) };
+    return idx;
+  }
+
+  pub fn decode(self: &mut Self, bytes: ByteBuf) -> Result<bool, AllocError> {
+    r: Reader = { bytes.asStr(), 0, true };
+    if (!eq(r.take(8), "SilkFIx1")) return .Ok(false);
+    count := r.number();
+    offsets := HashMap<u64, usize>.new(self.a);
+    for (i: usize = 0; r.ok && i < count; i++) {
+      offset := r.pos;
+      path := r.field();
+      if (path.len == 0) return .Ok(false);
+      r.take(24);
+      r.field();
+      try offsets.insert(hashStr(path).lo, offset);
+    }
+    if (!r.ok || r.pos != bytes.len()) return .Ok(false);
+    self.offsets = offsets;
+    self.bytes = bytes;
+    return .Ok(true);
+  }
+
+  pub fn unchanged(self: &Self, data: str) -> bool { return self.bytes.eqStr(data); }
+
+  pub fn lookup(self: &Self, path: str, stamp: Stamp, file: usize, out: &mut Vec<Metadata>) -> Result<bool, AllocError> {
+    key := hashStr(path).lo;
+    pos := match self.offsets.get(&key) { .Some(p) => *p, .None => { return .Ok(false); }, };
+    rec: Reader = { self.bytes.asStr(), pos, true };
+    if (!eq(rec.field(), path) || rec.wide() != stamp.size || rec.wide() != @cast<u64>(stamp.seconds)
+      || rec.number() != @cast<usize>(stamp.nanoseconds)) return .Ok(false);
+    count := rec.number();
+    if (count == 0 || count > 4096) return .Ok(false);
+    r: Reader = { rec.field(), 0, true };
+    entries := Vec<Metadata>.new(self.a);
+    for (i: usize = 0; r.ok && i < count; i++) {
+      index := r.number();
+      families := try r.list(self.a);
+      local := try r.list(self.a);
+      weight := r.range(false);
+      width := r.range(false);
+      italic := r.range(true);
+      oblique := r.range(true);
+      axes := @cast<u32>(r.number());
+      if (!r.ok || index >= 4096 || families.len() == 0 || weight.min < 1.0 || weight.max > 1000.0
+        || width.min < 0.0 || (italic.min > italic.max && oblique.min > oblique.max)) return .Ok(false);
+      style: Face = { weight, width, italic, oblique };
+      entry: Metadata = { file, index, families, local, style, axes };
+      try entries.push(entry);
+    }
+    if (!r.ok || r.pos != r.data.len) return .Ok(false);
+    try out.append(&mut entries);
+    return .Ok(true);
+  }
+}
+
+fn field(out: &mut ByteBuf, data: str) -> Result<bool, AllocError> {
+  try appendU32Le(out, @cast<u32>(data.len));
+  return out.pushStr(data);
+}
+
+fn putNames(out: &mut ByteBuf, values: &Vec<ByteBuf>) -> Result<bool, AllocError> {
+  try appendU32Le(out, @cast<u32>(values.len()));
+  for (i: usize = 0; i < values.len(); i++) try field(out, values.asSlice()[i].asStr());
+  return .Ok(true);
+}
+
+fn putRange(out: &mut ByteBuf, range: Range, optional: bool) -> Result<bool, AllocError> {
+  if (optional) {
+    if (range.min > range.max) return out.push(0);
+    try out.push(1);
+  }
+  try appendU64Le(out, f64ToBits(range.min));
+  return appendU64Le(out, f64ToBits(range.max));
+}
+
+pub fn header(a: AllocRef, count: usize) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromStr(a, "SilkFIx1");
+  try appendU32Le(&mut out, @cast<u32>(count));
+  return .Ok(out);
+}
+
+pub fn record(out: &mut ByteBuf, path: str, stamp: Stamp, entries: &[Metadata]) -> Result<bool, AllocError> {
+  try field(out, path);
+  try appendU64Le(out, stamp.size);
+  try appendU64Le(out, @cast<u64>(stamp.seconds));
+  try appendU32Le(out, stamp.nanoseconds);
+  try appendU32Le(out, @cast<u32>(entries.len));
+  offset := out.len();
+  try appendU32Le(out, 0);
+  for (i: usize = 0; i < entries.len; i++) {
+    m := &entries[i];
+    try appendU32Le(out, @cast<u32>(m.index));
+    try putNames(out, &m.families);
+    try putNames(out, &m.names);
+    try putRange(out, m.style.weight, false);
+    try putRange(out, m.style.width, false);
+    try putRange(out, m.style.italic, true);
+    try putRange(out, m.style.oblique, true);
+    try appendU32Le(out, m.axes);
+  }
+  len := out.len() - offset - 4;
+  writeU32Le(out.asMutBytes(), offset, @cast<u32>(len));
+  return .Ok(true);
+}

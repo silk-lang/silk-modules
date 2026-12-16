@@ -1,0 +1,177 @@
+// Derived shares from loom/src/shares.silk. A provider owns one value per
+// type. A retained reader remembers hits and misses, never borrowed values.
+import loom.props
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.layout { AllocError }
+import std.mem.ops
+
+pub owned struct Record {
+  id: u64,
+  version: u64,
+  value: *void,
+  alloc: AllocRef,
+  destroy: *fn(AllocRef, *void),
+}
+impl Drop for Record {
+  fn drop(self: &mut Self) {
+    if (self.value != nullptr) (self.destroy)(self.alloc, self.value);
+  }
+}
+
+pub struct Storage<T> {}
+impl<T> Storage<T> {
+  fn destroy(a: AllocRef, ptr: *void) {
+    unsafe {
+      @dropInPlace<T>(@cast<*T>(ptr));
+      freeRawArray<T>(a, @cast<*T>(ptr), 1);
+    }
+  }
+}
+
+pub owned struct Shares {
+  owner: u64,
+  version: u64,
+  alloc: AllocRef,
+  records: Vec<Record>,
+}
+
+impl Shares {
+  // Use a distinct stable owner per mounted provider. Pass ancestor tables
+  // to the view in nearest-first order, including empty providers.
+  pub fn make(a: AllocRef, owner: u64) -> Self {
+    out: Self = { owner, 0, a, Vec<Record>.new(a) };
+    return out;
+  }
+  // Erasure must not hide a borrowed field, including a nested one.
+  fn check<T>(v: &T) {
+    static if (Type.same<T, ByteBuf>()) {
+      return;
+    } else static if (Type.isRef<T>() || Type.isSlice<T>() || Type.same<T, str>()) {
+      @compileError("Loom shared values must own their data");
+    } else static if (Type.isStruct<T>() || Type.isTuple<T>()) {
+      static for (f in Type.fields<T>()) { Self.check(&Type.field(v, f)); }
+    } else static if (Type.isArray<T>()) {
+      static if (Type.arrayLen<T>() != 0) { Self.check(&(*v)[0]); }
+    } else static if (Type.isTaggedEnum<T>()) {
+      static for (variant in Type.variants<T>()) {
+        static if (variant.hasPayload) {
+          if (Type.isVariant(v, variant)) Self.check(&Type.payload(v, variant));
+        }
+      }
+    }
+  }
+
+  pub fn index(self: &Self, id: u64) -> Option<usize> {
+    items := self.records.asSlice();
+    for (i: usize = 0; i < items.len; i++) if (items[i].id == id) return .Some(i);
+    return .None;
+  }
+
+  // Replacements reuse the backing slot. Equal values do not invalidate
+  // readers, including owned strings with different backing allocations.
+  pub fn share<T>(self: &mut Self, value: T) -> Result<bool, AllocError> {
+    Self.check(&value);
+    id := Type.id<T>();
+    if let .Some(i) = self.index(id) {
+      record := &mut self.records.asMutSlice()[i];
+      unsafe {
+        slot := @cast<*T>(record.value);
+        if (props.same<T>(&*slot, &value)) return .Ok(false);
+        if (self.version == ~0u64) return .Err(.Overflow);
+        old := value;
+        ops.swap<T>(&mut *slot, &mut old);
+      }
+      self.version++;
+      record.version = self.version;
+      return .Ok(true);
+    }
+    if (self.version == ~0u64) return .Err(.Overflow);
+    try self.records.reserve(1);
+    ptr := try allocRawArray<T>(self.alloc, 1);
+    self.version++;
+    unsafe {
+      *ptr = value;
+      r: Record = { id, self.version, ptr, self.alloc, Storage<T>.destroy };
+      return self.records.push(r);
+    }
+  }
+  pub fn remove<T>(self: &mut Self) -> bool {
+    i := match self.index(Type.id<T>()) { .Some(v) => v, .None => { return false; } };
+    _ := self.records.swapRemove(i);
+    return true;
+  }
+  pub fn clear(self: &mut Self) { self.records.clear(); }
+
+  pub fn get<T>(self: &Self) -> Option<&T> {
+    i := match self.index(Type.id<T>()) { .Some(v) => v, .None => { return .None; } };
+    return unsafe { Option<&T>.Some(&*@cast<*T>(self.records.asSlice()[i].value)) };
+  }
+}
+
+pub struct Dependency { id: u64, owner: u64, version: u64 }
+pub owned struct Reads { entries: Vec<Dependency>, failed: bool }
+impl Reads {
+  pub fn make(a: AllocRef) -> Self {
+    out: Self = { Vec<Dependency>.new(a), false };
+    return out;
+  }
+  pub fn changed(self: &Self, layers: &[&Shares]) -> bool {
+    if (self.failed) return true;
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      dep := self.entries.asSlice()[i];
+      found := false;
+      for (j: usize = 0; j < layers.len; j++) {
+        table := layers[j];
+        if let .Some(k) = table.index(dep.id) {
+          if (dep.owner != table.owner || dep.version != table.records.asSlice()[k].version) return true;
+          found = true;
+          break;
+        }
+      }
+      if (!found && dep.version != 0) return true;
+    }
+    return false;
+  }
+  pub fn ok(self: &Self) -> bool { return !self.failed; }
+}
+
+pub struct View<'a> {
+  layers: &'a [&'a Shares],
+  reads: &'a mut Reads,
+}
+impl<'a> View<'a> {
+  pub fn begin(layers: &'a [&'a Shares], reads: &'a mut Reads) -> Self {
+    reads.entries.clear();
+    reads.failed = false;
+    out: Self = { layers, reads };
+    return out;
+  }
+
+  pub fn shared<T>(self: &mut Self) -> Option<&'a T> {
+    id := Type.id<T>();
+    dep: Dependency = { .id = id };
+    ptr: *void = nullptr;
+    for (i: usize = 0; i < self.layers.len; i++) {
+      layer := self.layers[i];
+      if let .Some(j) = layer.index(id) {
+        rec := &layer.records.asSlice()[j];
+        dep.owner = layer.owner;
+        dep.version = rec.version;
+        ptr = rec.value;
+        break;
+      }
+    }
+    unique := true;
+    for (i: usize = 0; i < self.reads.entries.len(); i++) {
+      if (self.reads.entries.asSlice()[i].id == id) { unique = false; break; }
+    }
+    if (unique) {
+      if let .Err(_) = self.reads.entries.push(dep) { self.reads.failed = true; }
+    }
+
+    if (ptr == nullptr) return .None;
+    return unsafe { Option<&T>.Some(&*@cast<*T>(ptr)) };
+  }
+}

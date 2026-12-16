@@ -1,0 +1,633 @@
+// ui-transport. Shared handles use a thread-safe allocator that outlives them.
+import std.sync { AtomicU64, AtomicU32, AtomicBool, Ordering, Mutex, Arc, Condvar, SyncAllocRef, Parker }
+import std.collections.vec { Vec }
+import std.mem.ops { take }
+import std.mem.layout { AllocError }
+import std.time { Instant }
+
+pub enum CancellationState : u8 { Active, Requested, Observed, Finished }
+
+pub owned struct CancellationToken {
+  bits: Arc<AtomicU32>,
+}
+
+impl CancellationToken {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    token: Self = { try Arc<AtomicU32>.new(a, AtomicU32.new(0)) };
+    return .Ok(token);
+  }
+  pub fn clone(self: &Self) -> Self {
+    token: Self = { self.bits.clone() };
+    return token;
+  }
+  pub fn request(self: &Self) { _ := self.bits.get().fetchOr(1, Ordering.AcqRel); }
+  pub fn finish(self: &Self) { _ := self.bits.get().fetchOr(4, Ordering.AcqRel); }
+  pub fn isRequested(self: &Self) -> bool { return (self.bits.get().load(Ordering.Acquire) & 1) != 0; }
+  pub fn isObserved(self: &Self) -> bool { return (self.bits.get().load(Ordering.Acquire) & 2) != 0; }
+  pub fn isFinished(self: &Self) -> bool { return (self.bits.get().load(Ordering.Acquire) & 4) != 0; }
+  pub fn check(self: &Self) -> bool {
+    flags := self.bits.get().load(Ordering.Acquire);
+    if ((flags & 1) == 0) return false;
+    if ((flags & 2) == 0) { _ := self.bits.get().fetchOr(2, Ordering.AcqRel); }
+    return true;
+  }
+  pub fn state(self: &Self) -> CancellationState {
+    flags := self.bits.get().load(Ordering.Acquire);
+    if ((flags & 4) != 0) return CancellationState.Finished;
+    if ((flags & 2) != 0) return CancellationState.Observed;
+    return (flags & 1) != 0 ? CancellationState.Requested : CancellationState.Active;
+  }
+}
+
+pub owned struct CancelFinishGuard {
+  token: CancellationToken,
+}
+
+impl CancelFinishGuard {
+  pub fn make(token: CancellationToken) -> Self {
+    guard: Self = { token };
+    return guard;
+  }
+}
+
+impl Drop for CancelFinishGuard {
+  fn drop(self: &mut Self) { self.token.finish(); }
+}
+
+pub owned struct AtomicSignal {
+  flag: Arc<AtomicBool>,
+}
+
+impl AtomicSignal {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    signal: Self = { try Arc<AtomicBool>.new(a, AtomicBool.new(false)) };
+    return .Ok(signal);
+  }
+  pub fn clone(self: &Self) -> Self {
+    signal: Self = { self.flag.clone() };
+    return signal;
+  }
+  pub fn raise(self: &Self) { self.flag.get().store(true, Ordering.Release); }
+  pub fn clear(self: &Self) { self.flag.get().store(false, Ordering.Release); }
+  pub fn isRaised(self: &Self) -> bool { return self.flag.get().load(Ordering.Acquire); }
+  pub fn take(self: &Self) -> bool { return self.flag.get().swap(false, Ordering.AcqRel); }
+}
+
+pub owned struct ExternalPendingCounter {
+  count: Arc<AtomicU64>,
+}
+
+impl ExternalPendingCounter {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    counter: Self = { try Arc<AtomicU64>.new(a, AtomicU64.new(0)) };
+    return .Ok(counter);
+  }
+  pub fn clone(self: &Self) -> Self {
+    counter: Self = { self.count.clone() };
+    return counter;
+  }
+  pub fn add(self: &Self, delta: u64) { _ := self.count.get().fetchAdd(delta, Ordering.Release); }
+  pub fn sub(self: &Self, delta: u64) { _ := self.count.get().fetchSub(delta, Ordering.AcqRel); }
+  pub fn isNonZero(self: &Self) -> bool { return self.count.get().load(Ordering.Acquire) != 0; }
+}
+
+pub owned struct SignalState {
+  pending: Option<ExternalPendingCounter>,
+  signaled: bool,
+  closed: bool,
+}
+
+impl SignalState {
+  fn clear(self: &mut Self) -> bool {
+    if (!self.signaled) return false;
+    self.signaled = false;
+    match &self.pending {
+      .Some(c) => { c.sub(1); },
+      .None => {},
+    };
+    return true;
+  }
+}
+
+impl Drop for SignalState {
+  fn drop(self: &mut Self) { _ := self.clear(); }
+}
+
+struct Callback {
+  run: *fn(usize),
+  token: usize,
+}
+
+pub owned struct WakeHandle {
+  parker: Option<Arc<Parker>>,
+  hook: Option<Callback>,
+  signal: Option<Arc<Mutex<SignalState>>>,
+}
+
+impl WakeHandle {
+  pub fn noop() -> Self {
+    w: Self = { Option<Arc<Parker>>.None, Option<Callback>.None, Option<Arc<Mutex<SignalState>>>.None };
+    return w;
+  }
+  pub fn unpark(parker: Arc<Parker>) -> Self {
+    w := WakeHandle.noop();
+    w.parker = .Some(parker);
+    return w;
+  }
+  pub fn callback(run: *fn(usize), token: usize) -> Self {
+    w := WakeHandle.noop();
+    hook: Callback = { run, token };
+    w.hook = .Some(hook);
+    return w;
+  }
+  pub fn combined(parker: Arc<Parker>, run: *fn(usize), token: usize) -> Self {
+    w := WakeHandle.callback(run, token);
+    w.parker = .Some(parker);
+    return w;
+  }
+  pub fn clone(self: &Self) -> Self {
+    w := WakeHandle.noop();
+    w.hook = self.hook;
+    match &self.parker {
+      .Some(p) => { w.parker = .Some(p.clone()); },
+      .None => {},
+    };
+    match &self.signal {
+      .Some(s) => { w.signal = .Some(s.clone()); },
+      .None => {},
+    };
+    return w;
+  }
+  pub fn wake(self: &Self) {
+    match &self.signal {
+      .Some(s) => {
+        g := s.get().lock();
+        if (g.get().closed) return;
+        if (!g.get().signaled) {
+          g.getMut().signaled = true;
+          match &g.get().pending {
+            .Some(c) => { c.add(1); },
+            .None => {},
+          };
+        }
+      },
+      .None => {},
+    };
+    match &self.parker {
+      .Some(p) => { p.get().unpark(); },
+      .None => {},
+    };
+    match self.hook {
+      .Some(cb) => { cb.run(cb.token); },
+      .None => {},
+    };
+  }
+}
+
+pub fn notify(wake: Option<Arc<WakeHandle>>) {
+  match wake {
+    .Some(handle) => { handle.get().wake(); },
+    .None => {},
+  };
+}
+
+pub owned struct WakeSignal {
+  parent: WakeHandle,
+  state: Arc<Mutex<SignalState>>,
+}
+
+impl WakeSignal {
+  pub fn make(a: SyncAllocRef, parent: WakeHandle, pending: Option<ExternalPendingCounter>) -> Result<Self, AllocError> {
+    if (match &parent.signal { .Some(_) => true, .None => false }) return .Err(.InvalidLayout);
+    state: SignalState = { pending, false, false };
+    signal: Self = { parent, try Arc<Mutex<SignalState>>.new(a, Mutex<SignalState>.new(state)) };
+    return .Ok(signal);
+  }
+  pub fn clone(self: &Self) -> Self {
+    signal: Self = { self.parent.clone(), self.state.clone() };
+    return signal;
+  }
+  pub fn handle(self: &Self) -> WakeHandle {
+    w := self.parent.clone();
+    w.signal = .Some(self.state.clone());
+    return w;
+  }
+  pub fn wake(self: &Self) { handle := self.handle(); handle.wake(); }
+  pub fn take(self: &Self) -> bool {
+    g := self.state.get().lock();
+    return g.getMut().clear();
+  }
+  pub fn close(self: &Self) {
+    g := self.state.get().lock();
+    g.getMut().closed = true;
+    _ := g.getMut().clear();
+  }
+  pub fn isClosed(self: &Self) -> bool {
+    g := self.state.get().lock();
+    return g.get().closed;
+  }
+}
+
+pub owned struct Waiter {
+  parker: Arc<Parker>,
+}
+
+impl Waiter {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    waiter: Self = { try Arc<Parker>.new(a, Parker.new()) };
+    return .Ok(waiter);
+  }
+  pub fn handle(self: &Self) -> WakeHandle { return WakeHandle.unpark(self.parker.clone()); }
+  pub fn unparker(self: &Self) -> Arc<Parker> { return self.parker.clone(); }
+  pub fn wait(self: &Self) { self.parker.get().park(); }
+  pub fn waitTimeout(self: &Self, nanos: u64) -> bool { return self.parker.get().parkTimeoutNs(nanos); }
+}
+
+pub enum TryRecvError : u8 { Empty, Closed }
+pub enum SendError<T> { Full(T), Closed(T), OutOfMemory(T) }
+
+pub owned struct Ring<T> {
+  slots: Vec<Option<T>>,
+  head: usize,
+  count: usize,
+  senders: usize,
+  writersWaiting: usize,
+  readerWaiting: bool,
+  closed: bool,
+  bounded: bool,
+  wake: Option<Arc<WakeHandle>>,
+}
+
+impl<T> Ring<T> {
+  pub fn grow(self: &mut Self) -> Result<bool, AllocError> {
+    old := self.slots.len();
+    try self.slots.reserve(old);
+    // Move just the wrapped prefix into the new space.
+    for (i: usize = 0; i < old; i++) {
+      if (i < self.head) {
+        v := take(&mut self.slots.asMutSlice()[i]);
+        try self.slots.push(v);
+      } else {
+        try self.slots.push(.None);
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn notification(self: &Self) -> Option<Arc<WakeHandle>> {
+    match &self.wake {
+      .Some(handle) => { return .Some(handle.clone()); },
+      .None => { return .None; },
+    };
+  }
+}
+
+pub owned struct Queue<T> {
+  ring: Mutex<Ring<T>>,
+  readable: Condvar,
+  writable: Condvar,
+}
+
+impl<T> Queue<T> {
+  pub fn close(self: &Self, dropSender: bool) {
+    wake: Option<Arc<WakeHandle>> = .None;
+    {
+      g := self.ring.lock();
+      r := g.getMut();
+      if (dropSender) {
+        r.senders--;
+        if (r.senders > 0) return;
+      }
+      if (r.closed) return;
+      r.closed = true;
+      if (r.writersWaiting > 0) self.writable.notifyAll();
+      if (r.readerWaiting) self.readable.notifyAll();
+      wake = r.notification();
+    }
+    notify(wake);
+  }
+
+  pub fn send(self: &Self, value: T, wait: bool) -> Result<bool, SendError<T>> {
+    wake: Option<Arc<WakeHandle>> = .None;
+    {
+      g := self.ring.lock();
+      while (!g.get().closed && g.get().count == g.get().slots.len()) {
+        if (!g.get().bounded) {
+          match g.getMut().grow() {
+            .Ok(_) => {},
+            .Err(_) => { return .Err(.OutOfMemory(value)); },
+          };
+          break;
+        }
+        if (!wait) return .Err(.Full(value));
+        g.getMut().writersWaiting++;
+        self.writable.wait(&mut g);
+        g.getMut().writersWaiting--;
+      }
+      r := g.getMut();
+      if (r.closed) return .Err(.Closed(value));
+      at := r.head + r.count;
+      if (at >= r.slots.len()) at -= r.slots.len();
+      r.slots.asMutSlice()[at] = .Some(value);
+      r.count++;
+      if (r.count == 1) {
+        if (r.readerWaiting) self.readable.notifyOne();
+        wake = r.notification();
+      }
+    }
+    notify(wake);
+    return .Ok(true);
+  }
+
+  pub fn recv(self: &Self, timeout: u64) -> Result<T, TryRecvError> {
+    g := self.ring.lock();
+    start: Instant = {};
+    if (timeout != 0 && timeout != ~0u64 && g.get().count == 0) start = Instant.now();
+    while (g.get().count == 0) {
+      if (g.get().closed) return .Err(.Closed);
+      if (timeout == 0) return .Err(.Empty);
+      if (timeout == ~0u64) {
+        g.getMut().readerWaiting = true;
+        self.readable.wait(&mut g);
+      } else {
+        elapsed := start.elapsed().asNs();
+        if (elapsed >= timeout) return .Err(.Empty);
+        g.getMut().readerWaiting = true;
+        _ := self.readable.waitTimeoutNs(&mut g, timeout - elapsed);
+      }
+      g.getMut().readerWaiting = false;
+    }
+    r := g.getMut();
+    at := r.head;
+    r.head++;
+    if (r.head == r.slots.len()) r.head = 0;
+    r.count--;
+    if (r.writersWaiting > 0) self.writable.notifyOne();
+    match take(&mut r.slots.asMutSlice()[at]) {
+      .Some(value) => { return .Ok(value); },
+      .None => { return .Err(.Empty); },
+    };
+  }
+}
+
+pub owned struct Sender<T> {
+  queue: Arc<Queue<T>>,
+}
+
+pub owned struct Receiver<T> {
+  queue: Arc<Queue<T>>,
+}
+
+impl<T> Sender<T> {
+  pub fn clone(self: &Self) -> Self {
+    g := self.queue.get().ring.lock();
+    g.getMut().senders++;
+    sender: Self = { self.queue.clone() };
+    return sender;
+  }
+  pub fn trySend(self: &Self, value: T) -> Result<bool, SendError<T>> {
+    return self.queue.get().send(value, false);
+  }
+  pub fn send(self: &Self, value: T) -> Result<bool, SendError<T>> {
+    return self.queue.get().send(value, true);
+  }
+  pub fn close(self: &Self) { self.queue.get().close(false); }
+  pub fn isClosed(self: &Self) -> bool {
+    g := self.queue.get().ring.lock();
+    return g.get().closed;
+  }
+}
+
+impl<T> Drop for Sender<T> {
+  fn drop(self: &mut Self) { self.queue.get().close(true); }
+}
+
+impl<T> Receiver<T> {
+  pub fn tryRecv(self: &mut Self) -> Result<T, TryRecvError> {
+    return self.queue.get().recv(0);
+  }
+  pub fn recv(self: &mut Self) -> Result<T, TryRecvError> {
+    return self.queue.get().recv(~0u64);
+  }
+  pub fn recvTimeout(self: &mut Self, timeoutNs: u64) -> Result<T, TryRecvError> {
+    return self.queue.get().recv(timeoutNs);
+  }
+  pub fn close(self: &Self) { self.queue.get().close(false); }
+  pub fn isClosed(self: &Self) -> bool {
+    g := self.queue.get().ring.lock();
+    return g.get().closed;
+  }
+  pub fn len(self: &Self) -> usize {
+    g := self.queue.get().ring.lock();
+    return g.get().count;
+  }
+  pub fn capacity(self: &Self) -> usize {
+    g := self.queue.get().ring.lock();
+    return g.get().slots.len();
+  }
+  pub fn drain(self: &mut Self, out: &mut Vec<T>, max: usize) -> Result<usize, AllocError> {
+    n := self.len();
+    if (max > 0 && n > max) n = max;
+    try out.reserve(n);
+    for (i: usize = 0; i < n; i++) {
+      match self.tryRecv() {
+        .Ok(value) => { try out.push(value); },
+        .Err(_) => { return .Ok(i); },
+      };
+    }
+    return .Ok(n);
+  }
+
+  pub fn setWake(self: &mut Self, handle: Arc<WakeHandle>) {
+    wake: Option<Arc<WakeHandle>> = .None;
+    {
+      g := self.queue.get().ring.lock();
+      g.getMut().wake = .Some(handle);
+      if (g.get().count > 0 || g.get().closed) wake = g.get().notification();
+    }
+    notify(wake);
+  }
+}
+
+impl<T> Drop for Receiver<T> {
+  fn drop(self: &mut Self) {
+    self.queue.get().close(false);
+    // Drop queued messages even when producers still hold references. This
+    // releases any unanswered RPC slots and wakes their waiting clients.
+    while (self.len() > 0) { _ := self.tryRecv(); }
+  }
+}
+
+pub owned struct Channel<T> {
+  pub sender: Sender<T>,
+  pub receiver: Receiver<T>,
+}
+
+impl<T> Channel<T> {
+  pub fn newQueue(a: SyncAllocRef, size: usize, bounded: bool) -> Result<Arc<Queue<T>>, AllocError> {
+    if (size == 0) return .Err(.InvalidLayout);
+    slots := try Vec<Option<T>>.withCapacity(a.asAllocRef(), size);
+    for (i: usize = 0; i < size; i++) try slots.push(.None);
+    ring: Ring<T> = { .slots = slots, .senders = 1, .bounded = bounded, .wake = Option<Arc<WakeHandle>>.None };
+    shared: Queue<T> = { Mutex<Ring<T>>.new(ring), Condvar.new(), Condvar.new() };
+    return Arc<Queue<T>>.new(a, shared);
+  }
+  pub fn make(a: SyncAllocRef, size: usize, bounded: bool) -> Result<Self, AllocError> {
+    q := try Channel<T>.newQueue(a, size, bounded);
+    sender: Sender<T> = { q.clone() };
+    receiver: Receiver<T> = { q };
+    channel: Self = { sender, receiver };
+    return .Ok(channel);
+  }
+  pub fn bounded(a: SyncAllocRef, capacity: usize) -> Result<Self, AllocError> {
+    return Channel<T>.make(a, capacity == 0 ? 1 : capacity, true);
+  }
+  pub fn unbounded(a: SyncAllocRef) -> Result<Self, AllocError> {
+    return Channel<T>.make(a, 8, false);
+  }
+}
+
+pub enum RpcError : u8 { Closed, OutOfMemory }
+
+pub owned struct ReplyCell<T> {
+  value: Option<T>,
+  done: bool,
+}
+
+pub owned struct ReplySlot<T> {
+  cell: Mutex<ReplyCell<T>>,
+  ready: Condvar,
+  wake: Option<Arc<WakeHandle>>,
+}
+
+impl<T> ReplySlot<T> {
+  pub fn complete(self: &Self, value: Option<T>) {
+    {
+      g := self.cell.lock();
+      if (g.get().done) return;
+      g.getMut().value = value;
+      g.getMut().done = true;
+    }
+    self.ready.notifyOne();
+    match &self.wake {
+      .Some(w) => { w.get().wake(); },
+      .None => {},
+    };
+  }
+}
+
+pub owned struct RpcReplyHandle<T> {
+  pub id: u64,
+  slot: Arc<ReplySlot<T>>,
+}
+
+impl<T> RpcReplyHandle<T> {
+  pub fn tryTake(self: &mut Self) -> Option<Result<T, RpcError>> {
+    g := self.slot.get().cell.lock();
+    if (!g.get().done) return .None;
+    match take(&mut g.getMut().value) {
+      .Some(value) => { return .Some(.Ok(value)); },
+      .None => { return .Some(.Err(.Closed)); },
+    };
+  }
+  pub fn wait(self: &mut Self) -> Result<T, RpcError> {
+    g := self.slot.get().cell.lock();
+    while (!g.get().done) self.slot.get().ready.wait(&mut g);
+    match take(&mut g.getMut().value) {
+      .Some(value) => { return .Ok(value); },
+      .None => { return .Err(.Closed); },
+    };
+  }
+}
+
+pub owned struct RpcEnvelope<Req, Rep> {
+  pub id: u64,
+  pub request: Req,
+  slot: Option<Arc<ReplySlot<Rep>>>,
+}
+
+impl<Req, Rep> RpcEnvelope<Req, Rep> {
+  pub fn expectsReply(self: &Self) -> bool {
+    return match &self.slot { .None => false, .Some(_) => true };
+  }
+  pub fn reply(self: &mut Self, value: Rep) -> bool {
+    match take(&mut self.slot) {
+      .Some(slot) => { slot.get().complete(.Some(value)); return true; },
+      .None => { return false; },
+    };
+  }
+}
+
+impl<Req, Rep> Drop for RpcEnvelope<Req, Rep> {
+  fn drop(self: &mut Self) {
+    match &self.slot {
+      .Some(slot) => { slot.get().complete(.None); },
+      .None => {},
+    };
+  }
+}
+
+pub owned struct RpcClient<Req, Rep> {
+  sender: Sender<RpcEnvelope<Req, Rep>>,
+  next: Arc<AtomicU64>,
+  alloc: SyncAllocRef,
+}
+
+impl<Req, Rep> RpcClient<Req, Rep> {
+  pub fn clone(self: &Self) -> Self {
+    client: Self = { self.sender.clone(), self.next.clone(), self.alloc };
+    return client;
+  }
+  pub fn close(self: &Self) { self.sender.close(); }
+  pub fn isClosed(self: &Self) -> bool { return self.sender.isClosed(); }
+  pub fn enqueue(self: &Self, envelope: RpcEnvelope<Req, Rep>) -> Result<bool, RpcError> {
+    match self.sender.send(envelope) {
+      .Ok(_) => { return .Ok(true); },
+      .Err(error) => {
+        match error {
+          .Closed(_) => { return .Err(.Closed); },
+          _ => { return .Err(.OutOfMemory); },
+        };
+      },
+    };
+  }
+  pub fn send(self: &Self, request: Req) -> Result<bool, RpcError> {
+    id := self.next.get().fetchAdd(1, Ordering.Relaxed);
+    env: RpcEnvelope<Req, Rep> = { id, request, Option<Arc<ReplySlot<Rep>>>.None };
+    return self.enqueue(env);
+  }
+  pub fn callAsync(self: &Self, request: Req, wake: Option<Arc<WakeHandle>>) -> Result<RpcReplyHandle<Rep>, RpcError> {
+    cell: ReplyCell<Rep> = { Option<Rep>.None, false };
+    state: ReplySlot<Rep> = { Mutex<ReplyCell<Rep>>.new(cell), Condvar.new(), wake };
+    slot := match Arc<ReplySlot<Rep>>.new(self.alloc, state) {
+      .Ok(ptr) => ptr,
+      .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    id := self.next.get().fetchAdd(1, Ordering.Relaxed);
+    env: RpcEnvelope<Req, Rep> = { id, request, Option<Arc<ReplySlot<Rep>>>.Some(slot.clone()) };
+    try self.enqueue(env);
+    handle: RpcReplyHandle<Rep> = { id, slot };
+    return .Ok(handle);
+  }
+  pub fn call(self: &Self, request: Req) -> Result<Rep, RpcError> {
+    handle := try self.callAsync(request, .None);
+    return handle.wait();
+  }
+}
+
+pub owned struct RpcChannel<Req, Rep> {
+  pub client: RpcClient<Req, Rep>,
+  pub server: Receiver<RpcEnvelope<Req, Rep>>,
+}
+
+impl<Req, Rep> RpcChannel<Req, Rep> {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    next := try Arc<AtomicU64>.new(a, AtomicU64.new(1));
+    queue := try Channel<RpcEnvelope<Req, Rep>>.newQueue(a, 8, false);
+    sender: Sender<RpcEnvelope<Req, Rep>> = { queue.clone() };
+    client: RpcClient<Req, Rep> = { sender, next, a };
+    server: Receiver<RpcEnvelope<Req, Rep>> = { queue };
+    pair: Self = { client, server };
+    return .Ok(pair);
+  }
+}

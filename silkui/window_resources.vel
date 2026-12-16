@@ -1,0 +1,126 @@
+import silkui.window_loader { Loader, Failure }
+pub import silkui.font_set { faceRule }
+import silkui.font_set { FaceRule, FontSet }
+import silkui.image_load { ImageLoad }
+import silkui.runtime { Runtime }
+import silkui { Tree }
+import image_codec { Image, decodeOwnedSrgb }
+import svg.xml as xml { Tag }
+import webfonts.fetch { MAX_BODY_BYTES }
+import webfonts as web { FontFaceRule }
+import css.scan
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq }
+import std.fs
+
+pub owned enum Picture { Raster(Image), Icon(ByteBuf) }
+
+fn decodePicture(a: AllocRef, body: ByteBuf) -> Result<Picture,Failure> {
+  bytes := body.asBytes();
+  i := scan.skip(body.asStr(),0);
+  if (bytes.len-i >= 3 && bytes[i] == 239 && bytes[i+1] == 187 && bytes[i+2] == 191) i = scan.skip(body.asStr(),i+3);
+  if (i < bytes.len && bytes[i] == '<') {
+    tags := Vec<Tag>.new(a);
+    if (!xml.parse(body.asStr(),&mut tags) || tags.isEmpty() || !eq(tags.asSlice()[0].name,"svg")) return .Err(.Decode);
+    return .Ok(.Icon(body));
+  }
+  image := match decodeOwnedSrgb(a,bytes) { .Ok(v)=>v,.Err(_)=>{return .Err(.Decode);} };
+  return .Ok(.Raster(image));
+}
+
+pub fn picture(a: AllocRef, loader: &mut Loader, base: str, address: str) -> Result<Picture,Failure> {
+  return decodePicture(a,try loader.read(a,base,address));
+}
+
+pub owned struct Resource {
+  pub load: ImageLoad, pub picture: Option<Picture>,
+}
+
+impl Resource {
+  pub fn make(id: u32) -> Self { return { .load = ImageLoad.make(id), .picture = .None }; }
+
+  pub fn settle(self: &mut Self, tree: &Tree, runtime: &mut Runtime, node: u32, serial: u64,
+                generation: u64, result: Result<Picture,Failure>) -> Result<bool,AllocError> {
+    if (!self.load.accepts(generation)) return .Ok(false);
+    match result {
+      .Ok(value) => { self.picture = .Some(value); _ := self.load.finish(generation,.None); },
+      .Err(error) => {
+        _ := self.load.finish(generation,error == .Missing ? .File : (error == .TooLarge ? .TooLarge : .Decode));
+      }
+    };
+    try runtime.resourceEvent(tree,node,serial,self.load.state == .Ready);
+    return .Ok(true);
+  }
+}
+
+// Re-read only on a metadata change. Keep the last successfully decoded
+// resource available through failed edits or missing files.
+pub struct ImageWatch {
+  pub path: str, next: f64, seen: bool, time: i64, ns: i64, size: u64, inode: u64,
+}
+
+impl ImageWatch {
+  pub fn wakeAfter(self: &Self, wanted: Option<f64>) -> Option<f64> {
+    if (self.path.len == 0) return wanted;
+    if let .Some(v) = wanted { if (v < 0.5) return wanted; }
+    return .Some(0.5);
+  }
+
+  pub fn poll(self: &mut Self, a: AllocRef, loader: &mut Loader, now: f64) -> Option<Picture> {
+    if (now < self.next || self.path.len == 0 || !loader.files) return .None;
+    self.next = now + 0.5;
+    meta := match fs.stat(a,self.path) { .Ok(v)=>v,.Err(_)=>{return .None;} };
+    if (self.seen && meta.mtimeSec == self.time && meta.mtimeNsec == self.ns &&
+        self.size == meta.size && self.inode == meta.ino) return .None;
+    self.time = meta.mtimeSec;
+    self.ns = meta.mtimeNsec;
+    self.size = meta.size;
+    self.inode = meta.ino;
+    self.seen = true;
+    if (!meta.isFile || meta.size > MAX_BODY_BYTES) return .None;
+    body := match fs.readFile(a,self.path) { .Ok(v)=>v,.Err(_)=>{return .None;} };
+    if (body.len() > MAX_BODY_BYTES) return .None;
+    return match decodePicture(a,body) { .Ok(v)=>.Some(v),.Err(_)=>.None };
+  }
+}
+
+// The sheet's source text stays alive while any unloaded font may need
+// the URL list. Decoded fonts instead borrow their own caller-supplied bytes.
+pub struct Source {
+  pub id: usize, pub base: str, pub rule: FontFaceRule,
+}
+
+impl Source {
+  pub fn hostId(self: &Self) -> u32 { return 0x80000000u32 | @cast<u32>(self.id); }
+}
+
+pub fn declareSheet(a: AllocRef, set: &mut FontSet, base: str, css: str, out: &mut [Source]) -> Result<usize,AllocError> {
+  rules := web.parseStylesheet(css);
+  count: usize = 0;
+  while let .Some(rule) = rules.next() {
+    if let .None = rule.loadable() { continue; }
+    if (count == out.len) return .Err(.OutOfMemory);
+    value := try faceRule(a,&rule);
+    id := try set.declare(value);
+    out[count++] = {id,base,rule};
+  }
+  return .Ok(count);
+}
+
+pub fn serveFont<'a>(a: AllocRef, loader: &mut Loader, set: &mut FontSet<'a>, source: &Source,
+                     storage: &'a mut [u8]) -> Result<bool,AllocError> {
+  if (set.state(source.id) != .Loading) return .Ok(false);
+  urls := source.rule.sources();
+  while let .Some(item) = urls.next() {
+    if (!item.loadable()) continue;
+    name := try item.decodedName(a);
+    body := match loader.read(a,source.base,name.asStr()) { .Ok(v)=>v,.Err(_)=>{continue;} };
+    len := match web.decodeInto(body.asBytes(),storage) { .Ok(v)=>v,.Err(_)=>{continue;} };
+    if (try set.load(source.id,storage[..len],0)) return .Ok(true);
+  }
+  set.markFailed(source.id);
+  return .Ok(true);
+}

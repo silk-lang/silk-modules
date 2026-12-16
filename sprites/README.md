@@ -34,12 +34,25 @@ fn main() -> i32 {
 
 Use `import sprites { IconCache, IconStyle, ImageStore }` and `import graphics.atlas { Atlas, AtlasOptions }`. Create each cache or store with `.make(allocator)` and use the same [atlas](../graphics/atlas.vel) for its lifetime. Keep the allocator alive for all three objects.
 
-1. `cache.registerSvg(source)` checks the XML and copies the source. `assets.icon(index)` returns a static SVG string, or the empty string for an invalid index.
+1. `cache.registerSvg(source)` owns the parsed SVG, including decoded resources. `assets.icon(index)` returns a static SVG string, or the empty string for an invalid index.
 2. Start a frame with `atlas.beginFrame()`. Call `cache.icon(&mut atlas, id, width, height, style)`. A miss [renders the SVG](../svg/) at the requested size. A hit touches the live tile. `IconStyle.Mask` stores one alpha byte per pixel and `IconStyle.Color` stores four premultiplied RGBA bytes. Tile size is capped at 2²⁴ pixels and is subject to the atlas texture limit.
-3. For images, `store.insert(width, height, bytes)` copies tightly packed premultiplied RGBA8. `store.decodePng(file, pixels, scratch)` decodes into caller-provided storage and retains its own RGBA8 copy. Size the two buffers using `pixelCount` and `scratchSize` from [codec.inspect](../codec/). `store.tile(&mut atlas, id)` uploads on first use and after eviction.
+3. For images, `store.insert(width, height, bytes)` copies tightly packed premultiplied RGBA8. `store.decodePng(file, pixels, scratch)` decodes into caller-provided storage and retains its own RGBA8 copy. Size the two buffers using `pixelCount` and `scratchSize` from [codec.inspect](../codec/). For JPEG, pass an exact width × height pixel slice and the i32 scratch space sized by `codec.jpeg_decode.scratchWords` to `store.decodeJpeg(file, pixels, scratch)`. JPEG orientation and profiles are left to the caller. `store.tile(&mut atlas, id)` uploads on first use and after eviction.
 4. Iterate `uploads()` and copy from `uploadBytes()` starting at each upload's byte offset into its texture and bounds. Rows are tightly packed at `bytesPerRow`. Consume these borrowed slices before mutating the cache or store. Call `clearUploads()` after the copy and before starting another frame or removing images.
 5. `cache.prune(&atlas)` drops entries whose tiles have been evicted. `store.remove(&mut atlas, id)` frees a live image and invalidates its generation. Further requests for that handle fail with `SpriteError.InvalidId`.
 
-The icon cache scans its entries linearly and reparses the source on a rasterization miss. The static subset excludes animation, JPEG decoding, the photo and font bundles, and GPU texture writes. It inherits the SVG and PNG modules' format limits.
+The cache indexes tiles by icon, pixel dimensions, CSS viewport, style,
+rounded frame and color. The default sampling rate is 60 frames per second.
+Set a different rate with `IconCache.withOptions`. `iconAt` accepts time in
+seconds and a packed RGBA current color. `iconInViewport` also accepts
+logical CSS dimensions. Positive viewport overrides keep at most four sizes
+per icon, frame, style and color. Masks share a tile across text colors.
 
-Run `vel task check sprites both` from the repository root. [Tests](tests.vel) compare mask and RGBA bytes with the SVG renderer and exercise Loom output, invalid dimensions, malformed inputs, frame protection, re-rendering after eviction, stale handles and PNG uploads.
+Use `classify` to compare black and white renders and detect icons drawn
+entirely in currentColor. Use `makeKey`, `isCached` and `prepareIcon` for
+off-thread rasterization. Keep the prepared display list alive through
+`rasterizePrepared`, then call `insertPreRasterized` on the atlas thread.
+`ImageStore.image` borrows the decoded samples until the next mutation.
+Applications still own GPU texture writes and the underlying resource limits
+apply to SVG, JPEG and PNG decoding.
+
+Run `vel task check sprites both` from the repository root. [Tests](tests.vel) compare mask and RGBA bytes with the SVG renderer and exercise Loom output, invalid dimensions, malformed inputs, frame protection, re-rendering after eviction, stale handles and PNG and JPEG uploads.

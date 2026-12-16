@@ -1,0 +1,123 @@
+// Assemble a packed function subtree after resolving variables and labels.
+// Children precede their parent in the result. The host's realm token is
+// retained separately by every compiled routine, even after unlinking.
+import quickjs.tree { FunctionTree, Definition, NONE }
+import quickjs.variables { Bindings, Diagnostic, resolveVariables }
+import quickjs.labels { resolveLabelsIndexed }
+import debug_positions { SourceIndex }
+import std.mem.ops { replace }
+import quickjs.analyze { CodeFacts, StackScratch, BytecodeError }
+import quickjs.emit { Emitter }
+import atom_table { AtomTable }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.sync.arc { Arc }
+import std.mem.layout { AllocError }
+
+pub enum Failure : u8 { Allocation, Invalid, Compiler, Bytecode }
+pub owned struct Error {
+  pub kind: Failure,
+  pub compiler: Option<Diagnostic>,
+  pub bytecode: BytecodeError,
+}
+fn rejected(e: AllocError) -> Error {
+  result: Error = { .kind = e == .OutOfMemory ? Failure.Allocation : Failure.Invalid, .compiler = .None, .bytecode = { .allocation = e } };
+  return result;
+}
+fn diagnostic(e: Diagnostic) -> Error {
+  kind := e.kind == .Allocation ? Failure.Allocation : Failure.Compiler;
+  result: Error = { .kind = kind, .compiler = .Some(e), .bytecode = { .allocation = .InvalidLayout } };
+  return result;
+}
+
+pub owned struct Function {
+  pub realm: Arc<usize>,
+  pub code: Emitter,
+  pub bindings: Bindings,
+  pub source: ByteBuf,
+  pub children: Vec<u32>,
+  pub definedArgs: u16,
+  pub hasPrototype: bool,
+  pub facts: CodeFacts,
+}
+pub owned struct Program {
+  pub functions: Vec<Function>,
+  pub root: u32,
+}
+
+fn assemble(tree: &mut FunctionTree, table: &AtomTable, realm: &Arc<usize>, index: &mut SourceIndex,
+            graph: &mut StackScratch, fd: Definition) -> Result<Function,Error> {
+  a := tree.a;
+  if (fd.emitter.bytecodeError) return .Err(rejected(.OutOfMemory));
+  outer := Bindings.new(a);
+  parent := fd.parent == NONE ? &mut outer : &mut tree.getMut(fd.parent).bindings;
+  scope := parent.scope;
+  parent.scope = fd.parentScope;
+  resolved := resolveVariables(&mut fd.emitter,table,&mut fd.bindings,parent);
+  parent.scope = scope;
+  if let .Err(e) = resolved {return .Err(diagnostic(e));}
+  if let .Err(e) = resolveLabelsIndexed(&mut fd.emitter,index,!fd.stripDebug) {return .Err(rejected(e));}
+  if let .Err(e) = fd.emitter.finishAtoms(table) {return .Err(rejected(e));}
+  facts := match graph.analyze(fd.emitter.bytes.asSlice()) {
+    .Ok(v) => v,
+    .Err(e) => {
+      kind := e.kind == .Allocation ? Failure.Allocation : Failure.Bytecode;
+      return .Err({ .kind = kind, .compiler = .None, .bytecode = e });
+    },
+  };
+  if (fd.definedArgs > fd.bindings.args.len()) return .Err(rejected(.InvalidLayout));
+  if (fd.stripDebug && !fd.hasEval) {
+    if let .Err(e) = fd.bindings.stripNames(a,table) {return .Err(diagnostic(e));}
+  }
+  fd.emitter.debug = !fd.stripDebug;
+  if (fd.stripSource || fd.stripDebug) { _ := replace<ByteBuf>(&mut fd.source,ByteBuf.new(a)); }
+  result: Function = {
+    .realm = realm.clone(), .code = fd.emitter, .bindings = fd.bindings,
+    .source = fd.source, .children = fd.children, .definedArgs = fd.definedArgs,
+    .hasPrototype = fd.hasPrototype, .facts = facts,
+  };
+  return .Ok(result);
+}
+
+fn finish(tree: &mut FunctionTree, root: u32, table: &AtomTable,
+          realm: &Arc<usize>, text: str) -> Result<Program,Error> {
+  result: Program = { .functions = Vec<Function>.new(tree.a), .root = NONE };
+  if (!tree.live(root)) return .Err(rejected(.InvalidLayout));
+  // Build source checkpoints only once, even for nested definitions.
+  positions := match SourceIndex.build(tree.a,text) {
+    .Ok(v) => v, .Err(e) => {return .Err(rejected(e));},
+  };
+  graph := StackScratch.new(tree.a);
+  cursor := root;
+  while (true) {
+    child := tree.get(cursor).firstChild;
+    if (child != NONE) {cursor = child;continue;}
+    fd := match tree.detach(cursor) { .Ok(v) => v, .Err(e) => {return .Err(rejected(e));} };
+    parent := fd.parent;
+    index := fd.parentConstant;
+    routine := try assemble(tree,table,realm,&mut positions,&mut graph,fd);
+    if (result.functions.len() >= NONE) return .Err(rejected(.Overflow));
+    id := @cast<u32>(result.functions.len());
+    if let .Err(e) = result.functions.push(routine) {return .Err(rejected(e));}
+    if (cursor == root) {result.root = id;break;}
+    slots := &mut tree.getMut(parent).children;
+    if (index == NONE) index = @cast<u32>(slots.len());
+    if (index > slots.len()) return .Err(rejected(.InvalidLayout));
+    if (index == slots.len()) {
+      if let .Err(e) = slots.push(NONE) {return .Err(rejected(e));}
+    }
+    if (slots.asSlice()[index] != NONE) return .Err(rejected(.InvalidLayout));
+    slots.asMutSlice()[index] = id;
+    cursor = parent;
+  }
+  return .Ok(result);
+}
+
+// The requested subtree is consumed on both outcomes. A separately
+// assembled child never consumes the parent or any of its siblings.
+pub fn createFunction(tree: &mut FunctionTree, root: u32, table: &AtomTable,
+                      realm: &Arc<usize>, text: str) -> Result<Program,Error> {
+  result := finish(tree,root,table,realm,text);
+  tree.destroy(root);
+  return result;
+}

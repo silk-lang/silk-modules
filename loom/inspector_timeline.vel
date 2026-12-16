@@ -1,0 +1,239 @@
+// Adapted from ui-inspect-server/src/timeline.silk. Fixed-capacity rings
+// keep recording constant time and retain the newest observations.
+import ui_inspect { Reply, number, quote, decimal }
+import ui_inspect_live { Targets, targetRow, accessibleName }
+import silkui { Tree, NodeKind, NONE }
+import silkui.runtime { Input }
+import std.json { JsonDoc }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+pub import loom.inspector_memory { footprint }
+import std.num { f32IsFinite }
+
+pub const FRAME_LIMIT: usize = 240;
+pub const INTERACTION_LIMIT: usize = 100;
+pub const LONG_TASK_LIMIT: usize = 64;
+
+pub struct Startup { pub windowMs: f32, pub gpuMs: f32, pub firstFrameMs: f32 }
+pub struct Frame {
+  pub frame: u64,
+  pub layoutSkipped: bool,
+  pub layoutPasses: u64,
+  pub repainted: u64,
+  pub replayed: u64,
+  pub fragments: u64,
+  pub primitives: u64,
+  pub glyphs: u64,
+  pub nodes: u64,
+  layout: f32,
+  paint: f32,
+}
+
+pub owned struct Interaction {
+  pub frame: u64, pub input: ByteBuf, pub target: ByteBuf,
+  pub handleMs: f32, pub layoutMs: f32, pub paintMs: f32, pub totalMs: f32,
+}
+
+owned struct LongTask {
+  duration: f32,
+  stack: ByteBuf,
+  interrupted: bool,
+}
+
+pub fn interactionName(input: Input, out: &mut ByteBuf) -> Result<bool,AllocError> {
+  out.clear();
+  match input {
+    .PointerDown(_,_,_)=>{ return out.pushStr("press"); },
+    .PointerUp(_,_)=>{ return out.pushStr("click"); },
+    .Wheel(_,_,_)=>{ return out.pushStr("wheel"); },
+    .TextInput(_)=>{ return out.pushStr("type"); },
+    .Paste(_,_)=>{ return out.pushStr("paste"); },
+    .KeyEvent(k)=>{ if (!k.up) { try out.pushStr("key "); return out.pushStr(k.key); } },
+    _=>{},
+  };
+  return .Ok(false);
+}
+
+pub fn interactionTarget(a: AllocRef, tree: &Tree, input: Input, out: &mut ByteBuf) -> Result<bool,AllocError> {
+  out.clear();
+  id:=match input {
+    .PointerDown(p,_,_)=>tree.hitTest(p.x,p.y),
+    .PointerUp(p,_)=>tree.hitTest(p.x,p.y),
+    .Wheel(p,_,_)=>tree.hitTest(p.x,p.y),
+    _=>tree.focused(),
+  };
+  if (id==NONE) return out.pushStr("the window");
+  if let .Some(n)=tree.view(id) {
+    if (n.kind==NodeKind.Text && n.parent!=NONE) id=n.parent;
+  }
+  targets: Targets = {};
+  if let .Some(row)=targetRow(targets,tree,id,NONE) {
+    if (row.role.len!=0) { try out.pushStr(row.role); try out.push(32); }
+  }
+  name:=ByteBuf.new(a);
+  try accessibleName(tree,id,&mut name);
+  if (!name.isEmpty() && name.len()<=60) return quote(out,name.asStr());
+  try out.push(35);
+  return out.pushU64(id);
+}
+
+fn rounded(ms: f32) -> u64 {
+  return f32IsFinite(ms) && ms>0 && ms<1e15f ? @cast<u64>(ms+0.5f) : 0;
+}
+
+impl Interaction {
+  pub fn slowLine(self: &Self, out: &mut ByteBuf) -> Result<bool,AllocError> {
+    try out.pushStr("silk-ui: slow ");
+    try out.pushStr(self.input.asStr());
+    try out.pushStr(" on ");
+    try out.pushStr(self.target.asStr());
+    try out.pushStr(": ");
+    try out.pushU64(rounded(self.totalMs));
+    try out.pushStr(" ms to the next frame (handlers ");
+    try out.pushU64(rounded(self.handleMs));
+    try out.pushStr(" ms, layout ");
+    try out.pushU64(rounded(self.layoutMs));
+    try out.pushStr(" ms, paint ");
+    try out.pushU64(rounded(self.paintMs));
+    return out.pushStr(" ms)\n");
+  }
+  fn write(self: &Self, out: &mut Reply) -> Result<bool,AllocError> {
+    try out.bytes.pushStr("{\"frame\":");
+    try out.bytes.pushU64(self.frame);
+    try out.string("input",self.input.asStr());
+    try out.string("target",self.target.asStr());
+    try out.coordinate("totalMs",self.totalMs);
+    try out.coordinate("handleMs",self.handleMs);
+    try out.coordinate("layoutMs",self.layoutMs);
+    try out.coordinate("paintMs",self.paintMs);
+    return out.finish();
+  }
+}
+
+pub owned struct Timeline {
+  alloc: AllocRef,
+  pub startup: Option<Startup>,
+  frames: [FRAME_LIMIT]Frame,
+  nextFrame: usize,
+  layout: f32,
+  paint: f32,
+  timing: bool,
+  interactions: Vec<Interaction>,
+  nextInteraction: usize,
+  tasks: Vec<LongTask>,
+  nextTask: usize,
+}
+
+impl Timeline {
+  pub fn make(a: AllocRef) -> Self {
+    t: Self = { .alloc=a, .startup=.None, .interactions=Vec<Interaction>.new(a), .tasks=Vec<LongTask>.new(a) };
+    return t;
+  }
+  pub fn timed(self: &mut Self, layout: f32, paint: f32) {
+    self.layout=layout;
+    self.paint=paint;
+    self.timing=true;
+  }
+  pub fn record(self: &mut Self, frame: Frame) {
+    if (self.nextFrame!=0 && self.frames[(self.nextFrame-1)%FRAME_LIMIT].frame==frame.frame) return;
+    frame.layout=self.layout;
+    frame.paint=self.paint;
+    self.frames[self.nextFrame%FRAME_LIMIT]=frame;
+    self.nextFrame++;
+    self.layout=0;
+    self.paint=0;
+  }
+  pub fn interaction(self: &mut Self, item: Interaction) -> Result<bool,AllocError> {
+    if (self.nextInteraction<INTERACTION_LIMIT) try self.interactions.push(item);
+    else self.interactions.asMutSlice()[self.nextInteraction%INTERACTION_LIMIT]=item;
+    self.nextInteraction++;
+    return .Ok(true);
+  }
+  pub fn recordLongTask(self: &mut Self, duration: f32, stack: str, interrupted: bool) -> Result<bool,AllocError> {
+    task: LongTask = { duration, try ByteBuf.fromStr(self.alloc,stack), interrupted };
+    if (self.nextTask<LONG_TASK_LIMIT) try self.tasks.push(task);
+    else self.tasks.asMutSlice()[self.nextTask%LONG_TASK_LIMIT]=task;
+    self.nextTask++;
+    return .Ok(true);
+  }
+  pub fn describe(self: &Self, doc: &JsonDoc, out: &mut Reply) -> Result<bool,AllocError> {
+    since:=number(doc,doc.root(),"since",0);
+    limit:=number(doc,doc.root(),"limit",FRAME_LIMIT);
+    first:=self.nextFrame>FRAME_LIMIT ? self.nextFrame-FRAME_LIMIT : 0;
+    if (self.nextFrame-first>limit) first=self.nextFrame-@cast<usize>(limit);
+    while (first<self.nextFrame && self.frames[first%FRAME_LIMIT].frame<=since) first++;
+    total:f32=0;
+    slowest:f32=0;
+    try out.bytes.pushStr(",\"frames\":[");
+    for (i:=first; i<self.nextFrame; i++) {
+      f:=&self.frames[i%FRAME_LIMIT];
+      cost:=f.layout+f.paint;
+      if (cost>slowest) slowest=cost;
+      total+=cost;
+      if (i!=first) try out.bytes.push(44);
+      try out.bytes.pushStr("{\"frame\":");
+      try out.bytes.pushU64(f.frame);
+      try out.coordinate("layoutMs",f.layout<0.005f ? 0 : f.layout);
+      try out.coordinate("paintMs",f.paint<0.005f ? 0 : f.paint);
+      try out.boolean("layoutSkipped",f.layoutSkipped);
+      try out.integer("layoutPasses",f.layoutPasses);
+      try out.integer("repainted",f.repainted);
+      try out.integer("replayed",f.replayed);
+      try out.integer("fragments",f.fragments);
+      try out.integer("primitives",f.primitives);
+      try out.integer("glyphs",f.glyphs);
+      try out.integer("nodes",f.nodes);
+      try out.finish();
+    }
+    try out.bytes.push(93);
+    n:=self.nextFrame-first;
+    try out.integer("count",n);
+    try out.boolean("timed",self.timing);
+    try out.coordinate("slowestMs",slowest<0.005f ? 0 : slowest);
+    try out.coordinate("averageMs",n==0 ? 0 : total/@cast<f32>(n));
+    return out.finish();
+  }
+  pub fn performance(self: &Self, doc: &JsonDoc, out: &mut Reply) -> Result<bool,AllocError> {
+    if let .Some(start)=self.startup {
+      try out.bytes.pushStr(",\"startup\":{\"windowMs\":");
+      try decimal(&mut out.bytes,start.windowMs);
+      try out.coordinate("gpuMs",start.gpuMs);
+      try out.coordinate("firstFrameMs",start.firstFrameMs);
+      try out.finish();
+    }
+    try out.integer("memoryBytes",footprint());
+    since:=number(doc,doc.root(),"since",0);
+    limit:=number(doc,doc.root(),"limit",INTERACTION_LIMIT);
+    first:=self.nextInteraction-self.interactions.len();
+    if (self.nextInteraction-first>limit) first=self.nextInteraction-@cast<usize>(limit);
+    items:=self.interactions.asSlice();
+    while (first<self.nextInteraction && items[first%INTERACTION_LIMIT].frame<=since) first++;
+    slow:u64=0;
+    slowest:=first;
+    try out.bytes.pushStr(",\"interactions\":[");
+    for (i:=first; i<self.nextInteraction; i++) {
+      item:=&items[i%INTERACTION_LIMIT];
+      if (i!=first) try out.bytes.push(44);
+      if (item.totalMs>100) slow++;
+      if (item.totalMs>items[slowest%INTERACTION_LIMIT].totalMs) slowest=i;
+      try item.write(out);
+    }
+    try out.bytes.push(93);
+    try out.integer("slow",slow);
+    if (first<self.nextInteraction) { try out.key("slowest"); try items[slowest%INTERACTION_LIMIT].write(out); }
+    try out.bytes.pushStr(",\"longTasks\":[");
+    for (i:=self.nextTask-self.tasks.len(); i<self.nextTask; i++) {
+      task:=&self.tasks.asSlice()[i%LONG_TASK_LIMIT];
+      if (i!=self.nextTask-self.tasks.len()) try out.bytes.push(44);
+      try out.bytes.pushStr("{\"durationMs\":");
+      try decimal(&mut out.bytes,task.duration);
+      try out.boolean("interrupted",task.interrupted);
+      try out.string("stack",task.stack.asStr());
+      try out.finish();
+    }
+    try out.bytes.push(93);
+    return out.finish();
+  }
+}

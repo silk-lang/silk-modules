@@ -1,0 +1,625 @@
+// Memory sessions never enter JS on the nghttp2 callback stack. Callers
+// pull complete, length-prefixed records after send/recv returns.
+pub import portable { Arguments }
+import sys as c { Frame, Provider }
+import std.mem.allocator { AllocRef, createInit, destroy }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.text { eq }
+
+extern fn malloc(n: usize) -> *u8;
+extern fn free(p: *u8) -> void;
+extern fn realloc(p: *u8, n: usize) -> *u8;
+extern fn calloc(n: usize, size: usize) -> *u8;
+extern fn memcpy(dst: *u8, src: *const u8, n: usize) -> *u8;
+
+extern fn memmove(dst: *u8, src: *const u8, n: usize) -> *u8;
+
+// A busy connection can keep queues nonempty indefinitely. Move the
+// live suffix only once the consumed prefix can pay for the copy.
+fn compact(buf: &mut ByteBuf, offset: usize) -> usize {
+  live := buf.len() - offset;
+  if (offset < 4096 || offset < live) return offset;
+  p := buf.asMutBytes().ptr;
+  unsafe { _ := memmove(p, p + offset, live); }
+  buf.truncate(live);
+  return 0;
+}
+
+owned struct Stream {
+  data: ByteBuf,
+  lengths: Vec<usize>,
+  offset: usize,
+  completed: usize,
+  eof: bool,
+  trailers: bool,
+  notified: bool,
+  headers: usize,
+  block: usize,
+  pairs: usize,
+  received: usize,
+  octets: usize,
+}
+
+owned struct State {
+  a: AllocRef,
+  handle: *u8,
+  streams: HashMap<i32, *Stream>,
+  events: ByteBuf,
+  position: usize,
+  memory: usize,
+  native: usize,
+  socket: usize,
+  maxMemory: usize,
+  maxPairs: usize,
+  padding: i32,
+  invalid: u32,
+  maxInvalid: u32,
+  rejected: u32,
+  maxRejected: u32,
+}
+
+impl Drop for State {
+  fn drop(self: &mut Self) {
+    if (self.handle != nullptr) unsafe { c.nghttp2_session_del(self.handle); }
+    for (i: usize = 0; i < self.streams.slotCount(); i++)
+      if (self.streams.slotOccupied(i)) unsafe { destroy<Stream>(&mut self.a, *self.streams.slotVal(i)); }
+  }
+}
+
+pub owned struct Session { a: AllocRef, state: *State }
+
+impl Drop for Session {
+  fn drop(self: &mut Self) { unsafe { destroy<State>(&mut self.a, self.state); } }
+}
+
+// Keep the original requested length in a naturally aligned prefix.
+fn allocate(n: usize, user: *u8, zero: bool) -> *u8 {
+  if (n > ~0usize - 16) return nullptr;
+  unsafe {
+    base := zero ? calloc(1, n + 16) : malloc(n + 16);
+    if (base == nullptr) return nullptr;
+    *@cast<*usize>(base) = n;
+    (*@cast<*State>(user)).native += n;
+    return base + 16;
+  }
+}
+fn alloc(n: usize, user: *u8) -> *u8 { return allocate(n, user, false); }
+fn allocZero(count: usize, size: usize, user: *u8) -> *u8 {
+  if (size != 0 && count > ~0usize / size) return nullptr;
+  return allocate(count * size, user, true);
+}
+fn release(p: *u8, user: *u8) {
+  if (p == nullptr) return;
+  unsafe {
+    (*@cast<*State>(user)).native -= *@cast<*usize>(p - 16);
+    free(p - 16);
+  }
+}
+fn resize(p: *u8, n: usize, user: *u8) -> *u8 {
+  if (p == nullptr) return alloc(n, user);
+  if (n == 0) {
+    release(p, user);
+    return nullptr;
+  }
+  if (n > ~0usize - 16) return nullptr;
+  unsafe {
+    old := *@cast<*usize>(p - 16);
+    base := realloc(p - 16, n + 16);
+    if (base == nullptr) return nullptr;
+    *@cast<*usize>(base) = n;
+    (*@cast<*State>(user)).native = (*@cast<*State>(user)).native - old + n;
+    return base + 16;
+  }
+}
+
+fn word(bytes: str, i: usize) -> u32 {
+  return @cast<u32>(bytes[i]) | (@cast<u32>(bytes[i + 1]) << 8) | (@cast<u32>(bytes[i + 2]) << 16) | (@cast<u32>(bytes[i + 3]) << 24);
+}
+
+impl State {
+  fn fits(self: &Self, n: usize) -> bool {
+    return self.memory + self.native + self.socket + n <= self.maxMemory;
+  }
+  fn find(self: &Self, id: i32) -> *Stream {
+    return match self.streams.get(&id) { .Some(p) => *p, .None => nullptr, };
+  }
+  fn ensure(self: &mut Self, id: i32) -> *Stream {
+    found := self.find(id);
+    if (found != nullptr) return found;
+    limit := unsafe { c.nghttp2_session_get_local_settings(self.handle, 6) };
+    stream: Stream = {
+      .data = ByteBuf.new(self.a), .lengths = Vec<usize>.new(self.a),
+      .octets = limit > 16777215 ? 16777215 : @cast<usize>(limit)
+    };
+    ptr := match createInit<Stream>(&mut self.a, stream) { .Ok(p) => p, .Err(_) => { return nullptr; }, };
+    if let .Err(_) = self.streams.insert(id, ptr) {
+      unsafe { destroy<Stream>(&mut self.a, ptr); }
+      return nullptr;
+    }
+    self.memory += Type.sizeOf<Stream>();
+    return ptr;
+  }
+  fn close(self: &mut Self, id: i32) {
+    if let .Some(ptr) = self.streams.remove(&id) {
+      unsafe {
+        s := &*ptr;
+        self.memory -= Type.sizeOf<Stream>() + s.headers + s.received + s.data.len() - s.offset + (s.lengths.len() - s.completed) * 25;
+        destroy<Stream>(&mut self.a, ptr);
+      }
+    }
+  }
+  fn event(self: &mut Self, kind: i32, id: i32, flags: i32, a: i32, b: i32, p: *u8, n: usize, extra: *u8, m: usize) -> i32 {
+    if let .Err(_) = self.events.reserve(24 + n + m) { return -902; }
+    prefix: [6]i32 = { kind, id, flags, a, b, @cast<i32>(n + m) };
+    hd: str = { unsafe { @cast<*const u8>(&prefix[0]) }, 24 };
+    _ := self.events.pushStr(hd);
+    if (n > 0) {
+      data: str = { p, n };
+      _ := self.events.pushStr(data);
+    }
+    if (m > 0) {
+      data: str = { extra, m };
+      _ := self.events.pushStr(data);
+    }
+    self.memory += 49 + n + m;
+    return 0;
+  }
+  fn signal(self: &mut Self, kind: i32, id: i32, flags: i32, a: i32, b: i32) -> i32 {
+    return self.event(kind, id, flags, a, b, nullptr, 0, nullptr, 0);
+  }
+  fn poll(self: &mut Self, output: &mut ByteBuf) -> i64 {
+    start := self.position;
+    if (start == self.events.len()) return 0;
+    data := self.events.asStr();
+    n := @cast<usize>(word(data, start + 20)) + 24;
+    if let .Err(_) = output.pushStr(data[start..start + n]) { return -901; }
+    // A response submitted between recv and CLOSE delivery can recreate the stream.
+    closed := word(data, start) == 4;
+    id := @cast<i32>(word(data, start + 4));
+    if (closed) self.close(id);
+    self.memory -= n + 25;
+    self.position += n;
+    if (self.position == self.events.len()) {
+      self.position = 0;
+      self.events.clear();
+    } else self.position = compact(&mut self.events, self.position);
+    return 0;
+  }
+}
+
+fn streamId(frame: *Frame) -> i32 {
+  return unsafe { (*frame).kind == 5 ? (*@cast<*c.Push>(frame)).promised : (*frame).stream };
+}
+fn begin(h: *u8, frame: *Frame, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  id := streamId(frame);
+  if (s.find(id) == nullptr && !s.fits(Type.sizeOf<Stream>())) {
+    s.rejected++;
+    if (s.rejected - 1 > s.maxRejected) return -902;
+    unsafe { _ := c.nghttp2_submit_rst_stream(h, 0, id, 11); }
+    return -521;
+  }
+  item := s.ensure(id);
+  if (item == nullptr) return -902;
+  s.rejected = 0;
+  unsafe {
+    (*item).pairs = 0;
+    (*item).block = 0;
+  }
+  return 0;
+}
+fn header(h: *u8, frame: *Frame, name: *u8, n: usize, value: *u8, m: usize, flags: u8, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  id := streamId(frame);
+  item := s.find(id);
+  if (item == nullptr) return -521;
+  if (n == 0) return 0;
+  charge := n + m + 32;
+  st := unsafe { &mut *item };
+  if (!s.fits(charge) || st.pairs >= s.maxPairs || st.block + charge > st.octets) {
+    unsafe { _ := c.nghttp2_submit_rst_stream(h, 0, id, 11); }
+    return -521;
+  }
+  st.pairs++;
+  st.block += charge;
+  st.headers += charge;
+  s.memory += charge;
+  return s.event(1, id, @cast<i32>(flags), @cast<i32>(n), 0, name, n, value, m);
+}
+fn skipHeader(h: *u8, frame: *Frame, name: *u8, n: usize, value: *u8, m: usize, flags: u8, user: *u8) -> i32 { return 0; }
+fn invalid(h: *u8, frame: *Frame, code: i32, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  s.invalid++;
+  if (s.invalid - 1 > s.maxInvalid) {
+    _ := s.signal(10, 0, 0, code, 0);
+    return -902;
+  }
+  hd := unsafe { *frame };
+  return s.signal(14, hd.stream, 0, code, @cast<i32>(hd.kind));
+}
+fn errorMessage(h: *u8, code: i32, message: *u8, n: usize, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  return s.event(15, 0, 0, code, 0, message, n, nullptr, 0);
+}
+fn padding(h: *u8, frame: *Frame, maximum: usize, user: *u8) -> i64 {
+  strategy := unsafe { (*@cast<*State>(user)).padding };
+  if (strategy == 2) return @cast<i64>(maximum);
+  n := unsafe { (*frame).length };
+  if (strategy == 1 && (n + 9) % 8 != 0) n += 8 - (n + 9) % 8;
+  return @cast<i64>(n > maximum ? maximum : n);
+}
+
+fn received(h: *u8, frame: *Frame, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  hd := unsafe { *frame };
+  a: i32 = 0;
+  b: i32 = 0;
+  data: *u8 = nullptr;
+  n: usize = 0;
+  unsafe {
+    if (hd.kind == 0) {
+      a = @cast<i32>(hd.length);
+      if (hd.length == 0 && (hd.flags & 1) == 0) {
+        s.invalid++;
+        if (s.invalid - 1 > s.maxInvalid) {
+          _ := s.signal(10, 0, 0, 0, 0);
+          return -902;
+        }
+      }
+    } else if (hd.kind == 1) a = (*@cast<*c.Headers>(frame)).category;
+    else if (hd.kind == 5) a = (*@cast<*c.Push>(frame)).promised;
+    else if (hd.kind == 6 || hd.kind == 2) {
+      data = @cast<*u8>(frame) + Type.sizeOf<Frame>();
+      n = hd.kind == 6 ? 8 : Type.sizeOf<c.Priority>();
+    } else if (hd.kind == 7) {
+      g := *@cast<*c.Goaway>(frame);
+      a = g.last;
+      b = @cast<i32>(g.error);
+      data = g.data;
+      n = g.length;
+    } else if (hd.kind == 4 && (hd.flags & 1) == 0) {
+      values := *@cast<*c.Settings>(frame);
+      data = @cast<*u8>(values.entries);
+      n = values.count * Type.sizeOf<c.Setting>();
+    } else if (hd.kind == 10) {
+      alt := *@cast<*c.AltSvc>((*@cast<*c.Extension>(frame)).payload);
+      return s.event(11, hd.stream, 0, @cast<i32>(alt.originLength), 0, alt.origin, alt.originLength, alt.value, alt.valueLength);
+    } else if (hd.kind == 12) {
+      origins := *@cast<*c.Origin>((*@cast<*c.Extension>(frame)).payload);
+      for (i: usize = 0; i < origins.count; i++) {
+        e := origins.entries[i];
+        rc := s.event(12, 0, 0, 0, 0, e.origin, e.length, nullptr, 0);
+        if (rc != 0) return rc;
+      }
+      return s.signal(13, 0, 0, 0, 0);
+    }
+  }
+  rc := s.event(2, hd.stream, @cast<i32>(hd.flags), @cast<i32>(hd.kind), a, data, n, nullptr, 0);
+  if (rc == 0 && hd.kind == 7) return s.event(8, a, 0, b, 0, data, n, nullptr, 0);
+  return rc;
+}
+fn sent(h: *u8, frame: *Frame, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  hd := unsafe { *frame };
+  return s.signal(5, hd.stream, @cast<i32>(hd.flags), @cast<i32>(hd.kind), @cast<i32>(hd.length));
+}
+fn notSent(h: *u8, frame: *Frame, code: i32, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  hd := unsafe { *frame };
+  return s.signal(9, hd.stream, 0, code, @cast<i32>(hd.kind));
+}
+fn chunk(h: *u8, flags: u8, id: i32, data: *u8, n: usize, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  st := s.find(id);
+  if (st != nullptr) {
+    unsafe { (*st).received += n; }
+    s.memory += n;
+  }
+  rc := unsafe { c.nghttp2_session_consume_connection(h, n) };
+  if (rc != 0) return rc;
+  return s.event(3, id, @cast<i32>(flags), 0, 0, data, n, nullptr, 0);
+}
+fn closed(h: *u8, id: i32, code: u32, user: *u8) -> i32 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  s.close(id);
+  return s.signal(4, id, 0, @cast<i32>(code), 0);
+}
+fn readBody(h: *u8, id: i32, dst: *u8, capacity: usize, flags: *u32, source: *u8, user: *u8) -> i64 {
+  s := unsafe { &mut *@cast<*State>(user) };
+  st := s.find(id);
+  if (st == nullptr) return -521;
+  body := unsafe { &mut *st };
+  n := body.data.len() - body.offset;
+  if (n > capacity) n = capacity;
+  if (n > 0) unsafe { _ := memcpy(dst, body.data.asStr().ptr + body.offset, n); }
+  body.offset += n;
+  s.memory -= n;
+  // Track remaining lengths, so moving a partial body never requires
+  // rebasing all outstanding write boundaries.
+  sent := n;
+  while (body.completed < body.lengths.len()) {
+    remaining := body.lengths.asSlice()[body.completed];
+    if (remaining > sent) {
+      body.lengths.asMutSlice()[body.completed] = remaining - sent;
+      break;
+    }
+    sent -= remaining;
+    body.completed++;
+    s.memory -= 25;
+    if (s.signal(6, id, 0, 0, 0) != 0) return -902;
+  }
+  if (body.offset == body.data.len()) {
+    body.data.clear();
+    body.lengths.clear();
+    body.completed = 0;
+    body.offset = 0;
+    if (body.eof) {
+      unsafe { *flags = body.trailers ? 3 : 1; }
+      if (body.trailers && !body.notified) {
+        body.notified = true;
+        if (s.signal(7, id, 0, 0, 0) != 0) return -902;
+      }
+      return @cast<i64>(n);
+    }
+  } else {
+    body.offset = compact(&mut body.data, body.offset);
+    live := body.lengths.len() - body.completed;
+    if (body.completed >= 256 && body.completed >= live) {
+      lengths := body.lengths.asMutSlice();
+      for (i: usize = 0; i < live; i++) lengths[i] = lengths[body.completed + i];
+      body.lengths.truncate(live);
+      body.completed = 0;
+    }
+  }
+  return n == 0 ? -508 : @cast<i64>(n);
+}
+
+fn initialize(ptr: *State, server: bool, config: str) -> i32 {
+  s := unsafe { &mut *ptr };
+  callbacks: *u8 = nullptr;
+  opts: *u8 = nullptr;
+  unsafe {
+    rc := c.nghttp2_session_callbacks_new(&mut callbacks);
+    if (rc != 0) return rc;
+    rc = c.nghttp2_option_new(&mut opts);
+    if (rc != 0) {
+      c.nghttp2_session_callbacks_del(callbacks);
+      return rc;
+    }
+    c.nghttp2_option_set_no_auto_window_update(opts, 1);
+    c.nghttp2_option_set_no_closed_streams(opts, 1);
+    c.nghttp2_option_set_peer_max_concurrent_streams(opts, 100);
+    if (!server) {
+      c.nghttp2_option_set_builtin_recv_extension_type(opts, 10);
+      c.nghttp2_option_set_builtin_recv_extension_type(opts, 12);
+    }
+    if (config.len == 64) {
+      mask := word(config, 0);
+      if ((mask & 1) != 0) c.nghttp2_option_set_max_deflate_dynamic_table_size(opts, @cast<usize>(word(config, 4)));
+      if ((mask & 2) != 0) c.nghttp2_option_set_max_reserved_remote_streams(opts, word(config, 8));
+      if ((mask & 4) != 0) c.nghttp2_option_set_max_send_header_block_length(opts, @cast<usize>(word(config, 12)));
+      if ((mask & 8) != 0) c.nghttp2_option_set_peer_max_concurrent_streams(opts, word(config, 16));
+      if ((mask & 16) != 0) c.nghttp2_option_set_max_settings(opts, @cast<usize>(word(config, 20)));
+      if ((mask & 32) != 0) c.nghttp2_option_set_no_rfc9113_leading_and_trailing_ws_validation(opts, @cast<i32>(word(config, 60)));
+      if (word(config, 52) != 0) c.nghttp2_option_set_stream_reset_rate_limit(opts, @cast<u64>(word(config, 44)), @cast<u64>(word(config, 48)));
+      s.maxMemory = @cast<usize>(word(config, 24)) | (@cast<usize>(word(config, 56)) << 32);
+      s.maxPairs = @cast<usize>(word(config, 28));
+      s.padding = @cast<i32>(word(config, 32));
+    }
+    c.nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, begin);
+    c.nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(callbacks, invalid);
+    c.nghttp2_session_callbacks_set_on_invalid_header_callback(callbacks, skipHeader);
+    c.nghttp2_session_callbacks_set_error_callback2(callbacks, errorMessage);
+    if (s.padding != 0) c.nghttp2_session_callbacks_set_select_padding_callback(callbacks, padding);
+    c.nghttp2_session_callbacks_set_on_header_callback(callbacks, header);
+    c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, received);
+    c.nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, sent);
+    c.nghttp2_session_callbacks_set_on_frame_not_send_callback(callbacks, notSent);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, chunk);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, closed);
+    user := @cast<*u8>(ptr);
+    mem: c.Memory = { user, alloc, release, allocZero, resize };
+    if (server) rc = c.nghttp2_session_server_new3(&mut s.handle, callbacks, user, opts, &mut mem);
+    else rc = c.nghttp2_session_client_new3(&mut s.handle, callbacks, user, opts, &mut mem);
+    c.nghttp2_session_callbacks_del(callbacks);
+    c.nghttp2_option_del(opts);
+    return rc;
+  }
+}
+
+impl Session {
+  pub fn open(a: AllocRef, server: bool, config: str) -> Result<Self, i32> {
+    state: State = {
+      .a = a, .streams = HashMap<i32, *Stream>.new(a), .events = ByteBuf.new(a),
+      .maxMemory = 10000000, .maxPairs = 128, .maxInvalid = 1000, .maxRejected = 100, .memory = Type.sizeOf<State>()
+    };
+    ptr := match createInit<State>(&mut a, state) { .Ok(p) => p, .Err(_) => { return .Err(-901); }, };
+    session: Self = { a, ptr };
+    rc := initialize(ptr, server, config);
+    if (rc != 0) return .Err(rc);
+    return .Ok(session);
+  }
+}
+
+fn headers(s: &mut State, op: str, args: &Arguments) -> i64 {
+  data := args.data;
+  if ((eq(op, "request") || eq(op, "push")) && !s.fits(Type.sizeOf<Stream>() + data.len)) return -901;
+  fields := Vec<c.NV>.new(s.a);
+  i: usize = 0;
+  while (i < data.len) {
+    if (data.len - i < 12) return -501;
+    n := @cast<usize>(word(data, i));
+    m := @cast<usize>(word(data, i + 4));
+    flags := word(data, i + 8);
+    i += 12;
+    // Only NO_INDEX can be accepted here. NO_COPY would retain a borrow.
+    if (n + m > data.len - i || flags > 1) return -501;
+    start := unsafe { @cast<*u8>(data.ptr) + i };
+    item: c.NV = { start, unsafe { start + n }, n, m, @cast<u8>(flags) };
+    if let .Err(_) = fields.push(item) { return -901; }
+    i += n + m;
+  }
+  provider: Provider = { nullptr, readBody };
+  h := s.handle;
+  id := args.stream;
+  n := fields.len();
+  list := fields.asMutSlice().ptr;
+  rc: i32 = 0;
+  unsafe {
+    src: *Provider = (args.flags & 1) == 0 ? &mut provider : nullptr;
+    if (eq(op, "request")) rc = c.nghttp2_submit_request(h, nullptr, list, n, src, nullptr);
+    else if (eq(op, "respond")) rc = c.nghttp2_submit_response(h, id, list, n, src);
+    else if (eq(op, "push")) rc = c.nghttp2_submit_push_promise(h, 0, id, list, n, nullptr);
+    else if (eq(op, "info")) rc = c.nghttp2_submit_headers(h, 0, id, nullptr, list, n, nullptr);
+    else rc = c.nghttp2_submit_trailer(h, id, list, n);
+    if (rc >= 0) {
+      st := s.ensure(rc > 0 ? rc : id);
+      if (st == nullptr) return -901;
+      charge := data.len + n * 20;
+      (*st).headers += charge;
+      s.memory += charge;
+    }
+  }
+  return @cast<i64>(rc);
+}
+
+fn origins(s: &State, data: str) -> i64 {
+  values := Vec<c.OriginEntry>.new(s.a);
+  i: usize = 0;
+  while (i < data.len) {
+    if (data.len - i < 4) return -501;
+    n := @cast<usize>(word(data, i));
+    i += 4;
+    if (n > data.len - i) return -501;
+    origin: c.OriginEntry = { unsafe { @cast<*u8>(data.ptr) + i }, n };
+    if let .Err(_) = values.push(origin) { return -901; }
+    i += n;
+  }
+  n := values.len();
+  return unsafe { @cast<i64>(c.nghttp2_submit_origin(s.handle, 0, values.asMutSlice().ptr, n)) };
+}
+
+fn write(s: &mut State, op: str, args: &Arguments) -> i64 {
+  id := args.stream;
+  ptr := s.find(id);
+  if (ptr == nullptr) return -510;
+  st := unsafe { &mut *ptr };
+  if (eq(op, "finish")) {
+    st.trailers = false;
+    st.eof = true;
+    provider: Provider = { nullptr, readBody };
+    return unsafe { @cast<i64>(c.nghttp2_submit_data(s.handle, 1, id, &mut provider)) };
+  }
+  if (eq(op, "write")) {
+    if (st.eof) return -501;
+    if let .Err(_) = st.lengths.reserve(1) { return -901; }
+    if let .Err(_) = st.data.pushStr(args.data) { return -901; }
+    _ := st.lengths.push(args.data.len);
+    s.memory += args.data.len + 25;
+  } else {
+    st.eof = true;
+    st.trailers = args.number != 0;
+  }
+  unsafe { _ := c.nghttp2_session_resume_data(s.handle, id); }
+  return 0;
+}
+
+impl Session {
+  // A nonnegative return is the native operation result. Negative values
+  // are nghttp2 errors. send and poll append a single record to output.
+  pub fn command(self: &mut Self, op: str, args: &Arguments, output: &mut ByteBuf) -> i64 {
+    s := unsafe { &mut *self.state };
+    h := s.handle;
+    id := args.stream;
+    value := args.number;
+    p := unsafe { @cast<*u8>(args.data.ptr) };
+    n := args.data.len;
+    if (eq(op, "poll")) return s.poll(output);
+    if (eq(op, "recv")) {
+      s.memory += n;
+      rc := unsafe { c.nghttp2_session_mem_recv(h, p, n) };
+      s.memory -= n;
+      return rc;
+    }
+    if (eq(op, "send")) {
+      ptr: *u8 = nullptr;
+      rc := unsafe { c.nghttp2_session_mem_send(h, &mut ptr) };
+      if (rc <= 0) return rc;
+      message: str = { ptr, @cast<usize>(rc) };
+      if let .Err(_) = output.pushStr(message) { return -901; }
+      return 0;
+    }
+    if (eq(op, "limits")) {
+      s.maxInvalid = @cast<u32>(id);
+      s.maxRejected = @cast<u32>(value);
+      return 0;
+    }
+    if (eq(op, "socketMemory")) {
+      s.socket = @cast<usize>(@cast<u32>(id));
+      return 0;
+    }
+    if (eq(op, "write") || eq(op, "end") || eq(op, "finish")) return write(s, op, args);
+    if (eq(op, "request") || eq(op, "respond") || eq(op, "info") || eq(op, "trailers") || eq(op, "push")) return headers(s, op, args);
+    if (eq(op, "origin")) return origins(s, args.data);
+    unsafe {
+      if (eq(op, "consume")) {
+        if (value < 0) return -501;
+        st := s.find(id);
+        if (st != nullptr) {
+          m := @cast<usize>(value) > (*st).received ? (*st).received : @cast<usize>(value);
+          (*st).received -= m;
+          s.memory -= m;
+        }
+        return @cast<i64>(c.nghttp2_session_consume_stream(h, id, @cast<usize>(value)));
+      }
+      if (eq(op, "wantWrite")) return c.nghttp2_session_want_write(h) != 0 ? 1 : 0;
+      if (eq(op, "wantIO")) return c.nghttp2_session_want_read(h) != 0 || c.nghttp2_session_want_write(h) != 0 ? 1 : 0;
+      if (eq(op, "settings")) {
+        if (n % 8 != 0) return -501;
+        values := Vec<c.Setting>.new(s.a);
+        for (i: usize = 0; i < n; i += 8) {
+          setting: c.Setting = { @cast<i32>(word(args.data, i)), word(args.data, i + 4) };
+          if let .Err(_) = values.push(setting) { return -901; }
+        }
+        return @cast<i64>(c.nghttp2_submit_settings(h, 0, values.asMutSlice().ptr, n / 8));
+      }
+      if (eq(op, "altsvc")) return @cast<i64>(c.nghttp2_submit_altsvc(h, 0, id, p, n, @cast<*u8>(args.extra.ptr), args.extra.len));
+      if (eq(op, "ping")) {
+        if (n != 8) return -501;
+        return @cast<i64>(c.nghttp2_submit_ping(h, 0, p));
+      }
+      if (eq(op, "rst")) return @cast<i64>(c.nghttp2_submit_rst_stream(h, 0, id, @cast<u32>(value)));
+      if (eq(op, "goaway")) return @cast<i64>(c.nghttp2_submit_goaway(h, 0, id, @cast<u32>(value), @cast<*u8>(args.extra.ptr), args.extra.len));
+      if (eq(op, "terminate")) return @cast<i64>(c.nghttp2_session_terminate_session(h, @cast<u32>(id)));
+      if (eq(op, "window")) return @cast<i64>(c.nghttp2_session_set_local_window_size(h, 0, id, @cast<i32>(value)));
+      if (eq(op, "remoteSetting") || eq(op, "localSetting")) {
+        // nghttp2 aborts for unknown settings, including the reserved ID 7.
+        if (id < 1 || id == 7 || id > 9) return -501;
+        return @cast<i64>(eq(op, "remoteSetting") ? c.nghttp2_session_get_remote_settings(h, id) : c.nghttp2_session_get_local_settings(h, id));
+      }
+      if (eq(op, "lastStream")) return @cast<i64>(c.nghttp2_session_get_last_proc_stream_id(h));
+      if (eq(op, "localWindow")) return @cast<i64>(id == 0 ? c.nghttp2_session_get_local_window_size(h) : c.nghttp2_session_get_stream_local_window_size(h, id));
+      if (eq(op, "remoteWindow")) return @cast<i64>(id == 0 ? c.nghttp2_session_get_remote_window_size(h) : c.nghttp2_session_get_stream_remote_window_size(h, id));
+      if (eq(op, "localClose")) return @cast<i64>(c.nghttp2_session_get_stream_local_close(h, id));
+      if (eq(op, "remoteClose")) return @cast<i64>(c.nghttp2_session_get_stream_remote_close(h, id));
+      if (eq(op, "streamState") || eq(op, "weight") || eq(op, "sumWeight")) {
+        stream := c.nghttp2_session_find_stream(h, id);
+        if (stream == nullptr) return 0;
+        if (eq(op, "streamState")) return @cast<i64>(c.nghttp2_stream_get_state(stream));
+        if (eq(op, "weight")) return @cast<i64>(c.nghttp2_stream_get_weight(stream));
+        return @cast<i64>(c.nghttp2_stream_get_sum_dependency_weight(stream));
+      }
+      if (eq(op, "nextStream")) return @cast<i64>(c.nghttp2_session_get_next_stream_id(h));
+      if (eq(op, "setNextStream")) return @cast<i64>(c.nghttp2_session_set_next_stream_id(h, id));
+      if (eq(op, "effectiveLocalWindow")) return @cast<i64>(c.nghttp2_session_get_effective_local_window_size(h));
+      if (eq(op, "effectiveRecvLength")) return @cast<i64>(c.nghttp2_session_get_effective_recv_data_length(h));
+      if (eq(op, "outboundSize")) return @cast<i64>(c.nghttp2_session_get_outbound_queue_size(h));
+      if (eq(op, "inflateSize")) return @cast<i64>(c.nghttp2_session_get_hd_inflate_dynamic_table_size(h));
+      if (eq(op, "deflateSize")) return @cast<i64>(c.nghttp2_session_get_hd_deflate_dynamic_table_size(h));
+    }
+    return -501;
+  }
+}

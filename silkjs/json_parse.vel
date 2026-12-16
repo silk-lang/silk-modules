@@ -1,0 +1,239 @@
+// Recursive JSON materialization with optional detachable source records.
+// The caller lends the input bytes. A detached graph and detached records
+// separately pin the VM values they need across host-turn collections.
+import lexer { Lexer }
+import tokens as tok { Token, LexicalContext }
+import value { Value, item, boolean, number, nan, infinity, undefined, reference }
+import handles { OwnedValue }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { take }
+
+pub interface Host {
+  fn jsonText(self: &mut Self, bytes: str) -> Result<Value,AllocError>;
+  fn jsonContainer(self: &mut Self, array: bool) -> Result<Value,AllocError>;
+  fn jsonStore(self: &mut Self, obj: Value, key: Value, child: Value) -> Result<bool,AllocError>;
+  fn jsonOwn(self: &mut Self, value: Value) -> Result<OwnedValue,AllocError>;
+}
+
+pub enum Kind : u8 { Empty, Primitive, Object, Array }
+pub struct Span { pub start: usize, pub length: usize }
+pub struct Position { pub offset: usize, pub line: usize, pub column: usize }
+pub enum Error { Syntax(Position), StackOverflow(Position), Allocation(AllocError) }
+pub struct Options { pub extended: bool, pub capture: bool, pub maxDepth: usize }
+struct Entry { key: u32, child: usize }
+owned struct Node {
+  value: Value, kind: Kind, span: Span, children: Vec<Entry>,
+}
+
+pub owned struct Records<'a> {
+  source: str<'a>,
+  a: AllocRef,
+  nodes: Vec<Node>,
+  table: HashMap<u64,usize>,
+  pins: Vec<OwnedValue>,
+  capture: bool,
+  pin: bool,
+  pub failed: bool,
+  pub overflow: bool,
+  pub offset: usize,
+}
+
+impl<'a> Records<'a> {
+  pub fn new(a: AllocRef, source: str<'a>, capture: bool, pin: bool) -> Self {
+    return { .source=source,.a=a,.nodes=Vec<Node>.new(a),.table=HashMap<u64,usize>.new(a),
+      .pins=Vec<OwnedValue>.new(a),.capture=capture,.pin=pin };
+  }
+  pub fn root(self: &Self) -> Option<usize> {
+    return self.nodes.isEmpty() ? .None : .Some(0);
+  }
+  pub fn originalValue(self: &Self, record: usize) -> Value {
+    return self.nodes.asSlice()[record].value;
+  }
+  pub fn kind(self: &Self, record: usize) -> Kind { return self.nodes.asSlice()[record].kind; }
+  pub fn sourceBytes(self: &Self) -> str<'a> { return self.source; }
+  pub fn sourceSpan(self: &Self, record: usize) -> Option<Span> {
+    if (self.kind(record) != .Primitive) return .None;
+    return .Some(self.nodes.asSlice()[record].span);
+  }
+  pub fn primitiveSource(self: &Self, record: usize) -> Option<str<'a>> {
+    span := match self.sourceSpan(record) { .Some(s)=>s,.None=>{return .None;} };
+    return .Some(self.source[span.start..span.start+span.length]);
+  }
+  pub fn childCount(self: &Self, record: usize) -> usize {
+    return self.nodes.asSlice()[record].children.len();
+  }
+  pub fn arrayElement(self: &Self, record: usize, index: usize) -> Option<usize> {
+    if (self.kind(record) != .Array || index >= self.childCount(record)) return .None;
+    return .Some(self.nodes.asSlice()[record].children.asSlice()[index].child);
+  }
+  pub fn find(self: &Self, record: usize, key: u32) -> Option<usize> {
+    if (self.kind(record) != .Object) return .None;
+    count := self.childCount(record);
+    if (count > 8) {
+      hash := (@cast<u64>(record)<<32)|@cast<u64>(key);
+      return match self.table.get(&hash) { .Some(hit)=>.Some(*hit),.None=>.None };
+    }
+    entries := self.nodes.asSlice()[record].children.asSlice();
+    for (i: usize = 0; i < count; i++) if (entries[i].key == key) return .Some(entries[i].child);
+    return .None;
+  }
+  fn fail(self: &mut Self, offset: usize) -> Value {
+    self.failed = true;
+    self.offset = offset;
+    return undefined();
+  }
+  fn position(self: &Self) -> Position {
+    point: Position = { self.offset,1,1 };
+    for (i: usize=0; i<self.offset && i<self.source.len; i++) {
+      if (self.source[i] == 13 || self.source[i] == 10) {
+        if (self.source[i] == 10 && i>0 && self.source[i-1] == 13) continue;
+        point.line++;
+        point.column=1;
+      } else if ((self.source[i]&192)!=128) point.column++;
+    }
+    return point;
+  }
+  fn record(self: &mut Self, host: &mut dyn Host, value: Value, kind: Kind, token: Token) -> Result<usize,AllocError> {
+    if (!self.capture) return .Ok(0);
+    index := self.nodes.len();
+    if (index >= 0xffffffffu32) return .Err(.Overflow);
+    if (self.pin && (reference(value) || value.tag == .String)) try self.pins.push(try host.jsonOwn(value));
+    node: Node = { kind == .Empty ? undefined() : value,kind,{token.start,token.end-token.start},Vec<Entry>.new(self.a) };
+    try self.nodes.push(node);
+    return .Ok(index);
+  }
+  fn attach(self: &mut Self, parent: usize, key: Value, child: usize) -> Result<bool,AllocError> {
+    entry: Entry = { key.id,child };
+    try self.nodes.asMutSlice()[parent].children.push(entry);
+    if (key.tag == .Undefined) return .Ok(true);
+    // The pinned implementation scans from the first child through eight
+    // entries, then indexes the newest occurrence of each duplicate key.
+    entries := self.nodes.asSlice()[parent].children.asSlice();
+    if (entries.len > 8) {
+      for (i: usize = entries.len == 9 ? 0 : entries.len-1; i < entries.len; i++) {
+        hash := (@cast<u64>(parent)<<32)|@cast<u64>(entries[i].key);
+        try self.table.insert(hash,entries[i].child);
+      }
+    }
+    return .Ok(true);
+  }
+}
+
+pub owned struct ParsedJson<'a> {
+  root: Value,
+  pin: Option<OwnedValue>,
+  sourceRecords: Option<Records<'a>>,
+}
+impl<'a> ParsedJson<'a> {
+  pub fn value(self: &Self) -> Value { return self.root; }
+  pub fn takeValue(self: &mut Self) -> Option<OwnedValue> {
+    self.root = undefined();
+    return take<OwnedValue>(&mut self.pin);
+  }
+  pub fn records(self: &Self) -> &Option<Records<'a>> { return &self.sourceRecords; }
+  pub fn takeRecords(self: &mut Self) -> Option<Records<'a>> {
+    return take<Records<'a>>(&mut self.sourceRecords);
+  }
+}
+
+fn next(lex: &mut Lexer, records: &mut Records) -> Result<Token,AllocError> {
+  return match lex.next() {
+    .Ok(t)=>.Ok(t),
+    .Err(error)=>{
+      if (error.reason == .Allocation) return .Err(.OutOfMemory);
+      records.fail(error.offset);
+      .Ok(Token.make(tok.TOK_EOF,error.offset,error.offset))
+    },
+  };
+}
+
+fn value(host: &mut dyn Host, lex: &mut Lexer, records: &mut Records, token: Token,
+    extended: bool, remaining: usize) -> Result<Value,AllocError> {
+  if (records.failed) return .Ok(undefined());
+  if (token.kind != 91 && token.kind != 123) {
+    primitive := undefined();
+    kind := Kind.Primitive;
+    if (token.kind == tok.TOK_STRING) {
+      text := match lex.value(token) { .Some(s)=>s,.None=>{return .Ok(records.fail(token.start));} };
+      primitive = try host.jsonText(text);
+    } else if (token.kind == tok.TOK_NUMBER) primitive = number(token.number);
+    else if (token.kind == tok.TOK_IDENT) {
+      name := lex.spelling(token);
+      if (name=="true") primitive = boolean(true);
+      else if (name=="false") primitive = boolean(false);
+      else if (name=="null") primitive = item(.Null,0);
+      else if (extended && (name=="NaN" || name=="Infinity")) {
+        primitive = number(name=="NaN" ? nan() : infinity());
+        kind = .Empty;
+      } else return .Ok(records.fail(token.start));
+    } else return .Ok(records.fail(token.start));
+    if (records.capture) try records.record(host,primitive,kind,token);
+    return .Ok(primitive);
+  }
+  if (remaining == 0) {
+    records.overflow=true;
+    return .Ok(records.fail(token.start));
+  }
+  array := token.kind == 91;
+  obj := try host.jsonContainer(array);
+  parent := try records.record(host,obj,array ? Kind.Array : Kind.Object,token);
+  close: i32 = array ? 93 : 125;
+  current := try next(lex,records);
+  if (current.kind == close) return .Ok(obj);
+  while (!records.failed) {
+    key := undefined();
+    if (!array) {
+      if (current.kind != tok.TOK_STRING && !(extended && current.kind == tok.TOK_IDENT))
+        return .Ok(records.fail(current.start));
+      text := match lex.value(current) { .Some(s)=>s,.None=>{return .Ok(records.fail(current.start));} };
+      key = try host.jsonText(text);
+      if (records.pin && records.capture) try records.pins.push(try host.jsonOwn(key));
+      colon := try next(lex,records);
+      if (colon.kind != 58) return .Ok(records.fail(colon.start));
+      current = try next(lex,records);
+    }
+    index := records.nodes.len();
+    child := try value(host,lex,records,current,extended,remaining-1);
+    if (records.failed) return .Ok(undefined());
+    if (!try host.jsonStore(obj,key,child)) return .Ok(records.fail(current.start));
+    if (records.capture) try records.attach(parent,key,index);
+    separator := try next(lex,records);
+    if (separator.kind == close) break;
+    if (separator.kind != 44) return .Ok(records.fail(separator.start));
+    current = try next(lex,records);
+    if (extended && current.kind == close) break;
+  }
+  return .Ok(obj);
+}
+
+// Script callbacks cannot trigger collection inside the active turn.
+// This path can borrow graph edges without pinning every node.
+pub fn materialize(host: &mut dyn Host, records: &mut Records, extended: bool, maxDepth: usize) -> Result<Value,AllocError> {
+  lex := Lexer.make(records.a,records.source,LexicalContext.jsonSource(extended));
+  first := try next(&mut lex,records);
+  depth := maxDepth == 0 || maxDepth > 256 ? 256 : maxDepth;
+  result := try value(host,&mut lex,records,first,extended,depth);
+  if (records.failed) return .Ok(undefined());
+  last := try next(&mut lex,records);
+  if (last.kind != tok.TOK_EOF) return .Ok(records.fail(last.start));
+  return .Ok(result);
+}
+
+pub fn parse<'a>(a: AllocRef, host: &mut dyn Host, source: str<'a>, options: Options) -> Result<ParsedJson<'a>,Error> {
+  records := Records.new(a,source,options.capture,true);
+  root := match materialize(host,&mut records,options.extended,options.maxDepth) {
+    .Ok(v)=>v,.Err(e)=>{return .Err(.Allocation(e));}
+  };
+  if (records.failed) {
+    at := records.position();
+    if (records.overflow) return .Err(.StackOverflow(at));
+    return .Err(.Syntax(at));
+  }
+  owner := match host.jsonOwn(root) { .Ok(v)=>v,.Err(e)=>{return .Err(.Allocation(e));} };
+  result: ParsedJson<'a> = { .root=root,.pin=.Some(owner),.sourceRecords=.None };
+  if (options.capture) result.sourceRecords=.Some(records);
+  return .Ok(result);
+}

@@ -1,0 +1,227 @@
+// Typed children for one component contract. Keys select retained state.
+// A parent can own several lists and each child model can own its own lists.
+import loom { Html, HtmlError }
+import loom.diff { Child, DiffState, Mutation, Kind, NONE }
+import loom.runtime { Inbox }
+pub import loom.runtime { Handle }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+
+pub struct Component<A, P, M, O> {
+  pub init: *fn(AllocRef, &P) -> Result<A, AllocError>,
+  pub same: *fn(&P, &P) -> bool,
+  pub propsChanged: *fn(&mut A, &P, &P),
+  pub update: *fn(&mut A, &P, M) -> Option<O>,
+  pub view: *fn(&A, &P, &mut Html),
+}
+
+pub struct Description<P, O, Parent> {
+  pub child: Child,
+  pub props: P,
+  pub map: *fn(O) -> Parent,
+}
+
+pub owned struct Mounted<A, P, O, Parent> {
+  pub model: A,
+  pub props: P,
+  pub map: *fn(O) -> Parent,
+  pub generation: u64,
+  pub dirty: bool,
+}
+
+// The reconciliation plan moves only indices. Large and owned models stay
+// in their slots. Reusing an unmounted slot changes its generation so a late
+// reply cannot accidentally update a new component.
+pub owned struct Children<A, P, M, O, Parent> {
+  alloc: AllocRef,
+  component: Component<A, P, M, O>,
+  slots: Vec<Option<Mounted<A, P, O, Parent>>>,
+  free: Vec<usize>,
+  order: Vec<usize>,
+  nextOrder: Vec<usize>,
+  previous: Vec<Child>,
+  next: Vec<Child>,
+  pending: Vec<Option<A>>,
+  diff: DiffState,
+  generation: u64,
+}
+
+impl<A, P, M, O, Parent> Children<A, P, M, O, Parent> {
+  pub fn make(a: AllocRef, component: Component<A, P, M, O>) -> Self {
+    static if (!Type.isCopy<P>()) { compileError("Loom child properties must be Copy"); }
+    result: Self = {
+      .alloc = a, .component = component,
+      .slots = Vec<Option<Mounted<A, P, O, Parent>>>.new(a),
+      .free = Vec<usize>.new(a), .order = Vec<usize>.new(a), .nextOrder = Vec<usize>.new(a),
+      .previous = Vec<Child>.new(a), .next = Vec<Child>.new(a),
+      .pending = Vec<Option<A>>.new(a), .diff = DiffState.make(a),
+    };
+    return result;
+  }
+
+  pub fn len(self: &Self) -> usize { return self.order.len(); }
+  pub fn operations(self: &Self) -> &[Mutation] { return self.diff.operations(); }
+
+  pub fn handle(self: &Self, index: usize) -> Option<Handle> {
+    if (index >= self.order.len()) return .None;
+    slot := self.order.asSlice()[index];
+    match &self.slots.asSlice()[slot] {
+      .Some(item) => {
+        h := Handle.make(slot, item.generation);
+        return .Some(h);
+      },
+      .None => { return .None; },
+    };
+  }
+
+  pub fn model(self: &Self, handle: Handle) -> Option<&A> {
+    return match self.mounted(handle) { .Some(item) => .Some(&item.model), .None => .None };
+  }
+
+  // Event handlers need the current props and model from the same mount.
+  pub fn mounted(self: &Self, handle: Handle) -> Option<&Mounted<A, P, O, Parent>> {
+    if (handle.index() >= self.slots.len()) return .None;
+    match &self.slots.asSlice()[handle.index()] {
+      .Some(item) => {
+        if (item.generation != handle.id()) return .None;
+        return .Some(item);
+      },
+      .None => { return .None; },
+    };
+  }
+
+  // Preflight allocations and initialize new models before retiring old
+  // children. If init fails, all previously mounted handles remain valid.
+  pub fn reconcile(self: &mut Self, descriptions: &[Description<P, O, Parent>]) -> Result<usize, AllocError> {
+    self.next.clear();
+    self.nextOrder.clear();
+    self.pending.clear();
+    try self.next.reserve(descriptions.len);
+    try self.nextOrder.reserve(descriptions.len);
+    for (i: usize = 0; i < descriptions.len; i++) try self.next.push(descriptions[i].child);
+    count := try self.diff.reconcile(self.previous.asSlice(), self.next.asSlice());
+    changes := self.diff.operations();
+    added: usize = 0;
+    removed: usize = 0;
+    for (i: usize = 0; i < changes.len; i++) {
+      if (changes[i].kind == Kind.Create) added++;
+      if (changes[i].kind == Kind.Destroy) removed++;
+    }
+    if (@cast<u64>(added) > ~0u64 - self.generation) return .Err(AllocError.Overflow);
+    if (descriptions.len > self.slots.len()) try self.slots.reserve(descriptions.len - self.slots.len());
+    try self.free.reserve(removed);
+    try self.pending.reserve(added);
+    for (i: usize = 0; i < descriptions.len; i++) {
+      if (self.diff.oldIndex(i) != NONE) continue;
+      model := match (self.component.init)(self.alloc, &descriptions[i].props) {
+        .Ok(a) => a,
+        .Err(e) => { self.pending.clear(); return .Err(e); },
+      };
+      try self.pending.push(.Some(model));
+    }
+    for (i: usize = 0; i < changes.len; i++) {
+      if (changes[i].kind != Kind.Destroy) continue;
+      slot := self.order.asSlice()[changes[i].old];
+      self.slots.asMutSlice()[slot] = .None;
+      try self.free.push(slot);
+    }
+
+    created: usize = 0;
+    for (i: usize = 0; i < descriptions.len; i++) {
+      description := &descriptions[i];
+      old := self.diff.oldIndex(i);
+      if (old == NONE) {
+        model := match ops.take(&mut self.pending.asMutSlice()[created]) {
+          .Some(item) => item, .None => { return .Err(AllocError.InvalidLayout); },
+        };
+        created++;
+        self.generation++;
+        mounted: Mounted<A, P, O, Parent> = {
+          model, description.props, description.map, self.generation, true,
+        };
+        slot := match self.free.pop() { .Some(k) => k, .None => self.slots.len() };
+        if (slot == self.slots.len()) try self.slots.push(.Some(mounted));
+        else self.slots.asMutSlice()[slot] = .Some(mounted);
+        try self.nextOrder.push(slot);
+      } else {
+        slot := self.order.asSlice()[old];
+        match &mut self.slots.asMutSlice()[slot] {
+          .Some(item) => {
+            item.map = description.map;
+            if (!(self.component.same)(&item.props, &description.props)) {
+              (self.component.propsChanged)(&mut item.model, &item.props, &description.props);
+              item.dirty = true;
+            }
+            item.props = description.props;
+          },
+          .None => { return .Err(AllocError.InvalidLayout); },
+        };
+        try self.nextOrder.push(slot);
+      }
+    }
+    ops.swap<Vec<usize>>(&mut self.order, &mut self.nextOrder);
+    ops.swap<Vec<Child>>(&mut self.previous, &mut self.next);
+    return .Ok(count);
+  }
+
+  pub fn send(self: &mut Self, handle: Handle, message: M) -> Option<Parent> {
+    if (handle.index() >= self.slots.len()) return .None;
+    match &mut self.slots.asMutSlice()[handle.index()] {
+      .Some(item) => {
+        if (item.generation != handle.id()) return .None;
+        item.dirty = true;
+        output := (self.component.update)(&mut item.model, &item.props, message);
+        return match output { .Some(value) => .Some((item.map)(value)), .None => .None };
+      },
+      .None => { return .None; },
+    };
+  }
+
+  pub fn sendTo(self: &mut Self, handle: Handle, message: M, inbox: &mut Inbox<Parent>) {
+    match self.send(handle, message) { .Some(p) => { inbox.send(p); }, .None => {} };
+  }
+
+  // Static rendering always writes all children, even in a fresh document.
+  pub fn render(self: &Self, h: &mut Html) {
+    for (i: usize = 0; i < self.order.len(); i++) {
+      slot := self.order.asSlice()[i];
+      match &self.slots.asSlice()[slot] {
+        .Some(item) => { (self.component.view)(&item.model, &item.props, h); },
+        .None => {},
+      };
+    }
+  }
+
+  // A custom retained view may also depend on an ancestor context.
+  // Only a successful render acknowledges the pending model change.
+  pub fn renderWith<C>(self: &mut Self, index: usize, context: &C, h: &mut Html,
+      view: *fn(&mut A, &P, bool, &C, &mut Html) -> Result<bool, AllocError>) -> Result<bool, AllocError> {
+    if (index >= self.order.len()) return .Ok(false);
+    slot := self.order.asSlice()[index];
+    match &mut self.slots.asMutSlice()[slot] {
+      .Some(item) => {
+        changed := try view(&mut item.model, &item.props, item.dirty, context, h);
+        if (changed) item.dirty = h.error() != HtmlError.None;
+        return .Ok(changed);
+      },
+      .None => { return .Ok(false); },
+    };
+  }
+
+  // A retained host keeps the previous subtree when this returns false.
+  pub fn renderChanged(self: &mut Self, index: usize, h: &mut Html) -> bool {
+    if (index >= self.order.len()) return false;
+    slot := self.order.asSlice()[index];
+    match &mut self.slots.asMutSlice()[slot] {
+      .Some(item) => {
+        if (!item.dirty) return false;
+        (self.component.view)(&item.model, &item.props, h);
+        if (h.error() == HtmlError.None) item.dirty = false;
+        return true;
+      },
+      .None => { return false; },
+    };
+  }
+}

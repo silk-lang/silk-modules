@@ -1,0 +1,424 @@
+// Peritext anchors and tag 3 of Silk's crdt-core document codec.
+import crdt_text.plain { Text, TextVersion, CharId, Apply, DeltaId, encodeChar, decodeChar }
+import crdt { Reader, writeId, number, data }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.collections.slice { sortBy }
+import std.mem.ops { Ordering }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+
+pub const EMBED: u32 = 0xffffffffu32;
+pub enum Expand { None, Start, End, Both }
+
+struct Anchor {
+  ch: CharId,
+  after: bool,
+}
+impl Anchor {
+  fn write(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    try encodeChar(out, self.ch);
+    return out.push(self.after ? 1 : 0);
+  }
+  fn read(r: &mut Reader) -> Option<Self> {
+    ch := match decodeChar(r) { .Some(v) => v, .None => { return .None; }, };
+    flag := match r.byte() { .Some(v) => v, .None => { return .None; }, };
+    if (flag > 1) return .None;
+    anchor: Anchor = { ch, flag == 1 };
+    return .Some(anchor);
+  }
+  fn point(self: &Self, plain: &Text) -> Option<usize> {
+    if (self.ch.isNone()) return .Some(self.after ? plain.length() : 0);
+    if (self.after) return plain.offsetAfter(self.ch);
+    return plain.offsetBefore(self.ch);
+  }
+}
+
+struct Mark {
+  id: DeltaId,
+  key: u32,
+  start: Anchor,
+  end: Anchor,
+  remove: bool,
+  packet: usize,
+  value: usize,
+  limit: usize,
+}
+pub owned struct EmbedOps {
+  pub insert: ByteBuf,
+  pub mark: ByteBuf,
+}
+
+pub struct Attr {
+  pub key: u32,
+  pub mark: DeltaId,
+}
+pub owned struct Span {
+  pub start: usize,
+  pub length: usize,
+  pub attrs: Vec<Attr>,
+}
+
+// A reference scan counts tombstoned bytes too. Resolve anchors once
+// against the full piece sequence, separately from visible caret offsets.
+struct Coverage { lo: usize, hi: usize }
+fn physical(anchor: Anchor, plain: &Text) -> usize {
+  if (anchor.ch.isNone()) return anchor.after ? plain.totalLength() : 0;
+  pos := match plain.indexOf(anchor.ch) { .Some(v) => v, .None => { return plain.totalLength(); }, };
+  return anchor.after ? pos+1 : pos;
+}
+
+struct Event {
+  offset: usize,
+  mark: usize,
+  begin: bool,
+}
+fn byOffset(a: &Event, b: &Event) -> Ordering {
+  if (a.offset < b.offset) return .Less;
+  if (a.offset > b.offset) return .Greater;
+  return .Equal;
+}
+
+// Versions retain one persistent text root and prefixes of the append-only
+// mark and packet logs. They belong to the originating RichText.
+pub struct RichVersion {
+  plain: TextVersion,
+  marks: usize,
+  bytes: usize,
+  revision: u64,
+}
+
+pub owned struct RichText {
+  alloc: AllocRef,
+  object: u64,
+  plain: Text,
+  packets: ByteBuf,
+  marks: Vec<Mark>,
+  known: HashMap<DeltaId, usize>,
+  changes: u64,
+}
+impl RichText {
+  pub fn make(a: AllocRef, object: u64) -> Self {
+    t: RichText = {
+      a, object, Text.make(a, object), ByteBuf.new(a), Vec<Mark>.new(a), HashMap<DeltaId, usize>.new(a), 0
+    };
+    return t;
+  }
+  pub fn text(self: &Self) -> &Text { return &self.plain; }
+  pub fn length(self: &Self) -> usize { return self.plain.length(); }
+  pub fn revision(self: &Self) -> u64 { return self.changes; }
+  pub fn markCount(self: &Self) -> usize { return self.marks.len(); }
+  pub fn read(self: &Self) -> Result<ByteBuf, AllocError> { return self.plain.read(); }
+  pub fn value(self: &Self, id: DeltaId) -> Option<str> {
+    index := match self.known.get(&id) { .Some(v) => *v, .None => { return .None; }, };
+    m := self.marks.asSlice()[index];
+    return .Some(self.packets.asStr()[m.value..m.limit]);
+  }
+
+  pub fn insert(self: &mut Self, id: DeltaId, offset: usize, bytes: str) -> Result<Option<ByteBuf>, AllocError> {
+    p := match try self.plain.insert(id, offset, bytes) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    self.changes++;
+    return .Ok(.Some(p));
+  }
+  pub fn extendInPlace(self: &mut Self, id: DeltaId, offset: usize, bytes: str) -> Result<bool, AllocError> {
+    changed := try self.plain.extendInPlace(id, offset, bytes);
+    if (changed) self.changes++;
+    return .Ok(changed);
+  }
+  pub fn extend(self: &mut Self, id: DeltaId, offset: usize, bytes: str) -> Result<Option<ByteBuf>, AllocError> {
+    p := match try self.plain.extend(id, offset, bytes) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    self.changes++;
+    return .Ok(.Some(p));
+  }
+  pub fn delete(self: &mut Self, offset: usize, length: usize) -> Result<Option<ByteBuf>, AllocError> {
+    p := match try self.plain.delete(offset, length) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    self.changes++;
+    return .Ok(.Some(p));
+  }
+
+  pub fn mark(self: &mut Self, id: DeltaId, offset: usize, length: usize, key: u32, value: str, expand: Expand) -> Result<Option<ByteBuf>, AllocError> {
+    return self.change(id, offset, length, key, value, expand, false);
+  }
+  pub fn unmark(self: &mut Self, id: DeltaId, offset: usize, length: usize, key: u32, expand: Expand) -> Result<Option<ByteBuf>, AllocError> {
+    return self.change(id, offset, length, key, "", expand, true);
+  }
+  fn change(self: &mut Self, id: DeltaId, offset: usize, length: usize, key: u32, value: str, expand: Expand, remove: bool) -> Result<Option<ByteBuf>, AllocError> {
+    if (length == 0 || offset > self.length() || length > self.length() - offset) return .Ok(.None);
+    last := offset + length;
+    start: Anchor = { self.plain.charAt(offset), false };
+    end: Anchor = { self.plain.charAt(last - 1), true };
+    if (expand == Expand.Start || expand == Expand.Both) {
+      if (offset == 0) start.ch = CharId.none();
+      else {
+        start.ch = self.plain.charAt(offset - 1);
+        start.after = true;
+      }
+    }
+    if (expand == Expand.End || expand == Expand.Both) {
+      end.ch = self.plain.charAt(last);
+      end.after = last == self.length();
+    }
+    out := try self.packet(id, key, start, end, remove, value);
+    if ((try self.apply(out.asStr())) != Apply.Added) return .Ok(.None);
+    return .Ok(.Some(out));
+  }
+
+  fn packet(self: &Self, id: DeltaId, key: u32, start: Anchor, end: Anchor, remove: bool, value: str) -> Result<ByteBuf, AllocError> {
+    out := ByteBuf.new(self.alloc);
+    try out.push(3);
+    try number(&mut out, self.object);
+    try writeId(&mut out, id);
+    try number(&mut out, @cast<u64>(key));
+    try start.write(&mut out);
+    try end.write(&mut out);
+    try out.push(remove ? 1 : 0);
+    try data(&mut out, value);
+    return .Ok(out);
+  }
+
+  pub fn insertEmbed(self: &mut Self, id: DeltaId, markId: DeltaId, offset: usize, value: str) -> Result<Option<EmbedOps>, AllocError> {
+    if (markId.lamport <= id.lamport || self.known.contains(&markId)) return .Ok(.None);
+    start: Anchor = { CharId.of(id, 0), false };
+    end: Anchor = { CharId.of(id, 2), true };
+    mark := try self.packet(markId, EMBED, start, end, false, value);
+    try self.packets.reserve(mark.len());
+    try self.marks.reserve(1);
+    try self.known.reserve(1);
+    insert := match try self.insert(id, offset, "\xef\xbf\xbc") {
+      .Some(v) => v, .None => { return .Ok(.None); },
+    };
+    if ((try self.apply(mark.asStr())) != Apply.Added) return .Ok(.None);
+    ops: EmbedOps = { insert, mark };
+    return .Ok(.Some(ops));
+  }
+
+  pub fn apply(self: &mut Self, packet: str) -> Result<Apply, AllocError> {
+    if (packet.len == 0 || packet[0] != 3) {
+      status := try self.plain.apply(packet);
+      if (status == Apply.Added) self.changes++;
+      return .Ok(status);
+    }
+    r := Reader.make(packet[1..]);
+    obj := match r.number() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (obj != self.object) return .Ok(.Invalid);
+    return self.readMark(&mut r, true);
+  }
+
+  fn readMark(self: &mut Self, r: &mut Reader, exact: bool) -> Result<Apply, AllocError> {
+    bytes := r.remaining();
+    id := match r.id() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    key := match r.number() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (id.lamport == 0 || key > 0xffffffffu64) return .Ok(.Invalid);
+    start := match Anchor.read(r) { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    end := match Anchor.read(r) { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    remove := match r.byte() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    value := match r.data() { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (remove > 1 || (remove == 1 && value.len != 0) || (exact && r.left() != 0)) return .Ok(.Invalid);
+    packet := bytes[..bytes.len - r.left()];
+    if (start.ch.id.lamport >= id.lamport || end.ch.id.lamport >= id.lamport) return .Ok(.Invalid);
+    match self.known.get(&id) {
+      .Some(v) => {
+        prev := self.marks.asSlice()[*v];
+        if (text.eq(self.packets.asStr()[prev.packet..prev.limit], packet)) return .Ok(.Duplicate);
+        return .Ok(.Invalid);
+      },
+      .None => {},
+    };
+    lo := match start.point(&self.plain) { .Some(v) => v, .None => { return .Ok(.Missing); }, };
+    hi := match end.point(&self.plain) { .Some(v) => v, .None => { return .Ok(.Missing); }, };
+    if (lo > hi) return .Ok(.Invalid);
+    try self.packets.reserve(packet.len);
+    try self.marks.reserve(1);
+    try self.known.insert(id, self.marks.len());
+    pos := self.packets.len();
+    try self.packets.pushStr(packet);
+    limit := self.packets.len();
+    m: Mark = { id, @cast<u32>(key), start, end, remove == 1, pos, limit - value.len, limit };
+    try self.marks.push(m);
+    self.changes++;
+    return .Ok(.Added);
+  }
+
+  pub fn version(self: &mut Self) -> RichVersion {
+    v: RichVersion = { self.plain.version(), self.markCount(), self.packets.len(), self.changes };
+    return v;
+  }
+  pub fn release(self: &mut Self, v: RichVersion) { self.plain.release(v.plain); }
+
+  pub fn restore(self: &Self, v: RichVersion) -> Result<Self, AllocError> {
+    plain := try self.plain.restore(v.plain);
+    packets := try ByteBuf.fromStr(self.alloc, self.packets.asStr()[..v.bytes]);
+    marks := try Vec<Mark>.withCapacity(self.alloc, v.marks);
+    known := HashMap<DeltaId, usize>.new(self.alloc);
+    try known.reserve(v.marks);
+    for (i: usize = 0; i < v.marks; i++) {
+      m := self.marks.asSlice()[i];
+      try marks.push(m);
+      try known.insert(m.id, i);
+    }
+    result: RichText = { self.alloc, self.object, plain, packets, marks, known, v.revision };
+    return .Ok(result);
+  }
+
+  pub fn encodeAt(self: &Self, v: RichVersion, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    try self.plain.encodeAt(v.plain, out);
+    try number(out, @cast<u64>(v.marks));
+    return out.pushStr(self.packets.asStr()[..v.bytes]);
+  }
+
+  pub fn encodeVersion(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    try self.plain.encodeVersion(out);
+    try number(out, @cast<u64>(self.markCount()));
+    return out.pushStr(self.packets.asStr());
+  }
+
+  pub fn decode(a: AllocRef, object: u64, bytes: str) -> Result<Option<Self>, AllocError> {
+    r := Reader.make(bytes);
+    rich := match try RichText.readSnapshot(a, object, &mut r) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (r.left() != 0) return .Ok(.None);
+    return .Ok(.Some(rich));
+  }
+
+  pub fn readSnapshot(a: AllocRef, object: u64, input: &mut Reader) -> Result<Option<Self>, AllocError> {
+    r := *input;
+    plain := match try Text.readSnapshot(a, object, &mut r) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    count := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (count > @cast<u64>(r.left() / 13)) return .Ok(.None);
+    rich: RichText = {
+      a, object, plain, ByteBuf.new(a), Vec<Mark>.new(a), HashMap<DeltaId, usize>.new(a), 0
+    };
+    for (i: u64 = 0; i < count; i++) {
+      if ((try rich.readMark(&mut r, false)) != Apply.Added) return .Ok(.None);
+    }
+    *input = r;
+    rich.changes = 0;
+    return .Ok(.Some(rich));
+  }
+
+  // Reference implementation for checking the sweep. Resolve every byte
+  // independently and choose the newest covering mark for each key.
+  pub fn spansByScan(self: &Self) -> Result<Vec<Span>, AllocError> {
+    spans := Vec<Span>.new(self.alloc);
+    winners := Vec<usize>.new(self.alloc);
+    marks := self.marks.asSlice();
+    ranges := try Vec<Coverage>.withCapacity(self.alloc,marks.len);
+    for (i: usize = 0; i < marks.len; i++) {
+      range: Coverage = { physical(marks[i].start,&self.plain), physical(marks[i].end,&self.plain) };
+      try ranges.push(range);
+    }
+    raw: usize = 0;
+    visible: usize = 0;
+    for (piece: usize = 0; piece < self.plain.fragmentCount(); piece++) {
+      fragment := match self.plain.pieceAt(piece) { .Some(v) => v, .None => { break; }, };
+      if (fragment.deleted) { raw += fragment.chars.length; continue; }
+      for (j: usize = 0; j < fragment.chars.length; j++) {
+        winners.clear();
+        for (i: usize = 0; i < marks.len; i++) {
+          range := ranges.asSlice()[i];
+          if (raw < range.lo || raw >= range.hi) continue;
+          m := &marks[i];
+          pos: usize = 0;
+          while (pos < winners.len() && marks[winners.asSlice()[pos]].key < m.key) pos++;
+          if (pos == winners.len() || marks[winners.asSlice()[pos]].key != m.key) {
+            try winners.insert(pos,i);
+          } else if (marks[winners.asSlice()[pos]].id.before(m.id)) {
+            winners.asMutSlice()[pos] = i;
+          }
+        }
+        try self.append(&mut spans, visible, 1, winners.asSlice());
+        raw++;
+        visible++;
+      }
+    }
+    return .Ok(spans);
+  }
+
+  // Sweep visible anchor positions. Tombstones collapse both sides of their
+  // byte onto the same cut, even after concurrent removal of a whole mark.
+  pub fn spans(self: &Self) -> Result<Vec<Span>, AllocError> {
+    marks := self.marks.asSlice();
+    events := try Vec<Event>.withCapacity(self.alloc, marks.len * 2);
+    for (i: usize = 0; i < marks.len; i++) {
+      m := &marks[i];
+      lo := match m.start.point(&self.plain) { .Some(v) => v, .None => { continue; }, };
+      hi := match m.end.point(&self.plain) { .Some(v) => v, .None => { continue; }, };
+      if (lo >= hi) continue;
+      first: Event = { lo, i, true };
+      last: Event = { hi, i, false };
+      try events.push(first);
+      try events.push(last);
+    }
+    sortBy<Event>(events.asMutSlice(), byOffset);
+    spans := try Vec<Span>.withCapacity(self.alloc, events.len() + 1);
+    active := Vec<usize>.new(self.alloc);
+    winners := Vec<usize>.new(self.alloc);
+    cuts := events.asSlice();
+    cursor: usize = 0;
+    for (i: usize = 0; i <= cuts.len; i++) {
+      stop := (i < cuts.len) ? cuts[i].offset : self.length();
+      if (stop > cursor) {
+        winners.clear();
+        // Keep one winner per key, including removals, in key order.
+        for (j: usize = 0; j < active.len(); j++) {
+          index := active.asSlice()[j];
+          m := &marks[index];
+          k := winners.len();
+          while (k > 0 && marks[winners.asSlice()[k - 1]].key > m.key) k--;
+          if (k > 0 && marks[winners.asSlice()[k - 1]].key == m.key) {
+            if (marks[winners.asSlice()[k - 1]].id.before(m.id)) winners.asMutSlice()[k - 1] = index;
+          } else {
+            try winners.push(index);
+            ids := winners.asMutSlice();
+            for (p := ids.len - 1; p > k; p--) ids[p] = ids[p - 1];
+            ids[k] = index;
+          }
+        }
+        try self.append(&mut spans, cursor, stop - cursor, winners.asSlice());
+        cursor = stop;
+      }
+      if (i == cuts.len) break;
+      event := cuts[i];
+      if (event.begin) try active.push(event.mark);
+      else {
+        for (j: usize = 0; j < active.len(); j++) {
+          if (active.asSlice()[j] == event.mark) {
+            _ := active.swapRemove(j);
+            break;
+          }
+        }
+      }
+    }
+    return .Ok(spans);
+  }
+
+  fn append(self: &Self, spans: &mut Vec<Span>, start: usize, length: usize, winners: &[usize]) -> Result<bool, AllocError> {
+    marks := self.marks.asSlice();
+    n := spans.len();
+    if (n > 0) {
+      prev := spans.asSlice()[n - 1].attrs.asSlice();
+      count: usize = 0;
+      same := true;
+      for (i: usize = 0; i < winners.len; i++) {
+        m := &marks[winners[i]];
+        if (m.remove) continue;
+        if (count >= prev.len || !prev[count].mark.same(m.id)) same = false;
+        count++;
+      }
+      if (same && count == prev.len) {
+        spans.asMutSlice()[n - 1].length += length;
+        return .Ok(true);
+      }
+    }
+    attrs := Vec<Attr>.new(self.alloc);
+    for (i: usize = 0; i < winners.len; i++) {
+      m := &marks[winners[i]];
+      if (m.remove) continue;
+      item: Attr = { m.key, m.id };
+      try attrs.push(item);
+    }
+    span: Span = { start, length, attrs };
+    return spans.push(span);
+  }
+}

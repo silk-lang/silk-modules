@@ -1,0 +1,289 @@
+// Adapted from ui-text/src/analysis.silk and transform.silk. Offsets in
+// shaped text always map back to byte boundaries in the original UTF-8.
+import silkui.text_store { FontState, TextError, Transform, checked, plainLatin }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.text.bidi { BidiAnalysis, ParagraphDirection }
+import std.text.line_break as lineBreaks { BreakKind, BreakOpportunity, LineOptions, LineBreakMode, WordBreakMode }
+import std.text.script_itemization { ScriptRun, scripts }
+import std.text.unicode_properties { GeneralCategory }
+import std.text.word_dictionary as dictionary
+import std.text.word_dictionary_icu
+import std.text.utf8
+import layout { Style }
+import layout.text { TextWrap }
+import std.num { f32IsFinite }
+
+pub enum WhiteSpace : u8 { Collapse, Preserve, PreserveBreaks, BreakSpaces }
+pub enum Alignment : u8 { Start, End, Left, Right, Center, Justify }
+pub enum Justification : u8 { Words, Characters }
+
+pub struct Options {
+  pub width: f32,
+  pub direction: ParagraphDirection,
+  pub whitespace: WhiteSpace,
+  pub wrap: TextWrap,
+  pub breaks: LineOptions,
+  pub alignment: Alignment,
+  pub justify: Justification,
+  pub fullAnalysis: bool,
+  pub bidiOverride: bool,
+  // Logical start exclusion for CSS initials and drop caps.
+  pub excludeWidth: f32, pub excludeHeight: f32,
+}
+
+impl Options {
+  pub fn make(width: f32) -> Self {
+    options: Options = { .width = width, .breaks = LineOptions.new() };
+    return options;
+  }
+  pub fn fromStyle(width: f32,style: &Style) -> Self {
+    options:=Self.make(width);
+    options.direction=style.direction==.Rtl ? ParagraphDirection.Rtl : ParagraphDirection.Ltr;
+    return options;
+  }
+}
+
+pub struct Span {
+  pub start: usize,
+  pub end: usize,
+  pub fontKey: usize,
+}
+
+fn wordPart(cp: u32) -> bool {
+  if (cp == 39 || cp == 0x2019) return true;
+  if (cp < 128) return (cp >= 48 && cp <= 57) || ((cp | 32) >= 97 && (cp | 32) <= 122);
+  return match GeneralCategory.of(cp) {
+    .Ll => true, .Lu => true, .Lt => true, .Lm => true, .Lo => true, .Mc => true, .Me => true, .Mn => true,
+    .Nd => true, .Nl => true, .No => true, _ => false,
+  };
+}
+
+// Simple mappings for common UI alphabets. Full-width conversion can expand
+// one-byte ASCII to three-byte UTF-8 without changing public cursor indices.
+fn transform(cp: u32, kind: Transform, previous: u32) -> u32 {
+  if (kind == Transform.FullWidth) {
+    if (cp == 32) return 0x3000;
+    return cp >= 33 && cp <= 126 ? cp + 0xfee0 : cp;
+  }
+  upper := kind == Transform.Uppercase || (kind == Transform.Capitalize && !wordPart(previous));
+  if (upper) {
+    if ((cp >= 97 && cp <= 122) || (cp >= 224 && cp <= 254 && cp != 247) ||
+        (cp >= 0x3b1 && cp <= 0x3cb && cp != 0x3c2) || (cp >= 0x430 && cp <= 0x44f)) return cp - 32;
+    if (cp == 0x3c2) return 0x3a3;
+    if (cp == 0x451) return 0x401;
+    if (cp == 255) return 0x178;
+  } else if (kind == Transform.Lowercase) {
+    if ((cp >= 65 && cp <= 90) || (cp >= 192 && cp <= 222 && cp != 215) ||
+        (cp >= 0x391 && cp <= 0x3ab && cp != 0x3a2) || (cp >= 0x410 && cp <= 0x42f)) return cp + 32;
+    if (cp == 0x401) return 0x451;
+    if (cp == 0x178) return 255;
+  }
+  return cp;
+}
+
+pub struct Part {
+  pub start: usize, pub end: usize, pub fontKey: usize,
+  pub level: u8, pub script: usize,
+}
+
+fn identity(raw: str, mode: WhiteSpace) -> bool {
+  for (i: usize = 0; i < raw.len; i++) {
+    b := raw[i];
+    if (b < 32 || b == 127) return false;
+    if (b == 32 && i > 0 && raw[i-1] == 32 && mode != WhiteSpace.Preserve && mode != WhiteSpace.BreakSpaces) return false;
+    if (b >= 128) {
+      cp := match utf8.decode(raw, i) { .Ok(v) => v, .Err(_) => { return false; }, };
+      if (!plainLatin(cp.cp)) return false;
+      i = cp.nextPos - 1;
+    }
+  }
+  return true;
+}
+
+// AL and NU form an unbroken word (LB23/LB28), even with a final
+// ASCII infix separator (LB15/LB25). Break only at the end of SP runs
+// (LB7/LB18). Other contexts require the complete line breaker.
+fn ordinaryBreaks(input: str, out: &mut Vec<BreakOpportunity>) -> Result<bool,TextError> {
+  space := false;
+  for (i: usize = 0; i < input.len; i++) {
+    c := input[i];
+    if (c == 32) { space = true; continue; }
+    lower := c | 32;
+    if (!((lower >= 97 && lower <= 122) || (c >= 48 && c <= 57))) {
+      if ((c == 44 || c == 46 || c == 58 || c == 59) && i > 0 && !space &&
+          (i+1 == input.len || input[i+1] == 32)) continue;
+      out.clear();
+      return .Ok(false);
+    }
+    if (space) {
+      next: BreakOpportunity = { i, BreakKind.Allowed };
+      try checked(out.push(next));
+      space = false;
+    }
+  }
+  end: BreakOpportunity = { input.len, BreakKind.Mandatory };
+  return checked(out.push(end));
+}
+
+pub owned struct Analysis {
+  alloc: AllocRef,
+  bytes: ByteBuf,
+  map: Vec<usize>,
+  styles: Vec<Span>,
+  bidi: BidiAnalysis,
+  scripts: Vec<ScriptRun>,
+  words: Vec<usize>,
+  pub opportunities: Vec<BreakOpportunity>,
+  pub parts: Vec<Part>,
+  simple: bool,
+}
+
+impl Analysis {
+  pub fn make(a: AllocRef) -> Self {
+    result: Analysis = {
+      a, ByteBuf.new(a), Vec<usize>.new(a), Vec<Span>.new(a), BidiAnalysis.new(a),
+      Vec<ScriptRun>.new(a), Vec<usize>.new(a), Vec<BreakOpportunity>.new(a), Vec<Part>.new(a), false,
+    };
+    return result;
+  }
+
+  pub fn plain(self: &Self) -> bool { return self.simple; }
+  pub fn input(self: &Self) -> str { return self.bytes.asStr(); }
+  pub fn source(self: &Self, index: usize) -> usize { return self.map.isEmpty() ? index : self.map.asSlice()[index]; }
+
+  pub fn rtl(self: &Self, at: usize) -> bool {
+    if (self.simple) return false;
+    return match self.bidi.paragraphAt(at) { .Some(p) => p.level == 1, .None => false };
+  }
+
+  fn normalize(self: &mut Self, fonts: &FontState, raw: str, spans: &[Span], mode: WhiteSpace) -> Result<bool, TextError> {
+    self.bytes.clear();
+    self.styles.clear();
+    self.map.clear();
+    if (self.simple && spans.len == 1 && spans[0].start == 0 && spans[0].end == raw.len &&
+        spans[0].fontKey < fonts.keyCount() && fonts.treatment(spans[0].fontKey).transform == Transform.None &&
+        identity(raw, mode)) {
+      try checked(self.bytes.pushStr(raw));
+      if (raw.len != 0) try checked(self.styles.push(spans[0]));
+      return .Ok(true);
+    }
+    try checked(self.bytes.reserve(raw.len));
+    try checked(self.map.reserve(raw.len + 1));
+    previous: u32 = 0;
+    expected: usize = 0;
+    for (i: usize = 0; i < spans.len; i++) {
+      span := spans[i];
+      if (span.start != expected || span.end < span.start || span.end > raw.len) return .Err(.InvalidRange);
+      if (span.fontKey >= fonts.keyCount()) return .Err(.InvalidStyle);
+      expected = span.end;
+      style := fonts.treatment(span.fontKey);
+      start := self.bytes.len();
+      pos := span.start;
+      while (pos < span.end) {
+        decoded := match utf8.decode(raw, pos) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidText); }, };
+        if (decoded.nextPos > span.end) return .Err(.InvalidRange);
+        cp := decoded.cp;
+        next := decoded.nextPos;
+        if (cp == 13 && next < span.end && raw[next] == 10) next++;
+        if (cp == 10 || cp == 13 || cp == 12 || cp == 0x2028 || cp == 0x2029)
+          cp = mode == WhiteSpace.Collapse ? 32 : 10;
+        if (cp == 9) cp = 32;
+        if (mode != WhiteSpace.Preserve && mode != WhiteSpace.BreakSpaces && cp == 32 && previous == 32) { pos = next; continue; }
+        mapped := style.transform == Transform.None ? cp : transform(cp, style.transform, previous);
+        if (mapped < 128) {
+          try checked(self.bytes.push(@cast<u8>(mapped)));
+          try checked(self.map.push(pos));
+        } else {
+          self.simple = false;
+          buf: [4]u8 = {};
+          n := match utf8.encode(mapped, &mut buf) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidText); }, };
+          try checked(self.bytes.pushBytes(buf[..n]));
+          try checked(self.map.pushRepeated(pos, n));
+        }
+        pos = next;
+        previous = cp;
+      }
+      if (self.bytes.len() > start) {
+        range: Span = { start, self.bytes.len(), span.fontKey };
+        try checked(self.styles.push(range));
+      }
+    }
+    if (expected != raw.len) return .Err(.InvalidRange);
+    try checked(self.map.push(raw.len));
+    return .Ok(true);
+  }
+
+  pub fn analyze(self: &mut Self, fonts: &mut FontState, raw: str, spans: &[Span], options: Options) -> Result<bool, TextError> {
+    if (!f32IsFinite(options.width) || spans.len == 0) return .Err(.InvalidRange);
+    self.simple = !options.fullAnalysis && options.direction != ParagraphDirection.Rtl;
+    try self.normalize(fonts, raw, spans, options.whitespace);
+    self.words.clear();
+    self.parts.clear();
+    self.scripts.clear();
+    self.opportunities.clear();
+    input := self.bytes.asStr();
+    if (!self.simple) {
+      try checked(self.bidi.analyze(input, options.direction));
+      try checked(scripts(self.alloc, input, &mut self.scripts));
+      static if (!Build.cfg("ui_text_no_dictionary")) {
+        data := word_dictionary_icu.all();
+        try checked(dictionary.words(input, &data, &mut self.words));
+      }
+    }
+    ordinary := self.simple && options.breaks.lineBreak == LineBreakMode.Auto &&
+                options.breaks.wordBreak == WordBreakMode.Normal;
+    if (ordinary) ordinary = try ordinaryBreaks(input, &mut self.opportunities);
+    if (!ordinary) try checked(lineBreaks.breaksWithDictionary(input, options.breaks, self.words.asSlice(), &mut self.opportunities));
+    scriptIndex: usize = 0;
+    for (i: usize = 0; i < self.styles.len(); i++) {
+      style := self.styles.asSlice()[i];
+      pos := style.start;
+      while (pos < style.end) {
+        faceEnd := style.end;
+        key := try fonts.fallback(style.fontKey, input[..style.end], pos, &mut faceEnd);
+        while (pos < faceEnd) {
+          limit := faceEnd;
+          level: u8 = 0;
+          script: usize = 0x4c61746e;
+          if (!self.simple) {
+            while (scriptIndex < self.scripts.len() && self.scripts.asSlice()[scriptIndex].end <= pos) scriptIndex++;
+            if (scriptIndex < self.scripts.len()) {
+              run := self.scripts.asSlice()[scriptIndex];
+              if (run.end < limit) limit = run.end;
+              script = run.script.value;
+              if (script == 0x5a797979 || script == 0x5a696e68) script = 0x4c61746e;
+            }
+            if (options.bidiOverride) {
+              level = options.direction==.Rtl ? 1:0;
+            } else match self.bidi.runAt(pos) {
+              .Some(run) => {
+                level = run.level;
+                if (run.end < limit) limit = run.end;
+              }, .None => {},
+            }
+          }
+          if (input[pos] == 10) limit = pos + 1;
+          else for (j := pos + 1; j < limit; j++) if (input[j] == 10) { limit = j; break; }
+          if (limit <= pos) return .Err(.InvalidRange);
+          part: Part = { pos, limit, key, level, script };
+          // Formatting characters removed by UAX #9 still participate in
+          // shaping. Preserve joining across ZWJ and soft hyphen boundaries.
+          if (self.parts.len() > 0) {
+            last := &mut self.parts.asMutSlice()[self.parts.len() - 1];
+            if (last.fontKey == key && last.level == level && last.script == script &&
+                input[pos] != 10 && input[last.start] != 10) {
+              last.end = limit;
+              pos = limit;
+              continue;
+            }
+          }
+          try checked(self.parts.push(part));
+          pos = limit;
+        }
+      }
+    }
+    return .Ok(true);
+  }
+}

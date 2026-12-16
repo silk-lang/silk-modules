@@ -1,0 +1,223 @@
+// Named command lifecycle from loom/src/fibers.silk. A component owns
+// one slot per independent operation. Only the update thread mutates it.
+import loom.compute { Compute }
+import silkui.pool { WorkPoolHandle, PoolQos }
+import silkui.transport { CancellationToken, WakeHandle, Channel, Sender }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.mem.ops { take }
+import std.sync { Arc }
+
+pub owned struct Delivery<T> {
+  pub run: u64,
+  pub message: T,
+  pub done: bool,
+}
+
+// A run-specific endpoint can be shared with a pool worker. The persistent
+// inbox uses generation zero and remains live across task replacements.
+pub owned struct Port<T: Send> {
+  run: u64,
+  sender: Sender<Delivery<T>>,
+}
+
+impl<T: Send> Port<T> {
+  pub fn clone(self: &Self) -> Self {
+    port: Self = { self.run, self.sender.clone() };
+    return port;
+  }
+  pub fn send(self: &Self, message: T) -> bool {
+    if (self.run == ~0u64) return false;
+    item: Delivery<T> = { self.run, message, false };
+    return match self.sender.trySend(item) { .Ok(ok) => ok, .Err(_) => false };
+  }
+}
+
+pub owned struct Task<A: Send, T: Send> {
+  input: A,
+  port: Port<T>,
+  work: *fn(&A, &CancellationToken, &Port<T>) -> T,
+}
+
+pub enum State { Idle, Running, Draining, DeliveringFinal, Closed }
+
+pub owned struct Slot<A: Send, T: Send> {
+  pool: WorkPoolHandle,
+  wake: Option<Arc<WakeHandle>>,
+  mailbox: Channel<Delivery<T>>,
+  group: u32,
+  serial: u64,
+  active: u64,
+  phase: State,
+  task: Option<Compute<T>>,
+  pending: Vec<Option<Task<A, T>>>,
+  head: usize,
+  dirty: bool,
+  orphan: bool,
+}
+
+impl<A: Send, T: Send> Slot<A, T> {
+  pub fn make(pool: WorkPoolHandle, group: u32, wake: Option<Arc<WakeHandle>>) -> Result<Self, AllocError> {
+    a := pool.allocator();
+    channel := try Channel<Delivery<T>>.unbounded(a);
+    if let .Some(w) = &wake { channel.receiver.setWake(w.clone()); }
+    slot: Self = {
+      .pool = pool, .group = group, .wake = wake, .mailbox = channel, .phase = State.Idle,
+      .serial = 0, .active = 0, .head = 0, .dirty = false, .orphan = false, .task = Option<Compute<T>>.None, .pending = Vec<Option<Task<A, T>>>.new(a.asAllocRef())
+    };
+    return .Ok(slot);
+  }
+
+  pub fn state(self: &Self) -> State { return self.phase; }
+  pub fn isRunning(self: &Self) -> bool {
+    return self.phase == .Running || self.phase == .DeliveringFinal || self.queued() != 0;
+  }
+  pub fn queued(self: &Self) -> usize { return self.pending.len() - self.head; }
+  pub fn takeDirty(self: &mut Self) -> bool {
+    old := self.dirty;
+    self.dirty = false;
+    return old;
+  }
+  pub fn takeDanglingWarning(self: &mut Self) -> bool {
+    old := self.orphan;
+    self.orphan = false;
+    return old;
+  }
+  fn endpoint(self: &Self, run: u64) -> Port<T> {
+    port: Port<T> = { run, self.mailbox.sender.clone() };
+    return port;
+  }
+  pub fn inbox(self: &Self) -> Port<T> { return self.endpoint(0); }
+  pub fn port(self: &mut Self) -> Port<T> {
+    if (self.phase == .Running) return self.endpoint(self.active);
+    self.orphan = true;
+    return self.endpoint(~0u64);
+  }
+  pub fn cancel(self: &mut Self) {
+    if (self.phase == .Closed) return;
+    self.pending.clear();
+    self.head = 0;
+    self.active = 0;
+    self.dirty = true;
+    self.phase = .Idle;
+    if let .Some(job) = &self.task {
+      job.cancel();
+      self.phase = .Draining;
+    }
+    // A replacement may start on a second IO thread immediately. App
+    // workers drain first, even when they ignore cancellation entirely.
+    if (self.pool.qos() == PoolQos.Io) {
+      self.task = .None;
+      self.phase = .Idle;
+    }
+  }
+  pub fn close(self: &mut Self) {
+    self.cancel();
+    self.task = .None;
+    self.phase = .Closed;
+    self.mailbox.receiver.close();
+    while (self.mailbox.receiver.len() != 0) { _ := self.mailbox.receiver.tryRecv(); }
+  }
+
+  fn execute(task: &Task<A, T>, cancel: &CancellationToken) -> T {
+    return (task.work)(&task.input, cancel, &task.port);
+  }
+
+  fn start(self: &mut Self, task: Task<A, T>) -> Result<bool, AllocError> {
+    run := task.port.run;
+    wake: Option<Arc<WakeHandle>> = .None;
+    if let .Some(w) = &self.wake { wake = .Some(w.clone()); }
+    next := try Compute<T>.start<Task<A, T>>(&self.pool, self.group, wake, task, Self.execute);
+    self.task = .Some(next);
+    self.phase = .Running;
+    self.active = run;
+    self.dirty = true;
+    return .Ok(true);
+  }
+
+  fn startNext(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.head == self.pending.len() || self.phase != .Idle) return .Ok(false);
+    next := take<Task<A, T>>(&mut self.pending.asMutSlice()[self.head]);
+    self.head++;
+    if (self.head == self.pending.len()) {
+      self.pending.clear();
+      self.head = 0;
+    }
+    if let .Some(job) = next { return self.start(job); }
+    return .Err(.InvalidLayout);
+  }
+
+  pub fn queue(self: &mut Self, input: A, work: *fn(&A, &CancellationToken, &Port<T>) -> T) -> Result<u64, AllocError> {
+    if (self.phase == .Closed) return .Err(.InvalidLayout);
+    if (self.serial == ~0u64 - 1) return .Err(.Overflow);
+    self.serial++;
+    task: Task<A, T> = { input, self.endpoint(self.serial), work };
+    if (self.phase == .Idle && self.queued() == 0) try self.start(task);
+    else {
+      // Reuse consumed slots even under sustained, never-empty streams.
+      if (self.head != 0 && self.head >= self.queued()) {
+        n := self.queued();
+        for (i: usize = 0; i < n; i++) {
+          job := take<Task<A,T>>(&mut self.pending.asMutSlice()[self.head+i]);
+          self.pending.asMutSlice()[i] = job;
+        }
+        self.pending.truncate(n);
+        self.head = 0;
+      }
+      try self.pending.push(.Some(task));
+    }
+    return .Ok(self.serial);
+  }
+
+  pub fn latest(self: &mut Self, input: A, work: *fn(&A, &CancellationToken, &Port<T>) -> T) -> Result<u64, AllocError> {
+    self.cancel();
+    return self.queue(input, work);
+  }
+
+  pub fn waitCurrent(self: &Self) {
+    if let .Some(job) = &self.task { job.wait(); }
+  }
+
+  // Acknowledge only after the parent has handled the last message. A
+  // stale acknowledgement cannot release a replacement's queued work.
+  pub fn completeFinalDelivery(self: &mut Self, run: u64) -> Result<bool, AllocError> {
+    if (self.phase != .DeliveringFinal || run != self.active) return .Ok(false);
+    self.phase = .Idle;
+    self.active = 0;
+    self.dirty = true;
+    try self.startNext();
+    return .Ok(true);
+  }
+
+  pub fn poll(self: &mut Self) -> Result<Option<Delivery<T>>, AllocError> {
+    if (self.phase == .Closed) return .Ok(.None);
+    // Observe worker completion first so all progress sent by that worker
+    // is visible before a final result can be taken.
+    ready := match &self.task { .Some(job) => job.ready(), .None => false };
+    if (ready && self.phase == .Draining) {
+      self.task = .None;
+      self.phase = .Idle;
+      self.dirty = true;
+      ready = false;
+    }
+    if (self.phase == .Idle) try self.startNext();
+    while (true) {
+      item := match self.mailbox.receiver.tryRecv() { .Ok(v) => v, .Err(_) => { break; } };
+      if (item.run == 0 || (self.phase == .Running && item.run == self.active)) return .Ok(.Some(item));
+    }
+    if (!ready) return .Ok(.None);
+    if let .Some(job) = take<Compute<T>>(&mut self.task) {
+      if let .Some(answer) = job.poll() {
+        self.phase = .DeliveringFinal;
+        self.dirty = true;
+        last: Delivery<T> = { self.active, answer, true };
+        return .Ok(.Some(last));
+      }
+    }
+    self.active = 0;
+    self.phase = .Idle;
+    self.dirty = true;
+    try self.startNext();
+    return .Ok(.None);
+  }
+}

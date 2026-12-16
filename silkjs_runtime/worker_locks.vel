@@ -1,0 +1,292 @@
+// Adapted from SilkJS internal/worker/locks.js. See LICENSE.silkjs.
+// Named Web Locks shared by every isolate in a worker tree. Directory's mutex
+// serializes both ownership changes and delivery of acquisition notifications.
+// Callbacks and promises stay in their originating VM.
+import silkjs { VM, Value, NativeCall, number, undefined }
+import std.mem.layout { AllocError }
+import std.mem.allocator { SyncAllocRef }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.text { eq }
+
+const PENDING: u8 = 0;
+const HELD: u8 = 1;
+const REVOKED: u8 = 2;
+const MISSED: u8 = 3;
+
+owned struct Request {
+  name: ByteBuf,
+  owner: usize,
+  id: usize,
+  shared: bool,
+  status: u8,
+  changed: bool,
+}
+
+pub owned struct Locks {
+  heap: SyncAllocRef,
+  requests: Vec<Request>,
+  next: usize,
+}
+
+fn packet(r: &Request) -> Value {
+  // The two low bits carry status in the JS adapter.
+  return number(@cast<f64>(r.id * 4 + @cast<usize>(r.status)));
+}
+
+impl Locks {
+  pub fn new(heap: SyncAllocRef) -> Self {
+    return {heap, Vec<Request>.new(heap.asAllocRef()), 1};
+  }
+
+  fn request(self: &mut Self, owner: usize, name: str, flags: usize) -> Result<Value, AllocError> {
+    shared := (flags & 1) != 0;
+    steal := (flags & 2) != 0;
+    immediate := (flags & 4) != 0;
+    n := self.requests.len();
+    // Reserve the new entry before stealing to make allocation failure atomic.
+    bytes := try ByteBuf.fromStr(self.heap.asAllocRef(), name);
+    item: Request = {bytes, owner, self.next, shared, HELD, false};
+    try self.requests.push(item);
+    self.next++;
+    for (i: usize = 0; i < n; i++) {
+      prior := &mut self.requests.asMutSlice()[i];
+      if (prior.status > HELD || !eq(name, prior.name.asStr())) continue;
+      if (steal) {
+        if (prior.status == HELD) {
+          prior.status = REVOKED;
+          prior.changed = true;
+        }
+      } else if (prior.status == PENDING || !shared || !prior.shared) {
+        self.requests.asMutSlice()[n].status = immediate ? MISSED : PENDING;
+        break;
+      }
+    }
+    return .Ok(packet(&self.requests.asSlice()[n]));
+  }
+
+  // A steal may put a holder after older waiters. Inspect all holders
+  // before granting an exclusive writer or the oldest cohort of readers.
+  fn grant(self: &mut Self, name: str) {
+    reading := false;
+    for (i: usize = 0; i < self.requests.len(); i++) {
+      r := &self.requests.asSlice()[i];
+      if (r.status != HELD || !eq(name, r.name.asStr())) continue;
+      if (!r.shared) return;
+      reading = true;
+    }
+    for (i: usize = 0; i < self.requests.len(); i++) {
+      r := &mut self.requests.asMutSlice()[i];
+      if (r.status != PENDING || !eq(name, r.name.asStr())) continue;
+      if (reading && !r.shared) return;
+      r.status = HELD;
+      r.changed = true;
+      if (!r.shared) return;
+      reading = true;
+    }
+  }
+
+  fn release(self: &mut Self, index: usize) -> u8 {
+    if let .Some(r) = self.requests.remove(index) {
+      if (r.status <= HELD) self.grant(r.name.asStr());
+      return r.status;
+    }
+    return REVOKED;
+  }
+
+  pub fn close(self: &mut Self, owner: usize) {
+    i: usize = 0;
+    while (i < self.requests.len()) {
+      if (self.requests.asSlice()[i].owner == owner) { _ := self.release(i); }
+      else i++;
+    }
+  }
+
+  pub fn dispatch(self: &mut Self, owner: usize, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    op := vm.asText(args.arg(vm, 1));
+    if (eq(op, "request")) {
+      options := args.arg(vm, 3);
+      if (options.tag != .Number || !(options.number >= 0 && options.number <= 7)) return .Ok(undefined());
+      return self.request(owner, vm.asText(args.arg(vm, 2)), @cast<usize>(options.number));
+    }
+    if (eq(op, "query")) {
+      // Only local statuses cross the VM boundary. The local Map holds
+      // names and modes in the same insertion order as this vector.
+      statuses := ByteBuf.new(self.heap.asAllocRef());
+      for (i: usize = 0; i < self.requests.len(); i++) {
+        r := &self.requests.asSlice()[i];
+        if (r.owner == owner) { try statuses.push('0' + r.status); }
+      }
+      return vm.string(statuses.asStr());
+    }
+    if (eq(op, "poll")) {
+      for (i: usize = 0; i < self.requests.len(); i++) {
+        r := &mut self.requests.asMutSlice()[i];
+        if (r.owner == owner && r.changed) {
+          r.changed = false;
+          return .Ok(packet(r));
+        }
+      }
+    } else if (eq(op, "finish")) {
+      id := args.arg(vm, 2);
+      for (i: usize = 0; i < self.requests.len(); i++) {
+        r := &self.requests.asSlice()[i];
+        if (r.owner == owner && id.tag == .Number && id.number == @cast<f64>(r.id))
+          return .Ok(number(@cast<f64>(self.release(i))));
+      }
+    }
+    return .Ok(undefined());
+  }
+}
+
+pub const SOURCE: str =
+  "(function(wt,link,cache){\n"
+  "'use strict';\n"
+  "if (!link) return;\n"
+  "const tid = link('id') || 0;\n"
+  "const token = {}, locks = new WeakMap(), requests = new Map();\n"
+  "let timer, scheduled = false, waiting = 0;\n"
+  "// Local releases can unblock queued callbacks in this turn. Remote\n"
+  "// releases and revocations are polled while requests are outstanding.\n"
+  "function wake() {\n"
+  "  if (scheduled) return;\n"
+  "  scheduled = true;\n"
+  "  Promise.resolve().then(() => { scheduled = false; if (requests.size) poll(); });\n"
+  "}\n"
+  "function failure(code, message) {\n"
+  "  const err = new TypeError(message);\n"
+  "  err.code = code;\n"
+  "  return err;\n"
+  "}\n"
+  "function unsupported(message) {\n"
+  "  throw new DOMException(message, 'NotSupportedError');\n"
+  "}\n"
+  "function domString(value) {\n"
+  "  if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');\n"
+  "  return String(value);\n"
+  "}\n"
+  "function report(event, value) {\n"
+  "  const dc = cache.diagnostics_channel;\n"
+  "  if (!dc) return;\n"
+  "  const name = 'locks.request.' + event;\n"
+  "  if (dc.hasSubscribers(name)) dc.channel(name).publish(value);\n"
+  "}\n"
+  "function info(lock) {\n"
+  "  const state = locks.get(lock);\n"
+  "  if (!state) throw failure('ERR_INVALID_THIS', 'Value of this must be of type Lock');\n"
+  "  return state;\n"
+  "}\n"
+  "class Lock {\n"
+  "  constructor(key, name, mode) {\n"
+  "    if (key !== token) throw failure('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');\n"
+  "    locks.set(this, {name, mode});\n"
+  "  }\n"
+  "  get name() { return info(this).name; }\n"
+  "  get mode() { return info(this).mode; }\n"
+  "}\n"
+  "function finish(r, failed, value) {\n"
+  "  if (!requests.delete(r.id)) return;\n"
+  "  // A steal may race a completed promise. Release and check ownership\n"
+  "  // under the same directory lock, even before a notification arrives.\n"
+  "  const status = link('lock', 'finish', r.id);\n"
+  "  if (r.pending) waiting--;\n"
+  "  if (waiting && status < 2) wake();\n"
+  "  if (timer && !requests.size) { clearInterval(timer); timer = undefined; }\n"
+  "  if (r.signal) r.signal.removeEventListener('abort', r.abort);\n"
+  "  if (status === 2) {\n"
+  "    failed = true;\n"
+  "    value = new DOMException('The operation was aborted', 'AbortError');\n"
+  "  }\n"
+  "  const {name, mode, ifAvailable, steal} = r;\n"
+  "  report('end', {name, mode, ifAvailable, steal, error: failed ? value : undefined});\n"
+  "  if (failed) r.reject(value); else r.resolve(value);\n"
+  "}\n"
+  "function invoke(r, status) {\n"
+  "  if (!r || !status) return;\n"
+  "  if (status === 2) { finish(r, true); return; }\n"
+  "  if (r.pending) { r.pending = false; waiting--; }\n"
+  "  function call() {\n"
+  "    if (!requests.has(r.id) || r.started) return;\n"
+  "    if (r.signal && r.signal.aborted) { finish(r, true, r.signal.reason); return; }\n"
+  "    r.started = true;\n"
+  "    const {name, mode, callback} = r;\n"
+  "    report(status === 3 ? 'miss' : 'grant', {name, mode});\n"
+  "    try {\n"
+  "      const result = callback(status === 3 ? null : new Lock(token, name, mode));\n"
+  "      Promise.resolve(result).then(value => finish(r, false, value), error => finish(r, true, error));\n"
+  "    } catch (error) { finish(r, true, error); }\n"
+  "  }\n"
+  "  if (r.signal) Promise.resolve().then(call);\n"
+  "  else call();\n"
+  "}\n"
+  "function poll() {\n"
+  "  for (let i=0; i<64; i++) {\n"
+  "    const packet = link('lock', 'poll');\n"
+  "    if (packet === undefined) break;\n"
+  "    invoke(requests.get(Math.floor(packet / 4)), packet % 4);\n"
+  "  }\n"
+  "}\n"
+  "class LockManager {\n"
+  "  constructor(key) {\n"
+  "    if (key !== token) throw failure('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');\n"
+  "  }\n"
+  "  async request(name, options, callback = undefined) {\n"
+  "    if (callback === undefined) { callback = options; options = undefined; }\n"
+  "    name = domString(name);\n"
+  "    if (typeof callback !== 'function') throw failure('ERR_INVALID_ARG_TYPE', 'The callback argument must be a function');\n"
+  "    if (options === undefined || typeof options === 'function' || options === null) options = {};\n"
+  "    if (typeof options !== 'object') throw failure('ERR_INVALID_ARG_TYPE', 'The options argument must be an object');\n"
+  "    const modeValue = options.mode;\n"
+  "    const mode = modeValue === undefined ? 'exclusive' : domString(modeValue);\n"
+  "    if (mode !== 'exclusive' && mode !== 'shared')\n"
+  "      throw failure('ERR_INVALID_ARG_VALUE', \"mode '\" + mode + \"' is not a valid enum value of type LockMode.\");\n"
+  "    const ifAvailable = !!options.ifAvailable;\n"
+  "    const steal = !!options.steal;\n"
+  "    const signal = options.signal;\n"
+  "    if (signal !== undefined && !(signal instanceof AbortSignal))\n"
+  "      throw failure('ERR_INVALID_ARG_TYPE', 'options.signal must be an AbortSignal');\n"
+  "    if (signal && signal.aborted) throw signal.reason;\n"
+  "    if (name[0] === '-') unsupported('Lock name may not start with hyphen');\n"
+  "    if (ifAvailable && steal) unsupported('ifAvailable and steal are mutually exclusive');\n"
+  "    if (steal && mode !== 'exclusive') unsupported('mode: \"shared\" and steal are mutually exclusive');\n"
+  "    if (signal && (steal || ifAvailable)) unsupported('signal cannot be used with steal or ifAvailable');\n"
+  "    report('start', {name, mode});\n"
+  "    return new Promise((resolve, reject) => {\n"
+  "      const flags = (mode === 'shared' ? 1 : 0) | (steal ? 2 : 0) | (ifAvailable ? 4 : 0);\n"
+  "      const packet = link('lock', 'request', name, flags);\n"
+  "      const id = Math.floor(packet / 4);\n"
+  "      const r = {id, name, mode, ifAvailable, steal, callback, resolve, reject, signal, started: false};\n"
+  "      r.pending = packet % 4 === 0;\n"
+  "      if (r.pending) waiting++;\n"
+  "      if (steal && requests.size) wake();\n"
+  "      requests.set(id, r);\n"
+  "      if (signal) {\n"
+  "        r.abort = () => { if (!r.started) finish(r, true, signal.reason); };\n"
+  "        try { signal.addEventListener('abort', r.abort, {once:true}); }\n"
+  "        catch (error) { finish(r, true, error); return; }\n"
+  "      }\n"
+  "      if (!timer) timer = setInterval(poll, 1);\n"
+  "      invoke(r, packet % 4);\n"
+  "    });\n"
+  "  }\n"
+  "  async query() {\n"
+  "    if (!(this instanceof LockManager)) throw failure('ERR_INVALID_THIS', 'Value of this must be of type LockManager');\n"
+  "    const states = link('lock', 'query');\n"
+  "    const held = [], pending = [];\n"
+  "    let i = 0;\n"
+  "    for (const r of requests.values()) {\n"
+  "      const status = states[i++];\n"
+  "      if (status === '0' || status === '1') {\n"
+  "        const list = status === '1' ? held : pending;\n"
+  "        list.push({name:r.name, mode:r.mode, clientId:'node-' + process.pid + '-' + tid});\n"
+  "      }\n"
+  "    }\n"
+  "    return {held, pending};\n"
+  "  }\n"
+  "}\n"
+  "for (const key of ['name','mode']) Object.defineProperty(Lock.prototype,key,{enumerable:true});\n"
+  "for (const key of ['request','query']) Object.defineProperty(LockManager.prototype,key,{enumerable:true});\n"
+  "Object.defineProperty(Lock.prototype,Symbol.toStringTag,{value:'Lock',configurable:true});\n"
+  "Object.defineProperty(LockManager.prototype,Symbol.toStringTag,{value:'LockManager',configurable:true});\n"
+  "wt.locks = new LockManager(token);\n"
+  "});\n";

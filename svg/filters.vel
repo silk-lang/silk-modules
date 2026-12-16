@@ -1,0 +1,727 @@
+import svg.images
+import svg.filter_program { Kernel, validKernel, validLight, MAX_OCTAVES }
+import std.math { ceil }
+// SVG filter primitives and local URL chains. Adapted from
+// svg/modules/filters/src/{program,execute}.silk.
+import graphics as g { Region, Rect, Point, Morphology, Operator, ColorMatrix, ComponentTransfer, Transfer, Channel, EdgeMode }
+import graphics.math as m
+import css { parseColor, Cascade, Entry }
+import svg.gradient { Brush, prepare, sample }
+import svg.flatten { Vertex }
+import svg.xml { Tag, get, attribute }
+import svg.style as style { Style, property, length }
+import svg.numeric { Cursor, number, whitespace }
+import svg.layer as layer { Space, find, clip, ensure, clear }
+import std.text { eq, trimAscii, eqIgnoreAsciiCase }
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+
+fn value(attrs: str, key: str, fallback: f64) -> f64 {
+  return match number(trimAscii(get(attrs, key))) { .Some(v) => v, .None => fallback };
+}
+
+fn numbers(data: str, out: &mut [f64]) -> usize {
+  c := Cursor.new(trimAscii(data));
+  n: usize = 0;
+  while (c.at < c.data.len) {
+    if (n == out.len || (n > 0 && !c.separator(true))) return 0;
+    out[n] = match c.number() { .Some(v) => v, .None => { return 0; } };
+    n++;
+  }
+  return n;
+}
+
+fn pair(data: str, fallback: f64) -> Point {
+  values: [2]f64 = {};
+  n := numbers(data, values);
+  if (n == 0) return g.point(fallback, fallback);
+  return g.point(values[0], n > 1 ? values[1] : values[0]);
+}
+
+fn matrix(attrs: str) -> ColorMatrix {
+  kind := get(attrs, "type");
+  if (eq(kind, "luminanceToAlpha")) return ColorMatrix.luminanceToAlpha();
+  if (eq(kind, "hueRotate")) return ColorMatrix.hueRotate(value(attrs, "values", 0.0));
+  if (eq(kind, "saturate")) return ColorMatrix.saturate(value(attrs, "values", 1.0));
+  result: ColorMatrix = {};
+  if (numbers(get(attrs, "values"), result.v) == 20) return result;
+  return ColorMatrix.identity();
+}
+
+fn transfer(attrs: str) -> Transfer {
+  kind := get(attrs, "type");
+  if (eq(kind, "linear")) return Transfer.linear(value(attrs, "slope", 1.0), value(attrs, "intercept", 0.0));
+  if (eq(kind, "gamma")) {
+    return Transfer.gamma(value(attrs, "amplitude", 1.0), value(attrs, "exponent", 1.0), value(attrs, "offset", 0.0));
+  }
+  if (eq(kind, "table") || eq(kind, "discrete")) {
+    values: [256]f64 = {};
+    n := numbers(get(attrs, "tableValues"), values);
+    return Transfer.table(values[..n], eq(kind, "discrete"));
+  }
+  return Transfer.linear(1.0, 0.0);
+}
+
+fn components(tags: &[Tag], idx: usize) -> ComponentTransfer {
+  table := ComponentTransfer.identity();
+  for (i := idx + 1; i < tags[idx].end; i = tags[i].end) {
+    child := tags[i];
+    if (eq(child.name, "feFuncR")) table.r = transfer(child.attrs);
+    if (eq(child.name, "feFuncG")) table.g = transfer(child.attrs);
+    if (eq(child.name, "feFuncB")) table.b = transfer(child.attrs);
+    if (eq(child.name, "feFuncA")) table.a = transfer(child.attrs);
+  }
+  return table;
+}
+
+fn channel(name: str) -> Channel {
+  if (eq(name, "R")) return Channel.Red;
+  if (eq(name, "G")) return Channel.Green;
+  if (eq(name, "B")) return Channel.Blue;
+  return Channel.Alpha;
+}
+
+fn compositeMode(name: str) -> Operator {
+  if (eq(name, "in")) return Operator.In;
+  if (eq(name, "out")) return Operator.Out;
+  if (eq(name, "atop")) return Operator.Atop;
+  if (eq(name, "xor")) return Operator.Xor;
+  if (eq(name, "lighter")) return Operator.Lighter;
+  return Operator.Over;
+}
+
+fn has(attrs: str, name: str) -> bool {
+  at: usize = 0;
+  while (at < attrs.len) {
+    a := match attribute(attrs, at) { .Some(v) => v, .None => { break; } };
+    if (eq(a.name, name)) return true;
+    at = a.end;
+  }
+  return false;
+}
+
+fn combine(tag: Tag, out: &mut [u32], a: &[u32], b: &[u32]) {
+  attrs := tag.attrs;
+  op := get(attrs, "operator");
+  if (eq(tag.name, "feBlend")) {
+    mode := style.blendMode(get(attrs, "mode"));
+    compose := !has(attrs, "no-composite");
+    for (i: usize = 0; i < out.len; i++) out[i] = g.blend(a[i], b[i], mode, compose);
+  } else if (eq(op, "arithmetic")) {
+    k: [4]f64 = { value(attrs, "k1", 0.0), value(attrs, "k2", 0.0), value(attrs, "k3", 0.0), value(attrs, "k4", 0.0) };
+    for (i: usize = 0; i < out.len; i++) out[i] = g.arithmetic(a[i], b[i], &k);
+  } else {
+    code := compositeMode(op);
+    for (i: usize = 0; i < out.len; i++) out[i] = g.composite(a[i], b[i], code);
+  }
+}
+
+fn convolution(attrs: str, width: usize, region: Region, out: &mut [u32], input: &[u32]) -> bool {
+  order := pair(get(attrs, "order"), 3.0);
+  if (order.x < 1.0 || order.y < 1.0 || order.x > 256.0 || order.y > 256.0) return false;
+  columns := @cast<usize>(order.x);
+  rows := @cast<usize>(order.y);
+  weights: [256]f64 = {};
+  n := numbers(get(attrs, "kernelMatrix"), weights);
+  if (n != columns * rows) return false;
+  divisor: f64 = 0.0;
+  for (i: usize = 0; i < n; i++) divisor += weights[i];
+  divisor = value(attrs, "divisor", m.abs(divisor) < 1e-12 ? 1.0 : divisor);
+  tx := value(attrs, "targetX", @cast<f64>(columns / 2));
+  ty := value(attrs, "targetY", @cast<f64>(rows / 2));
+  if (tx < 0.0 || ty < 0.0 || tx >= @cast<f64>(columns) || ty >= @cast<f64>(rows)) return false;
+  edge := get(attrs, "edgeMode");
+  mode := eq(edge, "wrap") ? EdgeMode.Wrap : (eq(edge, "none") ? EdgeMode.None : EdgeMode.Duplicate);
+  check: Kernel = {columns, rows, 0, divisor, value(attrs,"bias",0.0), @cast<usize>(tx), @cast<usize>(ty),
+    mode, eq(get(attrs,"preserveAlpha"),"true"), {}};
+  if (!validKernel(check,n)) return false;
+  kernel: g.Convolution = { weights[..n],columns,check.targetX,check.targetY,divisor,check.bias,mode,check.preserveAlpha };
+  return g.convolveMatrix(width, out, input, region, &kernel);
+}
+
+fn rounded(v: f64) -> i32 {
+  return @cast<i32>(m.max(-67108864.0, m.min(67108864.0, v + (v < 0.0 ? -0.5 : 0.5))));
+}
+
+fn floodColor(tags: &[Tag], idx: usize) -> u32 {
+  attrs := tags[idx].attrs;
+  entries: [32]Entry = {};
+  c := Cascade.make(&mut entries);
+  _ := c.inlineStyle(get(attrs, "style"));
+  name := property(&c, attrs, "flood-color");
+  if (eqIgnoreAsciiCase(name, "currentColor")) {
+    name = property(&c, attrs, "color");
+    for (i := idx; i > 0 && name.len == 0; i--) {
+      if (tags[i - 1].end > idx) name = get(tags[i - 1].attrs, "color");
+    }
+  }
+  color := match parseColor(name) { .Some(v) => v, .None => 255u32 };
+  return g.opacity(g.premultiply(color), style.alpha(property(&c, attrs, "flood-opacity"), 255));
+}
+
+fn shadow(width: usize, out: &mut [u32], src: &[u32], tmp: &mut [u32], line: &mut [u32],
+  offset: Point, sigma: Point, color: u32) -> bool {
+  for (i: usize = 0; i < src.len; i++) tmp[i] = src[i] & 255;
+  if (!g.gaussianBlur(width, tmp, line, sigma.x, sigma.y)
+    || !g.offset(width, out, tmp, rounded(offset.x), rounded(offset.y))) return false;
+  for (i: usize = 0; i < src.len; i++) out[i] = g.over(src[i], g.opacity(color, @cast<u8>(out[i])));
+  return true;
+}
+
+owned struct Image {
+  name: str,
+  rect: Rect,
+  linear: bool,
+  pixels: Vec<u32>,
+};
+
+struct Inputs<'a> {
+  space: Space,
+  whole: Rect,
+  source: &'a [u32],
+  backdrop: &'a [u32],
+  results: &'a [Image],
+  fill: &'a Brush,
+  stroke: &'a Brush,
+  background: Option<Region>,
+};
+
+fn copy(out: &mut [u32], src: &[u32]) {
+  for (i: usize = 0; i < out.len; i++) out[i] = src[i];
+}
+
+// Unknown names and forward references default to the preceding result,
+// or SourceGraphic for the first operation. Search newest names first.
+fn fetch(inputs: &Inputs, key: str, out: &mut [u32], linear: bool) -> Rect {
+  background := eq(key, "BackgroundImage") || eq(key, "BackgroundAlpha");
+  alpha := eq(key, "SourceAlpha") || eq(key, "BackgroundAlpha");
+  paint := eq(key, "FillPaint") || eq(key, "StrokePaint");
+  results := inputs.results;
+  if (!background && !alpha && !paint && !eq(key, "SourceGraphic") && results.len > 0) {
+    idx := results.len - 1;
+    for (i := results.len; i > 0 && key.len > 0; i--) {
+      if (eq(results[i - 1].name, key)) {
+        idx = i - 1;
+        break;
+      }
+    }
+    copy(out, results[idx].pixels.asSlice());
+    if (linear != results[idx].linear) g.convert(out, linear);
+    return results[idx].rect;
+  }
+  if (paint) {
+    brush := eq(key, "FillPaint") ? inputs.fill : inputs.stroke;
+    w := inputs.space.width;
+    for (i: usize = 0; i < out.len; i++) out[i] = sample(brush, i % w, i / w);
+  } else if (background) copy(out, inputs.backdrop);
+  else copy(out, inputs.source);
+  if (background) match inputs.background {
+    .Some(r) => { clip(out, inputs.space.width, r); }, .None => {},
+  };
+  if (background || paint) clip(out, inputs.space.width, inputs.space.pixels(inputs.whole));
+  if (alpha) {
+    for (i: usize = 0; i < out.len; i++) out[i] &= 255;
+  } else if (linear) g.convert(out, true);
+  return inputs.whole;
+}
+
+fn combinedRect(a: Rect, b: Rect) -> Rect {
+  if (g.isEmptyRect(a)) return b;
+  if (g.isEmptyRect(b)) return a;
+  return match g.unitedRects(a, b) { .Some(r) => r, .None => a };
+}
+
+fn unitTransform(space: Space, bbox: bool) -> g.Transform {
+  if (!bbox) return space.t;
+  box := space.box;
+  frame := g.matrix(box.xMax-box.xMin, 0.0, 0.0, box.yMax-box.yMin, box.xMin, box.yMin);
+  return g.multiply(space.t, frame);
+}
+
+fn noise(space: Space, bbox: bool, attrs: str, rect: Rect, region: Region, out: &mut [u32]) -> bool {
+  freq := pair(get(attrs, "baseFrequency"), 0.0);
+  octaves := value(attrs, "numOctaves", 1.0);
+  if (freq.x < 0.0 || freq.y < 0.0 || octaves < 0.0) {
+    clear(out);
+    return true;
+  }
+  count := @cast<u32>(m.min(@cast<f64>(MAX_OCTAVES), octaves));
+  if (octaves < @cast<f64>(MAX_OCTAVES) && octaves != @cast<f64>(count)) count = 1;
+  tile := rect;
+  if (bbox) {
+    w := space.box.xMax - space.box.xMin;
+    h := space.box.yMax - space.box.yMin;
+    tile = g.rectAt((rect.xMin - space.box.xMin) / w, (rect.yMin - space.box.yMin) / h,
+      (rect.xMax - rect.xMin) / w, (rect.yMax - rect.yMin) / h);
+  }
+  settings: g.TurbulenceSettings = {
+    freq.x, freq.y, count, eq(get(attrs, "type"), "fractalNoise"),
+    eq(get(attrs, "stitchTiles"), "stitch"), tile
+  };
+  inv := match g.inverse(unitTransform(space, bbox)) { .Some(t) => t, .None => { clear(out); return true; } };
+  return g.turbulence(space.width, out, region, value(attrs, "seed", 0.0), &settings, inv);
+}
+
+fn lightSource(tags: &[Tag], idx: usize, t: g.Transform) -> Option<g.Light> {
+  for (i := idx + 1; i < tags[idx].end; i = tags[i].end) {
+    name := tags[i].name;
+    attrs := tags[i].attrs;
+    light: g.Light = {};
+    if (eq(name, "feDistantLight")) {
+      light.kind = g.LightKind.Distant;
+      light.azimuth = value(attrs, "azimuth", 0.0);
+      light.elevation = value(attrs, "elevation", 0.0);
+      return .Some(light);
+    }
+    if (!eq(name, "fePointLight") && !eq(name, "feSpotLight")) continue;
+    light.kind = eq(name, "fePointLight") ? g.LightKind.Point : g.LightKind.Spot;
+    from := g.mapPoint(t, g.point(value(attrs, "x", 0.0), value(attrs, "y", 0.0)));
+    to := g.mapPoint(t, g.point(value(attrs, "pointsAtX", 0.0), value(attrs, "pointsAtY", 0.0)));
+    depth := m.sqrt((t.xx*t.xx + t.xy*t.xy + t.yx*t.yx + t.yy*t.yy)*0.5);
+    light.x = from.x;
+    light.y = from.y;
+    light.z = depth * value(attrs, "z", 0.0);
+    light.pointsAtX = to.x;
+    light.pointsAtY = to.y;
+    light.pointsAtZ = depth * value(attrs, "pointsAtZ", 0.0);
+    light.specularExponent = value(attrs, "specularExponent", 1.0);
+    light.limitingConeAngle = has(attrs, "limitingConeAngle") ? m.abs(value(attrs, "limitingConeAngle", 0.0)) : -1.0;
+    return .Some(light);
+  }
+  return .None;
+}
+
+fn illuminate(tags: &[Tag], idx: usize, space: Space, bbox: bool, linear: bool,
+  region: Region, out: &mut [u32], src: &[u32]) -> bool {
+  light := match lightSource(tags, idx, unitTransform(space, bbox)) {
+    .Some(l) => l, .None => { clear(out); return true; },
+  };
+  attrs := tags[idx].attrs;
+  entries: [32]Entry = {};
+  c := Cascade.make(&mut entries);
+  _ := c.inlineStyle(get(attrs, "style"));
+  name := property(&c, attrs, "lighting-color");
+  if (eqIgnoreAsciiCase(name, "currentColor")) {
+    name = property(&c, attrs, "color");
+    for (i := idx; i > 0 && name.len == 0; i--) {
+      if (tags[i-1].end > idx) name = get(tags[i-1].attrs, "color");
+    }
+  }
+  rgb := match parseColor(name) { .Some(v) => v, .None => 0xffffffffu32 };
+  color: [1]u32 = { rgb | 255 };
+  if (linear) g.convert(color, true);
+  spec := eq(tags[idx].name, "feSpecularLighting");
+  constant := value(attrs, spec ? "specularConstant" : "diffuseConstant", 1.0);
+  l: g.Lighting = { spec, @cast<f32>(value(attrs, "surfaceScale", 1.0)),
+    constant >= 0.0 ? @cast<f32>(constant) : 1.0, @cast<f32>(value(attrs, "specularExponent", 1.0)), color[0], light };
+  return validLight(light) && g.lighting(space.width, out, src, region, &l);
+}
+
+fn resample(out: &mut [u32], width: usize, src: &[u32], sw: usize, sx: f64, sy: f64) {
+  sh := src.len / sw;
+  for (y: usize = 0; y < out.len/width; y++) {
+    v := m.min((@cast<f64>(y) + 0.5)*sy, @cast<f64>(sh) - 0.5);
+    for (x: usize = 0; x < width; x++) {
+      u := m.min((@cast<f64>(x) + 0.5)*sx, @cast<f64>(sw) - 0.5);
+      out[y*width+x] = images.sample(src, sw, sh, u, v, false);
+    }
+  }
+}
+
+fn kernel(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, bbox: bool, linear: bool,
+  region: Region, out: &mut [u32], src: &[u32], dx: f64, dy: f64) -> bool {
+  tag := tags[idx];
+  convolve := eq(tag.name, "feConvolveMatrix");
+  step := pair(get(tag.attrs, "kernelUnitLength"), 0.0);
+  sx := m.max(0.5, step.x*dx);
+  sy := m.max(0.5, step.y*dy);
+  if (step.x <= 0.0 || step.y <= 0.0 || (m.abs(sx-1.0) < 1e-8 && m.abs(sy-1.0) < 1e-8)) {
+    if (!convolve) return illuminate(tags, idx, space, bbox, linear, region, out, src);
+    if (!convolution(tag.attrs, space.width, region, out, src)) copy(out, src);
+    return true;
+  }
+  grid := space;
+  grid.width = @cast<usize>(m.max(1.0, ceil(@cast<f64>(space.width)/sx)));
+  grid.height = @cast<usize>(m.max(1.0, ceil(@cast<f64>(space.height)/sy)));
+  if (grid.width > 67108864 / grid.height) return false;
+  grid.t = g.multiply(g.scale(1.0/sx, 1.0/sy), space.t);
+  r: Region = { @cast<usize>(@cast<f64>(region.x0)/sx), @cast<usize>(@cast<f64>(region.y0)/sy),
+    @cast<usize>(ceil(@cast<f64>(region.x1)/sx)), @cast<usize>(ceil(@cast<f64>(region.y1)/sy)) };
+  count := grid.width*grid.height;
+  small := match Vec<u32>.zeroed(alloc, count) { .Ok(v) => v, .Err(_) => { return false; } };
+  done := match Vec<u32>.zeroed(alloc, count) { .Ok(v) => v, .Err(_) => { return false; } };
+  resample(small.asMutSlice(), grid.width, src, space.width, sx, sy);
+  if (convolve) {
+    if (!convolution(tag.attrs, grid.width, r, done.asMutSlice(), small.asSlice())) {
+      copy(out, src);
+      return true;
+    }
+  } else if (!illuminate(tags, idx, grid, bbox, linear, r, done.asMutSlice(), small.asSlice())) return false;
+  resample(out, space.width, done.asSlice(), grid.width, 1.0/sx, 1.0/sy);
+  return true;
+}
+
+pub interface ImageProvider {
+  fn paintImage(self: &mut Self, attrs: str, space: Space, rect: Rect,
+    local: g.Transform, s: Style, pixels: &mut [u32]) -> bool;
+}
+
+fn primitive(alloc: AllocRef, provider: &mut dyn ImageProvider, tags: &[Tag], idx: usize, inputs: &Inputs, linear: bool, bbox: bool,
+  out: &mut [u32], a: &mut [u32], b: &mut Vec<u32>, line: &mut [u32]) -> Option<Rect> {
+  tag := tags[idx];
+  name := tag.name;
+  attrs := tag.attrs;
+  space := inputs.space;
+  w := space.width;
+  sx := bbox ? space.box.xMax - space.box.xMin : 1.0;
+  sy := bbox ? space.box.yMax - space.box.yMin : 1.0;
+  dx := m.scaledLength(space.t.xx * sx, space.t.xy * sy);
+  dy := m.scaledLength(space.t.yx * sx, space.t.yy * sy);
+  flood := eq(name, "feFlood");
+  turbulence := eq(name, "feTurbulence");
+  image := eq(name, "feImage");
+  merge := eq(name, "feMerge");
+  tile := eq(name, "feTile");
+  drop := eq(name, "feDropShadow");
+  displace := eq(name, "feDisplacementMap");
+  two := displace || eq(name, "feBlend") || eq(name, "feComposite");
+  if ((two || drop) && !ensure(b, out.len)) return .None;
+  rect := inputs.whole;
+  if (merge) {
+    clear(out);
+    rect = g.rectAt(0.0, 0.0, 0.0, 0.0);
+    for (i := idx + 1; i < tag.end; i = tags[i].end) {
+      if (!eq(tags[i].name, "feMergeNode")) continue;
+      rect = combinedRect(rect, fetch(inputs, get(tags[i].attrs, "in"), a, linear));
+      for (j: usize = 0; j < out.len; j++) out[j] = g.over(a[j], out[j]);
+    }
+  } else if (!flood && !turbulence && !image) {
+    rect = fetch(inputs, get(attrs, "in"), a, linear);
+    if (two) rect = combinedRect(rect, fetch(inputs, get(attrs, "in2"), b.asMutSlice(), linear));
+  }
+  cell := space.pixels(rect);
+  if (tile) rect = inputs.whole;
+  rect = space.rect(get(attrs, "x"), get(attrs, "y"), get(attrs, "width"), get(attrs, "height"), bbox, rect);
+  rect = match g.intersectRects(rect, inputs.whole) { .Some(r) => r, .None => g.rectAt(0.0, 0.0, 0.0, 0.0) };
+  region := space.pixels(rect);
+  if (g.isEmptyRect(rect)) clear(out);
+  else if (image) {
+    clear(out);
+    entries: [32]Entry = {};
+    c := Cascade.make(&mut entries);
+    _ := c.inlineStyle(get(attrs, "style"));
+    s := style.initial();
+    s.imageRendering = property(&c, attrs, "image-rendering");
+    s.imageOrientation = property(&c, attrs, "image-orientation");
+    if (!provider.paintImage(attrs, space, rect, unitTransform(space, bbox), s, out)) return .None;
+  } else if (turbulence) {
+    if (!noise(space, bbox, attrs, rect, region, out)) return .None;
+  } else if (eq(name, "feDiffuseLighting") || eq(name, "feSpecularLighting") || eq(name, "feConvolveMatrix")) {
+    if (!kernel(alloc, tags, idx, space, bbox, linear, region, out, a, dx, dy)) return .None;
+  } else if (flood || drop) {
+    color: [1]u32 = { floodColor(tags, idx) };
+    if (linear) g.convert(color, true);
+    if (drop) {
+      blur := pair(get(attrs, "stdDeviation"), 2.0);
+      sigma := g.point(m.max(0.0, blur.x * dx), m.max(0.0, blur.y * dy));
+      offset := g.mapVector(space.t, g.point(sx * value(attrs, "dx", 2.0), sy * value(attrs, "dy", 2.0)));
+      if (!shadow(w, out, a, b.asMutSlice(), line, offset, sigma, color[0])) return .None;
+    } else {
+      for (i: usize = 0; i < out.len; i++) out[i] = color[0];
+    }
+  } else if (tile) {
+    if (!g.tile(w, out, a, cell)) return .None;
+  } else if (displace) {
+    scale := value(attrs, "scale", 0.0);
+    if (!g.displacementMap(w, out, a, b.asSlice(), scale * dx, scale * dy,
+      channel(get(attrs, "xChannelSelector")), channel(get(attrs, "yChannelSelector")))) return .None;
+  } else if (two) combine(tag, out, a, b.asSlice());
+  else if (eq(name, "feOffset")) {
+    v := g.mapVector(space.t, g.point(value(attrs, "dx", 0.0) * sx, value(attrs, "dy", 0.0) * sy));
+    if (!g.offset(w, out, a, rounded(v.x), rounded(v.y))) return .None;
+  } else if (eq(name, "feComponentTransfer")) {
+    table := components(tags, idx);
+    for (i: usize = 0; i < out.len; i++) out[i] = table.pixel(a[i]);
+  } else if (!merge) {
+    copy(out, a);
+    if (eq(name, "feColorMatrix")) {
+      mat := matrix(attrs);
+      mat.apply(out);
+    } else if (eq(name, "feGaussianBlur")) {
+      blur := pair(get(attrs, "stdDeviation"), 0.0);
+      if (blur.x >= 0.0 && blur.y >= 0.0 && !g.gaussianBlur(w, out, line, blur.x * dx, blur.y * dy)) return .None;
+    } else if (eq(name, "feMorphology")) {
+      r := pair(get(attrs, "radius"), 0.0);
+      op := eq(get(attrs, "operator"), "dilate") ? Morphology.Dilate : Morphology.Erode;
+      if (r.x >= 0.0 && r.y >= 0.0 && !g.morphology(w, out, line, @cast<usize>(rounded(r.x * dx)), @cast<usize>(rounded(r.y * dy)), op)) return .None;
+    }
+  }
+  clip(out, w, region);
+  return .Some(rect);
+}
+
+fn inherited<'a>(templates: &'a [Tag], key: str) -> str<'a> {
+  for (i: usize = 0; i < templates.len; i++) {
+    v := get(templates[i].attrs, key);
+    if (v.len > 0) return v;
+  }
+  return "";
+}
+
+fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush, stroke: &Brush,
+  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, line: &mut [u32], provider: &mut dyn ImageProvider) -> bool {
+  chain: [16]Tag = {};
+  n: usize = 0;
+  parent: usize = 0;
+  current := idx;
+  while (current != 0 && n < 16) {
+    tag := tags[current];
+    chain[n] = tag;
+    n++;
+    if (parent == 0 && tag.end > current + 1) parent = current;
+    href := get(tag.attrs, "href");
+    if (href.len == 0) href = get(tag.attrs, "xlink:href");
+    if (href.len < 2 || href[0] != '#') break;
+    next := find(tags, "filter", href[1..]);
+    if (next == idx || next == current) break;
+    current = next;
+  }
+  attrs := chain[..n];
+  bbox := !eq(trimAscii(inherited(attrs, "filterUnits")), "userSpaceOnUse");
+  units := eq(trimAscii(inherited(attrs, "primitiveUnits")), "objectBoundingBox");
+  whole := space.rect(inherited(attrs, "x"), inherited(attrs, "y"), inherited(attrs, "width"),
+    inherited(attrs, "height"), bbox, space.defaultRegion(bbox));
+  res := pair(inherited(attrs, "filterRes"), -1.0);
+  if (parent == 0 || g.isEmptyRect(whole) || (units && g.isEmptyRect(space.box)) || res.x == 0.0 || res.y == 0.0) {
+    clear(pixels);
+    return true;
+  }
+  clip(pixels, space.width, space.pixels(whole));
+  srgb := eqIgnoreAsciiCase(trimAscii(inherited(attrs, "color-interpolation-filters")), "sRGB");
+  a := Vec<u32>.new(alloc);
+  b := Vec<u32>.new(alloc);
+  results := Vec<Image>.new(alloc);
+  if (!ensure(&mut a, pixels.len)) return false;
+  count: usize = 0;
+  for (i := parent + 1; i < tags[parent].end; i = tags[i].end) {
+    tag := tags[i];
+    if (tag.name.len < 3 || tag.name[0] != 'f' || tag.name[1] != 'e') continue;
+    count++;
+    if (count > 64 || results.len() >= 67108864 / pixels.len) return false;
+    color := trimAscii(get(tag.attrs, "color-interpolation-filters"));
+    linear := color.len == 0 ? !srgb : !eqIgnoreAsciiCase(color, "sRGB");
+    if (eq(tag.name, "feImage")) linear = false;
+    out := Vec<u32>.new(alloc);
+    if (!ensure(&mut out, pixels.len)) return false;
+    inputs: Inputs = { space, whole, pixels, backdrop, results.asSlice(), fill, stroke, background };
+    region := match primitive(alloc, provider, tags, i, &inputs, linear, units, out.asMutSlice(), a.asMutSlice(), &mut b, line) {
+      .Some(v) => v, .None => { return false; }
+    };
+    // Only named results can be read after the following primitive.
+    if (results.len() > 0 && results.asSlice()[results.len() - 1].name.len == 0) {
+      _ := results.pop();
+    }
+    result: Image = { get(tag.attrs, "result"), region, linear, out };
+    match results.push(result) { .Ok(_) => {}, .Err(_) => { return false; } };
+  }
+  if (results.isEmpty()) clear(pixels);
+  else {
+    last := &results.asSlice()[results.len() - 1];
+    copy(pixels, last.pixels.asSlice());
+    if (last.linear) g.convert(pixels, false);
+  }
+  return true;
+}
+
+struct Step {
+  name: str,
+  args: str,
+  index: usize,
+  amount: f64,
+  offset: Point,
+  color: u32,
+};
+
+fn angle(args: str) -> Option<f64> {
+  if (args.len == 0) return .Some(0.0);
+  c := Cursor.new(args);
+  v := match c.number() { .Some(n) => n, .None => { return .None; } };
+  unit := args[c.at..];
+  if (unit.len == 0 || eq(unit, "deg")) return .Some(v);
+  if (eq(unit, "turn")) return .Some(v * 360.0);
+  if (eq(unit, "grad")) return .Some(v * 0.9);
+  if (eq(unit, "rad")) return .Some(v * (180.0 / m.PI));
+  return .None;
+}
+
+fn readShadow(step: &mut Step, foreground: u32) -> bool {
+  text := step.args;
+  c := Cursor.new(text);
+  values: [3]f64 = {};
+  n: usize = 0;
+  step.color = foreground;
+  colored := false;
+  while (c.at < text.len) {
+    start := c.at;
+    depth: usize = 0;
+    while (c.at < text.len && (depth > 0 || !whitespace(c.peek()))) {
+      if (c.peek() == '(') depth++;
+      if (c.peek() == ')' && depth > 0) depth--;
+      c.at++;
+    }
+    word := text[start..c.at];
+    c.space();
+    if (eqIgnoreAsciiCase(word, "currentColor")) {
+      if (colored) return false;
+      colored = true;
+      continue;
+    }
+    match parseColor(word) {
+      .Some(v) => {
+        if (colored) return false;
+        step.color = v;
+        colored = true;
+      },
+      .None => {
+        if (n == 3) return false;
+        values[n] = length(word, 0.0, -1e100);
+        if (values[n] == -1e100) return false;
+        n++;
+      },
+    };
+  }
+  if (n < 2 || values[2] < 0.0) return false;
+  step.offset = g.point(values[0], values[1]);
+  step.amount = values[2];
+  return true;
+}
+
+fn readFunction(step: &mut Step, foreground: u32) -> bool {
+  name := step.name;
+  args := step.args;
+  if (eq(name, "drop-shadow")) return readShadow(step, foreground);
+  if (eq(name, "hue-rotate")) {
+    step.amount = match angle(args) { .Some(v) => v, .None => { return false; } };
+    return true;
+  }
+  blur := eq(name, "blur");
+  if (!(blur || eq(name, "brightness") || eq(name, "contrast") || eq(name, "grayscale")
+    || eq(name, "invert") || eq(name, "opacity") || eq(name, "saturate") || eq(name, "sepia"))) return false;
+  step.amount = args.len > 0 ? length(args, 1.0, -1.0) : (blur ? 0.0 : 1.0);
+  return step.amount >= 0.0;
+}
+
+fn cssMatrix(name: str, amount: f64) -> ColorMatrix {
+  if (eq(name, "hue-rotate")) return ColorMatrix.hueRotate(amount);
+  if (eq(name, "saturate")) return ColorMatrix.saturate(amount);
+  a := m.min(amount, 1.0);
+  target: ColorMatrix = {{
+    0.393, 0.769, 0.189, 0.0, 0.0, 0.349, 0.686, 0.168, 0.0, 0.0,
+    0.272, 0.534, 0.131, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0
+  }};
+  if (eq(name, "grayscale")) {
+    for (i: usize = 0; i < 15; i += 5) {
+      target.v[i] = 0.2126;
+      target.v[i + 1] = 0.7152;
+      target.v[i + 2] = 0.0722;
+    }
+  }
+  mat := ColorMatrix.identity();
+  for (i: usize = 0; i < 15; i++) mat.v[i] = mat.v[i] * (1.0 - a) + target.v[i] * a;
+  return mat;
+}
+
+fn cssFunction(alloc: AllocRef, step: Step, space: Space, pixels: &mut [u32], line: &mut [u32]) -> bool {
+  name := step.name;
+  amount := step.amount;
+  if (eq(name, "blur") || eq(name, "drop-shadow")) {
+    sigma := g.point(amount * m.scaledLength(space.t.xx, space.t.xy), amount * m.scaledLength(space.t.yx, space.t.yy));
+    if (eq(name, "blur")) return g.gaussianBlur(space.width, pixels, line, sigma.x, sigma.y);
+    tmp := Vec<u32>.new(alloc);
+    out := Vec<u32>.new(alloc);
+    if (!ensure(&mut tmp, pixels.len) || !ensure(&mut out, pixels.len)) return false;
+    if (!shadow(space.width, out.asMutSlice(), pixels, tmp.asMutSlice(), line,
+      g.mapVector(space.t, step.offset), sigma, g.premultiply(step.color))) return false;
+    copy(pixels, out.asSlice());
+  } else if (eq(name, "brightness") || eq(name, "contrast") || eq(name, "invert") || eq(name, "opacity")) {
+    table := ComponentTransfer.identity();
+    if (eq(name, "opacity")) table.a = Transfer.linear(m.min(1.0, amount), 0.0);
+    else {
+      intercept := eq(name, "contrast") ? (1.0 - amount) * 0.5 : 0.0;
+      table.r = Transfer.linear(amount, intercept);
+      if (eq(name, "invert")) {
+        a := m.min(1.0, amount);
+        stops: [2]f64 = { a, 1.0 - a };
+        table.r = Transfer.table(stops, false);
+      }
+      table.g = table.r;
+      table.b = table.r;
+    }
+    for (i: usize = 0; i < pixels.len; i++) pixels[i] = table.pixel(pixels[i]);
+  } else {
+    mat := cssMatrix(name, amount);
+    mat.apply(pixels);
+  }
+  return true;
+}
+
+// Validate all URLs first. One unresolved link invalidates the entire chain.
+fn steps(input: str, tags: &[Tag], foreground: u32, out: &mut [Step]) -> usize {
+  c := Cursor.new(input);
+  n: usize = 0;
+  c.space();
+  while (c.at < input.len) {
+    if (n == out.len) return 0;
+    begin := c.at;
+    while (c.at < input.len && c.peek() != '(') c.at++;
+    name := input[begin..c.at];
+    if (!c.take('(')) return 0;
+    from := c.at;
+    depth: usize = 1;
+    while (c.at < input.len && depth > 0) {
+      if (c.peek() == '(') depth++;
+      if (c.peek() == ')') depth--;
+      c.at++;
+    }
+    if (depth != 0) return 0;
+    args := trimAscii(input[from..c.at - 1]);
+    idx: usize = 0;
+    if (eq(name, "url")) {
+      idx = find(tags, "filter", style.fragment(args));
+      if (idx == 0) return 0;
+    }
+    step: Step = { name, args, idx };
+    if (idx == 0 && !readFunction(&mut step, foreground)) return 0;
+    out[n] = step;
+    n++;
+    c.space();
+  }
+  return n;
+}
+
+pub fn apply(alloc: AllocRef, tags: &[Tag], sheets: &[str], space: Space, s: Style,
+  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, provider: &mut dyn ImageProvider) -> bool {
+  if (pixels.len > 67108864) return false;
+  list: [16]Step = {};
+  count := steps(s.filter, tags, s.foreground, list);
+  if (count == 0) return true;
+  // FillPaint and StrokePaint cover the entire filter region, with the
+  // same gradient coordinates as the unfiltered element.
+  fill: Brush = {};
+  stroke: Brush = {};
+  corners: [2]Vertex = {};
+  corners[0].p = g.point(space.box.xMin, space.box.yMin);
+  corners[1].p = g.point(space.box.xMax, space.box.yMax);
+  viewport := g.point(space.userWidth, space.userHeight);
+  if (!prepare(&mut fill, tags, sheets, viewport, corners, space.t, s.fill, s.foreground, s.fillAlpha)
+    || !prepare(&mut stroke, tags, sheets, viewport, corners, space.t, s.line, s.foreground, s.lineAlpha)) return false;
+  scratch := Vec<u32>.new(alloc);
+  if (!ensure(&mut scratch, space.width > space.height ? space.width : space.height)) return false;
+  for (i: usize = 0; i < count; i++) {
+    step := list[i];
+    if (step.index > 0) {
+      if (!execute(alloc, tags, step.index, space, &fill, &stroke, pixels, backdrop, background, scratch.asMutSlice(), provider)) return false;
+    } else if (!cssFunction(alloc, step, space, pixels, scratch.asMutSlice())) return false;
+  }
+  return true;
+}

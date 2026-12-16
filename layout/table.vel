@@ -1,0 +1,583 @@
+// A table plan uses caller-owned storage for source nodes and row/column
+// tracks. The same allocation serves intrinsic sizing, placement and paging.
+pub import layout.table_columns { TableColumn }
+import layout.table_columns { spread, tableWidth, distribute }
+import layout.style { Rect, Dimension, Measurement, VerticalAlign }
+import layout.grid_alignment { ResolvedEdges }
+import layout.breaks { BreakBetween, BreakInside }
+import layout.model { min, max }
+import layout.multicol { ColumnNode, ColumnFlow }
+import layout.writing { WritingAxes }
+import layout.fragmentation { Frames }
+
+pub const NO_PART: usize = ~0usize;
+pub enum TablePart : u8 { Table, Caption, Column, HeaderGroup, RowGroup, FooterGroup, Row, Cell, Block }
+pub enum TableLayout : u8 { Auto, Fixed }
+pub enum BorderCollapse : u8 { Separate, Collapse }
+pub enum CaptionSide : u8 { Top, Bottom }
+
+pub struct TableStyle {
+  pub role: TablePart, pub width: Dimension, pub height: f32, pub columnSpan: usize, pub rowSpan: usize,
+  pub border: ResolvedEdges, pub padding: ResolvedEdges, pub borderHidden: u8,
+  pub borderSpacingX: f32, pub borderSpacingY: f32, pub borderCollapse: BorderCollapse, pub tableLayout: TableLayout,
+  pub verticalAlign: VerticalAlign, pub collapsed: bool, pub captionSide: CaptionSide,
+  pub breakBefore: BreakBetween, pub breakInside: BreakInside,
+}
+
+pub struct TableFragment { pub source: usize, pub frame: usize, pub bounds: Rect }
+
+pub struct TableNode {
+  pub style: TableStyle, pub measurement: Measurement, pub rect: Rect,
+  first: usize, last: usize, next: usize, parent: usize,
+  column: usize, endColumn: usize, endRow: usize, contentHeight: f32,
+}
+
+pub struct TableRow {
+  id: usize, group: usize, first: usize, end: usize,
+  top: f32, bottom: f32, y: f32, height: f32, collapsed: bool,
+  placedY: f32, placedHeight: f32, reach: usize,
+}
+
+fn combine(a: f32, b: f32) -> f32 { return a < 0 || b < 0 ? -1 : max(a, b); }
+
+fn side(s: &TableStyle, bit: u8) -> f32 {
+  if ((s.borderHidden & bit) != 0) return -1;
+  if (bit == 1) return s.border.top;
+  if (bit == 2) return s.border.right;
+  if (bit == 4) return s.border.bottom;
+  return s.border.left;
+}
+
+fn group(role: TablePart) -> bool { return role == .HeaderGroup || role == .RowGroup || role == .FooterGroup; }
+
+fn lineHeight(m: Measurement, width: f32) -> f32 {
+  if (width <= 0 || m.maxWidth <= width) return m.height;
+  ratio := min(0x7fffffff, m.maxWidth / width);
+  lines := @cast<f32>(@cast<u32>(ratio));
+  return m.height * (lines < ratio ? lines + 1 : lines);
+}
+
+pub struct Table<'a> {
+  nodes: &'a mut [TableNode], rows: &'a mut [TableRow], columns: &'a mut [TableColumn],
+  count: usize, rowCount: usize, columnCount: usize, headers: usize, bodyEnd: usize,
+  edges: ResolvedEdges, spacingX: f32, spacingY: f32,
+  rowX: f32, rowWidth: f32, before: f32, after: f32, collapse: bool,
+}
+
+impl<'a> Table<'a> {
+  pub fn make(nodes: &'a mut [TableNode], rows: &'a mut [TableRow], columns: &'a mut [TableColumn], style: TableStyle) -> Self {
+    if (nodes.len == 0) return { .nodes = nodes, .rows = rows, .columns = columns };
+    nodes[0] = { .style = style };
+    return { .nodes = nodes, .rows = rows, .columns = columns, .count = 1 };
+  }
+
+  pub fn reset(self: &mut Self, style: TableStyle) {
+    if (self.nodes.len == 0) return;
+    self.nodes[0] = { .style = style };
+    self.count = 1;
+  }
+
+  pub fn append(self: &mut Self, parent: usize, style: TableStyle) -> usize {
+    if (parent >= self.count || self.count >= self.nodes.len) return NO_PART;
+    id := self.count;
+    self.count++;
+    self.nodes[id] = { .style = style, .parent = parent };
+    tail := self.nodes[parent].last;
+    if (tail == 0) self.nodes[parent].first = id;
+    else self.nodes[tail].next = id;
+    self.nodes[parent].last = id;
+    return id;
+  }
+
+  pub fn setMeasurement(self: &mut Self, id: usize, value: Measurement) -> bool {
+    if (id >= self.count || value.height < 0 || value.minWidth < 0 || value.maxWidth < 0) return false;
+    self.nodes[id].measurement = value;
+    return true;
+  }
+
+  pub fn setStyle(self: &mut Self, id: usize, style: TableStyle) -> bool {
+    if (id >= self.count) return false;
+    self.nodes[id].style = style;
+    return true;
+  }
+
+  pub fn bounds(self: &Self, id: usize) -> Rect {
+    if (id >= self.count) return {};
+    return self.nodes[id].rect;
+  }
+
+  pub fn measurement(self: &Self) -> Measurement {
+    r := self.bounds(0);
+    return { r.width, r.width, r.height, 0 };
+  }
+
+  fn extend(self: &mut Self, end: usize) -> bool {
+    if (end > self.columns.len) return false;
+    while (self.columnCount < end) {
+      self.columns[self.columnCount] = TableColumn.empty();
+      self.columnCount++;
+    }
+    return true;
+  }
+
+  // Consecutive loose cells generate an anonymous row. Header and footer
+  // groups participate before and after the body regardless of source order.
+  fn addRows(self: &mut Self, parent: usize, phase: usize) -> bool {
+    for (i := self.nodes[parent].first; i != 0;) {
+      role := self.nodes[i].style.role;
+      next := self.nodes[i].next;
+      if (group(role) && parent == 0) {
+        which: usize = role == .HeaderGroup ? 0 : (role == .FooterGroup ? 2 : 1);
+        if (phase == which && !self.addRows(i, 1)) return false;
+      } else if (phase == 1 && (role == .Row || role == .Cell)) {
+        if (self.rowCount == self.rows.len) return false;
+        row: TableRow = { .group = parent, .collapsed = self.nodes[parent].style.collapsed };
+        if (role == .Cell) {
+          row.first = i;
+          while (next != 0 && self.nodes[next].style.role == .Cell) next = self.nodes[next].next;
+          row.end = next;
+        } else {
+          row.id = i;
+          row.first = self.nodes[i].first;
+          row.collapsed = row.collapsed || self.nodes[i].style.collapsed;
+          row.height = self.nodes[i].style.height;
+        }
+        self.rows[self.rowCount] = row;
+        self.rowCount++;
+      }
+      i = next;
+    }
+    return true;
+  }
+
+  fn prepare(self: &mut Self) -> bool {
+    self.rowCount = 0;
+    self.columnCount = 0;
+    self.before = 0;
+    self.after = 0;
+    self.collapse = self.nodes[0].style.borderCollapse == .Collapse;
+    self.spacingX = self.collapse ? 0 : self.nodes[0].style.borderSpacingX;
+    self.spacingY = self.collapse ? 0 : self.nodes[0].style.borderSpacingY;
+    if (!self.addRows(0, 0)) return false;
+    self.headers = self.rowCount;
+    if (!self.addRows(0, 1)) return false;
+    self.bodyEnd = self.rowCount;
+    if (!self.addRows(0, 2)) return false;
+    for (i: usize = 0; i < self.count; i++) self.nodes[i].rect = {};
+    for (i := self.nodes[0].first; i != 0; i = self.nodes[i].next) {
+      s := &self.nodes[i].style;
+      if (s.role == .Caption) {
+        if (s.captionSide == .Top) self.before += s.height;
+        else self.after += s.height;
+      }
+      if (s.role != .Column) continue;
+      first := self.columnCount;
+      span := s.columnSpan == 0 ? 1 : s.columnSpan;
+      if (span > self.columns.len - first || !self.extend(first + span)) return false;
+      for (k := first; k < self.columnCount; k++) {
+        c := &mut self.columns[k];
+        c.source = i;
+        c.collapsed = s.collapsed;
+        if (s.width.kind == .Percent) c.percent = s.width.fraction;
+        if (s.width.kind == .Px) { c.fixed = s.width.pixels; c.maximum = c.fixed; }
+      }
+    }
+    for (r: usize = 0; r < self.rowCount; r++) {
+      cursor: usize = 0;
+      for (i := self.rows[r].first; i != self.rows[r].end; i = self.nodes[i].next) {
+        if (self.nodes[i].style.role != .Cell) return false;
+        span := self.nodes[i].style.columnSpan;
+        if (span == 0) span = 1;
+        while (cursor < self.columnCount && self.columns[cursor].occupied > r) cursor++;
+        if (span > self.columns.len - cursor || !self.extend(cursor + span)) return false;
+        cell := &mut self.nodes[i];
+        rows := cell.style.rowSpan;
+        if (rows == 0) rows = 1;
+        cell.column = cursor;
+        cell.endColumn = cursor + span;
+        cell.endRow = rows > self.rowCount - r ? self.rowCount : r + rows;
+        for (k := cursor; k < cell.endColumn; k++) self.columns[k].occupied = cell.endRow;
+        if (self.collapse) {
+          last := cell.endColumn - 1;
+          end := cell.endRow - 1;
+          self.columns[cursor].left = combine(self.columns[cursor].left, side(&cell.style, 8));
+          self.columns[last].right = combine(self.columns[last].right, side(&cell.style, 2));
+          self.rows[r].top = combine(self.rows[r].top, side(&cell.style, 1));
+          self.rows[end].bottom = combine(self.rows[end].bottom, side(&cell.style, 4));
+        }
+        cursor += span;
+      }
+    }
+    return true;
+  }
+
+  fn borders(self: &mut Self) {
+    table := &self.nodes[0].style;
+    b := table.border;
+    p := table.padding;
+    self.edges = { b.top + p.top, b.right + p.right, b.bottom + p.bottom, b.left + p.left };
+    if (!self.collapse) return;
+    self.edges = {};
+    if (self.columnCount == 0 || self.rowCount == 0) return;
+    last := self.columnCount - 1;
+    end := self.rowCount - 1;
+    self.edges.left = max(0, combine(side(table, 8), self.columns[0].left)) * 0.5;
+    self.edges.right = max(0, combine(side(table, 2), self.columns[last].right)) * 0.5;
+    self.edges.top = max(0, combine(side(table, 1), self.rows[0].top)) * 0.5;
+    self.edges.bottom = max(0, combine(side(table, 4), self.rows[end].bottom)) * 0.5;
+    self.columns[0].left = self.edges.left;
+    self.columns[last].right = self.edges.right;
+    self.rows[0].top = self.edges.top;
+    self.rows[end].bottom = self.edges.bottom;
+    for (i: usize = 1; i < self.columnCount; i++) {
+      edge := max(0, combine(self.columns[i - 1].right, self.columns[i].left)) * 0.5;
+      self.columns[i - 1].right = edge;
+      self.columns[i].left = edge;
+    }
+    for (i: usize = 1; i < self.rowCount; i++) {
+      edge := max(0, combine(self.rows[i - 1].bottom, self.rows[i].top)) * 0.5;
+      self.rows[i - 1].bottom = edge;
+      self.rows[i].top = edge;
+    }
+  }
+
+  fn inset(self: &Self, row: usize, id: usize) -> ResolvedEdges {
+    cell := &self.nodes[id];
+    b := cell.style.border;
+    if (self.collapse) b = { self.rows[row].top, self.columns[cell.endColumn - 1].right,
+      self.rows[cell.endRow - 1].bottom, self.columns[cell.column].left };
+    p := cell.style.padding;
+    return { b.top + p.top, b.right + p.right, b.bottom + p.bottom, b.left + p.left };
+  }
+
+  fn sizeColumns(self: &mut Self, room: f32) -> f32 {
+    specified := self.nodes[0].style.width.kind != .Auto;
+    fixed := specified && self.nodes[0].style.tableLayout == .Fixed;
+    for (pass := 0; pass < 2; pass++) {
+      for (r: usize = 0; r < self.rowCount; r++) {
+        if (r > 0 && fixed) break;
+        for (i := self.rows[r].first; i != self.rows[r].end; i = self.nodes[i].next) {
+          cell := &self.nodes[i];
+          first := cell.column;
+          end := cell.endColumn;
+          if ((pass == 0) != (end == first + 1)) continue;
+          w := cell.style.width;
+          insets := self.inset(r, i);
+          extra := insets.left + insets.right - self.spacingX * @cast<f32>(end - first - 1);
+          if (fixed) {
+            for (j := first; j < end; j++) {
+              c := &mut self.columns[j];
+              if (c.fixed >= 0 || c.percent >= 0) continue;
+              if (w.kind == .Percent) c.percent = w.fraction / @cast<f32>(end - first);
+              if (w.kind == .Px) c.fixed = max(0, w.pixels + extra) / @cast<f32>(end - first);
+            }
+            continue;
+          }
+          preferred := w.kind == .Px ? w.pixels : 0;
+          low := max(cell.measurement.minWidth, preferred) + extra;
+          high := max(low, cell.measurement.maxWidth + extra);
+          if (pass == 0) {
+            c := &mut self.columns[first];
+            c.minimum = max(c.minimum, low);
+            c.maximum = max(c.maximum, high);
+            if (w.kind == .Px) c.fixed = max(c.fixed, low);
+            if (w.kind == .Percent) c.percent = max(c.percent, w.fraction);
+          } else {
+            spread(self.columns[first..end], low, 0);
+            spread(self.columns[first..end], high, 1);
+            if (w.kind == .Percent) spread(self.columns[first..end], w.fraction, 2);
+          }
+        }
+      }
+    }
+    gap := self.columnCount > 0 ? self.spacingX * @cast<f32>(self.columnCount + 1) : 0;
+    available := self.nodes[0].style.width.resolve(room, room - self.edges.left - self.edges.right) - gap;
+    available = tableWidth(self.columns[..self.columnCount], max(0, available), specified);
+    distribute(self.columns[..self.columnCount], available, fixed);
+    x := self.edges.left;
+    self.rowX = x + self.spacingX;
+    for (i: usize = 0; i < self.columnCount; i++) {
+      c := &mut self.columns[i];
+      if (!c.collapsed) x += self.spacingX;
+      else c.width = 0;
+      c.x = x;
+      x += c.width;
+    }
+    self.rowWidth = max(0, x - self.rowX);
+    return x + self.spacingX + self.edges.right;
+  }
+
+  fn sizeRows(self: &mut Self) {
+    for (pass := 0; pass < 2; pass++) {
+      for (r: usize = 0; r < self.rowCount; r++) {
+        for (i := self.rows[r].first; i != self.rows[r].end; i = self.nodes[i].next) {
+          end := self.nodes[i].endRow;
+          if ((pass == 0) != (end == r + 1)) continue;
+          edges := self.inset(r, i);
+          cell := self.nodes[i];
+          w: f32 = 0;
+          shown := false;
+          for (j := cell.column; j < cell.endColumn; j++) {
+            c := &self.columns[j];
+            if (c.collapsed) continue;
+            if (shown) w += self.spacingX;
+            else cell.rect.x = c.x;
+            shown = true;
+            w += c.width;
+          }
+          if (!shown) cell.rect.x = self.columns[cell.column].x;
+          cell.rect.width = w;
+          height := lineHeight(cell.measurement, w - edges.left - edges.right);
+          for (k := cell.first; k != 0; k = self.nodes[k].next) height += self.nodes[k].style.height;
+          self.nodes[i].rect = cell.rect;
+          self.nodes[i].contentHeight = height;
+          if (!shown) continue;
+          needed := max(height, cell.style.height) + edges.top + edges.bottom;
+          if (pass == 0) self.rows[r].height = max(self.rows[r].height, needed);
+          else {
+            rest := needed - self.spacingY * @cast<f32>(end - r - 1);
+            for (j := r; j < end; j++) rest -= self.rows[j].height;
+            if (rest > 0) {
+              share := rest / @cast<f32>(end - r);
+              for (j := r; j < end; j++) self.rows[j].height += share;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  pub fn compute(self: &mut Self, available: f32, top: f32) -> bool {
+    if (self.count == 0 || available < 0 || !self.prepare()) return false;
+    self.borders();
+    width := self.sizeColumns(available);
+    self.sizeRows();
+    y := top + self.before + self.edges.top;
+    start := y + self.spacingY;
+    for (r: usize = 0; r < self.rowCount; r++) {
+      if (!self.rows[r].collapsed) y += self.spacingY;
+      else self.rows[r].height = 0;
+      self.rows[r].y = y;
+      y += self.rows[r].height;
+    }
+    for (r: usize = 0; r < self.rowCount; r++) {
+      row := &self.rows[r];
+      rect: Rect = { self.rowX, row.y, self.rowWidth, row.height };
+      if (row.id != 0) self.nodes[row.id].rect = rect;
+      if (row.group != 0) {
+        if (r == 0 || self.rows[r - 1].group != row.group) self.nodes[row.group].rect = rect;
+        else self.nodes[row.group].rect.height = rect.y + rect.height - self.nodes[row.group].rect.y;
+      }
+      for (i := row.first; i != row.end; i = self.nodes[i].next) {
+        edges := self.inset(r, i);
+        last := &self.rows[self.nodes[i].endRow - 1];
+        self.nodes[i].rect.y = row.y;
+        height := last.y + last.height - row.y;
+        self.nodes[i].rect.height = height;
+        spare := height - edges.top - edges.bottom - self.nodes[i].contentHeight;
+        shift: f32 = 0;
+        if (self.nodes[i].style.verticalAlign == .Middle) shift = spare * 0.5;
+        if (self.nodes[i].style.verticalAlign == .Bottom) shift = spare;
+        childY := row.y + edges.top + max(0, shift);
+        for (k := self.nodes[i].first; k != 0; k = self.nodes[k].next) {
+          h := self.nodes[k].style.height;
+          self.nodes[k].rect = { self.nodes[i].rect.x + edges.left, childY,
+            max(0, self.nodes[i].rect.width - edges.left - edges.right), h };
+          childY += h;
+        }
+      }
+    }
+    for (i: usize = 0; i < self.columnCount; i++) {
+      c := &self.columns[i];
+      if (c.source != 0) {
+        if (i == 0 || self.columns[i - 1].source != c.source) self.nodes[c.source].rect = { c.x, start, c.width, max(0, y - start) };
+        else self.nodes[c.source].rect.width = c.x + c.width - self.nodes[c.source].rect.x;
+      }
+    }
+    below := y + self.spacingY + self.edges.bottom;
+    self.nodes[0].rect = { 0, top, width, below + self.after - top };
+    above := top;
+    for (i := self.nodes[0].first; i != 0; i = self.nodes[i].next) {
+      s := self.nodes[i].style;
+      if (s.role != .Caption) continue;
+      bottom := s.captionSide == .Bottom;
+      self.nodes[i].rect = { 0, bottom ? below : above, width, s.height };
+      if (bottom) below += s.height;
+      else above += s.height;
+    }
+    return true;
+  }
+
+  fn sectionHeight(self: &Self, first: usize, end: usize) -> f32 {
+    if (end <= first) return 0;
+    last := &self.rows[end - 1];
+    return last.y + last.height - self.rows[first].y + self.spacingY;
+  }
+
+  fn show(self: &mut Self, first: usize, end: usize, top: f32) -> f32 {
+    y := top;
+    for (r := first; r < end; r++) {
+      self.rows[r].placedY = y;
+      self.rows[r].placedHeight = self.rows[r].height;
+      if (!self.rows[r].collapsed) y += self.rows[r].height + self.spacingY;
+    }
+    return y;
+  }
+
+  // Publication works from the immutable full row geometry. If the first
+  // visible row continues a rowspan, emit the cell under its original
+  // owner row (a zero-height continuation when the owner already ended).
+  fn publishRows(self: &Self, frame: usize, origin: Rect, first: usize, end: usize, out: &mut [TableFragment]) -> usize {
+    if (first == end) return 0;
+    written: usize = 0;
+    start := first;
+    while (start > self.headers && self.rows[start - 1].reach > first) start--;
+    last := &self.rows[end - 1];
+    limit := last.placedY + last.placedHeight;
+    for (r := start; r < end; r++) {
+      row := &self.rows[r];
+      y := r < first ? self.rows[first].placedY : row.placedY;
+      h := r < first ? 0 : row.placedHeight;
+      if (row.group != 0 && r >= first && (r == first || self.rows[r - 1].group != row.group)) {
+        j := r;
+        while (j + 1 < end && self.rows[j + 1].group == row.group) j++;
+        if (written == out.len) return NO_PART;
+        out[written++] = { row.group, frame, { origin.x + self.rowX, origin.y + y, self.rowWidth,
+          self.rows[j].placedY + self.rows[j].placedHeight - y } };
+      }
+      if (row.id != 0 && (r >= first || row.reach > first)) {
+        if (written == out.len) return NO_PART;
+        out[written++] = { row.id, frame, { origin.x + self.rowX, origin.y + y, self.rowWidth, h } };
+      }
+      for (i := row.first; i != row.end; i = self.nodes[i].next) {
+        cell := &self.nodes[i];
+        if (cell.endRow <= first) continue;
+        final := &self.rows[cell.endRow - 1];
+        bottom := cell.endRow >= end ? limit : final.placedY + final.placedHeight;
+        if (written == out.len) return NO_PART;
+        out[written++] = { i, frame, { origin.x + cell.rect.x, origin.y + y, cell.rect.width, bottom - y } };
+      }
+    }
+    return written;
+  }
+
+  fn pushed(self: &Self, r: usize, split: f32) -> f32 {
+    growth: f32 = 0;
+    row := &self.rows[r];
+    for (i := row.first; i != row.end; i = self.nodes[i].next) {
+      for (j := self.nodes[i].first; j != 0; j = self.nodes[j].next) {
+        child := &self.nodes[j];
+        start := child.rect.y - row.y;
+        if (child.style.breakInside == .Avoid && start < split && start + child.rect.height > split)
+          growth = max(growth, split - start);
+      }
+    }
+    return growth;
+  }
+
+  // CSS Tables 3 §6. Repeat short page headers/footers. Large rows may
+  // split within a page, keeping adjacent cells and rowspans synchronized.
+  pub fn paginate(self: &mut Self, pages: &Frames, offset: f32, out: &mut [TableFragment]) -> usize {
+    if (self.count == 0 || self.rowCount == 0 || offset < 0) return NO_PART;
+    reach: usize = 0;
+    for (r: usize = 0; r < self.rowCount; r++) {
+      for (i := self.rows[r].first; i != self.rows[r].end; i = self.nodes[i].next) {
+        if (self.nodes[i].endRow > reach) reach = self.nodes[i].endRow;
+      }
+      self.rows[r].reach = reach;
+    }
+    heads := self.headers;
+    tail := self.bodyEnd;
+    total := self.rowCount;
+    header := self.sectionHeight(0, self.headers);
+    footer := self.sectionHeight(self.bodyEnd, self.rowCount);
+    next := self.headers;
+    consumed: f32 = 0;
+    extra: f32 = 0;
+    written: usize = 0;
+    started := false;
+    for (frame: usize = 0; frame < 1048576; frame++) {
+      origin := match pages.at(frame) { .Some(p) => p, .None => { return NO_PART; } };
+      top := frame == 0 ? offset : 0;
+      if (top >= origin.height && top > 0) continue;
+      repeatHead := pages.kind == .Page && header <= origin.height * 0.25;
+      repeatFoot := pages.kind == .Page && footer <= origin.height * 0.25;
+      head := !started || repeatHead;
+      y := top + self.spacingY + self.edges.top + (started ? 0 : self.before);
+      if (head) y = self.show(0, heads, y);
+      limit := origin.height - self.spacingY - (repeatFoot ? footer : 0);
+      first := next;
+      while (next < self.bodyEnd) {
+        row := self.rows[next];
+        if (next != first && row.id != 0) {
+          force := self.nodes[row.id].style.breakBefore;
+          if (force == .Always || force == .All || (force == .Page && pages.kind == .Page) ||
+              (force == .Column && pages.kind == .Column)) break;
+        }
+        remaining := max(0, row.height + extra - consumed);
+        room := limit - y;
+        take := remaining;
+        if (remaining > room) {
+          free := consumed > 0 || row.reach > next + 1 || (next > 0 && self.rows[next - 1].reach > next) ||
+            row.height > origin.height * 0.5 || row.height > origin.width * 0.5;
+          if (free && room > 0) take = room;
+          else if (next != first || top > 0) break;
+        }
+        self.rows[next].placedY = y;
+        self.rows[next].placedHeight = take;
+        if (!row.collapsed) y += take + self.spacingY;
+        if (take < remaining) {
+          consumed += take;
+          extra += self.pushed(next, consumed - extra);
+          break;
+        }
+        next++;
+        consumed = 0;
+        extra = 0;
+      }
+      complete := next >= self.bodyEnd;
+      end := consumed > 0 ? next + 1 : next;
+      if (first == end && !complete) {
+        if (top == 0) return NO_PART;
+        continue;
+      }
+      foot := complete || repeatFoot;
+      if (foot) y = self.show(tail, total, y);
+      if (written == out.len) return NO_PART;
+      y += self.edges.bottom + (complete ? self.after : 0);
+      out[written++] = { 0, frame, { origin.x, origin.y + top, self.nodes[0].rect.width, y - top } };
+      for (section := 0; section < 3; section++) {
+        if ((section == 0 && !head) || (section == 2 && !foot)) continue;
+        lo := section == 0 ? 0 : (section == 1 ? first : self.bodyEnd);
+        hi := section == 0 ? self.headers : (section == 1 ? end : self.rowCount);
+        count := self.publishRows(frame, origin, lo, hi, out[written..]);
+        if (count == NO_PART) return NO_PART;
+        written += count;
+      }
+      if (complete) return written;
+      started = true;
+    }
+    return NO_PART;
+  }
+
+  // Resolve a table in balanced columns using the same break opportunities
+  // as page layout. Storage for the row measurements and frames is reusable.
+  pub fn balanceColumns(self: &mut Self, width: f32, gap: f32, scratch: &mut [ColumnNode],
+                        frames: &mut [Rect], out: &mut [TableFragment]) -> usize {
+    if (frames.len == 0 || gap < 0) return NO_PART;
+    w := (width + gap) / @cast<f32>(frames.len) - gap;
+    if (!self.compute(w, 0) || scratch.len <= self.rowCount) return NO_PART;
+    flow := ColumnFlow.make(scratch, { .count = frames.len, .gap = gap });
+    for (r: usize = 0; r < self.rowCount; r++) {
+      id := self.rows[r].id;
+      force := self.nodes[id].style.breakBefore;
+      if (flow.append(0, { .breakBefore = force }, { .height = self.rows[r].height + self.spacingY }) != r + 1)
+        return NO_PART;
+    }
+    if (!flow.compute(width, WritingAxes.make(.HorizontalTb))) return NO_PART;
+    height := flow.bounds(0).height + self.edges.top + self.edges.bottom + self.spacingY;
+    for (i: usize = 0; i < frames.len; i++) frames[i] = { (w + gap) * @cast<f32>(i), 0, w, height };
+    pages: Frames = { .list = frames, .kind = .Column };
+    return self.paginate(&pages, 0, out);
+  }
+}

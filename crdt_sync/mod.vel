@@ -1,0 +1,999 @@
+// Silk protocol v1. Keep each delta in wire form so an exchange only copies
+// bytes once and a history view can skip unrelated objects.
+import std.collections.slice { sortBy }
+import std.collections.hashmap { HashMap }
+import std.mem.ops { Ordering, replace }
+import crdt { DeltaId, CausalGraph, Frontier, Map, Apply }
+import crdt { VERSION, Reader, writeId, number }
+import crdt_text { decodeChar }
+import crdt_text { RichText, Expand }
+import crdt_sync.state { State, Snapshot }
+import crdt_text as plain
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+
+pub const PROTOCOL: u64 = 1;
+pub enum Applied { Added, Known, Missing, Invalid }
+
+fn flag(r: &mut Reader) -> bool {
+  return match r.byte() { .Some(v) => v <= 1, .None => false };
+}
+
+fn operation(r: &mut Reader, expected: DeltaId) -> Option<u64> {
+  tag := match r.byte() { .Some(v) => v, .None => { return .None; }, };
+  obj := match r.number() { .Some(v) => v, .None => { return .None; }, };
+  if (tag == 2) {
+    n := match r.number() { .Some(v) => v, .None => { return .None; }, };
+    if (n == 0 || n > @cast<u64>(r.left() / 4)) return .None;
+    for (i: u64 = 0; i < n; i++) {
+      id := match r.id() { .Some(v) => v, .None => { return .None; }, };
+      if (id.lamport == 0 || id.lamport >= expected.lamport) return .None;
+      start := match r.number() { .Some(v) => v, .None => { return .None; }, };
+      len := match r.number() { .Some(v) => v, .None => { return .None; }, };
+      if (len == 0 || start > ~0u64 - len) return .None;
+    }
+    return .Some(obj);
+  }
+  id := match r.id() { .Some(v) => v, .None => { return .None; }, };
+  if (!id.same(expected)) return .None;
+  if (tag == 1 || tag == 3) {
+    if (tag == 3 && (match r.number() { .Some(v) => v > 0xffffffffu64, .None => true })) return .None;
+    for (i: usize = 0; i < 2; i++) {
+      ch := match decodeChar(r) { .Some(v) => v, .None => { return .None; }, };
+      if (ch.id.lamport >= id.lamport || (tag == 3 && !flag(r))) return .None;
+    }
+    remove: u8 = 0;
+    if (tag == 3) remove = match r.byte() { .Some(v) => v, .None => { return .None; }, };
+    bytes := match r.data() { .Some(v) => v, .None => { return .None; }, };
+    if (tag == 1 && (bytes.len == 0 || !plain.validUtf8(bytes))) return .None;
+    if (remove > 1 || (remove == 1 && bytes.len != 0)) return .None;
+  } else if (tag == 4) {
+    if (match r.data() { .Some(_) => false, .None => true }) return .None;
+    value := match r.data() { .Some(v) => v, .None => { return .None; }, };
+    remove := match r.byte() { .Some(v) => v, .None => { return .None; }, };
+    if (remove > 1 || (remove == 1 && value.len != 0)) return .None;
+    n := match r.number() { .Some(v) => v, .None => { return .None; }, };
+    if (n > @cast<u64>(r.left() / 2)) return .None;
+    for (i: u64 = 0; i < n; i++) {
+      parent := match r.id() { .Some(v) => v, .None => { return .None; }, };
+      if (parent.lamport == 0 || parent.lamport >= id.lamport) return .None;
+    }
+  } else return .None;
+  return .Some(obj);
+}
+
+struct Delta {
+  id: DeltaId,
+  start: usize,
+  ops: usize,
+  end: usize,
+  count: u64,
+}
+
+fn scan(r: &mut Reader, parents: &mut Vec<DeltaId>) -> Result<Option<Delta>, AllocError> {
+  size := r.left();
+  version := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  id := match r.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (version != VERSION || id.actor == 0 || id.lamport == 0) return .Ok(.None);
+  n := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (n > @cast<u64>(r.left() / 2)) return .Ok(.None);
+  parents.clear();
+  for (i: u64 = 0; i < n; i++) {
+    p := match r.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (p.lamport == 0 || p.lamport >= id.lamport) return .Ok(.None);
+    try parents.push(p);
+  }
+  count := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (count == 0 || count > @cast<u64>(r.left()) || count - 1 > ~0u64 - id.lamport) return .Ok(.None);
+  ops := size - r.left();
+  for (i: u64 = 0; i < count; i++) {
+    if (match operation(r, DeltaId.make(id.lamport + i, id.actor)) { .Some(_) => false, .None => true }) return .Ok(.None);
+  }
+  d: Delta = { id, 0, ops, size - r.left(), count };
+  return .Ok(.Some(d));
+}
+
+pub const SNAPSHOT_EVERY: usize = 256;
+
+fn width(n: usize) -> usize {
+  v := n;
+  size: usize = 1;
+  while (v >= 128) {
+    v >>= 7;
+    size++;
+  }
+  return size;
+}
+
+// The string is the last field of an insert. Only move its payload when
+// the length varint grows, so typing a run takes linear time overall.
+fn extendPacket(out: &mut ByteBuf, length: usize, bytes: str) -> Result<bool, AllocError> {
+  n := length + bytes.len;
+  old := width(length);
+  extra := width(n) - old;
+  pos := out.len() - length - old;
+  for (i: usize = 0; i < extra; i++) try out.push(0);
+  data := out.asMutBytes();
+  if (extra != 0) {
+    for (i := length; i > 0; i--) {
+      k := pos + old + i - 1;
+      data[k + extra] = data[k];
+    }
+  }
+  while (n >= 128) {
+    data[pos] = @cast<u8>(n | 128);
+    pos++;
+    n >>= 7;
+  }
+  data[pos] = @cast<u8>(n);
+  return out.pushStr(bytes);
+}
+
+fn applyOps(state: &mut State, d: Delta, bytes: str) -> Result<bool, AllocError> {
+  r := Reader.make(bytes[d.ops..d.end]);
+  // The delta scanner already checked this operation. With one packet
+  // its boundary is known, so avoid decoding the complete body twice.
+  if (d.count == 1) {
+    _ := r.byte();
+    object := match r.number() { .Some(v) => v, .None => { return .Ok(false); }, };
+    return state.apply(object, bytes[d.ops..d.end]);
+  }
+  for (j: u64 = 0; j < d.count; j++) {
+    start := r.remaining();
+    obj := match operation(&mut r, DeltaId.make(d.id.lamport + j, d.id.actor)) {
+      .Some(v) => v, .None => { return .Ok(false); },
+    };
+    if (!(try state.apply(obj, start[..start.len - r.left()]))) return .Ok(false);
+  }
+  return .Ok(true);
+}
+
+pub owned struct Document {
+  alloc: AllocRef,
+  actor: u64,
+  clock: u64,
+  graph: CausalGraph,
+  heads: Frontier,
+  bytes: ByteBuf,
+  deltas: Vec<Delta>,
+  pending: Vec<ByteBuf>,
+  count: u64,
+  parents: Vec<DeltaId>,
+  live: State,
+  snapshots: Vec<Snapshot>,
+  interval: usize,
+  retention: usize,
+  lastObject: u64,
+  lastLength: usize,
+  // At every sequence >= this bound the frontier was a singleton after
+  // recording the delta, so its ancestors include the whole prior log.
+  afterFork: usize,
+}
+
+impl Document {
+  pub fn make(a: AllocRef, actor: u64) -> Self {
+    doc: Document = {
+      a, actor, 0, CausalGraph.make(a), Frontier.make(a), ByteBuf.new(a),
+      Vec<Delta>.new(a), Vec<ByteBuf>.new(a), 0, Vec<DeltaId>.new(a),
+      State.make(a), Vec<Snapshot>.new(a), SNAPSHOT_EVERY, ~0usize, 0, 0, 0
+    };
+    return doc;
+  }
+  pub fn actorId(self: &Self) -> u64 { return self.actor; }
+  pub fn history(self: &Self) -> &CausalGraph { return &self.graph; }
+  pub fn frontier(self: &Self) -> &[DeltaId] { return self.heads.tips(); }
+  pub fn deltaCount(self: &Self) -> usize { return self.deltas.len(); }
+  pub fn hasPending(self: &Self) -> bool { return self.count > 0; }
+  pub fn delta(self: &Self, seq: usize) -> Option<str> {
+    if (seq >= self.deltaCount()) return .None;
+    d := self.deltas.asSlice()[seq];
+    return .Some(self.bytes.asStr()[d.start..d.end]);
+  }
+  pub fn idAt(self: &Self, seq: usize) -> Option<DeltaId> { return self.graph.idAt(seq); }
+  pub fn nextId(self: &Self) -> Option<DeltaId> {
+    if (self.actor == 0 || self.count >= ~0u64 - self.clock) return .None;
+    return .Some(DeltaId.make(self.clock + self.count + 1, self.actor));
+  }
+  pub fn text(self: &Self, object: u64) -> Option<&RichText> { return self.live.text(object); }
+  pub fn map(self: &Self, object: u64) -> Option<&Map> { return self.live.map(object); }
+  pub fn textLength(self: &Self, object: u64) -> usize {
+    return match self.text(object) { .Some(t) => t.length(), .None => 0 };
+  }
+
+  pub fn snapshotCount(self: &Self) -> usize { return self.snapshots.len(); }
+  pub fn latestSnapshot(self: &Self) -> usize {
+    if (self.snapshotCount() == 0) return 0;
+    return self.snapshots.asSlice()[self.snapshotCount() - 1].deltas;
+  }
+  pub fn encodeLatestSnapshot(self: &Self, out: &mut ByteBuf) -> Result<usize, AllocError> {
+    if (self.snapshotCount() == 0) return .Ok(0);
+    snapshot := &self.snapshots.asSlice()[self.snapshotCount() - 1];
+    try self.live.encode(snapshot, out);
+    return .Ok(snapshot.deltas);
+  }
+  pub fn latestBytes(self: &Self) -> Result<ByteBuf, AllocError> {
+    out := ByteBuf.new(self.alloc);
+    try self.encodeLatestSnapshot(&mut out);
+    return .Ok(out);
+  }
+  pub fn setSnapshotInterval(self: &mut Self, interval: usize) -> void { self.interval = interval; }
+  pub fn setSnapshotRetention(self: &mut Self, keep: usize) -> void {
+    self.retention = keep;
+    while (self.snapshots.len() > keep) {
+      self.live.release(&self.snapshots.asSlice()[0]);
+      _ := self.snapshots.remove(0);
+    }
+  }
+  pub fn snapshotNow(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.hasPending() || self.retention == 0 || self.latestSnapshot() == self.deltaCount()) return .Ok(false);
+    try self.snapshots.reserve(1);
+    count := self.deltaCount();
+    snapshot := try self.live.capture(count, self.clock, self.heads.tips());
+    try self.snapshots.push(snapshot);
+    keep := self.retention;
+    self.setSnapshotRetention(keep);
+    return .Ok(true);
+  }
+  fn snapshotIfDue(self: &mut Self) -> void {
+    if (self.interval != 0 && self.deltaCount() - self.latestSnapshot() >= self.interval) {
+      // Snapshot allocation is optional once the log has committed.
+      _ := self.snapshotNow();
+    }
+  }
+
+  fn enqueue(self: &mut Self, packet: ByteBuf) -> Result<bool, AllocError> {
+    try self.pending.push(packet);
+    self.count++;
+    self.lastLength = 0;
+    return .Ok(true);
+  }
+  pub fn stage(self: &mut Self, packet: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    r := Reader.make(packet);
+    object := match operation(&mut r, id) { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (r.left() != 0) return .Ok(false);
+    try self.pending.reserve(1);
+    copy := try ByteBuf.fromStr(self.alloc, packet);
+    if (!(try self.live.apply(object, packet))) return .Ok(false);
+    return self.enqueue(copy);
+  }
+  pub fn insertText(self: &mut Self, object: u64, offset: usize, bytes: str) -> Result<bool, AllocError> {
+    if (self.lastLength != 0 && self.lastObject == object) {
+      last := self.pending.len() - 1;
+      out := &mut self.pending.asMutSlice()[last];
+      try out.reserve(bytes.len + 9);
+      rich := try self.live.editText(object);
+      previous := DeltaId.make(self.clock + self.count, self.actor);
+      if (try rich.extendInPlace(previous, offset, bytes)) {
+        try extendPacket(out, self.lastLength, bytes);
+        self.lastLength += bytes.len;
+        return .Ok(true);
+      }
+    }
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (bytes.len == 0 || offset > self.textLength(object) || !plain.validUtf8(bytes)) return .Ok(false);
+    try self.pending.reserve(1);
+    rich := try self.live.editText(object);
+    p := match try rich.insert(id, offset, bytes) { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.enqueue(p);
+    self.lastLength = bytes.len;
+    self.lastObject = object;
+    return .Ok(true);
+  }
+  pub fn deleteText(self: &mut Self, object: u64, offset: usize, length: usize) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (self.textLength(object) == 0) return .Ok(false);
+    try self.pending.reserve(1);
+    slot := try self.live.editText(object);
+    p := match try slot.delete(offset, length) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn mark(self: &mut Self, object: u64, offset: usize, length: usize, key: u32, value: str, expand: Expand) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (self.textLength(object) == 0) return .Ok(false);
+    try self.pending.reserve(1);
+    slot := try self.live.editText(object);
+    p := match try slot.mark(id, offset, length, key, value, expand) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn unmark(self: &mut Self, object: u64, offset: usize, length: usize, key: u32, expand: Expand) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (self.textLength(object) == 0) return .Ok(false);
+    try self.pending.reserve(1);
+    slot := try self.live.editText(object);
+    p := match try slot.unmark(id, offset, length, key, expand) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn insertEmbed(self: &mut Self, object: u64, offset: usize, value: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (id.lamport == ~0u64 || offset > self.textLength(object)) return .Ok(false);
+    try self.pending.reserve(2);
+    slot := try self.live.editText(object);
+    p := match try slot.insertEmbed(id, DeltaId.make(id.lamport + 1, id.actor), offset, value) { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.enqueue(p.insert);
+    return self.enqueue(p.mark);
+  }
+  pub fn set(self: &mut Self, object: u64, key: str, value: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.pending.reserve(1);
+    slot := try self.live.editMap(object);
+    p := match try slot.set(id, key, value) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+  pub fn remove(self: &mut Self, object: u64, key: str) -> Result<bool, AllocError> {
+    id := match self.nextId() { .Some(v) => v, .None => { return .Ok(false); }, };
+    try self.pending.reserve(1);
+    slot := try self.live.editMap(object);
+    p := match try slot.remove(id, key) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.enqueue(p);
+  }
+
+  fn rebuild(self: &mut Self) -> Result<bool, AllocError> {
+    state := State.make(self.alloc);
+    kept := try Vec<Snapshot>.withCapacity(self.alloc, self.snapshotCount());
+    for (i: usize = 0; i < self.deltaCount(); i++) {
+      if (!(try applyOps(&mut state, self.deltas.asSlice()[i], self.bytes.asStr()))) return .Ok(false);
+      if (kept.len() < self.snapshotCount()) {
+        old := &self.snapshots.asSlice()[kept.len()];
+        if (old.deltas == i + 1) try kept.push(try state.capture(old.deltas, old.clock, old.tips.asSlice()));
+      }
+    }
+    self.snapshots = kept;
+    self.live = state;
+    return .Ok(true);
+  }
+
+  fn record(self: &mut Self, d: Delta, packet: str, remote: bool) -> Result<Applied, AllocError> {
+    match self.graph.seqOf(d.id) {
+      .Some(index) => {
+        old := self.deltas.asSlice()[index];
+        if (!text.eq(self.bytes.asStr()[old.start..old.end], packet)) return .Ok(.Invalid);
+        return .Ok(.Known);
+      },
+      .None => {},
+    };
+    parents := self.parents.asSlice();
+    if (!self.graph.containsAll(parents)) return .Ok(.Missing);
+    try self.heads.reserveTip();
+    try self.deltas.reserve(1);
+    try self.bytes.reserve(packet.len);
+    try self.graph.reserveEntry(parents.len);
+    if (remote) {
+      match applyOps(&mut self.live, d, packet) {
+        .Ok(ok) => {
+          if (!ok) {
+            try self.rebuild();
+            return .Ok(.Invalid);
+          }
+        },
+        .Err(e) => {
+          try self.rebuild();
+          return .Err(e);
+        },
+      };
+    }
+    try self.graph.add(d.id, parents);
+    try self.heads.advance(parents, d.id);
+    if (self.heads.tips().len > 1) self.afterFork = self.deltaCount() + 1;
+    entry := d;
+    entry.start = self.bytes.len();
+    entry.ops += entry.start;
+    entry.end += entry.start;
+    try self.bytes.pushStr(packet);
+    try self.deltas.push(entry);
+    high := d.id.lamport + (d.count - 1);
+    if (high > self.clock) self.clock = high;
+    return .Ok(.Added);
+  }
+
+  pub fn commit(self: &mut Self) -> Result<bool, AllocError> {
+    if (!self.hasPending()) return .Ok(false);
+    id := DeltaId.make(self.clock + 1, self.actor);
+    out := ByteBuf.new(self.alloc);
+    try number(&mut out, VERSION);
+    try writeId(&mut out, id);
+    tips := self.heads.tips();
+    try number(&mut out, @cast<u64>(tips.len));
+    self.parents.clear();
+    for (i: usize = 0; i < tips.len; i++) {
+      try writeId(&mut out, tips[i]);
+      try self.parents.push(tips[i]);
+    }
+    try number(&mut out, self.count);
+    at := out.len();
+    for (i: usize = 0; i < self.pending.len(); i++) try out.pushStr(self.pending.asSlice()[i].asStr());
+    d: Delta = { id, 0, at, out.len(), self.count };
+    if ((try self.record(d, out.asStr(), false)) != Applied.Added) return .Ok(false);
+    self.pending.clear();
+    self.count = 0;
+    self.lastLength = 0;
+    self.snapshotIfDue();
+    return .Ok(true);
+  }
+
+  pub fn apply(self: &mut Self, packet: str) -> Result<Applied, AllocError> {
+    try self.commit();
+    r := Reader.make(packet);
+    d := match try scan(&mut r, &mut self.parents) { .Some(v) => v, .None => { return .Ok(.Invalid); }, };
+    if (r.left() != 0) return .Ok(.Invalid);
+    status := try self.record(d, packet, true);
+    if (status == Applied.Added) self.snapshotIfDue();
+    return .Ok(status);
+  }
+
+  fn selected(self: &Self, tips: &[DeltaId]) -> Result<Option<Vec<u8>>, AllocError> {
+    flags := try Vec<u8>.withCapacity(self.alloc, self.deltaCount());
+    for (i: usize = 0; i < self.deltaCount(); i++) try flags.push(0);
+    if (!self.graph.mark(tips[..0], tips, flags.asMutSlice())) return .Ok(.None);
+    return .Ok(.Some(flags));
+  }
+
+  // Walk from both versions only until their common ancestors meet.
+  // Concurrent peers normally differ by a handful of recent operations.
+  fn missingSeqs(self: &Self, known: &[usize]) -> Result<Vec<usize>, AllocError> {
+    tips:=match try self.graph.seqs(self.alloc,self.frontier()) {
+      .Some(v)=>v,.None=>{return .Err(.Overflow);},
+    };
+    return match try self.graph.diffSeqs(self.alloc,known,tips.asSlice()) {
+      .Some(v)=>.Ok(v),.None=>.Err(.Overflow),
+    };
+  }
+
+  // A peer may name deltas unknown here. Each recognized ID covers all
+  // of its ancestors, even if a newer, unrecognized tip was sent first.
+  pub fn missingFor(self: &Self, peer: &[DeltaId]) -> Result<Vec<usize>, AllocError> {
+    known := Vec<usize>.new(self.alloc);
+    prefix: usize = 0;
+    for (i: usize = 0; i < peer.len; i++) {
+      seq := match self.graph.seqOf(peer[i]) { .Some(v) => v, .None => { continue; }, };
+      if (seq >= prefix) prefix = seq + 1;
+      if (prefix<=self.afterFork) try known.push(seq);
+    }
+    out := Vec<usize>.new(self.alloc);
+    if (prefix == 0 || prefix > self.afterFork) {
+      try out.reserve(self.deltaCount() - prefix);
+      for (i := prefix; i < self.deltaCount(); i++) try out.push(i);
+      return .Ok(out);
+    }
+    return self.missingSeqs(known.asSlice());
+  }
+
+  fn snapshotFor(self: &Self, flags: &[u8]) -> Option<&Snapshot> {
+    prefix: usize = 0;
+    while (prefix < flags.len && flags[prefix] != 0) prefix++;
+    for (i := self.snapshotCount(); i > 0; i--) {
+      snapshot := &self.snapshots.asSlice()[i - 1];
+      if (snapshot.deltas <= prefix) return .Some(snapshot);
+    }
+    return .None;
+  }
+
+}
+
+// Rebuild causal indexes while streaming the saved prefix. A malformed
+// snapshot costs a replay but cannot make the delta log inaccessible.
+pub owned struct Loader {
+  doc: Document,
+}
+impl Loader {
+  pub fn make(a: AllocRef, actor: u64) -> Self {
+    loader: Loader = { Document.make(a, actor) };
+    return loader;
+  }
+  pub fn lastId(self: &Self) -> Option<DeltaId> {
+    count := self.doc.deltaCount();
+    if (count == 0) return .None;
+    return self.doc.idAt(count - 1);
+  }
+  pub fn append(self: &mut Self, packet: str) -> Result<bool, AllocError> {
+    r := Reader.make(packet);
+    d := match try scan(&mut r, &mut self.doc.parents) { .Some(v) => v, .None => { return .Ok(false); }, };
+    if (r.left() != 0) return .Ok(false);
+    return .Ok((try self.doc.record(d, packet, false)) == Applied.Added);
+  }
+  pub fn finish(self: &mut Self, bytes: str) -> Result<Option<Document>, AllocError> {
+    empty := Document.make(self.doc.alloc, self.doc.actor);
+    doc := replace(&mut self.doc, empty);
+    if (doc.deltaCount() != 0) {
+      match try State.restore(doc.alloc, bytes, doc.deltaCount(), doc.clock, doc.frontier()) {
+        .Some(state) => {
+          doc.live = state;
+          try doc.snapshotNow();
+        },
+        .None => {
+          if (!(try doc.rebuild())) return .Ok(.None);
+        },
+      };
+    }
+    return .Ok(.Some(doc));
+  }
+}
+
+impl Document {
+  pub fn checkout(self: &Self, tips: &[DeltaId], actor: u64) -> Result<Option<Self>, AllocError> {
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    past := Document.make(self.alloc, actor);
+    start: usize = 0;
+    match self.snapshotFor(flags.asSlice()) {
+      .Some(snapshot) => {
+        start = snapshot.deltas;
+        past.live = match try self.live.checkout(snapshot) { .Some(v) => v, .None => { return .Ok(.None); }, };
+        past.graph = match try self.graph.copyPrefix(self.alloc, start) { .Some(v) => v, .None => { return .Ok(.None); }, };
+        past.clock = snapshot.clock;
+        past.afterFork = self.afterFork < start ? self.afterFork : start;
+        heads := snapshot.tips.asSlice();
+        for (i: usize = 0; i < heads.len; i++) try past.heads.add(heads[i]);
+        try past.deltas.pushSlice(self.deltas.asSlice()[..start]);
+        try past.bytes.pushStr(self.bytes.asStr()[..self.deltas.asSlice()[start - 1].end]);
+        try past.snapshotNow();
+      },
+      .None => {},
+    };
+    for (i := start; i < flags.len(); i++) {
+      if (flags.asSlice()[i] == 0) continue;
+      d := self.deltas.asSlice()[i];
+      if ((try past.apply(self.bytes.asStr()[d.start..d.end])) != Applied.Added) return .Ok(.None);
+    }
+    return .Ok(.Some(past));
+  }
+
+  fn replay<T>(self: &Self, object: u64, flags: &Vec<u8>, first: usize, target: &mut T) -> Result<bool, AllocError> {
+    for (i := first; i < flags.len(); i++) {
+      if (flags.asSlice()[i] == 0) continue;
+      d := self.deltas.asSlice()[i];
+      r := Reader.make(self.bytes.asStr()[d.ops..d.end]);
+      for (j: u64 = 0; j < d.count; j++) {
+        start := r.remaining();
+        obj := match operation(&mut r, DeltaId.make(d.id.lamport + j, d.id.actor)) {
+          .Some(v) => v, .None => { return .Ok(false); },
+        };
+        if (obj != object) continue;
+        packet := start[..start.len - r.left()];
+        static if (Type.same<T, Map>()) {
+          if (packet[0] == 4 && (try target.apply(packet)) == Apply.Invalid) return .Ok(false);
+        } else {
+          if (packet[0] == 4) continue;
+          status := try target.apply(packet);
+          if (status == plain.Apply.Invalid || status == plain.Apply.Missing) return .Ok(false);
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn textAt(self: &Self, object: u64, tips: &[DeltaId]) -> Result<Option<RichText>, AllocError> {
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    target := RichText.make(self.alloc, object);
+    start: usize = 0;
+    match self.snapshotFor(flags.asSlice()) {
+      .Some(snapshot) => {
+        start = snapshot.deltas;
+        target = try self.live.textAt(snapshot, object);
+      },
+      .None => {},
+    };
+    if (!(try self.replay<RichText>(object, &flags, start, &mut target))) return .Ok(.None);
+    return .Ok(.Some(target));
+  }
+  pub fn mapAt(self: &Self, object: u64, tips: &[DeltaId]) -> Result<Option<Map>, AllocError> {
+    flags := match try self.selected(tips) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    target := Map.make(self.alloc, object);
+    start: usize = 0;
+    match self.snapshotFor(flags.asSlice()) {
+      .Some(snapshot) => {
+        start = snapshot.deltas;
+        target = match try self.live.mapAt(snapshot, object) { .Some(v) => v, .None => { return .Ok(.None); }, };
+      },
+      .None => {},
+    };
+    if (!(try self.replay<Map>(object, &flags, start, &mut target))) return .Ok(.None);
+    return .Ok(.Some(target));
+  }
+}
+
+fn byId(a: &Delta, b: &Delta) -> Ordering {
+  if (a.id.before(b.id)) return .Less;
+  if (b.id.before(a.id)) return .Greater;
+  return .Equal;
+}
+
+// Operation semantics depend on the live objects. A later delta can
+// reference a nonexistent insertion even though every packet and causal
+// edge was valid. Rebuild only on rejection, preserving snapshot boundaries
+// and discarding the entire rejected batch, including any successful prefix.
+fn restoreBatch(doc: &mut Document, before: usize, boundaries: &[usize]) -> Result<bool,AllocError> {
+  if (doc.deltaCount()==before) return .Ok(false);
+  prior:=Document.make(doc.alloc,doc.actor);
+  prior.interval=0;
+  next: usize=0;
+  for (i: usize=0;i<before;i++) {
+    packet:=match doc.delta(i) { .Some(v)=>v,.None=>{return .Err(.Overflow);} };
+    if ((try prior.apply(packet))!=.Added) return .Err(.Overflow);
+    capture:=false;
+    if (boundaries.len!=0) capture=next<boundaries.len && boundaries[next]==i+1;
+    else capture=next<doc.snapshotCount() && doc.snapshots.asSlice()[next].deltas==i+1;
+    if (capture) { try prior.snapshotNow(); next++; }
+  }
+  prior.interval=doc.interval;
+  prior.retention=doc.retention;
+  _:=replace(doc,prior);
+  return .Ok(false);
+}
+
+// Validate the complete batch before changing the log. A Lamport sort is
+// sufficient to topologically order a batch whose parents arrive late.
+fn receiveDeltas(doc: &mut Document, input: &mut Reader) -> Result<bool, AllocError> {
+  n := match input.number() { .Some(v) => v, .None => { return .Ok(false); }, };
+  if (n > @cast<u64>(input.left() / 5)) return .Ok(false);
+  if (n == 0) return .Ok(input.left() == 0);
+  bytes := input.remaining();
+  // A single delta is already a complete packet. apply checks its full
+  // encoding, parents and duplicate ID without a batch index or second scan.
+  if (n == 1) {
+    status := try doc.apply(bytes);
+    if (status != .Added && status != .Known) return .Ok(false);
+    *input = Reader.make("");
+    return .Ok(true);
+  }
+  batch := Vec<Delta>.new(doc.alloc);
+  ids := HashMap<DeltaId, usize>.new(doc.alloc);
+  sort := false;
+  for (i: u64 = 0; i < n; i++) {
+    pos := bytes.len - input.left();
+    d := match try scan(input, &mut doc.parents) { .Some(v) => v, .None => { return .Ok(false); }, };
+    d.start = pos;
+    d.end += pos;
+    d.ops += pos;
+    packet := bytes[d.start..d.end];
+    match doc.graph.seqOf(d.id) {
+      .Some(k) => {
+        old := doc.deltas.asSlice()[k];
+        if (!text.eq(packet, doc.bytes.asStr()[old.start..old.end])) return .Ok(false);
+        continue;
+      },
+      .None => {},
+    };
+    match ids.get(&d.id) {
+      .Some(k) => {
+        old := batch.asSlice()[*k];
+        if (!text.eq(packet, bytes[old.start..old.end])) return .Ok(false);
+        continue;
+      },
+      .None => {},
+    };
+    parents := doc.parents.asSlice();
+    for (j: usize = 0; j < parents.len; j++) {
+      if (!ids.contains(&parents[j]) && (match doc.graph.seqOf(parents[j]) { .None => true, .Some(_) => false })) sort = true;
+    }
+    try ids.insert(d.id, batch.len());
+    try batch.push(d);
+  }
+  if (input.left() != 0) return .Ok(false);
+  if (sort) {
+    // All parents must be known locally or included in this batch.
+    for (i: usize = 0; i < batch.len(); i++) {
+      d := batch.asSlice()[i];
+      r := Reader.make(bytes[d.start..d.end]);
+      try scan(&mut r, &mut doc.parents);
+      parents := doc.parents.asSlice();
+      for (j: usize = 0; j < parents.len; j++) {
+        if (!ids.contains(&parents[j]) && (match doc.graph.seqOf(parents[j]) { .None => true, .Some(_) => false })) return .Ok(false);
+      }
+    }
+    sortBy<Delta>(batch.asMutSlice(), byId);
+  }
+  before:=doc.deltaCount();
+  boundaries:=Vec<usize>.new(doc.alloc);
+  // Retention can evict an older snapshot during a batch. Keep just its
+  // position when eviction is possible. The default unbounded retention
+  // requires no additional allocation.
+  if (doc.retention-doc.snapshotCount()<batch.len()) {
+    for (i: usize=0;i<doc.snapshotCount();i++) try boundaries.push(doc.snapshots.asSlice()[i].deltas);
+  }
+  for (i: usize = 0; i < batch.len(); i++) {
+    d := batch.asSlice()[i];
+    status:=match doc.apply(bytes[d.start..d.end]) {
+      .Ok(v)=>v,
+      .Err(e)=>{ try restoreBatch(doc,before,boundaries.asSlice()); return .Err(e); }
+    };
+    if (status!=Applied.Added) return restoreBatch(doc,before,boundaries.asSlice());
+  }
+  return .Ok(true);
+}
+
+pub struct Client {
+  doc: u64,
+  cursor: usize,
+  sent: usize,
+  completed: u64,
+  waiting: bool,
+}
+impl Client {
+  pub fn make(doc: u64) -> Self {
+    c: Client = { doc, 0, 0, 0, false };
+    return c;
+  }
+  pub fn exchanges(self: &Self) -> u64 { return self.completed; }
+  pub fn unsent(self: &Self, doc: &Document) -> usize {
+    if (self.cursor >= doc.deltaCount()) return 0;
+    return doc.deltaCount() - self.cursor;
+  }
+  pub fn hasUnsent(self: &Self, doc: &Document) -> bool {
+    return self.unsent(doc) > 0 || doc.hasPending();
+  }
+
+  pub fn request(self: &mut Self, doc: &mut Document) -> Result<ByteBuf, AllocError> {
+    try doc.commit();
+    out := ByteBuf.new(doc.alloc);
+    try number(&mut out, PROTOCOL);
+    try number(&mut out, self.doc);
+    count := doc.deltaCount();
+    tips := doc.frontier();
+    extra: u64 = 0;
+    for (n := count; n > 0; n >>= 1) extra++;
+    try number(&mut out, @cast<u64>(tips.len) + extra);
+    for (i: usize = 0; i < tips.len; i++) try writeId(&mut out, tips[i]);
+    back: usize = 1;
+    for (i: u64 = 0; i < extra; i++) {
+      try writeId(&mut out, doc.deltas.asSlice()[count - back].id);
+      back <<= 1;
+    }
+    if (self.cursor > count) self.cursor = 0;
+    try number(&mut out, @cast<u64>(count - self.cursor));
+    if (self.cursor < count) {
+      pos := doc.deltas.asSlice()[self.cursor].start;
+      try out.pushStr(doc.bytes.asStr()[pos..]);
+    }
+    self.sent = count;
+    self.waiting = true;
+    return .Ok(out);
+  }
+
+  pub fn receive(self: &mut Self, doc: &mut Document, response: str) -> Result<bool, AllocError> {
+    if (!self.waiting || self.sent > doc.deltaCount()) return .Ok(false);
+    r := Reader.make(response);
+    if (match r.number() { .Some(v) => v != PROTOCOL, .None => true }) return .Ok(false);
+    try doc.commit();
+    before := doc.deltaCount();
+    if (!(try receiveDeltas(doc, &mut r))) return .Ok(false);
+    // Edits made while the response was in flight still need sending.
+    self.cursor = before == self.sent ? doc.deltaCount() : self.sent;
+    self.completed++;
+    self.waiting = false;
+    return .Ok(true);
+  }
+}
+
+pub fn requestDoc(request: str) -> Option<u64> {
+  r := Reader.make(request);
+  if (match r.number() { .Some(v) => v != PROTOCOL, .None => true }) return .None;
+  return r.number();
+}
+
+pub fn respond(doc: &mut Document, docId: u64, request: str) -> Result<Option<ByteBuf>, AllocError> {
+  r := Reader.make(request);
+  if (match r.number() { .Some(v) => v != PROTOCOL, .None => true }) return .Ok(.None);
+  if (match r.number() { .Some(v) => v != docId, .None => true }) return .Ok(.None);
+  count := match r.number() { .Some(v) => v, .None => { return .Ok(.None); }, };
+  if (count > @cast<u64>(r.left() / 2)) return .Ok(.None);
+  peer := r;
+  for (i: u64 = 0; i < count; i++) {
+    if (match r.id() { .Some(_) => false, .None => true }) return .Ok(.None);
+  }
+  try doc.commit();
+  if (!(try receiveDeltas(doc, &mut r))) return .Ok(.None);
+  // Current clients list the sorted tips first. When all the server tips
+  // are present we can acknowledge a poll without walking the history.
+  tips := doc.frontier();
+  matched: usize = 0;
+  known := Vec<usize>.new(doc.alloc);
+  prefix: usize = 0;
+  for (i: u64 = 0; i < count; i++) {
+    id := match peer.id() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    if (matched < tips.len && tips[matched].same(id)) matched++;
+    seq := match doc.graph.seqOf(id) { .Some(v) => v, .None => { continue; }, };
+    if (seq >= prefix) prefix = seq + 1;
+    if (prefix <= doc.afterFork) try known.push(seq);
+  }
+  out := ByteBuf.new(doc.alloc);
+  try number(&mut out, PROTOCOL);
+  if (matched == tips.len) {
+    try number(&mut out, 0);
+    return .Ok(.Some(out));
+  }
+  // For a fresh peer or a known singleton frontier the entire response
+  // is a contiguous suffix. Copy it once without scanning the log.
+  if (prefix == 0 || prefix > doc.afterFork) {
+    try number(&mut out, @cast<u64>(doc.deltaCount() - prefix));
+    if (prefix < doc.deltaCount()) try out.pushStr(doc.bytes.asStr()[doc.deltas.asSlice()[prefix].start..]);
+    return .Ok(.Some(out));
+  }
+  missing:=try doc.missingSeqs(known.asSlice());
+  try number(&mut out,@cast<u64>(missing.len()));
+  for (i:usize=0; i<missing.len();i++) {
+    d := doc.deltas.asSlice()[missing.asSlice()[i]];
+    try out.pushStr(doc.bytes.asStr()[d.start..d.end]);
+  }
+  return .Ok(.Some(out));
+}
+
+owned struct Hosted {
+  id: u64,
+  doc: Document,
+  saved: usize,
+}
+
+pub owned struct MemoryServer {
+  alloc: AllocRef,
+  actor: u64,
+  docs: Vec<Hosted>,
+  index: HashMap<u64, usize>,
+  handled: u64,
+  pub online: bool,
+}
+impl MemoryServer {
+  pub fn make(a: AllocRef) -> Self {
+    return Self.withActor(a,0);
+  }
+  pub fn withActor(a: AllocRef, actor: u64) -> Self {
+    server: MemoryServer = { a, actor, Vec<Hosted>.new(a), HashMap<u64, usize>.new(a), 0, true };
+    return server;
+  }
+  pub fn actorId(self: &Self) -> u64 { return self.actor; }
+  pub fn requests(self: &Self) -> u64 { return self.handled; }
+  pub fn count(self: &Self) -> usize { return self.docs.len(); }
+  pub fn hosts(self: &Self, doc: u64) -> bool { return self.index.contains(&doc); }
+  pub fn idAt(self: &Self, index: usize) -> Option<u64> {
+    if (index >= self.docs.len()) return .None;
+    return .Some(self.docs.asSlice()[index].id);
+  }
+  pub fn find(self: &Self, doc: u64) -> Option<&Document> {
+    slot := match self.index.get(&doc) { .Some(v) => *v, .None => { return .None; }, };
+    return .Some(&self.docs.asSlice()[slot].doc);
+  }
+  pub fn saved(self: &Self, doc: u64) -> Option<usize> {
+    slot := match self.index.get(&doc) { .Some(v) => *v, .None => { return .None; }, };
+    return .Some(self.docs.asSlice()[slot].saved);
+  }
+  // Update this cursor only after the store has committed the writes.
+  pub fn acknowledge(self: &mut Self, doc: u64, count: usize) -> bool {
+    slot := match self.index.get(&doc) { .Some(v) => *v, .None => { return false; }, };
+    entry := &mut self.docs.asMutSlice()[slot];
+    if (count < entry.saved || count > entry.doc.deltaCount()) return false;
+    entry.saved = count;
+    return true;
+  }
+  pub fn adopt(self: &mut Self, id: u64, doc: Document, saved: usize) -> Result<bool, AllocError> {
+    if (self.hosts(id) || doc.hasPending() || saved > doc.deltaCount()) return .Ok(false);
+    try self.docs.reserve(1);
+    try self.index.insert(id, self.docs.len());
+    slot: Hosted = { id, doc, saved };
+    try self.docs.push(slot);
+    return .Ok(true);
+  }
+  pub fn document(self: &mut Self, id: u64) -> Result<&Document, AllocError> {
+    if (!self.hosts(id)) {
+      empty := Document.make(self.alloc, self.actor);
+      try self.adopt(id, empty, 0);
+    }
+    slot := match self.index.get(&id) { .Some(v) => *v, .None => { return .Err(.Overflow); }, };
+    return .Ok(&self.docs.asSlice()[slot].doc);
+  }
+  pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>, AllocError> {
+    if (!self.online) return .Ok(.None);
+    id := match requestDoc(request) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    match self.index.get(&id) {
+      .Some(v) => {
+        slot := *v;
+        response := match try respond(&mut self.docs.asMutSlice()[slot].doc, id, request) {
+          .Some(b) => b, .None => { return .Ok(.None); },
+        };
+        self.handled++;
+        return .Ok(.Some(response));
+      },
+      .None => {},
+    };
+    doc := Document.make(self.alloc, self.actor);
+    response := match try respond(&mut doc, id, request) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    try self.adopt(id, doc, 0);
+    self.handled++;
+    return .Ok(.Some(response));
+  }
+}
+
+pub enum ExchangeError<E> { Transport(E), Allocation }
+
+// A transport can fail independently of the server and of other clients.
+// The original protocol distinguishes offline (1) from rejected (2).
+pub struct TransportError { pub code: i32 }
+pub struct Loopback<'a,S> {
+  server: &'a mut S,
+  pub online: bool,
+}
+impl<'a,S> Loopback<'a,S> {
+  pub fn to(server: &'a mut S) -> Self { return {server,true}; }
+  pub fn exchange(self: &mut Self, request: &[u8]) -> Result<ByteBuf,TransportError> {
+    if (!self.online) return .Err({1});
+    reply := match self.server.handle(request) { .Ok(v)=>v,.Err(_)=>{return .Err({2});} };
+    return match reply { .Some(v)=>.Ok(v),.None=>.Err({2}) };
+  }
+  pub fn handle(self: &mut Self, request: str) -> Result<Option<ByteBuf>,TransportError> {
+    return .Ok(.Some(try self.exchange(request)));
+  }
+}
+
+impl Client {
+  // For a transport that supplies exchange(request), including the TCP
+  // client and loopback. Preserve errors from the selected transport.
+  pub fn transmit<T,E>(self: &mut Self, doc: &mut Document, transport: &mut T) -> Result<bool,ExchangeError<E>> {
+    req := match self.request(doc) { .Ok(v)=>v,.Err(_)=>{return .Err(.Allocation);} };
+    response := match transport.exchange(req.asBytes()) { .Ok(v)=>v,.Err(e)=>{return .Err(.Transport(e));} };
+    return match self.receive(doc,response.asStr()) { .Ok(v)=>.Ok(v),.Err(_)=>.Err(.Allocation) };
+  }
+
+  // A transport need only supply handle(request) returning an optional
+  // response. Keep its exact error type available to the caller.
+  pub fn exchange<S, E>(self: &mut Self, doc: &mut Document, server: &mut S) -> Result<bool, ExchangeError<E>> {
+    req := match self.request(doc) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); }, };
+    res := match server.handle(req.asStr()) { .Ok(v) => v, .Err(e) => { return .Err(.Transport(e)); }, };
+    bytes := match res { .Some(v) => v, .None => { return .Ok(false); }, };
+    return match self.receive(doc, bytes.asStr()) { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+  }
+
+  pub fn sync(self: &mut Self, doc: &mut Document, server: &mut MemoryServer) -> Result<bool, AllocError> {
+    req := try self.request(doc);
+    res := match try server.handle(req.asStr()) { .Some(v) => v, .None => { return .Ok(false); }, };
+    return self.receive(doc, res.asStr());
+  }
+}
+
+// An independently owned delta for queues and custom transports. Keep one
+// copy of its validated wire bytes. Document.delta borrows the same format
+// directly and remains preferable for forwarding a committed delta.
+pub owned struct DeltaPacket {
+  header: Delta,
+  parentIds: Vec<DeltaId>,
+  wire: ByteBuf,
+}
+
+impl DeltaPacket {
+  pub fn id(self: &Self) -> DeltaId { return self.header.id; }
+  pub fn parents(self: &Self) -> &[DeltaId] { return self.parentIds.asSlice(); }
+  pub fn operationCount(self: &Self) -> u64 { return self.header.count; }
+  pub fn operations(self: &Self) -> str { return self.wire.asStr()[self.header.ops..]; }
+  pub fn bytes(self: &Self) -> str { return self.wire.asStr(); }
+
+  pub fn decode(a: AllocRef, reader: &mut Reader) -> Result<Option<Self>, AllocError> {
+    probe := *reader;
+    parents := Vec<DeltaId>.new(a);
+    d := match try scan(&mut probe, &mut parents) { .Some(v) => v, .None => { return .Ok(.None); }, };
+    wire := try ByteBuf.fromStr(a, reader.remaining()[..d.end]);
+    packet: DeltaPacket = { d, parents, wire };
+    *reader = probe;
+    return .Ok(.Some(packet));
+  }
+
+  pub fn fromBytes(a: AllocRef, bytes: str) -> Result<Option<Self>, AllocError> {
+    r := Reader.make(bytes);
+    packet := try DeltaPacket.decode(a, &mut r);
+    if (r.left() != 0) return .Ok(.None);
+    return .Ok(packet);
+  }
+
+  pub fn encode(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    return out.pushStr(self.bytes());
+  }
+  pub fn toBytes(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    return ByteBuf.fromStr(a, self.bytes());
+  }
+  pub fn copy(self: &Self, a: AllocRef) -> Result<Self, AllocError> {
+    ids := Vec<DeltaId>.new(a);
+    try ids.pushSlice(self.parents());
+    wire := try self.toBytes(a);
+    packet: DeltaPacket = { self.header, ids, wire };
+    return .Ok(packet);
+  }
+}

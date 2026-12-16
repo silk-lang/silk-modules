@@ -1,0 +1,157 @@
+// QuickJS RegExp instruction encoder. See ../LICENSE.quickjs.
+import regexp.types { Error, checked, read16, read32, put16, put32, unicode }
+import regexp.opcodes as op
+import regexp.strings { Strings }
+import unicode_case { canonicalize }
+import unicode_ranges { CharRange }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.collections.slice { sortBy }
+import std.mem.ops { Ordering }
+
+pub fn length(b: &[u8],i: usize) -> usize {
+  c := b[i];
+  if (c == op.OP_CLASS || c == op.OP_CLASS_I) return 35+@cast<usize>(read16(b,i+1))*4;
+  if (c == op.OP_RANGE || c == op.OP_RANGE_I) return 3+@cast<usize>(read16(b,i+1))*4;
+  if (c == op.OP_RANGE32 || c == op.OP_RANGE32_I) return 3+@cast<usize>(read16(b,i+1))*8;
+  if (c >= op.OP_BACK_REFERENCE && c <= op.OP_BACKWARD_BACK_REFERENCE_I) return 2+@cast<usize>(b[i+1]);
+  return op.size(c);
+}
+pub fn relative(target: usize,next: usize) -> u32 { return @cast<u32>(target)-@cast<u32>(next); }
+
+struct Item { index: usize, len: usize }
+fn longer(a: &Item,b: &Item) -> Ordering {
+  if (a.len != b.len) return a.len > b.len ? .Less : .Greater;
+  return a.index < b.index ? .Less : (a.index > b.index ? .Greater : .Equal);
+}
+
+pub owned struct Code { pub buf: ByteBuf }
+impl Code {
+  pub fn len(self: &Self) -> usize { return self.buf.len(); }
+  pub fn byte(self: &mut Self,b: u8) -> Result<bool,Error> { return checked(self.buf.push(b)); }
+  pub fn pair(self: &mut Self,c: u8,b: u8) -> Result<bool,Error> {
+    try self.byte(c);
+    return self.byte(b);
+  }
+  pub fn word(self: &mut Self,value: u32) -> Result<bool,Error> {
+    i := self.len();
+    try checked(self.buf.pushRepeated(0,4));
+    put32(self.buf.asMutBytes(),i,value);
+    return .Ok(true);
+  }
+  pub fn emit(self: &mut Self,c: u8,value: u32) -> Result<usize,Error> {
+    try self.byte(c);
+    i := self.len();
+    try self.word(value);
+    return .Ok(i);
+  }
+  pub fn jump(self: &mut Self,c: u8,target: usize) -> Result<usize,Error> {
+    distance := relative(target,self.len()+5);
+    return self.emit(c,distance);
+  }
+  pub fn patch(self: &mut Self,i: usize) {
+    off := relative(self.len(),i+4);
+    put32(self.buf.asMutBytes(),i,off);
+  }
+  pub fn insert(self: &mut Self,pos: usize,n: usize) -> Result<bool,Error> {
+    old := self.len();
+    try checked(self.buf.pushRepeated(0,n));
+    b := self.buf.asMutBytes();
+    if (old > pos) {
+      unsafe { _ := @memmove(@cast<*void>(b.ptr+pos+n),@cast<*const void>(b.ptr+pos),old-pos); }
+      for (i := pos; i < pos+n; i++) b[i] = 0;
+    }
+    return .Ok(true);
+  }
+  pub fn character(self: &mut Self,cp: u32,flags: u32) -> Result<bool,Error> {
+    code := cp > 65535 ? op.OP_CHAR32 : op.OP_CHAR;
+    if ((flags & op.FLAG_IGNORECASE) != 0 && (cp >= 128 || cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122)) code++;
+    try self.byte(code);
+    if (cp > 65535) return self.word(cp);
+    return self.pair(@cast<u8>(cp),@cast<u8>(cp >> 8));
+  }
+  fn range(self: &mut Self,r: &CharRange,flags: u32,offset: usize) -> Result<bool,Error> {
+    points := r.points();
+    n := points.len/2;
+    if (n >= 65535) return .Err(Error.syntax(offset,"Regular expression too large"));
+    if (n == 0) { try self.emit(op.OP_CHAR32,0xffffffffu32); return .Ok(true); }
+    high := points[points.len-1];
+    if (high == 0xffffffffu32) high = points[points.len-2];
+    narrow := high <= 65535;
+    fold := (flags & op.FLAG_IGNORECASE) != 0;
+    code := narrow ? op.OP_CLASS : op.OP_RANGE32;
+    if (fold) code++;
+    i := self.len();
+    size := 3+(narrow ? n*4+32 : n*8);
+    try checked(self.buf.pushRepeated(0,size));
+    bytes := self.buf.asMutBytes();
+    bytes[i] = code;
+    put16(bytes,i+1,@cast<u32>(n));
+    i += 3;
+    for (j: usize = 0; j < points.len; j+=2) {
+      low := points[j];
+      last := points[j+1]-1;
+      if (narrow) {
+        put16(bytes,i,low);
+        put16(bytes,i+2,last == 0xfffffffeu32 ? 65535 : last);
+        i += 4;
+      } else {
+        put32(bytes,i,low);
+        put32(bytes,i+4,last);
+        i += 8;
+      }
+    }
+    if (!narrow) return .Ok(true);
+    if (fold) {
+      full := unicode(flags);
+      for (c: usize = 0; c < 256; c++) {
+        if (r.contains(canonicalize(@cast<u32>(c),full))) bytes[i+c/8] |= 1u8 << (c & 7);
+      }
+    } else {
+      for (j: usize = 0; j < points.len && points[j] < 256; j+=2) {
+        for (c := @cast<usize>(points[j]); c < 256 && c < @cast<usize>(points[j+1]); c++) bytes[i+c/8] |= 1u8 << (c & 7);
+      }
+    }
+    return .Ok(true);
+  }
+  pub fn strings(self: &mut Self,set: &Strings,flags: u32,offset: usize) -> Result<bool,Error> {
+    if (set.strings.isEmpty()) return self.range(&set.ranges,flags,offset);
+    order := Vec<Item>.new(set.ranges.a);
+    try checked(order.reserve(set.strings.len()));
+    empty := false;
+    for (j: usize = 0; j < set.strings.len(); j++) {
+      n := set.strings.asSlice()[j].len;
+      if (n == 0) empty = true;
+      else {
+        item: Item = {j,n};
+        try checked(order.push(item));
+      }
+    }
+    sortBy<Item>(order.asMutSlice(),longer);
+    hasRange := set.ranges.points().len > 0;
+    chain: usize = 0;
+    for (j: usize = 0; j < order.len(); j++) {
+      last := !empty && !hasRange && j+1 == order.len();
+      split: usize = 0;
+      if (!last) split = try self.emit(op.OP_SPLIT_NEXT_FIRST,0);
+      text := set.get(order.asSlice()[j].index);
+      for (k: usize = 0; k < text.len; k++) try self.character(text[k],flags);
+      if (!last) {
+        chain = try self.emit(op.OP_GOTO,@cast<u32>(chain));
+        self.patch(split);
+      }
+    }
+    if (hasRange) {
+      split: usize = 0;
+      if (empty) split = try self.emit(op.OP_SPLIT_NEXT_FIRST,0);
+      try self.range(&set.ranges,flags,offset);
+      if (empty) self.patch(split);
+    }
+    while (chain != 0) {
+      at := chain;
+      chain = @cast<usize>(read32(self.buf.asBytes(),at));
+      self.patch(at);
+    }
+    return .Ok(true);
+  }
+}

@@ -1,0 +1,71 @@
+"""Run the vector package against the six checked Silk output digests."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SCENES = ("fills", "strokes", "gradients", "polygon", "icons", "images")
+
+
+def run(executable, target):
+    target.mkdir(parents=True, exist_ok=True)
+    job = subprocess.run([executable], cwd=target, capture_output=True, text=True, check=True)
+    stats = {}
+    for line in (job.stdout + job.stderr).splitlines():
+        bits = line.split()
+        if len(bits) == 2 and bits[0] in SCENES:
+            stats[bits[0]] = float(bits[1])
+    if set(stats) != set(SCENES):
+        raise SystemExit(f"Missing measurements from {executable} {job.stderr}")
+    for record in (HERE / "silk.sha256").read_text().splitlines():
+        digest, filename = record.split()
+        data = (target / filename).read_bytes()
+        if len(data) != 512 * 512 * 4 or hashlib.sha256(data).hexdigest() != digest:
+            raise SystemExit(f"Failed byte comparison for {target / filename}")
+    return stats
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("direct", "llvm"), default="llvm")
+    parser.add_argument("--silk", type=Path, help="Prebuilt upstream graphics-vector-bench executable")
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--no-build", action="store_true")
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("Choose at least one run")
+    work = ROOT / "build" / "vector"
+    target = work / args.backend
+    target.mkdir(parents=True, exist_ok=True)
+    binary = target / "bench"
+    if not args.no_build:
+        subprocess.run([os.environ.get("VEL", "vel"), "build", "--backend=" + args.backend, "-O3"],
+                       cwd=HERE, check=True)
+        shutil.copy2(HERE / ".vel-cache/out/graphics_vector_bench", binary)
+    executables = {"Vel": (binary, target)}
+    if args.silk:
+        executables["Silk"] = (args.silk.resolve(), work / "silk")
+    measurements = {name: [] for name in executables}
+    for i in range(args.runs):
+        order = list(executables)
+        for name in reversed(order) if i % 2 else order:
+            measurements[name].append(run(*executables[name]))
+    print("All six RGBA images matched the Silk checksums on every run")
+    print("Median milliseconds per frame, 20 frames per scene")
+    for scene in SCENES:
+        timing = {k: statistics.median(v[scene] for v in group)
+                  for k, group in measurements.items()}
+        result = f"{scene:10}  Vel {timing['Vel']:9.4f}"
+        if args.silk:
+            result += f"  Silk {timing['Silk']:9.4f}  Vel/Silk {timing['Vel']/timing['Silk']:.3f}"
+        print(result)
+
+
+if __name__ == "__main__":
+    main()

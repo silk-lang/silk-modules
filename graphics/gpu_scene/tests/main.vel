@@ -1,0 +1,262 @@
+import record
+import gpu_scene as gpu { FilterRenderer, FilterImage, BlurPlan, SceneRenderer, Scene, Coverage, Gradient, ImagePattern, Stop }
+import modules { graphics, compression }
+import std.mem { AllocRef,makeSystemAllocator }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.fs
+import std.io
+import std.fmt
+import std.encoding.endian { readU32Le, readU32Be }
+import webgpu { Device, GpuError, Handle }
+import webgpu_sys as sys
+
+const WIDTH: u32 = 128;
+const HEIGHT: u32 = 96;
+const SIZE: usize = 49152;
+const BG: u32 = 0xfaf8f0ffu32;
+
+struct Info<'a> {
+  name: str<'a>,
+  index: usize,
+  count: usize,
+  maximum: i32,
+}
+struct Check<'a> {
+  alloc: AllocRef,
+  ref: &'a [u8],
+  pos: usize,
+  index: usize,
+  failures: usize,
+  buffer: Handle,
+}
+
+impl<'a> Check<'a> {
+  fn next(self: &mut Self) -> &'a [u8] {
+    off := self.pos;
+    len := @cast<usize>(readU32Le(self.ref,off));
+    self.pos = off+4+len;
+    return self.ref[off+4..off+4+len];
+  }
+
+  fn compare(self: &mut Self, g: &mut Device, texture: Handle, name: str, tolerance: i32) -> Result<bool,GpuError> {
+    try g.begin();
+    try g.copyTexture(texture,self.buffer,0);
+    try g.submit();
+    out: [49152]u8 = {};
+    try g.readBuffer(self.buffer,0,out);
+    try g.checkErrors();
+    expected := self.next();
+    if (expected.len != SIZE) return .Err(.InvalidRange);
+    info: Info = { name,self.index,0,0 };
+    for (i: usize = 0; i < SIZE; i++) {
+      d := @cast<i32>(out[i])-@cast<i32>(expected[i]);
+      if (d < 0) d = -d;
+      if (d > info.maximum) info.maximum = d;
+      if (d != 0) info.count++;
+    }
+    if (info.maximum > tolerance) self.failures++;
+    if (info.maximum > 0 || self.index < 8) {
+      msg := ByteBuf.new(self.alloc);
+      match fmt.formatToBuf(&mut msg,"{index} {name} differing channels {count} max {maximum}",&info) {
+        .Ok(_) => { io.println(msg.asStr()); }, .Err(_) => { return .Err(.Allocation); }
+      }
+    }
+    self.index++;
+    return .Ok(info.maximum <= tolerance);
+  }
+}
+
+fn fixtureChecks(i: usize, pixels: &[u8]) -> bool {
+  if (i == 2) {
+    return pixels[(128+33)*4+2] == 255 && pixels[(128+75)*4] == 64 && pixels[(128+75)*4+2] == 191 &&
+      pixels[(128+117)*4] == 64 && pixels[(128+117)*4+2] == 191 && pixels[(72*128+62)*4+2] == 255 &&
+      pixels[(49*128+43)*4] == 255 && pixels[(72*128+100)*4+1] == 255 && pixels[(72*128+20)*4] == 250;
+  }
+  if (i == 4 && readU32Be(pixels,(4*128+21)*4) != 0x2400e1ffu32) return false;
+  minimum: [7]usize = {4000,8000,0,9000,6000,9000,9000};
+  painted: usize = 0;
+  for (k: usize = 0; k < SIZE; k += 4) {
+    if (pixels[k] != 250 || pixels[k+1] != 248 || pixels[k+2] != 240) painted++;
+  }
+  return painted >= minimum[i];
+}
+
+fn scenes(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
+  try record.validate(c.alloc);
+  renderer := try SceneRenderer.make(c.alloc,g);
+  texture := try g.texture(WIDTH,HEIGHT,gpu.FORMAT,1,sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
+  view := try g.textureView(texture);
+  names: [7]str = { "solids","gradients","radial limits","layers","images","projective images","projective gradients" };
+  budgets: [7]i32 = {0,2,0,1,0,1,2};
+  for (i: usize = 0; i < 7; i++) {
+    runs := c.next();
+    alphas := c.next();
+    paints := c.next();
+    ramps := c.next();
+    ops := c.next();
+    scene := try Scene.fromPacked(c.alloc,WIDTH,HEIGHT,runs,alphas,paints,ramps,ops);
+    try renderer.render(g,&scene,view,BG);
+    offset := c.pos;
+    try c.compare(g,texture,names[i],budgets[i]);
+    if (!fixtureChecks(i,c.ref[offset+4..c.pos])) return .Err(.InvalidState);
+    native := try record.build(c.alloc,i,&scene);
+    try renderer.render(g,&native,view,BG);
+    c.pos = offset;
+    try c.compare(g,texture,names[i],budgets[i]);
+    if (i == 3) {
+      mark := g.mark();
+      try renderer.render(g,&scene,view,BG);
+      if (mark != g.mark()) return .Err(.InvalidState);
+      c.pos = offset;
+      try c.compare(g,texture,"layers again",1);
+    }
+  }
+  return .Ok(true);
+}
+
+fn finish(c: &mut Check, f: &mut FilterRenderer, g: &mut Device, out: &FilterImage,
+    name: str, tolerance: i32) -> Result<bool,GpuError> {
+  try g.submit();
+  f.reset();
+  return c.compare(g,out.texture,name,tolerance);
+}
+
+// Same inputs, pass order and channel tolerances as gpu_scene/tests/src/main.silk.
+fn filters(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
+  f := try FilterRenderer.make(c.alloc,g);
+  a := try FilterImage.make(g,WIDTH,HEIGHT);
+  b := try FilterImage.make(g,WIDTH,HEIGHT);
+  out := try FilterImage.make(g,WIDTH,HEIGHT);
+  spare := try FilterImage.make(g,WIDTH,HEIGHT);
+  scratch := try FilterImage.make(g,WIDTH,HEIGHT);
+  try a.write(g,c.next());
+  try b.write(g,c.next());
+  r: graphics.Region = {9,7,117,90};
+  try g.begin();
+  try f.flood(g,&out,0x1e8cdcc8u32,180,r);
+  try finish(c,&mut f,g,&out,"feFlood",0);
+  try g.begin();
+  try f.offset(g,&out,&a,5,-3,r);
+  try finish(c,&mut f,g,&out,"feOffset",0);
+  try g.begin();
+  try f.copy(g,&spare,&b,r);
+  try f.mergeOver(g,&out,&spare,&a,r);
+  try finish(c,&mut f,g,&out,"feMerge",0);
+  k: [4]f32 = {0.5,0.7,0.3,-0.1};
+  for (op: u8 = 0; op <= 6; op++) {
+    try g.begin();
+    try f.composite(g,&out,&a,&b,op,k,r);
+    try finish(c,&mut f,g,&out,"feComposite",op == 6 ? 1 : 0);
+  }
+  for (mode: u8 = 0; mode < 15; mode++) {
+    try g.begin();
+    try f.blend(g,&out,&a,&b,mode,r);
+    try finish(c,&mut f,g,&out,"feBlend",mode == 0 ? 0 : 1);
+    try g.begin();
+    try f.blendWithoutCompositing(g,&out,&a,&b,mode,r);
+    try finish(c,&mut f,g,&out,"feBlend without compositing",mode == 0 ? 0 : 1);
+  }
+  custom: graphics.ColorMatrix = { {
+    0.2,0.7,0.1,0,0.05, 0.9,0,0.3,0,0, 0,0.4,0.6,0.1,-0.05, 0,0,0,0.8,0.1
+  } };
+  matrices: [4]graphics.ColorMatrix = { custom, graphics.ColorMatrix.saturate(0.3),
+    graphics.ColorMatrix.hueRotate(90), graphics.ColorMatrix.luminanceToAlpha() };
+  for (i: usize = 0; i < 4; i++) {
+    try g.begin();
+    try f.colorMatrix(g,&out,&a,&matrices[i],r);
+    try finish(c,&mut f,g,&out,"feColorMatrix",1);
+  }
+  sigma: [8]f64 = {3,3,1,1,0.5,4.5,2.5,0};
+  for (i: usize = 0; i < 8; i += 2) {
+    h := try BlurPlan.make(sigma[i]);
+    v := try BlurPlan.make(sigma[i+1]);
+    try g.begin();
+    try f.gaussianBlur(g,&out,&a,&scratch,&h,&v,r);
+    try finish(c,&mut f,g,&out,"feGaussianBlur",0);
+  }
+  radii: [6]u32 = {1,1,3,0,2,5};
+  for (i: usize = 0; i < 6; i += 2) {
+    op := i == 0 ? graphics.Morphology.Erode : graphics.Morphology.Dilate;
+    try g.begin();
+    try f.morphology(g,&out,&a,&scratch,op,radii[i],radii[i+1],r);
+    try finish(c,&mut f,g,&out,"feMorphology",0);
+  }
+  values: [4]f64 = {@cast<f32>(0.1),@cast<f32>(0.9),@cast<f32>(0.3),1};
+  t: graphics.ComponentTransfer = { graphics.Transfer.table(values,false),graphics.Transfer.table(values,true),
+    graphics.Transfer.gamma(@cast<f32>(1.2),@cast<f32>(0.6),@cast<f32>(-0.05)),graphics.Transfer.linear(@cast<f32>(0.8),@cast<f32>(0.1)) };
+  try g.begin();
+  try f.componentTransfer(g,&out,&a,&t,r);
+  try finish(c,&mut f,g,&out,"feComponentTransfer",0);
+  cell: graphics.Region = {30,20,61,47};
+  try g.begin();
+  try f.tile(g,&out,&a,cell,r);
+  try finish(c,&mut f,g,&out,"feTile",0);
+  sharpen: [9]f64 = {0,-1,0,-1,5,-1,0,-1,0};
+  emboss: [6]f64 = {-2,-1,0,-1,1,1.5};
+  for (e: u8 = 0; e < 3; e++) {
+    first: graphics.Convolution = { sharpen,3,1,1,1,0,@cast<graphics.EdgeMode>(e),false };
+    second: graphics.Convolution = { emboss,3,2,0,0.7,0.25,@cast<graphics.EdgeMode>(e),e == 1 };
+    try g.begin();
+    try f.convolveMatrix(g,&out,&a,&first,r);
+    try finish(c,&mut f,g,&out,"feConvolveMatrix sharpen",1);
+    try g.begin();
+    try f.convolveMatrix(g,&out,&a,&second,r);
+    try finish(c,&mut f,g,&out,"feConvolveMatrix emboss",1);
+  }
+  try g.begin();
+  try f.displacementMap(g,&out,&a,&b,23.5,graphics.Channel.Red,graphics.Channel.Green,r);
+  try finish(c,&mut f,g,&out,"feDisplacementMap color",0);
+  try g.begin();
+  try f.displacementMap(g,&out,&b,&a,23.5,graphics.Channel.Alpha,graphics.Channel.Red,r);
+  try finish(c,&mut f,g,&out,"feDisplacementMap alpha",0);
+  space := graphics.matrix(1.25,0,0,1.25,-3.75,2.5);
+  settings: [2]graphics.TurbulenceSettings = {
+    {0.04,0.06,3,false,false,{}}, {0.05,0.05,4,true,true,graphics.rectAt(9,7,108,83)} };
+  for (i: usize = 0; i < 2; i++) {
+    try g.begin();
+    try f.turbulence(g,&out,7,&settings[i],space,r);
+    try finish(c,&mut f,g,&out,"feTurbulence",1);
+  }
+  spot: graphics.Light = { graphics.LightKind.Spot,225,40,30,10,60,70,60,0,3,35 };
+  for (i: u32 = 0; i < 6; i++) {
+    spot.kind = @cast<graphics.LightKind>(i%3);
+    lit: graphics.Lighting = { i >= 3, 4, i >= 3 ? 1.3 : 0.9, 12, 0xffe6b4ffu32,spot };
+    try g.begin();
+    try f.lighting(g,&out,&a,&lit,r);
+    try finish(c,&mut f,g,&out,i >= 3 ? "feSpecularLighting" : "feDiffuseLighting",1);
+  }
+  try g.begin();
+  try f.toLinear(g,&out,&a);
+  try finish(c,&mut f,g,&out,"toLinear",0);
+  try g.begin();
+  try f.toSrgb(g,&spare,&out);
+  try finish(c,&mut f,g,&spare,"toSrgb",0);
+  return .Ok(true);
+}
+
+fn main() -> i32 {
+  allocator := makeSystemAllocator();
+  a := AllocRef.from(&mut allocator);
+  fixture := match fs.readFile(a,"reference.zlib") { .Ok(v) => v, .Err(_) => { return 1; } };
+  data := match Vec<u8>.zeroed(a,4042540) { .Ok(v) => v, .Err(_) => { return 2; } };
+  match compression.inflateZlib(fixture.asBytes(),data.asMutSlice()) {
+    .Some(n) => { if (n != data.len()) return 3; }, .None => { return 4; }
+  }
+  g := match Device.open(a,"../../../build/gpu/libvel_dawn.so",sys.WGPUBackendType_Vulkan) {
+    .Ok(v) => v, .Err(e) => { return 10+@cast<i32>(e); }
+  };
+  readback := match g.buffer(SIZE,sys.WGPUBufferUsage_MapRead|sys.WGPUBufferUsage_CopyDst) {
+    .Ok(v) => v, .Err(_) => { return 5; }
+  };
+  check: Check = { a,data.asSlice(),0,0,0,readback };
+  match scenes(&mut check,&mut g) {
+    .Ok(_) => {}, .Err(e) => { io.eprintln(g.message()); return 40+@cast<i32>(e); }
+  }
+  match filters(&mut check,&mut g) {
+    .Ok(_) => {}, .Err(e) => { io.eprintln(g.message()); return 70+@cast<i32>(e); }
+  }
+  if (check.failures != 0 || check.index != 86 || check.pos != data.len()) return 6;
+  io.println("79 upstream comparisons and 7 Vel recordings passed");
+  return 0;
+}

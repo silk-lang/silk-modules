@@ -1,0 +1,146 @@
+// Adapted from lib/svg/modules/gpu/src/scene.silk. The rasterizer emits
+// disjoint coverage runs; paints and composites remain GPU commands.
+import modules { svg, graphics }
+import std.collections.vec { Vec }
+import gpu_scene as gpu { Scene, Coverage, Gradient, Stop, ImagePattern }
+import webgpu { Device, GpuError, Handle }
+import std.mem.allocator { AllocRef }
+
+pub struct SceneCanvas<'a> {
+  pub scene: &'a mut Scene,
+}
+
+impl SceneCanvas {
+  pub fn solid(self: &mut Self, coverage: &Coverage, rgba: u32, opacity: u8) -> Result<bool,GpuError> {
+    return self.scene.fill(coverage,rgba,opacity);
+  }
+
+  pub fn gradient(self: &mut Self, coverage: &Coverage, paint: &Gradient, opacity: u8) -> Result<bool,GpuError> {
+    return self.scene.fillGradient(coverage,paint,opacity);
+  }
+
+  pub fn image(self: &mut Self, coverage: &Coverage, pattern: &ImagePattern, opacity: u8) -> Result<bool,GpuError> {
+    return self.scene.fillImage(coverage,pattern,opacity);
+  }
+
+  pub fn pushLayer(self: &mut Self) -> Result<bool,GpuError> { return self.scene.pushLayer(); }
+  pub fn popLayer(self: &mut Self, mode: u8, opacity: u8, mask: u32) -> Result<bool,GpuError> {
+    return self.scene.popLayer(mode,opacity,mask);
+  }
+  pub fn popMask(self: &mut Self, luminance: bool, clip: u32) -> Result<u32,GpuError> {
+    return self.scene.popMask(luminance ? gpu.MASK_LUMINANCE : gpu.MASK_ALPHA,clip);
+  }
+}
+
+fn gradient(brush: &svg.Brush, paint: &mut Gradient) -> bool {
+  if (brush.count == 0 || brush.count > 64) return false;
+  paint.radial = brush.radial;
+  paint.spread = brush.spread == .Reflect ? 1 : (brush.spread == .Repeat ? 2 : 0);
+  t := brush.inverse;
+  paint.inverse[0] = t.xx;
+  paint.inverse[1] = t.yx;
+  paint.inverse[2] = t.xy;
+  paint.inverse[3] = t.yy;
+  paint.inverse[4] = t.dx;
+  paint.inverse[5] = t.dy;
+  paint.geometry[0] = brush.start.x;
+  paint.geometry[1] = brush.start.y;
+  paint.geometry[2] = brush.radius;
+  paint.geometry[3] = brush.start.x+brush.delta.x;
+  paint.geometry[4] = brush.start.y+brush.delta.y;
+  paint.geometry[5] = brush.radius+brush.dr;
+  stops: [64]Stop = {};
+  for (i: usize = 0; i < brush.count; i++) {
+    stops[i].offset = brush.stops[i].offset;
+    stops[i].rgba = brush.stops[i].rgba;
+  }
+  return paint.setStops(stops[..brush.count]);
+}
+
+fn pixels(canvas: &mut SceneCanvas, coverage: &mut Coverage, list: &svg.DisplayList, index: usize) -> Result<bool,GpuError> {
+  if (index >= list.images.len()) return .Err(.InvalidRange);
+  width := @cast<u32>(list.width);
+  height := @cast<u32>(list.height);
+  pattern := ImagePattern.make(width,height,list.images.asSlice()[index].asSlice());
+  try coverage.rect(0,0,width,height);
+  return canvas.image(coverage,&pattern,255);
+}
+
+pub fn lower(list: &svg.DisplayList, canvas: &mut SceneCanvas) -> Result<svg.Lowering,GpuError> {
+  w := @cast<u32>(list.width);
+  h := @cast<u32>(list.height);
+  if (!list.valid() || w == 0 || h == 0 || canvas.scene.width() != w || canvas.scene.height() != h) return .Err(.InvalidRange);
+  raster := svg.CoverageRaster.make(list.a);
+  coverage := Coverage.make(list.a,w,h);
+  commands := list.commands.asSlice();
+  for (i: usize = 0; i < commands.len; i++) {
+    cmd := commands[i];
+    if (cmd.op == .Push) {
+      try canvas.pushLayer();
+    } else if (cmd.op == .Pop) {
+      mask := gpu.NO_MASK;
+      if (cmd.mask != 0) {
+        try canvas.pushLayer();
+        try pixels(canvas,&mut coverage,list,cmd.mask-1);
+        mask = try canvas.popMask(false,gpu.NO_MASK);
+      }
+      try canvas.popLayer(@cast<u8>(cmd.blend),cmd.opacity,mask);
+    } else if (cmd.op == .Image) {
+      try pixels(canvas,&mut coverage,list,cmd.paint);
+    } else {
+      if (cmd.start > cmd.end || cmd.end > list.edges.len()) return .Err(.InvalidRange);
+      edges := list.edges.asSlice()[cmd.start..cmd.end];
+      coverage.clear();
+      if (!raster.begin(list.width,list.height,edges)) return .Err(.Allocation);
+      filled := false;
+      for (y := raster.top; y < raster.bottom; y++) {
+        if (cmd.binary) {
+          if (!raster.scanBinary(edges,cmd.evenOdd,y)) return .Err(.Allocation);
+        } else if (!raster.scan(edges,cmd.evenOdd,y)) return .Err(.Allocation);
+        if (try coverage.appendRow(@cast<u32>(raster.left),@cast<u32>(y),raster.alpha())) filled = true;
+      }
+      if (!filled) continue;
+      if (cmd.op == .Solid) {
+        try canvas.solid(&coverage,graphics.unpremultiply(cmd.rgba),255);
+      } else if (cmd.op == .Pattern) {
+        if (cmd.paint >= list.patterns.len()) return .Err(.InvalidRange);
+        tile := &list.patterns.asSlice()[cmd.paint];
+        if (!tile.key.valid(tile.pixels.len())) return .Err(.InvalidRange);
+        pattern := ImagePattern.make(@cast<u32>(tile.key.width),@cast<u32>(tile.key.height),tile.pixels.asSlice());
+        x := @cast<f64>(tile.key.width)/tile.key.cellWidth;
+        y := @cast<f64>(tile.key.height)/tile.key.cellHeight;
+        inv := tile.key.inverse;
+        pattern.inverse = {inv.xx*x,inv.yx*y,inv.xy*x,inv.yy*y,inv.xw*x,inv.yw*y,inv.wx,inv.wy,inv.ww};
+        pattern.extend = 1;
+        try canvas.image(&coverage,&pattern,cmd.opacity);
+      } else {
+        if (cmd.paint >= list.gradients.len()) return .Err(.InvalidRange);
+        brush := &list.gradients.asSlice()[cmd.paint];
+        paint := Gradient.make();
+        if (!gradient(brush,&mut paint)) return .Err(.InvalidRange);
+        try canvas.gradient(&coverage,&paint,brush.opacity);
+      }
+    }
+  }
+  if (canvas.scene.openLayers() != 0) return .Err(.InvalidState);
+  return .Ok(list.lowering);
+}
+
+// Retain the previous scene on failure, including allocation errors.
+pub fn record(list: &svg.DisplayList, scene: &mut Scene) -> Result<svg.Lowering,GpuError> {
+  next := Scene.make(list.a,@cast<u32>(list.width),@cast<u32>(list.height));
+  canvas: SceneCanvas = { &mut next };
+  report := try lower(list,&mut canvas);
+  *scene = next;
+  return .Ok(report);
+}
+
+// Clear a caller-owned RGBA8Unorm view to transparent and submit once.
+pub fn render(renderer: &mut gpu.SceneRenderer, device: &mut Device, list: &svg.DisplayList,
+    target: Handle) -> Result<svg.Lowering,GpuError> {
+  scene := Scene.make(list.a,@cast<u32>(list.width),@cast<u32>(list.height));
+  canvas: SceneCanvas = { &mut scene };
+  result := try lower(list,&mut canvas);
+  try renderer.render(device,&scene,target,0);
+  return .Ok(result);
+}

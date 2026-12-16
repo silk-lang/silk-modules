@@ -1,0 +1,282 @@
+// Port of openssl/src/ext/crypto_native.silk. The JS object retains canonical
+// DER separately from the mutable public Buffer. Native objects never escape
+// the call, including exceptional paths and VM allocation failures.
+import sys
+import portable { integer, read, binary, fail }
+import silkjs { VM, Value, undefined, number }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq }
+import std.os.env { strlen }
+
+owned struct Objects {
+  cert: *u8, key: *u8, chain: *u8, bio: *u8, request: *u8, ownedString: *u8,
+}
+impl Drop for Objects {
+  fn drop(self: &mut Self) {
+    unsafe {
+      if (self.cert!=nullptr) sys.X509_free(self.cert);
+      if (self.key!=nullptr) sys.EVP_PKEY_free(self.key);
+      if (self.chain!=nullptr) {
+        count:=sys.OPENSSL_sk_num(self.chain);
+        for (i:i32=0;i<count;i++) sys.X509_free(sys.OPENSSL_sk_value(self.chain,i));
+        sys.OPENSSL_sk_free(self.chain);
+      }
+      if (self.bio!=nullptr) sys.BIO_free(self.bio);
+      if (self.request!=nullptr) sys.NETSCAPE_SPKI_free(self.request);
+      if (self.ownedString!=nullptr) sys.CRYPTO_free(self.ownedString,nullptr,0);
+    }
+  }
+}
+
+pub fn text(vm: &mut VM, ptr: *u8) -> Result<Value,AllocError> {
+  if (ptr==nullptr) return .Ok(undefined());
+  result: str={ptr, unsafe { strlen(ptr) }};
+  return vm.string(result);
+}
+fn terminate(data: &mut ByteBuf) -> Result<bool,AllocError> {
+  bytes:=data.asBytes();
+  for (i:usize=0;i<bytes.len;i++) if (bytes[i]==0) return .Ok(false);
+  return data.push(0);
+}
+fn readCertificate(raw: &mut ByteBuf) -> *u8 {
+  if (raw.len()==0 || raw.len()>2147483647) return nullptr;
+  input:=raw.asMutBytes().ptr;
+  unsafe {
+    if (*input==48) return sys.d2i_X509(nullptr,&mut input,@cast<i64>(raw.len()));
+    bio:=sys.BIO_new_mem_buf(input,@cast<i32>(raw.len()));
+    if (bio==nullptr) return nullptr;
+    cert:=sys.PEM_read_bio_X509(bio,nullptr,nullptr,nullptr);
+    sys.BIO_free(bio);
+    return cert;
+  }
+}
+pub fn readKey(raw: &mut ByteBuf, pass: *u8, privateKey: bool) -> *u8 {
+  if (raw.len()==0 || raw.len()>2147483647) return nullptr;
+  input:=raw.asMutBytes().ptr;
+  unsafe {
+    if (*input==48) {
+      if (privateKey) return sys.d2i_AutoPrivateKey(nullptr,&mut input,@cast<i64>(raw.len()));
+      return sys.d2i_PUBKEY(nullptr,&mut input,@cast<i64>(raw.len()));
+    }
+    bio:=sys.BIO_new_mem_buf(input,@cast<i32>(raw.len()));
+    if (bio==nullptr) return nullptr;
+    blank:u8=0;
+    if (pass==nullptr) pass=&mut blank;
+    key:=privateKey ? sys.PEM_read_bio_PrivateKey(bio,nullptr,nullptr,pass) : sys.PEM_read_bio_PUBKEY(bio,nullptr,nullptr,pass);
+    sys.BIO_free(bio);
+    return key;
+  }
+}
+fn fromBio(vm: &mut VM, out: ByteBuf, bio: *u8, backing: Value, asText: bool) -> Result<Value,AllocError> {
+  unsafe {
+    length:=sys.BIO_ctrl(bio,10,0,nullptr);
+    if (length<0 || length>2147483647) return fail(vm,"Invalid certificate output");
+    try out.pushRepeated(0,@cast<usize>(length));
+    if (length>0 && sys.BIO_read(bio,out.asMutBytes().ptr,@cast<i32>(length))!=length) return fail(vm,"Incomplete certificate output");
+  }
+  if (asText) return vm.string(out.asStr());
+  return binary(vm,out,backing);
+}
+pub fn appendDER(out: &mut ByteBuf, ptr: *u8, encode: *fn(*u8,**u8)->i32, framed: bool) -> Result<bool,AllocError> {
+  unsafe {
+    size:=ptr==nullptr ? 0 : encode(ptr,nullptr);
+    if (size<0 || (ptr!=nullptr && size==0)) return .Ok(false);
+    if (framed) {
+      try out.push(@cast<u8>(size>>24));
+      try out.push(@cast<u8>(size>>16));
+      try out.push(@cast<u8>(size>>8));
+      try out.push(@cast<u8>(size));
+    }
+    if (size==0) return .Ok(true);
+    offset:=out.len();
+    try out.pushRepeated(0,@cast<usize>(size));
+    begin:=out.asMutBytes().ptr+offset;
+    return .Ok(encode(ptr,&mut begin)==size);
+  }
+}
+pub fn privateDER(out: &mut ByteBuf, key: *u8, framed: bool) -> Result<bool,AllocError> {
+  info:=unsafe { key==nullptr ? nullptr : sys.EVP_PKEY2PKCS8(key) };
+  if (key!=nullptr && info==nullptr) return .Ok(false);
+  result:=appendDER(out,info,sys.i2d_PKCS8_PRIV_KEY_INFO,framed);
+  if (info!=nullptr) unsafe { sys.PKCS8_PRIV_KEY_INFO_free(info); }
+  return result;
+}
+
+pub fn dispatch(a: AllocRef, vm: &mut VM, values: Value, backing: Value) -> Result<Value,AllocError> {
+  op:=vm.asText(vm.valueAt(values,0));
+  source:=vm.valueAt(values,1);
+  arg:=vm.valueAt(values,2);
+  flag:=integer(arg,0);
+  item: Objects={ .cert=nullptr };
+  raw:=ByteBuf.new(a);
+  other:=ByteBuf.new(a);
+  out:=ByteBuf.new(a);
+  if (!(try read(vm,source,&mut raw)) || raw.len()>2147483647) return fail(vm,"Invalid encoded data");
+  unsafe {
+    if (eq(op,"x509OID")) {
+      if (!(try terminate(&mut raw))) return fail(vm,"Invalid OID");
+      nid:=sys.OBJ_txt2nid(raw.asMutBytes().ptr);
+      if (nid==0) return .Ok(source);
+      return text(vm,flag==0 ? sys.OBJ_nid2ln(nid) : sys.OBJ_nid2sn(nid));
+    }
+    if (eq(op,"spkacVerify") || eq(op,"spkacPublic") || eq(op,"spkacChallenge")) {
+      if (raw.len()==0) return .Ok(undefined());
+      item.request=sys.NETSCAPE_SPKI_b64_decode(raw.asMutBytes().ptr,@cast<i32>(raw.len()));
+      if (item.request==nullptr) return .Ok(undefined());
+      if (eq(op,"spkacChallenge")) {
+        // NETSCAPE_SPKI embeds a NETSCAPE_SPKAC pointer, whose second
+        // field is the challenge ASN1_IA5STRING.
+        fields:=*@cast<***u8>(item.request);
+        if (fields==nullptr || *(fields+1)==nullptr) return .Ok(undefined());
+        n:=sys.ASN1_STRING_to_UTF8(&mut item.ownedString,*(fields+1));
+        if (n<0) return .Ok(undefined());
+        data:&[u8]={item.ownedString,@cast<usize>(n)};
+        try out.pushBytes(data);
+        return binary(vm,out,backing);
+      }
+      item.key=sys.NETSCAPE_SPKI_get_pubkey(item.request);
+      if (item.key==nullptr) return .Ok(undefined());
+      if (eq(op,"spkacVerify")) return .Ok(number(sys.NETSCAPE_SPKI_verify(item.request,item.key)==1 ? 1 : 0));
+      item.bio=sys.BIO_new(sys.BIO_s_mem());
+      if (item.bio==nullptr || sys.PEM_write_bio_PUBKEY(item.bio,item.key)!=1) return fail(vm,"Invalid public key");
+      return fromBio(vm,out,item.bio,backing,false);
+    }
+    if (eq(op,"encryptKey") || eq(op,"encryptLegacy")) {
+      if (!(try read(vm,arg,&mut other)) || other.len()>2147483647) return fail(vm,"Invalid passphrase");
+      name:=try ByteBuf.fromStr(a,vm.asText(vm.valueAt(values,3)));
+      cipher:=sys.EVP_get_cipherbyname(@cast<*u8>(try name.asCStr()));
+      item.key=readKey(&mut raw,nullptr,true);
+      item.bio=sys.BIO_new(sys.BIO_s_mem());
+      secret:=try other.asCStr();
+      writer:=eq(op,"encryptKey") ? sys.PEM_write_bio_PrivateKey : sys.PEM_write_bio_PrivateKey_traditional;
+      if (cipher==nullptr || item.key==nullptr || item.bio==nullptr ||
+          writer(item.bio,item.key,cipher,@cast<*u8>(secret),@cast<i32>(other.len()),nullptr,nullptr)!=1)
+        return fail(vm,"Cannot encrypt private key");
+      return fromBio(vm,out,item.bio,backing,false);
+    }
+    if (eq(op,"pkcs12Parse") || eq(op,"privateKey") || eq(op,"publicKey") || eq(op,"keyBits")) {
+      if (arg.tag!=.Undefined && !(try read(vm,arg,&mut other))) return fail(vm,"Invalid passphrase");
+      if (!(try terminate(&mut other))) return fail(vm,"Invalid passphrase");
+      if (eq(op,"pkcs12Parse")) {
+        ptr:=raw.asMutBytes().ptr;
+        bundle:=sys.d2i_PKCS12(nullptr,&mut ptr,@cast<i64>(raw.len()));
+        if (bundle==nullptr) return fail(vm,"Invalid PKCS#12 bundle");
+        success:=sys.PKCS12_parse(bundle,other.asMutBytes().ptr,&mut item.key,&mut item.cert,&mut item.chain);
+        sys.PKCS12_free(bundle);
+        if (success!=1 || !(try privateDER(&mut out,item.key,true)) ||
+            !(try appendDER(&mut out,item.cert,sys.i2d_X509,true))) return fail(vm,"Cannot decode PKCS#12 bundle");
+        if (item.chain!=nullptr) {
+          n:=sys.OPENSSL_sk_num(item.chain);
+          for (i:i32=0;i<n;i++) if (!(try appendDER(&mut out,sys.OPENSSL_sk_value(item.chain,i),sys.i2d_X509,true)))
+            return fail(vm,"Invalid chain");
+        }
+        return binary(vm,out,backing);
+      }
+      priv:=eq(op,"privateKey");
+      item.key=readKey(&mut raw,other.asMutBytes().ptr,priv);
+      if (item.key==nullptr && !priv) {
+        sys.ERR_clear_error();
+        item.key=readKey(&mut raw,other.asMutBytes().ptr,true);
+      }
+      if (item.key==nullptr) return fail(vm,"Cannot decode key");
+      if (eq(op,"keyBits")) return .Ok(number(sys.EVP_PKEY_get_bits(item.key)));
+      success:=priv ? try privateDER(&mut out,item.key,false) : try appendDER(&mut out,item.key,sys.i2d_PUBKEY,false);
+      if (!success) return fail(vm,"Cannot serialize key");
+      return binary(vm,out,backing);
+    }
+    if (eq(op,"x509NameDER")) {
+      item.bio=sys.BIO_new(sys.BIO_s_mem());
+      if (item.bio==nullptr) return fail(vm,"Out of memory");
+      ptr:=raw.asMutBytes().ptr;
+      name:=sys.d2i_X509_NAME(nullptr,&mut ptr,@cast<i64>(raw.len()));
+      if (name==nullptr) return fail(vm,"Invalid name");
+      success:=sys.X509_NAME_print_ex(item.bio,name,0,@cast<u64>(flag));
+      sys.X509_NAME_free(name);
+      if (success<0) return fail(vm,"Invalid certificate name");
+      return fromBio(vm,out,item.bio,backing,false);
+    }
+    item.cert=readCertificate(&mut raw);
+    cert:=item.cert;
+    if (cert==nullptr) return fail(vm,"Invalid certificate");
+    if (eq(op,"x509Create")) {
+      if (!(try appendDER(&mut out,cert,sys.i2d_X509,false))) return fail(vm,"Cannot encode certificate");
+      return binary(vm,out,backing);
+    }
+    if (eq(op,"x509CA")) return .Ok(number(sys.X509_check_ca(cert)==1 ? 1 : 0));
+    if (eq(op,"x509Name") || eq(op,"x509PEM") || eq(op,"x509Time")) {
+      item.bio=sys.BIO_new(sys.BIO_s_mem());
+      if (item.bio==nullptr) return fail(vm,"Out of memory");
+      if (eq(op,"x509Name")) {
+        name:=flag==0 ? sys.X509_get_subject_name(cert) : sys.X509_get_issuer_name(cert);
+        if (sys.X509_NAME_print_ex(item.bio,name,0,262163)<0) return fail(vm,"Invalid name");
+      } else if (eq(op,"x509Time")) {
+        time:=flag==0 ? sys.X509_get0_notBefore(cert) : sys.X509_get0_notAfter(cert);
+        if (sys.ASN1_TIME_print(item.bio,time)!=1) return fail(vm,"Invalid time");
+      } else if (sys.PEM_write_bio_X509(item.bio,cert)!=1) return fail(vm,"Cannot encode certificate");
+      return fromBio(vm,out,item.bio,backing,true);
+    }
+    if (eq(op,"x509Serial")) {
+      value:=sys.ASN1_INTEGER_to_BN(sys.X509_get_serialNumber(cert),nullptr);
+      if (value==nullptr) return fail(vm,"Invalid serial");
+      item.ownedString=sys.BN_bn2hex(value);
+      sys.BN_free(value);
+      return text(vm,item.ownedString);
+    }
+    if (eq(op,"x509Signature")) {
+      algorithm:*u8=nullptr;
+      oid:*u8=nullptr;
+      sys.X509_get0_signature(nullptr,&mut algorithm,cert);
+      sys.X509_ALGOR_get0(&mut oid,nullptr,nullptr,algorithm);
+      if (oid==nullptr) return .Ok(undefined());
+      if (flag==0) {
+        nid:=sys.OBJ_obj2nid(oid);
+        return text(vm,nid==0 ? nullptr : sys.OBJ_nid2ln(nid));
+      }
+      n:=sys.OBJ_obj2txt(nullptr,0,oid,1);
+      if (n<0 || n>=2147483647) return fail(vm,"Invalid signature");
+      try out.pushRepeated(0,@cast<usize>(n)+1);
+      if (sys.OBJ_obj2txt(out.asMutBytes().ptr,n+1,oid,1)!=n) return fail(vm,"Invalid signature");
+      out.truncate(@cast<usize>(n));
+      return vm.string(out.asStr());
+    }
+    if (eq(op,"x509ECCurve")) {
+      item.key=sys.X509_get_pubkey(cert);
+      if (item.key==nullptr) return fail(vm,"Invalid EC key");
+      ec:=sys.EVP_PKEY_get1_EC_KEY(item.key);
+      if (ec==nullptr) return fail(vm,"Invalid EC key");
+      nid:=sys.EC_GROUP_get_curve_name(sys.EC_KEY_get0_group(ec));
+      sys.EC_KEY_free(ec);
+      return text(vm,flag==0 ? sys.OBJ_nid2sn(nid) : sys.EC_curve_nid2nist(nid));
+    }
+    if (!(try read(vm,arg,&mut other))) return fail(vm,"Invalid data");
+    if (eq(op,"x509Issued")) {
+      parent:=readCertificate(&mut other);
+      if (parent==nullptr) return fail(vm,"Invalid issuer certificate");
+      success:=sys.X509_check_issued(parent,cert)==0;
+      sys.X509_free(parent);
+      return .Ok(number(success ? 1 : 0));
+    }
+    if (eq(op,"x509Private") || eq(op,"x509Verify")) {
+      priv:=eq(op,"x509Private");
+      item.key=readKey(&mut other,nullptr,priv);
+      if (item.key==nullptr) return fail(vm,"Invalid key");
+      result:=priv ? sys.X509_check_private_key(cert,item.key) : sys.X509_verify(cert,item.key);
+      return .Ok(number(result==1 ? 1 : 0));
+    }
+    if (eq(op,"x509Host") || eq(op,"x509Email") || eq(op,"x509IP")) {
+      flags:=@cast<u32>(integer(vm.valueAt(values,3),0));
+      length:=other.len();
+      if (!(try terminate(&mut other))) return .Ok(number(-2));
+      name:=other.asMutBytes().ptr;
+      matched:=eq(op,"x509Host") ? sys.X509_check_host(cert,name,length,flags,&mut item.ownedString) :
+        eq(op,"x509Email") ? sys.X509_check_email(cert,name,length,flags) : sys.X509_check_ip_asc(cert,name,flags);
+      if (matched==-2) return .Ok(number(-2));
+      if (matched!=1) return .Ok(undefined());
+      if (item.ownedString!=nullptr) return text(vm,item.ownedString);
+      return .Ok(arg);
+    }
+  }
+  return fail(vm,"Unsupported certificate operation");
+}

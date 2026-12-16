@@ -1,13 +1,34 @@
+import css.features
+import css.observation as obs { MatchTrace }
+import css.sharing as flags
+import css.states { stateMask }
+import css.namespaces { NamespaceBinding, resolve }
+import css.targets { PseudoTarget, pseudoTarget }
+import css.ancestor_filter as ancestors { NameKind, AncestorKeys, AncestorFilter }
 import css.scan
+import css.escapes
+import css.attributes { Attribute, contains }
+import css.attributes
+import css.nth
 import std.text as text { eqIgnoreAsciiCase as eq }
 
 // The caller supplies the path from the tree root to the subject. State
 // names (e.g. "hover focus first-child") are host-provided, without colons.
-pub struct Element {
+pub struct Element<'a> {
   pub tag: str,
   pub id: str,
   pub classes: str,
   pub states: str,
+  pub attributes: &'a [Attribute],
+  pub language: str,
+  // Optional element-only sibling group including this element at index.
+  pub siblings: &'a [Element<'a>],
+  pub index: usize,
+  pub children: &'a [Element<'a>],
+  pub namespaceUri: str,
+  pub node: usize,
+  // Zero denotes the document tree. Shadow hosts use nonzero node IDs.
+  pub containingHost: usize,
 }
 
 pub struct Specificity {
@@ -33,22 +54,66 @@ fn add(total: &mut Specificity, part: Specificity) {
   total.types += part.types;
 }
 
-fn contains(list: str, name: str, insensitive: bool) -> bool {
-  i: usize = 0;
-  while (i < list.len) {
-    if (scan.space(list[i])) {
-      i++;
-      continue;
-    }
-    start := i;
-    while (i < list.len && !scan.space(list[i])) i++;
-    token := list[start..i];
-    if (insensitive ? eq(token, name) : text.eq(token, name)) return true;
+fn retainMax(best: &mut Specificity, candidate: Specificity) {
+  if (compareSpecificity(candidate, *best) <= 0) return;
+  best.ids = candidate.ids;
+  best.classes = candidate.classes;
+  best.types = candidate.types;
+}
+
+struct Work<'a> {
+  generatedState: bool,
+  shadowHost: usize,
+  scope: usize,
+  compoundOnly: bool,
+  remaining: usize,
+  insideHas: bool,
+  inheritedDir: u8,
+  target: PseudoTarget,
+  targetStates: str,
+  metered: bool,
+  maxDepth: usize,
+  tooDeep: bool,
+  namespaces: &'a [NamespaceBinding],
+  path: &'a [Element],
+  row: usize,
+  trace: &'a mut [MatchTrace],
+  hideTrace: bool,
+  plain: bool,
+  complexRelative: bool,
+  relative: &'a mut [Element],
+}
+
+// Complex arguments of a relative selector see the full ancestor path.
+// Keep the original ancestors in place and extend it from the anchor.
+fn atRow<'a>(work: &'a Work, row: usize) -> &'a Element {
+  if (row < work.path.len) return &work.path[row];
+  return &work.relative[row - work.path.len];
+}
+
+fn recording(work: &Work) -> bool {
+  return work.trace.len != 0 && !work.hideTrace && !work.plain;
+}
+
+fn note(work: &mut Work, bit: u32) {
+  if (work.row + 1 < work.path.len) bit <<= flags.READS_ABOVE;
+  work.trace[0].reads |= bit;
+}
+
+fn observeState(work: &mut Work, name: str, el: &Element) {
+  if (eq(name, "empty")) note(work, flags.READS_EMPTY);
+  if (eq(name, "first-child") || eq(name, "last-child") || eq(name, "only-child")) note(work, flags.READS_EDGE);
+  if (eq(name, "first-of-type") || eq(name, "last-of-type") || eq(name, "only-of-type")) note(work, flags.READS_INDEX);
+  if (eq(name, "focus-within")) work.trace[0].watch(el.node, obs.WATCH_FOCUS_WITHIN);
+  if (work.relative.len != 0 || el.node != work.path[work.path.len - 1].node) {
+    if (eq(name, "hover")) work.trace[0].watch(el.node, obs.WATCH_HOVER);
+    if (eq(name, "active")) work.trace[0].watch(el.node, obs.WATCH_ACTIVE);
   }
-  return false;
 }
 
 struct Outcome {
+  hostEligible: bool,
+  generated: bool,
   valid: bool,
   matched: bool,
   specificity: Specificity,
@@ -59,24 +124,356 @@ fn invalid() -> Outcome {
   return bad;
 }
 
-// Match one compound (no combinators). Functional pseudo-classes may contain
-// lists of compounds. The most specific argument counts even if it did not match.
-fn compound(s: str, el: &Element, root: bool, depth: usize) -> Outcome {
-  if (s.len == 0 || depth > 12) return invalid();
-  out: Outcome = { .valid = true, .matched = true };
+fn compound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
+fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
+fn simpleCompound(s: str, el: &Element) -> Outcome;
+fn has(args: str, el: &Element, depth: usize, budget: &mut Work) -> Outcome;
+fn compoundEnd(s: str, start: usize) -> usize;
+fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
+
+// :where and :is discard invalid branches. The greatest valid specificity
+// counts in :is, :not and :nth-child even when a different branch matched.
+fn alternatives(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome {
+  out: Outcome = { .valid = true };
   i: usize = 0;
-  if (s[0] == '*') i = 1;
-  else if (!scan.digit(s[0])) {
-    i = scan.nameEnd(s, 0);
-    if (i > 0) {
-      out.specificity.types++;
-      out.matched = eq(s[0..i], el.tag);
+  while (i <= s.len) {
+    start := scan.skip(s, i);
+    item := scan.selectorSegment(s, start, ',');
+    if (!item.valid) return invalid();
+    branch := s[start..item.contentEnd];
+    sub: Outcome = {};
+    if ((!budget.insideHas || budget.hideTrace || budget.relative.len != 0) && compoundEnd(branch, 0) < branch.len) {
+      if (budget.compoundOnly) {
+        if (!forgiving) return invalid();
+        i = item.end + 1;
+        continue;
+      }
+      saved := budget.row;
+      if (budget.insideHas) budget.complexRelative = true;
+      sub = complex(branch, saved, el, depth + 1, logical, budget);
+      budget.row = saved;
+    } else sub = compound(branch, el, root, depth + 1, logical, budget);
+    if (!sub.valid && !forgiving) return invalid();
+    if (sub.matched) out.matched = true;
+    if (sub.hostEligible) out.hostEligible = true;
+    retainMax(&mut out.specificity, sub.specificity);
+    i = item.end + 1;
+  }
+  return out;
+}
+
+// Sibling lists may contain both light and shadow children of a host.
+// Preserve constant-time index checks when the host supplies no tree IDs.
+fn scopedSiblings(el: &Element, budget: &Work) -> bool {
+  return budget.shadowHost != 0 || el.node != 0;
+}
+
+fn structural(name: str, el: &Element, budget: &mut Work) -> bool {
+  if (scopedSiblings(el, budget) && (eq(name, "first-child") || eq(name, "last-child") || eq(name, "only-child"))) {
+    first := eq(name, "first-child");
+    last := eq(name, "last-child");
+    for (i := last ? el.index + 1 : 0usize; i < (first ? el.index : el.siblings.len); i++) {
+      if (budget.remaining == 0) return false;
+      budget.remaining--;
+      if (i != el.index && el.siblings[i].containingHost == budget.shadowHost) return false;
+    }
+    return true;
+  }
+  if (eq(name, "first-child")) return el.index == 0;
+  if (eq(name, "last-child")) return el.index + 1 == el.siblings.len;
+  if (eq(name, "only-child")) return el.siblings.len == 1;
+  first := eq(name, "first-of-type");
+  last := eq(name, "last-of-type");
+  if (!first && !last && !eq(name, "only-of-type")) return contains(el.states, name, true);
+  start := last ? el.index + 1 : 0usize;
+  end := first ? el.index : el.siblings.len;
+  for (i := start; i < end; i++) {
+    if (budget.remaining == 0) return false;
+    budget.remaining--;
+    if (i != el.index && el.siblings[i].containingHost == budget.shadowHost && eq(el.siblings[i].tag, el.tag) && text.eq(el.siblings[i].namespaceUri, el.namespaceUri)) return false;
+  }
+  return true;
+}
+
+fn ordinal(name: str, args: str, el: &Element, root: bool, depth: usize, budget: &mut Work) -> Outcome {
+  byType := eq(name, "nth-of-type") || eq(name, "nth-last-of-type");
+  last := eq(name, "nth-last-child") || eq(name, "nth-last-of-type");
+  if (!byType && !last && !eq(name, "nth-child")) return invalid();
+  if (recording(budget)) note(budget, flags.READS_INDEX);
+  f := match nth.parse(args) { .Some(v) => v, .None => { return invalid(); }, };
+  out: Outcome = { .valid = true };
+  if (f.filter.len > 0) {
+    if (byType) return invalid();
+    sub := alternatives(f.filter, el, root, depth, false, false, budget);
+    if (!sub.valid) return invalid();
+    out.specificity = sub.specificity;
+    if (!sub.matched) {
+      out.specificity.classes++;
+      return out;
     }
   }
+  out.specificity.classes++;
+  if (el.siblings.len == 0) return out;
+  start := last ? el.index + 1 : 0usize;
+  end := last ? el.siblings.len : el.index;
+  index: usize = 1;
+  if (!byType && f.filter.len == 0 && !scopedSiblings(el, budget)) index += end - start;
+  else {
+    for (i := start; i < end; i++) {
+      if (el.siblings[i].containingHost != budget.shadowHost || (!byType && f.filter.len == 0)) {
+        if (budget.remaining == 0) return invalid();
+        budget.remaining--;
+        if (el.siblings[i].containingHost == budget.shadowHost) index++;
+      } else if (byType) {
+        if (budget.remaining == 0) return invalid();
+        budget.remaining--;
+        if (eq(el.siblings[i].tag, el.tag) && text.eq(el.siblings[i].namespaceUri, el.namespaceUri)) index++;
+      } else {
+        candidate := el.siblings[i];
+        candidate.siblings = el.siblings;
+        candidate.index = i;
+        sub := alternatives(f.filter, &candidate, false, depth, false, false, budget);
+        if (!sub.valid) return invalid();
+        if (sub.matched) index++;
+      }
+      // Nonpositive progressions have no terms above b.
+      if (f.a <= 0 && @cast<i64>(index) > f.b) return out;
+    }
+  }
+  out.matched = f.matches(index);
+  return out;
+}
+
+// An explicit direction wins. Auto and unknown values inherit. Zero
+// represents an unresolved direction, including at a relative selector.
+fn explicitDir(el: &Element) -> u8 {
+  for (i: usize = 0; i < el.attributes.len; i++) {
+    attr := el.attributes[i];
+    if (attr.namespaceUri.len != 0 || !eq(attr.name, "dir")) continue;
+    if (eq(attr.value, "ltr")) return 1;
+    if (eq(attr.value, "rtl")) return 2;
+  }
+  return 0;
+}
+
+fn rightToLeft(el: &Element, work: &mut Work) -> bool {
+  dir := explicitDir(el);
+  if (dir != 0) return dir == 2;
+  if (work.insideHas && work.inheritedDir != 0) return work.inheritedDir == 2;
+  for (i := work.row; i > 0 && work.remaining > 0; i--) {
+    work.remaining--;
+    dir = explicitDir(atRow(work, i - 1));
+    if (dir != 0) return dir == 2;
+  }
+  return false;
+}
+
+// A host argument sees the candidate in its own tree. Keep the same work
+// counter and read trace, even across nested hosts and unsuccessful arms.
+fn hostArgument(args: str, el: &Element, ancestorsToo: bool, depth: usize, budget: &mut Work) -> Outcome {
+  arg := scan.trim(args);
+  if (arg.len == 0 || compoundEnd(arg, 0) != arg.len) return invalid();
+  host := budget.shadowHost;
+  row := budget.row;
+  restricted := budget.compoundOnly;
+  budget.compoundOnly = true;
+  active := host != 0 && el.node == host;
+  candidate := el;
+  sub: Outcome = {};
+  while (true) {
+    budget.shadowHost = candidate.containingHost;
+    sub = compound(arg, candidate, budget.row == 0, depth + 1, false, budget);
+    if (!active || !ancestorsToo || !sub.valid || sub.matched || budget.row == 0 || budget.remaining == 0) break;
+    budget.row--;
+    candidate = budget.row < budget.path.len ? &budget.path[budget.row] : &budget.relative[budget.row - budget.path.len];
+  }
+  budget.compoundOnly = restricted;
+  budget.shadowHost = host;
+  budget.row = row;
+  sub.matched = active && sub.matched;
+  sub.hostEligible = true;
+  sub.specificity.classes++;
+  return sub;
+}
+
+fn functional(name: str, args: str, el: &Element, root: bool, depth: usize, budget: &mut Work) -> Outcome {
+  if (eq(name, "has")) {
+    if (budget.insideHas) return invalid();
+    restricted := budget.compoundOnly;
+    budget.compoundOnly = false;
+    budget.insideHas = true;
+    sub := has(args, el, depth, budget);
+    budget.compoundOnly = restricted;
+    budget.insideHas = false;
+    return sub;
+  }
+  if (eq(name, "host") || eq(name, "host-context")) return hostArgument(args, el, eq(name, "host-context"), depth, budget);
+  negate := eq(name, "not");
+  zero := eq(name, "where");
+  if (negate || zero || eq(name, "is")) {
+    sub := alternatives(args, el, root, depth, !negate, true, budget);
+    if (!sub.valid) return invalid();
+    out: Outcome = { .valid = true, .matched = sub.matched != negate, .hostEligible = sub.hostEligible };
+    if (!zero) add(&mut out.specificity, sub.specificity);
+    return out;
+  }
+  if (eq(name, "dir")) {
+    word := scan.trim(args);
+    rtl := eq(word, "rtl");
+    if (!rtl && !eq(word, "ltr")) return invalid();
+    out: Outcome = { .valid = true, .matched = rightToLeft(el, budget) == rtl };
+    out.specificity.classes++;
+    return out;
+  }
+  if (eq(name, "lang")) {
+    found := match attributes.language(args, el.language) { .Some(v) => v, .None => { return invalid(); }, };
+    out: Outcome = { .valid = true, .matched = found };
+    out.specificity.classes++;
+    return out;
+  }
+  return ordinal(name, args, el, root, depth, budget);
+}
+
+fn knownState(name: str) -> bool {
+  return stateMask(name) != 0 || eq(name, "root") || eq(name, "empty") || eq(name, "scope")
+  || eq(name, "target") || eq(name, "link") || eq(name, "any-link") || eq(name, "visited")
+  || eq(name, "first-child") || eq(name, "last-child") || eq(name, "only-child")
+  || eq(name, "first-of-type") || eq(name, "last-of-type") || eq(name, "only-of-type");
+}
+
+fn legacyTarget(s: str) -> bool {
+  if (s.len == 5) return eq(s, "after");
+  if (s.len == 6) return eq(s, "before");
+  if (s.len == 10) return eq(s, "first-line");
+  if (s.len == 12) return eq(s, "first-letter");
+  return false;
+}
+
+fn compound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+  // Check cheap conditions before recording dependencies, even for
+  // :has(...).missing and :not(:hover).missing written in that order.
+  if (!recording(budget)) return testCompound(s, el, root, depth, logical, budget);
+  budget.plain = true;
+  plain := testCompound(s, el, root, depth, logical, budget);
+  budget.plain = false;
+  budget.hideTrace = !plain.matched;
+  result := testCompound(s, el, root, depth, logical, budget);
+  budget.hideTrace = false;
+  return result;
+}
+
+fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+  if (depth > 12 || (budget.metered && depth >= budget.maxDepth)) {
+    budget.tooDeep = true;
+    return invalid();
+  }
+  if (s.len == 0 || budget.remaining == 0) return invalid();
+  if (budget.generatedState && s[0] != ':') return invalid();
+  budget.remaining--;
+  out: Outcome = { .valid = true, .matched = true };
+  i: usize = 0;
+  featureless := budget.shadowHost != 0 && el.node == budget.shadowHost;
+  if (!featureless && el.containingHost != budget.shadowHost) out.matched = false;
+  if (scan.digit(s[0])) return invalid();
+  i = s[0] == '*' ? 1 : scan.nameEnd(s, 0);
+  start: usize = 0;
+  prefix := i;
+  if (i < s.len && s[i] == 92 && budget.namespaces.len != 0) prefix = escapes.nameEnd(s,0);
+  if (prefix < s.len && s[prefix] == '|') {
+    ns := match resolve(s[..prefix], budget.namespaces, false) {
+      .Some(v) => v, .None => { return invalid(); },
+    };
+    if (!ns.any && !text.eq(el.namespaceUri, ns.uri)) out.matched = false;
+    start = prefix + 1;
+    if (start == s.len || scan.digit(s[start])) return invalid();
+    i = s[start] == '*' ? start + 1 : scan.nameEnd(s, start);
+    if (i == start && s[i] != 92) return invalid();
+  } else if (!featureless && budget.namespaces.len != 0 && (!logical || i > 0 || s[0] == 92)) {
+    // Logical subjects without an explicit type ignore the default namespace.
+    if let .Some(ns) = resolve("", budget.namespaces, true) {
+      if (!ns.any && !text.eq(el.namespaceUri, ns.uri)) out.matched = false;
+    }
+  }
+  if (s[start] != '*' && i < s.len && s[i] == 92) {
+    bytes: [1024]u8 = {};
+    decoded := match escapes.decodeName(s, start, bytes[..]) {
+      .Some(v) => v, .None => { return invalid(); },
+    };
+    if (!eq(bytes[..decoded.len], el.tag)) out.matched = false;
+    out.specificity.types++;
+    i = decoded.end;
+  } else if (i > start && s[start] != '*') {
+    out.specificity.types++;
+    typeName := s[start..i];
+    same := eq(typeName, el.tag);
+    if (!same) out.matched = false;
+    if (budget.metered && typeName.len == el.tag.len) {
+      cost := typeName.len;
+      if (!same) {
+        cost = 1;
+        while (cost < typeName.len && scan.lower(typeName[cost - 1]) == scan.lower(el.tag[cost - 1])) cost++;
+      }
+      if (cost >= budget.remaining) {
+        budget.remaining = 0;
+        return invalid();
+      }
+      budget.remaining -= cost;
+    }
+  }
+  eligible := featureless && i == 0;
+  positive := false;
   while (i < s.len) {
     marker := s[i];
+    if (marker != ':') {
+      if (budget.generatedState) return invalid();
+      eligible = false;
+    }
     i++;
+    if (marker == '[') {
+      part := scan.selectorSegment(s, i, ']');
+      if (!part.valid) return invalid();
+      match attributes.matchesBound(s[i..part.contentEnd], el.attributes, el.id, el.classes, budget.namespaces) {
+        .Some(found) => { if (!found) out.matched = false; },
+        .None => { return invalid(); },
+      };
+      out.specificity.classes++;
+      i = part.end + 1;
+      continue;
+    }
+    doubleColon := marker == ':' && i < s.len && s[i] == ':';
+    if (doubleColon) i++;
     end := scan.nameEnd(s, i);
+    if (doubleColon || (marker == ':' && legacyTarget(s[i..end]))) {
+      if (depth != 0 || budget.insideHas || end == i) return invalid();
+      target := pseudoTarget(s[i..end]);
+      // Unknown targets invalidate the selector list. A recognized
+      // but unavailable target simply cannot match this host.
+      if (target == .None && !features.pseudo(s[i..end])) return invalid();
+      out.generated = true;
+      out.matched = out.matched && target != .None && target == budget.target;
+      out.specificity.types++;
+      if (end < s.len) {
+        if (s[end] != ':') return invalid();
+        generated: Element = { .states = budget.targetStates };
+        budget.generatedState = true;
+        suffix := compound(s[end..], &generated, false, depth + 1, true, budget);
+        budget.generatedState = false;
+        if (!suffix.valid) return invalid();
+        add(&mut out.specificity, suffix.specificity);
+        out.matched = out.matched && suffix.matched;
+      }
+      return out;
+    }
+    if ((marker == '#' || marker == '.') && end < s.len && s[end] == '\\') {
+      found := false;
+      end = escapes.matchName(s, i, marker == '#' ? el.id : el.classes, marker == '.', &mut found);
+      if (end == i || scan.digit(s[i])) return invalid();
+      if (!found) out.matched = false;
+      if (marker == '#') out.specificity.ids++;
+      else out.specificity.classes++;
+      i = end;
+      continue;
+    }
     if (end == i || scan.digit(s[i])) return invalid();
     name := s[i..end];
     i = end;
@@ -87,97 +484,834 @@ fn compound(s: str, el: &Element, root: bool, depth: usize) -> Outcome {
       out.specificity.classes++;
       if (!contains(el.classes, name, false)) out.matched = false;
     } else if (marker == ':') {
+      if (budget.generatedState && stateMask(name) == 0 &&
+          !eq(name, "not") && !eq(name, "is") && !eq(name, "where")) return invalid();
       if (i < s.len && s[i] == '(') {
-        negate := eq(name, "not");
-        zero := eq(name, "where");
-        if (!negate && !zero && !eq(name, "is")) return invalid();
-        best: Specificity = {};
-        any := false;
-        while (true) {
-          start := scan.skip(s, i + 1);
-          item := scan.segment(s, start, ',', ')', false);
-          if (!item.valid || item.end == s.len) return invalid();
-          sub := compound(s[start..item.contentEnd], el, root, depth + 1);
-          if (!sub.valid) return invalid();
-          if (sub.matched) any = true;
-          if (compareSpecificity(sub.specificity, best) > 0) best = sub.specificity;
-          i = item.end;
-          if (s[i] == ')') break;
+        part := scan.selectorSegment(s, i + 1, ')');
+        if (!part.valid) return invalid();
+        if (budget.plain) {
+          i = part.end + 1;
+          continue;
         }
-        i++;
-        if (any == negate) out.matched = false;
-        if (!zero) add(&mut out.specificity, best);
+        sub := functional(name, s[i + 1..part.contentEnd], el, root, depth, budget);
+        if (!sub.valid) return invalid();
+        if (eligible && !eq(name, "has")) {
+          if (sub.hostEligible) positive = true;
+          else eligible = false;
+        }
+        if (!sub.matched) out.matched = false;
+        add(&mut out.specificity, sub.specificity);
+        i = part.end + 1;
       } else {
+        if (budget.plain) continue;
+        if (eq(name, "host")) {
+          out.specificity.classes++;
+          positive = true;
+          if (!featureless) out.matched = false;
+          continue;
+        }
+        eligible = false;
+        if (recording(budget)) observeState(budget, name, el);
+        if (budget.metered && !knownState(name)) return invalid();
         out.specificity.classes++;
-        if (eq(name, "root") ? !root : !contains(el.states, name, true)) out.matched = false;
+        if (budget.scope != 0 && eq(name, "scope")) {
+          if (budget.insideHas || budget.row + 1 != budget.scope
+            || el.index != budget.path[budget.row].index || el.node != budget.path[budget.row].node) out.matched = false;
+        } else if (eq(name, "root")) {
+          if (!root) out.matched = false;
+        } else if (el.siblings.len > 0 ? !structural(name, el, budget) : !contains(el.states, name, true)) out.matched = false;
       }
     } else return invalid();
+  }
+  out.hostEligible = eligible && positive;
+  if (featureless && !out.hostEligible && !budget.plain) out.matched = false;
+  return out;
+}
+
+fn lateral(c: u8) -> bool { return c == '+' || c == '~'; }
+
+// Walk past attribute selectors and functional arguments as balanced groups.
+// The outer selector-list scan has already checked their closing delimiters.
+fn compoundEnd(s: str, start: usize) -> usize {
+  i := start;
+  while (i < s.len) {
+    c := s[i];
+    if (c == '\\') {
+      i = escapes.skip(s, i);
+      continue;
+    }
+    if (c == '>' || lateral(c) || scan.space(c) || c == '/') break;
+    if (c == '[' || c == '(') {
+      close: u8 = c == '[' ? ']' : ')';
+      part := scan.selectorSegment(s, i + 1, close);
+      if (!part.valid) return start;
+      if (part.end == s.len) return s.len;
+      i = part.end;
+    }
+    i++;
+  }
+  return i;
+}
+
+struct Branch<'a> {
+  scoped: bool,
+  pieces: [32]str<'a>,
+  step: [32]u8,
+  count: usize,
+  sideways: bool,
+  simple: u32,
+}
+
+// A relative selector can start with an explicit combinator. A normal
+// selector must start with a compound.
+fn split<'a>(s: str<'a>, branch: &mut Branch<'a>, relative: bool) -> bool {
+  i: usize = 0;
+  while (i < s.len) {
+    n := branch.count;
+    if (n == 32) return false;
+    if (s[i] == '>' || lateral(s[i])) {
+      if (n == 0 && !relative) return false;
+      branch.step[n] = s[i];
+      if (lateral(s[i])) branch.sideways = true;
+      i++;
+      if (branch.step[n] == '>' && i < s.len && s[i] == '>') {
+        branch.step[n] = 0;
+        i++;
+      }
+      i = scan.skip(s, i);
+    }
+    end := compoundEnd(s, i);
+    if (end == i) return false;
+    branch.pieces[n] = s[i..end];
+    branch.count++;
+    if (end == s.len) break;
+    i = scan.skip(s, end);
+  }
+  return branch.count > 0;
+}
+
+// Walk one relative selector forward from :has()'s anchor. Only descendant
+// steps descend without consuming a compound. Bound work across all branches.
+fn relativeMatch(branch: &Branch, step: usize, el: &Element, depth: usize, hops: usize, level: usize, budget: &mut Work) -> bool {
+  op := branch.step[step];
+  if (lateral(op) && budget.shadowHost != 0 && budget.shadowHost == el.node) return false;
+  inherited := budget.inheritedDir;
+  if (!lateral(op)) level++;
+  if (!lateral(op) && budget.relative.len == 0) {
+    dir := explicitDir(el);
+    if (dir != 0) budget.inheritedDir = dir;
+  }
+  group := lateral(op) ? el.siblings : el.children;
+  start := lateral(op) ? el.index + 1 : 0usize;
+  for (i := start; i < group.len; i++) {
+    if (budget.remaining == 0 || hops == 128) {
+      budget.remaining = 0;
+      budget.inheritedDir = inherited;
+      return false;
+    }
+    if (group[i].containingHost != budget.shadowHost) {
+      budget.remaining--;
+      continue;
+    }
+    candidate := group[i];
+    candidate.siblings = group;
+    candidate.index = i;
+    if (budget.relative.len != 0) {
+      budget.row = budget.path.len + level;
+      budget.relative[level] = candidate;
+    }
+    sub: Outcome = {};
+    if ((branch.simple & (1u32 << @cast<u32>(step))) != 0) {
+      budget.remaining--;
+      sub = simpleCompound(branch.pieces[step], &candidate);
+    } else sub = compound(branch.pieces[step], &candidate, false, depth + 1, false, budget);
+    if (sub.matched && (step + 1 == branch.count ||
+      relativeMatch(branch, step + 1, &candidate, depth, hops + 1, level, budget))) {
+      budget.inheritedDir = inherited;
+      return true;
+    }
+    // A failed sibling step can replace this candidate in the path.
+    if (op == 0 && candidate.children.len != 0) {
+      if (sub.matched && budget.relative.len != 0 && lateral(branch.step[step + 1])) budget.relative[level] = candidate;
+      if (relativeMatch(branch, step, &candidate, depth, hops + 1, level, budget)) {
+        budget.inheritedDir = inherited;
+        return true;
+      }
+    }
+    if (op == '+') break;
+  }
+  budget.inheritedDir = inherited;
+  return false;
+}
+
+// Reserve scratch space only when a nested list or nth-child filter
+// uses a combinator. A relative path has at most 128 hops plus its anchor.
+fn matchExtended(branch: &Branch, el: &Element, depth: usize, budget: &mut Work) -> bool {
+  suffix: [129]Element = {};
+  suffix[0] = *el;
+  local: Work = {
+    .path = budget.path[..budget.row], .relative = suffix[..], .row = budget.row,
+    .insideHas = true, .remaining = budget.remaining, .metered = budget.metered,
+    .maxDepth = budget.maxDepth, .shadowHost = budget.shadowHost, .namespaces = budget.namespaces,
+    .trace = budget.trace, .hideTrace = budget.hideTrace, .plain = budget.plain,
+  };
+  matched := relativeMatch(branch, 0, el, depth, 0, 0, &mut local);
+  budget.remaining = local.remaining;
+  if (local.tooDeep) budget.tooDeep = true;
+  return matched;
+}
+
+fn has(args: str, el: &Element, depth: usize, budget: &mut Work) -> Outcome {
+  out: Outcome = { .valid = true };
+  dummy: Element = {};
+  i: usize = 0;
+  while (i <= args.len) {
+    start := scan.skip(args, i);
+    item := scan.segment(args, start, ',', ',', false);
+    branch: Branch = {};
+    if (!item.valid || !split(args[start..item.contentEnd], &mut branch, true)) return invalid();
+    if (recording(budget)) {
+      note(budget, flags.READS_DESCENDANTS);
+      if (branch.sideways) note(budget, flags.READS_SIBLINGS);
+      budget.trace[0].watch(el.node, lateral(branch.step[0]) ? obs.WATCH_HAS | obs.WATCH_HAS_SIBLINGS : obs.WATCH_HAS);
+    }
+    // Check syntax and specificity independently of the supplied children.
+    hidden := budget.hideTrace;
+    budget.hideTrace = true;
+    budget.complexRelative = false;
+    // Plain selectors consume one step per compound. Reuse this check
+    // when visiting candidates without namespace or trace bookkeeping.
+    fast := !budget.metered && budget.trace.len == 0 && budget.namespaces.len == 0 &&
+      budget.shadowHost == 0 && depth < 12;
+    spec: Specificity = {};
+    for (j: usize = 0; j < branch.count; j++) {
+      if (fast && budget.remaining != 0 && branch.pieces[j][0] != ':') {
+        plain := simpleCompound(branch.pieces[j], &dummy);
+        if (plain.valid) {
+          budget.remaining--;
+          branch.simple |= 1u32 << @cast<u32>(j);
+          add(&mut spec, plain.specificity);
+          continue;
+        }
+      }
+      sub := compound(branch.pieces[j], &dummy, false, depth + 1, false, budget);
+      if (!sub.valid) {
+        budget.hideTrace = hidden;
+        return invalid();
+      }
+      add(&mut spec, sub.specificity);
+    }
+    retainMax(&mut out.specificity, spec);
+    budget.hideTrace = hidden;
+    if (!out.matched) {
+      if (budget.complexRelative) out.matched = matchExtended(&branch, el, depth, budget);
+      else out.matched = relativeMatch(&branch, 0, el, depth, 0, 0, budget);
+    }
+    i = item.end + 1;
   }
   return out;
 }
 
-// Each column holds a prefix match from the previous element. Child steps
-// expire after one level. Descendant steps keep earlier candidates alive,
-// including when a nearer ancestor fails a preceding child constraint.
-fn complex(s: str, path: &[Element]) -> Outcome {
-  pieces: [32]str = {};
-  child: [32]bool = {};
-  count: usize = 0;
-  i := scan.skip(s, 0);
-  while (i < s.len) {
-    if (count == 32) return invalid();
-    item := scan.segment(s, i, '>', '>', true);
-    if (!item.valid || item.end == i) return invalid();
-    pieces[count] = s[i..item.end];
-    count++;
-    i = scan.skip(s, item.end);
-    if (i < s.len && s[i] == '>') {
-      if (count == 32) return invalid();
-      child[count] = true;
-      i = scan.skip(s, i + 1);
-      if (i >= s.len) return invalid();
+// Each column holds a prefix match from a previous element. Child steps
+// expire after one level. Adjacent steps expire after one sibling. Earlier
+// siblings can advance only horizontal steps, never affect descendants.
+fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+  end := compoundEnd(s, 0);
+  budget.row = subject;
+  if (end == s.len) return compound(s, subjectEl, subject == 0, depth, logical, budget);
+  branch: Branch = {};
+  if (!split(s, &mut branch, false)) return invalid();
+  count := branch.count;
+  firstRow: usize = 0;
+  if (budget.shadowHost != 0) {
+    while (firstRow < subject && atRow(budget, firstRow).node != budget.shadowHost) firstRow++;
+  }
+  // A run of adjacent combinators can only depend on this many preceding
+  // siblings. A general sibling combinator can look arbitrarily far back.
+  previous: usize = 0;
+  if (branch.sideways) {
+    for (i: usize = 1; i < count; i++) {
+      if (branch.step[i] == '~') {
+        previous = ~0usize;
+        break;
+      }
+      if (branch.step[i] == '+') previous++;
+    }
+    // A non-matching subject makes a sibling scan unnecessary. Preserve
+    // specificity for enclosing :is() and :not() alternatives, including
+    // the parts which do not match the subject.
+    wide := subjectEl.index > 4;
+    for (row: usize = 0; row < subject && !wide; row++) wide = atRow(budget, row).index > 4;
+    if (wide) {
+      tail := compound(branch.pieces[count - 1], subjectEl, subject == 0, depth, logical, budget);
+      if (!tail.valid) return invalid();
+      if (!tail.matched) {
+        dummy: Element = {};
+        budget.row = 0;
+        for (i: usize = 0; i + 1 < count; i++) {
+          part := compound(branch.pieces[i], &dummy, true, depth, false, budget);
+          if (!part.valid) return invalid();
+          add(&mut tail.specificity, part.specificity);
+        }
+        return tail;
+      }
     }
   }
-  if (count == 0 || path.len == 0) return invalid();
   ready: [32]bool = {};
   ready[0] = true;
   out: Outcome = { .valid = true };
-  for (row: usize = 0; row < path.len; row++) {
+  for (row := firstRow; row <= subject; row++) {
+    budget.row = row;
+    el := row == subject ? subjectEl :
+      row < budget.path.len ? &budget.path[row] : &budget.relative[row - budget.path.len];
+    if (branch.sideways && (budget.shadowHost == 0 || el.node != budget.shadowHost)) {
+      for (j: usize = 1; j < count; j++) {
+        if (lateral(branch.step[j])) ready[j] = false;
+      }
+      start := el.index > previous ? el.index - previous : 0;
+      if (scopedSiblings(el, budget) && start != 0 && previous != 0) {
+        // Bound an adjacent run by visible predecessors only.
+        start = el.index;
+        todo := previous;
+        while (start > 0 && todo > 0) {
+          start--;
+          if (el.siblings[start].containingHost == budget.shadowHost) todo--;
+          else {
+            if (budget.remaining == 0) return invalid();
+            budget.remaining--;
+          }
+        }
+      }
+      for (k := start; k < el.index; k++) {
+        if (budget.remaining == 0) return invalid();
+        budget.remaining--;
+        if (el.siblings[k].containingHost != budget.shadowHost) continue;
+        candidate := el.siblings[k];
+        candidate.siblings = el.siblings;
+        candidate.index = k;
+        for (next := count - 1; next > 0; next--) {
+          if (!lateral(branch.step[next])) continue;
+          matched := false;
+          if (ready[next - 1]) {
+            sub := compound(branch.pieces[next - 1], &candidate, false, depth, false, budget);
+            if (!sub.valid || sub.generated) return invalid();
+            matched = sub.matched;
+          }
+          if (branch.step[next] == '+' || matched) ready[next] = matched;
+        }
+      }
+    }
     j := count;
     while (j > 0) {
       j--;
       matched := false;
-      if (row == 0 || ready[j]) {
-        sub := compound(pieces[j], &path[row], row == 0, 0);
-        if (!sub.valid) return invalid();
-        if (row == 0) add(&mut out.specificity, sub.specificity);
+      if (row == firstRow || (ready[j] && (j + 1 < count || row == subject))
+        || (recording(budget) && j != 0 && lateral(branch.step[j]) && (row == subject || j + 1 < count))) {
+        hidden := budget.hideTrace;
+        if (j + 1 == count && row != subject) budget.hideTrace = true;
+        sub := compound(branch.pieces[j], el, row == 0, depth, logical && j + 1 == count, budget);
+        if (recording(budget) && sub.matched && j != 0 && lateral(branch.step[j])) note(budget, flags.READS_SIBLINGS);
+        budget.hideTrace = hidden;
+        if (!sub.valid || (sub.generated && j + 1 != count)) return invalid();
+        if (j + 1 == count) out.generated = sub.generated;
+        if (j + 1 == count && row == subject) out.hostEligible = sub.hostEligible;
+        if (row == firstRow) add(&mut out.specificity, sub.specificity);
         matched = ready[j] && sub.matched;
       }
       if (j + 1 == count) out.matched = matched;
-      else if (child[j + 1] || matched) ready[j + 1] = matched;
+      else if (branch.step[j + 1] == '>' || matched) ready[j + 1] = matched;
     }
   }
   return out;
 }
 
-// Highest specificity among the matching branches of a selector list.
-pub fn matches(selectors: str, path: &[Element]) -> Option<Specificity> {
-  i: usize = 0;
+pub enum MatchError { MatchLimit, InvalidSelector, InvalidPath, NestingLimit }
+
+pub struct MatchContext<'a> {
+  pub namespaces: &'a [NamespaceBinding],
+  pub shadowHost: usize,
+  pub remainingSteps: usize,
+  pub maxDepth: usize,
+  pub target: PseudoTarget,
+  pub states: str,
+}
+
+// Most paths omit sibling lists. Check four zero indices at a time
+// and fall back to the full bounds check for nontrivial sibling sets.
+pub fn validAncestors(path: &[Element]) -> bool {
+  row: usize = 0;
+  while (path.len - row >= 4) {
+    if ((path[row].index | path[row + 1].index | path[row + 2].index | path[row + 3].index) != 0) break;
+    row += 4;
+  }
+  for (; row < path.len; row++) {
+    if (path[row].index != 0 && path[row].index >= path[row].siblings.len) return false;
+  }
+  return true;
+}
+
+// Keep one sentinel step to distinguish an exact fit from exhaustion.
+// A filtered arm still costs one step. Precomputed keys must be from this
+// selector list and the filter must describe the subject's ancestors.
+fn runMatch(selectors: str, path: &[Element], budget: &mut Work,
+  filter: &AncestorFilter, keys: &[AncestorKeys]) -> Result<Option<Specificity>, MatchError> {
+  if (path.len == 0 || !validAncestors(path)) return .Err(.InvalidPath);
   best: Specificity = {};
   any := false;
+  i: usize = 0;
+  arm: usize = 0;
   while (true) {
     start := scan.skip(selectors, i);
-    item := scan.segment(selectors, start, ',', ',', false);
-    if (!item.valid || start == item.contentEnd) return .None;
-    branch := complex(selectors[start..item.contentEnd], path);
-    if (!branch.valid) return .None;
-    if (branch.matched) {
-      any = true;
-      if (compareSpecificity(branch.specificity, best) > 0) best = branch.specificity;
+    item := scan.selectorSegment(selectors, start, ',');
+    if (!item.valid || start == item.contentEnd) return .Err(.InvalidSelector);
+    if (budget.metered) {
+      if (budget.remaining <= 1) return .Err(.MatchLimit);
+      budget.remaining--;
+    }
+    if (arm >= keys.len || keys[arm].mayMatch(filter)) {
+      branch := complex(selectors[start..item.contentEnd], path.len - 1, &path[path.len - 1], 0, false, budget);
+      if (budget.remaining == 0) return .Err(.MatchLimit);
+      if (budget.tooDeep) return .Err(.NestingLimit);
+      if (!branch.valid) return .Err(.InvalidSelector);
+      if (branch.matched && branch.generated == (budget.target != .None)) {
+        any = true;
+        retainMax(&mut best, branch.specificity);
+      }
     }
     if (item.end == selectors.len) break;
     i = item.end + 1;
+    arm++;
   }
-  if (!any) return .None;
-  return .Some(best);
+  if (!any) return .Ok(.None);
+  return .Ok(.Some(best));
+}
+
+const EMPTY_FILTER: AncestorFilter = {};
+const NO_KEYS: [1]AncestorKeys = {};
+
+impl<'a> MatchContext<'a> {
+  pub fn make(limit: usize) -> Self {
+    context: MatchContext = { .remainingSteps = limit, .maxDepth = 12 };
+    return context;
+  }
+
+  pub fn matchElementFiltered(self: &mut Self, selectors: str, path: &[Element],
+    filter: &AncestorFilter, keys: &[AncestorKeys]) -> Result<Option<Specificity>, MatchError> {
+    limit := self.remainingSteps;
+    if (limit != ~0usize) limit++;
+    work: Work = {
+      .remaining = limit, .path = path, .shadowHost = self.shadowHost, .target = self.target, .targetStates = self.states, .metered = true, .maxDepth = self.maxDepth, .namespaces = self.namespaces
+    };
+    result := runMatch(selectors, path, &mut work, filter, keys);
+    self.remainingSteps = work.remaining == 0 ? 0 : work.remaining - 1;
+    return result;
+  }
+
+  pub fn matchElementRecorded(self: &mut Self, selectors: str, path: &[Element],
+    trace: &mut MatchTrace) -> Result<Option<Specificity>, MatchError> {
+    return self.matchElementObserved(selectors, path, &EMPTY_FILTER, NO_KEYS[..0], trace);
+  }
+
+  pub fn matchElementObserved(self: &mut Self, selectors: str, path: &[Element],
+    filter: &AncestorFilter, keys: &[AncestorKeys], trace: &mut MatchTrace) -> Result<Option<Specificity>, MatchError> {
+    limit := self.remainingSteps;
+    if (limit != ~0usize) limit++;
+    records: [1]MatchTrace = { *trace };
+    work: Work = {
+      .remaining = limit, .path = path, .shadowHost = self.shadowHost, .target = self.target, .targetStates = self.states,
+      .metered = true, .maxDepth = self.maxDepth, .namespaces = self.namespaces, .trace = records
+    };
+    result := runMatch(selectors, path, &mut work, filter, keys);
+    self.remainingSteps = work.remaining == 0 ? 0 : work.remaining - 1;
+    *trace = records[0];
+    return result;
+  }
+
+  pub fn matchElement(self: &mut Self, selectors: str, path: &[Element]) -> Result<Option<Specificity>, MatchError> {
+    return self.matchElementFiltered(selectors, path, &EMPTY_FILTER, NO_KEYS[..0]);
+  }
+}
+
+// Highest specificity among the matching branches of a selector list.
+pub fn matchesTarget(selectors: str, path: &[Element], target: PseudoTarget, states: str) -> Option<Specificity> {
+  budget: Work = { .remaining = 65536, .path = path, .target = target, .targetStates = states };
+  return match runMatch(selectors, path, &mut budget, &EMPTY_FILTER, NO_KEYS[..0]) {
+    .Ok(found) => found, .Err(_) => .None,
+  };
+}
+
+// Match one or two plain compounds without building the general combinator
+// table. Unknown syntax falls through to the full parser. The subject is
+// tested first so a miss never needs to visit its ancestors.
+fn simpleCompound(s: str, el: &Element) -> Outcome {
+  if (s.len == 0 || scan.digit(s[0])) return invalid();
+  out: Outcome = { .valid = true, .matched = true };
+  i: usize = 0;
+  if (s[0] == '*') i++;
+  else {
+    i = scan.nameEnd(s, 0);
+    if (i > 0) {
+      out.specificity.types = 1;
+      out.matched = eq(s[..i], el.tag);
+    }
+  }
+  while (i < s.len) {
+    marker := s[i++];
+    if (marker != '#' && marker != '.' && marker != ':') return invalid();
+    end := scan.nameEnd(s, i);
+    if (end == i || scan.digit(s[i])) return invalid();
+    if (marker == '#') {
+      out.specificity.ids++;
+      if (!text.eq(s[i..end], el.id)) out.matched = false;
+    } else if (marker == ':') {
+      name := s[i..end];
+      if (stateMask(name) == 0) return invalid();
+      out.specificity.classes++;
+      if (!contains(el.states, name, true)) out.matched = false;
+    } else {
+      out.specificity.classes++;
+      if (!contains(el.classes, s[i..end], false)) out.matched = false;
+    }
+    i = end;
+  }
+  return out;
+}
+
+// A nested rule can depend on the specificity of a parent that failed
+// to match its own subject. In that case visit one left compound even
+// after a miss, without needlessly walking the entire ancestor chain.
+fn simpleBranch(s: str, path: &[Element], nested: bool) -> Outcome {
+  n := path.len - 1;
+  end := compoundEnd(s, 0);
+  if (end == s.len) return simpleCompound(s, &path[n]);
+  if (end == 0 || (!scan.space(s[end]) && s[end] != '>')) return invalid();
+  for (k: usize = 0; k < end; k++) { if (s[k] == ',') return invalid(); }
+  next := scan.skip(s, end);
+  child := next < s.len && s[next] == '>';
+  if (child) next = scan.skip(s, next + 1);
+  out := simpleCompound(s[next..], &path[n]);
+  if (!out.valid || (!nested && !out.matched)) return out;
+  if (nested && n == 0) {
+    parent := simpleCompound(s[..end], &path[n]);
+    if (!parent.valid) return invalid();
+    add(&mut out.specificity, parent.specificity);
+  }
+  for (j := n; j > 0; j--) {
+    parent := simpleCompound(s[..end], &path[j - 1]);
+    if (!parent.valid) return invalid();
+    if (j == n) add(&mut out.specificity, parent.specificity);
+    if (parent.matched && (!nested || path[j - 1].containingHost == 0)) return out;
+    if (child || !out.matched) break;
+  }
+  out.matched = false;
+  return out;
+}
+
+fn simpleSelector(s: str, path: &[Element]) -> Outcome {
+  if (path.len == 0 || path.len >= 65535 || s.len == 0) return invalid();
+  if (!validAncestors(path)) return invalid();
+  return simpleBranch(s, path, false);
+}
+
+pub fn matches(selectors: str, path: &[Element]) -> Option<Specificity> {
+  if (path.len != 0 && path[path.len - 1].containingHost != 0) return .None;
+  simple := simpleSelector(selectors, path);
+  if (simple.valid) {
+    if (simple.matched) return .Some(simple.specificity);
+    return .None;
+  }
+  return matchesTarget(selectors, path, .None, "");
+}
+
+// A nested selector references the whole parent list, as if wrapped in :is().
+// Store each list once. Resolving anchors against the candidate path avoids
+// materializing the Cartesian product of comma-separated selectors.
+pub struct ScopeRule<'a> {
+  pub start: str<'a>, pub limit: str<'a>,
+  pub root: usize, pub level: usize,
+  pub outer: usize, pub outerLevel: usize,
+  pub relativeLimit: bool,
+}
+
+pub struct Nesting<'a> {
+  pub target: PseudoTarget,
+  pub targetStates: str,
+  pub current: ScopeRule<'a>,
+  nestedStart: bool,
+  heads: [24]str<'a>,
+  greatest: [24]Specificity,
+}
+
+pub struct NestedMatch {
+  pub generated: bool, pub retry: bool, pub scopeDepth: usize,
+  pub valid: bool,
+  pub matched: bool,
+  pub specificity: Specificity,
+}
+
+fn anchors(s: str) -> usize {
+  i: usize = 0;
+  while (i < s.len && s[i] == '&') i++;
+  j := s.len;
+  while (j > i && s[j - 1] == '&') j--;
+  return i + (s.len - j);
+}
+
+fn withoutAnchor(s: str) -> str {
+  i: usize = 0;
+  while (i < s.len && s[i] == '&') i++;
+  j := s.len;
+  while (j > i && s[j - 1] == '&') j--;
+  if (i == j) return "*";
+  if (i != 0 && s[i] != '.' && s[i] != '#' && s[i] != ':' && s[i] != '[') return "";
+  return s[i..j];
+}
+
+// An explicit scope reference replaces the implicit descendant anchor.
+// Attribute strings, comments and escaped colons do not introduce one.
+pub fn scopeReference(s: str) -> bool {
+  for (i: usize = 0; i < s.len; i++) {
+    if (s[i] == 92) { i++; continue; }
+    if (s[i] == '/' && i + 1 < s.len && s[i + 1] == '*') {
+      i = scan.skip(s, i) - 1;
+      continue;
+    }
+    if (s[i] == '[') {
+      part := scan.selectorSegment(s, i + 1, ']');
+      if (!part.valid) return false;
+      i = part.end;
+      continue;
+    }
+    if (s[i] == '&') return true;
+    if (s[i] == ':' && i + 6 <= s.len && eq(s[i + 1..i + 6], "scope") && scan.nameEnd(s, i + 1) == i + 6) return true;
+  }
+  return false;
+}
+
+fn nestedSplit<'a>(s: str<'a>, b: &mut Branch<'a>, nested: bool, scoped: bool) -> bool {
+  if (!split(s, b, nested)) return false;
+  explicit := false;
+  for (i: usize = 0; i < b.count; i++) {
+    if (anchors(b.pieces[i]) > 0) explicit = true;
+  }
+  if (!nested) return !explicit;
+  if ((scoped || explicit) && b.step[0] == 0) {
+    // Test the implicit descendant boundary in place. This avoids
+    // walking all the way back to the scope root for a simple subject.
+    b.scoped = scoped && !explicit && !scopeReference(s);
+    return true;
+  }
+  if (b.count == 32) return false;
+  for (i := b.count; i > 0; i--) {
+    b.pieces[i] = b.pieces[i - 1];
+    b.step[i] = b.step[i - 1];
+  }
+  b.pieces[0] = "&";
+  b.step[0] = 0;
+  b.count++;
+  return true;
+}
+
+impl<'a> Nesting<'a> {
+  fn parentMatches(self: &Self, level: usize, path: &[Element], el: &Element, work: &mut Work) -> bool {
+    if (self.current.root != 0 && level + 1 == self.current.level) {
+      return self.current.root == path.len && el.index == path[path.len - 1].index && el.node == path[path.len - 1].node;
+    }
+    s := self.heads[level];
+    i: usize = 0;
+    while (i < s.len && work.remaining > 0) {
+      start := scan.skip(s, i);
+      part := scan.selectorSegment(s, start, ',');
+      b: Branch = {};
+      if (!nestedSplit(s[start..part.contentEnd], &mut b, level != 0, self.current.root != 0 && self.current.level == level)) return false;
+      // A nesting selector refers to an originating element. Never
+      // reinterpret a generated pseudo-element as a DOM ancestor.
+      target := work.target;
+      work.target = .None;
+      matched := self.test(level, &b, b.count - 1, path, el, work);
+      work.target = target;
+      if (matched) return true;
+      i = part.end + 1;
+    }
+    return false;
+  }
+
+  // The final path element may be replaced by an earlier sibling. Its
+  // ancestors stay unchanged, even across a second nesting boundary.
+  fn test(self: &Self, level: usize, b: &Branch, index: usize, path: &[Element], el: &Element, work: &mut Work) -> bool {
+    part := b.pieces[index];
+    work.row = path.len - 1;
+    check := compound(withoutAnchor(part), el, path.len == 1, 0, false, work);
+    if (!check.matched) return false;
+    if (anchors(part) > 0 && (level == 0 || !self.parentMatches(level - 1, path, el, work))) return false;
+    if (index == 0) return !b.scoped || path.len > self.current.root;
+    op := b.step[index];
+    if (lateral(op)) {
+      for (i := el.index; i > 0 && work.remaining > 0; i--) {
+        candidate := el.siblings[i - 1];
+        candidate.index = i - 1;
+        candidate.siblings = el.siblings;
+        if (self.test(level, b, index - 1, path, &candidate, work)) return true;
+        if (op == '+') break;
+      }
+    } else {
+      for (i := path.len - 1; i > 0 && work.remaining > 0; i--) {
+        if (self.test(level, b, index - 1, path[..i], &path[i - 1], work)) return true;
+        if (op == '>') break;
+      }
+    }
+    return false;
+  }
+
+  // Scope boundaries do not become nesting parents. A plain boundary
+  // depends only on the candidate, so it needs neither a branch table
+  // nor repeated validation of an already checked ancestor path.
+  pub fn boundary(self: &mut Self, level: usize, selectors: str<'a>, path: &[Element]) -> NestedMatch {
+    if (level < 24 && path.len != 0 && (level == 0 || level == self.current.level)) {
+      el := &path[path.len - 1];
+      simple := simpleCompound(selectors, el);
+      if (simple.valid) {
+        result: NestedMatch = { .valid = true, .matched = simple.matched && el.containingHost == 0 &&
+          (level == 0 || path.len > self.current.root) };
+        return result;
+      }
+    }
+    if (self.current.root == 0 || level <= self.current.level) return self.evaluate(level, selectors, path);
+    // An intervening nested style rule supplies an implicit & when a
+    // start has none. In a scoped start that & still denotes the
+    // enclosing scope root, even when the style rule itself misses.
+    previous := self.current.level;
+    self.current.level = level;
+    self.nestedStart = true;
+    result := self.evaluate(level, selectors, path);
+    self.nestedStart = false;
+    self.current.level = previous;
+    return result;
+  }
+
+  pub fn evaluate(self: &mut Self, level: usize, selectors: str<'a>, path: &[Element]) -> NestedMatch {
+    invalidMatch: NestedMatch = {};
+    if (level >= 24 || path.len == 0) return invalidMatch;
+    if (!validAncestors(path)) return invalidMatch;
+    self.heads[level] = selectors;
+    // Avoid the combinator table for common unscoped selectors.
+    if (level == 0 && self.target == .None && self.current.root == 0 && selectors.len != 0) {
+      subject := &path[path.len - 1];
+      plain := simpleBranch(selectors, path, true);
+      if (plain.valid) {
+        self.greatest[level] = plain.specificity;
+        result: NestedMatch = { .valid = true, .matched = plain.matched && subject.containingHost == 0 };
+        if (result.matched) result.specificity = plain.specificity;
+        return result;
+      }
+    }
+    greatest: Specificity = {};
+    result: NestedMatch = { .valid = true };
+    list := false;
+    work: Work = { .remaining = 65536, .path = path, .target = self.target, .targetStates = self.targetStates, .scope = self.current.root };
+    dummy: Element = {};
+    i: usize = 0;
+    while (i <= selectors.len) {
+      start := scan.skip(selectors, i);
+      part := scan.selectorSegment(selectors, start, ',');
+      b: Branch = {};
+      if (part.end < selectors.len) list = true;
+      if (!part.valid || !nestedSplit(selectors[start..part.contentEnd], &mut b, level != 0, self.current.root != 0 && self.current.level == level && !self.nestedStart)) return invalidMatch;
+      spec: Specificity = {};
+      generated := false;
+      for (j: usize = 0; j < b.count; j++) {
+        piece := b.pieces[j];
+        check := compound(withoutAnchor(piece), &dummy, false, 0, false, &mut work);
+        if (!check.valid || (check.generated && j + 1 != b.count)) return invalidMatch;
+        generated = check.generated;
+        add(&mut spec, check.specificity);
+        count := anchors(piece);
+        for (k: usize = 0; k < count; k++) {
+          if (work.remaining == 0) return invalidMatch;
+          work.remaining--;
+          if (level != self.current.level || self.current.root == 0) add(&mut spec, self.greatest[level - 1]);
+        }
+      }
+      if (generated) result.generated = true;
+      else retainMax(&mut greatest, spec);
+      if (self.current.root > 1 && (!b.scoped || b.count > 1 || path.len == self.current.root))
+        result.retry = true;
+      if (generated == (self.target != .None) && self.test(level, &b, b.count - 1, path, &path[path.len - 1], &mut work)) {
+        result.matched = true;
+        retainMax(&mut result.specificity, spec);
+      }
+      if (work.remaining == 0) return invalidMatch;
+      i = part.end + 1;
+    }
+    self.greatest[level] = greatest;
+    if (result.matched && !list) result.retry = false;
+    return result;
+  }
+}
+
+// A sibling never supplies a required ancestor name. An ancestor of a
+// sibling, on the other hand, is an ancestor of the subject as well.
+fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys) {
+  if (depth > 8 || keys.count == 4) return;
+  start := scan.skip(s, 0);
+  arm := scan.selectorSegment(s, start, ',');
+  if (!arm.valid || arm.end != s.len || start >= arm.contentEnd) return;
+  b: Branch = {};
+  if (!split(s[start..arm.contentEnd], &mut b, false)) return;
+  for (j := b.count; j > 0 && keys.count < 4; j--) {
+    required := j == b.count ? above : !lateral(b.step[j]);
+    part := b.pieces[j - 1];
+    // Escapes need decoding before hashing. Omit this compound instead
+    // of rejecting a potentially matching escaped identifier.
+    if let .Some(_) = text.findStr(part, "\\", 0) { continue; }
+    at := scan.nameEnd(part, 0);
+    if (at < part.len && part[at] == '|') continue;
+    if (required && at > 0) keys.add(ancestors.key(NameKind.Element, part[..at]));
+    if (part[0] == '*') at++;
+    while (at < part.len && keys.count < 4) {
+      marker := part[at++];
+      if (marker == '[') {
+        attr := scan.segment(part, at, ']', ']', false);
+        if (!attr.valid || attr.end == part.len) return;
+        at = attr.end + 1;
+        continue;
+      }
+      end := scan.nameEnd(part, at);
+      if (end == at) break;
+      name := part[at..end];
+      at = end;
+      if (required && marker == '.') keys.add(ancestors.key(NameKind.Class, name));
+      if (required && marker == '#') keys.add(ancestors.key(NameKind.Id, name));
+      if (marker == ':' && at < part.len && part[at] == '(') {
+        args := scan.segment(part, at + 1, ')', ')', false);
+        if (!args.valid || args.end == part.len) return;
+        if (eq(name, "is") || eq(name, "where")) {
+          requiredNames(part[at + 1..args.contentEnd], required, depth + 1, keys);
+        }
+        at = args.end + 1;
+      }
+    }
+  }
+}
+
+pub fn ancestorKeys(selector: str) -> AncestorKeys {
+  keys := AncestorKeys.none();
+  requiredNames(selector, false, 0, &mut keys);
+  return keys;
+}
+
+// Collect a separate set per alternative into caller storage. None means
+// malformed grouping or insufficient space. Discard any partial results.
+pub fn collectArmAncestors(selector: str, out: &mut [AncestorKeys]) -> Option<usize> {
+  pos: usize = 0;
+  count: usize = 0;
+  while (true) {
+    start := scan.skip(selector, pos);
+    arm := scan.segment(selector, start, ',', ',', false);
+    if (!arm.valid || start >= arm.contentEnd || count == out.len) return .None;
+    out[count++] = ancestorKeys(selector[start..arm.contentEnd]);
+    if (arm.end == selector.len) break;
+    pos = arm.end + 1;
+  }
+  return .Some(count);
 }

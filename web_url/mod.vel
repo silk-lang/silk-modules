@@ -1,0 +1,639 @@
+// WHATWG URL parsing shared by SilkJS and SVG. Ported from
+// lib/svg/modules/src/url.silk and silkjs URL operations at f87d615.
+import std.text.utf8
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq, startsWith, findByte, rfindByte }
+import std.text.idna
+import std.net.address { IpAddress }
+import std.uri.percent
+
+import std.collections.hashmap { HashMap }
+import std.text.unicode
+
+pub enum UrlError { InvalidUrl, InvalidPercentEncoding, InputLimit, OutOfMemory }
+
+const MAX_INPUT: usize = 16777216;
+const MAX_OUTPUT: usize = 50331648;
+const ABSENT: usize = @cast<usize>(-1);
+
+fn asciiDomain(s: str) -> bool {
+  for (i: usize = 0; i < s.len; i++) if (s[i] >= 128) return false;
+  return true;
+}
+
+// URL resources distinguish malformed hosts from limits on UTS #46
+// processing. DNS length restrictions are intentionally disabled.
+pub fn domainToAscii(a: AllocRef, input: str) -> Result<ByteBuf,UrlError> {
+  if (input.len > 65536) return .Err(.InputLimit);
+  if (input.len > 2896) {
+    // Combining marks must move past preceding higher classes. Punycode
+    // revisits a label twice per distinct non-ASCII scalar. Preflight the
+    // potentially expensive inputs before entering the Unicode routines.
+    seen := HashMap<u32,bool>.new(a);
+    classes: [256]usize = {};
+    pos: usize = 0;
+    label: usize = 0;
+    work: usize = 0;
+    scalars: usize = 0;
+    marks := false;
+    while (pos < input.len) {
+      step := match utf8.decode(input,pos) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidUrl); } };
+      pos = step.nextPos;
+      if (step.cp == 173) continue;
+      if (++scalars > 16384) return .Err(.InputLimit);
+      c := unicode.canonicalCombiningClass(step.cp);
+      if (c == 0) {
+        if (marks) {
+          for (i: usize = 1; i < 256; i++) classes[i] = 0;
+          marks = false;
+        }
+      } else {
+        for (i := @cast<usize>(c) + 1; i < 256; i++) work += classes[i];
+        classes[c]++;
+        marks = true;
+      }
+      if (step.cp == '.') {
+        work += 2*label*seen.len();
+        seen.clear();
+        label = 0;
+      } else {
+        label++;
+        if (step.cp >= 128) {
+          match seen.insert(step.cp,true) {
+            .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+          };
+        }
+      }
+      if (work + 2*label*seen.len() > 16777216) return .Err(.InputLimit);
+    }
+  }
+  return match idna.toAscii(a,input,idna.Options.lenient()) {
+    .Ok(v) => .Ok(v),
+    .Err(e) => {
+      if (e == .LimitExceeded) return .Err(.InputLimit);
+      if (e == .OutOfMemory) return .Err(.OutOfMemory);
+      return .Err(.InvalidUrl);
+    },
+  };
+}
+
+pub fn at(s: str, c: u8, from: usize) -> usize {
+  return match findByte(s, c, from) { .Some(i) => i, .None => s.len };
+}
+
+pub fn lower(a: AllocRef, s: str) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.withCapacity(a, s.len);
+  for (i: usize = 0; i < s.len; i++) {
+    c := s[i];
+    try out.push(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  return .Ok(out);
+}
+
+pub fn decode(a: AllocRef, s: str, form: bool) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.withCapacity(a, s.len);
+  for (i: usize = 0; i < s.len; i++) {
+    if (s[i] == 37) {
+      if let .Some(c) = percent.escapeValue(s, i) {
+        try out.push(c);
+        i += 2;
+        continue;
+      }
+    }
+    try out.push(form && s[i] == 43 ? 32 : s[i]);
+  }
+  return .Ok(out);
+}
+
+pub fn domain(a: AllocRef, input: str, unicode: bool) -> Result<ByteBuf, AllocError> {
+  // ASCII labels without ACE prefixes need neither normalization nor
+  // punycode. Reject forbidden URL host bytes before invoking IDNA.
+  ascii := true;
+  for (i: usize = 0; i < input.len; i++) {
+    c := input[i];
+    if (c <= 32 || c == 127 || c == '#' || c == '%' || c == '/' || c == ':' ||
+      c == '<' || c == '>' || c == '?' || c == '@' || (c >= 91 && c <= 94) || c == '|') return .Ok(ByteBuf.new(a));
+    if (c >= 128 || (unicode && (i == 0 || input[i - 1] == '.') && i + 4 <= input.len && (c | 32) == 'x' &&
+      (input[i + 1] | 32) == 'n' && input[i + 2] == '-' && input[i + 3] == '-')) ascii = false;
+  }
+  if (ascii) return lower(a, input);
+  if (unicode) {
+    if let .Ok(name) = idna.toUnicode(a, input, idna.Options.lenient()) { return .Ok(name); }
+  } else {
+    if let .Ok(name) = idna.toAscii(a, input, idna.Options.lenient()) { return .Ok(name); }
+  }
+  return .Ok(ByteBuf.new(a));
+}
+
+// Escaped dots at a path boundary participate in dot-segment removal.
+fn dots(part: str) -> usize {
+  count: usize = 0;
+  for (i: usize = 0; i < part.len; i++) {
+    if (part[i] == '%' && i + 2 < part.len && part[i + 1] == '2' && (part[i + 2] | 32) == 'e') i += 2;
+    else if (part[i] != '.') return 0;
+    if (++count > 2) return 0;
+  }
+  return count;
+}
+
+fn letter(c: u8) -> bool { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
+
+pub fn digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
+
+fn radixPart(s: str) -> Option<u64> {
+  if (s.len == 0) return .None;
+  value: u64 = 0;
+  radix: u64 = 10;
+  start: usize = 0;
+  if (s.len >= 2 && s[0] == '0') {
+    if ((s[1] | 32) == 'x') {
+      radix = 16;
+      start = 2;
+    }
+    else {
+      radix = 8;
+      start = 1;
+    }
+  }
+  for (i := start; i < s.len; i++) {
+    c := s[i];
+    n: u64 = 16;
+    if (digit(c)) n = @cast<u64>(c - '0');
+    else if ((c | 32) >= 'a' && (c | 32) <= 'f') n = @cast<u64>((c | 32) - 'a' + 10);
+    if (n >= radix) return .None;
+    if (value <= 0xffffffffu32) value = value * radix + n;
+  }
+  return .Some(value);
+}
+
+// The last IPv4 part may cover several bytes. Earlier parts are octets.
+// A numeric last label commits the parser to IPv4 even on invalid input.
+fn numericHost(name: &mut ByteBuf) -> Result<bool, AllocError> {
+  s := name.asStr();
+  end := s.len;
+  if (end > 0 && s[end - 1] == '.') end--;
+  if (end == 0) return .Ok(true);
+  if (!digit(s[end - 1]) && !((s[end - 1] | 32) >= 'a' && (s[end - 1] | 32) <= 'f') && (s[end - 1] | 32) != 'x') return .Ok(true);
+  tail := end;
+  while (tail > 0 && s[tail - 1] != '.') tail--;
+  if (tail == end || !digit(s[tail])) return .Ok(true);
+  if let .None = radixPart(s[tail..end]) {
+    for (i := tail; i < end; i++) if (!digit(s[i])) return .Ok(true);
+    return .Ok(false);
+  }
+  bits: u32 = 32;
+  pos: usize = 0;
+  number: u64 = 0;
+  while (pos < end) {
+    next := at(s[..end], '.', pos);
+    n := match radixPart(s[pos..next]) { .Some(v) => v, .None => { return .Ok(false); } };
+    if (next == end) {
+      if (n >= (1u64 << bits)) return .Ok(false);
+      number |= n;
+      break;
+    }
+    if (n > 255 || bits <= 8) return .Ok(false);
+    bits -= 8;
+    number |= n << bits;
+    pos = next + 1;
+  }
+  name.clear();
+  for (i: u32 = 0; i < 4; i++) {
+    if (i > 0) try name.push('.');
+    try name.pushU64((number >> (24 - i * 8)) & 255);
+  }
+  return .Ok(true);
+}
+
+fn drive(s: str) -> bool {
+  return s.len >= 2 && letter(s[0]) && (s[1] == ':' || s[1] == '|') && (s.len == 2 || s[2] == '/');
+}
+
+pub fn schemeEnd(s: str) -> usize {
+  if (s.len == 0 || !letter(s[0])) return 0;
+  for (i: usize = 1; i < s.len; i++) {
+    c := s[i];
+    if (c == ':') return i + 1;
+    if (!(letter(c) || digit(c) || c == '+' || c == '-' || c == '.')) break;
+  }
+  return 0;
+}
+
+pub enum Part : u8 { Path, User, Query, SpecialQuery, Fragment, Opaque }
+
+pub fn append(out: &mut ByteBuf, s: str, part: Part) -> Result<bool, AllocError> {
+  start: usize = 0;
+  for (i: usize = 0; i < s.len; i++) {
+    c := s[i];
+    encode := c < 32 || c >= 127;
+    if (part != .Opaque && (c == 32 || c == 34 || c == '<' || c == '>')) encode = true;
+    if (part == .Fragment && c == 96) encode = true;
+    if (part == .Query || part == .SpecialQuery) {
+      if (c == '#' || (part == .SpecialQuery && c == 39)) encode = true;
+    }
+    if (part == .Path || part == .User) {
+      if (c == '#' || c == '?' || c == '^' || c == 96 || c == '{' || c == '}') encode = true;
+      if (part == .User && (c == '/' || c == ':' || c == ';' || c == '=' || c == '@' ||
+        (c >= 91 && c <= 93) || c == '|')) encode = true;
+    }
+    if (!encode) continue;
+    if (i > start) try out.pushStr(s[start..i]);
+    try percent.appendEscape(out, c);
+    start = i + 1;
+  }
+  return out.pushStr(s[start..]);
+}
+
+// Apply a reference directly to a parsed base. The component buffers retain
+// their capacity on replacement. No combined URL needs to be reparsed.
+pub owned struct WebAddress {
+  a: AllocRef,
+  pub scheme: ByteBuf, pub host: ByteBuf, pub port: ByteBuf, pub path: ByteBuf,
+  pub username: ByteBuf, pub password: ByteBuf, pub query: ByteBuf, pub fragment: ByteBuf,
+  pub authority: bool, pub special: bool, pub file: bool, pub opaque: bool, pub hasQuery: bool, pub hasFragment: bool,
+  pub defaultPort: i32,
+  resource: bool, limited: bool,
+}
+
+impl WebAddress {
+  pub fn init(a: AllocRef) -> Self {
+    state: Self = {
+      a, ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a),
+      ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a),
+      false, false, false, false, false, false, -1, false, false
+    };
+    return state;
+  }
+
+  pub fn setScheme(self: &mut Self, s: str) {
+    self.file = eq(s, "file:");
+    self.defaultPort = eq(s, "http:") || eq(s, "ws:") ? 80 :
+      eq(s, "https:") || eq(s, "wss:") ? 443 :
+      eq(s, "ftp:") ? 21 : -1;
+    self.special = self.file || self.defaultPort >= 0;
+  }
+
+  pub fn authorityPart(self: &mut Self, text: str) -> Result<bool, AllocError> {
+    self.username.clear();
+    self.password.clear();
+    self.port.clear();
+    self.host.clear();
+    start: usize = 0;
+    if let .Some(i) = rfindByte(text, '@') {
+      if (self.file) return .Ok(false);
+      split := at(text[..i], ':', 0);
+      try append(&mut self.username, text[..split], .User);
+      if (split < i) try append(&mut self.password, text[split + 1..i], .User);
+      start = i + 1;
+    }
+    end := at(text, ':', start);
+    if (start < text.len && text[start] == '[') {
+      end = at(text, ']', start);
+      if (end == text.len) return .Ok(false);
+      addr := match IpAddress.parse(text[start + 1..end]) {
+        .Ok(v) => v, .Err(_) => { return .Ok(false); }
+      };
+      if (!addr.v6) return .Ok(false);
+      b: [46]u8 = {};
+      n := match addr.formatInto(b) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+      try self.host.push('[');
+      // inet_ntop uses a dotted tail for IPv4-mapped IPv6. URL host
+      // serialization always writes the last two groups in hexadecimal.
+      if (startsWith(@cast<str>(b[..n]),"::ffff:") && at(@cast<str>(b[..n]),'.',7) < n) {
+        try self.host.pushStr("::ffff:");
+        digits: str = "0123456789abcdef";
+        for (i: usize = 12; i < 16; i += 2) {
+          if (i > 12) try self.host.push(':');
+          word := @cast<u32>(addr.bytes[i])*256 + @cast<u32>(addr.bytes[i+1]);
+          shift: u32 = 12;
+          while (shift != 0 && (word>>shift) == 0) shift -= 4;
+          while (true) {
+            try self.host.push(digits[(word>>shift)&15]);
+            if (shift == 0) break;
+            shift -= 4;
+          }
+        }
+      } else try self.host.pushBytes(b[..n]);
+      try self.host.push(']');
+      end++;
+    } else if (start == end) {
+      if ((self.special && !self.file) || text.len > 0) return .Ok(false);
+    } else if (self.special) {
+      plain := text[start..end];
+      decoded := ByteBuf.new(self.a);
+      if (at(plain, '%', 0) < plain.len) {
+        decoded = try decode(self.a, plain, false);
+        plain = decoded.asStr();
+      }
+      name := ByteBuf.new(self.a);
+      if (self.resource && !asciiDomain(plain)) {
+        name = match domainToAscii(self.a,plain) {
+          .Ok(v) => v,
+          .Err(e) => {
+            if (e == .OutOfMemory) return .Err(.OutOfMemory);
+            self.limited = e == .InputLimit;
+            return .Ok(false);
+          },
+        };
+      } else name = try domain(self.a, plain, false);
+      if (name.len() == 0 || !(try numericHost(&mut name))) return .Ok(false);
+      for (i: usize = 0; i < name.len(); i++) {
+        c := name.asBytes()[i];
+        if (c <= 32 || c == '%' || c == '#' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@' ||
+          (c >= 91 && c <= 94) || c == '|' || c == 127) return .Ok(false);
+      }
+      if (!self.file || !name.eqStr("localhost")) self.host = name;
+    } else {
+      for (i := start; i < end; i++) {
+        c := text[i];
+        if (c == 0 || c == 32 || c == '<' || c == '>' || (c >= 91 && c <= 94) || c == '|') return .Ok(false);
+      }
+      try append(&mut self.host, text[start..end], .Opaque);
+    }
+    if (end < text.len) {
+      if (self.file || text[end] != ':') return .Ok(false);
+      if (end + 1 == text.len) return .Ok(true);
+      n: i32 = 0;
+      for (i := end + 1; i < text.len; i++) {
+        if (!digit(text[i])) return .Ok(false);
+        n = n * 10 + @cast<i32>(text[i] - '0');
+        if (n > 65535) return .Ok(false);
+      }
+      if (n != self.defaultPort) try self.port.pushU64(@cast<u64>(n));
+    }
+    return .Ok(true);
+  }
+
+  fn shorten(self: &mut Self) {
+    s := self.path.asStr();
+    if (self.file && s.len == 3 && drive(s[1..])) return;
+    if let .Some(i) = rfindByte(s, '/') { self.path.truncate(i); }
+  }
+
+  pub fn pathPart(self: &mut Self, s: str, relative: bool) -> Result<bool, AllocError> {
+    start: usize = 0;
+    if (s.len > 0 && s[0] == '/') {
+      start = 1;
+      old := self.path.asStr();
+      if (relative && self.file && old.len >= 3 && drive(old[1..]) && !drive(s[1..])) self.path.truncate(3);
+      else self.path.clear();
+    } else if (relative && !(self.file && drive(s))) self.shorten();
+    else self.path.clear();
+    if (s.len == 0 && !self.special) return .Ok(true);
+    while (true) {
+      end := at(s, '/', start);
+      part := s[start..end];
+      n := dots(part);
+      if (n == 2) self.shorten();
+      if (n == 0 || end == s.len) {
+        try self.path.push('/');
+        if (n == 0) {
+          if (self.file && self.path.len() == 1 && drive(part)) {
+            try self.path.push(part[0]);
+            try self.path.push(':');
+          } else try append(&mut self.path, part, .Path);
+        }
+      }
+      if (end == s.len) break;
+      start = end + 1;
+    }
+    return .Ok(true);
+  }
+
+  pub fn apply(self: &mut Self, raw: str) -> Result<bool, AllocError> {
+    start: usize = 0;
+    end := raw.len;
+    while (start < end && raw[start] <= 32) start++;
+    while (end > start && raw[end - 1] <= 32) end--;
+    text := raw[start..end];
+    clean := ByteBuf.new(self.a);
+    if (at(text, 9, 0) < text.len || at(text, 10, 0) < text.len || at(text, 13, 0) < text.len) {
+      for (i: usize = 0; i < text.len; i++) {
+        c := text[i];
+        if (c != 9 && c != 10 && c != 13) try clean.push(c);
+      }
+      text = clean.asStr();
+    }
+    hash := at(text, '#', 0);
+    q := at(text[..hash], '?', 0);
+    body := text[..q];
+    off := schemeEnd(body);
+    relative := off == 0;
+    if (relative && self.scheme.len() == 0) return .Ok(false);
+    if (off > 0) {
+      scheme := try lower(self.a, body[..off]);
+      relative = self.special && self.scheme.eqStr(scheme.asStr());
+      self.setScheme(scheme.asStr());
+      self.scheme = scheme;
+      if (!relative) self.opaque = false;
+    }
+    if (relative && self.opaque && (text.len == 0 || text[0] != '#')) return .Ok(false);
+    rest := body[off..];
+    converted := ByteBuf.new(self.a);
+    if (self.special && at(rest, 92, 0) < rest.len) {
+      for (i: usize = 0; i < rest.len; i++) try converted.push(rest[i] == 92 ? '/' : rest[i]);
+      rest = converted.asStr();
+    }
+    newHost := startsWith(rest, "//") || (!relative && self.special && !self.file);
+    if (!relative || newHost) {
+      self.host.clear();
+      self.port.clear();
+      self.username.clear();
+      self.password.clear();
+      self.authority = newHost || self.file;
+    }
+    pos: usize = 0;
+    if (newHost) {
+      pos = startsWith(rest, "//") ? 2 : 0;
+      if (self.special && !self.file) while (pos < rest.len && rest[pos] == '/') pos++;
+      stop := at(rest, '/', pos);
+      if (!(self.file && drive(rest[pos..stop]))) {
+        if (!(try self.authorityPart(rest[pos..stop]))) return .Ok(false);
+        pos = stop;
+      }
+    }
+    if (!relative || rest.len != 0) {
+      self.opaque = !relative && !self.authority && (rest.len == 0 || rest[0] != '/');
+      if (self.opaque) {
+        self.path.clear();
+        try append(&mut self.path, rest, .Opaque);
+        if (rest.len > 0 && rest[rest.len - 1] == 32) {
+          self.path.truncate(self.path.len() - 1);
+          try self.path.pushStr("%20");
+        }
+      } else try self.pathPart(rest[pos..], relative && !newHost);
+      self.hasQuery = false;
+    }
+    if (q < hash) {
+      self.hasQuery = true;
+      self.query.clear();
+      try append(&mut self.query, text[q + 1..hash], self.special ? Part.SpecialQuery : Part.Query);
+    }
+    self.hasFragment = hash < text.len;
+    if (self.hasFragment) {
+      self.fragment.clear();
+      try append(&mut self.fragment, text[hash + 1..], .Fragment);
+    }
+    return .Ok(true);
+  }
+}
+
+// Ordinary URL percent decoding preserves malformed escape spellings.
+// Resource providers can require strict input instead.
+pub fn percentDecode(a: AllocRef, input: str) -> Result<ByteBuf,UrlError> {
+  if (input.len > MAX_OUTPUT) return .Err(.InputLimit);
+  for (i: usize = 0; i < input.len; i++) {
+    if (input[i] != '%') continue;
+    if (!percent.validEscape(input,i)) return .Err(.InvalidPercentEncoding);
+    i += 2;
+  }
+  return match decode(a,input,false) { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory), };
+}
+
+// All component boundaries point into the owned canonical serialization.
+pub owned struct Url {
+  data: ByteBuf,
+  schemeEnd: usize, hostStart: usize, hostEnd: usize, pathStart: usize, pathEnd: usize,
+  queryAt: usize, fragmentAt: usize, opaque: bool,
+}
+
+impl Url {
+  pub fn bytes(self: &Self) -> str { return self.data.asStr(); }
+  pub fn scheme(self: &Self) -> str { return self.data.asStr()[..self.schemeEnd]; }
+  pub fn host(self: &Self) -> str { return self.data.asStr()[self.hostStart..self.hostEnd]; }
+  pub fn path(self: &Self) -> str { return self.data.asStr()[self.pathStart..self.pathEnd]; }
+  pub fn isOpaque(self: &Self) -> bool { return self.opaque; }
+
+  pub fn port(self: &Self) -> Option<usize> {
+    if (self.hostEnd == self.pathStart) return .None;
+    n: usize = 0;
+    for (i := self.hostEnd + 1; i < self.pathStart; i++)
+      n = n * 10 + @cast<usize>(self.data.asBytes()[i] - '0');
+    return .Some(n);
+  }
+
+  pub fn withoutFragment(self: &Self) -> str {
+    return self.fragmentAt == ABSENT ? self.data.asStr() : self.data.asStr()[..self.fragmentAt];
+  }
+
+  pub fn query(self: &Self) -> Option<str> {
+    if (self.queryAt == ABSENT) return .None;
+    return .Some(self.withoutFragment()[self.queryAt + 1..]);
+  }
+
+  pub fn fragment(self: &Self) -> Option<str> {
+    if (self.fragmentAt == ABSENT) return .None;
+    return .Some(self.data.asStr()[self.fragmentAt + 1..]);
+  }
+
+  pub fn decodedPath(self: &Self, a: AllocRef) -> Result<ByteBuf,UrlError> {
+    return match decode(a,self.path(),false) { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory), };
+  }
+
+  pub fn decodedFragment(self: &Self, a: AllocRef) -> Result<Option<ByteBuf>,UrlError> {
+    fragment := match self.fragment() { .Some(v) => v, .None => { return .Ok(.None); }, };
+    return match decode(a,fragment,false) { .Ok(v) => .Ok(.Some(v)), .Err(_) => .Err(.OutOfMemory), };
+  }
+
+  fn serialize(state: &WebAddress) -> Result<Self,AllocError> {
+    out := ByteBuf.new(state.a);
+    try out.pushStr(state.scheme.asStr());
+    schemeEnd := out.len()-1;
+    if (state.authority) {
+      try out.pushStr("//");
+      if (state.username.len() != 0 || state.password.len() != 0) {
+        try out.pushStr(state.username.asStr());
+        if (state.password.len() != 0) {
+          try out.push(':');
+          try out.pushStr(state.password.asStr());
+        }
+        try out.push('@');
+      }
+    } else if (!state.opaque && startsWith(state.path.asStr(),"//")) try out.pushStr("/.");
+    hostStart := out.len();
+    try out.pushStr(state.host.asStr());
+    hostEnd := out.len();
+    if (state.port.len() != 0) {
+      try out.push(':');
+      try out.pushStr(state.port.asStr());
+    }
+    pathStart := out.len();
+    try out.pushStr(state.path.asStr());
+    pathEnd := out.len();
+    queryAt := ABSENT;
+    if (state.hasQuery) {
+      queryAt = out.len();
+      try out.push('?');
+      try out.pushStr(state.query.asStr());
+    }
+    fragmentAt := ABSENT;
+    if (state.hasFragment) {
+      fragmentAt = out.len();
+      try out.push('#');
+      try out.pushStr(state.fragment.asStr());
+    }
+    result: Self = { out,schemeEnd,hostStart,hostEnd,pathStart,pathEnd,queryAt,fragmentAt,state.opaque };
+    return .Ok(result);
+  }
+
+  fn parse(a: AllocRef, base: str, input: str) -> Result<Self,UrlError> {
+    if (input.len > MAX_INPUT) return .Err(.InputLimit);
+    state := WebAddress.init(a);
+    state.resource = true;
+    if (base.len != 0) {
+      match state.apply(base) {
+        .Ok(ok) => { if (!ok) return .Err(state.limited ? UrlError.InputLimit : UrlError.InvalidUrl); },
+        .Err(_) => { return .Err(.OutOfMemory); },
+      };
+    }
+    match state.apply(input) {
+      .Ok(ok) => { if (!ok) return .Err(state.limited ? UrlError.InputLimit : UrlError.InvalidUrl); },
+      .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    result := match Self.serialize(&state) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); }, };
+    if (result.data.len() > MAX_OUTPUT) return .Err(.InputLimit);
+    return .Ok(result);
+  }
+
+  pub fn parseAbsolute(a: AllocRef, input: str) -> Result<Self,UrlError> {
+    return Self.parse(a,"",input);
+  }
+
+  pub fn resolve(self: &Self, a: AllocRef, input: str) -> Result<Self,UrlError> {
+    return Self.parse(a,self.bytes(),input);
+  }
+
+  pub fn clone(self: &Self, a: AllocRef) -> Result<Self,AllocError> {
+    result: Self = { try ByteBuf.fromStr(a,self.bytes()),self.schemeEnd,self.hostStart,self.hostEnd,
+      self.pathStart,self.pathEnd,self.queryAt,self.fragmentAt,self.opaque };
+    return .Ok(result);
+  }
+
+  // Host paths are bytes. Reject NULs and dot segments before escaping.
+  pub fn fromFilePath(a: AllocRef, path: str) -> Result<Self,UrlError> {
+    if (path.len > MAX_INPUT) return .Err(.InputLimit);
+    if (path.len == 0 || path[0] != '/') return .Err(.InvalidUrl);
+    start: usize = 1;
+    for (i: usize = 1; i <= path.len; i++) {
+      if (i == path.len || path[i] == '/') {
+        if (eq(path[start..i],".") || eq(path[start..i],"..")) return .Err(.InvalidUrl);
+        start = i+1;
+      } else if (path[i] == 0) return .Err(.InvalidUrl);
+    }
+    out := match ByteBuf.fromStr(a,"file://") { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); }, };
+    for (i: usize = 0; i < path.len; i++) {
+      c := path[i];
+      escaped := c <= 32 || c >= 123 || c == 34 || c == 35 || c == 37 || c == 60 ||
+        c == 62 || c == 63 || c == 92 || c == 94 || c == 96;
+      match (escaped ? percent.appendEscape(&mut out,c) : out.push(c)) {
+        .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+      };
+    }
+    end := out.len();
+    if (end > MAX_OUTPUT) return .Err(.InputLimit);
+    result: Self = { out,4,7,7,7,end,ABSENT,ABSENT,false };
+    return .Ok(result);
+  }
+}

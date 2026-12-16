@@ -1,0 +1,231 @@
+// Reachable stack graph for the final packed SilkJS instruction format.
+// Adapted from js_bytecode.silk. See ../LICENSE.quickjs.
+import quickjs.opcodes as op
+import quickjs.instructions as inst
+import byte_buffer { readU16, readU32 }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const JS_STACK_SIZE_MAX: i32 = 65534;
+pub enum BytecodeErrorKind : u8 {
+  None, BufferOverflow, InvalidOpcode, StackUnderflow, StackOverflow,
+  InconsistentStack, InconsistentCatch, MissingCatch, Allocation,
+}
+pub struct BytecodeError {
+  pub kind: BytecodeErrorKind,
+  pub pc: i64,
+  pub opcode: u8,
+  pub expected: i64,
+  pub actual: i64,
+  pub allocation: AllocError,
+}
+pub struct CodeFacts { pub stackSize: u16, pub writesArguments: bool }
+
+fn fault(kind: BytecodeErrorKind, pc: i64, opcode: u8, want: i64, got: i64) -> BytecodeError {
+  result: BytecodeError = {kind,pc,opcode,want,got,AllocError.InvalidLayout};
+  return result;
+}
+fn allocation(error: AllocError) -> BytecodeError {
+  result: BytecodeError = {.kind = BytecodeErrorKind.Allocation, .allocation = error};
+  return result;
+}
+
+pub fn terminator(byte: u8) -> bool {
+  return byte == op.OP_tail_call || byte == op.OP_tail_call_method ||
+    byte == op.OP_return || byte == op.OP_return_undef || byte == op.OP_return_async ||
+    byte == op.OP_throw || byte == op.OP_throw_error || byte == op.OP_ret;
+}
+pub fn jump(byte: u8) -> bool {
+  return byte == op.OP_goto || byte == op.OP_goto8 || byte == op.OP_goto16;
+}
+pub fn keepBranch(byte: u8) -> bool {
+  return byte == op.OP_if_true_keep8 || byte == op.OP_if_false_keep8 || byte == op.OP_if_not_nullish_keep8;
+}
+pub fn nullBranch(byte: u8) -> bool {
+  return byte >= op.OP_if_nullish8 && byte <= op.OP_if_not_null8;
+}
+pub fn conditional(byte: u8) -> bool {
+  return byte == op.OP_if_true || byte == op.OP_if_false || byte == op.OP_if_true8 ||
+    byte == op.OP_if_false8 || keepBranch(byte) || nullBranch(byte);
+}
+pub fn withBranch(byte: u8) -> bool {
+  return byte >= op.OP_with_get_var && byte <= op.OP_with_get_ref;
+}
+pub fn withDelta(byte: u8) -> i32 {
+  if (byte == op.OP_with_put_var) return -1;
+  if (byte == op.OP_with_make_ref || byte == op.OP_with_get_ref) return 2;
+  return 1;
+}
+
+// All relative displacements start at the operand itself. The caller
+// checks instruction size before asking for the destination.
+pub fn branchTarget(code: &[u8], pc: usize) -> i64 {
+  byte := code[pc];
+  origin := pc+1;
+  if (byte == op.OP_goto16) return @cast<i64>(origin) + @cast<i64>(@cast<i16>(readU16(code,origin)));
+  if (byte == op.OP_goto8 || byte == op.OP_if_true8 || byte == op.OP_if_false8 ||
+      keepBranch(byte) || nullBranch(byte)) {
+    if (byte == op.OP_if_not_nullish_keep8) origin += 2;
+    else if (keepBranch(byte) || nullBranch(byte)) origin++;
+    return @cast<i64>(origin) + @cast<i64>(@cast<i8>(code[origin]));
+  }
+  if (withBranch(byte)) origin += 4;
+  return @cast<i64>(origin) + @cast<i64>(@cast<i32>(readU32(code,origin)));
+}
+
+// Packed entry [epoch:16 | enclosing catch PC plus one:32 | depth:16].
+// A new function just advances the epoch, except once per 65535 runs.
+pub owned struct StackScratch {
+  entries: Vec<u64>,
+  pending: Vec<usize>,
+  epoch: u64,
+  maximum: i32,
+  size: usize,
+}
+
+fn parent(word: u64) -> i64 { return @cast<i64>(@cast<u32>(word >> 16))-1; }
+
+impl StackScratch {
+  pub fn new(a: AllocRef) -> Self {
+    scratch: StackScratch = { .entries = Vec<u64>.new(a), .pending = Vec<usize>.new(a) };
+    return scratch;
+  }
+  fn reach(self: &mut Self, pc: i64, byte: u8, level: i32, handler: i64, enqueue: bool) -> Result<bool,BytecodeError> {
+    if (pc < 0 || pc >= @cast<i64>(self.size)) return .Err(fault(.BufferOverflow,pc,byte,@cast<i64>(self.size),pc));
+    if (level > JS_STACK_SIZE_MAX) return .Err(fault(.StackOverflow,pc,byte,JS_STACK_SIZE_MAX,level));
+    if (level < 0) return .Err(fault(.StackUnderflow,pc,byte,0,level));
+    if (level > self.maximum) self.maximum = level;
+    at := @cast<usize>(pc);
+    entry := self.entries.asSlice()[at];
+    if ((entry >> 48) == self.epoch) {
+      if (@cast<i32>(@cast<u16>(entry)) != level) return .Err(fault(.InconsistentStack,pc,byte,@cast<u16>(entry),level));
+      if (parent(entry) != handler) return .Err(fault(.InconsistentCatch,pc,byte,parent(entry),handler));
+      return .Ok(false);
+    }
+    self.entries.asMutSlice()[at] = (self.epoch << 48) | (@cast<u64>(handler+1) << 16) | @cast<u64>(level);
+    if (enqueue) {
+      if let .Err(e) = self.pending.push(at) { return .Err(allocation(e)); }
+    }
+    return .Ok(true);
+  }
+
+  pub fn analyze(self: &mut Self, code: &[u8]) -> Result<CodeFacts,BytecodeError> {
+    if (code.len >= 0xffffffffu32) return .Err(allocation(.Overflow));
+    self.pending.clear();
+    self.size = code.len;
+    self.maximum = 0;
+    self.epoch++;
+    if (self.epoch > 65535) { self.entries.clear(); self.epoch = 1; }
+    if (code.len > self.entries.len()) {
+      if let .Err(e) = self.entries.pushRepeated(0,code.len-self.entries.len()) { return .Err(allocation(e)); }
+    }
+    try self.reach(0,0,0,-1,true);
+    writes := false;
+    effects := op.effects();
+    epoch := self.epoch << 48;
+    while (self.pending.len() != 0) {
+      pc := match self.pending.pop() { .Some(v) => v, .None => { break; }, };
+      entry := self.entries.asSlice()[pc];
+      level := @cast<i32>(@cast<u16>(entry));
+      handler := parent(entry);
+      prefix := entry & 0xffffffffffff0000u64;
+      while (true) {
+        byte := code[pc];
+        offset := @cast<usize>(byte)*4;
+        next := @cast<i64>(pc)+effects[offset];
+        extra := @cast<i32>(effects[offset+3]);
+        slow := extra == inst.ANALYZE_SLOW;
+        // The fallthrough path has no control-flow or aliasing effects.
+        // Keep its catch chain and epoch in the same word across steps.
+        if (!slow) {
+          if (next >= @cast<i64>(code.len))
+            return .Err(fault(.BufferOverflow,next == @cast<i64>(code.len) ? next : @cast<i64>(pc),byte,@cast<i64>(code.len),next));
+          pops := @cast<i32>(effects[offset+1]);
+          if (level < pops) return .Err(fault(.StackUnderflow,@cast<i64>(pc),byte,pops,level));
+          level += @cast<i32>(effects[offset+2])-pops;
+          peak := level+extra;
+          if (peak > self.maximum) {
+            if (peak > JS_STACK_SIZE_MAX)
+              return .Err(fault(.StackOverflow,@cast<i64>(pc),byte,JS_STACK_SIZE_MAX,level > JS_STACK_SIZE_MAX ? level : peak));
+            self.maximum = peak;
+          }
+          pc = @cast<usize>(next);
+          expected := prefix | @cast<u64>(level);
+          old := self.entries.asSlice()[pc];
+          if ((old >> 48) != self.epoch) {
+            self.entries.asMutSlice()[pc] = expected;
+            continue;
+          }
+          if (old != expected) try self.reach(next,byte,level,handler,false);
+          break;
+        }
+        if ((byte == 0 || inst.freedByExtended(byte) ||
+            (byte == op.OP_extended && (pc+1 >= code.len || !inst.movedToExtended(code[pc+1])))))
+          return .Err(fault(.InvalidOpcode,@cast<i64>(pc),byte,0,byte));
+        if (next > @cast<i64>(code.len))
+          return .Err(fault(.BufferOverflow,@cast<i64>(pc),byte,@cast<i64>(code.len),next));
+        pops := @cast<i32>(effects[offset+1]);
+        pushes := @cast<i32>(effects[offset+2]);
+        extra = byte == op.OP_step_arg8 ? 1 : 0;
+        if (byte == op.OP_extended) {
+          moved := inst.opcodeInfo(code[pc+1],false);
+          pops = moved.pops;
+          pushes = moved.pushes;
+        } else {
+          fmt := inst.opcodeInfo(byte,true).format;
+          if (fmt == op.OP_FMT_npop || fmt == op.OP_FMT_npop_u16) pops += readU16(code,pc+1);
+          else if (fmt == op.OP_FMT_npopx) pops += @cast<i32>(byte)-op.OP_call0;
+        }
+        if (level < pops) return .Err(fault(.StackUnderflow,@cast<i64>(pc),byte,pops,level));
+        level += pushes-pops;
+        peak := level+extra;
+        if (peak > JS_STACK_SIZE_MAX)
+          return .Err(fault(.StackOverflow,@cast<i64>(pc),byte,JS_STACK_SIZE_MAX,level > JS_STACK_SIZE_MAX ? level : peak));
+        if (peak > self.maximum) self.maximum = peak;
+        if (byte == op.OP_put_arg || byte == op.OP_set_arg || byte == op.OP_step_arg8 ||
+            byte == op.OP_special_object || byte == op.OP_eval || byte == op.OP_apply_eval ||
+            (byte >= op.OP_with_get_var && byte <= op.OP_make_var_ref)) writes = true;
+        if (terminator(byte)) break;
+        if (jump(byte)) {
+          next = branchTarget(code,pc);
+        } else if (conditional(byte) || byte == op.OP_gosub || withBranch(byte)) {
+          taken := level;
+          if (keepBranch(byte) || byte == op.OP_gosub) taken++;
+          else if (withBranch(byte)) taken += withDelta(byte);
+          try self.reach(branchTarget(code,pc),byte,taken,handler,true);
+        } else if (byte == op.OP_catch || byte == op.OP_for_of_start || byte == op.OP_for_await_of_start) {
+          if (byte != op.OP_for_of_start) try self.reach(branchTarget(code,pc),byte,level,handler,true);
+          handler = @cast<i64>(pc);
+        } else if (byte == op.OP_nip_catch || byte == op.OP_drop || byte == op.OP_nip ||
+                   byte == op.OP_nip1 || byte == op.OP_iterator_close) {
+          if (handler < 0) {
+            if (byte == op.OP_nip_catch) return .Err(fault(.MissingCatch,@cast<i64>(pc),byte,0,handler));
+          } else {
+            state := self.entries.asSlice()[@cast<usize>(handler)];
+            prior := @cast<i32>(@cast<u16>(state)) + (code[@cast<usize>(handler)] == op.OP_catch ? 0 : 1);
+            removed := level;
+            if (byte == op.OP_nip || byte == op.OP_nip1) removed--;
+            if (byte == op.OP_iterator_close) removed += 2;
+            if (byte == op.OP_nip_catch) { level = prior+1; handler = parent(state); }
+            else if (removed == prior) handler = parent(state);
+          }
+        }
+        if (!(try self.reach(next,byte,level,handler,false))) break;
+        pc = @cast<usize>(next);
+        prefix = epoch | (@cast<u64>(handler+1) << 16);
+      }
+    }
+    result: CodeFacts = {@cast<u16>(self.maximum),writes};
+    return .Ok(result);
+  }
+}
+
+pub fn analyze(a: AllocRef, code: &[u8]) -> Result<CodeFacts,BytecodeError> {
+  scratch := StackScratch.new(a);
+  return scratch.analyze(code);
+}
+pub fn computeStackSize(a: AllocRef, code: &[u8]) -> Result<u16,BytecodeError> {
+  facts := try analyze(a,code);
+  return .Ok(facts.stackSize);
+}

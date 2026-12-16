@@ -1,0 +1,347 @@
+// Preserve the spelling of paths supplied through list and configuration
+// files. In particular, ../ components participate in exclusion identity.
+import std.mem { AllocRef, AllocError, Ordering, swap }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.collections.slice
+import std.text { eq, trimAscii, startsWith, endsWith, parseI64, findByte, rfindByte, findStr }
+import std.fs
+import std.io
+
+pub fn find(s: str, token: str, at: usize) -> usize {
+  return match findStr(s, token, at) { .Some(i) => i, .None => s.len, };
+}
+pub fn parent(path: str) -> str {
+  return match rfindByte(path, 47) { .Some(i) => path[..(i == 0 ? 1 : i)], .None => "", };
+}
+pub fn join(a: AllocRef, dir: str, name: str) -> Result<ByteBuf, AllocError> {
+  if (dir.len == 0 || startsWith(name, "/")) return ByteBuf.fromStr(a, name);
+  out := try ByteBuf.fromStr(a, dir);
+  if (!endsWith(dir, "/")) try out.push(47);
+  try out.pushStr(name);
+  return .Ok(out);
+}
+pub fn contains(items: &Vec<ByteBuf>, name: str) -> bool {
+  for (i: usize = 0; i < items.len(); i++) if (eq(items.asSlice()[i].asStr(), name)) return true;
+  return false;
+}
+fn digit(c: u8) -> bool { return c >= 48 && c <= 57; }
+// Compare arbitrarily long digit sequences without truncation or overflow.
+// Distinct filenames with equal numeric values use an exact byte tie break.
+pub fn compare(left: &ByteBuf, right: &ByteBuf) -> Ordering {
+  a := left.asStr();
+  b := right.asStr();
+  i: usize = 0;
+  j: usize = 0;
+  while (i < a.len && j < b.len) {
+    if (digit(a[i]) && digit(b[j])) {
+      while (i < a.len && a[i] == 48) i++;
+      while (j < b.len && b[j] == 48) j++;
+      p := i;
+      q := j;
+      while (i < a.len && digit(a[i])) i++;
+      while (j < b.len && digit(b[j])) j++;
+      if (i - p != j - q) return i - p < j - q ? .Less : .Greater;
+      while (p < i) {
+        if (a[p] != b[q]) return a[p] < b[q] ? .Less : .Greater;
+        p++;
+        q++;
+      }
+    } else {
+      if (a[i] != b[j]) return a[i] < b[j] ? .Less : .Greater;
+      i++;
+      j++;
+    }
+  }
+  if (i < a.len) return .Greater;
+  if (j < b.len) return .Less;
+  return slice.compareBytes(left, right);
+}
+fn unique(list: &mut Vec<ByteBuf>) {
+  entries := list.asMutSlice();
+  slice.sortBy<ByteBuf>(entries, compare);
+  kept: usize = 0;
+  for (i: usize = 0; i < entries.len; i++) {
+    if (kept > 0 && eq(entries[kept - 1].asStr(), entries[i].asStr())) continue;
+    if (kept != i) unsafe { swap<ByteBuf>(&mut *(entries.ptr + kept), &mut *(entries.ptr + i)); }
+    kept++;
+  }
+  list.truncate(kept);
+}
+
+pub enum Mode { Default, PreferStrict, Sloppy, Strict, Both }
+pub owned struct Options {
+  pub tests: Vec<ByteBuf>, pub excludes: Vec<ByteBuf>, pub dirs: Vec<ByteBuf>,
+  pub enabled: Vec<ByteBuf>, pub disabled: Vec<ByteBuf>, pub blocked: Vec<ByteBuf>,
+  pub harness: ByteBuf, pub errors: ByteBuf, pub report: ByteBuf,
+  pub mode: Mode, pub modern: bool, pub skipAsync: bool, pub skipModule: bool,
+  pub verbose: bool, pub update: bool, pub onlyErrors: bool, pub compact: bool,
+  pub timings: bool, pub prepared: bool, pub moduleMode: bool, pub noBlock: bool,
+  pub countFeatures: bool, pub single: bool, pub progress: i32, pub threads: i32,
+  pub slow: i32, pub memory: i32, pub start: i32, pub stop: i32, pub excluded: usize,
+}
+
+fn words(a: AllocRef, list: &mut Vec<ByteBuf>, s: str) -> Result<bool, AllocError> {
+  i: usize = 0;
+  while (i < s.len) {
+    if (s[i] <= 32 || s[i] == 44) {
+      i++;
+      continue;
+    }
+    at := i;
+    while (i < s.len && s[i] > 32 && s[i] != 44) i++;
+    try list.push(try ByteBuf.fromStr(a, s[at..i]));
+  }
+  return .Ok(true);
+}
+pub fn line<'a>(s: str<'a>, at: &mut usize) -> str<'a> {
+  start := *at;
+  while (*at < s.len && *at - start < 1023) {
+    c := s[*at];
+    (*at)++;
+    if (c == 10) break;
+  }
+  part := s[start..*at];
+  return trimAscii(part[..find(part, "\0", 0)]);
+}
+pub fn fileError(path: str) {
+  io.eprint("run-test262: ");
+  io.eprint(path);
+  io.eprintln(": No such file or directory");
+}
+fn addPath(o: &mut Options, name: ByteBuf, exclude: bool) -> Result<bool, AllocError> {
+  if (!exclude) return o.tests.push(name);
+  if (endsWith(name.asStr(), "/")) return o.dirs.push(name);
+  return o.excludes.push(name);
+}
+fn loadList(a: AllocRef, o: &mut Options, file: str, exclude: bool) -> Result<i32, AllocError> {
+  bytes := match fs.readFile(a, file) { .Ok(v) => v, .Err(_) => {
+    fileError(file);
+    return .Ok(1);
+  }, };
+  at: usize = 0;
+  while (at < bytes.len()) {
+    s := line(bytes.asStr(), &mut at);
+    if (s.len != 0 && s[0] != 35 && s[0] != 59) try addPath(o, try join(a, parent(file), s), exclude);
+  }
+  return .Ok(0);
+}
+fn walk(a: AllocRef, list: &mut Vec<ByteBuf>, path: str, parents: &mut Vec<fs.FileMeta>) -> Result<bool, AllocError> {
+  stat := match fs.stat(a, path) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
+  if (stat.isFile && endsWith(path, ".js") && !endsWith(path, "_FIXTURE.js")) return list.push(try ByteBuf.fromStr(a, path));
+  if (!stat.isDir) return .Ok(false);
+  for (i: usize = 0; i < parents.len(); i++) {
+    meta := parents.asSlice()[i];
+    if (meta.dev == stat.dev && meta.ino == stat.ino) return .Ok(false);
+  }
+  names := match fs.listDir(a, path) { .Ok(v) => v, .Err(_) => { return .Ok(false); }, };
+  try parents.push(stat);
+  for (i: usize = 0; i < names.len(); i++) {
+    child := try join(a, path, names.asSlice()[i].asStr());
+    try walk(a, list, child.asStr(), parents);
+  }
+  _ := parents.pop();
+  return .Ok(true);
+}
+fn enumerate(a: AllocRef, o: &mut Options, path: str) -> Result<bool, AllocError> {
+  parents := Vec<fs.FileMeta>.new(a);
+  return walk(a, &mut o.tests, path, &mut parents);
+}
+fn diagnostic(a: AllocRef, path: str, n: usize, text: str) -> Result<bool, AllocError> {
+  out := try ByteBuf.fromStr(a, path);
+  try out.push(58);
+  try out.pushU64(n);
+  try out.pushStr(": ");
+  try out.pushStr(text);
+  io.print(out.asStr());
+  return .Ok(true);
+}
+
+fn configure(a: AllocRef, o: &mut Options, file: str, ignore: bool) -> Result<i32, AllocError> {
+  bytes := match fs.readFile(a, file) { .Ok(v) => v, .Err(_) => {
+    fileError(file);
+    return .Ok(1);
+  }, };
+  dir := parent(file);
+  at: usize = 0;
+  n: usize = 0;
+  section: str = "";
+  while (at < bytes.len()) {
+    s := line(bytes.asStr(), &mut at);
+    n++;
+    if (s.len == 0 || s[0] == 35 || s[0] == 59) continue;
+    if (s[0] == 91) {
+      section = s[1..find(s, "]", 1)];
+      continue;
+    }
+    cut := find(s, "=", 0);
+    key := s[..cut];
+    value := cut == s.len ? "" : trimAscii(s[cut + 1..]);
+    yes := eq(value, "yes");
+    if (eq(section, "config")) {
+      if (cut == s.len) {
+        try diagnostic(a, file, n, "syntax error\n");
+        continue;
+      }
+      if (eq(key, "style")) o.modern = eq(value, "new");
+      else if (eq(key, "testdir")) {
+        if (ignore) {
+          try diagnostic(a, file, n, "ignoring ");
+          io.println(s);
+        }
+        else {
+          path := try join(a, dir, value);
+          try enumerate(a, o, path.asStr());
+        }
+      } else if (eq(key, "harnessdir")) o.harness = try join(a, dir, value);
+      else if (eq(key, "harnessexclude")) try words(a, &mut o.blocked, value);
+      else if (eq(key, "features")) try words(a, &mut o.enabled, value);
+      else if (eq(key, "skip-features")) try words(a, &mut o.disabled, value);
+      else if (eq(key, "mode")) {
+        if (eq(value, "default") || eq(value, "default-nostrict")) o.mode = .Default;
+        else if (eq(value, "default-strict")) o.mode = .PreferStrict;
+        else if (eq(value, "nostrict")) o.mode = .Sloppy;
+        else if (eq(value, "strict")) o.mode = .Strict;
+        else if (eq(value, "all") || eq(value, "both")) o.mode = .Both;
+        else {
+          io.eprint("run-test262: unknown test mode: ");
+          io.eprintln(value);
+          return .Ok(2);
+        }
+      } else if (eq(key, "strict") || eq(key, "nostrict")) {
+        if (eq(value, "skip") || eq(value, "no")) o.mode = eq(key, "strict") ? .Sloppy : .Strict;
+      } else if (eq(key, "async")) o.skipAsync = !yes;
+      else if (eq(key, "module")) o.skipModule = !yes;
+      else if (eq(key, "verbose")) o.verbose = yes;
+      else if (eq(key, "errorfile")) o.errors = try join(a, dir, value);
+      else if (eq(key, "reportfile")) o.report = try join(a, dir, value);
+      else if (eq(key, "excludefile")) {
+        path := try join(a, dir, value);
+        status := try loadList(a, o, path.asStr(), true);
+        if (status != 0) return .Ok(status);
+      } else try addPath(o, try join(a, dir, key), true);
+    } else if (eq(section, "features")) {
+      if (yes || cut == s.len) try words(a, &mut o.enabled, key);
+      else try words(a, &mut o.disabled, key);
+    } else if (eq(section, "tests") || eq(section, "exclude")) try addPath(o, try join(a, dir, key), eq(section, "exclude"));
+  }
+  return .Ok(0);
+}
+
+pub fn options(a: AllocRef) -> Options {
+  o: Options = {
+    .tests = Vec<ByteBuf>.new(a), .excludes = Vec<ByteBuf>.new(a), .dirs = Vec<ByteBuf>.new(a),
+    .enabled = Vec<ByteBuf>.new(a), .disabled = Vec<ByteBuf>.new(a), .blocked = Vec<ByteBuf>.new(a),
+    .harness = ByteBuf.new(a), .report = ByteBuf.new(a), .errors = ByteBuf.new(a), .stop = -1, .progress = -1
+  };
+  return o;
+}
+fn argument(s: str) -> bool {
+  return s.len == 2 && s[0] == 45 && find("cdexrDTj", s[1..], 0) < 8;
+}
+fn number(s: str) -> i32 { return match parseI64(s) { .Some(n) => @cast<i32>(n), .None => 0, }; }
+fn help() -> i32 {
+  io.print("run-test262 version 2026-06-04\nusage: run-test262 [options] {-f file ... | [dir_list] [index range]}\n-h             help\n-a             run tests in strict and nostrict modes\n-m             print memory usage summary\n-n             use new style harness\n-N             run test prepared by test262-harness+eshost\n-s             run tests in strict mode, skip @nostrict tests\n-E             only run tests from the error file\n-C             use compact progress indicator\n-q             no progress indicator\n-t             show timings\n-u             update error file\n-v             verbose: output error messages\n-D duration    display tests taking more than 'duration' ms\n-T threads     number of parallel threads\n-c file        read configuration from 'file'\n-d dir         run all test files in directory tree 'dir'\n-e file        load the known errors from 'file'\n-f file        execute single test from 'file'\n-r file        set the report file name (default=none)\n-x file        exclude tests listed in 'file'\n--no-can-block set [[CanBlock]] to false (Atomics.wait will throw)\n");
+  return 1;
+}
+pub fn parse(a: AllocRef, o: &mut Options, args: &[str]) -> Result<i32, AllocError> {
+  ignore := false;
+  for (i: usize = 1; i < args.len && startsWith(args[i], "-"); i++) {
+    if (eq(args[i], "-f") || eq(args[i], "-d")) ignore = true;
+    if (argument(args[i]) || eq(args[i], "-f")) i++;
+  }
+  at: usize = 1;
+  while (at < args.len && startsWith(args[at], "-")) {
+    s := args[at++];
+    if (eq(s, "-h")) return .Ok(help());
+    if (eq(s, "-a")) o.mode = .Both;
+    else if (eq(s, "-s")) o.mode = .Strict;
+    else if (eq(s, "-n")) o.modern = true;
+    else if (eq(s, "-m")) o.memory++;
+    else if (eq(s, "-t")) o.timings = true;
+    else if (eq(s, "-v")) o.verbose = true;
+    else if (eq(s, "-q")) o.progress = 0;
+    else if (eq(s, "-C")) {
+      o.progress = 1;
+      o.compact = true;
+    }
+    else if (eq(s, "-u")) o.update = true;
+    else if (eq(s, "-E")) o.onlyErrors = true;
+    else if (eq(s, "-f")) o.single = true;
+    else if (eq(s, "-N") || eq(s, "--test262-harness")) o.prepared = true;
+    else if (eq(s, "--module")) o.moduleMode = true;
+    else if (eq(s, "--no-can-block")) o.noBlock = true;
+    else if (eq(s, "--count_skipped_features")) o.countFeatures = true;
+    else {
+      if (!argument(s)) {
+        io.eprint("run-test262: unknown option: ");
+        io.eprintln(s);
+        return .Ok(1);
+      }
+      if (at == args.len) {
+        io.eprint("run-test262: missing argument for option ");
+        io.eprintln(s);
+        return .Ok(2);
+      }
+      value := args[at++];
+      status := 0;
+      if (eq(s, "-c")) status = try configure(a, o, value, ignore);
+      else if (eq(s, "-d")) try enumerate(a, o, value);
+      else if (eq(s, "-e")) o.errors = try ByteBuf.fromStr(a, value);
+      else if (eq(s, "-x")) status = try loadList(a, o, value, true);
+      else if (eq(s, "-r")) o.report = try ByteBuf.fromStr(a, value);
+      else if (eq(s, "-D")) o.slow = number(value);
+      else o.threads = number(value);
+      if (status != 0) return .Ok(status);
+    }
+  }
+  if (at >= args.len && (o.tests.len() == 0 || o.single || o.prepared)) return .Ok(help());
+  if (o.single || o.prepared) {
+    o.tests.clear();
+    while (at < args.len) {
+      try o.tests.push(try ByteBuf.fromStr(a, args[at++]));
+      if (o.prepared) break;
+    }
+    return .Ok(0);
+  }
+  if (at < args.len && (args[at].len == 0 || !digit(args[at][0]))) {
+    status := try loadList(a, o, args[at++], false);
+    if (status != 0) return .Ok(status);
+  }
+  if (at < args.len) o.start = number(args[at++]);
+  if (at < args.len) o.stop = number(args[at]);
+  return .Ok(0);
+}
+pub fn prepare(a: AllocRef, o: &mut Options, known: str) -> Result<bool, AllocError> {
+  if (o.single || o.prepared) return .Ok(true);
+  if (o.onlyErrors && o.errors.len() != 0) {
+    o.tests.clear();
+    i: usize = 0;
+    while (i < known.len) {
+      s := line(known, &mut i);
+      p := find(s, ".js:", 0);
+      if (p < s.len) try o.tests.push(try ByteBuf.fromStr(a, s[..p + 3]));
+    }
+  }
+  kept: usize = 0;
+  tests := o.tests.asMutSlice();
+  for (i: usize = 0; i < tests.len; i++) {
+    skip := false;
+    for (j: usize = 0; j < o.dirs.len(); j++) {
+      if (startsWith(tests[i].asStr(), o.dirs.asSlice()[j].asStr())) {
+        skip = true;
+        break;
+      }
+    }
+    if (skip) {
+      o.excluded++;
+      continue;
+    }
+    if (i != kept) unsafe { swap<ByteBuf>(&mut *(tests.ptr + kept), &mut *(tests.ptr + i)); }
+    kept++;
+  }
+  o.tests.truncate(kept);
+  unique(&mut o.tests);
+  unique(&mut o.excludes);
+  return .Ok(true);
+}

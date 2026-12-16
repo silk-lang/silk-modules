@@ -1,0 +1,269 @@
+import svg.compressed { compressed, decompressBounded, CompressionError }
+// Embedded raster images. Local document references are handled by the
+// renderer. Neither this decoder nor the renderer follows external links.
+import codec
+import codec.icc
+import codec.jpeg as jpeg
+import codec.jpeg_decode as jpg
+import graphics.geometry as g { Rect, Transform }
+import graphics.color { over }
+import graphics.math as m
+import svg.xml { get }
+import svg.shapes { typedAspectRatio, TypedAspectRatio }
+import svg.used_images as used { NaturalSize }
+import css.values { Metrics }
+import svg.style { Style, length }
+import svg.numeric { Cursor }
+import svg.layer { Space }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import svg.data_url
+import std.text { eqIgnoreAsciiCase as eq, startsWith, endsWith, findByte, findStr, trimAscii }
+import std.math { floor, rem }
+
+pub fn href(attrs: str) -> str {
+  s := get(attrs, "href");
+  return trimAscii(s.len == 0 ? get(attrs, "xlink:href") : s);
+}
+
+pub fn dataBytesBounded(a: AllocRef, uri: str, remaining: &mut usize) -> Result<Vec<u8>,CompressionError> {
+  meta := match data_url.inspect(uri) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidXml); } };
+  decoded := match data_url.decode(a,&meta,*remaining) {
+    .Ok(v) => v,
+    .Err(e) => {
+      if (e == .TooLarge) return .Err(.TooLarge);
+      if (e == .OutOfMemory) return .Err(.OutOfMemory);
+      return .Err(.InvalidXml);
+    },
+  };
+  bytes := @cast<str>(decoded.asSlice());
+  if (meta.matchesMediaType("image/svg+xml") && compressed(bytes))
+    return decompressBounded(a,bytes,remaining);
+  *remaining -= decoded.len();
+  return .Ok(decoded);
+}
+
+pub fn dataBytes(a: AllocRef, uri: str) -> Option<Vec<u8>> {
+  remaining := @cast<usize>(-1);
+  return match dataBytesBounded(a,uri,&mut remaining) { .Ok(v) => .Some(v), .Err(_) => .None, };
+}
+
+pub owned struct Raster {
+  pub width: usize, pub height: usize, pub orientation: u8, pub pixels: Vec<u32>,
+};
+
+pub fn decodeRaster(a: AllocRef, data: &[u8], raw: bool, remaining: usize) -> Result<Option<Raster>,data_url.ResourceError> {
+  if (codec.sniff(data) == codec.Format.Jpeg) {
+    hdr := match jpeg.inspect(data) { .Some(v) => v, .None => { return .Ok(.None); } };
+    if (hdr.height == 0 || hdr.width == 0) return .Ok(.None);
+    if (hdr.width > remaining/hdr.height) return .Err(.TooLarge);
+    n := match jpg.scratchWords(data) { .Some(v) => v, .None => { return .Ok(.None); } };
+    buf := match Vec<i32>.zeroed(a, n) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    px := match Vec<u32>.zeroed(a, hdr.width*hdr.height) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    if (!jpg.decode(data, px.asMutSlice(), buf.asMutSlice())) return .Ok(.None);
+    // EXIF orientation remains a presentation choice in SVG. Apply the
+    // embedded profile before the image-orientation style is evaluated.
+    if (!raw) match findStr(@cast<str>(data),"ICC_PROFILE\x00",0) {
+      .Some(_) => {
+        capacity := data.len < codec.MAX_PROFILE_BYTES ? data.len : codec.MAX_PROFILE_BYTES;
+        bytes := match Vec<u8>.zeroed(a,capacity) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+        size := match jpeg.readProfile(data,bytes.asMutSlice()) { .Some(v) => v, .None => { return .Ok(.None); } };
+        match icc.fromProfile(bytes.asSlice()[..size]) {
+          .Some(t) => { icc.apply(&t,px.asMutSlice()); }, .None => {},
+        }
+      }, .None => {},
+    }
+    img: Raster = { hdr.width, hdr.height, hdr.orientation, px };
+    return .Ok(.Some(img));
+  }
+  info := match codec.inspect(data) { .Some(v) => v, .None => { return .Ok(.None); } };
+  if (info.pixelCount > remaining) return .Err(.TooLarge);
+  scratch := match Vec<u8>.zeroed(a, info.scratchSize) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+  pixels := match Vec<u32>.zeroed(a, info.pixelCount) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+  if (raw) {
+    if (!codec.decode(data,pixels.asMutSlice(),scratch.asMutSlice())) return .Ok(.None);
+  } else if (!icc.decodeSrgb(data,pixels.asMutSlice(),scratch.asMutSlice())) return .Ok(.None);
+  result: Raster = { info.width, info.height, 1, pixels };
+  return .Ok(.Some(result));
+}
+
+fn rasterWith(a: AllocRef, data: &[u8], raw: bool) -> Option<Raster> {
+  return match decodeRaster(a,data,raw,67108864) { .Ok(v) => v, .Err(_) => .None };
+}
+
+pub fn raster(a: AllocRef, data: &[u8]) -> Option<Raster> {
+  return rasterWith(a,data,false);
+}
+
+pub fn degrees(s: str) -> f64 {
+  c := Cursor.new(s);
+  v := match c.number() { .Some(n) => n, .None => { return 0.0; } };
+  unit := s[c.at..];
+  if (eq(unit, "deg")) return rem(v, 360.0);
+  if (eq(unit, "turn")) return rem(v, 1.0)*360.0;
+  if (eq(unit, "rad")) return rem(v, 2.0*m.PI)*(180.0/m.PI);
+  if (eq(unit, "grad")) return rem(v, 400.0)*0.9;
+  return 0.0;
+}
+
+pub fn orientation(s: str, original: u8) -> u8 {
+  if (s.len == 0 || eq(s, "from-image") || eq(s, "initial")) return original;
+  if (eq(s, "none")) return 1;
+  angle := s;
+  if (startsWith(s, "flip")) angle = trimAscii(s[4..]);
+  else if (endsWith(s, "flip")) angle = trimAscii(s[..s.len-4]);
+  flip := angle.len != s.len;
+  deg := degrees(angle);
+  if (startsWith(angle, "calc(") && endsWith(angle, ")")) {
+    expr := trimAscii(angle[5..angle.len-1]);
+    match findStr(expr, " - ", 0) {
+      .Some(i) => { deg = degrees(expr[..i]) - degrees(expr[i+3..]); },
+      .None => {
+        match findStr(expr, " + ", 0) {
+          .Some(i) => { deg = degrees(expr[..i]) + degrees(expr[i+3..]); }, .None => {},
+        }
+      },
+    }
+  }
+  q := @cast<usize>(floor(deg/90.0+8.5)) % 4;
+  if (q == 1) return flip ? 5 : 6;
+  if (q == 2) return flip ? 4 : 3;
+  if (q == 3) return flip ? 7 : 8;
+  return flip ? 2 : 1;
+}
+
+pub fn objectArea(space: Space, attrs: str, natural: NaturalSize) -> Rect {
+  x := length(get(attrs, "x"), space.userWidth, 0.0);
+  y := length(get(attrs, "y"), space.userHeight, 0.0);
+  width := length(get(attrs, "width"), space.userWidth, -1.0);
+  height := length(get(attrs, "height"), space.userHeight, -1.0);
+  w: Option<f64> = width >= 0.0 ? .Some(width) : .None;
+  h: Option<f64> = height >= 0.0 ? .Some(height) : .None;
+  return match used.size(w,h,natural) {
+    .Some(v) => g.rectAt(x,y,v.width,v.height), .None => g.rectAt(x,y,0,0),
+  };
+}
+
+pub fn area(space: Space, attrs: str, w: f64, h: f64) -> Rect {
+  return objectArea(space,attrs,used.natural(.Some(w),.Some(h),.None));
+}
+
+pub fn embeddedArea(space: Space, attrs: str, root: str, vb: Option<Rect>, orientationId: u8) -> Rect {
+  metrics := Metrics.viewport(space.userWidth,space.userHeight);
+  width := used.dimension(get(root,"width"),&metrics);
+  height := used.dimension(get(root,"height"),&metrics);
+  return objectArea(space,attrs,used.orientedNatural(used.natural(width,height,vb),orientationId));
+}
+
+// A virtual nearest-neighbor enlargement before bilinear sampling
+// implements CSS pixelated without allocating the enlarged raster.
+fn scaledSample(pixels: &[u32], width: usize, height: usize, x: f64, y: f64, nearest: bool, sx: usize, sy: usize) -> u32 {
+  if (nearest) return pixels[@cast<usize>(y)*width + @cast<usize>(x)];
+  u := m.max(0.0, x*@cast<f64>(sx)-0.5);
+  v := m.max(0.0, y*@cast<f64>(sy)-0.5);
+  col := @cast<usize>(u);
+  row := @cast<usize>(v);
+  next := col+1 < width*sx ? col+1 : col;
+  last := row+1 < height*sy ? row+1 : row;
+  fx := u-@cast<f64>(col);
+  fy := v-@cast<f64>(row);
+  col /= sx;
+  row /= sy;
+  next /= sx;
+  last /= sy;
+  a := pixels[row*width+col];
+  b := pixels[row*width+next];
+  c := pixels[last*width+col];
+  d := pixels[last*width+next];
+  if (a == b && a == c && a == d) return a;
+  word: u32 = 0;
+  for (k: u32 = 0; k < 32; k += 8) {
+    top := (1.0-fx)*@cast<f64>((a>>k)&255) + fx*@cast<f64>((b>>k)&255);
+    bottom := (1.0-fx)*@cast<f64>((c>>k)&255) + fx*@cast<f64>((d>>k)&255);
+    word |= @cast<u32>((1.0-fy)*top + fy*bottom + 0.5) << k;
+  }
+  return word;
+}
+
+pub fn sample(pixels: &[u32], width: usize, height: usize, x: f64, y: f64, nearest: bool) -> u32 {
+  return scaledSample(pixels, width, height, x, y, nearest, 1, 1);
+}
+
+pub fn drawRaster(a: AllocRef, attrs: str, space: Space, s: Style, fixed: Option<Rect>, out: &mut [u32], image: &Raster) -> bool;
+pub fn drawWithProfile(a: AllocRef, attrs: str, space: Space, s: Style, fixed: Option<Rect>, out: &mut [u32], profile: Option<&icc.Transform>) -> bool;
+pub fn draw(a: AllocRef, attrs: str, space: Space, s: Style, fixed: Option<Rect>, out: &mut [u32]) -> bool {
+  return drawWithProfile(a,attrs,space,s,fixed,out,.None);
+}
+
+pub fn drawWithProfile(a: AllocRef, attrs: str, space: Space, s: Style, fixed: Option<Rect>,
+    out: &mut [u32], profile: Option<&icc.Transform>) -> bool {
+  bytes := match dataBytes(a, href(attrs)) { .Some(v) => v, .None => { return true; } };
+  raw := match profile { .Some(_) => true, .None => eq(s.colorProfile,"srgb") };
+  image := match rasterWith(a, bytes.asSlice(),raw) { .Some(v) => v, .None => { return true; } };
+  match profile { .Some(t) => { icc.apply(t,image.pixels.asMutSlice()); }, .None => {} };
+  return drawRaster(a,attrs,space,s,fixed,out,&image);
+}
+
+pub fn drawRaster(a: AllocRef, attrs: str, space: Space, s: Style, fixed: Option<Rect>,
+    out: &mut [u32], image: &Raster) -> bool {
+  orientationId := orientation(s.imageOrientation, image.orientation);
+  w := image.width;
+  h := image.height;
+  rotated := Vec<u32>.new(a);
+  if (orientationId != 1) {
+    rotated = match Vec<u32>.zeroed(a, w*h) { .Ok(v) => v, .Err(_) => { return false; } };
+    if (!codec.orient(w, h, orientationId, image.pixels.asSlice(), rotated.asMutSlice())) return false;
+    if (orientationId >= 5) { w = image.height; h = image.width; }
+  }
+  rect := match fixed { .Some(r) => r, .None => area(space, attrs, @cast<f64>(w), @cast<f64>(h)) };
+  if (g.isEmptyRect(rect)) return true;
+  ratio := match typedAspectRatio(get(attrs,"preserveAspectRatio")) {
+    .Some(r) => r, .None => TypedAspectRatio.make(),
+  };
+  local := match used.fit(@cast<f64>(w),@cast<f64>(h),rect,ratio) { .Some(t) => t, .None => { return true; } };
+  inv := match g.inverse(local) { .Some(t) => t, .None => { return true; } };
+  user := match g.inverse(space.t) { .Some(t) => t, .None => { return true; } };
+  bounds := space.pixels(rect);
+  mode := s.imageRendering;
+  nearest := eq(mode, "optimizeSpeed") || eq(mode, "crisp-edges");
+  fx: usize = 1;
+  fy: usize = 1;
+  if (eq(mode, "pixelated")) {
+    scale := g.multiply(space.t, local);
+    sx := m.scaledLength(scale.xx, scale.yx);
+    sy := m.scaledLength(scale.xy, scale.yy);
+    nearest = sx >= 1.0 && sy >= 1.0 && sx == floor(sx) && sy == floor(sy);
+    if (!nearest) {
+      fx = @cast<usize>(m.max(1.0, m.min(67108864.0, floor(sx+0.5))));
+      fy = @cast<usize>(m.max(1.0, m.min(67108864.0, floor(sy+0.5))));
+    }
+  }
+  clip := trimAscii(get(attrs, "clip"));
+  if (startsWith(clip, "rect(") && endsWith(clip, ")")) {
+    c := Cursor.new(clip[5..clip.len-1]);
+    v: [4]f64 = {};
+    for (i: usize = 0; i < 4; i++) {
+      c.space();
+      v[i] = match c.number() { .Some(n) => n, .None => { break; } };
+      if (i != 3 && !c.separator(true)) break;
+      if (i == 3) {
+        rect.yMax = m.min(rect.yMax, rect.yMin+v[2]);
+        rect.xMax = m.min(rect.xMax, rect.xMin+v[1]);
+        rect.yMin += m.max(0.0,v[0]);
+        rect.xMin += m.max(0.0,v[3]);
+      }
+    }
+  }
+  pixels := orientationId == 1 ? image.pixels.asSlice() : rotated.asSlice();
+  for (y := bounds.y0; y < bounds.y1; y++) {
+    for (x := bounds.x0; x < bounds.x1; x++) {
+      p := g.mapPoint(user, g.point(@cast<f64>(x)+0.5, @cast<f64>(y)+0.5));
+      if (p.x < rect.xMin || p.y < rect.yMin || p.x >= rect.xMax || p.y >= rect.yMax) continue;
+      uv := g.mapPoint(inv, p);
+      if (!(uv.x >= 0.0 && uv.x < @cast<f64>(w) && uv.y >= 0.0 && uv.y < @cast<f64>(h))) continue;
+      at := y*space.width + x;
+      out[at] = over(scaledSample(pixels, w, h, uv.x, uv.y, nearest, fx, fy), out[at]);
+    }
+  }
+  return true;
+}

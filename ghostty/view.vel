@@ -1,0 +1,349 @@
+// Adapted from loom/modules/ghostty/src/view.silk. The host owns the PTY,
+// clipboard and frame scheduling. A view is also usable without a process.
+import ghostty_vt as vt { Terminal, Snapshot, Geometry, GhosttyError, MouseAction, MouseEvent, Autoscroll }
+import speech { Speech }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.num { f32IsFinite }
+import std.text
+
+pub const PROBE: str = "MMMMMMMMMMMMMMMMMMMM";
+pub struct Bounds { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+pub struct Options {
+  pub font: u32,
+  pub fontSize: f32,
+  pub lineHeight: f32,
+  pub foreground: u32,
+  pub background: u32,
+  pub selection: u32,
+  pub autofocus: bool,
+}
+impl Options {
+  pub fn defaults(font: u32) -> Self {
+    o: Self = { font, 14, 1.3f, 0xd4d8de, 0x14171c, 0x3a4d6b, true };
+    return o;
+  }
+}
+pub enum Outgoing {
+  Send(ByteBuf), Copy(ByteBuf), Resize(u16, u16), Title(ByteBuf),
+}
+pub enum TerminalMessage<'a> {
+  Measured(f32, f32), Laid(Bounds),
+  Pressed(f32, f32, u32, u32, u32), Moved(f32, f32, u32), Released(f32, f32, u32, u32),
+  Cancelled, Wheel(f32, f32, f32, u32), Key(str<'a>, u32), Typed(str<'a>), Pasted(str<'a>),
+  Focused, Blurred, CopySelection, SelectAll, Ticked,
+}
+
+pub enum KeyAction { Pass, Stop, Copy, Paste, Select, PageUp, PageDown, Encode }
+pub fn keyAction(key: str, mods: u32, selected: bool) -> KeyAction {
+  if (key == "Shift" || key == "Control" || key == "Alt" || key == "Meta" || key == "CapsLock") return .Pass;
+  command := (mods & 11) == 3;
+  modified := (mods & 6) != 0;
+  static if (Target.os == TargetOs.Darwin) {
+    command = (mods & 10) == 8;
+    modified = (mods & 2) != 0;
+  }
+  if (command) {
+    if (text.eqIgnoreAsciiCase(key, "c")) return selected ? KeyAction.Copy : KeyAction.Stop;
+    if (text.eqIgnoreAsciiCase(key, "v")) return .Paste;
+    if (text.eqIgnoreAsciiCase(key, "a")) return .Select;
+  }
+  if ((mods & 1) != 0 && key == "PageUp") return .PageUp;
+  if ((mods & 1) != 0 && key == "PageDown") return .PageDown;
+  if ((mods & 8) != 0) return .Pass;
+  if (modified || key == "Enter" || key == "Tab" || key == "Backspace" || key == "Escape" ||
+      key == "Delete" || key == "Insert" || key == "Home" || key == "End" ||
+      key == "PageUp" || key == "PageDown" || key == "ArrowUp" || key == "ArrowDown" ||
+      key == "ArrowLeft" || key == "ArrowRight" || (key.len >= 2 && key.len <= 3 && key[0] == 70)) return .Encode;
+  return .Pass;
+}
+
+pub fn allocated<T>(r: Result<T, AllocError>) -> Result<T, GhosttyError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(vt.error(-1)) };
+}
+fn hex(out: &mut ByteBuf, color: u32) -> Result<bool, AllocError> {
+  digits: str = "0123456789abcdef";
+  for (i: u32 = 0; i < 6; i++) try out.push(digits[(color >> (20 - i * 4)) & 15]);
+  return .Ok(true);
+}
+fn fit(available: f32, size: f32, least: u16) -> u16 {
+  n := available / size;
+  if (n < @cast<f32>(least)) return least;
+  return n > 1000 ? 1000 : @cast<u16>(n);
+}
+fn clamp(x: f32, extent: u32) -> u32 {
+  if (!(x > 0)) return 0;
+  if (x >= @cast<f32>(extent)) return extent - 1;
+  return @cast<u32>(x);
+}
+fn buttonCode(b: u32) -> u32 { return b == 0 ? 1 : b == 1 ? 3 : b == 2 ? 2 : 0; }
+
+pub owned struct TerminalView {
+  pub terminal: Terminal,
+  pub options: Options,
+  pub speech: Speech,
+  pub bounds: Bounds,
+  pub focused: bool,
+  pub cellWidth: f32,
+  pub cellHeight: f32,
+  pub error: i32,
+  pub epoch: u64,
+  pub revision: u64,
+  frame: Snapshot,
+  measured: bool,
+  pressing: u32,
+  clock: u64,
+  pointerX: f32,
+  pointerY: f32,
+  scrolling: bool,
+  rectangle: bool,
+  wheel: f32,
+  title: ByteBuf,
+  outbox: Vec<Outgoing>,
+  alloc: AllocRef,
+}
+
+impl TerminalView {
+  pub fn make(a: AllocRef, columns: u16, rows: u16, options: Options) -> Result<Self, GhosttyError> {
+    size := options.fontSize;
+    height := size * options.lineHeight;
+    if (!f32IsFinite(size) || !f32IsFinite(height) || size < 1 || size > 65535 || height < 1 || height > 65535) return .Err(vt.error(-2));
+    terminal := try Terminal.make(columns, rows);
+    colors := ByteBuf.new(a);
+    try allocated<bool>(colors.pushStr("\x1b]10;#"));
+    try allocated<bool>(hex(&mut colors, options.foreground));
+    try allocated<bool>(colors.pushStr("\x07\x1b]11;#"));
+    try allocated<bool>(hex(&mut colors, options.background));
+    try allocated<bool>(colors.push(7));
+    terminal.write(colors.asBytes());
+    frame := try terminal.snapshot();
+    view: Self = { .terminal = terminal, .frame = frame, .options = options, .alloc = a,
+      .cellWidth = @cast<f32>(@cast<u32>(size * 60 + 0.5f)) / 100, .cellHeight = @cast<f32>(@cast<u32>(height + 0.5f)),
+      .focused = options.autofocus, .epoch = 1, .revision = 1, .title = ByteBuf.new(a),
+      .outbox = Vec<Outgoing>.new(a), .speech = Speech.make(a) };
+    return .Ok(view);
+  }
+
+  pub fn feed(self: &mut Self, bytes: &[u8]) -> Result<bool, GhosttyError> {
+    self.terminal.write(bytes);
+    if (!self.terminal.alternateScreen()) try allocated<bool>(self.speech.hear(bytes));
+    return .Ok(true);
+  }
+  pub fn write(self: &mut Self, bytes: &[u8]) -> Result<bool, GhosttyError> {
+    try self.feed(bytes);
+    return self.refresh();
+  }
+  pub fn writeText(self: &mut Self, text: str) -> Result<bool, GhosttyError> { return self.write(text); }
+  pub fn refresh(self: &mut Self) -> Result<bool, GhosttyError> {
+    return match self.capture() {
+      .Ok(v) => .Ok(v), .Err(e) => { self.error = e.code; return .Err(e); },
+    };
+  }
+  fn capture(self: &mut Self) -> Result<bool, GhosttyError> {
+    buf: [4096]u8 = {};
+    while (true) {
+      count := try self.terminal.readReplies(buf);
+      if (count == 0) break;
+      try self.send(buf[..count]);
+    }
+    value := self.terminal.title();
+    if (!self.title.eqStr(value)) {
+      self.title = try allocated<ByteBuf>(ByteBuf.fromStr(self.alloc, value));
+      try allocated<bool>(self.outbox.push(Outgoing.Title(try allocated<ByteBuf>(self.title.clone(self.alloc)))));
+    }
+    self.frame = try self.terminal.snapshot();
+    self.revision++;
+    return .Ok(true);
+  }
+  fn send(self: &mut Self, bytes: &[u8]) -> Result<bool, GhosttyError> {
+    if (bytes.len == 0) return .Ok(false);
+    value := try allocated<ByteBuf>(ByteBuf.fromSlice(self.alloc, bytes));
+    return allocated<bool>(self.outbox.push(Outgoing.Send(value)));
+  }
+  pub fn take(self: &mut Self) -> Vec<Outgoing> {
+    return ops.replace<Vec<Outgoing>>(&mut self.outbox, Vec<Outgoing>.new(self.alloc));
+  }
+  pub fn pending(self: &Self) -> &[Outgoing] { return self.outbox.asSlice(); }
+  pub fn clearPending(self: &mut Self) { self.outbox.clear(); }
+  pub fn autoscrolling(self: &Self) -> bool { return self.scrolling; }
+  pub fn snapshot(self: &Self) -> &Snapshot { return &self.frame; }
+  pub fn geometry(self: &Self) -> Geometry {
+    g: Geometry = { self.frame.columns(), self.frame.rows(), @cast<u32>(self.cellWidth + 0.5f), @cast<u32>(self.cellHeight + 0.5f) };
+    return g;
+  }
+  fn reports(self: &Self, mods: u32) -> bool { return self.terminal.tracksMouse() && (mods & 1) == 0; }
+  fn report(self: &mut Self, action: MouseAction, button: u32, mods: u32, held: bool, x: f32, y: f32) -> Result<bool, GhosttyError> {
+    event: MouseEvent = { action, button, mods, held, x - self.bounds.x, y - self.bounds.y };
+    g := self.geometry();
+    buf: [64]u8 = {};
+    n := try self.terminal.encodeMouse(event, g, buf);
+    return self.send(buf[..n]);
+  }
+  fn key(self: &mut Self, name: str, mods: u32) -> Result<bool, GhosttyError> {
+    buf: [128]u8 = {};
+    count := try self.terminal.encodeKey(name, mods, buf);
+    return self.send(buf[..count]);
+  }
+  fn focus(self: &mut Self, focused: bool) -> Result<bool, GhosttyError> {
+    if (self.focused == focused) return .Ok(false);
+    self.focused = focused;
+    buf: [16]u8 = {};
+    count := try self.terminal.encodeFocus(focused, buf);
+    try self.send(buf[..count]);
+    return .Ok(true);
+  }
+  fn fitTo(self: &mut Self, b: Bounds) -> Result<bool, GhosttyError> {
+    if (!f32IsFinite(b.width) || !f32IsFinite(b.height)) return .Err(vt.error(-2));
+    self.bounds = b;
+    if (!self.measured || b.width <= 0 || b.height <= 0) return .Ok(false);
+    cols := fit(b.width, self.cellWidth, 2);
+    rows := fit(b.height, self.cellHeight, 1);
+    g := self.geometry();
+    if (@cast<u32>(cols) == g.columns && @cast<u32>(rows) == g.rows) return .Ok(false);
+    try self.terminal.resize(cols, rows, g.cellWidth, g.cellHeight);
+    try allocated<bool>(self.outbox.push(Outgoing.Resize(cols, rows)));
+    return .Ok(true);
+  }
+  fn drag(self: &mut Self, tick: bool) -> Result<bool, GhosttyError> {
+    x := self.pointerX - self.bounds.x;
+    y := self.pointerY - self.bounds.y;
+    g := self.geometry();
+    col := clamp(x / self.cellWidth, g.columns);
+    row := clamp(y / self.cellHeight, g.rows);
+    if (tick) try self.terminal.selectionTick(col, row, @cast<f64>(x), @cast<f64>(y), g, self.rectangle);
+    else try self.terminal.selectionDrag(col, row, @cast<f64>(x), @cast<f64>(y), g, self.rectangle);
+    self.scrolling = self.terminal.selectionAutoscroll() != Autoscroll.None;
+    return .Ok(true);
+  }
+  fn toLive(self: &mut Self) -> Result<bool, GhosttyError> {
+    changed := self.terminal.hasSelection() || !self.terminal.followsOutput();
+    if (self.terminal.hasSelection()) try self.terminal.clearSelection();
+    if (changed) try self.terminal.scrollToBottom();
+    return .Ok(changed);
+  }
+
+  // Input-only events do not need a new copy of every cell. Rebuild only
+  // after resizing, scrolling, selecting or explicitly refreshing output.
+  pub fn update(self: &mut Self, message: TerminalMessage) -> Result<bool, GhosttyError> {
+    changed := match self.apply(message) {
+      .Ok(v) => v, .Err(e) => { self.error = e.code; return .Err(e); },
+    };
+    if (changed) return self.refresh();
+    return .Ok(false);
+  }
+  pub fn handleKey(self: &mut Self, key: str, mods: u32) -> Result<bool, GhosttyError> {
+    match keyAction(key, mods, self.terminal.hasSelection()) {
+      .Pass | .Paste => { return .Ok(false); },
+      .Stop => {},
+      .Copy => { try self.update(.CopySelection); },
+      .Select => { try self.update(.SelectAll); },
+      .PageUp => { try self.update(.Wheel(0, 0, -400, 0)); },
+      .PageDown => { try self.update(.Wheel(0, 0, 400, 0)); },
+      .Encode => { try self.update(.Key(key, mods)); },
+    };
+    return .Ok(true);
+  }
+  fn apply(self: &mut Self, message: TerminalMessage) -> Result<bool, GhosttyError> {
+    match message {
+      .Measured(width, height) => {
+        if (width < 10 || width > 1310700 || height <= 0 || !f32IsFinite(width)) return .Ok(false);
+        self.cellWidth = width / 20;
+        self.measured = true;
+        b := self.bounds;
+        return self.fitTo(b);
+      },
+      .Laid(b) => { return self.fitTo(b); },
+      .Pressed(x, y, button, mods, clicks) => {
+        self.pointerX = x;
+        self.pointerY = y;
+        if (!self.focused) { self.epoch++; try self.focus(true); }
+        if (self.reports(mods)) {
+          code := buttonCode(button);
+          if (code != 0) { self.pressing = 2; try self.report(.Press, code, mods, true, x, y); }
+          return .Ok(false);
+        }
+        if (button != 0) return .Ok(false);
+        self.clock += clicks <= 1 ? 10000000000 : 1000000;
+        self.pressing = 1;
+        self.rectangle = (mods & 4) != 0;
+        px := x - self.bounds.x;
+        py := y - self.bounds.y;
+        col := clamp(px / self.cellWidth, self.frame.columns());
+        row := clamp(py / self.cellHeight, self.frame.rows());
+        return self.terminal.selectionPress(col, row, @cast<f64>(px), @cast<f64>(py), self.clock);
+      },
+      .Moved(x, y, mods) => {
+        self.pointerX = x;
+        self.pointerY = y;
+        if (self.pressing == 1) return self.drag(false);
+        held := self.pressing == 2;
+        if (held || self.reports(mods)) try self.report(.Motion, 0, mods, held, x, y);
+      },
+      .Released(x, y, button, mods) => {
+        mode := self.pressing;
+        self.pressing = 0;
+        self.scrolling = false;
+        if (mode == 2) try self.report(.Release, buttonCode(button), mods, false, x, y);
+        if (mode == 1) return self.terminal.selectionRelease();
+      },
+      .Cancelled => {
+        mode := self.pressing;
+        self.pressing = 0;
+        self.scrolling = false;
+        if (mode == 1) return self.terminal.selectionRelease();
+      },
+      .Wheel(x, y, delta, mods) => {
+        if (!f32IsFinite(delta)) return .Err(vt.error(-2));
+        self.wheel += delta / self.cellHeight;
+        if (self.wheel > 10000) self.wheel = 10000;
+        if (self.wheel < -10000) self.wheel = -10000;
+        count := @cast<i64>(self.wheel);
+        if (count == 0) return .Ok(false);
+        self.wheel -= @cast<f32>(count);
+        up := count < 0;
+        steps := up ? -count : count;
+        if (self.reports(mods)) {
+          for (i: i64 = 0; i < steps; i++) try self.report(.Press, up ? 4 : 5, mods, false, x, y);
+        } else if (self.terminal.alternateScreen()) {
+          for (i: i64 = 0; i < steps; i++) try self.key(up ? "ArrowUp" : "ArrowDown", 0);
+        } else return self.terminal.scroll(count);
+      },
+      .Key(key, mods) => {
+        self.speech.clear();
+        changed := try self.toLive();
+        try self.key(key, mods);
+        return .Ok(changed);
+      },
+      .Typed(value) => {
+        self.speech.clear();
+        self.epoch++;
+        changed := try self.toLive();
+        try self.send(value);
+        return .Ok(changed);
+      },
+      .Pasted(value) => {
+        self.epoch++;
+        changed := try self.toLive();
+        if (value.len > ~0usize - 16) return .Err(vt.error(-2));
+        bytes := ByteBuf.new(self.alloc);
+        try allocated<bool>(bytes.pushRepeated(0, value.len + 16));
+        n := try self.terminal.encodePaste(value, bytes.asMutBytes());
+        bytes.truncate(n);
+        if (n != 0) try allocated<bool>(self.outbox.push(Outgoing.Send(bytes)));
+        return .Ok(changed);
+      },
+      .Focused => { try self.focus(true); },
+      .Blurred => { try self.focus(false); },
+      .CopySelection => {
+        value := try self.terminal.selectedText(self.alloc);
+        if (!value.isEmpty()) try allocated<bool>(self.outbox.push(Outgoing.Copy(value)));
+      },
+      .SelectAll => { return self.terminal.selectAll(); },
+      .Ticked => { if (self.pressing == 1 && self.scrolling) return self.drag(true); },
+    };
+    return .Ok(false);
+  }
+}

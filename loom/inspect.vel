@@ -1,0 +1,550 @@
+// Adapted from loom/inspect/src/{extension,program}.silk. All commands are
+// synchronous except applying a restore, which belongs on the next turn.
+import loom.runtime { Runtime, Error }
+pub import loom.journal { Journal, Stats, Step, STEP_LIMIT, SAVE_LIMIT }
+import loom.journal { quote }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.json { JsonDoc, JsonId }
+import std.fs
+
+pub const ID: str = "silk-ui";
+pub const VERSION: str = "0.1.0";
+pub const PROGRAM_PANEL: str = "program";
+pub const DIFF_CELLS: usize = 1000000;
+
+pub enum Operation { Kept, Removed, Added }
+pub struct DiffRow<'a> {
+  pub op: Operation,
+  pub line: str<'a>,
+}
+
+pub fn lines<'a>(a: AllocRef, text: str<'a>) -> Result<Vec<str<'a>>, AllocError> {
+  out := Vec<str<'a>>.new(a);
+  start: usize = 0;
+  for (i: usize = 0; i < text.len; i++) {
+    if (text[i] != 10) continue;
+    try out.push(text[start..i]);
+    start = i + 1;
+  }
+  try out.push(text[start..]);
+  return .Ok(out);
+}
+
+pub fn row<'a>(out: &mut Vec<DiffRow<'a>>, op: Operation, line: str<'a>) -> Result<bool, AllocError> {
+  r: DiffRow<'a> = { op, line };
+  return out.push(r);
+}
+
+// Trim the shared ends, preserving the upstream tie break (remove first).
+// Rows borrow their inputs. The table stores the edit direction in a byte
+// per cell and retains only one row of LCS lengths.
+pub fn diffRows<'a>(alloc: AllocRef, before: str<'a>, after: str<'a>, out: &mut Vec<DiffRow<'a>>) -> Result<usize, AllocError> {
+  old := try lines(alloc, before);
+  newer := try lines(alloc, after);
+  a := old.asSlice();
+  b := newer.asSlice();
+  head: usize = 0;
+  tail: usize = 0;
+  while (head < a.len && head < b.len && a[head] == b[head]) head++;
+  while (tail < a.len - head && tail < b.len - head && a[a.len - tail - 1] == b[b.len - tail - 1]) tail++;
+  n := a.len - head - tail;
+  m := b.len - head - tail;
+  for (i: usize = 0; i < head; i++) try row(out, .Kept, a[i]);
+  x: usize = 0;
+  y: usize = 0;
+  changed: usize = 0;
+  if (n != 0 && m != 0 && n <= DIFF_CELLS / m) {
+    directions := try Vec<u8>.zeroed(alloc, n * m);
+    scores := try Vec<u32>.zeroed(alloc, m + 1);
+    table := directions.asMutSlice();
+    lengths := scores.asMutSlice();
+    for (i := n; i > 0; i--) {
+      diagonal: u32 = 0;
+      for (j := m; j > 0; j--) {
+        index := (i - 1) * m + j - 1;
+        down := lengths[j - 1];
+        if (a[head + i - 1] == b[head + j - 1]) lengths[j - 1] = diagonal + 1;
+        else if (down >= lengths[j]) table[index] = 1;
+        else {
+          table[index] = 2;
+          lengths[j - 1] = lengths[j];
+        }
+        diagonal = down;
+      }
+    }
+    while (x < n && y < m) {
+      direction := table[x * m + y];
+      if (direction == 0) {
+        try row(out, .Kept, a[head + x]);
+        x++;
+        y++;
+      } else if (direction == 1) {
+        try row(out, .Removed, a[head + x]);
+        changed++;
+        x++;
+      } else {
+        try row(out, .Added, b[head + y]);
+        changed++;
+        y++;
+      }
+    }
+  }
+  for (; x < n; x++) { try row(out, .Removed, a[head + x]); changed++; }
+  for (; y < m; y++) { try row(out, .Added, b[head + y]); changed++; }
+  for (i := a.len - tail; i < a.len; i++) try row(out, .Kept, a[i]);
+  return .Ok(changed);
+}
+
+pub fn integer(out: &mut ByteBuf, key: str, value: u64) -> Result<bool, AllocError> {
+  try out.push(44);
+  try quote(out, key);
+  try out.push(58);
+  return out.pushU64(value);
+}
+
+pub fn string(out: &mut ByteBuf, key: str, value: str) -> Result<bool, AllocError> {
+  try out.push(44);
+  try quote(out, key);
+  try out.push(58);
+  return quote(out, value);
+}
+
+pub fn begin(out: &mut ByteBuf, id: u64, ok: bool) -> Result<bool, AllocError> {
+  out.clear();
+  try out.pushStr("{\"id\":");
+  try out.pushU64(id);
+  return out.pushStr(ok ? ",\"ok\":true" : ",\"ok\":false");
+}
+
+pub fn failure(out: &mut ByteBuf, id: u64, error: str) -> Result<bool, AllocError> {
+  try begin(out, id, false);
+  try string(out, "error", error);
+  return out.push(125);
+}
+
+pub fn time(out: &mut ByteBuf, ns: u64) -> Result<bool, AllocError> {
+  try out.pushU64(ns / 1000000000);
+  rest := ns % 1000000000;
+  if (rest == 0) return .Ok(true);
+  try out.push(46);
+  for (scale: u64 = 100000000; scale != 0 && rest != 0; scale /= 10) {
+    try out.push(@cast<u8>(48 + rest / scale));
+    rest %= scale;
+  }
+  return .Ok(true);
+}
+
+pub fn describeStep(out: &mut ByteBuf, item: &Step) -> Result<bool, AllocError> {
+  try string(out, "cause", item.cause.asStr());
+  try string(out, "message", item.message.asStr());
+  try out.pushStr(",\"commands\":[");
+  try out.pushStr(item.commands.asStr());
+  return out.push(93);
+}
+
+pub fn counters(out: &mut ByteBuf, s: Stats) -> Result<bool, AllocError> {
+  try out.pushStr(",\"stats\":{\"renders\":");
+  try out.pushU64(s.renders);
+  try integer(out, "dispatches", s.dispatches);
+  try integer(out, "messages", s.messages);
+  try integer(out, "commands", s.commands);
+  try integer(out, "mutations", s.mutations);
+  try integer(out, "nodes", s.nodes);
+  try integer(out, "reused", s.reused);
+  return out.push(125);
+}
+
+pub fn field<'a>(doc: &'a JsonDoc, name: str) -> str<'a> {
+  return match doc.getStr(doc.root(), name) { .Some(s) => s, .None => "" };
+}
+pub fn number(doc: &JsonDoc, name: str, fallback: u64) -> u64 {
+  return match doc.getU64(doc.root(), name) { .Some(v) => v, .None => fallback };
+}
+
+pub owned struct SilkUi<A, M> {
+  alloc: AllocRef,
+  announced: u64,
+  pub allowFiles: bool,
+  pub subscribed: bool,
+  pub panelOpen: bool,
+  pub panelStarts: u64,
+  panelSeq: u64,
+  pub selected: u64,
+  shown: u64,
+  shownSelection: u64,
+  wanted: Option<JsonDoc>,
+  key: JsonId,
+  pub label: ByteBuf,
+  restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>,
+}
+
+impl<A, M> SilkUi<A, M> {
+  pub fn make(a: AllocRef, restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>) -> Self {
+    s: Self = { .alloc = a, .wanted = Option<JsonDoc>.None, .label = ByteBuf.new(a), .restore = restore };
+    return s;
+  }
+
+  pub fn wantStep(self: &mut Self, j: &Journal<A, M>, seq: u64) -> Result<bool, AllocError> {
+    index := match j.find(seq) { .Some(i) => i, .None => { return .Ok(false); } };
+    saved := j.at(index).saved.asStr();
+    if (saved.len == 0) return .Ok(false);
+    doc := match JsonDoc.parse(self.alloc, saved) { .Ok(d) => d, .Err(_) => { return .Ok(false); } };
+    label := ByteBuf.new(self.alloc);
+    try label.pushStr("return to step ");
+    try label.pushU64(seq);
+    self.label = label;
+    self.key = doc.root();
+    self.wanted = .Some(doc);
+    return .Ok(true);
+  }
+
+  pub fn wantFile(self: &mut Self, path: str) -> Result<str<'static>, AllocError> {
+    if (!self.allowFiles) return .Ok("file access is disabled");
+    bytes := match fs.readFile(self.alloc, path) { .Ok(b) => b, .Err(_) => { return .Ok("the file could not be read"); } };
+    doc := match JsonDoc.parse(self.alloc, bytes.asStr()) { .Ok(d) => d, .Err(_) => { return .Ok("the file is not JSON"); } };
+    key := match doc.get(doc.root(), "model") { .Some(k) => k, .None => { return .Ok("the file has no model"); } };
+    label := ByteBuf.new(self.alloc);
+    try label.pushStr("load ");
+    try label.pushStr(path);
+    self.label = label;
+    self.key = key;
+    self.wanted = .Some(doc);
+    return .Ok("");
+  }
+
+  pub fn apply(self: &mut Self, rt: &mut Runtime<A, M>) -> Result<bool, Error> {
+    doc := match ops.take<JsonDoc>(&mut self.wanted) { .Some(d) => d, .None => { return .Ok(false); } };
+    state := match (self.restore)(&doc, self.key, rt.model()) { .Some(v) => v, .None => { return .Ok(false); } };
+    return rt.restore(state, self.label.asStr());
+  }
+
+  pub fn topic(self: &mut Self, rt: &Runtime<A, M>, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    out.clear();
+    if (!self.subscribed) return .Ok(false);
+    j := match rt.journal() { .Some(v) => v, .None => { return .Ok(false); } };
+    if (self.announced == j.next) return .Ok(false);
+    try out.pushStr("{\"event\":\"silk-ui.message\"");
+    try integer(out, "next", j.next);
+    try out.push(125);
+    self.announced = j.next;
+    return .Ok(true);
+  }
+
+  pub fn program(self: &Self, rt: &Runtime<A, M>, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    stats: Stats = {};
+    match rt.journal() {
+      .Some(j) => {
+        try out.pushStr(",\"attached\":true");
+        try integer(out, "steps", @cast<u64>(j.len()));
+        if (j.len() != 0) {
+          try integer(out, "first", j.at(0).seq);
+          try integer(out, "last", j.next - 1);
+          try string(out, "model", j.at(j.len() - 1).model.asStr());
+        }
+        stats = j.stats;
+      },
+      .None => { try out.pushStr(",\"attached\":false,\"steps\":0"); },
+    };
+    try out.pushStr(",\"subscriptions\":[");
+    for (i: usize = 0; i < rt.subscriptionCount(); i++) {
+      if (i != 0) try out.push(44);
+      try quote(out, rt.subscriptionName(i));
+    }
+    try out.pushStr("],\"work\":[");
+    for (i: usize = 0; i < rt.requestCount(); i++) {
+      if (i != 0) try out.push(44);
+      match rt.request(i) { .Some(req) => { try quote(out, req.name); }, .None => {} };
+    }
+    try out.push(93);
+    try counters(out, stats);
+    return out.push(125);
+  }
+
+  pub fn messages(self: &Self, j: &Journal<A, M>, request: &JsonDoc, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    since := number(request, "since", 0);
+    limit := number(request, "limit", 200);
+    first := limit >= @cast<u64>(j.len()) ? 0usize : j.len() - @cast<usize>(limit);
+    while (first < j.len() && j.at(first).seq <= since) first++;
+    try out.pushStr(",\"attached\":true");
+    try integer(out, "next", j.next);
+    try out.pushStr(",\"messages\":[");
+    for (i := first; i < j.len(); i++) {
+      step := j.at(i);
+      if (i != first) try out.push(44);
+      try out.pushStr("{\"seq\":");
+      try out.pushU64(step.seq);
+      try out.pushStr(",\"time\":");
+      try time(out, step.timeNs);
+      try describeStep(out, step);
+      try out.pushStr(j.changed(i) ? ",\"changed\":true}" : ",\"changed\":false}");
+    }
+    return out.pushStr("]}");
+  }
+
+  pub fn model(self: &Self, j: &Journal<A, M>, index: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    step := j.at(index);
+    try integer(out, "seq", step.seq);
+    try describeStep(out, step);
+    try string(out, "model", step.model.asStr());
+    before := j.at(index == 0 ? 0 : index - 1).model.asStr();
+    rows := Vec<DiffRow>.new(self.alloc);
+    changed := try diffRows(self.alloc, before, step.model.asStr(), &mut rows);
+    try out.pushStr(",\"diff\":[");
+    for (i: usize = 0; i < rows.len(); i++) {
+      if (i != 0) try out.push(44);
+      r := rows.asSlice()[i];
+      try out.pushStr("{\"op\":\"");
+      try out.push(r.op == Operation.Added ? 43 : r.op == Operation.Removed ? 45 : 32);
+      try out.pushStr("\",\"line\":");
+      try quote(out, r.line);
+      try out.push(125);
+    }
+    try out.push(93);
+    try integer(out, "changed", @cast<u64>(changed));
+    return out.push(125);
+  }
+
+  pub fn serve(self: &mut Self, rt: &Runtime<A, M>, input: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    request := match JsonDoc.parse(self.alloc, input) {
+      .Ok(d) => d, .Err(_) => { return failure(out, 0, "invalid JSON"); },
+    };
+    id := number(&request, "id", 0);
+    cmd := field(&request, "cmd");
+    try begin(out, id, true);
+    if (cmd == "hello") {
+      return out.pushStr(",\"protocol\":3,\"extensions\":[{\"id\":\"silk-ui\",\"version\":\"0.1.0\",\"commands\":[\"silk-ui.program\",\"silk-ui.messages\",\"silk-ui.model\",\"silk-ui.restore\",\"silk-ui.save\"],\"topics\":[\"message\"],\"panels\":[{\"id\":\"program\",\"title\":\"Program\",\"data\":\"program\",\"topic\":\"message\",\"view\":\"view.program\"}]}]}");
+    }
+    if (cmd == "silk-ui.program") return self.program(rt, out);
+    if (cmd == "viewEvents") {
+      try integer(out, "queued", try self.panelEvents(rt, &request));
+      return out.push(125);
+    }
+    if (cmd == "subscribe" || cmd == "unsubscribe") {
+      wanted := field(&request, "topic") == "silk-ui.message";
+      view := field(&request, "topic") == "silk-ui.view.program";
+      match request.get(request.root(), "topics") {
+        .Some(topics) => {
+          for (i: usize = 0; i < request.arrayLen(topics); i++) {
+            item := match request.arrayGet(topics, i) { .Some(k) => k, .None => { continue; } };
+            if (match request.asStr(item) { .Some(s) => s == "silk-ui.view.program", .None => false }) view = true;
+            if (match request.asStr(item) { .Some(s) => s == "silk-ui.message", .None => false }) wanted = true;
+          }
+        },
+        .None => {},
+      };
+      if (!wanted && !view) return failure(out, id, "unknown topic");
+      if (wanted) {
+        self.subscribed = cmd == "subscribe";
+        self.announced = match rt.journal() { .Some(j) => j.next, .None => 0 };
+      }
+      if (view) self.openPanel(cmd == "subscribe");
+      return out.push(125);
+    }
+    j := match rt.journal() {
+      .Some(v) => v,
+      .None => {
+        if (cmd == "silk-ui.messages") return out.pushStr(",\"attached\":false,\"next\":1,\"messages\":[]}");
+        return failure(out, id, "no program is attached");
+      },
+    };
+    if (cmd == "silk-ui.messages") return self.messages(j, &request, out);
+    if (cmd == "silk-ui.model") {
+      seq := number(&request, "seq", j.next - 1);
+      index := match j.find(seq) { .Some(i) => i, .None => { return failure(out, id, "no such step"); } };
+      return self.model(j, index, out);
+    }
+    file := field(&request, "file");
+    if (cmd == "silk-ui.restore") {
+      if (file.len != 0) {
+        problem := try self.wantFile(file);
+        if (problem.len != 0) return failure(out, id, problem);
+      } else {
+        seq := match request.getU64(request.root(), "seq") {
+          .Some(v) => v, .None => { return failure(out, id, "restore takes --seq N or --file PATH"); },
+        };
+        if (!(try self.wantStep(j, seq))) return failure(out, id, "no such step, or its model was too big to keep");
+      }
+      try string(out, "restoring", self.label.asStr());
+      return out.push(125);
+    }
+    if (cmd == "silk-ui.save") {
+      if (file.len == 0) return failure(out, id, "save takes --file PATH");
+      if (!self.allowFiles) return failure(out, id, "file access is disabled");
+      step := j.at(j.len() - 1);
+      if (step.saved.isEmpty()) return failure(out, id, "no model to save yet, or it is too big to keep");
+      data := ByteBuf.new(self.alloc);
+      try data.pushStr("{\"step\":");
+      try data.pushU64(step.seq);
+      try data.pushStr(",\"model\":");
+      try data.pushStr(step.saved.asStr());
+      try data.pushStr("}\n");
+      if (match fs.writeFileAtomic(self.alloc, file, data.asBytes()) { .Ok(_) => false, .Err(_) => true }) {
+        return failure(out, id, "the file could not be written");
+      }
+      try string(out, "file", file);
+      try integer(out, "step", step.seq);
+      return out.push(125);
+    }
+    return failure(out, id, "unknown cmd");
+  }
+}
+
+// Program panel mutation batches use the same tree operations as
+// silk-ui/modules/inspect/server/src/remote.silk. The ring maps to a
+// bounded set of node IDs, independent of how long the session runs.
+pub fn panelId(seq: u64) -> u64 { return 10 + seq % @cast<u64>(STEP_LIMIT); }
+
+pub fn panelText(out: &mut ByteBuf, id: u64, value: str) -> Result<bool, AllocError> {
+  try out.pushStr("{\"op\":\"text\"");
+  try integer(out, "id", id);
+  try string(out, "value", value);
+  return out.push(125);
+}
+
+pub fn panelItem(out: &mut ByteBuf, id: u64, before: u64, value: str, action: bool) -> Result<bool, AllocError> {
+  try out.pushStr("{\"op\":\"create\"");
+  try integer(out, "id", id);
+  try out.pushStr(",\"kind\":\"text\"},");
+  try panelText(out, id, value);
+  if (action) {
+    try out.pushStr(",{\"op\":\"listeners\",\"flags\":4");
+    try integer(out, "id", id);
+    try out.pushStr("},{\"op\":\"attribute\",\"name\":\"role\",\"value\":\"button\"");
+    try integer(out, "id", id);
+    try out.push(125);
+  }
+  try out.pushStr(",{\"op\":\"insert\",\"parent\":1");
+  try integer(out, "child", id);
+  if (before != 0) try integer(out, "before", before);
+  return out.push(125);
+}
+
+impl<A, M> SilkUi<A, M> {
+  pub fn openPanel(self: &mut Self, enabled: bool) {
+    if (enabled && !self.panelOpen) self.panelStarts++;
+    if (enabled != self.panelOpen) {
+      self.shown = 0;
+      self.selected = 0;
+      self.shownSelection = 0;
+      self.panelSeq = 0;
+    }
+    self.panelOpen = enabled;
+  }
+
+  pub fn panelRunning(self: &Self) -> bool { return self.panelOpen; }
+
+  pub fn panelClick(self: &mut Self, rt: &Runtime<A, M>, target: u64) -> Result<bool, AllocError> {
+    if (!self.panelOpen || self.shown == 0) return .Ok(false);
+    j := match rt.journal() { .Some(v) => v, .None => { return .Ok(false); } };
+    if (target == 4 && self.selected != 0 && self.selected + 1 < j.next) { selection := self.selected; return self.wantStep(j, selection); }
+    if (target < 10 || target >= 210) return .Ok(false);
+    // Resolve against the last delivered view, even when the app has run
+    // ahead. An evicted row must never select a replacement with its ID.
+    last := self.shown - 1;
+    distance := (last % 200 + 210 - target) % 200;
+    if (last <= distance) return .Ok(false);
+    seq := last - distance;
+    if (match j.find(seq) { .Some(_) => false, .None => true }) return .Ok(false);
+    self.selected = self.selected == seq ? 0 : seq;
+    return .Ok(true);
+  }
+
+  // The model selection and the remote ids are local to the subscriber.
+  // A view click never goes through the application's own input queue.
+  pub fn panelEvents(self: &mut Self, rt: &Runtime<A, M>, doc: &JsonDoc) -> Result<u64, AllocError> {
+    if (!self.panelOpen || field(doc, "topic") != "silk-ui.view.program") return .Ok(0);
+    events := match doc.get(doc.root(), "events") { .Some(v) => v, .None => { return .Ok(0); } };
+    count: u64 = 0;
+    for (i: usize = 0; i < doc.arrayLen(events); i++) {
+      item := match doc.arrayGet(events, i) { .Some(v) => v, .None => { continue; } };
+      if (match doc.getStr(item, "kind") { .Some(v) => v != "click", .None => true }) continue;
+      target := match doc.getU64(item, "target") { .Some(v) => v, .None => { continue; } };
+      if (try self.panelClick(rt, target)) count++;
+    }
+    return .Ok(count);
+  }
+
+  pub fn panel(self: &mut Self, rt: &Runtime<A, M>, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    return self.panelAt(rt, 0, out);
+  }
+  pub fn panelAt(self: &mut Self, rt: &Runtime<A, M>, frame: u64, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    out.clear();
+    if (!self.panelOpen) return .Ok(false);
+    j := match rt.journal() { .Some(v) => v, .None => { return .Ok(false); } };
+    if (self.shown == j.next && self.shownSelection == self.selected) return .Ok(false);
+    first := j.next - @cast<u64>(j.len());
+    reset := self.shown < first || self.shown > j.next;
+    if (self.selected < first || self.selected >= j.next) self.selected = 0;
+    try out.pushStr("{\"event\":\"silk-ui.view.program\",\"format\":1");
+    try integer(out, "frame", frame);
+    try integer(out, "seq", self.panelSeq + 1);
+    try out.pushStr(",\"reset\":");
+    try out.pushStr(reset ? "true" : "false");
+    try out.pushStr(",\"mutations\":[");
+    summary := ByteBuf.new(self.alloc);
+    try summary.pushStr("Program · ");
+    try summary.pushU64(j.stats.renders);
+    try summary.pushStr(" renders · ");
+    try summary.pushU64(j.stats.messages);
+    try summary.pushStr(" steps");
+    for (i: usize = 0; i < rt.subscriptionCount(); i++) {
+      try summary.pushStr(" · ");
+      try summary.pushStr(rt.subscriptionName(i));
+    }
+    if (reset) {
+      try out.pushStr("{\"op\":\"create\",\"id\":1,\"kind\":\"box\"},{\"op\":\"openRoot\",\"root\":1,\"node\":1},");
+      try panelItem(out, 2, 0, summary.asStr(), false);
+      try out.push(44);
+      try panelItem(out, 3, 0, "", false);
+      try out.push(44);
+      try panelItem(out, 4, 0, "", true);
+    } else {
+      try panelText(out, 2, summary.asStr());
+    }
+    if (self.selected != 0 || self.shownSelection != 0) {
+      summary.clear();
+      if (self.selected != 0) {
+        index := @cast<usize>(self.selected - first);
+        item := j.at(index);
+        try summary.pushStr(item.cause.asStr());
+        try summary.pushStr(" · ");
+        try summary.pushStr(item.message.asStr());
+        if (!item.commands.isEmpty()) {
+          try summary.pushStr("\n");
+          try summary.pushStr(item.commands.asStr());
+        }
+        rows := Vec<DiffRow>.new(self.alloc);
+        before := j.at(index == 0 ? 0 : index - 1);
+        try diffRows(self.alloc, before.model.asStr(), item.model.asStr(), &mut rows);
+        for (i: usize = 0; i < rows.len(); i++) {
+          r := rows.asSlice()[i];
+          try summary.pushStr(r.op == Operation.Kept ? "\n  " : r.op == Operation.Removed ? "\n- " : "\n+ ");
+          try summary.pushStr(r.line);
+        }
+      }
+      try out.push(44);
+      try panelText(out, 3, summary.asStr());
+      try out.push(44);
+      try panelText(out, 4, self.selected > 0 && self.selected + 1 < j.next ? "Return here" : "");
+    }
+    for (seq := reset ? first : self.shown; seq < j.next; seq++) {
+      id := panelId(seq);
+      if (!reset && seq > 200) {
+        try out.pushStr(",{\"op\":\"destroy\"");
+        try integer(out, "id", id);
+        try out.push(125);
+      }
+      try out.push(44);
+      try panelItem(out, id, seq == first ? 0 : panelId(seq - 1), j.at(@cast<usize>(seq - first)).message.asStr(), true);
+    }
+    try out.pushStr("]}");
+    self.panelSeq++;
+    self.shown = j.next;
+    self.shownSelection = self.selected;
+    return .Ok(true);
+  }
+}

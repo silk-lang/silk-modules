@@ -1,0 +1,185 @@
+pub import silkui.motion_properties { propertyMask, fieldName }
+import std.collections.bytes { ByteBuf }
+import css.animations { piecewise }
+// The host retains one State per transitioning element. Static trees
+// allocate no motion records, and frames only visit active fields.
+import css.targets { PseudoTarget }
+import silkui { Tree }
+import silkui.runtime { Runtime }
+import silkui.fields as fields { Value, NAMES }
+import silkui.transitions { Rule, ruleFor, targets }
+import silkui.motion_properties { ALL }
+import silkui.timing { Timing }
+import silkui.computed { Computed }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.math { abs }
+
+pub struct Track {
+  pub field: usize,
+  pub from: Value,
+  pub to: Value,
+  pub timing: Timing,
+  pub start: f64,
+  reversingStart: Value,
+  factor: f64,
+  started: bool,
+  linear: Option<ByteBuf>,
+}
+
+impl Track {
+  pub fn progress(self: &Self,now: f64) -> f64 {
+    if (now<self.start) return 0;
+    if (now>=self.start+self.timing.duration) return 1;
+    t:=(now-self.start)/self.timing.duration;
+    if let .Some(source)=&self.linear {
+      if let .Some(v)=piecewise(source.asStr(),t) {return v;}
+    }
+    return self.timing.curve.sample(t);
+  }
+  pub fn sample(self: &Self,now: f64) -> Value {
+    return self.from.interpolate(self.to,self.progress(now));
+  }
+}
+
+pub struct State {
+  id: u32,
+  pub pseudo: PseudoTarget,
+  generation: u64,
+  tracks: Vec<Track>,
+  alloc: AllocRef,
+  visible: bool,
+  pub externalFilter: bool,
+  pub externalTransforms: bool,
+}
+
+impl State {
+  pub fn make(a: AllocRef,id: u32) -> Self {
+    return {.id=id,.alloc=a,.tracks=Vec<Track>.new(a)};
+  }
+
+  pub fn target(self: &Self) -> u32 { return self.id; }
+  pub fn active(self: &Self) -> &[Track] { return self.tracks.asSlice(); }
+  pub fn waiting(self: &Self) -> bool { return !self.tracks.isEmpty(); }
+
+  fn valid(self: &mut Self,tree: &Tree) -> bool {
+    serial:=match tree.view(self.id) { .Some(n)=>n.generation,.None=>0 };
+    if (self.generation!=serial) {
+      self.generation=serial;
+      self.visible=false;
+      self.tracks.clear();
+    }
+    return serial!=0;
+  }
+
+  fn expire(self: &mut Self,tree: &Tree,r: &mut Runtime,now: f64) -> Result<bool,AllocError> {
+    for (i: usize=0;i<self.tracks.len();) {
+      track:=&self.tracks.asSlice()[i];
+      field:=track.field;
+      end:=track.start+track.timing.duration;
+      if (!track.started && now>=track.start) {
+        try r.targetMotionEvent(tree,self.id,self.pseudo,.TransitionStart,NAMES[field]);
+        self.tracks.asMutSlice()[i].started=true;
+      }
+      if (now>=end) {
+        try r.targetMotionEvent(tree,self.id,self.pseudo,.TransitionEnd,NAMES[field]);
+        _:=self.tracks.remove(i);
+      } else i++;
+    }
+    return .Ok(self.waiting());
+  }
+
+  pub fn cancel(self: &mut Self,tree: &Tree,r: &mut Runtime) -> Result<bool,AllocError> {
+    if (!self.valid(tree)) return .Ok(false);
+    for (i: usize=0;i<self.tracks.len();i++) {
+      try r.targetMotionEvent(tree,self.id,self.pseudo,.TransitionCancel,NAMES[self.tracks.asSlice()[i].field]);
+    }
+    self.tracks.clear();
+    self.visible=false;
+    return .Ok(false);
+  }
+
+  // Supply the previous and current underlying styles. Pass the current
+  // style as starting when no @starting-style is present.
+  pub fn change(self: &mut Self,tree: &Tree,r: &mut Runtime,now: f64,previous: &Computed,
+      after: &Computed,starting: &Computed,rules: &[Rule]) -> Result<bool,AllocError> {
+    if (!self.valid(tree)) return .Ok(false);
+    try self.expire(tree,r,now);
+    shown:=after.layout.display!=.None;
+    // A display exit keeps the box in layout until its final sample.
+    leaving:=!shown && (self.visible || self.waiting()) &&
+      match ruleFor(rules,fields.DISPLAY) {
+        .Some(rule)=>rule.discrete && rule.timing.duration+rule.timing.delay>0,
+        .None=>false,
+      };
+    if ((!shown && !leaving) || rules.len==0) {
+      try self.cancel(tree,r);
+      self.visible=shown;
+      return .Ok(false);
+    }
+    enabled:=targets(rules);
+    activeMask:u64=0;
+    for (i:usize=0;i<self.tracks.len();i++) activeMask|=1u64<<self.tracks.asSlice()[i].field;
+    for (field: usize=0;field<fields.COUNT;field++) {
+      if (self.externalFilter && field==fields.FILTER) continue;
+      if (self.externalTransforms && field==fields.TRANSLATE) continue;
+      running:=(activeMask&(1u64<<field))!=0;
+      if (!running && enabled!=ALL && (enabled&fields.mask(field))==0) continue;
+      if (field==fields.SHADOW && !running && !after.paint.shadow.present &&
+          !previous.paint.shadow.present && !starting.paint.shadow.present) continue;
+      if (field==fields.DECORATION && !running && !after.paint.decoration.ownColor &&
+          !previous.paint.decoration.ownColor && !starting.paint.decoration.ownColor &&
+          after.paint.decoration.lines==0 && previous.paint.decoration.lines==0 && starting.paint.decoration.lines==0) continue;
+      before:=fields.read(self.visible || leaving ? previous : starting,field);
+      target:=fields.read(after,field);
+      at:usize=0;
+      if (running) while (self.tracks.asSlice()[at].field!=field) at++;
+      if (!running && before.same(target)) continue;
+      setting:=ruleFor(rules,field);
+      if (field==fields.DISPLAY) {
+        if let .Some(rule)=setting { if (!rule.discrete) setting=.None; }
+      }
+      reverse:=before;
+      factor: f64=1;
+      if (running) {
+        old:=&self.tracks.asSlice()[at];
+        if (old.to.same(target)) {
+          if let .Some(_)=setting { continue; }
+        }
+        try r.targetMotionEvent(tree,self.id,self.pseudo,.TransitionCancel,NAMES[field]);
+        before=old.sample(now);
+        if (old.reversingStart.same(target)) {
+          factor=abs(old.progress(now)*old.factor+1-old.factor);
+          if (factor>1) factor=1;
+          reverse=old.to;
+        } else reverse=before;
+        _:=self.tracks.remove(at);
+      }
+      rule:=match setting { .Some(v)=>v,.None=>{continue;} };
+      if (before.same(target) || (!rule.discrete && !before.compatible(target))) continue;
+      timing:=rule.timing;
+      timing.duration*=factor;
+      if (timing.delay<0) timing.delay*=factor;
+      if (timing.duration+timing.delay<=0) continue;
+      track: Track={.linear=.None,.field=field,.from=before,.to=target,.timing=timing,.factor=factor,
+        .reversingStart=reverse,.start=now+timing.delay,.started=timing.delay<=0};
+      if (rule.linear.len!=0) track.linear=.Some(try ByteBuf.fromStr(self.alloc,rule.linear));
+      started:=track.started;
+      try self.tracks.push(track);
+      try r.targetMotionEvent(tree,self.id,self.pseudo,.TransitionRun,NAMES[field]);
+      if (started) try r.targetMotionEvent(tree,self.id,self.pseudo,.TransitionStart,NAMES[field]);
+    }
+    self.visible=true;
+    return .Ok(self.waiting());
+  }
+
+  // Initialize the output from the underlying style on every frame.
+  pub fn sample(self: &mut Self,tree: &Tree,r: &mut Runtime,now: f64,out: &mut Computed) -> Result<bool,AllocError> {
+    if (!self.valid(tree)) return .Ok(false);
+    try self.expire(tree,r,now);
+    tracks:=self.tracks.asSlice();
+    for (i: usize=0;i<tracks.len;i++) fields.write(out,tracks[i].field,tracks[i].sample(now));
+    return .Ok(self.waiting());
+  }
+}

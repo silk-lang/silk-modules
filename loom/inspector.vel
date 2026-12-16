@@ -1,0 +1,833 @@
+// Local inspector session adapter for a SilkUI tree and a Loom host.
+// Keep this separate from the direct-file runtime and opt into networking.
+import ui_inspect as protocol { TOPIC_TREE, TOPIC_MESSAGE, TOPIC_PROGRAM, topicName, Query, Reply, Node, field, flag, value, number, quote }
+import ui_inspect_server as transport { Channel, Server, Peer }
+pub import ui_inspect_live { Targets, targetRow, targetFirst }
+import ui_inspect_live { accepts, knownRole }
+import loom.design { Design }
+import loom.devtools { Target }
+import loom.devtools_box { Model }
+import loom.host { Host }
+import loom.dispatch { eventName }
+import loom.event_log { EventLog, LOG_LIMIT }
+import silkui.event { EventKind, MOD_CONTROL, MOD_SHIFT, MOD_ALT, MOD_META }
+import loom.synth
+import loom.audit { Sample, Report }
+import loom.tree { Failure, allocated, delivered }
+import loom.inspect { SilkUi }
+import silkui { Tree, NodeKind, Role, Key, NONE }
+import silkui.runtime as backend { Input, Point, Button }
+import layout
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.json { JsonDoc, JsonId }
+import std.text
+import std.time { Instant }
+import loom.frame_capture { capture }
+
+pub const TOPICS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256;
+pub const COMMANDS: str = "[\"hello\",\"subscribe\",\"unsubscribe\",\"query\",\"wait\",\"tree\",\"snapshot\",\"screenshot\",\"inspect\",\"stats\",\"audit\",\"events\",\"roots\",\"pick\",\"click\",\"hover\",\"pointer\",\"scroll\",\"key\",\"press\",\"type\",\"highlight\",\"pickMode\",\"setStyle\",\"resetStyles\",\"edits\",\"comment\",\"resolve\",\"viewEvents\",\"silk-ui.program\",\"silk-ui.messages\",\"silk-ui.model\",\"silk-ui.restore\",\"silk-ui.save\"]";
+
+pub fn connected<T>(r: Result<T, transport.Error>) -> Result<T, Failure> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Transport) };
+}
+
+pub fn targetQuery<'a>(doc: &'a JsonDoc) -> Query<'a> {
+  q := Query.read(doc);
+  at := value(doc, doc.root(), "query");
+  if (!at.isSome()) {
+    at = doc.root();
+    cmd := field(doc, at, "cmd");
+    if (cmd == "type" || cmd == "comment") q.text = "";
+  }
+  if (q.testId.len != 0 && !value(doc, at, "exact").isSome()) q.exact = true;
+  return q;
+}
+
+pub fn coordinate(doc: &JsonDoc, key: str) -> f32 {
+  return match doc.getF64(doc.root(), key) { .Some(v) => @cast<f32>(v), .None => 0 };
+}
+
+pub fn geometry(tree: &Tree, width: f32, height: f32, scale: f32, frame: u64,
+    out: &mut Reply) -> Result<bool, AllocError> {
+  count: u64 = 0;
+  for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) count++;
+  try out.integer("nodes", count);
+  try out.integer("frame", frame);
+  try out.coordinate("width", width);
+  try out.coordinate("height", height);
+  return out.coordinate("scale", scale);
+}
+
+pub fn rootsWithPanel(tree: &Tree, root: u32, panel: u32, out: &mut Reply) -> Result<bool, AllocError> {
+  try out.integer("root", root);
+  try out.bytes.pushStr(",\"roots\":[{\"root\":");
+  try out.bytes.pushU64(root);
+  try out.integer("node", tree.root());
+  try out.bytes.pushStr("}],\"hidden\":[");
+  if (panel != 0) try out.bytes.pushU64(panel);
+  return out.bytes.pushStr("]");
+}
+
+pub fn roots(tree: &Tree, root: u32, out: &mut Reply) -> Result<bool, AllocError> {
+  return rootsWithPanel(tree, root, 0, out);
+}
+
+pub fn targetList(targets: Targets, tree: &Tree, doc: &JsonDoc, hover: u32, frame: u64, out: &mut Reply, buffer: &mut ByteBuf) -> Result<bool, AllocError> {
+  cmd := field(doc, doc.root(), "cmd");
+  query := targetQuery(doc);
+  if (!knownRole(query.role)) return out.fail(doc, "unknown role");
+  all := cmd == "query";
+  inspect := cmd == "inspect";
+  snapshot := cmd == "snapshot";
+  start := all ? (query.within == NONE ? tree.root() : query.within) : query.empty() ? tree.root() : targetFirst(targets, tree, &query);
+  if (!tree.within(start, tree.root())) {
+    if (!all) return out.fail(doc, "no matching node");
+    start = NONE;
+  }
+  if (inspect) {
+    n := match targetRow(targets, tree, start, hover) { .Some(v) => v, .None => { return out.fail(doc, "no matching node"); } };
+    try out.key("node");
+    try out.node(&n, false);
+    try out.string("text", n.name);
+    box := Model.from(tree,&n);
+    try box.write(out);
+    if (targets.radius != nullptr) try out.coordinate("radius",(targets.radius)(tree,start));
+    return out.finish();
+  }
+  if (!snapshot) try out.bytes.pushStr(",\"nodes\":[");
+  buffer.clear();
+  stop := tree.nextOutside(start);
+  count: u64 = 0;
+  depth: u32 = 0;
+  limit := number(doc, doc.root(), "limit", ~0u64);
+  for (id := start; id != NONE && id != stop; ) {
+    n := match targetRow(targets, tree, id, hover) { .Some(v) => v, .None => { break; } };
+    n.depth = depth;
+    if (id == start) n.parent = NONE;
+    if (!all || accepts(tree, &query, &n)) {
+      if (snapshot) {
+        try buffer.pushRepeated(32, @cast<usize>(depth) * 2);
+        try buffer.pushStr(n.kind);
+        try buffer.pushStr(" #");
+        try buffer.pushU64(id);
+        if (n.role.len > 0) { try buffer.push(32); try buffer.pushStr(n.role); }
+        if (n.name.len > 0) { try buffer.push(32); try quote(buffer, n.name); }
+        try buffer.push(10);
+      } else if (count < limit) {
+        if (count != 0) try out.bytes.push(44);
+        children: usize = 0;
+        if (!all) {
+          child := match tree.view(id) { .Some(v)=>v.first, .None=>NONE };
+          while (child!=NONE) {
+            children++;
+            child = match tree.view(child) { .Some(v)=>v.next, .None=>NONE };
+          }
+        }
+        try out.treeNode(&n, !all, children);
+      }
+      count++;
+    }
+    child := match tree.view(id) { .Some(v) => v.first, .None => NONE };
+    if (child != NONE) { id = child; depth++; continue; }
+    while (id != NONE) {
+      at := match tree.view(id) { .Some(v) => v, .None => { break; } };
+      if (id == start) { id = NONE; break; }
+      if (at.next != NONE) { id = at.next; break; }
+      id = at.parent;
+      if (depth != 0) depth--;
+    }
+  }
+  if (snapshot) {
+    try out.string("text", buffer.asStr());
+    try out.integer("frame", frame);
+  } else {
+    try out.bytes.push(93);
+    try out.integer("count", count);
+  }
+  return out.finish();
+}
+
+pub fn review(targets: Targets, tree: &Tree, doc: &JsonDoc, hover: u32, paints: &[Sample],
+    msg: &mut ByteBuf, out: &mut Reply) -> Result<bool, AllocError> {
+  q := targetQuery(doc);
+  start := q.empty() ? tree.root() : targetFirst(targets, tree, &q);
+  if (start == NONE && !q.empty()) return out.fail(doc, "no matching node");
+  report: Report = {};
+  try out.start(doc, true);
+  try out.bytes.pushStr(",\"issues\":[");
+  stop := tree.nextOutside(start);
+  for (id := start; id != NONE && id != stop; id = tree.nextInTree(id)) {
+    n := match targetRow(targets, tree, id, hover) { .Some(v) => v, .None => { break; } };
+    try report.check(tree, &n, paints, msg, out);
+  }
+  try out.bytes.push(93);
+  try out.integer("count", report.count);
+  try out.integer("checked", report.checked);
+  return out.finish();
+}
+
+pub fn dispatch<A, M>(host: &mut Host<A, M>, tree: &mut Tree, scratch: &mut [layout.Node], input: Input) -> Result<bool, Failure> {
+  turn := try host.driver.feed(tree, &mut host.runtime, input);
+  if (host.driver.dirty || !tree.ready()) try host.driver.frame(tree, scratch, host.width, host.height);
+  return .Ok(turn.changed);
+}
+
+fn enqueue(inputs: &mut Vec<Input>, input: Input) -> Result<bool, Failure> {
+  return allocated<bool>(inputs.push(input));
+}
+fn press(inputs: &mut Vec<Input>, key: Key) -> Result<bool, Failure> {
+  try enqueue(inputs, Input.KeyEvent(key));
+  key.up = true;
+  return enqueue(inputs, Input.KeyEvent(key));
+}
+// Write root first without a fixed path limit. Chunking keeps the normal
+// case on the stack and needs only one recursive call per 32 ancestors.
+pub fn pickPath(tree: &Tree, target: u32, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  ids: [32]u32 = {};
+  id := target;
+  n: usize = 0;
+  while (n < 32 && id != NONE) {
+    ids[n++] = id;
+    if (id == tree.root()) { id = NONE; break; }
+    id = match tree.view(id) { .Some(node) => node.parent, .None => NONE };
+  }
+  if (id != NONE) try pickPath(tree, id, out);
+  while (n > 0) {
+    n--;
+    if (ids[n] != tree.root()) try out.push(44);
+    try out.pushU64(ids[n]);
+  }
+  return .Ok(true);
+}
+
+pub fn events(log: &EventLog, doc: &JsonDoc, out: &mut Reply) -> Result<bool, AllocError> {
+  since := number(doc, doc.root(), "since", 0);
+  limit := number(doc, doc.root(), "limit", @cast<u64>(LOG_LIMIT));
+  start := log.first(since, limit);
+  try out.integer("next", log.next);
+  try out.bytes.pushStr(",\"events\":[");
+  for (seq := start; seq < log.next; seq++) {
+    e := match log.get(seq) { .Some(v) => v, .None => { break; } };
+    if (seq != start) try out.bytes.push(44);
+    try out.bytes.pushStr("{\"seq\":");
+    try out.bytes.pushU64(seq);
+    try out.integer("frame", e.frame);
+    try out.string("kind", eventName(e.kind));
+    path := e.path.asSlice();
+    try out.integer("target", path[path.len - 1]);
+    try out.bytes.pushStr(",\"path\":[");
+    for (i: usize = 0; i < path.len; i++) {
+      if (i != 0) try out.bytes.push(44);
+      try out.bytes.pushU64(path[i]);
+    }
+    try out.bytes.push(93);
+    match e.kind {
+      .PointerDown | .PointerUp | .Click | .PointerMove | .Wheel | .Scroll => {
+        try out.coordinate("x", e.x);
+        try out.coordinate("y", e.y);
+      },
+      .Layout => {
+        try out.bytes.pushStr(",\"bounds\":{\"x\":");
+        try protocol.decimal(&mut out.bytes, e.x);
+        try out.coordinate("y", e.y);
+        try out.coordinate("width", e.width);
+        try out.coordinate("height", e.height);
+        try out.finish();
+      },
+      _ => {},
+    };
+    if (e.modifiers != 0) try out.integer("modifiers", e.modifiers);
+    if (!e.key.isEmpty()) try out.string("key", e.key.asStr());
+    if (e.kind == EventKind.Input) try out.string("value", e.value.asStr());
+    try out.finish();
+  }
+  return out.bytes.push(93);
+}
+
+fn modifierBit(name: str) -> u32 {
+  if (name == "shift" || name == "Shift") return MOD_SHIFT;
+  if (name == "ctrl" || name == "control" || name == "Control") return MOD_CONTROL;
+  if (name == "alt" || name == "Alt") return MOD_ALT;
+  if (name == "meta" || name == "Meta") return MOD_META;
+  return 0;
+}
+fn modifierMask(doc: &JsonDoc, held: u32) -> u32 {
+  list := value(doc, doc.root(), "modifiers");
+  if (!list.isSome()) return held;
+  bits := @cast<u32>(number(doc, doc.root(), "modifiers", 0));
+  for (i: usize = 0; i < doc.arrayLen(list); i++) {
+    item := match doc.arrayGet(list, i) { .Some(id) => id, .None => { continue; } };
+    if let .Some(name) = doc.asStr(item) { bits |= modifierBit(name); }
+  }
+  return bits;
+}
+
+pub fn targetInteract(targets: Targets, inputs: &mut Vec<Input>, tree: &Tree, width: f32, height: f32, held: &mut u32,
+    doc: &JsonDoc, out: &mut Reply) -> Result<bool, Failure> {
+  root := doc.root();
+  cmd := field(doc, root, "cmd");
+  modifiers := modifierMask(doc, *held);
+  phase := field(doc, root, "phase");
+  if (cmd == "key" || cmd == "press") {
+    name := field(doc, root, "key");
+    code := field(doc, root, "code");
+    times := number(doc, root, "times", 1);
+    if (name.len == 0 || times == 0 || times > 1024 || (cmd == "key" && phase != "down" && phase != "up")) {
+      try allocated<bool>(out.fail(doc, "invalid key request"));
+      return .Ok(false);
+    }
+    key := synth.key(name, modifiers);
+    if (code.len != 0) key.code = code;
+    if (cmd == "key") {
+      bit := modifierBit(name);
+      key.up = phase == "up";
+      key.repeat = !key.up && flag(doc, root, "repeat");
+      key.modifiers = key.up ? modifiers & ~bit : modifiers | bit;
+      try enqueue(inputs, backend.Input.KeyEvent(key));
+      *held = key.up ? *held & ~bit : *held | bit;
+    } else for (i: u64 = 0; i < times; i++) try press(inputs, key);
+    try allocated<bool>(out.string("key", name));
+  } else {
+    if (cmd != "click" && cmd != "hover" && cmd != "scroll" && cmd != "type" && cmd != "pick" && cmd != "pointer") {
+      try allocated<bool>(out.fail(doc, "unknown cmd"));
+      return .Ok(false);
+    }
+    q := targetQuery(doc);
+    if (cmd != "type" || !q.empty()) {
+      at: Point = { coordinate(doc, "x"), coordinate(doc, "y"), modifiers };
+      id := NONE;
+      if (!q.empty()) {
+        id = targetFirst(targets, tree, &q);
+        if (id != NONE) {
+          at = match synth.pointOf(tree, id, width, height) {
+            .Some(p) => p, .None => {
+              try allocated<bool>(out.fail(doc, "the node cannot be reached by the pointer"));
+              return .Ok(false);
+            },
+          };
+          at.modifiers = modifiers;
+        }
+      } else if (value(doc, root, "x").isSome() && value(doc, root, "y").isSome()) {
+        id = tree.hitTest(at.x, at.y);
+      }
+      if (id == NONE) {
+        try allocated<bool>(out.fail(doc, "no node matches"));
+        return .Ok(false);
+      }
+      try allocated<bool>(out.integer("node", id));
+      try allocated<bool>(out.coordinate("x", at.x));
+      try allocated<bool>(out.coordinate("y", at.y));
+      count := number(doc, root, "count", 1);
+      if (cmd == "click" && (count == 0 || count > 1024)) {
+        try allocated<bool>(out.fail(doc, "count must be in 1..1024"));
+        return .Ok(false);
+      }
+      if (cmd == "pick") {
+        try allocated<bool>(out.bytes.pushStr(",\"path\":["));
+        try allocated<bool>(pickPath(tree, id, &mut out.bytes));
+        try allocated<bool>(out.bytes.push(93));
+      } else if (cmd == "pointer") {
+        button := number(doc, root, "button", 0);
+        if (button > @cast<u64>(backend.Button.Forward) || (phase != "down" && phase != "move" && phase != "up")) {
+          try allocated<bool>(out.fail(doc, "invalid pointer request"));
+          return .Ok(false);
+        }
+        kind := @cast<backend.Button>(button);
+        input := phase == "down" ? backend.Input.PointerDown(at, kind, @cast<u32>(count)) :
+          phase == "up" ? backend.Input.PointerUp(at, kind) : backend.Input.PointerMove(at);
+        try enqueue(inputs, input);
+      } else {
+        try enqueue(inputs, backend.Input.PointerMove(at));
+        if (cmd == "scroll") {
+          try enqueue(inputs, backend.Input.Wheel(at, coordinate(doc, "dx"), coordinate(doc, "dy")));
+        } else if (cmd != "hover") {
+          clicks := cmd == "click" ? @cast<u32>(count) : 1u32;
+          for (n: u32 = 1; n <= clicks; n++) {
+            try enqueue(inputs, backend.Input.PointerDown(at, backend.Button.Primary, n));
+            try enqueue(inputs, backend.Input.PointerUp(at, backend.Button.Primary));
+          }
+        }
+      }
+    }
+    if (cmd == "type") {
+      s := field(doc, root, "text");
+      controls: usize = 0;
+      typed: usize = 0;
+      for (i: usize = 0; i < s.len; i++) {
+        if (s[i] == 10 || s[i] == 9) controls++;
+        if ((s[i] & 192) != 128) typed++;
+      }
+      if (controls > 1024) {
+        inputs.clear();
+        try allocated<bool>(out.fail(doc, "too many control keys"));
+        return .Ok(false);
+      }
+      start: usize = 0;
+      for (i: usize = 0; i < s.len; i++) {
+        if (s[i] != 10 && s[i] != 9) continue;
+        if (start < i) try enqueue(inputs, backend.Input.TextInput(s[start..i]));
+        name: str = s[i] == 10 ? "Enter" : "Tab";
+        k: Key = { .key = name, .code = name };
+        try press(inputs, k);
+        start = i + 1;
+      }
+      if (start < s.len) try enqueue(inputs, backend.Input.TextInput(s[start..]));
+      try allocated<bool>(out.integer("typed", typed));
+      try allocated<bool>(out.integer("bytes", s.len));
+    }
+  }
+  try allocated<bool>(out.finish());
+  return .Ok(cmd != "pick");
+}
+
+fn highlightIds(d: &mut Design, tree: &Tree, doc: &JsonDoc, key: str, selected: bool) -> Result<bool, AllocError> {
+  ids := value(doc, doc.root(), key);
+  len := doc.arrayLen(ids);
+  for (i: usize = 0; i < (len == 0 ? 1 : len); i++) {
+    item := len == 0 ? ids : match doc.arrayGet(ids, i) { .Some(v) => v, .None => { continue; } };
+    id := match doc.asU64(item) { .Some(v) => v, .None => { continue; } };
+    if (id < @cast<u64>(NONE) && tree.within(@cast<u32>(id),tree.root())) try d.highlight(Target.from(tree, @cast<u32>(id)), selected);
+  }
+  return .Ok(true);
+}
+
+pub fn targetEdit(targets: Targets, d: &mut Design, tree: &Tree, doc: &JsonDoc, cmd: str, out: &mut Reply) -> Result<bool, AllocError> {
+  root := doc.root();
+  query := targetQuery(doc);
+  if (!knownRole(query.role)) {
+    try out.fail(doc, "unknown role");
+    return .Ok(false);
+  }
+  if (cmd == "highlight") {
+    d.clearHighlights();
+    if (value(doc, root, "nodes").isSome()) try highlightIds(d, tree, doc, "nodes", false);
+    else if (!query.empty()) {
+      start := query.within == NONE ? tree.root() : query.within;
+      stop := tree.nextOutside(start);
+      if (tree.within(start, tree.root())) {
+        for (id := start; id != NONE && id != stop; id = tree.nextInTree(id)) {
+          n := match targetRow(targets, tree, id, NONE) { .Some(v) => v, .None => { break; } };
+          if (accepts(tree, &query, &n)) try d.highlight(Target.from(tree, id), false);
+        }
+      }
+    }
+    try highlightIds(d, tree, doc, "selected", true);
+    try d.highlights(tree, "nodes", out);
+    return out.finish();
+  }
+  id := query.empty() ? NONE : targetFirst(targets, tree, &query);
+  target := Target.from(tree, id);
+  state := field(doc, root, "state");
+  if (cmd == "edits") {
+    try d.list(tree, doc, out);
+    try out.finish();
+    return .Ok(false);
+  }
+  if (cmd == "pickMode") {
+    if let .Some(on) = doc.getBool(root, "on") { d.pickMode(on); }
+    try out.boolean("on", d.picking);
+    if (d.picked.valid(tree)) {
+      if let .Some(n) = targetRow(targets, tree, d.picked.id, NONE) {
+        try out.key("picked");
+        try out.node(&n, false);
+      }
+      try out.integer("node", d.picked.id);
+    }
+  } else if (cmd == "setStyle") {
+    css := field(doc, root, "style");
+    if (id == NONE || !(try d.set(target, state, css, flag(doc, root, "replace")))) {
+      try out.fail(doc, id == NONE ? "no matching node" : "invalid or unsupported CSS declaration");
+      return .Ok(false);
+    }
+    try out.integer("node", id);
+    try out.string("style", css);
+  } else if (cmd == "resetStyles") {
+    prop := field(doc, root, "property");
+    if (!query.empty() && id == NONE) {
+      try out.fail(doc, "no matching node");
+      return .Ok(false);
+    }
+    removed := d.reset(target, state, prop, query.empty(), prop.len != 0 || state.len != 0);
+    try out.integer("removed", @cast<u64>(removed));
+    try out.integer("restored", @cast<u64>(removed));
+  } else if (cmd == "comment") {
+    entry := try d.comment(target, field(doc, root, "text"), field(doc, root, "author"), number(doc, root, "reply", 0));
+    if (entry == 0) {
+      try out.fail(doc, "missing comment or reply target");
+      return .Ok(false);
+    }
+    try out.integer("entry", entry);
+  } else if (cmd == "resolve") {
+    return d.resolveBatch(tree, doc, out);
+  }
+  try out.finish();
+  return .Ok(true);
+}
+
+// Convenience entry points for direct tree inspection without a host.
+pub fn row<'a>(tree: &'a Tree, id: u32, hover: u32) -> Option<Node<'a>> {
+  targets: Targets = {};
+  return targetRow(targets, tree, id, hover);
+}
+pub fn first(tree: &Tree, q: &Query) -> u32 {
+  targets: Targets = {};
+  return targetFirst(targets, tree, q);
+}
+pub fn list(tree: &Tree, doc: &JsonDoc, hover: u32, frame: u64, out: &mut Reply, buffer: &mut ByteBuf) -> Result<bool, AllocError> {
+  targets: Targets = {};
+  return targetList(targets, tree, doc, hover, frame, out, buffer);
+}
+pub fn interact(inputs: &mut Vec<Input>, tree: &Tree, doc: &JsonDoc, out: &mut Reply) -> Result<bool, Failure> {
+  targets: Targets = {};
+  held: u32 = 0;
+  viewport := match tree.bounds(tree.root()) { .Some(v) => v, .None => { return .Err(.Layout); } };
+  return targetInteract(targets, inputs, tree, viewport.width, viewport.height, &mut held, doc, out);
+}
+pub fn edit(d: &mut Design, tree: &Tree, doc: &JsonDoc, cmd: str, out: &mut Reply) -> Result<bool, AllocError> {
+  targets: Targets = {};
+  return targetEdit(targets, d, tree, doc, cmd, out);
+}
+
+// Retain the parsed request while a wait is pending. Poll only after a
+// frame/layout change or the deadline, without requesting an animation frame.
+pub owned struct Waiting {
+  pub doc: JsonDoc,
+  pub start: u64,
+  pub frame: u64,
+  pub layouts: usize,
+}
+
+pub fn waitFor(targets: Targets, tree: &Tree, doc: &JsonDoc, hover: u32,
+    frame: u64, waited: u64, out: &mut Reply) -> Result<bool, AllocError> {
+  q := targetQuery(doc);
+  if (q.empty() || q.invalid) return out.fail(doc, "wait needs a target");
+  if (!knownRole(q.role)) return out.fail(doc, "unknown role");
+  id := targetFirst(targets, tree, &q);
+  if ((id == NONE) != flag(doc, doc.root(), "gone")) {
+    if (waited >= number(doc, doc.root(), "timeout", 5000)) return out.fail(doc, "timed out");
+    return .Ok(false);
+  }
+  try out.start(doc, true);
+  try out.key("node");
+  match targetRow(targets, tree, id, hover) {
+    .Some(n) => { try out.node(&n, false); },
+    .None => { try out.bytes.pushStr("null"); },
+  };
+  try out.integer("waited", waited);
+  try out.integer("frame", frame);
+  return out.finish();
+}
+
+pub owned struct Client<A, M> {
+  pub id: u64,
+  pub extension: SilkUi<A, M>,
+  pub edits: u64,
+  pub pick: u64,
+  pub highlight: u64,
+  pub nextEvent: u64,
+  pub held: u32,
+  pub waiting: Vec<Waiting>,
+}
+
+pub owned struct Inspector<A, M> {
+  pub server: Server,
+  pub design: Design,
+  pub targets: Targets,
+  pub frame: u64,
+  pub revision: u64,
+  pub allowFiles: bool,
+  pub panel: u32,
+  a: AllocRef,
+  line: ByteBuf,
+  buffer: ByteBuf,
+  out: Reply,
+  clients: Vec<Client<A, M>>,
+  restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>,
+}
+
+impl<A, M> Inspector<A, M> {
+  pub fn make(a: AllocRef, restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>) -> Self {
+    s: Self = { .server = Server.make(a), .design = Design.make(a), .a = a, .line = ByteBuf.new(a), .buffer = ByteBuf.new(a),
+      .out = Reply.make(a), .clients = Vec<Client<A, M>>.new(a), .restore = restore };
+    return s;
+  }
+
+  pub fn index(self: &mut Self, id: u64) -> Result<usize, Failure> {
+    for (i: usize = 0; i < self.clients.len(); i++) if (self.clients.asSlice()[i].id == id) return .Ok(i);
+    item: Client<A, M> = { .id = id, .waiting = Vec<Waiting>.new(self.a), .extension = SilkUi<A, M>.make(self.a, self.restore) };
+    try allocated<bool>(self.clients.push(item));
+    return .Ok(self.clients.len() - 1);
+  }
+
+  pub fn answer(self: &mut Self, p: usize, k: usize, host: &mut Host<A, M>, tree: &mut Tree,
+      scratch: &mut [layout.Node], doc: &JsonDoc) -> Result<bool, Failure> {
+    cmd := field(doc, doc.root(), "cmd");
+    out := &mut self.out;
+    try allocated<bool>(out.start(doc, true));
+    peer := self.server.at(p);
+    old := peer.session.topics;
+    peer.session.request(doc, TOPICS);
+    mask := peer.session.topics;
+    if ((old & protocol.TOPIC_EVENTS) == 0) self.clients.asMutSlice()[k].nextEvent = 0;
+    ext := &mut self.clients.asMutSlice()[k].extension;
+    ext.allowFiles = self.allowFiles;
+    ext.subscribed = (mask & TOPIC_MESSAGE) != 0;
+    ext.openPanel((mask & TOPIC_PROGRAM) != 0);
+    if ((old & TOPIC_TREE) == 0) peer.revision = 0;
+    rt := &host.driver.runtime;
+    if (cmd == "hello" || text.startsWith(cmd, "silk-ui.")) {
+      try allocated<bool>(ext.serve(rt, self.line.asStr(), &mut self.buffer));
+      // Splice only the extension payload. Keep the original protocol id,
+      // including string and negative integer request IDs.
+      raw := self.buffer.asStr();
+      at := match text.findStr(raw, ",\"ok\":", 0) { .Some(i) => i, .None => { return .Err(.Transport); } };
+      ok := text.startsWith(raw[at..], ",\"ok\":true");
+      if (!ok) try allocated<bool>(out.start(doc, false));
+      start := at + (ok ? 10 : 11);
+      try allocated<bool>(out.bytes.pushStr(raw[start..raw.len - 1]));
+      if (cmd == "hello") {
+        try allocated<bool>(out.integer("mutationFormat", 1));
+        try allocated<bool>(out.bytes.pushStr(",\"commands\":"));
+        try allocated<bool>(out.bytes.pushStr(COMMANDS));
+        try allocated<bool>(out.bytes.pushStr(",\"capabilities\":{\"sessions\":true,\"commands\":"));
+        try allocated<bool>(out.bytes.pushStr(COMMANDS));
+        try allocated<bool>(out.topics(TOPICS));
+        try allocated<bool>(out.finish());
+        try allocated<bool>(geometry(tree, host.width, host.height, host.scale, self.frame, out));
+        try allocated<bool>(rootsWithPanel(tree, host.id, self.panel, out));
+        try allocated<bool>(self.design.highlights(tree, "highlight", out));
+      }
+    } else if (cmd == "viewEvents") {
+      queued := try allocated<u64>(ext.panelEvents(rt, doc));
+      try allocated<bool>(out.integer("queued", queued));
+      try allocated<bool>(out.finish());
+      return .Ok(queued != 0);
+    } else if (cmd == "subscribe" || cmd == "unsubscribe") {
+      try allocated<bool>(out.topics(mask));
+    } else if (cmd == "setStyle" || cmd == "resetStyles" || cmd == "edits" ||
+        cmd == "highlight" || cmd == "pickMode" || cmd == "resolve" || cmd == "comment") {
+      before := self.design.seq;
+      changed := try allocated<bool>(targetEdit(self.targets, &mut self.design, tree, doc, cmd, out));
+      hover := host.runtime.hovered(tree);
+      if (self.design.seq != before && !(try allocated<bool>(self.design.layout(tree,
+          hover, scratch, host.width, host.height)))) return .Err(.Layout);
+      return .Ok(changed);
+    } else if (cmd == "roots") {
+      try allocated<bool>(rootsWithPanel(tree, host.id, self.panel, out));
+    } else if (cmd == "events") {
+      try allocated<bool>(events(&host.driver.history, doc, out));
+    } else if (cmd == "stats") {
+      try allocated<bool>(geometry(tree, host.width, host.height, host.scale, self.frame, out));
+      try allocated<bool>(out.integer("layouts", tree.layouts));
+      try allocated<bool>(out.integer("renders", host.driver.renders));
+    } else if (cmd == "tree" || cmd == "snapshot" || cmd == "inspect" || cmd == "query") {
+      try allocated<bool>(targetList(self.targets, tree, doc, host.runtime.hovered(tree), self.frame, out, &mut self.buffer));
+      return .Ok(false);
+    } else {
+      inputs := Vec<Input>.new(self.a);
+      held := &mut self.clients.asMutSlice()[k].held;
+      changed := try targetInteract(self.targets, &mut inputs, tree, host.width, host.height, held, doc, out);
+      for (i: usize = 0; i < inputs.len(); i++) {
+        try dispatch<A, M>(host, tree, scratch, inputs.asSlice()[i]);
+      }
+      return .Ok(changed);
+    }
+    try allocated<bool>(out.finish());
+    // Opening a view must wake even an idle host to deliver its first batch.
+    return .Ok((mask & TOPIC_PROGRAM) != 0 && (old & TOPIC_PROGRAM) == 0);
+  }
+
+  pub fn resumeWait(self: &mut Self, i: usize, host: &Host<A, M>, tree: &Tree) -> Result<bool, Failure> {
+    c := &mut self.clients.asMutSlice()[i];
+    if (c.waiting.len() == 0) return .Ok(false);
+    w := &mut c.waiting.asMutSlice()[0];
+    now := Instant.now();
+    waited := (now.ns - w.start) / 1000000;
+    doc := &w.doc;
+    if (w.frame == self.frame && w.layouts == tree.layouts &&
+        waited < number(doc, doc.root(), "timeout", 5000)) return .Ok(false);
+    w.frame = self.frame;
+    w.layouts = tree.layouts;
+    if (!try allocated<bool>(waitFor(self.targets, tree, doc, host.runtime.hovered(tree),
+        self.frame, waited, &mut self.out))) return .Ok(false);
+    c.waiting.clear();
+    peer := match self.server.peer(c.id) { .Some(v) => v, .None => { return .Ok(false); } };
+    match peer.channel.send(self.out.bytes.asStr()) { .Ok(_) => {}, .Err(_) => { peer.channel.close(); } };
+    if (peer.session.single) peer.closing = true;
+    match peer.channel.flush() { .Ok(_) => {}, .Err(_) => { peer.channel.close(); } };
+    return .Ok(true);
+  }
+
+  // At most one request per turn. Both local and socket sessions enter
+  // through the same parser, dispatch and reply path.
+  pub fn poll(self: &mut Self, host: &mut Host<A, M>, tree: &mut Tree,
+      scratch: &mut [layout.Node]) -> Result<bool, Failure> {
+    empty: [1]u32 = {};
+    return self.pollFrame(host,tree,scratch,empty[..0]);
+  }
+
+  pub fn pollFrame(self: &mut Self, host: &mut Host<A, M>, tree: &mut Tree,
+      scratch: &mut [layout.Node], pixels: &[u32]) -> Result<bool, Failure> {
+    empty: [1]Sample = {};
+    return self.pollPaint(host, tree, scratch, pixels, empty[..0]);
+  }
+
+  pub fn pollPaint(self: &mut Self, host: &mut Host<A, M>, tree: &mut Tree,
+      scratch: &mut [layout.Node], pixels: &[u32], paints: &[Sample]) -> Result<bool, Failure> {
+    host.driver.history.enabled = true;
+    host.driver.history.frame = self.frame;
+    pending := try connected<Option<usize>>(self.server.poll(&mut self.line));
+    i: usize = 0;
+    while (i < self.clients.len()) {
+      id := self.clients.asSlice()[i].id;
+      if (match self.server.peer(id) { .Some(_) => false, .None => true }) {
+        _ := self.clients.swapRemove(i);
+      } else {
+        try self.resumeWait(i, host, tree);
+        i++;
+      }
+    }
+    p := match pending { .Some(n) => n, .None => { return .Ok(false); } };
+    id := self.server.at(p).id;
+    k := try self.index(id);
+    doc := match JsonDoc.parse(self.a, self.line.asStr()) {
+      .Ok(d) => d,
+      .Err(_) => {
+        peer := self.server.at(p);
+        try connected<bool>(peer.channel.send("{\"ok\":false,\"error\":\"invalid JSON\"}"));
+        peer.closing = !peer.session.open;
+        return .Ok(false);
+      },
+    };
+    try host.driver.frame(tree, scratch, host.width, host.height);
+    changed := false;
+    cmd := field(&doc, doc.root(), "cmd");
+    if (cmd == "wait" || cmd == "audit" || cmd == "screenshot") {
+      peer := self.server.at(p);
+      peer.session.request(&doc, TOPICS);
+      if (!peer.session.reply) return .Ok(false);
+    }
+    if (cmd == "audit") {
+      try allocated<bool>(review(self.targets, tree, &doc, host.runtime.hovered(tree), paints, &mut self.buffer, &mut self.out));
+    } else if (cmd == "wait") {
+      if (!try allocated<bool>(waitFor(self.targets, tree, &doc, host.runtime.hovered(tree), self.frame, 0, &mut self.out))) {
+        c := &mut self.clients.asMutSlice()[k];
+        if (c.waiting.len() == 0) {
+          now := Instant.now();
+          pendingWait: Waiting = { doc, now.ns, self.frame, tree.layouts };
+          try allocated<bool>(c.waiting.push(pendingWait));
+          return .Ok(false);
+        }
+        try allocated<bool>(self.out.fail(&doc, "wait already pending"));
+      }
+    } else if (cmd == "screenshot") {
+      q := targetQuery(&doc);
+      crop: layout.Rect = { .width = host.width, .height = host.height };
+      found := true;
+      try allocated<bool>(self.out.start(&doc,true));
+      if (!q.empty()) {
+        target := targetFirst(self.targets, tree, &q);
+        found = target != NONE;
+        if (found) {
+          crop = match tree.bounds(target) { .Some(b) => b, .None => { return .Err(.Layout); } };
+          try allocated<bool>(self.out.integer("node",target));
+        }
+      }
+      if (!found) try allocated<bool>(self.out.fail(&doc,"no matching node"));
+      else try allocated<bool>(capture(self.a,&doc,&mut self.out,self.frame,host.scale,@cast<usize>(host.width),@cast<usize>(host.height),pixels,crop));
+    } else changed = try self.answer(p, k, host, tree, scratch, &doc);
+    peer := self.server.at(p);
+    if (peer.session.reply) {
+      match peer.channel.send(self.out.bytes.asStr()) {
+        .Ok(_) => {},
+        .Err(_) => { peer.channel.close(); return .Ok(changed); },
+      };
+    }
+    if (peer.session.single) peer.closing = true;
+    match peer.channel.flush() { .Ok(_) => {}, .Err(_) => { peer.channel.close(); } };
+    return .Ok(changed);
+  }
+
+  pub fn apply(self: &mut Self, host: &mut Host<A, M>) -> Result<bool, Failure> {
+    changed := false;
+    for (i: usize = 0; i < self.clients.len(); i++) {
+      ext := &mut self.clients.asMutSlice()[i].extension;
+      if (try delivered<bool>(ext.apply(&mut host.driver.runtime))) {
+        host.driver.dirty = true;
+        changed = true;
+      }
+    }
+    return .Ok(changed);
+  }
+
+  pub fn afterFrame(self: &mut Self, host: &Host<A, M>, tree: &Tree, treeChanged: bool) -> Result<bool, Failure> {
+    self.frame++;
+    if (treeChanged || self.revision == 0) self.revision++;
+    for (i: usize = 0; i < self.clients.len(); i++) {
+      c := &mut self.clients.asMutSlice()[i];
+      p := match self.server.peer(c.id) { .Some(peer) => peer, .None => { continue; } };
+      mask := p.session.topics;
+      if (mask == 0 || p.closing || p.channel.closed) continue;
+      for (t: usize = 0; t < 4; t++) {
+        if ((mask & (1u32 << t)) == 0) continue;
+        if (t == 2 && c.nextEvent == host.driver.history.next) continue;
+        if (t == 0 && p.revision == self.revision) continue;
+        if (t == 3 && p.frame != 0) continue;
+        try allocated<bool>(self.out.event(topicName(t)));
+        if (t == 3) try allocated<bool>(rootsWithPanel(tree, host.id, self.panel, &mut self.out));
+        else if (t == 2) {
+          c.nextEvent = host.driver.history.next;
+          try allocated<bool>(self.out.integer("frame", self.frame));
+          try allocated<bool>(self.out.integer("next", c.nextEvent));
+        } else try allocated<bool>(geometry(tree, host.width, host.height, host.scale, self.frame, &mut self.out));
+        if (t == 0) {
+          try allocated<bool>(self.out.integer("revision", self.revision));
+          p.revision = self.revision;
+        }
+        try allocated<bool>(self.out.finish());
+        match p.channel.send(self.out.bytes.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); break; } };
+      }
+      p.frame = self.frame;
+      if ((mask & protocol.TOPIC_HIGHLIGHT) != 0 && c.highlight != self.design.highlightVersion) {
+        try allocated<bool>(self.out.event("highlight"));
+        try allocated<bool>(self.out.integer("frame", self.frame));
+        try allocated<bool>(self.design.highlights(tree, "nodes", &mut self.out));
+        try allocated<bool>(self.out.finish());
+        match p.channel.send(self.out.bytes.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
+        c.highlight = self.design.highlightVersion;
+      }
+      if ((mask & protocol.TOPIC_PICK) != 0 && c.pick != self.design.pickVersion) {
+        try allocated<bool>(self.out.event("pick"));
+        try allocated<bool>(self.out.integer("frame", self.frame));
+        try allocated<bool>(self.out.boolean("on", self.design.picking));
+        if (self.design.picked.valid(tree)) {
+          try allocated<bool>(self.out.integer("node", self.design.picked.id));
+          try allocated<bool>(self.out.integer("picked", self.design.picked.id));
+        }
+        try allocated<bool>(self.out.finish());
+        match p.channel.send(self.out.bytes.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
+        c.pick = self.design.pickVersion;
+      }
+      if ((mask & protocol.TOPIC_EDITS) != 0 && c.edits != self.design.seq) {
+        try allocated<bool>(self.out.event("edits"));
+        try allocated<bool>(self.out.integer("frame", self.frame));
+        try allocated<bool>(self.out.integer("seq", self.design.seq));
+        try allocated<bool>(self.out.integer("open", self.design.openCount()));
+        try allocated<bool>(self.out.finish());
+        match p.channel.send(self.out.bytes.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
+        c.edits = self.design.seq;
+      }
+      if (try allocated<bool>(c.extension.topic(&host.driver.runtime, &mut self.buffer))) {
+        match p.channel.send(self.buffer.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
+      }
+      if (try allocated<bool>(c.extension.panelAt(&host.driver.runtime, self.frame, &mut self.buffer))) {
+        match p.channel.send(self.buffer.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
+      }
+      match p.channel.flush() { .Ok(_) => {}, .Err(_) => { p.channel.close(); } };
+    }
+    return .Ok(true);
+  }
+}

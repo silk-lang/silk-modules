@@ -1,0 +1,223 @@
+// Strong ordered entries for native collection users. Adapted from
+// js_map_storage.silk and js_set_algebra.silk. A host holding guest values
+// across collection must include appendRoots() in its external root list.
+import value { Value, equal, undefined, number, item }
+import std.collections.vec { Vec }
+import std.hash { splitmix64 }
+import std.num { f64IsNan, f64ToBits }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub struct Entry { pub key: Value, pub value: Value }
+struct Link { pair: Entry, next: u32 }
+pub owned struct Cursor { next: usize, done: bool }
+pub enum Predicate : u8 { Disjoint, Superset }
+pub interface Keys {
+  fn next(self: &mut Self) -> Result<Option<Value>,Value>;
+  fn close(self: &mut Self) -> Result<bool,Value>;
+}
+pub interface Entries {
+  fn next(self: &mut Self) -> Result<Option<Entry>,Value>;
+  fn close(self: &mut Self) -> Result<bool,Value>;
+}
+
+// All offsets in heads and next are one based. A failed bucket growth
+// leaves the old chains intact, including the just-committed insertion.
+pub owned struct Storage {
+  a: AllocRef,
+  entries: Vec<Link>,
+  heads: Vec<u32>,
+  count: usize,
+  cursors: usize,
+  growth: Option<AllocError>,
+}
+
+fn bucket(key: Value, size: usize) -> usize {
+  bits := (@cast<u64>(key.tag)<<32) | key.id;
+  if (key.tag == .Number) {
+    if (f64IsNan(key.number)) bits ^= 0x7ff8000000000000u64;
+    else if (key.number != 0.0) bits ^= f64ToBits(key.number);
+  } else if (key.tag == .BigInt) bits ^= f64ToBits(key.number);
+  return @cast<usize>(splitmix64(bits))&(size-1);
+}
+
+fn relink(entries: &mut [Link], heads: &mut [u32]) {
+  for (i: usize = 0; i < heads.len; i++) heads[i] = 0;
+  for (i: usize = 0; i < entries.len; i++) {
+    key := entries[i].pair.key;
+    if (key.tag == .Hole) continue;
+    slot := bucket(key,heads.len);
+    entries[i].next = heads[slot];
+    heads[slot] = @cast<u32>(i)+1;
+  }
+}
+
+impl Storage {
+  pub fn new(a: AllocRef) -> Result<Self,AllocError> {
+    result: Self = {.a = a, .entries = Vec<Link>.new(a), .heads = try Vec<u32>.zeroed(a,4), .growth = .None};
+    return .Ok(result);
+  }
+  pub fn size(self: &Self) -> usize { return self.count; }
+  pub fn takeGrowthError(self: &mut Self) -> Option<AllocError> {
+    error := self.growth;
+    self.growth = .None;
+    return error;
+  }
+  pub fn putMayFail(self: &Self) -> bool {
+    return self.entries.len() == self.entries.cap() || self.count+1 >= self.heads.len();
+  }
+  fn find(self: &Self, key: Value) -> u32 {
+    at := self.heads.asSlice()[bucket(key,self.heads.len())];
+    while (at != 0) {
+      link := &self.entries.asSlice()[at-1];
+      if (equal(key,link.pair.key,.SameValueZero)) return at;
+      at = link.next;
+    }
+    return 0;
+  }
+  pub fn has(self: &Self, key: Value) -> bool { return self.find(key) != 0; }
+  pub fn get(self: &Self, key: Value) -> Value {
+    at := self.find(key);
+    return at == 0 ? undefined() : self.entries.asSlice()[at-1].pair.value;
+  }
+  fn compact(self: &mut Self) {
+    if (self.cursors != 0 || self.entries.len() < self.heads.len() || self.count*2 >= self.entries.len()) return;
+    entries := self.entries.asMutSlice();
+    used: usize = 0;
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].pair.key.tag != .Hole) entries[used++] = entries[i];
+    }
+    self.entries.truncate(used);
+    relink(self.entries.asMutSlice(),self.heads.asMutSlice());
+  }
+  pub fn put(self: &mut Self, key: Value, value: Value) -> Result<bool,AllocError> {
+    if (key.tag == .Hole || key.tag == .Uninitialized || key.tag == .Binding || key.tag == .Private)
+      return .Err(.InvalidLayout);
+    if (key.tag == .Number && key.number == 0.0) key = number(0);
+    at := self.find(key);
+    if (at != 0) {
+      self.entries.asMutSlice()[at-1].pair.value = value;
+      return .Ok(false);
+    }
+    if (self.entries.len() >= 0xffffffffu32) return .Err(.Overflow);
+    slot := bucket(key,self.heads.len());
+    link: Link = {{key,value},self.heads.asSlice()[slot]};
+    try self.entries.push(link);
+    self.heads.asMutSlice()[slot] = @cast<u32>(self.entries.len());
+    self.count++;
+    if (self.count >= self.heads.len() && self.heads.len() < 0x40000000u32) {
+      match Vec<u32>.zeroed(self.a,self.heads.len()*2) {
+        .Ok(next) => {
+          self.heads = next;
+          relink(self.entries.asMutSlice(),self.heads.asMutSlice());
+        },
+        .Err(reason) => { self.growth = .Some(reason); },
+      }
+    }
+    self.compact();
+    return .Ok(true);
+  }
+  pub fn remove(self: &mut Self,key: Value) -> bool {
+    slot := bucket(key,self.heads.len());
+    at := self.heads.asSlice()[slot];
+    previous: u32 = 0;
+    while (at != 0) {
+      link := self.entries.asSlice()[at-1];
+      if (equal(key,link.pair.key,.SameValueZero)) {
+        if (previous == 0) self.heads.asMutSlice()[slot] = link.next;
+        else self.entries.asMutSlice()[previous-1].next = link.next;
+        self.entries.asMutSlice()[at-1].pair = {item(.Hole,0),undefined()};
+        self.count--;
+        self.compact();
+        return true;
+      }
+      previous = at;
+      at = link.next;
+    }
+    return false;
+  }
+  pub fn clear(self: &mut Self) {
+    self.count = 0;
+    if (self.cursors == 0) self.entries.clear();
+    else for (i: usize = 0; i < self.entries.len(); i++)
+      self.entries.asMutSlice()[i].pair = {item(.Hole,0),undefined()};
+    for (i: usize = 0; i < self.heads.len(); i++) self.heads.asMutSlice()[i] = 0;
+  }
+  // Close abandoned cursors explicitly. Exhaustion closes automatically.
+  pub fn cursor(self: &mut Self) -> Cursor {
+    self.cursors++;
+    return {0,false};
+  }
+  pub fn close(self: &mut Self, cursor: &mut Cursor) {
+    if (cursor.done) return;
+    cursor.done = true;
+    self.cursors--;
+    self.compact();
+  }
+  pub fn next(self: &mut Self, cursor: &mut Cursor) -> Option<Entry> {
+    if (cursor.done) return .None;
+    while (cursor.next < self.entries.len()) {
+      pair := self.entries.asSlice()[cursor.next++].pair;
+      if (pair.key.tag != .Hole) return .Some(pair);
+    }
+    self.close(cursor);
+    return .None;
+  }
+  pub fn appendRoots(self: &Self, roots: &mut Vec<Value>) -> Result<bool,AllocError> {
+    if (self.count > (~0usize)/2) return .Err(.Overflow);
+    try roots.reserve(self.count*2);
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      pair := self.entries.asSlice()[i].pair;
+      if (pair.key.tag == .Hole) continue;
+      try roots.push(pair.key);
+      try roots.push(pair.value);
+    }
+    return .Ok(true);
+  }
+
+  // With the external iterator selected, short circuiting closes it once.
+  // Pinned SilkJS preserves the normal false return and the pending throw.
+  pub fn predicate(self: &Self, which: Predicate, keys: &mut dyn Keys, pending: &mut Option<Value>)
+      -> Result<bool,Value> {
+    while (true) {
+      key := match try keys.next() { .Some(k) => k, .None => {return .Ok(true);} };
+      if (self.has(key) == (which == .Disjoint)) {
+        if let .Err(error) = keys.close() { *pending = .Some(error); }
+        return .Ok(false);
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn setUnion(self: &Self, a: AllocRef, keys: &mut dyn Keys, pending: &mut Option<Value>)
+      -> Result<Option<Storage>,AllocError> {
+    out := try Storage.new(a);
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      key := self.entries.asSlice()[i].pair.key;
+      if (key.tag != .Hole) try out.put(key,undefined());
+    }
+    while (true) {
+      maybe := match keys.next() {
+        .Ok(v) => v, .Err(error) => { *pending = .Some(error); return .Ok(.None); },
+      };
+      if let .Some(k) = maybe { try out.put(k,undefined()); }
+      else break;
+    }
+    return .Ok(.Some(out));
+  }
+
+  pub fn consume(self: &mut Self, entries: &mut dyn Entries, pending: &mut Option<Value>) -> Result<bool,AllocError> {
+    while (true) {
+      maybe := match entries.next() {
+        .Ok(v) => v, .Err(error) => { *pending = .Some(error); return .Ok(false); },
+      };
+      if let .Some(pair) = maybe {
+        if let .Err(error) = self.put(pair.key,pair.value) {
+          _ := entries.close();
+          return .Err(error);
+        }
+      } else break;
+    }
+    return .Ok(true);
+  }
+}

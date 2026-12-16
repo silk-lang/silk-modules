@@ -1,0 +1,329 @@
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.text { eq, findStr }
+import std.fs
+import std.os.fs as os
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.env
+import std.io
+import std.path
+import std.proc { Command }
+import std.json { JsonDoc }
+import mod { Manifest, Graph }
+import content { InstallOptions }
+import git { isArchive }
+
+fn launch(a: AllocRef, root: str, dir: str, fallback: str, pkg: Manifest, event: str, script: str, args: &[str]) -> Result<i32, AllocError> {
+  shell := event.len > 0;
+  cmd := Command.new(a, shell ? "/bin/sh" : args[0]);
+  cmd.cwd(dir);
+  bin := try path.join(a, dir, "node_modules/.bin");
+  if (!eq(root, dir)) {
+    // Isolated package installations link their dependencies beside them.
+    if (path.hasPrefixPath(dir,root) && (match findStr(dir, "/node_modules/.sjs/", 0) { .Some(_) => true, _ => false })) {
+      parent := path.parent(dir);
+      if (pkg.name.len > 0 && pkg.name[0] == '@') parent = path.parent(parent);
+      try bin.push(':');
+      try bin.pushStr(parent);
+      try bin.pushStr("/.bin");
+    }
+    try bin.push(':');
+    try bin.pushStr(root);
+    try bin.pushStr("/node_modules/.bin");
+  }
+  if let .Some(search) = try env.get(a, "PATH") {
+    try bin.push(':');
+    try bin.pushStr(search.asStr());
+  }
+  if (fallback.len > 0) {
+    try bin.push(':');
+    try bin.pushStr(fallback);
+  }
+  cwd := try env.cwd(a);
+  file := try path.join(a, dir, "package.json");
+  cmd.env("PATH", bin.asStr());
+  cmd.env("npm_config_user_agent", "silkjs/vel");
+  cmd.env("INIT_CWD", cwd.asStr());
+  cmd.env("npm_package_name", pkg.name);
+  cmd.env("npm_package_version", pkg.version);
+  cmd.env("npm_package_json", file.asStr());
+  if (shell) {
+    cmd.env("npm_lifecycle_event", event);
+    cmd.env("npm_lifecycle_script", script);
+    source := try ByteBuf.fromStr(a, script);
+    if (args.len > 0) try source.pushStr(" \"$@\"");
+    cmd.arg("-c");
+    cmd.arg(source.asStr());
+    cmd.arg("silkjs");
+    cmd.args(args);
+  } else cmd.args(args[1..]);
+  return match cmd.status() {
+    .Ok(status) => .Ok(match status { .Exited(code) => code, .Signaled(sig) => 128 + sig }),
+    .Err(_) => { io.eprintln("silkjs: could not start command"); return .Ok(1); },
+  };
+}
+
+fn run(a: AllocRef, root: str, dir: str, fallback: str, doc: &JsonDoc, exec: bool, args: &[str], optional: bool) -> Result<i32, AllocError> {
+  pkg := match Manifest.read(doc, doc.root()) { .Some(v) => v, .None => { return .Ok(1); }, };
+  if (exec) {
+    if (args.len == 0) { io.eprintln("silkjs: exec needs a command"); return .Ok(1); }
+    return launch(a, root, dir, fallback, pkg, "", "", args);
+  }
+  if (args.len == 0) {
+    if let .Some(group) = doc.get(doc.root(), "scripts") {
+      iter := doc.entries(group);
+      while (true) {
+        item := match iter.next() { .Some(v) => v, .None => { break; }, };
+        if let .Some(text) = doc.asStr(item.val) {
+          io.print(item.key);
+          io.print(": ");
+          io.println(text);
+        }
+      }
+    }
+    return .Ok(0);
+  }
+  if let .None = pkg.script(args[0]) {
+    if (optional) return .Ok(0);
+    io.eprint("silkjs: no such script ");
+    io.eprintln(args[0]);
+    return .Ok(1);
+  }
+  names: [3]str = { "pre", "", "post" };
+  start: usize = args.len > 1 && eq(args[1], "--") ? 2 : 1;
+  for (i: usize = 0; i < 3; i++) {
+    event := try ByteBuf.fromStr(a, names[i]);
+    try event.pushStr(args[0]);
+    if let .Some(body) = pkg.script(event.asStr()) {
+      code := try launch(a, root, dir, fallback, pkg, event.asStr(), body, i == 1 ? args[start..] : args[..0]);
+      if (code != 0) return .Ok(code);
+    }
+  }
+  return .Ok(0);
+}
+
+fn after(a: AllocRef, members: &[Manifest], byName: &HashMap<str, usize>, seen: &mut [bool],
+  order: &mut Vec<usize>, index: usize, event: str) -> Result<bool, AllocError> {
+  if (seen[index]) return .Ok(true);
+  seen[index] = true;
+  deps := try members[index].dependencies(a);
+  for (i: usize = 0; i < deps.len(); i++) {
+    if let .Some(other) = byName.get(&deps.asSlice()[i].name) {
+      try after(a, members, byName, seen, order, *other, event);
+    }
+  }
+  if (index > 0) {
+    if let .Some(cmd) = members[index].script(event) {
+      if (cmd.len > 0) try order.push(index);
+    }
+  }
+  return .Ok(true);
+}
+
+fn fallbackDir(a: AllocRef, executable: str) -> Result<ByteBuf, AllocError> {
+  tmp := match fs.createTempDir(a, "sjs-bin-") { .Ok(v) => v, _ => { return .Ok(ByteBuf.new(a)); } };
+  target := try ByteBuf.fromStr(a,executable);
+  link := try path.join(a,tmp.asStr(),"node");
+  from := try target.asCStr();
+  to := try link.asCStr();
+  if (unsafe { os.symlink(from,to) } != 0) {
+    _ := fs.removeDirAll(a,tmp.asStr());
+    return .Ok(ByteBuf.new(a));
+  }
+  return .Ok(tmp);
+}
+
+pub fn dispatch(a: AllocRef, root: str, paths: &[str], manifests: &[ByteBuf], index: usize,
+  exec: bool, args: &[str], all: bool, optional: bool, executable: str) -> Result<i32, AllocError> {
+  order := Vec<usize>.new(a);
+  recursive := all && !exec && args.len > 0;
+  if (recursive) {
+    docs := Vec<JsonDoc>.new(a);
+    for (i: usize = 0; i < manifests.len; i++) {
+      doc := match JsonDoc.parse(a, manifests[i].asStr()) { .Ok(v) => v, .Err(_) => { io.eprintln("silkjs: invalid package.json"); return .Ok(1); }, };
+      try docs.push(doc);
+    }
+    members := Vec<Manifest>.new(a);
+    seen := Vec<bool>.new(a);
+    byName := HashMap<str, usize>.new(a);
+    for (i: usize = 0; i < docs.len(); i++) {
+      doc := &docs.asSlice()[i];
+      member := match Manifest.read(doc, doc.root()) { .Some(v) => v, .None => { io.eprintln("silkjs: invalid package.json"); return .Ok(1); }, };
+      try members.push(member);
+      try seen.push(false);
+      if (member.name.len > 0) try byName.insert(member.name, i);
+    }
+    for (i: usize = 1; i < docs.len(); i++) try after(a, members.asSlice(), &byName, seen.asMutSlice(), &mut order, i, args[0]);
+    if (order.len() == 0 && !optional) {
+      io.eprint("silkjs: no package of the workspace has a script named ");
+      io.eprintln(args[0]);
+      return .Ok(1);
+    }
+  } else try order.push(index);
+  for (j: usize = 0; j < order.len(); j++) {
+    i := order.asSlice()[j];
+    folder := try path.join(a, root, i == 0 ? "" : paths[i]);
+    if (recursive) { io.print("in "); io.println(folder.asStr()); }
+    doc := match JsonDoc.parse(a, manifests[i].asStr()) { .Ok(v) => v, .Err(_) => { io.eprintln("silkjs: invalid package.json"); return .Ok(1); }, };
+    // Place the current executable last on PATH only for this process.
+    // A real Node installation or project-local shim still takes priority.
+    tmp := try fallbackDir(a,executable);
+    if (tmp.len() == 0) { io.eprintln("silkjs: cannot prepare command path"); return .Ok(1); }
+    outcome := run(a, root, folder.asStr(), tmp.asStr(), &doc, exec, args, optional);
+    _ := fs.removeDirAll(a, tmp.asStr());
+    status := try outcome;
+    if (status != 0) return .Ok(status);
+  }
+  return .Ok(0);
+}
+
+// Build plans are separate from the graph. An existing lockfile describes
+// package contents and edges, while the current project decides permissions.
+pub struct Policy<'a> {
+  pub root: Manifest<'a>,
+  pub executable: str<'a>,
+  pub ignore: bool,
+  pub quiet: bool,
+}
+
+pub owned struct Plan {
+  pub enabled: Vec<bool>,
+  order: Vec<usize>,
+  pub blocked: ByteBuf,
+}
+
+struct Visit { index: usize, edge: usize }
+
+pub fn plan(a: AllocRef, graph: &Graph, chosen: &[bool], policy: Policy, options: InstallOptions) -> Result<Plan, AllocError> {
+  p: Plan = { Vec<bool>.new(a), Vec<usize>.new(a), ByteBuf.new(a) };
+  if (policy.ignore) return .Ok(p);
+  seen := Vec<bool>.new(a);
+  stack := Vec<Visit>.new(a);
+  for (i: usize = 0; i < graph.count(); i++) { try p.enabled.push(false); try seen.push(false); }
+  n := graph.importerCount();
+  // Iterative postorder terminates even on cycles or deep dependency chains.
+  for (turn: usize = 1; turn <= n; turn++) {
+    start := turn == n ? 0 : turn;
+    if (seen.asSlice()[start] || (chosen.len > 0 && !chosen[start])) continue;
+    first: Visit = { start, 0 };
+    seen.asMutSlice()[start] = true;
+    try stack.push(first);
+    while (stack.len() > 0) {
+      pos := stack.len()-1;
+      top := stack.asSlice()[pos];
+      edges := graph.edges(top.index);
+      if (top.edge == edges.len) {
+        try p.order.push(top.index);
+        _ := stack.pop();
+        continue;
+      }
+      stack.asMutSlice()[pos].edge++;
+      child := edges[top.edge].target;
+      if (seen.asSlice()[child] || (child < n && chosen.len > 0 && !chosen[child])) continue;
+      node := match graph.node(child) { .Some(v) => v, _ => { continue; } };
+      if (child >= n && !node.manifest.supports(options.os,options.cpu,options.libc)) continue;
+      seen.asMutSlice()[child] = true;
+      next: Visit = { child, 0 };
+      try stack.push(next);
+      if (child >= n && (node.manifest.hasInstallScript || (node.manifest.hasPrepare && isArchive(node.tarball)))) {
+        match policy.root.buildRule(node.name,node.version) {
+          .Some(allowed) => { p.enabled.asMutSlice()[child] = allowed; },
+          .None => {
+            try p.blocked.pushStr(node.name);
+            try p.blocked.push('@');
+            try p.blocked.pushStr(node.version);
+            try p.blocked.push('\n');
+          },
+        };
+      }
+    }
+  }
+  return .Ok(p);
+}
+
+fn processHooks(a: AllocRef, p: &Plan, graph: &Graph, root: str, paths: &[str], policy: Policy, fallback: &mut ByteBuf) -> Result<i32, AllocError> {
+  events: [4]str = { "preinstall", "install", "postinstall", "prepare" };
+  empty := Vec<str>.new(a);
+  for (pass: usize = 0; pass < 2; pass++) {
+    for (i: usize = 0; i < p.order.len(); i++) {
+      index := p.order.asSlice()[i];
+      member := index < paths.len;
+      if (member != (pass == 1) || (!member && !p.enabled.asSlice()[index])) continue;
+      node := match graph.node(index) { .Some(v) => v, _ => { return .Ok(1); } };
+      folder := ByteBuf.new(a);
+      marker := ByteBuf.new(a);
+      if (member) {
+        folder = try path.join(a,root,index == 0 ? "" : paths[index]);
+      } else {
+        key := try graph.key(a,index);
+        for (j: usize = 0; j < node.name.len; j++) if (key.asStr()[j] == '/') key.asMutBytes()[j] = '+';
+        store := try path.join(a,root,"node_modules/.sjs");
+        home := try path.join(a,store.asStr(),key.asStr());
+        marker = try path.join(a,home.asStr(),".built");
+        if (fs.exists(a,marker.asStr())) continue;
+        modules := try path.join(a,home.asStr(),"node_modules");
+        folder = try path.join(a,modules.asStr(),node.name);
+      }
+      file := try path.join(a,folder.asStr(),"package.json");
+      raw := match fs.readFile(a,file.asStr()) { .Ok(v) => v, _ => { return .Ok(1); } };
+      doc := match JsonDoc.parse(a,raw.asStr()) { .Ok(v) => v, _ => { return .Ok(1); } };
+      pkg := match Manifest.read(&doc,doc.root()) { .Some(v) => v, _ => { return .Ok(1); } };
+      for (j: usize = 0; j < 4; j++) {
+        event := events[j];
+        if (j == 3 && !member && !isArchive(node.tarball)) continue;
+        body := match pkg.script(event) { .Some(v) => v, _ => "" };
+        if (j == 1 && !member && body.len == 0 && (match pkg.script("preinstall") { .Some(v) => v.len == 0, _ => true })) {
+          gyp := try path.join(a,folder.asStr(),"binding.gyp");
+          if (fs.exists(a,gyp.asStr())) body = "node-gyp rebuild";
+        }
+        if (body.len == 0) continue;
+        if (fallback.len() == 0) {
+          *fallback = try fallbackDir(a,policy.executable);
+          if (fallback.len() == 0) return .Ok(1);
+        }
+        code := try launch(a,root,folder.asStr(),fallback.asStr(),pkg,event,body,empty.asSlice());
+        if (code != 0) {
+          io.eprint("silkjs: failed ");
+          io.eprint(event);
+          io.eprint(" in ");
+          io.eprint(folder.asStr());
+          io.eprint(" (");
+          io.eprint(pkg.name);
+          io.eprint("@");
+          io.eprint(pkg.version);
+          io.eprintln(")");
+          return .Ok(code);
+        }
+      }
+      if (!member) {
+        if let .Err(_) = fs.writeFileAtomic(a,marker.asStr(),"built\n") { return .Ok(1); }
+      }
+    }
+  }
+  return .Ok(0);
+}
+
+pub fn lifecycle(a: AllocRef, p: &Plan, graph: &Graph, root: str, paths: &[str], policy: Policy) -> Result<i32, AllocError> {
+  fallback := ByteBuf.new(a);
+  outcome := processHooks(a,p,graph,root,paths,policy,&mut fallback);
+  if (fallback.len() > 0) { _ := fs.removeDirAll(a,fallback.asStr()); }
+  return outcome;
+}
+
+// Keep the caller's working directory. Resolve the chosen binary explicitly
+// from the isolated project so a different command on PATH cannot win.
+pub fn packageCommand(a: AllocRef, project: str, origin: str, pkg: Manifest, command: str,
+    args: &[str], executable: str) -> Result<i32, AllocError> {
+  bin := try path.join(a,project,"node_modules/.bin");
+  full := try path.join(a,bin.asStr(),command);
+  words := Vec<str>.new(a);
+  try words.push(full.asStr());
+  for (i: usize = 0; i < args.len; i++) try words.push(args[i]);
+  tmp := try fallbackDir(a,executable);
+  if (tmp.len() == 0) return .Ok(1);
+  result := launch(a,project,origin,tmp.asStr(),pkg,"","",words.asSlice());
+  _ := fs.removeDirAll(a,tmp.asStr());
+  return result;
+}

@@ -1,0 +1,499 @@
+// Fontations model/metrics via Silk. All exact fields contain signed
+// 48.16 values. Keep the line endpoints separate through scaling since
+// rounding the line's height can give a different result.
+import fonts.directory { Os2 }
+import fonts.parse { Font, fontTable, leftSideBearing }
+import fonts.glyf { Point, glyphData, loadAt, loadPoints, phantom }
+import fonts.cff_model { Model, Subfont }
+import fonts.cff_eval { measure, draw }
+import fonts.cff_bounds { Bounds }
+import fonts.path_sink { PathSink }
+import fonts.variations { globalDelta, metricDelta, advanceXFixed, advanceYFixed, verticalCount, statedOrigin }
+import fonts.variation_store { Coords, divRound, clamp, isDefault }
+import fonts.view { word, signedWord, subWide }
+import std.collections { Vec }
+import std.mem.allocator { AllocRef }
+
+pub struct Line {
+  pub ascender: i64, pub descender: i64, pub gap: i64,
+}
+
+pub struct Metrics {
+  pub unitsPerEm: usize, pub rawUnitsPerEm: usize, pub numGlyphs: usize,
+  pub bounds: [4]i64,
+  pub hhea: Option<Line>, pub vhea: Option<Line>, pub typo: Option<Line>, pub win: Option<Line>,
+  pub useTypo: bool,
+  pub maxHAdvance: Option<i64>, pub maxVAdvance: Option<i64>,
+  pub xHeight: Option<i64>, pub capHeight: Option<i64>, pub averageCharWidth: Option<i64>,
+}
+
+fn fixed(b: str, offset: usize) -> i64 { return @cast<i64>(signedWord(b,offset))*65536; }
+
+fn line(font: &Font, coords: &Coords, data: str, at: usize, vertical: bool) -> Line {
+  a := fixed(data,at)+globalDelta(font,coords,vertical ? 0x76617363 : 0x68617363);
+  d := fixed(data,at+2)+globalDelta(font,coords,vertical ? 0x76647363 : 0x68647363);
+  g := fixed(data,at+4)+globalDelta(font,coords,vertical ? 0x766c6770 : 0x686c6770);
+  out: Line = {a < 0 ? -a : a,d > 0 ? -d : d,g};
+  return out;
+}
+
+impl Metrics {
+  pub fn read(font: &Font, coords: &Coords) -> Self {
+    m: Self = {};
+    m.hhea = .None;
+    m.vhea = .None;
+    m.typo = .None;
+    m.win = .None;
+    m.maxHAdvance = .None;
+    m.maxVAdvance = .None;
+    m.xHeight = .None;
+    m.capHeight = .None;
+    m.averageCharWidth = .None;
+    head := fontTable(font,0x68656164);
+    m.unitsPerEm = @cast<usize>(font.unitsPerEm);
+    m.rawUnitsPerEm = word(head,18);
+    m.numGlyphs = font.numGlyphs;
+    for (i: usize = 0; i < 4; i++) m.bounds[i] = fixed(head,36+i*2);
+    h := fontTable(font,0x48484541);
+    if (h.len < 38) h = fontTable(font,0x68686561);
+    if (h.len >= 36) {
+      m.hhea = .Some(line(font,coords,h,4,false));
+      m.maxHAdvance = .Some(@cast<i64>(word(h,10))*65536);
+    }
+    if (font.vhea.len >= 36) {
+      m.vhea = .Some(line(font,coords,font.vhea,4,true));
+      m.maxVAdvance = .Some(@cast<i64>(word(font.vhea,10))*65536);
+    }
+    os := font.os2;
+    if let .Some(table) = Os2.read(os) {
+      m.typo = .Some(line(font,coords,os,68,false));
+      m.useTypo = table.useTypographicMetrics();
+      win: Line = {};
+      win.ascender = @cast<i64>(word(os,74))*65536+globalDelta(font,coords,0x68636c61);
+      win.descender = -(@cast<i64>(word(os,76))*65536+globalDelta(font,coords,0x68636c64));
+      m.win = .Some(win);
+      m.averageCharWidth = .Some(@cast<i64>(table.averageCharWidth())*65536);
+      if (table.version >= 2 && os.len >= 88) m.xHeight = .Some(fixed(os,86)+globalDelta(font,coords,0x78686774));
+      if (table.version >= 2 && os.len >= 90) m.capHeight = .Some(fixed(os,88)+globalDelta(font,coords,0x63706874));
+    }
+    return m;
+  }
+
+  pub fn hLine(self: &Self) -> Option<Line> {
+    if (self.useTypo) return self.typo;
+    if let .Some(v) = self.hhea { if (v.ascender != 0 || v.descender != 0) return self.hhea; }
+    if let .Some(v) = self.typo { if (v.ascender != 0 || v.descender != 0) return self.typo; }
+    if let .Some(_) = self.win { return self.win; }
+    return self.hhea;
+  }
+
+  pub fn originLine(self: &Self) -> Line {
+    if let .Some(v) = self.hLine() { return v; }
+    em := @cast<i64>(self.unitsPerEm)*65536;
+    a := divRound(em*4,5);
+    out: Line = {a,a-em,0};
+    return out;
+  }
+}
+
+pub struct Extents<T> {
+  pub xBearing: T, pub yBearing: T, pub width: T, pub height: T,
+}
+
+pub struct Measurement<T> {
+  pub horizontal: T, pub vertical: T, pub origin: T,
+  pub extents: Option<Extents<T>>,
+}
+
+fn coord(v: f64) -> i64 {
+  n := @cast<f64>(@cast<f32>(v))*65536.0;
+  return @cast<i64>(n < 0.0 ? n-0.5 : n+0.5);
+}
+
+pub fn fromBounds(x: i64, y: i64, x2: i64, y2: i64) -> Extents<i64> {
+  box: Extents<i64> = {x < x2 ? x : x2,y > y2 ? y : y2,x < x2 ? x2-x : x-x2,y < y2 ? y2-y : y-y2};
+  return box;
+}
+
+fn controlBox(points: &[Point]) -> Extents<i64> {
+  box: Extents<i64> = {};
+  if (points.len == 0) return box;
+  x := points[0].x;
+  y := points[0].y;
+  x2 := x;
+  y2 := y;
+  for (i: usize = 1; i < points.len; i++) {
+    if (points[i].x < x) x = points[i].x;
+    if (points[i].x > x2) x2 = points[i].x;
+    if (points[i].y < y) y = points[i].y;
+    if (points[i].y > y2) y2 = points[i].y;
+  }
+  return fromBounds(coord(x),coord(y),coord(x2),coord(y2));
+}
+
+struct CffPoints<'a> {
+  transform: Bounds,
+  points: &'a mut Vec<Point>,
+}
+
+impl<'a> CffPoints<'a> {
+  fn point(self: &mut Self, x: f64, y: f64) -> bool {
+    p := self.transform.position(x,y);
+    out: Point = {@cast<f64>(p.x)/65536.0,@cast<f64>(p.y)/65536.0,0,false};
+    return match self.points.push(out) { .Ok(_) => true, .Err(_) => false };
+  }
+}
+
+impl<'a> PathSink for CffPoints<'a> {
+  fn moveTo(self: &mut Self, x: f64, y: f64) -> bool { return self.point(x,y); }
+  fn lineTo(self: &mut Self, x: f64, y: f64) -> bool { return self.point(x,y); }
+  fn quadTo(self: &mut Self, a: f64, b: f64, x: f64, y: f64) -> bool {
+    return self.point(a,b) && self.point(x,y);
+  }
+  fn curveTo(self: &mut Self, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> bool {
+    return self.point(a,b) && self.point(c,d) && self.point(x,y);
+  }
+  fn close(self: &mut Self) -> bool { return true; }
+}
+
+pub struct GlyphMetrics<'a> {
+  font: Font<'a>, coords: Coords, points: Vec<Point>,
+  cff: Model<'a>, subfont: Subfont, selected: usize,
+  pub global: Metrics, pub line: Line, pub vertical: bool,
+}
+
+pub struct Glyph {
+  pub exact: Measurement<i64>,
+  line: Line, vertical: bool, stated: bool, units: usize,
+}
+
+impl<'a> GlyphMetrics<'a> {
+  pub fn new(a: AllocRef, font: Font<'a>, coords: Coords) -> Self {
+    if (isDefault(&coords)) coords.count = 0;
+    metrics := Metrics.read(&font,&coords);
+    m: Self = {font,coords,Vec<Point>.new(a),{},{},65536,metrics,metrics.originLine(),verticalCount(&font) != 0};
+    if let .Some(cff) = Model.open(&font) { m.cff = cff; }
+    return m;
+  }
+
+  pub fn axes(self: &Self) -> usize {
+    n := word(self.font.fvar,8);
+    if (word(self.font.gvar,4) > n) n = word(self.font.gvar,4);
+    if (self.cff.store != 0 && self.cff.store < self.cff.bytes.len) {
+      regions := subWide(self.cff.bytes[self.cff.store..],2,4);
+      if (word(regions,0) > n) n = word(regions,0);
+    }
+    return n;
+  }
+
+  pub fn loadPoints(self: &mut Self, id: usize, coords: &Coords) -> Option<&[Point]> {
+    if (self.font.loca.len != 0) {
+      if (!loadPoints(&self.font,coords,id,&mut self.points,true)) return .None;
+    } else {
+      if (self.cff.bytes.len == 0 || id >= self.global.numGlyphs) return .None;
+      index := try self.cff.selectFont(id);
+      sub := Subfont.read(&self.cff,index,coords);
+      self.points.clear();
+      sink: CffPoints = {Bounds.new(&self.cff.matrix,&sub.matrix,self.cff.upem),&mut self.points};
+      if (!draw(&self.cff,&sub,id,coords,&mut sink)) return .None;
+    }
+    return .Some(self.points.asSlice());
+  }
+
+  pub fn extents(self: &mut Self, id: usize) -> Option<Extents<i64>> {
+    font := &self.font;
+    if (id >= font.numGlyphs) return .None;
+    box: Extents<i64> = {};
+    if let .Some(data) = glyphData(font,id) {
+      if (self.coords.count != 0) {
+        if (!loadAt(font,&self.coords,id,&mut self.points)) return .None;
+        return .Some(controlBox(self.points.asSlice()));
+      }
+      if (data.len == 0 || word(data,0) == 0) return .Some(box);
+      box.xBearing = @cast<i64>(leftSideBearing(font,id))*65536;
+      box.yBearing = fixed(data,8);
+      box.width = fixed(data,6)-fixed(data,2);
+      box.height = box.yBearing-fixed(data,4);
+      return .Some(box);
+    }
+    if (self.cff.bytes.len == 0) return .None;
+    choice := try self.cff.selectFont(id);
+    if (self.selected != choice) {
+      self.subfont = Subfont.read(&self.cff,choice,&self.coords);
+      self.selected = choice;
+    }
+    m := measure(&self.cff,&self.subfont,id,&self.coords);
+    if (m.boundsError.len != 0) return .None;
+    if (!m.bounds.empty) {
+      box.xBearing = m.bounds.xMin;
+      box.yBearing = m.bounds.yMax;
+      box.width = m.bounds.xMax-m.bounds.xMin;
+      box.height = m.bounds.yMax-m.bounds.yMin;
+    }
+    return .Some(box);
+  }
+
+  // Advance-only queries avoid materializing glyphs or computing bounds.
+  pub fn hAdvanceExact(self: &Self, id: usize) -> i64 {
+    if (self.font.numMetrics == 0) return @cast<i64>(self.global.unitsPerEm/2)*65536;
+    return advanceXFixed(&self.font,&self.coords,id);
+  }
+
+  pub fn vAdvanceExact(self: &Self, id: usize) -> i64 {
+    if (!self.vertical) return self.line.ascender-self.line.descender;
+    return -advanceYFixed(&self.font,&self.coords,id);
+  }
+
+  pub fn hAdvance(self: &Self, id: usize) -> f32 { return @cast<f32>(self.hAdvanceExact(id))/65536.0f; }
+  pub fn vAdvance(self: &Self, id: usize) -> f32 { return @cast<f32>(self.vAdvanceExact(id))/65536.0f; }
+
+  pub fn advances(self: &Self, ids: &[usize], out: &mut [i64], vertical: bool) -> usize {
+    n := ids.len < out.len ? ids.len : out.len;
+    if (vertical) {
+      for (i: usize = 0; i < n; i++) out[i] = self.vAdvanceExact(ids[i]);
+    } else {
+      for (i: usize = 0; i < n; i++) out[i] = self.hAdvanceExact(ids[i]);
+    }
+    return n;
+  }
+
+  pub fn boxes(self: &mut Self, ids: &[usize], out: &mut [Option<Extents<i64>>]) -> usize {
+    n := ids.len < out.len ? ids.len : out.len;
+    for (i: usize = 0; i < n; i++) out[i] = self.extents(ids[i]);
+    return n;
+  }
+
+  pub fn origins(self: &mut Self, ids: &[usize], out: &mut [i64]) -> usize {
+    n := ids.len < out.len ? ids.len : out.len;
+    for (i: usize = 0; i < n; i++) out[i] = self.origin(ids[i]);
+    return n;
+  }
+
+  pub fn origin(self: &mut Self, id: usize) -> i64 {
+    if let .Some(y) = self.stated(id) { return y; }
+    if let .Some(e) = self.extents(id) {
+      return e.yBearing+((self.line.ascender-self.line.descender-e.height) >> 1);
+    }
+    return self.line.ascender;
+  }
+
+  pub fn stated(self: &Self, id: usize) -> Option<i64> {
+    font := &self.font;
+    if (font.vorg.len >= 8) {
+      base := statedOrigin(font.vorg,id);
+      return .Some(@cast<i64>(base)*65536+metricDelta(font.vvar,&self.coords,id,20));
+    }
+    if (!self.vertical) return .None;
+    data := try glyphData(font,id);
+    n := verticalCount(font);
+    pos := id < n ? 4*id+2 : 4*n+2*(id-n);
+    return .Some(fixed(data,8)+fixed(font.vmtx,pos)+phantom(font,&self.coords,id,2));
+  }
+
+  pub fn glyph(self: &mut Self, id: usize) -> Glyph {
+    e := self.extents(id);
+    return self.withExtents(id,e);
+  }
+
+  pub fn withExtents(self: &Self, id: usize, e: Option<Extents<i64>>) -> Glyph {
+    g: Glyph = {};
+    g.line = self.line;
+    g.vertical = self.vertical;
+    g.units = self.global.unitsPerEm;
+    g.exact.extents = e;
+    g.exact.horizontal = self.hAdvanceExact(id);
+    height := g.line.ascender-g.line.descender;
+    g.exact.vertical = self.vAdvanceExact(id);
+    if let .Some(origin) = self.stated(id) {
+      g.exact.origin = origin;
+      g.stated = true;
+    } else {
+      g.exact.origin = g.line.ascender;
+      if let .Some(e) = g.exact.extents { g.exact.origin = e.yBearing+((height-e.height) >> 1); }
+    }
+    return g;
+  }
+}
+
+fn scale(v: i64, factor: f32) -> f32 {
+  return @cast<f32>(v)/65536.0f*factor;
+}
+
+fn coarse(v: i64, factor: i64) -> i32 {
+  return @cast<i32>(divRound(@cast<i64>(@cast<i32>((v+32768) >> 16))*factor,65536));
+}
+
+// Retain 48.16 through endpoint subtraction. Large shears can put a
+// transformed endpoint outside i32 even when its difference fits.
+fn roundAway(v: i64) -> i64 {
+  return (v+(v < 0 ? 32767 : 32768)) & -65536;
+}
+
+pub struct LineEnds<T> {
+  pub ascender: T, pub descender: T,
+}
+
+pub interface GlyphExtentsProvider {
+  fn extents(self: &Self, id: usize) -> Option<Extents<f32>>;
+}
+
+pub struct ScaleF32 {
+  x: f32, y: f32, pub ppem: f32, round: bool,
+}
+
+fn rounded(v: f32) -> f32 {
+  if (v >= 8388608.0f || v <= -8388608.0f || v != v) return v;
+  return @cast<f32>(@cast<i32>(v < 0.0f ? v-0.5f : v+0.5f));
+}
+
+impl ScaleF32 {
+  pub fn new(x: f32, y: f32, units: usize) -> Self {
+    em := units == 0 ? 1.0f : @cast<f32>(units);
+    s: Self = {x/em,y/em,x > y ? x : y,false};
+    return s;
+  }
+
+  pub fn rounded(x: f32, y: f32, units: usize) -> Self {
+    s := ScaleF32.new(x,y,units);
+    s.round = true;
+    return s;
+  }
+
+  pub fn scaleX(self: &Self, value: i64) -> f32 {
+    v := scale(value,self.x);
+    return self.round ? rounded(v) : v;
+  }
+
+  pub fn scaleY(self: &Self, value: i64) -> f32 {
+    v := scale(value,self.y);
+    return self.round ? rounded(v) : v;
+  }
+
+  pub fn half(v: f32) -> f32 { return v*0.5f; }
+
+  pub fn extents(self: &Self, e: Extents<i64>) -> Extents<f32> {
+    box: Extents<f32> = {self.scaleX(e.xBearing),self.scaleY(e.yBearing),self.scaleX(e.width),self.scaleY(e.height)};
+    return box;
+  }
+
+  pub fn line(self: &Self, raw: Line, supplied: Option<LineEnds<f32>>) -> LineEnds<f32> {
+    if let .Some(v) = supplied { return v; }
+    ends: LineEnds<f32> = {self.scaleY(raw.ascender),self.scaleY(raw.descender)};
+    return ends;
+  }
+
+  pub fn advances(self: &Self, m: &GlyphMetrics, ids: &[usize], out: &mut [f32], vertical: bool,
+                  supplied: Option<LineEnds<f32>>) -> usize {
+    n := ids.len < out.len ? ids.len : out.len;
+    if (!vertical) {
+      for (i: usize = 0; i < n; i++) out[i] = self.scaleX(m.hAdvanceExact(ids[i]));
+    } else if (m.vertical) {
+      for (i: usize = 0; i < n; i++) out[i] = self.scaleY(m.vAdvanceExact(ids[i]));
+    } else {
+      l := self.line(m.line,supplied);
+      for (i: usize = 0; i < n; i++) out[i] = l.ascender-l.descender;
+    }
+    return n;
+  }
+
+  pub fn measure(self: &Self, g: &Glyph, supplied: Option<LineEnds<f32>>) -> Measurement<f32> {
+    box: Option<Extents<f32>> = .None;
+    if let .Some(e) = g.exact.extents { box = .Some(self.extents(e)); }
+    return self.withInk(g,supplied,box);
+  }
+
+  // The provider is borrowed only for this call. Its answer replaces the
+  // whole ink query, even for glyphs whose ink is explicitly unavailable.
+  pub fn query(self: &Self, m: &mut GlyphMetrics, id: usize, supplied: Option<LineEnds<f32>>,
+               ink: Option<&dyn GlyphExtentsProvider>) -> Measurement<f32> {
+    if let .Some(provider) = ink {
+      g := m.withExtents(id,.None);
+      return self.withInk(&g,supplied,provider.extents(id));
+    }
+    g := m.glyph(id);
+    return self.measure(&g,supplied);
+  }
+
+  pub fn batch(self: &Self, m: &mut GlyphMetrics, ids: &[usize], out: &mut [Measurement<f32>],
+               supplied: Option<LineEnds<f32>>, ink: Option<&dyn GlyphExtentsProvider>) -> usize {
+    n := ids.len < out.len ? ids.len : out.len;
+    for (i: usize = 0; i < n; i++) out[i] = self.query(m,ids[i],supplied,ink);
+    return n;
+  }
+
+  pub fn withInk(self: &Self, g: &Glyph, supplied: Option<LineEnds<f32>>, box: Option<Extents<f32>>) -> Measurement<f32> {
+    l := self.line(g.line,supplied);
+    height := l.ascender-l.descender;
+    m: Measurement<f32> = {};
+    m.extents = box;
+    m.horizontal = self.scaleX(g.exact.horizontal);
+    m.vertical = g.vertical ? self.scaleY(g.exact.vertical) : height;
+    m.origin = g.stated ? self.scaleY(g.exact.origin) : l.ascender;
+    if let .Some(e) = box {
+      if (!g.stated) m.origin = e.yBearing+ScaleF32.half(height-e.height);
+    }
+    return m;
+  }
+}
+
+pub struct Scale26Dot6 {
+  x: i64, y: i64, pub ppem: f32,
+}
+
+impl Scale26Dot6 {
+  pub fn new(x: f32, y: f32, units: usize) -> Self {
+    em: i64 = units == 0 ? 1 : @cast<i64>(units);
+    s: Self = {divRound(@cast<i64>(x*64.0f)*65536,em),divRound(@cast<i64>(y*64.0f)*65536,em),x > y ? x : y};
+    return s;
+  }
+
+  pub fn scaleX(self: &Self, value: i64) -> i32 { return coarse(value,self.x); }
+  pub fn scaleY(self: &Self, value: i64) -> i32 { return coarse(value,self.y); }
+  pub fn half(v: i32) -> i32 { return v >> 1; }
+
+  pub fn extents(self: &Self, e: Extents<i64>) -> Extents<i32> {
+    box: Extents<i32> = {};
+    if (e.width > 0 && e.height > 0) {
+      left := roundAway(e.xBearing);
+      top := roundAway(e.yBearing);
+      box.xBearing = self.scaleX(left);
+      box.yBearing = self.scaleY(top);
+      box.width = self.scaleX(roundAway(e.xBearing+e.width)-left);
+      box.height = self.scaleY(top-roundAway(e.yBearing-e.height));
+    }
+    return box;
+  }
+
+  pub fn measure(self: &Self, g: &Glyph, supplied: Option<LineEnds<i32>>) -> Measurement<i32> {
+    m: Measurement<i32> = {};
+    m.extents = .None;
+    m.horizontal = self.scaleX(g.exact.horizontal);
+    asc := self.scaleY(g.line.ascender);
+    desc := self.scaleY(g.line.descender);
+    if let .Some(l) = supplied {
+      asc = l.ascender;
+      desc = l.descender;
+    }
+    height := clamp(@cast<i64>(asc)-@cast<i64>(desc));
+    m.vertical = g.vertical ? self.scaleY(g.exact.vertical) : height;
+    m.origin = g.stated ? self.scaleY(g.exact.origin) : asc;
+    if let .Some(e) = g.exact.extents {
+      box := self.extents(e);
+      m.extents = .Some(box);
+      if (!g.stated) m.origin = clamp(@cast<i64>(box.yBearing)+@cast<i64>(Scale26Dot6.half(clamp(@cast<i64>(height)-@cast<i64>(box.height)))));
+    }
+    return m;
+  }
+}
+
+impl Glyph {
+  pub fn scaledF32(self: &Self, ppem: f32) -> Measurement<f32> {
+    s := ScaleF32.new(ppem,ppem,self.units);
+    return s.measure(self,.None);
+  }
+
+  pub fn scaled26Dot6(self: &Self, ppem: f32) -> Measurement<i32> {
+    s := Scale26Dot6.new(ppem,ppem,self.units);
+    return s.measure(self,.None);
+  }
+}

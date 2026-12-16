@@ -1,0 +1,221 @@
+// Optional static name resolution. The parser emits a postorder tree, so
+// walking backwards visits parents before children without recursive calls.
+// All declarations are indexed before resolving any references. A use
+// before a lexical declaration must resolve to that lexical scope as well.
+import syntax as ast { Kind, Node, NO_NODE }
+import tokens as tok
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum Role : u8 { Reference, Ignored, Lexical, Variable, Parameter, Function, Class, Catch, Import }
+
+pub struct Site {
+  pub parent: u32,
+  pub scope: u32,
+  pub frame: u32,
+  pub binding: u32,
+  pub role: Role,
+}
+
+pub struct Binding {
+  pub atom: u32,
+  pub role: Role,
+  pub declaration: u32,
+  pub scope: u32,
+  pub frame: u32,
+  pub captured: bool,
+  pub early: bool,
+  pub references: u32,
+}
+
+pub owned struct ScopeInfo {
+  siteList: Vec<Site>,
+  bindingList: Vec<Binding>,
+  names: HashMap<u64, u32>,
+}
+
+fn frame(kind: Kind) -> bool {
+  return kind == Kind.Program || kind == Kind.Function || kind == Kind.Arrow ||
+    kind == Kind.Method || kind == Kind.StaticBlock;
+}
+
+fn scope(kind: Kind) -> bool {
+  return frame(kind) || kind == Kind.Class || kind == Kind.Block || kind == Kind.For ||
+    kind == Kind.ForIn || kind == Kind.ForOf || kind == Kind.Switch || kind == Kind.Catch;
+}
+
+fn key(scope: u32, atom: u32) -> u64 { return (@cast<u64>(scope) << 32) | @cast<u64>(atom); }
+
+fn classify(tree: &[Node], id: u32, parent: Site, site: &mut Site) {
+  node := tree[id];
+  p := tree[site.parent];
+  first := p.firstChild == id;
+  site.scope = parent.scope;
+  site.frame = parent.frame;
+  if (p.kind == Kind.Declarator && first) {
+    site.role = tree[parent.parent].op == tok.TOK_VAR ? Role.Variable : Role.Lexical;
+  } else if (p.kind == Kind.Parameters) site.role = Role.Parameter;
+  else if (p.kind == Kind.Catch && node.kind != Kind.Block) site.role = Role.Catch;
+  else if ((p.kind == Kind.Function || (p.kind == Kind.Class && p.detail == 0)) && first && node.kind == Kind.Identifier) {
+    if ((p.flags & ast.DECLARATION) != 0) {
+      // The enclosing frame and scope are filled by the caller.
+      site.scope = NO_NODE;
+    }
+    site.role = p.kind == Kind.Function ? Role.Function : Role.Class;
+  } else if (p.kind == Kind.Import && node.kind == Kind.Identifier) site.role = Role.Import;
+  else if (p.kind == Kind.Specifier) {
+    list := tree[parent.parent];
+    if (list.kind == Kind.Import) site.role = node.nextSibling == NO_NODE ? Role.Import : Role.Ignored;
+    else if (!first || list.detail != NO_NODE) site.role = Role.Ignored;
+  } else if (p.kind == Kind.Array || p.kind == Kind.Object || p.kind == Kind.Spread ||
+      (p.kind == Kind.Assignment && first)) site.role = parent.role;
+  else if (p.kind == Kind.Property) {
+    if (first && (p.flags & ast.SHORTHAND) == 0) site.role = Role.Ignored;
+    else if (first || (p.flags & ast.SHORTHAND) == 0) site.role = parent.role;
+  } else if (p.kind == Kind.Label && first || p.kind == Kind.Break || p.kind == Kind.Continue ||
+      p.kind == Kind.Attribute || (p.kind == Kind.Member && !first && p.op != 91) ||
+      ((p.kind == Kind.Method || p.kind == Kind.Field) && first)) site.role = Role.Ignored;
+}
+
+impl ScopeInfo {
+  pub fn sites(self: &Self) -> &[Site] { return self.siteList.asSlice(); }
+  pub fn bindings(self: &Self) -> &[Binding] { return self.bindingList.asSlice(); }
+
+  pub fn lookup(self: &Self, scope: u32, atom: u32) -> Option<u32> {
+    current := scope;
+    while (@cast<usize>(current) < self.siteList.len()) {
+      name := key(current, atom);
+      match self.names.get(&name) { .Some(id) => { return .Some(*id); }, .None => {}, };
+      parent := self.siteList.asSlice()[current].parent;
+      if (parent == NO_NODE) break;
+      current = self.siteList.asSlice()[parent].scope;
+    }
+    return .None;
+  }
+
+  fn declare(self: &mut Self, id: u32, site: Site, atom: u32) -> Result<u32, AllocError> {
+    owner := site.role == Role.Variable ? site.frame : site.scope;
+    name := key(owner, atom);
+    match self.names.get(&name) {
+      .Some(previous) => { return .Ok(*previous); },
+      .None => {},
+    };
+    entry: Binding = { atom, site.role, id, owner, site.frame, false, false, 0 };
+    index := @cast<u32>(self.bindingList.len());
+    try self.names.insert(name, index);
+    try self.bindingList.push(entry);
+    return .Ok(index);
+  }
+
+  // Annex B.3.2 leaves the block function lexical and publishes its value
+  // to a separate var binding when execution reaches the declaration.
+  // Do not introduce the alias across a lexical or parameter binding.
+  fn blockFunction(self: &mut Self,tree: &[Node],id: u32) -> Result<bool,AllocError> {
+    site:=self.siteList.asSlice()[id];
+    function:=site.parent;
+    node:=tree[function];
+    atom:=tree[id].detail;
+    if ((node.flags & (ast.DECLARATION|ast.GENERATOR|ast.ASYNC))!=ast.DECLARATION ||
+        tree[site.scope].kind!=Kind.Block || self.siteList.asSlice()[site.scope].parent==site.frame ||
+        (tree[site.frame].flags & ast.STRICT)!=0 ||
+        (tree[site.frame].kind!=Kind.Program && atom==84)) return .Ok(false);
+    outer:=site.scope;
+    alias:=NO_NODE;
+    while (outer!=site.frame) {
+      parent:=self.siteList.asSlice()[outer].parent;
+      if (parent==NO_NODE) return .Ok(false);
+      outer=self.siteList.asSlice()[parent].scope;
+      entry:=key(outer,atom);
+      if let .Some(index)=self.names.get(&entry) {
+        kind:=self.bindingList.asSlice()[*index].role;
+        if (kind!=Role.Variable && (kind!=Role.Function ||
+            (outer!=site.frame && self.siteList.asSlice()[outer].parent!=site.frame))) return .Ok(false);
+        alias=*index;
+        break;
+      }
+    }
+    if (alias==NO_NODE) {
+      site.role=Role.Variable;
+      alias=try self.declare(id,site,atom);
+    }
+    // The name node keeps its lexical binding. The function node records
+    // the outer target so the emitter need not repeat the scope walk.
+    self.siteList.asMutSlice()[function].binding=alias;
+    return .Ok(true);
+  }
+
+  // Pass the complete tree of a successful Parser.parseProgram.
+  pub fn build(a: AllocRef, tree: &[Node]) -> Result<Self, AllocError> {
+    if (tree.len == 0 || tree.len > @cast<usize>(NO_NODE) || tree[tree.len - 1].kind != Kind.Program)
+      return .Err(.InvalidLayout);
+    info: Self = {
+      try Vec<Site>.withCapacity(a, tree.len), Vec<Binding>.new(a), HashMap<u64, u32>.new(a),
+    };
+    blank: Site = { NO_NODE, NO_NODE, NO_NODE, NO_NODE, Role.Reference };
+    for (i: usize = 0; i < tree.len; i++) try info.siteList.push(blank);
+    sites := info.siteList.asMutSlice();
+    i := tree.len;
+    while (i > 0) {
+      i--;
+      id := @cast<u32>(i);
+      node := tree[i];
+      site := sites[i];
+      if (site.parent == NO_NODE && i + 1 != tree.len) return .Err(.InvalidLayout);
+      if (site.parent != NO_NODE) {
+        up := sites[site.parent];
+        classify(tree, id, up, &mut site);
+        if (site.scope == NO_NODE) {
+          site.scope = sites[up.parent].scope;
+          site.frame = sites[up.parent].frame;
+        }
+      }
+      if (scope(node.kind)) site.scope = id;
+      if (frame(node.kind)) site.frame = id;
+      // Instance initializers execute in the class field routine. A nested
+      // callback captures that activation before the enclosing function.
+      if (node.kind == Kind.Field && (node.flags & ast.STATIC) == 0) site.frame = site.parent;
+      sites[i] = site;
+      child := node.firstChild;
+      while (child != NO_NODE) {
+        if (child >= id || sites[child].parent != NO_NODE) return .Err(.InvalidLayout);
+        sites[child].parent = id;
+        child = tree[child].nextSibling;
+      }
+    }
+    for (j: usize = 0; j < tree.len; j++) {
+      if (tree[j].kind != Kind.Identifier) continue;
+      site := info.siteList.asSlice()[j];
+      if (site.role == Role.Reference || site.role == Role.Ignored) continue;
+      binding := try info.declare(@cast<u32>(j), site, tree[j].detail);
+      info.siteList.asMutSlice()[j].binding = binding;
+    }
+    count:=info.bindingList.len();
+    for (j: usize=0;j<count;j++) {
+      binding:=info.bindingList.asSlice()[j];
+      if (binding.role==Role.Function) try info.blockFunction(tree,binding.declaration);
+    }
+    for (j: usize = 0; j < tree.len; j++) {
+      if (tree[j].kind != Kind.Identifier) continue;
+      site := info.siteList.asSlice()[j];
+      if (site.role != Role.Reference) continue;
+      binding := match info.lookup(site.scope, tree[j].detail) { .Some(v) => v, .None => { continue; }, };
+      info.siteList.asMutSlice()[j].binding = binding;
+      item := &mut info.bindingList.asMutSlice()[binding];
+      // Postorder puts the initializer before its declarator. Only reset a
+      // reusable loop slot when a read may precede the store. A switch may
+      // skip any earlier case, and the iterator RHS runs before the binding.
+      if (item.references==0 && (item.role==.Lexical || item.role==.Class || item.role==.Catch)) {
+        parent:=info.siteList.asSlice()[item.declaration].parent;
+        scopeNode:=tree[item.scope];
+        item.early=j<parent || scopeNode.kind==Kind.Switch ||
+          (item.role==.Lexical && tree[parent].kind!=Kind.Declarator) ||
+          ((scopeNode.kind==Kind.ForIn || scopeNode.kind==Kind.ForOf) && j<=tree[scopeNode.firstChild].nextSibling);
+      }
+      item.references++;
+      if (item.frame != site.frame) item.captured = true;
+    }
+    return .Ok(info);
+  }
+}
