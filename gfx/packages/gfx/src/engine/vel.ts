@@ -191,10 +191,22 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   private makeSurface(w:number,h:number,markup?:Uint8Array,mode:Api.SvgSecurityMode='SecureStatic'){
     validateSize(w,h)
     const id=this.handle()
-    const s:Surface={id,key:'surface'+id.slot,width:w,height:h,scale:1,edges:new Set(),pixels:new Uint8Array(),...(markup?{markup:markup.slice(),mode}:{ui:new VelUi(this.mod.ui!)})}
+    const s:Surface={id,key:'surface'+id.slot,width:w,height:h,scale:1,edges:new Set(),pixels:new Uint8Array(),...(markup?{markup:markup.slice(),mode}:{ui:this.uiGuest()})}
     this.raster(s)
     this.surfaces.set(id.slot,s)
     return id
+  }
+  private uiGuest(){
+    const ui=new VelUi(this.mod.ui!)
+    if(this.mod.exports.vel_measure_text)ui.measure=(text,family,size,weight)=>{
+      if(!this.token||!this.fontCount||!text)return undefined
+      const body=encode(text),face=encode(family),bytes=new Uint8Array(body.length+face.length)
+      bytes.set(body);bytes.set(face,body.length)
+      this.put(bytes)
+      const width=this.run('measure_text',body.length,face.length,size,weight)
+      return width>=0?width:undefined
+    }
+    return ui
   }
   createUiSurface(w:number,h:number){this.full('createUiSurface');return this.makeSurface(w,h)}
   createSvgSurface(bytes:Uint8Array,w:number,h:number){this.full('createSvgSurface');return this.makeSurface(w,h,bytes)}
@@ -315,7 +327,7 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   uiApplyMutations(id:Handle,wire:Uint8Array){
     this.full('uiApplyMutations');this.ui(id);this.raster(this.surface(id),wire)
   }
-  uiHitSnapshot(id:Handle,time:number){this.full('uiHitSnapshot');return this.ui(id).hits.slice()}
+  uiHitSnapshot(id:Handle,time:number){this.full('uiHitSnapshot');return this.ui(id).snapshot()}
   uiHitTest(id:Handle,x:number,y:number,time:number){this.full('uiHitTest');return this.ui(id).hit(x,y)}
   createCustomMesh(v:Uint8Array,i:Uint8Array){
     if(!v.length||!i.length||v.length%48||i.length%12)invalid('Invalid triangle mesh buffers')
@@ -369,8 +381,34 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   }
   extrudeUiSurface(id:Handle,options:Api.UiSurfaceExtrudeOptions):Api.ShapedTextMeshResult{
     this.full('extrudeUiSurface');this.surface(id)
-    const text=this.ui(id).caption()
-    return this.extrudeShapedText(text,{...options,family:'',weight:400,fontSizePx:16,maxWidthPx:0,rtl:false,variations:[]})
+    const ui=this.ui(id)
+    if(!this.mod.exports.vel_ui_text||!ui.runs.length)
+      return this.extrudeShapedText(ui.caption(),{...options,family:'',weight:400,fontSizePx:16,maxWidthPx:0,rtl:false,variations:[]})
+    if(!this.fontCount)throw new Api.FontNotLoadedError({slot:undefined})
+    // Every text node keeps its laid out box: runs wrap at the box width.
+    const parts:Uint8Array[]=[]
+    for(const run of ui.runs){
+      const text=encode(run.text),family=encode(run.family),head=new DataView(new ArrayBuffer(32))
+      ;[run.x,run.y,run.width,run.size,run.weight].forEach((v,i)=>head.setFloat32(i*4,v,true))
+      head.setUint32(20,text.length,true);head.setUint32(24,family.length,true);head.setUint32(28,run.rtl?1:0,true)
+      parts.push(new Uint8Array(head.buffer),text,family)
+    }
+    const bytes=new Uint8Array(parts.reduce((n,p)=>n+p.length,0))
+    let at=0
+    for(const part of parts){bytes.set(part,at);at+=part.length}
+    const mesh=this.handle()
+    this.put(bytes)
+    this.host.meshKey='mesh'+mesh.slot
+    const triangleCount=this.run('ui_text',ui.runs.length,bytes.length,options.depth,options.bevelSize,options.bevelSegments,options.scale)
+    if(triangleCount===-3)throw new Api.OutOfMemoryErrorError()
+    if(triangleCount===-4)invalid('extrudeUiSurface')
+    if(triangleCount===-5)throw new Api.FontNotLoadedError({slot:undefined})
+    if(triangleCount===-6)throw new Api.FontInvalidError({detail:'invalid font binary'})
+    if(triangleCount<1)throw new Api.FontExtrudeFailedError({slot:0,text:undefined,detail:'failed to shape or extrude UI text'})
+    this.meshes.set(mesh.slot,mesh)
+    const b=this.host.bounds,c=this.host.counts
+    return {mesh,triangleCount,minX:b[0]!,minY:b[1]!,minZ:b[2]!,maxX:b[3]!,maxY:b[4]!,maxZ:b[5]!,
+      glyphCount:c[0]!,lineCount:c[1]!,nonOutlineGlyphCount:c[2]!}
   }
   extrudeSvg(markup:Uint8Array,options:Api.SvgExtrudeOptions):Api.SvgExtrudeMeshResult{
     this.full('extrudeSvg')

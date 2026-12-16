@@ -41,6 +41,10 @@ interface Node {
   surface?:{id:number;width:number;height:number;opaque:boolean}
 }
 interface Keyframe {offset:number;declarations:string}
+/** A laid out text node, in surface layout units. */
+export interface UiTextRun {text:string;family:string;size:number;weight:number;x:number;y:number;width:number;rtl:boolean}
+export type UiMeasure=(text:string,family:string,size:number,weight:number)=>number|undefined
+const inheritedKeys=['color','font-size','font-weight','font-family','direction','pointer-events']
 export class VelUi {
   private nodes=new Map<number,Node>()
   private instance:WebAssembly.Instance
@@ -50,6 +54,39 @@ export class VelUi {
   private keyframes=new Map<string,Keyframe[]>()
   private text:string[]=[]
   readonly hits:UiHitMirrorEntry[]=[]
+  /** Text runs of the last frame, in draw order. */
+  readonly runs:UiTextRun[]=[]
+  private targets:UiHitMirrorEntry[]=[]
+  private records:{id:number;parent:number;z:number;svg:string[];hit:UiHitMirrorEntry;target:boolean}[]=[]
+  // Paint order: each node before its children, and siblings stably sorted
+  // by the z-index of positioned elements, as CSS stacking orders them.
+  private stack(){
+    const byParent=new Map<number,typeof this.records>(),ids=new Set(this.records.map(r=>r.id))
+    const roots:typeof this.records=[]
+    for(const r of this.records){
+      if(r.parent===r.id||!ids.has(r.parent)){roots.push(r);continue}
+      let list=byParent.get(r.parent)
+      if(!list){list=[];byParent.set(r.parent,list)}
+      list.push(r)
+    }
+    const visit=(list:typeof this.records,depth:number)=>{
+      const sorted=list.map((r,i)=>({r,i})).sort((a,b)=>a.r.z-b.r.z||a.i-b.i)
+      for(const {r} of sorted){
+        this.drawn.push(...r.svg)
+        this.hits.push(r.hit)
+        if(r.target)this.targets.push(r.hit)
+        const kids=byParent.get(r.id)
+        if(kids&&depth<4096)visit(kids,depth+1)
+      }
+    }
+    visit(roots,0)
+  }
+  /** Hit mirror entries, topmost first, without pointer-events: none nodes. */
+  snapshot(){return this.targets.slice().reverse()}
+  private parents=new Map<number,number>()
+  private effective=new Map<number,Map<string,string>>()
+  /** Measures with the engine's registered faces when set. */
+  measure?:UiMeasure
   constructor(module:WebAssembly.Module){
     const read=(p:number,n:number)=>new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(this.memory.buffer,p,n))
     this.instance=new WebAssembly.Instance(module,{env:{
@@ -73,23 +110,37 @@ export class VelUi {
         else props.delete(keys[key]!)
       },
       silkui_style:(id:number,state:number,p:number,n:number)=>{this.node(id).rules.set(state,read(p,n))},
-      silkui_measure:(id:number,size:number)=>[...this.node(id).text].length*size*0.55,
+      silkui_measure:(id:number,size:number)=>{
+        const node=this.node(id),style=this.inherited(id)
+        const width=this.measure?.(node.text,style.get('font-family')??'',size,parseFloat(style.get('font-weight')??'')||400)
+        return width!==undefined&&width>=0?width:[...node.text].length*size*0.55
+      },
       silkui_draw:(id:number,kind:number,parent:number,state:number,x:number,y:number,w:number,h:number)=>{
-        this.hits.push({nodeId:id,minX:x,minY:y,maxX:x+w,maxY:y+h,ambiguous:false})
+        const hit={nodeId:id,minX:x,minY:y,maxX:x+w,maxY:y+h,ambiguous:false}
         const node=this.node(id)
+        this.parents.set(id,parent)
         const props=new Map(node.props)
+        const base=this.effective.get(parent)
+        if(base)for(const key of inheritedKeys)if(!props.has(key)&&base.has(key))props.set(key,base.get(key)!)
         for(const [bit,s] of node.rules)if(!bit||(bit&state)){
           for(const decl of s.split(';')){
             const at=decl.indexOf(':')
             if(at>0)props.set(decl.slice(0,at).trim(),decl.slice(at+1).trim())
           }
         }
+        const svg:string[]=[]
+        const z=parseInt(props.get('z-index')??'',10),position=props.get('position')??'static'
+        this.records.push({id,parent,z:position!=='static'&&Number.isFinite(z)?z:0,svg,hit,target:props.get('pointer-events')!=='none'})
         const bg=props.get('background-color')||props.get('background')
-        if(bg)this.drawn.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${parseFloat(props.get('border-radius')??'')||0}" fill="${xml(bg)}"/>`)
+        if(bg)svg.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${parseFloat(props.get('border-radius')??'')||0}" fill="${xml(bg)}"/>`)
+        this.effective.set(id,props)
         if(node.text){
           const size=parseFloat(props.get('font-size')??'')||16
-          this.drawn.push(`<text x="${x}" y="${y+size}" font-size="${size}" fill="${xml(props.get('color')||'black')}">${xml(node.text)}</text>`)
+          const family=props.get('font-family')??'',weight=parseFloat(props.get('font-weight')??'')||400
+          const face=family?` font-family="${xml(family)}"`:''
+          svg.push(`<text x="${x}" y="${y+size}" font-size="${size}" font-weight="${weight}"${face} fill="${xml(props.get('color')||'black')}">${xml(node.text)}</text>`)
           this.text.push(node.text)
+          this.runs.push({text:node.text,family,size,weight,x,y,width:w,rtl:props.get('direction')==='rtl'})
         }
       },
     }})
@@ -171,10 +222,11 @@ export class VelUi {
     this.wire=wire=batch.out
     this.sheets=batch.sheets
     for(const [id,family] of batch.families)this.node(id).props.set('font-family',family)
-    this.drawn=[];this.text=[];this.hits.length=0
+    this.drawn=[];this.text=[];this.hits.length=0;this.targets=[];this.records=[];this.runs.length=0;this.effective.clear()
     const frame=this.instance.exports.frame as (w:number,h:number,n:number)=>number
     const rc=frame(width,height,wire.length)
     this.wire=new Uint8Array()
+    this.stack()
     if(rc>=20)throw new UiMutationFailedError({mutationIndex:0,detail:'UI status '+rc})
     if(rc)throw new InvalidUiWireError({detail:'Wire status '+rc})
     return new TextEncoder().encode(`<svg width="${pixelWidth}" height="${pixelHeight}" viewBox="0 0 ${width} ${height}">${this.drawn.join('')}</svg>`)
@@ -184,4 +236,13 @@ export class VelUi {
     return id<0?0:id
   }
   caption(){return this.text.join(' ')}
+  // Inheritable style of a node from the previous frame's ancestors.
+  private inherited(id:number){
+    const out=new Map(this.node(id).props)
+    for(let p=this.parents.get(id),depth=0;p!==undefined&&depth<256;p=this.parents.get(p),depth++){
+      const props=this.nodes.get(p)?.props
+      if(props)for(const key of inheritedKeys)if(!out.has(key)&&props.has(key))out.set(key,props.get(key)!)
+    }
+    return out
+  }
 }
