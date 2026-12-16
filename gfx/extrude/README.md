@@ -21,6 +21,10 @@ Pass a ready `silkui.Tree`, its `uiText.TextSystem` and a slice of `UiTextPlacem
 
 Use `planarizePath(allocator, segments, transform, scale, flipY, rule, tolerance)` with `.NonZero` or `.EvenOdd`. It applies an affine transform, then scales the coordinates and optionally inverts Y. Each strip between vertex and crossing heights has a stable edge order. The result contains counterclockwise indexed triangles and closed boundaries. Index each contour into `boundary` using its `first` and `len` fields. Holes have clockwise winding. Coordinates within the sweep's floating point tolerance can merge.
 
+`planarizeContours(allocator, points, contours, rule)` does the same for polygons that are already flat. Each `PlanarContour` indexes `points` by `first` and `len`. Contours that are too short, out of range or not finite are skipped.
+
+`ExtrudedMeshData.fromMesh` flattens a mesh into 12 floats per vertex with indices and bounds, the layout upstream gates validate.
+
 `extrudePlanarMesh(allocator, &planar, config, mode, centerXY)` constructs caps and bevels. The geometry is already scaled, so this step uses only the depth and bevel settings. Choose `.BoundsNormalized` or `.ViewportMapped(viewport)` for the cap UVs. `extrudeFilledPath(allocator, segments, rule, config)` combines these steps for centered meshes in Y-up world coordinates.
 
 [Planar tests](../engine/example/planar_tests.vel) cover nested rings, crossings, pinched contours, shared edges, smooth curved walls, viewport coordinates and transformed rectangles with independently counted winding areas.
