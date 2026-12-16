@@ -62,6 +62,7 @@ export function ToPrimitive(input, preferredType) {
 }
 
 export function ToNumber(argument) {
+  if (typeof argument === 'number') return argument;
   if (typeof argument === 'bigint') throw new TypeErr('cannot convert BigInt to number');
   if (typeof argument === 'symbol') throw new TypeErr('cannot convert Symbol to number');
   return NumberCtor(ToPrimitive(argument, NumberCtor));

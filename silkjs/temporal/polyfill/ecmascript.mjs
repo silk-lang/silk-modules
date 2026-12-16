@@ -191,6 +191,15 @@ const ICU_LEGACY_TIME_ZONE_IDS = new SetCtor([
 ]);
 
 export function SnapToInteger(arg, nonIntHandling, property = 'value', minimum = -Infinity, maximum = Infinity) {
+  // Fast path for finite numbers, which ToNumber returns unchanged.
+  if (typeof arg === 'number' && arg - arg === 0) {
+    let mv = arg === 0 ? 0 : arg;
+    if (nonIntHandling === 'truncate') mv = MathTrunc(mv);
+    else if (mv % 1 !== 0) throw new RangeErrorCtor(`'${property}' must be an integer, not ${arg}`);
+    if (mv < minimum) throw new RangeErrorCtor(`'${property}' cannot be less than ${minimum}`);
+    if (mv > maximum) throw new RangeErrorCtor(`'${property}' cannot be greater than ${maximum}`);
+    return mv;
+  }
   const number = ToNumber(arg);
   if (NumberIsNaN(number) || !NumberIsFinite(number)) {
     throw new RangeErrorCtor(`'${property}' cannot be Infinity or NaN`);
@@ -2409,12 +2418,10 @@ export function LeapYear(year) {
   return isDiv4 && (!isDiv100 || isDiv400);
 }
 
+const ISO_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 export function ISODaysInMonth(year, month) {
-  const DoM = {
-    standard: [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31],
-    leapyear: [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-  };
-  return DoM[LeapYear(year) ? 'leapyear' : 'standard'][month - 1];
+  if (month === 2) return LeapYear(year) ? 29 : 28;
+  return ISO_MONTH_DAYS[month - 1];
 }
 
 export function DurationSign(duration) {
@@ -2465,7 +2472,24 @@ export function BalanceISOYearMonth(year, month) {
   return { year, month };
 }
 
+// The ISO date `epochDays` days after 1970-01-01 (Hinnant's civil_from_days).
+export function ISODateFromEpochDays(epochDays) {
+  const z = epochDays + 719468;
+  const era = MathFloor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = MathFloor((doe - MathFloor(doe / 1460) + MathFloor(doe / 36524) - MathFloor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + MathFloor(yoe / 4) - MathFloor(yoe / 100));
+  const mp = MathFloor((5 * doy + 2) / 153);
+  const day = doy - MathFloor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  return { year: yoe + era * 400 + (month <= 2 ? 1 : 0), month, day };
+}
+
 export function AddDaysToISODate(isoDate, days) {
+  // Exact while the day counts stay far inside the safe integer range.
+  if (MathAbs(days) < 2 ** 40) {
+    return ISODateFromEpochDays(ISODateToEpochDays(isoDate.year, isoDate.month, isoDate.day + days));
+  }
   let day = isoDate.day + days;
   let { year, month } = BalanceISOYearMonth(isoDate.year, isoDate.month);
 
@@ -2892,7 +2916,6 @@ export function ISODateToEpochDays(year, month, day) {
   const resolvedMonth = modulo(month - 1, 12) + 1;
   let shiftedYear = resolvedYear;
   let shiftedMonth = resolvedMonth - 3;
-  const dayIsInRange = day >= 1 && day <= ISODaysInMonth(resolvedYear, resolvedMonth);
   if (shiftedMonth < 0) {
     shiftedYear--;
     shiftedMonth += 12;
@@ -2903,10 +2926,8 @@ export function ISODateToEpochDays(year, month, day) {
   assert(yearOfCycle >= 0 && yearOfCycle <= 399, 'yearOfCycle in range 0..399');
   const dayOfYear = MathTrunc((153 * shiftedMonth + 2) / 5) + day - 1;
   assert(dayOfYear >= 0, 'dayOfYear positive');
-  if (dayIsInRange) assert(dayOfYear <= 365, 'dayOfYear in range 0..365');
   const dayOfCycle = yearOfCycle * 365 + MathTrunc(yearOfCycle / 4) - MathTrunc(yearOfCycle / 100) + dayOfYear;
   assert(dayOfCycle >= 0, 'dayOfCycle positive');
-  if (dayIsInRange) assert(dayOfCycle <= 146096, 'dayOfCycle in range 0..146096');
   return cycle * 146097 + dayOfCycle - 719468;
 }
 
