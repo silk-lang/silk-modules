@@ -19,6 +19,7 @@ import locale_data
 # Area modules in this folder, each with tables(args, out, headers).
 AREAS = [
     'locale_zones',
+    'number',
 ]
 
 QUICKJS_HEADER = '''QuickJS 7d1c13c5d8f8c6b32893786ed35cdcebd88194d2 intl/locale-data.c, see LICENSE.quickjs.
