@@ -63,7 +63,7 @@ def length(family, body):
     text = text.replace("FontData.len(&data)", "data.len")
     text = re.sub(r"(?:Uint24|GlyphId16)\.toU32\((\w+)\)", r"\1", text)
     text = re.sub(r"u(?:8|16|32)\.toUsize\((\w+)\)", r"\1", text)
-    text = re.sub(r"signedCount\(i16.toI64\((\w+)\)\)", r"((usize)(isize)(i16)\1)", text)
+    text = re.sub(r"signedCount\(i16.toI64\((\w+)\)\)", r"SIGNED_COUNT(\1)", text)
     text = re.sub(r"usize.saturating(Add|Multiply|Subtract)", lambda m:
                   {"Add":"field.add", "Multiply":"field.mul", "Subtract":"field.sub"}[m[1]], text)
     text = text.replace("TupleIndex.tupleLen", "field.tupleLen")
@@ -80,7 +80,7 @@ def length(family, body):
     if constants:
         text = str(int(constants[1])*int(constants[2]))
     assert not re.search(r"[<>]|(?:usize|u\d+|Result)\.", text), text
-    return text
+    return re.sub(r"SIGNED_COUNT\((\w+)\)", r"(@cast<usize>(@cast<isize>(@cast<i16>(\1))))", text)
 
 
 def version(condition):
@@ -117,7 +117,7 @@ def reader(name, kind, size, offset):
         elif kind == "Int24":
             expr = f"field.signed24(self.wire,{offset})"
         else:
-            expr = f"({rt})field.scalar(self.wire,{offset},{size})"
+            expr = f"@cast<{rt}>(field.scalar(self.wire,{offset},{size}))"
     if raw in MASKS:
         expr = f"({expr}&{MASKS[raw]})"
     if optional:
@@ -328,7 +328,7 @@ impl<'a> SegmentMaps<'a> {
     out: Self = {data,end};
     return .Ok(out);
   }
-  pub fn positionMapCount(self: &Self) -> u16 { return (u16)((self.end-2)/4); }
+  pub fn positionMapCount(self: &Self) -> u16 { return @cast<u16>((self.end-2)/4); }
   pub fn axisValueMaps(self: &Self) -> str<'a> { return self.wire[2..self.end]; }
   pub fn offsetData(self: &Self) -> str<'a> { return self.wire; }
   pub fn minByteRange(self: &Self) -> ByteRange { return field.span(0,self.end); }
