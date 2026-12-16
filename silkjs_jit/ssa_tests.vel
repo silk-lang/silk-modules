@@ -1,0 +1,416 @@
+//! Tests of the SSA form: verifier rejections of hand-built functions, and the call word's
+//! encoding.
+//!
+//! Ported from ssa_tests.silk: every test that builds a Function by hand. `check` returns 0
+//! when every case passes, else the code of the first failing case (named below).
+//!
+//! Not ported here, with the reason:
+//! - goldenSumLoop, goldenArithmetic, goldenObjectPassThrough, goldenBorrowedField,
+//!   goldenBorrowedElements, goldenHoistedLength, goldenUnboxedExits,
+//!   goldenHoistedInLoopEntry, goldenMax, goldenLoopWithConditional,
+//!   goldenObjectKeptThroughLoop, goldenCall, translatorRefusals,
+//!   independentOfTheRuntimeInstance, compileWorkStaysLinear, argumentCounterUnboxedOnEntry,
+//!   repeatedElementReadOnce, ownedCounterReleasedOnEntry: they compile JavaScript through
+//!   the Silk engine (js_eval, ssa_input, ssa_translate).
+//! - callKeepsFieldCopyOwned: needs ssa_ownership.optimize (not ported yet). Its fixture,
+//!   fieldCopyAcrossCall, is here without the ownership pass, which specializedCallWord does
+//!   not depend on (it reads only the call's word and the `call.arg`s before it, of which
+//!   the fixture's call has none); add `try ssa_ownership.optimize(&mut f)` back to the
+//!   fixture with that test.
+//! - float64ElementExitMaterialization: needs ssa_opt_unboxed.float64Elements (not ported yet).
+//! - shuffleTableMatchesTheInterpreter: compares ssa_translate.shuffleOf with the engine's
+//!   opcode table (js_opcode_data.opcodeInfo, OP_* numbers); neither is ported yet.
+import std.io
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import ssa { Function, Type, Own, RootKind, Op, Cmp, Imm, SlotMode, NONE }
+import ssa_verify { verify, VerifyError, VerifyFailure }
+import ssa_calls as calls
+import ssa_liveness { savedAcross }
+import ssa_ranges { addSubRangeSafe, mulRangeSafe, mulNoNegZero }
+import engine_facts as compiled
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) { if (a[i] != b[i]) return false; }
+  return true;
+}
+
+/// A copy of a field outlives both the original read and a call that may replace it.
+/// (Silk's fixture ends with ssa_ownership.optimize; see the module header.)
+fn fieldCopyAcrossCall(a: AllocRef) -> Result<Function, AllocError> {
+  f := Function.make(a, 1, 0);
+  b := try f.block();
+  arg := try f.emit(b, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(arg, Own.Borrowed, RootKind.Argument, 0);
+  field := try f.emit(b, Op.GetField, true, Type.Value, Own.Owned, arg, NONE, 0, 0);
+  readAt := f.lastInst();
+  try f.exitFor(readAt, 0, 0);
+  copy := try f.emit(b, Op.Retain, true, Type.Value, Own.Owned, field, NONE, 0, 1);
+  try f.emit(b, Op.Release, false, Type.Value, Own.Owned, field, NONE, 0, 1);
+  result := try f.emit(b, Op.Call, true, Type.Value, Own.Owned, arg, arg, 0, 2);
+  callAt := f.lastInst();
+  try f.exitFor(callAt, 2, 1);
+  try f.slotAt(copy, SlotMode.Move, NONE);
+  try f.emit(b, Op.Release, false, Type.Value, Own.Owned, result, NONE, 0, 2);
+  length := try f.emit(b, Op.GetLength, true, Type.Value, Own.Owned, copy, NONE, 0, 3);
+  lengthAt := f.lastInst();
+  try f.exitFor(lengthAt, 3, 1);
+  try f.slotAt(copy, SlotMode.Move, NONE);
+  try f.emit(b, Op.Release, false, Type.Value, Own.Owned, copy, NONE, 0, 3);
+  try f.terminate(b, Op.Return, length, NONE, 4);
+  try f.compact();
+  return .Ok(f);
+}
+
+/// The multi-result iteration encoding and the specialized instruction remain independent.
+/// 0, or 11 to 14 for the expectation that failed.
+fn specializedCallWord(a: AllocRef) -> Result<i32, AllocError> {
+  f := try fieldCopyAcrossCall(a);
+  insts := f.insts.asSlice();
+  for (i: usize = 0; i < insts.len; i++) {
+    inst := insts[i];
+    if (inst.op == Op.Call) {
+      index := @cast<u32>(i);
+      inst.k = calls.kAt(0, compiled.SITE_EQUAL) | calls.NOT_EQUAL;
+      // specialized inequality is a zero-argument call
+      if (!(calls.wellFormed(&f, inst.block, index, inst) && calls.notEqualOf(inst) && calls.kindOf(inst) == compiled.SITE_EQUAL)) return .Ok(11);
+      inst.k = inst.k | calls.GENERIC;
+      // an equality cannot also be a generic multi-result site
+      if (calls.wellFormed(&f, inst.block, index, inst)) return .Ok(12);
+      inst.k = calls.kAt(0, compiled.SITE_PUT_FIELD) | calls.NOT_EQUAL;
+      // put_field cannot carry the inequality flag
+      if (calls.wellFormed(&f, inst.block, index, inst)) return .Ok(13);
+      return .Ok(0);
+    }
+  }
+  // the fixture contains a call
+  return .Ok(14);
+}
+
+// ---- verifier rejections of hand-built functions ----
+
+/// Compacts and verifies `f`; the failure reason, or "ok".
+fn verdict(f: &mut Function) -> Result<str<'static>, AllocError> {
+  try f.compact();
+  return match verify(f) {
+    .Ok(_) => .Ok("ok"),
+    .Err(e) => match e { .Broken(rule) => .Ok(rule.reason), .OutOfMemory => .Err(.OutOfMemory) },
+  };
+}
+
+/// Whether `f` verifies with `expected` ("ok" or the broken rule's reason); says what the
+/// verifier said when it does not.
+fn expectVerdict(f: &mut Function, expected: str<'static>) -> Result<bool, AllocError> {
+  got := try verdict(f);
+  if (!same(got, expected)) { io.eprint("verifier said: "); io.eprintln(got); return .Ok(false); }
+  return .Ok(true);
+}
+
+/// Block 0 of a one-argument function: `arg 0`, then `retain` of it. Returns the retained value.
+fn retained(f: &mut Function) -> Result<u32, AllocError> {
+  entry := try f.block();
+  a := try f.emit(entry, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(a, Own.Borrowed, RootKind.Argument, 0);
+  return f.emit(entry, Op.Retain, true, Type.Value, Own.Owned, a, NONE, 0, 0);
+}
+
+fn returnUndefined(f: &mut Function, block: u32) -> Result<bool, AllocError> {
+  u := try f.emit(block, Op.Imm, true, Type.Value, Own.Imm, NONE, NONE, @cast<i32>(@cast<u8>(Imm.Undefined)), 0);
+  return f.terminate(block, Op.Return, u, NONE, 0);
+}
+
+/// retain then return is balanced
+fn verifierAcceptsPassThrough(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  r := try retained(&mut f);
+  try f.terminate(0, Op.Return, r, NONE, 0);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(21);
+  return .Ok(0);
+}
+
+/// a second release is a use after consumption
+fn verifierRejectsDoubleRelease(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  r := try retained(&mut f);
+  try f.emit(0, Op.Release, false, Type.Value, Own.Owned, r, NONE, 0, 0);
+  try f.emit(0, Op.Release, false, Type.Value, Own.Owned, r, NONE, 0, 0);
+  try returnUndefined(&mut f, 0);
+  if (!try expectVerdict(&mut f, "an owned value used after it was consumed")) return .Ok(31);
+  return .Ok(0);
+}
+
+/// a retain never released leaks
+fn verifierRejectsLeak(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  try retained(&mut f);
+  try returnUndefined(&mut f, 0);
+  if (!try expectVerdict(&mut f, "an owned value outstanding at return (a leak)")) return .Ok(41);
+  return .Ok(0);
+}
+
+/// unboxing a released value is a use after consumption
+fn verifierRejectsUseAfterRelease(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  r := try retained(&mut f);
+  try f.emit(0, Op.Release, false, Type.Value, Own.Owned, r, NONE, 0, 0);
+  try f.emit(0, Op.Unbox, true, Type.I32, Own.Unboxed, r, NONE, 0, 0);
+  last := f.lastInst();
+  try f.exitFor(last, 0, 0);
+  try returnUndefined(&mut f, 0);
+  if (!try expectVerdict(&mut f, "an owned value used after it was consumed")) return .Ok(51);
+  return .Ok(0);
+}
+
+/// A guard on `a` (the argument) while `r` is outstanding, with an exit of `moves` move slots of `r`.
+fn guardWhileOwned(f: &mut Function, moves: u32) -> Result<bool, AllocError> {
+  r := try retained(f);
+  try f.emit(0, Op.Unbox, true, Type.I32, Own.Unboxed, 0, NONE, 0, 0);
+  last := f.lastInst();
+  try f.exitFor(last, 0, moves + 1);
+  try f.slotAt(0, SlotMode.Dup, 0);
+  for (i: u32 = 0; i < moves; i++) try f.slotAt(r, SlotMode.Move, NONE);
+  try f.emit(0, Op.Release, false, Type.Value, Own.Owned, r, NONE, 0, 0);
+  return returnUndefined(f, 0);
+}
+
+fn verifierChecksExitMoves(a: AllocRef) -> Result<i32, AllocError> {
+  one := Function.make(a, 1, 0);
+  try guardWhileOwned(&mut one, 1);
+  // an exit that moves the outstanding value once is fine
+  if (!try expectVerdict(&mut one, "ok")) return .Ok(61);
+  none := Function.make(a, 1, 0);
+  try guardWhileOwned(&mut none, 0);
+  // an exit must hand over every outstanding value
+  if (!try expectVerdict(&mut none, "an exit does not move an outstanding owned value exactly once")) return .Ok(62);
+  twice := Function.make(a, 1, 0);
+  try guardWhileOwned(&mut twice, 2);
+  // an exit must not hand over a value twice
+  if (!try expectVerdict(&mut twice, "an exit does not move an outstanding owned value exactly once")) return .Ok(63);
+  return .Ok(0);
+}
+
+/// a guard needs an exit
+fn verifierRejectsGuardWithoutExit(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  entry := try f.block();
+  arg := try f.emit(entry, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(arg, Own.Borrowed, RootKind.Argument, 0);
+  try f.emit(entry, Op.Unbox, true, Type.I32, Own.Unboxed, arg, NONE, 0, 0);
+  try returnUndefined(&mut f, entry);
+  if (!try expectVerdict(&mut f, "an exit on an instruction that cannot leave, or a guard without one")) return .Ok(71);
+  return .Ok(0);
+}
+
+/// Adds blocks 1 to 3 and ends block 0 with a branch to blocks 1 and 2 on a constant comparison.
+fn diamondHead(f: &mut Function) -> Result<bool, AllocError> {
+  c := try f.emit(0, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 0);
+  k := try f.emit(0, Op.Cmp, true, Type.Bool, Own.Unboxed, c, c, @cast<i32>(@cast<u8>(Cmp.Lt)), 0);
+  try f.block(); try f.block(); try f.block();
+  left := try f.newEdge(1);
+  try f.newEdge(2);
+  return f.terminate(0, Op.Branch, k, left, 0);
+}
+
+/// releasing on one path only
+fn verifierRejectsDisagreeingPredecessors(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  r := try retained(&mut f);
+  try diamondHead(&mut f);
+  try f.emit(1, Op.Release, false, Type.Value, Own.Owned, r, NONE, 0, 0);
+  e1 := try f.newEdge(3);
+  try f.terminate(1, Op.Jump, NONE, e1, 0);
+  e2 := try f.newEdge(3);
+  try f.terminate(2, Op.Jump, NONE, e2, 0);
+  try returnUndefined(&mut f, 3);
+  if (!try expectVerdict(&mut f, "predecessors disagree on the outstanding owned values of a block")) return .Ok(81);
+  return .Ok(0);
+}
+
+/// a value defined on one side of a diamond
+fn verifierRejectsUndominatedUse(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 0, 0);
+  try f.block();
+  try diamondHead(&mut f);
+  only := try f.emit(1, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 7, 0);
+  e1 := try f.newEdge(3);
+  try f.terminate(1, Op.Jump, NONE, e1, 0);
+  e2 := try f.newEdge(3);
+  try f.terminate(2, Op.Jump, NONE, e2, 0);
+  boxed := try f.emit(3, Op.BoxI32, true, Type.Value, Own.Imm, only, NONE, 0, 0);
+  try f.terminate(3, Op.Return, boxed, NONE, 0);
+  if (!try expectVerdict(&mut f, "an operand used where its definition does not dominate")) return .Ok(91);
+  return .Ok(0);
+}
+
+fn verifierChecksEdges(a: AllocRef) -> Result<i32, AllocError> {
+  // An argument for a block without parameters.
+  count := Function.make(a, 0, 0);
+  entry := try count.block();
+  c := try count.emit(entry, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 0);
+  target := try count.block();
+  e := try count.newEdge(target);
+  try count.edgeArgument(c);
+  try count.terminate(entry, Op.Jump, NONE, e, 0);
+  try returnUndefined(&mut count, target);
+  // an edge passes one argument per parameter
+  if (!try expectVerdict(&mut count, "edge arguments do not match the target's parameters")) return .Ok(101);
+  // An i32 for a value parameter.
+  typed := Function.make(a, 0, 0);
+  entry2 := try typed.block();
+  c2 := try typed.emit(entry2, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 0);
+  target2 := try typed.block();
+  p2 := try typed.addParam(target2, Type.Value, Own.Imm);
+  e2 := try typed.newEdge(target2);
+  try typed.edgeArgument(c2);
+  try typed.terminate(entry2, Op.Jump, NONE, e2, 0);
+  try typed.terminate(target2, Op.Return, p2, NONE, 0);
+  // an edge argument has its parameter's type
+  if (!try expectVerdict(&mut typed, "an edge argument of the wrong type")) return .Ok(102);
+  // A borrowed argument for an owned parameter: the target would release what it does not own.
+  owning := Function.make(a, 1, 0);
+  entry3 := try owning.block();
+  a3 := try owning.emit(entry3, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  owning.setOwnership(a3, Own.Borrowed, RootKind.Argument, 0);
+  target3 := try owning.block();
+  p3 := try owning.addParam(target3, Type.Value, Own.Owned);
+  e3 := try owning.newEdge(target3);
+  try owning.edgeArgument(a3);
+  try owning.terminate(entry3, Op.Jump, NONE, e3, 0);
+  try owning.terminate(target3, Op.Return, p3, NONE, 0);
+  // a borrow cannot become an owned parameter
+  if (!try expectVerdict(&mut owning, "an edge argument whose ownership the parameter cannot take")) return .Ok(103);
+  return .Ok(0);
+}
+
+/// comparing a boxed value needs an unbox first
+fn verifierChecksOperandTypes(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  entry := try f.block();
+  arg := try f.emit(entry, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(arg, Own.Borrowed, RootKind.Argument, 0);
+  c := try f.emit(entry, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 0);
+  try f.emit(entry, Op.Cmp, true, Type.Bool, Own.Unboxed, arg, c, @cast<i32>(@cast<u8>(Cmp.Lt)), 0);
+  try returnUndefined(&mut f, entry);
+  if (!try expectVerdict(&mut f, "operand or result types do not fit the instruction")) return .Ok(111);
+  return .Ok(0);
+}
+
+fn verifierChecksElements(a: AllocRef) -> Result<i32, AllocError> {
+  // `elements` reads an Array, a value, and answers a raw word.
+  f := Function.make(a, 1, 0);
+  entry := try f.block();
+  c := try f.emit(entry, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 0);
+  try f.emit(entry, Op.Elements, true, Type.Raw, Own.Unboxed, c, NONE, 0, 0);
+  try returnUndefined(&mut f, entry);
+  // the elements of a number are no value
+  if (!try expectVerdict(&mut f, "operand or result types do not fit the instruction")) return .Ok(121);
+  g := Function.make(a, 1, 0);
+  first := try g.block();
+  arg := try g.emit(first, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  g.setOwnership(arg, Own.Borrowed, RootKind.Argument, 0);
+  try g.emit(first, Op.Elements, true, Type.I32, Own.Unboxed, arg, NONE, 0, 0);
+  try returnUndefined(&mut g, first);
+  // an Array's elements are a raw word, not a number
+  if (!try expectVerdict(&mut g, "operand or result types do not fit the instruction")) return .Ok(122);
+  return .Ok(0);
+}
+
+/// Port check (no Silk counterpart): the printer's text of a compacted pass-through function,
+/// and that compaction renumbers a function built out of order.
+fn printsCompactedForm(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  r := try retained(&mut f);
+  try f.terminate(0, Op.Return, r, NONE, 7);
+  try f.compact();
+  out := Vec<u8>.new(a);
+  try f.print(&mut out);
+  if (!same(out.asSlice(), "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  v1: value owned = retain v0   @0\n  return v1   @7\n")) {
+    io.eprint(out.asSlice());
+    return .Ok(131);
+  }
+  // Blocks made in the order 0, 1, 2 where 0 jumps to 2 and 2 to 1: compaction orders them
+  // 0, 2, 1 and renumbers the values in that order.
+  g := Function.make(a, 0, 0);
+  b0 := try g.block(); b1 := try g.block(); b2 := try g.block();
+  p1 := try g.addParam(b1, Type.I32, Own.Unboxed);
+  boxed := try g.emit(b1, Op.BoxI32, true, Type.Value, Own.Imm, p1, NONE, 0, 3);
+  try g.terminate(b1, Op.Return, boxed, NONE, 3);
+  c := try g.emit(b2, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, -5, 2);
+  e21 := try g.newEdge(b1);
+  try g.edgeArgument(c);
+  try g.terminate(b2, Op.Jump, NONE, e21, 2);
+  e02 := try g.newEdge(b2);
+  try g.terminate(b0, Op.Jump, NONE, e02, 1);
+  if (!try expectVerdict(&mut g, "ok")) return .Ok(132);
+  text := Vec<u8>.new(a);
+  try g.print(&mut text);
+  if (!same(text.asSlice(), "b0:\n  jump b1()   @1\nb1:\n  v0: i32 = const.i32 -5   @2\n  jump b2(v0)   @2\nb2(v1: i32):\n  v2: value imm = box.i32 v1   @3\n  return v2   @3\n")) {
+    io.eprint(text.asSlice());
+    return .Ok(133);
+  }
+  return .Ok(0);
+}
+
+/// Port check (no Silk counterpart): the helpers the backend and later passes call that no
+/// Silk test reaches without the engine: savedAcross, callWords, the i32 ranges, paramsOf
+/// and rollback.
+fn helpersOfLaterPasses(a: AllocRef) -> Result<i32, AllocError> {
+  f := try fieldCopyAcrossCall(a);
+  saved := try savedAcross(&f);
+  // One call; past it the copy (v2) is read, and its exit moves the copy.
+  if (saved.len() != 1 || saved.asSlice()[0].len() != 1 || saved.asSlice()[0].asSlice()[0] != 2) return .Ok(141);
+  if (calls.callWords(&f) != @cast<u32>(compiled.CALL_SAVED) + 5 || calls.genericSites(&f) != 0 || !calls.callsFunctions(&f)) return .Ok(142);
+  g := Function.make(a, 0, 0);
+  b := try g.block();
+  big := try g.emit(b, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 2147483647, 0);
+  one := try g.emit(b, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 0);
+  three := try g.emit(b, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 3, 0);
+  sum := try g.emit(b, Op.Add, true, Type.I32, Own.Unboxed, one, three, 0, 0);
+  sumAt := try g.emit(b, Op.Add, true, Type.I32, Own.Unboxed, big, one, 0, 0);
+  if (!addSubRangeSafe(&g, g.inst(g.value(sum).def)) || addSubRangeSafe(&g, g.inst(g.value(sumAt).def))) return .Ok(143);
+  if (!mulRangeSafe(&g, sum, three) || mulRangeSafe(&g, big, three) || !mulNoNegZero(&g, sum, three)) return .Ok(144);
+  // paramsOf before compaction, and a rollback to a mark.
+  b1 := try g.block();
+  p0 := try g.addParam(b1, Type.I32, Own.Unboxed);
+  p1 := try g.addParam(b1, Type.Value, Own.Owned);
+  params := try g.paramsOf(b1);
+  if (params.len() != 2 || params.asSlice()[0] != p0 || params.asSlice()[1] != p1 || g.value(p1).state != 1) return .Ok(145);
+  mark := g.mark();
+  try g.block();
+  try g.emit(b1, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 9, 0);
+  g.rollback(mark);
+  if (g.blockCount() != 2 || g.insts.len() != 5 || g.valueCount() != 7) return .Ok(146);
+  return .Ok(0);
+}
+
+fn run(a: AllocRef) -> Result<i32, AllocError> {
+  code := try specializedCallWord(a); if (code != 0) return .Ok(code);
+  code = try verifierAcceptsPassThrough(a); if (code != 0) return .Ok(code);
+  code = try verifierRejectsDoubleRelease(a); if (code != 0) return .Ok(code);
+  code = try verifierRejectsLeak(a); if (code != 0) return .Ok(code);
+  code = try verifierRejectsUseAfterRelease(a); if (code != 0) return .Ok(code);
+  code = try verifierChecksExitMoves(a); if (code != 0) return .Ok(code);
+  code = try verifierRejectsGuardWithoutExit(a); if (code != 0) return .Ok(code);
+  code = try verifierRejectsDisagreeingPredecessors(a); if (code != 0) return .Ok(code);
+  code = try verifierRejectsUndominatedUse(a); if (code != 0) return .Ok(code);
+  code = try verifierChecksEdges(a); if (code != 0) return .Ok(code);
+  code = try verifierChecksOperandTypes(a); if (code != 0) return .Ok(code);
+  code = try verifierChecksElements(a); if (code != 0) return .Ok(code);
+  code = try printsCompactedForm(a); if (code != 0) return .Ok(code);
+  code = try helpersOfLaterPasses(a); if (code != 0) return .Ok(code);
+  return .Ok(0);
+}
+
+/// 0 when every case passes; else the failing case's code (11-14 specializedCallWord, 21
+/// verifierAcceptsPassThrough, 31 verifierRejectsDoubleRelease, 41 verifierRejectsLeak, 51
+/// verifierRejectsUseAfterRelease, 61-63 verifierChecksExitMoves, 71
+/// verifierRejectsGuardWithoutExit, 81 verifierRejectsDisagreeingPredecessors, 91
+/// verifierRejectsUndominatedUse, 101-103 verifierChecksEdges, 111
+/// verifierChecksOperandTypes, 121-122 verifierChecksElements, 131-133 printsCompactedForm,
+/// 141-146 helpersOfLaterPasses),
+/// or 1 when memory ran out.
+pub fn check(a: AllocRef) -> i32 {
+  return match run(a) { .Ok(code) => code, .Err(_) => 1 };
+}
