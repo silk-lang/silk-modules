@@ -8,6 +8,8 @@ import svg.shapes { transform, cssTransform }
 import css.values { resolveLength, Metrics }
 import svg.flatten { Vertex }
 import graphics.geometry as g { Point, Transform }
+import graphics.projective { Homography }
+import graphics.projective_paint { paintInverse }
 import graphics.math as m
 import graphics.color
 import css { Cascade, Priority, Origin, Element, Entry, parseColor }
@@ -37,6 +39,11 @@ pub struct Brush {
   pub spread: Spread,
   pub opacity: u8,
   pub inverse: Transform,
+  // Device space from gradient space, before inversion.
+  pub forward: Transform,
+  // A projective paint samples through the inverse homography instead.
+  pub projective: bool,
+  pub homography: Homography,
   pub start: Point,
   pub delta: Point,
   pub radius: f64,
@@ -293,9 +300,9 @@ pub fn bbox(v: &[Vertex]) -> Transform {
 
 // used_paints.silk gradient: the object bounding box map and the gradient
 // transform are composed before the element's transform is applied.
-fn gradientInverse(t: Transform, vertices: &[Vertex], userSpace: bool, tx: Transform) -> Option<Transform> {
-  if (userSpace) return g.inverse(g.multiply(t, tx));
-  return g.inverse(g.multiply(t, g.multiply(bbox(vertices), tx)));
+fn gradientForward(t: Transform, vertices: &[Vertex], userSpace: bool, tx: Transform) -> Transform {
+  if (userSpace) return g.multiply(t, tx);
+  return g.multiply(t, g.multiply(bbox(vertices), tx));
 }
 
 // Template transforms participate in the CSS cascade at each step. An
@@ -501,6 +508,7 @@ pub fn prepare(b: &mut Brush, tags: &[Tag], sheets: &[str], viewport: Point,
   vertices: &[Vertex], t: Transform, paint: Paint, foreground: u32, opacity: u8) -> bool {
   b.count = 0;
   b.premultiplied = false;
+  b.projective = false;
   b.solid = resolve(paint, foreground, opacity);
   if (paint.id.len == 0 || vertices.len == 0) return true;
   index := gradient(tags, paint.id);
@@ -539,9 +547,9 @@ pub fn prepare(b: &mut Brush, tags: &[Tag], sheets: &[str], viewport: Point,
   }
   w := userSpace ? viewport.x : 1.0;
   h := userSpace ? viewport.y : 1.0;
-  b.inverse = match gradientInverse(t, vertices, userSpace, resourceTransform(attrs,sheets,"gradientTransform",w,h)) {
-    .Some(v) => v, .None => { return true; }
-  };
+  b.forward = gradientForward(t, vertices, userSpace, resourceTransform(attrs,sheets,"gradientTransform",w,h));
+  b.projective = false;
+  b.inverse = match g.inverse(b.forward) { .Some(v) => v, .None => { return true; } };
   b.spread = Spread.Pad;
   for (i: usize = 0; i < n; i++) {
     spread := trimAscii(get(attrs[i].attrs, "spreadMethod"));
@@ -597,9 +605,6 @@ fn parameter(b: &Brush, p: Point) -> f64 {
   square := b.delta.x * b.delta.x + b.delta.y * b.delta.y;
   dot := x * b.delta.x + y * b.delta.y;
   if (!b.radial) return dot / square;
-  // vector/paint.silk shadeSpan: a focal point at the center of a circle
-  // with a zero focal radius is the distance over the radius.
-  if (b.radius == 0.0 && square == 0.0) return sqrt(x * x + y * y) * (1.0 / b.dr);
   a := square - b.dr * b.dr;
   linear := dot + b.radius * b.dr;
   c := x * x + y * y - b.radius * b.radius;
@@ -646,20 +651,50 @@ pub fn ramp(b: &Brush, t: f64) -> u32 {
   return b.stops[b.count - 1].rgba;
 }
 
-// The premultiplied ramp color at a gradient-space point.
-pub fn at(b: &Brush, p: Point) -> u32 {
-  t := parameter(b, p);
+// vector/paint.silk shadeSpan: for an affine paint, a focal point at the
+// center of a circle with a zero focal radius is the distance over the
+// radius.
+fn spanParameter(b: &Brush, p: Point) -> f64 {
+  if (b.radial && b.radius == 0.0 && b.delta.x == 0.0 && b.delta.y == 0.0) {
+    x := p.x - b.start.x;
+    y := p.y - b.start.y;
+    return sqrt(x * x + y * y) * (1.0 / b.dr);
+  }
+  return parameter(b, p);
+}
+
+fn lookup(b: &Brush, t: f64) -> u32 {
   if (t == LIMIT_COLOR) return b.table[RAMP_SIZE];
   if (t == NOTHING || !f64IsFinite(t)) return 0;
   return b.table[@cast<usize>(spreadValue(t, b.spread) * @cast<f64>(RAMP_SIZE - 1) + 0.5)];
 }
 
+// The premultiplied ramp color at a gradient-space point.
+pub fn at(b: &Brush, p: Point) -> u32 {
+  return lookup(b, spanParameter(b, p));
+}
+
+// Paint the gradient through a projective map from its space to device
+// space, as setProjective does.
+pub fn project(b: &mut Brush, plane: &Homography) -> bool {
+  if (b.count == 0) return true;
+  forward := match plane.compose(&Homography.fromAffine(b.forward)) { .Ok(v) => v, .Err(_) => { return false; } };
+  match paintInverse(&forward) {
+    .Ok(found) => match found {
+      .Some(v) => { b.homography = v; b.projective = true; },
+      .None => { b.count = 0; b.solid = 0; },
+    },
+    .Err(_) => { return false; },
+  };
+  return true;
+}
+
 pub fn sample(b: &Brush, x: usize, y: usize) -> u32 {
   if (b.count == 0) return b.solid;
-  p := g.mapPoint(b.inverse, g.point(@cast<f64>(x) + 0.5, @cast<f64>(y) + 0.5));
-  t := parameter(b, p);
-  if (t == LIMIT_COLOR) return color.opacity(b.table[RAMP_SIZE], b.opacity);
-  if (t == NOTHING || !f64IsFinite(t)) return 0;
-  index := @cast<usize>(spreadValue(t, b.spread) * @cast<f64>(RAMP_SIZE - 1) + 0.5);
-  return color.opacity(b.table[index], b.opacity);
+  device := g.point(@cast<f64>(x) + 0.5, @cast<f64>(y) + 0.5);
+  if (b.projective) {
+    p := match b.homography.project(device) { .Some(v) => v, .None => { return 0; } };
+    return color.opacity(lookup(b, parameter(b, p)), b.opacity);
+  }
+  return color.opacity(at(b, g.mapPoint(b.inverse, device)), b.opacity);
 }
