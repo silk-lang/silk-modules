@@ -62,11 +62,12 @@ function upper(s){
   }
   return out;
 }
-function push(list,v){list[list.length]=v;return list}
+// Defines rather than assigns, so setters on Object.prototype stay unseen.
+function push(list,v){define(list,list.length,{value:v,writable:true,enumerable:true,configurable:true});return list}
 function slice(list,from,to){
   const out=[];
   if(to===undefined)to=list.length;
-  for(let i=from;i<to;i++)out[out.length]=list[i];
+  for(let i=from;i<to;i++)push(out,list[i]);
   return out;
 }
 function indexOf(list,v){for(let i=0;i<list.length;i++)if(list[i]===v)return i;return -1}
@@ -81,8 +82,8 @@ function split(s,sep){
   let start=0;
   for(;;){
     const at=s.indexOf(sep,start);
-    if(at===-1){out[out.length]=s.slice(start);return out}
-    out[out.length]=s.slice(start,at);
+    if(at===-1){push(out,s.slice(start));return out}
+    push(out,s.slice(start,at));
     start=at+sep.length;
   }
 }
