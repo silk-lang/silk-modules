@@ -73,11 +73,11 @@ function preferenceRegion(locale){
   if(base.region==='')base.region='001';
   return base;
 }
-let timeData,calendarPreferences;
+let dtTimeData,dtCalendarPrefs;
 function dtLocalePreference(locale,calendar){
   const table=calendar
-    ?(calendarPreferences===undefined?(calendarPreferences=data('meta','calendarPreferences')):calendarPreferences)
-    :(timeData===undefined?(timeData=data('meta','timeData')):timeData);
+    ?(dtCalendarPrefs===undefined?(dtCalendarPrefs=data('meta','calendarPreferences')):dtCalendarPrefs)
+    :(dtTimeData===undefined?(dtTimeData=data('meta','timeData')):dtTimeData);
   const base=preferenceRegion(locale);
   let found=own(table,base.language+'-'+base.region);
   if(typeof found==='string'&&found!=='')return found;

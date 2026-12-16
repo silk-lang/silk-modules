@@ -4,7 +4,11 @@
 Run `python3 silkjs/generate_prelude.py` from the repository root after
 editing a script. With `--check` it only reports stale output.
 """
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -23,6 +27,7 @@ def sources(name):
     if folder.is_dir():
         files = sorted(folder.glob('*.js'))
         check_names(files)
+        check_syntax(files)
         return '\n'.join(f.read_text() for f in files), 'prelude/' + name + '/*.js'
     return (ROOT / 'prelude' / (name + '.js')).read_text(), 'prelude/' + name + '.js'
 
@@ -39,6 +44,21 @@ def check_names(files):
             if m.group(1) in seen and seen[m.group(1)] != f.name:
                 sys.exit('duplicate top-level name ' + m.group(1) + ' in ' + seen[m.group(1)] + ' and ' + f.name)
             seen[m.group(1)] = f.name
+
+
+def check_syntax(files):
+    # Node, when present, catches what check_names cannot, such as a name
+    # declared twice in one file.
+    node = shutil.which('node')
+    if node is None:
+        return
+    with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as out:
+        out.write('\n'.join(f.read_text() for f in files))
+    try:
+        if subprocess.run([node, '--check', out.name]).returncode != 0:
+            sys.exit('syntax error in the ' + files[0].parent.name + ' prelude')
+    finally:
+        os.unlink(out.name)
 
 
 def render(name):
