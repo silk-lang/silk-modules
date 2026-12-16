@@ -113,9 +113,16 @@ In the [compiler comparison](../benchmarks/README.md#compiler-costs-at-41fea53)
 the 20-module Direct workload took 2.1% more cold CPU time and 0.13 ms
 more warm CPU time than at Vel 45dbae8.
 
-For SVG rasterization, 11 of 17 source tests have reviewed mappings. Six
-use nested pictures, pattern commands or filter validation that differ in
-the Vel representation. The retained path cache uses dense alpha masks.
+For SVG rasterization, all 17 source tests have reviewed mappings: five
+through the whole-file rows for the clip and image sampling suites and
+twelve through individual rows. The six that use nested pictures, pattern
+commands or filter validation are checked against the Vel representation
+in [the executor checks](../svg/executor_tests.vel), [the pattern scene
+checks](../svg/pattern_scene_tests.vel) and [the raster checks](../svg/raster_tests.vel).
+Filter and layer command validation runs on the executor preflight plan,
+because Vel lowers filters to device images while recording. Rejections
+carry the same error kind as the original through `DisplayList.status`
+and `DisplayList.embedStatus`. The retained path cache uses dense alpha masks.
 Its memory cost relative to Silk’s sparse strips is unmeasured.
 
 The proposed change to link identifier sites during scope discovery was
