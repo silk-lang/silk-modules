@@ -127,10 +127,10 @@ The easiest host is the [tree driver](tree.vel): `Driver<A, M>.declarative(alloc
 * **Lazy subtrees.** `h.lazy(key, version, || view)` copies the last render's subtree while `version` matches, without running the view or diffing its children. The version must cover everything the subtree reads, including nested lazy subtrees. Dispatch always runs the view.
 * **Overlays and anchors.** `h.overlay(key)` makes a layer over the whole view, mounted under the container wherever the view declares it, so its events do not bubble into the declaring node. `anchor(key)` names a node and `anchored(key, options)` places a node below or above it with [silkui.anchors](../silkui/anchors.vel) after each layout.
 * **Virtual lists.** `h.virtualList(key, count, options, itemKey, row)` mounts only the rows near its viewport. Give it a height. After each layout `ui.settle` measures the rows and asks for a new render when the window moves, which the driver does on its own.
-
+* **Paint.** Each restyle also projects the node's cascade into a paint style, with text inheriting its parent's color. `ui.look(id)` returns one and `ui.paints(styles[..])` fills a `[N]Paint` by tree ID for `silkui.paint.render` or `Host.present`. Images, decoration lines and glyph masks are not kept.
 * **Child components.** A `Part<A, P, CM, O>` gives a component's `init`, `same`, `propsChanged`, `update` and `view`. `h.child(part, key, props, map)` mounts it with its own model and messages, keeps the model while the key and part stay, calls `propsChanged` when `same` says the props differ, and passes each output through `map` to the parent. Child handlers take part in the same capture and bubble walk as the parent's; a parent sees child updates as rendered messages. Use `h.allocator()` for props that own their data.
 
-[The tests](ui_tests.vel) port upstream's chained builder, control flow and event trace view tests, and cover the driver, lazy subtrees, overlays, virtual lists and child components. Grid track sizes, text measurement, shared values, child subscriptions, canvases and image sources are not in `loom.ui` yet.
+[The tests](ui_tests.vel) port upstream's chained builder, control flow and event trace view tests, and cover the driver, lazy subtrees, overlays, virtual lists and child components. Grid track sizes, text measurement, painted images, shared values, child subscriptions, canvases and image sources are not in `loom.ui` yet.
 
 ## Application scheduling and canvas frames
 
