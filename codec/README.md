@@ -6,7 +6,7 @@ Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec
 
 ## Raw PNG
 
-A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It uses its own [zlib decoder](../png_codec/inflate.vel), which accepts and rejects exactly the streams that `std.compress.inflateZlib` does but resolves short codes with one table lookup and copies matches eight bytes at a time, slicing-by-eight CRC-32 for files of 16 KiB or more, and the [graphics](../graphics) module's premultiplied pixel format.
+A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It uses its own [zlib decoder](../png_codec/decoder.vel), which accepts and rejects exactly the streams that `std.compress.inflateZlib` does but resolves short codes with one table lookup and copies matches eight bytes at a time, slicing-by-eight CRC-32 for files of 16 KiB or more, and the [graphics](../graphics) module's premultiplied pixel format.
 
 ## Round trip
 
