@@ -42,7 +42,7 @@ function cString(s){const at=s.indexOf('\0');return at===-1?s:s.slice(0,at)}
 // ---------------------------------------------------------------------------
 // Locale preferences, js_intl_locale_info.silk.
 
-function parseBase(locale){
+function dtParseBase(locale){
   const parts=split(locale,'-');
   const r={language:lower(parts[0]),script:'',region:''};
   let i=1;
@@ -50,7 +50,7 @@ function parseBase(locale){
   if(i<parts.length&&((parts[i].length===2&&isAlpha(parts[i]))||(parts[i].length===3&&isDigit(parts[i])))){r.region=upper(parts[i])}
   return r;
 }
-function likelyRegion(base){
+function dtLikelyRegion(base){
   const tries=[];
   if(base.script!=='')push(tries,base.language+'-'+base.script);
   push(tries,base.language);
@@ -58,7 +58,7 @@ function likelyRegion(base){
   for(let i=0;i<tries.length;i++){
     const full=data('likely',tries[i]);
     if(typeof full==='string'){
-      const r=parseBase(full).region;
+      const r=dtParseBase(full).region;
       if(r!=='')return r;
     }
   }
@@ -67,14 +67,14 @@ function likelyRegion(base){
 // The region a locale's preferences come from: its region subtag, or the
 // one its likely subtags add, else 001.
 function preferenceRegion(locale){
-  const base=parseBase(stripExtensions(locale));
+  const base=dtParseBase(stripExtensions(locale));
   if(base.region!=='')return base;
-  base.region=likelyRegion(base);
+  base.region=dtLikelyRegion(base);
   if(base.region==='')base.region='001';
   return base;
 }
 let timeData,calendarPreferences;
-function localePreference(locale,calendar){
+function dtLocalePreference(locale,calendar){
   const table=calendar
     ?(calendarPreferences===undefined?(calendarPreferences=data('meta','calendarPreferences')):calendarPreferences)
     :(timeData===undefined?(timeData=data('meta','timeData')):timeData);
@@ -87,7 +87,7 @@ function localePreference(locale,calendar){
 // The default hour cycle (0 h11 .. 3 h24): the most preferred for kind 0,
 // the first 12-hour one for 1, the first 24-hour one for 2.
 function localeHourCycle(locale,kind){
-  const list=localePreference(locale,false);
+  const list=dtLocalePreference(locale,false);
   for(let at=0;at+3<=list.length;at+=4){
     if(list[at]!=='h')continue;
     const v=list.slice(at,at+3);
@@ -104,7 +104,7 @@ function calendarIndex(name){
   return -1;
 }
 function defaultCalendar(locale){
-  const list=localePreference(locale,true);
+  const list=dtLocalePreference(locale,true);
   const space=list.indexOf(' ');
   const found=calendarIndex(space===-1?list:list.slice(0,space));
   return found===-1?CAL_GREGORY:found;
@@ -1360,7 +1360,7 @@ function renderOutput(record,s,zone,ms){
   }
   return out;
 }
-function partsArray(out){
+function dtPartsArray(out){
   const result=[];
   for(let i=0;i<out.parts.length;i++){
     const p=out.parts[i];
@@ -1374,7 +1374,7 @@ function partsArray(out){
 function renderFormat(record,s,zone,ms,wantParts){
   if(ms!==ms)throw new RangeErr('Invalid time value');
   const out=renderOutput(record,s,zone,ms);
-  return wantParts?partsArray(out):out.text;
+  return wantParts?dtPartsArray(out):out.text;
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,7 +1486,7 @@ function copyFields(f){
   return out;
 }
 const dtfSlots=slots();
-function optionText(options,name){
+function dtOptionText(options,name){
   const v=options[name];
   return v===undefined?undefined:toStr(v);
 }
@@ -1513,13 +1513,13 @@ function rawCycleOf(locales){
 function readOptions(options,record){
   const f=record.fields;
   stringOption(options,'localeMatcher',['lookup','best fit'],1);
-  const cal=optionText(options,'calendar');
+  const cal=dtOptionText(options,'calendar');
   if(cal!==undefined){
     if(!localeType(cal))throw new RangeErr('invalid calendar option');
     const selected=calendarOption(cal);
     if(selected!==-1){f.calendar=selected;f.hasCalendarOption=true}
   }
-  const ns=optionText(options,'numberingSystem');
+  const ns=dtOptionText(options,'numberingSystem');
   if(ns!==undefined){
     if(!localeType(ns))throw new RangeErr('invalid numberingSystem option');
     const selected=numberingOption(ns);
@@ -1535,7 +1535,7 @@ function readOptions(options,record){
     f.hasHourCycleOption=true;f.hasHourCycle=true;f.hourCycle=hc;
     if(f.hasHour12)f.hourCycle=f.hour12?1:2;
   }
-  const tz=optionText(options,'timeZone');
+  const tz=dtOptionText(options,'timeZone');
   if(tz!==undefined){
     const offset=tz.length>0&&(tz[0]==='+'||tz[0]==='-');
     if((offset&&!zoneValid(tz))||(!offset&&native('tzFind',tz)===undefined))throw new RangeErr('invalid timeZone option');
@@ -1713,7 +1713,7 @@ function formatRangeValue(record,start,end,wantParts){
   const endOut=renderOutput(record,fields,zone,y);
   if(startOut.text===endOut.text){
     if(!wantParts)return startOut.text;
-    const parts=partsArray(startOut);
+    const parts=dtPartsArray(startOut);
     for(let i=0;i<parts.length;i++)partSource(parts[i],'shared');
     return parts;
   }
@@ -1724,7 +1724,7 @@ function formatRangeValue(record,start,end,wantParts){
   const sameDate=fx.year===fy.year&&fx.month===fy.month&&fx.day===fy.day;
   const canShare=(sameDate&&hasDate)||expanded.month===3||expanded.month===4;
   if(!wantParts&&!canShare)return startOut.text+' – '+endOut.text;
-  const startParts=partsArray(startOut),endParts=partsArray(endOut);
+  const startParts=dtPartsArray(startOut),endParts=dtPartsArray(endOut);
   const startLength=startParts.length,endLength=endParts.length;
   let prefix=0,suffix=0;
   if(canShare){
