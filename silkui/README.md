@@ -28,6 +28,12 @@ Use [`Roots.make(a, nodes, rules)`](roots.vel) for several windows sharing one n
 
 Pass every platform event to `report`. It turns size, scale, focus and close requests into root events for the window's root, and sends appearance changes to all roots. Use `routeOf(event)` to find the root that should receive an event's input. Closing a window only reports `CloseRequested`. The client closes the root or keeps it. `HeadlessPlatform` and `X11Platform` implement `WindowSystem`. [The lifecycle tests](root_windows_tests.vel) run in `ui-host-tests`.
 
+### Shared window host
+
+[`WindowHost`](window_host.vel) runs any client that implements `WindowClient` in native windows, like `runWindow` in ui-tree-window. The client creates its nodes and opens its first root in `start`, reads records and root events in `pump` and clears what it read, advances timers in `tick`, and paints a root that the host has just framed in `paint`, as premultiplied `0xRRGGBBAA` pixels. `closing` can keep the first window open and `quitting` ends the loop. The host opens the first window, gives every other root a window through `RootWindows`, translates input to the root of the window it arrived in, frames each root when its window asks, and presents the pixels. `handle` processes a single event for hosts with their own loop.
+
+Call `runWindow(a, &mut client, &mut roots, scratch, HostOptions.make(title, width, height))` from a native app. It opens X11 windows. With `SILK_UI_BENCH=<frames>` it runs `bench` instead, with no window system, and prints on standard error the first frame's start-to-layout, layout and paint times, then the mean tick, layout and paint milliseconds for every 120 frames, as the original `SILK_UI_BENCH` run does. `SILK_UI_BENCH_X` and `SILK_UI_BENCH_Y` move the pointer there halfway through. [The host tests](window_host_tests.vel) drive a counter through clicks, a second window, close requests and a bench run on the headless platform, and on X11 with `--cfg clipboardX11`.
+
 ## Stacking and Chromium parity
 
 The [browser comparison](parity/) replays the seven upstream interaction and layout cases in Chromium. Use `nextInTree` for document order, and `nextInPaint` starting at the root for painting a ready frame. The hit test walks paint order backwards. The root background is painted first and its hit target is in flow above negative layers.
