@@ -73,10 +73,52 @@ const SHRINK_FRAMES: u32 = 120;
 const MAX_LAYER_TEXTURE: u32 = 4096;
 const NO_PAGE: usize = 4294967295;
 const NO_SLOT: usize = 4294967295;
+const NO_THROUGH: u32 = 4294967295;
 const PARAMS_BYTES: usize = 240;
 
 pub fn supportsFormat(format: u32) -> bool {
   return format == sys.WGPUTextureFormat_RGBA8Unorm || format == sys.WGPUTextureFormat_BGRA8Unorm;
+}
+fn sameInline(a: &[u32], b: &[u32]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false;
+  return true;
+}
+// Whether `info` needs nothing of a texture but its pixels, an opacity and a transform.
+fn plain(info: &graphics.LayerInfo) -> bool {
+  e := &info.effects;
+  return info.isolation.blend == graphics.Blend.Normal && !e.enabled() && !(e.backdropBlur > 0);
+}
+// The primitives of `layer` the shaders can draw through a transform.
+fn heldBy(scene: &graphics.Scene, layer: u32) -> usize {
+  return scene.count(layer,.Quad)+scene.count(layer,.Shadow)+scene.count(layer,.Underline)+
+    scene.count(layer,.Glyph)+scene.count(layer,.Image);
+}
+// An affine map with an inverse, or none for a layer that is not transformed.
+fn invertible(info: &graphics.LayerInfo) -> bool {
+  if (!info.transformed) return true;
+  t := info.transform;
+  // Only translations: the reference composites a transformed layer by sampling its texture,
+  // so rotated, scaled or skewed layers keep their own page to match it pixel for pixel.
+  return t.xx == 1 && t.yy == 1 && t.xy == 0 && t.yx == 0;
+}
+// Whether layer `layer` can be drawn straight onto its parent's surface through a transform, as
+// Silk's renderer does: no mask layer, blend or filter, an opacity only over one primitive, and
+// only primitives the shaders can transform (no layer and no path).
+fn inlines(scene: &graphics.Scene, info: &graphics.LayerInfo, layer: u32) -> bool {
+  return !info.scrolling && invertible(info) && plain(info) &&
+    (info.isolation.opacity >= 1 || heldBy(scene,layer) == 1) && info.maskLayer == uiScene.NO_MASK &&
+    scene.count(layer,.Layer) == 0 && scene.count(layer,.Path) == 0;
+}
+// Whether `info` (layer `layer`) only wraps the plain layer `inner` (`innerLayer`), as a box both
+// moved by a transform and faded: the two are then drawn inline as one, with both opacities.
+fn wraps(scene: &graphics.Scene, info: &graphics.LayerInfo, layer: u32, inner: &graphics.LayerInfo, innerLayer: u32) -> bool {
+  opaque := info.isolation.opacity >= 1 && inner.isolation.opacity >= 1;
+  return !info.scrolling && invertible(info) && plain(info) && info.maskLayer == uiScene.NO_MASK &&
+    heldBy(scene,layer) == 0 && scene.count(layer,.Path) == 0 &&
+    !inner.transformed && !inner.scrolling && plain(inner) && inner.maskLayer == uiScene.NO_MASK &&
+    !inner.mask.radii.rounded() && scene.count(innerLayer,.Layer) == 0 && scene.count(innerLayer,.Path) == 0 &&
+    (opaque || heldBy(scene,innerLayer) == 1);
 }
 fn word(v: i32) -> f32 { return f32FromBits(@cast<u32>(v)); }
 fn roundUp(v: u32) -> u32 { return (v+PAGE_STEP-1)/PAGE_STEP*PAGE_STEP; }
@@ -138,6 +180,13 @@ pub owned struct UiRenderer {
   plans: Vec<Plan>,
   infos: Vec<graphics.LayerInfo>,
   inlined: Vec<bool>,
+  // The TRANSFORM entry each layer is drawn through onto its parent's surface, or 0, and the
+  // assignment the held instances were packed with.
+  through: Vec<u32>,
+  heldThrough: Vec<u32>,
+  transforms: Vec<f32>,
+  // Layers drawn straight into their parent's pass: inlined scroll groups and inline transforms.
+  direct: Vec<bool>,
   pool: Vec<Pooled>,
   wishes: Vec<Wish>,
   pageGlobals: Vec<Handle>,
@@ -173,7 +222,8 @@ impl UiRenderer {
       .text = TextSettings.defaults(), .camera = {1,0,0}, .format = format, .pipes = pipes, .globals = globals,
       .instances = data, .surfaces = Vec<Surface>.new(a), .jobs = Vec<Job>.new(a),
       .pages = Vec<Page>.new(a), .plans = Vec<Plan>.new(a), .infos = Vec<graphics.LayerInfo>.new(a),
-      .inlined = Vec<bool>.new(a), .pool = Vec<Pooled>.new(a), .wishes = Vec<Wish>.new(a),
+      .inlined = Vec<bool>.new(a), .through = Vec<u32>.new(a), .heldThrough = Vec<u32>.new(a),
+      .transforms = Vec<f32>.new(a), .direct = Vec<bool>.new(a), .pool = Vec<Pooled>.new(a), .wishes = Vec<Wish>.new(a),
       .pageGlobals = Vec<Handle>.new(a), .params = Vec<Handle>.new(a),
       .newer = Vec<uiScene.ScrollPosition>.new(a), .overrides = Vec<graphics.LayerOverride>.new(a),
       .heldPlacements = Vec<f32>.new(a), .heldOverrides = Vec<graphics.LayerOverride>.new(a)
@@ -396,6 +446,84 @@ impl UiRenderer {
     return data;
   }
   // Scroll groups that need nothing but a clip are drawn straight into their parent's pass.
+  // Find the layers drawn straight onto their parent's surface through a transform (see
+  // `inlines`). Such a layer costs no texture and no pass. `transforms` gets one entry each.
+  fn planInline(self: &mut Self, scene: &graphics.Scene) -> Result<bool,GpuError> {
+    self.through.clear();
+    try check(self.through.pushRepeated(0,@cast<usize>(scene.layerCount())));
+    // A mask layer is drawn into the texture its owner reads.
+    for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
+      shape := self.infos.asSlice()[layer].maskLayer;
+      if (shape != uiScene.NO_MASK && shape < scene.layerCount()) self.through.asMutSlice()[shape] = NO_THROUGH;
+    }
+    next: u32 = 1;
+    for (layer: u32 = 1; layer < scene.layerCount(); layer++) {
+      if (self.through.asSlice()[layer] != 0) continue;
+      info := &self.infos.asSlice()[layer];
+      if (inlines(scene,info,layer)) {
+        self.through.asMutSlice()[layer] = next;
+        next++;
+        continue;
+      }
+      if (scene.count(layer,.Layer) != 1) continue;
+      inner := scene.primitive(layer,.Layer,0).layer;
+      if (self.through.asSlice()[inner] != 0) continue;
+      if (wraps(scene,info,layer,&self.infos.asSlice()[inner],inner)) {
+        self.through.asMutSlice()[layer] = next;
+        self.through.asMutSlice()[inner] = next;
+        next++;
+      }
+    }
+    for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
+      if (self.through.asSlice()[layer] == NO_THROUGH) self.through.asMutSlice()[layer] = 0;
+    }
+    return .Ok(true);
+  }
+  // The TRANSFORM entries of the inline layers, once placed: rows of the map from a layer pixel
+  // (where its primitives draw) to a scene pixel and of its inverse, the clip and its corners,
+  // then the opacity.
+  fn writeTransforms(self: &mut Self) -> Result<bool,GpuError> {
+    self.transforms.clear();
+    try check(self.transforms.pushRepeated(0,32));
+    count := @cast<u32>(self.through.len());
+    for (layer: u32 = 1; layer < count; layer++) {
+      index := self.through.asSlice()[layer];
+      if (index == 0 || @cast<usize>(index)*32 < self.transforms.len()) continue;
+      info := self.infos.asSlice()[layer];
+      span := self.instances.packed.layers.asSlice()[layer];
+      opacity := math.max(math.min(info.isolation.opacity,1),0);
+      t := graphics.identity();
+      if (info.transformed) t = info.transform;
+      // A wrapped layer is drawn through its wrapper's entry, with both opacities.
+      kids := self.instances.packed.layers.asSlice();
+      for (k: u32 = layer+1; k < count; k++) {
+        if (self.through.asSlice()[k] == index && kids[k].parent == layer) {
+          inner := self.infos.asSlice()[k];
+          opacity *= math.max(math.min(inner.isolation.opacity,1),0);
+          break;
+        }
+      }
+      // Primitives draw at their own position moved by `span.dx`; the layer maps around that.
+      x := @cast<f64>(span.dx);
+      y := @cast<f64>(span.dy);
+      tx := t.dx+x-(t.xx*x+t.xy*y);
+      ty := t.dy+y-(t.yx*x+t.yy*y);
+      det := t.xx*t.yy-t.xy*t.yx;
+      mask := info.mask.moved(span.dx,span.dy);
+      clip := mask.intersect(graphics.ContentMask.new(info.bounds.moved(span.dx,span.dy)));
+      words: [32]f32 = {
+        @cast<f32>(t.xx),@cast<f32>(t.xy),@cast<f32>(tx),0,
+        @cast<f32>(t.yx),@cast<f32>(t.yy),@cast<f32>(ty),0,
+        @cast<f32>(t.yy/det),@cast<f32>(-t.xy/det),@cast<f32>((t.xy*ty-t.yy*tx)/det),0,
+        @cast<f32>(-t.yx/det),@cast<f32>(t.xx/det),@cast<f32>((t.yx*tx-t.xx*ty)/det),0,
+      };
+      graphicsInstances.bounds(words,16,clip.bounds);
+      graphicsInstances.radii(words,20,clip.radii);
+      words[28] = opacity;
+      try check(self.transforms.pushSlice(words));
+    }
+    return check(self.instances.packed.setTransforms(self.transforms.asSlice()));
+  }
   fn classify(self: &mut Self, scene: &graphics.Scene) -> Result<bool,GpuError> {
     self.inlined.clear();
     try check(self.inlined.pushRepeated(false,scene.layerCount()));
@@ -405,6 +533,10 @@ impl UiRenderer {
           info.isolation.blend != graphics.Blend.Normal || info.effects.enabled()) continue;
       if (info.mask.radii.rounded() && scene.count(i,.Layer) != 0) continue;
       self.inlined.asMutSlice()[i] = true;
+    }
+    self.direct.clear();
+    for (i: u32 = 0; i < scene.layerCount(); i++) {
+      try check(self.direct.push(self.inlined.asSlice()[i] || self.through.asSlice()[i] != 0));
     }
     return .Ok(true);
   }
@@ -436,6 +568,13 @@ impl UiRenderer {
         if (span.inlined) {
           plan.page = up.page;
           plan.rect = reach;
+          try check(self.plans.push(plan));
+          continue;
+        }
+        if (self.through.asSlice()[i] != 0) {
+          // Drawn through its transform, which clips it, in its parent's pass.
+          plan.page = up.page;
+          plan.rect = up.rect;
           try check(self.plans.push(plan));
           continue;
         }
@@ -481,7 +620,7 @@ impl UiRenderer {
           if (page.area.overlaps(plan.rect)) {
             for (prev: u32 = 1; prev < i; prev++) {
               prior := self.plans.asSlice()[prev];
-              if (prior.page == j && !prior.skipped && !self.instances.packed.layers.asSlice()[prev].inlined &&
+              if (prior.page == j && !prior.skipped && !self.direct.asSlice()[prev] &&
                   prior.rect.overlaps(plan.rect)) { conflict = true; break; }
             }
           }
@@ -722,7 +861,7 @@ impl UiRenderer {
       if (cmd.kind != graphicsInstances.LAYER) { try self.graphicsJob(g,atlas,cmd,clip,index); continue; }
       inner := self.plans.asSlice()[cmd.first];
       if (inner.skipped) continue;
-      if (self.instances.packed.layers.asSlice()[cmd.first].inlined) {
+      if (self.direct.asSlice()[cmd.first]) {
         try self.emit(g,atlas,index,cmd.first,clip.intersect(inner.rect),depth+1);
       } else try self.compose(g,index,cmd.first,range.dx,range.dy,clip);
     }
@@ -745,7 +884,7 @@ impl UiRenderer {
         self.clear = i == 0 && !overlay ? clear : 0;
         for (layer: u32 = 0; layer < count; layer++) {
           plan := self.plans.asSlice()[layer];
-          if (plan.page != i || plan.skipped || self.instances.packed.layers.asSlice()[layer].inlined) continue;
+          if (plan.page != i || plan.skipped || self.direct.asSlice()[layer]) continue;
           clip := plan.rect.intersect(page.area);
           if (!clip.valid()) continue;
           try self.emit(g,atlas,i,layer,clip,0);
@@ -784,12 +923,19 @@ impl UiRenderer {
     for (i: u32 = 0; i < scene.layerCount(); i++) {
       try check(self.infos.push(graphics.resolveLayerWith(scene.layerInfo(i),self.overrides.asSlice())));
     }
+    try self.planInline(scene);
     kept := self.reuse && self.held && width == self.heldWidth && height == self.heldHeight &&
-      self.instances.packed.layers.len() == @cast<usize>(scene.layerCount());
+      self.instances.packed.layers.len() == @cast<usize>(scene.layerCount()) &&
+      sameInline(self.through.asSlice(),self.heldThrough.asSlice());
     self.reuse = false;
-    if (!kept) try check(self.instances.packed.pack(scene));
+    if (!kept) {
+      try check(self.instances.packed.packWith(scene,self.through.asSlice()));
+      self.heldThrough.clear();
+      try check(self.heldThrough.pushSlice(self.through.asSlice()));
+    }
     try self.classify(scene);
     try check(self.instances.packed.place(scene,self.newer.asSlice(),self.inlined.asSlice()));
+    try self.writeTransforms();
     moved := !kept || !sameWords(self.instances.packed.words(graphicsInstances.PLACEMENT),self.heldPlacements.asSlice()) ||
       !graphics.sameLayerOverrides(self.overrides.asSlice(),self.heldOverrides.asSlice());
     self.stats.uploaded = try self.instances.uploadSome(g,!kept,moved);
