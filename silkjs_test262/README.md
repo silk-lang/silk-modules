@@ -59,7 +59,7 @@ vel build --backend=llvm -O3
 python3 builtins.py .vel-cache/out/run-test262 --test262 "$TEST262" --quickjs "$quickjs" --failures failures.txt
 ```
 
-At Test262 `d53ebc8b` the sweep executes 26,715 files and 10,659 fail.
+At Test262 `d53ebc8b` the sweep executes 26,715 files and 10,051 fail.
 Temporal accounts for 6,619 of them and the rest of Intl for another 1,078. The host
 installs the engine's Map, Set, WeakMap, WeakSet, WeakRef and
 FinalizationRegistry and the [Iterator prelude](../silkjs/prelude/iterator.js).
