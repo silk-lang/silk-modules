@@ -27,7 +27,7 @@ def exercise(tag, body):
         yield f"if (match {call}(bytes[..{short}]{args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 11;"
     at = "pub fn readAt(" in body
     if at:
-        yield f"if (match {tag}.readAt(bytes,~(usize)0{args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 12;"
+        yield f"if (match {tag}.readAt(bytes,~@cast<usize>(0){args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 12;"
         sample = f"{tag}.readAt(bytes,7{args})"
     else:
         sample = f"{call}(bytes{args})"
