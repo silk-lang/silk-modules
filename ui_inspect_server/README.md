@@ -48,7 +48,7 @@ Register each extension's JSON description through `inspector.state.extensions.e
 
 ## Headless scripts
 
-[Headless](../loom/retained_headless.vel) runs inspector commands over a local session. Implement its `Client` callbacks for external work, event handling and drawing. Call `runFile` with a script path or `run` with its contents. A failed line stops the script with status 1 and leaves the line number and diagnostic in `line` and `problem`. The simulation clock advances at 60 frames per second and pauses during external work. The same clock drives `bench`.
+[Headless](../loom/retained_headless.vel) runs inspector commands over a local session. Implement its `Client` callbacks for external work, event handling, drawing and desktop events. Call `runFile` with a script path or `run` with its contents. A failed line stops the script with status 1 and leaves the line number and diagnostic in `line` and `problem`. The simulation clock advances at 60 frames per second and pauses during external work. The same clock drives `bench`.
 
 ```text
 click --test-id counter
@@ -60,6 +60,11 @@ record frames/ --show-input
 press Enter
 wait 0.5s
 stop
+record run.mp4 --overview overview.png
+drop notes.txt at 40 30
+tray right
+shortcut 2
+click-notification 1
 ```
 
-Recordings are numbered PNGs. The retained host currently omits movie encoding, overview generation and desktop notification or tray commands. [Tests](../loom/retained_headless_tests.vel) replay the counter, decode captured frames and verify that the pointer ring and key caption appear.
+The lines and messages follow Silk's `headless.silk`. Replies of commands that report something, and `snapshot` or `inspect` text without a file, go to `output` and, with `echo` (the default), to standard output. A recording to a path ending in `/` keeps numbered PNG frames. Any other path keeps raw RGBA frames in `FILE.frames/` and makes them into a 60 fps video with ffmpeg at `stop` or at the end of the script, then removes the frames. Video files ending in `.mp4` or `.mov` get even sizes and 4:2:0 color. `--overview PNG` writes up to twelve frames picked across the recording as one image. `SILK_UI_FFMPEG` names ffmpeg, otherwise the usual install paths are searched. `drop`, `shortcut`, `tray`, `tray-item` and `click-notification` go to `Client.desktop`, which returns false when the host does not support the event. [Tests](../loom/retained_headless_tests.vel) replay the counter, decode captured frames, verify that the pointer ring and key caption appear, deliver desktop events, check printed replies and, where ffmpeg is installed, make a video and an overview.
