@@ -19,7 +19,7 @@ EMBEDDED = [
     ("advanced/src/batched_mesh.silk", ["BATCH_DRAW_WGSL"]),
 ]
 FILES = [
-    ("render/shaders", ["ui_linearize"]),
+    ("render/shaders", ["ui_linearize", "tonemap_srgb"]),
     ("advanced/shaders", ["cluster_cull", "csm_shadow", "pbr_physical", "gtao", "dof", "smaa", "indirect_cull"]),
 ]
 
