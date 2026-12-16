@@ -1,0 +1,1017 @@
+// Render graph executor from gfx/modules/render/src/renderer.silk.
+//
+// The device keeps its resources on a stack, so a frame runs in two steps.
+// plan() grows the pools (transient textures, uniform and instance buffers)
+// that outlive the frame. encode() then creates the bind groups of the frame,
+// records every pass into one command buffer and submits it. The bind groups
+// are released when the frame returns. Pool entries are reused next frame.
+import gfx_gpu { GfxDevice, GfxError, gpu, gpuError, writeTexture2d, f32ToF16 }
+import gfx_math { Mat4, Vec4, spriteOrtho }
+import gfx_render.graph { GraphError, PassKind, RenderGraph, RenderPass, TextureFormat }
+import gfx_render.resources { ResourceStore }
+import gfx_render.shaders {
+  MESH_UNLIT, SPRITE_2D, UI_LINEARIZE, TONEMAP_SRGB, SHADOW_DEPTH, PBR_METALLIC_ROUGHNESS,
+  BLOOM_PREFILTER, BLOOM_BLUR, BLOOM_COMPOSITE, FXAA, verifyShaderLayouts
+}
+import gfx_render.view { AlphaMode, PbrDraw, RenderView, TargetId, TextureHandle }
+import webgpu {
+  Binding, ColorAttachment, ColorTarget, Handle, PipelineRequest, RenderPassOptions, RenderPipelineOptions,
+  TextureOptions, VertexBufferLayout
+}
+import webgpu_sys as sys
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// What a UiEncode or GpuSceneEncode pass draws into.
+pub struct EncodeTarget {
+  pub view: Handle,
+  pub width: u32,
+  pub height: u32,
+  pub format: u32,
+  pub clearColor: Vec4,
+}
+
+// A host renderer that records its own render passes for one graph pass.
+// It records into the command encoder that is open on gfx.device. Buffers,
+// textures and pipelines it keeps across frames must exist before the frame
+// starts. Whatever it creates inside encode() is released with the frame.
+pub interface PassEncoder {
+  fn encode(self: &mut Self, gfx: &mut GfxDevice, pass: &RenderPass, target: EncodeTarget) -> Result<bool,GfxError>;
+}
+
+// The UI renderer for UiEncode passes.
+pub struct UiEncodeContext<'u> { pub renderer: &'u mut dyn PassEncoder }
+// The vector scene renderer for GpuSceneEncode passes.
+pub struct GpuSceneEncodeContext<'v> { pub renderer: &'v mut dyn PassEncoder }
+
+pub struct FrameStats {
+  pub uploadBytes: u64,
+  pub passCount: u32,
+  pub meshDraws: u32,
+  pub spriteDraws: u32,
+}
+
+impl FrameStats {
+  pub fn zero() -> Self { s: FrameStats = {}; return s; }
+}
+
+struct PooledTexture { width: u32, height: u32, format: u32, inUse: bool, texture: Handle, view: Handle }
+struct TargetSlot { view: Handle, width: u32, height: u32, format: u32 }
+struct PassPlan { a: usize, b: usize }
+struct InstanceBuffer { buffer: Handle, bytes: usize }
+
+struct DrawCmd {
+  pipeline: Handle,
+  stage: usize,
+  groups: [3]Handle,
+  groupCount: u32,
+  vertex: Handle,
+  vertexBytes: u64,
+  index: Handle,
+  indexBytes: u64,
+  count: u32,
+  firstInstance: u32,
+}
+
+fn oom<T>(r: Result<T,AllocError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+fn graphError(e: GraphError) -> GfxError {
+  return match e {
+    .InvalidHandle => .InvalidHandle,
+    .UnsupportedFormat => .UnsupportedFormat(0),
+    .DuplicateUiEncode => .DuplicateUiEncode,
+    .DuplicateGpuSceneEncode => .DuplicateGpuSceneEncode,
+    .GraphCycle => .GraphCycle,
+    .UnsupportedOnBackend => .UnsupportedOnBackend,
+    .OutOfMemory => .OutOfMemory,
+  };
+}
+
+// The WebGPU format of a graph target format.
+pub fn gpuFormat(format: TextureFormat) -> u32 {
+  return match format {
+    .Rgba8Unorm => sys.WGPUTextureFormat_RGBA8Unorm,
+    .Bgra8Unorm => sys.WGPUTextureFormat_BGRA8Unorm,
+    .Rgba16Float => sys.WGPUTextureFormat_RGBA16Float,
+    .Depth32Float => sys.WGPUTextureFormat_Depth32Float,
+  };
+}
+
+fn floatBytes(values: &[f32]) -> &[u8] {
+  unsafe {
+    bytes: &[u8] = { .ptr = @cast<*const u8>(values.ptr), .len = values.len*4 };
+    return bytes;
+  }
+}
+
+fn writeFloats(gfx: &mut GfxDevice, buffer: Handle, values: &[f32]) -> Result<bool,GfxError> {
+  return gpu<bool>(gfx.device.writeBuffer(buffer,0,floatBytes(values)));
+}
+
+struct BufferPool { buffers: Vec<Handle>, cursor: usize, bytes: usize, label: str<'static> }
+
+impl BufferPool {
+  fn make(a: AllocRef, label: str<'static>, bytes: usize) -> Self {
+    pool: BufferPool = { Vec<Handle>.new(a),0,bytes,label };
+    return pool;
+  }
+
+  fn ensure(self: &mut Self, gfx: &mut GfxDevice, count: usize) -> Result<bool,GfxError> {
+    while (self.buffers.len() < count) {
+      buffer := try gpu<Handle>(gfx.device.createBuffer(self.label,self.bytes,
+        sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst,false));
+      try oom<bool>(self.buffers.push(buffer));
+    }
+    return .Ok(true);
+  }
+
+  fn next(self: &mut Self) -> Result<Handle,GfxError> {
+    if (self.cursor >= self.buffers.len()) return .Err(.InvalidHandle);
+    buffer := self.buffers.asSlice()[self.cursor];
+    self.cursor++;
+    return .Ok(buffer);
+  }
+}
+
+struct FallbackAssets {
+  linearSampler: Handle,
+  envSampler: Handle,
+  shadowSampler: Handle,
+  whiteView: Handle,
+  flatNormalView: Handle,
+  blackView: Handle,
+  shadowView: Handle,
+  envView: Handle,
+}
+
+fn solidTexture(gfx: &mut GfxDevice, label: str, format: u32, width: u32, height: u32, bytesPerPixel: u32,
+    pixels: &[u8]) -> Result<Handle,GfxError> {
+  depth := format == sys.WGPUTextureFormat_Depth32Float;
+  options: TextureOptions = { .label=label, .size={ width,height,1 }, .format=format, .mipLevelCount=1, .sampleCount=1,
+    .usage=depth ? sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_TextureBinding
+                 : sys.WGPUTextureUsage_TextureBinding|sys.WGPUTextureUsage_CopyDst };
+  texture := try gpu<Handle>(gfx.device.createTexture(options));
+  if (!depth) try writeTexture2d(gfx,texture,width,height,bytesPerPixel,pixels);
+  return gpu<Handle>(gfx.device.textureView(texture));
+}
+
+fn linearSampler(gfx: &mut GfxDevice, label: str, addressU: u32, mipmaps: bool, compare: u32) -> Result<Handle,GfxError> {
+  desc := sys.WGPUSamplerDescriptor.init();
+  desc.addressModeU = addressU;
+  desc.addressModeV = sys.WGPUAddressMode_ClampToEdge;
+  desc.addressModeW = sys.WGPUAddressMode_ClampToEdge;
+  desc.magFilter = sys.WGPUFilterMode_Linear;
+  desc.minFilter = sys.WGPUFilterMode_Linear;
+  desc.mipmapFilter = mipmaps ? sys.WGPUMipmapFilterMode_Linear : sys.WGPUMipmapFilterMode_Nearest;
+  desc.compare = compare;
+  return gpu<Handle>(gfx.device.createSampler(label,desc));
+}
+
+fn createFallbackAssets(gfx: &mut GfxDevice) -> Result<FallbackAssets,GfxError> {
+  clamp := sys.WGPUAddressMode_ClampToEdge;
+  white: [4]u8 = { 255,255,255,255 };
+  normal: [4]u8 = { 128,128,255,255 };
+  black: [4]u8 = { 0,0,0,255 };
+  none: [4]u8 = {};
+  // 4x2 equirect of a dim, slightly blue sky.
+  env: [64]u8 = {};
+  texel: [4]u16 = { f32ToF16(0.25),f32ToF16(0.25),f32ToF16(0.30),f32ToF16(1.0) };
+  for (i: usize = 0; i < 32; i++) {
+    env[2*i] = @cast<u8>(texel[i%4]&0xff);
+    env[2*i+1] = @cast<u8>(texel[i%4]>>8);
+  }
+  rgba8 := sys.WGPUTextureFormat_RGBA8Unorm;
+  assets: FallbackAssets = {
+    .linearSampler=try linearSampler(gfx,"gfx-linear-sampler",clamp,true,0),
+    .envSampler=try linearSampler(gfx,"gfx-env-sampler",sys.WGPUAddressMode_Repeat,true,0),
+    .shadowSampler=try linearSampler(gfx,"gfx-shadow-sampler",clamp,false,sys.WGPUCompareFunction_LessEqual),
+    .whiteView=try solidTexture(gfx,"gfx-def-white",rgba8,1,1,4,white),
+    .flatNormalView=try solidTexture(gfx,"gfx-def-norm",rgba8,1,1,4,normal),
+    .blackView=try solidTexture(gfx,"gfx-def-black",rgba8,1,1,4,black),
+    .shadowView=try solidTexture(gfx,"gfx-def-shadow",sys.WGPUTextureFormat_Depth32Float,1,1,4,none[..0]),
+    .envView=try solidTexture(gfx,"gfx-def-env",sys.WGPUTextureFormat_RGBA16Float,4,2,8,env),
+  };
+  return .Ok(assets);
+}
+
+const L_MESH: usize = 0;
+const L_LINEARIZE: usize = 1;
+const L_TONEMAP: usize = 2;
+const L_SPRITE: usize = 3;
+const L_SHADOW: usize = 4;
+const L_PBR_FRAME: usize = 5;
+const L_PBR_MAT: usize = 6;
+const L_PBR_DRAW: usize = 7;
+const L_BLOOM_COMP: usize = 8;
+const LAYOUTS: usize = 9;
+
+const VS: u64 = sys.WGPUShaderStage_Vertex;
+const FS: u64 = sys.WGPUShaderStage_Fragment;
+
+fn bufferEntry(binding: u32, visibility: u64, kind: u32, minBytes: u64) -> sys.WGPUBindGroupLayoutEntry {
+  e: sys.WGPUBindGroupLayoutEntry = { .binding=binding, .visibility=visibility };
+  e.buffer.kind = kind;
+  e.buffer.minBindingSize = minBytes;
+  return e;
+}
+
+fn uniformEntry(binding: u32, visibility: u64, minBytes: u64) -> sys.WGPUBindGroupLayoutEntry {
+  return bufferEntry(binding,visibility,sys.WGPUBufferBindingType_Uniform,minBytes);
+}
+
+fn textureEntry(binding: u32, sampleType: u32) -> sys.WGPUBindGroupLayoutEntry {
+  e: sys.WGPUBindGroupLayoutEntry = { .binding=binding, .visibility=FS };
+  e.texture.sampleType = sampleType;
+  e.texture.viewDimension = sys.WGPUTextureViewDimension_2D;
+  return e;
+}
+
+fn floatEntry(binding: u32) -> sys.WGPUBindGroupLayoutEntry {
+  return textureEntry(binding,sys.WGPUTextureSampleType_Float);
+}
+
+fn samplerEntry(binding: u32, kind: u32) -> sys.WGPUBindGroupLayoutEntry {
+  e: sys.WGPUBindGroupLayoutEntry = { .binding=binding, .visibility=FS };
+  e.sampler.kind = kind;
+  return e;
+}
+
+fn filteringEntry(binding: u32) -> sys.WGPUBindGroupLayoutEntry {
+  return samplerEntry(binding,sys.WGPUSamplerBindingType_Filtering);
+}
+
+// Arrays travel inside a struct so they copy by value.
+struct HandleSet { h: [16]Handle }
+struct RequestSet { r: [16]PipelineRequest }
+
+fn createLayouts(gfx: &mut GfxDevice) -> Result<HandleSet,GfxError> {
+  set: HandleSet = {};
+  mesh: [3]sys.WGPUBindGroupLayoutEntry = { uniformEntry(0,VS|FS,144),floatEntry(1),filteringEntry(2) };
+  set.h[L_MESH] = try gpu<Handle>(gfx.device.bindGroupLayout(mesh,"mesh-bgl"));
+  linearize: [1]sys.WGPUBindGroupLayoutEntry = { floatEntry(0) };
+  set.h[L_LINEARIZE] = try gpu<Handle>(gfx.device.bindGroupLayout(linearize,"linearize-bgl"));
+  tonemap: [3]sys.WGPUBindGroupLayoutEntry = { floatEntry(0),filteringEntry(1),uniformEntry(2,FS,16) };
+  set.h[L_TONEMAP] = try gpu<Handle>(gfx.device.bindGroupLayout(tonemap,"tonemap-bgl"));
+  sprite: [4]sys.WGPUBindGroupLayoutEntry = { uniformEntry(0,VS,64),
+    bufferEntry(1,VS,sys.WGPUBufferBindingType_ReadOnlyStorage,48),floatEntry(2),filteringEntry(3) };
+  set.h[L_SPRITE] = try gpu<Handle>(gfx.device.bindGroupLayout(sprite,"sprite-bgl"));
+  shadow: [1]sys.WGPUBindGroupLayoutEntry = { uniformEntry(0,VS,128) };
+  set.h[L_SHADOW] = try gpu<Handle>(gfx.device.bindGroupLayout(shadow,"shadow-bgl"));
+  frame: [5]sys.WGPUBindGroupLayoutEntry = { uniformEntry(0,VS|FS,688),
+    textureEntry(1,sys.WGPUTextureSampleType_Depth),samplerEntry(2,sys.WGPUSamplerBindingType_Comparison),
+    floatEntry(3),filteringEntry(4) };
+  set.h[L_PBR_FRAME] = try gpu<Handle>(gfx.device.bindGroupLayout(frame,"pbr-frame-bgl"));
+  material: [7]sys.WGPUBindGroupLayoutEntry = { uniformEntry(0,FS,64),floatEntry(1),floatEntry(2),floatEntry(3),
+    floatEntry(4),floatEntry(5),filteringEntry(6) };
+  set.h[L_PBR_MAT] = try gpu<Handle>(gfx.device.bindGroupLayout(material,"pbr-mat-bgl"));
+  draw: [1]sys.WGPUBindGroupLayoutEntry = { uniformEntry(0,VS,128) };
+  set.h[L_PBR_DRAW] = try gpu<Handle>(gfx.device.bindGroupLayout(draw,"pbr-draw-bgl"));
+  composite: [4]sys.WGPUBindGroupLayoutEntry = { floatEntry(0),floatEntry(1),filteringEntry(2),uniformEntry(3,FS,16) };
+  set.h[L_BLOOM_COMP] = try gpu<Handle>(gfx.device.bindGroupLayout(composite,"bloom-comp-bgl"));
+  return .Ok(set);
+}
+
+const P_MESH: usize = 0;
+const P_LINEARIZE: usize = 1;
+const P_TONEMAP: usize = 2;
+const P_TONEMAP_SURFACE: usize = 3;
+const P_SPRITE: usize = 4;
+const P_SPRITE_SURFACE: usize = 5;
+const P_SHADOW: usize = 6;
+const P_PBR_OPAQUE: usize = 7;
+const P_PBR_BLEND: usize = 8;
+const P_BLOOM_PREFILTER: usize = 9;
+const P_BLOOM_BLUR: usize = 10;
+const P_BLOOM_COMPOSITE: usize = 11;
+const P_FXAA: usize = 12;
+const P_FXAA_SURFACE: usize = 13;
+const PIPELINES: usize = 14;
+
+// Vertex input: none (fullscreen triangle or sprite corners), unlit mesh,
+// position only out of the PBR layout, or the full PBR layout.
+const V_NONE: u32 = 0;
+const V_MESH: u32 = 1;
+const V_SHADOW: u32 = 2;
+const V_PBR: u32 = 3;
+
+// Depth state: none, Depth24Plus with or without writes, or the biased
+// Depth32Float shadow map.
+const D_NONE: u32 = 0;
+const D_WRITE: u32 = 1;
+const D_READ: u32 = 2;
+const D_SHADOW: u32 = 3;
+
+struct StageSpec {
+  label: str<'static>,
+  code: str<'static>,
+  layout: usize,
+  format: u32,
+  blend: bool,
+  vertex: u32,
+  depth: u32,
+}
+
+fn stageSpec(index: usize, surfaceFormat: u32) -> StageSpec {
+  rgba8 := sys.WGPUTextureFormat_RGBA8Unorm;
+  hdr := sys.WGPUTextureFormat_RGBA16Float;
+  s: StageSpec = { "mesh_unlit_pipe",MESH_UNLIT,L_MESH,hdr,true,V_MESH,D_WRITE };
+  if (index == P_LINEARIZE) s = { "ui_linearize_pipe",UI_LINEARIZE,L_LINEARIZE,hdr,false,V_NONE,D_NONE };
+  else if (index == P_TONEMAP) s = { "tonemap_srgb_pipe",TONEMAP_SRGB,L_TONEMAP,rgba8,false,V_NONE,D_NONE };
+  else if (index == P_TONEMAP_SURFACE)
+    s = { "tonemap_srgb_surface_pipe",TONEMAP_SRGB,L_TONEMAP,surfaceFormat,false,V_NONE,D_NONE };
+  else if (index == P_SPRITE) s = { "sprite_2d_pipe",SPRITE_2D,L_SPRITE,rgba8,true,V_NONE,D_NONE };
+  else if (index == P_SPRITE_SURFACE) s = { "sprite_2d_surface_pipe",SPRITE_2D,L_SPRITE,surfaceFormat,true,V_NONE,D_NONE };
+  else if (index == P_SHADOW) s = { "shadow_depth_pipe",SHADOW_DEPTH,L_SHADOW,0,false,V_SHADOW,D_SHADOW };
+  else if (index == P_PBR_OPAQUE) s = { "pbr_opaque_pipe",PBR_METALLIC_ROUGHNESS,L_PBR_FRAME,hdr,false,V_PBR,D_WRITE };
+  else if (index == P_PBR_BLEND) s = { "pbr_blend_pipe",PBR_METALLIC_ROUGHNESS,L_PBR_FRAME,hdr,true,V_PBR,D_READ };
+  else if (index == P_BLOOM_PREFILTER) s = { "bloom_prefilter_pipe",BLOOM_PREFILTER,L_TONEMAP,hdr,false,V_NONE,D_NONE };
+  else if (index == P_BLOOM_BLUR) s = { "bloom_blur_pipe",BLOOM_BLUR,L_TONEMAP,hdr,false,V_NONE,D_NONE };
+  else if (index == P_BLOOM_COMPOSITE)
+    s = { "bloom_composite_pipe",BLOOM_COMPOSITE,L_BLOOM_COMP,hdr,false,V_NONE,D_NONE };
+  else if (index == P_FXAA) s = { "fxaa_pipe",FXAA,L_TONEMAP,rgba8,false,V_NONE,D_NONE };
+  else if (index == P_FXAA_SURFACE) s = { "fxaa_surface_pipe",FXAA,L_TONEMAP,surfaceFormat,false,V_NONE,D_NONE };
+  return s;
+}
+
+const MESH_ATTRIBUTES: [2]sys.WGPUVertexAttribute = {
+  { .format = sys.WGPUVertexFormat_Float32x3 },
+  { .format = sys.WGPUVertexFormat_Float32x2, .offset = 12, .shaderLocation = 1 }
+};
+
+const PBR_ATTRIBUTES: [4]sys.WGPUVertexAttribute = {
+  { .format = sys.WGPUVertexFormat_Float32x3 },
+  { .format = sys.WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 },
+  { .format = sys.WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 },
+  { .format = sys.WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 3 }
+};
+
+enum Built { Ready(Handle), Pending(PipelineRequest) }
+
+fn buildStage(gfx: &mut GfxDevice, layouts: &[Handle], spec: &StageSpec, deferred: bool)
+    -> Result<Built,GfxError> {
+  shader := try gfx.compileShaderModule(spec.label,spec.code);
+  groups: [3]Handle = { layouts[L_PBR_FRAME],layouts[L_PBR_MAT],layouts[L_PBR_DRAW] };
+  groupCount: usize = 3;
+  if (spec.layout != L_PBR_FRAME) { groups[0] = layouts[spec.layout]; groupCount = 1; }
+  layout := try gpu<Handle>(gfx.device.pipelineLayout(groups[..groupCount],0,spec.label));
+
+  buffers: [1]VertexBufferLayout = { { 48,sys.WGPUVertexStepMode_Vertex,PBR_ATTRIBUTES[..4] } };
+  if (spec.vertex == V_MESH) buffers[0] = { 20,sys.WGPUVertexStepMode_Vertex,MESH_ATTRIBUTES[..2] };
+  else if (spec.vertex == V_SHADOW) buffers[0] = { 48,sys.WGPUVertexStepMode_Vertex,PBR_ATTRIBUTES[..1] };
+
+  targets: [1]ColorTarget = { ColorTarget.color(spec.format) };
+  if (spec.blend) {
+    // Premultiplied alpha over.
+    part: sys.WGPUBlendComponent = { sys.WGPUBlendOperation_Add,sys.WGPUBlendFactor_One,
+      sys.WGPUBlendFactor_OneMinusSrcAlpha };
+    targets[0].blendEnabled = true;
+    targets[0].blend = { part,part };
+  }
+
+  depth: sys.WGPUDepthStencilState = {};
+  if (spec.depth != D_NONE) {
+    depth = sys.WGPUDepthStencilState.init();
+    depth.format = spec.depth == D_SHADOW ? sys.WGPUTextureFormat_Depth32Float : sys.WGPUTextureFormat_Depth24Plus;
+    depth.depthWriteEnabled = spec.depth == D_READ ? sys.WGPUOptionalBool_False : sys.WGPUOptionalBool_True;
+    depth.depthCompare = sys.WGPUCompareFunction_LessEqual;
+    if (spec.depth == D_SHADOW) { depth.depthBias = 2; depth.depthBiasSlopeScale = 1.5; }
+  }
+
+  primitive := sys.WGPUPrimitiveState.init();
+  primitive.topology = sys.WGPUPrimitiveTopology_TriangleList;
+  primitive.frontFace = sys.WGPUFrontFace_CCW;
+  primitive.cullMode = sys.WGPUCullMode_None;
+
+  options: RenderPipelineOptions = { .label=spec.label, .layout=layout, .vertex={ .shader=shader, .entry="vs" },
+    .buffers=buffers[..(spec.vertex == V_NONE ? 0 : 1)], .primitive=primitive, .depthStencil=depth,
+    .multisample=sys.WGPUMultisampleState.init() };
+  if (spec.format != 0) {
+    options.fragment = { .shader=shader, .entry="fs" };
+    options.targets = targets[..1];
+  }
+  if (deferred) return .Ok(.Pending(try gpu<PipelineRequest>(gfx.device.startRenderPipelineWith(&options))));
+  return .Ok(.Ready(try gpu<Handle>(gfx.device.createRenderPipeline(&options))));
+}
+
+struct Pools {
+  mesh: BufferPool,
+  shadow: BufferPool,
+  pbrFrame: BufferPool,
+  pbrMat: BufferPool,
+  pbrDraw: BufferPool,
+  bloom: BufferPool,
+  tonemap: BufferPool,
+  fxaa: BufferPool,
+  sprite: BufferPool,
+}
+
+struct Needs {
+  mesh: usize,
+  shadow: usize,
+  pbrFrame: usize,
+  pbrDraw: usize,
+  bloom: usize,
+  tonemap: usize,
+  fxaa: usize,
+  sprite: usize,
+}
+
+pub owned struct GfxRenderer {
+  pub surfaceFormat: u32,
+  pub lastFrameStats: FrameStats,
+  generation: u64,
+  alloc: AllocRef,
+  layouts: HandleSet,
+  assets: FallbackAssets,
+  pipelines: HandleSet,
+  pools: Pools,
+  spriteInstances: Vec<InstanceBuffer>,
+  transientPool: Vec<PooledTexture>,
+  slots: Vec<TargetSlot>,
+  plans: Vec<PassPlan>,
+  cmds: Vec<DrawCmd>,
+  floats: Vec<f32>,
+}
+
+// Non-blocking construction. start() requests every pipeline, poll() reports
+// when all of them compiled, finish() hands over the renderer.
+pub struct GfxRendererInit {
+  surfaceFormat: u32,
+  generation: u64,
+  layouts: HandleSet,
+  assets: FallbackAssets,
+  requests: RequestSet,
+}
+
+fn assemble(a: AllocRef, gfx: &GfxDevice, surfaceFormat: u32, layouts: HandleSet, assets: FallbackAssets,
+    pipelines: HandleSet) -> GfxRenderer {
+  pools: Pools = {
+    BufferPool.make(a,"mesh-u",144), BufferPool.make(a,"shadow-u",128), BufferPool.make(a,"pbr-frame-u",688),
+    BufferPool.make(a,"pbr-mat-u",64), BufferPool.make(a,"pbr-draw-u",128), BufferPool.make(a,"bloom-u",16),
+    BufferPool.make(a,"tonemap-u",16), BufferPool.make(a,"fxaa-u",16), BufferPool.make(a,"sprite-u",64)
+  };
+  renderer: GfxRenderer = { surfaceFormat,FrameStats.zero(),gfx.generation,a,layouts,assets,pipelines,pools,
+    Vec<InstanceBuffer>.new(a),Vec<PooledTexture>.new(a),Vec<TargetSlot>.new(a),Vec<PassPlan>.new(a),
+    Vec<DrawCmd>.new(a),Vec<f32>.new(a) };
+  return renderer;
+}
+
+impl GfxRendererInit {
+  pub fn start(gfx: &mut GfxDevice, surfaceFormat: u32) -> Result<Self,GfxError> {
+    if (!verifyShaderLayouts()) return .Err(.ValidationFailed);
+    assets := try createFallbackAssets(gfx);
+    layouts := try createLayouts(gfx);
+    requests: RequestSet = {};
+    for (i: usize = 0; i < PIPELINES; i++) {
+      spec := stageSpec(i,surfaceFormat);
+      requests.r[i] = match try buildStage(gfx,layouts.h,&spec,true) {
+        .Pending(r) => r, .Ready(_) => { return .Err(.ValidationFailed); }
+      };
+    }
+    init: GfxRendererInit = { surfaceFormat,gfx.generation,layouts,assets,requests };
+    return .Ok(init);
+  }
+
+  pub fn poll(self: &mut Self, gfx: &mut GfxDevice) -> Result<bool,GfxError> {
+    try gfx.checkGeneration(self.generation);
+    ready := true;
+    for (i: usize = 0; i < PIPELINES; i++) {
+      if (!try gpu<bool>(gfx.device.pollPipeline(self.requests.r[i]))) ready = false;
+    }
+    return .Ok(ready);
+  }
+
+  // Waits for pipelines that are still compiling.
+  pub fn finish(self: &mut Self, a: AllocRef, gfx: &mut GfxDevice) -> Result<GfxRenderer,GfxError> {
+    try gfx.checkGeneration(self.generation);
+    pipelines: HandleSet = {};
+    for (i: usize = 0; i < PIPELINES; i++) {
+      try gpu<bool>(gfx.device.waitPipeline(self.requests.r[i]));
+      pipelines.h[i] = try gpu<Handle>(gfx.device.finishPipeline(self.requests.r[i]));
+    }
+    return .Ok(assemble(a,gfx,self.surfaceFormat,self.layouts,self.assets,pipelines));
+  }
+}
+
+fn fullscreenCmd(pipelines: &HandleSet, stage: usize, group: Handle) -> DrawCmd {
+  cmd: DrawCmd = { .pipeline=pipelines.h[stage], .stage=stage, .groupCount=1, .count=3 };
+  cmd.groups[0] = group;
+  return cmd;
+}
+
+fn noClear() -> sys.WGPUColor { c: sys.WGPUColor = {}; return c; }
+
+fn clearOf(c: Vec4) -> sys.WGPUColor {
+  out: sys.WGPUColor = { c.x,c.y,c.z,c.w };
+  return out;
+}
+
+// One render pass. A color or depth view that is not present is left out.
+fn drawPass(gfx: &mut GfxDevice, color: Handle, load: bool, clear: sys.WGPUColor, depth: Handle, cmds: &[DrawCmd])
+    -> Result<bool,GfxError> {
+  colors: [1]ColorAttachment = { { .view=color, .loadOp=load ? sys.WGPULoadOp_Load : sys.WGPULoadOp_Clear,
+    .storeOp=sys.WGPUStoreOp_Store, .clear=clear } };
+  options: RenderPassOptions = { .colors=colors[..(color.present() ? 1 : 0)], .depth=depth,
+    .depthStencil={ .depthLoadOp=sys.WGPULoadOp_Clear, .depthStoreOp=sys.WGPUStoreOp_Store, .depthClearValue=1 } };
+  pass := match gfx.device.beginRenderPassWith(&options) { .Ok(p) => p, .Err(e) => { return .Err(gpuError(e)); } };
+  current: usize = PIPELINES;
+  offsets: [1]u32 = {};
+  for (i: usize = 0; i < cmds.len; i++) {
+    cmd := &cmds[i];
+    if (cmd.stage != current) {
+      try gpu<bool>(pass.setPipeline(cmd.pipeline));
+      current = cmd.stage;
+    }
+    for (g: u32 = 0; g < cmd.groupCount; g++) try gpu<bool>(pass.setBindGroup(g,cmd.groups[g],offsets[..0]));
+    if (cmd.index.present()) {
+      try gpu<bool>(pass.setVertexBuffer(0,cmd.vertex,0,cmd.vertexBytes));
+      try gpu<bool>(pass.setIndexBuffer(cmd.index,false,0,cmd.indexBytes));
+      pass.drawIndexed(cmd.count,1,0,0,0);
+    } else pass.draw(cmd.count,1,0,cmd.firstInstance);
+  }
+  return .Ok(true);
+}
+
+impl GfxRenderer {
+  pub fn make(a: AllocRef, gfx: &mut GfxDevice) -> Result<Self,GfxError> {
+    return GfxRenderer.makeWithFormat(a,gfx,sys.WGPUTextureFormat_RGBA8Unorm);
+  }
+
+  // surfaceFormat is the format of the surface the graph may present into.
+  pub fn makeWithFormat(a: AllocRef, gfx: &mut GfxDevice, surfaceFormat: u32) -> Result<Self,GfxError> {
+    if (!verifyShaderLayouts()) return .Err(.ValidationFailed);
+    assets := try createFallbackAssets(gfx);
+    layouts := try createLayouts(gfx);
+    pipelines: HandleSet = {};
+    for (i: usize = 0; i < PIPELINES; i++) {
+      spec := stageSpec(i,surfaceFormat);
+      pipelines.h[i] = match try buildStage(gfx,layouts.h,&spec,false) {
+        .Ready(h) => h, .Pending(_) => { return .Err(.ValidationFailed); }
+      };
+    }
+    return .Ok(assemble(a,gfx,surfaceFormat,layouts,assets,pipelines));
+  }
+
+  fn acquirePoolSlot(self: &mut Self, gfx: &mut GfxDevice, width: u32, height: u32, format: u32)
+      -> Result<usize,GfxError> {
+    pool := self.transientPool.asMutSlice();
+    for (i: usize = 0; i < pool.len; i++) {
+      if (!pool[i].inUse && pool[i].width == width && pool[i].height == height && pool[i].format == format) {
+        pool[i].inUse = true;
+        return .Ok(i);
+      }
+    }
+    usage := sys.WGPUTextureUsage_RenderAttachment;
+    if (format == sys.WGPUTextureFormat_Depth32Float) usage |= sys.WGPUTextureUsage_TextureBinding;
+    else if (format != sys.WGPUTextureFormat_Depth24Plus)
+      usage |= sys.WGPUTextureUsage_TextureBinding|sys.WGPUTextureUsage_CopySrc|sys.WGPUTextureUsage_CopyDst;
+    options: TextureOptions = { .label="gfx-transient", .usage=usage, .size={ width,height,1 }, .format=format,
+      .mipLevelCount=1, .sampleCount=1 };
+    texture := try gpu<Handle>(gfx.device.createTexture(options));
+    view := try gpu<Handle>(gfx.device.textureView(texture));
+    entry: PooledTexture = { width,height,format,true,texture,view };
+    try oom<bool>(self.transientPool.push(entry));
+    return .Ok(self.transientPool.len()-1);
+  }
+
+  fn releasePool(self: &mut Self) {
+    pool := self.transientPool.asMutSlice();
+    for (i: usize = 0; i < pool.len; i++) pool[i].inUse = false;
+  }
+
+  fn slot(self: &Self, id: TargetId) -> Result<TargetSlot,GfxError> {
+    if (id.index >= self.slots.len()) return .Err(.InvalidHandle);
+    return .Ok(self.slots.asSlice()[id.index]);
+  }
+
+  // Resolve every target and grow the pools to what this frame draws.
+  fn plan(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, graph: &RenderGraph,
+      views: &[RenderView], surfaceView: Handle) -> Result<bool,GfxError> {
+    self.slots.clear();
+    self.plans.clear();
+    targets := graph.targets.asSlice();
+    for (i: usize = 0; i < targets.len; i++) {
+      t := targets[i];
+      slot: TargetSlot = { surfaceView,t.width,t.height,gpuFormat(t.format) };
+      if (t.isSurface) {
+        if (!surfaceView.present()) return .Err(.InvalidHandle);
+      } else if (t.external) slot.view = (try resources.getTexture(gfx,t.externalHandle)).view;
+      else {
+        index := try self.acquirePoolSlot(gfx,t.width,t.height,slot.format);
+        slot.view = self.transientPool.asSlice()[index].view;
+      }
+      try oom<bool>(self.slots.push(slot));
+    }
+
+    needs: Needs = {};
+    passes := graph.passes.asSlice();
+    order := graph.passOrder();
+    spritePass: usize = 0;
+    for (i: usize = 0; i < order.len; i++) {
+      pass := &passes[order[i]];
+      out := try self.slot(pass.target);
+      plan: PassPlan = {};
+      kind := pass.kind;
+      scene := kind == PassKind.Opaque3D || kind == PassKind.ShadowDepth || kind == PassKind.Pbr3D
+        || kind == PassKind.Sprites2D;
+      if (scene && pass.viewIndex >= views.len) return .Err(.InvalidHandle);
+      if (kind == PassKind.Opaque3D) {
+        plan.a = try self.acquirePoolSlot(gfx,out.width,out.height,sys.WGPUTextureFormat_Depth24Plus);
+        needs.mesh += views[pass.viewIndex].meshes.len();
+      } else if (kind == PassKind.ShadowDepth) needs.shadow += views[pass.viewIndex].pbrDraws.len();
+      else if (kind == PassKind.Pbr3D) {
+        plan.a = try self.acquirePoolSlot(gfx,out.width,out.height,sys.WGPUTextureFormat_Depth24Plus);
+        needs.pbrFrame++;
+        needs.pbrDraw += views[pass.viewIndex].pbrDraws.len();
+      } else if (kind == PassKind.Bloom) {
+        bw := out.width/2 < 1 ? 1u32 : out.width/2;
+        bh := out.height/2 < 1 ? 1u32 : out.height/2;
+        plan.a = try self.acquirePoolSlot(gfx,bw,bh,sys.WGPUTextureFormat_RGBA16Float);
+        plan.b = try self.acquirePoolSlot(gfx,bw,bh,sys.WGPUTextureFormat_RGBA16Float);
+        needs.bloom += 4;
+      } else if (kind == PassKind.ToneMapToPremulSrgb || kind == PassKind.ToneMapAgxToPremulSrgb) needs.tonemap++;
+      else if (kind == PassKind.Fxaa) needs.fxaa++;
+      else if (kind == PassKind.Sprites2D) {
+        try self.reserveInstances(gfx,spritePass,views[pass.viewIndex].sprites.len());
+        plan.a = spritePass;
+        spritePass++;
+        needs.sprite++;
+      }
+      try oom<bool>(self.plans.push(plan));
+    }
+    try self.pools.mesh.ensure(gfx,needs.mesh);
+    try self.pools.shadow.ensure(gfx,needs.shadow);
+    try self.pools.pbrFrame.ensure(gfx,needs.pbrFrame);
+    try self.pools.pbrMat.ensure(gfx,needs.pbrDraw);
+    try self.pools.pbrDraw.ensure(gfx,needs.pbrDraw);
+    try self.pools.bloom.ensure(gfx,needs.bloom);
+    try self.pools.tonemap.ensure(gfx,needs.tonemap);
+    try self.pools.fxaa.ensure(gfx,needs.fxaa);
+    try self.pools.sprite.ensure(gfx,needs.sprite);
+    return .Ok(true);
+  }
+
+  // One storage buffer per sprite pass of a frame, 48 bytes per sprite.
+  fn reserveInstances(self: &mut Self, gfx: &mut GfxDevice, index: usize, sprites: usize) -> Result<bool,GfxError> {
+    bytes := sprites*48 < 64 ? 64usize : sprites*48;
+    if (index < self.spriteInstances.len() && self.spriteInstances.asSlice()[index].bytes >= bytes) return .Ok(true);
+    buffer := try gpu<Handle>(gfx.device.createBuffer("sprite-inst",bytes,
+      sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_CopyDst,false));
+    entry: InstanceBuffer = { buffer,bytes };
+    if (index < self.spriteInstances.len()) {
+      if let .Err(_) = gfx.device.destroyResource(self.spriteInstances.asSlice()[index].buffer) {}
+      self.spriteInstances.asMutSlice()[index] = entry;
+    } else try oom<bool>(self.spriteInstances.push(entry));
+    self.lastFrameStats.uploadBytes += bytes;
+    return .Ok(true);
+  }
+
+  // One fullscreen triangle sampling src into dst with a 16-byte uniform block.
+  fn fullscreen(self: &mut Self, gfx: &mut GfxDevice, pipeline: usize, src: Handle, dst: Handle, buffer: Handle,
+      values: &[f32]) -> Result<bool,GfxError> {
+    try writeFloats(gfx,buffer,values);
+    self.lastFrameStats.uploadBytes += 16;
+    bindings: [3]Binding = { { 0,src },{ 1,self.assets.linearSampler },{ 2,buffer } };
+    group := try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_TONEMAP],bindings));
+    cmds: [1]DrawCmd = { fullscreenCmd(&self.pipelines,pipeline,group) };
+    return drawPass(gfx,dst,false,noClear(),Handle.none(),cmds);
+  }
+
+  fn textureOr(resources: &ResourceStore, gfx: &GfxDevice, handle: TextureHandle, fallback: Handle)
+      -> Result<Handle,GfxError> {
+    if (!handle.isValid()) return .Ok(fallback);
+    return .Ok((try resources.getTexture(gfx,handle)).view);
+  }
+
+  fn pushPbrDraw(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, draw: &PbrDraw, pipeline: usize,
+      frameGroup: Handle) -> Result<bool,GfxError> {
+    mesh := try resources.getMesh(gfx,draw.mesh);
+    matBuffer := try self.pools.pbrMat.next();
+    drawBuffer := try self.pools.pbrDraw.next();
+    m := &draw.material;
+    material: [16]f32 = {
+      m.baseColorFactor.x,m.baseColorFactor.y,m.baseColorFactor.z,m.baseColorFactor.w,
+      m.emissiveFactor.x,m.emissiveFactor.y,m.emissiveFactor.z,m.alphaCutoff,
+      m.metallicFactor,m.roughnessFactor,m.occlusionStrength,m.normalScale,
+      m.unlit ? 1.0f32 : 0.0f32,
+      m.alphaMode == AlphaMode.Blend ? 2.0f32 : (m.alphaMode == AlphaMode.Mask ? 1.0f32 : 0.0f32),
+      m.normalTex.isValid() ? 1.0f32 : 0.0f32,
+      m.premulBaseColor ? 1.0f32 : 0.0f32
+    };
+    try writeFloats(gfx,matBuffer,material);
+    transform: [32]f32 = {};
+    for (k: usize = 0; k < 16; k++) {
+      transform[k] = draw.model.v[k];
+      transform[16+k] = draw.normalMatrix.v[k];
+    }
+    try writeFloats(gfx,drawBuffer,transform);
+    self.lastFrameStats.uploadBytes += 192;
+    self.lastFrameStats.meshDraws++;
+
+    white := self.assets.whiteView;
+    matBindings: [7]Binding = {
+      { 0,matBuffer },
+      { 1,try GfxRenderer.textureOr(resources,gfx,m.baseColorTex,white) },
+      { 2,try GfxRenderer.textureOr(resources,gfx,m.metallicRoughnessTex,white) },
+      { 3,try GfxRenderer.textureOr(resources,gfx,m.normalTex,self.assets.flatNormalView) },
+      { 4,try GfxRenderer.textureOr(resources,gfx,m.occlusionTex,white) },
+      { 5,try GfxRenderer.textureOr(resources,gfx,m.emissiveTex,white) },
+      { 6,self.assets.linearSampler }
+    };
+    drawBindings: [1]Binding = { { 0,drawBuffer } };
+    cmd: DrawCmd = { .pipeline=self.pipelines.h[pipeline], .stage=pipeline, .groupCount=3, .vertex=mesh.vertexBuffer,
+      .vertexBytes=mesh.vertexBytes, .index=mesh.indexBuffer, .indexBytes=mesh.indexBytes, .count=mesh.indexCount };
+    cmd.groups[0] = frameGroup;
+    cmd.groups[1] = try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_PBR_MAT],matBindings));
+    cmd.groups[2] = try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_PBR_DRAW],drawBindings));
+    return oom<bool>(self.cmds.push(cmd));
+  }
+
+  fn encodeOpaque(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, pass: &RenderPass,
+      view: &RenderView, out: TargetSlot, depth: Handle) -> Result<bool,GfxError> {
+    self.cmds.clear();
+    draws := view.meshes.asSlice();
+    for (i: usize = 0; i < draws.len; i++) {
+      draw := &draws[i];
+      mesh := try resources.getMesh(gfx,draw.mesh);
+      texture := draw.graphTexture.isValid() ? (try self.slot(draw.graphTexture)).view
+        : (try resources.getTexture(gfx,draw.texture)).view;
+      buffer := try self.pools.mesh.next();
+      values: [36]f32 = {};
+      for (k: usize = 0; k < 16; k++) {
+        values[k] = view.viewProj.v[k];
+        values[16+k] = draw.model.v[k];
+      }
+      values[32] = draw.tint.x;
+      values[33] = draw.tint.y;
+      values[34] = draw.tint.z;
+      values[35] = draw.tint.w;
+      try writeFloats(gfx,buffer,values);
+      self.lastFrameStats.uploadBytes += 144;
+      self.lastFrameStats.meshDraws++;
+      bindings: [3]Binding = { { 0,buffer },{ 1,texture },{ 2,self.assets.linearSampler } };
+      cmd: DrawCmd = { .pipeline=self.pipelines.h[P_MESH], .stage=P_MESH, .groupCount=1, .vertex=mesh.vertexBuffer,
+        .vertexBytes=mesh.vertexBytes, .index=mesh.indexBuffer, .indexBytes=mesh.indexBytes, .count=mesh.indexCount };
+      cmd.groups[0] = try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_MESH],bindings));
+      try oom<bool>(self.cmds.push(cmd));
+    }
+    return drawPass(gfx,out.view,false,clearOf(view.clearColor),depth,self.cmds.asSlice());
+  }
+
+  fn encodeShadow(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, pass: &RenderPass,
+      view: &RenderView, out: TargetSlot) -> Result<bool,GfxError> {
+    self.cmds.clear();
+    draws := view.pbrDraws.asSlice();
+    for (i: usize = 0; i < draws.len; i++) {
+      draw := &draws[i];
+      if (!draw.castShadow) continue;
+      mesh := try resources.getMesh(gfx,draw.mesh);
+      buffer := try self.pools.shadow.next();
+      values: [32]f32 = {};
+      for (k: usize = 0; k < 16; k++) {
+        values[k] = pass.lightViewProj.v[k];
+        values[16+k] = draw.model.v[k];
+      }
+      try writeFloats(gfx,buffer,values);
+      self.lastFrameStats.uploadBytes += 128;
+      self.lastFrameStats.meshDraws++;
+      bindings: [1]Binding = { { 0,buffer } };
+      cmd: DrawCmd = { .pipeline=self.pipelines.h[P_SHADOW], .stage=P_SHADOW, .groupCount=1, .vertex=mesh.vertexBuffer,
+        .vertexBytes=mesh.vertexBytes, .index=mesh.indexBuffer, .indexBytes=mesh.indexBytes, .count=mesh.indexCount };
+      cmd.groups[0] = try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_SHADOW],bindings));
+      try oom<bool>(self.cmds.push(cmd));
+    }
+    return drawPass(gfx,Handle.none(),false,noClear(),out.view,self.cmds.asSlice());
+  }
+
+  fn encodePbr(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, pass: &RenderPass,
+      view: &RenderView, out: TargetSlot, depth: Handle) -> Result<bool,GfxError> {
+    hasShadow := pass.input.isValid();
+    shadowView := self.assets.shadowView;
+    shadowWidth: u32 = 1;
+    if (hasShadow) {
+      shadow := try self.slot(pass.input);
+      shadowView = shadow.view;
+      shadowWidth = shadow.width == 0 ? 1 : shadow.width;
+    }
+    envView := self.assets.envView;
+    maxEnvMip: f32 = 0.0;
+    if (pass.envMap.isValid()) {
+      env := try resources.getTexture(gfx,pass.envMap);
+      envView = env.view;
+      if (env.mipLevels > 1) maxEnvMip = @cast<f32>(env.mipLevels-1);
+    }
+
+    lights := view.lights.asSlice();
+    lightCount := lights.len > 8 ? 8usize : lights.len;
+    values: [172]f32 = {};
+    for (k: usize = 0; k < 16; k++) {
+      values[k] = view.viewProj.v[k];
+      values[16+k] = pass.lightViewProj.v[k];
+    }
+    values[32] = view.cameraPos.x;
+    values[33] = view.cameraPos.y;
+    values[34] = view.cameraPos.z;
+    values[35] = @cast<f32>(lightCount);
+    values[36] = view.envIntensity;
+    values[37] = maxEnvMip;
+    values[38] = 1.0/@cast<f32>(shadowWidth);
+    values[39] = view.shadowBias;
+    values[40] = view.ambientColor.x;
+    values[41] = view.ambientColor.y;
+    values[42] = view.ambientColor.z;
+    values[43] = hasShadow ? 1.0f32 : 0.0f32;
+    for (i: usize = 0; i < lightCount; i++) {
+      l := &lights[i];
+      row: [16]f32 = {
+        l.posAndType.x,l.posAndType.y,l.posAndType.z,l.posAndType.w,
+        l.dirAndRange.x,l.dirAndRange.y,l.dirAndRange.z,l.dirAndRange.w,
+        l.colorAndIntensity.x,l.colorAndIntensity.y,l.colorAndIntensity.z,l.colorAndIntensity.w,
+        l.spotParams.x,l.spotParams.y,l.spotParams.z,l.spotParams.w
+      };
+      for (c: usize = 0; c < 16; c++) values[44+16*i+c] = row[c];
+    }
+    frameBuffer := try self.pools.pbrFrame.next();
+    try writeFloats(gfx,frameBuffer,values);
+    self.lastFrameStats.uploadBytes += 688;
+    bindings: [5]Binding = { { 0,frameBuffer },{ 1,shadowView },{ 2,self.assets.shadowSampler },{ 3,envView },
+      { 4,self.assets.envSampler } };
+    frameGroup := try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_PBR_FRAME],bindings));
+
+    // Opaque and masked draws first, then blended ones without depth writes.
+    self.cmds.clear();
+    draws := view.pbrDraws.asSlice();
+    for (i: usize = 0; i < draws.len; i++) {
+      if (draws[i].material.alphaMode != AlphaMode.Blend)
+        try self.pushPbrDraw(gfx,resources,&draws[i],P_PBR_OPAQUE,frameGroup);
+    }
+    for (i: usize = 0; i < draws.len; i++) {
+      if (draws[i].material.alphaMode == AlphaMode.Blend)
+        try self.pushPbrDraw(gfx,resources,&draws[i],P_PBR_BLEND,frameGroup);
+    }
+    return drawPass(gfx,out.view,!pass.clear,clearOf(view.clearColor),depth,self.cmds.asSlice());
+  }
+
+  fn encodeBloom(self: &mut Self, gfx: &mut GfxDevice, pass: &RenderPass, out: TargetSlot, plan: PassPlan)
+      -> Result<bool,GfxError> {
+    src := (try self.slot(pass.input)).view;
+    a := self.transientPool.asSlice()[plan.a];
+    b := self.transientPool.asSlice()[plan.b];
+    invW := 1.0/@cast<f32>(a.width);
+    invH := 1.0/@cast<f32>(a.height);
+    t := pass.threshold;
+    n := pass.intensity;
+    values: [4]f32 = { t,n,0.0,0.0 };
+    horizontal: [4]f32 = { t,n,invW,0.0 };
+    vertical: [4]f32 = { t,n,0.0,invH };
+    bloomU0 := try self.pools.bloom.next();
+    try self.fullscreen(gfx,P_BLOOM_PREFILTER,src,a.view,bloomU0,values);
+    bloomU1 := try self.pools.bloom.next();
+    try self.fullscreen(gfx,P_BLOOM_BLUR,a.view,b.view,bloomU1,horizontal);
+    bloomU2 := try self.pools.bloom.next();
+    try self.fullscreen(gfx,P_BLOOM_BLUR,b.view,a.view,bloomU2,vertical);
+    buffer := try self.pools.bloom.next();
+    try writeFloats(gfx,buffer,values);
+    self.lastFrameStats.uploadBytes += 16;
+    bindings: [4]Binding = { { 0,src },{ 1,a.view },{ 2,self.assets.linearSampler },{ 3,buffer } };
+    group := try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_BLOOM_COMP],bindings));
+    cmds: [1]DrawCmd = { fullscreenCmd(&self.pipelines,P_BLOOM_COMPOSITE,group) };
+    return drawPass(gfx,out.view,false,noClear(),Handle.none(),cmds);
+  }
+
+  fn encodeSprites(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, pass: &RenderPass,
+      view: &RenderView, out: TargetSlot, plan: PassPlan) -> Result<bool,GfxError> {
+    uniform := try self.pools.sprite.next();
+    ortho := spriteOrtho(@cast<f32>(out.width),@cast<f32>(out.height));
+    try writeFloats(gfx,uniform,ortho.v);
+    self.lastFrameStats.uploadBytes += 64;
+    self.cmds.clear();
+    sprites := view.sprites.asSlice();
+    if (sprites.len > 0) {
+      instances := self.spriteInstances.asSlice()[plan.a].buffer;
+      self.floats.clear();
+      try oom<bool>(self.floats.reserve(sprites.len*12));
+      for (i: usize = 0; i < sprites.len; i++) {
+        s := &sprites[i];
+        row: [12]f32 = { s.rect.x,s.rect.y,s.rect.z,s.rect.w, s.uvRect.x,s.uvRect.y,s.uvRect.z,s.uvRect.w,
+          s.color.x,s.color.y,s.color.z,s.color.w };
+        for (k: usize = 0; k < 12; k++) try oom<bool>(self.floats.push(row[k]));
+      }
+      try writeFloats(gfx,instances,self.floats.asSlice());
+      self.lastFrameStats.uploadBytes += sprites.len*48;
+      self.lastFrameStats.spriteDraws += @cast<u32>(sprites.len);
+      stage := out.format == self.surfaceFormat ? P_SPRITE_SURFACE : P_SPRITE;
+      for (i: usize = 0; i < sprites.len; i++) {
+        texture := try resources.getTexture(gfx,sprites[i].texture);
+        bindings: [4]Binding = { { 0,uniform },{ 1,instances },{ 2,texture.view },{ 3,self.assets.linearSampler } };
+        cmd: DrawCmd = { .pipeline=self.pipelines.h[stage], .stage=stage, .groupCount=1, .count=6,
+          .firstInstance=@cast<u32>(i) };
+        cmd.groups[0] = try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_SPRITE],bindings));
+        try oom<bool>(self.cmds.push(cmd));
+      }
+    }
+    return drawPass(gfx,out.view,!pass.clear,clearOf(view.clearColor),Handle.none(),self.cmds.asSlice());
+  }
+
+  fn encode(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, graph: &RenderGraph,
+      views: &[RenderView], ui: &mut Option<UiEncodeContext>, scene: &mut Option<GpuSceneEncodeContext>)
+      -> Result<bool,GfxError> {
+    try gpu<bool>(gfx.device.begin());
+    passes := graph.passes.asSlice();
+    order := graph.passOrder();
+    for (i: usize = 0; i < order.len; i++) {
+      self.lastFrameStats.passCount++;
+      pass := &passes[order[i]];
+      plan := self.plans.asSlice()[i];
+      out := try self.slot(pass.target);
+      kind := pass.kind;
+      if (kind == PassKind.UiEncode || kind == PassKind.GpuSceneEncode) {
+        target: EncodeTarget = { out.view,out.width,out.height,out.format,pass.clearColor };
+        if (kind == PassKind.UiEncode) {
+          match ui { .Some(ctx) => { try ctx.renderer.encode(gfx,pass,target); }, .None => { return .Err(.InvalidHandle); } }
+        } else {
+          match scene { .Some(ctx) => { try ctx.renderer.encode(gfx,pass,target); }, .None => { return .Err(.InvalidHandle); } }
+        }
+      } else if (kind == PassKind.LinearizePremulSrgbUi) {
+        bindings: [1]Binding = { { 0,(try self.slot(pass.input)).view } };
+        group := try gpu<Handle>(gfx.device.bindGroup(self.layouts.h[L_LINEARIZE],bindings));
+        cmds: [1]DrawCmd = { fullscreenCmd(&self.pipelines,P_LINEARIZE,group) };
+        try drawPass(gfx,out.view,false,noClear(),Handle.none(),cmds);
+      } else if (kind == PassKind.Opaque3D) {
+        depth := self.transientPool.asSlice()[plan.a].view;
+        try self.encodeOpaque(gfx,resources,pass,&views[pass.viewIndex],out,depth);
+      } else if (kind == PassKind.ShadowDepth) {
+        try self.encodeShadow(gfx,resources,pass,&views[pass.viewIndex],out);
+      } else if (kind == PassKind.Pbr3D) {
+        depth := self.transientPool.asSlice()[plan.a].view;
+        try self.encodePbr(gfx,resources,pass,&views[pass.viewIndex],out,depth);
+      } else if (kind == PassKind.Bloom) {
+        try self.encodeBloom(gfx,pass,out,plan);
+      } else if (kind == PassKind.ToneMapToPremulSrgb || kind == PassKind.ToneMapAgxToPremulSrgb) {
+        agx := kind == PassKind.ToneMapAgxToPremulSrgb;
+        pipeline := out.format == self.surfaceFormat ? P_TONEMAP_SURFACE : P_TONEMAP;
+        values: [4]f32 = { agx ? 1.0f32 : pass.strength,pass.exposure,agx ? 1.0f32 : 0.0f32,0.0 };
+        src := (try self.slot(pass.input)).view;
+        buffer := try self.pools.tonemap.next();
+        try self.fullscreen(gfx,pipeline,src,out.view,buffer,values);
+      } else if (kind == PassKind.Fxaa) {
+        pipeline := out.format == self.surfaceFormat ? P_FXAA_SURFACE : P_FXAA;
+        invW := 1.0/@cast<f32>(out.width == 0 ? 1u32 : out.width);
+        invH := 1.0/@cast<f32>(out.height == 0 ? 1u32 : out.height);
+        values: [4]f32 = { invW,invH,0.125,0.0312 };
+        src := (try self.slot(pass.input)).view;
+        buffer := try self.pools.fxaa.next();
+        try self.fullscreen(gfx,pipeline,src,out.view,buffer,values);
+      } else if (kind == PassKind.Sprites2D) {
+        try self.encodeSprites(gfx,resources,pass,&views[pass.viewIndex],out,plan);
+      }
+    }
+    return gpu<bool>(gfx.device.submit());
+  }
+
+  // Validates the graph, then records and submits every pass in dependency
+  // order. A graph with a surface target needs executeGraphWithSurface.
+  pub fn executeGraph(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore, graph: &mut RenderGraph,
+      views: &[RenderView], ui: Option<UiEncodeContext>) -> Result<bool,GfxError> {
+    return self.executeGraphWithPasses(gfx,resources,graph,views,ui,.None,Handle.none());
+  }
+
+  pub fn executeGraphWithSurface(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore,
+      graph: &mut RenderGraph, views: &[RenderView], ui: Option<UiEncodeContext>, surfaceView: Handle)
+      -> Result<bool,GfxError> {
+    return self.executeGraphWithPasses(gfx,resources,graph,views,ui,.None,surfaceView);
+  }
+
+  pub fn executeGraphWithPasses(self: &mut Self, gfx: &mut GfxDevice, resources: &ResourceStore,
+      graph: &mut RenderGraph, views: &[RenderView], ui: Option<UiEncodeContext>,
+      scene: Option<GpuSceneEncodeContext>, surfaceView: Handle) -> Result<bool,GfxError> {
+    try gfx.checkGeneration(self.generation);
+    self.lastFrameStats = FrameStats.zero();
+    self.pools.mesh.cursor = 0;
+    self.pools.shadow.cursor = 0;
+    self.pools.pbrFrame.cursor = 0;
+    self.pools.pbrMat.cursor = 0;
+    self.pools.pbrDraw.cursor = 0;
+    self.pools.bloom.cursor = 0;
+    self.pools.tonemap.cursor = 0;
+    self.pools.fxaa.cursor = 0;
+    self.pools.sprite.cursor = 0;
+    if let .Err(e) = graph.validate(views) { return .Err(graphError(e)); }
+    if let .Err(e) = self.plan(gfx,resources,graph,views,surfaceView) {
+      self.releasePool();
+      return .Err(e);
+    }
+    mark := gfx.device.mark();
+    uiContext := ui;
+    sceneContext := scene;
+    result := self.encode(gfx,resources,graph,views,&mut uiContext,&mut sceneContext);
+    if let .Err(_) = result { gfx.device.discard(); }
+    gfx.device.resetTo(mark);
+    self.releasePool();
+    try result;
+    return gfx.checkErrors();
+  }
+}
