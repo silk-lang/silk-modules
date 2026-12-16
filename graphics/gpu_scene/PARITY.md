@@ -9,7 +9,7 @@ x86-64 Linux, with the pinned Dawn release on Mesa Lavapipe.
 
 | Silk | Vel | State |
 |---|---|---|
-| `Scene` streams: runs, alphas, paints, ramps, commands | `Scene` with the same five streams and layouts | Same bytes for six of the seven upstream scenes, see below |
+| `Scene` streams: runs, alphas, paints, ramps, commands | `Scene` with the same five streams and layouts | Same bytes for all seven upstream scenes |
 | `fill`, `fillGradient`, `fillImage` on vector coverage and paints | `fillCoverage`, `fillVectorGradient`, `fillVectorImage` take `graphics.Coverage`, `graphics.Gradient` and `graphics.ImagePattern` | Ported. The older `fill`, `fillGradient` and `fillImage` on the package's own `Coverage` remain for callers that rasterize themselves |
 | `pushLayer`, `popLayer` in 16 blend modes, `popMask` alpha and luminance with clip intersection | Same, with range checks that return `InvalidState` | Ported |
 | `SceneRenderer.make`, `encode`, `render`, pooled layers and uniforms | Same. A pop swaps the parent with a spare texture where Silk copies it | Ported |
@@ -33,7 +33,7 @@ channels each.
 * 7 build the upstream scenes from Vel paths, strokes and the strip
   rasterizer in [vector.vel](tests/vector.vel), paint them with the Vel
   CPU fill and compare the GPU with that CPU image. This is the upstream
-  test itself. For six scenes the Vel CPU pixels and all five scene streams
+  test itself. For all seven scenes the Vel CPU pixels and all five scene streams
   are required to equal the Silk bytes.
 * 7 repeat blur, displacement and turbulence through the entry points
   that share plans and tables with the CPU filter.
