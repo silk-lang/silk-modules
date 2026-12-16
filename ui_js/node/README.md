@@ -30,10 +30,9 @@ sh ui_js/node/silkjs-check.sh /abs/path/to/silkjs-native direct
 sh ui_js/node/silkjs-check.sh /abs/path/to/silkjs-native llvm
 ```
 
-Still Node-only until the runtime catches up: microtask order after a
-top-level await (the adoption fixture), `crypto.randomUUID` (the network
-fixture), the `AsyncFunction` constructor (the Vite dev server) and V8
-`--image` caches.
+It also runs the adoption and network fixtures. Still Node-only until the
+runtime catches up: the `AsyncFunction` constructor (the Vite dev server)
+and V8 `--image` caches.
 
 ## Host contract
 
