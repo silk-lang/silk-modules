@@ -20,6 +20,7 @@ import locale_data
 AREAS = [
     'locale_zones',
     'number',
+    'datetime',
 ]
 
 QUICKJS_HEADER = '''QuickJS 7d1c13c5d8f8c6b32893786ed35cdcebd88194d2 intl/locale-data.c, see LICENSE.quickjs.
