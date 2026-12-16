@@ -57,7 +57,7 @@ Run `vel task check gfx both` and `vel task optimized gfx both` from the reposit
 
 [RenderGraph](../gfx_render/graph.vel) owns the pass descriptions and scratch buffers. Import the surface and external textures, declare transient targets, then append passes with `RenderPass.make(kind, target)` or `RenderPass.image(kind, input, target)`. Add explicit dependencies with `addEdge(before, after)` using zero-based pass indices. [The graph tests](graph_checks.vel) show a complete UI, shadow, scene, bloom, tone mapping and FXAA sequence.
 
-Use `validateForBackend(backend, views)` to check formats, target handles, duplicate encoders, dependencies and backend restrictions. Validation adds implicit dependencies for target writes and sampled textures. After success, `passOrder()` returns borrowed indices in execution order, breaking ties by insertion index. Revalidate after edits. Call `clear()` to reuse storage. The host translates the validated order into native commands. Automatic execution of the full postprocessing graph remains outstanding.
+Use `validateForBackend(backend, views)` to check formats, target handles, duplicate encoders, dependencies and backend restrictions. Validation adds implicit dependencies for target writes and sampled textures. After success, `passOrder()` returns borrowed indices in execution order, breaking ties by insertion index. Revalidate after edits. Call `clear()` to reuse storage. `GfxRenderer` in [gfx_render](../gfx_render/README.md#rendering-a-graph) executes a validated graph on WebGPU, including every postprocessing pass. Other hosts can translate the order into their own commands.
 
 ## Grouping instances
 
@@ -79,7 +79,7 @@ The [native scene bridge](renderer.vel) is available as `gfxRenderer` through th
 
 Upload a `GpuMesh` once from indexed `PbrVertex` slices. Use `packGeometry` with reusable staging storage for glTF meshes. Absent UVs default to zero and absent tangents use a perpendicular to the normal. After animation, repack the vertices and call `mesh.update` to preserve the index buffer. Compile a `ScenePipeline` for the target color format, and create one `SceneObject` per independent uniform block. Supply a texture view and sampler only for graphs with a texture node.
 
-Create a depth attachment with `scenePass` and reuse it while the target dimensions remain unchanged. Extract a `RenderView`, build each object's `Uniforms.fromView` from its draw, time and light vector, then update the object and submit its draw with the others in the pass. Materials are selected by the caller through shader graphs. Automatic glTF material translation, multi-light shadow passes and full render-graph execution remain outstanding.
+Create a depth attachment with `scenePass` and reuse it while the target dimensions remain unchanged. Extract a `RenderView`, build each object's `Uniforms.fromView` from its draw, time and light vector, then update the object and submit its draw with the others in the pass. Materials are selected by the caller through shader graphs. Automatic glTF material translation and multi-light shadow passes remain outstanding. For full render-graph execution use `GfxRenderer`.
 
 ## Frame packets and UI canvases
 
