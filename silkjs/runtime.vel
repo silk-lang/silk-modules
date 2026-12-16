@@ -319,6 +319,8 @@ pub owned struct VM {
   pub offset: u32,
   pub thrown: Value,
   pub steps: u64,
+  // One-based instruction index at which the general loop resumes a tier activation.
+  resumeAt: u32,
   pub limit: u64,
   // Optional per-realm locale services. The language hook returns 0 for
   // default casing, 1 for Turkish/Azeri and 2 for Lithuanian.
@@ -431,6 +433,9 @@ struct Provider<'a> {
 
 
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError>;
+fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError>;
+fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize) -> Result<Value, AllocError>;
+fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError>;
 fn inheritClass(vm: &mut VM,ctor: Value,parent: Value) -> Result<Value,AllocError>;
 fn nameMethod(vm: &mut VM,fnValue: Value,key: Value,getter: bool,setter: bool) -> Result<bool,AllocError>;
 // Array descriptor flags and object kinds use separate tag spaces.
@@ -6403,9 +6408,529 @@ fn superField(vm: &mut VM, target: Value, key: Value, receiver: Value,
 
 fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>;
 
+// A second dispatch loop for ordinary synchronous activations. It runs
+// the common instructions with the same handlers as the general loop, and
+// enters plain script callees without the full invocation path. Any other
+// instruction, an exception handler, a budget check or instrumentation
+// resumes the general loop at the same instruction.
+inline fn tierLimit(vm: &VM) -> u64 {
+  if (vm.instructionObserver != nullptr || vm.debugChecked || vm.profileMask != 0) return 0;
+  checkAt := vm.limit;
+  if ((vm.interrupt != nullptr || vm.service != nullptr) && vm.interruptAfter < checkAt) checkAt = vm.interruptAfter;
+  return checkAt;
+}
+
+inline fn tierReady(vm: &VM, f: &FunctionCode) -> bool {
+  return (f.flags & (ast.GENERATOR | ASYNC_BODY | DEBUG_FRAME)) == 0 && vm.instructionObserver == nullptr &&
+    !vm.debugChecked && vm.profileMask == 0;
+}
+
+fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
+  vm.moduleId = f.moduleId;
+  environment := frame;
+  observeMask: u64 = 0;
+  pc := f.start;
+  checkAt := tierLimit(vm);
+  while (pc < f.end) {
+    if (vm.steps >= checkAt) break;
+    vm.steps++;
+    inst := vm.program.instructions.asSlice()[pc++];
+    vm.offset = inst.source;
+    op := inst.op;
+    mode := @cast<i32>(inst.mode);
+    x := inst.x;
+    y := inst.y;
+    out: Value = {};
+    match op {
+      .Constant => {
+      out = vm.program.constants()[x];
+      if (out.tag == .Pattern) out = try makePattern(vm,out.id,@cast<u32>(out.number));
+      else if (pc < f.end && (vm.steps | observeMask) < vm.limit) {
+        next := &vm.program.instructions.asSlice()[pc];
+        if (next.op == Op.Unary && (next.mode == 33 || next.mode == tok.TOK_VOID)) {
+          vm.offset = next.source;
+          vm.steps++;
+          pc++;
+          out = next.mode == 33 ? boolean(!vm.truth(out)) : undefined();
+        }
+      }
+      },
+      .Load => {
+      slot := x & 0x3fffffffu32;
+      idx := local.base + slot;
+      if (y != 0 || environment != frame || local.shadow != 0) {
+        cursor := environment;
+        if (y != 0 && cursor == frame) { cursor = local.parent; y--; }
+        while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
+        env := &vm.frames.asSlice()[cursor];
+        idx = env.shadow == 0 ? env.base + slot : location(vm, env, slot);
+      }
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      out = vm.locals.asSlice()[idx];
+      if (out.tag == .Binding) {
+        out = vm.unbox(out);
+        if (vm.fault != .None) return .Ok(undefined());
+      }
+      if (out.tag == .Uninitialized) {
+        if ((x & 0x80000000u32) != 0) { vm.fail(.ReferenceError); return .Ok(undefined()); }
+        out = undefined();
+      }
+      try vm.stack.push(out);
+      continue;
+      },
+      .LoadField | .Store | .Init | .Update => {
+      cursor := environment;
+      keyId := y;
+      if (op == Op.LoadField) y = @cast<u32>(mode);
+      slot := x & 0x3fffffffu32;
+      idx := local.base + slot;
+      if (y != 0 || environment != frame || local.shadow != 0) {
+        if (y != 0 && cursor == frame) { cursor = local.parent; y--; }
+        while (y != 0) { cursor = vm.frames.asSlice()[cursor].parent; y--; }
+        env := &vm.frames.asSlice()[cursor];
+        idx = env.shadow == 0 ? env.base + slot : location(vm, env, slot);
+      }
+      if (idx >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+      out = vm.locals.asSlice()[idx];
+      if (out.tag == .Binding && (op == Op.Load || op == Op.LoadField || op == Op.Update)) out = vm.unbox(out);
+      if (out.tag == .Uninitialized && (x & 0x80000000u32) != 0 && op != Op.Init) out = vm.fail(.ReferenceError);
+      else if ((x & 0x40000000u32) != 0 && op == Op.Store) out = vm.fail(.TypeError);
+      else if (op == Op.Store || op == Op.Init) {
+        value := op == Op.Store && mode == 0 ? vm.peek(0) : vm.pop();
+        vm.locals.asMutSlice()[idx] = value;
+        continue;
+      }
+      if (out.tag == .Uninitialized) out = undefined();
+      if (op == Op.LoadField && vm.fault == .None) {
+        key: Value = { Tag.String, keyId, 0.0 };
+        out = try read(vm,out,key,false);
+      }
+      if (op == Op.Update && vm.fault == .None) {
+        value := out.tag == .Number ? number(out.number + (mode > 0 ? 1.0 : -1.0)) :
+          try updateNumeric(vm,&mut out,mode);
+        if (vm.fault == .None) {
+          if ((x & 0x40000000u32) != 0) out = vm.fail(.TypeError);
+          else {
+            vm.locals.asMutSlice()[idx] = value;
+            if (mode != 2 && mode != -2) out = value;
+          }
+        }
+      }
+      },
+      .This => {
+      out = local.receiver;
+      if (out.tag == .Uninitialized) {
+        if (mode == 1) out.tag = .Object;
+        else out = vm.fail(.ReferenceError);
+      }
+      },
+      .Undefined => { out = undefined(); },
+      .Global => {
+      key := item(.String,x);
+      obj := globalTarget(vm);
+      if (y != 0 && vm.field(obj,key) < vm.objects.asSlice()[obj.id].fields.len())
+        out = try read(vm,obj,key,false);
+      else out = try globalLoad(vm,key,y == 0 && mode == 1);
+      if (y != 0 && vm.fault == .None) {
+        next := try updateNumeric(vm,&mut out,mode);
+        if (vm.fault == .None) try assign(vm,obj,key,next,0);
+        if (mode != 2 && mode != -2) out = next;
+      }
+      if (vm.fault == .ReferenceError) {
+        text := try ByteBuf.fromStr(vm.a, vm.program.strings.text(x));
+        try text.pushStr(" is not defined");
+        message := try vm.string(text.asStr());
+        vm.message = message;
+      }
+      },
+      .GlobalStore => {
+      if(y!=0){
+        target:=globalTarget(vm);
+        key:=item(.String,x);
+        i:=vm.field(target,key);
+        if(i>=vm.objects.asSlice()[target.id].fields.len()){
+          value:=y==2 ? undefined() : vm.peek(0);
+          try intrinsicField(vm,target,key,value,0);
+        }else if(y==1){
+          value:=vm.peek(0);
+          if(vm.objects.asSlice()[target.id].fields.asSlice()[i].has(PERMANENT))try globalStore(vm,x,value);
+          else try intrinsicField(vm,target,key,value,0);
+        }
+      }else{
+        value := vm.peek(0);
+        try globalStore(vm,x,value);
+      }
+      if (vm.fault == .None) continue;
+      },
+      .Arg => {
+      out = vm.arg(local.args, local.argc, x);
+      if (y != 0) {
+        vm.locals.asMutSlice()[local.base + y - 1] = out;
+        continue;
+      }
+      },
+      .Closure => {
+      out = try vm.make(.Function);
+      vm.objects.asMutSlice()[out.id].function = x;
+      // A function can escape its original context or resume after await.
+      if(f.moduleId==NO_NODE && vm.scriptScope.tag==.Object && vm.scriptScope.id<REALM_MASK)
+        vm.objects.asMutSlice()[out.id].identity=vm.scriptScope.id+1;
+      vm.objects.asMutSlice()[out.id].base = environment;
+      home := vm.program.functions()[x].classInitializer ? out : vm.home;
+      vm.objects.asMutSlice()[out.id].home = link(home);
+      vm.frames.asMutSlice()[frame].retained = true;
+      },
+      .Pop => { vm.pop(); continue; },
+      .Dup => { out = vm.peek(0); },
+      .Return => {
+        value := vm.pop();
+        if (vm.fault != .None) return .Ok(undefined());
+        return .Ok(value);
+      },
+      .Jump => { pc = x; continue; },
+      .Unary => {
+      v := vm.pop();
+      // Compare a type name with a string constant without creating it,
+      // as the general loop does after a local read.
+      if (mode == tok.TOK_TYPEOF && pc < f.end && vm.steps < checkAt) {
+        test := vm.program.instructions.asSlice()[pc];
+        if (test.op == Op.Binary && test.y != 0 && test.mode >= tok.TOK_EQ && test.mode <= tok.TOK_STRICT_NEQ) {
+          right := vm.program.constants()[test.y-1];
+          if (right.tag == .String) {
+            equal := eq(typeName(vm,v),vm.program.strings.text(right.id));
+            yes := equal != (test.mode == tok.TOK_NEQ || test.mode == tok.TOK_STRICT_NEQ);
+            vm.steps++;
+            vm.offset = test.source;
+            pc++;
+            if (test.x != 0) {
+              if (!yes) pc = test.x;
+              continue;
+            }
+            try vm.stack.push(boolean(yes));
+            continue;
+          }
+        }
+      }
+      out = try unary(vm, mode, v);
+      },
+      .Binary => {
+      height := vm.stack.len();
+      consumed: usize = y == 0 ? 2 : 1;
+      if (height < consumed) return .Ok(vm.fail(.Invalid));
+      operands := vm.stack.asSlice();
+      b := y == 0 ? operands[height-1] : vm.program.constants()[y-1];
+      base := height-consumed;
+      a := operands[base];
+      if (mode >= tok.TOK_EQ && mode <= tok.TOK_STRICT_NEQ &&
+        (a.tag == b.tag || mode == tok.TOK_STRICT_EQ || mode == tok.TOK_STRICT_NEQ || nullish(a) || nullish(b))) {
+        equal := a.tag == b.tag ? same(a,b) : (mode == tok.TOK_EQ || mode == tok.TOK_NEQ) &&
+          (nullish(a) || vm.isHtmlDda(a)) && (nullish(b) || vm.isHtmlDda(b));
+        yes := (mode == tok.TOK_NEQ || mode == tok.TOK_STRICT_NEQ) != equal;
+        if (x != 0) {
+          if (!yes) pc = x;
+          vm.stack.truncate(base);
+        } else {
+          vm.stack.asMutSlice()[base] = boolean(yes);
+          if (consumed == 2) vm.stack.truncate(height-1);
+        }
+        continue;
+      }
+      if (a.tag == .Number && b.tag == .Number && (mode == 38 || mode == 124) && x == 0) {
+        left := uint32(a.number);
+        right := uint32(b.number);
+        value := mode == 38 ? left & right : left | right;
+        vm.stack.asMutSlice()[base] = number(@cast<f64>(@cast<i32>(value)));
+        if (consumed == 2) vm.stack.truncate(height-1);
+        continue;
+      }
+      vm.stack.truncate(base);
+      out = try binary(vm, mode, a, b);
+      if (x != 0 && vm.fault == .None) {
+        if (out.id == 0) pc = x;
+        continue;
+      }
+      },
+      .Switch => {
+      // The table contains one Jump per integer. Holes and non-integers
+      // use the trailing default Jump, preserving strict equality.
+      v := vm.peek(0);
+      index := x;
+      if (v.tag == .Number && v.number >= @cast<f64>(y) && v.number < @cast<f64>(y) + @cast<f64>(x) && @cast<f64>(@cast<u32>(v.number)) == v.number)
+        index = @cast<u32>(v.number) - y;
+      target := vm.program.instructions.asSlice()[pc+index].x;
+      pc = target == 0 ? vm.program.instructions.asSlice()[pc+x].x : target;
+      continue;
+      },
+      .FalseJump | .TrueJump => {
+      v := vm.pop();
+      yes := v.tag == .Boolean ? v.id != 0 : vm.truth(v);
+      if (yes == (op == Op.TrueJump)) pc = x;
+      continue;
+      },
+      .ShortCircuit => {
+      v := vm.peek(0);
+      if (mode == tok.TOK_DOUBLE_QUESTION_MARK ? !nullish(v) : vm.truth(v) == (mode == tok.TOK_LOR)) {
+        if (y != 0) {
+          if (vm.stack.len() <= y) return .Ok(vm.fail(.Invalid));
+          height := vm.stack.len() - y;
+          vm.stack.asMutSlice()[height-1] = v;
+          vm.stack.truncate(height);
+        }
+        pc = x;
+      } else vm.pop();
+      continue;
+      },
+      .DefaultArg => {
+      if (vm.peek(0).tag != .Undefined) pc = x;
+      else vm.pop();
+      continue;
+      },
+      .Optional => {
+      if (!nullish(vm.peek(y))) continue;
+      vm.pop();
+      if ((mode & 2) == 0) vm.pop();
+      if ((mode & 4) != 0) out = boolean(true);
+      pc = x;
+      },
+      .Call | .Construct => {
+      if ((mode & 1) != 0) {
+        packed := vm.pop();
+        if (packed.tag != .Array || vm.len(packed) >= NO_NODE) return .Ok(vm.fail(.Invalid));
+        x = @cast<u32>(vm.len(packed));
+        try vm.stack.pushSlice(vm.elementLists.asSlice()[vm.objects.asSlice()[packed.id].elementSlot-1].asSlice());
+      }
+      operands: usize = (mode & 2) != 0 ? 1 : 2;
+      if (@cast<usize>(x) + operands > vm.stack.len()) return .Ok(vm.fail(.Invalid));
+      base := vm.stack.len() - x;
+      callee := vm.stack.asSlice()[base - 1];
+      receiver: Value = {};
+      if (operands == 2) receiver = vm.stack.asSlice()[base - 2];
+      if ((f.flags & img.NAMED) != 0 && callee.tag != .Function && callee.tag != .Native && y < inst.source) {
+        source := vm.images.asSlice()[0].text(vm.program.strings.imageBytes());
+        msg := try ByteBuf.fromStr(vm.a,source[y..inst.source]);
+        try msg.pushStr(" is not a function");
+        detail := try vm.string(msg.asStr());
+        vm.message = detail;
+      }
+      if (vm.depth==SELF_DEPTH && vm.pendingSelf.pc==NO_NODE && op==Op.Call &&
+          operands==1 && callee.tag==.Function && callee.id+1==local.callee &&
+          vm.handlers.len()==handlerBase && vm.resources.len()==resourceBase) {
+        vm.pendingSelf={pc,x};
+        return .Ok(undefined());
+      }
+      if ((mode&8)!=0 && callee.tag==.Native && callee.number==0 && eq(vm.program.strings.text(callee.id),"eval")) {
+        source:=vm.arg(base,x,0);
+        out=try evalScript(vm,source,local.receiver,environment,y);
+      } else if (op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,x,callee,false);
+      else out = try leanCall(vm,callee,receiver,base,x);
+      if (op == Op.SuperCall && vm.fault == .None && local.receiver.tag != .Uninitialized)
+        out = vm.fail(.ReferenceError);
+      if (op == Op.SuperCall && vm.fault == .None && vm.home.tag == .Function) {
+        if (reference(out)) receiver = out;
+        local.receiver = receiver;
+        if (!f.transient) vm.frames.asMutSlice()[frame].receiver = receiver;
+        // Explicit derived constructors initialize fields at super(), after
+        // the base constructor and before the next constructor statement.
+        ctor := vm.home;
+        env := vm.objects.asSlice()[ctor.id].base;
+        init := vm.program.functions()[vm.objects.asSlice()[ctor.id].function];
+        if (vm.objects.asSlice()[ctor.id].mapped!=0) try initializeMethods(vm,receiver,ctor);
+        _ := try frameCall(vm,&init,env,receiver,base,x,ctor);
+        out = receiver;
+      }
+      vm.stack.truncate(base - operands);
+      // The called function may have enabled or disabled sampling.
+      checkAt = tierLimit(vm);
+      if ((mode & 4) != 0 && vm.fault == .None) continue;
+      },
+      .Object | .Array => {
+      out = try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
+      if (x != 0) {
+        if (op == Op.Object) try vm.objects.asMutSlice()[out.id].fields.reserveExact(x);
+        else try vm.listMut(out.id).reserveExact(x);
+      }
+      },
+      .Get | .GetRef | .Method => {
+      key := x != 0 ? item(.String,x-1) : op == Op.GetRef ? vm.peek(0) : vm.pop();
+      obj := op == Op.Get ? vm.pop() : vm.peek(op == Op.GetRef && x == 0 ? 1 : 0);
+      if ((op == Op.Method && mode == 1) || ((op == Op.Get || op == Op.GetRef) && (mode & 4) != 0)) {
+        out = try superField(vm,obj,key,local.receiver,undefined(),false);
+      } else out = try read(vm, obj, key, (mode & @cast<i32>(ast.OPTIONAL)) != 0);
+      if (op == Op.Method && mode == 1) {
+        vm.pop();
+        try vm.stack.push(local.receiver);
+      }
+      },
+      .Define | .Set => {
+      height := vm.stack.len();
+      implicit := op == Op.Set && (mode & 1) != 0;
+      operands: usize = (x == 0 ? 1 : 0) + (y == 0 ? 1 : 0) + (implicit ? 0 : 1);
+      if (height < operands) return .Ok(vm.fail(.Invalid));
+      base := height - operands;
+      stack := vm.stack.asSlice();
+      out = y != 0 ? vm.program.constants()[y-1] : stack[height-1];
+      key := x != 0 ? item(.String,x-1) : stack[base+1];
+      obj := implicit ? local.receiver : stack[base];
+      vm.stack.truncate(op == Op.Define ? base+1 : base);
+      // A literal method's home object is fixed at definition. Copying
+      // the method to a different property must preserve the first home.
+      if (op==Op.Define && obj.tag==.Object && out.tag==.Function && pc>=2 &&
+          vm.program.instructions.asSlice()[pc-2].op==Op.Closure) {
+        fid:=vm.objects.asSlice()[out.id].function;
+        if (fid!=NO_NODE && (vm.program.functions()[fid].flags & METHOD)!=0)
+          vm.objects.asMutSlice()[out.id].home=link(obj);
+      }
+      if (op == Op.Define && mode == PROTOTYPE_LITERAL) {
+        if (reference(out) || out.tag == .Null || out.tag == .Native)
+          vm.objects.asMutSlice()[obj.id].proto = link(out);
+        continue;
+      }
+      // Literal definitions must not call a setter inherited from an
+      // earlier __proto__ initializer.
+      if (op == Op.Define && mode == 0 && obj.tag == .Object) mode = 16384;
+      if (op == Op.Set && (mode & 4) != 0)
+        try superField(vm,obj,key,local.receiver,out,true);
+      else try assign(vm, obj, key, out, op == Op.Define ? mode : 0);
+      if ((op == Op.Define || (mode & 2) != 0) && vm.fault == .None) continue;
+      },
+      .Delete | .UpdateField => {
+      key := x != 0 ? item(.String,x-1) : vm.pop();
+      obj := vm.pop();
+      if (op == Op.Delete) out = try remove(vm, obj, key);
+      else {
+        out = y != 0 ? try superField(vm,obj,key,local.receiver,undefined(),false) : try read(vm,obj,key,false);
+        if (vm.fault == .None) {
+          next := try updateNumeric(vm,&mut out,mode);
+          if (vm.fault == .None) {
+            if (y != 0) try superField(vm,obj,key,local.receiver,next,true);
+            else try assign(vm,obj,key,next,0);
+          }
+          if (mode != 2 && mode != -2) out = next;
+        }
+      }
+      },
+      .Append | .Spread => {
+      v := vm.pop();
+      obj := vm.peek(0);
+      if (op == Op.Append) try vm.add(obj, v);
+      else try spread(vm, obj, v);
+      if (vm.fault == .None) continue;
+      },
+      .Template => { out=try templateObject(vm,x,y); },
+      .Throw => { vm.faultDepth=vm.depth; thrown := vm.pop(); vm.uncatchable=false; vm.thrown = thrown; vm.fault = .Exception; },
+      _ => {
+        // Everything else, including handlers, iteration, generators and
+        // environment renewal, continues in the general loop.
+        pc--;
+        vm.steps--;
+        break;
+      },
+    };
+    if (vm.fault != .None) return .Ok(undefined());
+    try vm.stack.push(out);
+  }
+  if (pc >= f.end) return .Ok(undefined());
+  vm.resumeAt = pc + 1;
+  return instructions(vm, f, frame, local, handlerBase, resourceBase);
+}
+
+// The ordinary synchronous path of invokeAs, frameCall and execute for a
+// plain script function, ending in the tier. Anything else takes invokeAs.
+fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize) -> Result<Value, AllocError> {
+  if (callee.tag != .Function || vm.depth >= vm.callLimit || vm.depth + 2 >= SELF_DEPTH || vm.fault != .None ||
+      vm.traceLocations || !vm.images.isEmpty() || vm.debugChecked || vm.instructionObserver != nullptr || vm.profileMask != 0)
+    return invokeAs(vm,callee,receiver,args,argc,false,false);
+  obj := &vm.objects.asSlice()[callee.id];
+  if (obj.function == NO_NODE || obj.classBody.tag == .Null) return invokeAs(vm,callee,receiver,args,argc,false,false);
+  f := vm.program.functions()[obj.function];
+  if ((f.flags & (ast.GENERATOR | ast.ASYNC | ASYNC_BODY | READS_NEW_TARGET | WAITING | DEBUG_FRAME | ast.CONSTRUCTOR | img.NAMED)) != 0 ||
+      f.classInitializer || f.start == f.end) return invokeAs(vm,callee,receiver,args,argc,false,false);
+  parent := obj.base;
+  home := obj.home;
+  if (f.arrow) receiver = vm.frames.asSlice()[parent].receiver;
+  else if ((f.flags & ast.STRICT) == 0 && !reference(receiver) && receiver.tag != .Native) {
+    if (!nullish(receiver)) return invokeAs(vm,callee,receiver,args,argc,false,false);
+    receiver = vm.global;
+  }
+  vm.sites[vm.depth].offset = vm.offset;
+  vm.sites[vm.depth+1].active = false;
+  vm.depth++;
+  oldHome := vm.home;
+  vm.home = home.value();
+  result := leanFrame(vm,&f,parent,receiver,args,argc,callee);
+  vm.home = oldHome;
+  vm.depth--;
+  return result;
+}
+
+fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError> {
+  height := vm.stack.len();
+  base := vm.locals.len();
+  frame := vm.frames.len();
+  data: Frame = { parent, base, receiver, args, argc, false, false, callee.id+1, 0, f.slots };
+  if (!f.transient) try vm.frames.push(data);
+  if (f.directArgs && f.params <= f.slots) {
+    present := argc < f.params ? argc : @cast<usize>(f.params);
+    if (present != 0) try vm.locals.pushSlice(vm.stack.asSlice()[args..args+present]);
+    if (present != f.params) try vm.locals.pushRepeated(undefined(),f.params-present);
+    if (f.slots != f.params) try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots-f.params);
+  } else try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots);
+  if (f.selfSlot != NO_NODE && (!f.directArgs || f.selfSlot >= f.params))
+    vm.locals.asMutSlice()[base+f.selfSlot] = callee;
+  // execute()
+  vm.callNames[vm.depth-1] = f.name;
+  vm.sites[vm.depth]={f.start,f.moduleId,0,true,(f.flags&ast.STRICT)!=0,
+    vm.newTarget.tag==.Function && vm.newTarget.id+1==data.callee,data.callee,data.receiver};
+  handlerBase := vm.handlers.len();
+  resourceBase := vm.resources.len();
+  oldStrict := vm.strict;
+  vm.strict = (f.flags & ast.STRICT) != 0;
+  previousScope:=vm.scriptScope;
+  if(f.moduleId==NO_NODE){
+    realm:=vm.objects.asSlice()[callee.id].identity&REALM_MASK;
+    if(realm!=0)vm.scriptScope=item(.Object,realm-1);
+  }
+  outcome := tier(vm, f, frame, &mut data, handlerBase, resourceBase);
+  vm.scriptScope=previousScope;
+  vm.strict = oldStrict;
+  vm.handlers.truncate(handlerBase);
+  result := match outcome {
+    .Ok(v) => v,
+    .Err(e) => { vm.resources.truncate(resourceBase); return .Err(e); },
+  };
+  if (vm.resources.len() != resourceBase) {
+    closed := finishResources(vm, resourceBase);
+    vm.resources.truncate(resourceBase);
+    try closed;
+  }
+  // frameCall()
+  vm.stack.truncate(height);
+  if (f.transient && vm.frames.len() == frame) vm.locals.truncate(base);
+  else if (!f.transient && vm.frames.len() == frame + 1 && !vm.frames.asSlice()[frame].retained && frame != 0) {
+    vm.frames.truncate(frame);
+    vm.locals.truncate(base);
+  } else if (!f.transient && frame!=0 && vm.frames.asSlice()[frame].retained) {
+    id:=vm.objects.asSlice()[callee.id].function;
+    released:=vm.program.releasedLocals(id);
+    if (released.len!=0) {
+      inspected:=false;
+      for (i:=frame;i<vm.frames.len();i++) {
+        env:=vm.frames.asSlice()[i];
+        if (env.base==base && env.inspected) { inspected=true; break; }
+      }
+      if (!inspected) for (i:usize=0;i<released.len;i++) vm.locals.asMutSlice()[base+released[i]]=undefined();
+    }
+  }
+  return .Ok(result);
+}
+
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError> {
   vm.moduleId = f.moduleId;
   pc := f.start;
+  if (vm.resumeAt != 0) {
+    pc = vm.resumeAt - 1;
+    vm.resumeAt = 0;
+  }
   completion := undefined();
   arguments := undefined();
   environment := frame;
@@ -11655,7 +12180,7 @@ fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Re
     realm:=vm.objects.asSlice()[local.callee-1].identity&REALM_MASK;
     if(realm!=0)vm.scriptScope=item(.Object,realm-1);
   }
-  outcome := instructions(vm, f, frame, local, handlerBase, resourceBase);
+  outcome := tierReady(vm,f) ? tier(vm, f, frame, local, handlerBase, resourceBase) : instructions(vm, f, frame, local, handlerBase, resourceBase);
   vm.scriptScope=previousScope;
   if ((f.flags&DEBUG_FRAME)!=0 && !vm.controls.isEmpty()) vm.controls.asMutSlice()[0].stack[vm.depth].live=false;
   vm.strict = oldStrict;
