@@ -1,0 +1,360 @@
+// Port of src/npm/scripts.silk.
+//
+// Runs the scripts of a `package.json`: the install scripts of a package that is in place,
+// `preinstall`, `install` and `postinstall` in that order, and the scripts and commands a
+// person asks for.
+//
+// A script is a shell command line. It runs in the directory of the package, with the
+// environment of this process and, as npm gives it, the commands of the package's dependencies
+// and of the project first on `PATH`, and `npm_lifecycle_event`, `npm_package_name`,
+// `npm_package_version`, `npm_package_json`, `npm_config_user_agent` and `INIT_CWD`.
+//
+// The last place on `PATH` is a directory of the store, where a runtime that can stand in for
+// `node` puts itself under that name, so the scripts of packages work on a machine that has the
+// runtime alone.
+//
+// An install script runs with its output kept, which is shown when it fails. What a person
+// asks for has the input and the output of this process.
+//
+// A package with a `binding.gyp` and neither an `install` nor a `preinstall` script gets
+// `node-gyp rebuild` as its `install` script, which is what the registry says of it.
+//
+// The Silk ScriptError (message and subject) is the package manager's `Fail`; callers only
+// tell it from running out of memory. The Silk ChildProcess service is host/process.vel.
+import host.process { ProcessError, Request, attached, environment, exitCode, submit }
+import npm.resolve { Host }
+import pkg.fail { Fail, exhausted, failure, ok }
+import pkg.files { readOptional }
+import pkg.json_walk { Text, Walker }
+import pkg.sys as sys
+import pkg.text { same, startsWith }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.os.fs { OsStat }
+
+/// How much of what a failed script wrote is kept for the message.
+const TAIL: usize = 2000;
+
+/// What every script of one install runs with.
+pub owned struct Runner {
+  // The environment of this process, each entry `name=value` and a NUL after it.
+  inherited: ByteBuf,
+  // The value of `PATH` in it.
+  search: ByteBuf,
+  // The directory of the root project.
+  root: ByteBuf,
+  // The directory the person is in.
+  origin: ByteBuf,
+  // A directory of commands that is looked in last, or empty.
+  fallback: ByteBuf,
+  agent: ByteBuf,
+}
+
+/// One script of a `package.json`.
+pub owned struct Script {
+  pub name: ByteBuf,
+  /// The command line.
+  pub command: ByteBuf,
+}
+
+/// The scripts of the `package.json` whose text is `document`, in the order they are written.
+pub fn scriptsOf(a: AllocRef, document: str) -> Result<Vec<Script>, Fail> {
+  scripts := Vec<Script>.new(a);
+  walker := Walker.make(document);
+  if (!walker.enterObject()) return .Ok(scripts);
+  while (true) {
+    field := match walker.key() { .None => { break; }, .Some(value) => value };
+    if (!same(field.bytes(), "scripts")) {
+      walker.skip();
+      continue;
+    }
+    if (!walker.enterObject()) continue;
+    while (true) {
+      event := match walker.key() { .None => { break; }, .Some(value) => value };
+      command := walker.string();
+      if (command.present()) {
+        made: Script = { try event.decode(a), try command.decode(a) };
+        try ok(a, scripts.push(made));
+      }
+    }
+  }
+  return .Ok(scripts);
+}
+
+/// The command line of the script `name` among `scripts`; empty when there is none.
+pub fn commandOf<'s>(scripts: &'s [Script], name: str) -> str<'s> {
+  for (index: usize = 0; index < scripts.len; index++) {
+    if (same(scripts[index].name.asStr(), name)) return scripts[index].command.asStr();
+  }
+  return "";
+}
+
+fn join(a: AllocRef, directory: str, rest: str) -> Result<ByteBuf, Fail> {
+  path := try ok(a, ByteBuf.fromStr(a, directory));
+  try ok(a, path.pushStr(rest));
+  return .Ok(path);
+}
+
+// Whether `path` is what the Silk `Path.fromBytes` takes: absolute, not ending in `/` unless it
+// is `/`, and without NUL, empty components, `.` or `..`.
+fn validAbsolute(path: str) -> bool {
+  if (path.len == 0 || path[0] != '/') return false;
+  if (path.len == 1) return true;
+  if (path[path.len - 1] == '/') return false;
+  start: usize = 1;
+  index: usize = 1;
+  while (index <= path.len) {
+    if (index == path.len || path[index] == '/') {
+      length := index - start;
+      if (length == 0) return false;
+      if (length == 1 && path[start] == '.') return false;
+      if (length == 2 && path[start] == '.' && path[start + 1] == '.') return false;
+      start = index + 1;
+    } else if (path[index] == 0) {
+      return false;
+    }
+    index = index + 1;
+  }
+  return true;
+}
+
+fn pathOf(a: AllocRef, path: str) -> Result<bool, Fail> {
+  if (!validAbsolute(path)) return .Err(failure(a, "an install script cannot run in", path));
+  return .Ok(true);
+}
+
+// The name of an environment entry `name=value`.
+fn nameOf(entry: str) -> str {
+  end: usize = 0;
+  while (end < entry.len && entry[end] != '=') end = end + 1;
+  return entry[..end];
+}
+
+// Whether a script is given its own value for the variable `name`.
+fn isSet(name: str) -> bool {
+  return same(name, "PATH") || same(name, "INIT_CWD") || same(name, "npm_lifecycle_event")
+    || same(name, "npm_lifecycle_script") || same(name, "npm_package_name") || same(name, "npm_package_version")
+    || same(name, "npm_package_json") || same(name, "npm_config_user_agent");
+}
+
+fn setVariable(a: AllocRef, block: &mut ByteBuf, name: str, value: str) -> Result<bool, Fail> {
+  try ok(a, block.pushStr(name));
+  try ok(a, block.push('='));
+  try ok(a, block.pushStr(value));
+  try ok(a, block.push(0));
+  return .Ok(true);
+}
+
+// A failure about `subject`, which it takes.
+fn owning(message: str<'static>, subject: ByteBuf) -> Fail {
+  made: Fail = { message, subject };
+  return made;
+}
+
+impl Runner {
+  /// A runner for the packages of the project in the directory `root`, on `host`, for a person
+  /// who works in the directory `origin`. `fallback` is a directory of commands for what `PATH`
+  /// does not have, such as a `node` on a machine with this runtime alone; empty for none.
+  pub fn make(a: AllocRef, root: str, origin: str, host: Host, fallback: str) -> Result<Runner, Fail> {
+    inherited := try environment(a);
+    search := ByteBuf.new(a);
+    {
+      entries := inherited.asStr();
+      start: usize = 0;
+      for (index: usize = 0; index < entries.len; index++) {
+        if (entries[index] == 0) {
+          entry := entries[start..index];
+          if (startsWith(entry, "PATH=")) {
+            search = try ok(a, ByteBuf.fromStr(a, entry[5..]));
+          }
+          start = index + 1;
+        }
+      }
+    }
+    agent := try ok(a, ByteBuf.fromStr(a, "silkjs/0.1.0 npm/? node/? "));
+    try ok(a, agent.pushStr(host.os));
+    try ok(a, agent.pushStr(" "));
+    try ok(a, agent.pushStr(host.cpu));
+    made: Runner = {
+      inherited, search, try ok(a, ByteBuf.fromStr(a, root)), try ok(a, ByteBuf.fromStr(a, origin)),
+      try ok(a, ByteBuf.fromStr(a, fallback)), agent,
+    };
+    return .Ok(made);
+  }
+
+  // The environment that runs the command line `command` as the script `event` of a package in
+  // `directory`.
+  fn variables(self: &Self, a: AllocRef, name: str, version: str, directory: str, commands: str, event: str, command: str) -> Result<ByteBuf, Fail> {
+    try pathOf(a, "/bin/sh");
+    try pathOf(a, directory);
+    block := ByteBuf.new(a);
+    entries := self.inherited.asStr();
+    start: usize = 0;
+    for (index: usize = 0; index < entries.len; index++) {
+      if (entries[index] == 0) {
+        entry := entries[start..index];
+        variable := nameOf(entry);
+        if (variable.len < entry.len && !isSet(variable)) {
+          try ok(a, block.pushStr(entry));
+          try ok(a, block.push(0));
+        }
+        start = index + 1;
+      }
+    }
+    // The commands of the package's dependencies, then the ones of the project.
+    search := try ok(a, ByteBuf.fromStr(a, commands));
+    shared := try join(a, self.root.asStr(), "/node_modules/.bin");
+    if (!same(shared.asStr(), commands)) {
+      try ok(a, search.pushStr(":"));
+      try ok(a, search.pushStr(shared.asStr()));
+    }
+    if (self.search.len() > 0) {
+      try ok(a, search.pushStr(":"));
+      try ok(a, search.pushStr(self.search.asStr()));
+    }
+    if (self.fallback.len() > 0) {
+      try ok(a, search.pushStr(":"));
+      try ok(a, search.pushStr(self.fallback.asStr()));
+    }
+    manifest := try join(a, directory, "/package.json");
+    try setVariable(a, &mut block, "PATH", search.asStr());
+    try setVariable(a, &mut block, "INIT_CWD", self.origin.asStr());
+    try setVariable(a, &mut block, "npm_lifecycle_event", event);
+    try setVariable(a, &mut block, "npm_lifecycle_script", command);
+    try setVariable(a, &mut block, "npm_package_name", name);
+    try setVariable(a, &mut block, "npm_package_version", version);
+    try setVariable(a, &mut block, "npm_package_json", manifest.asStr());
+    try setVariable(a, &mut block, "npm_config_user_agent", self.agent.asStr());
+    return .Ok(block);
+  }
+
+  // Runs one install script of a package and keeps what it writes.
+  fn script(self: &Self, a: AllocRef, name: str, version: str, directory: str, commands: str, event: str, command: str) -> Result<bool, Fail> {
+    block := try self.variables(a, name, version, directory, commands, event, command);
+    subject := try ok(a, ByteBuf.fromStr(a, name));
+    try ok(a, subject.pushStr("@"));
+    try ok(a, subject.pushStr(version));
+    try ok(a, subject.pushStr(" ("));
+    try ok(a, subject.pushStr(event));
+    try ok(a, subject.pushStr(")"));
+    words: [2]str = { "-c", command };
+    request: Request = { .program = "/bin/sh", .directory = directory, .arguments = words[..], .environment = block.asStr() };
+    outcome := match submit(a, &request) {
+      .Ok(value) => value,
+      .Err(error) => {
+        return match error {
+          .Memory => .Err(exhausted(a)),
+          _ => .Err(owning("the shell could not be started for the install script of", subject)),
+        };
+      },
+    };
+    match exitCode(&outcome) {
+      .Some(code) => { if (code == 0) return .Ok(true); },
+      .None => {},
+    };
+    // The end of what the script wrote says what went wrong.
+    written := outcome.error.asStr();
+    if (written.len == 0) written = outcome.output.asStr();
+    if (written.len > TAIL) written = written[(written.len - TAIL)..];
+    while (written.len > 0 && (written[written.len - 1] == 10 || written[written.len - 1] == 13)) {
+      written = written[..(written.len - 1)];
+    }
+    if (written.len > 0) {
+      try ok(a, subject.pushStr("\n"));
+      try ok(a, subject.pushStr(written));
+    }
+    return .Err(owning("an install script failed:", subject));
+  }
+
+  // Starts `request` with the input and the output of this process and waits for it. Returns
+  // its exit code, or 128 and the signal that ended it.
+  fn attachedTo(a: AllocRef, request: &Request, subject: str) -> Result<i32, Fail> {
+    return match attached(a, request) {
+      .Ok(code) => .Ok(code),
+      .Err(error) => match error {
+        .Memory => .Err(exhausted(a)),
+        .Spawn => .Err(failure(a, "the shell could not be started for", subject)),
+        .Wait => .Err(failure(a, "the end of the command could not be seen for", subject)),
+      },
+    };
+  }
+
+  /// Runs the command line `command` as the script `event` of version `version` of the package
+  /// `name` in `directory`, with the input and the output of this process. `commands` is the
+  /// directory with the commands of the package. Each of `arguments` is added to the command
+  /// line as one word. Returns the exit code.
+  ///
+  /// Fails when the shell cannot be started.
+  pub fn start(self: &Self, a: AllocRef, name: str, version: str, directory: str, commands: str, event: str, command: str, arguments: &[ByteBuf]) -> Result<i32, Fail> {
+    line := try ok(a, ByteBuf.fromStr(a, command));
+    for (index: usize = 0; index < arguments.len; index++) {
+      // In single quotes nothing is special to the shell but the quote itself.
+      word := arguments[index].asStr();
+      try ok(a, line.pushStr(" '"));
+      for (at: usize = 0; at < word.len; at++) {
+        if (word[at] == 39) {
+          try ok(a, line.pushStr("'\\''"));
+        } else {
+          try ok(a, line.push(word[at]));
+        }
+      }
+      try ok(a, line.pushStr("'"));
+    }
+    block := try self.variables(a, name, version, directory, commands, event, line.asStr());
+    words: [2]str = { "-c", line.asStr() };
+    request: Request = { .program = "/bin/sh", .directory = directory, .arguments = words[..], .environment = block.asStr() };
+    return Runner.attachedTo(a, &request, event);
+  }
+
+  /// Runs the command `words[0]` with the other words as its arguments, in `directory`, with
+  /// what a script of the package gets. The command is looked for on `PATH`, the commands of the
+  /// package first. Returns the exit code, which is 127 when there is no such command.
+  ///
+  /// Fails when the shell cannot be started.
+  pub fn execute(self: &Self, a: AllocRef, name: str, version: str, directory: str, commands: str, words: &[ByteBuf]) -> Result<i32, Fail> {
+    // The shell finds the command and becomes it; the words reach it as they are.
+    line: str<'static> = "exec \"$0\" \"$@\"";
+    block := try self.variables(a, name, version, directory, commands, "exec", line);
+    arguments := Vec<str>.new(a);
+    try ok(a, arguments.push("-c"));
+    try ok(a, arguments.push(line));
+    for (index: usize = 0; index < words.len; index++) try ok(a, arguments.push(words[index].asStr()));
+    request: Request = { .program = "/bin/sh", .directory = directory, .arguments = arguments.asSlice(), .environment = block.asStr() };
+    return Runner.attachedTo(a, &request, words.len > 0 ? words[0].asStr() : "");
+  }
+
+  /// Runs the install scripts of version `version` of the package `name`, whose files are in
+  /// `directory`. `commands` is the directory with the commands of its dependencies. Returns how
+  /// many scripts ran.
+  ///
+  /// Fails when a script cannot be started, or ends with another exit code than 0.
+  pub fn build(self: &Self, a: AllocRef, name: str, version: str, directory: str, commands: str) -> Result<usize, Fail> {
+    manifest := try join(a, directory, "/package.json");
+    scripts := match try readOptional(a, manifest.asStr()) {
+      .Some(text) => try scriptsOf(a, text.asStr()),
+      .None => Vec<Script>.new(a),
+    };
+    all := scripts.asSlice();
+    install := commandOf(all, "install");
+    if (install.len == 0 && commandOf(all, "preinstall").len == 0) {
+      gyp := try join(a, directory, "/binding.gyp");
+      found: OsStat = {};
+      if (sys.status(gyp.asStr(), true, &mut found) == 0) install = "node-gyp rebuild";
+    }
+    ran: usize = 0;
+    if (commandOf(all, "preinstall").len > 0) {
+      try self.script(a, name, version, directory, commands, "preinstall", commandOf(all, "preinstall"));
+      ran = ran + 1;
+    }
+    if (install.len > 0) {
+      try self.script(a, name, version, directory, commands, "install", install);
+      ran = ran + 1;
+    }
+    if (commandOf(all, "postinstall").len > 0) {
+      try self.script(a, name, version, directory, commands, "postinstall", commandOf(all, "postinstall"));
+      ran = ran + 1;
+    }
+    return .Ok(ran);
+  }
+}

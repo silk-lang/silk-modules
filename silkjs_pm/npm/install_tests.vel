@@ -1,0 +1,298 @@
+// Port of src/npm/install_tests.silk.
+//
+// The Silk file tests npm/commands.silk too: changesDependencies, tarballDependencies,
+// ownScripts, builtRepositories, copiedDirectories, linkedDirectories, sharesAWorkspace,
+// runsScripts and fetchesToRun call `installProject` and the other commands, so they come with
+// npm/commands.vel. Here are the tests that call `install` alone, and buildsWhatIsAllowed with
+// `resolve` and `install` in place of `installProject`, which adds the lockfile and nothing the
+// test looks at.
+import npm.install { Done, Downloader, Job, Summary, install, unpacker }
+import npm.manifest { Manifest }
+import npm.registry { Fetched, Registry, RegistryError, RegistryErrorKind }
+import npm.resolve { Graph, Host, resolve }
+import npm.workspace { Workspace }
+import host.pool { Pool }
+import pkg.fail { Fail, failure, isMemory, ok }
+import pkg.files { linkTo, makeDirectories, readOptional, writeFile }
+import pkg.names { Names }
+import pkg.store { Store }
+import pkg.sys as sys
+import pkg.test_archive { ARCHIVE, SOURCE }
+import pkg.test_refs { REFS }
+import pkg.text { same }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.os.fs { OsStat }
+import std.testing { expect, testAlloc }
+
+const DEMO: str<'static> = "{\"name\":\"demo\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"demo\",\"version\":\"1.0.0\",\"bin\":{\"demo\":\"lib/index.js\",\"cli\":\"./bin/cli.js\"},\"dependencies\":{\"@scope/dep\":\"1\"},\"dist\":{\"tarball\":\"https://r.example/demo.tgz\",\"integrity\":\"sha512-Q/ma7OddxE2COC3caOkW8g7m94kfckjmKJHsLvy3Q9OOfplMyfA5U9ZjmglR1a10u3lqc7A63wxeWNiIx7r1gA==\"}}}}";
+const DEP: str<'static> = "{\"name\":\"@scope/dep\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"@scope/dep\",\"version\":\"1.0.0\",\"dependencies\":{\"demo\":\"1\"},\"dist\":{\"tarball\":\"https://r.example/dep.tgz\",\"integrity\":\"sha512-Q/ma7OddxE2COC3caOkW8g7m94kfckjmKJHsLvy3Q9OOfplMyfA5U9ZjmglR1a10u3lqc7A63wxeWNiIx7r1gA==\"}}}}";
+const BAD: str<'static> = "{\"name\":\"bad\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"bad\",\"version\":\"1.0.0\",\"dist\":{\"tarball\":\"https://r.example/bad.tgz\",\"integrity\":\"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"}}}}";
+const NATIVE: str<'static> = "{\"name\":\"native\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"native\",\"version\":\"1.0.0\",\"hasInstallScript\":true,\"dist\":{\"tarball\":\"https://r.example/native.tgz\",\"integrity\":\"sha512-Q/ma7OddxE2COC3caOkW8g7m94kfckjmKJHsLvy3Q9OOfplMyfA5U9ZjmglR1a10u3lqc7A63wxeWNiIx7r1gA==\"}}}}";
+const WINONLY: str<'static> = "{\"name\":\"winonly\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"winonly\",\"version\":\"1.0.0\",\"os\":[\"win32\"],\"dist\":{\"tarball\":\"https://r.example/win.tgz\",\"integrity\":\"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"}}}}";
+
+fn holds(text: str, part: str) -> bool {
+  start: usize = 0;
+  while (start + part.len <= text.len) {
+    if (same(text[start..start + part.len], part)) return true;
+    start = start + 1;
+  }
+  return false;
+}
+
+// A registry where every tarball is the test archive.
+struct Canned {
+  // How many tarballs were asked for.
+  downloads: usize,
+}
+
+impl Canned {
+  fn documents(self: &mut Self, a: AllocRef, names: &Names, ids: &[usize]) -> Result<Vec<Result<ByteBuf, RegistryError>>, Fail> {
+    answers := Vec<Result<ByteBuf, RegistryError>>.new(a);
+    for (index: usize = 0; index < ids.len; index++) {
+      name := names.bytes(ids[index]);
+      document: str<'static> = "";
+      if (same(name, "demo")) document = DEMO;
+      if (same(name, "@scope/dep")) document = DEP;
+      if (same(name, "native")) document = NATIVE;
+      if (same(name, "winonly")) document = WINONLY;
+      if (same(name, "bad")) document = BAD;
+      if (document.len == 0) {
+        missing: RegistryError = { RegistryErrorKind.NotFound, 404, "no such package" };
+        try ok(a, answers.push(.Err(missing)));
+      } else {
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, document)))));
+      }
+    }
+    return .Ok(answers);
+  }
+
+  fn tarballs(self: &mut Self, a: AllocRef, urls: &[ByteBuf]) -> Result<Vec<Result<ByteBuf, RegistryError>>, Fail> {
+    answers := Vec<Result<ByteBuf, RegistryError>>.new(a);
+    for (index: usize = 0; index < urls.len; index++) {
+      url := urls[index].asStr();
+      if (holds(url, "/info/refs?")) {
+        // What a git host says the refs of a repository are.
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, REFS)))));
+      } else if (holds(url, "codeload.github.com/acme/built/")) {
+        // A repository with sources that have to be built.
+        self.downloads = self.downloads + 1;
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, SOURCE)))));
+      } else {
+        self.downloads = self.downloads + 1;
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, ARCHIVE)))));
+      }
+    }
+    return .Ok(answers);
+  }
+}
+
+impl Registry for Canned {
+  fn fetch(self: &mut Self, a: AllocRef, names: &Names, ids: &[usize], tarballs: &[ByteBuf]) -> Result<Fetched, Fail> {
+    documents := try self.documents(a, names, ids);
+    fetched := try self.tarballs(a, tarballs);
+    made: Fetched = { documents, fetched };
+    return .Ok(made);
+  }
+}
+
+const APP: str<'static> = "{\"dependencies\":{\"demo\":\"^1\"},\"optionalDependencies\":{\"winonly\":\"1\"}}";
+
+fn linux() -> Host {
+  host: Host = { "linux", "x64", "glibc" };
+  return host;
+}
+
+fn path(a: AllocRef, directory: str, rest: str) -> Result<ByteBuf, Fail> {
+  joined := try ok(a, ByteBuf.fromStr(a, directory));
+  try ok(a, joined.pushStr(rest));
+  return .Ok(joined);
+}
+
+fn temporary(a: AllocRef, template: str, buffer: &mut [u8]) -> Result<usize, Fail> {
+  return match sys.makeTemporaryDirectory(template, buffer) {
+    .Ok(value) => .Ok(value),
+    .Err(code) => .Err(sys.failed(a, code, template)),
+  };
+}
+
+fn single(a: AllocRef, directory: str, source: str) -> Result<Workspace, Fail> {
+  return match try Manifest.parse(a, source) {
+    .Some(value) => Workspace.single(a, directory, value),
+    .None => .Err(failure(a, "the project manifest does not parse", source)),
+  };
+}
+
+// The status of `directory` + `rest`, following links when `follow`; none when it is not there.
+fn statusOf(a: AllocRef, directory: str, rest: str, follow: bool) -> Result<Option<OsStat>, Fail> {
+  full := try path(a, directory, rest);
+  found: OsStat = {};
+  if (sys.status(full.asStr(), follow, &mut found) != 0) return .Ok(.None);
+  return .Ok(.Some(found));
+}
+
+// Whether following links from `directory` + `rest` reaches a file of `size` bytes.
+fn reaches(a: AllocRef, directory: str, rest: str, size: u64) -> Result<bool, Fail> {
+  return match try statusOf(a, directory, rest, true) { .Some(status) => .Ok(status.size == size), .None => .Ok(false) };
+}
+
+fn exists(a: AllocRef, directory: str, rest: str) -> Result<bool, Fail> {
+  return match try statusOf(a, directory, rest, false) { .Some(_) => .Ok(true), .None => .Ok(false) };
+}
+
+fn installsTwice(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  everything: [1]bool = { true };
+  buffer: [64]u8 = {};
+  length := try temporary(a, "/tmp/pm-install-XXXXXX", buffer[..]);
+  directory := buffer[..length];
+  storeRoot := try path(a, directory, "/store");
+  project := try path(a, directory, "/project");
+  store := try Store.open(a, storeRoot.asStr());
+  root := try single(a, project.asStr(), APP);
+  none := Vec<ByteBuf>.new(a);
+  // The resolution hands the downloader each package as it enters the graph.
+  early := Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, project.asStr())), true);
+  graph := try resolve(a, &root, .None, none.asSlice(), registry, &mut early);
+  first := try install(a, &root, &graph, early, everything[..], registry);
+  expect(first.packages == 2 && first.downloaded == 2 && first.linked == 2, "two packages are downloaded and linked");
+
+  here := project.asStr();
+  expect(try reaches(a, here, "/node_modules/demo/lib/index.js", 19), "the project reaches its dependency");
+  expect(try reaches(a, here, "/node_modules/demo/../@scope/dep/lib/index.js", 19), "a package has its scoped dependency beside it");
+  expect(try reaches(a, here, "/node_modules/.sjs/@scope+dep@1.0.0/node_modules/demo/package.json", 34), "a dependency cycle is two links");
+  expect(!try reaches(a, here, "/node_modules/@scope/dep/package.json", 34), "what the project does not depend on is not in its node_modules");
+  expect(graph.count() == 3, "the package for another platform is in the graph");
+  expect(!try exists(a, here, "/node_modules/winonly"), "a package for another platform is not installed");
+  expect(try reaches(a, here, "/node_modules/.bin/demo", 19), "a command is linked into .bin");
+
+  // lib/index.js is not executable in the archive, but it is a command of the package.
+  binary := match try statusOf(a, here, "/node_modules/.bin/demo", true) {
+    .Some(status) => status,
+    .None => { return .Err(failure(a, "the command is not there", here)); },
+  };
+  expect((binary.mode & 73u32) != 0, "the file of a command is executable");
+
+  second := try install(a, &root, &graph, Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true), everything[..], registry);
+  expect(second.downloaded == 0 && second.linked == 0, "a second install has nothing to do");
+
+  // A package directory that was linked for another graph is linked again: what was beside
+  // the package then goes, what the graph gives it now comes.
+  marker := try path(a, here, "/node_modules/.sjs/demo@1.0.0/.linked");
+  try writeFile(a, marker.asStr(), "gone .sjs/gone@1.0.0\n");
+  stale := try path(a, here, "/node_modules/.sjs/demo@1.0.0/node_modules/gone");
+  try linkTo(a, "../../gone@1.0.0/node_modules/gone", stale.asStr());
+  relinked := try install(a, &root, &graph, Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true), everything[..], registry);
+  expect(relinked.linked == 1, "one package directory is linked again");
+  left := try exists(a, stale.asStr(), "");
+  kept := try reaches(a, here, "/node_modules/demo/../@scope/dep/lib/index.js", 19);
+  expect(!left && kept, "the stale link is gone and the dependency is still there");
+
+  // Another project gets the packages from the store.
+  other := try path(a, directory, "/other");
+  elsewhere := try single(a, other.asStr(), APP);
+  third := try install(a, &elsewhere, &graph, Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true), everything[..], registry);
+  expect(third.downloaded == 0 && third.linked == 2, "the store serves the next project");
+  return .Ok(true);
+}
+
+test "installsFromTheStore" {
+  a := testAlloc();
+  registry: Canned = { 0 };
+  pool := match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts"); return; }, };
+  expect(match installsTwice(a, &pool, &mut registry) { .Ok(v) => v, .Err(_) => false }, "no failure");
+  expect(registry.downloads == 2, "each tarball is downloaded once");
+}
+
+fn wrongDigest(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  everything: [1]bool = { true };
+  buffer: [64]u8 = {};
+  length := try temporary(a, "/tmp/pm-install-XXXXXX", buffer[..]);
+  directory := buffer[..length];
+  storeRoot := try path(a, directory, "/store");
+  store := try Store.open(a, storeRoot.asStr());
+  root := try single(a, directory, "{\"dependencies\":{\"bad\":\"1\"}}");
+  none := Vec<ByteBuf>.new(a);
+  early := Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, directory)), true);
+  graph := try resolve(a, &root, .None, none.asSlice(), registry, &mut early);
+  refused := match install(a, &root, &graph, early, everything[..], registry) {
+    .Ok(_) => false,
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error);
+      same(error.subject.asStr(), "bad@1.0.0")
+    },
+  };
+  expect(refused, "a tarball with another digest is not installed");
+  expect(!try reaches(a, directory, "/node_modules/bad/package.json", 34), "nothing of it is linked");
+  return .Ok(true);
+}
+
+test "refusesATarballWithAnotherDigest" {
+  a := testAlloc();
+  registry: Canned = { 0 };
+  pool := match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts"); return; }, };
+  expect(match wrongDigest(a, &pool, &mut registry) { .Ok(v) => v, .Err(_) => false }, "no failure");
+}
+
+// Writes `content` to the `package.json` of the directory `directory` + `rest`.
+fn package(a: AllocRef, directory: str, rest: str, content: str) -> Result<bool, Fail> {
+  home := try path(a, directory, rest);
+  try makeDirectories(a, home.asStr());
+  file := try path(a, home.asStr(), "/package.json");
+  return writeFile(a, file.asStr(), content);
+}
+
+// Resolves and installs the project in `here` as its package.json is now.
+fn installHere(a: AllocRef, here: str, store: &Store, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<Summary, Fail> {
+  everything: [1]bool = { true };
+  manifest := try path(a, here, "/package.json");
+  text := match try readOptional(a, manifest.asStr()) { .Some(value) => value, .None => { return .Err(failure(a, "no package.json in", here)); } };
+  root := try single(a, here, text.asStr());
+  none := Vec<ByteBuf>.new(a);
+  early := Downloader.make(a, store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true);
+  graph := try resolve(a, &root, .None, none.asSlice(), registry, &mut early);
+  return install(a, &root, &graph, early, everything[..], registry);
+}
+
+// The inode of `directory` + `rest`, following links; 0 when it is not there.
+fn inode(a: AllocRef, directory: str, rest: str) -> Result<u64, Fail> {
+  return match try statusOf(a, directory, rest, true) { .Some(status) => .Ok(status.ino), .None => .Ok(0) };
+}
+
+fn buildsWhatIsAllowed(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  buffer: [64]u8 = {};
+  length := try temporary(a, "/tmp/pm-build-XXXXXX", buffer[..]);
+  directory := buffer[..length];
+  storeRoot := try path(a, directory, "/store");
+  store := try Store.open(a, storeRoot.asStr());
+  project := try path(a, directory, "/project");
+  here := project.asStr();
+
+  try package(a, here, "", "{\"dependencies\":{\"native\":\"1\",\"demo\":\"1\"}}");
+  first := try installHere(a, here, &store, pool, registry);
+  expect(first.built == 0 && same(first.blocked.asStr(), "native@1.0.0\n"), "a package that is not allowed is named and not built");
+  // Both packages are the test archive: linked, they share the store's files.
+  shared := try inode(a, here, "/node_modules/native/package.json");
+  expect(shared != 0 && shared == try inode(a, here, "/node_modules/demo/package.json"), "its files are links to the store");
+
+  try package(a, here, "", "{\"dependencies\":{\"native\":\"1\",\"demo\":\"1\"},\"allowBuilds\":{\"native\":true,\"demo\":true}}");
+  second := try installHere(a, here, &store, pool, registry);
+  expect(second.built == 1 && second.linked == 1, "allowing it puts it in place again and builds it");
+  expect(second.blocked.len() == 0, "and nothing is left to name");
+  own := try inode(a, here, "/node_modules/native/package.json");
+  expect(own != 0 && own != try inode(a, here, "/node_modules/demo/package.json"), "its files are its own now");
+  marked := try exists(a, here, "/node_modules/.sjs/native@1.0.0/.built");
+  unmarked := try exists(a, here, "/node_modules/.sjs/demo@1.0.0/.built");
+  expect(marked && !unmarked, "only a package with install scripts is built");
+
+  third := try installHere(a, here, &store, pool, registry);
+  expect(third.built == 0 && third.linked == 0, "a built package is left alone");
+  return .Ok(true);
+}
+
+test "buildsAllowedPackages" {
+  a := testAlloc();
+  registry: Canned = { 0 };
+  pool := match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts"); return; }, };
+  expect(match buildsWhatIsAllowed(a, &pool, &mut registry) { .Ok(v) => v, .Err(_) => false }, "no failure");
+}
