@@ -6,14 +6,12 @@ import std.math { ceil }
 import graphics as g { Region, Rect, Point, Morphology, Operator, ColorMatrix, ComponentTransfer, Transfer, Channel, EdgeMode }
 import graphics.math as m
 import css { parseColor, Cascade, Entry }
-import svg.gradient { Brush, prepare, sample }
-import svg.flatten { Vertex }
 import svg.xml { Tag, get, attribute }
 import svg.style as style { Style, property, length }
 import svg.numeric { Cursor, number, whitespace }
 import svg.layer as layer { Space, find, clip, ensure, clear }
 import graphics.filter { BlurPlan, gaussianBlurWithin, morphologyWithin }
-import std.text { eq, trimAscii, eqIgnoreAsciiCase }
+import std.text { eq, trimAscii, eqIgnoreAsciiCase, findStr }
 import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 
@@ -125,12 +123,22 @@ fn convolution(attrs: str, width: usize, region: Region, out: &mut [u32], input:
   weights: [256]f64 = {};
   n := numbers(get(attrs, "kernelMatrix"), weights);
   if (n != columns * rows) return false;
-  divisor: f64 = 0.0;
-  for (i: usize = 0; i < n; i++) divisor += weights[i];
-  divisor = value(attrs, "divisor", m.abs(divisor) < 1e-12 ? 1.0 : divisor);
+  // A zero divisor falls back to the kernel sum, and a sum within the
+  // rounding error of its terms to 1, as in used_filters.silk.
+  sum: f64 = 0.0;
+  magnitude: f64 = 0.0;
+  for (i: usize = 0; i < n; i++) {
+    sum += weights[i];
+    magnitude += m.abs(weights[i]);
+  }
+  if (m.abs(sum) <= magnitude * @cast<f64>(n + 1) * 2.220446049250313e-16) sum = 0.0;
+  divisor := value(attrs, "divisor", 0.0);
+  if (divisor == 0.0) divisor = sum;
+  if (divisor == 0.0 || !(m.abs(divisor) < 1e308)) divisor = 1.0;
   tx := value(attrs, "targetX", @cast<f64>(columns / 2));
   ty := value(attrs, "targetY", @cast<f64>(rows / 2));
   if (tx < 0.0 || ty < 0.0 || tx >= @cast<f64>(columns) || ty >= @cast<f64>(rows)) return false;
+  if (tx != @cast<f64>(@cast<usize>(tx)) || ty != @cast<f64>(@cast<usize>(ty))) return false;
   edge := get(attrs, "edgeMode");
   mode := eq(edge, "wrap") ? EdgeMode.Wrap : (eq(edge, "none") ? EdgeMode.None : EdgeMode.Duplicate);
   check: Kernel = {columns, rows, 0, divisor, value(attrs,"bias",0.0), @cast<usize>(tx), @cast<usize>(ty),
@@ -144,20 +152,49 @@ fn rounded(v: f64) -> i32 {
   return @cast<i32>(m.max(-67108864.0, m.min(67108864.0, v + (v < 0.0 ? -0.5 : 0.5))));
 }
 
-fn floodColor(tags: &[Tag], idx: usize) -> u32 {
+fn declared<'a>(tags: &'a [Tag], idx: usize, name: str) -> str<'a> {
   attrs := tags[idx].attrs;
   entries: [32]Entry = {};
   c := Cascade.make(&mut entries);
   _ := c.inlineStyle(get(attrs, "style"));
-  name := property(&c, attrs, "flood-color");
-  if (eqIgnoreAsciiCase(name, "currentColor")) {
-    name = property(&c, attrs, "color");
-    for (i := idx; i > 0 && name.len == 0; i--) {
-      if (tags[i - 1].end > idx) name = get(tags[i - 1].attrs, "color");
+  return property(&c, attrs, name);
+}
+
+fn parentTag(tags: &[Tag], idx: usize) -> Option<usize> {
+  for (i := idx; i > 0; i--) if (tags[i - 1].end > idx) return .Some(i - 1);
+  return .None;
+}
+
+// A color property of the primitive at `idx`: `inherit` takes the parent's
+// value, and `currentColor` the inherited `color`, black by default.
+fn colorProperty(tags: &[Tag], idx: usize, name: str, fallback: u32) -> u32 {
+  at := idx;
+  text := declared(tags, at, name);
+  while (eqIgnoreAsciiCase(text, "inherit")) {
+    match parentTag(tags, at) {
+      .Some(p) => { at = p; text = declared(tags, at, name); },
+      .None => { text = ""; },
+    };
+  }
+  if (eqIgnoreAsciiCase(text, "currentColor")) {
+    text = "black";
+    at = idx;
+    while (true) {
+      v := declared(tags, at, "color");
+      if (v.len > 0 && !eqIgnoreAsciiCase(v, "inherit") && !eqIgnoreAsciiCase(v, "currentColor")) {
+        text = v;
+        break;
+      }
+      match parentTag(tags, at) { .Some(p) => { at = p; }, .None => { break; } };
     }
   }
-  color := match parseColor(name) { .Some(v) => v, .None => 255u32 };
-  return g.opacity(g.premultiply(color), style.alpha(property(&c, attrs, "flood-opacity"), 255));
+  return match parseColor(text) { .Some(v) => v, .None => fallback };
+}
+
+fn floodColor(tags: &[Tag], idx: usize) -> u32 {
+  color := colorProperty(tags, idx, "flood-color", 255u32);
+  opacity := declared(tags, idx, "flood-opacity");
+  return g.opacity(g.premultiply(color), style.alpha(opacity, 255));
 }
 
 // Gaussian blur read across `within`; pixels past it read as transparent,
@@ -195,8 +232,8 @@ struct Inputs<'a> {
   source: &'a [u32],
   backdrop: &'a [u32],
   results: &'a [Image],
-  fill: &'a Brush,
-  stroke: &'a Brush,
+  fill: &'a [u32],
+  stroke: &'a [u32],
   background: Option<Region>,
 };
 
@@ -224,9 +261,9 @@ fn fetch(inputs: &Inputs, key: str, out: &mut [u32], linear: bool) -> Rect {
     return results[idx].rect;
   }
   if (paint) {
-    brush := eq(key, "FillPaint") ? inputs.fill : inputs.stroke;
-    w := inputs.space.width;
-    for (i: usize = 0; i < out.len; i++) out[i] = sample(brush, i % w, i / w);
+    painted := eq(key, "FillPaint") ? inputs.fill : inputs.stroke;
+    if (painted.len == out.len) copy(out, painted);
+    else clear(out);
   } else if (background) copy(out, inputs.backdrop);
   else copy(out, inputs.source);
   if (background) match inputs.background {
@@ -314,14 +351,7 @@ fn illuminate(tags: &[Tag], idx: usize, space: Space, bbox: bool, linear: bool,
   entries: [32]Entry = {};
   c := Cascade.make(&mut entries);
   _ := c.inlineStyle(get(attrs, "style"));
-  name := property(&c, attrs, "lighting-color");
-  if (eqIgnoreAsciiCase(name, "currentColor")) {
-    name = property(&c, attrs, "color");
-    for (i := idx; i > 0 && name.len == 0; i--) {
-      if (tags[i-1].end > idx) name = get(tags[i-1].attrs, "color");
-    }
-  }
-  rgb := match parseColor(name) { .Some(v) => v, .None => 0xffffffffu32 };
+  rgb := colorProperty(tags, idx, "lighting-color", 0xffffffffu32);
   color: [1]u32 = { rgb | 255 };
   if (linear) g.convert(color, true);
   spec := eq(tags[idx].name, "feSpecularLighting");
@@ -378,6 +408,8 @@ fn kernel(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, bbox: bool, l
 pub interface ImageProvider {
   fn paintImage(self: &mut Self, attrs: str, space: Space, rect: Rect,
     local: g.Transform, s: Style, pixels: &mut [u32]) -> bool;
+  // Paints `rect` with the fill, or the stroke paint, of style `s`.
+  fn paintFill(self: &mut Self, space: Space, s: Style, stroke: bool, rect: Rect, pixels: &mut [u32]) -> bool;
 }
 
 fn primitive(alloc: AllocRef, provider: &mut dyn ImageProvider, tags: &[Tag], idx: usize, inputs: &Inputs, linear: bool, bbox: bool,
@@ -482,7 +514,11 @@ fn inherited<'a>(templates: &'a [Tag], key: str) -> str<'a> {
   return "";
 }
 
-fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush, stroke: &Brush,
+fn mentions(attrs: str, key: str) -> bool {
+  return match findStr(attrs, key, 0) { .Some(_) => true, .None => false };
+}
+
+fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, s: &Style,
   pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, line: &mut [u32], provider: &mut dyn ImageProvider) -> bool {
   chain: [16]Tag = {};
   n: usize = 0;
@@ -516,6 +552,19 @@ fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush
   b := Vec<u32>.new(alloc);
   results := Vec<Image>.new(alloc);
   if (!ensure(&mut a, pixels.len)) return false;
+  // FillPaint and StrokePaint: the element's paint over the filter region,
+  // with paint servers in its user space and bounding box.
+  fill := Vec<u32>.new(alloc);
+  stroke := Vec<u32>.new(alloc);
+  for (i := parent + 1; i < tags[parent].end; i++) {
+    attrs := tags[i].attrs;
+    if (fill.isEmpty() && mentions(attrs, "FillPaint")) {
+      if (!ensure(&mut fill, pixels.len) || !provider.paintFill(space, *s, false, whole, fill.asMutSlice())) return false;
+    }
+    if (stroke.isEmpty() && mentions(attrs, "StrokePaint")) {
+      if (!ensure(&mut stroke, pixels.len) || !provider.paintFill(space, *s, true, whole, stroke.asMutSlice())) return false;
+    }
+  }
   count: usize = 0;
   for (i := parent + 1; i < tags[parent].end; i = tags[i].end) {
     tag := tags[i];
@@ -527,7 +576,7 @@ fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush
     if (eq(tag.name, "feImage")) linear = false;
     out := Vec<u32>.new(alloc);
     if (!ensure(&mut out, pixels.len)) return false;
-    inputs: Inputs = { space, whole, pixels, backdrop, results.asSlice(), fill, stroke, background };
+    inputs: Inputs = { space, whole, pixels, backdrop, results.asSlice(), fill.asSlice(), stroke.asSlice(), background };
     region := match primitive(alloc, provider, tags, i, &inputs, linear, units, out.asMutSlice(), a.asMutSlice(), &mut b, line) {
       .Some(v) => v, .None => { return false; }
     };
@@ -720,22 +769,12 @@ pub fn apply(alloc: AllocRef, tags: &[Tag], sheets: &[str], space: Space, s: Sty
   list: [16]Step = {};
   count := steps(s.filter, tags, s.foreground, list);
   if (count == 0) return true;
-  // FillPaint and StrokePaint cover the entire filter region, with the
-  // same gradient coordinates as the unfiltered element.
-  fill: Brush = {};
-  stroke: Brush = {};
-  corners: [2]Vertex = {};
-  corners[0].p = g.point(space.box.xMin, space.box.yMin);
-  corners[1].p = g.point(space.box.xMax, space.box.yMax);
-  viewport := g.point(space.userWidth, space.userHeight);
-  if (!prepare(&mut fill, tags, sheets, viewport, corners, space.t, s.fill, s.foreground, s.fillAlpha)
-    || !prepare(&mut stroke, tags, sheets, viewport, corners, space.t, s.line, s.foreground, s.lineAlpha)) return false;
   scratch := Vec<u32>.new(alloc);
   if (!ensure(&mut scratch, space.width > space.height ? space.width : space.height)) return false;
   for (i: usize = 0; i < count; i++) {
     step := list[i];
     if (step.index > 0) {
-      if (!execute(alloc, tags, step.index, space, &fill, &stroke, pixels, backdrop, background, scratch.asMutSlice(), provider)) return false;
+      if (!execute(alloc, tags, step.index, space, &s, pixels, backdrop, background, scratch.asMutSlice(), provider)) return false;
     } else if (!cssFunction(alloc, step, space, pixels, scratch.asMutSlice())) return false;
   }
   return true;
