@@ -53,6 +53,14 @@ Run `vel --root . --backend=direct -O3 -o build/ui-edit-bench silkui/bench.vel &
 
 Use `Tree.styleState(id, hoverTarget).names()` for each corresponding `css.Element.states` in a selector path. Hover and primary press include ancestors. Focus-visible follows keyboard interaction, and inputs always show it when focused. Start with a new or cleared `css.Cascade`, apply the host stylesheet to that path, then use `Tree.applyCss` to cascade `InlineStyles` for base, hover, active, focus and focus-visible in that order. CSS priorities still apply. The result uses [css.box](../css/box.vel) and invalidates layout. Repeat when relevant states change. The host supplies selector metadata, pointer hit targets and viewport metrics.
 
+## Automatic styling
+
+[Styled](styled.vel) resolves styles the way the original tree does inside its frame. Make one with `Styled.make(a)` per tree and give it the stylesheet text with `setSheet`. Describe each element with `setTag`, `setId`, `setClasses`, `setAttribute`, `removeAttribute` and `setStyle` for inline declarations. The strings are copied. A recycled node ID starts without the previous node's identity.
+
+Call `styled.frame(&mut tree, scratch, width, height, hoverTarget)` in place of `Tree.frame`. It rebuilds the selector index and lets [restyle](restyle.vel) match again only the elements whose identity, interaction state, position or observed neighbours changed. Hover, press, focus and focus-visible come from the tree. Changed layout styles are published to the tree, so unchanged elements keep their layout. When nothing changed since the last pass the restyle does no work. Run it before any other `Tree.frame` call so pending structural changes are still visible. `computed(id)` returns the last computed style and `last` reports how many elements were matched. Workspace grows automatically.
+
+Run `vel --root . --backend=llvm -O3 -o build/styled-bench silkui/styled_bench.vel && build/styled-bench` for the cost of an unchanged frame and of a class change with hover on 2,000 elements.
+
 ## Input and frames
 
 The [runtime](runtime.vel) keeps input state and copies event payloads into a reusable byte buffer. Use one `Runtime.make(a)` per tree. A [host](host.vel) includes this runtime and translates the [window](../window/) package's events. [Host tests](host_tests.vel) show a complete headless input loop.
@@ -117,7 +125,7 @@ Use a `std.sync.SyncAllocator` that outlives every handle, queued message and wo
 
 ## Remaining scope
 
-The host bridges window events and renders to caller-provided buffers. Application window lifecycle, platform clipboard and IME adapters beyond X11, native accessibility publication and text-run geometry still require platform integration. The [JavaScript bridge](../ui_js/), [application tooling](../ui_js/app/), [browser fixtures](browser/) and [native demo](demo/) are separate integrations. Automatic style invalidation, starting styles, animation, anchored popups, full clipping, pinch zoom, automatic shaping in the tree, and full host mutation and event payload coverage remain open. The painter uses logical pixels at unit scale and nearest-neighbor image sampling. Word navigation uses Unicode segmentation with simplified classification of non-ASCII segments. The layout and CSS modules' limitations apply.
+The host bridges window events and renders to caller-provided buffers. Application window lifecycle, platform clipboard and IME adapters beyond X11, native accessibility publication and text-run geometry still require platform integration. The [JavaScript bridge](../ui_js/), [application tooling](../ui_js/app/), [browser fixtures](browser/) and [native demo](demo/) are separate integrations. Starting styles and animation driven by `Styled`, anchored popups, full clipping, pinch zoom, automatic shaping in the tree, and full host mutation and event payload coverage remain open. The painter uses logical pixels at unit scale and nearest-neighbor image sampling. Word navigation uses Unicode segmentation with simplified classification of non-ASCII segments. The layout and CSS modules' limitations apply.
 
 Growable channels take no lock, like upstream's native unbounded queue. Producers reserve a slot with one compare-and-swap and allocate once per 31 messages. Bounded channels keep a ring under a mutex, as upstream does, so that a full channel can block its producers. A wake signal's parent can be another signal's handle, so signals chain as upstream's do. Work pools separate queues and threads, without platform-specific priority settings or a WebAssembly fallback. Editing, dispatch, accessibility, painting and transport paths have correctness tests. Comparable upstream timing data is still needed for these paths.
 
