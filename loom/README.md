@@ -318,6 +318,7 @@ The client retries disconnected sessions once per second. It subscribes to tree,
 - Open Events to follow dispatched events, newest first. Click an event to reveal its target in the tree. When you scroll back, new entries keep the visible rows in place until they leave the retained history. Pause stops automatic refresh.
 - Select a message to inspect the model diff. Restore this step asks the app to restore the saved model on the next host turn. The journal keeps at most 200 steps and skips oversized snapshots.
 - Enter CSS for the selected node, for example `width: 120px; background-color: #1458ac`. Press Enter or Apply. Tab completes a declaration. Up and Down step the last number, with Shift for ten and Alt for a tenth. Reset removes the node's edits. Press Enter in the comment box to leave a comment. Clicking a Changes entry resolves or reopens it.
+- The filter, CSS, comment and design fields edit at the caret. Click to place it, or use Left, Right, Home and End. Backspace and Delete remove the character on either side. A value wider than its field scrolls to keep the caret visible. The first click on a design field selects its value so typing replaces it, and a second click places the caret.
 
 Embedded DevTools use the same [client and renderer](devtools_panel.vel)
 over a local channel in the application's process. Set
@@ -344,7 +345,7 @@ message or restore a journal step. Widening the window brings back
 the separate inspector pane. DevTools windows support widths down to
 480 pixels.
 
-The standalone client still lacks generic remote extension panels, a full box-model diagram, a session replay UI and the complete performance timeline. The editor fields use end-of-string editing.
+The standalone client still lacks generic remote extension panels, a full box-model diagram, a session replay UI and the complete performance timeline.
 
 ## Record and replay a retained tree
 

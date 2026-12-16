@@ -79,6 +79,8 @@ owned struct Session {
   comment: ByteBuf,
   status: ByteBuf,
   focus: Focus,
+  caret: usize,
+  moved: bool,
   connected: bool,
   paused: bool,
   picking: bool,
@@ -91,6 +93,57 @@ owned struct Session {
   start: usize,
   detail: ByteBuf,
   line: ByteBuf,
+}
+
+fn before(s: str, at: usize) -> usize {
+  if (at == 0) return 0;
+  n := at - 1;
+  while (n > 0 && (s[n] & 192) == 128) n--;
+  return n;
+}
+
+fn after(s: str, at: usize) -> usize {
+  n := at < s.len ? at + 1 : s.len;
+  while (n < s.len && (s[n] & 192) == 128) n++;
+  return n;
+}
+
+// Walk `value` as Canvas.text lays it out. Returns the cluster boundary
+// nearest `px` and stores the whole advance in `total`.
+fn measure(face: &fonts.Font, value: str, px: f32, total: &mut f32) -> Result<usize, Failure> {
+  glyphs: [512]fonts.Glyph = {};
+  scale := (f32)15 / (f32)face.unitsPerEm;
+  pen: f32 = 0;
+  hit := value.len;
+  found := false;
+  pos: usize = 0;
+  while (pos < value.len) {
+    end := pos;
+    while (end < value.len && end - pos < 240) end++;
+    while (end < value.len && end > pos && (value[end] & 192) == 128) end--;
+    if (end == pos) return .Err(.Layout);
+    run := match fonts.shape(face, value[pos..end], glyphs[..]) { .Ok(s) => s, .Err(_) => { return .Err(.Layout); } };
+    for (i: usize = 0; i < run.len; i++) {
+      advance := (f32)glyphs[i].xAdvance * scale;
+      if (!found && px < pen + advance * 0.5f) { hit = pos + glyphs[i].cluster; found = true; }
+      pen += advance;
+    }
+    pos = end;
+  }
+  *total = pen;
+  return .Ok(hit);
+}
+
+// First visible byte of a focused field. Text before the caret that does
+// not fit scrolls out on the left, leaving room for the next glyph.
+fn window(face: &fonts.Font, value: str, caret: usize, width: i32) -> Result<usize, Failure> {
+  room := (f32)(width - 16);
+  total: f32 = 0;
+  _ := try measure(face, value[..caret], 0, &mut total);
+  if (total <= room) return .Ok(0);
+  hidden: f32 = 0;
+  start := try measure(face, value[..caret], total - room, &mut hidden);
+  return .Ok(start < caret ? after(value, start) : caret);
 }
 
 impl Session {
@@ -202,6 +255,45 @@ impl Session {
     if (self.step == 0) return .Ok(false);
     return self.command(channel, "{\"id\":7,\"cmd\":\"silk-ui.restore\",\"seq\":", self.step, "", "");
   }
+  fn text(self: &Self) -> str {
+    if (self.focus == .Filter) return self.filter.asStr();
+    if (self.focus == .Css) return self.css.asStr();
+    if (self.focus == .Comment) return self.comment.asStr();
+    return self.focus == .Field ? self.draft.asStr() : "";
+  }
+  // The caret is a byte offset into the focused field. A field can be
+  // cleared or rewritten while focused, so clamp to a character boundary.
+  fn at(self: &Self) -> usize {
+    v := self.text();
+    n := self.caret < v.len ? self.caret : v.len;
+    while (n > 0 && n < v.len && (v[n] & 192) == 128) n--;
+    return n;
+  }
+  fn edit(self: &mut Self, from: usize, to: usize, text: str) -> Result<bool, Failure> {
+    out := ByteBuf.new(self.a);
+    v := self.text();
+    try allocated<bool>(out.pushStr(v[..from]));
+    try allocated<bool>(out.pushStr(text));
+    try allocated<bool>(out.pushStr(v[to..]));
+    if (self.focus == .Filter) self.filter = out;
+    else if (self.focus == .Css) self.css = out;
+    else if (self.focus == .Comment) self.comment = out;
+    else if (self.focus == .Field) self.draft = out;
+    else return .Ok(false);
+    self.caret = from + text.len;
+    return .Ok(true);
+  }
+  // Place the caret at a pointer offset from the start of the field's text.
+  // `same` means the field already had focus and may be scrolled.
+  fn aim(self: &mut Self, same: bool, px: i32, width: i32) -> Result<bool, Failure> {
+    face := match fonts.parse(ui_assets.geistFont(), 0) { .Some(f) => f, .None => { return .Err(.Layout); } };
+    v := self.text();
+    start := same ? try window(&face, v, self.at(), width) : (usize)0;
+    total: f32 = 0;
+    hit := start + try measure(&face, v[start..], (f32)px, &mut total);
+    self.caret = hit;
+    return .Ok(true);
+  }
   fn current(self: &Self, index: usize) -> str {
     if (self.focus == .Field && index == self.editing) return self.draft.asStr();
     if (index == 0) return self.pad.asStr();
@@ -214,6 +306,7 @@ impl Session {
     if (!try allocated<bool>(design.fieldCss(DESIGN[self.editing],self.draft.asStr(),&mut css))) return self.say("Enter a CSS value");
     try self.command(channel,"{\"id\":8,\"cmd\":\"setStyle\",\"node\":",self.selected,",\"style\":",css.asStr());
     self.touched = false;
+    self.moved = false;
     return .Ok(true);
   }
   fn submit(self: &mut Self, channel: &mut Channel, reset: bool) -> Result<bool, Failure> {
@@ -486,16 +579,10 @@ fn scroll(offset: usize, n: usize, down: bool) -> usize {
   return offset + 3 < n ? offset + 3 : n - 1;
 }
 
-fn erase(b: &mut ByteBuf) {
-  if (b.isEmpty()) return;
-  n := b.len() - 1;
-  while (n > 0 && (b.asStr()[n] & 192) == 128) n--;
-  b.truncate(n);
-}
-
 impl Session {
   fn click(self: &mut Self, channel: &mut Channel, col: Columns, x: i32, y: i32) -> Result<bool, Failure> {
     if (self.focus == .Field) try self.commit(channel);
+    was := self.focus;
     self.focus = .None;
     if (y < 44) {
       if (x < 74) {
@@ -538,7 +625,7 @@ impl Session {
       return .Ok(true);
     }
     if (x < col.left) {
-      if (y < START) { self.focus = .Filter; return .Ok(true); }
+      if (y < START) { self.focus = .Filter; return self.aim(was == .Filter, x - 20, col.left - 38); }
       index := self.start + (usize)((y - START) / 26);
       if (index >= self.visible.len()) return .Ok(false);
       i := self.visible.asSlice()[index];
@@ -608,13 +695,13 @@ impl Session {
       header := r.depth == 0 ? "{\"id\":9,\"cmd\":\"resolve\",\"entry\":" : "{\"id\":9,\"cmd\":\"resolve\",\"reopen\":true,\"entry\":";
       return self.command(channel, header, r.id, "", "");
     }
-    if (stacked) return self.inspectClick(channel, x - col.left, y - 48, col.middle);
+    if (stacked) return self.inspectClick(channel, was, x - col.left, y - 48, col.middle);
     // Keep the active editor visible if this window is narrowed in place.
     self.inspectorTab = true;
-    return self.inspectClick(channel, x - col.split, y, col.right);
+    return self.inspectClick(channel, was, x - col.split, y, col.right);
   }
 
-  fn inspectClick(self: &mut Self, channel: &mut Channel, x: i32, y: i32, width: i32) -> Result<bool, Failure> {
+  fn inspectClick(self: &mut Self, channel: &mut Channel, was: Focus, x: i32, y: i32, width: i32) -> Result<bool, Failure> {
     if (width <= 0) return .Ok(false);
     if (self.step != 0) {
       if (y < START) return self.restore(channel);
@@ -625,22 +712,33 @@ impl Session {
       return self.submit(channel, x > 110);
     }
     if (!self.declarations && y >= 228 && y < 298 && x >= 0 && x < width) {
-      self.editing = (usize)(x * 3 / width);
+      slot := (usize)(x * 3 / width);
+      // The first click selects the whole value, so typing replaces it.
+      // A click in the field being edited places the caret instead.
+      if (was == .Field && slot == self.editing) {
+        self.focus = .Field;
+        self.moved = true;
+        return self.aim(true, x - 22 - (i32)slot * width / 3, width / 3 - 38);
+      }
+      self.editing = slot;
       self.draft.clear();
       value := self.editing == 0 ? self.pad.asStr() : self.editing == 1 ? self.gap.asStr() : self.radius.isEmpty() ? self.baseRadius.asStr() : self.radius.asStr();
       try allocated<bool>(self.draft.pushStr(value));
       self.touched = false;
+      self.moved = false;
       self.focus = .Field;
+      self.caret = self.draft.len();
       return .Ok(true);
     }
-    if (y < 148) self.focus = .Css;
-    else if (y >= 184 && y < 228) self.focus = .Comment;
-    else if (y >= 148 && y < 180) {
+    if (y < 148) { self.focus = .Css; return self.aim(was == .Css, x - 22, width - 42); }
+    if (y >= 184 && y < 228) { self.focus = .Comment; return self.aim(was == .Comment, x - 22, width - 42); }
+    if (y >= 148 && y < 180) {
       i := (usize)(x * 3 / width);
       if (i < 3) {
         self.css.clear();
         try allocated<bool>(self.css.pushStr(i == 0 ? "width: " : i == 1 ? "padding: " : "background-color: "));
         self.focus = .Css;
+        self.caret = self.css.len();
       }
     }
     return .Ok(true);
@@ -685,25 +783,38 @@ impl Session {
       }
       return .Ok(false);
     }
+    if (key == .ArrowLeft || key == .ArrowRight || key == .Home || key == .End) {
+      at := self.at();
+      v := self.text();
+      next := key == .Home ? (usize)0 : key == .End ? v.len : key == .ArrowLeft ? before(v, at) : after(v, at);
+      self.caret = next;
+      self.moved = true;
+      return .Ok(true);
+    }
+    if (key == .Backspace || key == .Delete) {
+      at := self.at();
+      v := self.text();
+      from := key == .Backspace ? before(v, at) : at;
+      to := key == .Backspace ? at : after(v, at);
+      if (from == to) return .Ok(false);
+      try self.edit(from, to, "");
+      if (self.focus == .Field) self.touched = true;
+      if (self.focus == .Filter) return self.filterRows();
+      return .Ok(true);
+    }
     if (self.focus == .Field) {
       if (key == .Enter) return self.commit(channel);
-      if (key == .Backspace) { erase(&mut self.draft); self.touched = true; return .Ok(true); }
       if (key != .ArrowUp && key != .ArrowDown) return .Ok(false);
       updated := ByteBuf.new(self.a);
       if (!try allocated<bool>(design.stepValue(self.draft.isEmpty() ? "0" : self.draft.asStr(),0,key == .ArrowUp ? by : -by,&mut updated))) return .Ok(false);
       self.draft = updated;
+      self.caret = self.draft.len();
       self.touched = true;
       return self.commit(channel);
     }
     if (key == KeyCode.Enter) {
       if (self.focus == Focus.Filter) { self.focus = .None; return .Ok(true); }
       return self.submit(channel, false);
-    }
-    if (key == KeyCode.Backspace) {
-      if (self.focus == Focus.Filter) { erase(&mut self.filter); return self.filterRows(); }
-      if (self.focus == Focus.Comment) erase(&mut self.comment);
-      else erase(&mut self.css);
-      return .Ok(true);
     }
     if (self.focus != Focus.Css) return .Ok(false);
     out := ByteBuf.new(self.a);
@@ -712,11 +823,13 @@ impl Session {
       if (suggestions.count == 0) return .Ok(false);
       try allocated<bool>(design.complete(self.css.asStr(), suggestions.items[0], &mut out));
       self.css = out;
+      self.caret = self.css.len();
       return .Ok(true);
     }
     if (key == KeyCode.ArrowUp || key == KeyCode.ArrowDown) {
       if (!(try allocated<bool>(design.step(self.css.asStr(), key == KeyCode.ArrowUp ? by : -by, &mut out)))) return .Ok(false);
       self.css = out;
+      self.caret = self.css.len();
       return self.submit(channel, false);
     }
     return .Ok(false);
@@ -726,18 +839,16 @@ impl Session {
     col := columns(width);
     match event {
       .TextInput(_, t) => {
-        if (self.focus == Focus.Filter) {
-          try allocated<bool>(self.filter.pushStr(t.asStr()));
-          self.start = 0;
-          return self.filterRows();
-        }
+        if (self.focus == .None) return .Ok(false);
         if (self.focus == .Field) {
-          if (!self.touched) self.draft.clear();
+          if (!self.touched && !self.moved) self.draft.clear();
           self.touched = true;
-          return allocated<bool>(self.draft.pushStr(t.asStr()));
         }
-        if (self.focus == Focus.Css) return allocated<bool>(self.css.pushStr(t.asStr()));
-        if (self.focus == Focus.Comment) return allocated<bool>(self.comment.pushStr(t.asStr()));
+        at := self.at();
+        try self.edit(at, at, t.asStr());
+        if (self.focus != .Filter) return .Ok(true);
+        self.start = 0;
+        return self.filterRows();
       },
       .MouseDown(_, _, p, _, _) => { return self.click(channel, col, (i32)p.x, (i32)p.y); },
       .MouseExited(_) => {
@@ -778,11 +889,12 @@ impl Session {
 }
 
 fn input(c: &mut Canvas, face: &fonts.Font, x: i32, y: i32, width: i32,
-    active: bool, value: str, hint: str) -> Result<bool, Failure> {
+    active: bool, value: str, hint: str, caret: usize) -> Result<bool, Failure> {
   c.rect(x, y, width, 34, 0x303138ffU);
   if (active) c.rect(x, y + 32, width, 2, GOLD);
-  try c.text(face, value.len == 0 ? hint : value, x + 10, y + 23, width - 18,
-    value.len == 0 ? GREY : WHITE, false, active ? (i64)value.len : -1);
+  start := active ? try window(face, value, caret, width - 18) : (usize)0;
+  try c.text(face, value.len == 0 ? hint : value[start..], x + 10, y + 23, width - 18,
+    value.len == 0 ? GREY : WHITE, false, active ? (i64)(caret - start) : -1);
   return .Ok(true);
 }
 
@@ -798,7 +910,7 @@ fn drawInspector(c: &mut Canvas, face: &fonts.Font, s: &Session, right: i32, siz
   try c.text(face, "Apply", x, dy + 75, 82, GOLD, false, -1);
   try c.text(face, "Reset", x + 112, dy + 75, 84, GREY, false, -1);
   try c.text(face,s.declarations ? "Design" : "Declarations",x+182,dy+75,width-182,GOLD,false,-1);
-  try input(c, face, x, dy + 100, width, s.focus == Focus.Css, s.css.asStr(), "CSS declarations");
+  try input(c, face, x, dy + 100, width, s.focus == Focus.Css, s.css.asStr(), "CSS declarations", s.at());
   suggestions := design.suggest(s.css.asStr());
   if (s.focus == Focus.Css && suggestions.count > 0) {
     try c.text(face, "Tab", x, dy + 166, 42, GOLD, false, -1);
@@ -808,12 +920,12 @@ fn drawInspector(c: &mut Canvas, face: &fonts.Font, s: &Session, right: i32, siz
     try c.text(face, "Padding", x + size / 3, dy + 166, 82, GREY, false, -1);
     try c.text(face, "Fill", x + size * 2 / 3, dy + 166, 60, GREY, false, -1);
   }
-  try input(c, face, x, dy + 190, width, s.focus == Focus.Comment, s.comment.asStr(), "Comment and press Enter");
+  try input(c, face, x, dy + 190, width, s.focus == Focus.Comment, s.comment.asStr(), "Comment and press Enter", s.at());
   if (!s.declarations) {
     for (i: usize = 0; i < 3; i++) {
       left := x+(i32)i*size/3;
       try c.text(face,design.fieldName(DESIGN[i]),left,dy+248,size/3-14,s.edited[i] ? GOLD : GREY,false,-1);
-      try input(c,face,left,dy+256,size/3-20,s.focus == .Field && s.editing == i,s.current(i),"–");
+      try input(c,face,left,dy+256,size/3-20,s.focus == .Field && s.editing == i,s.current(i),"–", s.at());
     }
   } else if (s.box.set) {
     colors: [4]u32 = { 0x705038ffU,0x897146ffU,0x425f42ffU,0x29465effU };
@@ -854,7 +966,7 @@ fn draw(c: &mut Canvas, face: &fonts.Font, s: &Session) -> Result<bool, Failure>
   statusX := col.right != 0 ? right : w < 610 ? 404 : w - 206;
   if (statusX > 416) try c.text(face, label.asStr(), 404, 28, statusX - 416, GREY, false, -1);
   if (w > statusX + 20) try c.text(face, s.status.asStr(), statusX + 12, 28, w - statusX - 20, s.connected ? GREY : GOLD, false, -1);
-  try input(c, face, 10, 52, col.left - 20, s.focus == Focus.Filter, s.filter.asStr(), "Filter elements");
+  try input(c, face, 10, 52, col.left - 20, s.focus == Focus.Filter, s.filter.asStr(), "Filter elements", s.at());
   stacked := col.right == 0;
   tab := col.middle / ((stacked ? 5 : 4)+(i32)s.panels.tabs.len());
   selected := stacked && s.inspectorTab;
@@ -1128,6 +1240,81 @@ fn fixture(s: &mut Session, channel: &mut Channel) -> Result<i32, Failure> {
   if (s.tab != .Audit || !s.audit.eqStr("2 nodes, 1 issues") || s.issues.len() != 1) return .Ok(73);
   try s.click(channel,col,col.left+28,132);
   if (s.selected != 1) return .Ok(74);
+  // Fields edit at the caret: arrows, Home, End, Delete, Backspace and
+  // pointer placement all work on UTF-8 character boundaries.
+  try s.click(channel, col, 30, 66);
+  word := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"bton")));
+  try s.input(channel,&word,1280,800);
+  for (i: usize = 0; i < 3; i++) try s.key(channel,.ArrowLeft,1,800);
+  middle := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"ut")));
+  try s.input(channel,&middle,1280,800);
+  if (s.focus != .Filter || !s.filter.eqStr("button") || s.caret != 3 || s.visible.len() != 1) return .Ok(75);
+  try s.key(channel,.Home,1,800);
+  if (try s.key(channel,.Backspace,1,800)) return .Ok(76);
+  try s.key(channel,.Delete,1,800);
+  try s.key(channel,.End,1,800);
+  if (try s.key(channel,.Delete,1,800)) return .Ok(76);
+  try s.key(channel,.Backspace,1,800);
+  if (!s.filter.eqStr("utto") || s.caret != 4 || s.visible.len() != 1) return .Ok(77);
+  while (try s.key(channel,.Backspace,1,800)) {}
+  if (!s.filter.isEmpty() || s.visible.len() != 2) return .Ok(78);
+  try s.click(channel, col, col.split + 28, 200);
+  accent := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"caf\xc3\xa9s")));
+  try s.input(channel,&accent,1280,800);
+  try s.key(channel,.ArrowLeft,1,800);
+  try s.key(channel,.ArrowLeft,1,800);
+  if (s.focus != .Comment || s.caret != 3) return .Ok(79);
+  try s.key(channel,.ArrowRight,1,800);
+  if (s.caret != 5) return .Ok(79);
+  try s.key(channel,.Backspace,1,800);
+  if (!s.comment.eqStr("cafs") || s.caret != 3) return .Ok(80);
+  try s.click(channel, col, col.split + 28, 110);
+  rule := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"width: 10px")));
+  try s.input(channel,&rule,1280,800);
+  face := match fonts.parse(ui_assets.geistFont(), 0) { .Some(f) => f, .None => { return .Ok(81); } };
+  whole: f32 = 0;
+  part: f32 = 0;
+  _ := try measure(&face,"width: 10px",0,&mut whole);
+  _ := try measure(&face,"width",0,&mut part);
+  try s.click(channel, col, col.split + 22, 110);
+  if (s.focus != .Css || s.caret != 0) return .Ok(81);
+  try s.click(channel, col, col.split + 23 + (i32)part, 110);
+  if (s.caret != 5) return .Ok(82);
+  try s.click(channel, col, col.split + 30 + (i32)whole, 110);
+  if (s.caret != 11) return .Ok(83);
+  for (i: usize = 0; i < 4; i++) try s.key(channel,.ArrowLeft,1,800);
+  try s.key(channel,.Delete,1,800);
+  digit := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"2")));
+  try s.input(channel,&digit,1280,800);
+  if (!s.css.eqStr("width: 20px") || s.caret != 8) return .Ok(84);
+  // A wide value scrolls so that the caret stays inside the field.
+  wide: str = "background-color: rgb(20 88 172 / 0.5); border-radius: 12px";
+  if (try window(&face,wide,wide.len,200) == 0 || try window(&face,wide,0,200) != 0 || try window(&face,wide,5,200) != 0) return .Ok(85);
+  try s.click(channel,col,col.split+240,72);
+  try s.click(channel,col,col.split+20,264);
+  number := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"12")));
+  try s.input(channel,&number,1280,800);
+  try s.key(channel,.ArrowLeft,1,800);
+  zero := Event.TextInput(1,try allocated<ByteBuf>(ByteBuf.fromStr(s.a,"0")));
+  try s.input(channel,&zero,1280,800);
+  if (s.focus != .Field || !s.draft.eqStr("102") || s.caret != 2) return .Ok(86);
+  try s.key(channel,.Enter,1,800);
+  try s.input(channel,&digit,1280,800);
+  if (!s.draft.eqStr("2")) return .Ok(87);
+  try s.click(channel,col,col.split+100,264);
+  try s.input(channel,&zero,1280,800);
+  if (s.focus != .Field || !s.draft.eqStr("20")) return .Ok(88);
+  try s.key(channel,.Escape,1,800);
+  try s.click(channel,col,col.split+240,72);
+  placed: usize = 0;
+  while (try connected<bool>(channel.output.receive(&mut line))) {
+    doc := match JsonDoc.parse(s.a, line.asStr()) { .Ok(d) => d, .Err(_) => { return .Ok(89); } };
+    if (field(&doc,doc.root(),"cmd") != "setStyle") continue;
+    style := field(&doc,doc.root(),"style");
+    if (placed >= 2 || style != (placed == 0 ? "padding: 102px" : "padding: 2px")) return .Ok(89);
+    placed++;
+  }
+  if (placed != 2) return .Ok(90);
   return .Ok(style && restore ? 0 : 13);
 }
 
