@@ -1,7 +1,16 @@
 import std.mem.allocator { AllocRef }
 import errors { LayoutError, Unit }
 import list { List }
+import geometry_base { Layout, Point, Rect, Size }
 import style { Direction, WritingMode }
+import fragmentation {
+  Fragmentainer,
+  Fragmentainers,
+  FragmentAncestor,
+  FragmentationError,
+  ResumeStore,
+  FlowCursor
+}
 import style { BreakBetween, BreakInside }
 import breaks {
   FragmentainerKind,
@@ -16,6 +25,7 @@ import breaks {
   allowsLineBreak,
   nextRelaxation
 }
+import tree_base { NO_NODE }
 import style { Style }
 import std.mem.system { makeSystemAllocator }
 import testing { expect, Runner }
@@ -341,6 +351,176 @@ fn zeroExtentCompletesWithoutAvailableSpace() -> Result<Unit, LayoutError> {
   return .Ok({});
 }
 
+fn hostFrames<'a>(rects: &'a [Rect]) -> Fragmentainers<'a> {
+  return Fragmentainers {
+    .rects = .Some(rects),
+    .repeatStep = .None,
+    .uniform = .None,
+    .contexts = .None,
+    .ancestors = .None,
+    .kind = FragmentainerKind.Column,
+    .writingMode = WritingMode.HorizontalTb,
+    .direction = Direction.Ltr,
+    .firstPageRight = true,
+    .rectoOnRight = true,
+  };
+}
+
+fn fragmentainerPresentationDoesNotChangeFlowExtent() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  rects := List<Rect>.make();
+  try rects.append(alloc, Rect { .x = 20.0f, .y = 30.0f, .width = 120.0f, .height = 300.0f });
+  try rects.append(alloc, Rect { .x = 200.0f, .y = 30.0f, .width = 80.0f, .height = 200.0f });
+  sequence := hostFrames(rects.asSlice());
+  sequence.repeatStep = .Some(Point { .x = -100.0f, .y = 0.0f });
+  sequence.kind = FragmentainerKind.Page;
+  sequence.writingMode = WritingMode.VerticalRl;
+  sequence.direction = Direction.Rtl;
+  sequence.rectoOnRight = false;
+  match sequence.get(3) {
+    .Some(frame) => {
+      try expect(
+        frame.rect.x == 0.0f && frame.rect.y == 30.0f && frame.rect.height == 200.0f,
+        "host repeat translates the final geometry, not the initial one"
+      );
+      try expect(
+        frame.blockExtent == 80.0f && frame.side == PageSide.Left,
+        "vertical flow extent and page side are independent of host placement"
+      );
+    },
+    .None => {
+      try expect(false, "explicit repeating tail supplies later fragmentainers");
+    },
+  };
+  sequence.repeatStep = .None;
+  match sequence.get(2) {
+    .Some(frame) => {
+      _ := frame;
+      try expect(false, "finite sequence must not silently repeat its last frame");
+    },
+    .None => {},
+  };
+  emptyRects := List<Rect>.make();
+  try emptyRects.append(alloc, Rect { .x = 0.0f, .y = 0.0f, .width = 0.0f, .height = 10.0f });
+  empty := hostFrames(emptyRects.asSlice());
+  empty.writingMode = WritingMode.VerticalRl;
+  match empty.get(0) {
+    .Some(frame) => {
+      try expect(
+        frame.rect.width == 0.0f && frame.blockExtent == 1.0f && frame.side == PageSide.Any,
+        "progress floor does not overwrite physical geometry or invent a page side"
+      );
+    },
+    .None => {
+      try expect(false, "zero physical extent is still a supplied fragmentainer");
+    },
+  };
+  return .Ok({});
+}
+
+fn rejectedCandidatesRestoreNestedAndAcceptedProgress() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  store := ResumeStore.make();
+  scratch := List<Layout>.make();
+  try store.prepare(alloc, 2);
+  outer := store.checkpoint();
+  first := store.get(0);
+  first.started = true;
+  try store.set(alloc, 0, first);
+  inner := store.checkpoint();
+  first.normalComplete = true;
+  try store.set(alloc, 0, first);
+  second := store.get(1);
+  second.contentComplete = true;
+  try store.set(alloc, 1, second);
+  store.restore(inner, scratch.asMutSlice());
+  try expect(
+    store.get(0).started && !store.get(0).normalComplete && !store.get(1).contentComplete,
+    "rejecting a nested candidate preserves only enclosing progress"
+  );
+  first = store.get(0);
+  first.cursor = FlowCursor.Block { .nextChild = 7 };
+  try store.set(alloc, 0, first);
+  store.close(inner);
+  store.restore(outer, scratch.asMutSlice());
+  try expect(
+    !store.get(0).started && !store.get(1).contentComplete,
+    "enclosing rejection also discards a committed nested retry"
+  );
+  store.close(outer);
+  first = store.get(0);
+  first.started = true;
+  try store.set(alloc, 0, first);
+  store.acceptFrame();
+  nextFrame := store.checkpoint();
+  second = store.get(1);
+  second.contentComplete = true;
+  try store.set(alloc, 1, second);
+  first.started = false;
+  try store.set(alloc, 0, first);
+  store.restore(nextFrame, scratch.asMutSlice());
+  store.close(nextFrame);
+  try expect(
+    store.get(0).started && !store.get(1).contentComplete,
+    "reused journal indices cannot erase accepted earlier-frame progress"
+  );
+  return .Ok({});
+}
+
+fn hostAncestryValidationRejectsChangingIdentityGeometry() -> Result<Unit, LayoutError> {
+  rects: [2]Rect = {
+    Rect { .x = 0.0f, .y = 0.0f, .width = 40.0f, .height = 30.0f },
+    Rect { .x = 500.0f, .y = 0.0f, .width = 40.0f, .height = 30.0f },
+  };
+  contexts: [1]FragmentainerKind = { FragmentainerKind.Page };
+  contextSlice: &[FragmentainerKind] = contexts[..];
+  ancestors: [2]FragmentAncestor = {
+    FragmentAncestor { .index = 0, .rect = Rect { .x = 0.0f, .y = 0.0f, .width = 100.0f, .height = 30.0f } },
+    FragmentAncestor { .index = 0, .rect = Rect { .x = 0.0f, .y = 0.0f, .width = 200.0f, .height = 30.0f } },
+  };
+  frames := Fragmentainers {
+    .rects = .Some(rects[..]),
+    .contexts = .Some(contextSlice),
+    .ancestors = .Some(ancestors[..]),
+    .repeatStep = .None,
+    .uniform = .None,
+    .kind = FragmentainerKind.Column,
+    .writingMode = WritingMode.HorizontalTb,
+    .direction = Direction.Ltr,
+    .firstPageRight = true,
+    .rectoOnRight = true,
+  };
+  changed := match frames.validate() {
+    .Ok(_) => false,
+    .Err(failure) => {
+      error := match failure {
+        .Fragmentation(value) => value,
+        _ => { return .Err(failure); },
+      };
+      error.frame == 1
+    },
+  };
+  try expect(changed, "an unchanged ancestor ordinal cannot acquire different geometry");
+  frames = hostFrames(rects[..]);
+  frames.contexts = .Some(contextSlice);
+  missing := match frames.validate() {
+    .Ok(_) => false,
+    .Err(failure) => {
+      error := match failure {
+        .Fragmentation(value) => value,
+        _ => { return .Err(failure); },
+      };
+      error.frame == 0
+    },
+  };
+  try expect(missing, "host validation rejects missing ancestry before layout can index it");
+  frames = hostFrames(rects[..]);
+  try frames.validate();
+  return .Ok({});
+}
+
 /// The tests of this file, in source order.
 pub fn runBreakTests(runner: &mut Runner) {
   runner.check("forcedKindsCombineWithoutErasingSide", forcedKindsCombineWithoutErasingSide());
@@ -353,4 +533,7 @@ pub fn runBreakTests(runner: &mut Runner) {
   runner.check("fractionalProgressMatchesVaryingPageExample", fractionalProgressMatchesVaryingPageExample());
   runner.check("fractionalProgressPreservesRemainderAcrossPartialConsumption", fractionalProgressPreservesRemainderAcrossPartialConsumption());
   runner.check("zeroExtentCompletesWithoutAvailableSpace", zeroExtentCompletesWithoutAvailableSpace());
+  runner.check("fragmentainerPresentationDoesNotChangeFlowExtent", fragmentainerPresentationDoesNotChangeFlowExtent());
+  runner.check("rejectedCandidatesRestoreNestedAndAcceptedProgress", rejectedCandidatesRestoreNestedAndAcceptedProgress());
+  runner.check("hostAncestryValidationRejectsChangingIdentityGeometry", hostAncestryValidationRejectsChangingIdentityGeometry());
 }
