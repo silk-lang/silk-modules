@@ -23,6 +23,7 @@ Linux x86-64 checks using Vel `a7db2ce` cover these revisions.
 
 | Area | Checks | Result |
 |---|---|---|
+| Combined runtime at `c215f7c` with Vel `671aa3c` | `silkjs-native` on Direct and LLVM at `-O3`, nine CLI scripts covering web, module, HTTP/2, network, process, startup, test runner, worker and TypeScript checks with Node 24.24.0 as the peer. The unchanged EventSource test was repeated about 400 times on four cores | Passed on both backends. The EventSource client used 0.2 s of CPU optimized and 0.5 s at `-O0` and finished in 0.7 s and 0.9 s on an idle host. Elapsed time grew in proportion to CPU contention, reaching 4.5 s optimized and 7.6 s at `-O0` with allocation checks under 48 busy processes and four concurrent copies. No run reached the 12 second limit, so the earlier debug timeout is attributed to host load |
 | Target OS import resolution at `9240d01` | The same cache was used for Windows, Linux, Darwin, WASI, freestanding Wasm and Windows again | Correct imports selected. Native execution passed on Direct and LLVM |
 | Modules at `0598f7f` with Vel `e3f4f33` | 56 standard and 56 optimized core runs | Passed on Linux x86-64 |
 | Embedded JS UI at `4c24117` | React, Foldkit, browser globals, ProseMirror, Effect | Passed Direct and LLVM optimized allocation checks |
