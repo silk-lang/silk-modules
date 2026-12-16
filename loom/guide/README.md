@@ -112,8 +112,19 @@ from the actual Wasm programs. It fixes worker progress to capture a
 repeatable intermediate state. Run `node loom/guide/shots.cjs direct`
 to refresh just the shots in the guide build. Site pages show the PNGs
 until an example is ready. This version runs the interactive examples
-in lazy DOM frames and uses ordinary links between pages. It does not
-reproduce the upstream WebGPU canvas, JSPI loading path or SPA history.
+in lazy DOM frames.
+
+The page shell ports the original site program: the top bar with guide
+tabs, a remembered Theme switch and the Menu for windows under 920 px,
+the side bar for the shown guide, the sections list from 1240 px, the
+previous and next cards within a guide, the home page and the page for a
+missing address (`404.html`). It uses the original fonts and colors.
+Following a link to another page swaps the page below the top bar, keeps
+the browser history and falls back to a normal load on any failure.
+The original mounts each `::demo` inline in the page's DOM, and puts the
+window examples that replace screenshots on a WebGPU canvas in a frame
+when the browser has an adapter. Here each demo is a Loom DOM guest in a
+frame, so its own fonts and spacing can differ from the original.
 
 ## Native
 
