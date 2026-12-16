@@ -59,9 +59,14 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like Silk) |
 | `Intrinsic.layoutOf<T>().bytes` | `Type.sizeOf<T>()` |
 | `Reflect` field loops | `static for (f in Type.fields<T>()) { .. &Type.field(self, f) .. }` |
+| `Kind.value(x)` (enum discriminant) | `@cast<u32>(x)`, at the width the caller converts to |
+| `Reflect.enumFromValue<E, u8>(v)` | trap unless `@cast<usize>(v) < Type.variantCount<E>()`, then `@cast<E>(v)` |
+| `@cold` | `[[gnu::cold]]` (the translator writes it) |
+| `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
 
 Names that are C keywords or Vel type names cannot be identifiers: `auto`, `float`, `default`,
-`case`, `switch`, `register`, `union`, `i2`, `u3` and the like. Add `_`: `auto_()`, `float_`.
+`case`, `switch`, `register`, `union`, `owned`, `i2`, `u3` and the like. Add `_`: `auto_()`, `float_`.
+`owned` fails with a bare "unexpected token" at the use.
 
 ## 3. Error scheme
 
@@ -157,6 +162,9 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   `trunc` and `sqrt`: NaN propagates through `min` and `max`, and `round` rounds half away from
   zero (`floatFunctionsFollowSilk` tests this). Do not use C library functions instead.
 - A decimal literal above `i64` needs a suffix: `9223372036854775808u64`.
+- An unsuffixed integer literal is a C `int`. `1 << n` is an `int` shift even when `n` is
+  `u64`; write `1u64 << n`. The translator suffixes the left literal of `u64.shiftLeft(1, n)`
+  and the other typed operators.
 - Keep the upstream operation order. Do not fold constants or reorder sums.
 - A struct field named `length` stays `length`. The translator writes `.len` for every
   `.length` except `self.length` in a file that declares such a field. A compile error C0070
@@ -181,7 +189,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 | `Intrinsic.trap(msg)` | `trap(msg)` from `support` |
 | `Intrinsic.replace` | `std.mem.ops { replace }` |
 | `Pointer.*` | raw pointers by hand, inside `unsafe` |
-| `List.sort` | not ported yet. Port Silk's merge sort (runs of 24, then merges) into `list.vel` |
+| `List.sort` | `try list.sort(alloc)`: Silk's stable merge sort (runs of 24, then merges), on `<` of `T` |
 
 ## 10. Module names, the DAG and the split rule
 
@@ -194,6 +202,9 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   declares it.
 - A field that upstream keeps private but that the upper half reads must be `pub` in the base
   module. Mark it with the comment used in `geometry_base.vel`.
+- `modules.json` can miss a type that the upper half reaches only through a `pub` field, and that
+  type's fields: `FlexMemos.entries` is a `List<FlexMemo>` and core reads `entries[i].item`, so
+  `FlexMemo` and `FlexMemo.item` are `pub` too. V0011 catches the type, not its fields.
 - File names are the upstream file names in snake case. Test files end in `_tests.vel`.
 
 ## 11. Tests
@@ -227,6 +238,7 @@ From `css_layout`:
 - `python3 silk_to_vel.py <in>.silk -o <out>.vel` translates one file and prints a checklist of
   the forms it could not rewrite. `--upstream` prepares a plan slice. `--module-root` sets the
   directory for `_base` routing. `--dry-run` prints the checklist only.
+- A line that starts with `|`, `&` or `^` continues the expression above it, as in Silk.
 - What remains by hand, by frequency: `.length` fields of imported structs, slice literals of
   temporaries (`&[a, b]`, `&[]`), untyped array bindings, `Pointer` code, private helpers of
   public generics (V0029), and `Effect` pipelines other than map then catch.
