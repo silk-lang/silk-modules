@@ -66,7 +66,7 @@ python3 ../corpus.py ../.vel-cache/out/run-test262 -c test262.conf -o after.json
 python3 ../corpus.py --diff before.json after.json
 ```
 
-On Linux x86-64 with the pinned corpus and QuickJS's unmodified `test262.conf`, release 687 and LLVM -O3, the runner executes 52,623 tests: 38,931 pass, 13,679 fail and 12 crash, with 901 skipped by feature and 47 excluded. The original Silk engine passes all but 19 of 52,666. Before agents and these host changes the runner stopped at the first Atomics test. Run in isolated chunks, it passed 36,124.
+On Linux x86-64 with the pinned corpus and QuickJS's unmodified `test262.conf`, release 687 and LLVM -O3, the runner executes 52,623 tests: 38,957 pass, 13,654 fail and 11 crash, with 901 skipped by feature and 47 excluded. The original Silk engine passes all but 19 of 52,666. Before agents and these host changes the runner stopped at the first Atomics test. Run in isolated chunks, it passed 36,124.
 
 The command follows QuickJS's runner interface and help text. See [LICENSE.quickjs](LICENSE.quickjs).
 
