@@ -6,7 +6,7 @@ Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec
 
 ## Raw PNG
 
-A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It shares the [compression](../compression) module's CRC-32 and zlib implementation and the [graphics](../graphics) module's premultiplied pixel format.
+A Vel port of [Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It uses its own [zlib decoder](../png_codec/inflate.vel), which accepts and rejects exactly the streams that `std.compress.inflateZlib` does but resolves short codes with one table lookup and copies matches eight bytes at a time, slicing-by-eight CRC-32 for files of 16 KiB or more, and the [graphics](../graphics) module's premultiplied pixel format.
 
 ## Round trip
 
@@ -42,3 +42,19 @@ Supply exactly `info.pixelCount` words and a separate workspace of `info.scratch
 Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed images plus every strict prefix of another image. These include invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
 
 Run `python3 codec/check_vectors.py ../modules` from the repository root to compare each embedded input, expected pixel and dimension with the pinned Silk files. The script also loads the original profile-size limit case from the Silk checkout and runs all 33 valid and 29 invalid cases with allocation checks under both optimized backends. Set `--vel /path/to/vel` to choose a compiler. See [codec tests by upstream file](UPSTREAM.md).
+
+## Comparison with Silk
+
+[The comparison script](compare.py) decodes the same generated PNGs with Silk's `png.decode` and Vel's `png_codec.decodeOwned`. All outputs were identical. Median milliseconds per decode, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
+
+| Input (512 by 384) | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
+|---|---:|---:|---:|
+| 8-bit gray | 1.922 | 0.924 | 0.705 |
+| 8-bit RGB | 3.467 | 1.270 | 1.447 |
+| 8-bit RGBA | 4.716 | 2.617 | 3.065 |
+| 16-bit gray | 2.524 | 2.120 | 2.558 |
+| Palette | 1.794 | 0.925 | 1.376 |
+| Noisy RGB, level 9 (499 KB) | 4.357 | 2.310 | 2.828 |
+| RGBA with an iCCP chunk, raw samples | 5.352 | 3.471 | 3.845 |
+
+Before the dedicated zlib decoder, the noisy image took 6.06 ms with Vel LLVM, so the decoder was slower than Silk on high-entropy data.
