@@ -54,6 +54,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `x.* = v` | `*x = v;` |
 | `@inlineAlways` / `@inlineNever` | `[[gnu::always_inline]]` / `[[gnu::noinline]]` |
 | `@optimizeSize` | a comment; Vel has no equivalent (`[[gnu::minsize]]` parses and is ignored) |
+| `@inline` (a hint) | `inline fn` (`pub inline fn`); a prototype stays a plain `fn f(..);` |
 | `string<'static>` | `str<'static>` |
 | `Intrinsic.replace(place, v)` | `replace(&mut place, v)` from `std.mem.ops` |
 | `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like Silk) |
