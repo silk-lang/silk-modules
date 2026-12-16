@@ -52,7 +52,7 @@ Each realm has the engine's Map, Set, WeakMap, WeakSet, WeakRef, FinalizationReg
 
 ### Realms
 
-`$262.createRealm()` returns a new `$262` whose `global` is a fresh global object. `evalScript` in that realm resolves and declares globals there, and so do functions it creates and its own `Function` constructor. The engine has a single set of intrinsics, so every realm shares `Array`, `Object.prototype` and the other built-ins. Tests that compare intrinsics across realms fail until the engine can create independent intrinsic sets.
+`$262.createRealm()` returns a new `$262` whose `global` is a fresh global object. `evalScript` in that realm resolves and declares globals there, and so do functions it creates and its own `Function` constructor. Each created realm has its own native intrinsics (`VM.createRealm`): `Array`, `Object.prototype`, `Function.prototype`, `RegExp`, the error constructors and the other built-ins written in Vel are distinct per realm. Objects, arrays, patterns and function prototypes made in a realm inherit from that realm's intrinsics, built-ins run in their own realm, and errors they raise are objects of that realm. Built-ins defined by the JavaScript preludes (Map, Set, Promise, iterator helpers, DisposableStack) are still shared by all realms.
 
 ## Full corpus
 
