@@ -1,6 +1,7 @@
 import css.om_value
 import css.value_keywords
 import css.written
+import css.om_shorthand
 // Owned CSSOM declarations. Expand into temporary entries and reserve the
 // destination first so shorthand and cssText failures leave the block intact.
 import css.catalog { lookup, Property }
@@ -157,11 +158,27 @@ fn entry(a: AllocRef, key: str, important: bool, group: str<'static>, serial: us
   return .Ok(e);
 }
 
+const SYSTEM_FONTS: [6]str = {"caption","icon","menu","message-box","small-caption","status-bar"};
+
 fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usize, delta: &mut Vec<Entry>) -> Result<bool,AllocError> {
   k := p.name;
   pending := variables.next(value,0) != value.len;
   if (!pending && leadingWide(value)) return .Ok(false);
   if (eq(k,"all") && !wide(value) && !pending) return .Ok(false);
+  // systemFont: a lone system font keyword is kept on every longhand as
+  // shorthand provenance, so the longhands themselves read as empty.
+  if (eq(k,"font") && !pending) {
+    for (j: usize = 0; j < 6; j++) {
+      if (!same(value,SYSTEM_FONTS[j])) continue;
+      for (i: usize = 0; i < p.longhandCount; i++) {
+        e := try entry(a,p.longhandAt(i),important,k,serial);
+        e.pending = true;
+        try e.original.pushStr(SYSTEM_FONTS[j]);
+        try delta.push(e);
+      }
+      return .Ok(true);
+    }
+  }
   special := !wide(value) && !pending;
   text := special && oneOf(k,"font white-space font-synthesis font-variant text-emphasis text-decoration vertical-align");
   animation := special && oneOf(k,"animation transition");
@@ -196,7 +213,7 @@ fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usiz
     target := p.longhandAt(i);
     e := try entry(a,target,important,k,serial);
     e.pending = pending;
-    if (pending) {}
+    if (pending) try e.original.pushStr(value);
     else if (wide(value)) try lower(&mut e.value,value);
     else if (animation) try e.value.pushBytes(expanded[i].bytes[..expanded[i].used]);
     else if (eq(k,"text-align")) {
@@ -216,7 +233,7 @@ fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usiz
       part := eq(k,"marker") ? value : longhand(k,value,target);
       if (part.len == 0 || !try plain(&mut e.value,a,target,part,.Style)) return .Ok(false);
     }
-    if (i == 0) {
+    if (i == 0 && !pending) {
       if (text) {
         if (!try serialize(&mut e.original,&b,k,k,&context,false)) return .Ok(false);
       } else if (wide(value)) try lower(&mut e.original,value);
@@ -235,6 +252,18 @@ fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usiz
     try delta.push(e);
   }
   return .Ok(true);
+}
+
+// appendDeclaration: a value with only spaces is left out.
+fn declaration(out: &mut ByteBuf, name: str, value: str, important: bool) -> Result<bool,AllocError> {
+  if (out.len() != 0) try out.push(' ');
+  try out.pushStr(name);
+  try out.pushStr(": ");
+  at: usize = 0;
+  while (at < value.len && scan.space(value[at])) at++;
+  if (at < value.len) try out.pushStr(value);
+  if (important) try out.pushStr(" !important");
+  return out.push(';');
 }
 
 fn pair(out: &mut ByteBuf, values: &[str]) -> Result<bool,AllocError> {
@@ -458,10 +487,42 @@ impl StyleDeclaration {
     if (eq(p.name,"marker") && allEqual) return out.pushStr(values[0]);
     return .Ok(false);
   }
+  // cssom_declaration shorthand: every longhand present with one priority,
+  // pending longhands only from this shorthand, then the shorthand spelled
+  // from the longhands' canonical texts.
+  fn shorthandValue(self: &Self, out: &mut ByteBuf, p: Property) -> Result<bool,AllocError> {
+    first := self.index(p.longhandAt(0));
+    if (first == NONE) return .Ok(false);
+    entry := &self.entries.asSlice()[first];
+    firstValue := entry.pending ? entry.original.asStr() : entry.value.asStr();
+    allSame := true;
+    texts := Vec<str>.new(self.a);
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      found := self.index(p.longhandAt(i));
+      if (found == NONE) return .Ok(false);
+      other := &self.entries.asSlice()[found];
+      if (other.important != entry.important || other.pending != entry.pending) return .Ok(false);
+      if (other.pending && !eq(other.group,p.name)) return .Ok(false);
+      text := other.pending ? other.original.asStr() : other.value.asStr();
+      if (!other.pending && variables.next(text,0) != text.len) return .Ok(false);
+      if (!eq(text,firstValue)) allSame = false;
+      if (wide(text) && !wide(firstValue)) return .Ok(false);
+      try texts.push(text);
+    }
+    if (entry.pending || wide(firstValue)) {
+      if (allSame) try out.pushStr(firstValue);
+      return .Ok(allSame);
+    }
+    return om_shorthand.serialize(out,self.a,p,texts.asSlice());
+  }
   pub fn getPropertyValue(self: &Self, key: str) -> Result<ByteBuf,Error> {
     name := canonical(key,self.mode);
     out := ByteBuf.new(self.a);
     if let .Some(p) = lookup(name) {
+      if (p.longhandCount > 1 && self.mode == .Style) {
+        if let .Err(e) = self.shorthandValue(&mut out,p) { return .Err(problem(e)); }
+        return .Ok(out);
+      }
       if (p.longhandCount > 1) {
         if let .Err(e) = self.groupValue(&mut out,p) { return .Err(problem(e)); }
         return .Ok(out);
@@ -522,8 +583,50 @@ impl StyleDeclaration {
     }
     return .Ok(true);
   }
+  // cssom_declaration cssText: the first shorthand of a fixed preference list
+  // whose longhands are all present and unused replaces them; other entries,
+  // box shorthands included, serialize as longhands.
+  fn styleText(self: &Self, out: &mut ByteBuf) -> Result<bool,AllocError> {
+    shorthands: [14]str = {"all","font","mask","animation","font-variant","mask-border","font-synthesis",
+      "text-decoration","marker","vertical-align","white-space","overflow","text-align","text-emphasis"};
+    used := Vec<bool>.new(self.a);
+    try used.pushRepeated(false,self.entries.len());
+    for (at: usize = 0; at < self.entries.len(); at++) {
+      if (used.asSlice()[at]) continue;
+      e := &self.entries.asSlice()[at];
+      key := e.name.asStr();
+      emitted := false;
+      if (!custom(key)) {
+        for (choice: usize = 0; choice < 14 && !emitted; choice++) {
+          p := match lookup(shorthands[choice]) { .Some(v) => v, .None => { continue; } };
+          covers := false;
+          available := true;
+          for (k: usize = 0; k < p.longhandCount; k++) {
+            found := self.index(p.longhandAt(k));
+            if (found == at) covers = true;
+            if (found == NONE || used.asSlice()[found]) available = false;
+          }
+          if (!covers || !available) continue;
+          value := ByteBuf.new(self.a);
+          if (!try self.shorthandValue(&mut value,p) || value.len() == 0) continue;
+          try declaration(out,p.name,value.asStr(),e.important);
+          for (k: usize = 0; k < p.longhandCount; k++) used.asMutSlice()[self.index(p.longhandAt(k))] = true;
+          emitted = true;
+        }
+      }
+      if (!emitted) {
+        try declaration(out,key,e.pending ? "" : e.value.asStr(),e.important);
+        used.asMutSlice()[at] = true;
+      }
+    }
+    return .Ok(true);
+  }
   pub fn cssText(self: &Self) -> Result<ByteBuf,Error> {
     out := ByteBuf.new(self.a);
+    if (self.mode == .Style) {
+      if let .Err(e) = self.styleText(&mut out) { return .Err(problem(e)); }
+      return .Ok(out);
+    }
     if let .Err(e) = self.render(&mut out) { return .Err(problem(e)); }
     return .Ok(out);
   }
