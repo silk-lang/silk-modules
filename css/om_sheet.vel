@@ -15,6 +15,7 @@ import css_lexer { Limits }
 import binary64 { writeShortest }
 import std.collections { Vec, ByteBuf }
 import std.mem { AllocRef }
+import std.mem.ops
 import std.mem.layout { AllocError }
 import std.text { eqIgnoreAsciiCase as equal, eq }
 import web_encoding { Encoding, decodeStylesheet }
@@ -176,7 +177,13 @@ fn normalize(sheet: &mut StyleSheet, id: usize) -> Result<bool,AllocError> {
   a := sheet.a;
   rule := &mut sheet.arena.asMutSlice()[id];
   if (rule.style.count == 0) return .Ok(true);
-  parsed := match StyleDeclaration.parse(a,rule.style.text.asStr(),mode(rule.kind)) {
+  // blockDeclarations reads the body through serialization.components, which
+  // drops comments and folds whitespace runs.
+  body := ByteBuf.new(a);
+  scratch := Scratch.make(a);
+  b := match scratch.lex(rule.style.text.asStr(),Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+  try serialize.components(&mut body,&b,b.all());
+  parsed := match StyleDeclaration.parse(a,body.asStr(),mode(rule.kind)) {
     .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
   };
   text := match parsed.cssText() { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
@@ -205,9 +212,31 @@ fn nestedAllowed(parent: Kind, child: Kind) -> bool {
   return true;
 }
 
+// parseRule: a style rule whose selector list is invalid is dropped. Prefixes
+// come from the sheet's @namespace rules.
+fn selectorValid(sheet: &StyleSheet, text: str, parent: usize) -> Result<bool,AllocError> {
+  bindings := Vec<NamespaceBinding>.new(sheet.a);
+  for (i: usize = 0; i < sheet.roots.len(); i++) {
+    rule := &sheet.arena.asSlice()[sheet.roots.asSlice()[i]];
+    if (rule.kind != .Namespace) continue;
+    h := rule.head.asStr();
+    start := scan.skip(h,scan.nameEnd(h,1));
+    end := scan.nameEnd(h,start);
+    if (end == start || end == h.len || h[end] == '(') continue;
+    binding: NamespaceBinding = {h[start..end],h[scan.skip(h,end)..]};
+    try bindings.push(binding);
+  }
+  limits := Limits.make();
+  limits.maxDepth = sheet.maxDepth;
+  return .Ok(match accepts(sheet.a,scan.trim(text),bindings.asSlice(),limits,nested(sheet,parent)) {
+    .Ok(v) => v, .Err(_) => false,
+  });
+}
+
 fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: usize) -> Result<usize,AllocError> {
   if (depth > sheet.maxDepth || depth > 128) return .Err(.Overflow);
   if (k == .Unknown) return .Err(.InvalidLayout);
+  if (k == .Style && !try selectorValid(sheet,source.selectors,parent)) return .Ok(NONE);
   a := sheet.a;
   owner := parent == NONE ? sheet.id : sheet.arena.asSlice()[parent].parentStyleSheet;
   id := sheet.arena.len();
@@ -236,6 +265,7 @@ fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: us
       if (!nestedAllowed(k,childKind) || childKind == .Unknown) continue;
       if (childKind == .Keyframe && !validOffsets(block.selectors)) continue;
       child := try build(sheet,block,childKind,id,depth+1);
+      if (child == NONE) continue;
       if (childKind == .NestedDeclarations && sheet.arena.asSlice()[child].style.count == 0) continue;
       try sheet.arena.asMutSlice()[id].children.push(child);
     }
@@ -303,19 +333,24 @@ fn problem(e: AllocError) -> Error {
 
 fn replace(sheet: &mut StyleSheet, source: str) -> Result<bool,AllocError> {
   if (source.len > sheet.maxInputBytes) return .Err(.Overflow);
-  list := Vec<usize>.new(sheet.a);
+  // Rules are placed one by one as in parseList, so a misplaced @import or
+  // @namespace and a style rule with an invalid selector are dropped.
+  old := ops.replace(&mut sheet.roots,Vec<usize>.new(sheet.a));
   it := Rules.parse(source);
   while let .Some(r) = it.nextRule(true,true) {
     k := kind(r,.Unknown);
     if (k == .Unknown || (sheet.constructed && k == .Import)) continue;
-    id := try build(sheet,r,k,NONE,0);
-    try list.push(id);
+    if let .Err(_) = placement(sheet,k,sheet.roots.len()) { continue; }
+    id := match build(sheet,r,k,NONE,0) {
+      .Ok(v) => v, .Err(e) => { _ := ops.replace(&mut sheet.roots,old); return .Err(e); },
+    };
+    if (id == NONE) continue;
+    if let .Err(e) = sheet.roots.push(id) { _ := ops.replace(&mut sheet.roots,old); return .Err(e); }
   }
-  for (i: usize = 0; i < sheet.roots.len(); i++) {
-    id := sheet.roots.asSlice()[i];
+  for (i: usize = 0; i < old.len(); i++) {
+    id := old.asSlice()[i];
     detach(sheet,id);
   }
-  sheet.roots = list;
   sheet.revision++;
   return .Ok(true);
 }
@@ -366,6 +401,7 @@ impl StyleSheet {
     id := match build(self,r,k,parent,depth) {
       .Ok(v) => v, .Err(e) => { self.arena.truncate(start); return .Err(problem(e)); },
     };
+    if (id == NONE) { self.arena.truncate(start); return .Err(.Syntax); }
     result := parent == NONE ? self.roots.insert(index,id) : self.arena.asMutSlice()[parent].children.insert(index,id);
     if let .Err(_) = result { self.arena.truncate(start); return .Err(.OutOfMemory); }
     self.revision++;
