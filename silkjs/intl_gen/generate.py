@@ -22,6 +22,7 @@ AREAS = [
     'number',
     'datetime',
     'list_patterns',
+    'duration_list',
 ]
 
 QUICKJS_HEADER = '''QuickJS 7d1c13c5d8f8c6b32893786ed35cdcebd88194d2 intl/locale-data.c, see LICENSE.quickjs.
