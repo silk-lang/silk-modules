@@ -315,6 +315,18 @@ Use `vm.runWith(name, &mut provider)` to install one synchronous global function
 
 Only use VM values from the same execution. Native providers are trusted code. They must validate script arguments and enforce their own resource limits. A VM step limit does not bound the work of a native operation.
 
+## Iterator
+
+`iteratorSource` installs the `Iterator` constructor, the helper methods
+on `Iterator.prototype`, `Iterator.from`, `concat`, `zip` and `zipKeyed`.
+Array, string, generator, Map and Set iterators share one
+%IteratorPrototype%, so the helpers apply to all of them. The script is
+[prelude/iterator.js](prelude/iterator.js). After editing it, run
+`python3 silkjs/generate_prelude.py` from the repository root to refresh
+[prelude_iterator.vel](prelude_iterator.vel). Hosts append the source after
+`collectionSource`. The [runtime](../silkjs_runtime/) and the
+[Test262 runner](../silkjs_test262/) both do.
+
 ## Native ordered collections
 
 `MapStorage` keeps stable insertion order, normalizes signed zero and uses SameValueZero for lookups. Its cursors continue across deletion and reinsertion until exhausted. Call `close` on any cursor abandoned early. The table stores borrowed VM values, so include `appendRoots` in the host root list before collection.
