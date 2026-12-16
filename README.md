@@ -4,11 +4,11 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use the accompanying self-hosted Vel compiler at [a7db2ce](https://github.com/silk-lang/vel/commit/a7db2ceab9882f4b8c99cefc0cb2808d477f14a8) on the `local-package-resolution` branch, based on [45dbae8](https://github.com/silk-lang/vel/tree/45dbae84dc08dc6793684e33163dde1f807027cd). The Linux x86-64 binary distribution includes the matching standard library. If building from the two source checkouts in sibling directories, the following commands build Vel with its pinned seed and put it on the path. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Vel release [687-5adadacfbff2](https://releases.silklang.org/releases.json) or newer, the first release that builds every module here. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-(cd ../vel && tools/build-vel.sh)
-export PATH="$PWD/../vel/build/release:$PATH"
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 687-5adadacfbff2
+export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
 vel task render fonts
