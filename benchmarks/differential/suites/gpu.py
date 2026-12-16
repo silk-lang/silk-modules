@@ -70,7 +70,8 @@ def cases(ctx):
         env = {"BENCH_CASE": index, "BENCH_FRAMES": frames, "BENCH_N": count,
                "VK_DRIVER_FILES": icd, "LP_NUM_THREADS": 2}
         checksum = 16712008635831575701 if workload == "writes" else 15506621279517942565
-        yield Case(workload, {key: Program([exe], env=env) for key, exe in exes.items()},
+        yield Case(workload, {key: Program([exe], cwd=ROOT / "gpu/bench", env=env)
+                               for key, exe in exes.items()},
                    parser(workload, actual, frames), primary="frame_us", unit="µs",
                    expect=(workload, actual, frames, checksum, True))
     yield ("recording thread CPU (gpu/bench/thread_compare.sh)",
