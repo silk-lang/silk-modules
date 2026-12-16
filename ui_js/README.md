@@ -14,6 +14,7 @@ vel run --target dom-tests --backend=llvm -O3
 vel run --target global-tests --backend=direct -O3
 vel run --target markup-tests --backend=direct
 vel run --target markup-tests --backend=llvm
+vel run --target legacy-tests --backend=direct
 (cd workers && vel run --backend=direct -O3)
 vel run --target demo --backend=direct -O3
 vel run --target demo --backend=llvm -O3

@@ -42,9 +42,53 @@ for backend in direct llvm; do
 done
 ```
 
-The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Full Test262 conformance remains open. Native methods expose configurable, non-enumerable `length` and `name` fields. Some prototype methods still share native dispatch names across types. Other built-in descriptors and asynchronous scheduling remain partial. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, and agent timing. Separate realms, HTMLDDA, agent threads, cross-agent broadcasts and blocking atomics remain incomplete.
+The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Native methods expose configurable, non-enumerable `length` and `name` fields. Some prototype methods still share native dispatch names across types. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, agents, created realms and `IsHTMLDDA`. `$262.IsHTMLDDA` is a function marked with the engine's HTMLDDA flag that returns null. `AbstractModuleSource` is not provided.
+
+Each realm has the engine's Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry and native Atomics. A variant may run 4,000,000,000 VM steps before it fails with `VM execution limit exceeded`.
+
+### Agents
+
+`$262.agent.start` runs its script on a new thread in its own VM, forked from the same host image. The main realm and its agents share one Atomics wait queue, so `Atomics.wait` and `Atomics.notify` work across them. `broadcast` passes a lease on the SharedArrayBuffer's backing store, never a copy. It blocks until every live agent has taken the message, as in `run-test262.c`. Reports are queued as text. When the variant ends, the host stops its agents, cancels their waits and joins every thread before its VM is destroyed. Builds use the `silkjsNativePrelude` configuration for the native wait queue.
+
+### Realms
+
+`$262.createRealm()` returns a new `$262` whose `global` is a fresh global object. `evalScript` in that realm resolves and declares globals there, and so do functions it creates and its own `Function` constructor. The engine has a single set of intrinsics, so every realm shares `Array`, `Object.prototype` and the other built-ins. Tests that compare intrinsics across realms fail until the engine can create independent intrinsic sets.
+
+## Full corpus
+
+[corpus.py](corpus.py) runs a whole configuration in serial chunks on several processes. It bisects a chunk that crashes, hangs or aborts on a harness error down to the single test and counts that test as failing, then continues. Each process is limited to 4 GiB of address space. It prints a table by directory and writes every test's status to JSON. `--diff` compares two result files and exits nonzero if any test that passed no longer does.
+
+```sh
+mkdir run && cd run
+ln -s /path/to/test262 test262
+cp "$quickjs/test262.conf" .
+python3 ../corpus.py ../.vel-cache/out/run-test262 -c test262.conf -o after.json -j 3
+python3 ../corpus.py --diff before.json after.json
+```
+
+On Linux x86-64 with the pinned corpus and QuickJS's unmodified `test262.conf`, release 687 and LLVM -O3, the runner executes 52,623 tests: 38,957 pass, 13,654 fail and 11 crash, with 901 skipped by feature and 47 excluded. The original Silk engine passes all but 19 of 52,666. Before agents and these host changes the runner stopped at the first Atomics test. Run in isolated chunks, it passed 36,124.
 
 The command follows QuickJS's runner interface and help text. See [LICENSE.quickjs](LICENSE.quickjs).
+
+## Built-ins sweep
+
+[builtins.py](builtins.py) runs every directory of `test/built-ins` and
+`test/intl402` with the feature list and exclusions of the pinned QuickJS
+`test262.conf`. The original SilkJS engine passes that configuration with
+19 known failures across the whole corpus, so each failure here is a gap
+in the port.
+
+```sh
+vel build --backend=llvm -O3
+python3 builtins.py .vel-cache/out/run-test262 --test262 "$TEST262" --quickjs "$quickjs" --failures failures.txt
+```
+
+At Test262 `d53ebc8b` the sweep executes 26,715 files and 10,659 fail.
+Temporal accounts for 6,619 of them and the rest of Intl for another 1,078. The host
+installs the engine's Map, Set, WeakMap, WeakSet, WeakRef and
+FinalizationRegistry and the [Iterator prelude](../silkjs/prelude/iterator.js).
+Those eight directories and Iterator pass except for cross-realm cases
+and two `newTarget.prototype` fallbacks.
 
 ## Dates
 

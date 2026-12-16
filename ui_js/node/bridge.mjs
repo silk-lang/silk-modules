@@ -122,10 +122,17 @@ let styled = false, rootId;
 // Preserve the validated byte block while the constructed sheet is alive.
 const compiledSheets = new WeakMap();
 
+const legacyPrefixes = [Buffer.from('SILKCSS\0'), Buffer.from('VELCSS\0\0')];
+function legacySheet(data) {
+  return legacyPrefixes.some(prefix=>data.length>=8 && data.subarray(0,8).equals(prefix));
+}
+
 function sheet(action,id,encoded) {
   if (action===3) imported.delete(id);
   else {
-    const data = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded,'base64');
+    let data = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded,'base64');
+    // Sheets from the original @silkui/vite plugin convert once to VCS1.
+    if (legacySheet(data)) data = Buffer.from(imageRequest(155,data));
     const flags = data.length && imageRequest(152,data)[0];
     if (!flags) throw new SyntaxError('Invalid Vel stylesheet');
     if (action===0) return {_compiled:data,_needsPeers:flags===2};
