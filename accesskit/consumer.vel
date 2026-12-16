@@ -6,11 +6,15 @@ import geometry { Affine, Point, Rect }
 import std.collections.hashmap { HashMap }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
+import std.collections.slice { sortBy }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { swap }
+import std.mem.ops { swap, Ordering }
 
 pub const NO_INDEX: usize = ~0usize;
+/// U+2022 BULLET, which password inputs show for each character.
+pub const PASSWORD_MASKING_CHARACTER: str<'static> = "•";
+const SUBTREE_MASK: u64 = 0xffff000000000000u64;
 pub enum FilterResult : u8 { Include, ExcludeNode, ExcludeSubtree }
 
 struct Visit {
@@ -23,6 +27,14 @@ struct Visit {
   transform: Affine,
   hidden: bool,
   graft: bool,
+}
+
+// An updated node with its index after the update, for sorting the delta.
+struct Mark { at: usize, id: u64 }
+fn byIndex(a: &Mark, b: &Mark) -> Ordering {
+  if (a.at < b.at) return .Less;
+  if (a.at > b.at) return .Greater;
+  return .Equal;
 }
 
 owned struct Snapshot {
@@ -66,31 +78,133 @@ impl Changes {
   }
 }
 
+fn swapAt<T>(items: &mut [T], a: usize, b: usize) {
+  unsafe { swap<T>(&mut *(items.ptr + a), &mut *(items.ptr + b)); }
+}
+fn contains(ids: &[u64], id: u64) -> bool {
+  for (i: usize = 0; i < ids.len; i++) if (ids[i] == id) return true;
+  return false;
+}
+fn sameIds(a: &[u64], b: &[u64]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false;
+  return true;
+}
+fn sameTreeId(a: Option<TreeId>, b: Option<TreeId>) -> bool {
+  return match a {
+    .Some(x) => match b { .Some(y) => x.equals(y), .None => false },
+    .None => match b { .Some(_) => false, .None => true },
+  };
+}
+fn sameTransform(a: Option<Affine>, b: Option<Affine>) -> bool {
+  return match a {
+    .Some(x) => match b { .Some(y) => x.equals(y), .None => false },
+    .None => match b { .Some(_) => false, .None => true },
+  };
+}
+
+pub fn isTextInputRole(r: Role) -> bool {
+  return r == .TextInput || r == .MultilineTextInput || r == .SearchInput || r == .DateInput ||
+      r == .DateTimeInput || r == .WeekInput || r == .MonthInput || r == .TimeInput ||
+      r == .EmailInput || r == .NumberInput || r == .PasswordInput || r == .PhoneNumberInput ||
+      r == .UrlInput || r == .EditableComboBox || r == .SpinButton;
+}
+
+/// The number of Unicode scalar values in UTF-8 `value`.
+pub fn characterCount(value: str) -> usize {
+  count: usize = 0;
+  for (j: usize = 0; j < value.len; j++) if ((value[j] & 192) != 128) count++;
+  return count;
+}
+fn scalarEnd(s: str, at: usize) -> usize {
+  j := at + 1;
+  while (j < s.len && (s[j] & 192) == 128) j++;
+  return j;
+}
+fn sameScalar(s: str, a: usize, b: str, c: usize) -> bool {
+  x := scalarEnd(s, a) - a;
+  if (x != scalarEnd(b, c) - c) return false;
+  for (k: usize = 0; k < x; k++) if (s[a + k] != b[c + k]) return false;
+  return true;
+}
+/// Whether UTF-8 `value` has at least two different characters.
+pub fn hasDistinctCharacters(value: str) -> bool {
+  if (value.len == 0) return false;
+  for (j := scalarEnd(value, 0); j < value.len; j = scalarEnd(value, j)) {
+    if (!sameScalar(value, 0, value, j)) return true;
+  }
+  return false;
+}
+
+/// The characters of a text run: its character lengths, or the scalar
+/// count of its value when the toolkit sent no lengths.
+pub fn runLength(n: &Node) -> usize {
+  count := n.characterLengths().len;
+  if (count != 0) return count;
+  return characterCount(match n.value() { .Some(s) => s, .None => "" });
+}
+/// The UTF-8 offset of character `offset` of a text run.
+pub fn runByte(n: &Node, offset: usize) -> usize {
+  s := match n.value() { .Some(v) => v, .None => "" };
+  lengths := n.characterLengths();
+  pos: usize = 0;
+  for (j: usize = 0; j < offset && pos < s.len; j++) {
+    if (j < lengths.len && lengths[j] != 0 && lengths[j] <= s.len - pos) pos += lengths[j];
+    else if (lengths.len > 0 && j >= lengths.len) return s.len;
+    else pos = scalarEnd(s, pos);
+  }
+  return pos;
+}
+
 pub owned struct Tree {
   alloc: AllocRef,
   current: Snapshot,
   next: Snapshot,
   incoming: HashMap<u64, usize>,
   stack: Vec<Visit>,
+  marks: Vec<Mark>,
+  dirty: Vec<usize>,
   changes: Changes,
   pending: Changes,
   toolkit: ByteBuf,
   version: ByteBuf,
+  graftFocus: HashMap<u64, u64>,
+  mainFocus: u64,
+  target: usize,
   active: usize,
+  clips: usize,
   hostFocused: bool,
-  hasClips: bool,
+}
+pub struct CommonFilter {}
+/// The common filter, always including the root.
+pub struct CommonFilterWithRootException {}
+// The common filter without parent and clipping checks.
+struct BaseFilter {}
+/// Includes the text runs of text node `root`, and `root` itself, looking
+/// through everything else.
+pub struct TextRunFilter { pub root: usize }
+struct DescendantLabelFilter {}
+// Half-open preorder interval over exposed children. Skipping entire
+// subtrees makes a forward traversal linear with no auxiliary allocation.
+pub struct Cursor { lo: usize, hi: usize }
+pub interface NodeFilter {
+  fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult;
 }
 impl Tree {
   pub fn make(a: AllocRef, hostFocused: bool) -> Self {
     t: Self = {
       a, Snapshot.make(a), Snapshot.make(a), HashMap<u64, usize>.new(a), Vec<Visit>.new(a),
-      Changes.make(a), Changes.make(a), ByteBuf.new(a), ByteBuf.new(a), NO_INDEX, hostFocused,false
+      Vec<Mark>.new(a), Vec<usize>.new(a), Changes.make(a), Changes.make(a), ByteBuf.new(a),
+      ByteBuf.new(a), HashMap<u64, u64>.new(a), 0, NO_INDEX, NO_INDEX, 0, hostFocused
     };
     return t;
   }
   pub fn toolkitName(self: &Self) -> str { return self.toolkit.len() == 0 ? "AccessKit" : self.toolkit.asStr(); }
   pub fn toolkitVersion(self: &Self) -> str { return self.version.asStr(); }
+  /// AccessKit reports a toolkit version only with a toolkit name.
+  pub fn hasToolkitVersion(self: &Self) -> bool { return self.toolkit.len() != 0 && self.version.len() != 0; }
   pub fn len(self: &Self) -> usize { return self.current.entries.len(); }
+  pub fn allocator(self: &Self) -> AllocRef { return self.alloc; }
   pub fn delta(self: &Self) -> &Changes { return &self.changes; }
   pub fn index(self: &Self, id: u64) -> usize {
     return match self.current.index.get(&id) { .Some(i) => *i, .None => NO_INDEX };
@@ -102,8 +216,28 @@ impl Tree {
   pub fn end(self: &Self, i: usize) -> usize { return self.current.order.asSlice()[i].end; }
   pub fn isDescendantOf(self: &Self, i: usize, root: usize) -> bool { return root < self.len() && i >= root && i < self.end(root); }
   pub fn hidden(self: &Self, i: usize) -> bool { return self.current.order.asSlice()[i].hidden; }
+  pub fn rootIndex(self: &Self) -> usize { return self.len() == 0 ? NO_INDEX : 0; }
+  pub fn isRoot(self: &Self, i: usize) -> bool { return i == 0 && self.len() != 0; }
+  /// Whether node `i` hosts a subtree.
+  pub fn isGraft(self: &Self, i: usize) -> bool { return self.current.order.asSlice()[i].graft; }
+  /// The resolved focus: the active descendant of the focused node when it
+  /// has one. Unlike `focus`, it ignores host focus.
   pub fn focusInTree(self: &Self) -> usize { return self.active; }
+  /// The node the application focused, after following subtree grafts and
+  /// before resolving its active descendant.
+  pub fn focusTarget(self: &Self) -> usize { return self.target; }
   pub fn focus(self: &Self) -> usize { return self.hostFocused ? self.active : NO_INDEX; }
+  pub fn isHostFocused(self: &Self) -> bool { return self.hostFocused; }
+  pub fn isFocused(self: &Self, i: usize) -> bool { return i != NO_INDEX && self.focus() == i; }
+  pub fn isFocusedInTree(self: &Self, i: usize) -> bool { return i != NO_INDEX && self.target == i; }
+  /// The innermost dialog around the focus.
+  pub fn activeDialog(self: &Self) -> usize {
+    for (p := self.focus(); p != NO_INDEX; p = self.parent(p)) {
+      r := self.node(p).accessRole();
+      if (r == Role.Dialog || r == Role.AlertDialog) return p;
+    }
+    return NO_INDEX;
+  }
   pub fn setHostFocus(self: &mut Self, focused: bool) {
     self.changes.clear();
     self.changes.focusMoved = self.hostFocused != focused && self.active != NO_INDEX;
@@ -136,6 +270,19 @@ impl Tree {
     return out;
   }
 
+  // Unfiltered navigation, as AccessKit's node children and siblings.
+  pub fn childCount(self: &Self, i: usize) -> usize { return self.node(i).children().len; }
+  pub fn childAt(self: &Self, i: usize, k: usize) -> usize {
+    kids := self.node(i).children();
+    return k < kids.len ? self.index(kids[k]) : NO_INDEX;
+  }
+  pub fn firstChild(self: &Self, i: usize) -> usize { return self.end(i) > i + 1 ? i + 1 : NO_INDEX; }
+  pub fn lastChild(self: &Self, i: usize) -> usize {
+    n := self.childCount(i);
+    return n == 0 ? NO_INDEX : self.childAt(i, n - 1);
+  }
+  pub fn followingSibling(self: &Self, i: usize) -> usize { return self.sibling(i, false); }
+  pub fn precedingSibling(self: &Self, i: usize) -> usize { return self.sibling(i, true); }
   pub fn sibling(self: &Self, i: usize, before: bool) -> usize {
     p := self.parent(i);
     if (p == NO_INDEX) return NO_INDEX;
@@ -144,48 +291,103 @@ impl Tree {
     return ordinal == 0 ? NO_INDEX : self.index(self.node(p).children()[ordinal-1]);
   }
 
-  fn base(self: &Self, i: usize) -> FilterResult {
-    if (self.focus() == i) return .Include;
-    if (self.hidden(i)) return .ExcludeSubtree;
-    kind := self.node(i).accessRole();
-    if (kind == Role.GenericContainer || kind == Role.TextRun) return .ExcludeNode;
-    if (self.current.order.asSlice()[i].graft) return .ExcludeNode;
-    return .Include;
+  // Filtered navigation. A walk enters excluded nodes and leaves excluded
+  // parents, as AccessKit's filtered sibling iterators.
+  pub fn nextFilteredSibling(self: &Self, i: usize, f: &dyn NodeFilter) -> usize {
+    return self.filteredSibling(i, false, f);
   }
-
-  fn adjacentVisible(self: &Self, i: usize, parent: usize, box: Rect, before: bool) -> bool {
-    j := i;
-    while (j != parent) {
-      next := self.sibling(j,before);
-      if (next == NO_INDEX) { j = self.parent(j); continue; }
-      j = next;
-      while (self.base(j) == .ExcludeNode && self.end(j) > j+1)
-        j = before ? self.index(self.node(j).children()[self.node(j).children().len-1]) : j+1;
-      if (self.base(j) != .Include) continue;
-      return match self.boundingBox(j) { .Some(r) => !r.intersect(box).isEmpty(), .None => false };
-    }
-    return false;
+  pub fn previousFilteredSibling(self: &Self, i: usize, f: &dyn NodeFilter) -> usize {
+    return self.filteredSibling(i, true, f);
   }
-
-  pub fn filter(self: &Self, i: usize) -> FilterResult {
-    base := self.base(i);
-    if (!self.hasClips || base != .Include || self.focus() == i) return base;
-    child := i;
-    for (p := self.parent(i); p != NO_INDEX; p = self.parent(p)) {
-      if (self.base(p) == .ExcludeNode) continue;
-      if (self.node(p).clipsChildren()) {
-        if let .Some(view) = self.boundingBox(p) {
-          if let .Some(box) = self.boundingBox(child) {
-            // AccessKit exposes one neighboring sibling on each side so a
-            // reader can navigate into content just outside the viewport.
-            if (box.intersect(view).isEmpty() && !self.adjacentVisible(child,p,view,false) &&
-                !self.adjacentVisible(child,p,view,true)) return .ExcludeSubtree;
-          }
-        }
+  fn filteredSibling(self: &Self, i: usize, before: bool, f: &dyn NodeFilter) -> usize {
+    current := i;
+    children := false;
+    while (true) {
+      c := NO_INDEX;
+      if (children) c = before ? self.lastChild(current) : self.firstChild(current);
+      if (c == NO_INDEX) c = self.sibling(current, before);
+      if (c != NO_INDEX) {
+        result := f.filter(self, c);
+        current = c;
+        if (result == .Include) return c;
+        children = result == .ExcludeNode;
+        continue;
       }
-      child = p;
+      p := self.parent(current);
+      if (p == NO_INDEX || f.filter(self, p) != .ExcludeNode) return NO_INDEX;
+      current = p;
+      children = false;
     }
-    return .Include;
+    return NO_INDEX;
+  }
+  pub fn firstFilteredChild(self: &Self, i: usize, f: &dyn NodeFilter) -> usize {
+    for (j := i + 1; j < self.end(i);) {
+      result := f.filter(self, j);
+      if (result == .Include) return j;
+      j = result == .ExcludeNode ? j + 1 : self.end(j);
+    }
+    return NO_INDEX;
+  }
+  pub fn lastFilteredChild(self: &Self, i: usize, f: &dyn NodeFilter) -> usize {
+    hi := self.end(i);
+    while (hi > i + 1) {
+      j := hi - 1;
+      for (p := self.parent(j); p != NO_INDEX && p > i; p = self.parent(p)) {
+        if (f.filter(self, p) != .ExcludeNode) j = p;
+      }
+      hi = j;
+      if (f.filter(self, j) == .Include) return j;
+    }
+    return NO_INDEX;
+  }
+  pub fn filteredParentWith(self: &Self, i: usize, f: &dyn NodeFilter) -> usize {
+    for (p := self.parent(i); p != NO_INDEX; p = self.parent(p)) {
+      if (f.filter(self, p) == .Include) return p;
+    }
+    return NO_INDEX;
+  }
+
+  // The filter result before any parent or clipping check, or None.
+  fn early(self: &Self, i: usize) -> Option<FilterResult> {
+    if (self.isFocused(i)) return .Some(.Include);
+    if (self.hidden(i)) return .Some(.ExcludeSubtree);
+    if (self.isGraft(i)) return .Some(.ExcludeNode);
+    kind := self.node(i).accessRole();
+    if (kind == Role.GenericContainer || kind == Role.TextRun) return .Some(.ExcludeNode);
+    return .None;
+  }
+  /// AccessKit's common filter without the checks of ancestors and clipping.
+  pub fn filterWithoutParentChecks(self: &Self, i: usize) -> FilterResult {
+    return match self.early(i) { .Some(r) => r, .None => .Include };
+  }
+  // A node outside its clipping parent stays exposed when the first
+  // filtered sibling on either side is visible, so a reader can scroll.
+  fn clipped(self: &Self, i: usize) -> bool {
+    f: BaseFilter = {};
+    p := self.filteredParentWith(i, &f);
+    if (p == NO_INDEX || !self.node(p).clipsChildren()) return false;
+    box := match self.boundingBox(i) { .Some(r) => r, .None => { return false; } };
+    view := match self.boundingBox(p) { .Some(r) => r, .None => { return false; } };
+    if (!box.intersect(view).isEmpty()) return false;
+    for (k: usize = 0; k < 2; k++) {
+      s := self.filteredSibling(i, k == 1, &f);
+      if (s == NO_INDEX) continue;
+      if let .Some(r) = self.boundingBox(s) { if (!r.intersect(view).isEmpty()) return false; }
+    }
+    return true;
+  }
+  /// AccessKit's common filter.
+  pub fn filter(self: &Self, i: usize) -> FilterResult {
+    if let .Some(r) = self.early(i) { return r; }
+    if (self.clips == 0) return .Include;
+    for (p := self.parent(i); p != NO_INDEX; p = self.parent(p)) {
+      if let .Some(r) = self.early(p) {
+        if (r == .ExcludeSubtree) return .ExcludeSubtree;
+        break;
+      }
+      if (self.clipped(p)) return .ExcludeSubtree;
+    }
+    return self.clipped(i) ? .ExcludeSubtree : .Include;
   }
   pub fn filterWithRoot(self: &Self, i: usize) -> FilterResult {
     if (i == 0) return .Include;
@@ -197,206 +399,151 @@ impl Tree {
     return p;
   }
   pub fn nodeAtPoint(self: &Self, point: Point) -> usize {
-    for (i := self.len(); i > 0;) {
-      i--;
-      if (self.filter(i) != FilterResult.Include) continue;
-      if (match self.node(i).bounds() {
-        .Some(r) => r.contains(self.transform(i).inverse().apply(point)), .None => false,
-      }) return i;
+    if (self.len() == 0) return NO_INDEX;
+    f: CommonFilter = {};
+    return Cursor.hit(self, 0, point, &f);
+  }
+
+  // Text runs of a text node in document order, as AccessKit's text run
+  // filter: every run under the root, looking through other nodes.
+  pub fn firstTextRun(self: &Self, root: usize) -> usize { return self.textRunFrom(root, root + 1); }
+  pub fn nextTextRun(self: &Self, root: usize, run: usize) -> usize { return self.textRunFrom(root, self.end(run)); }
+  fn textRunFrom(self: &Self, root: usize, start: usize) -> usize {
+    for (j := start; j < self.end(root); j++) if (self.node(j).accessRole() == Role.TextRun) return j;
+    return NO_INDEX;
+  }
+  pub fn lastTextRun(self: &Self, root: usize) -> usize { return self.textRunBefore(root, self.end(root)); }
+  pub fn previousTextRun(self: &Self, root: usize, run: usize) -> usize { return self.textRunBefore(root, run); }
+  fn textRunBefore(self: &Self, root: usize, limit: usize) -> usize {
+    for (j := limit; j > root + 1;) {
+      j--;
+      if (self.node(j).accessRole() != Role.TextRun) continue;
+      found := j;
+      for (p := self.parent(j); p != root && p != NO_INDEX; p = self.parent(p))
+        if (self.node(p).accessRole() == Role.TextRun) found = p;
+      return found;
     }
     return NO_INDEX;
   }
-
-  fn graft(self: &Self, id: TreeId) -> usize {
-    for (i: usize = 0; i < self.len(); i++) {
-      if let .Some(target) = self.node(i).treeId() { if (target.equals(id)) return i; }
-    }
-    return NO_INDEX;
+  pub fn isTextInput(self: &Self, i: usize) -> bool { return isTextInputRole(self.node(i).accessRole()); }
+  /// Whether the text of node `i` can be navigated by position: a text
+  /// input, label, document or terminal with at least one text run.
+  pub fn supportsTextRanges(self: &Self, i: usize) -> bool {
+    r := self.node(i).accessRole();
+    if (!isTextInputRole(r) && r != .Label && r != .Document && r != .Terminal) return false;
+    return self.firstTextRun(i) != NO_INDEX;
   }
-
-  pub fn indexInTree(self: &Self, id: TreeId, local: u64) -> usize {
-    if (id.equals(TreeId.root())) return self.index(local);
-    parent := self.graft(id);
-    if (parent == NO_INDEX || self.end(parent) <= parent+1 || local >> 48 != 0) return NO_INDEX;
-    prefix := self.entry(parent+1).id & 0xffff000000000000u64;
-    i := self.index(prefix | local);
-    return self.isDescendantOf(i,parent) ? i : NO_INDEX;
-  }
-
-  pub fn treeId(self: &Self, index: usize) -> TreeId {
-    for (p := self.parent(index); p != NO_INDEX; p = self.parent(p)) {
-      if let .Some(target) = self.node(p).treeId() { return target; }
-    }
-    return TreeId.root();
-  }
-
-  // Normalize a graft into a regular update, including selection and label
-  // references. An invalid attachment cannot affect the live tree.
-  fn attach(self: &Self, change: &mut TreeUpdate) -> Result<bool,AllocError> {
-    parent := self.graft(change.treeId);
-    if (parent == NO_INDEX || change.focus >> 48 != 0) return .Ok(false);
-    old := self.node(parent).children();
-    prefix: u64 = 0;
-    if (old.len == 1) prefix = old[0] & 0xffff000000000000u64;
-    if (prefix == 0) {
-      largest: u64 = 0;
-      for (i: usize = 0; i < self.len(); i++) {
-        high := self.entry(i).id >> 48;
-        if (high > largest) largest = high;
+  /// Whether a password input's runs hold real characters, not bullets.
+  pub fn textRunsNeedMasking(self: &Self, i: usize) -> bool {
+    if (self.node(i).accessRole() != .PasswordInput) return false;
+    first: str = "";
+    for (j := self.firstTextRun(i); j != NO_INDEX; j = self.nextTextRun(i, j)) {
+      s := match self.node(j).value() { .Some(v) => v, .None => "" };
+      for (k: usize = 0; k < s.len; k = scalarEnd(s, k)) {
+        if (first.len == 0) first = s[k..scalarEnd(s, k)];
+        else if (!sameScalar(first, 0, s, k)) return true;
       }
-      if (largest == 65535) return .Ok(false);
-      prefix = (largest+1)<<48;
     }
-    root := match change.tree {
-      .Some(info) => info.root,
-      .None => { if (old.len != 1) return .Ok(false); old[0]&0xffffffffffffu64 },
-    };
-    if (root >> 48 != 0) return .Ok(false);
-    for (i: usize = 0; i < change.nodes.len(); i++) {
-      entry := &mut change.nodes.asMutSlice()[i];
-      if (entry.id >> 48 != 0 || !entry.node.qualifyReferences(prefix)) return .Ok(false);
-      entry.id |= prefix;
+    return false;
+  }
+  fn documentText(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    masked := self.textRunsNeedMasking(i);
+    for (j := self.firstTextRun(i); j != NO_INDEX; j = self.nextTextRun(i, j)) {
+      n := self.node(j);
+      count := runLength(n);
+      if (masked) {
+        for (k: usize = 0; k < count; k++) try out.pushStr(PASSWORD_MASKING_CHARACTER);
+      } else {
+        s := match n.value() { .Some(v) => v, .None => "" };
+        try out.pushStr(s[..runByte(n, count)]);
+      }
     }
-    if (old.len != 1 || old[0] != (root|prefix)) {
-      graft := try self.node(parent).copy();
-      graft.clearChildren();
-      try graft.pushChild(root|prefix);
-      try change.push(self.entry(parent).id,graft);
-    }
-    change.tree = .None;
-    change.focus = self.isDescendantOf(self.active,parent) ? (prefix | change.focus) : self.entry(self.active).id;
     return .Ok(true);
   }
 
-  // Preflight every reference and allocation before moving any node. On
-  // failure the previous tree, focus and last successful change set survive.
-  pub fn update(self: &mut Self, change: TreeUpdate) -> Result<bool, AllocError> {
-    if (!change.treeId.equals(TreeId.root()) && !(try self.attach(&mut change))) return .Ok(false);
-    if (self.len() == 0 && match change.tree { .None => true, .Some(_) => false }) return .Ok(false);
-    root := match change.tree { .Some(info) => info.root, .None => self.entry(0).id };
-    self.next.clear();
-    self.pending.clear();
-    self.stack.clear();
-    self.incoming.clear();
-    for (i: usize = 0; i < change.nodes.len(); i++) {
-      id := change.nodes.asSlice()[i].id;
-      if (self.incoming.contains(&id)) return .Ok(false);
-      if let .Some(subtree) = change.nodes.asSlice()[i].node.treeId() {
-        if (subtree.equals(TreeId.root())) return .Ok(false);
-        if (change.nodes.asSlice()[i].node.children().len == 0) {
-          old := self.graft(subtree);
-          if (old != NO_INDEX && self.end(old) > old+1)
-            try change.nodes.asMutSlice()[i].node.pushChild(self.entry(old+1).id);
-        }
-      }
-      try self.incoming.insert(id, i);
-    }
-    try self.stack.push({ .id = root, .parent = NO_INDEX, .ordinal = NO_INDEX });
-    clipped := false;
-    seen: usize = 0;
-    while (!self.stack.isEmpty()) {
-      visit := match self.stack.pop() { .Some(v) => v, .None => { break; }, };
-      at := self.next.order.len();
-      if (visit.end != 0) {
-        self.next.order.asMutSlice()[visit.source].end = at;
-        continue;
-      }
-      if (self.next.index.contains(&visit.id)) return .Ok(false);
-      try self.next.index.insert(visit.id, at);
-      old := self.index(visit.id);
-      visit.source = match self.incoming.get(&visit.id) { .Some(v) => *v, .None => NO_INDEX };
-      visit.incoming = visit.source != NO_INDEX;
-      if (visit.incoming) seen++;
-      else visit.source = old;
-      if (visit.source == NO_INDEX) return .Ok(false);
-      n := visit.incoming ? &change.nodes.asSlice()[visit.source].node : &self.current.entries.asSlice()[old].node;
-      if (old == NO_INDEX) try self.pending.added.push(visit.id);
-      else if (visit.incoming && !self.node(old).equals(n)) try self.pending.updated.push(visit.id);
-      visit.hidden = n.isHidden();
-      visit.graft = visit.incoming ? match n.treeId() { .Some(_) => true, .None => false } : self.current.order.asSlice()[old].graft;
-      if (n.clipsChildren()) clipped = true;
-      visit.transform = Affine.identity();
-      if (visit.parent != NO_INDEX) {
-        p := self.next.order.asSlice()[visit.parent];
-        visit.transform = p.transform;
-        visit.hidden = visit.hidden || p.hidden;
-      }
-      match n.transform() {
-        .Some(m) => { visit.transform = visit.transform.multiply(m); },
-        .None => {},
-      };
-      visit.end = at + 1;
-      try self.next.order.push(visit);
-      kids := n.children();
-      if (kids.len > 0) try self.stack.push({ .source = at, .end = 1 });
-      for (j := kids.len; j > 0; j--) try self.stack.push({ .id = kids[j - 1], .parent = at, .ordinal = j - 1 });
-    }
-    if (seen != change.nodes.len()) return .Ok(false);
-    for (i: usize = 0; i < self.len(); i++) {
-      id := self.entry(i).id;
-      if (!self.next.index.contains(&id)) try self.pending.removed.push(id);
-    }
-    focus := match self.next.index.get(&change.focus) { .Some(v) => *v, .None => { return .Ok(false); }, };
-    target := self.next.order.asSlice()[focus];
-    focused := target.incoming ? &change.nodes.asSlice()[target.source].node : self.node(target.source);
-    match focused.activeDescendant() {
-      .Some(id) => {
-        focus = match self.next.index.get(&id) { .Some(v) => *v, .None => focus };
-      },
-      .None => {},
-    };
-    self.pending.focusMoved = self.hostFocused &&
-      (self.active == NO_INDEX || self.entry(self.active).id != self.next.order.asSlice()[focus].id);
-    if (self.pending.focusMoved) {
-      id := self.next.order.asSlice()[focus].id;
-      self.pending.focusTo = .Some(id);
-      if (self.active != NO_INDEX) {
-        old := self.entry(self.active).id;
-        self.pending.focusFrom = .Some(old);
-        both: [2]u64 = { old, id };
-        for (k: usize = 0; k < 2; k++) {
-          key := both[k];
-          if (self.index(key) == NO_INDEX || !self.next.index.contains(&key)) continue;
-          present := false;
-          for (j: usize = 0; j < self.pending.updated.len(); j++)
-            if (self.pending.updated.asSlice()[j] == key) present = true;
-          if (!present) try self.pending.updated.push(key);
-        }
-      }
-    }
-    try self.next.entries.reserve(self.next.order.len());
-    match change.tree {
-      .Some(info) => {
-        name := try ByteBuf.fromStr(self.alloc, info.toolkitName);
-        version := try ByteBuf.fromStr(self.alloc, info.toolkitVersion);
-        self.toolkit = name;
-        self.version = version;
-      },
-      .None => {},
-    };
-    for (i: usize = 0; i < self.next.order.len(); i++) {
-      v := self.next.order.asSlice()[i];
-      try self.next.entries.push({ v.id, Node.make(self.alloc, Role.Unknown) });
-      if (v.incoming) swap(&mut self.next.entries.asMutSlice()[i], &mut change.nodes.asMutSlice()[v.source]);
-      else swap(&mut self.next.entries.asMutSlice()[i], &mut self.current.entries.asMutSlice()[v.source]);
-    }
-    swap(&mut self.next, &mut self.current);
-    swap(&mut self.changes, &mut self.pending);
-    self.next.clear();
-    self.active = focus;
-    self.hasClips = clipped;
-    return .Ok(true);
-  }
-
+  /// The value as AccessKit exposes it: masked for password inputs, or the
+  /// text of the runs of a single-line text input without a value.
   pub fn value(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
     n := self.node(i);
-    text := match n.value() { .Some(s) => s, .None => { return .Ok(false); }, };
-    if (n.accessRole() != Role.PasswordInput) return out.pushStr(text);
-    masked := true;
-    for (j: usize = 0; j < text.len; j++) if (text[j] != 42) masked = false;
-    if (masked) return out.pushStr(text);
-    for (j: usize = 0; j < text.len; j++) if ((text[j] & 192) != 128) try out.pushStr("•");
+    role := n.accessRole();
+    if let .Some(text) = n.value() {
+      if (role != Role.PasswordInput) return out.pushStr(text);
+      count := characterCount(text);
+      if (self.supportsTextRanges(i)) {
+        if (!self.textRunsNeedMasking(i)) return out.pushStr(text);
+        count = 0;
+        for (j := self.firstTextRun(i); j != NO_INDEX; j = self.nextTextRun(i, j)) count += runLength(self.node(j));
+      } else if (!hasDistinctCharacters(text)) return out.pushStr(text);
+      for (k: usize = 0; k < count; k++) try out.pushStr(PASSWORD_MASKING_CHARACTER);
+      return .Ok(true);
+    }
+    if (role != Role.MultilineTextInput && self.supportsTextRanges(i)) return self.documentText(i, out);
+    return .Ok(false);
+  }
+  pub fn hasValue(self: &Self, i: usize) -> bool {
+    if let .Some(_) = self.node(i).value() { return true; }
+    return self.node(i).accessRole() != Role.MultilineTextInput && self.supportsTextRanges(i);
+  }
+
+  fn takesLabelFromDescendants(self: &Self, i: usize) -> bool {
+    n := self.node(i);
+    if (n.labelledBy().len != 0) return false;
+    r := n.accessRole();
+    return r == .Button || r == .CheckBox || r == .DefaultButton || r == .Link || r == .MenuItem ||
+        r == .MenuItemCheckBox || r == .MenuItemRadio || r == .RadioButton;
+  }
+  /// Appends the nodes that name node `i`: its labelled-by targets or, for
+  /// buttons, links and similar roles without them, the label and image
+  /// descendants AccessKit looks through generic containers to find.
+  pub fn labelledBy(self: &Self, i: usize, out: &mut Vec<usize>) -> Result<bool, AllocError> {
+    if (self.takesLabelFromDescendants(i)) {
+      f: DescendantLabelFilter = {};
+      front := self.firstFilteredChild(i, &f);
+      back := self.lastFilteredChild(i, &f);
+      if (back == NO_INDEX) return .Ok(true);
+      for (j := front; j != NO_INDEX; j = self.nextFilteredSibling(j, &f)) {
+        try out.push(j);
+        if (j == back) break;
+      }
+      return .Ok(true);
+    }
+    ids := self.node(i).labelledBy();
+    for (k: usize = 0; k < ids.len; k++) {
+      j := self.index(ids[k]);
+      if (j != NO_INDEX) try out.push(j);
+    }
     return .Ok(true);
+  }
+  /// Appends AccessKit's accessible name: the label, or the text of the
+  /// labelling nodes joined by spaces. Labels contribute their value.
+  pub fn writeLabel(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    if let .Some(s) = self.node(i).label() { return out.pushStr(s); }
+    nodes := Vec<usize>.new(self.alloc);
+    try self.labelledBy(i, &mut nodes);
+    wrote := false;
+    for (k: usize = 0; k < nodes.len(); k++) {
+      j := nodes.asSlice()[k];
+      start := out.len();
+      if (wrote) try out.push(32);
+      body := out.len();
+      part := false;
+      if (self.node(j).accessRole() == Role.Label) part = try self.value(j, out);
+      else if let .Some(s) = self.node(j).label() { try out.pushStr(s); part = true; }
+      if (!part || out.len() == body) out.truncate(start);
+      if (part) wrote = true;
+    }
+    return .Ok(wrote);
+  }
+  pub fn hasLabel(self: &Self, i: usize) -> Result<bool, AllocError> {
+    if let .Some(_) = self.node(i).label() { return .Ok(true); }
+    nodes := Vec<usize>.new(self.alloc);
+    try self.labelledBy(i, &mut nodes);
+    for (k: usize = 0; k < nodes.len(); k++) {
+      j := nodes.asSlice()[k];
+      if (self.node(j).accessRole() == Role.Label ? self.hasValue(j) : match self.node(j).label() { .Some(_) => true, .None => false })
+        return .Ok(true);
+    }
+    return .Ok(false);
   }
   fn appendInner(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
     start := out.len();
@@ -418,6 +565,9 @@ impl Tree {
     }
     return .Ok(out.len() > start);
   }
+  /// A readable name for presentation: the label, the labelled-by text, or
+  /// else the visible label and text descendants. Use `writeLabel` for the
+  /// accessible name AccessKit computes.
   pub fn label(self: &Self, i: usize, out: &mut ByteBuf) -> Result<bool, AllocError> {
     n := self.node(i);
     match n.label() { .Some(s) => { return out.pushStr(s); }, .None => {}, };
@@ -433,20 +583,449 @@ impl Tree {
     }
     return .Ok(out.len() > start);
   }
+
+  fn graft(self: &Self, id: TreeId) -> usize {
+    for (i: usize = 0; i < self.len(); i++) {
+      if let .Some(target) = self.node(i).treeId() { if (target.equals(id)) return i; }
+    }
+    return NO_INDEX;
+  }
+
+  pub fn indexInTree(self: &Self, id: TreeId, local: u64) -> usize {
+    if (id.equals(TreeId.root())) return self.index(local);
+    parent := self.graft(id);
+    if (parent == NO_INDEX || self.end(parent) <= parent+1 || local >> 48 != 0) return NO_INDEX;
+    prefix := self.entry(parent+1).id & SUBTREE_MASK;
+    i := self.index(prefix | local);
+    return self.isDescendantOf(i,parent) ? i : NO_INDEX;
+  }
+
+  pub fn treeId(self: &Self, index: usize) -> TreeId {
+    for (p := self.parent(index); p != NO_INDEX; p = self.parent(p)) {
+      if let .Some(target) = self.node(p).treeId() { return target; }
+    }
+    return TreeId.root();
+  }
+  /// The ID the application gave node `index` within its own tree.
+  pub fn localId(self: &Self, index: usize) -> u64 {
+    if (self.treeId(index).equals(TreeId.root())) return self.entry(index).id;
+    return self.entry(index).id & ~SUBTREE_MASK;
+  }
+
+  // Normalize a graft into a regular update, including selection and label
+  // references. An invalid attachment cannot affect the live tree. Returns
+  // the subtree's ID prefix, or zero.
+  fn attach(self: &Self, change: &mut TreeUpdate) -> Result<u64,AllocError> {
+    parent := self.graft(change.treeId);
+    if (parent == NO_INDEX || change.focus >> 48 != 0) return .Ok(0);
+    old := self.node(parent).children();
+    prefix: u64 = 0;
+    if (old.len == 1) prefix = old[0] & SUBTREE_MASK;
+    if (prefix == 0) {
+      largest: u64 = 0;
+      for (i: usize = 0; i < self.len(); i++) {
+        high := self.entry(i).id >> 48;
+        if (high > largest) largest = high;
+      }
+      if (largest == 65535) return .Ok(0);
+      prefix = (largest+1)<<48;
+    }
+    root := match change.tree {
+      .Some(info) => info.root,
+      .None => { if (old.len != 1) return .Ok(0); old[0]&~SUBTREE_MASK },
+    };
+    if (root >> 48 != 0) return .Ok(0);
+    for (i: usize = 0; i < change.nodes.len(); i++) {
+      entry := &mut change.nodes.asMutSlice()[i];
+      if (entry.id >> 48 != 0 || !entry.node.qualifyReferences(prefix)) return .Ok(0);
+      entry.id |= prefix;
+    }
+    if (old.len != 1 || old[0] != (root|prefix)) {
+      graft := try self.node(parent).copy();
+      graft.clearChildren();
+      try graft.pushChild(root|prefix);
+      try change.push(self.entry(parent).id,graft);
+    }
+    change.tree = .None;
+    change.focus |= prefix;
+    return .Ok(prefix);
+  }
+
+  // The index node `id` takes after a region update that replaces the
+  // preorder range [lo, hi) with `count` nodes, before it is committed.
+  fn moved(self: &Self, id: u64, lo: usize, hi: usize, count: usize) -> usize {
+    if let .Some(v) = self.next.index.get(&id) { return *v; }
+    old := self.index(id);
+    if (old == NO_INDEX || lo == NO_INDEX || old < lo) return old;
+    if (old < hi) return NO_INDEX;
+    return old - hi + lo + count;
+  }
+
+  // Walk the new structure from `start` into `next`, at absolute indices
+  // from `base`. Existing nodes must come from [lo, hi). Returns the
+  // number of incoming nodes reached, or NO_INDEX when the update is
+  // invalid. Appends updated nodes to `marks` and added IDs to `pending`.
+  fn walk(self: &mut Self, change: &TreeUpdate, base: usize, start: Visit, lo: usize, hi: usize) -> Result<usize, AllocError> {
+    self.stack.clear();
+    try self.stack.push(start);
+    seen: usize = 0;
+    while (!self.stack.isEmpty()) {
+      visit := match self.stack.pop() { .Some(v) => v, .None => { break; }, };
+      at := base + self.next.order.len();
+      if (visit.end != 0) {
+        self.next.order.asMutSlice()[visit.source].end = at;
+        continue;
+      }
+      if (self.next.index.contains(&visit.id)) return .Ok(NO_INDEX);
+      try self.next.index.insert(visit.id, at);
+      old := self.index(visit.id);
+      if (old != NO_INDEX && (old < lo || old >= hi)) return .Ok(NO_INDEX);
+      visit.source = match self.incoming.get(&visit.id) { .Some(v) => *v, .None => NO_INDEX };
+      visit.incoming = visit.source != NO_INDEX;
+      if (visit.incoming) seen++;
+      else visit.source = old;
+      if (visit.source == NO_INDEX) return .Ok(NO_INDEX);
+      n := visit.incoming ? &change.nodes.asSlice()[visit.source].node : &self.current.entries.asSlice()[old].node;
+      parentId: u64 = 0;
+      if (visit.parent != NO_INDEX) {
+        p := visit.parent >= base ? self.next.order.asSlice()[visit.parent - base] : self.current.order.asSlice()[visit.parent];
+        parentId = p.id;
+        visit.transform = p.transform;
+        visit.hidden = n.isHidden() || p.hidden;
+      } else {
+        visit.transform = Affine.identity();
+        visit.hidden = n.isHidden();
+      }
+      if (old == NO_INDEX) try self.pending.added.push(visit.id);
+      else {
+        // AccessKit also reports a node whose parent or position changed.
+        before := self.current.order.asSlice()[old];
+        moved := before.ordinal != visit.ordinal || (before.parent == NO_INDEX) != (visit.parent == NO_INDEX) ||
+            (before.parent != NO_INDEX && self.entry(before.parent).id != parentId);
+        if (moved || (visit.incoming && !self.node(old).equals(n))) try self.marks.push({ at, visit.id });
+      }
+      visit.graft = match n.treeId() { .Some(_) => true, .None => false };
+      match n.transform() {
+        .Some(m) => { visit.transform = visit.transform.multiply(m); },
+        .None => {},
+      };
+      visit.end = at + 1;
+      try self.next.order.push(visit);
+      kids := n.children();
+      if (kids.len > 0) try self.stack.push({ .source = at - base, .end = 1 });
+      for (j := kids.len; j > 0; j--) try self.stack.push({ .id = kids[j - 1], .parent = at, .ordinal = j - 1 });
+    }
+    return .Ok(seen);
+  }
+
+  // Recompute inherited hidden states and transforms below node `i`.
+  fn refresh(self: &mut Self, i: usize) {
+    stop := self.end(i);
+    for (j := i; j < stop; j++) {
+      p := self.parent(j);
+      hidden := self.node(j).isHidden();
+      transform := Affine.identity();
+      if (p != NO_INDEX) {
+        hidden = hidden || self.current.order.asSlice()[p].hidden;
+        transform = self.current.order.asSlice()[p].transform;
+      }
+      if let .Some(m) = self.node(j).transform() { transform = transform.multiply(m); }
+      v := &mut self.current.order.asMutSlice()[j];
+      v.hidden = hidden;
+      v.transform = transform;
+    }
+  }
+
+  // Follow grafted subtrees from the main focus, then the active descendant.
+  fn resolveFocus(self: &mut Self) {
+    target := self.index(self.mainFocus);
+    for (depth: usize = 0; target != NO_INDEX && depth < 65536 && self.isGraft(target) && self.end(target) > target + 1; depth++) {
+      prefix := self.entry(target + 1).id & SUBTREE_MASK;
+      next := match self.graftFocus.get(&prefix) { .Some(id) => self.index(*id), .None => NO_INDEX };
+      if (next == NO_INDEX || !self.isDescendantOf(next, target)) break;
+      target = next;
+    }
+    self.target = target;
+    self.active = target;
+    if (target == NO_INDEX) return;
+    if let .Some(id) = self.node(target).activeDescendant() {
+      found := self.index(id);
+      if (found != NO_INDEX) self.active = found;
+    }
+  }
+
+  // Preflight every reference and allocation before moving any node. On
+  // failure the previous tree, focus and last successful change set survive.
+  // An update that keeps the structure, or changes it inside one subtree,
+  // splices that subtree in place instead of rebuilding the whole preorder.
+  pub fn update(self: &mut Self, change: TreeUpdate) -> Result<bool, AllocError> {
+    prefix: u64 = 0;
+    mainFocus := change.focus;
+    if (!change.treeId.equals(TreeId.root())) {
+      prefix = try self.attach(&mut change);
+      if (prefix == 0) return .Ok(false);
+      mainFocus = self.mainFocus;
+    }
+    if (self.len() == 0 && match change.tree { .None => true, .Some(_) => false }) return .Ok(false);
+    root := match change.tree { .Some(info) => info.root, .None => self.entry(0).id };
+    self.next.clear();
+    self.pending.clear();
+    self.incoming.clear();
+    self.marks.clear();
+    self.dirty.clear();
+    for (i: usize = 0; i < change.nodes.len(); i++) {
+      id := change.nodes.asSlice()[i].id;
+      if (self.incoming.contains(&id)) return .Ok(false);
+      if let .Some(subtree) = change.nodes.asSlice()[i].node.treeId() {
+        if (subtree.equals(TreeId.root())) return .Ok(false);
+        if (change.nodes.asSlice()[i].node.children().len == 0) {
+          old := self.graft(subtree);
+          if (old != NO_INDEX && self.end(old) > old+1)
+            try change.nodes.asMutSlice()[i].node.pushChild(self.entry(old+1).id);
+        }
+      }
+      try self.incoming.insert(id, i);
+    }
+
+    // The lowest common ancestor of every node whose children change.
+    full := self.len() == 0 || root != self.entry(0).id;
+    region := NO_INDEX;
+    fresh: usize = 0;
+    for (i: usize = 0; i < change.nodes.len() && !full; i++) {
+      e := &change.nodes.asSlice()[i];
+      old := self.index(e.id);
+      if (old == NO_INDEX) { fresh++; continue; }
+      if (sameIds(self.node(old).children(), e.node.children()) &&
+          sameTreeId(self.node(old).treeId(), e.node.treeId())) continue;
+      if (region == NO_INDEX) region = old;
+      while (!self.isDescendantOf(old, region)) region = self.parent(region);
+    }
+    if (!full && region == NO_INDEX && fresh != 0) return .Ok(false);
+    // Rebuilding most of the tree costs the same as a full traversal.
+    if (!full && region != NO_INDEX && (self.end(region) - region) * 2 > self.len()) full = true;
+
+    oldActive: u64 = self.active == NO_INDEX ? 0 : self.entry(self.active).id;
+    hadActive := self.active != NO_INDEX;
+    lo := NO_INDEX;
+    hi := NO_INDEX;
+    count: usize = 0;
+    clips := self.clips;
+    if (full) {
+      start: Visit = { .id = root, .parent = NO_INDEX, .ordinal = NO_INDEX };
+      seen := try self.walk(&change, 0, start, 0, NO_INDEX);
+      if (seen == NO_INDEX || seen != change.nodes.len()) return .Ok(false);
+      for (i: usize = 0; i < self.len(); i++) {
+        id := self.entry(i).id;
+        if (!self.next.index.contains(&id)) try self.pending.removed.push(id);
+      }
+      if (!self.next.index.contains(&mainFocus)) return .Ok(false);
+      if (prefix != 0 && !self.next.index.contains(&change.focus)) return .Ok(false);
+      try self.next.entries.reserve(self.next.order.len());
+      clips = 0;
+    } else {
+      seen: usize = 0;
+      if (region != NO_INDEX) {
+        lo = region;
+        hi = self.end(region);
+        start: Visit = { .id = self.entry(region).id, .parent = self.parent(region), .ordinal = self.indexInParent(region) };
+        seen = try self.walk(&change, region, start, lo, hi);
+        if (seen == NO_INDEX) return .Ok(false);
+        count = self.next.order.len();
+        for (i := lo; i < hi; i++) {
+          id := self.entry(i).id;
+          if (self.node(i).clipsChildren()) clips--;
+          if (!self.next.index.contains(&id)) try self.pending.removed.push(id);
+        }
+        for (i: usize = 0; i < count; i++) {
+          v := self.next.order.asSlice()[i];
+          n := v.incoming ? &change.nodes.asSlice()[v.source].node : self.node(v.source);
+          if (n.clipsChildren()) clips++;
+        }
+      }
+      // Nodes outside the region keep their place and only swap payloads.
+      for (i: usize = 0; i < change.nodes.len(); i++) {
+        e := &change.nodes.asSlice()[i];
+        if (self.next.index.contains(&e.id)) continue;
+        old := self.index(e.id);
+        if (old == NO_INDEX || (lo != NO_INDEX && old >= lo && old < hi)) return .Ok(false);
+        seen++;
+        at := self.moved(e.id, lo, hi, count);
+        changed := !self.node(old).equals(&e.node);
+        inherited := self.node(old).isHidden() != e.node.isHidden() || !sameTransform(self.node(old).transform(), e.node.transform());
+        if (self.node(old).clipsChildren()) clips--;
+        if (e.node.clipsChildren()) clips++;
+        if (changed) try self.marks.push({ at, e.id });
+        if (inherited) try self.dirty.push(at);
+      }
+      if (seen != change.nodes.len()) return .Ok(false);
+      if (self.moved(mainFocus, lo, hi, count) == NO_INDEX) return .Ok(false);
+      if (prefix != 0 && self.moved(change.focus, lo, hi, count) == NO_INDEX) return .Ok(false);
+      try self.next.entries.reserve(count);
+      if (lo != NO_INDEX && count > hi - lo) {
+        try self.current.entries.reserve(count - (hi - lo));
+        try self.current.order.reserve(count - (hi - lo));
+      }
+      try self.current.index.reserve(self.pending.added.len());
+    }
+    sortBy<Mark>(self.marks.asMutSlice(), byIndex);
+    try self.pending.updated.reserve(self.marks.len() + 2);
+    for (i: usize = 0; i < self.marks.len(); i++) try self.pending.updated.push(self.marks.asSlice()[i].id);
+    if (prefix != 0) try self.graftFocus.reserve(1);
+    name := ByteBuf.new(self.alloc);
+    version := ByteBuf.new(self.alloc);
+    if let .Some(info) = change.tree {
+      name = try ByteBuf.fromStr(self.alloc, info.toolkitName);
+      version = try ByteBuf.fromStr(self.alloc, info.toolkitVersion);
+    }
+
+    // Commit. Nothing below allocates beyond the reservations above.
+    if let .Some(_) = change.tree {
+      self.toolkit = name;
+      self.version = version;
+    }
+    if (full) {
+      for (i: usize = 0; i < self.next.order.len(); i++) {
+        v := self.next.order.asSlice()[i];
+        try self.next.entries.push({ v.id, Node.make(self.alloc, Role.Unknown) });
+        if (v.incoming) swap(&mut self.next.entries.asMutSlice()[i], &mut change.nodes.asMutSlice()[v.source]);
+        else swap(&mut self.next.entries.asMutSlice()[i], &mut self.current.entries.asMutSlice()[v.source]);
+        if (self.next.entries.asSlice()[i].node.clipsChildren()) clips++;
+      }
+      swap(&mut self.next, &mut self.current);
+    } else {
+      if (lo != NO_INDEX) try self.splice(&mut change, lo, hi, count);
+      for (i: usize = 0; i < change.nodes.len(); i++) {
+        id := change.nodes.asSlice()[i].id;
+        if (self.next.index.contains(&id)) continue;
+        at := self.index(id);
+        swap(&mut self.current.entries.asMutSlice()[at].node, &mut change.nodes.asMutSlice()[i].node);
+      }
+      for (i: usize = 0; i < self.dirty.len(); i++) {
+        at := self.dirty.asSlice()[i];
+        self.refresh(at);
+      }
+    }
+    self.next.clear();
+    self.clips = clips;
+    self.mainFocus = mainFocus;
+    if (prefix != 0) try self.graftFocus.insert(prefix, change.focus);
+    self.resolveFocus();
+
+    newId := self.entry(self.active).id;
+    self.pending.focusMoved = self.hostFocused && (!hadActive || oldActive != newId);
+    if (self.pending.focusMoved) {
+      self.pending.focusTo = .Some(newId);
+      if (hadActive) {
+        self.pending.focusFrom = .Some(oldActive);
+        both: [2]u64 = { oldActive, newId };
+        for (k: usize = 0; k < 2; k++) {
+          key := both[k];
+          if (self.index(key) == NO_INDEX || (k == 1 && contains(self.pending.added.asSlice(), key))) continue;
+          if (!contains(self.pending.updated.asSlice(), key)) try self.pending.updated.push(key);
+        }
+      }
+    }
+    swap(&mut self.changes, &mut self.pending);
+    return .Ok(true);
+  }
+
+  // Replace the preorder range [lo, hi) with the `count` nodes in `next`,
+  // shifting later nodes without rehashing them.
+  fn splice(self: &mut Self, change: &mut TreeUpdate, lo: usize, hi: usize, count: usize) -> Result<bool, AllocError> {
+    for (i: usize = 0; i < count; i++) {
+      v := self.next.order.asSlice()[i];
+      try self.next.entries.push({ v.id, Node.make(self.alloc, Role.Unknown) });
+      if (v.incoming) swap(&mut self.next.entries.asMutSlice()[i], &mut change.nodes.asMutSlice()[v.source]);
+      else swap(&mut self.next.entries.asMutSlice()[i], &mut self.current.entries.asMutSlice()[v.source]);
+    }
+    for (i: usize = 0; i < self.pending.removed.len(); i++) {
+      id := self.pending.removed.asSlice()[i];
+      _ := self.current.index.remove(&id);
+    }
+    old := hi - lo;
+    total := self.len();
+    if (count != old) {
+      // Shift every later node, then fix parents and ends that pointed past
+      // the region and the ends of the region's ancestors.
+      if (count > old) {
+        grow := count - old;
+        for (k: usize = 0; k < grow; k++) {
+          try self.current.entries.push({ 0, Node.make(self.alloc, Role.Unknown) });
+          last := self.current.order.asSlice()[total - 1];
+          try self.current.order.push(last);
+        }
+        for (j := total; j > hi;) {
+          j--;
+          swapAt<NodeEntry>(self.current.entries.asMutSlice(), j + grow, j);
+          v := self.current.order.asSlice()[j];
+          self.current.order.asMutSlice()[j + grow] = v;
+        }
+      } else {
+        shrink := old - count;
+        for (j := hi; j < total; j++) {
+          swapAt<NodeEntry>(self.current.entries.asMutSlice(), j - shrink, j);
+          v := self.current.order.asSlice()[j];
+          self.current.order.asMutSlice()[j - shrink] = v;
+        }
+      }
+      tail := lo + count;
+      after := total - hi;
+      for (j := tail; j < tail + after; j++) {
+        v := &mut self.current.order.asMutSlice()[j];
+        v.end = v.end - hi + tail;
+        if (v.parent != NO_INDEX && v.parent >= hi) v.parent = v.parent - hi + tail;
+      }
+      for (p := self.parent(lo); p != NO_INDEX; p = self.parent(p)) {
+        v := &mut self.current.order.asMutSlice()[p];
+        v.end = v.end - hi + tail;
+      }
+      for (s: usize = 0; s < self.current.index.slotCount(); s++) {
+        if (!self.current.index.slotOccupied(s)) continue;
+        v := self.current.index.slotValMut(s);
+        if (*v >= hi) *v = *v - hi + tail;
+      }
+    }
+    for (i: usize = 0; i < count; i++) {
+      swap(&mut self.current.entries.asMutSlice()[lo + i], &mut self.next.entries.asMutSlice()[i]);
+      self.current.order.asMutSlice()[lo + i] = self.next.order.asSlice()[i];
+      id := self.next.order.asSlice()[i].id;
+      match self.current.index.getMut(&id) {
+        .Some(v) => { *v = lo + i; },
+        .None => { try self.current.index.insert(id, lo + i); },
+      };
+    }
+    if (count < old) {
+      self.current.entries.truncate(total - (old - count));
+      self.current.order.truncate(total - (old - count));
+    }
+    return .Ok(true);
+  }
 }
 
-pub interface NodeFilter {
-  fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult;
-}
-
-pub struct CommonFilter {}
 impl NodeFilter for CommonFilter {
   fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult { return tree.filter(index); }
 }
+impl NodeFilter for CommonFilterWithRootException {
+  fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult { return tree.filterWithRoot(index); }
+}
+impl NodeFilter for BaseFilter {
+  fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult { return tree.filterWithoutParentChecks(index); }
+}
+impl NodeFilter for TextRunFilter {
+  fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult {
+    if (index == self.root || tree.node(index).accessRole() == Role.TextRun) return .Include;
+    return .ExcludeNode;
+  }
+}
+impl NodeFilter for DescendantLabelFilter {
+  fn filter(self: &Self, tree: &Tree, index: usize) -> FilterResult {
+    r := tree.node(index).accessRole();
+    if (r == Role.Label || r == Role.Image) return .Include;
+    if (r == Role.GenericContainer) return .ExcludeNode;
+    return .ExcludeSubtree;
+  }
+}
 
-// Half-open preorder interval over exposed children. Skipping entire
-// subtrees makes a forward traversal linear with no auxiliary allocation.
-pub struct Cursor { lo: usize, hi: usize }
 impl Cursor {
   pub fn children(tree: &Tree, i: usize) -> Self {
     cursor: Self = { i+1,tree.end(i) };
