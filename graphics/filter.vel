@@ -1,8 +1,9 @@
 // SVG filter primitives on premultiplied images. The caller supplies both
 // the destination and reusable line storage. Pixels outside the image are clear.
 import graphics.color { premultiply, unpremultiply, over, Operator }
-import graphics.blend { Blend, blend }
+import graphics.blend { Blend }
 import graphics.math as m
+import graphics.filter_blend as fb
 import std.num { f64IsFinite }
 import std.math as math
 
@@ -113,7 +114,7 @@ pub fn blendWithin(width: usize, out: &mut [u32], src: &[u32], backdrop: &[u32],
   for (y := r.y0; y < r.y1; y++) {
     for (x := r.x0; x < r.x1; x++) {
       i := y * width + x;
-      out[i] = blend(src[i], backdrop[i], mode, compose);
+      out[i] = compose ? fb.composed(src[i], backdrop[i], mode) : fb.mixed(src[i], backdrop[i], mode);
     }
   }
   return true;
@@ -573,8 +574,16 @@ pub fn gaussianBlurFrom(width: usize, out: &mut [u32], src: &[u32], scratch: &mu
   return copyWithin(width, out, src, region) && gaussianBlurWithin(width, out, scratch, horizontal, vertical, region);
 }
 
-// Line storage that suffices for every primitive on a canvas of this size.
-pub fn scratchWords(width: usize, height: usize) -> usize { return width > height ? width : height; }
+// Columns filtered together by the vertical passes.
+const STRIP: usize = 16;
+
+// Scratch that lets every primitive on a canvas of this size take its
+// fastest path. Blur and morphology also accept a single line, the larger
+// of the region's width and height, and then work one line at a time.
+pub fn scratchWords(width: usize, height: usize) -> usize {
+  rows := 6 * STRIP * height;
+  return 6 * width > rows ? 6 * width : rows;
+}
 
 pub enum Morphology : u8 { Erode, Dilate }
 
@@ -592,7 +601,120 @@ fn extreme(a: u32, b: u32, op: Morphology) -> u32 {
   return b ^ (differing & mask);
 }
 
-// After each pass the window contains every sample within 'reach' of the
+// The bytes of a word buffer, for loops that compare each channel on its
+// own. Optimized builds turn these into packed byte minimum and maximum.
+fn bytesOf(words: &mut [u32]) -> &mut [u8] {
+  if (words.len == 0) {
+    empty: []u8 = { .ptr = unsafe { @cast<*u8>(words.ptr) }, .len = 0 };
+    return empty;
+  }
+  p := unsafe { @cast<*u8>(&mut words[0]) };
+  view: []u8 = { .ptr = p, .len = words.len * 4 };
+  return view;
+}
+
+// Byte-wise extremes through raw pointers. Callers check the ranges once
+// and never let d overlap x or y, so optimized builds can use packed byte
+// minimum and maximum. In place, a run read a few bytes ahead would keep
+// the loop scalar, which is why both passes widen between two buffers.
+unsafe fn extremeRaw(d: *u8, x: *u8, y: *u8, n: usize, op: Morphology) {
+  if (op == Morphology.Dilate) {
+    for (i: usize = 0; i < n; i++) {
+      p := *(x + i);
+      q := *(y + i);
+      *(d + i) = p > q ? p : q;
+    }
+  } else {
+    for (i: usize = 0; i < n; i++) {
+      p := *(x + i);
+      q := *(y + i);
+      *(d + i) = p < q ? p : q;
+    }
+  }
+}
+
+unsafe fn copyRaw(d: *u8, x: *u8, n: usize) {
+  for (i: usize = 0; i < n; i++) *(d + i) = *(x + i);
+}
+
+// dst[to + i] = the extreme of src[a + i] and src[b + i] for i < n bytes.
+fn combineRuns(dst: &mut [u8], to: usize, src: &[u8], a: usize, b: usize, n: usize, op: Morphology) {
+  if (to + n > dst.len || a + n > src.len || b + n > src.len) return;
+  unsafe { extremeRaw(dst.ptr + to, src.ptr + a, src.ptr + b, n, op); }
+}
+
+// Each axis copies its lines into a buffer padded with transparent
+// elements on both sides, which is what both operators see past the
+// region, widens every element to a power-of-two run and takes the extreme
+// of two overlapping runs per output. Columns go sixteen at a time. A
+// radius beyond the line sees the whole line and the padding either way.
+fn morphFast(width: usize, pixels: &mut [u32], scratch: &mut [u32], r: Region, rx: usize, ry: usize, op: Morphology) {
+  w := r.x1 - r.x0;
+  h := r.y1 - r.y0;
+  out := bytesOf(pixels);
+  buf := bytesOf(scratch);
+  padX := rx < w ? rx : w;
+  windowX := 2 * padX + 1;
+  line := (w + 2 * padX) * 4;
+  count := w + windowX - 1;
+  for (y := r.y0; y < r.y1; y++) {
+    row := y * width + r.x0;
+    for (i: usize = 0; i < padX * 4; i++) {
+      buf[i] = 0;
+      buf[(padX + w) * 4 + i] = 0;
+    }
+    if (row * 4 + w * 4 <= out.len && (padX + w) * 4 <= buf.len) {
+      unsafe { copyRaw(buf.ptr + padX * 4, out.ptr + row * 4, w * 4); }
+    }
+    from: usize = 0;
+    to := line;
+    span: usize = 1;
+    while (span * 2 <= windowX && span < count) {
+      shift := span * 4;
+      n := count * 4 - shift;
+      unsafe { extremeRaw(buf.ptr + to, buf.ptr + from, buf.ptr + from + shift, n, op); }
+      t := from;
+      from = to;
+      to = t;
+      span *= 2;
+    }
+    combineRuns(out, row * 4, buf, from, from + (windowX - span) * 4, w * 4, op);
+  }
+  padY := ry < h ? ry : h;
+  windowY := 2 * padY + 1;
+  for (x: usize = 0; x < w; x += STRIP) {
+    unit := x + STRIP < w ? STRIP : w - x;
+    for (i: usize = 0; i < padY * unit * 4; i++) {
+      buf[i] = 0;
+      buf[(padY + h) * unit * 4 + i] = 0;
+    }
+    for (y: usize = 0; y < h; y++) {
+      from := ((r.y0 + y) * width + r.x0 + x) * 4;
+      to := (padY + y) * unit * 4;
+      if (from + unit * 4 <= out.len && to + unit * 4 <= buf.len) {
+        unsafe { copyRaw(buf.ptr + to, out.ptr + from, unit * 4); }
+      }
+    }
+    from: usize = 0;
+    to := (h + 2 * padY) * unit * 4;
+    count := h + windowY - 1;
+    span: usize = 1;
+    while (span * 2 <= windowY && span < count) {
+      shift := span * unit * 4;
+      n := count * unit * 4 - shift;
+      unsafe { extremeRaw(buf.ptr + to, buf.ptr + from, buf.ptr + from + shift, n, op); }
+      t := from;
+      from = to;
+      to = t;
+      span *= 2;
+    }
+    for (y: usize = 0; y < h; y++) {
+      combineRuns(out, ((r.y0 + y) * width + r.x0 + x) * 4, buf, from + y * unit * 4, from + (y + windowY - span) * unit * 4, unit * 4, op);
+    }
+  }
+}
+
+// The single-line fallback. After each pass the window contains every sample within 'reach' of the
 // center. Widen it by combining three overlapping windows. A shift <= reach+1
 // keeps the center window in contact with both sides even at image edges.
 fn morphAxis(pixels: &mut [u32], scratch: &mut [u32], line: Line, lines: usize, gap: usize, radius: usize, op: Morphology) {
@@ -624,6 +746,10 @@ pub fn morphologyWithin(width: usize, pixels: &mut [u32], scratch: &mut [u32],
   if (!skip && (scratch.len < w || scratch.len < h)) return false;
   clearOutside(width, pixels, r);
   if (skip) return true;
+  if (scratch.len >= 6 * w && scratch.len >= 6 * STRIP * h) {
+    morphFast(width, pixels, scratch, r, rx, ry, op);
+    return true;
+  }
   row: Line = { r.y0 * width + r.x0, 1, w };
   column: Line = { row.first, width, h };
   morphAxis(pixels, scratch, row, h, width, rx, op);
