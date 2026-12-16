@@ -1,6 +1,10 @@
-# GPU resource storage
+# GPU devices and resource storage
 
-Use `storage = { path = "../vel-modules/gfx_gpu" }` under `[dependencies]`. The [package consumer](../gfx/example/src/storage_checks.vel) exercises both upstream generation tests on CPU. Device and queue operations live in the [WebGPU bindings](../gpu/webgpu/).
+Use `storage = { path = "../vel-modules/gfx_gpu" }` under `[dependencies]`. The [package consumer](../gfx/example/src/storage_checks.vel) exercises both upstream generation tests on CPU. The device layer sits on the [WebGPU bindings](../gpu/webgpu/).
+
+* `GfxDevice.create(alloc, dawnPath, backend)` loads Dawn and requests a device, with strict shader math where the adapter offers it. Hosts that cannot block call `GfxDeviceInit.start`, `poll` until it reports true, then `finish`. `isLost` and `lostReason` report only unexpected loss, not `destroy()`. `recreate()` replaces the device and increments `generation`, so handles stamped with an older generation fail with `StaleDeviceResource`. `checkErrors`, `pushValidationScope` and `popValidationScope` surface WebGPU errors as `GfxError`.
+* [Pipeline helpers](pipeline_cache.vel) compile shaders and create render and compute pipelines either directly or as pollable requests.
+* `writeTexture2d` and `writeTexture2dMip` upload pixels with aligned rows. `readbackRgba8` and `readbackRgba16f` wait for the queue. `startReadback` submits the copy and returns a `ReadbackOp` to poll before `finishRgba8` or `finishRgba16f`.
 
 * `SlotMap<T>` owns its entries. Keep the complete `Handle`, including its generation. `remove` moves the value back to the caller and links the free slot without allocating. The next insertion reuses the most recent hole. `clear` drops live entries and advances the generation so old handles stay stale. Generation values are finite and can wrap after 2³² − 1 increments.
 * `StagingSlab` starts empty and grows geometrically from 4 KiB. Check `generation()` after growth and discard old native pointers when it changes. WebAssembly hosts must also refresh views whenever their memory buffer changes. Rust-style slices borrow the slab for ordinary Vel calls.
