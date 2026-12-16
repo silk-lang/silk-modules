@@ -17,6 +17,8 @@ from struct import pack
 import subprocess
 import tempfile
 
+import wide_axes
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / 'expected.sha256'
@@ -578,6 +580,10 @@ def compare(args, temp):
         if args.all_source:
             cases = itertools.chain(phase2_fixtures(args.all_source),model_fixtures(args.all_source))
             verify_suite('complete source','--all',cases,'all-source.sha256')
+        for name, data in wide_axes.fonts():
+            if (ROOT/'fonts/fixtures/axes'/name).read_bytes() != data:
+                raise ValueError(f'fonts/fixtures/axes/{name} differs from wide_axes.py')
+        verify_suite('wide axis','--all',wide_axes.fonts(),'wide.sha256')
         if args.all_only:
             return
     if not args.cff_only and not args.model_only:
