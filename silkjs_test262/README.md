@@ -42,7 +42,7 @@ for backend in direct llvm; do
 done
 ```
 
-The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Native methods expose configurable, non-enumerable `length` and `name` fields. Some prototype methods still share native dispatch names across types. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, agents and created realms. HTMLDDA and `AbstractModuleSource` are not provided.
+The 112 scenarios cover runner behavior including harness order, deliberate errors, JSON and module resolution, async completion, report contents, allocation growth and worker isolation. Native methods expose configurable, non-enumerable `length` and `name` fields. Some prototype methods still share native dispatch names across types. The runner resolves literal dynamic imports from its preloaded graph. Harness sources share a script unit and publish their declarations to the global object. The host provides script evaluation, buffer detachment, code point ranges, collection at a VM turn boundary, agents, created realms and `IsHTMLDDA`. `$262.IsHTMLDDA` is a function marked with the engine's HTMLDDA flag that returns null. `AbstractModuleSource` is not provided.
 
 Each realm has the engine's Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry and native Atomics. A variant may run 4,000,000,000 VM steps before it fails with `VM execution limit exceeded`.
 
