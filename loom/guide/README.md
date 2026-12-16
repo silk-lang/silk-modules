@@ -121,9 +121,10 @@ previous and next cards within a guide, the home page and the page for a
 missing address (`404.html`). It uses the original fonts and colors.
 Following a link to another page swaps the page below the top bar, keeps
 the browser history and falls back to a normal load on any failure.
-The original draws each demo inline with Silk UI on a WebGPU canvas and
-loads it through JSPI; here each demo is a Loom guest in a frame, so its
-own fonts and spacing can differ from the original.
+The original mounts each `::demo` inline in the page's DOM, and puts the
+window examples that replace screenshots on a WebGPU canvas in a frame
+when the browser has an adapter. Here each demo is a Loom DOM guest in a
+frame, so its own fonts and spacing can differ from the original.
 
 ## Native
 
