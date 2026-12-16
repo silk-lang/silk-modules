@@ -37,6 +37,8 @@ import atomics
 import native_protocol { NativeFrame, NativeResult, NativeProtocol, constructorProtocol }
 import shared_memory as shared
 import date
+import time_zone as zones
+import calendar as calendars
 import date_parse
 import std.mem.ops { replace, take }
 import big as integers
@@ -505,6 +507,8 @@ fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize,
 
 fn start(vm: &mut VM) -> Result<Value, AllocError>;
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>;
+fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
+fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
 impl VM {
   // Embedders can replay deterministic streams. Otherwise Math.random
   // obtains an independent seed from the host at the first call.
@@ -4293,6 +4297,10 @@ fn start(vm: &mut VM) -> Result<Value, AllocError> {
   }
   intlKey := try vm.string("Intl");
   try intrinsicField(vm,obj,intlKey,item(.Native,intlKey.id),HIDDEN);
+  // The Temporal prelude takes this hook and deletes it.
+  temporalKey := try vm.string("__temporal");
+  temporalHook := try vm.program.strings.intern("Temporal.native");
+  try intrinsicField(vm,obj,temporalKey,item(.Native,temporalHook),HIDDEN);
   dateKey := try vm.string("Date");
   try intrinsicField(vm,obj,dateKey,item(.Native,dateKey.id),HIDDEN);
   keyAtomic := try vm.string("Atomics");
@@ -11979,6 +11987,10 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  if (label.len==15 && eq(label,"Temporal.native")) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    return temporalNative(vm,args,argc);
+  }
   if (label.len==13 && eq(label,"Array.species")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return .Ok(receiver);
@@ -15575,4 +15587,187 @@ impl VM {
     if (i<fields.len) return !fields[i].has(HIDDEN);
     return key.tag!=.String || !self.name(key,"length");
   }
+}
+
+// Time zone services for the Temporal prelude: __temporal(op, ...).
+fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError> {
+  op := vm.asText(vm.arg(args,argc,0));
+  first := vm.arg(args,argc,1);
+  second := vm.arg(args,argc,2);
+  if (eq(op,"find")) {
+    if (first.tag != .String) return .Ok(number(-1.0));
+    return .Ok(number(@cast<f64>(zones.find(vm.asText(first)))));
+  }
+  if (eq(op,"name") || eq(op,"zoneOf")) {
+    if (first.tag != .Number || !(first.number >= 0.0) || first.number >= @cast<f64>(zones.nameCount())) return .Ok(undefined());
+    index := @cast<usize>(first.number);
+    if (eq(op,"zoneOf")) return .Ok(number(@cast<f64>(zones.zoneOf(index))));
+    return vm.string(zones.name(index));
+  }
+  if (eq(op,"offset") || eq(op,"next") || eq(op,"previous")) {
+    if (first.tag != .Number || second.tag != .Number || !(first.number >= 0.0) || !f64IsFinite(second.number)) return .Ok(undefined());
+    zone := @cast<usize>(first.number);
+    seconds := @cast<i64>(second.number);
+    if (eq(op,"offset")) return .Ok(number(@cast<f64>(zones.offsetAt(zone,seconds))));
+    found := eq(op,"next") ? zones.nextTransition(zone,seconds) : zones.previousTransition(zone,seconds);
+    if (found == zones.NO_TRANSITION) return .Ok(item(.Null,0));
+    return .Ok(number(@cast<f64>(found)));
+  }
+  if (eq(op,"zones")) {
+    out := ByteBuf.new(vm.a);
+    for (i: usize = 0; i < zones.zoneCount(); i++) {
+      if (i != 0) try out.push(10);
+      try out.pushStr(zones.name(i));
+    }
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"local")) {
+    out := ByteBuf.new(vm.a);
+    try zones.localZone(&mut out, date.minutesEastNow());
+    return vm.string(out.asStr());
+  }
+  if (op.len > 3 && op[0] == 99 && op[1] == 97 && op[2] == 108) return calendarNative(vm,args,argc);
+  if (eq(op,"now")) {
+    ns := date.nowNanoseconds();
+    words: [1]u64 = { @cast<u64>(ns < 0 ? -ns : ns) };
+    return vm.bigIntWords(ns < 0, words);
+  }
+  return .Ok(undefined());
+}
+
+fn calendarInteger(v: Value) -> i64 {
+  if (v.tag != .Number || !f64IsFinite(v.number)) return 0;
+  if (v.number > 1e15) return 1000000000000000;
+  if (v.number < -1e15) return -1000000000000000;
+  return @cast<i64>(v.number);
+}
+
+fn calendarFailure(vm: &mut VM, status: i32) -> Result<Value, AllocError> {
+  return vm.string(status == calendars.NO_SUCH_MONTH ? "month" : status == calendars.NO_SUCH_DAY ? "day" : "range");
+}
+
+fn pushInteger(out: &mut ByteBuf, n: i64) -> Result<bool, AllocError> {
+  if (n < 0) try out.push(45);
+  v: u64 = @cast<u64>(n < 0 ? -n : n);
+  digits: [20]u8 = {};
+  count: usize = 0;
+  while (true) {
+    digits[count] = @cast<u8>(48 + v % 10);
+    count++;
+    v /= 10;
+    if (v == 0) break;
+  }
+  while (count > 0) {
+    count--;
+    try out.push(digits[count]);
+  }
+  return .Ok(true);
+}
+
+// Calendar services for the Temporal prelude: __temporal('cal...', ...).
+// Dates are days from 1970-01-01. A failure answers "range", "month" or
+// "day"; a date answers its epoch day.
+fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError> {
+  op := vm.asText(vm.arg(args,argc,0));
+  if (eq(op,"calendar")) {
+    first := vm.arg(args,argc,1);
+    if (first.tag != .String) return .Ok(number(-1.0));
+    return .Ok(number(@cast<f64>(calendars.named(vm.asText(first)))));
+  }
+  if (eq(op,"calendarEra")) {
+    first := vm.arg(args,argc,1);
+    if (first.tag != .String) return .Ok(number(-1.0));
+    return .Ok(number(@cast<f64>(calendars.eraNamed(vm.asText(first)))));
+  }
+  kindValue := calendarInteger(vm.arg(args,argc,1));
+  if (kindValue < 0 || kindValue >= @cast<i64>(calendars.COUNT)) return .Ok(undefined());
+  kind := @cast<i32>(kindValue);
+  a := calendarInteger(vm.arg(args,argc,2));
+  b := calendarInteger(vm.arg(args,argc,3));
+  c := calendarInteger(vm.arg(args,argc,4));
+  d := calendarInteger(vm.arg(args,argc,5));
+  e := calendarInteger(vm.arg(args,argc,6));
+  if (eq(op,"calDate")) {
+    // Fields of the date on epoch day `a`: year, month, code number, leap
+    // flag, day, era index, era year, day of year, days in month, days in
+    // year, months in year and leap-year flag, separated by commas.
+    date := calendars.of(kind,a);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    code := calendars.codeOf(kind,date.year,date.month);
+    era := calendars.eraOf(kind,date);
+    out := ByteBuf.new(vm.a);
+    try pushInteger(&mut out,date.year); try out.push(44);
+    try pushInteger(&mut out,date.month); try out.push(44);
+    try pushInteger(&mut out,code.number); try out.push(44);
+    try out.push(code.leap ? 49 : 48); try out.push(44);
+    try pushInteger(&mut out,date.day); try out.push(44);
+    try pushInteger(&mut out,@cast<i64>(era)); try out.push(44);
+    try pushInteger(&mut out,era < 0 ? 0 : calendars.eraYearOf(kind,era,date)); try out.push(44);
+    try pushInteger(&mut out,calendars.dayOfYear(kind,date)); try out.push(44);
+    try pushInteger(&mut out,calendars.monthLength(kind,date.year,date.month)); try out.push(44);
+    try pushInteger(&mut out,calendars.yearLength(kind,date.year)); try out.push(44);
+    try pushInteger(&mut out,calendars.monthsIn(kind,date.year)); try out.push(44);
+    try out.push(calendars.inLeapYear(kind,date.year) ? 49 : 48);
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"calFromFields")) {
+    // Year a, month b, day c, constrain d.
+    date := calendars.fromFields(kind,a,b,c,d != 0);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    return .Ok(number(@cast<f64>(date.epochDay)));
+  }
+  if (eq(op,"calFromCode")) {
+    // Year a, code number b, leap c, day d, constrain e.
+    code: calendars.Code = { b, c != 0 };
+    date := calendars.fromCode(kind,a,code,d,e != 0);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    return .Ok(number(@cast<f64>(date.epochDay)));
+  }
+  if (eq(op,"calAdd")) {
+    // Epoch day a plus b years, c months and d days, constrain e.
+    start := calendars.of(kind,a);
+    if (start.status != calendars.OK) return calendarFailure(vm,start.status);
+    date := calendars.add(kind,start,b,c,d,e != 0);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    return .Ok(number(@cast<f64>(date.epochDay)));
+  }
+  if (eq(op,"calUntil")) {
+    // From epoch day a to b with largest unit c: "years,months,weeks,days".
+    one := calendars.of(kind,a);
+    two := calendars.of(kind,b);
+    if (one.status != calendars.OK || two.status != calendars.OK) return calendarFailure(vm,calendars.OUT_OF_RANGE);
+    p := calendars.until(kind,one,two,@cast<i32>(c));
+    out := ByteBuf.new(vm.a);
+    try pushInteger(&mut out,p.years); try out.push(44);
+    try pushInteger(&mut out,p.months); try out.push(44);
+    try pushInteger(&mut out,p.weeks); try out.push(44);
+    try pushInteger(&mut out,p.days);
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"calMonthDay")) {
+    // Code number a, leap b, day c, constrain d.
+    code: calendars.Code = { a, b != 0 };
+    found: i64 = 0;
+    if (!calendars.monthDayReference(kind,code,c,d != 0,&mut found)) return .Ok(undefined());
+    return .Ok(number(@cast<f64>(found)));
+  }
+  if (eq(op,"calYearOfEra")) {
+    // Era index a, era year b.
+    year: i64 = 0;
+    if (a < 0 || !calendars.yearOfEra(kind,@cast<i32>(a),b,&mut year)) return .Ok(undefined());
+    return .Ok(number(@cast<f64>(year)));
+  }
+  if (eq(op,"calYear")) {
+    // Months in year a, or undefined outside the calendar's years.
+    if (!calendars.hasYear(kind,a)) return .Ok(undefined());
+    return .Ok(number(@cast<f64>(calendars.monthsIn(kind,a))));
+  }
+  if (eq(op,"calMonth")) {
+    // Ordinal of code number b, leap c in year a, or 0.
+    if (!calendars.hasYear(kind,a)) return .Ok(undefined());
+    code: calendars.Code = { b, c != 0 };
+    if (!calendars.validCode(kind,code)) return .Ok(number(0.0));
+    return .Ok(number(@cast<f64>(calendars.monthOf(kind,a,code))));
+  }
+  return .Ok(undefined());
 }
