@@ -6,7 +6,7 @@ import std.collections.vec { Vec }
 import std.encoding.endian { readU32Le }
 import std.num { bswap32, f32ToBits, f32IsFinite, f64IsFinite }
 import webgpu { GpuError }
-import modules { color }
+import modules { color, graphics }
 
 pub const RUN_BYTES: usize = 24;
 pub const COMMAND_BYTES: usize = 16;
@@ -296,6 +296,18 @@ fn paintMatrix(values: &[f64], out: &mut [u32], forceProjective: bool) -> Result
   return .Ok(projective);
 }
 
+// Words 4..9 hold the affine part and 16..18 the projective denominator.
+fn vectorMatrix(projective: bool, h: &graphics.Homography, t: graphics.Transform, out: &mut [u32]) -> Result<bool,GpuError> {
+  m: [9]f32 = { @cast<f32>(t.xx),@cast<f32>(t.yx),@cast<f32>(t.xy),@cast<f32>(t.yy),@cast<f32>(t.dx),@cast<f32>(t.dy),0,0,1 };
+  if (projective) {
+    packed := match graphics.packInverseHomography(h) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidRange); } };
+    m = packed.values;
+  }
+  for (i: usize = 0; i < 6; i++) out[4+i] = f32ToBits(m[i]);
+  if (projective) for (i: usize = 6; i < 9; i++) out[10+i] = f32ToBits(m[i]);
+  return .Ok(projective);
+}
+
 fn bytes<'a>(words: &'a Vec<u32>) -> &'a [u8] {
   unsafe {
     result: &'a [u8] = { .ptr = @cast<*const u8>(words.asSlice().ptr), .len = words.len()*4 };
@@ -442,6 +454,99 @@ impl Scene {
     n: usize = proj ? 19 : 16;
     count: usize = gradient.tangent ? 1025 : 1024;
     return self.record(coverage,opacity,data[..n],gradient.ramp[..count]);
+  }
+
+  // Entry points for graphics vector types, as in scene.silk: coverage
+  // from graphics.Rasterizer and paints that graphics.fill draws on the CPU.
+  fn recordVector(self: &mut Self, cov: &graphics.Coverage, opacity: u8, data: &[u32],
+      ramp: &[u8], texels: &[u32]) -> Result<bool,GpuError> {
+    strips := cov.strips();
+    fills := cov.fills();
+    alphas := cov.alphas();
+    extra := ramp.len/4+texels.len;
+    if (cov.width() != self.w || cov.height() != self.h || ramp.len%4 != 0 || alphas.len%4 != 0 ||
+        self.ramp.len()+extra > 0xffffffffu32 || self.alpha.len()+alphas.len/4 > 0xffffffffu32 ||
+        self.paint.len()+data.len > 0xffffffffu32) return .Err(.InvalidRange);
+    try allocated(self.paint.reserve(data.len));
+    try allocated(self.ramp.reserve(extra));
+    if (opacity != 0) {
+      try allocated(self.run.reserve((strips.len+fills.len)*6));
+      try allocated(self.alpha.reserve(alphas.len/4));
+    }
+    base := @cast<u32>(self.paint.len());
+    try allocated(self.paint.pushSlice(data));
+    start := self.ramp.len();
+    try allocated(self.ramp.pushRepeated(0,extra));
+    dst := self.ramp.asMutSlice();
+    for (i: usize = 0; i < ramp.len; i += 4) dst[start+i/4] = readU32Le(ramp,i);
+    start += ramp.len/4;
+    for (i: usize = 0; i < texels.len; i++) dst[start+i] = bswap32(texels[i]);
+    if (opacity == 0) return .Ok(false);
+    for (i: usize = 0; i < fills.len; i++) {
+      f := fills[i];
+      run: [6]u32 = { f.x,f.y,f.width,SOLID_RUN,base,opacity };
+      try allocated(self.run.pushSlice(run));
+    }
+    offset := self.alpha.len();
+    try allocated(self.alpha.pushRepeated(0,alphas.len/4));
+    words := self.alpha.asMutSlice();
+    for (i: usize = 0; i < alphas.len; i += 4) words[offset+i/4] = readU32Le(alphas,i);
+    for (i: usize = 0; i < strips.len; i++) {
+      s := strips[i];
+      run: [6]u32 = { s.x,s.y,s.width,@cast<u32>(offset)+s.alphaOffset/BAND,base,opacity };
+      try allocated(self.run.pushSlice(run));
+    }
+    return .Ok(true);
+  }
+
+  // Straight 0xRRGGBBAA, like Pixmap.fillCoverage or graphics.fill with a Solid.
+  pub fn fillCoverage(self: &mut Self, coverage: &graphics.Coverage, rgba: u32, opacity: u8) -> Result<bool,GpuError> {
+    data: [16]u32 = {};
+    data[1] = bswap32(color.premultiply(rgba));
+    none: &[u8] = {};
+    return self.recordVector(coverage,opacity,data,none,data[..0]);
+  }
+
+  // An unpaintable gradient draws nothing. A projective inverse outside the
+  // f32 shader contract fails before any paint, ramp or run is appended.
+  pub fn fillVectorGradient(self: &mut Self, coverage: &graphics.Coverage, gradient: &graphics.Gradient,
+      opacity: u8) -> Result<bool,GpuError> {
+    if (!gradient.isPaintable()) return .Ok(false);
+    proj := gradient.isProjective();
+    data: [19]u32 = {};
+    try vectorMatrix(proj,&gradient.inverseHomography(),gradient.inverseTransform(),data);
+    shape := gradient.geometry();
+    g: [6]f64 = { shape.x0,shape.y0,shape.r0,shape.x1,shape.y1,shape.r1 };
+    for (i: usize = 0; i < 6; i++) {
+      v := @cast<f32>(g[i]);
+      if (proj && (!f32IsFinite(v) || (g[i] != 0 && abs(v) < 1.17549435e-38))) return .Err(.InvalidRange);
+      data[10+i] = f32ToBits(v);
+    }
+    data[0] = (gradient.isRadial() ? 2 : 1)+(proj ? 3 : 0);
+    data[1] = @cast<u32>(self.ramp.len());
+    data[2] = gradient.spreadMode();
+    data[3] = gradient.isSingle() ? 1 : (gradient.hasTangentLimit() ? 2 : 0);
+    n: usize = proj ? 19 : 16;
+    return self.recordVector(coverage,opacity,data[..n],gradient.rampBytes(),data[..0]);
+  }
+
+  // An unpaintable pattern draws nothing. Pattern pixels are premultiplied
+  // 0xRRGGBBAA words and are appended to the ramps.
+  pub fn fillVectorImage(self: &mut Self, coverage: &graphics.Coverage, pattern: &graphics.ImagePattern,
+      opacity: u8) -> Result<bool,GpuError> {
+    if (!pattern.isPaintable()) return .Ok(false);
+    proj := pattern.isProjective();
+    data: [19]u32 = {};
+    try vectorMatrix(proj,&pattern.inverseHomography(),pattern.inverseTransform(),data);
+    data[0] = proj ? 6 : 3;
+    data[1] = @cast<u32>(self.ramp.len());
+    data[2] = pattern.imageWidth();
+    data[3] = pattern.imageHeight();
+    data[10] = pattern.samplingMode();
+    data[11] = pattern.extendMode();
+    n: usize = proj ? 19 : 16;
+    none: &[u8] = {};
+    return self.recordVector(coverage,opacity,data[..n],none,pattern.pixmap());
   }
 
   // Load a pre-recorded scene from the portable Silk little-endian layout.

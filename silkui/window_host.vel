@@ -1,0 +1,307 @@
+// A shared window host for any retained-tree client, adapted from
+// ui-tree-window's host.silk (runWindow, runBench) at f87d615.
+//
+// The client creates nodes in `start`, hears records and root events in
+// `pump`, advances its timers in `tick` and paints a laid-out root in
+// `paint`. The host owns the windows, input translation, frame scheduling and
+// presentation. The first root shows in the window the host opens. Every
+// other root gets a window of its own through RootWindows.
+import silkui { NONE }
+import silkui.roots { Roots, RootSupport, FIRST_ROOT }
+import silkui.root_windows { RootWindows, WindowSystem }
+import silkui.host { translate, editMenuEvent }
+import silkui.runtime { Input, Point }
+import window as win { Event, WindowOptions, HeadlessPlatform, X11Platform, Size }
+import layout
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.time { Instant }
+import std.thread { sleepMs }
+import std.env
+import std.fmt
+import std.io
+
+pub interface WindowClient {
+  // Create the client's nodes and open its roots. Called once, after the
+  // first window opens and before the first frame.
+  fn start(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError>;
+  // Deliver queued records and root events, reconcile nodes, then clear the
+  // queues the client read. True asks for a frame of every open root.
+  fn pump(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError>;
+  // Advance timers to `time`, host seconds. True asks for a frame.
+  fn tick(self: &mut Self, roots: &mut Roots, time: f64) -> Result<bool, AllocError>;
+  // Paint root `root`, laid out for this frame, into tightly packed
+  // premultiplied 0xRRGGBBAA pixels. False skips presenting the frame.
+  fn paint(self: &mut Self, roots: &Roots, root: u32, width: usize, height: usize, pixels: &mut [u32])
+    -> Result<bool, AllocError>;
+  // The first window was asked to close. False keeps it open.
+  fn closing(self: &mut Self, roots: &mut Roots) -> bool;
+  // True ends the loop without asking `closing`.
+  fn quitting(self: &Self) -> bool;
+}
+
+pub struct HostOptions {
+  pub title: str,
+  pub width: f64,
+  pub height: f64,
+  // How many roots the host shows, including the first.
+  pub roots: u32,
+  // End when no event is queued, for a headless platform.
+  pub idleExit: bool,
+}
+
+impl HostOptions {
+  pub fn make(title: str, width: f64, height: f64) -> Self {
+    o: HostOptions = { .title = title, .width = width, .height = height, .roots = 0xffffffff };
+    return o;
+  }
+}
+
+pub struct HostStats {
+  pub frames: u64,
+  pub presented: u64,
+  pub events: u64,
+  pub windows: usize,
+}
+
+fn isClose(event: &Event) -> bool {
+  return match event { .CloseRequested(_) => true, _ => false };
+}
+
+fn extent(value: f64) -> usize {
+  if (!(value > 0)) return 0;
+  if (value > 32767) return 32767;
+  return @cast<usize>(value);
+}
+
+pub owned struct WindowHost {
+  alloc: AllocRef,
+  pub windows: RootWindows,
+  pixels: Vec<u32>,
+  open: Vec<u32>,
+  pub stats: HostStats,
+  pub now: f64,
+}
+
+impl WindowHost {
+  pub fn make(a: AllocRef) -> Self {
+    h: WindowHost = { .alloc = a, .windows = RootWindows.make(a, 0), .pixels = Vec<u32>.new(a),
+      .open = Vec<u32>.new(a), .stats = {} };
+    return h;
+  }
+
+  fn requestAll(self: &mut Self, roots: &Roots, platform: &mut dyn WindowSystem, all: bool) -> Result<bool, AllocError> {
+    self.open.clear();
+    count := roots.openRoots(self.open.asMutSlice());
+    try self.open.pushRepeated(0, count);
+    _ := roots.openRoots(self.open.asMutSlice());
+    for (i: usize = 0; i < self.open.len(); i++) {
+      root := self.open.asSlice()[i];
+      if (!all && !roots.needsFrameOf(root)) continue;
+      window := self.windows.windowOf(root);
+      if (window != 0) platform.requestRootFrame(window);
+    }
+    return .Ok(true);
+  }
+
+  // Lay out, paint and present the root a window shows.
+  fn frame(self: &mut Self, client: &mut dyn WindowClient, roots: &mut Roots, platform: &mut dyn WindowSystem,
+      scratch: &mut [layout.Node], window: u32, time: f64) -> Result<bool, AllocError> {
+    root := self.windows.rootOf(window);
+    if (root == NONE || !roots.rootOpen(root)) return .Ok(false);
+    self.now = time;
+    if (try client.tick(roots, time)) try self.requestAll(roots, platform, true);
+    size := platform.rootWindowSize(window);
+    width := extent(size.width);
+    height := extent(size.height);
+    if (!try roots.frameRoot(root, scratch, @cast<f32>(size.width), @cast<f32>(size.height), time)) return .Ok(false);
+    self.stats.frames++;
+    count := width * height;
+    if (self.pixels.len() < count) {
+      self.pixels.clear();
+      try self.pixels.pushRepeated(0, count);
+    }
+    pixels := self.pixels.asMutSlice()[..count];
+    if (count != 0 && try client.paint(roots, root, width, height, pixels) &&
+        platform.presentRootWindow(window, pixels)) self.stats.presented++;
+    if (roots.needsFrameOf(root)) platform.requestRootFrame(window);
+    return .Ok(true);
+  }
+
+  // Handle one platform event. Returns false when the loop should end.
+  pub fn handle(self: &mut Self, client: &mut dyn WindowClient, roots: &mut Roots, platform: &mut dyn WindowSystem,
+      scratch: &mut [layout.Node], event: Event) -> Result<bool, AllocError> {
+    self.stats.events++;
+    main := self.windows.main;
+    event = editMenuEvent(event, main);
+    if let .QuitRequested = &event { if (client.closing(roots)) return .Ok(false); return .Ok(true); }
+    if let .RequestFrame(window, time) = &event {
+      try self.frame(client, roots, platform, scratch, *window, *time);
+      return .Ok(!client.quitting());
+    }
+    root := self.windows.routeOf(&event);
+    try self.windows.report(roots, &event);
+    changed := false;
+    if (root != NONE) {
+      if let .Resized(window, _, _) = &event { platform.requestRootFrame(*window); }
+      // A close request is a root event. Only the first window asks the client.
+      closeMain := match &event { .CloseRequested(w) => *w == main, _ => false };
+      if (!closeMain && !isClose(&event)) match translate(&event, self.now) {
+        .Some(input) => { changed = try roots.dispatchTo(root, input, false); },
+        .None => {},
+      };
+      if (closeMain) {
+        try client.pump(roots);
+        if (client.closing(roots)) return .Ok(false);
+      }
+    }
+    if (try client.pump(roots)) changed = true;
+    if (try self.windows.sync(roots, platform, NONE)) {
+      if (try client.pump(roots)) changed = true;
+    }
+    try self.requestAll(roots, platform, changed);
+    self.stats.windows = self.windows.count();
+    return .Ok(!client.quitting());
+  }
+
+  // Open the first window, start the client and run until it quits, the
+  // first window closes or, with `idleExit`, the queue runs dry.
+  pub fn run(self: &mut Self, client: &mut dyn WindowClient, roots: &mut Roots, platform: &mut dyn WindowSystem,
+      scratch: &mut [layout.Node], options: HostOptions) -> Result<i32, AllocError> {
+    main := match platform.openRootWindow(WindowOptions.make(options.title, options.width, options.height)) {
+      .Some(v)=>v, .None=>{ return .Ok(2); },
+    };
+    self.windows.main = main;
+    roots.support = options.roots <= 1 ? RootSupport.single() : RootSupport.windows(options.roots);
+    try client.start(roots);
+    try self.windows.sync(roots, platform, NONE);
+    size := platform.rootWindowSize(main);
+    try roots.reportRoot(FIRST_ROOT, .Resized(@cast<f32>(size.width), @cast<f32>(size.height)));
+    try client.pump(roots);
+    platform.requestRootFrame(main);
+    code: i32 = 0;
+    while (!client.quitting()) {
+      event := match platform.nextWindowEvent() {
+        .Some(e)=>e,
+        .None=>{
+          if (options.idleExit) break;
+          sleepMs(2);
+          continue;
+        },
+      };
+      if (!try self.handle(client, roots, platform, scratch, event)) break;
+    }
+    self.windows.closeAll(platform);
+    platform.closeRootWindow(main);
+    return .Ok(code);
+  }
+}
+
+// Bench timings, as ui-tree-window's SILK_UI_BENCH run prints them.
+struct FirstFrame { start: f64, layout: f64, paint: f64, nodes: usize }
+struct Window120 { frame: u32, tick: f64, layout: f64, max: f64, paint: f64, passes: u64, nodes: usize }
+
+fn ms(from: u64, to: u64) -> f64 { return @cast<f64>(to - from) / 1000000; }
+
+// Run the client for `frames` frames at 120 per second with no window
+// system, writing one line for the first frame and one for every 120 after
+// it to `out`. With pointerX and pointerY at or above zero the pointer moves
+// there halfway through.
+pub fn bench(a: AllocRef, client: &mut dyn WindowClient, roots: &mut Roots, scratch: &mut [layout.Node],
+    width: usize, height: usize, frames: u32, pointerX: f32, pointerY: f32, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  started := Instant.now().ns;
+  roots.support = RootSupport.single();
+  try client.start(roots);
+  try roots.reportRoot(FIRST_ROOT, .Resized(@cast<f32>(width), @cast<f32>(height)));
+  try client.pump(roots);
+  pixels := try Vec<u32>.zeroed(a, width * height);
+  counted: u32 = 0;
+  tick: f64 = 0;
+  lay: f64 = 0;
+  max: f64 = 0;
+  paint: f64 = 0;
+  passes: u64 = 0;
+  for (frame: u32 = 0; frame < frames; frame++) {
+    time := @cast<f64>(frame) / 120;
+    tickStart := Instant.now().ns;
+    try client.tick(roots, time);
+    if (frame == frames / 2 && pointerX >= 0 && pointerY >= 0) {
+      p: Point = { pointerX, pointerY, 0 };
+      try roots.dispatchTo(FIRST_ROOT, .PointerMove(p), false);
+      try client.pump(roots);
+      try out.pushStr("bench: pointer moved in\n");
+    }
+    if (client.quitting()) break;
+    layoutStart := Instant.now().ns;
+    if (!try roots.frameRoot(FIRST_ROOT, scratch, @cast<f32>(width), @cast<f32>(height), time)) return .Ok(false);
+    layoutEnd := Instant.now().ns;
+    try client.paint(roots, FIRST_ROOT, width, height, pixels.asMutSlice());
+    paintEnd := Instant.now().ns;
+    try client.pump(roots);
+    stats := roots.statsOf(FIRST_ROOT);
+    nodes := match roots.sceneOf(FIRST_ROOT) { .Some(s)=>s.len, .None=>0 };
+    if (frame == 0) {
+      line: FirstFrame = { ms(started, layoutStart), ms(layoutStart, layoutEnd), ms(layoutEnd, paintEnd), nodes };
+      _ := fmt.formatToBuf(out, "bench: first frame start-to-layout-ms={start} layout-ms={layout} paint-ms={paint} nodes={nodes}\n", &line);
+      continue;
+    }
+    counted++;
+    tick += ms(tickStart, layoutStart);
+    spent := ms(layoutStart, layoutEnd);
+    lay += spent;
+    if (spent > max) max = spent;
+    paint += ms(layoutEnd, paintEnd);
+    if (!stats.layoutSkipped) passes++;
+    if (counted == 120) {
+      n := @cast<f64>(counted);
+      line: Window120 = { frame, tick / n, lay / n, max, paint / n, passes, nodes };
+      _ := fmt.formatToBuf(out, "bench: frame={frame} tick-ms={tick} layout-ms={layout} layout-max-ms={max} paint-ms={paint} layout-passes={passes} nodes={nodes}\n", &line);
+      counted = 0;
+      tick = 0;
+      lay = 0;
+      max = 0;
+      paint = 0;
+      passes = 0;
+    }
+  }
+  return .Ok(true);
+}
+
+fn number(text: str) -> f64 {
+  value: f64 = 0;
+  scale: f64 = 0;
+  for (i: usize = 0; i < text.len; i++) {
+    c := text[i];
+    if (c == '.' && scale == 0) { scale = 1; continue; }
+    if (c < '0' || c > '9') return -1;
+    if (scale != 0) { scale /= 10; value += @cast<f64>(c - '0') * scale; }
+    else value = value * 10 + @cast<f64>(c - '0');
+  }
+  return value;
+}
+
+fn setting(a: AllocRef, name: str) -> Result<f64, AllocError> {
+  return match try env.get(a, name) { .Some(v)=>number(v.asStr()), .None=>-1 };
+}
+
+// The entry point for a native app. SILK_UI_BENCH=<frames> runs `bench` and
+// prints its lines on standard error, with SILK_UI_BENCH_X and
+// SILK_UI_BENCH_Y for the pointer. Otherwise the host opens X11 windows.
+pub fn runWindow(a: AllocRef, client: &mut dyn WindowClient, roots: &mut Roots, scratch: &mut [layout.Node],
+    options: HostOptions) -> Result<i32, AllocError> {
+  frames := try setting(a, "SILK_UI_BENCH");
+  if (frames >= 1) {
+    out := ByteBuf.new(a);
+    x := try setting(a, "SILK_UI_BENCH_X");
+    y := try setting(a, "SILK_UI_BENCH_Y");
+    ok := try bench(a, client, roots, scratch, extent(options.width), extent(options.height), @cast<u32>(frames),
+      @cast<f32>(x), @cast<f32>(y), &mut out);
+    io.eprint(out.asStr());
+    return .Ok(ok ? 0 : 1);
+  }
+  platform := match X11Platform.connect(a) { .Ok(p)=>p, .Err(_)=>{ io.eprintln("silkui: no X11 display"); return .Ok(3); } };
+  host := WindowHost.make(a);
+  return host.run(client, roots, &mut platform, scratch, options);
+}

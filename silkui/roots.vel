@@ -1,6 +1,8 @@
 // Multiple viewports share a single node namespace. A root owns its dispatcher,
 // retained paint order and snapshots of the paths of already delivered events.
-import silkui { Tree, Node, RootState, NONE, Status, Mutation, Failure }
+import silkui { Tree, Node, RootState, NONE, Status, Mutation, Failure, NodeKind }
+import silkui.virtual_list { VirtualList, VirtualOptions, VirtualItem, VirtualRange }
+import silkui.live_svg { LiveSvg, NO_ELEMENT }
 import silkui.event { KeyRule }
 import silkui.overrides { State, Override, Overrides }
 import css { Metrics }
@@ -10,24 +12,23 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
-pub const FIRST_ROOT: u32 = 0;
+pub import silkui.root_protocol {
+  FIRST_ROOT, RootOptions, RootKind, RootSize, RootPosition, RootEventKind, RootEvent, RootSupport, ExtraRoot,
+  rootEventClass
+}
 const ABSENT: usize = ~0usize;
 
-pub enum RootEventKind { Resized(f32, f32), Focused, Blurred, CloseRequested, Failed }
-pub struct RootEvent { pub root: u32, pub kind: RootEventKind }
 pub struct Stats { pub frame: u64, pub layoutSkipped: bool, pub replayed: bool }
 pub struct Fragment { pub node: u32, pub generation: u64, pub bounds: Rect }
 pub struct Event { pub root: u32, pub record: Record, first: usize, end: usize }
 struct Notice { root: u32, index: usize, first: usize, end: usize }
+owned struct Port { id: u32, list: VirtualList }
+owned struct Live { id: u32, generation: u64, svg: LiveSvg }
 
 owned struct Surface {
   id: u32, node: u32, state: RootState, runtime: Runtime, paths: Vec<u32>,
   scene: Vec<Fragment>, viewport: Rect, stats: Stats, revision: u64, published: u64,
-  aside: bool,
-}
-
-fn category(kind: RootEventKind) -> u8 {
-  return match kind { .Resized(_,_)=>0, .Focused=>1, .Blurred=>1, .CloseRequested=>2, .Failed=>3 };
+  aside: bool, options: RootOptions,
 }
 
 fn target(change: Mutation) -> u32 {
@@ -36,6 +37,11 @@ fn target(change: Mutation) -> u32 {
     .Remove(id)=>id, .Destroy(id)=>id, .SetStyle(id,_)=>id, .SetOverflow(id,_)=>id,
     .ScrollTo(id,_,_)=>id, .SetMeasurement(id,_)=>id, .SetText(id,_)=>id, .SetSource(id,_)=>id,
     .SetBehavior(id,_)=>id, .Focus(id)=>id, .Blur=>NONE,
+    .OpenRoot(_,id,_)=>id, .UpdateRoot(_,_)=>NONE, .CloseRoot(_)=>NONE,
+    .SetListeners(id,_)=>id, .SetPassiveListeners(id,_)=>id, .SetPointerCapture(id)=>id, .ReleasePointerCapture=>NONE,
+    .ScrollIntoView(id)=>id, .SetValue(id,_,_)=>id, .ForceValue(id,_)=>id, .SetSelection(id,_,_)=>id,
+    .SetVirtualList(id,_,_)=>id, .ClearVirtualList(id)=>id,
+    .SvgInsert(id,_,_,_,_)=>id, .SvgRemove(id,_)=>id, .SvgAttribute(id,_,_,_,_)=>id,
   };
 }
 
@@ -46,16 +52,21 @@ pub owned struct Roots<'a> {
   notices: Vec<Notice>,
   reports: Vec<RootEvent>,
   overrides: Overrides,
+  ports: Vec<Port>,
+  svgs: Vec<Live>,
   active: u32,
   keyboard: u32,
   frame: u64,
-  pub single: bool,
+  // What roots past the first become. A headless tree lays out any number
+  // of surfaces. A host sets this before the client opens roots.
+  pub support: RootSupport,
 }
 
 impl<'a> Roots<'a> {
   pub fn make(a: AllocRef, nodes: &'a mut [Node], rules: &'a [KeyRule]) -> Self {
     roots: Self = { .alloc=a, .tree=Tree.make(nodes,rules), .surfaces=Vec<Surface>.new(a),
-      .notices=Vec<Notice>.new(a), .reports=Vec<RootEvent>.new(a), .overrides=Overrides.make(a), .active=NONE, .keyboard=NONE };
+      .notices=Vec<Notice>.new(a), .reports=Vec<RootEvent>.new(a), .overrides=Overrides.make(a), .ports=Vec<Port>.new(a), .svgs=Vec<Live>.new(a), .active=NONE, .keyboard=NONE,
+      .support=RootSupport.surfaces() };
     return roots;
   }
 
@@ -109,22 +120,31 @@ impl<'a> Roots<'a> {
   pub fn useRoot(self: &mut Self, id: u32) -> bool { return id!=NONE && self.select(id); }
 
   pub fn reportRoot(self: &mut Self, id: u32, kind: RootEventKind) -> Result<bool,AllocError> {
-    if (category(kind)!=3 && !self.rootOpen(id)) return .Ok(false);
+    if (rootEventClass(kind)!=5 && !self.rootOpen(id)) return .Ok(false);
     if let .Focused = kind { self.keyboard=id; }
     for (i: usize=0; i<self.reports.len(); i++) {
       r := &mut self.reports.asMutSlice()[i];
-      if (r.root==id && category(r.kind)==category(kind)) { r.kind=kind; return .Ok(true); }
+      if (r.root==id && rootEventClass(r.kind)==rootEventClass(kind)) { r.kind=kind; return .Ok(true); }
     }
     return self.reports.push({id,kind});
   }
 
   pub fn openRoot(self: &mut Self, id: u32, node: u32) -> Result<Status,AllocError> {
+    return self.openRootWith(id,node,RootOptions.make());
+  }
+
+  // Reopening an open root with its own node only replaces the options.
+  pub fn openRootWith(self: &mut Self, id: u32, node: u32, options: RootOptions) -> Result<Status,AllocError> {
     if (id==NONE) return .Ok(.OutOfRange);
-    if (self.rootOpen(id)) return .Ok(self.rootNode(id)==node ? .Ok : .IdInUse);
+    if (self.rootOpen(id)) {
+      if (self.rootNode(id)!=node) return .Ok(.IdInUse);
+      _ := self.updateRoot(id,options);
+      return .Ok(.Ok);
+    }
     n := match self.tree.view(node) { .Some(v)=>v, .None=>{return .Ok(.UnknownNode);}, };
     if (n.parent!=NONE || self.rootOf(node)!=NONE) return .Ok(.BadMove);
     if (n.kind==.Text) return .Ok(.WrongKind);
-    if (self.single && id!=FIRST_ROOT) {
+    if (id!=FIRST_ROOT && !self.support.admits(@cast<u32>(self.surfaces.len()))) {
       try self.reportRoot(id,.Failed);
       return .Ok(.Ok);
     }
@@ -134,7 +154,7 @@ impl<'a> Roots<'a> {
     status := self.tree.setRoot(node);
     if (status!=.Ok) { _ := self.select(previous); return .Ok(status); }
     s: Surface = { .id=id, .node=node, .runtime=Runtime.make(self.alloc), .paths=Vec<u32>.new(self.alloc),
-      .scene=Vec<Fragment>.new(self.alloc), .revision=1 };
+      .scene=Vec<Fragment>.new(self.alloc), .revision=1, .options=options };
     try self.surfaces.push(s);
     self.active=id;
     if (self.keyboard==NONE) self.keyboard=id;
@@ -153,6 +173,23 @@ impl<'a> Roots<'a> {
       _ := self.select(first);
     }
     if (self.keyboard==id) self.keyboard=self.active;
+    return true;
+  }
+
+  // The options a root was opened or last updated with.
+  pub fn rootOptions(self: &Self, id: u32) -> Option<RootOptions> {
+    i := self.slot(id);
+    if (i==ABSENT) return .None;
+    return .Some(self.surfaces.asSlice()[i].options);
+  }
+
+  // Replace a root's request. The backend reads it on its next sync.
+  pub fn updateRoot(self: &mut Self, id: u32, options: RootOptions) -> bool {
+    i := self.slot(id);
+    if (i==ABSENT) return false;
+    s := &mut self.surfaces.asMutSlice()[i];
+    s.options=options;
+    s.revision++;
     return true;
   }
 
@@ -202,6 +239,22 @@ impl<'a> Roots<'a> {
   // invalidates the old parent's layout and its focus/capture state as well.
   pub fn mutate(self: &mut Self, change: Mutation) -> Result<Status,AllocError> {
     if let .SetRoot(node) = change { return self.openRoot(FIRST_ROOT,node); }
+    if let .OpenRoot(id,node,options) = change { return self.openRootWith(id,node,options); }
+    if let .UpdateRoot(id,options) = change { _ := self.updateRoot(id,options); return .Ok(.Ok); }
+    if let .CloseRoot(id) = change { _ := self.closeRoot(id); return .Ok(.Ok); }
+    match change {
+      .SetPointerCapture(_) => { return self.interact(change); },
+      .ReleasePointerCapture => { return self.interact(change); },
+      .SetValue(_,_,_) => { return self.interact(change); },
+      .ForceValue(_,_) => { return self.interact(change); },
+      .SetSelection(_,_,_) => { return self.interact(change); },
+      .SetVirtualList(id,count,options) => { return self.configureList(id,count,options); },
+      .ClearVirtualList(id) => { return self.clearList(id); },
+      .SvgInsert(_,_,_,_,_) => { return self.editSvg(change); },
+      .SvgRemove(_,_) => { return self.editSvg(change); },
+      .SvgAttribute(_,_,_,_,_) => { return self.editSvg(change); },
+      _ => {},
+    };
     if let .Create(node,kind) = change { return .Ok(self.tree.create(node,kind)); }
     node := target(change);
     owner := self.rootOf(node);
@@ -238,6 +291,211 @@ impl<'a> Roots<'a> {
         dispatcher.prunePointers(&self.tree);
         dispatcher.pruneEditors(&self.tree);
       }
+    }
+    _ := self.select(previous);
+    return .Ok(status);
+  }
+
+  fn port(self: &Self, id: u32) -> usize {
+    for (i: usize=0; i<self.ports.len(); i++) if (self.ports.asSlice()[i].id==id) return i;
+    return ABSENT;
+  }
+
+  // Run a tree-level change in the root that holds `id`, or detached.
+  fn within(self: &mut Self, id: u32) -> u32 {
+    owner := self.rootOf(id);
+    _ := self.select(owner);
+    return owner;
+  }
+
+  fn configureList(self: &mut Self, id: u32, count: usize, options: VirtualOptions) -> Result<Status,AllocError> {
+    kind := match self.tree.view(id) { .Some(v)=>v.kind, .None=>{return .Ok(.UnknownNode);} };
+    if (kind!=NodeKind.Box) return .Ok(.WrongKind);
+    at := self.port(id);
+    if (at==ABSENT) {
+      try self.ports.push({id, VirtualList.make(self.alloc)});
+      at=self.ports.len()-1;
+    }
+    if (!self.ports.asMutSlice()[at].list.configure(count,options)) return .Ok(.BadVirtualList);
+    previous := self.active;
+    owner := self.within(id);
+    // A bound port follows the new count at once.
+    if (match self.tree.virtualSize(id) { .Some(_)=>true, .None=>false }) {
+      self.tree.invalidateRoot();
+    }
+    if (owner!=NONE) self.changed(owner);
+    _ := self.select(previous);
+    return .Ok(.Ok);
+  }
+
+  pub fn bindList(self: &mut Self, id: u32, items: &[VirtualItem]) -> Result<Status,AllocError> {
+    at := self.port(id);
+    if (at==ABSENT) return .Ok(.BadVirtualList);
+    previous := self.active;
+    owner := self.within(id);
+    status := self.tree.bind(id,&self.ports.asSlice()[at].list,items);
+    if (status==.Ok && owner!=NONE) self.changed(owner);
+    _ := self.select(previous);
+    return .Ok(status);
+  }
+
+  fn clearList(self: &mut Self, id: u32) -> Result<Status,AllocError> {
+    at := self.port(id);
+    if (at==ABSENT) return .Ok(.Ok);
+    _ := self.ports.remove(at);
+    previous := self.active;
+    owner := self.within(id);
+    status := self.tree.clearList(id);
+    if (owner!=NONE) self.changed(owner);
+    _ := self.select(previous);
+    return .Ok(status==.UnknownNode ? Status.Ok : status);
+  }
+
+  fn live(self: &Self, id: u32) -> usize {
+    for (i: usize=0; i<self.svgs.len(); i++) if (self.svgs.asSlice()[i].id==id) return i;
+    return ABSENT;
+  }
+
+  // Edit the live svg of an icon node. The first insert makes it live.
+  fn editSvg(self: &mut Self, change: Mutation) -> Result<Status,AllocError> {
+    id := target(change);
+    view := match self.tree.view(id) { .Some(v)=>v, .None=>{return .Ok(.UnknownNode);} };
+    if (view.kind!=NodeKind.Icon) return .Ok(.WrongKind);
+    at := self.live(id);
+    if (at!=ABSENT && self.svgs.asSlice()[at].generation!=view.generation) {
+      _ := self.svgs.swapRemove(at);
+      at=ABSENT;
+    }
+    done := false;
+    match change {
+      .SvgInsert(_,element,tag,parent,before) => {
+        if (at==ABSENT) {
+          try self.svgs.push({id,view.generation,try LiveSvg.make(self.alloc)});
+          at=self.svgs.len()-1;
+        }
+        svg := &mut self.svgs.asMutSlice()[at].svg;
+        done = try svg.insert(element,tag,parent,before);
+      },
+      .SvgRemove(_,element) => {
+        if (at==ABSENT) return .Ok(.BadElement);
+        if (element==0) { _ := self.svgs.swapRemove(at); done=true; }
+        else done=self.svgs.asMutSlice()[at].svg.remove(element);
+      },
+      .SvgAttribute(_,element,name,value,present) => {
+        if (at==ABSENT) return .Ok(.BadElement);
+        done = try self.svgs.asMutSlice()[at].svg.set(element,name,value,present);
+      },
+      _ => {},
+    };
+    if (!done) return .Ok(.BadElement);
+    owner := self.rootOf(id);
+    if (owner!=NONE) self.changed(owner);
+    return .Ok(.Ok);
+  }
+
+  // The live svg an icon node draws instead of its icon resource.
+  pub fn liveSvg(self: &Self, id: u32) -> Option<&LiveSvg> {
+    at := self.live(id);
+    if (at==ABSENT) return .None;
+    live := &self.svgs.asSlice()[at];
+    return match self.tree.view(id) {
+      .Some(v)=>v.generation==live.generation ? Option<&LiveSvg>.Some(&live.svg) : Option<&LiveSvg>.None,
+      .None=>.None,
+    };
+  }
+
+  // For frame and raster calls, which update the svg's own caches.
+  pub fn liveSvgMut(self: &mut Self, id: u32) -> Option<&mut LiveSvg> {
+    at := self.live(id);
+    if (at==ABSENT) return .None;
+    generation := match self.tree.view(id) { .Some(v)=>v.generation, .None=>{return .None;} };
+    live := &mut self.svgs.asMutSlice()[at];
+    if (live.generation!=generation) return .None;
+    return .Some(&mut live.svg);
+  }
+
+  // The rows a tree-owned list needs mounted after the latest frame, with
+  // a focused row outside the range in `pinned`.
+  pub fn virtualRange(self: &Self, id: u32) -> Option<VirtualRange> {
+    at := self.port(id);
+    if (at==ABSENT) return .None;
+    return .Some(self.tree.virtualRange(id,&self.ports.asSlice()[at].list));
+  }
+
+  // All indices to mount, in order, including focus, active descendant and
+  // browse cursor rows outside the range. None on short storage.
+  pub fn virtualIndices(self: &mut Self, id: u32, out: &mut [usize]) -> Option<usize> {
+    at := self.port(id);
+    if (at==ABSENT) return .None;
+    previous := self.active;
+    _ := self.within(id);
+    result := self.tree.virtualIndices(id,&self.ports.asSlice()[at].list,out);
+    _ := self.select(previous);
+    return result;
+  }
+
+  // Settle the lists in the current root after its frame. Drop lists whose
+  // port was destroyed. Returns whether a list wants other rows.
+  fn settleLists(self: &mut Self) -> Result<bool,AllocError> {
+    moved := false;
+    i: usize=0;
+    while (i<self.ports.len()) {
+      id := self.ports.asSlice()[i].id;
+      if (!self.tree.contains(id)) { _ := self.ports.remove(i); continue; }
+      if let .Some(changed) = try self.tree.settle(id,&mut self.ports.asMutSlice()[i].list) { if (changed) moved=true; }
+      i++;
+    }
+    return .Ok(moved);
+  }
+
+  // Mutations a root's runtime applies: capture records, and values and
+  // selections of the input's editor. A node outside any open root takes
+  // the single tree's behavior.
+  fn interact(self: &mut Self, change: Mutation) -> Result<Status,AllocError> {
+    id := target(change);
+    owner := NONE;
+    if let .ReleasePointerCapture = change {
+      for (i: usize=0; i<self.surfaces.len(); i++) {
+        root := self.surfaces.asSlice()[i].id;
+        if (!self.select(root)) continue;
+        if (self.tree.explicitCapture()!=NONE) { owner=root; break; }
+      }
+      if (owner==NONE) return .Ok(.Ok);
+    } else {
+      if (!self.tree.contains(id)) return .Ok(.UnknownNode);
+      owner = self.rootOf(id);
+    }
+    previous := self.active;
+    if (owner==NONE || !self.select(owner)) {
+      _ := self.select(NONE);
+      status := self.tree.mutate(change);
+      _ := self.select(previous);
+      return .Ok(status);
+    }
+    at := self.slot(owner);
+    runtime := &mut self.surfaces.asMutSlice()[at].runtime;
+    from := runtime.events().len;
+    status: Status = .Ok;
+    match change {
+      .SetPointerCapture(node) => { try runtime.capture(&mut self.tree,node); },
+      .ReleasePointerCapture => { try runtime.capture(&mut self.tree,NONE); },
+      .SetValue(node,value,base) => {
+        status = self.tree.inputStatus(node);
+        if (status==.Ok) try runtime.setValue(&self.tree,node,value,base);
+      },
+      .ForceValue(node,value) => {
+        status = self.tree.inputStatus(node);
+        if (status==.Ok) try runtime.forceValue(&self.tree,node,value);
+      },
+      .SetSelection(node,anchor,focus) => {
+        status = self.tree.inputStatus(node);
+        if (status==.Ok) try runtime.select(&self.tree,node,anchor,focus);
+      },
+      _ => {},
+    };
+    if (status==.Ok) {
+      self.changed(owner);
+      try self.capture(at,from);
     }
     _ := self.select(previous);
     return .Ok(status);
@@ -336,6 +594,23 @@ impl<'a> Roots<'a> {
     if (!self.tree.frame(scratch,width,height)) return .Ok(false);
     skipped := self.tree.layouts==layouts;
     if (s.runtime.animating() && try s.runtime.advance(&mut self.tree,time)) s.revision++;
+    // Drop live svgs whose icon node was destroyed or recycled.
+    for (i := self.svgs.len(); i>0; i--) {
+      live := &self.svgs.asSlice()[i-1];
+      gone := match self.tree.view(live.id) { .Some(v)=>v.generation!=live.generation, .None=>true };
+      if (gone) { _ := self.svgs.swapRemove(i-1); }
+    }
+    // Settling a list can move its rows, so lay out again until they rest.
+    // The host mounts newly requested rows after the frame.
+    for (pass: usize=0; pass<4 && self.ports.len()>0; pass++) {
+      if (!try self.settleLists()) break;
+      s = &mut self.surfaces.asMutSlice()[at];
+      s.revision++;
+      if (self.tree.ready()) break;
+      skipped=false;
+      if (!self.tree.frame(scratch,width,height)) return .Ok(false);
+    }
+    s = &mut self.surfaces.asMutSlice()[at];
     replay := skipped && s.revision==s.published;
     if (!replay) {
       if (!skipped) try s.runtime.observeLayout(&self.tree);

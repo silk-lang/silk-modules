@@ -55,6 +55,12 @@ if (mode !== 'upstream') {
         existsSync(join(dir,'dist/app.vcs'))!==sheets.has(app))
       throw new Error('Unexpected Vite output for '+app);
   }
+  // The original plugin alone writes a SILKCSS sheet, which the host
+  // converts when it loads the bundle.
+  run(process.execPath,['--input-type=module','-e',
+    "import {build} from 'vite'; await build({build:{outDir:'dist-silk'}});"],join(js,'examples/react-counter'));
+  if (!existsSync(join(js,'examples/react-counter/dist-silk/app.sheet')))
+    throw new Error('The original plugin wrote no app.sheet');
 }
 if (mode === 'upstream') run('npm', ['test'], js);
 if (mode === 'check') {
@@ -71,6 +77,10 @@ if (mode === 'check') {
       run(binary,[join(work,'silkui/examples',name,'dist/app.js'),'--headless',script],host,{timeout:60_000});
       console.log(backend, 'starter', name, 'passed');
     }
+    run(process.execPath,[join(launcher,'dev-test.mjs'),join(cache,'out/app'),js],root,{timeout:120_000});
+    run(join(cache,'out/node'),[join(js,'examples/react-counter/dist-silk/app.js'),'--headless',
+      join(host,'fixtures/headless.script')],host,{timeout:60_000});
+    console.log(backend, 'react-counter with a SILKCSS sheet passed');
     for (const [name, script] of apps) {
       const fixture = join(work, name+'.script');
       writeFileSync(fixture, script+'\n');

@@ -1,8 +1,9 @@
 // ui-transport. Shared handles use a thread-safe allocator that outlives them.
-import std.sync { AtomicU64, AtomicU32, AtomicBool, Ordering, Mutex, Arc, Condvar, SyncAllocRef, Parker }
+import std.sync { AtomicU64, AtomicU32, AtomicUsize, AtomicBool, AtomicPtr, Ordering, Mutex, Arc, Condvar, SyncAllocRef, Parker }
+import std.thread { yieldNow }
 import std.collections.vec { Vec }
 import std.mem.ops { take }
-import std.mem.layout { AllocError }
+import std.mem.layout { AllocError, of }
 import std.time { Instant }
 
 pub enum CancellationState : u8 { Active, Requested, Observed, Finished }
@@ -118,15 +119,21 @@ struct Callback {
   token: usize,
 }
 
+pub type SignalChain = Vec<Arc<Mutex<SignalState>>>;
+
+// A signal handle marks its own signal, then the signal it forwards to and so
+// on, as upstream's chained WakeSignals do, then wakes the parker and hook at
+// the end of the chain. The chain is flat because Vel cannot yet declare a
+// handle that contains itself.
 pub owned struct WakeHandle {
   parker: Option<Arc<Parker>>,
   hook: Option<Callback>,
-  signal: Option<Arc<Mutex<SignalState>>>,
+  signal: Option<Arc<SignalChain>>,
 }
 
 impl WakeHandle {
   pub fn noop() -> Self {
-    w: Self = { Option<Arc<Parker>>.None, Option<Callback>.None, Option<Arc<Mutex<SignalState>>>.None };
+    w: Self = { Option<Arc<Parker>>.None, Option<Callback>.None, Option<Arc<SignalChain>>.None };
     return w;
   }
   pub fn unpark(parker: Arc<Parker>) -> Self {
@@ -160,15 +167,18 @@ impl WakeHandle {
   }
   pub fn wake(self: &Self) {
     match &self.signal {
-      .Some(s) => {
-        g := s.get().lock();
-        if (g.get().closed) return;
-        if (!g.get().signaled) {
-          g.getMut().signaled = true;
-          match &g.get().pending {
-            .Some(c) => { c.add(1); },
-            .None => {},
-          };
+      .Some(chain) => {
+        // A closed signal stops the wake there, as upstream's does.
+        for (i: usize = 0; i < chain.get().len(); i++) {
+          g := chain.get().asSlice()[i].get().lock();
+          if (g.get().closed) return;
+          if (!g.get().signaled) {
+            g.getMut().signaled = true;
+            match &g.get().pending {
+              .Some(c) => { c.add(1); },
+              .None => {},
+            };
+          }
         }
       },
       .None => {},
@@ -194,22 +204,31 @@ pub fn notify(wake: Option<Arc<WakeHandle>>) {
 pub owned struct WakeSignal {
   parent: WakeHandle,
   state: Arc<Mutex<SignalState>>,
+  chain: Arc<SignalChain>,
 }
 
 impl WakeSignal {
   pub fn make(a: SyncAllocRef, parent: WakeHandle, pending: Option<ExternalPendingCounter>) -> Result<Self, AllocError> {
-    if (match &parent.signal { .Some(_) => true, .None => false }) return .Err(.InvalidLayout);
-    state: SignalState = { pending, false, false };
-    signal: Self = { parent, try Arc<Mutex<SignalState>>.new(a, Mutex<SignalState>.new(state)) };
+    initial: SignalState = { pending, false, false };
+    state := try Arc<Mutex<SignalState>>.new(a, Mutex<SignalState>.new(initial));
+    links := try Vec<Arc<Mutex<SignalState>>>.withCapacity(a.asAllocRef(), 1);
+    try links.push(state.clone());
+    match &parent.signal {
+      .Some(outer) => {
+        for (i: usize = 0; i < outer.get().len(); i++) try links.push(outer.get().asSlice()[i].clone());
+      },
+      .None => {},
+    };
+    signal: Self = { parent, state, try Arc<SignalChain>.new(a, links) };
     return .Ok(signal);
   }
   pub fn clone(self: &Self) -> Self {
-    signal: Self = { self.parent.clone(), self.state.clone() };
+    signal: Self = { self.parent.clone(), self.state.clone(), self.chain.clone() };
     return signal;
   }
   pub fn handle(self: &Self) -> WakeHandle {
     w := self.parent.clone();
-    w.signal = .Some(self.state.clone());
+    w.signal = .Some(self.chain.clone());
     return w;
   }
   pub fn wake(self: &Self) { handle := self.handle(); handle.wake(); }
@@ -282,14 +301,269 @@ impl<T> Ring<T> {
   }
 }
 
+pub const BLOCK: usize = 31;
+pub const LAP: usize = 32;
+pub const SPINS: u32 = 200;
+
+pub struct Slot<T> {
+  value: Option<T>,
+  ready: AtomicBool,
+}
+
+// A run of messages. Producers reserve a slot with one compare and swap on
+// the channel's tail, then write it and raise `ready`.
+pub struct Block<T> {
+  next: AtomicPtr<Block<T>>,
+  slots: [31]Slot<T>,
+}
+
+// Wake handles installed by setWake. Producers read the newest without a
+// lock, so replaced handles stay allocated until the queue is dropped.
+pub struct WakeLink {
+  handle: Arc<WakeHandle>,
+  older: *WakeLink,
+}
+
+// Growable channels are a lock-free multi-producer single-consumer list of
+// blocks, in place of upstream's Vyukov mailbox: a send takes no lock and
+// allocates once per 31 messages. Bounded channels keep the ring, because a
+// full ring has to block its producers.
+//
+// `tail` holds the next position shifted left by one, with the closed flag in
+// bit 0, so closing and reserving a slot exclude each other. Positions count
+// 32 per block: offset 31 is held only while a producer links the next block.
+//
+// The producers' words, the consumer's words and the words both sides only
+// read while messages flow sit at least a cache line apart.
+pub owned struct Mailbox<T> {
+  alloc: SyncAllocRef,
+  senders: AtomicUsize,
+  // The consumer is parked, or about to be.
+  waiting: AtomicBool,
+  // The consumer saw the queue empty, so the next send wakes its handle.
+  idle: AtomicBool,
+  parker: Parker,
+  wake: AtomicPtr<WakeLink>,
+  apart0: [8]u64,
+  tail: AtomicUsize,
+  tailBlock: AtomicPtr<Block<T>>,
+  apart1: [8]u64,
+  head: AtomicUsize,
+  headBlock: AtomicPtr<Block<T>>,
+  // The tail position the consumer last read, so that draining a backlog
+  // does not pull the producers' cache line once per message.
+  seen: AtomicUsize,
+  apart2: [8]u64,
+}
+
+pub fn messagesBefore(position: usize) -> usize {
+  return (position / LAP) * BLOCK + (position & (LAP - 1));
+}
+
+impl<T> Mailbox<T> {
+  fn idle(a: SyncAllocRef) -> Self {
+    box: Self = {
+      .alloc = a, .tail = AtomicUsize.new(0), .tailBlock = AtomicPtr<Block<T>>.new(nullptr),
+      .head = AtomicUsize.new(0), .headBlock = AtomicPtr<Block<T>>.new(nullptr), .seen = AtomicUsize.new(0),
+      .senders = AtomicUsize.new(1), .waiting = AtomicBool.new(false), .idle = AtomicBool.new(true),
+      .parker = Parker.new(), .wake = AtomicPtr<WakeLink>.new(nullptr),
+    };
+    return box;
+  }
+
+  // Zeroed memory is a block with no successor and no ready slot.
+  fn block(self: &Self) -> *Block<T> {
+    return match self.alloc.allocZeroed(of<Block<T>>()) { .Ok(p) => @cast<*Block<T>>(p), .Err(_) => nullptr };
+  }
+
+  fn release(self: &Self, block: *Block<T>) {
+    if (block != nullptr) unsafe { self.alloc.free(@cast<*void>(block), of<Block<T>>()); }
+  }
+
+  fn start(self: &mut Self) -> Result<bool, AllocError> {
+    first := self.block();
+    if (first == nullptr) return .Err(.OutOfMemory);
+    self.tailBlock.store(first, Ordering.Release);
+    self.headBlock.store(first, Ordering.Release);
+    return .Ok(true);
+  }
+
+  fn notifyWake(self: &Self) {
+    w := self.wake.load(Ordering.Acquire);
+    if (w != nullptr) unsafe { (*w).handle.get().wake(); }
+  }
+
+  fn isClosed(self: &Self) -> bool { return (self.tail.load(Ordering.SeqCst) & 1) != 0; }
+
+  fn close(self: &Self, dropSender: bool) {
+    if (dropSender && self.senders.fetchSub(1, Ordering.AcqRel) != 1) return;
+    if ((self.tail.fetchOr(1, Ordering.SeqCst) & 1) != 0) return;
+    if (self.waiting.load(Ordering.SeqCst)) self.parker.unpark();
+    self.notifyWake();
+  }
+
+  fn send(self: &Self, value: T) -> Result<bool, SendError<T>> {
+    spare: *Block<T> = nullptr;
+    block: *Block<T> = nullptr;
+    position: usize = 0;
+    while (true) {
+      t := self.tail.load(Ordering.SeqCst);
+      if ((t & 1) != 0) { self.release(spare); return .Err(.Closed(value)); }
+      position = t >> 1;
+      offset := position & (LAP - 1);
+      // Another producer is linking the next block.
+      if (offset == BLOCK) { yieldNow(); continue; }
+      if (offset + 1 == BLOCK && spare == nullptr) {
+        spare = self.block();
+        if (spare == nullptr) return .Err(.OutOfMemory(value));
+      }
+      block = self.tailBlock.load(Ordering.Acquire);
+      if (match self.tail.compareExchangeWeak(t, t + 2, Ordering.SeqCst, Ordering.Relaxed) { .Ok(_) => false, .Err(_) => true }) continue;
+      if (offset + 1 == BLOCK) {
+        // The last slot is reserved: publish the next block before filling it,
+        // so the consumer finds `next` once this slot is ready.
+        self.tailBlock.store(spare, Ordering.Release);
+        _ := self.tail.fetchAdd(2, Ordering.SeqCst);
+        unsafe { (*block).next.store(spare, Ordering.Release); }
+        spare = nullptr;
+      }
+      break;
+    }
+    self.release(spare);
+    unsafe {
+      slot := &mut (*block).slots[position & (LAP - 1)];
+      rawValue := @cast<*Option<T>>(&mut slot.value);
+      *rawValue = .Some(value);
+      slot.ready.store(true, Ordering.Release);
+    }
+    if (self.waiting.load(Ordering.SeqCst)) self.parker.unpark();
+    if (self.idle.load(Ordering.SeqCst) && self.idle.swap(false, Ordering.SeqCst)) self.notifyWake();
+    return .Ok(true);
+  }
+
+  fn len(self: &Self) -> usize {
+    return messagesBefore(self.tail.load(Ordering.SeqCst) >> 1) - messagesBefore(self.head.load(Ordering.Relaxed));
+  }
+
+  // Single consumer. A reserved slot whose producer has not filled it yet is
+  // a few instructions away, so yield until it is ready.
+  fn pop(self: &Self) -> Option<T> {
+    position := self.head.load(Ordering.Relaxed);
+    // The tail can read one behind the consumer while a producer links the
+    // next block (offset 31), so compare with <=, never ==.
+    seen := self.seen.load(Ordering.Relaxed);
+    if (seen <= position) {
+      seen = self.tail.load(Ordering.SeqCst) >> 1;
+      if (seen <= position) return .None;
+      self.seen.store(seen, Ordering.Relaxed);
+    }
+    offset := position & (LAP - 1);
+    block := self.headBlock.load(Ordering.Relaxed);
+    unsafe {
+      slot := &mut (*block).slots[offset];
+      while (!slot.ready.load(Ordering.Acquire)) yieldNow();
+      value := take(&mut slot.value);
+      after := position + 1;
+      if (offset + 1 == BLOCK) {
+        next := (*block).next.load(Ordering.Acquire);
+        self.headBlock.store(next, Ordering.Relaxed);
+        self.release(block);
+        after = position + 2;
+      }
+      self.head.store(after, Ordering.Release);
+      // That may be the last message. If so, arm the wake for the next send,
+      // and if a send slipped in between and missed the flag, wake on its behalf.
+      if (seen <= after && (self.tail.load(Ordering.SeqCst) >> 1) <= after) {
+        self.idle.store(true, Ordering.SeqCst);
+        if ((self.tail.load(Ordering.SeqCst) >> 1) > after && self.idle.swap(false, Ordering.SeqCst)) self.notifyWake();
+      }
+      return value;
+    }
+  }
+
+  fn recv(self: &Self, timeout: u64) -> Result<T, TryRecvError> {
+    start: Instant = {};
+    timed := timeout != 0 && timeout != ~0u64;
+    started := false;
+    while (true) {
+      if let .Some(value) = self.pop() { return .Ok(value); }
+      // One load gives the closed flag and the position it closed at.
+      t := self.tail.load(Ordering.SeqCst);
+      if ((t >> 1) > self.head.load(Ordering.Relaxed)) continue;
+      if ((t & 1) != 0) return .Err(.Closed);
+      if (timeout == 0) return .Err(.Empty);
+      left: u64 = 0;
+      if (timed) {
+        if (!started) { start = Instant.now(); started = true; }
+        elapsed := start.elapsed().asNs();
+        if (elapsed >= timeout) return .Err(.Empty);
+        left = timeout - elapsed;
+      }
+      // Parking costs a system call here and one in the next sender, so
+      // watch the tail briefly first.
+      spins: u32 = 0;
+      while (spins < SPINS && self.tail.load(Ordering.Relaxed) == t) spins++;
+      if (spins < SPINS) continue;
+      self.waiting.store(true, Ordering.SeqCst);
+      if (self.tail.load(Ordering.SeqCst) == t) {
+        if (timed) { _ := self.parker.parkTimeoutNs(left); } else { self.parker.park(); }
+      }
+      self.waiting.store(false, Ordering.SeqCst);
+    }
+    return .Err(.Empty);
+  }
+
+  fn setWake(self: &Self, handle: Arc<WakeHandle>) -> Result<bool, Arc<WakeHandle>> {
+    raw := match self.alloc.alloc(of<WakeLink>()) { .Ok(p) => p, .Err(_) => { return .Err(handle); }, };
+    node := @cast<*WakeLink>(raw);
+    unsafe {
+      rawHandle := @cast<*Arc<WakeHandle>>(&mut (*node).handle);
+      *rawHandle = handle;
+      (*node).older = self.wake.load(Ordering.Relaxed);
+    }
+    self.wake.store(node, Ordering.SeqCst);
+    if (self.len() > 0 || self.isClosed()) {
+      self.idle.store(false, Ordering.SeqCst);
+      self.notifyWake();
+    }
+    return .Ok(true);
+  }
+
+  // Called by the receiver's drop. No slot is reserved after the close, and
+  // pop waits for the ones reserved before it, so nothing is stranded.
+  fn shut(self: &Self) {
+    self.close(false);
+    while (true) { if let .None = self.pop() { break; } }
+  }
+}
+
+impl<T> Drop for Mailbox<T> {
+  fn drop(self: &mut Self) {
+    while (true) { if let .None = self.pop() { break; } }
+    self.release(self.headBlock.load(Ordering.Acquire));
+    unsafe {
+      w := self.wake.load(Ordering.Acquire);
+      while (w != nullptr) {
+        older := (*w).older;
+        @dropInPlace<Arc<WakeHandle>>(@cast<*Arc<WakeHandle>>(&mut (*w).handle));
+        self.alloc.free(@cast<*void>(w), of<WakeLink>());
+        w = older;
+      }
+    }
+  }
+}
+
 pub owned struct Queue<T> {
   ring: Mutex<Ring<T>>,
   readable: Condvar,
   writable: Condvar,
+  growable: bool,
+  box: Mailbox<T>,
 }
 
 impl<T> Queue<T> {
   pub fn close(self: &Self, dropSender: bool) {
+    if (self.growable) { self.box.close(dropSender); return; }
     wake: Option<Arc<WakeHandle>> = .None;
     {
       g := self.ring.lock();
@@ -308,6 +582,7 @@ impl<T> Queue<T> {
   }
 
   pub fn send(self: &Self, value: T, wait: bool) -> Result<bool, SendError<T>> {
+    if (self.growable) return self.box.send(value);
     wake: Option<Arc<WakeHandle>> = .None;
     {
       g := self.ring.lock();
@@ -340,6 +615,7 @@ impl<T> Queue<T> {
   }
 
   pub fn recv(self: &Self, timeout: u64) -> Result<T, TryRecvError> {
+    if (self.growable) return self.box.recv(timeout);
     g := self.ring.lock();
     start: Instant = {};
     if (timeout != 0 && timeout != ~0u64 && g.get().count == 0) start = Instant.now();
@@ -380,8 +656,13 @@ pub owned struct Receiver<T> {
 
 impl<T> Sender<T> {
   pub fn clone(self: &Self) -> Self {
-    g := self.queue.get().ring.lock();
-    g.getMut().senders++;
+    q := self.queue.get();
+    if (q.growable) {
+      _ := q.box.senders.fetchAdd(1, Ordering.Relaxed);
+    } else {
+      g := q.ring.lock();
+      g.getMut().senders++;
+    }
     sender: Self = { self.queue.clone() };
     return sender;
   }
@@ -393,6 +674,7 @@ impl<T> Sender<T> {
   }
   pub fn close(self: &Self) { self.queue.get().close(false); }
   pub fn isClosed(self: &Self) -> bool {
+    if (self.queue.get().growable) return self.queue.get().box.isClosed();
     g := self.queue.get().ring.lock();
     return g.get().closed;
   }
@@ -414,14 +696,18 @@ impl<T> Receiver<T> {
   }
   pub fn close(self: &Self) { self.queue.get().close(false); }
   pub fn isClosed(self: &Self) -> bool {
+    if (self.queue.get().growable) return self.queue.get().box.isClosed();
     g := self.queue.get().ring.lock();
     return g.get().closed;
   }
   pub fn len(self: &Self) -> usize {
+    if (self.queue.get().growable) return self.queue.get().box.len();
     g := self.queue.get().ring.lock();
     return g.get().count;
   }
+  // A growable channel has no fixed capacity and reports the largest usize.
   pub fn capacity(self: &Self) -> usize {
+    if (self.queue.get().growable) return ~0usize;
     g := self.queue.get().ring.lock();
     return g.get().slots.len();
   }
@@ -439,6 +725,11 @@ impl<T> Receiver<T> {
   }
 
   pub fn setWake(self: &mut Self, handle: Arc<WakeHandle>) {
+    if (self.queue.get().growable) {
+      // Out of memory keeps the previous handle, as a failed send keeps its value.
+      _ := self.queue.get().box.setWake(handle);
+      return;
+    }
     wake: Option<Arc<WakeHandle>> = .None;
     {
       g := self.queue.get().ring.lock();
@@ -451,6 +742,7 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
   fn drop(self: &mut Self) {
+    if (self.queue.get().growable) { self.queue.get().box.shut(); return; }
     self.queue.get().close(false);
     // Drop queued messages even when producers still hold references. This
     // releases any unanswered RPC slots and wakes their waiting clients.
@@ -466,10 +758,12 @@ pub owned struct Channel<T> {
 impl<T> Channel<T> {
   pub fn newQueue(a: SyncAllocRef, size: usize, bounded: bool) -> Result<Arc<Queue<T>>, AllocError> {
     if (size == 0) return .Err(.InvalidLayout);
-    slots := try Vec<Option<T>>.withCapacity(a.asAllocRef(), size);
-    for (i: usize = 0; i < size; i++) try slots.push(.None);
+    slots := try Vec<Option<T>>.withCapacity(a.asAllocRef(), bounded ? size : 0);
+    if (bounded) { for (i: usize = 0; i < size; i++) try slots.push(.None); }
     ring: Ring<T> = { .slots = slots, .senders = 1, .bounded = bounded, .wake = Option<Arc<WakeHandle>>.None };
-    shared: Queue<T> = { Mutex<Ring<T>>.new(ring), Condvar.new(), Condvar.new() };
+    box := Mailbox<T>.idle(a);
+    if (!bounded) { _ := try box.start(); }
+    shared: Queue<T> = { Mutex<Ring<T>>.new(ring), Condvar.new(), Condvar.new(), !bounded, box };
     return Arc<Queue<T>>.new(a, shared);
   }
   pub fn make(a: SyncAllocRef, size: usize, bounded: bool) -> Result<Self, AllocError> {

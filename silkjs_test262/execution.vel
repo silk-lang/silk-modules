@@ -1,7 +1,8 @@
 import silkjs as js { Bytecode, VM, Value, LexicalContext, Parser, ScopeInfo, RuntimeError, SyntaxError }
 import config { join, parent, find, fileError }
 import metadata { Metadata }
-import host { Host, HOST }
+import host { Host, HOST, STEP_LIMIT }
+import std.mem.allocator { SyncAllocRef }
 import std.mem { AllocRef, AllocError, SystemAllocator }
 import std.mem.metrics { MeteredAllocator, AllocationMetrics }
 import std.collections.bytes { ByteBuf }
@@ -111,6 +112,12 @@ impl Observation {
         .SyntaxError => "SyntaxError", .Unsupported => "Unsupported JavaScript feature", .Limit => "VM execution limit exceeded", _ => "VM execution failed",
       };
       try self.message.pushStr(kind);
+      // Name the binding or feature the VM recorded, as QuickJS does.
+      detail := vm.faultMessage();
+      if (detail.len != 0) {
+        try self.message.pushStr(": ");
+        try self.message.pushStr(detail);
+      }
     }
     offset: usize = vm.offset;
     if (offset > source.len) return .Ok(false);
@@ -171,7 +178,25 @@ fn dependency(a: AllocRef, program: &mut Bytecode, root: str, file: str, name: s
   }
   source := jsonCode.len() == 0 ? input.asStr() : jsonCode.asStr();
   parsed := match js.parse(a, source, LexicalContext.moduleSource()) {
-    .Ok(v) => v, .Err(e) => { return obs.syntax(path.asStr(), source, e); },
+    .Ok(v) => v, .Err(e) => {
+      if (!dynamic) return obs.syntax(path.asStr(), source, e);
+      if (e.fault == .Allocation) return .Err(.OutOfMemory);
+      // import() of a module with an early error rejects its promise with
+      // that SyntaxError. Load a stand-in whose evaluation throws it.
+      stub := try ByteBuf.fromStr(a, "throw new SyntaxError(");
+      try stub.push(39);
+      text := e.message();
+      for (i: usize = 0; i < text.len; i++) {
+        if (text[i] == 39 || text[i] == 92) try stub.push(92);
+        if (text[i] >= 32) try stub.push(text[i]);
+      }
+      try stub.pushStr("');");
+      failing := match js.parse(a, stub.asStr(), LexicalContext.moduleSource()) {
+        .Ok(v) => v, .Err(_) => { return obs.syntax(path.asStr(), source, e); },
+      };
+      _ := try program.addModule(path.asStr(), &failing);
+      return .Ok(true);
+    },
   };
   return addUnit(a, program, root, path.asStr(), &parsed, depth + 1, obs);
 }
@@ -237,16 +262,19 @@ fn harness(a: AllocRef, program: &mut Bytecode, code: &mut ByteBuf) -> Result<bo
 // actual source bytes in include order before reusing compiled code.
 pub owned struct Harness {
   pub program: Bytecode,
+  // The host-only image agents start from. Set by prepare.
+  pub image: *const Bytecode,
   ends: Vec<usize>,
   source: ByteBuf,
 }
 impl Harness {
   pub fn empty(a: AllocRef) -> Self {
-    result: Self = { Bytecode.bundle(a), Vec<usize>.new(a), ByteBuf.new(a) };
+    result: Self = { Bytecode.bundle(a), nullptr, Vec<usize>.new(a), ByteBuf.new(a) };
     return result;
   }
   pub fn prepare(self: &mut Self, a: AllocRef, image: &Bytecode, m: &Metadata) -> Result<bool, AllocError> {
     code := ByteBuf.new(a);
+    self.image = unsafe { @cast<*const Bytecode>(image) };
     self.ends.clear();
     for (i: usize = 0; i < m.includes.len(); i++) {
       path := try join(a, m.dir.asStr(), m.includes.asSlice()[i].asStr());
@@ -265,7 +293,7 @@ impl Harness {
     return harness(a, &mut self.program, &mut code);
   }
 }
-fn evaluate(a: AllocRef, cached: &Harness, m: &Metadata, strict: bool, prepared: bool, file: str, source: str, obs: &mut Observation) -> Result<Option<VM>, AllocError> {
+fn evaluate(a: AllocRef, heap: SyncAllocRef, cached: &Harness, m: &Metadata, strict: bool, prepared: bool, file: str, source: str, obs: &mut Observation) -> Result<Option<VM>, AllocError> {
   program := try cached.program.fork(a);
   ends := cached.ends.asSlice();
   entry: u32 = @cast<u32>(program.modules().len);
@@ -284,7 +312,9 @@ fn evaluate(a: AllocRef, cached: &Harness, m: &Metadata, strict: bool, prepared:
   }
   vm := VM.new(a, program);
   vm.prelude = entry - 1;
-  provider := Host.make(a, m.noBlock);
+  vm.limit = STEP_LIMIT;
+  vm.atomics.canBlock = !m.noBlock;
+  provider := Host.make(a, m.noBlock, heap, cached.image);
   fault := RuntimeError.None;
   if let .Err(e) = vm.runWith(HOST, &mut provider) { fault = e; }
   if (!prepared && !provider.ready) {
@@ -317,6 +347,7 @@ fn evaluate(a: AllocRef, cached: &Harness, m: &Metadata, strict: bool, prepared:
       }
     }
   }
+  provider.finish();
   try obs.printed.pushStr(vm.output());
   if (fault != .None) try obs.exception(&mut vm, fault, file, source, m.moduleMode);
   else if (m.asyncTest && (provider.complete != 1 || provider.failed)) try obs.fail ("TypeError: $DONE() not called");
@@ -333,9 +364,10 @@ pub fn run (a: AllocRef, cached: &Harness, m: &Metadata, strict: bool, prepared:
     .message = ByteBuf.new(a), .stack = ByteBuf.new(a), .printed = ByteBuf.new(a), .line = firstLine(source)
   };
   system := SystemAllocator.new();
+  shared := SystemAllocator.new();
   meter := MeteredAllocator.new(&mut system);
   {
-    vm := try evaluate(AllocRef.from(&mut meter), cached, m, strict, prepared, file, source, &mut obs);
+    vm := try evaluate(AllocRef.from(&mut meter), shared.syncAllocRef(), cached, m, strict, prepared, file, source, &mut obs);
     obs.memory = meter.snapshot();
   }
   obs.released = meter.snapshot();

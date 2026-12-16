@@ -1,0 +1,134 @@
+// Transport for $262.agent. Only owned text and buffer leases cross threads.
+// The board is shared by the test's main realm and every agent it starts;
+// the main realm joins all of them before its own VM is destroyed.
+import silkjs { BufferLease, RuntimeAllocator, WaiterDomain }
+import std.mem { AllocError }
+import std.mem.allocator { SyncAllocRef }
+import std.sync { Arc, Mutex }
+import std.sync.atomic { AtomicU32 }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.thread
+
+owned struct Mail { lease: BufferLease, value: f64, pending: bool, done: bool }
+owned struct Board {
+  heap: SyncAllocRef, reports: Vec<ByteBuf>, mail: Vec<Mail>,
+}
+// A lease has an atomic reference count. Every other field is touched
+// only while the board's mutex is held.
+unsafe impl Send for Board {}
+
+// One side's handle. The main realm has index NONE and the root domain.
+pub const NONE: usize = ~0usize;
+pub owned struct Link {
+  board: Arc<Mutex<Board>>,
+  stop: Arc<AtomicU32>,
+  pub domain: WaiterDomain,
+  pub memory: RuntimeAllocator,
+  pub heap: SyncAllocRef,
+  pub index: usize,
+}
+unsafe impl Send for Link {}
+
+pub owned struct Broadcast { pub lease: BufferLease, pub value: f64 }
+
+impl Link {
+  pub fn root(heap: SyncAllocRef) -> Result<Self, AllocError> {
+    memory := try RuntimeAllocator.make(heap);
+    domain := try WaiterDomain.make(&memory);
+    a := heap.asAllocRef();
+    b: Board = { heap, Vec<ByteBuf>.new(a), Vec<Mail>.new(a) };
+    board := try Arc<Mutex<Board>>.new(heap, Mutex<Board>.new(b));
+    stop := try Arc<AtomicU32>.new(heap, AtomicU32.new(0));
+    return .Ok({ board, stop, domain, memory, heap, NONE });
+  }
+  // Each agent waits in its own cancellation scope on the shared queue.
+  pub fn child(self: &Self) -> Result<Self, AllocError> {
+    memory := try RuntimeAllocator.make(self.heap);
+    domain := try self.domain.cancellable(&memory);
+    guard := self.board.get().lock();
+    mail := &mut guard.getMut().mail;
+    slot: Mail = { BufferLease.empty(), 0.0, false, false };
+    try mail.push(slot);
+    return .Ok({ self.board.clone(), self.stop.clone(), domain, memory, self.heap, mail.len() - 1 });
+  }
+  // The flag's address is stable for as long as any link is alive.
+  pub fn stopAddress(self: &Self) -> usize {
+    return unsafe { @cast<usize>(@cast<*const AtomicU32>(self.stop.get())) };
+  }
+  pub fn inside(self: &Self) -> bool { return self.index != NONE; }
+  pub fn stopping(self: &Self) -> bool { return self.stop.get().load(.Acquire) != 0; }
+  pub fn halt(self: &Self) { self.stop.get().store(1, .Release); }
+
+  pub fn report(self: &Self, text: str) -> Result<bool, AllocError> {
+    guard := self.board.get().lock();
+    b := guard.getMut();
+    return b.reports.push(try ByteBuf.fromStr(b.heap.asAllocRef(), text));
+  }
+  pub fn takeReport(self: &Self) -> Option<ByteBuf> {
+    guard := self.board.get().lock();
+    b := guard.getMut();
+    if (b.reports.len() == 0) return .None;
+    return b.reports.remove(0);
+  }
+
+  // Publish to every live agent, then wait until each has taken its copy
+  // or left. Matches run-test262.c, which also blocks the sender.
+  pub fn broadcast(self: &Self, lease: &BufferLease, value: f64) {
+    {
+      guard := self.board.get().lock();
+      mail := guard.getMut().mail.asMutSlice();
+      for (i: usize = 0; i < mail.len; i++) {
+        if (mail[i].done) continue;
+        mail[i].lease = lease.snapshot(lease.length());
+        mail[i].value = value;
+        mail[i].pending = true;
+      }
+    }
+    while (!self.stopping()) {
+      waiting := false;
+      {
+        guard := self.board.get().lock();
+        mail := guard.get().mail.asSlice();
+        for (i: usize = 0; i < mail.len; i++) if (mail[i].pending && !mail[i].done) waiting = true;
+      }
+      if (!waiting) return;
+      thread.sleepNs(50000);
+    }
+  }
+  // Block the agent until a broadcast arrives or the test is torn down.
+  pub fn receive(self: &Self) -> Option<Broadcast> {
+    while (!self.stopping()) {
+      {
+        guard := self.board.get().lock();
+        slot := &mut guard.getMut().mail.asMutSlice()[self.index];
+        if (slot.pending) {
+          slot.pending = false;
+          out: Broadcast = { slot.lease.snapshot(slot.lease.length()), slot.value };
+          slot.lease = BufferLease.empty();
+          return .Some(out);
+        }
+      }
+      thread.sleepNs(50000);
+    }
+    return .None;
+  }
+  pub fn leave(self: &Self) {
+    guard := self.board.get().lock();
+    slot := &mut guard.getMut().mail.asMutSlice()[self.index];
+    slot.done = true;
+    slot.pending = false;
+    slot.lease = BufferLease.empty();
+  }
+  pub fn live(self: &Self) -> usize {
+    guard := self.board.get().lock();
+    mail := guard.get().mail.asSlice();
+    n: usize = 0;
+    for (i: usize = 0; i < mail.len; i++) if (!mail[i].done) n++;
+    return n;
+  }
+}
+
+pub fn stopped(context: usize) -> bool {
+  return unsafe { (*@cast<*const AtomicU32>(context)).load(.Acquire) != 0 };
+}
