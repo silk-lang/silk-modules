@@ -32,10 +32,18 @@ pub enum Op : u8 {
   Pop, Dup, Completion, Unary, Binary, Update, UpdateField, Return, Jump, FalseJump, TrueJump,
   ShortCircuit, DefaultArg, Optional, Call, Construct, Object, Array, Get, GetRef, Method, Set, Delete,
   Define, Append, Spread, IterNext, Catch, EndCatch, Throw, Unsupported,
-  Meta, DynamicImport, Using, Await, ClassMember, PrivateKey, IterClose, Renew, Inherit, Super, SuperCall, Finally, Finish, Debug, Switch, LoadField, Yield, Resume, Delegate, Unpack, Template,
+  Meta, DynamicImport, Using, Await, ClassMember, PrivateKey, IterClose, Renew, Inherit, Super, SuperCall, Finally, Finish, Debug, Switch, LoadField, Yield, Resume, Delegate, Unpack, Template, With,
 }
 
 pub const PROTOTYPE_LITERAL: i32 = -1;
+// Operations of a With instruction, stored above the update delta.
+pub const WITH_LOAD: i32 = 0;
+pub const WITH_STORE: i32 = 1;
+pub const WITH_ASSIGN: i32 = 2;
+pub const WITH_UPDATE: i32 = 3;
+pub const WITH_CALL: i32 = 4;
+pub const WITH_DELETE: i32 = 5;
+pub const WITH_ENTER: i32 = 6;
 
 pub struct Instruction {
   pub op: Op,
@@ -308,6 +316,7 @@ struct Builder<'a> {
 }
 
 fn outerDepth(e: &Builder) -> Result<u32,AllocError>;
+fn localSlot(e: &Builder, id: u32) -> u32;
 impl Builder {
   fn next(self: &Self, id: u32) -> u32 {
     if (id == NO_NODE) return NO_NODE;
@@ -353,7 +362,43 @@ impl Builder {
     return self.bc.strings.intern(self.parser.lexer.atomName(atom));
   }
 
+  // Probe every with object between a name and its binding, innermost
+  // first. A hit performs the operation on the object and jumps to the
+  // end of the returned list. The caller emits the ordinary access next.
+  fn withProbes(self: &mut Self, id: u32, kind: i32, delta: i32) -> Result<u32, AllocError> {
+    ends := NO_NODE;
+    if (self.scopes.withs == 0) return .Ok(ends);
+    sites := self.scopes.sites();
+    idx := sites[id].binding;
+    stop := idx == NO_NODE ? NO_NODE : self.scopes.bindings()[idx].scope;
+    cursor := id;
+    atom := NO_NODE;
+    while (cursor != stop) {
+      up := sites[cursor].parent;
+      if (up == NO_NODE) break;
+      if (self.tree[up].kind == Kind.With && self.tree[up].firstChild != cursor) {
+        if (atom == NO_NODE) { detail := self.tree[id].detail; atom = try self.name(detail); }
+        try self.direct(up, .Load, 0);
+        probe := try self.write(.With, kind*8 + delta + 2, atom, 0);
+        ends = try self.write(.Jump, 0, ends, 0);
+        self.bc.instructions.asMutSlice()[probe].y = self.pc();
+      }
+      cursor = up;
+    }
+    return .Ok(ends);
+  }
+
   fn variable(self: &mut Self, id: u32, op: Op, mode: i32) -> Result<u32, AllocError> {
+    if (self.scopes.withs == 0) return self.direct(id, op, mode);
+    kind: i32 = op == .Load ? WITH_LOAD : op == .Update ? WITH_UPDATE :
+      (op == .Store && mode == 0) ? WITH_STORE : WITH_ASSIGN;
+    ends := try self.withProbes(id, kind, op == .Update ? mode : 0);
+    pc := try self.direct(id, op, mode);
+    self.patchAll(ends);
+    return .Ok(pc);
+  }
+
+  fn direct(self: &mut Self, id: u32, op: Op, mode: i32) -> Result<u32, AllocError> {
     node := self.tree[id];
     idx := self.scopes.sites()[id].binding;
     if (idx == NO_NODE) {
@@ -710,7 +755,7 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
       if (id!=i) continue;
       key:=try e.name(binding.atom);
       // Reuse the lexical TDZ, const, import and class slot encoding.
-      pc:=try e.variable(binding.declaration,.Load,0);
+      pc:=try e.direct(binding.declaration,.Load,0);
       load:=e.bc.instructions.asSlice()[pc];
       e.bc.instructions.truncate(pc);
       if (load.op!=.Load) continue;
@@ -761,7 +806,21 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     try e.write(.Method,parent ? 1 : 0,name,0);
   } else {
     bare = true;
-    try emitPart(e,callee);
+    target := callee;
+    while (e.tree[target].kind == Kind.Group) target = e.tree[target].firstChild;
+    if (e.scopes.withs != 0 && n.kind != Kind.New && e.tree[target].kind == Kind.Identifier) {
+      // A function found on a with object receives that object as this.
+      first := e.pc();
+      try e.simple(.Undefined);
+      ends := try e.withProbes(target, WITH_CALL, 0);
+      if (ends == NO_NODE) e.bc.instructions.truncate(first);
+      else {
+        bare = false;
+        try e.direct(target, .Load, 0);
+        e.patchAll(ends);
+      }
+    }
+    if (bare) try emitPart(e,callee);
   }
   if ((n.flags & ast.OPTIONAL) != 0) try guard(e,!bare);
   count: u32 = 0;
@@ -1567,6 +1626,11 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
     if (op == tok.TOK_DELETE && e.tree[left].kind == Kind.Member) {
       try member(e, left);
       try e.simple(.Delete);
+    } else if (op == tok.TOK_DELETE && e.scopes.withs != 0 && e.tree[left].kind == Kind.Identifier) {
+      ends := try e.withProbes(left, WITH_DELETE, 0);
+      try e.direct(left, .Load, 0);
+      try e.write(.Unary, op, 0, 0);
+      e.patchAll(ends);
     } else {
       if (op == tok.TOK_TYPEOF && e.tree[left].kind == Kind.Identifier) try e.variable(left, .Load, 1);
       else try emit(e, left);
@@ -1584,6 +1648,13 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       literal := takeLiteral(e,right,rightStart);
       try e.write(.Binary, op, 0, literal);
     }
+  } else if (k == Kind.With) {
+    try emit(e, left);
+    try e.write(.With, WITH_ENTER*8, 0, 0);
+    slot := localSlot(e, id);
+    if (e.inLoop) try e.write(.Renew, 1, slot, 0);
+    try e.direct(id, .Init, 0);
+    try emit(e, right);
   } else try e.write(.Unsupported, @cast<i32>(k), 0, 0);
   return .Ok(true);
 }
