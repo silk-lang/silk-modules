@@ -1,11 +1,12 @@
 import graphics.scene_properties { LayerOverride, resolveLayerWith }
 // Reference CPU compositor for the retained display list. Colors in a scene
 // are straight sRGB, texture and destination pixels premultiplied RRGGBBAA.
-import graphics.ui_scene { Scene, Primitive, PrimitiveKind, Background, GradientShape, Bounds, ContentMask, NO_MASK }
+import graphics.ui_scene { Scene, Primitive, PrimitiveKind, Background, GradientShape, Bounds, ContentMask, NO_MASK, SURFACE_TEXTURE_BASE, ScrollPosition, Matrix3, matrixOf }
 import graphics.scene_bounds { Radii, Insets, clamp01, high, low, floorPixel }
 import graphics.math as m
 import vector_coverage as vc { Path, VectorError }
 import std.math
+import std.num { f64IsFinite }
 import graphics.geometry as geo
 import graphics.color { over, opacity, premultiply }
 import graphics.blend { Blend, blend }
@@ -441,30 +442,99 @@ fn blur(a: AllocRef, width: usize, pixels: &mut [u32], sigma: f32) -> Result<boo
   scratch := try Vec<u32>.zeroed(a,width > height ? width : height);
   return .Ok(gaussianBlur(width,pixels,scratch.asMutSlice(),sigma,sigma));
 }
+// A scroll group that needs no surface of its own paints straight into
+// its parent, cut to this box.
+struct Clip { on: bool, bounds: Bounds }
+impl Clip {
+  fn coverage(self: &Self, x: f32, y: f32) -> f32 {
+    b := self.bounds;
+    w := low(b.xMax,x+1)-high(b.xMin,x);
+    h := low(b.yMax,y+1)-high(b.yMin,y);
+    if (w <= 0 || h <= 0) return 0;
+    return w*h;
+  }
+}
+// The inverse of a column major matrix, or false for a singular one.
+fn invert(matrix: &Matrix3, out: &mut [9]f64) -> bool {
+  v: [9]f64 = {};
+  for (i: usize = 0; i < 9; i++) v[i] = @cast<f64>(matrix.v[i]);
+  c0 := v[4]*v[8]-v[7]*v[5];
+  c1 := v[7]*v[2]-v[1]*v[8];
+  c2 := v[1]*v[5]-v[4]*v[2];
+  det := v[0]*c0+v[3]*c1+v[6]*c2;
+  if (!(det != 0) || !f64IsFinite(1/det)) return false;
+  out[0] = c0/det;
+  out[1] = c1/det;
+  out[2] = c2/det;
+  out[3] = (v[6]*v[5]-v[3]*v[8])/det;
+  out[4] = (v[0]*v[8]-v[6]*v[2])/det;
+  out[5] = (v[3]*v[2]-v[0]*v[5])/det;
+  out[6] = (v[3]*v[7]-v[6]*v[4])/det;
+  out[7] = (v[6]*v[1]-v[0]*v[7])/det;
+  out[8] = (v[0]*v[4]-v[3]*v[1])/det;
+  return true;
+}
+// The whole-pixel part of a transformed layer's own space that drawing
+// region needs. Keeps source origins that are negative or far away.
+fn sourceArea(inv: &[9]f64, source: Bounds, region: Bounds) -> Bounds {
+  rect := source;
+  lo: [2]f64 = { 0, 0 };
+  hi: [2]f64 = { 0, 0 };
+  front := true;
+  for (i: usize = 0; i < 4 && front; i++) {
+    x := @cast<f64>(i == 0 || i == 3 ? region.xMin : region.xMax);
+    y := @cast<f64>(i < 2 ? region.yMin : region.yMax);
+    w := inv[2]*x+inv[5]*y+inv[8];
+    if (!(w > 0.000001)) { front = false; break; }
+    sx := (inv[0]*x+inv[3]*y+inv[6])/w;
+    sy := (inv[1]*x+inv[4]*y+inv[7])/w;
+    if (i == 0 || sx < lo[0]) lo[0] = sx;
+    if (i == 0 || sx > hi[0]) hi[0] = sx;
+    if (i == 0 || sy < lo[1]) lo[1] = sy;
+    if (i == 0 || sy > hi[1]) hi[1] = sy;
+  }
+  if (front) rect = rect.intersect({ @cast<f32>(lo[0]-1),@cast<f32>(lo[1]-1),@cast<f32>(hi[0]+1),@cast<f32>(hi[1]+1) });
+  if (!rect.valid()) return Bounds.empty();
+  return rect.pixels();
+}
 struct Painter<'a> {
   a: AllocRef,
   scene: &'a Scene,
   textures: &'a [SceneTexture<'a>],
   overrides: &'a [LayerOverride],
+  newer: &'a [ScrollPosition],
   width: usize,
   screen: Bounds,
 }
 impl<'a> Painter<'a> {
-  fn paint(self: &Self, p: &Primitive, dst: &mut [u32]) -> Result<bool, AllocError> {
-    region := p.paintBounds().intersect(p.mask.bounds).pixels().intersect(self.screen);
+  fn scrollOf(self: &Self, node: u32) -> ScrollPosition {
+    for (i: usize = 0; i < self.newer.len; i++) if (self.newer[i].node == node) return self.newer[i];
+    return self.scene.scrollPosition(node);
+  }
+  fn paint(self: &Self, given: &Primitive, dst: &mut [u32], cut: &Clip) -> Result<bool, AllocError> {
+    copy := *given;
+    region := copy.paintBounds().intersect(copy.mask.bounds).pixels().intersect(self.screen);
+    if (cut.on) region = region.intersect(cut.bounds.pixels());
     if (!region.valid()) return .Ok(true);
-    sprite := p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph;
+    sprite := copy.kind == PrimitiveKind.Image || copy.kind == PrimitiveKind.Glyph;
     tex: usize = 0;
     if (sprite) {
-      while (tex < self.textures.len && self.textures[tex].texture != p.tile.texture) tex++;
+      while (tex < self.textures.len && self.textures[tex].texture != copy.tile.texture) tex++;
       if (tex == self.textures.len) return .Ok(true);
       texture := self.textures[tex];
-      if (texture.width < p.tile.bounds.xMax || texture.pixels.len/texture.width < p.tile.bounds.yMax ||
-          texture.pixels.len > 16777216) return .Ok(true);
+      if (texture.width == 0 || texture.pixels.len > 16777216) return .Ok(true);
+      if (copy.tile.texture >= SURFACE_TEXTURE_BASE) {
+        // A surface's source is cut to its texture, as on the GPU.
+        rows := texture.pixels.len/texture.width;
+        if (copy.tile.bounds.xMax > texture.width) copy.tile.bounds.xMax = @cast<u32>(texture.width);
+        if (copy.tile.bounds.yMax > rows) copy.tile.bounds.yMax = @cast<u32>(rows);
+        if (copy.tile.bounds.xMin >= copy.tile.bounds.xMax || copy.tile.bounds.yMin >= copy.tile.bounds.yMax) return .Ok(true);
+      } else if (texture.width < copy.tile.bounds.xMax || texture.pixels.len/texture.width < copy.tile.bounds.yMax) return .Ok(true);
     }
+    p := &copy;
     b := p.bounds;
     if (p.kind == PrimitiveKind.Underline && !p.wavy) b.yMax = low(b.yMax,b.yMin+high(0,p.thickness));
-    shape := ContentMask.rounded(b,p.cornerRadii);
+    shape := ContentMask.rounded(sprite ? p.shape() : b,p.cornerRadii);
     i := p.borderWidths;
     inside := ContentMask.rounded({ b.xMin+i.left,b.yMin+i.top,b.xMax-i.right,b.yMax-i.bottom },shape.radii.inset(i));
     hasBorder := p.hasBorder();
@@ -511,13 +581,16 @@ impl<'a> Painter<'a> {
     clip := p.mask.bounds;
     fullMask := !p.mask.radii.rounded() && region.xMin>=clip.xMin && region.xMax<=clip.xMax &&
       region.yMin>=clip.yMin && region.yMax<=clip.yMax;
-    fullShape := !shape.radii.rounded() && region.xMin>=b.xMin && region.xMax<=b.xMax &&
-      region.yMin>=b.yMin && region.yMax<=b.yMax;
+    fullShape := !shape.radii.rounded() && region.xMin>=shape.bounds.xMin && region.xMax<=shape.bounds.xMax &&
+      region.yMin>=shape.bounds.yMin && region.yMax<=shape.bounds.yMax;
+    partial := cut.on && !(region.xMin>=cut.bounds.xMin && region.xMax<=cut.bounds.xMax &&
+      region.yMin>=cut.bounds.yMin && region.yMax<=cut.bounds.yMax);
     for (row := @cast<usize>(region.yMin); row < @cast<usize>(region.yMax); row++) {
       for (col := @cast<usize>(region.xMin); col < @cast<usize>(region.xMax); col++) {
         x := @cast<f32>(col);
         y := @cast<f32>(row);
         mask := fullMask ? p.opacity : p.mask.coverage(x,y)*p.opacity;
+        if (partial) mask *= cut.coverage(x,y);
         if (!(mask > 0)) continue;
         outer: f32 = fullShape ? 1 : outside.at(&shape,x,y);
         pixel := solid;
@@ -564,17 +637,19 @@ impl<'a> Painter<'a> {
     }
     return .Ok(true);
   }
-  fn layer(self: &Self, layer: u32, dst: &mut [u32], dx: f32, dy: f32, depth: usize) -> Result<bool, AllocError> {
+  fn layer(self: &Self, layer: u32, dst: &mut [u32], dx: f32, dy: f32, depth: usize, cut: &Clip) -> Result<bool, AllocError> {
     if (depth >= 64) return .Ok(false);
     batches := self.scene.batches(layer);
+    open: Clip = {};
     for (k: usize = 0; k < batches.len; k++) {
       batch := batches[k];
       for (j := batch.start; j < batch.end; j++) {
         p := *self.scene.primitive(layer,batch.kind,j);
         p.bounds = p.bounds.moved(dx,dy);
         p.mask = p.mask.moved(dx,dy);
+        if (p.clipped) p.clipBounds = p.clipBounds.moved(dx,dy);
         if (p.kind != PrimitiveKind.Layer) {
-          painted := try self.paint(&p,dst);
+          painted := try self.paint(&p,dst,cut);
           if (!painted) return .Ok(false);
           continue;
         }
@@ -584,45 +659,74 @@ impl<'a> Painter<'a> {
         p.bounds = info.bounds.moved(dx,dy);
         p.mask = info.mask.moved(dx,dy);
         region := p.bounds.intersect(p.mask.bounds).pixels().intersect(self.screen);
+        if (cut.on) region = region.intersect(cut.bounds.pixels());
         if (!region.valid()) continue;
-        // A transformed subtree paints in local space. Scrolling its source
-        // before projection can crop pixels that move back into view.
-        childX := info.transformed ? 0 : dx;
-        childY := info.transformed ? 0 : dy;
+        scrollX: f32 = 0;
+        scrollY: f32 = 0;
         if (info.scrolling) {
-          scroll := self.scene.scrollPosition(info.scroll.node);
-          childX += info.scroll.x.at(scroll.x);
-          childY += info.scroll.y.at(scroll.y);
+          scroll := self.scrollOf(info.scroll.node);
+          scrollX = info.scroll.x.at(scroll.x);
+          scrollY = info.scroll.y.at(scroll.y);
         }
-        content := try Vec<u32>.zeroed(self.a,dst.len);
-        rendered := try self.layer(p.layer,content.asMutSlice(),childX,childY,depth+1);
-        if (!rendered) return .Ok(false);
         effects := &info.effects;
-        blurred := try blur(self.a,self.width,content.asMutSlice(),effects.blur);
+        if (info.scrolling && !info.transformed && info.isolation.opacity == 1 && info.isolation.blend == Blend.Normal &&
+            !effects.enabled() && info.maskLayer == NO_MASK && !p.mask.radii.rounded()) {
+          // The group's primitives land moved and cut, with no surface
+          // between them and the parent.
+          inner: Clip = { true, cut.on ? p.mask.bounds.intersect(cut.bounds) : p.mask.bounds };
+          direct := try self.layer(p.layer,dst,dx+scrollX,dy+scrollY,depth+1,&inner);
+          if (!direct) return .Ok(false);
+          continue;
+        }
+        // A transformed subtree paints in its own space, on a canvas
+        // holding just the part of it this region can show. Scrolling
+        // its source before projection would crop pixels that move back
+        // into view.
+        local := *self;
+        childX := dx+scrollX;
+        childY := dy+scrollY;
+        inverse: [9]f64 = {};
+        if (info.transformed) {
+          matrix := info.projective ? info.matrix : matrixOf(info.transform);
+          if (!invert(&matrix,&mut inverse)) continue;
+          src := sourceArea(&inverse,info.source.pixels(),region.moved(-dx,-dy));
+          if (!src.valid()) continue;
+          if (src.width()*src.height() > 67108864) return .Ok(false);
+          local.width = @cast<usize>(src.width());
+          local.screen = Bounds.rect(0,0,src.width(),src.height());
+          childX = scrollX-src.xMin;
+          childY = scrollY-src.yMin;
+        }
+        lw := local.width;
+        size := lw*@cast<usize>(local.screen.height());
+        content := try Vec<u32>.zeroed(self.a,size);
+        rendered := try local.layer(p.layer,content.asMutSlice(),childX,childY,depth+1,&open);
+        if (!rendered) return .Ok(false);
+        blurred := try blur(self.a,lw,content.asMutSlice(),effects.blur);
         if (!blurred) return .Ok(false);
         if (effects.hasColor) {
-          for (i: usize = 0; i < dst.len; i++) { pixel := content.asSlice()[i]; content.asMutSlice()[i] = effects.color.pixel(pixel); }
+          for (i: usize = 0; i < size; i++) { pixel := content.asSlice()[i]; content.asMutSlice()[i] = effects.color.pixel(pixel); }
         }
         if ((effects.shadow & 255) != 0) {
           cast := Vec<u32>.new(self.a);
           try cast.pushSlice(content.asSlice());
-          filtered := try blur(self.a,self.width,cast.asMutSlice(),effects.shadowBlur);
+          filtered := try blur(self.a,lw,cast.asMutSlice(),effects.shadowBlur);
           if (!filtered) return .Ok(false);
           color := premultiply(effects.shadow);
-          for (i: usize = 0; i < dst.len; i++) {
-            sx := @cast<i64>(i%self.width) - effects.shadowX;
-            sy := @cast<i64>(i/self.width) - effects.shadowY;
-            if (sx < 0 || sy < 0 || @cast<usize>(sx) >= self.width || @cast<usize>(sy) >= dst.len/self.width) continue;
-            src := cast.asSlice()[@cast<usize>(sy)*self.width+@cast<usize>(sx)];
+          for (i: usize = 0; i < size; i++) {
+            sx := @cast<i64>(i%lw) - effects.shadowX;
+            sy := @cast<i64>(i/lw) - effects.shadowY;
+            if (sx < 0 || sy < 0 || @cast<usize>(sx) >= lw || @cast<usize>(sy) >= size/lw) continue;
+            src := cast.asSlice()[@cast<usize>(sy)*lw+@cast<usize>(sx)];
             pixel := content.asSlice()[i];
             content.asMutSlice()[i] = over(pixel,opacity(color,@cast<u8>(src&255)));
           }
         }
         if (info.maskLayer != NO_MASK) {
-          clip := try Vec<u32>.zeroed(self.a,dst.len);
-          clipped := try self.layer(info.maskLayer,clip.asMutSlice(),childX,childY,depth+1);
+          clip := try Vec<u32>.zeroed(self.a,size);
+          clipped := try local.layer(info.maskLayer,clip.asMutSlice(),childX,childY,depth+1,&open);
           if (!clipped) return .Ok(false);
-          for (i: usize = 0; i < dst.len; i++) {
+          for (i: usize = 0; i < size; i++) {
             pixel := content.asSlice()[i];
             content.asMutSlice()[i] = opacity(pixel,@cast<u8>(clip.asSlice()[i]&255));
           }
@@ -634,21 +738,22 @@ impl<'a> Painter<'a> {
           if (!filtered) return .Ok(false);
         }
         glass := ContentMask.rounded(effects.clip.moved(dx,dy),effects.radii);
-        inverse := geo.identity();
-        if (info.transformed) {
-          inverse = match geo.inverse(info.transform) { .Some(t) => t, .None => { continue; } };
-        }
         for (y := @cast<usize>(region.yMin); y < @cast<usize>(region.yMax); y++) {
           for (x := @cast<usize>(region.xMin); x < @cast<usize>(region.xMax); x++) {
             index := y*self.width+x;
-            source := content.asSlice()[index];
+            source: u32 = 0;
             if (info.transformed) {
-              point := geo.mapPoint(inverse,geo.point(@cast<f64>(x)+0.5-dx,@cast<f64>(y)+0.5-dy));
-              sx := point.x;
-              sy := point.y;
-              source = mapped(content.asSlice(),self.width,@cast<f32>(sx)-0.5,@cast<f32>(sy)-0.5);
-            }
+              px := @cast<f64>(x)+0.5-dx;
+              py := @cast<f64>(y)+0.5-dy;
+              w := inverse[2]*px+inverse[5]*py+inverse[8];
+              if (w > 0.000001) {
+                sx := (inverse[0]*px+inverse[3]*py+inverse[6])/w;
+                sy := (inverse[1]*px+inverse[4]*py+inverse[7])/w;
+                source = mapped(content.asSlice(),lw,@cast<f32>(sx-0.5+(childX-scrollX)),@cast<f32>(sy-0.5+(childY-scrollY)));
+              }
+            } else source = content.asSlice()[index];
             amount := p.opacity * p.mask.coverage(@cast<f32>(x),@cast<f32>(y));
+            if (cut.on) amount *= cut.coverage(@cast<f32>(x),@cast<f32>(y));
             if (!backdrop.isEmpty()) dst[index] = lerp(dst[index],backdrop.asSlice()[index],amount*glass.coverage(@cast<f32>(x),@cast<f32>(y)));
             pixel := opacity(source,alpha(amount));
             dst[index] = blend(pixel,dst[index],info.isolation.blend,true);
@@ -659,11 +764,23 @@ impl<'a> Painter<'a> {
     return .Ok(true);
   }
 }
-pub fn drawSceneWithOverrides(a: AllocRef, scene: &Scene, width: usize, pixels: &mut [u32], textures: &[SceneTexture], overrides: &[LayerOverride]) -> Result<bool, AllocError> {
+// As drawSceneWithOverrides, with scroll positions newer than the ones
+// the scene was painted at. A wheel delta moves retained groups this way
+// without painting the scene again.
+pub fn drawSceneScrolledWithOverrides(a: AllocRef, scene: &Scene, newer: &[ScrollPosition], width: usize, pixels: &mut [u32], textures: &[SceneTexture], overrides: &[LayerOverride]) -> Result<bool, AllocError> {
   if (!scene.finished() || width == 0 || pixels.len == 0 || pixels.len % width != 0 || pixels.len > 67108864 ||
       width > 16777216 || pixels.len/width > 16777216) return .Ok(false);
-  painter: Painter = { a,scene,textures,overrides,width,Bounds.rect(0,0,@cast<f32>(width),@cast<f32>(pixels.len/width)) };
-  return painter.layer(0,pixels,0,0,0);
+  painter: Painter = { a,scene,textures,overrides,newer,width,Bounds.rect(0,0,@cast<f32>(width),@cast<f32>(pixels.len/width)) };
+  open: Clip = {};
+  return painter.layer(0,pixels,0,0,0,&open);
+}
+pub fn drawSceneScrolled(a: AllocRef, scene: &Scene, newer: &[ScrollPosition], width: usize, pixels: &mut [u32], textures: &[SceneTexture]) -> Result<bool, AllocError> {
+  empty: &[LayerOverride] = {};
+  return drawSceneScrolledWithOverrides(a,scene,newer,width,pixels,textures,empty);
+}
+pub fn drawSceneWithOverrides(a: AllocRef, scene: &Scene, width: usize, pixels: &mut [u32], textures: &[SceneTexture], overrides: &[LayerOverride]) -> Result<bool, AllocError> {
+  still: &[ScrollPosition] = {};
+  return drawSceneScrolledWithOverrides(a,scene,still,width,pixels,textures,overrides);
 }
 pub fn drawScene(a: AllocRef, scene: &Scene, width: usize, pixels: &mut [u32], textures: &[SceneTexture]) -> Result<bool, AllocError> {
   empty: &[LayerOverride] = {};
