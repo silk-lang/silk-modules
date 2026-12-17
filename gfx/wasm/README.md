@@ -143,9 +143,11 @@ VM, so millisecond values are noisy.
 | core size, raw / gzip (bytes) | 407,585 / 138,469 | 29,587 / 13,426 | 34,028 / 14,481 |
 | motion size, raw / gzip (bytes) | 11,923,386 / 4,602,054 | 573,089 / 197,710 | 624,462 / 217,977 |
 
-The Vel core guest replays a retained command list, so a steady frame makes
-2 WebGPU calls where Silk makes 46. The motion guest is smaller because it
-links only the text and vector code the reactor reaches. This suite does not
+The call counts are instrumented host imports, and the Vel guests call a
+coarser JavaScript host than Silk's per-function WebGPU bridge, so they do not
+compare WebGPU work one to one. The size gap reflects that host split and how
+much code each reactor links; it is not a feature difference, since both
+sides pass the same gates. This suite does not
 cover the Studio pipeline; a browser comparison of Silk's engine reactor with
 the Studio guest is still open.
 
