@@ -91,3 +91,14 @@ The example also runs Silk gates ported from `gfx/modules/tests/src`, with the o
 `raycastGeometry(&ray, &model, kind)` and `raycastLocalBounds(&ray, &model, bounds)` return the nearest nonnegative distance parameter and its world-space point. Use a normalized world ray for distance in world units. The transformed direction retains its length so a nonuniform scale preserves that parameter.
 
 For a row of parallel rays against a sphere, pass the first ray, world-space spacing vector, transform and a mutable slice of `RowHit` to `raycastSphereRow`. The output length determines the number of rays. Only the returned prefix contains hits, ordered by column. A singular transform produces no hits. [The benchmark](bench/) compares scalar and row queries with the original Silk workload.
+
+## Custom meshes and albedo textures
+
+`createCustomMesh`, `createAlbedoTexture`, `updateAlbedoTexture` and
+`setSparseDraws` match Silk's sparse PBR draws. The engine owns CPU copies of
+each mesh and RGBA8 texture and keeps the GPU copies just above the canvas
+target, so text, layer and post changes keep them. A resize or a pipeline
+rebuild drops the GPU copies and the next frame uploads them again. A same-size
+texture update writes in place. Destroying a mesh or texture removes the draws
+that use it, and stale handles return `InvalidHandle`. `example/custom_tests.vel`
+covers these cases.
