@@ -86,6 +86,8 @@ The example also runs Silk gates ported from `gfx/modules/tests/src`, with the o
 
 ## Picking
 
+`canonicalizeCamera(&camera,width,height)` checks a `Camera` against a viewport in Silk's order and returns a `CanonicalCamera` with the view projection and its inverse, or the first `CameraError`. `screenRay(&cam,x,y)` gives the world ray through normalized device coordinates. `Camera.perspective` uses Y up, near 0.1 and far 80 as in Silk. The example runs gfx-api Gate G with these.
+
 `raycastGeometry(&ray, &model, kind)` and `raycastLocalBounds(&ray, &model, bounds)` return the nearest nonnegative distance parameter and its world-space point. Use a normalized world ray for distance in world units. The transformed direction retains its length so a nonuniform scale preserves that parameter.
 
 For a row of parallel rays against a sphere, pass the first ray, world-space spacing vector, transform and a mutable slice of `RowHit` to `raycastSphereRow`. The output length determines the number of rays. Only the returned prefix contains hits, ordered by column. A singular transform produces no hits. [The benchmark](bench/) compares scalar and row queries with the original Silk workload.
