@@ -16,6 +16,7 @@ SCENES = (
     "gallery-start", "gallery-menu", "gallery-dialog", "gallery-lists",
     "counter-start", "counter-running", "todo-start", "todo-done-filter", "todo-highlight",
     "notes-start", "notes-edited", "notes-asking-dark",
+    "mirror-start", "mirror-open", "mirror-second",
 )
 ORACLE = HERE / "oracle"
 SOURCE = HERE.parents[3] / "modules/loom/modules"
