@@ -5195,7 +5195,19 @@ fn patternIndex(vm: &mut VM,obj: Value,v: Value) -> Result<bool,AllocError> {
 
 fn patternLength(vm: &mut VM,obj: Value) -> Result<usize,AllocError> {
   if (obj.tag == .Pattern && vm.objects.asSlice()[obj.id].fields.isEmpty()) return .Ok(vm.objects.asSlice()[obj.id].mapped);
-  v := try patternRead(vm,obj,"lastIndex");
+  v := undefined();
+  // lastIndex is a non-configurable own data property, so a pattern's own
+  // field is the value; only other receivers need the full lookup.
+  found := false;
+  if (obj.tag == .Pattern) {
+    key := try patternName(vm,"lastIndex");
+    i := vm.field(obj,key);
+    if (i < vm.objects.asSlice()[obj.id].fields.len()) {
+      field := &vm.objects.asSlice()[obj.id].fields.asSlice()[i];
+      if (!field.accessor && field.valueTag != .Binding) { v = field.data(); found = true; }
+    }
+  }
+  if (!found) v = try patternRead(vm,obj,"lastIndex");
   if (vm.fault != .None) return .Ok(0);
   n := v.tag == .Number ? v.number : try numberInput(vm,v);
   return .Ok(@cast<usize>(integer.numberToLength(n)));
@@ -5339,14 +5351,20 @@ fn patternNamed(vm: &mut VM,groups: Value,name: str,value: Value) -> Result<bool
   return assign(vm,groups,key,value,OWN_DATA);
 }
 
-fn patternDefine(vm: &mut VM,obj: Value,name: str,value: Value) -> Result<bool,AllocError> {
+// A fresh array's named data property: it has no such key yet and no
+// setter can observe the definition.
+fn patternFresh(vm: &mut VM,obj: Value,name: str,value: Value) -> Result<bool,AllocError> {
   key := try patternName(vm,name);
-  return assign(vm,obj,key,value,OWN_DATA);
+  fresh: Field = { .tag = Tag.String, .id = key.id, .valueTag = value.tag, .payload = value.id, .number = value.number };
+  vm.fieldHints[key.id & 255] = @cast<u32>(vm.objects.asSlice()[obj.id].fields.len());
+  vm.objects.asMutSlice()[obj.id].names |= 1u64 << (key.id & 63);
+  return vm.objects.asMutSlice()[obj.id].fields.push(fresh);
 }
 
 fn patternCaptures(vm: &mut VM,input: Value,m: &Matcher,run: &Run,n: usize,callback: bool) -> Result<Value,AllocError> {
   names := m.names();
   result := callback ? undefined() : try vm.make(.Array);
+  if (!callback) try vm.listMut(result.id).reserve(n);
   indices := m.indices && !callback ? try vm.make(.Array) : undefined();
   groups := try patternGroups(vm,names);
   ranges := indices.tag == .Array ? try patternGroups(vm,names) : undefined();
@@ -5379,12 +5397,12 @@ fn patternCaptures(vm: &mut VM,input: Value,m: &Matcher,run: &Run,n: usize,callb
     if (groups.tag != .Undefined) try vm.stack.push(groups);
   } else {
     // CreateDataProperty: Array.prototype setters must not observe these.
-    try patternDefine(vm,result,"index",index);
-    try patternDefine(vm,result,"input",input);
-    try patternDefine(vm,result,"groups",groups);
+    try patternFresh(vm,result,"index",index);
+    try patternFresh(vm,result,"input",input);
+    try patternFresh(vm,result,"groups",groups);
     if (indices.tag == .Array) {
-      try patternDefine(vm,indices,"groups",ranges);
-      try patternDefine(vm,result,"indices",indices);
+      try patternFresh(vm,indices,"groups",ranges);
+      try patternFresh(vm,result,"indices",indices);
     }
   }
   return .Ok(result);
@@ -5529,7 +5547,8 @@ fn matchText(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Va
   bodyId := regex ? vm.objects.asSlice()[pattern.id].function : pattern.id;
   opts := regex ? vm.program.strings.text(@cast<u32>(vm.objects.asSlice()[pattern.id].base)) : "";
   body := vm.program.strings.text(bodyId);
-  m := match vm.patterns.acquire(body,opts,!regex,split) {
+  flagsId := regex ? @cast<u32>(vm.objects.asSlice()[pattern.id].base) : 0u32;
+  m := match vm.patterns.acquireKeyed(body,opts,bodyId,flagsId,vm.program.strings.sweeps,!regex,split) {
     .Ok(v) => v, .Err(e) => { return patternFailure(vm,e); },
   };
   base := vm.stack.len();
@@ -5752,6 +5771,15 @@ fn customMatch(vm: &mut VM,obj: Value,input: Value,replace: bool,replacement: Va
 }
 
 fn patternSpecies(vm: &mut VM,obj: Value,input: Value,split: bool,limit: Value) -> Result<Value,AllocError> {
+  // With the intrinsic constructor, species, flags and exec, the spec's
+  // splitter copy is unobservable: split with the pattern itself, which
+  // leaves its lastIndex alone. A limit with side effects (valueOf may
+  // recompile the pattern) takes the spec path.
+  if (split && obj.tag == .Pattern && (limit.tag == .Undefined || limit.tag == .Number) && patternPristine(vm,obj,true)) {
+    bound := limit.tag == .Undefined ? NO_NODE : uint32(try numberInput(vm,limit));
+    if (vm.fault != .None) return .Ok(undefined());
+    return matchText(vm,"split",input,obj,number(@cast<f64>(bound)));
+  }
   ctor := try patternRead(vm,obj,"constructor");
   if (vm.fault != .None) return .Ok(undefined());
   species := undefined();
@@ -5856,26 +5884,55 @@ fn patternStep(vm: &mut VM,iter: Value) -> Result<Value,AllocError> {
   return iteratorResult(vm,value,false);
 }
 
+// RegExp.prototype methods by name, decided once per call.
+const RX_OTHER: u8 = 0;
+const RX_EXEC: u8 = 1;
+const RX_TEST: u8 = 2;
+const RX_COMPILE: u8 = 3;
+const RX_MATCH: u8 = 4;
+const RX_MATCH_ALL: u8 = 5;
+const RX_REPLACE: u8 = 6;
+const RX_SEARCH: u8 = 7;
+const RX_SPLIT: u8 = 8;
+const RX_ESCAPE: u8 = 9;
+const RX_NEXT: u8 = 10;
+fn patternMethod(m: str) -> u8 {
+  if (m.len < 4 || m.len > 8) return RX_OTHER;
+  code := match m[0] {
+    101 => m.len == 4 ? RX_EXEC : RX_ESCAPE,
+    116 => RX_TEST,
+    99 => RX_COMPILE,
+    109 => m.len == 5 ? RX_MATCH : RX_MATCH_ALL,
+    114 => RX_REPLACE,
+    115 => m[1] == 101 ? RX_SEARCH : RX_SPLIT,
+    110 => RX_NEXT,
+    _ => RX_OTHER,
+  };
+  names: [11]str = { "", "exec", "test", "compile", "match", "matchAll", "replace", "search", "split", "escape", "next" };
+  return code != RX_OTHER && eq(m,names[code]) ? code : RX_OTHER;
+}
+
 fn patternDispatch(vm: &mut VM,method: str,obj: Value,arg: Value,extra: Value) -> Result<Value,AllocError> {
-  if (eq(method,"escape")) {
+  code := patternMethod(method);
+  if (code == RX_ESCAPE) {
     if (arg.tag != .String) return .Ok(vm.fail(.TypeError));
     buf := ByteBuf.new(vm.a);
     try patterns.escape(&mut buf,vm.asText(arg));
     return vm.string(buf.asStr());
   }
-  if (eq(method,"next")) return patternStep(vm,obj);
-  if (!named(method,"exec test compile match matchAll replace search split")) return patternProperty(vm,method,obj);
+  if (code == RX_NEXT) return patternStep(vm,obj);
+  if (code == RX_OTHER) return patternProperty(vm,method,obj);
   if (!reference(obj) && obj.tag != .Native) return .Ok(vm.fail(.TypeError));
-  if (eq(method,"test")) return patternExec(vm,obj,arg,"test");
-  if ((eq(method,"exec") || eq(method,"compile")) && obj.tag != .Pattern) return .Ok(vm.fail(.TypeError));
-  if (eq(method,"compile")) return patternConstructor(vm,obj,arg,extra,true);
+  if (code == RX_TEST) return patternExec(vm,obj,arg,"test");
+  if ((code == RX_EXEC || code == RX_COMPILE) && obj.tag != .Pattern) return .Ok(vm.fail(.TypeError));
+  if (code == RX_COMPILE) return patternConstructor(vm,obj,arg,extra,true);
   input := try patternString(vm,arg);
   if (vm.fault != .None) return .Ok(undefined());
   try vm.stack.push(input);
-  if (eq(method,"search")) return patternSearch(vm,obj,input);
-  if (eq(method,"matchAll") || eq(method,"split")) return patternSpecies(vm,obj,input,eq(method,"split"),extra);
-  if (!eq(method,"exec")) {
-    replace := eq(method,"replace");
+  if (code == RX_SEARCH) return patternSearch(vm,obj,input);
+  if (code == RX_MATCH_ALL || code == RX_SPLIT) return patternSpecies(vm,obj,input,code == RX_SPLIT,extra);
+  if (code != RX_EXEC) {
+    replace := code == RX_REPLACE;
     if (replace && extra.tag != .Function && extra.tag != .Native) {
       extra = try patternString(vm,extra);
       if (vm.fault != .None) return .Ok(undefined());
