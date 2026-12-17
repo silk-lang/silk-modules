@@ -67,8 +67,8 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `@cold` | `[[gnu::cold]]` (the translator writes it) |
 | `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
 
-`import inline_text as TextFlow` with calls `TextFlow.checked(..)`: the slice imports the names
-it uses, so the call is `checked(..)`; the translator drops the alias prefix.
+`import inline_text as TextFlow` with calls `TextFlow.length(..)` stays as it is: Vel has module
+aliases. With `--upstream` the translator copies the alias import into the slice.
 
 Names that are C keywords or Vel type names cannot be identifiers: `auto`, `float`, `default`,
 `case`, `switch`, `register`, `union`, `owned`, `i2`, `u3` and the like. Add `_`: `auto_()`, `float_`.
@@ -275,6 +275,10 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   `FixtureSource` (fixture_source.vel); add a call there for each new generic entry point. To get
   locations for its errors, `python3 /home/user/port/tools/mono.py <m>.vel` writes a copy
   `zz_mono_<m>.vel` with `S` replaced by `FixtureSource`; compile it, then delete it.
+- A public generic that calls a private method of another type of its module (`ScopeState.make()`)
+  compiles alone, and V0029 does not flag it, but its instantiation fails with V0014 "imported
+  type cannot be used as a value expression" at the caller (`generic_private_method`). Make the
+  method `pub`.
 - Inside a generic function, a literal of a generic struct needs its type arguments:
   `BoxTree<'a, S> { .. }`. Without them the instantiation fails with errors that name no line
   of the module (V0017, V0024, V0084, C0067 at the caller) (`generic_struct_literal_infer`).
