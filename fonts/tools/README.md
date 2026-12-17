@@ -48,7 +48,7 @@ python3 -B compare.py --build-reference "$base" \
   --corpora "$base/modules/shape/bench/corpora" --rounds 7 --iterations 20
 ```
 
-The script copies the required Silk sources to a temporary directory, builds them and compares unmodified output before checking frozen hashes. Alternatively, `--reference DIR` uses three existing binaries of the same names. Use a release build for timings. Only `--refresh` with a live reference replaces the checked-in hashes.
+The script copies the required Silk sources to a temporary directory, builds them and compares unmodified output before checking frozen hashes. Alternatively, `--reference DIR` uses three existing binaries of the same names. Use a release build for timings. The script builds the LLVM programs with `-O3 -flto=thin`, because Silk's `--release` also links with ThinLTO. Without it, calls between modules, including the standard library's Unicode tables, are not inlined, and scripts lines takes about 8% longer than Silk. Only `--refresh` with a live reference replaces the checked-in hashes.
 
 The optional corpus run checks all ten upstream text files in line and word modes, alternates execution order, and reports median elapsed milliseconds per pass. It uses the bundled Noto Serif, Noto Sans, Amiri and M PLUS subsets. These fonts lack coverage for some scripts and the AAT corpus uses a Latin OpenType font. Use dedicated fonts with the standalone program to measure script-specific performance. Run timings on an idle host.
 
