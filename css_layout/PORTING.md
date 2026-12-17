@@ -59,6 +59,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `string<'static>` | `str<'static>` |
 | `Intrinsic.replace(place, v)` | `replace(&mut place, v)` from `std.mem.ops` |
 | `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like Silk) |
+| `String.slice(s, offset, n)`, `String.isCharBoundary(s, i)` | unchanged: `support.vel` ports them (they trap like Silk) |
 | `Intrinsic.layoutOf<T>().bytes` | `Type.sizeOf<T>()` |
 | `Reflect` field loops | `static for (f in Type.fields<T>()) { .. &Type.field(self, f) .. }` |
 | `Kind.value(x)` (enum discriminant) | `@cast<u32>(x)`, at the width the caller converts to |
@@ -145,7 +146,8 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - `unsafe { @unreachable() }` cannot be an arm value (V0022). Return from the arm, or put the
   `match` in statement form and call `trap` after it.
 - There is no `()` type; use `Unit`.
-- Comparing two references with `==` compares addresses. Use `a.equals(b)`.
+- Comparing two references with `==` compares addresses. Use `a.equals(b)`. The translator
+  rewrites `&a == &b` but not `a == b` on two reference parameters (`classify` in source.vel).
 
 ## 8. Numbers and floats
 
@@ -262,3 +264,11 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 - A call cannot end with a trailing comma (V0099).
 - Interfaces have no default methods and no effect methods. Generic impls cannot have bounds.
 - `x := e` copies an array; it does not alias it, even when the type is not written.
+- The body of a generic function is checked only where it is instantiated. Compiling a module
+  alone says nothing about its `LayoutSource` generics. `fixture_tests.vel` instantiates them over
+  `FixtureSource` (fixture_source.vel); add a call there for each new generic entry point. To get
+  locations for its errors, `python3 /home/user/port/tools/mono.py <m>.vel` writes a copy
+  `zz_mono_<m>.vel` with `S` replaced by `FixtureSource`; compile it, then delete it.
+- Inside a generic function, a literal of a generic struct needs its type arguments:
+  `BoxTree<'a, S> { .. }`. Without them the instantiation fails with errors that name no line
+  of the module (V0017, V0024, V0084, C0067 at the caller) (`generic_struct_literal_infer`).
