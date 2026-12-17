@@ -5903,148 +5903,6 @@
     }, "formatToParts");
   }
 
-  // .bundle/polyfill/instant.mjs
-  var Instant = class _Instant {
-    static {
-      __name(this, "Instant");
-    }
-    constructor(epochNanoseconds) {
-      if (arguments.length < 1) {
-        throw new TypeError2("missing argument: epochNanoseconds is required");
-      }
-      const ns = ToBigInt(epochNanoseconds);
-      ValidateEpochNanoseconds(ns);
-      CreateSlots(this);
-      SetSlot(this, EPOCHNANOSECONDS, ns);
-      if (typeof __debug__ !== "undefined" && __debug__) {
-        const iso = GetISOPartsFromEpoch(ns);
-        const repr = ISODateTimeToString(iso, "iso8601", "auto", "never") + "Z";
-        ObjectDefineProperty(this, "_repr_", {
-          value: `${this[SymbolToStringTag]} <${repr}>`,
-          writable: false,
-          enumerable: false,
-          configurable: false
-        });
-      }
-    }
-    get epochMilliseconds() {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      const value = bigInt(GetSlot(this, EPOCHNANOSECONDS));
-      return epochNsToMs(value, "floor");
-    }
-    get epochNanoseconds() {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      return BigIntIfAvailable(GetSlot(this, EPOCHNANOSECONDS));
-    }
-    add(temporalDurationLike) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      return AddDurationToInstant("add", this, temporalDurationLike);
-    }
-    subtract(temporalDurationLike) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      return AddDurationToInstant("subtract", this, temporalDurationLike);
-    }
-    until(other, options = void 0) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      return DifferenceTemporalInstant("until", this, other, options);
-    }
-    since(other, options = void 0) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      return DifferenceTemporalInstant("since", this, other, options);
-    }
-    round(roundTo) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      if (roundTo === void 0) throw new TypeError2("options parameter is required");
-      if (Type(roundTo) === "String") {
-        const stringParam = roundTo;
-        roundTo = ObjectCreate(null);
-        roundTo.smallestUnit = stringParam;
-      } else {
-        roundTo = GetOptionsObject(roundTo);
-      }
-      const roundingIncrement = GetRoundingIncrementOption(roundTo);
-      const roundingMode = GetRoundingModeOption(roundTo, "halfExpand");
-      const smallestUnit = GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED);
-      ValidateTemporalUnitValue(smallestUnit, "time");
-      const maximumIncrements = {
-        hour: 24,
-        minute: 1440,
-        second: 86400,
-        millisecond: 864e5,
-        microsecond: 864e8,
-        nanosecond: 864e11
-      };
-      ValidateTemporalRoundingIncrement(roundingIncrement, maximumIncrements[smallestUnit], true);
-      const ns = GetSlot(this, EPOCHNANOSECONDS);
-      const roundedNs = RoundTemporalInstant(ns, roundingIncrement, smallestUnit, roundingMode);
-      return new _Instant(roundedNs);
-    }
-    equals(other) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      other = ToTemporalInstant(other);
-      const one = GetSlot(this, EPOCHNANOSECONDS);
-      const two = GetSlot(other, EPOCHNANOSECONDS);
-      return one === two;
-    }
-    toString(options = void 0) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      const resolvedOptions2 = GetOptionsObject(options);
-      const digits = GetTemporalFractionalSecondDigitsOption(resolvedOptions2);
-      const roundingMode = GetRoundingModeOption(resolvedOptions2, "trunc");
-      const smallestUnit = GetTemporalUnitValuedOption(resolvedOptions2, "smallestUnit");
-      let timeZone = resolvedOptions2.timeZone;
-      ValidateTemporalUnitValue(smallestUnit, "time");
-      if (smallestUnit === "hour") throw new RangeError2('smallestUnit must be a time unit other than "hour"');
-      if (timeZone !== void 0) timeZone = ToTemporalTimeZoneIdentifier(timeZone);
-      const { precision, unit, increment } = ToSecondsStringPrecisionRecord(smallestUnit, digits);
-      const ns = GetSlot(this, EPOCHNANOSECONDS);
-      const roundedNs = RoundTemporalInstant(ns, increment, unit, roundingMode);
-      const roundedInstant = new _Instant(roundedNs);
-      return TemporalInstantToString(roundedInstant, timeZone, precision);
-    }
-    toJSON() {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      return TemporalInstantToString(this, void 0, "auto");
-    }
-    toLocaleString(locales = void 0, options = void 0) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      if (available()) return localeString(this, locales, options);
-      return new DateTimeFormat(locales, options).format(this);
-    }
-    valueOf() {
-      ValueOfThrows("Instant");
-    }
-    toZonedDateTimeISO(timeZone) {
-      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
-      timeZone = ToTemporalTimeZoneIdentifier(timeZone);
-      return CreateTemporalZonedDateTime(GetSlot(this, EPOCHNANOSECONDS), timeZone, "iso8601");
-    }
-    static fromEpochMilliseconds(epochMilliseconds) {
-      epochMilliseconds = ToNumber(epochMilliseconds);
-      const epochNanoseconds = bigInt(epochMilliseconds) * 1000000n;
-      ValidateEpochNanoseconds(epochNanoseconds);
-      return new _Instant(epochNanoseconds);
-    }
-    static fromEpochNanoseconds(epochNanoseconds) {
-      epochNanoseconds = ToBigInt(epochNanoseconds);
-      ValidateEpochNanoseconds(epochNanoseconds);
-      return new _Instant(epochNanoseconds);
-    }
-    static from(item) {
-      return ToTemporalInstant(item);
-    }
-    static compare(one, two) {
-      one = ToTemporalInstant(one);
-      two = ToTemporalInstant(two);
-      one = GetSlot(one, EPOCHNANOSECONDS);
-      two = GetSlot(two, EPOCHNANOSECONDS);
-      if (one < two) return -1;
-      if (one > two) return 1;
-      return 0;
-    }
-  };
-  MakeIntrinsicClass(Instant, "Temporal.Instant");
-
   // .bundle/polyfill/plaindate.mjs
   var PlainDate = class {
     static {
@@ -6261,278 +6119,32 @@
   MakeIntrinsicClass(PlainDate, "Temporal.PlainDate");
   installNative(
     PlainDate.prototype,
-    { year: 100, month: 101, day: 102, calendarId: 103, toString: 104, toJSON: 105, add: 106, subtract: 107, equals: 108 },
+    {
+      year: 100,
+      month: 101,
+      day: 102,
+      calendarId: 103,
+      toString: 104,
+      toJSON: 105,
+      add: 106,
+      subtract: 107,
+      equals: 108,
+      monthCode: 109,
+      dayOfWeek: 110,
+      dayOfYear: 111,
+      weekOfYear: 112,
+      yearOfWeek: 113,
+      daysInWeek: 114,
+      daysInMonth: 115,
+      daysInYear: 116,
+      monthsInYear: 117,
+      inLeapYear: 118,
+      era: 119,
+      eraYear: 120
+    },
     PlainDate.prototype
   );
-
-  // .bundle/polyfill/plaindatetime.mjs
-  var PlainDateTime = class {
-    static {
-      __name(this, "PlainDateTime");
-    }
-    constructor(isoYear, isoMonth, isoDay, hour2 = 0, minute2 = 0, second2 = 0, millisecond = 0, microsecond = 0, nanosecond = 0, calendar2 = "iso8601") {
-      const year = SnapToInteger(isoYear, "truncate", "isoYear");
-      const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
-      const day = SnapToInteger(isoDay, "truncate", "isoDay");
-      hour2 = SnapToInteger(hour2, "truncate", "hour");
-      minute2 = SnapToInteger(minute2, "truncate", "minute");
-      second2 = SnapToInteger(second2, "truncate", "second");
-      millisecond = SnapToInteger(millisecond, "truncate", "millisecond");
-      microsecond = SnapToInteger(microsecond, "truncate", "microsecond");
-      nanosecond = SnapToInteger(nanosecond, "truncate", "nanosecond");
-      calendar2 = RequireString(calendar2);
-      calendar2 = CanonicalizeCalendar(calendar2);
-      const isoDate = CreateISODateRecord(year, month, day);
-      const time2 = CreateTimeRecord(hour2, minute2, second2, millisecond, microsecond, nanosecond);
-      CreateTemporalDateTimeSlots(this, { isoDate, time: time2 }, calendar2);
-    }
-    get calendarId() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, CALENDAR);
-    }
-    get year() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { year: true }).year;
-    }
-    get month() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { month: true }).month;
-    }
-    get monthCode() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { monthCode: true }).monthCode;
-    }
-    get day() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { day: true }).day;
-    }
-    get hour() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, ISO_DATE_TIME).time.hour;
-    }
-    get minute() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, ISO_DATE_TIME).time.minute;
-    }
-    get second() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, ISO_DATE_TIME).time.second;
-    }
-    get millisecond() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, ISO_DATE_TIME).time.millisecond;
-    }
-    get microsecond() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, ISO_DATE_TIME).time.microsecond;
-    }
-    get nanosecond() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return GetSlot(this, ISO_DATE_TIME).time.nanosecond;
-    }
-    get era() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { era: true }).era;
-    }
-    get eraYear() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { eraYear: true }).eraYear;
-    }
-    get dayOfWeek() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { dayOfWeek: true }).dayOfWeek;
-    }
-    get dayOfYear() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { dayOfYear: true }).dayOfYear;
-    }
-    get weekOfYear() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { weekOfYear: true }).weekOfYear.week;
-    }
-    get yearOfWeek() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { weekOfYear: true }).weekOfYear.year;
-    }
-    get daysInWeek() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { daysInWeek: true }).daysInWeek;
-    }
-    get daysInYear() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { daysInYear: true }).daysInYear;
-    }
-    get daysInMonth() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { daysInMonth: true }).daysInMonth;
-    }
-    get monthsInYear() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { monthsInYear: true }).monthsInYear;
-    }
-    get inLeapYear() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
-      return calendarImplForObj(this).isoToDate(isoDate, { inLeapYear: true }).inLeapYear;
-    }
-    with(temporalDateTimeLike, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      if (Type(temporalDateTimeLike) !== "Object") {
-        throw new TypeError2("invalid argument");
-      }
-      RejectTemporalLikeObject(temporalDateTimeLike);
-      const calendar2 = GetSlot(this, CALENDAR);
-      let fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE_TIME).isoDate);
-      const isoDateTime = GetSlot(this, ISO_DATE_TIME);
-      fields = { ...fields, ...isoDateTime.time };
-      const partialDateTime = PrepareCalendarFields(
-        calendar2,
-        temporalDateTimeLike,
-        "date-fields",
-        "time-fields",
-        "partial"
-      );
-      fields = CalendarMergeFields(calendar2, fields, partialDateTime);
-      const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
-      const newDateTime = InterpretTemporalDateTimeFields(calendar2, fields, overflow);
-      return CreateTemporalDateTime(newDateTime, calendar2);
-    }
-    withPlainTime(temporalTime = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const time2 = ToTimeRecordOrMidnight(temporalTime);
-      const isoDateTime = { isoDate: GetSlot(this, ISO_DATE_TIME).isoDate, time: time2 };
-      return CreateTemporalDateTime(isoDateTime, GetSlot(this, CALENDAR));
-    }
-    withCalendar(calendar2) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      calendar2 = ToTemporalCalendarIdentifier(calendar2);
-      const {
-        isoDate: { year, month, day },
-        time: time2
-      } = GetSlot(this, ISO_DATE_TIME);
-      return CreateTemporalDateTime({ isoDate: { year, month, day }, time: time2 }, calendar2);
-    }
-    add(temporalDurationLike, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return AddDurationToDateTime("add", this, temporalDurationLike, options);
-    }
-    subtract(temporalDurationLike, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return AddDurationToDateTime("subtract", this, temporalDurationLike, options);
-    }
-    until(other, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return DifferenceTemporalPlainDateTime("until", this, other, options);
-    }
-    since(other, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return DifferenceTemporalPlainDateTime("since", this, other, options);
-    }
-    round(roundTo) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      if (roundTo === void 0) throw new TypeError2("options parameter is required");
-      if (Type(roundTo) === "String") {
-        const stringParam = roundTo;
-        roundTo = ObjectCreate(null);
-        roundTo.smallestUnit = stringParam;
-      } else {
-        roundTo = GetOptionsObject(roundTo);
-      }
-      const roundingIncrement = GetRoundingIncrementOption(roundTo);
-      const roundingMode = GetRoundingModeOption(roundTo, "halfExpand");
-      const smallestUnit = GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED);
-      ValidateTemporalUnitValue(smallestUnit, "time", ["day"]);
-      const maximumIncrements = {
-        day: 1,
-        hour: 24,
-        minute: 60,
-        second: 60,
-        millisecond: 1e3,
-        microsecond: 1e3,
-        nanosecond: 1e3
-      };
-      const maximum = maximumIncrements[smallestUnit];
-      const inclusive = maximum === 1;
-      ValidateTemporalRoundingIncrement(roundingIncrement, maximum, inclusive);
-      const isoDateTime = GetSlot(this, ISO_DATE_TIME);
-      if (roundingIncrement === 1 && smallestUnit === "nanosecond") {
-        return CreateTemporalDateTime(isoDateTime, GetSlot(this, CALENDAR));
-      }
-      const result = RoundISODateTime(isoDateTime, roundingIncrement, smallestUnit, roundingMode);
-      return CreateTemporalDateTime(result, GetSlot(this, CALENDAR));
-    }
-    equals(other) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      other = ToTemporalDateTime(other);
-      if (CompareISODateTime(GetSlot(this, ISO_DATE_TIME), GetSlot(other, ISO_DATE_TIME)) !== 0) return false;
-      return CalendarEquals(GetSlot(this, CALENDAR), GetSlot(other, CALENDAR));
-    }
-    toString(options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const resolvedOptions2 = GetOptionsObject(options);
-      const showCalendar = GetTemporalShowCalendarNameOption(resolvedOptions2);
-      const digits = GetTemporalFractionalSecondDigitsOption(resolvedOptions2);
-      const roundingMode = GetRoundingModeOption(resolvedOptions2, "trunc");
-      const smallestUnit = GetTemporalUnitValuedOption(resolvedOptions2, "smallestUnit");
-      ValidateTemporalUnitValue(smallestUnit, "time");
-      if (smallestUnit === "hour") throw new RangeError2('smallestUnit must be a time unit other than "hour"');
-      const { precision, unit, increment } = ToSecondsStringPrecisionRecord(smallestUnit, digits);
-      const result = RoundISODateTime(GetSlot(this, ISO_DATE_TIME), increment, unit, roundingMode);
-      RejectDateTimeRange(result);
-      return ISODateTimeToString(result, GetSlot(this, CALENDAR), precision, showCalendar);
-    }
-    toJSON() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return ISODateTimeToString(GetSlot(this, ISO_DATE_TIME), GetSlot(this, CALENDAR), "auto");
-    }
-    toLocaleString(locales = void 0, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      if (available()) return localeString(this, locales, options);
-      return new DateTimeFormat(locales, options).format(this);
-    }
-    valueOf() {
-      ValueOfThrows("PlainDateTime");
-    }
-    toZonedDateTime(temporalTimeZoneLike, options = void 0) {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      const timeZone = ToTemporalTimeZoneIdentifier(temporalTimeZoneLike);
-      const resolvedOptions2 = GetOptionsObject(options);
-      const disambiguation = GetTemporalDisambiguationOption(resolvedOptions2);
-      const epochNs = GetEpochNanosecondsFor(timeZone, GetSlot(this, ISO_DATE_TIME), disambiguation);
-      return CreateTemporalZonedDateTime(epochNs, timeZone, GetSlot(this, CALENDAR));
-    }
-    toPlainDate() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return CreateTemporalDate(GetSlot(this, ISO_DATE_TIME).isoDate, GetSlot(this, CALENDAR));
-    }
-    toPlainTime() {
-      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
-      return CreateTemporalTime(GetSlot(this, ISO_DATE_TIME).time);
-    }
-    static from(item, options = void 0) {
-      return ToTemporalDateTime(item, options);
-    }
-    static compare(one, two) {
-      one = ToTemporalDateTime(one);
-      two = ToTemporalDateTime(two);
-      return CompareISODateTime(GetSlot(one, ISO_DATE_TIME), GetSlot(two, ISO_DATE_TIME));
-    }
-  };
-  MakeIntrinsicClass(PlainDateTime, "Temporal.PlainDateTime");
+  installNative(PlainDate, { compare: 190, from: 191 }, PlainDate.prototype);
 
   // .bundle/polyfill/duration.mjs
   var Duration = class _Duration {
@@ -6901,6 +6513,417 @@
     }
   };
   MakeIntrinsicClass(Duration, "Temporal.Duration");
+
+  // .bundle/polyfill/instant.mjs
+  var Instant = class _Instant {
+    static {
+      __name(this, "Instant");
+    }
+    constructor(epochNanoseconds) {
+      if (arguments.length < 1) {
+        throw new TypeError2("missing argument: epochNanoseconds is required");
+      }
+      const ns = ToBigInt(epochNanoseconds);
+      ValidateEpochNanoseconds(ns);
+      CreateSlots(this);
+      SetSlot(this, EPOCHNANOSECONDS, ns);
+      if (typeof __debug__ !== "undefined" && __debug__) {
+        const iso = GetISOPartsFromEpoch(ns);
+        const repr = ISODateTimeToString(iso, "iso8601", "auto", "never") + "Z";
+        ObjectDefineProperty(this, "_repr_", {
+          value: `${this[SymbolToStringTag]} <${repr}>`,
+          writable: false,
+          enumerable: false,
+          configurable: false
+        });
+      }
+    }
+    get epochMilliseconds() {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      const value = bigInt(GetSlot(this, EPOCHNANOSECONDS));
+      return epochNsToMs(value, "floor");
+    }
+    get epochNanoseconds() {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      return BigIntIfAvailable(GetSlot(this, EPOCHNANOSECONDS));
+    }
+    add(temporalDurationLike) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      return AddDurationToInstant("add", this, temporalDurationLike);
+    }
+    subtract(temporalDurationLike) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      return AddDurationToInstant("subtract", this, temporalDurationLike);
+    }
+    until(other, options = void 0) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      return DifferenceTemporalInstant("until", this, other, options);
+    }
+    since(other, options = void 0) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      return DifferenceTemporalInstant("since", this, other, options);
+    }
+    round(roundTo) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      if (roundTo === void 0) throw new TypeError2("options parameter is required");
+      if (Type(roundTo) === "String") {
+        const stringParam = roundTo;
+        roundTo = ObjectCreate(null);
+        roundTo.smallestUnit = stringParam;
+      } else {
+        roundTo = GetOptionsObject(roundTo);
+      }
+      const roundingIncrement = GetRoundingIncrementOption(roundTo);
+      const roundingMode = GetRoundingModeOption(roundTo, "halfExpand");
+      const smallestUnit = GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED);
+      ValidateTemporalUnitValue(smallestUnit, "time");
+      const maximumIncrements = {
+        hour: 24,
+        minute: 1440,
+        second: 86400,
+        millisecond: 864e5,
+        microsecond: 864e8,
+        nanosecond: 864e11
+      };
+      ValidateTemporalRoundingIncrement(roundingIncrement, maximumIncrements[smallestUnit], true);
+      const ns = GetSlot(this, EPOCHNANOSECONDS);
+      const roundedNs = RoundTemporalInstant(ns, roundingIncrement, smallestUnit, roundingMode);
+      return new _Instant(roundedNs);
+    }
+    equals(other) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      other = ToTemporalInstant(other);
+      const one = GetSlot(this, EPOCHNANOSECONDS);
+      const two = GetSlot(other, EPOCHNANOSECONDS);
+      return one === two;
+    }
+    toString(options = void 0) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      const resolvedOptions2 = GetOptionsObject(options);
+      const digits = GetTemporalFractionalSecondDigitsOption(resolvedOptions2);
+      const roundingMode = GetRoundingModeOption(resolvedOptions2, "trunc");
+      const smallestUnit = GetTemporalUnitValuedOption(resolvedOptions2, "smallestUnit");
+      let timeZone = resolvedOptions2.timeZone;
+      ValidateTemporalUnitValue(smallestUnit, "time");
+      if (smallestUnit === "hour") throw new RangeError2('smallestUnit must be a time unit other than "hour"');
+      if (timeZone !== void 0) timeZone = ToTemporalTimeZoneIdentifier(timeZone);
+      const { precision, unit, increment } = ToSecondsStringPrecisionRecord(smallestUnit, digits);
+      const ns = GetSlot(this, EPOCHNANOSECONDS);
+      const roundedNs = RoundTemporalInstant(ns, increment, unit, roundingMode);
+      const roundedInstant = new _Instant(roundedNs);
+      return TemporalInstantToString(roundedInstant, timeZone, precision);
+    }
+    toJSON() {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      return TemporalInstantToString(this, void 0, "auto");
+    }
+    toLocaleString(locales = void 0, options = void 0) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
+      return new DateTimeFormat(locales, options).format(this);
+    }
+    valueOf() {
+      ValueOfThrows("Instant");
+    }
+    toZonedDateTimeISO(timeZone) {
+      if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      timeZone = ToTemporalTimeZoneIdentifier(timeZone);
+      return CreateTemporalZonedDateTime(GetSlot(this, EPOCHNANOSECONDS), timeZone, "iso8601");
+    }
+    static fromEpochMilliseconds(epochMilliseconds) {
+      epochMilliseconds = ToNumber(epochMilliseconds);
+      const epochNanoseconds = bigInt(epochMilliseconds) * 1000000n;
+      ValidateEpochNanoseconds(epochNanoseconds);
+      return new _Instant(epochNanoseconds);
+    }
+    static fromEpochNanoseconds(epochNanoseconds) {
+      epochNanoseconds = ToBigInt(epochNanoseconds);
+      ValidateEpochNanoseconds(epochNanoseconds);
+      return new _Instant(epochNanoseconds);
+    }
+    static from(item) {
+      return ToTemporalInstant(item);
+    }
+    static compare(one, two) {
+      one = ToTemporalInstant(one);
+      two = ToTemporalInstant(two);
+      one = GetSlot(one, EPOCHNANOSECONDS);
+      two = GetSlot(two, EPOCHNANOSECONDS);
+      if (one < two) return -1;
+      if (one > two) return 1;
+      return 0;
+    }
+  };
+  MakeIntrinsicClass(Instant, "Temporal.Instant");
+
+  // .bundle/polyfill/plaindatetime.mjs
+  var PlainDateTime = class {
+    static {
+      __name(this, "PlainDateTime");
+    }
+    constructor(isoYear, isoMonth, isoDay, hour2 = 0, minute2 = 0, second2 = 0, millisecond = 0, microsecond = 0, nanosecond = 0, calendar2 = "iso8601") {
+      const year = SnapToInteger(isoYear, "truncate", "isoYear");
+      const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
+      const day = SnapToInteger(isoDay, "truncate", "isoDay");
+      hour2 = SnapToInteger(hour2, "truncate", "hour");
+      minute2 = SnapToInteger(minute2, "truncate", "minute");
+      second2 = SnapToInteger(second2, "truncate", "second");
+      millisecond = SnapToInteger(millisecond, "truncate", "millisecond");
+      microsecond = SnapToInteger(microsecond, "truncate", "microsecond");
+      nanosecond = SnapToInteger(nanosecond, "truncate", "nanosecond");
+      calendar2 = RequireString(calendar2);
+      calendar2 = CanonicalizeCalendar(calendar2);
+      const isoDate = CreateISODateRecord(year, month, day);
+      const time2 = CreateTimeRecord(hour2, minute2, second2, millisecond, microsecond, nanosecond);
+      CreateTemporalDateTimeSlots(this, { isoDate, time: time2 }, calendar2);
+    }
+    get calendarId() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, CALENDAR);
+    }
+    get year() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { year: true }).year;
+    }
+    get month() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { month: true }).month;
+    }
+    get monthCode() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { monthCode: true }).monthCode;
+    }
+    get day() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { day: true }).day;
+    }
+    get hour() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, ISO_DATE_TIME).time.hour;
+    }
+    get minute() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, ISO_DATE_TIME).time.minute;
+    }
+    get second() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, ISO_DATE_TIME).time.second;
+    }
+    get millisecond() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, ISO_DATE_TIME).time.millisecond;
+    }
+    get microsecond() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, ISO_DATE_TIME).time.microsecond;
+    }
+    get nanosecond() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return GetSlot(this, ISO_DATE_TIME).time.nanosecond;
+    }
+    get era() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { era: true }).era;
+    }
+    get eraYear() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { eraYear: true }).eraYear;
+    }
+    get dayOfWeek() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { dayOfWeek: true }).dayOfWeek;
+    }
+    get dayOfYear() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { dayOfYear: true }).dayOfYear;
+    }
+    get weekOfYear() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { weekOfYear: true }).weekOfYear.week;
+    }
+    get yearOfWeek() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { weekOfYear: true }).weekOfYear.year;
+    }
+    get daysInWeek() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { daysInWeek: true }).daysInWeek;
+    }
+    get daysInYear() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { daysInYear: true }).daysInYear;
+    }
+    get daysInMonth() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { daysInMonth: true }).daysInMonth;
+    }
+    get monthsInYear() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { monthsInYear: true }).monthsInYear;
+    }
+    get inLeapYear() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const isoDate = GetSlot(this, ISO_DATE_TIME).isoDate;
+      return calendarImplForObj(this).isoToDate(isoDate, { inLeapYear: true }).inLeapYear;
+    }
+    with(temporalDateTimeLike, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      if (Type(temporalDateTimeLike) !== "Object") {
+        throw new TypeError2("invalid argument");
+      }
+      RejectTemporalLikeObject(temporalDateTimeLike);
+      const calendar2 = GetSlot(this, CALENDAR);
+      let fields = ISODateToFields(calendar2, GetSlot(this, ISO_DATE_TIME).isoDate);
+      const isoDateTime = GetSlot(this, ISO_DATE_TIME);
+      fields = { ...fields, ...isoDateTime.time };
+      const partialDateTime = PrepareCalendarFields(
+        calendar2,
+        temporalDateTimeLike,
+        "date-fields",
+        "time-fields",
+        "partial"
+      );
+      fields = CalendarMergeFields(calendar2, fields, partialDateTime);
+      const overflow = GetTemporalOverflowOption(GetOptionsObject(options));
+      const newDateTime = InterpretTemporalDateTimeFields(calendar2, fields, overflow);
+      return CreateTemporalDateTime(newDateTime, calendar2);
+    }
+    withPlainTime(temporalTime = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const time2 = ToTimeRecordOrMidnight(temporalTime);
+      const isoDateTime = { isoDate: GetSlot(this, ISO_DATE_TIME).isoDate, time: time2 };
+      return CreateTemporalDateTime(isoDateTime, GetSlot(this, CALENDAR));
+    }
+    withCalendar(calendar2) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      calendar2 = ToTemporalCalendarIdentifier(calendar2);
+      const {
+        isoDate: { year, month, day },
+        time: time2
+      } = GetSlot(this, ISO_DATE_TIME);
+      return CreateTemporalDateTime({ isoDate: { year, month, day }, time: time2 }, calendar2);
+    }
+    add(temporalDurationLike, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return AddDurationToDateTime("add", this, temporalDurationLike, options);
+    }
+    subtract(temporalDurationLike, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return AddDurationToDateTime("subtract", this, temporalDurationLike, options);
+    }
+    until(other, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return DifferenceTemporalPlainDateTime("until", this, other, options);
+    }
+    since(other, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return DifferenceTemporalPlainDateTime("since", this, other, options);
+    }
+    round(roundTo) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      if (roundTo === void 0) throw new TypeError2("options parameter is required");
+      if (Type(roundTo) === "String") {
+        const stringParam = roundTo;
+        roundTo = ObjectCreate(null);
+        roundTo.smallestUnit = stringParam;
+      } else {
+        roundTo = GetOptionsObject(roundTo);
+      }
+      const roundingIncrement = GetRoundingIncrementOption(roundTo);
+      const roundingMode = GetRoundingModeOption(roundTo, "halfExpand");
+      const smallestUnit = GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED);
+      ValidateTemporalUnitValue(smallestUnit, "time", ["day"]);
+      const maximumIncrements = {
+        day: 1,
+        hour: 24,
+        minute: 60,
+        second: 60,
+        millisecond: 1e3,
+        microsecond: 1e3,
+        nanosecond: 1e3
+      };
+      const maximum = maximumIncrements[smallestUnit];
+      const inclusive = maximum === 1;
+      ValidateTemporalRoundingIncrement(roundingIncrement, maximum, inclusive);
+      const isoDateTime = GetSlot(this, ISO_DATE_TIME);
+      if (roundingIncrement === 1 && smallestUnit === "nanosecond") {
+        return CreateTemporalDateTime(isoDateTime, GetSlot(this, CALENDAR));
+      }
+      const result = RoundISODateTime(isoDateTime, roundingIncrement, smallestUnit, roundingMode);
+      return CreateTemporalDateTime(result, GetSlot(this, CALENDAR));
+    }
+    equals(other) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      other = ToTemporalDateTime(other);
+      if (CompareISODateTime(GetSlot(this, ISO_DATE_TIME), GetSlot(other, ISO_DATE_TIME)) !== 0) return false;
+      return CalendarEquals(GetSlot(this, CALENDAR), GetSlot(other, CALENDAR));
+    }
+    toString(options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const resolvedOptions2 = GetOptionsObject(options);
+      const showCalendar = GetTemporalShowCalendarNameOption(resolvedOptions2);
+      const digits = GetTemporalFractionalSecondDigitsOption(resolvedOptions2);
+      const roundingMode = GetRoundingModeOption(resolvedOptions2, "trunc");
+      const smallestUnit = GetTemporalUnitValuedOption(resolvedOptions2, "smallestUnit");
+      ValidateTemporalUnitValue(smallestUnit, "time");
+      if (smallestUnit === "hour") throw new RangeError2('smallestUnit must be a time unit other than "hour"');
+      const { precision, unit, increment } = ToSecondsStringPrecisionRecord(smallestUnit, digits);
+      const result = RoundISODateTime(GetSlot(this, ISO_DATE_TIME), increment, unit, roundingMode);
+      RejectDateTimeRange(result);
+      return ISODateTimeToString(result, GetSlot(this, CALENDAR), precision, showCalendar);
+    }
+    toJSON() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return ISODateTimeToString(GetSlot(this, ISO_DATE_TIME), GetSlot(this, CALENDAR), "auto");
+    }
+    toLocaleString(locales = void 0, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
+      return new DateTimeFormat(locales, options).format(this);
+    }
+    valueOf() {
+      ValueOfThrows("PlainDateTime");
+    }
+    toZonedDateTime(temporalTimeZoneLike, options = void 0) {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      const timeZone = ToTemporalTimeZoneIdentifier(temporalTimeZoneLike);
+      const resolvedOptions2 = GetOptionsObject(options);
+      const disambiguation = GetTemporalDisambiguationOption(resolvedOptions2);
+      const epochNs = GetEpochNanosecondsFor(timeZone, GetSlot(this, ISO_DATE_TIME), disambiguation);
+      return CreateTemporalZonedDateTime(epochNs, timeZone, GetSlot(this, CALENDAR));
+    }
+    toPlainDate() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return CreateTemporalDate(GetSlot(this, ISO_DATE_TIME).isoDate, GetSlot(this, CALENDAR));
+    }
+    toPlainTime() {
+      if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      return CreateTemporalTime(GetSlot(this, ISO_DATE_TIME).time);
+    }
+    static from(item, options = void 0) {
+      return ToTemporalDateTime(item, options);
+    }
+    static compare(one, two) {
+      one = ToTemporalDateTime(one);
+      two = ToTemporalDateTime(two);
+      return CompareISODateTime(GetSlot(one, ISO_DATE_TIME), GetSlot(two, ISO_DATE_TIME));
+    }
+  };
+  MakeIntrinsicClass(PlainDateTime, "Temporal.PlainDateTime");
 
   // .bundle/polyfill/plainmonthday.mjs
   var PlainMonthDay = class {
@@ -7748,6 +7771,9 @@
     return GetISODateTimeFor(GetSlot(zdt, TIME_ZONE), GetSlot(zdt, EPOCHNANOSECONDS));
   }
   __name(dateTime, "dateTime");
+
+  // .bundle/polyfill/temporal.mjs
+  installNative(PlainDate.prototype, { until: 121, since: 122 }, Duration.prototype);
 
   // .bundle/polyfill/legacydate.mjs
   var LegacyDateImpl = class {
