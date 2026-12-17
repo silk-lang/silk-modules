@@ -53,6 +53,7 @@ import silkui.computed as computed { Computed }
 import silkui.style_values as styleValues
 import silkui.fields as fields
 import silkui.canvas_command { Command as CanvasCommand }
+import silkui.styled { Styled }
 import std.num { f32ToBits }
 
 import std.collections.vec { Vec }
@@ -88,6 +89,26 @@ pub const ARIA_MULTI_SELECTABLE: u8 = 16;
 pub const ARIA_INDETERMINATE: u8 = 32;
 
 pub enum Shape : u8 { Box, Text, Input, Image, Fragment, Empty, Canvas, Icon }
+
+// silkui.styled preference bits for a desktop: hover, a fine pointer.
+pub const PREFER_DESKTOP: u32 = 212;
+
+// The Styled engine of a view with adopted stylesheets, on the heap.
+pub owned struct Sheets {
+  alloc: AllocRef,
+  engine: *Styled,
+}
+
+impl Drop for Sheets {
+  fn drop(self: &mut Self) {
+    if (self.engine == nullptr) return;
+    unsafe {
+      @dropInPlace<Styled>(self.engine);
+      freeRawArray<Styled>(self.alloc, self.engine, 1);
+    }
+    self.engine = nullptr;
+  }
+}
 
 pub enum Failure { OutOfMemory, Mutation(Status), Capacity, Runtime(RuntimeError) }
 
@@ -262,6 +283,9 @@ pub struct Extra {
   pub content: u32,
   pub hasSurface: bool,
   pub surface: Surface,
+  // Attributes for stylesheet selectors besides `src`/`href`, as
+  // "name=value" lines (see `attribute`).
+  pub attributes: Span,
 }
 
 pub struct Entry {
@@ -840,6 +864,15 @@ pub owned struct IdPool {
   rulesSeeded: bool,
   // Canvas commands compared to find a canvas unchanged.
   pub compared: u64,
+  // Adopted stylesheets (upstream `App.stylesheet`): when there is one,
+  // silkui's Styled engine styles every node from the sheets, its classes,
+  // attributes and inline styles, and looks and fonts come from its
+  // computed values (`Ui.applySheets`).
+  styled: Sheets,
+  sheetIds: Vec<u32>,
+  sheetTexts: Vec<ByteBuf>,
+  // Whether a node's identity changed since the last applySheets.
+  pub sheetsDirty: bool,
 }
 
 
@@ -850,8 +883,59 @@ impl IdPool {
       .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a), .moving = Vec<Moving>.new(a), .events = backend.Runtime.make(a), .motionAlloc = a, .wraps = Vec<Wrap>.new(a),
       .overrides = Vec<Override>.new(a), .overrideText = ByteBuf.new(a), .touched = Vec<u32>.new(a),
       .sources = Sources.make(a), .pictures = Vec<Picture>.new(a),
-      .rules = Vec<KeyRule>.new(a), .ruleBytes = Vec<ByteBuf>.new(a) };
+      .rules = Vec<KeyRule>.new(a), .ruleBytes = Vec<ByteBuf>.new(a),
+      .styled = { .alloc = a, .engine = nullptr }, .sheetIds = Vec<u32>.new(a), .sheetTexts = Vec<ByteBuf>.new(a) };
     return p;
+  }
+  // Whether stylesheets style this pool's nodes.
+  pub fn hasSheets(self: &Self) -> bool { return self.styled.engine != nullptr; }
+  pub fn styledEngine(self: &mut Self) -> Option<&mut Styled> {
+    if (self.styled.engine == nullptr) return .None;
+    return unsafe { .Some(&mut *self.styled.engine) };
+  }
+  pub fn styledView(self: &Self) -> Option<&Styled> {
+    if (self.styled.engine == nullptr) return .None;
+    return unsafe { .Some(&*self.styled.engine) };
+  }
+  // Adopts stylesheet `id` (replacing an earlier one with that id, removing
+  // it when `css` is empty). Sheets apply in id order. The engine starts
+  // with desktop preferences: hover, a fine pointer, light.
+  pub fn adoptSheet(self: &mut Self, id: u32, css: str) -> Result<bool, AllocError> {
+    a := self.motionAlloc;
+    at := self.sheetIds.len();
+    for (i: usize = 0; i < self.sheetIds.len(); i++) if (self.sheetIds.asSlice()[i] == id) at = i;
+    if (at == self.sheetIds.len()) {
+      if (css.len == 0) return .Ok(false);
+      // Keep ids ascending.
+      at = 0;
+      while (at < self.sheetIds.len() && self.sheetIds.asSlice()[at] < id) at++;
+      try self.sheetIds.insert(at, id);
+      try self.sheetTexts.insert(at, ByteBuf.new(a));
+    }
+    if (css.len == 0) {
+      _ := self.sheetIds.remove(at);
+      _ := self.sheetTexts.remove(at);
+    } else {
+      b := &mut self.sheetTexts.asMutSlice()[at];
+      b.clear();
+      try b.pushStr(css);
+    }
+    whole := ByteBuf.new(a);
+    for (i: usize = 0; i < self.sheetTexts.len(); i++) {
+      try whole.pushStr(self.sheetTexts.asSlice()[i].asStr());
+      try whole.push(10);
+    }
+    if (self.styled.engine == nullptr) {
+      unsafe {
+        storage := try allocRawArray<Styled>(a, 1);
+        *storage = Styled.make(a);
+        (*storage).setPreferences(PREFER_DESKTOP);
+        self.styled.engine = storage;
+      }
+    }
+    unsafe { _ := try (*self.styled.engine).setSheet(whole.asStr()); }
+    self.sheetsDirty = true;
+    return .Ok(true);
   }
   // Drops every inspector edit; their nodes restyle next time.
   pub fn clearOverrides(self: &mut Self) -> Result<bool, AllocError> {
@@ -1262,10 +1346,121 @@ impl EditedLine {
   pub fn asStr(self: &Self) -> str { return @cast<str>(self.bytes[..self.len]); }
 }
 
+// With adopted stylesheets: hands entry `i`'s tag, classes, attributes
+// and inline styles (its base block and the blocks of the states it is
+// in) to the Styled engine. `Ui.applySheets` styles and measures it.
+pub fn sheetEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, pool: *IdPool) -> Result<bool, Failure> {
+  e := arena.at(i);
+  unsafe { (*pool).sheetsDirty = true; }
+  if (e.shape == Shape.Text && !e.wrap) return .Ok(true);
+  state := tree.styleState(e.id, hover);
+  a: AllocRef = unsafe { (*pool).motionAlloc };
+  styles := try allocated<ByteBuf>(ByteBuf.fromStr(a, arena.str(e.styles[0])));
+  found := unsafe { (*pool).styledEngine() };
+  engine := match found { .Some(v) => v, .None => { return .Ok(false); } };
+  blocks: [4]bool = { state.hover, state.active, state.focus, state.focusVisible };
+  for (k: usize = 0; k < 4; k++) {
+    block := arena.str(e.styles[k + 1]);
+    if (!blocks[k] || block.len == 0) continue;
+    try allocated<bool>(styles.push(59));
+    try allocated<bool>(styles.pushStr(block));
+  }
+  // Upstream's pressable is a plain box (a `div` to selectors); this
+  // port's names its element "button" for the DOM and keyboard, which
+  // would make block buttons center their content and pick up `button`
+  // rules. Boxes never name it to stylesheets.
+  tag := arena.str(e.tag);
+  if (e.shape == Shape.Box && text.eq(tag, "button")) tag = "";
+  _ := try allocated<Status>(engine.setTag(tree, e.id, tag));
+  _ := try allocated<Status>(engine.setId(tree, e.id, arena.str(e.elementId)));
+  _ := try allocated<Status>(engine.setClasses(tree, e.id, arena.str(e.classes)));
+  _ := try allocated<Status>(engine.setStyle(tree, e.id, styles.asStr()));
+  x := arena.extra(e);
+  lines := arena.str(x.attributes);
+  start: usize = 0;
+  for (k: usize = 0; k <= lines.len; k++) {
+    if (k < lines.len && lines[k] != 10) continue;
+    line := lines[start..k];
+    start = k + 1;
+    eq := 0;
+    while (eq < line.len && line[eq] != '=') eq++;
+    if (eq == 0 || eq == line.len) continue;
+    _ := try allocated<Status>(engine.setAttribute(tree, e.id, line[..eq], line[eq + 1..]));
+  }
+  return .Ok(true);
+}
+
+// The font of a node the Styled engine computed: its parent's font with
+// the computed size, weight, style, family, line height and spacing.
+pub fn sheetFont(engine: &Styled, c: &Computed, parent: &Font) -> Font {
+  f := *parent;
+  f.size = @cast<f32>(c.fontSize);
+  f.weight = @cast<f32>(c.fontWeight);
+  f.italic = c.italic;
+  if (c.family == 0) f.setFamilies("");
+  else {
+    name := engine.familyName(c.family);
+    if (name.len != 0) f.setFamilies(name);
+  }
+  f.lineRatio = 0;
+  f.linePixels = c.lineHeight > 0 ? @cast<f32>(c.lineHeight) : 0;
+  f.letterSpacing = @cast<f32>(c.letterSpacing);
+  return f;
+}
+
+// Entry `i`'s look and font from the Styled engine's computed values, and
+// its text measured with them, as restyleEntry does from inline styles.
+pub fn sheetLook(tree: &mut Tree, arena: &Arena, i: u32, pool: *IdPool, container: u32) -> Result<bool, Failure> {
+  e := arena.at(i);
+  if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return .Ok(true);
+  parent := owner(arena, i, container);
+  unsafe {
+    if (e.shape == Shape.Text && !e.wrap) {
+      ink: Look = { .foreground = (*pool).ink(parent) };
+      f := (*pool).font(parent);
+      try (*pool).setLook(e.id, ink);
+      try (*pool).setFont(e.id, f);
+      try (*pool).setInherited(e.id, { .ink = ink.foreground, .font = f });
+      follows := e.parent != NO_ENTRY && (arena.at(e.parent).first != i || continuesRun(arena, e.parent));
+      leads := e.parent != NO_ENTRY && e.next != NO_ENTRY;
+      try (*pool).measureRun(tree, e.id, arena.str(e.text), &f, follows, leads);
+      return .Ok(true);
+    }
+    inheritedFont := (*pool).font(parent);
+    view: *IdPool = pool;
+    engine := match (*view).styledView() { .Some(v) => v, .None => { return .Ok(false); } };
+    c := match engine.computed(e.id) { .Some(v) => *v, .None => { return .Ok(false); } };
+    f := sheetFont(engine, &c, &inheritedFont);
+    own := looked(&c.paint);
+    own.transparency = 1.0f - @cast<f32>(c.opacity);
+    own.translateX = @cast<f32>(c.translateX);
+    own.translateY = @cast<f32>(c.translateY);
+    try (*pool).setLook(e.id, own);
+    try (*pool).setFont(e.id, f);
+    if ((e.shape == Shape.Image || e.shape == Shape.Icon) && (*pool).measuring) {
+      m := (*pool).measurer.measure((*pool).measurer.context, "x", &inheritedFont);
+      descent := m.height - m.firstBaseline;
+      try applied(tree.setStrut(e.id, descent > 0 ? descent : 0));
+    }
+    try (*pool).setInherited(e.id, { .ink = (*pool).ink(parent), .font = inheritedFont });
+    if (e.shape == Shape.Input) try (*pool).measureLine(tree, e.id, arena.str(e.text), &f);
+    if (e.inner != NONE) {
+      run: Look = { .foreground = own.foreground, .shadows = own.shadows, .decoration = own.decoration };
+      try (*pool).setLook(e.inner, run);
+      try (*pool).setFont(e.inner, f);
+      if (e.shape == Shape.Text) { try (*pool).measureText(tree, e.inner, arena.str(e.text), &f); }
+    }
+  }
+  return .Ok(true);
+}
+
 pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics: &Metrics, pool: *IdPool, container: u32) -> Result<bool, Failure> {
   e := arena.at(i);
   if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return .Ok(true);
   unsafe { (*pool).restyles++; }
+  sheets := false;
+  unsafe { sheets = (*pool).hasSheets(); }
+  if (sheets) return sheetEntry(tree, arena, i, hover, pool);
   parent := owner(arena, i, container);
   if (e.shape == Shape.Text && !e.wrap) {
     unsafe {
@@ -2169,9 +2364,27 @@ impl<M> Node<M> {
     if let .Some(e) = self.element_() { e.href = s; }
     return self;
   }
-  // Only `src` is meaningful to the tree today. Others are ignored.
+  // `src` and `href` are the node's link; any other attribute is kept
+  // for stylesheet selectors (`[data-state="read"]`).
   pub fn attribute(self: Self, name: str, value: str) -> Self {
     if (text.eq(name, "src") || text.eq(name, "href")) return self.href(value);
+    if (name.len == 0) return self;
+    unsafe {
+      a := &mut (*self.ui).next;
+      old: Span = {};
+      if let .Some(x) = self.extra_() { old = x.attributes; } else { return self; }
+      start := @cast<u32>(a.bytes.len());
+      if (old.len != 0) {
+        tmp := match ByteBuf.fromStr((*self.ui).alloc, a.str(old)) { .Ok(b) => b, .Err(_) => { (*self.ui).broken = true; return self; } };
+        _ := self.span(tmp.asStr());
+        _ := self.span("\n");
+      }
+      _ := self.span(name);
+      _ := self.span("=");
+      _ := self.span(value);
+      joined: Span = { .start = start, .len = @cast<u32>(a.bytes.len()) - start };
+      if let .Some(x) = self.extra_() { x.attributes = joined; }
+    }
     return self;
   }
 
@@ -2633,6 +2846,7 @@ pub fn movedExtra(x: Extra, from: u32, to: u32) -> Extra {
   y.roleDescription = moved(x.roleDescription, from, to);
   y.valueText = moved(x.valueText, from, to);
   y.keyRules = moved(x.keyRules, from, to);
+  y.attributes = moved(x.attributes, from, to);
   return y;
 }
 
@@ -3369,6 +3583,49 @@ impl<M> Ui<M> {
     ok := false;
     unsafe { ok = try (*self.pool()).addOverride(id, state, css); }
     return .Ok(ok);
+  }
+
+  // Adopts stylesheet `id` for this view, as upstream `App.stylesheet` or
+  // a host's adoptStyleSheet: from then on the Styled engine styles every
+  // node from the sheets, classes, attributes and inline styles. An empty
+  // `css` removes the sheet.
+  pub fn adoptStyleSheet(self: &mut Self, tree: &mut Tree, id: u32, css: str) -> Result<bool, Failure> {
+    ok := false;
+    unsafe { ok = try allocated<bool>((*self.pool()).adoptSheet(id, css)); }
+    // Every node hands its identity to the engine.
+    for (i: usize = 0; i < self.last.len(); i++) {
+      try restyleEntry(tree, &self.last, @cast<u32>(i), self.hover, &self.metrics, self.poolOf(), self.container);
+    }
+    return .Ok(ok);
+  }
+  // The media preferences stylesheets see (silkui.styled bits; see
+  // PREFER_DESKTOP).
+  pub fn stylePreferences(self: &mut Self, bits: u32) {
+    unsafe { if let .Some(e) = (*self.pool()).styledEngine() { e.setPreferences(bits); } }
+  }
+  // With adopted stylesheets, styles the tree for a `width` by `height`
+  // viewport and gives every node its look and font from the computed
+  // values, measuring text with them. Call after a render or restyle and
+  // before layout. False when there are no sheets.
+  pub fn applySheets(self: &mut Self, tree: &mut Tree, width: f32, height: f32) -> Result<bool, Failure> {
+    pool := self.pool();
+    has := false;
+    unsafe { has = (*pool).hasSheets(); }
+    if (!has) return .Ok(false);
+    unsafe {
+      now := (*pool).now;
+      events: *backend.Runtime = &mut (*pool).events;
+      engine: *Styled = (*pool).styled.engine;
+      if (!try allocated<bool>((*engine).restyle(tree, &mut *events, self.hover, @cast<f64>(width), @cast<f64>(height), now))) return .Err(.Capacity);
+    }
+    // Parents before children: tree order.
+    for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+      i := self.last.find(id);
+      if (i == NO_ENTRY) continue;
+      try sheetLook(tree, &self.last, i, pool, self.container);
+    }
+    unsafe { (*pool).sheetsDirty = false; }
+    return .Ok(true);
   }
 
   // Applies state styles again after the host's hover target or the tree's
