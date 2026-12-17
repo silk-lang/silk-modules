@@ -1,0 +1,441 @@
+// Sparse custom meshes from gfx/modules/scene_pipeline/src/sparse_pbr.silk:
+// one draw per mesh with its own model matrix and material, sharing the
+// studio renderer's frame uniforms, lights, shadow atlas and environment.
+// Draws can carry an albedo texture (straight or premultiplied alpha), an
+// alpha cutoff that also cuts the shadow, and premultiplied transparency
+// sorted back to front.
+//
+// Silk creates a bind group per draw on every frame. Here the draw uniforms
+// use a dynamic offset, so one bind group per distinct albedo texture is kept
+// across frames.
+import modules { gfx, gfxRenderer }
+import webgpu { Device, GpuError, Handle, BindingRange, Binding, ColorTarget, ColorAttachment, RenderPassOptions,
+  RenderPipelineOptions, VertexBufferLayout }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import std.math.single as math
+import wgsl { CSM_SPARSE_WGSL, SPARSE_PBR_WGSL }
+import gpuutil { VERTEX, FRAGMENT, UNIFORM, bufEntry, texEntry, sampEntry }
+import studio { Studio, FramePlan }
+
+pub const MAX_SPARSE_DRAWS: usize = 128;
+const STRIDE: usize = 256;
+const DRAW_BYTES: u64 = 160;
+
+const KEY_ALBEDO_TEX: u32 = 1;
+const KEY_CUTOUT: u32 = 2;
+const KEY_TRANSPARENT: u32 = 4;
+const KEY_DOUBLE_SIDED: u32 = 8;
+const KEY_SHADOWS: u32 = 16;
+const KEY_LIGHT_LIST: u32 = 32;
+const KEY_LIGHT_CLUSTERED: u32 = 64;
+const KEY_CSM: u32 = 128;
+
+// One sparse draw. `albedo` is a texture view or `Handle.none()`.
+pub struct SparseMeshDraw {
+  pub mesh: gfxRenderer.GpuMesh,
+  pub albedo: Handle,
+  pub premultipliedAlbedo: bool,
+  pub model: gfx.Mat4,
+  pub baseColor: gfx.Vec4,
+  pub emissiveAndCutoff: gfx.Vec4,
+  pub mrClearcoat: gfx.Vec4,
+  pub sheenTrans: gfx.Vec4,
+  pub transmissionParams: gfx.Vec4,
+  // xyz: transmission attenuation colour. w > 0.5 draws unlit.
+  pub attenuationAndFlags: gfx.Vec4,
+  pub doubleSided: bool,
+  pub castShadows: bool,
+  pub transparent: bool,
+  // A bind group made by `textureGroup` for a texture the caller keeps, such as
+  // a custom albedo of the engine. When present the pass uses it as is.
+  pub group: Handle,
+}
+
+impl SparseMeshDraw {
+  // An opaque, single sided, lit draw with the material defaults of the Silk fixtures.
+  pub fn make(mesh: gfxRenderer.GpuMesh, model: gfx.Mat4, baseColor: gfx.Vec4) -> Self {
+    d: SparseMeshDraw = { .mesh = mesh, .albedo = Handle.none(), .model = model, .baseColor = baseColor,
+      .mrClearcoat = gfx.Vec4.new(0,0.7,0,0.1), .sheenTrans = gfx.Vec4.new(0,0,0,0.5),
+      .transmissionParams = gfx.Vec4.new(0,1.5,0,1e9), .attenuationAndFlags = gfx.Vec4.new(1,1,1,0) };
+    return d;
+  }
+
+  pub fn cutoff(self: &Self) -> f32 { return self.emissiveAndCutoff.w; }
+}
+
+fn hasCutout(d: &SparseMeshDraw) -> bool {
+  c := d.emissiveAndCutoff.w;
+  return c == c && c < 3.0e38f && c > 0;
+}
+
+fn mainKey(plan: &FramePlan, d: &SparseMeshDraw) -> u32 {
+  key: u32 = 0;
+  if (d.albedo.present()) key |= KEY_ALBEDO_TEX;
+  if (hasCutout(d)) key |= KEY_CUTOUT;
+  if (d.transparent) key |= KEY_TRANSPARENT;
+  if (d.doubleSided) key |= KEY_DOUBLE_SIDED;
+  if (plan.shadows) key |= KEY_SHADOWS;
+  if (plan.clustered) key |= KEY_LIGHT_CLUSTERED;
+  else if (!plan.fastLights) key |= KEY_LIGHT_LIST;
+  return key;
+}
+
+fn shadowKey(d: &SparseMeshDraw) -> u32 {
+  key: u32 = KEY_CSM;
+  if (hasCutout(d)) key |= KEY_CUTOUT;
+  if (d.albedo.present()) key |= KEY_ALBEDO_TEX;
+  if (d.doubleSided) key |= KEY_DOUBLE_SIDED;
+  return key;
+}
+
+fn boolConst(out: &mut Vec<u8>, name: str, on: bool) -> Result<bool,GpuError> {
+  parts: [3]str = { "const ",name,on ? ": bool = true;\n" : ": bool = false;\n" };
+  for (i: usize = 0; i < 3; i++) if let .Err(_) = out.pushSlice(@cast<&[u8]>(parts[i])) { return .Err(.Allocation); }
+  return .Ok(true);
+}
+
+// The specialised WGSL text for `key`, as buildSparseWgsl in Silk.
+pub fn sparseSource(a: AllocRef, key: u32) -> Result<Vec<u8>,GpuError> {
+  out := Vec<u8>.new(a);
+  try boolConst(&mut out,"HAS_ALBEDO_TEX",(key & KEY_ALBEDO_TEX) != 0);
+  try boolConst(&mut out,"HAS_CUTOUT",(key & KEY_CUTOUT) != 0);
+  if ((key & KEY_CSM) != 0) {
+    if let .Err(_) = out.pushSlice(@cast<&[u8]>(CSM_SPARSE_WGSL)) { return .Err(.Allocation); }
+    return .Ok(out);
+  }
+  try boolConst(&mut out,"IS_TRANSPARENT",(key & KEY_TRANSPARENT) != 0);
+  try boolConst(&mut out,"SHADOWS",(key & KEY_SHADOWS) != 0);
+  mode := (key & KEY_LIGHT_CLUSTERED) != 0 ? "const LIGHT_MODE: u32 = 2u;\n"
+    : ((key & KEY_LIGHT_LIST) != 0 ? "const LIGHT_MODE: u32 = 1u;\n" : "const LIGHT_MODE: u32 = 0u;\n");
+  if let .Err(_) = out.pushSlice(@cast<&[u8]>(mode)) { return .Err(.Allocation); }
+  if let .Err(_) = out.pushSlice(@cast<&[u8]>(SPARSE_PBR_WGSL)) { return .Err(.Allocation); }
+  return .Ok(out);
+}
+
+pub owned struct SparsePbrPass {
+  alloc: AllocRef,
+  initialized: bool,
+  drawLayout: Handle,
+  mainPipeLayout: Handle,
+  csmPipeLayout: Handle,
+  csmGroups: [3]Handle,
+  uniforms: Handle,
+  sampler: Handle,
+  white: Handle,
+  keys: Vec<u32>,
+  pipes: Vec<Handle>,
+  groupTextures: Vec<Handle>,
+  groups: Vec<Handle>,
+  // Bind group of each draw prepared for this frame.
+  drawGroups: Vec<Handle>,
+  words: Vec<f32>,
+  order: Vec<usize>,
+  dists: Vec<f32>,
+  pub pipelineBuilds: usize,
+}
+
+impl SparsePbrPass {
+  // No GPU objects until the first frame with sparse draws.
+  pub fn make(a: AllocRef) -> Self {
+    p: SparsePbrPass = { .alloc = a, .keys = Vec<u32>.new(a), .pipes = Vec<Handle>.new(a),
+      .groupTextures = Vec<Handle>.new(a), .groups = Vec<Handle>.new(a), .drawGroups = Vec<Handle>.new(a),
+      .words = Vec<f32>.new(a), .order = Vec<usize>.new(a), .dists = Vec<f32>.new(a) };
+    return p;
+  }
+
+  pub fn isInitialized(self: &Self) -> bool { return self.initialized; }
+
+  // Forget every GPU object after the device stack dropped them.
+  pub fn forget(self: &mut Self) {
+    self.initialized = false;
+    self.keys.clear();
+    self.pipes.clear();
+    self.groupTextures.clear();
+    self.groups.clear();
+    self.drawGroups.clear();
+  }
+
+  // Layouts, the dynamic uniform buffer, the sampler and the white fallback texture.
+  pub fn ensureInit(self: &mut Self, g: &mut Device, studio: &Studio) -> Result<bool,GpuError> {
+    if (self.initialized) return .Ok(true);
+    d0 := bufEntry(0,VERTEX|FRAGMENT,UNIFORM,DRAW_BYTES);
+    d0.buffer.hasDynamicOffset = 1;
+    draw: [3]sys.WGPUBindGroupLayoutEntry = { d0,
+      texEntry(1,FRAGMENT,sys.WGPUTextureSampleType_Float,sys.WGPUTextureViewDimension_2D),
+      sampEntry(2,FRAGMENT,sys.WGPUSamplerBindingType_Filtering) };
+    self.drawLayout = try g.bindGroupLayout(&draw,"s3d-sparse-draw-bgl");
+    groups: [2]Handle = { studio.frameLayoutHandle(),self.drawLayout };
+    self.mainPipeLayout = try g.pipelineLayout(&groups,0,"");
+    cascade: [1]sys.WGPUBindGroupLayoutEntry = { bufEntry(0,VERTEX,UNIFORM,64) };
+    cascadeLayout := try g.bindGroupLayout(&cascade,"s3d-sparse-csm-bgl");
+    groups[0] = cascadeLayout;
+    self.csmPipeLayout = try g.pipelineLayout(&groups,0,"");
+    for (i: usize = 0; i < 3; i++) {
+      b: [1]Binding = { {0,studio.cascadeUniform(i)} };
+      self.csmGroups[i] = try g.bindGroup(cascadeLayout,&b);
+    }
+    self.uniforms = try g.buffer(@cast<u64>(MAX_SPARSE_DRAWS*STRIDE),sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst);
+    desc := sys.WGPUSamplerDescriptor.init();
+    desc.addressModeU = sys.WGPUAddressMode_ClampToEdge;
+    desc.addressModeV = sys.WGPUAddressMode_ClampToEdge;
+    desc.magFilter = sys.WGPUFilterMode_Linear;
+    desc.minFilter = sys.WGPUFilterMode_Linear;
+    desc.mipmapFilter = sys.WGPUMipmapFilterMode_Linear;
+    desc.maxAnisotropy = 4;
+    self.sampler = try g.createSampler("s3d-sparse-samp",desc);
+    texture := try g.texture(1,1,sys.WGPUTextureFormat_RGBA8Unorm,1,sys.WGPUTextureUsage_TextureBinding|sys.WGPUTextureUsage_CopyDst);
+    white: [4]u8 = { 255,255,255,255 };
+    try g.writeTexture(texture,white[..]);
+    self.white = try g.textureView(texture);
+    self.initialized = true;
+    return .Ok(true);
+  }
+
+  fn find(self: &Self, key: u32) -> Option<Handle> {
+    keys := self.keys.asSlice();
+    for (i: usize = 0; i < keys.len; i++) if (keys[i] == key) return .Some(self.pipes.asSlice()[i]);
+    return .None;
+  }
+
+  fn ensurePipeline(self: &mut Self, g: &mut Device, key: u32) -> Result<Handle,GpuError> {
+    if let .Some(h) = self.find(key) { return .Ok(h); }
+    code := try sparseSource(self.alloc,key);
+    shader := try g.shader(@cast<str>(code.asSlice()));
+    attrs: [3]sys.WGPUVertexAttribute = { { .format = sys.WGPUVertexFormat_Float32x3 },
+      { .format = sys.WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 },
+      { .format = sys.WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 } };
+    buffers: [1]VertexBufferLayout = { { 48,sys.WGPUVertexStepMode_Vertex,&attrs } };
+    primitive := sys.WGPUPrimitiveState.init();
+    primitive.topology = sys.WGPUPrimitiveTopology_TriangleList;
+    primitive.frontFace = sys.WGPUFrontFace_CCW;
+    primitive.cullMode = (key & KEY_DOUBLE_SIDED) != 0 ? sys.WGPUCullMode_None : sys.WGPUCullMode_Back;
+    depth := sys.WGPUDepthStencilState.init();
+    depth.format = sys.WGPUTextureFormat_Depth32Float;
+    depth.depthCompare = sys.WGPUCompareFunction_LessEqual;
+    depth.depthWriteEnabled = sys.WGPUOptionalBool_True;
+    pipe := Handle.none();
+    if ((key & KEY_CSM) != 0) {
+      depth.depthBias = 2;
+      depth.depthBiasSlopeScale = 1.5;
+      options: RenderPipelineOptions = { .label = "s3d-sparse-csm", .layout = self.csmPipeLayout,
+        .vertex = { .shader = shader, .entry = "vs" }, .buffers = &buffers, .primitive = primitive, .depthStencil = depth };
+      if ((key & KEY_CUTOUT) != 0) options.fragment = { .shader = shader, .entry = "fs" };
+      pipe = try g.createRenderPipeline(&options);
+    } else {
+      transparent := (key & KEY_TRANSPARENT) != 0;
+      if (transparent) depth.depthWriteEnabled = sys.WGPUOptionalBool_False;
+      targets: [1]ColorTarget = { ColorTarget.color(sys.WGPUTextureFormat_RGBA16Float) };
+      if (transparent) {
+        over: sys.WGPUBlendComponent = { sys.WGPUBlendOperation_Add,sys.WGPUBlendFactor_One,sys.WGPUBlendFactor_OneMinusSrcAlpha };
+        targets[0].blend = { over,over };
+        targets[0].blendEnabled = true;
+      }
+      options: RenderPipelineOptions = { .label = "s3d-sparse-pbr-pipe", .layout = self.mainPipeLayout,
+        .vertex = { .shader = shader, .entry = "vs" }, .buffers = &buffers, .primitive = primitive, .depthStencil = depth,
+        .fragment = { .shader = shader, .entry = "fs" }, .targets = &targets };
+      pipe = try g.createRenderPipeline(&options);
+    }
+    if let .Err(_) = self.keys.push(key) { return .Err(.Allocation); }
+    if let .Err(_) = self.pipes.push(pipe) { self.keys.pop(); return .Err(.Allocation); }
+    self.pipelineBuilds++;
+    return .Ok(pipe);
+  }
+
+  fn groupFor(self: &mut Self, g: &mut Device, texture: Handle) -> Result<Handle,GpuError> {
+    view := texture.present() ? texture : self.white;
+    known := self.groupTextures.asSlice();
+    for (i: usize = 0; i < known.len; i++) if (known[i].same(view)) return .Ok(self.groups.asSlice()[i]);
+    b: [3]BindingRange = { { 0,self.uniforms,0,DRAW_BYTES },{ 1,view,0,0 },{ 2,self.sampler,0,0 } };
+    group := try g.bindGroupRanges(self.drawLayout,&b);
+    if let .Err(_) = self.groupTextures.push(view) { return .Err(.Allocation); }
+    if let .Err(_) = self.groups.push(group) { self.groupTextures.pop(); return .Err(.Allocation); }
+    return .Ok(group);
+  }
+
+  // A draw bind group over `view` that the caller owns, for textures that live
+  // above the pass on the device stack. Needs `ensureInit` first.
+  pub fn textureGroup(self: &Self, g: &mut Device, view: Handle) -> Result<Handle,GpuError> {
+    if (!self.initialized) return .Err(.InvalidState);
+    b: [3]BindingRange = { { 0,self.uniforms,0,DRAW_BYTES },{ 1,view.present() ? view : self.white,0,0 },{ 2,self.sampler,0,0 } };
+    return g.bindGroupRanges(self.drawLayout,&b);
+  }
+
+  // True when `draws` under `plan` need no new GPU object.
+  pub fn hasPipelines(self: &Self, plan: &FramePlan, draws: &[SparseMeshDraw]) -> bool {
+    count := draws.len > MAX_SPARSE_DRAWS ? MAX_SPARSE_DRAWS : draws.len;
+    if (count > 0 && !self.initialized) return false;
+    for (i: usize = 0; i < count; i++) {
+      if let .None = self.find(mainKey(plan,&draws[i])) { return false; }
+      if (draws[i].castShadows && plan.shadows) {
+        if let .None = self.find(shadowKey(&draws[i])) { return false; }
+      }
+      if (!draws[i].group.present() && !self.hasGroup(draws[i].albedo)) return false;
+    }
+    return true;
+  }
+
+  fn hasGroup(self: &Self, texture: Handle) -> bool {
+    view := texture.present() ? texture : self.white;
+    known := self.groupTextures.asSlice();
+    for (i: usize = 0; i < known.len; i++) if (known[i].same(view)) return true;
+    return false;
+  }
+
+  // Compile missing pipelines and bind groups. Creates GPU objects only when something is missing.
+  pub fn ensureResources(self: &mut Self, g: &mut Device, studio: &Studio, plan: &FramePlan, draws: &[SparseMeshDraw])
+      -> Result<bool,GpuError> {
+    count := draws.len > MAX_SPARSE_DRAWS ? MAX_SPARSE_DRAWS : draws.len;
+    if (count == 0) return .Ok(true);
+    try self.ensureInit(g,studio);
+    for (i: usize = 0; i < count; i++) {
+      d := &draws[i];
+      try self.ensurePipeline(g,mainKey(plan,d));
+      if (d.castShadows && plan.shadows) try self.ensurePipeline(g,shadowKey(d));
+      if (!d.group.present()) try self.groupFor(g,d.albedo);
+    }
+    return .Ok(true);
+  }
+
+  // Upload draw uniforms and pick bind groups. Call after the studio planned and uploaded the frame.
+  pub fn prepareDraws(self: &mut Self, g: &mut Device, studio: &Studio, draws: &[SparseMeshDraw]) -> Result<bool,GpuError> {
+    self.drawGroups.clear();
+    count := draws.len > MAX_SPARSE_DRAWS ? MAX_SPARSE_DRAWS : draws.len;
+    if (count == 0) return .Ok(true);
+    try self.ensureResources(g,studio,&studio.plan,draws);
+    self.words.clear();
+    if let .Err(_) = self.words.reserve(count*64) { return .Err(.Allocation); }
+    for (i: usize = 0; i < count; i++) {
+      d := &draws[i];
+      flags: u32 = (d.attenuationAndFlags.w > 0.5 ? 1 : 0)|(d.premultipliedAlbedo ? 2 : 0);
+      block: [64]f32 = {};
+      for (k: usize = 0; k < 16; k++) block[k] = d.model.v[k];
+      vecs: [6]gfx.Vec4 = { d.baseColor,d.emissiveAndCutoff,d.mrClearcoat,d.sheenTrans,d.transmissionParams,
+        d.attenuationAndFlags };
+      for (k: usize = 0; k < 6; k++) {
+        block[16+k*4] = vecs[k].x; block[17+k*4] = vecs[k].y; block[18+k*4] = vecs[k].z; block[19+k*4] = vecs[k].w;
+      }
+      block[39] = @cast<f32>(flags);
+      if let .Err(_) = self.words.pushSlice(&block) { return .Err(.Allocation); }
+      group := d.group.present() ? d.group : try self.groupFor(g,d.albedo);
+      if let .Err(_) = self.drawGroups.push(group) { return .Err(.Allocation); }
+    }
+    unsafe {
+      bytes: &[u8] = { .ptr = @cast<*const u8>(self.words.asSlice().ptr), .len = count*STRIDE };
+      try g.writeBuffer(self.uniforms,0,bytes);
+    }
+    return .Ok(true);
+  }
+
+  // Shadow casters into the studio shadow atlas, kept from the instanced pass. Needs an open encoder.
+  pub fn encodeShadows(self: &Self, g: &mut Device, studio: &Studio, draws: &[SparseMeshDraw]) -> Result<usize,GpuError> {
+    if (!studio.plan.shadows) return .Ok(0);
+    count := self.drawGroups.len();
+    any := false;
+    for (i: usize = 0; i < count; i++) if (draws[i].castShadows) any = true;
+    if (!any) return .Ok(0);
+    options: RenderPassOptions = { .depth = studio.csmAtlasView(), .depthStencil = {
+      .depthLoadOp = sys.WGPULoadOp_Load, .depthStoreOp = sys.WGPUStoreOp_Store } };
+    pass := try g.beginRenderPassWith(&options);
+    res := studio.shadowRes;
+    tile := @cast<f32>(res);
+    drawn: usize = 0;
+    none: [1]u32 = {};
+    for (ci: usize = 0; ci < 3; ci++) {
+      x := @cast<u32>(ci)*res;
+      pass.setViewport(@cast<f32>(x),0,tile,tile,0,1);
+      pass.setScissorRect(x,0,res,res);
+      try pass.setBindGroup(0,self.csmGroups[ci],none[..0]);
+      for (i: usize = 0; i < count; i++) {
+        d := &draws[i];
+        if (!d.castShadows) continue;
+        pipe := match self.find(shadowKey(d)) { .Some(h) => h, .None => { return .Err(.InvalidState); } };
+        try pass.setPipeline(pipe);
+        offset: [1]u32 = { @cast<u32>(i*STRIDE) };
+        try pass.setBindGroup(1,self.drawGroups.asSlice()[i],&offset);
+        mesh := d.mesh.draw(Handle.none(),Handle.none());
+        try pass.setVertexBuffer(0,mesh.vertex,0,sys.WGPU_WHOLE_SIZE);
+        try pass.setIndexBuffer(mesh.index,false,0,sys.WGPU_WHOLE_SIZE);
+        pass.drawIndexed(mesh.count,1,0,0,0);
+        drawn++;
+      }
+    }
+    return .Ok(drawn);
+  }
+
+  fn encodeSubset(self: &Self, g: &mut Device, studio: &Studio, mood: usize, hdr: Handle, depth: Handle,
+      draws: &[SparseMeshDraw], order: &[usize]) -> Result<usize,GpuError> {
+    if (order.len == 0) return .Ok(0);
+    colors: [1]ColorAttachment = { { .view = hdr, .loadOp = sys.WGPULoadOp_Load } };
+    options: RenderPassOptions = { .colors = &colors, .depth = depth, .depthStencil = {
+      .depthLoadOp = sys.WGPULoadOp_Load, .depthStoreOp = sys.WGPUStoreOp_Store } };
+    pass := try g.beginRenderPassWith(&options);
+    none: [1]u32 = {};
+    try pass.setBindGroup(0,studio.frameGroups[mood & 3],none[..0]);
+    for (k: usize = 0; k < order.len; k++) {
+      i := order[k];
+      d := &draws[i];
+      pipe := match self.find(mainKey(&studio.plan,d)) { .Some(h) => h, .None => { return .Err(.InvalidState); } };
+      try pass.setPipeline(pipe);
+      offset: [1]u32 = { @cast<u32>(i*STRIDE) };
+      try pass.setBindGroup(1,self.drawGroups.asSlice()[i],&offset);
+      mesh := d.mesh.draw(Handle.none(),Handle.none());
+      try pass.setVertexBuffer(0,mesh.vertex,0,sys.WGPU_WHOLE_SIZE);
+      try pass.setIndexBuffer(mesh.index,false,0,sys.WGPU_WHOLE_SIZE);
+      pass.drawIndexed(mesh.count,1,0,0,0);
+    }
+    return .Ok(order.len);
+  }
+
+  // Opaque and cutout draws over the colour pass, before ambient occlusion and depth of field.
+  pub fn encodeOpaque(self: &mut Self, g: &mut Device, studio: &Studio, mood: usize, hdr: Handle, depth: Handle,
+      draws: &[SparseMeshDraw]) -> Result<usize,GpuError> {
+    self.order.clear();
+    for (i: usize = 0; i < self.drawGroups.len(); i++) {
+      if (!draws[i].transparent) if let .Err(_) = self.order.push(i) { return .Err(.Allocation); }
+    }
+    return self.encodeSubset(g,studio,mood,hdr,depth,draws,self.order.asSlice());
+  }
+
+  // Transparent draws sorted far to near by model origin, after depth of field.
+  pub fn encodeTransparent(self: &mut Self, g: &mut Device, studio: &Studio, mood: usize, hdr: Handle, depth: Handle,
+      eye: gfx.Vec3, draws: &[SparseMeshDraw]) -> Result<usize,GpuError> {
+    self.order.clear();
+    self.dists.clear();
+    for (i: usize = 0; i < self.drawGroups.len(); i++) {
+      if (!draws[i].transparent) continue;
+      m := draws[i].model.v;
+      dx := m[12]-eye.x;
+      dy := m[13]-eye.y;
+      dz := m[14]-eye.z;
+      if let .Err(_) = self.order.push(i) { return .Err(.Allocation); }
+      if let .Err(_) = self.dists.push(dx*dx+dy*dy+dz*dz) { return .Err(.Allocation); }
+    }
+    o := self.order.asMutSlice();
+    ds := self.dists.asMutSlice();
+    for (a: usize = 1; a < o.len; a++) {
+      keyIdx := o[a];
+      keyDist := ds[a];
+      b := a;
+      while (b > 0 && ds[b-1] < keyDist) {
+        o[b] = o[b-1];
+        ds[b] = ds[b-1];
+        b--;
+      }
+      o[b] = keyIdx;
+      ds[b] = keyDist;
+    }
+    return self.encodeSubset(g,studio,mood,hdr,depth,draws,self.order.asSlice());
+  }
+}
+
+pub fn anySparseShadows(draws: &[SparseMeshDraw]) -> bool {
+  for (i: usize = 0; i < draws.len; i++) if (draws[i].castShadows) return true;
+  return false;
+}
+
+pub fn anySparseTransparent(draws: &[SparseMeshDraw]) -> bool {
+  for (i: usize = 0; i < draws.len; i++) if (draws[i].transparent) return true;
+  return false;
+}

@@ -34,6 +34,15 @@ Call `trim(start, end, offset, &mut output)` for each frame with a reusable `Vec
 
 `UiHost` keeps one root and namespace per surface on top of any tree that implements `UiHostTree`. It handles surface create, resize, scale and destroy, logical resize events, root event rewriting to `FIRST_ROOT`, hit tests in local IDs and the four slot `LayeredLru` that decides which layered renderer bakes a surface. Baking into textures lives in `motion/gpu`.
 
+`StyledUiTree` implements `UiHostTree` on the real silkui `Tree`, `Styled` and `Shaping`, with one tree per surface root over node storage the caller provides. It hit tests through silkui and builds the hit mirror from the paint stack (z-index, pointer-events, rounded corners). `SurfaceBaker` in `motion/gpu` bakes a surface by painting it with silkui `ScenePainter`, rasterizing on the CPU with `graphics.scene_cpu` and uploading the pixels. `bakeSurfaceIfDirtyGpu` draws the same scene with a `UiRenderer` into an RGBA8 target instead; `PainterGpuAtlas` uploads the painter's glyph and image atlases. A gate checks it against the CPU bake. `TreeUiPass` feeds a painted tree into the render graph's UiEncode pass, which Fixture C (gate 6) uses with the original tolerances. `settleImmediateStyleAndLoads` settles image and icon loads as failed, as upstream does. `makeWithBase` starts a tree from a `FontRegistry` base database (`baseRef`).
+
+Surfaces bake at their device scale, as Silk's `UiHost` does: a root is laid out at the physical size divided by `setSurfaceScale` and painted with the silkui painter at that scale, so boxes land on device pixels and glyphs are rasterized at the device size. A scale change restarts the painter's glyph atlas, and `PainterGpuAtlas` uploads it again (`reuploads`). The HiDPI gate checks both bake paths at scale 2.
+
+Known gaps against Silk:
+
+- Live SVG ops in a UI batch are checked and counted but not drawn by `StyledUiTree`. The animated SVG gate goes through `gfx_svg`'s `SvgHost` instead.
+- The registry does not alias sans-serif and serif to the first base font as upstream does. silkui has no family of that name, so it falls back to the first installed face that has the glyph. That is the same face unless a bold or italic face of the first family is also registered, where upstream's alias picks the matching style. No upstream gate depends on the difference.
+
 ## Text, captions and planes
 
 `motion.registry` is the font registry. `buildTextOutlinePath` turns text in a variable font into a vector path at given axis settings, and `fillTextCoverage` and `strokeTextCoverage` rasterize it on the CPU. `CaptionBinder` maps caption tracks to text nodes by content hash and produces kinetic glyph offsets from a timeline. `MotionClock.seek` resyncs a `MotionTree` and applies those offsets. `LayoutPlane3D` maps a UI surface onto a plane in 3D and picks it with a ray.

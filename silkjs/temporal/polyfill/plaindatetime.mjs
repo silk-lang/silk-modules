@@ -8,6 +8,7 @@ import {
 } from './primordials.mjs';
 
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
@@ -263,6 +264,7 @@ export class PlainDateTime {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalDateTime(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     return new DateTimeFormat(locales, options).format(this);
   }
   valueOf() {

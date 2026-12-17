@@ -1,6 +1,7 @@
 // Device owner for the two @silkui/gfx engine profiles. Geometry, packets,
 // grouping, culling, lighting and shader sources come from the Vel guest.
 import {WebGPUHost} from './host.mjs'
+import {createStudio} from './studio.mjs'
 
 const layout={arrayStride:48,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},
   {shaderLocation:1,offset:12,format:'float32x3'},{shaderLocation:2,offset:24,format:'float32x2'},
@@ -28,6 +29,11 @@ export class EngineHost extends WebGPUHost {
     this.onDeviceLost=options.onDeviceLost
     this.onUncapturedError=options.onUncapturedError
     this.options.onError=e=>this.onUncapturedError?.(e.message)
+    // The Studio guest runs Silk's frame pipeline on the same device. Without
+    // it, or with profile 'compact', the forward renderer below draws frames.
+    this.studioWasm=options.profile==='compact'?undefined:options.studioWasm
+    this.cpu={}
+    this.slots=new Map()
   }
   async idle() {
     await this.drain()
@@ -79,6 +85,24 @@ export class EngineHost extends WebGPUHost {
       this.resize(w,h)
       const error=await d.popErrorScope()
       if(error)throw new Error(error.message)
+      this.studio=undefined
+      if(this.studioWasm){
+        // The guest requests its own adapter and device. Hand it this device.
+        const shared={requestAdapter:async()=>new Proxy(a,{get(t,k){
+          if(k==='requestDevice')return async()=>d
+          const v=t[k];return typeof v==='function'?v.bind(t):v
+        }})}
+        try{
+          const studio=await createStudio({gpu:shared,width:w,height:h,wasmBytes:this.studioWasm,
+            onError:e=>this.onUncapturedError?.(String(e?.message??e))})
+          if(epoch!==this.epoch){studio.dispose();return}
+          this.studio=studio
+          this.studioSlots=new Map()
+          this.studioMeshes=new Map()
+          this.studioCustom=new Set()
+          this.studioTextures=new Map()
+        }catch(e){this.onUncapturedError?.('Studio pipeline unavailable: '+(e?.message??e))}
+      }
     })(),()=>{this.code=1;this.gen++;this.lost=false})
   }
   tex(key,format,w,h,usage=0) {
@@ -91,6 +115,7 @@ export class EngineHost extends WebGPUHost {
   }
   resize(w,h){
     const u=GPUTextureUsage
+    if(this.studio&&(w!==this.width||h!==this.height))this.studio.resize(w,h)
     this.width=w
     this.height=h
     if(this.context){
@@ -114,6 +139,161 @@ export class EngineHost extends WebGPUHost {
   drop(key){
     const v=this[key]
     if(v){v.destroy();this.table.delete(v);delete this[key]}
+    if(this.cpu[key]){delete this.cpu[key];this.meshChanged(key.slice(0,-1))}
+    if(this.pixels?.[key])delete this.pixels[key]
+  }
+  // Text slot meshes go to the same slot in the Studio guest. Custom meshes
+  // take free slots when a sparse draw first uses them.
+  meshChanged(key){
+    if(!this.studio)return
+    const text=/^text(\d)$/.exec(key)
+    if(text)this.studioMesh(+text[1],key)
+    for(const [slot,owner] of this.studioSlots)if(owner===key)this.studioSlots.delete(slot)
+    // Custom meshes are owned by the guest engine. Upload them again on the
+    // next frame that draws them, and release dropped ones now.
+    const custom=/^mesh(\d+)$/.exec(key)
+    if(custom&&this.studioCustom?.delete(key)&&!this.cpu[key+'v'])this.studio.call('studio_custom_mesh_drop',+custom[1])
+  }
+  // Sparse draws of custom meshes with their albedo surfaces. The guest keeps
+  // meshes and textures across frames, resizes and text or layer changes.
+  studioSparse(){
+    const records=[]
+    const live=new Set()
+    for(const draw of this.sparse){
+      const key='mesh'+draw.mesh.slot
+      const v=this.cpu[key+'v'],i=this.cpu[key+'i']
+      if(!v||!i)continue
+      if(!this.studioCustom.has(key)){
+        this.studio.put(concat(v,i))
+        if(this.studio.call('studio_custom_mesh',draw.mesh.slot,v.length/48,i.length/4)<0)return false
+        this.studioCustom.add(key)
+      }
+      let texture=0xffffffff
+      const surface=draw.albedoSurface&&this.pixels?.['surface'+draw.albedoSurface.slot]
+      if(surface){
+        const sk='surface'+draw.albedoSurface.slot
+        live.add(sk)
+        if(this.studioTextures.get(sk)!==surface.generation){
+          this.studio.put(surface.data)
+          if(this.studio.call('studio_custom_texture',draw.albedoSurface.slot,surface.w,surface.h)<0)return false
+          this.studioTextures.set(sk,surface.generation)
+        }
+        texture=draw.albedoSurface.slot
+      }
+      const m=draw.material,{baseColor:c,emissive:e,sheenColor:sh,attenuationColor:at}=m
+      const floats=new Float32Array(40)
+      floats.set(draw.modelMat4,0)
+      floats.set([c.r,c.g,c.b,c.a,e.x,e.y,e.z,m.alphaCutoff,m.metallic,m.roughness,m.clearcoat,m.clearcoatRoughness,
+        sh.x,sh.y,sh.z,m.sheenRoughness,m.transmission,m.ior,m.thickness,m.attenuationDistance,at.x,at.y,at.z,+draw.unlit],16)
+      const flags=(draw.premultipliedAlbedo?1:0)|(draw.doubleSided?2:0)|(draw.castShadows?4:0)|(draw.transparent?8:0)
+      records.push({mesh:draw.mesh.slot,texture,flags,floats})
+    }
+    for(const sk of [...this.studioTextures.keys()]){
+      if(live.has(sk)&&this.pixels?.[sk])continue
+      this.studio.call('studio_custom_texture_drop',+sk.slice(7))
+      this.studioTextures.delete(sk)
+    }
+    const body=new Uint8Array(Math.max(16,records.length*176))
+    const view=new DataView(body.buffer)
+    records.forEach((r,n)=>{
+      const o=n*176
+      view.setUint32(o,r.mesh,true);view.setUint32(o+4,r.texture,true);view.setUint32(o+8,r.flags,true)
+      body.set(new Uint8Array(r.floats.buffer),o+16)
+    })
+    this.studio.put(body)
+    this.studioSparseCount=records.length
+    return this.studio.call('studio_sparse',records.length)>=0
+  }
+  studioMesh(slot,key){
+    const v=this.cpu[key+'v'],i=this.cpu[key+'i']
+    const at=this.studio.put(v&&i?concat(v,i):new Uint8Array(0))
+    if(this.studio.call('studio_mesh',slot,v&&i?v.length/48:0,v&&i?i.length/4:0)<0)return false
+    if(!/^text/.test(key))this.studioSlots.set(slot,key)
+    return at>=0
+  }
+  // Render the pending frame through the Studio guest. Returns false when it
+  // cannot, and the forward renderer draws the frame instead.
+  studioFrame(){
+    try{return this.studioFrameUnchecked()}
+    catch(e){
+      // A guest call that fails mid-frame leaves the frame to the forward renderer.
+      if(this.studioLast!=='error')this.onUncapturedError?.('Studio frame failed: '+(e?.message??e))
+      return this.studioMiss('error')
+    }
+  }
+  studioFrameUnchecked(){
+    const job=this.job
+    this.job=undefined
+    if(!job){this.studioFailures=(this.studioFailures??0)+1;this.studioLast='nojob';return false}
+    const records=[]
+    if(job.retained&&job.count){
+      const items=this.records,objects=this.objectsCpu
+      if(!items||!objects||job.count>256)return this.studioMiss('records')
+      for(let i=0;i<job.count;i++){
+        const o=i*68
+        records.push({kind:items[o+64],slot:items[o+67]?items[o+67]-1:0xff,shadow:items[o+66],
+          packed:objects.subarray(i*160,i*160+160)})
+      }
+    }
+    if(!this.studioSparse())return this.studioMiss('sparse')
+    if(!this.studioPlanes(job))return this.studioMiss('planes')
+    const packet=job.packet,at=Math.ceil(packet.length/16)*16
+    const body=new Uint8Array(at+records.length*176)
+    body.set(packet)
+    const view=new DataView(body.buffer)
+    records.forEach((r,i)=>{
+      const o=at+i*176
+      view.setUint32(o,r.kind,true);view.setUint32(o+4,r.slot,true);view.setUint32(o+8,r.shadow,true)
+      body.set(r.packed,o+16)
+    })
+    this.studio.put(body)
+    const draws=this.studio.call('studio_render',packet.length,job.retained?1:0,at,records.length)
+    if(draws<0){this.studioFailures=(this.studioFailures??0)+1;this.studioLast=draws;return false}
+    this.studioFrames=(this.studioFrames??0)+1
+    this.studioPresent(job.overlays??[])
+    return true
+  }
+  // Count frames the Studio guest could not take, and why, for diagnostics.
+  studioMiss(reason){this.studioFailures=(this.studioFailures??0)+1;this.studioLast=reason;return false}
+  // World planes are drawn with depth inside the scene, as in Silk.
+  studioPlanes(job){
+    const planes=job.planes??[]
+    const head=planes.length*96
+    let size=head
+    for(const p of planes){const s=this.pixels?.[p.key];if(!s)return false;size+=s.data.length}
+    const body=new Uint8Array(Math.max(16,size))
+    const view=new DataView(body.buffer)
+    let offset=head
+    planes.forEach((p,i)=>{
+      const s=this.pixels[p.key],m=p.model,o=i*96
+      // The primitive plane lies in XZ facing +Y. Turn it into the XY quad.
+      const cols=[m.slice(0,4).map(v=>v*2*p.halfWidth),m.slice(8,12),m.slice(4,8).map(v=>-v*2*p.halfHeight),m.slice(12,16)]
+      cols.flat().forEach((v,j)=>view.setFloat32(o+j*4,v,true))
+      view.setUint32(o+64,s.w,true);view.setUint32(o+68,s.h,true)
+      view.setFloat32(o+72,1-(p.opacity??1),true);view.setUint32(o+76,p.doubleSided?0:1,true)
+      view.setUint32(o+80,p.slot,true);view.setUint32(o+84,s.generation,true);view.setUint32(o+88,offset,true)
+      body.set(s.data,offset);offset+=s.data.length
+    })
+    this.studio.put(body)
+    return this.studio.call('studio_layers',planes.length)>0
+  }
+  // Copy the Studio frame into the target, then composite overlays as before.
+  studioPresent(overlays){
+    const source=this.studio.texture()
+    if(!source)return
+    const enc=this.device.createCommandEncoder()
+    const post=enc.beginRenderPass({colorAttachments:[{view:this.target.createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0]}]})
+    post.setPipeline(this.composite)
+    if(!this.identity){this.buffer('identity',64,GPUBufferUsage.UNIFORM);this.write(this.identity,new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]))}
+    post.setBindGroup(0,this.bind(this.composite,source,this.sampler,this.identity))
+    post.draw(6)
+    for(const key of overlays){
+      if(!this[key])continue
+      post.setBindGroup(0,this.bind(this.composite,this[key],this.sampler,this.identity))
+      post.draw(6)
+    }
+    post.end()
+    this.submit(enc)
   }
   output(op,p,n) {
     const bytes=new Uint8Array(this.exports.memory.buffer,p,n)
@@ -132,9 +312,15 @@ export class EngineHost extends WebGPUHost {
       }
       this.currentView=new Float32Array(bytes.buffer,p,56).slice()
       if(this.flags&1)for(let i=0;i<3;i++)this.write(this['matrix'+i],bytes.subarray(896+i*64,960+i*64))
-    } else if(op===44)this.upload('packed',bytes,GPUBufferUsage.STORAGE)
+    } else if(op===44){
+      if(this.studio)this.objectsCpu=bytes.slice()
+      this.upload('packed',bytes,GPUBufferUsage.STORAGE)
+    }
     else if(op===45)this.upload('ids',bytes,GPUBufferUsage.STORAGE)
-    else if(op===46)this.frame(new Uint32Array(bytes.buffer,p,n/4))
+    else if(op===46){
+      const groups=new Uint32Array(bytes.buffer,p,n/4)
+      if(!this.studio||!this.studioFrame())this.frame(groups)
+    }
     else if(op===47&&this.graph) {
       const u=this.currentView
       const matrix=new Float32Array(bytes.buffer,p,16)
@@ -146,10 +332,16 @@ export class EngineHost extends WebGPUHost {
       const k=this.meshKey+(op===48?'v':'i')
       this.upload(k,bytes,op===48?GPUBufferUsage.VERTEX:GPUBufferUsage.INDEX)
       if(op===49)this[k+'Count']=n/4
-    } else if(op===50)this.bounds=new Float32Array(bytes.buffer,p,n/4).slice()
+      // The Studio guest draws custom and text meshes from its own copy.
+      this.cpu[k]=bytes.slice()
+      if(op===49)this.meshChanged(this.meshKey)
+    } else if(op===51)this.records=bytes.slice()
+    else if(op===50)this.bounds=new Float32Array(bytes.buffer,p,n/4).slice()
     else if(op===60)this.image=bytes.slice()
     else if(op===61)this.hit=new Uint32Array(bytes.buffer,p,2).slice()
     else if(op===62)this.feature=new TextDecoder().decode(bytes)
+    else if(op===63)this.counts=new Uint32Array(bytes.buffer,p,n/4).slice()
+    else if(op===64)this.outline=new Float32Array(bytes.buffer,p,n/4).slice()
     else if(op===8){
       const module=this.device.createShaderModule({code:new TextDecoder().decode(bytes)})
       this.graph=this.device.createRenderPipeline({layout:'auto',
@@ -266,8 +458,12 @@ export class EngineHost extends WebGPUHost {
     this.submit(enc)
   }
   surface(key,w,h,data){
+    this.pixels??={}
+    this.pixels[key]={w,h,data:data.slice(),generation:(this.pixels[key]?.generation??0)+1}
     if(!this[key]||this[key].width!==w||this[key].height!==h)
       this.tex(key,'rgba8unorm',w,h,GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING)
     this.device.queue.writeTexture({texture:this[key]},data,{bytesPerRow:4*w},[w,h])
   }
 }
+
+const concat=(a,b)=>{const out=new Uint8Array(a.length+b.length);out.set(a);out.set(b,a.length);return out}

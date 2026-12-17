@@ -31,6 +31,15 @@ python3 silkjs_zlib/check.py silkjs_runtime/.vel-cache/out/silkjs-native \
 python3 silkjs_zlib/bench.py node silkjs_runtime/.vel-cache/out/silkjs-native
 ```
 
+For Zstandard bytes that match Node 24 and the original (zstd 1.5.7,
+where system packages ship other releases), build Node's bundled copy too
+and add `--cfg nodeZstd`:
+
+```sh
+python3 silkjs_zlib/prepare_zstd.py
+(cd silkjs_runtime && vel build --target silkjs-native --backend=direct -O3 --cfg nodeZlib --cfg nodeZstd)
+```
+
 Repeat with `--backend=llvm`. System builds omit the archive step and
 `--cfg nodeZlib`, then pass `--system-zlib` to the comparison. The large
 JS fixture generators require a higher instruction budget than the CLI

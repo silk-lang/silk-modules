@@ -38,6 +38,12 @@ pub owned struct ScopeInfo {
   pub withs: u32,
 }
 
+// Keys the hidden slot that holds the var object of a function with a
+// sloppy direct eval call.
+pub const EVAL_ATOM: u32 = 0xfffffffdu32;
+// Keys the hidden slot of an instance field's computed key.
+pub const FIELD_KEY_ATOM: u32 = 0xfffffffcu32;
+
 // No identifier has this atom. It keys the hidden slot of a with object.
 const WITH_ATOM: u32 = 0xfffffffeu32;
 
@@ -85,10 +91,56 @@ fn classify(tree: &[Node], id: u32, parent: Site, site: &mut Site) {
 }
 
 fn lexicalSite(tree: &[Node], sites: &[Site], site: Site, id: usize, module: bool) -> u8;
+fn writeTarget(tree: &[Node], sites: &[Site], id: u32) -> bool;
 
 impl ScopeInfo {
   pub fn sites(self: &Self) -> &[Site] { return self.siteList.asSlice(); }
   pub fn bindings(self: &Self) -> &[Binding] { return self.bindingList.asSlice(); }
+
+  // A sloppy direct eval may add var bindings to the function that calls
+  // it. They live in an object kept in a hidden, captured slot, which
+  // references in and below the function probe like a with object.
+  pub fn addEvalFrame(self: &mut Self, frame: u32) -> Result<bool, AllocError> {
+    name := key(frame, EVAL_ATOM);
+    if let .Some(_) = self.names.get(&name) { return .Ok(false); }
+    entry: Binding = { EVAL_ATOM, Role.Catch, frame, frame, frame, true, false, 0 };
+    index := @cast<u32>(self.bindingList.len());
+    try self.names.insert(name, index);
+    try self.bindingList.push(entry);
+    self.withs++;
+    return .Ok(true);
+  }
+
+  // An instance field with a computed key evaluates the key once, when
+  // the class is defined. It is kept in a hidden, captured slot of the
+  // frame that defines the class, which the field initializer reads.
+  pub fn addFieldKey(self: &mut Self, field: u32, frame: u32) -> Result<bool, AllocError> {
+    name := key(field, FIELD_KEY_ATOM);
+    if let .Some(_) = self.names.get(&name) { return .Ok(false); }
+    entry: Binding = { FIELD_KEY_ATOM, Role.Catch, field, frame, frame, true, false, 0 };
+    index := @cast<u32>(self.bindingList.len());
+    try self.names.insert(name, index);
+    try self.bindingList.push(entry);
+    return .Ok(true);
+  }
+
+  // The inner name binding of a class declaration, if any.
+  pub fn innerClassBinding(self: &Self, tree: &[Node], owner: u32) -> u32 {
+    first := tree[owner].firstChild;
+    if ((tree[owner].flags & ast.DECLARATION) == 0 || tree[owner].detail != 0 || first == NO_NODE || tree[first].kind != Kind.Identifier) return NO_NODE;
+    name := key(owner, tree[first].detail);
+    return match self.names.get(&name) { .Some(v) => *v, .None => NO_NODE, };
+  }
+
+  pub fn fieldKeyBinding(self: &Self, field: u32) -> u32 {
+    name := key(field, FIELD_KEY_ATOM);
+    return match self.names.get(&name) { .Some(v) => *v, .None => NO_NODE, };
+  }
+
+  pub fn evalBinding(self: &Self, frame: u32) -> u32 {
+    name := key(frame, EVAL_ATOM);
+    return match self.names.get(&name) { .Some(v) => *v, .None => NO_NODE, };
+  }
 
   pub fn lookup(self: &Self, scope: u32, atom: u32) -> Option<u32> {
     current := scope;
@@ -156,13 +208,39 @@ impl ScopeInfo {
 
   // Pass the complete tree of a successful Parser.parseProgram.
   pub fn build(a: AllocRef, tree: &[Node]) -> Result<Self, AllocError> {
+    info := try ScopeInfo.declarations(a, tree);
+    try info.resolve(tree);
+    return .Ok(info);
+  }
+
+  // Finish the declarations-only analysis that the parser made for its
+  // early errors, so compiling the same tree need not repeat it.
+  pub fn resume(a: AllocRef, prepared: &ScopeInfo, tree: &[Node]) -> Result<Self, AllocError> {
+    if (prepared.siteList.len() != tree.len) return ScopeInfo.build(a, tree);
+    info: Self = {
+      try Vec<Site>.fromSlice(a, prepared.siteList.asSlice()), try Vec<Binding>.fromSlice(a, prepared.bindingList.asSlice()),
+      try HashMap<u64, u32>.withCapacity(a, prepared.names.len()), prepared.withs,
+    };
+    // Later bindings replace a removed name, as they did in the original.
+    bindings := prepared.bindingList.asSlice();
+    for (j: usize = 0; j < bindings.len; j++) {
+      b := bindings[j];
+      owner := b.atom == WITH_ATOM ? b.declaration : b.scope;
+      _ := try info.names.insert(key(owner, b.atom), @cast<u32>(j));
+    }
+    try info.resolve(tree);
+    return .Ok(info);
+  }
+
+  // Declarations only: enough for conflict(), without resolving references.
+  pub fn declarations(a: AllocRef, tree: &[Node]) -> Result<Self, AllocError> {
     if (tree.len == 0 || tree.len > @cast<usize>(NO_NODE) || tree[tree.len - 1].kind != Kind.Program)
       return .Err(.InvalidLayout);
     info: Self = {
       try Vec<Site>.withCapacity(a, tree.len), Vec<Binding>.new(a), HashMap<u64, u32>.new(a), 0,
     };
     blank: Site = { NO_NODE, NO_NODE, NO_NODE, NO_NODE, Role.Reference };
-    for (i: usize = 0; i < tree.len; i++) try info.siteList.push(blank);
+    try info.siteList.pushRepeated(blank, tree.len);
     sites := info.siteList.asMutSlice();
     i := tree.len;
     while (i > 0) {
@@ -174,9 +252,18 @@ impl ScopeInfo {
       if (site.parent != NO_NODE) {
         up := sites[site.parent];
         classify(tree, id, up, &mut site);
+        // A switch's discriminant is evaluated outside its case block.
+        if (tree[site.parent].kind == Kind.Switch && tree[site.parent].firstChild == id && up.parent != NO_NODE)
+          site.scope = sites[up.parent].scope;
         if (site.scope == NO_NODE) {
           site.scope = sites[up.parent].scope;
           site.frame = sites[up.parent].frame;
+          // A function declared at the top of a function body is a var of
+          // the function, like a var of the same name.
+          if (tree[site.scope].kind == Kind.Block && sites[site.scope].parent == site.frame) {
+            k := tree[site.frame].kind;
+            if (k == Kind.Function || k == Kind.Method || k == Kind.Arrow) site.scope = site.frame;
+          }
         }
       }
       if (node.kind == Kind.With) info.withs++;
@@ -225,16 +312,88 @@ impl ScopeInfo {
       try info.bindingList.push(entry);
       info.siteList.asMutSlice()[j].binding = index;
     }
+    // A class declaration's methods see an immutable inner binding of the
+    // class name, independent of the outer one.
+    for (j: usize = 0; j < tree.len; j++) {
+      node := tree[j];
+      if (node.kind != Kind.Class || (node.flags & ast.DECLARATION) == 0 || node.detail != 0) continue;
+      first := node.firstChild;
+      if (first == NO_NODE || tree[first].kind != Kind.Identifier) continue;
+      name := key(@cast<u32>(j), tree[first].detail);
+      if let .Some(_) = info.names.get(&name) { continue; }
+      entry: Binding = { tree[first].detail, Role.Class, first, @cast<u32>(j), info.siteList.asSlice()[j].frame, false, false, 0 };
+      index := @cast<u32>(info.bindingList.len());
+      try info.names.insert(name, index);
+      try info.bindingList.push(entry);
+    }
     count:=info.bindingList.len();
     for (j: usize=0;j<count;j++) {
       binding:=info.bindingList.asSlice()[j];
       if (binding.role==Role.Function) try info.blockFunction(tree,binding.declaration);
+    }
+    // `var e = 1` inside catch (e) assigns the catch parameter.
+    for (j: usize = 0; j < tree.len; j++) {
+      if (tree[j].kind != Kind.Identifier) continue;
+      site := info.siteList.asSlice()[j];
+      if (site.role != Role.Variable || site.scope == site.frame || site.binding == NO_NODE) continue;
+      if let .Some(found) = info.lookup(site.scope, tree[j].detail) {
+        b := info.bindingList.asSlice()[found];
+        // Leave the early errors of conflict() visible: a pattern catch
+        // parameter or a for-of head may not redeclare it.
+        holder := info.siteList.asSlice()[b.declaration].parent;
+        head := site.parent == NO_NODE ? NO_NODE : info.siteList.asSlice()[site.parent].parent;
+        loop := head == NO_NODE ? NO_NODE : info.siteList.asSlice()[head].parent;
+        forOf := loop != NO_NODE && tree[loop].kind == Kind.ForOf && tree[loop].firstChild == head;
+        if (found != site.binding && b.role == Role.Catch && b.frame == site.frame &&
+            holder != NO_NODE && tree[holder].kind == Kind.Catch && !forOf)
+          info.siteList.asMutSlice()[j].binding = found;
+      }
+    }
+    return .Ok(info);
+  }
+
+  fn resolve(self: &mut Self, tree: &[Node]) -> Result<bool, AllocError> {
+    info := self;
+    // A function that assigns to its own arguments object keeps it in a
+    // var binding, which the assignment changes.
+    for (j: usize = 0; j < tree.len; j++) {
+      if (tree[j].kind != Kind.Identifier || tree[j].detail != 84) continue;
+      site := info.siteList.asSlice()[j];
+      if (site.role != Role.Reference || !writeTarget(tree, info.siteList.asSlice(), @cast<u32>(j))) continue;
+      owner := site.frame;
+      while (owner != NO_NODE && tree[owner].kind == Kind.Arrow) {
+        up := info.siteList.asSlice()[owner].parent;
+        owner = up == NO_NODE ? NO_NODE : info.siteList.asSlice()[up].frame;
+      }
+      if (owner == NO_NODE || (tree[owner].kind != Kind.Function && tree[owner].kind != Kind.Method)) continue;
+      if let .Some(found) = info.lookup(site.scope, 84) {
+        if (!info.argumentsShadow(tree, site.frame, info.bindingList.asSlice()[found].frame)) continue;
+      }
+      name := key(owner, 84);
+      if let .Some(_) = info.names.get(&name) { continue; }
+      entry: Binding = { 84, Role.Variable, owner, owner, owner, false, false, 0 };
+      index := @cast<u32>(info.bindingList.len());
+      try info.names.insert(name, index);
+      try info.bindingList.push(entry);
     }
     for (j: usize = 0; j < tree.len; j++) {
       if (tree[j].kind != Kind.Identifier) continue;
       site := info.siteList.asSlice()[j];
       if (site.role != Role.Reference) continue;
       binding := match info.lookup(site.scope, tree[j].detail) { .Some(v) => v, .None => { continue; }, };
+      // Parameter expressions do not see the body's own var and function
+      // declarations: those live in a separate variable environment.
+      while (info.bodyOnly(tree, @cast<u32>(j), binding)) {
+        owner := info.bindingList.asSlice()[binding].frame;
+        up := info.siteList.asSlice()[owner].parent;
+        if (up == NO_NODE) { binding = NO_NODE; break; }
+        binding = match info.lookup(info.siteList.asSlice()[up].scope, tree[j].detail) { .Some(v) => v, .None => NO_NODE, };
+        if (binding == NO_NODE) break;
+      }
+      if (binding == NO_NODE) continue;
+      // Inside a function, arguments outside it is shadowed by the
+      // function's own arguments object.
+      if (tree[j].detail == 84 && info.argumentsShadow(tree, site.frame, info.bindingList.asSlice()[binding].frame)) continue;
       info.siteList.asMutSlice()[j].binding = binding;
       item := &mut info.bindingList.asMutSlice()[binding];
       // Postorder puts the initializer before its declarator. Only reset a
@@ -250,7 +409,40 @@ impl ScopeInfo {
       item.references++;
       if (item.frame != site.frame) item.captured = true;
     }
-    return .Ok(info);
+    return .Ok(true);
+  }
+
+  fn argumentsShadow(self: &Self, tree: &[Node], frame: u32, owner: u32) -> bool {
+    cursor := frame;
+    while (true) {
+      if (cursor == owner) return false;
+      k := tree[cursor].kind;
+      if (k == Kind.Function || k == Kind.Method) return true;
+      if (k != Kind.Arrow) return false;
+      up := self.siteList.asSlice()[cursor].parent;
+      if (up == NO_NODE) return false;
+      cursor = self.siteList.asSlice()[up].frame;
+    }
+    return false;
+  }
+
+  pub fn bodyOnly(self: &Self, tree: &[Node], reference: u32, binding: u32) -> bool {
+    b := self.bindingList.asSlice()[binding];
+    if (b.role != Role.Variable && b.role != Role.Function) return false;
+    if (b.scope != b.frame) return false;
+    owner := b.frame;
+    k := tree[owner].kind;
+    if (k != Kind.Function && k != Kind.Method && k != Kind.Arrow) return false;
+    // A function expression's own name is not a body declaration.
+    if (tree[owner].firstChild == b.declaration) return false;
+    sites := self.siteList.asSlice();
+    cursor := reference;
+    while (cursor != NO_NODE) {
+      up := sites[cursor].parent;
+      if (up == owner) return tree[cursor].kind == Kind.Parameters && (tree[cursor].flags & ast.COMPLEX_PARAMETERS) != 0;
+      cursor = up;
+    }
+    return false;
   }
 
   // Early errors for declarations: a lexical name must be unique in its
@@ -264,6 +456,8 @@ impl ScopeInfo {
       first := bindings[site.binding];
       mine := lexicalSite(tree, sites, site, i, module);
       if (first.declaration != i) {
+        // A catch parameter pattern binds each name once.
+        if (site.role == .Catch && first.role == .Catch) return @cast<u32>(i);
         other := lexicalSite(tree, sites, sites[first.declaration], first.declaration, module);
         if (mine == 2 || other == 2) return @cast<u32>(i);
         // Annex B.3.2.4 lets sloppy code repeat a plain function in a block.
@@ -304,6 +498,22 @@ impl ScopeInfo {
 
 // 2 for let, const, class and import names. 1 for a plain function declared
 // in a block or at the top of a module. 0 for var-like declarations.
+// An identifier that an assignment, update or for-in/of head writes,
+// possibly inside a destructuring pattern.
+fn writeTarget(tree: &[Node], sites: &[Site], id: u32) -> bool {
+  cursor := id;
+  while (true) {
+    up := sites[cursor].parent;
+    if (up == NO_NODE) return false;
+    k := tree[up].kind;
+    if (k == Kind.Update) return true;
+    if (k == Kind.Assignment || k == Kind.ForIn || k == Kind.ForOf) return tree[up].firstChild == cursor;
+    if (k != Kind.Array && k != Kind.Object && k != Kind.Property && k != Kind.Spread && k != Kind.Group) return false;
+    cursor = up;
+  }
+  return false;
+}
+
 fn lexicalSite(tree: &[Node], sites: &[Site], site: Site, id: usize, module: bool) -> u8 {
   if (site.role == .Lexical || site.role == .Class || site.role == .Import) return 2;
   if (site.role != .Function) return 0;

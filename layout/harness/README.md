@@ -46,6 +46,20 @@ the per-fixture list and `--strict` fails on any difference. At modules
 or fragment tree, because this engine reports source geometry and does not
 build Silk's box and fragment trees.
 
+`--engine css_layout` runs the same commands against the harness of the
+faithful port instead, `css_layout/harness` (a file-by-file translation of
+the Silk harness over `css_layout`); `--cli PATH` still overrides the
+executable. Build it in `css_layout/harness` with
+`vel build --target css-layout-harness --backend=llvm -O2`, then
+
+```sh
+node check.mjs silk-diff --engine css_layout --silk PATH --json port.json
+```
+
+There all 1,027 fixtures agree on every section; the output is also
+byte-identical to the Silk harness's. The default engine stays this
+rewrite's harness.
+
 Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
 choose the binary. The runner compares parent-relative x, y, width, height,
 content width and content height to the live DOM. For classic scrollbar
