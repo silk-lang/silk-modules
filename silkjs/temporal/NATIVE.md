@@ -151,7 +151,8 @@ every class exists, with that type's prototype as capture 1.
   name in `temporalNative`) to fill slots natively. Covered: getters, toString with
   options, add/subtract, round, equals, with, until/since in time units,
   getTimeZoneTransition, toInstant/toPlain*, from/compare, startOfDay, hoursInDay,
-  Now.*. ZonedDateTime until/since with date units still use the polyfill.
+  Now.*, and PlainDate.prototype.toZonedDateTime (127, installed at the end of
+  temporal.mjs). ZonedDateTime until/since with date units still use the polyfill.
   `time_zone.vel` caches decoded transition tables per zone (binary search).
   A handler that read an option or duration bag and then declines must hand the
   polyfill the already-read record (`temporalDeclineDuration`), or Test262
