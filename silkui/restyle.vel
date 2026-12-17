@@ -778,6 +778,8 @@ pub struct Record {
   pub groups: u32,
   passes: u32,
   blocks: u32,
+  // Listed in Environment.watchers (its trace may watch other elements).
+  watching: bool,
 }
 
 impl Record {
@@ -1373,6 +1375,54 @@ fn trigger(index: &Index,records: &mut [Record],any: bool) -> usize {
   return n;
 }
 
+// trigger for a listed pass: only the flagged elements and the watchers
+// can turn dirty. Collects the dirty elements (with repeats) into out and
+// drops watchers that left the tree or stopped watching.
+fn triggerListed(index: &Index,records: &mut [Record],any: bool,scan: bool,flagged: &[u32],watchers: &mut Vec<u32>,
+    out: &mut Vec<u32>) -> Result<usize,AllocError> {
+  items:=index.items();
+  out.clear();
+  for (k: usize=0;k<flagged.len;k++) {
+    id:=flagged[k];
+    if (@cast<usize>(id)<records.len && records[id].dirty) try out.push(id);
+  }
+  if (!scan) return .Ok(out.len());
+  keep: usize=0;
+  for (k: usize=0;k<watchers.len();k++) {
+    id:=watchers.asSlice()[k];
+    if (@cast<usize>(id)>=records.len) continue;
+    at:=index.position(id);
+    if (at>=items.len || @cast<u32>(items[at].node)!=id ||
+        (records[id].trace.watched().len==0 && !records[id].trace.watchOverflow)) {
+      records[id].watching=false;
+      continue;
+    }
+    watchers.asMutSlice()[keep]=id;
+    keep++;
+    dirty:=records[id].dirty || (any && records[id].trace.watchOverflow);
+    {
+      watches:=records[id].trace.watched();
+      for (j: usize=0;j<watches.len;j++) {
+        w:=watches[j];
+        if (w.node>=records.len) dirty=true;
+        else if ((w.bits&records[w.node].change)!=0) {
+          dirty=true;
+          if (!records[w.node].dirty) {
+            records[w.node].dirty=true;
+            try out.push(@cast<u32>(w.node));
+          }
+        }
+      }
+    }
+    if (dirty && !records[id].dirty) {
+      records[id].dirty=true;
+      try out.push(id);
+    }
+  }
+  watchers.truncate(keep);
+  return .Ok(out.len());
+}
+
 fn flaggedRecord(r: &Record) -> bool { return r.touched || r.any || r.hasTouched || r.hasAny || r.change!=0 || r.gateDelta!=0; }
 
 pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) -> Option<usize> {
@@ -1400,7 +1450,7 @@ pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) 
 // lineage reaches, then gather up their ancestors. `heap` and `seen` are
 // scratch. Returns None to ask for the whole invalidate.
 pub fn invalidateListed(plan: &Plan,index: &Index,records: &mut [Record],refilled: &[u32],flagged: &mut Vec<u32>,
-    heap: &mut Vec<u32>,seen: &mut Vec<u32>) -> Result<Option<usize>,AllocError> {
+    heap: &mut Vec<u32>,seen: &mut Vec<u32>,watchers: *Vec<u32>,dirtyIds: *Vec<u32>) -> Result<Option<usize>,AllocError> {
   items:=index.items();
   for (k: usize=0;k<flagged.len();k++) {
     id:=flagged.asSlice()[k];
@@ -1456,6 +1506,11 @@ pub fn invalidateListed(plan: &Plan,index: &Index,records: &mut [Record],refille
     if (gather(plan,records,e,&mut any,&mut signal)) {
       for (j: usize=0;j<e.children.len;j++) try flagged.push(@cast<u32>(e.children[j].node));
     }
+  }
+  if (watchers!=nullptr && dirtyIds!=nullptr) {
+    // Without any change or signal no watch can fire; the empty list
+    // still collects the flagged dirty elements.
+    return .Ok(.Some(try triggerListed(index,records,any,any || signal,flagged.asSlice(),unsafe { &mut *watchers },unsafe { &mut *dirtyIds })));
   }
   pending: usize=0;
   if (!any && !signal) {
@@ -1709,6 +1764,8 @@ pub struct Status {
   pub published: usize,
   pub reused: usize,
   pub complete: bool,
+  // The pass visited only the elements listed in Environment.visited.
+  pub sparse: bool,
 }
 
 pub struct Samples<'a> { pub values: &'a [Override] }
@@ -1739,6 +1796,12 @@ pub struct Environment<'a> {
   pub refilled: &'a [u32],
   pub changes: *Vec<u32>,
   pub seen: *Vec<u32>,
+  // Optional: every element whose trace watches others (a superset kept
+  // by each pass), and the dirty elements a listed invalidate found.
+  pub watchers: *Vec<u32>,
+  pub dirtyIds: *Vec<u32>,
+  // Optional: filled with the elements a sparse pass visited.
+  pub visited: *Vec<u32>,
 }
 
 
@@ -1874,9 +1937,11 @@ pub fn updateStored<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut 
     -> Result<Status,AllocError> {
   result: Status={};
   listed: Option<usize>=.None;
+  wasListed:=false;
   if (env.sparse && !force && env.changes!=nullptr && env.seen!=nullptr && env.heap!=nullptr) {
     listed=try invalidateListed(plan,index,records,env.refilled,unsafe { &mut *env.changes },
-      unsafe { &mut *env.heap },unsafe { &mut *env.seen });
+      unsafe { &mut *env.heap },unsafe { &mut *env.seen },env.watchers,env.dirtyIds);
+    match listed { .Some(_)=>{ wasListed=true; },.None=>{} }
   }
   dirty:=match listed {
     .Some(n)=>n,
@@ -1937,16 +2002,37 @@ pub fn updateStored<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut 
   if (sparse) {
     heap:=unsafe { &mut *env.heap };
     heap.clear();
-    for (k: usize=0;k<items.len;k++) if (records[items[k].node].dirty) { _:=try heapPush(heap,@cast<u32>(k)); }
+    if (wasListed && env.watchers!=nullptr && env.dirtyIds!=nullptr) {
+      ids:=unsafe { &*env.dirtyIds };
+      for (k: usize=0;k<ids.len();k++) { _:=try heapPush(heap,@cast<u32>(index.position(ids.asSlice()[k]))); }
+    } else {
+      for (k: usize=0;k<items.len;k++) if (records[items[k].node].dirty) { _:=try heapPush(heap,@cast<u32>(k)); }
+    }
     for (k: usize=0;k<env.touched.len;k++) {
       at:=index.position(env.touched[k]);
       if (at<items.len && @cast<u32>(items[at].node)==env.touched[k]) { _:=try heapPush(heap,@cast<u32>(at)); }
     }
   }
+  if (!sparse && env.watchers!=nullptr) {
+    // A full visit lists the watchers again.
+    watchers:=unsafe { &mut *env.watchers };
+    for (k: usize=0;k<watchers.len();k++) {
+      id:=watchers.asSlice()[k];
+      if (@cast<usize>(id)<records.len) records[id].watching=false;
+    }
+    watchers.clear();
+  }
+  if (env.visited!=nullptr) unsafe { (*env.visited).clear(); }
+  result.sparse=sparse && env.visited!=nullptr;
   prev: u32=NONE;
   last: usize=~0usize;
   next: usize=0;
   while (true) {
+    if (env.watchers!=nullptr && prev!=NONE && !records[prev].watching &&
+        (records[prev].trace.watched().len!=0 || records[prev].trace.watchOverflow)) {
+      records[prev].watching=true;
+      _:=try unsafe { (*env.watchers).push(prev) };
+    }
     if (env.flagged!=nullptr && prev!=NONE) {
       r:=&records[prev];
       if (r.propagated || r.inherited || r.variables) {
@@ -1974,6 +2060,7 @@ pub fn updateStored<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut 
     if (id>=values.capacity()) return .Ok(result);
     prev=id;
     result.visited++;
+    if (result.sparse) { _:=try unsafe { (*env.visited).push(id) }; }
     parent:=index.parent(id);
     parentScope:=parent==NONE ? 0usize : records[parent].scope;
     vars:=parent!=NONE && records[parent].variables;
