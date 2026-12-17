@@ -214,21 +214,29 @@ export class EngineHost extends WebGPUHost {
   // Render the pending frame through the Studio guest. Returns false when it
   // cannot, and the forward renderer draws the frame instead.
   studioFrame(){
+    try{return this.studioFrameUnchecked()}
+    catch(e){
+      // A guest call that fails mid-frame leaves the frame to the forward renderer.
+      if(this.studioLast!=='error')this.onUncapturedError?.('Studio frame failed: '+(e?.message??e))
+      return this.studioMiss('error')
+    }
+  }
+  studioFrameUnchecked(){
     const job=this.job
     this.job=undefined
     if(!job){this.studioFailures=(this.studioFailures??0)+1;this.studioLast='nojob';return false}
     const records=[]
     if(job.retained&&job.count){
       const items=this.records,objects=this.objectsCpu
-      if(!items||!objects||job.count>256)return false
+      if(!items||!objects||job.count>256)return this.studioMiss('records')
       for(let i=0;i<job.count;i++){
         const o=i*68
         records.push({kind:items[o+64],slot:items[o+67]?items[o+67]-1:0xff,shadow:items[o+66],
           packed:objects.subarray(i*160,i*160+160)})
       }
     }
-    if(!this.studioSparse())return false
-    if(!this.studioPlanes(job))return false
+    if(!this.studioSparse())return this.studioMiss('sparse')
+    if(!this.studioPlanes(job))return this.studioMiss('planes')
     const packet=job.packet,at=Math.ceil(packet.length/16)*16
     const body=new Uint8Array(at+records.length*176)
     body.set(packet)
@@ -245,6 +253,8 @@ export class EngineHost extends WebGPUHost {
     this.studioPresent(job.overlays??[])
     return true
   }
+  // Count frames the Studio guest could not take, and why, for diagnostics.
+  studioMiss(reason){this.studioFailures=(this.studioFailures??0)+1;this.studioLast=reason;return false}
   // World planes are drawn with depth inside the scene, as in Silk.
   studioPlanes(job){
     const planes=job.planes??[]
