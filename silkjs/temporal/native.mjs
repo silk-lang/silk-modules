@@ -95,3 +95,7 @@ export function format(year, month, day, hour, minute, second, subSecondNanoseco
 export function isoUntil(oneEpochDays, twoEpochDays, unitCode) {
   return hook('isoUntil', oneEpochDays, twoEpochDays, unitCode);
 }
+
+// Native internal slots: temporalSlots('create', object),
+// ('has', object, mask), ('get', object, id) and ('set', object, id, value).
+export const temporalSlots = hook;

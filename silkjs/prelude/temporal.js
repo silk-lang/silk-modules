@@ -305,67 +305,118 @@
   }
   __name(assertNotReached, "assertNotReached");
 
+  // .bundle/native.mjs
+  var hook = globalThis.__temporal;
+  delete globalThis.__temporal;
+  var MapCtor = Map;
+  var mapGet = Map.prototype.get;
+  var mapSet = Map.prototype.set;
+  var apply2 = Reflect.apply;
+  var toLowerCase = String.prototype.toLowerCase;
+  var zones = new MapCtor();
+  function lookupZone(identifier) {
+    const key = apply2(toLowerCase, identifier, []);
+    let entry = apply2(mapGet, zones, [key]);
+    if (entry === void 0) {
+      const index = hook("find", identifier);
+      if (index < 0) return void 0;
+      const zone = hook("zoneOf", index);
+      entry = { identifier: hook("name", index), primaryIdentifier: hook("name", zone), zone };
+      apply2(mapSet, zones, [key, entry]);
+    }
+    return entry;
+  }
+  __name(lookupZone, "lookupZone");
+  function zoneIndex(identifier) {
+    const entry = lookupZone(identifier);
+    return entry === void 0 ? -1 : entry.zone;
+  }
+  __name(zoneIndex, "zoneIndex");
+  function offsetSeconds(identifier, seconds) {
+    return hook("offset", zoneIndex(identifier), seconds);
+  }
+  __name(offsetSeconds, "offsetSeconds");
+  function nextTransitionSeconds(identifier, seconds) {
+    return hook("next", zoneIndex(identifier), seconds);
+  }
+  __name(nextTransitionSeconds, "nextTransitionSeconds");
+  function previousTransitionSeconds(identifier, seconds) {
+    return hook("previous", zoneIndex(identifier), seconds);
+  }
+  __name(previousTransitionSeconds, "previousTransitionSeconds");
+  function localZone() {
+    return hook("local");
+  }
+  __name(localZone, "localZone");
+  function nowNanoseconds() {
+    return hook("now");
+  }
+  __name(nowNanoseconds, "nowNanoseconds");
+  function calendar(op, a, b, c, d, e, f) {
+    return hook(op, a, b, c, d, e, f);
+  }
+  __name(calendar, "calendar");
+  function asciiLowercase(str) {
+    return hook("lower", str);
+  }
+  __name(asciiLowercase, "asciiLowercase");
+  function parseDateTime(str) {
+    return hook("parseDateTime", str);
+  }
+  __name(parseDateTime, "parseDateTime");
+  function isoParts(epochNanoseconds, offsetNanoseconds) {
+    return hook("isoParts", epochNanoseconds, offsetNanoseconds);
+  }
+  __name(isoParts, "isoParts");
+  function format(year, month, day, hour2, minute2, second2, subSecondNanoseconds, precision) {
+    const digits = precision === "auto" ? -1 : precision === "minute" ? -2 : precision;
+    return hook("format", year, month, day, hour2, minute2, second2, subSecondNanoseconds, digits);
+  }
+  __name(format, "format");
+  function isoUntil(oneEpochDays, twoEpochDays, unitCode) {
+    return hook("isoUntil", oneEpochDays, twoEpochDays, unitCode);
+  }
+  __name(isoUntil, "isoUntil");
+  var temporalSlots = hook;
+
   // .bundle/polyfill/slots.mjs
-  var EPOCHNANOSECONDS = "slot-epochNanoSeconds";
-  var ISO_DATE = "slot-iso-date";
-  var ISO_DATE_TIME = "slot-iso-date-time";
-  var TIME = "slot-time";
-  var CALENDAR = "slot-calendar";
-  var DATE_BRAND = "slot-date-brand";
-  var YEAR_MONTH_BRAND = "slot-year-month-brand";
-  var MONTH_DAY_BRAND = "slot-month-day-brand";
-  var TIME_ZONE = "slot-time-zone";
-  var YEARS = "slot-years";
-  var MONTHS = "slot-months";
-  var WEEKS = "slot-weeks";
-  var DAYS = "slot-days";
-  var HOURS = "slot-hours";
-  var MINUTES = "slot-minutes";
-  var SECONDS = "slot-seconds";
-  var MILLISECONDS = "slot-milliseconds";
-  var MICROSECONDS = "slot-microseconds";
-  var NANOSECONDS = "slot-nanoseconds";
-  var ORIGINAL = "slot-original";
-  var Stamp = class {
-    static {
-      __name(this, "Stamp");
-    }
-    constructor(o) {
-      return o;
-    }
-  };
-  var Slots = class extends Stamp {
-    static {
-      __name(this, "Slots");
-    }
-    #slots;
-    constructor(o, record) {
-      super(o);
-      this.#slots = record;
-    }
-    static get(o) {
-      return #slots in o ? o.#slots : void 0;
-    }
-  };
-  var getSlots = Slots.get;
+  var EPOCHNANOSECONDS = 1;
+  var ISO_DATE = 2;
+  var ISO_DATE_TIME = 3;
+  var TIME = 4;
+  var CALENDAR = 5;
+  var DATE_BRAND = 6;
+  var YEAR_MONTH_BRAND = 7;
+  var MONTH_DAY_BRAND = 8;
+  var TIME_ZONE = 9;
+  var YEARS = 10;
+  var MONTHS = 11;
+  var WEEKS = 12;
+  var DAYS = 13;
+  var HOURS = 14;
+  var MINUTES = 15;
+  var SECONDS = 16;
+  var MILLISECONDS = 17;
+  var MICROSECONDS = 18;
+  var NANOSECONDS = 19;
+  var ORIGINAL = 20;
+  var slots = temporalSlots;
   function CreateSlots(container) {
-    new Slots(container, ObjectCreate(null));
+    if (!slots("create", container)) throw new TypeError2("cannot create Temporal object");
   }
   __name(CreateSlots, "CreateSlots");
   function HasSlot(container, ...ids) {
-    if (!container || "object" !== typeof container) return false;
-    const myslots = getSlots(container);
-    if (!myslots) return false;
-    for (let i = 0; i < ids.length; i++) if (!(ids[i] in myslots)) return false;
-    return true;
+    let mask = 0;
+    for (let i = 0; i < ids.length; i++) mask |= 1 << ids[i];
+    return slots("has", container, mask);
   }
   __name(HasSlot, "HasSlot");
   function GetSlot(container, id) {
-    return getSlots(container)[id];
+    return slots("get", container, id);
   }
   __name(GetSlot, "GetSlot");
   function SetSlot(container, id, value) {
-    getSlots(container)[id] = value;
+    slots("set", container, id, value);
   }
   __name(SetSlot, "SetSlot");
 
@@ -771,79 +822,6 @@
     )
   );
   var duration = new RegExp(`^([+-])?P${durationDate.source}(?:T(?!$)${durationTime.source})?$`, "i");
-
-  // .bundle/native.mjs
-  var hook = globalThis.__temporal;
-  delete globalThis.__temporal;
-  var MapCtor = Map;
-  var mapGet = Map.prototype.get;
-  var mapSet = Map.prototype.set;
-  var apply2 = Reflect.apply;
-  var toLowerCase = String.prototype.toLowerCase;
-  var zones = new MapCtor();
-  function lookupZone(identifier) {
-    const key = apply2(toLowerCase, identifier, []);
-    let entry = apply2(mapGet, zones, [key]);
-    if (entry === void 0) {
-      const index = hook("find", identifier);
-      if (index < 0) return void 0;
-      const zone = hook("zoneOf", index);
-      entry = { identifier: hook("name", index), primaryIdentifier: hook("name", zone), zone };
-      apply2(mapSet, zones, [key, entry]);
-    }
-    return entry;
-  }
-  __name(lookupZone, "lookupZone");
-  function zoneIndex(identifier) {
-    const entry = lookupZone(identifier);
-    return entry === void 0 ? -1 : entry.zone;
-  }
-  __name(zoneIndex, "zoneIndex");
-  function offsetSeconds(identifier, seconds) {
-    return hook("offset", zoneIndex(identifier), seconds);
-  }
-  __name(offsetSeconds, "offsetSeconds");
-  function nextTransitionSeconds(identifier, seconds) {
-    return hook("next", zoneIndex(identifier), seconds);
-  }
-  __name(nextTransitionSeconds, "nextTransitionSeconds");
-  function previousTransitionSeconds(identifier, seconds) {
-    return hook("previous", zoneIndex(identifier), seconds);
-  }
-  __name(previousTransitionSeconds, "previousTransitionSeconds");
-  function localZone() {
-    return hook("local");
-  }
-  __name(localZone, "localZone");
-  function nowNanoseconds() {
-    return hook("now");
-  }
-  __name(nowNanoseconds, "nowNanoseconds");
-  function calendar(op, a, b, c, d, e, f) {
-    return hook(op, a, b, c, d, e, f);
-  }
-  __name(calendar, "calendar");
-  function asciiLowercase(str) {
-    return hook("lower", str);
-  }
-  __name(asciiLowercase, "asciiLowercase");
-  function parseDateTime(str) {
-    return hook("parseDateTime", str);
-  }
-  __name(parseDateTime, "parseDateTime");
-  function isoParts(epochNanoseconds, offsetNanoseconds) {
-    return hook("isoParts", epochNanoseconds, offsetNanoseconds);
-  }
-  __name(isoParts, "isoParts");
-  function format(year, month, day, hour2, minute2, second2, subSecondNanoseconds, precision) {
-    const digits = precision === "auto" ? -1 : precision === "minute" ? -2 : precision;
-    return hook("format", year, month, day, hour2, minute2, second2, subSecondNanoseconds, digits);
-  }
-  __name(format, "format");
-  function isoUntil(oneEpochDays, twoEpochDays, unitCode) {
-    return hook("isoUntil", oneEpochDays, twoEpochDays, unitCode);
-  }
-  __name(isoUntil, "isoUntil");
 
   // .bundle/polyfill/ecmascript.mjs
   var MILLISECONDS_PER_DAY = 864e5;
