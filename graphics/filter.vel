@@ -419,6 +419,25 @@ pub fn linearToSrgb(v: f64) -> f64 {
   return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
 }
 
+// Columns filtered together by the vertical passes.
+const STRIP: usize = 16;
+
+// The bytes of a word buffer, for loops that compare each channel on its
+// own. Optimized builds turn these into packed byte minimum and maximum.
+fn bytesOf(words: &mut [u32]) -> &mut [u8] {
+  if (words.len == 0) {
+    empty: []u8 = { .ptr = unsafe { @cast<*u8>(words.ptr) }, .len = 0 };
+    return empty;
+  }
+  p := unsafe { @cast<*u8>(&mut words[0]) };
+  view: []u8 = { .ptr = p, .len = words.len * 4 };
+  return view;
+}
+
+unsafe fn copyRaw(d: *u8, x: *u8, n: usize) {
+  for (i: usize = 0; i < n; i++) *(d + i) = *(x + i);
+}
+
 pub struct BlurPlan {
   radius: usize,
   weights: [13]u32,
@@ -543,6 +562,165 @@ fn blurAxis(pixels: &mut [u32], scratch: &mut [u32], line: Line, lines: usize, g
   }
 }
 
+// The fast blur follows Silk's structure. Every pass slides a window of
+// per-channel sums along a byte buffer padded with transparent pixels, one
+// pixel (four lanes) per step across a row, or a strip of up to STRIP
+// columns per step down the columns. Rows go first, then columns. The last
+// pass of each line writes straight back into the pixels. Sums never
+// exceed 256 * size, so a 32-bit reciprocal gives the exact floor of the
+// rounded mean for boxes below 4096 samples; wider boxes divide.
+
+// Bytes of padded storage per buffer for one axis.
+fn blurBytes(count: usize, unit: usize, p: &BlurPlan) -> usize {
+  return (count + 2 * p.reach()) * unit;
+}
+
+unsafe fn zeroRaw(d: *u8, n: usize) {
+  for (i: usize = 0; i < n; i++) *(d + i) = 0;
+}
+
+// Output step i (at output + i * stride) averages input steps
+// i - left .. i - left + size of a buffer whose step 0 is at input.
+unsafe fn boxSlide(input: *u8, output: *u8, stride: usize, sums: *u32, count: usize, unit: usize,
+    size: usize, left: usize) {
+  first := input - left * unit;
+  for (b: usize = 0; b < unit; b++) *(sums + b) = @cast<u32>(size / 2);
+  for (k: usize = 0; k < size; k++) {
+    row := first + k * unit;
+    for (b: usize = 0; b < unit; b++) *(sums + b) = *(sums + b) + @cast<u32>(*(row + b));
+  }
+  if (size < 4096) {
+    reciprocal := ((1u64 << 32) + @cast<u64>(size) - 1) / @cast<u64>(size);
+    for (i: usize = 0; i < count; i++) {
+      out := output + i * stride;
+      leaving := first + i * unit;
+      entering := leaving + size * unit;
+      for (b: usize = 0; b < unit; b++) {
+        sum := *(sums + b);
+        *(out + b) = @cast<u8>((@cast<u64>(sum) * reciprocal) >> 32);
+        *(sums + b) = sum + @cast<u32>(*(entering + b)) - @cast<u32>(*(leaving + b));
+      }
+    }
+  } else {
+    divisor := @cast<u32>(size);
+    for (i: usize = 0; i < count; i++) {
+      out := output + i * stride;
+      leaving := first + i * unit;
+      entering := leaving + size * unit;
+      for (b: usize = 0; b < unit; b++) {
+        sum := *(sums + b);
+        *(out + b) = @cast<u8>(sum / divisor);
+        *(sums + b) = sum + @cast<u32>(*(entering + b)) - @cast<u32>(*(leaving + b));
+      }
+    }
+  }
+}
+
+// One kernel pass with fixed-point weights summing to 65536.
+unsafe fn kernelSlide(input: *u8, output: *u8, stride: usize, sums: *u32, count: usize, unit: usize,
+    weights: &[u32]) {
+  first := input - (weights.len / 2) * unit;
+  for (i: usize = 0; i < count; i++) {
+    for (b: usize = 0; b < unit; b++) *(sums + b) = 32768;
+    for (k: usize = 0; k < weights.len; k++) {
+      w := weights[k];
+      row := first + (i + k) * unit;
+      for (b: usize = 0; b < unit; b++) *(sums + b) = *(sums + b) + @cast<u32>(*(row + b)) * w;
+    }
+    out := output + i * stride;
+    for (b: usize = 0; b < unit; b++) *(out + b) = @cast<u8>(*(sums + b) >> 16);
+  }
+}
+
+// Runs the plan from step 0 of a (already filled) into output, using b as
+// the other buffer. a and b point at step 0, past their padding.
+unsafe fn blurPasses(a: *u8, b: *u8, output: *u8, stride: usize, sums: *u32, count: usize, unit: usize,
+    p: &BlurPlan) {
+  if (p.boxes[0] == 0) {
+    kernelSlide(a, output, stride, sums, count, unit, p.kernel());
+    return;
+  }
+  boxSlide(a, b, unit, sums, count, unit, @cast<usize>(p.boxes[0]), @cast<usize>(p.boxes[1]));
+  boxSlide(b, a, unit, sums, count, unit, @cast<usize>(p.boxes[2]), @cast<usize>(p.boxes[3]));
+  boxSlide(a, output, stride, sums, count, unit, @cast<usize>(p.boxes[4]), @cast<usize>(p.boxes[5]));
+}
+
+// Blurs h rows of w pixels with the given bytes per pixel, rows stride
+// bytes apart from base, through two padded buffers in scratch. Returns
+// false, touching nothing, if scratch is too small.
+fn blurLanes(base: *u8, stride: usize, w: usize, h: usize, channels: usize, scratch: &mut [u32],
+    horizontal: &BlurPlan, vertical: &BlurPlan) -> bool {
+  doRows := !(horizontal.isIdentity() || horizontal.weights[horizontal.radius] == 65536);
+  doColumns := !(vertical.isIdentity() || vertical.weights[vertical.radius] == 65536);
+  columns := STRIP * 4 / channels;
+  rowBytes := doRows ? blurBytes(w, channels, horizontal) : 0;
+  columnBytes := doColumns ? blurBytes(h, STRIP * 4, vertical) : 0;
+  need := rowBytes > columnBytes ? rowBytes : columnBytes;
+  if (2 * need > scratch.len * 4) return false;
+  buf := bytesOf(scratch);
+  sums: [64]u32 = {};
+  unsafe {
+    s := @cast<*u32>(&mut sums[0]);
+    if (doRows) {
+      pad := horizontal.reach() * channels;
+      a := buf.ptr;
+      b := buf.ptr + rowBytes;
+      zeroRaw(a, rowBytes);
+      zeroRaw(b, rowBytes);
+      for (y: usize = 0; y < h; y++) {
+        row := base + y * stride;
+        copyRaw(a + pad, row, w * channels);
+        blurPasses(a + pad, b + pad, row, channels, s, w, channels, horizontal);
+      }
+    }
+    if (doColumns) {
+      for (x: usize = 0; x < w; x += columns) {
+        unit := (x + columns < w ? columns : w - x) * channels;
+        bytes := blurBytes(h, unit, vertical);
+        pad := vertical.reach() * unit;
+        a := buf.ptr;
+        b := buf.ptr + bytes;
+        zeroRaw(a, pad);
+        zeroRaw(a + bytes - pad, pad);
+        zeroRaw(b, pad);
+        zeroRaw(b + bytes - pad, pad);
+        top := base + x * channels;
+        for (y: usize = 0; y < h; y++) copyRaw(a + pad + y * unit, top + y * stride, unit);
+        blurPasses(a + pad, b + pad, top, stride, s, h, unit, vertical);
+      }
+    }
+  }
+  return true;
+}
+
+fn blurFast(width: usize, pixels: &mut [u32], scratch: &mut [u32], r: Region,
+    horizontal: &BlurPlan, vertical: &BlurPlan) -> bool {
+  if (r.y1 * width > pixels.len) return false;
+  out := bytesOf(pixels);
+  base := unsafe { out.ptr + (r.y0 * width + r.x0) * 4 };
+  return blurLanes(base, width * 4, r.x1 - r.x0, r.y1 - r.y0, 4, scratch, horizontal, vertical);
+}
+
+// feGaussianBlur of a one-byte-per-pixel mask, such as an alpha channel.
+// Each byte gets the same result as that channel of gaussianBlur. Needs
+// maskScratchWords(width, height, ...) words of scratch.
+pub fn blurMask(width: usize, mask: &mut [u8], scratch: &mut [u32], sigmaX: f64, sigmaY: f64) -> bool {
+  if (width == 0 || mask.len % width != 0) return false;
+  horizontal := match BlurPlan.make(sigmaX) { .Some(p) => p, .None => { return false; } };
+  vertical := match BlurPlan.make(sigmaY) { .Some(p) => p, .None => { return false; } };
+  if (mask.len == 0) return true;
+  return blurLanes(mask.ptr, width, width, mask.len / width, 1, scratch, &horizontal, &vertical);
+}
+
+// Scratch words blurMask needs for these deviations.
+pub fn maskScratchWords(width: usize, height: usize, sigmaX: f64, sigmaY: f64) -> usize {
+  horizontal := match BlurPlan.make(sigmaX) { .Some(p) => p, .None => { return 0; } };
+  vertical := match BlurPlan.make(sigmaY) { .Some(p) => p, .None => { return 0; } };
+  rows := blurBytes(width, 1, &horizontal);
+  columns := blurBytes(height, STRIP * 4, &vertical);
+  return (2 * (rows > columns ? rows : columns) + 3) / 4;
+}
+
 // Both region filters operate in place. A single reusable line of storage
 // the length of the larger clipped dimension suffices for both axes.
 pub fn gaussianBlurWithin(width: usize, pixels: &mut [u32], scratch: &mut [u32],
@@ -554,12 +732,14 @@ pub fn gaussianBlurWithin(width: usize, pixels: &mut [u32], scratch: &mut [u32],
   if (w > 0 && h > 0 && (scratch.len < w || scratch.len < h)) return false;
   clearOutside(width, pixels, r);
   if (w == 0 || h == 0) return true;
+  if (blurFast(width, pixels, scratch, r, horizontal, vertical)) return true;
   row: Line = { r.y0 * width + r.x0, 1, w };
   column: Line = { row.first, width, h };
   blurAxis(pixels, scratch, row, h, width, horizontal);
   blurAxis(pixels, scratch, column, w, 1, vertical);
   return true;
 }
+
 
 pub fn gaussianBlur(width: usize, pixels: &mut [u32], scratch: &mut [u32], sigmaX: f64, sigmaY: f64) -> bool {
   horizontal := match BlurPlan.make(sigmaX) { .Some(p) => p, .None => { return false; } };
@@ -574,8 +754,6 @@ pub fn gaussianBlurFrom(width: usize, out: &mut [u32], src: &[u32], scratch: &mu
   return copyWithin(width, out, src, region) && gaussianBlurWithin(width, out, scratch, horizontal, vertical, region);
 }
 
-// Columns filtered together by the vertical passes.
-const STRIP: usize = 16;
 
 // Scratch that lets every primitive on a canvas of this size take its
 // fastest path. Blur and morphology also accept a single line, the larger
@@ -601,17 +779,6 @@ fn extreme(a: u32, b: u32, op: Morphology) -> u32 {
   return b ^ (differing & mask);
 }
 
-// The bytes of a word buffer, for loops that compare each channel on its
-// own. Optimized builds turn these into packed byte minimum and maximum.
-fn bytesOf(words: &mut [u32]) -> &mut [u8] {
-  if (words.len == 0) {
-    empty: []u8 = { .ptr = unsafe { @cast<*u8>(words.ptr) }, .len = 0 };
-    return empty;
-  }
-  p := unsafe { @cast<*u8>(&mut words[0]) };
-  view: []u8 = { .ptr = p, .len = words.len * 4 };
-  return view;
-}
 
 // Byte-wise extremes through raw pointers. Callers check the ranges once
 // and never let d overlap x or y, so optimized builds can use packed byte
@@ -633,9 +800,6 @@ unsafe fn extremeRaw(d: *u8, x: *u8, y: *u8, n: usize, op: Morphology) {
   }
 }
 
-unsafe fn copyRaw(d: *u8, x: *u8, n: usize) {
-  for (i: usize = 0; i < n; i++) *(d + i) = *(x + i);
-}
 
 // dst[to + i] = the extreme of src[a + i] and src[b + i] for i < n bytes.
 fn combineRuns(dst: &mut [u8], to: usize, src: &[u8], a: usize, b: usize, n: usize, op: Morphology) {

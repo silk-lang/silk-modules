@@ -1,95 +1,484 @@
-import tools.inspect.capture { collect }
-import std.collections.vec { Vec }
-import ui_inspect_server { Command, parseWithError, request, Address, Error }
-import ui_inspect { field, flag }
-import std.json { JsonDoc }
+// `ui-inspect-cli`: talks to a running Silk UI's inspector. Adapted from
+// ui-inspect-server's cli.silk, with the same commands, output and exit codes:
+// 0 when the command succeeds, 1 when it fails and 2 when the app cannot be
+// reached or the arguments are wrong.
+import tools.inspect.bridge { Bridge, Action, writeValue }
+import ui_inspect_server { Command, parseWithError, ask, Address, absolute }
+import std.json { JsonDoc, JsonId, JsonKind }
 import std.env
 import std.io
 import std.encoding.base64
 import std.fs
+import std.thread { sleepMs }
+import std.time { Instant }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 
-fn fail (code: i32, msg: str) -> i32 {
+fn complain(problem: str) {
   io.eprint("ui-inspect-cli: ");
-  io.eprintln(msg);
-  return code;
+  io.eprint(problem);
+  io.eprint("\n");
 }
 
+fn member(doc: &JsonDoc, at: JsonId, key: str) -> JsonId {
+  if (at.isNone() || doc.kind(at) != JsonKind.Object) return JsonId.none();
+  return match doc.get(at, key) { .Some(v) => v, .None => JsonId.none() };
+}
+
+fn word<'a>(doc: &'a JsonDoc, at: JsonId, key: str) -> str<'a> {
+  found := member(doc, at, key);
+  if (found.isNone()) return "";
+  return match doc.asStr(found) { .Some(s) => s, .None => "" };
+}
+
+fn flag(doc: &JsonDoc, at: JsonId, key: str) -> bool {
+  found := member(doc, at, key);
+  if (found.isNone()) return false;
+  return match doc.asBool(found) { .Some(b) => b, .None => false };
+}
+
+fn count(doc: &JsonDoc, at: JsonId) -> usize {
+  if (at.isNone() || doc.kind(at) != JsonKind.Array) return 0;
+  return doc.arrayLen(at);
+}
+
+fn item(doc: &JsonDoc, at: JsonId, i: usize) -> JsonId {
+  return match doc.arrayGet(at, i) { .Some(v) => v, .None => JsonId.none() };
+}
+
+fn number(out: &mut ByteBuf, doc: &JsonDoc, at: JsonId, key: str) -> Result<bool, AllocError> {
+  found := member(doc, at, key);
+  if (found.isNone()) return out.push('-');
+  return writeValue(out, doc, found);
+}
+
+// Appends `label` and the names in `list`, each as `<id>.<name>`.
+fn names(out: &mut ByteBuf, label: str, id: str, doc: &JsonDoc, list: JsonId) -> Result<bool, AllocError> {
+  n := count(doc, list);
+  if (n == 0) return .Ok(true);
+  try out.pushStr(label);
+  for (i: usize = 0; i < n; i++) {
+    try out.push(' ');
+    try out.pushStr(id);
+    try out.push('.');
+    try out.pushStr(match doc.asStr(item(doc, list, i)) { .Some(s) => s, .None => "" });
+  }
+  return out.push(10);
+}
+
+fn entryHead(out: &mut ByteBuf, doc: &JsonDoc, e: JsonId) -> Result<bool, AllocError> {
+  try out.push('#');
+  try number(out, doc, e, "id");
+  try out.push(' ');
+  try out.pushStr(word(doc, e, "kind"));
+  try out.push(' ');
+  try out.pushStr(word(doc, e, "status"));
+  return out.pushStr("  ");
+}
+
+fn valueOrNone(out: &mut ByteBuf, doc: &JsonDoc, e: JsonId, key: str) -> Result<bool, AllocError> {
+  v := word(doc, e, key);
+  return out.pushStr(v.len == 0 ? "none" : v);
+}
+
+// `<kind> <role> "<name>" testId=<id> #<id>`.
+fn nodeText(out: &mut ByteBuf, doc: &JsonDoc, node: JsonId) -> Result<bool, AllocError> {
+  try out.pushStr(word(doc, node, "kind"));
+  if (word(doc, node, "role").len > 0) {
+    try out.push(' ');
+    try out.pushStr(word(doc, node, "role"));
+  }
+  if (word(doc, node, "name").len > 0) {
+    try out.pushStr(" \"");
+    try out.pushStr(word(doc, node, "name"));
+    try out.push('"');
+  }
+  if (word(doc, node, "testId").len > 0) {
+    try out.pushStr(" testId=");
+    try out.pushStr(word(doc, node, "testId"));
+  }
+  try out.pushStr(" #");
+  return number(out, doc, node, "id");
+}
+
+fn whole(doc: &JsonDoc, at: JsonId, key: str, fallback: u64) -> u64 {
+  found := member(doc, at, key);
+  if (found.isNone()) return fallback;
+  return match doc.asU64(found) { .Some(n) => n, .None => fallback };
+}
+
+// `    on <element> #<id>, in <named>` for an edit log entry's target.
+fn targetLine(out: &mut ByteBuf, doc: &JsonDoc, e: JsonId) -> Result<bool, AllocError> {
+  target := member(doc, e, "target");
+  if (target.isNone()) target = e;
+  element := member(doc, target, "element");
+  if (element.isNone()) return out.pushStr("    on the app\n");
+  try out.pushStr("    on ");
+  try nodeText(out, doc, element);
+  named := member(doc, target, "named");
+  if (!named.isNone() && whole(doc, named, "id", 0) != whole(doc, element, "id", 1)) {
+    try out.pushStr(", in ");
+    try nodeText(out, doc, named);
+  }
+  return out.push(10);
+}
+
+// Writes the reply of a devtools command for people. False when `cmd` has no
+// such form.
+fn pretty(out: &mut ByteBuf, cmd: str, doc: &JsonDoc) -> Result<bool, AllocError> {
+  root := doc.root();
+  if (cmd == "extensions") {
+    list := member(doc, root, "extensions");
+    for (i: usize = 0; i < count(doc, list); i++) {
+      e := item(doc, list, i);
+      id := word(doc, e, "id");
+      try out.pushStr(id);
+      try out.push(' ');
+      try out.pushStr(word(doc, e, "version"));
+      try out.push(10);
+      try names(out, "  commands:", id, doc, member(doc, e, "commands"));
+      try names(out, "  topics:", id, doc, member(doc, e, "topics"));
+      panels := member(doc, e, "panels");
+      for (p: usize = 0; p < count(doc, panels); p++) {
+        panel := item(doc, panels, p);
+        try out.pushStr("  panel ");
+        try out.pushStr(word(doc, panel, "id"));
+        try out.pushStr(" \"");
+        try out.pushStr(word(doc, panel, "title"));
+        try out.push('"');
+        if (word(doc, panel, "data").len > 0) {
+          try out.pushStr(", data from ");
+          try out.pushStr(id);
+          try out.push('.');
+          try out.pushStr(word(doc, panel, "data"));
+        }
+        if (word(doc, panel, "view").len > 0) {
+          try out.pushStr(", view on ");
+          try out.pushStr(id);
+          try out.push('.');
+          try out.pushStr(word(doc, panel, "view"));
+        }
+        try out.push(10);
+      }
+    }
+    if (count(doc, list) == 0) try out.pushStr("(no extensions)\n");
+    return .Ok(true);
+  }
+  if (cmd == "frames") {
+    list := member(doc, root, "frames");
+    try out.pushStr("frame  layout ms  paint ms  repainted  replayed  primitives  glyphs\n");
+    for (i: usize = 0; i < count(doc, list); i++) {
+      f := item(doc, list, i);
+      try number(out, doc, f, "frame");
+      try out.pushStr("  ");
+      try number(out, doc, f, "layoutMs");
+      try out.pushStr(flag(doc, f, "layoutSkipped") ? " (skipped)  " : "  ");
+      keys: [5]str = { "paintMs", "repainted", "replayed", "primitives", "glyphs" };
+      for (k: usize = 0; k < 5; k++) {
+        if (k > 0) try out.pushStr("  ");
+        try number(out, doc, f, keys[k]);
+      }
+      try out.push(10);
+    }
+    try out.pushStr("slowest ");
+    try number(out, doc, root, "slowestMs");
+    try out.pushStr(" ms, average ");
+    try number(out, doc, root, "averageMs");
+    try out.pushStr(" ms over ");
+    try number(out, doc, root, "count");
+    try out.pushStr(" frames\n");
+    return .Ok(true);
+  }
+  if (cmd == "performance") {
+    startup := member(doc, root, "startup");
+    if (!startup.isNone()) {
+      try out.pushStr("startup: window ");
+      try number(out, doc, startup, "windowMs");
+      try out.pushStr(" ms, gpu ");
+      try number(out, doc, startup, "gpuMs");
+      try out.pushStr(" ms, first frame ");
+      try number(out, doc, startup, "firstFrameMs");
+      try out.pushStr(" ms\n");
+    }
+    try out.pushStr("memory: ");
+    try number(out, doc, root, "memoryBytes");
+    try out.pushStr(" bytes\n");
+    list := member(doc, root, "interactions");
+    try out.pushStr("frame  total ms  handlers  layout  paint  input on target\n");
+    for (i: usize = 0; i < count(doc, list); i++) {
+      f := item(doc, list, i);
+      keys: [5]str = { "frame", "totalMs", "handleMs", "layoutMs", "paintMs" };
+      for (k: usize = 0; k < 5; k++) {
+        try number(out, doc, f, keys[k]);
+        try out.pushStr("  ");
+      }
+      try out.pushStr(word(doc, f, "input"));
+      try out.pushStr(" on ");
+      try out.pushStr(word(doc, f, "target"));
+      try out.push(10);
+    }
+    try number(out, doc, root, "slow");
+    try out.pushStr(" over 100 ms\n");
+    return .Ok(true);
+  }
+  if (cmd == "edits") {
+    edits := member(doc, root, "edits");
+    for (i: usize = 0; i < count(doc, edits); i++) {
+      e := item(doc, edits, i);
+      try entryHead(out, doc, e);
+      try out.pushStr(word(doc, e, "state"));
+      try out.push(' ');
+      try out.pushStr(word(doc, e, "property"));
+      try out.pushStr(": ");
+      try valueOrNone(out, doc, e, "before");
+      try out.pushStr(" -> ");
+      try valueOrNone(out, doc, e, "after");
+      if (!flag(doc, e, "applied") && word(doc, e, "status") == "open") try out.pushStr("  (not applied: the node is gone)");
+      try out.push(10);
+      try targetLine(out, doc, e);
+    }
+    comments := member(doc, root, "comments");
+    for (c: usize = 0; c < count(doc, comments); c++) {
+      e := item(doc, comments, c);
+      try entryHead(out, doc, e);
+      try out.push('"');
+      try out.pushStr(word(doc, e, "text"));
+      try out.push('"');
+      if (word(doc, e, "author").len > 0) {
+        try out.pushStr(" (");
+        try out.pushStr(word(doc, e, "author"));
+        try out.push(')');
+      }
+      try out.push(10);
+      try targetLine(out, doc, e);
+      thread := member(doc, e, "thread");
+      for (t: usize = 0; t < count(doc, thread); t++) {
+        reply := item(doc, thread, t);
+        try out.pushStr("    > ");
+        try out.pushStr(word(doc, reply, "text"));
+        if (word(doc, reply, "author").len > 0) {
+          try out.pushStr(" (");
+          try out.pushStr(word(doc, reply, "author"));
+          try out.push(')');
+        }
+        try out.push(10);
+      }
+    }
+    if (count(doc, edits) == 0 && count(doc, comments) == 0) try out.pushStr("(no edits or comments)\n");
+    try number(out, doc, root, "open");
+    try out.pushStr(" open, seq ");
+    try number(out, doc, root, "seq");
+    try out.push(10);
+    return .Ok(true);
+  }
+  if (cmd == "audit") {
+    list := member(doc, root, "issues");
+    for (i: usize = 0; i < count(doc, list); i++) {
+      issue := item(doc, list, i);
+      node := member(doc, issue, "node");
+      if (node.isNone()) node = issue;
+      try out.pushStr(word(doc, issue, "rule"));
+      try out.pushStr("  #");
+      try number(out, doc, node, "id");
+      try out.push(' ');
+      try out.pushStr(word(doc, node, "kind"));
+      if (word(doc, node, "role").len > 0) {
+        try out.push(' ');
+        try out.pushStr(word(doc, node, "role"));
+      }
+      if (word(doc, node, "name").len > 0) {
+        try out.pushStr(" \"");
+        try out.pushStr(word(doc, node, "name"));
+        try out.push('"');
+      }
+      try out.pushStr(": ");
+      try out.pushStr(word(doc, issue, "message"));
+      try out.push(10);
+    }
+    try number(out, doc, root, "count");
+    try out.pushStr(" issues in ");
+    try number(out, doc, root, "checked");
+    try out.pushStr(" nodes\n");
+    return .Ok(true);
+  }
+  return .Ok(false);
+}
+
+// Writes `data` to `file`. The PNG in a screenshot reply must decode.
 fn savePng(a: AllocRef, file: str, data: str) -> bool {
-  size := match base64.decodedLength(data, .Standard) { .Ok(n) => n, .Err(_) => { return false; }, };
-  if (size < 8) return false;
+  size := match base64.decodedLength(data, .Standard) { .Ok(n) => n, .Err(_) => { return false; } };
   bytes := ByteBuf.new(a);
   if let .Err(_) = bytes.pushRepeated(0, size) { return false; }
-  if let .Err(_) = base64.decode(data, bytes.asMutBytes(), .Standard) { return false; }
-  if (bytes.asStr()[..8] != "\x89PNG\r\n\x1a\n") return false;
+  written := match base64.decode(data, bytes.asMutBytes(), .Standard) { .Ok(n) => n, .Err(_) => { return false; } };
+  bytes.truncate(written);
   return match fs.writeFile(a, file, bytes.asBytes()) { .Ok(_) => true, .Err(_) => false };
 }
 
-fn display(a: AllocRef, cmd: &Command, doc: &JsonDoc) -> i32 {
+// Uses the MCP bridge's capture with a PNG file as the output.
+fn captureSequence(a: AllocRef, address: Address, cmd: &Command) -> i32 {
+  described := ByteBuf.new(a);
+  if let .Err(_) = address.describe(&mut described) { return 2; }
+  bridge := match Bridge.make(a, described.asStr()) { .Ok(b) => b, .Err(_) => { return 2; } };
+  call := ByteBuf.new(a);
+  if let .Err(_) = call.pushStr("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_capture\",\"arguments\":") { return 2; }
+  if let .Err(_) = call.pushStr(cmd.line.asStr()) { return 2; }
+  if let .Err(_) = call.pushStr("}}") { return 2; }
+  wire := ByteBuf.new(a);
+  action := match bridge.handle(call.asStr(), &mut wire) { .Ok(v) => v, .Err(_) => { return 2; } };
+  start := Instant.now();
+  reply := ByteBuf.new(a);
+  line := ByteBuf.new(a);
+  while (action == Action.Ask || action == Action.Retry) {
+    if (action == Action.Retry) {
+      pause := bridge.retryDelay(start.elapsed().asMs());
+      if (pause > 0) sleepMs(pause);
+    }
+    line.clear();
+    if let .Err(_) = line.pushStr(wire.asStr()) { return 2; }
+    if (!ask(a, address, line.asStr(), &mut reply)) return 4;
+    action = match bridge.answer(reply.asStr(), true, start.elapsed().asMs(), &mut wire) { .Ok(v) => v, .Err(_) => { return 2; } };
+  }
+  if let .Ok(doc) = JsonDoc.parse(a, wire.asStr()) {
+    root := doc.root();
+    contents := member(&doc, member(&doc, root, "result"), "content");
+    if (!contents.isNone() && doc.kind(contents) == JsonKind.Array) {
+      saved := false;
+      said := false;
+      for (i: usize = 0; i < doc.arrayLen(contents); i++) {
+        entry := item(&doc, contents, i);
+        kind := word(&doc, entry, "type");
+        if (kind == "image") saved = savePng(a, cmd.file, word(&doc, entry, "data"));
+        else if (kind == "text") {
+          io.println(word(&doc, entry, "text"));
+          said = true;
+        }
+      }
+      if (saved) return 0;
+      if (!said) {
+        complain("capture failed: the app sent no image");
+        return 1;
+      }
+      complain("capture failed (the reason is above)");
+      return 1;
+    }
+    // Not a tool result: the bridge's own error, such as a refused argument.
+    message := word(&doc, member(&doc, root, "error"), "message");
+    if (message.len > 0) {
+      io.eprint("ui-inspect-cli: capture failed: ");
+      io.eprint(message);
+      io.eprint("\n");
+      return 1;
+    }
+  }
+  complain("capture failed: the inspector sent no reply it could read");
+  return 1;
+}
+
+// Runs one request and prints its result. Returns the exit code, 3 for a
+// `wait` that does not hold yet, or 4 when the app cannot be reached.
+fn serveOnce(a: AllocRef, address: Address, cmd: &Command) -> i32 {
+  if (cmd.name == "capture") return captureSequence(a, address, cmd);
+  reply := ByteBuf.new(a);
+  if (!ask(a, address, cmd.line.asStr(), &mut reply)) return 4;
+  doc := match JsonDoc.parse(a, reply.asStr()) {
+    .Ok(d) => d,
+    .Err(_) => {
+      complain("the app's reply is not JSON");
+      return 2;
+    },
+  };
   root := doc.root();
-  if (!flag(doc, root, "ok")) return fail (1, field(doc, root, "error"));
-  if (cmd.name == "screenshot") {
-    if (!savePng(a, cmd.file, field(doc, root, "png"))) return fail (1, "could not save PNG");
+  if (!flag(&doc, root, "ok")) {
+    if (flag(&doc, root, "pending")) return 3;
+    error := word(&doc, root, "error");
+    found := member(&doc, root, "error");
+    complain((!found.isNone() && doc.kind(found) == JsonKind.Str) ? error : "the command failed");
+    return 1;
+  }
+  name := cmd.name;
+  if (name == "screenshot") {
+    found := member(&doc, root, "png");
+    if (found.isNone() || doc.kind(found) != JsonKind.Str || !savePng(a, cmd.file, word(&doc, root, "png"))) {
+      complain("the reply has no PNG");
+      return 1;
+    }
     io.print("wrote ");
     io.println(cmd.file);
     return 0;
   }
-  if (cmd.name == "snapshot" || cmd.name == "inspect") {
-    if let .Some(s) = doc.getStr(root, "text") {
+  if (name == "snapshot" || name == "inspect") {
+    found := member(&doc, root, "text");
+    if (!found.isNone() && doc.kind(found) == JsonKind.Str) {
+      s := word(&doc, root, "text");
       if (cmd.file.len > 0) {
-        if let .Err(_) = fs.writeFile(a, cmd.file, s) { return fail (1, "could not write snapshot"); }
+        _ := fs.writeFile(a, cmd.file, s);
         return 0;
       }
-      if (!cmd.json) {
-        io.print(s);
-        return 0;
-      }
+      io.print(s);
+      return 0;
     }
   }
-  bytes := ByteBuf.new(a);
-  if let .Err(_) = doc.stringify(root, &mut bytes) { return fail (2, "could not serialize reply"); }
-  io.println(bytes.asStr());
+  if (!cmd.json) {
+    out := ByteBuf.new(a);
+    if (match pretty(&mut out, name, &doc) { .Ok(v) => v, .Err(_) => false }) {
+      io.print(out.asStr());
+      return 0;
+    }
+  }
+  io.println(reply.asStr());
   return 0;
 }
 
 fn main(argc: i32, argv: **u8) -> i32 {
   sys := SystemAllocator.new();
   a := AllocRef.from(&mut sys);
-  args := match env.argsFromMain(a, argc, argv) { .Ok(v) => v, .Err(_) => { return 2; }, };
+  args := match env.argsFromMain(a, argc, argv) { .Ok(v) => v, .Err(_) => { return 2; } };
   problem := ByteBuf.new(a);
-  parsed := match parseWithError(a, args.asSlice()[1..], &mut problem) { .Ok(c) => c, .Err(_) => { return 2; }, };
+  parsed := match parseWithError(a, args.asSlice()[1..], &mut problem) { .Ok(c) => c, .Err(_) => { return 2; } };
   cmd := match parsed {
     .Some(c) => c,
-    .None => { return fail (2, problem.len()>0 ? problem.asStr() : "usage: ui-inspect-cli [--connect ADDRESS] COMMAND [OPTIONS]"); },
+    .None => {
+      if (problem.len() == 0) io.eprint("usage: ui-inspect-cli [--connect ADDRESS] COMMAND [OPTIONS] (see the README)\n");
+      else complain(problem.asStr());
+      return 2;
+    },
   };
-  setting := match env.get(a, "SILK_UI_INSPECT") { .Ok(s) => s, .Err(_) => { return 2; }, };
+  setting := match env.get(a, "SILK_UI_INSPECT") { .Ok(s) => s, .Err(_) => { return 2; } };
   spec: str = "1";
   if let .Some(s) = &setting { spec = s.asStr(); }
   if (cmd.connect.len > 0) spec = cmd.connect;
-  addr := match Address.parse(spec) { .Some(v) => v, .None => { return fail (2, "invalid address"); }, };
-  if (cmd.name == "capture") {
-    opts := match JsonDoc.parse(a, cmd.line.asStr()) { .Ok(d) => d, .Err(_) => { return 2; }, };
-    sheet := match collect(a, addr, &opts, opts.root(), cmd.timeout) {
-      .Ok(m) => m,
-      .Err(e) => {
-        if (e == Error.Malformed) return fail (2, "invalid capture options");
-        return fail (1, "could not capture the sequence");
-      },
-    };
-    if let .Err(_) = fs.writeFile(a, cmd.file, sheet.bytes.asBytes()) { return fail (1, "could not save PNG"); }
-    io.print("wrote ");
-    io.println(cmd.file);
-    return 0;
-  }
-  doc := match request(a, addr, cmd.line.asStr(), cmd.timeout) {
-    .Ok(d) => d,
-    .Err(e) => {
-      if (e == Error.Timeout) return fail (1, "timed out waiting for the app");
-      if (e == Error.Malformed) return fail (2, "malformed inspector reply");
-      return fail (2, "could not communicate with the app");
+  parsedAddress := match Address.parse(spec) {
+    .Some(v) => v,
+    .None => {
+      complain("the address is not 1, tcp:<port> or a socket path");
+      return 2;
     },
   };
-  return display(a, &cmd, &doc);
+  path := ByteBuf.new(a);
+  if (parsedAddress.path.len > 0) {
+    if let .Err(_) = absolute(a, parsedAddress.path, &mut path) { return 2; }
+  }
+  address := parsedAddress.path.len > 0 ? Address.unix(path.asStr()) : parsedAddress;
+  start := Instant.now();
+  while (true) {
+    code := serveOnce(a, address, &cmd);
+    if (code == 4) {
+      message := ByteBuf.new(a);
+      _ := message.pushStr("could not talk to the app at ");
+      _ := address.describe(&mut message);
+      _ := message.pushStr(" (is it running with SILK_UI_INSPECT set, in a debug build?)");
+      complain(message.asStr());
+      return 2;
+    }
+    if (code != 3) return code;
+    // A wait that does not hold yet: ask again until the timeout.
+    if (start.elapsed().asMs() >= cmd.timeout) {
+      complain("timed out");
+      return 1;
+    }
+    sleepMs(50);
+  }
+  return 2;
 }

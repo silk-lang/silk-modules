@@ -1,0 +1,318 @@
+import std.mem.allocator { AllocRef }
+import errors { LayoutError, Unit }
+import support { String }
+import style {
+  Style,
+  Display,
+  DisplayOutside,
+  DisplayInside,
+  Direction,
+  WritingMode,
+  Float,
+  Dimension,
+  SizeValue,
+  Align
+}
+import tree_base { NO_NODE }
+import tree { Tree, LayoutTree, InvalidNode }
+import box_tree as Boxes
+import box_tree { BoxKind }
+import grid_style { GridLine, GridLineKind, GridTemplate, GridTrack, GridBreadth, GridError }
+import grid_lines { numericSpan }
+import grid_tracks { TrackState, resolveFlexible }
+import list { List }
+import geometry_base { ScrollbarMetrics, Size, Rect, BaselineSet, OptionalSize }
+import geometry {
+  Measure, MeasureRequest, Measured, NaturalDimensions, FontRequest, FontMetrics, ScrollbarRequest
+}
+import text {
+  TextMeasure,
+  TextContext,
+  TextBreak,
+  TextAnalysis,
+  TextShapeRequest,
+  TextRun,
+  TextError
+}
+import fragmentation { FragmentationError }
+import engine { compute }
+import std.mem.system { makeSystemAllocator }
+import testing { expect, Runner }
+
+// Grid §6.1 blockifies grid items and suppresses their float behavior.
+fn gridItemsEstablishIndependentBlockifiedBoxes() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  style := Style.make();
+  style.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Grid };
+  tree := try Tree.make(alloc, style);
+  root := tree.root();
+  itemStyle := Style.make();
+  itemStyle.display = Display.Box { .outside = DisplayOutside.Inline, .inside = DisplayInside.Flow };
+  itemStyle.float_ = Float.Left;
+  item := try tree.append(alloc, root, itemStyle);
+  boxes := try Boxes.build(alloc, &tree, WritingMode.HorizontalTb,
+    Direction.Ltr
+  );
+  parent := boxes.firstBySource.get(root.index);
+  child := boxes.firstBySource.get(item.index);
+  try expect(
+    boxes.node(parent).kind == BoxKind.Grid && boxes.node(parent).independentRoot,
+    "grid establishes an independent formatting context"
+  );
+  try expect(
+    boxes.node(child).kind == BoxKind.Block && boxes.node(child).blockify
+    && boxes.node(child).independentRoot,
+    "inline floating grid item is blockified and independent"
+  );
+  try expect(boxes.node(child).parent() == parent, "grid item belongs directly to the grid");
+  return .Ok({});
+}
+
+// Grid §6.1: whitespace-only runs vanish; contiguous text forms an anonymous item.
+fn gridTextRunsBecomeAnonymousItems() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  style := Style.make();
+  style.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Grid };
+  tree := try Tree.make(alloc, style);
+  root := tree.root();
+  blank := try String.copy(alloc, " \n ");
+  whitespace := try tree.appendText(alloc, root, blank);
+  item := try tree.append(alloc, root, Style.make());
+  firstText := try String.copy(alloc, "one");
+  first := try tree.appendText(alloc, root, firstText);
+  secondText := try String.copy(alloc, "two");
+  second := try tree.appendText(alloc, root, secondText);
+  boxes := try Boxes.build(alloc, &tree, WritingMode.HorizontalTb,
+    Direction.Ltr
+  );
+  try expect(
+    boxes.firstBySource.get(whitespace.index) == NO_NODE,
+    "whitespace-only text does not generate a grid item"
+  );
+  parent := boxes.firstBySource.get(root.index);
+  child := boxes.firstBySource.get(item.index);
+  anonymous := boxes.node(child).nextSibling();
+  try expect(
+    anonymous != NO_NODE && boxes.node(anonymous).anonymousBlock
+    && boxes.node(anonymous).parent() == parent,
+    "text run has one anonymous grid item"
+  );
+  firstRun := boxes.node(boxes.firstBySource.get(first.index)).parent();
+  secondRun := boxes.node(boxes.firstBySource.get(second.index)).parent();
+  try expect(
+    firstRun == secondRun && boxes.node(firstRun).parent() == anonymous,
+    "contiguous text shares the anonymous item inline formatting context"
+  );
+  return .Ok({});
+}
+
+// Grid §8.3.1 swaps reversed lines and discards an end equal to the start.
+fn gridNumericLinesRepairReversedAndEqualEndpoints() -> Result<Unit, LayoutError> {
+  start := GridLine { .kind = GridLineKind.Line, .number = 4, .name = 0 };
+  end := GridLine { .kind = GridLineKind.Line, .number = 2, .name = 0 };
+  reversed := numericSpan(&start, &end, 4);
+  try expect(
+    reversed.definite && reversed.start == 1 && reversed.end == 3,
+    "reversed numeric endpoints swap"
+  );
+  equal := numericSpan(&start, &start, 4);
+  try expect(
+    equal.definite && equal.start == 3 && equal.end == 4,
+    "equal endpoints give the default one-track span"
+  );
+  return .Ok({});
+}
+
+// Grid §8.3: negative lines count from the explicit end; §8.3.1 drops a second span.
+fn gridNumericSpansUseExplicitEndAndDiscardDoubleSpan() -> Result<Unit, LayoutError> {
+  span := GridLine { .kind = GridLineKind.Span, .number = 2, .name = 0 };
+  end := GridLine { .kind = GridLineKind.Line, .number = -1, .name = 0 };
+  anchored := numericSpan(&span, &end, 5);
+  try expect(
+    anchored.definite && anchored.start == 3 && anchored.end == 5,
+    "end-anchored span uses the explicit grid end"
+  );
+  second := GridLine { .kind = GridLineKind.Span, .number = 7, .name = 0 };
+  automatic := numericSpan(&span, &second, 5);
+  try expect(
+    !automatic.definite && automatic.end - automatic.start == 2,
+    "two spans keep the start span without fixing a position"
+  );
+  return .Ok({});
+}
+
+// Grid §12.7.1 repeats the flex-fraction search after each newly inflexible track.
+fn gridFlexFractionRestartsUntilEveryBaseFits() -> Result<Unit, LayoutError> {
+  tracks: [3]TrackState = {
+    TrackState.flexible(80.0f, 1.0f),
+    TrackState.flexible(20.0f, 1.0f),
+    TrackState.flexible(0.0f, 1.0f),
+  };
+  resolveFlexible(tracks[..], 110.0f, 0.0f);
+  try expect(
+    tracks[0].base == 80.0f && tracks[1].base == 20.0f && tracks[2].base == 10.0f,
+    "successive frozen bases leave ten units for the last track"
+  );
+  return .Ok({});
+}
+
+// Grid §12.7.1 never shrinks bases, including zero-fr tracks and negative free space.
+fn gridFlexFractionPreservesBasesWhenOverconstrained() -> Result<Unit, LayoutError> {
+  tracks: [3]TrackState = {
+    TrackState.flexible(12.0f, 0.0f),
+    TrackState.flexible(15.0f, 1.0f),
+    TrackState.fixed(8.0f),
+  };
+  resolveFlexible(tracks[..], 20.0f, 2.0f);
+  try expect(
+    tracks[0].base == 12.0f && tracks[1].base == 15.0f && tracks[2].base == 8.0f,
+    "fixed and flexible minima overflow rather than becoming negative"
+  );
+  return .Ok({});
+}
+
+struct FixedMinimumFlexMeasure {};
+
+impl Measure for FixedMinimumFlexMeasure {
+  fn font(self: &mut Self, request: FontRequest) -> FontMetrics {
+    _ := request;
+    return FontMetrics.zero();
+  }
+
+  fn scrollbars(self: &mut Self, request: ScrollbarRequest) -> ScrollbarMetrics {
+    _ := request;
+    return ScrollbarMetrics.zero();
+  }
+
+  fn natural(self: &mut Self, key: usize) -> NaturalDimensions {
+    _ := key;
+    return NaturalDimensions.none();
+  }
+
+  fn measure(self: &mut Self, key: usize, request: MeasureRequest) -> Measured {
+    _ := key;
+    width: f32 = 40.0f;
+    height: f32 = 120.0f;
+    if (request.known.widthDefinite) {
+      width = request.known.width;
+    }
+    if (request.known.heightDefinite) {
+      height = request.known.height;
+    }
+    return Measured {
+      .size = Size { .width = width, .height = height },
+      .scrollableOverflow = Rect { .x = 0.0f, .y = 0.0f, .width = width, .height = height },
+      .contentBlockSize = height,
+      .firstBaselines = BaselineSet.uniform(0.0f),
+      .lastBaselines = BaselineSet.uniform(0.0f),
+      .hasBaseline = false,
+      .hasLineBoxes = false,
+    };
+  }
+  fn tracePhase(self: &mut Self, phase: usize) {}
+  fn traceEnter(self: &mut Self, span: usize) {}
+  fn traceLeave(self: &mut Self) {}
+  fn parallelWorkers(self: &Self) -> usize { return 0; }
+  fn forkForWorker(self: &Self, alloc: AllocRef, worker: *Self) -> Result<bool, LayoutError> { return .Ok(false); }
+  fn mergeWorker(self: &mut Self, alloc: AllocRef, worker: Self, fontKeyRemap: &mut List<usize>, shapeKeyRemap: &mut List<u32>) -> Result<Unit, LayoutError> { return .Ok({}); }
+  fn dispatchParallel(self: &mut Self, alloc: AllocRef, chunkCount: usize, ctx: *const u8) -> Result<bool, LayoutError> { return .Ok(false); }
+  fn dispatchFlexPrepare(self: &mut Self, alloc: AllocRef, chunkCount: usize, ctx: *const u8) -> Result<bool, LayoutError> { return .Ok(false); }
+  fn noteParallelLaidOut(self: &mut Self, count: usize) {}
+}
+
+impl TextMeasure for FixedMinimumFlexMeasure {
+  fn beginTextLayout(self: &mut Self) {
+  }
+
+  fn analyze(self: &mut Self, alloc: AllocRef, context: TextContext, output: &mut List<TextBreak>) -> Result<TextAnalysis, LayoutError> {
+    _ := context;
+    _ := output;
+    return .Err(LayoutError.Text(TextError { .source = 0, .message = "fixed-minimum flex fixture contains no text" }));
+  }
+
+  fn shape(self: &mut Self, alloc: AllocRef, request: TextShapeRequest, output: &mut List<TextRun>) -> Result<Unit, LayoutError> {
+    _ := request;
+    _ := output;
+    return .Err(LayoutError.Text(TextError { .source = 0, .message = "fixed-minimum flex fixture contains no text" }));
+    return .Ok({});
+  }
+  fn plainText(self: &Self) -> bool { return false; }
+  fn reportsBreakSafety(self: &Self) -> bool { return false; }
+}
+
+// https://drafts.csswg.org/css-grid-2/#algo-flex-tracks
+// https://drafts.csswg.org/css-grid-2/#gutters
+// https://drafts.csswg.org/css-sizing-3/#min-size-properties
+// Definite 100px: the 10% gap is 10px; fixed 20px leaves 70px for 1fr,
+// even though the measured item has a 120px minimum. Indefinite height:
+// max-content makes 1fr 120px, giving a 140px intrinsic height with zero
+// cyclic gap. Resolving its 14px gap then leaves 106px for 1fr, not 120px;
+// the container stays 140px and the item's 120px minimum still overflows.
+fn checkFixedMinimumFlexPercentageGap(alloc: AllocRef) -> Result<Unit, LayoutError> {
+  heights: [2]f32 = { 100.0f, 140.0f };
+  markerOffsets: [2]f32 = { 80.0f, 120.0f };
+  index: usize = 0;
+  while (index < heights[..].len) {
+    style := Style.make();
+    style.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Grid };
+    style.width = SizeValue.px(40.0f);
+    style.rowGap = Dimension.pct(0.1f);
+    if (index == 0) {
+      style.height = SizeValue.px(100.0f);
+    }
+    tree := try Tree.make(alloc, style);
+    root := tree.root();
+    template := GridTemplate.make();
+    try template.columns.tracks.append(alloc, GridTrack.breadth(GridBreadth.fixed(40.0f)));
+    try template.rows.tracks.append(alloc,
+      GridTrack.minmax(GridBreadth.fixed(10.0f), GridBreadth.flex(1.0f))
+    );
+    try template.rows.tracks.append(alloc, GridTrack.breadth(GridBreadth.fixed(20.0f)));
+    try tree.setGrid(alloc, root, template);
+    itemStyle := Style.make();
+    itemStyle.minHeight = SizeValue.px(120.0f);
+    itemStyle.alignSelf = Align.Start;
+    item := try tree.append(alloc, root, itemStyle);
+    try tree.setMeasurement(item, 0);
+    marker := try tree.append(alloc, root, Style.make());
+    output := LayoutTree.make();
+    provider := FixedMinimumFlexMeasure {};
+    try compute(alloc, &tree, &mut output, &mut provider, OptionalSize.definite(300.0f, 200.0f));
+    rootBounds := try output.sourceBounds(root);
+    itemBounds := try output.sourceBounds(item);
+    markerBounds := try output.sourceBounds(marker);
+    try expect(
+      rootBounds.width == 40.0f && rootBounds.height == heights[index] && itemBounds.x == 0.0f
+      && itemBounds.y == 0.0f
+      && itemBounds.width == 40.0f
+      && itemBounds.height == 120.0f
+      && markerBounds.x == 0.0f
+      && markerBounds.y == markerOffsets[index]
+      && markerBounds.width == 40.0f
+      && markerBounds.height == 20.0f,
+      "fixed-minimum fr uses definite space only after intrinsic height and cyclic gap resolution"
+    );
+    index = index + 1;
+  }
+  return .Ok({});
+}
+
+fn gridFixedMinimumFlexPreservesOverflowAcrossPercentageGapResolution() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  try checkFixedMinimumFlexPercentageGap(alloc);
+  return .Ok({});
+}
+
+/// The tests of this file, in source order.
+pub fn runGridTests(runner: &mut Runner) {
+  runner.check("gridItemsEstablishIndependentBlockifiedBoxes", gridItemsEstablishIndependentBlockifiedBoxes());
+  runner.check("gridTextRunsBecomeAnonymousItems", gridTextRunsBecomeAnonymousItems());
+  runner.check("gridNumericLinesRepairReversedAndEqualEndpoints", gridNumericLinesRepairReversedAndEqualEndpoints());
+  runner.check("gridNumericSpansUseExplicitEndAndDiscardDoubleSpan", gridNumericSpansUseExplicitEndAndDiscardDoubleSpan());
+  runner.check("gridFlexFractionRestartsUntilEveryBaseFits", gridFlexFractionRestartsUntilEveryBaseFits());
+  runner.check("gridFlexFractionPreservesBasesWhenOverconstrained", gridFlexFractionPreservesBasesWhenOverconstrained());
+  runner.check("gridFixedMinimumFlexPreservesOverflowAcrossPercentageGapResolution", gridFixedMinimumFlexPreservesOverflowAcrossPercentageGapResolution());
+}

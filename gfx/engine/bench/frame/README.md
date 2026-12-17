@@ -16,12 +16,14 @@ In `gfx/src/material.silk`, `GeometryKind.Plane.toU32()` returns 5, which select
 
 ## Results
 
-Vel release 687, LLVM `-O3`, Mesa lavapipe on a shared 4-core Linux VM. Other builds were running, with a load average between 2 and 4. CPU is process CPU time. Lavapipe rasterizes on its own threads, so it includes the GPU work. Recording is the CPU time of the thread that encodes and submits.
+Vel release 690, LLVM `-O3`, Mesa lavapipe on a shared 4-core Linux VM. CPU is process CPU time. Lavapipe rasterizes on its own threads, so it includes the GPU work. Recording is the CPU time of the thread that encodes and submits.
 
-| Median of 6, ms | Silk | Vel |
+| Median of 8, ms | Silk | Vel |
 |---|---:|---:|
-| Wall, 240 frames | 4525.96 | 4917.56 |
-| Process CPU | 13377.52 | 13358.24 |
-| Recording thread CPU | 23.44 | 17.97 |
+| Wall, 240 frames | 5050.66 | 4743.67 |
+| Process CPU | 12721.60 | 12646.14 |
+| Recording thread CPU | 21.86 | 17.39 |
 
-In the final frame, 127 of 64,000 pixels differ, by at most 12 in a channel. Process CPU time is equal. Vel's wall time is 8.6% higher, which is within the variation seen on this loaded machine. Repeat the run on a quiet machine before concluding that there is a gap.
+In the final frame, 127 of 64,000 pixels differ, by at most 12 in a channel. Process CPU time is equal and Vel records each frame with about 20% less CPU. Other builds started during this run and the load average rose from 1.4 to 5.6, so the wall times are noisy. A six-run sample just before it gave 8171 ms for Silk and 5671 ms for Vel. An earlier run with release 687 at load 2 to 4 gave Vel 8.6% more wall time with equal CPU time. Across these runs the wall difference changes sign while CPU time stays equal, so it comes from load rather than from the engine.
+
+If `silk` reports that its version is not installed although `silk use` ran before, set `SILK_HOME` to the directory that holds its toolchains.

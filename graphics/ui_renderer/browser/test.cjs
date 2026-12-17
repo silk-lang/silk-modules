@@ -13,7 +13,8 @@ async function run() {
       if (path === '/') return route.fulfill({ contentType:'text/html',body:'<!DOCTYPE html><title>Vel WebGPU</title>' });
       if (path === '/sample.wasm') return route.fulfill({contentType:'application/wasm',body:wasm});
       if (/^\/input\/\d+$/.test(path)) return route.fulfill({body:inputs[Number(path.slice(7))]});
-      if (path !== '/fonts/wasm/runtime.mjs' && path !== '/graphics/ui_renderer/browser/host.mjs' &&
+      if (path !== '/fonts/wasm/runtime.mjs' && path !== '/fonts/wasm/src/runtime.mjs' &&
+          path !== '/graphics/ui_renderer/browser/host.mjs' &&
           !/^\/graphics\/ui_renderer\/shaders\/[a-z]+\.wgsl$/.test(path)) return route.abort();
       return route.fulfill({contentType:'text/javascript',body:readFileSync(root+path)});
     });

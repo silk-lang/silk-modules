@@ -52,27 +52,44 @@ backends.
 
 Median milliseconds per 512 x 512 frame from
 [filter_bench.vel](filter_bench.vel), a port of Silk's filter bench, over
-three interleaved launches pinned to one CPU of a shared Linux x86-64 VM.
-Other builds were running on the host, so differences under about 5 percent
-are noise. Silk was built from modules f87d615 with 0.1.0-dev.119 and
-`--release`; Vel with release 687 at `-O3`.
+seven interleaved launches pinned to one CPU of a shared Linux x86-64 VM on
+December 17 2026. Other builds were running on the host and lifted every
+time, Silk's included, so compare within a run and treat differences under
+about 5 percent as noise. Silk was built from modules f87d615 with
+0.1.0-dev.119 and `--release`; Vel with release 687 at `-O3`.
 
 | Workload | Silk LLVM | Vel LLVM | Silk direct | Vel direct |
 |---|---:|---:|---:|---:|
-| blur4 | 4.647 | 5.000 | 33.916 | 6.746 |
-| blur16 | 4.749 | 5.066 | 33.998 | 6.902 |
-| saturate | 1.962 | 0.802 | 4.189 | 1.294 |
-| dilate3 | 0.528 | 0.303 | 11.110 | 2.171 |
-| gamma | 2.165 | 1.079 | 2.539 | 1.344 |
-| sharpen | 10.448 | 6.731 | 28.034 | 9.544 |
-| turbulence | 18.932 | 19.205 | 42.961 | 30.235 |
-| lighting | 4.779 | 4.657 | 12.411 | 6.354 |
-| displace | 1.606 | 0.893 | 2.505 | 0.959 |
+| blur4 | 5.662 | 4.169 | 42.674 | 5.581 |
+| blur16 | 5.342 | 5.216 | 40.990 | 4.646 |
+| saturate | 2.041 | 0.973 | 5.044 | 1.586 |
+| dilate3 | 0.538 | 0.402 | 13.671 | 2.876 |
+| gamma | 2.558 | 1.277 | 3.170 | 1.620 |
+| sharpen | 12.392 | 8.339 | 34.184 | 11.359 |
+| turbulence | 23.311 | 23.258 | 54.286 | 36.425 |
+| lighting | 5.698 | 5.933 | 15.032 | 7.645 |
+| displace | 2.054 | 1.092 | 3.056 | 1.180 |
 
-Vel LLVM is faster on six workloads, level on turbulence and lighting, and
-about 7 percent slower on the two blurs. Silk's blur slides explicit u32x4
-sums over 16-column strips; the Vel blur walks one column at a time with
-packed 64-bit sums. Vel's direct backend is faster than Silk's on every row.
+Vel LLVM is faster than Silk LLVM on seven workloads and level on blur16 and
+turbulence; lighting is within the noise. Vel's direct backend is faster than
+Silk's on every row.
+
+The blur follows Silk's structure. Rows are copied into a byte buffer padded
+with transparent pixels and slid over one pixel (four lanes) per step; columns
+go STRIP (16) at a time, so each step of the vertical passes adds and removes
+64 lanes, which LLVM vectorizes. Sums stay below 256 times the box size, so a
+32-bit reciprocal gives the exact quotient for boxes under 4096 samples, and
+the last pass of each line writes straight back into the pixels. Before this
+change the two blurs were about 7 percent slower than Silk on LLVM. The blur
+needs `scratchWords(width, height)` words for this path (enough while the
+blur's reach is at most the region's height); with less, or a single line,
+it falls back to the line-at-a-time method, which gives the same bytes.
+
+`blurMask(width, mask, scratch, sigmaX, sigmaY)` runs the same passes over a
+one-byte-per-pixel mask and gives each byte the result that channel would get
+from `gaussianBlur`, at a quarter of the work. `maskScratchWords` gives its
+scratch size. The CPU scene uses it for box shadows, whose field is a single
+alpha lane.
 
 Morphology needs `scratchWords(width, height)` words to take its fast path,
 which widens power-of-two runs between two buffers so the byte loops

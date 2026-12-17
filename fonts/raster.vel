@@ -1,29 +1,19 @@
 // Port of Silk font-raster's key, cache and rasterize modules. A cache owns
 // pending uploads, independent of the atlas which owns texture placement.
-import fonts.parse { Font, fontTable }
-import fonts.buffer { Glyph }
-import fonts.view { signedWord, longWord }
+import fonts.parse { Font }
 import fonts.color as color { PaletteChoice, PaletteOverride }
-import fonts.colr
-import fonts.colr_metrics { Instance }
-import fonts.varc_metrics { Outlines }
-import fonts.model_metrics { GlyphMetrics }
-import fonts.bitmap
-import fonts.vector
+import fonts.rasterize { FontFace, GlyphImage, GlyphRasterizer, Outcome }
 import fonts.variation_store { Coords }
 import graphics.atlas { Atlas, AtlasTile, Kind }
-import graphics.geometry as g { Rect, Point }
-import graphics.math { min, max }
 import svg
 import vector_coverage { Path, VectorError, mask }
-import sprites.uploads { Uploads, Upload, SpriteError, ok, pack }
+import sprites.uploads { Uploads, Upload, SpriteError, ok }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.collections.hashmap { HashMap }
 import std.hash { hashKey, eqKey }
 import std.mem.allocator { AllocRef }
-import std.mem.arena { makeArena, allocSlice }
-import std.num { f32ToBits, f64IsFinite }
+import std.num { f32ToBits }
 
 pub const SUBPIXEL_VARIANTS: u8 = 4;
 
@@ -52,6 +42,10 @@ impl PenPosition {
   }
 }
 
+fn bits(value: f32) -> u32 {
+  return value == 0.0f ? 0 : f32ToBits(value);
+}
+
 pub struct GlyphKey {
   pub font: u32,
   pub glyph: usize,
@@ -63,7 +57,7 @@ pub struct GlyphKey {
   pub aliased: bool,
 }
 
-// The map compares exact bits for all positive, finite sizes and scales.
+// The map compares exact bits, with -0.0 and 0.0 the same size.
 struct Key {
   font: u32,
   glyph: usize,
@@ -87,7 +81,7 @@ impl GlyphKey {
   }
 
   fn key(self: &Self) -> Key {
-    sizes := (@cast<u64>(f32ToBits(self.size)) << 32) | @cast<u64>(f32ToBits(self.scale));
+    sizes := (@cast<u64>(bits(self.size)) << 32) | @cast<u64>(bits(self.scale));
     flags := @cast<u32>(self.subpixel) * 4 + (self.color ? 1 : 0) + (self.aliased ? 2 : 0);
     key: Key = { self.font, self.glyph, sizes, self.palette, flags };
     return key;
@@ -106,102 +100,17 @@ impl RasterGlyph {
   pub fn height(self: &Self) -> u32 { return self.tile.bounds.yMax - self.tile.bounds.yMin; }
 }
 
+// `drawn` is false when the face has no rendering for the glyph; such
+// glyphs, like ones that draw nothing, are cached without a tile.
 pub owned struct PreRasterGlyph {
   pub key: GlyphKey,
+  pub drawn: bool,
   pub left: i32,
   pub top: i32,
   pub kind: Kind,
   pub width: u32,
   pub height: u32,
   pub pixels: ByteBuf,
-}
-
-fn include(b: &mut Rect, point: Point) {
-  b.xMin = min(b.xMin, point.x);
-  b.yMin = min(b.yMin, point.y);
-  b.xMax = max(b.xMax, point.x);
-  b.yMax = max(b.yMax, point.y);
-}
-
-fn bounds(path: &[svg.Segment]) -> Rect {
-  b := g.rectAt(path[0].to.x, path[0].to.y, 0.0, 0.0);
-  for (i: usize = 0; i < path.len; i++) {
-    s := path[i];
-    include(&mut b, s.to);
-    if (s.kind == svg.Kind.Cubic || s.kind == svg.Kind.Quadratic) include(&mut b, s.control1);
-    if (s.kind == svg.Kind.Cubic) include(&mut b, s.control2);
-  }
-  return b;
-}
-
-fn colorBounds(a: AllocRef, face: &Font, coords: &Coords, id: usize, size: f64, shift: f64) -> Option<Rect> {
-  table := fontTable(face, 0x434f4c52);
-  paint := colr.root(table,id);
-  if (paint.len != 0 || color.layers(table, id).len != 0) {
-    scale := size / @cast<f64>(face.unitsPerEm);
-    // A transform outside PaintGlyph moves the clip itself, so head's
-    // untransformed outline bounds may miss the entire painted glyph.
-    // PaintGlyph roots already clip to an ordinary outline at identity.
-    if (paint.len != 0 && (paint[0] != 10 || coords.count != 0)) {
-      metrics := GlyphMetrics.new(a,*face,*coords);
-      varc := Outlines.new(fontTable(face,0x56415243),metrics.axes());
-      graph := Instance.new(table,coords,&varc);
-      budget: usize = 16384;
-      limits := graph.clip(id,false);
-      if let .None = limits { limits = graph.graph(&mut metrics,id,&mut budget); }
-      if let .Some(box) = limits {
-        if (box.set && !box.unbounded) {
-          area: Rect = { shift+@cast<f64>(box.xMin)*scale, -@cast<f64>(box.yMax)*scale,
-                         shift+@cast<f64>(box.xMax)*scale, -@cast<f64>(box.yMin)*scale };
-          return .Some(area);
-        }
-      }
-    }
-    // A v0 layer stack consists entirely of untransformed outlines.
-    head := fontTable(face, 0x68656164);
-    b: Rect = {
-      shift + @cast<f64>(signedWord(head, 36)) * scale, -@cast<f64>(signedWord(head, 42)) * scale,
-      shift + @cast<f64>(signedWord(head, 40)) * scale, -@cast<f64>(signedWord(head, 38)) * scale,
-    };
-    return .Some(b);
-  }
-  image := match bitmap.find(face, id, size) { .Some(b) => b, .None => { return .None; }, };
-  scale := size / image.ppem;
-  return .Some(g.rectAt(shift + image.left * scale, image.top * scale,
-    @cast<f64>(longWord(image.png, 16)) * scale, @cast<f64>(longWord(image.png, 20)) * scale));
-}
-
-fn crop(out: &mut PreRasterGlyph, pixels: &mut [u32], width: usize, height: usize) -> bool {
-  colored := out.kind == Kind.Polychrome;
-  x0 := width;
-  y0 := height;
-  x1: usize = 0;
-  y1: usize = 0;
-  for (j: usize = 0; j < height; j++) {
-    for (i: usize = 0; i < width; i++) {
-      k := j * width + i;
-      alpha := pixels[k] & 255;
-      if (!colored && out.key.aliased) {
-        alpha = alpha >= 128 ? 255 : 0;
-        pixels[k] = alpha;
-      }
-      if (alpha == 0) continue;
-      if (i < x0) x0 = i;
-      if (j < y0) y0 = j;
-      if (i >= x1) x1 = i + 1;
-      if (j >= y1) y1 = j + 1;
-    }
-  }
-  if (x1 <= x0) return true;
-  out.left += @cast<i32>(x0);
-  out.top += @cast<i32>(y0);
-  out.width = @cast<u32>(x1 - x0);
-  out.height = @cast<u32>(y1 - y0);
-  if (!ok(out.pixels.reserve((x1 - x0) * (y1 - y0) * (colored ? 4 : 1)))) return false;
-  for (j := y0; j < y1; j++) {
-    if (!ok(pack(&mut out.pixels, pixels[j * width + x0..j * width + x1], colored))) return false;
-  }
-  return true;
 }
 
 // Rasterize directly from the captured outline. Nonzero signed area keeps
@@ -225,56 +134,65 @@ pub fn monochrome(a: AllocRef, segments: &[svg.Segment], left: f64, top: f64, wi
   return mask(a,&mut path,width,pixels);
 }
 
+// Draws `key` the way the Silk cache does: the color fallback chain when
+// the key asks for color, else or failing that the outline. Only running
+// out of memory is an error.
+fn rasterizeInto(r: &mut GlyphRasterizer, image: &mut GlyphImage, face: &Font, coords: &Coords, key: GlyphKey,
+    foreground: u32, palette: &PaletteChoice, out: &mut PreRasterGlyph) -> Result<bool, SpriteError> {
+  fontFace := FontFace.make(key.font, face, coords);
+  drawn := false;
+  if (key.color) {
+    match color.colorGlyphWith(r, &fontFace, key.glyph, key.pixelsPerEm(), key.subpixelOffset(), foreground, palette, image) {
+      .Ok(outcome) => { drawn = outcome == Outcome.Drawn; },
+      .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    out.kind = Kind.Polychrome;
+  }
+  if (!drawn) {
+    out.kind = Kind.Monochrome;
+    r.aliased = key.aliased;
+    match r.outline(&fontFace, key.glyph, key.pixelsPerEm(), key.subpixelOffset(), image) {
+      .Ok(outcome) => { drawn = outcome == Outcome.Drawn; },
+      .Err(_) => { return .Err(.OutOfMemory); },
+    };
+  }
+  out.drawn = drawn;
+  out.left = image.left;
+  out.top = image.top;
+  out.width = image.width;
+  out.height = image.height;
+  out.pixels.clear();
+  if (!ok(out.pixels.pushBytes(image.pixels.asSlice()))) return .Err(.OutOfMemory);
+  return .Ok(true);
+}
+
 pub fn rasterizeStandalone(a: AllocRef, face: &Font, coords: &Coords, key: GlyphKey,
   foreground: u32, palette: &PaletteChoice) -> Result<PreRasterGlyph, SpriteError> {
   out: PreRasterGlyph = { .key = key, .kind = Kind.Monochrome, .pixels = ByteBuf.new(a) };
-  size := key.pixelsPerEm();
-  shift := key.subpixelOffset();
-  if (key.subpixel >= SUBPIXEL_VARIANTS || !(key.scale > 0.0 && key.size > 0.0) || !f64IsFinite(size)) return .Err(.InvalidImage);
-  if (key.glyph >= face.numGlyphs) return .Ok(out);
-  b: Rect = {};
-  path := Vec<svg.Segment>.new(a);
-  if (key.color) {
-    match colorBounds(a, face, coords, key.glyph, size, shift) {
-      .Some(rect) => { out.kind = Kind.Polychrome; b = rect; },
-      .None => {},
-    };
-  }
-  if (out.kind == Kind.Monochrome) {
-    ids: [1]Glyph = {};
-    ids[0].id = key.glyph;
-    if (!vector.appendRunAt(a, face, coords, ids[..], shift, 0.0, size, &mut path)) return .Err(.RenderFailed);
-    if (path.isEmpty()) return .Ok(out);
-    b = bounds(path.asSlice());
-  }
-  if (!g.isValidRect(b) || b.xMin < -2147483648.0 || b.yMin < -2147483648.0
-      || b.xMax > 2147483647.0 || b.yMax > 2147483647.0) return .Err(.TooLarge);
-  left := floorPixel(b.xMin);
-  top := floorPixel(b.yMin);
-  w := @cast<usize>(-floorPixel(-b.xMax) - left);
-  h := @cast<usize>(-floorPixel(-b.yMax) - top);
-  if (w == 0 || h == 0) return .Ok(out);
-  if (w > 8192 || h > 8192 || w * h > 4194304) return .Err(.TooLarge);
-  out.left = @cast<i32>(left);
-  out.top = @cast<i32>(top);
-  backing := a;
-  arena := makeArena(&mut backing);
-  pixels := match allocSlice<u32>(&mut arena, w * h, 0u32) {
-    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
-  };
-  if (out.kind == Kind.Polychrome) {
-    if (!color.draw(a, face, coords, key.glyph, shift - left, -top, size, palette, foreground, w, h, pixels)) return .Err(.RenderFailed);
-  } else {
-    if let .Err(e) = monochrome(a,path.asSlice(),left,top,@cast<u32>(w),pixels) {
-      return e == .Allocation ? .Err(.OutOfMemory) : .Err(.RenderFailed);
-    }
-  }
-  if (!crop(&mut out, pixels, w, h)) return .Err(.OutOfMemory);
+  r := GlyphRasterizer.make(a);
+  image := GlyphImage.make(a);
+  try rasterizeInto(&mut r, &mut image, face, coords, key, foreground, palette, &mut out);
   return .Ok(out);
 }
 
-pub struct CacheStats { pub hits: u64, pub misses: u64, pub rerasterized: u64 }
 struct Cached { present: bool, glyph: RasterGlyph }
+
+fn store(entries: &mut HashMap<Key, Cached>, pending: &mut Uploads, atlas: &mut Atlas, k: Key,
+    pre: &PreRasterGlyph) -> Result<Option<RasterGlyph>, SpriteError> {
+  if (!ok(entries.reserve(1))) return .Err(.OutOfMemory);
+  value: Cached = {};
+  if (pre.drawn && pre.width != 0 && pre.height != 0) {
+    tile := try pending.allocate(atlas, pre.kind, pre.width, pre.height, pre.pixels.asBytes());
+    glyph: RasterGlyph = { tile, pre.left, pre.top, pre.kind };
+    value.present = true;
+    value.glyph = glyph;
+  }
+  match entries.insert(k, value) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+  if (value.present) return .Ok(.Some(value.glyph));
+  return .Ok(.None);
+}
+
+pub struct CacheStats { pub hits: u64, pub misses: u64, pub rerasterized: u64 }
 owned struct Palette { base: usize, overrides: Vec<PaletteOverride> }
 
 pub owned struct GlyphCache {
@@ -284,6 +202,9 @@ pub owned struct GlyphCache {
   pending: Uploads,
   palettes: Vec<Palette>,
   counters: CacheStats,
+  rasterizer: GlyphRasterizer,
+  image: GlyphImage,
+  scratch: PreRasterGlyph,
 }
 
 impl GlyphCache {
@@ -291,6 +212,8 @@ impl GlyphCache {
     result: Self = {
       .alloc = a, .foreground = rgba, .entries = HashMap<Key, Cached>.new(a),
       .pending = Uploads.make(a), .palettes = Vec<Palette>.new(a),
+      .rasterizer = GlyphRasterizer.make(a), .image = GlyphImage.make(a),
+      .scratch = { .pixels = ByteBuf.new(a) },
     };
     return result;
   }
@@ -354,17 +277,7 @@ impl GlyphCache {
   }
 
   fn insert(self: &mut Self, atlas: &mut Atlas, k: Key, pre: &PreRasterGlyph) -> Result<Option<RasterGlyph>, SpriteError> {
-    if (!ok(self.entries.reserve(1))) return .Err(.OutOfMemory);
-    value: Cached = {};
-    if (pre.width != 0 && pre.height != 0) {
-      tile := try self.pending.allocate(atlas, pre.kind, pre.width, pre.height, pre.pixels.asBytes());
-      glyph: RasterGlyph = { tile, pre.left, pre.top, pre.kind };
-      value.present = true;
-      value.glyph = glyph;
-    }
-    match self.entries.insert(k, value) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
-    if (value.present) return .Ok(.Some(value.glyph));
-    return .Ok(.None);
+    return store(&mut self.entries, &mut self.pending, atlas, k, pre);
   }
 
   pub fn insertPreRasterized(self: &mut Self, atlas: &mut Atlas, pre: &PreRasterGlyph) -> Result<Option<RasterGlyph>, SpriteError> {
@@ -382,9 +295,15 @@ impl GlyphCache {
       .Some(v) => { if (v.present) return .Ok(.Some(v.glyph)); return .Ok(.None); },
       .None => {},
     };
-    choice := self.paletteChoice(key.palette);
-    pre := try rasterizeStandalone(self.alloc, face, coords, key, self.foreground, &choice);
-    return self.insert(atlas, k, &pre);
+    choice: PaletteChoice = {};
+    if (key.palette > 0 && key.palette <= self.palettes.len()) {
+      p := &self.palettes.asSlice()[key.palette - 1];
+      choice.base = p.base;
+      choice.overrides = p.overrides.asSlice();
+    }
+    self.scratch.key = key;
+    try rasterizeInto(&mut self.rasterizer, &mut self.image, face, coords, key, self.foreground, &choice, &mut self.scratch);
+    return store(&mut self.entries, &mut self.pending, atlas, k, &self.scratch);
   }
 
   pub fn prune(self: &mut Self, atlas: &Atlas) -> usize {

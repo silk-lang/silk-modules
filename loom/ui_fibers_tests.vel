@@ -1,0 +1,142 @@
+// Fiber slots, cancellation, queue clearing, `workLines` and `h.isRunning`
+// in a loom.ui program, as upstream tests/src/cancelling.silk. A shared
+// virtual clock stands in for upstream's VirtualClock: workers finish once
+// it reaches their deadline.
+import loom.ui { View, Node }
+import loom.ui_fibers as fibers { Fibers, FiberInput }
+import loom.commands { Port }
+import loom.tree { Driver, locate }
+import loom.runtime { Runtime, Program, Inbox, Subscriptions, Event }
+import loom { Html }
+import silkui as sui { Tree }
+import silkui.event { KeyRule }
+import silkui.pool { WorkPool }
+import silkui.transport { CancellationToken }
+import layout as layout
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.sync { SyncAllocRef, Parker }
+import std.sync.atomic { AtomicU64, Ordering }
+
+pub struct Screens { pub loaded: Vec<u64>, pub clock: u64 }
+pub enum ScreensMsg { Search(u64, u64), QueueWork(u64, u64), Other(u64, u64), Cancel(u32), Loaded(u64) }
+
+// Waits for the clock to reach the deadline in the top half of `value`,
+// then loads the id in its bottom half. Cancellation ends the wait.
+fn waitLoad(input: &FiberInput, token: &CancellationToken, port: &Port<ScreensMsg>) -> ScreensMsg {
+  clock := unsafe { @cast<*AtomicU64>(@cast<usize>(input.aux)) };
+  deadline := input.value >> 32;
+  pause := Parker.new();
+  while (!token.isRequested()) {
+    if (unsafe { (*clock).load(Ordering.Acquire) } >= deadline) break;
+    _ := pause.parkTimeoutMs(1);
+  }
+  return ScreensMsg.Loaded(input.value & 0xffffffffu64);
+}
+
+fn screensUpdate(m: &mut Screens, msg: ScreensMsg, inbox: &mut Inbox<ScreensMsg>) {
+  match msg {
+    .Search(id, deadline) => { fibers.latest<ScreensMsg>(inbox, "search", id | (deadline << 32), m.clock, "", waitLoad); },
+    .QueueWork(id, deadline) => { fibers.queue<ScreensMsg>(inbox, "queue", id | (deadline << 32), m.clock, "", waitLoad); },
+    .Other(id, deadline) => { fibers.latest<ScreensMsg>(inbox, "other", id | (deadline << 32), m.clock, "", waitLoad); },
+    .Cancel(which) => { fibers.cancel<ScreensMsg>(inbox, which == 0 ? "search" : "queue"); },
+    .Loaded(value) => { _ := m.loaded.push(value); },
+  };
+}
+fn screensSubs(m: &Screens, s: &mut Subscriptions) {}
+fn screensEvent(m: &Screens, id: u64, ev: &Event) -> Option<ScreensMsg> { return .None; }
+fn screensHtml(m: &Screens, h: &mut Html) {}
+fn screensView(m: &Screens, h: &View<ScreensMsg>) -> Node<ScreensMsg> {
+  root := h.column();
+  if (h.isRunning("search")) root = root.child(h.text("search-running"));
+  if (h.isRunning("queue")) root = root.child(h.text("queue-running"));
+  if (h.isRunning("other")) root = root.child(h.text("other-running"));
+  return root;
+}
+
+fn loaded(d: &Driver<Screens, ScreensMsg>, want: &[u64]) -> bool {
+  got := d.runtime.model().loaded.asSlice();
+  if (got.len != want.len) return false;
+  for (i: usize = 0; i < got.len; i++) if (got[i] != want[i]) return false;
+  return true;
+}
+
+fn shows(d: &mut Driver<Screens, ScreensMsg>, t: &mut Tree, scratch: &mut [layout.Node], text: str) -> bool {
+  if (match d.frame(t, scratch, 200.0f, 200.0f) { .Ok(_) => false, .Err(_) => true }) return false;
+  return match locate(t, text) { .Some(_) => true, .None => false };
+}
+
+fn lines(f: &Fibers<ScreensMsg>, out: &mut ByteBuf, want: str) -> bool {
+  _ := f.workLines(out);
+  return out.asStr() == want;
+}
+
+// Delivers until no work runs, drains or is queued.
+fn settle(f: &mut Fibers<ScreensMsg>, d: &mut Driver<Screens, ScreensMsg>) -> bool {
+  pause := Parker.new();
+  for (i: usize = 0; i < 5000; i++) {
+    if (match fibers.pump<Screens, ScreensMsg>(f, d) { .Ok(_) => false, .Err(_) => true }) return false;
+    if (!f.busy()) return true;
+    _ := pause.parkTimeoutMs(1);
+  }
+  return false;
+}
+
+fn send(f: &mut Fibers<ScreensMsg>, d: &mut Driver<Screens, ScreensMsg>, msg: ScreensMsg) -> bool {
+  if (match d.send(msg) { .Ok(_) => false, .Err(_) => true }) return false;
+  return match fibers.pump<Screens, ScreensMsg>(f, d) { .Ok(_) => true, .Err(_) => false };
+}
+
+pub fn check(a: AllocRef, sa: SyncAllocRef) -> i32 {
+  clock := AtomicU64.new(0);
+  workers := match WorkPool.make(sa, .App, 2) { .Ok(p) => p, .Err(_) => { return 1; } };
+  m: Screens = { .loaded = Vec<u64>.new(a), .clock = unsafe { @cast<u64>(@cast<usize>(@cast<*AtomicU64>(&clock))) } };
+  app: Program<Screens, ScreensMsg> = { .update = screensUpdate, .subscriptions = screensSubs, .handle = screensEvent, .view = screensHtml };
+  rt := match Runtime<Screens, ScreensMsg>.mount(a, m, app, 0, "/") { .Ok(r) => r, .Err(_) => { return 2; } };
+  nodes: [16]sui.Node = {};
+  rules: [1]KeyRule = {};
+  t := Tree.make(nodes[..], rules[..0]);
+  scratch: [16]layout.Node = {};
+  d := Driver<Screens, ScreensMsg>.declarative(a, rt, 16, screensView);
+  f := Fibers<ScreensMsg>.make(a, workers.handle(), 7, .None);
+  out := ByteBuf.new(a);
+  first: [1]u64 = { 103 };
+  both: [2]u64 = { 103, 401 };
+
+  // A newer latest replaces the older run in the same slot; replaced
+  // runs deliver nothing.
+  if (!send(&mut f, &mut d, ScreensMsg.Search(101, 50))) return 3;
+  if (!shows(&mut d, &mut t, scratch[..], "search-running")) return 4;
+  if (!lines(&f, &mut out, "running search")) return 5;
+  if (!send(&mut f, &mut d, ScreensMsg.Search(102, 10)) || !send(&mut f, &mut d, ScreensMsg.Search(103, 10))) return 6;
+  clock.store(60, Ordering.Release);
+  if (!settle(&mut f, &mut d)) return 7;
+  if (!loaded(&d, first[..])) return 8;
+  if (shows(&mut d, &mut t, scratch[..], "search-running")) return 9;
+  if (!lines(&f, &mut out, "")) return 10;
+
+  // queue runs one and queues the rest; cancel stops the running one and
+  // clears the queue.
+  if (!send(&mut f, &mut d, ScreensMsg.QueueWork(201, 90)) || !send(&mut f, &mut d, ScreensMsg.QueueWork(202, 90))) return 11;
+  if (!lines(&f, &mut out, "running queue\nqueued queue")) return 12;
+  if (!shows(&mut d, &mut t, scratch[..], "queue-running")) return 13;
+  if (!send(&mut f, &mut d, ScreensMsg.Cancel(1))) return 14;
+  if (!lines(&f, &mut out, "")) return 15;
+  if (shows(&mut d, &mut t, scratch[..], "queue-running")) return 16;
+  clock.store(160, Ordering.Release);
+  if (!settle(&mut f, &mut d)) return 17;
+  if (!loaded(&d, first[..])) return 18;
+
+  // Slots are isolated: cancelling "search" leaves "other" running.
+  if (!send(&mut f, &mut d, ScreensMsg.Search(301, 180)) || !send(&mut f, &mut d, ScreensMsg.Other(401, 180))) return 19;
+  if (!send(&mut f, &mut d, ScreensMsg.Cancel(0))) return 20;
+  if (!lines(&f, &mut out, "running other")) return 21;
+  if (!shows(&mut d, &mut t, scratch[..], "other-running") || shows(&mut d, &mut t, scratch[..], "search-running")) return 22;
+  clock.store(190, Ordering.Release);
+  if (!settle(&mut f, &mut d)) return 23;
+  if (!loaded(&d, both[..])) return 24;
+  f.close();
+  workers.stop();
+  return 0;
+}

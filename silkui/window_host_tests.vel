@@ -5,7 +5,7 @@
 import silkui { Node, Mutation, Behavior, NONE }
 import silkui.event { KeyRule, EventKind }
 import silkui.roots { Roots, RootOptions, FIRST_ROOT }
-import silkui.window_host { WindowClient, WindowHost, HostOptions, bench }
+import silkui.window_host { WindowClient, WindowHost, HostOptions, Retained, bench }
 import silkui.root_windows
 import window as win { Event, Point, Modifiers, MouseButton, HeadlessPlatform, X11Platform }
 import layout as layout { Style, Dimension }
@@ -13,6 +13,18 @@ import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.text { findStr }
+import silkui.scene_paint { Port }
+import graphics as g { Bounds, ContentMask, Primitive, ScrollLink, ScrollAxis, ScrollPosition }
+import silkui.render_thread { RenderThread, Presented }
+import std.collections.vec { Vec }
+import std.sync { Arc, Mutex, SyncAllocator }
+import silkui { Tree }
+import silkui.styled { Styled }
+import silkui.styled_text { Shaping }
+import silkui.text { TextSystem }
+import silkui.runtime { Runtime }
+import ui_assets as assets
+import fonts.parse { Font, parse }
 
 struct Tally {
   clicks: u32,
@@ -88,6 +100,7 @@ impl WindowClient for Tally {
     return .Ok(true);
   }
 
+  fn scene(self: &mut Self, roots: &Roots, root: u32, retained: &mut Retained) -> Result<bool, AllocError> { return .Ok(false); }
   fn closing(self: &mut Self, roots: &mut Roots) -> bool {
     self.closeAsks++;
     return !self.keepOpen;
@@ -206,6 +219,7 @@ impl WindowClient for Frames {
   fn tick(self: &mut Self, roots: &mut Roots, time: f64) -> Result<bool, AllocError> { self.inner.ticks++; return .Ok(true); }
   fn paint(self: &mut Self, roots: &Roots, root: u32, width: usize, height: usize, pixels: &mut [u32])
       -> Result<bool, AllocError> { return self.inner.paint(roots, root, width, height, pixels); }
+  fn scene(self: &mut Self, roots: &Roots, root: u32, retained: &mut Retained) -> Result<bool, AllocError> { return .Ok(false); }
   fn closing(self: &mut Self, roots: &mut Roots) -> bool { return true; }
   fn quitting(self: &Self) -> bool { return self.inner.painted >= self.limit && self.inner.paintedPalette >= self.limit; }
 }
@@ -223,11 +237,243 @@ pub fn checkX11Host(a: AllocRef) -> Result<i32, AllocError> {
   return .Ok(0);
 }
 
+
+// A client that paints a retained scene: a 100 by 60 scroll port over a
+// red then a blue band, 60 pixels each. A wheel over the port moves the
+// group and presents at once, before the client paints again.
+struct Scroller { scenes: u32, painted: u32, quit: bool, blocking: bool }
+impl WindowClient for Scroller {
+  fn start(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError> {
+    port := Behavior.make(.Box);
+    if (self.blocking) port.listeners = 0xffffffffu32;
+    changes: [4]Mutation = {
+      .Create(1,.Box), .SetStyle(1, sized(200, 100)), .SetBehavior(1, port),
+      .OpenRoot(FIRST_ROOT, 1, RootOptions.titled("Scroll", 200, 100)),
+    };
+    if let .Some(_) = try roots.apply(changes) { return .Ok(false); }
+    return .Ok(true);
+  }
+  fn pump(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError> { roots.clear(NONE); return .Ok(false); }
+  fn tick(self: &mut Self, roots: &mut Roots, time: f64) -> Result<bool, AllocError> { return .Ok(false); }
+  fn paint(self: &mut Self, roots: &Roots, root: u32, width: usize, height: usize, pixels: &mut [u32])
+      -> Result<bool, AllocError> { self.painted++; return .Ok(true); }
+  fn scene(self: &mut Self, roots: &Roots, root: u32, retained: &mut Retained) -> Result<bool, AllocError> {
+    self.scenes++;
+    view := Bounds.rect(0, 0, 100, 60);
+    position: ScrollPosition = { .node = 1, .maxY = 60 };
+    s := &mut retained.scene;
+    try s.setScroll(position);
+    link: ScrollLink = { 1, ScrollAxis.content(), ScrollAxis.content() };
+    try s.pushScrollGroup(link, ContentMask.new(view));
+    try s.submit(Primitive.quad(Bounds.rect(0, 0, 100, 60), ContentMask.new(Bounds.rect(0, 0, 100, 120)), 0xff0000ffu32));
+    try s.submit(Primitive.quad(Bounds.rect(0, 60, 100, 60), ContentMask.new(Bounds.rect(0, 0, 100, 120)), 0x0000ffffu32));
+    try s.popLayer();
+    retained.painter.ports.clear();
+    try retained.painter.ports.push({ 1, view, position });
+    return s.finish();
+  }
+  fn closing(self: &mut Self, roots: &mut Roots) -> bool { return true; }
+  fn quitting(self: &Self) -> bool { return self.quit; }
+}
+
+fn drainScroller(host: &mut WindowHost, client: &mut Scroller, roots: &mut Roots, p: &mut HeadlessPlatform,
+    scratch: &mut [layout.Node]) -> Result<bool, AllocError> {
+  for (i: u32 = 0; i < 64; i++) {
+    event := match p.nextEvent() { .Some(e)=>e, .None=>{ return .Ok(true); } };
+    if (!try host.handle(client, roots, p, scratch, event)) return .Ok(false);
+  }
+  return .Ok(true);
+}
+
+fn hostScrollsRetainedScenes(a: AllocRef) -> Result<i32, AllocError> {
+  p := HeadlessPlatform.make(a);
+  for (pass: u32 = 0; pass < 2; pass++) {
+    nodes: [16]Node = {};
+    keys: &[KeyRule] = {};
+    roots := Roots.make(a, nodes, keys);
+    scratch: [16]layout.Node = {};
+    client: Scroller = { .blocking = pass == 1 };
+    host := WindowHost.make(a);
+    window := match p.openWindow(win.WindowOptions.make("Scroll", 200, 100)) { .Ok(v)=>v, .Err(_)=>{ return .Ok(60); } };
+    host.windows.main = window;
+    roots.support.count = 4;
+    roots.support.extra = .Window;
+    if (!try client.start(&mut roots)) return .Ok(61);
+    p.requestFrame(window);
+    if (!try drainScroller(&mut host, &mut client, &mut roots, &mut p, scratch)) return .Ok(62);
+    if (client.scenes != 1 || client.painted != 0) return .Ok(63);
+    if (host.lastPixels()[30 * 200 + 50] != 0xff0000ffu32) return .Ok(64);
+    at: Point = { 50, 30 };
+    none: Modifiers = {};
+    delta: win.ScrollDelta = .Points({ 0, 40 });
+    try p.push(.Scroll(window, at, delta, .None, none));
+    event := match p.nextEvent() { .Some(e)=>e, .None=>{ return .Ok(65); } };
+    if (!try host.handle(&mut client, &mut roots, &mut p, scratch, event)) return .Ok(66);
+    kept := match host.retainedOf(window) { .Some(v)=>v, .None=>{ return .Ok(67); } };
+    y := kept.scene.scrollPosition(1).y;
+    if (pass == 0) {
+      if (host.stats.scrolled != 1 || y != 40 || client.scenes != 1) return .Ok(68);
+      if (host.lastPixels()[10 * 200 + 50] != 0xff0000ffu32 || host.lastPixels()[30 * 200 + 50] != 0x0000ffffu32) return .Ok(69);
+    } else if (host.stats.scrolled != 0 || y != 0) return .Ok(70);
+    p.closeWindow(window);
+  }
+  return .Ok(0);
+}
+
+
+// A client that paints its own styled tree through Retained.paintTree:
+// the host keeps each finished frame, so a repaint with nothing changed
+// copies the tree from it.
+struct Replayer<'t> { tree: &'t Tree, styled: &'t Styled, shaping: &'t Shaping, system: &'t TextSystem<'t>,
+  scenes: u32, replayed: usize, repainted: usize }
+impl<'t> WindowClient for Replayer<'t> {
+  fn start(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError> {
+    changes: [3]Mutation = {
+      .Create(1,.Box), .SetStyle(1, sized(200, 100)),
+      .OpenRoot(FIRST_ROOT, 1, RootOptions.titled("Replay", 200, 100)),
+    };
+    if let .Some(_) = try roots.apply(changes) { return .Ok(false); }
+    return .Ok(true);
+  }
+  fn pump(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError> { roots.clear(NONE); return .Ok(false); }
+  fn tick(self: &mut Self, roots: &mut Roots, time: f64) -> Result<bool, AllocError> { return .Ok(false); }
+  fn paint(self: &mut Self, roots: &Roots, root: u32, width: usize, height: usize, pixels: &mut [u32])
+      -> Result<bool, AllocError> { return .Ok(false); }
+  fn scene(self: &mut Self, roots: &Roots, root: u32, retained: &mut Retained) -> Result<bool, AllocError> {
+    self.scenes++;
+    if (!try retained.paintTree(self.tree, self.styled, self.shaping, self.system, Bounds.rect(0, 0, 200, 100), .None, .None))
+      return .Ok(false);
+    self.replayed = retained.painter.replayed;
+    self.repainted = retained.painter.repainted;
+    return .Ok(true);
+  }
+  fn closing(self: &mut Self, roots: &mut Roots) -> bool { return true; }
+  fn quitting(self: &Self) -> bool { return false; }
+}
+
+fn drainReplayer(host: &mut WindowHost, client: &mut Replayer, roots: &mut Roots, p: &mut HeadlessPlatform,
+    scratch: &mut [layout.Node]) -> Result<bool, AllocError> {
+  for (i: u32 = 0; i < 64; i++) {
+    event := match p.nextEvent() { .Some(e)=>e, .None=>{ return .Ok(true); } };
+    if (!try host.handle(client, roots, p, scratch, event)) return .Ok(false);
+  }
+  return .Ok(true);
+}
+
+fn hostReplaysUnchangedFrames(a: AllocRef) -> Result<i32, AllocError> {
+  normal := match parse(assets.regularFont(), 0) { .Some(v)=>v, .None=>{ return .Ok(81); } };
+  faces: [1]Font = { normal };
+  system := TextSystem.make(a, faces[..]);
+  tnodes: [4]Node = {};
+  tkeys: [1]KeyRule = {};
+  tscratch: [4]layout.Node = {};
+  t := Tree.make(tnodes[..], tkeys[..0]);
+  if (t.create(1, .Box) != .Ok || t.setRoot(1) != .Ok) return .Ok(82);
+  for (id: u32 = 2; id <= 3; id++) { if (t.create(id, .Box) != .Ok || t.append(1, id) != .Ok) return .Ok(82); }
+  styled := Styled.make(a);
+  rt := Runtime.make(a);
+  shaping := Shaping.make(a);
+  _ := try styled.setSheet(".root{width:200px;height:100px}.a{position:absolute;left:10px;top:10px;width:40px;height:40px;background-color:#ff0000;opacity:0.5}.b{position:absolute;left:100px;top:10px;width:40px;height:40px;background-color:#0000ff;opacity:0.5}");
+  classes: [3]str = { "root", "a", "b" };
+  for (id: u32 = 1; id <= 3; id++) { _ := try styled.setClasses(&t, id, classes[id - 1]); }
+  if (!try shaping.frame(&mut styled, &mut system, &mut t, &mut rt, tscratch[..], 200, 100, NONE, 0)) return .Ok(83);
+  p := HeadlessPlatform.make(a);
+  nodes: [16]Node = {};
+  keys: &[KeyRule] = {};
+  roots := Roots.make(a, nodes, keys);
+  scratch: [16]layout.Node = {};
+  client: Replayer = { .tree = &t, .styled = &styled, .shaping = &shaping, .system = &system };
+  host := WindowHost.make(a);
+  window := match p.openWindow(win.WindowOptions.make("Replay", 200, 100)) { .Ok(v)=>v, .Err(_)=>{ return .Ok(84); } };
+  host.windows.main = window;
+  roots.support.count = 4;
+  roots.support.extra = .Window;
+  if (!try client.start(&mut roots)) return .Ok(85);
+  p.requestFrame(window);
+  if (!try drainReplayer(&mut host, &mut client, &mut roots, &mut p, scratch)) return .Ok(86);
+  if (client.scenes != 1 || client.replayed != 0) return .Ok(87);
+  first := host.lastPixels()[30 * 200 + 30];
+  p.requestFrame(window);
+  if (!try drainReplayer(&mut host, &mut client, &mut roots, &mut p, scratch)) return .Ok(86);
+  if (client.scenes != 2 || client.replayed == 0) return .Ok(88);
+  if (host.lastPixels()[30 * 200 + 30] != first || host.lastPixels()[30 * 200 + 120] == 0xffffffffu32) return .Ok(89);
+  p.closeWindow(window);
+  return .Ok(0);
+}
+
+
+// What the render thread presented last, for the offload test.
+struct Shown { pixels: Vec<u32>, count: u64 }
+struct Screen { shown: Arc<Mutex<Shown>> }
+
+fn showOn(screen: &mut Screen, frame: Presented) -> bool {
+  guard := screen.shown.get().lock();
+  s := guard.getMut();
+  s.pixels.clear();
+  for (i: usize = 0; i < frame.pixels.len; i++) { if let .Err(_) = s.pixels.push(frame.pixels[i]) { return false; } }
+  s.count++;
+  return true;
+}
+
+fn shownAt(shown: &Arc<Mutex<Shown>>, x: usize, y: usize) -> u32 {
+  guard := shown.get().lock();
+  s := guard.get();
+  if (s.pixels.len() != 200 * 100) return 0;
+  return s.pixels.asSlice()[y * 200 + x];
+}
+
+// With a render thread the host hands frames and wheel scrolls over and
+// draws nothing itself.
+fn hostHandsScenesToRenderThread(a: AllocRef) -> Result<i32, AllocError> {
+  heap := SyncAllocator.new();
+  sync := heap.syncAllocRef();
+  shown := try Arc<Mutex<Shown>>.new(sync, Mutex<Shown>.new({ Vec<u32>.new(sync.asAllocRef()), 0 }));
+  screen: Screen = { shown.clone() };
+  rt := match try RenderThread<Screen>.start(sync, screen, showOn) { .Some(v)=>v, .None=>{ return .Ok(71); } };
+  p := HeadlessPlatform.make(a);
+  nodes: [16]Node = {};
+  keys: &[KeyRule] = {};
+  roots := Roots.make(a, nodes, keys);
+  scratch: [16]layout.Node = {};
+  client: Scroller = {};
+  host := WindowHost.make(a);
+  host.offload(rt.mailbox.clone());
+  window := match p.openWindow(win.WindowOptions.make("Scroll", 200, 100)) { .Ok(v)=>v, .Err(_)=>{ return .Ok(72); } };
+  host.windows.main = window;
+  roots.support.count = 4;
+  roots.support.extra = .Window;
+  if (!try client.start(&mut roots)) return .Ok(72);
+  p.requestFrame(window);
+  if (!try drainScroller(&mut host, &mut client, &mut roots, &mut p, scratch)) return .Ok(73);
+  rt.flush();
+  if (client.scenes != 1 || host.stats.handed != 1 || host.stats.presented != 0) return .Ok(74);
+  if (shownAt(&shown, 50, 30) != 0xff0000ffu32) return .Ok(75);
+  at: Point = { 50, 30 };
+  none: Modifiers = {};
+  delta: win.ScrollDelta = .Points({ 0, 40 });
+  try p.push(.Scroll(window, at, delta, .None, none));
+  event := match p.nextEvent() { .Some(e)=>e, .None=>{ return .Ok(76); } };
+  if (!try host.handle(&mut client, &mut roots, &mut p, scratch, event)) return .Ok(76);
+  rt.flush();
+  stats := rt.stats();
+  if (host.stats.scrolled != 1 || stats.scrollDraws != 1 || client.scenes != 1) return .Ok(77);
+  if (shownAt(&shown, 50, 10) != 0xff0000ffu32 || shownAt(&shown, 50, 30) != 0x0000ffffu32) return .Ok(78);
+  p.closeWindow(window);
+  if (!rt.stop()) return .Ok(79);
+  return .Ok(0);
+}
+
 pub fn checkWindowHost(a: AllocRef) -> Result<i32, AllocError> {
   r := try hostRunsTheClient(a);
   if (r != 0) return .Ok(r);
   r = try runOpensAndCloses(a);
   if (r != 0) return .Ok(r);
   r = try benchPrintsFrames(a);
+  if (r != 0) return .Ok(r);
+  r = try hostScrollsRetainedScenes(a);
+  if (r != 0) return .Ok(r);
+  r = try hostHandsScenesToRenderThread(a);
+  if (r != 0) return .Ok(r);
+  r = try hostReplaysUnchangedFrames(a);
   return .Ok(r);
 }

@@ -68,3 +68,12 @@ The collector retains pool capacity between calls. It can keep idle pages until 
 ## Follow-up on VM storage
 
 A three-pair CPU comparison against the preceding VM implementation used the same bundle, workload sizes and optimized compiler on Linux. Reusing VM storage reduced median CPU time on the 1,000-item mount by 6.8% on Direct and 4.8% on LLVM, and on the 200 × 200 stream by 2.2% and 3.5%. Sampled peak RSS fell by 5.8% and 5.9% on mount and 3.8% on both streaming runs. The small sample and shared machine limit precision. The gap to Silk remains open.
+
+## JIT
+
+`SILKJS_JIT=1` installs the `silkjs_jit_front` JIT before the bundle runs (x86-64 only).
+`SILKJS_JIT_THRESHOLD=N` compiles a function on its Nth call (default 2), and
+`SILKJS_JIT_VERBOSE=1` prints each compile and refusal to stderr. Results are the same as
+without it. On Dec 17 it compiled about 33 functions of the mount phase and was not faster:
+median process CPU, 11 runs, stream 200x200 was 945 ms with the JIT and 842 ms without, and
+mount 1000 was about even. Most React functions are refused because they create closures.
