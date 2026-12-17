@@ -1,3 +1,4 @@
+function optionalArg(args,i){return i<args.length?args[i]:undefined}
 function byteError(type,code,message){const e=new type(message);e.code=code;throw e}
 function byteCheck(x,max){if(typeof x!=='number'||!(x>=0&&x<=max)||x!==Math.floor(x))byteError(RangeError,'ERR_OUT_OF_RANGE','Expected a non-negative integer');return x}
 function byteClamp(value,size,relative){
@@ -62,7 +63,7 @@ function bufferTransfer(O,length,fixed){
 }
 class ArrayBuffer{
  constructor(length){
-  const size=bufferIndex(length),max=bufferMaximum(arguments[1]);
+  const size=bufferIndex(length),max=bufferMaximum(optionalArg(arguments,1));
   bufferCreate(this,size,max,false)
  }
  static isView(arg){return native('b:view',arg)}
@@ -84,14 +85,14 @@ class ArrayBuffer{
   if(native('b:detached',this))throw new TypeError('ArrayBuffer is detached');
   return bufferSlice(this,start,end,13,ArrayBuffer)
  }
- transfer(){return bufferTransfer(this,arguments[0],false)}
- transferToFixedLength(){return bufferTransfer(this,arguments[0],true)}
+ transfer(){return bufferTransfer(this,optionalArg(arguments,0),false)}
+ transferToFixedLength(){return bufferTransfer(this,optionalArg(arguments,0),true)}
 }
 const ArrayBufferPrototype=ArrayBuffer.prototype;
 Object.defineProperty(ArrayBuffer.prototype,Symbol.toStringTag,{value:'ArrayBuffer',configurable:true});
 class SharedArrayBuffer{
  constructor(length){
-  const size=bufferIndex(length),max=bufferMaximum(arguments[1]);
+  const size=bufferIndex(length),max=bufferMaximum(optionalArg(arguments,1));
   bufferCreate(this,size,max,true)
  }
  static get [Symbol.species](){return this}
@@ -251,7 +252,7 @@ class TypedArray{
  static get [Symbol.species](){return this}
  constructor(){throw new TypeError('Abstract class TypedArray not directly constructable')}
  static from(source){
-  const C=this,mapfn=arguments[1],thisArg=arguments[2];
+  const C=this,mapfn=optionalArg(arguments,1),thisArg=optionalArg(arguments,2);
   if(!isConstructor(C))throw new TypeError('TypedArray.from: this is not a constructor');
   if(mapfn!==undefined)typedCallable(mapfn);
   const method=source[Symbol.iterator];
@@ -278,7 +279,7 @@ class TypedArray{
   return this[k]
  }
  copyWithin(target,start){
-  const n=typedValidate(this),end=arguments[2];
+  const n=typedValidate(this),end=optionalArg(arguments,2);
   const to=typedRelative(target,n),from=typedRelative(start,n),last=end===undefined?n:typedRelative(end,n);
   let count=Math.min(last-from,n-to);
   if(count>0){
@@ -292,7 +293,7 @@ class TypedArray{
  keys(){typedValidate(this);return typedArrayKeys.call(this)}
  values(){typedValidate(this);return typedArrayValues.call(this)}
  fill(value){
-  const n=typedValidate(this),kind=typedKind(this),start=arguments[1],end=arguments[2];
+  const n=typedValidate(this),kind=typedKind(this),start=optionalArg(arguments,1),end=optionalArg(arguments,2);
   value=typedCoerce(kind,value);
   const k=typedRelative(start,n);let last=end===undefined?n:typedRelative(end,n);
   const size=typedValidate(this);
@@ -301,7 +302,7 @@ class TypedArray{
   return this
  }
  filter(callback){
-  const n=typedValidate(this),thisArg=arguments[1],kept=[];
+  const n=typedValidate(this),thisArg=optionalArg(arguments,1),kept=[];
   typedCallable(callback);
   for(let k=0;k<n;k++){const v=this[k];if(callback.call(thisArg,v,k,this))kept[kept.length]=v}
   const out=typedSpeciesCreate(this,[kept.length]);
@@ -311,7 +312,7 @@ class TypedArray{
  includes(search){
   const n=typedValidate(this);
   if(n===0)return false;
-  let k=typedInteger(arguments[1]);
+  let k=typedInteger(optionalArg(arguments,1));
   if(k===Infinity)return false;
   if(k<0){k+=n;if(k<0)k=0}
   const size=typedSize(this);
@@ -321,7 +322,7 @@ class TypedArray{
  indexOf(search){
   const n=typedValidate(this);
   if(n===0)return -1;
-  let k=typedInteger(arguments[1]);
+  let k=typedInteger(optionalArg(arguments,1));
   if(k===Infinity)return -1;
   if(k<0){k+=n;if(k<0)k=0}
   const size=Math.min(n,typedSize(this));
@@ -331,7 +332,7 @@ class TypedArray{
  lastIndexOf(search){
   const n=typedValidate(this);
   if(n===0)return -1;
-  let k=arguments.length>1?typedInteger(arguments[1]):n-1;
+  let k=arguments.length>1?typedInteger(optionalArg(arguments,1)):n-1;
   if(k===-Infinity)return -1;
   k=k>=0?(k<n-1?k:n-1):n+k;
   const size=typedSize(this);
@@ -347,7 +348,7 @@ class TypedArray{
   return out
  }
  map(callback){
-  const n=typedValidate(this),thisArg=arguments[1];
+  const n=typedValidate(this),thisArg=optionalArg(arguments,1);
   typedCallable(callback);
   const out=typedSpeciesCreate(this,[n]);
   for(let k=0;k<n;k++)out[k]=callback.call(thisArg,this[k],k,this);
@@ -360,7 +361,7 @@ class TypedArray{
  }
  set(source){
   typedRequire(this);
-  const offset=typedInteger(arguments[1]);
+  const offset=typedInteger(optionalArg(arguments,1));
   if(offset<0)throw new RangeError('offset is out of bounds');
   const kind=typedKind(source);
   if(kind<12){
@@ -412,7 +413,7 @@ class TypedArray{
   for(let k=0;k<n;k++){
    if(k>0)out+=',';
    const v=this[k];
-   if(v!==undefined&&v!==null)out+=String(arguments.length?v.toLocaleString(arguments[0],arguments[1]):v.toLocaleString())
+   if(v!==undefined&&v!==null)out+=String(arguments.length?v.toLocaleString(optionalArg(arguments,0),optionalArg(arguments,1)):v.toLocaleString())
   }
   return out
  }
@@ -557,7 +558,7 @@ function base64Bytes(bytes){const out=new Uint8Array(bytes.length);for(let i=0;i
 const base64Methods={
  fromBase64(string){
   if(typeof string!=='string')throw new TypeError('Expected a string');
-  const opts=base64Options(arguments[1]),alphabet=base64Alphabet(opts),last=base64LastChunk(opts);
+  const opts=base64Options(optionalArg(arguments,1)),alphabet=base64Alphabet(opts),last=base64LastChunk(opts);
   const r=fromBase64(string,alphabet,last,9007199254740991);
   if(r.error)throw new SyntaxError('Invalid base64 string');
   return base64Bytes(r.bytes)
@@ -570,7 +571,7 @@ const base64Methods={
  },
  toBase64(){
   base64Uint8(this);
-  const opts=base64Options(arguments[0]),alphabet=base64Alphabet(opts),omit=!!(opts===undefined?undefined:opts.omitPadding);
+  const opts=base64Options(optionalArg(arguments,0)),alphabet=base64Alphabet(opts),omit=!!(opts===undefined?undefined:opts.omitPadding);
   const n=typedValidate(this),digits=alphabet==='base64url'?base64Digits.slice(0,62)+'-_':base64Digits;
   let out='',i=0;
   for(;i+2<n;i+=3){const v=this[i]<<16|this[i+1]<<8|this[i+2];out+=digits[v>>18]+digits[v>>12&63]+digits[v>>6&63]+digits[v&63]}
@@ -588,7 +589,7 @@ const base64Methods={
  setFromBase64(string){
   base64Uint8(this);
   if(typeof string!=='string')throw new TypeError('Expected a string');
-  const opts=base64Options(arguments[1]),alphabet=base64Alphabet(opts),last=base64LastChunk(opts);
+  const opts=base64Options(optionalArg(arguments,1)),alphabet=base64Alphabet(opts),last=base64LastChunk(opts);
   const n=typedValidate(this),r=fromBase64(string,alphabet,last,n);
   for(let i=0;i<r.bytes.length;i++)this[i]=r.bytes[i];
   if(r.error)throw new SyntaxError('Invalid base64 string');
@@ -673,7 +674,7 @@ class DataView{
  constructor(buffer){
   const kind=native('b:kind',buffer);
   if(kind!==13&&kind!==14)throw new TypeError('First argument to DataView constructor must be an ArrayBuffer');
-  const offset=typedToIndex(arguments[1]),length=arguments[2];
+  const offset=typedToIndex(optionalArg(arguments,1)),length=optionalArg(arguments,2);
   if(native('b:detached',buffer))throw new TypeError('ArrayBuffer is detached');
   const total=native('b:bytes',buffer);
   if(offset>total)throw new RangeError('Start offset '+offset+' is outside the bounds of the buffer');
@@ -689,24 +690,24 @@ class DataView{
  setInt8(byteOffset,value){dataSet(this,byteOffset,value,false,9)}
  getUint8(byteOffset){return dataGet(this,byteOffset,false,1)}
  setUint8(byteOffset,value){dataSet(this,byteOffset,value,false,1)}
- getInt16(byteOffset){return dataGet(this,byteOffset,arguments[1],10)}
- setInt16(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],10)}
- getUint16(byteOffset){return dataGet(this,byteOffset,arguments[1],2)}
- setUint16(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],2)}
- getInt32(byteOffset){return dataGet(this,byteOffset,arguments[1],12)}
- setInt32(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],12)}
- getUint32(byteOffset){return dataGet(this,byteOffset,arguments[1],4)}
- setUint32(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],4)}
- getFloat16(byteOffset){return dataGet(this,byteOffset,arguments[1],27)}
- setFloat16(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],27)}
- getFloat32(byteOffset){return dataGet(this,byteOffset,arguments[1],20)}
- setFloat32(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],20)}
- getFloat64(byteOffset){return dataGet(this,byteOffset,arguments[1],24)}
- setFloat64(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],24)}
- getBigInt64(byteOffset){return dataGet(this,byteOffset,arguments[1],25)}
- setBigInt64(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],25)}
- getBigUint64(byteOffset){return dataGet(this,byteOffset,arguments[1],26)}
- setBigUint64(byteOffset,value){dataSet(this,byteOffset,value,arguments[2],26)}
+ getInt16(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),10)}
+ setInt16(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),10)}
+ getUint16(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),2)}
+ setUint16(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),2)}
+ getInt32(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),12)}
+ setInt32(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),12)}
+ getUint32(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),4)}
+ setUint32(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),4)}
+ getFloat16(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),27)}
+ setFloat16(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),27)}
+ getFloat32(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),20)}
+ setFloat32(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),20)}
+ getFloat64(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),24)}
+ setFloat64(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),24)}
+ getBigInt64(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),25)}
+ setBigInt64(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),25)}
+ getBigUint64(byteOffset){return dataGet(this,byteOffset,optionalArg(arguments,1),26)}
+ setBigUint64(byteOffset,value){dataSet(this,byteOffset,value,optionalArg(arguments,2),26)}
 }
 Object.defineProperty(DataView.prototype,Symbol.toStringTag,{value:'DataView',configurable:true});
 function numberAccess(name,jsName,code){
