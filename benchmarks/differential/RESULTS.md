@@ -19,7 +19,7 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | [Image codecs](#image-codecs) | 5 | 5 | 0 | 0 | 0.54× | 1 | 2026-12-16 at 209abd5 |
 | [Compression](#compression) | 10 | 6 | 2 | 2 | 1.23× | 1 | 2026-12-17 at 2717aa6 |
 | [CRDT documents](#crdt-documents) | 6 | 6 | 0 | 0 | 0.63× | 0 | 2026-12-16 at 209abd5 |
-| [Fonts](#fonts) | 37 | 20 | 0 | 17 | 2.19× | 1 | 2026-12-16 at 209abd5 |
+| [Fonts](#fonts) | 37 | 24 | 5 | 8 | 1.58× | 1 | 2026-12-17 at 14241a3 |
 | [GFX 3D engine](#gfx-3d-engine) | 2 | 2 | 0 | 0 | 0.93× | 2 | 2026-12-16 at 209abd5 |
 | [WebGPU on software Vulkan](#webgpu-on-software-vulkan) | 5 | 2 | 3 | 0 | 1.02× | 1 | 2026-12-16 at 209abd5 |
 | [Graphics vector rasterizer](#graphics-vector-rasterizer) | 6 | 5 | 1 | 0 | 1.02× | 3 | 2026-12-16 at 209abd5 |
@@ -100,47 +100,47 @@ Run with `python3 benchmarks/differential/run.py crdt`. Measured 2026-12-16 on L
 
 Shaping runs Silk's `font-shape-bench` against the Vel port in [fonts/tools](../../fonts/tools/) over the corpora in `modules/lib/fonts/modules/shape/bench/corpora`, by line and by word. Parsing runs `font-parse-bench` against [fonts/parse_bench](../../fonts/parse_bench/). Times are the programs' own `compute_ns`, per pass over the corpus or per parse iteration. Call counts, glyph counts and checksums must match. The full font matrix comes from the pinned downloads of Silk's `fetch-fonts.sh`; without network access the subset fonts in `fonts/fixtures` are used instead.
 
-Run with `python3 benchmarks/differential/run.py fonts`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py fonts`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 712-4554a05bf422 with vel-modules 14241a3.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| shape latin-prose, Inter-Regular, lines | pass ms | 0.661 ms | 1.093 ms | 0.788 ms | 1.65× (1.65 to 1.66) | 1.18× (1.18 to 1.20) | 13.0, 13.1, 13.1 MiB | slower |
-| shape latin-prose, Inter-Regular, words | pass ms | 0.472 ms | 0.350 ms | 0.243 ms | 0.74× (0.74 to 0.74) | 0.52× (0.51 to 0.52) | 13.1, 13.1, 13.1 MiB | faster |
-| shape latin-prose, Roboto-Regular, lines | pass ms | 0.316 ms | 0.247 ms | 0.185 ms | 0.78× (0.78 to 0.79) | 0.58× (0.58 to 0.59) | 13.1, 13.0, 13.0 MiB | faster |
-| shape latin-prose, Roboto-Regular, words | pass ms | 0.390 ms | 0.197 ms | 0.145 ms | 0.50× (0.50 to 0.51) | 0.37× (0.37 to 0.38) | 13.0, 13.0, 13.0 MiB | faster |
-| shape latin-prose, NotoSans-Regular, lines | pass ms | 0.296 ms | 0.198 ms | 0.156 ms | 0.67× (0.66 to 0.68) | 0.53× (0.52 to 0.54) | 13.1, 13.1, 13.0 MiB | faster |
-| shape latin-prose, NotoSans-Regular, words | pass ms | 0.392 ms | 0.186 ms | 0.138 ms | 0.48× (0.47 to 0.48) | 0.35× (0.35 to 0.36) | 13.1, 13.1, 13.1 MiB | faster |
-| shape latin-prose, JetBrainsMono-Regular, lines | pass ms | 0.308 ms | 0.651 ms | 0.533 ms | 2.12× (2.08 to 2.14) | 1.72× (1.72 to 1.74) | 13.1, 13.2, 13.1 MiB | slower |
-| shape latin-prose, JetBrainsMono-Regular, words | pass ms | 0.363 ms | 0.363 ms | 0.260 ms | 1.01× (0.99 to 1.04) | 0.72× (0.71 to 0.73) | 13.0, 13.0, 13.1 MiB | faster |
-| shape ui-labels, Inter-Regular, lines | pass ms | 0.326 ms | 0.565 ms | 0.400 ms | 1.73× (1.69 to 1.79) | 1.21× (1.21 to 1.23) | 13.0, 13.1, 13.1 MiB | slower |
-| shape ui-labels, Inter-Regular, words | pass ms | 0.224 ms | 0.215 ms | 0.152 ms | 0.97× (0.96 to 1.00) | 0.68× (0.66 to 0.70) | 13.1, 13.0, 13.0 MiB | faster |
-| shape ui-labels, Roboto-Regular, lines | pass ms | 0.138 ms | 0.156 ms | 0.110 ms | 1.11× (1.11 to 1.13) | 0.80× (0.79 to 0.81) | 13.1, 13.1, 13.1 MiB | faster |
-| shape ui-labels, Roboto-Regular, words | pass ms | 0.188 ms | 0.128 ms | 0.093 ms | 0.68× (0.59 to 0.73) | 0.49× (0.48 to 0.51) | 13.1, 13.1, 13.1 MiB | faster |
-| shape ui-labels, NotoSans-Regular, lines | pass ms | 0.134 ms | 0.117 ms | 0.091 ms | 0.87× (0.86 to 0.88) | 0.67× (0.65 to 0.68) | 13.0, 13.0, 13.1 MiB | faster |
-| shape ui-labels, NotoSans-Regular, words | pass ms | 0.188 ms | 0.109 ms | 0.083 ms | 0.58× (0.58 to 0.59) | 0.44× (0.43 to 0.45) | 13.0, 13.1, 13.1 MiB | faster |
-| shape ui-labels, JetBrainsMono-Regular, lines | pass ms | 0.163 ms | 0.258 ms | 0.196 ms | 1.58× (1.56 to 1.61) | 1.19× (1.18 to 1.26) | 13.1, 13.1, 13.1 MiB | slower |
-| shape ui-labels, JetBrainsMono-Regular, words | pass ms | 0.177 ms | 0.217 ms | 0.154 ms | 1.22× (1.21 to 1.24) | 0.85× (0.85 to 0.86) | 13.1, 13.1, 13.1 MiB | faster |
-| shape code, JetBrainsMono-Regular, lines | pass ms | 0.891 ms | 1.995 ms | 1.494 ms | 2.21× (2.18 to 2.25) | 1.68× (1.67 to 1.69) | 13.1, 13.1, 13.0 MiB | slower |
-| shape code, JetBrainsMono-Regular, words | pass ms | 0.620 ms | 1.552 ms | 1.078 ms | 2.52× (2.48 to 2.52) | 1.73× (1.73 to 1.74) | 13.1, 13.1, 13.1 MiB | slower |
-| shape cjk, NotoSansCJKsc-Regular, lines | pass ms | 0.158 ms | 0.312 ms | 0.247 ms | 1.96× (1.87 to 1.98) | 1.56× (1.45 to 1.58) | 19.9, 18.3, 18.2 MiB | slower |
-| shape cjk, NotoSansCJKsc-Regular, words | pass ms | 0.139 ms | 0.313 ms | 0.255 ms | 2.27× (2.23 to 2.29) | 1.81× (1.80 to 1.85) | 19.7, 18.3, 18.2 MiB | slower |
-| shape arabic, NotoNaskhArabic-Regular, lines | pass ms | 0.514 ms | 0.864 ms | 0.655 ms | 1.69× (1.66 to 1.70) | 1.28× (1.28 to 1.29) | 13.0, 13.1, 13.0 MiB | slower |
-| shape arabic, NotoNaskhArabic-Regular, words | pass ms | 0.708 ms | 1.169 ms | 0.888 ms | 1.62× (1.53 to 1.74) | 1.24× (1.22 to 1.24) | 13.1, 13.1, 13.1 MiB | slower |
-| shape devanagari, NotoSansDevanagari-Regular, lines | pass ms | 1.416 ms | 1.979 ms | 1.334 ms | 1.37× (1.35 to 1.41) | 0.94× (0.93 to 0.95) | 13.1, 13.0, 13.0 MiB | faster |
-| shape devanagari, NotoSansDevanagari-Regular, words | pass ms | 1.420 ms | 2.527 ms | 1.768 ms | 1.78× (1.77 to 1.81) | 1.25× (1.22 to 1.25) | 13.1, 13.1, 13.1 MiB | slower |
-| shape emoji, NotoColorEmoji, lines | pass ms | 0.159 ms | 0.251 ms | 0.184 ms | 1.58× (1.46 to 1.61) | 1.13× (1.07 to 1.19) | 13.0, 13.1, 13.1 MiB | slower |
-| shape emoji, NotoColorEmoji, words | pass ms | 0.172 ms | 0.317 ms | 0.230 ms | 1.85× (1.81 to 1.87) | 1.33× (1.31 to 1.36) | 13.0, 13.0, 13.3 MiB | slower |
-| shape mixed, NotoSans-Regular, lines | pass ms | 0.519 ms | 1.010 ms | 0.982 ms | 1.94× (1.93 to 1.97) | 1.87× (1.87 to 1.89) | 13.1, 13.0, 13.1 MiB | slower |
-| shape mixed, NotoSans-Regular, words | pass ms | 0.450 ms | 0.990 ms | 0.986 ms | 2.21× (2.19 to 2.24) | 2.19× (2.17 to 2.21) | 13.1, 13.1, 13.0 MiB | slower |
-| shape mixed, NotoSansCJKsc-Regular, lines | pass ms | 0.682 ms | 0.965 ms | 0.903 ms | 1.39× (1.38 to 1.42) | 1.31× (1.30 to 1.32) | 19.9, 18.4, 18.2 MiB | slower |
-| shape mixed, NotoSansCJKsc-Regular, words | pass ms | 0.594 ms | 1.051 ms | 1.038 ms | 1.79× (1.72 to 1.84) | 1.75× (1.71 to 1.83) | 21.2, 18.8, 18.7 MiB | slower |
-| parse cmap, NotoSans-Regular | iteration ms | 9.901 ms | 0.251 ms | 0.149 ms | 0.03× (0.03 to 0.03) | 0.02× (0.01 to 0.02) | 13.1, 13.1, 13.1 MiB | faster |
-| parse glyf, NotoSans-Regular | iteration ms | 0.777 ms | 0.503 ms | 0.431 ms | 0.65× (0.63 to 0.65) | 0.54× (0.54 to 0.55) | 13.1, 13.1, 13.1 MiB | faster |
-| parse hmtx, NotoSans-Regular | iteration ms | 0.097 ms | 0.022 ms | 0.015 ms | 0.22× (0.21 to 0.23) | 0.15× (0.14 to 0.20) | 13.0, 13.1, 13.1 MiB | faster |
-| parse cmap, NotoSansCJKsc-Regular | iteration ms | 15.08 ms | 0.506 ms | 0.390 ms | 0.03× (0.03 to 0.03) | 0.03× (0.03 to 0.03) | 17.3, 17.1, 17.1 MiB | faster |
-| parse hmtx, NotoSansCJKsc-Regular | iteration ms | 0.106 ms | 0.069 ms | 0.057 ms | 0.71× (0.63 to 0.74) | 0.54× (0.51 to 0.62) | 17.3, 17.2, 17.1 MiB | faster |
-| parse cff, NotoSansCJKsc-Regular | iteration ms | 124.1 ms | 118.4 ms | 88.65 ms | 0.95× (0.94 to 0.96) | 0.72× (0.71 to 0.73) | 17.3, 17.2, 17.1 MiB | faster |
-| parse cffsub, NotoSansCJKsc-Regular | iteration ms | 9.496 ms | 7.567 ms | 5.431 ms | 0.80× (0.78 to 0.82) | 0.57× (0.56 to 0.58) | 17.3, 17.2, 17.1 MiB | faster |
+| shape latin-prose, Inter-Regular, lines | pass ms | 0.675 ms | 0.777 ms | 0.656 ms | 1.15× (1.13 to 1.18) | 0.97× (0.95 to 0.98) | 12.9, 12.7, 12.7 MiB | similar |
+| shape latin-prose, Inter-Regular, words | pass ms | 0.506 ms | 0.243 ms | 0.199 ms | 0.48× (0.48 to 0.49) | 0.40× (0.39 to 0.40) | 12.7, 12.7, 12.7 MiB | faster |
+| shape latin-prose, Roboto-Regular, lines | pass ms | 0.321 ms | 0.172 ms | 0.147 ms | 0.54× (0.53 to 0.54) | 0.46× (0.45 to 0.47) | 12.7, 12.9, 12.7 MiB | faster |
+| shape latin-prose, Roboto-Regular, words | pass ms | 0.402 ms | 0.155 ms | 0.132 ms | 0.39× (0.38 to 0.39) | 0.33× (0.32 to 0.33) | 12.7, 12.9, 12.7 MiB | faster |
+| shape latin-prose, NotoSans-Regular, lines | pass ms | 0.299 ms | 0.155 ms | 0.133 ms | 0.52× (0.51 to 0.52) | 0.44× (0.44 to 0.45) | 12.7, 12.7, 12.7 MiB | faster |
+| shape latin-prose, NotoSans-Regular, words | pass ms | 0.407 ms | 0.155 ms | 0.130 ms | 0.38× (0.38 to 0.38) | 0.32× (0.32 to 0.32) | 12.9, 12.7, 12.9 MiB | faster |
+| shape latin-prose, JetBrainsMono-Regular, lines | pass ms | 0.321 ms | 0.577 ms | 0.496 ms | 1.79× (1.79 to 1.84) | 1.56× (1.54 to 1.57) | 12.9, 12.7, 12.9 MiB | slower |
+| shape latin-prose, JetBrainsMono-Regular, words | pass ms | 0.397 ms | 0.301 ms | 0.247 ms | 0.75× (0.74 to 0.77) | 0.62× (0.61 to 0.62) | 12.9, 12.8, 12.7 MiB | faster |
+| shape ui-labels, Inter-Regular, lines | pass ms | 0.337 ms | 0.398 ms | 0.330 ms | 1.19× (1.16 to 1.20) | 0.98× (0.97 to 0.99) | 12.7, 12.7, 12.7 MiB | similar |
+| shape ui-labels, Inter-Regular, words | pass ms | 0.244 ms | 0.136 ms | 0.113 ms | 0.56× (0.55 to 0.57) | 0.47× (0.47 to 0.47) | 12.9, 12.7, 12.7 MiB | faster |
+| shape ui-labels, Roboto-Regular, lines | pass ms | 0.138 ms | 0.094 ms | 0.080 ms | 0.68× (0.68 to 0.70) | 0.58× (0.57 to 0.60) | 12.7, 12.9, 12.7 MiB | faster |
+| shape ui-labels, Roboto-Regular, words | pass ms | 0.194 ms | 0.089 ms | 0.074 ms | 0.46× (0.45 to 0.46) | 0.38× (0.38 to 0.39) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, NotoSans-Regular, lines | pass ms | 0.135 ms | 0.085 ms | 0.073 ms | 0.62× (0.61 to 0.64) | 0.54× (0.52 to 0.56) | 12.7, 12.7, 12.7 MiB | faster |
+| shape ui-labels, NotoSans-Regular, words | pass ms | 0.182 ms | 0.083 ms | 0.069 ms | 0.45× (0.45 to 0.46) | 0.38× (0.38 to 0.39) | 12.9, 12.7, 12.7 MiB | faster |
+| shape ui-labels, JetBrainsMono-Regular, lines | pass ms | 0.163 ms | 0.209 ms | 0.178 ms | 1.29× (1.28 to 1.29) | 1.08× (1.08 to 1.11) | 12.9, 12.7, 12.9 MiB | similar |
+| shape ui-labels, JetBrainsMono-Regular, words | pass ms | 0.189 ms | 0.175 ms | 0.142 ms | 0.92× (0.92 to 0.93) | 0.75× (0.74 to 0.76) | 12.9, 12.7, 12.7 MiB | faster |
+| shape code, JetBrainsMono-Regular, lines | pass ms | 0.908 ms | 1.667 ms | 1.405 ms | 1.82× (1.80 to 1.84) | 1.55× (1.54 to 1.55) | 12.7, 12.7, 12.9 MiB | slower |
+| shape code, JetBrainsMono-Regular, words | pass ms | 0.611 ms | 1.199 ms | 0.963 ms | 1.96× (1.95 to 1.97) | 1.58× (1.57 to 1.58) | 12.9, 12.7, 12.7 MiB | slower |
+| shape cjk, NotoSansCJKsc-Regular, lines | pass ms | 0.155 ms | 0.221 ms | 0.183 ms | 1.43× (1.41 to 1.43) | 1.18× (1.17 to 1.19) | 19.8, 18.6, 18.3 MiB | slower |
+| shape cjk, NotoSansCJKsc-Regular, words | pass ms | 0.133 ms | 0.217 ms | 0.176 ms | 1.63× (1.62 to 1.65) | 1.32× (1.32 to 1.32) | 19.7, 18.6, 18.3 MiB | slower |
+| shape arabic, NotoNaskhArabic-Regular, lines | pass ms | 0.531 ms | 0.717 ms | 0.569 ms | 1.35× (1.34 to 1.37) | 1.09× (1.06 to 1.09) | 12.9, 12.7, 12.7 MiB | similar |
+| shape arabic, NotoNaskhArabic-Regular, words | pass ms | 0.702 ms | 0.924 ms | 0.775 ms | 1.32× (1.31 to 1.33) | 1.10× (1.10 to 1.11) | 12.7, 12.9, 12.9 MiB | slower |
+| shape devanagari, NotoSansDevanagari-Regular, lines | pass ms | 1.359 ms | 1.480 ms | 1.185 ms | 1.08× (1.08 to 1.10) | 0.87× (0.86 to 0.88) | 12.7, 12.7, 12.7 MiB | faster |
+| shape devanagari, NotoSansDevanagari-Regular, words | pass ms | 1.388 ms | 1.708 ms | 1.358 ms | 1.21× (1.21 to 1.23) | 0.97× (0.96 to 0.98) | 12.7, 12.7, 12.7 MiB | similar |
+| shape emoji, NotoColorEmoji, lines | pass ms | 0.120 ms | 0.184 ms | 0.162 ms | 1.53× (1.51 to 1.55) | 1.33× (1.32 to 1.38) | 13.0, 12.7, 12.7 MiB | slower |
+| shape emoji, NotoColorEmoji, words | pass ms | 0.137 ms | 0.234 ms | 0.195 ms | 1.71× (1.71 to 1.75) | 1.42× (1.40 to 1.43) | 12.8, 12.7, 12.7 MiB | slower |
+| shape mixed, NotoSans-Regular, lines | pass ms | 0.478 ms | 0.160 ms | 0.136 ms | 0.33× (0.33 to 0.33) | 0.28× (0.28 to 0.28) | 12.9, 12.9, 12.7 MiB | faster |
+| shape mixed, NotoSans-Regular, words | pass ms | 0.423 ms | 0.125 ms | 0.100 ms | 0.29× (0.29 to 0.30) | 0.24× (0.23 to 0.24) | 12.7, 12.7, 12.9 MiB | faster |
+| shape mixed, NotoSansCJKsc-Regular, lines | pass ms | 0.641 ms | 0.190 ms | 0.155 ms | 0.30× (0.30 to 0.30) | 0.24× (0.24 to 0.25) | 19.8, 18.5, 18.4 MiB | faster |
+| shape mixed, NotoSansCJKsc-Regular, words | pass ms | 0.533 ms | 0.210 ms | 0.167 ms | 0.39× (0.39 to 0.40) | 0.31× (0.31 to 0.32) | 21.1, 19.1, 19.0 MiB | faster |
+| parse cmap, NotoSans-Regular | iteration ms | 11.11 ms | 0.239 ms | 0.142 ms | 0.02× (0.02 to 0.02) | 0.01× (0.01 to 0.01) | 12.7, 12.7, 12.7 MiB | faster |
+| parse glyf, NotoSans-Regular | iteration ms | 0.735 ms | 0.494 ms | 0.409 ms | 0.67× (0.67 to 0.67) | 0.56× (0.55 to 0.56) | 12.7, 12.7, 12.7 MiB | faster |
+| parse hmtx, NotoSans-Regular | iteration ms | 0.096 ms | 0.021 ms | 0.014 ms | 0.22× (0.21 to 0.22) | 0.14× (0.14 to 0.17) | 12.9, 12.9, 12.7 MiB | faster |
+| parse cmap, NotoSansCJKsc-Regular | iteration ms | 17.32 ms | 0.482 ms | 0.377 ms | 0.03× (0.03 to 0.03) | 0.02× (0.02 to 0.02) | 17.2, 17.2, 17.2 MiB | faster |
+| parse hmtx, NotoSansCJKsc-Regular | iteration ms | 0.093 ms | 0.066 ms | 0.057 ms | 0.71× (0.69 to 0.81) | 0.61× (0.58 to 0.61) | 17.2, 17.1, 17.1 MiB | faster |
+| parse cff, NotoSansCJKsc-Regular | iteration ms | 127.1 ms | 121.1 ms | 90.10 ms | 0.94× (0.94 to 0.95) | 0.71× (0.70 to 0.71) | 17.2, 17.3, 17.1 MiB | faster |
+| parse cffsub, NotoSansCJKsc-Regular | iteration ms | 9.143 ms | 7.667 ms | 5.733 ms | 0.83× (0.81 to 0.84) | 0.62× (0.61 to 0.63) | 17.2, 17.4, 17.1 MiB | faster |
 
 Not run:
 
