@@ -1,0 +1,350 @@
+// Paints a laid-out tree styled by Styled into a retained graphics Scene,
+// as ui-tree's paint.silk does: boxes become quads and shadows, text nodes
+// become glyph sprites from the paragraphs Shaping keeps, opacity opens an
+// isolated layer and every scroll container opens a scroll group linked to
+// its node. A compositor can then scroll a group by setting its position
+// and drawing the same scene again, without painting the tree.
+//
+// Content inside a scroll group is painted unscrolled. The scene adds the
+// group's scroll position when it draws. Positions come from the tree, and
+// `ports` lists every scroll container with its viewport, so a host can
+// scroll one without asking the tree.
+//
+// Glyph masks go into one alpha atlas, texture 0, ATLAS pixels square,
+// with the coverage in the low byte of each u32 as the scene's CPU and GPU
+// glyph paths expect. A full atlas starts over on the next frame.
+import graphics as g { Scene, Primitive, Bounds, ContentMask, AtlasTile, Radii, Isolation, ScrollLink, ScrollAxis, ScrollPosition }
+import silkui { Tree, Node, NONE }
+import silkui.styled { Styled }
+import silkui.styled_text { Shaping }
+import silkui.computed { Computed }
+import silkui.text { TextSystem, TextError }
+import silkui.text_mask { MaskCache, Range }
+import silkui.paint { Mask, Paint }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const ATLAS: usize = 1024;
+
+fn checked<T>(value: Result<T,TextError>) -> Result<T,AllocError> {
+  return match value { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+// A scroll container the scene links: its node, the viewport it shows in
+// window coordinates and its scroll position when painted.
+pub struct Port { pub node: u32, pub viewport: Bounds, pub position: ScrollPosition }
+
+struct Open { node: u32, group: bool }
+struct Text { node: u32, range: Range }
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds { return Bounds.rect(x, y, w, h); }
+
+fn scrolls(n: &Node) -> bool { return n.scroll.overflow.scrollX || n.scroll.overflow.scrollY; }
+
+fn clipsX(n: &Node) -> bool { return n.scroll.overflow.clipX || n.style.containsPaint(); }
+fn clipsY(n: &Node) -> bool { return n.scroll.overflow.clipY || n.style.containsPaint(); }
+
+fn radiiOf(p: &Paint) -> Radii {
+  if (!p.split) return Radii.uniform(p.radius);
+  r: Radii = {};
+  for (i: usize = 0; i < 4; i++) { r.x[i] = p.corner(i); r.y[i] = p.corner(i); }
+  return r;
+}
+
+fn visible(color: u32) -> bool { return (color & 255) != 0; }
+
+fn opacityOf(styled: &Styled, id: u32) -> f64 {
+  return match styled.computed(id) { .Some(c)=>c.opacity, .None=>1 };
+}
+
+pub owned struct ScenePainter {
+  alloc: AllocRef,
+  cache: MaskCache,
+  tiles: Vec<AtlasTile>,
+  pub atlas: Vec<u32>,
+  // Rows of the atlas that hold glyphs, for an upload.
+  pub used: usize,
+  // Bumped whenever the atlas restarts and every tile must upload again.
+  pub generation: u64,
+  x: usize, y: usize, band: usize,
+  open: Vec<Open>,
+  chain: Vec<Open>,
+  texts: Vec<Text>,
+  pub ports: Vec<Port>,
+}
+
+impl ScenePainter {
+  pub fn make(a: AllocRef) -> Result<Self, AllocError> {
+    atlas := try Vec<u32>.zeroed(a, ATLAS * ATLAS);
+    return .Ok({ .alloc = a, .cache = MaskCache.make(a), .tiles = Vec<AtlasTile>.new(a), .atlas = atlas,
+      .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .ports = Vec<Port>.new(a) });
+  }
+
+  pub fn portOf(self: &Self, node: u32) -> Option<Port> {
+    for (i: usize = 0; i < self.ports.len(); i++) if (self.ports.asSlice()[i].node == node) return .Some(self.ports.asSlice()[i]);
+    return .None;
+  }
+
+  fn restart(self: &mut Self) {
+    self.cache.clear();
+    self.tiles.clear();
+    for (i: usize = 0; i < self.used * ATLAS && i < self.atlas.len(); i++) self.atlas.asMutSlice()[i] = 0;
+    self.x = 0;
+    self.y = 0;
+    self.band = 0;
+    self.used = 0;
+    self.generation++;
+  }
+
+  // The ancestors that open a scroll group or a layer for `id`, outermost
+  // first. Clipping follows Tree.clipToAncestors: an absolutely positioned
+  // box skips static ancestors, a fixed box leaves every ancestor.
+  fn collect(self: &mut Self, tree: &Tree, styled: &Styled, id: u32) -> Result<bool, AllocError> {
+    self.chain.clear();
+    n := match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(false); } };
+    if (n.kind != .Text && opacityOf(styled, id) < 1) try self.chain.push({ id, false });
+    fixed := n.style.position == .Fixed;
+    escaping := n.style.position == .Absolute;
+    for (i := n.parent; i != NONE; ) {
+      p := match tree.view(i) { .Some(v)=>v, .None=>{ break; } };
+      if (opacityOf(styled, i) < 1) try self.chain.push({ i, false });
+      position := p.style.position;
+      skip := fixed || (escaping && position == .Static && !p.isolated);
+      if (!skip) {
+        if (scrolls(p)) try self.chain.push({ i, true });
+        escaping = position == .Absolute;
+        fixed = position == .Fixed;
+      }
+      i = p.parent;
+    }
+    // Reverse into outermost-first order.
+    c := self.chain.asMutSlice();
+    for (k: usize = 0; k < c.len / 2; k++) {
+      t := c[k];
+      c[k] = c[c.len - 1 - k];
+      c[c.len - 1 - k] = t;
+    }
+    return .Ok(true);
+  }
+
+  // How far the open scroll groups around `depth` entries of the chain
+  // move their content.
+  fn offset(self: &Self, tree: &Tree, depth: usize, out: &mut [2]f32) {
+    out[0] = 0;
+    out[1] = 0;
+    for (k: usize = 0; k < depth && k < self.chain.len(); k++) {
+      o := self.chain.asSlice()[k];
+      if (!o.group) continue;
+      if let .Some(v) = tree.view(o.node) { out[0] += v.scroll.x; out[1] += v.scroll.y; }
+    }
+  }
+
+  // The clip for a node inside the first `depth` chain entries: the
+  // padding boxes of clipping ancestors below the innermost group, in that
+  // group's unscrolled coordinates. Outside every group the viewport also
+  // applies.
+  fn maskFor(self: &Self, tree: &Tree, id: u32, depth: usize, viewport: Bounds) -> ContentMask {
+    group: u32 = NONE;
+    for (k: usize = 0; k < depth && k < self.chain.len(); k++) {
+      if (self.chain.asSlice()[k].group) group = self.chain.asSlice()[k].node;
+    }
+    shift: [2]f32 = {};
+    self.offset(tree, depth, &mut shift);
+    out := group == NONE ? viewport : rect(-1e9, -1e9, 2e9, 2e9);
+    n := match tree.view(id) { .Some(v)=>v, .None=>{ return ContentMask.new(out); } };
+    fixed := n.style.position == .Fixed;
+    escaping := n.style.position == .Absolute;
+    for (i := n.parent; i != NONE && i != group && !fixed; ) {
+      p := match tree.view(i) { .Some(v)=>v, .None=>{ break; } };
+      position := p.style.position;
+      if (!(escaping && position == .Static && !p.isolated)) {
+        escaping = position == .Absolute;
+        fixed = position == .Fixed;
+        if (clipsX(p) || clipsY(p)) {
+          if let .Some(r) = tree.bounds(i) {
+            b := p.style.border;
+            x0 := r.x + b.left.pixels + shift[0];
+            y0 := r.y + b.top.pixels + shift[1];
+            x1 := r.x + r.width - b.right.pixels + shift[0];
+            y1 := r.y + r.height - b.bottom.pixels + shift[1];
+            if (clipsX(p)) { if (out.xMin < x0) out.xMin = x0; if (out.xMax > x1) out.xMax = x1; }
+            if (clipsY(p)) { if (out.yMin < y0) out.yMin = y0; if (out.yMax > y1) out.yMax = y1; }
+          }
+        }
+      }
+      i = p.parent;
+    }
+    return ContentMask.new(out);
+  }
+
+  // Close what the next node does not share, then open its own groups
+  // and layers.
+  fn enter(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, viewport: Bounds) -> Result<bool, AllocError> {
+    keep: usize = 0;
+    while (keep < self.open.len() && keep < self.chain.len() &&
+        self.open.asSlice()[keep].node == self.chain.asSlice()[keep].node &&
+        self.open.asSlice()[keep].group == self.chain.asSlice()[keep].group) keep++;
+    while (self.open.len() > keep) {
+      _ := self.open.pop();
+      try scene.popLayer();
+    }
+    for (k := keep; k < self.chain.len(); k++) {
+      o := self.chain.asSlice()[k];
+      n := match tree.view(o.node) { .Some(v)=>v, .None=>{ return .Ok(false); } };
+      r := match tree.bounds(o.node) { .Some(v)=>v, .None=>{ return .Ok(false); } };
+      shift: [2]f32 = {};
+      self.offset(tree, k, &mut shift);
+      mask := self.maskFor(tree, o.node, k, viewport);
+      if (o.group) {
+        b := n.style.border;
+        port := rect(r.x + b.left.pixels + shift[0], r.y + b.top.pixels + shift[1],
+          r.width - b.left.pixels - b.right.pixels, r.height - b.top.pixels - b.bottom.pixels);
+        clip := mask.intersect(ContentMask.new(port));
+        position: ScrollPosition = { .node = o.node, .x = n.scroll.x, .y = n.scroll.y,
+          .minX = 0, .maxX = n.scroll.maxX > 0 ? n.scroll.maxX : 0, .minY = 0, .maxY = n.scroll.maxY > 0 ? n.scroll.maxY : 0 };
+        try scene.setScroll(position);
+        link: ScrollLink = { o.node, ScrollAxis.content(), ScrollAxis.content() };
+        try scene.pushScrollGroup(link, clip);
+        known := false;
+        if let .Some(_) = self.portOf(o.node) { known = true; }
+        if (!known) {
+          viewportBox := rect(r.x + b.left.pixels, r.y + b.top.pixels, port.width(), port.height());
+          try self.ports.push({ o.node, viewportBox, position });
+        }
+      } else {
+        isolation := Isolation.normal();
+        isolation.opacity = @cast<f32>(opacityOf(styled, o.node));
+        try scene.pushIsolatedLayer(mask.bounds, mask, isolation);
+      }
+      try self.open.push(o);
+    }
+    return .Ok(true);
+  }
+
+  fn tile(self: &mut Self, key: usize, glyph: &Mask) -> Option<AtlasTile> {
+    t := self.tiles.asSlice()[key];
+    if (t.bounds.xMax != 0) return .Some(t);
+    if (glyph.width > ATLAS || glyph.height > ATLAS) return .None;
+    if (self.x + glyph.width > ATLAS) { self.y += self.band; self.x = 0; self.band = 0; }
+    if (self.y + glyph.height > ATLAS) return .None;
+    if (glyph.height > self.band) self.band = glyph.height;
+    for (y: usize = 0; y < glyph.height; y++) {
+      for (x: usize = 0; x < glyph.width; x++) {
+        self.atlas.asMutSlice()[(self.y + y) * ATLAS + self.x + x] = @cast<u32>(glyph.alpha[y * glyph.width + x]);
+      }
+    }
+    t.texture = 0;
+    t.bounds = { @cast<u32>(self.x), @cast<u32>(self.y), @cast<u32>(self.x + glyph.width), @cast<u32>(self.y + glyph.height) };
+    self.tiles.asMutSlice()[key] = t;
+    self.x += glyph.width;
+    if (self.y + self.band > self.used) self.used = self.y + self.band;
+    return .Some(t);
+  }
+
+  fn box(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask) -> Result<bool, AllocError> {
+    p := &c.paint;
+    if (p.shadow.present && !p.shadow.inset && visible(p.shadow.color)) {
+      s := Primitive.shadow(b, mask, p.shadow.color, p.shadow.blur, p.shadow.x, p.shadow.y);
+      s.spread = p.shadow.spread;
+      s.cornerRadii = radiiOf(p);
+      try scene.submit(s);
+    }
+    widths: g.Insets = { c.borderWidths[3], c.borderWidths[0], c.borderWidths[1], c.borderWidths[2] };
+    border := widths.any() && visible(p.borderColor);
+    if (visible(p.background) || border) {
+      q := Primitive.quad(b, mask, p.background);
+      q.cornerRadii = radiiOf(p);
+      if (border) { q.borderWidths = widths; q.borderColor = p.borderColor; }
+      try scene.submit(q);
+    }
+    if (p.outline.drawn() && visible(p.outline.color)) {
+      grow := p.outline.width + p.outline.offset;
+      o := Primitive.quad(b.expanded(grow), mask, 0);
+      o.cornerRadii = Radii.uniform(p.radius > 0 ? p.radius + grow : 0);
+      o.borderWidths = g.Insets.uniform(p.outline.width);
+      o.borderColor = p.outline.color;
+      o.dashed = p.outline.dashed;
+      try scene.submit(o);
+    }
+    return .Ok(true);
+  }
+
+  // Paint every node of the tree's current frame into `scene`, which the
+  // caller has cleared. `viewport` is the window in CSS pixels.
+  pub fn paint<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds) -> Result<bool, AllocError> {
+    if (!tree.ready()) return .Ok(false);
+    self.open.clear();
+    self.ports.clear();
+    self.texts.clear();
+    for (attempt: u32 = 0; attempt < 2; attempt++) {
+      // Place glyphs first: masks borrow the cache until painting ends.
+      self.cache.beginFrame();
+      self.texts.clear();
+      for (id := tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
+        n := match tree.view(id) { .Some(v)=>v, .None=>{ continue; } };
+        if (n.kind != .Text || n.style.visibility != .Visible) continue;
+        para := match shaping.paragraph(id) { .Some(v)=>v, .None=>{ continue; } };
+        r := match tree.bounds(id) { .Some(v)=>v, .None=>{ continue; } };
+        range := try checked(self.cache.append(system, para, r.x, r.y));
+        try self.texts.push({ id, range });
+      }
+      while (self.tiles.len() < self.cache.cached()) try self.tiles.push({});
+      // Every glyph this frame must fit, or the atlas starts over once.
+      masks := Vec<Mask>.new(self.alloc);
+      blank: Mask = {};
+      try masks.pushRepeated(blank, self.cache.count());
+      if (!self.cache.masks(masks.asMutSlice())) return .Ok(false);
+      fits := true;
+      for (i: usize = 0; i < masks.len() && fits; i++) {
+        key := match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ return .Ok(false); } };
+        glyph := masks.asSlice()[i];
+        if (glyph.width == 0 || glyph.height == 0) continue;
+        if let .None = self.tile(key, &glyph) { fits = false; }
+      }
+      if (fits) return self.draw(scene, tree, styled, viewport, masks.asSlice());
+      self.restart();
+    }
+    return .Ok(false);
+  }
+
+  fn draw(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, viewport: Bounds, masks: &[Mask])
+      -> Result<bool, AllocError> {
+    text: usize = 0;
+    for (id := tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
+      n := match tree.view(id) { .Some(v)=>v, .None=>{ continue; } };
+      if (!try self.collect(tree, styled, id)) continue;
+      if (!try self.enter(scene, tree, styled, viewport)) return .Ok(false);
+      if (n.style.visibility != .Visible) continue;
+      r := match tree.bounds(id) { .Some(v)=>v, .None=>{ continue; } };
+      shift: [2]f32 = {};
+      self.offset(tree, self.chain.len(), &mut shift);
+      mask := self.maskFor(tree, id, self.chain.len(), viewport);
+      b := rect(r.x + shift[0], r.y + shift[1], r.width, r.height);
+      if (n.kind != .Text) {
+        if let .Some(c) = styled.computed(id) { try ScenePainter.box(scene, c, b, mask); }
+        continue;
+      }
+      while (text < self.texts.len() && self.texts.asSlice()[text].node != id) text++;
+      if (text >= self.texts.len()) continue;
+      range := self.texts.asSlice()[text].range;
+      color: u32 = 0xff;
+      if let .Some(c) = styled.computed(n.parent) { color = c.paint.foreground; }
+      for (i := range.first; i < range.first + range.count; i++) {
+        glyph := masks[i];
+        if (glyph.width == 0 || glyph.height == 0) continue;
+        key := match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ continue; } };
+        t := self.tiles.asSlice()[key];
+        dst := rect(@cast<f32>(glyph.x) + shift[0], @cast<f32>(glyph.y) + shift[1],
+          @cast<f32>(glyph.width), @cast<f32>(glyph.height));
+        try scene.submit(Primitive.glyph(dst, mask, t, color));
+      }
+    }
+    while (self.open.len() > 0) {
+      _ := self.open.pop();
+      try scene.popLayer();
+    }
+    return scene.finish();
+  }
+}
