@@ -1,0 +1,1346 @@
+//! An x86-64 instruction encoder with labels and relocation records.
+//!
+//! `Assembler` appends machine code to a growable byte list. Operands are typed: `Reg` for the
+//! sixteen general registers, `Xmm` for the sixteen SSE registers, `Mem` for a memory operand,
+//! `Label` for a position inside the code being assembled. `finish` resolves label references and
+//! returns `Code`: the bytes plus the `Relocation` records of every reference to something outside
+//! the code. The bytes are position-independent until `Code.link` writes those addresses in, so
+//! the same output can be linked at any address or stored and linked later.
+//!
+//! Every form's bytes are compared with LLVM's assembler in `asm_x64_fixtures.vel`, which
+//! `scripts/encodings.py` generates.
+//!
+//! Errors: an instruction method fails only with `AllocError` (`Result<bool, AllocError>`).
+//! `finish`, `finishPlaced` and `finishPlacedSplit` fail with `AsmError`: `OutOfMemory` when a
+//! list cannot grow, `UnboundLabel(label)` for Silk's `UnboundLabelError { label }`.
+//! `allocated` lifts an `AllocError` result into `AsmError` for callers that `try` both.
+//! `Code.link` and `Code.linkSplit` fail with the `LinkError` struct alone.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.panic { die }
+
+/// A 64-bit general register. `@cast<u8>(reg)` is the hardware register number, 0 through 15.
+/// The same value names the register's 32-bit, 16-bit and 8-bit parts; the instruction's width
+/// selects which part is used.
+pub enum Reg : u8 { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
+
+/// An SSE register. `@cast<u8>(xmm)` is the hardware register number, 0 through 15.
+pub enum Xmm : u8 { Xmm0, Xmm1, Xmm2, Xmm3, Xmm4, Xmm5, Xmm6, Xmm7, Xmm8, Xmm9, Xmm10, Xmm11, Xmm12, Xmm13, Xmm14, Xmm15 }
+
+/// The operand size of an integer instruction. A `W32` operation on a register clears the upper
+/// 32 bits of that register, as the processor does.
+pub enum Width : u8 { W32, W64 }
+
+/// The factor an index register is multiplied by in a memory operand.
+pub enum Scale : u8 { One, Two, Four, Eight }
+
+/// A condition tested by `jcc`, `setcc` and `cmovcc`. `@cast<u8>(cond)` is the 4-bit condition
+/// code of the instruction encoding. `Below`, `Above` and their `OrEqual` forms compare unsigned
+/// values; `Less`, `Greater` and theirs compare signed values. After `ucomisd`, `Parity` means
+/// the comparison was unordered (an operand was NaN), and the unsigned conditions order the
+/// two doubles.
+pub enum Cond : u8 {
+  Overflow, NoOverflow, Below, AboveOrEqual, Equal, NotEqual, BelowOrEqual, Above,
+  Sign, NoSign, Parity, NoParity, Less, GreaterOrEqual, LessOrEqual, Greater
+}
+
+/// The condition that holds when c does not.
+pub fn invert(c: Cond) -> Cond {
+  return match c {
+    .Overflow => Cond.NoOverflow,
+    .NoOverflow => Cond.Overflow,
+    .Below => Cond.AboveOrEqual,
+    .AboveOrEqual => Cond.Below,
+    .Equal => Cond.NotEqual,
+    .NotEqual => Cond.Equal,
+    .BelowOrEqual => Cond.Above,
+    .Above => Cond.BelowOrEqual,
+    .Sign => Cond.NoSign,
+    .NoSign => Cond.Sign,
+    .Parity => Cond.NoParity,
+    .NoParity => Cond.Parity,
+    .Less => Cond.GreaterOrEqual,
+    .GreaterOrEqual => Cond.Less,
+    .LessOrEqual => Cond.Greater,
+    .Greater => Cond.LessOrEqual,
+  };
+}
+
+/// A two-operand integer operation that `alu` and its sibling methods encode. Every one but
+/// `Cmp` writes its result to the first operand; all of them set the flags. `Cmp` subtracts
+/// without storing. `Adc` and `Sbb` add or subtract the carry flag as well.
+pub enum Alu : u8 { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp }
+
+/// A shift or rotate that `shiftImm` and `shiftCl` encode. `Shr` shifts in zeroes; `Sar` shifts
+/// in copies of the sign bit.
+pub enum Shift : u8 { Rol, Ror, Shl = 4, Shr, Sar = 7 }
+
+/// A one-operand integer operation that `unary` encodes. `Mul`, `Imul`, `Div` and `Idiv` use
+/// the implicit operands of the processor: `Mul` and `Imul` multiply rax (or eax) by the operand
+/// into rdx:rax; `Div` (unsigned) and `Idiv` (signed) divide rdx:rax by the operand, leaving the
+/// quotient in rax and the remainder in rdx, and raise a divide fault on a zero divisor or a
+/// quotient that does not fit.
+pub enum Unary : u8 { Not = 2, Neg, Mul, Imul, Div, Idiv }
+
+/// A scalar double-precision operation that `scalar` and `scalarMem` encode: the low double of
+/// the first operand is combined with the second and stored in the first. `Sqrt` stores the
+/// square root of the second operand.
+pub enum ScalarOp : u8 { Sqrt = 81, Add = 88, Mul = 89, Sub = 92, Min = 93, Div = 94, Max = 95 }
+
+/// A full-register SSE2 operation that `packed` encodes. `Movapd` copies the whole register.
+/// `Ucomisd` compares the low doubles and sets the integer flags. `Andpd`, `Andnpd`, `Orpd` and
+/// `Xorpd` are bitwise; `Xorpd` of a register with itself is the usual way to make 0.0.
+pub enum PackedOp : u8 { Movapd = 40, Ucomisd = 46, Andpd = 84, Andnpd = 85, Orpd = 86, Xorpd = 87 }
+
+/// `usize.MAX` of Silk: no position, no boundary.
+const USIZE_MAX: usize = 0xffffffffffffffff;
+
+/// A memory operand: the address `base + index * scale + displacement`, where the index part is
+/// optional. Make one with `Mem.at` or `Mem.indexed`.
+pub struct Mem { base: Reg, index: Reg, hasIndex: bool, scale: Scale, displacement: i32 }
+
+impl Mem {
+  /// The memory at `base + displacement`.
+  pub fn at(base: Reg, displacement: i32) -> Mem {
+    return Mem { base: base, index: Reg.Rax, hasIndex: false, scale: Scale.One, displacement: displacement };
+  }
+  /// The memory at `base + index * scale + displacement`. `index` must not be `Reg.Rsp`, which
+  /// the processor cannot use as an index; passing it traps.
+  pub fn indexed(base: Reg, index: Reg, scale: Scale, displacement: i32) -> Mem {
+    if (index == Reg.Rsp) die("Mem.indexed: rsp cannot be an index register");
+    return Mem { base: base, index: index, hasIndex: true, scale: scale, displacement: displacement };
+  }
+  /// The same address moved by `delta` bytes.
+  pub fn plus(self: Self, delta: i32) -> Mem {
+    return Mem { base: self.base, index: self.index, hasIndex: self.hasIndex, scale: self.scale, displacement: self.displacement + delta };
+  }
+  /// Whether the address reads reg (as its base or index).
+  pub fn uses(self: Self, reg: Reg) -> bool { return self.base == reg || (self.hasIndex && self.index == reg); }
+}
+
+/// A position in the code being assembled that jumps, calls and `leaLabel` can refer to before
+/// or after it is known. Make one with `Assembler.label` and fix its position with
+/// `Assembler.bind`. A label belongs to the assembler that made it.
+pub struct Label { index: usize }
+
+/// How `Code.link` writes a symbol's address into the code.
+pub enum RelocationKind : u8 {
+  /// The 8 bytes at `offset` receive the symbol's address plus `addend`.
+  Absolute64,
+  /// The 4 bytes at `offset` receive the symbol's address plus `addend`, minus the address of
+  /// those 4 bytes: the form `call` and `jmp` displacements use. Linking fails when the result
+  /// does not fit in 32 signed bits, which happens when the symbol is more than 2 GiB away.
+  Relative32,
+}
+
+/// One reference from assembled code to an address that is not known until the code is linked.
+/// `offset` is the position in `Code.bytes` of the field to fill in, `symbol` is the caller's
+/// own number for the target (an index into the address table given to `Code.link`), and `kind`
+/// and `addend` say how the address is written.
+pub struct Relocation { pub offset: usize, pub kind: RelocationKind, pub symbol: u32, pub addend: i64 }
+
+/// A label reference: the 4-byte field at `offset` gets the label's displacement. A `jmp` or
+/// `jcc` (`kind` JUMP or BRANCH) may shrink to its 2-byte form in `finish`; `isShort` (Silk's `short`, a Vel keyword) says whether
+/// it does and `before` how many bytes the shrunk references before it save. `target` is the
+/// label's `rank` among the references, which `finish` finds once.
+struct Fixup { offset: usize, label: usize, kind: u8, isShort: bool, before: usize, target: usize }
+
+const FIXED: u8 = 0;
+const JUMP: u8 = 1;
+const BRANCH: u8 = 2;
+
+/// The bytes a reference saves when it shrinks: `jmp` 5 to 2, `jcc` 6 to 2.
+inline fn saving(fixup: Fixup) -> usize {
+  if (!fixup.isShort) return 0;
+  if (fixup.kind == JUMP) return 3;
+  return 4;
+}
+
+/// Bytes of unshrunk code per step of rankSteps: a few references each.
+const RANK_SHIFT: usize = 6;
+/// How many references have their field start before `offset`: they shrink before it. This
+/// depends on the unshrunk offsets only, so it is found once and kept while references grow.
+fn rank(fixups: &[Fixup], offset: usize) -> usize {
+  low: usize = 0;
+  high := fixups.len;
+  while (low < high) {
+    middle := (low + high) / 2;
+    if (fixups[middle].offset < offset) low = middle + 1; else high = middle;
+  }
+  return low;
+}
+/// `rank` from a table of steps (rankSteps): the rank of the offset's step, then the few
+/// references inside the step. A binary search per reference was most of relaxAndCompact.
+fn rankFrom(fixups: &[Fixup], steps: &[u32], offset: usize) -> usize {
+  step := offset >> RANK_SHIFT;
+  if (step >= steps.len) return rank(fixups, offset);
+  low := @cast<usize>(steps[step]);
+  while (low < fixups.len && fixups[low].offset < offset) low = low + 1;
+  return low;
+}
+/// `movedFrom` for an offset whose `rank` is known.
+fn movedAt(fixups: &[Fixup], rank: usize, offset: usize) -> usize {
+  if (rank == 0) return offset;
+  last := fixups[rank - 1];
+  return offset - last.before - saving(last);
+}
+
+/// Where the byte at `offset` of the unshrunk code ends up once the short references shrink.
+/// `fixups` are in offset order and their `before` fields are current; `steps` is rankSteps.
+fn movedFrom(fixups: &[Fixup], steps: &[u32], offset: usize) -> usize {
+  return movedAt(fixups, rankFrom(fixups, steps, offset), offset);
+}
+/// The rank of the first offset of each RANK_SHIFT step of `length` bytes of unshrunk code
+/// (and one past the end). It depends on the references' unshrunk offsets alone.
+fn rankSteps(a: AllocRef, fixups: &[Fixup], length: usize) -> Result<Vec<u32>, AllocError> {
+  count := (length >> RANK_SHIFT) + 2;
+  steps := try Vec<u32>.withCapacity(a, count);
+  at: usize = 0;
+  step: usize = 0;
+  while (step < count) {
+    start := step << RANK_SHIFT;
+    while (at < fixups.len && fixups[at].offset < start) at = at + 1;
+    try steps.push(@cast<u32>(at));
+    step = step + 1;
+  }
+  return .Ok(steps);
+}
+/// Why `Assembler.finish` failed. `OutOfMemory`: a list could not grow (Silk's
+/// `OutOfMemoryError`). `UnboundLabel(label)`: a jump, call or `leaLabel` refers to a label that
+/// was never bound; `label` is the label's creation order, counting from 0 (Silk's
+/// `UnboundLabelError { label }`).
+pub enum AsmError { OutOfMemory, UnboundLabel(usize) }
+
+/// `r` with an allocation failure reported as `AsmError.OutOfMemory`, for code that `try`s
+/// instruction methods inside a function failing with `AsmError`.
+pub fn allocated<T>(r: Result<T, AllocError>) -> Result<T, AsmError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+/// Why `Code.link` failed. Nothing is left half-linked that matters: a failed link must be
+/// followed by discarding the code or linking it again in full.
+pub struct LinkError {
+  /// The index in `Code.relocations` of the record that could not be applied.
+  pub relocation: usize,
+  /// True when the record names a symbol number outside the address table; false when a
+  /// `Relative32` distance did not fit in 32 bits.
+  pub unknownSymbol: bool,
+}
+
+/// Finished machine code and its unresolved references.
+pub owned struct Code {
+  /// The machine code. References between labels are already resolved.
+  pub bytes: Vec<u8>,
+  /// Every reference to an external address, in the order the instructions were emitted.
+  pub relocations: Vec<Relocation>,
+}
+
+/// A 32-bit PC-relative displacement in `Code.bytes` whose instruction and target lie on
+/// opposite sides of `SplitInfo.hotBytes`. `at` is the offset of the 4-byte field in the
+/// unsplit bytes, `disp` is its unsplit displacement, and `fromHot` is true when the
+/// instruction is in the hot part and targets the cold part.
+pub struct CrossReloc { pub at: usize, pub disp: i32, pub fromHot: bool }
+
+/// Hot/cold split metadata produced by `Assembler.finishPlacedSplit`. When unsplit,
+/// `hotBytes` is `usize.MAX` and `crossRelocs` is empty.
+pub owned struct SplitInfo { pub hotBytes: usize, pub crossRelocs: Vec<CrossReloc> }
+impl SplitInfo {
+  pub fn none(a: AllocRef) -> SplitInfo { return SplitInfo { hotBytes: USIZE_MAX, crossRelocs: Vec<CrossReloc>.new(a) }; }
+}
+
+/// Finished machine code together with its hot/cold split metadata.
+pub owned struct SplitCode { pub code: Code, pub split: SplitInfo }
+
+/// The register that carries the integer or pointer argument number `index` (0 through 5) of a
+/// System V AMD64 C call: rdi, rsi, rdx, rcx, r8, r9. Any other `index` traps; later arguments
+/// travel on the stack.
+pub fn argument(index: usize) -> Reg {
+  if (index == 0) return Reg.Rdi;
+  if (index == 1) return Reg.Rsi;
+  if (index == 2) return Reg.Rdx;
+  if (index == 3) return Reg.Rcx;
+  if (index == 4) return Reg.R8;
+  if (index == 5) return Reg.R9;
+  die("asm_x64.argument: only six integer arguments travel in registers");
+  return Reg.Rax;
+}
+
+/// Whether a System V AMD64 C function must leave `reg` as it found it: true for rbx, rbp, rsp
+/// and r12 through r15. A call may change every other general register and every SSE register.
+pub fn isCalleeSaved(reg: Reg) -> bool {
+  return reg == Reg.Rbx || reg == Reg.Rbp || reg == Reg.Rsp || reg == Reg.R12 || reg == Reg.R13
+    || reg == Reg.R14 || reg == Reg.R15;
+}
+
+inline fn fitsI8(value: i32) -> bool { return value >= -128 && value <= 127; }
+
+fn patch32(bytes: &mut Vec<u8>, offset: usize, value: i32) {
+  bits := @cast<u32>(value);
+  out := bytes.asMutSlice();
+  out[offset] = @cast<u8>(bits);
+  out[offset + 1] = @cast<u8>(bits >> 8);
+  out[offset + 2] = @cast<u8>(bits >> 16);
+  out[offset + 3] = @cast<u8>(bits >> 24);
+}
+
+/// Where the byte at `offset` (from the first stretch up to the limit `outline` works under)
+/// goes when the stretches move: `inside` says whether an offset at a stretch's start is part
+/// of the stretch. `before` holds the bytes of the stretches in front of each, `total` their
+/// sum and `kept` the bytes below the limit that stay. `at` is the first stretch that may end
+/// after the offset before this one, where the search for this one starts.
+fn outlinedAt(starts: &[usize], ends: &[usize], before: &[usize], total: usize, kept: usize, offset: usize, inside: bool, at: &mut usize) -> usize {
+  falls := *at > 0 && ends[*at - 1] > offset;
+  if (falls || (*at < ends.len && ends[*at] <= offset)) {
+    // Most offsets fall in the stretch `at` names or the next; others are searched for.
+    low: usize = 0;
+    high := *at;
+    if (!falls) { low = *at + 1; high = ends.len; }
+    if (!falls && low < high && ends[low] > offset) high = low;
+    while (low < high) {
+      middle := (low + high) / 2;
+      if (ends[middle] <= offset) low = middle + 1; else high = middle;
+    }
+    *at = low;
+  }
+  index := *at;
+  if (index == ends.len) return offset - total;
+  start := starts[index];
+  if (offset > start || (offset == start && inside)) return kept + before[index] + (offset - start);
+  return offset - before[index];
+}
+
+/// Moves the outlined stretches (`Assembler.beginOutlined`; starts[i] up to ends[i], in
+/// order) behind the rest of the code in front of `hotMark` (of the end without one), and
+/// the labels, references, relocations and places with them. Only what lies from the first
+/// stretch up to that limit moves. A stretch left open stays.
+fn outline(a: AllocRef, code: &mut Vec<u8>, labels: &mut Vec<usize>, seqs: &Vec<usize>, fixups: &mut Vec<Fixup>, relocations: &mut Vec<Relocation>, places: &mut Vec<u32>, stride: usize, hotMark: usize, startList: &Vec<usize>, endList: &Vec<usize>, openedList: &Vec<usize>) -> Result<bool, AllocError> {
+  starts := startList.asSlice();
+  ends := endList.asSlice();
+  opened := openedList.asSlice();
+  count := ends.len;
+  if (count == 0) return .Ok(true);
+  limit := code.len();
+  if (hotMark < limit) limit = hotMark;
+  before := try Vec<usize>.withCapacity(a, count);
+  total: usize = 0;
+  i: usize = 0;
+  while (i < count) { try before.push(total); total = total + (ends[i] - starts[i]); i = i + 1; }
+  if (total == 0) return .Ok(true);
+  kept := limit - total;
+  first := starts[0];
+  // The bytes from the first stretch to the limit: those that stay, then the stretches.
+  packed := try Vec<u8>.withCapacity(a, limit - first);
+  from := first;
+  i = 0;
+  while (i < count) {
+    start := starts[i];
+    if (start > from) try packed.pushSlice(code.asSlice()[from..start]);
+    from = ends[i];
+    i = i + 1;
+  }
+  if (limit > from) try packed.pushSlice(code.asSlice()[from..limit]);
+  i = 0;
+  while (i < count) {
+    start := starts[i];
+    end := ends[i];
+    if (end > start) try packed.pushSlice(code.asSlice()[start..end]);
+    i = i + 1;
+  }
+  {
+    target := code.asMutSlice();
+    source := packed.asSlice();
+    j: usize = 0;
+    while (j < source.len) { target[first + j] = source[j]; j = j + 1; }
+  }
+  at: usize = 0;
+  marks := before.asSlice();
+  // A label where a stretch starts is part of it when it was bound after the stretch began.
+  i = 0;
+  while (i < labels.len()) {
+    offset := labels.asSlice()[i];
+    if (offset != USIZE_MAX && offset >= first && offset < limit) {
+      mapped := outlinedAt(starts, ends, marks, total, kept, offset, true, &mut at);
+      if (at < count && starts[at] == offset && seqs.asSlice()[i] < opened[at]) labels.asMutSlice()[i] = offset - marks[at];
+      else labels.asMutSlice()[i] = mapped;
+    }
+    i = i + 1;
+  }
+  // The references stay in offset order: those in front of the first stretch keep their
+  // places, then come those that stay, those of the stretches and the rest.
+  low: usize = 0;
+  while (low < fixups.len() && fixups.asSlice()[low].offset < first) low = low + 1;
+  high := low;
+  while (high < fixups.len() && fixups.asSlice()[high].offset < limit) high = high + 1;
+  if (high > low) {
+    moved := try Vec<Fixup>.withCapacity(a, high - low);
+    write := low;
+    at = 0;
+    i = low;
+    while (i < high) {
+      fixup := fixups.asSlice()[i];
+      fixup.offset = outlinedAt(starts, ends, marks, total, kept, fixup.offset, true, &mut at);
+      if (fixup.offset >= kept) try moved.push(fixup); else { fixups.asMutSlice()[write] = fixup; write = write + 1; }
+      i = i + 1;
+    }
+    i = 0;
+    while (i < moved.len()) { fixups.asMutSlice()[write] = moved.asSlice()[i]; write = write + 1; i = i + 1; }
+  }
+  at = 0;
+  i = 0;
+  while (i < relocations.len()) {
+    record := relocations.asSlice()[i];
+    if (record.offset >= first && record.offset < limit) {
+      record.offset = outlinedAt(starts, ends, marks, total, kept, record.offset, true, &mut at);
+      relocations.asMutSlice()[i] = record;
+    }
+    i = i + 1;
+  }
+  at = 0;
+  i = 0;
+  while (i < places.len()) {
+    taken := @cast<usize>(places.asSlice()[i]);
+    if (taken >= first && taken < limit) places.asMutSlice()[i] = @cast<u32>(outlinedAt(starts, ends, marks, total, kept, taken, false, &mut at));
+    i = i + stride;
+  }
+  return .Ok(true);
+}
+
+fn relaxAndCompact(a: AllocRef, code: &mut Vec<u8>, labels: &Vec<usize>, fixups: &mut Vec<Fixup>, relocations: &mut Vec<Relocation>, places: &mut Vec<u32>, stride: usize, hotMark: usize) -> Result<usize, AsmError> {
+  marks := labels.asSlice();
+  index: usize = 0;
+  while (index < fixups.len()) {
+    label := fixups.asSlice()[index].label;
+    if (marks[label] == USIZE_MAX) return .Err(.UnboundLabel(label));
+    index = index + 1;
+  }
+  hasMark := hotMark > 0 && hotMark < code.len();
+  steps := try allocated(rankSteps(a, fixups.asSlice(), code.len()));
+  index = 0;
+  while (index < fixups.len()) {
+    fixup := fixups.asSlice()[index];
+    labelAt := marks[fixup.label];
+    fixup.target = rankFrom(fixups.asSlice(), steps.asSlice(), labelAt);
+    // Any reference crossing hotMark must keep its 32-bit displacement so linkSplit can
+    // relocate it across the hot/cold gap.
+    if (hasMark && ((fixup.offset < hotMark) != (labelAt < hotMark))) fixup.isShort = false;
+    fixups.asMutSlice()[index] = fixup;
+    index = index + 1;
+  }
+  // Grow the references that do not reach until none changes. A reference only grows,
+  // so this ends; it gives the same sizes as llvm-mc's relaxation.
+  changed := true;
+  while (changed) {
+    changed = false;
+    all := fixups.asMutSlice();
+    saved: usize = 0;
+    index = 0;
+    while (index < all.len) {
+      all[index].before = saved;
+      saved = saved + saving(all[index]);
+      index = index + 1;
+    }
+    index = 0;
+    while (index < all.len) {
+      if (all[index].isShort) {
+        fixup := all[index];
+        // The byte after the field: this reference is the last one in front of it.
+        end := @cast<i64>(fixup.offset + 4 - fixup.before - saving(fixup));
+        // movedAt, on the slice being changed.
+        at := marks[fixup.label];
+        if (fixup.target != 0) { last := all[fixup.target - 1]; at = at - last.before - saving(last); }
+        target := @cast<i64>(at);
+        if (target - end < -128 || target - end > 127) {
+          all[index].isShort = false;
+          changed = true;
+        }
+      }
+      index = index + 1;
+    }
+  }
+  // Compact: each short reference's instruction becomes its opcode and an 8-bit field.
+  // The bytes between two of them go to a list of their own in one copy each (the code is
+  // tens of kilobytes; a byte at a time in place was a third of this function).
+  packed := try allocated(Vec<u8>.withCapacity(a, code.len()));
+  from: usize = 0;
+  index = 0;
+  while (index < fixups.len()) {
+    fixup := fixups.asSlice()[index];
+    if (fixup.isShort) {
+      start := fixup.offset - 1 - @cast<usize>(fixup.kind - 1);
+      if (start > from) try allocated(packed.pushSlice(code.asSlice()[from..start]));
+      opcode: u8 = 0xeb;
+      if (fixup.kind == BRANCH) opcode = code.asSlice()[fixup.offset - 1] - 0x10;
+      try allocated(packed.push(opcode));
+      try allocated(packed.push(0));
+      from = fixup.offset + 4;
+    }
+    index = index + 1;
+  }
+  if (code.len() > from) try allocated(packed.pushSlice(code.asSlice()[from..code.len()]));
+  *code = packed;
+  index = 0;
+  while (index < fixups.len()) {
+    fixup := fixups.asSlice()[index];
+    target := @cast<i64>(movedAt(fixups.asSlice(), fixup.target, marks[fixup.label]));
+    if (fixup.isShort) {
+      // The field is the instruction's last byte; its start moved by the savings before it.
+      field := fixup.offset - fixup.before - 1 - @cast<usize>(fixup.kind - 1) + 1;
+      code.asMutSlice()[field] = @cast<u8>(target - @cast<i64>(field) - 1);
+    } else {
+      // Both offsets are below 2^31: the displacement is relative to the end of its field.
+      field := fixup.offset - fixup.before;
+      patch32(code, field, @cast<i32>(target - @cast<i64>(field) - 4));
+    }
+    index = index + 1;
+  }
+  index = 0;
+  while (index < relocations.len()) {
+    record := relocations.asSlice()[index];
+    record.offset = movedFrom(fixups.asSlice(), steps.asSlice(), record.offset);
+    relocations.asMutSlice()[index] = record;
+    index = index + 1;
+  }
+  index = 0;
+  while (index < places.len()) {
+    taken := @cast<usize>(places.asSlice()[index]);
+    places.asMutSlice()[index] = @cast<u32>(movedFrom(fixups.asSlice(), steps.asSlice(), taken));
+    index = index + stride;
+  }
+  if (!hasMark) return .Ok(USIZE_MAX);
+  hotBytes := movedFrom(fixups.asSlice(), steps.asSlice(), hotMark);
+  if (hotBytes == 0 || hotBytes >= code.len()) return .Ok(USIZE_MAX);
+  return .Ok(hotBytes);
+}
+
+/// An x86-64 encoder. Each instruction method appends one instruction and can fail only when
+/// the byte list cannot grow. Labels made by `label` are resolved by `finish`.
+pub owned struct Assembler {
+  a: AllocRef,
+  code: Vec<u8>, labels: Vec<usize>, fixups: Vec<Fixup>, relocations: Vec<Relocation>,
+  /// Per label: how many labels were bound before it (`outline` tells a label bound where a
+  /// stretch starts, in front of it, from one bound inside).
+  seqs: Vec<usize>,
+  /// The outlined stretches (`beginOutlined`): where each starts and ends, and `binds` at its start.
+  outStarts: Vec<usize>, outEnds: Vec<usize>, outSeqs: Vec<usize>,
+  /// `alias`: operands at rbp + aliasFrom up to 255 bytes on, and below rbp + aliasEnd, are encoded from rbx.
+  aliased: bool, aliasFrom: i32, aliasEnd: i32,
+  /// How many labels `bind` has positioned (`bound`).
+  binds: usize,
+  /// Unshrunk offset of the hot/cold boundary (`markCold`), or `usize.MAX` when unsplit.
+  hotMark: usize,
+  /// The 64-bit constants instructions read from memory (`aluConst`) and their labels,
+  /// placed behind the code by `finish`.
+  constants: Vec<u64>, constantLabels: Vec<Label>,
+}
+
+impl Assembler {
+  /// An assembler with no code, whose lists allocate from `a`.
+  pub fn make(a: AllocRef) -> Assembler {
+    return Assembler { a: a, code: Vec<u8>.new(a), labels: Vec<usize>.new(a), fixups: Vec<Fixup>.new(a),
+      relocations: Vec<Relocation>.new(a), seqs: Vec<usize>.new(a), outStarts: Vec<usize>.new(a), outEnds: Vec<usize>.new(a),
+      outSeqs: Vec<usize>.new(a), aliased: false, aliasFrom: 0, aliasEnd: 0, binds: 0, hotMark: USIZE_MAX,
+      constants: Vec<u64>.new(a), constantLabels: Vec<Label>.new(a) };
+  }
+  /// Starts a stretch of code that rarely runs. `finish` moves it behind the rest of the code
+  /// in front of `markCold` (or of the end), so the code around it runs straight through
+  /// where it would jump over the stretch. It is entered only by jumps to labels bound inside
+  /// it and must end with a jump: nothing falls into it or out of it. A label bound where it
+  /// ends belongs to the code after it. Stretches do not nest, and none is open at `markCold`.
+  pub fn beginOutlined(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.outStarts.len() != self.outEnds.len()) die("Assembler.beginOutlined: a stretch is open");
+    try self.outStarts.push(self.code.len());
+    try self.outSeqs.push(self.binds);
+    return .Ok(true);
+  }
+  /// Ends the stretch `beginOutlined` started.
+  pub fn endOutlined(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.outStarts.len() == self.outEnds.len()) die("Assembler.endOutlined: no stretch is open");
+    try self.outEnds.push(self.code.len());
+    return .Ok(true);
+  }
+  /// Marks the start of cold code. Label references crossing this boundary stay 32-bit and are
+  /// recorded in `SplitInfo.crossRelocs` by `finishPlacedSplit`.
+  pub fn markCold(self: &mut Self) {
+    if (self.outStarts.len() != self.outEnds.len()) die("Assembler.markCold: a stretch is open");
+    if (self.hotMark == USIZE_MAX) self.hotMark = self.code.len();
+  }
+  /// From here on, a memory operand rbp + d without an index, for d in from to from + 255
+  /// and below end, is encoded as rbx + (d - from - 128): one displacement byte in place of
+  /// four. The caller's code keeps rbx at rbp + from + 128 wherever such an operand runs;
+  /// end keeps words past the aliased area (a small frame's saved rbp) on rbp.
+  pub fn alias(self: &mut Self, from: i32, end: i32) { self.aliased = true; self.aliasFrom = from; self.aliasEnd = end; }
+  /// Ends `alias`.
+  pub fn unalias(self: &mut Self) { self.aliased = false; }
+
+  /// The number of bytes emitted so far, which is the offset the next instruction will have.
+  pub fn offset(self: &Self) -> usize { return self.code.len(); }
+  /// The bytes emitted so far. The 4-byte fields of label references hold zeroes until `finish`.
+  pub fn bytes(self: &Self) -> &[u8] { return self.code.asSlice(); }
+
+  // The longest x86-64 instruction is 15 bytes. Every instruction method reserves that much
+  // once and then writes without further growth checks.
+  /// Room for one instruction (at most 15 bytes) or data word, so that `byte` never grows the
+  /// list. Every instruction asks: the test is inline, the growth a call.
+  inline fn room(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.code.cap() - self.code.len() < 16) try self.code.reserve(16);
+    return .Ok(true);
+  }
+  // Within the capacity `room` reserved, push does not grow and cannot fail.
+  inline fn byte(self: &mut Self, value: u8) { _ := self.code.push(value); }
+  fn imm32(self: &mut Self, value: i32) {
+    bits := @cast<u32>(value);
+    self.byte(@cast<u8>(bits));
+    self.byte(@cast<u8>(bits >> 8));
+    self.byte(@cast<u8>(bits >> 16));
+    self.byte(@cast<u8>(bits >> 24));
+  }
+  fn imm64(self: &mut Self, value: u64) {
+    shift: u64 = 0;
+    while (shift < 64) {
+      self.byte(@cast<u8>(value >> shift));
+      shift = shift + 8;
+    }
+  }
+
+  // prefix: a mandatory 0x66/0xF2/0xF3 prefix, or 0. force: emit REX even with no bit set,
+  // which selects spl/bpl/sil/dil instead of ah/ch/dh/bh for byte operands.
+  fn head(self: &mut Self, prefix: u8, wide: bool, force: bool, escape: bool, opcode: u8, reg: u8, index: u8, base: u8) {
+    if (prefix != 0) self.byte(prefix);
+    rex: u8 = 0x40;
+    if (wide) rex = rex | 8;
+    if (reg >= 8) rex = rex | 4;
+    if (index >= 8) rex = rex | 2;
+    if (base >= 8) rex = rex | 1;
+    if (rex != 0x40 || force) self.byte(rex);
+    if (escape) self.byte(0x0f);
+    self.byte(opcode);
+  }
+  fn regForm(self: &mut Self, prefix: u8, wide: bool, force: bool, escape: bool, opcode: u8, reg: u8, rm: u8) {
+    self.head(prefix, wide, force, escape, opcode, reg, 0, rm);
+    self.byte(0xc0 | ((reg & 7) * 8) | (rm & 7));
+  }
+  fn memForm(self: &mut Self, prefix: u8, wide: bool, force: bool, escape: bool, opcode: u8, reg: u8, operand: Mem) {
+    mem := operand;
+    if (self.aliased && !mem.hasIndex && @cast<u8>(mem.base) == 5 && mem.displacement >= self.aliasFrom && mem.displacement - self.aliasFrom < 256 && mem.displacement < self.aliasEnd) {
+      mem = Mem.at(Reg.Rbx, mem.displacement - self.aliasFrom - 128);
+    }
+    base := @cast<u8>(mem.base);
+    index: u8 = mem.hasIndex ? @cast<u8>(mem.index) : 0;
+    self.head(prefix, wide, force, escape, opcode, reg, index, base);
+    // rbp and r13 as a base have no displacement-free form: mod 00 with that base means
+    // "no base, disp32" (or rip-relative without a SIB byte).
+    mode: u8 = (mem.displacement == 0 && (base & 7) != 5) ? 0 : (fitsI8(mem.displacement) ? 0x40 : 0x80);
+    field := (reg & 7) * 8;
+    if (mem.hasIndex) {
+      self.byte(mode | field | 4);
+      self.byte(@cast<u8>(mem.scale) * 64 | ((index & 7) * 8) | (base & 7));
+    } else {
+      if ((base & 7) == 4) {
+        // rsp and r12 as a base need a SIB byte that says "no index".
+        self.byte(mode | field | 4);
+        self.byte(0x24);
+      } else { self.byte(mode | field | (base & 7)); }
+    }
+    if (mode == 0x40) self.byte(@cast<u8>(mem.displacement));
+    if (mode == 0x80) self.imm32(mem.displacement);
+  }
+
+  // ---- Integer moves --------------------------------------------------------------------
+
+  /// `mov dst, src`: copies a register.
+  pub fn mov(self: &mut Self, width: Width, dst: Reg, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, false, 0x89, @cast<u8>(src), @cast<u8>(dst));
+    return .Ok(true);
+  }
+  /// `mov dst32, imm32`: loads a 32-bit constant and clears the upper half of `dst`. 5 or 6 bytes.
+  pub fn movImm32(self: &mut Self, dst: Reg, value: u32) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.head(0, false, false, false, 0xb8 + (reg & 7), 0, 0, reg);
+    self.imm32(@cast<i32>(value));
+    return .Ok(true);
+  }
+  /// `mov dst64, imm32`: loads a constant sign-extended from 32 bits. 7 bytes.
+  pub fn movImmSigned32(self: &mut Self, dst: Reg, value: i32) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, true, false, false, 0xc7, 0, @cast<u8>(dst));
+    self.imm32(value);
+    return .Ok(true);
+  }
+  /// `movabs dst, imm64`: loads any 64-bit constant. 10 bytes.
+  pub fn movImm64(self: &mut Self, dst: Reg, value: u64) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.head(0, true, false, false, 0xb8 + (reg & 7), 0, 0, reg);
+    self.imm64(value);
+    return .Ok(true);
+  }
+  /// Loads `value` into `dst` with the shortest of `movImm32` (values below 2^32),
+  /// `movImmSigned32` (values that sign-extend from 32 bits) and `movImm64`. Flags are unchanged.
+  pub fn loadConstant(self: &mut Self, dst: Reg, value: u64) -> Result<bool, AllocError> {
+    if (value <= 0xffffffff) return self.movImm32(dst, @cast<u32>(value));
+    wide := @cast<i64>(value);
+    if (wide >= -2147483648 && wide < 0) return self.movImmSigned32(dst, @cast<i32>(wide));
+    return self.movImm64(dst, value);
+  }
+  /// `movabs dst, imm64` whose constant is the address of `symbol`, filled in by `Code.link`.
+  /// Records an `Absolute64` relocation.
+  pub fn movSymbol(self: &mut Self, dst: Reg, symbol: u32) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.head(0, true, false, false, 0xb8 + (reg & 7), 0, 0, reg);
+    try self.relocations.push(Relocation { offset: self.code.len(), kind: RelocationKind.Absolute64, symbol: symbol, addend: 0 });
+    self.imm64(0);
+    return .Ok(true);
+  }
+  /// `mov dst, [mem]`: loads 4 or 8 bytes.
+  pub fn load(self: &mut Self, width: Width, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, false, 0x8b, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `mov [mem], src`: stores 4 or 8 bytes.
+  pub fn store(self: &mut Self, width: Width, mem: Mem, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, false, 0x89, @cast<u8>(src), mem);
+    return .Ok(true);
+  }
+  /// `mov [mem], imm32`: stores a constant; a `W64` store sign-extends it to 8 bytes.
+  pub fn storeImm(self: &mut Self, width: Width, mem: Mem, value: i32) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, false, 0xc7, 0, mem);
+    self.imm32(value);
+    return .Ok(true);
+  }
+  /// `mov byte ptr [mem], src8`: stores the low byte of `src`.
+  pub fn store8(self: &mut Self, mem: Mem, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(src);
+    self.memForm(0, false, reg >= 4 && reg < 8, false, 0x88, reg, mem);
+    return .Ok(true);
+  }
+  /// `mov word ptr [mem], src16`: stores the low 2 bytes of `src`.
+  pub fn store16(self: &mut Self, mem: Mem, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0x66, false, false, false, 0x89, @cast<u8>(src), mem);
+    return .Ok(true);
+  }
+  /// `movzx dst32, byte ptr [mem]`: loads one byte, zero-extended to the whole register.
+  pub fn loadZero8(self: &mut Self, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, true, 0xb6, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `movzx dst32, word ptr [mem]`: loads 2 bytes, zero-extended to the whole register.
+  pub fn loadZero16(self: &mut Self, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, true, 0xb7, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `movsxd dst64, dword ptr [mem]`: loads 4 bytes, sign-extended to 64 bits.
+  pub fn loadSigned32(self: &mut Self, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, true, false, false, 0x63, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `movsx dst32, byte ptr [mem]`: loads one byte, sign-extended to 32 bits.
+  pub fn loadSigned8(self: &mut Self, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, true, 0xbe, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `movsx dst32, word ptr [mem]`: loads 2 bytes, sign-extended to 32 bits.
+  pub fn loadSigned16(self: &mut Self, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, true, 0xbf, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `movzx dst32, src8`: the low byte of `src`, zero-extended to the whole register.
+  pub fn zeroExtend8(self: &mut Self, dst: Reg, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(src);
+    self.regForm(0, false, reg >= 4 && reg < 8, true, 0xb6, @cast<u8>(dst), reg);
+    return .Ok(true);
+  }
+  /// `movsxd dst64, src32`: the low 32 bits of `src`, sign-extended to 64 bits.
+  pub fn signExtend32(self: &mut Self, dst: Reg, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, true, false, false, 0x63, @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `lea dst, [mem]`: computes the operand's address without reading memory or changing flags.
+  pub fn lea(self: &mut Self, width: Width, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, false, 0x8d, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `push src`: decrements rsp by 8 and stores `src` there.
+  pub fn push(self: &mut Self, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(src);
+    self.head(0, false, false, false, 0x50 + (reg & 7), 0, 0, reg);
+    return .Ok(true);
+  }
+  /// `pop dst`: loads `dst` from the top of the stack and increments rsp by 8.
+  pub fn pop(self: &mut Self, dst: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.head(0, false, false, false, 0x58 + (reg & 7), 0, 0, reg);
+    return .Ok(true);
+  }
+
+  // ---- Integer arithmetic ---------------------------------------------------------------
+
+  /// `op dst, src` for two registers.
+  pub fn alu(self: &mut Self, op: Alu, width: Width, dst: Reg, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, false, @cast<u8>(op) * 8 + 1, @cast<u8>(src), @cast<u8>(dst));
+    return .Ok(true);
+  }
+  /// `op dst, imm`: the constant is sign-extended to the operand width. Uses the 1-byte
+  /// constant form when `value` fits in 8 signed bits.
+  pub fn aluImm(self: &mut Self, op: Alu, width: Width, dst: Reg, value: i32) -> Result<bool, AllocError> {
+    try self.room();
+    wide := width == Width.W64;
+    if (fitsI8(value)) {
+      self.regForm(0, wide, false, false, 0x83, @cast<u8>(op), @cast<u8>(dst));
+      self.byte(@cast<u8>(value));
+      return .Ok(true);
+    }
+    if (dst == Reg.Rax) {
+      // The accumulator has a form without a ModRM byte.
+      self.head(0, wide, false, false, @cast<u8>(op) * 8 + 5, 0, 0, 0);
+    } else { self.regForm(0, wide, false, false, 0x81, @cast<u8>(op), @cast<u8>(dst)); }
+    self.imm32(value);
+    return .Ok(true);
+  }
+  /// `op dst, [mem]`: the second operand is read from memory.
+  pub fn aluLoad(self: &mut Self, op: Alu, width: Width, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, false, @cast<u8>(op) * 8 + 3, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `op [mem], src`: the first operand is in memory and, except for `Cmp`, is updated there.
+  pub fn aluStore(self: &mut Self, op: Alu, width: Width, mem: Mem, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, false, @cast<u8>(op) * 8 + 1, @cast<u8>(src), mem);
+    return .Ok(true);
+  }
+  /// `op [mem], imm`: the first operand is in memory; the constant is sign-extended.
+  pub fn aluStoreImm(self: &mut Self, op: Alu, width: Width, mem: Mem, value: i32) -> Result<bool, AllocError> {
+    try self.room();
+    if (fitsI8(value)) {
+      self.memForm(0, width == Width.W64, false, false, 0x83, @cast<u8>(op), mem);
+      self.byte(@cast<u8>(value));
+    } else {
+      self.memForm(0, width == Width.W64, false, false, 0x81, @cast<u8>(op), mem);
+      self.imm32(value);
+    }
+    return .Ok(true);
+  }
+  /// `cmp left8, imm8`: compares the low byte of `left` with a constant.
+  pub fn cmp8Imm(self: &mut Self, left: Reg, value: u8) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(left);
+    // The accumulator has a form without a ModRM byte; spl, bpl, sil and dil need a REX prefix.
+    if (reg == 0) self.byte(0x3c); else self.regForm(0, false, reg >= 4 && reg < 8, false, 0x80, 7, reg);
+    self.byte(value);
+    return .Ok(true);
+  }
+  /// `cmp byte ptr [mem], imm8`: compares a byte in memory with a constant.
+  pub fn cmp8MemImm(self: &mut Self, mem: Mem, value: u8) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, false, 0x80, 7, mem);
+    self.byte(value);
+    return .Ok(true);
+  }
+  /// `test byte ptr [mem], imm8`: the flags of the byte in memory under a mask.
+  pub fn test8MemImm(self: &mut Self, mem: Mem, value: u8) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, false, 0xf6, 0, mem);
+    self.byte(value);
+    return .Ok(true);
+  }
+  /// `cmp word ptr [mem], imm`: compares 16 bits in memory with a constant. A constant of
+  /// more than 7 bits takes a 16-bit immediate, which decodes slowly; such callers load first.
+  pub fn cmp16MemImm(self: &mut Self, mem: Mem, value: u16) -> Result<bool, AllocError> {
+    try self.room();
+    if (value < 128 || value >= 0xff80) {
+      self.memForm(0x66, false, false, false, 0x83, 7, mem);
+      self.byte(@cast<u8>(value));
+    } else {
+      self.memForm(0x66, false, false, false, 0x81, 7, mem);
+      self.byte(@cast<u8>(value));
+      self.byte(@cast<u8>(value >> 8));
+    }
+    return .Ok(true);
+  }
+  /// `cmp left16, imm`: compares the low 16 bits of `left` with a constant (the 1-byte
+  /// constant form when it fits, as cmp16MemImm).
+  pub fn cmp16Imm(self: &mut Self, left: Reg, value: u16) -> Result<bool, AllocError> {
+    try self.room();
+    if (value < 128 || value >= 0xff80) {
+      self.regForm(0x66, false, false, false, 0x83, 7, @cast<u8>(left));
+      self.byte(@cast<u8>(value));
+    } else {
+      self.regForm(0x66, false, false, false, 0x81, 7, @cast<u8>(left));
+      self.byte(@cast<u8>(value));
+      self.byte(@cast<u8>(value >> 8));
+    }
+    return .Ok(true);
+  }
+  /// `test left, right`: sets the flags from `left & right` and stores nothing.
+  pub fn test(self: &mut Self, width: Width, left: Reg, right: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, false, 0x85, @cast<u8>(right), @cast<u8>(left));
+    return .Ok(true);
+  }
+  /// `test left, imm32`: sets the flags from `left & value` (sign-extended) and stores nothing.
+  pub fn testImm(self: &mut Self, width: Width, left: Reg, value: i32) -> Result<bool, AllocError> {
+    try self.room();
+    if (left == Reg.Rax) self.head(0, width == Width.W64, false, false, 0xa9, 0, 0, 0);
+    else self.regForm(0, width == Width.W64, false, false, 0xf7, 0, @cast<u8>(left));
+    self.imm32(value);
+    return .Ok(true);
+  }
+  /// `imul dst, src`: signed multiply keeping the low half; overflow sets the overflow flag.
+  pub fn imul(self: &mut Self, width: Width, dst: Reg, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, true, 0xaf, @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `imul dst, [mem]`: the same with the second operand in memory.
+  pub fn imulLoad(self: &mut Self, width: Width, dst: Reg, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, width == Width.W64, false, true, 0xaf, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `imul dst, src, imm`: `dst = src * value`, signed, keeping the low half.
+  pub fn imulImm(self: &mut Self, width: Width, dst: Reg, src: Reg, value: i32) -> Result<bool, AllocError> {
+    try self.room();
+    if (fitsI8(value)) {
+      self.regForm(0, width == Width.W64, false, false, 0x6b, @cast<u8>(dst), @cast<u8>(src));
+      self.byte(@cast<u8>(value));
+    } else {
+      self.regForm(0, width == Width.W64, false, false, 0x69, @cast<u8>(dst), @cast<u8>(src));
+      self.imm32(value);
+    }
+    return .Ok(true);
+  }
+  /// `not`, `neg`, `mul`, `imul`, `div` or `idiv` with one register operand.
+  pub fn unary(self: &mut Self, op: Unary, width: Width, operand: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, false, 0xf7, @cast<u8>(op), @cast<u8>(operand));
+    return .Ok(true);
+  }
+  /// `cdq` (`W32`) or `cqo` (`W64`): sign-extends eax into edx or rax into rdx, as signed
+  /// division needs before `Unary.Idiv`.
+  pub fn signExtendAccumulator(self: &mut Self, width: Width) -> Result<bool, AllocError> {
+    try self.room();
+    self.head(0, width == Width.W64, false, false, 0x99, 0, 0, 0);
+    return .Ok(true);
+  }
+  /// A shift or rotate of `dst` by a constant. The processor uses `count` modulo the operand
+  /// width.
+  pub fn shiftImm(self: &mut Self, op: Shift, width: Width, dst: Reg, count: u8) -> Result<bool, AllocError> {
+    try self.room();
+    if (count == 1) { self.regForm(0, width == Width.W64, false, false, 0xd1, @cast<u8>(op), @cast<u8>(dst)); return .Ok(true); }
+    self.regForm(0, width == Width.W64, false, false, 0xc1, @cast<u8>(op), @cast<u8>(dst));
+    self.byte(count);
+    return .Ok(true);
+  }
+  /// A shift or rotate of `dst` by the count in cl, taken modulo the operand width.
+  pub fn shiftCl(self: &mut Self, op: Shift, width: Width, dst: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, false, 0xd3, @cast<u8>(op), @cast<u8>(dst));
+    return .Ok(true);
+  }
+  /// `setcc dst8`: sets the low byte of `dst` to 1 when `cond` holds and to 0 otherwise. The
+  /// rest of the register keeps its value.
+  pub fn setcc(self: &mut Self, cond: Cond, dst: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.regForm(0, false, reg >= 4 && reg < 8, true, 0x90 + @cast<u8>(cond), 0, reg);
+    return .Ok(true);
+  }
+  /// `cmovcc dst, src`: copies `src` to `dst` when `cond` holds. A `W32` form clears the upper
+  /// half of `dst` whether or not the condition holds.
+  pub fn cmov(self: &mut Self, cond: Cond, width: Width, dst: Reg, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, width == Width.W64, false, true, 0x40 + @cast<u8>(cond), @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+
+  // ---- Doubles --------------------------------------------------------------------------
+
+  /// `movsd dst, qword ptr [mem]`: loads a double and clears the rest of the register.
+  pub fn loadDouble(self: &mut Self, dst: Xmm, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0xf2, false, false, true, 0x10, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `movsd qword ptr [mem], src`: stores the low double of `src`.
+  pub fn storeDouble(self: &mut Self, mem: Mem, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0xf2, false, false, true, 0x11, @cast<u8>(src), mem);
+    return .Ok(true);
+  }
+  /// `cvtss2sd dst, dword ptr [mem]`: loads a float and widens it to a double.
+  pub fn loadFloat(self: &mut Self, dst: Xmm, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0xf3, false, false, true, 0x5a, @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// `cvtsd2ss dst, src`: rounds the low double of `src` to a float in the low lane of `dst`.
+  pub fn doubleToFloat(self: &mut Self, dst: Xmm, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0xf2, false, false, true, 0x5a, @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `movss dword ptr [mem], src`: stores the low float of `src`.
+  pub fn storeFloat(self: &mut Self, mem: Mem, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0xf3, false, false, true, 0x11, @cast<u8>(src), mem);
+    return .Ok(true);
+  }
+  /// A scalar double operation on two registers, such as `addsd dst, src`.
+  pub fn scalar(self: &mut Self, op: ScalarOp, dst: Xmm, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0xf2, false, false, true, @cast<u8>(op), @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// A scalar double operation whose second operand is read from memory.
+  pub fn scalarLoad(self: &mut Self, op: ScalarOp, dst: Xmm, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0xf2, false, false, true, @cast<u8>(op), @cast<u8>(dst), mem);
+    return .Ok(true);
+  }
+  /// A full-register SSE2 operation on two registers, such as `ucomisd left, right`.
+  pub fn packed(self: &mut Self, op: PackedOp, dst: Xmm, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0x66, false, false, true, @cast<u8>(op), @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `cvtsi2sd dst, src`: converts a signed integer of the given width to a double.
+  pub fn intToDouble(self: &mut Self, width: Width, dst: Xmm, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0xf2, width == Width.W64, false, true, 0x2a, @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `cvttsd2si dst, src`: converts a double to a signed integer, truncating toward zero. A NaN
+  /// or a value out of range gives the minimum integer of the width.
+  pub fn doubleToInt(self: &mut Self, width: Width, dst: Reg, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0xf2, width == Width.W64, false, true, 0x2c, @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `movq dst, src`: copies the 64 bits of a general register into an SSE register unchanged.
+  pub fn bitsToDouble(self: &mut Self, dst: Xmm, src: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0x66, true, false, true, 0x6e, @cast<u8>(dst), @cast<u8>(src));
+    return .Ok(true);
+  }
+  /// `movq dst, src`: copies the low 64 bits of an SSE register into a general register unchanged.
+  pub fn doubleToBits(self: &mut Self, dst: Reg, src: Xmm) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0x66, true, false, true, 0x7e, @cast<u8>(src), @cast<u8>(dst));
+    return .Ok(true);
+  }
+
+  // ---- Control flow ---------------------------------------------------------------------
+
+  /// A new label with no position yet.
+  pub fn label(self: &mut Self) -> Result<Label, AllocError> {
+    try self.labels.push(USIZE_MAX);
+    try self.seqs.push(0);
+    return .Ok(Label { index: self.labels.len() - 1 });
+  }
+  /// Gives `label` the current offset. Binding a label twice traps.
+  pub fn bind(self: &mut Self, label: Label) {
+    if (self.labels.asSlice()[label.index] != USIZE_MAX) die("Assembler.bind: label is already bound");
+    self.labels.asMutSlice()[label.index] = self.code.len();
+    self.seqs.asMutSlice()[label.index] = self.binds;
+    self.binds = self.binds + 1;
+  }
+  /// How many labels have been bound so far. With `offset`, it tells a caller whether
+  /// anything, code or a jump target, came after a point it remembered.
+  pub fn bound(self: &Self) -> usize { return self.binds; }
+  fn reference(self: &mut Self, label: Label) -> Result<bool, AllocError> {
+    return self.referenceOf(label, FIXED);
+  }
+  fn referenceOf(self: &mut Self, label: Label, kind: u8) -> Result<bool, AllocError> {
+    try self.fixups.push(Fixup { offset: self.code.len(), label: label.index, kind: kind, isShort: kind != FIXED, before: 0, target: 0 });
+    self.imm32(0);
+    return .Ok(true);
+  }
+  /// `jmp label`. Emitted with a 32-bit displacement (5 bytes); `finish` shrinks it to the
+  /// 2-byte form when the displacement fits in 8 bits.
+  pub fn jmp(self: &mut Self, label: Label) -> Result<bool, AllocError> {
+    try self.room();
+    self.byte(0xe9);
+    return self.referenceOf(label, JUMP);
+  }
+  /// `jcc label`: jumps when `cond` holds. Emitted with a 32-bit displacement (6 bytes);
+  /// `finish` shrinks it to the 2-byte form when the displacement fits in 8 bits.
+  pub fn jcc(self: &mut Self, cond: Cond, label: Label) -> Result<bool, AllocError> {
+    try self.room();
+    self.byte(0x0f);
+    self.byte(0x80 + @cast<u8>(cond));
+    return self.referenceOf(label, BRANCH);
+  }
+  /// `call label`: calls code in the same assembly.
+  pub fn call(self: &mut Self, label: Label) -> Result<bool, AllocError> {
+    try self.room();
+    self.byte(0xe8);
+    return self.reference(label);
+  }
+  /// `lea dst, [rip + label]`: the address the label has when the code runs.
+  pub fn leaLabel(self: &mut Self, dst: Reg, label: Label) -> Result<bool, AllocError> {
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.head(0, true, false, false, 0x8d, reg, 0, 0);
+    self.byte(((reg & 7) * 8) | 5);
+    return self.reference(label);
+  }
+  /// `op dst, [rip + c]` (64-bit) where c holds `value`: a 64-bit operand with no register
+  /// to hold it. The constant is placed once behind the code.
+  pub fn aluConst(self: &mut Self, op: Alu, dst: Reg, value: u64) -> Result<bool, AllocError> {
+    return self.constForm(@cast<u8>(op) * 8 + 3, dst, value);
+  }
+  /// `test [rip + c], reg` (64-bit) where c holds `value`: the flags of `reg & value`.
+  pub fn testConst(self: &mut Self, reg: Reg, value: u64) -> Result<bool, AllocError> {
+    return self.constForm(0x85, reg, value);
+  }
+  /// The 64-bit instruction opcode with reg and the constant `value` as its memory operand.
+  fn constForm(self: &mut Self, opcode: u8, dst: Reg, value: u64) -> Result<bool, AllocError> {
+    index: usize = 0;
+    while (index < self.constants.len() && self.constants.asSlice()[index] != value) index = index + 1;
+    if (index == self.constants.len()) {
+      fresh := try self.label();
+      try self.constants.push(value);
+      try self.constantLabels.push(fresh);
+    }
+    at := self.constantLabels.asSlice()[index];
+    try self.room();
+    reg := @cast<u8>(dst);
+    self.head(0, true, false, false, opcode, reg, 0, 0);
+    self.byte(((reg & 7) * 8) | 5);
+    return self.reference(at);
+  }
+  /// Places the constants of `aluConst` behind the code, eight-byte aligned.
+  fn placeConstants(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.constants.len() == 0) return .Ok(true);
+    try self.code.reserve(self.constants.len() * 8 + 8);
+    while (self.code.len() % 8 != 0) self.byte(0xcc);
+    index: usize = 0;
+    while (index < self.constants.len()) {
+      label := self.constantLabels.asSlice()[index];
+      value := self.constants.asSlice()[index];
+      self.bind(label);
+      self.imm64(value);
+      index = index + 1;
+    }
+    return .Ok(true);
+  }
+  /// Appends the four bytes of `value`, low byte first: data among the code, addressed with
+  /// `leaLabel`. Not an instruction; nothing may fall through into it.
+  pub fn data32(self: &mut Self, value: u32) -> Result<bool, AllocError> {
+    try self.room();
+    self.imm32(@cast<i32>(value));
+    return .Ok(true);
+  }
+  /// Appends `values` as data32 does each, with one reservation.
+  pub fn data32s(self: &mut Self, values: &[u32]) -> Result<bool, AllocError> {
+    try self.code.reserve(values.len * 4 + 16);
+    i: usize = 0;
+    while (i < values.len) { self.imm32(@cast<i32>(values[i])); i = i + 1; }
+    return .Ok(true);
+  }
+  /// Appends eight bytes among the code that receive the address of `symbol` when linked
+  /// (`RelocationKind.Absolute64`). Not an instruction; nothing may fall through into it.
+  pub fn dataSymbol64(self: &mut Self, symbol: u32) -> Result<bool, AllocError> {
+    try self.room();
+    try self.relocations.push(Relocation { offset: self.code.len(), kind: RelocationKind.Absolute64, symbol: symbol, addend: 0 });
+    self.imm64(0);
+    return .Ok(true);
+  }
+  /// `call symbol` with a 32-bit displacement that `Code.link` fills in. Records a `Relative32`
+  /// relocation, so the symbol must end up within 2 GiB of the code; use `movSymbol` and
+  /// `callReg` when that is not guaranteed.
+  pub fn callSymbol(self: &mut Self, symbol: u32) -> Result<bool, AllocError> {
+    try self.room();
+    self.byte(0xe8);
+    // The displacement is relative to the end of its own 4 bytes.
+    try self.relocations.push(Relocation { offset: self.code.len(), kind: RelocationKind.Relative32, symbol: symbol, addend: -4 });
+    self.imm32(0);
+    return .Ok(true);
+  }
+  /// `jmp symbol`: a jump to an external address, as `callSymbol` calls one.
+  pub fn jmpSymbol(self: &mut Self, symbol: u32) -> Result<bool, AllocError> {
+    try self.room();
+    self.byte(0xe9);
+    try self.relocations.push(Relocation { offset: self.code.len(), kind: RelocationKind.Relative32, symbol: symbol, addend: -4 });
+    self.imm32(0);
+    return .Ok(true);
+  }
+  /// `jmp target`: jumps to the address in a register.
+  pub fn jmpReg(self: &mut Self, target: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, false, false, false, 0xff, 4, @cast<u8>(target));
+    return .Ok(true);
+  }
+  /// `call target`: calls the address in a register.
+  pub fn callReg(self: &mut Self, target: Reg) -> Result<bool, AllocError> {
+    try self.room();
+    self.regForm(0, false, false, false, 0xff, 2, @cast<u8>(target));
+    return .Ok(true);
+  }
+  /// `call qword ptr [mem]`: calls the address stored in memory.
+  pub fn callMem(self: &mut Self, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, false, 0xff, 2, mem);
+    return .Ok(true);
+  }
+  /// `jmp qword ptr [mem]`: jumps to the address stored in memory.
+  pub fn jmpMem(self: &mut Self, mem: Mem) -> Result<bool, AllocError> {
+    try self.room();
+    self.memForm(0, false, false, false, 0xff, 4, mem);
+    return .Ok(true);
+  }
+  /// `ret`: returns to the address on top of the stack.
+  pub fn ret(self: &mut Self) -> Result<bool, AllocError> { try self.room(); self.byte(0xc3); return .Ok(true); }
+  /// `int3`: a breakpoint trap.
+  pub fn int3(self: &mut Self) -> Result<bool, AllocError> { try self.room(); self.byte(0xcc); return .Ok(true); }
+  /// `ud2`: an instruction that is guaranteed to raise an invalid-opcode fault.
+  pub fn ud2(self: &mut Self) -> Result<bool, AllocError> { try self.room(); self.byte(0x0f); self.byte(0x0b); return .Ok(true); }
+  /// `nop`: one byte that does nothing.
+  pub fn nop(self: &mut Self) -> Result<bool, AllocError> { try self.room(); self.byte(0x90); return .Ok(true); }
+
+  /// Resolves every label reference and returns the code with its relocation records.
+  ///
+  /// Every `jmp` and `jcc` whose displacement fits in 8 bits takes its 2-byte form, as an
+  /// assembler's branch relaxation does: all start short, and one that does not reach grows,
+  /// until none changes. Offsets taken with `offset` before `finish` do not account for this.
+  ///
+  /// Fails with `AsmError.UnboundLabel` when an instruction refers to a label that `bind` never
+  /// positioned.
+  pub fn finish(self: Self) -> Result<Code, AsmError> {
+    none := Vec<u32>.new(self.a);
+    return self.finishPlaced(&mut none, 1);
+  }
+  /// `finish`, which also moves the offsets at places[0], places[stride], places[2 * stride],
+  /// ... (each taken with `offset` at an instruction's start) to where those instructions end
+  /// up once the short references shrink.
+  pub fn finishPlaced(self: Self, places: &mut Vec<u32>, stride: usize) -> Result<Code, AsmError> {
+    me := self;
+    try allocated(me.placeConstants());
+    try allocated(outline(me.a, &mut me.code, &mut me.labels, &me.seqs, &mut me.fixups, &mut me.relocations, places, stride, me.hotMark, &me.outStarts, &me.outEnds, &me.outSeqs));
+    _ := try relaxAndCompact(me.a, &mut me.code, &me.labels, &mut me.fixups, &mut me.relocations, places, stride, me.hotMark);
+    return .Ok(Code { bytes: me.code, relocations: me.relocations });
+  }
+  /// `finishPlaced`, also returning hot/cold split metadata (`SplitInfo`) for any `markCold()`
+  /// boundary set during assembly. Every label reference crossing the boundary stays 32-bit and
+  /// is recorded in `split.crossRelocs` for `Code.linkSplit`.
+  pub fn finishPlacedSplit(self: Self, places: &mut Vec<u32>, stride: usize) -> Result<SplitCode, AsmError> {
+    me := self;
+    try allocated(me.placeConstants());
+    try allocated(outline(me.a, &mut me.code, &mut me.labels, &me.seqs, &mut me.fixups, &mut me.relocations, places, stride, me.hotMark, &me.outStarts, &me.outEnds, &me.outSeqs));
+    hotBytes := try relaxAndCompact(me.a, &mut me.code, &me.labels, &mut me.fixups, &mut me.relocations, places, stride, me.hotMark);
+    crossRelocs := Vec<CrossReloc>.new(me.a);
+    if (hotBytes != USIZE_MAX) {
+      fixups := me.fixups.asSlice();
+      labels := me.labels.asSlice();
+      index: usize = 0;
+      while (index < fixups.len) {
+        fixup := fixups[index];
+        if (!fixup.isShort) {
+          field := fixup.offset - fixup.before;
+          movedTarget := movedAt(fixups, fixup.target, labels[fixup.label]);
+          fixupInHot := field < hotBytes;
+          targetInHot := movedTarget < hotBytes;
+          if (fixupInHot != targetInHot) {
+            disp := @cast<i32>(@cast<i64>(movedTarget) - @cast<i64>(field) - 4);
+            try allocated(crossRelocs.push(CrossReloc { at: field, disp: disp, fromHot: fixupInHot }));
+          }
+        }
+        index = index + 1;
+      }
+    }
+    return .Ok(SplitCode { code: Code { bytes: me.code, relocations: me.relocations }, split: SplitInfo { hotBytes: hotBytes, crossRelocs: crossRelocs } });
+  }
+}
+
+impl Code {
+  /// Writes external addresses into the code so that it can run at address `base`.
+  /// `symbols[n]` is the address of the symbol that relocation records call `n`.
+  ///
+  /// Fails with `LinkError` when a record names a symbol outside `symbols`, or when a
+  /// `Relative32` target is more than 2 GiB from the field that refers to it. The records are
+  /// kept, so the same `Code` can be linked again for another address.
+  pub fn link(self: &mut Self, base: usize, symbols: &[usize]) -> Result<bool, LinkError> {
+    index: usize = 0;
+    while (index < self.relocations.len()) {
+      record := self.relocations.asSlice()[index];
+      symbol := @cast<usize>(record.symbol);
+      if (symbol >= symbols.len) return .Err(LinkError { relocation: index, unknownSymbol: true });
+      target := @cast<i64>(symbols[symbol]) + record.addend;
+      if (record.kind == RelocationKind.Absolute64) {
+        bits := @cast<u64>(target);
+        at: usize = 0;
+        while (at < 8) {
+          self.bytes.asMutSlice()[record.offset + at] = @cast<u8>(bits >> @cast<u64>(at * 8));
+          at = at + 1;
+        }
+      } else {
+        field := @cast<i64>(base + record.offset);
+        distance := target - field;
+        if (distance < -2147483648 || distance > 2147483647) return .Err(LinkError { relocation: index, unknownSymbol: false });
+        patch32(&mut self.bytes, record.offset, @cast<i32>(distance));
+      }
+      index = index + 1;
+    }
+    return .Ok(true);
+  }
+  /// Links split code whose hot slice `[0..split.hotBytes)` will run at `hotAddr` and cold
+  /// slice `[split.hotBytes..]` will run at `coldAddr`. Patches both external `relocations`
+  /// and internal hot<->cold `split.crossRelocs` in `self.bytes`.
+  pub fn linkSplit(self: &mut Self, hotAddr: usize, coldAddr: usize, split: &SplitInfo, symbols: &[usize]) -> Result<bool, LinkError> {
+    if (split.hotBytes == USIZE_MAX) return self.link(hotAddr, symbols);
+    hotBytes := split.hotBytes;
+    index: usize = 0;
+    while (index < self.relocations.len()) {
+      record := self.relocations.asSlice()[index];
+      symbol := @cast<usize>(record.symbol);
+      if (symbol >= symbols.len) return .Err(LinkError { relocation: index, unknownSymbol: true });
+      target := @cast<i64>(symbols[symbol]) + record.addend;
+      if (record.kind == RelocationKind.Absolute64) {
+        bits := @cast<u64>(target);
+        at: usize = 0;
+        while (at < 8) {
+          self.bytes.asMutSlice()[record.offset + at] = @cast<u8>(bits >> @cast<u64>(at * 8));
+          at = at + 1;
+        }
+      } else {
+        fieldAddr := (record.offset < hotBytes) ? hotAddr + record.offset : coldAddr + (record.offset - hotBytes);
+        field := @cast<i64>(fieldAddr);
+        distance := target - field;
+        if (distance < -2147483648 || distance > 2147483647) return .Err(LinkError { relocation: index, unknownSymbol: false });
+        patch32(&mut self.bytes, record.offset, @cast<i32>(distance));
+      }
+      index = index + 1;
+    }
+    delta := @cast<i64>(coldAddr) - @cast<i64>(hotAddr + hotBytes);
+    index = 0;
+    while (index < split.crossRelocs.len()) {
+      cr := split.crossRelocs.asSlice()[index];
+      base := @cast<i64>(cr.disp);
+      patched := cr.fromHot ? base + delta : base - delta;
+      if (patched < -2147483648 || patched > 2147483647) return .Err(LinkError { relocation: self.relocations.len(), unknownSymbol: false });
+      patch32(&mut self.bytes, cr.at, @cast<i32>(patched));
+      index = index + 1;
+    }
+    return .Ok(true);
+  }
+}
