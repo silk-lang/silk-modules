@@ -59,5 +59,10 @@ done
 echo "fixtures/net.js ($backend, SilkJS) passed"
 exec 3>&-
 wait "$server" || true
-# Not yet on SilkJS: the dev server (AsyncFunction constructor) and
-# --image (V8 code caches).
+# The launcher's watch mode: a rebuilt bundle restarts the realm.
+(cd ../app && "${VEL:-vel}" build --target app --backend="$backend" -O3 --cfg allocChecks)
+node ../app/watch-test.mjs ../app/.vel-cache/out/app
+echo "watch mode ($backend, SilkJS) passed"
+# Not yet on SilkJS: the @silkui/vite dev server (the realm stops with
+# "Pending promise without scheduled work" after the bootstrap) and --image
+# (V8 code caches).
