@@ -1,8 +1,8 @@
 """Silk UI retained tree, framework and text workloads."""
 import re
 
-from harness import ROOT, Case, Program, Skip
-from suites._ui import silk_program, try_build
+from harness import ROOT, Case, Program, Skip, run_checked
+from suites._ui import silk_program, silk_tree, try_build
 
 TITLE = "Silk UI tree and text"
 ABOUT = ("The FerroUI-style scenarios of Silk's `ui-bench` against [silkui/bench](../../silkui/bench/), "
@@ -26,6 +26,49 @@ SCENARIOS = {
     "stylesheets::Inline.append_row[Rows=1000,Cells=3]": 17,
     "stylesheets::Inline.style_row[Rows=1000,Cells=3]": 116,
     "stylesheets::Inline.theme[Rows=1000,Cells=3,Distinct]": 4,
+    "stylesheets::Inline.idle[Rows=5000]": 2000,
+    "stylesheets::Tailwind.create[Rows=1000]": 3,
+    "stylesheets::Tailwind.idle[Rows=1000]": 2000,
+    "stylesheets::Tailwind.change_class[Rows=1000]": 37,
+    "stylesheets::Tailwind.hover[Rows=1000]": 91,
+    "stylesheets::Tailwind.theme[Rows=1000]": 16,
+    "stylesheets::Tailwind.idle[Rows=5000]": 2000,
+    "stylesheets::Tailwind.theme[Rows=5000]": 3,
+    "stylesheets::RegisteredTailwind.create[Rows=1000]": 3,
+    "stylesheets::RegisteredTailwind.idle[Rows=1000]": 2000,
+    "stylesheets::RegisteredTailwind.change_class[Rows=1000]": 33,
+    "stylesheets::RegisteredTailwind.hover[Rows=1000]": 79,
+    "stylesheets::RegisteredTailwind.theme[Rows=1000]": 17,
+    "stylesheets::RegisteredTailwind.idle[Rows=5000]": 2000,
+    "stylesheets::RegisteredTailwind.theme[Rows=5000]": 3,
+    "stylesheets::Inline.idle[Rows=1000,Cells=3]": 2000,
+    "stylesheets::Tailwind.create[Rows=1000,Cells=3]": 3,
+    "stylesheets::Tailwind.idle[Rows=1000,Cells=3]": 2000,
+    "stylesheets::Tailwind.theme[Rows=1000,Cells=3]": 8,
+    "stylesheets::Tailwind.append_row[Rows=1000,Cells=3]": 20,
+    "stylesheets::Tailwind.style_row[Rows=1000,Cells=3]": 91,
+    "stylesheets::Inline.create[Rows=1000,Cells=3,Distinct]": 3,
+    "stylesheets::Inline.idle[Rows=1000,Cells=3,Distinct]": 2000,
+    "stylesheets::Tailwind.create[Rows=1000,Cells=3,Distinct]": 3,
+    "stylesheets::Tailwind.idle[Rows=1000,Cells=3,Distinct]": 2000,
+    "stylesheets::Tailwind.theme[Rows=1000,Cells=3,Distinct]": 8,
+    "stylesheets::SpaceY.create[Rows=1000,Cells=3]": 3,
+    "stylesheets::SpaceY.idle[Rows=1000,Cells=3]": 2000,
+    "stylesheets::SpaceY.theme[Rows=1000,Cells=3]": 3,
+    "stylesheets::SpaceY.append_row[Rows=1000,Cells=3]": 17,
+    "stylesheets::Owl.create[Rows=1000,Cells=3]": 3,
+    "stylesheets::Owl.idle[Rows=1000,Cells=3]": 2000,
+    "stylesheets::Owl.theme[Rows=1000,Cells=3]": 6,
+    "stylesheets::Owl.append_row[Rows=1000,Cells=3]": 5,
+    "stylesheets::Zebra.create[Rows=1000,Cells=3]": 3,
+    "stylesheets::Zebra.idle[Rows=1000,Cells=3]": 2000,
+    "stylesheets::Zebra.theme[Rows=1000,Cells=3]": 4,
+    "stylesheets::Zebra.append_row[Rows=1000,Cells=3]": 5,
+    "stylesheets::Tailwind.has_class[Rows=1000,Cells=3]": 71,
+    "stylesheets::Tailwind.focus_within[Rows=1000,Cells=3]": 39,
+    "stylesheets::Tailwind.display_class[Rows=1000,Cells=3]": 21,
+    "stylesheets::Tailwind.attribute[Rows=1000,Cells=3]": 110,
+    "stylesheets::Tailwind.custom_property[Rows=1000,Cells=3]": 103,
     "trees::Lifetime.build[Tiles=2000]": 3,
     "trees::Lifetime.attach[Tiles=2000]": 2000,
     "trees::Lifetime.attach_top_down[Tiles=2000]": 3,
@@ -75,10 +118,9 @@ QUICK = ("trees::Lifetime.build[Tiles=2000]", "trees::Lifetime.lay_out[Tiles=200
          "stylesheets::Inline.theme[Rows=1000]")
 # The declarative scenarios measure Loom views on the retained tree; the loom suite runs them.
 LOOM = "declarative::"
-SILK_FAILS = ("showcase::", "Tailwind.", "SpaceY.", "Owl.", "Zebra.")
-SILK_FAIL_REASON = ("the Silk dev.119 release build of ui-bench stops with \"a benchmark failed to run\" "
-                    "on every scenario that adopts a precompiled .sheet fixture (showcase, Tailwind, "
-                    "RegisteredTailwind, SpaceY, Owl, Zebra), so there is no Silk baseline")
+SILK_FAILS = ("showcase::",)
+SILK_FAIL_REASON = ("upstream's fixtures/showcase.sheet predates the compiled-sheet format and the "
+                    "repository has no generator for it, so Silk's ui-bench cannot run it")
 # Silk UI runs style and layout on a work pool unless told not to. Vel is serial.
 SERIAL = {"SILK_UI_SERIAL_ENGINE": "1"}
 LINE = re.compile(r"^(\S.*?) operations (\d+) compute_ns (\d+)$", re.M)
@@ -112,10 +154,23 @@ def stream_parse(out, err):
                                                           "long_us": float(found[5])}
 
 
+def ui_bench(ctx):
+    """Silk's ui-bench, after compiling its stylesheet fixtures again: the checked-in
+    rows/registered/siblings .sheet files predate the compiled format dev.119 reads, which made
+    every stylesheet scenario stop with "a benchmark failed to run"."""
+    modules = silk_tree(ctx) / "silk-ui/modules"
+    stamp = modules / "bench/fixtures/.recompiled"
+    if not stamp.exists():
+        run_checked(["node", "bench/scripts/compile-stylesheet.mjs"], cwd=modules,
+                    what="compile the ui-bench stylesheet fixtures")
+        stamp.write_text("")
+    return silk_program(ctx, "silk-ui/modules/bench", "ui-bench")
+
+
 def scenario_cases(ctx, names):
     """Cases for ui-bench scenarios, or a skip tuple when Silk's ui-bench does not build."""
     cwd = ROOT / "silkui/bench"
-    silk, gap = try_build(lambda: silk_program(ctx, "silk-ui/modules/bench", "ui-bench"), "ui-bench")
+    silk, gap = try_build(lambda: ui_bench(ctx), "ui-bench")
     if gap:
         yield gap
         return
@@ -131,8 +186,7 @@ def scenario_cases(ctx, names):
 def cases(ctx):
     names = QUICK if ctx.quick else tuple(n for n in SCENARIOS if not n.startswith(LOOM))
     yield from scenario_cases(ctx, names)
-    yield ("showcase, Tailwind, RegisteredTailwind, SpaceY, Owl and Zebra (40 scenarios)",
-               SILK_FAIL_REASON)
+    yield ("showcase::animate", SILK_FAIL_REASON)
 
     text, gap = try_build(lambda: silk_program(ctx, "silk-ui/modules/text/tools/bench", "ui-text-bench"),
                           "ui-text-bench")
