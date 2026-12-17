@@ -2,6 +2,8 @@ import './calendar.mjs';
 import { installNative } from '../native.mjs';
 import { PlainDate as PlainDateClass } from './plaindate.mjs';
 import { Duration as DurationClass } from './duration.mjs';
+import { PlainTime as PlainTimeClass } from './plaintime.mjs';
+import { PlainDateTime as PlainDateTimeClass } from './plaindatetime.mjs';
 export { Instant } from './instant.mjs';
 export { PlainDate } from './plaindate.mjs';
 export { PlainDateTime } from './plaindatetime.mjs';
@@ -16,3 +18,7 @@ export { ZonedDateTime } from './zoneddatetime.mjs';
 // Native methods whose results are of another Temporal type are installed
 // here, once every class exists. Ids as in silkjs/temporal/NATIVE.md.
 installNative(PlainDateClass.prototype, { until: 121, since: 122 }, DurationClass.prototype);
+installNative(PlainTimeClass.prototype, { until: 213, since: 214 }, DurationClass.prototype);
+installNative(PlainDateTimeClass.prototype, { until: 321, since: 322 }, DurationClass.prototype);
+installNative(PlainDateTimeClass.prototype, { toPlainDate: 339 }, PlainDateClass.prototype);
+installNative(PlainDateTimeClass.prototype, { toPlainTime: 340 }, PlainTimeClass.prototype);
