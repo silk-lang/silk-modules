@@ -67,6 +67,9 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `@cold` | `[[gnu::cold]]` (the translator writes it) |
 | `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
 
+`import inline_text as TextFlow` with calls `TextFlow.checked(..)`: the slice imports the names
+it uses, so the call is `checked(..)`; the translator drops the alias prefix.
+
 Names that are C keywords or Vel type names cannot be identifiers: `auto`, `float`, `default`,
 `case`, `switch`, `register`, `union`, `owned`, `i2`, `u3` and the like. Add `_`: `auto_()`, `float_`.
 `owned` fails with a bare "unexpected token" at the use.
@@ -94,6 +97,8 @@ Silk passes the allocator as a hidden effect. Vel passes it as an explicit `allo
   `fn f(alloc: AllocRef, a: A) -> Result<T, LayoutError>`.
 - For a method, `alloc` comes right after the receiver: `fn add(self: &mut Self, alloc: AllocRef, ..)`.
 - `run g(x)` becomes `try g(alloc, x)`. `drop run g(x)` becomes `_ := try g(alloc, x);`.
+  In a chain the effect call is the last one: `run t.changes().log(x)` becomes
+  `try t.changes().log(alloc, x)`.
 - A function that returned `()` returns `Result<Unit, LayoutError>` and ends with `return .Ok({});`.
 - An effect function that does not allocate but can fail keeps no `alloc` and returns `Result`.
 - `List<T>` (`list.vel`) is a port of the Silk list. Growing methods take `alloc`
@@ -126,7 +131,8 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 ## 6. Lifetimes and borrows
 
-- `'_` does not exist. Leave the lifetime out: `TextContext` instead of `TextContext<'_, '_>`.
+- `'_` does not exist. Leave the lifetime out: `TextContext` instead of `TextContext<'_, '_>`,
+  `BoxTree<S>` instead of `BoxTree<'_, S>` (the translator does both).
 - Named lifetimes keep their Silk form: `struct Pass<'pass, 'source>`.
 - `f(self, self.x)` is a two-phase borrow, which Vel rejects (V0071). Read the value first:
   `x := self.x; f(self, x);`. The same holds for `self.list.grow(alloc, self.next())`.
