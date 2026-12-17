@@ -81,12 +81,47 @@ every class exists, with that type's prototype as capture 1.
   without running script (1 ISO, 2 other calendar, 0 not handled).
 - `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
 - `temporalDate`, `temporalDigits`: ISO text formatting.
+- **Options.** `temporalReadOptions(vm, options, &mut TemporalOptions)` reads
+  every option key (`TEMPORAL_OPTION_KEYS`) only when no read can run script:
+  `undefined`, or an ordinary non-proxy object whose option keys are own data
+  properties or absent, with a null prototype or an `%Object.prototype%` that
+  has none of the keys. It returns false otherwise, before anything
+  observable; decline then. Parse with `temporalOptionUnit`,
+  `temporalOptionMode`, `temporalOptionIncrement`, `temporalOptionDigits` and
+  `temporalOptionChoice`. They return the value, `timeOps.NONE` when absent, or
+  `TEMPORAL_OPTION_INVALID` for anything the polyfill must convert or reject
+  (decline on that too). Because the read is unobservable, read options
+  before a duration bag even where the spec reads them after it.
+  `temporalCleanRead(vm, bag, keys, out)` is the same check for any property
+  bag (`with`, `from`, `toPlainDate` arguments).
+- `temporal_time.vel` (`timeOps`): unit codes 0 year ... 9 nanosecond (slot
+  order), rounding modes 0 ceil ... 8 halfEven, `roundToIncrement` on i64,
+  and time-of-day split/join in nanoseconds.
+- `temporalDifferenceSettings`: GetDifferenceSettings for a unit range.
+- `temporalStringPrecision`: the toString precision options.
+- `temporalTimeArgument`, `temporalDateTimeArgument`, `temporalYearMonthArgument`,
+  `temporalMonthDayArgument`: read an argument of that type, or a plain ISO
+  string of it, without running script.
+- `temporalNewTime`, `temporalNewDateTime`, `temporalNewBranded` (YearMonth,
+  MonthDay) create objects.
 
 ## Done so far
 
 - PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
   options, `equals`, `until`/`since` with default options, `compare`, and
   `from` for PlainDate values and plain `YYYY-MM-DD` strings. ISO calendar only.
+- PlainTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
+  `equals`, `round`, `until`, `since`, `compare`, `from`, with options.
+- PlainDateTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
+  `withPlainTime`, `equals`, `round`, `until`/`since` (rounding only when
+  largestUnit is day or smaller), `toPlainDate`, `toPlainTime`, `compare`, `from`.
+- PlainYearMonth: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
+  `equals`, `until`/`since` without rounding, `toPlainDate`, `compare`, `from`.
+- PlainMonthDay: every getter, `toString`, `toJSON`, `with` (without `year`),
+  `equals`, `toPlainDate`, `from` (bags without `year`).
+- Arguments: Temporal objects, plain ISO strings without offset, `Z`, time
+  zone or annotations, and property bags that `temporalCleanRead` accepts.
+  ISO calendar only. Everything else falls back to the polyfill.
 
 ## Checks
 

@@ -14,6 +14,7 @@ import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
 import { GetSlot, TIME } from './slots.mjs';
+import { installNative } from '../native.mjs';
 
 export class PlainTime {
   constructor(isoHour = 0, isoMinute = 0, isoSecond = 0, isoMillisecond = 0, isoMicrosecond = 0, isoNanosecond = 0) {
@@ -161,3 +162,12 @@ export class PlainTime {
 }
 
 MakeIntrinsicClass(PlainTime, 'Temporal.PlainTime');
+installNative(
+  PlainTime.prototype,
+  {
+    hour: 200, minute: 201, second: 202, millisecond: 203, microsecond: 204, nanosecond: 205,
+    toString: 206, toJSON: 207, add: 208, subtract: 209, with: 210, equals: 211, round: 212
+  },
+  PlainTime.prototype
+);
+installNative(PlainTime, { compare: 290, from: 291 }, PlainTime.prototype);
