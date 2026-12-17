@@ -1,0 +1,349 @@
+//! Silk counterpart of svg/gpu/bench/main.vel. Usage: svg-gpu-bench MANIFEST FONTS ITERATIONS.
+//! Each manifest line is `path<TAB>width<TAB>height<TAB>time`, where a negative time renders
+//! statically. For every input it prints the lowering counts and the mean nanoseconds of
+//! lowering into a scene and of lowering, submitting and waiting for the GPU.
+import svg_render.lib { RenderOptions, RenderError, DisplayList }
+import svg_render.lib as renderer
+import svg_render.native_environment { NativeHost, NativeHostError }
+import svg_core.url { Url, UrlError }
+import svg_core.resources { Resolver, ResourceError, ProcessingMode, Limits as ResourceLimits }
+import svg_core.resources_native { FileSystem as NativeFileSystem }
+import svg_raster.lower { PixmapCanvas }
+import svg_raster.lower
+import svg_gpu.scene as svgGpu
+import gpu_scene.scene { Scene }
+import gpu_scene.renderer { SceneRenderer, FORMAT }
+import webgpu.runtime { Instance, RequestAdapterOptions, Device, GpuError }
+import webgpu.runtime as runtime
+import webgpu.resources as gpu
+import webgpu.resources { Queue }
+import webgpu.descriptors { DeviceDescriptor, TextureDescriptor, TextureViewDescriptor, Extent3D }
+import webgpu_sys.generated_webgpu as flags
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.io.writer_native { StderrWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { Path, FileSystem, FileError }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.time.mark { Mark }
+import silk.num.u8
+import silk.num.u32
+import silk.num.f64
+import silk.num.usize
+
+fn nanos(start: &Mark, end: &Mark) -> i64 {
+  return (end.*.seconds() - start.*.seconds()) * 1000000000
+    + u32.toI64(end.*.subsecondNanoseconds())
+    - u32.toI64(start.*.subsecondNanoseconds())
+}
+
+fn extent(width: u32, height: u32) -> Extent3D {
+  let mut size = Extent3D.default()
+  size.setWidth(width)
+  size.setHeight(height)
+  size.setDepthOrArrayLayers(1)
+  return size
+}
+
+fn fontFile(name: &[u8]) -> bool {
+  return name.length > 4 && name[name.length - 4] == 46 && name[name.length - 3] == 116
+    && name[name.length - 2] == 116
+    && name[name.length - 1] == 102
+}
+
+fn before(left: &[u8], right: &[u8]) -> bool {
+  let mut index: usize = 0
+  while index < left.length && index < right.length {
+    if left[index] != right[index] {
+      return left[index] < right[index]
+    }
+    index = index + 1
+  }
+  return left.length < right.length
+}
+
+effect fn addFonts(host: &mut NativeHost, directory: &Path) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run FileSystem.listDirectory(directory)
+  let listed = entries.asSlice()
+  let mut order = List<usize>.make()
+  let mut index: usize = 0
+  while index < listed.length {
+    if listed[index].kind.code != 1 && fontFile(Path.rawBytes(&listed[index].path)) {
+      let mut at = order.length()
+      run order.append(index)
+      let slots = order.asMutSlice()
+      while at > 0
+        && before(Path.rawBytes(&listed[index].path), Path.rawBytes(&listed[slots[at - 1]].path)) {
+        slots[at] = slots[at - 1]
+        slots[at - 1] = index
+        at = at - 1
+      }
+    }
+    index = index + 1
+  }
+  index = 0
+  while index < order.length() {
+    let data = run FileSystem.readFile(&listed[order.asSlice()[index]].path)
+    drop run host.fonts.add(move data)
+    index = index + 1
+  }
+}
+
+// The fields of one manifest line.
+struct Line {
+  path: usize,
+  pathEnd: usize,
+  width: u32,
+  height: u32,
+  time: f64,
+  next: usize,
+}
+
+fn field(text: &[u8], start: usize) -> usize {
+  let mut i = start
+  while i < text.length && text[i] != 9 && text[i] != 10 {
+    i = i + 1
+  }
+  return i
+}
+
+fn number(text: &[u8], start: usize, end: usize) -> f64 {
+  let mut value: f64 = 0.0
+  let mut sign: f64 = 1.0
+  let mut scale: f64 = 0.0
+  let mut i = start
+  while i < end {
+    let c = text[i]
+    if c == 45 {
+      sign = -1.0
+    } else if c == 46 {
+      scale = 1.0
+    } else if c >= 48 && c <= 57 {
+      value = value * 10.0 + u8.toF64(c - 48)
+      if scale > 0.0 {
+        scale = scale * 10.0
+      }
+    }
+    i = i + 1
+  }
+  if scale > 0.0 {
+    value = value / scale
+  }
+  return sign * value
+}
+
+fn parseLine(text: &[u8], start: usize) -> Line {
+  let a = field(text, start)
+  let b = field(text, a + 1)
+  let c = field(text, b + 1)
+  let d = field(text, c + 1)
+  return Line {
+    path: start,
+    pathEnd: a,
+    width: f64.toU32(number(text, a + 1, b)),
+    height: f64.toU32(number(text, b + 1, c)),
+    time: number(text, c + 1, d),
+    next: d + 1,
+  }
+}
+
+struct Sample {
+  fallbacks: usize,
+  whole: bool,
+  masks: usize,
+  lowerNs: i64,
+  gpuNs: i64,
+}
+
+effect fn measure(
+  device: &Device,
+  queue: &Queue,
+  sceneRenderer: &mut SceneRenderer,
+  list: &DisplayList,
+  iterations: u32,
+) -> Sample
+  ! RenderError | GpuError | OutOfMemoryError
+  ? &mut Allocator | &mut MonotonicClock {
+  let mut model = run PixmapCanvas.make(list.width, list.height)
+  let lowering = run lower.lower(list, &mut model)
+  drop model.finish()
+  let mut descriptor = TextureDescriptor.default().withLabel(b"svg target")
+  descriptor.setSize(extent(list.width, list.height))
+  descriptor.setFormat(FORMAT)
+  descriptor.setDimension(flags.WGPUTextureDimension_2D)
+  descriptor.setMipLevelCount(1)
+  descriptor.setSampleCount(1)
+  descriptor.setUsage(flags.WGPUTextureUsage_RenderAttachment | flags.WGPUTextureUsage_CopySrc)
+  let texture = run gpu.createTexture(device, &descriptor)
+  let view = run texture.createView(&TextureViewDescriptor.default())
+
+  // One untimed round warms pipelines and allocations.
+  drop run svgGpu.render(&mut sceneRenderer.*, device, queue, list, &view)
+  run runtime.onSubmittedWorkDone(device, queue)
+  let start = run MonotonicClock.now()
+  let mut i: u32 = 0
+  while i < iterations {
+    let mut scene = Scene.make(list.width, list.height)
+    drop run svgGpu.record(list, &mut scene)
+    i = i + 1
+  }
+  let middle = run MonotonicClock.now()
+  i = 0
+  while i < iterations {
+    drop run svgGpu.render(&mut sceneRenderer.*, device, queue, list, &view)
+    run runtime.onSubmittedWorkDone(device, queue)
+    i = i + 1
+  }
+  let end = run MonotonicClock.now()
+  return Sample {
+    fallbacks: lowering.fallbacks,
+    whole: lowering.whole,
+    masks: lowering.masks,
+    lowerNs: nanos(&start, &middle) / u32.toI64(iterations),
+    gpuNs: nanos(&middle, &end) / u32.toI64(iterations),
+  }
+}
+
+effect fn document(
+  device: &Device,
+  queue: &Queue,
+  sceneRenderer: &mut SceneRenderer,
+  host: &NativeHost,
+  path: &Path,
+  line: &Line,
+  iterations: u32,
+) -> ()
+  ! RenderError | GpuError | FileError | UrlError | ResourceError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let data = run FileSystem.readFile(path)
+  let address = run Url.fromFilePath(Path.rawBytes(path))
+  let parent = run Path.parent(path)
+  let directory = match &parent {
+    Option<Path>.Some { value } => Path.rawBytes(&value)
+    _ => {
+      fail RenderError.InvalidRoot
+    }
+  }
+  let mut resolver = run NativeFileSystem.make(directory, ResourceLimits.defaults())
+  let mut environment = host.environment(&address)
+  let mut options = RenderOptions.make()
+  options.width = line.width
+  options.height = line.height
+  if line.time >= 0.0 {
+    environment.structure.policy.mode = ProcessingMode.Animated
+    options.time = line.time
+  }
+  let start = run MonotonicClock.now()
+  let tree = run renderer.parse(Bytes.asSlice(&data), &options, &environment)
+    |> Effect.provideMut<Resolver>(&mut resolver)
+  let list = run renderer.record(move tree)
+  let recorded = run MonotonicClock.now()
+  let sample = run measure(device, queue, &mut sceneRenderer.*, &list, iterations)
+  StderrWriter.print(
+    "{} {} {} {} {} {} {:?}\n",
+    &(
+      usize.toU32(sample.fallbacks),
+      sample.whole,
+      usize.toU32(sample.masks),
+      nanos(&start, &recorded),
+      sample.lowerNs,
+      sample.gpuNs,
+      Path.rawBytes(path),
+    ),
+  )
+}
+
+effect fn skipped<E>(error: E) -> () {
+  drop error
+  StderrWriter.print("failed\n", &())
+}
+
+effect fn program() -> i32
+  ! RenderError | GpuError | FileError | HostInputError | NativeHostError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator | &mut MonotonicClock {
+  let count = run HostInput.argumentCount()
+  if count != 4 {
+    StderrWriter.print("usage: svg-gpu-bench MANIFEST FONTS ITERATIONS\n", &())
+    return 2
+  }
+  let manifestArgument = match move run HostInput.argument(1) {
+    Option<Bytes>.Some { value } => move value
+    _ => {
+      return 2
+    }
+  }
+  let fontsArgument = match move run HostInput.argument(2) {
+    Option<Bytes>.Some { value } => move value
+    _ => {
+      return 2
+    }
+  }
+  let countArgument = match move run HostInput.argument(3) {
+    Option<Bytes>.Some { value } => move value
+    _ => {
+      return 2
+    }
+  }
+  let countText = Bytes.asSlice(&countArgument)
+  let iterations = f64.toU32(number(countText, 0, countText.length))
+  if iterations == 0 {
+    return 2
+  }
+  let mut files = run MachineFileSystem.make()
+  let manifestPath = run Path.fromBytes(Bytes.asSlice(&manifestArgument))
+  let manifest = run FileSystem.readFile(&manifestPath) |> Effect.provideMut<FileSystem>(&mut files)
+  let mut host = run NativeHost.make(300.0, 150.0)
+  let fonts = run Path.fromBytes(Bytes.asSlice(&fontsArgument))
+  run addFonts(&mut host, &fonts) |> Effect.provideMut<FileSystem>(&mut files)
+  let instance = run Instance.create()
+  let adapter = run instance.requestAdapter(&RequestAdapterOptions.default())
+  let device = run adapter.requestDevice(
+    &DeviceDescriptor.default().withRequiredFeatures(SceneRenderer.requiredFeatures(&adapter)),
+  )
+  let queue = run gpu.getQueue(&device)
+  let mut sceneRenderer = run SceneRenderer.make(&device)
+  let text = Bytes.asSlice(&manifest)
+  let mut at: usize = 0
+  while at < text.length {
+    let line = parseLine(text, at)
+    at = line.next
+    if line.pathEnd <= line.path {
+      continue
+    }
+    let mut raw = List<u8>.make()
+    let mut k = line.path
+    while k < line.pathEnd {
+      run raw.append(text[k])
+      k = k + 1
+    }
+    let path = run Path.fromBytes(raw.asSlice())
+    run Effect.catchAll(
+      document(&device, &queue, &mut sceneRenderer, &host, &path, &line, iterations),
+      skipped,
+    )
+      |> Effect.provideMut<FileSystem>(&mut files)
+  }
+  return 0
+}
+
+effect fn failed<E>(error: E) -> i32 {
+  drop error
+  StderrWriter.print("svg-gpu-bench: setup failed\n", &())
+  return 2
+}
+
+pub effect fn main() -> i32
+  ? &mut HostInput {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut clock = OsMonotonicClock.make()
+  return run Effect.catchAll(program(), failed)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+}
