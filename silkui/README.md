@@ -55,6 +55,8 @@ Image and icon resources live in `Roots` too (`silkui.resource_table`). `defineI
 
 Rich inputs: `Roots.setRichText(id, value, marks, atoms)` makes an input rich, as `SetRichText` does, and `Format` and `InsertAtom` mutations edit it. While a rich input has focus, text input and editing keys go to its `RichEditor`; the runtime still queues the key records and keeps default actions for keys the editor leaves alone. Changes queue `Input` and `SelectionChange` records whose `detail` holds the typing marks; read the marks and atoms from `richEditor`, and lay it out with `rich_layout`. `DefineMark` and `DefineAtom` styling stays with the host's `rich_layout` styles.
 
+Geometry subscriptions: `Roots.subscribeGeometry(ids)` replaces the subscribed set, as `SubscribeGeometry` does, and `geometrySnapshot(root, scratch, out)` reports each subscribed node of that root after its frame (bounds, and an input's revision and selection) with the root's focus and frame number.
+
 Uniform lists seek without per-row storage. The first changed measurement builds a Fenwick tree. Prefix queries, seeking and updates then take logarithmic time. `measure` takes the box height excluding the gap. `remap` preserves measurements and the scroll anchor across count changes using common row IDs. Revisions and width changes discard measurements. The [benchmark](bench.vel) validates and times uniform and measured seeks over 65,536 rows.
 
 ## Editing
