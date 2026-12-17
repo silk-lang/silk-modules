@@ -32,7 +32,9 @@ The service implements every interface that upstream does: Accessible, Action, A
 
 ## Performance
 
-The bench target times one label change in a window of 10,001 nodes, median of 15 runs, with `-O3`. The consumer update alone takes about 1.9 ms. A full adapter update takes about 4.0 ms on both backends, which is two consumer updates plus event collection for the changed nodes. Silk's adapter takes about 1 us for the same change, because its consumer update is incremental. The adapter's own work grows with the number of changed nodes. The remaining cost is the consumer update, which visits the whole tree and runs twice per update because of the shadow tree. An incremental consumer update would bring both down together.
+The bench target times one label change in a window of 10,001 nodes, median of 15 runs, with `-O3`. The consumer update alone takes about 0.3 us. A full adapter update, including event collection, takes about 1.2 us with the LLVM backend and about 2 us with the direct backend. Silk's adapter takes about 1.1 us for the same change. With 100,001 nodes the adapter update takes about 1.8 us, so the cost follows the size of the change, not the size of the tree.
+
+Both consumer trees update incrementally, so keeping the shadow tree costs a second update of the changed nodes and a copy of the update. Upstream does the same: its consumer keeps the state before the update and copies the changed nodes into it afterwards.
 
 ## Verification
 
