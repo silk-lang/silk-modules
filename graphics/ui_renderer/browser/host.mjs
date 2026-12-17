@@ -152,16 +152,27 @@ class Renderer {
             const [x,y,right,bottom] = child.subarray(96,100);
             if (!(right>x && bottom>y)) continue;
             const source = pages[first];
-            let back=source, extra=params[29] ? pages[params[90]] : source;
+            let back=source, extra=params[29] ? pages[params[90]] : source, top=source, data=child.subarray(0,60);
             if (params[0]===0) {
               pass.end();
+              if (params[29] && params[3]) {
+                // The composite reads the blurred backdrop where a blit reads the mask, so keep
+                // the layer inside its mask first, as the native renderer does.
+                const cut=new Float32Array(60),c=new Uint32Array(cut.buffer);
+                c[0]=1; c[29]=1;
+                top=target();
+                const p=begin(top);
+                draw(p,7,{0:storage(cut,true),1:source.view,2:source.view,3:extra.view});
+                p.end();
+                data=data.slice(); new Uint32Array(data.buffer)[29]=0;
+              }
               back=target();
               encoder.copyTextureToTexture({texture:output.texture},{texture:back.texture},size);
               if (params[3]) extra=blur(back,child[92],true);
               pass=begin(output,true);
             }
             pass.setScissorRect(x,y,right-x,bottom-y);
-            draw(pass,params[0]===0?7:6,{0:storage(child.subarray(0,60),true),1:back.view,2:source.view,3:extra.view});
+            draw(pass,params[0]===0?7:6,{0:storage(data,true),1:back.view,2:top.view,3:extra.view});
             pass.setScissorRect(0,0,width,height);
           } else {
             const bindings={0:globals,1:streams[k],9:streams[9]};
