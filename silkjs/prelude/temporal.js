@@ -6140,7 +6140,8 @@
       monthsInYear: 117,
       inLeapYear: 118,
       era: 119,
-      eraYear: 120
+      eraYear: 120,
+      with: 123
     },
     PlainDate.prototype
   );
