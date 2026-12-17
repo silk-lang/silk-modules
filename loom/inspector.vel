@@ -20,7 +20,7 @@ import loom.event_log { EventLog, LOG_LIMIT }
 import silkui.event { EventKind, MOD_CONTROL, MOD_SHIFT, MOD_ALT, MOD_META }
 import loom.synth
 import loom.audit { Sample, Report }
-import loom.tree { Failure, allocated, delivered }
+import loom.tree { Failure, allocated, delivered, declared }
 import loom.inspect { SilkUi }
 import silkui { Tree, NodeKind, Role, Key, NONE }
 import silkui.runtime as backend { Input, Point, Button }
@@ -35,8 +35,10 @@ import std.time { Instant }
 import loom.frame_capture { capture }
 import ui_inspect_live.describe { describe, DescribeOptions }
 import silkui.paint { Paint }
-import loom.inspector_timeline { Timeline }
+import loom.inspector_timeline { Timeline, Frame as TimelineFrame }
 import std.io
+import loom.inspect_panel { PanelHost, ProgramPanel }
+import loom.runtime { Runtime }
 
 pub const TOPICS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256;
 pub const COMMANDS: str = "[\"hello\",\"subscribe\",\"unsubscribe\",\"query\",\"wait\",\"tree\",\"snapshot\",\"screenshot\",\"inspect\",\"stats\",\"frames\",\"performance\",\"audit\",\"events\",\"roots\",\"pick\",\"click\",\"hover\",\"pointer\",\"scroll\",\"key\",\"press\",\"type\",\"highlight\",\"pickMode\",\"setStyle\",\"resetStyles\",\"edits\",\"comment\",\"resolve\",\"viewEvents\",\"silk-ui.program\",\"silk-ui.messages\",\"silk-ui.model\",\"silk-ui.restore\",\"silk-ui.save\"]";
@@ -70,6 +72,69 @@ pub fn geometry(tree: &Tree, width: f32, height: f32, scale: f32, frame: u64,
   try out.coordinate("width", width);
   try out.coordinate("height", height);
   return out.coordinate("scale", scale);
+}
+
+// `stats` in upstream's order and names (ui-inspect server): frame
+// geometry, then this engine's counts under the style, layout, paint and
+// work headings. Counts are this engine's own work.
+pub fn engineStats(tree: &Tree, width: f32, height: f32, scale: f32, frame: u64, last: TimelineFrame,
+    renders: u64, restyles: u64, out: &mut Reply) -> Result<bool, AllocError> {
+  count: u64 = 0;
+  boxes: u64 = 0;
+  for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+    count++;
+    if let .Some(b) = tree.bounds(id) { if (b.width > 0 && b.height > 0) boxes++; }
+  }
+  try out.coordinate("width", width);
+  try out.coordinate("height", height);
+  try out.coordinate("scale", scale);
+  try out.integer("frame", frame);
+  try out.integer("nodes", count);
+  try out.integer("fragments", boxes);
+  try out.boolean("layoutSkipped", last.layoutSkipped);
+  try out.integer("styledNodes", 0);
+  try out.key("style");
+  try out.bytes.pushStr("{\"calls\":");
+  try out.bytes.pushU64(renders);
+  try out.integer("passes", renders);
+  try out.integer("fullPasses", renders == 0 ? 0 : 1);
+  try out.integer("rootRestyles", 0);
+  try out.integer("resolves", restyles);
+  try out.integer("matches", 0);
+  try out.integer("cacheHits", 0);
+  try out.integer("twins", 0);
+  try out.bytes.pushStr(",\"fullCauses\":{}}");
+  l := tree.lastLayout;
+  try out.key("layout");
+  try out.bytes.pushStr("{\"passes\":");
+  try out.bytes.pushU64(last.layoutPasses);
+  try out.integer("fullLayouts", @cast<u64>(l.laidOut));
+  try out.integer("sizeProbes", @cast<u64>(l.measured));
+  try out.integer("cacheHits", @cast<u64>(l.reused));
+  try out.integer("reusedLayouts", @cast<u64>(l.patches));
+  try out.bytes.push(125);
+  try out.integer("replayedSubtrees", last.replayed);
+  try out.integer("repaintedSubtrees", last.repainted);
+  try out.integer("replayedOperations", 0);
+  try out.integer("paintedFragments", last.fragments);
+  try out.integer("glyphs", last.glyphs);
+  try out.integer("primitives", last.primitives);
+  // Work since the view was made, nonzero counts only, as upstream's census.
+  w := &tree.work;
+  names: [8]str = { "frames", "style.resolves", "layout.passes", "layout.local", "layout.full-layouts", "layout.reused-layouts", "layout.patches", "layout.size-probes" };
+  values: [8]u64 = { frame, restyles, w.passes, w.local, w.laidOut, w.reused, w.patches, w.measured };
+  try out.bytes.pushStr(",\"work\":{");
+  any := false;
+  for (i: usize = 0; i < 8; i++) {
+    if (values[i] == 0) continue;
+    if (any) try out.bytes.push(44);
+    try quote(&mut out.bytes, names[i]);
+    try out.bytes.push(58);
+    try out.bytes.pushU64(values[i]);
+    any = true;
+  }
+  try out.bytes.push(125);
+  return .Ok(true);
 }
 
 pub fn rootsWithPanel(tree: &Tree, root: u32, panel: u32, out: &mut Reply) -> Result<bool, AllocError> {
@@ -432,6 +497,37 @@ pub fn designEdits(design: &Design, tree: &Tree, id: u32, out: &mut ByteBuf, end
   return .Ok(true);
 }
 
+
+// Lays the open inspector edits over a declarative view's node styles, state
+// by state, and restyles: fonts and text measurement follow, as upstream's
+// overrides do.
+pub fn overrideDeclared<M>(a: AllocRef, design: &Design, ui: &mut Ui<M>, tree: &mut Tree, hover: u32) -> Result<bool, Failure> {
+  _ := try allocated<bool>(ui.clearOverrides());
+  css := ByteBuf.new(a);
+  rows := design.changes.asSlice();
+  for (i: usize = 0; i < rows.len; i++) {
+    item := &rows[i];
+    if (item.resolved || item.name.isEmpty() || !item.target.valid(tree)) continue;
+    id := item.target.id;
+    seen := false;
+    for (j: usize = 0; j < i; j++) {
+      other := &rows[j];
+      if (!other.resolved && !other.name.isEmpty() && other.target.id == id && other.target.valid(tree)) seen = true;
+    }
+    if (seen) continue;
+    ends: [6]usize = {};
+    _ := try allocated<bool>(designEdits(design, tree, id, &mut css, &mut ends));
+    from: usize = 0;
+    for (state: usize = 0; state < 5; state++) {
+      if (ends[state] > from) {
+        _ := try allocated<bool>(ui.addOverride(id, @cast<u32>(state), css.asStr()[from..ends[state]]));
+      }
+      from = ends[state];
+    }
+  }
+  _ := try declared<usize>(ui.restyle(tree, hover));
+  return .Ok(true);
+}
 
 // States in which an open edit of node `id` replaces the view's block.
 pub fn designReplacing(design: &Design, tree: &Tree, id: u32) -> [6]bool {
@@ -898,6 +994,30 @@ pub fn waitFor(targets: Targets, tree: &Tree, doc: &JsonDoc, hover: u32,
   return out.finish();
 }
 
+// Clicks a client sent on its Program panel's nodes (`viewEvents`). A
+// click that asks to return to a step stages that step's model.
+pub fn richEvents<A, M>(ext: &mut SilkUi<A, M>, view: &mut Vec<PanelHost>, doc: &JsonDoc, rt: &Runtime<A, M>) -> Result<u64, Failure> {
+  topic := match doc.getStr(doc.root(), "topic") { .Some(t) => t, .None => "" };
+  if (!ext.panelOpen || view.len() == 0 || topic != "silk-ui.view.program") return .Ok(0);
+  events := match doc.get(doc.root(), "events") { .Some(v) => v, .None => { return .Ok(0); } };
+  count: u64 = 0;
+  for (i: usize = 0; i < doc.arrayLen(events); i++) {
+    item := match doc.arrayGet(events, i) { .Some(v) => v, .None => { continue; } };
+    if (match doc.getStr(item, "kind") { .Some(v) => v != "click", .None => true }) continue;
+    target := match doc.getU64(item, "target") { .Some(v) => v, .None => { continue; } };
+    asked := try view.asMutSlice()[0].click(@cast<u32>(target));
+    count++;
+    if (asked != 0) {
+      match rt.journal() {
+        .Some(j) => { _ := try allocated<bool>(ext.wantStep(j, asked)); },
+        .None => {},
+      };
+    }
+  }
+  return .Ok(count);
+}
+
+
 pub owned struct Client<A, M> {
   pub id: u64,
   pub extension: SilkUi<A, M>,
@@ -907,6 +1027,8 @@ pub owned struct Client<A, M> {
   pub nextEvent: u64,
   pub held: u32,
   pub waiting: Vec<Waiting>,
+  // The Program panel this client has open (richPanel), 0 or 1 of them.
+  pub view: Vec<PanelHost>,
 }
 
 pub owned struct Inspector<A, M> {
@@ -929,13 +1051,19 @@ pub owned struct Inspector<A, M> {
   windowMs: f32,
   gpuMs: f32,
   layouts: usize,
+  // Render the Program panel as upstream does (loom/inspect_panel.vel)
+  // instead of the summary lines; `log` is what it shows, synced from the
+  // runtime's journal unless `logFixed` (a harness filled it).
+  pub richPanel: bool,
+  pub log: ProgramPanel,
+  pub logFixed: bool,
 }
 
 impl<A, M> Inspector<A, M> {
   pub fn make(a: AllocRef, restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>) -> Self {
     s: Self = { .server = Server.make(a), .design = Design.make(a), .a = a, .line = ByteBuf.new(a), .buffer = ByteBuf.new(a),
       .out = Reply.make(a), .clients = Vec<Client<A, M>>.new(a), .restore = restore, .timeline = Timeline.make(a),
-      .born = Instant.now().ns };
+      .born = Instant.now().ns, .log = ProgramPanel.make(a) };
     return s;
   }
 
@@ -955,7 +1083,14 @@ impl<A, M> Inspector<A, M> {
   fn recordFrame(self: &mut Self, tree: &Tree) -> Result<bool, AllocError> {
     passes := @cast<u64>(tree.layouts - self.layouts);
     self.layouts = tree.layouts;
-    self.timeline.record({ .frame = self.frame, .nodes = @cast<u64>(tree.nodeCount()), .layoutPasses = passes, .layoutSkipped = passes == 0 });
+    // A laid-out frame paints a fragment per box with an area.
+    fragments: u64 = 0;
+    if (passes != 0) {
+      for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+        if let .Some(b) = tree.bounds(id) { if (b.width > 0 && b.height > 0) fragments++; }
+      }
+    }
+    self.timeline.record({ .frame = self.frame, .nodes = @cast<u64>(tree.nodeCount()), .layoutPasses = passes, .layoutSkipped = passes == 0, .fragments = fragments });
     if let .None = self.timeline.startup { self.timeline.startup = .Some({ self.windowMs, self.gpuMs, Self.msSince(self.born) }); }
     line := ByteBuf.new(self.a);
     if (try self.timeline.settle(&mut line) && !line.isEmpty()) io.eprint(line.asStr());
@@ -964,7 +1099,7 @@ impl<A, M> Inspector<A, M> {
 
   pub fn index(self: &mut Self, id: u64) -> Result<usize, Failure> {
     for (i: usize = 0; i < self.clients.len(); i++) if (self.clients.asSlice()[i].id == id) return .Ok(i);
-    item: Client<A, M> = { .id = id, .waiting = Vec<Waiting>.new(self.a), .extension = SilkUi<A, M>.make(self.a, self.restore) };
+    item: Client<A, M> = { .id = id, .waiting = Vec<Waiting>.new(self.a), .extension = SilkUi<A, M>.make(self.a, self.restore), .view = Vec<PanelHost>.new(self.a) };
     try allocated<bool>(self.clients.push(item));
     return .Ok(self.clients.len() - 1);
   }
@@ -979,11 +1114,12 @@ impl<A, M> Inspector<A, M> {
     peer.session.request(doc, TOPICS);
     mask := peer.session.topics;
     if ((old & protocol.TOPIC_EVENTS) == 0) self.clients.asMutSlice()[k].nextEvent = 0;
-    ext := &mut self.clients.asMutSlice()[k].extension;
+    client := &mut self.clients.asMutSlice()[k];
+    ext := &mut client.extension;
     ext.allowFiles = self.allowFiles;
     ext.subscribed = (mask & TOPIC_MESSAGE) != 0;
     ext.openPanel((mask & TOPIC_PROGRAM) != 0);
-    if ((old & TOPIC_TREE) == 0) peer.revision = 0;
+    // As upstream Changes: a resubscription publishes the tree only when it changed since.
     rt := &host.driver.runtime;
     if (cmd == "hello" || text.startsWith(cmd, "silk-ui.")) {
       try allocated<bool>(ext.serve(rt, self.line.asStr(), &mut self.buffer));
@@ -1007,6 +1143,11 @@ impl<A, M> Inspector<A, M> {
         try allocated<bool>(rootsWithPanel(tree, host.id, self.panel, out));
         try allocated<bool>(self.design.highlights(tree, "highlight", out));
       }
+    } else if (cmd == "viewEvents" && self.richPanel) {
+      queued := try richEvents<A, M>(ext, &mut client.view, doc, rt);
+      try allocated<bool>(out.integer("queued", queued));
+      try allocated<bool>(out.finish());
+      return .Ok(queued != 0);
     } else if (cmd == "viewEvents") {
       queued := try allocated<u64>(ext.panelEvents(rt, doc));
       try allocated<bool>(out.integer("queued", queued));
@@ -1021,7 +1162,10 @@ impl<A, M> Inspector<A, M> {
       if (host.driver.declarative) changed = try allocated<bool>(targetEditDeclared<M>(self.a, self.targets, &mut self.design, &host.driver.ui, tree, host.id, doc, cmd, out));
       else changed = try allocated<bool>(targetEdit(self.targets, &mut self.design, tree, doc, cmd, out));
       hover := host.runtime.hovered(tree);
-      if (self.design.seq != before && !(try allocated<bool>(self.design.layout(tree,
+      if (self.design.seq != before && host.driver.declarative) {
+        _ := try overrideDeclared<M>(self.a, &self.design, &mut host.driver.ui, tree, hover);
+        _ := try host.driver.frame(tree, scratch, host.width, host.height);
+      } else if (self.design.seq != before && !(try allocated<bool>(self.design.layout(tree,
           hover, scratch, host.width, host.height)))) return .Err(.Layout);
       return .Ok(changed);
     } else if (cmd == "roots") {
@@ -1035,9 +1179,9 @@ impl<A, M> Inspector<A, M> {
       try allocated<bool>(self.timeline.performance(doc, out));
       return .Ok(false);
     } else if (cmd == "stats") {
-      try allocated<bool>(geometry(tree, host.width, host.height, host.scale, self.frame, out));
-      try allocated<bool>(out.integer("layouts", tree.layouts));
-      try allocated<bool>(out.integer("renders", host.driver.renders));
+      restyles: u64 = host.driver.declarative ? host.driver.ui.restyles() : 0;
+      try allocated<bool>(engineStats(tree, host.width, host.height, host.scale, self.frame, self.timeline.last(),
+        host.driver.renders, restyles, out));
     } else if (cmd == "inspect" && host.driver.declarative) {
       try allocated<bool>(inspectDeclared<M>(self.a, self.targets, &self.design, &host.driver.ui, tree, doc, host.runtime.hovered(tree), out));
       return .Ok(false);
@@ -1190,6 +1334,7 @@ impl<A, M> Inspector<A, M> {
   pub fn afterFrame(self: &mut Self, host: &Host<A, M>, tree: &Tree, treeChanged: bool) -> Result<bool, Failure> {
     self.frame++;
     try allocated<bool>(self.recordFrame(tree));
+    if (self.richPanel && !self.logFixed) { _ := try allocated<bool>(self.log.sync<A, M>(&host.driver.runtime)); }
     if (treeChanged || self.revision == 0) self.revision++;
     for (i: usize = 0; i < self.clients.len(); i++) {
       c := &mut self.clients.asMutSlice()[i];
@@ -1248,7 +1393,15 @@ impl<A, M> Inspector<A, M> {
       if (try allocated<bool>(c.extension.topic(&host.driver.runtime, &mut self.buffer))) {
         match p.channel.send(self.buffer.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
       }
-      if (try allocated<bool>(c.extension.panelAt(&host.driver.runtime, self.frame, &mut self.buffer))) {
+      if (self.richPanel) {
+        if (!c.extension.panelOpen) { c.view.clear(); }
+        else {
+          if (c.view.len() == 0) { try allocated<bool>(c.view.push(try PanelHost.make(self.a))); }
+          if (try c.view.asMutSlice()[0].turn(&self.log, self.frame, &mut self.buffer)) {
+            match p.channel.send(self.buffer.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
+          }
+        }
+      } else if (try allocated<bool>(c.extension.panelAt(&host.driver.runtime, self.frame, &mut self.buffer))) {
         match p.channel.send(self.buffer.asStr()) { .Ok(_) => {}, .Err(_) => { p.channel.close(); continue; } };
       }
       match p.channel.flush() { .Ok(_) => {}, .Err(_) => { p.channel.close(); } };
