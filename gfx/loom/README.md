@@ -187,3 +187,20 @@ virtual lists, resource events and worker shutdown.
 
 The launcher adapts the hybrid controls, viewer and spatial card.
 The original visual and throughput baselines have not been established.
+
+## Hosted Loom planes
+
+`UiPlaneSpec.loom(width,height,widthWorld,heightWorld,factory)` puts a
+live Loom component on a keyed world plane, as Silk's
+`UiPlaneSpec.loom` with `HostedUi.component` does. Build the factory
+with `HostedUiFactory.component<State,Msg>(description)`, where the
+description holds the initial state, the program, the tree view, the
+route and the paint functions. The typed host keeps one
+`HostedUiManager` entry per plane key. It mounts the component the
+first time the plane appears, keeps it across rebuilds, remounts it
+when the component type changes and closes it when the plane goes away
+or the host unmounts. Pointer input reaches the component through the
+plane's pick coordinates. The host keeps rendering while a hosted root
+wants frames. See `SpatialUiScene` in the
+[typed examples](examples/api_examples.vel) and the phase 5 checks in
+[the tests](tests/phase5_tests.vel).

@@ -9,6 +9,8 @@ export class EngineHost {
   image:Uint8Array
   feature:string
   hit:Uint32Array
+  counts:Uint32Array
+  outline:Float32Array
   layers:Array<{key:string,matrix:Float32Array}>
   table:Map<unknown,string>
   device: GPUDevice

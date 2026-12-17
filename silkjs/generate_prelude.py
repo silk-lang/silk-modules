@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-NAMES = ['iterator', 'temporal']
+NAMES = ['iterator', 'disposable', 'temporal', 'binary']
 
 
 def literal(line):
