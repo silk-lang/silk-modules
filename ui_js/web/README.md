@@ -22,7 +22,7 @@ node ui_js/web/browser-tests.cjs /tmp/ui-js-web.wasm
 
 ### Vel CSS and Vite applications
 
-Run [the UI package build](../packages/) first to produce the VCS1 compiler and bundles. The stylesheet checks exercise validation, insertion, replacement, removal, sibling selectors and compaction of retained guest strings. The browser checks load Vite's output directly and exercise plain, React, Foldkit and text showcase apps. React and text showcase use the emitted `app.vcs` alongside `app.js`.
+Run [the UI package build](../packages/) first to produce the VCS1 compiler and bundles. The stylesheet checks exercise validation, insertion, replacement, removal, sibling selectors and compaction of retained guest strings. The browser checks load Vite's output directly and exercise plain, React, Foldkit and text showcase apps. React and text showcase use the emitted `app.vcs` alongside `app.js`. A React counter built with the original plugin alone loads its SILKCSS `app.sheet`. Pass the npm workspace as the second argument of `stylesheet-tests.mjs` to also compare a rule compiled by the upstream compiler.
 
 ```sh
 node ui_js/web/stylesheet-tests.mjs /tmp/ui-js-web.wasm
@@ -59,14 +59,14 @@ const host = await runJsApp({
 });
 ```
 
-For bundled apps pass `styles: '/app.vcs'` in the options to load the compiled sheet. `host.ui.styleSheet(action, id, bytes)` accepts VCS1 bytes or base64. Actions 0, 1, 2 and 3 validate, add, update and remove a sheet. The original SILKCSS format is unsupported. WebGPU contexts normally draw to a browser canvas. On software adapters that cannot share a texture with Canvas 2D, pass `gpuReadback: true` to render to a device texture and stage the last completed RGBA8 or BGRA8 picture. Readback permits a single outstanding mapping and can lag a frame.
+For bundled apps pass `styles: '/app.vcs'` in the options to load the compiled sheet. `host.ui.styleSheet(action, id, bytes)` accepts VCS1 bytes or base64. Actions 0, 1, 2 and 3 validate, add, update and remove a sheet. Sheets from the original Silk compiler (SILKCSS, such as the `app.sheet` the upstream plugin writes) convert to VCS1 inside the guest first. WebGPU contexts normally draw to a browser canvas. On software adapters that cannot share a texture with Canvas 2D, pass `gpuReadback: true` to render to a device texture and stage the last completed RGBA8 or BGRA8 picture. Readback permits a single outstanding mapping and can lag a frame.
 
 Give the container a definite width and height. The host sizes its canvas for the device pixel ratio. Use one application per page since core installs global APIs. `host.close()` detaches the host's input listeners and cancels its pending frame. Applications own any timers or callbacks that they schedule.
 
 ## Scope
 
 - Supports create, mount, reparent, destroy, text, inline and state styles, focus, pointer capture, wheel scrolling, listener masks, basic keyboard input, browser image decoding, static SVG icon resources and canvas contexts. Raw calls use the upstream opcodes in `browser/wire.mjs`. Unsupported opcodes fail explicitly. A malformed batch can apply earlier valid records. Discard that instance after failure.
-- `host.setCSS(text)` and root adopted sheets send uncompiled CSS through extension opcode 39. The guest matches ancestor paths with element, id, class, language, interaction state and up to eight other attributes per node. It computes sibling groups only when a selector needs them. Up to 64 compiled sheets of 1 MiB each are supported, subject to the overall page limit. Layout uses the Vel cascade. The renderer uses a subset of paint properties. Precompiled Silk sheets, full CSSOM selector parity, keyframes, virtual list requests, rich editor operations, dynamic SVG and browser accessibility mirroring are open.
+- `host.setCSS(text)` and root adopted sheets send uncompiled CSS through extension opcode 39. The guest matches ancestor paths with element, id, class, language, interaction state and up to eight other attributes per node. It computes sibling groups only when a selector needs them. Up to 64 compiled sheets of 1 MiB each are supported, subject to the overall page limit. Layout uses the Vel cascade. The renderer uses a subset of paint properties. Full CSSOM selector parity, keyframes, virtual list requests, rich editor operations, dynamic SVG and browser accessibility mirroring are open.
 - Text uses browser measurement with a sans-serif fallback and single-line placement. Full shaping, wrapping, IME composition, complex selections, transforms, advanced clipping and synchronization with browser GPU presentation remain open. The browser provides its own clipboard and timers.
 - Up to 4,095 live nodes, 128 ancestors per CSS path and 128 cascade entries per node. A 2 MiB page holds live guest strings and new mutations. On pressure the guest copies live strings to a second page and releases the previous page. Destroyed node slots are reused. Oversized batches raise an error instead of overwriting live strings.
 

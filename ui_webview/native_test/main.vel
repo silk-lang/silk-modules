@@ -1,0 +1,267 @@
+// Adapted from silk-ui/modules/webview/tests/native/src/main.silk.
+// Drives the native web view backend in a real window (WebKit on macOS). A data: page loads and
+// reports its title, the view sits where `place` puts it and follows a resize, the agent snapshot
+// has refs, and ClickElement and FillElement change the page through real input. Needs a
+// logged-in desktop session. Exit code 0 when every check passed. Build and run with check.py.
+import ui_webview { BridgeWebViews, ViewFrame, WebViewHost, WebViewEvent, WebViewOptions, WebViewError,
+  Placement, Rect }
+import platform_window_bridge { BridgePlatform, raw }
+import window { WindowOptions, Event, Size }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.system { SystemAllocator }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { findStr }
+import std.io
+
+const VIEW: u32 = 1;
+const MARGIN: f32 = 20;
+const TOP: f32 = 48;
+// A page with a button that retitles it and a text field.
+const PAGE: str = "data:text/html,%3C!doctype%20html%3E%3Ctitle%3ESilk%20smoke%3C/title%3E%3Cbody%20style=%22margin:0%22%3E%3Cbutton%20onclick=%22document.title='clicked'%22%3EPress%3C/button%3E%3Cinput%20id=%22name%22%20aria-label=%22Name%22%3E%3Cscript%3Econsole.log('page%20ready')%3C/script%3E%3C/body%3E";
+
+// What arrived from the web view, latest values.
+owned struct Seen {
+  created: bool, closed: bool, title: ByteBuf, loaded: bool, console: ByteBuf, snapshot: ByteBuf,
+  snapshots: u32, actionOk: u32, actionFailed: u32, script: ByteBuf, scriptOk: bool, scripts: u32,
+  screenshotWidth: u32, screenshotBytes: usize, unsupported: ByteBuf, resizedWidth: f64, resizes: u32,
+}
+enum Until { Titled, Clicked, Snapshotted, Acted, Answered, Screenshotted, Resized, Closed, Never }
+
+fn done(seen: &Seen,until: Until) -> bool {
+  return match until {
+    .Titled => seen.title.asStr() == "Silk smoke" && seen.loaded,
+    .Clicked => seen.title.asStr() == "clicked",
+    .Snapshotted => seen.snapshots > 0,
+    .Acted => seen.actionOk + seen.actionFailed > 0,
+    .Answered => seen.scripts > 0,
+    .Screenshotted => seen.screenshotWidth > 0,
+    .Resized => seen.resizes > 0,
+    .Closed => seen.closed,
+    .Never => false,
+  };
+}
+
+struct Checks { failed: u32 }
+fn check(checks: &mut Checks,ok: bool,what: str) {
+  io.eprint(ok ? "ok    " : "FAIL  ");
+  io.eprintln(what);
+  if (!ok) checks.failed++;
+}
+
+// The node's placement for a content area of `size`: inset, below a pretend toolbar.
+fn placementFor(width: f64,height: f64) -> Placement {
+  bounds: Rect = { MARGIN,TOP,@cast<f32>(width)-MARGIN,@cast<f32>(height)-MARGIN };
+  p: Placement = { bounds,bounds,true,2 };
+  return p;
+}
+fn near(a: f32,b: f32) -> bool { return (a > b ? a-b : b-a) < 0.5; }
+fn sameFrame(frame: Option<ViewFrame>,p: Placement) -> bool {
+  return match frame {
+    .Some(v) => v.visible && near(v.bounds.xMin,p.bounds.xMin) && near(v.bounds.yMin,p.bounds.yMin) &&
+      near(v.bounds.xMax,p.bounds.xMax) && near(v.bounds.yMax,p.bounds.yMax),
+    .None => false,
+  };
+}
+
+// The `[ref=...]` on the first outline line containing `needle`, or empty.
+fn refOn<'a>(outline: str<'a>,needle: str) -> str<'a> {
+  start: usize = 0;
+  while (start < outline.len) {
+    end := match findStr(outline,"\n",start) { .Some(i) => i, .None => outline.len };
+    line := outline[start..end];
+    if let .Some(_) = findStr(line,needle,0) {
+      if let .Some(at) = findStr(line,"[ref=",0) {
+        if let .Some(close) = findStr(line,"]",at+5) { return line[at+5..close]; }
+      }
+    }
+    start = end+1;
+  }
+  return "";
+}
+
+fn set(out: &mut ByteBuf,value: &ByteBuf) -> Result<bool,AllocError> {
+  out.truncate(0);
+  return out.pushStr(value.asStr());
+}
+
+// Pumps the window and the web view for up to `seconds`, or until `until` says the wait is over.
+fn pump(a: AllocRef,platform: &mut BridgePlatform,views: &mut BridgeWebViews,seen: &mut Seen,seconds: f64,until: Until) -> Result<bool,AllocError> {
+  waited: f64 = 0;
+  events := Vec<WebViewEvent>.new(a);
+  while (waited < seconds) {
+    match try platform.nextEvent(0.02) {
+      .Some(event) => {
+        if let .Resized(_,size,_) = event {
+          seen.resizedWidth = size.width;
+          seen.resizes++;
+          // What an app does after each tree frame: put the view on its node.
+          views.place(VIEW,placementFor(size.width,size.height));
+        }
+      },
+      .None => { waited += 0.02; },
+    }
+    try views.takeEvents(&mut events);
+    for (i: usize = 0; i < events.len(); i++) {
+      match &events.asSlice()[i].kind {
+        .Created => { seen.created = true; },
+        .Closed => { seen.closed = true; },
+        .TitleChanged(title) => {
+          try set(&mut seen.title,title);
+          io.eprint("info  title ");
+          io.eprintln(title.asStr());
+        },
+        .LoadFinished(_,ok,error,_) => {
+          if (*ok) seen.loaded = true;
+          else { io.eprint("info  load failed: "); io.eprintln(error.asStr()); }
+        },
+        .Console(_,message) => { try set(&mut seen.console,message); },
+        .Snapshot(_,text) => { try set(&mut seen.snapshot,text); seen.snapshots++; },
+        .ActionResult(_,ok,error) => {
+          if (*ok) seen.actionOk++;
+          else { seen.actionFailed++; io.eprint("info  action failed: "); io.eprintln(error.asStr()); }
+        },
+        .ScriptResult(_,ok,value) => { try set(&mut seen.script,value); seen.scriptOk = *ok; seen.scripts++; },
+        .Screenshot(_,width,_,pixels) => { seen.screenshotWidth = *width; seen.screenshotBytes = pixels.len(); },
+        .Unsupported(_,command) => { try set(&mut seen.unsupported,command); },
+        _ => {},
+      }
+    }
+    events.clear();
+    if (done(seen,until)) return .Ok(true);
+  }
+  return .Ok(false);
+}
+
+fn memory(r: Result<bool,AllocError>) -> Result<bool,WebViewError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+// Evaluates `script` until its JSON value is `expected` or about `seconds` pass: input reaches
+// the page asynchronously.
+fn waitForValue(a: AllocRef,platform: &mut BridgePlatform,views: &mut BridgeWebViews,seen: &mut Seen,script: str,expected: str,seconds: f64) -> Result<bool,WebViewError> {
+  limit := @cast<u32>(seconds/0.1);
+  for (tries: u32 = 0; tries < limit; tries++) {
+    seen.scripts = 0;
+    try views.send(VIEW,.Evaluate(100+tries,script));
+    try memory(pump(a,platform,views,seen,1,.Answered));
+    if (seen.scriptOk && seen.script.asStr() == expected) return .Ok(true);
+    try memory(pump(a,platform,views,seen,0.1,.Never));
+  }
+  io.eprint("info  ");
+  io.eprint(script);
+  io.eprint(" is ");
+  io.eprintln(seen.script.asStr());
+  return .Ok(false);
+}
+
+fn smoke(a: AllocRef,checks: &mut Checks) -> Result<bool,WebViewError> {
+  platform := match BridgePlatform.start(a) { .Ok(p) => p, .Err(_) => { return .Err(.Unsupported); } };
+  static if (Target.os == TargetOs.Darwin) {
+    io.eprintln(unsafe { raw.silk_macos_test_uses_fiber() } != 0 ? "info  AppKit runs on its own stack" : "info  AppKit runs on the caller's stack");
+  }
+  window := match platform.openWindow(WindowOptions.make("platform-webview smoke test",640,480)) {
+    .Ok(w) => w, .Err(_) => { return .Err(.CreationFailed); },
+  };
+  platform.focus(window);
+
+  views := BridgeWebViews.make(a);
+  seen: Seen = { .title = ByteBuf.new(a), .console = ByteBuf.new(a), .snapshot = ByteBuf.new(a),
+    .script = ByteBuf.new(a), .unsupported = ByteBuf.new(a) };
+  try views.open(VIEW,WebViewOptions.make(window,PAGE));
+  size := platform.contentSize(window);
+  first := placementFor(size.width,size.height);
+  views.place(VIEW,first);
+
+  try memory(pump(a,&mut platform,&mut views,&mut seen,60,.Titled));
+  check(checks,seen.created,"Created");
+  check(checks,seen.loaded,"the data: page loads");
+  check(checks,seen.title.asStr() == "Silk smoke","TitleChanged has the page title");
+  check(checks,sameFrame(views.frame(VIEW),first),"the view sits on its placement");
+  try memory(pump(a,&mut platform,&mut views,&mut seen,0.5,.Never));
+  check(checks,seen.console.asStr() == "page ready","console.log reaches Console");
+
+  try views.send(VIEW,.Evaluate(1,"6 * 7"));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,5,.Answered));
+  check(checks,seen.scriptOk && seen.script.asStr() == "42","Evaluate answers with JSON");
+  seen.scripts = 0;
+  try views.send(VIEW,.Evaluate(2,"new Promise(done => setTimeout(() => done({ a: [1, 'b'] }), 10))"));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,5,.Answered));
+  check(checks,seen.scriptOk && seen.script.asStr() == "{\"a\":[1,\"b\"]}","Evaluate awaits a promise");
+
+  try views.send(VIEW,.Snapshot(3));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,5,.Snapshotted));
+  io.eprintln("info  snapshot:");
+  io.eprintln(seen.snapshot.asStr());
+  outline := match ByteBuf.fromStr(a,seen.snapshot.asStr()) { .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory); } };
+  button := refOn(outline.asStr(),"button \"Press\"");
+  field := refOn(outline.asStr(),"textbox \"Name\"");
+  check(checks,button.len != 0 && field.len != 0,"the snapshot has refs for the button and the field");
+
+  try views.send(VIEW,.ClickElement(4,button));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,5,.Acted));
+  check(checks,seen.actionOk == 1,"ClickElement answers ok");
+  try memory(pump(a,&mut platform,&mut views,&mut seen,3,.Clicked));
+  check(checks,seen.title.asStr() == "clicked","ClickElement clicks the button (its handler ran)");
+
+  seen.actionOk = 0;
+  seen.actionFailed = 0;
+  try views.send(VIEW,.FillElement(5,field,"hello"));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,5,.Acted));
+  check(checks,seen.actionOk == 1,"FillElement answers ok");
+  filled := try waitForValue(a,&mut platform,&mut views,&mut seen,"document.getElementById('name').value","\"hello\"",3);
+  check(checks,filled,"FillElement types into the field");
+
+  seen.actionOk = 0;
+  seen.actionFailed = 0;
+  try views.send(VIEW,.ClickElement(6,"x); alert(1"));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,2,.Acted));
+  check(checks,seen.actionFailed == 1,"a malformed ref is refused");
+
+  try views.send(VIEW,.Screenshot(7));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,5,.Screenshotted));
+  check(checks,seen.screenshotWidth >= 600 && seen.screenshotBytes != 0,"Screenshot has the view's device pixels");
+
+  // Web Inspector on macOS: an inspectable view opens it rather than reporting Unsupported.
+  try views.send(VIEW,.OpenDevTools);
+  try memory(pump(a,&mut platform,&mut views,&mut seen,1,.Never));
+  check(checks,seen.unsupported.len() == 0,"OpenDevTools opens the developer tools");
+
+  seen.resizes = 0;
+  static if (Target.os == TargetOs.Darwin) {
+    unsafe { raw.silk_macos_test_set_frame_size(window,800,600); }
+  } else {
+    next: Size = { 800,600 };
+    platform.setContentSize(window,next);
+  }
+  try memory(pump(a,&mut platform,&mut views,&mut seen,2,.Resized));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,0.2,.Never));
+  check(checks,seen.resizedWidth == 800,"the window resized");
+  check(checks,sameFrame(views.frame(VIEW),placementFor(800,600)),"after a resize the view follows its placement");
+
+  scrolled: Rect = { MARGIN,TOP-100,780,580 };
+  clip: Rect = { MARGIN,TOP,780,580 };
+  moved: Placement = { scrolled,clip,true,2 };
+  views.place(VIEW,moved);
+  check(checks,match views.frame(VIEW) { .Some(v) => near(v.bounds.yMin,TOP-100) && v.visible, .None => false },
+    "a scrolled placement keeps the page under its clip");
+  views.place(VIEW,Placement.hidden());
+  check(checks,match views.frame(VIEW) { .Some(v) => !v.visible, .None => false },"a hidden placement hides the view");
+
+  try memory(views.close(VIEW));
+  try memory(pump(a,&mut platform,&mut views,&mut seen,2,.Closed));
+  check(checks,seen.closed && match views.frame(VIEW) { .Some(_) => false, .None => true },"Closed");
+  platform.closeWindow(window);
+  return .Ok(true);
+}
+
+fn main() -> i32 {
+  sys := SystemAllocator.new();
+  checks: Checks = { 0 };
+  if let .Err(_) = smoke(AllocRef.from(&mut sys),&mut checks) {
+    io.eprintln("FAIL  the platform did not start, or a window or view was refused");
+    return 2;
+  }
+  return checks.failed != 0 ? 1 : 0;
+}

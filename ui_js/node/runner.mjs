@@ -1,12 +1,16 @@
 import { registerHooks } from 'node:module';
-import { watchFile, existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
 import { pathToFileURL,fileURLToPath } from 'node:url';
 import { install, frame, snapshot, testId } from './bridge.mjs';
 import { installWebViews } from './webviews.mjs';
 
-const [entry,...args] = process.argv.slice(2);
-const url = pathToFileURL(entry).href;
-process.argv.splice(1,2,fileURLToPath(url));
+let [entry,...args] = process.argv.slice(2);
+// `--dev <port>` takes the application from the @silkui/vite dev server.
+const devPort = entry==='--dev' ? Number(args.shift()) : undefined;
+if (devPort!==undefined && !(devPort>0 && devPort<65536)) throw new TypeError('--dev needs a port');
+const url = devPort===undefined ? pathToFileURL(entry).href : undefined;
+if (url) process.argv.splice(1,2,fileURLToPath(url));
+else process.argv.splice(2,2);
 if (process.env.SILK_UI_HEADLESS && !args.includes('--headless') && !args.includes('--verify'))
   args.push('--headless',process.env.SILK_UI_HEADLESS);
 if (args.includes('--require-image') && !args.includes('--image'))
@@ -48,9 +52,13 @@ if (!args.includes('--npm-core')) __ui.defineModule('@silkui/core',readFileSync(
 desktop?.install();
 // Reserve a separate ID for the build-time sheet. The core assigns
 // nonnegative IDs to live sheets created by application code.
-const sidecar=new URL(url);
-if (sidecar.pathname.endsWith('.js')) {
-  sidecar.pathname=sidecar.pathname.slice(0,-3)+'.vcs';
+const sidecar=new URL(url ?? 'file:///');
+if (url && sidecar.pathname.endsWith('.js')) {
+  // The Vel plugin writes app.vcs. The original @silkui/vite plugin writes
+  // app.sheet (SILKCSS), which the host converts once.
+  const base=sidecar.pathname.slice(0,-3);
+  sidecar.pathname=base+'.vcs';
+  if (!existsSync(sidecar)) sidecar.pathname=base.slice(0,base.lastIndexOf('/')+1)+'app.sheet';
   if (existsSync(sidecar)) __ui.styleSheet(1,-1,readFileSync(sidecar));
 }
 // Read the stamp before importing the bundle. A completed rebuild
@@ -58,14 +66,18 @@ if (sidecar.pathname.endsWith('.js')) {
 if (args.includes('--watch')) {
   const stamp=entry+'.stamp';
   const version=readFileSync(stamp,'utf8');
-  watchFile(stamp,{interval:200},()=>{
+  // Poll as upstream does, every 200 ms. This needs no fs.watchFile.
+  setInterval(()=>{
     if (existsSync(stamp) && readFileSync(stamp,'utf8')!==version) process.exit(75);
-  });
+  },200);
 }
 // A failing entry must be visible to the command line.
 process.removeListener('uncaughtException', __ui.report);
 if (args.includes('--port')) process.env.SILK_TEST_PORT=args[args.indexOf('--port')+1];
-if (args.includes('--image')) {
+if (devPort!==undefined) {
+  const { connect } = await import('./dev.mjs');
+  await connect(devPort);
+} else if (args.includes('--image')) {
   const { entryImage } = await import('./image.mjs');
   await entryImage(url,args.includes('--require-image'));
 } else await import(url);
@@ -80,13 +92,16 @@ if (args.includes('--headless')) {
     if (!op) throw new Error("Unknown headless command " + line);
     const text = value.startsWith('"') ? JSON.parse(value) : value;
     if (op==='wait --text') {
+      // A development server compiles modules on demand, so allow it longer.
+      const limit=performance.now()+(devPort===undefined ? 1000 : 30000);
       let i=0;
       while (!snapshot().rows.some(row=>row[1]===text)) {
-        if (++i>=60) throw new Error("Missing UI text "+text);
+        if (++i>=60 && performance.now()>limit) throw new Error("Missing UI text "+text);
         await new Promise(resolve=>setTimeout(resolve,16));
         frame();
       }
       console.log(text);
+      if (process.env.SILK_UI_HEADLESS_IDS) console.log('#'+snapshot().rows.find(row=>row[1]===text)[0]);
     } else {
       const id=op==='click --test-id' ? testId(text) : snapshot().rows.find(row=>row[1]===text)?.[0];
       if (id===undefined) throw new Error('Missing click target '+text);

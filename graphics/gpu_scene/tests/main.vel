@@ -1,4 +1,8 @@
 import record
+import vector
+import bench
+import std.env
+import std.text
 import gpu_scene as gpu { FilterRenderer, FilterImage, BlurPlan, SceneRenderer, Scene, Coverage, Gradient, ImagePattern, Stop }
 import modules { graphics, compression }
 import std.mem { AllocRef,makeSystemAllocator }
@@ -28,6 +32,8 @@ struct Check<'a> {
   pos: usize,
   index: usize,
   failures: usize,
+  cpuDiffers: usize,
+  recordingDiffers: usize,
   buffer: Handle,
 }
 
@@ -40,13 +46,18 @@ impl<'a> Check<'a> {
   }
 
   fn compare(self: &mut Self, g: &mut Device, texture: Handle, name: str, tolerance: i32) -> Result<bool,GpuError> {
+    expected := self.next();
+    return self.against(g,texture,name,tolerance,expected);
+  }
+
+  fn against(self: &mut Self, g: &mut Device, texture: Handle, name: str, tolerance: i32,
+      expected: &[u8]) -> Result<bool,GpuError> {
     try g.begin();
     try g.copyTexture(texture,self.buffer,0);
     try g.submit();
     out: [49152]u8 = {};
     try g.readBuffer(self.buffer,0,out);
     try g.checkErrors();
-    expected := self.next();
     if (expected.len != SIZE) return .Err(.InvalidRange);
     info: Info = { name,self.index,0,0 };
     for (i: usize = 0; i < SIZE; i++) {
@@ -65,6 +76,12 @@ impl<'a> Check<'a> {
     self.index++;
     return .Ok(info.maximum <= tolerance);
   }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false;
+  return true;
 }
 
 fn fixtureChecks(i: usize, pixels: &[u8]) -> bool {
@@ -104,6 +121,41 @@ fn scenes(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
     try renderer.render(g,&native,view,BG);
     c.pos = offset;
     try c.compare(g,texture,names[i],budgets[i]);
+    // The upstream test proper: paths, strokes, coverage and paints from Vel,
+    // drawn by the CPU fill and by the GPU, with the upstream tolerances.
+    canvas := try vector.build(c.alloc,i);
+    cpu: [49152]u8 = {};
+    words := canvas.cpu.asSlice();
+    for (k: usize = 0; k < words.len; k++) {
+      cpu[k*4] = @cast<u8>(words[k]>>24);
+      cpu[k*4+1] = @cast<u8>(words[k]>>16);
+      cpu[k*4+2] = @cast<u8>(words[k]>>8);
+      cpu[k*4+3] = @cast<u8>(words[k]);
+    }
+    silk := c.ref[offset+4..c.pos];
+    // Byte equality with Silk for the CPU pixels and all five scene streams,
+    // including the dashed curve strokes of the first scene.
+    stroke: Info = { names[i],i,0,0 };
+    for (k: usize = 0; k < SIZE; k++) {
+      d := @cast<i32>(cpu[k])-@cast<i32>(silk[k]);
+      if (d < 0) d = -d;
+      if (d != 0) stroke.count++;
+      if (d > stroke.maximum) stroke.maximum = d;
+    }
+    v := &canvas.scene;
+    exact := same(v.runs(),runs) && same(v.alphas(),alphas);
+    if (stroke.count != 0 || !exact) {
+      msg := ByteBuf.new(c.alloc);
+      match fmt.formatToBuf(&mut msg,"{name}: Vel CPU differs from Silk CPU in {count} channels, max {maximum}",&stroke) {
+        .Ok(_) => { io.println(msg.asStr()); }, .Err(_) => { return .Err(.Allocation); }
+      }
+      c.cpuDiffers++;
+    }
+    if (!exact || !same(v.paints(),paints) || !same(v.ramps(),ramps) || !same(v.commands(),ops))
+      c.recordingDiffers++;
+    if (!fixtureChecks(i,cpu)) return .Err(.InvalidState);
+    try renderer.render(g,v,view,BG);
+    try c.against(g,texture,names[i],budgets[i],cpu);
     if (i == 3) {
       mark := g.mark();
       try renderer.render(g,&scene,view,BG);
@@ -130,8 +182,12 @@ fn filters(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
   out := try FilterImage.make(g,WIDTH,HEIGHT);
   spare := try FilterImage.make(g,WIDTH,HEIGHT);
   scratch := try FilterImage.make(g,WIDTH,HEIGHT);
-  try a.write(g,c.next());
-  try b.write(g,c.next());
+  // The Vel rasterizer builds the same source graphics as Silk.
+  first := try vector.filterSource(c.alloc,0.0,0xdc3c1effu32);
+  second := try vector.filterSource(c.alloc,10.0,0x5a14a0ffu32);
+  if (!same(first.data(),c.next()) || !same(second.data(),c.next())) return .Err(.InvalidState);
+  try a.writePixmap(g,&first);
+  try b.writePixmap(g,&second);
   r: graphics.Region = {9,7,117,90};
   try g.begin();
   try f.flood(g,&out,0x1e8cdcc8u32,180,r);
@@ -173,7 +229,15 @@ fn filters(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
     v := try BlurPlan.make(sigma[i+1]);
     try g.begin();
     try f.gaussianBlur(g,&out,&a,&scratch,&h,&v,r);
+    start := c.pos;
     try finish(c,&mut f,g,&out,"feGaussianBlur",0);
+    // The CPU filter's plans drive the same passes.
+    ph := match graphics.BlurPlan.make(sigma[i]) { .Some(v) => v, .None => { return .Err(.InvalidRange); } };
+    pv := match graphics.BlurPlan.make(sigma[i+1]) { .Some(v) => v, .None => { return .Err(.InvalidRange); } };
+    c.pos = start;
+    try g.begin();
+    try f.gaussianBlurPlanned(g,&out,&a,&scratch,&ph,&pv,r);
+    try finish(c,&mut f,g,&out,"feGaussianBlur with CPU plans",0);
   }
   radii: [6]u32 = {1,1,3,0,2,5};
   for (i: usize = 0; i < 6; i += 2) {
@@ -209,14 +273,28 @@ fn filters(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
   try finish(c,&mut f,g,&out,"feDisplacementMap color",0);
   try g.begin();
   try f.displacementMap(g,&out,&b,&a,23.5,graphics.Channel.Alpha,graphics.Channel.Red,r);
+  start := c.pos;
   try finish(c,&mut f,g,&out,"feDisplacementMap alpha",0);
+  table: [256]i32 = {};
+  if (!graphics.displacementTable(23.5,&mut table)) return .Err(.InvalidState);
+  c.pos = start;
+  try g.begin();
+  try f.displacementMapTable(g,&out,&b,&a,&table,3,0,r);
+  try finish(c,&mut f,g,&out,"feDisplacementMap table",0);
   space := graphics.matrix(1.25,0,0,1.25,-3.75,2.5);
   settings: [2]graphics.TurbulenceSettings = {
     {0.04,0.06,3,false,false,{}}, {0.05,0.05,4,true,true,graphics.rectAt(9,7,108,83)} };
+  noise: graphics.Noise = {};
+  graphics.initNoise(&mut noise,7);
   for (i: usize = 0; i < 2; i++) {
     try g.begin();
     try f.turbulence(g,&out,7,&settings[i],space,r);
+    start := c.pos;
     try finish(c,&mut f,g,&out,"feTurbulence",1);
+    c.pos = start;
+    try g.begin();
+    try f.turbulenceWithNoise(g,&out,&noise,&settings[i],space,r);
+    try finish(c,&mut f,g,&out,"feTurbulence with prepared noise",1);
   }
   spot: graphics.Light = { graphics.LightKind.Spot,225,40,30,10,60,70,60,0,3,35 };
   for (i: u32 = 0; i < 6; i++) {
@@ -235,28 +313,44 @@ fn filters(c: &mut Check, g: &mut Device) -> Result<bool,GpuError> {
   return .Ok(true);
 }
 
-fn main() -> i32 {
+fn main(argc: i32, argv: **u8) -> i32 {
   allocator := makeSystemAllocator();
   a := AllocRef.from(&mut allocator);
+  args := match env.argsFromMain(a,argc,argv) { .Ok(v) => v, .Err(_) => { return 2; } };
+  timing := args.len() > 1 && text.eq(args.asSlice()[1],"bench");
   fixture := match fs.readFile(a,"reference.zlib") { .Ok(v) => v, .Err(_) => { return 1; } };
   data := match Vec<u8>.zeroed(a,4042540) { .Ok(v) => v, .Err(_) => { return 2; } };
   match compression.inflateZlib(fixture.asBytes(),data.asMutSlice()) {
     .Some(n) => { if (n != data.len()) return 3; }, .None => { return 4; }
   }
-  g := match Device.open(a,"../../../build/gpu/libvel_dawn.so",sys.WGPUBackendType_Vulkan) {
+  // Probe the adapter, then enable strict math where it is offered.
+  strict := match Device.open(a,"../../../build/gpu/libvel_dawn.so",sys.WGPUBackendType_Vulkan) {
+    .Ok(v) => v.hasFeature(gpu.STRICT_MATH), .Err(e) => { return 10+@cast<i32>(e); }
+  };
+  if (gpu.requiredFeatures(false).len != 0 || gpu.requiredFeatures(true).len != 1) return 9;
+  g := match Device.openConfigured(a,"../../../build/gpu/libvel_dawn.so",sys.WGPUBackendType_Vulkan,
+      gpu.requiredFeatures(strict),"") {
     .Ok(v) => v, .Err(e) => { return 10+@cast<i32>(e); }
   };
+  if (g.enabled(gpu.STRICT_MATH) != strict) return 9;
+  io.println(strict ? "scene shader: strict math" : "scene shader: default math");
   readback := match g.buffer(SIZE,sys.WGPUBufferUsage_MapRead|sys.WGPUBufferUsage_CopyDst) {
     .Ok(v) => v, .Err(_) => { return 5; }
   };
-  check: Check = { a,data.asSlice(),0,0,0,readback };
+  if (timing) {
+    return match bench.run(a,&mut g) { .Ok(_) => 0, .Err(e) => { io.eprintln(g.message()); 100+@cast<i32>(e) } };
+  }
+  check: Check = { a,data.asSlice(),0,0,0,0,0,readback };
   match scenes(&mut check,&mut g) {
     .Ok(_) => {}, .Err(e) => { io.eprintln(g.message()); return 40+@cast<i32>(e); }
   }
   match filters(&mut check,&mut g) {
     .Ok(_) => {}, .Err(e) => { io.eprintln(g.message()); return 70+@cast<i32>(e); }
   }
-  if (check.failures != 0 || check.index != 86 || check.pos != data.len()) return 6;
-  io.println("79 upstream comparisons and 7 Vel recordings passed");
+  if (check.failures != 0 || check.index != 100 || check.pos != data.len()) return 6;
+  // Vel builds the same bytes as Silk: CPU pixels and all five scene streams.
+  if (check.cpuDiffers != 0) { io.eprintln("Vel CPU scenes differ from the Silk CPU reference"); return 7; }
+  if (check.recordingDiffers != 0) { io.eprintln("Vel recordings differ from the Silk recordings"); return 8; }
+  io.println("79 upstream comparisons, 7 Vel recordings, 7 Vel vector scenes and 7 shared-plan filters passed");
   return 0;
 }

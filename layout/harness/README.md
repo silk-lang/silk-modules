@@ -35,6 +35,17 @@ node check.mjs chrome-diff --upstream-font --json upstream-browser.json
 node check.mjs chrome-diff --upstream-font --chromium-grid --json compatibility.json
 ```
 
+`node check.mjs silk-diff` runs every spec and browser input through this CLI
+and through the original Silk harness and compares the complete output:
+sources, boxes, fragments, texts and viewport overflow, at the same 0.02 px
+tolerance. Build the original with `silk build --package css-layout-test-harness`
+in `modules/lib/css`, or pass `--silk PATH`. The run prints how many fixtures
+match per section and the most frequent differing fields. `--json FILE` keeps
+the per-fixture list and `--strict` fails on any difference. At modules
+`f87d615` the two agree on 2 of 1,027 source lists, 879 text lists and no box
+or fragment tree, because this engine reports source geometry and does not
+build Silk's box and fragment trees.
+
 Browser comparison requires Playwright and Chromium. Use `--chrome PATH` to
 choose the binary. The runner compares parent-relative x, y, width, height,
 content width and content height to the live DOM. For classic scrollbar

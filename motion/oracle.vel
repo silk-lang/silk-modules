@@ -1,0 +1,144 @@
+// Deterministic 2D CPU oracle from gfx/modules/motion/src/oracle.silk. It
+// mirrors atlas pages and uploads and the pixels bound to canvas surfaces,
+// then draws a retained scene with the graphics CPU compositor. No GPU is
+// touched, so it serves as a reference for UiRenderer output.
+import graphics.atlas { Atlas, AtlasTile, Kind }
+import graphics.ui_scene { Scene, SURFACE_TEXTURE_BASE }
+import graphics.scene_cpu { SceneTexture, drawScene }
+import sprites.uploads { Upload }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.encoding.endian { readU32Be }
+
+pub enum OracleError { InvalidSize, GeometryFailed, OutOfMemory }
+
+owned struct Page { side: u32, mono: bool, pixels: Vec<u32> }
+owned struct Surface { id: u32, width: u32, pixels: Vec<u32> }
+
+fn channelToU8(v: f32) -> u32 {
+  clamped: f32 = !(v > 0.0f) ? 0.0f : (v >= 1.0f ? 1.0f : v);
+  scaled := clamped * 255.0f + 0.5f;
+  return @cast<u32>(scaled > 255.0f ? 255.0f : scaled);
+}
+
+pub owned struct CpuOracle {
+  a: AllocRef,
+  pages: Vec<Page>,
+  surfaces: Vec<Surface>,
+}
+
+impl CpuOracle {
+  pub fn make(a: AllocRef) -> Self {
+    o: Self = { a, Vec<Page>.new(a), Vec<Surface>.new(a) };
+    return o;
+  }
+
+  pub fn pageCount(self: &Self) -> usize { return self.pages.len(); }
+  pub fn surfaceCount(self: &Self) -> usize { return self.surfaces.len(); }
+
+  // Adds zeroed storage for atlas pages created since the last sync.
+  pub fn sync(self: &mut Self, atlas: &Atlas) -> Result<bool,AllocError> {
+    for (i := self.pages.len(); i < atlas.textureCount(); i++) {
+      info := match atlas.texture(i) { .Some(t) => t, .None => { return .Ok(false); } };
+      pixels := try Vec<u32>.zeroed(self.a, @cast<usize>(info.side) * @cast<usize>(info.side));
+      page: Page = { info.side, info.kind == Kind.Monochrome, pixels };
+      try self.pages.push(page);
+    }
+    return .Ok(true);
+  }
+
+  // Copies tightly packed tile bytes: one coverage byte per pixel on
+  // monochrome pages, premultiplied RGBA elsewhere. False for a tile outside
+  // its mirrored page or short data.
+  pub fn write(self: &mut Self, tile: AtlasTile, data: &[u8], bytesPerRow: u32) -> bool {
+    if (tile.texture >= self.pages.len()) return false;
+    page := &mut self.pages.asMutSlice()[tile.texture];
+    b := tile.bounds;
+    if (b.xMax <= b.xMin || b.yMax <= b.yMin || b.xMax > page.side || b.yMax > page.side) return false;
+    w := b.xMax - b.xMin;
+    depth: u32 = page.mono ? 1 : 4;
+    stride := bytesPerRow == 0 ? w * depth : bytesPerRow;
+    if (stride < w * depth || @cast<usize>(stride) * @cast<usize>(b.yMax - b.yMin - 1) + @cast<usize>(w * depth) > data.len) return false;
+    out := page.pixels.asMutSlice();
+    for (y := b.yMin; y < b.yMax; y++) {
+      row := @cast<usize>(y - b.yMin) * @cast<usize>(stride);
+      for (x := b.xMin; x < b.xMax; x++) {
+        at := row + @cast<usize>((x - b.xMin) * depth);
+        out[@cast<usize>(y) * @cast<usize>(page.side) + @cast<usize>(x)] = page.mono ? @cast<u32>(data[at]) : readU32Be(data, at);
+      }
+    }
+    return true;
+  }
+
+  // Syncs pages and copies every pending upload without clearing the queue.
+  pub fn mirrorUploads(self: &mut Self, atlas: &Atlas, uploads: &[Upload], bytes: &[u8]) -> Result<bool,AllocError> {
+    try self.sync(atlas);
+    all := true;
+    for (i: usize = 0; i < uploads.len; i++) {
+      u := uploads[i];
+      if (u.offset > bytes.len || !self.write(u.tile, bytes[u.offset..], u.bytesPerRow)) all = false;
+    }
+    return .Ok(all);
+  }
+
+  // Binds premultiplied RGBA8 pixels to a canvas surface ID.
+  pub fn setSurface(self: &mut Self, surfaceId: u32, width: u32, height: u32, premulRgba: &[u8]) -> Result<bool,AllocError> {
+    n := @cast<usize>(width) * @cast<usize>(height);
+    if (width == 0 || height == 0 || premulRgba.len < n * 4) return .Ok(false);
+    pixels := try Vec<u32>.zeroed(self.a, n);
+    p := pixels.asMutSlice();
+    for (i: usize = 0; i < n; i++) p[i] = readU32Be(premulRgba, i * 4);
+    self.removeSurface(surfaceId);
+    s: Surface = { surfaceId, width, pixels };
+    try self.surfaces.push(s);
+    return .Ok(true);
+  }
+
+  pub fn removeSurface(self: &mut Self, surfaceId: u32) {
+    for (i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == surfaceId) {
+        _ := self.surfaces.swapRemove(i);
+        return;
+      }
+    }
+  }
+
+  // Draws a finished scene over the clear color and returns premultiplied
+  // RGBA8 rows. Missing textures draw nothing.
+  pub fn render(self: &Self, scene: &Scene, width: u32, height: u32, clearColor: &[f32]) -> Result<Vec<u8>,OracleError> {
+    if (width == 0 || height == 0 || clearColor.len != 4) return .Err(.InvalidSize);
+    n := @cast<usize>(width) * @cast<usize>(height);
+    pixels := match Vec<u32>.zeroed(self.a, n) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    alpha := channelToU8(clearColor[3]);
+    clear := (channelToU8(clearColor[0] * clearColor[3]) << 24) | (channelToU8(clearColor[1] * clearColor[3]) << 16) |
+      (channelToU8(clearColor[2] * clearColor[3]) << 8) | alpha;
+    p := pixels.asMutSlice();
+    for (i: usize = 0; i < n; i++) p[i] = clear;
+    textures := Vec<SceneTexture>.new(self.a);
+    for (i: usize = 0; i < self.pages.len(); i++) {
+      page := &self.pages.asSlice()[i];
+      t: SceneTexture = { i, @cast<usize>(page.side), page.pixels.asSlice() };
+      match textures.push(t) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } }
+    }
+    for (i: usize = 0; i < self.surfaces.len(); i++) {
+      s := &self.surfaces.asSlice()[i];
+      t: SceneTexture = { @cast<usize>(SURFACE_TEXTURE_BASE) + @cast<usize>(s.id), @cast<usize>(s.width), s.pixels.asSlice() };
+      match textures.push(t) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } }
+    }
+    match drawScene(self.a, scene, @cast<usize>(width), p, textures.asSlice()) {
+      .Ok(drawn) => { if (!drawn) return .Err(.GeometryFailed); },
+      .Err(_) => { return .Err(.OutOfMemory); },
+    }
+    out := match Vec<u8>.zeroed(self.a, n * 4) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    o := out.asMutSlice();
+    for (i: usize = 0; i < n; i++) {
+      v := p[i];
+      o[i*4] = @cast<u8>(v >> 24);
+      o[i*4+1] = @cast<u8>(v >> 16);
+      o[i*4+2] = @cast<u8>(v >> 8);
+      o[i*4+3] = @cast<u8>(v);
+    }
+    return .Ok(out);
+  }
+}

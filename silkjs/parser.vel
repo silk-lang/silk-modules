@@ -11,6 +11,9 @@ import chars { byte }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.text { eq }
+import scopes { ScopeInfo }
+import regexp.bridge { compileString as compileRegExp }
+import regexp.types { Reason as RegExpReason }
 
 pub interface ModuleAttributeHooks {
   fn validate(self: &mut Self, lexer: &Lexer, specifier: Token, attributes: &[ModuleAttribute]) -> bool;
@@ -31,6 +34,13 @@ const NO_ARGUMENTS: u32 = 16;
 const NO_AWAIT: u32 = 32;
 const IN_PARAMETERS: u32 = 64;
 const TOP_LEVEL: u32 = 128;
+
+// Where a statement stands. Only a statement list takes every declaration.
+// An if branch and a labelled statement also take a sloppy plain function.
+const LIST: u32 = 0;
+const BRANCH: u32 = 1;
+const LABELLED: u32 = 2;
+const BODY: u32 = 3;
 
 struct Frame {
   flags: u32,
@@ -60,10 +70,16 @@ pub owned struct Parser<'a> {
   requests: Vec<Request>,
   attributes: Vec<ModuleAttribute>,
   awaits: Vec<u32>,
+  // Set once a declaration could collide with another one. Programs made
+  // of var and top-level functions skip the scope analysis for early errors.
+  lexicals: bool,
+  blocks: usize,
+  allocator: AllocRef,
 }
 
 fn expression(p: &mut Parser, floor: i32, allowIn: bool) -> Result<u32, SyntaxError>;
 fn statement(p: &mut Parser) -> Result<u32, SyntaxError>;
+fn embedded(p: &mut Parser, mode: u32) -> Result<u32, SyntaxError>;
 fn function(p: &mut Parser, mark: usize, start: usize, flags: u32, kind: Kind, allowIn: bool) -> Result<u32, SyntaxError>;
 fn classBody(p: &mut Parser, flags: u32) -> Result<u32, SyntaxError>;
 fn object(p: &mut Parser) -> Result<u32, SyntaxError>;
@@ -73,6 +89,7 @@ fn sourceElement(p: &mut Parser, hooks: &mut dyn ModuleAttributeHooks) -> Result
 impl<'a> Parser<'a> {
   pub fn make(a: AllocRef, source: str<'a>, context: LexicalContext) -> Self {
     parser: Self = {
+      .allocator = a,
       .lexer = Lexer.make(a, source, context), .maxDepth = 512,
       .frame = { .flags = TOP_LEVEL }, .labels = Vec<Label>.new(a),
       .privateNames = Vec<Private>.new(a), .privateUses = Vec<Use>.new(a), .nodes = Vec<Node>.new(a),
@@ -360,6 +377,13 @@ fn atomExpression(p: &mut Parser, floor: i32, allowIn: bool) -> Result<u32, Synt
   if (k == tok.TOK_TEMPLATE) return templateLiteral(p, false);
   if (k == 47 || k == tok.TOK_DIV_ASSIGN) {
     p.token = match p.lexer.rescanRegExp(t) { .Ok(v) => v, .Err(e) => { return .Err(p.lexical(e)); }, };
+    // A literal's pattern and flags are early errors, as in the engine.
+    if let .Some(body) = p.lexer.value(p.token) {
+      if let .Err(e) = compileRegExp(p.allocator, body, p.lexer.flags(p.token), 256, 0) {
+        if (e.reason == RegExpReason.Memory) return .Err(p.diagnostic(.Allocation));
+        if (e.reason != RegExpReason.Stack) return .Err(p.diagnostic(.InvalidRegExp));
+      }
+    }
     return p.leaf(Kind.Literal);
   }
   if (k == 40) {
@@ -392,6 +416,16 @@ fn atomExpression(p: &mut Parser, floor: i32, allowIn: bool) -> Result<u32, Synt
       try arguments(p, true);
       return p.finish(Kind.DynamicImport, mark, start, k, flags, 0);
     }
+    // `new import(...)` is not a constructor call. A grouped call is.
+    if (p.token.kind == tok.TOK_IMPORT && p.lexer.peek(false) != 46) return .Err(p.diagnostic(.InvalidImport));
+    if (p.token.kind == tok.TOK_IMPORT) {
+      save := p.save();
+      try p.advance();
+      try p.advance();
+      source := p.token.isPseudoKeyword(115);
+      try p.seek(save);
+      if (source) return .Err(p.diagnostic(.InvalidImport));
+    }
     callee := try expression(p, 17, true);
     if ((p.at(callee).flags & ast.CHAIN) != 0) return .Err(p.diagnostic(.InvalidTarget));
     if (p.token.kind == 40) try arguments(p, false);
@@ -418,8 +452,16 @@ fn atomExpression(p: &mut Parser, floor: i32, allowIn: bool) -> Result<u32, Synt
     try p.advance();
     operand := try expression(p, 15, allowIn);
     if (update && !assignable(p, operand, false)) return .Err(p.diagnostic(.InvalidTarget));
-    if (k == tok.TOK_DELETE && p.lexer.context.strict && p.at(operand).kind == Kind.Identifier)
-      return .Err(p.diagnostic(.Forbidden));
+    if (k == tok.TOK_DELETE) {
+      target := operand;
+      while (p.at(target).kind == Kind.Group) target = p.at(target).firstChild;
+      if (p.lexer.context.strict && p.at(target).kind == Kind.Identifier) return .Err(p.diagnostic(.Forbidden));
+      // Private references can never be deleted, even through parentheses.
+      if (p.at(target).kind == Kind.Member) {
+        key := p.at(p.at(target).firstChild).nextSibling;
+        if (key != NO_NODE && p.at(key).kind == Kind.PrivateName) return .Err(p.diagnostic(.InvalidPrivate));
+      }
+    }
     kind := update ? Kind.Update : (k == tok.TOK_AWAIT ? Kind.Await : Kind.Unary);
     return p.finish(kind, mark, start, k, 0, 0);
   }
@@ -635,6 +677,7 @@ fn block(p: &mut Parser, body: bool, complex: bool) -> Result<u32, SyntaxError> 
   start := p.token.start;
   try p.expect(123);
   prologue := body;
+  if (!body) p.blocks++;
   while (p.token.kind != 125) {
     if (p.token.kind == tok.TOK_EOF) return .Err(p.diagnostic(.Expected));
     if (prologue) {
@@ -644,6 +687,7 @@ fn block(p: &mut Parser, body: bool, complex: bool) -> Result<u32, SyntaxError> 
     }
     try statement(p);
   }
+  if (!body) p.blocks--;
   // A function's closing brace belongs to the inner lexical mode. Its
   // successor must be read after restoring the enclosing strictness.
   if (body) p.previousEnd = p.token.end;
@@ -685,26 +729,49 @@ fn parameters(p: &mut Parser, arrow: bool, flags: u32) -> Result<u32, SyntaxErro
   return p.finish(Kind.Parameters, mark, start, 40, complex ? ast.COMPLEX_PARAMETERS : 0, @cast<u32>(count));
 }
 
+// Bound names of a parameter list, through defaults, rest and patterns.
+fn parameterNames(p: &Parser, id: u32, depth: usize, out: &mut Vec<u32>) -> bool {
+  if (depth >= 256) return true;
+  n := p.at(id);
+  if (n.kind == Kind.Identifier) {
+    match out.push(id) { .Ok(_) => {}, .Err(_) => { return false; }, };
+    return true;
+  }
+  if (n.kind == Kind.Assignment || n.kind == Kind.Spread) return parameterNames(p, n.firstChild, depth + 1, out);
+  if (n.kind == Kind.Array || n.kind == Kind.Object) {
+    child := n.firstChild;
+    while (child != NO_NODE) {
+      value := p.at(child);
+      if (value.kind == Kind.Property) {
+        target := value.firstChild;
+        if ((value.flags & ast.SHORTHAND) == 0) target = p.at(target).nextSibling;
+        if (!parameterNames(p, target, depth + 1, out)) return false;
+      } else if (value.kind != Kind.Hole && !parameterNames(p, child, depth + 1, out)) return false;
+      child = value.nextSibling;
+    }
+  }
+  return true;
+}
+
 fn validateParams(p: &Parser, id: u32, strict: bool, unique: bool) -> Result<bool,SyntaxError> {
   params := p.at(id);
   if (!strict && !unique) return .Ok(true);
+  names := Vec<u32>.new(p.allocator);
   child := params.firstChild;
   while (child != NO_NODE) {
-    item := p.at(child);
-    if (item.kind == Kind.Identifier) {
-      if (strict && (item.detail == 64 || item.detail == 84 || item.detail <= 45)) return .Err(p.diagnostic(.InvalidParameters));
-      earlier := params.firstChild;
-      while (earlier != child) {
-        prev := p.at(earlier);
-        if (prev.kind == Kind.Identifier && item.detail == prev.detail) {
-          error := ast.diagnostic(p.lexer.sourceBytes(),item.start,.InvalidParameters,tok.TOK_IDENT,0);
-          error.detail = item.end-item.start;
-          return .Err(error);
-        }
-        earlier = prev.nextSibling;
-      }
+    if (!parameterNames(p, child, 0, &mut names)) return .Err(p.diagnostic(.Allocation));
+    child = p.at(child).nextSibling;
+  }
+  bound := names.asSlice();
+  for (i := 0; i < bound.len; i++) {
+    item := p.at(bound[i]);
+    bad := strict && (item.detail == 64 || item.detail == 84 || item.detail <= 45);
+    for (j := 0; j < i && !bad; j++) bad = p.at(bound[j]).detail == item.detail;
+    if (bad) {
+      error := ast.diagnostic(p.lexer.sourceBytes(),item.start,.InvalidParameters,tok.TOK_IDENT,0);
+      error.detail = item.end-item.start;
+      return .Err(error);
     }
-    child = item.nextSibling;
   }
   return .Ok(true);
 }
@@ -873,6 +940,7 @@ fn declaration(p: &mut Parser, inFor: bool, asyncUsing: bool, start: usize) -> R
   k := p.token.kind;
   if (p.token.isPseudoKeyword(39)) k = tok.TOK_LET;
   if (p.token.isPseudoKeyword(74)) k = tok.TOK_USING;
+  if (k != tok.TOK_VAR) p.lexicals = true;
   try p.advance();
   count: u32 = 0;
   initialized := false;
@@ -910,7 +978,7 @@ fn condition(p: &mut Parser) -> Result<bool, SyntaxError> {
 
 fn loopBody(p: &mut Parser) -> Result<bool, SyntaxError> {
   p.frame.loops++;
-  try statement(p);
+  try embedded(p, BODY);
   p.frame.loops--;
   return .Ok(true);
 }
@@ -998,6 +1066,7 @@ fn tryStatement(p: &mut Parser) -> Result<u32, SyntaxError> {
     at := p.token.start;
     try p.advance();
     if (try p.accept(40)) {
+      p.lexicals = true;
       try binding(p);
       try p.expect(41);
     }
@@ -1014,7 +1083,7 @@ fn tryStatement(p: &mut Parser) -> Result<u32, SyntaxError> {
   return p.finish(Kind.Try, mark, start, tok.TOK_TRY, 0, 0);
 }
 
-fn label(p: &mut Parser) -> Result<u32, SyntaxError> {
+fn label(p: &mut Parser, mode: u32) -> Result<u32, SyntaxError> {
   mark := p.roots.len();
   t := p.token;
   try p.identifier(false);
@@ -1029,7 +1098,8 @@ fn label(p: &mut Parser) -> Result<u32, SyntaxError> {
   k := p.token.kind;
   entry: Label = { t.atom, k == tok.TOK_FOR || k == tok.TOK_WHILE || k == tok.TOK_DO };
   match p.labels.push(entry) { .Ok(_) => {}, .Err(_) => { return .Err(p.diagnostic(.Allocation)); }, };
-  try statement(p);
+  // A labelled function is a sloppy extension of a statement list only.
+  try embedded(p, mode == LIST || mode == LABELLED ? LABELLED : BODY);
   p.labels.pop();
   return p.finish(Kind.Label, mark, t.start, 58, 0, t.atom);
 }
@@ -1052,19 +1122,42 @@ fn transfer(p: &mut Parser) -> Result<u32, SyntaxError> {
   return p.finish(cont ? Kind.Continue : Kind.Break, mark, t.start, t.kind, 0, 0);
 }
 
-fn statementBody(p: &mut Parser) -> Result<u32, SyntaxError> {
+fn statementBody(p: &mut Parser, mode: u32) -> Result<u32, SyntaxError> {
   mark := p.roots.len();
   t := p.token;
   k := t.kind;
   start := t.start;
   if (k == 59) return p.leaf(Kind.Empty);
   if (k == 123) return block(p, false, false);
-  if (k == tok.TOK_FUNCTION) return function(p, mark, start, ast.DECLARATION, Kind.Function, true);
+  if (k == tok.TOK_FUNCTION) {
+    if (mode != LIST && (mode == BODY || p.lexer.context.strict || p.lexer.peek(false) == 42))
+      return .Err(p.diagnostic(.Forbidden));
+    if (mode == BRANCH) {
+      // Annex B.3.3: an if branch function behaves as if in its own block.
+      p.lexicals = true;
+      try function(p, mark, start, ast.DECLARATION, Kind.Function, true);
+      return p.finish(Kind.Block, mark, start, 123, 0, 0);
+    }
+    if (p.blocks != 0 || p.frame.switches != 0) p.lexicals = true;
+    return function(p, mark, start, ast.DECLARATION, Kind.Function, true);
+  }
   if (t.isPseudoKeyword(141) && p.lexer.peek(true) == tok.TOK_FUNCTION) {
+    if (mode != LIST) return .Err(p.diagnostic(.Forbidden));
+    if (p.blocks != 0 || p.frame.switches != 0) p.lexicals = true;
     try p.advance();
     return function(p, mark, start, ast.DECLARATION | ast.ASYNC, Kind.Function, true);
   }
-  if (k == tok.TOK_CLASS) return classBody(p, ast.DECLARATION);
+  if (k == tok.TOK_CLASS) {
+    if (mode != LIST) return .Err(p.diagnostic(.Forbidden));
+    p.lexicals = true;
+    return classBody(p, ast.DECLARATION);
+  }
+  if (mode != LIST) {
+    if (k == tok.TOK_CONST) return .Err(p.diagnostic(.Forbidden));
+    // An expression statement cannot start with `let [`. Any other use of
+    // the word here is an identifier, which strict code rejects below.
+    if (t.isPseudoKeyword(39) && p.lexer.peek(false) == 91) return .Err(p.diagnostic(.Forbidden));
+  }
   if (k == tok.TOK_EXPORT || (k == tok.TOK_IMPORT && p.lexer.peek(false) != 40 && p.lexer.peek(false) != 46)) {
     return .Err(p.diagnostic(.InvalidImport));
   }
@@ -1081,19 +1174,19 @@ fn statementBody(p: &mut Parser) -> Result<u32, SyntaxError> {
       }
     }
   }
-  if (declarationStart(p)) return declaration(p, false, false, start);
+  if ((mode == LIST || k == tok.TOK_VAR) && declarationStart(p)) return declaration(p, false, false, start);
   if (k == tok.TOK_IF) {
     try p.advance();
     try condition(p);
-    try statement(p);
-    if (try p.accept(tok.TOK_ELSE)) try statement(p);
+    try embedded(p, BRANCH);
+    if (try p.accept(tok.TOK_ELSE)) try embedded(p, BRANCH);
     return p.finish(Kind.If, mark, start, k, 0, 0);
   }
   if (k == tok.TOK_WHILE || k == tok.TOK_WITH) {
     if (k == tok.TOK_WITH && p.lexer.context.strict) return .Err(p.diagnostic(.Forbidden));
     try p.advance();
     try condition(p);
-    if (k == tok.TOK_WITH) try statement(p);
+    if (k == tok.TOK_WITH) try embedded(p, BODY);
     else try loopBody(p);
     return p.finish(k == tok.TOK_WHILE ? Kind.While : Kind.With, mark, start, k, 0, 0);
   }
@@ -1122,7 +1215,7 @@ fn statementBody(p: &mut Parser) -> Result<u32, SyntaxError> {
     try p.semicolon();
     return p.finish(Kind.Debugger, mark, start, k, 0, 0);
   }
-  if (k == tok.TOK_IDENT && p.lexer.peek(false) == 58) return label(p);
+  if (k == tok.TOK_IDENT && p.lexer.peek(false) == 58) return label(p, mode);
   try expression(p, 1, true);
   try p.semicolon();
   return p.finish(Kind.ExpressionStatement, mark, start, 0, 0, 0);
@@ -1130,7 +1223,14 @@ fn statementBody(p: &mut Parser) -> Result<u32, SyntaxError> {
 
 fn statement(p: &mut Parser) -> Result<u32, SyntaxError> {
   try p.enter();
-  id := try statementBody(p);
+  id := try statementBody(p, LIST);
+  p.depth--;
+  return .Ok(id);
+}
+
+fn embedded(p: &mut Parser, mode: u32) -> Result<u32, SyntaxError> {
+  try p.enter();
+  id := try statementBody(p, mode);
   p.depth--;
   return .Ok(id);
 }
@@ -1336,10 +1436,27 @@ impl<'a> Parser<'a> {
     return self.parseProgramWith(&mut hooks);
   }
 
+  fn declarationErrors(self: &Self) -> Result<bool, SyntaxError> {
+    tree := self.nodes.asSlice();
+    info := match ScopeInfo.build(self.allocator, tree) {
+      .Ok(v) => v, .Err(_) => { return .Err(self.diagnostic(.Allocation)); },
+    };
+    id := info.conflict(tree, self.lexer.context.module);
+    if (id == NO_NODE) return .Ok(true);
+    error := ast.diagnostic(self.lexer.sourceBytes(), tree[id].start, .Duplicate, tok.TOK_IDENT, 0);
+    error.detail = tree[id].end - tree[id].start;
+    return .Err(error);
+  }
+
   pub fn parseProgramWith(self: &mut Self, hooks: &mut dyn ModuleAttributeHooks) -> Result<u32, SyntaxError> {
     context := self.lexer.context;
     frame := self.frame;
     result := program(self, hooks);
+    if let .Ok(_) = result {
+      if (self.lexicals || context.module) {
+        if let .Err(error) = self.declarationErrors() { result = .Err(error); }
+      }
+    }
     match result {
       .Ok(id) => { return .Ok(id); },
       .Err(error) => {

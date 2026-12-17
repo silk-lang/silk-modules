@@ -25,6 +25,15 @@ exit code 75 in this mode. `--no-window` starts a headless event loop
 without a script. [The reload check](watch-test.mjs) rewrites a bundle
 and its stamp, then verifies that the old realm's global state is gone.
 
+`--dev PORT` replaces the bundle path. The host connects to the
+`@silkui/vite` development server on that port, runs the module runner it
+sends and applies hot updates in place, so React components keep their
+state. An update that nothing accepts asks for a full reload: the realm
+exits with 75 and the launcher starts a new realm and tree, which connects
+again. With `host: { command: "/path/to/app" }` in the plugin options,
+`vite` starts the host itself. [The dev check](dev-test.mjs) runs the
+upstream React dev fixture against the real host.
+
 For a separate project, run `VEL=vel sh ui_js/packages/compiler/build.sh`
 in this checkout, then run `node /path/to/vel-modules/ui_js/packages/bundle.mjs`
 in the application directory. Keep the project's Vite config and dependencies.
@@ -46,5 +55,5 @@ uses the current working directory for the adapter's auxiliary files.
 
 Remaining work includes automatic native binding discovery, the full
 capability composition API, generated release hosts and embedded assets,
-in-place Vite module replacement, model restoration on reload, inspector
+model restoration on reload, inspector
 connections and non-X11 native windows.

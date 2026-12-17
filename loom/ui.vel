@@ -1,0 +1,2466 @@
+// Port of loom/src/view.silk, ui.silk and diff.silk at f87d615: the
+// declarative View<M>/Node<M> builder and its diff into a retained
+// silkui.Tree.
+//
+// A view is a plain function of the model that calls `View<M>` methods.
+// Every node becomes an `Entry` in a flat arena with its attributes, text
+// and listeners. The same view runs in two modes:
+//
+// - Render. `Ui.render` records every node, then matches each entry with
+//   the entry of the last render at the same place: same parent, then the
+//   same key or the same position among the unkeyed siblings, and the same
+//   shape and element. Matched entries keep their tree ids and receive only
+//   what changed. Unmatched old entries are destroyed with their subtrees.
+//   Siblings move with the fewest insertions (loom.diff).
+// - Dispatch. `Ui.dispatch` runs the view again for one event. Handlers
+//   (`on`, `onClick`, ...) are called only for that event kind, and their
+//   replies are delivered along the event path from the tree: capture from
+//   the root, the target, then bubbling up. Handlers are closures that are
+//   never stored, so they may capture view locals.
+//
+// The model must not change between a render and the dispatches that
+// follow it. The runtime guarantees this: an update marks the view dirty
+// and the host renders before delivering the next event.
+import loom.diff { DiffState, Child, Kind, textKey, NONE as NO_INDEX }
+import loom.dispatch { Input, Reply, Outcome, eventName }
+import loom.runtime { Runtime, Error as RuntimeError, Subscriptions, Event, Handle, Extension }
+import loom.shares as shares { Shares, Reads }
+import loom.names
+import silkui as sui { Tree, NodeKind, Status, Behavior, TriState, InlineStyles, Live, NONE, NOT_FOCUSABLE, VirtualList, VirtualItem, VirtualOptions }
+import silkui.role { Orientation }
+import silkui.anchors as anchors { Popup, Options as AnchorOptions }
+import silkui.paint { Paint, Side, Outline, Fit, ObjectPosition }
+import silkui.shadows { Shadows }
+import silkui.box_shadow { BoxShadow }
+import silkui.decoration { Decoration }
+import loom.ui_font as ui_font { Font, Measurer }
+import layout as layout
+import css { Cascade, Metrics, Entry as Declared }
+import silkui.role { Role }
+import silkui.event { EventKind, Phase, Step, Propagation, listenFlag }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.text
+
+pub const NO_ENTRY: u32 = 0xffffffff;
+
+pub enum Shape : u8 { Box, Text, Input, Image, Fragment, Empty }
+
+pub enum Failure { OutOfMemory, Mutation(Status), Capacity, Runtime(RuntimeError) }
+
+pub fn allocated<T>(result: Result<T, AllocError>) -> Result<T, Failure> {
+  return match result { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+pub fn applied(status: Status) -> Result<bool, Failure> {
+  if (status != Status.Ok) return .Err(.Mutation(status));
+  return .Ok(true);
+}
+
+pub struct Span { pub start: u32, pub len: u32 }
+
+// The inline style blocks a node can carry, by interaction state.
+pub enum State : u8 { Base, Hover, Active, Focus, FocusVisible }
+
+pub struct Entry {
+  pub shape: Shape,
+  pub parent: u32,
+  pub first: u32,
+  pub last: u32,
+  pub next: u32,
+  pub keyed: bool,
+  pub key: u64,
+  // A text node that received an element attribute becomes a box holding
+  // its text, as upstream `wantsElement` does.
+  pub wrap: bool,
+  pub tag: Span,
+  pub classes: Span,
+  pub testId: Span,
+  pub elementId: Span,
+  pub href: Span,
+  pub text: Span,
+  pub label: Span,
+  pub description: Span,
+  pub placeholder: Span,
+  pub styles: [5]Span,
+  pub role: Role,
+  pub hasTab: bool,
+  pub tabIndex: i32,
+  pub disabled: bool,
+  pub hidden: bool,
+  pub inert: bool,
+  pub focusTrap: bool,
+  pub required: bool,
+  pub level: u8,
+  pub checked: TriState,
+  pub selected: TriState,
+  pub expanded: TriState,
+  pub pressed: TriState,
+  pub readOnly: TriState,
+  pub orientation: Orientation,
+  pub live: Live,
+  pub listeners: u32,
+  pub takeFocus: bool,
+  // A `lazy` root, its version, and the entry of the last render it was
+  // copied from (NO_ENTRY when the view built it).
+  pub lazy: bool,
+  pub version: u64,
+  pub source: u32,
+  // An overlay is a layer over the whole view: a child of the container,
+  // wherever the view declares it.
+  pub overlay: bool,
+  // `anchor(key)` names this node; `anchored(key, ...)` places this node
+  // next to the node named `key`.
+  pub hasAnchor: bool,
+  pub anchorKey: u64,
+  pub isAnchored: bool,
+  pub anchoredKey: u64,
+  pub anchorOptions: AnchorOptions,
+  // A virtual list's scroll port and its rows.
+  pub isPort: bool,
+  pub virtualKey: u64,
+  pub isRow: bool,
+  pub rowIndex: usize,
+  // A child component's host box: its part, this render's pending props
+  // and its instance in `Ui.lives`.
+  pub isChild: bool,
+  pub childTag: u64,
+  pub pendingSlot: u32,
+  pub instance: u32,
+  // Assigned by the diff.
+  pub id: u32,
+  pub inner: u32,
+}
+
+pub fn blank(shape: Shape) -> Entry {
+  e: Entry = {
+    .shape = shape, .parent = NO_ENTRY, .first = NO_ENTRY, .last = NO_ENTRY, .next = NO_ENTRY,
+    .id = NONE, .inner = NONE, .source = NO_ENTRY, .pendingSlot = NO_ENTRY, .instance = NO_ENTRY,
+  };
+  return e;
+}
+
+// One render: entries in creation order and the bytes their spans name.
+pub owned struct Arena {
+  pub entries: Vec<Entry>,
+  pub bytes: ByteBuf,
+  pub root: u32,
+}
+
+impl Arena {
+  pub fn make(a: AllocRef) -> Self {
+    r: Self = { .entries = Vec<Entry>.new(a), .bytes = ByteBuf.new(a), .root = NO_ENTRY };
+    return r;
+  }
+  pub fn clear(self: &mut Self) {
+    self.entries.clear();
+    self.bytes.clear();
+    self.root = NO_ENTRY;
+  }
+  pub fn len(self: &Self) -> usize { return self.entries.len(); }
+  pub fn at(self: &Self, i: u32) -> &Entry { return &self.entries.asSlice()[@cast<usize>(i)]; }
+  pub fn str(self: &Self, s: Span) -> str {
+    return self.bytes.asStr()[@cast<usize>(s.start)..@cast<usize>(s.start + s.len)];
+  }
+  pub fn store(self: &mut Self, value: str) -> Result<Span, AllocError> {
+    s: Span = { .start = @cast<u32>(self.bytes.len()), .len = @cast<u32>(value.len) };
+    try self.bytes.pushStr(value);
+    return .Ok(s);
+  }
+  // Children of `i` in order, or of the render when `i` is NO_ENTRY.
+  pub fn firstChild(self: &Self, i: u32) -> u32 {
+    if (i == NO_ENTRY) return self.root;
+    return self.at(i).first;
+  }
+  pub fn nextSibling(self: &Self, i: u32) -> u32 {
+    if (self.at(i).parent == NO_ENTRY) return NO_ENTRY;
+    return self.at(i).next;
+  }
+  pub fn find(self: &Self, id: u32) -> u32 {
+    for (i: usize = 0; i < self.entries.len(); i++) {
+      e := &self.entries.asSlice()[i];
+      if (e.id == id || e.inner == id) return @cast<u32>(i);
+    }
+    return NO_ENTRY;
+  }
+}
+
+// Strings handed to the tree stay in buffers owned per tree id until the
+// node changes them or is destroyed, so the tree never points into an
+// arena that the next render reuses.
+pub owned struct Owned {
+  text: ByteBuf,
+  label: ByteBuf,
+  description: ByteBuf,
+}
+
+pub struct Answer<M> {
+  entry: u32,
+  capture: bool,
+  reply: Reply<M>,
+}
+
+pub struct Plan {
+  old: u32,
+  next: u32,
+}
+
+// A destroyed old entry, or an insertion of the plan's `index` before the
+// plan's `before` (NO_ENTRY appends).
+pub struct Move {
+  destroy: bool,
+  index: u32,
+  before: u32,
+}
+
+pub struct Stats {
+  pub created: usize,
+  pub destroyed: usize,
+  pub moved: usize,
+  pub updated: usize,
+  // Lazy subtrees taken from the last render without running their view.
+  pub reused: usize,
+}
+
+// One `virtualList` of the view: its geometry index and the item indices
+// the last render mounted.
+pub owned struct Virtual {
+  pub key: u64,
+  pub list: VirtualList,
+  pub wanted: Vec<usize>,
+  pub port: u32,
+  pub count: usize,
+  pub options: VirtualOptions,
+  pub seen: bool,
+}
+
+// A lazy subtree of one render: the entries and bytes its view created,
+// and its root as the view returned it, before the caller's modifiers.
+pub struct Mark {
+  pub key: u64,
+  pub version: u64,
+  pub start: u32,
+  pub end: u32,
+  pub byteStart: u32,
+  pub byteEnd: u32,
+  pub root: u32,
+  pub snapshot: Entry,
+}
+
+pub owned struct Ui<M> {
+  alloc: AllocRef,
+  next: Arena,
+  last: Arena,
+  answers: Vec<Answer<M>>,
+  dispatching: bool,
+  kind: EventKind,
+  event: *Input,
+  // Tree ids: 0 is never used, so a zeroed id is visibly wrong. A child
+  // component's Ui takes ids from the root's pool through `shared`.
+  ids: IdPool,
+  shared: *IdPool,
+  strings: Vec<Owned>,
+  pub container: u32,
+  diff: DiffState,
+  oldKids: Vec<Child>,
+  newKids: Vec<Child>,
+  oldIndex: Vec<u32>,
+  newIndex: Vec<u32>,
+  plans: Vec<Plan>,
+  inserts: Vec<Move>,
+  path: Vec<u32>,
+  pub stats: Stats,
+  pub renders: u64,
+  focusRequest: u32,
+  broken: bool,
+  // Units for the inline styles: the viewport size and root font size.
+  pub metrics: Metrics,
+  // The host's hover target at the last `restyle`.
+  hover: u32,
+  marks: Vec<Mark>,
+  lastMarks: Vec<Mark>,
+  // Popups bound by `place` for the anchored nodes of the last render.
+  popups: Vec<Popup>,
+  placed: bool,
+  lists: Vec<Virtual>,
+  items: Vec<VirtualItem>,
+  // The tree while `render` builds, for virtual lists to read their ports.
+  tree: *Tree,
+  // Messages from the handlers of the current dispatch.
+  queue: Vec<Option<M>>,
+  // Child components: props given by this render, and live instances.
+  pending: Vec<PendingSlot<M>>,
+  lives: Vec<Mounted<M>>,
+  // Values this view shares with its child components, the providers
+  // above it (nearest first), those its children see, and what it read.
+  provided: Shares,
+  layers: Vec<*Shares>,
+  below: Vec<*Shares>,
+  reads: Reads,
+  // A child component changed outside a render of this view: a delivered
+  // subscription event, or a mount or unmount.
+  pub childChanged: bool,
+}
+
+// The value fields of a paint, kept per tree id. Images, decoration lines
+// and masks borrow from the cascade and are not kept.
+pub struct Look {
+  pub background: u32, pub borderColor: u32, pub borderWidth: f32, pub radius: f32,
+  pub split: bool, pub splitSides: bool, pub sides: [3]Side, pub smooth: bool,
+  pub aliasedText: bool, pub caretSet: bool, pub corners: [3]f32, pub outline: Outline,
+  pub foreground: u32, pub caretColor: u32, pub shadows: Shadows, pub shadow: BoxShadow,
+  pub fit: Fit, pub position: ObjectPosition, pub decoration: Decoration,
+}
+
+pub fn looked(p: &Paint) -> Look {
+  return {
+    .background = p.background, .borderColor = p.borderColor, .borderWidth = p.borderWidth,
+    .radius = p.radius, .split = p.split, .splitSides = p.splitSides, .sides = p.sides,
+    .smooth = p.smooth, .aliasedText = p.aliasedText, .caretSet = p.caretSet, .corners = p.corners,
+    .outline = p.outline, .foreground = p.foreground, .caretColor = p.caretColor,
+    .shadows = p.shadows, .shadow = p.shadow, .fit = p.fit, .position = p.position,
+    .decoration = p.decoration,
+  };
+}
+
+pub fn painted(l: &Look) -> Paint<'static> {
+  return {
+    .background = l.background, .borderColor = l.borderColor, .borderWidth = l.borderWidth,
+    .radius = l.radius, .split = l.split, .splitSides = l.splitSides, .sides = l.sides,
+    .smooth = l.smooth, .aliasedText = l.aliasedText, .caretSet = l.caretSet, .corners = l.corners,
+    .outline = l.outline, .foreground = l.foreground, .caretColor = l.caretColor,
+    .shadows = l.shadows, .shadow = l.shadow, .fit = l.fit, .position = l.position,
+    .decoration = l.decoration,
+  };
+}
+
+// What a node inherited when it was last styled.
+pub struct Heritage { pub ink: u32, pub font: Font }
+
+pub owned struct IdPool {
+  pub capacity: u32,
+  pub top: u32,
+  pub free: Vec<u32>,
+  // Paint styles by tree id, from each node's cascade, for `paint.render`
+  // and the window host. Text runs carry no glyph masks.
+  pub looks: Vec<Look>,
+  // Fonts by tree id, and the ink and font each node last inherited, so a
+  // parent change restyles its descendants.
+  pub fonts: Vec<Font>,
+  heritage: Vec<Heritage>,
+  pub measurer: Measurer,
+  pub measuring: bool,
+  // Identifies mounted child components in subscription routes and shares.
+  serial: u64,
+}
+
+
+impl IdPool {
+  pub fn make(a: AllocRef, capacity: usize) -> Self {
+    p: Self = { .capacity = @cast<u32>(capacity), .top = 1, .free = Vec<u32>.new(a), .looks = Vec<Look>.new(a),
+      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a) };
+    return p;
+  }
+  pub fn nextSerial(self: &mut Self) -> u64 { self.serial++; return self.serial; }
+  pub fn take(self: &mut Self) -> Result<u32, Failure> {
+    if let .Some(id) = self.free.pop() { return .Ok(id); }
+    if (self.top >= self.capacity) return .Err(.Capacity);
+    id := self.top;
+    self.top++;
+    return .Ok(id);
+  }
+  fn setLook(self: &mut Self, id: u32, p: Look) -> Result<bool, Failure> {
+    while (self.looks.len() <= @cast<usize>(id)) {
+      blank: Look = {};
+      try allocated<bool>(self.looks.push(blank));
+    }
+    self.looks.asMutSlice()[@cast<usize>(id)] = p;
+    return .Ok(true);
+  }
+  fn setFont(self: &mut Self, id: u32, f: Font) -> Result<bool, Failure> {
+    while (self.fonts.len() <= @cast<usize>(id)) try allocated<bool>(self.fonts.push(Font.initial()));
+    self.fonts.asMutSlice()[@cast<usize>(id)] = f;
+    return .Ok(true);
+  }
+  fn setInherited(self: &mut Self, id: u32, was: Heritage) -> Result<bool, Failure> {
+    while (self.heritage.len() <= @cast<usize>(id)) {
+      blank: Heritage = { .ink = 0, .font = Font.initial() };
+      try allocated<bool>(self.heritage.push(blank));
+    }
+    self.heritage.asMutSlice()[@cast<usize>(id)] = was;
+    return .Ok(true);
+  }
+  // The font a node at `id` passes on, the initial font when unknown.
+  pub fn font(self: &Self, id: u32) -> Font {
+    if (id == NONE || @cast<usize>(id) >= self.fonts.len()) return Font.initial();
+    return self.fonts.asSlice()[@cast<usize>(id)];
+  }
+  // Whether the node at `id` last inherited something other than what its
+  // owner `parent` passes on now.
+  pub fn stale(self: &Self, id: u32, parent: u32) -> bool {
+    if (id == NONE) return false;
+    if (@cast<usize>(id) >= self.heritage.len()) return true;
+    was := self.heritage.asSlice()[@cast<usize>(id)];
+    f := self.font(parent);
+    return was.ink != self.ink(parent) || !was.font.same(&f);
+  }
+  fn measureText(self: &Self, tree: &mut Tree, id: u32, value: str, f: &Font) -> Result<bool, Failure> {
+    if (!self.measuring || id == NONE) return .Ok(true);
+    m := self.measurer.measure(self.measurer.context, value, f);
+    return applied(tree.setMeasurement(id, m));
+  }
+  // The text color a node at `id` passes on, black when unknown.
+  fn ink(self: &Self, id: u32) -> u32 {
+    if (id == NONE || @cast<usize>(id) >= self.looks.len()) return 0x000000ffu32;
+    return self.looks.asSlice()[@cast<usize>(id)].foreground;
+  }
+}
+
+pub struct View<M> {
+  ui: *Ui<M>,
+}
+
+pub struct Node<M> {
+  ui: *Ui<M>,
+  pub index: u32,
+}
+
+pub fn owner(arena: &Arena, i: u32, container: u32) -> u32 {
+  c := arena.at(i).parent;
+  while (c != NO_ENTRY) {
+    if (arena.at(c).id != NONE) return arena.at(c).id;
+    c = arena.at(c).parent;
+  }
+  return container;
+}
+
+pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics: &Metrics, pool: *IdPool, container: u32) -> Result<bool, Failure> {
+  e := arena.at(i);
+  if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return .Ok(true);
+  parent := owner(arena, i, container);
+  if (e.shape == Shape.Text && !e.wrap) {
+    unsafe {
+      ink: Look = { .foreground = (*pool).ink(parent) };
+      f := (*pool).font(parent);
+      try (*pool).setLook(e.id, ink);
+      try (*pool).setFont(e.id, f);
+      try (*pool).setInherited(e.id, { .ink = ink.foreground, .font = f });
+      try (*pool).measureText(tree, e.id, arena.str(e.text), &f);
+    }
+    return .Ok(true);
+  }
+  rules: InlineStyles = {
+    .base = arena.str(e.styles[0]), .hover = arena.str(e.styles[1]), .active = arena.str(e.styles[2]),
+    .focus = arena.str(e.styles[3]), .focusVisible = arena.str(e.styles[4]),
+  };
+  entries: [64]Declared = {};
+  cascade := Cascade.make(entries[..]);
+  try applied(tree.applyCss(e.id, hover, &mut cascade, &rules, metrics));
+  unsafe {
+    computed := Paint.fromCss(&cascade, metrics, (*pool).ink(parent));
+    own := looked(&computed);
+    try (*pool).setLook(e.id, own);
+    inheritedFont := (*pool).font(parent);
+    f := ui_font.resolve(&cascade, &inheritedFont, metrics);
+    try (*pool).setFont(e.id, f);
+    try (*pool).setInherited(e.id, { .ink = (*pool).ink(parent), .font = inheritedFont });
+    if (e.inner != NONE) {
+      run: Look = { .foreground = own.foreground, .shadows = own.shadows, .decoration = own.decoration };
+      try (*pool).setLook(e.inner, run);
+      try (*pool).setFont(e.inner, f);
+      if (e.shape == Shape.Text) { try (*pool).measureText(tree, e.inner, arena.str(e.text), &f); }
+    }
+  }
+  return .Ok(true);
+}
+
+// Whether entry `i` inherited ink or font its owner no longer passes on.
+pub fn staleEntry(arena: &Arena, i: u32, pool: *IdPool, container: u32) -> bool {
+  e := arena.at(i);
+  if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return false;
+  parent := owner(arena, i, container);
+  stale := false;
+  unsafe { stale = (*pool).stale(e.id, parent); }
+  return stale;
+}
+
+impl<M> Ui<M> {
+  // `capacity` is the length of the node slice the tree was made with.
+  pub fn make(a: AllocRef, capacity: usize) -> Self {
+    u: Self = {
+      .alloc = a, .next = Arena.make(a), .last = Arena.make(a), .answers = Vec<Answer<M>>.new(a),
+      .kind = EventKind.Click, .ids = IdPool.make(a, capacity), .shared = nullptr,
+      .strings = Vec<Owned>.new(a), .container = NONE, .diff = DiffState.make(a),
+      .oldKids = Vec<Child>.new(a), .newKids = Vec<Child>.new(a), .oldIndex = Vec<u32>.new(a),
+      .newIndex = Vec<u32>.new(a), .plans = Vec<Plan>.new(a), .inserts = Vec<Move>.new(a),
+      .path = Vec<u32>.new(a), .focusRequest = NONE, .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
+      .marks = Vec<Mark>.new(a), .lastMarks = Vec<Mark>.new(a), .popups = Vec<Popup>.new(a),
+      .lists = Vec<Virtual>.new(a), .items = Vec<VirtualItem>.new(a), .tree = nullptr,
+      .queue = Vec<Option<M>>.new(a), .pending = Vec<PendingSlot<M>>.new(a), .lives = Vec<Mounted<M>>.new(a),
+      .provided = Shares.make(a, 0), .layers = Vec<*Shares>.new(a), .below = Vec<*Shares>.new(a),
+      .reads = Reads.make(a),
+    };
+    return u;
+  }
+
+  // The arena of the last committed render.
+  pub fn current(self: &Self) -> &Arena { return &self.last; }
+  pub fn entryOf(self: &Self, id: u32) -> Option<&Entry> {
+    i := self.last.find(id);
+    if (i == NO_ENTRY) return .None;
+    return .Some(self.last.at(i));
+  }
+  pub fn text(self: &Self, s: Span) -> str { return self.last.str(s); }
+
+  // The pool for restyling while an arena is borrowed.
+  fn poolOf(self: &Self) -> *IdPool {
+    if (self.shared != nullptr) return self.shared;
+    own: *IdPool = @cast<*IdPool>(&self.ids);
+    return own;
+  }
+  fn pool(self: &mut Self) -> *IdPool { return self.shared != nullptr ? self.shared : &mut self.ids; }
+
+  fn allocId(self: &mut Self) -> Result<u32, Failure> {
+    p := self.pool();
+    id: u32 = 0;
+    unsafe {
+      id = match (*p).take() { .Ok(v) => v, .Err(e) => { return .Err(e); } };
+    }
+    while (self.strings.len() <= @cast<usize>(id)) {
+      o: Owned = { .text = ByteBuf.new(self.alloc), .label = ByteBuf.new(self.alloc), .description = ByteBuf.new(self.alloc) };
+      try allocated<bool>(self.strings.push(o));
+    }
+    return .Ok(id);
+  }
+
+  fn releaseId(self: &mut Self, id: u32) -> Result<bool, Failure> {
+    if (id == NONE) return .Ok(false);
+    o := &mut self.strings.asMutSlice()[@cast<usize>(id)];
+    o.text.clear();
+    o.label.clear();
+    o.description.clear();
+    if (self.focusRequest == id) self.focusRequest = NONE;
+    try allocated<bool>(unsafe { (*self.pool()).free.push(id) });
+    return .Ok(true);
+  }
+
+  // Build mode --------------------------------------------------------------
+
+  fn begin(self: &mut Self, dispatching: bool) {
+    self.next.clear();
+    if (!dispatching) self.marks.clear();
+    self.answers.clear();
+    self.dispatching = dispatching;
+  }
+
+  fn record(self: &mut Self, shape: Shape) -> u32 {
+    // Allocation failures surface at commit through `broken`.
+    if let .Err(_) = self.next.entries.push(blank(shape)) { self.broken = true; return NO_ENTRY; }
+    return @cast<u32>(self.next.entries.len() - 1);
+  }
+
+  fn span(self: &mut Self, value: str) -> Span {
+    return match self.next.store(value) { .Ok(s) => s, .Err(_) => { self.broken = true; return {}; } };
+  }
+
+  fn entry(self: &mut Self, i: u32) -> Option<&mut Entry> {
+    if (i == NO_ENTRY) return .None;
+    return self.next.entries.getMut(@cast<usize>(i));
+  }
+
+  // The list for `key`, created on first use. During a render it takes the
+  // count and options and works out which items to mount.
+  fn virtualFor(self: &mut Self, key: u64, count: usize, options: VirtualOptions) -> usize {
+    k: usize = 0;
+    while (k < self.lists.len() && self.lists.asSlice()[k].key != key) k++;
+    if (k == self.lists.len()) {
+      v: Virtual = {
+        .key = key, .list = VirtualList.make(self.alloc), .wanted = Vec<usize>.new(self.alloc), .port = NONE,
+        .count = count, .options = options,
+      };
+      if let .Err(_) = self.lists.push(v) { self.broken = true; return k; }
+    }
+    if (self.dispatching) return k;
+    v := &mut self.lists.asMutSlice()[k];
+    v.seen = true;
+    v.count = count;
+    v.options = options;
+    if (!v.list.configure(count, options)) { v.wanted.clear(); return k; }
+    range := v.list.requested();
+    size := range.end - range.first + 3;
+    if let .Err(_) = v.wanted.reserve(size) { self.broken = true; return k; }
+    while (v.wanted.len() < size) { _ := v.wanted.push(0); }
+    n: usize = 0;
+    found := false;
+    if (self.tree != nullptr && v.port != NONE) {
+      got: Option<usize> = .None;
+      unsafe { got = (*self.tree).virtualIndices(v.port, &v.list, v.wanted.asMutSlice()); }
+      if let .Some(c) = got { n = c; found = true; }
+    }
+    if (!found) {
+      for (i := range.first; i < range.end; i++) { v.wanted.asMutSlice()[n] = i; n++; }
+    }
+    v.wanted.truncate(n);
+    return k;
+  }
+
+  // Binds every virtual list of the render being committed to its port and
+  // rows, and drops the lists the view no longer builds.
+  fn bindLists(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    k: usize = 0;
+    while (k < self.lists.len()) {
+      if (!self.lists.asSlice()[k].seen) {
+        _ := self.lists.swapRemove(k);
+        continue;
+      }
+      key := self.lists.asSlice()[k].key;
+      port := NO_ENTRY;
+      for (i: usize = 0; i < self.next.len(); i++) {
+        e := self.next.at(@cast<u32>(i));
+        if (e.isPort && e.virtualKey == key && e.id != NONE) port = @cast<u32>(i);
+      }
+      self.items.clear();
+      if (port != NO_ENTRY) {
+        base := self.newIndex.len();
+        try allocated<bool>(kids(&self.next, port, &mut self.newIndex, &mut self.path));
+        for (c := base; c < self.newIndex.len(); c++) {
+          e := self.next.at(self.newIndex.asSlice()[c]);
+          item: VirtualItem = { .index = e.rowIndex, .id = e.id };
+          try allocated<bool>(self.items.push(item));
+        }
+        self.newIndex.truncate(base);
+      }
+      v := &mut self.lists.asMutSlice()[k];
+      v.seen = false;
+      v.port = port == NO_ENTRY ? NONE : self.next.at(port).id;
+      if (v.port != NONE) try applied(tree.bind(v.port, &v.list, self.items.asSlice()));
+      k++;
+    }
+    return .Ok(true);
+  }
+
+  // After a layout: measures the mounted rows and moves each list's window.
+  // Returns whether a list now wants other items, so the view must render.
+  pub fn settle(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    changed := false;
+    for (k: usize = 0; k < self.lists.len(); k++) {
+      v := &mut self.lists.asMutSlice()[k];
+      if (v.port == NONE) continue;
+      settled := try allocated<Option<bool>>(tree.settle(v.port, &mut v.list));
+      if (match settled { .Some(_) => false, .None => true }) continue;
+      range := v.list.requested();
+      fresh: [64]usize = {};
+      // Compare the wanted indices with the mounted ones without allocating
+      // for windows up to 61 rows.
+      if (range.end - range.first + 3 <= 64) {
+        match tree.virtualIndices(v.port, &v.list, fresh[..]) {
+          .Some(n) => {
+            same := n == v.wanted.len();
+            for (i: usize = 0; same && i < n; i++) same = fresh[i] == v.wanted.asSlice()[i];
+            if (!same) changed = true;
+          },
+          .None => { changed = true; },
+        };
+      } else {
+        changed = true;
+      }
+    }
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr && try (l.ops.settle)(l.ptr, tree)) changed = true;
+    }
+    return .Ok(changed);
+  }
+
+  fn findMark(self: &Self, key: u64, version: u64) -> usize {
+    for (k: usize = 0; k < self.lastMarks.len(); k++) {
+      m := &self.lastMarks.asSlice()[k];
+      if (m.key == key && m.version == version) return k;
+    }
+    return 0xffffffffffffffff;
+  }
+
+  fn mark(self: &mut Self, m: Mark) {
+    if let .Err(_) = self.marks.push(m) { self.broken = true; }
+  }
+
+  // Copies the subtree of last-render mark `k` into the render being built
+  // and returns its root. Entries keep their order, so a dispatch that runs
+  // the lazy view instead sees the same entry indices.
+  fn reuse(self: &mut Self, k: usize) -> u32 {
+    m := self.lastMarks.asSlice()[k];
+    base := @cast<u32>(self.next.len());
+    byteBase := @cast<u32>(self.next.bytes.len());
+    {
+      src := self.last.bytes.asStr()[@cast<usize>(m.byteStart)..@cast<usize>(m.byteEnd)];
+      if let .Err(_) = self.next.bytes.pushStr(src) { self.broken = true; return NO_ENTRY; }
+    }
+    if let .Err(_) = self.next.entries.reserve(@cast<usize>(m.end - m.start)) { self.broken = true; return NO_ENTRY; }
+    for (j := m.start; j < m.end; j++) {
+      e := *self.last.at(j);
+      if (j == m.root) {
+        id := e.id;
+        inner := e.inner;
+        e = m.snapshot;
+        e.id = id;
+        e.inner = inner;
+      }
+      e.parent = shift(e.parent, m.start, m.end, base);
+      e.first = shift(e.first, m.start, m.end, base);
+      e.last = shift(e.last, m.start, m.end, base);
+      e.next = shift(e.next, m.start, m.end, base);
+      e.tag = moved(e.tag, m.byteStart, byteBase);
+      e.classes = moved(e.classes, m.byteStart, byteBase);
+      e.testId = moved(e.testId, m.byteStart, byteBase);
+      e.elementId = moved(e.elementId, m.byteStart, byteBase);
+      e.href = moved(e.href, m.byteStart, byteBase);
+      e.text = moved(e.text, m.byteStart, byteBase);
+      e.label = moved(e.label, m.byteStart, byteBase);
+      e.description = moved(e.description, m.byteStart, byteBase);
+      e.placeholder = moved(e.placeholder, m.byteStart, byteBase);
+      for (s: usize = 0; s < 5; s++) e.styles[s] = moved(e.styles[s], m.byteStart, byteBase);
+      e.source = j;
+      e.pendingSlot = NO_ENTRY;
+      _ := self.next.entries.push(e);
+    }
+    // Lazy subtrees nested inside stay reusable.
+    for (n: usize = 0; n < self.lastMarks.len(); n++) {
+      inner := self.lastMarks.asSlice()[n];
+      if (inner.start < m.start || inner.end > m.end) continue;
+      inner.start = inner.start - m.start + base;
+      inner.end = inner.end - m.start + base;
+      inner.root = inner.root - m.start + base;
+      inner.byteStart = inner.byteStart - m.byteStart + byteBase;
+      inner.byteEnd = inner.byteEnd - m.byteStart + byteBase;
+      inner.snapshot.parent = shift(inner.snapshot.parent, m.start, m.end, base);
+      inner.snapshot.first = shift(inner.snapshot.first, m.start, m.end, base);
+      inner.snapshot.last = shift(inner.snapshot.last, m.start, m.end, base);
+      inner.snapshot.next = shift(inner.snapshot.next, m.start, m.end, base);
+      // Snapshot spans lie inside the copied bytes.
+      inner.snapshot.tag = moved(inner.snapshot.tag, m.byteStart, byteBase);
+      inner.snapshot.classes = moved(inner.snapshot.classes, m.byteStart, byteBase);
+      inner.snapshot.testId = moved(inner.snapshot.testId, m.byteStart, byteBase);
+      inner.snapshot.elementId = moved(inner.snapshot.elementId, m.byteStart, byteBase);
+      inner.snapshot.href = moved(inner.snapshot.href, m.byteStart, byteBase);
+      inner.snapshot.text = moved(inner.snapshot.text, m.byteStart, byteBase);
+      inner.snapshot.label = moved(inner.snapshot.label, m.byteStart, byteBase);
+      inner.snapshot.description = moved(inner.snapshot.description, m.byteStart, byteBase);
+      inner.snapshot.placeholder = moved(inner.snapshot.placeholder, m.byteStart, byteBase);
+      for (s: usize = 0; s < 5; s++) inner.snapshot.styles[s] = moved(inner.snapshot.styles[s], m.byteStart, byteBase);
+      self.mark(inner);
+    }
+    return m.root - m.start + base;
+  }
+
+  fn answer(self: &mut Self, i: u32, capture: bool, reply: Reply<M>) {
+    a: Answer<M> = { .entry = i, .capture = capture, .reply = reply };
+    if let .Err(_) = self.answers.push(a) { self.broken = true; }
+  }
+}
+
+// Builder -------------------------------------------------------------------
+
+impl<M> View<M> {
+  // The nearest value of type T shared by an ancestor component. The view
+  // renders again when that value changes, appears or goes away.
+  pub fn shared<T>(self: &Self) -> Option<&T> {
+    ptr: *void = nullptr;
+    unsafe { ptr = shares.lookup((*self.ui).layers.asSlice(), &mut (*self.ui).reads, Type.id<T>()); }
+    if (ptr == nullptr) return .None;
+    return unsafe { Option<&T>.Some(&*@cast<*T>(ptr)) };
+  }
+
+  fn node(self: &Self, shape: Shape) -> Node<M> {
+    i := unsafe { (*self.ui).record(shape) };
+    n: Node<M> = { .ui = self.ui, .index = i };
+    return n;
+  }
+  fn textNode(self: &Self, shape: Shape, value: str) -> Node<M> {
+    n := self.node(shape);
+    unsafe {
+      s := (*self.ui).span(value);
+      if let .Some(e) = (*self.ui).entry(n.index) { e.text = s; }
+    }
+    return n;
+  }
+
+  pub fn box(self: &Self) -> Node<M> { return self.node(.Box); }
+  pub fn row(self: &Self) -> Node<M> { return self.box().style("display:flex;flex-direction:row"); }
+  pub fn column(self: &Self) -> Node<M> { return self.box().style("display:flex;flex-direction:column"); }
+  pub fn span(self: &Self) -> Node<M> { return self.box().element("span"); }
+  pub fn grid(self: &Self, columns: str, rows: str) -> Node<M> { return self.box().style("display:grid").gridTemplate(columns, rows); }
+  // Reuses the last render's subtree under `key` while `version` matches;
+  // otherwise runs `view`. The subtree is keyed by `key`. Dispatch always
+  // runs `view`, so handlers inside see the current event.
+  pub fn lazy(self: &Self, key: u64, version: u64, view: fn() -> Node<M>) -> Node<M> {
+    ui := self.ui;
+    unsafe {
+      if (!(*ui).dispatching) {
+        k := (*ui).findMark(key, version);
+        if (k != 0xffffffffffffffff) {
+          start := @cast<u32>((*ui).next.len());
+          byteStart := @cast<u32>((*ui).next.bytes.len());
+          root := (*ui).reuse(k);
+          (*ui).stats.reused++;
+          if (root != NO_ENTRY) {
+            m := (*ui).lastMarks.asSlice()[k];
+            m.start = start;
+            m.end = @cast<u32>((*ui).next.len());
+            m.byteStart = byteStart;
+            m.byteEnd = @cast<u32>((*ui).next.bytes.len());
+            m.root = root;
+            m.snapshot = *(*ui).next.at(root);
+            (*ui).mark(m);
+          }
+          n: Node<M> = { .ui = ui, .index = root };
+          return n;
+        }
+      }
+      start := @cast<u32>((*ui).next.len());
+      byteStart := @cast<u32>((*ui).next.bytes.len());
+      n := view();
+      if (n.index == NO_ENTRY || (*ui).next.at(n.index).shape == Shape.Fragment) return n;
+      if let .Some(e) = (*ui).entry(n.index) {
+        e.keyed = true;
+        e.key = key;
+        e.lazy = true;
+        e.version = version;
+      }
+      if (!(*ui).dispatching) {
+        m: Mark = {
+          .key = key, .version = version, .start = start, .end = @cast<u32>((*ui).next.len()),
+          .byteStart = byteStart, .byteEnd = @cast<u32>((*ui).next.bytes.len()), .root = n.index,
+          .snapshot = *(*ui).next.at(n.index),
+        };
+        (*ui).mark(m);
+      }
+      return n;
+    }
+  }
+
+  // A scrolling column of `count` items that mounts only the rows near the
+  // viewport. `itemKey(i)` identifies item `i` across renders; `row(i)`
+  // builds it. Give the list a height; it scrolls vertically.
+  pub fn virtualList(self: &Self, key: u64, count: usize, options: VirtualOptions,
+      itemKey: fn(usize) -> u64, row: fn(usize) -> Node<M>) -> Node<M> {
+    ui := self.ui;
+    k := unsafe { (*ui).virtualFor(key, count, options) };
+    port := self.box().key(key).style("display:flex;flex-direction:column;overflow-y:auto").accessRole(Role.List);
+    if let .Some(e) = unsafe { (*ui).entry(port.index) } { e.isPort = true; e.virtualKey = key; }
+    if (k >= unsafe { (*ui).lists.len() }) return port;
+    w: usize = 0;
+    while (true) {
+      index: usize = 0;
+      unsafe {
+        wanted := &(*ui).lists.asSlice()[k].wanted;
+        if (w >= wanted.len()) break;
+        index = wanted.asSlice()[w];
+      }
+      w++;
+      if (index >= count) continue;
+      n := row(index);
+      if (n.index == NO_ENTRY) continue;
+      shape := unsafe { (*ui).next.at(n.index).shape };
+      if (shape != Shape.Box) n = self.box().child(n);
+      n = n.key(itemKey(index));
+      if let .Some(e) = unsafe { (*ui).entry(n.index) } { e.isRow = true; e.rowIndex = index; }
+      port.append(n);
+    }
+    return port;
+  }
+
+  // Mounts child component `part` under `key`, or updates the one mounted
+  // there, with `props`. Its outputs reach the parent through `map`.
+  pub fn child<A, P, CM, O>(self: &Self, part: Part<A, P, CM, O>, key: u64, props: P, map: *fn(O) -> M) -> Node<M> {
+    ui := self.ui;
+    n := self.box().key(key);
+    tag := Type.id<Instance<A, P, CM, O, M>>();
+    slot: u32 = NO_ENTRY;
+    unsafe {
+      if (!(*ui).dispatching) {
+        made := allocRawArray<PendingChild<A, P, CM, O, M>>((*ui).alloc, 1);
+        match made {
+          .Ok(ptr) => {
+            pc: PendingChild<A, P, CM, O, M> = { .part = part, .props = .Some(props), .map = map };
+            *ptr = pc;
+            ps: PendingSlot<M> = { .ptr = @cast<*void>(ptr), .ops = Instance<A, P, CM, O, M>.ops() };
+            if let .Err(_) = (*ui).pending.push(ps) {
+              Instance<A, P, CM, O, M>.dropPending((*ui).alloc, @cast<*void>(ptr));
+              (*ui).broken = true;
+            } else {
+              slot = @cast<u32>((*ui).pending.len() - 1);
+            }
+          },
+          .Err(_) => { (*ui).broken = true; },
+        };
+      }
+      if let .Some(e) = (*ui).entry(n.index) {
+        e.isChild = true;
+        e.childTag = tag;
+        e.pendingSlot = slot;
+      }
+    }
+    return n;
+  }
+
+  // The allocator of this view, for props that own their data.
+  pub fn allocator(self: &Self) -> AllocRef { return unsafe { (*self.ui).alloc }; }
+
+  // A layer above the whole view. Its children are placed with `anchored`
+  // or their own fixed positions; events inside do not bubble to the node
+  // that declares the overlay.
+  pub fn overlay(self: &Self, key: u64) -> Node<M> {
+    n := self.box().key(key).style("position:fixed;left:0;top:0");
+    if let .Some(e) = unsafe { (*self.ui).entry(n.index) } { e.overlay = true; }
+    return n;
+  }
+
+  // A visually hidden live region announcing `message`.
+  pub fn liveRegion(self: &Self, message: str, live: Live) -> Node<M> {
+    return self.box()
+      .style("position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap")
+      .live(live).child(self.text(message));
+  }
+  // `value` with `places` decimals (at most 9), rounded half away from zero.
+  pub fn decimal(self: &Self, value: f64, places: u32) -> Node<M> {
+    p: u32 = places > 9 ? 9 : places;
+    scale: f64 = 1.0;
+    for (i: u32 = 0; i < p; i++) scale = scale * 10.0;
+    negative := value < 0.0;
+    v: f64 = negative ? 0.0 - value : value;
+    scaled := @cast<u64>(v * scale + 0.5);
+    whole := scaled / @cast<u64>(scale);
+    frac := scaled % @cast<u64>(scale);
+    l: Line = {};
+    if (negative && scaled != 0) { _ := l.push("-"); }
+    _ := l.digits(whole);
+    if (p != 0) {
+      _ := l.push(".");
+      pad: [9]u8 = {};
+      for (i: u32 = 0; i < p; i++) { pad[p - 1 - i] = @cast<u8>(48 + frac % 10); frac = frac / 10; }
+      _ := l.push(@cast<str>(pad[..p]));
+    }
+    return self.text(l.asStr());
+  }
+  pub fn text(self: &Self, value: str) -> Node<M> { return self.textNode(.Text, value); }
+  pub fn number(self: &Self, value: i64) -> Node<M> {
+    digits: [24]u8 = {};
+    n: usize = 0;
+    negative := value < 0;
+    v: u64 = negative ? @cast<u64>(0 - (value + 1)) + 1 : @cast<u64>(value);
+    while (true) {
+      digits[23 - n] = @cast<u8>(48 + v % 10);
+      n++;
+      v = v / 10;
+      if (v == 0) break;
+    }
+    if (negative) { digits[23 - n] = '-'; n++; }
+    return self.text(@cast<str>(digits[24 - n..]));
+  }
+  // An editable single-line field holding `value`.
+  pub fn input(self: &Self, value: str) -> Node<M> {
+    return self.textNode(.Input, value).element("input").tabIndex(0);
+  }
+  pub fn image(self: &Self, url: str) -> Node<M> { return self.node(.Image).element("img").attribute("src", url); }
+  // A focusable box with the button role. Its label becomes its text.
+  pub fn pressable(self: &Self) -> Node<M> {
+    return self.box().element("button").accessRole(.Button).tabIndex(0);
+  }
+  pub fn button(self: &Self, label: str) -> Node<M> {
+    t := self.text(label);
+    kids: [1]Node<M> = { t };
+    return self.pressable().children(kids[..]);
+  }
+  pub fn link(self: &Self, href: str) -> Node<M> {
+    n := self.box().element("a").accessRole(.Link).tabIndex(0);
+    unsafe {
+      s := (*self.ui).span(href);
+      if let .Some(e) = (*self.ui).entry(n.index) { e.href = s; }
+    }
+    return n;
+  }
+  // Groups nodes without an element of their own.
+  pub fn fragment(self: &Self, nodes: &[Node<M>]) -> Node<M> {
+    return self.node(.Fragment).children(nodes);
+  }
+  // Nothing. Keeps a position among unkeyed siblings.
+  pub fn none(self: &Self) -> Node<M> { return self.node(.Empty); }
+  pub fn when(self: &Self, condition: bool, view: fn() -> Node<M>) -> Node<M> {
+    if (!condition) return self.none();
+    return view();
+  }
+  pub fn each<T>(self: &Self, items: &[T], view: fn(&T) -> Node<M>) -> Node<M> {
+    f := self.node(.Fragment);
+    for (i: usize = 0; i < items.len; i++) f.append(view(&items[i]));
+    return f;
+  }
+  pub fn enumerate<T>(self: &Self, items: &[T], view: fn(usize, &T) -> Node<M>) -> Node<M> {
+    f := self.node(.Fragment);
+    for (i: usize = 0; i < items.len; i++) f.append(view(i, &items[i]));
+    return f;
+  }
+  // Whether this pass delivers an event rather than rendering.
+  pub fn dispatching(self: &Self) -> bool { return unsafe { (*self.ui).dispatching }; }
+}
+
+impl<M> Node<M> {
+  fn edit(self: &Self) -> Option<&mut Entry> {
+    return unsafe { (*self.ui).entry(self.index) };
+  }
+  fn span(self: &Self, value: str) -> Span { return unsafe { (*self.ui).span(value) }; }
+  // Attributes on a text node give it an element of its own.
+  fn element_(self: &Self) -> Option<&mut Entry> {
+    e := match self.edit() { .Some(e) => e, .None => { return .None; } };
+    if (e.shape == Shape.Text) e.wrap = true;
+    return .Some(e);
+  }
+
+  // Appends `node` as the last child. Fragments are flattened at commit.
+  pub fn append(self: &Self, node: Node<M>) {
+    if (node.index == NO_ENTRY || self.index == NO_ENTRY) return;
+    unsafe {
+      a := &mut (*self.ui).next;
+      kid := &mut a.entries.asMutSlice()[@cast<usize>(node.index)];
+      if (kid.parent != NO_ENTRY) { (*self.ui).broken = true; return; }
+      kid.parent = self.index;
+      kid.next = NO_ENTRY;
+      parent := &mut a.entries.asMutSlice()[@cast<usize>(self.index)];
+      previous := parent.last;
+      parent.last = node.index;
+      if (previous == NO_ENTRY) parent.first = node.index;
+      else a.entries.asMutSlice()[@cast<usize>(previous)].next = node.index;
+    }
+  }
+  pub fn children(self: Self, nodes: &[Node<M>]) -> Self {
+    for (i: usize = 0; i < nodes.len; i++) self.append(nodes[i]);
+    return self;
+  }
+  pub fn child(self: Self, node: Node<M>) -> Self {
+    self.append(node);
+    return self;
+  }
+  pub fn with(self: Self, apply: fn(Node<M>) -> Node<M>) -> Node<M> { return apply(self); }
+
+  // Identity -----------------------------------------------------------------
+  pub fn key(self: Self, key: u64) -> Self {
+    if let .Some(e) = self.edit() { e.keyed = true; e.key = key; }
+    return self;
+  }
+  pub fn keyText(self: Self, key: str) -> Self { return self.key(textKey(key)); }
+
+  // Element and classes --------------------------------------------------------
+  pub fn element(self: Self, tag: str) -> Self {
+    s := self.span(tag);
+    if let .Some(e) = self.element_() { e.tag = s; }
+    return self;
+  }
+  pub fn className(self: Self, value: str) -> Self { return self.class(value); }
+  pub fn classes(self: Self, values: &[str]) -> Self {
+    n := self;
+    for (i: usize = 0; i < values.len; i++) n = n.class(values[i]);
+    return n;
+  }
+  // Adds one class. Repeated calls accumulate.
+  pub fn class(self: Self, value: str) -> Self {
+    if (value.len == 0) return self;
+    unsafe {
+      a := &mut (*self.ui).next;
+      e := match self.element_() { .Some(e) => *e, .None => { return self; } };
+      joined: Span = {};
+      if (e.classes.len == 0) joined = self.span(value);
+      else {
+        // Copy the old list after the bytes so the joined span is contiguous.
+        start := @cast<u32>(a.bytes.len());
+        old := a.str(e.classes);
+        tmp: [256]u8 = {};
+        n := old.len < 256 ? old.len : 256;
+        for (i: usize = 0; i < n; i++) tmp[i] = old[i];
+        _ := self.span(@cast<str>(tmp[..n]));
+        _ := self.span(" ");
+        _ := self.span(value);
+        joined = { .start = start, .len = @cast<u32>(a.bytes.len()) - start };
+      }
+      if let .Some(m) = self.edit() { m.classes = joined; }
+    }
+    return self;
+  }
+  pub fn classWhen(self: Self, when: bool, value: str) -> Self { return when ? self.class(value) : self; }
+  pub fn classSelect(self: Self, when: bool, on: str, off: str) -> Self { return self.class(when ? on : off); }
+  pub fn testId(self: Self, value: str) -> Self {
+    s := self.span(value);
+    if let .Some(e) = self.element_() { e.testId = s; }
+    return self;
+  }
+  pub fn id(self: Self, value: str) -> Self {
+    s := self.span(value);
+    if let .Some(e) = self.element_() { e.elementId = s; }
+    return self;
+  }
+  pub fn href(self: Self, path: str) -> Self {
+    s := self.span(path);
+    if let .Some(e) = self.element_() { e.href = s; }
+    return self;
+  }
+  // Only `src` is meaningful to the tree today. Others are ignored.
+  pub fn attribute(self: Self, name: str, value: str) -> Self {
+    if (text.eq(name, "src") || text.eq(name, "href")) return self.href(value);
+    return self;
+  }
+
+  // Inline styles, as CSS declaration blocks --------------------------------
+  fn styleFor(self: Self, state: State, block: str) -> Self {
+    unsafe {
+      a := &mut (*self.ui).next;
+      e := match self.element_() { .Some(e) => *e, .None => { return self; } };
+      old := e.styles[@cast<usize>(state)];
+      s: Span = {};
+      if (old.len == 0) s = self.span(block);
+      else {
+        start := @cast<u32>(a.bytes.len());
+        _ := self.span(";");
+        tmp := a.str(old);
+        // Re-append the old block, then the new one, as one span.
+        buf: [512]u8 = {};
+        n := tmp.len < 512 ? tmp.len : 512;
+        for (i: usize = 0; i < n; i++) buf[i] = tmp[i];
+        a.bytes.truncate(@cast<usize>(start));
+        _ := self.span(@cast<str>(buf[..n]));
+        _ := self.span(";");
+        _ := self.span(block);
+        s = { .start = start, .len = @cast<u32>(a.bytes.len()) - start };
+      }
+      if let .Some(m) = self.edit() { m.styles[@cast<usize>(state)] = s; }
+    }
+    return self;
+  }
+  pub fn style(self: Self, block: str) -> Self { return self.styleFor(.Base, block); }
+  pub fn hover(self: Self, block: str) -> Self { return self.styleFor(.Hover, block); }
+  pub fn active(self: Self, block: str) -> Self { return self.styleFor(.Active, block); }
+  pub fn focused(self: Self, block: str) -> Self { return self.styleFor(.Focus, block); }
+  pub fn focusVisible(self: Self, block: str) -> Self { return self.styleFor(.FocusVisible, block); }
+  pub fn width(self: Self, pixels: f32) -> Self { return self.pixels("width", pixels); }
+  pub fn height(self: Self, pixels: f32) -> Self { return self.pixels("height", pixels); }
+  pub fn padding(self: Self, pixels: f32) -> Self { return self.pixels("padding", pixels); }
+  pub fn gap(self: Self, pixels: f32) -> Self { return self.pixels("gap", pixels); }
+  pub fn fontSize(self: Self, pixels: f32) -> Self { return self.pixels("font-size", pixels); }
+  pub fn grow(self: Self, factor: f32) -> Self {
+    l: Line = {};
+    _ := l.push("flex-grow:").number(factor);
+    return self.style(l.asStr());
+  }
+  fn pixels(self: Self, name: str, value: f32) -> Self {
+    l: Line = {};
+    _ := l.push(name).push(":").number(value).push("px");
+    return self.style(l.asStr());
+  }
+  fn declare(self: Self, state: State, name: str, value: str) -> Self {
+    l: Line = {};
+    _ := l.push(name).push(":").push(value);
+    return self.styleFor(state, l.asStr());
+  }
+  // A CSS color such as `#2563eb` or `rgb(0 0 0 / .5)`.
+  pub fn background(self: Self, color: str) -> Self { return self.declare(.Base, "background-color", color); }
+  pub fn color(self: Self, color: str) -> Self { return self.declare(.Base, "color", color); }
+  pub fn cursor(self: Self, value: str) -> Self { return self.declare(.Base, "cursor", value); }
+  pub fn transition(self: Self, value: str) -> Self { return self.declare(.Base, "transition", value); }
+  // Sets `--name` for the base state.
+  pub fn customProperty(self: Self, name: str, value: str) -> Self { return self.customPropertyFor(.Base, name, value); }
+  pub fn customPropertyFor(self: Self, state: State, name: str, value: str) -> Self {
+    l: Line = {};
+    _ := l.push("--").push(name).push(":").push(value);
+    return self.styleFor(state, l.asStr());
+  }
+  // CSS track lists, such as `1fr 2fr` and `auto`. Empty leaves one unset.
+  pub fn gridTemplate(self: Self, columns: str, rows: str) -> Self {
+    n := self;
+    if (columns.len != 0) n = n.declare(.Base, "grid-template-columns", columns);
+    if (rows.len != 0) n = n.declare(.Base, "grid-template-rows", rows);
+    return n;
+  }
+  // Marks a region that drags the window, or one that opts out inside it.
+  pub fn dragRegion(self: Self, value: bool) -> Self { return self.declare(.Base, "app-region", value ? "drag" : "no-drag"); }
+
+  // Accessibility and behavior --------------------------------------------------
+  pub fn accessRole(self: Self, value: Role) -> Self {
+    if let .Some(e) = self.element_() { e.role = value; }
+    return self;
+  }
+  pub fn label(self: Self, value: str) -> Self {
+    s := self.span(value);
+    if let .Some(e) = self.element_() { e.label = s; }
+    return self;
+  }
+  pub fn description(self: Self, value: str) -> Self {
+    s := self.span(value);
+    if let .Some(e) = self.element_() { e.description = s; }
+    return self;
+  }
+  pub fn placeholder(self: Self, value: str) -> Self {
+    s := self.span(value);
+    if let .Some(e) = self.element_() { e.placeholder = s; }
+    return self;
+  }
+  pub fn tabIndex(self: Self, value: i32) -> Self {
+    if let .Some(e) = self.element_() { e.hasTab = true; e.tabIndex = value; }
+    return self;
+  }
+  pub fn disabled(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.disabled = value; }
+    return self;
+  }
+  pub fn hidden(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.hidden = value; }
+    return self;
+  }
+  pub fn inert(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.inert = value; }
+    return self;
+  }
+  pub fn focusTrap(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.focusTrap = value; }
+    return self;
+  }
+  pub fn required(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.required = value; }
+    return self;
+  }
+  pub fn level(self: Self, value: i32) -> Self {
+    if let .Some(e) = self.element_() { e.level = @cast<u8>(value < 0 ? 0 : (value > 255 ? 255 : value)); }
+    return self;
+  }
+  pub fn checked(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.checked = value ? TriState.True : TriState.False; }
+    return self;
+  }
+  pub fn selected(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.selected = value ? TriState.True : TriState.False; }
+    return self;
+  }
+  pub fn expanded(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.expanded = value ? TriState.True : TriState.False; }
+    return self;
+  }
+  pub fn pressed(self: Self, value: TriState) -> Self {
+    if let .Some(e) = self.element_() { e.pressed = value; }
+    return self;
+  }
+  pub fn readOnly(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.readOnly = value ? TriState.True : TriState.False; }
+    return self;
+  }
+  pub fn orientation(self: Self, value: Orientation) -> Self {
+    if let .Some(e) = self.element_() { e.orientation = value; }
+    return self;
+  }
+  pub fn live(self: Self, value: Live) -> Self {
+    if let .Some(e) = self.element_() { e.live = value; }
+    return self;
+  }
+  // Names this node for `anchored`.
+  pub fn anchor(self: Self, key: u64) -> Self {
+    if let .Some(e) = self.element_() { e.hasAnchor = true; e.anchorKey = key; }
+    return self;
+  }
+  // Places this node beside the node named `key`, below it when there is
+  // room and above otherwise. Use it inside an `overlay`.
+  pub fn anchored(self: Self, key: u64, options: AnchorOptions) -> Self {
+    if let .Some(e) = self.element_() { e.isAnchored = true; e.anchoredKey = key; e.anchorOptions = options; }
+    return self;
+  }
+  // Focus this node when it first asks for focus.
+  pub fn takeFocus(self: Self) -> Self { return self.takeFocusWhen(true); }
+  pub fn takeFocusWhen(self: Self, when: bool) -> Self {
+    if let .Some(e) = self.element_() { e.takeFocus = when; }
+    return self;
+  }
+
+  // Events ------------------------------------------------------------------------
+  fn listen(self: &Self, kind: EventKind) -> bool {
+    e := match self.element_() { .Some(e) => e, .None => { return false; } };
+    e.listeners = e.listeners | listenFlag(kind);
+    return unsafe { (*self.ui).dispatching && (*self.ui).kind == kind };
+  }
+  fn event(self: &Self) -> &Input { return unsafe { &*(*self.ui).event }; }
+  fn reply(self: &Self, capture: bool, reply: Reply<M>) {
+    unsafe { (*self.ui).answer(self.index, capture, reply); }
+  }
+
+  pub fn on(self: Self, kind: EventKind, handler: fn(&Input) -> Reply<M>) -> Self {
+    if (self.listen(kind)) self.reply(false, handler(self.event()));
+    return self;
+  }
+  pub fn onCapture(self: Self, kind: EventKind, handler: fn(&Input) -> Reply<M>) -> Self {
+    if (self.listen(kind)) self.reply(true, handler(self.event()));
+    return self;
+  }
+  fn send(self: Self, kind: EventKind, message: M) -> Self {
+    if (self.listen(kind)) {
+      r: Reply<M> = { .message = .Some(message) };
+      self.reply(false, r);
+    }
+    return self;
+  }
+  pub fn onClick(self: Self, message: M) -> Self { return self.send(.Click, message); }
+  pub fn onClickWith(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.Click, handler); }
+  pub fn onFocus(self: Self, message: M) -> Self { return self.send(.Focus, message); }
+  // A click whose `detail` is 2.
+  pub fn onDoubleClick(self: Self, message: M) -> Self {
+    if (self.listen(.Click) && self.event().detail == 2) {
+      r: Reply<M> = { .message = .Some(message) };
+      self.reply(false, r);
+    }
+    return self;
+  }
+  pub fn onPointerCancel(self: Self, message: M) -> Self { return self.send(.PointerCancel, message); }
+  pub fn onPointerDownWith(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.PointerDown, handler); }
+  pub fn onPointerUpWith(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.PointerUp, handler); }
+  pub fn onPointerMoveWith(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.PointerMove, handler); }
+  pub fn onBlur(self: Self, message: M) -> Self { return self.send(.Blur, message); }
+  pub fn onPointerDown(self: Self, message: M) -> Self { return self.send(.PointerDown, message); }
+  pub fn onPointerUp(self: Self, message: M) -> Self { return self.send(.PointerUp, message); }
+  pub fn onPointerEnter(self: Self, message: M) -> Self { return self.send(.PointerEnter, message); }
+  pub fn onPointerLeave(self: Self, message: M) -> Self { return self.send(.PointerLeave, message); }
+  pub fn onLoad(self: Self, message: M) -> Self { return self.send(.Load, message); }
+  pub fn onError(self: Self, message: M) -> Self { return self.send(.Error, message); }
+  pub fn onKeyDown(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.KeyDown, handler); }
+  pub fn onKeyUp(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.KeyUp, handler); }
+  pub fn onWheel(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.Wheel, handler); }
+  pub fn onCloseRequest(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.CloseRequest, handler); }
+  // Enter without modifiers.
+  pub fn onEnter(self: Self, message: M) -> Self {
+    if (self.listen(.KeyDown)) {
+      ev := self.event();
+      if (text.eq(ev.key, "Enter") && ev.modifiers == 0 && !ev.composing) {
+        r: Reply<M> = { .message = .Some(message), .prevent = true };
+        self.reply(false, r);
+      }
+    }
+    return self;
+  }
+  pub fn onInput(self: Self, handler: fn(str) -> M) -> Self {
+    if (self.listen(.Input)) {
+      r: Reply<M> = { .message = .Some(handler(self.event().value)) };
+      self.reply(false, r);
+    }
+    return self;
+  }
+  pub fn onPointerMove(self: Self, handler: fn(f32, f32) -> M) -> Self {
+    if (self.listen(.PointerMove)) {
+      ev := self.event();
+      r: Reply<M> = { .message = .Some(handler(ev.x, ev.y)) };
+      self.reply(false, r);
+    }
+    return self;
+  }
+  pub fn onScroll(self: Self, handler: fn(f32, f32) -> M) -> Self {
+    if (self.listen(.Scroll)) {
+      ev := self.event();
+      r: Reply<M> = { .message = .Some(handler(ev.x, ev.y)) };
+      self.reply(false, r);
+    }
+    return self;
+  }
+  pub fn onLayout(self: Self, handler: fn(f32, f32, f32, f32) -> M) -> Self {
+    if (self.listen(.Layout)) {
+      ev := self.event();
+      r: Reply<M> = { .message = .Some(handler(ev.x, ev.y, ev.width, ev.height)) };
+      self.reply(false, r);
+    }
+    return self;
+  }
+}
+
+// An entry link inside the copied range [start, end), moved to `base`.
+pub fn shift(i: u32, start: u32, end: u32, base: u32) -> u32 {
+  if (i == NO_ENTRY || i < start || i >= end) return NO_ENTRY;
+  return i - start + base;
+}
+
+pub fn moved(s: Span, from: u32, to: u32) -> Span {
+  if (s.len == 0) return {};
+  r: Span = { .start = s.start - from + to, .len = s.len };
+  return r;
+}
+
+// A short CSS declaration built on the stack. Overlong input is cut.
+pub struct Line {
+  bytes: [512]u8,
+  len: usize,
+}
+
+impl Line {
+  pub fn push(self: &mut Self, value: str) -> &mut Self {
+    for (i: usize = 0; i < value.len && self.len < 512; i++) { self.bytes[self.len] = value[i]; self.len++; }
+    return self;
+  }
+  pub fn digits(self: &mut Self, value: u64) -> &mut Self {
+    d: [20]u8 = {};
+    n: usize = 0;
+    v := value;
+    while (true) { d[19 - n] = @cast<u8>(48 + v % 10); n++; v = v / 10; if (v == 0) break; }
+    return self.push(@cast<str>(d[20 - n..]));
+  }
+  // Up to three decimals, without trailing zeros.
+  pub fn number(self: &mut Self, value: f32) -> &mut Self {
+    v := value;
+    if (v < 0) { _ := self.push("-"); v = 0 - v; }
+    whole := @cast<u64>(v);
+    frac := @cast<u64>((v - @cast<f32>(whole)) * 1000 + 0.5);
+    if (frac >= 1000) { whole++; frac = 0; }
+    _ := self.digits(whole);
+    if (frac != 0) {
+      _ := self.push(".");
+      if (frac < 100) { _ := self.push("0"); }
+      if (frac < 10) { _ := self.push("0"); }
+      while (frac % 10 == 0) frac = frac / 10;
+      _ := self.digits(frac);
+    }
+    return self;
+  }
+  pub fn asStr(self: &Self) -> str { return @cast<str>(self.bytes[..self.len]); }
+}
+
+pub fn pushNumber(b: &mut ByteBuf, value: f32) -> Result<bool, AllocError> {
+  v := value;
+  if (v < 0) { try b.push('-'); v = 0 - v; }
+  whole := @cast<u64>(v);
+  try b.pushU64(whole);
+  frac := @cast<u64>((v - @cast<f32>(whole)) * 1000 + 0.5);
+  if (frac >= 1000) frac = 999;
+  if (frac != 0) {
+    try b.push('.');
+    if (frac < 100) try b.push('0');
+    if (frac < 10) try b.push('0');
+    while (frac % 10 == 0) frac = frac / 10;
+    try b.pushU64(frac);
+  }
+  return .Ok(true);
+}
+
+// Diff --------------------------------------------------------------------------
+
+pub fn setOwnedText(strings: &mut Vec<Owned>, tree: &mut Tree, id: u32, a: &Arena, span: Span) -> Result<bool, Failure> {
+  o := &mut strings.asMutSlice()[@cast<usize>(id)];
+  o.text.clear();
+  try allocated<bool>(o.text.pushStr(a.str(span)));
+  return applied(tree.setText(id, o.text.asStr()));
+}
+
+pub fn sameStr(a: &Arena, x: Span, b: &Arena, y: Span) -> bool {
+  return text.eq(a.str(x), b.str(y));
+}
+
+// Children that match must agree on shape, element and wrapping.
+pub fn kindOf(a: &Arena, e: &Entry) -> u32 {
+  tag := textKey(a.str(e.tag));
+  if (e.isChild) return @cast<u32>(e.shape) | 0x400u32 | (@cast<u32>(e.childTag ^ (e.childTag >> 32)) & 0xffff0000u32);
+  return @cast<u32>(e.shape) | (e.wrap ? 0x100u32 : 0) | (e.overlay ? 0x200u32 : 0) | (@cast<u32>(tag) & 0xffff0000u32);
+}
+
+pub fn nodeKind(shape: Shape) -> NodeKind {
+  return match shape {
+    .Text => NodeKind.Text, .Input => NodeKind.Input, .Image => NodeKind.Image,
+    .Box | .Fragment | .Empty => NodeKind.Box,
+  };
+}
+
+// The element children of `parent` (the render's top level for NO_ENTRY),
+// with fragments spliced in place. Appends to `out`.
+// Whether entry `i` hangs from the view's root.
+pub fn hangsFromRoot(a: &Arena, i: u32) -> bool {
+  c := i;
+  while (a.at(c).parent != NO_ENTRY) c = a.at(c).parent;
+  return c == a.root;
+}
+
+pub fn kids(a: &Arena, parent: u32, out: &mut Vec<u32>, stack: &mut Vec<u32>) -> Result<bool, AllocError> {
+  base := stack.len();
+  c := a.firstChild(parent);
+  while (true) {
+    if (c == NO_ENTRY) {
+      if (stack.len() == base) break;
+      c = match stack.pop() { .Some(v) => v, .None => NO_ENTRY };
+      continue;
+    }
+    e := a.at(c);
+    if (e.shape == Shape.Fragment) {
+      try stack.push(a.nextSibling(c));
+      c = e.first;
+      continue;
+    }
+    if (!e.overlay || parent == NO_ENTRY) try out.push(c);
+    c = a.nextSibling(c);
+  }
+  // The container holds the view's root, then every overlay in the view.
+  if (parent == NO_ENTRY && a.root != NO_ENTRY) {
+    for (i: usize = 0; i < a.len(); i++) {
+      k := @cast<u32>(i);
+      if (k != a.root && a.at(k).overlay && hangsFromRoot(a, k)) try out.push(k);
+    }
+  }
+  return .Ok(true);
+}
+
+
+impl<M> Ui<M> {
+  fn behavior(self: &Self, i: u32) -> Behavior {
+    a := &self.next;
+    e := a.at(i);
+    b := Behavior.make(nodeKind(e.shape));
+    tag := a.str(e.tag);
+    if (tag.len != 0) b.setElement(tag);
+    if (e.role != Role.None) b.setRole(e.role);
+    if (e.hasTab) b.tabIndex = e.tabIndex;
+    b.disabled = e.disabled;
+    b.ariaHidden = e.hidden;
+    b.inert = e.inert;
+    b.focusTrap = e.focusTrap;
+    b.required = e.required;
+    b.level = e.level;
+    b.checked = e.checked;
+    b.selected = e.selected;
+    b.expanded = e.expanded;
+    b.pressed = e.pressed;
+    b.inputReadOnly = e.readOnly;
+    b.orientation = e.orientation;
+    if (e.live != Live.Off) b.setLive(e.live);
+    b.listeners = e.listeners;
+    o := &self.strings.asSlice()[@cast<usize>(e.id)];
+    b.label = o.label.asStr();
+    b.description = o.description.asStr();
+    return b;
+  }
+
+  fn sameBehavior(self: &Self, old: u32, i: u32) -> bool {
+    p := &self.last;
+    n := &self.next;
+    x := p.at(old);
+    y := n.at(i);
+    return x.role == y.role && x.hasTab == y.hasTab && x.tabIndex == y.tabIndex && x.disabled == y.disabled &&
+      x.hidden == y.hidden && x.inert == y.inert && x.focusTrap == y.focusTrap && x.required == y.required &&
+      x.level == y.level && x.checked == y.checked && x.selected == y.selected && x.expanded == y.expanded &&
+      x.pressed == y.pressed && x.readOnly == y.readOnly && x.listeners == y.listeners &&
+      x.orientation == y.orientation && x.live == y.live &&
+      sameStr(p, x.tag, n, y.tag) && sameStr(p, x.label, n, y.label) && sameStr(p, x.description, n, y.description);
+  }
+
+  fn setStrings(self: &mut Self, i: u32) -> Result<bool, Failure> {
+    e := *self.next.at(i);
+    o := &mut self.strings.asMutSlice()[@cast<usize>(e.id)];
+    o.label.clear();
+    try allocated<bool>(o.label.pushStr(self.next.str(e.label)));
+    o.description.clear();
+    try allocated<bool>(o.description.pushStr(self.next.str(e.description)));
+    return .Ok(true);
+  }
+
+  // The entry's text, copied into the buffer owned by tree node `id`.
+  fn setText(self: &mut Self, tree: &mut Tree, id: u32, span: Span) -> Result<bool, Failure> {
+    return setOwnedText(&mut self.strings, tree, id, &self.next, span);
+  }
+
+  fn textId(self: &Self, e: &Entry) -> u32 { return e.wrap ? e.inner : e.id; }
+
+  // Resolves the inline styles of entry `i` of `arena` into tree node `id`
+  // for the hover target `hover` and the tree's focus.
+  // The tree id of the nearest ancestor of entry `i` with a node, or the
+  // container.
+  // Shares `value` with the child components of this view, by type. The
+  // root of a driver shares this way; components use `Part.shares`.
+  pub fn share<T>(self: &mut Self, value: T) -> Result<bool, Failure> {
+    changed := try allocated<bool>(self.provided.share<T>(value));
+    if (changed) self.childChanged = true;
+    return .Ok(changed);
+  }
+  pub fn unshare<T>(self: &mut Self) -> bool {
+    removed := self.provided.remove<T>();
+    if (removed) self.childChanged = true;
+    return removed;
+  }
+
+  // Adds the subscriptions of the mounted child components, each in the
+  // scope of its route.
+  pub fn subscribe(self: &Self, subs: &mut Subscriptions) {
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr == nullptr) continue;
+      if (!subs.enter(Handle.make(0, l.serial))) return;
+      (l.ops.subscribe)(l.ptr, subs);
+      subs.leave();
+    }
+  }
+
+  // Delivers a scoped subscription event to the child its route names and
+  // returns the message it maps to for this view, if any.
+  pub fn deliverChild(self: &mut Self, token: u64, ev: &Event) -> Result<Option<M>, AllocError> {
+    if (ev.route.len == 0) return .Ok(.None);
+    serial := ev.route[0].id();
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr == nullptr || l.serial != serial) continue;
+      scoped := *ev;
+      scoped.route = ev.route[1..];
+      outs := Vec<Option<M>>.new(self.alloc);
+      handled := try (l.ops.deliver)(l.ptr, token, &scoped, @cast<*void>(&mut outs));
+      if (handled) self.childChanged = true;
+      for (j: usize = 0; j < outs.len(); j++) {
+        if let .Some(m) = ops.take<M>(&mut outs.asMutSlice()[j]) { return .Ok(.Some(m)); }
+      }
+      return .Ok(.None);
+    }
+    return .Ok(.None);
+  }
+
+  pub fn subscribeHook(context: *void, subs: &mut Subscriptions) {
+    unsafe { (*@cast<*Ui<M>>(context)).subscribe(subs); }
+  }
+  pub fn handleHook(context: *void, token: u64, ev: &Event) -> Option<M> {
+    got: Option<M> = .None;
+    unsafe {
+      got = match (*@cast<*Ui<M>>(context)).deliverChild(token, ev) { .Ok(v) => v, .Err(_) => .None };
+    }
+    return got;
+  }
+
+  // The runtime extension that routes child subscriptions through this
+  // view. Pass it to `runtime.extend` again whenever the Ui moved.
+  pub fn extension(self: &mut Self) -> Extension<M> {
+    x: Extension<M> = { .context = @cast<*void>(self), .subscriptions = Self.subscribeHook, .handle = Self.handleHook };
+    return x;
+  }
+
+  pub fn hasChildren(self: &Self) -> bool {
+    for (k: usize = 0; k < self.lives.len(); k++) if (self.lives.asSlice()[k].ptr != nullptr) return true;
+    return false;
+  }
+
+  // Measures text nodes with `m` from the next render on, using each
+  // node's inherited font. Child components share it.
+  pub fn measureWith(self: &mut Self, m: Measurer) {
+    p := self.pool();
+    unsafe { (*p).measurer = m; (*p).measuring = true; }
+  }
+
+  // The font tree node `id` resolved from its cascade and its parents.
+  pub fn font(self: &Self, id: u32) -> Font {
+    p := self.poolOf();
+    f := Font.initial();
+    unsafe { f = (*p).font(id); }
+    return f;
+  }
+
+  // The paint style of tree node `id`, from its cascade.
+  pub fn look(self: &Self, id: u32) -> Look {
+    p := self.poolOf();
+    unsafe {
+      if (@cast<usize>(id) < (*p).looks.len()) return (*p).looks.asSlice()[@cast<usize>(id)];
+    }
+    blank: Look = {};
+    return blank;
+  }
+
+  // Fills `out` with paint styles by tree id for `silkui.paint.render` and
+  // `Host.present`. Returns how many entries were written.
+  pub fn paints(self: &Self, out: &mut [Paint]) -> usize {
+    p := self.poolOf();
+    n: usize = 0;
+    unsafe {
+      n = (*p).looks.len();
+      if (n > out.len) n = out.len;
+      for (i: usize = 0; i < n; i++) { out[i] = painted(&(*p).looks.asSlice()[i]); }
+    }
+    return n;
+  }
+
+  // Whether entry `i` has hover, active or focus styles.
+  fn stateful(a: &Arena, i: u32) -> bool {
+    e := a.at(i);
+    return e.styles[1].len != 0 || e.styles[2].len != 0 || e.styles[3].len != 0 || e.styles[4].len != 0;
+  }
+
+  // Positions the anchored nodes of the last render next to their anchors.
+  // Call after every layout of the tree, with the same scratch and size.
+  pub fn place(self: &mut Self, tree: &mut Tree, scratch: &mut [layout.Node], width: f32, height: f32) -> Result<bool, Failure> {
+    a := &self.last;
+    if (!self.placed) {
+      self.placed = true;
+      for (i: usize = 0; i < a.len(); i++) {
+        e := a.at(@cast<u32>(i));
+        if (!e.isAnchored || e.id == NONE) continue;
+        target := NONE;
+        for (j: usize = 0; j < a.len(); j++) {
+          t := a.at(@cast<u32>(j));
+          if (t.hasAnchor && t.anchorKey == e.anchoredKey && t.id != NONE) target = t.id;
+        }
+        if (target == NONE) continue;
+        if let .Some(p) = Popup.bind(tree, e.id, target, e.anchorOptions) {
+          try allocated<bool>(self.popups.push(p));
+        }
+      }
+    }
+    for (k: usize = 0; k < self.popups.len(); k++) {
+      if (!self.popups.asSlice()[k].frame(tree, scratch, width, height)) return .Err(.Mutation(Status.BadMove));
+    }
+    placed := self.popups.len() != 0;
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr && try (l.ops.place)(l.ptr, tree, scratch, width, height)) placed = true;
+    }
+    return .Ok(placed);
+  }
+
+  // Applies state styles again after the host's hover target or the tree's
+  // focus or pressed node changed. Render already does this for every node
+  // whose styles changed.
+  pub fn restyle(self: &mut Self, tree: &mut Tree, hover: u32) -> Result<usize, Failure> {
+    self.hover = hover;
+    count: usize = 0;
+    for (i: usize = 0; i < self.last.len(); i++) {
+      k := @cast<u32>(i);
+      if (!Self.stateful(&self.last, k) && !staleEntry(&self.last, k, self.poolOf(), self.container)) continue;
+      try restyleEntry(tree, &self.last, k, hover, &self.metrics, self.poolOf(), self.container);
+      count++;
+    }
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr) count += try (l.ops.restyle)(l.ptr, tree, hover);
+    }
+    return .Ok(count);
+  }
+
+  fn sameStyles(self: &Self, old: u32, i: u32) -> bool {
+    x := self.last.at(old);
+    y := self.next.at(i);
+    for (k: usize = 0; k < 5; k++) {
+      if (!sameStr(&self.last, x.styles[k], &self.next, y.styles[k])) return false;
+    }
+    return true;
+  }
+
+  // Creates the tree nodes of entry `i` and its subtree, unattached.
+  fn create(self: &mut Self, tree: &mut Tree, i: u32) -> Result<bool, Failure> {
+    e := *self.next.at(i);
+    if (e.shape == Shape.Empty) return .Ok(true);
+    id := try self.allocId();
+    self.next.entries.asMutSlice()[@cast<usize>(i)].id = id;
+    try applied(tree.create(id, e.wrap ? NodeKind.Box : nodeKind(e.shape)));
+    self.stats.created++;
+    try self.setStrings(i);
+    try applied(tree.setBehavior(id, self.behavior(i)));
+    if (e.wrap) {
+      inner := try self.allocId();
+      self.next.entries.asMutSlice()[@cast<usize>(i)].inner = inner;
+      try applied(tree.create(inner, NodeKind.Text));
+      try self.setText(tree, inner, e.text);
+      try applied(tree.append(id, inner));
+    } else if (e.shape == Shape.Text || e.shape == Shape.Input) {
+      try self.setText(tree, id, e.text);
+    }
+    // After the inner text exists, so it gets its paint and measurement.
+    try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
+    if (e.takeFocus) self.focusRequest = id;
+    if (e.isChild) self.next.entries.asMutSlice()[@cast<usize>(i)].instance = NO_ENTRY;
+    if (e.shape != Shape.Box || e.isChild) return .Ok(true);
+    base := self.newIndex.len();
+    try allocated<bool>(kids(&self.next, i, &mut self.newIndex, &mut self.path));
+    end := self.newIndex.len();
+    for (k := base; k < end; k++) {
+      c := self.newIndex.asSlice()[k];
+      try self.create(tree, c);
+      cid := self.next.at(c).id;
+      if (cid != NONE) try applied(tree.append(id, cid));
+    }
+    self.newIndex.truncate(base);
+    return .Ok(true);
+  }
+
+  // Releases the ids of old entry `i` and its subtree. The caller already
+  // destroyed the tree nodes.
+  fn release(self: &mut Self, i: u32) -> Result<bool, Failure> {
+    e := *self.last.at(i);
+    if (e.shape == Shape.Empty) return .Ok(true);
+    try self.releaseId(e.id);
+    try self.releaseId(e.inner);
+    if (e.isChild) {
+      try self.unmount(e.instance);
+      return .Ok(true);
+    }
+    if (e.shape != Shape.Box) return .Ok(true);
+    base := self.oldIndex.len();
+    try allocated<bool>(kids(&self.last, i, &mut self.oldIndex, &mut self.path));
+    end := self.oldIndex.len();
+    for (k := base; k < end; k++) {
+      c := self.oldIndex.asSlice()[k];
+      try self.release(c);
+    }
+    self.oldIndex.truncate(base);
+    return .Ok(true);
+  }
+
+  // Brings the tree node of old entry `old` up to date with entry `i`.
+  fn update(self: &mut Self, tree: &mut Tree, old: u32, i: u32) -> Result<bool, Failure> {
+    x := *self.last.at(old);
+    if (x.shape == Shape.Empty) return .Ok(true);
+    {
+      y := &mut self.next.entries.asMutSlice()[@cast<usize>(i)];
+      y.id = x.id;
+      y.inner = x.inner;
+      y.instance = x.instance;
+    }
+    y := *self.next.at(i);
+    changed := false;
+    if (!self.sameBehavior(old, i)) {
+      try self.setStrings(i);
+      try applied(tree.setBehavior(y.id, self.behavior(i)));
+      changed = true;
+    }
+    retext := false;
+    if ((y.shape == Shape.Text || y.shape == Shape.Input) && !sameStr(&self.last, x.text, &self.next, y.text)) {
+      target := self.textId(&y);
+      try self.setText(tree, target, y.text);
+      changed = true;
+      retext = y.shape == Shape.Text;
+    }
+    if (retext || !self.sameStyles(old, i) || Self.stateful(&self.next, i) || staleEntry(&self.next, i, self.poolOf(), self.container)) {
+      try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
+      changed = true;
+    }
+    if (y.takeFocus && !x.takeFocus) self.focusRequest = y.id;
+    if (changed) self.stats.updated++;
+    // A reused lazy subtree still matches its source: the children keep
+    // their tree nodes as they are.
+    if (y.lazy && y.source == old && x.lazy && x.version == y.version) return .Ok(true);
+    if (y.isChild) return .Ok(true);
+    if (y.shape == Shape.Box) try self.reconcile(tree, y.id, old, i);
+    return .Ok(true);
+  }
+
+  // Matches the children of old entry `old` with those of entry `i` and
+  // writes the moves under tree node `parent`.
+  fn reconcile(self: &mut Self, tree: &mut Tree, parent: u32, old: u32, i: u32) -> Result<bool, Failure> {
+    oldBase := self.oldIndex.len();
+    newBase := self.newIndex.len();
+    try allocated<bool>(kids(&self.last, old, &mut self.oldIndex, &mut self.path));
+    try allocated<bool>(kids(&self.next, i, &mut self.newIndex, &mut self.path));
+    oldCount := self.oldIndex.len() - oldBase;
+    newCount := self.newIndex.len() - newBase;
+    self.oldKids.clear();
+    self.newKids.clear();
+    for (k: usize = 0; k < oldCount; k++) {
+      e := *self.last.at(self.oldIndex.asSlice()[oldBase + k]);
+      c: Child = { .key = e.key, .kind = kindOf(&self.last, &e), .keyed = e.keyed };
+      try allocated<bool>(self.oldKids.push(c));
+    }
+    for (k: usize = 0; k < newCount; k++) {
+      e := *self.next.at(self.newIndex.asSlice()[newBase + k]);
+      c: Child = { .key = e.key, .kind = kindOf(&self.next, &e), .keyed = e.keyed };
+      try allocated<bool>(self.newKids.push(c));
+    }
+    try allocated<usize>(self.diff.reconcile(self.oldKids.asSlice(), self.newKids.asSlice()));
+    // Copy the plan out: the recursion below reuses the diff state.
+    planBase := self.plans.len();
+    for (k: usize = 0; k < newCount; k++) {
+      o := self.diff.oldIndex(k);
+      p: Plan = { .old = o == NO_INDEX ? NO_ENTRY : self.oldIndex.asSlice()[oldBase + o], .next = self.newIndex.asSlice()[newBase + k] };
+      try allocated<bool>(self.plans.push(p));
+    }
+    insertBase := self.inserts.len();
+    opCount := self.diff.operations().len;
+    for (k: usize = 0; k < opCount; k++) {
+      op := self.diff.operations()[k];
+      if (op.kind == Kind.Destroy) {
+        m: Move = { .destroy = true, .index = self.oldIndex.asSlice()[oldBase + op.old], .before = NO_ENTRY };
+        try allocated<bool>(self.inserts.push(m));
+      } else if (op.kind == Kind.InsertBefore) {
+        m: Move = { .index = @cast<u32>(op.index), .before = op.before == NO_INDEX ? NO_ENTRY : @cast<u32>(op.before) };
+        try allocated<bool>(self.inserts.push(m));
+      }
+    }
+    self.oldIndex.truncate(oldBase);
+    self.newIndex.truncate(newBase);
+    planEnd := self.plans.len();
+    insertEnd := self.inserts.len();
+    // Destroy unmatched old children first, so their ids can be reused.
+    for (k := insertBase; k < insertEnd; k++) {
+      m := self.inserts.asSlice()[k];
+      if (!m.destroy) continue;
+      e := *self.last.at(m.index);
+      if (e.id != NONE) {
+        try applied(tree.destroy(e.id));
+        self.stats.destroyed++;
+      }
+      try self.release(m.index);
+    }
+    for (k := planBase; k < planEnd; k++) {
+      p := self.plans.asSlice()[k];
+      if (p.old == NO_ENTRY) try self.create(tree, p.next);
+      else try self.update(tree, p.old, p.next);
+    }
+    for (k := insertBase; k < insertEnd; k++) {
+      m := self.inserts.asSlice()[k];
+      if (m.destroy) continue;
+      child := self.next.at(self.plans.asSlice()[planBase + @cast<usize>(m.index)].next).id;
+      if (child == NONE) continue;
+      before := NONE;
+      if (m.before != NO_ENTRY) {
+        // The next sibling with a tree node. Empty entries have none.
+        for (j := planBase + @cast<usize>(m.before); j < planEnd && before == NONE; j++) {
+          before = self.next.at(self.plans.asSlice()[j].next).id;
+        }
+      }
+      try applied(tree.insertBefore(parent, child, before));
+      self.stats.moved++;
+    }
+    self.plans.truncate(planBase);
+    self.inserts.truncate(insertBase);
+    return .Ok(true);
+  }
+}
+
+// Rendering and dispatch -----------------------------------------------------------
+
+impl<M> Ui<M> {
+  fn build<A>(self: &mut Self, model: &A, view: fn(&A, &View<M>) -> Node<M>) -> Result<bool, Failure> {
+    root: u32 = NO_ENTRY;
+    {
+      v: View<M> = { .ui = unsafe { @cast<*Ui<M>>(self) } };
+      root = view(model, &v).index;
+    }
+    if (self.broken) {
+      self.broken = false;
+      return .Err(.OutOfMemory);
+    }
+    self.next.root = root;
+    return .Ok(true);
+  }
+
+  // Runs `view` and applies the difference from the last render to `tree`.
+  // The view's root becomes the only child of a container box that the
+  // first render creates and makes the tree root.
+  pub fn render<A>(self: &mut Self, tree: &mut Tree, model: &A, view: fn(&A, &View<M>) -> Node<M>) -> Result<Stats, Failure> {
+    return self.renderAt<A>(tree, NONE, model, view);
+  }
+
+  // As `render`, with the view's root under the existing box `host`
+  // instead of a new tree root. Child components render this way.
+  pub fn renderAt<A>(self: &mut Self, tree: &mut Tree, host: u32, model: &A, view: fn(&A, &View<M>) -> Node<M>) -> Result<Stats, Failure> {
+    self.stats = {};
+    // Give anchored nodes their own styles back before the diff restyles them.
+    for (k: usize = 0; k < self.popups.len(); k++) { _ := self.popups.asMutSlice()[k].clear(tree); }
+    self.popups.clear();
+    self.placed = false;
+    self.tree = tree;
+    self.reads.reset();
+    self.begin(false);
+    built := self.build<A>(model, view);
+    self.tree = nullptr;
+    if let .Err(e) = built {
+      self.dropPending();
+      return .Err(e);
+    }
+    if (self.container == NONE) {
+      if (host != NONE) self.container = host;
+      else {
+        id := try self.allocId();
+        try applied(tree.create(id, NodeKind.Box));
+        try applied(tree.setRoot(id));
+        self.container = id;
+      }
+    }
+    container := self.container;
+    reconciled := self.reconcile(tree, container, NO_ENTRY, NO_ENTRY);
+    if let .Err(e) = reconciled {
+      self.dropPending();
+      return .Err(e);
+    }
+    try self.bindLists(tree);
+    try self.mountChildren(tree);
+    if (self.focusRequest != NONE) {
+      try applied(tree.focus(self.focusRequest));
+      self.focusRequest = NONE;
+    }
+    ops.swap<Arena>(&mut self.next, &mut self.last);
+    ops.swap<Vec<Mark>>(&mut self.marks, &mut self.lastMarks);
+    self.renders++;
+    return .Ok(self.stats);
+  }
+
+  // Child components ------------------------------------------------------------
+
+  fn dropPending(self: &mut Self) {
+    for (k: usize = 0; k < self.pending.len(); k++) {
+      p := self.pending.asSlice()[k];
+      if (p.used) (p.ops.freePending)(self.alloc, p.ptr);
+      else (p.ops.dropPending)(self.alloc, p.ptr);
+    }
+    self.pending.clear();
+  }
+
+  fn unmount(self: &mut Self, live: u32) -> Result<bool, Failure> {
+    if (live == NO_ENTRY || @cast<usize>(live) >= self.lives.len()) return .Ok(false);
+    pool := self.pool();
+    l := &mut self.lives.asMutSlice()[@cast<usize>(live)];
+    if (l.ptr == nullptr) return .Ok(false);
+    result := (l.ops.release)(l.ptr, pool);
+    (l.ops.destroy)(l.alloc, l.ptr);
+    l.ptr = nullptr;
+    self.childChanged = true;
+    _ := try result;
+    return .Ok(true);
+  }
+
+  // Mounts the children this render declared, hands them their props and
+  // renders the ones whose model or props changed.
+  fn shareBelow(self: &mut Self) -> Result<bool, Failure> {
+    self.below.clear();
+    own: *Shares = &mut self.provided;
+    try allocated<bool>(self.below.push(own));
+    for (k: usize = 0; k < self.layers.len(); k++) try allocated<bool>(self.below.push(self.layers.asSlice()[k]));
+    return .Ok(true);
+  }
+
+  // Without rendering this view: lets each mounted child render again if
+  // a shared value it read changed, and passes the check further down.
+  pub fn revisit(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    if (!self.hasChildren()) return .Ok(false);
+    try self.shareBelow();
+    pool := self.pool();
+    above: *Vec<*Shares> = &mut self.below;
+    any := false;
+    for (i: usize = 0; i < self.last.len(); i++) {
+      e := *self.last.at(@cast<u32>(i));
+      if (!e.isChild || e.id == NONE || e.instance == NO_ENTRY) continue;
+      l := &self.lives.asSlice()[@cast<usize>(e.instance)];
+      if (l.ptr == nullptr) continue;
+      if (try (l.ops.render)(l.ptr, tree, e.id, pool, above)) any = true;
+    }
+    return .Ok(any);
+  }
+
+  fn mountChildren(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    pool := self.pool();
+    capacity := unsafe { (*pool).capacity };
+    if let .Err(e) = self.shareBelow() { self.dropPending(); return .Err(e); }
+    above: *Vec<*Shares> = &mut self.below;
+    for (i: usize = 0; i < self.next.len(); i++) {
+      e := *self.next.at(@cast<u32>(i));
+      if (!e.isChild || e.id == NONE) continue;
+      live := e.instance;
+      if (e.pendingSlot != NO_ENTRY) {
+        slot := &mut self.pending.asMutSlice()[@cast<usize>(e.pendingSlot)];
+        if (live == NO_ENTRY) {
+          serial := unsafe { (*pool).nextSerial() };
+          made := (slot.ops.mount)(self.alloc, slot.ptr, capacity, serial);
+          ptr := match made { .Ok(v) => v, .Err(_) => { self.dropPending(); return .Err(.OutOfMemory); } };
+          slot.used = true;
+          self.childChanged = true;
+          l: Mounted<M> = { .alloc = self.alloc, .ptr = ptr, .ops = slot.ops, .serial = serial };
+          k: usize = 0;
+          while (k < self.lives.len() && self.lives.asSlice()[k].ptr != nullptr) k++;
+          if (k == self.lives.len()) {
+            if let .Err(_) = self.lives.push(l) { self.dropPending(); return .Err(.OutOfMemory); }
+          } else {
+            self.lives.asMutSlice()[k] = l;
+          }
+          live = @cast<u32>(k);
+          self.next.entries.asMutSlice()[i].instance = live;
+        } else {
+          (slot.ops.refresh)(self.lives.asSlice()[@cast<usize>(live)].ptr, slot.ptr);
+          slot.used = true;
+        }
+      }
+      if (live == NO_ENTRY) continue;
+      l := &self.lives.asSlice()[@cast<usize>(live)];
+      if let .Err(e) = (l.ops.render)(l.ptr, tree, e.id, pool, above) {
+        self.dropPending();
+        return .Err(e);
+      }
+    }
+    self.dropPending();
+    return .Ok(true);
+  }
+
+  fn collectChildren(self: &mut Self, ev: &Input) -> Result<bool, Failure> {
+    pool := self.pool();
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr) try (l.ops.collect)(l.ptr, ev, pool);
+    }
+    return .Ok(true);
+  }
+
+  // Applies the messages child handlers queued, children first, and queues
+  // their mapped outputs here. Returns the number of child updates.
+  fn flushChildren(self: &mut Self) -> Result<usize, AllocError> {
+    count: usize = 0;
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr) count += try (l.ops.flush)(l.ptr, @cast<*void>(&mut self.queue));
+    }
+    return .Ok(count);
+  }
+
+  // Builds the view for one event and gathers the handlers of this Ui and
+  // its children. False when the view no longer matches its last render.
+  fn prepare<A>(self: &mut Self, ev: &Input, model: &A, view: fn(&A, &View<M>) -> Node<M>) -> Result<bool, Failure> {
+    self.begin(true);
+    self.kind = ev.kind;
+    self.event = ev;
+    built := self.build<A>(model, view);
+    self.dispatching = false;
+    self.event = nullptr;
+    try built;
+    try self.collectChildren(ev);
+    if (self.next.len() != self.last.len()) {
+      self.answers.clear();
+      return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  // Delivers the handlers on tree node `node` for one phase, here and in
+  // the children.
+  fn answerAt(self: &mut Self, node: u32, capture: bool, w: &mut Walk) -> Result<bool, AllocError> {
+    for (k: usize = 0; k < self.answers.len() && !w.stop; k++) {
+      a := &mut self.answers.asMutSlice()[k];
+      if (a.capture != capture) continue;
+      e := self.last.at(a.entry);
+      if (e.id != node && e.inner != node) continue;
+      if (a.reply.prevent) w.prevent = true;
+      w.stop = a.reply.stop;
+      if let .Some(msg) = ops.take<M>(&mut a.reply.message) { try self.queue.push(.Some(msg)); }
+    }
+    for (k: usize = 0; k < self.lives.len() && !w.stop; k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr) try (l.ops.answer)(l.ptr, node, capture, w);
+    }
+    return .Ok(true);
+  }
+
+  // Delivers `ev` along `ev.path`, tree ids from the root to the target,
+  // to the handlers the view attaches for `ev.kind`, then settles the
+  // runtime. A target at a text node is delivered to its element.
+  pub fn dispatch<A>(self: &mut Self, rt: &mut Runtime<A, M>, view: fn(&A, &View<M>) -> Node<M>, ev: &Input) -> Result<Outcome, Failure> {
+    out: Outcome = {};
+    // A view that no longer matches its last render cannot be dispatched
+    // to safely. The host renders again before the next event.
+    if (!try self.prepare<A>(ev, rt.model(), view)) return .Ok(out);
+    if (ev.path.len != 0 && match rt.journal() { .Some(_) => true, .None => false }) {
+      try delivered<bool>(rt.cause(ev.kind == EventKind.CloseRequest ? "close" : eventName(ev.kind), ev.path[ev.path.len - 1]));
+    }
+    walk := Propagation.over(ev.kind, ev.path);
+    w: Walk = {};
+    while (!w.stop) {
+      step := match walk.next() { .Some(s) => s, .None => { break; } };
+      capture := step.phase != Phase.Bubble;
+      while (true) {
+        try allocated<bool>(self.answerAt(step.node, capture, &mut w));
+        if (w.prevent) walk.preventDefault();
+        if (w.stop || step.phase != Phase.AtTarget || !capture) break;
+        capture = false;
+      }
+    }
+    self.answers.clear();
+    children := try allocated<usize>(self.flushChildren());
+    for (k: usize = 0; k < self.queue.len(); k++) {
+      if let .Some(msg) = ops.take<M>(&mut self.queue.asMutSlice()[k]) { rt.post(msg); }
+    }
+    self.queue.clear();
+    out.stopped = w.stop;
+    out.prevented = walk.defaultPrevented();
+    if (!out.stopped && !out.prevented) {
+      if (ev.kind == EventKind.KeyDown && !ev.composing) {
+        out.messages = children + try delivered<usize>(rt.keyDown(ev.key, ev.modifiers, ev.repeat, ev.inInput));
+        return .Ok(out);
+      }
+      if (ev.kind == EventKind.Click && ev.button == 0 && ev.modifiers == 0 &&
+        ev.href.len != 0 && ev.href[0] == '/' && names.safeUrl(ev.href, true)) {
+        out.messages = children + try delivered<usize>(rt.navigate(ev.href));
+        out.prevented = true;
+        return .Ok(out);
+      }
+    }
+    out.messages = children + try delivered<usize>(rt.settle());
+    return .Ok(out);
+  }
+
+  // Returns every tree id this Ui and its children hold to the pool.
+  fn releaseAll(self: &mut Self) -> Result<bool, Failure> {
+    for (i: usize = 0; i < self.last.len(); i++) {
+      e := *self.last.at(@cast<u32>(i));
+      if (e.id == NONE) continue;
+      try self.releaseId(e.id);
+      try self.releaseId(e.inner);
+    }
+    for (k: usize = 0; k < self.lives.len(); k++) try self.unmount(@cast<u32>(k));
+    return .Ok(true);
+  }
+}
+
+pub struct Walk {
+  pub stop: bool,
+  pub prevent: bool,
+}
+
+// A child component's contract: `Component` from upstream Loom with a
+// retained view. Its model lives as long as its host node keeps the same
+// key and part.
+pub struct Part<A, P, CM, O> {
+  pub init: *fn(AllocRef, &P) -> Result<A, AllocError>,
+  pub same: *fn(&P, &P) -> bool,
+  pub propsChanged: *fn(&mut A, &P, &P),
+  pub update: *fn(&mut A, &P, CM) -> Option<O>,
+  pub view: *fn(&A, &P, &View<CM>) -> Node<CM>,
+  // Optional. Timers, shortcuts and other runtime events for this
+  // instance, and the handler that turns them into its messages.
+  pub subscriptions: *fn(&A, &P, &mut Subscriptions),
+  pub handle: *fn(&A, &P, u64, &Event) -> Option<CM>,
+  // Optional. Values shared with descendant views (`h.shared<T>()`),
+  // derived again after init, updates and prop changes.
+  pub shares: *fn(&A, &P, &mut Shares),
+}
+
+// Type-erased operations on one child component for a parent with
+// messages M.
+pub struct ChildOps<M> {
+  pub tag: u64,
+  pub mount: *fn(AllocRef, *void, u32, u64) -> Result<*void, AllocError>,
+  pub refresh: *fn(*void, *void),
+  pub dropPending: *fn(AllocRef, *void),
+  pub freePending: *fn(AllocRef, *void),
+  pub render: *fn(*void, &mut Tree, u32, *IdPool, *Vec<*Shares>) -> Result<bool, Failure>,
+  pub subscribe: *fn(*void, &mut Subscriptions),
+  pub deliver: *fn(*void, u64, &Event, *void) -> Result<bool, AllocError>,
+  pub collect: *fn(*void, &Input, *IdPool) -> Result<bool, Failure>,
+  pub answer: *fn(*void, u32, bool, &mut Walk) -> Result<bool, AllocError>,
+  pub flush: *fn(*void, *void) -> Result<usize, AllocError>,
+  pub release: *fn(*void, *IdPool) -> Result<bool, Failure>,
+  pub restyle: *fn(*void, &mut Tree, u32) -> Result<usize, Failure>,
+  pub settle: *fn(*void, &mut Tree) -> Result<bool, Failure>,
+  pub place: *fn(*void, &mut Tree, &mut [layout.Node], f32, f32) -> Result<bool, Failure>,
+  pub destroy: *fn(AllocRef, *void),
+}
+
+pub struct PendingSlot<M> {
+  pub ptr: *void,
+  pub ops: ChildOps<M>,
+  pub used: bool,
+}
+
+pub owned struct Mounted<M> {
+  pub alloc: AllocRef,
+  pub ptr: *void,
+  pub ops: ChildOps<M>,
+  pub serial: u64,
+}
+
+impl<M> Drop for Mounted<M> {
+  fn drop(self: &mut Self) {
+    if (self.ptr != nullptr) (self.ops.destroy)(self.alloc, self.ptr);
+    self.ptr = nullptr;
+  }
+}
+
+pub owned struct PendingChild<A, P, CM, O, M> {
+  part: Part<A, P, CM, O>,
+  // Taken by the instance that receives them.
+  props: Option<P>,
+  map: *fn(O) -> M,
+}
+
+pub owned struct Instance<A, P, CM, O, M> {
+  part: Part<A, P, CM, O>,
+  props: P,
+  map: *fn(O) -> M,
+  model: A,
+  ui: Ui<CM>,
+  dirty: bool,
+}
+
+impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
+  pub fn ops() -> ChildOps<M> {
+    o: ChildOps<M> = {
+      .tag = Type.id<Self>(), .mount = Self.mount, .refresh = Self.refresh, .dropPending = Self.dropPending,
+      .freePending = Self.freePending, .render = Self.render, .collect = Self.collect, .answer = Self.answer,
+      .flush = Self.flush, .release = Self.release, .restyle = Self.restyle, .settle = Self.settle,
+      .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .deliver = Self.deliver,
+    };
+    return o;
+  }
+
+  // Derives the values this instance shares; true when any changed.
+  pub fn reshare(i: *Self) -> bool {
+    changed := false;
+    unsafe {
+      if ((*i).part.shares == nullptr) return false;
+      before := (*i).ui.provided.revision();
+      (*i).ui.provided.begin();
+      ((*i).part.shares)(&(*i).model, &(*i).props, &mut (*i).ui.provided);
+      removed := (*i).ui.provided.end();
+      changed = removed || (*i).ui.provided.revision() != before;
+    }
+    return changed;
+  }
+
+  fn mount(a: AllocRef, pending: *void, capacity: u32, serial: u64) -> Result<*void, AllocError> {
+    unsafe {
+      p := @cast<*PendingChild<A, P, CM, O, M>>(pending);
+      props := match ops.take<P>(&mut (*p).props) { .Some(v) => v, .None => { return .Err(.OutOfMemory); } };
+      model := try ((*p).part.init)(a, &props);
+      storage := try allocRawArray<Self>(a, 1);
+      inst: Self = {
+        .part = (*p).part, .props = props, .map = (*p).map, .model = model,
+        .ui = Ui<CM>.make(a, @cast<usize>(capacity)), .dirty = true,
+      };
+      inst.ui.provided = Shares.make(a, serial);
+      *storage = inst;
+      _ := Self.reshare(storage);
+      return .Ok(@cast<*void>(storage));
+    }
+  }
+
+  fn refresh(instance: *void, pending: *void) {
+    unsafe {
+      i := @cast<*Self>(instance);
+      p := @cast<*PendingChild<A, P, CM, O, M>>(pending);
+      (*i).map = (*p).map;
+      next := match ops.take<P>(&mut (*p).props) { .Some(v) => v, .None => { return; } };
+      if (((*i).part.same)(&(*i).props, &next)) return;
+      old := ops.replace<P>(&mut (*i).props, next);
+      ((*i).part.propsChanged)(&mut (*i).model, &old, &(*i).props);
+      _ := Self.reshare(i);
+      (*i).dirty = true;
+    }
+  }
+
+  fn dropPending(a: AllocRef, pending: *void) {
+    unsafe {
+      p := @cast<*PendingChild<A, P, CM, O, M>>(pending);
+      @dropInPlace<PendingChild<A, P, CM, O, M>>(p);
+      freeRawArray<PendingChild<A, P, CM, O, M>>(a, p, 1);
+    }
+  }
+
+  // Props already went to an instance; dropping drops what is left.
+  fn freePending(a: AllocRef, pending: *void) { Self.dropPending(a, pending); }
+
+  fn render(instance: *void, tree: &mut Tree, host: u32, pool: *IdPool, above: *Vec<*Shares>) -> Result<bool, Failure> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      (*i).ui.shared = pool;
+      (*i).ui.layers.clear();
+      for (k: usize = 0; k < (*above).len(); k++) try allocated<bool>((*i).ui.layers.push((*above).asSlice()[k]));
+      // A view that read a shared value which changed renders again.
+      if (!(*i).dirty && !shares.stale(&(*i).ui.reads, (*i).ui.layers.asSlice())) return (*i).ui.revisit(tree);
+      view := (*i).part.view;
+      props := &(*i).props;
+      _ := try (*i).ui.renderAt<A>(tree, host, &(*i).model, |m: &A, h: &View<CM>| -> Node<CM> { return view(m, props, h); });
+      (*i).dirty = false;
+      return .Ok(true);
+    }
+  }
+
+  fn collect(instance: *void, ev: &Input, pool: *IdPool) -> Result<bool, Failure> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      (*i).ui.shared = pool;
+      view := (*i).part.view;
+      props := &(*i).props;
+      return (*i).ui.prepare<A>(ev, &(*i).model, |m: &A, h: &View<CM>| -> Node<CM> { return view(m, props, h); });
+    }
+  }
+
+  fn answer(instance: *void, node: u32, capture: bool, w: &mut Walk) -> Result<bool, AllocError> {
+    unsafe { return (*@cast<*Self>(instance)).ui.answerAt(node, capture, w); }
+  }
+
+  fn flush(instance: *void, outputs: *void) -> Result<usize, AllocError> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      out := @cast<*Vec<Option<M>>>(outputs);
+      count := try (*i).ui.flushChildren();
+      for (k: usize = 0; k < (*i).ui.queue.len(); k++) {
+        msg := match ops.take<CM>(&mut (*i).ui.queue.asMutSlice()[k]) { .Some(v) => v, .None => { continue; } };
+        count++;
+        if let .Some(o) = ((*i).part.update)(&mut (*i).model, &(*i).props, msg) {
+          try (*out).push(.Some(((*i).map)(o)));
+        }
+      }
+      (*i).ui.queue.clear();
+      if (count != 0) { _ := Self.reshare(i); }
+      if (count != 0) (*i).dirty = true;
+      return .Ok(count);
+    }
+  }
+
+  fn release(instance: *void, pool: *IdPool) -> Result<bool, Failure> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      (*i).ui.shared = pool;
+      return (*i).ui.releaseAll();
+    }
+  }
+
+  fn restyle(instance: *void, tree: &mut Tree, hover: u32) -> Result<usize, Failure> {
+    unsafe { return (*@cast<*Self>(instance)).ui.restyle(tree, hover); }
+  }
+
+  fn settle(instance: *void, tree: &mut Tree) -> Result<bool, Failure> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      changed := try (*i).ui.settle(tree);
+      // A child whose virtual list moved renders again with its parent.
+      if (changed) (*i).dirty = true;
+      return .Ok(changed);
+    }
+  }
+
+  fn place(instance: *void, tree: &mut Tree, scratch: &mut [layout.Node], width: f32, height: f32) -> Result<bool, Failure> {
+    unsafe { return (*@cast<*Self>(instance)).ui.place(tree, scratch, width, height); }
+  }
+
+  fn subscribe(instance: *void, subs: &mut Subscriptions) {
+    unsafe {
+      i := @cast<*Self>(instance);
+      if ((*i).part.subscriptions != nullptr) ((*i).part.subscriptions)(&(*i).model, &(*i).props, subs);
+      (*i).ui.subscribe(subs);
+    }
+  }
+
+  // Runs the event of one of this instance's bindings, or passes it to the
+  // grandchild its route names, then applies the message.
+  fn deliver(instance: *void, token: u64, ev: &Event, outputs: *void) -> Result<bool, AllocError> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      out := @cast<*Vec<Option<M>>>(outputs);
+      msg: Option<CM> = .None;
+      if (ev.route.len == 0) {
+        if ((*i).part.handle != nullptr) msg = ((*i).part.handle)(&(*i).model, &(*i).props, token, ev);
+      } else {
+        msg = try (*i).ui.deliverChild(token, ev);
+      }
+      m := match ops.take<CM>(&mut msg) { .Some(v) => v, .None => { return .Ok(false); } };
+      if let .Some(o) = ((*i).part.update)(&mut (*i).model, &(*i).props, m) {
+        try (*out).push(.Some(((*i).map)(o)));
+      }
+      _ := Self.reshare(i);
+      (*i).dirty = true;
+      return .Ok(true);
+    }
+  }
+
+  fn destroy(a: AllocRef, instance: *void) {
+    unsafe {
+      i := @cast<*Self>(instance);
+      @dropInPlace<Self>(i);
+      freeRawArray<Self>(a, i, 1);
+    }
+  }
+}
+
+pub fn delivered<T>(result: Result<T, RuntimeError>) -> Result<T, Failure> {
+  return match result { .Ok(v) => .Ok(v), .Err(e) => .Err(.Runtime(e)) };
+}
