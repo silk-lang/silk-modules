@@ -324,7 +324,12 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   keeps the receiver borrowed while it lives: `last := list.pop(); list.length()` is V0071
   when the element type is `PreparedInline<'source>` (`pop_keeps_lifetime_receiver_borrowed`).
   For Silk's pop then `Intrinsic.replace(&mut list.asMutSlice()[i], last)` use
-  `list.popReplace(i)` (list.vel), which does both.
+  `list.popReplace(i)` (list.vel), which does both. `list.get(i)` has the same effect; read
+  `list.asSlice()[i]` instead (inline_layout analyzeAnchors).
+- An interface method called by its interface name takes the receiver first and the allocator
+  second: `TextMeasure.analyze(measurer, alloc, ..)`. The translator puts `alloc` first there,
+  and it adds `alloc` to some `run` calls whose callee takes none (`TextFlow.checked`,
+  `Fragmentainers.validate`); the instantiation reports V0099 at the caller.
 - Inside a generic function, a literal of a generic struct needs its type arguments:
   `BoxTree<'a, S> { .. }`. Without them the instantiation fails with errors that name no line
   of the module (V0017, V0024, V0084, C0067 at the caller) (`generic_struct_literal_infer`).
