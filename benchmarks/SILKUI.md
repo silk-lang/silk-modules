@@ -37,7 +37,7 @@ The Vel port does not do the same work everywhere, so read each ratio with its w
 
 | Group | Silk | Vel LLVM | Vel ÷ Silk | Why |
 |---|---:|---:|---:|---|
-| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes, through Styled and Shaping since Dec 17) | 10–14 µs | 36–102 ms | 3,200–7,600× | Every step restyles, reshapes and lays out the whole wall; Silk's step is too short to touch every node |
+| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes, through Styled and Shaping since Dec 17) | 10–14 µs steady (first steps 4–28 ms) | 9–76 ms (main 55ac3fd) | ≈700–5,800× steady | Silk's steady number is cache reuse: the canvas alternates between two styles it has seen, so its text inherit cache, lenders and layout cache answer after the first flips. Every Vel step restyles, reshapes and lays out; after PR 242 colour is about 10 ms, family 30 ms, direction 76 ms. Compare first steps with Silk's 4–28 ms |
 | `stylesheets::Inline.*` (through Styled since Dec 17) | | | 0.11–6.9× | `style_row` 6.9× and `append_row` 2.0× pay a whole-tree restyle, `hover` 1.33×; the rest are faster |
 | `trees::Cards.resize_one_row` (one row in 200 × 40 cards) | 11.6 µs | 9.0 ms | 774× | Vel lays out the whole column unless the cards have `contain: strict` (then 2.5×) |
 | `ScrollAnchoring.scroll_by` (2,000 rows) | 90 ns | 9.1 µs | 101× | `Tree.scrollTo` moved the bounds of every node under the scroller; 56 ns (0.6×) since PR 231 |
