@@ -1,0 +1,195 @@
+// Completion records shared with the callback bridge, and for wasm32 a stand-in
+// for the native Dawn bridge library. In the browser the JavaScript host owns
+// the WebGPU objects. It enters the guest only through the webgpu_callback_*
+// exports during ProcessEvents and WaitAny, so this file needs no locks.
+import webgpu_sys as sys { WGPUDeviceDescriptor, WGPURequestAdapterCallbackInfo, WGPURequestDeviceCallbackInfo,
+  WGPUBufferMapCallbackInfo, WGPUPopErrorScopeCallbackInfo, WGPUQueueWorkDoneCallbackInfo }
+import std.mem.allocator { AllocRef }
+import compilation
+import std.mem.layout { Layout }
+import std.mem.system { makeSystemAllocator }
+
+// The layout matches Completion in sys/callbacks.c.
+pub struct Completion {
+  pub handle: *void, pub status: u32, pub error: u32, pub length: usize, pub message: [2048]u8,
+}
+
+// Callback tokens of the browser host schema. They are not function table indices.
+pub const TOKEN_ADAPTER: usize = 1;
+pub const TOKEN_DEVICE: usize = 2;
+pub const TOKEN_MAP: usize = 3;
+pub const TOKEN_POP: usize = 4;
+pub const TOKEN_DONE: usize = 5;
+pub const TOKEN_LOST: usize = 6;
+pub const TOKEN_UNCAPTURED: usize = 7;
+pub const TOKEN_COMPILATION: usize = 8;
+pub const TOKEN_COMPUTE: usize = 9;
+pub const TOKEN_RENDER: usize = 10;
+
+// userdata2 of a popped scope whose result goes to the device mailbox. The
+// browser cannot block on the pop, so such errors are reported by checkErrors.
+pub const SCOPE_TO_MAILBOX: usize = 1;
+
+pub unsafe fn compilationDone(status: u32, info: *const sys.WGPUCompilationInfo, user: *u8, extra: *u8) {
+  compilation.completed(status,info,user,extra);
+}
+
+pub unsafe fn complete(out: *u8, status: u32, error: u32, handle: *void, data: *const u8, len: usize) {
+  if (out == nullptr) return;
+  c := @cast<*Completion>(out);
+  (*c).handle = handle;
+  (*c).status = status;
+  (*c).error = error;
+  n := len > 2048 ? 2048 : len;
+  if (data == nullptr) n = 0;
+  (*c).length = n;
+  for (i: usize = 0; i < n; i++) (*c).message[i] = data[i];
+}
+
+static if (Target.os == TargetOs.Freestanding) {
+
+pub const RTLD_NOW: i32 = 2;
+
+struct Mailbox {
+  failure: Completion,
+  lost: u32,
+  delivered: u32,
+  closed: u32,
+  failures: *usize,
+}
+
+fn mailboxLayout() -> Layout {
+  layout: Layout = { Type.sizeOf<Mailbox>(), Type.alignOf<Mailbox>() };
+  return layout;
+}
+
+unsafe fn freeMailbox(m: *Mailbox) {
+  mem := makeSystemAllocator();
+  AllocRef.from(&mut mem).free(@cast<*void>(m),mailboxLayout());
+}
+
+fn initCallbacks(a: *WGPURequestAdapterCallbackInfo, d: *WGPURequestDeviceCallbackInfo,
+    m: *WGPUBufferMapCallbackInfo, p: *WGPUPopErrorScopeCallbackInfo, q: *WGPUQueueWorkDoneCallbackInfo) {
+  unsafe {
+    (*a).callback = @cast<*void>(TOKEN_ADAPTER);
+    (*d).callback = @cast<*void>(TOKEN_DEVICE);
+    (*m).callback = @cast<*void>(TOKEN_MAP);
+    (*p).callback = @cast<*void>(TOKEN_POP);
+    (*q).callback = @cast<*void>(TOKEN_DONE);
+  }
+}
+
+fn initMailbox(descriptor: *WGPUDeviceDescriptor) -> *void {
+  mem := makeSystemAllocator();
+  raw := match AllocRef.from(&mut mem).alloc(mailboxLayout()) { .Ok(p)=>p, .Err(_)=>{ return nullptr; } };
+  unsafe {
+    m := @cast<*Mailbox>(raw);
+    empty: Mailbox = {};
+    *m = empty;
+    (*descriptor).uncapturedErrorCallbackInfo.callback = @cast<*void>(TOKEN_UNCAPTURED);
+    (*descriptor).uncapturedErrorCallbackInfo.userdata1 = @cast<*u8>(m);
+    (*descriptor).deviceLostCallbackInfo.callback = @cast<*void>(TOKEN_LOST);
+    (*descriptor).deviceLostCallbackInfo.userdata1 = @cast<*u8>(m);
+    (*descriptor).deviceLostCallbackInfo.mode = sys.WGPUCallbackMode_AllowProcessEvents;
+    return raw;
+  }
+}
+
+fn observeMailbox(m: *void, failures: *usize) { unsafe { (*@cast<*Mailbox>(m)).failures = failures; } }
+
+fn peekDeviceLost(m: *void) -> u32 { return unsafe { (*@cast<*Mailbox>(m)).lost }; }
+
+fn takeFailure(raw: *void, out: *Completion) -> u32 {
+  unsafe {
+    m := @cast<*Mailbox>(raw);
+    status: u32 = (*m).lost != 0 ? 2 : (*m).failure.error != 0 ? 1 : 0;
+    if (status != 0) {
+      *out = (*m).failure;
+      (*m).failure.error = 0;
+    }
+    return status;
+  }
+}
+
+// Record an error from an uncaptured callback or a scope popped without waiting.
+pub unsafe fn mailboxError(raw: *u8, error: u32, data: *const u8, len: usize) {
+  if (raw == nullptr) return;
+  m := @cast<*Mailbox>(raw);
+  if ((*m).closed != 0 || error == sys.WGPUErrorType_NoError) return;
+  if ((*m).failure.error == 0 && (*m).lost == 0) {
+    if ((*m).failures != nullptr) *(*m).failures += 1;
+    complete(@cast<*u8>(&mut (*m).failure),0,error,nullptr,data,len);
+  }
+}
+
+unsafe fn recordLoss(m: *Mailbox, reason: u32, data: *const u8, len: usize, delivered: bool) {
+  if (delivered) (*m).delivered = 1;
+  if ((*m).lost == 0) {
+    if ((*m).failures != nullptr && reason != sys.WGPUDeviceLostReason_Destroyed &&
+        reason != sys.WGPUDeviceLostReason_CallbackCancelled && reason != sys.WGPUDeviceLostReason_FailedCreation)
+      *(*m).failures += 1;
+    (*m).lost = reason;
+    complete(@cast<*u8>(&mut (*m).failure),reason,0,nullptr,data,len);
+  }
+}
+
+// The browser delivers loss once. A mailbox closed earlier is freed here.
+pub unsafe fn mailboxLost(raw: *u8, reason: u32, data: *const u8, len: usize) {
+  if (raw == nullptr) return;
+  m := @cast<*Mailbox>(raw);
+  if ((*m).closed != 0) { freeMailbox(m); return; }
+  recordLoss(m,reason,data,len,true);
+}
+
+fn simulateLoss(raw: *void, reason: u32, text: *const u8, len: usize) {
+  unsafe { recordLoss(@cast<*Mailbox>(raw),reason,text,len,false); }
+}
+
+// The browser cannot wait for the loss callback. A released device may never
+// report one, so an undelivered mailbox stays allocated until it does.
+fn closeMailbox(raw: *void, instance: *void, future: u64) {
+  unsafe {
+    m := @cast<*Mailbox>(raw);
+    if (instance != nullptr) sys.wgpuInstanceProcessEvents(instance);
+    if ((*m).delivered != 0) freeMailbox(m);
+    else (*m).closed = 1;
+  }
+}
+
+fn eq(name: *const u8, text: str) -> bool {
+  unsafe {
+    for (i: usize = 0; i < text.len; i++) if (name[i] != text[i]) return false;
+    return name[text.len] == 0;
+  }
+}
+
+// Answers the bridge lookups of the native library with guest functions.
+pub struct DynamicLib { live: bool }
+
+impl DynamicLib {
+  pub fn open(a: AllocRef, path: str, flags: i32) -> Result<Self,u32> {
+    lib: DynamicLib = { .live = true };
+    return .Ok(lib);
+  }
+  pub fn openSelf(flags: i32) -> Result<Self,u32> { return .Err(0); }
+
+  pub fn symbolCStr(self: &Self, cname: *const u8) -> Option<*void> {
+    unsafe {
+      if (eq(cname,"velInitCallbacks")) {
+        f: *fn(*WGPURequestAdapterCallbackInfo,*WGPURequestDeviceCallbackInfo,*WGPUBufferMapCallbackInfo,
+          *WGPUPopErrorScopeCallbackInfo,*WGPUQueueWorkDoneCallbackInfo) -> void = initCallbacks;
+        return .Some(@cast<*void>(f));
+      }
+      if (eq(cname,"velInitMailbox")) { f: *fn(*WGPUDeviceDescriptor) -> *void = initMailbox; return .Some(@cast<*void>(f)); }
+      if (eq(cname,"velTakeFailure")) { f: *fn(*void,*Completion) -> u32 = takeFailure; return .Some(@cast<*void>(f)); }
+      if (eq(cname,"velCloseMailbox")) { f: *fn(*void,*void,u64) -> void = closeMailbox; return .Some(@cast<*void>(f)); }
+      if (eq(cname,"velObserveMailbox")) { f: *fn(*void,*usize) -> void = observeMailbox; return .Some(@cast<*void>(f)); }
+      if (eq(cname,"velPeekDeviceLost")) { f: *fn(*void) -> u32 = peekDeviceLost; return .Some(@cast<*void>(f)); }
+      if (eq(cname,"velSimulateLoss")) { f: *fn(*void,u32,*const u8,usize) -> void = simulateLoss; return .Some(@cast<*void>(f)); }
+      if (eq(cname,"velRenderPipelineReady")) return .Some(@cast<*void>(TOKEN_RENDER));
+      if (eq(cname,"velComputePipelineReady")) return .Some(@cast<*void>(TOKEN_COMPUTE));
+    }
+    return .None;
+  }
+}
+}
