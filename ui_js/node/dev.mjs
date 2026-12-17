@@ -40,6 +40,7 @@ export function connect(port) {
         message = '';
         if (line[0] === 'b') {
           started = true;
+          trace('b', whole);
           let done;
           try {
             // Global scope, as the engine hosts run it.

@@ -1,5 +1,7 @@
 // Port of ui-js-web's stylesheet mutation tests with actual VCS1 output.
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { strict as assert } from 'node:assert';
 import { compileStylesheet } from '../packages/compiler/compiler.mjs';
 import { JsHost } from './browser/js-host.js';
@@ -39,6 +41,22 @@ for (let i=0;i<10;i++) {
 }
 ui.styleSheet(3,42,'');
 assert.notEqual(host.frame()[3][2],89);
+// A sheet from the original Silk compiler (SILKCSS v9) converts in the guest.
+const legacy = readFileSync(new URL('../examples/html.sheet', import.meta.url));
+ui.styleSheet(0,0,legacy);
+assert.throws(() => ui.styleSheet(0,0,legacy.subarray(0,legacy.length>>1)),SyntaxError);
+ui.styleSheet(1,43,legacy.toString('base64'));
+ui.styleSheet(3,43,'');
+// With the pinned npm workspace (second argument), compare a rule compiled
+// by the upstream compiler.wasm with the VCS1 result above.
+if (process.argv[3]) {
+  const upstream = await import(pathToFileURL(resolve(process.argv[3], 'packages/vite/src/compiler.js')));
+  const silk = upstream.compileStylesheet('[data-state=other]{width:71px}').bytes;
+  assert.equal(Buffer.from(silk.subarray(0,8)).toString('latin1'),'SILKCSS\0');
+  ui.styleSheet(1,44,silk);
+  assert.equal(host.frame()[3][2],71);
+  ui.styleSheet(3,44,'');
+}
 host.close();
 
 // Exercise the high-level adoption API with the same real Wasm decoder.

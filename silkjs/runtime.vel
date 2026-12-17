@@ -37,6 +37,8 @@ import atomics
 import native_protocol { NativeFrame, NativeResult, NativeProtocol, constructorProtocol }
 import shared_memory as shared
 import date
+import time_zone as zones
+import calendar as calendars
 import date_parse
 import std.mem.ops { replace, take }
 import big as integers
@@ -272,6 +274,8 @@ pub owned struct VM {
   patterns: patterns.Cache,
   patternPrototype: u32, patternTable: u32,
   patternKeys: [21]u32, patternMethods: [21]u32,
+  // Interned property names that RegExp built-ins read on every call, plus one.
+  patternNames: [7]u32,
   // Most objects have no indexed values. Keep the vector headers only
   // for arrays, proxies and bound functions. Each list has a sole owner.
   elementLists: Vec<Vec<Value>>,
@@ -516,6 +520,8 @@ fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize,
 
 fn start(vm: &mut VM) -> Result<Value, AllocError>;
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>;
+fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
+fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
 impl VM {
   // Embedders can replay deterministic streams. Otherwise Math.random
   // obtains an independent seed from the host at the first call.
@@ -4567,6 +4573,10 @@ fn start(vm: &mut VM) -> Result<Value, AllocError> {
   }
   intlKey := try vm.string("Intl");
   try intrinsicField(vm,obj,intlKey,item(.Native,intlKey.id),HIDDEN);
+  // The Temporal prelude takes this hook and deletes it.
+  temporalKey := try vm.string("__temporal");
+  temporalHook := try vm.program.strings.intern("Temporal.native");
+  try intrinsicField(vm,obj,temporalKey,item(.Native,temporalHook),HIDDEN);
   dateKey := try vm.string("Date");
   try intrinsicField(vm,obj,dateKey,item(.Native,dateKey.id),HIDDEN);
   keyAtomic := try vm.string("Atomics");
@@ -4787,7 +4797,9 @@ fn evalScript(vm: &mut VM,text: Value,receiver: Value,parent: usize,outer: u32,p
 }
 
 fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer: u32) -> Result<Value,AllocError> {
-  routine:=match vm.program.appendEvaluation(parsed,NO_NODE,0,outer) {
+  compiled:=vm.program.appendEvaluation(parsed,NO_NODE,0,outer);
+  vm.program.evalGlobal=false;
+  routine:=match compiled {
     .Ok(id)=>id,
     .Err(e)=>{ if (e==.InvalidLayout) return .Ok(vm.fail(.SyntaxError)); return .Err(e); },
   };
@@ -5124,8 +5136,18 @@ fn patternFailure(vm: &mut VM,e: PatternError) -> Result<Value,AllocError> {
   return .Ok(vm.fail(e.reason == .Syntax ? RuntimeError.SyntaxError : RuntimeError.RangeError));
 }
 
+const PATTERN_NAMES: [7]str = { "lastIndex","index","input","groups","indices","exec","flags" };
+fn patternName(vm: &mut VM,name: str) -> Result<Value,AllocError> {
+  for (i: usize = 0; i < 7; i++) {
+    if (!eq(PATTERN_NAMES[i],name)) continue;
+    if (vm.patternNames[i] == 0) vm.patternNames[i] = (try vm.program.strings.intern(name))+1;
+    return .Ok(item(.String,vm.patternNames[i]-1));
+  }
+  return vm.string(name);
+}
+
 fn patternRead(vm: &mut VM,obj: Value,name: str) -> Result<Value,AllocError> {
-  key := try vm.string(name);
+  key := try patternName(vm,name);
   return read(vm,obj,key,false);
 }
 
@@ -5151,11 +5173,14 @@ fn patternIndex(vm: &mut VM,obj: Value,v: Value) -> Result<bool,AllocError> {
     }
     // lastIndex is the first non-index own property. Integer keys sort
     // before it, so do not assume it occupies slot zero.
-    key := try vm.string("lastIndex");
+    key := try patternName(vm,"lastIndex");
     i := vm.field(obj,key);
     field := &mut vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[i];
     if (!field.has(READ_ONLY)) { field.write(v); return .Ok(true); }
-  } else if (try vm.setField(obj,"lastIndex",v)) return .Ok(true);
+  } else {
+    key := try patternName(vm,"lastIndex");
+    if (try vm.put(obj,key,v)) return .Ok(true);
+  }
   vm.fail(.TypeError);
   return .Ok(false);
 }
@@ -5307,7 +5332,7 @@ fn patternNamed(vm: &mut VM,groups: Value,name: str,value: Value) -> Result<bool
 }
 
 fn patternDefine(vm: &mut VM,obj: Value,name: str,value: Value) -> Result<bool,AllocError> {
-  key := try vm.string(name);
+  key := try patternName(vm,name);
   return assign(vm,obj,key,value,OWN_DATA);
 }
 
@@ -5372,7 +5397,7 @@ fn patternInterrupt(ctx: *void) -> bool {
 }
 
 fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Value,
-    bodyId: u32,m: &Matcher,at: usize,limit: usize) -> Result<Value,AllocError> {
+    bodyId: u32,m: &Matcher,run: &mut Run,at: usize,limit: usize) -> Result<Value,AllocError> {
   replace := eq(method,"replace") || eq(method,"replaceAll");
   split := eq(method,"split");
   test := eq(method,"test");
@@ -5383,7 +5408,6 @@ fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: 
   result := split || (all && !replace) ? try vm.make(.Array) : undefined();
   if (split && limit == 0) return .Ok(result);
   output := ByteBuf.new(vm.a);
-  run := try Run.new(vm.a,m,vm.asText(input),vm.program.strings.text(bodyId));
   left := vm.limit-vm.steps;
   run.setInterrupt(unsafe { @cast<*void>(&mut left) },patternInterrupt);
   pos: usize = 0;
@@ -5409,11 +5433,11 @@ fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: 
     if (replace) {
       if (callback) {
         before := vm.stack.len();
-        try patternCaptures(vm,input,m,&run,n,true);
+        try patternCaptures(vm,input,m,run,n,true);
         argc = vm.stack.len()-before;
       } else {
         try run.input.append(&mut output,vm.asText(input),pos,start);
-        try patterns.substitute(&mut output,vm.asText(replacement),vm.asText(input),m,&run,n);
+        try patterns.substitute(&mut output,vm.asText(replacement),vm.asText(input),m,run,n);
       }
     } else if (split) {
       if (start == end && (pos == start || start == run.input.len)) {
@@ -5429,7 +5453,7 @@ fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: 
         try vm.add(result,value);
       }
       if (vm.len(result) >= limit) return .Ok(result);
-    } else if (!all) return patternCaptures(vm,input,m,&run,n,false);
+    } else if (!all) return patternCaptures(vm,input,m,run,n,false);
     else {
       value := try patternSpan(vm,input,&run.input,start,end);
       try vm.add(result,value);
@@ -5501,9 +5525,14 @@ fn matchText(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Va
     .Ok(v) => v, .Err(e) => { return patternFailure(vm,e); },
   };
   base := vm.stack.len();
-  result := patternLoop(vm,method,input,pattern,replacement,bodyId,&m,at,limit);
+  // Only a string's id names its text; other subjects are never cached.
+  sweeps := input.tag == .String ? vm.program.strings.sweeps : ~0u64;
+  run := try vm.patterns.run(&m,input.tag == .String ? vm.program.strings.text(input.id) : "",body,input.id,sweeps);
+  result := patternLoop(vm,method,input,pattern,replacement,bodyId,&m,&mut run,at,limit);
   vm.stack.truncate(base);
   vm.patterns.store(m);
+  // A sweep during the loop may have reused the id; key by the count at entry.
+  vm.patterns.recycle(&mut run,input.id,vm.program.strings.sweeps == sweeps ? sweeps : ~0u64);
   return result;
 }
 
@@ -7217,17 +7246,34 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       }
       },
       .GlobalStore => {
-      if(y!=0){
+      if(y==5 || y==6){
+        // CanDeclareGlobalFunction (5) and CanDeclareGlobalVar (6) run
+        // for every name before the first declaration is created.
         target:=globalTarget(vm);
         key:=item(.String,x);
         i:=vm.field(target,key);
         if(i>=vm.objects.asSlice()[target.id].fields.len()){
-          value:=y==2 ? undefined() : vm.peek(0);
-          try intrinsicField(vm,target,key,value,0);
-        }else if(y==1){
+          if(!(try vm.isExtensible(target)) && vm.fault==.None) vm.fail(.TypeError);
+        }else if(y==5){
+          field:=vm.objects.asSlice()[target.id].fields.asSlice()[i];
+          if(field.has(PERMANENT) && (field.accessor || field.has(READ_ONLY) || field.has(HIDDEN))) vm.fail(.TypeError);
+        }
+        if (vm.fault == .None) continue;
+      }else if(y!=0){
+        // 1 and 2 declare a function and a var configurable (vm.Script);
+        // 3 and 4 declare them permanent, as a classic global script does.
+        flags:u8=y>=3 ? PERMANENT : 0;
+        kind:=y>=3 ? y-2 : y;
+        target:=globalTarget(vm);
+        key:=item(.String,x);
+        i:=vm.field(target,key);
+        if(i>=vm.objects.asSlice()[target.id].fields.len()){
+          value:=kind==2 ? undefined() : vm.peek(0);
+          try intrinsicField(vm,target,key,value,flags);
+        }else if(kind==1){
           value:=vm.peek(0);
           if(vm.objects.asSlice()[target.id].fields.asSlice()[i].has(PERMANENT))try globalStore(vm,x,value);
-          else try intrinsicField(vm,target,key,value,0);
+          else try intrinsicField(vm,target,key,value,flags);
         }
       }else{
         value := vm.peek(0);
@@ -7426,7 +7472,14 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       .Get | .GetRef | .Method => {
       key := x != 0 ? item(.String,x-1) : op == Op.GetRef ? vm.peek(0) : vm.pop();
       obj := op == Op.Get ? vm.pop() : vm.peek(op == Op.GetRef && x == 0 ? 1 : 0);
-      if ((op == Op.Method && mode == 1) || ((op == Op.Get || op == Op.GetRef) && (mode & 4) != 0)) {
+      if (op == Op.GetRef && x == 0 && !nullish(obj) && (reference(key) || key.tag == .Native)) {
+        // The following Set reuses this key: convert it only once, after
+        // the base is known to be coercible.
+        key = try toPropertyKey(vm,key);
+        if (vm.fault == .None) { top := vm.stack.len() - 1; vm.stack.asMutSlice()[top] = key; }
+      }
+      if (vm.fault != .None) out = undefined();
+      else if ((op == Op.Method && mode == 1) || ((op == Op.Get || op == Op.GetRef) && (mode & 4) != 0)) {
         out = try superField(vm,obj,key,local.receiver,undefined(),false);
       } else out = try read(vm, obj, key, (mode & @cast<i32>(ast.OPTIONAL)) != 0);
       if (op == Op.Method && mode == 1) {
@@ -7983,17 +8036,34 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       }
     }
     else if (op == Op.GlobalStore) {
-      if(y!=0){
+      if(y==5 || y==6){
+        // CanDeclareGlobalFunction (5) and CanDeclareGlobalVar (6) run
+        // for every name before the first declaration is created.
         target:=globalTarget(vm);
         key:=item(.String,x);
         i:=vm.field(target,key);
         if(i>=vm.objects.asSlice()[target.id].fields.len()){
-          value:=y==2 ? undefined() : vm.peek(0);
-          try intrinsicField(vm,target,key,value,0);
-        }else if(y==1){
+          if(!(try vm.isExtensible(target)) && vm.fault==.None) vm.fail(.TypeError);
+        }else if(y==5){
+          field:=vm.objects.asSlice()[target.id].fields.asSlice()[i];
+          if(field.has(PERMANENT) && (field.accessor || field.has(READ_ONLY) || field.has(HIDDEN))) vm.fail(.TypeError);
+        }
+        if (vm.fault == .None) continue;
+      }else if(y!=0){
+        // 1 and 2 declare a function and a var configurable (vm.Script);
+        // 3 and 4 declare them permanent, as a classic global script does.
+        flags:u8=y>=3 ? PERMANENT : 0;
+        kind:=y>=3 ? y-2 : y;
+        target:=globalTarget(vm);
+        key:=item(.String,x);
+        i:=vm.field(target,key);
+        if(i>=vm.objects.asSlice()[target.id].fields.len()){
+          value:=kind==2 ? undefined() : vm.peek(0);
+          try intrinsicField(vm,target,key,value,flags);
+        }else if(kind==1){
           value:=vm.peek(0);
           if(vm.objects.asSlice()[target.id].fields.asSlice()[i].has(PERMANENT))try globalStore(vm,x,value);
-          else try intrinsicField(vm,target,key,value,0);
+          else try intrinsicField(vm,target,key,value,flags);
         }
       }else{
         value := vm.peek(0);
@@ -12404,6 +12474,10 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   // Handle common intrinsics before copying the method label. Finish
   // every label read before any callback can grow the string table.
   label := vm.program.strings.text(callee.id);
+  if (label.len==15 && eq(label,"Temporal.native")) {
+    if (construct) return .Ok(vm.fail(.TypeError));
+    return temporalNative(vm,args,argc);
+  }
   if (label.len==13 && eq(label,"Array.species")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return .Ok(receiver);
@@ -12440,7 +12514,10 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     global:=vm.global;
     bindings:=vm.program.globalBindings();
     entry:=vm.program.entry==NO_NODE ? 0u32 : vm.program.entry;
-    return evalScript(vm,source,global,entry,bindings,false);
+    vm.program.evalGlobal=true;
+    result:=evalScript(vm,source,global,entry,bindings,false);
+    vm.program.evalGlobal=false;
+    return result;
   }
   atomic:=atomics.index(label);
   if (atomic!=atomics.COUNT) {
@@ -14148,6 +14225,7 @@ impl Trace {
       try self.value(item(.String,vm.lengthKey));
     }
     if (vm.typedLengthGetter != 0) try self.value(item(.String,vm.typedLengthGetter & 0x7fffffffu32));
+    for (i: usize = 0; i < 7; i++) if (vm.patternNames[i] != 0) try self.value(item(.String,vm.patternNames[i]-1));
     try self.value(vm.home);
     try self.value(vm.completion);
     try self.value(vm.message);
@@ -16030,4 +16108,187 @@ impl VM {
     if (i<fields.len) return !fields[i].has(HIDDEN);
     return key.tag!=.String || !self.name(key,"length");
   }
+}
+
+// Time zone services for the Temporal prelude: __temporal(op, ...).
+fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError> {
+  op := vm.asText(vm.arg(args,argc,0));
+  first := vm.arg(args,argc,1);
+  second := vm.arg(args,argc,2);
+  if (eq(op,"find")) {
+    if (first.tag != .String) return .Ok(number(-1.0));
+    return .Ok(number(@cast<f64>(zones.find(vm.asText(first)))));
+  }
+  if (eq(op,"name") || eq(op,"zoneOf")) {
+    if (first.tag != .Number || !(first.number >= 0.0) || first.number >= @cast<f64>(zones.nameCount())) return .Ok(undefined());
+    index := @cast<usize>(first.number);
+    if (eq(op,"zoneOf")) return .Ok(number(@cast<f64>(zones.zoneOf(index))));
+    return vm.string(zones.name(index));
+  }
+  if (eq(op,"offset") || eq(op,"next") || eq(op,"previous")) {
+    if (first.tag != .Number || second.tag != .Number || !(first.number >= 0.0) || !f64IsFinite(second.number)) return .Ok(undefined());
+    zone := @cast<usize>(first.number);
+    seconds := @cast<i64>(second.number);
+    if (eq(op,"offset")) return .Ok(number(@cast<f64>(zones.offsetAt(zone,seconds))));
+    found := eq(op,"next") ? zones.nextTransition(zone,seconds) : zones.previousTransition(zone,seconds);
+    if (found == zones.NO_TRANSITION) return .Ok(item(.Null,0));
+    return .Ok(number(@cast<f64>(found)));
+  }
+  if (eq(op,"zones")) {
+    out := ByteBuf.new(vm.a);
+    for (i: usize = 0; i < zones.zoneCount(); i++) {
+      if (i != 0) try out.push(10);
+      try out.pushStr(zones.name(i));
+    }
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"local")) {
+    out := ByteBuf.new(vm.a);
+    try zones.localZone(&mut out, date.minutesEastNow());
+    return vm.string(out.asStr());
+  }
+  if (op.len > 3 && op[0] == 99 && op[1] == 97 && op[2] == 108) return calendarNative(vm,args,argc);
+  if (eq(op,"now")) {
+    ns := date.nowNanoseconds();
+    words: [1]u64 = { @cast<u64>(ns < 0 ? -ns : ns) };
+    return vm.bigIntWords(ns < 0, words);
+  }
+  return .Ok(undefined());
+}
+
+fn calendarInteger(v: Value) -> i64 {
+  if (v.tag != .Number || !f64IsFinite(v.number)) return 0;
+  if (v.number > 1e15) return 1000000000000000;
+  if (v.number < -1e15) return -1000000000000000;
+  return @cast<i64>(v.number);
+}
+
+fn calendarFailure(vm: &mut VM, status: i32) -> Result<Value, AllocError> {
+  return vm.string(status == calendars.NO_SUCH_MONTH ? "month" : status == calendars.NO_SUCH_DAY ? "day" : "range");
+}
+
+fn pushInteger(out: &mut ByteBuf, n: i64) -> Result<bool, AllocError> {
+  if (n < 0) try out.push(45);
+  v: u64 = @cast<u64>(n < 0 ? -n : n);
+  digits: [20]u8 = {};
+  count: usize = 0;
+  while (true) {
+    digits[count] = @cast<u8>(48 + v % 10);
+    count++;
+    v /= 10;
+    if (v == 0) break;
+  }
+  while (count > 0) {
+    count--;
+    try out.push(digits[count]);
+  }
+  return .Ok(true);
+}
+
+// Calendar services for the Temporal prelude: __temporal('cal...', ...).
+// Dates are days from 1970-01-01. A failure answers "range", "month" or
+// "day"; a date answers its epoch day.
+fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError> {
+  op := vm.asText(vm.arg(args,argc,0));
+  if (eq(op,"calendar")) {
+    first := vm.arg(args,argc,1);
+    if (first.tag != .String) return .Ok(number(-1.0));
+    return .Ok(number(@cast<f64>(calendars.named(vm.asText(first)))));
+  }
+  if (eq(op,"calendarEra")) {
+    first := vm.arg(args,argc,1);
+    if (first.tag != .String) return .Ok(number(-1.0));
+    return .Ok(number(@cast<f64>(calendars.eraNamed(vm.asText(first)))));
+  }
+  kindValue := calendarInteger(vm.arg(args,argc,1));
+  if (kindValue < 0 || kindValue >= @cast<i64>(calendars.COUNT)) return .Ok(undefined());
+  kind := @cast<i32>(kindValue);
+  a := calendarInteger(vm.arg(args,argc,2));
+  b := calendarInteger(vm.arg(args,argc,3));
+  c := calendarInteger(vm.arg(args,argc,4));
+  d := calendarInteger(vm.arg(args,argc,5));
+  e := calendarInteger(vm.arg(args,argc,6));
+  if (eq(op,"calDate")) {
+    // Fields of the date on epoch day `a`: year, month, code number, leap
+    // flag, day, era index, era year, day of year, days in month, days in
+    // year, months in year and leap-year flag, separated by commas.
+    date := calendars.of(kind,a);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    code := calendars.codeOf(kind,date.year,date.month);
+    era := calendars.eraOf(kind,date);
+    out := ByteBuf.new(vm.a);
+    try pushInteger(&mut out,date.year); try out.push(44);
+    try pushInteger(&mut out,date.month); try out.push(44);
+    try pushInteger(&mut out,code.number); try out.push(44);
+    try out.push(code.leap ? 49 : 48); try out.push(44);
+    try pushInteger(&mut out,date.day); try out.push(44);
+    try pushInteger(&mut out,@cast<i64>(era)); try out.push(44);
+    try pushInteger(&mut out,era < 0 ? 0 : calendars.eraYearOf(kind,era,date)); try out.push(44);
+    try pushInteger(&mut out,calendars.dayOfYear(kind,date)); try out.push(44);
+    try pushInteger(&mut out,calendars.monthLength(kind,date.year,date.month)); try out.push(44);
+    try pushInteger(&mut out,calendars.yearLength(kind,date.year)); try out.push(44);
+    try pushInteger(&mut out,calendars.monthsIn(kind,date.year)); try out.push(44);
+    try out.push(calendars.inLeapYear(kind,date.year) ? 49 : 48);
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"calFromFields")) {
+    // Year a, month b, day c, constrain d.
+    date := calendars.fromFields(kind,a,b,c,d != 0);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    return .Ok(number(@cast<f64>(date.epochDay)));
+  }
+  if (eq(op,"calFromCode")) {
+    // Year a, code number b, leap c, day d, constrain e.
+    code: calendars.Code = { b, c != 0 };
+    date := calendars.fromCode(kind,a,code,d,e != 0);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    return .Ok(number(@cast<f64>(date.epochDay)));
+  }
+  if (eq(op,"calAdd")) {
+    // Epoch day a plus b years, c months and d days, constrain e.
+    start := calendars.of(kind,a);
+    if (start.status != calendars.OK) return calendarFailure(vm,start.status);
+    date := calendars.add(kind,start,b,c,d,e != 0);
+    if (date.status != calendars.OK) return calendarFailure(vm,date.status);
+    return .Ok(number(@cast<f64>(date.epochDay)));
+  }
+  if (eq(op,"calUntil")) {
+    // From epoch day a to b with largest unit c: "years,months,weeks,days".
+    one := calendars.of(kind,a);
+    two := calendars.of(kind,b);
+    if (one.status != calendars.OK || two.status != calendars.OK) return calendarFailure(vm,calendars.OUT_OF_RANGE);
+    p := calendars.until(kind,one,two,@cast<i32>(c));
+    out := ByteBuf.new(vm.a);
+    try pushInteger(&mut out,p.years); try out.push(44);
+    try pushInteger(&mut out,p.months); try out.push(44);
+    try pushInteger(&mut out,p.weeks); try out.push(44);
+    try pushInteger(&mut out,p.days);
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"calMonthDay")) {
+    // Code number a, leap b, day c, constrain d.
+    code: calendars.Code = { a, b != 0 };
+    found: i64 = 0;
+    if (!calendars.monthDayReference(kind,code,c,d != 0,&mut found)) return .Ok(undefined());
+    return .Ok(number(@cast<f64>(found)));
+  }
+  if (eq(op,"calYearOfEra")) {
+    // Era index a, era year b.
+    year: i64 = 0;
+    if (a < 0 || !calendars.yearOfEra(kind,@cast<i32>(a),b,&mut year)) return .Ok(undefined());
+    return .Ok(number(@cast<f64>(year)));
+  }
+  if (eq(op,"calYear")) {
+    // Months in year a, or undefined outside the calendar's years.
+    if (!calendars.hasYear(kind,a)) return .Ok(undefined());
+    return .Ok(number(@cast<f64>(calendars.monthsIn(kind,a))));
+  }
+  if (eq(op,"calMonth")) {
+    // Ordinal of code number b, leap c in year a, or 0.
+    if (!calendars.hasYear(kind,a)) return .Ok(undefined());
+    code: calendars.Code = { b, c != 0 };
+    if (!calendars.validCode(kind,code)) return .Ok(number(0.0));
+    return .Ok(number(@cast<f64>(calendars.monthOf(kind,a,code))));
+  }
+  return .Ok(undefined());
 }
