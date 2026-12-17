@@ -378,6 +378,8 @@ def main():
     counts["unparsed"] = write("unparsed", unparsed_lines)
     counts["cascade"] = write("cascade", cascade_cases())
     counts["matrix"] = write("matrix", matrix_cases(lits))
+    counts["counter"] = write("counter", counter_cases())
+    counts["container"] = write("container", container_cases(lits))
     mutate_lines, style_lines = mutation_cases(pairs, lits)
     counts["mutate"] = write("mutate", mutate_lines)
     counts["style"] = write("style", style_lines)
@@ -484,6 +486,62 @@ def join_escape(steps):
     """The script field: steps joined by 0x1e, their arguments by 0x1f."""
     script = "\x1e".join("\x1f".join(step) for step in steps)
     return escape(script.encode("utf-8", "surrogateescape"))
+
+
+def container_cases(lits):
+    """Container query preludes against a few container sizes."""
+    import random
+    rng = random.Random(13)
+    features = ["(width > 100px)", "(min-width: 300px)", "(max-width: 50em)", "(height < 50px)",
+                "(inline-size > 10em)", "(block-size <= 20rem)", "(orientation: landscape)",
+                "(aspect-ratio > 1/2)", "(100px < width < 500px)", "(width)", "(height)", "(foo: bar)",
+                "(width > 1px", "style(--x: 1)", "scroll-state(stuck: top)", "(min-inline-size: 0)",
+                "(width >= calc(10px + 2em))", "(WIDTH > 100PX)", "(width: 100px)", "(min-aspect-ratio: 16/9)",
+                "(max-block-size: 1vh)", "(width > 1e3px)", "(width > 0)", "(height > 1cqw)",
+                "unknown(x)", "(width = 200px)", "(400px > width)"]
+    names = ["", "", "card ", "sidebar ", "none ", "not ", "and ", "--x ", "a b ", "CARD "]
+    sizes = [("200", "100"), ("400", "800"), ("0", "0"), ("1000", "50")]
+    out = []
+    for _ in range(1200):
+        arms = []
+        for _ in range(rng.randint(1, 3)):
+            k = rng.randint(1, 3)
+            parts = [rng.choice(features) for _ in range(k)]
+            joiner = rng.choice([" and ", " or ", " and not ", " "])
+            cond = joiner.join(parts)
+            if rng.random() < 0.2:
+                cond = "not " + cond
+            if rng.random() < 0.15:
+                cond = "(" + cond + ")"
+            arms.append(rng.choice(names) + cond)
+        w, h = rng.choice(sizes)
+        out.append(request("container", ", ".join(arms), w, h))
+    for n in names:
+        out.append(request("container", n.strip(), "10", "10"))
+    for lit in lits:
+        if 0 < len(lit) <= 120 and b"{" not in lit and b"(" in lit:
+            out.append(request("container", lit, "300", "200"))
+    return out
+
+
+def counter_cases():
+    """Predefined counter styles over a value range, and counter lists."""
+    styles = ["disc", "circle", "square", "decimal", "decimal-leading-zero", "lower-roman", "upper-roman",
+              "lower-alpha", "upper-alpha", "lower-greek", "disclosure-open", "disclosure-closed", "none",
+              "lower-latin", "upper-latin", "DECIMAL", "Lower-Roman", "foo", ""]
+    values = ["0", "1", "2", "9", "10", "26", "27", "52", "702", "703", "3999", "4000", "4999", "5000",
+              "-1", "-26", "24", "25", "48", "123456789", "9223372036854775807", "-9223372036854775807"]
+    lists = ["", "none", "a", "a 1", "a -2 b", "a 1.5", "a 1e2", "reversed(a)", "reversed(a) 3",
+             "reversed( a )", "reversed(a b)", "a b c 4", "inherit", "a inherit", "A DEFAULT", "a 99999999999",
+             "a -99999999999", "1 a", "a, b", "a /**/ 2", "list-item", "a +3", "reversed()", "a b 2 c"]
+    out = []
+    for st in styles:
+        for v in values:
+            out.append(request("counter", st, v, "", "0"))
+    for li in lists:
+        for d in ("0", "1", "-1"):
+            out.append(request("counter", "decimal", "1", li, d))
+    return out
 
 
 def matrix_cases(lits):
