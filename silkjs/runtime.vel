@@ -407,6 +407,17 @@ pub owned struct VM {
   keyClassSweeps: u64,
   nativeRoutes: Vec<u8>,
   nativeRouteSweeps: u64,
+  // Per key string id: the label id + 1 of the Math method that a read of the key on
+  // the pristine Math object answers (0 = not cached). Valid while the string table has
+  // not swept (mathReadSweeps) and no native gained an own property table (mathNatives).
+  mathReads: Vec<u32>,
+  // Per string id: the property table object id + 1 of the (non-callback) native with
+  // that label, 0 when not known yet. Tables are never replaced (vm.natives only grows).
+  nativeTables: Vec<u32>,
+  nativeTableSweeps: u64,
+  mathReadSweeps: u64,
+  mathName: u32,
+  mathNatives: usize,
   pub limit: u64,
   // Optional per-realm locale services. The language hook returns 0 for
   // default casing, 1 for Turkish/Azeri and 2 for Lithuanian.
@@ -756,7 +767,7 @@ impl VM {
       .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .temporalIso = undefined(), .temporalIsoSweeps = ~0u64, .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .nativeRoutes = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000, .gcAt = ~0usize, .rootScope = undefined(), .completions = Vec<Value>.new(a), .resumeCompletion = undefined(),
+      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .temporalIso = undefined(), .temporalIsoSweeps = ~0u64, .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .nativeRoutes = Vec<u8>.new(a), .mathReads = Vec<u32>.new(a), .nativeTables = Vec<u32>.new(a), .nativeTableSweeps = ~0u64, .mathReadSweeps = ~0u64, .mathName = NO_NODE, .log = ByteBuf.new(a), .limit = 20000000, .gcAt = ~0usize, .rootScope = undefined(), .completions = Vec<Value>.new(a), .resumeCompletion = undefined(),
       .templates = Vec<Value>.new(a),
       .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
@@ -1941,6 +1952,7 @@ fn hide(vm: &mut VM, obj: Value, key: Value) {
 }
 
 const ARRAY_METHODS: str = "at push pop shift unshift splice concat fill reverse sort toSorted toReversed toSpliced with join slice indexOf lastIndexOf includes copyWithin flat flatMap map forEach filter reduce reduceRight some every find findIndex findLast findLastIndex";
+fn rememberNativeTable(vm: &mut VM, value: Value, table: Value);
 
 fn named(s: str, list: str) -> bool;
 // keyClass bits: the name lists readSlow's last fallbacks test a missed key against.
@@ -2431,12 +2443,30 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
 // never records the objects in the realm that happens to be active.
 fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   table := nativeFields(vm,value);
-  if (table.tag != .Undefined) return .Ok(table);
+  if (table.tag != .Undefined) {
+    rememberNativeTable(vm,value,table);
+    return .Ok(table);
+  }
   saved := vm.recordingId;
   vm.recordingId = 0;
   answer := buildNativeProperties(vm,value);
   vm.recordingId = saved;
   return answer;
+}
+
+// Records the property table of a native for readSlow. Optional: a refused
+// allocation skips it.
+fn rememberNativeTable(vm: &mut VM, value: Value, table: Value) {
+  if (value.number == 1.0) return;
+  if (vm.nativeTableSweeps != vm.program.strings.sweeps) {
+    vm.nativeTables.truncate(0);
+    vm.nativeTableSweeps = vm.program.strings.sweeps;
+  }
+  at := @cast<usize>(value.id);
+  if (at >= vm.nativeTables.len()) {
+    if let .Err(_) = vm.nativeTables.pushRepeated(0, at + 1 - vm.nativeTables.len()) { return; }
+  }
+  vm.nativeTables.asMutSlice()[at] = table.id + 1;
 }
 
 // Boxed primitives store their payload in an indexed slot, invisible to
@@ -2930,6 +2960,16 @@ fn reflectAccess(vm: &mut VM,target: Value,key: Value,receiver: Value,value: Val
 fn proxyWrite(vm: &mut VM,proxy: Value,key: Value,receiver: Value,value: Value) -> Result<bool,AllocError>;
 fn proxyDelete(vm: &mut VM,proxy: Value,key: Value) -> Result<Value,AllocError>;
 fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Result<bool, AllocError>;
+// Whether `obj` has no own property `key`: assign's check when the names mask bit of
+// `key` is set by another name (string ids share 64 bits).
+fn lacksOwn(vm: &VM, obj: Value, key: Value) -> bool {
+  fields := vm.objects.asSlice()[obj.id].fields.asSlice();
+  for (i: usize = 0; i < fields.len; i++) {
+    if (fields[i].tag == .String && fields[i].id == key.id) return false;
+  }
+  return true;
+}
+
 inline fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> Result<bool, AllocError> {
   static if (!Build.cfg("silkjsLinearFields")) {
     if ((mode == 0 || mode == 16384) && obj.tag == .Object && key.tag == .String) {
@@ -2952,11 +2992,12 @@ inline fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -
           if (proto.tag == .Object) {
             inherited := &vm.objects.asSlice()[proto.id];
             plain = inherited.proxy.tag == .Undefined && inherited.storage == 0 && inherited.kind != BOX_KIND &&
-              (inherited.names & mask) == 0 &&
-              (inherited.proto.tag == .Null || inherited.proto.tag == .Undefined);
+              (inherited.proto.tag == .Null || inherited.proto.tag == .Undefined) &&
+              ((inherited.names & mask) == 0 || lacksOwn(vm,proto,key));
           }
           if (mode == 16384 || (plain && (vm.objectPrototypeTable == 0 || proto.tag == .Null ||
-              (vm.objects.asSlice()[vm.objectPrototypeTable-1].names & mask) == 0))) {
+              (vm.objects.asSlice()[vm.objectPrototypeTable-1].names & mask) == 0 ||
+              lacksOwn(vm,item(.Object,vm.objectPrototypeTable-1),key)))) {
             fresh: Field = { .tag = Tag.String, .id = key.id, .valueTag = value.tag,
               .payload = value.id, .number = value.number };
             vm.fieldHints[key.id & 255] = @cast<u32>(object.fields.len());
@@ -3738,7 +3779,47 @@ inline fn directTypedLength(vm: &mut VM, view: &Object, key: Value) -> bool {
 
 // The common reads, kept apart from the complete walk (readGeneral) so
 // that they run without its large frame.
+// Records that reading `key` on the pristine Math object `math` answers the native
+// `label`, for readSlow's cache. The cache is optional, so a refused allocation skips it.
+fn rememberMathRead(vm: &mut VM, math: Value, key: Value, label: u32) {
+  if (key.tag != .String) return;
+  if (vm.mathReadSweeps != vm.program.strings.sweeps || vm.mathName != math.id || vm.mathNatives != vm.natives.len()) {
+    vm.mathReads.truncate(0);
+    vm.mathReadSweeps = vm.program.strings.sweeps;
+    vm.mathName = math.id;
+    vm.mathNatives = vm.natives.len();
+  }
+  at := @cast<usize>(key.id);
+  if (at >= vm.mathReads.len()) {
+    if let .Err(_) = vm.mathReads.pushRepeated(0, at + 1 - vm.mathReads.len()) { return; }
+  }
+  vm.mathReads.asMutSlice()[at] = label + 1;
+}
+
 fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, AllocError> {
+  if (obj.tag == .Native && obj.id == vm.mathName && key.tag == .String &&
+      vm.mathReadSweeps == vm.program.strings.sweeps && vm.mathNatives == vm.natives.len()) {
+    // A method read on the pristine Math object, as readGeneral answered it before.
+    at := @cast<usize>(key.id);
+    if (at < vm.mathReads.len()) {
+      label := vm.mathReads.asSlice()[at];
+      if (label != 0) return .Ok(item(.Native,label - 1));
+    }
+  }
+  if (obj.tag == .Native && key.tag == .String && obj.number != 1.0 && vm.nativeTableSweeps == vm.program.strings.sweeps) {
+    // An own data property of a built-in's property table, such as Math.floor
+    // once Math's table exists; readGeneral's walk answers it the same way.
+    at := @cast<usize>(obj.id);
+    if (at < vm.nativeTables.len() && vm.nativeTables.asSlice()[at] != 0) {
+      table := item(.Object,vm.nativeTables.asSlice()[at] - 1);
+      index := vm.field(table,key);
+      fields := vm.objects.asSlice()[table.id].fields.asSlice();
+      if (index < fields.len) {
+        field := &fields[index];
+        if (!field.accessor && field.getter() == 0) return .Ok(vm.unbox(field.data()));
+      }
+    }
+  }
   if (obj.tag == .Array && key.tag == .Number) {
     // A dense element, as the Array case below reads it.
     i := asIndex(vm,key);
@@ -4090,6 +4171,7 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
         id := mathOps.method(s);
         if (id != mathOps.NONE) {
           label := try vm.program.strings.intern(mathOps.NAMES[id]);
+          rememberMathRead(vm,obj,key,label);
           return .Ok(item(.Native,label));
         }
         for (i: usize = 0; i < 8; i++) {
@@ -4177,6 +4259,8 @@ fn keyClass(vm: &mut VM, id: u32) -> Result<u8, AllocError> {
 const ARRAY_TAIL_METHODS: str = "push pop shift unshift splice concat fill reverse join indexOf lastIndexOf includes map forEach filter reduce reduceRight some every find findIndex findLast findLastIndex flat flatMap copyWithin";
 const NATIVE_GENERAL: u8 = 1;
 const NATIVE_TAIL: u8 = 2;
+// NATIVE_MATH + i: the Math method mathOps.NAMES[i].
+const NATIVE_MATH: u8 = 3;
 
 // How nativeCall dispatches the native labelled with string `id`, computed
 // once per id (until the string table sweeps).
@@ -4190,7 +4274,10 @@ fn nativeRoute(vm: &mut VM, id: u32) -> Result<u8, AllocError> {
     known := vm.nativeRoutes.asSlice()[at];
     if (known != 0) return .Ok(known);
   }
-  route := named(vm.program.strings.text(id),ARRAY_TAIL_METHODS) ? NATIVE_TAIL : NATIVE_GENERAL;
+  text := vm.program.strings.text(id);
+  route := named(text,ARRAY_TAIL_METHODS) ? NATIVE_TAIL : NATIVE_GENERAL;
+  builtin := mathOps.native(text);
+  if (builtin != mathOps.NONE) route = NATIVE_MATH + @cast<u8>(builtin);
   // The cache is optional: a refused allocation (a memory limit) must
   // surface where the call itself allocates, as without the cache.
   if (at >= vm.nativeRoutes.len()) {
@@ -13536,6 +13623,12 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     vm.host = slot;
     return answer;
   }
+  route := try nativeRoute(vm,callee.id);
+  if (route >= NATIVE_MATH) {
+    // Math methods: no case of the cascade below matches their labels first.
+    if (construct) return .Ok(vm.fail(.TypeError));
+    return mathCall(vm,@cast<usize>(route - NATIVE_MATH),args,argc);
+  }
   {
     // The most frequent intrinsics in application code answer before the
     // label cascade below. No earlier case matches any of these labels.
@@ -13564,7 +13657,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       }
     }
   }
-  if ((callee.id | 0x80000000u32) != vm.typedLengthGetter && (try nativeRoute(vm,callee.id)) == NATIVE_TAIL) {
+  if ((callee.id | 0x80000000u32) != vm.typedLengthGetter && route == NATIVE_TAIL) {
     // No case of the cascade below matches these labels before the tail,
     // and none of them is a constructor.
     if (construct) return .Ok(vm.fail(.TypeError));
