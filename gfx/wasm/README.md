@@ -77,4 +77,34 @@ Steady core uploads are 256 bytes per frame versus the upstream 4096-byte
 budget. Telemetry counts instrumented queue operations. Individual
 WebGPU method calls are excluded. Timings are CPU submit measurements. Matching hashes
 on SwiftShader do not establish parity with Silk, browser canvas behavior,
-WebGL2, or hardware GPU performance. Browser testing remains separate.
+WebGL2, or hardware GPU performance.
+
+## Browser suites and demos
+
+Build all guests and both engine profiles, run `npm run build` in the
+package, then run these from the repository root. Set CHROME_BIN to a
+Chromium with WebGPU. On Linux they select SwiftShader.
+
+```sh
+node gfx/wasm/run-browser-tests.mjs
+node gfx/wasm/run-gfx-smoke.mjs
+node gfx/wasm/verify-demos.mjs
+```
+
+The first two port lib/gfx/web's M1b and smoke suites with their budgets.
+The verifier opens the [demo gallery](web/demos/index.html) at DPR 2 and
+checks the spatial UI, typography extrusion, SVG workshop and worker swarm
+demos. Set GFX_BACKEND=llvm to serve the LLVM guests. All four demos pass
+on both backends.
+
+## UI surfaces
+
+The full profile lays out UI surfaces with the Vel UI guest. Text is
+measured, shaped and drawn with the engine's registered faces, so raster
+and `extrudeUiSurface` share fonts, fallback and line breaks. Each text
+node wraps at its laid out box width. Paint order and the hit mirror
+follow CSS stacking: siblings sort by the z-index of positioned elements,
+the mirror lists targets topmost first, and `pointer-events: none` nodes
+are skipped. The guest sizes a text node from its single line advance, so
+grid and flex tracks with automatic sizes can grow to fit an unwrapped
+paragraph before it wraps.
