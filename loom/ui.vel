@@ -27,6 +27,8 @@ import loom.runtime { Runtime, Error as RuntimeError, Subscriptions, Event, Hand
 import loom.shares as shares { Shares, Reads }
 import loom.names
 import loom.font { Fonts }
+import loom.sources { Sources }
+import loom.dom { Resource }
 import silkui as sui { Tree, NodeKind, Status, Behavior, TriState, InlineStyles, Live, NONE, NOT_FOCUSABLE, VirtualList, VirtualItem, VirtualOptions }
 import silkui.role { Orientation }
 import silkui.anchors as anchors { Popup, Options as AnchorOptions }
@@ -82,7 +84,7 @@ pub const ARIA_MODAL: u8 = 8;
 pub const ARIA_MULTI_SELECTABLE: u8 = 16;
 pub const ARIA_INDETERMINATE: u8 = 32;
 
-pub enum Shape : u8 { Box, Text, Input, Image, Fragment, Empty, Canvas }
+pub enum Shape : u8 { Box, Text, Input, Image, Fragment, Empty, Canvas, Icon }
 
 pub enum Failure { OutOfMemory, Mutation(Status), Capacity, Runtime(RuntimeError) }
 
@@ -530,6 +532,9 @@ pub struct Wrap {
 // An inspector edit of one node and state, as a span of IdPool.overrideText.
 pub struct Override { pub id: u32, pub state: u32, pub start: u32, pub len: u32 }
 
+// Decoded pixels of an image resource, row-major 0xRRGGBBAA.
+pub owned struct Picture { pub resource: u32, pub width: usize, pub height: usize, pub pixels: Vec<u32> }
+
 pub owned struct IdPool {
   pub capacity: u32,
   pub top: u32,
@@ -566,14 +571,20 @@ pub owned struct IdPool {
   touched: Vec<u32>,
   // Entries restyled since the pool was made, for the inspector's stats.
   pub restyles: u64,
+  // Image and icon URLs by resource id, the nodes showing each, and the
+  // decoded pixels hosts supplied.
+  pub sources: Sources,
+  pictures: Vec<Picture>,
 }
+
 
 
 impl IdPool {
   pub fn make(a: AllocRef, capacity: usize) -> Self {
     p: Self = { .capacity = @cast<u32>(capacity), .top = 1, .free = Vec<u32>.new(a), .looks = Vec<Look>.new(a),
       .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a), .moving = Vec<Moving>.new(a), .events = backend.Runtime.make(a), .motionAlloc = a, .wraps = Vec<Wrap>.new(a),
-      .overrides = Vec<Override>.new(a), .overrideText = ByteBuf.new(a), .touched = Vec<u32>.new(a) };
+      .overrides = Vec<Override>.new(a), .overrideText = ByteBuf.new(a), .touched = Vec<u32>.new(a),
+      .sources = Sources.make(a), .pictures = Vec<Picture>.new(a) };
     return p;
   }
   // Drops every inspector edit; their nodes restyle next time.
@@ -785,6 +796,33 @@ pub fn owner(arena: &Arena, i: u32, container: u32) -> u32 {
   return container;
 }
 
+const ZERO_BORDERS: str = "border-style:solid;border-top-width:0px;border-right-width:0px;border-bottom-width:0px;border-left-width:0px;";
+
+fn mentions(text: str, word: str) -> bool {
+  if (word.len > text.len) return false;
+  for (i: usize = 0; i + word.len <= text.len; i++) {
+    if (text[i..i + word.len] == word) return true;
+  }
+  return false;
+}
+
+const FOCUS_RING: str = "outline-style:auto;outline-width:2px;";
+
+// `block` behind solid zero-width borders when it names a border, and
+// behind the focus ring when `ring`.
+fn zeroBorders<'a>(block: str<'a>, ring: bool, out: &'a mut [u8]) -> str<'a> {
+  borders := mentions(block, "border:") || mentions(block, "border-top") || mentions(block, "border-right") ||
+    mentions(block, "border-bottom") || mentions(block, "border-left") || mentions(block, "border-width") ||
+    mentions(block, "border-style") || mentions(block, "border-color");
+  if (!borders && !ring) return block;
+  n: usize = 0;
+  if (ring) { for (i: usize = 0; i < FOCUS_RING.len; i++) { out[n] = FOCUS_RING[i]; n++; } }
+  if (borders) { for (i: usize = 0; i < ZERO_BORDERS.len; i++) { out[n] = ZERO_BORDERS[i]; n++; } }
+  if (n + block.len > out.len) return block;
+  for (i: usize = 0; i < block.len; i++) out[n + i] = block[i];
+  return @cast<str>(out[..n + block.len]);
+}
+
 // The opacity and translate of a cascade, into its look.
 fn still(cascade: &Cascade, metrics: &Metrics, look: &mut Look) -> Result<bool, Failure> {
   alpha := cascade.get("opacity");
@@ -881,6 +919,20 @@ fn moveEntry(tree: &mut Tree, arena: &Arena, e: &Entry, cascade: &Cascade, metri
   }
 }
 
+// `metrics` with the viewport size swapped for the box of `id` (or of
+// `parent` while `id` has no layout yet), which percent translates resolve
+// against.
+pub fn boxMetrics(tree: &Tree, id: u32, parent: u32, metrics: &Metrics) -> Metrics {
+  m := *metrics;
+  // Bounds from the last layout: the tree is dirty while it renders.
+  b := match tree.lastBounds(id) { .Some(r) => r, .None => { return m; } };
+  if (b.width <= 0 && b.height <= 0) b = match tree.lastBounds(parent) { .Some(r) => r, .None => { return m; } };
+  if (b.width <= 0 && b.height <= 0) return m;
+  m.width = @cast<f64>(b.width);
+  m.height = @cast<f64>(b.height);
+  return m;
+}
+
 // Whether entry `i` is a `display: inline` box after an earlier sibling.
 fn continuesRun(arena: &Arena, i: u32) -> bool {
   e := arena.at(i);
@@ -966,8 +1018,17 @@ pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics:
     }
     return .Ok(true);
   }
+  // Upstream ui-tree starts border widths at zero with solid style, and
+  // border-style never sets them: a style naming a border style without
+  // widths draws none on those sides (CSS would give them `medium`), and a
+  // width alone draws a solid border.
+  // The user agent's `:focus-visible { outline: auto }` goes under the
+  // app's styles, as upstream ui-tree applies it.
+  widened: [768]u8 = {};
+  ring := e.shape != Shape.Text && tree.styleState(e.id, hover).focusVisible;
+  base := zeroBorders(arena.str(e.styles[0]), ring, widened[..]);
   rules: InlineStyles = {
-    .base = arena.str(e.styles[0]), .hover = arena.str(e.styles[1]), .active = arena.str(e.styles[2]),
+    .base = base, .hover = arena.str(e.styles[1]), .active = arena.str(e.styles[2]),
     .focus = arena.str(e.styles[3]), .focusVisible = arena.str(e.styles[4]),
   };
   // Inspector edits come after the node's own declarations, so they win.
@@ -991,8 +1052,11 @@ pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics:
   unsafe {
     computed := Paint.fromCss(&cascade, metrics, (*pool).ink(parent));
     own := looked(&computed);
-    try still(&cascade, metrics, &mut own);
-    if (try moveEntry(tree, arena, e, &cascade, metrics, pool, &mut own)) (*pool).animating = true;
+    // Translate percentages are of the node's own box: its last layout,
+    // or before its first layout its parent's, which screens fill.
+    boxed := boxMetrics(tree, e.id, parent, metrics);
+    try still(&cascade, &boxed, &mut own);
+    if (try moveEntry(tree, arena, e, &cascade, &boxed, pool, &mut own)) (*pool).animating = true;
     try (*pool).setLook(e.id, own);
     inheritedFont := (*pool).font(parent);
     f := ui_font.resolve(&cascade, &inheritedFont, metrics);
@@ -1056,6 +1120,10 @@ impl<M> Ui<M> {
     return own;
   }
   fn pool(self: &mut Self) -> *IdPool { return self.shared != nullptr ? self.shared : &mut self.ids; }
+  // The id pool this builder takes from, and taking from another builder's
+  // pool: a window's view shares the first window's (loom.ui_windows).
+  pub fn pooled(self: &mut Self) -> *IdPool { return self.pool(); }
+  pub fn sharePool(self: &mut Self, pool: *IdPool) { self.shared = pool; }
 
   fn allocId(self: &mut Self) -> Result<u32, Failure> {
     p := self.pool();
@@ -1081,6 +1149,7 @@ impl<M> Ui<M> {
       p := self.pool();
       k := movingAt(p, id);
       if (k < (*p).moving.len()) { _ := (*p).moving.remove(k); }
+      (*p).sources.detach(id);
       if (@cast<usize>(id) < (*p).canvases.len()) {
         c := &mut (*p).canvases.asMutSlice()[@cast<usize>(id)];
         if (c.live) {
@@ -1339,7 +1408,11 @@ impl<M> View<M> {
     }
   }
   // An image used as an icon.
-  pub fn icon(self: &Self, url: str) -> Node<M> { return self.image(url).accessRole(Role.Image); }
+  pub fn icon(self: &Self, url: str) -> Node<M> { self.name(Resource.Icon, url); return self.node(.Icon).attribute("src", url).accessRole(Role.Image); }
+  // Gives `url` its resource id in the order the view names URLs.
+  fn name(self: &Self, kind: Resource, url: str) {
+    unsafe { if let .Err(_) = (*(*self.ui).pool()).sources.resolve(kind, url) { (*self.ui).broken = true; } }
+  }
 
   // The nearest value of type T shared by an ancestor component. The view
   // renders again when that value changes, appears or goes away.
@@ -1542,7 +1615,7 @@ impl<M> View<M> {
   pub fn input(self: &Self, value: str) -> Node<M> {
     return self.textNode(.Input, value).element("input").tabIndex(0);
   }
-  pub fn image(self: &Self, url: str) -> Node<M> { return self.node(.Image).element("img").attribute("src", url); }
+  pub fn image(self: &Self, url: str) -> Node<M> { self.name(Resource.Image, url); return self.node(.Image).element("img").attribute("src", url).accessRole(Role.Image); }
   // An owned copy of `value`, for child props that keep text.
   pub fn string(self: &Self, value: str) -> ByteBuf {
     unsafe {
@@ -1582,7 +1655,8 @@ impl<M> View<M> {
   pub fn fragment(self: &Self, nodes: &[Node<M>]) -> Node<M> {
     return self.node(.Fragment).children(nodes);
   }
-  // Nothing. Keeps a position among unkeyed siblings.
+  // Nothing: like upstream's empty fragment, it takes no position among
+  // its siblings.
   pub fn none(self: &Self) -> Node<M> { return self.node(.Empty); }
   pub fn when(self: &Self, condition: bool, view: fn() -> Node<M>) -> Node<M> {
     if (!condition) return self.none();
@@ -2152,15 +2226,18 @@ pub fn sameStr(a: &Arena, x: Span, b: &Arena, y: Span) -> bool {
 }
 
 // Children that match must agree on shape, element and wrapping.
+// What an old entry must share with a new one to keep its tree node. Like
+// upstream's matchOld, the element tag does not count: a box rendered as a
+// button keeps the node a plain box had at that place, and its behavior is
+// updated.
 pub fn kindOf(a: &Arena, e: &Entry) -> u32 {
-  tag := textKey(a.str(e.tag));
   if (e.isChild) return @cast<u32>(e.shape) | 0x400u32 | (@cast<u32>(e.childTag ^ (e.childTag >> 32)) & 0xffff0000u32);
-  return @cast<u32>(e.shape) | (e.wrap ? 0x100u32 : 0) | (e.overlay ? 0x200u32 : 0) | (@cast<u32>(tag) & 0xffff0000u32);
+  return @cast<u32>(e.shape) | (e.wrap ? 0x100u32 : 0) | (e.overlay ? 0x200u32 : 0);
 }
 
 pub fn nodeKind(shape: Shape) -> NodeKind {
   return match shape {
-    .Text => NodeKind.Text, .Input => NodeKind.Input, .Image => NodeKind.Image, .Canvas => NodeKind.Canvas,
+    .Text => NodeKind.Text, .Input => NodeKind.Input, .Image => NodeKind.Image, .Canvas => NodeKind.Canvas, .Icon => NodeKind.Icon,
     .Box | .Fragment | .Empty => NodeKind.Box,
   };
 }
@@ -2205,7 +2282,9 @@ pub fn kids(a: &Arena, parent: u32, out: &mut Vec<u32>, stack: &mut Vec<u32>) ->
       c = e.first;
       continue;
     }
-    if (!e.overlay || parent == NO_ENTRY) try out.push(c);
+    // Nothing takes no place among its siblings: upstream's none() is an
+    // empty fragment.
+    if (e.shape != Shape.Empty && (!e.overlay || parent == NO_ENTRY)) try out.push(c);
     c = a.nextSibling(c);
   }
   // The container holds the view's root, then every overlay in the view.
@@ -2290,6 +2369,15 @@ impl<M> Ui<M> {
   // Gives the host's editors of this view's inputs their declared editing
   // rules and selections. The driver calls it before each input.
   // Brings the canvas slot of tree node `id` to entry `e`'s commands.
+  // Binds image or icon node `id` to the resource of its URL.
+  fn bindSource(self: &mut Self, id: u32, e: &Entry) -> Result<bool, Failure> {
+    kind := e.shape == Shape.Icon ? Resource.Icon : Resource.Image;
+    p := self.pool();
+    url := self.next.str(e.href);
+    unsafe { _ := try allocated<u32>((*p).sources.bind(id, kind, url)); }
+    return .Ok(true);
+  }
+
   fn applyCanvas(self: &mut Self, id: u32, e: &Entry) -> Result<bool, Failure> {
     p := self.pool();
     unsafe {
@@ -2600,7 +2688,100 @@ impl<M> Ui<M> {
     return n;
   }
 
+  // Image and icon sources ---------------------------------------------------
+  // Views name URLs; the first URL is resource 1 and the same URL shares
+  // one resource. Hosts take loads with `nextLoad`, fetch them, and answer
+  // with `supplyImage` or `settleSource`; `Driver.sourceEvents` then
+  // delivers load and error to every node showing the source.
+
+  // The next resource to load, or 0.
+  pub fn nextLoad(self: &mut Self) -> u32 { unsafe { return (*self.pool()).sources.nextLoad(); } }
+  pub fn sourceUrl(self: &Self, resource: u32) -> str { unsafe { return (*self.poolOf()).sources.url(resource); } }
+  pub fn sourceIsIcon(self: &Self, resource: u32) -> bool { unsafe { return (*self.poolOf()).sources.isIcon(resource); } }
+  // The resource tree node `id` shows, or 0.
+  pub fn sourceOf(self: &Self, id: u32) -> u32 { unsafe { return (*self.poolOf()).sources.of(id); } }
+  // Marks a load finished. A resource settles once.
+  pub fn settleSource(self: &mut Self, resource: u32, ok: bool) -> bool { unsafe { return (*self.pool()).sources.settle(resource, ok); } }
+  // Keeps decoded pixels for `resource`, replacing earlier ones, and
+  // settles it as loaded.
+  pub fn supplyImage(self: &mut Self, resource: u32, width: usize, height: usize, pixels: &[u32]) -> Result<bool, Failure> {
+    unsafe {
+      p := self.pool();
+      _ := self.releaseImage(resource);
+      v := Vec<u32>.new((*p).motionAlloc);
+      try allocated<bool>(v.reserve(pixels.len));
+      for (k: usize = 0; k < pixels.len; k++) try allocated<bool>(v.push(pixels[k]));
+      pic: Picture = { .resource = resource, .width = width, .height = height, .pixels = v };
+      try allocated<bool>((*p).pictures.push(pic));
+      _ := (*p).sources.settle(resource, true);
+    }
+    return .Ok(true);
+  }
+  // Drops the pixels of `resource`. Returns whether it had any.
+  pub fn releaseImage(self: &mut Self, resource: u32) -> bool {
+    unsafe {
+      p := self.pool();
+      for (k: usize = 0; k < (*p).pictures.len(); k++) {
+        if ((*p).pictures.asSlice()[k].resource == resource) { _ := (*p).pictures.remove(k); return true; }
+      }
+    }
+    return false;
+  }
+  // How many resources hold decoded pixels.
+  pub fn pictureCount(self: &Self) -> usize { unsafe { return (*self.poolOf()).pictures.len(); } }
+  // The decoded pixels tree node `id` shows.
+  pub fn pictureOf(self: &Self, id: u32) -> Option<&Picture> {
+    unsafe {
+      p := self.poolOf();
+      r := (*p).sources.of(id);
+      if (r == 0) return .None;
+      for (k: usize = 0; k < (*p).pictures.len(); k++) {
+        if ((*p).pictures.asSlice()[k].resource == r) return .Some(&(*p).pictures.asSlice()[k]);
+      }
+    }
+    return .None;
+  }
+  // Delivers load or error to each node whose source settled since it
+  // started showing it. Returns how many messages the handlers posted.
+  pub fn sourceEvents<A>(self: &mut Self, rt: &mut Runtime<A, M>, view: fn(&A, &View<M>) -> Node<M>) -> Result<usize, Failure> {
+    found := Vec<u64>.new(self.alloc);
+    unsafe { try allocated<usize>((*self.pool()).sources.settled(&mut found)); }
+    if (found.len() == 0) return .Ok(0);
+    // All of a turn's events answer the same render, as upstream delivers
+    // them in one turn; the runtime settles once at the end.
+    total: usize = 0;
+    for (pass: u64 = 1; pass <= 2; pass++) {
+      any := false;
+      for (k: usize = 0; k < found.len(); k++) { if ((found.asSlice()[k] >> 32) == pass) any = true; }
+      if (!any) continue;
+      path: [1]u32 = { 0 };
+      ev: Input = { .kind = pass == 1 ? EventKind.Load : EventKind.Error, .path = path[..] };
+      if (!try self.prepare<A>(&ev, rt.model(), view)) continue;
+      for (k: usize = 0; k < found.len(); k++) {
+        v := found.asSlice()[k];
+        if ((v >> 32) != pass) continue;
+        w: Walk = {};
+        try allocated<bool>(self.answerAt(@cast<u32>(v & 0xffffffffu64), false, &mut w));
+      }
+      self.answers.clear();
+      total += try allocated<usize>(self.flushChildren());
+      for (k: usize = 0; k < self.queue.len(); k++) {
+        if let .Some(msg) = ops.take<M>(&mut self.queue.asMutSlice()[k]) { rt.post(msg); }
+      }
+      self.queue.clear();
+    }
+    total += try delivered<usize>(rt.settle());
+    return .Ok(total);
+  }
+
   // Whether entry `i` has hover, active or focus styles.
+  // Whether entry `i` gains or loses the user agent's focus ring.
+  fn ringChanged(self: &Self, tree: &Tree, i: u32) -> bool {
+    e := self.last.at(i);
+    if (e.id == NONE || e.shape == Shape.Text || e.shape == Shape.Fragment || e.shape == Shape.Empty) return false;
+    return tree.styleState(e.id, self.hover).focusVisible != self.look(e.id).outline.drawn();
+  }
+
   fn stateful(a: &Arena, i: u32) -> bool {
     e := a.at(i);
     return e.styles[1].len != 0 || e.styles[2].len != 0 || e.styles[3].len != 0 || e.styles[4].len != 0;
@@ -2675,7 +2856,7 @@ impl<M> Ui<M> {
       touched := false;
       edited := self.last.at(k).id;
       if (edited != NONE) unsafe { touched = (*self.poolOf()).touchedId(edited) || (*self.poolOf()).overridden(edited); }
-      if (!touched && !Self.stateful(&self.last, k) && !staleEntry(&self.last, k, self.poolOf(), self.container)) continue;
+      if (!touched && !Self.stateful(&self.last, k) && !staleEntry(&self.last, k, self.poolOf(), self.container) && !self.ringChanged(tree, k)) continue;
       try restyleEntry(tree, &self.last, k, hover, &self.metrics, self.poolOf(), self.container);
       count++;
     }
@@ -2729,6 +2910,8 @@ impl<M> Ui<M> {
       try self.setText(tree, id, e.text);
     } else if (e.shape == Shape.Canvas) {
       _ := try self.applyCanvas(id, &e);
+    } else if (e.shape == Shape.Image || e.shape == Shape.Icon) {
+      try self.bindSource(id, &e);
     }
     // After the inner text exists, so it gets its paint and measurement.
     try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
@@ -2810,6 +2993,7 @@ impl<M> Ui<M> {
     // A reused lazy copy points at an earlier render's content, which its
     // slot already shows.
     if (y.shape == Shape.Canvas && y.source == NO_ENTRY && try self.applyCanvas(y.id, &y)) changed = true;
+    if ((y.shape == Shape.Image || y.shape == Shape.Icon) && !sameStr(&self.last, x.href, &self.next, y.href)) try self.bindSource(y.id, &y);
     if (y.takeFocus && !x.takeFocus) self.focusRequest = y.id;
     if (changed) self.stats.updated++;
     // A reused lazy subtree still matches its source: the children keep
@@ -3555,3 +3739,4 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
 pub fn delivered<T>(result: Result<T, RuntimeError>) -> Result<T, Failure> {
   return match result { .Ok(v) => .Ok(v), .Err(e) => .Err(.Runtime(e)) };
 }
+
