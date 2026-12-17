@@ -8,6 +8,8 @@ import silkui.aria { attributeRange }
 import silkui.role as roles
 import std.hash { hashStr, splitmix64 }
 import std.text { eqIgnoreAsciiCase as eq, eq as exact }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
 
 // A fast 64-bit hash for the per-frame identity and change keys: one
 // multiply per eight bytes, where std.hash.hashStr mixes every tail byte
@@ -210,8 +212,63 @@ fn mark(tree:&Tree,links:&mut [Link],target:u32,bits:u8) {
   }
 }
 
+pub struct Cursor {
+  at: usize,
+  pos: usize,
+}
+
+// Fills element i (already placed, children appended) from its node:
+// identity, derived attributes and state words, at the attrs and bytes
+// cursors.
+fn fill<'a>(tree:&'a Tree,n:&Node,identities:&[Identity<'a>],links:&mut [Link],elements:&mut [Element<'a>],i:usize,
+    empty:bool,attrs:&mut [Attribute],at:&mut usize,bytes:&mut [u8],pos:&mut usize) -> bool {
+  id:=@cast<u32>(elements[i].node);
+  who: Identity = {};
+  if (id<identities.len && identities[id].valid(n.generation)) who=identities[id];
+  e:=elements[i];
+  e.tag=who.tag.len==0 ? tag(n.kind) : who.tag;
+  e.id=who.id;
+  e.classes=who.classes;
+  e.classKeys=who.classKeys;
+  e.language="";
+  if (links[id].parent!=NONE) e.language=elements[links[links[id].parent].position].language;
+  start:=*at;
+  b:=&n.behavior;
+  if (!typed(attrs,at,"role",roles.name(b.explicitRole())) ||
+      !typed(attrs,at,"aria-disabled",b.disabled ? "true" : "") ||
+      !typed(attrs,at,"aria-readonly",who.readOnly ? "true" : "") ||
+      !typed(attrs,at,"aria-hidden",b.ariaHidden ? "true" : "") ||
+      !typed(attrs,at,"aria-expanded",tri(b.expanded)) ||
+      !typed(attrs,at,"aria-checked",who.indeterminate ? "mixed" : tri(b.checked)) ||
+      !typed(attrs,at,"aria-selected",tri(b.selected)) ||
+      !typed(attrs,at,"aria-required",b.required ? "true" : tri(who.required)) ||
+      !typed(attrs,at,"aria-label",b.label) ||
+      !typed(attrs,at,"placeholder",who.placeholder)) return false;
+  for (j: usize=0; j<who.attributes.len; j++) {
+    a:=who.attributes[j];
+    if (eq(a.name,"lang")) e.language=a.value;
+    if (eq(a.name,"id")) e.id=a.value;
+    if (eq(a.name,"class")) { e.classes=a.value; e.classKeys=who.classKeys[..0]; }
+    if let .Some(_) = attr(attrs[start..*at],a.name) { continue; }
+    if (*at>=attrs.len) return false;
+    attrs[*at]=a;
+    *at+=1;
+  }
+  links[id].attrStart=start;
+  links[id].attrEnd=*at;
+  links[id].stateStart=*pos;
+  radioChecked:=links[id].parent!=NONE && links[links[id].parent].radioChecked;
+  parent:=links[id].parent;
+  editable:=b.editable==.Inherit ? (parent!=NONE && links[parent].editable) : b.editable!=.Disabled;
+  links[id].editable=editable;
+  if (!states(tree,n,id,links[id].signals,editable,&who,empty,radioChecked,e.tag,attrs[start..*at],bytes,pos)) return false;
+  links[id].stateEnd=*pos;
+  elements[i]=e;
+  return true;
+}
+
 fn populate<'a>(tree:&'a Tree,identities:&[Identity<'a>],links:&mut [Link],
-    elements:&mut [Element<'a>],attrs:&mut [Attribute],bytes:&mut [u8]) -> Option<usize> {
+    elements:&mut [Element<'a>],attrs:&mut [Attribute],bytes:&mut [u8],used:&mut Cursor) -> Option<usize> {
   // Group children under their parent, then populate all stable links.
   elements[0]={.node=tree.root()};
   links[tree.root()].parent=NONE;
@@ -241,45 +298,218 @@ fn populate<'a>(tree:&'a Tree,identities:&[Identity<'a>],links:&mut [Link],
     links[id].generation=n.generation;
     links[id].first=first;
     links[id].count=end-first;
-    who: Identity = {};
-    if (id<identities.len && identities[id].valid(n.generation)) who=identities[id];
-    e:=elements[i];
-    e.tag=who.tag.len==0 ? tag(n.kind) : who.tag;
-    e.id=who.id;
-    e.classes=who.classes;
-    e.classKeys=who.classKeys;
-    if (links[id].parent!=NONE) e.language=elements[links[links[id].parent].position].language;
-    start:=at;
-    b:=&n.behavior;
-    if (!typed(attrs,&mut at,"role",roles.name(b.explicitRole())) ||
-        !typed(attrs,&mut at,"aria-disabled",b.disabled ? "true" : "") ||
-        !typed(attrs,&mut at,"aria-readonly",who.readOnly ? "true" : "") ||
-        !typed(attrs,&mut at,"aria-hidden",b.ariaHidden ? "true" : "") ||
-        !typed(attrs,&mut at,"aria-expanded",tri(b.expanded)) ||
-        !typed(attrs,&mut at,"aria-checked",who.indeterminate ? "mixed" : tri(b.checked)) ||
-        !typed(attrs,&mut at,"aria-selected",tri(b.selected)) ||
-        !typed(attrs,&mut at,"aria-required",b.required ? "true" : tri(who.required)) ||
-        !typed(attrs,&mut at,"aria-label",b.label) ||
-        !typed(attrs,&mut at,"placeholder",who.placeholder)) return .None;
+    if (!fill(tree,n,identities,links,elements,i,empty,attrs,&mut at,bytes,&mut pos)) return .None;
+  }
+  used.at=at;
+  used.pos=pos;
+  return .Some(end);
+}
+
+// What an element was filled from, so a later pass can tell which
+// elements need filling again.
+pub struct Snap {
+  children: u64,
+  behavior: u64,
+  identity: u64,
+  inherited: u64,
+  signals: u8,
+  valueEmpty: bool,
+  focused: bool,
+}
+
+// Keeps the element index between passes. With the same tree shape and
+// storage, only elements whose node, identity, state or inherited inputs
+// changed are filled again; their attributes and state words go after
+// the previous ones until the storage runs out.
+pub owned struct Reuse {
+  ready: bool,
+  root: u32,
+  end: usize,
+  at: usize,
+  pos: usize,
+  attrs: usize,
+  bytes: usize,
+  elements: usize,
+  snaps: Vec<Snap>,
+  changed: Vec<u32>,
+  // Elements filled by the last pass (all of them after a full build).
+  pub refilled: usize,
+  storage: usize,
+}
+
+impl Reuse {
+  pub fn make(a: AllocRef) -> Self {
+    return {.snaps=Vec<Snap>.new(a),.changed=Vec<u32>.new(a)};
+  }
+  pub fn reset(self: &mut Self) { self.ready=false; }
+  // Elements borrow caller storage beyond the build buffers (identity
+  // strings, class keys): a different value forgets the kept index.
+  pub fn storage(self: &mut Self, value: usize) {
+    if (value!=self.storage) self.ready=false;
+    self.storage=value;
+  }
+}
+
+fn behaviorKey(n: &Node) -> u64 {
+  b:=&n.behavior;
+  key:=splitmix64(@cast<u64>(b.explicitRole()) ^ (@cast<u64>(b.role)<<8) ^ (@cast<u64>(b.checked)<<16) ^
+    (@cast<u64>(b.selected)<<20) ^ (@cast<u64>(b.expanded)<<24) ^ (@cast<u64>(b.editable)<<28) ^
+    (b.disabled ? 1u64<<32 : 0u64) ^ (b.ariaHidden ? 1u64<<33 : 0u64) ^ (b.required ? 1u64<<34 : 0u64) ^
+    (@cast<u64>(n.kind)<<40));
+  if (b.label.len!=0) key=splitmix64(key ^ quickHash(b.label));
+  return key;
+}
+
+fn identityKey(who: &Identity, generation: u64) -> u64 {
+  if (!who.valid(generation)) return 1;
+  key:=splitmix64(who.stamp ^ (who.readOnly ? 2u64 : 0u64) ^ (who.indeterminate ? 4u64 : 0u64) ^ (@cast<u64>(who.required)<<4));
+  if (who.stamp==0) {
+    key=splitmix64(key ^ quickHash(who.tag));
+    key=splitmix64(key ^ quickHash(who.id) ^ 1);
+    key=splitmix64(key ^ quickHash(who.classes) ^ 2);
     for (j: usize=0; j<who.attributes.len; j++) {
-      a:=who.attributes[j];
-      if (eq(a.name,"lang")) e.language=a.value;
-      if (eq(a.name,"id")) e.id=a.value;
-      if (eq(a.name,"class")) { e.classes=a.value; e.classKeys=who.classKeys[..0]; }
-      if let .Some(_) = attr(attrs[start..at],a.name) { continue; }
-      if (at>=attrs.len) return .None;
-      attrs[at++]=a;
+      key=splitmix64(key ^ quickHash(who.attributes[j].name));
+      key=splitmix64(key ^ quickHash(who.attributes[j].value));
     }
-    links[id].attrStart=start;
-    links[id].attrEnd=at;
-    links[id].stateStart=pos;
-    radioChecked:=links[id].parent!=NONE && links[links[id].parent].radioChecked;
-    parent:=links[id].parent;
-    editable:=b.editable==.Inherit ? (parent!=NONE && links[parent].editable) : b.editable!=.Disabled;
-    links[id].editable=editable;
-    if (!states(tree,n,id,links[id].signals,editable,&who,empty,radioChecked,e.tag,attrs[start..at],bytes,&mut pos)) return .None;
-    links[id].stateEnd=pos;
-    elements[i]=e;
+  }
+  if (who.placeholder.len!=0) key=splitmix64(key ^ quickHash(who.placeholder) ^ 3);
+  if (who.states.len!=0) key=splitmix64(key ^ quickHash(who.states) ^ 4);
+  return key;
+}
+
+fn inheritedKey(links: &[Link], elements: &[Element], id: u32) -> u64 {
+  parent:=links[id].parent;
+  if (parent==NONE) return 0;
+  language:=elements[links[parent].position].language;
+  return splitmix64(quickHash(language) ^ (links[parent].editable ? 1u64 : 0u64) ^ (links[parent].radioChecked ? 2u64 : 0u64));
+}
+
+// Children of an element, text runs included, and their emptiness.
+fn childrenKey(tree: &Tree, n: &Node, radio: &mut bool) -> Option<u64> {
+  key: u64=0x2545f4914f6cdd1d;
+  for (child:=n.first; child!=NONE;) {
+    c:=match tree.view(child) { .Some(v)=>v,.None=>{return .None;} };
+    if (c.kind!=.Text) {
+      if (c.behavior.role==.Radio && c.behavior.checked==.True) *radio=true;
+      key=splitmix64(key ^ @cast<u64>(child) ^ (c.generation<<20));
+    } else key=splitmix64(key ^ @cast<u64>(child) ^ (c.value.len>0 ? 1u64<<62 : 1u64<<63));
+    child=c.next;
+  }
+  return .Some(key);
+}
+
+fn snapOf(tree: &Tree, n: &Node, identities: &[Identity], links: &[Link], elements: &[Element], i: usize, children: u64) -> Snap {
+  id:=@cast<u32>(elements[i].node);
+  who: Identity = {};
+  if (id<identities.len) who=identities[id];
+  return {.children=children,.behavior=behaviorKey(n),.identity=identityKey(&who,n.generation),
+    .inherited=inheritedKey(links,elements,id),.signals=links[id].signals,.valueEmpty=n.value.len==0,
+    .focused=id==tree.focused()};
+}
+
+// Hash, class bloom and change flag of element i once its attributes
+// and states are filled.
+fn finish<'a>(identities: &[Identity<'a>], links: &mut [Link], elements: &mut [Element<'a>], attrs: &'a [Attribute],
+    bytes: &'a [u8], i: usize, next: usize, last: &mut u64) {
+  link:=links[elements[i].node];
+  elements[i].attributes=attrs[link.attrStart..link.attrEnd];
+  elements[i].states=@cast<str>(bytes[link.stateStart..link.stateEnd]);
+  item:=&elements[i];
+  node:=elements[i].node;
+  stamp:=node<identities.len ? identities[node].stamp : 0u64;
+  language:=item.language.len==0 ? 0u64 : quickHash(item.language);
+  base: u64=0;
+  if (stamp!=0 && link.seenStamp==stamp && link.seenGeneration==link.generation && link.seenLanguage==language) {
+    // Same identity as last pass: keep its hash and class bloom.
+    base=link.base;
+    elements[i].bloomLow=link.bloomLow;
+    elements[i].bloomHigh=link.bloomHigh;
+    elements[i].bloomReady=true;
+  } else {
+    // Runs of identical rows are common. Compare bytes before sharing
+    // the hash; a later index mutation may reuse the same storage.
+    repeat:=next<elements.len && exact(item.tag,elements[next].tag) && exact(item.classes,elements[next].classes) &&
+      exact(item.id,elements[next].id) && exact(item.language,elements[next].language);
+    base=repeat ? *last : identity(item);
+    if (repeat) {
+      elements[i].bloomLow=elements[next].bloomLow;
+      elements[i].bloomHigh=elements[next].bloomHigh;
+      elements[i].bloomReady=true;
+    } else classBloom(&mut elements[i]);
+    l:=&mut links[node];
+    l.seenStamp=stamp;
+    l.seenGeneration=link.generation;
+    l.seenLanguage=language;
+    l.bloomLow=elements[i].bloomLow;
+    l.bloomHigh=elements[i].bloomHigh;
+  }
+  *last=base;
+  links[node].base=base;
+  key:=splitmix64(fingerprint(&elements[i],base) ^ link.generation ^ (@cast<u64>(link.parent)<<32) ^ link.count);
+  links[node].changed=link.key!=key;
+  links[node].key=key;
+}
+
+// Fills again the elements whose inputs changed. None when the tree
+// shape changed or the storage ran out: build everything then.
+fn refresh<'a>(tree:&'a Tree,identities:&[Identity<'a>],links:&mut [Link],elements:&mut [Element<'a>],
+    attrs:&'a mut [Attribute],bytes:&'a mut [u8],reuse:&mut Reuse) -> bool {
+  at:=reuse.at;
+  pos:=reuse.pos;
+  snaps:=reuse.snaps.asMutSlice();
+  // Previous change flags only describe the previous pass.
+  for (k: usize=0; k<reuse.changed.len(); k++) {
+    id:=reuse.changed.asSlice()[k];
+    if (id<links.len) links[id].changed=false;
+  }
+  reuse.changed.clear();
+  reuse.refilled=0;
+  for (i: usize=0; i<reuse.end; i++) {
+    id:=@cast<u32>(elements[i].node);
+    if (id>=snaps.len) return false;
+    n:=match tree.view(id) { .Some(v)=>v,.None=>{return false;} };
+    if (n.generation!=links[id].generation) return false;
+    radio:=false;
+    children:=match childrenKey(tree,n,&mut radio) { .Some(v)=>v,.None=>{return false;} };
+    if (children!=snaps[id].children) return false;
+    links[id].radioChecked=radio;
+    snap:=snapOf(tree,n,identities,links,elements,i,children);
+    old:=snaps[id];
+    if (snap.behavior==old.behavior && snap.identity==old.identity && snap.inherited==old.inherited &&
+        snap.signals==old.signals && snap.valueEmpty==old.valueEmpty && !snap.focused && !old.focused) continue;
+    empty:=true;
+    for (child:=n.first; child!=NONE;) {
+      c:=match tree.view(child) { .Some(v)=>v,.None=>{return false;} };
+      if (c.kind!=.Text || c.value.len>0) empty=false;
+      child=c.next;
+    }
+    if (!fill(tree,n,identities,links,elements,i,empty,attrs,&mut at,bytes,&mut pos)) return false;
+    snaps[id]=snap;
+    last: u64=0;
+    finish(identities,links,elements,attrs,bytes,i,elements.len,&mut last);
+    match reuse.changed.push(id) { .Ok(_)=>{},.Err(_)=>{ return false; } };
+    reuse.refilled++;
+  }
+  reuse.at=at;
+  reuse.pos=pos;
+  return true;
+}
+
+// Builds every element: populate, then hashes and child slices.
+fn whole<'a>(tree: &'a Tree, identities: &[Identity<'a>], links: &mut [Link],
+    elements: &mut [Element<'a>], attrs: &'a mut [Attribute], bytes: &'a mut [u8], used: &mut Cursor) -> Option<usize> {
+  end:=match populate(tree,identities,links,elements,attrs,bytes,used) { .Some(n)=>n,.None=>{ return .None; } };
+  last:u64=0;
+  for (i:=end; i>0; i--) {
+    finish(identities,links,elements,attrs,bytes,i-1,i,&mut last);
+    link:=links[elements[i-1].node];
+    if (link.count==0) continue;
+    // The breadth-first walk appends children after their parent. This
+    // reverse pass freezes a disjoint suffix before publishing each
+    // reference, and the index keeps the whole array borrowed.
+    if (link.first<i || link.first+link.count>end) return .None;
+    children: &[Element] = {unsafe { elements.ptr+link.first },link.count};
+    elements[i-1].children=children;
   }
   return .Some(end);
 }
@@ -292,58 +522,72 @@ pub fn build<'a>(tree: &'a Tree, hover: u32, identities: &[Identity<'a>], links:
   if (hover!=NONE) mark(tree,links,hover,1);
   if (pressed!=NONE) mark(tree,links,pressed,2);
   if (focus!=NONE) mark(tree,links,focus,4);
-  result:=populate(tree,identities,links,elements,attrs,bytes);
+  used: Cursor = {};
+  result:=whole(tree,identities,links,elements,attrs,bytes,&mut used);
   if (hover!=NONE) mark(tree,links,hover,0);
   if (pressed!=NONE) mark(tree,links,pressed,0);
   if (focus!=NONE) mark(tree,links,focus,0);
   end:=match result { .Some(n)=>n,.None=>{return .None;} };
-  last:u64=0;
-  for (i:=end; i>0; i--) {
-    link:=links[elements[i-1].node];
-    elements[i-1].attributes=attrs[link.attrStart..link.attrEnd];
-    elements[i-1].states=@cast<str>(bytes[link.stateStart..link.stateEnd]);
-    item:=&elements[i-1];
-    // Runs of identical rows are common. Compare bytes before sharing
-    // the hash; a later index mutation may reuse the same storage.
-    node:=elements[i-1].node;
-    stamp:=node<identities.len ? identities[node].stamp : 0u64;
-    language:=item.language.len==0 ? 0u64 : quickHash(item.language);
-    base: u64=0;
-    if (stamp!=0 && link.seenStamp==stamp && link.seenGeneration==link.generation && link.seenLanguage==language) {
-      // Same identity as last pass: keep its hash and class bloom.
-      base=link.base;
-      elements[i-1].bloomLow=link.bloomLow;
-      elements[i-1].bloomHigh=link.bloomHigh;
-      elements[i-1].bloomReady=true;
-    } else {
-      repeat:=i<end && exact(item.tag,elements[i].tag) && exact(item.classes,elements[i].classes) &&
-        exact(item.id,elements[i].id) && exact(item.language,elements[i].language);
-      base=repeat ? last : identity(item);
-      if (repeat) {
-        elements[i-1].bloomLow=elements[i].bloomLow;
-        elements[i-1].bloomHigh=elements[i].bloomHigh;
-        elements[i-1].bloomReady=true;
-      } else classBloom(&mut elements[i-1]);
-      l:=&mut links[node];
-      l.seenStamp=stamp;
-      l.seenGeneration=link.generation;
-      l.seenLanguage=language;
-      l.bloomLow=elements[i-1].bloomLow;
-      l.bloomHigh=elements[i-1].bloomHigh;
+  return .Some({links,elements[..end]});
+}
+
+// As build, keeping the index in reuse between passes.
+pub fn buildReusing<'a>(tree: &'a Tree, hover: u32, identities: &[Identity<'a>], links: &'a mut [Link],
+    elements: &'a mut [Element<'a>], attrs: &'a mut [Attribute], bytes: &'a mut [u8], reuse: &mut Reuse) -> Option<Index<'a>> {
+  if (tree.root()==NONE || tree.root()>=links.len || elements.len==0) return .None;
+  pressed:=tree.pressed();
+  focus:=tree.focused();
+  if (hover!=NONE) mark(tree,links,hover,1);
+  if (pressed!=NONE) mark(tree,links,pressed,2);
+  if (focus!=NONE) mark(tree,links,focus,4);
+  reused:=false;
+  if (reuse.ready && reuse.root==tree.root() && reuse.attrs==@cast<usize>(attrs.ptr) && reuse.bytes==@cast<usize>(bytes.ptr) &&
+      reuse.elements==@cast<usize>(elements.ptr) && reuse.end<=elements.len && reuse.snaps.len()>=links.len) {
+    reused=refresh(tree,identities,links,elements,attrs,bytes,reuse);
+    if (!reused) {
+      // Refilled elements already carry their new keys: make the full
+      // build below report them as changed.
+      for (k: usize=0; k<reuse.changed.len(); k++) {
+        id:=reuse.changed.asSlice()[k];
+        if (id<links.len) links[id].key=0;
+      }
     }
-    last=base;
-    links[node].base=base;
-    key:=splitmix64(fingerprint(&elements[i-1],base) ^ link.generation ^ (@cast<u64>(link.parent)<<32) ^ link.count);
-    links[elements[i-1].node].changed=link.key!=key;
-    links[elements[i-1].node].key=key;
-    if (link.count==0) continue;
-    // The breadth-first walk appends children after their parent. This
-    // reverse pass freezes a disjoint suffix before publishing each
-    // reference, and the index keeps the whole array borrowed.
-    if (link.first<i || link.first+link.count>end) return .None;
-    children: &[Element] = {unsafe { elements.ptr+link.first },link.count};
-    elements[i-1].children=children;
   }
+  end: usize=reuse.end;
+  ok:=true;
+  if (!reused) {
+    reuse.ready=false;
+    used: Cursor = {};
+    end=match whole(tree,identities,links,elements,attrs,bytes,&mut used) { .Some(n)=>n,.None=>{ ok=false; 0usize } };
+    reuse.at=used.at;
+    reuse.pos=used.pos;
+    if (ok && reuse.snaps.len()<links.len) {
+      z: Snap={};
+      k:=links.len-reuse.snaps.len();
+      match reuse.snaps.pushRepeated(z,k) { .Ok(_)=>{},.Err(_)=>{ ok=false; } };
+    }
+    keep:=ok;
+    reuse.changed.clear();
+    for (i: usize=0; keep && i<end; i++) {
+      id:=@cast<u32>(elements[i].node);
+      n:=match tree.view(id) { .Some(v)=>v,.None=>{ keep=false; break; } };
+      radio:=false;
+      children:=match childrenKey(tree,n,&mut radio) { .Some(v)=>v,.None=>{ keep=false; break; } };
+      reuse.snaps.asMutSlice()[id]=snapOf(tree,n,identities,links,elements,i,children);
+      if (links[id].changed) { match reuse.changed.push(id) { .Ok(_)=>{},.Err(_)=>{ keep=false; } }; }
+    }
+    reuse.ready=keep;
+    reuse.root=tree.root();
+    reuse.end=end;
+    reuse.attrs=@cast<usize>(attrs.ptr);
+    reuse.bytes=@cast<usize>(bytes.ptr);
+    reuse.elements=@cast<usize>(elements.ptr);
+    reuse.refilled=end;
+  }
+  if (hover!=NONE) mark(tree,links,hover,0);
+  if (pressed!=NONE) mark(tree,links,pressed,0);
+  if (focus!=NONE) mark(tree,links,focus,0);
+  if (!ok) return .None;
   return .Some({links,elements[..end]});
 }
 
