@@ -73,6 +73,10 @@ every class exists, with that type's prototype as capture 1.
   once and stores it back (`temporalMaterialize`). Native code must read the
   slot with `temporalIsoDate(vm, object, &mut [3]i64)`, which handles both
   forms, and never with `temporalGet` plus `getField`.
+- `temporalFresh(vm, proto)`: a new Temporal object with its prototype linked
+  directly. Every creator must start with it; `setPrototype` costs more than
+  the rest of the object. The slot record grows only to the highest slot id
+  set, so `temporalPut` can allocate (it returns a Result).
 - `temporalIsoName(vm)`: the interned `"iso8601"` string, cached per string sweep.
 
 - `temporalNewDate(vm, proto, y, m, d, calendar)`, `temporalNewDuration(vm, proto, &fields)`.
