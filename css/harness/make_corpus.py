@@ -417,6 +417,50 @@ def cascade_cases():
         for p in paths:
             for w in ("1024", "320"):
                 lines.append(request("cascade", sheet, p, props, w, "768"))
+    # Element trees: inheritance, wide keywords, layers, custom property chains
+    # and shorthands resolved down a path, read as computed longhands. The
+    # oracle answers the top candidate without rollback and writes
+    # color-mix() as a placeholder, so revert and color expressions are left out.
+    tree_sheets = [
+        "html { color: red; font-size: 10px; line-height: 2; letter-spacing: 1px; visibility: hidden; text-align: right } "
+        "div { color: inherit; font-size: inherit; visibility: visible } p { letter-spacing: normal; text-align: inherit } "
+        "span { color: unset; font-size: initial; line-height: unset; text-align: unset }",
+        "html { font-size: 20px } div { font-size: 1.5em; margin-left: 2em; padding-top: 1rem } "
+        "p { font-size: 50%; margin-left: 10%; width: calc(100% - 2em) } span { font-size: smaller; line-height: 1.5em }",
+        "@layer base, theme; @layer theme { div { color: blue } p { color: green } } @layer base { div { color: red !important } p { color: navy } } "
+        "span { color: gray } .x { color: orange } #i { color: inherit }",
+        "html { --a: 1px; --b: var(--a); --c: var(--b) var(--b) } div { --a: 3px; margin-left: var(--b); padding-left: var(--c, 9px) } "
+        "p { --b: 5px; margin-left: var(--b); width: calc(var(--a) * 10) } span { --x: var(--y); --y: var(--x); width: var(--x, 4px) }",
+        "html { --size: 12px } div { font-size: var(--size); line-height: var(--lh, 1.25) } "
+        "p { --size: 2em; font-size: var(--size) } span { --lh: normal; line-height: var(--lh); font-size: var(--size, 3px) }",
+        "div { margin: 1px 2px; padding: 3px; border: 4px dashed green; inset: 5px auto } "
+        "p { margin: inherit; padding: 0 0 0 7px; border-left: thin solid } span { border-width: medium thick; border-color: currentcolor; color: navy }",
+        "div { font: italic small-caps 700 14px/20px serif } p { font: 12px sans-serif; font-weight: bolder } "
+        "span { font-weight: lighter; font-style: oblique } .x { font: inherit }",
+        "div { margin-inline-start: 4px; padding-block: 2px 6px; inset-inline-end: 1px } p { margin-inline: 3px 9px } "
+        "span { padding-inline-start: 8px; margin-block-end: 2px }",
+        "div { display: flex; flex: 2 1 10px; gap: 4px 8px; opacity: .5 } p { display: grid; opacity: 200% } "
+        "span { display: inline-block; visibility: collapse; opacity: -1 }",
+        "@media (width >= 600px) { div { color: red } } @media (width < 600px) { div { color: blue } } "
+        "@media (orientation: portrait) { p { color: green } } @media (min-aspect-ratio: 1/1) { p { color: purple } } "
+        "@supports (color: rgb(0 0 0 / 50%)) { span { color: rgb(0 0 0 / 50%) } }",
+        "div.x { color: red } div#i { color: blue } .x.x { color: green } html .x { color: purple } "
+        "div > p.x { color: orange } :where(#i) { color: teal } :is(#i, .q) { color: maroon }",
+        "div { color: red !important } div { color: blue } @layer l { div { color: green !important } } "
+        "p { color: hsl(120 50% 50%); border-top-color: currentcolor } span { color: rgb(10 20 30 / 40%) }",
+        "div { width: max(10px, 5%); height: clamp(1px, 50vh, 300px); margin-left: min(2vw, 30px) } "
+        "p { width: calc(1px + 2em + 3%); line-height: calc(1.5 * 2) } span { font-size: clamp(8px, 2vw, 40px); margin-top: 1vmin }",
+        "div { all: initial; color: red } p { all: inherit } span { all: unset; display: block } .x { all: unset; font-size: 30px }",
+    ]
+    tree_props = ("color,font-size,line-height,letter-spacing,visibility,text-align,margin-left,margin-right,margin-top,"
+                  "margin-bottom,padding-left,padding-top,width,height,font-style,font-weight,font-family,display,"
+                  "opacity,border-left-width,border-left-style,border-top-color,top,right,flex-grow,flex-basis,row-gap,column-gap")
+    tree_paths = ["html", "html > div", "html > div.x", "html > div#i.x > p", "html > div > p > span",
+                  "html.x > div#i > p.x > span.x", "html > p > span", "html > div.x > div > p"]
+    for sheet in tree_sheets:
+        for p in tree_paths:
+            for w in ("1024", "480"):
+                lines.append(request("cascade", sheet, p, tree_props, w, "768"))
     return lines
 
 

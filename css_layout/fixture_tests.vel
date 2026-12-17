@@ -1,0 +1,234 @@
+//! Tests over `FixtureSource` (fixture_source.vel). No upstream file: they instantiate the
+//! generic code of the ported modules, which Vel checks only where it is used, and check a
+//! few of its results.
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator }
+import errors { LayoutError, Unit }
+import std.mem.ops { replace }
+import support { String }
+import style { Style, Display, DisplayOutside, DisplayInside, WritingMode, Direction }
+import tree_base { NO_NODE }
+import source { laidText, classifyIn }
+import box_tree { BoxKind, BoxNode, BoxTree, build }
+import box_patch { BoxPatch, patch }
+import fragment_box { boundary }
+import inline_text { normalize, NormalizedText }
+import text { TextToken, TextTokenKind, TextContext, TextAnalysis, TextCursor }
+import inline_items { Item, Scope }
+import inline_visual {
+  Line, ScopeState, makePlan, fit, trailingWhitespace, resolveTabs, parentRtl, startSpan, endSpan
+}
+import breaks { FragmentainerKind }
+import anonymous_styles { AnonymousStyles }
+import list { List }
+import style { UnicodeBidi, TextOrientation, WhiteSpaceCollapse, TextJustify, BreakBetween }
+import fixture_source { FixtureSource }
+import grid_lines { LineNames }
+import grid_tracks { TrackState }
+import grid_placement { GridItem, PlacementScratch, collectItems, collectSubgridItems, sort }
+import grid_subgrid { GridSource, SubgridContext, eligible, inherits, makeContext }
+import testing { expect, Runner }
+
+fn blockStyle() -> Style {
+  style := Style.make();
+  style.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Flow };
+  return style;
+}
+
+fn flexStyle() -> Style {
+  style := Style.make();
+  style.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Flex };
+  return style;
+}
+
+// A block root holding a block child, which holds text.
+fn sample(alloc: AllocRef) -> Result<FixtureSource, LayoutError> {
+  source := try FixtureSource.make(alloc, blockStyle());
+  block := try source.addStyle(alloc, blockStyle());
+  child := try source.element(alloc, 0, block);
+  _ := try source.textNode(alloc, child, "hello world");
+  return .Ok(source);
+}
+
+fn laidTextSkipsTheTextStart() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  source := try sample(alloc);
+  source.nodes.asMutSlice()[2].textStart = 6;
+  match laidText(&source, 2) {
+    .Some(value) => { try expect(String.byteLength(value) == 5, "the text after its start"); },
+    .None => { try expect(false, "a text node has text"); },
+  }
+  source.nodes.asMutSlice()[2].textStart = 40;
+  match laidText(&source, 2) {
+    .Some(value) => { try expect(String.byteLength(value) == 0, "a start past the end leaves nothing"); },
+    .None => { try expect(false, "a text node has text"); },
+  }
+  match laidText(&source, 1) {
+    .Some(value) => { try expect(false, "an element has no text"); },
+    .None => {},
+  }
+  return .Ok({});
+}
+
+fn classifyInReadsTheParentDisplay() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  source := try sample(alloc);
+  same := classifyIn(&source, 1, &blockStyle());
+  try expect(same.same, "the same style is no change");
+  next := blockStyle();
+  next.flexGrow = 1.0f;
+  inBlock := classifyIn(&source, 1, &next);
+  try expect(!inBlock.same && !inBlock.inner && inBlock.beyond, "flex-grow reaches the parent");
+  next.display = Display.None;
+  hidden := classifyIn(&source, 1, &next);
+  try expect(hidden.generates, "display none generates boxes anew");
+  source.styles.asMutSlice()[0] = flexStyle();
+  flexNext := blockStyle();
+  flexNext.padding.left.value = 3.0f;
+  inFlex := classifyIn(&source, 1, &flexNext);
+  try expect(!inFlex.same && !inFlex.inner && inFlex.insets, "padding in a flex parent is not inner");
+  return .Ok({});
+}
+
+fn buildMakesBoxesForElementsAndText() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  source := try sample(alloc);
+  tree := try build(alloc, &source, WritingMode.HorizontalTb, Direction.Ltr);
+  try expect(tree.node(0).source() == NO_NODE, "box 0 is the viewport");
+  root := tree.firstBySource.get(0);
+  try expect(root != NO_NODE && tree.node(root).source() == 0, "the root has a box");
+  child := tree.firstBySource.get(1);
+  try expect(child != NO_NODE && tree.node(child).parent() == root, "the child box is under the root's");
+  text := tree.firstBySource.get(2);
+  try expect(text != NO_NODE && tree.node(text).kind == BoxKind.Text, "the text has a text box");
+  try expect(tree.style(child).display.insideIs(DisplayInside.Flow), "a box reads its source's style");
+  return .Ok({});
+}
+
+// The parts of a box tree that outlive its borrow of the source, as engine.silk keeps them.
+struct Parts {
+  boxes: List<BoxNode>, anonymous: AnonymousStyles, first: List<usize>, last: List<usize>,
+};
+
+fn buildParts(alloc: AllocRef, source: &FixtureSource) -> Result<Parts, LayoutError> {
+  tree := try build(alloc, source, WritingMode.HorizontalTb, Direction.Ltr);
+  return .Ok(Parts {
+    .boxes = replace(&mut tree.boxes, List<BoxNode>.make()), .anonymous = replace(&mut tree.anonymous, AnonymousStyles.make()),
+    .first = replace(&mut tree.firstBySource, List<usize>.make()), .last = replace(&mut tree.lastBySource, List<usize>.make()),
+  });
+}
+
+fn patchGivesNewTextABox() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  source := try sample(alloc);
+  parts := try buildParts(alloc, &source);
+  since := source.changes.revision();
+  text := try source.textNode(alloc, 1, " more");
+  nodes := BoxTree<FixtureSource>.restore(&source, parts.boxes, parts.anonymous, parts.first, parts.last, false);
+  result := BoxPatch.make();
+  patched := try patch(alloc, &source, &mut nodes, since, &mut result);
+  try expect(patched, "an appended text is patched");
+  try expect(result.roots.length() == 1, "under one root");
+  try expect(nodes.firstBySource.get(text) != NO_NODE, "the new text has a box");
+  try expect(nodes.node(nodes.firstBySource.get(text)).kind == BoxKind.Text, "a text box");
+  return .Ok({});
+}
+
+fn boundaryReadsTheFirstChild() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  source := try FixtureSource.make(alloc, blockStyle());
+  breaking := blockStyle();
+  breaking.breakBefore = BreakBetween.Page;
+  inner := try source.addStyle(alloc, breaking);
+  _ := try source.element(alloc, 0, inner);
+  tree := try build(alloc, &source, WritingMode.HorizontalTb, Direction.Ltr);
+  root := tree.firstBySource.get(0);
+  edge := boundary(&tree, root, true, FragmentainerKind.Page, true);
+  try expect(edge.forced.kinds.page, "a first child's forced break propagates to its parent");
+  after := boundary(&tree, root, false, FragmentainerKind.Page, true);
+  try expect(!after.forced.kinds.page, "it does not reach the end edge");
+  return .Ok({});
+}
+
+fn token(kind: TextTokenKind, text: str<'static>, mode: WhiteSpaceCollapse) -> TextToken<'static> {
+  return TextToken<'static> {
+    .kind = kind, .text = text, .source = 2, .sourceStart = 0, .sourceEnd = String.byteLength(text), .fontKey = 0,
+    .writingMode = WritingMode.HorizontalTb, .textOrientation = TextOrientation.Mixed, .direction = Direction.Ltr,
+    .unicodeBidi = UnicodeBidi.Normal, .replacedInline = false, .whiteSpaceCollapse = mode, .textJustify = TextJustify.Auto,
+    .shapingBarrier = false,
+  };
+}
+
+fn normalizeCollapsesSpaces() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  source := try sample(alloc);
+  input: [1]TextToken<'static> = { token(TextTokenKind.Text, "a  b\n c", WhiteSpaceCollapse.Collapse) };
+  scratch := List<TextToken<'static>>.make();
+  result := try normalize(alloc, input[..], &source, List<usize>.make(), &mut scratch);
+  tokens := result.tokens.asSlice();
+  try expect(tokens.len == 5, "a, one space, b, one space for the rest, c");
+  try expect(tokens[1].kind == TextTokenKind.Space && tokens[3].kind == TextTokenKind.Space, "collapsible spaces");
+  try expect(tokens[2].sourceStart == 3 && tokens[3].sourceStart == 4, "each keeps its source offset");
+  try expect(result.origins.length() == 5, "one origin per token");
+  return .Ok({});
+}
+
+// Not run: instantiates the generic functions of inline_visual, whose inputs come from
+// inline layout, so that the compiler checks their bodies.
+fn instantiateInlineVisual(alloc: AllocRef, nodes: &BoxTree<FixtureSource>, scopes: &[Scope], items: &mut [Item], context: TextContext, analysis: &TextAnalysis, states: &[ScopeState], line: &mut Line) -> Result<Unit, LayoutError> {
+  plan := try makePlan(alloc, nodes, scopes, items, context, analysis);
+  at := TextCursor { .unit = 0, .offset = 0 };
+  try fit(alloc, &mut plan, nodes, scopes, items, context, analysis, at, at, true, 0.0f, line);
+  tail := trailingWhitespace(nodes, scopes, items, context, analysis, line, parentRtl(nodes, scopes, 0));
+  _ := resolveTabs(nodes, scopes, items, context, line, tail.advance);
+  _ := startSpan(nodes, scopes, states, 0) + endSpan(nodes, scopes, states, 0);
+  return .Ok({});
+}
+
+fn collectItemsPlacesEachChild() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  grid := Style.make();
+  grid.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Grid };
+  source := try FixtureSource.make(alloc, grid);
+  block := try source.addStyle(alloc, blockStyle());
+  _ := try source.element(alloc, 0, block);
+  _ := try source.element(alloc, 0, block);
+  _ := try source.element(alloc, 0, block);
+  tree := try build(alloc, &source, WritingMode.HorizontalTb, Direction.Ltr);
+  names := LineNames.make();
+  items := List<GridItem>.make();
+  work := PlacementScratch.make();
+  root := tree.firstBySource.get(0);
+  bounds := try collectItems(alloc, &tree, root, 0, 0, &names, &names, &mut items, &mut work);
+  try expect(items.length() == 3, "each in-flow child is an item");
+  try expect(bounds.rows == 3 && bounds.columns == 1, "auto placement fills implicit rows");
+  try expect(items.asSlice()[2].row.start == 2 && items.asSlice()[2].id == tree.firstBySource.get(3), "in document order");
+  try expect(eligible(&tree, items.asSlice()[0].id) == false, "a block child is no subgrid");
+  return .Ok({});
+}
+
+// Not run: instantiates the generic functions of grid_placement and grid_subgrid.
+fn instantiateGrid(alloc: AllocRef, nodes: &BoxTree<FixtureSource>, names: &LineNames, items: &mut List<GridItem>, work: &mut PlacementScratch, parent: &Style, grid: &GridSource, tracks: &[TrackState], context: &mut SubgridContext) -> Result<Unit, LayoutError> {
+  _ := try collectSubgridItems(alloc, nodes, 0, 1, 1, names, names, true, true, items, work);
+  sort(items.asMutSlice(), nodes);
+  _ := inherits(nodes, 0, parent, true);
+  try makeContext(alloc, nodes, &items.asSlice()[0], parent, grid, tracks, tracks, 0.0f, 0.0f, context);
+  return .Ok({});
+}
+
+pub fn runFixtureTests(runner: &mut Runner) {
+  runner.check("collectItemsPlacesEachChild", collectItemsPlacesEachChild());
+  runner.check("patchGivesNewTextABox", patchGivesNewTextABox());
+  runner.check("boundaryReadsTheFirstChild", boundaryReadsTheFirstChild());
+  runner.check("normalizeCollapsesSpaces", normalizeCollapsesSpaces());
+  runner.check("laidTextSkipsTheTextStart", laidTextSkipsTheTextStart());
+  runner.check("classifyInReadsTheParentDisplay", classifyInReadsTheParentDisplay());
+  runner.check("buildMakesBoxesForElementsAndText", buildMakesBoxesForElementsAndText());
+}
