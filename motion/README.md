@@ -41,7 +41,7 @@ Known gaps against Silk:
 - Compiled stylesheets, including the reserved keyframes sheet, are stored but do not style nodes, because `Styled` only takes sheet source text.
 - Live SVG ops are checked and counted but not drawn. silkui live SVG is only reachable through `Roots`.
 - Baking ignores scale above 1. The silkui text mask cache rejects any scale other than 1 and `ScenePainter` has no scale, so HiDPI baking waits on silkui.
-- Generic family aliases (sans-serif, serif) for the first base font are not registered: silkui `TextSystem` has no generic table.
+- The registry does not alias sans-serif and serif to the first base font as upstream does. silkui resolves generic families through its own sheet font aliases instead.
 - The animated SvgHost half of M1 gate 2, the motion grid golden and Fixtures A and B are not ported yet.
 
 ## Text, captions and planes
