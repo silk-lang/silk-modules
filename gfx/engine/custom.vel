@@ -17,7 +17,7 @@ import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 import std.num { f32IsFinite }
 import sparse { SparseMeshDraw, SparsePbrPass, MAX_SPARSE_DRAWS }
-import planes { SurfacePlaneDraw }
+import planes { SurfacePlaneDraw, LinearMipPreparer, LinearMipTarget, createLinearMipTarget }
 
 
 // A mesh created by `CanvasEngine.createCustomMesh`. The zero value is invalid.
@@ -106,6 +106,10 @@ struct TextureSlot {
   texture: Handle,
   view: Handle,
   group: Handle,
+  // A world plane samples the texture: its linear RGBA16Float mip chain, as
+  // Silk's world planes sample a linear mip chain of the surface image.
+  mipped: bool,
+  mip: LinearMipTarget,
 }
 
 fn removeRange(v: &mut Vec<gfx.PbrVertex>, first: usize, count: usize) {
@@ -152,6 +156,8 @@ pub owned struct CustomStore {
   overlays: Vec<AlbedoHandle>,
   // World planes textured with albedo textures, as Silk's setWorldPlanes.
   planes: Vec<TexturedPlane>,
+  // Fills the mip chains of the plane textures.
+  preparer: LinearMipPreparer,
   generation: u32,
   // Some mesh or texture changed since the last upload.
   dirty: bool,
@@ -169,7 +175,8 @@ impl CustomStore {
     s: CustomStore = { .alloc = a, .vertices = Vec<gfx.PbrVertex>.new(a), .indices = Vec<u32>.new(a),
       .texels = Vec<u8>.new(a), .meshes = Vec<MeshSlot>.new(a), .textures = Vec<TextureSlot>.new(a),
       .gpu = Vec<gfxRenderer.GpuMesh>.new(a), .draws = Vec<SparseDraw>.new(a),
-      .overlays = Vec<AlbedoHandle>.new(a), .planes = Vec<TexturedPlane>.new(a) };
+      .overlays = Vec<AlbedoHandle>.new(a), .planes = Vec<TexturedPlane>.new(a),
+      .preparer = LinearMipPreparer.make(a) };
     return s;
   }
 
@@ -197,7 +204,31 @@ impl CustomStore {
     self.uploaded = false;
     self.gpu.clear();
     t := self.textures.asMutSlice();
-    for (i: usize = 0; i < t.len; i++) { t[i].texture = Handle.none(); t[i].view = Handle.none(); t[i].group = Handle.none(); }
+    for (i: usize = 0; i < t.len; i++) {
+      t[i].texture = Handle.none(); t[i].view = Handle.none(); t[i].group = Handle.none(); t[i].mipped = false;
+    }
+    self.preparer.forget();
+  }
+
+  fn planeSamples(self: &Self, slot: usize) -> bool {
+    p := self.planes.asSlice();
+    for (i: usize = 0; i < p.len; i++) if (@cast<usize>(p[i].texture.slot) == slot) return true;
+    return false;
+  }
+
+  // Linear mip chains for the uploaded textures that world planes sample.
+  fn prepareMips(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    for (i: usize = 0; i < self.textures.len(); i++) {
+      t := self.textures.asSlice()[i];
+      if (!t.live || !t.texture.present() || !self.planeSamples(i)) continue;
+      mip := t.mip;
+      if (!t.mipped || mip.width != t.width || mip.height != t.height) mip = try createLinearMipTarget(g,t.width,t.height);
+      try self.preparer.prepare(g,t.view,&mip);
+      slot := &mut self.textures.asMutSlice()[i];
+      slot.mip = mip;
+      slot.mipped = true;
+    }
+    return .Ok(true);
   }
 
   fn nextGeneration(self: &mut Self) -> u32 {
@@ -322,6 +353,10 @@ impl CustomStore {
     for (i: usize = 0; i < rgba.len; i++) dst[i] = rgba[i];
     if (self.uploaded && t.texture.present()) {
       if let .Err(_) = g.writeTexture(t.texture,rgba) { self.dirty = true; }
+      else if (t.mipped) {
+        mip := t.mip;
+        if let .Err(_) = self.preparer.prepare(g,t.view,&mip) { self.dirty = true; }
+      }
     }
     return .Ok(true);
   }
@@ -387,10 +422,20 @@ impl CustomStore {
     if let .Err(_) = self.planes.pushSlice(planes) { return .Err(.Allocation); }
     self.active = true;
     self.ownsPlanes = true;
+    if (self.uploaded) {
+      t := self.textures.asSlice();
+      for (i: usize = 0; i < planes.len; i++) if (!t[@cast<usize>(planes[i].texture.slot)].mipped) self.dirty = true;
+    }
     return .Ok(true);
   }
 
   pub fn planeCount(self: &Self) -> usize { return self.planes.len(); }
+
+  // Mip levels of the linear chain plane `i` samples, or 0 before its upload.
+  pub fn planeMipLevels(self: &Self, i: usize) -> u32 {
+    if (i >= self.planes.len()) return 0;
+    return match self.texture(self.planes.asSlice()[i].texture) { .Some(t) => t.mipped ? t.mip.mipLevels : 0, .None => 0 };
+  }
 
   // The world planes with the uploaded views of their textures, in order.
   pub fn resolvePlanes(self: &Self, out: &mut Vec<SurfacePlaneDraw>) -> Result<bool,GpuError> {
@@ -400,7 +445,8 @@ impl CustomStore {
     for (i: usize = 0; i < p.len; i++) {
       if let .Some(t) = self.texture(p[i].texture) {
         d: SurfacePlaneDraw = { .surfaceId = p[i].surfaceId, .model = p[i].model, .halfWidth = p[i].halfWidth,
-          .halfHeight = p[i].halfHeight, .opacity = p[i].opacity, .doubleSided = p[i].doubleSided, .texture = t.view };
+          .halfHeight = p[i].halfHeight, .opacity = p[i].opacity, .doubleSided = p[i].doubleSided,
+          .texture = t.mipped ? t.mip.view : t.view };
         if let .Err(_) = out.push(d) { return .Err(.Allocation); }
       }
     }
@@ -448,7 +494,9 @@ impl CustomStore {
       t[i].texture = texture;
       t[i].view = view;
       t[i].group = pass.isInitialized() ? try pass.textureGroup(g,view) : Handle.none();
+      t[i].mipped = false;
     }
+    try self.prepareMips(g);
     self.dirty = false;
     self.uploaded = true;
     self.uploads++;
