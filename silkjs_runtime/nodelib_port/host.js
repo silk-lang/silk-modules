@@ -88,6 +88,9 @@ module.exports = function create(native, builtins, telemetry, process, internalR
       operation === 67 ? (buffer, offset, length) => new fallback(buffer, offset, length) : fallback,
     zeroFillBuffers: false,
     platform: process.platform,
+    arch: process.arch,
+    // The engine's brand checks (util/types reads them per call).
+    types: builtins['util/types'] ?? builtins.util.types,
     SharedArrayBuffer,
     sharedArrayBufferByteLength: Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get,
     sharedArrayBufferGrow: SharedArrayBuffer.prototype.grow,
