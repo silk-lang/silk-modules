@@ -77,7 +77,7 @@ Three changes made fresh submit as cheap as Silk's, with the same draw orders:
 - `Scene.submit` tests plain bounds overlap before it intersects bounds.
 - The bounds tree's insert descent no longer copies nodes or calls `cost` per step, which is most of the direct backend's gain on the wall. It reads each node through `self.nodes.asSlice()` inside the loop: hoisting the slice made the LLVM build about 8% slower.
 
-The `Primitive` path is still slower than Silk on the feed: 3.0 to 4.4 ms on LLVM and 5.5 to 7.0 ms on direct in three runs on December 17, against Silk's 2.9 to 3.1 ms through its typed adders (Silk has no full-record path). The cost is in the caller, not in storage. A microbenchmark of 72,000 clipped glyphs takes 2.27 ms through `submit(Primitive)` on LLVM, 0.69 ms through `Scene.glyph`, and 0.87 ms just to build the `Primitive` values (about 310 bytes each) without adding them (4.10, 1.62 and 2.14 ms on direct). Storing primitives per kind would not change that, because `submit` takes the full record by value and `Scene.primitive` hands one out by reference to the CPU renderer, placement, silkui and the tests. So the scene still keeps one `Primitive` list, and the typed adders stay the fast way in: they beat Silk on both scenes.
+The `Primitive` path is still slower than Silk on the feed: 3.0 to 4.4 ms on LLVM and 5.5 to 7.0 ms on direct in three runs on December 17, against Silk's 2.9 to 3.1 ms through its typed adders (Silk has no full-record path). The cost is in the caller, not in storage. A microbenchmark of 72,000 clipped glyphs takes 2.27 ms through `submit(Primitive)` on LLVM, 0.69 ms through `Scene.glyph`, and 0.87 ms just to build the `Primitive` values (about 310 bytes each) without adding them (4.10, 1.62 and 2.14 ms on direct). The compact storage below does not change that, because `submit` still takes the full record by value. The typed adders stay the fast way in: they beat Silk on both scenes.
 
 Making `submit` and `Primitive.glyph` inline did not move the feed's `Primitive` rows (about 4.0 to 4.15 ms on LLVM either way), so the library keeps them as they are and the fix is at the callers. The [silkui scene painter](../silkui/scene_paint.vel) now adds glyphs and solid quads (selection, caret, composition underline bars) through `Scene.glyph` and `Scene.quad`, as Silk's painter does. It does not test each glyph against its clip first, so the typed adders' early rejection pays there. A temporary benchmark that paints 60 text cards of about 1,000 characters each into an 800 by 600 viewport (the median of 41 paints on LLVM, three runs, `taskset -c 3`) gave these results:
 
@@ -115,3 +115,20 @@ done
 ```
 
 For the direct columns, build Vel with `--backend=direct` and the Silk twin with `--backend direct`.
+
+### Compact storage
+
+The scene no longer stores a 312-byte `Primitive` for each draw. Each draw gets a 96-byte record (`Slim` in [ui_scene.vel](ui_scene.vel)): bounds, the mask's box, the atlas tile, the color, opacity, the layer index, the kind, grayscale and nearest flags and quarter turns. That is every field a plain quad, glyph or image uses. A primitive with any other field off its default (corner radii, a border, a gradient, mask radii, stops, coverage, a clip, any shadow or underline parameter) also keeps its whole `Primitive` in a cold list, and its record holds the index. Floats are compared bit for bit, so a rebuilt primitive is exactly the one that was added, -0.0 included. `Scene.primitive` now returns a `Primitive` by value, rebuilt from the record or copied from the cold list. A replayed run copies records and copies only the cold entries it needs. `copyFrom` copies both lists in bulk, since cold indices are kept.
+
+Silk stores small per-kind records and replays them. The table gives milliseconds, the median of five interleaved launches pinned to one CPU (`taskset -c 2`) on LLVM at a load average of about 1 on 4 CPUs, December 17. Before is vel-modules main at ffb560b.
+
+| Row | Silk | Vel before | Vel after |
+|---|---:|---:|---:|
+| wall submit | 14.13 | 9.32 | 8.74 |
+| wall replay | 0.95 | 1.26 | 0.59 |
+| feed submit | 2.88 | 1.92 | 2.00 |
+| feed replay | 0.15 | 0.14 | 0.08 |
+| wall submit, `Primitive` | | 8.89 | 8.72 |
+| feed submit, `Primitive` | | 3.75 | 3.60 |
+
+Replay is now faster than Silk on both scenes: it was 1.33 times Silk on the wall. Submitting through a full `Primitive` on the feed is still about 1.25 times Silk's typed path, because the caller builds and passes the 312-byte record before the scene sees it. The [silkui paint benchmark](../silkui/paint_bench/main.vel) did not change beyond noise (before and after: 1.54 and 1.60 ms hidden, 3.29 and 3.22 ms auto), and neither did the [renderer benchmark](ui_renderer/bench/main.vel) (dense build 2.13 and 2.02 ms, encode 0.27 and 0.27 ms, against Silk's 2.98 and 0.30 ms; three runs).
