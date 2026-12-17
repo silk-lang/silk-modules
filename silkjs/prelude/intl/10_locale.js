@@ -243,7 +243,7 @@ function buildLocale(canonical,options){
   if(extension.found&&extension.end<canonical.length)result+=canonical.slice(extension.end);
   result+=suffix;
   if(isWellFormed(result)){
-    result=canonicalize(result);
+    result=canonicalTag(result);
     const newExt=uExtension(result);
     const newBase=newExt.start>0?result.slice(0,newExt.start-1):result;
     record.baseName=newBase;
@@ -311,7 +311,19 @@ function maximizeName(name,language,script,region){
   }
   return joinName(name,language,script,region);
 }
+// Pure in its arguments; maximize and minimize repeat the same tags.
+let transformCache=create(null),transformCount=0;
 function transformLocale(locale,minimize){
+  const key=(minimize?'-':'+')+locale;
+  let v=transformCache[key];
+  if(v===undefined){
+    v=transformLocaleOnce(locale,minimize);
+    if(++transformCount>512){transformCache=create(null);transformCount=1}
+    transformCache[key]=v;
+  }
+  return v;
+}
+function transformLocaleOnce(locale,minimize){
   const offset=extensionAt(locale);
   const original=baseOf(locale);
   const name=parseName(original);
@@ -492,14 +504,28 @@ localeTagOf=function(v){
   const record=LocaleSlots.get(v);
   return record===undefined?undefined:record.locale;
 };
+let plainRecords=create(null),plainCount=0;
 function Locale(tag,options){
   if(new.target===undefined)throw new TypeErr('Intl.Locale must be called with new');
   if(typeof tag!=='string'&&!isObject(tag))throw new TypeErr('tag must be a string or object');
   const own=isObject(tag)?LocaleSlots.get(tag):undefined;
   const text=own!==undefined?own.locale:toTag(tag);
-  options=getOptionsObject(options);
-  if(!isWellFormed(text))throw new RangeErr('invalid language tag');
-  const record=buildLocale(canonicalize(text),options);
+  let record;
+  if(options===undefined){
+    // Without options the record depends on the tag alone.
+    const canonical=canonicalTag(text);
+    let built=plainRecords[canonical];
+    if(built===undefined){
+      built=buildLocale(canonical,getOptionsObject(undefined));
+      if(++plainCount>512){plainRecords=create(null);plainCount=1}
+      plainRecords[canonical]=built;
+    }
+    // Records are not changed after building: locales share them.
+    record=built;
+  }else{
+    options=getOptionsObject(options);
+    record=buildLocale(canonicalTag(text),options);
+  }
   const object=create(protoFrom(new.target,LocaleProto));
   LocaleSlots.set(object,record);
   return object;

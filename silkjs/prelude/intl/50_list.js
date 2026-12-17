@@ -54,15 +54,35 @@ function lfClose(iterator){
     if(ret!==undefined&&ret!==null)apply(ret,iterator,[]);
   }catch(e){}
 }
-// StringListFromIterable.
+// The intrinsic array iterator, captured before user code runs.
+const lfArrayValues=A.prototype[iteratorSymbol];
+const lfArrayNext=getProto([][iteratorSymbol]()).next;
+function lfPut(list,v){list[list.length]=v;list.length++}
+// StringListFromIterable, into a null-prototype list.
 function lfStringList(input){
-  const list=[];
+  const list=create(null);
+  list.length=0;
   if(input===undefined)return list;
   const getIterator=input===null?undefined:input[iteratorSymbol];
   if(!callable(getIterator))throw new TypeErr('value is not iterable');
   const iterator=apply(getIterator,input,[]);
   if(!isObject(iterator))throw new TypeErr('iterator must be an object');
   const next=iterator.next;
+  if(getIterator===lfArrayValues&&next===lfArrayNext&&isArray(input)){
+    // %ArrayIteratorPrototype%.next over an Array: the same reads of length
+    // and the elements, without result objects.
+    for(let i=0;;i++){
+      let len=input.length;
+      if(typeof len!=='number'||len!==trunc(len))len=trunc(toNum(len));
+      if(!(i<len))return list;
+      const value=input[i];
+      if(typeof value!=='string'){
+        lfClose(iterator);
+        throw new TypeErr('iterable yielded non-string value');
+      }
+      lfPut(list,value);
+    }
+  }
   for(;;){
     const result=apply(next,iterator,[]);
     if(!isObject(result))throw new TypeErr('iterator result must be an object');
@@ -72,7 +92,7 @@ function lfStringList(input){
       lfClose(iterator);
       throw new TypeErr('iterable yielded non-string value');
     }
-    push(list,value);
+    lfPut(list,value);
   }
 }
 

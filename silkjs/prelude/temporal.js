@@ -7800,6 +7800,8 @@
   copy(globalThis.Temporal.Now, Now);
   connect({
     kind(item) {
+      // Most values are not Temporal objects: one slot lookup settles it.
+      if (!item || "object" !== typeof item || !GetSlots(item)) return 2;
       if (IsTemporalInstant(item)) return 1;
       if (IsTemporalDate(item)) return 3;
       if (IsTemporalDateTime(item)) return 4;

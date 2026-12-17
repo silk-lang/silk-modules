@@ -66,13 +66,15 @@ function dtLikelyRegion(base){
 }
 // The region a locale's preferences come from: its region subtag, or the
 // one its likely subtags add, else 001.
-function preferenceRegion(locale){
+function preferenceRegionUncached(locale){
   const base=dtParseBase(stripExtensions(locale));
   if(base.region!=='')return base;
   base.region=dtLikelyRegion(base);
   if(base.region==='')base.region='001';
   return base;
 }
+const preferenceRegionCached=memo(preferenceRegionUncached);
+function preferenceRegion(locale){return preferenceRegionCached(locale)}
 let dtTimeData,dtCalendarPrefs;
 function dtLocalePreference(locale,calendar){
   const table=calendar
@@ -86,7 +88,7 @@ function dtLocalePreference(locale,calendar){
 }
 // The default hour cycle (0 h11 .. 3 h24): the most preferred for kind 0,
 // the first 12-hour one for 1, the first 24-hour one for 2.
-function localeHourCycle(locale,kind){
+function localeHourCycleUncached(locale,kind){
   const list=dtLocalePreference(locale,false);
   for(let at=0;at+3<=list.length;at+=4){
     if(list[at]!=='h')continue;
@@ -96,6 +98,8 @@ function localeHourCycle(locale,kind){
   }
   return kind===1?1:2;
 }
+const localeHourCycleCached=memo(key=>localeHourCycleUncached(key.slice(1),+key[0]));
+function localeHourCycle(locale,kind){return localeHourCycleCached(kind+locale)}
 function calendarIndex(name){
   const at=indexOf(CAL_NAMES,name);
   if(at!==-1)return at;
@@ -103,12 +107,14 @@ function calendarIndex(name){
   if(name==='islamicc')return CAL_ISLAMIC_CIVIL;
   return -1;
 }
-function defaultCalendar(locale){
+function defaultCalendarUncached(locale){
   const list=dtLocalePreference(locale,true);
   const space=list.indexOf(' ');
   const found=calendarIndex(space===-1?list:list.slice(0,space));
   return found===-1?CAL_GREGORY:found;
 }
+const defaultCalendarCached=memo(defaultCalendarUncached);
+function defaultCalendar(locale){return defaultCalendarCached(locale)}
 function zoneRegion(locale){return preferenceRegion(locale).region}
 // The calendar option, case-insensitively, as js_intl_datetimeformat_options.silk.
 function calendarOption(text){
@@ -137,7 +143,7 @@ function cldrTag(locale){
   for(let at=0;at+2<locale.length;at++)if(locale[at]==='-'&&locale[at+2]==='-'){end=at;break}
   return lower(locale.slice(0,end));
 }
-function cldrLookup(table,prefix,locale){
+function cldrLookupUncached(table,prefix,locale){
   let tag=cldrTag(locale);
   while(tag.length){
     if(data(table,prefix+tag)!==null)return tag;
@@ -146,13 +152,15 @@ function cldrLookup(table,prefix,locale){
   }
   return undefined;
 }
+const cldrLookupCached=memo(key=>{const a=key.indexOf('\n'),b=key.indexOf('\n',a+1);const tag=cldrLookupUncached(key.slice(0,a),key.slice(a+1,b),key.slice(b+1));return tag===undefined?null:tag});
+function cldrLookup(table,prefix,locale){const tag=cldrLookupCached(table+'\n'+prefix+'\n'+locale);return tag===null?undefined:tag}
 function cldrRecord(table,prefix,locale){
   const tag=cldrLookup(table,prefix,locale);
   return data(table,prefix+(tag===undefined?'und':tag));
 }
 
 let numberingDefaults,numberingLocales;
-function defaultNumbering(locale){
+function defaultNumberingUncached(locale){
   if(numberingDefaults===undefined){
     numberingDefaults=data('dtmisc','numbering');
     numberingLocales=create(null);
@@ -170,6 +178,8 @@ function defaultNumbering(locale){
   }
   return 'latn';
 }
+const defaultNumberingCached=memo(defaultNumberingUncached);
+function defaultNumbering(locale){return defaultNumberingCached(locale)}
 function numberingOption(text){
   const v=cString(text);
   return contains(NUMBERING_SYSTEMS,v)?v:undefined;
@@ -1371,8 +1381,135 @@ function dtPartsArray(out){
   }
   return result;
 }
+// Compiled rendering: the patterns of one formatter and zone become a
+// template that intl_native_dtrender.vel renders per date in one native
+// call. Only the Gregorian and ISO calendars with decimal digits compile;
+// dtCompileOutput returns null for anything else and renderOutput runs.
+const DT_NAMED_SYSTEMS=['hebr','hanidays','jpanyear','romanlow','hanidec'];
+function dtZero(ns){
+  if(contains(DT_NAMED_SYSTEMS,ns))return -1;
+  const base=DIGIT_BASE[ns];
+  return base===undefined?48:base;
+}
+function dtNumberToken(tokens,type,source,width,ns){
+  const zero=dtZero(ns);
+  if(zero<0)return false;
+  push(tokens,'D\u0003'+type+'\u0003'+source+'\u0003'+width+'\u0003'+zero);
+  return true;
+}
+function dtLiteralToken(tokens,text){push(tokens,'L\u0003'+text)}
+function dtCompileQuoted(tokens,pattern,start){
+  let at=start+1;
+  if(at<pattern.length&&pattern[at]==="'"){dtLiteralToken(tokens,"'");return at+1}
+  const begin=at;
+  while(at<pattern.length&&pattern[at]!=="'")at++;
+  dtLiteralToken(tokens,pattern.slice(begin,at));
+  if(at<pattern.length)at++;
+  return at;
+}
+// renderPattern as tokens; false when a field needs the prelude.
+function dtCompilePattern(tokens,pattern,s,ctx,numbers){
+  const cal=s.calendar,locale=ctx.data,ns=s.numberingSystem;
+  let at=0;
+  while(at<pattern.length){
+    const c=pattern[at];
+    if(c==="'"){at=dtCompileQuoted(tokens,pattern,at);continue}
+    if(!isPatternLetter(c)){dtLiteralToken(tokens,c);at++;continue}
+    const start=at;
+    while(at<pattern.length&&pattern[at]===c)at++;
+    const width=at-start,numericWidth=width===2?2:0;
+    switch(c){
+      case 'y':
+        if(!dtNumberToken(tokens,'year',width===2?'Y':'y',numericWidth,patternSystem(numbers,'y',ns)))return false;
+        break;
+      case 'M':case 'L':
+        if(width<=2){
+          if(!dtNumberToken(tokens,'month','M',numericWidth,patternSystem(numbers,'M',ns)))return false;
+        }else{
+          let names='N\u0003month\u0003M';
+          for(let i=0;i<12;i++)names+='\u0003'+monthName(ctx,cal,i,2000,i+1,width);
+          push(tokens,names);
+        }
+        break;
+      case 'd':if(!dtNumberToken(tokens,'day','d',numericWidth,patternSystem(numbers,'d',ns)))return false;break;
+      case 'E':case 'c':case 'e':{
+        const list=width<=3?locale.weekdayShort:width===4?locale.weekdayLong:locale.weekdayNarrow;
+        let names='N\u0003weekday\u0003E';
+        for(let i=0;i<7;i++)names+='\u0003'+list[i];
+        push(tokens,names);
+        break;
+      }
+      case 'h':case 'H':case 'K':case 'k':if(!dtNumberToken(tokens,'hour','h',numericWidth,ns))return false;break;
+      case 'm':if(!dtNumberToken(tokens,'minute','m',numericWidth,ns))return false;break;
+      case 's':if(!dtNumberToken(tokens,'second','s',numericWidth,ns))return false;break;
+      case 'S':
+        dtLiteralToken(tokens,ns==='arab'?'٫':'.');
+        if(!dtNumberToken(tokens,'fractionalSecond','f'+width,width,ns))return false;
+        break;
+      case 'a':
+        if(s.hourCycle!==0&&s.hourCycle!==1)return false;
+        push(tokens,'N\u0003dayPeriod\u0003a\u0003'+locale.ampm[0]+'\u0003'+locale.ampm[1]);
+        break;
+      case 'G':case 'r':case 'U':case 'b':case 'B':case 'z':case 'Z':case 'v':case 'V':case 'O':return false;
+      default:dtLiteralToken(tokens,pattern.slice(start,at));
+    }
+  }
+  return true;
+}
+function dtCompileCombined(tokens,pattern,date,time){
+  let at=0;
+  while(at<pattern.length){
+    if(pattern[at]==="'"){at=dtCompileQuoted(tokens,pattern,at);continue}
+    if(pattern.length-at>=3&&pattern[at]==='{'&&(pattern[at+1]==='0'||pattern[at+1]==='1')&&pattern[at+2]==='}'){
+      const list=pattern[at+1]==='0'?time:date;
+      for(let i=0;i<list.length;i++)push(tokens,list[i]);
+      at+=3;continue;
+    }
+    dtLiteralToken(tokens,pattern[at]);at++;
+  }
+}
+// The template of renderOutput(record, s, zone), or null.
+function dtCompileOutput(ctx,s,zone){
+  if(s.calendar!==CAL_GREGORY&&s.calendar!==CAL_ISO8601)return null;
+  if(ctx.expandedFrom!==s){ctx.expanded=expandStyles(s);ctx.expandedFrom=s}
+  const expanded=ctx.expanded;
+  const hasDate=expanded.weekday!==3||expanded.year!==2||expanded.month!==5||expanded.day!==2;
+  const hasTime=expanded.hour!==2||expanded.minute!==2||expanded.second!==2;
+  if(!hasTime&&expanded.timeZoneName!==6)return null;
+  const profile=ctx.profile,tokens=[];
+  if(s.dateStyle===4&&s.timeStyle===4){
+    if(!hasDate&&!hasTime)return null;
+    if(ctx.planFor!==expanded){ctx.plan=skeletonPlan(ctx,expanded,hasDate,hasTime);ctx.planFor=expanded}
+    const plan=ctx.plan;
+    if(plan===null)return null;
+    if(plan.whole!==undefined){
+      if(!dtCompilePattern(tokens,plan.whole,plan.plain,ctx,null))return null;
+    }else{
+      const date=[],time=[];
+      if(!dtCompilePattern(date,plan.date,plan.plain,ctx,null)||!dtCompilePattern(time,plan.time,plan.plain,ctx,null))return null;
+      dtCompileCombined(tokens,plan.glue,date,time);
+    }
+  }else if(s.dateStyle!==4&&s.timeStyle!==4){
+    const date=[],time=[];
+    if(!dtCompilePattern(date,profile.styles[s.dateStyle],s,ctx,profile.numbers[s.dateStyle])||
+      !dtCompilePattern(time,profile.styles[4+s.timeStyle],s,ctx,null))return null;
+    dtCompileCombined(tokens,gluePattern(ctx.locale,s.dateStyle),date,time);
+  }else if(s.dateStyle!==4){
+    if(!dtCompilePattern(tokens,profile.styles[s.dateStyle],s,ctx,profile.numbers[s.dateStyle]))return null;
+  }else if(!dtCompilePattern(tokens,profile.styles[4+s.timeStyle],s,ctx,null))return null;
+  const fixed=ctx.zoneId>=0?0:offsetMinutes(zone)*60;
+  let template=ctx.zoneId+'\u0003'+fixed+'\u0003'+s.hourCycle+'\u0003'+(s.calendar===CAL_ISO8601?1:0);
+  for(let i=0;i<tokens.length;i++)template+='\u0002'+tokens[i];
+  return template;
+}
 function renderFormat(record,s,zone,ms,wantParts){
   if(ms!==ms)throw new RangeErr('Invalid time value');
+  const ctx=renderContext(record,zone);
+  if(ctx.templateFor!==s){ctx.template=dtCompileOutput(ctx,s,zone);ctx.templateFor=s}
+  if(ctx.template!==null){
+    const result=native(wantParts?'dtRenderParts':'dtRender',ms,ctx.template);
+    if(result!==undefined)return result;
+  }
   const out=renderOutput(record,s,zone,ms);
   return wantParts?dtPartsArray(out):out.text;
 }
@@ -1648,11 +1785,25 @@ function buildRecord(locales,options){
   if(options!==undefined)readOptions(toObj(options),record);
   preserveExtensions(record);
   applyDefaults(f);
+  // Formatters with equal resolved fields share fields, zone data and
+  // rendering contexts: no record changes them after this point (formatRange
+  // replaces fields with a copy).
+  let key=record.locale+'\n'+record.localeCanonical+'\n'+record.timeZone;
+  for(let i=0;i<FIELD_NAMES.length;i++)key+='\n'+f[FIELD_NAMES[i]];
+  const shared=dtSharedRecords[key];
+  if(shared!==undefined){
+    record.fields=shared.fields;record.contexts=shared.contexts;
+    record.zoneNames=shared.zoneNames;record.zoneId=shared.zoneId;
+    return record;
+  }
   record.zoneId=record.timeZone[0]==='+'||record.timeZone[0]==='-'?-1:zoneIndex(record.timeZone);
   if(f.timeZoneName!==6||f.timeStyle===0||f.timeStyle===1)
     record.zoneNames=loadZoneNames(record.locale,zoneRegion(record.locale),record.timeZone);
+  if(dtSharedCount++<256)dtSharedRecords[key]={fields:f,contexts:record.contexts,zoneNames:record.zoneNames,zoneId:record.zoneId};
   return record;
 }
+const dtSharedRecords=create(null);
+let dtSharedCount=0;
 function dataProperty(o,name,value){define(o,name,{value,writable:true,enumerable:true,configurable:true})}
 function resolvedOptionsOf(record){
   const s=record.fields,result={};
@@ -1682,7 +1833,11 @@ function resolvedOptionsOf(record){
 function formatValue(record,input,wantParts){
   let ms,isTemporal=false;
   if(input===undefined)ms=timeClip(dateNow());
-  else{
+  else if(!isObject(input)||temporalKind(input)===2){
+    // Not a Temporal object: the steps below reduce to ToNumber and TimeClip.
+    ms=timeClip(toNum(input));
+    if(ms!==ms)throw new RangeErr('Invalid time value');
+  }else{
     if(isObject(input))checkOverlap(record.fields,input);
     const validated=validateFormattable(input);
     ms=validated.ms;isTemporal=validated.isTemporal;
@@ -1844,10 +1999,26 @@ function hasFields(options,time){
 function inject(options,name){
   try{define(options,name,{value:'numeric',writable:true,enumerable:true,configurable:true})}catch(e){}
 }
+// Records for calls without options, by part and locale string: making
+// them observes nothing.
+const dateLocaleRecords=create(null);
+let dateLocaleCount=0;
 function dateLocale(receiver,locales,options,part){
   const t=apply(dateValueOf,receiver,[]);
   if(t!==t)return 'Invalid Date';
   const hasOptions=options!==undefined;
+  if(!hasOptions&&(locales===undefined||typeof locales==='string')){
+    const key=part+(locales===undefined?'':'-'+locales);
+    let record=dateLocaleRecords[key];
+    if(record===undefined){
+      const object={};
+      if(part!==2){inject(object,'year');inject(object,'month');inject(object,'day')}
+      if(part!==1){inject(object,'hour');inject(object,'minute');inject(object,'second')}
+      record=buildRecord(locales,object);
+      if(dateLocaleCount++<256)dateLocaleRecords[key]=record;
+    }
+    return formatValue(record,receiver,false);
+  }
   const object=hasOptions?options:{};
   let addDate=false,addTime=false;
   if(part===3){
@@ -1858,9 +2029,8 @@ function dateLocale(receiver,locales,options,part){
   else addTime=!hasOptions||hasFields(object,true)===0;
   if(addDate){inject(object,'year');inject(object,'month');inject(object,'day')}
   if(addTime){inject(object,'hour');inject(object,'minute');inject(object,'second')}
-  const formatter=new DateTimeFormat(locales,object);
-  const format=formatter.format;
-  return apply(format,formatter,[receiver]);
+  // FormatDateTime on the new formatter's record, without its format getter.
+  return formatValue(buildRecord(locales,object),receiver,false);
 }
 methods(Dt.prototype,{
   toLocaleString(){return dateLocale(this,arguments[0],arguments[1],3)},
