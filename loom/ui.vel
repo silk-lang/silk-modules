@@ -23,7 +23,8 @@
 // and the host renders before delivering the next event.
 import loom.diff { DiffState, Child, Kind, textKey, NONE as NO_INDEX }
 import loom.dispatch { Input, Reply, Outcome, eventName }
-import loom.runtime { Runtime, Error as RuntimeError }
+import loom.runtime { Runtime, Error as RuntimeError, Subscriptions, Event, Handle, Extension }
+import loom.shares as shares { Shares, Reads }
 import loom.names
 import silkui as sui { Tree, NodeKind, Status, Behavior, TriState, InlineStyles, Live, NONE, NOT_FOCUSABLE, VirtualList, VirtualItem, VirtualOptions }
 import silkui.role { Orientation }
@@ -293,6 +294,15 @@ pub owned struct Ui<M> {
   // Child components: props given by this render, and live instances.
   pending: Vec<PendingSlot<M>>,
   lives: Vec<Mounted<M>>,
+  // Values this view shares with its child components, the providers
+  // above it (nearest first), those its children see, and what it read.
+  provided: Shares,
+  layers: Vec<*Shares>,
+  below: Vec<*Shares>,
+  reads: Reads,
+  // A child component changed outside a render of this view: a delivered
+  // subscription event, or a mount or unmount.
+  pub childChanged: bool,
 }
 
 // The value fields of a paint, kept per tree id. Images, decoration lines
@@ -343,6 +353,8 @@ pub owned struct IdPool {
   heritage: Vec<Heritage>,
   pub measurer: Measurer,
   pub measuring: bool,
+  // Identifies mounted child components in subscription routes and shares.
+  serial: u64,
 }
 
 
@@ -352,6 +364,7 @@ impl IdPool {
       .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a) };
     return p;
   }
+  pub fn nextSerial(self: &mut Self) -> u64 { self.serial++; return self.serial; }
   pub fn take(self: &mut Self) -> Result<u32, Failure> {
     if let .Some(id) = self.free.pop() { return .Ok(id); }
     if (self.top >= self.capacity) return .Err(.Capacity);
@@ -487,6 +500,8 @@ impl<M> Ui<M> {
       .marks = Vec<Mark>.new(a), .lastMarks = Vec<Mark>.new(a), .popups = Vec<Popup>.new(a),
       .lists = Vec<Virtual>.new(a), .items = Vec<VirtualItem>.new(a), .tree = nullptr,
       .queue = Vec<Option<M>>.new(a), .pending = Vec<PendingSlot<M>>.new(a), .lives = Vec<Mounted<M>>.new(a),
+      .provided = Shares.make(a, 0), .layers = Vec<*Shares>.new(a), .below = Vec<*Shares>.new(a),
+      .reads = Reads.make(a),
     };
     return u;
   }
@@ -749,6 +764,15 @@ impl<M> Ui<M> {
 // Builder -------------------------------------------------------------------
 
 impl<M> View<M> {
+  // The nearest value of type T shared by an ancestor component. The view
+  // renders again when that value changes, appears or goes away.
+  pub fn shared<T>(self: &Self) -> Option<&T> {
+    ptr: *void = nullptr;
+    unsafe { ptr = shares.lookup((*self.ui).layers.asSlice(), &mut (*self.ui).reads, Type.id<T>()); }
+    if (ptr == nullptr) return .None;
+    return unsafe { Option<&T>.Some(&*@cast<*T>(ptr)) };
+  }
+
   fn node(self: &Self, shape: Shape) -> Node<M> {
     i := unsafe { (*self.ui).record(shape) };
     n: Node<M> = { .ui = self.ui, .index = i };
@@ -1544,6 +1568,75 @@ impl<M> Ui<M> {
   // for the hover target `hover` and the tree's focus.
   // The tree id of the nearest ancestor of entry `i` with a node, or the
   // container.
+  // Shares `value` with the child components of this view, by type. The
+  // root of a driver shares this way; components use `Part.shares`.
+  pub fn share<T>(self: &mut Self, value: T) -> Result<bool, Failure> {
+    changed := try allocated<bool>(self.provided.share<T>(value));
+    if (changed) self.childChanged = true;
+    return .Ok(changed);
+  }
+  pub fn unshare<T>(self: &mut Self) -> bool {
+    removed := self.provided.remove<T>();
+    if (removed) self.childChanged = true;
+    return removed;
+  }
+
+  // Adds the subscriptions of the mounted child components, each in the
+  // scope of its route.
+  pub fn subscribe(self: &Self, subs: &mut Subscriptions) {
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr == nullptr) continue;
+      if (!subs.enter(Handle.make(0, l.serial))) return;
+      (l.ops.subscribe)(l.ptr, subs);
+      subs.leave();
+    }
+  }
+
+  // Delivers a scoped subscription event to the child its route names and
+  // returns the message it maps to for this view, if any.
+  pub fn deliverChild(self: &mut Self, token: u64, ev: &Event) -> Result<Option<M>, AllocError> {
+    if (ev.route.len == 0) return .Ok(.None);
+    serial := ev.route[0].id();
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr == nullptr || l.serial != serial) continue;
+      scoped := *ev;
+      scoped.route = ev.route[1..];
+      outs := Vec<Option<M>>.new(self.alloc);
+      handled := try (l.ops.deliver)(l.ptr, token, &scoped, @cast<*void>(&mut outs));
+      if (handled) self.childChanged = true;
+      for (j: usize = 0; j < outs.len(); j++) {
+        if let .Some(m) = ops.take<M>(&mut outs.asMutSlice()[j]) { return .Ok(.Some(m)); }
+      }
+      return .Ok(.None);
+    }
+    return .Ok(.None);
+  }
+
+  pub fn subscribeHook(context: *void, subs: &mut Subscriptions) {
+    unsafe { (*@cast<*Ui<M>>(context)).subscribe(subs); }
+  }
+  pub fn handleHook(context: *void, token: u64, ev: &Event) -> Option<M> {
+    got: Option<M> = .None;
+    unsafe {
+      got = match (*@cast<*Ui<M>>(context)).deliverChild(token, ev) { .Ok(v) => v, .Err(_) => .None };
+    }
+    return got;
+  }
+
+  // The runtime extension that routes child subscriptions through this
+  // view. Pass it to `runtime.extend` again whenever the Ui moved.
+  pub fn extension(self: &mut Self) -> Extension<M> {
+    x: Extension<M> = { .context = @cast<*void>(self), .subscriptions = Self.subscribeHook, .handle = Self.handleHook };
+    return x;
+  }
+
+  pub fn hasChildren(self: &Self) -> bool {
+    for (k: usize = 0; k < self.lives.len(); k++) if (self.lives.asSlice()[k].ptr != nullptr) return true;
+    return false;
+  }
+
   // Measures text nodes with `m` from the next render on, using each
   // node's inherited font. Child components share it.
   pub fn measureWith(self: &mut Self, m: Measurer) {
@@ -1860,6 +1953,7 @@ impl<M> Ui<M> {
     self.popups.clear();
     self.placed = false;
     self.tree = tree;
+    self.reads.reset();
     self.begin(false);
     built := self.build<A>(model, view);
     self.tree = nullptr;
@@ -1913,15 +2007,44 @@ impl<M> Ui<M> {
     result := (l.ops.release)(l.ptr, pool);
     (l.ops.destroy)(l.alloc, l.ptr);
     l.ptr = nullptr;
+    self.childChanged = true;
     _ := try result;
     return .Ok(true);
   }
 
   // Mounts the children this render declared, hands them their props and
   // renders the ones whose model or props changed.
+  fn shareBelow(self: &mut Self) -> Result<bool, Failure> {
+    self.below.clear();
+    own: *Shares = &mut self.provided;
+    try allocated<bool>(self.below.push(own));
+    for (k: usize = 0; k < self.layers.len(); k++) try allocated<bool>(self.below.push(self.layers.asSlice()[k]));
+    return .Ok(true);
+  }
+
+  // Without rendering this view: lets each mounted child render again if
+  // a shared value it read changed, and passes the check further down.
+  pub fn revisit(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    if (!self.hasChildren()) return .Ok(false);
+    try self.shareBelow();
+    pool := self.pool();
+    above: *Vec<*Shares> = &mut self.below;
+    any := false;
+    for (i: usize = 0; i < self.last.len(); i++) {
+      e := *self.last.at(@cast<u32>(i));
+      if (!e.isChild || e.id == NONE || e.instance == NO_ENTRY) continue;
+      l := &self.lives.asSlice()[@cast<usize>(e.instance)];
+      if (l.ptr == nullptr) continue;
+      if (try (l.ops.render)(l.ptr, tree, e.id, pool, above)) any = true;
+    }
+    return .Ok(any);
+  }
+
   fn mountChildren(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
     pool := self.pool();
     capacity := unsafe { (*pool).capacity };
+    if let .Err(e) = self.shareBelow() { self.dropPending(); return .Err(e); }
+    above: *Vec<*Shares> = &mut self.below;
     for (i: usize = 0; i < self.next.len(); i++) {
       e := *self.next.at(@cast<u32>(i));
       if (!e.isChild || e.id == NONE) continue;
@@ -1929,10 +2052,12 @@ impl<M> Ui<M> {
       if (e.pendingSlot != NO_ENTRY) {
         slot := &mut self.pending.asMutSlice()[@cast<usize>(e.pendingSlot)];
         if (live == NO_ENTRY) {
-          made := (slot.ops.mount)(self.alloc, slot.ptr, capacity);
+          serial := unsafe { (*pool).nextSerial() };
+          made := (slot.ops.mount)(self.alloc, slot.ptr, capacity, serial);
           ptr := match made { .Ok(v) => v, .Err(_) => { self.dropPending(); return .Err(.OutOfMemory); } };
           slot.used = true;
-          l: Mounted<M> = { .alloc = self.alloc, .ptr = ptr, .ops = slot.ops };
+          self.childChanged = true;
+          l: Mounted<M> = { .alloc = self.alloc, .ptr = ptr, .ops = slot.ops, .serial = serial };
           k: usize = 0;
           while (k < self.lives.len() && self.lives.asSlice()[k].ptr != nullptr) k++;
           if (k == self.lives.len()) {
@@ -1949,7 +2074,7 @@ impl<M> Ui<M> {
       }
       if (live == NO_ENTRY) continue;
       l := &self.lives.asSlice()[@cast<usize>(live)];
-      if let .Err(e) = (l.ops.render)(l.ptr, tree, e.id, pool) {
+      if let .Err(e) = (l.ops.render)(l.ptr, tree, e.id, pool, above) {
         self.dropPending();
         return .Err(e);
       }
@@ -2089,17 +2214,26 @@ pub struct Part<A, P, CM, O> {
   pub propsChanged: *fn(&mut A, &P, &P),
   pub update: *fn(&mut A, &P, CM) -> Option<O>,
   pub view: *fn(&A, &P, &View<CM>) -> Node<CM>,
+  // Optional. Timers, shortcuts and other runtime events for this
+  // instance, and the handler that turns them into its messages.
+  pub subscriptions: *fn(&A, &P, &mut Subscriptions),
+  pub handle: *fn(&A, &P, u64, &Event) -> Option<CM>,
+  // Optional. Values shared with descendant views (`h.shared<T>()`),
+  // derived again after init, updates and prop changes.
+  pub shares: *fn(&A, &P, &mut Shares),
 }
 
 // Type-erased operations on one child component for a parent with
 // messages M.
 pub struct ChildOps<M> {
   pub tag: u64,
-  pub mount: *fn(AllocRef, *void, u32) -> Result<*void, AllocError>,
+  pub mount: *fn(AllocRef, *void, u32, u64) -> Result<*void, AllocError>,
   pub refresh: *fn(*void, *void),
   pub dropPending: *fn(AllocRef, *void),
   pub freePending: *fn(AllocRef, *void),
-  pub render: *fn(*void, &mut Tree, u32, *IdPool) -> Result<bool, Failure>,
+  pub render: *fn(*void, &mut Tree, u32, *IdPool, *Vec<*Shares>) -> Result<bool, Failure>,
+  pub subscribe: *fn(*void, &mut Subscriptions),
+  pub deliver: *fn(*void, u64, &Event, *void) -> Result<bool, AllocError>,
   pub collect: *fn(*void, &Input, *IdPool) -> Result<bool, Failure>,
   pub answer: *fn(*void, u32, bool, &mut Walk) -> Result<bool, AllocError>,
   pub flush: *fn(*void, *void) -> Result<usize, AllocError>,
@@ -2120,6 +2254,7 @@ pub owned struct Mounted<M> {
   pub alloc: AllocRef,
   pub ptr: *void,
   pub ops: ChildOps<M>,
+  pub serial: u64,
 }
 
 impl<M> Drop for Mounted<M> {
@@ -2151,12 +2286,26 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
       .tag = Type.id<Self>(), .mount = Self.mount, .refresh = Self.refresh, .dropPending = Self.dropPending,
       .freePending = Self.freePending, .render = Self.render, .collect = Self.collect, .answer = Self.answer,
       .flush = Self.flush, .release = Self.release, .restyle = Self.restyle, .settle = Self.settle,
-      .place = Self.place, .destroy = Self.destroy,
+      .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .deliver = Self.deliver,
     };
     return o;
   }
 
-  fn mount(a: AllocRef, pending: *void, capacity: u32) -> Result<*void, AllocError> {
+  // Derives the values this instance shares; true when any changed.
+  pub fn reshare(i: *Self) -> bool {
+    changed := false;
+    unsafe {
+      if ((*i).part.shares == nullptr) return false;
+      before := (*i).ui.provided.revision();
+      (*i).ui.provided.begin();
+      ((*i).part.shares)(&(*i).model, &(*i).props, &mut (*i).ui.provided);
+      removed := (*i).ui.provided.end();
+      changed = removed || (*i).ui.provided.revision() != before;
+    }
+    return changed;
+  }
+
+  fn mount(a: AllocRef, pending: *void, capacity: u32, serial: u64) -> Result<*void, AllocError> {
     unsafe {
       p := @cast<*PendingChild<A, P, CM, O, M>>(pending);
       props := match ops.take<P>(&mut (*p).props) { .Some(v) => v, .None => { return .Err(.OutOfMemory); } };
@@ -2166,7 +2315,9 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
         .part = (*p).part, .props = props, .map = (*p).map, .model = model,
         .ui = Ui<CM>.make(a, @cast<usize>(capacity)), .dirty = true,
       };
+      inst.ui.provided = Shares.make(a, serial);
       *storage = inst;
+      _ := Self.reshare(storage);
       return .Ok(@cast<*void>(storage));
     }
   }
@@ -2180,6 +2331,7 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
       if (((*i).part.same)(&(*i).props, &next)) return;
       old := ops.replace<P>(&mut (*i).props, next);
       ((*i).part.propsChanged)(&mut (*i).model, &old, &(*i).props);
+      _ := Self.reshare(i);
       (*i).dirty = true;
     }
   }
@@ -2195,11 +2347,14 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
   // Props already went to an instance; dropping drops what is left.
   fn freePending(a: AllocRef, pending: *void) { Self.dropPending(a, pending); }
 
-  fn render(instance: *void, tree: &mut Tree, host: u32, pool: *IdPool) -> Result<bool, Failure> {
+  fn render(instance: *void, tree: &mut Tree, host: u32, pool: *IdPool, above: *Vec<*Shares>) -> Result<bool, Failure> {
     unsafe {
       i := @cast<*Self>(instance);
       (*i).ui.shared = pool;
-      if (!(*i).dirty) return .Ok(false);
+      (*i).ui.layers.clear();
+      for (k: usize = 0; k < (*above).len(); k++) try allocated<bool>((*i).ui.layers.push((*above).asSlice()[k]));
+      // A view that read a shared value which changed renders again.
+      if (!(*i).dirty && !shares.stale(&(*i).ui.reads, (*i).ui.layers.asSlice())) return (*i).ui.revisit(tree);
       view := (*i).part.view;
       props := &(*i).props;
       _ := try (*i).ui.renderAt<A>(tree, host, &(*i).model, |m: &A, h: &View<CM>| -> Node<CM> { return view(m, props, h); });
@@ -2235,6 +2390,7 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
         }
       }
       (*i).ui.queue.clear();
+      if (count != 0) { _ := Self.reshare(i); }
       if (count != 0) (*i).dirty = true;
       return .Ok(count);
     }
@@ -2264,6 +2420,36 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
 
   fn place(instance: *void, tree: &mut Tree, scratch: &mut [layout.Node], width: f32, height: f32) -> Result<bool, Failure> {
     unsafe { return (*@cast<*Self>(instance)).ui.place(tree, scratch, width, height); }
+  }
+
+  fn subscribe(instance: *void, subs: &mut Subscriptions) {
+    unsafe {
+      i := @cast<*Self>(instance);
+      if ((*i).part.subscriptions != nullptr) ((*i).part.subscriptions)(&(*i).model, &(*i).props, subs);
+      (*i).ui.subscribe(subs);
+    }
+  }
+
+  // Runs the event of one of this instance's bindings, or passes it to the
+  // grandchild its route names, then applies the message.
+  fn deliver(instance: *void, token: u64, ev: &Event, outputs: *void) -> Result<bool, AllocError> {
+    unsafe {
+      i := @cast<*Self>(instance);
+      out := @cast<*Vec<Option<M>>>(outputs);
+      msg: Option<CM> = .None;
+      if (ev.route.len == 0) {
+        if ((*i).part.handle != nullptr) msg = ((*i).part.handle)(&(*i).model, &(*i).props, token, ev);
+      } else {
+        msg = try (*i).ui.deliverChild(token, ev);
+      }
+      m := match ops.take<CM>(&mut msg) { .Some(v) => v, .None => { return .Ok(false); } };
+      if let .Some(o) = ((*i).part.update)(&mut (*i).model, &(*i).props, m) {
+        try (*out).push(.Some(((*i).map)(o)));
+      }
+      _ := Self.reshare(i);
+      (*i).dirty = true;
+      return .Ok(true);
+    }
   }
 
   fn destroy(a: AllocRef, instance: *void) {
