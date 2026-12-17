@@ -15,6 +15,12 @@ test "$("$cli" builtins/emitter-api.cjs 2>/dev/null)" = "$(cat builtins/emitter-
 test "$("$cli" builtins/output-order.cjs 2>&1)" = "$(printf 'a\nb\nc\nd')"
 test "$("$cli" builtins/codecs.cjs)" = "$(cat builtins/codecs.expected)"
 test "$("$cli" builtins/tick-order.cjs)" = "tick nested promise microtask promise-tick"
+test "$("$cli" builtins/stdio.cjs kinds </dev/null 2>/dev/null | cat)" = "Socket SyncWriteStream ReadStream 1 2 0  false false false false function function"
+test "$(printf 'a\nb\nc' | "$cli" builtins/stdio.cjs lines)" = "a|b|c"
+test "$(printf 'xy' | "$cli" builtins/stdio.cjs sync)" = "XY"
+test "$("$cli" builtins/stdio.cjs sync < builtins/tick-order.cjs | head -c 12)" = "'USE STRICT'"
+test "$("$cli" builtins/stdio.cjs order | cat)" = "$(printf 'ab\ncde')"
+test "$("$cli" builtins/stdio.cjs intercept)" = '["hidden 1\n"]'
 fatal=$("$cli" builtins/fatal-report.cjs 2>&1) && exit 1
 case "$fatal" in *"Promise.reject(new Error('must fail'));"*"Error: must fail"*"Node.js v"*) ;; *) echo "$fatal"; exit 1;; esac
 if [ "$#" -ge 2 ]; then

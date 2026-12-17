@@ -332,6 +332,10 @@ Send `{"id":4,"cmd":"highlight","role":"button","selected":[3,5]}` to outline ev
 
 Hosts that use this feature should call `inspector.design.suspend(tree)` before replacing application styles, `design.layout` after rebuilding the tree and `design.paint` over the frame's paint records. For pointer picking, intercept mouse movement and presses using `design.point` while picking is active and render the hover and selected targets. [The Notes launcher](notes_app.vel) demonstrates these steps. It draws one hover and one selection outline. A control that updates its own style while edited may need a fresh render after reset.
 
+## GPU live frames
+
+[The native host package](native_host/README.md) runs a retained tree styled by `silkui.styled` in a native window with WebGPU presentation, under the [retained inspector](retained_server.vel). It turns on the inspector's `liveFrames`, so a `screenshot` answers with the next presented frame read back from the GPU (`"source":"gpu"`), and `performance` reports `gpuMs`. The package is separate so that Loom itself does not need Dawn or the window bridge library.
+
 ## DevTools window
 
 Run [the X11 client](devtools_app.vel) against a trusted protocol 3 inspector. Without `--connect` the address is `1`, the local socket `silk-ui-inspect.sock`. A socket path or loopback TCP port is also accepted.
