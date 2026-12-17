@@ -142,6 +142,8 @@ for name, members in ordered.items():
 v.append("\npub struct Api {")
 load = []
 browser = []
+host = []
+hostLoad = []
 for f in schema["functions"]:
     name = f["name"]
     result = f["result"]
@@ -166,6 +168,10 @@ for f in schema["functions"]:
     # scalarized return record is WGPUFuture, represented by the u64 ID.
     named = ", ".join(f"x{i}: {kind}" for i,kind in enumerate(signature.split(", ")) if kind)
     browser.append(f"  pub extern fn {name}({named}) -> {vel(result)};")
+    args = ", ".join(f"x{i}" for i,kind in enumerate(signature.split(", ")) if kind)
+    body = f"unsafe {{ {name}({args}); }}" if vel(result) == "void" else f"return unsafe {{ {name}({args}) }};"
+    host.append(f"  fn host_{name}({named}) -> {vel(result)} {{ {body} }}")
+    hostLoad.append(f"    api.{name} = host_{name};")
     v.append(f"  pub {name}: {ty},")
     load.append(f'  api.{name} = match symbol(lib, "{symbol}\\0") {{\n    .Some(p) => unsafe {{ ({ty})p }}, .None => {{ return false; }}\n  }};')
 v.append("""}
@@ -192,6 +198,14 @@ v.extend("  " + check for check in checks)
 v.append("  }\n  return true;\n}")
 v.append("} else {")
 v.extend(browser)
+v.append("")
+v.append("  // The direct Wasm linker cannot take the address of an import, so the")
+v.append("  // table holds guest wrappers. The browser host supplies every import.")
+v.extend(host)
+v.append("")
+v.append("  pub fn loadHost(api: &mut Api) {")
+v.extend(hostLoad)
+v.append("  }")
 v.append("}")
 (out / "lib.vel").write_text("\n".join(v)+"\n")
 (out / "abi.c").write_text("\n".join(probe)+"\n")
