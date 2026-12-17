@@ -111,7 +111,7 @@ does not require the source checkout after generation.
 from the actual Wasm programs. It fixes worker progress to capture a
 repeatable intermediate state. Run `node loom/guide/shots.cjs direct`
 to refresh just the shots in the guide build. Site pages show the PNGs
-until an example is ready. This version runs the interactive examples
+until an example is ready. The window examples that replace them run
 in lazy DOM frames.
 
 The page shell ports the original site program: the top bar with guide
@@ -121,10 +121,13 @@ previous and next cards within a guide, the home page and the page for a
 missing address (`404.html`). It uses the original fonts and colors.
 Following a link to another page swaps the page below the top bar, keeps
 the browser history and falls back to a normal load on any failure.
-The original mounts each `::demo` inline in the page's DOM, and puts the
-window examples that replace screenshots on a WebGPU canvas in a frame
-when the browser has an adapter. Here each demo is a Loom DOM guest in a
-frame, so its own fonts and spacing can differ from the original.
+Like the original, each `::demo` mounts inline in the page once it
+scrolls into view. [host.mjs](host.mjs) runs the Loom guest in a shadow
+root that holds the example styles, so the page and the demo keep their
+own fonts and colors; the link to the full example stays until the guest
+is ready and comes back if it fails. The original draws the window
+examples that replace screenshots on a WebGPU canvas when the browser
+has an adapter. Here they stay Loom DOM guests in frames.
 
 ## Native
 

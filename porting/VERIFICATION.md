@@ -141,3 +141,31 @@ the median of three fresh processes per build with the same CPU affinity.
 All measurements include startup, image decoding and shutdown. The
 compiler and runtime both changed. These comparisons cannot isolate the
 effect of a single patch or predict performance for a long-lived server.
+
+## GFX
+
+The [CPU benchmarks](../gfx/bench/README.md) compare tracks, springs,
+matrices, scene updates and view extraction, BVH builds and ray casts,
+WGSL emission and text extrusion with the Silk gfx modules at f87d615.
+Each cell is the median CPU time in milliseconds over eight interleaved
+runs at Vel LLVM `-O3 -flto` and Silk `--release`, on a shared Linux x86-64
+machine.
+
+| Workload | Silk | Vel |
+| --- | ---: | ---: |
+| tracks | 69.74 | 15.48 |
+| spring | 84.19 | 45.25 |
+| matrices | 145.65 | 100.62 |
+| scene-update | 48.03 | 51.82 |
+| scene-extract | 68.98 | 74.54 |
+| bvh-build | 249.61 | 19.23 |
+| bvh-cast | 9.39 | 9.57 |
+| shader-wgsl | 41.77 | 13.35 |
+| extrude-text | 16.96 | 20.44 |
+
+Text extrusion makes 2,900 triangles per mesh in Vel and 1,732 in Silk,
+so its time per triangle is lower in Vel. glTF loading and animation are
+not compared, because Silk's loader and seek upload to a GPU device.
+`vel task check gfx both`, `vel task optimized gfx both`, `vel run` in
+`gfx/example` and the SVG host suite in `gfx/svg/tests` passed on Direct
+and LLVM.

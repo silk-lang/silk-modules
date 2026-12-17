@@ -1,7 +1,7 @@
 // The site's behaviour, after the original Silk UI docs program
 // (silk-ui/docs/src/site.silk): a theme switch that is remembered, a menu for
-// narrow windows, copy buttons, the list of a page's sections, live examples
-// in frames and moves between pages without reloading.
+// narrow windows, copy buttons, the list of a page's sections, inline demos,
+// window examples in frames and moves between pages without reloading.
 const root = document.documentElement;
 const languages = { silk:"Silk", vel:"Vel", sh:"Shell", toml:"TOML", js:"JavaScript", html:"HTML", yaml:"YAML", json:"JSON", css:"CSS" };
 
@@ -108,12 +108,56 @@ const apps = {
   "tree-remote":"remote", "native-board":"board", "native-album":"album",
   "native-plans-sheet":"plans-sheet", "native-inbox-tailwind":"inbox-tailwind"
 };
+// Like the original, a demo runs inline in the page. Its own stylesheets
+// stay in a shadow root, and its fallback link stays until it is ready.
+const mounted = new Set();
+let host;
+async function inline(box) {
+  const app = box.dataset.demo;
+  const fallback = box.querySelector(":scope > a");
+  const holder = document.createElement("div");
+  holder.className = "demo-body";
+  const shadow = holder.attachShadow({mode:"open"});
+  const sheets = ["plans.css","guide.css"].map(name => {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "/live/" + name;
+    return new Promise((resolve, reject) => { link.onload = resolve; link.onerror = reject; shadow.append(link); });
+  });
+  const shell = document.createElement("div");
+  shell.className = "guide-body";
+  shell.append(document.createElement("main"));
+  shadow.append(shell);
+  holder.hidden = true;
+  box.append(holder);
+  let stop;
+  try {
+    await Promise.all(sheets);
+    host ||= import("/live/host.mjs");
+    const {mount} = await host;
+    if (!holder.isConnected) return;
+    stop = await mount({shell, requested:app, base:new URL("/live/", location.href), live:true, styles:shadow,
+      tell: (status) => {
+        if (status === "ready") { holder.hidden = false; fallback.hidden = true; }
+      }});
+    mounted.add(stop);
+  } catch (error) {
+    stop?.();
+    holder.remove();
+    fallback.hidden = false;
+  }
+}
+
 const frames = new Map();
 const observer = new IntersectionObserver(entries => {
   for (const {target, isIntersecting} of entries) {
     if (!isIntersecting) continue;
     observer.unobserve(target);
-    const app = target.dataset.demo || apps[target.dataset.shot];
+    if (target.dataset.demo) {
+      inline(target);
+      continue;
+    }
+    const app = apps[target.dataset.shot];
     if (!app) continue;
     const frame = document.createElement("iframe");
     frame.title = "Interactive example · " + app;
@@ -184,6 +228,8 @@ async function show(url, push) {
     const next = new DOMParser().parseFromString(await response.text(), "text/html");
     const page = next.getElementById("page");
     if (!page) throw new Error("not a guide page");
+    for (const stop of mounted) stop();
+    mounted.clear();
     for (const {resize} of frames.values()) resize?.disconnect();
     frames.clear();
     observer.disconnect();

@@ -7,7 +7,8 @@ const { join } = require('node:path');
 const wasm = readFileSync(process.argv[2]);
 const files = [
   'web/browser/index.html', 'web/browser/js-host.js', 'web/browser/wire.mjs',
-  'web/browser/style.mjs', 'web/browser/webgpu.mjs', 'examples/app.js', 'examples/demo.js', 'core.js',
+  'web/browser/style.mjs', 'web/browser/webgpu.mjs', 'web/browser/editing.mjs', 'web/browser/html.mjs',
+  'web/browser/forms.mjs', 'examples/app.js', 'examples/demo.js', 'core.js',
 ];
 async function run() {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium'});
