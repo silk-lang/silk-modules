@@ -178,8 +178,11 @@ python3 shots.py --strict
 python3 shots.py --reference <ui-docs-shots output> --sheet /tmp/sheets native-hello
 ```
 
-Not ported yet: `native-plans-sheet` and `native-inbox-tailwind`
-(loom.ui does not yet apply stylesheets to class names).
+`native-plans-sheet` and `native-inbox-tailwind` adopt their stylesheets
+with `Ui.adoptStyleSheet`, which styles the view through silkui's Styled
+engine. The inbox is drawn but left out of the strict set: its card is
+`width: min(100%, 26rem)`, and layout does not resolve min() sizes with a
+percentage yet.
 
 The older Pad with real menus, file dialogs and WebGPU drawing lives with
 [the native Loom examples](../examples/native/README.md). Run these
