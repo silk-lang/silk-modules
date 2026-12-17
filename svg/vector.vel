@@ -1,0 +1,292 @@
+// Rasterization through the graphics vector backend, after
+// svg/modules/raster/src/cpu.silk: SVG paths become vector paths
+// (svg_core/vector_path.silk), flattened in device space with the backend
+// tolerance, covered by the sparse strip rasterizer and painted by its
+// shaders. Edges are device-space lines kept in f64; lines that came from
+// the flattener convert back to the same f32 lines exactly.
+import svg.path { Segment, Kind }
+import svg.dash { MAX_USED_DASHES }
+import graphics.stroke_projective { measureLength, measureLengthInSpace }
+import svg.edges { Edge, Stroke, Cap, Join }
+import graphics.projective { Homography, HalfPlane, fillWithPlanes }
+import graphics.stroke_projective { Stroke as VStroke, Stroker, CAP_BUTT, CAP_ROUND, CAP_SQUARE, JOIN_MITER, JOIN_MITER_CLIP, JOIN_ROUND, JOIN_BEVEL, JOIN_ARCS }
+import svg.gradient { Brush, sampleRaw, sampleRawInSpan }
+import graphics.geometry as g { Point, Rect, Transform }
+import graphics.arcs { NormalizedArc, normalize }
+import graphics.vector_path { VectorPath }
+import graphics.flatten as flattening
+import graphics.strips { Rasterizer, Coverage, NONZERO, EVENODD }
+import graphics.paint_shader { Shader, Solid, PaintCoverage, fill as paintFill }
+import vector_coverage { Line, TOLERANCE }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+// Converts absolute SVG segments as vector_path.convert does: arcs become
+// exact ellipse arcs, a degenerate arc a line, an empty arc nothing.
+pub fn convert(path: &[Segment], out: &mut VectorPath) -> bool {
+  out.clear();
+  current := g.point(0.0, 0.0);
+  start := current;
+  for (i: usize = 0; i < path.len; i++) {
+    s := path[i];
+    ok := true;
+    if (s.kind == Kind.Move) {
+      ok = match out.moveTo(s.to.x, s.to.y) { .Ok(_) => true, .Err(_) => false };
+      current = s.to;
+      start = s.to;
+    } else if (s.kind == Kind.Line) {
+      ok = match out.lineTo(s.to.x, s.to.y) { .Ok(_) => true, .Err(_) => false };
+      current = s.to;
+    } else if (s.kind == Kind.Quadratic) {
+      ok = match out.quadTo(s.control1.x, s.control1.y, s.to.x, s.to.y) { .Ok(_) => true, .Err(_) => false };
+      current = s.to;
+    } else if (s.kind == Kind.Cubic) {
+      ok = match out.cubicTo(s.control1.x, s.control1.y, s.control2.x, s.control2.y, s.to.x, s.to.y) {
+        .Ok(_) => true, .Err(_) => false
+      };
+      current = s.to;
+    } else if (s.kind == Kind.Arc) {
+      match normalize(current, s) {
+        .Empty => {},
+        .Line { end } => { ok = match out.lineTo(end.x, end.y) { .Ok(_) => true, .Err(_) => false }; },
+        .Ellipse { center, axisX, axisY, sweep, end } => {
+          ok = match out.ellipseArcTo(center, axisX, axisY, 0.0, sweep, end) { .Ok(_) => true, .Err(_) => false };
+        },
+        .Limited => { return false; },
+      }
+      current = s.to;
+    } else {
+      ok = match out.close() { .Ok(_) => true, .Err(_) => false };
+      current = start;
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+pub fn toEdges(lines: &[Line], edges: &mut Vec<Edge>) -> bool {
+  edges.clear();
+  if (lines.len > 4194304) return false;
+  if let .Err(_) = edges.reserve(lines.len) { return false; }
+  for (i: usize = 0; i < lines.len; i++) {
+    l := lines[i];
+    e: Edge = { g.point(@cast<f64>(l.x0), @cast<f64>(l.y0)), g.point(@cast<f64>(l.x1), @cast<f64>(l.y1)) };
+    if let .Err(_) = edges.push(e) { return false; }
+  }
+  return true;
+}
+
+pub fn toLines(edges: &[Edge], lines: &mut Vec<Line>) -> bool {
+  lines.clear();
+  if let .Err(_) = lines.reserve(edges.len) { return false; }
+  for (i: usize = 0; i < edges.len; i++) {
+    e := edges[i];
+    l: Line = { @cast<f32>(e.a.x), @cast<f32>(e.a.y), @cast<f32>(e.b.x), @cast<f32>(e.b.y) };
+    if (l.y0 == l.y1) continue;
+    if let .Err(_) = lines.push(l) { return false; }
+  }
+  return true;
+}
+
+// The device-space lines of path under t, clipped to the canvas as
+// cpu.silk fill does with flattenFillClipped.
+pub fn flattenPath(path: &VectorPath, t: Transform, width: usize, height: usize, tolerance: f64,
+    lines: &mut Vec<Line>) -> bool {
+  lines.clear();
+  clip := g.rectAt(0.0, 0.0, @cast<f64>(width), @cast<f64>(height));
+  return match flattening.fillClipped(path, t, clip, tolerance, lines) { .Ok(_) => true, .Err(_) => false };
+}
+
+// As flattenPath, inside device half-planes (innermost first) when there
+// are any, as cpu.silk fill does with projective.fillWithPlanes.
+pub fn flattenPathIn(a: AllocRef, path: &VectorPath, t: Transform, width: usize, height: usize, planes: &[HalfPlane],
+    tolerance: f64, lines: &mut Vec<Line>) -> bool {
+  if (planes.len == 0) return flattenPath(path, t, width, height, tolerance, lines);
+  lines.clear();
+  clip := g.rectAt(0.0, 0.0, @cast<f64>(width), @cast<f64>(height));
+  h := Homography.fromAffine(t);
+  return match fillWithPlanes(a, path, &h, clip, planes, tolerance, lines) { .Ok(_) => true, .Err(_) => false };
+}
+
+// The SVG fill of path under t as device edges: convert, flatten with the
+// backend tolerance and clip to the canvas.
+pub fn fillEdgesIn(a: AllocRef, path: &[Segment], t: Transform, width: usize, height: usize, planes: &[HalfPlane],
+    edges: &mut Vec<Edge>) -> bool;
+
+pub fn fillEdges(a: AllocRef, path: &[Segment], t: Transform, width: usize, height: usize,
+    edges: &mut Vec<Edge>) -> bool {
+  none: [1]HalfPlane = {};
+  return fillEdgesIn(a, path, t, width, height, none[..0], edges);
+}
+
+pub fn fillEdgesIn(a: AllocRef, path: &[Segment], t: Transform, width: usize, height: usize, planes: &[HalfPlane],
+    edges: &mut Vec<Edge>) -> bool {
+  edges.clear();
+  vp := VectorPath.make(a);
+  if (!convert(path, &mut vp)) return false;
+  lines := Vec<Line>.new(a);
+  if (!flattenPathIn(a, &vp, t, width, height, planes, TOLERANCE, &mut lines)) return false;
+  return toEdges(lines.asSlice(), edges);
+}
+
+// A brush as a vector shader. Opacity is applied by the fill level, as
+// paints.silk passes it, so the shader returns unscaled ramp colors.
+struct BrushShader<'a> { b: &'a Brush }
+
+impl<'a> Shader for BrushShader<'a> {
+  fn shade(self: &Self, x: u32, y: u32) -> u32 { return sampleRaw(self.b, @cast<usize>(x), @cast<usize>(y)); }
+  fn isUniform(self: &Self) -> bool { return self.b.count == 0; }
+  fn shadeSpan(self: &Self, x: u32, y: u32, count: usize, out: &mut [u32]) {
+    start := @cast<usize>(x);
+    for (i: usize = 0; i < count; i++) out[i] = sampleRawInSpan(self.b, start + i, @cast<usize>(y), start);
+  }
+}
+
+// Scratch for one rasterization at a time.
+pub owned struct Raster {
+  pub rasterizer: Rasterizer,
+  pub coverage: Coverage,
+  pub lines: Vec<Line>,
+}
+
+impl Raster {
+  pub fn make(a: AllocRef, width: usize, height: usize) -> Self {
+    value: Self = { Rasterizer.make(a), Coverage.make(a, @cast<u32>(width), @cast<u32>(height)), Vec<Line>.new(a) };
+    return value;
+  }
+
+  // Coverage of device edges under a fill rule, thresholded at half with binary.
+  pub fn cover(self: &mut Self, edges: &[Edge], evenOdd: bool, binary: bool) -> bool {
+    if (!toLines(edges, &mut self.lines)) return false;
+    ok := match self.rasterizer.fillPolylines(self.lines.asSlice(), evenOdd ? EVENODD : NONZERO, &mut self.coverage) {
+      .Ok(_) => true, .Err(_) => false
+    };
+    if (ok && binary) self.coverage.binarize();
+    return ok;
+  }
+
+  // Paint the current coverage with a brush.
+  pub fn paint(self: &Self, pixels: &mut [u32], width: usize, brush: &Brush) -> bool {
+    c := self.coverage.paint();
+    if (brush.count == 0) {
+      solid: Solid = { brush.solid };
+      return paintFill(pixels, @cast<u32>(width), &c, &solid, 255);
+    }
+    shader: BrushShader = { brush };
+    return paintFill(pixels, @cast<u32>(width), &c, &shader, brush.opacity);
+  }
+}
+
+pub fn paintEdges(a: AllocRef, pixels: &mut [u32], width: usize, height: usize, edges: &[Edge],
+    brush: &Brush, evenOdd: bool, binary: bool) -> bool {
+  if (width == 0 || height == 0 || height > pixels.len / width) return false;
+  r := Raster.make(a, width, height);
+  if (!r.cover(edges, evenOdd, binary)) return false;
+  return r.paint(pixels[..width * height], width, brush);
+}
+
+// A stroke style for the vector stroker, with the used dash array.
+pub struct StrokeStyle {
+  pub stroke: Stroke,
+  pub dashes: [160]f64,
+  pub dashCount: usize,
+  pub dashOffset: f64,
+}
+
+fn capOf(c: Cap) -> u8 {
+  if (c == Cap.Round) return CAP_ROUND;
+  if (c == Cap.Square) return CAP_SQUARE;
+  return CAP_BUTT;
+}
+
+fn joinOf(j: Join) -> u8 {
+  if (j == Join.Round) return JOIN_ROUND;
+  if (j == Join.Bevel) return JOIN_BEVEL;
+  if (j == Join.MiterClip) return JOIN_MITER_CLIP;
+  if (j == Join.Arcs) return JOIN_ARCS;
+  return JOIN_MITER;
+}
+
+// The stroke outline of path as device edges, as cpu.silk Strokes.stroke
+// and fill do: the stroker appends a user-space outline with half the
+// backend tolerance, filled nonzero with the same tolerance. With a host,
+// the stroke is built in that space (vector-effect) and mapped by it.
+pub fn strokeEdgesIn(a: AllocRef, path: &[Segment], t: Transform, host: Option<Transform>, style: &StrokeStyle,
+    width: usize, height: usize, planes: &[HalfPlane], edges: &mut Vec<Edge>) -> bool;
+
+pub fn strokeEdges(a: AllocRef, path: &[Segment], t: Transform, host: Option<Transform>, style: &StrokeStyle,
+    width: usize, height: usize, edges: &mut Vec<Edge>) -> bool {
+  none: [1]HalfPlane = {};
+  return strokeEdgesIn(a, path, t, host, style, width, height, none[..0], edges);
+}
+
+pub fn strokeEdgesIn(a: AllocRef, path: &[Segment], t: Transform, host: Option<Transform>, style: &StrokeStyle,
+    width: usize, height: usize, planes: &[HalfPlane], edges: &mut Vec<Edge>) -> bool {
+  edges.clear();
+  vp := VectorPath.make(a);
+  if (!convert(path, &mut vp)) return false;
+  pen := VStroke.make(a, style.stroke.width);
+  pen.cap = capOf(style.stroke.cap);
+  pen.join = joinOf(style.stroke.join);
+  pen.miterLimit = style.stroke.miterLimit;
+  pen.dashOffset = style.dashOffset;
+  if (style.dashCount != 0) {
+    match pen.setDashes(style.dashes[..style.dashCount]) { .Ok(_) => {}, .Err(_) => { return false; } };
+  }
+  stroker := Stroker.make(a);
+  outline := VectorPath.make(a);
+  placement := t;
+  viewport := g.rectAt(0.0, 0.0, @cast<f64>(width), @cast<f64>(height));
+  if let .Some(h) = host {
+    inverse := match g.inverse(h) { .Some(v) => v, .None => { return true; } };
+    centerline := Homography.fromAffine(g.multiply(inverse, t));
+    hostPlacement := Homography.fromAffine(h);
+    match stroker.strokeInSpace(&vp, &pen, &centerline, &hostPlacement, viewport, TOLERANCE * 0.5, &mut outline) {
+      .Ok(_) => {}, .Err(_) => { return false; }
+    };
+    placement = h;
+  } else {
+    match stroker.stroke(&vp, &pen, t, TOLERANCE * 0.5, &mut outline) { .Ok(_) => {}, .Err(_) => { return false; } };
+  }
+  lines := Vec<Line>.new(a);
+  if (!flattenPathIn(a, &outline, placement, width, height, planes, TOLERANCE * 0.5, &mut lines)) return false;
+  return toEdges(lines.asSlice(), edges);
+}
+
+// The centerline length of path in the space that space maps it to, as
+// reference_bounds.silk length: refine the tolerance until the estimate
+// is certified to a relative millionth, else keep the best within 1e-5.
+pub fn centerlineLength(a: AllocRef, path: &[Segment], space: Option<Transform>) -> Option<f64> {
+  vp := VectorPath.make(a);
+  if (!convert(path, &mut vp)) return .None;
+  h := Homography.fromAffine(g.identity());
+  identity := true;
+  if let .Some(t) = space {
+    h = Homography.fromAffine(t);
+    identity = h.xx == 1.0 && h.xy == 0.0 && h.xw == 0.0 && h.yx == 0.0 && h.yy == 1.0 && h.yw == 0.0
+      && h.wx == 0.0 && h.wy == 0.0 && h.ww == 1.0;
+  }
+  tolerance := 1.0;
+  best: Option<f64> = .None;
+  for (attempts: usize = 0; attempts < 16; attempts++) {
+    result := identity ? measureLength(&vp, tolerance) : measureLengthInSpace(&vp, &h, tolerance);
+    measured := match result { .Ok(v) => v, .Err(_) => { return best; } };
+    if (measured.error == 0.0 || measured.error <= 0.000001 * (measured.value - measured.error)) return .Some(measured.value);
+    if (measured.error <= 0.00001 * (measured.value - measured.error)) best = .Some(measured.value);
+    larger := measured.value > measured.error ? measured.value : measured.error;
+    step := tolerance * 0.5 < larger * 0.00000025 ? tolerance * 0.5 : larger * 0.00000025;
+    tolerance = tolerance * 0.0625 > step ? tolerance * 0.0625 : step;
+    if (!(tolerance > 0.0)) return .None;
+  }
+  return best;
+}
+
+// Cover device edges and paint them with any vector shader at a level.
+pub fn paintShader(a: AllocRef, pixels: &mut [u32], width: usize, height: usize, edges: &[Edge], evenOdd: bool,
+    shader: &dyn Shader, level: u8) -> bool {
+  if (width == 0 || height == 0 || height > pixels.len / width) return false;
+  r := Raster.make(a, width, height);
+  if (!r.cover(edges, evenOdd, false)) return false;
+  c := r.coverage.paint();
+  return paintFill(pixels[..width * height], @cast<u32>(width), &c, shader, level);
+}

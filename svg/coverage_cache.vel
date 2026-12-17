@@ -1,31 +1,30 @@
-// Device-space A8 coverage retained independently of the paint. Compare
-// all edge endpoints relative to the visible integer origin, so translating
-// a shape by whole pixels can reuse its mask without quantizing curves.
+// Device-space coverage retained independently of the paint. A command
+// whose edges equal the ones it had in the previous replay reuses the
+// strips the vector rasterizer made for them, so a retained frame paints
+// the same bytes as an uncached one.
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import svg.raster { CoverageRaster, paintBinary, paintBrush, spanStarts }
+import svg.raster { paintBinary, paintBrush }
+import svg.vector { Raster }
 import svg.edges { Edge }
-import svg.gradient { Brush, sample, sampleInSpan }
-import graphics.color
+import svg.gradient { Brush }
 
 owned struct Mask {
   edges: Vec<Edge>,
-  bytes: Vec<u8>,
-  left: usize, top: usize, width: usize, height: usize,
+  raster: Raster,
+  width: usize, height: usize,
   evenOdd: bool, binary: bool,
 }
 
 impl Mask {
-  fn matches(self: &Self, raster: &CoverageRaster, edges: &[Edge], evenOdd: bool, binary: bool) -> bool {
-    if (self.width!=raster.right-raster.left || self.height!=raster.bottom-raster.top ||
-        self.evenOdd!=evenOdd || self.binary!=binary || self.edges.len()!=edges.len) return false;
-    dx:=@cast<f64>(raster.left)-@cast<f64>(self.left);
-    dy:=@cast<f64>(raster.top)-@cast<f64>(self.top);
+  fn matches(self: &Self, edges: &[Edge], width: usize, height: usize, evenOdd: bool, binary: bool) -> bool {
+    if (self.width!=width || self.height!=height || self.evenOdd!=evenOdd || self.binary!=binary ||
+        self.edges.len()!=edges.len) return false;
     old:=self.edges.asSlice();
     for (i: usize=0;i<edges.len;i++) {
-      if (old[i].a.x+dx!=edges[i].a.x || old[i].a.y+dy!=edges[i].a.y ||
-          old[i].b.x+dx!=edges[i].b.x || old[i].b.y+dy!=edges[i].b.y) return false;
+      if (old[i].a.x!=edges[i].a.x || old[i].a.y!=edges[i].a.y ||
+          old[i].b.x!=edges[i].b.x || old[i].b.y!=edges[i].b.y) return false;
     }
     return true;
   }
@@ -34,7 +33,6 @@ impl Mask {
 pub owned struct CoverageCache {
   a: AllocRef,
   masks: Vec<Mask>,
-  raster: CoverageRaster,
   next: usize,
   used: usize,
   pub limit: usize,
@@ -44,31 +42,24 @@ pub owned struct CoverageCache {
 
 impl CoverageCache {
   pub fn make(a: AllocRef) -> Self {
-    return {.a=a,.masks=Vec<Mask>.new(a),.raster=CoverageRaster.make(a),.limit=16777216};
+    return {.a=a,.masks=Vec<Mask>.new(a),.limit=16777216};
   }
 
   pub fn begin(self: &mut Self) { self.next=0; self.used=0; }
   pub fn finish(self: &mut Self) { self.masks.truncate(self.next); }
 
-  fn prepare(self: &mut Self, edges: &[Edge], evenOdd: bool, binary: bool) -> Result<bool,AllocError> {
+  fn prepare(self: &mut Self, edges: &[Edge], width: usize, height: usize, evenOdd: bool, binary: bool) -> Result<bool,AllocError> {
     index:=self.next;
     self.next++;
-    if (index<self.masks.len() && self.masks.asSlice()[index].matches(&self.raster,edges,evenOdd,binary)) {
+    if (index<self.masks.len() && self.masks.asSlice()[index].matches(edges,width,height,evenOdd,binary)) {
       self.hits++;
       return .Ok(true);
     }
     self.misses++;
-    r:=&mut self.raster;
-    mask: Mask={.edges=Vec<Edge>.new(self.a),.bytes=Vec<u8>.new(self.a),.left=r.left,.top=r.top,
-      .width=r.right-r.left,.height=r.bottom-r.top,.evenOdd=evenOdd,.binary=binary};
+    mask: Mask={.edges=Vec<Edge>.new(self.a),.raster=Raster.make(self.a,width,height),
+      .width=width,.height=height,.evenOdd=evenOdd,.binary=binary};
     try mask.edges.pushSlice(edges);
-    try mask.bytes.reserveExact(mask.width*mask.height);
-    for (y:=r.top;y<r.bottom;y++) {
-      if (binary) {
-        if (!r.scanBinary(edges,evenOdd,y)) return .Ok(false);
-      } else if (!r.scan(edges,evenOdd,y)) return .Ok(false);
-      try mask.bytes.pushSlice(r.alpha());
-    }
+    if (!mask.raster.cover(edges,evenOdd,binary)) return .Ok(false);
     if (index==self.masks.len()) { try self.masks.push(mask); }
     else self.masks.asMutSlice()[index]=mask;
     return .Ok(true);
@@ -76,56 +67,15 @@ impl CoverageCache {
 
   pub fn paint(self: &mut Self,pixels: &mut [u32],width: usize,height: usize,
       edges: &[Edge],brush: &Brush,evenOdd: bool,binary: bool) -> bool {
-    if (!self.raster.begin(width,height,edges)) return false;
-    if (self.raster.bottom==0) return true;
-    left:=self.raster.left;
-    top:=self.raster.top;
-    cost:=(self.raster.right-left)*(self.raster.bottom-top)+32*edges.len+128;
+    if (width==0 || height==0 || height>pixels.len/width) return false;
+    cost:=64*edges.len+128;
     if (cost>self.limit-self.used) {
       self.misses++;
       if (binary) return paintBinary(self.a,pixels,width,height,edges,brush,evenOdd);
       return paintBrush(self.a,pixels,width,height,edges,brush,evenOdd);
     }
     self.used+=cost;
-    if (!match self.prepare(edges,evenOdd,binary) { .Ok(ok)=>ok,.Err(_)=>false }) return false;
-    mask:=&self.masks.asSlice()[self.next-1];
-    alpha:=mask.bytes.asSlice();
-    if (brush.count!=0 && !brush.projective) {
-      // Gradients step along the original renderer's band spans.
-      zero:=match Vec<u8>.zeroed(self.a,mask.width) { .Ok(v)=>v,.Err(_)=>{ return false; } };
-      starts:=match Vec<usize>.zeroed(self.a,mask.width) { .Ok(v)=>v,.Err(_)=>{ return false; } };
-      for (bandTop:=top-top%4;bandTop<top+mask.height;bandTop+=4) {
-        rows:=height-bandTop<4 ? height-bandTop : 4;
-        views: [4]&[u8]={};
-        for (r: usize=0;r<rows;r++) {
-          y:=bandTop+r;
-          views[r]=y>=top && y<top+mask.height ? alpha[(y-top)*mask.width..(y-top+1)*mask.width] : zero.asSlice();
-        }
-        spanStarts(views[..rows],left,starts.asMutSlice());
-        for (r: usize=0;r<rows;r++) {
-          y:=bandTop+r;
-          if (y<top || y>=top+mask.height) continue;
-          base:=y*width+left;
-          for (x: usize=0;x<mask.width;x++) {
-            a:=alpha[(y-top)*mask.width+x];
-            if (a==0) continue;
-            source:=sampleInSpan(brush,left+x,y,starts.asSlice()[x]);
-            pixels[base+x]=color.over(color.opacity(source,a),pixels[base+x]);
-          }
-        }
-      }
-      return true;
-    }
-    for (y: usize=0;y<mask.height;y++) {
-      base:=(top+y)*width+left;
-      for (x: usize=0;x<mask.width;x++) {
-        a:=alpha[y*mask.width+x];
-        if (a==0) continue;
-        source:=brush.count==0 ? brush.solid : sample(brush,left+x,top+y);
-        if (a==255 && (source&255)==255) pixels[base+x]=source;
-        else pixels[base+x]=color.over(color.opacity(source,a),pixels[base+x]);
-      }
-    }
-    return true;
+    if (!match self.prepare(edges,width,height,evenOdd,binary) { .Ok(ok)=>ok,.Err(_)=>false }) return false;
+    return self.masks.asSlice()[self.next-1].raster.paint(pixels[..width*height],width,brush);
   }
 }

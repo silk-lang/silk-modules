@@ -2,7 +2,7 @@ import svg.pattern_tiles as tiles
 import svg.selector_tree as selectorTree
 import css.attributes as selectorAttributes
 import svg.used_patterns as patterns
-import graphics.projective { Homography }
+import graphics.projective { Homography, HalfPlane }
 import graphics.transforms as matrix
 import svg.used_viewports as viewports
 pub import svg.host { Host }
@@ -22,6 +22,7 @@ import svg.resources { Policy, ResourceError, Resolver, ProcessingMode }
 import svg.url { Url }
 import svg.animation { Edit, sampleTags }
 import svg.mesh
+import svg.vector
 import svg.projection
 import svg.linear
 import svg.vector_effects as effects
@@ -54,6 +55,7 @@ import fonts.parse { Font }
 import svg.text as typography
 import svg.text_xml { Text, PaintSpan }
 import svg.images
+import graphics.paint_image { ImagePattern, SAMPLE_NEAREST, SAMPLE_BILINEAR, EXTEND_CLAMP }
 // SVG static document rendering and public geometry entry points.
 import svg.filters as filters { ImageProvider }
 import svg.rule_index { RuleIndex }
@@ -67,6 +69,7 @@ import svg.gradient
 import svg.image_sampling as imageSampling
 import std.math { ceil, floor }
 pub import svg.dash { dash }
+import svg.dash as dashing
 pub import svg.path { Segment, Kind, ParsedPath, parsePath, points }
 pub import svg.shapes { viewBox, aspectRatio, AspectRatio, viewport, transform, rectangle, ellipse }
 pub import svg.numeric { number }
@@ -80,6 +83,7 @@ pub import svg.raster { paint, paintBrush }
 import svg.path { append, segment }
 import graphics.geometry as g { Transform }
 import graphics.math as m
+import std.num { f64IsFinite }
 import graphics.color
 import css { Element, Cascade, Entry, Origin, Priority }
 import css.scan
@@ -139,7 +143,49 @@ struct Context<'a> {
   units: style.Units,
   // Root CSS pixels to device pixels: the host of screen vector effects.
   screen: Transform,
+  // Device-space half-planes of the enclosing viewport clips, outermost
+  // first, as ProjectionClip chains select them in raster/cpu.silk.
+  planes: [32]HalfPlane,
+  planeCount: usize,
 };
+
+// mapping.silk clipRectangle: the half-planes that keep the device image
+// of rectangle under mapping, on the axes that clip.
+fn clipRectangle(ctx: &mut Context, mapping: Transform, r: g.Rect, clipX: bool, clipY: bool) -> bool {
+  inverse := match Homography.fromAffine(mapping).inverse() { .Some(v) => v, .None => { return false; } };
+  planes: [5]HalfPlane = {
+    HalfPlane { inverse.wx, inverse.wy, inverse.ww },
+    HalfPlane { inverse.xx - r.xMin * inverse.wx, inverse.xy - r.xMin * inverse.wy, inverse.xw - r.xMin * inverse.ww },
+    HalfPlane { r.xMax * inverse.wx - inverse.xx, r.xMax * inverse.wy - inverse.xy, r.xMax * inverse.ww - inverse.xw },
+    HalfPlane { inverse.yx - r.yMin * inverse.wx, inverse.yy - r.yMin * inverse.wy, inverse.yw - r.yMin * inverse.ww },
+    HalfPlane { r.yMax * inverse.wx - inverse.yx, r.yMax * inverse.wy - inverse.yy, r.yMax * inverse.ww - inverse.yw },
+  };
+  first: usize = inverse.wx == 0.0 && inverse.wy == 0.0 && inverse.ww > 0.0 ? 1 : 0;
+  for (i := first; i < 5; i++) {
+    if ((i > 0 && i < 3 && !clipX) || (i >= 3 && !clipY)) continue;
+    p := planes[i];
+    if (!f64IsFinite(p.x) || !f64IsFinite(p.y) || !f64IsFinite(p.w) || ctx.planeCount >= 32) return false;
+    ctx.planes[ctx.planeCount] = p;
+    ctx.planeCount++;
+  }
+  return true;
+}
+
+// Re-express the viewport planes for a surface whose points map to the
+// device by fromSurface, as ClipPlanes.select does under a placement.
+fn reframePlanes(ctx: &mut Context, fromSurface: Transform) {
+  f := fromSurface;
+  for (i: usize = 0; i < ctx.planeCount; i++) {
+    p := ctx.planes[i];
+    ctx.planes[i] = HalfPlane { p.x*f.xx + p.y*f.yx, p.x*f.xy + p.y*f.yy, p.x*f.dx + p.y*f.dy + p.w };
+  }
+}
+
+// The planes in the order ClipPlanes.select lists them: innermost first.
+fn activePlanes(ctx: &Context, out: &mut [32]HalfPlane) -> usize {
+  for (i: usize = 0; i < ctx.planeCount; i++) out[i] = ctx.planes[ctx.planeCount-1-i];
+  return ctx.planeCount;
+}
 
 // Record that a write may have changed pixels of the current layer in r.
 fn touch(ctx: &Context, r: Region) {
@@ -514,6 +560,7 @@ fn pattern(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, vertic
   child := *ctx;
   child.width = @cast<usize>(pw);
   child.height = @cast<usize>(ph);
+  child.planeCount = 0;
   child.resource = content;
   child.activePatterns[child.imageDepth] = index;
   child.imageDepth++;
@@ -574,6 +621,45 @@ fn outline(ctx: &Context, edges: &mut Vec<Edge>, points: &[Vertex], t: Transform
     .Some(v) => v, .None => { return false; },
   };
   return strokeEdges(edges,dashed ? parts.asSlice() : points,t,s.stroke,tolerance);
+}
+
+// The stroke of path under t as device edges through the vector stroker.
+// A pathLength of zero keeps calibrated dashing of the flattened vertices.
+fn strokeOutline(ctx: &Context, edges: &mut Vec<Edge>, path: &[Segment], t: Transform, s: &Style) -> bool {
+  edges.clear();
+  host: Option<Transform> = .None;
+  space: Option<Transform> = .None;
+  if (s.nonScaling) {
+    resourceHost := ctx.resource != 0 && eq(ctx.tags[ctx.resource].name,"pattern");
+    h := s.viewportStroke || resourceHost ? ctx.strokeHost : ctx.screen;
+    inverse := match g.inverse(h) { .Some(v) => v, .None => { return true; } };
+    host = .Some(h);
+    space = .Some(g.multiply(inverse,t));
+  }
+  style: vector.StrokeStyle = {};
+  style.stroke = s.stroke;
+  if (s.dash.len > 0) {
+    extent := -1.0;
+    if (s.authorLength >= 0) {
+      extent = match vector.centerlineLength(ctx.alloc,path,space) { .Some(v) => v, .None => { return false; } };
+    }
+    units := s.units.context();
+    used := match dashing.usedDash(s.dash,s.offset,s.offsetText,ctx.diagonal,s.authorLength,extent,&units,style.dashes[..]) {
+      .Some(v) => v, .None => { return false; },
+    };
+    style.dashCount = used.count;
+    style.dashOffset = used.offset;
+  }
+  planes: [32]HalfPlane = {};
+  n := activePlanes(ctx,&mut planes);
+  return vector.strokeEdgesIn(ctx.alloc,path,t,host,&style,ctx.width,ctx.height,planes[..n],edges);
+}
+
+// The fill of path under t as device edges, inside the viewport planes.
+fn fillOutline(ctx: &Context, edges: &mut Vec<Edge>, path: &[Segment], t: Transform) -> bool {
+  planes: [32]HalfPlane = {};
+  n := activePlanes(ctx,&mut planes);
+  return vector.fillEdgesIn(ctx.alloc,path,t,ctx.width,ctx.height,planes[..n],edges);
 }
 
 fn drawBounded(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform, s: Style, budget: &mut usize, cells: &[Vertex]) -> bool;
@@ -641,6 +727,14 @@ fn drawMarkers(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform
     // Clip to the transformed marker viewport. Reuse a pair of small
     // buffers instead of allocating full-frame surfaces for every join.
     area := g.rectAt(0.0,0.0,placement.width,placement.height);
+    if (!local.plane.active) {
+      // Silk clips marker content by the viewport's half-planes and
+      // flattens it straight onto the canvas.
+      if (placement.width <= 0.0 || placement.height <= 0.0) continue;
+      if (!clipRectangle(&mut local,placement.frame,area,true,true)) continue;
+      if (!element(&local,pixels,index,placement.content,inherited,ancestry,0,budget)) return false;
+      continue;
+    }
     region := match g.mapRect(placement.frame,area) { .Some(v) => v, .None => { continue; } };
     x := m.max(0.0,floor(region.xMin));
     y := m.max(0.0,floor(region.yMin));
@@ -653,6 +747,7 @@ fn drawMarkers(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform
     if (!ensure(&mut surface,count) || !ensure(&mut mask,count)) return false;
     for (j: usize = 0; j < count; j++) { surface.asMutSlice()[j] = 0; mask.asMutSlice()[j] = 0; }
     shift := g.translate(-x,-y);
+    reframePlanes(&mut local,g.translate(x,y));
     local.contextFrame = g.multiply(shift,t);
     if (!fillViewport(&local,mask.asMutSlice(),area,g.multiply(shift,placement.frame))) return false;
     if (!element(&local,surface.asMutSlice(),index,g.multiply(shift,placement.content),inherited,ancestry,0,budget)) return false;
@@ -736,7 +831,9 @@ fn drawBounded(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform
   if (ctx.plane.active && !gradient.project(&mut brush, &plane)) return false;
   fillPattern := s.fill.id.len == 0 ? 0 : tiled(ctx,s.fill.id);
   if (fillPattern != 0 || brush.count > 0 || (brush.solid & 255) != 0) {
-    if (!fillEdges(&mut edges, drawn, t)) return false;
+    if (ctx.plane.active) {
+      if (!fillEdges(&mut edges, drawn, t)) return false;
+    } else if (!fillOutline(ctx, &mut edges, path, t)) return false;
     if (fillPattern != 0) {
       if (!pattern(ctx, pixels, fillPattern, fillFrame, fillBox, edges.asSlice(), s.evenOdd, s.fillAlpha, budget,.None,{})) return false;
     } else if (s.binary) {
@@ -753,7 +850,9 @@ fn drawBounded(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform
   if (ctx.plane.active && !gradient.project(&mut brush, &plane)) return false;
   linePattern := s.line.id.len == 0 ? 0 : tiled(ctx,s.line.id);
   if ((linePattern != 0 || brush.count > 0 || (brush.solid & 255) != 0) && s.stroke.width > 0.0) {
-    if (!outline(ctx,&mut edges,drawn,t,&s,tolerance)) return false;
+    if (ctx.plane.active) {
+      if (!outline(ctx,&mut edges,drawn,t,&s,tolerance)) return false;
+    } else if (!strokeOutline(ctx,&mut edges,path,t,&s)) return false;
     if (linePattern != 0) {
       if (!pattern(ctx, pixels, linePattern, lineFrame, lineBox, edges.asSlice(), false, s.lineAlpha, budget,.None,{})) return false;
     } else if (s.binary) {
@@ -863,12 +962,10 @@ fn clipJoin(tree: &mut ClipTree, left: usize, right: usize) -> Option<usize> {
   return tree.either(left,right);
 }
 
-fn clipEdges(tree: &mut ClipTree, path: &[Segment], t: Transform, evenOdd: bool, a: AllocRef) -> Option<usize> {
-  scale := g.maxScale(t);
-  if (path.len == 0 || scale == 0) return tree.empty();
-  vertices := Vec<Vertex>.new(a);
-  edges := Vec<Edge>.new(a);
-  if (!flatten(path,0.125/scale,&mut vertices) || !fillEdges(&mut edges,vertices.asSlice(),t)) return .None;
+fn clipEdges(ctx: &Context, tree: &mut ClipTree, path: &[Segment], t: Transform, evenOdd: bool) -> Option<usize> {
+  if (path.len == 0) return tree.empty();
+  edges := Vec<Edge>.new(ctx.alloc);
+  if (!vector.fillEdges(ctx.alloc,path,t,ctx.width,ctx.height,&mut edges)) return .None;
   return tree.shape(edges.asSlice(),evenOdd);
 }
 
@@ -899,7 +996,7 @@ fn clipText(ctx: &Context, tree: &mut ClipTree, index: usize, t: Transform, s: S
       }
       if (!typography.glyphGeometry(ctx.alloc,ctx.fonts,doc.spans.asSlice(),&result,v,&mut path)) return .None;
     }
-    leaf := match clipEdges(tree,path.asSlice(),t,paint.style.clipEvenOdd,ctx.alloc) { .Some(v) => v, .None => { return .None; } };
+    leaf := match clipEdges(ctx,tree,path.asSlice(),t,paint.style.clipEvenOdd) { .Some(v) => v, .None => { return .None; } };
     out = match clipJoin(tree,out,leaf) { .Some(v) => v, .None => { return .None; } };
   }
   return .Some(out);
@@ -931,7 +1028,7 @@ fn clipChild(ctx: &Context, tree: &mut ClipTree, index: usize, parent: Transform
     if (s.visible) {
       path := Vec<Segment>.new(ctx.alloc);
       if (!geometry(ctx,tag,s.pathData,.Some(&s),&mut path)) return .None;
-      result = match clipEdges(tree,path.asSlice(),t,s.clipEvenOdd,ctx.alloc) { .Some(v) => v, .None => { return .None; } };
+      result = match clipEdges(ctx,tree,path.asSlice(),t,s.clipEvenOdd) { .Some(v) => v, .None => { return .None; } };
     }
   } else if (eq(name,"text")) {
     result = match clipText(ctx,tree,index,t,s,ancestry,depth) { .Some(v) => v, .None => { return .None; } };
@@ -1077,6 +1174,7 @@ fn maskSource(ctx: &Context, space: Space, s: &Style, index: usize, source: str,
   child := *ctx;
   child.width = @cast<usize>(w);
   child.height = @cast<usize>(h);
+  child.planeCount = 0;
   area: Space = {@cast<usize>(w),@cast<usize>(h),w,h,g.identity(),g.rectAt(0,0,w,h)};
   if (!embedded(&child,attrs.asStr(),area,*s,.Some(area.box),image.asMutSlice(),budget)) return false;
   return mask_image.paint(space,s,mode,&tile,source,@cast<usize>(w),@cast<usize>(h),image.asSlice(),pixels);
@@ -1181,6 +1279,14 @@ fn nested(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, s:
   bounded := match view.clip {
     .Some(v) => v, .None => { return element(&local,pixels,index,t,s,ancestry,depth,budget); },
   };
+  // The viewport clips its content geometrically, as the original's
+  // half-plane chains do, on the axes that clip.
+  if (!local.plane.active) {
+    region := bounded.rectangle;
+    if ((bounded.x && region.xMax <= region.xMin) || (bounded.y && region.yMax <= region.yMin)) return true;
+    if (!clipRectangle(&mut local,before,region,bounded.x,bounded.y)) return false;
+    return element(&local,pixels,index,t,s,ancestry,depth,budget);
+  }
   region := bounded.rectangle;
   if (!bounded.x || !bounded.y) {
     inv := match g.inverse(before) { .Some(v) => v, .None => { return true; } };
@@ -2179,6 +2285,7 @@ fn filterSurface(ctx: &Context, childCtx: &Context, layer: &mut [u32], backdrop:
   surfCtx := *childCtx;
   surfCtx.width = sw;
   surfCtx.height = sh;
+  match g.inverse(toSurface) { .Some(v) => reframePlanes(&mut surfCtx,v), .None => { surfCtx.planeCount = 0; } };
   surfCtx.strokeHost = g.multiply(toSurface,childCtx.strokeHost);
   surfCtx.contextFrame = g.multiply(toSurface,childCtx.contextFrame);
   // The surface is not the size of the canvas, so its extent is not
@@ -2211,39 +2318,24 @@ fn filterSurface(ctx: &Context, childCtx: &Context, layer: &mut [u32], backdrop:
   if (!filters.applyAt(ctx.alloc,ctx.tags,ctx.sheets,space,s,index,surface.asMutSlice(),copy.asSlice(),Option<Region>.None,&mut provider,
     pool,&mut surfaceExtent)) return .Some(false);
   *budget = provider.budget;
-  result := surface.asSlice();
-  if (axis) {
-    for (j: usize = 0; j < sh; j++) {
-      y := y0+@cast<f64>(j);
-      if (y < 0.0 || y >= h) continue;
-      for (i: usize = 0; i < sw; i++) {
-        x := x0+@cast<f64>(i);
-        if (x < 0.0 || x >= w) continue;
-        layer[@cast<usize>(y)*ctx.width+@cast<usize>(x)] = result[j*sw+i];
-      }
-    }
-    placed := intersect(around(x0,y0,x1,y1,ctx.width,ctx.height),whole(ctx.width,ctx.height));
-    if (!consistent(ctx,layer.len)) placed = whole(ctx.width,ctx.height);
-    *drawn = merge(*drawn,placed);
-    return .Some(true);
-  }
+  // cpu.silk BeginFilter: fill the surface rectangle mapped by its output
+  // placement, inside the viewport planes, with the result sampled nearest
+  // on axis-aligned surfaces and bilinearly otherwise.
   output := g.multiply(t,match g.inverse(local) { .Some(v) => v, .None => { return .Some(true); } });
-  coverage := match Vec<u32>.zeroed(ctx.alloc,layer.len) { .Ok(v) => v, .Err(_) => { return .Some(false); } };
+  rect := Vec<Segment>.new(ctx.alloc);
+  if (!rectangle(0.0,0.0,@cast<f64>(sw),@cast<f64>(sh),0.0,0.0,&mut rect)) return .Some(false);
+  planes: [32]HalfPlane = {};
+  count := activePlanes(ctx,&mut planes);
+  edges := Vec<Edge>.new(ctx.alloc);
+  if (!vector.fillEdgesIn(ctx.alloc,rect.asSlice(),output,ctx.width,ctx.height,planes[..count],&mut edges)) return .Some(false);
+  if (edges.len() == 0) return .Some(true);
+  shader := ImagePattern.make(surface.asSlice(),@cast<u32>(sw),output,axis ? SAMPLE_NEAREST : SAMPLE_BILINEAR,EXTEND_CLAMP);
+  if (!shader.isPaintable()) return .Some(true);
+  if (!vector.paintShader(ctx.alloc,layer,ctx.width,ctx.height,edges.asSlice(),false,&shader,255)) return .Some(false);
   covered := none();
   coverCtx := *ctx;
   coverCtx.dirty = @cast<*Region>(&mut covered);
-  if (!fillViewport(&coverCtx,coverage.asMutSlice(),g.rectAt(0.0,0.0,@cast<f64>(sw),@cast<f64>(sh)),output)) return .Some(false);
-  back := toSurface;
-  cover := coverage.asSlice();
-  for (i: usize = 0; i < layer.len; i++) {
-    a := cover[i] & 255;
-    if (a == 0) continue;
-    p := g.mapPoint(back,g.point(@cast<f64>(i%ctx.width)+0.5,@cast<f64>(i/ctx.width)+0.5));
-    // Clamp to the edge texels, as images.sample reads past the last column otherwise.
-    u := m.min(m.max(p.x,0.0),@cast<f64>(sw)-0.5);
-    v := m.min(m.max(p.y,0.0),@cast<f64>(sh)-0.5);
-    layer[i] = color.opacity(images.sample(result,sw,sh,u,v,false),@cast<u8>(a));
-  }
+  touchEdges(&coverCtx,edges.asSlice());
   *drawn = merge(*drawn,consistent(ctx,layer.len) ? covered : whole(ctx.width,ctx.height));
   return .Some(true);
 }
@@ -2465,8 +2557,8 @@ fn recordPath(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segmen
     draw := s.visible && (tile != 0 || brush.count > 0 || (brush.solid&255) != 0);
     if (!draw && !target) continue;
     if (line) {
-      if (!outline(ctx,&mut edges,points,t,&s,tolerance)) return false;
-    } else if (!fillEdges(&mut edges,points,t)) return false;
+      if (!strokeOutline(ctx,&mut edges,path,t,&s)) return false;
+    } else if (!fillOutline(ctx,&mut edges,path,t)) return false;
     even := !line && s.evenOdd;
     retained := tile != 0 && eq(ctx.tags[tile].name,"pattern");
     if (target && (!draw || (tile != 0 && !retained)) && !out.target(cmd,edges.asSlice(),even)) return false;
@@ -2528,14 +2620,13 @@ fn recordText(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usize, 
     if (!contents(ctx,surface.asMutSlice(),index,t,s,ancestry,depth,budget)) return false;
     return out.image(cmd,surface,true);
   }
-  i: usize = 0;
-  while (i < glyphs.len) {
+  // Each span is one path, painted in element order, as paintText does.
+  for (id: usize = 0; id < doc.paint.len(); id++) {
     path.clear();
-    id := glyphs[i].span;
     paint := doc.paint.asSlice()[id];
-    while (i < glyphs.len && glyphs[i].span == id) {
-      glyph := glyphs[i++];
-      if (!paint.style.visible || glyph.hidden) continue;
+    for (i: usize = 0; i < glyphs.len; i++) {
+      glyph := glyphs[i];
+      if (glyph.span != id || !paint.style.visible || glyph.hidden) continue;
       if (glyph.custom) {
         frame := typography.glyphTransform(&doc.spans.asSlice()[id],glyph);
         if (!legacy.geometry(ctx.alloc,ctx.tags,glyph.glyph,glyph.customScale,frame,&mut path)) return false;
