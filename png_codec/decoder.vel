@@ -4,7 +4,455 @@ import std.compress as compression
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import rgba_image { Image, premultiply }
-import std.encoding.endian { readU16Be, readU32Be }
+import std.encoding.endian { readU16Be, readU32Be, readU64Le }
+
+// The PNG zlib decoder. One-shot zlib (RFC 1950/1951) decoding, CRC-32 and Adler-32 for PNG streams.
+// The acceptance rules are those of std.compress.inflateZlib. The decoder
+// keeps 56 or more bits in a 64-bit reservoir, resolves codes of up to eleven
+// bits with one table load and copies matches eight bytes at a time. The
+// caller's output is also the history window. Discard it on failure.
+// It lives in this file because a package cannot import its own modules
+// by a qualified name that also resolves from the workspace root.
+const ZFAST: u32 = 11;
+const ZFAST_SIZE: usize = 2048;
+const ZDIST: u32 = 8;
+const ZDIST_SIZE: usize = 256;
+
+// Table entries hold a value in the high half, an operation in bits 8 to 15
+// and the code length in the low byte. ZBASE entries add the count of extra
+// bits to the operation.
+const ZLITERAL: u32 = 0;
+const ZBASE: u32 = 0x10;
+const ZEND: u32 = 0x40;
+const ZLONG: u32 = 0x20;
+const ZINVALID: u32 = 0x80;
+
+struct ZTree {
+  counts: [16]u32,
+  symbols: [288]u16,
+  maximum: usize,
+};
+
+// Canonical tables by code length, preserving symbol order within each
+// length. Rejects oversubscription and illegal incomplete alphabets.
+fn zBuild(tree: &mut ZTree, lengths: &[u8], single: bool, empty: bool) -> bool {
+  if (lengths.len > 288) return false;
+  tree.maximum = 0;
+  for (i: usize = 0; i < 16; i++) tree.counts[i] = 0;
+  for (i: usize = 0; i < lengths.len; i++) {
+    n := @cast<usize>(lengths[i]);
+    if (n > 15) return false;
+    tree.counts[n] += 1;
+    if (n > tree.maximum) tree.maximum = n;
+  }
+  if (tree.maximum == 0) return empty;
+  left: u32 = 1;
+  offset: [16]u32 = {};
+  for (i: usize = 1; i < 16; i++) {
+    left *= 2;
+    if (tree.counts[i] > left) return false;
+    left -= tree.counts[i];
+    if (i < 15) offset[i + 1] = offset[i] + tree.counts[i];
+  }
+  if (left != 0 && (!single || tree.maximum != 1)) return false;
+  for (i: usize = 0; i < lengths.len; i++) {
+    n := @cast<usize>(lengths[i]);
+    if (n == 0) continue;
+    tree.symbols[offset[n]] = @cast<u16>(i);
+    offset[n] += 1;
+  }
+  return true;
+}
+
+fn zLiteralEntry(symbol: u32) -> u32 {
+  if (symbol < 256) return (symbol << 16) | (ZLITERAL << 8);
+  if (symbol == 256) return ZEND << 8;
+  if (symbol > 285) return ZINVALID << 8;
+  code := symbol - 257;
+  if (code < 8) return ((code + 3) << 16) | (ZBASE << 8);
+  if (code == 28) return (258u32 << 16) | (ZBASE << 8);
+  extra := (code >> 2) - 1;
+  return ((((4 + (code & 3)) << extra) + 3) << 16) | ((ZBASE | extra) << 8);
+}
+
+fn zDistanceEntry(symbol: u32) -> u32 {
+  if (symbol > 29) return ZINVALID << 8;
+  if (symbol < 4) return ((symbol + 1) << 16) | (ZBASE << 8);
+  extra := (symbol >> 1) - 1;
+  return ((((2 + (symbol & 1)) << extra) + 1) << 16) | ((ZBASE | extra) << 8);
+}
+
+// Replicate every code of at most `width` bits across its suffixes. Longer
+// codes mark their prefix ZLONG. Unused patterns of an incomplete alphabet
+// stay ZINVALID.
+fn zFill(tree: &ZTree, table: &mut [u32], width: u32, distances: bool) {
+  for (k: usize = 0; k < table.len; k++) table[k] = ZINVALID << 8;
+  code: u32 = 0;
+  index: u32 = 0;
+  for (bits: u32 = 1; bits <= 15; bits++) {
+    code <<= 1;
+    count := tree.counts[bits];
+    for (j: u32 = 0; j < count; j++) {
+      x := code + j;
+      x = ((x & 0x5555u32) << 1) | ((x >> 1) & 0x5555u32);
+      x = ((x & 0x3333u32) << 2) | ((x >> 2) & 0x3333u32);
+      x = ((x & 0x0f0fu32) << 4) | ((x >> 4) & 0x0f0fu32);
+      x = ((x & 0x00ffu32) << 8) | (x >> 8);
+      reversed := x >> (16 - bits);
+      if (bits > width) {
+        table[reversed & (@cast<u32>(table.len) - 1)] = ZLONG << 8;
+        continue;
+      }
+      symbol := @cast<u32>(tree.symbols[index + j]);
+      entry := (distances ? zDistanceEntry(symbol) : zLiteralEntry(symbol)) | bits;
+      for (k := reversed; k < table.len; k += 1u32 << bits) table[k] = entry;
+    }
+    index += count;
+    code += count;
+  }
+}
+
+// Bit-serial canonical zDecode from the reservoir, for codes longer than the
+// table width and for the code length alphabet. Zero means no code matched.
+[[gnu::noinline]]
+fn zSearch(tree: &ZTree, buffer: u64) -> u32 {
+  first: u32 = 0;
+  index: u32 = 0;
+  code: u32 = 0;
+  for (n: usize = 1; n <= tree.maximum; n++) {
+    code = (code << 1) | @cast<u32>((buffer >> (n - 1)) & 1);
+    count := tree.counts[n];
+    if (code >= first && code - first < count) {
+      return (@cast<u32>(tree.symbols[index + code - first]) << 8) | @cast<u32>(n);
+    }
+    first = (first + count) << 1;
+    index += count;
+  }
+  return 0;
+}
+
+struct ZStream<'a> {
+  input: &'a [u8],
+  at: usize,
+  buffer: u64,
+  count: u32,
+};
+
+impl<'a> ZStream<'a> {
+  [[gnu::always_inline]]
+  fn refill(self: &mut Self) {
+    if (self.input.len - self.at >= 8) {
+      // Bits above `count` are a prefix of the bytes that follow, so loading
+      // them again is harmless.
+      self.buffer |= readU64Le(self.input, self.at) << @cast<u64>(self.count);
+      self.at += @cast<usize>((63 - self.count) >> 3);
+      self.count |= 56;
+      return;
+    }
+    while (self.count <= 56 && self.at < self.input.len) {
+      self.buffer |= @cast<u64>(self.input[self.at]) << @cast<u64>(self.count);
+      self.at += 1;
+      self.count += 8;
+    }
+  }
+
+  // At most 16 bits. None once the input is exhausted.
+  fn take(self: &mut Self, bits: u32) -> Option<u32> {
+    self.refill();
+    if (bits > self.count) return .None;
+    value := @cast<u32>(self.buffer & ((1u64 << @cast<u64>(bits)) - 1));
+    self.buffer >>= @cast<u64>(bits);
+    self.count -= bits;
+    return .Some(value);
+  }
+
+  // Drop the bits before the next byte boundary and return whole unread
+  // bytes to the input.
+  fn align(self: &mut Self) {
+    self.at -= @cast<usize>(self.count >> 3);
+    self.buffer = 0;
+    self.count = 0;
+  }
+}
+
+struct ZTables {
+  literals: ZTree,
+  distances: ZTree,
+  fast: [2048]u32,
+  near: [256]u32,
+};
+
+fn zFixed(t: &mut ZTables) -> bool {
+  lengths: [320]u8 = {};
+  for (i: usize = 0; i < 320; i++) {
+    if (i < 144) lengths[i] = 8;
+    else if (i < 256) lengths[i] = 9;
+    else if (i < 280) lengths[i] = 7;
+    else if (i < 288) lengths[i] = 8;
+    else lengths[i] = 5;
+  }
+  return zBuild(&mut t.literals, lengths[..288], false, false) && zBuild(&mut t.distances, lengths[288..], false, false);
+}
+
+fn zDynamic(s: &mut ZStream, t: &mut ZTables) -> bool {
+  nl := match s.take(5) { .Some(v) => @cast<usize>(v) + 257, .None => { return false; } };
+  nd := match s.take(5) { .Some(v) => @cast<usize>(v) + 1, .None => { return false; } };
+  nc := match s.take(4) { .Some(v) => @cast<usize>(v) + 4, .None => { return false; } };
+  if (nl > 286) return false;
+  order: [19]u8 = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+  codeLengths: [19]u8 = {};
+  for (i: usize = 0; i < nc; i++) {
+    codeLengths[order[i]] = match s.take(3) { .Some(v) => @cast<u8>(v), .None => { return false; } };
+  }
+  codes: ZTree = {};
+  if (!zBuild(&mut codes, codeLengths[..], false, false)) return false;
+  lengths: [320]u8 = {};
+  i: usize = 0;
+  while (i < nl + nd) {
+    s.refill();
+    found := zSearch(&codes, s.buffer);
+    used := found & 255;
+    if (found == 0 || used > s.count) return false;
+    s.buffer >>= @cast<u64>(used);
+    s.count -= used;
+    code := found >> 8;
+    repeat: usize = 1;
+    length: u8 = 0;
+    if (code < 16) length = @cast<u8>(code);
+    else if (code == 16) {
+      if (i == 0) return false;
+      length = lengths[i - 1];
+      repeat = 3 + match s.take(2) { .Some(v) => @cast<usize>(v), .None => { return false; } };
+    } else if (code == 17) {
+      repeat = 3 + match s.take(3) { .Some(v) => @cast<usize>(v), .None => { return false; } };
+    } else {
+      repeat = 11 + match s.take(7) { .Some(v) => @cast<usize>(v), .None => { return false; } };
+    }
+    if (repeat > nl + nd - i) return false;
+    for (j: usize = 0; j < repeat; j++) lengths[i + j] = length;
+    i += repeat;
+  }
+  return lengths[256] != 0 && zBuild(&mut t.literals, lengths[..nl], true, false)
+  && zBuild(&mut t.distances, lengths[nl..nl + nd], true, true);
+}
+
+// One Huffman block. Returns the new output length.
+fn zCompressed(s: &mut ZStream, t: &ZTables, output: &mut [u8], start: usize, window: usize) -> Option<usize> {
+  written := start;
+  while (true) {
+    s.refill();
+    entry := t.fast[@cast<usize>(s.buffer) & (ZFAST_SIZE - 1)];
+    // Up to three literals fit in one refill of 56 bits.
+    for (run: u32 = 0; run < 2 && ((entry >> 8) & 255) == ZLITERAL; run++) {
+      bits := entry & 255;
+      if (bits > s.count || written == output.len) return .None;
+      output[written] = @cast<u8>(entry >> 16);
+      written += 1;
+      s.buffer >>= @cast<u64>(bits);
+      s.count -= bits;
+      entry = t.fast[@cast<usize>(s.buffer) & (ZFAST_SIZE - 1)];
+    }
+    op := (entry >> 8) & 255;
+    if (op == ZLONG) {
+      found := zSearch(&t.literals, s.buffer);
+      if (found == 0) return .None;
+      entry = zLiteralEntry(found >> 8) | (found & 255);
+      op = (entry >> 8) & 255;
+    }
+    bits := entry & 255;
+    if (bits > s.count) return .None;
+    if (op == ZLITERAL) {
+      if (written == output.len) return .None;
+      output[written] = @cast<u8>(entry >> 16);
+      written += 1;
+      s.buffer >>= @cast<u64>(bits);
+      s.count -= bits;
+      continue;
+    }
+    if (op == ZEND) {
+      s.buffer >>= @cast<u64>(bits);
+      s.count -= bits;
+      return .Some(written);
+    }
+    if ((op & ZBASE) == 0) return .None;
+    s.buffer >>= @cast<u64>(bits);
+    s.count -= bits;
+    extra := op & 15;
+    if (extra > s.count) return .None;
+    count := @cast<usize>((entry >> 16) + @cast<u32>(s.buffer & ((1u64 << @cast<u64>(extra)) - 1)));
+    s.buffer >>= @cast<u64>(extra);
+    s.count -= extra;
+
+    s.refill();
+    entry = t.near[@cast<usize>(s.buffer) & (ZDIST_SIZE - 1)];
+    op = (entry >> 8) & 255;
+    if (op == ZLONG) {
+      found := zSearch(&t.distances, s.buffer);
+      if (found == 0) return .None;
+      entry = zDistanceEntry(found >> 8) | (found & 255);
+      op = (entry >> 8) & 255;
+    }
+    bits = entry & 255;
+    if ((op & ZBASE) == 0 || bits > s.count) return .None;
+    s.buffer >>= @cast<u64>(bits);
+    s.count -= bits;
+    extra = op & 15;
+    if (extra > s.count) return .None;
+    distance := @cast<usize>((entry >> 16) + @cast<u32>(s.buffer & ((1u64 << @cast<u64>(extra)) - 1)));
+    s.buffer >>= @cast<u64>(extra);
+    s.count -= extra;
+    if (distance > window || distance > written || count > output.len - written) return .None;
+
+    end := written + count;
+    from := written - distance;
+    if (distance >= 8 && output.len - end >= 8) {
+      // Whole words may run past the match into space the next symbols
+      // overwrite. They never pass the end of the output.
+      unsafe {
+        base := output.ptr;
+        for (i: usize = 0; i < count; i += 8) {
+          _ := @memcpy(@cast<*void>(base + written + i), @cast<*const void>(base + from + i), 8);
+        }
+      }
+    } else if (distance == 1) {
+      value := output[from];
+      for (i := written; i < end; i++) output[i] = value;
+    } else {
+      // Forward copy deliberately permits overlap.
+      for (i: usize = 0; i < count; i++) output[written + i] = output[from + i];
+    }
+    written = end;
+  }
+  return .None;
+}
+
+fn zDecode(s: &mut ZStream, output: &mut [u8], window: usize) -> Option<usize> {
+  written: usize = 0;
+  tables: ZTables = {};
+  while (true) {
+    last := match s.take(1) { .Some(v) => v, .None => { return .None; } };
+    kind := match s.take(2) { .Some(v) => v, .None => { return .None; } };
+    if (kind == 3) return .None;
+    if (kind == 0) {
+      s.align();
+      if (s.input.len - s.at < 4) return .None;
+      count := @cast<usize>(s.input[s.at]) | (@cast<usize>(s.input[s.at + 1]) << 8);
+      inverse := @cast<usize>(s.input[s.at + 2]) | (@cast<usize>(s.input[s.at + 3]) << 8);
+      s.at += 4;
+      if ((count ^ inverse) != 65535 || count > output.len - written || count > s.input.len - s.at) return .None;
+      if (count != 0) {
+        unsafe { _ := @memcpy(@cast<*void>(output.ptr + written), @cast<*const void>(s.input.ptr + s.at), count); }
+      }
+      s.at += count;
+      written += count;
+    } else {
+      if (kind == 1) {
+        if (!zFixed(&mut tables)) return .None;
+      } else if (!zDynamic(s, &mut tables)) return .None;
+      zFill(&tables.literals, tables.fast[..], ZFAST, false);
+      zFill(&tables.distances, tables.near[..], ZDIST, true);
+      written = match zCompressed(s, &tables, output, written, window) {
+        .Some(n) => n, .None => { return .None; },
+      };
+    }
+    if (last == 1) {
+      s.align();
+      return .Some(written);
+    }
+  }
+  return .None;
+}
+
+// Sixteen bytes per step. The weighted sum advances `high` as if `low` had
+// been added after every byte.
+fn zAdler32(bytes: &[u8]) -> u32 {
+  low: u32 = 1;
+  high: u32 = 0;
+  i: usize = 0;
+  while (i < bytes.len) {
+    // At most 5552 additions keep both accumulators within 32 bits.
+    end := bytes.len;
+    if (end - i > 5552) end = i + 5552;
+    while (end - i >= 16) {
+      block := bytes[i..i + 16];
+      sum: u32 = 0;
+      weighted: u32 = 0;
+      for (k: usize = 0; k < 16; k++) {
+        value := @cast<u32>(block[k]);
+        sum += value;
+        weighted += value * @cast<u32>(16 - k);
+      }
+      high += low * 16 + weighted;
+      low += sum;
+      i += 16;
+    }
+    while (i < end) {
+      low += @cast<u32>(bytes[i]);
+      high += low;
+      i += 1;
+    }
+    low %= 65521;
+    high %= 65521;
+  }
+  return (high << 16) | low;
+}
+
+// Slicing-by-eight tables for the reflected polynomial 0xEDB88320.
+struct ZCrc { table: [2048]u32 };
+
+impl ZCrc {
+  fn make() -> Self {
+    c: Self = {};
+    for (i: u32 = 0; i < 256; i++) {
+      value := i;
+      for (k: u32 = 0; k < 8; k++) value = (value & 1) != 0 ? (value >> 1) ^ 0xedb88320u32 : value >> 1;
+      c.table[i] = value;
+    }
+    for (i: usize = 0; i < 256; i++) {
+      for (k: usize = 1; k < 8; k++) {
+        previous := c.table[(k - 1) * 256 + i];
+        c.table[k * 256 + i] = (previous >> 8) ^ c.table[previous & 255];
+      }
+    }
+    return c;
+  }
+
+  fn sum(self: &Self, bytes: &[u8]) -> u32 {
+    t := self.table[..];
+    crc := 0xffffffffu32;
+    i: usize = 0;
+    while (bytes.len - i >= 8) {
+      word := readU64Le(bytes, i) ^ @cast<u64>(crc);
+      crc = t[1792 + @cast<usize>(word & 255)] ^ t[1536 + @cast<usize>((word >> 8) & 255)]
+        ^ t[1280 + @cast<usize>((word >> 16) & 255)] ^ t[1024 + @cast<usize>((word >> 24) & 255)]
+        ^ t[768 + @cast<usize>((word >> 32) & 255)] ^ t[512 + @cast<usize>((word >> 40) & 255)]
+        ^ t[256 + @cast<usize>((word >> 48) & 255)] ^ t[@cast<usize>(word >> 56)];
+      i += 8;
+    }
+    while (i < bytes.len) {
+      crc = t[(crc ^ @cast<u32>(bytes[i])) & 255] ^ (crc >> 8);
+      i += 1;
+    }
+    return ~crc;
+  }
+}
+
+// Decode one complete zlib stream that fills `input`. Returns the number of
+// bytes written, or None for malformed data, a wrong checksum, trailing
+// input or a result that does not fit `output`.
+fn zInflateZlib(input: &[u8], output: &mut [u8]) -> Option<usize> {
+  if (input.len < 8 || (input[0] & 15) != 8 || input[0] > 120 || (input[1] & 32) != 0) return .None;
+  if (readU16Be(input, 0) % 31 != 0) return .None;
+  window := 256usize << (input[0] >> 4);
+  // Short streams gain nothing from the tables.
+  if (input.len < 64) return compression.inflateZlib(input, output);
+  end := input.len - 4;
+  s: ZStream = { .input = input[..end], .at = 2 };
+  n := match zDecode(&mut s, output, window) { .Some(v) => v, .None => { return .None; } };
+  if (s.at != end || readU32Be(input, end) != zAdler32(output[..n])) return .None;
+  return .Some(n);
+}
+
 
 pub enum Format { Unknown, Png, Jpeg }
 
@@ -166,6 +614,10 @@ fn parse(data: &[u8], h: &mut Header) -> bool {
   frames: u32 = 0;
   sequence: u32 = 0;
   frameData := false;
+  // Slicing tables pay for themselves from a few kilobytes of chunk data.
+  sliced := data.len >= 16384;
+  crc: ZCrc = {};
+  if (sliced) crc = ZCrc.make();
   while (position < data.len) {
     if (data.len - position < 12) return false;
     n := @cast<usize>(readU32Be(data, position));
@@ -177,7 +629,7 @@ fn parse(data: &[u8], h: &mut Header) -> bool {
       ch := data[j];
       if (!((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))) return false;
     }
-    if (data[position + 6] >= 97 || compression.crc32(data[position + 4..end]) != readU32Be(data, end)) return false;
+    if (data[position + 6] >= 97 || (sliced ? crc.sum(data[position + 4..end]) : compression.crc32(data[position + 4..end])) != readU32Be(data, end)) return false;
     if (position == 8 && tag != IHDR) return false;
     if (sawData && tag != IDAT) endedData = true;
     color := h.info.colorType;
@@ -283,7 +735,7 @@ pub fn inspect(data: &[u8]) -> Option<Info> {
 fn profile(h: &Header, data: &[u8], out: &mut [u8]) -> Option<usize> {
   if (!h.info.hasProfile) return .None;
   limit := out.len < MAX_PROFILE_BYTES ? out.len : MAX_PROFILE_BYTES;
-  return compression.inflateZlib(data[h.profileStart..h.profileEnd], out[0..limit]);
+  return zInflateZlib(data[h.profileStart..h.profileEnd], out[0..limit]);
 }
 
 // Extract embedded ICC data without interpreting it or converting the image.
@@ -297,7 +749,7 @@ pub fn decodeProfile(data: &[u8], out: &mut [u8]) -> Option<usize> {
 // blocks are concatenated into the end of the caller's workspace first.
 fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
   if (h.blocks == 1) {
-    return match compression.inflateZlib(data[h.payload..h.payload + h.compressed], scratch[0..h.raw]) {
+    return match zInflateZlib(data[h.payload..h.payload + h.compressed], scratch[0..h.raw]) {
       .Some(size) => size == h.raw, .None => false,
     };
   }
@@ -309,9 +761,11 @@ fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
     if ((!h.firstSeparate && tag == IDAT) || (h.firstSeparate && tag == FDAT)) {
       start := at + 8;
       if (h.firstSeparate) start += 4;
-      for (j := start; j < at + 8 + n; j++) {
-        scratch[out] = data[j];
-        out++;
+      count := at + 8 + n > start ? at + 8 + n - start : 0usize;
+      if (count != 0) {
+        if (count > scratch.len - out) return false;
+        unsafe { _ := @memcpy(@cast<*void>(scratch.ptr + out), @cast<*const void>(data.ptr + start), count); }
+        out += count;
       }
     }
     at += 12 + n;
@@ -320,7 +774,7 @@ fn inflate(h: &Header, data: &[u8], scratch: &mut [u8]) -> bool {
   // The compressed tail [raw,out) and mutable prefix [0,raw) are disjoint.
   // Both ends were checked against scratch.len before assembling the tail.
   input: &[u8] = { .ptr = unsafe { scratch.ptr + h.raw }, .len = out - h.raw };
-  return match compression.inflateZlib(input, scratch[0..h.raw]) {
+  return match zInflateZlib(input, scratch[0..h.raw]) {
     .Some(size) => size == h.raw, .None => false,
   };
 }
@@ -361,21 +815,34 @@ fn reconstruct(h: &Header, raw: &mut [u8]) -> bool {
       if (filter > 4) return false;
       start := offset + 1;
       if (filter != 0) {
-        for (x: usize = 0; x < p.stride; x++) {
-          j := start + x;
-          left: u32 = 0;
-          above: u32 = 0;
-          diagonal: u32 = 0;
-          if (x >= bpp) left = @cast<u32>(raw[j - bpp]);
-          if (y > 0) {
-            above = @cast<u32>(raw[j - p.stride - 1]);
-            if (x >= bpp) diagonal = @cast<u32>(raw[j - p.stride - 1 - bpp]);
+        // One loop per filter type. `row` is the current scanline and `up`
+        // the reconstructed one before it; they never overlap.
+        row: &mut [u8] = { .ptr = unsafe { raw.ptr + start }, .len = p.stride };
+        if (y == 0) {
+          // A missing row reads as zero: Up is a no-op, Paeth reduces to Sub.
+          if (filter == 1 || filter == 4) {
+            for (x := bpp; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(row[x - bpp])) & 255);
+          } else if (filter == 3) {
+            for (x := bpp; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(row[x - bpp] >> 1)) & 255);
           }
-          predictor := left;
-          if (filter == 2) predictor = above;
-          else if (filter == 3) predictor = (left + above) / 2;
-          else if (filter == 4) predictor = paeth(left, above, diagonal);
-          raw[j] = @cast<u8>((@cast<u32>(raw[j]) + predictor) & 255);
+        } else {
+          up: &[u8] = { .ptr = unsafe { raw.ptr + (start - p.stride - 1) }, .len = p.stride };
+          head := bpp < p.stride ? bpp : p.stride;
+          if (filter == 1) {
+            for (x := bpp; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(row[x - bpp])) & 255);
+          } else if (filter == 2) {
+            for (x: usize = 0; x < p.stride; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(up[x])) & 255);
+          } else if (filter == 3) {
+            for (x: usize = 0; x < head; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(up[x] >> 1)) & 255);
+            for (x := bpp; x < p.stride; x++) {
+              row[x] = @cast<u8>((@cast<u32>(row[x]) + ((@cast<u32>(row[x - bpp]) + @cast<u32>(up[x])) >> 1)) & 255);
+            }
+          } else {
+            for (x: usize = 0; x < head; x++) row[x] = @cast<u8>((@cast<u32>(row[x]) + @cast<u32>(up[x])) & 255);
+            for (x := bpp; x < p.stride; x++) {
+              row[x] = @cast<u8>((@cast<u32>(row[x]) + paeth(@cast<u32>(row[x - bpp]), @cast<u32>(up[x]), @cast<u32>(up[x - bpp]))) & 255);
+            }
+          }
         }
       }
       offset = start + p.stride;
@@ -463,6 +930,30 @@ fn decodePixels<T,Alpha>(h: &Header, data: &[u8], pixels: &mut [T], scratch: &mu
           value := (source & 255) == 255 ? source : color<Alpha>(source);
           index := row + x * p.dx;
           putPixel<T>(pixels, index, value);
+        }
+        continue;
+      }
+      // Eight-bit gray and RGB without a transparency key need no scaling.
+      if (h.info.depth == 8 && h.transparency == 0 && (h.info.colorType == 2 || h.info.colorType == 0)) {
+        line := scratch[start..offset];
+        if (h.info.colorType == 2) {
+          for (x: usize = 0; x < p.width; x++) {
+            value := (@cast<u32>(line[x * 3]) << 24) | (@cast<u32>(line[x * 3 + 1]) << 16) | (@cast<u32>(line[x * 3 + 2]) << 8) | 255;
+            putPixel<T>(pixels, row + x * p.dx, value);
+          }
+        } else {
+          for (x: usize = 0; x < p.width; x++) {
+            putPixel<T>(pixels, row + x * p.dx, @cast<u32>(line[x]) * 0x01010100u32 | 255);
+          }
+        }
+        continue;
+      }
+      if (h.info.depth == 8 && h.info.colorType == 4) {
+        line := scratch[start..offset];
+        for (x: usize = 0; x < p.width; x++) {
+          alpha := @cast<u32>(line[x * 2 + 1]);
+          source := @cast<u32>(line[x * 2]) * 0x01010100u32 | alpha;
+          putPixel<T>(pixels, row + x * p.dx, alpha == 255 ? source : color<Alpha>(source));
         }
         continue;
       }

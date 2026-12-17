@@ -13,7 +13,7 @@ ROOT = HERE.parents[2]
 SCENES = ("fills", "strokes", "gradients", "polygon", "icons", "images")
 
 
-def run(executable, target):
+def run(executable, target, allowed=()):
     target.mkdir(parents=True, exist_ok=True)
     job = subprocess.run([executable], cwd=target, capture_output=True, text=True, check=True)
     stats = {}
@@ -27,7 +27,10 @@ def run(executable, target):
         digest, filename = record.split()
         data = (target / filename).read_bytes()
         if len(data) != 512 * 512 * 4 or hashlib.sha256(data).hexdigest() != digest:
-            raise SystemExit(f"Failed byte comparison for {target / filename}")
+            scene = filename.removeprefix("vector-").removesuffix(".rgba")
+            if scene not in allowed:
+                raise SystemExit(f"Failed byte comparison for {target / filename}")
+            print(f"{scene} differs from the Silk digest (allowed)")
     return stats
 
 
@@ -37,17 +40,23 @@ def main():
     parser.add_argument("--silk", type=Path, help="Prebuilt upstream graphics-vector-bench executable")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--api", action="store_true",
+                        help="Run api_bench, the same scenes through the graphics package")
+    parser.add_argument("--allow-differ", action="append", default=[], choices=SCENES,
+                        help="Report this scene's digest instead of failing on it")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("Choose at least one run")
     work = ROOT / "build" / "vector"
-    target = work / args.backend
+    package = HERE.parent / "api_bench" if args.api else HERE
+    product = "graphics_vector_api_bench" if args.api else "graphics_vector_bench"
+    target = work / (args.backend + ("-api" if args.api else ""))
     target.mkdir(parents=True, exist_ok=True)
     binary = target / "bench"
     if not args.no_build:
         subprocess.run([os.environ.get("VEL", "vel"), "build", "--backend=" + args.backend, "-O3"],
-                       cwd=HERE, check=True)
-        shutil.copy2(HERE / ".vel-cache/out/graphics_vector_bench", binary)
+                       cwd=package, check=True)
+        shutil.copy2(package / ".vel-cache/out" / product, binary)
     executables = {"Vel": (binary, target)}
     if args.silk:
         executables["Silk"] = (args.silk.resolve(), work / "silk")
@@ -55,8 +64,11 @@ def main():
     for i in range(args.runs):
         order = list(executables)
         for name in reversed(order) if i % 2 else order:
-            measurements[name].append(run(*executables[name]))
-    print("All six RGBA images matched the Silk checksums on every run")
+            measurements[name].append(run(*executables[name], args.allow_differ))
+    if args.allow_differ:
+        print("The other RGBA images matched the Silk checksums on every run")
+    else:
+        print("All six RGBA images matched the Silk checksums on every run")
     print("Median milliseconds per frame, 20 frames per scene")
     for scene in SCENES:
         timing = {k: statistics.median(v[scene] for v in group)

@@ -1,0 +1,47 @@
+# Stroking
+
+The stroker in [stroke_projective.vel](stroke_projective.vel), with
+[stroke_curve.vel](stroke_curve.vel), [stroke_space_curve.vel](stroke_space_curve.vel),
+[stroke_arcs.vel](stroke_arcs.vel) and [stroke_math.vel](stroke_math.vel), is a
+line for line port of `lib/graphics/modules/vector/src/stroke*.silk` at modules
+f87d615. Joins, caps, miter limits, dashes, arcs, curve offsetting and the
+projective and space strokes follow the Silk source step by step, and the f64
+helpers in `stroke_math.vel` reproduce Silk's `silk.num.f64` rounding (sine and
+cosine reduction, atan2, floor, min and max with Silk's NaN and signed zero
+rules). The output is byte for byte the same as Silk's on both Vel backends.
+
+## How exactness is checked
+
+* The upstream stroke, arc, curve, projective, space and path metric tests are
+  in the `stroke_*_tests.vel` files and run in `vel task check graphics both`.
+* `vel task graphics scene both` paints the seven upstream GPU scenes on the
+  CPU and requires the pixels to equal Silk's. This includes the dashed cubic
+  and quadratic strokes of the `solids` scene, which differed in 83 pixels
+  before this port.
+* With the raster port, the vector API bench (`graphics/vector/api_bench`)
+  draws Silk's bench scenes through `graphics.Stroker` and the strip
+  rasterizer. All six images, including `strokes`, match the Silk checksums.
+
+## Performance
+
+Milliseconds per frame, median of five interleaved launches of 20 frames each,
+`taskset -c 3` on a shared Linux x86-64 VM. Silk is dev.119 built with
+`silk build --optimization speed --backend llvm`; Vel is release 687 at -O3.
+Other builds were running on the host, so differences under about 5 percent
+are noise.
+
+| Workload | Silk LLVM | Vel LLVM | Vel direct |
+|---|---:|---:|---:|
+| Stroke only: 150 round-joined stars, outline built but not filled | 1.59 | 1.63 | 2.33 |
+| Bench `strokes` scene: stroke, fill and paint | 4.80 | 5.12 | 8.43 |
+
+The stroke only variant is the upstream `strokes` scene with the fill and paint
+calls removed, built from copies of the Silk bench and of `api_bench`.
+
+Round joins dominate: the same scene with miter joins takes 0.40 ms in Vel.
+Before the stroker used module-local copies of `norm`, `min`, `max` and `sqrt`,
+the stroke only time was 2.00 ms (27 percent slower than Silk). Vel 687 treats
+`inline` as a hint that large callers ignore, and `std.math.sqrt` is always an
+out-of-line call, so every norm in the arc subdivision was two calls. The local
+copies perform the same operations in the same order, so the output bits did not
+change. Most of the remaining gap in the full scene is the fill path.

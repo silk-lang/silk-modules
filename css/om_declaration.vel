@@ -1,9 +1,18 @@
 import css.om_value
+import css.value_keywords
+import css.written
+import css.om_shorthand
+import css.om_effects
+import css.om_transform
+import css.om_specified
+import css.text_grammar
+import css.special_values
 // Owned CSSOM declarations. Expand into temporary entries and reserve the
 // destination first so shorthand and cssText failures leave the block intact.
 import css.catalog { lookup, Property }
 import css.syntax { Parts }
-import css.style_cursor { oneOf }
+import css.style_cursor { oneOf, Cursor }
+import css.dimensions { Dimension }
 import css.properties { custom, longhand }
 import css.om_descriptors { lower, fontDescriptor, pageDescriptor, content }
 import css.om_text { serialize, widthName, fontValue }
@@ -11,18 +20,20 @@ import css.om_tokens { Scratch }
 import css.om_serialization { number }
 import css.om_value { color }
 import css.text_style { Font, Context, font }
+import css.text_style
 import css.animation_property { expand }
 import css.output { Output }
 import css.timing { Curve, List, seconds }
-import css.values { parseLength, Metrics, parseNumber }
+import css.values { parseLength, Metrics, parseNumber, UnitContext }
 import css.colors { parseColor }
 import css.variables
 import css.scan
+import css.escapes
 import css_lexer { Limits }
 import std.collections { Vec, ByteBuf }
 import std.mem { AllocRef }
 import std.mem.layout { AllocError }
-import std.text { eqIgnoreAsciiCase as same, eq, startsWith }
+import std.text { eqIgnoreAsciiCase as same, eq, startsWith, endsWith }
 
 pub enum Mode { Style, Keyframe, FontFace, Page, Margin }
 pub enum Error { ReadOnly, DeclarationLimit, OutOfMemory, TypeError }
@@ -71,6 +82,72 @@ fn canonical(key: str, mode: Mode) -> str {
   if (mode == .Keyframe && ((startsWith(k,"animation") && !eq(k,"animation-timing-function")) || startsWith(k,"transition"))) return "";
   return k;
 }
+// values.parseValue consumes a leading CSS-wide keyword and then requires the
+// end of the value, so `inherit 1px` is invalid for every property.
+fn leadingWide(value: str) -> bool {
+  end := scan.nameEnd(value,0);
+  return end < value.len && wide(value[..end]) && (scan.space(value[end]) || value[end] == '/' || value[end] == ',');
+}
+
+// A box property's value as the original keeps it: read by shape and written
+// back as canonical text (values.boxValue and written.value).
+fn shaped(out: &mut ByteBuf, a: AllocRef, value: str) -> Result<bool,AllocError> {
+  storage := Vec<u8>.new(a);
+  try storage.pushRepeated(0,value.len*4+256);
+  text := match written.value(value,storage.asMutSlice()) { .Some(v) => v, .None => { return .Ok(false); } };
+  if (text.css.len == 0) return .Ok(false);
+  return out.pushStr(text.css);
+}
+
+fn contains(s: str, part: str) -> bool {
+  for (i: usize = 0; i + part.len <= s.len; i++) if (same(s[i..i+part.len],part)) return true;
+  return false;
+}
+
+// specified() and appendColor: a lone color keyword and any value with a
+// color() function keep their specified text; every other color is written
+// as legacy rgb() or in its own space.
+fn colorValue(out: &mut ByteBuf, value: str) -> Result<bool,AllocError> {
+  if (escapes.nameEnd(value,0) == value.len) {
+    if (same(value,"currentcolor")) return lower(out,value);
+    if let .Some(_) = parseColor(value) { return lower(out,value); }
+  }
+  if (contains(value,"color(")) {
+    if let .None = parseColor(value) { return .Ok(false); }
+    return out.pushStr(value);
+  }
+  return om_value.color(out,value,0);
+}
+
+// values.parseValue for the numeric properties: dimensions.parse with the
+// property's dimension and range, written by appendExpression.
+fn numericValue(out: &mut ByteBuf, a: AllocRef, key: str, value: str) -> Result<bool,AllocError> {
+  if (oneOf(key,"rx ry width height kerning") && same(value,"auto")) return lower(out,value);
+  // Vel extra: intrinsic sizes stay valid for width and height.
+  if (oneOf(key,"width height") && oneOf(value,"min-content max-content fit-content")) return lower(out,value);
+  kind: Dimension = .LengthPercentage;
+  if (eq(key,"kerning")) kind = .Length;
+  else if (eq(key,"stroke-miterlimit")) kind = .Number;
+  else if (oneOf(key,"opacity fill-opacity stroke-opacity stop-opacity flood-opacity")) kind = .NumberPercentage;
+  scratch := Scratch.make(a);
+  b := match scratch.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+  c := Cursor.from(&b);
+  units := UnitContext.make();
+  n := match c.numeric(kind,&units,100) { .Some(v) => v, .None => { return .Ok(false); } };
+  t := b.tokens[c.at];
+  c.advance();
+  if (!c.done()) return .Ok(false);
+  literal := t.kind != .Function;
+  if (literal && t.value < 0 && oneOf(key,"r rx ry width height stroke-width shape-margin inline-size")) return .Ok(false);
+  if (literal && t.value < 1 && eq(key,"stroke-miterlimit")) return .Ok(false);
+  if (!literal) return om_value.numeric(out,a,key,value,false);
+  try number(out,t.value);
+  if (t.kind == .Percentage) return out.push('%');
+  if (t.kind == .Dimension) return lower(out,b.text(t.text));
+  if (kind == .Length || kind == .LengthPercentage) return out.pushStr("px");
+  return .Ok(true);
+}
+
 fn plain(out: &mut ByteBuf, a: AllocRef, key: str, value: str, mode: Mode) -> Result<bool,AllocError> {
   if (mode == .FontFace) return fontDescriptor(out,a,key,value);
   if (mode == .Page && oneOf(key,"size marks bleed page-orientation")) return pageDescriptor(out,key,value);
@@ -78,15 +155,24 @@ fn plain(out: &mut ByteBuf, a: AllocRef, key: str, value: str, mode: Mode) -> Re
   if (value.len == 0) return .Ok(false);
   if (wide(value)) return lower(out,value);
   if (variables.next(value,0) != value.len) return out.pushStr(value);
+  if (mode == .Style && leadingWide(value)) return .Ok(false);
+  if (value_keywords.keywordOnly(key)) {
+    if (!value_keywords.valid(key,value)) return .Ok(false);
+    return lower(out,value);
+  }
+  if (mode == .Style && oneOf(key,"cx cy fill-opacity flood-opacity height inline-size kerning opacity r rx ry shape-margin "
+      "stop-opacity stroke-dashoffset stroke-miterlimit stroke-opacity stroke-width width x y")) return numericValue(out,a,key,value);
   if (oneOf(key,"width height min-width min-height max-width max-height")) {
     if (oneOf(value,"auto min-content max-content fit-content") || (startsWith(key,"max-") && same(value,"none"))) return lower(out,value);
     metrics := Metrics.viewport(0,0);
     if (value[0] == '-') return .Ok(false);
     if let .None = parseLength(value,&metrics) { return .Ok(false); }
   }
+  if (mode == .Style && oneOf(key,"color stop-color flood-color lighting-color text-decoration-color text-emphasis-color")) return colorValue(out,value);
   if (oneOf(key,"color background-color")) {
     if (same(value,"currentcolor")) return lower(out,value);
     if let .None = parseColor(value) { return .Ok(false); }
+    if (mode == .Style && value_keywords.boxProperty(key)) return shaped(out,a,value);
     return lower(out,value);
   }
   if (oneOf(key,"opacity fill-opacity stroke-opacity") && !startsWith(value,"calc(")) {
@@ -115,6 +201,44 @@ fn plain(out: &mut ByteBuf, a: AllocRef, key: str, value: str, mode: Mode) -> Re
     b := match scratch.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
     return om_value.serialize(out,a,&b,key,key,false);
   }
+  if (mode == .Style && (oneOf(key,"clip clip-path filter shape-inside shape-subtract enable-background") || startsWith(key,"mask"))) {
+    // effect_values.parse and cssom_value_serialization for effect longhands.
+    scratch := Scratch.make(a);
+    b := match scratch.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+    return om_effects.serialize(out,a,&b,key,key,false);
+  }
+  if (mode == .Style && oneOf(key,"transform-box transform-style backface-visibility")) {
+    words := eq(key,"transform-box") ? "content-box border-box fill-box stroke-box view-box" :
+      (eq(key,"transform-style") ? "flat preserve-3d" : "visible hidden");
+    if (!oneOf(value,words)) return .Ok(false);
+    return lower(out,value);
+  }
+  if (mode == .Style && oneOf(key,"perspective perspective-origin rotate scale transform transform-origin translate")) {
+    // transform_values.parse; a transform list keeps its specified text.
+    units := UnitContext.make();
+    box: om_transform.Box = {};
+    if (!oneOf(key,"transform perspective-origin")) return om_transform.serialize(out,a,key,value,.Specified,box,&units);
+    scratch := ByteBuf.new(a);
+    if (!try om_transform.serialize(&mut scratch,a,key,value,.Specified,box,&units)) return .Ok(false);
+    return om_specified.value(out,a,value);
+  }
+  if (mode == .Style && text_grammar.variantKey(key)) return text_grammar.variants(a,key,value,key,out);
+  if (mode == .Style && (oneOf(key,"white-space-collapse white-space-trim text-wrap-mode font-family font-size font-weight "
+      "font-style line-height font-width letter-spacing word-spacing font-palette text-overflow text-shadow text-indent "
+      "font-variation-settings font-feature-settings") || startsWith(key,"font-variant-"))) {
+    // text_values.parse and cssom_text_serialization for text longhands.
+    scratch := Scratch.make(a);
+    b := match scratch.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+    if (!text_style.valid(key,&b)) return .Ok(false);
+    context := Context.make();
+    return serialize(out,&b,key,key,&context,false);
+  }
+  if (mode == .Style && special_values.handles(key)) return special_values.serialize(out,a,key,value);
+  if (mode == .Style && text_grammar.handles(key)) {
+    scratch := Scratch.make(a);
+    b := match scratch.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+    return text_grammar.serialize(out,a,key,&b);
+  }
   if (eq(key,"content")) return content(out,a,value);
   if (oneOf(key,"font-family font-feature-settings font-variation-settings font-language-override font-style text-shadow "
       "text-indent font-palette font-variant-alternates text-decoration-line text-underline-position")) {
@@ -123,6 +247,7 @@ fn plain(out: &mut ByteBuf, a: AllocRef, key: str, value: str, mode: Mode) -> Re
     context := Context.make();
     return serialize(out,&b,key,key,&context,false);
   }
+  if (mode == .Style && value_keywords.boxProperty(key)) return shaped(out,a,value);
   return out.pushStr(value);
 }
 
@@ -131,16 +256,157 @@ fn entry(a: AllocRef, key: str, important: bool, group: str<'static>, serial: us
   return .Ok(e);
 }
 
+const SYSTEM_FONTS: [6]str = {"caption","icon","menu","message-box","small-caption","status-bar"};
+
+// shorthands.sides and shorthands.both: no component may be unclassified
+// text such as a URL, a string or an unknown identifier.
+fn sidesShorthand(k: str) -> usize {
+  if (oneOf(k,"inset margin padding border-width border-style border-color scroll-margin scroll-padding")) return 4;
+  if (oneOf(k,"gap place-content place-items place-self margin-block margin-inline padding-block padding-inline "
+      "inset-block inset-inline border-block-width border-block-style border-block-color border-inline-width "
+      "border-inline-style border-inline-color overscroll-behavior scroll-margin-block scroll-margin-inline "
+      "scroll-padding-block scroll-padding-inline")) return 2;
+  return 0;
+}
+
+fn kindOf(a: AllocRef, text: str, out: &mut ByteBuf) -> Result<Option<written.Kind>,AllocError> {
+  storage := Vec<u8>.new(a);
+  try storage.pushRepeated(0,text.len*4+256);
+  v := match written.value(text,storage.asMutSlice()) { .Some(x) => x, .None => { return .Ok(.None); } };
+  try out.pushStr(v.css);
+  return .Ok(.Some(v.kind));
+}
+
+fn untyped(a: AllocRef, value: str, limit: usize) -> Result<bool,AllocError> {
+  parts := match Parts.parse(value) { .Some(v) => v, .None => { return .Ok(true); } };
+  if (parts.count > limit) return .Ok(true);
+  for (i: usize = 0; i < parts.count; i++) {
+    scratch := ByteBuf.new(a);
+    kind := match try kindOf(a,parts.items[i],&mut scratch) { .Some(v) => v, .None => { return .Ok(true); } };
+    if (kind == .Text) return .Ok(true);
+  }
+  return .Ok(false);
+}
+
+// shorthands.border: up to three components, one width, one line style and
+// one color, in any order. Missing ones take medium, none and currentcolor
+// (auto for outline).
+fn borderParts(a: AllocRef, value: str, outline: bool, out: &mut [ByteBuf]) -> Result<bool,AllocError> {
+  parts := match Parts.parse(value) { .Some(v) => v, .None => { return .Ok(false); } };
+  if (parts.count > 3 || parts.count == 0) return .Ok(false);
+  seen: [3]bool = { false, false, false };
+  for (i: usize = 0; i < parts.count; i++) {
+    text := ByteBuf.new(a);
+    kind := match try kindOf(a,parts.items[i],&mut text) { .Some(v) => v, .None => { return .Ok(false); } };
+    slot: usize = 3;
+    if (kind == .Unit || kind == .Math || kind == .Number || kind == .Percent) slot = 0;
+    else if (kind == .Color || kind == .Function) slot = 2;
+    else if (kind == .Keyword) {
+      word := text.asStr();
+      if (oneOf(word,"thin medium thick")) slot = 0;
+      else if (oneOf(word,"none hidden dotted dashed solid double groove ridge inset outset") || (outline && same(word,"auto"))) slot = 1;
+      else slot = 2;
+    }
+    if (slot == 3 || seen[slot]) return .Ok(false);
+    seen[slot] = true;
+    try out[slot].pushStr(text.asStr());
+  }
+  if (!seen[0]) try out[0].pushStr("medium");
+  if (!seen[1]) try out[1].pushStr("none");
+  if (!seen[2]) try out[2].pushStr(outline ? "auto" : "currentcolor");
+  return .Ok(true);
+}
+
+fn borderShorthand(k: str) -> bool {
+  return oneOf(k,"border border-top border-right border-bottom border-left border-block-start border-block-end "
+    "border-inline-start border-inline-end column-rule border-block border-inline outline");
+}
+
 fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usize, delta: &mut Vec<Entry>) -> Result<bool,AllocError> {
   k := p.name;
   pending := variables.next(value,0) != value.len;
+  if (!pending && leadingWide(value)) return .Ok(false);
   if (eq(k,"all") && !wide(value) && !pending) return .Ok(false);
+  // systemFont: a lone system font keyword is kept on every longhand as
+  // shorthand provenance, so the longhands themselves read as empty.
+  if (eq(k,"font") && !pending) {
+    for (j: usize = 0; j < 6; j++) {
+      if (!same(value,SYSTEM_FONTS[j])) continue;
+      for (i: usize = 0; i < p.longhandCount; i++) {
+        e := try entry(a,p.longhandAt(i),important,k,serial);
+        e.pending = true;
+        try e.original.pushStr(SYSTEM_FONTS[j]);
+        try delta.push(e);
+      }
+      return .Ok(true);
+    }
+  }
   special := !wide(value) && !pending;
   text := special && oneOf(k,"font white-space font-synthesis font-variant text-emphasis text-decoration vertical-align");
   animation := special && oneOf(k,"animation transition");
   if (special && box(k)) {
     parts := match Parts.parse(value) { .Some(v) => v, .None => { return .Ok(false); } };
     if (parts.count > p.longhandCount) return .Ok(false);
+  }
+  if (special && sidesShorthand(k) != 0 && try untyped(a,value,sidesShorthand(k))) return .Ok(false);
+  if (special && borderShorthand(k)) {
+    parts: [3]ByteBuf = { ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a) };
+    if (!try borderParts(a,value,eq(k,"outline"),parts[..])) return .Ok(false);
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      target := p.longhandAt(i);
+      e := try entry(a,target,important,k,serial);
+      slot: usize = endsWith(target,"-width") ? 0 : (endsWith(target,"-style") ? 1 : 2);
+      try e.value.pushStr(parts[slot].asStr());
+      if (i == 0) {
+        try e.original.pushStr(parts[0].asStr());
+        try e.original.push(' ');
+        try e.original.pushStr(parts[1].asStr());
+        try e.original.push(' ');
+        try e.original.pushStr(parts[2].asStr());
+      }
+      try delta.push(e);
+    }
+    return .Ok(true);
+  }
+  if (special && eq(k,"text-emphasis")) {
+    parts: [2]ByteBuf = { ByteBuf.new(a), ByteBuf.new(a) };
+    if (!try text_grammar.emphasis(a,value,parts[..])) return .Ok(false);
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      target := p.longhandAt(i);
+      e := try entry(a,target,important,k,serial);
+      try e.value.pushStr(parts[eq(target,"text-emphasis-color") ? 1 : 0].asStr());
+      if (i == 0) try e.original.pushStr(value);
+      try delta.push(e);
+    }
+    return .Ok(true);
+  }
+  if (special && eq(k,"font-variant")) {
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      target := p.longhandAt(i);
+      e := try entry(a,target,important,k,serial);
+      if (!try text_grammar.variants(a,k,value,target,&mut e.value)) return .Ok(false);
+      if (i == 0) try e.original.pushStr(value);
+      try delta.push(e);
+    }
+    return .Ok(true);
+  }
+  if (special && oneOf(k,"font-synthesis")) {
+    check := Scratch.make(a);
+    tokens := match check.lex(value,Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+    if (!text_style.valid(k,&tokens)) return .Ok(false);
+  }
+  if (special && eq(k,"vertical-align")) {
+    parts: [3]ByteBuf = { ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a) };
+    if (!try text_grammar.vertical(a,value,parts[..])) return .Ok(false);
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      target := p.longhandAt(i);
+      e := try entry(a,target,important,k,serial);
+      slot: usize = eq(target,"baseline-source") ? 0 : (eq(target,"alignment-baseline") ? 1 : 2);
+      try e.value.pushStr(parts[slot].asStr());
+      if (i == 0) try e.original.pushStr(value);
+      try delta.push(e);
+    }
+    return .Ok(true);
   }
   scratch := Scratch.make(a);
   b := match scratch.lex(text ? value : "",Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
@@ -169,9 +435,18 @@ fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usiz
     target := p.longhandAt(i);
     e := try entry(a,target,important,k,serial);
     e.pending = pending;
-    if (pending) {}
+    if (pending) try e.original.pushStr(value);
     else if (wide(value)) try lower(&mut e.value,value);
     else if (animation) try e.value.pushBytes(expanded[i].bytes[..expanded[i].used]);
+    else if (eq(k,"text-align")) {
+      // values.projectKeyword: justify-all sets both longhands to justify, and
+      // any other keyword leaves text-align-last auto.
+      if (!value_keywords.valid(k,value)) return .Ok(false);
+      all := same(value,"justify-all");
+      if (eq(target,"text-align-last")) try e.value.pushStr(all ? "justify" : "auto");
+      else if (all) try e.value.pushStr("justify");
+      else try lower(&mut e.value,value);
+    }
     else if (text) {
       if let .Some(f) = parsedFont {
         if (!try fontValue(&mut e.value,&b,f,target)) return .Ok(false);
@@ -180,7 +455,7 @@ fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usiz
       part := eq(k,"marker") ? value : longhand(k,value,target);
       if (part.len == 0 || !try plain(&mut e.value,a,target,part,.Style)) return .Ok(false);
     }
-    if (i == 0) {
+    if (i == 0 && !pending) {
       if (text) {
         if (!try serialize(&mut e.original,&b,k,k,&context,false)) return .Ok(false);
       } else if (wide(value)) try lower(&mut e.original,value);
@@ -199,6 +474,18 @@ fn shorthand(a: AllocRef, p: Property, value: str, important: bool, serial: usiz
     try delta.push(e);
   }
   return .Ok(true);
+}
+
+// appendDeclaration: a value with only spaces is left out.
+fn declaration(out: &mut ByteBuf, name: str, value: str, important: bool) -> Result<bool,AllocError> {
+  if (out.len() != 0) try out.push(' ');
+  try out.pushStr(name);
+  try out.pushStr(": ");
+  at: usize = 0;
+  while (at < value.len && scan.space(value[at])) at++;
+  if (at < value.len) try out.pushStr(value);
+  if (important) try out.pushStr(" !important");
+  return out.push(';');
 }
 
 fn pair(out: &mut ByteBuf, values: &[str]) -> Result<bool,AllocError> {
@@ -422,10 +709,42 @@ impl StyleDeclaration {
     if (eq(p.name,"marker") && allEqual) return out.pushStr(values[0]);
     return .Ok(false);
   }
+  // cssom_declaration shorthand: every longhand present with one priority,
+  // pending longhands only from this shorthand, then the shorthand spelled
+  // from the longhands' canonical texts.
+  fn shorthandValue(self: &Self, out: &mut ByteBuf, p: Property) -> Result<bool,AllocError> {
+    first := self.index(p.longhandAt(0));
+    if (first == NONE) return .Ok(false);
+    entry := &self.entries.asSlice()[first];
+    firstValue := entry.pending ? entry.original.asStr() : entry.value.asStr();
+    allSame := true;
+    texts := Vec<str>.new(self.a);
+    for (i: usize = 0; i < p.longhandCount; i++) {
+      found := self.index(p.longhandAt(i));
+      if (found == NONE) return .Ok(false);
+      other := &self.entries.asSlice()[found];
+      if (other.important != entry.important || other.pending != entry.pending) return .Ok(false);
+      if (other.pending && !eq(other.group,p.name)) return .Ok(false);
+      text := other.pending ? other.original.asStr() : other.value.asStr();
+      if (!other.pending && variables.next(text,0) != text.len) return .Ok(false);
+      if (!eq(text,firstValue)) allSame = false;
+      if (wide(text) && !wide(firstValue)) return .Ok(false);
+      try texts.push(text);
+    }
+    if (entry.pending || wide(firstValue)) {
+      if (allSame) try out.pushStr(firstValue);
+      return .Ok(allSame);
+    }
+    return om_shorthand.serialize(out,self.a,p,texts.asSlice());
+  }
   pub fn getPropertyValue(self: &Self, key: str) -> Result<ByteBuf,Error> {
     name := canonical(key,self.mode);
     out := ByteBuf.new(self.a);
     if let .Some(p) = lookup(name) {
+      if (p.longhandCount > 1 && self.mode == .Style) {
+        if let .Err(e) = self.shorthandValue(&mut out,p) { return .Err(problem(e)); }
+        return .Ok(out);
+      }
       if (p.longhandCount > 1) {
         if let .Err(e) = self.groupValue(&mut out,p) { return .Err(problem(e)); }
         return .Ok(out);
@@ -486,8 +805,50 @@ impl StyleDeclaration {
     }
     return .Ok(true);
   }
+  // cssom_declaration cssText: the first shorthand of a fixed preference list
+  // whose longhands are all present and unused replaces them; other entries,
+  // box shorthands included, serialize as longhands.
+  fn styleText(self: &Self, out: &mut ByteBuf) -> Result<bool,AllocError> {
+    shorthands: [14]str = {"all","font","mask","animation","font-variant","mask-border","font-synthesis",
+      "text-decoration","marker","vertical-align","white-space","overflow","text-align","text-emphasis"};
+    used := Vec<bool>.new(self.a);
+    try used.pushRepeated(false,self.entries.len());
+    for (at: usize = 0; at < self.entries.len(); at++) {
+      if (used.asSlice()[at]) continue;
+      e := &self.entries.asSlice()[at];
+      key := e.name.asStr();
+      emitted := false;
+      if (!custom(key)) {
+        for (choice: usize = 0; choice < 14 && !emitted; choice++) {
+          p := match lookup(shorthands[choice]) { .Some(v) => v, .None => { continue; } };
+          covers := false;
+          available := true;
+          for (k: usize = 0; k < p.longhandCount; k++) {
+            found := self.index(p.longhandAt(k));
+            if (found == at) covers = true;
+            if (found == NONE || used.asSlice()[found]) available = false;
+          }
+          if (!covers || !available) continue;
+          value := ByteBuf.new(self.a);
+          if (!try self.shorthandValue(&mut value,p) || value.len() == 0) continue;
+          try declaration(out,p.name,value.asStr(),e.important);
+          for (k: usize = 0; k < p.longhandCount; k++) used.asMutSlice()[self.index(p.longhandAt(k))] = true;
+          emitted = true;
+        }
+      }
+      if (!emitted) {
+        try declaration(out,key,e.pending ? "" : e.value.asStr(),e.important);
+        used.asMutSlice()[at] = true;
+      }
+    }
+    return .Ok(true);
+  }
   pub fn cssText(self: &Self) -> Result<ByteBuf,Error> {
     out := ByteBuf.new(self.a);
+    if (self.mode == .Style) {
+      if let .Err(e) = self.styleText(&mut out) { return .Err(problem(e)); }
+      return .Ok(out);
+    }
     if let .Err(e) = self.render(&mut out) { return .Err(problem(e)); }
     return .Ok(out);
   }

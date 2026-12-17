@@ -36,10 +36,16 @@ async function check(browser) {
   assert.equal(shots.size,18);
   assert.equal(demos,20);
   assert.ok(sources>80);
-  const frame = name => p.frameLocator('[data-demo="'+name+'"] iframe');
+  // Demos run inline, in a shadow root, as in the original.
+  const demo = name => p.locator('[data-demo="'+name+'"] .demo-body');
   await p.locator("[data-demo=counter]").scrollIntoViewIfNeeded();
-  await frame("counter").getByRole("button",{name:"+",exact:true}).click();
-  assert.equal(await frame("counter").getByTestId("count").textContent(),"1");
+  await demo("counter").getByRole("button",{name:"+",exact:true}).click();
+  assert.equal(await demo("counter").getByTestId("count").textContent(),"1");
+  assert.equal(await p.locator("[data-demo=counter] > a").isVisible(),false);
+  assert.equal(await p.locator("[data-demo] iframe").count(),0);
+  await p.locator("[data-demo=board]").scrollIntoViewIfNeeded();
+  await demo("board").getByText("Sketch settings").waitFor();
+  assert.equal(await p.evaluate(() => getComputedStyle(document.body).fontFamily.includes("Inter Tight")),true);
   // The original's chrome: a remembered theme, moves without reloading, the
   // browser's history, a pager within the guide and the narrow menu.
   const dark = await p.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches);
@@ -79,9 +85,9 @@ async function check(browser) {
   assert.equal(await p.evaluate(() => navigator.clipboard.readText()),source);
   await p.goto(origin+"/core/tutorial/");
   for (const stage of [1,2,3,4]) {
-    const demo = p.locator('[data-demo="focus-'+stage+'"]').last();
-    await demo.scrollIntoViewIfNeeded();
-    await demo.locator("iframe").waitFor();
+    const box = p.locator('[data-demo="focus-'+stage+'"]').last();
+    await box.scrollIntoViewIfNeeded();
+    await box.locator(".demo-body main > *").first().waitFor();
   }
   await p.goto(origin+"/native/");
   const hello = p.locator('[data-shot="native-hello"]');

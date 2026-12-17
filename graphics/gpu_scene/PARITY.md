@@ -9,7 +9,7 @@ x86-64 Linux, with the pinned Dawn release on Mesa Lavapipe.
 
 | Silk | Vel | State |
 |---|---|---|
-| `Scene` streams: runs, alphas, paints, ramps, commands | `Scene` with the same five streams and layouts | Same bytes for six of the seven upstream scenes, see below |
+| `Scene` streams: runs, alphas, paints, ramps, commands | `Scene` with the same five streams and layouts | Same bytes for all seven upstream scenes |
 | `fill`, `fillGradient`, `fillImage` on vector coverage and paints | `fillCoverage`, `fillVectorGradient`, `fillVectorImage` take `graphics.Coverage`, `graphics.Gradient` and `graphics.ImagePattern` | Ported. The older `fill`, `fillGradient` and `fillImage` on the package's own `Coverage` remain for callers that rasterize themselves |
 | `pushLayer`, `popLayer` in 16 blend modes, `popMask` alpha and luminance with clip intersection | Same, with range checks that return `InvalidState` | Ported |
 | `SceneRenderer.make`, `encode`, `render`, pooled layers and uniforms | Same. A pop swaps the parent with a spare texture where Silk copies it | Ported |
@@ -33,21 +33,17 @@ channels each.
 * 7 build the upstream scenes from Vel paths, strokes and the strip
   rasterizer in [vector.vel](tests/vector.vel), paint them with the Vel
   CPU fill and compare the GPU with that CPU image. This is the upstream
-  test itself. For six scenes the Vel CPU pixels and all five scene streams
+  test itself. For all seven scenes the Vel CPU pixels and all five scene streams
   are required to equal the Silk bytes.
 * 7 repeat blur, displacement and turbulence through the entry points
   that share plans and tables with the CPU filter.
 
 The two filter source images are also built with the Vel rasterizer and must
-equal the Silk sources byte for byte.
+equal the Silk sources byte for byte. All seven scenes, including the
+dashed curve strokes of `solids`, equal Silk's CPU pixels exactly.
 
 ## Remaining differences
 
-* The first scene (`solids`) differs from Silk in 83 pixels by at most five
-  levels. All of them lie on the dashed cubic and quadratic stroke, so the
-  cause is curve offsetting in the Vel stroker, not this package. The test
-  bounds the difference and prints it. It should be tightened to equality
-  once the stroker matches.
 * The strict-math path needs a Metal device to exercise. It compiles and is
   selected by feature here, but has not run.
 * Silk also type checks this package for `wasm32`, where its WebGPU package

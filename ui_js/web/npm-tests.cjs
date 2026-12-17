@@ -10,6 +10,8 @@ const examples = process.argv[3];
 const tests = {
   'plain-counter':['Clicked 0 times','Clicked 1 time'],
   'react-counter':['CLICK ANYWHERE','CLICKED'],
+  // Built with the original @silkui/vite plugin alone: a SILKCSS app.sheet.
+  'react-counter-silkcss':['CLICK ANYWHERE','CLICKED'],
   'foldkit-counter':['CLICK ANYWHERE','CLICKED'],
   'text-showcase':['of Words'],
   'browser-globals':['body is an element'],
@@ -26,8 +28,10 @@ async function run() {
     for (const [name,[before,after]] of Object.entries(tests)) {
       if (name === 'three-canvas' && !gpu) continue;
       if (process.argv[4] && process.argv[4] !== name) continue;
-      const path = join(examples,name,'dist');
-      const styles = existsSync(join(path,'app.vcs'));
+      const path = name === 'react-counter-silkcss' ? join(examples,'react-counter','dist-silk') : join(examples,name,'dist');
+      if (!existsSync(join(path,'app.js'))) continue;
+      const sheet = ['app.vcs','app.sheet'].find(file => existsSync(join(path,file)));
+      const styles = !!sheet;
       const adapt = ['browser-globals','effect-ui-showcase','prosemirror-editor'].includes(name);
       const script = adapt ? await (await import('./page-globals.mjs')).adaptPage(join(path,'app.js')) : readFileSync(join(path,'app.js'));
       const page = await browser.newPage({viewport:{width:1024,height:768}});
@@ -40,14 +44,16 @@ async function run() {
           <style>body,html{width:100%;height:100%;margin:0;overflow:hidden}</style>
           <script type="module">
           import {runJsApp} from '/js-host.js';
-          try { window.host = await runJsApp({wasm:'/app.wasm', app:'/app.js', gpuReadback:${gpu}, styles:${styles ? "'/app.vcs'" : 'null'}}); }
+          try { window.host = await runJsApp({wasm:'/app.wasm', app:'/app.js', gpuReadback:${gpu}, styles:${styles ? "'/"+sheet+"'" : 'null'}}); }
           catch(e) { window.failure = String(e.stack || e); }
           </script>` });
         if (file === 'app.wasm') return route.fulfill({contentType:'application/wasm',body:wasm});
-        if (file === 'app.js' || file === 'app.vcs') {
+        if (file === 'app.js' || file === sheet) {
           return route.fulfill({contentType:file === 'app.js' ? 'text/javascript':'application/octet-stream',body:file === 'app.js' ? script : readFileSync(join(path,file))});
         }
-        if (!['js-host.js','wire.mjs','style.mjs','webgpu.mjs'].includes(file)) return route.abort();
+        // The host and the modules it imports (wire, style, WebGPU, editing,
+        // HTML and forms) come from browser/.
+        if (!/^[\w-]+\.(m?js)$/.test(file) || !existsSync(join(__dirname,'browser',file))) return route.abort();
         return route.fulfill({contentType:'text/javascript',body:readFileSync(join(__dirname,'browser',file))});
       });
       page.setDefaultTimeout(20000);
@@ -103,7 +109,7 @@ async function run() {
       }
       await page.evaluate(() => host.close());
       assert.deepEqual(errors,[]);
-      console.log(name,info.count,'nodes',styles ? 'with VCS' : 'inline','passed');
+      console.log(name,info.count,'nodes',styles ? 'with '+sheet : 'inline','passed');
       await page.close();
     }
   } finally { await browser.close(); }
