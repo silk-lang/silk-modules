@@ -20,7 +20,7 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gates 17, 18 | `motion/gates` | covered |
 | gate 19, backend capabilities and WebGl2Sdr graph checks (m4) | `gfx_render/tests/main.vel` `gateBackendValidation` | covered, added here |
 | gates 20, 21, 22 | `gfx/engine/example` | covered |
-| gate 23, trim paths, extruded text, shader graph | `gfx/shader_checks.vel`, motion binding tests, `gfx/engine/example/shaped_tests.vel`, `gfx_render/tests/gate23.vel` | covered: trim ratios, TypeMismatch and cycle rejection, byte-exact WGSL, Dawn compile and the Fresnel rim render, beveled "Hab" over 200 triangles; the trim and gold text PNG renders are not redrawn |
+| gate 23, trim paths, extruded text, shader graph | `gfx/shader_checks.vel`, motion binding tests, `gfx/engine/example/shaped_tests.vel`, `gfx/engine/example/gate23_tests.vel`, `gfx_render/tests/gate23.vel` | covered: trim ratios, TypeMismatch and cycle rejection, byte-exact WGSL, Dawn compile and the Fresnel rim render, beveled "Hab" over 200 triangles, the trim path PNG (graphics CPU compositor instead of the GpuScene vector renderer) and the gold "Hab" PNG with the bright gold pixel check (more than 1200) |
 | gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch carries Silk's kernels and checks and cross-compiles for arm64 and x86_64 macOS (`gfx/metal_escape/cross.sh`), not run on Apple hardware |
 | M0 gates 1, 2, 3 | `gfx_render/tests`, `motion/gates`, engine example (overlay part) | covered |
 | M1 gates 1, 2, 4 | `motion/gates`, engine example (world planes) | covered |
@@ -37,7 +37,7 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gfx-api gate E, device loss | `gfx/api/tests/main.vel`, engine example | covered |
 | gfx-api gate F, input dispatch and events | `gfx/api/tests/main.vel` | covered, added here |
 | gfx-api gate G, raycast | engine example | covered |
-| Phase4a gates | none found in the port | missing: they drive Silk's typed `Mutation` API (Blur, CloseRoot, SubscribeGeometry, SetStyleSheetOrder, LoadStyleSheet load states, font face rejection), which the port's wire `Change` set does not have yet |
+| Phase4a gates | `motion/gates/phase4a.vel` | covered: typed vs wire equivalence (hit mirror and byte-identical bake), SetSource before LoadImage and LoadIcon with a released resource, LoadStyleSheet Ready and Failed (128 nesting limit), the four rejected font and URL loads, the @font-face drain, dual-surface isolation with per-surface font families and keyframes, the reserved sheet rejections, the Blur fence and the CloseRoot and destroySurface purges, on Direct and LLVM -O3 |
 | loom/tests | `gfx/loom/tests` (13 upstream cases) | covered |
 | packages/gfx tests | `gfx/packages/gfx` vitest | covered (57 tests, run by the wasm job, not rerun here) |
 | web browser tests | `gfx/wasm/check.mjs`, `engine-check.mjs` | covered, not rerun here |
@@ -125,7 +125,6 @@ module compared with the port.
 
 ## Counts
 
-Of the 33 rows above, 31 are covered, 1 is partial (the darwin branch of
-gate 24, compiled but not run on Apple hardware) and 1
-is missing (Phase4a). Catalog rows moved to ported: math, scene, gpu, svg,
+Of the 33 rows above, 32 are covered and 1 is partial (the darwin branch of
+gate 24, compiled but not run on Apple hardware). Catalog rows moved to ported: math, scene, gpu, svg,
 shader_graph, wasm_core, wasm_motion and gfx_wasm_smoke.
