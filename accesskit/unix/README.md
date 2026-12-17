@@ -16,7 +16,7 @@ Add `accesskit_unix = { path = "../accesskit/unix" }` to a neighboring package's
 
 Each window keeps two consumer trees. The live tree answers D-Bus calls. A shadow tree holds the state before the latest update. `updateWindow` applies the update to the live tree, then derives events by comparing the old and new state of only the nodes in the consumer delta, as upstream's event collector does. Finally it applies a copy of the update to the shadow tree. Replies are computed on demand from the live tree. Nothing is cached per node.
 
-The package is organized like upstream: [node.vel](node.vel) holds states, interfaces, names and geometry, [text.vel](text.vel) holds text positions, ranges and attributes, [model.vel](model.vel) holds windows and event collection, [payload.vel](payload.vel) holds cache items and signals, and [server.vel](server.vel) answers method calls.
+The package is organized like upstream: [node.vel](node.vel) holds states, interfaces, names and geometry, [text.vel](text.vel) maps AT-SPI offsets, granularities and attributes onto the consumer's text positions and ranges, [model.vel](model.vel) holds windows and event collection, [payload.vel](payload.vel) holds cache items and signals, and [server.vel](server.vel) answers method calls.
 
 ## Coverage
 
@@ -27,7 +27,7 @@ The service implements every interface that upstream does: Accessible, Action, A
 * Method arguments are checked against the expected signature. A mismatch returns InvalidArgs. Upstream reads arguments without checking the signature first.
 * When the host has not called `setToolkit`, the application reports the toolkit name and version from the first window's tree. Upstream reports empty strings.
 * Text also answers `GetCharacterAtOffset`, which upstream does not.
-* Text navigation is implemented in this package. The consumer's own text ranges are not used yet, so the two copies may later be merged.
+* Text navigation uses the consumer's positions and ranges, so it shares the consumer's differences from upstream. For example, a text run without character lengths counts Unicode scalars, and a range whose character metrics are shorter than its run has no bounds instead of trapping.
 * An update that grafts a subtree reports the focused node of the parent tree as upstream does. The raw focused node used for the focusable state is tracked per window.
 
 ## Performance
