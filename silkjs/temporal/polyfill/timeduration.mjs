@@ -1,5 +1,6 @@
 import {
   // constructors and similar
+  BigInt as BigIntCtor,
   Number as NumberCtor,
 
   // error constructors
@@ -49,6 +50,21 @@ export class TimeDuration {
     const diff = bigInt(epochNanosecondsTo) - bigInt(epochNanosecondsFrom);
     // No extra validate step. Should instead fail assertion if too big
     return new TimeDuration(diff);
+  }
+
+  // The time of a duration's days and time units. Small fields add up
+  // exactly as Numbers, which avoids most BigInt arithmetic.
+  static fromDurationFields(h, min, s, ms, µs, ns, days) {
+    const small = 1048576;
+    if (
+      MathAbs(days) < small && MathAbs(h) < small && MathAbs(min) < small && MathAbs(s) < small &&
+      MathAbs(ms) < small && MathAbs(µs) < small && MathAbs(ns) < small
+    ) {
+      const seconds = days * 86400 + h * 3600 + min * 60 + s;
+      const subseconds = ms * 1e6 + µs * 1e3 + ns;
+      return new TimeDuration(BigIntCtor(seconds) * NS_PER_SECOND + BigIntCtor(subseconds));
+    }
+    return TimeDuration.fromComponents(h, min, s, ms, µs, ns).add24HourDays(days);
   }
 
   static fromComponents(h, min, s, ms, µs, ns) {

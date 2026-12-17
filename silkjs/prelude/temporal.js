@@ -6,7 +6,7 @@
       __defProp(target, name, { get: all[name], enumerable: true });
   };
 
-  // ../../../../../tmp/tmp.13608DuTY0/shims/es-abstract.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/shims/es-abstract.mjs
   var apply = Reflect.apply;
   var TypeErr = TypeError;
   var NumberCtor = Number;
@@ -132,7 +132,7 @@
   }
   __name(GetIntrinsic, "GetIntrinsic");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/primordials.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/primordials.mjs
   var { isFinite, isNaN, parseFloat, parseInt } = globalThis;
   var {
     Array,
@@ -284,7 +284,7 @@
   var { log, warn } = console;
   var now = performance && performance.now ? performance.now.bind(performance) : Date.now;
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/temporal.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/temporal.mjs
   var temporal_exports = {};
   __export(temporal_exports, {
     Duration: () => Duration,
@@ -298,14 +298,14 @@
     ZonedDateTime: () => ZonedDateTime
   });
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/assert.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/assert.mjs
   function assertNotReached(message) {
     const reason = message ? ` because ${message}` : "";
     throw new Error2(`assertion failure: code should not be reached${reason}`);
   }
   __name(assertNotReached, "assertNotReached");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/slots.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/slots.mjs
   var EPOCHNANOSECONDS = "slot-epochNanoSeconds";
   var ISO_DATE = "slot-iso-date";
   var ISO_DATE_TIME = "slot-iso-date-time";
@@ -369,7 +369,7 @@
   }
   __name(SetSlot, "SetSlot");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/intrinsicclass.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/intrinsicclass.mjs
   var INTRINSICS = {};
   var customUtilInspectFormatters = {
     ["Intl.DateTimeFormat"](depth, options, inspect) {
@@ -448,7 +448,7 @@
   }
   __name(GetIntrinsic2, "GetIntrinsic");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/math.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/math.mjs
   function TruncatingDivModByPowerOf10(x, p) {
     if (x === 0) return { div: x, mod: x };
     const sign2 = MathSign(x);
@@ -509,7 +509,7 @@
   }
   __name(ApplyUnsignedRoundingMode, "ApplyUnsignedRoundingMode");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/monthcode.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/monthcode.mjs
   var digitsForMonthNumber = [];
   for (let i = 0; i < 100; i++) digitsForMonthNumber[i] = i < 10 ? `0${i}` : `${i}`;
   function ParseMonthCode(argument) {
@@ -530,7 +530,7 @@
   }
   __name(CreateMonthCode, "CreateMonthCode");
 
-  // ../../../../../tmp/tmp.13608DuTY0/shims/big-integer.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/shims/big-integer.mjs
   var BigIntCtor = BigInt;
   var SyntaxErr = SyntaxError;
   var RangeErr = RangeError;
@@ -563,7 +563,7 @@
   bigInt.abs = (a) => a < 0n ? -a : a;
   bigInt.compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/timeduration.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/timeduration.mjs
   var NS_PER_SECOND = 1000000000n;
   var TimeDuration = class _TimeDuration {
     static {
@@ -590,6 +590,17 @@
     static fromEpochNsDiff(epochNanosecondsFrom, epochNanosecondsTo) {
       const diff = bigInt(epochNanosecondsTo) - bigInt(epochNanosecondsFrom);
       return new _TimeDuration(diff);
+    }
+    // The time of a duration's days and time units. Small fields add up
+    // exactly as Numbers, which avoids most BigInt arithmetic.
+    static fromDurationFields(h, min, s, ms, \u00B5s, ns, days) {
+      const small = 1048576;
+      if (MathAbs(days) < small && MathAbs(h) < small && MathAbs(min) < small && MathAbs(s) < small && MathAbs(ms) < small && MathAbs(\u00B5s) < small && MathAbs(ns) < small) {
+        const seconds = days * 86400 + h * 3600 + min * 60 + s;
+        const subseconds2 = ms * 1e6 + \u00B5s * 1e3 + ns;
+        return new _TimeDuration(BigInt2(seconds) * NS_PER_SECOND + BigInt2(subseconds2));
+      }
+      return _TimeDuration.fromComponents(h, min, s, ms, \u00B5s, ns).add24HourDays(days);
     }
     static fromComponents(h, min, s, ms, \u00B5s, ns) {
       const totalNs = bigInt(ns) + bigInt(\u00B5s) * 1000n + bigInt(ms) * 1000000n + bigInt(s) * NS_PER_SECOND + bigInt(min) * 60000000000n + bigInt(h) * 3600000000000n;
@@ -660,7 +671,7 @@
     }
   };
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/regex.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/regex.mjs
   var offsetIdentifierNoCapture = /(?:[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)/;
   var tzComponent = /[A-Za-z._][A-Za-z._0-9+-]*/;
   var timeZoneID = new RegExp(
@@ -761,7 +772,7 @@
   );
   var duration = new RegExp(`^([+-])?P${durationDate.source}(?:T(?!$)${durationTime.source})?$`, "i");
 
-  // ../../../../../tmp/tmp.13608DuTY0/native.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/native.mjs
   var hook = globalThis.__temporal;
   delete globalThis.__temporal;
   var MapCtor = Map;
@@ -830,7 +841,7 @@
   }
   __name(format, "format");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/ecmascript.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/ecmascript.mjs
   var MILLISECONDS_PER_DAY = 864e5;
   var NANOSECONDS_PER_DAY = MILLISECONDS_PER_DAY * 1e6;
   var NANOSECONDS_PER_HOUR = 36e11;
@@ -3225,6 +3236,10 @@
   }
   __name(RejectYearMonthRange, "RejectYearMonthRange");
   function RejectDuration(y, mon, w, d, h, min, s, ms, \u00B5s, ns) {
+    const small = 2147483648;
+    if (y >= 0 && mon >= 0 && w >= 0 && d >= 0 && h >= 0 && min >= 0 && s >= 0 && ms >= 0 && \u00B5s >= 0 && ns >= 0 && y < small && mon < small && w < small && d < small && h < small && min < small && s < small && ms < small && \u00B5s < small && ns < small || y <= 0 && mon <= 0 && w <= 0 && d <= 0 && h <= 0 && min <= 0 && s <= 0 && ms <= 0 && \u00B5s <= 0 && ns <= 0 && y > -small && mon > -small && w > -small && d > -small && h > -small && min > -small && s > -small && ms > -small && \u00B5s > -small && ns > -small) {
+      return;
+    }
     let sign2 = 0;
     const fields = [y, mon, w, d, h, min, s, ms, \u00B5s, ns];
     for (let index = 0; index < fields.length; index++) {
@@ -3268,14 +3283,15 @@
   }
   __name(ToInternalDurationRecord, "ToInternalDurationRecord");
   function ToInternalDurationRecordWith24HourDays(duration2) {
-    const time2 = TimeDuration.fromComponents(
+    const time2 = TimeDuration.fromDurationFields(
       GetSlot(duration2, HOURS),
       GetSlot(duration2, MINUTES),
       GetSlot(duration2, SECONDS),
       GetSlot(duration2, MILLISECONDS),
       GetSlot(duration2, MICROSECONDS),
-      GetSlot(duration2, NANOSECONDS)
-    ).add24HourDays(GetSlot(duration2, DAYS));
+      GetSlot(duration2, NANOSECONDS),
+      GetSlot(duration2, DAYS)
+    );
     const date = {
       years: GetSlot(duration2, YEARS),
       months: GetSlot(duration2, MONTHS),
@@ -4452,7 +4468,7 @@
   var OFFSET = new RegExp(`^${offset.source}$`);
   var OFFSET_WITH_PARTS = new RegExp(`^${offsetWithParts.source}$`);
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/calendar.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/calendar.mjs
   function arrayFromSet(src) {
     const valuesIterator = Call(SetPrototypeValues, src, []);
     const result = [];
@@ -5079,7 +5095,7 @@
   __name(calendarImpl, "calendarImpl");
   DefineIntrinsic("calendarImpl", calendarImpl);
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/intl.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/intl.mjs
   var intl_exports = {};
   __export(intl_exports, {
     CreateDateTimeFormat: () => CreateDateTimeFormat,
@@ -5866,7 +5882,7 @@
     }, "formatToParts");
   }
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/instant.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/instant.mjs
   var Instant = class _Instant {
     static {
       __name(this, "Instant");
@@ -6007,7 +6023,7 @@
   };
   MakeIntrinsicClass(Instant, "Temporal.Instant");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/plaindate.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/plaindate.mjs
   var PlainDate = class {
     static {
       __name(this, "PlainDate");
@@ -6221,7 +6237,7 @@
   };
   MakeIntrinsicClass(PlainDate, "Temporal.PlainDate");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/plaindatetime.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/plaindatetime.mjs
   var PlainDateTime = class {
     static {
       __name(this, "PlainDateTime");
@@ -6489,22 +6505,35 @@
   };
   MakeIntrinsicClass(PlainDateTime, "Temporal.PlainDateTime");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/duration.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/duration.mjs
   var Duration = class _Duration {
     static {
       __name(this, "Duration");
     }
     constructor(years = 0, months = 0, weeks = 0, days = 0, hours = 0, minutes = 0, seconds = 0, milliseconds = 0, microseconds = 0, nanoseconds = 0) {
-      years = SnapToInteger(years, "reject", "years");
-      months = SnapToInteger(months, "reject", "months");
-      weeks = SnapToInteger(weeks, "reject", "weeks");
-      days = SnapToInteger(days, "reject", "days");
-      hours = SnapToInteger(hours, "reject", "hours");
-      minutes = SnapToInteger(minutes, "reject", "minutes");
-      seconds = SnapToInteger(seconds, "reject", "seconds");
-      milliseconds = SnapToInteger(milliseconds, "reject", "milliseconds");
-      microseconds = SnapToInteger(microseconds, "reject", "microseconds");
-      nanoseconds = SnapToInteger(nanoseconds, "reject", "nanoseconds");
+      if (typeof years === "number" && years % 1 === 0 && typeof months === "number" && months % 1 === 0 && typeof weeks === "number" && weeks % 1 === 0 && typeof days === "number" && days % 1 === 0 && typeof hours === "number" && hours % 1 === 0 && typeof minutes === "number" && minutes % 1 === 0 && typeof seconds === "number" && seconds % 1 === 0 && typeof milliseconds === "number" && milliseconds % 1 === 0 && typeof microseconds === "number" && microseconds % 1 === 0 && typeof nanoseconds === "number" && nanoseconds % 1 === 0) {
+        years += 0;
+        months += 0;
+        weeks += 0;
+        days += 0;
+        hours += 0;
+        minutes += 0;
+        seconds += 0;
+        milliseconds += 0;
+        microseconds += 0;
+        nanoseconds += 0;
+      } else {
+        years = SnapToInteger(years, "reject", "years");
+        months = SnapToInteger(months, "reject", "months");
+        weeks = SnapToInteger(weeks, "reject", "weeks");
+        days = SnapToInteger(days, "reject", "days");
+        hours = SnapToInteger(hours, "reject", "hours");
+        minutes = SnapToInteger(minutes, "reject", "minutes");
+        seconds = SnapToInteger(seconds, "reject", "seconds");
+        milliseconds = SnapToInteger(milliseconds, "reject", "milliseconds");
+        microseconds = SnapToInteger(microseconds, "reject", "microseconds");
+        nanoseconds = SnapToInteger(nanoseconds, "reject", "nanoseconds");
+      }
       RejectDuration(years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds);
       CreateSlots(this);
       SetSlot(this, YEARS, years);
@@ -6843,7 +6872,7 @@
   };
   MakeIntrinsicClass(Duration, "Temporal.Duration");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/plainmonthday.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/plainmonthday.mjs
   var PlainMonthDay = class {
     static {
       __name(this, "PlainMonthDay");
@@ -6936,7 +6965,7 @@
   };
   MakeIntrinsicClass(PlainMonthDay, "Temporal.PlainMonthDay");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/now.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/now.mjs
   function SystemDateTime(timeZone) {
     return GetISODateTimeFor(timeZone, SystemUTCEpochNanoSeconds());
   }
@@ -6982,7 +7011,7 @@
     configurable: true
   });
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/plaintime.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/plaintime.mjs
   var PlainTime = class _PlainTime {
     static {
       __name(this, "PlainTime");
@@ -7123,7 +7152,7 @@
   };
   MakeIntrinsicClass(PlainTime, "Temporal.PlainTime");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/plainyearmonth.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/plainyearmonth.mjs
   var PlainYearMonth = class {
     static {
       __name(this, "PlainYearMonth");
@@ -7272,7 +7301,7 @@
   };
   MakeIntrinsicClass(PlainYearMonth, "Temporal.PlainYearMonth");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/zoneddatetime.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/zoneddatetime.mjs
   var customResolvedOptions = DateTimeFormat.prototype.resolvedOptions;
   var ZonedDateTime = class _ZonedDateTime {
     static {
@@ -7686,7 +7715,7 @@
   }
   __name(dateTime, "dateTime");
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/legacydate.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/legacydate.mjs
   var LegacyDateImpl = class {
     static {
       __name(this, "LegacyDateImpl");
@@ -7698,7 +7727,7 @@
   };
   var toTemporalInstant = LegacyDateImpl.prototype.toTemporalInstant;
 
-  // ../../../../../tmp/tmp.13608DuTY0/polyfill/shim.mjs
+  // ../../../../../tmp/tmp.FoZD5rX9yZ/polyfill/shim.mjs
   ObjectDefineProperty(globalThis, "Temporal", {
     value: {},
     writable: true,

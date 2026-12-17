@@ -55,16 +55,38 @@ export class Duration {
     microseconds = 0,
     nanoseconds = 0
   ) {
-    years = ES.SnapToInteger(years, 'reject', 'years');
-    months = ES.SnapToInteger(months, 'reject', 'months');
-    weeks = ES.SnapToInteger(weeks, 'reject', 'weeks');
-    days = ES.SnapToInteger(days, 'reject', 'days');
-    hours = ES.SnapToInteger(hours, 'reject', 'hours');
-    minutes = ES.SnapToInteger(minutes, 'reject', 'minutes');
-    seconds = ES.SnapToInteger(seconds, 'reject', 'seconds');
-    milliseconds = ES.SnapToInteger(milliseconds, 'reject', 'milliseconds');
-    microseconds = ES.SnapToInteger(microseconds, 'reject', 'microseconds');
-    nanoseconds = ES.SnapToInteger(nanoseconds, 'reject', 'nanoseconds');
+    // Integral Numbers need no conversion beyond -0 to +0.
+    if (
+      typeof years === 'number' && years % 1 === 0 && typeof months === 'number' && months % 1 === 0 &&
+      typeof weeks === 'number' && weeks % 1 === 0 && typeof days === 'number' && days % 1 === 0 &&
+      typeof hours === 'number' && hours % 1 === 0 && typeof minutes === 'number' && minutes % 1 === 0 &&
+      typeof seconds === 'number' && seconds % 1 === 0 &&
+      typeof milliseconds === 'number' && milliseconds % 1 === 0 &&
+      typeof microseconds === 'number' && microseconds % 1 === 0 &&
+      typeof nanoseconds === 'number' && nanoseconds % 1 === 0
+    ) {
+      years += 0;
+      months += 0;
+      weeks += 0;
+      days += 0;
+      hours += 0;
+      minutes += 0;
+      seconds += 0;
+      milliseconds += 0;
+      microseconds += 0;
+      nanoseconds += 0;
+    } else {
+      years = ES.SnapToInteger(years, 'reject', 'years');
+      months = ES.SnapToInteger(months, 'reject', 'months');
+      weeks = ES.SnapToInteger(weeks, 'reject', 'weeks');
+      days = ES.SnapToInteger(days, 'reject', 'days');
+      hours = ES.SnapToInteger(hours, 'reject', 'hours');
+      minutes = ES.SnapToInteger(minutes, 'reject', 'minutes');
+      seconds = ES.SnapToInteger(seconds, 'reject', 'seconds');
+      milliseconds = ES.SnapToInteger(milliseconds, 'reject', 'milliseconds');
+      microseconds = ES.SnapToInteger(microseconds, 'reject', 'microseconds');
+      nanoseconds = ES.SnapToInteger(nanoseconds, 'reject', 'nanoseconds');
+    }
 
     ES.RejectDuration(years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds);
 

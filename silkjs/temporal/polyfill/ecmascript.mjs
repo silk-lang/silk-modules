@@ -2735,6 +2735,19 @@ function RejectYearMonthRange({ year, month }) {
 }
 
 export function RejectDuration(y, mon, w, d, h, min, s, ms, µs, ns) {
+  // Fields below 2^31 in magnitude with one sign always pass: the time
+  // units then total far less than 2^53 seconds.
+  const small = 2147483648;
+  if (
+    (y >= 0 && mon >= 0 && w >= 0 && d >= 0 && h >= 0 && min >= 0 && s >= 0 && ms >= 0 && µs >= 0 && ns >= 0 &&
+      y < small && mon < small && w < small && d < small && h < small && min < small && s < small &&
+      ms < small && µs < small && ns < small) ||
+    (y <= 0 && mon <= 0 && w <= 0 && d <= 0 && h <= 0 && min <= 0 && s <= 0 && ms <= 0 && µs <= 0 && ns <= 0 &&
+      y > -small && mon > -small && w > -small && d > -small && h > -small && min > -small && s > -small &&
+      ms > -small && µs > -small && ns > -small)
+  ) {
+    return;
+  }
   let sign = 0;
   const fields = [y, mon, w, d, h, min, s, ms, µs, ns];
   for (let index = 0; index < fields.length; index++) {
@@ -2778,14 +2791,15 @@ export function ToInternalDurationRecord(duration) {
 }
 
 export function ToInternalDurationRecordWith24HourDays(duration) {
-  const time = TimeDuration.fromComponents(
+  const time = TimeDuration.fromDurationFields(
     GetSlot(duration, HOURS),
     GetSlot(duration, MINUTES),
     GetSlot(duration, SECONDS),
     GetSlot(duration, MILLISECONDS),
     GetSlot(duration, MICROSECONDS),
-    GetSlot(duration, NANOSECONDS)
-  ).add24HourDays(GetSlot(duration, DAYS));
+    GetSlot(duration, NANOSECONDS),
+    GetSlot(duration, DAYS)
+  );
   const date = {
     years: GetSlot(duration, YEARS),
     months: GetSlot(duration, MONTHS),
