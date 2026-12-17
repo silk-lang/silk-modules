@@ -73,6 +73,10 @@ every class exists, with that type's prototype as capture 1.
   once and stores it back (`temporalMaterialize`). Native code must read the
   slot with `temporalIsoDate(vm, object, &mut [3]i64)`, which handles both
   forms, and never with `temporalGet` plus `getField`.
+- `temporalFresh(vm, proto)`: a new Temporal object with its prototype linked
+  directly. Every creator must start with it; `setPrototype` costs more than
+  the rest of the object. The slot record grows only to the highest slot id
+  set, so `temporalPut` can allocate (it returns a Result).
 - `temporalIsoName(vm)`: the interned `"iso8601"` string, cached per string sweep.
 
 - `temporalNewDate(vm, proto, y, m, d, calendar)`, `temporalNewDuration(vm, proto, &fields)`.
@@ -80,6 +84,9 @@ every class exists, with that type's prototype as capture 1.
 - `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
   without running script (1 ISO, 2 other calendar, 0 not handled).
 - `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
+- `temporalCalendarKind` (calendar id to `calendar.vel` kind, -1 unknown),
+  `temporalCalendarGetter(vm, id, kind, epochDay)`: the same getters for every
+  other calendar; `temporalSameCalendar`.
 - `temporalDate`, `temporalDigits`: ISO text formatting.
 - **Options.** `temporalReadOptions(vm, options, &mut TemporalOptions)` reads
   every option key (`TEMPORAL_OPTION_KEYS`) only when no read can run script:
@@ -109,7 +116,9 @@ every class exists, with that type's prototype as capture 1.
 
 - PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
   options, `equals`, `until`/`since` with default options, `compare`, and
-  `from` for PlainDate values and plain `YYYY-MM-DD` strings. ISO calendar only.
+  `from` for PlainDate values and plain `YYYY-MM-DD` strings. Getters, `toString`, `add`/`subtract`, `equals` and
+  `until`/`since` work in every calendar. Options: `overflow` for `add`/`subtract`/`from`,
+  `largestUnit` for `until`/`since` (rounding still goes to the polyfill), `calendarName` for `toString`.
 - PlainTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
   `equals`, `round`, `until`, `since`, `compare`, `from`, with options.
 - PlainDateTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
