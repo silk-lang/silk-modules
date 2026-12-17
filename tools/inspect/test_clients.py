@@ -44,6 +44,8 @@ class App(socketserver.StreamRequestHandler):
     def handle(self):
         message = json.loads(self.rfile.readline())
         self.server.calls.append(message)
+        if not isinstance(message, dict):
+            return
         cmd = message["cmd"]
         answer = {"ok": True}
         if cmd == "hello":
@@ -52,7 +54,7 @@ class App(socketserver.StreamRequestHandler):
                                                 "inputSchema": {"type": "object"}}]}]
         elif cmd == "wait":
             self.server.waits += 1
-            if self.server.waits % 2:
+            if self.server.waits % 2 or message.get("testId") == "never":
                 answer = {"ok": False, "pending": True}
         elif cmd == "snapshot":
             answer["text"] = "☀\nsecond line\n"
@@ -85,9 +87,12 @@ def exercise(server, address, directory):
         return proc.stdout
 
     assert cli("snapshot") == "☀\nsecond line\n"
-    assert json.loads(cli("snapshot", "--json"))["text"] == "☀\nsecond line\n"
+    # Text replies print their text even with --json, as in Silk.
+    assert cli("snapshot", "--json") == "☀\nsecond line\n"
     assert json.loads(cli("wait"))["ok"] and server.waits == 2
-    cli("wait", "--timeout", "8", expected=1)
+    waited = subprocess.run([BIN / "ui-inspect-cli", "--connect", address, "wait", "--timeout", "8", "--test-id", "never"],
+                            timeout=10, capture_output=True, text=True)
+    assert waited.returncode == 1 and waited.stderr == "ui-inspect-cli: timed out\n", waited
     cli("pick", "x", "2", expected=2)
     cli("raw", "[]", expected=2)
     cli("raw", '{"cmd":"bad"}', expected=2)
@@ -96,10 +101,10 @@ def exercise(server, address, directory):
     cli("set-style", 'font: "test"', "--node", "33")
     assert server.calls[-1] == dict(cmd="setStyle", id=1, style='font: "test"', node=33)
     sheet = directory / "sheet.png"
-    cli("capture", sheet, "--count", "25", expected=2)
+    cli("capture", sheet, "--count", "25", expected=1)
     cli("capture", sheet, "--count", "2", "--interval", "16", "--tile-width", "160")
     check_sheet(sheet.read_bytes())
-    assert server.calls[-1] == dict(cmd="screenshot", maxWidth=160)
+    assert server.calls[-1] == dict(cmd="screenshot", count=2, intervalMs=16, tileWidth=160, maxWidth=160)
 
     lines = ["!", '{"method":"notifications/initialized"}', '{"id":0}', '{"method":"missing","id":1}']
     for method, params in [
@@ -125,14 +130,14 @@ def exercise(server, address, directory):
     assert base64.b64decode(replies[8]["result"]["content"][0]["data"]) == frame(4, 2)
     assert all(r["error"]["code"] == -32602 for r in replies[9:12])
     assert '"frame":5' in replies[12]["result"]["content"][1]["text"]
-    assert server.calls[-2:] == [dict(cmd="screenshot", maxWidth=160)] * 2
+    assert server.calls[-2:] == [dict(cmd="screenshot", count=2, intervalMs=100, columns=2, tileWidth=160, maxWidth=160)] * 2
     content = replies[12]["result"]["content"]
     assert content[0]["type"] == "image" and content[0]["mimeType"] == "image/png"
     check_sheet(base64.b64decode(content[0]["data"]), (b"\xff\x00\x00\xff", b"\x00\x00\xff\xff"))
     samples = json.loads(content[1]["text"].split("Samples: ")[1])
     assert [sample["frame"] for sample in samples] == [4, 5]
     assert 10 <= samples[0]["elapsedMs"] < samples[1]["elapsedMs"] and samples[1]["elapsedMs"] >= 109
-    assert sum(call["cmd"] == "screenshot" for call in server.calls) == 5
+    assert sum(isinstance(call, dict) and call["cmd"] == "screenshot" for call in server.calls) == 5
     source = {"a": [1, -2500.5, True, False, None], "b": 'q"\n', "c": {}}
     raw = cli("raw", json.dumps(dict(cmd="echo", **source)))
     assert json.loads(raw)["echo"] == dict(cmd="echo", **source)

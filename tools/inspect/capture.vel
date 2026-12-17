@@ -1,41 +1,41 @@
-// Adapted from ui-inspect-server's capture.silk. Assemble the contact sheet
-// in the client. A resize changes the sample bounds, never the sheet stride.
-import ui_inspect_server { Address, request, Error }
-import ui_inspect { field, flag, value, number }
-import std.json { JsonDoc, JsonId }
+// Adapted from ui-inspect-server's capture.silk. The client assembles the
+// contact sheet. A resize changes the sample bounds, never the sheet stride.
+// Captions show sample, elapsed milliseconds and source frame. Repeated frame
+// numbers expose a stalled presentation.
+import std.json { JsonDoc, JsonId, JsonKind }
 import std.encoding.base64
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
-import std.thread { sleepMs }
-import std.time { Instant }
 import codec
 import graphics.png
 
-pub owned struct Sheet {
-  pub width: usize,
-  pub height: usize,
-  pub samples: ByteBuf,
-  pub bytes: ByteBuf,
+pub enum Problem { Decode, Memory }
+
+// One capture holds at most 24 thumbnails and waits at most 60 seconds
+// between samples.
+pub owned struct Capture {
+  pub count: u32,
+  pub interval: u64,
+  pub columns: u32,
+  pub tileWidth: u32,
+  pub taken: u32,
+  tileHeight: u32,
+  width: usize,
+  height: usize,
+  sheet: Vec<u32>,
+  metadata: ByteBuf,
+  bytes: ByteBuf,
+  pixels: Vec<u32>,
+  scratch: ByteBuf,
+  label: ByteBuf,
 }
 
-struct Options { count: usize, interval: u64, columns: usize, width: usize }
-
-fn option(doc: &JsonDoc, at: JsonId, key: str, fallback: u64) -> u64 {
-  if (value(doc, at, key).isNone()) return fallback;
-  return number(doc, at, key, 0);
-}
-
-fn options(doc: &JsonDoc, at: JsonId) -> Option<Options> {
-  count := option(doc, at, "count", 10);
-  interval := option(doc, at, "intervalMs", 100);
-  columns := option(doc, at, "columns", count < 5 ? count : 5);
-  width := option(doc, at, "tileWidth", 480);
-  if (count < 1 || count > 24 || interval < 16 || interval > 60000
-    || columns < 1 || columns > 6 || columns > count || width < 160 || width > 800) return .None;
-  opts: Options = { @cast<usize>(count), interval, @cast<usize>(columns), @cast<usize>(width) };
-  return .Some(opts);
+fn integer(doc: &JsonDoc, at: JsonId, key: str, fallback: u64) -> u64 {
+  if (at.isNone() || doc.kind(at) != JsonKind.Object) return fallback;
+  found := match doc.get(at, key) { .Some(v) => v, .None => { return fallback; } };
+  return match doc.asU64(found) { .Some(n) => n, .None => 0xffffffffffffffffu64 };
 }
 
 fn glyph(c: u8) -> u32 {
@@ -46,20 +46,23 @@ fn glyph(c: u8) -> u32 {
   };
 }
 
-fn caption(data: &mut [u32], stride: usize, x: usize, y: usize, label: str) {
+// Tiny bitmap captions avoid a font dependency in the clients.
+fn caption(data: &mut [u32], stride: usize, rows: usize, x: usize, y: usize, label: str) {
   for (i: usize = 0; i < label.len; i++) {
     bits := glyph(label[i]);
     for (row: usize = 0; row < 10; row++) {
       for (col: usize = 0; col < 6; col++) {
         px := x + i * 8 + col;
-        if (px < stride && ((bits >> @cast<u32>(14 - (row / 2 * 3 + col / 2))) & 1) != 0)
-          data[(y + row) * stride + px] = 0x30372effu32;
+        py := y + row;
+        if (px < stride && py < rows && ((bits >> @cast<u32>(14 - (row / 2 * 3 + col / 2))) & 1) != 0)
+          data[py * stride + px] = 0x30372effu32;
       }
     }
   }
 }
 
-fn thumbnail(src: &[u32], sw: usize, sh: usize, dest: &mut [u32], stride: usize,
+// A box average retains thin strokes when reducing a capture to a cell.
+pub fn thumbnail(src: &[u32], sw: usize, sh: usize, dest: &mut [u32], stride: usize,
   x: usize, y: usize, w: usize, h: usize) {
   dw := w;
   dh := sh * w / sw;
@@ -67,6 +70,7 @@ fn thumbnail(src: &[u32], sw: usize, sh: usize, dest: &mut [u32], stride: usize,
     dh = h;
     dw = sw * h / sh;
   }
+  if (dw == 0 || dh == 0) return;
   ox := x + (w - dw) / 2;
   oy := y + (h - dh) / 2;
   for (dy: usize = 0; dy < dh; dy++) {
@@ -84,8 +88,8 @@ fn thumbnail(src: &[u32], sw: usize, sh: usize, dest: &mut [u32], stride: usize,
         for (sx := x0; sx < x1 || sx == x0; sx++) {
           p := src[sy * sw + sx];
           r += @cast<u64>(p >> 24);
-          g += @cast<u64>((p >> 16)&255);
-          b += @cast<u64>((p >> 8)&255);
+          g += @cast<u64>((p >> 16) & 255);
+          b += @cast<u64>((p >> 8) & 255);
           alpha += @cast<u64>(p & 255);
           samples++;
         }
@@ -96,77 +100,126 @@ fn thumbnail(src: &[u32], sw: usize, sh: usize, dest: &mut [u32], stride: usize,
   }
 }
 
-fn alloc(r: Result<bool, AllocError>) -> Result<bool, Error> {
-  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
+fn memory(r: Result<bool, AllocError>) -> Result<bool, Problem> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Memory) };
 }
 
-fn metadata(buf: &mut ByteBuf, label: &mut ByteBuf, i: u64, ms: u64, frame: u64) -> Result<bool, AllocError> {
-  if (i > 1) try buf.push(',');
-  try buf.pushStr("{\"sample\":");
-  try buf.pushU64(i);
-  try buf.pushStr(",\"elapsedMs\":");
-  try buf.pushU64(ms);
-  try buf.pushStr(",\"frame\":");
-  try buf.pushU64(frame);
-  try buf.push('}');
-  label.clear();
-  try label.pushU64(i);
-  try label.pushStr(" +");
-  try label.pushU64(ms);
-  try label.pushStr("ms f");
-  return label.pushU64(frame);
-}
-
-pub fn collect(a: AllocRef, addr: Address, args: &JsonDoc, at: JsonId, timeout: u64) -> Result<Sheet, Error> {
-  opts := match options(args, at) { .Some(o) => o, .None => { return .Err(.Malformed); }, };
-  line := ByteBuf.new(a);
-  try alloc(line.pushStr("{\"cmd\":\"screenshot\",\"maxWidth\":"));
-  try alloc(line.pushU64(@cast<u64>(opts.width)));
-  try alloc(line.push('}'));
-  sheet: Sheet = { opts.columns * (opts.width + 8) + 8, 0, ByteBuf.new(a), ByteBuf.new(a) };
-  tileHeight: usize = 0;
-  dest := Vec<u32>.new(a);
-  pixels := Vec<u32>.new(a);
-  bytes := ByteBuf.new(a);
-  scratch := ByteBuf.new(a);
-  label := ByteBuf.new(a);
-  start := Instant.now();
-  for (i: usize = 0; i < opts.count; i++) {
-    // Keep sample times relative to the first request. PNG processing
-    // and transport latency already count toward the current interval.
-    due := @cast<u64>(i) * opts.interval;
-    now := start.elapsed().asMs();
-    if (now < due) sleepMs(due - now);
-    doc := try request(a, addr, line.asStr(), timeout);
-    elapsed := start.elapsed().asMs();
-    root := doc.root();
-    if (!flag(&doc, root, "ok")) return .Err(.Network);
-    data := field(&doc, root, "png");
-    size := match base64.decodedLength(data, .Standard) { .Ok(n) => n, .Err(_) => { return .Err(.TooLong); }, };
-    if (size > 67108864) return .Err(.TooLong);
-    bytes.clear();
-    try alloc(bytes.pushRepeated(0, size));
-    if let .Err(_) = base64.decode(data, bytes.asMutBytes(), .Standard) { return .Err(.TooLong); }
-    info := match codec.inspect(bytes.asBytes()) { .Some(v) => v, .None => { return .Err(.TooLong); }, };
-    pixels.clear();
-    scratch.clear();
-    try alloc(pixels.pushRepeated(0, info.pixelCount));
-    try alloc(scratch.pushRepeated(0, info.scratchSize));
-    if (!codec.decode(bytes.asBytes(), pixels.asMutSlice(), scratch.asMutBytes())) return .Err(.TooLong);
-    if (i == 0) {
-      tileHeight = info.height * opts.width / info.width;
-      if (tileHeight > 600) tileHeight = 600;
-      if (tileHeight == 0) tileHeight = 1;
-      sheet.height = ((opts.count + opts.columns - 1) / opts.columns) * (tileHeight + 32) + 8;
-      try alloc(dest.pushRepeated(0xeff1ecffu32, sheet.width * sheet.height));
-    }
-    x := 8 + (i % opts.columns) * (opts.width + 8);
-    y := 8 + (i / opts.columns) * (tileHeight + 32);
-    try alloc(metadata(&mut sheet.samples, &mut label, @cast<u64>(i) + 1, elapsed, number(&doc, root, "frame", 0)));
-    thumbnail(pixels.asSlice(), info.width, info.height, dest.asMutSlice(), sheet.width, x, y + 24, opts.width, tileHeight);
-    caption(dest.asMutSlice(), sheet.width, x + 4, y + 4, label.asStr());
+impl Capture {
+  pub fn make(a: AllocRef) -> Self {
+    c: Self = { .count = 10, .interval = 100, .columns = 5, .tileWidth = 480, .taken = 0, .tileHeight = 0,
+      .width = 0, .height = 0, .sheet = Vec<u32>.new(a), .metadata = ByteBuf.new(a), .bytes = ByteBuf.new(a),
+      .pixels = Vec<u32>.new(a), .scratch = ByteBuf.new(a), .label = ByteBuf.new(a) };
+    return c;
   }
-  try alloc(sheet.bytes.pushRepeated(0, png.encodedSize(sheet.width, sheet.height)));
-  if (!png.encodePixels(sheet.width, sheet.height, dest.asSlice(), sheet.bytes.asMutBytes())) return .Err(.TooLong);
-  return .Ok(sheet);
+
+  pub fn reset(self: &mut Self) {
+    self.count = 10;
+    self.interval = 100;
+    self.columns = 5;
+    self.tileWidth = 480;
+    self.taken = 0;
+    self.tileHeight = 0;
+    self.width = 0;
+    self.height = 0;
+    self.sheet.clear();
+    self.metadata.clear();
+  }
+
+  // Validates the options before allocating or asking the app for captures.
+  pub fn configure(self: &mut Self, doc: &JsonDoc, args: JsonId) -> bool {
+    count := integer(doc, args, "count", 10);
+    interval := integer(doc, args, "intervalMs", 100);
+    columns := integer(doc, args, "columns", count < 5 ? count : 5);
+    width := integer(doc, args, "tileWidth", 480);
+    if (count < 1 || count > 24 || interval < 16 || interval > 60000 || columns < 1 || columns > 6
+      || columns > count || width < 160 || width > 800) return false;
+    self.count = @cast<u32>(count);
+    self.interval = interval;
+    self.columns = @cast<u32>(columns);
+    self.tileWidth = @cast<u32>(width);
+    return true;
+  }
+
+  // Adds a screenshot reply and its arrival time. The first screenshot fixes
+  // the tile aspect ratio. Later resizes are fitted inside it.
+  pub fn append(self: &mut Self, doc: &JsonDoc, reply: JsonId, elapsed: u64) -> Result<bool, Problem> {
+    data: str = match doc.getStr(reply, "png") { .Some(s) => s, .None => "" };
+    size := match base64.decodedLength(data, .Standard) { .Ok(n) => n, .Err(_) => { return .Err(.Decode); } };
+    if (size > 67108864) return .Err(.Decode);
+    self.bytes.clear();
+    try memory(self.bytes.pushRepeated(0, size));
+    written := match base64.decode(data, self.bytes.asMutBytes(), .Standard) {
+      .Ok(n) => n, .Err(_) => { return .Err(.Decode); },
+    };
+    self.bytes.truncate(written);
+    info := match codec.inspect(self.bytes.asBytes()) { .Some(v) => v, .None => { return .Err(.Decode); } };
+    if (info.width == 0 || info.height == 0) return .Err(.Decode);
+    self.pixels.clear();
+    self.scratch.clear();
+    try memory(self.pixels.pushRepeated(0, info.pixelCount));
+    try memory(self.scratch.pushRepeated(0, info.scratchSize));
+    if (!codec.decode(self.bytes.asBytes(), self.pixels.asMutSlice(), self.scratch.asMutBytes())) return .Err(.Decode);
+    tile := @cast<usize>(self.tileWidth);
+    columns := @cast<usize>(self.columns);
+    if (self.taken == 0) {
+      th := info.height * tile / info.width;
+      if (th > 600) th = 600;
+      if (th < 1) th = 1;
+      self.tileHeight = @cast<u32>(th);
+      self.width = columns * (tile + 8) + 8;
+      self.height = ((@cast<usize>(self.count) + columns - 1) / columns) * (th + 32) + 8;
+      self.sheet.clear();
+      try memory(self.sheet.pushRepeated(0xeff1ecffu32, self.width * self.height));
+    }
+    th := @cast<usize>(self.tileHeight);
+    taken := @cast<usize>(self.taken);
+    frame: u64 = match doc.get(reply, "frame") {
+      .Some(f) => match doc.asU64(f) { .Some(n) => n, .None => 0 }, .None => 0,
+    };
+    x := 8 + (taken % columns) * (tile + 8);
+    y := 8 + (taken / columns) * (th + 32);
+    label := &mut self.label;
+    label.clear();
+    try memory(label.pushU64(@cast<u64>(self.taken) + 1));
+    try memory(label.pushStr(" +"));
+    try memory(label.pushU64(elapsed));
+    try memory(label.pushStr("ms f"));
+    try memory(label.pushU64(frame));
+    thumbnail(self.pixels.asSlice(), info.width, info.height, self.sheet.asMutSlice(), self.width, x, y + 24, tile, th);
+    caption(self.sheet.asMutSlice(), self.width, self.height, x + 4, y + 4, label.asStr());
+    if (self.taken != 0) try memory(self.metadata.push(','));
+    try memory(self.metadata.pushStr("{\"sample\":"));
+    try memory(self.metadata.pushU64(@cast<u64>(self.taken) + 1));
+    try memory(self.metadata.pushStr(",\"elapsedMs\":"));
+    try memory(self.metadata.pushU64(elapsed));
+    try memory(self.metadata.pushStr(",\"frame\":"));
+    try memory(self.metadata.pushU64(frame));
+    try memory(self.metadata.push('}'));
+    self.taken++;
+    return .Ok(true);
+  }
+
+  // A screenshot-shaped reply with the mosaic and the timing metadata.
+  pub fn finish(self: &mut Self, out: &mut ByteBuf) -> Result<bool, Problem> {
+    if (self.taken == 0) return .Ok(false);
+    self.bytes.clear();
+    try memory(self.bytes.pushRepeated(0, png.encodedSize(self.width, self.height)));
+    if (!png.encodePixels(self.width, self.height, self.sheet.asSlice(), self.bytes.asMutBytes())) return .Err(.Memory);
+    out.clear();
+    try memory(out.pushStr("{\"ok\":true,\"scale\":1,\"width\":"));
+    try memory(out.pushU64(@cast<u64>(self.width)));
+    try memory(out.pushStr(",\"height\":"));
+    try memory(out.pushU64(@cast<u64>(self.height)));
+    try memory(out.pushStr(",\"samples\":["));
+    try memory(out.pushStr(self.metadata.asStr()));
+    try memory(out.pushStr("],\"png\":\""));
+    n := match base64.encodedLength(self.bytes.len(), .Standard) { .Ok(n) => n, .Err(_) => { return .Err(.Memory); } };
+    offset := out.len();
+    try memory(out.pushRepeated(0, n));
+    if let .Err(_) = base64.encode(self.bytes.asBytes(), out.asMutBytes()[offset..], .Standard) { return .Err(.Memory); }
+    try memory(out.pushStr("\"}"));
+    return .Ok(true);
+  }
+
+  pub fn timings(self: &Self) -> str { return self.metadata.asStr(); }
 }
