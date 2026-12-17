@@ -10,6 +10,7 @@ test "$("$cli" builtins/listen-and-await.mjs)" = 'listen and await passed'
 test "$("$cli" builtins/os-api.mjs)" = 'os api passed'
 test "$("$cli" builtins/process-os.cjs)" = "$(cat builtins/process-os.expected)"
 test "$("$cli" builtins/fs-streams.cjs)" = "$(cat builtins/fs-streams.expected)"
+test "$("$cli" builtins/gc-bounded.cjs)" = "collections keep memory bounded and parsers alive"
 if [ "$#" -ge 2 ]; then
   actual=$("$cli" "$2/process-diagnostics-smoke.cjs")
   test "$actual" = 'Process diagnostics smoke passed'
