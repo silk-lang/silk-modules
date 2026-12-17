@@ -33,7 +33,7 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gfx-api gate A, headless UI, extrusion, sparse draw and overlay at scale 2 | `gfx/api/tests/main.vel` | covered, added here |
 | gfx-api gate B, collection-only font registration | `gfx/api/tests/main.vel` | covered |
 | gfx-api gate C, cold zero-copy SVG fonts | `gfx/api/tests/main.vel` | covered, plus a check that the cold lazy source stays unopened |
-| gfx-api gate D, CanvasEngine shared image negotiation | `gfx/engine/example` RGBA and BGRA canvas tests | partial: zero-copy and CPU paths, resize and opaque default are exercised, the cross-device presenter consumer is not |
+| gfx-api gate D, CanvasEngine shared image negotiation | `gfx/api/tests/canvas_tests.vel`, `gfx/engine/example` RGBA and BGRA canvas tests | covered on Linux with Silk's assertions: feature negotiation against a consumer device, opaque default, one CPU frame per present through a Loom `CanvasPresenter`, resize, teardown order and the CPU-only engine. The zero-copy import branch needs IOSurface and runs only on Apple hardware |
 | gfx-api gate E, device loss | `gfx/api/tests/main.vel`, engine example | covered |
 | gfx-api gate F, input dispatch and events | `gfx/api/tests/main.vel` | covered, added here |
 | gfx-api gate G, raycast | engine example | covered |
@@ -70,12 +70,18 @@ module compared with the port.
   renderToView resize unconfigureWindow dispose`, world planes `WorldPlane
   setWorldPlanes raycastWorldPlanes`, Mode 2 `setMode2Root hasMode2Root
   bindCanvasSurface` and `uiRootEventCount uiFocusSurface
-  setUiSurfaceEmitResizeEvents resizeUiSurface uiLayoutSurface`. Still
-  missing: `withCustomWgsl` and `withOrb` on the facade (the engine takes
-  custom WGSL through `startShaderGraph`), and the CanvasEngine wrapper of
-  gate D. renderToView takes a caller texture with CopyDst usage rather than
-  a view, and world planes sample the surface texture without Silk's linear
-  mip chain.
+  setUiSurfaceEmitResizeEvents resizeUiSurface uiLayoutSurface`, the
+  `CanvasEngine` wrapper of gate D, `PointLight.withOrb setPointLights`,
+  `ShaderGraphRequest.withCustomWgsl updateShaderGraphSync startShaderGraph
+  pollShaderGraph`, several live UI surfaces at once (`provideNodes` gives
+  each extra root its node arena, as SurfaceRuntime keeps one tree per
+  surface) and world planes that sample a linear RGBA16Float mip chain of
+  their surface (`worldPlaneMipLevels`). renderToView takes a caller texture
+  with CopyDst usage rather than a view: the engine renders into its own
+  target and copies the result out, WebGPU copies need a texture, and a
+  view cannot be traced back to its texture (Dawn has no
+  `wgpuTextureViewGetTexture`). Rendering straight into a caller view would
+  need a blit pipeline per caller format, which the texture form avoids.
 - motion (12): `applyWire dispatchInput takeEvents uiTree` are present as
   `UiHost.applyWireTo` and `StyledUiTree.dispatchInput/takeEvents/tree`.
   Mode 2 (`ExternalSurfaceBinding renderMode2SurfaceToView`) is
@@ -84,9 +90,12 @@ module compared with the port.
   The rest (`bakeIfDirty mirrorTreeUploads syncAndClearUploads
   collectSurfaceSnapshot meshDraw extrudeSurfaceText`) are covered by
   `motion/gpu` SurfaceBaker and `gfx/api` under other names.
-- loom (43): mostly test scenes and erased helpers. Missing behaviour:
-  `viewport3dSurface WorldPlaneTarget`. The facade's External target and
-  world planes they build on now exist.
+- loom (43): mostly test scenes and erased helpers. `viewport3dSurface`
+  and `WorldPlaneTarget` are present: `ReconciledFrame.worldPlaneTargets`
+  lists pickable planes with root-first ancestor keys, node indices and
+  event masks, plane hits index that list, and an active
+  `viewport3dSurface` sets `hasMode2Root mode2Root mode2CanvasId` for the
+  host to pass to `Engine.setMode2Root`.
 - ui_bridge (2): `createWithFonts engineRef`, facade plumbing.
 - wasm_showcase (4): studio texture and plinth helpers of the showcase app.
 
@@ -94,7 +103,7 @@ module compared with the port.
 
 - Gate 19 ported with Silk's assertions.
 - Gate 24 darwin branch gained Silk's invalid source check and kernels.
-- `gfx/api`: native Engine facade and gfx-api gates A, E and F.
+- `gfx/api`: native Engine facade and gfx-api gates A, D (CPU path), E and F.
 - `CanvasEngine.setOverlayTextures`: engine textures composited over the frame.
 - Overlay bind groups that sample engine textures are built with the custom
   uploads, so a restack no longer leaves them pointing at freed views.
@@ -116,7 +125,7 @@ module compared with the port.
 
 ## Counts
 
-Of the 33 rows above, 30 are covered, 2 are partial (the darwin branch of
-gate 24, compiled but not run on Apple hardware, and gfx-api gate D) and 1
+Of the 33 rows above, 31 are covered, 1 is partial (the darwin branch of
+gate 24, compiled but not run on Apple hardware) and 1
 is missing (Phase4a). Catalog rows moved to ported: math, scene, gpu, svg,
 shader_graph, wasm_core, wasm_motion and gfx_wasm_smoke.
