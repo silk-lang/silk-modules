@@ -50,8 +50,9 @@ const K_F64: u8 = 1;
 const K_BOOL: u8 = 2;
 const K_UNDEF: u8 = 3;
 const K_UNINIT: u8 = 4;
-// An argument cell before its guard: only in the entry block's exit.
-const K_ARG: u8 = 5;
+// A boxed value of any tag but Uninitialized (Type.Value): arguments, non-number constants,
+// and where numbers, bools and undefined meet each other.
+const K_VALUE: u8 = 5;
 // Paths meeting with different kinds: never read before written again, written as
 // uninitialized on exits.
 const K_DEAD: u8 = 6;
@@ -90,6 +91,7 @@ owned struct Translator {
   uninitIn: u32,
   maxDepth: u32,
   lastPc: u32,
+  args: Vec<u32>,
 }
 
 impl Translator {
@@ -109,6 +111,14 @@ impl Translator {
     if (e.kind == K_UNDEF || e.kind == K_UNINIT) return self.imm(e.kind);
     if (e.kind == K_DEAD) return self.imm(K_UNINIT);
     return .Ok(e.v);
+  }
+
+  // The boxed value of an entry (its kind is not dead).
+  fn boxed(self: &mut Self, e: Entry, pc: u32) -> Result<u32, AllocError> {
+    if (e.kind == K_VALUE) return .Ok(e.v);
+    if (e.kind == K_F64) return self.ssa.emit(self.block, Op.BoxF64, true, Type.Value, Own.Imm, e.v, NONE, 0, pc);
+    if (e.kind == K_BOOL) return self.ssa.emit(self.block, Op.BoxBool, true, Type.Value, Own.Imm, e.v, NONE, 0, pc);
+    return self.imm(e.kind == K_UNINIT ? K_UNINIT : K_UNDEF);
   }
 
   fn push(self: &mut Self, kind: u8, v: u32) -> Result<bool, TranslateError> {
@@ -140,13 +150,47 @@ impl Translator {
       e := self.cur.asSlice()[i];
       if (e.kind == K_F64) try self.ssa.slotAt(e.v, SlotMode.F64, NONE);
       else if (e.kind == K_BOOL) try self.ssa.slotAt(e.v, SlotMode.Bool, NONE);
-      else if (e.kind == K_ARG) try self.ssa.slotAt(e.v, SlotMode.Dup, NONE);
+      else if (e.kind == K_VALUE) try self.ssa.slotAt(e.v, SlotMode.Dup, NONE);
       else { v := try self.imm(e.kind == K_DEAD ? K_UNINIT : e.kind); try self.ssa.slotAt(v, SlotMode.Imm, NONE); }
     }
     return .Ok(true);
   }
 
   // A double operand: refuses any other kind.
+  // Makes the stack entry `fromTop` below the top a double: a boxed value is unboxed with a
+  // guard that leaves at pc (the state before the instruction). Refuses other kinds.
+  fn numeric(self: &mut Self, fromTop: usize, pc: u32) -> Result<bool, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots) + fromTop) return .Err(.Refused("an operand stack underflow"));
+    at := self.cur.len() - 1 - fromTop;
+    e := self.cur.asSlice()[at];
+    if (e.kind == K_F64) return .Ok(true);
+    if (e.kind != K_VALUE) return .Err(.Refused("an operator on a value that is not known to be a number"));
+    v := NONE;
+    if (self.emit) {
+      v = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, e.v, NONE, 0, pc));
+      try fromAlloc(self.exitHere(pc));
+    }
+    self.cur.asMutSlice()[at] = Entry { kind: K_F64, v: v };
+    return .Ok(true);
+  }
+
+  // ToBoolean of an entry, as a bool.
+  fn truthy(self: &mut Self, e: Entry, pc: u32) -> Result<Entry, TranslateError> {
+    if (e.kind == K_BOOL) return .Ok(e);
+    if (e.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"));
+    if (!self.emit) return .Ok(Entry { kind: K_BOOL, v: NONE });
+    b := try fromAlloc(self.boxed(e, pc));
+    return .Ok(Entry { kind: K_BOOL, v: try fromAlloc(self.ssa.emit(self.block, Op.Truthy, true, Type.Bool, Own.Unboxed, b, NONE, 0, pc)) });
+  }
+
+  // Whether an equality's operands are all known numbers (then it compares doubles).
+  fn numbersOnly(self: &Self, y: u32, constants: &[Value]) -> bool {
+    n := self.cur.len();
+    if (n < @cast<usize>(self.slots) + 1 || self.cur.asSlice()[n - 1].kind != K_F64) return false;
+    if (y != 0) return constants[@cast<usize>(y - 1)].tag == Tag.Number;
+    return n >= @cast<usize>(self.slots) + 2 && self.cur.asSlice()[n - 2].kind == K_F64;
+  }
+
   fn number(self: &mut Self) -> Result<u32, TranslateError> {
     e := try self.pop();
     if (e.kind != K_F64) return .Err(.Refused("an operator on a value that is not known to be a number"));
@@ -190,9 +234,11 @@ impl Translator {
       have := self.kinds.asSlice()[row + i];
       kind := self.cur.asSlice()[i].kind;
       if (have == kind || have == K_DEAD) continue;
-      // Different kinds meet: the entry becomes dead (any read of it refuses the function),
-      // and the target runs again with the wider state.
-      self.kinds.asMutSlice()[row + i] = K_DEAD;
+      // Different kinds meet: boxed where both can be, dead where one is uninitialized (any
+      // read of it refuses the function); the target runs again with the wider state.
+      wider := (have == K_UNINIT || kind == K_UNINIT || kind == K_DEAD) ? K_DEAD : K_VALUE;
+      if (wider == have) continue;
+      self.kinds.asMutSlice()[row + i] = wider;
       widened = true;
     }
     if (widened) {
@@ -207,16 +253,20 @@ impl Translator {
     at := @cast<usize>(target - self.start);
     row := at * self.width();
     target := self.blocks.asSlice()[at];
-    // Imm values first, so that none is made between the edges of a branch.
+    // Imm values and boxes first, so that none is made between the edges of a branch.
     _ := try self.imm(K_UNDEF);
     _ := try self.imm(K_UNINIT);
-    edge := try self.ssa.newEdge(target);
+    self.args.truncate(0);
     for (i: usize = 0; i < self.cur.len(); i++) {
       e := self.cur.asSlice()[i];
-      if (self.kinds.asSlice()[row + i] == K_DEAD) e = Entry { kind: K_DEAD, v: NONE };
+      want := self.kinds.asSlice()[row + i];
+      if (want == K_DEAD) e = Entry { kind: K_DEAD, v: NONE };
+      else if (want == K_VALUE) { at := self.lastPc; e = Entry { kind: K_VALUE, v: try self.boxed(e, at) }; }
       v := try self.valueOf(e);
-      try self.ssa.edgeArgument(v);
+      try self.args.push(v);
     }
+    edge := try self.ssa.newEdge(target);
+    for (i: usize = 0; i < self.args.len(); i++) try self.ssa.edgeArgument(self.args.asSlice()[i]);
     return .Ok(edge);
   }
 
@@ -235,6 +285,7 @@ impl Translator {
       own := Own.Imm;
       if (kind == K_F64) { ty = Type.F64; own = Own.Unboxed; }
       else if (kind == K_BOOL) { ty = Type.Bool; own = Own.Unboxed; }
+      else if (kind == K_VALUE) own = Own.Owned;
       v := try self.ssa.addParam(self.block, ty, own);
       try self.cur.push(Entry { kind: kind, v: v });
     }
@@ -332,7 +383,15 @@ impl Translator {
           if (self.emit) v = try fromAlloc(self.constF64(c.number, pc));
           try self.push(K_F64, v);
         } else if (c.tag == Tag.Undefined) try self.push(K_UNDEF, NONE);
-        else return .Err(.Refused("a constant that is not a number"));
+        else if (c.tag == Tag.Pattern) return .Err(.Refused("a RegExp literal"));
+        else {
+          v := NONE;
+          if (self.emit) {
+            v = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc));
+            try fromAlloc(self.exitHere(pc));
+          }
+          try self.push(K_VALUE, v);
+        }
       } else if (op == JsOp.Undefined) {
         try self.push(K_UNDEF, NONE);
       } else if (op == JsOp.Load || op == JsOp.Store || op == JsOp.Init || op == JsOp.Update) {
@@ -357,6 +416,15 @@ impl Translator {
           self.cur.asMutSlice()[index] = value;
         } else {
           if ((x & 0x40000000u32) != 0) return .Err(.Refused("an update of a constant"));
+          if (local.kind == K_VALUE) {
+            // Unboxed with a guard that leaves before the update.
+            u := NONE;
+            if (self.emit) {
+              u = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, local.v, NONE, 0, pc));
+              try fromAlloc(self.exitHere(pc));
+            }
+            local = Entry { kind: K_F64, v: u };
+          }
           if (local.kind != K_F64) return .Err(.Refused("an update of a value that is not known to be a number"));
           v := NONE;
           if (self.emit) {
@@ -372,23 +440,23 @@ impl Translator {
         if (self.emit) {
           cell := try fromAlloc(self.ssa.emit(self.block, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, @cast<i32>(x), pc));
           self.ssa.setOwnership(cell, Own.Borrowed, RootKind.Argument, x);
-          v = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, cell, NONE, 0, pc));
-          try fromAlloc(self.exitHere(pc));
+          v = cell;
         }
         if (y != 0) {
           if (y - 1 >= self.slots) return .Err(.Refused("a local outside the frame"));
-          self.cur.asMutSlice()[@cast<usize>(y - 1)] = Entry { kind: K_F64, v: v };
-        } else try self.push(K_F64, v);
+          self.cur.asMutSlice()[@cast<usize>(y - 1)] = Entry { kind: K_VALUE, v: v };
+        } else try self.push(K_VALUE, v);
       } else if (op == JsOp.Pop) {
         _ := try self.pop();
       } else if (op == JsOp.Dup) {
         e := try self.peek();
         try self.push(e.kind, e.v);
       } else if (op == JsOp.Unary) {
+        if (mode == 45 || mode == 43 || mode == 126) try self.numeric(0, pc);
         e := try self.pop();
         if (mode == TOK_VOID) try self.push(K_UNDEF, NONE);
         else if (mode == 33) {
-          if (e.kind != K_BOOL) return .Err(.Refused("a negation of a value that is not known to be a bool"));
+          e = try self.truthy(e, pc);
           v := NONE;
           if (self.emit) v = try fromAlloc(self.ssa.emit(self.block, Op.NotBool, true, Type.Bool, Own.Unboxed, e.v, NONE, 0, pc));
           try self.push(K_BOOL, v);
@@ -405,8 +473,46 @@ impl Translator {
           } else if (mode != 43) return .Err(.Refused("an operator the tier does not compile"));
           try self.push(K_F64, v);
         }
+      } else if (op == JsOp.Binary && (mode == TOK_STRICT_EQ || mode == TOK_STRICT_NEQ || mode == TOK_EQ || mode == TOK_NEQ) &&
+                 !self.numbersOnly(y, constants)) {
+        // Equality of values that are not all numbers: the equals helper (== leaves where it
+        // would coerce).
+        if (y == 0 && self.cur.len() < @cast<usize>(self.slots) + 2) return .Err(.Refused("an operand stack underflow"));
+        if (self.cur.len() < @cast<usize>(self.slots) + 1) return .Err(.Refused("an operand stack underflow"));
+        r := NONE;
+        if (self.emit) {
+          top := self.cur.asSlice()[self.cur.len() - 1];
+          if (top.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"));
+          left := NONE;
+          right := NONE;
+          if (y != 0) {
+            c := constants[@cast<usize>(y - 1)];
+            left = try fromAlloc(self.boxed(top, pc));
+            if (c.tag == Tag.Number) { k := try fromAlloc(self.constF64(c.number, pc)); right = try fromAlloc(self.boxed(Entry { kind: K_F64, v: k }, pc)); }
+            else if (c.tag == Tag.Undefined) right = try fromAlloc(self.imm(K_UNDEF));
+            else {
+              right = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc));
+              try fromAlloc(self.exitHere(pc));
+            }
+          } else {
+            under := self.cur.asSlice()[self.cur.len() - 2];
+            if (under.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"));
+            left = try fromAlloc(self.boxed(under, pc));
+            right = try fromAlloc(self.boxed(top, pc));
+          }
+          strict := mode == TOK_STRICT_EQ || mode == TOK_STRICT_NEQ ? 1 : 0;
+          r = try fromAlloc(self.ssa.emit(self.block, Op.Equals, true, Type.Bool, Own.Unboxed, left, right, strict, pc));
+          try fromAlloc(self.exitHere(pc));
+          if (mode == TOK_STRICT_NEQ || mode == TOK_NEQ) r = try fromAlloc(self.ssa.emit(self.block, Op.NotBool, true, Type.Bool, Own.Unboxed, r, NONE, 0, pc));
+        } else if (y != 0 && constants[@cast<usize>(y - 1)].tag == Tag.Pattern) return .Err(.Refused("a RegExp literal"));
+        _ := try self.pop();
+        if (y == 0) { _ := try self.pop(); }
+        if (x != 0) return self.branch(r, next, x, pc);
+        try self.push(K_BOOL, r);
       } else if (op == JsOp.Binary) {
         b := NONE;
+        try self.numeric(0, pc);
+        if (y == 0) try self.numeric(1, pc);
         if (y != 0) {
           c := constants[@cast<usize>(y - 1)];
           if (c.tag != Tag.Number) return .Err(.Refused("an operator with a constant that is not a number"));
@@ -423,7 +529,7 @@ impl Translator {
         return self.jump(x, pc);
       } else if (op == JsOp.FalseJump || op == JsOp.TrueJump) {
         e := try self.pop();
-        if (e.kind != K_BOOL) return .Err(.Refused("a branch on a value that is not known to be a bool"));
+        e = try self.truthy(e, pc);
         if (op == JsOp.FalseJump) return self.branch(e.v, next, x, pc);
         return self.branch(e.v, x, next, pc);
       } else if (op == JsOp.Return) {
@@ -433,6 +539,7 @@ impl Translator {
         boxed := NONE;
         if (e.kind == K_F64) boxed = try fromAlloc(self.ssa.emit(self.block, Op.BoxF64, true, Type.Value, Own.Imm, e.v, NONE, 0, pc));
         else if (e.kind == K_BOOL) boxed = try fromAlloc(self.ssa.emit(self.block, Op.BoxBool, true, Type.Value, Own.Imm, e.v, NONE, 0, pc));
+        else if (e.kind == K_VALUE) boxed = try fromAlloc(self.ssa.emit(self.block, Op.Retain, true, Type.Value, Own.Owned, e.v, NONE, 0, pc));
         else boxed = try fromAlloc(self.imm(e.kind == K_UNINIT ? K_UNDEF : e.kind));
         try fromAlloc(self.ssa.terminate(self.block, Op.Return, boxed, NONE, pc));
         return .Ok(true);
@@ -479,8 +586,9 @@ pub fn translate(a: AllocRef, program: &Bytecode, fid: u32, failPc: *u32) -> Res
     a: a, emit: false, ssa: Function.make(a, f.params, f.slots), slots: f.slots, start: f.start, end: f.end,
     starts: Vec<bool>.new(a), known: Vec<bool>.new(a), depths: Vec<u32>.new(a), kinds: Vec<u8>.new(a),
     blocks: Vec<u32>.new(a), work: Vec<u32>.new(a), cur: Vec<Entry>.new(a), block: 0,
-    undefinedIn: NONE, uninitIn: NONE, maxDepth: 0, lastPc: f.start,
+    undefinedIn: NONE, uninitIn: NONE, maxDepth: 0, lastPc: f.start, args: Vec<u32>.new(a),
   };
+  t.ssa.uncounted = true;
   try fromAlloc(t.starts.pushRepeated(false, count));
   try fromAlloc(t.known.pushRepeated(false, count));
   try fromAlloc(t.depths.pushRepeated(0, count));
@@ -491,7 +599,7 @@ pub fn translate(a: AllocRef, program: &Bytecode, fid: u32, failPc: *u32) -> Res
   // The state at the first instruction: parameters as guarded doubles, the rest uninitialized.
   for (i: u32 = 0; i < f.slots; i++) {
     kind := K_UNINIT;
-    if (f.directArgs && i < f.params) kind = K_F64;
+    if (f.directArgs && i < f.params) kind = K_VALUE;
     try fromAlloc(t.cur.push(Entry { kind: kind, v: NONE }));
   }
   try t.join(f.start);
@@ -525,13 +633,8 @@ pub fn translate(a: AllocRef, program: &Bytecode, fid: u32, failPc: *u32) -> Res
       cell := try fromAlloc(t.ssa.emit(entry, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, @cast<i32>(i), f.start));
       t.ssa.setOwnership(cell, Own.Borrowed, RootKind.Argument, i);
       try fromAlloc(cells.push(cell));
-      try fromAlloc(t.cur.push(Entry { kind: K_ARG, v: cell }));
+      try fromAlloc(t.cur.push(Entry { kind: K_VALUE, v: cell }));
     } else try fromAlloc(t.cur.push(Entry { kind: K_UNINIT, v: NONE }));
-  }
-  for (i: usize = 0; i < cells.len(); i++) {
-    v := try fromAlloc(t.ssa.emit(entry, Op.UnboxF64, true, Type.F64, Own.Unboxed, cells.asSlice()[i], NONE, 0, f.start));
-    try fromAlloc(t.exitHere(f.start));
-    t.cur.asMutSlice()[i] = Entry { kind: K_F64, v: v };
   }
   first := try fromAlloc(t.edgeTo(f.start));
   try fromAlloc(t.ssa.terminate(entry, Op.Jump, NONE, first, f.start));
