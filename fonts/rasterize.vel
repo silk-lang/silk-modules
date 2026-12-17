@@ -1,0 +1,281 @@
+// Port of font-raster/src/rasterize.silk and face.silk. Outlines are filled
+// through graphics.strips coverage into tightly cropped A8 images.
+import fonts.parse { Font }
+import fonts.outline { Outlines, PathSink }
+import fonts.variation_store { Coords }
+import graphics.geometry as g { Transform }
+import graphics.vector_path { VectorPath }
+import graphics.strips { Rasterizer, Coverage, BAND, NONZERO }
+import graphics.projective { GeometryError }
+import std.collections.vec { Vec }
+import std.mem { AllocRef, AllocError }
+import std.math { floor, ceil }
+import std.num { f64IsFinite }
+
+// One font instance. `id` becomes GlyphKey.font, so equal ids must name
+// the same bytes, face and coordinates.
+pub struct FontFace<'a> {
+  pub id: u32,
+  pub font: &'a Font<'a>,
+  pub coords: Coords,
+}
+
+impl<'a> FontFace<'a> {
+  pub fn make(id: u32, font: &'a Font<'a>, coords: &Coords) -> Self {
+    face: Self = { id, font, *coords };
+    return face;
+  }
+  pub fn upem(self: &Self) -> u32 { return self.font.unitsPerEm <= 0 ? 1000 : @cast<u32>(self.font.unitsPerEm); }
+  pub fn numGlyphs(self: &Self) -> usize { return self.font.numGlyphs; }
+  pub fn scaleFor(self: &Self, pixelsPerEm: f64) -> f64 { return pixelsPerEm / @cast<f64>(self.upem()); }
+  pub fn variationCoords(self: &Self) -> &Coords { return &self.coords; }
+}
+
+// The top-left pixel sits `left` pixels right of the pen's whole pixel and
+// `top` rows below the baseline. Pixels are one coverage byte for outlines
+// and premultiplied RGBA bytes for color glyphs.
+pub owned struct GlyphImage {
+  pub left: i32,
+  pub top: i32,
+  pub width: u32,
+  pub height: u32,
+  pub bytesPerPixel: u32,
+  pub pixels: Vec<u8>,
+}
+
+impl GlyphImage {
+  pub fn make(a: AllocRef) -> Self {
+    image: Self = { 0, 0, 0, 0, 1, Vec<u8>.new(a) };
+    return image;
+  }
+  pub fn isEmpty(self: &Self) -> bool { return self.width == 0 || self.height == 0; }
+  pub fn clear(self: &mut Self) {
+    self.left = 0;
+    self.top = 0;
+    self.width = 0;
+    self.height = 0;
+    self.bytesPerPixel = 1;
+    self.pixels.clear();
+  }
+  // Coverage, or alpha for a color image, of pixel (x, y); 0 outside.
+  pub fn alphaAt(self: &Self, x: i32, y: i32) -> u8 {
+    if (x < 0 || y < 0 || x >= @cast<i32>(self.width) || y >= @cast<i32>(self.height)) return 0;
+    bpp := @cast<usize>(self.bytesPerPixel);
+    index := @cast<usize>(y) * @cast<usize>(self.width) + @cast<usize>(x);
+    return self.pixels.asSlice()[index * bpp + bpp - 1];
+  }
+}
+
+pub enum Outcome { Drawn, Missing }
+
+struct Recorder<'p> {
+  path: &'p mut VectorPath,
+  scale: f64,
+  originX: f64,
+  originY: f64,
+  failed: bool,
+}
+
+fn recorded(r: &mut Recorder, ok: Result<bool, AllocError>) -> bool {
+  if let .Err(_) = ok { r.failed = true; }
+  return !r.failed;
+}
+
+impl PathSink for Recorder {
+  fn moveTo(self: &mut Self, x: f64, y: f64) -> bool {
+    if (self.failed) return false;
+    px := self.originX + x * self.scale;
+    py := self.originY - y * self.scale;
+    ok := self.path.moveTo(px, py);
+    return recorded(self, ok);
+  }
+  fn lineTo(self: &mut Self, x: f64, y: f64) -> bool {
+    if (self.failed) return false;
+    px := self.originX + x * self.scale;
+    py := self.originY - y * self.scale;
+    ok := self.path.lineTo(px, py);
+    return recorded(self, ok);
+  }
+  fn quadTo(self: &mut Self, cx: f64, cy: f64, x: f64, y: f64) -> bool {
+    if (self.failed) return false;
+    qx := self.originX + cx * self.scale;
+    qy := self.originY - cy * self.scale;
+    px := self.originX + x * self.scale;
+    py := self.originY - y * self.scale;
+    ok := self.path.quadTo(qx, qy, px, py);
+    return recorded(self, ok);
+  }
+  fn curveTo(self: &mut Self, cx0: f64, cy0: f64, cx1: f64, cy1: f64, x: f64, y: f64) -> bool {
+    if (self.failed) return false;
+    ax := self.originX + cx0 * self.scale;
+    ay := self.originY - cy0 * self.scale;
+    bx := self.originX + cx1 * self.scale;
+    by := self.originY - cy1 * self.scale;
+    px := self.originX + x * self.scale;
+    py := self.originY - y * self.scale;
+    ok := self.path.cubicTo(ax, ay, bx, by, px, py);
+    return recorded(self, ok);
+  }
+  fn close(self: &mut Self) -> bool {
+    if (self.failed) return false;
+    ok := self.path.close();
+    return recorded(self, ok);
+  }
+}
+
+pub enum RasterError { OutOfMemory, Geometry }
+
+pub fn geometryError(e: GeometryError) -> RasterError {
+  return e == GeometryError.Allocation ? RasterError.OutOfMemory : RasterError.Geometry;
+}
+
+// Writes `coverage` as width * height row-major bytes into `out`.
+pub fn densify(coverage: &Coverage, out: &mut Vec<u8>) -> Result<bool, AllocError> {
+  width := @cast<usize>(coverage.width());
+  height := @cast<usize>(coverage.height());
+  out.clear();
+  try out.pushRepeated(0, width * height);
+  bytes := out.asMutSlice();
+  alphas := coverage.alphas();
+  band := @cast<usize>(BAND);
+  strips := coverage.strips();
+  for (s: usize = 0; s < strips.len; s++) {
+    strip := strips[s];
+    y := @cast<usize>(strip.y);
+    x := @cast<usize>(strip.x);
+    for (column: usize = 0; column < @cast<usize>(strip.width); column++) {
+      for (row: usize = 0; row < band && y + row < height; row++) {
+        bytes[(y + row) * width + x + column] = alphas[@cast<usize>(strip.alphaOffset) + column * band + row];
+      }
+    }
+  }
+  fills := coverage.fills();
+  for (f: usize = 0; f < fills.len; f++) {
+    fill := fills[f];
+    y := @cast<usize>(fill.y);
+    for (row: usize = 0; row < band && y + row < height; row++) {
+      start := (y + row) * width + @cast<usize>(fill.x);
+      for (column: usize = 0; column < @cast<usize>(fill.width); column++) bytes[start + column] = 255;
+    }
+  }
+  return .Ok(true);
+}
+
+// Copies the smallest rectangle of `pixels` (width x height, `bpp` bytes
+// each, placed at left/top) that holds every pixel whose last byte is
+// nonzero into `out`. Leaves `out` empty when there is none.
+pub fn crop(pixels: &[u8], width: u32, height: u32, left: i32, top: i32, bpp: u32, out: &mut GlyphImage) -> Result<bool, AllocError> {
+  w := @cast<usize>(width);
+  h := @cast<usize>(height);
+  b := @cast<usize>(bpp);
+  minX := w;
+  minY := h;
+  maxX: usize = 0;
+  maxY: usize = 0;
+  for (y: usize = 0; y < h; y++) {
+    for (x: usize = 0; x < w; x++) {
+      if (pixels[(y * w + x) * b + b - 1] == 0) continue;
+      if (x < minX) minX = x;
+      if (x + 1 > maxX) maxX = x + 1;
+      if (y < minY) minY = y;
+      maxY = y + 1;
+    }
+  }
+  out.bytesPerPixel = bpp;
+  if (maxX <= minX || maxY <= minY) return .Ok(true);
+  out.left = left + @cast<i32>(minX);
+  out.top = top + @cast<i32>(minY);
+  out.width = @cast<u32>(maxX - minX);
+  out.height = @cast<u32>(maxY - minY);
+  try out.pixels.reserve((maxX - minX) * (maxY - minY) * b);
+  for (row := minY; row < maxY; row++) try out.pixels.pushSlice(pixels[(row * w + minX) * b..(row * w + maxX) * b]);
+  return .Ok(true);
+}
+
+// Reusable scratch for rasterizing glyphs. Keep one per thread.
+pub owned struct GlyphRasterizer {
+  alloc: AllocRef,
+  path: VectorPath,
+  rasterizer: Rasterizer,
+  dense: Vec<u8>,
+  // Outlines drawn without antialiasing: each pixel fully in or out.
+  pub aliased: bool,
+}
+
+impl GlyphRasterizer {
+  pub fn make(a: AllocRef) -> Self {
+    r: Self = { a, VectorPath.make(a), Rasterizer.make(a), Vec<u8>.new(a), false };
+    return r;
+  }
+
+  pub fn allocator(self: &Self) -> AllocRef { return self.alloc; }
+
+  // Draws `glyph` into the path in device pixels with the pen at (penX, penY).
+  // Returns false when the face has no outline for it.
+  pub fn outlinePath(self: &mut Self, face: &FontFace, glyph: usize, pixelsPerEm: f64, penX: f64, penY: f64) -> Result<bool, AllocError> {
+    self.path.clear();
+    recorder: Recorder = { &mut self.path, face.scaleFor(pixelsPerEm), penX, penY, false };
+    view := Outlines.new(self.alloc, face.font);
+    drawn := view.draw(glyph, &face.coords, &mut recorder);
+    if (recorder.failed) return .Err(AllocError.OutOfMemory);
+    return .Ok(drawn);
+  }
+
+  // Replaces `out` with the nonzero coverage of the last drawn path.
+  pub fn fillPath(self: &mut Self, transform: Transform, out: &mut Coverage) -> Result<bool, GeometryError> {
+    return self.rasterizer.fill(&self.path, transform, NONZERO, out);
+  }
+
+  pub fn fillOther(self: &mut Self, path: &VectorPath, transform: Transform, out: &mut Coverage) -> Result<bool, GeometryError> {
+    return self.rasterizer.fill(path, transform, NONZERO, out);
+  }
+
+  pub fn lastPath(self: &Self) -> &VectorPath { return &self.path; }
+
+  // Replaces `out` with `glyph` at `pixelsPerEm`, the pen `subpixelOffset`
+  // pixels right of the pixel the image is placed from.
+  pub fn outline(self: &mut Self, face: &FontFace, glyph: usize, pixelsPerEm: f64, subpixelOffset: f64,
+      out: &mut GlyphImage) -> Result<Outcome, AllocError> {
+    out.clear();
+    if (!(pixelsPerEm > 0.0)) return .Ok(.Drawn);
+    if (!try self.outlinePath(face, glyph, pixelsPerEm, subpixelOffset, 0.0)) return .Ok(.Missing);
+    points := self.path.pointList();
+    if (points.len == 0) return .Ok(.Drawn);
+    // Control points bound the curves, so this box holds every covered pixel.
+    x0 := points[0].x;
+    y0 := points[0].y;
+    x1 := x0;
+    y1 := y0;
+    for (i: usize = 1; i < points.len; i++) {
+      p := points[i];
+      if (p.x < x0) x0 = p.x;
+      if (p.y < y0) y0 = p.y;
+      if (p.x > x1) x1 = p.x;
+      if (p.y > y1) y1 = p.y;
+    }
+    if (!f64IsFinite(x0) || !f64IsFinite(y0) || !f64IsFinite(x1) || !f64IsFinite(y1)) return .Ok(.Missing);
+    left := floor(x0);
+    top := floor(y0);
+    width := ceil(x1) - left;
+    height := ceil(y1) - top;
+    // 8192 is the largest texture side the atlas allows.
+    if (!(width > 0.0 && height > 0.0) || width > 8192.0 || height > 8192.0) return .Ok(.Drawn);
+    w := @cast<u32>(width);
+    h := @cast<u32>(height);
+    coverage := Coverage.make(self.alloc, w, h);
+    match self.rasterizer.fill(&self.path, g.translate(-left, -top), NONZERO, &mut coverage) {
+      .Ok(_) => {},
+      .Err(e) => {
+        if (e == GeometryError.Allocation) return .Err(AllocError.OutOfMemory);
+        return .Ok(.Missing);
+      },
+    };
+    try densify(&coverage, &mut self.dense);
+    if (self.aliased) {
+      bytes := self.dense.asMutSlice();
+      for (i: usize = 0; i < bytes.len; i++) bytes[i] = bytes[i] >= 128 ? 255 : 0;
+    }
+    try crop(self.dense.asSlice(), w, h, @cast<i32>(left), @cast<i32>(top), 1, out);
+    return .Ok(.Drawn);
+  }
+}

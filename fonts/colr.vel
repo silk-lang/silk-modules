@@ -1,345 +1,599 @@
+// COLR version 1 glyphs into premultiplied RGBA, from font-raster/src/colr.silk:
+// the commands colr_paint flattens, drawn with clip masks, isolated layers
+// and solid, linear, radial and sweep brushes. Commands are in font units
+// with y up; outlines are drawn at one pixel per unit with y down, so the
+// graph's transforms are conjugated by that flip.
 import fonts.colr_view
-// COLR v1 paint graphs from font-raster/src/colr.silk. Each graph
-// evaluates in isolation. Glyph masks clip child paints before compositing.
-import fonts.parse { Font }
-import fonts.buffer { Glyph }
-import fonts.view { word, signedWord, longWord, fits, tail, subWide, wide }
-import fonts.variation_store { Coords, signedLong, deltaAxes, deltaIndex }
-import fonts.vector
+import fonts.colr_paint { ColorPaint, ColorBrush, ColorStopValue, ClipRect, PaintError, flatten }
+import fonts.rasterize { FontFace, GlyphImage, GlyphRasterizer, Outcome, densify }
+import fonts.varc { Matrix }
 import graphics.geometry as g { Transform }
-import graphics.math as m
-import graphics.color { over, premultiply, opacity, composite, Operator }
-import graphics.blend { Blend, blend }
-import svg.path { Segment }
-import svg.fill { fillPath }
-import svg.path { Kind }
+import graphics.vector_path { VectorPath }
+import graphics.strips { Coverage }
+import graphics.projective { GeometryError }
+import graphics.paint { Gradient, Stop, SPREAD_PAD, SPREAD_REFLECT, SPREAD_REPEAT, RAMP_SIZE }
+import graphics.color { over, opacity, premultiply }
 import std.collections.vec { Vec }
-import std.mem.allocator { AllocRef }
-import std.mem.arena { makeArena, allocSlice }
+import std.mem { AllocError }
+import std.math
 import std.num { f64IsFinite }
 
+// Resolves palette entries for one glyph as straight 0xRRGGBBAA: CPAL entry
+// `index` with overrides, 0xFFFF the text color.
 pub interface Colors {
   fn color(self: &Self, index: usize) -> u32;
-}
-
-struct Context<'a> {
-  a: AllocRef,
-  face: &'a Font,
-  axes: &'a [i32],
-  colors: &'a dyn Colors,
-  data: str<'a>,
-  width: usize,
-  height: usize,
 }
 
 pub fn root(data: str, glyph: usize) -> str {
   return colr_view.root(data,glyph);
 }
 
-fn number(data: str, pos: usize) -> f64 {
-  return @cast<f64>(signedWord(data, pos));
+fn div255(x: u32) -> u32 {
+  t := x + 128;
+  return (t + (t >> 8)) >> 8;
 }
 
-// A VarIndexBase indexes consecutive deltas. A missing map means
-// the variation index itself is the outer/inner pair.
-fn adjustment(ctx: &Context, base: usize, field: usize) -> f64 {
-  if (base >= 0xffffffff - field || ctx.axes.len == 0) return 0.0;
-  store := longWord(ctx.data, 30);
-  if (store == 0) return 0.0;
-  map := longWord(ctx.data, 26);
-  index := map == 0 ? base + field : deltaIndex(tail(ctx.data, map), base + field);
-  return @cast<f64>(deltaAxes(tail(ctx.data, store), ctx.axes, index)) / 65536.0;
+fn roundHalfAway(v: f64) -> f64 {
+  t := math.trunc(v);
+  if (math.abs(v - t) >= 0.5) return t + (v < 0.0 ? -1.0 : 1.0);
+  return t;
 }
 
-fn transform(ctx: &Context, p: str) -> Option<Transform> {
-  op := p[0] & 0xfe;
-  variable := (p[0] & 1) != 0;
-  if (op == 12 && p.len >= 7) {
-    a := subWide(p, 4, 3);
-    if (a.len < (variable ? 28 : 24)) return .None;
-    base := variable ? longWord(a, 24) : 0xffffffff;
-    v: [6]f64 = {};
-    for (i: usize = 0; i < 6; i++) v[i] = (@cast<f64>(signedLong(a, 4 * i)) + adjustment(ctx, base, i)) / 65536.0;
-    return .Some(g.matrix(v[0], v[1], v[2], v[3], v[4], v[5]));
+// `color` with its alpha scaled by `alpha`, still straight.
+fn straight(color: u32, alpha: f32) -> u32 {
+  a := math.max(0.0, math.min(1.0, @cast<f64>(alpha))) * @cast<f64>(color & 255);
+  return (color & 0xffffff00) | @cast<u32>(roundHalfAway(a));
+}
+
+struct Bounds { x0: f64, y0: f64, x1: f64, y1: f64, bounded: bool }
+
+fn emptyBounds() -> Bounds {
+  inf := 1.0 / 0.0;
+  b: Bounds = { inf, inf, -inf, -inf, true };
+  return b;
+}
+
+fn add(b: &mut Bounds, x: f64, y: f64) {
+  b.x0 = math.min(b.x0, x);
+  b.y0 = math.min(b.y0, y);
+  b.x1 = math.max(b.x1, x);
+  b.y1 = math.max(b.y1, y);
+}
+
+fn intersect(a: Bounds, b: Bounds) -> Bounds {
+  if (!a.bounded) return b;
+  if (!b.bounded) return a;
+  r: Bounds = { math.max(a.x0, b.x0), math.max(a.y0, b.y0), math.min(a.x1, b.x1), math.min(a.y1, b.y1), true };
+  return r;
+}
+
+fn unionWith(a: Bounds, b: Bounds) -> Bounds {
+  if (!(b.x0 < b.x1 && b.y0 < b.y1)) return a;
+  r: Bounds = { math.min(a.x0, b.x0), math.min(a.y0, b.y0), math.max(a.x1, b.x1), math.max(a.y1, b.y1), true };
+  return r;
+}
+
+// The flip between font units (y up) and outline units (y down) on both sides.
+fn flipped(t: Matrix) -> Transform {
+  return g.matrix(@cast<f64>(t.xx), -@cast<f64>(t.yx), -@cast<f64>(t.xy), @cast<f64>(t.yy), @cast<f64>(t.dx), -@cast<f64>(t.dy));
+}
+
+fn boxBounds(t: Transform, r: ClipRect) -> Bounds {
+  b := emptyBounds();
+  xs: [2]f64 = { @cast<f64>(r.xMin), @cast<f64>(r.xMax) };
+  ys: [2]f64 = { -@cast<f64>(r.yMin), -@cast<f64>(r.yMax) };
+  for (i: usize = 0; i < 4; i++) {
+    p := g.mapPoint(t, g.point(xs[i % 2], ys[i / 2]));
+    add(&mut b, p.x, p.y);
   }
-  if (op < 14 || op > 30) return .None;
-  fields: usize = op < 20 || op >= 28 ? 2 : 1;
-  centered := op != 14 && (op & 2) != 0;
-  count := fields + (centered ? 2 : 0);
-  size := 4 + 2 * count;
-  if (p.len < size + (variable ? 4 : 0)) return .None;
-  base := variable ? longWord(p, size) : 0xffffffff;
-  v: [4]f64 = {};
-  for (i: usize = 0; i < count; i++) v[i] = number(p, 4 + 2 * i) + adjustment(ctx, base, i);
-  if (op == 14) return .Some(g.translate(v[0], v[1]));
-  x := v[0] / 16384.0;
-  y := v[1] / 16384.0;
-  t := g.scale(x, op < 20 ? y : x);
-  if (op >= 28) {
-    a := m.sineCosine(x * m.PI);
-    b := m.sineCosine(y * m.PI);
-    if (a.cosine == 0.0 || b.cosine == 0.0) return .None;
-    t = g.matrix(1.0, b.sine / b.cosine, -a.sine / a.cosine, 1.0, 0.0, 0.0);
-  } else if (op >= 24) t = g.rotate(180.0 * x);
-  if (centered) {
-    cx := v[fields];
-    cy := v[fields + 1];
-    t = g.multiply(g.translate(cx, cy), g.multiply(t, g.translate(-cx, -cy)));
-  }
-  return .Some(t);
+  return b;
 }
 
-fn combine(src: u32, dst: u32, mode: u8) -> u32 {
-  if (mode == 0) return 0;
-  if (mode == 1) return src;
-  if (mode == 2) return dst;
-  if (mode == 3) return over(src, dst);
-  if (mode == 4) return over(dst, src);
-  if (mode == 5 || mode == 6) return mode == 5 ? composite(src, dst, Operator.In) : composite(dst, src, Operator.In);
-  if (mode == 7 || mode == 8) return mode == 7 ? composite(src, dst, Operator.Out) : composite(dst, src, Operator.Out);
-  if (mode == 9 || mode == 10) return mode == 9 ? composite(src, dst, Operator.Atop) : composite(dst, src, Operator.Atop);
-  if (mode == 11) return composite(src, dst, Operator.Xor);
-  if (mode == 12) return composite(src, dst, Operator.Lighter);
-  modes: [15]Blend = {
-    Blend.Screen, Blend.Overlay, Blend.Darken, Blend.Lighten, Blend.ColorDodge, Blend.ColorBurn,
-    Blend.HardLight, Blend.SoftLight, Blend.Difference, Blend.Exclusion, Blend.Multiply,
-    Blend.Hue, Blend.Saturation, Blend.Color, Blend.Luminosity,
-  };
-  return blend(src, dst, modes[mode - 13], true);
+fn spreadOf(extend: u8) -> u8 {
+  if (extend == 1) return SPREAD_REPEAT;
+  if (extend == 2) return SPREAD_REFLECT;
+  return SPREAD_PAD;
 }
 
-fn resolved(colors: &dyn Colors, data: str, pos: usize, change: f64) -> u32 {
-  c := colors.color(word(data, pos));
-  alpha := m.max(0.0, m.min(1.0, (number(data, pos + 2) + change) / 16384.0));
-  return opacity(premultiply(c), @cast<u8>(alpha * 255.0 + 0.5));
-}
-
-struct Stop { at: f64, rgba: u32 }
-
-fn interpolate(stops: &[Stop], t: f64, extend: u8) -> u32 {
-  last := stops.len - 1;
-  span := stops[last].at - stops[0].at;
-  if (extend != 0 && span > 0.0) {
-    v := (t - stops[0].at) / span;
-    if (v > 1e15 || v < -1e15) return 0;
-    floor := @cast<i64>(v);
-    if (v < @cast<f64>(floor)) floor--;
-    u := v - @cast<f64>(floor);
-    if (extend == 2 && (floor & 1) != 0) u = 1.0 - u;
-    t = stops[0].at + u * span;
-  }
-  if (t <= stops[0].at) return stops[0].rgba;
-  if (t >= stops[last].at) return stops[last].rgba;
-  lo: usize = 0;
-  hi := last;
-  while (hi - lo > 1) {
-    mid := (lo + hi) / 2;
-    if (t >= stops[mid].at) lo = mid;
-    else hi = mid;
-  }
-  u := (t - stops[lo].at) / (stops[hi].at - stops[lo].at);
-  pixel: u32 = 0;
-  for (shift: usize = 0; shift < 32; shift += 8) {
-    x := @cast<f64>((stops[lo].rgba >> shift) & 255);
-    y := @cast<f64>((stops[hi].rgba >> shift) & 255);
-    pixel |= @cast<u32>(x + (y - x) * u + 0.5) << shift;
-  }
-  return pixel;
-}
-
-// Solve |P - C0 - t(C1-C0)|² = (r0 + t(r1-r0))². The larger
-// solution with a nonnegative radius is painted on top.
-fn radial(x: f64, y: f64, dx: f64, dy: f64, r: f64, dr: f64) -> Option<f64> {
-  a := dx * dx + dy * dy - dr * dr;
-  b := x * dx + y * dy + r * dr;
-  c := x * x + y * y - r * r;
-  if (a == 0.0) {
-    if (b == 0.0) return .None;
-    t := c / (2.0 * b);
-    if (r + t * dr >= 0.0) return .Some(t);
-    return .None;
-  }
-  d := b * b - a * c;
-  if (d < 0.0) return .None;
-  delta := m.sqrt(d) / m.abs(a);
-  t := b / a + delta;
-  if (r + t * dr >= 0.0) return .Some(t);
-  t = b / a - delta;
-  if (r + t * dr >= 0.0) return .Some(t);
-  return .None;
-}
-
-fn gradient(ctx: &Context, p: str, t: Transform, width: usize, out: &mut [u32]) -> bool {
-  op := p[0] & 0xfe;
-  variable := (p[0] & 1) != 0;
-  size: usize = op == 8 ? 12 : 16;
-  if (p.len < size + (variable ? 4 : 0)) return false;
-  base := variable ? longWord(p, size) : 0xffffffff;
-  inv := match g.inverse(t) { .Some(v) => v, .None => { return false; }, };
-  line := subWide(p, 1, 3);
-  n := word(line, 1);
-  stride: usize = variable ? 10 : 6;
-  if (n == 0 || n > 256 || !fits(line, 3, n * stride) || line[0] > 2) return false;
-  stops: [256]Stop = {};
-  for (i: usize = 0; i < n; i++) {
-    pos := 3 + i * stride;
-    stopBase := variable ? longWord(line, pos + 6) : 0xffffffff;
-    stop: Stop = {
-      (number(line, pos) + adjustment(ctx, stopBase, 0)) / 16384.0,
-      resolved(ctx.colors, line, pos + 2, adjustment(ctx, stopBase, 1)),
+// The device box the paint draws in: the union of every fill's clip.
+fn measure(r: &mut GlyphRasterizer, face: &FontFace, paint: &ColorPaint, unit: Transform) -> Result<Bounds, AllocError> {
+  a := r.allocator();
+  transforms := Vec<Transform>.new(a);
+  try transforms.push(unit);
+  clips := Vec<Bounds>.new(a);
+  inf := 1.0 / 0.0;
+  try clips.push({ -inf, -inf, inf, inf, false });
+  result := emptyBounds();
+  commands := paint.commands.asSlice();
+  for (i: usize = 0; i < commands.len; i++) {
+    current := transforms.asSlice()[transforms.len() - 1];
+    top := clips.asSlice()[clips.len() - 1];
+    match commands[i] {
+      .PushTransform { transform } => { try transforms.push(g.multiply(current, flipped(transform))); },
+      .PopTransform => { if (transforms.len() > 1) _ := transforms.pop(); },
+      .PushClipGlyph { glyph } => {
+        b := emptyBounds();
+        if (try r.outlinePath(face, glyph, @cast<f64>(face.upem()), 0.0, 0.0)) {
+          points := r.lastPath().pointList();
+          for (p: usize = 0; p < points.len; p++) {
+            q := g.mapPoint(current, points[p]);
+            add(&mut b, q.x, q.y);
+          }
+        }
+        try clips.push(intersect(top, b));
+      },
+      .PushClipBox { box } => { try clips.push(intersect(top, boxBounds(current, box))); },
+      .PopClip => { if (clips.len() > 1) _ := clips.pop(); },
+      .Fill { .. } => { result = unionWith(result, top); },
+      _ => {},
     };
-    // Variation deltas can reorder stops. Keep equal offsets stable.
-    j := i;
-    while (j > 0 && stop.at < stops[j - 1].at) { stops[j] = stops[j - 1]; j--; }
-    stops[j] = stop;
   }
-  v: [6]f64 = {};
-  for (i: usize = 0; i < (size - 4) / 2; i++) {
-    pos := 4 + i * 2;
-    value := op == 6 && (i == 2 || i == 5) ? @cast<f64>(word(p, pos)) : number(p, pos);
-    v[i] = value + adjustment(ctx, base, i);
+  return .Ok(result);
+}
+
+pub enum DrawError { OutOfMemory, Geometry }
+
+fn alloc<T>(r: Result<T, AllocError>) -> Result<T, DrawError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(DrawError.OutOfMemory) };
+}
+
+// A sweep (conic) gradient around (cx, cy) in font units, counter-clockwise
+// from `start` degrees over `span`, sampled from a tabulated ramp.
+struct Sweep { inverse: Transform, cx: f64, cy: f64, start: f64, span: f64, spread: u8 }
+
+fn sweepColor(s: &Sweep, ramp: &[u8], x: u32, y: u32) -> u32 {
+  p := g.mapPoint(s.inverse, g.point(@cast<f64>(x) + 0.5, @cast<f64>(y) + 0.5));
+  fx := p.x;
+  fy := -p.y;
+  angle := math.atan2(fy - s.cy, fx - s.cx) * 57.29577951308232;
+  if (angle < 0.0) angle = angle + 360.0;
+  t := s.span == 0.0 ? (angle < s.start ? 0.0 : 1.0) : (angle - s.start) / s.span;
+  if (s.spread == SPREAD_REPEAT) t = t - math.floor(t);
+  else if (s.spread == SPREAD_REFLECT) {
+    period := t - 2.0 * math.floor(t * 0.5);
+    t = period > 1.0 ? 2.0 - period : period;
   }
-  x0 := v[0];
-  y0 := v[1];
-  dx := v[3] - x0;
-  dy := v[4] - y0;
-  r := v[2];
-  dr := v[5] - r;
-  start := v[2] / 16384.0 + 1.0;
-  span := v[3] / 16384.0 + 1.0 - start;
-  if (op == 4) {
-    nx := v[5] - y0;
-    ny := x0 - v[4];
-    det := nx * (v[2] - x0) + ny * (v[3] - y0);
-    if (det == 0.0) return false;
-    dx = nx / det;
-    dy = ny / det;
+  t = math.max(0.0, math.min(1.0, t));
+  if (ramp.len < RAMP_SIZE * 4) return 0;
+  i := @cast<usize>(roundHalfAway(t * @cast<f64>(RAMP_SIZE - 1))) * 4;
+  return (@cast<u32>(ramp[i]) << 24) | (@cast<u32>(ramp[i + 1]) << 16) | (@cast<u32>(ramp[i + 2]) << 8) | @cast<u32>(ramp[i + 3]);
+}
+
+// Painter state: transform, mask and layer stacks. Masks and layers are
+// stored back to back, `size` entries each.
+struct Painter<'r, 'f> {
+  r: &'r mut GlyphRasterizer,
+  face: &'f FontFace<'f>,
+  colors: &'f dyn Colors,
+  device: Transform,
+  width: u32,
+  height: u32,
+  size: usize,
+  transforms: Vec<Transform>,
+  masks: Vec<u8>,
+  layers: Vec<u32>,
+  modes: Vec<u8>,
+  dense: Vec<u8>,
+}
+
+fn maskCount(p: &Painter) -> usize { return p.masks.len() / p.size; }
+fn layerCount(p: &Painter) -> usize { return p.layers.len() / p.size; }
+
+fn pushClip(p: &mut Painter, coverage: &Coverage) -> Result<bool, DrawError> {
+  try alloc<bool>(densify(coverage, &mut p.dense));
+  try alloc<bool>(p.masks.pushSlice(p.dense.asSlice()));
+  n := p.masks.len();
+  all := p.masks.asMutSlice();
+  below := n - 2 * p.size;
+  for (i: usize = 0; i < p.size; i++) {
+    all[n - p.size + i] = @cast<u8>(div255(@cast<u32>(all[n - p.size + i]) * @cast<u32>(all[below + i])));
   }
-  for (i: usize = 0; i < out.len; i++) {
-    pt := g.mapPoint(inv, g.point(@cast<f64>(i % width) + 0.5, @cast<f64>(i / width) + 0.5));
-    x := pt.x - x0;
-    y := pt.y - y0;
-    value: f64 = 0.0;
-    if (op == 4) value = x * dx + y * dy;
-    else if (op == 6) {
-      value = match radial(x, y, dx, dy, r, dr) { .Some(v) => v, .None => { continue; }, };
-    } else {
-      angle := m.atan2(y, x) / m.PI;
-      if (angle < 0.0) angle += 2.0;
-      value = span == 0.0 ? (angle < start ? 0.0 : 1.0) : (angle - start) / span;
+  return .Ok(true);
+}
+
+fn fillTop(p: &mut Painter, gradient: &Gradient, sweep: &Sweep, solid: u32, kind: u8) {
+  m0 := p.masks.len() - p.size;
+  l0 := p.layers.len() - p.size;
+  mask := p.masks.asSlice();
+  ramp := gradient.rampBytes();
+  pixels := p.layers.asMutSlice();
+  w := @cast<usize>(p.width);
+  for (y: u32 = 0; y < p.height; y++) {
+    for (x: u32 = 0; x < p.width; x++) {
+      k := @cast<usize>(y) * w + @cast<usize>(x);
+      m := @cast<u32>(mask[m0 + k]);
+      if (m == 0) continue;
+      c := kind == 0 ? solid : (kind == 1 ? gradient.shade(x, y) : sweepColor(sweep, ramp, x, y));
+      if (m != 255) c = opacity(c, @cast<u8>(m));
+      pixels[l0 + k] = over(c, pixels[l0 + k]);
     }
-    if (f64IsFinite(value)) out[i] = over(interpolate(stops[..n], value, line[0]), out[i]);
   }
-  return true;
 }
 
-fn glyphPaint(ctx: &Context, glyph: usize, graph: str, t: Transform, out: &mut [u32], depth: usize, budget: &mut usize) -> bool;
+fn ramp(p: &Painter, stops: &[ColorStopValue], first: usize, count: usize, f: f64, l: f64, out: &mut Vec<Stop>) -> Result<bool, DrawError> {
+  out.clear();
+  for (i := first; i < first + count; i++) {
+    s := stops[i];
+    stop: Stop = { (@cast<f64>(s.offset) - f) / (l - f), straight(p.colors.color(s.palette), s.alpha) };
+    try alloc<bool>(out.push(stop));
+  }
+  return .Ok(true);
+}
 
-fn paint(ctx: &Context, p: str, t: Transform, out: &mut [u32], depth: usize, budget: &mut usize) -> bool {
-  if (p.len == 0 || depth > 32 || *budget < out.len || !g.isFiniteTransform(t)) return false;
-  *budget = *budget - out.len;
-  op := p[0];
-  if (op == 1 && p.len >= 6) {
-    list := tail(ctx.data, longWord(ctx.data, 18));
-    first := longWord(p, 2);
-    count := @cast<usize>(p[1]);
-    if (first + count > longWord(list, 0) || !fits(list, 4 + first * 4, count * 4)) return false;
-    for (i: usize = 0; i < count; i++) {
-      if (!paint(ctx, tail(list, longWord(list, 4 + (first + i) * 4)), t, out, depth + 1, budget)) return false;
+fn fill(p: &mut Painter, brush: ColorBrush, values: &[ColorStopValue], t: Transform) -> Result<bool, DrawError> {
+  nothing: Sweep = {};
+  gradient := Gradient.linear(0.0, 0.0, 1.0, 0.0, SPREAD_PAD, g.identity());
+  first: usize = 0;
+  count: usize = 0;
+  match brush {
+    .Solid { palette, alpha } => {
+      fillTop(p, &gradient, &nothing, premultiply(straight(p.colors.color(palette), alpha)), 0);
+      return .Ok(true);
+    },
+    .Linear { stops, count: n, .. } => { first = stops; count = n; },
+    .Radial { stops, count: n, .. } => { first = stops; count = n; },
+    .Sweep { stops, count: n, .. } => { first = stops; count = n; },
+  };
+  f := @cast<f64>(values[first].offset);
+  l := @cast<f64>(values[first + count - 1].offset);
+  if (count == 1 || f == l) {
+    last := values[first + count - 1];
+    return fill(p, ColorBrush.Solid { .palette = last.palette, .alpha = last.alpha }, values, t);
+  }
+  list := Vec<Stop>.new(p.r.allocator());
+  try ramp(p, values, first, count, f, l, &mut list);
+  match brush {
+    .Linear { x0, y0, x1, y1, extend, .. } => {
+      ax := @cast<f64>(x0);
+      ay := @cast<f64>(y0);
+      dx := @cast<f64>(x1) - ax;
+      dy := @cast<f64>(y1) - ay;
+      gradient = Gradient.linear(ax + dx * f, -(ay + dy * f), ax + dx * l, -(ay + dy * l), spreadOf(extend), t);
+      gradient.setStops(list.asSlice());
+      fillTop(p, &gradient, &nothing, 0, 1);
+    },
+    .Radial { x0, y0, r0, x1, y1, r1, extend, .. } => {
+      cx := @cast<f64>(x0);
+      cy := @cast<f64>(y0);
+      cr := @cast<f64>(r0);
+      ex := @cast<f64>(x1) - cx;
+      ey := @cast<f64>(y1) - cy;
+      er := @cast<f64>(r1) - cr;
+      gradient = Gradient.radial(cx + ex * l, -(cy + ey * l), math.max(0.0, cr + er * l),
+        cx + ex * f, -(cy + ey * f), math.max(0.0, cr + er * f), spreadOf(extend), t);
+      gradient.setStops(list.asSlice());
+      fillTop(p, &gradient, &nothing, 0, 1);
+    },
+    .Sweep { cx, cy, start, end, extend, .. } => {
+      inverse := match g.inverse(t) { .Some(v) => v, .None => { return .Ok(true); } };
+      a := @cast<f64>(start);
+      span := @cast<f64>(end) - a;
+      gradient.setStops(list.asSlice());
+      sweep: Sweep = { inverse, @cast<f64>(cx), @cast<f64>(cy), a + span * f, span * (l - f), spreadOf(extend) };
+      fillTop(p, &gradient, &sweep, 0, 2);
+    },
+    _ => {},
+  };
+  return .Ok(true);
+}
+
+fn blendOf(mode: u8) -> u8 {
+  if (mode == 3) return 0;
+  if (mode >= 13 && mode <= 22) return mode - 11;
+  if (mode == 23) return 1;
+  if (mode >= 24 && mode <= 27) return mode - 12;
+  return 255;
+}
+
+fn toByte(v: f32) -> u32 {
+  low := v > 0.0f ? v : 0.0f;
+  clamped := low < 1.0f ? low : 1.0f;
+  return @cast<u32>(clamped * 255.0f + 0.5f);
+}
+
+fn channel(p: u32, k: u32) -> f32 { return @cast<f32>((p >> (24 - 8 * k)) & 255) / 255.0f; }
+
+fn hardLight(cb: f32, cs: f32) -> f32 {
+  if (cs <= 0.5f) return cb * 2.0f * cs;
+  s := 2.0f * cs - 1.0f;
+  return cb + s - cb * s;
+}
+
+// The separable modes, lane by lane as graphics-vector computes them.
+fn separable(cb: f32, cs: f32, mode: u8) -> f32 {
+  if (mode == 1) return cb * cs;
+  if (mode == 2) return cb + cs - cb * cs;
+  if (mode == 3) return hardLight(cs, cb);
+  if (mode == 4) return cb < cs ? cb : cs;
+  if (mode == 5) return cb > cs ? cb : cs;
+  if (mode == 6) {
+    q := cb / (1.0f - cs);
+    m := 1.0f < q ? 1.0f : q;
+    r := cs >= 1.0f ? 1.0f : m;
+    return cb == 0.0f ? 0.0f : r;
+  }
+  if (mode == 7) {
+    q := (1.0f - cb) / cs;
+    m := 1.0f - (1.0f < q ? 1.0f : q);
+    r := cs <= 0.0f ? 0.0f : m;
+    return cb >= 1.0f ? 1.0f : r;
+  }
+  if (mode == 8) return hardLight(cb, cs);
+  if (mode == 9) {
+    low := cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+    poly := ((16.0f * cb - 12.0f) * cb + 4.0f) * cb;
+    d := cb <= 0.25f ? poly : @cast<f32>(math.sqrt(@cast<f64>(cb)));
+    high := cb + (2.0f * cs - 1.0f) * (d - cb);
+    return cs <= 0.5f ? low : high;
+  }
+  if (mode == 10) return cb - cs < 0.0f ? cs - cb : cb - cs;
+  if (mode == 11) return cb + cs - 2.0f * cb * cs;
+  return cs;
+}
+
+struct Color3 { r: f32, g: f32, b: f32 }
+
+fn minF(a: f32, b: f32) -> f32 { return a < b ? a : b; }
+fn maxF(a: f32, b: f32) -> f32 { return a > b ? a : b; }
+fn lum(c: Color3) -> f32 { return 0.3f * c.r + 0.59f * c.g + 0.11f * c.b; }
+
+fn clipColor(c: Color3) -> Color3 {
+  l := lum(c);
+  n := minF(c.r, minF(c.g, c.b));
+  x := maxF(c.r, maxF(c.g, c.b));
+  out := c;
+  if (n < 0.0f) {
+    out.r = l + (out.r - l) * l / (l - n);
+    out.g = l + (out.g - l) * l / (l - n);
+    out.b = l + (out.b - l) * l / (l - n);
+  }
+  if (x > 1.0f) {
+    out.r = l + (out.r - l) * (1.0f - l) / (x - l);
+    out.g = l + (out.g - l) * (1.0f - l) / (x - l);
+    out.b = l + (out.b - l) * (1.0f - l) / (x - l);
+  }
+  return out;
+}
+
+fn setLum(c: Color3, l: f32) -> Color3 {
+  d := l - lum(c);
+  r: Color3 = { c.r + d, c.g + d, c.b + d };
+  return clipColor(r);
+}
+
+fn sat(c: Color3) -> f32 { return maxF(c.r, maxF(c.g, c.b)) - minF(c.r, minF(c.g, c.b)); }
+
+fn setSat(c: Color3, s: f32) -> Color3 {
+  mx := maxF(c.r, maxF(c.g, c.b));
+  mn := minF(c.r, minF(c.g, c.b));
+  if (mx <= mn) { z: Color3 = { 0.0f, 0.0f, 0.0f }; return z; }
+  r: Color3 = { (c.r - mn) * s / (mx - mn), (c.g - mn) * s / (mx - mn), (c.b - mn) * s / (mx - mn) };
+  return r;
+}
+
+fn nonSeparable(b: Color3, s: Color3, mode: u8) -> Color3 {
+  if (mode == 12) return setLum(setSat(s, sat(b)), lum(b));
+  if (mode == 13) return setLum(setSat(b, sat(s)), lum(b));
+  if (mode == 14) return setLum(s, lum(b));
+  return setLum(b, lum(s));
+}
+
+// Blends premultiplied `s` onto `d` with graphics-vector's blend modes 1 to 15.
+fn blendPixel(s: u32, d: u32, mode: u8) -> u32 {
+  if ((s & 255) == 0) return d;
+  if ((d & 255) == 0) return s;
+  sa := @cast<f32>(s & 255) / 255.0f;
+  ba := @cast<f32>(d & 255) / 255.0f;
+  result: u32 = toByte(sa + ba * (1.0f - sa));
+  if (mode < 12) {
+    for (k: u32 = 0; k < 3; k++) {
+      src := channel(s, k);
+      dst := channel(d, k);
+      mixed := src * (1.0f - ba) + dst * (1.0f - sa) + (sa * ba) * separable(dst / ba, src / sa, mode);
+      result |= toByte(mixed) << (24 - 8 * k);
     }
-    return true;
+    return result;
   }
-  if ((op == 2 && p.len >= 5) || (op == 3 && p.len >= 9)) {
-    change := op == 3 ? adjustment(ctx, longWord(p, 5), 0) : 0.0;
-    c := resolved(ctx.colors, p, 1, change);
-    for (i: usize = 0; i < out.len; i++) out[i] = over(c, out[i]);
-    return true;
+  sc: Color3 = { channel(s, 0), channel(s, 1), channel(s, 2) };
+  bc: Color3 = { channel(d, 0), channel(d, 1), channel(d, 2) };
+  cs: Color3 = { sc.r / sa, sc.g / sa, sc.b / sa };
+  cb: Color3 = { ba > 0.0f ? bc.r / ba : 0.0f, ba > 0.0f ? bc.g / ba : 0.0f, ba > 0.0f ? bc.b / ba : 0.0f };
+  c := nonSeparable(cb, cs, mode);
+  k := sa * ba;
+  result |= toByte(sc.r * (1.0f - ba) + bc.r * (1.0f - sa) + k * c.r) << 24;
+  result |= toByte(sc.g * (1.0f - ba) + bc.g * (1.0f - sa) + k * c.g) << 16;
+  result |= toByte(sc.b * (1.0f - ba) + bc.b * (1.0f - sa) + k * c.b) << 8;
+  return result;
+}
+
+// Porter-Duff `s` onto `d` as COLR's composite modes ask: s * fa + d * fb.
+fn porterDuff(s: u32, d: u32, mode: u8) -> u32 {
+  sa := s & 255;
+  da := d & 255;
+  fa: u32 = 255;
+  fb: u32 = 255 - sa;
+  if (mode == 0) { fa = 0; fb = 0; }
+  else if (mode == 1) { fa = 255; fb = 0; }
+  else if (mode == 2) { fa = 0; fb = 255; }
+  else if (mode == 4) { fa = 255 - da; fb = 255; }
+  else if (mode == 5) { fa = da; fb = 0; }
+  else if (mode == 6) { fa = 0; fb = sa; }
+  else if (mode == 7) { fa = 255 - da; fb = 0; }
+  else if (mode == 8) { fa = 0; fb = 255 - sa; }
+  else if (mode == 9) { fa = da; fb = 255 - sa; }
+  else if (mode == 10) { fa = 255 - da; fb = sa; }
+  else if (mode == 11) { fa = 255 - da; fb = 255 - sa; }
+  else if (mode == 12) { fa = 255; fb = 255; }
+  out: u32 = 0;
+  for (k: u32 = 0; k < 32; k += 8) {
+    v := div255(((s >> k) & 255) * fa) + div255(((d >> k) & 255) * fb);
+    out |= (v > 255 ? 255 : v) << k;
   }
-  if (op >= 4 && op <= 9) return gradient(ctx, p, t, ctx.width, out);
-  if (op == 11 && p.len >= 3) return glyphPaint(ctx, word(p, 1), root(ctx.data, word(p, 1)), t, out, depth + 1, budget);
-  if (op >= 12 && op <= 31) {
-    next := match transform(ctx, p) { .Some(v) => v, .None => { return false; }, };
-    return paint(ctx, subWide(p, 1, 3), g.multiply(t, next), out, depth + 1, budget);
+  return out;
+}
+
+fn popLayer(p: &mut Painter) {
+  if (layerCount(p) < 2) return;
+  mode: u8 = 3;
+  if let .Some(m) = p.modes.pop() { mode = m; }
+  n := p.layers.len();
+  all := p.layers.asMutSlice();
+  source := n - p.size;
+  target := n - 2 * p.size;
+  blend := blendOf(mode);
+  for (i: usize = 0; i < p.size; i++) {
+    s := all[source + i];
+    d := all[target + i];
+    if (blend == 0) all[target + i] = over(s, d);
+    else if (blend != 255) all[target + i] = blendPixel(s, d, blend);
+    else all[target + i] = porterDuff(s, d, mode);
   }
-  if (op != 10 && op != 32 && op != 33) return false;
-  backing := ctx.a;
-  arena := makeArena(&mut backing);
-  dst := match allocSlice<u32>(&mut arena, out.len, 0u32) { .Ok(v) => v, .Err(_) => { return false; }, };
-  mode: u8 = 5; // src-in applies a glyph mask.
-  if (op == 10 || op == 33) {
-    if (p.len < (op == 33 ? 7 : 6)) return false;
-    glyph: [1]Glyph = {};
-    glyph[0].id = wide(p, 4, op == 33 ? 3 : 2);
-    path := Vec<Segment>.new(ctx.a);
-    if (!vector.appendRunAxes(ctx.a, ctx.face, ctx.axes, glyph[..], 0.0, 0.0, @cast<f64>(ctx.face.unitsPerEm), &mut path)) return false;
-    flip := g.multiply(t, g.scale(1.0, -1.0));
-    if (!fillPath(ctx.a, path.asSlice(), flip, 0xffffffff, false, ctx.width, ctx.height, dst)) return false;
-  } else {
-    if (p.len < 8 || p[4] > 27) return false;
-    mode = p[4];
-    if (!paint(ctx, subWide(p, 5, 3), t, dst, depth + 1, budget)) return false;
+  p.layers.truncate(target + p.size);
+}
+
+fn draw(p: &mut Painter, paint: &ColorPaint) -> Result<bool, DrawError> {
+  commands := paint.commands.asSlice();
+  stops := paint.stops.asSlice();
+  a := p.r.allocator();
+  device := p.device;
+  for (i: usize = 0; i < commands.len; i++) {
+    current := p.transforms.asSlice()[p.transforms.len() - 1];
+    match commands[i] {
+      .PushTransform { transform } => { try alloc<bool>(p.transforms.push(g.multiply(current, flipped(transform)))); },
+      .PopTransform => { if (p.transforms.len() > 1) _ := p.transforms.pop(); },
+      .PushClipGlyph { glyph } => {
+        coverage := Coverage.make(a, p.width, p.height);
+        if (try alloc<bool>(p.r.outlinePath(p.face, glyph, @cast<f64>(p.face.upem()), 0.0, 0.0))) {
+          if let .Err(e) = p.r.fillPath(g.multiply(device, current), &mut coverage) {
+            return .Err(e == GeometryError.Allocation ? DrawError.OutOfMemory : DrawError.Geometry);
+          }
+        }
+        try pushClip(p, &coverage);
+      },
+      .PushClipBox { box } => {
+        path := VectorPath.make(a);
+        try alloc<bool>(path.moveTo(@cast<f64>(box.xMin), -@cast<f64>(box.yMin)));
+        try alloc<bool>(path.lineTo(@cast<f64>(box.xMax), -@cast<f64>(box.yMin)));
+        try alloc<bool>(path.lineTo(@cast<f64>(box.xMax), -@cast<f64>(box.yMax)));
+        try alloc<bool>(path.lineTo(@cast<f64>(box.xMin), -@cast<f64>(box.yMax)));
+        try alloc<bool>(path.close());
+        coverage := Coverage.make(a, p.width, p.height);
+        if let .Err(e) = p.r.fillOther(&path, g.multiply(device, current), &mut coverage) {
+          return .Err(e == GeometryError.Allocation ? DrawError.OutOfMemory : DrawError.Geometry);
+        }
+        try pushClip(p, &coverage);
+      },
+      .PopClip => { if (maskCount(p) > 1) p.masks.truncate(p.masks.len() - p.size); },
+      .Fill { brush } => { try fill(p, brush, stops, g.multiply(device, current)); },
+      .PushLayer { mode } => {
+        try alloc<bool>(p.layers.pushRepeated(0, p.size));
+        try alloc<bool>(p.modes.push(mode));
+      },
+      .PopLayer => { popLayer(p); },
+    };
   }
-  other := ctx.a;
-  second := makeArena(&mut other);
-  src := match allocSlice<u32>(&mut second, out.len, 0u32) { .Ok(v) => v, .Err(_) => { return false; }, };
-  if (!paint(ctx, subWide(p, 1, 3), t, src, depth + 1, budget)) return false;
-  for (i: usize = 0; i < out.len; i++) out[i] = over(combine(src[i], dst[i], mode), out[i]);
+  while (layerCount(p) > 1) popLayer(p);
+  return .Ok(true);
+}
+
+// Paints `paint` with `device` mapping outline units to the pixels of a
+// width x height transparent image, returned premultiplied 0xRRGGBBAA in
+// `out`. Fails with Geometry when an outline or clip cannot be filled.
+pub fn render(r: &mut GlyphRasterizer, face: &FontFace, paint: &ColorPaint, colors: &dyn Colors,
+    device: Transform, width: u32, height: u32, out: &mut Vec<u32>) -> Result<bool, DrawError> {
+  a := r.allocator();
+  size := @cast<usize>(width) * @cast<usize>(height);
+  out.clear();
+  if (size == 0) return .Ok(true);
+  p: Painter = {
+    r, face, colors, device, width, height, size,
+    Vec<Transform>.new(a), Vec<u8>.new(a), Vec<u32>.new(a), Vec<u8>.new(a), Vec<u8>.new(a),
+  };
+  try alloc<bool>(p.transforms.push(g.identity()));
+  try alloc<bool>(p.masks.pushRepeated(255, size));
+  try alloc<bool>(p.layers.pushRepeated(0, size));
+  try draw(&mut p, paint);
+  return alloc<bool>(out.pushSlice(p.layers.asSlice()[..size]));
+}
+
+// Draws `glyph`'s COLR version 1 paint into `out` as premultiplied RGBA
+// bytes, or returns Missing when it has none, the graph is malformed, or
+// the image would exceed 4096 pixels per side.
+pub fn colrV1(r: &mut GlyphRasterizer, face: &FontFace, colr: str, glyph: usize, pixelsPerEm: f64,
+    subpixelOffset: f64, colors: &dyn Colors, out: &mut GlyphImage) -> Result<Outcome, AllocError> {
+  a := r.allocator();
+  paint := ColorPaint.make(a);
+  match flatten(colr, &face.coords, glyph, &mut paint) {
+    .Ok(found) => { if (!found) return .Ok(.Missing); },
+    .Err(e) => {
+      if (e == PaintError.OutOfMemory) return .Err(AllocError.OutOfMemory);
+      return .Ok(.Missing);
+    },
+  };
+  k := pixelsPerEm / @cast<f64>(face.upem());
+  unit := g.matrix(k, 0.0, 0.0, k, subpixelOffset, 0.0);
+  bounds := try measure(r, face, &paint, unit);
+  if (!bounds.bounded || !(bounds.x0 < bounds.x1 && bounds.y0 < bounds.y1) || !f64IsFinite(bounds.x0)
+      || !f64IsFinite(bounds.y0) || !f64IsFinite(bounds.x1) || !f64IsFinite(bounds.y1)) return .Ok(.Drawn);
+  left := math.floor(bounds.x0);
+  top := math.floor(bounds.y0);
+  width := math.ceil(bounds.x1) - left;
+  height := math.ceil(bounds.y1) - top;
+  if (width > 4096.0 || height > 4096.0) return .Ok(.Missing);
+  w := @cast<u32>(width);
+  h := @cast<u32>(height);
+  device := g.multiply(g.translate(-left, -top), unit);
+  pixels := Vec<u32>.new(a);
+  match render(r, face, &paint, colors, device, w, h, &mut pixels) {
+    .Ok(_) => {},
+    .Err(e) => {
+      if (e == DrawError.OutOfMemory) return .Err(AllocError.OutOfMemory);
+      return .Ok(.Missing);
+    },
+  };
+  out.clear();
+  out.bytesPerPixel = 4;
+  out.left = @cast<i32>(left);
+  out.top = @cast<i32>(top);
+  out.width = w;
+  out.height = h;
+  try out.pixels.reserve(pixels.len() * 4);
+  words := pixels.asSlice();
+  for (i: usize = 0; i < words.len; i++) {
+    c := words[i];
+    try out.pixels.push(@cast<u8>(c >> 24));
+    try out.pixels.push(@cast<u8>(c >> 16));
+    try out.pixels.push(@cast<u8>(c >> 8));
+    try out.pixels.push(@cast<u8>(c));
+  }
+  return .Ok(.Drawn);
+}
+
+// Composites `paint` over premultiplied canvas `pixels`, `unit` mapping
+// outline units to canvas pixels. Only the canvas part of the measured box
+// is rendered.
+pub fn paintOnto(r: &mut GlyphRasterizer, face: &FontFace, paint: &ColorPaint, colors: &dyn Colors,
+    unit: Transform, width: usize, height: usize, pixels: &mut [u32]) -> bool {
+  bounds := match measure(r, face, paint, unit) { .Ok(b) => b, .Err(_) => { return false; }, };
+  if (!bounds.bounded || !(bounds.x0 < bounds.x1 && bounds.y0 < bounds.y1) || !f64IsFinite(bounds.x0)
+      || !f64IsFinite(bounds.y0) || !f64IsFinite(bounds.x1) || !f64IsFinite(bounds.y1)) return true;
+  left := math.max(0.0, math.floor(bounds.x0));
+  top := math.max(0.0, math.floor(bounds.y0));
+  right := math.min(@cast<f64>(width), math.ceil(bounds.x1));
+  bottom := math.min(@cast<f64>(height), math.ceil(bounds.y1));
+  if (right <= left || bottom <= top) return true;
+  w := @cast<usize>(right - left);
+  h := @cast<usize>(bottom - top);
+  x0 := @cast<usize>(left);
+  y0 := @cast<usize>(top);
+  layer := Vec<u32>.new(r.allocator());
+  if let .Err(_) = render(r, face, paint, colors, g.multiply(g.translate(-left, -top), unit), @cast<u32>(w), @cast<u32>(h), &mut layer) { return false; }
+  source := layer.asSlice();
+  for (y: usize = 0; y < h; y++) {
+    for (x: usize = 0; x < w; x++) {
+      k := (y0 + y) * width + x0 + x;
+      pixels[k] = over(source[y * w + x], pixels[k]);
+    }
+  }
   return true;
-}
-
-pub fn draw(a: AllocRef, face: &Font, coords: &Coords, colors: &dyn Colors, data: str, graph: str,
-  t: Transform, width: usize, height: usize, pixels: &mut [u32]) -> bool {
-  if (width == 0 || height == 0 || height > pixels.len / width || width * height > 4194304) return false;
-  ctx: Context = { a, face, coords.axes(), colors, data, width, height };
-  budget: usize = 33554432;
-  return paint(&ctx, graph, t, pixels[..width * height], 0, &mut budget);
-}
-
-
-// ClipList offsets are relative to the list. A clip applies to the
-// complete subgraph, including PaintColrGlyph references.
-fn glyphPaint(ctx: &Context, glyph: usize, graph: str, t: Transform, out: &mut [u32], depth: usize, budget: &mut usize) -> bool {
-  box := colr_view.clipBox(ctx.data, glyph);
-  if (box.len == 0) return paint(ctx, graph, t, out, depth, budget);
-  if (*budget < out.len || depth > 32 || box.len < 9 || (box[0] != 1 && box[0] != 2)) return false;
-  if (box[0] == 2 && box.len < 13) return false;
-  *budget -= out.len;
-  base := box[0] == 2 ? longWord(box, 9) : 0xffffffff;
-  v: [4]f64 = {};
-  for (i: usize = 0; i < 4; i++) v[i] = number(box, 1 + 2 * i) + adjustment(ctx, base, i);
-  if (v[0] >= v[2] || v[1] >= v[3]) return true;
-  rect: [5]Segment = {};
-  rect[0].kind = Kind.Move;
-  rect[0].to = g.point(v[0], v[1]);
-  rect[1].kind = Kind.Line;
-  rect[1].to = g.point(v[2], v[1]);
-  rect[2].kind = Kind.Line;
-  rect[2].to = g.point(v[2], v[3]);
-  rect[3].kind = Kind.Line;
-  rect[3].to = g.point(v[0], v[3]);
-  rect[4].kind = Kind.Close;
-  rect[4].to = rect[0].to;
-  a := ctx.a;
-  arena := makeArena(&mut a);
-  mask := match allocSlice<u32>(&mut arena, out.len, 0u32) { .Ok(s) => s, .Err(_) => { return false; }, };
-  if (!fillPath(ctx.a, rect[..], t, 0xffffffff, false, ctx.width, ctx.height, mask)) return false;
-  b := ctx.a;
-  temp := makeArena(&mut b);
-  src := match allocSlice<u32>(&mut temp, out.len, 0u32) { .Ok(s) => s, .Err(_) => { return false; }, };
-  if (!paint(ctx, graph, t, src, depth, budget)) return false;
-  for (i: usize = 0; i < out.len; i++) out[i] = over(opacity(src[i], @cast<u8>(mask[i] & 255)), out[i]);
-  return true;
-}
-
-pub fn drawGlyphAxes(a: AllocRef, face: &Font, coords: &[i32], colors: &dyn Colors, data: str, glyph: usize,
-  t: Transform, width: usize, height: usize, pixels: &mut [u32]) -> bool {
-  if (width == 0 || height == 0 || height > pixels.len / width || width * height > 4194304) return false;
-  ctx: Context = { a, face, coords, colors, data, width, height };
-  budget: usize = 33554432;
-  return glyphPaint(&ctx, glyph, root(data, glyph), t, pixels[..width * height], 0, &mut budget);
-}
-
-pub fn drawGlyph(a: AllocRef, face: &Font, coords: &Coords, colors: &dyn Colors, data: str, glyph: usize,
-  t: Transform, width: usize, height: usize, pixels: &mut [u32]) -> bool {
-  return drawGlyphAxes(a, face, coords.axes(), colors, data, glyph, t, width, height, pixels);
 }
