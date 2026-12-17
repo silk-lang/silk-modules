@@ -1,9 +1,11 @@
 // Run two roots, each in its own native window, for a few presented frames,
 // then check the clipboard round trip. Exit code 0 is a pass.
-import lib { BridgeWindows, ANY_WINDOW }
-import modules { silkui, uiRoots, uiWindowHost, layout, event }
+import lib { BridgeWindows, PresentSink, presentOn, ANY_WINDOW }
+import modules { silkui, uiRoots, uiWindowHost, uiRenderThread, layout, event, graphics }
 import window { ImeState }
-import std.mem { AllocRef, makeSystemAllocator }
+import std.mem { AllocRef }
+import std.mem.allocator { SyncAllocRef }
+import std.sync { SyncAllocator }
 import std.mem.layout { AllocError }
 import std.text { eq }
 import std.io
@@ -15,7 +17,8 @@ fn sized(width: f32, height: f32) -> layout.Style {
   return style;
 }
 
-struct Frames { main: u32, palette: u32, limit: u32 }
+// With `retained` the client paints scenes, which a render thread presents.
+struct Frames { main: u32, palette: u32, limit: u32, retained: bool }
 
 impl uiWindowHost.WindowClient for Frames {
   fn start(self: &mut Self, roots: &mut uiRoots.Roots) -> Result<bool, AllocError> {
@@ -40,39 +43,77 @@ impl uiWindowHost.WindowClient for Frames {
     return .Ok(true);
   }
   fn scene(self: &mut Self, roots: &uiRoots.Roots, root: u32, retained: &mut uiWindowHost.Retained)
-      -> Result<bool, AllocError> { return .Ok(false); }
+      -> Result<bool, AllocError> {
+    if (!self.retained) return .Ok(false);
+    if (root == uiRoots.FIRST_ROOT) self.main++;
+    if (root == 7) self.palette++;
+    fill: u32 = root == uiRoots.FIRST_ROOT ? 0x22cc66ffu32 : 0x6622ccffu32;
+    all := graphics.Bounds.rect(0, 0, 4096, 4096);
+    try retained.scene.submit(graphics.Primitive.quad(all, graphics.ContentMask.new(all), fill));
+    return retained.scene.finish();
+  }
   fn closing(self: &mut Self, roots: &mut uiRoots.Roots) -> bool { return true; }
   fn quitting(self: &Self) -> bool { return self.main >= self.limit && self.palette >= self.limit; }
 }
 
-fn run(a: AllocRef) -> Result<i32, AllocError> {
-  windows := match BridgeWindows.start(a, "../../build/gpu/libvel_dawn.so") { .Some(v)=>v, .None=>{ return .Ok(2); } };
+fn pass(a: AllocRef, windows: &mut BridgeWindows, retained: bool, renderer: Option<uiRenderThread.Mailbox>) -> Result<i32, AllocError> {
   nodes: [16]silkui.Node = {};
   keys: &[event.KeyRule] = {};
   roots := uiRoots.Roots.make(a, nodes, keys);
   scratch: [16]layout.Node = {};
-  client: Frames = { .limit = 3 };
+  client: Frames = { .limit = 3, .retained = retained };
+  host := uiWindowHost.WindowHost.make(a);
+  if let .Some(m) = renderer { host.offload(m); }
+  options := uiWindowHost.HostOptions.make("Silk UI native host", 200, 100);
+  if (try host.run(&mut client, &mut roots, windows, scratch, options) != 0) return .Ok(3);
+  if (host.windows.count() != 0) return .Ok(5);
+  if (retained && host.stats.handed < 6) return .Ok(8);
+  return .Ok(0);
+}
+
+fn run(sync: SyncAllocRef) -> Result<i32, AllocError> {
+  a := sync.asAllocRef();
+  windows := match BridgeWindows.start(sync, "../../build/gpu/libvel_dawn.so") { .Some(v)=>v, .None=>{ return .Ok(2); } };
   windows.allowCopies();
   windows.requestCopy(ANY_WINDOW);
-  host := uiWindowHost.WindowHost.make(a);
-  options := uiWindowHost.HostOptions.make("Silk UI native host", 200, 100);
-  if (try host.run(&mut client, &mut roots, &mut windows, scratch, options) != 0) return .Ok(3);
+  first := try pass(a, &mut windows, false, .None);
+  if (first != 0) return .Ok(first);
   io.println("presented");
-  if (windows.failures != 0) return .Ok(4);
-  if (windows.presented < 6 || host.windows.count() != 0) return .Ok(5);
-  if (windows.gpuReadyAt == 0) return .Ok(8);
+  if (windows.failures() != 0) return .Ok(4);
+  if (windows.presented() < 6) return .Ok(5);
+  if (windows.gpuReadyAt() == 0) return .Ok(30);
   // The first presented frame, read back from the GPU, holds the fill of
   // the root it shows.
-  copy := match windows.takeCopy() { .Some(v)=>v, .None=>{ return .Ok(9); } };
+  copy := match windows.takeCopy() { .Some(v)=>v, .None=>{ return .Ok(31); } };
   rows := windows.copyRows();
-  if (copy.width == 0 || copy.stride < copy.width * 4 || rows.len < copy.stride * copy.height) return .Ok(10);
+  if (copy.width == 0 || copy.stride < copy.width * 4 || rows.len < copy.stride * copy.height) return .Ok(32);
   at := copy.stride * (copy.height / 2) + (copy.width / 2) * 4;
   r := rows[at + (copy.bgra ? 2 : 0)];
   b := rows[at + (copy.bgra ? 0 : 2)];
   main := r == 0x22 && rows[at + 1] == 0x66 && b == 0xcc;
   palette := r == 0xcc && rows[at + 1] == 0x66 && b == 0x22;
-  if ((!main && !palette) || rows[at + 3] != 0xff) return .Ok(11);
+  if ((!main && !palette) || rows[at + 3] != 0xff) return .Ok(33);
   io.println(copy.surface ? "copied the surface" : "copied a texture");
+  // The same windows with scenes presented from a render thread. Its frames
+  // go through the same present path, so a copy requested now reads back a
+  // retained scene.
+  windows.requestCopy(ANY_WINDOW);
+  before := windows.presented();
+  rt := match try uiRenderThread.RenderThread<PresentSink>.start(sync, windows.renderSink(), presentOn) {
+    .Some(v)=>v, .None=>{ return .Ok(9); } };
+  second := try pass(a, &mut windows, true, .Some(rt.mailbox.clone()));
+  if (second != 0) return .Ok(10 + second);
+  if (!rt.stop()) return .Ok(20);
+  stats := rt.stats();
+  if (windows.failures() != 0 || stats.failed != 0 || stats.oom != 0) return .Ok(21);
+  if (windows.presented() < before + 2 || stats.drawn < 2) return .Ok(22);
+  again := match windows.takeCopy() { .Some(v)=>v, .None=>{ return .Ok(34); } };
+  rows = windows.copyRows();
+  if (again.width == 0 || rows.len < again.stride * again.height) return .Ok(35);
+  at = again.stride * (again.height / 2) + (again.width / 2) * 4;
+  g := rows[at + 1];
+  if (g != 0xcc && g != 0x22) return .Ok(36);
+  io.println("presented from the render thread");
   try windows.writeClipboard("silk clipboard");
   text := match try windows.readClipboard() { .Some(v)=>v, .None=>{ return .Ok(6); } };
   if (!eq(text.asStr(), "silk clipboard")) return .Ok(7);
@@ -80,9 +121,8 @@ fn run(a: AllocRef) -> Result<i32, AllocError> {
 }
 
 fn main() -> i32 {
-  mem := makeSystemAllocator();
-  a := AllocRef.from(&mut mem);
-  code := match run(a) { .Ok(v)=>v, .Err(_)=>1 };
+  heap := SyncAllocator.new();
+  code := match run(heap.syncAllocRef()) { .Ok(v)=>v, .Err(_)=>1 };
   if (code == 0) io.println("native host smoke passed");
   return code;
 }
