@@ -11,7 +11,7 @@ from PIL import Image, ImageChops
 HERE = Path(__file__).resolve().parent
 SHOTS = (
     "native-hello", "native-search", "native-search-done", "native-swatches", "native-swatches-preview",
-    "native-board",
+    "native-board", "native-album",
     "tree-card", "tree-card-hover", "tree-clicker", "tree-field", "tree-remote", "tree-window",
 )
 

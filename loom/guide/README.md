@@ -133,7 +133,7 @@ has an adapter. Here they stay Loom DOM guests in frames.
 
 Use a current self-hosted Vel. Run the following from `loom/guide/native`,
 including when launching an existing binary, so that Album can read
-`../assets/`. Hello, Search, Swatches and the tree window run the
+`../assets/`. Album, Hello, Search, Swatches and the tree window run the
 loom.ui ports of the original examples in [views](views) behind
 loom.host's `Host`, drawn on the CPU ([windows.vel](native/windows.vel)).
 The commands require X11. For readback checks use a disposable 24-bit X
@@ -157,9 +157,9 @@ waits for the expected text: Hello counts, the tree window says "Clicked
 again", Search starts, cancels and restarts its worker thread and waits
 for 348513, and Swatches opens its preview as a second X11 window, picks
 a color and closes the preview from its own window.
-[Album](native/album.vel) is still hand-built: it loads the PNG and JPEG
-files on two [background workers](../images.vel), renders both SVG icons
-and uses the two Geist faces.
+Album serves its photos from `../assets/` as the view names them,
+draws its SVG icons in their text color, uses the two Geist faces and
+checks selection, the like button, the liked filter and typed search.
 
 ### Shots
 
@@ -175,8 +175,7 @@ python3 shots.py --strict
 python3 shots.py --reference <ui-docs-shots output> --sheet /tmp/sheets native-hello
 ```
 
-Not ported yet: `native-album` (images, icons, Geist at weight 650 with
-letter spacing), `native-pad` and `native-pad-closing` (multiline
+Not ported yet: `native-pad` and `native-pad-closing` (multiline
 input), `native-plans-sheet` and `native-inbox-tailwind` (loom.ui does
 not yet apply stylesheets to class names).
 
