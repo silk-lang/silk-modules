@@ -41,8 +41,7 @@ Surfaces bake at their device scale, as Silk's `UiHost` does: a root is laid out
 Known gaps against Silk:
 
 - Live SVG ops in a UI batch are checked and counted but not drawn by `StyledUiTree`. The animated SVG gate goes through `gfx_svg`'s `SvgHost` instead.
-- The registry does not alias sans-serif and serif to the first base font as upstream does. silkui resolves generic families through its own sheet font aliases instead.
-- silkui `Styled` ignores `grid-template`, so the motion grid fixture lays its cells out with a flex row.
+- The registry does not alias sans-serif and serif to the first base font as upstream does. silkui has no family of that name, so it falls back to the first installed face that has the glyph. That is the same face unless a bold or italic face of the first family is also registered, where upstream's alias picks the matching style. No upstream gate depends on the difference.
 
 ## Text, captions and planes
 

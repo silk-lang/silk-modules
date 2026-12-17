@@ -53,7 +53,7 @@ def main():
     def versions():
         out = upstream_versions()  # reads the upstream apps/<app>/VERSION files
         try:
-            out["vel-direct"] = open(os.path.join(HERE, "out", "VERSION")).read().strip()
+            out["vel-direct"] = out["vel-loom"] = open(os.path.join(HERE, "out", "VERSION")).read().strip()
         except OSError:
             pass
         return out

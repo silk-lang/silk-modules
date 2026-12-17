@@ -16,7 +16,9 @@ import graphics.color
 import css { Cascade, Priority, Origin, Element, Entry, parseColor }
 import css.scan
 import std.text { eq, eqIgnoreAsciiCase, trimAscii, startsWith }
-import std.num { f64IsFinite, f64FromBits }
+import std.num { f64IsFinite, f64FromBits, f64ToBits }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
 import std.math { floor, pow, sqrt }
 
 
@@ -595,18 +597,32 @@ pub fn tabulate(b: &mut Brush, stops: &[Stop]) {
   }
 }
 
-pub fn prepare(b: &mut Brush, tags: &[Tag], sheets: &[str], viewport: Point,
-  vertices: &[Vertex], t: Transform, paint: Paint, foreground: u32, opacity: u8) -> bool {
-  b.count = 0;
-  b.premultiplied = false;
-  b.projective = false;
-  b.solid = resolve(paint, foreground, opacity);
-  if (paint.id.len == 0 || vertices.len == 0) return true;
-  index := gradient(tags, paint.id);
-  if (index == 0) return true;
-  // A gradient that exists but cannot be painted is none. The fallback
-  // color only replaces a reference that does not resolve.
-  b.solid = 0;
+// What prepare finds for one gradient reference that does not depend on
+// the painted geometry, its transform, the fallback color or the opacity:
+// the template chain, the stops and the tabulated ramp.
+enum Outcome : u8 { Missing, Failed, Transparent, Single, Paint };
+
+pub struct Resolved {
+  outcome: Outcome,
+  userSpace: bool,
+  // Single: the only stop. Paint: the last stop.
+  rgba: u32,
+  transform: Transform,
+  spread: Spread,
+  radial: bool,
+  linearRgb: bool,
+  start: Point,
+  delta: Point,
+  radius: f64,
+  dr: f64,
+  tangent: bool,
+  count: usize,
+  table: [1025]u32,
+};
+
+fn resolveGradient(out: &mut Resolved, tags: &[Tag], sheets: &[str], viewport: Point, index: usize) {
+  out.outcome = Outcome.Missing;
+  if (index == 0) return;
   chain: [64]Tag = {};
   n: usize = 0;
   current := index;
@@ -623,66 +639,177 @@ pub fn prepare(b: &mut Brush, tags: &[Tag], sheets: &[str], viewport: Point,
       break;
     }
   }
-  if (!userSpace) {
-    box := bbox(vertices);
-    if (box.xx == 0.0 || box.yy == 0.0) return true;
-  }
+  out.userSpace = userSpace;
+  out.outcome = Outcome.Transparent;
   source := content(tags, index);
-  if (source == 0) return true;
+  if (source == 0) return;
   stops: [1024]Stop = {};
-  count := match readStops(&mut stops, tags, sheets, index, source) { .Some(v) => v, .None => { return false; } };
-  if (count == 0) return true;
+  count := match readStops(&mut stops, tags, sheets, index, source) {
+    .Some(v) => v, .None => { out.outcome = Outcome.Failed; return; }
+  };
+  if (count == 0) return;
   if (count == 1) {
-    b.solid = color.opacity(color.premultiply(stops[0].rgba), opacity);
-    return true;
+    out.outcome = Outcome.Single;
+    out.rgba = stops[0].rgba;
+    return;
   }
+  out.outcome = Outcome.Paint;
+  out.rgba = stops[count - 1].rgba;
+  out.count = count;
   w := userSpace ? viewport.x : 1.0;
   h := userSpace ? viewport.y : 1.0;
-  b.forward = gradientForward(t, vertices, userSpace, gradientTransform(attrs,sheets,"gradientTransform",w,h));
-  b.projective = false;
-  b.inverse = match g.inverse(b.forward) { .Some(v) => v, .None => { return true; } };
-  b.spread = Spread.Pad;
+  out.transform = gradientTransform(attrs,sheets,"gradientTransform",w,h);
+  out.spread = Spread.Pad;
   for (i: usize = 0; i < n; i++) {
     spread := trimAscii(get(attrs[i].attrs, "spreadMethod"));
     if (eq(spread, "pad")) break;
-    if (eq(spread, "repeat")) { b.spread = Spread.Repeat; break; }
-    if (eq(spread, "reflect")) { b.spread = Spread.Reflect; break; }
+    if (eq(spread, "repeat")) { out.spread = Spread.Repeat; break; }
+    if (eq(spread, "reflect")) { out.spread = Spread.Reflect; break; }
   }
-  b.radial = eq(chain[0].name, "radialGradient");
-  b.linearRgb = interpolatesLinear(tags, sheets, index);
-  b.opacity = opacity;
-  b.tangent = false;
-  if (b.radial) {
+  out.radial = eq(chain[0].name, "radialGradient");
+  out.linearRgb = interpolatesLinear(tags, sheets, index);
+  out.tangent = false;
+  if (out.radial) {
     cx := coordinate(attrs,"radialGradient","cx",w,w * 0.5,viewport);
     cy := coordinate(attrs,"radialGradient","cy",h,h * 0.5,viewport);
     fx := coordinate(attrs,"radialGradient","fx",w,cx,viewport);
     fy := coordinate(attrs,"radialGradient","fy",h,cy,viewport);
     // f64.hypot in the original is correctly rounded for these magnitudes.
     diagonal := sqrt(w * w + h * h) / 1.4142135623730951;
-    b.start = g.point(fx, fy);
-    b.delta = g.point(cx - fx, cy - fy);
-    b.radius = radius(attrs,"fr",diagonal,0.0);
-    b.dr = radius(attrs,"r",diagonal,diagonal*0.5) - b.radius;
+    out.start = g.point(fx, fy);
+    out.delta = g.point(cx - fx, cy - fy);
+    out.radius = radius(attrs,"fr",diagonal,0.0);
+    out.dr = radius(attrs,"r",diagonal,diagonal*0.5) - out.radius;
     // Equal circles have no distribution to paint.
-    if (b.delta.x == 0.0 && b.delta.y == 0.0 && b.dr == 0.0) return true;
-    b.tangent = b.dr != 0.0 && b.delta.x*b.delta.x + b.delta.y*b.delta.y == b.dr*b.dr;
+    if (out.delta.x == 0.0 && out.delta.y == 0.0 && out.dr == 0.0) return;
+    out.tangent = out.dr != 0.0 && out.delta.x*out.delta.x + out.delta.y*out.delta.y == out.dr*out.dr;
   } else {
     x := coordinate(attrs,"linearGradient","x1",w,0.0,viewport);
     y := coordinate(attrs,"linearGradient","y1",h,0.0,viewport);
-    b.start = g.point(x, y);
-    b.delta = g.point(coordinate(attrs,"linearGradient","x2",w,w,viewport) - x,
+    out.start = g.point(x, y);
+    out.delta = g.point(coordinate(attrs,"linearGradient","x2",w,w,viewport) - x,
       coordinate(attrs,"linearGradient","y2",h,0.0,viewport) - y);
-    b.radius = 0.0;
-    b.dr = 0.0;
+    out.radius = 0.0;
+    out.dr = 0.0;
     // A zero-length vector paints the last stop everywhere.
-    if (b.delta.x == 0.0 && b.delta.y == 0.0) {
-      b.solid = color.opacity(color.premultiply(stops[count - 1].rgba), opacity);
-      return true;
+    if (out.delta.x == 0.0 && out.delta.y == 0.0) return;
+  }
+  ramp: Brush = {};
+  ramp.linearRgb = out.linearRgb;
+  ramp.spread = out.spread;
+  ramp.tangent = out.tangent;
+  ramp.dr = out.dr;
+  tabulate(&mut ramp, stops[..count]);
+  out.table = ramp.table;
+}
+
+// The second half of prepare: place a resolved gradient for one painted
+// geometry. Every early return leaves the brush as prepare leaves it.
+fn place(b: &mut Brush, r: &Resolved, vertices: &[Vertex], t: Transform, opacity: u8) -> bool {
+  if (r.outcome == Outcome.Missing) return true;
+  // A gradient that exists but cannot be painted is none. The fallback
+  // color only replaces a reference that does not resolve.
+  b.solid = 0;
+  if (!r.userSpace) {
+    box := bbox(vertices);
+    if (box.xx == 0.0 || box.yy == 0.0) return true;
+  }
+  if (r.outcome == Outcome.Failed) return false;
+  if (r.outcome == Outcome.Transparent) return true;
+  if (r.outcome == Outcome.Single) {
+    b.solid = color.opacity(color.premultiply(r.rgba), opacity);
+    return true;
+  }
+  b.forward = gradientForward(t, vertices, r.userSpace, r.transform);
+  b.projective = false;
+  b.inverse = match g.inverse(b.forward) { .Some(v) => v, .None => { return true; } };
+  b.spread = r.spread;
+  b.radial = r.radial;
+  b.linearRgb = r.linearRgb;
+  b.opacity = opacity;
+  b.tangent = false;
+  b.start = r.start;
+  b.delta = r.delta;
+  b.radius = r.radius;
+  b.dr = r.dr;
+  if (b.radial) {
+    if (b.delta.x == 0.0 && b.delta.y == 0.0 && b.dr == 0.0) return true;
+    b.tangent = r.tangent;
+  } else if (b.delta.x == 0.0 && b.delta.y == 0.0) {
+    b.solid = color.opacity(color.premultiply(r.rgba), opacity);
+    return true;
+  }
+  b.table = r.table;
+  b.count = r.count < 64 ? r.count : 64;
+  return true;
+}
+
+// Resolved gradients of one document, by paint server id and viewport.
+// The document's tags and sheets must outlive the cache.
+struct CacheEntry {
+  tags: usize,
+  tagCount: usize,
+  sheets: usize,
+  sheetCount: usize,
+  id: *const u8,
+  idLength: usize,
+  viewport: Point,
+  resolved: Resolved,
+};
+
+pub owned struct GradientCache {
+  entries: Vec<CacheEntry>,
+}
+
+impl GradientCache {
+  pub fn make(a: AllocRef) -> Self {
+    value: Self = { Vec<CacheEntry>.new(a) };
+    return value;
+  }
+}
+
+fn matches(e: &CacheEntry, tags: &[Tag], sheets: &[str], id: str, viewport: Point) -> bool {
+  if (e.tags != @cast<usize>(tags.ptr) || e.tagCount != tags.len) return false;
+  if (e.sheetCount != sheets.len || (sheets.len != 0 && e.sheets != @cast<usize>(sheets.ptr))) return false;
+  if (f64ToBits(e.viewport.x) != f64ToBits(viewport.x) || f64ToBits(e.viewport.y) != f64ToBits(viewport.y)) return false;
+  if (e.idLength != id.len) return false;
+  stored: str = { .ptr = e.id, .len = e.idLength };
+  return eq(stored, id);
+}
+
+// prepare, reusing what an earlier call resolved for the same paint server
+// of the same document.
+pub fn prepareCached(b: &mut Brush, cache: Option<&mut GradientCache>, tags: &[Tag], sheets: &[str], viewport: Point,
+  vertices: &[Vertex], t: Transform, paint: Paint, foreground: u32, opacity: u8) -> bool {
+  b.count = 0;
+  b.premultiplied = false;
+  b.projective = false;
+  b.solid = resolve(paint, foreground, opacity);
+  if (paint.id.len == 0 || vertices.len == 0) return true;
+  if let .Some(c) = cache {
+    list := c.entries.asSlice();
+    for (i: usize = 0; i < list.len; i++) {
+      e := &list[i];
+      if (matches(e, tags, sheets, paint.id, viewport)) return place(b, &e.resolved, vertices, t, opacity);
+    }
+    if (list.len < 64) {
+      entry: CacheEntry = { @cast<usize>(tags.ptr), tags.len, @cast<usize>(sheets.ptr), sheets.len, paint.id.ptr,
+        paint.id.len, viewport, {} };
+      resolveGradient(&mut entry.resolved, tags, sheets, viewport, gradient(tags, paint.id));
+      if let .Ok(_) = c.entries.push(entry) {
+        stored := c.entries.asSlice();
+        return place(b, &stored[stored.len - 1].resolved, vertices, t, opacity);
+      }
     }
   }
-  tabulate(b, stops[..count]);
-  b.count = count < 64 ? count : 64;
-  return true;
+  r: Resolved = {};
+  resolveGradient(&mut r, tags, sheets, viewport, gradient(tags, paint.id));
+  return place(b, &r, vertices, t, opacity);
+}
+
+pub fn prepare(b: &mut Brush, tags: &[Tag], sheets: &[str], viewport: Point,
+  vertices: &[Vertex], t: Transform, paint: Paint, foreground: u32, opacity: u8) -> bool {
+  return prepareCached(b, .None, tags, sheets, viewport, vertices, t, paint, foreground, opacity);
 }
 
 const NOTHING: f64 = -1.0e300;
@@ -805,6 +932,54 @@ pub fn sampleRawInSpan(b: &Brush, x: usize, y: usize, start: usize) -> u32 {
     return lookup(b, sqrt(dx * dx + dy * dy) * inverseRadius);
   }
   return lookup(b, parameter(b, g.point(origin.x + k * inv.xx, origin.y + k * inv.yx)));
+}
+
+// sampleRawInSpan for the count pixels of the span that starts at x, with
+// the span origin and step computed once. Each pixel takes the same
+// operations in the same order as sampleRawInSpan.
+pub fn shadeRawSpan(b: &Brush, x: usize, y: usize, wanted: usize, out: &mut [u32]) {
+  count := wanted < out.len ? wanted : out.len;
+  if (b.count == 0 || b.projective) {
+    for (i: usize = 0; i < count; i++) out[i] = sampleRawInSpan(b, x + i, y, x);
+    return;
+  }
+  origin := g.mapPoint(b.inverse, g.point(@cast<f64>(x) + 0.5, @cast<f64>(y) + 0.5));
+  inv := b.inverse;
+  if (!b.radial) {
+    t0 := parameter(b, origin);
+    dt := parameter(b, g.point(origin.x + inv.xx, origin.y + inv.yx)) - t0;
+    if (!f64IsFinite(t0) || !f64IsFinite(dt)) {
+      for (i: usize = 0; i < count; i++) out[i] = 0;
+      return;
+    }
+    if (b.spread == Spread.Pad) {
+      scale := @cast<f64>(RAMP_SIZE - 1);
+      for (i: usize = 0; i < count; i++) {
+        t := t0 + @cast<f64>(i) * dt;
+        if (t == LIMIT_COLOR) { out[i] = b.table[RAMP_SIZE]; continue; }
+        if (t == NOTHING || !f64IsFinite(t)) { out[i] = 0; continue; }
+        clamped := t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+        out[i] = b.table[@cast<usize>(clamped * scale + 0.5)];
+      }
+      return;
+    }
+    for (i: usize = 0; i < count; i++) out[i] = lookup(b, t0 + @cast<f64>(i) * dt);
+    return;
+  }
+  if (b.radius == 0.0 && b.delta.x == 0.0 && b.delta.y == 0.0) {
+    inverseRadius := 1.0 / b.dr;
+    for (i: usize = 0; i < count; i++) {
+      k := @cast<f64>(i);
+      dx := origin.x + k * inv.xx - b.start.x;
+      dy := origin.y + k * inv.yx - b.start.y;
+      out[i] = lookup(b, sqrt(dx * dx + dy * dy) * inverseRadius);
+    }
+    return;
+  }
+  for (i: usize = 0; i < count; i++) {
+    k := @cast<f64>(i);
+    out[i] = lookup(b, parameter(b, g.point(origin.x + k * inv.xx, origin.y + k * inv.yx)));
+  }
 }
 
 pub fn sampleRaw(b: &Brush, x: usize, y: usize) -> u32 {

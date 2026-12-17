@@ -17,7 +17,9 @@ import webgpu_sys as sys {
   WGPUBindGroupEntry, WGPURenderPassColorAttachment, WGPURenderPassDescriptor, WGPUColor, WGPUDepthStencilState, WGPURenderPassDepthStencilAttachment
 }
 import std.mem.allocator { AllocRef }
-import std.os.dl { DynamicLib, RTLD_NOW }
+static if (Target.os == TargetOs.Freestanding) { import hostlib { DynamicLib, RTLD_NOW } } else { import std.os.dl { DynamicLib, RTLD_NOW } }
+import hostlib { Completion }
+pub import hostlib
 import std.collections.vec { Vec }
 
 pub import errors { GpuError }
@@ -54,8 +56,9 @@ struct Resource {
   release: *fn(*void) -> void,
 }
 
-struct Completion {
-  handle: *void, status: u32, error: u32, length: usize, message: [2048]u8,
+// The browser host answers waits only with a zero timeout.
+fn waitTimeout(timeout: u64) -> u64 {
+  static if (Target.os == TargetOs.Freestanding) { return 0; } else { return timeout; }
 }
 
 pub struct PipelineRequest { owner: *void, serial: u64 }
@@ -217,9 +220,11 @@ impl Device {
     lib := match DynamicLib.open(a,path,RTLD_NOW) {
       .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary); }
     };
-    if (!sys.compatible(&lib)) return .Err(.Incompatible);
     api: Api = {};
-    if (!sys.load(&lib,&mut api)) return .Err(.Incompatible);
+    static if (Target.os == TargetOs.Freestanding) { sys.loadHost(&mut api); } else {
+      if (!sys.compatible(&lib)) return .Err(.Incompatible);
+      if (!sys.load(&lib,&mut api)) return .Err(.Incompatible);
+    }
     name: str = "velInitCallbacks\0";
     init := match lib.symbolCStr(name.ptr) {
       .Some(p) => unsafe { @cast<*fn(*WGPURequestAdapterCallbackInfo,*WGPURequestDeviceCallbackInfo,
@@ -236,6 +241,7 @@ impl Device {
     c.done.mode = mode;
     required: [2]u32 = { sys.WGPUInstanceFeatureName_TimedWaitAny,sys.WGPUInstanceFeatureName_ShaderSourceSPIRV };
     desc: WGPUInstanceDescriptor = { .requiredFeatureCount = spirv ? 2 : 1 };
+    static if (Target.os == TargetOs.Freestanding) { desc.requiredFeatureCount = 0; }
     observer := try Diagnostics.make(a);
     instance := unsafe {
       desc.requiredFeatures = @cast<*const u32>(&required[0]);
@@ -347,7 +353,7 @@ impl Device {
   fn wait(self: &mut Self, future: u64) -> Result<bool,GpuError> {
     info: WGPUFutureWaitInfo = {};
     info.future.id = future;
-    status := unsafe { self.api.wgpuInstanceWaitAny(self.instance,1,&mut info,0xffffffffffffffffu64) };
+    status := unsafe { self.api.wgpuInstanceWaitAny(self.instance,1,&mut info,waitTimeout(0xffffffffffffffffu64)) };
     if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
     return .Ok(true);
   }
@@ -434,6 +440,16 @@ impl Device {
   pub fn popValidation(self: &mut Self) -> Result<bool,GpuError> { return self.popErrorScope(); }
 
   pub fn popErrorScope(self: &mut Self) -> Result<bool,GpuError> {
+    // A browser pop completes only after control returns to the event loop.
+    // Its error goes to the mailbox and checkErrors reports it, as an
+    // uncaptured error would be.
+    static if (Target.os == TargetOs.Freestanding) {
+      scope := self.callbacks.pop;
+      scope.userdata1 = unsafe { @cast<*u8>(self.mailbox) };
+      scope.userdata2 = unsafe { @cast<*u8>(hostlib.SCOPE_TO_MAILBOX) };
+      _ := unsafe { self.api.wgpuDevicePopErrorScope(self.device,&scope) };
+      return .Ok(true);
+    }
     cb := self.callbacks.pop;
     cb.userdata1 = unsafe { @cast<*u8>(&mut self.result) };
     future := unsafe { self.api.wgpuDevicePopErrorScope(self.device,&cb) };
@@ -442,6 +458,11 @@ impl Device {
   }
 
   pub fn finishWork(self: &mut Self) -> Result<bool,GpuError> {
+    // The browser orders later submissions after earlier ones without a wait.
+    static if (Target.os == TargetOs.Freestanding) {
+      unsafe { self.api.wgpuInstanceProcessEvents(self.instance); }
+      return .Ok(true);
+    }
     cb := self.callbacks.done;
     cb.userdata1 = unsafe { @cast<*u8>(&mut self.result) };
     future := unsafe { self.api.wgpuQueueOnSubmittedWorkDone(self.queue,&cb) };
@@ -520,7 +541,7 @@ impl<'a> BufferMap<'a> {
     if (!self.ready) {
       info: WGPUFutureWaitInfo = {};
       info.future.id = self.future;
-      status := unsafe { self.device.api.wgpuInstanceWaitAny(self.device.instance,1,&mut info,timeout) };
+      status := unsafe { self.device.api.wgpuInstanceWaitAny(self.device.instance,1,&mut info,waitTimeout(timeout)) };
       if (status == sys.WGPUWaitStatus_TimedOut) return .Ok(false);
       if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
       self.ready = true;
@@ -829,7 +850,7 @@ impl Device {
     if (job.future == 0) return .Ok(true);
     info: WGPUFutureWaitInfo = {};
     info.future.id = job.future;
-    status := unsafe { self.api.wgpuInstanceWaitAny(self.instance,1,&mut info,timeout) };
+    status := unsafe { self.api.wgpuInstanceWaitAny(self.instance,1,&mut info,waitTimeout(timeout)) };
     if (status == sys.WGPUWaitStatus_TimedOut) return .Ok(false);
     if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
     job.future = 0;
@@ -1898,6 +1919,10 @@ impl Device {
     return self.retain(item.kind,item.ptr,item.release);
   }
 
+  // The native WGPUTexture of a live texture handle, borrowed until the handle is retired.
+  // In the browser it is the C-ABI host's object ID.
+  pub unsafe fn rawTexture(self: &Self,h: Handle) -> Result<*void,GpuError> { return self.get(h,.Texture); }
+
   pub unsafe fn rawShared(self: &Self,h: Handle) -> Result<*void,GpuError> {
     if (!self.live(h)) return .Err(.InvalidHandle);
     item := self.resources.asSlice()[h.index];
@@ -2185,7 +2210,7 @@ impl DeviceRequest {
     gpu := &mut self.slot.asMutSlice()[0];
     info: WGPUFutureWaitInfo = {};
     info.future.id = self.future;
-    status := unsafe { gpu.api.wgpuInstanceWaitAny(gpu.instance,1,&mut info,timeout) };
+    status := unsafe { gpu.api.wgpuInstanceWaitAny(gpu.instance,1,&mut info,waitTimeout(timeout)) };
     if (status == sys.WGPUWaitStatus_TimedOut) return .Ok(false);
     if (status != sys.WGPUWaitStatus_Success || info.completed == 0) return .Err(.Wait);
     adapter := self.phase == .AdapterPending;
