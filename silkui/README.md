@@ -53,6 +53,8 @@ Canvas nodes work the same way. `SetCanvasSurface` shows a client GPU surface wi
 
 Image and icon resources live in `Roots` too (`silkui.resource_table`). `defineImage` decodes PNG or JPEG bytes, `defineDecodedImage` installs pixels, and `defineIcon` keeps SVG markup. `LoadImage` and `LoadIcon` queue a URL: the host takes it with `nextLoad`, fetches it with its own loader and answers with `supplyLoad` or `failLoad`, which queue load or error records on the nodes showing the resource. `ReleaseResource` empties those nodes. An image node takes the natural size of its decoded resource.
 
+Rich inputs: `Roots.setRichText(id, value, marks, atoms)` makes an input rich, as `SetRichText` does, and `Format` and `InsertAtom` mutations edit it. While a rich input has focus, text input and editing keys go to its `RichEditor`; the runtime still queues the key records and keeps default actions for keys the editor leaves alone. Changes queue `Input` and `SelectionChange` records whose `detail` holds the typing marks; read the marks and atoms from `richEditor`, and lay it out with `rich_layout`. `DefineMark` and `DefineAtom` styling stays with the host's `rich_layout` styles.
+
 Uniform lists seek without per-row storage. The first changed measurement builds a Fenwick tree. Prefix queries, seeking and updates then take logarithmic time. `measure` takes the box height excluding the gap. `remap` preserves measurements and the scroll anchor across count changes using common row IDs. Revisions and width changes discard measurements. The [benchmark](bench.vel) validates and times uniform and measured seeks over 65,536 rows.
 
 ## Editing
