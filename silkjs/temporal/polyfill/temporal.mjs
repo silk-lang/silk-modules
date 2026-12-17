@@ -9,3 +9,4 @@ export { PlainTime } from './plaintime.mjs';
 export { PlainYearMonth } from './plainyearmonth.mjs';
 export { ZonedDateTime } from './zoneddatetime.mjs';
 
+import './exactnative.mjs';

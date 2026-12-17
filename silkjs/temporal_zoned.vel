@@ -1,0 +1,627 @@
+// Exact time for the native Temporal.Instant, ZonedDateTime and Now
+// methods: epoch nanoseconds as whole seconds plus nanoseconds, rounding,
+// time zone identifiers, the possible instants of a wall-clock time, and
+// ISO 8601 text. Every function follows the bundled polyfill
+// (temporal/polyfill/ecmascript.mjs) step by step. A function that would
+// throw there reports failure here instead, and the engine then lets the
+// polyfill run and throw.
+import time_zone as zones
+import calendar as calendars
+import std.text { eq }
+import std.collections.bytes { ByteBuf }
+import std.mem.layout { AllocError }
+
+pub fn offsetIdentifier(out: &mut ByteBuf, minutes: i64) -> Result<bool, AllocError>;
+fn zoneIndexOfUtc() -> usize;
+
+pub const NS: i64 = 1000000000;
+pub const DAY: i64 = 86400;
+pub const DAY_NS: i64 = 86400000000000;
+// Epoch nanoseconds are limited to ±8.64e21, which is ±1e8 days.
+pub const LIMIT: i64 = 8640000000000;
+
+// A point on the time line, or a signed time duration: sec * 1e9 + sub
+// nanoseconds with 0 <= sub < 1e9.
+pub struct Exact { pub sec: i64, pub sub: i64 }
+
+pub fn floorDiv(a: i64, b: i64) -> i64 {
+  q := a / b;
+  return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+pub fn floorMod(a: i64, b: i64) -> i64 { return a - floorDiv(a, b) * b; }
+
+pub fn exact(sec: i64, sub: i64) -> Exact {
+  e: Exact = { sec + floorDiv(sub, NS), floorMod(sub, NS) };
+  return e;
+}
+
+pub fn plus(a: Exact, b: Exact) -> Exact { return exact(a.sec + b.sec, a.sub + b.sub); }
+pub fn minus(a: Exact, b: Exact) -> Exact { return exact(a.sec - b.sec, a.sub - b.sub); }
+pub fn negate(a: Exact) -> Exact { return exact(-a.sec, -a.sub); }
+pub fn seconds(s: i64) -> Exact { e: Exact = { s, 0 }; return e; }
+
+pub fn compare(a: Exact, b: Exact) -> i32 {
+  if (a.sec != b.sec) return a.sec < b.sec ? -1 : 1;
+  if (a.sub != b.sub) return a.sub < b.sub ? -1 : 1;
+  return 0;
+}
+
+pub fn sign(a: Exact) -> i32 {
+  if (a.sec < 0) return -1;
+  if (a.sec > 0 || a.sub > 0) return 1;
+  return 0;
+}
+
+// ValidateEpochNanoseconds.
+pub fn valid(e: Exact) -> bool {
+  return e.sec >= -LIMIT && (e.sec < LIMIT || (e.sec == LIMIT && e.sub == 0));
+}
+
+pub fn minimum() -> Exact { e: Exact = { -LIMIT, 0 }; return e; }
+pub fn maximum() -> Exact { e: Exact = { LIMIT, 0 }; return e; }
+
+// Whole milliseconds, rounded down.
+pub fn floorMilliseconds(e: Exact) -> i64 { return e.sec * 1000 + e.sub / 1000000; }
+
+// ---- Rounding -----------------------------------------------------------
+
+pub const CEIL: i32 = 0;
+pub const FLOOR: i32 = 1;
+pub const EXPAND: i32 = 2;
+pub const TRUNC: i32 = 3;
+pub const HALF_CEIL: i32 = 4;
+pub const HALF_FLOOR: i32 = 5;
+pub const HALF_EXPAND: i32 = 6;
+pub const HALF_TRUNC: i32 = 7;
+pub const HALF_EVEN: i32 = 8;
+
+const MODE_NAMES: [9]str = { "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" };
+
+pub fn modeNamed(text: str) -> i32 {
+  for (i: usize = 0; i < 9; i++) if (eq(text, MODE_NAMES[i])) return @cast<i32>(i);
+  return -1;
+}
+
+// NegateRoundingMode.
+pub fn negateMode(mode: i32) -> i32 {
+  if (mode == CEIL) return FLOOR;
+  if (mode == FLOOR) return CEIL;
+  if (mode == HALF_CEIL) return HALF_FLOOR;
+  if (mode == HALF_FLOOR) return HALF_CEIL;
+  return mode;
+}
+
+// GetUnsignedRoundingMode: 0 zero, 1 infinity, 2 half-zero,
+// 3 half-infinity, 4 half-even.
+fn unsignedMode(mode: i32, negative: bool) -> i32 {
+  if (mode == CEIL) return negative ? 0 : 1;
+  if (mode == FLOOR) return negative ? 1 : 0;
+  if (mode == EXPAND) return 1;
+  if (mode == TRUNC) return 0;
+  if (mode == HALF_CEIL) return negative ? 2 : 3;
+  if (mode == HALF_FLOOR) return negative ? 3 : 2;
+  if (mode == HALF_EXPAND) return 3;
+  if (mode == HALF_TRUNC) return 2;
+  return 4;
+}
+
+// Whether ApplyUnsignedRoundingMode picks the upper candidate.
+fn roundsUp(rule: i32, cmp: i32, lowerEven: bool) -> bool {
+  if (rule == 0) return false;
+  if (rule == 1) return true;
+  if (cmp < 0) return false;
+  if (cmp > 0) return true;
+  if (rule == 2) return false;
+  if (rule == 3) return true;
+  return !lowerEven;
+}
+
+// Round value to a multiple of inc nanoseconds, choosing between the
+// multiples below and above it by rule rounding mode `rule`. Only
+// increments that divide one second or are whole seconds are handled.
+fn roundGrid(value: Exact, inc: i64, rule: i32, out: &mut Exact) -> bool {
+  if (inc <= 0) return false;
+  remainder: i64 = 0;
+  lowerEven := true;
+  if (inc % NS == 0) {
+    k := inc / NS;
+    q := floorDiv(value.sec, k);
+    remainder = (value.sec - q * k) * NS + value.sub;
+    lowerEven = floorMod(q, 2) == 0;
+  } else if (NS % inc == 0) {
+    perSecond := NS / inc;
+    q := value.sub / inc;
+    remainder = value.sub - q * inc;
+    lowerEven = (floorMod(value.sec, 2) * (perSecond % 2) + q) % 2 == 0;
+  } else return false;
+  if (remainder == 0) {
+    *out = value;
+    return true;
+  }
+  twice := remainder * 2;
+  cmp: i32 = twice < inc ? -1 : twice > inc ? 1 : 0;
+  lower := exact(value.sec, value.sub - remainder);
+  if (roundsUp(rule, cmp, lowerEven)) {
+    *out = exact(lower.sec + inc / NS, lower.sub + inc % NS);
+  } else *out = lower;
+  return true;
+}
+
+// RoundNumberToIncrementAsIfPositive on epoch nanoseconds.
+pub fn roundInstant(e: Exact, inc: i64, mode: i32, out: &mut Exact) -> bool {
+  return roundGrid(e, inc, unsignedMode(mode, false), out);
+}
+
+// TimeDuration.prototype.round.
+pub fn roundDuration(d: Exact, inc: i64, mode: i32, out: &mut Exact) -> bool {
+  negative := sign(d) < 0;
+  magnitude := negative ? negate(d) : d;
+  rounded: Exact = { 0, 0 };
+  if (!roundGrid(magnitude, inc, unsignedMode(mode, negative), &mut rounded)) return false;
+  *out = negative ? negate(rounded) : rounded;
+  return true;
+}
+
+// RoundNumberToIncrement on a Number of nanoseconds below 2^53.
+pub fn roundNumber(quantity: i64, inc: i64, mode: i32) -> i64 {
+  negative := quantity < 0;
+  magnitude := negative ? -quantity : quantity;
+  q := magnitude / inc;
+  remainder := magnitude - q * inc;
+  if (remainder == 0) return quantity;
+  twice := remainder * 2;
+  cmp: i32 = twice < inc ? -1 : twice > inc ? 1 : 0;
+  r := roundsUp(unsignedMode(mode, negative), cmp, q % 2 == 0) ? q + 1 : q;
+  return negative ? -r * inc : r * inc;
+}
+
+// ---- Units --------------------------------------------------------------
+
+pub const YEAR: i32 = 0;
+pub const MONTH: i32 = 1;
+pub const WEEK: i32 = 2;
+pub const DAY_UNIT: i32 = 3;
+pub const HOUR: i32 = 4;
+pub const MINUTE: i32 = 5;
+pub const SECOND: i32 = 6;
+pub const MILLISECOND: i32 = 7;
+pub const MICROSECOND: i32 = 8;
+pub const NANOSECOND: i32 = 9;
+pub const AUTO: i32 = 10;
+
+const UNIT_NAMES: [10]str = { "year", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond" };
+const UNIT_NS: [10]i64 = { 0, 0, 0, 86400000000000, 3600000000000, 60000000000, 1000000000, 1000000, 1000, 1 };
+
+// A unit option value: singular or plural unit name, or "auto"; -1 when
+// GetTemporalUnitValuedOption would throw.
+pub fn unitNamed(text: str) -> i32 {
+  if (eq(text, "auto")) return AUTO;
+  for (i: usize = 0; i < 10; i++) {
+    name := UNIT_NAMES[i];
+    if (eq(text, name)) return @cast<i32>(i);
+    if (text.len == name.len + 1 && text[name.len] == 115 && eq(text[..name.len], name)) return @cast<i32>(i);
+  }
+  return -1;
+}
+
+pub fn unitNs(unit: i32) -> i64 { return unit >= 0 && unit < 10 ? UNIT_NS[@cast<usize>(unit)] : 0; }
+pub fn isTimeUnit(unit: i32) -> bool { return unit >= HOUR && unit <= NANOSECOND; }
+
+// ---- Time zones ---------------------------------------------------------
+
+pub const ZONE_UTC: i32 = 0;
+pub const ZONE_OFFSET: i32 = 1;
+pub const ZONE_NAMED: i32 = 2;
+
+pub struct Zone {
+  pub kind: i32,
+  // For named zones: the name index (its IANA spelling) and the zone.
+  pub name: usize,
+  pub zone: usize,
+  // For offset zones: minutes east of UTC.
+  pub minutes: i64,
+}
+
+// Name lookups by a hash of the folded name. An entry is (id + 1) << 32 | name index; a
+// hit is confirmed against the name, so a stale or torn entry only costs
+// a lookup.
+static zoneCache: [256]u64 = {};
+
+fn lower(c: u8) -> u8 { return c >= 65 && c <= 90 ? c + 32 : c; }
+
+fn sameFolded(a: str, b: str) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (lower(a[i]) != lower(b[i])) return false;
+  return true;
+}
+
+fn digit(c: u8) -> bool { return c >= 48 && c <= 57; }
+
+// ±HH, ±HHMM or ±HH:MM with HH <= 23 and MM <= 59: minutes east, or
+// false. This is ParseTemporalTimeZoneString's offset form.
+fn offsetMinutes(text: str, out: &mut i64) -> bool {
+  if (text.len < 3 || (text[0] != 43 && text[0] != 45)) return false;
+  if (!digit(text[1]) || !digit(text[2])) return false;
+  h := @cast<i64>((text[1] - 48) * 10 + (text[2] - 48));
+  m: i64 = 0;
+  if (text.len == 3) {
+  } else if (text.len == 5 && digit(text[3]) && digit(text[4])) {
+    m = @cast<i64>((text[3] - 48) * 10 + (text[4] - 48));
+  } else if (text.len == 6 && text[3] == 58 && digit(text[4]) && digit(text[5])) {
+    m = @cast<i64>((text[4] - 48) * 10 + (text[5] - 48));
+  } else return false;
+  if (h > 23 || m > 59) return false;
+  *out = text[0] == 45 ? -(h * 60 + m) : h * 60 + m;
+  return true;
+}
+
+// The zone of a time zone identifier: the value of a TIME_ZONE slot, or a
+// string given to ToTemporalTimeZoneIdentifier. False when the text is
+// neither "UTC", an offset nor an available zone name.
+pub fn zoneOf(text: str, out: &mut Zone) -> bool {
+  if (text.len == 3 && text[0] == 85 && text[1] == 84 && text[2] == 67) {
+    z: Zone = { .kind = ZONE_UTC };
+    *out = z;
+    return true;
+  }
+  if (text.len > 0 && (text[0] == 43 || text[0] == 45)) {
+    minutes: i64 = 0;
+    if (!offsetMinutes(text, &mut minutes)) return false;
+    z: Zone = { .kind = ZONE_OFFSET, .minutes = minutes };
+    *out = z;
+    return true;
+  }
+  hash: u64 = 2166136261u64;
+  for (i: usize = 0; i < text.len; i++) hash = ((hash ^ @cast<u64>(lower(text[i]))) * 16777619) & 4294967295u64;
+  key := hash & 0x7fffffffu64;
+  slot := @cast<usize>(key & 255);
+  entry := unsafe { zoneCache[slot] };
+  index: i32 = -1;
+  if ((entry >> 32) == key + 1) {
+    candidate := @cast<usize>(entry & 0xffffffffu64);
+    if (candidate < zones.nameCount() && sameFolded(text, zones.name(candidate))) index = @cast<i32>(candidate);
+  }
+  if (index < 0) {
+    index = zones.find(text);
+    if (index < 0) return false;
+    unsafe { zoneCache[slot] = ((key + 1) << 32) | @cast<u64>(index); }
+  }
+  name := @cast<usize>(index);
+  z: Zone = { .kind = ZONE_NAMED, .name = name, .zone = zones.zoneOf(name) };
+  *out = z;
+  return true;
+}
+
+// The canonical identifier: what ToTemporalTimeZoneIdentifier returns.
+pub fn identifier(z: &Zone, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  if (z.kind == ZONE_UTC) { try out.pushStr("UTC"); return .Ok(true); }
+  if (z.kind == ZONE_OFFSET) return offsetIdentifier(out, z.minutes);
+  try out.pushStr(zones.name(z.name));
+  return .Ok(true);
+}
+
+// TimeZoneEquals for two valid identifiers.
+pub fn sameZone(a: &Zone, b: &Zone) -> bool {
+  if (a.kind == ZONE_OFFSET || b.kind == ZONE_OFFSET) return a.kind == b.kind && a.minutes == b.minutes;
+  ua := a.kind == ZONE_UTC;
+  ub := b.kind == ZONE_UTC;
+  if (ua && ub) return true;
+  // "UTC" is a named zone for the polyfill: compare primary zones.
+  za := ua ? zoneIndexOfUtc() : a.zone;
+  zb := ub ? zoneIndexOfUtc() : b.zone;
+  return za == zb;
+}
+
+static utcZone: i64 = -1;
+fn zoneIndexOfUtc() -> usize {
+  cached := unsafe { utcZone };
+  if (cached >= 0) return @cast<usize>(cached);
+  index := zones.find("UTC");
+  zone: i64 = index < 0 ? 0 : @cast<i64>(zones.zoneOf(@cast<usize>(index)));
+  unsafe { utcZone = zone; }
+  return @cast<usize>(zone);
+}
+
+// Seconds east of UTC at epoch time e (GetOffsetNanosecondsFor / 1e9).
+pub fn offsetAt(z: &Zone, e: Exact) -> i64 {
+  if (z.kind == ZONE_UTC) return 0;
+  if (z.kind == ZONE_OFFSET) return z.minutes * 60;
+  return zones.offsetAt(z.zone, e.sec);
+}
+
+// ---- Wall-clock times ---------------------------------------------------
+
+// A wall-clock date and time: days from 1970-01-01 and nanoseconds since
+// midnight.
+pub struct Local { pub days: i64, pub nanos: i64 }
+
+pub fn localOf(e: Exact, offsetSeconds: i64) -> Local {
+  sec := e.sec + offsetSeconds;
+  days := floorDiv(sec, DAY);
+  l: Local = { days, (sec - days * DAY) * NS + e.sub };
+  return l;
+}
+
+// GetUTCEpochNanoseconds.
+pub fn utcOf(l: Local) -> Exact { return exact(l.days * DAY + l.nanos / NS, l.nanos % NS); }
+
+pub fn local(days: i64, hour: i64, minute: i64, second: i64, subsecond: i64) -> Local {
+  l: Local = { days, ((hour * 60 + minute) * 60 + second) * NS + subsecond };
+  return l;
+}
+
+// Status of the instants of a wall-clock time.
+pub const OK: i32 = 0;
+pub const RANGE: i32 = 1;
+
+pub struct Possible { pub status: i32, pub count: i32, pub first: Exact, pub second: Exact }
+
+fn clamp(e: Exact) -> Exact {
+  if (compare(e, minimum()) < 0) return minimum();
+  if (compare(e, maximum()) > 0) return maximum();
+  return e;
+}
+
+// GetPossibleEpochNanoseconds.
+pub fn possible(z: &Zone, l: Local) -> Possible {
+  p: Possible = { .status = OK };
+  utc := utcOf(l);
+  if (z.kind != ZONE_NAMED) {
+    e := minus(utc, seconds(offsetAt(z, utc)));
+    // ValidateISODaysRange of the balanced date, then the epoch range.
+    days := floorDiv(e.sec, DAY);
+    if (days > 100000000 || days < -100000000 || !valid(e)) { p.status = RANGE; return p; }
+    p.count = 1;
+    p.first = e;
+    return p;
+  }
+  earlier := zones.offsetAt(z.zone, clamp(minus(utc, seconds(DAY))).sec);
+  later := zones.offsetAt(z.zone, clamp(plus(utc, seconds(DAY))).sec);
+  for (k: i32 = 0; k < 2; k++) {
+    if (k == 1 && later == earlier) break;
+    offset := k == 0 ? earlier : later;
+    candidate := minus(utc, seconds(offset));
+    if (zones.offsetAt(z.zone, candidate.sec) != offset) continue;
+    if (!valid(candidate)) { p.status = RANGE; return p; }
+    if (p.count == 0) p.first = candidate;
+    else p.second = candidate;
+    p.count++;
+  }
+  return p;
+}
+
+pub const COMPATIBLE: i32 = 0;
+pub const EARLIER: i32 = 1;
+pub const LATER: i32 = 2;
+pub const REJECT: i32 = 3;
+
+pub fn disambiguationNamed(text: str) -> i32 {
+  if (eq(text, "compatible")) return COMPATIBLE;
+  if (eq(text, "earlier")) return EARLIER;
+  if (eq(text, "later")) return LATER;
+  if (eq(text, "reject")) return REJECT;
+  return -1;
+}
+
+// DisambiguatePossibleEpochNanoseconds. False where the polyfill throws.
+pub fn disambiguate(p: Possible, z: &Zone, l: Local, mode: i32, out: &mut Exact) -> bool {
+  if (p.status != OK) return false;
+  if (p.count == 1) { *out = p.first; return true; }
+  if (p.count == 2) {
+    if (mode == REJECT) return false;
+    *out = mode == LATER ? p.second : p.first;
+    return true;
+  }
+  if (mode == REJECT) return false;
+  utc := utcOf(l);
+  before := minus(utc, seconds(DAY));
+  after := plus(utc, seconds(DAY));
+  if (!valid(before) || !valid(after)) return false;
+  shift := (offsetAt(z, after) - offsetAt(z, before)) * NS;
+  moved: Local = l;
+  moved.nanos = l.nanos + (mode == EARLIER ? -shift : shift);
+  moved.days = l.days + floorDiv(moved.nanos, DAY_NS);
+  moved.nanos = floorMod(moved.nanos, DAY_NS);
+  q := possible(z, moved);
+  if (q.status != OK || q.count == 0) return false;
+  *out = mode == EARLIER || q.count == 1 ? q.first : q.second;
+  return true;
+}
+
+// GetEpochNanosecondsFor.
+pub fn epochFor(z: &Zone, l: Local, mode: i32, out: &mut Exact) -> bool {
+  return disambiguate(possible(z, l), z, l, mode, out);
+}
+
+// GetStartOfDay.
+pub fn startOfDay(z: &Zone, days: i64, out: &mut Exact) -> bool {
+  l: Local = { days, 0 };
+  p := possible(z, l);
+  if (p.status != OK) return false;
+  if (p.count > 0) { *out = p.first; return true; }
+  before := minus(utcOf(l), seconds(DAY));
+  if (!valid(before)) return false;
+  next := zones.nextTransition(z.zone, before.sec);
+  if (next == zones.NO_TRANSITION) return false;
+  *out = seconds(next);
+  return valid(*out);
+}
+
+// InterpretISODateTimeOffset with offsetBehaviour 'option' and offset
+// option 'prefer' or 'reject' (reject true).
+pub fn interpretOffset(z: &Zone, l: Local, offsetNs: i64, mode: i32, reject: bool, matchMinute: bool, out: &mut Exact) -> bool {
+  days := l.days;
+  if (days > 100000000 || days < -100000000) return false;
+  utc := utcOf(l);
+  p := possible(z, l);
+  if (p.status != OK) return false;
+  for (i: i32 = 0; i < p.count; i++) {
+    candidate := i == 0 ? p.first : p.second;
+    d := minus(utc, candidate);
+    candidateOffset := d.sec * NS + d.sub;
+    if (candidateOffset == offsetNs || (matchMinute && roundNumber(candidateOffset, 60 * NS, HALF_EXPAND) == offsetNs)) {
+      *out = candidate;
+      return true;
+    }
+  }
+  if (reject) return false;
+  return disambiguate(p, z, l, mode, out);
+}
+
+// ---- ISO calendar fields ------------------------------------------------
+
+pub struct Date { pub year: i64, pub month: i64, pub day: i64 }
+
+pub fn dateOf(days: i64) -> Date {
+  civil: [3]i64 = { 0, 0, 0 };
+  calendars.civilFromDays(days, &mut civil);
+  d: Date = { civil[0], civil[1], civil[2] };
+  return d;
+}
+
+pub fn leapYear(year: i64) -> bool { return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0); }
+
+pub fn daysInMonth(year: i64, month: i64) -> i64 {
+  if (month == 2) return leapYear(year) ? 29 : 28;
+  return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31;
+}
+
+pub fn dayOfWeek(days: i64) -> i64 { return floorMod(days + 3, 7) + 1; }
+
+pub fn dayOfYear(days: i64, year: i64) -> i64 { return days - calendars.daysFromCivil(year, 1, 1) + 1; }
+
+fn weekNumber(desiredDay: i64, dow: i64) -> i64 {
+  start := (dow - 1 - desiredDay + 1) % 7;
+  if (start < 0) start = start + 7;
+  week := floorDiv(desiredDay + start - 1, 7);
+  if (7 - start >= 4) week++;
+  return week;
+}
+
+// The ISO week of the year and its year (calendarDateWeekOfYear).
+pub fn weekOfYear(days: i64, year: i64, week: &mut i64, weekYear: &mut i64) {
+  dow := dayOfWeek(days);
+  doy := dayOfYear(days, year);
+  yearDays: i64 = leapYear(year) ? 366 : 365;
+  relDow := (dow + 7 - 1) % 7;
+  relDowJan1 := (dow - doy + 7001 - 1) % 7;
+  woy := floorDiv(doy - 1 + relDowJan1, 7);
+  if (7 - relDowJan1 >= 4) woy++;
+  yow := year;
+  if (woy == 0) {
+    previousDays: i64 = leapYear(year - 1) ? 366 : 365;
+    woy = weekNumber(doy + previousDays, dow);
+    yow--;
+  } else if (doy >= yearDays - 5) {
+    lastRelDow := (relDow + yearDays - doy) % 7;
+    if (6 - lastRelDow >= 4 && doy + 7 - relDow > yearDays) {
+      woy = 1;
+      yow++;
+    }
+  }
+  *week = woy;
+  *weekYear = yow;
+}
+
+// ---- Text ---------------------------------------------------------------
+
+fn digits(out: &mut ByteBuf, n: i64, width: i64) -> Result<bool, AllocError> {
+  scale: i64 = 1;
+  count: i64 = 1;
+  while (count < width || n / scale >= 10) { scale = scale * 10; count = count + 1; }
+  while (scale > 0) {
+    try out.push(@cast<u8>(48 + n / scale % 10));
+    scale = scale / 10;
+  }
+  return .Ok(true);
+}
+
+pub fn formatDate(out: &mut ByteBuf, d: Date) -> Result<bool, AllocError> {
+  if (d.year < 0 || d.year > 9999) {
+    try out.push(d.year < 0 ? 45 : 43);
+    try digits(out, d.year < 0 ? -d.year : d.year, 6);
+  } else try digits(out, d.year, 4);
+  try out.push(45);
+  try digits(out, d.month, 2);
+  try out.push(45);
+  try digits(out, d.day, 2);
+  return .Ok(true);
+}
+
+// Precision: -1 auto, -2 minute, or 0 to 9 fractional digits.
+pub const AUTO_PRECISION: i32 = -1;
+pub const MINUTE_PRECISION: i32 = -2;
+
+// FormatTimeString.
+pub fn formatTime(out: &mut ByteBuf, hour: i64, minute: i64, second: i64, subsecond: i64, precision: i32) -> Result<bool, AllocError> {
+  try digits(out, hour, 2);
+  try out.push(58);
+  try digits(out, minute, 2);
+  if (precision == MINUTE_PRECISION) return .Ok(true);
+  try out.push(58);
+  try digits(out, second, 2);
+  count: i64 = @cast<i64>(precision);
+  if (precision == AUTO_PRECISION) {
+    count = 9;
+    rest := subsecond;
+    if (rest == 0) count = 0;
+    else while (rest % 10 == 0) { rest = rest / 10; count = count - 1; }
+  }
+  if (count > 0) {
+    try out.push(46);
+    scale: i64 = 100000000;
+    for (k: i64 = 0; k < count; k++) {
+      try out.push(@cast<u8>(48 + subsecond / scale % 10));
+      scale = scale / 10;
+    }
+  }
+  return .Ok(true);
+}
+
+pub fn formatLocal(out: &mut ByteBuf, l: Local, precision: i32) -> Result<bool, AllocError> {
+  try formatDate(out, dateOf(l.days));
+  try out.push(84);
+  s := l.nanos / NS;
+  try formatTime(out, s / 3600, s / 60 % 60, s % 60, l.nanos % NS, precision);
+  return .Ok(true);
+}
+
+// FormatOffsetTimeZoneIdentifier.
+pub fn offsetIdentifier(out: &mut ByteBuf, minutes: i64) -> Result<bool, AllocError> {
+  try out.push(minutes < 0 ? 45 : 43);
+  m := minutes < 0 ? -minutes : minutes;
+  try digits(out, m / 60, 2);
+  try out.push(58);
+  try digits(out, m % 60, 2);
+  return .Ok(true);
+}
+
+// FormatDateTimeUTCOffsetRounded.
+pub fn formatOffsetRounded(out: &mut ByteBuf, offsetNs: i64) -> Result<bool, AllocError> {
+  return offsetIdentifier(out, roundNumber(offsetNs, 60 * NS, HALF_EXPAND) / (60 * NS));
+}
+
+// FormatUTCOffsetNanoseconds.
+pub fn formatOffset(out: &mut ByteBuf, offsetNs: i64) -> Result<bool, AllocError> {
+  try out.push(offsetNs < 0 ? 45 : 43);
+  a := offsetNs < 0 ? -offsetNs : offsetNs;
+  s := a / NS;
+  sub := a % NS;
+  precision := (s % 60 == 0 && sub == 0) ? MINUTE_PRECISION : AUTO_PRECISION;
+  return formatTime(out, s / 3600, s / 60 % 60, s % 60, sub, precision);
+}
+
+// The value of a ±HH:MM offset as parsed by temporal_text, in nanoseconds.
+pub fn parseOffset(text: str) -> i64 {
+  h := @cast<i64>((text[1] - 48) * 10 + (text[2] - 48));
+  m := @cast<i64>((text[4] - 48) * 10 + (text[5] - 48));
+  v := (h * 60 + m) * 60 * NS;
+  return text[0] == 45 ? -v : v;
+}
+
+// Nanoseconds of a fraction of up to nine digits.
+pub fn fraction(text: str) -> i64 {
+  v: i64 = 0;
+  for (i: usize = 0; i < 9; i++) v = v * 10 + (i < text.len ? @cast<i64>(text[i] - 48) : 0);
+  return v;
+}

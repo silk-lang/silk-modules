@@ -40,6 +40,7 @@ import date
 import time_zone as zones
 import calendar as calendars
 import temporal_text as temporalText
+import temporal_zoned as tz
 import date_parse
 import std.mem.ops { replace, take }
 import big as integers
@@ -576,6 +577,15 @@ fn temporalGet(vm: &VM, object: Value, id: u32) -> Value;
 fn temporalInt(vm: &VM, record: Value, key: str) -> i64;
 fn temporalMethod(vm: &mut VM, frame: &NativeFrame) -> Result<Option<Value>, AllocError>;
 fn temporalPlainDate(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError>;
+fn temporalInstant(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError>;
+fn temporalZonedDateTime(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError>;
+fn temporalNow(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError>;
+fn temporalDifference(vm: &mut VM, proto: Value, one: tz.Exact, two: tz.Exact, s: &TemporalDifference, since: bool) -> Result<Option<Value>, AllocError>;
+fn temporalZonedRound(vm: &mut VM, proto: Value, z: &TemporalZoned, l: tz.Local, offset: i64, roundTo: Value) -> Result<Option<Value>, AllocError>;
+fn temporalZonedString(vm: &mut VM, z: &TemporalZoned, options: Value) -> Result<Option<Value>, AllocError>;
+fn temporalDeclineDuration(vm: &mut VM, argument: Value, fields: &[10]f64) -> Result<Option<Value>, AllocError>;
+fn temporalZonedAdd(vm: &mut VM, proto: Value, z: &TemporalZoned, l: tz.Local, iso: bool, fields: &mut [10]f64, subtract: bool, options: Value) -> Result<Value, AllocError>;
+fn temporalZonedMore(vm: &mut VM, frame: &NativeFrame, id: i32, proto: Value, arg0: Value, arg1: Value, z: &TemporalZoned, l: tz.Local, offset: i64, iso: bool) -> Result<Option<Value>, AllocError>;
 fn temporalDate(out: &mut ByteBuf, y: i64, m: i64, d: i64) -> Result<bool, AllocError>;
 fn temporalDigits(out: &mut ByteBuf, n: i64, width: i64) -> Result<bool, AllocError>;
 impl VM {
@@ -17279,6 +17289,9 @@ fn temporalInt(vm: &VM, record: Value, key: str) -> i64 {
 fn temporalMethod(vm: &mut VM, frame: &NativeFrame) -> Result<Option<Value>, AllocError> {
   id := frame.magic;
   if (id >= 100 && id < 200) return temporalPlainDate(vm, frame, id);
+  if (id >= 600 && id < 700) return temporalInstant(vm, frame, id);
+  if (id >= 700 && id < 800) return temporalZonedDateTime(vm, frame, id);
+  if (id >= 800 && id < 900) return temporalNow(vm, frame, id);
   return .Ok(.None);
 }
 
@@ -17530,4 +17543,938 @@ fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
     return .Ok(number(@cast<f64>(calendars.monthOf(kind,a,code))));
   }
   return .Ok(undefined());
+}
+
+// ---- Native Temporal.Instant (600-699), ZonedDateTime (700-799) and Now
+// (800-899). Exact time arithmetic lives in temporal_zoned.vel. Each
+// handler declines (returns .None) before anything observable unless it
+// can finish natively; option objects are only read when that cannot run
+// script (temporalOption), so declining after reading them is safe.
+
+const TSLOT_TIME_ZONE: u32 = 9;
+const TSLOT_DURATION: u32 = 10;
+const TEMPORAL_ZONED_MASK: u32 = (1u32 << 1) | (1u32 << 9) | (1u32 << 5);
+
+// IsTemporalInstant.
+fn temporalIsInstant(vm: &VM, v: Value) -> bool {
+  return temporalHas(vm, v, 1u32 << TSLOT_EPOCH) && !temporalHas(vm, v, (1u32 << TSLOT_TIME_ZONE) | (1u32 << TSLOT_CALENDAR));
+}
+
+fn temporalIsZoned(vm: &VM, v: Value) -> bool { return temporalHas(vm, v, TEMPORAL_ZONED_MASK); }
+
+fn temporalIsoCalendar(vm: &VM, calendar: Value) -> bool {
+  return calendar.tag == .String && eq(vm.asText(calendar), "iso8601");
+}
+
+// The EPOCHNANOSECONDS slot of a Temporal object.
+fn temporalExactOf(vm: &VM, object: Value, out: &mut tz.Exact) -> bool {
+  v := temporalGet(vm, object, TSLOT_EPOCH);
+  if (v.tag != .BigInt) return false;
+  if (!integers.wide(v) && v.number < 2147483648.0) {
+    ns := bigintValue(v);
+    *out = tz.exact(tz.floorDiv(ns, tz.NS), tz.floorMod(ns, tz.NS));
+    return true;
+  }
+  split: [2]i64 = { 0, 0 };
+  if (!temporalEpoch(vm, v, &mut split)) return false;
+  *out = tz.exact(split[0], split[1]);
+  return true;
+}
+
+// Epoch nanoseconds as a BigInt.
+fn temporalBigInt(vm: &mut VM, e: tz.Exact) -> Result<Value, AllocError> {
+  if (e.sec > -9000000000 && e.sec < 9000000000) return .Ok(bigint(e.sec * tz.NS + e.sub));
+  negative := tz.sign(e) < 0;
+  m := negative ? tz.negate(e) : e;
+  seconds := @cast<u64>(m.sec);
+  low := (seconds & 4294967295u64) * 1000000000u64 + @cast<u64>(m.sub);
+  high := (seconds >> 32) * 1000000000u64 + (low >> 32);
+  limbs: [3]u32 = { @cast<u32>(low & 4294967295u64), @cast<u32>(high & 4294967295u64), @cast<u32>(high >> 32) };
+  return integers.pack(vm.a, &mut vm.program.strings, negative, limbs[..]);
+}
+
+fn temporalNewObject(vm: &mut VM, proto: Value) -> Result<Value, AllocError> {
+  result := try vm.object(0);
+  _ := try vm.setPrototype(result, proto, false);
+  try temporalAttach(vm, result);
+  return .Ok(result);
+}
+
+fn temporalNewInstant(vm: &mut VM, proto: Value, e: tz.Exact) -> Result<Value, AllocError> {
+  result := try temporalNewObject(vm, proto);
+  ns := try temporalBigInt(vm, e);
+  temporalPut(vm, result, TSLOT_EPOCH, ns);
+  return .Ok(result);
+}
+
+fn temporalNewZoned(vm: &mut VM, proto: Value, e: tz.Exact, zone: Value, calendar: Value) -> Result<Value, AllocError> {
+  result := try temporalNewObject(vm, proto);
+  ns := try temporalBigInt(vm, e);
+  temporalPut(vm, result, TSLOT_EPOCH, ns);
+  temporalPut(vm, result, TSLOT_TIME_ZONE, zone);
+  temporalPut(vm, result, TSLOT_CALENDAR, calendar);
+  return .Ok(result);
+}
+
+// A Duration from fields in slot order; zeros are stored as +0.
+fn temporalNewDuration(vm: &mut VM, proto: Value, fields: &[10]f64) -> Result<Value, AllocError> {
+  result := try temporalNewObject(vm, proto);
+  for (i: usize = 0; i < 10; i++) temporalPut(vm, result, TSLOT_DURATION + @cast<u32>(i), number(fields[i] + 0.0));
+  return .Ok(result);
+}
+
+// The polyfill's time record: hour ... nanosecond and deltaDays 0.
+fn temporalTimeRecord(vm: &mut VM, nanos: i64) -> Result<Value, AllocError> {
+  record := try vm.object(7);
+  s := nanos / tz.NS;
+  sub := nanos % tz.NS;
+  try vm.setField(record, "hour", number(@cast<f64>(s / 3600)));
+  try vm.setField(record, "minute", number(@cast<f64>(s / 60 % 60)));
+  try vm.setField(record, "second", number(@cast<f64>(s % 60)));
+  try vm.setField(record, "millisecond", number(@cast<f64>(sub / 1000000)));
+  try vm.setField(record, "microsecond", number(@cast<f64>(sub / 1000 % 1000)));
+  try vm.setField(record, "nanosecond", number(@cast<f64>(sub % 1000)));
+  try vm.setField(record, "deltaDays", number(0.0));
+  return .Ok(record);
+}
+
+fn temporalDateRecord(vm: &mut VM, d: tz.Date) -> Result<Value, AllocError> {
+  iso := try vm.object(3);
+  try vm.setField(iso, "year", number(@cast<f64>(d.year)));
+  try vm.setField(iso, "month", number(@cast<f64>(d.month)));
+  try vm.setField(iso, "day", number(@cast<f64>(d.day)));
+  return .Ok(iso);
+}
+
+fn temporalNewTime(vm: &mut VM, proto: Value, nanos: i64) -> Result<Value, AllocError> {
+  result := try temporalNewObject(vm, proto);
+  record := try temporalTimeRecord(vm, nanos);
+  temporalPut(vm, result, TSLOT_TIME, record);
+  return .Ok(result);
+}
+
+fn temporalNewDateTime(vm: &mut VM, proto: Value, l: tz.Local, calendar: Value) -> Result<Value, AllocError> {
+  result := try temporalNewObject(vm, proto);
+  record := try vm.object(2);
+  date := try temporalDateRecord(vm, tz.dateOf(l.days));
+  try vm.setField(record, "isoDate", date);
+  time := try temporalTimeRecord(vm, l.nanos);
+  try vm.setField(record, "time", time);
+  temporalPut(vm, result, TSLOT_ISO_DATE_TIME, record);
+  temporalPut(vm, result, TSLOT_CALENDAR, calendar);
+  return .Ok(result);
+}
+
+// The data value of option `key` without running script: false when the
+// read could call a getter or a proxy trap, or options is not an ordinary
+// object or undefined.
+fn temporalOption(vm: &mut VM, options: Value, key: str, out: &mut Value) -> Result<bool, AllocError> {
+  *out = undefined();
+  if (options.tag == .Undefined) return .Ok(true);
+  name := try vm.string(key);
+  cursor := options;
+  for (depth: usize = 0; depth < 64; depth++) {
+    if (cursor.tag == .Null) return .Ok(true);
+    if (cursor.tag == .Native) {
+      if (try hasProperty(vm, cursor, name)) return .Ok(false);
+      return .Ok(vm.fault == .None);
+    }
+    if (cursor.tag != .Object || vm.isProxy(cursor) || vm.isView(cursor)) return .Ok(false);
+    kind := vm.objects.asSlice()[cursor.id].kind;
+    if (kind != 0 && kind != TEMPORAL_KIND) return .Ok(false);
+    pos := vm.field(cursor, name);
+    if (pos < vm.objects.asSlice()[cursor.id].fields.len()) {
+      field := vm.objects.asSlice()[cursor.id].fields.asSlice()[pos];
+      if (field.accessor || field.has(LAZY_DATA)) return .Ok(false);
+      *out = fieldData(vm, field);
+      return .Ok(true);
+    }
+    cursor = try prototypeOf(vm, cursor);
+    if (vm.fault != .None) return .Ok(false);
+  }
+  return .Ok(false);
+}
+
+// A string option: -1 to decline, 0 absent, 1 present in *text.
+fn temporalStringOption(vm: &mut VM, options: Value, key: str, text: &mut Value) -> Result<i32, AllocError> {
+  v := undefined();
+  if (!(try temporalOption(vm, options, key, &mut v))) return .Ok(-1);
+  if (v.tag == .Undefined) return .Ok(0);
+  if (v.tag != .String) return .Ok(-1);
+  *text = v;
+  return .Ok(1);
+}
+
+// GetTemporalUnitValuedOption: the unit, `absent` when undefined, or -1.
+fn temporalUnitOption(vm: &mut VM, options: Value, key: str, absent: i32) -> Result<i32, AllocError> {
+  text := undefined();
+  state := try temporalStringOption(vm, options, key, &mut text);
+  if (state < 0) return .Ok(-1);
+  if (state == 0) return .Ok(absent);
+  return .Ok(tz.unitNamed(vm.asText(text)));
+}
+
+// GetRoundingModeOption, or -1.
+fn temporalModeOption(vm: &mut VM, options: Value, fallback: i32) -> Result<i32, AllocError> {
+  text := undefined();
+  state := try temporalStringOption(vm, options, "roundingMode", &mut text);
+  if (state < 0) return .Ok(-1);
+  if (state == 0) return .Ok(fallback);
+  return .Ok(tz.modeNamed(vm.asText(text)));
+}
+
+// GetRoundingIncrementOption, or -1.
+fn temporalIncrementOption(vm: &mut VM, options: Value) -> Result<i64, AllocError> {
+  v := undefined();
+  if (!(try temporalOption(vm, options, "roundingIncrement", &mut v))) return .Ok(-1);
+  if (v.tag == .Undefined) return .Ok(1);
+  if (v.tag != .Number || !f64IsFinite(v.number)) return .Ok(-1);
+  n := temporalTrunc(v.number);
+  if (n < 1.0 || n > 1e9) return .Ok(-1);
+  return .Ok(@cast<i64>(n));
+}
+
+// One of `choices` (space separated) for option key, as its index;
+// `fallback` when absent; -1 to decline.
+fn temporalChoiceOption(vm: &mut VM, options: Value, key: str, choices: str, fallback: i32) -> Result<i32, AllocError> {
+  text := undefined();
+  state := try temporalStringOption(vm, options, key, &mut text);
+  if (state < 0) return .Ok(-1);
+  if (state == 0) return .Ok(fallback);
+  value := vm.asText(text);
+  index: i32 = 0;
+  start: usize = 0;
+  for (i: usize = 0; i <= choices.len; i++) {
+    if (i == choices.len || choices[i] == 32) {
+      if (eq(value, choices[start..i])) return .Ok(index);
+      index++;
+      start = i + 1;
+    }
+  }
+  return .Ok(-1);
+}
+
+// ValidateTemporalRoundingIncrement.
+fn temporalIncrementFits(increment: i64, dividend: i64, inclusive: bool) -> bool {
+  maximum := inclusive ? dividend : dividend - 1;
+  return increment <= maximum && dividend % increment == 0;
+}
+
+struct TemporalDifference { largest: i32, smallest: i32, increment: i64, mode: i32 }
+
+// GetDifferenceSettings for group 'time' (dateUnits false) or 'datetime'.
+fn temporalDifferenceSettings(vm: &mut VM, options: Value, since: bool, dateUnits: bool, defaultLargest: i32, out: &mut TemporalDifference) -> Result<bool, AllocError> {
+  if (options.tag != .Undefined && options.tag != .Object) return .Ok(false);
+  largest := try temporalUnitOption(vm, options, "largestUnit", tz.AUTO);
+  if (largest < 0) return .Ok(false);
+  increment := try temporalIncrementOption(vm, options);
+  if (increment < 0) return .Ok(false);
+  mode := try temporalModeOption(vm, options, tz.TRUNC);
+  if (mode < 0) return .Ok(false);
+  smallest := try temporalUnitOption(vm, options, "smallestUnit", tz.NANOSECOND);
+  if (smallest < 0 || smallest == tz.AUTO) return .Ok(false);
+  if (!dateUnits && ((largest != tz.AUTO && !tz.isTimeUnit(largest)) || !tz.isTimeUnit(smallest))) return .Ok(false);
+  if (since) mode = tz.negateMode(mode);
+  fallback := defaultLargest < smallest ? defaultLargest : smallest;
+  if (largest == tz.AUTO) largest = fallback;
+  if (largest > smallest) return .Ok(false);
+  maximum: i64 = smallest == tz.HOUR ? 24 : smallest == tz.MINUTE || smallest == tz.SECOND ? 60 : smallest >= tz.MILLISECOND ? 1000 : 0;
+  if (maximum != 0 && !temporalIncrementFits(increment, maximum, false)) return .Ok(false);
+  s: TemporalDifference = { largest, smallest, increment, mode };
+  *out = s;
+  return .Ok(true);
+}
+
+const TEMPORAL_SAFE: i64 = 9007199254740992;
+
+// TemporalDurationFromInternal for a time duration: fields in slot order.
+// False when a field would not be an exact Number.
+fn temporalBalance(d: tz.Exact, largest: i32, out: &mut [10]f64) -> bool {
+  negative := tz.sign(d) < 0;
+  m := negative ? tz.negate(d) : d;
+  values: [10]i64 = {};
+  seconds := m.sec;
+  sub := m.sub;
+  if (largest == tz.NANOSECOND) {
+    if (seconds > (TEMPORAL_SAFE - sub) / tz.NS) return false;
+    values[9] = seconds * tz.NS + sub;
+  } else if (largest == tz.MICROSECOND) {
+    if (seconds > TEMPORAL_SAFE / 1000000 - 1) return false;
+    values[8] = seconds * 1000000 + sub / 1000;
+    values[9] = sub % 1000;
+  } else if (largest == tz.MILLISECOND) {
+    values[7] = seconds * 1000 + sub / 1000000;
+    values[8] = sub / 1000 % 1000;
+    values[9] = sub % 1000;
+  } else {
+    values[7] = sub / 1000000;
+    values[8] = sub / 1000 % 1000;
+    values[9] = sub % 1000;
+    if (largest <= tz.MINUTE) {
+      minutes := seconds / 60;
+      seconds = seconds % 60;
+      if (largest <= tz.HOUR) {
+        hours := minutes / 60;
+        minutes = minutes % 60;
+        if (largest <= tz.DAY_UNIT) {
+          values[3] = hours / 24;
+          hours = hours % 24;
+        }
+        values[4] = hours;
+      }
+      values[5] = minutes;
+    }
+    values[6] = seconds;
+  }
+  for (i: usize = 0; i < 10; i++) {
+    v := @cast<f64>(values[i]);
+    out[i] = v == 0.0 ? 0.0 : negative ? -v : v;
+  }
+  return true;
+}
+
+// The exact time of a Duration's time fields plus 24-hour days. False when
+// a field is not a safe integer.
+fn temporalDurationTime(fields: &[10]f64, withDays: bool, out: &mut tz.Exact) -> bool {
+  for (i: usize = 3; i < 10; i++) if (!(temporalAbs(fields[i]) < 9007199254740992.0)) return false;
+  days := withDays ? @cast<i64>(fields[3]) : 0;
+  h := @cast<i64>(fields[4]);
+  mi := @cast<i64>(fields[5]);
+  s := @cast<i64>(fields[6]);
+  ms := @cast<i64>(fields[7]);
+  us := @cast<i64>(fields[8]);
+  ns := @cast<i64>(fields[9]);
+  if (days > 104249991374 || days < -104249991374 || h > 2501999792983 || h < -2501999792983 ||
+      mi > 150119987579016 || mi < -150119987579016) return false;
+  sec := days * tz.DAY + h * 3600 + mi * 60 + s + ms / 1000 + us / 1000000 + ns / tz.NS;
+  sub := (ms % 1000) * 1000000 + (us % 1000000) * 1000 + ns % tz.NS;
+  *out = tz.exact(sec, sub);
+  // TimeDuration.MAX is 2^53 seconds less one nanosecond.
+  return out.sec < TEMPORAL_SAFE && out.sec >= -TEMPORAL_SAFE;
+}
+
+// The time zone of a TIME_ZONE slot value or an identifier string.
+fn temporalZoneOf(vm: &VM, value: Value, out: &mut tz.Zone) -> bool {
+  if (value.tag != .String) return false;
+  return tz.zoneOf(vm.asText(value), out);
+}
+
+// ToTemporalTimeZoneIdentifier for a ZonedDateTime or an identifier string:
+// the canonical identifier in *id. False to decline.
+fn temporalTimeZoneArgument(vm: &mut VM, value: Value, zone: &mut tz.Zone, id: &mut Value) -> Result<bool, AllocError> {
+  if (temporalIsZoned(vm, value)) {
+    *id = temporalGet(vm, value, TSLOT_TIME_ZONE);
+    return .Ok(temporalZoneOf(vm, *id, zone));
+  }
+  if (value.tag != .String || !temporalZoneOf(vm, value, zone)) return .Ok(false);
+  text := ByteBuf.new(vm.a);
+  try tz.identifier(zone, &mut text);
+  if (eq(text.asStr(), vm.asText(value))) *id = value;
+  else *id = try vm.string(text.asStr());
+  return .Ok(true);
+}
+
+// A validated ISO date and time from temporal_text.
+fn temporalParsedLocal(vm: &VM, text: str, r: &temporalText.DateTime, out: &mut tz.Local) -> bool {
+  if (r.year == 0 && text[0] == 45) return false;
+  if (r.month < 1 || r.month > 12 || r.day < 1 || r.day > tz.daysInMonth(r.year, r.month)) return false;
+  if (r.hour > 23 || r.minute > 59 || r.second > 60) return false;
+  second := r.second == 60 ? 59 : r.second;
+  sub := r.fractionLen == 0 ? 0 : tz.fraction(text[r.fractionStart..r.fractionStart + r.fractionLen]);
+  // Dates far outside the epoch range would overflow below; they throw.
+  if (r.year > 300000 || r.year < -300000) return false;
+  *out = tz.local(calendars.daysFromCivil(r.year, r.month, r.day), r.hour, r.minute, second, sub);
+  return true;
+}
+
+// ToTemporalInstant for an Instant, a ZonedDateTime or a string. False to
+// decline without having done anything observable.
+fn temporalToInstant(vm: &mut VM, value: Value, out: &mut tz.Exact) -> Result<bool, AllocError> {
+  if (value.tag == .Object) {
+    if (!temporalHas(vm, value, 1u32 << TSLOT_EPOCH)) return .Ok(false);
+    return .Ok(temporalExactOf(vm, value, out));
+  }
+  if (value.tag != .String) return .Ok(false);
+  copy := ByteBuf.new(vm.a);
+  try copy.pushStr(vm.asText(value));
+  text := copy.asStr();
+  r := temporalText.parseDateTime(text);
+  if (!r.ok || !r.hasTime || r.annotationLen != 0 || (!r.z && r.offsetLen == 0)) return .Ok(false);
+  l: tz.Local = { 0, 0 };
+  if (!temporalParsedLocal(vm, text, &r, &mut l)) return .Ok(false);
+  offset := r.z ? 0 : tz.parseOffset(text[r.offsetStart..r.offsetStart + r.offsetLen]);
+  e := tz.minus(tz.utcOf(l), tz.exact(0, offset));
+  days := tz.floorDiv(e.sec, tz.DAY);
+  if (days > 100000000 || days < -100000000 || !tz.valid(e)) return .Ok(false);
+  *out = e;
+  return .Ok(true);
+}
+
+// A ZonedDateTime's state.
+struct TemporalZoned { epoch: tz.Exact, zone: tz.Zone, id: Value, calendar: Value }
+
+fn temporalZonedOf(vm: &VM, value: Value, out: &mut TemporalZoned) -> bool {
+  if (!temporalIsZoned(vm, value)) return false;
+  if (!temporalExactOf(vm, value, &mut out.epoch)) return false;
+  out.id = temporalGet(vm, value, TSLOT_TIME_ZONE);
+  out.calendar = temporalGet(vm, value, TSLOT_CALENDAR);
+  return temporalZoneOf(vm, out.id, &mut out.zone);
+}
+
+// Options of ToTemporalZonedDateTime: disambiguation, offset, overflow.
+// offset: 0 prefer, 1 use, 2 ignore, 3 reject.
+fn temporalZonedOptions(vm: &mut VM, options: Value, disambiguation: &mut i32, offset: &mut i32) -> Result<bool, AllocError> {
+  if (options.tag != .Undefined && options.tag != .Object) return .Ok(false);
+  *disambiguation = try temporalChoiceOption(vm, options, "disambiguation", "compatible earlier later reject", tz.COMPATIBLE);
+  if (*disambiguation < 0) return .Ok(false);
+  *offset = try temporalChoiceOption(vm, options, "offset", "prefer use ignore reject", 3);
+  if (*offset < 0) return .Ok(false);
+  overflow := try temporalChoiceOption(vm, options, "overflow", "constrain reject", 0);
+  return .Ok(overflow >= 0);
+}
+
+// ToTemporalZonedDateTime for a ZonedDateTime or a string, with options.
+// False to decline.
+fn temporalToZoned(vm: &mut VM, value: Value, options: Value, out: &mut TemporalZoned) -> Result<bool, AllocError> {
+  disambiguation: i32 = 0;
+  offsetOption: i32 = 0;
+  if (value.tag == .Object) {
+    if (!temporalZonedOf(vm, value, out)) return .Ok(false);
+    return temporalZonedOptions(vm, options, &mut disambiguation, &mut offsetOption);
+  }
+  if (value.tag != .String) return .Ok(false);
+  copy := ByteBuf.new(vm.a);
+  try copy.pushStr(vm.asText(value));
+  text := copy.asStr();
+  r := temporalText.parseDateTime(text);
+  if (!r.ok || r.annotationLen != 0 || r.zoneLen == 0) return .Ok(false);
+  l: tz.Local = { 0, 0 };
+  if (!temporalParsedLocal(vm, text, &r, &mut l)) return .Ok(false);
+  zoneText := try vm.string(text[r.zoneStart..r.zoneStart + r.zoneLen]);
+  if (!(try temporalTimeZoneArgument(vm, zoneText, &mut out.zone, &mut out.id))) return .Ok(false);
+  if (!(try temporalZonedOptions(vm, options, &mut disambiguation, &mut offsetOption))) return .Ok(false);
+  out.calendar = try vm.string("iso8601");
+  if (!r.hasTime) return .Ok(tz.startOfDay(&out.zone, l.days, &mut out.epoch));
+  if ((r.offsetLen == 0 && !r.z) || offsetOption == 2) return .Ok(tz.epochFor(&out.zone, l, disambiguation, &mut out.epoch));
+  offsetNs := r.z ? 0 : tz.parseOffset(text[r.offsetStart..r.offsetStart + r.offsetLen]);
+  if (r.z || offsetOption == 1) {
+    e := tz.minus(tz.utcOf(l), tz.exact(0, offsetNs));
+    days := tz.floorDiv(e.sec, tz.DAY);
+    if (days > 100000000 || days < -100000000 || !tz.valid(e)) return .Ok(false);
+    out.epoch = e;
+    return .Ok(true);
+  }
+  return .Ok(tz.interpretOffset(&out.zone, l, offsetNs, disambiguation, offsetOption == 3, true, &mut out.epoch));
+}
+
+// Rounding settings of a toString call (ToSecondsStringPrecisionRecord).
+struct TemporalPrecision { precision: i32, increment: i64, mode: i32 }
+
+fn temporalDigitsOption(vm: &mut VM, options: Value, digits: &mut i32) -> Result<bool, AllocError> {
+  v := undefined();
+  if (!(try temporalOption(vm, options, "fractionalSecondDigits", &mut v))) return .Ok(false);
+  *digits = tz.AUTO_PRECISION;
+  if (v.tag == .Undefined) return .Ok(true);
+  if (v.tag == .String) return .Ok(eq(vm.asText(v), "auto"));
+  if (v.tag != .Number || !f64IsFinite(v.number)) return .Ok(false);
+  n := v.number;
+  floor := temporalTrunc(n);
+  if (floor > n) floor = floor - 1.0;
+  if (floor < 0.0 || floor > 9.0) return .Ok(false);
+  *digits = @cast<i32>(floor);
+  return .Ok(true);
+}
+
+fn temporalPrecisionOf(smallest: i32, digits: i32, mode: i32) -> TemporalPrecision {
+  p: TemporalPrecision = { digits, 1, mode };
+  if (smallest == tz.MINUTE) { p.precision = tz.MINUTE_PRECISION; p.increment = 60 * tz.NS; }
+  else if (smallest == tz.SECOND) { p.precision = 0; p.increment = tz.NS; }
+  else if (smallest == tz.MILLISECOND) { p.precision = 3; p.increment = 1000000; }
+  else if (smallest == tz.MICROSECOND) { p.precision = 6; p.increment = 1000; }
+  else if (smallest == tz.NANOSECOND) { p.precision = 9; p.increment = 1; }
+  else if (digits >= 0) {
+    scale: i64 = 1;
+    for (i: i32 = digits; i < 9; i++) scale = scale * 10;
+    p.increment = scale;
+  }
+  return p;
+}
+
+// Instant: 600 epochMilliseconds, 601 epochNanoseconds, 602 toString,
+// 603 toJSON, 604 add, 605 subtract, 606 until, 607 since, 608 round,
+// 609 equals, 610 toZonedDateTimeISO; statics 620 fromEpochMilliseconds,
+// 621 fromEpochNanoseconds, 622 from, 623 compare.
+fn temporalInstant(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError> {
+  proto := vm.capture(frame.callee, 1);
+  arg0 := vm.nativeArgument(frame, 0);
+  arg1 := vm.nativeArgument(frame, 1);
+  if (id >= 620) {
+    first := arg0;
+    if (id == 620) {
+      if (first.tag != .Number || !f64IsFinite(first.number) || first.number != temporalTrunc(first.number)) return .Ok(.None);
+      if (temporalAbs(first.number) > 8.64e15) return .Ok(.None);
+      ms := @cast<i64>(first.number);
+      e := tz.exact(tz.floorDiv(ms, 1000), tz.floorMod(ms, 1000) * 1000000);
+      if (!tz.valid(e)) return .Ok(.None);
+      return .Ok(.Some(try temporalNewInstant(vm, proto, e)));
+    }
+    if (id == 621) {
+      if (first.tag != .BigInt) return .Ok(.None);
+      e: tz.Exact = { 0, 0 };
+      split: [2]i64 = { 0, 0 };
+      if (!temporalEpoch(vm, first, &mut split)) return .Ok(.None);
+      e = tz.exact(split[0], split[1]);
+      if (!tz.valid(e)) return .Ok(.None);
+      result := try temporalNewObject(vm, proto);
+      temporalPut(vm, result, TSLOT_EPOCH, first);
+      return .Ok(.Some(result));
+    }
+    one: tz.Exact = { 0, 0 };
+    if (!(try temporalToInstant(vm, first, &mut one))) return .Ok(.None);
+    if (id == 622) return .Ok(.Some(try temporalNewInstant(vm, proto, one)));
+    if (id == 623) {
+      two: tz.Exact = { 0, 0 };
+      if (!(try temporalToInstant(vm, arg1, &mut two))) return .Ok(.None);
+      return .Ok(.Some(number(@cast<f64>(tz.compare(one, two)))));
+    }
+    return .Ok(.None);
+  }
+  receiver := frame.receiver;
+  if (!temporalIsInstant(vm, receiver)) return .Ok(.None);
+  e: tz.Exact = { 0, 0 };
+  if (!temporalExactOf(vm, receiver, &mut e)) return .Ok(.None);
+  if (id == 600) return .Ok(.Some(number(@cast<f64>(tz.floorMilliseconds(e)))));
+  if (id == 601) return .Ok(.Some(temporalGet(vm, receiver, TSLOT_EPOCH)));
+  if (id == 602 || id == 603) {
+    options := id == 602 ? arg0 : undefined();
+    if (options.tag != .Undefined && options.tag != .Object) return .Ok(.None);
+    digits: i32 = 0;
+    if (!(try temporalDigitsOption(vm, options, &mut digits))) return .Ok(.None);
+    mode := try temporalModeOption(vm, options, tz.TRUNC);
+    if (mode < 0) return .Ok(.None);
+    smallest := try temporalUnitOption(vm, options, "smallestUnit", -2);
+    if (smallest == -1 || smallest == tz.AUTO || (smallest >= 0 && (!tz.isTimeUnit(smallest) || smallest == tz.HOUR))) return .Ok(.None);
+    zoneValue := undefined();
+    if (!(try temporalOption(vm, options, "timeZone", &mut zoneValue))) return .Ok(.None);
+    zone: tz.Zone = { .kind = tz.ZONE_UTC };
+    if (zoneValue.tag != .Undefined) {
+      zoneId := undefined();
+      if (!(try temporalTimeZoneArgument(vm, zoneValue, &mut zone, &mut zoneId))) return .Ok(.None);
+    }
+    p := temporalPrecisionOf(smallest, digits, mode);
+    rounded := e;
+    if (p.increment != 1 && !tz.roundInstant(e, p.increment, mode, &mut rounded)) return .Ok(.None);
+    if (!tz.valid(rounded)) return .Ok(.None);
+    offset := tz.offsetAt(&zone, rounded);
+    out := ByteBuf.new(vm.a);
+    try tz.formatLocal(&mut out, tz.localOf(rounded, offset), p.precision);
+    if (zoneValue.tag == .Undefined) try out.push(90);
+    else try tz.formatOffsetRounded(&mut out, offset * tz.NS);
+    return .Ok(.Some(try vm.string(out.asStr())));
+  }
+  if (id == 604 || id == 605) {
+    fields: [10]f64 = {};
+    status := try temporalDurationFields(vm, arg0, &mut fields);
+    if (status != 0 || vm.fault != .None) return .Ok(.None);
+    d: tz.Exact = { 0, 0 };
+    if (fields[0] != 0.0 || fields[1] != 0.0 || fields[2] != 0.0 || fields[3] != 0.0 || !temporalDurationTime(&fields, false, &mut d))
+      return temporalDeclineDuration(vm, arg0, &fields);
+    if (id == 605) d = tz.negate(d);
+    result := tz.plus(e, d);
+    if (!tz.valid(result)) return temporalDeclineDuration(vm, arg0, &fields);
+    return .Ok(.Some(try temporalNewInstant(vm, proto, result)));
+  }
+  if (id == 606 || id == 607) {
+    other: tz.Exact = { 0, 0 };
+    if (!(try temporalToInstant(vm, arg0, &mut other))) return .Ok(.None);
+    s: TemporalDifference = { 0, 0, 0, 0 };
+    if (!(try temporalDifferenceSettings(vm, arg1, id == 607, false, tz.SECOND, &mut s))) return .Ok(.None);
+    return temporalDifference(vm, proto, e, other, &s, id == 607);
+  }
+  if (id == 608) {
+    roundTo := arg0;
+    increment: i64 = 1;
+    mode := tz.HALF_EXPAND;
+    smallest: i32 = -1;
+    if (roundTo.tag == .String) smallest = tz.unitNamed(vm.asText(roundTo));
+    else if (roundTo.tag == .Object) {
+      increment = try temporalIncrementOption(vm, roundTo);
+      if (increment < 0) return .Ok(.None);
+      mode = try temporalModeOption(vm, roundTo, tz.HALF_EXPAND);
+      if (mode < 0) return .Ok(.None);
+      smallest = try temporalUnitOption(vm, roundTo, "smallestUnit", -1);
+    } else return .Ok(.None);
+    if (!tz.isTimeUnit(smallest)) return .Ok(.None);
+    if (!temporalIncrementFits(increment, tz.DAY_NS / tz.unitNs(smallest), true)) return .Ok(.None);
+    rounded := e;
+    if (!tz.roundInstant(e, increment * tz.unitNs(smallest), mode, &mut rounded) || !tz.valid(rounded)) return .Ok(.None);
+    return .Ok(.Some(try temporalNewInstant(vm, proto, rounded)));
+  }
+  if (id == 609) {
+    other: tz.Exact = { 0, 0 };
+    if (!(try temporalToInstant(vm, arg0, &mut other))) return .Ok(.None);
+    return .Ok(.Some(boolean(tz.compare(e, other) == 0)));
+  }
+  if (id == 610) {
+    zone: tz.Zone = { .kind = tz.ZONE_UTC };
+    zoneId := undefined();
+    if (!(try temporalTimeZoneArgument(vm, arg0, &mut zone, &mut zoneId))) return .Ok(.None);
+    calendar := try vm.string("iso8601");
+    result := try temporalNewObject(vm, proto);
+    epochValue := temporalGet(vm, receiver, TSLOT_EPOCH);
+    temporalPut(vm, result, TSLOT_EPOCH, epochValue);
+    temporalPut(vm, result, TSLOT_TIME_ZONE, zoneId);
+    temporalPut(vm, result, TSLOT_CALENDAR, calendar);
+    return .Ok(.Some(result));
+  }
+  return .Ok(.None);
+}
+
+// After a native add or subtract read a duration property bag, a decline
+// hands the polyfill a plain record of the values read instead.
+fn temporalDeclineDuration(vm: &mut VM, argument: Value, fields: &[10]f64) -> Result<Option<Value>, AllocError> {
+  if (argument.tag != .Object || temporalHas(vm, argument, 1u32 << TSLOT_DURATION)) return .Ok(.None);
+  record := try vm.object(10);
+  for (k: usize = 0; k < 10; k++) try vm.setField(record, DURATION_KEYS[k], number(fields[DURATION_SLOT_OF_KEY[k]]));
+  vm.temporalArgument = record;
+  return .Ok(.None);
+}
+
+// DifferenceEpochNanoseconds then TemporalDurationFromInternal, negated for
+// since. proto is %Temporal.Duration.prototype%.
+fn temporalDifference(vm: &mut VM, proto: Value, one: tz.Exact, two: tz.Exact, s: &TemporalDifference, since: bool) -> Result<Option<Value>, AllocError> {
+  d := tz.minus(two, one);
+  if (s.smallest != tz.NANOSECOND || s.increment != 1) {
+    if (!tz.roundDuration(d, s.increment * tz.unitNs(s.smallest), s.mode, &mut d)) return .Ok(.None);
+  }
+  fields: [10]f64 = {};
+  if (!temporalBalance(d, s.largest, &mut fields)) return .Ok(.None);
+  if (since) for (i: usize = 0; i < 10; i++) fields[i] = -fields[i];
+  return .Ok(.Some(try temporalNewDuration(vm, proto, &fields)));
+}
+
+// ZonedDateTime getters: 700 calendarId, 701 timeZoneId, 702 year,
+// 703 month, 704 monthCode, 705 day, 706 hour, 707 minute, 708 second,
+// 709 millisecond, 710 microsecond, 711 nanosecond, 712 era, 713 eraYear,
+// 714 epochMilliseconds, 715 epochNanoseconds, 716 dayOfWeek,
+// 717 dayOfYear, 718 weekOfYear, 719 yearOfWeek, 720 hoursInDay,
+// 721 daysInWeek, 722 daysInMonth, 723 daysInYear, 724 monthsInYear,
+// 725 inLeapYear, 726 offset, 727 offsetNanoseconds.
+// Methods: 730 withTimeZone, 731 withPlainTime, 732 add, 733 subtract,
+// 734 round, 735 equals, 736 toString, 737 toJSON, 738 startOfDay,
+// 739 getTimeZoneTransition, 740 until, 741 since, 742 toInstant,
+// 743 toPlainDate, 744 toPlainTime, 745 toPlainDateTime; statics 750 from,
+// 751 compare. Calendar fields are native for the ISO 8601 calendar only.
+fn temporalZonedDateTime(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError> {
+  proto := vm.capture(frame.callee, 1);
+  arg0 := vm.nativeArgument(frame, 0);
+  arg1 := vm.nativeArgument(frame, 1);
+  if (id >= 750) {
+    one: TemporalZoned = { .epoch = { 0, 0 } };
+    if (id == 750) {
+      if (!(try temporalToZoned(vm, arg0, arg1, &mut one))) return .Ok(.None);
+      if (!tz.valid(one.epoch)) return .Ok(.None);
+      return .Ok(.Some(try temporalNewZoned(vm, proto, one.epoch, one.id, one.calendar)));
+    }
+    if (id == 751) {
+      two: TemporalZoned = { .epoch = { 0, 0 } };
+      if (!(try temporalToZoned(vm, arg0, undefined(), &mut one))) return .Ok(.None);
+      if (!(try temporalToZoned(vm, arg1, undefined(), &mut two))) return .Ok(.None);
+      if (!tz.valid(one.epoch) || !tz.valid(two.epoch)) return .Ok(.None);
+      return .Ok(.Some(number(@cast<f64>(tz.compare(one.epoch, two.epoch)))));
+    }
+    return .Ok(.None);
+  }
+  z: TemporalZoned = { .epoch = { 0, 0 } };
+  if (!temporalZonedOf(vm, frame.receiver, &mut z)) return .Ok(.None);
+  if (id == 700) return .Ok(.Some(z.calendar));
+  if (id == 701) return .Ok(.Some(z.id));
+  if (id == 714) return .Ok(.Some(number(@cast<f64>(tz.floorMilliseconds(z.epoch)))));
+  if (id == 715) return .Ok(.Some(temporalGet(vm, frame.receiver, TSLOT_EPOCH)));
+  offset := tz.offsetAt(&z.zone, z.epoch);
+  if (id == 727) return .Ok(.Some(number(@cast<f64>(offset * tz.NS))));
+  if (id == 726) {
+    out := ByteBuf.new(vm.a);
+    try tz.formatOffset(&mut out, offset * tz.NS);
+    return .Ok(.Some(try vm.string(out.asStr())));
+  }
+  l := tz.localOf(z.epoch, offset);
+  if (id >= 706 && id <= 711) {
+    s := l.nanos / tz.NS;
+    sub := l.nanos % tz.NS;
+    v: i64 = id == 706 ? s / 3600 : id == 707 ? s / 60 % 60 : id == 708 ? s % 60 :
+      id == 709 ? sub / 1000000 : id == 710 ? sub / 1000 % 1000 : sub % 1000;
+    return .Ok(.Some(number(@cast<f64>(v))));
+  }
+  iso := temporalIsoCalendar(vm, z.calendar);
+  if (id >= 702 && id <= 725 && id != 720) {
+    if (!iso) return .Ok(.None);
+    if (id == 712 || id == 713) return .Ok(.Some(undefined()));
+    if (id == 721) return .Ok(.Some(number(7.0)));
+    if (id == 724) return .Ok(.Some(number(12.0)));
+    d := tz.dateOf(l.days);
+    if (id == 702) return .Ok(.Some(number(@cast<f64>(d.year))));
+    if (id == 703) return .Ok(.Some(number(@cast<f64>(d.month))));
+    if (id == 705) return .Ok(.Some(number(@cast<f64>(d.day))));
+    if (id == 704) {
+      code: [3]u8 = { 77, @cast<u8>(48 + d.month / 10), @cast<u8>(48 + d.month % 10) };
+      return .Ok(.Some(try vm.string(code[..])));
+    }
+    if (id == 716) return .Ok(.Some(number(@cast<f64>(tz.dayOfWeek(l.days)))));
+    if (id == 717) return .Ok(.Some(number(@cast<f64>(tz.dayOfYear(l.days, d.year)))));
+    if (id == 718 || id == 719) {
+      week: i64 = 0;
+      weekYear: i64 = 0;
+      tz.weekOfYear(l.days, d.year, &mut week, &mut weekYear);
+      return .Ok(.Some(number(@cast<f64>(id == 718 ? week : weekYear))));
+    }
+    if (id == 722) return .Ok(.Some(number(@cast<f64>(tz.daysInMonth(d.year, d.month)))));
+    if (id == 723) return .Ok(.Some(number(tz.leapYear(d.year) ? 366.0 : 365.0)));
+    if (id == 725) return .Ok(.Some(boolean(tz.leapYear(d.year))));
+    return .Ok(.None);
+  }
+  if (id == 720) {
+    today: tz.Exact = { 0, 0 };
+    tomorrow: tz.Exact = { 0, 0 };
+    if (!tz.startOfDay(&z.zone, l.days, &mut today) || !tz.startOfDay(&z.zone, l.days + 1, &mut tomorrow)) return .Ok(.None);
+    diff := tz.minus(tomorrow, today);
+    return .Ok(.Some(number((@cast<f64>(diff.sec) * 1e9 + @cast<f64>(diff.sub)) / 3.6e12)));
+  }
+  if (id == 742) return .Ok(.Some(try temporalNewInstant(vm, proto, z.epoch)));
+  if (id == 743) {
+    d := tz.dateOf(l.days);
+    return .Ok(.Some(try temporalNewDate(vm, proto, d.year, d.month, d.day, z.calendar)));
+  }
+  if (id == 744) return .Ok(.Some(try temporalNewTime(vm, proto, l.nanos)));
+  if (id == 745) return .Ok(.Some(try temporalNewDateTime(vm, proto, l, z.calendar)));
+  if (id == 738) {
+    start: tz.Exact = { 0, 0 };
+    if (!tz.startOfDay(&z.zone, l.days, &mut start) || !tz.valid(start)) return .Ok(.None);
+    return .Ok(.Some(try temporalNewZoned(vm, proto, start, z.id, z.calendar)));
+  }
+  if (id == 730) {
+    zone: tz.Zone = { .kind = tz.ZONE_UTC };
+    zoneId := undefined();
+    if (!(try temporalTimeZoneArgument(vm, arg0, &mut zone, &mut zoneId))) return .Ok(.None);
+    result := try temporalNewObject(vm, proto);
+    epochValue := temporalGet(vm, frame.receiver, TSLOT_EPOCH);
+    temporalPut(vm, result, TSLOT_EPOCH, epochValue);
+    temporalPut(vm, result, TSLOT_TIME_ZONE, zoneId);
+    temporalPut(vm, result, TSLOT_CALENDAR, z.calendar);
+    return .Ok(.Some(result));
+  }
+  if (id == 731) {
+    time := arg0;
+    result: tz.Exact = { 0, 0 };
+    if (time.tag == .Undefined) {
+      if (!tz.startOfDay(&z.zone, l.days, &mut result)) return .Ok(.None);
+    } else {
+      if (!temporalHas(vm, time, 1u32 << TSLOT_TIME)) return .Ok(.None);
+      record := temporalGet(vm, time, TSLOT_TIME);
+      wall := tz.local(l.days, temporalInt(vm, record, "hour"), temporalInt(vm, record, "minute"), temporalInt(vm, record, "second"),
+        temporalInt(vm, record, "millisecond") * 1000000 + temporalInt(vm, record, "microsecond") * 1000 + temporalInt(vm, record, "nanosecond"));
+      if (!tz.epochFor(&z.zone, wall, tz.COMPATIBLE, &mut result)) return .Ok(.None);
+    }
+    if (!tz.valid(result)) return .Ok(.None);
+    return .Ok(.Some(try temporalNewZoned(vm, proto, result, z.id, z.calendar)));
+  }
+  if (id == 732 || id == 733) {
+    fields: [10]f64 = {};
+    status := try temporalDurationFields(vm, arg0, &mut fields);
+    if (status != 0 || vm.fault != .None) return .Ok(.None);
+    read := fields;
+    added := try temporalZonedAdd(vm, proto, &z, l, iso, &mut fields, id == 733, arg1);
+    if (added.tag == .Undefined) return temporalDeclineDuration(vm, arg0, &read);
+    return .Ok(.Some(added));
+  }
+  return temporalZonedMore(vm, frame, id, proto, arg0, arg1, &z, l, offset, iso);
+}
+
+// ZonedDateTime add and subtract after the duration was read: the result,
+// or undefined to decline.
+fn temporalZonedAdd(vm: &mut VM, proto: Value, z: &TemporalZoned, l: tz.Local, iso: bool, fields: &mut [10]f64, subtract: bool, options: Value) -> Result<Value, AllocError> {
+  {
+    if (options.tag != .Undefined && options.tag != .Object) return .Ok(undefined());
+    overflow := try temporalChoiceOption(vm, options, "overflow", "constrain reject", 0);
+    if (overflow < 0) return .Ok(undefined());
+    sign := subtract ? -1.0 : 1.0;
+    for (i: usize = 0; i < 10; i++) fields[i] = sign * fields[i];
+    time: tz.Exact = { 0, 0 };
+    if (!temporalDurationTime(fields, false, &mut time)) return .Ok(undefined());
+    start := z.epoch;
+    if (fields[0] != 0.0 || fields[1] != 0.0 || fields[2] != 0.0 || fields[3] != 0.0) {
+      if (!iso) return .Ok(undefined());
+      for (i: usize = 0; i < 4; i++) if (!(temporalAbs(fields[i]) < 1e9)) return .Ok(undefined());
+      d := tz.dateOf(l.days);
+      begin := calendars.of(calendars.ISO, l.days);
+      if (begin.status != calendars.OK) return .Ok(undefined());
+      moved := calendars.add(calendars.ISO, begin, @cast<i64>(fields[0]), @cast<i64>(fields[1]), @cast<i64>(fields[3] + fields[2] * 7.0), overflow == 0);
+      if (moved.status != calendars.OK || moved.epochDay < -100000001 || moved.epochDay > 100000000) return .Ok(undefined());
+      _ := d;
+      wall: tz.Local = { moved.epochDay, l.nanos };
+      if (!tz.epochFor(&z.zone, wall, tz.COMPATIBLE, &mut start)) return .Ok(undefined());
+    }
+    result := tz.plus(start, time);
+    if (!tz.valid(result)) return .Ok(undefined());
+    return temporalNewZoned(vm, proto, result, z.id, z.calendar);
+  }
+}
+
+// The remaining ZonedDateTime methods.
+fn temporalZonedMore(vm: &mut VM, frame: &NativeFrame, id: i32, proto: Value, arg0: Value, arg1: Value, z: &TemporalZoned, l: tz.Local, offset: i64, iso: bool) -> Result<Option<Value>, AllocError> {
+  if (id == 734) return temporalZonedRound(vm, proto, z, l, offset, arg0);
+  if (id == 735) {
+    other: TemporalZoned = { .epoch = { 0, 0 } };
+    if (!(try temporalToZoned(vm, arg0, undefined(), &mut other))) return .Ok(.None);
+    if (!tz.valid(other.epoch)) return .Ok(.None);
+    same := tz.compare(z.epoch, other.epoch) == 0 && tz.sameZone(&z.zone, &other.zone) &&
+      other.calendar.tag == .String && z.calendar.tag == .String && eq(vm.asText(z.calendar), vm.asText(other.calendar));
+    return .Ok(.Some(boolean(same)));
+  }
+  if (id == 736 || id == 737) return temporalZonedString(vm, z, id == 736 ? arg0 : undefined());
+  if (id == 739) {
+    param := arg0;
+    direction: i32 = -1;
+    if (param.tag == .String) {
+      if (eq(vm.asText(param), "next")) direction = 0;
+      else if (eq(vm.asText(param), "previous")) direction = 1;
+    } else if (param.tag == .Object) {
+      direction = try temporalChoiceOption(vm, param, "direction", "next previous", -1);
+    }
+    if (direction < 0) return .Ok(.None);
+    if (z.zone.kind != tz.ZONE_NAMED || eq(vm.asText(z.id), "UTC")) return .Ok(.Some(item(.Null, 0)));
+    found: i64 = 0;
+    if (direction == 0) {
+      found = zones.nextTransition(z.zone.zone, z.epoch.sec);
+      if (found == zones.NO_TRANSITION || found > tz.LIMIT) return .Ok(.Some(item(.Null, 0)));
+    } else {
+      ceiling := z.epoch.sub > 0 ? z.epoch.sec + 1 : z.epoch.sec;
+      found = zones.previousTransition(z.zone.zone, ceiling);
+      if (found == zones.NO_TRANSITION || found < -tz.LIMIT) return .Ok(.Some(item(.Null, 0)));
+    }
+    return .Ok(.Some(try temporalNewZoned(vm, proto, tz.seconds(found), z.id, z.calendar)));
+  }
+  if (id == 740 || id == 741) {
+    other: TemporalZoned = { .epoch = { 0, 0 } };
+    if (!(try temporalToZoned(vm, arg0, undefined(), &mut other))) return .Ok(.None);
+    if (!tz.valid(other.epoch)) return .Ok(.None);
+    if (z.calendar.tag != .String || other.calendar.tag != .String || !eq(vm.asText(z.calendar), vm.asText(other.calendar))) return .Ok(.None);
+    s: TemporalDifference = { 0, 0, 0, 0 };
+    if (!(try temporalDifferenceSettings(vm, arg1, id == 741, true, tz.HOUR, &mut s))) return .Ok(.None);
+    if (!tz.isTimeUnit(s.largest)) return .Ok(.None);
+    return temporalDifference(vm, proto, z.epoch, other.epoch, &s, id == 741);
+  }
+  return .Ok(.None);
+}
+
+// ZonedDateTime.prototype.round.
+fn temporalZonedRound(vm: &mut VM, proto: Value, z: &TemporalZoned, l: tz.Local, offset: i64, roundTo: Value) -> Result<Option<Value>, AllocError> {
+  increment: i64 = 1;
+  mode := tz.HALF_EXPAND;
+  smallest: i32 = -1;
+  if (roundTo.tag == .String) smallest = tz.unitNamed(vm.asText(roundTo));
+  else if (roundTo.tag == .Object) {
+    increment = try temporalIncrementOption(vm, roundTo);
+    if (increment < 0) return .Ok(.None);
+    mode = try temporalModeOption(vm, roundTo, tz.HALF_EXPAND);
+    if (mode < 0) return .Ok(.None);
+    smallest = try temporalUnitOption(vm, roundTo, "smallestUnit", -1);
+  } else return .Ok(.None);
+  if (smallest != tz.DAY_UNIT && !tz.isTimeUnit(smallest)) return .Ok(.None);
+  maximum: i64 = smallest == tz.DAY_UNIT ? 1 : smallest == tz.HOUR ? 24 : smallest == tz.MINUTE || smallest == tz.SECOND ? 60 : 1000;
+  if (!temporalIncrementFits(increment, maximum, maximum == 1)) return .Ok(.None);
+  result := z.epoch;
+  if (smallest == tz.NANOSECOND && increment == 1) {
+  } else if (smallest == tz.DAY_UNIT) {
+    start: tz.Exact = { 0, 0 };
+    end: tz.Exact = { 0, 0 };
+    if (!tz.startOfDay(&z.zone, l.days, &mut start) || !tz.startOfDay(&z.zone, l.days + 1, &mut end)) return .Ok(.None);
+    now := z.epoch;
+    if (tz.compare(now, end) >= 0) now = tz.minus(end, tz.exact(0, 1));
+    length := tz.minus(end, start);
+    progress := tz.minus(now, start);
+    rounded: tz.Exact = { 0, 0 };
+    if (length.sub != 0 || !tz.roundDuration(progress, length.sec * tz.NS, mode, &mut rounded)) return .Ok(.None);
+    result = tz.plus(start, rounded);
+  } else {
+    nanos := tz.roundNumber(l.nanos, increment * tz.unitNs(smallest), mode);
+    wall: tz.Local = { l.days + nanos / tz.DAY_NS, nanos % tz.DAY_NS };
+    if (!tz.interpretOffset(&z.zone, wall, offset * tz.NS, tz.COMPATIBLE, false, false, &mut result)) return .Ok(.None);
+  }
+  if (!tz.valid(result)) return .Ok(.None);
+  return .Ok(.Some(try temporalNewZoned(vm, proto, result, z.id, z.calendar)));
+}
+
+// ZonedDateTime.prototype.toString.
+fn temporalZonedString(vm: &mut VM, z: &TemporalZoned, options: Value) -> Result<Option<Value>, AllocError> {
+  if (options.tag != .Undefined && options.tag != .Object) return .Ok(.None);
+  showCalendar := try temporalChoiceOption(vm, options, "calendarName", "auto always never critical", 0);
+  if (showCalendar < 0) return .Ok(.None);
+  digits: i32 = 0;
+  if (!(try temporalDigitsOption(vm, options, &mut digits))) return .Ok(.None);
+  showOffset := try temporalChoiceOption(vm, options, "offset", "auto never", 0);
+  if (showOffset < 0) return .Ok(.None);
+  mode := try temporalModeOption(vm, options, tz.TRUNC);
+  if (mode < 0) return .Ok(.None);
+  smallest := try temporalUnitOption(vm, options, "smallestUnit", -2);
+  if (smallest == -1 || smallest == tz.AUTO || (smallest >= 0 && (!tz.isTimeUnit(smallest) || smallest == tz.HOUR))) return .Ok(.None);
+  showZone := try temporalChoiceOption(vm, options, "timeZoneName", "auto never critical", 0);
+  if (showZone < 0) return .Ok(.None);
+  if (z.calendar.tag != .String) return .Ok(.None);
+  p := temporalPrecisionOf(smallest, digits, mode);
+  epoch := z.epoch;
+  if (p.increment != 1 && !tz.roundInstant(z.epoch, p.increment, mode, &mut epoch)) return .Ok(.None);
+  offset := tz.offsetAt(&z.zone, epoch);
+  out := ByteBuf.new(vm.a);
+  try tz.formatLocal(&mut out, tz.localOf(epoch, offset), p.precision);
+  if (showOffset == 0) try tz.formatOffsetRounded(&mut out, offset * tz.NS);
+  if (showZone != 1) {
+    try out.pushStr(showZone == 2 ? "[!" : "[");
+    try out.pushStr(vm.asText(z.id));
+    try out.push(93);
+  }
+  calendar := vm.asText(z.calendar);
+  if (showCalendar != 2 && !(showCalendar == 0 && eq(calendar, "iso8601"))) {
+    try out.pushStr(showCalendar == 3 ? "[!u-ca=" : "[u-ca=");
+    try out.pushStr(calendar);
+    try out.push(93);
+  }
+  return .Ok(.Some(try vm.string(out.asStr())));
+}
+
+// The host's time zone identifier, as DefaultTimeZone answers it.
+fn temporalDefaultZone(vm: &mut VM) -> Result<Value, AllocError> {
+  out := ByteBuf.new(vm.a);
+  try zones.localZone(&mut out, date.minutesEastNow());
+  return vm.string(out.asStr());
+}
+
+// SystemUTCEpochNanoSeconds.
+fn temporalNowExact() -> tz.Exact {
+  ns := date.nowNanoseconds();
+  return tz.exact(tz.floorDiv(ns, tz.NS), tz.floorMod(ns, tz.NS));
+}
+
+// Now: 800 instant, 801 zonedDateTimeISO, 802 plainDateTimeISO,
+// 803 plainDateISO, 804 plainTimeISO, 805 timeZoneId.
+fn temporalNow(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError> {
+  proto := vm.capture(frame.callee, 1);
+  arg0 := vm.nativeArgument(frame, 0);
+  arg1 := vm.nativeArgument(frame, 1);
+  if (id == 800) return .Ok(.Some(try temporalNewInstant(vm, proto, temporalNowExact())));
+  if (id == 805) return .Ok(.Some(try temporalDefaultZone(vm)));
+  if (id < 801 || id > 804) return .Ok(.None);
+  zoneLike := arg0;
+  if (zoneLike.tag == .Undefined) zoneLike = try temporalDefaultZone(vm);
+  zone: tz.Zone = { .kind = tz.ZONE_UTC };
+  zoneId := undefined();
+  if (!(try temporalTimeZoneArgument(vm, zoneLike, &mut zone, &mut zoneId))) return .Ok(.None);
+  e := temporalNowExact();
+  calendar := try vm.string("iso8601");
+  if (id == 801) return .Ok(.Some(try temporalNewZoned(vm, proto, e, zoneId, calendar)));
+  l := tz.localOf(e, tz.offsetAt(&zone, e));
+  if (id == 802) return .Ok(.Some(try temporalNewDateTime(vm, proto, l, calendar)));
+  if (id == 804) return .Ok(.Some(try temporalNewTime(vm, proto, l.nanos)));
+  d := tz.dateOf(l.days);
+  return .Ok(.Some(try temporalNewDate(vm, proto, d.year, d.month, d.day, calendar)));
 }
