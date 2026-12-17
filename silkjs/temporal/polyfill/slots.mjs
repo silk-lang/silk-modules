@@ -1,14 +1,9 @@
 import {
-  WeakMap as WeakMapCtor,
 
   // class static functions and methods
-  ArrayPrototypeReduce,
   ObjectCreate,
-  WeakMapPrototypeGet,
-  WeakMapPrototypeSet
 } from './primordials.mjs';
 
-import { Call as Call } from '../shims/es-abstract.mjs';
 
 // Instant
 export const EPOCHNANOSECONDS = 'slot-epochNanoSeconds';
@@ -41,21 +36,40 @@ export const NANOSECONDS = 'slot-nanoseconds';
 // Intl.DateTimeFormat
 export const ORIGINAL = 'slot-original';
 
-const slots = new WeakMapCtor();
+// Slots live in a private field stamped onto each Temporal object, which
+// is invisible to reflection and much cheaper than a WeakMap lookup.
+class Stamp {
+  constructor(o) {
+    return o;
+  }
+}
+class Slots extends Stamp {
+  #slots;
+  constructor(o, record) {
+    super(o);
+    this.#slots = record;
+  }
+  static get(o) {
+    return #slots in o ? o.#slots : undefined;
+  }
+}
+const getSlots = Slots.get;
 export function CreateSlots(container) {
-  Call(WeakMapPrototypeSet, slots, [container, ObjectCreate(null)]);
+  new Slots(container, ObjectCreate(null));
 }
 function GetSlots(container) {
-  return Call(WeakMapPrototypeGet, slots, [container]);
+  return getSlots(container);
 }
 export function HasSlot(container, ...ids) {
   if (!container || 'object' !== typeof container) return false;
-  const myslots = GetSlots(container);
-  return !!myslots && Call(ArrayPrototypeReduce, ids, [(all, id) => all && id in myslots, true]);
+  const myslots = getSlots(container);
+  if (!myslots) return false;
+  for (let i = 0; i < ids.length; i++) if (!(ids[i] in myslots)) return false;
+  return true;
 }
 export function GetSlot(container, id) {
-  return GetSlots(container)[id];
+  return getSlots(container)[id];
 }
 export function SetSlot(container, id, value) {
-  GetSlots(container)[id] = value;
+  getSlots(container)[id] = value;
 }

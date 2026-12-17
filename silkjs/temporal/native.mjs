@@ -63,3 +63,35 @@ export function nowNanoseconds() {
 export function calendar(op, a, b, c, d, e, f) {
   return hook(op, a, b, c, d, e, f);
 }
+
+// ASCII-only lowercase, leaving other code units unchanged.
+export function asciiLowercase(str) {
+  return hook('lower', str);
+}
+
+// The common shapes of an RFC 9557 date-time string, as
+// [year, month, day, hasTime, hour, minute, second, fraction, offset, z,
+//  time zone, annotations], or undefined to fall back to the full grammar.
+export function parseDateTime(str) {
+  return hook('parseDateTime', str);
+}
+
+// [year, month, day, hour, minute, second, millisecond, microsecond,
+//  nanosecond, epochMilliseconds] at BigInt epoch nanoseconds plus a Number
+// offset in nanoseconds.
+export function isoParts(epochNanoseconds, offsetNanoseconds) {
+  return hook('isoParts', epochNanoseconds, offsetNanoseconds);
+}
+
+// ISO 8601 text: a date unless year is undefined, then a time unless hour is
+// undefined. precision is 'auto', 'minute' or 0 to 9 fractional digits.
+export function format(year, month, day, hour, minute, second, subSecondNanoseconds, precision) {
+  const digits = precision === 'auto' ? -1 : precision === 'minute' ? -2 : precision;
+  return hook('format', year, month, day, hour, minute, second, subSecondNanoseconds, digits);
+}
+
+// [years, months, weeks, days] between ISO epoch days, with largest unit
+// 0 year, 1 month, 2 week or 3 day; undefined outside the supported range.
+export function isoUntil(oneEpochDays, twoEpochDays, unitCode) {
+  return hook('isoUntil', oneEpochDays, twoEpochDays, unitCode);
+}
