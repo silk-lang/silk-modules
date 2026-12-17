@@ -21,6 +21,14 @@ pub fn surfaceOfTexture(index: usize) -> u32 {
 }
 
 pub enum PrimitiveKind : u8 { Shadow, Quad, Path, Underline, Glyph, Image, Layer }
+impl PrimitiveKind {
+  // The kind's position, from 0 for shadows to 6 for layers.
+  pub fn index(self: &Self) -> u32 { return @cast<u32>(@cast<u8>(*self)); }
+  // The kind at index. Out of range indices give layers.
+  pub fn fromIndex(index: u32) -> Self {
+    return match index { 0 => .Shadow, 1 => .Quad, 2 => .Path, 3 => .Underline, 4 => .Glyph, 5 => .Image, _ => .Layer, };
+  }
+}
 pub enum GradientShape : u8 { Solid, Linear, Radial, Conic }
 pub struct ColorStop { pub color: u32, pub offset: f32 }
 pub struct StopRange { pub start: usize, pub length: usize }
@@ -151,7 +159,13 @@ pub struct Primitive {
   pub layer: u32,
   pub alphaStart: usize,
   pub alphaLength: usize,
+  // A sprite draws only inside clipBounds when clipped is set, with its
+  // corner radii laid over that box. Its texels still map over bounds.
+  pub clipBounds: Bounds,
+  pub clipped: bool,
 }
+// A surface source this large means the whole surface, whatever its size.
+pub const WHOLE_SURFACE: u32 = 16777216u32;
 impl Primitive {
   pub fn fill(bounds: Bounds, mask: ContentMask, background: Background) -> Self {
     p: Self = { .kind = PrimitiveKind.Quad, .bounds = bounds, .mask = mask, .background = background, .opacity = 1 };
@@ -197,11 +211,31 @@ impl Primitive {
     tile: AtlasTile = { .texture = @cast<usize>(SURFACE_TEXTURE_BASE) + id, .bounds = { 0, 0, width, height } };
     return Self.image(bounds, mask, tile, 1);
   }
+  // The whole of surface id stretched over bounds. Renderers clip the
+  // source to the size of the surface's texture.
+  pub fn wholeSurface(bounds: Bounds, mask: ContentMask, id: u32) -> Self {
+    return Self.surface(bounds, mask, id, WHOLE_SURFACE, WHOLE_SURFACE);
+  }
+  pub fn clippedTo(self: &Self, clip: Bounds) -> Self {
+    p := *self;
+    p.clipBounds = clip;
+    p.clipped = true;
+    return p;
+  }
+  // The box a sprite's corners round, bounds unless it was clipped.
+  pub fn shape(self: &Self) -> Bounds { return self.clipped ? self.clipBounds : self.bounds; }
+  // Half the blur radius, the standard deviation of a shadow's blur.
+  pub fn sigma(self: &Self) -> f32 { return high(0, self.blurRadius) * 0.5; }
+  // The corner radii of a shadow's shape, fitted to its caster first.
+  pub fn shadowRadii(self: &Self) -> Radii {
+    return self.cornerRadii.fitted(self.bounds.width(), self.bounds.height()).spread(self.inset ? -self.spread : self.spread);
+  }
   pub fn hasBorder(self: &Self) -> bool { return (self.borderColor & 255) != 0 && self.borderWidths.any(); }
   pub fn shadowShape(self: &Self) -> Bounds {
     return self.bounds.moved(self.offsetX, self.offsetY).expanded(self.inset ? -self.spread : self.spread);
   }
   pub fn paintBounds(self: &Self) -> Bounds {
+    if (self.clipped && (self.kind == PrimitiveKind.Image || self.kind == PrimitiveKind.Glyph)) return self.bounds.intersect(self.clipBounds);
     if (self.kind != PrimitiveKind.Shadow || self.inset) return self.bounds;
     return self.shadowShape().expanded(high(0, self.blurRadius) * 1.5);
   }
@@ -255,6 +289,8 @@ fn sort(keys: &mut Vec<Key>, scratch: &mut Vec<Key>) -> Result<bool, AllocError>
   return .Ok(true);
 }
 
+// x' = v0 x + v3 y + v6, y' = v1 x + v4 y + v7, w = v2 x + v5 y + v8.
+pub struct Matrix3 { pub v: [9]f32 }
 pub struct LayerInfo {
   pub id: u32, pub source: Bounds,
   pub bounds: Bounds,
@@ -266,6 +302,34 @@ pub struct LayerInfo {
   pub scrolling: bool,
   pub scroll: ScrollLink,
   pub maskLayer: u32,
+  // A layer drawn through a perspective transform carries its matrix
+  // here, column major. transform then holds only its affine part.
+  pub projective: bool,
+  pub matrix: Matrix3,
+}
+// The matrix of an affine transform, column major.
+pub fn matrixOf(t: Transform) -> Matrix3 {
+  m: Matrix3 = { { @cast<f32>(t.xx), @cast<f32>(t.yx), 0, @cast<f32>(t.xy), @cast<f32>(t.yy), 0, @cast<f32>(t.dx), @cast<f32>(t.dy), 1 } };
+  return m;
+}
+// The box holding bounds seen through a column major matrix, cut to
+// limit. A corner at or behind the eye gives the whole limit.
+pub fn mappedBounds(matrix: &Matrix3, bounds: Bounds, limit: Bounds) -> Bounds {
+  m := matrix.v;
+  out: Bounds = { 1e30, 1e30, -1e30, -1e30 };
+  for (i: usize = 0; i < 4; i++) {
+    x := (i & 1) == 0 ? bounds.xMin : bounds.xMax;
+    y := i < 2 ? bounds.yMin : bounds.yMax;
+    w := m[2] * x + m[5] * y + m[8];
+    if (!(w > 0.000001)) return limit;
+    px := (m[0] * x + m[3] * y + m[6]) / w;
+    py := (m[1] * x + m[4] * y + m[7]) / w;
+    out.xMin = low(out.xMin, px);
+    out.yMin = low(out.yMin, py);
+    out.xMax = high(out.xMax, px);
+    out.yMax = high(out.yMax, py);
+  }
+  return out.intersect(limit);
 }
 owned struct LayerData {
   tree: BoundsTree,
@@ -343,7 +407,11 @@ pub owned struct Scene {
   stops: Vec<ColorStop>,
   scrolls: Vec<ScrollPosition>,
   ready: bool,
+  slack: u32,
 }
+// Frames in a row a scene may use under half of its layers before
+// copying into it gives the spare storage back.
+const TRIM_FRAMES: u32 = 120;
 impl Scene {
   pub fn make(a: AllocRef) -> Self {
     scene: Self = {
@@ -484,8 +552,11 @@ impl Scene {
     try self.stack.reserve(1);
     try self.log.reserve(1);
     layer := try self.newLayer(info);
-    if (maskOnly) self.layers.asMutSlice()[self.active.layer].info.maskLayer = layer;
-    else {
+    if (maskOnly) {
+      // The window has no content of its own to cut. Its mask is kept
+      // so the matching pop still balances, but nothing reads it.
+      if (self.active.layer != 0) self.layers.asMutSlice()[self.active.layer].info.maskLayer = layer;
+    } else {
       p := Primitive.quad(info.bounds, info.mask, 0xffffffffu32);
       p.kind = PrimitiveKind.Layer;
       p.layer = layer;
@@ -531,6 +602,43 @@ impl Scene {
     };
     return self.open(info, false);
   }
+  // A layer drawn through a column major 3 by 3 matrix, perspective
+  // included. Its content is painted in the layer's own space.
+  pub fn pushProjectiveLayer(self: &mut Self, bounds: Bounds, mask: ContentMask, isolation: Isolation, matrix: Matrix3) -> Result<u32, AllocError> {
+    return self.pushTaggedProjectiveLayer(0,bounds,mask,isolation,matrix);
+  }
+  pub fn pushTaggedProjectiveLayer(self: &mut Self, id: u32, bounds: Bounds, mask: ContentMask, isolation: Isolation, matrix: Matrix3) -> Result<u32, AllocError> {
+    m := matrix.v;
+    for (i: usize = 0; i < 9; i++) if (!f32IsFinite(m[i])) return .Ok(NO_MASK);
+    if (m[2] == 0 && m[5] == 0 && m[8] != 0) {
+      w := @cast<f64>(m[8]);
+      affine: Transform = { m[0]/w, m[1]/w, m[3]/w, m[4]/w, m[6]/w, m[7]/w };
+      return self.pushTaggedTransformLayer(id,bounds,mask,isolation,affine);
+    }
+    b := mappedBounds(&matrix,bounds,mask.bounds);
+    w := m[8] != 0 ? @cast<f64>(m[8]) : 1;
+    info: LayerInfo = {
+      .id = id, .source = bounds, .bounds = b.pixels(), .mask = mask, .isolation = isolation,
+      .transform = { m[0]/w, m[1]/w, m[3]/w, m[4]/w, m[6]/w, m[7]/w },
+      .transformed = true, .maskLayer = NO_MASK, .projective = true, .matrix = matrix
+    };
+    return self.open(info, false);
+  }
+  // As pushScrollGroup, with the box the content can reach at any scroll.
+  // The clip already bounds what a group can draw, so bounds only says
+  // how far the group reaches when it is ordered against its siblings.
+  pub fn pushRoundedScrollGroup(self: &mut Self, link: ScrollLink, clip: ContentMask, bounds: Bounds) -> Result<u32, AllocError> {
+    reach := bounds.intersect(clip.bounds);
+    if (!reach.valid()) reach = clip.bounds;
+    info: LayerInfo = {
+      .source = bounds, .bounds = reach.pixels(), .mask = clip, .isolation = Isolation.normal(),
+      .scrolling = true, .scroll = link, .maskLayer = NO_MASK
+    };
+    return self.open(info, false);
+  }
+  pub fn popScrollGroup(self: &mut Self) -> Result<bool, AllocError> { return self.popLayer(); }
+  // Every scroll position set on this scene, in no particular order.
+  pub fn scrollPositions(self: &Self) -> &[ScrollPosition] { return self.scrolls.asSlice(); }
   pub fn pushScrollGroup(self: &mut Self, link: ScrollLink, clip: ContentMask) -> Result<u32, AllocError> {
     info: LayerInfo = {
       .bounds = clip.bounds.pixels(), .mask = clip, .isolation = Isolation.normal(),
@@ -578,9 +686,69 @@ impl Scene {
     self.ready = true;
     return .Ok(true);
   }
+  // A finished scene is copied as it is, sorted lists, trees and log.
+  // An unfinished one is replayed and finished.
   pub fn copyFrom(self: &mut Self, previous: &Self) -> Result<bool, AllocError> {
     self.clear();
-    try self.replay(previous, 0, previous.operationCount());
-    return self.finish();
+    if (!previous.ready) {
+      try self.replay(previous, 0, previous.operationCount());
+      return self.finish();
+    }
+    try self.copyLists(previous, true);
+    try self.log.pushSlice(previous.log.asSlice());
+    try self.pins.pushSlice(previous.pins.asSlice());
+    return .Ok(true);
   }
+  // Copies only what drawing reads. The copy cannot be replayed from or
+  // painted into, which is what a frame handed to a renderer needs.
+  pub fn copyDrawnFrom(self: &mut Self, previous: &Self) -> Result<bool, AllocError> {
+    self.clear();
+    if (!previous.ready) return .Ok(false);
+    return self.copyLists(previous, false);
+  }
+  fn copyLists(self: &mut Self, previous: &Self, trees: bool) -> Result<bool, AllocError> {
+    try self.primitives.pushSlice(previous.primitives.asSlice());
+    try self.alphas.pushSlice(previous.alphas.asSlice());
+    try self.stops.pushSlice(previous.stops.asSlice());
+    try self.scrolls.pushSlice(previous.scrolls.asSlice());
+    for (i: u32 = 0; i < previous.used; i++) {
+      from := &previous.layers.asSlice()[i];
+      layer := try self.newLayer(from.info);
+      to := &mut self.layers.asMutSlice()[layer];
+      // Room for an eighth more than is needed, when more is needed. A
+      // frame that grows a little each time then rarely moves its lists.
+      count := from.keys.len();
+      if (to.keys.cap() < count) try to.keys.reserveExact(count + count / 8);
+      try to.keys.pushSlice(from.keys.asSlice());
+      try to.batches.pushSlice(from.batches.asSlice());
+      to.starts = from.starts;
+      if (trees) try to.tree.copyFrom(&from.tree);
+    }
+    self.ready = true;
+    try self.trim();
+    return .Ok(true);
+  }
+  // Gives back the storage a much larger frame left behind.
+  fn trim(self: &mut Self) -> Result<bool, AllocError> {
+    used := @cast<usize>(self.used);
+    if (self.layers.len() <= used * 2 + 32) {
+      self.slack = 0;
+      return .Ok(false);
+    }
+    self.slack++;
+    if (self.slack < TRIM_FRAMES) return .Ok(false);
+    self.slack = 0;
+    self.layers.truncate(used + 16);
+    try self.layers.shrinkToFit();
+    for (i: usize = 0; i < used; i++) {
+      layer := &mut self.layers.asMutSlice()[i];
+      try layer.keys.shrinkToFit();
+      try layer.batches.shrinkToFit();
+    }
+    try self.log.shrinkToFit();
+    try self.pins.shrinkToFit();
+    return .Ok(true);
+  }
+  // Spare layers kept for the next frame.
+  pub fn layerCapacity(self: &Self) -> usize { return self.layers.len(); }
 }

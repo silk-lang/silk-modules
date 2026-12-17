@@ -1,0 +1,491 @@
+//! Executable memory for generated machine code on Linux x86-64.
+//!
+//! `CodeMemory.reserve` reserves an inaccessible address range. `allocate` hands out whole pages of
+//! it as a `CodeWriter`, which is readable and writable but not executable; `allocatePacked`
+//! hands out the bytes after the last packed block instead, so that blocks share pages.
+//! `CodeWriter.finish` publishes the written bytes as a `CodeBlock`, which is readable and
+//! executable but not writable. No page is ever writable and executable at once. A page of
+//! `allocate` belongs to one writer or block; a packed page is shared by the packed blocks on
+//! it, and while a packed writer writes there those blocks are not executable: the code that
+//! writes must not be running from them (one thread, see CodeMemory).
+//!
+//! Errors: every fallible operation returns `Result<_, MemoryError>` (`Result<bool, MemoryError>`
+//! for Silk's `()`); `MemoryError` stays a struct holding an errno value. The Silk module's
+//! `Debug` implementation for `MemoryError` (Silk's formatting protocol) has no counterpart here.
+
+static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+  // x86-64 keeps instruction and data caches coherent; mprotect publishes completed writes.
+} else {
+  // Not implemented and not tested: Linux arm64 needs an instruction-cache flush before
+  // publication, macOS arm64 needs MAP_JIT with pthread_jit_write_protect_np, and Windows
+  // needs VirtualAlloc/VirtualProtect. WebAssembly has no native executable memory.
+  @compileError("silkjs-jit executable memory is implemented for Linux x86-64 only");
+}
+
+extern fn mmap(address: *void, size: usize, protection: i32, flags: i32, fd: i32, offset: i64) -> *void;
+extern fn mprotect(address: *void, size: usize, protection: i32) -> i32;
+extern fn madvise(address: *void, size: usize, advice: i32) -> i32;
+extern fn munmap(address: *void, size: usize) -> i32;
+extern fn getpagesize() -> i32;
+extern fn calloc(count: usize, size: usize) -> *void;
+extern fn free(address: *void);
+extern fn memcpy(target: *void, source: *const void, size: usize) -> *void;
+extern fn memset(target: *void, value: i32, size: usize) -> *void;
+extern fn __errno_location() -> *i32;
+
+const PROT_NONE: i32 = 0;
+const PROT_READ_WRITE: i32 = 3;
+const PROT_READ_EXECUTE: i32 = 5;
+/// MAP_PRIVATE | MAP_ANONYMOUS.
+const MAP_PRIVATE_ANONYMOUS: i32 = 34;
+const MADV_DONTNEED: i32 = 4;
+/// The x86-64 `int3` opcode. Unused bytes of a published page hold it, so a stray jump traps.
+const TRAP_BYTE: i32 = 0xCC;
+/// The alignment of a packed block's first byte: a cache line.
+pub const PACKED_ALIGN: usize = 64;
+/// Packed sub-ranges within one `CodeMemory` mapping for `allocatePackedIn`:
+/// optimized hot code (`0..25%`), baseline code (`25%..50%`), and cold tails/exits (`50%..100%`).
+pub const PACK_OPT_HOT: usize = 0;
+pub const PACK_BASE_HOT: usize = 1;
+pub const PACK_COLD: usize = 2;
+const PACK_LANES: usize = 3;
+const LANE_DEFAULT: u8 = 255;
+/// State.used of a page whose protection could not be revoked: never reused.
+const PINNED: u8 = 255;
+/// Silk's `usize.MAX`.
+const USIZE_MAX: usize = 0xffffffffffffffff;
+
+/// `MemoryError.code` when the region has no run of free pages long enough for an allocation,
+/// or a control allocation failed (Linux `ENOMEM`).
+pub const OUT_OF_MEMORY: i32 = 12;
+/// `MemoryError.code` for a zero-sized reservation or allocation, an allocation larger than the
+/// region, or publishing a writer that holds no bytes (Linux `EINVAL`).
+pub const INVALID_ARGUMENT: i32 = 22;
+/// `MemoryError.code` when `CodeWriter.append` is given more bytes than the capacity the writer
+/// was allocated with has left (Linux `ENOSPC`).
+pub const NO_SPACE: i32 = 28;
+
+/// Why an executable-memory operation failed. `code` is a Linux `errno` value: one of
+/// `OUT_OF_MEMORY`, `INVALID_ARGUMENT` or `NO_SPACE` when this package rejects the request, or
+/// the value the kernel set when `mmap` or `mprotect` failed.
+pub struct MemoryError { pub code: i32 }
+fn osError() -> MemoryError { return MemoryError { code: unsafe { *__errno_location() } }; }
+
+/// The control record of one reserved region. It is heap-allocated and lives until the region's
+/// `CodeMemory` and every writer and block allocated from it have dropped; `references` counts
+/// those owners. `used` has one byte per page: how many writers and blocks own it (one for a
+/// page of `allocate`), or PINNED after its protection could not be revoked. `packed` has one
+/// byte per page, 1 while it holds `allocatePacked` blocks or `lane + 2` for `allocatePackedIn`.
+/// `bump` is the region offset after the last packed allocation (usize.MAX before the first),
+/// and `writing` whether a packed writer is out: a second one gets pages of its own.
+struct State {
+  base: *u8, bytes: usize, page: usize, pages: usize, references: usize,
+  used: *u8, packed: *u8, bump: usize, writing: bool,
+  laneBump: [3]usize, laneWriting: [3]bool,
+}
+
+unsafe fn pageAddress(state: *State, index: usize) -> *u8 {
+  return (*state).base + index * (*state).page;
+}
+
+/// Gives up one owner of each of `pages` pages starting at page `first`. A page no one owns
+/// then loses all access, drops its contents and is free; one still owned keeps its access,
+/// but for `executable`: it is made readable and executable again (the shared page of a
+/// packed writer that drops unfinished). If the kernel refuses to revoke access a page stays
+/// PINNED for the rest of the region's life: a page that may still be executable must never
+/// be handed out as writable.
+unsafe fn revoke(state: *State, first: usize, pages: usize, executable: bool) {
+  page := (*state).page;
+  index := first;
+  while (index < first + pages) {
+    at := (*state).used + index;
+    owners := *at;
+    address := @cast<*void>(pageAddress(state, index));
+    if (owners == PINNED || owners == 0) {
+    } else if (owners > 1) {
+      *at = owners - 1;
+      if (executable && mprotect(address, page, PROT_READ_EXECUTE) != 0) *at = PINNED;
+    } else if (mprotect(address, page, PROT_NONE) != 0) {
+      *at = PINNED;
+    } else {
+      // The next owner of the page reads zeroes, and the old code no longer costs memory.
+      // If the advice fails the stale bytes remain; `allocate` hands the page out all the
+      // same, and `finish` overwrites whatever a published page does not use.
+      _ := madvise(address, page, MADV_DONTNEED);
+      *at = 0;
+      *((*state).packed + index) = 0;
+    }
+    index = index + 1;
+  }
+}
+
+unsafe fn release(state: *State) {
+  (*state).references = (*state).references - 1;
+  if ((*state).references != 0) return;
+  _ := munmap(@cast<*void>((*state).base), (*state).bytes);
+  free(@cast<*void>((*state).used));
+  free(@cast<*void>((*state).packed));
+  free(@cast<*void>(state));
+}
+
+/// A reserved range of address space that generated code is allocated from.
+///
+/// `reserve` maps the range with no access; `allocate` makes whole pages of it writable for one
+/// `CodeWriter`. Dropping the `CodeMemory` does not unmap pages that writers or blocks still own:
+/// the range is unmapped when the last of them drops. A `CodeMemory` and everything allocated
+/// from it must stay on one thread, because their shared bookkeeping is not synchronized.
+pub owned struct CodeMemory { state: *State }
+
+/// Ownership of a run of pages in a region, from byte `offset` of the first (0 but for packed
+/// blocks). Dropping it gives up each page; a page no one owns then loses all access, returns
+/// its physical memory to the kernel and is free again. `writing`: a packed writer's, whose
+/// shared pages get their execute access back when it drops unfinished.
+owned struct Lease { state: *State, first: usize, pages: usize, offset: usize, packed: bool, writing: bool, lane: u8 }
+
+/// Writable, non-executable pages being filled with machine code.
+///
+/// `append` copies bytes in; `finish` consumes the writer and publishes the bytes as an
+/// executable `CodeBlock`. Dropping a writer without finishing it discards its bytes and frees
+/// its pages. The writer never exposes a writable pointer.
+pub owned struct CodeWriter { lease: Lease, count: usize, limit: usize }
+
+/// Published machine code: readable and executable, never writable.
+///
+/// The code stays mapped for as long as the block lives, even after the `CodeMemory` it came from
+/// has dropped. Dropping the block removes all access to its pages and frees them for reuse, so
+/// every call into the block and every function pointer derived from `entry` must end first.
+pub owned struct CodeBlock { lease: Lease, count: usize }
+
+impl Drop for CodeMemory { fn drop(self: &mut Self) { unsafe { release(self.state); } } }
+impl Drop for Lease {
+  fn drop(self: &mut Self) {
+    unsafe {
+      if (self.writing) {
+        if (self.lane < 3) (*self.state).laneWriting[@cast<usize>(self.lane)] = false;
+        else (*self.state).writing = false;
+      }
+      revoke(self.state, self.first, self.pages, self.writing);
+      release(self.state);
+    }
+  }
+}
+
+impl CodeMemory {
+  /// Reserves at least `bytes` bytes of address space, rounded up to whole pages, with no access.
+  /// Reserved pages cost no physical memory until a writer touches them.
+  ///
+  /// Fails with `INVALID_ARGUMENT` when `bytes` is zero or rounding it up overflows, with
+  /// `OUT_OF_MEMORY` when the bookkeeping cannot be allocated, and with the kernel's error code
+  /// when the range cannot be mapped.
+  pub fn reserve(bytes: usize) -> Result<CodeMemory, MemoryError> {
+    page := @cast<usize>(unsafe { getpagesize() });
+    if (bytes == 0 || bytes > USIZE_MAX - (page - 1)) return .Err(MemoryError { code: INVALID_ARGUMENT });
+    pages := (bytes + page - 1) / page;
+    size := pages * page;
+    raw := unsafe { mmap(nullptr, size, PROT_NONE, MAP_PRIVATE_ANONYMOUS, -1, 0) };
+    // MAP_FAILED is the all-ones address.
+    if (@cast<usize>(raw) == USIZE_MAX || raw == nullptr) return .Err(osError());
+    control := unsafe { calloc(1, Type.sizeOf<State>()) };
+    if (control == nullptr) {
+      _ := unsafe { munmap(raw, size) };
+      return .Err(MemoryError { code: OUT_OF_MEMORY });
+    }
+    bitmap := unsafe { calloc(pages, 1) };
+    packed := unsafe { calloc(pages, 1) };
+    if (bitmap == nullptr || packed == nullptr) {
+      unsafe {
+        if (bitmap != nullptr) free(bitmap);
+        if (packed != nullptr) free(packed);
+        free(control);
+        _ := munmap(raw, size);
+      }
+      return .Err(MemoryError { code: OUT_OF_MEMORY });
+    }
+    state := unsafe { @cast<*State>(control) };
+    unsafe {
+      *state = State {
+        base: @cast<*u8>(raw), bytes: size, page: page, pages: pages, references: 1,
+        used: @cast<*u8>(bitmap), packed: @cast<*u8>(packed), bump: USIZE_MAX, writing: false,
+        laneBump: {USIZE_MAX, USIZE_MAX, USIZE_MAX}, laneWriting: {false, false, false} };
+    }
+    return .Ok(CodeMemory { state: state });
+  }
+
+  /// The size of one page in bytes. Every writer and block occupies a whole number of pages.
+  pub fn pageSize(self: &Self) -> usize { return unsafe { (*self.state).page }; }
+
+  /// The number of pages in the region, free or not.
+  pub fn pageCount(self: &Self) -> usize { return unsafe { (*self.state).pages }; }
+
+  /// The number of pages currently owned by writers or blocks, plus any page whose protection
+  /// the kernel refused to revoke and which is therefore never reused.
+  pub fn usedPages(self: &Self) -> usize {
+    s := self.state;
+    used: usize = 0;
+    index: usize = 0;
+    unsafe {
+      while (index < (*s).pages) {
+        if (*((*s).used + index) != 0) used = used + 1;
+        index = index + 1;
+      }
+    }
+    return used;
+  }
+
+  /// Makes the first run of free pages that holds `capacity` bytes readable and writable, and
+  /// returns a writer that accepts up to `capacity` bytes. The pages read as zero.
+  ///
+  /// Fails with `INVALID_ARGUMENT` when `capacity` is zero or larger than the region, with
+  /// `OUT_OF_MEMORY` when no run of free pages is long enough, and with the kernel's error code
+  /// when the pages cannot be made writable.
+  pub fn allocate(self: &mut Self, capacity: usize) -> Result<CodeWriter, MemoryError> {
+    s := self.state;
+    unsafe {
+      if (capacity == 0 || capacity > (*s).bytes) return .Err(MemoryError { code: INVALID_ARGUMENT });
+      page := (*s).page;
+      pages := (capacity + page - 1) / page;
+      start: usize = 0;
+      found: usize = 0;
+      index: usize = 0;
+      while (index < (*s).pages) {
+        if (*((*s).used + index) == 0) found = found + 1;
+        else { found = 0; start = index + 1; }
+        if (found == pages) break;
+        index = index + 1;
+      }
+      if (found != pages) return .Err(MemoryError { code: OUT_OF_MEMORY });
+      address := pageAddress(s, start);
+      if (mprotect(@cast<*void>(address), pages * page, PROT_READ_WRITE) != 0) return .Err(osError());
+      _ := memset(@cast<*void>((*s).used + start), 1, pages);
+      (*s).references = (*s).references + 1;
+      return .Ok(CodeWriter { lease: Lease { state: s, first: start, pages: pages, offset: 0, packed: false, writing: false, lane: LANE_DEFAULT }, count: 0, limit: capacity });
+    }
+  }
+
+  /// A writer for `capacity` bytes right after the last packed block (at the next multiple of
+  /// PACKED_ALIGN), on the page that block ends on when it fits there, else at the start of a
+  /// run of free pages. Many small blocks then share pages: fewer pages and translation
+  /// entries for the code that runs, and entry points spread over cache sets instead of
+  /// all at a page's start. While it writes, the blocks on the pages it shares are not
+  /// executable. With a packed writer already out it gets pages of its own (`allocate`).
+  ///
+  /// Fails as `allocate` does.
+  pub fn allocatePacked(self: &mut Self, capacity: usize) -> Result<CodeWriter, MemoryError> {
+    s := self.state;
+    unsafe {
+      if ((*s).writing) return self.allocate(capacity);
+      if (capacity == 0 || capacity > (*s).bytes) return .Err(MemoryError { code: INVALID_ARGUMENT });
+      page := (*s).page;
+      start := USIZE_MAX;
+      if ((*s).bump != USIZE_MAX && (*s).bump <= (*s).bytes - PACKED_ALIGN) {
+        at := ((*s).bump + PACKED_ALIGN - 1) / PACKED_ALIGN * PACKED_ALIGN;
+        if (capacity <= (*s).bytes - at) {
+          firstPage := at / page;
+          lastPage := (at + capacity - 1) / page;
+          owners := *((*s).used + firstPage);
+          shared := *((*s).packed + firstPage) == 1;
+          fits := owners == 0 || (shared && owners < PINNED - 1);
+          index := firstPage + 1;
+          while (fits && index <= lastPage) {
+            if (*((*s).used + index) != 0) fits = false;
+            index = index + 1;
+          }
+          if (fits) start = at;
+        }
+      }
+      if (start == USIZE_MAX) {
+        pages := (capacity + page - 1) / page;
+        found: usize = 0;
+        index: usize = 0;
+        while (index < (*s).pages) {
+          if (*((*s).used + index) == 0) found = found + 1;
+          else found = 0;
+          if (found == pages) { start = (index + 1 - pages) * page; break; }
+          index = index + 1;
+        }
+        if (start == USIZE_MAX) return .Err(MemoryError { code: OUT_OF_MEMORY });
+      }
+      first := start / page;
+      pages := (start + capacity - 1) / page + 1 - first;
+      if (mprotect(@cast<*void>(pageAddress(s, first)), pages * page, PROT_READ_WRITE) != 0) return .Err(osError());
+      index := first;
+      while (index < first + pages) {
+        at := (*s).used + index;
+        *at = *at + 1;
+        *((*s).packed + index) = 1;
+        index = index + 1;
+      }
+      (*s).bump = start + capacity;
+      (*s).writing = true;
+      (*s).references = (*s).references + 1;
+      return .Ok(CodeWriter { lease: Lease { state: s, first: first, pages: pages, offset: start - first * page, packed: true, writing: true, lane: LANE_DEFAULT }, count: 0, limit: capacity });
+    }
+  }
+
+  /// Packed allocation within one of three disjoint sub-ranges of the same mapping:
+  /// `PACK_OPT_HOT` (`0..12.5%`), `PACK_BASE_HOT` (`12.5%..25%`), or `PACK_COLD` (`25%..100%`).
+  /// Because each lane owns disjoint pages, writers in different lanes (e.g. hot and cold)
+  /// may be open simultaneously. Falls back to `allocate` if the lane's sub-range is full
+  /// or already has an open writer.
+  pub fn allocatePackedIn(self: &mut Self, lane: usize, capacity: usize) -> Result<CodeWriter, MemoryError> {
+    if (lane >= PACK_LANES) return self.allocatePacked(capacity);
+    s := self.state;
+    unsafe {
+      if (capacity == 0 || capacity > (*s).bytes) return .Err(MemoryError { code: INVALID_ARGUMENT });
+      if ((*s).laneWriting[lane]) return self.allocate(capacity);
+      page := (*s).page;
+      loPage: usize = 0;
+      hiPage: usize = (*s).pages;
+      if ((*s).pages >= 8) {
+        eighth := (*s).pages / 8;
+        if (lane == PACK_OPT_HOT) { loPage = 0; hiPage = eighth; }
+        else if (lane == PACK_BASE_HOT) { loPage = eighth; hiPage = eighth * 2; }
+        else { loPage = eighth * 2; hiPage = (*s).pages; }
+      } else if ((*s).pages >= 4) {
+        quarter := (*s).pages / 4;
+        if (lane == PACK_OPT_HOT) { loPage = 0; hiPage = quarter; }
+        else if (lane == PACK_BASE_HOT) { loPage = quarter; hiPage = quarter * 2; }
+        else { loPage = quarter * 2; hiPage = (*s).pages; }
+      }
+      loBytes := loPage * page;
+      hiBytes := hiPage * page;
+      tag := @cast<u8>(lane + 2);
+      start := USIZE_MAX;
+      bump := (*s).laneBump[lane];
+      if (bump != USIZE_MAX && bump >= loBytes && bump <= hiBytes - PACKED_ALIGN) {
+        at := (bump + PACKED_ALIGN - 1) / PACKED_ALIGN * PACKED_ALIGN;
+        if (capacity <= hiBytes - at) {
+          firstPage := at / page;
+          lastPage := (at + capacity - 1) / page;
+          owners := *((*s).used + firstPage);
+          shared := *((*s).packed + firstPage) == tag;
+          fits := owners == 0 || (shared && owners < PINNED - 1);
+          index := firstPage + 1;
+          while (fits && index <= lastPage) {
+            if (*((*s).used + index) != 0) fits = false;
+            index = index + 1;
+          }
+          if (fits) start = at;
+        }
+      }
+      if (start == USIZE_MAX) {
+        pages := (capacity + page - 1) / page;
+        found: usize = 0;
+        index := loPage;
+        while (index < hiPage) {
+          if (*((*s).used + index) == 0) found = found + 1;
+          else found = 0;
+          if (found == pages) { start = (index + 1 - pages) * page; break; }
+          index = index + 1;
+        }
+        if (start == USIZE_MAX) return self.allocate(capacity);
+      }
+      first := start / page;
+      pages := (start + capacity - 1) / page + 1 - first;
+      if (mprotect(@cast<*void>(pageAddress(s, first)), pages * page, PROT_READ_WRITE) != 0) return .Err(osError());
+      index := first;
+      while (index < first + pages) {
+        at := (*s).used + index;
+        *at = *at + 1;
+        *((*s).packed + index) = tag;
+        index = index + 1;
+      }
+      (*s).laneBump[lane] = start + capacity;
+      (*s).laneWriting[lane] = true;
+      (*s).references = (*s).references + 1;
+      return .Ok(CodeWriter { lease: Lease { state: s, first: first, pages: pages, offset: start - first * page, packed: true, writing: true, lane: @cast<u8>(lane) }, count: 0, limit: capacity });
+    }
+  }
+}
+
+impl Lease {
+  /// The lease's first byte.
+  fn address(self: &Self) -> *u8 { return unsafe { pageAddress(self.state, self.first) + self.offset }; }
+  fn pageSize(self: &Self) -> usize { return unsafe { (*self.state).page }; }
+  /// Gives back every page after the first `keep`.
+  fn trim(self: &mut Self, keep: usize) {
+    if (keep >= self.pages) return;
+    unsafe { revoke(self.state, self.first + keep, self.pages - keep, false); }
+    self.pages = keep;
+  }
+}
+
+impl CodeWriter {
+  /// The number of bytes appended so far.
+  pub fn length(self: &Self) -> usize { return self.count; }
+  /// The capacity this writer was allocated with: the most bytes `append` accepts in total.
+  pub fn capacity(self: &Self) -> usize { return self.limit; }
+  /// The address the first appended byte has, now and after `finish`. Code can therefore embed
+  /// absolute addresses of its own bytes before it is published. The address is an integer, not
+  /// a pointer: the writer's pages are not executable and must not be written through it.
+  pub fn address(self: &Self) -> usize { return @cast<usize>(self.lease.address()); }
+
+  /// Copies `bytes` to the end of the code written so far.
+  ///
+  /// Fails with `NO_SPACE`, writing nothing, when fewer than `bytes.len` bytes of the
+  /// writer's capacity remain.
+  pub fn append(self: &mut Self, bytes: &[u8]) -> Result<bool, MemoryError> {
+    if (bytes.len > self.limit - self.count) return .Err(MemoryError { code: NO_SPACE });
+    if (bytes.len != 0) {
+      unsafe {
+        target := self.lease.address() + self.count;
+        _ := memcpy(@cast<*void>(target), @cast<*const void>(bytes.ptr), bytes.len);
+      }
+    }
+    self.count = self.count + bytes.len;
+    return .Ok(true);
+  }
+
+  /// Publishes the appended bytes: the pages holding them become readable and executable and
+  /// stop being writable, pages the bytes did not reach go back to the region, and the unused
+  /// rest of the last page is filled with trapping `int3` instructions.
+  ///
+  /// Fails with `INVALID_ARGUMENT` when nothing was appended, and with the kernel's error code
+  /// when the protection cannot be changed. On failure the writer's pages are freed.
+  pub fn finish(self: Self) -> Result<CodeBlock, MemoryError> {
+    count := self.count;
+    limit := self.limit;
+    lease := self.lease;
+    if (count == 0) return .Err(MemoryError { code: INVALID_ARGUMENT });
+    page := lease.pageSize();
+    end := lease.offset + count;
+    keep := (end + page - 1) / page;
+    lease.trim(keep);
+    unsafe {
+      base := pageAddress(lease.state, lease.first);
+      // Past the code to the end of its last page nothing is anyone's (a packed block's
+      // successor is written after it is published).
+      if (end < keep * page) {
+        _ := memset(@cast<*void>(base + end), TRAP_BYTE, keep * page - end);
+      }
+      if (mprotect(@cast<*void>(base), keep * page, PROT_READ_EXECUTE) != 0) return .Err(osError());
+      if (lease.packed) {
+        s := lease.state;
+        // The capacity this block did not use goes back to the next packed one.
+        if (lease.lane < 3) {
+          l := @cast<usize>(lease.lane);
+          if ((*s).laneBump[l] == lease.first * page + lease.offset + limit) (*s).laneBump[l] = lease.first * page + end;
+          (*s).laneWriting[l] = false;
+        } else {
+          if ((*s).bump == lease.first * page + lease.offset + limit) (*s).bump = lease.first * page + end;
+          (*s).writing = false;
+        }
+        lease.writing = false;
+      }
+    }
+    return .Ok(CodeBlock { lease: lease, count: count });
+  }
+}
+
+impl CodeBlock {
+  /// The number of bytes of code in the block.
+  pub fn length(self: &Self) -> usize { return self.count; }
+  /// The number of whole pages the block occupies.
+  pub fn pages(self: &Self) -> usize { return self.lease.pages; }
+  /// The address of the block's first byte.
+  ///
+  /// The address is valid only while this block lives. Calling it is unsafe: the caller must use
+  /// the exact C ABI signature the code implements, and the code must preserve callee-saved
+  /// registers, keep the stack aligned, and return normally. Nothing can unwind through it.
+  pub fn entry(self: &Self) -> *const u8 { return @cast<*const u8>(self.lease.address()); }
+}

@@ -17,6 +17,8 @@ import std.text { findStr, startsWith }
 import css as css { MatchTrace, MatchContext, SheetProgram, SheetRule, Cascade, Element,
   Priority, Dependency, SubjectKey, PseudoTarget }
 import css.scan
+import css.escapes
+import css.ancestor_filter as ancestorFilters { AncestorKeys, AncestorFilter }
 import css.supports { matchesSupports }
 import css.compiled { Nodes }
 import css.sharing { Sharing }
@@ -50,6 +52,205 @@ pub struct Plan<'a> {
   context: bool,
   gated: bool,
   general: bool,
+  // Optional rule hash (see index): rule numbers by subject key bucket,
+  // each bucket in source order. Bucket b is order[starts[b]..starts[b+1]];
+  // the last bucket holds rules without a usable key.
+  order: &'a [u32],
+  starts: &'a [u32],
+  mask: u64,
+  // Per rule, the ancestor names each selector arm requires: arms
+  // [armStart[i]..armStart[i+1]] for rule i, or none when unknown.
+  arms: &'a [AncestorKeys],
+  armStart: &'a [u32],
+}
+
+// What prepare computed, to rebuild a Plan over the same rule storage
+// without inspecting every selector again.
+pub struct Prepared {
+  lists: bool,
+  rules: usize,
+  probes: usize,
+  lateral: bool,
+  watches: u32,
+  context: bool,
+  gated: bool,
+  general: bool,
+  indexed: usize,
+  buckets: usize,
+  armed: usize,
+}
+
+impl Plan {
+  pub fn summary(self: &Self) -> Prepared {
+    return {self.lists,self.rules.len,self.probes.len,self.lateral,self.watches,self.context,self.gated,self.general,
+      self.order.len,self.starts.len,self.armStart.len};
+  }
+}
+
+// A Plan over storage that an earlier prepare and index filled.
+pub fn reuse<'a>(p: Prepared,rules: &'a [Rule],attrs: &'a [Dependency],order: &'a [u32],starts: &'a [u32],
+    arms: &'a [AncestorKeys],armStart: &'a [u32]) -> Plan<'a> {
+  mask: u64=p.buckets>2 ? @cast<u64>(p.buckets-3) : 0;
+  return {p.lists,rules[..p.rules],attrs[..p.probes],p.lateral,p.watches,p.context,p.gated,p.general,
+    order[..p.indexed],starts[..p.buckets],mask,arms[..(p.armed==0 ? 0 : @cast<usize>(armStart[p.armed-1]))],armStart[..p.armed]};
+}
+
+const FNV: u64=0xcbf29ce484222325;
+
+fn fnvByte(h: u64,c: u8) -> u64 { return (h^@cast<u64>(c))*0x100000001b3; }
+
+fn nonzero(h: u64) -> u64 { return h==0 ? 1 : h; }
+
+const ROOT: u64=0x9e3779b97f4a7c15;
+
+fn keyHash(kind: u8,text: str,fold: bool) -> u64 {
+  h:=fnvByte(FNV,kind);
+  for (i: usize=0;i<text.len;i++) {
+    c:=text[i];
+    if (fold && c>='A' && c<='Z') c+=32;
+    h=fnvByte(h,c);
+  }
+  return h;
+}
+
+// The bucket hash of a subject key, or 0 when the rule must be tried on
+// every element.
+fn subjectHash(k: SubjectKey) -> u64 {
+  kind: u8=0;
+  if (k.kind==.Class) kind=1;
+  else if (k.kind==.Id) kind=2;
+  else if (k.kind==.LocalName) kind=3;
+  else if (k.kind==.Attribute) kind=4;
+  else if (k.kind==.Root) return ROOT;
+  else return 0;
+  text:=k.text;
+  bytes: [256]u8={};
+  if let .Some(_)=findStr(text,"\\",0) {
+    word:=match escapes.decodeName(text,0,bytes[..]) { .Some(v)=>v,.None=>{ return 0; } };
+    text=@cast<str>(bytes[..word.len]);
+  }
+  return nonzero(keyHash(kind,text,kind>=3));
+}
+
+// The number of buckets the rule goes in; NEVER when it cannot match.
+const NEVER: usize=3;
+
+fn ruleHashes(r: &Rule,out: &mut [2]u64) -> usize {
+  if (!r.pair && r.subject.kind==.Never) return NEVER;
+  a:=subjectHash(r.subject);
+  if (!r.pair) {
+    if (a==0) return 0;
+    out[0]=a;
+    return 1;
+  }
+  b:=subjectHash(r.second);
+  if (a==0 || b==0) return 0;
+  out[0]=a;
+  out[1]=b;
+  return 2;
+}
+
+// Hashes the plan's rules by subject class, id or tag, so a cascade only
+// tries the rules that can match the element. order needs twice the rule
+// count; starts needs a power of two plus two entries. Returns false and
+// leaves the plan unindexed when storage is too small.
+pub fn index<'a>(plan: &mut Plan<'a>,order: &'a mut [u32],starts: &'a mut [u32],
+    arms: &'a mut [AncestorKeys],armStart: &'a mut [u32]) -> bool {
+  n:=plan.rules.len;
+  // Ancestor names per selector arm, for the cascade's ancestor filter.
+  if (armStart.len>n) {
+    at: usize=0;
+    for (i: usize=0;i<n;i++) {
+      armStart[i]=@cast<u32>(at);
+      got:=match css.collectArmAncestors(plan.rules[i].source.name,arms[at..]) { .Some(v)=>v,.None=>0 };
+      at+=got;
+    }
+    armStart[n]=@cast<u32>(at);
+    plan.arms=arms[..at];
+    plan.armStart=armStart[..n+1];
+  }
+  buckets: usize=64;
+  while (buckets<n) buckets*=2;
+  if (starts.len<buckets+2 || order.len<n*2) return false;
+  for (b: usize=0;b<buckets+2;b++) starts[b]=0;
+  mask:=@cast<u64>(buckets-1);
+  hashes: [2]u64={};
+  // Count bucket b at starts[b+1]; the universal bucket is number buckets.
+  for (i: usize=0;i<n;i++) {
+    k:=ruleHashes(&plan.rules[i],&mut hashes);
+    if (k==NEVER) continue;
+    if (k==0) starts[buckets+1]+=1;
+    for (j: usize=0;j<k;j++) starts[@cast<usize>(hashes[j]&mask)+1]+=1;
+  }
+  for (b: usize=1;b<buckets+2;b++) starts[b]+=starts[b-1];
+  // Fill with starts[b] as the cursor, which then ends at the next
+  // bucket's start; shift back afterwards.
+  for (i: usize=0;i<n;i++) {
+    k:=ruleHashes(&plan.rules[i],&mut hashes);
+    if (k==NEVER) continue;
+    if (k==0) { order[starts[buckets]]=@cast<u32>(i); starts[buckets]+=1; continue; }
+    for (j: usize=0;j<k;j++) {
+      b:=@cast<usize>(hashes[j]&mask);
+      order[starts[b]]=@cast<u32>(i);
+      starts[b]+=1;
+    }
+  }
+  for (b: usize=buckets+1;b>0;b--) starts[b]=starts[b-1];
+  starts[0]=0;
+  plan.order=order[..@cast<usize>(starts[buckets+1])];
+  plan.starts=starts[..buckets+2];
+  plan.mask=mask;
+  return true;
+}
+
+fn bucket(plan: &Plan,h: u64,list: &mut [u32],count: &mut usize) -> bool {
+  b:=@cast<usize>(h&plan.mask);
+  from:=@cast<usize>(plan.starts[b]);
+  to:=@cast<usize>(plan.starts[b+1]);
+  if (*count+(to-from)>list.len) return false;
+  for (i:=from;i<to;i++) { list[*count]=plan.order[i]; *count+=1; }
+  return true;
+}
+
+// The rules that may match e, in source order without repeats, or false
+// when list is too small.
+fn candidates(plan: &Plan,e: &Element,root: bool,list: &mut [u32],count: &mut usize) -> bool {
+  *count=0;
+  buckets:=plan.starts.len-2;
+  from:=@cast<usize>(plan.starts[buckets]);
+  to:=@cast<usize>(plan.starts[buckets+1]);
+  if (to-from>list.len) return false;
+  for (i:=from;i<to;i++) { list[*count]=plan.order[i]; *count+=1; }
+  if (e.id.len!=0 && !bucket(plan,nonzero(keyHash(2,e.id,false)),list,count)) return false;
+  if (e.tag.len!=0 && !bucket(plan,nonzero(keyHash(3,e.tag,true)),list,count)) return false;
+  for (k: usize=0;k<e.attributes.len;k++) {
+    name:=e.attributes[k].name;
+    // Attributes repeat rarely; a repeat only adds duplicates.
+    if (!bucket(plan,nonzero(keyHash(4,name,true)),list,count)) return false;
+  }
+  if (e.classes.len!=0 && !bucket(plan,nonzero(keyHash(4,"class",true)),list,count)) return false;
+  if (e.id.len!=0 && !bucket(plan,nonzero(keyHash(4,"id",true)),list,count)) return false;
+  if (root && !bucket(plan,ROOT,list,count)) return false;
+  c:=e.classes;
+  i: usize=0;
+  while (i<c.len) {
+    while (i<c.len && (c[i]==' ' || c[i]=='\t' || c[i]=='\n' || c[i]=='\r' || c[i]==12)) i++;
+    j:=i;
+    while (j<c.len && !(c[j]==' ' || c[j]=='\t' || c[j]=='\n' || c[j]=='\r' || c[j]==12)) j++;
+    if (j>i && !bucket(plan,nonzero(keyHash(1,c[i..j],false)),list,count)) return false;
+    i=j;
+  }
+  // Insertion sort is fine: lists are short and mostly sorted runs.
+  for (a: usize=1;a<*count;a++) {
+    v:=list[a];
+    b:=a;
+    while (b>0 && list[b-1]>v) { list[b]=list[b-1]; b--; }
+    list[b]=v;
+  }
+  out: usize=0;
+  for (a: usize=0;a<*count;a++) if (out==0 || list[out-1]!=list[a]) { list[out]=list[a]; out++; }
+  *count=out;
+  return true;
 }
 
 // Exact .ancestor .subject selectors can test a bit on the parent.
@@ -124,7 +325,8 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
       index: usize=0;
       if (!inspect(source.node.children(),&mut lists,&mut enabled,&mut index)) return .None;
       n:=match css.dependencies(source.name,deps[..]) { .Some(v)=>v,.None=>{return .None;} };
-      k:=match css.subjectKeys(source.name,keys[..]) { .Some(v)=>v,.None=>{return .None;} };
+      // Too many subject keys: the rule is a candidate for every element.
+      k:=match css.subjectKeys(source.name,keys[..]) { .Some(v)=>v,.None=>0 };
       r: Rule={.source=source,.supports=enabled};
       if (k==0) r.targets=1;
       for (z: usize=0;z<k;z++) r.targets|=1u32<<@cast<u32>(keys[z].target);
@@ -164,7 +366,9 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
       rules[used++]=r;
     }
   }
-  return .Some({lists,rules[..used],attrs[..count],lateral,watched,context,gated,general});
+  none: &[u32]={};
+  noArms: &[AncestorKeys]={};
+  return .Some({lists,rules[..used],attrs[..count],lateral,watched,context,gated,general,none,none,0,noArms,none});
 }
 
 pub struct Record {
@@ -449,6 +653,12 @@ fn candidate(rule: &Rule,e: &Element,root: bool,pseudo: PseudoTarget) -> bool {
 }
 
 pub fn mayGenerate(plan: &Plan,e: &Element,root: bool,pseudo: PseudoTarget) -> bool {
+  picks: [512]u32={};
+  picked: usize=0;
+  if (plan.order.len!=0 && candidates(plan,e,root,picks[..],&mut picked)) {
+    for (p: usize=0;p<picked;p++) if (candidate(&plan.rules[@cast<usize>(picks[p])],e,root,pseudo)) return true;
+    return false;
+  }
   for (i: usize=0;i<plan.rules.len;i++) if (candidate(&plan.rules[i],e,root,pseudo)) return true;
   return false;
 }
@@ -486,7 +696,31 @@ pub fn cascadeTarget<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: 
       }
     }
   }
-  for (i: usize=0;i<plan.rules.len;i++) {
+  picks: [512]u32={};
+  picked: usize=0;
+  indexed:=plan.order.len!=0 && candidates(plan,e,path.len==1,picks[..],&mut picked);
+  filter:=AncestorFilter.make();
+  if (plan.armStart.len!=0) {
+    filter.clear();
+    for (a: usize=0;a+1<path.len;a++) {
+      up:=&path[a];
+      if (up.tag.len!=0) filter.push(ancestorFilters.key(.Element,up.tag));
+      if (up.id.len!=0) filter.push(ancestorFilters.key(.Id,up.id));
+      c:=up.classes;
+      k: usize=0;
+      while (k<c.len) {
+        while (k<c.len && scan.space(c[k])) k++;
+        j:=k;
+        while (j<c.len && !scan.space(c[j])) j++;
+        if (j>k) filter.push(ancestorFilters.key(.Class,c[k..j]));
+        k=j;
+      }
+    }
+  }
+  noKeys: &[AncestorKeys]={};
+  limit:=indexed ? picked : plan.rules.len;
+  for (p: usize=0;p<limit;p++) {
+    i:=indexed ? @cast<usize>(picks[p]) : p;
     rule:=&plan.rules[i];
     if (!candidate(rule,e,path.len==1,pseudo)) continue;
     states|=rule.states;
@@ -497,7 +731,9 @@ pub fn cascadeTarget<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: 
     ctx:=MatchContext.make(65536);
     ctx.target=pseudo;
     ctx.states=pseudoStates;
-    result:=match ctx.matchElementRecorded(rule.source.name,path,&mut trace) {
+    keys:=noKeys;
+    if (plan.armStart.len!=0) keys=plan.arms[@cast<usize>(plan.armStart[i])..@cast<usize>(plan.armStart[i+1])];
+    result:=match ctx.matchElementObserved(rule.source.name,path,&filter,keys,&mut trace) {
       .Ok(m)=>m,
       .Err(error)=>{
         // Unknown browser-specific selectors invalidate their style rule,
@@ -620,8 +856,12 @@ fn styleClass(plan: &Plan,path: &[Element],records: &[Record],inlineHash: u64) -
   summary:=Sharing.none();
   above:=false;
   general:=false;
-  for (i: usize=0;i<plan.rules.len;i++) {
-    rule:=&plan.rules[i];
+  picks: [512]u32={};
+  picked: usize=0;
+  indexed:=plan.order.len!=0 && candidates(plan,e,false,picks[..],&mut picked);
+  limit:=indexed ? picked : plan.rules.len;
+  for (p: usize=0;p<limit;p++) {
+    rule:=&plan.rules[indexed ? @cast<usize>(picks[p]) : p];
     if (rule.reads==0 || !candidate(rule,e,false,.None) ||
         (rule.lineage && !possible(rule.source.name,path))) continue;
     reads|=rule.reads;

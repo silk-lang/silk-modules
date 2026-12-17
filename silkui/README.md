@@ -53,6 +53,10 @@ Canvas nodes work the same way. `SetCanvasSurface` shows a client GPU surface wi
 
 Image and icon resources live in `Roots` too (`silkui.resource_table`). `defineImage` decodes PNG or JPEG bytes, `defineDecodedImage` installs pixels, and `defineIcon` keeps SVG markup. `LoadImage` and `LoadIcon` queue a URL: the host takes it with `nextLoad`, fetches it with its own loader and answers with `supplyLoad` or `failLoad`, which queue load or error records on the nodes showing the resource. `ReleaseResource` empties those nodes. An image node takes the natural size of its decoded resource.
 
+Rich inputs: `Roots.setRichText(id, value, marks, atoms)` makes an input rich, as `SetRichText` does, and `Format` and `InsertAtom` mutations edit it. While a rich input has focus, text input and editing keys go to its `RichEditor`; the runtime still queues the key records and keeps default actions for keys the editor leaves alone. Changes queue `Input` and `SelectionChange` records whose `detail` holds the typing marks; read the marks and atoms from `richEditor`, and lay it out with `rich_layout`. `DefineMark` and `DefineAtom` styling stays with the host's `rich_layout` styles.
+
+Geometry subscriptions: `Roots.subscribeGeometry(ids)` replaces the subscribed set, as `SubscribeGeometry` does, and `geometrySnapshot(root, scratch, out)` reports each subscribed node of that root after its frame (bounds, and an input's revision and selection) with the root's focus and frame number.
+
 Uniform lists seek without per-row storage. The first changed measurement builds a Fenwick tree. Prefix queries, seeking and updates then take logarithmic time. `measure` takes the box height excluding the gap. `remap` preserves measurements and the scroll anchor across count changes using common row IDs. Revisions and width changes discard measurements. The [benchmark](bench.vel) validates and times uniform and measured seeks over 65,536 rows.
 
 ## Editing
@@ -90,6 +94,10 @@ CSS anchor positioning also works from the stylesheet. Elements whose computed s
 For automatic shaping keep a [Shaping](styled_text.vel) beside the `Styled` driver and call `shaping.frame(&mut styled, &mut textSystem, &mut tree, &mut runtime, scratch, width, height, hoverTarget, now)` in place of `styled.frame`. Every text node is shaped with its parent's computed font family list, size, weight, style and line height. Inputs receive their font's line height. Labels are measured at their natural width, then only those narrower than it are reflowed. Unchanged text with an unchanged font is not shaped again. `paragraph(id)` returns the shaped paragraph for painting and hit testing. Font families resolve through `familyName`, which finds the declaration text in the stylesheet or inline styles.
 
 Run `vel --root . --backend=llvm -O3 -o build/styled-bench silkui/styled_bench.vel && build/styled-bench` for the cost of an unchanged frame and of a class change with hover on 2,000 elements.
+
+Stylesheets may use CSS nesting. `setSheet` flattens nested rules with [nesting](nesting.vel) the way the original style compiler does: `&` becomes `:is(parent)` (or the parent itself when it is one compound selector), a rule without `&` is a descendant of its parent, and nested `@media`, `@supports`, `@container`, `@layer` and `@scope` rules wrap the parent's declarations. Restyles look up rules through a hash of each rule's subject class, id, tag or attribute name and skip selector arms whose required ancestor names are absent from a Bloom filter of the element's ancestors.
+
+[t3_bench](t3_bench.vel) runs the original restyle benchmark's page and inputs: T3 Code's New thread view (532 nodes) under its 620 KB Tailwind sheet. It reads the fixtures from a modules checkout: `vel --root . --backend=llvm -O3 -o build/t3-bench silkui/t3_bench.vel && build/t3-bench ../modules/silk-ui/modules/tree/tools/restyle-bench/fixtures/t3-page.tree ../modules/silk-ui/modules/tree/tools/restyle-bench/fixtures/t3.css`. On one cloud container the original takes 37 ms for the first style and 0.6 to 2 ms per input including layout and paint; this port currently takes 0.88 s for the first style and 0.12 to 0.48 s per input, so restyle speed is not at parity yet.
 
 ## Input and frames
 
@@ -152,6 +160,10 @@ Use a `std.sync.SyncAllocator` that outlives every handle, queued message and wo
 * `Pools.make(a)` creates separate engine, application and I/O pools. Or size a `WorkPool` explicitly. Submit through its shareable `handle()`. Allocate the closure using `Closure.alloc` and the pool allocator. Capture a clone of the task's `CancellationToken` for cooperative checkpoints. Queued work runs FIFO within a group, with round-robin scheduling between groups. Claim a job inline with `tryClaimAndRun`, or use `runOrWait`. `runParallel` distributes indices across the caller and helper tasks. Stopping abandons pending tasks and joins active workers.
 
 [Transport tests](transport_tests.vel) adapt upstream checks with four producers, 2,000 bounded and 4,000 growable messages, 400 blocking RPC calls, dropped responses, eight producers against a blocking receiver, wake edges and replaced wake handles, RPC servers dropped mid-call, QoS isolation, fair grouping, cancellation, inline claims and 256 parallel indices. From the repository root, run `vel --root "$PWD" --cfg allocChecks --backend=direct -O3 -o build/check-ui silkui/tests.vel && build/check-ui`. Repeat with `--backend=llvm`. The allocation checks cover editing and the concurrent transport suite.
+
+## Input routing
+
+[The router](input_router.vel) routes window events against each window's last presented surface, as ui-tree-window's input router does. A press focuses its region and holds later moves and the release there, unless an explicit capture is set; a capture or press whose root left the surface falls back to the hit region with `retargeted` set. Touches, pinches and file drags hit by position. `Router.shortcuts` lists global shortcuts that a key down (outside IME) sends to their group before focus dispatch, with `shortcut` naming the match. `setDock` installs a host-owned region hit before the document regions. [Routing checks](routing_cases.vel) run in `ui-window-tests`.
 
 ## Remaining scope
 
