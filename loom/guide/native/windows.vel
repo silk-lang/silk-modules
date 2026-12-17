@@ -1,0 +1,374 @@
+// The guide's native window examples: each runs its loom.ui view (the
+// same one the shots draw) in an X11 window, drawn on the CPU. With
+// `--check` a window clicks through a short script, reads back what it
+// presented and stops once the expected text shows.
+import scene { Scene, CAPACITY }
+import modules { canvas, runtime, loomTree, loomUi, window, uiHost, loomGuideSearch }
+import views { hello, tree, search, swatches, album }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.system { SystemAllocator }
+import std.mem.layout { AllocError }
+import std.mem.ops
+import std.sync.atomic { AtomicU32 }
+import std.sync.arc { Arc }
+import std.thread { JoinHandle, spawnWith, sleepMs }
+import std.io
+
+// Counting primes below five million, a hundredth at a time, on another
+// thread. The count of hundredths done is the progress; CANCEL stops it.
+const CANCEL: u32 = 101;
+fn primes(progress: Arc<AtomicU32>) -> u32 {
+  n: u32 = 0;
+  for (i: u32 = 0; i < 100; i++) {
+    n += loomGuideSearch.segment(i);
+    if let .Err(_) = progress.get().compareExchange(i, i + 1, .Release, .Relaxed) { return 0; }
+  }
+  return n;
+}
+
+pub owned struct Job { progress: Arc<AtomicU32>, handle: Option<JoinHandle<u32>>, told: u32 }
+impl Job {
+  pub fn make(a: SyncAllocRef) -> Result<Self, AllocError> {
+    j: Self = { .progress = try Arc<AtomicU32>.new(a, AtomicU32.new(0)), .handle = Option<JoinHandle<u32>>.None };
+    return .Ok(j);
+  }
+  fn running(self: &Self) -> bool { return match &self.handle { .Some(_) => true, .None => false }; }
+  fn finish(self: &mut Self) -> u32 {
+    if let .Some(thread) = ops.take<JoinHandle<u32>>(&mut self.handle) {
+      return match thread.join() { .Ok(n) => n, .Err(_) => 0 };
+    }
+    return 0;
+  }
+  fn cancel(self: &mut Self) {
+    self.progress.get().store(CANCEL, .Release);
+    _ := self.finish();
+  }
+  fn start(self: &mut Self, a: SyncAllocRef) -> bool {
+    self.cancel();
+    self.progress.get().store(0, .Release);
+    self.told = 0;
+    self.handle = match spawnWith<Arc<AtomicU32>, u32>(a, self.progress.clone(), primes) {
+      .Ok(h) => .Some(h), .Err(_) => { return false; }
+    };
+    return true;
+  }
+}
+impl Drop for Job { fn drop(self: &mut Self) { self.cancel(); } }
+
+fn decimal(a: AllocRef, n: u32) -> search.Message {
+  b := ByteBuf.new(a);
+  _ := b.pushI64(@cast<i64>(n));
+  return search.Message.GotProgress(b);
+}
+
+// Starts and cancels the search job as the model asks, and posts its
+// progress and answer back as messages.
+fn serve(a: AllocRef, sync: SyncAllocRef, s: &mut Scene<search.Search, search.Message>, job: &mut Job) -> bool {
+  rt := &mut s.host.driver.runtime;
+  n := rt.requestCount();
+  start := false;
+  stop := false;
+  for (i: usize = 0; i < n; i++) {
+    r := match rt.request(i) { .Some(v) => v, .None => { break; } };
+    if (r.name == "search") { start = true; stop = false; }
+    if (r.name == "cancel") { stop = true; start = false; }
+  }
+  rt.clearRequests();
+  if (stop) job.cancel();
+  if (start && !job.start(sync)) return false;
+  if (!job.running()) return true;
+  done := job.progress.get().load(.Acquire);
+  if (done == 100) {
+    count := job.finish();
+    b := ByteBuf.new(a);
+    _ := b.pushI64(@cast<i64>(count));
+    return count != 0 && s.send(search.Message.GotAnswer(b));
+  }
+  if (done != job.told && done < 100) {
+    job.told = done;
+    return s.send(decimal(a, done));
+  }
+  return true;
+}
+
+// A window's picture and how it shows it.
+pub owned struct Shown { pixels: Vec<u32>, canvas: canvas.Canvas }
+impl Shown {
+  pub fn make(a: AllocRef) -> Option<Self> {
+    c := match canvas.Canvas.make(a) { .Some(v) => v, .None => { return .None; } };
+    v: Self = { .pixels = Vec<u32>.new(a), .canvas = c };
+    return .Some(v);
+  }
+}
+
+// Draws the scene and presents it in its window. With `check`, reads a
+// few window pixels back and compares them with what was drawn.
+fn show<A, M>(a: AllocRef, p: &mut window.X11Platform, s: &mut Scene<A, M>, out: &mut Shown, check: bool) -> bool {
+  if (!s.picture(a, &mut out.canvas, &mut out.pixels)) return false;
+  w := @cast<usize>(s.host.width);
+  h := @cast<usize>(s.host.height);
+  frame := out.pixels.asSlice()[..w * h];
+  if (!p.present(s.host.id, frame)) return false;
+  if (!check) return true;
+  p.sync();
+  for (i: usize = 1; i < 4; i++) {
+    x := w * i / 4;
+    y := h * i / 4;
+    got := match p.readPixel(s.host.id, @cast<i32>(x), @cast<i32>(y)) { .Some(c) => c, .None => { return false; } };
+    if ((got | 255) != (frame[y * w + x] | 255)) {
+      io.eprint("windows: read back a different pixel\n");
+      b := ByteBuf.new(a);
+      _ := b.pushI64(@cast<i64>(got)); _ := b.pushStr(" "); _ := b.pushI64(@cast<i64>(frame[y * w + x])); _ := b.pushStr(" "); _ := b.pushI64(@cast<i64>(w));
+      io.eprint(b.asStr()); io.eprint("\n");
+      return false;
+    }
+  }
+  return true;
+}
+
+// What a check does: the labels it clicks, one per frame, and the text
+// that must show at the end.
+pub struct Script { pub clicks: [4]str, pub count: usize, pub expect: str }
+
+fn shows<A, M>(s: &Scene<A, M>, text: str) -> bool {
+  return match loomTree.locate(&s.tree, text) { .Some(_) => true, .None => false };
+}
+
+fn mount<A, M>(a: AllocRef, model: A, program: runtime.Program<A, M>, view: fn(&A, &loomUi.View<M>) -> loomUi.Node<M>,
+    id: u32, part: usize, width: f32, height: f32) -> Option<Scene<A, M>> {
+  rt := match runtime.Runtime<A, M>.mount(a, model, program, 0, "/") { .Ok(r) => r, .Err(_) => { return .None; } };
+  driver := loomTree.Driver<A, M>.declarative(a, rt, CAPACITY, view);
+  return Scene<A, M>.window(a, driver, id, part, width, height);
+}
+
+// Runs one window until it closes (0), or with `check` until the
+// script's text shows (0). Other results are failures.
+fn run<A, M>(a: AllocRef, p: &mut window.X11Platform, s: &mut Scene<A, M>, script: &Script, check: bool) -> i32 {
+  out := match Shown.make(a) { .Some(v) => v, .None => { return 70; } };
+  id := s.host.id;
+  p.requestFrame(id);
+  step: usize = 0;
+  while (true) {
+    input := match p.nextEvent() {
+      .Some(e) => e, .None => {
+        sleepMs(5);
+        continue;
+      }
+    };
+    if (uiHost.windowId(&input) != id) continue;
+    turn := match s.step(&input) { .Some(t) => t, .None => { return 71; } };
+    if (turn.close) return check ? 72 : 0;
+    if (turn.redraw || turn.messages != 0) p.requestFrame(id);
+    if (!turn.frame) continue;
+    if (!show<A, M>(a, p, s, &mut out, check)) return 73;
+    if (!check) continue;
+    if (step < script.count) {
+      if (!s.click(script.clicks[step])) { io.eprint("windows: nothing to click\n"); return 74; }
+      step++;
+      p.requestFrame(id);
+    } else if (shows<A, M>(s, script.expect)) return 0;
+  }
+  return 0;
+}
+
+fn fixed(title: str, w: f64, h: f64) -> window.WindowOptions {
+  opt := window.WindowOptions.make(title, w, h);
+  opt.minSize = opt.size;
+  return opt;
+}
+
+pub fn helloWindow(a: AllocRef, p: &mut window.X11Platform, check: bool) -> i32 {
+  id := match p.openWindow(fixed("Counter", 360, 160)) { .Ok(i) => i, .Err(_) => { return 21; } };
+  initial: hello.Counter = {};
+  s := match mount<hello.Counter, hello.Message>(a, initial, hello.program(), hello.ui, id, 0, 360, 160) { .Some(v) => v, .None => { return 22; } };
+  script: Script = { .clicks = { "+", "+", "-", "" }, .count = 3, .expect = "1" };
+  r := run<hello.Counter, hello.Message>(a, p, &mut s, &script, check);
+  p.closeWindow(id);
+  return r;
+}
+
+pub fn treeWindow(a: AllocRef, p: &mut window.X11Platform, check: bool) -> i32 {
+  id := match p.openWindow(fixed("Tree counter", 400, 250)) { .Ok(i) => i, .Err(_) => { return 21; } };
+  s := match mount<tree.Tree, tree.Message>(a, tree.make(a), tree.program(), tree.window, id, 0, 400, 250) { .Some(v) => v, .None => { return 22; } };
+  script: Script = { .clicks = { "Click me", "Clicked once", "", "" }, .count = 2, .expect = "Clicked again" };
+  r := run<tree.Tree, tree.Message>(a, p, &mut s, &script, check);
+  p.closeWindow(id);
+  return r;
+}
+
+
+// Search: the window polls the job between events, so its progress shows
+// while the platform is idle.
+pub fn searchWindow(a: AllocRef, p: &mut window.X11Platform, check: bool) -> i32 {
+  sys := SystemAllocator.new();
+  sync := sys.syncAllocRef();
+  job := match Job.make(sync) { .Ok(j) => j, .Err(_) => { return 20; } };
+  id := match p.openWindow(fixed("Search", 420, 170)) { .Ok(i) => i, .Err(_) => { return 21; } };
+  s := match mount<search.Search, search.Message>(a, search.make(a), search.program(), search.ui, id, 0, 420, 170) { .Some(v) => v, .None => { return 22; } };
+  out := match Shown.make(a) { .Some(v) => v, .None => { return 70; } };
+  // Start, cancel, start again, then wait for the answer.
+  step: usize = 0;
+  result: i32 = 0;
+  p.requestFrame(id);
+  while (true) {
+    seen := job.told;
+    if (!serve(a, sync, &mut s, &mut job)) { result = 75; break; }
+    if (job.told != seen || !job.running() && s.host.driver.dirty) p.requestFrame(id);
+    input := match p.nextEvent() {
+      .Some(e) => e, .None => {
+        sleepMs(5);
+        continue;
+      }
+    };
+    if (uiHost.windowId(&input) != id) continue;
+    turn := match s.step(&input) { .Some(t) => t, .None => { result = 71; break; } };
+    if (turn.close) { result = check ? 72 : 0; break; }
+    if (turn.redraw || turn.messages != 0) p.requestFrame(id);
+    if (!turn.frame) continue;
+    if (!show<search.Search, search.Message>(a, p, &mut s, &mut out, check)) { result = 73; break; }
+    if (!check) continue;
+    // Start and cancel in one go, as the job may finish within a frame.
+    if (step == 0) {
+      if (!s.click("Count them") || !serve(a, sync, &mut s, &mut job) || !s.click("Cancel") || !serve(a, sync, &mut s, &mut job) || job.running()) { result = 74; break; }
+      step++;
+      p.requestFrame(id);
+    } else if (step == 1) {
+      if (!s.click("Count them")) { result = 74; break; }
+      step++;
+      p.requestFrame(id);
+    } else if (shows<search.Search, search.Message>(&s, "348513")) break;
+  }
+  job.cancel();
+  p.closeWindow(id);
+  return result;
+}
+
+// Swatches: the model declares a second window, the preview, which gets
+// a scene of its own that follows the chosen color.
+pub fn swatchesWindow(a: AllocRef, p: &mut window.X11Platform, check: bool) -> i32 {
+  id := match p.openWindow(fixed("Swatches", 320, 180)) { .Ok(i) => i, .Err(_) => { return 21; } };
+  initial: swatches.Swatches = {};
+  s := match mount<swatches.Swatches, swatches.Message>(a, initial, swatches.program(), swatches.ui, id, 0, 320, 180) { .Some(v) => v, .None => { return 22; } };
+  out := match Shown.make(a) { .Some(v) => v, .None => { return 70; } };
+  second := match Shown.make(a) { .Some(v) => v, .None => { return 70; } };
+  preview := Option<Scene<swatches.Swatches, swatches.Message>>.None;
+  popup: u32 = 0;
+  shown: usize = 0;
+  step: usize = 0;
+  result: i32 = 0;
+  p.requestFrame(id);
+  while (true) {
+    m := *s.host.driver.runtime.model();
+    // Open or close the preview as the model says, and keep its color.
+    if (m.previewing && popup == 0) {
+      popup = match p.openWindow(fixed(swatches.PREVIEW_TITLE, 240, 240)) { .Ok(i) => i, .Err(_) => { result = 62; break; } };
+      copy: swatches.Swatches = { .chosen = m.chosen, .previewing = true };
+      preview = mount<swatches.Swatches, swatches.Message>(a, copy, swatches.program(), swatches.preview, popup, 1, 240, 240);
+      shown = m.chosen;
+      p.requestFrame(popup);
+    } else if (!m.previewing && popup != 0) {
+      p.closeWindow(popup);
+      popup = 0;
+      preview = .None;
+    }
+    if let .Some(v) = &mut preview {
+      if (shown != m.chosen) {
+        shown = m.chosen;
+        if (!v.send(swatches.Message.ClickedSwatch(shown))) { result = 63; break; }
+        p.requestFrame(popup);
+      }
+    }
+    input := match p.nextEvent() {
+      .Some(e) => e, .None => {
+        sleepMs(5);
+        continue;
+      }
+    };
+    target := uiHost.windowId(&input);
+    if (popup != 0 && target == popup) {
+      if let .CloseRequested(_) = &input {
+        if (!s.send(swatches.Message.RequestedClosePreview)) { result = 64; break; }
+        p.requestFrame(id);
+        continue;
+      }
+      if let .Some(v) = &mut preview {
+        turn := match v.step(&input) { .Some(t) => t, .None => { result = 71; break; } };
+        if (turn.redraw) p.requestFrame(popup);
+        if (turn.frame && !show<swatches.Swatches, swatches.Message>(a, p, v, &mut second, check)) { result = 73; break; }
+      }
+      continue;
+    }
+    if (target != id) continue;
+    turn := match s.step(&input) { .Some(t) => t, .None => { result = 71; break; } };
+    if (turn.close) { result = check ? 72 : 0; break; }
+    if (turn.redraw || turn.messages != 0) p.requestFrame(id);
+    if (!turn.frame) continue;
+    // Without a window manager the preview opens over this window, so
+    // only an unobscured window is read back.
+    if (!show<swatches.Swatches, swatches.Message>(a, p, &mut s, &mut out, check && popup == 0)) { result = 73; break; }
+    if (!check) continue;
+    // Open the preview, pick the third color, then close the preview from
+    // its own window once it shows that color.
+    if (step == 0 && !s.click("Open preview")) { result = 74; break; }
+    if (step == 1) {
+      if (!s.send(swatches.Message.ClickedSwatch(2))) { result = 74; break; }
+    }
+    if (step == 2 && popup != 0) { _ := p.requestClose(popup); }
+    if (step == 3) {
+      after := *s.host.driver.runtime.model();
+      if (!after.previewing && after.chosen == 2) break;
+      continue;
+    }
+    step++;
+    p.requestFrame(id);
+  }
+  if (popup != 0) p.closeWindow(popup);
+  p.closeWindow(id);
+  return result;
+}
+
+// Album: photos and icons come from ../assets/ as the view asks for them.
+// The check opens the first photo, likes it, lists liked photos only,
+// then searches.
+pub fn albumWindow(a: AllocRef, p: &mut window.X11Platform, check: bool) -> i32 {
+  id := match p.openWindow(fixed("Album", 640, 420)) { .Ok(i) => i, .Err(_) => { return 21; } };
+  s := match mount<album.Album, album.Message>(a, album.make(a), album.program(), album.ui, id, 0, 640, 420) { .Some(v) => v, .None => { return 22; } };
+  out := match Shown.make(a) { .Some(v) => v, .None => { return 70; } };
+  step: usize = 0;
+  result: i32 = 0;
+  p.requestFrame(id);
+  while (true) {
+    input := match p.nextEvent() {
+      .Some(e) => e, .None => {
+        sleepMs(5);
+        continue;
+      }
+    };
+    if (uiHost.windowId(&input) != id) continue;
+    turn := match s.step(&input) { .Some(t) => t, .None => { result = 71; break; } };
+    if (!s.serve(a, "../assets/")) { result = 76; break; }
+    if (turn.close) { result = check ? 72 : 0; break; }
+    if (turn.redraw || turn.messages != 0) p.requestFrame(id);
+    if (!turn.frame) continue;
+    if (!show<album.Album, album.Message>(a, p, &mut s, &mut out, check)) { result = 73; break; }
+    if (!check) continue;
+    m := s.host.driver.runtime.model();
+    open := m.open;
+    likes := album.likes(m);
+    shown := album.shown(m);
+    moonrise := album.listed(m, 2);
+    ok := true;
+    if (step == 0) ok = s.host.driver.ui.pictureCount() == 12 && s.click("Dusk");
+    else if (step == 1) ok = open == 0 && s.click("Like");
+    else if (step == 2) ok = likes == 3 && s.send(album.Message.ClickedLikedOnly);
+    else if (step == 3) ok = shown == 3 && s.send(album.Message.ClickedLikedOnly) && s.clickField() && s.typeText(a, "MO");
+    else { ok = shown == 1 && moonrise; if (ok) break; }
+    if (!ok) { result = 40 + @cast<i32>(step); break; }
+    step++;
+    p.requestFrame(id);
+  }
+  p.closeWindow(id);
+  return result;
+}
