@@ -9,6 +9,7 @@ import lexer { Lexer }
 import lookahead { simpleNextToken }
 import chars { byte }
 import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.text { eq }
 import scopes { ScopeInfo }
@@ -74,6 +75,9 @@ pub owned struct Parser<'a> {
   // of var and top-level functions skip the scope analysis for early errors.
   lexicals: bool,
   blocks: usize,
+  // Direct eval code may use the private names of the classes around the
+  // eval call: their names, each followed by a space.
+  outerPrivate: ByteBuf,
   allocator: AllocRef,
 }
 
@@ -95,6 +99,7 @@ impl<'a> Parser<'a> {
       .privateNames = Vec<Private>.new(a), .privateUses = Vec<Use>.new(a), .nodes = Vec<Node>.new(a),
       .roots = Vec<u32>.new(a), .values = Vec<Token>.new(a),
       .requests = Vec<Request>.new(a), .attributes = Vec<ModuleAttribute>.new(a), .awaits = Vec<u32>.new(a),
+      .outerPrivate = ByteBuf.new(a),
     };
     if (context.commonJSBody && !context.module) parser.frame.flags |= RETURN_OK;
     parser.frame.flags |= context.evalFlags & (SUPER_PROP | SUPER_CALL | NEW_TARGET | NO_ARGUMENTS);
@@ -330,6 +335,19 @@ fn arrowAfter(p: &mut Parser) -> Result<bool, SyntaxError> {
   return .Ok(answer.kind == tok.TOK_ARROW);
 }
 
+fn outerPrivate(p: &Parser, atom: u32) -> bool {
+  list := p.outerPrivate.asStr();
+  name := p.lexer.atomName(atom);
+  start: usize = 0;
+  while (start < list.len) {
+    end := start;
+    while (end < list.len && list[end] != 32) end++;
+    if (eq(list[start..end], name)) return true;
+    start = end + 1;
+  }
+  return false;
+}
+
 fn privateUse(p: &mut Parser) -> Result<u32, SyntaxError> {
   entry: Use = { p.token.atom, p.token.start };
   match p.privateUses.push(entry) { .Ok(_) => {}, .Err(_) => { return .Err(p.diagnostic(.Allocation)); }, };
@@ -365,7 +383,7 @@ fn atomExpression(p: &mut Parser, floor: i32, allowIn: bool) -> Result<u32, Synt
     return p.leaf(Kind.Literal);
   if (k == tok.TOK_THIS) return p.leaf(Kind.This);
   if (k == tok.TOK_PRIVATE_NAME) {
-    if (p.classes == 0 || p.lexer.peek(false) != tok.TOK_IN) return .Err(p.diagnostic(.InvalidPrivate));
+    if ((p.classes == 0 && p.outerPrivate.len() == 0) || p.lexer.peek(false) != tok.TOK_IN) return .Err(p.diagnostic(.InvalidPrivate));
     return privateUse(p);
   }
   if (k == tok.TOK_SUPER) {
@@ -494,7 +512,7 @@ fn expressionTail(p: &mut Parser, floor: i32, allowIn: bool, mark: usize, start:
       } else {
         if (!optional) try p.expect(46);
         if (p.token.kind == tok.TOK_PRIVATE_NAME) {
-          if (p.classes == 0 || current.kind == Kind.Super) return .Err(p.diagnostic(.InvalidPrivate));
+          if ((p.classes == 0 && p.outerPrivate.len() == 0) || current.kind == Kind.Super) return .Err(p.diagnostic(.InvalidPrivate));
           try privateUse(p);
         } else {
           if (!p.token.isIdentifierName()) return .Err(p.diagnostic(.Unexpected));
@@ -583,7 +601,9 @@ fn modifiers(p: &mut Parser) -> Result<u32, SyntaxError> {
     try p.advance();
   }
   if (try p.accept(42)) return .Ok(flags | ast.GENERATOR);
-  if (flags == 0 && (p.token.isPseudoKeyword(71) || p.token.isPseudoKeyword(72)) && modifierAfter(p, false)) {
+  // An accessor cannot be a generator: `get` before `*` is a field name.
+  if (flags == 0 && (p.token.isPseudoKeyword(71) || p.token.isPseudoKeyword(72)) && modifierAfter(p, false) &&
+      p.lexer.peek(false) != 42) {
     flags = p.token.atom == 71 ? ast.GETTER : ast.SETTER;
     try p.advance();
   }
@@ -664,12 +684,30 @@ fn binding(p: &mut Parser) -> Result<u32, SyntaxError> {
   return .Ok(id);
 }
 
-fn directive(p: &mut Parser) -> bool {
-  if (p.token.kind != tok.TOK_STRING) return false;
+// A legacy octal (\1, \01) or non-octal (\8, \9) escape in source text.
+fn legacyEscape(raw: str) -> bool {
+  i: usize = 0;
+  while (i + 1 < raw.len) {
+    if (raw[i] != 92) { i++; continue; }
+    c := raw[i+1];
+    if (c >= 49 && c <= 57) return true;
+    if (c == 48 && i + 2 < raw.len && raw[i+2] >= 48 && raw[i+2] <= 57) return true;
+    i += 2;
+  }
+  return false;
+}
+
+// A directive that turns on strict mode also rejects a legacy escape in
+// an earlier directive of the same prologue.
+fn directive(p: &mut Parser, legacy: &mut bool) -> Result<bool, SyntaxError> {
+  if (p.token.kind != tok.TOK_STRING) return .Ok(false);
   after := p.lexer.peek(true);
-  if (after != 0 && after != 59 && after != 10 && after != 125) return false;
-  if (!p.token.hasEscape && eq(p.lexer.raw(p.token), "use strict")) p.lexer.context.strict = true;
-  return true;
+  if (after != 0 && after != 59 && after != 10 && after != 125) return .Ok(false);
+  if (!p.token.hasEscape && eq(p.lexer.raw(p.token), "use strict")) {
+    if (*legacy) return .Err(p.diagnostic(.InvalidStrict));
+    p.lexer.context.strict = true;
+  } else if (p.token.end <= p.lexer.sourceBytes().len && legacyEscape(p.lexer.sourceBytes()[p.token.start..p.token.end])) *legacy = true;
+  return .Ok(true);
 }
 
 fn block(p: &mut Parser, body: bool, complex: bool) -> Result<u32, SyntaxError> {
@@ -678,11 +716,12 @@ fn block(p: &mut Parser, body: bool, complex: bool) -> Result<u32, SyntaxError> 
   start := p.token.start;
   try p.expect(123);
   prologue := body;
+  legacy := false;
   if (!body) p.blocks++;
   while (p.token.kind != 125) {
     if (p.token.kind == tok.TOK_EOF) return .Err(p.diagnostic(.Expected));
     if (prologue) {
-      prologue = directive(p);
+      prologue = try directive(p, &mut legacy);
       if (prologue && complex && !p.token.hasEscape && eq(p.lexer.raw(p.token), "use strict"))
         return .Err(p.diagnostic(.InvalidStrict));
     }
@@ -782,10 +821,18 @@ fn function(p: &mut Parser, mark: usize, start: usize, flags: u32, kind: Kind, a
   old := p.frame;
   outer := p.lexer.context;
   arrow := kind == Kind.Arrow;
+  nameAtom: u32 = 0;
   if (kind == Kind.Function) {
     try p.expect(tok.TOK_FUNCTION);
     if (try p.accept(42)) flags |= ast.GENERATOR;
-    if (p.token.kind == tok.TOK_IDENT) try p.identifier(true);
+    // A function expression's name is bound inside the function, so
+    // yield and await follow the function's own kind.
+    if ((flags & ast.DECLARATION) == 0)
+      p.setContext(outer.functionContext(outer.strict, (flags & ast.GENERATOR) != 0, (flags & ast.ASYNC) != 0, false, false));
+    if (p.token.kind == tok.TOK_IDENT) {
+      nameAtom = p.token.atom;
+      try p.identifier(true);
+    }
     else if ((flags & ast.DECLARATION) != 0 && (flags & ast.DEFAULT) == 0) return .Err(p.diagnostic(.Expected));
   }
   frame: Frame = { .flags = RETURN_OK | IN_PARAMETERS, .labels = p.labels.len() };
@@ -809,6 +856,8 @@ fn function(p: &mut Parser, mark: usize, start: usize, flags: u32, kind: Kind, a
   if (expressionBody) try expression(p, 2, allowIn);
   else try block(p, true, (flags & ast.COMPLEX_PARAMETERS) != 0);
   if (p.lexer.context.strict) flags |= ast.STRICT;
+  // A body that turns strict also restricts the function's own name.
+  if (p.lexer.context.strict && (nameAtom == 64 || nameAtom == 84)) return .Err(p.diagnostic(.Reserved));
   try validateParams(p, params, p.lexer.context.strict, kind != Kind.Function || (flags & ast.COMPLEX_PARAMETERS) != 0);
   p.frame = old;
   p.setContext(outer);
@@ -926,7 +975,7 @@ fn classBody(p: &mut Parser, flags: u32) -> Result<u32, SyntaxError> {
       if (p.privateNames.asSlice()[j].atom == used.atom) { found = true; break; }
     }
     if (found) continue;
-    if (p.classes == 1) return .Err(ast.diagnostic(p.lexer.sourceBytes(), used.start, .InvalidPrivate, tok.TOK_PRIVATE_NAME, 0));
+    if (p.classes == 1 && !outerPrivate(p, used.atom)) return .Err(ast.diagnostic(p.lexer.sourceBytes(), used.start, .InvalidPrivate, tok.TOK_PRIVATE_NAME, 0));
     p.privateUses.asMutSlice()[remaining++] = used;
   }
   p.privateUses.truncate(remaining);
@@ -1131,10 +1180,20 @@ fn tryStatement(p: &mut Parser) -> Result<u32, SyntaxError> {
   return p.finish(Kind.Try, mark, start, tok.TOK_TRY, 0, 0);
 }
 
+// A label is not an IdentifierReference, so `arguments` is allowed
+// where references to it are not (class fields and static blocks).
+fn labelIdentifier(p: &mut Parser) -> Result<u32, SyntaxError> {
+  flags := p.frame.flags;
+  p.frame.flags &= ~NO_ARGUMENTS;
+  result := p.identifier(false);
+  p.frame.flags = flags;
+  return result;
+}
+
 fn label(p: &mut Parser, mode: u32) -> Result<u32, SyntaxError> {
   mark := p.roots.len();
   t := p.token;
-  try p.identifier(false);
+  try labelIdentifier(p);
   try p.expect(58);
   for (i := p.frame.labels; i < p.labels.len(); i++) {
     if (p.labels.asSlice()[i].name == t.atom) {
@@ -1164,7 +1223,7 @@ fn transfer(p: &mut Parser) -> Result<u32, SyntaxError> {
       if (entry.name == p.token.atom && (!cont || entry.loop)) ok = true;
     }
     if (!ok) return .Err(p.diagnostic(.InvalidControl));
-    try p.identifier(false);
+    try labelIdentifier(p);
   } else if (p.frame.loops == 0 && (cont || p.frame.switches == 0)) return .Err(p.diagnostic(.InvalidControl));
   try p.semicolon();
   return p.finish(cont ? Kind.Continue : Kind.Break, mark, t.start, t.kind, 0, 0);
@@ -1457,8 +1516,9 @@ fn program(p: &mut Parser, hooks: &mut dyn ModuleAttributeHooks) -> Result<u32, 
   if (p.lexer.sourceBytes().len >= @cast<usize>(NO_NODE)) return .Err(p.diagnostic(.Allocation));
   try p.advance();
   prologue := true;
+  legacy := false;
   while (p.token.kind != tok.TOK_EOF) {
-    if (prologue) prologue = directive(p);
+    if (prologue) prologue = try directive(p, &mut legacy);
     k := p.token.kind;
     if (p.lexer.context.module && (k == tok.TOK_EXPORT ||
         (k == tok.TOK_IMPORT && p.lexer.peek(false) != 40 && p.lexer.peek(false) != 46))) {
@@ -1469,6 +1529,11 @@ fn program(p: &mut Parser, hooks: &mut dyn ModuleAttributeHooks) -> Result<u32, 
         return .Err(p.diagnostic(.Forbidden));
       try statement(p);
     }
+  }
+  // Private names used outside every class must be the eval caller's.
+  for (i: usize = 0; i < p.privateUses.len(); i++) {
+    used := p.privateUses.asSlice()[i];
+    if (!outerPrivate(p, used.atom)) return .Err(ast.diagnostic(p.lexer.sourceBytes(), used.start, .InvalidPrivate, tok.TOK_PRIVATE_NAME, 0));
   }
   p.previousEnd = p.token.end;
   flags := p.lexer.context.strict ? ast.STRICT : 0u32;
@@ -1515,6 +1580,14 @@ impl<'a> Parser<'a> {
       },
     };
   }
+}
+
+// Direct eval code, which may use the caller's private names.
+pub fn parseEval<'s>(a: AllocRef, source: str<'s>, context: LexicalContext, privateNames: str) -> Result<Parser<'s>, SyntaxError> {
+  parser := Parser.make(a, source, context);
+  match parser.outerPrivate.pushStr(privateNames) { .Ok(_) => {}, .Err(_) => { return .Err(parser.diagnostic(.Allocation)); }, };
+  try parser.parseProgram();
+  return .Ok(parser);
 }
 
 pub fn parse(a: AllocRef, source: str, context: LexicalContext) -> Result<Parser, SyntaxError> {
