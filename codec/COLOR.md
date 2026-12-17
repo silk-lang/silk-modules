@@ -73,7 +73,7 @@ Profile coverage matches Silk's [icc.silk](https://github.com/silk-lang/modules/
 
 | Input | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
 |---|---:|---:|---:|
-| JPEG, matrix profile | 16.355 | 9.934 | 12.148 |
-| PNG, matrix profile | 17.953 | 14.505 | 15.249 |
-| JPEG, CLUT profile | 51.227 | 31.559 | 44.006 |
-| PNG, CLUT profile | 53.162 | 44.323 | 46.906 |
+| JPEG, matrix profile | 19.719 | 11.983 | 13.543 |
+| PNG, matrix profile | 20.717 | 15.927 | 16.764 |
+| JPEG, CLUT profile | 59.371 | 37.030 | 37.693 |
+| PNG, CLUT profile | 62.024 | 38.934 | 40.392 |

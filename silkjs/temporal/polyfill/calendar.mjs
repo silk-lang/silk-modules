@@ -206,6 +206,12 @@ impl['iso8601'] = {
     let years = 0;
     let months = 0;
     if (largestUnit === 'year' || largestUnit === 'month') {
+      const native = NativeCalendar.isoUntil(
+        ES.ISODateToEpochDays(one.year, one.month, one.day),
+        ES.ISODateToEpochDays(two.year, two.month, two.day),
+        largestUnit === 'year' ? 0 : 1
+      );
+      if (native !== undefined) return { years: native[0], months: native[1], weeks: native[2], days: native[3] };
       // We can skip right to the neighbourhood of the correct number of years,
       // it'll be at least one less than two.year - one.year (unless it's zero)
       let candidateYears = two.year - one.year;

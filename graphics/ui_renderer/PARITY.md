@@ -6,14 +6,14 @@ This package follows Silk's `lib/graphics/modules/ui_renderer` (renderer, instan
 
 Both benchmarks draw the same two frames: the dense 1280 by 800 frame with 3,521 primitives, and the layered 2080 by 1440 frame with 50 isolated layers (151 primitives). Each number is the median over the timed frames, in milliseconds. `build` paints and finishes the scene on the CPU, `encode` packs, uploads and records the frame, and `frame` encodes, submits and waits for the GPU. Measured in a 4-core cloud container on lavapipe (software Vulkan).
 
-| Measure | Silk (speed) | Vel LLVM -O3 | Vel Direct -O3 |
-| --- | --- | --- | --- |
-| build | 2.84 to 3.00 | 1.80 to 2.19 | 3.42 to 3.63 |
-| encode | 0.289 to 0.318 | 0.270 to 0.276 | 0.350 to 0.383 |
-| layers-build | 0.095 to 0.106 | 0.080 to 0.086 | 0.100 to 0.115 |
-| layers-encode | 0.108 to 0.112 | 0.104 to 0.109 | 0.121 to 0.128 |
+| Measure | Silk (speed) | Vel LLVM -O3 | Ratio | Vel Direct -O3 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| build | 2.966 | 2.138 | 0.72 | 3.624 | 1.22 |
+| encode | 0.306 | 0.276 | 0.90 | 0.356 | 1.16 |
+| layers-build | 0.102 | 0.081 | 0.80 | 0.107 | 1.05 |
+| layers-encode | 0.113 | 0.099 | 0.87 | 0.125 | 1.10 |
 
-Three interleaved runs each on December 17, pinned to one CPU with `taskset -c 2` on a shared host (load about 0.2). GPU frame times are Lavapipe work that swings by 2x between runs for both compilers, so they are left out. Dense encoding is now level with or faster than Silk on LLVM (0.9 to 0.95 times) and about 1.2 times Silk on Direct (it was 1.15 to 1.2 times on LLVM and 1.45 to 1.5 times on Direct). Layered encoding is level with Silk on LLVM and within about 15 percent on Direct.
+Medians of seven interleaved runs each on December 17 2026, pinned to one CPU with `taskset -c 2` on a shared host (load about 0.9 to 1.0), with Vel release 716-c6d82654c2d9 from main 13190c2 and Silk 0.1.0-dev.119. GPU frame times are Lavapipe work and came out level for all three (dense frame 116.0, 116.8 and 114.4 ms; layered frame 170.7, 170.7 and 169.2 ms for Silk, Vel LLVM and Vel Direct). Dense encoding is 0.9 times Silk on LLVM and about 1.15 times on Direct. Layered encoding is faster than Silk on LLVM and within about 10 percent on Direct.
 
 The fourth pass changed packing. The dense fixture now adds its cards through the typed adders, as Silk's fixture does, so `Scene.finish` keeps Silk's per-kind lists, and the packing loop reads those compact records (`Scene.glyphs`, `quads`, `shadows`, `underlines`) instead of full `Primitive` records. It also writes each batch's records straight into the stream tails, one reservation and one command per batch, instead of zeroing a 56-word record and copying it. With `--cfg uirProfile` the pack phase of the dense frame went from 165 to 175 us to 86 to 93 us on LLVM and from 220 to 235 us to 145 to 175 us on Direct. Most of what remained was cache misses: the same pack takes about 30 us when repeated on a warm scene. A scene built only through `Scene.submit` keeps no per-kind lists and packs from the `Primitive` records with the same record writers; on that scene pack takes 155 to 160 us on LLVM and 245 to 250 us on Direct, about the same as before. The typed lists cost about 0.1 ms of `build` on LLVM, which is still well below Silk.
 
@@ -46,4 +46,4 @@ The renderer draws quads, shadows, underlines, glyphs, images and A8 paths from 
 1. `TextSettings.default()` is spelled `TextSettings.defaults()`, because `default` cannot be a function name in Vel.
 2. Non-sRGB gradient interpolation gives the same pixels by another route: `graphics/scene_gradients.vel` expands each stop pair into sRGB stops, where Silk keeps the stops and an interpolation field and builds a ramp per pair. The output matches; the stop buffers are larger here for non-sRGB gradients.
 3. Subpixel glyphs are handled as in Silk (atlas kinds monochrome, subpixel and polychrome, with subpixel and color tiles in RGBA textures). There is no separate subpixel correction step in Silk to port.
-4. Dense encoding is 1.45 to 1.5 times Silk on Direct and 1.15 to 1.2 times on LLVM (see above).
+4. Dense encoding is about 1.15 times Silk on Direct and 0.9 times on LLVM (see above).

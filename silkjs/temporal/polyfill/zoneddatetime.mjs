@@ -299,7 +299,7 @@ export class ZonedDateTime {
       const dateEnd = ES.AddDaysToISODate(dateStart, 1);
 
       const startNs = ES.GetStartOfDay(timeZone, dateStart);
-      assert(thisNs.geq(startNs), 'cannot produce an instant during a day that occurs before start-of-day instant');
+      assert(thisNs >= startNs, 'cannot produce an instant during a day that occurs before start-of-day instant');
 
       const endNs = ES.GetStartOfDay(timeZone, dateEnd);
       // Handle the case where a transition starts after midnight and falls back
@@ -308,9 +308,9 @@ export class ZonedDateTime {
       // thisNs is inside the second piece of the first calendar day, it can be
       // outside of the box defined by start-of-day and end-of-day.
       // https://github.com/tc39/proposal-temporal/issues/3312
-      if (thisNs.geq(endNs)) thisNs = endNs.minus(bigInt.one);
+      if (thisNs >= endNs) thisNs = endNs - 1n;
 
-      const dayLengthNs = endNs.subtract(startNs);
+      const dayLengthNs = endNs - startNs;
       const dayProgressNs = TimeDuration.fromEpochNsDiff(startNs, thisNs);
       const roundedDayNs = dayProgressNs.round(dayLengthNs, roundingMode);
       epochNanoseconds = roundedDayNs.addToEpochNs(startNs);
@@ -344,7 +344,7 @@ export class ZonedDateTime {
     other = ES.ToTemporalZonedDateTime(other);
     const one = GetSlot(this, EPOCHNANOSECONDS);
     const two = GetSlot(other, EPOCHNANOSECONDS);
-    if (!bigInt(one).equals(two)) return false;
+    if (one !== two) return false;
     if (!ES.TimeZoneEquals(GetSlot(this, TIME_ZONE), GetSlot(other, TIME_ZONE))) return false;
     return ES.CalendarEquals(GetSlot(this, CALENDAR), GetSlot(other, CALENDAR));
   }
@@ -488,8 +488,8 @@ export class ZonedDateTime {
     two = ES.ToTemporalZonedDateTime(two);
     const ns1 = GetSlot(one, EPOCHNANOSECONDS);
     const ns2 = GetSlot(two, EPOCHNANOSECONDS);
-    if (bigInt(ns1).lesser(ns2)) return -1;
-    if (bigInt(ns1).greater(ns2)) return 1;
+    if (ns1 < ns2) return -1;
+    if (ns1 > ns2) return 1;
     return 0;
   }
 }

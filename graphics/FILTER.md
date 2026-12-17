@@ -45,34 +45,34 @@ sh graphics/filter_compare.sh ../modules [CPU] [RUNS]
 It builds Silk's filter bench and the case program with both Silk backends,
 builds the Vel versions with both Vel backends, checks that all nine bench
 images and all 157 case outputs match Silk's LLVM bytes, and prints a timing
-table. With Silk 0.1.0-dev.119 and Vel 687 every output matched on both
-backends.
+table. With Silk 0.1.0-dev.119 and Vel 716-c6d82654c2d9 every output
+matched on both backends.
 
 ## Performance
 
 Median milliseconds per 512 x 512 frame from
 [filter_bench.vel](filter_bench.vel), a port of Silk's filter bench, over
 seven interleaved launches pinned to one CPU of a shared Linux x86-64 VM on
-December 17 2026. Other builds were running on the host and lifted every
-time, Silk's included, so compare within a run and treat differences under
-about 5 percent as noise. Silk was built from modules f87d615 with
-0.1.0-dev.119 and `--release`; Vel with release 687 at `-O3`.
+December 17 2026 (load average about 0.1 to 0.5). Compare within a run and
+treat differences under about 5 percent as noise. Silk was built from modules
+f87d615 with 0.1.0-dev.119 and `--release`; Vel with release 716-c6d82654c2d9
+at `-O3`, from main 13190c2.
 
 | Workload | Silk LLVM | Vel LLVM | Silk direct | Vel direct |
 |---|---:|---:|---:|---:|
-| blur4 | 5.662 | 4.169 | 42.674 | 5.581 |
-| blur16 | 5.342 | 5.216 | 40.990 | 4.646 |
-| saturate | 2.041 | 0.973 | 5.044 | 1.586 |
-| dilate3 | 0.538 | 0.402 | 13.671 | 2.876 |
-| gamma | 2.558 | 1.277 | 3.170 | 1.620 |
-| sharpen | 12.392 | 8.339 | 34.184 | 11.359 |
-| turbulence | 23.311 | 23.258 | 54.286 | 36.425 |
-| lighting | 5.698 | 5.933 | 15.032 | 7.645 |
-| displace | 2.054 | 1.092 | 3.056 | 1.180 |
+| blur4 | 5.254 | 4.682 | 39.980 | 5.066 |
+| blur16 | 5.372 | 4.560 | 36.592 | 5.190 |
+| saturate | 2.296 | 0.957 | 4.980 | 1.359 |
+| dilate3 | 0.592 | 0.367 | 13.270 | 2.889 |
+| gamma | 2.551 | 1.393 | 3.010 | 1.456 |
+| sharpen | 12.368 | 7.994 | 33.223 | 9.760 |
+| turbulence | 22.359 | 22.851 | 50.912 | 32.724 |
+| lighting | 5.576 | 4.709 | 14.149 | 5.869 |
+| displace | 1.919 | 1.073 | 3.025 | 0.947 |
 
-Vel LLVM is faster than Silk LLVM on seven workloads and level on blur16 and
-turbulence; lighting is within the noise. Vel's direct backend is faster than
-Silk's on every row.
+Vel LLVM is faster than Silk LLVM on eight workloads and level on turbulence
+(2 percent, within the noise). Vel's direct backend is faster than Silk's on
+every row.
 
 The blur follows Silk's structure. Rows are copied into a byte buffer padded
 with transparent pixels and slid over one pixel (four lanes) per step; columns
