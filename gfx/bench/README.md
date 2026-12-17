@@ -36,9 +36,8 @@ of 1e-4.
 | shader-wgsl | 20,000 WGSL emissions of the Fresnel shader graph |
 | extrude-text | 200 extrusions of "Silk Vel 3D" in the embedded Noto Sans subset |
 
-`extrude-text` compares within 50 percent only. The Vel caps are
-triangulated in horizontal strips, so each mesh has 2,900 triangles where
-Silk's ear clipping makes 1,732. See the [extrusion notes](../engine/README.md#text-and-svg-geometry).
+Both sides of `extrude-text` use Silk's default curve tolerance of 0.35 em
+and must produce the same triangle count, 1,732 per mesh.
 
 ## Results
 
@@ -57,11 +56,14 @@ differences under about 10 percent as noise.
 | bvh-build | 249.61 | 19.23 | 0.08 |
 | bvh-cast | 9.39 | 9.57 | 1.02 |
 | shader-wgsl | 41.77 | 13.35 | 0.32 |
-| extrude-text | 16.96 | 20.44 | 1.21 |
+| extrude-text | 16.99 | 15.83 | 0.93 |
 
 The Silk `matrices` time moved between 95 and 146 ms across two builds of
 the same reference source. Vel measured about 100 ms in both.
-`extrude-text` is 0.72 of Silk's time per triangle.
+`extrude-text` was 1.21 with the earlier horizontal strip caps (2,900
+triangles per mesh). It now uses Silk's ear clipping and flattening, and
+the row above comes from a later run on Vel release 690 at a load average of
+about 5.
 
 Before these numbers, `matrices` took 1.47 times Silk's CPU time,
 `scene-update` 1.32 and `bvh-cast` 1.22. The causes were:
@@ -77,3 +79,48 @@ Before these numbers, `matrices` took 1.47 times Silk's CPU time,
   Silk's single precision weights.
 - Ray box tests divided twice per axis. A ray now reuses one reciprocal
   direction, and the triangle test one reciprocal determinant, as in Silk.
+
+## glTF load and seek
+
+[gltf](gltf) compares loading and skinned seeking on a GPU device, since
+Silk's loader uploads every mesh and image to a `ResourceStore` and its mixer
+uploads the deformed vertices after each seek. The Vel program does the same
+uploads through `gfx_render` with Silk's twelve float vertex layout.
+[gltf/reference/main.silk](gltf/reference/main.silk) is the Silk side and
+[gltf/main.vel](gltf/main.vel) the Vel side. Two assets are used: the
+skinned tower GLB both libraries build in memory (about 0.2 MB), and a
+generated 160 by 160 ribbon (25,600 vertices, about 2 MB) with three
+skinned joints, linear and step channels and two morph targets, written by
+[gltf/make_ribbon.py](gltf/make_ribbon.py).
+
+| Name | Work |
+|---|---|
+| gltf-load-tower | 400 loads of the tower, each into a fresh store with uploads |
+| gltf-load-ribbon | 12 loads of the ribbon |
+| gltf-seek-tower | 4,000 seeks of the tower clip with vertex uploads |
+| gltf-seek-ribbon | 120 seeks of the ribbon clip with vertex uploads |
+
+Load checksums hash instance, vertex and index counts. Seek checksums hold
+the mean deformed position of the first mesh and match Silk within 1e-4
+(they match bit for bit on this machine). The reference builder also writes
+the ribbon to `gltf/fixtures`, which the Vel program reads. From `gltf`:
+
+```sh
+python3 build-reference.py ../../../../modules
+vel build --backend=llvm -O3 -flto
+VK_DRIVER_FILES=/opt/lavapipe/lvp_icd.json taskset -c 2 python3 compare.py
+```
+
+Any Vulkan driver works. Both sides go through Dawn, so the driver cost is
+shared. Results on lavapipe (Mesa software Vulkan), same machine and
+compilers as above, Vel release 690, load average about 0.5, eight
+interleaved runs, medians in milliseconds:
+
+| Workload | Silk CPU | Vel CPU | Vel/Silk |
+|---|---:|---:|---:|
+| gltf-load-tower | 18.33 | 11.91 | 0.65 |
+| gltf-load-ribbon | 83.61 | 45.99 | 0.55 |
+| gltf-seek-tower | 12.67 | 5.16 | 0.41 |
+| gltf-seek-ribbon | 248.94 | 79.41 | 0.32 |
+
+Wall times are within 0.1 ms of CPU times on every row.

@@ -1,0 +1,178 @@
+// Stage timer with the protocol of lib/svg/modules/bench/src/main.silk, so
+// that bench_compare.py can run both renderers on the same files.
+//   svg-bench prepare MANIFEST CACHE [--fetch]
+//   svg-bench parse|render|end-to-end FILE ITERATIONS WARMUP
+// end-to-end runs the CLI pipeline: XML, conditional processing, styles,
+// sizing, resources and rasterization into a fresh zeroed pixmap. File
+// reading, PNG encoding and the checksum are outside the timed interval.
+// parse means parse and record. render replays one retained display list.
+import svg
+import svg.render_harness.options as options { Parsed }
+import svg.render_harness.host
+import svg.render_harness.sizing { sizingWithBox, Size }
+import svg.view_selection { select }
+import svg.view_fragment { Limits }
+import svg.xml_compatibility { Document, svgSourceForLanguages }
+import svg.display { DisplayList }
+import svg.bench_workloads { prepare }
+import svg.bench_runner { Native }
+import fonts.parse { Font }
+import std.fs
+import std.env
+import std.io
+import std.json { JsonDoc }
+import std.collections { Vec, ByteBuf }
+import std.text { eq, parseU64 }
+import std.time { Instant }
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator }
+
+struct Sample { ns: u64, checksum: u64, width: usize, height: usize }
+owned struct Frame { text: ByteBuf, size: Size }
+
+fn checksum(pixels: &[u32]) -> u64 {
+  hash: u64 = 14695981039346656037u64;
+  for (i: usize = 0; i < pixels.len; i++) {
+    p := pixels[i];
+    hash = (hash ^ @cast<u64>(p >> 24)) * 1099511628211u64;
+    hash = (hash ^ @cast<u64>((p >> 16) & 255)) * 1099511628211u64;
+    hash = (hash ^ @cast<u64>((p >> 8) & 255)) * 1099511628211u64;
+    hash = (hash ^ @cast<u64>(p & 255)) * 1099511628211u64;
+  }
+  return hash;
+}
+
+// The steps of the CLI harness before rasterization.
+fn resolve(a: AllocRef, args: &[str], opts: &Parsed, source: str) -> Option<Frame> {
+  doc := match Document.parse(a,source) { .Ok(v) => v, .Err(_) => { return .None; } };
+  languages: [1]str = {};
+  normalized := match svgSourceForLanguages(a,&doc.tree,languages[..0]) { .Ok(v) => v, .Err(_) => { return .None; } };
+  tags := Vec<svg.Tag>.new(a);
+  if (!svg.parse(normalized.asStr(),&mut tags)) return .None;
+  selected := match select(a,tags.asSlice(),"",Limits.defaults()) { .Ok(v) => v, .Err(_) => { return .None; } };
+  size := match sizingWithBox(tags.asSlice(),opts,selected.box) { .Some(v) => v, .None => { return .None; } };
+  store := svg.AssetStore.make(a);
+  if (!host.collect(a,args,opts,tags.asSlice(),&mut store)) return .None;
+  resolved := match store.resolve(a,normalized.asStr()) { .Ok(v) => v, .Err(_) => { return .None; } };
+  return .Some({resolved,size});
+}
+
+fn iteration(a: AllocRef, mode: str, args: &[str], opts: &Parsed, source: str, retained: &DisplayList) -> Option<Sample> {
+  faces: [1]Font = {};
+  start := Instant.now();
+  if (eq(mode,"render")) {
+    pixels := match Vec<u32>.zeroed(a,retained.width*retained.height) { .Ok(v) => v, .Err(_) => { return .None; } };
+    if (!retained.execute(pixels.asMutSlice())) return .None;
+    ns := start.elapsed().asNs();
+    return .Some({ns,checksum(pixels.asSlice()),retained.width,retained.height});
+  }
+  frame := match resolve(a,args,opts,source) { .Some(v) => v, .None => { return .None; } };
+  w := frame.size.width;
+  h := frame.size.height;
+  if (eq(mode,"parse")) {
+    list := match svg.recordAtSize(a,frame.text.asStr(),w,h,faces[..0],frame.size.cssWidth,frame.size.cssHeight) {
+      .Some(v) => v, .None => { return .None; },
+    };
+    ns := start.elapsed().asNs();
+    pixels := match Vec<u32>.zeroed(a,w*h) { .Ok(v) => v, .Err(_) => { return .None; } };
+    if (!list.execute(pixels.asMutSlice())) return .None;
+    return .Some({ns,checksum(pixels.asSlice()),w,h});
+  }
+  pixels := match Vec<u32>.zeroed(a,w*h) { .Ok(v) => v, .Err(_) => { return .None; } };
+  if (!svg.renderView(a,frame.text.asStr(),w,h,pixels.asMutSlice(),faces[..0],
+      frame.size.cssWidth,frame.size.cssHeight,"")) return .None;
+  ns := start.elapsed().asNs();
+  return .Some({ns,checksum(pixels.asSlice()),w,h});
+}
+
+fn field(out: &mut ByteBuf, key: str, value: u64, quoted: bool) {
+  _ := out.pushStr(",\"");
+  _ := out.pushStr(key);
+  _ := out.pushStr(quoted ? "\":\"" : "\":");
+  _ := out.pushU64(value);
+  if (quoted) { _ := out.push('"'); }
+}
+
+fn measure(a: AllocRef, args: &[str]) -> i32 {
+  mode := args[0];
+  iterations := match parseU64(args[2]) { .Some(v) => v, .None => 0 };
+  warmup := match parseU64(args[3]) { .Some(v) => v, .None => 100001 };
+  if (iterations == 0 || iterations > 100000 || warmup > 10000) return 2;
+  harness: [3]str = {args[1],"-o","unused.png"};
+  opts := match options.parse(harness[..]) { .Ok(v) => v, .Err(_) => { return 2; } };
+  raw := match fs.readFile(a,args[1]) { .Ok(v) => v, .Err(_) => { return 1; } };
+  source := raw.asStr();
+  faces: [1]Font = {};
+  // Setup is outside all samples. render reuses this display list. The
+  // other modes do not record here, so they also measure documents that
+  // the recorder rejects.
+  retained := DisplayList.make(a,1,1);
+  if (eq(mode,"render")) {
+    frame := match resolve(a,harness[..],&opts,source) { .Some(v) => v, .None => { return 1; } };
+    retained = match svg.recordAtSize(a,frame.text.asStr(),frame.size.width,frame.size.height,faces[..0],
+        frame.size.cssWidth,frame.size.cssHeight) { .Some(v) => v, .None => { return 1; } };
+  }
+  elapsed: u64 = 0;
+  hash: u64 = 0;
+  consumed: u64 = 0;
+  width: usize = 0;
+  height: usize = 0;
+  for (i: u64 = 0; i < warmup+iterations; i++) {
+    s := match iteration(a,mode,harness[..],&opts,source,&retained) { .Some(v) => v, .None => { return 1; } };
+    consumed += s.checksum;
+    if (i >= warmup) {
+      elapsed += s.ns;
+      hash = s.checksum;
+      width = s.width;
+      height = s.height;
+    }
+  }
+  out := ByteBuf.new(a);
+  _ := out.pushStr("{\"protocol\":1");
+  field(&mut out,"iterations",iterations,false);
+  field(&mut out,"warmup",warmup,false);
+  field(&mut out,"elapsed_ns",elapsed,false);
+  field(&mut out,"checksum",hash,true);
+  field(&mut out,"consumed",consumed,true);
+  field(&mut out,"width",width,false);
+  field(&mut out,"height",height,false);
+  _ := out.pushStr("}");
+  io.println(out.asStr());
+  return 0;
+}
+
+fn workloads(a: AllocRef, args: &[str]) -> i32 {
+  text := match fs.readFile(a,args[1]) { .Ok(v) => v, .Err(_) => { return 1; } };
+  manifest := match JsonDoc.parse(a,text.asStr()) { .Ok(v) => v, .Err(_) => { return 1; } };
+  fetch := args.len == 4;
+  // Without --fetch the downloaded tiger asset is skipped unless cached.
+  names: [11]str = {"iconset","largemap","mixedcurves","stylesheets","instances","paintservers",
+    "compositing","clipping","masking","filters","tiger"};
+  runner: Native = {};
+  cached := match fs.joinPath(a,args[2],"tiger/tiger.svg") { .Ok(v) => fs.exists(a,v.asStr()), .Err(_) => false };
+  list := match prepare(a,&manifest,args[2],fetch,names[..(fetch || cached ? 11 : 10)],&mut runner) {
+    .Ok(v) => v, .Err(_) => { return 1; },
+  };
+  for (i: usize = 0; i < list.len(); i++) {
+    work := &list.asSlice()[i];
+    for (k: usize = 0; k < work.files.len(); k++) {
+      line := ByteBuf.new(a);
+      _ := line.pushStr(work.name.asStr());
+      _ := line.push(' ');
+      _ := line.pushStr(work.files.asSlice()[k].asStr());
+      io.println(line.asStr());
+    }
+  }
+  return 0;
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  sys := makeSystemAllocator();
+  a := AllocRef.from(&mut sys);
+  raw := match env.argsFromMain(a,argc,argv) { .Ok(v) => v, .Err(_) => { return 1; } };
+  args := raw.asSlice()[1..];
+  if (args.len >= 3 && args.len <= 4 && eq(args[0],"prepare") && (args.len == 3 || eq(args[3],"--fetch"))) return workloads(a,args);
+  if (args.len == 4 && (eq(args[0],"parse") || eq(args[0],"render") || eq(args[0],"end-to-end"))) return measure(a,args);
+  io.eprintln("usage: svg-bench prepare MANIFEST CACHE [--fetch]\n       svg-bench parse|render|end-to-end FILE ITERATIONS WARMUP");
+  return 2;
+}

@@ -114,6 +114,17 @@ room for 296 meshes. The SK3D v1 packet limit stays at 256. A frame
 supports 24 point lights and eight combined text, SVG and path slots.
 Text uses one loaded face per host. Extruded SVG uses one material. The engine's shadow and post filters apply.
 
+The host renders with the engine's default Studio profile, the Silk frame
+pipeline, as upstream does. World planes and pixel layers are decoded from
+sRGB to linear light, tone mapped and encoded again, so a plane shows the
+ACES (or, with `withAgx`, AgX) mapping of its colour, not the raw bytes.
+The tests derive expected colours from that transform. Overlays blend after
+tone mapping and keep their bytes. The sky animates with the frame time.
+
+`View3d.customMesh(CustomMeshHandle.of(&mesh,generation))` draws a
+caller-owned indexed mesh through a geometry slot. Keep the mesh alive while
+a scene shows it and raise the generation after editing it in place.
+
 ## Desktop launcher
 
 Run `vel task graphics prepare` once on x86-64 Linux. With a Vulkan driver
@@ -132,6 +143,24 @@ Escape to quit. The X11 launcher presents CPU readbacks and reuses the
 last rendered frame when idle. `vel task graphics demo-smoke both` exercises
 all modes on private Xvfb displays, checks both frames against the window
 and verifies the spatial counter advances after a synthetic click.
+
+`Run3dSettings.withCheck(true)` turns `run3dWithProps` and `runHybrid`
+into a scripted check. After three presented frames a second Xlib
+connection sends a real button press and release to the middle of the
+3D viewport. The loop must receive both, the host must pick something
+under the press, three more frames must present and the window must
+close on request with no GPU resources left. The
+[window checks](window_checks/main.vel) run the hybrid studio, the
+kinetic poster and the viewer this way:
+
+```sh
+cd window_checks
+xvfb-run -a -s "-screen 0 1600x1000x24" vel run --backend=direct
+xvfb-run -a -s "-screen 0 1600x1000x24" vel run --backend=llvm -O3
+```
+
+A failure exits with 40 to 48, named in
+[window_check.vel](window_check.vel).
 
 ## Surface and shader layers
 
@@ -204,3 +233,42 @@ plane's pick coordinates. The host keeps rendering while a hosted root
 wants frames. See `SpatialUiScene` in the
 [typed examples](examples/api_examples.vel) and the phase 5 checks in
 [the tests](tests/phase5_tests.vel).
+
+`UiOverlaySpec.loom(width,height,factory)` and
+`UiText3dSpec.loom(width,height,factory)` host a component the same
+way. An overlay paints the root into its screen texture and takes pointer
+input before the scene under it, since overlays draw on top. A hosted
+text layer shapes every text node of the root in document order, one line
+per node (its value, else its label), at 70 percent of the tallest line
+box, capped so the lines share the layer height. Set the family with
+`UiText3dSpec.withFontFamily`. It defaults to sans-serif. When the
+device is lost, the host closes every hosted root, as Silk's
+`closeHostedOnDeviceLoss` does, and remounts them on the next scene.
+
+Silk hosted roots emit font, stylesheet, image and icon mutations and
+the bridge strips the four it cannot serve: declared and loaded font
+faces, font stylesheets and stylesheets loaded by URL. In the port a
+component declares its resources with
+`HostedUiFactory.withResources<State>(hook)`. The hook sees the model
+after each painted frame and lists every resource declared so far. The
+manager filters the new ones, keeps the rest and counts the stripped
+ones per root (`strippedWarningCount`) and per host
+(`totalStrippedWarnings`, which keeps the counts of closed roots). Each
+root has a `wakeToken`. `driveByWakeToken` and `driveBySurface` (by
+plane key) drive a single root, and the host drives the root under a
+plane right after pointer input reaches it.
+
+## Hybrid shells
+
+`HybridApp` pairs a 2D Loom shell (`Shell2d`) with an embedded typed
+scene (`Embed3d`). The shell names the viewport node. The scene fills
+its laid-out bounds, takes props from the shell model and sends its
+outputs back as shell messages. `Hybrid3dHarness` mounts both for
+tests, clicks by test id or by position and follows layout and scale
+changes. `mountWithSetup` runs a hook on the headless host before the
+first frame, as Silk's scheduler setup hook does, and
+`Test3dHarness.mountRun3dWithSetup` does the same for a single scene.
+`runHybrid` opens the window for a hybrid app. See
+`studioApp` in the [typed examples](examples/api_examples.vel),
+[HybridStudio](examples/hybrid_studio.vel) and the
+[KineticPoster](examples/poster3d.vel).

@@ -13,6 +13,7 @@ import css { Declaration, Registration, Entry, Metrics, Color }
 pub import silkui.style_pool { inheritedChange }
 import silkui.style_pool { Storage, modified }
 import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
 import std.text { findStr, startsWith }
 import css as css { MatchTrace, MatchContext, SheetProgram, SheetRule, Cascade, Element,
   Priority, Dependency, SubjectKey, PseudoTarget }
@@ -26,6 +27,7 @@ import std.text { eq as exact }
 import css.attributes { contains }
 import std.hash { splitmix64, hashStr }
 import std.text { eqIgnoreAsciiCase as eq }
+import std.collections.vec { Vec }
 
 pub struct Rule {
   source: SheetRule,
@@ -41,6 +43,31 @@ pub struct Rule {
   share: Sharing,
   gate: usize,
   general: bool,
+}
+
+pub struct RuleChecks {
+  states: Vec<u8>,
+}
+
+impl RuleChecks {
+  pub fn make(a: AllocRef) -> Self {
+    checks: RuleChecks = { Vec<u8>.new(a) };
+    return checks;
+  }
+
+  pub fn reset(self: &mut Self,rules: usize) -> Result<bool,AllocError> {
+    self.states.clear();
+    try self.states.pushRepeated(0u8,rules);
+    return .Ok(true);
+  }
+
+  fn get(self: &Self,rule: usize) -> u8 {
+    return rule<self.states.len() ? self.states.asSlice()[rule] : 0;
+  }
+
+  fn set(self: &mut Self,rule: usize,state: u8) {
+    if (rule<self.states.len()) self.states.asMutSlice()[rule]=state;
+  }
 }
 
 pub struct Plan<'a> {
@@ -62,7 +89,21 @@ pub struct Plan<'a> {
   // [armStart[i]..armStart[i+1]] for rule i, or none when unknown.
   arms: &'a [AncestorKeys],
   armStart: &'a [u32],
+  // Optional :has() results for this pass's tree, cleared by the owner.
+  pub hasMemo: *css.HasMemo,
+  // The owner reports each changed author attribute with mark(), so an
+  // ancestor's attribute need not restyle every selector-reading
+  // descendant through the lineage key.
+  pub marked: bool,
+  // Optional sorted attributeKey()s of the attribute probes, so a
+  // local key looks attribute names up instead of comparing each probe.
+  pub probeKeys: &'a [u64],
+  // Optional per-rule state, owned by the caller for this plan's rules:
+  // 0 unchecked, 1 matched once without error, 2 invalid selector.
+  pub checks: *RuleChecks,
 }
+
+pub fn ruleCount(plan: &Plan) -> usize { return plan.rules.len; }
 
 // What prepare computed, to rebuild a Plan over the same rule storage
 // without inspecting every selector again.
@@ -91,8 +132,9 @@ impl Plan {
 pub fn reuse<'a>(p: Prepared,rules: &'a [Rule],attrs: &'a [Dependency],order: &'a [u32],starts: &'a [u32],
     arms: &'a [AncestorKeys],armStart: &'a [u32]) -> Plan<'a> {
   mask: u64=p.buckets>2 ? @cast<u64>(p.buckets-3) : 0;
+  none: &[u64]={};
   return {p.lists,rules[..p.rules],attrs[..p.probes],p.lateral,p.watches,p.context,p.gated,p.general,
-    order[..p.indexed],starts[..p.buckets],mask,arms[..(p.armed==0 ? 0 : @cast<usize>(armStart[p.armed-1]))],armStart[..p.armed]};
+    order[..p.indexed],starts[..p.buckets],mask,arms[..(p.armed==0 ? 0 : @cast<usize>(armStart[p.armed-1]))],armStart[..p.armed],nullptr,false,none,nullptr};
 }
 
 const FNV: u64=0xcbf29ce484222325;
@@ -112,6 +154,9 @@ fn keyHash(kind: u8,text: str,fold: bool) -> u64 {
   }
   return h;
 }
+
+// The bucket key of an attribute name, as mark() expects it.
+pub fn attributeKey(name: str) -> u64 { return nonzero(keyHash(4,name,true)); }
 
 // The bucket hash of a subject key, or 0 when the rule must be tried on
 // every element.
@@ -133,25 +178,43 @@ fn subjectHash(k: SubjectKey) -> u64 {
 }
 
 // The number of buckets the rule goes in; NEVER when it cannot match.
-const NEVER: usize=3;
+const NEVER: usize=1000;
 
-fn ruleHashes(r: &Rule,out: &mut [2]u64) -> usize {
+const SPREAD: usize=16;
+
+// The buckets of a rule: its subject keys' hashes without repeats, 0
+// when some arm has no usable key, or NEVER when it cannot match. A
+// selector list whose arms name different subjects goes in each one's
+// bucket rather than the universal one.
+fn ruleHashes(r: &Rule,out: &mut [16]u64) -> usize {
   if (!r.pair && r.subject.kind==.Never) return NEVER;
   a:=subjectHash(r.subject);
-  if (!r.pair) {
-    if (a==0) return 0;
+  if (r.pair) {
+    b:=subjectHash(r.second);
+    if (a==0 || b==0) return 0;
     out[0]=a;
-    return 1;
+    out[1]=b;
+    return 2;
   }
-  b:=subjectHash(r.second);
-  if (a==0 || b==0) return 0;
-  out[0]=a;
-  out[1]=b;
-  return 2;
+  if (a!=0) { out[0]=a; return 1; }
+  keys: [32]SubjectKey={};
+  k:=match css.subjectKeys(r.source.name,keys[..]) { .Some(v)=>v,.None=>{ return 0; } };
+  n: usize=0;
+  for (i: usize=0;i<k;i++) {
+    if (keys[i].kind==.Never) continue;
+    h:=subjectHash(keys[i]);
+    if (h==0) return 0;
+    seen:=false;
+    for (j: usize=0;j<n;j++) if (out[j]==h) seen=true;
+    if (seen) continue;
+    if (n==SPREAD) return 0;
+    out[n++]=h;
+  }
+  return n==0 ? NEVER : n;
 }
 
 // Hashes the plan's rules by subject class, id or tag, so a cascade only
-// tries the rules that can match the element. order needs twice the rule
+// tries the rules that can match the element. order needs up to SPREAD entries per
 // count; starts needs a power of two plus two entries. Returns false and
 // leaves the plan unindexed when storage is too small.
 pub fn index<'a>(plan: &mut Plan<'a>,order: &'a mut [u32],starts: &'a mut [u32],
@@ -162,7 +225,7 @@ pub fn index<'a>(plan: &mut Plan<'a>,order: &'a mut [u32],starts: &'a mut [u32],
     at: usize=0;
     for (i: usize=0;i<n;i++) {
       armStart[i]=@cast<u32>(at);
-      got:=match css.collectArmAncestors(plan.rules[i].source.name,arms[at..]) { .Some(v)=>v,.None=>0 };
+      got:=match css.collectArmFilterKeys(plan.rules[i].source.name,arms[at..]) { .Some(v)=>v,.None=>0 };
       at+=got;
     }
     armStart[n]=@cast<u32>(at);
@@ -171,10 +234,10 @@ pub fn index<'a>(plan: &mut Plan<'a>,order: &'a mut [u32],starts: &'a mut [u32],
   }
   buckets: usize=64;
   while (buckets<n) buckets*=2;
-  if (starts.len<buckets+2 || order.len<n*2) return false;
+  if (starts.len<buckets+2) return false;
   for (b: usize=0;b<buckets+2;b++) starts[b]=0;
   mask:=@cast<u64>(buckets-1);
-  hashes: [2]u64={};
+  hashes: [16]u64={};
   // Count bucket b at starts[b+1]; the universal bucket is number buckets.
   for (i: usize=0;i<n;i++) {
     k:=ruleHashes(&plan.rules[i],&mut hashes);
@@ -183,6 +246,7 @@ pub fn index<'a>(plan: &mut Plan<'a>,order: &'a mut [u32],starts: &'a mut [u32],
     for (j: usize=0;j<k;j++) starts[@cast<usize>(hashes[j]&mask)+1]+=1;
   }
   for (b: usize=1;b<buckets+2;b++) starts[b]+=starts[b-1];
+  if (@cast<usize>(starts[buckets+1])>order.len) return false;
   // Fill with starts[b] as the cursor, which then ends at the next
   // bucket's start; shift back afterwards.
   for (i: usize=0;i<n;i++) {
@@ -302,6 +366,15 @@ fn declarations(body: Nodes,target: &mut Cascade,p: Priority,enabled: u64,index:
   return true;
 }
 
+fn probed(list: &[Dependency],d: &Dependency) -> bool {
+  for (i: usize=0;i<list.len;i++) {
+    p:=&list[i];
+    if (p.kind==d.kind && p.states==d.states && p.siblings==d.siblings && p.subject==d.subject &&
+        p.ancestors==d.ancestors && p.descendants==d.descendants && exact(p.name,d.name)) return true;
+  }
+  return false;
+}
+
 // Index rules after refreshing media and support conditions. For nested
 // selectors or insufficient workspace, use sheets.cascade.
 pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mut [Dependency]) -> Option<Plan<'a>> {
@@ -348,7 +421,9 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
       for (p: usize=0;p<n;p++) {
         d:=deps[p];
         if (d.siblings && !d.ancestors) lateral=true;
-        if (d.kind==.Attribute || (d.siblings && !d.subject && !d.ancestors)) {
+        // Keys only ask whether an input is read, so keep one probe per
+        // distinct dependency: real sheets repeat a few names many times.
+        if ((d.kind==.Attribute || (d.siblings && !d.subject && !d.ancestors)) && !probed(attrs[..count],&d)) {
           if (count==attrs.len) return .None;
           attrs[count++]=d;
         }
@@ -368,7 +443,8 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
   }
   none: &[u32]={};
   noArms: &[AncestorKeys]={};
-  return .Some({lists,rules[..used],attrs[..count],lateral,watched,context,gated,general,none,none,0,noArms,none});
+  noKeys: &[u64]={};
+  return .Some({lists,rules[..used],attrs[..count],lateral,watched,context,gated,general,none,none,0,noArms,none,nullptr,false,noKeys,nullptr});
 }
 
 pub struct Record {
@@ -418,6 +494,7 @@ pub struct Record {
 
 impl Record {
   pub fn matchedStates(self: &Self) -> u32 { return self.states; }
+  pub fn generation(self: &Self) -> u64 { return self.generation; }
   pub fn overflowed(self: &Self) -> bool { return self.trace.watchOverflow; }
   // The cascade named transitions or animations.
   pub fn timelines(self: &Self) -> bool { return self.timeline; }
@@ -426,14 +503,64 @@ impl Record {
 
 fn mix(k: u64,text: str) -> u64 { return splitmix64(k^hashStr(text).lo); }
 
-fn localKey(plan: &Plan,e: &Element,base: u64) -> u64 {
+fn sortedHas(list: &[u64],h: u64) -> bool {
+  lo: usize=0;
+  hi:=list.len;
+  while (lo<hi) {
+    mid:=(lo+hi)/2;
+    if (list[mid]==h) return true;
+    if (list[mid]<h) lo=mid+1; else hi=mid;
+  }
+  return false;
+}
+
+// The sorted attributeKey()s of plan's attribute probes, for probeKeys.
+// A probe name that cannot be decoded leaves out empty: compare probes.
+pub fn probeKeys(plan: &Plan,out: &mut Vec<u64>) -> Result<bool,AllocError> {
+  out.clear();
+  for (i: usize=0;i<plan.probes.len;i++) {
+    d:=&plan.probes[i];
+    if (d.kind!=.Attribute) continue;
+    h:=subjectHash({.kind=.Attribute,.text=d.name});
+    if (h==0) { out.clear(); return .Ok(false); }
+    try out.push(h);
+  }
+  x:=out.asMutSlice();
+  for (i: usize=1;i<x.len;i++) {
+    k:=x[i];
+    j:=i;
+    while (j>0 && x[j-1]>k) { x[j]=x[j-1]; j--; }
+    x[j]=k;
+  }
+  return .Ok(true);
+}
+
+// Attributes the element index derives from the tree, which no author
+// attribute mutation reports. They stay in the lineage key.
+fn derived(name: str) -> bool {
+  return eq(name,"dir") || eq(name,"lang") || eq(name,"role") || eq(name,"placeholder") ||
+    eq(name,"aria-disabled") || eq(name,"aria-readonly") || eq(name,"aria-hidden") || eq(name,"aria-expanded") ||
+    eq(name,"aria-checked") || eq(name,"aria-selected") || eq(name,"aria-required") || eq(name,"aria-label");
+}
+
+// The element's own selector inputs, and in kept the part descendants see
+// through the lineage key: everything unless the plan is marked.
+fn localKey(plan: &Plan,e: &Element,base: u64,kept: &mut u64) -> u64 {
   key:=base;
+  *kept=base;
   for (i: usize=0;i<e.attributes.len;i++) {
     a:=e.attributes[i];
-    if (eq(a.name,"dir")) key=mix(key,a.value);
+    if (eq(a.name,"dir")) { key=mix(key,a.value); *kept=mix(*kept,a.value); }
+    if (plan.probeKeys.len!=0) {
+      if (!sortedHas(plan.probeKeys,attributeKey(a.name))) continue;
+      key=mix(mix(key,a.name),a.value);
+      if (!plan.marked || derived(a.name)) *kept=mix(mix(*kept,a.name),a.value);
+      continue;
+    }
     for (j: usize=0;j<plan.probes.len;j++) {
       if (plan.probes[j].affectedBy(.Attribute,a.name,0)) {
         key=mix(mix(key,a.name),a.value);
+        if (!plan.marked || derived(a.name)) *kept=mix(mix(*kept,a.name),a.value);
         break;
       }
     }
@@ -488,9 +615,12 @@ fn member(plan: &Plan,r: &Record,empty: bool) -> u64 {
 
 fn descriptors(plan: &Plan,e: &Element,base: u64,r: &mut Record,generation: u64,parent: u32,ancestry: u64,
     above: u64,parentCount: usize,force: bool) {
-  key:=localKey(plan,e,base);
+  kept: u64=0;
+  key:=localKey(plan,e,base,&mut kept);
   empty:=false;
   states:=stateBits(e.states,&mut key,&mut empty);
+  if (plan.marked) { alsoEmpty:=false; _:=stateBits(e.states,&mut kept,&mut alsoEmpty); }
+  else kept=key;
   if (plan.lateral) r.lateral=lateralKey(plan,e,states,empty,generation);
   fresh:=generation!=r.generation || r.resolves==0;
   delta:=states^r.states;
@@ -521,7 +651,131 @@ fn descriptors(plan: &Plan,e: &Element,base: u64,r: &mut Record,generation: u64,
   r.places=splitmix64(above^@cast<u64>(e.index)^(@cast<u64>(parentCount)<<32));
   // Hover, active and focus-within are tracked explicitly through the
   // match trace, so unaffected descendants need no new style.
-  r.lineage=splitmix64(ancestry^key^(@cast<u64>(parent)<<32)^@cast<u64>(states&plan.watches&~19u32));
+  r.lineage=splitmix64(ancestry^kept^(@cast<u64>(parent)<<32)^@cast<u64>(states&plan.watches&~19u32));
+}
+
+// What a changed author attribute restyles, after upstream's invalidation
+// map (Blink's descendant invalidation sets): the element itself when own,
+// the descendants carrying one of keys (subject class, id or tag hashes),
+// its subtree, its parent's subtree, or everything. :has() anchors see
+// the change through the element's own key and the match trace.
+pub const REACH_NONE: u8=0;
+pub const REACH_DESCENDANTS: u8=1;
+pub const REACH_SUBTREE: u8=2;
+pub const REACH_SIBLINGS: u8=3;
+pub const REACH_ROOT: u8=4;
+
+pub struct Extent { pub reach: u8, pub own: bool, pub count: usize, pub keys: [8]u64 }
+
+impl Extent {
+  fn key(self: &mut Self,h: u64) {
+    if (self.reach>REACH_DESCENDANTS) return;
+    for (i: usize=0;i<self.count;i++) if (self.keys[i]==h) return;
+    if (self.count==8) { self.reach=REACH_SUBTREE; return; }
+    self.keys[self.count++]=h;
+    self.reach=REACH_DESCENDANTS;
+  }
+
+  pub fn with(self: &Self,other: &Extent) -> Extent {
+    out:=*self;
+    if (other.reach>out.reach) out.reach=other.reach;
+    out.own=out.own || other.own;
+    if (other.reach==REACH_DESCENDANTS) for (i: usize=0;i<other.count;i++) out.key(other.keys[i]);
+    return out;
+  }
+}
+
+pub struct AttrExtent { pub name: u64, pub extent: Extent }
+
+
+fn reachOf(d: &Dependency) -> Extent {
+  x: Extent={};
+  if (d.ancestors) {
+    if (d.subject) x.own=true;
+    else x.reach=d.siblings ? REACH_SIBLINGS : REACH_SUBTREE;
+    return x;
+  }
+  if (d.subject) { x.own=true; return x; }
+  if (d.siblings) { x.reach=REACH_SIBLINGS; return x; }
+  x.own=true;
+  k: SubjectKey={.kind=d.subjectKind,.text=d.subjectName};
+  h: u64=0;
+  if (d.subjectKind==.Class || d.subjectKind==.Id || d.subjectKind==.LocalName) h=subjectHash(k);
+  if (h==0) { x.reach=REACH_SUBTREE; return x; }
+  x.key(h);
+  return x;
+}
+
+// One extent per attribute name that a rule of plan reads.
+pub fn attributeExtents(plan: &Plan,out: &mut Vec<AttrExtent>) -> Result<bool,AllocError> {
+  out.clear();
+  deps: [64]Dependency={};
+  for (i: usize=0;i<plan.rules.len;i++) {
+    n:=match css.dependencies(plan.rules[i].source.name,deps[..]) { .Some(v)=>v,.None=>{ return .Ok(false); } };
+    for (j: usize=0;j<n;j++) {
+      d:=&deps[j];
+      if (d.kind!=.Attribute) continue;
+      name:=subjectHash({.kind=.Attribute,.text=d.name});
+      if (name==0) return .Ok(false);
+      x:=reachOf(d);
+      found:=false;
+      list:=out.asMutSlice();
+      for (k: usize=0;k<list.len;k++) {
+        if (list[k].name==name) { list[k].extent=list[k].extent.with(&x); found=true; break; }
+      }
+      if (!found) try out.push({name,x});
+    }
+  }
+  return .Ok(true);
+}
+
+pub struct Pending { pub node: u32, pub name: u64 }
+
+fn carries(e: &Element,x: &Extent) -> bool {
+  for (i: usize=0;i<x.count;i++) {
+    h:=x.keys[i];
+    if (e.tag.len!=0 && h==nonzero(keyHash(3,e.tag,true))) return true;
+    if (e.id.len!=0 && h==nonzero(keyHash(2,e.id,false))) return true;
+  }
+  c:=e.classes;
+  k: usize=0;
+  while (k<c.len) {
+    while (k<c.len && scan.space(c[k])) k++;
+    j:=k;
+    while (j<c.len && !scan.space(c[j])) j++;
+    if (j>k) {
+      h:=nonzero(keyHash(1,c[k..j],false));
+      for (i: usize=0;i<x.count;i++) if (x.keys[i]==h) return true;
+    }
+    k=j;
+  }
+  return false;
+}
+
+// Marks what the attribute changes in pending restyle beyond the changed
+// elements themselves. inside needs one entry per record.
+pub fn mark(index: &Index,records: &mut [Record],extents: &[AttrExtent],pending: &[Pending],inside: &mut [bool]) {
+  items:=index.items();
+  for (p: usize=0;p<pending.len;p++) {
+    x: Extent={};
+    for (k: usize=0;k<extents.len;k++) if (extents[k].name==pending[p].name) { x=extents[k].extent; break; }
+    if (x.reach==REACH_NONE) continue;
+    root:=pending[p].node;
+    // A new element's subtree is new as well, and its siblings see the
+    // insertion through their own keys.
+    if (root>=records.len || records[root].resolves==0 || records[root].generation!=index.generation(root)) continue;
+    if (x.reach==REACH_SIBLINGS) { up:=index.parent(root); if (up!=NONE) root=up; }
+    all:=x.reach!=REACH_DESCENDANTS;
+    for (i: usize=0;i<items.len;i++) {
+      id:=items[i].node;
+      if (id>=records.len || id>=inside.len) continue;
+      if (x.reach==REACH_ROOT) { records[id].dirty=true; continue; }
+      parent:=index.parent(@cast<u32>(id));
+      in:=parent!=NONE && @cast<usize>(parent)<inside.len && (parent==root || inside[parent]);
+      inside[id]=in;
+      if (in && (all || carries(&items[i],&x))) records[id].dirty=true;
+    }
+  }
 }
 
 // Compute local changes, propagate subtree changes bottom-up, then
@@ -705,7 +959,14 @@ pub fn cascadeTarget<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: 
     for (a: usize=0;a+1<path.len;a++) {
       up:=&path[a];
       if (up.tag.len!=0) filter.push(ancestorFilters.key(.Element,up.tag));
-      if (up.id.len!=0) filter.push(ancestorFilters.key(.Id,up.id));
+      if (up.id.len!=0) {
+        filter.push(ancestorFilters.key(.Id,up.id));
+        filter.push(ancestorFilters.key(.Attribute,"id"));
+      }
+      if (up.classes.len!=0) filter.push(ancestorFilters.key(.Attribute,"class"));
+      for (q: usize=0;q<up.attributes.len;q++) {
+        if (up.attributes[q].namespaceUri.len==0) filter.push(ancestorFilters.key(.Attribute,up.attributes[q].name));
+      }
       c:=up.classes;
       k: usize=0;
       while (k<c.len) {
@@ -726,23 +987,39 @@ pub fn cascadeTarget<'a>(plan: &Plan,path: &[Element],input: Inputs<'a>,target: 
     states|=rule.states;
     if (rule.gate!=0) queries|=1u64<<i;
     else lineage=lineage || rule.lineage;
+    keys:=noKeys;
+    if (plan.armStart.len!=0) keys=plan.arms[@cast<usize>(plan.armStart[i])..@cast<usize>(plan.armStart[i+1])];
+    // Keys cover every arm when present: no arm can match if the
+    // ancestors miss each arm's required names.
+    if (keys.len!=0) {
+      any:=false;
+      for (k: usize=0;k<keys.len && !any;k++) any=keys[k].mayMatch(&filter);
+      if (!any) continue;
+    }
     if (rule.lineage && !possible(rule.source.name,path)) continue;
     peer=peer || rule.sibling;
     ctx:=MatchContext.make(65536);
+    ctx.hasMemo=plan.hasMemo;
     ctx.target=pseudo;
     ctx.states=pseudoStates;
-    keys:=noKeys;
-    if (plan.armStart.len!=0) keys=plan.arms[@cast<usize>(plan.armStart[i])..@cast<usize>(plan.armStart[i+1])];
+    check: u8=0;
+    if (plan.checks!=nullptr) unsafe { check=(*plan.checks).get(i); }
+    if (check==2) continue;
+    ctx.prevalidated=check==1;
     result:=match ctx.matchElementObserved(rule.source.name,path,&filter,keys,&mut trace) {
       .Ok(m)=>m,
       .Err(error)=>{
         // Unknown browser-specific selectors invalidate their style rule,
         // while resource and tree errors still fail the complete pass.
-        if (error==.InvalidSelector) continue;
+        if (error==.InvalidSelector) {
+          if (plan.checks!=nullptr) unsafe { (*plan.checks).set(i,2); }
+          continue;
+        }
         target.truncate(saved);
         return false;
       }
     };
+    if (check==0 && plan.checks!=nullptr) unsafe { (*plan.checks).set(i,1); }
     if let .Some(spec)=result {
       p:=Priority.make(.Author);
       p.specificity=spec;
