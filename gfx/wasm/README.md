@@ -77,7 +77,13 @@ the UI overlays into the canvas. WebGL2 and failures fall back to the compact
 renderer, and `studioFrames`/`studioFailures` count each path.
 
 - Retained instances: up to 256 per frame, above that the frame falls back.
-- Sparse draws use the free text slots, so their albedo textures are dropped.
+- Sparse draws use engine-owned custom meshes and albedo textures
+  (`createCustomMesh`, `createAlbedoTexture`, `setSparseDraws` in gfx/engine).
+  They sit above the canvas target, so text, layer and post changes keep them.
+  A resize or a pipeline rebuild drops the GPU copies and the next frame
+  uploads them again from the CPU copies. engine.mjs uploads a mesh once and a
+  surface texture once per pixel generation, and `engine-check.mjs` checks a
+  textured quad before and after text, layer and resize changes.
 - Surfaces become composer layers (world planes with depth). Overlays are still
   composited in JS.
 - The npm package embeds the guest (`vel.studio` section) in the full profile
@@ -148,8 +154,32 @@ coarser JavaScript host than Silk's per-function WebGPU bridge, so they do not
 compare WebGPU work one to one. The size gap reflects that host split and how
 much code each reactor links; it is not a feature difference, since both
 sides pass the same gates. This suite does not
-cover the Studio pipeline; a browser comparison of Silk's engine reactor with
-the Studio guest is still open.
+cover the Studio pipeline; the engine comparison below does.
+
+### Engine reactor against the Studio guest
+
+The `full` profile of both npm packages rendered the same scene (64 boxes and
+tori, 8 point lights, default sun and post effects, 512x512) through
+`createEngine` and `renderFrame`. Silk is `lib/gfx/packages/gfx` at f87d615
+with its committed `gfx-full.wasm`; Vel is this package built from LLVM guests,
+and every Vel frame went through the Studio guest (`studioFrames` 71 of 71).
+The runs used Dawn from the `webgpu` npm package on the same SwiftShader Vulkan
+driver as Chromium, not a Chromium page, and waited on
+`onSubmittedWorkDone` after each frame. Values are medians of 5 interleaved
+runs with a load average near 8, so they are noisy.
+
+| Metric | Silk | Vel LLVM |
+|---|---:|---:|
+| createEngine (ms) | 101 | 135 |
+| first frame (ms) | 510 | 737 |
+| steady frame, median of 60 (ms) | 167 | 173 |
+| gfx-full.wasm raw / gzip (bytes) | 12,148,583 / 4,666,362 | 6,309,755 / 2,757,718 |
+
+Steady frames are within 4%. The first Vel frame is about 45% slower: the
+Studio guest compiles its pipelines and uploads the custom resources during
+that frame, in up to three rebuild rounds. Prewarming those pipelines in
+`createEngine` is the open fix, and a Chromium page run of this scene is still
+to do. The Vel gzip size includes the embedded Studio guest.
 
 ## UI surfaces
 
