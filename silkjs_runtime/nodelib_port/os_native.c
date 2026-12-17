@@ -194,7 +194,6 @@ static long cpus(Out *o) {
   double multiplier = ticks > 0 ? 1000.0 / (double)ticks : 10.0;
   // Model names in /proc/cpuinfo order.
   const char *models[1024]; size_t modelLengths[1024]; int modelCount = 0;
-  double mhz[1024]; int mhzCount = 0;
   if (infoLength > 0) {
     for (char *line = info; line && *line; ) {
       char *end = strchr(line, '\n');
@@ -202,9 +201,6 @@ static long cpus(Out *o) {
       if (n > 10 && strncmp(line, "model name", 10) == 0 && modelCount < 1024) {
         char *colon = memchr(line, ':', n);
         if (colon) { colon += 2; models[modelCount] = colon; modelLengths[modelCount++] = (size_t)(line + n - colon); }
-      } else if (n > 7 && strncmp(line, "cpu MHz", 7) == 0 && mhzCount < 1024) {
-        char *colon = memchr(line, ':', n);
-        if (colon) mhz[mhzCount++] = strtod(colon + 1, NULL);
       }
       line = end ? end + 1 : NULL;
     }
@@ -221,8 +217,8 @@ static long cpus(Out *o) {
       char path[128], buffer[64];
       double speed = 0;
       snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", cpu);
+      // libuv (Node 24) reads only cpufreq: without it the speed is 0.
       if (slurp(path, buffer, sizeof buffer) > 0) speed = (double)(strtoull(buffer, NULL, 10) / 1000);
-      else if (index < mhzCount) speed = (double)(long long)mhz[index];
       if (index) puts_(o, ",");
       if (index < modelCount) str(o, models[index], modelLengths[index]);
       else if (modelCount > 0) str(o, models[0], modelLengths[0]);

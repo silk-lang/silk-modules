@@ -36,9 +36,8 @@ of 1e-4.
 | shader-wgsl | 20,000 WGSL emissions of the Fresnel shader graph |
 | extrude-text | 200 extrusions of "Silk Vel 3D" in the embedded Noto Sans subset |
 
-`extrude-text` compares within 50 percent only. The Vel caps are
-triangulated in horizontal strips, so each mesh has 2,900 triangles where
-Silk's ear clipping makes 1,732. See the [extrusion notes](../engine/README.md#text-and-svg-geometry).
+Both sides of `extrude-text` use Silk's default curve tolerance of 0.35 em
+and must produce the same triangle count, 1,732 per mesh.
 
 ## Results
 
@@ -57,11 +56,14 @@ differences under about 10 percent as noise.
 | bvh-build | 249.61 | 19.23 | 0.08 |
 | bvh-cast | 9.39 | 9.57 | 1.02 |
 | shader-wgsl | 41.77 | 13.35 | 0.32 |
-| extrude-text | 16.96 | 20.44 | 1.21 |
+| extrude-text | 16.99 | 15.83 | 0.93 |
 
 The Silk `matrices` time moved between 95 and 146 ms across two builds of
 the same reference source. Vel measured about 100 ms in both.
-`extrude-text` is 0.72 of Silk's time per triangle.
+`extrude-text` was 1.21 with the earlier horizontal strip caps (2,900
+triangles per mesh). It now uses Silk's ear clipping and flattening, and
+the row above comes from a later run on Vel release 690 at a load average of
+about 5.
 
 Before these numbers, `matrices` took 1.47 times Silk's CPU time,
 `scene-update` 1.32 and `bvh-cast` 1.22. The causes were:

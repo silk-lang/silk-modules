@@ -5,6 +5,14 @@ cli=${1:-.vel-cache/out/silkjs-native}
 actual=$("$cli" builtins/process.cjs)
 test "$actual" = 'File watch delivered a change through the event loop'
 echo "$actual"
+test "$("$cli" builtins/watch-file.cjs)" = 'watchFile passed'
+test "$("$cli" builtins/listen-and-await.mjs)" = 'listen and await passed'
+test "$("$cli" builtins/os-api.mjs)" = 'os api passed'
+test "$("$cli" builtins/process-os.cjs)" = "$(cat builtins/process-os.expected)"
+test "$("$cli" builtins/fs-streams.cjs)" = "$(cat builtins/fs-streams.expected)"
+test "$("$cli" builtins/gc-bounded.cjs)" = "collections keep memory bounded and parsers alive"
+test "$("$cli" builtins/emitter-api.cjs 2>/dev/null)" = "$(cat builtins/emitter-api.expected)"
+test "$("$cli" builtins/output-order.cjs 2>&1)" = "$(printf 'a\nb\nc\nd')"
 if [ "$#" -ge 2 ]; then
   actual=$("$cli" "$2/process-diagnostics-smoke.cjs")
   test "$actual" = 'Process diagnostics smoke passed'
