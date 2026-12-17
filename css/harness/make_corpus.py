@@ -379,6 +379,7 @@ def main():
     counts["cascade"] = write("cascade", cascade_cases())
     counts["matrix"] = write("matrix", matrix_cases(lits))
     counts["counter"] = write("counter", counter_cases())
+    counts["content"] = write("content", content_cases(lits))
     counts["container"] = write("container", container_cases(lits))
     mutate_lines, style_lines = mutation_cases(pairs, lits)
     counts["mutate"] = write("mutate", mutate_lines)
@@ -521,6 +522,26 @@ def container_cases(lits):
     for lit in lits:
         if 0 < len(lit) <= 120 and b"{" not in lit and b"(" in lit:
             out.append(request("container", lit, "300", "200"))
+    return out
+
+
+def content_cases(lits):
+    """content values: keywords, strings, attr(), counter() and counters()."""
+    import random
+    rng = random.Random(17)
+    items = ['"a"', "''", '"x\\"y"', "'\\41'", "attr(title)", "attr(data-x, \"f\")", "attr(x,)", "attr()",
+             "attr(x y)", "ATTR(x)", "counter(x)", "counter(x, upper-roman)", "counter(none)", "counter(x,)",
+             "counter(x, 1)", "counters(y, \".\")", "counters(y, '.', lower-alpha)", "counters(y)",
+             "counters(y, a)", "COUNTER(X)", "url(a)", "open-quote", "none", "normal", "inherit", "1",
+             "attr(x) /**/", "counter( x , decimal )", "counter(x", '"unclosed', "counter(\\61)"]
+    out = []
+    for it in items:
+        out.append(request("content", it))
+    for _ in range(800):
+        out.append(request("content", " ".join(rng.choice(items) for _ in range(rng.randint(1, 4)))))
+    for lit in lits:
+        if 0 < len(lit) <= 120 and b"{" not in lit and (b'"' in lit or b"counter" in lit or b"attr" in lit):
+            out.append(request("content", lit))
     return out
 
 
