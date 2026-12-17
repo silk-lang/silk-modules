@@ -1,0 +1,374 @@
+import std.mem.allocator { AllocRef }
+import errors { LayoutError, Unit }
+import list { List }
+import support { String }
+import fragmentation { FragmentationError }
+import fragments { Fragment, LineText, TEXT_RUN }
+import style { Style, SizeValue, Display, DisplayOutside, DisplayInside }
+import geometry_base { BaselineSet, ScrollbarMetrics, Size, Rect, OptionalSize }
+import geometry {
+  Measure, MeasureRequest, Measured, NaturalDimensions, ScrollbarRequest, FontRequest, FontMetrics
+}
+import text {
+  TextMeasure, TextError, TextContext, TextTokenKind, TextCursor, TextBreak, TextBreakKind, TextAnalysis, TextShapeRequest, TextRun
+}
+import tree { Tree, LayoutTree, NodeId, InvalidNode }
+import engine { compute }
+import num { USIZE_MAX }
+import std.mem.system { makeSystemAllocator }
+import testing { expect, Runner }
+
+const NO_BOX: usize = USIZE_MAX;
+// Structural edits after which an in-place compute moves the previous output
+// (FragmentArena.shiftPrevious) or refuses to: each must lay out as a fresh
+// LayoutTree does. Reduced from css update fuzz cases (structure and
+// gridstructure modes).
+// Text breaks after every space; each byte is 5 wide.
+struct WordHost {};
+impl Measure for WordHost {
+  fn font(self: &mut Self, request: FontRequest) -> FontMetrics {
+    _ := request;
+    return FontMetrics.zero();
+  }
+  fn scrollbars(self: &mut Self, request: ScrollbarRequest) -> ScrollbarMetrics {
+    _ := request;
+    return ScrollbarMetrics.zero();
+  }
+  fn natural(self: &mut Self, key: usize) -> NaturalDimensions {
+    _ := key;
+    return NaturalDimensions.none();
+  }
+  fn measure(self: &mut Self, key: usize, request: MeasureRequest) -> Measured {
+    _ := key;
+    _ := request;
+    return Measured {
+      .size = Size { .width = 0.0f, .height = 0.0f }, .scrollableOverflow = Rect.zero(), .contentBlockSize = 0.0f, .firstBaselines = BaselineSet.zero(), .lastBaselines = BaselineSet.zero(), .hasBaseline = false, .hasLineBoxes = false
+    };
+  }
+  fn tracePhase(self: &mut Self, phase: usize) {}
+  fn traceEnter(self: &mut Self, span: usize) {}
+  fn traceLeave(self: &mut Self) {}
+  fn parallelWorkers(self: &Self) -> usize { return 0; }
+  fn forkForWorker(self: &Self, alloc: AllocRef, worker: *Self) -> Result<bool, LayoutError> { return .Ok(false); }
+  fn mergeWorker(self: &mut Self, alloc: AllocRef, worker: Self, fontKeyRemap: &mut List<usize>, shapeKeyRemap: &mut List<u32>) -> Result<Unit, LayoutError> { return .Ok({}); }
+  fn dispatchParallel(self: &mut Self, alloc: AllocRef, chunkCount: usize, ctx: *const u8) -> Result<bool, LayoutError> { return .Ok(false); }
+  fn dispatchFlexPrepare(self: &mut Self, alloc: AllocRef, chunkCount: usize, ctx: *const u8) -> Result<bool, LayoutError> { return .Ok(false); }
+  fn noteParallelLaidOut(self: &mut Self, count: usize) {}
+}
+impl TextMeasure for WordHost {
+  fn beginTextLayout(self: &mut Self) {}
+  fn analyze(self: &mut Self, alloc: AllocRef, context: TextContext, output: &mut List<TextBreak>) -> Result<TextAnalysis, LayoutError> {
+    unit: usize = 0;
+    while (unit < context.tokens.len) {
+      if (context.tokens[unit].kind == TextTokenKind.Space && unit + 1 < context.tokens.len) {
+        try output.append(alloc, TextBreak { .at = TextCursor { .unit = unit + 1, .offset = 0 }, .kind = TextBreakKind.Soft });
+      }
+      unit = unit + 1;
+    }
+    try output.append(alloc, TextBreak {
+      .at = TextCursor { .unit = context.tokens.len, .offset = 0 }, .kind = TextBreakKind.Soft
+    });
+    return .Ok(TextAnalysis.uniform(context.tokens.len, 0, 0, true));
+  }
+  fn shape(self: &mut Self, alloc: AllocRef, request: TextShapeRequest, output: &mut List<TextRun>) -> Result<Unit, LayoutError> {
+    unit := request.start.unit;
+    while (unit < request.end.unit || (unit == request.end.unit && request.end.offset != 0)) {
+      token := request.context.tokens[unit];
+      if (token.kind == TextTokenKind.Text || token.kind == TextTokenKind.Space) {
+        start: usize = 0;
+        end := String.byteLength(token.text);
+        if (token.kind == TextTokenKind.Space) { end = 1; }
+        if (unit == request.start.unit) { start = request.start.offset; }
+        if (unit == request.end.unit) { end = request.end.offset; }
+        try output.append(alloc, TextRun.Text {
+          .unit = unit, .start = start, .end = end, .advance = @cast<f32>(end - start) * 5.0f, .fontKey = token.fontKey, .bidiLevel = request.analysis.level, .shapeKey = 0, .unsafeBefore = false
+        });
+      }
+      unit = unit + 1;
+    }
+    return .Ok({});
+  }
+  fn plainText(self: &Self) -> bool { return false; }
+  fn reportsBreakSafety(self: &Self) -> bool { return false; }
+}
+
+fn inlineBox() -> Style {
+  result := Style.make();
+  result.display = Display.Box { .outside = DisplayOutside.Inline, .inside = DisplayInside.Flow };
+  return result;
+}
+fn flexBox() -> Style {
+  result := Style.make();
+  result.display = Display.Box { .outside = DisplayOutside.Block, .inside = DisplayInside.Flex };
+  return result;
+}
+fn wide(width: f32) -> Style {
+  result := Style.make();
+  result.width = SizeValue.px(width);
+  return result;
+}
+
+fn sameFragment(a: &Fragment, b: &Fragment) -> bool {
+  return a.kind == b.kind && a.source == b.source && a.parent == b.parent
+    && a.firstChild == b.firstChild && a.lastChild == b.lastChild
+    && a.previousSibling == b.previousSibling && a.nextSibling == b.nextSibling
+    && a.previousForBox == b.previousForBox && a.nextForBox == b.nextForBox
+    && a.textData == b.textData && a.textCount == b.textCount
+    && a.location.x == b.location.x && a.location.y == b.location.y
+    && a.size.width == b.size.width && a.size.height == b.size.height;
+}
+fn sameText(a: &LineText, b: &LineText) -> bool {
+  return a.location.x == b.location.x && a.location.y == b.location.y
+    && a.size.width == b.size.width && a.size.height == b.size.height
+    && a.sourceStart == b.sourceStart && a.sourceEnd == b.sourceEnd && a.part == b.part;
+}
+// The retained output holds the fragments, texts and box chains of a fresh one.
+fn expectSameAsFresh(alloc: AllocRef, tree: &Tree, output: &LayoutTree, viewport: OptionalSize) -> Result<Unit, LayoutError> {
+  fresh := LayoutTree.make();
+  host := WordHost {};
+  try compute(alloc, tree, &mut fresh, &mut host, viewport);
+  kept := output.fragments.values.asSlice();
+  expected := fresh.fragments.values.asSlice();
+  try expect(kept.len == expected.len, "the retained output has as many fragments as a fresh one");
+  // Box ids stay put across a patch, so they need not be a fresh layout's:
+  // pair them through the fragments they own.
+  keptBoxes := output.fragments.boxCount();
+  boxes := fresh.fragments.boxCount();
+  toFresh := List<usize>.make();
+  try toFresh.appendRepeated(alloc, NO_BOX, keptBoxes);
+  toKept := List<usize>.make();
+  try toKept.appendRepeated(alloc, NO_BOX, boxes);
+  at: usize = 0;
+  while (at < kept.len) {
+    try expect(sameFragment(&kept[at], &expected[at]), "each retained fragment equals the fresh one");
+    a := kept[at].box;
+    b := expected[at].box;
+    try expect((a == NO_BOX) == (b == NO_BOX), "a fragment has a box when the fresh one does");
+    if (a != NO_BOX) {
+      try expect(a < keptBoxes && b < boxes, "fragment boxes are in range");
+      try expect(toFresh.get(a) == NO_BOX || toFresh.get(a) == b, "each retained box pairs with one fresh box");
+      try expect(toKept.get(b) == NO_BOX || toKept.get(b) == a, "each fresh box pairs with one retained box");
+      toFresh.set(a, b);
+      toKept.set(b, a);
+    }
+    at = at + 1;
+  }
+  keptTexts := output.fragments.texts.asSlice();
+  expectedTexts := fresh.fragments.texts.asSlice();
+  try expect(keptTexts.len == expectedTexts.len, "the retained output has as many text records as a fresh one");
+  at = 0;
+  while (at < keptTexts.len) {
+    try expect(sameText(&keptTexts[at], &expectedTexts[at]), "each retained text record equals the fresh one");
+    at = at + 1;
+  }
+  box: usize = 0;
+  while (box < boxes) {
+    mine := toKept.get(box);
+    if (mine == NO_BOX) {
+      try expect(fresh.fragments.first(box) == NO_BOX, "each fresh box with fragments has a retained one");
+    } else {
+      try expect(output.fragments.first(mine) == fresh.fragments.first(box) && output.fragments.last(mine) == fresh.fragments.last(box), "each box's chain is the fresh one's");
+    }
+    box = box + 1;
+  }
+  box = 0;
+  while (box < keptBoxes) {
+    if (toFresh.get(box) == NO_BOX) {
+      try expect(output.fragments.first(box) == NO_BOX, "no retained box keeps a chain a fresh layout lacks");
+    }
+    box = box + 1;
+  }
+  return .Ok({});
+}
+
+// Lays the tree out into `output`, in place over what it holds.
+fn relaid(alloc: AllocRef, tree: &Tree, output: &mut LayoutTree) -> Result<Unit, LayoutError> {
+  host := WordHost {};
+  try compute(alloc, tree, output, &mut host, OptionalSize.definite(800.0f, 600.0f));
+  return .Ok({});
+}
+
+// A box moved into an inline box splits it around a block, so the output has
+// more fragments before the boxes after it. A move of the previous output
+// down to the write position must not write over the previous fragments of
+// boxes not laid out yet: the moved box's own, here, which follow the inline
+// box in the new tree but stood before it in the previous output.
+fn moveDownKeepsUnvisited(alloc: AllocRef) -> Result<Unit, LayoutError> {
+  tree := try Tree.make(alloc, Style.make());
+  n0 := tree.root();
+  n1 := try tree.append(alloc, n0, Style.make());
+  n2 := try tree.append(alloc, n1, inlineBox());
+  n3 := try tree.append(alloc, n2, Style.make());
+  n4 := try tree.append(alloc, n0, Style.make());
+  n5 := try tree.append(alloc, n3, Style.make());
+  n6 := try tree.append(alloc, n4, Style.make());
+  n7 := try tree.append(alloc, n6, Style.make());
+  n8 := try tree.append(alloc, n7, flexBox());
+  n9 := try tree.append(alloc, n8, Style.make());
+  n10 := try tree.append(alloc, n9, Style.make());
+  _ := n10;
+  output := LayoutTree.make();
+  try relaid(alloc, &tree, &mut output);
+  try tree.insertBefore(n5, n8, .None);
+  try relaid(alloc, &tree, &mut output);
+  try expectSameAsFresh(alloc, &tree, &output, OptionalSize.definite(800.0f, 600.0f));
+  return .Ok({});
+}
+fn aMoveDownKeepsRangesNotLaidOutYet() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  try moveDownKeepsUnvisited(alloc);
+  return .Ok({});
+}
+
+// A flex box moved after its old parent's siblings: one of them is kept in
+// place before the write position, then the flex box's previous range, from
+// before them, is moved up after it. The kept box's chain names its kept
+// fragment, not the moved copy of it.
+fn moveUpKeepsKeptChains(alloc: AllocRef) -> Result<Unit, LayoutError> {
+  tree := try Tree.make(alloc, Style.make());
+  n0 := tree.root();
+  n1 := try tree.append(alloc, n0, Style.make());
+  n2 := try tree.append(alloc, n1, Style.make());
+  n3 := try tree.append(alloc, n2, flexBox());
+  n4 := try tree.append(alloc, n1, Style.make());
+  n5 := try tree.appendText(alloc, n2, try String.copy(alloc, "word"));
+  n6 := try tree.append(alloc, n4, Style.make());
+  n7 := try tree.append(alloc, n3, inlineBox());
+  n8 := try tree.append(alloc, n4, Style.make());
+  _ := n5;
+  _ := n6;
+  _ := n7;
+  output := LayoutTree.make();
+  try relaid(alloc, &tree, &mut output);
+  try tree.insertBefore(n8, n3, .None);
+  try relaid(alloc, &tree, &mut output);
+  try expectSameAsFresh(alloc, &tree, &output, OptionalSize.definite(800.0f, 600.0f));
+  return .Ok({});
+}
+fn aMoveUpKeepsTheChainsOfKeptBoxes() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  try moveUpKeepsKeptChains(alloc);
+  return .Ok({});
+}
+
+// Removing a subtree whose inline boxes split around blocks: the continuation
+// fragments after the flow link into it. Once a move is refused, ranges are
+// copied rather than moved, so those after-flow fragments no longer name the
+// right parents and cannot stand.
+fn refusedMoveRewritesTail(alloc: AllocRef) -> Result<Unit, LayoutError> {
+  tree := try Tree.make(alloc, Style.make());
+  n0 := tree.root();
+  n1 := try tree.append(alloc, n0, Style.make());
+  n2 := try tree.appendText(alloc, n1, try String.copy(alloc, "longer x ab x word x word longer"));
+  n3 := try tree.append(alloc, n0, Style.make());
+  n4 := try tree.append(alloc, n3, Style.make());
+  n5 := try tree.append(alloc, n1, Style.make());
+  n6 := try tree.append(alloc, n4, Style.make());
+  n7 := try tree.append(alloc, n4, Style.make());
+  n8 := try tree.append(alloc, n4, Style.make());
+  n9 := try tree.append(alloc, n8, Style.make());
+  n10 := try tree.append(alloc, n5, inlineBox());
+  n11 := try tree.append(alloc, n9, inlineBox());
+  n12 := try tree.append(alloc, n10, Style.make());
+  n13 := try tree.append(alloc, n11, Style.make());
+  n14 := try tree.appendText(alloc, n6, try String.copy(alloc, "x longer ab word ab x x"));
+  n15 := try tree.appendText(alloc, n7, try String.copy(alloc, "longer"));
+  _ := n2;
+  _ := n12;
+  _ := n13;
+  _ := n14;
+  _ := n15;
+  output := LayoutTree.make();
+  try relaid(alloc, &tree, &mut output);
+  try tree.remove(n1);
+  try relaid(alloc, &tree, &mut output);
+  try expectSameAsFresh(alloc, &tree, &output, OptionalSize.definite(800.0f, 600.0f));
+  return .Ok({});
+}
+fn afterARefusedMoveTheFlowTailIsWrittenAgain() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  try refusedMoveRewritesTail(alloc);
+  return .Ok({});
+}
+
+// Two moves: a move of the previous output up must not write over the text
+// records of a box not laid out yet, here the wrapped text in the 20px box,
+// whose records lie between the write position's and the moved ones.
+fn moveUpKeepsUnvisitedTexts(alloc: AllocRef) -> Result<Unit, LayoutError> {
+  tree := try Tree.make(alloc, Style.make());
+  n0 := tree.root();
+  n1 := try tree.append(alloc, n0, Style.make());
+  n2 := try tree.append(alloc, n1, Style.make());
+  n3 := try tree.append(alloc, n0, Style.make());
+  n4 := try tree.append(alloc, n3, Style.make());
+  n5 := try tree.append(alloc, n2, Style.make());
+  n6 := try tree.appendText(alloc, n1, try String.copy(alloc, "x"));
+  n7 := try tree.append(alloc, n2, Style.make());
+  n8 := try tree.append(alloc, n2, Style.make());
+  n9 := try tree.append(alloc, n8, Style.make());
+  n10 := try tree.append(alloc, n9, inlineBox());
+  n11 := try tree.append(alloc, n10, Style.make());
+  n12 := try tree.append(alloc, n5, wide(20.0f));
+  n13 := try tree.append(alloc, n4, Style.make());
+  n14 := try tree.appendText(alloc, n12, try String.copy(alloc, "ab x longer longer x word x"));
+  n15 := try tree.append(alloc, n13, flexBox());
+  _ := n6;
+  _ := n11;
+  _ := n14;
+  output := LayoutTree.make();
+  try relaid(alloc, &tree, &mut output);
+  try tree.insertBefore(n2, n8, .Some(n7));
+  try tree.insertBefore(n15, n5, .None);
+  try relaid(alloc, &tree, &mut output);
+  try expectSameAsFresh(alloc, &tree, &output, OptionalSize.definite(800.0f, 600.0f));
+  return .Ok({});
+}
+fn aMoveUpKeepsTheTextsOfBoxesNotLaidOutYet() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  try moveUpKeepsUnvisitedTexts(alloc);
+  return .Ok({});
+}
+
+// Not upstream: the runs of one text node on one line go to one text fragment after one
+// TEXT_LINE record. The direct backend at -O1 and above once wrote a TEXT_LINE_CONTINUED
+// record before every run (compiler-bugs/direct_opt_bool_from_compare).
+fn oneTextLineHasOneLineRecord(alloc: AllocRef) -> Result<Unit, LayoutError> {
+  tree := try Tree.make(alloc, Style.make());
+  _ := try tree.appendText(alloc, tree.root(), try String.copy(alloc, "aa bb cc"));
+  output := LayoutTree.make();
+  try relaid(alloc, &tree, &mut output);
+  texts := output.fragments.texts.asSlice();
+  lines: usize = 0;
+  runs: usize = 0;
+  at: usize = 0;
+  while (at < texts.len) {
+    if (texts[at].part == TEXT_RUN) {
+      runs = runs + 1;
+    } else {
+      lines = lines + 1;
+    }
+    at = at + 1;
+  }
+  try expect(runs == 5, "each word and space is a run");
+  try expect(lines == 1, "the line has one line record");
+  return .Ok({});
+}
+fn theRunsOfOneTextLineFollowOneLineRecord() -> Result<Unit, LayoutError> {
+  allocator := makeSystemAllocator();
+  alloc := AllocRef.from(&mut allocator);
+  try oneTextLineHasOneLineRecord(alloc);
+  return .Ok({});
+}
+
+/// The tests of this file, in source order.
+pub fn runShiftTests(runner: &mut Runner) {
+  runner.check("aMoveDownKeepsRangesNotLaidOutYet", aMoveDownKeepsRangesNotLaidOutYet());
+  runner.check("aMoveUpKeepsTheChainsOfKeptBoxes", aMoveUpKeepsTheChainsOfKeptBoxes());
+  runner.check("afterARefusedMoveTheFlowTailIsWrittenAgain", afterARefusedMoveTheFlowTailIsWrittenAgain());
+  runner.check("aMoveUpKeepsTheTextsOfBoxesNotLaidOutYet", aMoveUpKeepsTheTextsOfBoxesNotLaidOutYet());
+  runner.check("theRunsOfOneTextLineFollowOneLineRecord", theRunsOfOneTextLineFollowOneLineRecord());
+}

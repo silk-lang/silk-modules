@@ -4,13 +4,15 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
-import std.text { eq }
+import std.text { eq, trimAscii, startsWith, findStr }
 import fonts.parse { Font }
 import svg.xml as xml { Tag }
-import svg { recordTree, DisplayList, Host }
+import svg { recordTreeWith, DisplayList, Host, AssetStore, RenderScratch }
+import svg.animation { Edit, sampleTags }
 import svg.coverage_cache { CoverageCache }
 import graphics.geometry { matrix }
 import graphics.color
+import std.num { f64IsFinite }
 import silkui.svg_attrs as attrs
 import silkui.svg_css as styles
 pub import silkui.svg_css { Page }
@@ -32,6 +34,8 @@ pub owned struct LiveSvg {
   list: Option<DisplayList>,
   pixels: Vec<u32>,
   pub coverage: CoverageCache,
+  // Layers and rasterizer storage kept from frame to frame.
+  scratch: RenderScratch,
   pub records: usize,
   dirty: bool,
   epoch: u64,
@@ -39,12 +43,53 @@ pub owned struct LiveSvg {
   cssWidth: f64, cssHeight: f64,
   scale: f64, offsetX: f64, offsetY: f64,
   windowWidth: f64, windowHeight: f64,
+  // What the last frame sampled, for needsBakeDocument: the document time
+  // when it held animations, and the asset epoch when it resolved host assets.
+  time: f64,
+  sampled: bool,
+  usesAssets: bool,
+  assetEpoch: u64,
+}
+
+// Elements whose presence makes a frame depend on the document time.
+fn timed(tag: &Tag) -> bool {
+  if (startsWith(tag.name,"animate") || eq(tag.name,"set")) return true;
+  if (!eq(tag.name,"style")) return false;
+  return match findStr(tag.body,"@keyframes",0) { .Some(_) => true, .None => false };
+}
+
+// Point href of image, feImage and use elements at the data URL a host
+// asset store registered for it. Only registered URLs are visible, as in
+// the HostAssets security modes of gfx_svg; anything else stays unresolved.
+fn resolveAssets(a: AllocRef,tags: &mut [Tag],assets: &AssetStore,keep: &mut Vec<ByteBuf>) -> Result<bool,AllocError> {
+  base:=keep.len();
+  places:=Vec<usize>.new(a);
+  for (i: usize=0;i<tags.len;i++) {
+    tag:=tags[i];
+    if (!eq(tag.name,"image") && !eq(tag.name,"feImage") && !eq(tag.name,"use")) continue;
+    url:=xml.get(tag.attrs,"href");
+    if (url.len==0) url=xml.get(tag.attrs,"xlink:href");
+    url=trimAscii(url);
+    if (url.len==0 || url[0]==35 || startsWith(url,"data:")) continue;
+    data:=assets.lookup(url);
+    if (data.len==0) continue;
+    first:=ByteBuf.new(a);
+    try attrs.except(&mut first,tag.attrs,"href");
+    out:=ByteBuf.new(a);
+    try attrs.except(&mut out,first.asStr(),"xlink:href");
+    if (!(try attrs.put(&mut out,"href",data))) continue;
+    try keep.push(out);
+    try places.push(i);
+  }
+  // Point the tags at the buffers once the vector stops growing.
+  for (k: usize=0;k<places.len();k++) tags[places.asSlice()[k]].attrs=keep.asSlice()[base+k].asStr();
+  return .Ok(true);
 }
 
 impl LiveSvg {
   pub fn make(a: AllocRef) -> Result<Self,AllocError> {
     tree: Self={.a=a,.nodes=Vec<Node>.new(a),.ids=Vec<u32>.new(a),.pixels=Vec<u32>.new(a),
-      .coverage=CoverageCache.make(a),.list=.None,.dirty=true};
+      .coverage=CoverageCache.make(a),.scratch=RenderScratch.make(a,0),.list=.None,.dirty=true};
     root:=empty(a);
     try root.name.pushStr("svg");
     try tree.nodes.push(root);
@@ -188,13 +233,65 @@ impl LiveSvg {
   }
 
   // Supplying a nonzero page epoch allows an unchanged stylesheet, host
-  // path and font set to reuse the complete rendered frame.
+  // path and font set to reuse the complete rendered frame. Animation
+  // elements stay at their base values; frameAt samples them.
   pub fn frame(self: &mut Self,width: usize,height: usize,cssWidth: f64,cssHeight: f64,
       page: Page,faces: &[Font]) -> Result<bool,AllocError> {
+    return self.render(width,height,cssWidth,cssHeight,page,faces,.None,.None);
+  }
+
+  // A frame of the document at `time` seconds, as SvgHost.bakeDocumentIfDirty
+  // bakes a document: animations are sampled at that time, and with an
+  // asset store the href of image, feImage and use elements resolves
+  // registered host:// URLs (the HostAssets modes); without one they stay
+  // unresolved (the Secure modes). Reuses the last frame when
+  // needsBakeDocument(time, page.epoch, assets) is false and the size and
+  // placement are unchanged. False for a nonfinite time.
+  pub fn frameAt(self: &mut Self,width: usize,height: usize,cssWidth: f64,cssHeight: f64,
+      page: Page,faces: &[Font],time: f64,assets: Option<&AssetStore>) -> Result<bool,AllocError> {
+    if (!f64IsFinite(time)) return .Ok(false);
+    return self.render(width,height,cssWidth,cssHeight,page,faces,.Some(time),assets);
+  }
+
+  // Whether frameAt at this time, page epoch and asset store would render
+  // again rather than reuse the last frame, like SvgHost.needsBakeDocument:
+  // an edit since the last frame, no frame yet, a zero or different epoch,
+  // a different time when the last frame sampled animations, or a new asset
+  // epoch when the last frame resolved host assets. A change of size or
+  // placement also renders again; frameAt compares those itself.
+  pub fn needsBakeDocument(self: &Self,time: f64,epoch: u64,assets: &AssetStore) -> bool {
+    if (self.dirty || epoch==0 || self.epoch!=epoch) return true;
+    if (self.sampled && time!=self.time) return true;
+    return self.usesAssets && self.assetEpoch!=assets.assetEpoch();
+  }
+
+  // Whether the elements hold SMIL animation elements or CSS keyframes, so
+  // frames at different times can differ.
+  pub fn animated(self: &Self) -> bool {
+    nodes:=self.nodes.asSlice();
+    for (i: usize=0;i<nodes.len;i++) {
+      n:=&nodes[i];
+      if (n.name.len()==0) continue;
+      tag: Tag={.name=n.name.asStr(),.body=n.body.asStr()};
+      if (timed(&tag)) return true;
+    }
+    return false;
+  }
+
+  fn render(self: &mut Self,width: usize,height: usize,cssWidth: f64,cssHeight: f64,
+      page: Page,faces: &[Font],time: Option<f64>,assets: Option<&AssetStore>) -> Result<bool,AllocError> {
     if (width==0 || height==0 || height>67108864/width || !(cssWidth>0 && cssHeight>0)) return .Ok(false);
+    sampling:=false;
+    at: f64=0;
+    if let .Some(t)=time { sampling=true; at=t; }
+    withAssets:=false;
+    assetEpoch: u64=0;
+    if let .Some(store)=assets { withAssets=true; assetEpoch=store.assetEpoch(); }
     if (!self.dirty && page.epoch!=0 && self.epoch==page.epoch && self.width==width && self.height==height &&
         self.cssWidth==cssWidth && self.cssHeight==cssHeight && self.scale==page.scale && self.offsetX==page.offsetX &&
-        self.offsetY==page.offsetY && self.windowWidth==page.windowWidth && self.windowHeight==page.windowHeight) return .Ok(true);
+        self.offsetY==page.offsetY && self.windowWidth==page.windowWidth && self.windowHeight==page.windowHeight &&
+        self.usesAssets==withAssets && (!withAssets || self.assetEpoch==assetEpoch) &&
+        (sampling ? (self.sampled ? self.time==at : !self.animated()) : !self.sampled)) return .Ok(true);
     self.dirty=true;
     tags:=Vec<Tag>.new(self.a);
     ids:=Vec<u32>.new(self.a);
@@ -207,16 +304,31 @@ impl LiveSvg {
       self.height=0;
       return .Ok(true);
     }
+    animated:=false;
+    for (i: usize=0;i<tags.len();i++) if (timed(&tags.asSlice()[i])) { animated=true; break; }
+    edits:=Vec<Edit>.new(self.a);
+    if (sampling && animated) {
+      match sampleTags(self.a,tags.asSlice(),at,&mut edits) {
+        .Ok(_)=>{},
+        .Err(e)=>{ if (e==.InvalidLayout) return .Ok(false); return .Err(e); },
+      };
+      for (i: usize=0;i<edits.len();i++) {
+        edit:=&edits.asSlice()[i];
+        tags.asMutSlice()[edit.index].attrs=edit.attrs.asStr();
+      }
+    }
+    linked:=Vec<ByteBuf>.new(self.a);
+    if let .Some(store)=assets { try resolveAssets(self.a,tags.asMutSlice(),store,&mut linked); }
     host:=Host.headless(page.windowWidth>0 ? page.windowWidth : cssWidth,page.windowHeight>0 ? page.windowHeight : cssHeight);
     if (page.scale>0) host.viewportToDevice=.Some(matrix(page.scale,0,0,page.scale,page.offsetX,page.offsetY));
     if let .Some(c)=page.currentColor { host.currentColor=.Some(c); }
     resolved:=Vec<ByteBuf>.new(self.a);
     if (!(try styles.apply(self.a,tags.asMutSlice(),page,&host.media,&mut resolved))) return .Ok(false);
-    list:=match recordTree(self.a,tags.asSlice(),width,height,faces,cssWidth,cssHeight,&host) {
+    list:=match recordTreeWith(&mut self.scratch,self.a,tags.asSlice(),width,height,faces,cssWidth,cssHeight,&host) {
       .Some(v)=>v,.None=>{return .Ok(false);}
     };
     if (self.pixels.len()!=width*height) self.pixels=try Vec<u32>.zeroed(self.a,width*height);
-    if (!list.executeCached(self.pixels.asMutSlice(),&mut self.coverage)) return .Ok(false);
+    if (!list.executeCachedWith(self.pixels.asMutSlice(),&mut self.coverage,&mut self.scratch)) return .Ok(false);
     self.ids=ids;
     self.list=.Some(list);
     self.width=width;
@@ -230,6 +342,10 @@ impl LiveSvg {
     self.windowWidth=page.windowWidth;
     self.windowHeight=page.windowHeight;
     self.epoch=page.epoch;
+    self.time=at;
+    self.sampled=sampling && animated;
+    self.usesAssets=withAssets;
+    self.assetEpoch=assetEpoch;
     self.records++;
     return .Ok(true);
   }

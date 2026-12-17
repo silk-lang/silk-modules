@@ -13,7 +13,7 @@ x86-64 Linux, with the pinned Dawn release on Mesa Lavapipe.
 | `fill`, `fillGradient`, `fillImage` on vector coverage and paints | `fillCoverage`, `fillVectorGradient`, `fillVectorImage` take `graphics.Coverage`, `graphics.Gradient` and `graphics.ImagePattern` | Ported. The older `fill`, `fillGradient` and `fillImage` on the package's own `Coverage` remain for callers that rasterize themselves |
 | `pushLayer`, `popLayer` in 16 blend modes, `popMask` alpha and luminance with clip intersection | Same, with range checks that return `InvalidState` | Ported |
 | `SceneRenderer.make`, `encode`, `render`, pooled layers and uniforms | Same. A pop swaps the parent with a spare texture where Silk copies it | Ported |
-| `SceneRenderer.requiredFeatures` and the strict-math scene shader | `requiredFeatures(adapterHasStrictMath)` and `STRICT_MATH`. The scene pipeline uses `Device.strictShader` when the device enabled the feature | Ported. Lavapipe does not offer the feature, so only the default path ran here |
+| `SceneRenderer.requiredFeatures` and the strict-math scene shader | `requiredFeatures(adapterHasStrictMath)` and `STRICT_MATH`. The scene pipeline uses `Device.strictShader` when the device enabled the feature | Ported. Lavapipe does not offer the feature, so only the default path ran here. On wasm32 both follow Silk: no features and the plain shader module |
 | 16 filter operations and both color conversions | Same shader and parameters | Ported, 71 upstream comparisons |
 | `gaussianBlur` with `vector.filter.BlurPlan` | `gaussianBlurPlanned` takes `graphics.BlurPlan`. `gaussianBlur` keeps the package's own plan | Ported |
 | `displacementMap` with a table | `displacementMapTable`. `displacementMap` takes a scale | Ported |
@@ -42,13 +42,38 @@ The two filter source images are also built with the Vel rasterizer and must
 equal the Silk sources byte for byte. All seven scenes, including the
 dashed curve strokes of `solids`, equal Silk's CPU pixels exactly.
 
+### Browser
+
+`vel task graphics scene-browser both` builds [the browser guest](browser/main.vel)
+for `wasm32-unknown-unknown` with each backend and runs it in Chromium with
+WebGPU. `vel task graphics browser` includes it. The guest runs the same
+[suite](tests/suite.vel) as the native test, so the scenes, recordings, Vel
+vector scenes, filters, CPU byte checks and tolerances are shared. Only the
+device and the readback differ:
+
+* The device comes from `DeviceRequest` with the WebGPU backend type, through
+  the C-ABI host in [gpu/browser/host.mjs](../../gpu/browser/host.mjs).
+* A browser cannot block on `mapAsync`. Each comparison copies its texture
+  into its own readback buffer, so the whole suite is submitted first. The
+  host then calls `scene_poll` once per turn of its event loop, and the guest
+  maps one buffer at a time with `Device.startMapRead` and judges it.
+
+On 2026-12-17, with Vel 712-4554a05bf422 and the CI release 690-18b32ddd7ddb,
+in Chromium 158 on SwiftShader,
+all 100 comparisons passed with both backends. The Vel CPU pixels and scene
+streams built in WebAssembly equal the Silk bytes as natively. The browser
+differs from the Silk CPU output in the same places as Lavapipe, and at most
+by one in every channel: projective images and gradients, turbulence and
+specular lighting, plus feBlend without compositing (comparison 57, two
+channels by one, tolerance 1).
+
 ## Remaining differences
 
 * The strict-math path needs a Metal device to exercise. It compiles and is
   selected by feature here, but has not run.
-* Silk also type checks this package for `wasm32`, where its WebGPU package
-  uses the browser. The Vel `webgpu` package loads Dawn at run time and has
-  no browser backend, so this package is native only.
+* Silk type checks this package for `wasm32`. Vel builds it for `wasm32`
+  with both backends and runs the upstream comparisons in Chromium. Other
+  browsers and hardware GPUs have not been run.
 * `encode` records into the device's active encoder. Silk passes the encoder
   explicitly. The effect is the same: one scene per renderer per submission.
 

@@ -1,40 +1,190 @@
-// Device-space A8 coverage retained independently of the paint. Compare
-// all edge endpoints relative to the visible integer origin, so translating
-// a shape by whole pixels can reuse its mask without quantizing curves.
+// Device-space coverage retained independently of the paint. A command
+// whose edges equal the ones it had in the previous replay, relative to
+// the integer origin of their bounds, reuses the strips the vector
+// rasterizer made for them, as Silk's path cache keeps coverage relative to
+// the path's pixel origin so that whole-pixel moves reuse it.
+//
+// The strip rasterizer gives every pixel the same coverage when its lines
+// move by whole pixels inside the canvas: each step works on differences
+// of coordinates, which stay exact. Its strips are grouped in four-row
+// bands aligned to y = 0 and gradients step along those strips, so a moved
+// mask is regrouped into the bands of its new place. A retained frame then
+// paints the same bytes as an uncached one.
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import svg.raster { CoverageRaster, paintBinary, paintBrush }
+import std.math { floor }
+import svg.raster { paintBinary, paintBrush }
+import svg.vector { Raster, paintBrushCoverage }
 import svg.edges { Edge }
-import svg.gradient { Brush, sample }
-import graphics.color
+import svg.gradient { Brush }
+import graphics.paint_shader { PaintStrip, PaintCoverage }
+
+const BAND: usize = 4;
+
+// The integer origin of edges and whether they all lie on the canvas.
+struct Origin { left: f64, top: f64, inside: bool }
+
+fn originOf(edges: &[Edge], width: usize, height: usize) -> Origin {
+  if (edges.len == 0) return { 0.0, 0.0, false };
+  x0 := edges[0].a.x;
+  y0 := edges[0].a.y;
+  x1 := x0;
+  y1 := y0;
+  for (i: usize = 0; i < edges.len; i++) {
+    e := edges[i];
+    x0 = e.a.x < x0 ? e.a.x : x0;
+    x0 = e.b.x < x0 ? e.b.x : x0;
+    y0 = e.a.y < y0 ? e.a.y : y0;
+    y0 = e.b.y < y0 ? e.b.y : y0;
+    x1 = e.a.x > x1 ? e.a.x : x1;
+    x1 = e.b.x > x1 ? e.b.x : x1;
+    y1 = e.a.y > y1 ? e.a.y : y1;
+    y1 = e.b.y > y1 ? e.b.y : y1;
+  }
+  inside := x0 >= 0.0 && y0 >= 0.0 && x1 <= @cast<f64>(width) && y1 <= @cast<f64>(height);
+  return { floor(x0), floor(y0), inside };
+}
+
+fn columnWord(alpha: &[u8], w: usize, rows: usize, x: usize, band: usize, count: usize, x0: i64, y0: i64) -> u32;
 
 owned struct Mask {
   edges: Vec<Edge>,
-  bytes: Vec<u8>,
-  left: usize, top: usize, width: usize, height: usize,
+  origin: Origin,
+  // Strips at the current place, with the alpha words before binary
+  // thresholding and, for binary masks, after it.
+  strips: Vec<PaintStrip>,
+  words: Vec<u32>,
+  thresholded: Vec<u32>,
+  width: usize, height: usize,
   evenOdd: bool, binary: bool,
 }
 
 impl Mask {
-  fn matches(self: &Self, raster: &CoverageRaster, edges: &[Edge], evenOdd: bool, binary: bool) -> bool {
-    if (self.width!=raster.right-raster.left || self.height!=raster.bottom-raster.top ||
-        self.evenOdd!=evenOdd || self.binary!=binary || self.edges.len()!=edges.len) return false;
-    dx:=@cast<f64>(raster.left)-@cast<f64>(self.left);
-    dy:=@cast<f64>(raster.top)-@cast<f64>(self.top);
+  // The whole-pixel offset from this mask to edges, when they match.
+  fn offset(self: &Self, edges: &[Edge], origin: Origin, width: usize, height: usize, evenOdd: bool,
+      binary: bool) -> Option<Origin> {
+    if (self.width!=width || self.height!=height || self.evenOdd!=evenOdd || self.binary!=binary ||
+        self.edges.len()!=edges.len) return .None;
+    dx := origin.left-self.origin.left;
+    dy := origin.top-self.origin.top;
+    if ((dx!=0.0 || dy!=0.0) && !(origin.inside && self.origin.inside)) return .None;
     old:=self.edges.asSlice();
     for (i: usize=0;i<edges.len;i++) {
       if (old[i].a.x+dx!=edges[i].a.x || old[i].a.y+dy!=edges[i].a.y ||
-          old[i].b.x+dx!=edges[i].b.x || old[i].b.y+dy!=edges[i].b.y) return false;
+          old[i].b.x+dx!=edges[i].b.x || old[i].b.y+dy!=edges[i].b.y) return .None;
     }
-    return true;
+    return .Some({ dx, dy, true });
   }
+
+  fn paintWords(self: &Self) -> &[u32] {
+    return self.binary ? self.thresholded.asSlice() : self.words.asSlice();
+  }
+
+  fn threshold(self: &mut Self) -> Result<bool,AllocError> {
+    self.thresholded.clear();
+    if (!self.binary) return .Ok(true);
+    try self.thresholded.pushSlice(self.words.asSlice());
+    words := self.thresholded.asMutSlice();
+    // As Coverage.binarize: each high bit selects its whole byte.
+    for (i: usize = 0; i < words.len; i++) words[i] = ((words[i] >> 7) & 0x01010101u32) * 255;
+    return .Ok(true);
+  }
+
+  // Move the strips by whole pixels and regroup them into the bands the
+  // rasterizer makes at the new place, as Coverage.emitBand groups runs of
+  // empty, solid and partial columns.
+  fn move(self: &mut Self, a: AllocRef, dx: i64, dy: i64) -> Result<bool,AllocError> {
+    strips := self.strips.asSlice();
+    if (strips.len == 0) return .Ok(true);
+    h := self.height;
+    left := strips[0].x;
+    right := left;
+    top := strips[0].y;
+    bottom := top;
+    for (i: usize = 0; i < strips.len; i++) {
+      s := strips[i];
+      left = s.x < left ? s.x : left;
+      right = s.x+s.width > right ? s.x+s.width : right;
+      top = s.y < top ? s.y : top;
+      end := s.y+@cast<u32>(BAND) < @cast<u32>(h) ? s.y+@cast<u32>(BAND) : @cast<u32>(h);
+      bottom = end > bottom ? end : bottom;
+    }
+    w: usize = right-left;
+    rows: usize = bottom-top;
+    dense := try Vec<u8>.zeroed(a,w*rows);
+    alpha := dense.asMutSlice();
+    words := self.words.asSlice();
+    for (i: usize = 0; i < strips.len; i++) {
+      s := strips[i];
+      for (c: usize = 0; c < s.width; c++) {
+        word: u32 = s.solid ? 0xffffffffu32 : words[s.base+c];
+        for (j: usize = 0; j < BAND && s.y+j < h; j++)
+          alpha[(s.y+j-top)*w+s.x+c-left] = @cast<u8>(word >> (@cast<u32>(j)*8));
+      }
+    }
+    // The pixel rectangle at the new place, on the canvas.
+    nx0 := @cast<i64>(left)+dx;
+    ny0 := @cast<i64>(top)+dy;
+    nx1 := nx0+@cast<i64>(w);
+    ny1 := ny0+@cast<i64>(rows);
+    if (nx0 < 0) nx0 = 0;
+    if (ny0 < 0) ny0 = 0;
+    if (nx1 > @cast<i64>(self.width)) nx1 = @cast<i64>(self.width);
+    if (ny1 > @cast<i64>(h)) ny1 = @cast<i64>(h);
+    moved := Vec<PaintStrip>.new(a);
+    movedWords := Vec<u32>.new(a);
+    if (nx0 < nx1 && ny0 < ny1) {
+      x0: usize = @cast<usize>(nx0);
+      x1: usize = @cast<usize>(nx1);
+      for (band := @cast<usize>(ny0)-@cast<usize>(ny0)%BAND; band < @cast<usize>(ny1); band += BAND) {
+        count := h-band < BAND ? h-band : BAND;
+        full: u32 = count >= BAND ? 0xffffffffu32 : (1u32 << (@cast<u32>(count)*8))-1;
+        x := x0;
+        while (x < x1) {
+          // The word and kind of column x: 0 empty, 1 partial, 2 solid.
+          word := columnWord(alpha,w,rows,x,band,count,dx+@cast<i64>(left),dy+@cast<i64>(top));
+          kind: u8 = word == 0 ? 0 : (word == full ? 2 : 1);
+          end := x+1;
+          base := movedWords.len();
+          if (kind == 1) try movedWords.push(word);
+          while (end < x1) {
+            next := columnWord(alpha,w,rows,end,band,count,dx+@cast<i64>(left),dy+@cast<i64>(top));
+            nextKind: u8 = next == 0 ? 0 : (next == full ? 2 : 1);
+            if (nextKind != kind) break;
+            if (kind == 1) try movedWords.push(next);
+            end++;
+          }
+          if (kind == 1) try moved.push({ @cast<u32>(x), @cast<u32>(band), @cast<u32>(end-x), base, false });
+          else if (kind == 2) try moved.push({ @cast<u32>(x), @cast<u32>(band), @cast<u32>(end-x), 0, true });
+          x = end;
+        }
+      }
+    }
+    self.strips = moved;
+    self.words = movedWords;
+    return self.threshold();
+  }
+}
+
+// The four alpha bytes of canvas column x in the band at row band, read
+// from dense rows whose top left pixel is now at (x0, y0).
+fn columnWord(alpha: &[u8], w: usize, rows: usize, x: usize, band: usize, count: usize, x0: i64, y0: i64) -> u32 {
+  c := @cast<i64>(x)-x0;
+  if (c < 0 || c >= @cast<i64>(w)) return 0;
+  word: u32 = 0;
+  for (j: usize = 0; j < count; j++) {
+    r := @cast<i64>(band+j)-y0;
+    if (r < 0 || r >= @cast<i64>(rows)) continue;
+    word |= @cast<u32>(alpha[@cast<usize>(r)*w+@cast<usize>(c)]) << (@cast<u32>(j)*8);
+  }
+  return word;
 }
 
 pub owned struct CoverageCache {
   a: AllocRef,
   masks: Vec<Mask>,
-  raster: CoverageRaster,
+  raster: Raster,
   next: usize,
   used: usize,
   pub limit: usize,
@@ -44,62 +194,63 @@ pub owned struct CoverageCache {
 
 impl CoverageCache {
   pub fn make(a: AllocRef) -> Self {
-    return {.a=a,.masks=Vec<Mask>.new(a),.raster=CoverageRaster.make(a),.limit=16777216};
+    return {.a=a,.masks=Vec<Mask>.new(a),.raster=Raster.make(a,0,0),.limit=16777216};
   }
 
   pub fn begin(self: &mut Self) { self.next=0; self.used=0; }
   pub fn finish(self: &mut Self) { self.masks.truncate(self.next); }
 
-  fn prepare(self: &mut Self, edges: &[Edge], evenOdd: bool, binary: bool) -> Result<bool,AllocError> {
+  fn prepare(self: &mut Self, edges: &[Edge], width: usize, height: usize, evenOdd: bool, binary: bool) -> Result<bool,AllocError> {
     index:=self.next;
     self.next++;
-    if (index<self.masks.len() && self.masks.asSlice()[index].matches(&self.raster,edges,evenOdd,binary)) {
-      self.hits++;
-      return .Ok(true);
+    origin:=originOf(edges,width,height);
+    if (index<self.masks.len()) {
+      if let .Some(offset) = self.masks.asSlice()[index].offset(edges,origin,width,height,evenOdd,binary) {
+        self.hits++;
+        if (offset.left==0.0 && offset.top==0.0) return .Ok(true);
+        mask:=&mut self.masks.asMutSlice()[index];
+        try mask.move(self.a,@cast<i64>(offset.left),@cast<i64>(offset.top));
+        mask.edges.clear();
+        try mask.edges.pushSlice(edges);
+        mask.origin=origin;
+        return .Ok(true);
+      }
     }
     self.misses++;
-    r:=&mut self.raster;
-    mask: Mask={.edges=Vec<Edge>.new(self.a),.bytes=Vec<u8>.new(self.a),.left=r.left,.top=r.top,
-      .width=r.right-r.left,.height=r.bottom-r.top,.evenOdd=evenOdd,.binary=binary};
+    mask: Mask={.edges=Vec<Edge>.new(self.a),.origin=origin,.strips=Vec<PaintStrip>.new(self.a),
+      .words=Vec<u32>.new(self.a),.thresholded=Vec<u32>.new(self.a),
+      .width=width,.height=height,.evenOdd=evenOdd,.binary=binary};
     try mask.edges.pushSlice(edges);
-    try mask.bytes.reserveExact(mask.width*mask.height);
-    for (y:=r.top;y<r.bottom;y++) {
-      if (binary) {
-        if (!r.scanBinary(edges,evenOdd,y)) return .Ok(false);
-      } else if (!r.scan(edges,evenOdd,y)) return .Ok(false);
-      try mask.bytes.pushSlice(r.alpha());
-    }
-    if (index==self.masks.len()) { try self.masks.push(mask); }
+    self.raster.prepare(width,height);
+    if (!self.raster.cover(edges,evenOdd,false)) return .Ok(false);
+    try mask.strips.pushSlice(self.raster.coverage.paintStrips());
+    try mask.words.pushSlice(self.raster.coverage.alphaWords());
+    try mask.threshold();
+    if (index>=self.masks.len()) { try self.masks.push(mask); }
     else self.masks.asMutSlice()[index]=mask;
     return .Ok(true);
   }
 
+  // The coverage the replayed command at index paints, for tests.
+  pub fn coverage(self: &Self, index: usize) -> Option<PaintCoverage> {
+    if (index>=self.masks.len()) return .None;
+    mask:=&self.masks.asSlice()[index];
+    return .Some(PaintCoverage.sparse(@cast<u32>(mask.width),@cast<u32>(mask.height),mask.strips.asSlice(),mask.paintWords()));
+  }
+
   pub fn paint(self: &mut Self,pixels: &mut [u32],width: usize,height: usize,
       edges: &[Edge],brush: &Brush,evenOdd: bool,binary: bool) -> bool {
-    if (!self.raster.begin(width,height,edges)) return false;
-    if (self.raster.bottom==0) return true;
-    left:=self.raster.left;
-    top:=self.raster.top;
-    cost:=(self.raster.right-left)*(self.raster.bottom-top)+32*edges.len+128;
+    if (width==0 || height==0 || height>pixels.len/width) return false;
+    cost:=64*edges.len+128;
     if (cost>self.limit-self.used) {
       self.misses++;
       if (binary) return paintBinary(self.a,pixels,width,height,edges,brush,evenOdd);
       return paintBrush(self.a,pixels,width,height,edges,brush,evenOdd);
     }
     self.used+=cost;
-    if (!match self.prepare(edges,evenOdd,binary) { .Ok(ok)=>ok,.Err(_)=>false }) return false;
+    if (!match self.prepare(edges,width,height,evenOdd,binary) { .Ok(ok)=>ok,.Err(_)=>false }) return false;
     mask:=&self.masks.asSlice()[self.next-1];
-    alpha:=mask.bytes.asSlice();
-    for (y: usize=0;y<mask.height;y++) {
-      base:=(top+y)*width+left;
-      for (x: usize=0;x<mask.width;x++) {
-        a:=alpha[y*mask.width+x];
-        if (a==0) continue;
-        source:=brush.count==0 ? brush.solid : sample(brush,left+x,top+y);
-        if (a==255 && (source&255)==255) pixels[base+x]=source;
-        else pixels[base+x]=color.over(color.opacity(source,a),pixels[base+x]);
-      }
-    }
-    return true;
+    c:=PaintCoverage.sparse(@cast<u32>(width),@cast<u32>(height),mask.strips.asSlice(),mask.paintWords());
+    return paintBrushCoverage(pixels[..width*height],width,&c,brush);
   }
 }

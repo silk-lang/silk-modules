@@ -4,15 +4,19 @@ import svg.text_fonts as documentFonts { Alias }
 // use the same author rules and selector ancestry as geometric elements.
 import svg.xml { Tag, get }
 import svg.numeric { Cursor, letter, whitespace }
-import svg.style as style { Style, property, length }
+import svg.style as style { Style, length }
+import svg.document_styles { presentationAttribute }
 import svg.layer { find }
 import svg.path { Segment, parsePath, points, append, segment }
 import svg.shapes { transform, rectangle, ellipse }
+import svg.css_transform as pivots
 import svg.text as text { Layout, Span, Character, TextLength, OnPath, Offset, Region, Align }
-import css { Cascade, Element, Entry, Origin, Priority }
+import css { Cascade, Element, Entry, Origin, Priority, parseColor }
 import graphics.geometry as g
 import graphics.math as m
 import fonts { Font }
+import fonts.variation_store { Coords }
+import svg.font_metrics as metrics
 import fonts.buffer { next }
 import fonts.faces as matching { Request }
 import std.collections.vec { Vec }
@@ -37,6 +41,9 @@ pub struct PaintSpan {
   opticalOff: bool,
   sizeAdjust: f64,
   computedSize: f64,
+  rootSize: f64,
+  xRatio: f64,
+  lineRatio: f64,
   pub strokeFirst: bool,
 }
 
@@ -54,13 +61,204 @@ pub owned struct Text {
   pub last: Align,
   trimEnd: bool,
   forced: bool,
+  pathsAllowed: bool,
+  xRatio: f64,
+  lineRatio: f64,
+  // The use elements and their targets the text is rendered through.
+  hosts: [16]usize,
+  hostCount: usize,
   a: AllocRef,
 }
 
-fn size(input: str, basis: f64, fallback: f64) -> f64 {
+// CSS Fonts 4 absolute size keywords at the 16px initial size, from the
+// original's medium-relative table.
+const KEYWORDS: [8]str = {"xx-small","x-small","small","medium","large","x-large","xx-large","xxx-large"};
+const SIZES: [8]f64 = {9.6,12.0,14.24,16.0,19.2,24.0,32.0,48.0};
+
+// larger and smaller interpolate inside the keyword table, as the original does.
+fn relativeSize(parent: f64, larger: bool) -> f64 {
+  for (i: usize = 0; i+1 < 8; i++) {
+    if (parent >= SIZES[i] && parent <= SIZES[i+1]) {
+      fraction := (parent-SIZES[i])/(SIZES[i+1]-SIZES[i]);
+      first := larger ? SIZES[i+1] : (i > 0 ? SIZES[i-1] : SIZES[i]/1.2);
+      second := larger ? (i+2 < 8 ? SIZES[i+2] : SIZES[i+1]*1.2) : SIZES[i];
+      return first+fraction*(second-first);
+    }
+  }
+  return larger ? parent*1.2 : parent/1.2;
+}
+
+// The computed font-size, or None when the value is invalid and the parent
+// size stays. Font-relative units use the parent font; ex uses the host face
+// x-height ratio, which scales with the size as in the original.
+pub fn fontSize(value: str, parent: f64, root: f64, xRatio: f64) -> Option<f64> {
+  value = trimAscii(value);
+  if (value.len == 0) return .None;
+  for (i: usize = 0; i < 8; i++) if (eq(value,KEYWORDS[i])) return .Some(SIZES[i]);
+  if (eq(value,"larger")) return .Some(relativeSize(parent,true));
+  if (eq(value,"smaller")) return .Some(relativeSize(parent,false));
+  c := Cursor.new(value);
+  v := match c.number() { .Some(x) => x, .None => { return .None; } };
+  unit := value[c.at..];
+  if (eq(unit,"em")) v *= parent;
+  else if (eq(unit,"ex")) v *= parent*xRatio;
+  else if (eq(unit,"rem")) v *= root;
+  else if (eq(unit,"%")) v *= parent*0.01;
+  else {
+    v = length(value,parent,-1.0);
+    if (v < 0.0) return .None;
+  }
+  if (v < 0.0 || !(v < 1e300)) return .None;
+  return .Some(v);
+}
+
+// The computed font-weight. Numbers outside 1..1000 are invalid.
+pub fn fontWeight(value: str, parent: f64) -> f64 {
+  value = trimAscii(value);
+  if (eq(value,"normal")) return 400.0;
+  if (eq(value,"bold")) return 700.0;
+  if (eq(value,"bolder")) {
+    if (parent < 350.0) return 400.0;
+    if (parent < 550.0) return 700.0;
+    if (parent < 900.0) return 900.0;
+    return parent;
+  }
+  if (eq(value,"lighter")) {
+    if (parent < 100.0) return parent;
+    if (parent < 550.0) return 100.0;
+    if (parent < 750.0) return 400.0;
+    return 700.0;
+  }
+  c := Cursor.new(value);
+  v := match c.number() { .Some(x) => x, .None => { return parent; } };
+  if (c.at != value.len || v < 1.0 || v > 1000.0) return parent;
+  return v;
+}
+
+const STRETCHES: [9]str = {"ultra-condensed","extra-condensed","condensed","semi-condensed","normal",
+  "semi-expanded","expanded","extra-expanded","ultra-expanded"};
+const WIDTHS: [9]f64 = {50.0,62.5,75.0,87.5,100.0,112.5,125.0,150.0,200.0};
+
+// The computed font-stretch percentage; negative or unknown values are invalid.
+pub fn fontStretch(value: str, parent: f64) -> f64 {
+  value = trimAscii(value);
+  for (i: usize = 0; i < 9; i++) if (eq(value,STRETCHES[i])) return WIDTHS[i];
+  if (!endsWith(value,"%")) return parent;
+  v := length(value,100.0,-1.0);
+  return v < 0.0 ? parent : v;
+}
+
+fn sizeToken(token: str) -> bool {
+  for (i: usize = 0; i < 8; i++) if (eq(token,KEYWORDS[i])) return true;
+  if (eq(token,"larger") || eq(token,"smaller")) return true;
+  c := Cursor.new(token);
+  match c.number() { .Some(_) => {}, .None => { return false; } };
+  unit := token[c.at..];
+  if (unit.len == 0) return eq(token,"0");
+  if (eq(unit,"%")) return true;
+  for (i: usize = 0; i < unit.len; i++) if (!letter(unit[i])) return false;
+  return true;
+}
+
+// One longhand of the CSS font shorthand: [style variant weight stretch]
+// size[/line-height] family. Omitted longhands take their initial values.
+// Empty means the shorthand is invalid.
+pub fn fontLonghand<'a>(value: str<'a>, target: str) -> str<'a> {
+  value = trimAscii(value);
+  style := "normal"; variant := "normal"; weight := "normal"; stretch := "normal";
+  count: usize = 0;
+  at: usize = 0;
+  while (true) {
+    while (at < value.len && whitespace(value[at])) at++;
+    if (at >= value.len) return "";
+    end := at;
+    while (end < value.len && !whitespace(value[end]) && value[end] != 47) end++;
+    token := value[at..end];
+    if (sizeToken(token)) break;
+    count++;
+    if (count > 4) return "";
+    if (eq(token,"normal")) {}
+    else if (eq(token,"italic") || eq(token,"oblique")) style = token;
+    else if (eq(token,"small-caps")) variant = token;
+    else if (eq(token,"bold") || eq(token,"bolder") || eq(token,"lighter")) weight = token;
+    else {
+      stretched := false;
+      for (i: usize = 0; i < 9; i++) if (eq(token,STRETCHES[i])) { stretch = token; stretched = true; }
+      if (!stretched) {
+        c := Cursor.new(token);
+        match c.number() { .Some(_) => {}, .None => { return ""; } };
+        if (c.at != token.len) return "";
+        weight = token;
+      }
+    }
+    at = end;
+  }
+  end := at;
+  while (end < value.len && !whitespace(value[end]) && value[end] != 47) end++;
+  fontSizeText := value[at..end];
+  lineText := "normal";
+  at = end;
+  while (at < value.len && whitespace(value[at])) at++;
+  if (at < value.len && value[at] == 47) {
+    at++;
+    while (at < value.len && whitespace(value[at])) at++;
+    stop := at;
+    while (stop < value.len && !whitespace(value[stop])) stop++;
+    if (stop == at) return "";
+    lineText = value[at..stop];
+    at = stop;
+  }
+  familyText := trimAscii(value[at..]);
+  if (familyText.len == 0) return "";
+  if (eq(target,"font-style")) return style;
+  if (eq(target,"font-variant") || eq(target,"font-variant-caps")) return variant;
+  if (eq(target,"font-weight")) return weight;
+  if (eq(target,"font-stretch")) return stretch;
+  if (eq(target,"font-size")) return fontSizeText;
+  if (eq(target,"line-height")) return lineText;
+  if (eq(target,"font-family")) return familyText;
+  if (eq(target,"font-kerning") || eq(target,"font-optical-sizing")) return "auto";
+  if (eq(target,"font-size-adjust")) return "none";
+  return "normal";
+}
+
+// A property from the cascade, else from a presentation attribute. Other
+// attributes are not styling, as in the original.
+fn property<'a>(c: &Cascade<'a>, attrs: str<'a>, name: str) -> str<'a> {
+  if (c.len() != 0) {
+    value := c.get(name);
+    if (value.len != 0) return value;
+  }
+  if (!presentationAttribute("text",name)) return "";
+  return trimAscii(get(attrs,name));
+}
+
+// A font longhand, unless a later font shorthand in the same cascade sets it.
+fn fontProperty<'a>(c: &Cascade<'a>, attrs: str<'a>, name: str) -> str<'a> {
+  if (c.len() != 0) {
+    shorthand := c.winner("font");
+    if (shorthand < c.len()) {
+      own := c.winner(name);
+      if (own == c.len() || own < shorthand) {
+        component := fontLonghand(c.get("font"),name);
+        if (component.len != 0) return component;
+      }
+    }
+  }
+  return property(c,attrs,name);
+}
+
+fn size(input: str, basis: f64, fallback: f64, xRatio: f64) -> f64 {
+  if (endsWith(input,"rem")) return fallback;
   if (endsWith(input,"em")) return length(input[..input.len-2],1.0,1.0)*basis;
-  if (endsWith(input,"ex")) return length(input[..input.len-2],1.0,1.0)*basis*0.5;
+  if (endsWith(input,"ex")) return length(input[..input.len-2],1.0,1.0)*basis*xRatio;
   return length(input,basis,fallback);
+}
+
+fn spacing(input: str, em: f64, fallback: f64, xRatio: f64) -> f64 {
+  if (eq(input,"normal")) return 0.0;
+  if (endsWith(input,"%")) return length(input,0.0,fallback);
+  return size(input,em,fallback,xRatio);
 }
 
 fn baseline(name: str, fallback: text.Baseline) -> text.Baseline {
@@ -114,33 +312,36 @@ fn settings(s: &mut Span, value: str, axes: bool) {
 }
 
 fn family(s: &mut Span, faces: &[Font], aliases: &[Alias], names: str, request: Request) {
-  if (names.len == 0) return;
+  if (faces.len == 0) return;
   s.faceCount = 0;
   s.oblique = 0.0;
   s.bold = false;
-  start: usize = 0;
-  while (start < names.len && s.faceCount < 16) {
-    end := match findByte(names,44,start) { .Some(i) => i, .None => names.len };
-    name := trimAscii(names[start..end]);
-    if (name.len >= 2 && (name[0] == 34 || name[0] == 39) && name[name.len-1] == name[0]) name = name[1..name.len-1];
-    match documentFonts.select(faces,aliases,name,request) {
-      .Some(selection) => {
-        if (s.faceCount == 0) {
-          s.oblique = selection.syntheticOblique;
-          s.bold = selection.syntheticBold;
-        }
-        s.prefer(selection.face);
-      },
-      .None => {},
-    };
-    start = end+1;
+  buffer: [256]u8 = {};
+  pos: usize = 0;
+  while (pos < names.len) {
+    entry := match documentFonts.nextFamily(names,&mut pos,buffer[..]) { .Some(v) => v, .None => { break; } };
+    choice := entry.named ? documentFonts.select(faces,aliases,@cast<str>(buffer[..entry.len]),request)
+      : documentFonts.generic(faces,aliases,entry.kind,request);
+    if let .Some(selection) = choice { s.select(selection.face,selection.syntheticBold,selection.syntheticOblique); }
   }
-  if (s.faceCount != 0) {
-    for (i: usize = 0; i < faces.len && s.faceCount < 16; i++) {
+  // System fallback is every installed family in face order.
+  from: usize = 0;
+  while (true) {
+    found := match documentFonts.fallback(faces,aliases,from,request) { .Some(v) => v, .None => { break; } };
+    s.select(found.selection.face,found.selection.syntheticBold,found.selection.syntheticOblique);
+    from = found.next;
+  }
+  if (from == 0 && s.faceCount != 0) {
+    // No family table. Keep the supplied face order as the fallback.
+    for (i: usize = 0; i < faces.len; i++) {
       j: usize = 0;
       while (j < s.faceCount && s.faces[j] != i) j++;
-      if (j == s.faceCount) s.prefer(i);
+      if (j == s.faceCount) s.select(i,false,0.0);
     }
+  }
+  if (s.faceCount != 0) {
+    s.bold = s.faceBold[0];
+    s.oblique = s.faceOblique[0];
   }
 }
 
@@ -172,30 +373,65 @@ fn variants(s: &mut Span, value: str) {
   }
 }
 
+// The lines of text-decoration or text-decoration-line: whitespace separated
+// keywords, where other shorthand components may appear. An unknown token
+// invalidates the value.
+pub fn decorationLines(value: str) -> u8 {
+  lines: u8 = 0;
+  at: usize = 0;
+  while (at < value.len) {
+    while (at < value.len && whitespace(value[at])) at++;
+    if (at >= value.len) break;
+    end := at;
+    depth: usize = 0;
+    while (end < value.len && (depth > 0 || !whitespace(value[end]))) {
+      if (value[end] == 40) depth++;
+      if (value[end] == 41 && depth > 0) depth--;
+      end++;
+    }
+    token := value[at..end];
+    at = end;
+    if (eq(token,"underline")) lines |= 1;
+    else if (eq(token,"overline")) lines |= 2;
+    else if (eq(token,"line-through")) lines |= 4;
+    else if (eq(token,"none") || eq(token,"blink") || eq(token,"solid") || eq(token,"double") ||
+        eq(token,"dotted") || eq(token,"dashed") || eq(token,"wavy") || eq(token,"auto") ||
+        eq(token,"from-font") || eq(token,"currentColor")) {}
+    else if (match parseColor(token) { .Some(_) => true, .None => false }) {}
+    else if (length(token,1.0,-1.0) >= 0.0) {}
+    else return 0;
+  }
+  return lines;
+}
+
 fn presentation(s: &mut Span, paint: &mut PaintSpan, faces: &[Font], aliases: &[Alias], c: &Cascade, attrs: str) {
-  paint.computedSize = m.max(0.0,size(property(c,attrs,"font-size"),paint.computedSize,paint.computedSize));
+  if (c.len() != 0 && c.winner("font") < c.len() && fontLonghand(c.get("font"),"font-size").len != 0) s.featureCount = 0;
+  fontSizeValue := fontProperty(c,attrs,"font-size");
+  if let .Some(v) = fontSize(fontSizeValue,paint.computedSize,paint.rootSize,paint.xRatio) { paint.computedSize = v; }
+  if (paint.rootSize < 0.0) paint.rootSize = paint.computedSize;
   s.size = paint.computedSize;
-  weight := property(c,attrs,"font-weight");
-  if (weight.len != 0) paint.request.weight = eq(weight,"bold") ? 700.0 : length(weight,1.0,400.0);
-  fontStyle := property(c,attrs,"font-style");
+  weight := fontProperty(c,attrs,"font-weight");
+  if (weight.len != 0) paint.request.weight = fontWeight(weight,paint.request.weight);
+  fontStyle := fontProperty(c,attrs,"font-style");
   if (eq(fontStyle,"italic")) paint.request.style = .Italic;
   if (eq(fontStyle,"oblique")) paint.request.style = .Oblique;
   if (eq(fontStyle,"normal")) paint.request.style = .Normal;
-  stretch := property(c,attrs,"font-stretch");
-  if (stretch.len != 0) paint.request.width = length(stretch,100.0,100.0);
-  names := property(c,attrs,"font-family");
+  stretch := fontProperty(c,attrs,"font-stretch");
+  if (stretch.len != 0) paint.request.width = fontStretch(stretch,paint.request.width);
+  names := fontProperty(c,attrs,"font-family");
+  if (!documentFonts.validFamilies(names)) names = "";
   if (names.len != 0) paint.families = names;
-  if (names.len != 0 || fontStyle.len != 0 || weight.len != 0 || stretch.len != 0)
+  if (names.len != 0 || fontStyle.len != 0 || weight.len != 0 || stretch.len != 0 || s.faceCount == 0)
     family(s,faces,aliases,paint.families,paint.request);
-  adjust := property(c,attrs,"font-size-adjust");
+  adjust := fontProperty(c,attrs,"font-size-adjust");
   if (adjust.len != 0) paint.sizeAdjust = length(adjust,1.0,-1.0);
   primary := s.faceCount > 0 ? s.faces[0] : 0;
   if (paint.sizeAdjust >= 0.0 && primary < faces.len) match text.aspect(&faces[primary]) {
     .Some(ratio) => { s.size *= paint.sizeAdjust / ratio; }, .None => {},
   };
-  optical := property(c,attrs,"font-optical-sizing");
+  optical := fontProperty(c,attrs,"font-optical-sizing");
   if (optical.len != 0) paint.opticalOff = eq(optical,"none");
-  axes := property(c,attrs,"font-variation-settings");
+  axes := fontProperty(c,attrs,"font-variation-settings");
   if (axes.len != 0) paint.axes = axes;
   s.variationCount = 0;
   if (primary < faces.len && faces[primary].fvar.len > 0) {
@@ -206,33 +442,30 @@ fn presentation(s: &mut Span, paint: &mut PaintSpan, faces: &[Font], aliases: &[
     if (!paint.opticalOff) { opticalSize := @cast<f32>(s.size); s.axis("opsz",opticalSize); }
   }
   settings(s,paint.axes,true);
-  variants(s,property(c,attrs,"font-variant"));
-  variants(s,property(c,attrs,"font-variant-caps"));
-  variants(s,property(c,attrs,"font-variant-numeric"));
-  variants(s,property(c,attrs,"font-variant-ligatures"));
-  variants(s,property(c,attrs,"font-variant-position"));
+  variants(s,fontProperty(c,attrs,"font-variant"));
+  variants(s,fontProperty(c,attrs,"font-variant-caps"));
+  variants(s,fontProperty(c,attrs,"font-variant-numeric"));
+  variants(s,fontProperty(c,attrs,"font-variant-ligatures"));
+  variants(s,fontProperty(c,attrs,"font-variant-position"));
   kern := property(c,attrs,"kerning");
-  fixed := kern.len != 0 && !eq(kern,"auto");
-  if (fixed || eq(property(c,attrs,"font-kerning"),"none")) s.feature("kern",0);
-  settings(s,property(c,attrs,"font-feature-settings"),false);
+  // A kerning length turns kerning off; percentages are not lengths there.
+  fixed := kern.len != 0 && !eq(kern,"auto") && !endsWith(kern,"%");
+  if (fixed || eq(fontProperty(c,attrs,"font-kerning"),"none")) s.feature("kern",0);
+  settings(s,fontProperty(c,attrs,"font-feature-settings"),false);
   order := property(c,attrs,"paint-order");
   if (order.len > 0) paint.strokeFirst = startsWith(order,"stroke");
   anchor := property(c,attrs,"text-anchor");
   if (eq(anchor,"start")) s.anchor = .Start;
   if (eq(anchor,"middle")) s.anchor = .Middle;
   if (eq(anchor,"end")) s.anchor = .End;
-  s.letterSpacing = size(property(c,attrs,"letter-spacing"),s.size,s.letterSpacing);
-  if (fixed) s.letterSpacing += size(kern,s.size,0.0);
-  s.wordSpacing = size(property(c,attrs,"word-spacing"),s.size,s.wordSpacing);
+  // Spacing percentages resolve against zero in the original.
+  s.letterSpacing = spacing(property(c,attrs,"letter-spacing"),s.size,s.letterSpacing,paint.xRatio);
+  if (fixed) s.letterSpacing += size(kern,s.size,0.0,paint.xRatio);
+  s.wordSpacing = spacing(property(c,attrs,"word-spacing"),s.size,s.wordSpacing,paint.xRatio);
   s.dominant = baseline(property(c,attrs,"dominant-baseline"),s.dominant);
   align := property(c,attrs,"alignment-baseline");
   s.alignment = .None;
   if (align.len != 0 && !eq(align,"baseline")) s.alignment = .Some(baseline(align,s.dominant));
-  shift := property(c,attrs,"baseline-shift");
-  s.shift = .Length;
-  s.shiftValue = size(shift,s.size,0.0);
-  if (eq(shift,"sub")) s.shift = .Sub;
-  if (eq(shift,"super")) s.shift = .Super;
   direction := property(c,attrs,"direction");
   if (direction.len != 0) s.rtl = eq(direction,"rtl");
   bidi := property(c,attrs,"unicode-bidi");
@@ -240,8 +473,10 @@ fn presentation(s: &mut Span, paint: &mut PaintSpan, faces: &[Font], aliases: &[
   if (eq(bidi,"isolate-override")) s.bidi = .IsolateOverride;
   if (eq(bidi,"plaintext")) s.bidi = .Plaintext;
   writing := property(c,attrs,"writing-mode");
-  if (eq(writing,"vertical-rl") || eq(writing,"tb")) s.writing = .VerticalRl;
+  // The SVG 1.1 values compute to their CSS equivalents.
+  if (eq(writing,"vertical-rl") || eq(writing,"tb") || eq(writing,"tb-rl")) s.writing = .VerticalRl;
   if (eq(writing,"vertical-lr")) s.writing = .VerticalLr;
+  if (eq(writing,"horizontal-tb") || eq(writing,"lr") || eq(writing,"lr-tb") || eq(writing,"rl") || eq(writing,"rl-tb")) s.writing = .HorizontalTb;
   if (writing.len > 0 && s.writing != .HorizontalTb && property(c,attrs,"dominant-baseline").len == 0) s.dominant = .Central;
   legacy := property(c,attrs,"glyph-orientation-vertical");
   if (legacy.len != 0 && !eq(legacy,"auto")) s.orientation = startsWith(legacy,"90") ? text.TextOrientation.Sideways : text.TextOrientation.Upright;
@@ -249,38 +484,44 @@ fn presentation(s: &mut Span, paint: &mut PaintSpan, faces: &[Font], aliases: &[
   if (eq(orientation,"upright")) s.orientation = .Upright;
   if (eq(orientation,"sideways")) s.orientation = .Sideways;
   if (eq(orientation,"mixed")) s.orientation = .Mixed;
-  line := property(c,attrs,"line-height");
+  line := fontProperty(c,attrs,"line-height");
   if (paint.lineFactor > 0.0) s.lineHeight = .Some(paint.lineFactor*s.size);
   if (line.len > 0) {
     paint.lineFactor = 0.0;
     if (eq(line,"normal")) s.lineHeight = .None;
     else {
-      n := size(line,s.size,s.size);
+      n := size(line,s.size,s.size,paint.xRatio);
       last := line[line.len-1];
       if (last >= 48 && last <= 57) { paint.lineFactor = n; n *= s.size; }
       s.lineHeight = .Some(n);
     }
   }
+  // Baseline-shift percentages refer to the line height, the host face's
+  // normal line height when line-height is normal.
+  shift := property(c,attrs,"baseline-shift");
+  s.shift = .Length;
+  lineBasis := match s.lineHeight { .Some(v) => v, .None => paint.lineRatio*s.size };
+  s.shiftValue = size(shift,lineBasis,0.0,paint.xRatio);
+  if (endsWith(shift,"em") || endsWith(shift,"ex")) s.shiftValue = size(shift,s.size,0.0,paint.xRatio);
+  if (eq(shift,"sub")) s.shift = .Sub;
+  if (eq(shift,"super")) s.shift = .Super;
   space := property(c,attrs,"white-space");
   if (space.len > 0) {
     paint.breaks = startsWith(space,"pre") || eq(space,"break-spaces");
     paint.preserve = paint.breaks && !eq(space,"pre-line");
     paint.nowrap = eq(space,"nowrap") || eq(space,"pre");
-  } else if (get(attrs,"xml:space").len != 0) {
-    paint.preserve = eq(get(attrs,"xml:space"),"preserve");
+  } else if (eq(get(attrs,"xml:space"),"preserve")) {
+    // As a user agent rule, xml:space="preserve" sets preserve-spaces;
+    // "default" sets nothing, so an inherited preserve stays.
+    paint.preserve = true;
     paint.breaks = false;
   }
   wrap := property(c,attrs,"text-wrap-mode");
   if (wrap.len > 0) paint.nowrap = eq(wrap,"nowrap");
-  paint.thickness = size(property(c,attrs,"text-decoration-thickness"),s.size,-1.0);
+  paint.thickness = size(property(c,attrs,"text-decoration-thickness"),s.size,-1.0,paint.xRatio);
   dec := property(c,attrs,"text-decoration");
   if (dec.len == 0) dec = property(c,attrs,"text-decoration-line");
-  if (dec.len != 0) {
-    paint.decorations = 0;
-    match findStr(dec,"underline",0) { .Some(_) => { paint.decorations |= 1; }, .None => {}, };
-    match findStr(dec,"overline",0) { .Some(_) => { paint.decorations |= 2; }, .None => {}, };
-    match findStr(dec,"line-through",0) { .Some(_) => { paint.decorations |= 4; }, .None => {}, };
-  }
+  if (dec.len != 0) paint.decorations = decorationLines(dec);
 }
 
 fn appendText(doc: &mut Text, input: str, span: usize, path: Option<usize>, preserve: bool) -> Result<bool, AllocError> {
@@ -319,32 +560,63 @@ fn appendText(doc: &mut Text, input: str, span: usize, path: Option<usize>, pres
   return .Ok(true);
 }
 
-fn position(attrs: str, key: str, chars: &mut [Character], basis: f64, em: f64, mode: usize) {
+// One entry of a position list. Rotate takes plain numbers, the others
+// lengths and percentages.
+fn listValue(token: str, basis: f64, em: f64, xRatio: f64, number: bool) -> Option<f64> {
+  c := Cursor.new(token);
+  v := match c.number() { .Some(x) => x, .None => { return .None; } };
+  unit := token[c.at..];
+  if (unit.len == 0) return .Some(v);
+  if (number) return .None;
+  if (eq(unit,"em")) return .Some(v*em);
+  if (eq(unit,"ex")) return .Some(v*em*xRatio);
+  r := length(token,basis,0.0/0.0);
+  if (!(r == r)) return .None;
+  return .Some(r);
+}
+
+// x, y, dx, dy and rotate lists. One invalid entry invalidates the whole
+// list. Entries count UTF-16 code units, so a supplementary character
+// takes two; rotate repeats its last entry.
+fn position(attrs: str, key: str, chars: &mut [Character], basis: f64, em: f64, mode: usize, xRatio: f64) {
   value := get(attrs,key);
   if (value.len == 0) return;
   c := Cursor.new(value);
+  count: usize = 0;
+  c.space();
+  while (c.at < value.len) {
+    start := c.at;
+    while (c.at < value.len && !whitespace(c.peek()) && c.peek() != 44) c.at++;
+    match listValue(value[start..c.at],basis,em,xRatio,mode == 4) { .Some(_) => {}, .None => { return; } };
+    count++;
+    c.separator(true);
+  }
+  if (count == 0) return;
+  c = Cursor.new(value);
+  c.space();
+  unit: usize = 0;
   last := 0.0;
+  taken: usize = 0;
   for (i: usize = 0; i < chars.len; i++) {
-    c.separator(i != 0);
-    if (c.at >= value.len) {
-      if (mode != 4) break;
-    } else {
+    while (taken <= unit && taken < count) {
       start := c.at;
-      match c.number() { .Some(_) => {}, .None => { break; }, };
-      if (!c.take(37)) while (letter(c.peek())) c.at++;
-      token := value[start..c.at];
-      if (endsWith(token,"em") || endsWith(token,"ex")) last = size(token,em,0.0);
-      else last = length(token,basis,0.0);
+      while (c.at < value.len && !whitespace(c.peek()) && c.peek() != 44) c.at++;
+      last = match listValue(value[start..c.at],basis,em,xRatio,mode == 4) { .Some(v) => v, .None => 0.0 };
+      c.separator(true);
+      taken++;
     }
-    if (mode == 0) chars[i].x = .Some(last);
-    if (mode == 1) chars[i].y = .Some(last);
-    if (mode == 2) chars[i].dx = last;
-    if (mode == 3) chars[i].dy = last;
-    if (mode == 4) chars[i].rotate = last;
+    if (unit < count || mode == 4) {
+      if (mode == 0) chars[i].x = .Some(last);
+      if (mode == 1) chars[i].y = .Some(last);
+      if (mode == 2) chars[i].dx = last;
+      if (mode == 3) chars[i].dy = last;
+      if (mode == 4) chars[i].rotate = last;
+    }
+    unit += chars[i].alternate ? chars[i].altUnits : (chars[i].cp >= 65536 ? 2 : 1);
   }
 }
 
-fn pathGeometry(tags: &[Tag], id: str, out: &mut Vec<Segment>) -> g.Transform {
+fn pathGeometry(tags: &[Tag], id: str, viewport: g.Point, out: &mut Vec<Segment>) -> g.Transform {
   for (i: usize = 1; i < tags.len; i++) {
     tag := tags[i];
     attrs := tag.attrs;
@@ -360,7 +632,12 @@ fn pathGeometry(tags: &[Tag], id: str, out: &mut Vec<Segment>) -> g.Transform {
     } else if (eq(tag.name,"polygon") || eq(tag.name,"polyline")) {
       _ := points(get(attrs,"points"),eq(tag.name,"polygon"),out);
     }
-    return match transform(get(attrs,"transform")) { .Some(t) => t, .None => g.identity() };
+    own := match transform(get(attrs,"transform")) { .Some(t) => t, .None => { return g.identity(); } };
+    // The referenced geometry keeps its transform-origin pivot.
+    if let .Some(p) = pivots.origin(get(attrs,"transform-origin"),viewport.x,viewport.y) {
+      return g.multiply(g.translate(p.x,p.y),g.multiply(own,g.translate(-p.x,-p.y)));
+    }
+    return own;
   }
   return g.identity();
 }
@@ -409,7 +686,7 @@ fn region(doc: &mut Text, tags: &[Tag], value: str, hole: bool, radius: f64) -> 
     } else if (eq(kind,"url")) {
       id := style.fragment(data);
       if (id.len == 0) continue;
-      t = pathGeometry(tags,id,&mut shape);
+      t = pathGeometry(tags,id,doc.viewport,&mut shape);
       if (hole) {
         for (i: usize = 1; i < tags.len; i++) {
           attrs := tags[i].attrs;
@@ -428,6 +705,21 @@ fn region(doc: &mut Text, tags: &[Tag], value: str, hole: bool, radius: f64) -> 
   return .Ok(true);
 }
 
+const KNOWN: str = " svg g defs desc title metadata symbol use switch image path rect circle ellipse line polyline polygon text tspan textPath a view style script linearGradient radialGradient meshgradient meshrow meshpatch hatch hatchpath stop pattern marker clipPath mask filter foreignObject animate animateMotion animateTransform set mpath discard tref altGlyph altGlyphDef altGlyphItem glyphRef font glyph missing-glyph hkern vkern font-face cursor color-profile ";
+
+// Text content children. Unknown elements render as unpositioned spans.
+fn contentChild(name: str) -> bool {
+  if (eq(name,"tspan") || eq(name,"a") || eq(name,"textPath") || eq(name,"tref") || eq(name,"altGlyph")) return true;
+  if (name.len == 0) return false;
+  at: usize = 0;
+  while (true) {
+    found := match findStr(KNOWN,name,at) { .Some(v) => v, .None => { return true; } };
+    if (KNOWN[found-1] == 32 && KNOWN[found+name.len] == 32) return false;
+    at = found+1;
+  }
+  return true;
+}
+
 // tref copies descendant character data without copying source styling
 // or following further references.
 fn referenced(doc: &mut Text, tags: &[Tag], index: usize, id: usize, path: Option<usize>, preserve: bool) -> Result<bool, AllocError> {
@@ -442,6 +734,37 @@ fn referenced(doc: &mut Text, tags: &[Tag], index: usize, id: usize, path: Optio
   return appendText(doc,tag.body[from..],id,path,preserve);
 }
 
+// The language a content element matches :lang() with: its own xml:lang
+// or lang attribute, else its parent's, as the selector tree resolves it.
+fn languageOf<'a>(attrs: str<'a>, parent: str<'a>) -> str<'a> {
+  own := get(attrs,"xml:lang");
+  if (own.len == 0) own = get(attrs,"lang");
+  return own.len > 0 ? own : parent;
+}
+
+// Replay the ancestors of goal from start on, and goal itself when asked,
+// as containers the text inherits from.
+fn replay(span: &mut Span, paint: &mut PaintSpan, faces: &[Font], aliases: &[Alias], sheets: &[str], tags: &[Tag],
+    start: usize, goal: usize, inclusive: bool, entries: &mut [128]Entry, chain: &mut [Element], level: &mut usize) -> bool {
+  i := start;
+  while (i < goal || (inclusive && i == goal)) {
+    if (i != goal && tags[i].end <= goal) { i = tags[i].end; continue; }
+    if (*level >= chain.len) return false;
+    element: Element = { tags[i].name,get(tags[i].attrs,"id"),get(tags[i].attrs,"class"),"" };
+    element.language = languageOf(tags[i].attrs,*level > 0 ? chain[*level-1].language : "");
+    chain[*level] = element;
+    *level += 1;
+    inherited := Cascade.make(entries);
+    for (j: usize = 0; j < sheets.len; j++)
+      if (!inherited.sheet(sheets[j],chain[..*level],Priority.make(Origin.Author))) return false;
+    if (!inherited.inlineStyle(get(tags[i].attrs,"style"))) return false;
+    presentation(span,paint,faces,aliases,&inherited,tags[i].attrs);
+    if (i == goal) break;
+    i++;
+  }
+  return true;
+}
+
 fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases: &[Alias], index: usize,
     ancestry: &mut [Element], depth: usize, owner: usize, current: Option<usize>,
     computed: Style, preserve: bool) -> Result<bool, AllocError> {
@@ -450,7 +773,7 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
   attrs := tag.attrs;
   id := doc.spans.len();
   span := Span.regular(16.0);
-  paint: PaintSpan = { .computedSize = 16.0, .sizeAdjust = -1.0, .style = computed, .first = doc.chars.len(), .index = index, .request = matching.regular(), .preserve = preserve };
+  paint: PaintSpan = { .computedSize = 16.0, .rootSize = -1.0, .xRatio = doc.xRatio, .lineRatio = doc.lineRatio, .sizeAdjust = -1.0, .style = computed, .first = doc.chars.len(), .index = index, .request = matching.regular(), .preserve = preserve };
   if (id > 0) {
     span = doc.spans.asSlice()[owner];
     span.parent = .Some(owner);
@@ -461,7 +784,22 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
     paint.decorations = 0;
   }
   entries: [128]Entry = {};
-  if (id == 0 && depth != 0) {
+  last := doc.hostCount >= 2 ? doc.hosts[doc.hostCount-1] : 0;
+  if (id == 0 && doc.hostCount >= 2 && last <= index && tags[last].end > index) {
+    // Through use elements the text inherits from each use and its document
+    // ancestors, then from the referenced element down. Selectors match in a
+    // new scope at each referenced element.
+    chain: [64]Element = {};
+    level: usize = 0;
+    from: usize = 0;
+    for (k: usize = 0; k+1 < doc.hostCount; k += 2) {
+      if (!replay(&mut span,&mut paint,faces,aliases,sheets,tags,from,doc.hosts[k],true,&mut entries,chain[..],&mut level)) return .Err(.Overflow);
+      from = doc.hosts[k+1];
+      level = 0;
+    }
+    if (!replay(&mut span,&mut paint,faces,aliases,sheets,tags,from,index,false,&mut entries,chain[..],&mut level)) return .Err(.Overflow);
+    paint.decorations = 0;
+  } else if (id == 0 && depth != 0) {
     // Replay only containing groups, skipping siblings in constant time.
     level: usize = 0;
     for (i: usize = 0; i < index && level < depth; ) {
@@ -474,6 +812,9 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
       presentation(&mut span,&mut paint,faces,aliases,&inherited,tags[i].attrs);
       i++;
     }
+    // Decoration lines are not inherited: only the text and its content
+    // elements decorate.
+    paint.decorations = 0;
   }
   c := Cascade.make(&mut entries);
   for (i: usize = 0; i < sheets.len; i++) {
@@ -506,7 +847,7 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
       href := get(attrs,"href");
       if (href.len == 0) href = get(attrs,"xlink:href");
       if (href.len > 1 && href[0] == 35) {
-        t = pathGeometry(tags,href[1..],&mut path);
+        t = pathGeometry(tags,href[1..],doc.viewport,&mut path);
         target := find(tags,"path",href[1..]);
         if (target > 0) calibrated = length(get(tags[target].attrs,"pathLength"),1.0,-1.0);
       }
@@ -536,26 +877,56 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
   }
   content := tag.start+tag.name.len+tag.attrs.len+2;
   from: usize = 0;
+  glyphs: [64]usize = {};
+  alternates := eq(tag.name,"altGlyph") ? legacy.alternates(tags,index,glyphs[..]) : 0;
+  first := doc.chars.len();
+  allowed := doc.pathsAllowed;
+  pathsAllowed := eq(tag.name,"text") || (eq(tag.name,"a") && allowed);
   for (i := index+1; i < tag.end; i = tags[i].end) {
     child := tags[i];
     before := child.start-content;
     if (before < from || before > tag.body.len || child.after < content) return .Err(.InvalidLayout);
     try appendText(doc,tag.body[from..before],id,current,paint.preserve);
     from = child.after-content;
-    if (eq(child.name,"textPath") && !eq(tag.name,"text")) continue;
-    if (eq(child.name,"title") || eq(child.name,"desc") || eq(child.name,"metadata") || eq(child.name,"style") || eq(child.name,"script")) continue;
-    if (child.body.len == 0 && !eq(child.name,"tref")) continue;
+    // A textPath is correctly parented only in text, through transparent
+    // a elements. Known non-content elements do not render.
+    if (eq(child.name,"textPath") && !pathsAllowed) continue;
+    if (!contentChild(child.name) || alternates > 0) continue;
+    // An empty tref or altGlyph still contributes the text or glyphs it
+    // references.
+    if (child.body.len == 0 && !eq(child.name,"tref") && !eq(child.name,"altGlyph")) continue;
     if (depth+1 >= ancestry.len) return .Err(.Overflow);
     element: Element = { child.name,get(child.attrs,"id"),get(child.attrs,"class"),"" };
+    element.language = languageOf(child.attrs,ancestry[depth].language);
+    // An a element with a link matches :link and :any-link, as in the
+    // selector tree.
+    if (eq(child.name,"a") && (get(child.attrs,"href").len > 0 || get(child.attrs,"xlink:href").len > 0))
+      element.states = child.end == i+1 && trimAscii(child.body).len == 0 ? "link any-link empty" : "link any-link";
     ancestry[depth+1] = element;
     diagonal := m.scaledLength(doc.viewport.x,doc.viewport.y)/m.sqrt(2.0);
     styleChild := match style.compute(child,sheets,ancestry[..depth+2],computed,diagonal) {
       .Some(v) => v, .None => { return .Err(.Overflow); },
     };
+    doc.pathsAllowed = pathsAllowed;
     if (styleChild.display) try collect(doc,tags,sheets,faces,aliases,i,ancestry,depth+1,id,current,styleChild,paint.preserve);
   }
+  doc.pathsAllowed = allowed;
   if (from > tag.body.len) return .Err(.InvalidLayout);
   try appendText(doc,tag.body[from..],id,current,paint.preserve);
+  if (alternates > 0) {
+    // The glyphs replace the characters and stand for them in the
+    // positioning lists.
+    units: usize = 0;
+    for (i := first; i < doc.chars.len(); i++) units += doc.chars.asSlice()[i].cp >= 65536 ? 2 : 1;
+    while (doc.chars.len() > first) { _ := doc.chars.pop(); }
+    for (k: usize = 0; k < alternates; k++) {
+      ch: Character = { .cp = 0xf0000+@cast<u32>(k), .span = id, .path = current, .x = Option<f64>.None, .y = Option<f64>.None,
+        .alternate = true, .altUnits = k == 0 ? units : 0 };
+      if (!legacy.assign(tags,glyphs[k],doc.spans.asSlice()[id].size,&mut ch)) return .Err(.InvalidLayout);
+      try doc.chars.push(ch);
+    }
+    doc.trimEnd = false;
+  }
   if (adjustment >= 0.0) doc.lengths.asMutSlice()[slot].end = doc.chars.len();
   doc.paint.asMutSlice()[id].end = doc.chars.len();
   return .Ok(true);
@@ -563,10 +934,18 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
 
 impl Text {
   pub fn make(a: AllocRef, tags: &[Tag], sheets: &[str], faces: &[Font], aliases: &[Alias], index: usize,
-      ancestry: &mut [Element], depth: usize, computed: Style, viewport: g.Point) -> Result<Self, AllocError> {
+      ancestry: &mut [Element], depth: usize, computed: Style, viewport: g.Point, hosts: &[usize]) -> Result<Self, AllocError> {
     doc: Self = { .spans = Vec<Span>.new(a), .paint = Vec<PaintSpan>.new(a), .chars = Vec<Character>.new(a),
       .lengths = Vec<TextLength>.new(a), .paths = Vec<OnPath>.new(a), .areas = Vec<Region>.new(a),
-      .exclusions = Vec<Region>.new(a), .a = a, .viewport = viewport };
+      .exclusions = Vec<Region>.new(a), .a = a, .viewport = viewport, .xRatio = 0.5, .lineRatio = 1.2 };
+    for (i: usize = 0; i+1 < hosts.len && i+1 < 16; i += 2) { doc.hosts[i] = hosts[i]; doc.hosts[i+1] = hosts[i+1]; doc.hostCount = i+2; }
+    if (faces.len != 0) {
+      coords: Coords = {};
+      if let .Ok(v) = metrics.fromFont(a,&faces[0],coords,16.0,0.0,0.0,.Horizontal) {
+        doc.xRatio = v.dimensions.xHeight/16.0;
+        doc.lineRatio = v.dimensions.lineHeight/16.0;
+      }
+    }
     try collect(&mut doc,tags,sheets,faces,aliases,index,ancestry,depth,0,.None,computed,false);
     if (doc.trimEnd) { _ := doc.chars.pop(); }
     for (i: usize = 0; i < doc.paint.len(); i++) {
@@ -576,15 +955,15 @@ impl Text {
       if (source.first >= end) continue;
       size := doc.spans.asSlice()[i].size;
       chars := doc.chars.asMutSlice()[source.first..end];
-      position(attrs,"x",chars,viewport.x,size,0);
-      position(attrs,"y",chars,viewport.y,size,1);
-      position(attrs,"dx",chars,viewport.x,size,2);
-      position(attrs,"dy",chars,viewport.y,size,3);
-      position(attrs,"rotate",chars,1.0,size,4);
-      if (eq(tags[source.index].name,"textPath") && get(attrs,"x").len == 0) match chars[0].path {
-        .Some(p) => { if (doc.paths.asSlice()[p].valid) chars[0].x = .Some(0.0); },
-        .None => {},
-      };
+      position(attrs,"x",chars,viewport.x,size,0,doc.xRatio);
+      position(attrs,"y",chars,viewport.y,size,1,doc.xRatio);
+      position(attrs,"dx",chars,viewport.x,size,2,doc.xRatio);
+      position(attrs,"dy",chars,viewport.y,size,3,doc.xRatio);
+      position(attrs,"rotate",chars,1.0,size,4,doc.xRatio);
+    }
+    // y values are ignored for horizontal text on a path.
+    for (i: usize = 0; i < doc.chars.len(); i++) {
+      if let .Some(_) = doc.chars.asSlice()[i].path { doc.chars.asMutSlice()[i].y = .None; }
     }
     for (j: usize = 1; j < tags.len; j++) {
       if (!eq(tags[j].name,"font")) continue;
@@ -594,7 +973,7 @@ impl Text {
         stop := start+1;
         while (stop < doc.chars.len() && doc.chars.asSlice()[stop].span == id) stop++;
         p := doc.paint.asSlice()[id];
-        if (!legacy.resolve(tags,p.index,p.families,doc.spans.asSlice()[id].size,doc.chars.asMutSlice()[start..stop])) return .Err(.Overflow);
+        if (!legacy.resolve(tags,faces,&doc.spans.asSlice()[id],p.request,p.index,p.families,doc.spans.asSlice()[id].size,doc.chars.asMutSlice()[start..stop])) return .Err(.Overflow);
         start = stop;
       }
       break;

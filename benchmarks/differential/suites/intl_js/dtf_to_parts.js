@@ -1,0 +1,1 @@
+bench(5000, function (n) { var f = new Intl.DateTimeFormat('ja-JP', {year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Tokyo'}); for (var i = 0; i < n; i++) { var p = f.formatToParts(1.6e12 + i * 86400000); for (var j = 0; j < p.length; j++) mix(p[j].type + p[j].value); } });

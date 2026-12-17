@@ -1,0 +1,368 @@
+import std.mem.allocator { AllocRef }
+import errors { LayoutError, Unit }
+import list { List }
+import style { Dimension, Bounds, DimensionKind, Align }
+import grid_subgrid as Subgrid
+// target module grid: 304 upstream lines from grid.silk
+// imports (target modules, in dependency order):
+import geometry_base { AvailableKind, AvailableSpace, OptionalSize, ResolvedEdges, Size, max }
+import grid_contributions_base { ItemContribution }
+import grid_style { GridBreadthKind, GridTrack }
+import style { Style }
+import tree_base { NO_NODE }
+import context { Input, UNBOUNDED }
+import axes { Axes }
+import grid_template { expandedLines }
+import grid_tracks {
+  TrackPolicy, TrackState, expandFlexible, maximizeTracks, positionTracks, resolveIntrinsic, stretchAuto
+}
+import grid_alignment { selfAlignment }
+import grid_scratch { ContributionMemo }
+import source { LayoutSource }
+import box_tree { BoxNode, BoxTree }
+import grid_placement { GridItem }
+import grid_subgrid { GridSource, SubgridPool, eligible, makeContext }
+import layout_cache_types { GridAxisScratch, GridMemos }
+import layout_pass { LayoutPass }
+import engine_base { KEY_ZERO_EDGES, shapedBox, widthIgnoresHeight }
+
+// from grid.silk:64
+// pub for the public generics that use it (V0029); private upstream.
+pub fn nestedBaselines<S: LayoutSource>(nodes: &BoxTree<S>, id: usize) -> bool {
+  parent := nodes.style(id);
+  child := nodes.node(id).firstChild();
+  while (child != NO_NODE) {
+    style := nodes.style(child);
+    inline_ := selfAlignment(style, parent, true);
+    block := selfAlignment(style, parent, false);
+    if (inline_ == Align.Baseline || inline_ == Align.LastBaseline
+      || block == Align.Baseline || block == Align.LastBaseline) { return true; }
+    if (Subgrid.eligible(nodes, child) && nestedBaselines(nodes, child)) { return true; }
+    child = nodes.node(child).nextSibling();
+  }
+  return false;
+}
+
+// from grid.silk:78
+pub fn needsBaselines<S: LayoutSource>(nodes: &BoxTree<S>, items: &[GridItem], parent: &Style) -> bool {
+  index: usize = 0;
+  while (index < items.len) {
+    style := nodes.style(items[index].id);
+    inline_ := selfAlignment(style, parent, true);
+    block := selfAlignment(style, parent, false);
+    if (inline_ == Align.Baseline || inline_ == Align.LastBaseline || block == Align.Baseline
+      || block == Align.LastBaseline) {
+      return true;
+    }
+    if (Subgrid.eligible(nodes, items[index].id) && nestedBaselines(nodes, items[index].id)) {
+      return true;
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
+// from grid.silk:96
+// pub: core use it (split note; private upstream).
+pub fn stretchContent(value: Align) -> bool {
+  return value == Align.Normal || value == Align.Stretch;
+}
+
+// from grid.silk:100
+// Grid §6.2: the area supplies both available space and the percentage basis.
+// Only stretch fixes an auto preferred size; other values use fit-content.
+[[gnu::always_inline]]
+pub fn itemInput(
+  output: &LayoutPass,
+  id: usize,
+  base: &Input,
+  style: &Style,
+  parent: &Style,
+  axis: &Axes,
+  area: OptionalSize
+) -> Input {
+  request := *base;
+  request.gridContext = 0;
+  request.blockify = true;
+  request.blockRoot = true;
+  request.shrinkToFit = true;
+  request.known = OptionalSize.none();
+  request.parent = axis.optional(area);
+  request.availableWidth = AvailableSpace.maxContent();
+  request.availableHeight = AvailableSpace.maxContent();
+  if (request.parent.widthDefinite) {
+    request.availableWidth = AvailableSpace.definite(request.parent.width);
+  }
+  if (request.parent.heightDefinite) {
+    request.availableHeight = AvailableSpace.definite(request.parent.height);
+  }
+  margin := ResolvedEdges.zero();
+  if ((area.widthDefinite || area.heightDefinite) && (output.keyShape(id) & KEY_ZERO_EDGES) == 0) {
+    margin = axis.edges(shapedBox(output, style, id, &request).margin);
+  }
+  known := OptionalSize.none();
+  if (area.widthDefinite && selfAlignment(style, parent, true) == Align.Stretch
+    && axis.autoInline(style)
+    && !axis.lowAuto(style)
+    && !axis.highAuto(style)) {
+    known.width = max(0.0f, area.width - margin.horizontal());
+    known.widthDefinite = true;
+  }
+  autoBlock := style.height.kind == DimensionKind.Auto;
+  autoBlockMargin := style.margin.top.kind == DimensionKind.Auto
+    || style.margin.bottom.kind == DimensionKind.Auto;
+  if (axis.vertical) {
+    autoBlock = style.width.kind == DimensionKind.Auto;
+    autoBlockMargin = style.margin.left.kind == DimensionKind.Auto
+      || style.margin.right.kind == DimensionKind.Auto;
+  }
+  if (area.heightDefinite && selfAlignment(style, parent, false) == Align.Stretch && autoBlock
+    && !autoBlockMargin) {
+    known.height = max(0.0f, area.height - margin.vertical());
+    known.heightDefinite = true;
+  }
+  request.known = axis.optional(known);
+  return request;
+}
+
+// from grid.silk:156
+// Grid §12.5 only grows intrinsic bounds; §12.7's definite flex fraction
+// uses available space, not item contributions. Indefinite fr still needs them.
+// pub: core use it (split note; private upstream).
+[[gnu::always_inline]]
+pub fn needsContribution(
+  track: &TrackState,
+  constraint: AvailableKind
+) -> bool {
+  return track.minimum != GridBreadthKind.Length
+    || (track.maximum != GridBreadthKind.Length
+    && (track.maximum != GridBreadthKind.Flex || constraint != AvailableKind.Definite));
+}
+
+// from grid.silk:168
+[[gnu::always_inline]]
+pub fn trackPolicy(
+  tracks: &[TrackState],
+  start: usize,
+  end: usize,
+  gap: f32,
+  constraint: AvailableKind
+) -> TrackPolicy {
+  result := TrackPolicy {
+    .automatic = false,
+    .fixed = true,
+    .cap = @cast<f32>(end - start - 1) * gap,
+    .intrinsic = false,
+    .needMin = false,
+    .needMax = false,
+  };
+  flexible := false;
+  index := start;
+  while (index < end) {
+    track := &tracks[index];
+    result.automatic = result.automatic || track.minimum == GridBreadthKind.Auto;
+    flexible = flexible || track.maximum == GridBreadthKind.Flex;
+    result.fixed = result.fixed && track.maximum == GridBreadthKind.Length;
+    result.cap = result.cap + track.cap;
+    result.intrinsic = result.intrinsic || needsContribution(track, constraint);
+    result.needMin = result.needMin || track.minimum == GridBreadthKind.MinContent
+      || track.minimum == GridBreadthKind.MaxContent
+      || (track.minimum == GridBreadthKind.Auto && constraint != AvailableKind.Definite)
+      || (track.maximum != GridBreadthKind.Length && track.maximum != GridBreadthKind.Flex);
+    result.needMax = result.needMax || track.minimum == GridBreadthKind.MaxContent
+      || track.maximum == GridBreadthKind.Auto
+      || track.maximum == GridBreadthKind.MaxContent
+      || (constraint == AvailableKind.MaxContent
+      && (track.minimum == GridBreadthKind.Auto || track.maximum == GridBreadthKind.Flex));
+    index = index + 1;
+  }
+  result.automatic = result.automatic && (end - start == 1 || !flexible);
+  if (!result.fixed) {
+    result.cap = UNBOUNDED;
+  }
+  return result;
+}
+
+// from grid.silk:211
+pub struct AxisSizing {
+  pub columns: bool,
+  pub origin: i32,
+  pub count: usize,
+  pub definite: bool,
+  pub baselineDefinite: bool,
+  pub size: f32,
+  pub minimum: f32,
+  pub maximum: f32,
+  pub available: AvailableSpace,
+  pub gap: Dimension,
+  // The container's, for a `Bounded` gap.
+  pub bounds: Bounds,
+  pub usedGap: f32,
+  pub stretch: bool,
+  pub resolveCyclic: bool,
+  pub resolvedCyclic: bool,
+  pub inherited: bool,
+};
+
+// from grid.silk:231
+// pub: core use it (split note; private upstream).
+pub fn gridSpace(definite: bool, size: f32, available: AvailableSpace) -> AvailableSpace {
+  if (definite) {
+    return AvailableSpace.definite(size);
+  }
+  if (available.kind == AvailableKind.MinContent) {
+    return AvailableSpace.minContent();
+  }
+  return AvailableSpace.maxContent();
+}
+
+// from grid.silk:241
+// pub: core use it (split note; private upstream).
+pub fn sameSpace(a: AvailableSpace, b: AvailableSpace) -> bool {
+  return a.kind == b.kind && (a.kind != AvailableKind.Definite || a.value == b.value);
+}
+
+// from grid.silk:245
+// pub: core use it (split note; private upstream).
+pub fn usedSpace(sizing: &AxisSizing) -> AvailableSpace {
+  if (sizing.resolvedCyclic) {
+    return AvailableSpace.definite(sizing.size);
+  }
+  return sizing.available;
+}
+
+// from grid.silk:252
+// pub: core use it (split note; private upstream).
+pub fn cyclicTracks(tracks: &[GridTrack]) -> bool {
+  index: usize = 0;
+  while (index < tracks.len) {
+    if (tracks[index].min.percent != 0.0f || tracks[index].max.percent != 0.0f) {
+      return true;
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
+// from grid.silk:301
+// pub: core use it (split note; private upstream).
+pub fn contributionKey(
+  id: usize, area: OptionalSize, minimum: Size, horizontal: bool, automatic: bool,
+  cap: f32, crossCap: f32, needMin: bool, needMax: bool
+) -> ContributionMemo {
+  return ContributionMemo {
+    .id = id, .clock = 0, .area = area, .minimum = minimum, .horizontal = horizontal, .automatic = automatic,
+    .cap = cap, .crossCap = crossCap, .needMin = needMin, .needMax = needMax,
+    .result = ItemContribution { .minimum = 0.0f, .minContent = 0.0f, .maxContent = 0.0f, .usedMinimum = 0.0f },
+    .pass = 0, .track = NO_NODE, .trackEnd = NO_NODE, .crossTrack = NO_NODE, .crossEnd = NO_NODE,
+  };
+}
+
+// from grid.silk:313
+// pub: core use it (split note; private upstream).
+pub const TRACKED_ITEMS: usize = 8;
+// from grid.silk:315
+// Whether no item's width can depend on its height (see widthIgnoresHeight).
+// pub: core use it (split note; private upstream).
+pub fn widthsIgnoreHeights<S: LayoutSource>(nodes: &BoxTree<S>, output: &LayoutPass, items: &[GridItem]) -> bool {
+  index: usize = 0;
+  while (index < items.len) {
+    if (!widthIgnoresHeight(nodes, output, items[index].id)) { return false; }
+    index = index + 1;
+  }
+  return true;
+}
+
+// from grid.silk:685
+// pub: core use it (split note; private upstream).
+pub fn finishTracks(alloc: AllocRef, own: &mut GridAxisScratch, sizing: &AxisSizing, work: &mut List<usize>) -> Result<f32, LayoutError> {
+  tracks := own.tracks.asMutSlice();
+  contributions := own.contributions.asSlice();
+  available := usedSpace(sizing);
+  try resolveIntrinsic(alloc, &mut tracks, contributions, available.kind, sizing.usedGap, work);
+  maximizeTracks(&mut tracks, available, sizing.usedGap, sizing.maximum);
+  expandFlexible(
+    &mut tracks,
+    contributions,
+    available,
+    sizing.usedGap,
+    sizing.minimum,
+    sizing.maximum
+  );
+  if (sizing.stretch) {
+    extent := sizing.minimum;
+    if (available.kind == AvailableKind.Definite) {
+      extent = available.value;
+    }
+    stretchAuto(&mut tracks, extent, sizing.usedGap);
+  }
+  return .Ok(positionTracks(&mut tracks, sizing.usedGap));
+}
+
+// from grid.silk:899
+// pub: core use it (split note; private upstream).
+[[gnu::always_inline]]
+pub fn applyMinimum(request: &mut Input, horizontal: bool, minimum: f32) {
+  if (minimum <= 0.0f) {
+    return;
+  }
+  if (horizontal) {
+    if (request.known.widthDefinite) {
+      request.known.width = max(request.known.width, minimum);
+    } else {
+      request.minimum.width = minimum;
+    }
+  } else {
+    if (request.known.heightDefinite) {
+      request.known.height = max(request.known.height, minimum);
+    } else {
+      request.minimum.height = minimum;
+    }
+  }
+}
+
+// from grid.silk:1971
+// A speculative containing-block replay owns its freshly sized memo until its
+// checkpoint is restored. Reconstruct the child binding from that geometry,
+// never from the most recently interned context of an unrelated probe.
+pub fn shellContext<S: LayoutSource>(alloc: AllocRef, nodes: &BoxTree<S>, output: &mut LayoutPass, parentBox: usize, child: usize) -> Result<usize, LayoutError> {
+  if (!Subgrid.eligible(nodes, child)) { return .Ok(0); }
+  lease := try output.cache.gridMemos.take(alloc, parentBox, nodes.boxes.length());
+  scratch := &mut lease.value.getMut()[0];
+  parent := nodes.style(parentBox);
+  template := &nodes.grids[parent.grid];
+  columnLines := template.columns.lines.asSlice();
+  rowLines := template.rows.lines.asSlice();
+  areas := template.areas.asSlice();
+  noAreaMasks: [0]usize = {};
+  areaMasks: &[usize] = noAreaMasks[..];
+  if (scratch.template.length() != 0) {
+    prepared := &scratch.template.asSlice()[0];
+    columnLines = expandedLines(&template.columns, &prepared.columns);
+    rowLines = expandedLines(&template.rows, &prepared.rows);
+    areas = prepared.areas.asSlice();
+    areaMasks = prepared.areaMasks.asSlice();
+  }
+  source := GridSource {
+    .columns = columnLines, .rows = rowLines, .areas = areas,
+    .areaMasks = areaMasks,
+    .columnOrigin = scratch.bounds.columnOrigin, .rowOrigin = scratch.bounds.rowOrigin,
+    .subgridChildren = true,
+    .stableItems = false,
+  };
+  result: usize = 0;
+  at: usize = 0;
+  while (at < scratch.items.length()) {
+    item := &scratch.items.asSlice()[at];
+    if (item.id == child) {
+      context := output.cache.subgrids.takeBuilder();
+      try Subgrid.makeContext(alloc, nodes, item, parent, &source, scratch.columns.tracks.asSlice(),
+        scratch.rows.tracks.asSlice(), scratch.columnGap, scratch.rowGap, &mut context);
+      result = try output.cache.subgrids.intern(alloc, child, context);
+      break;
+    }
+    at = at + 1;
+  }
+  output.cache.gridMemos.put(lease);
+  return .Ok(result);
+}

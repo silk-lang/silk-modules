@@ -1,606 +1,204 @@
 // Adapted from Silk font-parse's ps/{cff/font,charstring}. Fontations,
-// Apache-2.0 OR MIT. Offsets in INDEX objects are one based.
+// Apache-2.0 OR MIT. The renderer draws what the original draws: the
+// outline is transformed to integer design units, or to the requested
+// size, and then filtered, including for malformed programs.
 import fonts.parse { Font, fontTable }
-import fonts.view { word, signedWord, longWord, wide, fits, tail }
-import fonts.variation_store { signedLong, Coords, regionScalar }
 import fonts.path_sink { PathSink }
-import fonts.names_data as names
-import fonts.cff_bounds { Transform, Transformed }
-import fonts.cff_dict { Matrix, fontMatrix, normalized }
+import fonts.variation_store { Coords }
+import fonts.cff_index { Container, Index }
+import fonts.cff_model { Model, Subfont }
+import fonts.cff_bounds { Transform }
+import fonts.cff_eval { FontContext, localSubrs }
+import fonts.charstring { Evaluator, NoHints, Blend, BlendData, Commands, FastStatus }
 pub import fonts.cff_dict { integer }
-import fonts.charstring { Pen }
-import fonts.ps_operators { Operators }
+pub import fonts.cff_bounds { Filter }
+pub import fonts.charstring { standardId }
 
-struct Index<'a> {
-  offsets: str<'a>,
-  bytes: str<'a>,
-  count: usize,
-  width: usize,
-}
+const DEFAULT_COORDS: Coords = {};
 
-fn indexOffset(data: str, i: usize, width: usize) -> usize {
-  // indexAt validates the whole offset array before calling this reader.
-  at := i*width;
-  v := @cast<usize>(data[at]);
-  if (width == 1) return v;
-  v = (v<<8)|data[at+1];
-  if (width == 2) return v;
-  v = (v<<8)|data[at+2];
-  return width == 3 ? v : (v<<8)|data[at+3];
-}
-
-fn indexAt<'a>(data: str<'a>, pos: &mut usize, v2: bool) -> Option<Index<'a>> {
-  size: usize = v2 ? 4 : 2;
-  if (!fits(data, *pos, size)) return .None;
-  n := wide(data, *pos, size);
-  *pos = *pos + size;
-  result: Index = {};
-  if (n == 0) return .Some(result);
-  if (*pos >= data.len || n > data.len) return .None;
-  width := @cast<usize>(data[*pos]);
-  start := *pos + 1;
-  if (width < 1 || width > 4 || (n + 1) > (data.len - start) / width) return .None;
-  base := start + (n + 1) * width;
-  offsets := data[start..base];
-  end := indexOffset(offsets, n, width);
-  if (indexOffset(offsets, 0, width) != 1 || end == 0 || !fits(data, base, end - 1)) return .None;
-  *pos = base + end - 1;
-  result.count = n;
-  result.width = width;
-  result.offsets = offsets;
-  result.bytes = data[base..*pos];
-  return .Some(result);
-}
-
-fn item<'a>(list: &Index<'a>, id: usize) -> Option<str<'a>> {
-  if (id >= list.count) return .None;
-  start := indexOffset(list.offsets, id, list.width);
-  end := indexOffset(list.offsets, id + 1, list.width);
-  if (start == 0 || end < start || end - 1 > list.bytes.len) return .None;
-  return .Some(list.bytes[start - 1..end - 1]);
-}
-
-struct Dict {
-  charset: usize,
-  charStrings: usize,
-  privateAt: usize,
-  privateSize: usize,
-  local: usize,
-  fdArray: usize,
-  fdSelect: usize,
-  store: usize,
-  vsIndex: usize,
-  matrixAt: usize,
-}
-
-// The unhinted renderer only decodes real values when a font matrix
-// uses them. Hinting parameters in private dictionaries remain unused.
-fn dictionary(data: str) -> Option<Dict> {
-  result: Dict = {};
-  pos: usize = 0;
-  n: usize = 0;
-  last: i64 = 0;
-  prev: i64 = 0;
-  if (data.len > 65535) return .None;
-  begin: usize = 0;
-  while (pos < data.len) {
-    code := data[pos];
-    pos++;
-    if (code >= 28) {
-      prev = last;
-      if (code >= 32 && code <= 246) {
-        last = @cast<i64>(code)-139;
-      } else if (code == 30) {
-        while (pos < data.len && (data[pos] & 15) != 15 && data[pos] < 240) pos++;
-        if (pos == data.len) return .None;
-        pos++;
-        last = -1;
-      } else {
-        last = match integer(data, &mut pos, code) { .Some(x) => x, .None => { return .None; }, };
-      }
-      n++;
-      continue;
-    }
-    op := @cast<usize>(code);
-    if (code == 12) {
-      if (pos == data.len) return .None;
-      op = 256 + @cast<usize>(data[pos]);
-      pos++;
-    }
-    if (op == 263 && n == 6) {
-      result.matrixAt = begin+1;
-    } else if (op == 18) {
-      if (n != 2 || last < 0 || prev < 0) return .None;
-      result.privateAt = @cast<usize>(last);
-      result.privateSize = @cast<usize>(prev);
-    } else if (op == 15 || op == 17 || op == 19 || op == 22 || op == 24 || op == 292 || op == 293) {
-      if (n != 1 || last < 0) return .None;
-      if (op == 15) result.charset = @cast<usize>(last);
-      if (op == 17) result.charStrings = @cast<usize>(last);
-      if (op == 19) result.local = @cast<usize>(last);
-      if (op == 22) result.vsIndex = @cast<usize>(last);
-      if (op == 24) result.store = @cast<usize>(last);
-      if (op == 292) result.fdArray = @cast<usize>(last);
-      if (op == 293) result.fdSelect = @cast<usize>(last);
-    }
-    n = 0;
-    begin = pos;
-  }
-  if (n != 0) return .None;
-  return .Some(result);
-}
+// The first subfonts are read once when they do not depend on
+// coordinates. CID-keyed fonts draw most glyphs from a few of them.
+const FIXED_SUBFONTS: usize = 4;
 
 pub struct Face<'a> {
-  data: str<'a>,
-  v2: bool,
-  chars: Index<'a>,
-  globals: Index<'a>,
-  fds: Index<'a>,
-  select: str<'a>,
-  store: str<'a>,
-  charset: usize,
-  privateAt: usize,
-  privateSize: usize,
-  matrix: Matrix,
-  units: usize,
+  model: Model<'a>,
+  fixed: [FIXED_SUBFONTS]Option<Subfont>,
 }
 
+// The model is read in place, since it is large.
+fn face<'a>(c: &Container<'a>, units: Option<usize>) -> Option<Face<'a>> {
+  result: Face = {};
+  result.model.load(c,0,units);
+  if (result.model.error.len != 0) return .None;
+  count := result.model.subfonts();
+  for (i: usize = 0; i < FIXED_SUBFONTS; i++) {
+    result.fixed[i] = .None;
+    if (i < count) result.fixed[i] = Subfont.readFixed(&result.model,i);
+  }
+  return .Some(result);
+}
+
+// A standalone CFF or CFF2 table. Without a head table the em size comes
+// from the font matrix.
 pub fn parse<'a>(data: str<'a>) -> Option<Face<'a>> {
-  if (data.len < 4 || (data[0] != 1 && data[0] != 2)) return .None;
-  v2 := data[0] == 2;
-  pos := @cast<usize>(data[2]);
-  if (pos < (v2 ? 5 : 4) || pos > data.len) return .None;
-  dict: str = "";
-  if (v2) {
-    size := word(data, 3);
-    if (!fits(data, pos, size)) return .None;
-    dict = data[pos..pos + size];
-    pos += size;
-  } else {
-    match indexAt(data, &mut pos, false) { .Some(_) => {}, .None => { return .None; }, };
-    tops := match indexAt(data, &mut pos, false) { .Some(v) => v, .None => { return .None; }, };
-    dict = match item(&tops, 0) { .Some(v) => v, .None => { return .None; }, };
-    match indexAt(data, &mut pos, false) { .Some(_) => {}, .None => { return .None; }, };
-  }
-  globals := match indexAt(data, &mut pos, v2) { .Some(v) => v, .None => { return .None; }, };
-  top := match dictionary(dict) { .Some(v) => v, .None => { return .None; }, };
-  if (top.charStrings == 0) return .None;
-  pos = top.charStrings;
-  chars := match indexAt(data, &mut pos, v2) { .Some(v) => v, .None => { return .None; }, };
-  fds: Index = {};
-  if (top.fdArray != 0) {
-    pos = top.fdArray;
-    fds = match indexAt(data, &mut pos, v2) { .Some(v) => v, .None => { return .None; }, };
-    if (fds.count == 0) return .None;
-  }
-  if (top.fdSelect >= data.len) return .None;
-  store: str = "";
-  if (v2 && top.store != 0) {
-    len := word(data, top.store);
-    pos = top.store + 2;
-    if (len == 65535) store = tail(data, pos);
-    else if (fits(data, pos, len)) store = data[pos..pos + len];
-    if (word(store, 0) != 1) return .None;
-  }
-  units: usize = 1000;
-  matrix: Matrix = {};
-  if (top.matrixAt != 0) {
-    if let .Some(m) = fontMatrix(dict[top.matrixAt-1..]) {
-      matrix = normalized(m);
-      units = @cast<usize>(matrix.scale);
-    }
-  }
-  face: Face = {data,v2,chars,globals,fds,tail(data,top.fdSelect),store,
-                top.charset,top.privateAt,top.privateSize,matrix,units};
-  return .Some(face);
+  if (data.len == 0 || data[0] != 1 && data[0] != 2) return .None;
+  c := try Container.read(data,data[0] == 2);
+  return face(&c,.None);
 }
 
 pub fn open<'a>(font: &Font<'a>) -> Option<Face<'a>> {
   data := fontTable(font, 0x43464632);
   if (data.len == 0) data = fontTable(font, 0x43464620);
-  face := try parse(data);
-  if (font.unitsPerEm > 0 && fontTable(font,0x68656164).len >= 20) face.units = @cast<usize>(font.unitsPerEm);
-  return .Some(face);
-}
-
-pub fn subfont(select: str, glyph: usize) -> Option<usize> {
-  if (select.len == 0) return .Some(0);
-  if (select[0] == 0 && glyph < select.len-1) return .Some(@cast<usize>(select[glyph + 1]));
-  if (select[0] != 3 && select[0] != 4) return .None;
-  width: usize = select[0] == 3 ? 2 : 4;
-  stride := width + width / 2;
-  base := 1 + width;
-  lo: usize = 0;
-  hi := wide(select, 1, width);
-  if (hi > select.len / stride || !fits(select, base, hi * stride + width)) return .None;
-  while (lo < hi) {
-    mid := (lo + hi) / 2;
-    off := base + mid * stride;
-    if (glyph < wide(select, off, width)) hi = mid;
-    else if (glyph >= wide(select, off + stride, width)) lo = mid + 1;
-    else if (width == 2) return .Some(@cast<usize>(select[off + width]));
-    else return .Some(word(select, off + width));
-  }
-  return .None;
-}
-
-pub struct State {
-  pen: Pen,
-  pub operands: [513]f64,
-  pub n: usize,
-  hints: usize,
-  seenWidth: bool,
-  pub vsIndex: usize,
-  pub budget: usize,
-  finished: bool,
-  pub operators: Operators,
-}
-
-pub fn blend(s: &mut State, store: str, coords: &Coords) -> bool {
-  if (s.n == 0 || s.n > 513 || s.vsIndex >= word(store, 6)) return false;
-  value := s.operands[s.n - 1];
-  if (!(value >= 1.0 && value <= 513.0) || value != @cast<f64>(@cast<usize>(value))) return false;
-  n := @cast<usize>(value);
-  regions := tail(store, longWord(store, 2));
-  data := tail(store, longWord(store, 8 + s.vsIndex * 4));
-  axes := word(regions, 0);
-  count := word(data, 4);
-  if (regions.len < 4 || axes > 64 || !fits(data, 6, 2 * count) || n * (count + 1) >= s.n) return false;
-  start := s.n - 1 - n * (count + 1);
-  // One region scalar per column, shared by every blended operand.
-  for (j: usize = 0; j < count; j++) {
-    region := word(data, 6 + 2 * j);
-    pos := 4 + region * axes * 6;
-    if (region >= word(regions, 2) || !fits(regions, pos, 6 * axes)) return false;
-    if (s.budget < axes + n) return false;
-    s.budget -= axes + n;
-    scale := @cast<f64>(regionScalar(regions, pos, axes, coords)) / 65536.0;
-    if (scale == 0.0) continue;
-    for (i: usize = 0; i < n; i++) {
-      s.operands[start + i] += s.operands[start + n + i * count + j] * scale;
-    }
-  }
-  s.n = start + n;
-  for (i := start; i < s.n; i++) {
-    v := s.operands[i];
-    if (!(v >= -32768.0 && v < 32768.0)) return false;
-  }
-  return true;
-}
-
-fn subroutine<'a>(list: &Index<'a>, value: f64) -> Option<str<'a>> {
-  bias: i64 = list.count < 1240 ? 107 : (list.count < 33900 ? 1131 : 32768);
-  index := bias + @cast<i64>(value);
-  if (value != @cast<f64>(@cast<i64>(value)) || index < 0) return .None;
-  return item(list, @cast<usize>(index));
-}
-
-// Subroutine calls share the operand stack, path, hint count and work
-// limit. An endchar inside a subroutine also finishes its callers.
-fn execute(face: &Face, locals: &Index, coords: &Coords, s: &mut State, sink: &mut dyn PathSink,
-  data: str, depth: usize) -> bool {
-  if (depth > 10) return false;
-  i: usize = 0;
-  while (i < data.len) {
-    // Read a whole run of operands before dispatching an operator.
-    // Keep the cursor, stack depth and remaining work local to the run.
-    n := s.n;
-    budget := s.budget;
-    code := data[i];
-    while (code == 28 || code >= 32) {
-      if (budget == 0 || n == 513) return false;
-      budget--;
-      i++;
-      if (code >= 32 && code <= 246) {
-        s.operands[n] = @cast<f64>(@cast<i32>(code)-139);
-      } else if (code == 255) {
-        if (!fits(data, i, 4)) return false;
-        s.operands[n] = @cast<f64>(signedLong(data, i)) / 65536.0;
-        i += 4;
-      } else if (code == 28) {
-        if (!fits(data, i, 2)) return false;
-        s.operands[n] = @cast<f64>(signedWord(data, i));
-        i += 2;
-      } else {
-        if (i == data.len) return false;
-        value := ((@cast<i32>(code)-247)&3)*256+@cast<i32>(data[i])+108;
-        s.operands[n] = @cast<f64>(code < 251 ? value : -value);
-        i++;
-      }
-      n++;
-      if (i == data.len) {
-        s.n = n;
-        s.budget = budget;
-        return face.v2;
-      }
-      code = data[i];
-    }
-    if (budget == 0) return false;
-    s.budget = budget-1;
-    s.n = n;
-    i++;
-    if (code == 10 || code == 29) {
-      if (s.n == 0) return false;
-      s.n--;
-      list := code == 10 ? locals : &face.globals;
-      body := match subroutine(list, s.operands[s.n]) { .Some(v) => v, .None => { return false; }, };
-      if (!execute(face, locals, coords, s, sink, body, depth + 1)) return false;
-      if (s.finished) return true;
-      continue;
-    }
-    if (code == 11) return depth != 0;
-    if (code == 14) {
-      if (!face.v2 && face.fds.count == 0 && !s.pen.open &&
-          (s.n == 4 || (s.n == 5 && !s.seenWidth))) {
-        s.finished = true;
-        return true;
-      }
-      if (s.n > 1 || (s.n != 0 && s.seenWidth)) return false;
-      s.finished = true;
-      s.n = 0;
-      return true;
-    }
-    if (code == 16 && face.v2) {
-      if (!blend(s, face.store, coords)) return false;
-      continue;
-    }
-    if (code == 15 && face.v2) {
-      if (s.n == 0) return false;
-      s.n--;
-      v := s.operands[s.n];
-      if (v < 0.0 || v != @cast<f64>(@cast<usize>(v))) return false;
-      s.vsIndex = @cast<usize>(v);
-      continue;
-    }
-    if (code == 1 || code == 3 || code == 18 || code == 23 || code == 19 || code == 20) {
-      if (s.seenWidth && s.n % 2 != 0) return false;
-      s.hints += s.n / 2;
-      if (s.hints > 96) return false;
-      if (code == 19 || code == 20) {
-        i += (s.hints + 7) / 8;
-        if (i > data.len) return false;
-      }
-    } else if (code == 4 || code == 21 || code == 22) {
-      need: usize = code == 21 ? 2 : 1;
-      if (s.n != need && (s.seenWidth || s.n != need + 1)) return false;
-      dx := code == 4 ? 0.0 : s.operands[s.n - need];
-      dy := code == 22 ? 0.0 : s.operands[s.n - 1];
-      if (!s.pen.moveTo(sink, dx, dy)) return false;
-    } else {
-      op := @cast<usize>(code);
-      if (op == 12) {
-        if (i == data.len) return false;
-        escaped := @cast<usize>(data[i]);
-        i++;
-        if (escaped < 34) {
-          match s.operators.apply(escaped,s.operands[..],s.n,false) {
-            .Applied(size) => { s.n = size; continue; },
-            .Invalid => { return false; },
-            .Reserved => { s.n = 0; continue; }
-          }
-        }
-        op = 256+escaped;
-      }
-      if (!s.pen.segments(sink, op, s.operands[..s.n])) return false;
-    }
-    s.n = 0;
-    s.seenWidth = true;
-  }
-  return face.v2;
-}
-
-// CFF1 endchar composites use Adobe StandardEncoding character codes,
-// even when the font itself declares another encoding. The upper portion
-// stores standard string IDs. Zero entries are undefined codes.
-pub fn standardId(code: usize) -> usize {
-  if (code >= 32 && code < 127) return code-31;
-  if (code < 160 || code > 255) return 0;
-  ids: [96]u8 = {
-    0,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,
-    0,111,112,113,114,0,115,116,117,118,119,120,121,122,0,123,
-    0,124,125,126,127,128,129,130,131,0,132,133,0,134,135,136,
-    137,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,138,0,139,0,0,0,0,140,141,142,143,0,0,0,0,
-    0,144,0,0,0,145,0,0,146,147,148,149,0,0,0,0,
-  };
-  return ids[code-160];
-}
-
-fn byCode(face: &Face, value: f64) -> usize {
-  if (!(value >= 32.0 && value <= 255.0) || value != @cast<f64>(@cast<usize>(value))) return 0;
-  sid := standardId(@cast<usize>(value));
-  at := face.charset;
-  if (sid == 0 || at == 0) return sid;
-  bytes := face.data;
-  if (at == 1 || at == 2) {
-    set := at == 1 ? names.expertCharsetData() : names.expertSubsetCharsetData();
-    for (i: usize = 0; i < set.len / 2; i++) if (word(set,2*i) == sid) return i;
-    return 0;
-  }
-  if (at >= bytes.len) return 0;
-  width := @cast<usize>(bytes[at]);
-  if (width > 2) return 0;
-  at++;
-  gid: usize = 1;
-  while (gid < face.chars.count && gid <= 65535 && fits(bytes,at,2+width)) {
-    start := word(bytes,at);
-    last: usize = width == 0 ? 0 : (width == 1 ? @cast<usize>(bytes[at+2]) : word(bytes,at+2));
-    if (sid >= start && sid-start <= last) return gid + sid-start;
-    gid += last+1;
-    at += 2+width;
-  }
-  return 0;
-}
-
-struct Private {
-  local: usize, vsIndex: usize, matrixAt: usize,
-}
-
-fn privateDict(face: &Face, index: usize) -> Option<Private> {
-  base := face.privateAt;
-  size := face.privateSize;
-  matrixAt: usize = 0;
-  if (face.fds.count > 0) {
-    fd := try item(&face.fds,index);
-    dict := try dictionary(fd);
-    base = dict.privateAt;
-    size = dict.privateSize;
-    matrixAt = dict.matrixAt;
-  }
-  if (!fits(face.data,base,size)) return .None;
-  pd := try dictionary(face.data[base..base+size]);
-  result: Private = {pd.local == 0 ? 0 : pd.local+base,pd.vsIndex,matrixAt};
-  return .Some(result);
+  if (data.len == 0 || data[0] != 1 && data[0] != 2) return .None;
+  c := try Container.read(data,data[0] == 2);
+  units: Option<usize> = .None;
+  if (font.unitsPerEm > 0 && fontTable(font,0x68656164).len >= 20) units = .Some(@cast<usize>(font.unitsPerEm));
+  return face(&c,units);
 }
 
 impl<'a> Face<'a> {
-  pub fn numGlyphs(self: &Self) -> usize { return self.chars.count; }
+  pub fn numGlyphs(self: &Self) -> usize { return self.model.chars.count; }
 
   pub fn subfontIndex(self: &Self, glyph: usize) -> Option<usize> {
-    if (glyph >= self.chars.count) return .None;
-    if (self.fds.count == 0) return .Some(0);
-    return subfont(self.select,glyph);
+    if (glyph >= self.model.chars.count) return .None;
+    return self.model.selectFont(glyph);
   }
 
   // Absolute byte offset from the CFF header, or zero without local Subrs.
   pub fn subrsOffset(self: &Self, glyph: usize) -> Option<usize> {
-    index := match self.subfontIndex(glyph) { .Some(i) => i, .None => { return .None; } };
-    return match privateDict(self,index) { .Some(d) => .Some(d.local), .None => .None };
+    index := try self.subfontIndex(glyph);
+    if (index < FIXED_SUBFONTS) {
+      if let .Some(sub) = &self.fixed[index] {
+        if (sub.error.len != 0) return .None;
+        return .Some(sub.subrs);
+      }
+    }
+    sub := Subfont.read(&self.model,index,&DEFAULT_COORDS);
+    if (sub.error.len != 0) return .None;
+    return .Some(sub.subrs);
   }
 }
 
-fn drawProgram(face: &Face, coords: &Coords, id: usize, sink: &mut dyn PathSink, locals: &Index, vsIndex: usize, state: &mut State) -> bool {
-  program := match item(&face.chars, id) { .Some(v) => v, .None => { return false; }, };
-  // Only entries below n are visible. Reuse operand storage across
-  // glyphs and reset the transient array, pen, and program metadata.
-  state.operators = Operators {};
-  state.pen = Pen.at(0.0,0.0);
-  state.n = 0;
-  state.hints = 0;
-  state.finished = false;
-  state.seenWidth = face.v2;
-  state.vsIndex = vsIndex;
-  state.budget = 1000000;
-  if (!execute(face, locals, coords, state, sink, program, 0)) return false;
-  if (state.n == 0) return !state.pen.open || sink.close();
-  if (face.v2 || !state.finished || (state.n != 4 && state.n != 5)) return false;
-  // Type 2 draws the translated accent first. Reuse the operand stack
-  // and work limit, rejecting nested composites.
-  at := state.n-4;
-  dx := state.operands[at];
-  dy := state.operands[at+1];
-  base := byCode(face,state.operands[at+2]);
-  accent := byCode(face,state.operands[at+3]);
-  if (base == 0 || accent == 0) return false;
-  for (i: usize = 0; i < 2; i++) {
-    child := match item(&face.chars,i == 0 ? accent : base) {
-      .Some(v) => v, .None => { return false; },
-    };
-    state.pen = Pen.at(i == 0 ? dx : 0.0,i == 0 ? dy : 0.0);
-    state.finished = false;
-    state.hints = 0;
-    state.seenWidth = false;
-    state.n = 0;
-    if (!execute(face,locals,coords,state,sink,child,1) || state.n != 0) return false;
-    if (state.pen.open && !sink.close()) return false;
-  }
-  return true;
-}
-
-fn prepare<'a>(face: &Face<'a>, index: usize, locals: &mut Index<'a>, transform: &mut Transform) -> Option<usize> {
-  pd := match privateDict(face,index) { .Some(v) => v, .None => { return .None; } };
-  prepared: Index = {};
-  if (pd.local != 0) {
-    pos := pd.local;
-    prepared = match indexAt(face.data,&mut pos,face.v2) {
-      .Some(v) => v, .None => { return .None; },
-    };
-  }
-  *locals = prepared;
-  // Offsets alone suffice for subroutine queries. Resolve an optional
-  // font dictionary matrix only when preparing an actual drawing.
-  matrix: Matrix = {};
-  if (pd.matrixAt != 0) {
-    fd := try item(&face.fds,index);
-    if let .Some(m) = fontMatrix(fd[pd.matrixAt-1..]) { matrix = m; }
-  }
-  *transform = Transform.new(&face.matrix,&matrix,face.units);
-  return .Some(pd.vsIndex);
-}
-
-fn transformed(face: &Face, coords: &Coords, id: usize, sink: &mut dyn PathSink,
-               locals: &Index, vs: usize, transform: &Transform, state: &mut State) -> bool {
-  if (transform.identity) return drawProgram(face,coords,id,sink,locals,vs,state);
-  adapter: Transformed = {transform,sink};
-  return drawProgram(face,coords,id,&mut adapter,locals,vs,state);
-}
-
-pub fn draw(face: &Face, coords: &Coords, id: usize, sink: &mut dyn PathSink) -> bool {
-  index := match face.subfontIndex(id) { .Some(i) => i, .None => { return false; } };
-  locals: Index = {};
-  t: Transform = {};
-  vs := match prepare(face,index,&mut locals,&mut t) { .Some(v) => v, .None => { return false; } };
-  state: State = {};
-  return transformed(face,coords,id,sink,&locals,vs,&t,&mut state);
-}
-
-// Omit empty contours, repeated lines and an explicit edge back to the
-// start. Keep one command pending so a failed sink stops the decoder.
-pub struct Filter<'a> {
+// cff_bounds.Drawn, the transform followed by the filter, in this module
+// so that the evaluator instantiated here inlines it. Pending points keep
+// their 16.16 values, which compare as the drawn values do.
+struct Pen<'a> {
+  transform: &'a Transform,
+  identity: bool,
   sink: &'a mut dyn PathSink,
   pending: usize,
-  startX: f64, startY: f64,
-  x: f64, y: f64,
+  startX: i64, startY: i64,
+  points: [6]i64,
   open: bool,
 }
 
-impl<'a> Filter<'a> {
-  pub fn new(sink: &'a mut dyn PathSink) -> Self {
-    filter: Self = {sink,0,0.0,0.0,0.0,0.0,false};
-    return filter;
+// 1/65536, exact, so that a product equals the quotient by 65536.
+const UNIT: f64 = 0.0000152587890625;
+
+impl<'a> Pen<'a> {
+  fn new(transform: &'a Transform, sink: &'a mut dyn PathSink) -> Self {
+    pen: Self = {transform,transform.identity,sink,0,0,0,{},false};
+    return pen;
   }
 
+  // The pending command goes to the sink when the next one does not
+  // repeat it. Points are kept in 16.16 and the sink gets them in
+  // units.
   fn flush(self: &mut Self, closing: bool) -> bool {
     code := self.pending;
     self.pending = 0;
+    x := self.points[4];
+    y := self.points[5];
     if (code == 1 && !closing) {
-      self.startX = self.x;
-      self.startY = self.y;
+      self.startX = x;
+      self.startY = y;
       self.open = true;
-      return self.sink.moveTo(self.x,self.y);
+      return self.sink.moveTo(@cast<f64>(x)*UNIT,@cast<f64>(y)*UNIT);
     }
-    if (code == 2 && (!closing || self.x != self.startX || self.y != self.startY))
-      return self.sink.lineTo(self.x,self.y);
+    if (code == 2 && (!closing || x != self.startX || y != self.startY)) return self.sink.lineTo(@cast<f64>(x)*UNIT,@cast<f64>(y)*UNIT);
+    if (code == 3) {
+      p := &self.points;
+      return self.sink.curveTo(@cast<f64>(p[0])*UNIT,@cast<f64>(p[1])*UNIT,@cast<f64>(p[2])*UNIT,@cast<f64>(p[3])*UNIT,
+                               @cast<f64>(x)*UNIT,@cast<f64>(y)*UNIT);
+    }
     return true;
   }
 }
 
-impl<'a> PathSink for Filter<'a> {
-  fn moveTo(self: &mut Self, x: f64, y: f64) -> bool {
+// Under the identity matrix each coordinate gets Transform.fixed written
+// out without branches, since coordinate signs are not predictable and
+// the direct backend does not inline calls.
+impl<'a> Commands for Pen<'a> {
+  fn moveTo(self: &mut Self, x: i32, y: i32) -> bool {
+    if (self.identity) {
+      n := @cast<i64>(x);
+      sign := n >> 63;
+      q := ((((n ^ sign)-sign)+32) >> 6 ^ sign)-sign;
+      self.points[4] = @cast<i64>(@cast<i32>((q >> 10)*65536));
+      n = @cast<i64>(y);
+      sign = n >> 63;
+      q = ((((n ^ sign)-sign)+32) >> 6 ^ sign)-sign;
+      self.points[5] = @cast<i64>(@cast<i32>((q >> 10)*65536));
+    } else {
+      p := self.transform.fixed(@cast<i64>(x),@cast<i64>(y));
+      self.points[4] = p.x;
+      self.points[5] = p.y;
+    }
     self.pending = 1;
-    self.x = x;
-    self.y = y;
     return true;
   }
-  fn lineTo(self: &mut Self, x: f64, y: f64) -> bool {
-    if (x == self.x && y == self.y) return true;
+  fn lineTo(self: &mut Self, x: i32, y: i32) -> bool {
+    px: i64 = 0;
+    py: i64 = 0;
+    if (self.identity) {
+      n := @cast<i64>(x);
+      sign := n >> 63;
+      q := ((((n ^ sign)-sign)+32) >> 6 ^ sign)-sign;
+      px = @cast<i64>(@cast<i32>((q >> 10)*65536));
+      n = @cast<i64>(y);
+      sign = n >> 63;
+      q = ((((n ^ sign)-sign)+32) >> 6 ^ sign)-sign;
+      py = @cast<i64>(@cast<i32>((q >> 10)*65536));
+    } else {
+      p := self.transform.fixed(@cast<i64>(x),@cast<i64>(y));
+      px = p.x;
+      py = p.y;
+    }
+    code := self.pending;
+    if (code != 0 && px == self.points[4] && py == self.points[5]) return true;
     if (!self.flush(false)) return false;
     self.pending = 2;
-    self.x = x;
-    self.y = y;
+    self.points[4] = px;
+    self.points[5] = py;
     return true;
   }
-  fn quadTo(self: &mut Self, u: f64, v: f64, x: f64, y: f64) -> bool {
+  fn curveTo(self: &mut Self, a: i32, b: i32, c: i32, d: i32, x: i32, y: i32) -> bool {
+    if (self.identity) {
+      values: [6]i32 = {a,b,c,d,x,y};
+      out: [6]i64 = {};
+      for (k: usize = 0; k < 6; k++) {
+        n := @cast<i64>(values[k]);
+        sign := n >> 63;
+        q := ((((n ^ sign)-sign)+32) >> 6 ^ sign)-sign;
+        out[k] = @cast<i64>(@cast<i32>((q >> 10)*65536));
+      }
+      if (!self.flush(false)) return false;
+      self.pending = 3;
+      for (k: usize = 0; k < 6; k++) self.points[k] = out[k];
+      return true;
+    }
+    q1 := self.transform.fixed(@cast<i64>(a),@cast<i64>(b));
+    q2 := self.transform.fixed(@cast<i64>(c),@cast<i64>(d));
+    q3 := self.transform.fixed(@cast<i64>(x),@cast<i64>(y));
     if (!self.flush(false)) return false;
-    self.x = x;
-    self.y = y;
-    return self.sink.quadTo(u,v,x,y);
-  }
-  fn curveTo(self: &mut Self, a: f64, b: f64, u: f64, v: f64, x: f64, y: f64) -> bool {
-    if (!self.flush(false)) return false;
-    self.x = x;
-    self.y = y;
-    return self.sink.curveTo(a,b,u,v,x,y);
+    self.pending = 3;
+    self.points[0] = q1.x;
+    self.points[1] = q1.y;
+    self.points[2] = q2.x;
+    self.points[3] = q2.y;
+    self.points[4] = q3.x;
+    self.points[5] = q3.y;
+    return true;
   }
   fn close(self: &mut Self) -> bool {
     if (!self.flush(true)) return false;
@@ -610,22 +208,56 @@ impl<'a> PathSink for Filter<'a> {
   }
 }
 
-const DEFAULT_COORDS: Coords = {};
+// The commands of a glyph that Evaluator.fast did not finish, after the
+// ones that it already sent to the pen.
+struct Skip<'p, 'a> {
+  pen: &'p mut Pen<'a>,
+  skip: usize,
+}
 
-pub fn drawDefault(face: &Face, id: usize, sink: &mut dyn PathSink) -> bool {
-  filter: Filter = {sink,0,0.0,0.0,0.0,0.0,false};
-  return draw(face,&DEFAULT_COORDS,id,&mut filter);
+impl<'p, 'a> Commands for Skip<'p, 'a> {
+  fn moveTo(self: &mut Self, x: i32, y: i32) -> bool {
+    if (self.skip > 0) { self.skip--; return true; }
+    return self.pen.moveTo(x,y);
+  }
+  fn lineTo(self: &mut Self, x: i32, y: i32) -> bool {
+    if (self.skip > 0) { self.skip--; return true; }
+    return self.pen.lineTo(x,y);
+  }
+  fn curveTo(self: &mut Self, a: i32, b: i32, c: i32, d: i32, x: i32, y: i32) -> bool {
+    if (self.skip > 0) { self.skip--; return true; }
+    return self.pen.curveTo(a,b,c,d,x,y);
+  }
+  fn close(self: &mut Self) -> bool {
+    if (self.skip > 0) { self.skip--; return true; }
+    return self.pen.close();
+  }
 }
 
 // Consecutive glyphs often share one private dictionary. Retain its
-// subroutine index and combined transform locally to this drawer.
-// Keep this view small for callers which support both TrueType and CFF.
+// subroutine index, blend state and combined transform locally to this
+// drawer.
 pub struct SubfontCache<'a> {
   face: Face<'a>,
   selected: usize,
+  // The coordinates of the selection, unless it has more than 64 axes.
+  coords: Coords,
+  wide: bool,
+  sub: Subfont,
   locals: Index<'a>,
+  // The global and local subroutines, as the evaluator reads them.
+  tables: [2]Index<'a>,
+  // Bound to the coordinates of each evaluation, and back at the
+  // subfont's store index after it.
+  blend: Option<Blend<'a>>,
   vsIndex: usize,
   transform: Transform,
+}
+
+fn sameCoords(a: &Coords, b: &[i32]) -> bool {
+  if (a.count != b.len) return false;
+  for (i: usize = 0; i < b.len; i++) if (a.values[i] != b[i]) return false;
+  return true;
 }
 
 impl<'a> SubfontCache<'a> {
@@ -635,56 +267,120 @@ impl<'a> SubfontCache<'a> {
     return result;
   }
 
-  fn select(self: &mut Self, id: usize) -> bool {
-    if (self.selected == 1 && self.face.fds.count == 0) return id < self.face.chars.count;
-    index := match self.face.subfontIndex(id) { .Some(i) => i, .None => { return false; } };
-    if (self.selected != index+1) {
-      vs := match prepare(&self.face,index,&mut self.locals,&mut self.transform) {
-        .Some(v) => v, .None => { return false; },
-      };
+  fn select(self: &mut Self, coords: &[i32], id: usize) -> bool {
+    if (id >= self.face.model.chars.count) return false;
+    index := match self.face.model.selectFont(id) { .Some(i) => i, .None => { return false; } };
+    if (self.selected != index+1 || self.wide || !sameCoords(&self.coords,coords)) {
+      self.selected = 0;
+      fixed := false;
+      if (index < FIXED_SUBFONTS) {
+        if let .Some(sub) = &self.face.fixed[index] { self.sub = *sub; fixed = true; }
+      }
+      model := &self.face.model;
+      if (!fixed) self.sub = Subfont.readAxes(model,index,coords);
+      if (self.sub.error.len != 0) return false;
+      self.locals = match localSubrs(model,&self.sub) { .Ok(v) => v, .Err(_) => { return false; } };
+      self.tables[0] = model.globals;
+      self.tables[1] = self.locals;
+      self.blend = .None;
+      self.vsIndex = self.sub.vsIndex & 65535;
+      if (model.store != 0 && model.store <= model.bytes.len) {
+        if let .Some(d) = BlendData.newAxes(model.bytes[model.store..],coords,self.vsIndex) { self.blend = .Some(Blend.unbound(d)); }
+      }
+      self.transform = Transform.new(&model.matrix,&self.sub.matrix,model.upem);
+      self.wide = coords.len > 64;
+      self.coords.count = self.wide ? 0 : coords.len;
+      for (i: usize = 0; i < self.coords.count; i++) self.coords.values[i] = coords[i];
       self.selected = index+1;
-      self.vsIndex = vs;
     }
     return true;
   }
 
-  fn runGlyph(self: &mut Self, coords: &Coords, id: usize, sink: &mut dyn PathSink, state: &mut State) -> bool {
-    if (!self.select(id)) return false;
-    return transformed(&self.face,coords,id,sink,&self.locals,self.vsIndex,&self.transform,state);
+  fn run(self: &mut Self, coords: &[i32], id: usize, transform: &Transform, sink: &mut dyn PathSink, e: &mut Evaluator) -> bool {
+    model := &self.face.model;
+    program := match model.chars.get(id) { .Some(v) => v, .None => { return false; } };
+    ctx: FontContext = {model,self.locals};
+    pen := Pen.new(transform,sink);
+    none: NoHints = {};
+    scratch: [1]i32 = {};
+    if let .Some(b) = &mut self.blend { b.rebind(coords); }
+    quick := e.fast(&self.tables,&self.blend,program,&mut pen);
+    if (quick.status == .Done) return true;
+    if (quick.status == .Failed) return false;
+    rest: Skip = {&mut pen,quick.sent};
+    ok := match e.evaluateTables(&ctx,&self.tables,true,&mut self.blend,program,&mut rest,&mut none,false,scratch[..0]) {
+      .Ok(_) => true, .Err(_) => false,
+    };
+    if let .Some(b) = &mut self.blend { _ := b.setStoreIndex(self.vsIndex); }
+    return ok;
+  }
+
+  fn runGlyph(self: &mut Self, coords: &[i32], id: usize, ppem: Option<f32>, sink: &mut dyn PathSink, e: &mut Evaluator) -> bool {
+    if (!self.select(coords,id)) return false;
+    if let .Some(size) = ppem {
+      t := self.transform.atSize(size);
+      return self.run(coords,id,&t,sink,e);
+    }
+    t := self.transform;
+    return self.run(coords,id,&t,sink,e);
   }
 
   pub fn draw(self: &mut Self, coords: &Coords, id: usize, sink: &mut dyn PathSink) -> bool {
-    state: State = {};
-    return self.runGlyph(coords,id,sink,&mut state);
+    return self.drawAxes(coords.axes(),id,sink);
+  }
+
+  pub fn drawAxes(self: &mut Self, coords: &[i32], id: usize, sink: &mut dyn PathSink) -> bool {
+    e: Evaluator = {};
+    return self.runGlyph(coords,id,.None,sink,&mut e);
   }
 }
 
-// Repeated CFF rendering can reuse the 513-element operand stack without
-// a 4 KiB clear for every glyph. No dynamic allocation is required.
+pub fn drawAxes(face: &Face, coords: &[i32], id: usize, sink: &mut dyn PathSink) -> bool {
+  cache := SubfontCache.new(*face);
+  return cache.drawAxes(coords,id,sink);
+}
+
+pub fn draw(face: &Face, coords: &Coords, id: usize, sink: &mut dyn PathSink) -> bool {
+  return drawAxes(face,coords.axes(),id,sink);
+}
+
+pub fn drawDefault(face: &Face, id: usize, sink: &mut dyn PathSink) -> bool {
+  return drawAxes(face,DEFAULT_COORDS.axes(),id,sink);
+}
+
+// Repeated CFF rendering reuses the 513-element operand stack. No dynamic
+// allocation is required.
 pub struct Drawer<'a> {
   cache: SubfontCache<'a>,
-  state: State,
+  state: Evaluator,
 }
 
 impl<'a> Drawer<'a> {
   pub fn new(face: Face<'a>) -> Self {
-    drawer: Self = {SubfontCache.new(face),{}};
+    // Filled in place, as SubfontCache.new would, without zeroing and
+    // copying a second cache and evaluator.
+    drawer: Self = {};
+    drawer.cache.face = face;
     return drawer;
   }
 
   pub fn draw(self: &mut Self, coords: &Coords, id: usize, sink: &mut dyn PathSink) -> bool {
-    return self.cache.runGlyph(coords,id,sink,&mut self.state);
+    return self.cache.runGlyph(coords.axes(),id,.None,sink,&mut self.state);
+  }
+
+  pub fn drawAxes(self: &mut Self, coords: &[i32], id: usize, sink: &mut dyn PathSink) -> bool {
+    return self.cache.runGlyph(coords,id,.None,sink,&mut self.state);
   }
 
   pub fn drawAtSize(self: &mut Self, coords: &Coords, id: usize, ppem: f32, sink: &mut dyn PathSink) -> bool {
-    if (!self.cache.select(id)) return false;
-    t := self.cache.transform.atSize(ppem);
-    filter := Filter.new(sink);
-    return transformed(&self.cache.face,coords,id,&mut filter,&self.cache.locals,self.cache.vsIndex,&t,&mut self.state);
+    return self.cache.runGlyph(coords.axes(),id,.Some(ppem),sink,&mut self.state);
+  }
+
+  pub fn drawAtSizeAxes(self: &mut Self, coords: &[i32], id: usize, ppem: f32, sink: &mut dyn PathSink) -> bool {
+    return self.cache.runGlyph(coords,id,.Some(ppem),sink,&mut self.state);
   }
 
   pub fn drawDefault(self: &mut Self, id: usize, sink: &mut dyn PathSink) -> bool {
-    filter: Filter = {sink,0,0.0,0.0,0.0,0.0,false};
-    return self.cache.runGlyph(&DEFAULT_COORDS,id,&mut filter,&mut self.state);
+    return self.cache.runGlyph(DEFAULT_COORDS.axes(),id,.None,sink,&mut self.state);
   }
 }

@@ -2,7 +2,7 @@
 // the returned collection. Face views borrow that collection.
 import fonts.parse { Font, parse }
 import fonts.index as index { FontIndex, Metadata, Stamp }
-import fonts.faces { Request, Selection, Matcher, Range }
+import fonts.faces { Request, Selection, Narrowing, Range }
 import std.text.unicode_script { Script }
 static if (Target.os == TargetOs.Windows) {
   import fonts.system_windows as fs { MappedFile }
@@ -113,7 +113,26 @@ pub enum Generic : u8 {
   UiSansSerif, UiMonospace, UiRounded, Emoji, Math, Fangsong,
 }
 
+// One entry of a CSS font-family list.
+pub owned enum Family { Named(ByteBuf), Generic(Generic) }
+
+impl Family {
+  pub fn named(a: AllocRef, name: str) -> Result<Family,AllocError> {
+    return .Ok(Family.Named(try ByteBuf.fromStr(a,name)));
+  }
+
+  pub fn generic(kind: Generic) -> Family { return Family.Generic(kind); }
+
+  pub fn copy(self: &Self, a: AllocRef) -> Result<Family,AllocError> {
+    return match self {
+      .Named(name) => Family.named(a,name.asStr()),
+      .Generic(kind) => .Ok(Family.Generic(*kind)),
+    };
+  }
+}
+
 owned struct GenericName { kind: Generic, name: ByteBuf }
+owned struct Unusable { path: ByteBuf, stamp: Stamp }
 owned struct ScriptFamily { script: Script, name: ByteBuf }
 
 fn unique(out: &mut Vec<Selection>, selection: Option<Selection>) -> Result<bool, AllocError> {
@@ -137,6 +156,7 @@ pub owned struct Collection {
   files: Vec<File>,
   faces: Vec<Metadata>,
   cache: FontIndex,
+  unusable: Vec<Unusable>,
   generics: Vec<GenericName>,
   fallbacks: Vec<ByteBuf>,
   scripts: Vec<ScriptFamily>,
@@ -146,7 +166,7 @@ pub owned struct Collection {
 impl Collection {
   pub fn new(a: AllocRef, limits: Options) -> Self {
     result: Self = { .a = a, .limits = limits, .files = Vec<File>.new(a), .faces = Vec<Metadata>.new(a),
-      .cache = FontIndex.new(a),
+      .cache = FontIndex.new(a), .unusable = Vec<Unusable>.new(a),
       .generics = Vec<GenericName>.new(a), .fallbacks = Vec<ByteBuf>.new(a), .scripts = Vec<ScriptFamily>.new(a) };
     return result;
   }
@@ -230,12 +250,26 @@ impl Collection {
   }
 
   pub fn matchFamily(self: &Self, name: str, request: Request) -> Option<Selection> {
-    matcher: Matcher = {};
-    for (i: usize = 0; i < self.len(); i++) {
-      m := &self.faces.asSlice()[i];
-      if (index.contains(&m.families, name)) matcher.consider(m.style, i, request);
+    // Collect the family once; very large families are re-read on each pass.
+    ids: [64]usize = {};
+    count: usize = 0;
+    for (i: usize = 0; i < self.len() && count <= 64; i++) {
+      if (!index.contains(&self.faces.asSlice()[i].families, name)) continue;
+      if (count < 64) ids[count] = i;
+      count++;
     }
-    return matcher.result();
+    n := Narrowing.new(request);
+    while (n.next()) {
+      if (count <= 64) {
+        for (k: usize = 0; k < count; k++) n.offer(self.faces.asSlice()[ids[k]].style, ids[k]);
+        continue;
+      }
+      for (i: usize = 0; i < self.len(); i++) {
+        m := &self.faces.asSlice()[i];
+        if (index.contains(&m.families, name)) n.offer(m.style, i);
+      }
+    }
+    return n.result();
   }
 
   pub fn matchFaceFamily(self: &Self, id: usize, request: Request) -> Option<Selection> {
@@ -268,9 +302,26 @@ impl Collection {
     return self.scripts.push(entry);
   }
 
-  pub fn chain(self: &Self, names: &[str], request: Request, out: &mut Vec<Selection>) -> Result<bool, AllocError> {
+  // The faces of one family entry, in the order they were added.
+  pub fn familyFaces(self: &Self, family: &Family, out: &mut Vec<usize>) -> Result<bool,AllocError> {
+    return match family {
+      .Named(name) => self.family(name.asStr(),out),
+      .Generic(kind) => self.generic(*kind,out),
+    };
+  }
+
+  pub fn matchEntry(self: &Self, family: &Family, request: Request) -> Option<Selection> {
+    return match family {
+      .Named(name) => self.matchFamily(name.asStr(),request),
+      .Generic(kind) => self.matchGeneric(*kind,request),
+    };
+  }
+
+  // One CSS-matched face per family that has faces, without repeats. The
+  // first is the primary font.
+  pub fn chain(self: &Self, families: &[Family], request: Request, out: &mut Vec<Selection>) -> Result<bool, AllocError> {
     before := out.len();
-    for (i: usize = 0; i < names.len; i++) try unique(out, self.matchFamily(names[i], request));
+    for (i: usize = 0; i < families.len; i++) try unique(out, self.matchEntry(&families[i], request));
     return .Ok(out.len() > before);
   }
 
@@ -295,11 +346,16 @@ impl Collection {
   }
 
   pub fn saveIndex(self: &Self, path: str) -> Result<bool, AllocError> {
-    out := try index.header(self.a, self.stats.files);
+    out := try index.header(self.a, self.stats.files + self.unusable.len());
     for (i: usize = 0; i < self.files.len(); i++) {
       f := &self.files.asSlice()[i];
       if (!f.record) continue;
       try index.record(&mut out, f.source.get().path.asStr(), f.stamp, self.faces.asSlice()[f.first..f.first + f.count]);
+    }
+    // Files without a usable face stay in the index so later runs skip them unopened.
+    for (i: usize = 0; i < self.unusable.len(); i++) {
+      u := &self.unusable.asSlice()[i];
+      try index.record(&mut out, u.path.asStr(), u.stamp, self.faces.asSlice()[0..0]);
     }
     if (self.cache.unchanged(out.asStr())) return .Ok(true);
     return match fs.writeFileAtomic(self.a, path, out.asBytes()) { .Ok(_) => .Ok(true), .Err(_) => .Ok(false), };
@@ -382,6 +438,9 @@ impl Collection {
     for (i: usize = 0; i < self.files.len(); i++) {
       if (self.files.asSlice()[i].source.get().path.eqStr(path)) return .Ok(false);
     }
+    for (i: usize = 0; i < self.unusable.len(); i++) {
+      if (self.unusable.asSlice()[i].path.eqStr(path)) { self.stats.skipped++; return .Ok(false); }
+    }
     meta := match fs.stat(self.a, path) { .Ok(v) => v, .Err(_) => { self.stats.skipped++; return .Ok(false); }, };
     if (!meta.isFile) { self.stats.skipped++; return .Ok(false); }
     if (self.stats.files >= self.limits.maxFiles) { self.stats.truncated = true; return .Ok(false); }
@@ -411,7 +470,13 @@ impl Collection {
         },
       };
     }
-    if (entries.isEmpty()) { self.stats.skipped++; return .Ok(false); }
+    if (entries.isEmpty()) {
+      unusable: Unusable = {try ByteBuf.fromStr(self.a, path), stamp};
+      try self.unusable.push(unusable);
+      self.stats.skipped++;
+      if (hit) self.stats.indexHits++;
+      return .Ok(false);
+    }
     try self.files.reserve(1);
     try self.faces.reserve(entries.len());
     loaded: File = {try share(self.a,source),stamp,self.len(),entries.len(),true};
@@ -442,9 +507,11 @@ impl Collection {
       };
       p := full.asStr();
       meta := match fs.lstat(self.a, p) { .Ok(m) => m, .Err(_) => { self.stats.skipped++; continue; }, };
-      // Like the original, follow links to font files but not to directories.
+      // Linked font files load as their targets; linked directories are never
+      // entered, which keeps link cycles out of the walk.
+      if (meta.isSymlink) { if (fontPath(p)) { _ := try self.file(p); } continue; }
       if (meta.isDir) { _ := try self.scan(p, depth + 1); }
-      else if ((meta.isFile || meta.isSymlink) && fontPath(p)) { _ := try self.file(p); }
+      else if (meta.isFile && fontPath(p)) { _ := try self.file(p); }
     }
     return .Ok(self.len() != before);
   }
@@ -617,16 +684,23 @@ impl Collection {
   }
 }
 
+// An SVG font glyph element: its node in the main document, its face, and
+// the character that face maps to it alone (svg_font.ALTERNATES onward).
+pub struct Alternate { pub node: usize, pub face: usize, pub character: u32 }
+
 // Installed faces retain their IDs. A document family shadows the entire
 // installed family, and local() always consults the installed names.
 pub owned struct DocumentFonts<'a> {
   host: &'a Collection,
   pub local: Collection,
+  // Glyphs of the document's SVG fonts that altGlyph can name.
+  pub alternates: Vec<Alternate>,
 }
+
 
 impl<'a> DocumentFonts<'a> {
   pub fn new(a: AllocRef, host: &'a Collection) -> Self {
-    fonts: Self = {host,Collection.new(a,Options.defaults())};
+    fonts: Self = {host,Collection.new(a,Options.defaults()),Vec<Alternate>.new(a)};
     return fonts;
   }
 

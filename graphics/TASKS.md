@@ -23,9 +23,10 @@ argument. For example, run `vel task graphics vector llvm`.
 | `gfx` | Native engine packet, Loom component tests and examples, SVG integration |
 | `x11` | Authenticated 24-bit Xvfb, independent RGBA capture, platform input and canvas tests, WebGPU swapchain readback and resize |
 | `demo-smoke` | Run all five 3D demo modes in Xvfb, read pixels from two presented frames per window and inject a click |
-| `browser` | Both Chromium suites below |
+| `browser` | All three Chromium suites below |
 | `window-browser` | WebAssembly JSPI window lifecycle and canvas teardown |
 | `renderer` | All 32 browser WebGPU comparisons against CPU output |
+| `scene-browser` | The 100 upstream GPU scene and filter comparisons on browser WebGPU, from the native suite built for wasm32 |
 
 For custom inputs run
 `python3 graphics/bench/jpeg.py llvm input.jpg --samples 5 --iterations 10 --warmup 2 --output report.json`.
@@ -48,7 +49,7 @@ build settings on an idle host when comparing timings.
 * Browser checks need Node, Playwright, Chromium with JSPI and WebGPU, and
   wasm-ld for LLVM. Set `CHROMIUM` or `WASM_LD` as needed. [The shared
   runner](../gpu/task_browser/runner.cjs) closes Chromium on completion,
-  crash, error or timeout. Window and renderer suites each serve an
+  crash, error or timeout. Window, renderer and scene suites each serve an
   explicit set of local resources through Playwright interception.
 * `vel task graphics wasm` rebuilds all four [gfx WebAssembly profiles](../gfx/wasm/README.md)
   with both compilers and compares readbacks. First run
