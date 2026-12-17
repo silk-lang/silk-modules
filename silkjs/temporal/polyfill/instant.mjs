@@ -16,19 +16,23 @@ import * as EngineIntl from '../engine_intl.mjs';
 import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { EPOCHNANOSECONDS, CreateSlots, GetSlot, SetSlot } from './slots.mjs';
-import { temporalSlots } from '../native.mjs';
+import { nativeFunction } from '../native.mjs';
+
+// Constructor fast path (id 699): fills the slots and returns true, or false.
+const initInstant = nativeFunction(699, () => false);
 
 import bigInt from '../shims/big-integer.mjs';
 
 export class Instant {
   constructor(epochNanoseconds) {
+    // The engine takes an in-range BigInt (and an identifier and the ISO
+    // calendar) directly.
+    if (initInstant(this, epochNanoseconds)) return;
     // Note: if the argument is not passed, ToBigInt(undefined) will throw. This check exists only
     //       to improve the error message.
     if (arguments.length < 1) {
       throw new TypeErrorCtor('missing argument: epochNanoseconds is required');
     }
-    // The engine takes an in-range BigInt directly.
-    if (temporalSlots('instant', this, epochNanoseconds)) return;
 
     const ns = ES.ToBigInt(epochNanoseconds);
     ES.ValidateEpochNanoseconds(ns);

@@ -7325,16 +7325,17 @@
   installNative(PlainMonthDay, { from: 591 }, PlainMonthDay.prototype);
 
   // .bundle/polyfill/zoneddatetime.mjs
+  var initZoned = nativeFunction(799, () => false);
   var customResolvedOptions = DateTimeFormat.prototype.resolvedOptions;
   var ZonedDateTime = class _ZonedDateTime {
     static {
       __name(this, "ZonedDateTime");
     }
     constructor(epochNanoseconds, timeZone, calendar2 = "iso8601") {
+      if (initZoned(this, epochNanoseconds, timeZone, calendar2)) return;
       if (arguments.length < 1) {
         throw new TypeError2("missing argument: epochNanoseconds is required");
       }
-      if (temporalSlots("zoned", this, epochNanoseconds, timeZone, calendar2)) return;
       epochNanoseconds = ToBigInt(epochNanoseconds);
       timeZone = RequireString(timeZone);
       const { tzName, offsetMinutes } = ParseTimeZoneIdentifier(timeZone);
@@ -7741,15 +7742,16 @@
   __name(dateTime, "dateTime");
 
   // .bundle/polyfill/instant.mjs
+  var initInstant = nativeFunction(699, () => false);
   var Instant = class _Instant {
     static {
       __name(this, "Instant");
     }
     constructor(epochNanoseconds) {
+      if (initInstant(this, epochNanoseconds)) return;
       if (arguments.length < 1) {
         throw new TypeError2("missing argument: epochNanoseconds is required");
       }
-      if (temporalSlots("instant", this, epochNanoseconds)) return;
       const ns = ToBigInt(epochNanoseconds);
       ValidateEpochNanoseconds(ns);
       CreateSlots(this);
