@@ -43,6 +43,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `union U { A { x: T }, B }` | `enum U { A { x: T }, B }` |
 | `impl Copy for T {}` | delete it (plain structs copy) |
 | `x.length` on a slice | `x.len` |
+| `x.length` on a local array | `x[..].len` (an array has no `.len`) |
 | `list.length()` | `list.length()` (unchanged) |
 | `u32.toF32(x)`, `usize.toU64(x)` (exact) | `@cast<f32>(x)`, `@cast<u64>(x)` |
 | `f32.toU32(x)`, `usize.toU32(x)` (can fail) | `f32ToU32(x)`, `usizeToU32(x)` from `num.vel` (they trap) |
@@ -54,6 +55,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `x.* = v` | `*x = v;` |
 | `@inlineAlways` / `@inlineNever` | `[[gnu::always_inline]]` / `[[gnu::noinline]]` |
 | `@optimizeSize` | a comment; Vel has no equivalent (`[[gnu::minsize]]` parses and is ignored) |
+| `@inline` (a hint) | `inline fn` (`pub inline fn`); a prototype stays a plain `fn f(..);` |
 | `string<'static>` | `str<'static>` |
 | `Intrinsic.replace(place, v)` | `replace(&mut place, v)` from `std.mem.ops` |
 | `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like Silk) |
