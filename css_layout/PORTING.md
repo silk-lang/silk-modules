@@ -428,3 +428,15 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   which fails with C0112 (`fmt_match_and_match`). Bind each match to a local.
 - A public generic that calls a private method: see above (`generic_private_method`); positioned
   `InsetAxis` and `RunBuilder` hit it from engine.
+
+## 15. Performance deviations
+
+These change the form of the translation, never its behaviour. The harness output stays
+byte-identical to Silk's. Measurement tools are in `/home/user/port/perf_tools` and the
+compiler repros in `/home/user/port/compiler-perf`.
+
+- Silk `return run f(..)` is `return f(..);`, not `return .Ok(try f(..));`. Both return the
+  callee's error or value unchanged, but both backends copy the payload twice for
+  `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
+  callee's `Result` in place for `return f(..)` (`try_result_copies`).
+  `perf_tools/ok_try.py --write <m>.vel` rewrites the form.
