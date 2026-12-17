@@ -157,6 +157,10 @@ Use a `std.sync.SyncAllocator` that outlives every handle, queued message and wo
 
 [Transport tests](transport_tests.vel) adapt upstream checks with four producers, 2,000 bounded and 4,000 growable messages, 400 blocking RPC calls, dropped responses, eight producers against a blocking receiver, wake edges and replaced wake handles, RPC servers dropped mid-call, QoS isolation, fair grouping, cancellation, inline claims and 256 parallel indices. From the repository root, run `vel --root "$PWD" --cfg allocChecks --backend=direct -O3 -o build/check-ui silkui/tests.vel && build/check-ui`. Repeat with `--backend=llvm`. The allocation checks cover editing and the concurrent transport suite.
 
+## Input routing
+
+[The router](input_router.vel) routes window events against each window's last presented surface, as ui-tree-window's input router does. A press focuses its region and holds later moves and the release there, unless an explicit capture is set; a capture or press whose root left the surface falls back to the hit region with `retargeted` set. Touches, pinches and file drags hit by position. `Router.shortcuts` lists global shortcuts that a key down (outside IME) sends to their group before focus dispatch, with `shortcut` naming the match. `setDock` installs a host-owned region hit before the document regions. [Routing checks](routing_cases.vel) run in `ui-window-tests`.
+
 ## Remaining scope
 
 The host bridges window events and renders to caller-provided buffers. Application window lifecycle, platform clipboard and IME adapters beyond X11, native accessibility publication and text-run geometry still require platform integration. The [JavaScript bridge](../ui_js/), [application tooling](../ui_js/app/), [browser fixtures](browser/) and [native demo](demo/) are separate integrations. Rounded clip shapes, pinch zoom, and full host mutation and event payload coverage remain open. The painter uses logical pixels at unit scale and nearest-neighbor image sampling. Word navigation uses Unicode segmentation with simplified classification of non-ASCII segments. The layout and CSS modules' limitations apply.
