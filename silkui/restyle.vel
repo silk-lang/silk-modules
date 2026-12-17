@@ -26,6 +26,7 @@ import std.text { eq as exact }
 import css.attributes { contains }
 import std.hash { splitmix64, hashStr }
 import std.text { eqIgnoreAsciiCase as eq }
+import std.collections.vec { Vec }
 
 pub struct Rule {
   source: SheetRule,
@@ -64,6 +65,10 @@ pub struct Plan<'a> {
   armStart: &'a [u32],
   // Optional :has() results for this pass's tree, cleared by the owner.
   pub hasMemo: *css.HasMemo,
+  // The owner reports each changed author attribute with mark(), so an
+  // ancestor's attribute need not restyle every selector-reading
+  // descendant through the lineage key.
+  pub marked: bool,
 }
 
 // What prepare computed, to rebuild a Plan over the same rule storage
@@ -94,7 +99,7 @@ pub fn reuse<'a>(p: Prepared,rules: &'a [Rule],attrs: &'a [Dependency],order: &'
     arms: &'a [AncestorKeys],armStart: &'a [u32]) -> Plan<'a> {
   mask: u64=p.buckets>2 ? @cast<u64>(p.buckets-3) : 0;
   return {p.lists,rules[..p.rules],attrs[..p.probes],p.lateral,p.watches,p.context,p.gated,p.general,
-    order[..p.indexed],starts[..p.buckets],mask,arms[..(p.armed==0 ? 0 : @cast<usize>(armStart[p.armed-1]))],armStart[..p.armed],nullptr};
+    order[..p.indexed],starts[..p.buckets],mask,arms[..(p.armed==0 ? 0 : @cast<usize>(armStart[p.armed-1]))],armStart[..p.armed],nullptr,false};
 }
 
 const FNV: u64=0xcbf29ce484222325;
@@ -400,7 +405,7 @@ pub fn prepare<'a>(programs: &[SheetProgram],rules: &'a mut [Rule],attrs: &'a mu
   }
   none: &[u32]={};
   noArms: &[AncestorKeys]={};
-  return .Some({lists,rules[..used],attrs[..count],lateral,watched,context,gated,general,none,none,0,noArms,none,nullptr});
+  return .Some({lists,rules[..used],attrs[..count],lateral,watched,context,gated,general,none,none,0,noArms,none,nullptr,false});
 }
 
 pub struct Record {
@@ -450,6 +455,7 @@ pub struct Record {
 
 impl Record {
   pub fn matchedStates(self: &Self) -> u32 { return self.states; }
+  pub fn generation(self: &Self) -> u64 { return self.generation; }
   pub fn overflowed(self: &Self) -> bool { return self.trace.watchOverflow; }
   // The cascade named transitions or animations.
   pub fn timelines(self: &Self) -> bool { return self.timeline; }
@@ -458,14 +464,26 @@ impl Record {
 
 fn mix(k: u64,text: str) -> u64 { return splitmix64(k^hashStr(text).lo); }
 
-fn localKey(plan: &Plan,e: &Element,base: u64) -> u64 {
+// Attributes the element index derives from the tree, which no author
+// attribute mutation reports. They stay in the lineage key.
+fn derived(name: str) -> bool {
+  return eq(name,"dir") || eq(name,"lang") || eq(name,"role") || eq(name,"placeholder") ||
+    eq(name,"aria-disabled") || eq(name,"aria-readonly") || eq(name,"aria-hidden") || eq(name,"aria-expanded") ||
+    eq(name,"aria-checked") || eq(name,"aria-selected") || eq(name,"aria-required") || eq(name,"aria-label");
+}
+
+// The element's own selector inputs, and in kept the part descendants see
+// through the lineage key: everything unless the plan is marked.
+fn localKey(plan: &Plan,e: &Element,base: u64,kept: &mut u64) -> u64 {
   key:=base;
+  *kept=base;
   for (i: usize=0;i<e.attributes.len;i++) {
     a:=e.attributes[i];
-    if (eq(a.name,"dir")) key=mix(key,a.value);
+    if (eq(a.name,"dir")) { key=mix(key,a.value); *kept=mix(*kept,a.value); }
     for (j: usize=0;j<plan.probes.len;j++) {
       if (plan.probes[j].affectedBy(.Attribute,a.name,0)) {
         key=mix(mix(key,a.name),a.value);
+        if (!plan.marked || derived(a.name)) *kept=mix(mix(*kept,a.name),a.value);
         break;
       }
     }
@@ -520,9 +538,12 @@ fn member(plan: &Plan,r: &Record,empty: bool) -> u64 {
 
 fn descriptors(plan: &Plan,e: &Element,base: u64,r: &mut Record,generation: u64,parent: u32,ancestry: u64,
     above: u64,parentCount: usize,force: bool) {
-  key:=localKey(plan,e,base);
+  kept: u64=0;
+  key:=localKey(plan,e,base,&mut kept);
   empty:=false;
   states:=stateBits(e.states,&mut key,&mut empty);
+  if (plan.marked) { alsoEmpty:=false; _:=stateBits(e.states,&mut kept,&mut alsoEmpty); }
+  else kept=key;
   if (plan.lateral) r.lateral=lateralKey(plan,e,states,empty,generation);
   fresh:=generation!=r.generation || r.resolves==0;
   delta:=states^r.states;
@@ -553,7 +574,133 @@ fn descriptors(plan: &Plan,e: &Element,base: u64,r: &mut Record,generation: u64,
   r.places=splitmix64(above^@cast<u64>(e.index)^(@cast<u64>(parentCount)<<32));
   // Hover, active and focus-within are tracked explicitly through the
   // match trace, so unaffected descendants need no new style.
-  r.lineage=splitmix64(ancestry^key^(@cast<u64>(parent)<<32)^@cast<u64>(states&plan.watches&~19u32));
+  r.lineage=splitmix64(ancestry^kept^(@cast<u64>(parent)<<32)^@cast<u64>(states&plan.watches&~19u32));
+}
+
+// What a changed author attribute restyles, after upstream's invalidation
+// map (Blink's descendant invalidation sets): the element itself when own,
+// the descendants carrying one of keys (subject class, id or tag hashes),
+// its subtree, its parent's subtree, or everything. :has() anchors see
+// the change through the element's own key and the match trace.
+pub const REACH_NONE: u8=0;
+pub const REACH_DESCENDANTS: u8=1;
+pub const REACH_SUBTREE: u8=2;
+pub const REACH_SIBLINGS: u8=3;
+pub const REACH_ROOT: u8=4;
+
+pub struct Extent { pub reach: u8, pub own: bool, pub count: usize, pub keys: [8]u64 }
+
+impl Extent {
+  fn key(self: &mut Self,h: u64) {
+    if (self.reach>REACH_DESCENDANTS) return;
+    for (i: usize=0;i<self.count;i++) if (self.keys[i]==h) return;
+    if (self.count==8) { self.reach=REACH_SUBTREE; return; }
+    self.keys[self.count++]=h;
+    self.reach=REACH_DESCENDANTS;
+  }
+
+  pub fn with(self: &Self,other: &Extent) -> Extent {
+    out:=*self;
+    if (other.reach>out.reach) out.reach=other.reach;
+    out.own=out.own || other.own;
+    if (other.reach==REACH_DESCENDANTS) for (i: usize=0;i<other.count;i++) out.key(other.keys[i]);
+    return out;
+  }
+}
+
+pub struct AttrExtent { pub name: u64, pub extent: Extent }
+
+// The bucket key of an attribute name, as mark() expects it.
+pub fn attributeKey(name: str) -> u64 { return nonzero(keyHash(4,name,true)); }
+
+fn reachOf(d: &Dependency) -> Extent {
+  x: Extent={};
+  if (d.ancestors) {
+    if (d.subject) x.own=true;
+    else x.reach=d.siblings ? REACH_SIBLINGS : REACH_SUBTREE;
+    return x;
+  }
+  if (d.subject) { x.own=true; return x; }
+  if (d.siblings) { x.reach=REACH_SIBLINGS; return x; }
+  x.own=true;
+  k: SubjectKey={.kind=d.subjectKind,.text=d.subjectName};
+  h: u64=0;
+  if (d.subjectKind==.Class || d.subjectKind==.Id || d.subjectKind==.LocalName) h=subjectHash(k);
+  if (h==0) { x.reach=REACH_SUBTREE; return x; }
+  x.key(h);
+  return x;
+}
+
+// One extent per attribute name that a rule of plan reads.
+pub fn attributeExtents(plan: &Plan,out: &mut Vec<AttrExtent>) -> Result<bool,AllocError> {
+  out.clear();
+  deps: [64]Dependency={};
+  for (i: usize=0;i<plan.rules.len;i++) {
+    n:=match css.dependencies(plan.rules[i].source.name,deps[..]) { .Some(v)=>v,.None=>{ return .Ok(false); } };
+    for (j: usize=0;j<n;j++) {
+      d:=&deps[j];
+      if (d.kind!=.Attribute) continue;
+      name:=subjectHash({.kind=.Attribute,.text=d.name});
+      if (name==0) return .Ok(false);
+      x:=reachOf(d);
+      found:=false;
+      list:=out.asMutSlice();
+      for (k: usize=0;k<list.len;k++) {
+        if (list[k].name==name) { list[k].extent=list[k].extent.with(&x); found=true; break; }
+      }
+      if (!found) try out.push({name,x});
+    }
+  }
+  return .Ok(true);
+}
+
+pub struct Pending { pub node: u32, pub name: u64 }
+
+fn carries(e: &Element,x: &Extent) -> bool {
+  for (i: usize=0;i<x.count;i++) {
+    h:=x.keys[i];
+    if (e.tag.len!=0 && h==nonzero(keyHash(3,e.tag,true))) return true;
+    if (e.id.len!=0 && h==nonzero(keyHash(2,e.id,false))) return true;
+  }
+  c:=e.classes;
+  k: usize=0;
+  while (k<c.len) {
+    while (k<c.len && scan.space(c[k])) k++;
+    j:=k;
+    while (j<c.len && !scan.space(c[j])) j++;
+    if (j>k) {
+      h:=nonzero(keyHash(1,c[k..j],false));
+      for (i: usize=0;i<x.count;i++) if (x.keys[i]==h) return true;
+    }
+    k=j;
+  }
+  return false;
+}
+
+// Marks what the attribute changes in pending restyle beyond the changed
+// elements themselves. inside needs one entry per record.
+pub fn mark(index: &Index,records: &mut [Record],extents: &[AttrExtent],pending: &[Pending],inside: &mut [bool]) {
+  items:=index.items();
+  for (p: usize=0;p<pending.len;p++) {
+    x: Extent={};
+    for (k: usize=0;k<extents.len;k++) if (extents[k].name==pending[p].name) { x=extents[k].extent; break; }
+    if (x.reach==REACH_NONE) continue;
+    root:=pending[p].node;
+    // A new element's subtree is new as well, and its siblings see the
+    // insertion through their own keys.
+    if (root>=records.len || records[root].resolves==0 || records[root].generation!=index.generation(root)) continue;
+    if (x.reach==REACH_SIBLINGS) { up:=index.parent(root); if (up!=NONE) root=up; }
+    all:=x.reach!=REACH_DESCENDANTS;
+    for (i: usize=0;i<items.len;i++) {
+      id:=items[i].node;
+      if (id>=records.len || id>=inside.len) continue;
+      if (x.reach==REACH_ROOT) { records[id].dirty=true; continue; }
+      parent:=index.parent(@cast<u32>(id));
+      in:=parent!=NONE && @cast<usize>(parent)<inside.len && (parent==root || inside[parent]);
+      inside[id]=in;
+      if (in && (all || carries(&items[i],&x))) records[id].dirty=true;
+    }
+  }
 }
 
 // Compute local changes, propagate subtree changes bottom-up, then
