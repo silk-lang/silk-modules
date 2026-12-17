@@ -39,6 +39,25 @@ of 1e-4.
 Both sides of `extrude-text` use Silk's default curve tolerance of 0.35 em
 and must produce the same triangle count, 1,732 per mesh.
 
+## Shaped text
+
+`VEL_GFX_SHAPED=1 vel run --backend=llvm -O3` runs [shaped.vel](shaped.vel)
+instead: 20 runs of `extrudeShapedTextToPbrMesh` per case on the typography
+demo inputs, at the 0.18 curve tolerance the engine bindings use. The Silk
+side is [reference/shaped](reference/shaped) (`silk build --release
+--ignore-warnings` there). Each case prints the triangle count, then the glyph
+and line counts. Both sides must agree; `gfx/engine/example` asserts these
+numbers.
+
+| Case | Triangles | Glyphs | Lines | Silk CPU | Vel CPU | Vel/Silk |
+|---|---:|---:|---:|---:|---:|---:|
+| "WEBGPU 3D", 72 px, weight 750, 4 bevel segments | 27,276 | 9 | 1 | 73.70 | 67.67 | 0.92 |
+| "Hamburge", 76 px, weight 400 | 32,646 | 8 | 1 | 72.96 | 57.96 | 0.79 |
+| Paragraph, 18 px, 430 px wide, 2 segments | 279,884 | 141 | 3 | 1359.6 | 958.4 | 0.70 |
+| Paragraph, 18 px, 200 px wide, weight 750 | 217,606 | 137 | 7 | 1082.1 | 593.9 | 0.55 |
+
+Milliseconds for all 20 runs, single runs on the same shared machine as above.
+
 ## Results
 
 Linux x86-64, Intel Xeon at 2.30 GHz, Vel release 687 at LLVM `-O3 -flto`
