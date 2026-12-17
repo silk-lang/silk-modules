@@ -255,6 +255,11 @@ def main():
         ("text-shadow", "1px 2px 0 red, Canvas 0 0 1e3px"), ("text-shadow", "calc(1px + 2px) 0 rgb(0 0 0 / 50%)"),
         ("text-shadow", "red 1px"), ("text-shadow", "1px 2px 3px 4px"), ("text-shadow", "none, 1px 2px"),
         ("mask-border-width", "1.50px 0 +2"), ("mask-border-outset", "1e1 1E2px"), ("mask-border-slice", "1e3 1e2% fill"),
+        ("font-palette", "palette-mix(in lch decreasing hue, light 30%, 70% dark)"), ("font-palette", "palette-mix(--a, --b, --c 10%)"),
+        ("font-palette", "palette-mix(light 50%, dark 50%)"), ("font-palette", "palette-mix(light 100%)"),
+        ("font-palette", "palette-mix(in srgb longer hue, light, dark)"), ("font-palette", "palette-mix(in xyz, light, dark)"),
+        ("font-palette", "palette-mix(light 101%, dark)"), ("font-palette", "palette-mix(light, dark,)"), ("font-palette", "--Brand"),
+        ("transform", "\\72 otate(1deg) \\73 cale(2)"), ("rotate", "\\31 0deg"), ("translate", "1px\\ 2px"),
     ):
         value_lines.append(request("value", prop, value))
         typed_lines.append(request("typed", prop, value))
@@ -297,6 +302,19 @@ def main():
         "((display: grid))", "(display:grid) and (not (color: x))", "layer(base) (display: grid)",
         "supports(display: grid)", "(width: calc(1px + 2%))", "(transform: rotate(10deg))",
     ]
+    # Declarations in conditions are supported when the property's grammar
+    # accepts the value.
+    for prop, value in (
+        ("grid", "1"), ("grid", "none"), ("grid", "auto-flow / 1fr"), ("margin", "red"), ("color", "1px"),
+        ("opacity", "red"), ("opacity", "50%"), ("transform", "red"), ("transform", "scale(2)"), ("font", "1"),
+        ("font", "12px serif"), ("width", "red"), ("animation", "1 2 3 4 5 6"), ("flex", "a b c"), ("flex", "1"),
+        ("border", "1 2 3 4"), ("border", "1px solid"), ("font-size", "red"), ("text-shadow", "red"),
+        ("text-shadow", "1px 1px red"), ("filter", "red"), ("filter", "blur(2px)"), ("fill", "red icc-color(p, 1)"),
+        ("font-palette", "palette-mix(light, dark)"), ("content", "'x'"), ("--x", "anything"),
+    ):
+        supports.append("(%s: %s)" % (prop, value))
+        supports.append("%s: %s" % (prop, value))
+    supports += ["url(a.png)", "url( 'a.png')", "\\73 elector(a)", "f\\(x)", "not url(x)"]
     for s in supports:
         supports_lines.append(request("supports", s))
     numerics = [
