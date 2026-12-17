@@ -41,7 +41,11 @@ REPLIES = {
  "snapshot": {"ok": True, "text": "box #1\n  text #2 \"hi\"\n"},
  "inspect": {"ok": True, "text": "box button \"Archive\" #20\n"},
  "screenshot": {"ok": True, "png": base64.b64encode(png(4, 3)).decode(), "width": 4, "height": 3, "scale": 1, "frame": 7},
- "stats": {"ok": True, "nodes": 4, "frame": 3},
+ "stats": {"ok": True, "nodes": 4, "frame": 3, "layout": {"passes": 1, "fullLayouts": 2, "sizeProbes": 1, "cacheHits": 3, "reusedLayouts": 0},
+           "style": {"resolves": 5, "fullPasses": 1, "fullCauses": {"adoptSheet": 1}}, "work": {"style.resolves": 5, "layout.passes": 1}},
+ "styles": {"ok": True, "node": NODE, "states": ["hover"], "computed": [{"property": "color", "value": "rgb(0, 0, 255)"}],
+            "rules": [{"selector": "button", "sheet": "app.css", "specificity": [0, 0, 1],
+                       "declarations": [{"property": "color", "value": "red", "overridden": True}, {"property": "padding", "value": "4px", "important": True}]}]},
 }
 
 class App(socketserver.StreamRequestHandler):
@@ -229,12 +233,18 @@ MCP_SESSIONS = {
         call(21, "ui_type", None), rpc(22, "tools/call", {}), call(23, "ui_edits", {"status": "open"}),
         '{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}', '{"jsonrpc":"2.0","id":null,"method":"ping"}',
         '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"ui_query","arguments":{"cmd":"x","id":4,"limit":2}}}'],
+    "styles, stats, frames and performance": [
+        call(1, "ui_styles", {"testId": "arch", "states": ["hover"]}), call(2, "ui_stats", {"node": 20}), call(3, "ui_frames", {"since": 3}),
+        call(4, "ui_performance"), call(5, "ui_snapshot", {"styles": True})],
+    # Both drivers drop a last line that has no newline.
+    "last line without a newline": [rpc(1, "ping"), rpc(2, "ping")],
 }
+UNTERMINATED = {"last line without a newline"}
 
 
-def run_mcp(binary, lines, connect, sock, log):
+def run_mcp(binary, lines, connect, sock, log, end="\n"):
     with Fake(sock, log):
-        p = subprocess.run([binary, "--connect", connect], input="\n".join(lines) + "\n", capture_output=True,
+        p = subprocess.run([binary, "--connect", connect], input="\n".join(lines) + end, capture_output=True,
                            text=True, timeout=60)
     return p.returncode, mask(p.stdout).splitlines(), p.stderr, open(log).read().splitlines()
 
@@ -272,8 +282,9 @@ def main():
         for name, lines in MCP_SESSIONS.items():
             for connect in [sock, tmp + "/absent.sock"]:
                 total += 1
-                a = run_mcp(str(silk / "ui-inspect-mcp"), lines, connect, sock, log)
-                b = run_mcp(str(vel / "ui-inspect-mcp"), lines, connect, sock, log)
+                end = "" if name in UNTERMINATED else "\n"
+                a = run_mcp(str(silk / "ui-inspect-mcp"), lines, connect, sock, log, end)
+                b = run_mcp(str(vel / "ui-inspect-mcp"), lines, connect, sock, log, end)
                 if a != b:
                     bad += 1
                     print("MCP differs:", name, connect)
