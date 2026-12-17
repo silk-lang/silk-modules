@@ -138,6 +138,10 @@ struct CoverEntry {
   name: [24]u8,
   value: [40]u8,
   mask: u64,
+  // Values longer than the copy are compared by hash and length.
+  hash: u64,
+  // spanOf() per target, 0 when unknown.
+  spans: [64]u32,
 }
 
 pub struct CoverMemo {
@@ -150,33 +154,51 @@ impl CoverMemo {
     return memo;
   }
 
-  fn slot(name: str, value: str) -> usize {
+  fn hash(name: str, value: str) -> u64 {
     h: u64 = 0xcbf29ce484222325;
     for (i: usize = 0; i < name.len; i++) h = (h ^ @cast<u64>(name[i])) * 0x100000001b3;
     h = (h ^ 0xff) * 0x100000001b3;
     for (i: usize = 0; i < value.len; i++) h = (h ^ @cast<u64>(value[i])) * 0x100000001b3;
-    return @cast<usize>(h ^ (h >> 29)) & (COVER_SLOTS - 1);
+    return h;
   }
 
-  fn find(self: &Self, name: str, value: str, mask: &mut u64) -> bool {
-    if (name.len > 24 || value.len > 40) return false;
-    e := &self.entries[CoverMemo.slot(name, value)];
-    if (!e.used || @cast<usize>(e.nameLen) != name.len || @cast<usize>(e.valueLen) != value.len) return false;
+  fn same(e: &CoverEntry, name: str, value: str, h: u64) -> bool {
+    if (!e.used || e.hash != h || @cast<usize>(e.nameLen) != name.len || @cast<usize>(e.valueLen) != (value.len > 255 ? 255 : value.len)) return false;
     for (i: usize = 0; i < name.len; i++) if (e.name[i] != name[i]) return false;
+    if (value.len > 40) return true;
     for (i: usize = 0; i < value.len; i++) if (e.value[i] != value[i]) return false;
-    *mask = e.mask;
     return true;
   }
 
-  fn store(self: &mut Self, name: str, value: str, mask: u64) {
-    if (name.len > 24 || value.len > 40) return;
-    e := &mut self.entries[CoverMemo.slot(name, value)];
+  fn find(self: &Self, name: str, value: str, mask: &mut u64, spans: &mut [64]u32) -> bool {
+    if (name.len > 24) return false;
+    h := CoverMemo.hash(name, value);
+    at := @cast<usize>(h ^ (h >> 29)) & (COVER_SLOTS - 1);
+    for (way: usize = 0; way < 2; way++) {
+      e := &self.entries[at ^ way];
+      if (!CoverMemo.same(e, name, value, h)) continue;
+      *mask = e.mask;
+      *spans = e.spans;
+      return true;
+    }
+    return false;
+  }
+
+  fn store(self: &mut Self, name: str, value: str, mask: u64, spans: &[64]u32) {
+    if (name.len > 24) return;
+    h := CoverMemo.hash(name, value);
+    at := @cast<usize>(h ^ (h >> 29)) & (COVER_SLOTS - 1);
+    // Two ways: fill a free one, else replace the second.
+    if (self.entries[at].used) at ^= 1;
+    e := &mut self.entries[at];
     e.used = true;
+    e.hash = h;
     e.nameLen = @cast<u8>(name.len);
-    e.valueLen = @cast<u8>(value.len);
+    e.valueLen = @cast<u8>(value.len > 255 ? 255 : value.len);
     for (i: usize = 0; i < name.len; i++) e.name[i] = name[i];
-    for (i: usize = 0; i < value.len; i++) e.value[i] = value[i];
+    for (i: usize = 0; i < value.len && i < 40; i++) e.value[i] = value[i];
     e.mask = mask;
+    e.spans = *spans;
   }
 }
 
@@ -192,6 +214,20 @@ pub struct Cascade<'a> {
   tableSize: usize,
   indexedCount: usize,
   indexed: bool,
+  // Optional, per table slot of a shorthand target: where its longhand
+  // lies in the declaration value (spanOf), so reads skip the expansion.
+  spans: &'a mut [u32],
+  spanned: bool,
+}
+
+// A longhand slice of value as a span: offset<<16 | length, flagged.
+// 0 when it is not a slice of value (a literal) or the value is long.
+fn spanOf(value: str, part: str) -> u32 {
+  if (part.len == 0 || value.len >= 32768) return 0;
+  base := unsafe { @cast<usize>(value.ptr) };
+  at := unsafe { @cast<usize>(part.ptr) };
+  if (at < base || at - base + part.len > value.len) return 0;
+  return @cast<u32>(0x80000000usize | ((at - base) << 16) | part.len);
 }
 
 impl<'a> Cascade<'a> {
@@ -449,65 +485,93 @@ impl<'a> Cascade<'a> {
 
   // index() with the shorthand answers kept in covers when not null.
   pub fn indexWith(self: &mut Self, table: &'a mut [u64], covers: *CoverMemo) -> bool {
+    none: [0]u32 = {};
+    return self.indexSpans(table, none[..], covers);
+  }
+
+  // indexWith() that also records where each shorthand target's longhand
+  // lies, when spans holds as many slots as the table uses.
+  pub fn indexSpans(self: &mut Self, table: &'a mut [u64], spans: &'a mut [u32], covers: *CoverMemo) -> bool {
     self.indexed = false;
+    self.spanned = false;
     if (self.count >= 65535) return false;
     size: usize = 128;
     while (size < self.count * 4) size *= 2;
     if (size > table.len) return false;
     for (i: usize = 0; i < size; i++) table[i] = 0;
+    spanned := spans.len >= size;
+    if (spanned) for (i: usize = 0; i < size; i++) spans[i] = 0;
     used: usize = 0;
     targets: [64]str<'static> = {};
     for (i: usize = 0; i < self.count; i++) {
       entry := &self.entries[i];
       d := &entry.declaration;
       if (d.value.len == 0 && !custom(d.name)) continue;
-      if (!self.place(table, size, &mut used, entry.key, i)) return false;
+      own := self.place(table, size, &mut used, entry.key, i);
+      if (own == ~0usize) return false;
+      if (spanned && own != ~1usize) spans[own] = 0;
       if (entry.plain) continue;
       n := match coverTargets(d.name, targets[..]) { .Some(v) => v, .None => { return false; } };
       // A shorthand that does not answer a target (border: 0px has no
       // style) leaves that name to the declarations before it, so a read
       // finds the winner here instead of searching every entry.
       mask: u64 = 0;
-      if (n > 64 || covers == nullptr || !unsafe { (*covers).find(d.name, d.value, &mut mask) }) {
+      parts: [64]u32 = {};
+      if (n > 64 || covers == nullptr || !unsafe { (*covers).find(d.name, d.value, &mut mask, &mut parts) }) {
         mask = 0;
-        for (k: usize = 0; k < n; k++) {
-          if (longhandOf(entry.family, d.name, d.value, targets[k]).len != 0) mask |= 1u64 << @cast<u64>(k & 63);
+        for (k: usize = 0; k < n && k < 64; k++) {
+          part := longhandOf(entry.family, d.name, d.value, targets[k]);
+          if (part.len != 0) {
+            mask |= 1u64 << @cast<u64>(k);
+            parts[k] = spanOf(d.value, part);
+          }
         }
-        if (n <= 64 && covers != nullptr) unsafe { (*covers).store(d.name, d.value, mask); }
+        if (n <= 64 && covers != nullptr) unsafe { (*covers).store(d.name, d.value, mask, &parts); }
         if (n > 64) mask = ~0u64;
       }
       for (k: usize = 0; k < n; k++) {
         if (n <= 64 ? (mask & (1u64 << @cast<u64>(k))) == 0 : longhandOf(entry.family, d.name, d.value, targets[k]).len == 0) continue;
-        if (!self.place(table, size, &mut used, nameKey(targets[k]), i)) return false;
+        at := self.place(table, size, &mut used, nameKey(targets[k]), i);
+        if (at == ~0usize) return false;
+        if (spanned && at != ~1usize) spans[at] = n <= 64 ? parts[k] : 0;
       }
     }
     self.table = table;
     self.tableSize = size;
     self.indexedCount = self.count;
     self.indexed = true;
+    if (spanned) {
+      self.spans = spans;
+      self.spanned = true;
+    }
     return true;
   }
 
   // Slots hold the upper 48 bits of a name key and entry index + 1.
-  fn place(self: &Self, table: &mut [u64], size: usize, used: &mut usize, key: u64, i: usize) -> bool {
+  // Returns the slot that now names entry i, ~1 when an earlier entry
+  // keeps it, or ~0 when the table is full.
+  fn place(self: &Self, table: &mut [u64], size: usize, used: &mut usize, key: u64, i: usize) -> usize {
     tag := key & ~0xffffu64;
     at := @cast<usize>(key >> 20) & (size - 1);
     while (true) {
       slot := table[at];
       if (slot == 0) {
-        if (*used * 4 >= size * 3) return false;
+        if (*used * 4 >= size * 3) return ~0usize;
         table[at] = tag | @cast<u64>(i + 1);
         *used += 1;
-        return true;
+        return at;
       }
       if ((slot & ~0xffffu64) == tag) {
         other := @cast<usize>(slot & 0xffff) - 1;
-        if (compare(self.entries[i].priority, self.entries[other].priority) >= 0) table[at] = tag | @cast<u64>(i + 1);
-        return true;
+        if (compare(self.entries[i].priority, self.entries[other].priority) >= 0) {
+          table[at] = tag | @cast<u64>(i + 1);
+          return at;
+        }
+        return ~1usize;
       }
       at = (at + 1) & (size - 1);
     }
-    return false;
+    return ~0usize;
   }
 
   // The first pass of select() through the index, without rollback.
@@ -533,8 +597,14 @@ impl<'a> Cascade<'a> {
           if (!(custom(name) ? text.eq(e.declaration.name, name) : eq(e.declaration.name, name))) return ~0usize;
           *value = e.declaration.value;
         } else {
-          *value = longhandOf(e.family, e.declaration.name, e.declaration.value, name);
-          if (value.len == 0) return ~0usize;
+          span: u32 = self.spanned ? self.spans[at] : 0;
+          if (span != 0) {
+            off := @cast<usize>((span >> 16) & 0x7fff);
+            *value = e.declaration.value[off..off + @cast<usize>(span & 0xffff)];
+          } else {
+            *value = longhandOf(e.family, e.declaration.name, e.declaration.value, name);
+            if (value.len == 0) return ~0usize;
+          }
         }
         return i;
       }
