@@ -1,6 +1,6 @@
 # UI WebView for Vel
 
-This package ports [the Silk UI WebView API](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/webview) for Linux. It implements the upstream Linux backend, which records page state and input in memory. It performs no network access, loads no remote pages and executes no page scripts. The native macOS WebKit backend remains unported.
+This package ports [the Silk UI WebView API](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/webview) for Linux. It implements the upstream Linux backend, which records page state and input in memory. It performs no network access, loads no remote pages and executes no page scripts. It also carries the upstream macOS WebKit backend, described [below](#macos-webkit).
 
 ## Host API
 
@@ -13,6 +13,19 @@ Add `ui_webview = { path = "../ui_webview" }` under a neighboring package's depe
 - Evaluation and element commands report negative results. Find returns zero matches. Opening developer tools reports `Unsupported`. Audio and color scheme changes have no effect in this backend.
 
 [WireViews](wire.vel) wraps a host with shell operations 40 through 43 for open, close, command and data clearing. Operation 44 toggles the binding's shown flag in the window host. It parses command fields directly from U+001F-separated text and preserves arbitrary trailing data. It emits all 21 event codes and encodes screenshots directly into the output buffer. [The desktop JS host](../ui_js/window/webviews.vel) transfers screenshot buffers to the VM directly, avoiding base64 conversion. It uses the layout's bounds and visible clip for placement.
+
+## macOS WebKit
+
+[BridgeWebViews](bridge.vel) (alias `MacWebViews`) drives one `WKWebView` per view through the C ABI in [native/bridge.h](native/bridge.h). The Objective-C side, [native/macos/bridge.m](native/macos/bridge.m), is the upstream file unchanged. Each view is a native child of a [window bridge](../window/bridge/) window, drawn over the Silk UI at its placement and clipped to it. Events wake the window's `nextEvent`, so drain `takeEvents` after each turn. `NativeWebViews` is `MacWebViews` on macOS and `HeadlessWebViews` elsewhere. Away from macOS the bridge calls do nothing and `open` reports `Unsupported`.
+
+The [window smoke](native_test/main.vel) ports the upstream native test: a data: page loads, the view follows placements and a resize, scripts and promises evaluate, the agent snapshot has refs, clicks and fills arrive as trusted input, and screenshots return device pixels.
+
+```sh
+python3 ui_webview/native_test/check.py             # any host: compile for arm64 and x86_64 macOS
+python3 ui_webview/native_test/check.py --hardware  # macOS 14+ desktop session: link and run
+```
+
+CI runs the cross-compile. The hardware run has not been done yet.
 
 ## Page agent
 
