@@ -13,19 +13,27 @@
 // Glyph masks go into one alpha atlas, texture 0, ATLAS pixels square,
 // with the coverage in the low byte of each u32 as the scene's CPU and GPU
 // glyph paths expect. A full atlas starts over on the next frame.
-import graphics as g { Scene, Primitive, Bounds, ContentMask, AtlasTile, Radii, Isolation, ScrollLink, ScrollAxis, ScrollPosition }
+import graphics as g { Scene, Primitive, Bounds, ContentMask, AtlasTile, Radii, Isolation, ScrollLink, ScrollAxis, ScrollPosition, LayerEffects }
+import graphics.geometry as geo
 import silkui { Tree, Node, NONE }
 import silkui.styled { Styled }
 import silkui.styled_text { Shaping }
-import silkui.computed { Computed }
+import silkui.computed as computed { Computed }
 import silkui.text { TextSystem, TextError }
 import silkui.text_mask { MaskCache, Range }
-import silkui.paint { Mask, Paint }
+import silkui.paint { Mask, Paint, Fit }
+import silkui.roots { Roots }
+import silkui.resource_table { Content }
+import rgba_image { Image }
+import silkui.decoration { Decoration }
+import silkui.line_geometry { Line }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
 pub const ATLAS: usize = 1024;
+// Images share a second atlas, texture 1, of premultiplied 0xRRGGBBAA.
+pub const IMAGES: usize = 2048;
 
 fn checked<T>(value: Result<T,TextError>) -> Result<T,AllocError> {
   return match value { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
@@ -35,8 +43,9 @@ fn checked<T>(value: Result<T,TextError>) -> Result<T,AllocError> {
 // window coordinates and its scroll position when painted.
 pub struct Port { pub node: u32, pub viewport: Bounds, pub position: ScrollPosition }
 
-struct Open { node: u32, group: bool }
+struct Open { node: u32, group: bool, layers: u8 }
 struct Text { node: u32, range: Range }
+struct Placed { resource: u32, width: u32, height: u32, tile: AtlasTile }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds { return Bounds.rect(x, y, w, h); }
 
@@ -58,6 +67,15 @@ fn opacityOf(styled: &Styled, id: u32) -> f64 {
   return match styled.computed(id) { .Some(c)=>c.opacity, .None=>1 };
 }
 
+// Opacity, translate and filters each make a stacking context, so the
+// node's subtree paints contiguously inside the layers it opens.
+fn layered(styled: &Styled, id: u32) -> bool {
+  return match styled.computed(id) {
+    .Some(c)=>c.opacity < 1 || c.translateX != 0 || c.translateY != 0 || c.blur > 0 || c.backdropBlur > 0,
+    .None=>false,
+  };
+}
+
 pub owned struct ScenePainter {
   alloc: AllocRef,
   cache: MaskCache,
@@ -68,6 +86,12 @@ pub owned struct ScenePainter {
   // Bumped whenever the atlas restarts and every tile must upload again.
   pub generation: u64,
   x: usize, y: usize, band: usize,
+  pub images: Vec<u32>,
+  // Rows of the image atlas in use, and its generation as for glyphs.
+  pub imageRows: usize,
+  pub imageGeneration: u64,
+  placed: Vec<Placed>,
+  ix: usize, iy: usize, iband: usize,
   open: Vec<Open>,
   chain: Vec<Open>,
   texts: Vec<Text>,
@@ -78,6 +102,7 @@ impl ScenePainter {
   pub fn make(a: AllocRef) -> Result<Self, AllocError> {
     atlas := try Vec<u32>.zeroed(a, ATLAS * ATLAS);
     return .Ok({ .alloc = a, .cache = MaskCache.make(a), .tiles = Vec<AtlasTile>.new(a), .atlas = atlas,
+      .images = Vec<u32>.new(a), .placed = Vec<Placed>.new(a),
       .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .ports = Vec<Port>.new(a) });
   }
 
@@ -103,16 +128,16 @@ impl ScenePainter {
   fn collect(self: &mut Self, tree: &Tree, styled: &Styled, id: u32) -> Result<bool, AllocError> {
     self.chain.clear();
     n := match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(false); } };
-    if (n.kind != .Text && opacityOf(styled, id) < 1) try self.chain.push({ id, false });
+    if (n.kind != .Text && layered(styled, id)) try self.chain.push({ id, false, 0 });
     fixed := n.style.position == .Fixed;
     escaping := n.style.position == .Absolute;
     for (i := n.parent; i != NONE; ) {
       p := match tree.view(i) { .Some(v)=>v, .None=>{ break; } };
-      if (opacityOf(styled, i) < 1) try self.chain.push({ i, false });
+      if (layered(styled, i)) try self.chain.push({ i, false, 0 });
       position := p.style.position;
       skip := fixed || (escaping && position == .Static && !p.isolated);
       if (!skip) {
-        if (scrolls(p)) try self.chain.push({ i, true });
+        if (scrolls(p)) try self.chain.push({ i, true, 1 });
         escaping = position == .Absolute;
         fixed = position == .Fixed;
       }
@@ -186,8 +211,8 @@ impl ScenePainter {
         self.open.asSlice()[keep].node == self.chain.asSlice()[keep].node &&
         self.open.asSlice()[keep].group == self.chain.asSlice()[keep].group) keep++;
     while (self.open.len() > keep) {
-      _ := self.open.pop();
-      try scene.popLayer();
+      last := match self.open.pop() { .Some(v)=>v, .None=>{ break; } };
+      for (k: u8 = 0; k < last.layers; k++) try scene.popLayer();
     }
     for (k := keep; k < self.chain.len(); k++) {
       o := self.chain.asSlice()[k];
@@ -213,9 +238,23 @@ impl ScenePainter {
           try self.ports.push({ o.node, viewportBox, position });
         }
       } else {
+        c := match styled.computed(o.node) { .Some(v)=>*v, .None=>{ return .Ok(false); } };
         isolation := Isolation.normal();
-        isolation.opacity = @cast<f32>(opacityOf(styled, o.node));
-        try scene.pushIsolatedLayer(mask.bounds, mask, isolation);
+        isolation.opacity = @cast<f32>(c.opacity);
+        o.layers = 1;
+        if (c.translateX != 0 || c.translateY != 0) {
+          try scene.pushTransformLayer(mask.bounds, mask, isolation, geo.translate(c.translateX, c.translateY));
+          isolation = Isolation.normal();
+          if (c.blur > 0 || c.backdropBlur > 0) o.layers = 2;
+        }
+        if (c.blur > 0 || c.backdropBlur > 0) {
+          effects := LayerEffects.none();
+          effects.blur = @cast<f32>(c.blur);
+          effects.backdropBlur = @cast<f32>(c.backdropBlur);
+          try scene.pushEffectLayer(mask.bounds, mask, isolation, effects);
+        } else if (o.layers == 1 && c.translateX == 0 && c.translateY == 0) {
+          try scene.pushIsolatedLayer(mask.bounds, mask, isolation);
+        }
       }
       try self.open.push(o);
     }
@@ -240,6 +279,93 @@ impl ScenePainter {
     self.x += glyph.width;
     if (self.y + self.band > self.used) self.used = self.y + self.band;
     return .Some(t);
+  }
+
+  // Underline, overline and line-through for each line of a text node,
+  // placed as silkui.decoration.draw places them.
+  fn decorate(scene: &mut Scene, d: &Decoration, ink: u32, lines: &[Line], x: f32, y: f32, mask: ContentMask)
+      -> Result<bool, AllocError> {
+    if (d.lines == 0) return .Ok(true);
+    color := d.ownColor ? d.color : ink;
+    if (!visible(color)) return .Ok(true);
+    for (i: usize = 0; i < lines.len; i++) {
+      l := lines[i];
+      if (l.width <= 0 || l.height <= 0) continue;
+      thickness := d.thickness > 0 ? d.thickness : l.height / 16;
+      if (thickness < 1) thickness = 1;
+      for (bit: u8 = 2; bit <= 8; bit <<= 1) {
+        if ((d.lines & bit) == 0) continue;
+        top := y + l.y;
+        if (bit == 2) top = y + l.baseline + (d.ownOffset ? d.offset : thickness);
+        if (bit == 8) top = y + l.baseline - l.height * 0.3;
+        band := rect(x + l.x, top, l.width, thickness);
+        try scene.submit(Primitive.underline(band, mask, color, thickness, d.style == .Wavy));
+        if (d.style == .Double) try scene.submit(Primitive.underline(band.moved(0, 2 * thickness), mask, color, thickness, false));
+      }
+    }
+    return .Ok(true);
+  }
+
+  // The image atlas tile of a decoded raster, placed on first use. A full
+  // atlas starts over, so a frame never holds more than fits.
+  fn imageTile(self: &mut Self, resource: u32, image: &Image) -> Result<Option<AtlasTile>, AllocError> {
+    w := @cast<usize>(image.width());
+    h := @cast<usize>(image.height());
+    for (i: usize = 0; i < self.placed.len(); i++) {
+      p := self.placed.asSlice()[i];
+      if (p.resource == resource && @cast<usize>(p.width) == w && @cast<usize>(p.height) == h) return .Ok(.Some(p.tile));
+    }
+    if (w == 0 || h == 0 || w > IMAGES || h > IMAGES) return .Ok(.None);
+    if (self.images.len() == 0) try self.images.pushRepeated(0, IMAGES * IMAGES);
+    if (self.ix + w > IMAGES) { self.iy += self.iband; self.ix = 0; self.iband = 0; }
+    if (self.iy + h > IMAGES) {
+      self.placed.clear();
+      self.ix = 0;
+      self.iy = 0;
+      self.iband = 0;
+      self.imageRows = 0;
+      self.imageGeneration++;
+    }
+    if (h > self.iband) self.iband = h;
+    data := image.data();
+    for (y: usize = 0; y < h; y++) {
+      for (x: usize = 0; x < w; x++) {
+        k := (y * w + x) * 4;
+        self.images.asMutSlice()[(self.iy + y) * IMAGES + self.ix + x] = (@cast<u32>(data[k]) << 24) |
+          (@cast<u32>(data[k + 1]) << 16) | (@cast<u32>(data[k + 2]) << 8) | @cast<u32>(data[k + 3]);
+      }
+    }
+    t: AtlasTile = {};
+    t.texture = 1;
+    t.bounds = { @cast<u32>(self.ix), @cast<u32>(self.iy), @cast<u32>(self.ix + w), @cast<u32>(self.iy + h) };
+    try self.placed.push({ resource, @cast<u32>(w), @cast<u32>(h), t });
+    self.ix += w;
+    if (self.iy + self.iband > self.imageRows) self.imageRows = self.iy + self.iband;
+    return .Ok(.Some(t));
+  }
+
+  // object-fit inside the content box, centered.
+  fn image(self: &mut Self, scene: &mut Scene, roots: &Roots, n: &Node, c: &Computed, b: Bounds, mask: ContentMask)
+      -> Result<bool, AllocError> {
+    e := match roots.resource(n.source) { .Some(v)=>v, .None=>{ return .Ok(true); } };
+    img := match &e.content { .Raster(v)=>v, _=>{ return .Ok(true); } };
+    tile := match try self.imageTile(n.source, img) { .Some(t)=>t, .None=>{ return .Ok(true); } };
+    iw := @cast<f32>(img.width());
+    ih := @cast<f32>(img.height());
+    box := b;
+    dst := box;
+    if (c.paint.fit != .Fill && iw > 0 && ih > 0) {
+      sx := box.width() / iw;
+      sy := box.height() / ih;
+      scale := c.paint.fit == .Contain ? (sx < sy ? sx : sy) : (sx > sy ? sx : sy);
+      w := iw * scale;
+      h := ih * scale;
+      dst = rect(box.xMin + (box.width() - w) / 2, box.yMin + (box.height() - h) / 2, w, h);
+    }
+    sprite := Primitive.image(dst, mask, tile, 1);
+    sprite.cornerRadii = radiiOf(&c.paint);
+    try scene.submit(sprite.clippedTo(box));
+    return .Ok(true);
   }
 
   fn box(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask) -> Result<bool, AllocError> {
@@ -274,6 +400,12 @@ impl ScenePainter {
   // caller has cleared. `viewport` is the window in CSS pixels.
   pub fn paint<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
       system: &TextSystem<'f>, viewport: Bounds) -> Result<bool, AllocError> {
+    return self.paintWith(scene, tree, styled, shaping, system, viewport, .None);
+  }
+
+  // As `paint`, with image nodes drawn from the roots' decoded resources.
+  pub fn paintWith<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>) -> Result<bool, AllocError> {
     if (!tree.ready()) return .Ok(false);
     self.open.clear();
     self.ports.clear();
@@ -303,13 +435,14 @@ impl ScenePainter {
         if (glyph.width == 0 || glyph.height == 0) continue;
         if let .None = self.tile(key, &glyph) { fits = false; }
       }
-      if (fits) return self.draw(scene, tree, styled, viewport, masks.asSlice());
+      if (fits) return self.draw(scene, tree, styled, shaping, viewport, masks.asSlice(), roots);
       self.restart();
     }
     return .Ok(false);
   }
 
-  fn draw(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, viewport: Bounds, masks: &[Mask])
+  fn draw(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping, viewport: Bounds, masks: &[Mask],
+      roots: Option<&Roots>)
       -> Result<bool, AllocError> {
     text: usize = 0;
     for (id := tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
@@ -323,14 +456,21 @@ impl ScenePainter {
       mask := self.maskFor(tree, id, self.chain.len(), viewport);
       b := rect(r.x + shift[0], r.y + shift[1], r.width, r.height);
       if (n.kind != .Text) {
-        if let .Some(c) = styled.computed(id) { try ScenePainter.box(scene, c, b, mask); }
+        c := match styled.computed(id) { .Some(v)=>*v, .None=>computed.initial() };
+        try ScenePainter.box(scene, &c, b, mask);
+        if (n.kind == .Image) { if let .Some(r) = roots { try self.image(scene, r, n, &c, b, mask); } }
         continue;
       }
       while (text < self.texts.len() && self.texts.asSlice()[text].node != id) text++;
       if (text >= self.texts.len()) continue;
       range := self.texts.asSlice()[text].range;
       color: u32 = 0xff;
-      if let .Some(c) = styled.computed(n.parent) { color = c.paint.foreground; }
+      if let .Some(c) = styled.computed(n.parent) {
+        color = c.paint.foreground;
+        if let .Some(para) = shaping.paragraph(id) {
+          try ScenePainter.decorate(scene, &c.paint.decoration, color, para.lines(), b.xMin, b.yMin, mask);
+        }
+      }
       for (i := range.first; i < range.first + range.count; i++) {
         glyph := masks[i];
         if (glyph.width == 0 || glyph.height == 0) continue;
@@ -342,8 +482,8 @@ impl ScenePainter {
       }
     }
     while (self.open.len() > 0) {
-      _ := self.open.pop();
-      try scene.popLayer();
+      last := match self.open.pop() { .Some(v)=>v, .None=>{ break; } };
+      for (k: u8 = 0; k < last.layers; k++) try scene.popLayer();
     }
     return scene.finish();
   }
