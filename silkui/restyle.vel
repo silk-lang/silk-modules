@@ -778,6 +778,8 @@ pub struct Record {
   pub groups: u32,
   passes: u32,
   blocks: u32,
+  // Listed in Environment.watchers (its trace may watch other elements).
+  watching: bool,
 }
 
 impl Record {
@@ -1239,86 +1241,119 @@ pub fn mark(index: &Index,records: &mut [Record],extents: &[AttrExtent],pending:
 
 // Compute local changes, propagate subtree changes bottom-up, then
 // query the watched anchors. Each pass is linear in elements and reads.
-pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) -> Option<usize> {
-  items:=index.items();
-  for (i: usize=0;i<items.len;i++) {
-    e:=&items[i];
-    if (e.node>=records.len) return .None;
-    id:=@cast<u32>(e.node);
-    parent:=index.parent(id);
-    ancestry: u64=0;
-    above: u64=0;
-    count: usize=0;
-    if (parent!=NONE) {
-      ancestry=records[parent].lineage;
-      above=records[parent].places;
-      count=@cast<usize>(records[parent].children);
-    }
-    descriptors(plan,e,index.identityKey(id),&mut records[id],index.generation(id),parent,ancestry,above,count,force,index.signature(id));
-    if (plan.gated) {
-      gates:=parent==NONE ? 0u64 : records[parent].gates;
-      for (j: usize=0;j<plan.rules.len && j<64;j++) {
-        rule:=&plan.rules[j];
-        if (rule.gate!=0 && contains(e.classes,rule.source.name[1..rule.gate],false)) gates|=1u64<<j;
-      }
-      records[id].gateDelta=gates^records[id].gates;
-      records[id].gates=gates;
-      if (parent!=NONE && (records[id].queries&records[parent].gateDelta)!=0) records[id].dirty=true;
-    }
-    // A changed grandparent can affect the subject even when every
-    // intervening parent keeps its computed style and previous class.
-    if (plan.context) {
-      context:=parent==NONE ? 0u64 : records[parent].context;
-      records[id].context=splitmix64(context^member(plan,&records[id],true));
-    }
-    records[id].children=e.children.len;
-    records[id].mixedTags=false;
+fn heapPush(heap: &mut Vec<u32>,v: u32) -> Result<bool,AllocError> {
+  try heap.push(v);
+  h:=heap.asMutSlice();
+  i:=h.len-1;
+  while (i>0) {
+    up:=(i-1)/2;
+    if (h[up]<=h[i]) break;
+    t:=h[up]; h[up]=h[i]; h[i]=t;
+    i=up;
   }
-  pending: usize=0;
-  signal:=false;
-  any:=false;
-  for (i:=items.len;i>0;i--) {
-    e:=&items[i-1];
-    key: u64=0;
-    changed:=false;
-    seen:=false;
-    run: usize=0;
-    last: u64=0;
+  return .Ok(true);
+}
+
+fn heapPop(heap: &mut Vec<u32>) -> u32 {
+  h:=heap.asMutSlice();
+  top:=h[0];
+  last:=h[h.len-1];
+  n:=h.len-1;
+  heap.truncate(n);
+  if (n==0) return top;
+  h=heap.asMutSlice();
+  h[0]=last;
+  i: usize=0;
+  while (true) {
+    l:=2*i+1;
+    if (l>=n) break;
+    m:=l;
+    if (l+1<n && h[l+1]<h[l]) m=l+1;
+    if (h[i]<=h[m]) break;
+    t:=h[m]; h[m]=h[i]; h[i]=t;
+    i=m;
+  }
+  return top;
+}
+
+// invalidate's first step for one element: its descriptors from its
+// parent's, gates and context.
+fn describe(plan: &Plan,index: &Index,records: &mut [Record],e: &Element,force: bool) {
+  id:=@cast<u32>(e.node);
+  parent:=index.parent(id);
+  ancestry: u64=0;
+  above: u64=0;
+  count: usize=0;
+  if (parent!=NONE) {
+    ancestry=records[parent].lineage;
+    above=records[parent].places;
+    count=@cast<usize>(records[parent].children);
+  }
+  descriptors(plan,e,index.identityKey(id),&mut records[id],index.generation(id),parent,ancestry,above,count,force,index.signature(id));
+  if (plan.gated) {
+    gates:=parent==NONE ? 0u64 : records[parent].gates;
+    for (j: usize=0;j<plan.rules.len && j<64;j++) {
+      rule:=&plan.rules[j];
+      if (rule.gate!=0 && contains(e.classes,rule.source.name[1..rule.gate],false)) gates|=1u64<<j;
+    }
+    records[id].gateDelta=gates^records[id].gates;
+    records[id].gates=gates;
+    if (parent!=NONE && (records[id].queries&records[parent].gateDelta)!=0) records[id].dirty=true;
+  }
+  // A changed grandparent can affect the subject even when every
+  // intervening parent keeps its computed style and previous class.
+  if (plan.context) {
+    context:=parent==NONE ? 0u64 : records[parent].context;
+    records[id].context=splitmix64(context^member(plan,&records[id],true));
+  }
+  records[id].children=e.children.len;
+  records[id].mixedTags=false;
+}
+
+// invalidate's second step for one element, children first: its peers
+// key and what changed below it.
+fn gather(plan: &Plan,records: &mut [Record],e: &Element,any: &mut bool,signal: &mut bool) -> bool {
+  key: u64=0;
+  changed:=false;
+  seen:=false;
+  run: usize=0;
+  last: u64=0;
+  for (j: usize=0;j<e.children.len;j++) {
+    if (plan.general) {
+      child:=e.children[j].node;
+      one:=member(plan,&records[child],true);
+      if (one!=last) run=j;
+      records[child].run=run;
+      last=one;
+    }
+    if (j>0 && !eq(e.children[j].tag,e.children[0].tag)) records[e.node].mixedTags=true;
+    c:=&records[e.children[j].node];
+    key=splitmix64(key^(plan.lateral ? c.lateral : c.generation)^e.children[j].node);
+    changed=changed || c.any;
+    seen=seen || c.hasAny;
+  }
+  r:=&mut records[e.node];
+  if (seen || key!=r.peers || r.hasTouched) r.change|=css.WATCH_HAS;
+  if (changed || key!=r.peers) r.any=true;
+  if (seen || key!=r.peers) r.hasAny=true;
+  *any=*any || r.any;
+  *signal=*signal || r.change!=0;
+  peerChange:=key!=r.peers;
+  seen=seen || peerChange;
+  r.peers=key;
+  if (seen) {
     for (j: usize=0;j<e.children.len;j++) {
-      if (plan.general) {
-        child:=e.children[j].node;
-        one:=member(plan,&records[child],true);
-        if (one!=last) run=j;
-        records[child].run=run;
-        last=one;
-      }
-      if (j>0 && !eq(e.children[j].tag,e.children[0].tag)) records[e.node].mixedTags=true;
-      c:=&records[e.children[j].node];
-      key=splitmix64(key^(plan.lateral ? c.lateral : c.generation)^e.children[j].node);
-      changed=changed || c.any;
-      seen=seen || c.hasAny;
-    }
-    r:=&mut records[e.node];
-    if (seen || key!=r.peers || r.hasTouched) r.change|=css.WATCH_HAS;
-    if (changed || key!=r.peers) r.any=true;
-    if (seen || key!=r.peers) r.hasAny=true;
-    any=any || r.any;
-    signal=signal || r.change!=0;
-    if (r.dirty) pending++;
-    peerChange:=key!=r.peers;
-    seen=seen || peerChange;
-    r.peers=key;
-    if (seen) {
-      for (j: usize=0;j<e.children.len;j++) {
-        id:=e.children[j].node;
-        records[id].change|=css.WATCH_HAS_SIBLINGS;
-        if (peerChange && records[id].peerReader) records[id].dirty=true;
-      }
+      id:=e.children[j].node;
+      records[id].change|=css.WATCH_HAS_SIBLINGS;
+      if (peerChange && records[id].peerReader) records[id].dirty=true;
     }
   }
-  // Every selector watch is triggered by an anchor signal. With no
-  // changed subtree or state, even an overflowing watch list is clean.
-  if (!any && !signal) return .Some(pending);
+  return seen;
+}
+
+// invalidate's last step: watches triggered by a changed anchor.
+fn trigger(index: &Index,records: &mut [Record],any: bool) -> usize {
+  items:=index.items();
   n: usize=0;
   for (i: usize=0;i<items.len;i++) {
     id:=items[i].node;
@@ -1337,7 +1372,152 @@ pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) 
     records[id].dirty=dirty;
   }
   for (i: usize=0;i<items.len;i++) if (records[items[i].node].dirty) n++;
-  return .Some(n);
+  return n;
+}
+
+// trigger for a listed pass: only the flagged elements and the watchers
+// can turn dirty. Collects the dirty elements (with repeats) into out and
+// drops watchers that left the tree or stopped watching.
+fn triggerListed(index: &Index,records: &mut [Record],any: bool,scan: bool,flagged: &[u32],watchers: &mut Vec<u32>,
+    out: &mut Vec<u32>) -> Result<usize,AllocError> {
+  items:=index.items();
+  out.clear();
+  for (k: usize=0;k<flagged.len;k++) {
+    id:=flagged[k];
+    if (@cast<usize>(id)<records.len && records[id].dirty) try out.push(id);
+  }
+  if (!scan) return .Ok(out.len());
+  keep: usize=0;
+  for (k: usize=0;k<watchers.len();k++) {
+    id:=watchers.asSlice()[k];
+    if (@cast<usize>(id)>=records.len) continue;
+    at:=index.position(id);
+    if (at>=items.len || @cast<u32>(items[at].node)!=id ||
+        (records[id].trace.watched().len==0 && !records[id].trace.watchOverflow)) {
+      records[id].watching=false;
+      continue;
+    }
+    watchers.asMutSlice()[keep]=id;
+    keep++;
+    dirty:=records[id].dirty || (any && records[id].trace.watchOverflow);
+    {
+      watches:=records[id].trace.watched();
+      for (j: usize=0;j<watches.len;j++) {
+        w:=watches[j];
+        if (w.node>=records.len) dirty=true;
+        else if ((w.bits&records[w.node].change)!=0) {
+          dirty=true;
+          if (!records[w.node].dirty) {
+            records[w.node].dirty=true;
+            try out.push(@cast<u32>(w.node));
+          }
+        }
+      }
+    }
+    if (dirty && !records[id].dirty) {
+      records[id].dirty=true;
+      try out.push(id);
+    }
+  }
+  watchers.truncate(keep);
+  return .Ok(out.len());
+}
+
+fn flaggedRecord(r: &Record) -> bool { return r.touched || r.any || r.hasTouched || r.hasAny || r.change!=0 || r.gateDelta!=0; }
+
+pub fn invalidate(plan: &Plan,index: &Index,records: &mut [Record],force: bool) -> Option<usize> {
+  items:=index.items();
+  for (i: usize=0;i<items.len;i++) {
+    if (items[i].node>=records.len) return .None;
+    describe(plan,index,records,&items[i],force);
+  }
+  pending: usize=0;
+  signal:=false;
+  any:=false;
+  for (i:=items.len;i>0;i--) {
+    _:=gather(plan,records,&items[i-1],&mut any,&mut signal);
+    if (records[items[i-1].node].dirty) pending++;
+  }
+  // Every selector watch is triggered by an anchor signal. With no
+  // changed subtree or state, even an overflowing watch list is clean.
+  if (!any && !signal) return .Some(pending);
+  return .Some(trigger(index,records,any));
+}
+
+// invalidate when only the elements in `refilled` changed in the index
+// since the last pass, which left the records listed in `flagged` with
+// change flags: describe those elements and the descendants their
+// lineage reaches, then gather up their ancestors. `heap` and `seen` are
+// scratch. Returns None to ask for the whole invalidate.
+pub fn invalidateListed(plan: &Plan,index: &Index,records: &mut [Record],refilled: &[u32],flagged: &mut Vec<u32>,
+    heap: &mut Vec<u32>,seen: &mut Vec<u32>,watchers: *Vec<u32>,dirtyIds: *Vec<u32>) -> Result<Option<usize>,AllocError> {
+  items:=index.items();
+  for (k: usize=0;k<flagged.len();k++) {
+    id:=flagged.asSlice()[k];
+    if (id>=records.len) continue;
+    r:=&mut records[id];
+    r.touched=false;
+    r.any=false;
+    r.hasTouched=false;
+    r.hasAny=false;
+    r.change=0;
+    r.gateDelta=0;
+  }
+  flagged.clear();
+  heap.clear();
+  seen.clear();
+  for (k: usize=0;k<refilled.len;k++) {
+    at:=index.position(refilled[k]);
+    if (at<items.len && @cast<u32>(items[at].node)==refilled[k]) { _:=try heapPush(heap,@cast<u32>(at)); }
+  }
+  // Parents come before children in items(): describe in order.
+  last: usize=~0usize;
+  while (heap.len()!=0) {
+    i:=@cast<usize>(heapPop(heap));
+    if (i==last) continue;
+    last=i;
+    e:=&items[i];
+    if (e.node>=records.len) return .Ok(.None);
+    lineage:=records[e.node].lineage;
+    context:=records[e.node].context;
+    describe(plan,index,records,e,false);
+    try seen.push(@cast<u32>(i));
+    // What children read of their parent: lineage, context and gates.
+    if (records[e.node].lineage!=lineage || records[e.node].context!=context || records[e.node].gateDelta!=0) {
+      for (j: usize=0;j<e.children.len;j++) { _:=try heapPush(heap,@cast<u32>(index.position(@cast<u32>(e.children[j].node)))); }
+    }
+  }
+  // Gather the described elements and their ancestors, children first.
+  heap.clear();
+  for (k: usize=0;k<seen.len();k++) {
+    for (id:=@cast<u32>(items[seen.asSlice()[k]].node);id!=NONE;id=index.parent(id)) {
+      _:=try heapPush(heap,~@cast<u32>(index.position(id)));
+    }
+  }
+  any:=false;
+  signal:=false;
+  last=~0usize;
+  while (heap.len()!=0) {
+    i:=@cast<usize>(~heapPop(heap));
+    if (i==last) continue;
+    last=i;
+    e:=&items[i];
+    try flagged.push(@cast<u32>(e.node));
+    if (gather(plan,records,e,&mut any,&mut signal)) {
+      for (j: usize=0;j<e.children.len;j++) try flagged.push(@cast<u32>(e.children[j].node));
+    }
+  }
+  if (watchers!=nullptr && dirtyIds!=nullptr) {
+    // Without any change or signal no watch can fire; the empty list
+    // still collects the flagged dirty elements.
+    return .Ok(.Some(try triggerListed(index,records,any,any || signal,flagged.asSlice(),unsafe { &mut *watchers },unsafe { &mut *dirtyIds })));
+  }
+  pending: usize=0;
+  if (!any && !signal) {
+    for (i: usize=0;i<items.len;i++) if (records[items[i].node].dirty) pending++;
+    return .Ok(.Some(pending));
+  }
+  return .Ok(.Some(trigger(index,records,any)));
 }
 
 // An ancestor gate only excludes an arm with an unambiguous leading
@@ -1584,6 +1764,8 @@ pub struct Status {
   pub published: usize,
   pub reused: usize,
   pub complete: bool,
+  // The pass visited only the elements listed in Environment.visited.
+  pub sparse: bool,
 }
 
 pub struct Samples<'a> { pub values: &'a [Override] }
@@ -1600,7 +1782,28 @@ pub struct Environment<'a> {
   pub colors: *css.ColorMemo,
   // Optional shorthand answers shared by every element (Cascade.indexWith).
   pub covers: *css.CoverMemo,
+  // Optional: the elements whose propagated, inherited or variables
+  // flags a pass left set, kept for the next pass. With sparse, the
+  // caller vouches that besides dirty elements only `touched` may have
+  // changed (an inline style), so the pass visits those and what
+  // inherits from them, in index order through `heap`.
+  pub flagged: *Vec<u32>,
+  pub heap: *Vec<u32>,
+  pub sparse: bool,
+  pub touched: &'a [u32],
+  // With sparse: the elements refilled in the index this pass, the
+  // records the last invalidate left with change flags, and scratch.
+  pub refilled: &'a [u32],
+  pub changes: *Vec<u32>,
+  pub seen: *Vec<u32>,
+  // Optional: every element whose trace watches others (a superset kept
+  // by each pass), and the dirty elements a listed invalidate found.
+  pub watchers: *Vec<u32>,
+  pub dirtyIds: *Vec<u32>,
+  // Optional: filled with the elements a sparse pass visited.
+  pub visited: *Vec<u32>,
 }
+
 
 // Caller-sized work storage reused for every node. The two sets of
 // declarations hold the inherited scope and the element's output.
@@ -1733,16 +1936,38 @@ pub fn updateStored<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut 
     scopes: &mut Scopes,path: &mut [Element<'a>],env: &Environment,work: &mut Work,force: bool)
     -> Result<Status,AllocError> {
   result: Status={};
-  dirty:=match invalidate(plan,index,records,force) {
+  listed: Option<usize>=.None;
+  wasListed:=false;
+  if (env.sparse && !force && env.changes!=nullptr && env.seen!=nullptr && env.heap!=nullptr) {
+    listed=try invalidateListed(plan,index,records,env.refilled,unsafe { &mut *env.changes },
+      unsafe { &mut *env.heap },unsafe { &mut *env.seen },env.watchers,env.dirtyIds);
+    match listed { .Some(_)=>{ wasListed=true; },.None=>{} }
+  }
+  dirty:=match listed {
     .Some(n)=>n,
     .None=>{
-      if (plan.hasMemo!=nullptr) unsafe { (*plan.hasMemo).clear(); }
-      return .Ok(result);
+      match invalidate(plan,index,records,force) {
+        .Some(n)=>{
+          // The records a later listed invalidate must clear.
+          if (env.changes!=nullptr) {
+            changes:=unsafe { &mut *env.changes };
+            changes.clear();
+            items:=index.items();
+            for (i: usize=0;i<items.len;i++) if (flaggedRecord(&records[items[i].node])) try changes.push(@cast<u32>(items[i].node));
+          }
+          n
+        },
+        .None=>{
+          if (env.changes!=nullptr) unsafe { (*env.changes).clear(); }
+          if (plan.hasMemo!=nullptr) unsafe { (*plan.hasMemo).clear(); }
+          return .Ok(result);
+        }
+      }
     }
   };
   if (plan.hasMemo!=nullptr) keepHas(plan.hasMemo,records,force);
   items:=index.items();
-  if (dirty==0 && env.frame.len==0 && env.looks.len==0) {
+  if (dirty==0 && env.frame.len==0 && env.looks.len==0 && !env.sparse) {
     // A previous paint-only pass may have changed propagation flags.
     // Clear those for a clean pass without constructing the style cache.
     idle:=true;
@@ -1760,10 +1985,82 @@ pub fn updateStored<'a>(tree: &Tree,index: &Index<'a>,plan: &Plan,records: &mut 
   // Two ways per slot: alternating rows (:nth-child) often collide.
   cache: [128]u32={};
   older: [128]u32={};
-  for (i: usize=0;i<items.len;i++) {
+  sparse:=env.sparse && !force && env.flagged!=nullptr && env.heap!=nullptr && env.frame.len==0 && env.looks.len==0;
+  if (env.flagged!=nullptr) {
+    flagged:=unsafe { &mut *env.flagged };
+    // Clear what the previous pass left on elements this one may skip.
+    if (sparse) for (k: usize=0;k<flagged.len();k++) {
+      id:=flagged.asSlice()[k];
+      if (id>=records.len) continue;
+      records[id].propagated=false;
+      records[id].inherited=false;
+      records[id].variables=false;
+      records[id].groups=0;
+    }
+    flagged.clear();
+  }
+  if (sparse) {
+    heap:=unsafe { &mut *env.heap };
+    heap.clear();
+    if (wasListed && env.watchers!=nullptr && env.dirtyIds!=nullptr) {
+      ids:=unsafe { &*env.dirtyIds };
+      for (k: usize=0;k<ids.len();k++) { _:=try heapPush(heap,@cast<u32>(index.position(ids.asSlice()[k]))); }
+    } else {
+      for (k: usize=0;k<items.len;k++) if (records[items[k].node].dirty) { _:=try heapPush(heap,@cast<u32>(k)); }
+    }
+    for (k: usize=0;k<env.touched.len;k++) {
+      at:=index.position(env.touched[k]);
+      if (at<items.len && @cast<u32>(items[at].node)==env.touched[k]) { _:=try heapPush(heap,@cast<u32>(at)); }
+    }
+  }
+  if (!sparse && env.watchers!=nullptr) {
+    // A full visit lists the watchers again.
+    watchers:=unsafe { &mut *env.watchers };
+    for (k: usize=0;k<watchers.len();k++) {
+      id:=watchers.asSlice()[k];
+      if (@cast<usize>(id)<records.len) records[id].watching=false;
+    }
+    watchers.clear();
+  }
+  if (env.visited!=nullptr) unsafe { (*env.visited).clear(); }
+  result.sparse=sparse && env.visited!=nullptr;
+  prev: u32=NONE;
+  last: usize=~0usize;
+  next: usize=0;
+  while (true) {
+    if (env.watchers!=nullptr && prev!=NONE && !records[prev].watching &&
+        (records[prev].trace.watched().len!=0 || records[prev].trace.watchOverflow)) {
+      records[prev].watching=true;
+      _:=try unsafe { (*env.watchers).push(prev) };
+    }
+    if (env.flagged!=nullptr && prev!=NONE) {
+      r:=&records[prev];
+      if (r.propagated || r.inherited || r.variables) {
+        _:=try unsafe { (*env.flagged).push(prev) };
+        if (sparse) {
+          kids:=items[index.position(prev)].children;
+          for (j: usize=0;j<kids.len;j++) { _:=try heapPush(unsafe { &mut *env.heap },@cast<u32>(index.position(@cast<u32>(kids[j].node)))); }
+        }
+      }
+    }
+    prev=NONE;
+    i: usize=0;
+    if (sparse) {
+      heap:=unsafe { &mut *env.heap };
+      if (heap.len()==0) break;
+      i=@cast<usize>(heapPop(heap));
+      if (i==last) continue;
+      last=i;
+    } else {
+      if (next>=items.len) break;
+      i=next;
+      next++;
+    }
     id:=@cast<u32>(items[i].node);
     if (id>=values.capacity()) return .Ok(result);
+    prev=id;
     result.visited++;
+    if (result.sparse) { _:=try unsafe { (*env.visited).push(id) }; }
     parent:=index.parent(id);
     parentScope:=parent==NONE ? 0usize : records[parent].scope;
     vars:=parent!=NONE && records[parent].variables;
