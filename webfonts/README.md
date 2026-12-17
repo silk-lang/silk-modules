@@ -109,10 +109,10 @@ vel task optimized webfonts both
 vel task bench webfonts both
 ```
 
-HTTPS uses OpenSSL, so its loopback test is a separate program.
+The tests include the HTTPS client, so they link OpenSSL 3. The check task passes `-l:libssl.so.3 -l:libcrypto.so.3` on Linux, which needs only the runtime libraries and no headers or development package, and `-lssl -lcrypto` elsewhere. To build the tests by hand:
 
 ```sh
-vel --root . -o build/native-tls-tests webfonts/native_tls_tests.vel -lssl -lcrypto && build/native-tls-tests
+vel --root . -o build/webfonts-tests webfonts/tests.vel -lssl -lcrypto && build/webfonts-tests
 ```
 
 [Tests](tests.vel) run a loopback HTTP server for the native client: every redirect status, a cross-origin redirect between two ports, the redirect limit, a refused HTTPS to HTTP redirect, oversized bodies with and without `Content-Length` and chunked, a chunked body, a 404, the deadline, connection reuse, both kinds of proxy and `NO_PROXY`, and a stylesheet whose relative source resolves against the URL after a redirect. HTTPS in these tests is plain TCP from a test stream function. [The TLS test](native_tls_tests.vel) uses a test certificate authority from `fixtures/tls` for a trusted and an untrusted handshake, connection reuse, a refused downgrade and `SSL_CERT_FILE`. The other tests compare individual tables to the original TTF and OTF, verify the sfnt checksum, rewrap and decode stored tables, and shape text. The transformed WOFF2 fixtures are compared byte for byte with Silk’s output. Tests also cover a two-face collection, compact directory integers, invalid directory ranges, stream corruption, bad checksums, target capacity and stylesheet selection. [The benchmark](bench.vel) measures 128 Roboto Flex decodes into reused storage, including decompression and sfnt checksums. File loading and whole-output Adler-32 fingerprints are outside the timed interval.
