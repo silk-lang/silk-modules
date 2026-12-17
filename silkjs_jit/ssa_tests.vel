@@ -1,8 +1,19 @@
 //! Tests of the SSA form: verifier rejections of hand-built functions, and the call word's
 //! encoding.
 //!
-//! Ported from ssa_tests.silk: every test that builds a Function by hand. `check` returns 0
-//! when every case passes, else the code of the first failing case (named below).
+//! Ported from ssa_tests.silk: every test that builds a Function by hand
+//! (float64ElementExitMaterialization is float64ReadAtExit here). `check` returns 0 when
+//! every case passes, else the code of the first failing case (named below).
+//!
+//! Port checks with no Silk counterpart (Silk reaches the ssa_opt passes only through the
+//! engine's golden tests): hand-built functions through each pass's main transformation,
+//! checked against the printed SSA and ssa_verify. hoistsLengthOutOfLoop (ssa_opt_hoist),
+//! unboxedSlotsNameNumbers (ssa_opt_unboxed.unboxedSlots), boundsOnCountedLoop
+//! (ssa_opt_bounds), floatLoopVariableUnboxed (ssa_opt_hoist's entry unbox and the parameter
+//! ssa_ownership unboxes), escapeRemovesAllocation (ssa_opt_escape, both phases), and
+//! pipelineOnTotal / pipelineOnCountedLoop (ssa_opt.pipeline, every pass). Where a Silk
+//! golden has the same shape (TOTAL_BORROWED, TOTAL_HOISTED, TOTAL_UNBOXED) the expected
+//! text is Silk's; the others were traced from the Silk passes.
 //!
 //! Not ported here, with the reason:
 //! - goldenSumLoop, goldenArithmetic, goldenObjectPassThrough, goldenBorrowedField,
@@ -12,7 +23,6 @@
 //!   independentOfTheRuntimeInstance, compileWorkStaysLinear, argumentCounterUnboxedOnEntry,
 //!   repeatedElementReadOnce, ownedCounterReleasedOnEntry: they compile JavaScript through
 //!   the Silk engine (js_eval, ssa_input, ssa_translate).
-//! - float64ElementExitMaterialization: needs ssa_opt_unboxed.float64Elements (not ported yet).
 //! - shuffleTableMatchesTheInterpreter: compares ssa_translate.shuffleOf with the Silk
 //!   interpreter's stack shuffles (js_vm_values.step) through the engine's opcode table
 //!   (js_opcode_data.opcodeInfo); neither is ported.
@@ -20,7 +30,7 @@ import std.io
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import ssa { Function, Type, Own, RootKind, Op, Cmp, Imm, SlotMode, NONE }
+import ssa { Function, Type, Own, RootKind, Op, Cmp, Imm, SlotMode, NONE, SITE_BOUND }
 import ssa_verify { verify, VerifyError, VerifyFailure }
 import ssa_calls as calls
 import ssa_liveness { savedAcross }
@@ -30,6 +40,11 @@ import ssa_ownership
 import ssa_opt_borrow
 import ssa_shapes
 import ssa_translate
+import ssa_opt_unboxed
+import ssa_opt_hoist
+import ssa_opt
+import ssa_opt_escape
+import ssa_opt_bounds
 
 fn same(a: &[u8], b: &[u8]) -> bool {
   if (a.len != b.len) return false;
@@ -544,6 +559,413 @@ fn loopCounterUnboxed(a: AllocRef) -> Result<i32, AllocError> {
   return .Ok(0);
 }
 
+/// A double element read whose value an exit between it and its unbox holds: the read
+/// becomes get.elem.f64 and the exit restores the unboxed number. 0, or 191 to 194.
+fn float64ReadAtExit(a: AllocRef) -> Result<i32, AllocError> {
+  f := Function.make(a, 1, 0);
+  b := try f.block();
+  view := try f.emit(b, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(view, Own.Borrowed, RootKind.Argument, 0);
+  index := try f.emit(b, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 0, 0);
+  read := try f.emit(b, Op.GetElem, true, Type.Value, Own.Borrowed, view, index, 0, 2);
+  f.setOwnership(read, Own.Borrowed, RootKind.Argument, 0);
+  atRead := f.lastInst();
+  try f.exitFor(atRead, 2, 0);
+  try f.emit(b, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, 3);
+  atPoll := f.lastInst();
+  try f.exitFor(atPoll, 3, 1);
+  try f.slotAt(read, SlotMode.Dup, 0);
+  number := try f.emit(b, Op.UnboxF64, true, Type.F64, Own.Unboxed, read, NONE, 0, 4);
+  atUnbox := f.lastInst();
+  try f.exitFor(atUnbox, 4, 1);
+  try f.slotAt(read, SlotMode.Dup, 0);
+  boxed := try f.emit(b, Op.BoxF64, true, Type.Value, Own.Imm, number, NONE, 0, 5);
+  try f.terminate(b, Op.Return, boxed, NONE, 5);
+  kind := @cast<u32>(compiled.ELEMENT_TYPED) + compiled.JS_CLASS_FLOAT64_ARRAY - compiled.JS_CLASS_UINT8C_ARRAY;
+  try f.elementKinds.push((@cast<u32>(2) << 8) + kind);
+  sites := Vec<u32>.new(a);
+  try sites.push(2);
+  // a read that previously exited keeps its polymorphic arm
+  if (try ssa_opt_unboxed.float64Elements(&mut f, &sites)) return .Ok(191);
+  sites.truncate(0);
+  // the monomorphic double read specializes
+  if (!try ssa_opt_unboxed.float64Elements(&mut f, &sites)) return .Ok(192);
+  // the read and intervening exit satisfy the verifier
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(193);
+  load := f.inst(2);
+  poll := f.inst(3);
+  saved := f.slot(f.exit(poll.exit), 0);
+  // the poll restores the unboxed read before its former consumer
+  if (!(load.op == Op.GetElemF64 && saved.value == load.result && saved.mode == SlotMode.F64)) return .Ok(194);
+  return .Ok(0);
+}
+
+// ---- the optimization passes on hand-built functions (port checks, no Silk counterpart) ----
+//
+// Silk tests these passes through golden SSA texts of JavaScript the engine compiles
+// (ssa_tests.silk goldenHoistedLength, goldenUnboxedExits). The functions below are built by
+// hand in the form those tests print after the borrow pass (TOTAL_BORROWED, of
+// `function total(a){var s=0;for(var i=0;i<a.length;i++)s+=a[i];return s}`), and the expected
+// texts are Silk's goldens where the shape is the same.
+
+const TOTAL_BORROWED: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  jump b1()   @0\nb1:\n  v1: i32 = const.i32 0   @0\n  v2: value borrowed(arg 0) = get.length v0 exit e0   @5\n  v3: i32 = unbox.i32 v2 exit e1   @7\n  v4: bool = lt.i32 v1, v3   @7\n  branch v4, b2(v1, v1), b4(v1)   @8\nb2(v5: i32, v6: i32):\n  v7: value borrowed(arg 0) = get.elem v0, v6 exit e2   @11\n  v8: i32 = unbox.i32 v7 exit e3   @14\n  v9: i32 = add.i32 v5, v8 exit e4   @14\n  v10: i32 = const.i32 1   @16\n  v11: i32 = add.i32 v6, v10 exit e5   @16\n  v12: value borrowed(arg 0) = get.length v0 exit e6   @19\n  v13: i32 = unbox.i32 v12 exit e7   @21\n  v14: bool = lt.i32 v11, v13   @21\n  branch v14, b3(), b4(v9)   @22\nb3:\n  poll exit e8   @22\n  jump b2(v9, v11)   @22\nb4(v15: i32):\n  v16: value imm = box.i32 v15   @24\n  return v16   @25\ne0: pc 5 locals [int v1, int v1] stack [int v1]\ne1: pc 7 locals [int v1, int v1] stack [int v1, dup v2 (arg 0)]\ne2: pc 11 locals [int v5, int v6] stack [int v5]\ne3: pc 14 locals [int v5, int v6] stack [int v5, dup v7 (arg 0)]\ne4: pc 14 locals [int v5, int v6] stack [int v5, dup v7 (arg 0)]\ne5: pc 16 locals [int v9, int v6] stack []\ne6: pc 19 locals [int v9, int v11] stack [int v11]\ne7: pc 21 locals [int v9, int v11] stack [int v11, dup v12 (arg 0)]\ne8: pc 10 locals [int v9, int v11] stack []\n";
+
+/// Silk's TOTAL_HOISTED: a.length and its unbox in front of the loop, exiting at its header.
+const TOTAL_HOISTED: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  jump b1()   @0\nb1:\n  v1: i32 = const.i32 0   @0\n  v2: value borrowed(arg 0) = get.length v0 exit e0   @5\n  v3: i32 = unbox.i32 v2 exit e1   @7\n  v4: bool = lt.i32 v1, v3   @7\n  branch v4, b2(), b5(v1)   @8\nb2:\n  v5: value borrowed(arg 0) = get.length v0 exit e2   @19\n  v6: i32 = unbox.i32 v5 exit e3   @21\n  jump b3(v1, v1)   @11\nb3(v7: i32, v8: i32):\n  v9: value borrowed(arg 0) = get.elem v0, v8 exit e4   @11\n  v10: i32 = unbox.i32 v9 exit e5   @14\n  v11: i32 = add.i32 v7, v10 exit e6   @14\n  v12: i32 = const.i32 1   @16\n  v13: i32 = add.i32 v8, v12 exit e7   @16\n  v14: bool = lt.i32 v13, v6   @21\n  branch v14, b4(), b5(v11)   @22\nb4:\n  poll exit e8   @22\n  jump b3(v11, v13)   @22\nb5(v15: i32):\n  v16: value imm = box.i32 v15   @24\n  return v16   @25\ne0: pc 5 locals [int v1, int v1] stack [int v1]\ne1: pc 7 locals [int v1, int v1] stack [int v1, dup v2 (arg 0)]\ne2: pc 10 locals [int v1, int v1] stack []\ne3: pc 10 locals [int v1, int v1] stack []\ne4: pc 11 locals [int v7, int v8] stack [int v7]\ne5: pc 14 locals [int v7, int v8] stack [int v7, dup v9 (arg 0)]\ne6: pc 14 locals [int v7, int v8] stack [int v7, dup v9 (arg 0)]\ne7: pc 16 locals [int v11, int v8] stack []\ne8: pc 10 locals [int v11, int v13] stack []\n";
+
+/// Silk's TOTAL_UNBOXED (every pass): as hoisted, and the add's exit names the element's number.
+const TOTAL_UNBOXED: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  jump b1()   @0\nb1:\n  v1: i32 = const.i32 0   @0\n  v2: value borrowed(arg 0) = get.length v0 exit e0   @5\n  v3: i32 = unbox.i32 v2 exit e1   @7\n  v4: bool = lt.i32 v1, v3   @7\n  branch v4, b2(), b5(v1)   @8\nb2:\n  v5: value borrowed(arg 0) = get.length v0 exit e2   @19\n  v6: i32 = unbox.i32 v5 exit e3   @21\n  jump b3(v1, v1)   @11\nb3(v7: i32, v8: i32):\n  v9: value borrowed(arg 0) = get.elem v0, v8 exit e4   @11\n  v10: i32 = unbox.i32 v9 exit e5   @14\n  v11: i32 = add.i32 v7, v10 exit e6   @14\n  v12: i32 = const.i32 1   @16\n  v13: i32 = add.i32 v8, v12 exit e7   @16\n  v14: bool = lt.i32 v13, v6   @21\n  branch v14, b4(), b5(v11)   @22\nb4:\n  poll exit e8   @22\n  jump b3(v11, v13)   @22\nb5(v15: i32):\n  v16: value imm = box.i32 v15   @24\n  return v16   @25\ne0: pc 5 locals [int v1, int v1] stack [int v1]\ne1: pc 7 locals [int v1, int v1] stack [int v1, dup v2 (arg 0)]\ne2: pc 10 locals [int v1, int v1] stack []\ne3: pc 10 locals [int v1, int v1] stack []\ne4: pc 11 locals [int v7, int v8] stack [int v7]\ne5: pc 14 locals [int v7, int v8] stack [int v7, dup v9 (arg 0)]\ne6: pc 14 locals [int v7, int v8] stack [int v7, int v10]\ne7: pc 16 locals [int v11, int v8] stack []\ne8: pc 10 locals [int v11, int v13] stack []\n";
+
+/// Whether `f` prints as `expected`; prints what it got when not.
+fn printsAs(f: &Function, expected: str<'static>) -> Result<bool, AllocError> {
+  out := Vec<u8>.new(f.a);
+  try f.print(&mut out);
+  if (same(out.asSlice(), expected)) return .Ok(true);
+  io.eprint("printed:\n"); io.eprint(out.asSlice());
+  return .Ok(false);
+}
+
+/// An exit at the last instruction for pc `pc` of a function with two locals: Int slots of the locals `l0`
+/// and `l1`, then on the stack an Int slot of `s` and a Dup of `dup` borrowed from argument
+/// 0, each unless it is NONE.
+fn intExit(f: &mut Function, pc: u32, l0: u32, l1: u32, s: u32, dup: u32) -> Result<bool, AllocError> {
+  depth: u32 = 0;
+  if (s != NONE) depth = depth + 1;
+  if (dup != NONE) depth = depth + 1;
+  last := f.lastInst();
+  try f.exitFor(last, pc, depth);
+  try f.slotAt(l0, SlotMode.Int, NONE);
+  try f.slotAt(l1, SlotMode.Int, NONE);
+  if (s != NONE) try f.slotAt(s, SlotMode.Int, NONE);
+  if (dup != NONE) try f.slotAt(dup, SlotMode.Dup, 0);
+  return .Ok(true);
+}
+
+/// `function total(a){var s=0;for(var i=0;i<a.length;i++)s+=a[i];return s}` as the borrow
+/// pass leaves it (TOTAL_BORROWED), compacted. `kind`, when not 0, is the element kind the
+/// baseline code recorded at a[i] (Function.elementKinds).
+fn totalBorrowed(a: AllocRef, kind: u32) -> Result<Function, AllocError> {
+  f := Function.make(a, 1, 2);
+  b0 := try f.block(); b1 := try f.block(); b2 := try f.block(); b3 := try f.block(); b4 := try f.block();
+  v0 := try f.emit(b0, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(v0, Own.Borrowed, RootKind.Argument, 0);
+  e01 := try f.newEdge(b1);
+  try f.terminate(b0, Op.Jump, NONE, e01, 0);
+  v1 := try f.emit(b1, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 0, 0);
+  v2 := try f.emit(b1, Op.GetLength, true, Type.Value, Own.Borrowed, v0, NONE, 0, 5);
+  f.setOwnership(v2, Own.Borrowed, RootKind.Argument, 0);
+  try intExit(&mut f, 5, v1, v1, v1, NONE);
+  v3 := try f.emit(b1, Op.Unbox, true, Type.I32, Own.Unboxed, v2, NONE, 0, 7);
+  try intExit(&mut f, 7, v1, v1, v1, v2);
+  v4 := try f.emit(b1, Op.Cmp, true, Type.Bool, Own.Unboxed, v1, v3, @cast<i32>(@cast<u8>(Cmp.Lt)), 7);
+  e12 := try f.newEdge(b2); try f.edgeArgument(v1); try f.edgeArgument(v1);
+  try f.newEdge(b4); try f.edgeArgument(v1);
+  try f.terminate(b1, Op.Branch, v4, e12, 8);
+  v5 := try f.addParam(b2, Type.I32, Own.Unboxed);
+  v6 := try f.addParam(b2, Type.I32, Own.Unboxed);
+  v7 := try f.emit(b2, Op.GetElem, true, Type.Value, Own.Borrowed, v0, v6, 0, 11);
+  f.setOwnership(v7, Own.Borrowed, RootKind.Argument, 0);
+  try intExit(&mut f, 11, v5, v6, v5, NONE);
+  v8 := try f.emit(b2, Op.Unbox, true, Type.I32, Own.Unboxed, v7, NONE, 0, 14);
+  try intExit(&mut f, 14, v5, v6, v5, v7);
+  v9 := try f.emit(b2, Op.Add, true, Type.I32, Own.Unboxed, v5, v8, 0, 14);
+  try intExit(&mut f, 14, v5, v6, v5, v7);
+  v10 := try f.emit(b2, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 16);
+  v11 := try f.emit(b2, Op.Add, true, Type.I32, Own.Unboxed, v6, v10, 0, 16);
+  try intExit(&mut f, 16, v9, v6, NONE, NONE);
+  v12 := try f.emit(b2, Op.GetLength, true, Type.Value, Own.Borrowed, v0, NONE, 0, 19);
+  f.setOwnership(v12, Own.Borrowed, RootKind.Argument, 0);
+  try intExit(&mut f, 19, v9, v11, v11, NONE);
+  v13 := try f.emit(b2, Op.Unbox, true, Type.I32, Own.Unboxed, v12, NONE, 0, 21);
+  try intExit(&mut f, 21, v9, v11, v11, v12);
+  v14 := try f.emit(b2, Op.Cmp, true, Type.Bool, Own.Unboxed, v11, v13, @cast<i32>(@cast<u8>(Cmp.Lt)), 21);
+  e23 := try f.newEdge(b3);
+  try f.newEdge(b4); try f.edgeArgument(v9);
+  try f.terminate(b2, Op.Branch, v14, e23, 22);
+  try f.emit(b3, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, 22);
+  try intExit(&mut f, 10, v9, v11, NONE, NONE);
+  e32 := try f.newEdge(b2); try f.edgeArgument(v9); try f.edgeArgument(v11);
+  try f.terminate(b3, Op.Jump, NONE, e32, 22);
+  v15 := try f.addParam(b4, Type.I32, Own.Unboxed);
+  v16 := try f.emit(b4, Op.BoxI32, true, Type.Value, Own.Imm, v15, NONE, 0, 24);
+  try f.terminate(b4, Op.Return, v16, NONE, 25);
+  if (kind != 0) try f.elementKinds.push((@cast<u32>(11) << 8) | kind);
+  try f.compact();
+  return .Ok(f);
+}
+
+/// ssa_opt_hoist: the loop's a.length and its unbox move to a new block on the entry edge,
+/// whose guards exit with the state at the header (the poll's, with the entry edge's
+/// values), as Silk's goldenHoistedLength prints. 0, or 201 to 207.
+fn hoistsLengthOutOfLoop(a: AllocRef) -> Result<i32, AllocError> {
+  f := try totalBorrowed(a, 0);
+  if (!try printsAs(&f, TOTAL_BORROWED)) return .Ok(201);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(202);
+  input := ssa_translate.FunctionInput.make(a);
+  sites := Vec<u32>.new(a);
+  unboxedEntries := false;
+  if (!try ssa_opt_hoist.hoist(&mut f, &input, &sites, 0, &mut unboxedEntries) || unboxedEntries) return .Ok(203);
+  try f.compact();
+  // A second round finds no loop around this one.
+  if (try ssa_opt_hoist.hoist(&mut f, &input, &sites, 0, &mut unboxedEntries)) return .Ok(204);
+  if (try ssa_opt_hoist.sinkBoxes(&mut f)) try f.compact();
+  if (!try printsAs(&f, TOTAL_HOISTED)) return .Ok(205);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(206);
+  // A loop whose header's state earlier code left at keeps its instructions.
+  g := try totalBorrowed(a, 0);
+  try sites.push(10);
+  if (try ssa_opt_hoist.hoist(&mut g, &input, &sites, 1, &mut unboxedEntries)) return .Ok(207);
+  return .Ok(0);
+}
+
+/// The whole pipeline (ssa_opt.pipeline, every pass) on the same function gives Silk's
+/// goldenUnboxedExits text: hoisted as above, and the exit after the element's unbox names
+/// the number. 0, or 211 to 212.
+fn pipelineOnTotal(a: AllocRef) -> Result<i32, AllocError> {
+  f := try totalBorrowed(a, 0);
+  input := ssa_translate.FunctionInput.make(a);
+  sites := Vec<u32>.new(a);
+  try ssa_opt.pipeline(&mut f, &input, ssa_opt.PASS_ALL, &sites);
+  if (!try printsAs(&f, TOTAL_UNBOXED)) return .Ok(211);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(212);
+  return .Ok(0);
+}
+
+/// ssa_opt_unboxed.unboxedSlots alone: past `unbox.i32 v8`, the add's exit writes the number
+/// where it wrote the element. 0, or 221 to 223.
+fn unboxedSlotsNameNumbers(a: AllocRef) -> Result<i32, AllocError> {
+  f := try totalBorrowed(a, 0);
+  sites := Vec<u32>.new(a);
+  if (!try ssa_opt_unboxed.unboxedSlots(&mut f, &sites)) return .Ok(221);
+  // e4 (the add's) changed; e3 (the unbox's own) still writes the element.
+  e3 := f.exit(3);
+  e4 := f.exit(4);
+  s3 := f.slot(e3, 3);
+  s4 := f.slot(e4, 3);
+  if (s3.mode != SlotMode.Dup || s3.value != 7 || s4.mode != SlotMode.Int || s4.value != 8) return .Ok(222);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(223);
+  return .Ok(0);
+}
+/// ssa_opt_bounds on the loop once ssa_opt_hoist trusted its a[i] (the site saw fast Arrays
+/// only): the new front block computes the last index (`v6 - 1`), checks it and the first
+/// against the count, loads the elements and takes the loop's one poll; a[i] reads the
+/// elements and tests nothing (proven), the counter's add cannot overflow (proven), and the
+/// latch is a bare jump. Traced from ssa_opt_bounds.bounds (the trip bound `limit - start - 1`
+/// where start is the constant 0, `guarded` folding `x - 0` and `0 + x`). Used by
+/// boundsOnCountedLoop: 0, or 231 to 236.
+const TOTAL_BOUNDED: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  jump b1()   @0\nb1:\n  v1: i32 = const.i32 0   @0\n  v2: value borrowed(arg 0) = get.length v0 exit e0   @5\n  v3: i32 = unbox.i32 v2 exit e1   @7\n  v4: bool = lt.i32 v1, v3   @7\n  branch v4, b2(), b6(v1)   @8\nb2:\n  v5: value borrowed(arg 0) = get.length v0 exit e2   @19\n  v6: i32 = unbox.i32 v5 exit e3   @21\n  check.array v0 exit e4   @11\n  jump b3()   @11\nb3:\n  v7: i32 = const.i32 -1   @11\n  v8: i32 = add.i32 v6, v7 exit e5   @11\n  check.bound v0, v1 exit e6   @11\n  check.bound v0, v8 exit e7   @11\n  v9: raw = elements v0   @11\n  poll exit e8   @11\n  jump b4(v1, v1)   @11\nb4(v10: i32, v11: i32):\n  v12: value borrowed(arg 0) = get.elem v9, v11 trusted proven exit e9   @11\n  v13: i32 = unbox.i32 v12 exit e10   @14\n  v14: i32 = add.i32 v10, v13 exit e11   @14\n  v15: i32 = const.i32 1   @16\n  v16: i32 = add.i32 v11, v15 proven exit e12   @16\n  v17: bool = lt.i32 v16, v6   @21\n  branch v17, b5(), b6(v14)   @22\nb5:\n  jump b4(v14, v16)   @22\nb6(v18: i32):\n  v19: value imm = box.i32 v18   @24\n  return v19   @25\ne0: pc 5 locals [int v1, int v1] stack [int v1]\ne1: pc 7 locals [int v1, int v1] stack [int v1, dup v2 (arg 0)]\ne2: pc 10 locals [int v1, int v1] stack []\ne3: pc 10 locals [int v1, int v1] stack []\ne4: pc 10 locals [int v1, int v1] stack []\ne5: pc 10 locals [int v1, int v1] stack []\ne6: pc 10 locals [int v1, int v1] stack []\ne7: pc 10 locals [int v1, int v1] stack []\ne8: pc 10 locals [int v1, int v1] stack []\ne9: pc 11 locals [int v10, int v11] stack [int v10]\ne10: pc 14 locals [int v10, int v11] stack [int v10, dup v12 (arg 0)]\ne11: pc 14 locals [int v10, int v11] stack [int v10, dup v12 (arg 0)]\ne12: pc 16 locals [int v14, int v11] stack []\n";
+
+/// TOTAL_BOUNDED through the whole pipeline: the add's exit names the element's number too.
+const TOTAL_ALL: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  jump b1()   @0\nb1:\n  v1: i32 = const.i32 0   @0\n  v2: value borrowed(arg 0) = get.length v0 exit e0   @5\n  v3: i32 = unbox.i32 v2 exit e1   @7\n  v4: bool = lt.i32 v1, v3   @7\n  branch v4, b2(), b6(v1)   @8\nb2:\n  v5: value borrowed(arg 0) = get.length v0 exit e2   @19\n  v6: i32 = unbox.i32 v5 exit e3   @21\n  check.array v0 exit e4   @11\n  jump b3()   @11\nb3:\n  v7: i32 = const.i32 -1   @11\n  v8: i32 = add.i32 v6, v7 exit e5   @11\n  check.bound v0, v1 exit e6   @11\n  check.bound v0, v8 exit e7   @11\n  v9: raw = elements v0   @11\n  poll exit e8   @11\n  jump b4(v1, v1)   @11\nb4(v10: i32, v11: i32):\n  v12: value borrowed(arg 0) = get.elem v9, v11 trusted proven exit e9   @11\n  v13: i32 = unbox.i32 v12 exit e10   @14\n  v14: i32 = add.i32 v10, v13 exit e11   @14\n  v15: i32 = const.i32 1   @16\n  v16: i32 = add.i32 v11, v15 proven exit e12   @16\n  v17: bool = lt.i32 v16, v6   @21\n  branch v17, b5(), b6(v14)   @22\nb5:\n  jump b4(v14, v16)   @22\nb6(v18: i32):\n  v19: value imm = box.i32 v18   @24\n  return v19   @25\ne0: pc 5 locals [int v1, int v1] stack [int v1]\ne1: pc 7 locals [int v1, int v1] stack [int v1, dup v2 (arg 0)]\ne2: pc 10 locals [int v1, int v1] stack []\ne3: pc 10 locals [int v1, int v1] stack []\ne4: pc 10 locals [int v1, int v1] stack []\ne5: pc 10 locals [int v1, int v1] stack []\ne6: pc 10 locals [int v1, int v1] stack []\ne7: pc 10 locals [int v1, int v1] stack []\ne8: pc 10 locals [int v1, int v1] stack []\ne9: pc 11 locals [int v10, int v11] stack [int v10]\ne10: pc 14 locals [int v10, int v11] stack [int v10, dup v12 (arg 0)]\ne11: pc 14 locals [int v10, int v11] stack [int v10, int v13]\ne12: pc 16 locals [int v14, int v11] stack []\n";
+
+fn boundsOnCountedLoop(a: AllocRef) -> Result<i32, AllocError> {
+  f := try totalBorrowed(a, @cast<u32>(compiled.ELEMENT_FAST));
+  input := ssa_translate.FunctionInput.make(a);
+  sites := Vec<u32>.new(a);
+  unboxedEntries := false;
+  if (!try ssa_opt_hoist.hoist(&mut f, &input, &sites, 0, &mut unboxedEntries)) return .Ok(231);
+  try f.compact();
+  // The loop is tested at its bottom already: nothing to rotate.
+  if (try ssa_opt_bounds.rotate(&mut f)) return .Ok(232);
+  // A check.bound in front of this loop failed before (SITE_BOUND on its header's pc).
+  try sites.push(10 | SITE_BOUND);
+  if (try ssa_opt_bounds.bounds(&mut f, &sites, 1)) return .Ok(233);
+  sites.truncate(0);
+  if (!try ssa_opt_bounds.bounds(&mut f, &sites, 0)) return .Ok(234);
+  try f.compact();
+  if (!try printsAs(&f, TOTAL_BOUNDED)) return .Ok(235);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(236);
+  return .Ok(0);
+}
+
+/// The whole pipeline on the loop whose a[i] saw fast Arrays: TOTAL_ALL. 0, or 241 to 244.
+fn pipelineOnCountedLoop(a: AllocRef) -> Result<i32, AllocError> {
+  f := try totalBorrowed(a, @cast<u32>(compiled.ELEMENT_FAST));
+  input := ssa_translate.FunctionInput.make(a);
+  sites := Vec<u32>.new(a);
+  try ssa_opt.pipeline(&mut f, &input, ssa_opt.PASS_ALL, &sites);
+  if (!try printsAs(&f, TOTAL_ALL)) return .Ok(241);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(242);
+  // With the hoisting pass off, the bounds pass (which builds on it) does nothing either.
+  g := try totalBorrowed(a, @cast<u32>(compiled.ELEMENT_FAST));
+  try ssa_opt.pipeline(&mut g, &input, ssa_opt.PASS_ALL & ~ssa_opt.PASS_HOIST, &sites);
+  if (countOf(&g, Op.CheckBound) != 0 || countOf(&g, Op.CheckArray) != 0 || countOf(&g, Op.Poll) != 1) return .Ok(243);
+  if (!try expectVerdict(&mut g, "ok")) return .Ok(244);
+  return .Ok(0);
+}
+
+/// `function g(x){do x=x+0.5; while(x<10); return x}` as translated, compacted: the loop's
+/// parameter is a box, borrowed from the argument on entry and a `box.f64` the latch passes
+/// back, and the loop unboxes it on every turn.
+fn floatLoop(a: AllocRef) -> Result<Function, AllocError> {
+  f := Function.make(a, 1, 1);
+  b0 := try f.block(); b1 := try f.block(); b2 := try f.block(); b3 := try f.block();
+  // 0.5 and 10
+  try f.numbers.push(0x3fe0000000000000);
+  try f.numbers.push(0x4024000000000000);
+  v0 := try f.emit(b0, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(v0, Own.Borrowed, RootKind.Argument, 0);
+  into := try f.newEdge(b1); try f.edgeArgument(v0);
+  try f.terminate(b0, Op.Jump, NONE, into, 0);
+  x := try f.addParam(b1, Type.Value, Own.Borrowed);
+  f.setOwnership(x, Own.Borrowed, RootKind.Argument, 0);
+  number := try f.emit(b1, Op.UnboxF64, true, Type.F64, Own.Unboxed, x, NONE, 0, 3);
+  last := f.lastInst();
+  try f.exitFor(last, 3, 0);
+  try f.slotAt(x, SlotMode.Dup, 0);
+  half := try f.emit(b1, Op.ConstF64, true, Type.F64, Own.Unboxed, NONE, NONE, 0, 4);
+  sum := try f.emit(b1, Op.AddF64, true, Type.F64, Own.Unboxed, number, half, 0, 5);
+  boxed := try f.emit(b1, Op.BoxF64, true, Type.Value, Own.Imm, sum, NONE, 0, 5);
+  ten := try f.emit(b1, Op.ConstF64, true, Type.F64, Own.Unboxed, NONE, NONE, 1, 7);
+  more := try f.emit(b1, Op.CmpF64, true, Type.Bool, Own.Unboxed, sum, ten, @cast<i32>(@cast<u8>(Cmp.Lt)), 8);
+  e12 := try f.newEdge(b2);
+  try f.newEdge(b3);
+  try f.terminate(b1, Op.Branch, more, e12, 9);
+  try f.emit(b2, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, 9);
+  last = f.lastInst();
+  try f.exitFor(last, 2, 0);
+  try f.slotAt(boxed, SlotMode.Imm, NONE);
+  back := try f.newEdge(b1); try f.edgeArgument(boxed);
+  try f.terminate(b2, Op.Jump, NONE, back, 9);
+  try f.terminate(b3, Op.Return, boxed, NONE, 10);
+  try f.compact();
+  return .Ok(f);
+}
+
+/// The float loop once ssa_opt_hoist put the parameter's `unbox.f64` on the entry edge (a
+/// new block, exiting at the header with the entry's state: the poll's slot of the box
+/// passed back is the argument there) and ssa_ownership unboxed the parameter: the loop
+/// carries an f64 and unboxes nothing, and the poll's exit writes the number.
+const FLOAT_UNBOXED: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  jump b1()   @0\nb1:\n  v1: f64 = unbox.f64 v0 exit e0   @3\n  jump b2(v1)   @3\nb2(v2: f64):\n  v3: f64 = const.f64 #0   @4\n  v4: f64 = add.f64 v2, v3   @5\n  v5: value imm = box.f64 v4   @5\n  v6: f64 = const.f64 #1   @7\n  v7: bool = lt.f64 v4, v6   @8\n  branch v7, b3(), b4()   @9\nb3:\n  poll exit e1   @9\n  jump b2(v4)   @9\nb4:\n  return v5   @10\ne0: pc 2 locals [dup v0 (arg 0)] stack []\ne1: pc 2 locals [f64 v4] stack []\n";
+
+/// ssa_opt_hoist's entry unbox of a float loop variable, and the parameter it unboxes. 0, or
+/// 251 to 255.
+fn floatLoopVariableUnboxed(a: AllocRef) -> Result<i32, AllocError> {
+  f := try floatLoop(a);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(251);
+  input := ssa_translate.FunctionInput.make(a);
+  sites := Vec<u32>.new(a);
+  unboxedEntries := false;
+  if (!try ssa_opt_hoist.hoist(&mut f, &input, &sites, 0, &mut unboxedEntries) || !unboxedEntries) return .Ok(252);
+  try f.compact();
+  try ssa_ownership.simplify(&mut f);
+  if (!try printsAs(&f, FLOAT_UNBOXED)) return .Ok(253);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(254);
+  // An unbox.f64 that left compiled code before (its pc among the sites) stays in the loop.
+  g := try floatLoop(a);
+  try sites.push(3);
+  unboxedEntries = false;
+  _ := try ssa_opt_hoist.hoist(&mut g, &input, &sites, 1, &mut unboxedEntries);
+  if (unboxedEntries) return .Ok(255);
+  return .Ok(0);
+}
+
+/// `function f(C,x){return new C(x).p}` where `new C(x)` is a planned construction of one
+/// slot (`this.p = x`, shape version 5) inlined as ssa_translate.inlineConstruct does:
+/// `new.object`, a test of its result for undefined, the slow path's release and planned
+/// call, `init.slot` on the fast path, the two joined, and the field read of the joined
+/// object at pc 8. `input` gets the read's site, keyed by version 5, slot 0. With `number`,
+/// the slot holds `x|0` instead (`box.i32` of `unbox.i32 x`, at pc 1).
+fn plannedConstruct(a: AllocRef, input: &mut ssa_translate.FunctionInput, number: bool) -> Result<Function, AllocError> {
+  // pc 8: the field site (opcode, atom 7, key 5 << 16 | 0, low byte first).
+  try input.code.pushSlice("\x00\x00\x00\x00\x00\x00\x00\x00\x01\x07\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00");
+  f := Function.make(a, 2, 0);
+  b0 := try f.block(); slow := try f.block(); init := try f.block(); join := try f.block();
+  try f.constructTargets.push(1);
+  try f.constructShapes.push(5);
+  try f.constructKinds.push(ssa_translate.CONSTRUCT_PLAN_STORES);
+  ctor := try f.emit(b0, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(ctor, Own.Borrowed, RootKind.Argument, 0);
+  x := try f.emit(b0, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 1, 0);
+  f.setOwnership(x, Own.Borrowed, RootKind.Argument, 1);
+  stored := x;
+  if (number) {
+    n := try f.emit(b0, Op.Unbox, true, Type.I32, Own.Unboxed, x, NONE, 0, 1);
+    at := f.lastInst();
+    try f.exitFor(at, 1, 2);
+    try f.slotAt(ctor, SlotMode.Dup, 0);
+    try f.slotAt(x, SlotMode.Dup, 1);
+    stored = try f.emit(b0, Op.BoxI32, true, Type.Value, Own.Imm, n, NONE, 0, 1);
+  }
+  obj := try f.emit(b0, Op.NewObject, true, Type.Value, Own.Owned, ctor, ctor, 0, 3);
+  last := f.lastInst();
+  try f.exitFor(last, 3, 2);
+  try f.slotAt(ctor, SlotMode.Dup, 0);
+  try f.slotAt(x, SlotMode.Dup, 1);
+  isUndef := try f.emit(b0, Op.TagIs, true, Type.Bool, Own.Unboxed, obj, NONE, 1, 3);
+  toSlow := try f.newEdge(slow);
+  try f.newEdge(init);
+  try f.terminate(b0, Op.Branch, isUndef, toSlow, 3);
+  try f.emit(slow, Op.Release, false, Type.Value, Own.Owned, obj, NONE, 0, 3);
+  try f.emit(slow, Op.CallArg, false, Type.I32, Own.Unboxed, x, NONE, 0, 3);
+  made := try f.emit(slow, Op.Call, true, Type.Value, Own.Owned, ctor, ctor, 1 | calls.CONSTRUCT | calls.PLANNED, 3);
+  last = f.lastInst();
+  try f.exitFor(last, 3, 2);
+  try f.slotAt(ctor, SlotMode.Dup, 0);
+  try f.slotAt(x, SlotMode.Dup, 1);
+  fromSlow := try f.newEdge(join); try f.edgeArgument(made);
+  try f.terminate(slow, Op.Jump, NONE, fromSlow, 3);
+  try f.emit(init, Op.InitSlot, false, Type.I32, Own.Unboxed, obj, stored, 0, 3);
+  fromInit := try f.newEdge(join); try f.edgeArgument(obj);
+  try f.terminate(init, Op.Jump, NONE, fromInit, 3);
+  joined := try f.addParam(join, Type.Value, Own.Owned);
+  field := try f.emit(join, Op.GetField, true, Type.Value, Own.Owned, joined, NONE, ssa_translate.FIELD_KEYED, 8);
+  last = f.lastInst();
+  try f.exitFor(last, 8, 1);
+  try f.slotAt(joined, SlotMode.Move, NONE);
+  try f.emit(join, Op.Release, false, Type.Value, Own.Owned, joined, NONE, 0, 8);
+  try f.terminate(join, Op.Return, field, NONE, 9);
+  try f.compact();
+  return .Ok(f);
+}
+
+/// ssa_opt_escape.virtualizeConstructs: the object never escapes, so `new.object` becomes
+/// `check.construct` (its guards, no allocation), the undefined test and the slow path go,
+/// the fast path's `init.slot` goes, the joined parameter is dropped, and the read of slot
+/// 0 is the value stored there (an argument: a retain, as the read was owned).
+const CONSTRUCT_VIRTUAL: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  v1: value borrowed(arg 1) = arg 1   @0\n  check.construct v0, v0, 0 exit e0   @3\n  jump b1()   @3\nb1:\n  jump b2()   @3\nb2:\n  v2: value owned = retain v1   @8\n  return v2   @9\ne0: pc 3 locals [] stack [dup v0 (arg 0), dup v1 (arg 1)]\n";
+/// The same through the pipeline, whose ownership pass then joins the blocks that only jump.
+const CONSTRUCT_PIPELINE: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  v1: value borrowed(arg 1) = arg 1   @0\n  check.construct v0, v0, 0 exit e0   @3\n  jump b1()   @3\nb1:\n  v2: value owned = retain v1   @8\n  return v2   @9\ne0: pc 3 locals [] stack [dup v0 (arg 0), dup v1 (arg 1)]\n";
+
+/// ssa_opt_escape.forwardConstructFields with `number`: the read of slot 0 becomes
+/// `box.i32` of the stored number; the object, its release and the slow path stay.
+const CONSTRUCT_FORWARDED: str<'static> = "b0:\n  v0: value borrowed(arg 0) = arg 0   @0\n  v1: value borrowed(arg 1) = arg 1   @0\n  v2: i32 = unbox.i32 v1 exit e0   @1\n  v3: value imm = box.i32 v2   @1\n  v4: value owned = new.object v0, v0, 0 exit e1   @3\n  v5: bool = tag.is v4, 1   @3\n  branch v5, b2(), b1()   @3\nb1:\n  init.slot v4, v3, 0   @3\n  jump b3(v4)   @3\nb2:\n  release v4   @3\n  call.arg v1, 0   @3\n  v6: value owned = call v0, v0, 1073742081 exit e2   @3\n  jump b3(v6)   @3\nb3(v7: value owned):\n  v8: value imm = box.i32 v2   @8\n  release v7   @8\n  return v8   @9\ne0: pc 1 locals [] stack [dup v0 (arg 0), dup v1 (arg 1)]\ne1: pc 3 locals [] stack [dup v0 (arg 0), dup v1 (arg 1)]\ne2: pc 3 locals [] stack [dup v0 (arg 0), dup v1 (arg 1)]\n";
+
+/// Escape analysis removes the allocation of a construction that does not escape. 0, or
+/// 261 to 272.
+fn escapeRemovesAllocation(a: AllocRef) -> Result<i32, AllocError> {
+  input := ssa_translate.FunctionInput.make(a);
+  f := try plannedConstruct(a, &mut input, false);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(261);
+  sites := Vec<u32>.new(a);
+  // Phase 1 forwards only unboxed slot values: an argument stored in the slot stays read.
+  if (try ssa_opt_escape.forwardConstructFields(&mut f, &input, &sites)) return .Ok(262);
+  if (!try ssa_opt_escape.virtualizeConstructs(&mut f, &input, &sites)) return .Ok(263);
+  if (!try printsAs(&f, CONSTRUCT_VIRTUAL)) return .Ok(264);
+  if (!try expectVerdict(&mut f, "ok")) return .Ok(265);
+  spare := ssa_translate.FunctionInput.make(a);
+  g := try plannedConstruct(a, &mut spare, false);
+  try ssa_opt.pipeline(&mut g, &input, ssa_opt.PASS_ALL, &sites);
+  if (!try printsAs(&g, CONSTRUCT_PIPELINE)) return .Ok(266);
+  if (!try expectVerdict(&mut g, "ok")) return .Ok(267);
+  // A field site that left compiled code before has no key: the read is not known to be
+  // slot 0, and the object stays.
+  other := ssa_translate.FunctionInput.make(a);
+  h := try plannedConstruct(a, &mut other, false);
+  try sites.push(8);
+  if (try ssa_opt_escape.virtualizeConstructs(&mut h, &input, &sites) || countOf(&h, Op.NewObject) != 1) return .Ok(268);
+  // Phase 1 on a slot that holds a number: the read is the number boxed again, before any
+  // escaping use (the object itself stays).
+  sites.truncate(0);
+  boxedIn := ssa_translate.FunctionInput.make(a);
+  k := try plannedConstruct(a, &mut boxedIn, true);
+  if (!try expectVerdict(&mut k, "ok")) return .Ok(269);
+  if (!try ssa_opt_escape.forwardConstructFields(&mut k, &boxedIn, &sites)) return .Ok(270);
+  if (!try printsAs(&k, CONSTRUCT_FORWARDED)) return .Ok(271);
+  if (!try expectVerdict(&mut k, "ok")) return .Ok(272);
+  return .Ok(0);
+}
+
 fn run(a: AllocRef) -> Result<i32, AllocError> {
   code := try specializedCallWord(a); if (code != 0) return .Ok(code);
   code = try callKeepsFieldCopyOwned(a); if (code != 0) return .Ok(code);
@@ -564,6 +986,14 @@ fn run(a: AllocRef) -> Result<i32, AllocError> {
   code = try lengthReadBorrows(a); if (code != 0) return .Ok(code);
   code = try shapesOfKeyedReads(a); if (code != 0) return .Ok(code);
   code = try loopCounterUnboxed(a); if (code != 0) return .Ok(code);
+  code = try float64ReadAtExit(a); if (code != 0) return .Ok(code);
+  code = try hoistsLengthOutOfLoop(a); if (code != 0) return .Ok(code);
+  code = try unboxedSlotsNameNumbers(a); if (code != 0) return .Ok(code);
+  code = try boundsOnCountedLoop(a); if (code != 0) return .Ok(code);
+  code = try pipelineOnTotal(a); if (code != 0) return .Ok(code);
+  code = try pipelineOnCountedLoop(a); if (code != 0) return .Ok(code);
+  code = try floatLoopVariableUnboxed(a); if (code != 0) return .Ok(code);
+  code = try escapeRemovesAllocation(a); if (code != 0) return .Ok(code);
   return .Ok(0);
 }
 
@@ -575,7 +1005,10 @@ fn run(a: AllocRef) -> Result<i32, AllocError> {
 /// verifierRejectsUndominatedUse, 101-103 verifierChecksEdges, 111
 /// verifierChecksOperandTypes, 121-122 verifierChecksElements, 131-133 printsCompactedForm,
 /// 141-146 helpersOfLaterPasses, 151-154 ownershipFoldsAndShares, 161-164 lengthReadBorrows,
-/// 171-175 shapesOfKeyedReads, 181-184 loopCounterUnboxed),
+/// 171-175 shapesOfKeyedReads, 181-184 loopCounterUnboxed, 191-194 float64ReadAtExit,
+/// 201-207 hoistsLengthOutOfLoop, 221-223 unboxedSlotsNameNumbers, 231-236
+/// boundsOnCountedLoop, 211-212 pipelineOnTotal, 241-244 pipelineOnCountedLoop, 251-255
+/// floatLoopVariableUnboxed, 261-272 escapeRemovesAllocation),
 /// or 1 when memory ran out.
 pub fn check(a: AllocRef) -> i32 {
   return match run(a) { .Ok(code) => code, .Err(_) => 1 };
