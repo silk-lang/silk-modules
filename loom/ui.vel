@@ -34,7 +34,7 @@ import silkui.paint { Paint, Side, Outline, Fit, ObjectPosition }
 import silkui.shadows { Shadows }
 import silkui.box_shadow { BoxShadow }
 import silkui.decoration { Decoration }
-import loom.ui_font as ui_font { Font, Measurer }
+import loom.ui_font as ui_font { Font, Measurer, Wrapper, WrapRequest }
 import layout as layout
 import css { Cascade, Metrics, Entry as Declared, Color as CssColor }
 import silkui.role { Role }
@@ -96,6 +96,10 @@ pub fn applied(status: Status) -> Result<bool, Failure> {
 }
 
 pub struct Span { pub start: u32, pub len: u32 }
+
+// A node's border box as a Layout event reports it. Handlers take it whole:
+// f32 arguments through fn pointers arrive as 0 on release 690.
+pub struct Bounds { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 
 // The inline style blocks a node can carry, by interaction state.
 pub enum State : u8 { Base, Hover, Active, Focus, FocusVisible }
@@ -359,6 +363,10 @@ pub owned struct Ui<M> {
   shared: *IdPool,
   strings: Vec<Owned>,
   pub container: u32,
+  // Whether the view's root box is the tree's root, as upstream puts it,
+  // and the box that holds the overlays then (upstream ensureOverlayHostId).
+  pub adopted: bool,
+  pub overlayHost: u32,
   diff: DiffState,
   oldKids: Vec<Child>,
   newKids: Vec<Child>,
@@ -511,6 +519,14 @@ pub fn keptComputed(buf: &ByteBuf) -> Computed {
   return c;
 }
 
+// A text node wrapped to its box: the width it was wrapped at (0 when it
+// is on one line), its one-line height, and its lines.
+pub struct Wrap {
+  pub width: f32,
+  pub line: f32,
+  pub lines: WrapRequest,
+}
+
 pub owned struct IdPool {
   pub capacity: u32,
   pub top: u32,
@@ -536,22 +552,31 @@ pub owned struct IdPool {
   // Takes the transition events; loom.ui views have no listeners for them.
   pub events: backend.Runtime,
   motionAlloc: AllocRef,
+  // Text that wraps in its box, laid out again at the box's width.
+  pub wrapper: Wrapper,
+  pub wrapping: bool,
+  wraps: Vec<Wrap>,
 }
 
 
 impl IdPool {
   pub fn make(a: AllocRef, capacity: usize) -> Self {
     p: Self = { .capacity = @cast<u32>(capacity), .top = 1, .free = Vec<u32>.new(a), .looks = Vec<Look>.new(a),
-      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a), .moving = Vec<Moving>.new(a), .events = backend.Runtime.make(a), .motionAlloc = a };
+      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a), .moving = Vec<Moving>.new(a), .events = backend.Runtime.make(a), .motionAlloc = a, .wraps = Vec<Wrap>.new(a) };
     return p;
   }
   pub fn nextSerial(self: &mut Self) -> u64 { self.serial++; return self.serial; }
+  // Ids count up like upstream DiffState.nextId, so a view gets the tree
+  // ids the original gives it. Freed ids are reused once the tree's
+  // capacity is spent.
   pub fn take(self: &mut Self) -> Result<u32, Failure> {
+    if (self.top < self.capacity) {
+      id := self.top;
+      self.top++;
+      return .Ok(id);
+    }
     if let .Some(id) = self.free.pop() { return .Ok(id); }
-    if (self.top >= self.capacity) return .Err(.Capacity);
-    id := self.top;
-    self.top++;
-    return .Ok(id);
+    return .Err(.Capacity);
   }
   pub fn setLook(self: &mut Self, id: u32, p: Look) -> Result<bool, Failure> {
     while (self.looks.len() <= @cast<usize>(id)) {
@@ -588,9 +613,101 @@ impl IdPool {
     f := self.font(parent);
     return was.ink != self.ink(parent) || !was.font.same(&f);
   }
-  fn measureText(self: &Self, tree: &mut Tree, id: u32, value: str, f: &Font) -> Result<bool, Failure> {
+  fn measureText(self: &mut Self, tree: &mut Tree, id: u32, value: str, f: &Font) -> Result<bool, Failure> {
+    return self.measureRun(tree, id, value, f, false, false);
+  }
+  // Text measured again starts on one line.
+  fn unwrap(self: &mut Self, id: u32) {
+    if (@cast<usize>(id) < self.wraps.len()) self.wraps.asMutSlice()[@cast<usize>(id)].width = 0;
+  }
+  pub fn wrapOf(self: &Self, id: u32) -> Option<&Wrap> {
+    if (id == NONE || @cast<usize>(id) >= self.wraps.len()) return .None;
+    w := &self.wraps.asSlice()[@cast<usize>(id)];
+    if (w.width <= 0) return .None;
+    return .Some(w);
+  }
+  // Lays out text narrower than its one line again at its box's width.
+  // Whether a height changed, so layout runs again.
+  pub fn wrapText(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    if (!self.wrapping) return .Ok(false);
+    changed := false;
+    for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+      n := match tree.view(id) { .Some(v) => v, .None => { break; } };
+      if (n.kind != NodeKind.Text) continue;
+      b := match tree.bounds(id) { .Some(r) => r, .None => { continue; } };
+      m := n.measurement;
+      i := @cast<usize>(id);
+      while (self.wraps.len() <= i) {
+        blank: Wrap = { .width = 0 };
+        try allocated<bool>(self.wraps.push(blank));
+      }
+      w := self.wraps.asSlice()[i];
+      f := self.font(id);
+      if (f.noWrap || b.width <= 0 || b.width + 0.01f >= m.maxWidth) {
+        if (w.width > 0) {
+          // Room for one line again.
+          m.height = w.line;
+          self.wraps.asMutSlice()[i].width = 0;
+          try applied(tree.setMeasurement(id, m));
+          changed = true;
+        }
+        continue;
+      }
+      if (w.width == b.width) continue;
+      request: WrapRequest = { .width = b.width };
+      got := self.wrapper.wrap(self.wrapper.context, n.value, &f, &mut request);
+      line := w.width > 0 ? w.line : m.height;
+      self.wraps.asMutSlice()[i] = { .width = b.width, .line = line, .lines = request };
+      if (got.height > 0 && got.height != m.height) {
+        m.height = got.height;
+        try applied(tree.setMeasurement(id, m));
+        changed = true;
+      }
+    }
+    return .Ok(changed);
+  }
+  fn measureRun(self: &mut Self, tree: &mut Tree, id: u32, value: str, f: &Font, follows: bool, leads: bool) -> Result<bool, Failure> {
     if (!self.measuring || id == NONE) return .Ok(true);
     m := self.measurer.measure(self.measurer.context, value, f);
+    // Preserved spaces take room wherever they are.
+    if (f.preserve) { follows = true; leads = true; }
+    lead: usize = 0;
+    while (follows && lead < value.len && value[lead] == 32) lead++;
+    trail: usize = 0;
+    while (leads && lead + trail < value.len && value[value.len - 1 - trail] == 32) trail++;
+    if (!f.preserve) {
+      // Collapsible spaces: a run at either end keeps one space's room,
+      // and a text of spaces alone one in all.
+      if (lead > 1) lead = 1;
+      if (trail > 1) trail = 1;
+      if (lead + trail > 1 && lead + trail >= value.len) trail = 0;
+    } else {
+      // Preserved runs inside the text keep every space too.
+      gap: usize = 0;
+      for (k := lead; k + trail < value.len; k++) {
+        if (value[k] == 32) { gap++; continue; }
+        if (gap > 1) trail += gap - 1;
+        gap = 0;
+      }
+    }
+    lead += trail;
+    if (lead != 0) {
+      // A no-break space advances like a space but does not collapse.
+      space := self.measurer.measure(self.measurer.context, "\xc2\xa0", f);
+      m.maxWidth += @cast<f32>(lead) * space.maxWidth;
+    }
+    if (f.noWrap) m.minWidth = m.maxWidth;
+    self.unwrap(id);
+    return applied(tree.setMeasurement(id, m));
+  }
+  fn measureLine(self: &Self, tree: &mut Tree, id: u32, value: str, f: &Font) -> Result<bool, Failure> {
+    if (!self.measuring || id == NONE) return .Ok(true);
+    m := self.measurer.measure(self.measurer.context, value, f);
+    if (value.len == 0) {
+      line := self.measurer.measure(self.measurer.context, "x", f);
+      m.height = line.height;
+      m.firstBaseline = line.firstBaseline;
+    }
     return applied(tree.setMeasurement(id, m));
   }
   // The text color a node at `id` passes on, black when unknown.
@@ -610,6 +727,9 @@ pub struct Node<M> {
 }
 
 pub fn owner(arena: &Arena, i: u32, container: u32) -> u32 {
+  // The root on the tree's root inherits nothing; overlays hang from it.
+  if (arena.at(i).id == container) return NONE;
+  if (arena.at(i).overlay) return container;
   c := arena.at(i).parent;
   while (c != NO_ENTRY) {
     if (arena.at(c).id != NONE) return arena.at(c).id;
@@ -714,6 +834,18 @@ fn moveEntry(tree: &mut Tree, arena: &Arena, e: &Entry, cascade: &Cascade, metri
   }
 }
 
+// Whether entry `i` is a `display: inline` box after an earlier sibling.
+fn continuesRun(arena: &Arena, i: u32) -> bool {
+  e := arena.at(i);
+  if (e.parent == NO_ENTRY || arena.at(e.parent).first == i) return false;
+  base := arena.str(e.styles[0]);
+  key := "display:inline";
+  for (k: usize = 0; k + key.len <= base.len; k++) {
+    if (base[k..k + key.len] == key && (k + key.len == base.len || base[k + key.len] == 59)) return true;
+  }
+  return false;
+}
+
 pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics: &Metrics, pool: *IdPool, container: u32) -> Result<bool, Failure> {
   e := arena.at(i);
   if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return .Ok(true);
@@ -725,7 +857,13 @@ pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics:
       try (*pool).setLook(e.id, ink);
       try (*pool).setFont(e.id, f);
       try (*pool).setInherited(e.id, { .ink = ink.foreground, .font = f });
-      try (*pool).measureText(tree, e.id, arena.str(e.text), &f);
+      // After an earlier sibling the text continues a line, so its leading
+      // spaces take room, as in upstream's inline runs.
+      // Before a later sibling its trailing spaces take room the same way.
+      // Inside a `display: inline` box the box's own place counts.
+      follows := e.parent != NO_ENTRY && (arena.at(e.parent).first != i || continuesRun(arena, e.parent));
+      leads := e.parent != NO_ENTRY && e.next != NO_ENTRY;
+      try (*pool).measureRun(tree, e.id, arena.str(e.text), &f, follows, leads);
     }
     return .Ok(true);
   }
@@ -746,6 +884,9 @@ pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics:
     f := ui_font.resolve(&cascade, &inheritedFont, metrics);
     try (*pool).setFont(e.id, f);
     try (*pool).setInherited(e.id, { .ink = (*pool).ink(parent), .font = inheritedFont });
+    // An input's content box holds one line of its value, a line tall
+    // even when empty.
+    if (e.shape == Shape.Input) try (*pool).measureLine(tree, e.id, arena.str(e.text), &f);
     if (e.inner != NONE) {
       run: Look = { .foreground = own.foreground, .shadows = own.shadows, .decoration = own.decoration };
       try (*pool).setLook(e.inner, run);
@@ -772,7 +913,7 @@ impl<M> Ui<M> {
     u: Self = {
       .alloc = a, .next = Arena.make(a), .last = Arena.make(a), .answers = Vec<Answer<M>>.new(a),
       .kind = EventKind.Click, .ids = IdPool.make(a, capacity), .shared = nullptr,
-      .strings = Vec<Owned>.new(a), .container = NONE, .diff = DiffState.make(a),
+      .strings = Vec<Owned>.new(a), .container = NONE, .overlayHost = NONE, .diff = DiffState.make(a),
       .oldKids = Vec<Child>.new(a), .newKids = Vec<Child>.new(a), .oldIndex = Vec<u32>.new(a),
       .newIndex = Vec<u32>.new(a), .plans = Vec<Plan>.new(a), .inserts = Vec<Move>.new(a),
       .path = Vec<u32>.new(a), .focusRequest = NONE, .revealing = Vec<u32>.new(a), .selections = Vec<Applied>.new(a), .frameCommands = Vec<CanvasCommand>.new(a), .scrolling = Vec<Scroll>.new(a), .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
@@ -1235,7 +1376,8 @@ impl<M> View<M> {
   // or their own fixed positions; events inside do not bubble to the node
   // that declares the overlay.
   pub fn overlay(self: &Self, key: u64) -> Node<M> {
-    n := self.box().key(key).style("position:fixed;left:0;top:0");
+    // Upstream wraps each overlay in a positioned box with no size.
+    n := self.box().key(key).style("position:absolute;top:0px;left:0px;width:0px;height:0px");
     if let .Some(e) = unsafe { (*self.ui).entry(n.index) } { e.overlay = true; }
     return n;
   }
@@ -1307,7 +1449,7 @@ impl<M> View<M> {
   }
   // A focusable box with the button role. Its label becomes its text.
   pub fn pressable(self: &Self) -> Node<M> {
-    return self.box().element("button").accessRole(.Button).tabIndex(0);
+    return self.box().element("button").accessRole(.Button).tabIndex(0).cursor("pointer");
   }
   pub fn button(self: &Self, label: str) -> Node<M> {
     t := self.text(label);
@@ -1315,7 +1457,7 @@ impl<M> View<M> {
     return self.pressable().children(kids[..]);
   }
   pub fn link(self: &Self, href: str) -> Node<M> {
-    n := self.box().element("a").accessRole(.Link).tabIndex(0);
+    n := self.box().element("a").accessRole(.Link).tabIndex(0).cursor("pointer");
     unsafe {
       s := (*self.ui).span(href);
       if let .Some(e) = (*self.ui).entry(n.index) { e.href = s; }
@@ -1840,6 +1982,16 @@ impl<M> Node<M> {
     }
     return self;
   }
+  // onLayout with the box as one struct.
+  pub fn onBounds(self: Self, handler: fn(Bounds) -> M) -> Self {
+    if (self.listen(.Layout)) {
+      ev := self.event();
+      b: Bounds = { .x = ev.x, .y = ev.y, .width = ev.width, .height = ev.height };
+      r: Reply<M> = { .message = .Some(handler(b)) };
+      self.reply(false, r);
+    }
+    return self;
+  }
 }
 
 // An entry link inside the copied range [start, end), moved to `base`.
@@ -1945,7 +2097,23 @@ pub fn hangsFromRoot(a: &Arena, i: u32) -> bool {
   return c == a.root;
 }
 
+pub const ROOT_STYLE: str = "display:flex;flex-direction:column;width:100%;height:100%;box-sizing:border-box";
+pub const ROOT_SIZE: str = "width:100%;height:100%;box-sizing:border-box";
+
+// Sentinels for `kids`: no children at all, and the overlays of the view.
+pub const NOTHING: u32 = 0xfffffffd;
+pub const OVERLAYS: u32 = 0xfffffffc;
+
 pub fn kids(a: &Arena, parent: u32, out: &mut Vec<u32>, stack: &mut Vec<u32>) -> Result<bool, AllocError> {
+  if (parent == NOTHING) return .Ok(true);
+  if (parent == OVERLAYS) {
+    if (a.root == NO_ENTRY) return .Ok(true);
+    for (i: usize = 0; i < a.len(); i++) {
+      k := @cast<u32>(i);
+      if (k != a.root && a.at(k).overlay && hangsFromRoot(a, k)) try out.push(k);
+    }
+    return .Ok(true);
+  }
   base := stack.len();
   c := a.firstChild(parent);
   while (true) {
@@ -2267,6 +2435,22 @@ impl<M> Ui<M> {
     p := self.pool();
     unsafe { (*p).measurer = m; (*p).measuring = true; }
   }
+  // Lays text that is narrower than its one line out again at its box's
+  // width with `w`, so it wraps onto more lines like upstream's.
+  pub fn wrapWith(self: &mut Self, w: Wrapper) {
+    p := self.pool();
+    unsafe { (*p).wrapper = w; (*p).wrapping = true; }
+  }
+  pub fn wrapText(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    p := self.pool();
+    changed := false;
+    unsafe { changed = try (*p).wrapText(tree); }
+    return .Ok(changed);
+  }
+  pub fn wrapOf(self: &Self, id: u32) -> Option<&Wrap> {
+    p := self.poolOf();
+    unsafe { return (*p).wrapOf(id); }
+  }
 
   // The font tree node `id` resolved from its cascade and its parents.
   pub fn font(self: &Self, id: u32) -> Font {
@@ -2580,7 +2764,10 @@ impl<M> Ui<M> {
       }
       try self.release(m.index);
     }
-    for (k := planBase; k < planEnd; k++) {
+    // Last to first, like upstream diff.children: on a first mount the
+    // later siblings take the lower ids.
+    for (k := planEnd; k > planBase;) {
+      k--;
       p := self.plans.asSlice()[k];
       if (p.old == NO_ENTRY) try self.create(tree, p.next);
       else try self.update(tree, p.old, p.next);
@@ -2638,6 +2825,8 @@ impl<M> Ui<M> {
     for (k: usize = 0; k < self.popups.len(); k++) { _ := self.popups.asMutSlice()[k].clear(tree); }
     self.popups.clear();
     self.placed = false;
+    // Text siblings share a line, as upstream's inline formatting does.
+    tree.inlineRuns = true;
     self.tree = tree;
     self.reads.reset();
     self.begin(false);
@@ -2650,6 +2839,7 @@ impl<M> Ui<M> {
     if (self.container == NONE) {
       if (host != NONE) self.container = host;
       else {
+        self.adopted = self.plainRoot();
         id := try self.allocId();
         try applied(tree.create(id, NodeKind.Box));
         try applied(tree.setRoot(id));
@@ -2657,7 +2847,7 @@ impl<M> Ui<M> {
       }
     }
     container := self.container;
-    reconciled := self.reconcile(tree, container, NO_ENTRY, NO_ENTRY);
+    reconciled := self.adopted ? self.adoptRoot(tree) : self.reconcile(tree, container, NO_ENTRY, NO_ENTRY);
     if let .Err(e) = reconciled {
       self.dropPending();
       return .Err(e);
@@ -2679,6 +2869,68 @@ impl<M> Ui<M> {
     ops.swap<Vec<Mark>>(&mut self.marks, &mut self.lastMarks);
     self.renders++;
     return .Ok(self.stats);
+  }
+
+  // Whether the view's root is a box that can be the tree's root.
+  fn plainRoot(self: &Self) -> bool {
+    r := self.next.root;
+    if (r == NO_ENTRY) return false;
+    e := self.next.at(r);
+    return e.shape == Shape.Box && !e.overlay && !e.isChild && !e.wrap && !e.isPort && !e.isRow;
+  }
+
+  // Renders the view's root on the tree's root, like upstream diff: the
+  // root's own attributes and styles, its children last to first, then the
+  // overlays in a host box appended to the root once the view has one.
+  fn adoptRoot(self: &mut Self, tree: &mut Tree) -> Result<bool, Failure> {
+    if (!self.plainRoot()) return .Err(.Mutation(Status.BadMove));
+    r := self.next.root;
+    o := self.last.root;
+    container := self.container;
+    // Upstream's root box fills the window as a column (diff.rootStyle);
+    // the view's own declarations follow and win.
+    {
+      alloc := self.alloc;
+      a := &mut self.next;
+      e := *a.at(r);
+      joined := try allocated<ByteBuf>(ByteBuf.fromStr(alloc, e.classes.len == 0 ? ROOT_STYLE : ROOT_SIZE));
+      own := a.str(e.styles[0]);
+      if (own.len != 0) {
+        try allocated<bool>(joined.push(59));
+        try allocated<bool>(joined.pushStr(own));
+      }
+      span := try allocated<Span>(a.store(joined.asStr()));
+      a.entries.asMutSlice()[@cast<usize>(r)].styles[0] = span;
+    }
+    if (o == NO_ENTRY || self.last.at(o).id != container) {
+      self.next.entries.asMutSlice()[@cast<usize>(r)].id = container;
+      try self.setStrings(r);
+      try applied(tree.setBehavior(container, self.behavior(r)));
+      try restyleEntry(tree, &self.next, r, self.hover, &self.metrics, self.poolOf(), container);
+      if (self.next.at(r).takeFocus) self.focusRequest = container;
+      self.stats.created++;
+      try self.reconcile(tree, container, NOTHING, r);
+    } else {
+      try self.update(tree, o, r);
+    }
+    if (self.overlayHost == NONE) {
+      any := false;
+      for (i: usize = 0; i < self.next.len() && !any; i++) {
+        k := @cast<u32>(i);
+        if (k != r && self.next.at(k).overlay && hangsFromRoot(&self.next, k)) any = true;
+      }
+      if (!any) return .Ok(true);
+      id := try self.allocId();
+      try applied(tree.create(id, NodeKind.Box));
+      rules: InlineStyles = { .base = "position:absolute;top:0px;left:0px;width:0px;height:0px" };
+      entries: [16]Declared = {};
+      cascade := Cascade.make(entries[..]);
+      try applied(tree.applyCss(id, NONE, &mut cascade, &rules, &self.metrics));
+      try applied(tree.append(container, id));
+      self.overlayHost = id;
+    }
+    overlays := self.overlayHost;
+    return self.reconcile(tree, overlays, OVERLAYS, OVERLAYS);
   }
 
   // Child components ------------------------------------------------------------
@@ -2844,7 +3096,14 @@ impl<M> Ui<M> {
     if (ev.path.len != 0 && match rt.journal() { .Some(_) => true, .None => false }) {
       try delivered<bool>(rt.cause(ev.kind == EventKind.CloseRequest ? "close" : eventName(ev.kind), ev.path[ev.path.len - 1]));
     }
-    walk := Propagation.over(ev.kind, ev.path);
+    // Events inside an overlay do not reach the view's root behind it.
+    path := ev.path;
+    if (self.adopted && self.overlayHost != NONE) {
+      for (k: usize = 0; k < path.len; k++) {
+        if (path[k] == self.overlayHost) { path = path[k..]; break; }
+      }
+    }
+    walk := Propagation.over(ev.kind, path);
     w: Walk = {};
     while (!w.stop) {
       step := match walk.next() { .Some(s) => s, .None => { break; } };

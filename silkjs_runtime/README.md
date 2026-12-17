@@ -517,20 +517,16 @@ entry beforehand. Snapshot serialization and signed Mach-O packaging are unavail
 
 ### Runtime internationalization
 
-The native runtime installs a separate lazy `Intl` namespace in each VM context.
-On Linux, the first locale-sensitive operation tries the versioned ICU4C
-libraries `libicui18n.so.80` down through `.70` using their corresponding
-versioned C symbols. The provider requires a complete compatible symbol set.
-It closes the library with the host. No ICU headers or link flags are needed.
-
-Set `SILKJS_NO_ICU=1` to exercise the built-in path. Hosts without environment
-access, hosts without ICU and other platforms use that path automatically.
-The built-in CLDR data covers decimal formatting, calendar patterns, plural
-rules and segmentation. Its extra display names, time-zone offsets, list
-patterns and relative-time vocabulary cover fewer locales than ICU. In
-particular, built-in named zone offsets do not track historical daylight
-saving changes. The runtime's `supportedValuesOf` lists, part splitting and
-duration options are subsets of ECMA-402.
+Every runtime uses the engine's ECMA-402 implementation, as the original
+runtime does. The bootstrap installs [the Intl prelude](../silkjs/prelude/intl/)
+with its CLDR tables, so `Intl` and the locale methods of `Number`, `BigInt`,
+`Date`, `String`, `Array` and typed arrays share one set of formatters. No ICU
+library is loaded. Each `vm` context gets its own `Intl` namespace object over
+the same constructors. Temporal's `toLocaleString` methods format through the
+same `Intl.DateTimeFormat` when Temporal loads on first use.
 
 Run `NODE=/path/to/node sh intl_tests.sh .vel-cache/out/silkjs-native` with
-Node 24 to compare both paths against the upstream 48-report test in UTC.
+Node 24 to compare the upstream 48-report test in UTC. The script compares
+only the class of thrown errors and treats U+2009 as a space, because the
+engine's messages and its date range separator follow the original SilkJS
+engine rather than ICU.

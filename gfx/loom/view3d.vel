@@ -1,0 +1,803 @@
+// The declarative scene vocabulary from gfx/modules/loom/src/view3d.silk.
+// A component describes its scene with `View3d<M>` and attaches typed
+// messages to nodes. The same function runs again to deliver an event:
+// in a dispatch pass a handler fires only on the target node, so no
+// closure outlives the call that built it.
+//
+// Nodes are created before their parent, as in Silk. A pass stages them
+// and `buildScene3d` writes them into the arena parent first. Fragments
+// dissolve into their parent and never reach the arena.
+import modules { gfx, fonts }
+import engine
+import scene { NO_NODE3D, EVENT3D_CLICK, EVENT3D_POINTER_DOWN, EVENT3D_POINTER_UP, EVENT3D_POINTER_ENTER,
+  EVENT3D_POINTER_LEAVE, EVENT3D_POINTER_MOVE, EVENT3D_SVG_HIT, SceneError, Node3dTag, Node3dRecord,
+  InstancesSpec, Scene3dArena, PoolRange, CustomMeshHandle }
+import pointer { Pointer3dEvent }
+import surface_specs { Text2dSpec, SvgSpec, Svg3dSpec }
+import vector_path { VectorPathSpec }
+import ui_host_bridge { HostedUiFactory, HostedRequest }
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.math.single as math
+
+pub struct SvgHitEvent {
+  pub nodeKey: u64, pub surfaceX: f32, pub surfaceY: f32, pub uvX: f32, pub uvY: f32,
+  pub hit: bool, pub svgNode: usize, pub pointer: Pointer3dEvent,
+}
+
+impl SvgHitEvent {
+  pub fn empty() -> Self {
+    e: Self = {};
+    return e;
+  }
+}
+
+pub fn emptyPointer3dEvent() -> Pointer3dEvent {
+  e: Pointer3dEvent = {};
+  return e;
+}
+
+// Column-major rotation in the Silk order. Scale applies first.
+pub fn mat4FromTrs(pos: gfx.Vec3, eulerRad: gfx.Vec3, scale: gfx.Vec3) -> gfx.Mat4 {
+  cx := math.cos(eulerRad.x);
+  sx := math.sin(eulerRad.x);
+  cy := math.cos(eulerRad.y);
+  sy := math.sin(eulerRad.y);
+  cz := math.cos(eulerRad.z);
+  sz := math.sin(eulerRad.z);
+  m := gfx.mat4Identity();
+  m.v[0] = (cy*cz+sy*sx*sz)*scale.x;
+  m.v[1] = cx*sz*scale.x;
+  m.v[2] = (-sy*cz+cy*sx*sz)*scale.x;
+  m.v[4] = (-cy*sz+sy*sx*cz)*scale.y;
+  m.v[5] = cx*cz*scale.y;
+  m.v[6] = (sy*sz+cy*sx*cz)*scale.y;
+  m.v[8] = sy*cx*scale.z;
+  m.v[9] = -sx*scale.z;
+  m.v[10] = cy*cx*scale.z;
+  m.v[12] = pos.x;
+  m.v[13] = pos.y;
+  m.v[14] = pos.z;
+  return m;
+}
+
+// Extruded text. `legacy` uses the host font through the engine's simple
+// text path. `shapedDefaults` wraps, reorders and applies variation axes.
+pub struct Text3dSpec<'a> {
+  pub shaped: bool, pub family: str<'a>, pub fontSizePx: f32, pub maxWidthPx: f32, pub rtl: bool,
+  pub weight: f32, pub depth: f32, pub bevelSize: f32, pub bevelSegments: u32, pub extrudeScale: f32,
+  pub variations: &'a [fonts.Variation],
+  pub doubleSided: bool, pub castShadows: bool, pub transparent: bool,
+}
+
+impl<'a> Text3dSpec<'a> {
+  pub fn legacy() -> Self {
+    s: Self = { .weight = 400, .depth = 0.24, .bevelSize = 0.02, .bevelSegments = 2, .extrudeScale = 0.025,
+      .fontSizePx = 48, .castShadows = true };
+    return s;
+  }
+  pub fn shapedDefaults(family: str<'a>, fontSizePx: f32) -> Self {
+    s := Text3dSpec.legacy();
+    s.shaped = true;
+    s.family = family;
+    s.fontSizePx = fontSizePx;
+    return s;
+  }
+  pub fn withWeight(self: Self, weight: f32) -> Self { r := self; r.weight = weight; return r; }
+  pub fn withDepth(self: Self, depth: f32) -> Self { r := self; r.depth = depth; return r; }
+  pub fn withBevel(self: Self, bevelSize: f32, segments: u32) -> Self {
+    r := self;
+    r.bevelSize = bevelSize;
+    r.bevelSegments = segments;
+    return r;
+  }
+  pub fn withMaxWidthPx(self: Self, maxWidthPx: f32) -> Self { r := self; r.maxWidthPx = maxWidthPx; return r; }
+  pub fn withRtl(self: Self, rtl: bool) -> Self { r := self; r.rtl = rtl; return r; }
+  pub fn withExtrudeScale(self: Self, scale: f32) -> Self { r := self; r.extrudeScale = scale; return r; }
+  pub fn withVariations(self: Self, axes: &'a [fonts.Variation]) -> Self {
+    r := self;
+    r.variations = axes;
+    return r;
+  }
+  pub fn withFlags(self: Self, doubleSided: bool, castShadows: bool, transparent: bool) -> Self {
+    r := self;
+    r.doubleSided = doubleSided;
+    r.castShadows = castShadows;
+    r.transparent = transparent;
+    return r;
+  }
+}
+
+// Text taken from a laid-out UI. The outlines carry their own glyph
+// boundaries, so the mesh survives a change of the canvas font.
+pub const NO_VARIATIONS: [0]fonts.Variation = {};
+
+pub struct UiText3dSpec<'a> {
+  pub outlines: Option<&'a engine.ShapedTextOutlineResult>, pub wire: &'a [u8], pub width: u32, pub height: u32,
+  pub depth: f32, pub bevelSize: f32, pub bevelSegments: u32, pub scale: f32, pub timeSec: f64,
+  pub doubleSided: bool, pub castShadows: bool, pub transparent: bool,
+  pub hosted: Option<HostedUiFactory>,
+  // CSS family list for hosted text. Empty means sans-serif.
+  pub fontFamily: str<'a>,
+}
+
+impl<'a> UiText3dSpec<'a> {
+  pub fn withFontFamily(self: Self, family: str<'a>) -> Self { r := self; r.fontFamily = family; return r; }
+  // Extruded text of a live Loom component laid out at `width` by
+  // `height`. The host mounts it like a hosted plane and rebuilds the
+  // mesh from the root's text on every pass that shows the keyed node.
+  pub fn loom(width: u32, height: u32, hosted: HostedUiFactory) -> Self {
+    s: Self = { .outlines = .None, .width = width, .height = height, .depth = 0.24, .bevelSize = 0.02,
+      .bevelSegments = 2, .scale = 0.025, .castShadows = true, .hosted = .Some(hosted) };
+    return s;
+  }
+  pub fn fromOutlines(outlines: &'a engine.ShapedTextOutlineResult) -> Self {
+    s: Self = { .outlines = .Some(outlines), .depth = 0.24, .bevelSize = 0.02, .bevelSegments = 2, .scale = 0.025,
+      .castShadows = true, .hosted = .None };
+    return s;
+  }
+  // Extrudes the first text run of a Silk UI wire document, shaped with
+  // its font size and family and wrapped to the document width.
+  pub fn fromWire(bytes: &'a [u8], width: u32, height: u32) -> Self {
+    s: Self = { .outlines = .None, .wire = bytes, .width = width, .height = height, .depth = 0.24, .bevelSize = 0.02,
+      .bevelSegments = 2, .scale = 0.025, .castShadows = true, .hosted = .None };
+    return s;
+  }
+  pub fn withExtrude(self: Self, depth: f32, bevelSize: f32, bevelSegments: u32, scale: f32) -> Self {
+    r := self;
+    r.depth = depth;
+    r.bevelSize = bevelSize;
+    r.bevelSegments = bevelSegments;
+    r.scale = scale;
+    return r;
+  }
+  pub fn withTimeSec(self: Self, timeSec: f64) -> Self { r := self; r.timeSec = timeSec; return r; }
+  pub fn withFlags(self: Self, doubleSided: bool, castShadows: bool, transparent: bool) -> Self {
+    r := self;
+    r.doubleSided = doubleSided;
+    r.castShadows = castShadows;
+    r.transparent = transparent;
+    return r;
+  }
+}
+
+// A painted UI surface. Pixels are packed 0xRRGGBBAA like the SilkUI
+// software renderer. A nonzero generation that did not change lets the
+// host skip the upload.
+pub struct UiPlaneSpec<'a> {
+  pub pixels: &'a [u32], pub width: u32, pub height: u32, pub widthWorld: f32, pub heightWorld: f32,
+  pub generation: u64, pub opacity: f32, pub doubleSided: bool, pub focused: bool, pub wire: &'a [u8],
+  pub hosted: Option<HostedUiFactory>,
+}
+
+impl<'a> UiPlaneSpec<'a> {
+  pub fn fromSurface(pixels: &'a [u32], width: u32, height: u32, widthWorld: f32, heightWorld: f32,
+      generation: u64) -> Self {
+    s: Self = { .pixels = pixels, .width = width, .height = height, .widthWorld = widthWorld,
+      .heightWorld = heightWorld, .generation = generation, .opacity = 1, .doubleSided = true };
+    return s;
+  }
+  // A Silk UI wire document painted onto the plane.
+  pub fn fromWire(bytes: &'a [u8], width: u32, height: u32, widthWorld: f32, heightWorld: f32) -> Self {
+    s: Self = { .wire = bytes, .width = width, .height = height, .widthWorld = widthWorld,
+      .heightWorld = heightWorld, .opacity = 1, .doubleSided = true };
+    return s;
+  }
+  // A live Loom component painted onto the plane. The host mounts it on
+  // the first pass that shows the keyed plane and keeps it until the
+  // plane disappears or the component type changes.
+  pub fn loom(width: u32, height: u32, widthWorld: f32, heightWorld: f32, hosted: HostedUiFactory) -> Self {
+    s: Self = { .width = width, .height = height, .widthWorld = widthWorld, .heightWorld = heightWorld,
+      .opacity = 1, .doubleSided = true, .hosted = .Some(hosted) };
+    return s;
+  }
+  pub fn withOpacity(self: Self, opacity: f32) -> Self { r := self; r.opacity = opacity; return r; }
+  pub fn withDoubleSided(self: Self, doubleSided: bool) -> Self { r := self; r.doubleSided = doubleSided; return r; }
+  pub fn withFocused(self: Self, focused: bool) -> Self { r := self; r.focused = focused; return r; }
+}
+
+pub struct UiOverlaySpec<'a> {
+  pub pixels: &'a [u32], pub width: u32, pub height: u32, pub generation: u64, pub focused: bool,
+  pub wire: &'a [u8], pub hosted: Option<HostedUiFactory>,
+}
+
+impl<'a> UiOverlaySpec<'a> {
+  // A live Loom component painted over the scene at `width` by `height`.
+  pub fn loom(width: u32, height: u32, hosted: HostedUiFactory) -> Self {
+    s: Self = { .width = width, .height = height, .hosted = .Some(hosted) };
+    return s;
+  }
+  pub fn fromSurface(pixels: &'a [u32], width: u32, height: u32, generation: u64) -> Self {
+    s: Self = { .pixels = pixels, .width = width, .height = height, .generation = generation, .hosted = .None };
+    return s;
+  }
+  // A Silk UI wire document painted over the scene. Canvas nodes stay
+  // transparent so a viewport3d child shows through.
+  pub fn fromWire(bytes: &'a [u8], width: u32, height: u32) -> Self {
+    s: Self = { .wire = bytes, .width = width, .height = height, .hosted = .None };
+    return s;
+  }
+  pub fn withFocused(self: Self, focused: bool) -> Self { r := self; r.focused = focused; return r; }
+}
+
+pub struct PostFxConfig {
+  pub flags: u32, pub bloomIntensity: f32, pub focusDistance: f32, pub dofBlur: f32, pub exposure: f32,
+}
+
+impl PostFxConfig {
+  pub fn defaults() -> Self {
+    c: Self = { 0,0,4,0,1 };
+    return c;
+  }
+  fn flag(self: Self, bit: u32, on: bool) -> Self {
+    r := self;
+    r.flags = on ? (r.flags | bit) : (r.flags & ~bit);
+    return r;
+  }
+  pub fn withBloom(self: Self, enabled: bool, intensity: f32) -> Self {
+    r := self.flag(engine.FLAG_BLOOM,enabled);
+    r.bloomIntensity = intensity;
+    return r;
+  }
+  pub fn withAgx(self: Self, enabled: bool) -> Self { return self.flag(engine.FLAG_AGX,enabled); }
+  pub fn withShadows(self: Self, enabled: bool) -> Self { return self.flag(engine.FLAG_SHADOWS,enabled); }
+  pub fn withExposure(self: Self, exposure: f32) -> Self { r := self; r.exposure = exposure; return r; }
+  pub fn withGtao(self: Self, enabled: bool) -> Self { return self.flag(engine.FLAG_GTAO,enabled); }
+  pub fn withDof(self: Self, enabled: bool, focusDistance: f32, blur: f32) -> Self {
+    r := self.flag(engine.FLAG_DOF,enabled);
+    r.focusDistance = focusDistance;
+    r.dofBlur = blur;
+    return r;
+  }
+  pub fn withSmaa(self: Self, enabled: bool) -> Self { return self.flag(engine.FLAG_SMAA,enabled); }
+  pub fn withClusteredLights(self: Self, enabled: bool) -> Self { return self.flag(engine.FLAG_CLUSTERED,enabled); }
+}
+
+// Generic methods are checked where they are instantiated, so the
+// helpers they call stay public. Treat this record as internal.
+pub struct Staged {
+  pub record: Node3dRecord, pub pos: gfx.Vec3, pub rot: gfx.Vec3, pub scale: gfx.Vec3, pub trs: bool,
+  pub parent: u32, pub firstChild: u32, pub lastChild: u32, pub nextSibling: u32, pub placed: u32,
+}
+
+// Storage for one build or dispatch pass. The host keeps it between
+// passes so that a rebuild allocates nothing once warm. After a build,
+// `stagedOf` maps an arena node back to its creation order, which is the
+// identity a dispatch pass targets.
+pub owned struct ViewPass {
+  pub staged: Vec<Staged>, order: Vec<u32>, stack: Vec<u32>, pub scratch: Vec<f32>,
+  pub error: Option<SceneError>, pub hosted: Vec<HostedRequest>,
+}
+
+impl ViewPass {
+  pub fn make(a: AllocRef) -> Self {
+    p: Self = { Vec<Staged>.new(a),Vec<u32>.new(a),Vec<u32>.new(a),Vec<f32>.new(a),.None,Vec<HostedRequest>.new(a) };
+    return p;
+  }
+  pub fn reset(self: &mut Self) {
+    self.staged.clear();
+    self.hosted.clear();
+    self.error = .None;
+  }
+  pub fn fail(self: &mut Self, e: SceneError) {
+    if let .None = self.error { self.error = .Some(e); }
+  }
+  pub fn alloc(self: &mut Self, r: Node3dRecord) -> u32 {
+    if (self.staged.len() >= NO_NODE3D) { self.fail(.Capacity); return NO_NODE3D; }
+    item: Staged = { r,gfx.Vec3.zero(),gfx.Vec3.zero(),gfx.Vec3.one(),false,
+      NO_NODE3D,NO_NODE3D,NO_NODE3D,NO_NODE3D,NO_NODE3D };
+    id := @cast<u32>(self.staged.len());
+    if let .Err(_) = self.staged.push(item) { self.fail(.Allocation); return NO_NODE3D; }
+    return id;
+  }
+  pub fn len(self: &Self) -> usize { return self.staged.len(); }
+  // The arena index a staged node was written to by the last flush.
+  pub fn placedOf(self: &Self, staged: u32) -> u32 {
+    if (staged >= self.staged.len()) return NO_NODE3D;
+    return self.staged.asSlice()[staged].placed;
+  }
+  // The staged identity of an arena node from the last build.
+  pub fn stagedOf(self: &Self, arenaIndex: u32) -> u32 {
+    if (arenaIndex >= self.order.len()) return NO_NODE3D;
+    return self.order.asSlice()[arenaIndex];
+  }
+  pub fn appendChild(self: &mut Self, parent: u32, child: u32) {
+    if (parent == NO_NODE3D || child == NO_NODE3D || parent == child) return;
+    if (parent >= self.staged.len() || child >= self.staged.len()) { self.fail(.Parent); return; }
+    nodes := self.staged.asMutSlice();
+    // A node belongs to one parent. A second attachment would form a
+    // shared subtree, which the arena cannot represent.
+    if (nodes[child].parent != NO_NODE3D) { self.fail(.Parent); return; }
+    nodes[child].parent = parent;
+    last := nodes[parent].lastChild;
+    if (last == NO_NODE3D) nodes[parent].firstChild = child;
+    else nodes[last].nextSibling = child;
+    nodes[parent].lastChild = child;
+  }
+
+  // Depth first, parents before children, siblings in order. Fragments
+  // hand their children to the nearest real ancestor.
+  pub fn flush(self: &mut Self, arena: &mut Scene3dArena, root: u32) -> Result<u32,SceneError> {
+    if let .Some(e) = self.error { return .Err(e); }
+    if (root == NO_NODE3D || root >= self.staged.len()) return .Err(.Parent);
+    self.order.clear();
+    self.stack.clear();
+    if let .Err(_) = self.stack.push(root) { return .Err(.Allocation); }
+    first := true;
+    while (self.stack.len() > 0) {
+      id := match self.stack.pop() { .Some(v) => v, .None => { break; } };
+      node := self.staged.asSlice()[id];
+      target := NO_NODE3D;
+      if (!first) {
+        p := node.parent;
+        while (p != NO_NODE3D && self.staged.asSlice()[p].placed == NO_NODE3D) p = self.staged.asSlice()[p].parent;
+        if (p == NO_NODE3D) return .Err(.Parent);
+        target = self.staged.asSlice()[p].placed;
+      }
+      if (first || node.record.tag != .Fragment) {
+        r := node.record;
+        if (node.trs) r.model = mat4FromTrs(node.pos,node.rot,node.scale);
+        placed := try arena.append(target,r);
+        self.staged.asMutSlice()[id].placed = placed;
+        while (self.order.len() <= placed) {
+          if let .Err(_) = self.order.push(NO_NODE3D) { return .Err(.Allocation); }
+        }
+        self.order.asMutSlice()[placed] = id;
+      }
+      first = false;
+      // Push children reversed so the first child is visited first.
+      begin := self.stack.len();
+      c := node.firstChild;
+      while (c != NO_NODE3D) {
+        if let .Err(_) = self.stack.push(c) { return .Err(.Allocation); }
+        c = self.staged.asSlice()[c].nextSibling;
+      }
+      items := self.stack.asMutSlice();
+      end := items.len;
+      while (begin+1 < end) {
+        t := items[begin];
+        items[begin] = items[end-1];
+        items[end-1] = t;
+        begin++;
+        end--;
+      }
+    }
+    return .Ok(self.staged.asSlice()[root].placed);
+  }
+}
+
+pub struct View3d<M> {
+  pub arena: *Scene3dArena, pub pass: *ViewPass, pub passId: u64,
+  pub dispatching: bool, pub target: u32, pub kind: u32,
+  pub event: Pointer3dEvent, pub svgEvent: SvgHitEvent, pub out: *Vec<M>,
+}
+
+// A handle to one node of the current pass. It is consumed by the
+// modifiers and by `children`.
+pub struct Node3d<M> { pub view: View3d<M>, pub index: u32 }
+
+impl<M> View3d<M> {
+  pub fn makeRender(arena: &mut Scene3dArena, pass: &mut ViewPass, passId: u64) -> Self {
+    v: Self = { .arena = arena, .pass = pass, .passId = passId, .target = NO_NODE3D, .out = nullptr };
+    return v;
+  }
+  pub fn makeDispatch(arena: &mut Scene3dArena, pass: &mut ViewPass, passId: u64, target: u32, kind: u32,
+      event: Pointer3dEvent, out: &mut Vec<M>) -> Self {
+    v: Self = { .arena = arena, .pass = pass, .passId = passId, .dispatching = true, .target = target,
+      .kind = kind, .event = event, .out = out };
+    return v;
+  }
+  pub fn makeDispatchSvg(arena: &mut Scene3dArena, pass: &mut ViewPass, passId: u64, target: u32,
+      event: SvgHitEvent, out: &mut Vec<M>) -> Self {
+    v: Self = { .arena = arena, .pass = pass, .passId = passId, .dispatching = true, .target = target,
+      .kind = EVENT3D_SVG_HIT, .event = event.pointer, .svgEvent = event, .out = out };
+    return v;
+  }
+
+  pub fn wrap(self: &Self, r: Node3dRecord) -> Node3d<M> {
+    n: Node3d<M> = { *self,unsafe { (*self.pass).alloc(r) } };
+    return n;
+  }
+  pub fn failed(self: &Self, e: SceneError) -> Node3d<M> {
+    unsafe { (*self.pass).fail(e); }
+    return self.wrap(Node3dRecord.make(.Fragment));
+  }
+  pub fn made(self: &Self, r: Result<Node3dRecord,SceneError>) -> Node3d<M> {
+    return match r { .Ok(v) => self.wrap(v), .Err(e) => self.failed(e) };
+  }
+
+  pub fn scene(self: &Self, mood: u32) -> Node3d<M> {
+    r := Node3dRecord.make(.Scene);
+    r.mood = mood;
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  pub fn group(self: &Self) -> Node3d<M> {
+    r := Node3dRecord.make(.Group);
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  pub fn mesh(self: &Self, geometry: gfx.PrimitiveKind) -> Node3d<M> {
+    r := Node3dRecord.make(.Mesh);
+    r.geometry = geometry;
+    return self.wrap(r);
+  }
+  // Silk `customMesh`: a caller-owned indexed mesh, pickable by its bounds.
+  pub fn customMesh(self: &Self, mesh: CustomMeshHandle) -> Node3d<M> {
+    r := Node3dRecord.make(.Mesh);
+    r.customMesh = mesh.mesh;
+    r.customGeneration = mesh.generation;
+    return self.wrap(r);
+  }
+  pub fn sphere(self: &Self) -> Node3d<M> { return self.mesh(.Sphere); }
+  pub fn box(self: &Self) -> Node3d<M> { return self.mesh(.Box); }
+  pub fn plane(self: &Self) -> Node3d<M> { return self.mesh(.Plane); }
+  pub fn torus(self: &Self) -> Node3d<M> { return self.mesh(.Torus); }
+  pub fn cylinder(self: &Self) -> Node3d<M> { return self.mesh(.Cylinder); }
+  pub fn cone(self: &Self) -> Node3d<M> { return self.mesh(.Cone); }
+
+  pub fn instances(self: &Self, spec: InstancesSpec) -> Node3d<M> {
+    return self.made(unsafe { (*self.arena).instances(spec) });
+  }
+  // The writer fills 16 floats per instance in zeroed, reused storage.
+  pub fn instancesWithWriter(self: &Self, spec: InstancesSpec, writer: fn(&mut [f32])) -> Node3d<M> {
+    if (spec.count > engine.MAX_SCENE_MESHES) return self.failed(.Capacity);
+    unsafe {
+      scratch := &mut (*self.pass).scratch;
+      scratch.clear();
+      if let .Err(_) = scratch.pushRepeated(0,spec.count*16) { return self.failed(.Allocation); }
+      writer(scratch.asMutSlice());
+      return self.made((*self.arena).instances(spec.withTransforms(scratch.asSlice())));
+    }
+  }
+
+  pub fn text3d(self: &Self, text: str, spec: Text3dSpec) -> Node3d<M> {
+    unsafe {
+      arena := &mut *self.arena;
+      r := Node3dRecord.make(.Text3d);
+      if (spec.shaped) {
+        options: engine.ShapedTextOptions = { text,spec.family,spec.fontSizePx,spec.maxWidthPx,spec.rtl,
+          spec.weight,spec.variations };
+        r = match arena.shapedText(&options) { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+      } else {
+        r.data = match arena.pushBytes(text) { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+      }
+      r.weight = spec.weight > 0 ? spec.weight : 400;
+      r.extrude = { spec.depth,spec.bevelSize,spec.bevelSegments,0.25,spec.extrudeScale };
+      r.castShadows = spec.castShadows;
+      r.doubleSided = spec.doubleSided;
+      return self.wrap(r);
+    }
+  }
+  pub fn uiText3d(self: &Self, spec: UiText3dSpec) -> Node3d<M> {
+    if let .Some(f) = spec.hosted {
+      // The host replaces the text after mounting and laying out the root.
+      r := Node3dRecord.make(.Text3d);
+      r.extrude = { spec.depth,spec.bevelSize,spec.bevelSegments,0.25,spec.scale };
+      r.castShadows = spec.castShadows;
+      r.doubleSided = spec.doubleSided;
+      r.active = false;
+      node := self.wrap(r);
+      req: HostedRequest = { node.index,f,spec.width,spec.height,true,spec.fontFamily.len > 0 ? spec.fontFamily : "sans-serif" };
+      unsafe { if let .Err(_) = (*self.pass).hosted.push(req) { (*self.pass).fail(.Allocation); } }
+      return node;
+    }
+    made := match spec.outlines {
+      .Some(o) => unsafe { (*self.arena).uiText3d(o) },
+      .None => unsafe { (*self.arena).uiWireText(spec.wire,spec.width,NO_VARIATIONS[..]) },
+    };
+    r := match made { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+    r.extrude = { spec.depth,spec.bevelSize,spec.bevelSegments,0.25,spec.scale };
+    r.castShadows = spec.castShadows;
+    r.doubleSided = spec.doubleSided;
+    return self.wrap(r);
+  }
+  pub fn text2d(self: &Self, text: str, spec: Text2dSpec) -> Node3d<M> {
+    return self.made(unsafe { (*self.arena).text2d(text,spec) });
+  }
+  pub fn svg(self: &Self, markup: str, spec: SvgSpec) -> Node3d<M> {
+    return self.made(unsafe { (*self.arena).svg(markup,spec) });
+  }
+  pub fn svg3d(self: &Self, markup: str, spec: Svg3dSpec) -> Node3d<M> {
+    return self.made(unsafe { (*self.arena).svg3d(markup,spec) });
+  }
+  pub fn vectorPath(self: &Self, spec: VectorPathSpec) -> Node3d<M> {
+    return self.made(unsafe { (*self.arena).vectorPath(spec) });
+  }
+  pub fn uiOverlay(self: &Self, spec: UiOverlaySpec) -> Node3d<M> {
+    if (spec.wire.len > 0) {
+      o := SvgSpec.overlayDefaults(spec.width,spec.height);
+      r := match unsafe { (*self.arena).uiWire(spec.wire,o) } { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+      r.pickable = false;
+      return self.wrap(r);
+    }
+    r := Node3dRecord.make(.UiOverlay);
+    r.overlay = true;
+    r.pickable = false;
+    r.surfWidth = spec.width;
+    r.surfHeight = spec.height;
+    if let .Some(f) = spec.hosted {
+      // The host fills the image after mounting and painting the root. A
+      // hosted overlay takes pointer input like a hosted plane.
+      r.pickable = true;
+      node := self.wrap(r);
+      req: HostedRequest = { node.index,f,spec.width,spec.height,false,"" };
+      unsafe { if let .Err(_) = (*self.pass).hosted.push(req) { (*self.pass).fail(.Allocation); } }
+      return node;
+    }
+    r.instanceGeneration = spec.generation;
+    r.image = match unsafe { (*self.arena).pushPixels(spec.pixels) } { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+    return self.wrap(r);
+  }
+  pub fn uiPlane(self: &Self, spec: UiPlaneSpec) -> Node3d<M> {
+    if (spec.wire.len > 0) {
+      p := SvgSpec.plane(spec.width,spec.height,spec.widthWorld,spec.heightWorld).withOpacity(spec.opacity)
+        .withDoubleSided(spec.doubleSided);
+      return self.made(unsafe { (*self.arena).uiWire(spec.wire,p) });
+    }
+    r := Node3dRecord.make(.UiPlane);
+    if let .Some(f) = spec.hosted {
+      // The host fills the image after mounting and painting the root.
+      r.surfWidth = spec.width;
+      r.surfHeight = spec.height;
+      r.widthWorld = spec.widthWorld;
+      r.heightWorld = spec.heightWorld;
+      r.opacity = spec.opacity;
+      r.doubleSided = spec.doubleSided;
+      node := self.wrap(r);
+      req: HostedRequest = { node.index,f,spec.width,spec.height,false,"" };
+      unsafe { if let .Err(_) = (*self.pass).hosted.push(req) { (*self.pass).fail(.Allocation); } }
+      return node;
+    }
+    r.surfWidth = spec.width;
+    r.surfHeight = spec.height;
+    r.widthWorld = spec.widthWorld;
+    r.heightWorld = spec.heightWorld;
+    r.opacity = spec.opacity;
+    r.doubleSided = spec.doubleSided;
+    r.instanceGeneration = spec.generation;
+    r.image = match unsafe { (*self.arena).pushPixels(spec.pixels) } { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+    return self.wrap(r);
+  }
+  // Marks where another canvas composites this scene. The host presents
+  // through its own shared frame, so the node carries only the flag.
+  pub fn viewport3d(self: &Self, canvasSurfaceId: u32, active: bool) -> Node3d<M> {
+    r := Node3dRecord.make(.Viewport3d);
+    r.active = active;
+    r.pickable = false;
+    r.mood = canvasSurfaceId;
+    return self.wrap(r);
+  }
+  pub fn prismOrb(self: &Self, enabled: bool) -> Node3d<M> {
+    r := Node3dRecord.make(.PrismOrb);
+    r.active = enabled;
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  // An empty source selects the shared orb graph for the scene mood.
+  pub fn shaderGraph(self: &Self, wgsl: str) -> Node3d<M> {
+    r := Node3dRecord.make(.ShaderGraph);
+    r.pickable = false;
+    r.data = match unsafe { (*self.arena).pushBytes(wgsl) } { .Ok(v) => v, .Err(e) => { return self.failed(e); } };
+    return self.wrap(r);
+  }
+  pub fn camera(self: &Self, cam: gfx.Camera3D) -> Node3d<M> {
+    r := Node3dRecord.make(.Camera);
+    r.camera = cam;
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  pub fn directionalLight(self: &Self, direction: gfx.Vec3, color: gfx.Vec3, intensity: f32) -> Node3d<M> {
+    r := Node3dRecord.make(.DirectionalLight);
+    r.light.positionRange = gfx.Vec4.new(direction.x,direction.y,direction.z,0);
+    r.light.colorIntensity = gfx.Vec4.new(color.x,color.y,color.z,intensity);
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  pub fn defaultSun(self: &Self) -> Node3d<M> {
+    r := Node3dRecord.make(.DirectionalLight);
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  pub fn pointLight(self: &Self, light: engine.PointLight) -> Node3d<M> {
+    r := Node3dRecord.make(.PointLight);
+    r.light = light;
+    r.pickable = false;
+    return self.wrap(r);
+  }
+  pub fn postFx(self: &Self, config: PostFxConfig) -> Node3d<M> {
+    r := Node3dRecord.make(.PostFx);
+    r.flags = config.flags;
+    r.bloomIntensity = config.bloomIntensity;
+    r.focusDistance = config.focusDistance;
+    r.dofBlur = config.dofBlur;
+    r.pickable = false;
+    return self.wrap(r);
+  }
+
+  pub fn none(self: &Self) -> Node3d<M> { return self.wrap(Node3dRecord.make(.Fragment)); }
+  pub fn fragment(self: &Self, nodes: &[Node3d<M>]) -> Node3d<M> { return self.none().children(nodes); }
+  pub fn when(self: &Self, condition: bool, build: fn() -> Node3d<M>) -> Node3d<M> {
+    if (condition) return build();
+    return self.none();
+  }
+  pub fn each<T>(self: &Self, items: &[T], build: fn(&T) -> Node3d<M>) -> Node3d<M> {
+    frag := self.none();
+    for (i: usize = 0; i < items.len; i++) {
+      child := build(&items[i]);
+      if (child.view.passId != self.passId) { unsafe { (*self.pass).fail(.Parent); } continue; }
+      unsafe { (*self.pass).appendChild(frag.index,child.index); }
+    }
+    return frag;
+  }
+  pub fn enumerate<T>(self: &Self, items: &[T], build: fn(usize,&T) -> Node3d<M>) -> Node3d<M> {
+    frag := self.none();
+    for (i: usize = 0; i < items.len; i++) {
+      child := build(i,&items[i]);
+      if (child.view.passId != self.passId) { unsafe { (*self.pass).fail(.Parent); } continue; }
+      unsafe { (*self.pass).appendChild(frag.index,child.index); }
+    }
+    return frag;
+  }
+}
+
+impl<M> Node3d<M> {
+  pub fn staged(self: &Self) -> *Staged {
+    unsafe {
+      pass := &mut *self.view.pass;
+      if (self.index >= pass.staged.len()) return nullptr;
+      return &mut pass.staged.asMutSlice()[self.index];
+    }
+  }
+  pub fn key(self: Self, key: u64) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.key = key; (*s).record.hasKey = true; }
+    return self;
+  }
+  pub fn position(self: Self, pos: gfx.Vec3) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).pos = pos; (*s).trs = true; }
+    return self;
+  }
+  pub fn rotation(self: Self, eulerRad: gfx.Vec3) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).rot = eulerRad; (*s).trs = true; }
+    return self;
+  }
+  pub fn scale(self: Self, scale: gfx.Vec3) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).scale = scale; (*s).trs = true; }
+    return self;
+  }
+  pub fn uniformScale(self: Self, s: f32) -> Self { return self.scale(gfx.Vec3.splat(s)); }
+  pub fn matrix(self: Self, mat: gfx.Mat4) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.model = mat; (*s).trs = false; }
+    return self;
+  }
+  // The node transform stays separate from the material's own matrix.
+  pub fn material(self: Self, mat: engine.PackedInstance) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.material = mat; }
+    return self;
+  }
+  pub fn color(self: Self, rgba: gfx.Vec4) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.material.baseColor = rgba; }
+    return self;
+  }
+  pub fn unlit(self: Self, isUnlit: bool) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.material.attenuationFlags.w = isUnlit ? 1 : 0; }
+    return self;
+  }
+  pub fn pickable(self: Self, enabled: bool) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.pickable = enabled; }
+    return self;
+  }
+  pub fn castShadows(self: Self, enabled: bool) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.castShadows = enabled; }
+    return self;
+  }
+  pub fn active(self: Self, enabled: bool) -> Self {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.active = enabled; }
+    return self;
+  }
+  // Vel has no inline slice literal. Chain `add` for a short child list.
+  pub fn add(self: Self, child: Node3d<M>) -> Self {
+    unsafe {
+      if (child.view.passId != self.view.passId) (*self.view.pass).fail(.Parent);
+      else (*self.view.pass).appendChild(self.index,child.index);
+    }
+    return self;
+  }
+  pub fn children(self: Self, nodes: &[Node3d<M>]) -> Self {
+    for (i: usize = 0; i < nodes.len; i++) {
+      unsafe {
+        if (nodes[i].view.passId != self.view.passId) { (*self.view.pass).fail(.Parent); continue; }
+        (*self.view.pass).appendChild(self.index,nodes[i].index);
+      }
+    }
+    return self;
+  }
+
+  pub fn listen(self: &Self, bit: u32) {
+    s := self.staged();
+    if (s != nullptr) unsafe { (*s).record.eventMask |= bit; }
+  }
+  pub fn hit(self: &Self, bit: u32) -> bool {
+    return self.view.dispatching && self.index == self.view.target && self.view.kind == bit &&
+      self.view.out != nullptr;
+  }
+  pub fn direct(self: Self, bit: u32, message: M) -> Self {
+    if (!self.view.dispatching) self.listen(bit);
+    else if (self.hit(bit)) unsafe { if let .Err(_) = (*self.view.out).push(message) { (*self.view.pass).fail(.Allocation); } }
+    return self;
+  }
+  pub fn callback(self: Self, bit: u32, handler: fn(&Pointer3dEvent) -> M) -> Self {
+    if (!self.view.dispatching) self.listen(bit);
+    else if (self.hit(bit)) {
+      e := self.view.event;
+      unsafe { if let .Err(_) = (*self.view.out).push(handler(&e)) { (*self.view.pass).fail(.Allocation); } }
+    }
+    return self;
+  }
+
+  pub fn onClick(self: Self, message: M) -> Self { return self.direct(EVENT3D_CLICK,message); }
+  pub fn onClickWith(self: Self, handler: fn(&Pointer3dEvent) -> M) -> Self { return self.callback(EVENT3D_CLICK,handler); }
+  pub fn onPointerDown(self: Self, message: M) -> Self { return self.direct(EVENT3D_POINTER_DOWN,message); }
+  pub fn onPointerDownWith(self: Self, handler: fn(&Pointer3dEvent) -> M) -> Self { return self.callback(EVENT3D_POINTER_DOWN,handler); }
+  pub fn onPointerUp(self: Self, message: M) -> Self { return self.direct(EVENT3D_POINTER_UP,message); }
+  pub fn onPointerUpWith(self: Self, handler: fn(&Pointer3dEvent) -> M) -> Self { return self.callback(EVENT3D_POINTER_UP,handler); }
+  pub fn onPointerEnter(self: Self, message: M) -> Self { return self.direct(EVENT3D_POINTER_ENTER,message); }
+  pub fn onPointerEnterWith(self: Self, handler: fn(&Pointer3dEvent) -> M) -> Self { return self.callback(EVENT3D_POINTER_ENTER,handler); }
+  pub fn onPointerLeave(self: Self, message: M) -> Self { return self.direct(EVENT3D_POINTER_LEAVE,message); }
+  pub fn onPointerLeaveWith(self: Self, handler: fn(&Pointer3dEvent) -> M) -> Self { return self.callback(EVENT3D_POINTER_LEAVE,handler); }
+  pub fn onPointerMoveWith(self: Self, handler: fn(&Pointer3dEvent) -> M) -> Self { return self.callback(EVENT3D_POINTER_MOVE,handler); }
+  pub fn onSvgHitWith(self: Self, handler: fn(&SvgHitEvent) -> M) -> Self {
+    if (!self.view.dispatching) self.listen(EVENT3D_SVG_HIT);
+    else if (self.hit(EVENT3D_SVG_HIT)) {
+      e := self.view.svgEvent;
+      unsafe { if let .Err(_) = (*self.view.out).push(handler(&e)) { (*self.view.pass).fail(.Allocation); } }
+    }
+    return self;
+  }
+}
+
+// Clear the arena, run `build` in render mode and write the staged tree.
+// Returns the arena index of the root.
+pub fn buildScene3d<M>(arena: &mut Scene3dArena, pass: &mut ViewPass, passId: u64,
+    build: fn(&View3d<M>) -> Node3d<M>) -> Result<u32,SceneError> {
+  arena.clear();
+  pass.reset();
+  view := View3d<M>.makeRender(arena,pass,passId);
+  root := build(&view);
+  return pass.flush(arena,root.index);
+}
+
+// Run `build` again and collect the messages of the handlers on the
+// staged node `target` for `kind`. The scratch arena is left empty.
+pub fn dispatchScene3d<M>(arena: &mut Scene3dArena, pass: &mut ViewPass, passId: u64, target: u32, kind: u32,
+    event: Pointer3dEvent, out: &mut Vec<M>, build: fn(&View3d<M>) -> Node3d<M>) -> Result<bool,SceneError> {
+  arena.clear();
+  pass.reset();
+  view := View3d<M>.makeDispatch(arena,pass,passId,target,kind,event,out);
+  _ := build(&view);
+  arena.clear();
+  if let .Some(e) = pass.error { return .Err(e); }
+  return .Ok(true);
+}
+
+pub fn dispatchSvgScene3d<M>(arena: &mut Scene3dArena, pass: &mut ViewPass, passId: u64, target: u32,
+    event: SvgHitEvent, out: &mut Vec<M>, build: fn(&View3d<M>) -> Node3d<M>) -> Result<bool,SceneError> {
+  arena.clear();
+  pass.reset();
+  view := View3d<M>.makeDispatchSvg(arena,pass,passId,target,event,out);
+  _ := build(&view);
+  arena.clear();
+  if let .Some(e) = pass.error { return .Err(e); }
+  return .Ok(true);
+}

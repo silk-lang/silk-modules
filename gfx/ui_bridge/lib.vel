@@ -6,6 +6,10 @@ import webgpu_sys as sys
 import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 import std.encoding.endian { readU32Be }
+import gfx_gpu { GfxDevice, GfxError, readbackRgba8 }
+import gfx_render {
+  GfxRenderer, ResourceStore, RenderGraph, RenderView, TextureFormat, TextureHandle, UiEncodeContext, GpuSceneEncodeContext
+}
 
 pub enum BridgeTransport { CpuReadbackCopy, SameDeviceTexture }
 
@@ -166,6 +170,110 @@ impl GfxCanvasTarget {
 
   pub fn attachedImage<'a>(self: &'a Self, tree: &silkui.Tree, token: CanvasNode) -> Option<uiPaint.Image<'a>> {
     if (self.shared) return .None;
+    live := match self.attachToCanvasNode(tree,token.id) { .Some(n) => n, .None => { return .None; } };
+    if (live.surfaceId != token.surfaceId || live.generation != token.generation) return .None;
+    return .Some(self.image());
+  }
+}
+
+// GfxCanvasBridge from gfx/modules/ui_bridge/src/bridge.silk: an isolated
+// GfxDevice and GfxRenderer that render a graph into a canvas texture and
+// publish it to a SilkUI canvas node. Platform shared images are not
+// available, so frames always travel by CPU readback (the Silk fallback).
+pub owned struct GfxCanvasBridge {
+  pub gfx: GfxDevice,
+  pub renderer: GfxRenderer,
+  alloc: AllocRef,
+  store: ResourceStore,
+  canvas: TextureHandle,
+  surface: u32,
+  pixelWidth: u32,
+  pixelHeight: u32,
+  colorType: u32,
+  forceOpaque: bool,
+  pixels: Vec<u32>,
+  presented: u64,
+}
+
+impl GfxCanvasBridge {
+  pub fn create(a: AllocRef, dawnPath: str, backend: u32, surfaceId: u32, w: u32, h: u32, preferZeroCopy: bool)
+      -> Result<Self,GfxError> {
+    if (!validSize(w,h)) return .Err(.ValidationFailed);
+    gfx := try GfxDevice.create(a,dawnPath,backend);
+    format := colorFormat(preferZeroCopy);
+    renderer := try GfxRenderer.makeWithFormat(a,&mut gfx,format);
+    store := ResourceStore.make(a);
+    canvas := try store.createRenderTarget(&mut gfx,"gfx-canvas-bridge",w,h,format);
+    bridge: Self = { gfx, renderer, a, store, canvas, surfaceId, w, h, format, true, Vec<u32>.new(a), 0 };
+    match bridge.pixels.pushRepeated(0,@cast<usize>(w)*h) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } }
+    return .Ok(bridge);
+  }
+
+  pub fn surfaceId(self: &Self) -> u32 { return self.surface; }
+  pub fn format(self: &Self) -> u32 { return self.colorType; }
+  // The format to pass to RenderGraph.importSurface.
+  pub fn graphFormat(self: &Self) -> TextureFormat {
+    return self.colorType == sys.WGPUTextureFormat_BGRA8Unorm ? TextureFormat.Bgra8Unorm : TextureFormat.Rgba8Unorm;
+  }
+  pub fn width(self: &Self) -> u32 { return self.pixelWidth; }
+  pub fn height(self: &Self) -> u32 { return self.pixelHeight; }
+  pub fn isZeroCopy(self: &Self) -> bool { return false; }
+  pub fn transport(self: &Self) -> BridgeTransport { return BridgeTransport.CpuReadbackCopy; }
+  pub fn isOpaque(self: &Self) -> bool { return self.forceOpaque; }
+  pub fn setOpaque(self: &mut Self, opaque: bool) { self.forceOpaque = opaque; }
+  // Frames presented so far, one per renderAndPresent.
+  pub fn presentedFrames(self: &Self) -> u64 { return self.presented; }
+
+  pub fn resize(self: &mut Self, w: u32, h: u32) -> Result<bool,GfxError> {
+    if (!validSize(w,h)) return .Err(.ValidationFailed);
+    if (w == self.pixelWidth && h == self.pixelHeight) return .Ok(false);
+    count := @cast<usize>(w)*h;
+    if (count > self.pixels.len()) {
+      match self.pixels.reserveExact(count-self.pixels.len()) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } }
+    }
+    next := try self.store.createRenderTarget(&mut self.gfx,"gfx-canvas-bridge",w,h,self.colorType);
+    self.store.destroyTexture(&mut self.gfx,self.canvas);
+    self.canvas = next;
+    self.pixelWidth = w;
+    self.pixelHeight = h;
+    self.pixels.clear();
+    match self.pixels.pushRepeated(0,count) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); } }
+    return .Ok(true);
+  }
+
+  // Runs a graph built with importSurface(width(), height(), graphFormat())
+  // into the canvas texture, then reads the frame back for the UI.
+  pub fn renderAndPresent(self: &mut Self, resources: &ResourceStore, graph: &mut RenderGraph, views: &[RenderView],
+      ui: Option<UiEncodeContext>, scene: Option<GpuSceneEncodeContext>) -> Result<bool,GfxError> {
+    target := try self.store.getTexture(&self.gfx,self.canvas);
+    try self.renderer.executeGraphWithPasses(&mut self.gfx,resources,graph,views,ui,scene,target.view);
+    raw := try readbackRgba8(&mut self.gfx,self.alloc,target.texture,self.pixelWidth,self.pixelHeight);
+    src := raw.asSlice();
+    dst := self.pixels.asMutSlice();
+    for (i: usize = 0; i < dst.len; i++) {
+      rgba := readU32Be(src,i*4);
+      if (self.colorType == sys.WGPUTextureFormat_BGRA8Unorm)
+        rgba = (rgba&0x00ff00ffu32) | ((rgba&0xff00u32)<<16) | (rgba>>16 & 0xff00u32);
+      dst[i] = self.forceOpaque ? rgba|255u32 : color.premultiply(rgba);
+    }
+    self.presented++;
+    return .Ok(true);
+  }
+
+  // Tightly packed premultiplied 0xRRGGBBAA pixels of the last frame.
+  pub fn image(self: &Self) -> uiPaint.Image {
+    value: uiPaint.Image = { @cast<usize>(self.pixelWidth),@cast<usize>(self.pixelHeight),self.pixels.asSlice() };
+    return value;
+  }
+
+  pub fn attachToCanvasNode(self: &Self, tree: &silkui.Tree, id: u32) -> Option<CanvasNode> {
+    node := match tree.view(id) { .Some(n) => n, .None => { return .None; } };
+    if (node.kind != silkui.NodeKind.Canvas) return .None;
+    token: CanvasNode = { id,node.generation,self.surface };
+    return .Some(token);
+  }
+
+  pub fn attachedImage<'a>(self: &'a Self, tree: &silkui.Tree, token: CanvasNode) -> Option<uiPaint.Image<'a>> {
     live := match self.attachToCanvasNode(tree,token.id) { .Some(n) => n, .None => { return .None; } };
     if (live.surfaceId != token.surfaceId || live.generation != token.generation) return .None;
     return .Some(self.image());

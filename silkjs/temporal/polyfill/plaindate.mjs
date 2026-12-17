@@ -1,6 +1,7 @@
 import { TypeError as TypeErrorCtor } from './primordials.mjs';
 
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { CALENDAR, GetSlot, ISO_DATE, TIME } from './slots.mjs';
@@ -159,6 +160,7 @@ export class PlainDate {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalDate(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     return CreateDateTimeFormat(locales, options, 'date').format(this);
   }
   valueOf() {
