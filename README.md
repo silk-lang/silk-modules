@@ -4,10 +4,10 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use Vel release [690-18b32ddd7ddb](https://releases.silklang.org/releases.json) or newer. It is the first release whose standard library builds the freestanding Wasm guests. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Vel release [716-c6d82654c2d9](https://releases.silklang.org/releases.json) or newer. It is the first release whose standard library builds the freestanding Wasm guests. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 690-18b32ddd7ddb
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 716-c6d82654c2d9
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
