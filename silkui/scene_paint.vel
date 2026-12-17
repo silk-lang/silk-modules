@@ -19,13 +19,16 @@ import silkui { Tree, Node, NONE }
 import silkui.styled { Styled }
 import silkui.styled_text { Shaping }
 import silkui.computed as computed { Computed }
+import silkui.gradients { Compact }
 import silkui.text { TextSystem, TextError }
 import silkui.text_mask { MaskCache, Range }
 import silkui.paint { Mask, Paint, Fit }
 import silkui.roots { Roots }
+import silkui.scrollbar as scrollbar { Bars, Part as BarPart }
 import silkui.resource_table { Content }
 import rgba_image { Image }
 import silkui.decoration { Decoration }
+import silkui.shadows { Shadow }
 import silkui.line_geometry { Line }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -42,6 +45,12 @@ fn checked<T>(value: Result<T,TextError>) -> Result<T,AllocError> {
 // A scroll container the scene links: its node, the viewport it shows in
 // window coordinates and its scroll position when painted.
 pub struct Port { pub node: u32, pub viewport: Bounds, pub position: ScrollPosition }
+
+// A per-glyph animation offset, as ui-tree's paint.silk applies them: the
+// glyphs of cluster `logicalSourceCluster` (a byte offset in text node
+// `nodeId`) move by (dx, dy) and fade by `opacity`, without touching
+// layout or shaping. Fields match motion.KineticGlyphOffset.
+pub struct KineticGlyphOffset { pub nodeId: u32, pub logicalSourceCluster: u32, pub dx: f32, pub dy: f32, pub opacity: f32 }
 
 struct Open { node: u32, group: bool, layers: u8 }
 struct Text { node: u32, range: Range }
@@ -76,6 +85,66 @@ fn layered(styled: &Styled, id: u32) -> bool {
   };
 }
 
+// How far the scroll groups among the first `depth` entries of `list`
+// move their content.
+fn offsetIn(list: &[Open], tree: &Tree, depth: usize, out: &mut [2]f32) {
+  out[0] = 0;
+  out[1] = 0;
+  for (k: usize = 0; k < depth && k < list.len; k++) {
+    o := list[k];
+    if (!o.group) continue;
+    if let .Some(v) = tree.view(o.node) { out[0] += v.scroll.x; out[1] += v.scroll.y; }
+  }
+}
+
+// The clip for a node inside the first `depth` entries of `list`: the
+// padding boxes of clipping ancestors below the innermost group, in that
+// group's unscrolled coordinates. Outside every group the viewport also
+// applies.
+fn maskIn(list: &[Open], tree: &Tree, id: u32, depth: usize, viewport: Bounds) -> ContentMask {
+  group: u32 = NONE;
+  for (k: usize = 0; k < depth && k < list.len; k++) {
+    if (list[k].group) group = list[k].node;
+  }
+  shift: [2]f32 = {};
+  offsetIn(list, tree, depth, &mut shift);
+  out := group == NONE ? viewport : rect(-1e9, -1e9, 2e9, 2e9);
+  n := match tree.view(id) { .Some(v)=>v, .None=>{ return ContentMask.new(out); } };
+  fixed := n.style.position == .Fixed;
+  escaping := n.style.position == .Absolute;
+  for (i := n.parent; i != NONE && i != group && !fixed; ) {
+    p := match tree.view(i) { .Some(v)=>v, .None=>{ break; } };
+    position := p.style.position;
+    if (!(escaping && position == .Static && !p.isolated)) {
+      escaping = position == .Absolute;
+      fixed = position == .Fixed;
+      if (clipsX(p) || clipsY(p)) {
+        if let .Some(r) = tree.bounds(i) {
+          b := p.style.border;
+          x0 := r.x + b.left.pixels + shift[0];
+          y0 := r.y + b.top.pixels + shift[1];
+          x1 := r.x + r.width - b.right.pixels + shift[0];
+          y1 := r.y + r.height - b.bottom.pixels + shift[1];
+          if (clipsX(p)) { if (out.xMin < x0) out.xMin = x0; if (out.xMax > x1) out.xMax = x1; }
+          if (clipsY(p)) { if (out.yMin < y0) out.yMin = y0; if (out.yMax > y1) out.yMax = y1; }
+        }
+      }
+    }
+    i = p.parent;
+  }
+  return ContentMask.new(out);
+}
+
+// One part of an overlay scrollbar (bar, track or thumb) as a quad.
+fn barPart(scene: &mut Scene, part: BarPart, b: Bounds, mask: ContentMask) -> Result<bool, AllocError> {
+  if (part.hidden || (!visible(part.color) && part.stroke <= 0)) return .Ok(true);
+  q := Primitive.quad(b, mask, part.color);
+  q.cornerRadii = Radii.uniform(part.radius);
+  if (part.stroke > 0 && visible(part.border)) { q.borderWidths = g.Insets.uniform(part.stroke); q.borderColor = part.border; }
+  try scene.submit(q);
+  return .Ok(true);
+}
+
 pub owned struct ScenePainter {
   alloc: AllocRef,
   cache: MaskCache,
@@ -95,6 +164,8 @@ pub owned struct ScenePainter {
   open: Vec<Open>,
   chain: Vec<Open>,
   texts: Vec<Text>,
+  thumbed: Vec<u32>,
+  kinetic: Vec<KineticGlyphOffset>,
   pub ports: Vec<Port>,
 }
 
@@ -103,7 +174,27 @@ impl ScenePainter {
     atlas := try Vec<u32>.zeroed(a, ATLAS * ATLAS);
     return .Ok({ .alloc = a, .cache = MaskCache.make(a), .tiles = Vec<AtlasTile>.new(a), .atlas = atlas,
       .images = Vec<u32>.new(a), .placed = Vec<Placed>.new(a),
-      .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .ports = Vec<Port>.new(a) });
+      .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .thumbed = Vec<u32>.new(a), .kinetic = Vec<KineticGlyphOffset>.new(a), .ports = Vec<Port>.new(a) });
+  }
+
+  // Replace the kinetic glyph offsets the next paint applies.
+  pub fn setKineticGlyphs(self: &mut Self, offsets: &[KineticGlyphOffset]) -> Result<bool, AllocError> {
+    self.kinetic.clear();
+    for (i: usize = 0; i < offsets.len; i++) try self.kinetic.push(offsets[i]);
+    return .Ok(true);
+  }
+
+  fn kineticOf(self: &Self, node: u32, source: usize) -> Option<KineticGlyphOffset> {
+    for (i: usize = 0; i < self.kinetic.len(); i++) {
+      k := self.kinetic.asSlice()[i];
+      if (k.nodeId == node && @cast<usize>(k.logicalSourceCluster) == source) return .Some(k);
+    }
+    return .None;
+  }
+
+  fn hasKinetic(self: &Self, node: u32) -> bool {
+    for (i: usize = 0; i < self.kinetic.len(); i++) if (self.kinetic.asSlice()[i].nodeId == node) return true;
+    return false;
   }
 
   pub fn portOf(self: &Self, node: u32) -> Option<Port> {
@@ -153,67 +244,67 @@ impl ScenePainter {
     return .Ok(true);
   }
 
-  // How far the open scroll groups around `depth` entries of the chain
-  // move their content.
   fn offset(self: &Self, tree: &Tree, depth: usize, out: &mut [2]f32) {
-    out[0] = 0;
-    out[1] = 0;
-    for (k: usize = 0; k < depth && k < self.chain.len(); k++) {
-      o := self.chain.asSlice()[k];
-      if (!o.group) continue;
-      if let .Some(v) = tree.view(o.node) { out[0] += v.scroll.x; out[1] += v.scroll.y; }
-    }
+    offsetIn(self.chain.asSlice(), tree, depth, out);
   }
 
-  // The clip for a node inside the first `depth` chain entries: the
-  // padding boxes of clipping ancestors below the innermost group, in that
-  // group's unscrolled coordinates. Outside every group the viewport also
-  // applies.
   fn maskFor(self: &Self, tree: &Tree, id: u32, depth: usize, viewport: Bounds) -> ContentMask {
-    group: u32 = NONE;
-    for (k: usize = 0; k < depth && k < self.chain.len(); k++) {
-      if (self.chain.asSlice()[k].group) group = self.chain.asSlice()[k].node;
-    }
+    return maskIn(self.chain.asSlice(), tree, id, depth, viewport);
+  }
+
+  // Overlay scrollbars of scroll container `id`, drawn once its content
+  // is done and its group closed. Each thumb sits in a scroll group linked
+  // to the container at 1/ratio of its rate, so a compositor that scrolls
+  // the container moves the thumb without painting again.
+  fn thumbs(self: &mut Self, scene: &mut Scene, tree: &Tree, bars: Option<&Bars>, id: u32, viewport: Bounds)
+      -> Result<bool, AllocError> {
+    for (i: usize = 0; i < self.thumbed.len(); i++) if (self.thumbed.asSlice()[i] == id) return .Ok(true);
+    try self.thumbed.push(id);
+    n := match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(true); } };
+    if (n.style.visibility != .Visible) return .Ok(true);
+    r := match tree.bounds(id) { .Some(v)=>v, .None=>{ return .Ok(true); } };
+    style := match bars { .Some(b)=>b.get(tree, id), .None=>scrollbar.native() };
+    depth := self.open.len();
     shift: [2]f32 = {};
-    self.offset(tree, depth, &mut shift);
-    out := group == NONE ? viewport : rect(-1e9, -1e9, 2e9, 2e9);
-    n := match tree.view(id) { .Some(v)=>v, .None=>{ return ContentMask.new(out); } };
-    fixed := n.style.position == .Fixed;
-    escaping := n.style.position == .Absolute;
-    for (i := n.parent; i != NONE && i != group && !fixed; ) {
-      p := match tree.view(i) { .Some(v)=>v, .None=>{ break; } };
-      position := p.style.position;
-      if (!(escaping && position == .Static && !p.isolated)) {
-        escaping = position == .Absolute;
-        fixed = position == .Fixed;
-        if (clipsX(p) || clipsY(p)) {
-          if let .Some(r) = tree.bounds(i) {
-            b := p.style.border;
-            x0 := r.x + b.left.pixels + shift[0];
-            y0 := r.y + b.top.pixels + shift[1];
-            x1 := r.x + r.width - b.right.pixels + shift[0];
-            y1 := r.y + r.height - b.bottom.pixels + shift[1];
-            if (clipsX(p)) { if (out.xMin < x0) out.xMin = x0; if (out.xMax > x1) out.xMax = x1; }
-            if (clipsY(p)) { if (out.yMin < y0) out.yMin = y0; if (out.yMax > y1) out.yMax = y1; }
-          }
-        }
-      }
-      i = p.parent;
+    offsetIn(self.open.asSlice(), tree, depth, &mut shift);
+    mask := maskIn(self.open.asSlice(), tree, id, depth, viewport);
+    for (v: u32 = 0; v < 2; v++) {
+      vertical := v == 0;
+      gm := match scrollbar.geometryOf(n, r, &style, vertical) { .Some(x)=>x, .None=>{ continue; } };
+      track := rect(gm.track.x + shift[0], gm.track.y + shift[1], gm.track.width, gm.track.height);
+      try barPart(scene, style.bar, track, mask);
+      try barPart(scene, style.track, track, mask);
+      // The thumb at scroll 0; the link adds scroll / ratio.
+      thumb := vertical ? rect(track.xMin, track.yMin, gm.thumb.width, gm.thumb.height)
+        : rect(track.xMin, track.yMin, gm.thumb.width, gm.thumb.height);
+      travel := vertical ? gm.track.height - gm.thumb.height : gm.track.width - gm.thumb.width;
+      axis := ScrollAxis.fixed();
+      if (gm.ratio > 0) { axis.factor = 1 / gm.ratio; axis.low = 0; axis.high = travel; }
+      link: ScrollLink = vertical ? { id, ScrollAxis.fixed(), axis } : { id, axis, ScrollAxis.fixed() };
+      try scene.pushScrollGroup(link, mask);
+      try barPart(scene, style.thumb, thumb, mask);
+      try scene.popScrollGroup();
     }
-    return ContentMask.new(out);
+    return .Ok(true);
+  }
+
+  // Close the innermost open entry, drawing a closed container's thumbs.
+  fn close(self: &mut Self, scene: &mut Scene, tree: &Tree, bars: Option<&Bars>, viewport: Bounds) -> Result<bool, AllocError> {
+    last := match self.open.pop() { .Some(v)=>v, .None=>{ return .Ok(false); } };
+    for (k: u8 = 0; k < last.layers; k++) try scene.popLayer();
+    if (last.group) try self.thumbs(scene, tree, bars, last.node, viewport);
+    return .Ok(true);
   }
 
   // Close what the next node does not share, then open its own groups
   // and layers.
-  fn enter(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, viewport: Bounds) -> Result<bool, AllocError> {
+  fn enter(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, viewport: Bounds, bars: Option<&Bars>)
+      -> Result<bool, AllocError> {
     keep: usize = 0;
     while (keep < self.open.len() && keep < self.chain.len() &&
         self.open.asSlice()[keep].node == self.chain.asSlice()[keep].node &&
         self.open.asSlice()[keep].group == self.chain.asSlice()[keep].group) keep++;
-    while (self.open.len() > keep) {
-      last := match self.open.pop() { .Some(v)=>v, .None=>{ break; } };
-      for (k: u8 = 0; k < last.layers; k++) try scene.popLayer();
-    }
+    while (self.open.len() > keep) { if (!try self.close(scene, tree, bars, viewport)) break; }
     for (k := keep; k < self.chain.len(); k++) {
       o := self.chain.asSlice()[k];
       n := match tree.view(o.node) { .Some(v)=>v, .None=>{ return .Ok(false); } };
@@ -368,6 +459,24 @@ impl ScenePainter {
     return .Ok(true);
   }
 
+  // A background gradient as one quad over the border box.
+  fn gradient(scene: &mut Scene, image: &Compact, b: Bounds, radii: Radii, mask: ContentMask) -> Result<bool, AllocError> {
+    stops: [12]g.ColorStop = {};
+    n := @cast<usize>(image.count);
+    if (n > 12) n = 12;
+    for (i: usize = 0; i < n; i++) stops[i] = { image.stops[i].color, image.stops[i].offset };
+    range := try scene.colorStops(stops[..n]);
+    shape := image.kind == 1 ? g.GradientShape.Linear : (image.kind == 2 ? g.GradientShape.Radial : g.GradientShape.Conic);
+    bg := g.Background.gradient(shape, image.angle, range, image.repeating);
+    bg.centerX = image.cx;
+    bg.centerY = image.cy;
+    if (image.kind == 2) { bg.radiusX = image.rx; bg.radiusY = image.ry; }
+    q := Primitive.fill(b, mask, bg);
+    q.cornerRadii = radii;
+    try scene.submit(q);
+    return .Ok(true);
+  }
+
   fn box(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask) -> Result<bool, AllocError> {
     p := &c.paint;
     if (p.shadow.present && !p.shadow.inset && visible(p.shadow.color)) {
@@ -378,11 +487,23 @@ impl ScenePainter {
     }
     widths: g.Insets = { c.borderWidths[3], c.borderWidths[0], c.borderWidths[1], c.borderWidths[2] };
     border := widths.any() && visible(p.borderColor);
-    if (visible(p.background) || border) {
+    image := c.background.kind != 0 && c.background.count >= 2;
+    // A gradient lies over the color and under the border.
+    if (visible(p.background) || (border && !image)) {
       q := Primitive.quad(b, mask, p.background);
       q.cornerRadii = radiiOf(p);
-      if (border) { q.borderWidths = widths; q.borderColor = p.borderColor; }
+      if (border && !image) { q.borderWidths = widths; q.borderColor = p.borderColor; }
       try scene.submit(q);
+    }
+    if (image) {
+      try ScenePainter.gradient(scene, &c.background, b, radiiOf(p), mask);
+      if (border) {
+        q := Primitive.quad(b, mask, 0);
+        q.cornerRadii = radiiOf(p);
+        q.borderWidths = widths;
+        q.borderColor = p.borderColor;
+        try scene.submit(q);
+      }
     }
     if (p.outline.drawn() && visible(p.outline.color)) {
       grow := p.outline.width + p.outline.offset;
@@ -406,8 +527,16 @@ impl ScenePainter {
   // As `paint`, with image nodes drawn from the roots' decoded resources.
   pub fn paintWith<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
       system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>) -> Result<bool, AllocError> {
+    return self.paintAll(scene, tree, styled, shaping, system, viewport, roots, .None);
+  }
+
+  // As `paintWith`, with scrollbar parts styled as `bars` says (a
+  // runtime's `bars`). Without them thumbs take the native look.
+  pub fn paintAll<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>) -> Result<bool, AllocError> {
     if (!tree.ready()) return .Ok(false);
     self.open.clear();
+    self.thumbed.clear();
     self.ports.clear();
     self.texts.clear();
     for (attempt: u32 = 0; attempt < 2; attempt++) {
@@ -435,20 +564,57 @@ impl ScenePainter {
         if (glyph.width == 0 || glyph.height == 0) continue;
         if let .None = self.tile(key, &glyph) { fits = false; }
       }
-      if (fits) return self.draw(scene, tree, styled, shaping, viewport, masks.asSlice(), roots);
+      if (fits) return self.draw(scene, tree, styled, shaping, viewport, masks.asSlice(), roots, bars);
       self.restart();
     }
     return .Ok(false);
   }
 
+  // text-shadow, last shadow lowest, as glyph sprites in the shadow's
+  // color. A blurred shadow draws in its own layer blurred by half its
+  // radius, the deviation CSS gives it.
+  fn textShadows(self: &Self, scene: &mut Scene, p: &Paint, range: Range, masks: &[Mask], sx: f32, sy: f32, mask: ContentMask)
+      -> Result<bool, AllocError> {
+    for (s := p.shadows.count; s > 0; s--) {
+      sh: Shadow = p.shadows.items[s - 1];
+      if (!visible(sh.color)) continue;
+      blurred := sh.blur > 0;
+      if (blurred) {
+        reach := Bounds.empty();
+        for (i := range.first; i < range.first + range.count; i++) {
+          glyph := masks[i];
+          if (glyph.width == 0 || glyph.height == 0) continue;
+          reach = reach.unite(rect(@cast<f32>(glyph.x) + sx + sh.x, @cast<f32>(glyph.y) + sy + sh.y,
+            @cast<f32>(glyph.width), @cast<f32>(glyph.height)));
+        }
+        reach = reach.expanded(sh.blur * 1.5).intersect(mask.bounds);
+        if (!reach.valid()) continue;
+        effects := LayerEffects.none();
+        effects.blur = sh.blur * 0.5;
+        try scene.pushEffectLayer(reach, mask, Isolation.normal(), effects);
+      }
+      for (i := range.first; i < range.first + range.count; i++) {
+        glyph := masks[i];
+        if (glyph.width == 0 || glyph.height == 0) continue;
+        key := match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ continue; } };
+        t := self.tiles.asSlice()[key];
+        dst := rect(@cast<f32>(glyph.x) + sx + sh.x, @cast<f32>(glyph.y) + sy + sh.y,
+          @cast<f32>(glyph.width), @cast<f32>(glyph.height));
+        try scene.submit(Primitive.glyph(dst, mask, t, sh.color));
+      }
+      if (blurred) try scene.popLayer();
+    }
+    return .Ok(true);
+  }
+
   fn draw(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping, viewport: Bounds, masks: &[Mask],
-      roots: Option<&Roots>)
+      roots: Option<&Roots>, bars: Option<&Bars>)
       -> Result<bool, AllocError> {
     text: usize = 0;
     for (id := tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
       n := match tree.view(id) { .Some(v)=>v, .None=>{ continue; } };
       if (!try self.collect(tree, styled, id)) continue;
-      if (!try self.enter(scene, tree, styled, viewport)) return .Ok(false);
+      if (!try self.enter(scene, tree, styled, viewport, bars)) return .Ok(false);
       if (n.style.visibility != .Visible) continue;
       r := match tree.bounds(id) { .Some(v)=>v, .None=>{ continue; } };
       shift: [2]f32 = {};
@@ -467,24 +633,35 @@ impl ScenePainter {
       color: u32 = 0xff;
       if let .Some(c) = styled.computed(n.parent) {
         color = c.paint.foreground;
+        try self.textShadows(scene, &c.paint, range, masks, shift[0], shift[1], mask);
         if let .Some(para) = shaping.paragraph(id) {
           try ScenePainter.decorate(scene, &c.paint.decoration, color, para.lines(), b.xMin, b.yMin, mask);
         }
       }
+      moving := self.hasKinetic(id);
       for (i := range.first; i < range.first + range.count; i++) {
         glyph := masks[i];
         if (glyph.width == 0 || glyph.height == 0) continue;
         key := match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ continue; } };
         t := self.tiles.asSlice()[key];
-        dst := rect(@cast<f32>(glyph.x) + shift[0], @cast<f32>(glyph.y) + shift[1],
+        ink := color;
+        dx: f32 = 0;
+        dy: f32 = 0;
+        if (moving) {
+          if let .Some(k) = self.kineticOf(id, self.cache.sourceOf(i)) {
+            fade := k.opacity < 0 ? 0 : (k.opacity > 1 ? 1 : k.opacity);
+            ink = (color & 0xffffff00u32) | @cast<u32>(@cast<f32>(color & 255) * fade + 0.5);
+            dx = k.dx;
+            dy = k.dy;
+          }
+          if ((ink & 255) == 0) continue;
+        }
+        dst := rect(@cast<f32>(glyph.x) + shift[0] + dx, @cast<f32>(glyph.y) + shift[1] + dy,
           @cast<f32>(glyph.width), @cast<f32>(glyph.height));
-        try scene.submit(Primitive.glyph(dst, mask, t, color));
+        try scene.submit(Primitive.glyph(dst, mask, t, ink));
       }
     }
-    while (self.open.len() > 0) {
-      last := match self.open.pop() { .Some(v)=>v, .None=>{ break; } };
-      for (k: u8 = 0; k < last.layers; k++) try scene.popLayer();
-    }
+    while (self.open.len() > 0) { if (!try self.close(scene, tree, bars, viewport)) break; }
     return scene.finish();
   }
 }

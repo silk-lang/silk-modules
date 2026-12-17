@@ -24,6 +24,28 @@ The [selection policy](xml_compatibility/README.md) excludes earlier
 editions, optional errors, namespace-unaware cases, XML 1.1 and certain
 external entities. The CLI smoke tests do not require external fixtures.
 
+## Silk comparison
+
+These scripts compare with the original renderer in a modules checkout at
+`../modules`, or at `../../modules` from a worktree. Build its harness with
+`silk build --manifest-path lib/svg/svg-render-test-harness/silk.toml --release`
+and its timer with `silk build --manifest-path lib/svg/modules/bench/silk.toml --release`.
+
+| Command | Coverage |
+| --- | --- |
+| `python3 svg/render_harness/differential.py` | Local manifests against the Silk oracle |
+| `... differential.py --corpus resvg/crates/resvg/tests/tests --depth 2` | resvg at the pinned revision |
+| `... differential.py --corpus w3c/svg` | W3C SVG 1.1 test suite 20110816 |
+| `python3 svg/render_harness/bench_compare.py --samples 3 --iterations 3` | Stage timing for Silk and both Vel backends |
+
+The corpus pins are in the modules file
+`lib/svg/modules/tests/suites.lock.json`. Fetch resvg at that revision with
+`git fetch --depth 1 https://github.com/linebender/resvg 91455ee06d08ac2bfeab2b035ed2cfbfd0a68614`
+in an empty repository, then check out `FETCH_HEAD`. The last run had 22
+visible differences on the local manifests, 99 on resvg and 66 on W3C.
+Vel LLVM took 1.03 to 2.20 times the Silk time per workload. The
+[README](README.md#silk-oracle-and-timing) has the full tables.
+
 ## Bootstrap
 
 `vel task svg bootstrap` builds both native conformance dependencies.
