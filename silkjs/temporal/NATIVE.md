@@ -56,7 +56,37 @@ stays as the fallback, so Test262 must pass at every step.
 
 Add each type's handler as its own function, like `temporalPlainDate`, and add
 one line for its range in `temporalMethod`. That keeps merges between threads
-small.
+small. By convention the last ten ids of a range (190-199 for PlainDate) are
+static methods, installed on the constructor with `installNative(Class, ...)`.
+Their receiver is the constructor, so they get their own handler
+(`temporalPlainDateStatic`).
+
+Methods that create an object of another type, such as `PlainDate.prototype.until`
+returning a Duration, are installed at the end of `polyfill/temporal.mjs`, where
+every class exists, with that type's prototype as capture 1.
+
+## Shared helpers in runtime.vel
+
+- **ISO_DATE slot.** Dates made natively store a packed number,
+  `(year * 16 + month) * 32 + day`, instead of a `{year, month, day}` record.
+  Script never sees it: reading the slot through the hook builds the record
+  once and stores it back (`temporalMaterialize`). Native code must read the
+  slot with `temporalIsoDate(vm, object, &mut [3]i64)`, which handles both
+  forms, and never with `temporalGet` plus `getField`.
+- `temporalIsoName(vm)`: the interned `"iso8601"` string, cached per string sweep.
+
+- `temporalNewDate(vm, proto, y, m, d, calendar)`, `temporalNewDuration(vm, proto, &fields)`.
+- `temporalDurationFields`: reads a Duration or a duration-like bag in spec order.
+- `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
+  without running script (1 ISO, 2 other calendar, 0 not handled).
+- `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
+- `temporalDate`, `temporalDigits`: ISO text formatting.
+
+## Done so far
+
+- PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
+  options, `equals`, `until`/`since` with default options, `compare`, and
+  `from` for PlainDate values and plain `YYYY-MM-DD` strings. ISO calendar only.
 
 ## Checks
 

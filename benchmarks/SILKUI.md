@@ -52,26 +52,27 @@ The full table, with least times, is [silkui-uibench.csv](silkui-uibench.csv).
 
 ## xbench cpu suite
 
-Three runs each (one cold), medians, `taskset -c 0-2`. Wall ms per frame (CPU ms per frame in
-brackets where recorded); memory is PSS. Node counts and driver frame counts are equal in every scene.
+Rerun Dec 17 16:30 UTC on main ffb560b with Vel 715: three runs each (one cold), mean of the two
+warm runs, `taskset -c 0-2`. Wall ms per frame; memory is PSS. Node counts and driver frame counts are
+equal in every scene.
 
 | Scene | Measure | silk-direct | vel-direct |
 |---|---|---:|---:|
-| feed (61,176 nodes) | first paint | 912 ms | 479 ms |
-| | scroll | 1.79 (1.78) | 1.44 |
-| | sweep | 51.0 (50.6) | 3.16 |
-| | memory loaded / swept | 286 / 289 MB | 263 / 265 MB |
-| wall (2,897 nodes) | first paint | 94 ms | 34 ms |
-| | update | 12.5 (17.7) | 7.00 |
-| | pan | 0.02 (0.02) | 0.01 |
-| | memory loaded / end | 59 / 64 MB | 24 / 26 MB |
-| stream (18,231 nodes) | first paint | 315 ms | 156 ms |
-| | stream | 19.8 (19.7) | 9.21 |
-| | memory loaded / streamed | 141 / 145 MB | 106 / 109 MB |
-| churn | first paint | 16 ms | 53 ms |
-| | grow-1 / 2 / 3 | 210 / 227 / 213 | 48 / 47 / 50 |
-| | memory base | 33 MB | 130 MB |
-| | memory empty-1 / 2 / 3 | 183 / 203 / 215 MB | 269 / 352 / 420 MB |
+| feed (61,176 nodes) | first paint | 714 ms | 467 ms |
+| | scroll | 1.74 | 0.09 |
+| | sweep | 45.7 | 0.98 |
+| | memory loaded / swept | 284 / 288 MB | 261 / 263 MB |
+| wall (2,897 nodes) | first paint | 74 ms | 32 ms |
+| | update | 11.4 | 7.95 |
+| | pan | 0.02 | 0.00 |
+| | memory loaded / end | 59 / 65 MB | 23 / 24 MB |
+| stream (18,231 nodes) | first paint | 318 ms | 155 ms |
+| | stream | 18.0 | 8.69 |
+| | memory loaded / streamed | 143 / 147 MB | 92 / 97 MB |
+| churn | first paint | 13 ms | 17 ms |
+| | grow-1 / 2 / 3 | 194 / 206 / 182 | 44 / 36 / 38 |
+| | memory base | 33 MB | 15 MB |
+| | memory empty-1 / 2 / 3 | 185 / 200 / 217 MB | 257 / 271 / 271 MB |
 
 [The vel-direct README](../silkui/xbench/README.md) lists every difference from `silk-direct`.
 The main ones: the app cascades styles itself, does its own inline formatting, rasterizes glyphs
@@ -79,15 +80,10 @@ at scale 1 and runs on one thread.
 
 Where Vel is behind:
 
-- **Scrolling**: vel-direct now paints a scroller's content in a scroll group with a 720 px band
-  and moves only the group's offset while the view stays in the band, as Silk's retained paint
-  does. `pan` went from 3.87 to 0.01 ms a frame and feed `scroll` from 2.28 to 1.44. What remains
-  is `Tree.scrollTo`, which moves the bounds of every node under the scroller (also the cause of
-  the 101× in `ScrollAnchoring.scroll_by`). The vel-direct numbers above for feed, wall and stream
-  are from the run with scroll groups; churn and Silk are from the run before.
-- **Churn memory**: nothing is given back after a clear. `GlyphStore` in `silkui/text_store.vel`
-  never evicts and freed node slots keep their buffers. The fixed node slots also explain the
-  130 MB base.
+- **Churn memory after a clear**: 257-271 MB against Silk's 185-217. Node slots and glyph pages
+  the tree has touched stay resident after the nodes go. Start-up no longer fills the node pools
+  (PR 251: first paint 55 to 17 ms, base memory 130 to 15 MB), and scrolling is lazy (PR 231), so
+  scroll and pan are now well below Silk.
 - **Shaping** is about a quarter of `feed`: `Analysis.analyze`, `FontState.fallback` and the cmap
   lookups in `fonts/parse.vel`.
 

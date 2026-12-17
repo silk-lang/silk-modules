@@ -4,7 +4,7 @@
 pub import graphics.scene_bounds { Bounds, BoundsTree, Radii, Insets, ContentMask }
 import graphics.scene_bounds { low, high, floorPixel }
 import graphics.atlas { AtlasTile, PixelRect }
-import graphics.scene_color { Interpolation, isSrgb, prepare, mixPrepared, toWord, rgba }
+import graphics.scene_color { ColorSpace, HuePath, Interpolation, isSrgb, prepare, mixPrepared, toWord, rgba }
 import graphics.strips { Strip, Fill, BAND }
 import graphics.filter { ColorMatrix }
 import graphics.geometry as geo { Transform, Rect }
@@ -13,7 +13,7 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { swap }
-import std.num { f32IsFinite }
+import std.num { f32IsFinite, f32ToBits }
 
 pub const NO_MASK: u32 = 4294967295u32;
 pub const SURFACE_TEXTURE_BASE: u32 = 134217728u32;
@@ -908,9 +908,51 @@ impl NodePlaces {
 fn outside(b: &Bounds, m: &Bounds) -> bool {
   return b.yMin >= m.yMax || b.yMax <= m.yMin || b.xMin >= m.xMax || b.xMax <= m.xMin;
 }
+// The record a scene stores for each primitive. Most primitives are plain
+// quads and glyphs: every field but these is at its default, and the
+// record holds all of them in 96 bytes. Any other primitive keeps its
+// whole record in the scene's cold list, at extra. Replaying and copying
+// a scene then moves 96 bytes a primitive, not the 310 of a Primitive.
+struct Slim {
+  tile: AtlasTile,
+  bounds: Bounds,
+  clip: Bounds,
+  color: u32,
+  opacity: f32,
+  layer: u32,
+  extra: u32,
+  kind: PrimitiveKind,
+  flags: u8,
+  quarterTurns: u8,
+}
+const PLAIN: u32 = 0xffffffffu32;
+const GRAYSCALE: u8 = 1;
+const NEAREST: u8 = 2;
+fn bits(x: f32) -> u32 { return f32ToBits(x); }
+fn boundsBits(b: &Bounds) -> u32 { return bits(b.xMin) | bits(b.yMin) | bits(b.xMax) | bits(b.yMax); }
+fn radiiBits(r: &Radii) -> u32 {
+  return bits(r.x[0]) | bits(r.x[1]) | bits(r.x[2]) | bits(r.x[3]) | bits(r.y[0]) | bits(r.y[1]) | bits(r.y[2]) | bits(r.y[3]);
+}
+// Whether every field Slim leaves out is at its default, bit for bit, so
+// that a primitive rebuilt from its Slim is the one that was added.
+fn plain(p: &Primitive) -> bool {
+  bg := &p.background;
+  if (bg.shape != GradientShape.Solid || bg.last != bg.first || bg.repeating || bg.offsets ||
+      bg.stops.start != 0 || bg.stops.length != 0 ||
+      bg.interpolation.space != ColorSpace.Srgb || bg.interpolation.hue != HuePath.Shorter ||
+      p.dashed || p.inset || p.cutout || p.wavy || p.clipped || p.borderColor != 0 ||
+      p.alphaStart != 0 || p.alphaLength != 0) return false;
+  w := &p.borderWidths;
+  z := bits(bg.angle) | bits(bg.centerX) | bits(bg.centerY) | bits(bg.radiusX) | bits(bg.radiusY) |
+       bits(bg.fromOffset) | bits(bg.toOffset) | radiiBits(&p.mask.radii) | radiiBits(&p.cornerRadii) |
+       bits(w.left) | bits(w.top) | bits(w.right) | bits(w.bottom) | bits(p.blurRadius) |
+       bits(p.offsetX) | bits(p.offsetY) | bits(p.spread) | bits(p.thickness) | boundsBits(&p.clipBounds);
+  return z == 0;
+}
 pub owned struct Scene {
   alloc: AllocRef,
-  primitives: Vec<Primitive>,
+  records: Vec<Slim>,
+  cold: Vec<Primitive>,
   layerData: Vec<LayerData>,
   used: u32,
   active: Context,
@@ -938,7 +980,7 @@ const TRIM_FRAMES: u32 = 120;
 impl Scene {
   pub fn make(a: AllocRef) -> Self {
     scene: Self = {
-      .alloc = a, .primitives = Vec<Primitive>.new(a), .layerData = Vec<LayerData>.new(a),
+      .alloc = a, .records = Vec<Slim>.new(a), .cold = Vec<Primitive>.new(a), .layerData = Vec<LayerData>.new(a),
       .stack = Vec<Context>.new(a), .pins = Vec<Bounds>.new(a), .log = Vec<Operation>.new(a),
       .scratch = Vec<Key>.new(a), .alphas = Vec<u8>.new(a), .stops = Vec<ColorStop>.new(a),
       .scrollList = Vec<ScrollPosition>.new(a), .scrollIndex = NodePlaces.make(a),
@@ -950,7 +992,8 @@ impl Scene {
   // The allocator the scene was made with, for helpers that build into it.
   pub fn allocator(self: &Self) -> AllocRef { return self.alloc; }
   pub fn clear(self: &mut Self) {
-    self.primitives.clear();
+    self.records.clear();
+    self.cold.clear();
     self.stack.clear();
     self.pins.clear();
     self.log.clear();
@@ -966,7 +1009,7 @@ impl Scene {
     self.ready = false;
   }
   pub fn finished(self: &Self) -> bool { return self.ready; }
-  pub fn primitiveCount(self: &Self) -> usize { return self.primitives.len(); }
+  pub fn primitiveCount(self: &Self) -> usize { return self.records.len(); }
   pub fn layerCount(self: &Self) -> u32 { return self.used; }
   pub fn operationCount(self: &Self) -> usize { return self.log.len(); }
   pub fn layerInfo(self: &Self, layer: u32) -> &LayerInfo { return &self.layerData.asSlice()[layer].info; }
@@ -983,8 +1026,34 @@ impl Scene {
   pub fn order(self: &Self, layer: u32, kind: PrimitiveKind, at: usize) -> u32 {
     return self.key(layer, kind, at).order;
   }
-  pub fn primitive(self: &Self, layer: u32, kind: PrimitiveKind, at: usize) -> &Primitive {
-    return &self.primitives.asSlice()[self.key(layer, kind, at).index];
+  pub fn primitive(self: &Self, layer: u32, kind: PrimitiveKind, at: usize) -> Primitive {
+    return self.load(self.key(layer, kind, at).index);
+  }
+  // The primitive stored at, rebuilt from its record or taken whole.
+  fn load(self: &Self, at: usize) -> Primitive {
+    s := &self.records.asSlice()[at];
+    if (s.extra != PLAIN) return self.cold.asSlice()[@cast<usize>(s.extra)];
+    p: Primitive = {
+      .kind = s.kind, .bounds = s.bounds, .mask = { .bounds = s.clip }, .background = { .first = s.color, .last = s.color },
+      .opacity = s.opacity, .tile = s.tile, .grayscale = (s.flags & GRAYSCALE) != 0, .nearest = (s.flags & NEAREST) != 0,
+      .quarterTurns = s.quarterTurns, .layer = s.layer
+    };
+    return p;
+  }
+  // Stores p as the next record. Room for it was reserved, in cold too
+  // when p is not plain.
+  fn store(self: &mut Self, p: &Primitive, simple: bool) -> Result<bool, AllocError> {
+    extra := PLAIN;
+    if (!simple) {
+      extra = @cast<u32>(self.cold.len());
+      try self.cold.push(*p);
+    }
+    flags: u8 = 0;
+    if (p.grayscale) flags = flags | GRAYSCALE;
+    if (p.nearest) flags = flags | NEAREST;
+    s: Slim = { p.tile, p.bounds, p.mask.bounds, p.background.first, p.opacity, p.layer, extra, p.kind, flags, p.quarterTurns };
+    try self.records.push(s);
+    return .Ok(true);
   }
   pub fn colorStops(self: &mut Self, stops: &[ColorStop]) -> Result<StopRange, AllocError> {
     range: StopRange = { self.stops.len(), stops.len };
@@ -1100,14 +1169,16 @@ impl Scene {
     if (range.start > self.stops.len() || range.length > self.stops.len() - range.start ||
         p.alphaStart > self.alphas.len() || p.alphaLength > self.alphas.len() - p.alphaStart) return .Ok(0);
     try self.root();
-    idx := self.primitives.len();
-    try self.primitives.reserve(1);
+    idx := self.records.len();
+    simple := plain(p);
+    try self.records.reserve(1);
+    if (!simple) try self.cold.reserve(1);
     if (record) try self.log.reserve(1);
     try self.layerData.asMutSlice()[self.active.layer].keys.reserve(1);
     order := try self.place(b);
     texture := (p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph) ? p.tile.texture : 0;
     try self.layerData.asMutSlice()[self.active.layer].keys.push({ idx, p.kind, order, texture });
-    try self.primitives.push(*p);
+    _ := try self.store(p, simple);
     if (record) try self.log.push({ OpKind.Draw, idx, self.active.layer, order });
     self.ready = false;
     return .Ok(order);
@@ -1289,7 +1360,7 @@ impl Scene {
   }
   // Adds primitive at of previous again, with its stops and coverage.
   fn replayDraw(self: &mut Self, previous: &Self, at: usize) -> Result<bool, AllocError> {
-    p := previous.primitives.asSlice()[at];
+    p := previous.load(at);
     if (p.background.stops.length > 0) p.background.stops = try self.colorStops(previous.stopsOf(p.background.stops));
     if (p.alphaLength > 0) {
       src := previous.coverage(&p);
@@ -1314,8 +1385,14 @@ impl Scene {
     while (to < last) {
       op := ops[to];
       if (op.kind != OpKind.Draw || op.layer != layer) break;
-      p := &previous.primitives.asSlice()[op.index];
-      area := p.paintBounds().intersect(p.mask.bounds).pixels();
+      s := &previous.records.asSlice()[op.index];
+      area: Bounds = { 0, 0, 0, 0 };
+      if (s.extra == PLAIN && s.kind != PrimitiveKind.Shadow) {
+        area = s.bounds.intersect(s.clip).pixels();
+      } else {
+        p := previous.load(op.index);
+        area = p.paintBounds().intersect(p.mask.bounds).pixels();
+      }
       if (lowest > op.order) lowest = op.order;
       if (highest < op.order) highest = op.order;
       reach = to == from ? area : reach.unite(area);
@@ -1326,25 +1403,30 @@ impl Scene {
     base := try tree.maxOverlapping(reach);
     count := to - from;
     layerAt := self.active.layer;
-    try self.primitives.reserve(count);
+    try self.records.reserve(count);
     try self.log.reserve(count);
     try self.layerData.asMutSlice()[layerAt].keys.reserve(count);
     for (i := from; i < to; i++) {
       op := ops[i];
       order := op.order - lowest + base + 1;
-      p := &previous.primitives.asSlice()[op.index];
-      if (p.background.stops.length > 0 || p.alphaLength > 0) {
-        self.fixed = order;
-        try self.replayDraw(previous, op.index);
-        self.fixed = 0;
-        continue;
+      s := previous.records.asSlice()[op.index];
+      if (s.extra != PLAIN) {
+        p := &previous.cold.asSlice()[@cast<usize>(s.extra)];
+        if (p.background.stops.length > 0 || p.alphaLength > 0) {
+          self.fixed = order;
+          try self.replayDraw(previous, op.index);
+          self.fixed = 0;
+          continue;
+        }
+        s.extra = @cast<u32>(self.cold.len());
+        try self.cold.push(*p);
       }
       // A recorded draw passed every check append makes, and replaying it
-      // changes none of its inputs, so it is added directly.
-      idx := self.primitives.len();
-      texture := (p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph) ? p.tile.texture : 0;
-      try self.layerData.asMutSlice()[layerAt].keys.push({ idx, p.kind, order, texture });
-      try self.primitives.push(*p);
+      // changes none of its inputs, so its record is added directly.
+      idx := self.records.len();
+      texture := (s.kind == PrimitiveKind.Image || s.kind == PrimitiveKind.Glyph) ? s.tile.texture : 0;
+      try self.layerData.asMutSlice()[layerAt].keys.push({ idx, s.kind, order, texture });
+      try self.records.push(s);
       try self.log.push({ OpKind.Draw, idx, layerAt, order });
     }
     self.ready = false;
@@ -1380,7 +1462,8 @@ impl Scene {
     return self.copyLists(previous, false);
   }
   fn copyLists(self: &mut Self, previous: &Self, trees: bool) -> Result<bool, AllocError> {
-    try self.primitives.pushSlice(previous.primitives.asSlice());
+    try self.records.pushSlice(previous.records.asSlice());
+    try self.cold.pushSlice(previous.cold.asSlice());
     try self.alphas.pushSlice(previous.alphas.asSlice());
     try self.stops.pushSlice(previous.stops.asSlice());
     try self.scrollList.pushSlice(previous.scrollList.asSlice());
@@ -1581,7 +1664,8 @@ impl Scene {
       for (i: usize = 0; i < n; i++) {
         key := self.layerData.asSlice()[l].keys.asSlice()[i];
         if (self.typed) {
-          p := &self.primitives.asSlice()[key.index];
+          held := self.load(key.index);
+          p := &held;
           match key.kind {
             .Shadow => { s := Shadow.fromPrimitive(p); try self.layerData.asMutSlice()[l].shadowList.push(s); },
             .Quad => { q := Quad.fromPrimitive(p); try self.layerData.asMutSlice()[l].quadList.push(q); },
