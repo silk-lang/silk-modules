@@ -6,6 +6,7 @@ actual=$("$cli" builtins/process.cjs)
 test "$actual" = 'File watch delivered a change through the event loop'
 echo "$actual"
 test "$("$cli" builtins/watch-file.cjs)" = 'watchFile passed'
+test "$("$cli" builtins/listen-and-await.mjs)" = 'listen and await passed'
 if [ "$#" -ge 2 ]; then
   actual=$("$cli" "$2/process-diagnostics-smoke.cjs")
   test "$actual" = 'Process diagnostics smoke passed'
