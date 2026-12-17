@@ -7,6 +7,7 @@ import css.scan
 import css.om_selector { accepts }
 import css.om_media { MediaList }
 import css.om_tokens { Scratch }
+import css.om_declaration { StyleDeclaration, Mode }
 import css.om_serialization as serialize
 import css.supports as supports
 import css.namespaces { NamespaceBinding }
@@ -14,6 +15,7 @@ import css_lexer { Limits }
 import binary64 { writeShortest }
 import std.collections { Vec, ByteBuf }
 import std.mem { AllocRef }
+import std.mem.ops
 import std.mem.layout { AllocError }
 import std.text { eqIgnoreAsciiCase as equal, eq }
 import web_encoding { Encoding, decodeStylesheet }
@@ -162,6 +164,45 @@ fn declarations(rule: &mut CssRule, source: str) -> Result<bool,AllocError> {
   return .Ok(true);
 }
 
+fn mode(k: Kind) -> Mode {
+  return match k {
+    .Keyframe => Mode.Keyframe, .FontFace => Mode.FontFace, .Page => Mode.Page, .Margin => Mode.Margin,
+    _ => Mode.Style,
+  };
+}
+
+// The original keeps each rule's declarations in a StyleDeclaration, so its
+// cssText drops invalid declarations and writes values canonically.
+fn normalize(sheet: &mut StyleSheet, id: usize) -> Result<bool,AllocError> {
+  a := sheet.a;
+  rule := &mut sheet.arena.asMutSlice()[id];
+  if (rule.style.count == 0) return .Ok(true);
+  // blockDeclarations reads the body through serialization.components, which
+  // drops comments and folds whitespace runs.
+  body := ByteBuf.new(a);
+  scratch := Scratch.make(a);
+  b := match scratch.lex(rule.style.text.asStr(),Limits.make()) { .Ok(v) => v, .Err(_) => { return .Err(.Overflow); } };
+  try serialize.components(&mut body,&b,b.all());
+  parsed := match StyleDeclaration.parse(a,body.asStr(),mode(rule.kind)) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  text := match parsed.cssText() { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+  rule.style.text.clear();
+  try rule.style.text.pushStr(text.asStr());
+  rule.style.count = parsed.length();
+  return .Ok(true);
+}
+
+fn nested(sheet: &StyleSheet, parent: usize) -> bool {
+  id := parent;
+  while (id != NONE) {
+    rule := &sheet.arena.asSlice()[id];
+    if (rule.kind == .Style) return true;
+    id = rule.parentRule;
+  }
+  return false;
+}
+
 fn nestedAllowed(parent: Kind, child: Kind) -> bool {
   if (child == .Import || child == .Namespace) return false;
   if (parent == .Page) return child == .Margin;
@@ -171,9 +212,31 @@ fn nestedAllowed(parent: Kind, child: Kind) -> bool {
   return true;
 }
 
+// parseRule: a style rule whose selector list is invalid is dropped. Prefixes
+// come from the sheet's @namespace rules.
+fn selectorValid(sheet: &StyleSheet, text: str, parent: usize) -> Result<bool,AllocError> {
+  bindings := Vec<NamespaceBinding>.new(sheet.a);
+  for (i: usize = 0; i < sheet.roots.len(); i++) {
+    rule := &sheet.arena.asSlice()[sheet.roots.asSlice()[i]];
+    if (rule.kind != .Namespace) continue;
+    h := rule.head.asStr();
+    start := scan.skip(h,scan.nameEnd(h,1));
+    end := scan.nameEnd(h,start);
+    if (end == start || end == h.len || h[end] == '(') continue;
+    binding: NamespaceBinding = {h[start..end],h[scan.skip(h,end)..]};
+    try bindings.push(binding);
+  }
+  limits := Limits.make();
+  limits.maxDepth = sheet.maxDepth;
+  return .Ok(match accepts(sheet.a,scan.trim(text),bindings.asSlice(),limits,nested(sheet,parent)) {
+    .Ok(v) => v, .Err(_) => false,
+  });
+}
+
 fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: usize) -> Result<usize,AllocError> {
   if (depth > sheet.maxDepth || depth > 128) return .Err(.Overflow);
   if (k == .Unknown) return .Err(.InvalidLayout);
+  if (k == .Style && !try selectorValid(sheet,source.selectors,parent)) return .Ok(NONE);
   a := sheet.a;
   owner := parent == NONE ? sheet.id : sheet.arena.asSlice()[parent].parentStyleSheet;
   id := sheet.arena.len();
@@ -195,13 +258,19 @@ fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: us
           continue;
         }
         if (k == .Keyframes) continue;
+        // Bare declarations in a conditional group or layer belong to a
+        // CSSNestedDeclarations rule only inside a style rule.
+        if ((k == .Media || k == .Supports || k == .LayerBlock) && !nested(sheet,id)) continue;
       }
       if (!nestedAllowed(k,childKind) || childKind == .Unknown) continue;
       if (childKind == .Keyframe && !validOffsets(block.selectors)) continue;
       child := try build(sheet,block,childKind,id,depth+1);
+      if (child == NONE) continue;
+      if (childKind == .NestedDeclarations && sheet.arena.asSlice()[child].style.count == 0) continue;
       try sheet.arena.asMutSlice()[id].children.push(child);
     }
   }
+  try normalize(sheet,id);
   return .Ok(id);
 }
 
@@ -229,21 +298,32 @@ fn placement(sheet: &StyleSheet, k: Kind, index: usize) -> Result<bool,Error> {
   return .Ok(true);
 }
 
+// CSSStyleSheet cssText layout: grouping rules and rules with children put
+// each part on its own indented line; an empty grouping rule keeps one
+// blank line.
 fn render(sheet: &StyleSheet, id: usize, out: &mut ByteBuf) -> Result<bool,AllocError> {
   rule := &sheet.arena.asSlice()[id];
   if (rule.kind == .NestedDeclarations) return out.pushStr(rule.style.text.asStr());
   try out.pushStr(rule.head.asStr());
   if (rule.statement) return out.push(';');
-  try out.pushStr(" {");
-  if (rule.style.count > 0) {
-    try out.push(' ');
+  keyframes := rule.kind == .Keyframes;
+  try out.pushStr(keyframes ? " { " : " {");
+  first := rule.children.len() != 0;
+  multiline := first || rule.kind == .Media || rule.kind == .Supports || rule.kind == .LayerBlock || keyframes;
+  declared := !rule.style.text.isEmpty();
+  if (declared) {
+    try out.pushStr(multiline ? "\n  " : " ");
     try out.pushStr(rule.style.text.asStr());
   }
   for (i: usize = 0; i < rule.children.len(); i++) {
-    try out.push(' ');
-    try render(sheet,rule.children.asSlice()[i],out);
+    child := ByteBuf.new(sheet.a);
+    try render(sheet,rule.children.asSlice()[i],&mut child);
+    if (child.isEmpty()) continue;
+    try out.pushStr(keyframes && i == 0 ? "  " : "\n  ");
+    try out.pushStr(child.asStr());
   }
-  return out.pushStr(" }");
+  if (multiline && !keyframes && !first && !declared) try out.push('\n');
+  return out.pushStr(multiline ? "\n}" : " }");
 }
 
 fn problem(e: AllocError) -> Error {
@@ -253,19 +333,24 @@ fn problem(e: AllocError) -> Error {
 
 fn replace(sheet: &mut StyleSheet, source: str) -> Result<bool,AllocError> {
   if (source.len > sheet.maxInputBytes) return .Err(.Overflow);
-  list := Vec<usize>.new(sheet.a);
+  // Rules are placed one by one as in parseList, so a misplaced @import or
+  // @namespace and a style rule with an invalid selector are dropped.
+  old := ops.replace(&mut sheet.roots,Vec<usize>.new(sheet.a));
   it := Rules.parse(source);
   while let .Some(r) = it.nextRule(true,true) {
     k := kind(r,.Unknown);
     if (k == .Unknown || (sheet.constructed && k == .Import)) continue;
-    id := try build(sheet,r,k,NONE,0);
-    try list.push(id);
+    if let .Err(_) = placement(sheet,k,sheet.roots.len()) { continue; }
+    id := match build(sheet,r,k,NONE,0) {
+      .Ok(v) => v, .Err(e) => { _ := ops.replace(&mut sheet.roots,old); return .Err(e); },
+    };
+    if (id == NONE) continue;
+    if let .Err(e) = sheet.roots.push(id) { _ := ops.replace(&mut sheet.roots,old); return .Err(e); }
   }
-  for (i: usize = 0; i < sheet.roots.len(); i++) {
-    id := sheet.roots.asSlice()[i];
+  for (i: usize = 0; i < old.len(); i++) {
+    id := old.asSlice()[i];
     detach(sheet,id);
   }
-  sheet.roots = list;
   sheet.revision++;
   return .Ok(true);
 }
@@ -316,6 +401,7 @@ impl StyleSheet {
     id := match build(self,r,k,parent,depth) {
       .Ok(v) => v, .Err(e) => { self.arena.truncate(start); return .Err(problem(e)); },
     };
+    if (id == NONE) { self.arena.truncate(start); return .Err(.Syntax); }
     result := parent == NONE ? self.roots.insert(index,id) : self.arena.asMutSlice()[parent].children.insert(index,id);
     if let .Err(_) = result { self.arena.truncate(start); return .Err(.OutOfMemory); }
     self.revision++;

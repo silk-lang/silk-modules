@@ -21,6 +21,9 @@ pub const PLACEMENT: usize = 9;
 pub const TRANSFORM: usize = 10;
 const STRIDES: [11]usize = {52,56,8,24,28,40,32,1,1,16,32};
 
+// Comparisons rather than math.min and math.max, which a wasm guest would import from libm.
+fn hi(a: f32, b: f32) -> f32 { return a > b ? a : b; }
+fn lo(a: f32, b: f32) -> f32 { return a < b ? a : b; }
 pub fn bounds(d: &mut [f32], i: usize, b: graphics.Bounds) {
   d[i] = b.xMin; d[i+1] = b.yMin; d[i+2] = b.xMax; d[i+3] = b.yMax;
 }
@@ -46,6 +49,15 @@ pub struct Span {
   pub start: usize, pub end: usize,
   pub dx: f32, pub dy: f32,
   pub depth: u32, pub page: usize,
+  // The layer that composites this one, or whose mask it is. The root names itself.
+  pub parent: u32,
+  // A scroll group drawn straight into its parent's pass, clipped by its placement.
+  pub inlined: bool,
+}
+// The scroll position `node` draws at: the newest of `newer`, or the scene's own.
+pub fn scrollOf(scene: &graphics.Scene, newer: &[uiScene.ScrollPosition], node: u32) -> uiScene.ScrollPosition {
+  for (i: usize = 0; i < newer.len; i++) if (newer[i].node == node) return newer[i];
+  return scene.scrollPosition(node);
 }
 owned struct Stream { data: Vec<f32> }
 
@@ -146,13 +158,16 @@ impl Instances {
     }
     return .Ok(true);
   }
-  fn pack(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, kind: usize, pl: f32) -> Result<bool,AllocError> {
+  // `tf` is the transform the primitive's layer is drawn through onto its parent's surface
+  // (an entry of the TRANSFORM stream), or 0. Paths are never drawn through one.
+  fn one(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, kind: usize, pl: f32, tf: f32) -> Result<bool,AllocError> {
     if (kind == PATH) return self.path(scene,p,pl);
     d: [56]f32 = {};
     b := p.bounds;
     bounds(d,0,b);
     bounds(d,4,p.mask.bounds);
-    r := p.cornerRadii.fitted(b.width(),b.height());
+    // Glyphs and underlines have no corners of their own.
+    r := kind == GLYPH || kind == UNDERLINE ? p.cornerRadii : p.cornerRadii.fitted(b.width(),b.height());
     if (kind == QUAD) {
       radii(d,8,r);
       i := p.borderWidths;
@@ -162,6 +177,7 @@ impl Instances {
       if (p.dashed) d[26] = f32FromBits(1);
       radii(d,44,p.mask.radii);
       d[52] = pl;
+      d[43] = tf;
     } else if (kind == SHADOW) {
       shape := p.shadowShape();
       bounds(d,0,shape);
@@ -172,6 +188,7 @@ impl Instances {
       bounds(d,32,p.paintBounds());
       d[36] = p.blurRadius*0.5;
       d[37] = p.inset ? 1 : 0;
+      d[38] = tf;
       d[39] = p.cutout ? 1 : 0;
       radii(d,40,p.mask.radii);
       d[48] = pl;
@@ -179,12 +196,14 @@ impl Instances {
       color(d,8,p.background.first);
       d[12] = p.thickness;
       d[13] = p.wavy ? 1 : 0;
+      d[14] = tf;
       d[15] = pl;
       radii(d,16,p.mask.radii);
     } else if (kind == GLYPH) {
       color(d,8,p.background.first);
       tile(d,12,p.tile.bounds);
       radii(d,16,p.mask.radii);
+      d[24] = tf;
       d[25] = pl;
     } else {
       tile(d,8,p.tile.bounds);
@@ -193,47 +212,50 @@ impl Instances {
       d[24] = p.opacity;
       d[25] = (p.nearest ? 2 : 0)+(p.grayscale ? 1 : 0);
       d[26] = @cast<f32>(p.quarterTurns & 3);
+      d[27] = tf;
       radii(d,28,p.mask.radii);
       d[36] = pl;
     }
     return self.append(kind,d[..STRIDES[kind]]);
   }
-  pub fn build(self: &mut Self, scene: &graphics.Scene) -> Result<bool,AllocError> {
+  // Pack every primitive and the command list. Placements are separate, so a
+  // scroll or a compositor property change rewrites one small stream.
+  pub fn pack(self: &mut Self, scene: &graphics.Scene) -> Result<bool,AllocError> {
+    none: &[u32] = {};
+    return self.packWith(scene,none);
+  }
+  // `pack`, where `through[layer]` names the TRANSFORM entry layer `layer` is drawn through
+  // onto its parent's surface, or is 0 (or `through` is shorter) for a layer drawn as is.
+  pub fn packWith(self: &mut Self, scene: &graphics.Scene, through: &[u32]) -> Result<bool,AllocError> {
     self.commands.clear();
     self.layers.clear();
-    for (i: usize = 0; i < 11; i++) self.streams.asMutSlice()[i].data.clear();
+    for (i: usize = 0; i < 11; i++) if (i != PLACEMENT && i != TRANSFORM) self.streams.asMutSlice()[i].data.clear();
     empty: Span = {};
     try self.layers.pushRepeated(empty,scene.layerCount());
+    // Records so far of each drawn kind, kept here so packing divides by no stride.
+    records: [6]usize = {};
     for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
-      span := self.layers.asSlice()[layer];
-      span.start = self.commands.len();
+      start := self.commands.len();
       info := scene.layerInfo(layer);
-      if (info.scrolling) {
-        pos := scene.scrollPosition(info.scroll.node);
-        span.dx += info.scroll.x.at(pos.x);
-        span.dy += info.scroll.y.at(pos.y);
-      }
-      placement: [16]f32 = {span.dx,span.dy,math.round(span.dx),math.round(span.dy),-1e20,-1e20,1e20,1e20};
-      try self.append(PLACEMENT,placement);
-      if (info.maskLayer != uiScene.NO_MASK) {
-        self.layers.asMutSlice()[info.maskLayer] = { .dx = span.dx, .dy = span.dy, .depth = span.depth+1 };
-      }
+      if (info.maskLayer != uiScene.NO_MASK) self.layers.asMutSlice()[info.maskLayer].parent = layer;
+      tf: f32 = @cast<usize>(layer) < through.len ? @cast<f32>(through[layer]) : 0;
       batches := scene.batches(layer);
       for (k: usize = 0; k < batches.len; k++) {
         batch := batches[k];
         for (i := batch.start; i < batch.end; i++) {
           p := scene.primitive(layer,batch.kind,i);
           if (batch.kind == graphics.PrimitiveKind.Layer) {
-            self.layers.asMutSlice()[p.layer] = { .dx = span.dx, .dy = span.dy, .depth = span.depth+1 };
+            self.layers.asMutSlice()[p.layer].parent = layer;
             try self.commands.push({LAYER,p.layer,1,0});
             continue;
           }
           kind := batch.kind == graphics.PrimitiveKind.Path && p.alphaLength == 0 ? QUAD : @cast<usize>(batch.kind);
-          first := self.length(kind);
-          try self.pack(scene,p,kind,@cast<f32>(layer));
-          count := self.length(kind)-first;
+          first := records[kind];
+          try self.one(scene,p,kind,@cast<f32>(layer),tf);
+          records[kind] = kind == PATH ? self.streams.asSlice()[PATH].data.len()/8 : first+1;
+          count := records[kind]-first;
           if (count == 0) continue;
-          if (self.commands.len() > span.start) {
+          if (self.commands.len() > start) {
             last := self.commands.len()-1;
             prior := &mut self.commands.asMutSlice()[last];
             if (prior.kind == kind && prior.texture == batch.texture) {
@@ -244,9 +266,68 @@ impl Instances {
           try self.commands.push({kind,@cast<u32>(first),@cast<u32>(count),batch.texture});
         }
       }
+      span := &mut self.layers.asMutSlice()[layer];
+      span.start = start;
       span.end = self.commands.len();
+    }
+    return .Ok(true);
+  }
+  // Place every layer: where its primitives draw and, for an inlined scroll
+  // group, the clip they keep. `newer` overrides the scene's scroll positions.
+  // `inlined` is indexed by layer, or empty.
+  pub fn place(self: &mut Self, scene: &graphics.Scene, newer: &[uiScene.ScrollPosition], inlined: &[bool]) -> Result<bool,AllocError> {
+    out := &mut self.streams.asMutSlice()[PLACEMENT].data;
+    out.clear();
+    try out.reserve(@cast<usize>(scene.layerCount())*16);
+    for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
+      span := self.layers.asSlice()[layer];
+      placement: [16]f32 = {0,0,0,0,-1e20,-1e20,1e20,1e20};
+      span.dx = 0;
+      span.dy = 0;
+      span.depth = 0;
+      span.inlined = false;
+      if (layer != 0) {
+        up := self.layers.asSlice()[span.parent];
+        span.dx = up.dx;
+        span.dy = up.dy;
+        span.inlined = layer < inlined.len && inlined[layer];
+        span.depth = span.inlined ? up.depth : up.depth+1;
+        info := scene.layerInfo(layer);
+        if (span.inlined) {
+          // The clip lies in the parent's space. An inlined parent's clip has square corners.
+          mask := info.mask.moved(up.dx,up.dy);
+          parent := out.asSlice()[@cast<usize>(span.parent)*16+4..@cast<usize>(span.parent)*16+8];
+          placement[4] = hi(mask.bounds.xMin,parent[0]);
+          placement[5] = hi(mask.bounds.yMin,parent[1]);
+          placement[6] = lo(mask.bounds.xMax,parent[2]);
+          placement[7] = lo(mask.bounds.yMax,parent[3]);
+          radii(placement,8,mask.radii);
+        }
+        if (info.scrolling) {
+          pos := scrollOf(scene,newer,info.scroll.node);
+          span.dx += info.scroll.x.at(pos.x);
+          span.dy += info.scroll.y.at(pos.y);
+        }
+      }
+      placement[0] = span.dx;
+      placement[1] = span.dy;
+      placement[2] = math.round(span.dx);
+      placement[3] = math.round(span.dy);
+      try out.pushSlice(placement);
       self.layers.asMutSlice()[layer] = span;
     }
     return .Ok(true);
+  }
+  // Replace the TRANSFORM stream: 32 words an entry, entry 0 unused.
+  pub fn setTransforms(self: &mut Self, words: &[f32]) -> Result<bool,AllocError> {
+    out := &mut self.streams.asMutSlice()[TRANSFORM].data;
+    out.clear();
+    return out.pushSlice(words);
+  }
+  pub fn build(self: &mut Self, scene: &graphics.Scene) -> Result<bool,AllocError> {
+    try self.pack(scene);
+    none: &[bool] = {};
+    scrolls: &[uiScene.ScrollPosition] = {};
+    return self.place(scene,scrolls,none);
   }
 }
