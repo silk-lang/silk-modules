@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import shutil
 
-from harness import ROOT, Case, Program, Skip, run_checked
+from harness import ROOT, Case, Program, Skip, optimize_flags, run_checked
 
 TITLE = "SilkJS embedded and WASI"
 ABOUT = (
@@ -75,7 +75,7 @@ def vel_guest(ctx, kind):
                     what="zig cc wasm32-wasi")
     else:
         backend = kind.removeprefix("native-")
-        run_checked(common + [f"--backend={backend}", "-O3", "-o", out, source], cwd=ROOT,
+        run_checked(common + [f"--backend={backend}", *optimize_flags(backend), "-o", out, source], cwd=ROOT,
                     what=f"vel native {backend}")
     return out
 

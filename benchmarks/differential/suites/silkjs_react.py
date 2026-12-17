@@ -1,7 +1,7 @@
 """React first render and streaming updates on the SilkJS engine."""
 import hashlib
 
-from harness import ROOT, Case, Program, Skip
+from harness import ROOT, Case, Program, Skip, optimize_flags
 
 TITLE = "SilkJS React mount and streaming"
 ABOUT = ("The production React bundle of Silk's `engine/bench/react` on the Silk release driver and on "
@@ -40,7 +40,7 @@ def cases(ctx):
     drivers = {"silk": silk}
     for backend in ctx.backends:
         drivers[backend] = ctx.vel_target("silkjs_react", None, backend,
-                                          flags=("--no-cache", "-O3"), out_name="silkjs-react-bench")
+                                          flags=("--no-cache", *optimize_flags(backend)), out_name="silkjs-react-bench")
     workloads = [("mount", 200 if ctx.quick else 1000, 0),
                  ("stream", 50 if ctx.quick else 200, 50 if ctx.quick else 200)]
     for mode, messages, ticks in workloads:

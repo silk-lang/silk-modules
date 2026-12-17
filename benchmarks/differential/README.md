@@ -33,6 +33,10 @@ process to one logical CPU.
 
 ## Method
 
+* Builds are optimized the same way on both sides. Silk compiles optimized
+  executables for ThinLTO, so Vel LLVM builds use `-O3 -flto=thin`
+  (`optimize_flags` in harness.py); Vel Direct uses `-O3`. Results recorded
+  before Dec 17, 2026 used `-O3` alone for LLVM (gfx used full `-flto`).
 * Every workload runs once on each program as a warmup, then for `--rounds`
   rounds (default 9). Each round runs Silk, Vel Direct and Vel LLVM, with the
   starting program rotated each round.
