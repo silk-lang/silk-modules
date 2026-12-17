@@ -117,7 +117,8 @@ every class exists, with that type's prototype as capture 1.
 - PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
   options, `equals`, `until`/`since` with default options, `compare`, and
   `from` for PlainDate values and plain `YYYY-MM-DD` strings. Getters, `toString`, `add`/`subtract`, `equals` and
-  `until`/`since` work in every calendar.
+  `until`/`since` work in every calendar. Options: `overflow` for `add`/`subtract`/`from`,
+  `largestUnit` for `until`/`since` (rounding still goes to the polyfill), `calendarName` for `toString`.
 - PlainTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
   `equals`, `round`, `until`, `since`, `compare`, `from`, with options.
 - PlainDateTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
