@@ -153,7 +153,19 @@ The following medians came from seven rounds in rotating order on one pinned CPU
 
 The stream's rolling checksum was 9335964031794851112 on all three builds. Startup timings were unstable. With 372 files and a warm filesystem cache, discovery plus first layout took 25.8, 23.1 and 35.1 ms respectively. A separate 31-round startup run gave 33.9, 29.1 and 25.1 ms. These measurements do not establish startup performance parity across machines or rule out regressions for other scripts or fonts.
 
-The benchmark hashes the engine's native fragments, while the CLI splits contextual shapes at text-token boundaries for comparison. With 16 messages from `arabic.txt` and the Amiri subset, all three binaries emitted 3,967 glyphs. Silk reported 1,236 token runs and Vel reported 85 larger fragments on both backends. Their benchmark checksums differ. The Arabic fixtures pass at the CLI boundary, but matching geometry on the complete Arabic corpus remains unverified.
+The benchmark hashes the engine's native fragments, while the CLI splits contextual shapes at text-token boundaries for comparison. With 16 messages from `arabic.txt` and the Amiri subset, all three binaries emitted 3,967 glyphs. Silk reported 1,236 token runs and Vel reported 85 larger fragments on both backends. Their benchmark checksums differ. The Arabic fixtures pass at the CLI boundary. The whole Arabic corpus now matches too (below).
+
+### Whole shaping corpora
+
+`--corpora` lays out every line of nine upstream shaping corpora (`lib/fonts/modules/shape/bench/corpora`: latin-prose, arabic, mixed, cjk, devanagari, scripts, emoji, code, ui-labels) as one paragraph each, at 90, 220 and 600 px, with the Noto Sans, Amiri and M PLUS 1p subsets, and compares Silk's and Vel's CLI output line by line: glyph count, width and source range of every line, within 0.001 CSS px.
+
+```sh
+python3 silkui/text_compare.py --corpora ../modules/build/x86_64-unknown-linux-gnu/dev/ui-text-cli .vel-cache/out/ui-text-cli
+```
+
+All 978 paragraphs agree; 960 also split into the same runs. In the other 18, Silk itemizes a wrapped line's first token again from the line start, so leading punctuation joins the next word's run (for example `(धन्यवाद)!` as one run instead of three). Geometry is the same.
+
+Two differences this comparison found are fixed: a character no face has draws as the `.notdef` of the first requested face, and with no requested face it stays with the face before it (Silk's itemizer keeps its selection), restarting at each script run; families passed as `TextStyle.fallbacks` (the CLI's `fallback` command) are fallbacks, not requested. A collapsible space is a line-break point only where UAX #14 allows a break after it, so `x ( y` and `cluster { low` no longer wrap after the bracket.
 
 ## Agreement and speed against Silk
 

@@ -55,7 +55,8 @@ Linux x86-64 checks using Vel `a7db2ce` cover these revisions.
 | CSS colors and feature queries | 16 color groups and 16 supports groups, including deferred programs, gamut mapping and caller budgets | Both backends passed |
 | Retained scenes | All 32 upstream cases, including CPU drawing and cached path coverage | Both backends passed. Software Vulkan passed 32 readbacks per backend |
 | Navigation | 11 Loom scenarios covering scoped loads, clock events, hydration and retained handles | Both backends passed. Native hit testing and exit animation drawing remain separate |
-| Web fonts | Nine tests with local font and HTTP fixtures | Both backends passed. No live HTTP or native adapter verification |
+| Web fonts | Nine tests with local font and HTTP fixtures, and the native HTTPS client over loopback TLS with a test CA | Both backends passed. No live-service verification |
+| Font shaping | 111 shape tool cases and 41 shape harness cases, including 20,000 lookups, 65,536 steps, 70 features and long or private-use language tags | Output matched Silk on both backends |
 | CSS properties | All 19 source tests, including 75 shorthand assertions, round trips for 337 keywords, 720 deferred size comparisons and 20,000 formatted numbers | Both backends passed |
 | SVG | All 23 XML compatibility and six conditional-processing groups, plus 1,899 selected W3C reference files | Both backends passed |
 | Texture atlas | Nine atlas and seven shelf tests | Both backends passed |
@@ -72,6 +73,37 @@ Direct and LLVM results do not imply compatibility with Silk binary files.
 Hardware-specific behavior outside this host remains unverified. WebGPU
 checks on this machine used software Vulkan. Windows, macOS and physical
 GPU paths need separate runs.
+
+## Font shaping speed
+
+`fonts/tools/compare.py --backend both --reference DIR --corpora DIR --rounds 5 --iterations 20` produced these times on one x86-64 host with Vel release 690. Each row is the best time for one pass over the corpus, with plans reused. Runs vary by several percent, so a ratio within 0.05 of 1.00 is not a clear difference. The checksums matched Silk in every row.
+
+| Workload | Silk µs | Direct µs | LLVM µs | Direct / Silk | LLVM / Silk |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| latin-prose lines | 247 | 228 | 179 | 0.92 | 0.72 |
+| latin-prose words | 375 | 201 | 138 | 0.54 | 0.37 |
+| ui-labels lines | 133 | 98 | 78 | 0.74 | 0.59 |
+| ui-labels words | 182 | 103 | 76 | 0.57 | 0.42 |
+| arabic lines | 870 | 1076 | 729 | 1.24 | 0.84 |
+| arabic words | 855 | 1053 | 825 | 1.23 | 0.96 |
+| cjk lines | 153 | 173 | 165 | 1.13 | 1.08 |
+| cjk words | 161 | 201 | 154 | 1.25 | 0.96 |
+| mixed lines | 323 | 170 | 137 | 0.53 | 0.42 |
+| mixed words | 295 | 139 | 105 | 0.47 | 0.36 |
+| aat-latin lines | 68 | 63 | 46 | 0.93 | 0.68 |
+| aat-latin words | 101 | 70 | 53 | 0.69 | 0.52 |
+| code lines | 150 | 54 | 48 | 0.36 | 0.32 |
+| code words | 184 | 84 | 62 | 0.46 | 0.34 |
+| devanagari lines | 159 | 221 | 156 | 1.39 | 0.98 |
+| devanagari words | 211 | 222 | 166 | 1.05 | 0.79 |
+| emoji lines | 67 | 81 | 61 | 1.21 | 0.91 |
+| emoji words | 91 | 136 | 100 | 1.49 | 1.10 |
+| scripts lines | 261 | 390 | 304 | 1.49 | 1.16 |
+| scripts words | 325 | 405 | 334 | 1.25 | 1.03 |
+
+LLVM is at least as fast as Silk on all workloads except emoji words and scripts lines. The best of seven repeated runs gives 87 µs for Silk against 96 µs for LLVM on emoji words, and 216 against 251 µs on scripts lines. On scripts lines callgrind counts 5% more instructions than Silk and 2.4 times as many data writes, but no single function accounts for the gap.
+
+Direct is within 15% of Silk on 12 of 20 workloads. It runs about 1.4 times as many instructions as LLVM. Calls across modules are not inlined, and a function that returns a struct by value builds it in a zeroed stack temporary and then copies it to the caller. A two-module program that returns a 224-byte struct 50 million times takes 109 instructions and 9.6 ns per call on Direct, against 34 instructions and 2.8 ns on LLVM. `fonts.gsub_core.begin` shows the same pattern with its 256-byte state.
 
 ## Reproduction
 
@@ -113,9 +145,16 @@ In the [compiler comparison](../benchmarks/README.md#compiler-costs-at-41fea53)
 the 20-module Direct workload took 2.1% more cold CPU time and 0.13 ms
 more warm CPU time than at Vel 45dbae8.
 
-For SVG rasterization, 11 of 17 source tests have reviewed mappings. Six
-use nested pictures, pattern commands or filter validation that differ in
-the Vel representation. The retained path cache uses dense alpha masks.
+For SVG rasterization, all 17 source tests have reviewed mappings: five
+through the whole-file rows for the clip and image sampling suites and
+twelve through individual rows. The six that use nested pictures, pattern
+commands or filter validation are checked against the Vel representation
+in [the executor checks](../svg/executor_tests.vel), [the pattern scene
+checks](../svg/pattern_scene_tests.vel) and [the raster checks](../svg/raster_tests.vel).
+Filter and layer command validation runs on the executor preflight plan,
+because Vel lowers filters to device images while recording. Rejections
+carry the same error kind as the original through `DisplayList.status`
+and `DisplayList.embedStatus`. The retained path cache uses dense alpha masks.
 Its memory cost relative to Silk’s sparse strips is unmeasured.
 
 The proposed change to link identifier sites during scope discovery was

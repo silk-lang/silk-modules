@@ -19,15 +19,17 @@ import silkui.keyframes as keyframes { Point, Scope }
 import silkui.transitions as transitions
 import silkui.fields as fields { Override }
 import silkui.sheets { Inputs }
+import silkui.styled_grid { GridLog }
 import css.animations as animations { Animation }
-import css { Cascade, Color }
+import css { Cascade, Color, HasMemo, SelectorShapes }
 import css.ancestor_filter { AncestorKeys }
 
 import css { Layer, Layers, Registration, Declaration, SheetProgram, SheetRule, Condition, Frame,
-  Entry, Dependency, CompiledSheet, Conditions, Media, Element, Attribute, registrations }
+  Entry, Dependency, CompiledSheet, Conditions, Media, Element, Attribute, Nodes, NodeKind }
 import layout as layout
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
+import std.text { eq as exact }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
@@ -89,6 +91,32 @@ pub struct Cache {
   starts: Vec<u32>,
   arms: Vec<AncestorKeys>,
   armStart: Vec<u32>,
+  // The prepared plan for the compiled sheet at planWidth x planHeight.
+  planReady: bool,
+  summary: restyle.Prepared,
+  registered: usize,
+  starting: bool,
+  planWidth: f64,
+  planHeight: f64,
+  // :has() results, valid for one pass.
+  hasMemo: Vec<HasMemo>,
+  // What each attribute the sheet reads restyles, and the attribute
+  // changes since the last pass.
+  extents: Vec<restyle.AttrExtent>,
+  pending: Vec<restyle.Pending>,
+  inside: Vec<bool>,
+  extentsReady: bool,
+  probeKeys: Vec<u64>,
+  // Why the next pass matches every element, one of the CAUSE_* numbers.
+  cause: u32,
+  // Per rule of the prepared plan: whether its selector matched once.
+  checks: Vec<restyle.RuleChecks>,
+  planStamp: u64,
+  checksFor: u64,
+  lateralIds: Vec<u32>,
+  grid: GridLog,
+  shapes: SelectorShapes,
+  shapesFor: u64,
 }
 
 // Transitions and animations of one element. Entries are created the
@@ -103,6 +131,9 @@ pub struct Moving {
   first: usize,
   count: usize,
   shown: bool,
+  // Nothing runs or holds a value, as of the element's style at resolves.
+  idle: bool,
+  resolves: u64,
 }
 
 pub struct Motion {
@@ -121,6 +152,20 @@ pub struct Motion {
   dependencies: Vec<Dependency>,
   resolved: Vec<Entry>,
   pub animating: bool,
+  // The @starting-style plan, prepared the first time an element needs
+  // it after the main plan changed.
+  startReady: bool,
+  startSummary: restyle.Prepared,
+  startOrder: Vec<u32>,
+  startStarts: Vec<u32>,
+  startArms: Vec<AncestorKeys>,
+  startArmStart: Vec<u32>,
+  // For the @starting-style plan: which of its rules sit in @starting-style.
+  startChecks: Vec<restyle.RuleChecks>,
+  // A substituted copy of the motion cascade, so var() inside a
+  // transition or animation shorthand resolves.
+  plain: Vec<Entry>,
+  plainBytes: Vec<u8>,
 }
 
 // Copies of the CSS anchor properties of the elements that name or use
@@ -130,6 +175,13 @@ pub struct Anchoring {
   spans: Vec<u32>,
 }
 
+// Why a pass matched every element, numbered as upstream ui-tree's
+// markStylesDirty causes (the inspector's style.dirty-cause names).
+pub const CAUSE_OTHER: u32 = 4;
+pub const CAUSE_SET_ROOT: u32 = 13;
+pub const CAUSE_ADOPT_SHEET: u32 = 19;
+pub const CAUSE_MEDIA: u32 = 20;
+
 pub struct Styled {
   alloc: AllocRef,
   strings: Strings,
@@ -138,6 +190,39 @@ pub struct Styled {
   popups: Vec<Popup>,
   anchoring: Anchoring,
   pub last: restyle.Status,
+  // Whether the last pass matched every element, and why (CAUSE_*).
+  pub lastFull: bool,
+  pub lastCause: u32,
+  // Counts changes to the stylesheet and to node identities and inline
+  // styles, so that a reader copies them only after a change.
+  pub revision: u64,
+  // setSheet text, then adopted sheets in adoption order. A removed
+  // sheet keeps its place with id NONE and no text.
+  base: ByteBuf,
+  sheetIds: Vec<u32>,
+  sheetTexts: Vec<ByteBuf>,
+}
+
+// Writes a compiled sheet back as CSS text, which Styled then flattens
+// and compiles like any source.
+fn writeNodes(list: Nodes,out: &mut ByteBuf,depth: usize) -> Result<bool,AllocError> {
+  if (depth>64) return .Ok(false);
+  while (true) {
+    n:=match list.next() { .Some(v)=>v,.None=>{ return .Ok(true); } };
+    if (n.isDeclaration()) {
+      try out.pushStr(n.name);
+      try out.pushStr(":");
+      try out.pushStr(n.body);
+      if (n.kind==NodeKind.Important) try out.pushStr(" !important");
+      try out.pushStr(";");
+      continue;
+    }
+    try out.pushStr(n.name);
+    if (n.kind==NodeKind.LayerOrder) { try out.pushStr(";\n"); continue; }
+    try out.pushStr("{");
+    if (!try writeNodes(n.children(),out,depth+1)) return .Ok(false);
+    try out.pushStr("}\n");
+  }
 }
 
 fn text(v: &Vec<ByteBuf>,id: u32) -> str {
@@ -161,35 +246,37 @@ fn enlargeMotion(m: &mut Motion) -> Result<bool,AllocError> {
   { t:=m.selected.len()*2; if (t<64) t=64; z: Rule={}; k:=t-m.selected.len(); try m.selected.pushRepeated(z,k); }
   { t:=m.dependencies.len()*2; if (t<16) t=16; z: Dependency={}; k:=t-m.dependencies.len(); try m.dependencies.pushRepeated(z,k); }
   { t:=m.resolved.len()*2; if (t<128) t=128; z: Entry={}; k:=t-m.resolved.len(); try m.resolved.pushRepeated(z,k); }
+  { t:=m.plain.len()*2; if (t<128) t=128; z: Entry={}; k:=t-m.plain.len(); try m.plain.pushRepeated(z,k); }
+  { t:=m.plainBytes.len()*2; if (t<4096) t=4096; z: u8=0; k:=t-m.plainBytes.len(); try m.plainBytes.pushRepeated(z,k); }
   return .Ok(true);
 }
 
 fn enlarge(a: AllocRef,c: &mut Cache) -> Result<bool,AllocError> {
-  { t:=c.compiled.len()*2; if (t<4096) t=4096; { z: u8 = 0; k:=t-c.compiled.len(); try c.compiled.pushRepeated(z,k); } }
-  { t:=c.groups.len()*2; if (t<16) t=16; { z: Condition = {}; k:=t-c.groups.len(); try c.groups.pushRepeated(z,k); } }
-  { t:=c.sheetRules.len()*2; if (t<64) t=64; { z: SheetRule = {}; k:=t-c.sheetRules.len(); try c.sheetRules.pushRepeated(z,k); } }
-  { t:=c.frames.len()*2; if (t<16) t=16; { z: Frame = {}; k:=t-c.frames.len(); try c.frames.pushRepeated(z,k); } }
-  { t:=c.layers.len()*2; if (t<8) t=8; { z: Layer = {}; k:=t-c.layers.len(); try c.layers.pushRepeated(z,k); } }
-  { t:=c.selected.len()*2; if (t<64) t=64; { z: Rule = {}; k:=t-c.selected.len(); try c.selected.pushRepeated(z,k); } }
-  { t:=c.dependencies.len()*2; if (t<16) t=16; { z: Dependency = {}; k:=t-c.dependencies.len(); try c.dependencies.pushRepeated(z,k); } }
-  { t:=c.registry.len()*2; if (t<8) t=8; { z: Registration = {}; k:=t-c.registry.len(); try c.registry.pushRepeated(z,k); } }
-  { t:=c.flat.len()*2; if (t<64) t=64; { z: Attribute = {}; k:=t-c.flat.len(); try c.flat.pushRepeated(z,k); } }
-  { t:=c.typed.len()*2; if (t<64) t=64; { z: Attribute = {}; k:=t-c.typed.len(); try c.typed.pushRepeated(z,k); } }
-  { t:=c.labels.len()*2; if (t<4096) t=4096; { z: u8 = 0; k:=t-c.labels.len(); try c.labels.pushRepeated(z,k); } }
-  { t:=c.path.len()*2; if (t<32) t=32; { z: Element = {}; k:=t-c.path.len(); try c.path.pushRepeated(z,k); } }
-  { t:=c.raw.len()*2; if (t<128) t=128; { z: Entry = {}; k:=t-c.raw.len(); try c.raw.pushRepeated(z,k); } }
-  { t:=c.projected.len()*2; if (t<128) t=128; { z: Entry = {}; k:=t-c.projected.len(); try c.projected.pushRepeated(z,k); } }
-  { t:=c.bytes.len()*2; if (t<4096) t=4096; { z: u8 = 0; k:=t-c.bytes.len(); try c.bytes.pushRepeated(z,k); } }
-  { t:=c.inherited.len()*2; if (t<64) t=64; { z: Declaration = {}; k:=t-c.inherited.len(); try c.inherited.pushRepeated(z,k); } }
-  { t:=c.vars.len()*2; if (t<64) t=64; { z: Declaration = {}; k:=t-c.vars.len(); try c.vars.pushRepeated(z,k); } }
-  { t:=c.positions.len()*2; if (t<64) t=64; { z: usize = 0; k:=t-c.positions.len(); try c.positions.pushRepeated(z,k); } }
-  { t:=c.variableBytes.len()*2; if (t<4096) t=4096; { z: u8 = 0; k:=t-c.variableBytes.len(); try c.variableBytes.pushRepeated(z,k); } }
-  c.sheetReady=false;
+  // The compiled sheet backs every rule slice: grow it only when the
+  // compile itself failed, so a ready sheet keeps its addresses.
+  if (!c.sheetReady) { t:=c.compiled.len()*2; if (t<4096) t=4096; { z: u8 = 0; k:=t-c.compiled.len(); try c.compiled.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.groups.len()*2; if (t<16) t=16; { z: Condition = {}; k:=t-c.groups.len(); try c.groups.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.sheetRules.len()*2; if (t<64) t=64; { z: SheetRule = {}; k:=t-c.sheetRules.len(); try c.sheetRules.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.frames.len()*2; if (t<16) t=16; { z: Frame = {}; k:=t-c.frames.len(); try c.frames.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.layers.len()*2; if (t<8) t=8; { z: Layer = {}; k:=t-c.layers.len(); try c.layers.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.selected.len()*2; if (t<64) t=64; { z: Rule = {}; k:=t-c.selected.len(); try c.selected.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.dependencies.len()*2; if (t<16) t=16; { z: Dependency = {}; k:=t-c.dependencies.len(); try c.dependencies.pushRepeated(z,k); } }
+  if (!c.planReady) { t:=c.registry.len()*2; if (t<8) t=8; { z: Registration = {}; k:=t-c.registry.len(); try c.registry.pushRepeated(z,k); } }
+  { t:=c.flat.len()*4; if (t<512) t=512; { z: Attribute = {}; k:=t-c.flat.len(); try c.flat.pushRepeated(z,k); } }
+  { t:=c.typed.len()*4; if (t<512) t=512; { z: Attribute = {}; k:=t-c.typed.len(); try c.typed.pushRepeated(z,k); } }
+  { t:=c.labels.len()*4; if (t<32768) t=32768; { z: u8 = 0; k:=t-c.labels.len(); try c.labels.pushRepeated(z,k); } }
+  { t:=c.path.len()*4; if (t<256) t=256; { z: Element = {}; k:=t-c.path.len(); try c.path.pushRepeated(z,k); } }
+  { t:=c.raw.len()*4; if (t<1024) t=1024; { z: Entry = {}; k:=t-c.raw.len(); try c.raw.pushRepeated(z,k); } }
+  { t:=c.projected.len()*4; if (t<1024) t=1024; { z: Entry = {}; k:=t-c.projected.len(); try c.projected.pushRepeated(z,k); } }
+  { t:=c.bytes.len()*4; if (t<32768) t=32768; { z: u8 = 0; k:=t-c.bytes.len(); try c.bytes.pushRepeated(z,k); } }
+  { t:=c.inherited.len()*4; if (t<512) t=512; { z: Declaration = {}; k:=t-c.inherited.len(); try c.inherited.pushRepeated(z,k); } }
+  { t:=c.vars.len()*4; if (t<512) t=512; { z: Declaration = {}; k:=t-c.vars.len(); try c.vars.pushRepeated(z,k); } }
+  { t:=c.positions.len()*4; if (t<512) t=512; { z: usize = 0; k:=t-c.positions.len(); try c.positions.pushRepeated(z,k); } }
+  { t:=c.variableBytes.len()*4; if (t<32768) t=32768; { z: u8 = 0; k:=t-c.variableBytes.len(); try c.variableBytes.pushRepeated(z,k); } }
   return .Ok(true);
 }
 
-fn familyIn(text: str,key: u64) -> str {
-  name: str="font-family";
+fn declarationIn<'t>(text: str<'t>,name: str,key: u64) -> str<'t> {
   for (i: usize=0; i+name.len<=text.len; i++) {
     if (!copyEq(text[i..i+name.len],name)) continue;
     j:=i+name.len;
@@ -224,35 +311,135 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
     size:=match CompiledSheet.compile(source,c.compiled.asMutSlice()) { .Some(v)=>v.encoded().len,.None=>{ return .Ok(.None); } };
     c.compiledSize=size;
     c.sheetReady=true;
+    // Every rule, group and keyframe opens a block: size the program
+    // storage from the brace count instead of retrying until it fits.
+    {
+      blocks: usize=16;
+      layered: usize=8;
+      registered: usize=8;
+      for (i: usize=0;i<source.len;i++) {
+        if (source[i]=='{') blocks++;
+        else if (source[i]=='@' && i+6<=source.len && source[i+1]=='l' && source[i+2]=='a' && source[i+3]=='y' && source[i+4]=='e' && source[i+5]=='r') layered++;
+        else if (source[i]=='@' && i+9<=source.len && source[i+1]=='p' && source[i+2]=='r' && source[i+3]=='o' && source[i+4]=='p' && source[i+5]=='e' && source[i+6]=='r' && source[i+7]=='t' && source[i+8]=='y') registered++;
+      }
+      if (c.groups.len()<blocks) { z: Condition={}; k:=blocks-c.groups.len(); try c.groups.pushRepeated(z,k); }
+      if (c.sheetRules.len()<blocks) { z: SheetRule={}; k:=blocks-c.sheetRules.len(); try c.sheetRules.pushRepeated(z,k); }
+      if (c.frames.len()<blocks) { z: Frame={}; k:=blocks-c.frames.len(); try c.frames.pushRepeated(z,k); }
+      if (c.layers.len()<layered) { z: Layer={}; k:=layered-c.layers.len(); try c.layers.pushRepeated(z,k); }
+      if (c.registry.len()<registered) { z: Registration={}; k:=registered-c.registry.len(); try c.registry.pushRepeated(z,k); }
+    }
+    c.planReady=false;
   }
   sheet:=match CompiledSheet.decode(c.compiled.asSlice()[..c.compiledSize]) { .Some(v)=>v,.None=>{ return .Ok(.None); } };
   env:=Conditions.make(Media.headless(c.width,c.height));
+  sizedGroups:=c.groups.len();
+  sizedRules:=c.sheetRules.len();
+  sizedFrames:=c.frames.len();
+  sizedLayers:=c.layers.len();
   plans: [1]SheetProgram={SheetProgram.make(c.groups.asMutSlice(),c.sheetRules.asMutSlice(),c.frames.asMutSlice())};
   table:=Layers.make(c.layers.asMutSlice());
-  if (!plans[0].load(&sheet,&mut table)) return .Ok(.None);
-  _:=plans[0].update(&env);
-  // Size the rule hash before borrowing the rule storage.
-  {
-    rules: usize=0;
-    table:=plans[0].rules();
-    for (j: usize=0;j<table.len;j++) if (table[j].node.kind==.Style) rules++;
-    buckets: usize=64;
-    while (buckets<rules) buckets*=2;
-    if (c.order.len()<rules*2) { z: u32=0; k:=rules*2-c.order.len(); try c.order.pushRepeated(z,k); }
-    if (c.starts.len()<buckets+2) { z: u32=0; k:=buckets+2-c.starts.len(); try c.starts.pushRepeated(z,k); }
-    if (c.arms.len()<rules*3) { z: AncestorKeys={}; k:=rules*3-c.arms.len(); try c.arms.pushRepeated(z,k); }
-    if (c.armStart.len()<rules+1) { z: u32=0; k:=rules+1-c.armStart.len(); try c.armStart.pushRepeated(z,k); }
+  // Matching, the rule hash and registrations depend only on the sheet
+  // and the viewport its media queries see: prepare them once.
+  loaded:=false;
+  if (!c.planReady || c.planWidth!=c.width || c.planHeight!=c.height) {
+    if (!plans[0].load(&sheet,&mut table)) return .Ok(.None);
+    _:=plans[0].update(&env);
+    loaded=true;
+    // Size the rule hash before borrowing the rule storage.
+    {
+      rules: usize=0;
+      table:=plans[0].rules();
+      for (j: usize=0;j<table.len;j++) if (table[j].node.kind==.Style) rules++;
+      buckets: usize=64;
+      while (buckets<rules) buckets*=2;
+      if (c.order.len()<rules*16) { z: u32=0; k:=rules*16-c.order.len(); try c.order.pushRepeated(z,k); }
+      if (c.starts.len()<buckets+2) { z: u32=0; k:=buckets+2-c.starts.len(); try c.starts.pushRepeated(z,k); }
+      if (c.arms.len()<rules*3) { z: AncestorKeys={}; k:=rules*3-c.arms.len(); try c.arms.pushRepeated(z,k); }
+      if (c.armStart.len()<rules+1) { z: u32=0; k:=rules+1-c.armStart.len(); try c.armStart.pushRepeated(z,k); }
+      // One plan rule per style rule; distinct probes are far fewer.
+      if (c.selected.len()<rules) { z: Rule={}; k:=rules-c.selected.len(); try c.selected.pushRepeated(z,k); }
+      if (c.dependencies.len()<rules) { z: Dependency={}; k:=rules-c.dependencies.len(); try c.dependencies.pushRepeated(z,k); }
+    }
+    {
+      fresh:=match restyle.prepare(plans[..],c.selected.asMutSlice(),c.dependencies.asMutSlice()) {
+        .Some(v)=>v,.None=>{ return .Ok(.None); }
+      };
+      _:=restyle.index(&mut fresh,c.order.asMutSlice(),c.starts.asMutSlice(),c.arms.asMutSlice(),c.armStart.asMutSlice());
+      c.summary=fresh.summary();
+      c.extentsReady=try restyle.attributeExtents(&fresh,&mut c.extents);
+      _:=try restyle.probeKeys(&fresh,&mut c.probeKeys);
+      _:=try restyle.lateralProbes(&fresh,&mut c.lateralIds);
+    }
+    // The program already parsed each enabled @property; later ones win.
+    {
+      slots:=c.registry.asMutSlice();
+      n: usize=0;
+      table:=plans[0].rules();
+      for (j: usize=0;j<table.len;j++) {
+        if (!table[j].enabled || table[j].node.kind!=.Property) continue;
+        reg:=table[j].registration;
+        pos: usize=0;
+        while (pos<n && !exact(slots[pos].name,reg.name)) pos++;
+        if (pos==slots.len) return .Ok(.None);
+        slots[pos]=reg;
+        if (pos==n) n=pos+1;
+      }
+      c.registered=n;
+    }
+    c.starting=false;
+    conditions:=plans[0].conditions();
+    for (i: usize=0;i<conditions.len;i++) c.starting=c.starting || conditions[i].kind==.Starting;
+    c.planReady=true;
+    c.planStamp++;
+    m.startReady=false;
+    c.planWidth=c.width;
+    c.planHeight=c.height;
   }
-  plan:=match restyle.prepare(plans[..],c.selected.asMutSlice(),c.dependencies.asMutSlice()) {
-    .Some(v)=>v,.None=>{ return .Ok(.None); }
-  };
-  _:=restyle.index(&mut plan,c.order.asMutSlice(),c.starts.asMutSlice(),c.arms.asMutSlice(),c.armStart.asMutSlice());
-  count:=match registrations(source,&env.screen,c.registry.asMutSlice()) { .Some(v)=>v,.None=>{ return .Ok(.None); } };
+  plan:=restyle.reuse(c.summary,c.selected.asSlice(),c.dependencies.asSlice(),c.order.asSlice(),c.starts.asSlice(),
+    c.arms.asSlice(),c.armStart.asSlice());
+  plan.marked=c.extentsReady;
+  plan.probeKeys=c.probeKeys.asSlice();
+  plan.lateralIds=c.lateralIds.asSlice();
+  plan.lateralReady=true;
+  count:=c.registered;
+  if (c.hasMemo.len()==0) try c.hasMemo.push(HasMemo.make());
+  c.hasMemo.asMutSlice()[0].clear();
+  plan.hasMemo=c.hasMemo.asMutSlice().ptr;
+  if (c.checks.len()==0) try c.checks.push(restyle.RuleChecks.make(c.scopes.allocator()));
+  if (c.checksFor!=c.planStamp) {
+    _:=try c.checks.asMutSlice()[0].reset(restyle.ruleCount(&plan));
+    c.checksFor=c.planStamp;
+  }
+  plan.checks=c.checks.asMutSlice().ptr;
+  // Selector texts live in the compiled sheet, so their shapes hold
+  // until the plan is prepared again.
+  if (c.shapesFor!=c.planStamp) {
+    rules:=restyle.ruleCount(&plan);
+    _:=try c.shapes.reset(rules*4,rules*48+4096);
+    c.shapesFor=c.planStamp;
+  }
+  plan.shapes=&mut c.shapes;
   // Borrow the owned strings for this pass only. Flatten attributes
   // first so the identities can share one immutable slice.
   al:=c.scopes.allocator();
   ranges:=try Vec<usize>.zeroed(al,slots*2);
   at: usize=0;
+  {
+    // Count first: a short buffer would cost a whole retried pass.
+    total: usize=0;
+    for (id: usize=0; id<slots && id<s.generations.len(); id++) {
+      bytes:=s.attributes.asSlice()[id].asBytes();
+      for (i: usize=0;i<bytes.len;i++) if (bytes[i]==0) total++;
+    }
+    total=total/2+1;
+    if (c.flat.len()<total) { z: Attribute={}; k:=total-c.flat.len(); try c.flat.pushRepeated(z,k); }
+    // selectors.build adds up to a dozen derived attributes and a state
+    // label per element.
+    typed:=total+slots*16;
+    if (c.typed.len()<typed) { z: Attribute={}; k:=typed-c.typed.len(); try c.typed.pushRepeated(z,k); }
+    labels:=slots*128;
+    if (c.labels.len()<labels) { z: u8=0; k:=labels-c.labels.len(); try c.labels.pushRepeated(z,k); }
+  }
   {
     flat:=c.flat.asMutSlice();
     for (id: u32=0; id<@cast<u32>(slots) && id<@cast<u32>(s.generations.len()); id++) {
@@ -304,7 +491,12 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
   };
   settings: Environment={.metrics=env.screen.initial,.registry=c.registry.asSlice()[..count],.inlineStyles=inlineStyles.asSlice()};
   work: Work={c.raw.asMutSlice(),c.projected.asMutSlice(),c.bytes.asMutSlice(),c.inherited.asMutSlice(),
-    c.vars.asMutSlice(),c.positions.asMutSlice(),c.variableBytes.asMutSlice()};
+    c.vars.asMutSlice(),c.positions.asMutSlice(),c.variableBytes.asMutSlice(),.Some(&mut c.grid)};
+  if (!c.force && c.pending.len()!=0) {
+    if (c.inside.len()<c.records.len()) { k:=c.records.len()-c.inside.len(); try c.inside.pushRepeated(false,k); }
+    restyle.mark(&idx,c.records.asMutSlice(),c.extents.asSlice(),c.pending.asSlice(),c.inside.asMutSlice());
+  }
+  c.pending.clear();
   result:=try restyle.update(tree,&idx,&plan,c.records.asMutSlice(),c.values.asMutSlice(),&mut c.scopes,
     c.path.asMutSlice(),&settings,&mut work,c.force);
   if (!result.complete) return .Ok(.None);
@@ -344,20 +536,10 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
   // @starting-style rules apply to an element's first style, and when it
   // stops being display: none. Match them with a second program only when
   // the sheet has any.
-  hasStarting:=false;
-  conditions:=plans[0].conditions();
-  for (i: usize=0;i<conditions.len;i++) hasStarting=hasStarting || conditions[i].kind==.Starting;
-  startEnv:=Conditions.make(Media.headless(c.width,c.height));
-  startEnv.starting=true;
-  starts: [1]SheetProgram={SheetProgram.make(m.groups.asMutSlice(),m.sheetRules.asMutSlice(),m.frames.asMutSlice())};
-  startTable:=Layers.make(m.layers.asMutSlice());
-  if (hasStarting) {
-    if (!starts[0].load(&sheet,&mut startTable)) return .Ok(.None);
-    _:=starts[0].update(&startEnv);
-  }
-  startPlan:=match restyle.prepare(starts[..],m.selected.asMutSlice(),m.dependencies.asMutSlice()) {
-    .Some(v)=>v,.None=>{ return .Ok(.None); }
-  };
+  hasStarting:=c.starting;
+  motionPlan:=plan;
+  motionPlan.motionOnly=true;
+  _:=try restyle.markMotion(&plan);
   items:=idx.items();
   touched:=false;
   for (i: usize=0; i<items.len; i++) {
@@ -375,12 +557,19 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
       mv.generation=generation;
       mv.under=c.values.asSlice()[id];
       mv.shown=false;
+      mv.idle=false;
     }
     if (slot==0) {
-      item: Moving={id,generation,State.make(al,id),Vec<Playback>.new(al),c.values.asSlice()[id],0,0,false};
+      item: Moving={id,generation,State.make(al,id),Vec<Playback>.new(al),c.values.asSlice()[id],0,0,false,false,0};
       try m.moving.push(item);
       slot=@cast<u32>(m.moving.len());
       m.slotOf.asMutSlice()[id]=slot;
+    }
+    // An idle element whose style was not resolved again cannot start a
+    // transition or animation, so skip its cascade.
+    {
+      mv:=&mut m.moving.asMutSlice()[slot-1];
+      if (mv.idle && mv.resolves==record.resolves) { mv.count=0; continue; }
     }
     // The element's own cascade names its transitions and animations.
     n:=idx.path(tree,id,c.path.asMutSlice());
@@ -393,10 +582,15 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
     none: &[Declaration]={};
     input: Inputs={.inlineStyle=inlineStyles.asSlice()[id],.custom=none,.inherited=c.inherited.asSlice()[..vars],
       .registry=c.registry.asSlice()[..count]};
-    if (!restyle.cascade(&plan,c.path.asSlice()[..n],input,&mut cas,&mut copy)) return .Ok(.None);
+    // Only rules that can name transitions or animations take part; a
+    // running animation's keyframes may read anything, so they get the
+    // element's full cascade below.
+    if (!restyle.cascade(&motionPlan,c.path.asSlice()[..n],input,&mut cas,&mut copy)) return .Ok(.None);
     rules: [32]transitions.Rule={};
     noRules: &[transitions.Rule]={};
-    ruleCount:=match transitions.compile(&cas,noRules,rules[..]) { .Some(v)=>v,.None=>0 };
+    plain:=Cascade.make(m.plain.asMutSlice());
+    if (!cas.resolvedInto(&mut plain,m.plainBytes.asMutSlice())) return .Ok(.None);
+    ruleCount:=match transitions.compile(&plain,noRules,rules[..]) { .Some(v)=>v,.None=>0 };
     under:=c.values.asSlice()[id];
     mv:=&mut m.moving.asMutSlice()[slot-1];
     previous:=mv.under;
@@ -406,11 +600,74 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
       noColors: &[Color]={};
       first:=Cascade.make(m.projected.asMutSlice());
       again:=record;
-      if (!restyle.cascade(&startPlan,c.path.asSlice()[..n],input,&mut first,&mut again)) return .Ok(.None);
-      parentStyle:=parent==NONE ? computed.initial() : c.values.asSlice()[parent];
-      starting=match computed.resolve(&first,&parentStyle,env.screen.initial,noColors,m.resolved.asMutSlice(),m.bytes.asMutSlice()) {
-        .Some(v)=>v,.None=>{ return .Ok(.None); }
-      };
+      fresh:=false;
+      if (!m.startReady) {
+        startEnv:=Conditions.make(Media.headless(c.width,c.height));
+        startEnv.starting=true;
+        // The main program storage is already sized for this sheet.
+        if (m.groups.len()<sizedGroups) { z: Condition={}; k:=sizedGroups-m.groups.len(); try m.groups.pushRepeated(z,k); }
+        if (m.sheetRules.len()<sizedRules) { z: SheetRule={}; k:=sizedRules-m.sheetRules.len(); try m.sheetRules.pushRepeated(z,k); }
+        if (m.frames.len()<sizedFrames) { z: Frame={}; k:=sizedFrames-m.frames.len(); try m.frames.pushRepeated(z,k); }
+        if (m.layers.len()<sizedLayers) { z: Layer={}; k:=sizedLayers-m.layers.len(); try m.layers.pushRepeated(z,k); }
+        starts: [1]SheetProgram={SheetProgram.make(m.groups.asMutSlice(),m.sheetRules.asMutSlice(),m.frames.asMutSlice())};
+        startTable:=Layers.make(m.layers.asMutSlice());
+        if (!starts[0].load(&sheet,&mut startTable)) return .Ok(.None);
+        _:=starts[0].update(&startEnv);
+        {
+          rules: usize=0;
+          table:=starts[0].rules();
+          for (j: usize=0;j<table.len;j++) if (table[j].node.kind==.Style) rules++;
+          buckets: usize=64;
+          while (buckets<rules) buckets*=2;
+          if (m.startOrder.len()<rules*16) { z: u32=0; k:=rules*16-m.startOrder.len(); try m.startOrder.pushRepeated(z,k); }
+          if (m.startStarts.len()<buckets+2) { z: u32=0; k:=buckets+2-m.startStarts.len(); try m.startStarts.pushRepeated(z,k); }
+          if (m.startArms.len()<rules*3) { z: AncestorKeys={}; k:=rules*3-m.startArms.len(); try m.startArms.pushRepeated(z,k); }
+          if (m.startArmStart.len()<rules+1) { z: u32=0; k:=rules+1-m.startArmStart.len(); try m.startArmStart.pushRepeated(z,k); }
+          if (m.selected.len()<rules) { z: Rule={}; k:=rules-m.selected.len(); try m.selected.pushRepeated(z,k); }
+          if (m.dependencies.len()<rules) { z: Dependency={}; k:=rules-m.dependencies.len(); try m.dependencies.pushRepeated(z,k); }
+        }
+        prepared:=match restyle.prepare(starts[..],m.selected.asMutSlice(),m.dependencies.asMutSlice()) {
+          .Some(v)=>v,.None=>{ return .Ok(.None); }
+        };
+        _:=restyle.index(&mut prepared,m.startOrder.asMutSlice(),m.startStarts.asMutSlice(),m.startArms.asMutSlice(),
+          m.startArmStart.asMutSlice());
+        m.startSummary=prepared.summary();
+        m.startReady=true;
+        fresh=true;
+      }
+      startPlan:=restyle.reuse(m.startSummary,m.selected.asSlice(),m.dependencies.asSlice(),m.startOrder.asSlice(),
+        m.startStarts.asSlice(),m.startArms.asSlice(),m.startArmStart.asSlice());
+      startPlan.hasMemo=plan.hasMemo;
+      if (m.startChecks.len()==0) try m.startChecks.push(restyle.RuleChecks.make(al));
+      if (fresh) {
+        rules:=restyle.ruleCount(&startPlan);
+        sc:=&mut m.startChecks.asMutSlice()[0];
+        _:=try sc.reset(rules);
+        _:=try sc.only(rules);
+        for (i: usize=0;i<rules;i++) {
+          g:=restyle.conditionOf(&startPlan,i);
+          while (g<m.groups.len()) {
+            if (m.groups.asSlice()[g].kind==.Starting) { sc.include(i); break; }
+            g=m.groups.asSlice()[g].parent;
+          }
+        }
+      }
+      startPlan.checks=m.startChecks.asMutSlice().ptr;
+      // Most elements match no @starting-style rule, and then their
+      // starting style is the style they have now.
+      startPlan.motionOnly=true;
+      quiet: Inputs={.inlineStyle="",.custom=none,.inherited=input.inherited,.registry=input.registry};
+      probe:=record;
+      if (!restyle.cascade(&startPlan,c.path.asSlice()[..n],quiet,&mut first,&mut probe)) return .Ok(.None);
+      if (first.len()!=0) {
+        first.clear();
+        startPlan.motionOnly=false;
+        if (!restyle.cascade(&startPlan,c.path.asSlice()[..n],input,&mut first,&mut again)) return .Ok(.None);
+        parentStyle:=parent==NONE ? computed.initial() : c.values.asSlice()[parent];
+        starting=match computed.resolve(&first,&parentStyle,env.screen.initial,noColors,m.resolved.asMutSlice(),m.bytes.asMutSlice()) {
+          .Some(v)=>v,.None=>{ return .Ok(.None); }
+        };
+      }
     }
     mv.shown=shown;
     _:=try mv.state.change(tree,rt,now,&previous,&under,&starting,rules[..ruleCount]);
@@ -419,7 +676,13 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
     _:=try mv.state.sample(tree,rt,now,&mut out);
     list: [16]Animation={};
     noAnimations: &[Animation]={};
-    total:=match animations.compile(&cas,noAnimations,list[..]) { .Some(v)=>v,.None=>0 };
+    total:=match animations.compile(&plain,noAnimations,list[..]) { .Some(v)=>v,.None=>0 };
+    if (total!=0) {
+      // Keyframes may read any property of the element.
+      cas.clear();
+      again:=record;
+      if (!restyle.cascade(&plan,c.path.asSlice()[..n],input,&mut cas,&mut again)) return .Ok(.None);
+    }
     while (mv.plays.len()>total) {
       last:=mv.plays.len()-1;
       _:=try mv.plays.asMutSlice()[last].cancel(tree,rt);
@@ -428,6 +691,12 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
     while (mv.plays.len()<total) try mv.plays.push(Playback.make(al,id));
     for (k: usize=0;k<total;k++) {
       points: usize=0;
+      // The program's keyframes are only needed while something animates.
+      if (!loaded) {
+        if (!plans[0].load(&sheet,&mut table)) return .Ok(.None);
+        _:=plans[0].update(&env);
+        loaded=true;
+      }
       if let .Some(d)=keyframes.find(plans[..],list[k].name) {
         place: Scope={.normal=&cas,.base=&under,.metrics=env.screen.initial,.custom=c.inherited.asSlice()[..vars],
           .registry=c.registry.asSlice()[..count]};
@@ -445,6 +714,8 @@ fn pass(s: &Strings,c: &mut Cache,m: &mut Motion,an: &mut Anchoring,rt: &mut Run
       if (!value.same(fields.read(&under,f))) try m.overrides.push({f,value});
     }
     mv.count=m.overrides.len()-mv.first;
+    mv.idle=!waiting && total==0 && mv.count==0;
+    mv.resolves=record.resolves;
     touched=touched || mv.count!=0;
   }
   if (!touched) return .Ok(.Some(result));
@@ -473,12 +744,14 @@ impl Styled {
       Vec<Dependency>.new(a), Vec<Registration>.new(a), Vec<Element>.new(a), Vec<Attribute>.new(a), Vec<Attribute>.new(a), Vec<u8>.new(a),
       Vec<Element>.new(a), Vec<Entry>.new(a), Vec<Entry>.new(a), Vec<u8>.new(a), Vec<Declaration>.new(a),
       Vec<Declaration>.new(a), Vec<usize>.new(a), Vec<u8>.new(a), false, true, NONE, NONE, NONE, 0, true, 0, 0,
-      Vec<u32>.new(a), Vec<u32>.new(a), Vec<AncestorKeys>.new(a), Vec<u32>.new(a) };
+      Vec<u32>.new(a), Vec<u32>.new(a), Vec<AncestorKeys>.new(a), Vec<u32>.new(a), false, {}, 0, false, 0, 0,
+      Vec<HasMemo>.new(a), Vec<restyle.AttrExtent>.new(a), Vec<restyle.Pending>.new(a), Vec<bool>.new(a), false, Vec<u64>.new(a), CAUSE_SET_ROOT, Vec<restyle.RuleChecks>.new(a), 0, 0, Vec<u32>.new(a), GridLog.make(a), SelectorShapes.make(a), 0 };
     motion: Motion = { Vec<Moving>.new(a), Vec<u32>.new(a), Vec<Override>.new(a), Vec<Entry>.new(a), Vec<Entry>.new(a),
       Vec<u8>.new(a), Vec<Point>.new(a), Vec<Condition>.new(a), Vec<SheetRule>.new(a), Vec<Frame>.new(a),
-      Vec<Layer>.new(a), Vec<Rule>.new(a), Vec<Dependency>.new(a), Vec<Entry>.new(a), false };
+      Vec<Layer>.new(a), Vec<Rule>.new(a), Vec<Dependency>.new(a), Vec<Entry>.new(a), false, false, {},
+      Vec<u32>.new(a), Vec<u32>.new(a), Vec<AncestorKeys>.new(a), Vec<u32>.new(a), Vec<restyle.RuleChecks>.new(a), Vec<Entry>.new(a), Vec<u8>.new(a) };
     anchoring: Anchoring = { ByteBuf.new(a), Vec<u32>.new(a) };
-    return { a, strings, cache, motion, Vec<Popup>.new(a), anchoring, {} };
+    return { a, strings, cache, motion, Vec<Popup>.new(a), anchoring, {}, false, 0, 0, ByteBuf.new(a), Vec<u32>.new(a), Vec<ByteBuf>.new(a) };
   }
 
   fn slot(self: &mut Self,tree: &Tree,id: u32) -> Result<bool,AllocError> {
@@ -496,6 +769,7 @@ impl Styled {
     // A recycled slot starts without the previous node's identity.
     if (s.generations.asSlice()[id]!=n.generation) {
       self.cache.changed=true;
+      self.revision++;
       s.generations.asMutSlice()[id]=n.generation;
       s.tags.asMutSlice()[id].clear();
       s.names.asMutSlice()[id].clear();
@@ -516,9 +790,60 @@ impl Styled {
 
   // Replaces every stylesheet. Rules apply in source order.
   pub fn setSheet(self: &mut Self,source: str) -> Result<bool,AllocError> {
+    self.base.clear();
+    try self.base.pushStr(source);
+    return self.combine();
+  }
+
+  // Adopts a sheet compiled with CompiledSheet.compile (the bytes of its
+  // encoded()), after the setSheet text and earlier adopted sheets.
+  // Adopting an id again replaces that sheet in place. Reports false for
+  // bytes that do not decode.
+  pub fn adoptCompiledSheet(self: &mut Self,id: u32,bytes: &[u8]) -> Result<bool,AllocError> {
+    sheet:=match CompiledSheet.decode(bytes) { .Some(v)=>v,.None=>{ return .Ok(false); } };
+    text:=ByteBuf.new(self.alloc);
+    if (!try writeNodes(sheet.nodes(),&mut text,0)) return .Ok(false);
+    at:=self.sheetIds.len();
+    for (i: usize=0;i<self.sheetIds.len();i++) if (self.sheetIds.asSlice()[i]==id) at=i;
+    if (at==self.sheetIds.len()) {
+      try self.sheetIds.push(id);
+      try self.sheetTexts.push(text);
+    } else {
+      buf:=&mut self.sheetTexts.asMutSlice()[at];
+      buf.clear();
+      try buf.pushStr(text.asStr());
+    }
+    return self.combine();
+  }
+
+  pub fn replaceCompiledSheet(self: &mut Self,id: u32,bytes: &[u8]) -> Result<bool,AllocError> {
+    return self.adoptCompiledSheet(id,bytes);
+  }
+
+  // Reports false for an id that was never adopted.
+  pub fn removeSheet(self: &mut Self,id: u32) -> Result<bool,AllocError> {
+    for (i: usize=0;i<self.sheetIds.len();i++) {
+      if (self.sheetIds.asSlice()[i]!=id) continue;
+      self.sheetIds.asMutSlice()[i]=NONE;
+      self.sheetTexts.asMutSlice()[i].clear();
+      return self.combine();
+    }
+    return .Ok(false);
+  }
+
+  fn combine(self: &mut Self) -> Result<bool,AllocError> {
+    all:=ByteBuf.new(self.alloc);
+    try all.pushStr(self.base.asStr());
+    for (i: usize=0;i<self.sheetTexts.len();i++) {
+      try all.pushStr("\n");
+      try all.pushStr(self.sheetTexts.asSlice()[i].asStr());
+    }
+    source:=all.asStr();
     if (!try Styled.assign(&mut self.strings.source,source)) return .Ok(true);
     if (!try nesting.flatten(self.alloc,source,&mut self.strings.flat)) self.strings.flat.clear();
+    self.revision++;
     self.cache.sheetReady=false;
+    if (!self.cache.force) self.cache.cause=CAUSE_ADOPT_SHEET;
     self.cache.force=true;
     self.cache.changed=true;
     return .Ok(true);
@@ -526,26 +851,26 @@ impl Styled {
 
   pub fn setTag(self: &mut Self,tree: &Tree,id: u32,value: str) -> Result<Status,AllocError> {
     if (!try self.slot(tree,id)) return .Ok(.UnknownNode);
-    if (try Styled.assign(&mut self.strings.tags.asMutSlice()[id],value)) self.cache.changed=true;
+    if (try Styled.assign(&mut self.strings.tags.asMutSlice()[id],value)) { self.cache.changed=true; self.revision++; }
     return .Ok(.Ok);
   }
 
   pub fn setId(self: &mut Self,tree: &Tree,id: u32,value: str) -> Result<Status,AllocError> {
     if (!try self.slot(tree,id)) return .Ok(.UnknownNode);
-    if (try Styled.assign(&mut self.strings.names.asMutSlice()[id],value)) self.cache.changed=true;
+    if (try Styled.assign(&mut self.strings.names.asMutSlice()[id],value)) { self.cache.changed=true; self.revision++; }
     return .Ok(.Ok);
   }
 
   pub fn setClasses(self: &mut Self,tree: &Tree,id: u32,value: str) -> Result<Status,AllocError> {
     if (!try self.slot(tree,id)) return .Ok(.UnknownNode);
-    if (try Styled.assign(&mut self.strings.classes.asMutSlice()[id],value)) self.cache.changed=true;
+    if (try Styled.assign(&mut self.strings.classes.asMutSlice()[id],value)) { self.cache.changed=true; self.revision++; }
     return .Ok(.Ok);
   }
 
   // Inline declarations, as in a style attribute.
   pub fn setStyle(self: &mut Self,tree: &Tree,id: u32,value: str) -> Result<Status,AllocError> {
     if (!try self.slot(tree,id)) return .Ok(.UnknownNode);
-    if (try Styled.assign(&mut self.strings.styles.asMutSlice()[id],value)) self.cache.changed=true;
+    if (try Styled.assign(&mut self.strings.styles.asMutSlice()[id],value)) { self.cache.changed=true; self.revision++; }
     return .Ok(.Ok);
   }
 
@@ -555,7 +880,9 @@ impl Styled {
     if (name.len==0) return .Ok(.OutOfRange);
     if (!try self.slot(tree,id)) return .Ok(.UnknownNode);
     _:=try self.dropAttribute(id,name);
+    try self.attributeChanged(tree,id,name);
     self.cache.changed=true;
+    self.revision++;
     buf:=&mut self.strings.attributes.asMutSlice()[id];
     try buf.pushStr(name);
     try buf.push(0);
@@ -566,8 +893,31 @@ impl Styled {
 
   pub fn removeAttribute(self: &mut Self,tree: &Tree,id: u32,name: str) -> Result<Status,AllocError> {
     if (!try self.slot(tree,id)) return .Ok(.UnknownNode);
-    if (try self.dropAttribute(id,name)) self.cache.changed=true;
+    if (try self.dropAttribute(id,name)) {
+      try self.attributeChanged(tree,id,name);
+      self.cache.changed=true;
+      self.revision++;
+    }
     return .Ok(.Ok);
+  }
+
+  // Remember the change for the next pass's attribute extents. Past a
+  // few hundred changes a complete restyle is cheaper.
+  fn attributeChanged(self: &mut Self,tree: &Tree,id: u32,name: str) -> Result<bool,AllocError> {
+    if (self.cache.force) return .Ok(true);
+    // An element without a style yet is restyled whole.
+    if (id>=self.cache.records.len()) return .Ok(true);
+    record:=&self.cache.records.asSlice()[id];
+    if (record.resolves==0) return .Ok(true);
+    match tree.view(id) { .Some(n)=>{ if (n.generation!=record.generation()) return .Ok(true); },.None=>{ return .Ok(true); } }
+    if (self.cache.pending.len()>=256) {
+      self.cache.pending.clear();
+      if (!self.cache.force) self.cache.cause=CAUSE_OTHER;
+      self.cache.force=true;
+      return .Ok(true);
+    }
+    try self.cache.pending.push({id,restyle.attributeKey(name)});
+    return .Ok(true);
   }
 
   fn dropAttribute(self: &mut Self,id: u32,name: str) -> Result<bool,AllocError> {
@@ -590,7 +940,22 @@ impl Styled {
     return .Ok(found);
   }
 
+  // The stylesheet text and each node's identity and inline style, as
+  // set. An inspector lists matched rules and declarations from them.
+  pub fn sheet(self: &Self) -> str { return self.strings.source.asStr(); }
+  pub fn tag(self: &Self,id: u32) -> str { return text(&self.strings.tags,id); }
+  pub fn elementId(self: &Self,id: u32) -> str { return text(&self.strings.names,id); }
+  pub fn classes(self: &Self,id: u32) -> str { return text(&self.strings.classes,id); }
+  pub fn inlineStyle(self: &Self,id: u32) -> str { return text(&self.strings.styles,id); }
+
   // The computed style from the last complete pass.
+  // Matches every element again on the next restyle, as after a sheet
+  // change. Checks use it to compare incremental restyles with a full one.
+  pub fn restyleAll(self: &mut Self) {
+    self.cache.force=true;
+    self.cache.changed=true;
+  }
+
   pub fn computed(self: &Self,id: u32) -> Option<&Computed> {
     if (id>=self.cache.values.len() || id>=self.cache.records.len() ||
         self.cache.records.asSlice()[id].resolves==0) return .None;
@@ -612,6 +977,7 @@ impl Styled {
     if (width!=c.width || height!=c.height) {
       c.width=width;
       c.height=height;
+      if (!c.force) c.cause=CAUSE_MEDIA;
       c.force=true;
       c.changed=true;
     }
@@ -620,6 +986,7 @@ impl Styled {
     // hover, press and focus targets.
     if (!c.changed && !self.motion.animating && tree.ready() && c.hover==hover && c.focus==tree.focused() && c.press==tree.pressed()) {
       self.last={.complete=true};
+      self.lastFull=false;
       return .Ok(true);
     }
     c.hover=hover;
@@ -634,8 +1001,11 @@ impl Styled {
       match try pass(&self.strings,&mut self.cache,&mut self.motion,&mut self.anchoring,rt,now,tree,hover,slots) {
         .Some(status)=>{
           self.last=status;
+          self.lastFull=self.cache.force;
+          self.lastCause=self.cache.force ? self.cache.cause : 0;
           self.cache.force=false;
           self.cache.changed=false;
+          if (try self.cache.grid.build(tree,self.cache.values.asMutSlice())) _:=tree.keepTracks(self.cache.grid.tracks());
           for (id: u32=0; id<@cast<u32>(slots); id++) {
             if (!tree.contains(id) || self.cache.records.asSlice()[id].resolves==0) continue;
             if (self.popupIndex(id)!=NONE) continue;
@@ -653,6 +1023,7 @@ impl Styled {
         .None=>{
           try enlarge(self.alloc,&mut self.cache);
           try enlargeMotion(&mut self.motion);
+          if (!self.cache.force) self.cache.cause=CAUSE_OTHER;
           self.cache.force=true;
         },
       }
@@ -712,11 +1083,15 @@ impl Styled {
 
   // The font-family text whose familyKey is key, from the stylesheet or
   // an inline style, or "" when unknown.
-  pub fn familyName(self: &Self,key: u64) -> str {
-    found:=familyIn(self.strings.source.asStr(),key);
+  pub fn familyName(self: &Self,key: u64) -> str { return self.declarationText("font-family",key); }
+
+  // The text of a `name` declaration whose computed.familyKey hash is
+  // key, from the stylesheet or an inline style, or "" when unknown.
+  pub fn declarationText(self: &Self,name: str,key: u64) -> str {
+    found:=declarationIn(self.strings.source.asStr(),name,key);
     if (found.len!=0) return found;
     for (i: usize=0; i<self.strings.styles.len(); i++) {
-      found=familyIn(self.strings.styles.asSlice()[i].asStr(),key);
+      found=declarationIn(self.strings.styles.asSlice()[i].asStr(),name,key);
       if (found.len!=0) return found;
     }
     return "";

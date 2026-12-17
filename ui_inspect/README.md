@@ -6,6 +6,6 @@ A standalone Vel port of the query matching and protocol vocabulary from Silk's 
 * `Session.request` negotiates one-shot protocol 2 and persistent protocol 3, manages subscriptions and decides when to reply. Give in-memory sessions an initial open state.
 * `Reply` writes JSON with string or integer IDs, node geometry, topics and escaped text. Each session advertises its own supported topics.
 
-See [the transport](../ui_inspect_server/) and [Loom adapter](../loom/inspector.vel) for executable integrations. Scene composition, capture, full style inspection and audits remain open.
+See [the transport](../ui_inspect_server/) and [Loom adapter](../loom/inspector.vel) for executable integrations. Capture lives in the [clients](../tools/inspect/) and audits in the [Loom audit](../loom/audit.vel). Style inspection, scene composition and Silk's `describe` text live in the [retained adapter](../ui_inspect_live/). [PARITY.md](../ui_inspect_server/PARITY.md) compares the whole inspector with Silk.
 
 Run `vel run --target tests --backend=direct` and `vel run --target tests --backend=llvm` in this directory.
