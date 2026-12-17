@@ -133,7 +133,7 @@ has an adapter. Here they stay Loom DOM guests in frames.
 
 Use a current self-hosted Vel. Run the following from `loom/guide/native`,
 including when launching an existing binary, so that Album can read
-`../assets/`. Album, Hello, Search, Swatches and the tree window run the
+`../assets/`. Album, Hello, Pad, Search, Swatches and the tree window run the
 loom.ui ports of the original examples in [views](views) behind
 loom.host's `Host`, drawn on the CPU ([windows.vel](native/windows.vel)).
 The commands require X11. For readback checks use a disposable 24-bit X
@@ -145,7 +145,7 @@ vel run --backend=direct -O3 -- swatches
 for backend in direct llvm
 do
   vel build --backend="$backend" -O3 --cfg allocChecks || exit 1
-  for app in album hello search swatches tree-window
+  for app in album hello search swatches tree-window pad
   do
     .vel-cache/out/loom_guide_native "$app" --check || exit 1
   done
@@ -160,6 +160,9 @@ a color and closes the preview from its own window.
 Album serves its photos from `../assets/` as the view names them,
 draws its SVG icons in their text color, uses the two Geist faces and
 checks selection, the like button, the liked filter and typed search.
+Pad types a note, asks before a close loses it, keeps editing, copies the
+note, cancels a save (this host has no file dialogs) and then discards
+and closes.
 
 ### Shots
 
@@ -175,13 +178,15 @@ python3 shots.py --strict
 python3 shots.py --reference <ui-docs-shots output> --sheet /tmp/sheets native-hello
 ```
 
-Not ported yet: `native-pad` and `native-pad-closing` (multiline
-input), `native-plans-sheet` and `native-inbox-tailwind` (loom.ui does
-not yet apply stylesheets to class names).
+`native-plans-sheet` and `native-inbox-tailwind` adopt their stylesheets
+with `Ui.adoptStyleSheet`, which styles the view through silkui's Styled
+engine. The inbox is drawn but left out of the strict set: its card is
+`width: min(100%, 26rem)`, and layout does not resolve min() sizes with a
+percentage yet.
 
-Pad shares its model with [the native Loom examples](../examples/native/README.md)
-and supports both CPU and WebGPU drawing. Run these commands from
-`loom/examples/native`.
+The older Pad with real menus, file dialogs and WebGPU drawing lives with
+[the native Loom examples](../examples/native/README.md). Run these
+commands from `loom/examples/native`.
 
 ```sh
 vel run --backend=llvm -O3 -- --pad --cpu
