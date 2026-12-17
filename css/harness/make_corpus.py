@@ -377,6 +377,7 @@ def main():
     counts["typed"] = write("typed", typed_lines)
     counts["unparsed"] = write("unparsed", unparsed_lines)
     counts["cascade"] = write("cascade", cascade_cases())
+    counts["matrix"] = write("matrix", matrix_cases(lits))
     mutate_lines, style_lines = mutation_cases(pairs, lits)
     counts["mutate"] = write("mutate", mutate_lines)
     counts["style"] = write("style", style_lines)
@@ -483,6 +484,38 @@ def join_escape(steps):
     """The script field: steps joined by 0x1e, their arguments by 0x1f."""
     script = "\x1e".join("\x1f".join(step) for step in steps)
     return escape(script.encode("utf-8", "surrogateescape"))
+
+
+def matrix_cases(lits):
+    """DOMMatrix strings: transform functions alone, in pairs, and test literals."""
+    import random
+    rng = random.Random(11)
+    functions = [
+        "translate(10px)", "translate(10px, 20px)", "translate(1e3px,-0.5px)", "translateX(5px)",
+        "translateY(-3px)", "translateZ(2px)", "translate3d(1px, 2px, 3px)", "scale(2)", "scale(2, 0.5)",
+        "scaleX(-1)", "scaleY(3)", "scaleZ(2)", "scale3d(1, 2, 3)", "rotate(45deg)", "rotate(1rad)",
+        "rotate(0.25turn)", "rotate(100grad)", "rotate(-90deg)", "rotateX(30deg)", "rotateY(60deg)",
+        "rotateZ(15deg)", "rotate3d(1, 1, 0, 45deg)", "rotate3d(0, 0, 0, 10deg)", "skew(10deg)",
+        "skew(10deg, 20deg)", "skewX(30deg)", "skewY(-30deg)", "matrix(1, 2, 3, 4, 5, 6)",
+        "matrix(2,0,0,2,0,0)", "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,5,6,7,1)",
+        "matrix3d(2,0,0,0,0,2,0,0,0,0,2,0,0,0,0,1)", "perspective(100px)", "perspective(none)",
+        "perspective(0)", "rotate(calc(1turn / 8))", "translate(calc(1px + 2px))", "scale(calc(2 * 3))",
+        "rotate(0)", "translate(0)", "translate(1em)", "translate(10%)", "rotate(45)", "scale(50%)",
+        "translate(1px 2px)", "ROTATE(45DEG)", "translate(  1px  ,  2px  )", "scale(0)", "scale(1e308)",
+        "translate(1e308px)", "none", "", "  ", "foo(1)", "translate(1px", "rotate(45deg) /**/",
+        "translate(1px),rotate(2deg)", "scale(-0)", "skew(90deg)", "rotate(1e-7deg)",
+        "matrix(1,0,0,1,0.1,0.2)", "inherit", "translate(-0px, -0px)", "scale(1, 1)",
+    ]
+    out = []
+    for f in functions:
+        out.append(request("matrix", f))
+    for _ in range(1500):
+        k = rng.randint(2, 4)
+        out.append(request("matrix", " ".join(rng.choice(functions[:48]) for _ in range(k))))
+    for lit in lits:
+        if 0 < len(lit) <= 120 and re.search(rb"(translate|rotate|scale|skew|matrix|perspective)", lit):
+            out.append(request("matrix", lit))
+    return out
 
 
 def generated_sheets():
