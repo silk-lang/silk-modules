@@ -4,7 +4,9 @@
 # Set ESBUILD to a local esbuild binary to skip npx.
 set -e
 cd "$(dirname "$0")"
-work=$(mktemp -d)
+# A fixed staging directory keeps the bundle's path comments stable.
+work=.bundle
+rm -rf "$work"
 trap 'rm -rf "$work"' EXIT
 python3 prepare.py polyfill "$work/polyfill"
 cp -r shims native.mjs "$work/"
