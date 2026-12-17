@@ -1,13 +1,44 @@
 // Selected CFF font values. Unlike the fast rendering view, preserve
 // optional entries and distinguish malformed and missing resources.
-import fonts.cff { standardId, subfont }
-import fonts.cff_dict { Entries, Entry, Matrix }
+import fonts.charstring { standardId }
+import fonts.cff_dict { Entries, Entry, Matrix, ShallowEntries, fontDict, privateDict }
 import fonts.cff_index { Container, Index }
 import fonts.names_data
 import fonts.parse { Font, fontTable }
-import fonts.view { word, fits }
+import fonts.view { word, fits, wide }
 import fonts.variation_store { Coords }
 pub import fonts.cff_dict { normalized }
+
+// FDSelect lookup. Ranges follow a binary search over possibly unsorted
+// data, with the sentinel bounding the last range found.
+// A big-endian value of two or four bytes, read here so that it inlines.
+fn rangeValue(b: str, at: usize, width: usize) -> usize {
+  v := (@cast<usize>(b[at]) << 8) | @cast<usize>(b[at+1]);
+  if (width == 2) return v;
+  return (v << 16) | (@cast<usize>(b[at+2]) << 8) | @cast<usize>(b[at+3]);
+}
+
+pub fn subfont(select: str, glyph: usize) -> Option<usize> {
+  if (select.len == 0) return .Some(0);
+  if (select[0] == 0) return glyph < select.len-1 ? .Some(@cast<usize>(select[glyph+1])) : .None;
+  if (select[0] != 3 && select[0] != 4) return .None;
+  width: usize = select[0] == 3 ? 2 : 4;
+  stride := width+width/2;
+  base := 1+width;
+  n := wide(select,1,width);
+  if (n == 0 || n > select.len/stride || !fits(select,base,n*stride+width)) return .None;
+  size := n;
+  low: usize = 0;
+  while (size > 1) {
+    half := size/2;
+    if (rangeValue(select,base+(low+half)*stride,width) <= glyph) low += half;
+    size -= half;
+  }
+  if (rangeValue(select,base+low*stride,width) > glyph && low > 0) low--;
+  at := base+low*stride;
+  if (glyph < rangeValue(select,at,width) || glyph >= rangeValue(select,base+n*stride,width)) return .None;
+  return .Some(width == 2 ? @cast<usize>(select[at+2]) : (@cast<usize>(select[at+4]) << 8) | @cast<usize>(select[at+5]));
+}
 
 pub struct Model<'a> {
   pub bytes: str<'a>,
@@ -59,65 +90,111 @@ impl<'a> Model<'a> {
 
   // A standalone CFF can contain several fonts and lack a head table.
   // In that case derive the em size from the selected font's matrix.
-  pub fn read(c: Container<'a>, id: usize, units: Option<usize>) -> Self {
-    f: Self = {};
-    f.bytes = c.bytes;
-    f.strings = c.strings;
-    f.v2 = c.v2;
-    f.globals = c.globals;
-    f.underline = -6553600;
-    f.thickness = 3276800;
-    if (c.v2) { f.charset = 4294967295; f.encoding = 4294967295; }
-    for (i: usize = 0; i < 6; i++) f.ids[i] = 65536;
-    if (c.bytes.len == 0 || c.bytes[0] != (c.v2 ? 2 : 1)) { f.error = "Malformed"; return f; }
-    top := match c.topDictionary(id) {
-      .Some(v) => v, .None => { f.error = "Malformed"; return f; },
-    };
-    iter := Entries.new(top);
-    coords: Coords = {};
-    ros := false;
-    haveChars := false;
-    while (true) {
-      e := match iter.next("",&coords) { .Some(v) => v, .None => { break; }, };
-      if (e.error.len != 0) continue;
-      op := e.op;
-      at := @cast<usize>(e.value);
-      if (op <= 4) f.ids[op] = at;
-      if (op == 32) f.ids[5] = at;
-      if (op == 5) for (i: usize = 0; i < 4; i++) f.bbox[i] = e.values[i];
-      if (op == 33) f.fixedPitch = e.value != 0;
-      if (op == 34) f.angle = e.value;
-      if (op == 35) f.underline = e.value;
-      if (op == 36) f.thickness = e.value;
-      if (op == 39) f.matrix = normalized(e.matrix);
-      if (op == 62) ros = true;
-      if (op == 15) f.charset = at & 4294967295;
-      if (op == 16) f.encoding = at & 4294967295;
-      if (op == 17 || op == 68) {
-        match parseIndex(c.bytes,at,c.v2) {
-          .Some(ix) => {
-            if (op == 17) { f.chars = ix; haveChars = true; }
-            else { f.fds = ix; f.hasArray = true; }
-          },
-          .None => { if (op == 17) haveChars = false; else f.hasArray = false; },
-        }
-      }
-      if (op == 69) f.select = fdSelect(c.bytes,at);
-      if (op == 18) {
-        if (e.end > c.bytes.len) { f.error = "Malformed"; return f; }
-        f.privateStart = e.start;
-        f.privateEnd = e.end;
-      }
-      if (op == 24 && c.v2) {
-        if (!fits(c.bytes,at,10)) { f.error = "Malformed"; return f; }
-        f.store = at+2;
+  // Field by field, without a temporary copy of the model.
+  fn reset(self: &mut Self, c: &Container<'a>) {
+    empty: Index = {};
+    self.bytes = c.bytes;
+    self.v2 = c.v2;
+    self.strings = c.strings;
+    self.globals = c.globals;
+    self.chars = empty;
+    self.fds = empty;
+    self.select = "";
+    self.hasArray = false;
+    self.charset = c.v2 ? 4294967295 : 0;
+    self.encoding = c.v2 ? 4294967295 : 0;
+    self.privateStart = 0;
+    self.privateEnd = 0;
+    self.store = 0;
+    self.matrix = {};
+    self.error = "";
+    for (i: usize = 0; i < 6; i++) self.ids[i] = 65536;
+    for (i: usize = 0; i < 4; i++) self.bbox[i] = 0;
+    self.fixedPitch = false;
+    self.angle = 0;
+    self.underline = -6553600;
+    self.thickness = 3276800;
+    self.upem = 0;
+  }
+
+  // Applies one Top DICT entry. False when the font is malformed. Flags
+  // hold whether a ROS entry was seen and whether CharStrings were read.
+  fn apply(self: &mut Self, c: &Container<'a>, e: &Entry, flags: &mut [2]bool) -> bool {
+    f := self;
+    if (e.error.len != 0) return true;
+    op := e.op;
+    at := @cast<usize>(e.value);
+    if (op <= 4) f.ids[op] = at;
+    if (op == 32) f.ids[5] = at;
+    if (op == 5) for (i: usize = 0; i < 4; i++) f.bbox[i] = e.values[i];
+    if (op == 33) f.fixedPitch = e.value != 0;
+    if (op == 34) f.angle = e.value;
+    if (op == 35) f.underline = e.value;
+    if (op == 36) f.thickness = e.value;
+    if (op == 39) f.matrix = normalized(e.matrix);
+    if (op == 62) flags[0] = true;
+    if (op == 15) f.charset = at & 4294967295;
+    if (op == 16) f.encoding = at & 4294967295;
+    if (op == 17 || op == 68) {
+      match parseIndex(c.bytes,at,c.v2) {
+        .Some(ix) => {
+          if (op == 17) { f.chars = ix; flags[1] = true; }
+          else { f.fds = ix; f.hasArray = true; }
+        },
+        .None => { if (op == 17) flags[1] = false; else f.hasArray = false; },
       }
     }
+    if (op == 69) f.select = fdSelect(c.bytes,at);
+    if (op == 18) {
+      if (e.end > c.bytes.len) { f.error = "Malformed"; return false; }
+      f.privateStart = e.start;
+      f.privateEnd = e.end;
+    }
+    if (op == 24 && c.v2) {
+      if (!fits(c.bytes,at,10)) { f.error = "Malformed"; return false; }
+      f.store = at+2;
+    }
+    return true;
+  }
+
+  pub fn read(c: Container<'a>, id: usize, units: Option<usize>) -> Self {
+    f: Self = {};
+    f.load(&c,id,units);
+    return f;
+  }
+
+  // Model.read into an existing model, which avoids copying it.
+  pub fn load(self: &mut Self, c: &Container<'a>, id: usize, units: Option<usize>) {
+    f := self;
+    f.reset(c);
+    if (c.bytes.len == 0 || c.bytes[0] != (c.v2 ? 2 : 1)) { f.error = "Malformed"; return; }
+    top := match c.topDictionary(id) {
+      .Some(v) => v, .None => { f.error = "Malformed"; return; },
+    };
+    // Most Top DICTs fit the small stack. Otherwise read them again with
+    // the full one.
+    flags: [2]bool = {};
+    shallow: ShallowEntries = {};
+    shallow.start(top);
+    while (shallow.next()) {
+      if (!f.apply(c,&shallow.entry,&mut flags)) return;
+    }
+    if (shallow.deep) {
+      f.reset(c);
+      flags[0] = false;
+      flags[1] = false;
+      iter := Entries.new(top);
+      coords: Coords = {};
+      while let .Some(e) = iter.next("",&coords) {
+        if (!f.apply(c,&e,&mut flags)) return;
+      }
+    }
+    ros := flags[0];
+    haveChars := flags[1];
     if (!haveChars || !f.hasArray && (ros || c.v2)) f.error = "MissingResource";
     f.upem = match units {
-      .Some(n) => n, .None => f.matrix.scale == 0 ? 1000 : @cast<usize>(f.matrix.scale),
+      .Some(n) => n, .None => !f.matrix.present ? 1000 : @cast<usize>(f.matrix.scale),
     };
-    return f;
   }
 
   pub fn subfonts(self: &Self) -> usize {
@@ -224,6 +301,68 @@ impl<'a> Model<'a> {
   }
 }
 
+// Typed hinting parameters of a Private DICT, as the original's
+// HintedSubfont reports them. Values are signed 16.16 bits. Blue zones
+// keep at most seven pairs and stem snaps at most twelve widths.
+pub const MAX_BLUE_VALUES: usize = 7;
+pub const MAX_STEM_SNAPS: usize = 12;
+
+pub struct BlueRegion { pub first: i32, pub second: i32 }
+
+pub struct Blues {
+  regions: [7]BlueRegion,
+  count: usize,
+}
+
+impl Blues {
+  pub fn new(values: &[i32]) -> Self {
+    b: Self = {};
+    b.count = values.len/2 > MAX_BLUE_VALUES ? MAX_BLUE_VALUES : values.len/2;
+    for (i: usize = 0; i < b.count; i++) b.regions[i] = BlueRegion {values[2*i],values[2*i+1]};
+    return b;
+  }
+
+  pub fn values(self: &Self) -> &[BlueRegion] { return self.regions[..self.count]; }
+}
+
+pub struct StemSnaps {
+  items: [12]i32,
+  count: usize,
+}
+
+impl StemSnaps {
+  pub fn new(values: &[i32]) -> Self {
+    s: Self = {};
+    s.count = values.len > MAX_STEM_SNAPS ? MAX_STEM_SNAPS : values.len;
+    for (i: usize = 0; i < s.count; i++) s.items[i] = values[i];
+    return s;
+  }
+
+  pub fn values(self: &Self) -> &[i32] { return self.items[..self.count]; }
+}
+
+pub struct HintingParams {
+  pub blues: Blues,
+  pub familyBlues: Blues,
+  pub otherBlues: Blues,
+  pub familyOtherBlues: Blues,
+  pub blueScale: i32,
+  pub blueShift: i32,
+  pub blueFuzz: i32,
+  pub languageGroup: i32,
+}
+
+impl HintingParams {
+  // BlueScale 0.039625, BlueShift 7 and BlueFuzz 1 when the DICT omits them.
+  pub fn defaults() -> Self {
+    p: Self = {};
+    p.blueScale = 2597;
+    p.blueShift = 458752;
+    p.blueFuzz = 65536;
+    return p;
+  }
+}
+
 pub struct Subfont {
   pub error: str<'static>,
   pub subrs: usize,
@@ -231,20 +370,65 @@ pub struct Subfont {
   pub nominalWidth: i32,
   pub vsIndex: usize,
   pub matrix: Matrix,
-  pub blues: [4]Entry,
-  pub blueScale: i64,
-  pub blueShift: i64,
-  pub blueFuzz: i64,
-  pub languageGroup: i64,
 }
 
+pub struct HintedSubfont { pub subfont: Subfont, pub hinting: HintingParams }
+
 impl Subfont {
+  // The subfont as drawing reads it. Hinting entries of the Private DICT
+  // are skipped, so their operands have no effect on the other entries.
+  // The subfont when its DICTs need neither the full operand stack nor
+  // the variation store, so that it does not depend on coordinates.
+  pub fn readFixed(f: &Model, id: usize) -> Option<Self> {
+    sub: Self = {};
+    if (Subfont.shallow(f,id,&mut sub)) return .Some(sub);
+    return .None;
+  }
+
   pub fn read(f: &Model, id: usize, coords: &Coords) -> Self {
     sub: Self = {};
+    if (Subfont.shallow(f,id,&mut sub)) return sub;
+    unused := HintingParams.defaults();
+    return Subfont.load(f,id,coords,&mut unused,false);
+  }
+
+  // The common case without the full operand stack. False when the DICTs
+  // need it, and then load reads them.
+  fn shallow(f: &Model, id: usize, sub: &mut Self) -> bool {
     sub.defaultWidth = .None;
-    sub.blueScale = 2597;
-    sub.blueShift = 458752;
-    sub.blueFuzz = 65536;
+    start := f.privateStart;
+    end := f.privateEnd;
+    if (f.hasArray) {
+      bytes := match f.fds.get(id) {
+        .Some(b) => b, .None => { sub.error = "Malformed"; return true; },
+      };
+      top := match fontDict(bytes) { .Some(v) => v, .None => { return false; } };
+      if (top.hasMatrix) sub.matrix = top.matrix;
+      if (top.error.len != 0) { sub.error = top.error; return true; }
+      if (!top.found) { sub.error = "MissingResource"; return true; }
+      start = top.start;
+      end = top.end;
+      if (end > f.bytes.len) { sub.error = "Malformed"; return true; }
+    }
+    if (end < start || end > f.bytes.len || f.store > f.bytes.len) { sub.error = "Malformed"; return true; }
+    values := match privateDict(f.bytes[start..end],start) { .Some(v) => v, .None => { return false; } };
+    sub.subrs = values.subrs;
+    sub.defaultWidth = values.defaultWidth;
+    sub.nominalWidth = values.nominalWidth;
+    sub.error = values.error;
+    return true;
+  }
+
+  // Every Private DICT entry, including the blue zones and parameters.
+  pub fn readHinted(f: &Model, id: usize, coords: &Coords) -> HintedSubfont {
+    h: HintedSubfont = {{},HintingParams.defaults()};
+    h.subfont = Subfont.load(f,id,coords,&mut h.hinting,true);
+    return h;
+  }
+
+  fn load(f: &Model, id: usize, coords: &Coords, hints: &mut HintingParams, hinted: bool) -> Self {
+    sub: Self = {};
+    sub.defaultWidth = .None;
     start := f.privateStart;
     end := f.privateEnd;
     if (f.hasArray) {
@@ -264,6 +448,7 @@ impl Subfont {
     }
     if (end < start || end > f.bytes.len || f.store > f.bytes.len) { sub.error = "Malformed"; return sub; }
     values := Entries.new(f.bytes[start..end]);
+    values.unhinted = !hinted;
     store := f.store == 0 ? "" : f.bytes[f.store..];
     while (true) {
       e := match values.next(store,coords) { .Some(v) => v, .None => { break; }, };
@@ -277,14 +462,25 @@ impl Subfont {
       if (e.op == 22) sub.vsIndex = @cast<usize>(e.value);
       if (e.op == 20) sub.defaultWidth = .Some(@cast<i32>(e.value & -65536));
       if (e.op == 21) sub.nominalWidth = @cast<i32>(e.value & -65536);
-      if (e.op >= 6 && e.op <= 9) sub.blues[e.op-6] = e;
-      if (e.op == 41) sub.blueScale = e.value;
-      if (e.op == 42) sub.blueShift = e.value;
-      if (e.op == 43) sub.blueFuzz = e.value;
-      if (e.op == 49) sub.languageGroup = e.value;
+      if (e.op == 6) hints.blues = Blues.new(e.values[..e.count]);
+      if (e.op == 7) hints.otherBlues = Blues.new(e.values[..e.count]);
+      if (e.op == 8) hints.familyBlues = Blues.new(e.values[..e.count]);
+      if (e.op == 9) hints.familyOtherBlues = Blues.new(e.values[..e.count]);
+      if (e.op == 41) hints.blueScale = @cast<i32>(e.value);
+      if (e.op == 42) hints.blueShift = @cast<i32>(e.value);
+      if (e.op == 43) hints.blueFuzz = @cast<i32>(e.value);
+      if (e.op == 49) hints.languageGroup = @cast<i32>(e.value);
     }
     return sub;
   }
+}
+
+// The subfont of a glyph with its hinting parameters, like the original's
+// subfontHinted. Check the subfont's error before use. An unhinted read
+// leaves the parameters at their defaults.
+
+pub fn subfontHinted(f: &Model, id: usize, coords: &Coords) -> HintedSubfont {
+  return Subfont.readHinted(f,id,coords);
 }
 
 // A standalone CFF has no sfnt Unicode mapping. Retain the native
