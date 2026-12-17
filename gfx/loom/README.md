@@ -114,6 +114,17 @@ room for 296 meshes. The SK3D v1 packet limit stays at 256. A frame
 supports 24 point lights and eight combined text, SVG and path slots.
 Text uses one loaded face per host. Extruded SVG uses one material. The engine's shadow and post filters apply.
 
+The host renders with the engine's default Studio profile, the Silk frame
+pipeline, as upstream does. World planes and pixel layers are decoded from
+sRGB to linear light, tone mapped and encoded again, so a plane shows the
+ACES (or, with `withAgx`, AgX) mapping of its colour, not the raw bytes.
+The tests derive expected colours from that transform. Overlays blend after
+tone mapping and keep their bytes. The sky animates with the frame time.
+
+`View3d.customMesh(CustomMeshHandle.of(&mesh,generation))` draws a
+caller-owned indexed mesh through a geometry slot. Keep the mesh alive while
+a scene shows it and raise the generation after editing it in place.
+
 ## Desktop launcher
 
 Run `vel task graphics prepare` once on x86-64 Linux. With a Vulkan driver
@@ -207,10 +218,12 @@ wants frames. See `SpatialUiScene` in the
 
 `UiOverlaySpec.loom(width,height,factory)` and
 `UiText3dSpec.loom(width,height,factory)` host a component the same
-way. An overlay paints the root into its screen texture. It is not
-pickable, so pointer input does not reach it yet. A hosted text layer
-shapes the first text node of the root (its value, else its label) at
-70 percent of the node height, in the sans-serif family. When the
+way. An overlay paints the root into its screen texture and takes pointer
+input before the scene under it, since overlays draw on top. A hosted
+text layer shapes every text node of the root in document order, one line
+per node (its value, else its label), at 70 percent of the tallest line
+box, capped so the lines share the layer height. Set the family with
+`UiText3dSpec.withFontFamily`. It defaults to sans-serif. When the
 device is lost, the host closes every hosted root, as Silk's
 `closeHostedOnDeviceLoss` does, and remounts them on the next scene.
 
