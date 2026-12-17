@@ -1,0 +1,1751 @@
+// The xbench scenes (SCENES.md upstream) straight onto the Vel retained tree,
+// ported from silk-ui/xbench/apps/silk-direct/src/main.silk. The app reads
+// the corpus and makes every node itself (create, class, text, insert), and
+// each frame makes only the changes its scene needs. No JavaScript, no
+// framework, no diff.
+//
+//   vel-direct <scene>            feed, wall, stream, churn; a size after a dash: feed-3000
+//
+// It always runs windowless, as silk-direct does under SILK_UI_BENCH: frames
+// back to back on a clock that moves 1/120 s a frame, each with style,
+// layout, text shaping and a paint list (no rasterization of boxes, no GPU),
+// and prints the protocol lines (PROTOCOL.md upstream) on standard error.
+import modules { silkui, css, layout, box, uiText, uiTextMask, uiPaint, uiScene, sceneCpu, fonts, event, atlas, image_codec, rgba_image }
+import std.collections { Vec, ByteBuf }
+import std.encoding.base64
+import std.mem.system { SystemAllocator }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { findStr, findByte }
+import std.env
+import std.fs
+import std.io
+
+extern fn usleep(usec: u32) -> i32;
+extern fn snprintf(buf: *u8, size: usize, fmt: *const char, ...) -> i32;
+
+const WIDTH: f32 = 1040;
+const HEIGHT: f32 = 720;
+const NONE: u32 = 0xffffffffu32;
+const NOLOOK: u32 = 0xffffffffu32;
+
+// ---------- output ----------
+
+fn say(word: str) {
+  io.eprint("XB ");
+  io.eprintln(word);
+}
+fn say2(word: str, name: str) {
+  io.eprint("XB ");
+  io.eprint(word);
+  io.eprint(" ");
+  io.eprintln(name);
+}
+
+fn appendNumber(out: &mut ByteBuf, value: u32) -> Result<bool, AllocError> {
+  if (value >= 10) try appendNumber(out, value / 10);
+  try out.push(@cast<u8>(48 + value % 10));
+  return .Ok(true);
+}
+
+fn now() -> f64 { return @cast<f64>(env.monotonicNs()) / 1e9; }
+
+// ---------- the corpus ----------
+
+fn field(line: str, n: usize) -> str {
+  at: usize = 0;
+  k: usize = 0;
+  start: usize = 0;
+  while (at <= line.len) {
+    if (at == line.len || line[at] == '|') {
+      if (k == n) return line[start..at];
+      k++;
+      start = at + 1;
+    }
+    at++;
+  }
+  return "";
+}
+
+fn hash(value: str) -> u32 {
+  h: u32 = 0;
+  for (i: usize = 0; i < value.len; i++) h = h * 31 + @cast<u32>(value[i]);
+  return h;
+}
+
+fn number(value: str) -> u32 {
+  n: u32 = 0;
+  for (i: usize = 0; i < value.len && value[i] >= 48 && value[i] <= 57; i++) n = n * 10 + @cast<u32>(value[i] - 48);
+  return n;
+}
+
+fn lineEnd(s: str, at: usize) -> usize {
+  return match findByte(s, 10, at) { .Some(i) => i, .None => s.len };
+}
+
+// Words split at one byte, as Silk's String.split: empty parts included.
+struct Splitter { s: str, at: usize, sep: u8, done: bool }
+impl Splitter {
+  fn make(s: str, sep: u8) -> Self { r: Self = { s, 0, sep, false }; return r; }
+  fn next(self: &mut Self) -> Option<str> {
+    if (self.done) return .None;
+    stop := match findByte(self.s, self.sep, self.at) { .Some(i) => i, .None => self.s.len };
+    part := self.s[self.at..stop];
+    if (stop == self.s.len) self.done = true;
+    self.at = stop + 1;
+    return .Some(part);
+  }
+  fn remainder(self: &Self) -> Option<str> {
+    if (self.done) return .None;
+    return .Some(self.s[self.at..]);
+  }
+}
+
+owned struct Corpus<'a> { source: str<'a>, starts: Vec<usize> }
+impl<'a> Corpus<'a> {
+  fn count(self: &Self) -> usize { return self.starts.len(); }
+  fn item(self: &Self, index: usize) -> str<'a> {
+    s := self.source;
+    start := self.starts.asSlice()[index];
+    end := index + 1 < self.starts.len() ? self.starts.asSlice()[index + 1] : s.len;
+    return s[start..end];
+  }
+}
+
+fn loadCorpus<'a>(a: AllocRef, source: str<'a>) -> Result<Corpus<'a>, AllocError> {
+  starts := Vec<usize>.new(a);
+  s := source;
+  at: usize = 0;
+  while (at < s.len) {
+    if (s[at] == '#') try starts.push(at);
+    at = lineEnd(s, at) + 1;
+  }
+  c: Corpus = { source, starts };
+  return .Ok(c);
+}
+
+// ---------- styles ----------
+
+enum Space : u8 { Normal, NoWrap, Pre }
+
+// A computed style: the sheet's rules for a class list over the inherited
+// values of the parent's computed style. Shared by every node with the same
+// class list and parent style, as Silk shares matches between twins.
+struct Look {
+  classes: str,
+  parent: u32,
+  style: layout.Style,
+  overflow: silkui.Overflow,
+  background: u32,
+  color: u32,
+  border: [4]f32,
+  borderColor: [4]u32,
+  radius: f32,
+  size: f32,
+  line: f32,
+  bold: bool,
+  italic: bool,
+  mono: bool,
+  space: Space,
+  inlineLevel: bool,
+  key: usize,
+  keyed: bool,
+}
+
+fn has(s: str, part: str) -> bool { return match findStr(s, part, 0) { .Some(_) => true, .None => false }; }
+
+// ---------- nodes ----------
+
+enum Mode : u8 { None, Leaf, Flow, Hidden }
+
+struct Info {
+  classes: str,
+  look: u32,
+  generation: u64,
+  paragraph: u32,
+  shaped: f32,
+  width: f32,
+  start: u32,
+  end: u32,
+  owner: u32,
+  mode: Mode,
+  copied: bool,
+  picture: u8,
+  w: u16,
+  h: u16,
+}
+
+struct Mark { id: u32, generation: u64 }
+struct Refit { id: u32, width: f32 }
+
+// kind 0: a primitive, 1: a glyph run, 2: open a scroll group (node in `color`, offset in `y`), 3: close it.
+struct Op { kind: u8, prim: uiScene.Primitive, first: usize, count: usize, color: u32, y: f32 }
+
+// A scroller's content is painted this far above and below its box, inside a scroll group, so a
+// scroll that stays within the band only moves the group's offset (as Silk's retained paint does).
+const BAND: f32 = 720;
+
+owned struct Picture { image: rgba_image.Image, loaded: bool }
+
+// ---------- the app ----------
+
+pub owned struct App<'a> {
+  a: AllocRef,
+  sheet: css.CompiledSheet<'a>,
+  text: uiText.TextSystem<'a>,
+  infos: Vec<Info>,
+  texts: Vec<ByteBuf>,
+  free: Vec<u32>,
+  next: u32,
+  styleDirty: Vec<Mark>,
+  textDirty: Vec<Mark>,
+  looks: Vec<Look>,
+  table: Vec<u32>,
+  tracks: [256]layout.Track,
+  trackCount: usize,
+  paragraphs: Vec<uiText.Paragraph>,
+  freeParagraphs: Vec<u32>,
+  flow: ByteBuf,
+  spans: Vec<uiText.Span>,
+  walk: Vec<u32>,
+  refit: Vec<Refit>,
+  pictures: Vec<Picture>,
+  pictureBytes: Vec<ByteBuf>,
+  // paint
+  scene: uiScene.Scene,
+  cache: uiTextMask.MaskCache,
+  glyphAtlas: atlas.Atlas,
+  pages: Vec<Vec<u8>>,
+  tiles: Vec<atlas.AtlasTile>,
+  ops: Vec<Op>,
+  masks: Vec<uiPaint.Mask>,
+  pub primitives: usize,
+  pub glyphs: usize,
+  pub layouts: usize,
+  pub reflows: usize,
+  pub restyled: usize,
+  pub fragments: usize,
+  repaint: bool,
+  // The scroller painted in a scroll group, and its scroll offset when it was painted.
+  group: u32,
+  groupY: f32,
+  // A scroll this frame moved the group without a repaint (for VEL_DIRECT_VERIFY_SCROLL).
+  pub moved: bool,
+  pub trace: bool,
+  pub frameIndex: usize,
+}
+
+fn fromText<T>(r: Result<T, uiText.TextError>) -> Result<T, AllocError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(e == .Allocation ? AllocError.OutOfMemory : AllocError.InvalidLayout) };
+}
+fn ok(s: silkui.Status) -> Result<bool, AllocError> {
+  if (s != .Ok) return .Err(.InvalidLayout);
+  return .Ok(true);
+}
+
+impl<'a> App<'a> {
+  fn make(a: AllocRef, sheet: css.CompiledSheet<'a>, faces: &'a [fonts.Font<'a>], capacity: usize) -> Result<Self, AllocError> {
+    infos := Vec<Info>.new(a);
+    blank: Info = { .look = NOLOOK };
+    try infos.pushRepeated(blank, capacity);
+    texts := Vec<ByteBuf>.new(a);
+    for (i: usize = 0; i < capacity; i++) try texts.push(ByteBuf.new(a));
+    table := Vec<u32>.new(a);
+    options := atlas.AtlasOptions.defaults();
+    options.textureSize = 2048;
+    options.maxTextureSize = 2048;
+    options.maxTextures = 16;
+    try table.pushRepeated(0, 4096);
+    app: Self = {
+      .a = a, .sheet = sheet, .text = uiText.TextSystem.make(a, faces),
+      .infos = infos, .texts = texts, .free = Vec<u32>.new(a), .next = 1,
+      .styleDirty = Vec<Mark>.new(a), .textDirty = Vec<Mark>.new(a), .looks = Vec<Look>.new(a), .table = table,
+      .paragraphs = Vec<uiText.Paragraph>.new(a), .freeParagraphs = Vec<u32>.new(a),
+      .flow = ByteBuf.new(a), .spans = Vec<uiText.Span>.new(a), .walk = Vec<u32>.new(a), .refit = Vec<Refit>.new(a),
+      .pictures = Vec<Picture>.new(a), .pictureBytes = Vec<ByteBuf>.new(a),
+      .scene = uiScene.Scene.make(a), .cache = uiTextMask.MaskCache.make(a),
+      .glyphAtlas = atlas.Atlas.new(a, options), .pages = Vec<Vec<u8>>.new(a),
+      .tiles = Vec<atlas.AtlasTile>.new(a), .ops = Vec<Op>.new(a), .masks = Vec<uiPaint.Mask>.new(a),
+      .repaint = true, .group = NONE,
+    };
+    return .Ok(app);
+  }
+
+  // ----- mutations -----
+
+  fn create(self: &mut Self, tree: &mut silkui.Tree, kind: silkui.NodeKind, classes: str) -> Result<u32, AllocError> {
+    id := self.next;
+    if (!self.free.isEmpty()) {
+      id = self.free.asSlice()[self.free.len() - 1];
+      self.free.truncate(self.free.len() - 1);
+    } else {
+      if (@cast<usize>(id) >= self.infos.len()) return .Err(.Overflow);
+      self.next = id + 1;
+    }
+    try ok(tree.create(id, kind));
+    generation := match tree.view(id) { .Some(n) => n.generation, .None => 0 };
+    info := &mut self.infos.asMutSlice()[id];
+    paragraph := info.paragraph;
+    *info = { .classes = classes, .look = NOLOOK, .generation = generation, .paragraph = paragraph, .shaped = -2, .owner = NONE };
+    mark: Mark = { id, generation };
+    try self.styleDirty.push(mark);
+    return .Ok(id);
+  }
+
+  fn setClass(self: &mut Self, tree: &silkui.Tree, id: u32, classes: str) -> Result<bool, AllocError> {
+    self.infos.asMutSlice()[id].classes = classes;
+    // Inherited values reach the whole subtree.
+    self.walk.clear();
+    try self.subtree(tree, id);
+    for (i: usize = 0; i < self.walk.len(); i++) {
+      n := self.walk.asSlice()[i];
+      mark: Mark = { n, self.infos.asSlice()[n].generation };
+      try self.styleDirty.push(mark);
+    }
+    return .Ok(true);
+  }
+
+  fn close(self: &mut Self, tree: &mut silkui.Tree, parent: u32, id: u32) -> Result<bool, AllocError> {
+    return ok(tree.append(parent, id));
+  }
+
+  fn markText(self: &mut Self, id: u32) -> Result<bool, AllocError> {
+    mark: Mark = { id, self.infos.asSlice()[id].generation };
+    try self.textDirty.push(mark);
+    return .Ok(true);
+  }
+
+  // A text node borrowing `value` (the corpus outlives the tree).
+  fn textNode(self: &mut Self, tree: &mut silkui.Tree<'a>, parent: u32, value: str<'a>) -> Result<u32, AllocError> {
+    id := try self.create(tree, .Text, "");
+    try ok(tree.setText(id, value));
+    try self.markText(id);
+    try self.close(tree, parent, id);
+    return .Ok(id);
+  }
+
+  // A text node holding its own copy of `value`.
+  fn ownedText(self: &mut Self, tree: &mut silkui.Tree<'a>, parent: u32, value: str) -> Result<u32, AllocError> {
+    id := try self.create(tree, .Text, "");
+    try self.setOwned(tree, id, value);
+    try self.close(tree, parent, id);
+    return .Ok(id);
+  }
+
+  fn setOwned(self: &mut Self, tree: &mut silkui.Tree<'a>, id: u32, value: str) -> Result<bool, AllocError> {
+    buf := &mut self.texts.asMutSlice()[id];
+    buf.clear();
+    try buf.pushStr(value);
+    self.infos.asMutSlice()[id].copied = true;
+    try ok(tree.setText(id, @cast<str<'a>>(buf.asStr())));
+    try self.markText(id);
+    return .Ok(true);
+  }
+
+  fn open(self: &mut Self, tree: &mut silkui.Tree, classes: str) -> Result<u32, AllocError> {
+    return self.create(tree, .Box, classes);
+  }
+
+  // A box with `classes` holding text `value`, last in `parent`. Returns the text node.
+  fn label(self: &mut Self, tree: &mut silkui.Tree<'a>, parent: u32, classes: str, value: str<'a>) -> Result<u32, AllocError> {
+    b := try self.open(tree, classes);
+    t := try self.textNode(tree, b, value);
+    try self.close(tree, parent, b);
+    return .Ok(t);
+  }
+  fn ownedLabel(self: &mut Self, tree: &mut silkui.Tree<'a>, parent: u32, classes: str, value: str) -> Result<u32, AllocError> {
+    b := try self.open(tree, classes);
+    t := try self.ownedText(tree, b, value);
+    try self.close(tree, parent, b);
+    return .Ok(t);
+  }
+
+  // Inline text with its marks (*bold*, _italic_, `code`, [link]) into `parent`.
+  fn inlineMarks(self: &mut Self, tree: &mut silkui.Tree<'a>, parent: u32, value: str<'a>, copied: bool) -> Result<bool, AllocError> {
+    plain: usize = 0;
+    at: usize = 0;
+    while (at < value.len) {
+      c := value[at];
+      closing: u8 = c == '*' ? '*' : (c == '_' ? '_' : (c == 96 ? 96 : (c == '[' ? ']' : 0)));
+      stop: usize = 0;
+      if (closing != 0) {
+        j := at + 1;
+        while (j < value.len && value[j] != closing) j++;
+        if (j < value.len && j > at + 1) stop = j;
+      }
+      if (stop != 0) {
+        if (at > plain) {
+          if (copied) { _ := try self.ownedText(tree, parent, value[plain..at]); }
+          else { _ := try self.textNode(tree, parent, value[plain..at]); }
+        }
+        classes := c == '*' ? "b" : (c == '_' ? "i" : (c == 96 ? "k" : "a"));
+        if (copied) { _ := try self.ownedLabel(tree, parent, classes, value[at + 1..stop]); }
+        else { _ := try self.label(tree, parent, classes, value[at + 1..stop]); }
+        at = stop + 1;
+        plain = at;
+      } else at++;
+    }
+    if (value.len > plain) {
+      if (copied) { _ := try self.ownedText(tree, parent, value[plain..]); }
+      else { _ := try self.textNode(tree, parent, value[plain..]); }
+    }
+    return .Ok(true);
+  }
+
+  // A picture node; its PNG is decoded the first time any node shows it.
+  fn picture(self: &mut Self, tree: &mut silkui.Tree, parent: u32, index: u32, w: u32, h: u32) -> Result<bool, AllocError> {
+    at := @cast<usize>(index % 4);
+    if (!self.pictures.asSlice()[at].loaded) {
+      image := match image_codec.decodeOwnedSrgb(self.a, self.pictureBytes.asSlice()[at].asBytes()) {
+        .Ok(v) => v, .Err(_) => { return .Err(.InvalidLayout); },
+      };
+      self.pictures.asMutSlice()[at] = { image, true };
+    }
+    node := try self.create(tree, .Image, "img");
+    info := &mut self.infos.asMutSlice()[node];
+    info.picture = @cast<u8>(at + 1);
+    info.w = @cast<u16>(w);
+    info.h = @cast<u16>(h);
+    return self.close(tree, parent, node);
+  }
+
+  fn head(self: &mut Self, tree: &mut silkui.Tree<'a>, item: u32, line: str<'a>) -> Result<bool, AllocError> {
+    row := try self.open(tree, "head");
+    author := field(line[1..], 1);
+    avatar: [8]str = { "avatar c0", "avatar c1", "avatar c2", "avatar c3", "avatar c4", "avatar c5", "avatar c6", "avatar c7" };
+    initials: [2]u8 = {};
+    n: usize = 0;
+    if (author.len > 0) { initials[0] = author[0]; n = 1; }
+    s := author.len;
+    while (s > 0 && author[s - 1] != 32) s--;
+    if (s < author.len) { initials[n] = author[s]; n++; }
+    _ := try self.ownedLabel(tree, row, avatar[hash(author) % 8], @cast<str>(initials[..n]));
+    who := try self.open(tree, "who");
+    _ := try self.label(tree, who, "name", author);
+    _ := try self.label(tree, who, "time", field(line, 2));
+    try self.close(tree, row, who);
+    tags := try self.open(tree, "tags");
+    each := Splitter.make(field(line, 3), ',');
+    while let .Some(tag) = each.next() { _ := try self.label(tree, tags, "tag", tag); }
+    try self.close(tree, row, tags);
+    return self.close(tree, item, row);
+  }
+
+  fn foot(self: &mut Self, tree: &mut silkui.Tree<'a>, item: u32, counts: str) -> Result<u32, AllocError> {
+    row := try self.open(tree, "foot");
+    split := Splitter.make(counts, ',');
+    reply := try ByteBuf.fromStr(self.a, "Reply ");
+    try reply.pushStr(match split.next() { .Some(v) => v, .None => "0" });
+    like := try ByteBuf.fromStr(self.a, "Like ");
+    try like.pushStr(match split.next() { .Some(v) => v, .None => "0" });
+    _ := try self.ownedLabel(tree, row, "act", reply.asStr());
+    _ := try self.ownedLabel(tree, row, "act", like.asStr());
+    _ := try self.label(tree, row, "act", "Share");
+    try self.close(tree, item, row);
+    return .Ok(row);
+  }
+
+  // Item `lines` (one item of the corpus) as the scenes show it, last in `parent`.
+  fn item(self: &mut Self, tree: &mut silkui.Tree<'a>, parent: u32, lines: str<'a>) -> Result<u32, AllocError> {
+    item := try self.open(tree, "item");
+    split := Splitter.make(lines, 10);
+    list: u32 = 0;
+    pre: u32 = 0;
+    table: u32 = 0;
+    header := true;
+    foot: str = "";
+    while let .Some(line) = split.next() {
+      if (line.len == 0) continue;
+      kind := line[0];
+      // A run of list items, code lines or table rows ends at the first other line.
+      if (list != 0 && kind != 'L') { try self.close(tree, item, list); list = 0; }
+      if (pre != 0 && kind != 'C') { try self.close(tree, item, pre); pre = 0; }
+      if (table != 0 && kind != 'T') { try self.close(tree, item, table); table = 0; }
+      if (kind == '#') {
+        try self.head(tree, item, line);
+        foot = field(line, 4);
+        continue;
+      }
+      rest := line.len >= 2 ? line[2..] : "";
+      if (kind == 'P' || kind == 'Q') {
+        p := try self.open(tree, kind == 'P' ? "p" : "q");
+        try self.inlineMarks(tree, p, rest, false);
+        try self.close(tree, item, p);
+      } else if (kind == 'H') {
+        h := try self.open(tree, "h");
+        try self.inlineMarks(tree, h, rest, false);
+        try self.close(tree, item, h);
+      } else if (kind == 'L') {
+        if (list == 0) list = try self.open(tree, "ul");
+        li := try self.open(tree, "li");
+        dot := try self.open(tree, "dot");
+        try self.close(tree, li, dot);
+        lt := try self.open(tree, "lt");
+        try self.inlineMarks(tree, lt, rest, false);
+        try self.close(tree, li, lt);
+        try self.close(tree, list, li);
+      } else if (kind == 'C') {
+        if (pre == 0) pre = try self.open(tree, "pre");
+        _ := try self.label(tree, pre, "cl", rest);
+      } else if (kind == 'T') {
+        if (table == 0) {
+          columns: usize = 1;
+          for (c: usize = 0; c < rest.len; c++) if (rest[c] == '|') columns++;
+          table = try self.open(tree, columns == 3 ? "t3" : "t4");
+          header = true;
+        }
+        cells := Splitter.make(rest, '|');
+        while let .Some(cell) = cells.next() { _ := try self.label(tree, table, header ? "th" : "td", cell); }
+        header = false;
+      } else if (kind == 'I') {
+        parts := Splitter.make(rest, ' ');
+        p := number(match parts.next() { .Some(v) => v, .None => "0" });
+        w := number(match parts.next() { .Some(v) => v, .None => "0" });
+        h := number(match parts.next() { .Some(v) => v, .None => "0" });
+        caption := match parts.remainder() { .Some(v) => v, .None => "" };
+        fig := try self.open(tree, "fig");
+        try self.picture(tree, fig, p, w, h);
+        _ := try self.label(tree, fig, "cap", caption);
+        try self.close(tree, item, fig);
+      }
+    }
+    if (list != 0) try self.close(tree, item, list);
+    if (pre != 0) try self.close(tree, item, pre);
+    if (table != 0) try self.close(tree, item, table);
+    _ := try self.foot(tree, item, foot);
+    try self.close(tree, parent, item);
+    return .Ok(item);
+  }
+
+  // Every node of the subtree at `id`, in document order, into self.walk.
+  fn subtree(self: &mut Self, tree: &silkui.Tree, id: u32) -> Result<bool, AllocError> {
+    i := id;
+    while (true) {
+      try self.walk.push(i);
+      n := match tree.view(i) { .Some(v) => v, .None => { return .Ok(false); } };
+      if (n.first != NONE) { i = n.first; continue; }
+      while (i != id) {
+        m := match tree.view(i) { .Some(v) => v, .None => { return .Ok(false); } };
+        if (m.next != NONE) break;
+        i = m.parent;
+      }
+      if (i == id) return .Ok(true);
+      i = match tree.view(i) { .Some(v) => v.next, .None => NONE };
+    }
+    return .Ok(true);
+  }
+
+  // Destroys a subtree and gives its ids and paragraphs back for reuse.
+  fn destroy(self: &mut Self, tree: &mut silkui.Tree, id: u32) -> Result<bool, AllocError> {
+    self.walk.clear();
+    try self.subtree(tree, id);
+    try ok(tree.destroy(id));
+    for (k: usize = 0; k < self.walk.len(); k++) {
+      n := self.walk.asSlice()[k];
+      info := &mut self.infos.asMutSlice()[n];
+      if (info.paragraph != 0) {
+        try self.freeParagraphs.push(info.paragraph);
+        info.paragraph = 0;
+      }
+      if (info.copied) {
+        buf := &mut self.texts.asMutSlice()[n];
+        *buf = ByteBuf.new(self.a);
+      }
+      info.generation = 0;
+      try self.free.push(n);
+    }
+    return .Ok(true);
+  }
+
+  // ----- style -----
+
+  fn lookFor(self: &mut Self, classes: str, parent: u32) -> Result<u32, AllocError> {
+    h := (hash(classes) * 2654435761u32) ^ (parent * 40503u32);
+    slot := @cast<usize>(h & 4095);
+    while (self.table.asSlice()[slot] != 0) {
+      index := self.table.asSlice()[slot] - 1;
+      l := &self.looks.asSlice()[index];
+      if (l.parent == parent && l.classes == classes) return .Ok(index);
+      slot = (slot + 1) & 4095;
+    }
+    if (self.looks.len() >= 3000) return .Err(.Overflow);
+    look := try self.compute(classes, parent);
+    try self.looks.push(look);
+    index := @cast<u32>(self.looks.len() - 1);
+    self.table.asMutSlice()[slot] = index + 1;
+    return .Ok(index);
+  }
+
+  fn compute(self: &mut Self, classes: str, parent: u32) -> Result<Look, AllocError> {
+    base: Look = { .style = layout.Style.make(), .color = 0x000000ffu32, .size = 16, .line = 0, .parent = parent, .classes = classes };
+    if (parent != NOLOOK) {
+      p := self.looks.asSlice()[parent];
+      base.color = p.color;
+      base.size = p.size;
+      base.line = p.line;
+      base.bold = p.bold;
+      base.italic = p.italic;
+      base.mono = p.mono;
+      base.space = p.space;
+    }
+    if (classes.len == 0) return .Ok(base);
+    entries: [64]css.Entry = {};
+    c := css.Cascade.make(&mut entries);
+    keys: [4]css.Layer = {};
+    layers := css.Layers.make(&mut keys);
+    envc := css.Conditions.make(css.Media.headless(1040, 720));
+    path: [1]css.Element = { { .tag = "div", .classes = classes } };
+    if (!self.sheet.apply(&mut c, path, css.Priority.make(.Author), &envc, &mut layers)) return .Err(.InvalidLayout);
+    m := css.Metrics.viewport(1040, 720);
+    m.em = @cast<f64>(base.size);
+    look := base;
+    look.style = match box.styleWithTracks(&c, &m, self.tracks[..], &mut self.trackCount) { .Some(v) => v, .None => { return .Err(.InvalidLayout); } };
+    look.overflow = silkui.overflowFromCss(&c);
+    paint := uiPaint.Paint.fromCss(&c, &m, base.color);
+    look.color = paint.foreground;
+    look.background = paint.background;
+    look.border = { paint.borderWidth, paint.sides[0].width, paint.sides[1].width, paint.sides[2].width };
+    look.borderColor = { paint.borderColor, paint.sides[0].color, paint.sides[1].color, paint.sides[2].color };
+    if (!paint.splitSides) {
+      look.border = { paint.borderWidth, paint.borderWidth, paint.borderWidth, paint.borderWidth };
+      look.borderColor = { paint.borderColor, paint.borderColor, paint.borderColor, paint.borderColor };
+    }
+    look.radius = paint.radius;
+    if let .Some(v) = css.resolveLength(c.get("font-size"), &m, @cast<f64>(base.size)) { look.size = @cast<f32>(v); }
+    m.em = @cast<f64>(look.size);
+    line := c.get("line-height");
+    if (line.len > 0) {
+      if let .Some(v) = css.resolveLength(line, &m, @cast<f64>(look.size)) { look.line = @cast<f32>(v); }
+    }
+    weight := c.get("font-weight");
+    if (weight == "700" || weight == "bold") look.bold = true;
+    if (weight == "400" || weight == "normal") look.bold = false;
+    style := c.get("font-style");
+    if (style == "italic") look.italic = true;
+    if (style == "normal") look.italic = false;
+    family := c.get("font-family");
+    if (has(family, "JetBrains Mono")) look.mono = true;
+    else if (has(family, "Inter")) look.mono = false;
+    space := c.get("white-space");
+    if (space == "pre") look.space = .Pre;
+    if (space == "nowrap") look.space = .NoWrap;
+    if (space == "normal") look.space = .Normal;
+    look.inlineLevel = c.get("display") == "inline";
+    return .Ok(look);
+  }
+
+  fn fontKey(self: &mut Self, look: u32) -> Result<usize, AllocError> {
+    l := self.looks.asSlice()[look];
+    if (l.keyed) return .Ok(l.key);
+    // One text style per distinct font: share keys across looks.
+    for (i: usize = 0; i < self.looks.len(); i++) {
+      o := self.looks.asSlice()[i];
+      if (o.keyed && o.size == l.size && o.line == l.line && o.bold == l.bold && o.italic == l.italic && o.mono == l.mono) {
+        self.looks.asMutSlice()[look].key = o.key;
+        self.looks.asMutSlice()[look].keyed = true;
+        return .Ok(o.key);
+      }
+    }
+    family: [1]str = { l.mono ? "JetBrains Mono" : "Inter" };
+    style := uiText.TextStyle.make(family, l.size);
+    style.request.weight = l.bold ? 700 : 400;
+    if (l.italic) style.request.style = .Italic;
+    if (l.line > 0) style.treatment.lineHeight = l.line;
+    key := try fromText(self.text.addStyle(style));
+    self.looks.asMutSlice()[look].key = key;
+    self.looks.asMutSlice()[look].keyed = true;
+    return .Ok(key);
+  }
+
+  fn lookOf(self: &Self, tree: &silkui.Tree, id: u32) -> u32 {
+    parent := match tree.view(id) { .Some(n) => n.parent, .None => NONE };
+    return parent == NONE ? NOLOOK : self.infos.asSlice()[parent].look;
+  }
+
+  fn baseStyle(self: &Self, id: u32) -> layout.Style {
+    info := self.infos.asSlice()[id];
+    s := self.looks.asSlice()[info.look].style;
+    if (info.picture != 0) {
+      s.width = layout.Dimension.px(@cast<f32>(info.w));
+      s.height = layout.Dimension.px(@cast<f32>(info.h));
+    }
+    return s;
+  }
+
+  // Computed styles for the nodes made or reclassed since the last frame.
+  // Creation order puts every parent before its children.
+  fn restyle(self: &mut Self, tree: &mut silkui.Tree) -> Result<bool, AllocError> {
+    for (k: usize = 0; k < self.styleDirty.len(); k++) {
+      mark := self.styleDirty.asSlice()[k];
+      id := mark.id;
+      n := match tree.view(id) { .Some(v) => v, .None => { continue; } };
+      if (n.generation != mark.generation) continue;
+      kind := n.kind;
+      first := n.first;
+      parentLook := self.lookOf(tree, id);
+      classes := self.infos.asSlice()[id].classes;
+      look := kind == .Text ? parentLook : try self.lookFor(classes, parentLook);
+      if (kind == .Text && look == NOLOOK) look = try self.lookFor("", NOLOOK);
+      old := self.infos.asSlice()[id].look;
+      self.infos.asMutSlice()[id].look = look;
+      self.restyled++;
+      if (kind == .Text) {
+        try self.markText(id);
+        continue;
+      }
+      if (old == look) continue;
+      l := self.looks.asSlice()[look];
+      if (self.infos.asSlice()[id].mode != .Hidden && self.infos.asSlice()[id].mode != .Flow) {
+        try ok(tree.setStyle(id, self.baseStyle(id)));
+      }
+      if (l.overflow.clipX || l.overflow.clipY || l.overflow.scrollX || l.overflow.scrollY) try ok(tree.setOverflow(id, l.overflow));
+      // A text child's font follows the box: reshape the owner.
+      if (first != NONE) try self.markText(first);
+      self.repaint = true;
+    }
+    self.styleDirty.clear();
+    return .Ok(true);
+  }
+
+  // ----- text -----
+
+  // The box whose paragraph holds text node `id`: its parent, or the
+  // nearest ancestor that is not display: inline.
+  fn ownerOf(self: &Self, tree: &silkui.Tree, id: u32) -> u32 {
+    p := match tree.view(id) { .Some(n) => n.parent, .None => NONE };
+    while (p != NONE) {
+      look := self.infos.asSlice()[p].look;
+      if (look == NOLOOK || !self.looks.asSlice()[look].inlineLevel) return p;
+      p = match tree.view(p) { .Some(n) => n.parent, .None => NONE };
+    }
+    return NONE;
+  }
+
+  // One paragraph a box: a single text child is measured as a leaf of the
+  // layout tree; text mixed with inline boxes (display: inline) is shaped
+  // as one paragraph of styled spans, and its box gets the height.
+  fn isFlow(self: &Self, tree: &silkui.Tree, owner: u32) -> bool {
+    n := match tree.view(owner) { .Some(v) => v, .None => { return false; } };
+    texts: usize = 0;
+    for (c := n.first; c != NONE; c = match tree.view(c) { .Some(v) => v.next, .None => NONE }) {
+      k := match tree.view(c) { .Some(v) => v.kind, .None => silkui.NodeKind.Box };
+      if (k == silkui.NodeKind.Text) texts++;
+      else {
+        look := self.infos.asSlice()[c].look;
+        if (look != NOLOOK && self.looks.asSlice()[look].inlineLevel) return true;
+      }
+    }
+    return texts > 1;
+  }
+
+  fn paragraphFor(self: &mut Self, id: u32) -> Result<usize, AllocError> {
+    index := self.infos.asSlice()[id].paragraph;
+    if (index == 0) {
+      if (!self.freeParagraphs.isEmpty()) {
+        index = self.freeParagraphs.asSlice()[self.freeParagraphs.len() - 1];
+        self.freeParagraphs.truncate(self.freeParagraphs.len() - 1);
+      } else {
+        try self.paragraphs.push(uiText.Paragraph.make(self.a));
+        index = @cast<u32>(self.paragraphs.len());
+      }
+      self.infos.asMutSlice()[id].paragraph = index;
+    }
+    return .Ok(@cast<usize>(index - 1));
+  }
+
+  fn options(self: &Self, look: u32, width: f32) -> uiText.Options {
+    o := uiText.Options.make(width);
+    space := self.looks.asSlice()[look].space;
+    if (space == .Pre) { o.whitespace = .Preserve; o.wrap = .NoWrap; }
+    if (space == .NoWrap) o.wrap = .NoWrap;
+    return o;
+  }
+
+  // Shapes the paragraph of `owner` at `width` (-1: one line, max-content).
+  fn shape(self: &mut Self, tree: &mut silkui.Tree, owner: u32, width: f32) -> Result<bool, AllocError> {
+    info := self.infos.asSlice()[owner];
+    index := try self.paragraphFor(owner);
+    self.reflows++;
+    if (info.mode == .Leaf) {
+      n := match tree.view(owner) { .Some(v) => v, .None => { return .Ok(false); } };
+      value := n.value;
+      key := try self.fontKey(info.look);
+      o := self.options(info.look, width);
+      p := &mut self.paragraphs.asMutSlice()[index];
+      _ := try fromText(self.text.reflow(p, key, value, o));
+      self.infos.asMutSlice()[owner].shaped = width;
+      return ok(tree.setMeasurement(owner, p.measurement));
+    }
+    // Flow: every text node under the owner, one span each.
+    self.flow.clear();
+    self.spans.clear();
+    self.walk.clear();
+    try self.subtree(tree, owner);
+    for (k: usize = 1; k < self.walk.len(); k++) {
+      id := self.walk.asSlice()[k];
+      n := match tree.view(id) { .Some(v) => v, .None => { continue; } };
+      if (n.kind != .Text) continue;
+      look := self.infos.asSlice()[id].look;
+      key := try self.fontKey(look);
+      start := self.flow.len();
+      try self.flow.pushStr(n.value);
+      span: uiText.Span = { start, self.flow.len(), key };
+      try self.spans.push(span);
+      self.infos.asMutSlice()[id].start = @cast<u32>(start);
+      self.infos.asMutSlice()[id].end = @cast<u32>(self.flow.len());
+      self.infos.asMutSlice()[id].owner = owner;
+    }
+    o := self.options(info.look, width);
+    own := try self.fontKey(info.look);
+    p := &mut self.paragraphs.asMutSlice()[index];
+    if (self.spans.isEmpty()) {
+      empty: [1]uiText.Span = { { 0, 0, own } };
+      _ := try fromText(self.text.reflowSpans(p, "", empty[..], o));
+    } else {
+      _ := try fromText(self.text.reflowSpans(p, self.flow.asStr(), self.spans.asSlice(), o));
+    }
+    self.infos.asMutSlice()[owner].shaped = width;
+    s := self.baseStyle(owner);
+    s.height = layout.Dimension.px(p.measurement.height);
+    return ok(tree.setStyle(owner, s));
+  }
+
+  // A guess at the content width of `owner` before it was laid out: the
+  // nearest laid-out ancestor's content width less the new boxes' edges.
+  fn guess(self: &Self, tree: &silkui.Tree, owner: u32) -> f32 {
+    edges: f32 = 0;
+    id := owner;
+    while (id != NONE) {
+      info := self.infos.asSlice()[id];
+      if (info.width > 0 && id != owner) {
+        s := self.looks.asSlice()[info.look].style;
+        return info.width - edges - s.padding.left.resolve(info.width, 0) - s.padding.right.resolve(info.width, 0) -
+          s.border.left.resolve(0, 0) - s.border.right.resolve(0, 0);
+      }
+      if (info.look != NOLOOK) {
+        s := self.looks.asSlice()[info.look].style;
+        if (s.display == .Flex && s.flexDirection == .Row && id != owner) return -1;
+        edges += s.padding.left.resolve(0, 0) + s.padding.right.resolve(0, 0) + s.border.left.resolve(0, 0) + s.border.right.resolve(0, 0) +
+          s.margin.left.resolve(0, 0) + s.margin.right.resolve(0, 0);
+      }
+      id = match tree.view(id) { .Some(n) => n.parent, .None => NONE };
+    }
+    return -1;
+  }
+
+  // Reshapes the paragraphs whose text or style changed.
+  fn reshape(self: &mut Self, tree: &mut silkui.Tree) -> Result<bool, AllocError> {
+    for (k: usize = 0; k < self.textDirty.len(); k++) {
+      mark := self.textDirty.asSlice()[k];
+      n := match tree.view(mark.id) { .Some(v) => v, .None => { continue; } };
+      if (n.generation != mark.generation || n.kind != .Text) continue;
+      owner := self.ownerOf(tree, mark.id);
+      if (owner == NONE) continue;
+      if (self.isFlow(tree, owner)) {
+        info := self.infos.asSlice()[owner];
+        if (info.mode == .Flow && info.shaped == -3) continue;
+        // Its children leave the layout: the owner box carries the paragraph.
+        if (info.mode != .Flow) {
+          self.infos.asMutSlice()[owner].mode = .Flow;
+          self.walk.clear();
+          try self.subtree(tree, owner);
+          hidden := layout.Style.make();
+          hidden.display = .None;
+          for (j: usize = 1; j < self.walk.len(); j++) {
+            c := self.walk.asSlice()[j];
+            self.infos.asMutSlice()[c].mode = .Hidden;
+            try ok(tree.setStyle(c, hidden));
+          }
+        }
+        self.infos.asMutSlice()[owner].shaped = -3;
+      } else {
+        self.infos.asMutSlice()[mark.id].mode = .Leaf;
+        self.infos.asMutSlice()[mark.id].owner = mark.id;
+        self.infos.asMutSlice()[mark.id].shaped = -3;
+      }
+    }
+    // Shape each marked owner once, at its guessed width.
+    for (k: usize = 0; k < self.textDirty.len(); k++) {
+      mark := self.textDirty.asSlice()[k];
+      n := match tree.view(mark.id) { .Some(v) => v, .None => { continue; } };
+      if (n.generation != mark.generation || n.kind != .Text) continue;
+      owner := self.infos.asSlice()[mark.id].mode == .Leaf ? mark.id : self.ownerOf(tree, mark.id);
+      if (owner == NONE || self.infos.asSlice()[owner].shaped != -3) continue;
+      width: f32 = -1;
+      if (self.infos.asSlice()[owner].mode == .Flow) width = self.guess(tree, owner);
+      try self.shape(tree, owner, width);
+    }
+    self.textDirty.clear();
+    return .Ok(true);
+  }
+
+  // After a layout: reshape every paragraph whose box is narrower or wider
+  // than the width it was shaped at. Returns whether any changed.
+  fn fit(self: &mut Self, tree: &mut silkui.Tree) -> Result<bool, AllocError> {
+    // Read every box first: a reshape invalidates the layout's bounds.
+    self.refit.clear();
+    id := tree.root();
+    while (id != NONE) {
+      current := id;
+      id = tree.nextInTree(id);
+      info := self.infos.asSlice()[current];
+      if (info.mode == .Hidden) continue;
+      b := match tree.bounds(current) { .Some(v) => v, .None => { continue; } };
+      if (info.mode == .None) { self.infos.asMutSlice()[current].width = b.width; continue; }
+      look := self.looks.asSlice()[info.look];
+      w := b.width;
+      if (info.mode == .Flow) {
+        s := look.style;
+        w = b.width - s.padding.left.resolve(b.width, 0) - s.padding.right.resolve(b.width, 0) - look.border[1] - look.border[3];
+        self.infos.asMutSlice()[current].width = b.width;
+      }
+      if (look.space != .Normal) continue;
+      p := &self.paragraphs.asSlice()[info.paragraph - 1];
+      want: f32 = w + 0.01 >= p.measurement.maxWidth ? -1 : w;
+      if (info.mode == .Flow && want < 0) want = w;
+      if (want == info.shaped) continue;
+      // Same lines at either width: keep the shaped paragraph.
+      if (info.shaped >= 0 && w + 0.01 >= p.measurement.maxWidth && info.shaped + 0.01 >= p.measurement.maxWidth) continue;
+      if (self.trace) {
+        buf: [160]u8 = {};
+        unsafe { n := snprintf(&mut buf[0], 160, "fit: id %u mode %u shaped %.2f want %.2f max %.2f\n", current, @cast<u32>(info.mode), info.shaped, want, p.measurement.maxWidth); if (n > 0) io.eprint(@cast<str>(buf[..@cast<usize>(n)])); }
+      }
+      r: Refit = { current, want };
+      try self.refit.push(r);
+    }
+    for (k: usize = 0; k < self.refit.len(); k++) {
+      r := self.refit.asSlice()[k];
+      try self.shape(tree, r.id, r.width);
+    }
+    return .Ok(!self.refit.isEmpty());
+  }
+
+  // Style, text and layout until the paragraphs fit their boxes.
+  fn layoutFrame(self: &mut Self, tree: &mut silkui.Tree, scratch: &mut [layout.Node]) -> Result<bool, AllocError> {
+    try self.restyle(tree);
+    try self.reshape(tree);
+    if (tree.ready()) return .Ok(false);
+    if (self.trace) {
+      buf: [128]u8 = {};
+      unsafe { n := snprintf(&mut buf[0], 128, "layout: frame %zu\n", self.frameIndex); if (n > 0) io.eprint(@cast<str>(buf[..@cast<usize>(n)])); }
+    }
+    for (pass: usize = 0; pass < 8; pass++) {
+      if (!tree.frameWithTracks(scratch, WIDTH, HEIGHT, self.tracks[..self.trackCount])) return .Err(.InvalidLayout);
+      self.layouts++;
+      if (!try self.fit(tree)) break;
+    }
+    self.repaint = true;
+    return .Ok(true);
+  }
+
+  // Layout boxes plus one more for each extra line of text: Silk's count of
+  // fragments (boxes and line boxes) as near as this tree has them.
+  fn fragmentCount(self: &Self, tree: &silkui.Tree) -> usize {
+    n: usize = 0;
+    for (id := tree.root(); id != NONE; id = tree.nextInTree(id)) {
+      info := self.infos.asSlice()[id];
+      if (info.mode == .Hidden) continue;
+      n++;
+      if ((info.mode == .Leaf || info.mode == .Flow) && info.paragraph != 0) {
+        lines := self.paragraphs.asSlice()[info.paragraph - 1].lines().len;
+        if (lines > 1) n += lines - 1;
+      }
+    }
+    return n;
+  }
+
+  // ----- paint -----
+
+  fn tile(self: &mut Self, raster: usize, glyph: uiPaint.Mask) -> Result<atlas.AtlasTile, AllocError> {
+    while (self.tiles.len() <= raster) try self.tiles.push({});
+    t := self.tiles.asSlice()[raster];
+    if (t.bounds.xMax != 0) return .Ok(t);
+    t = match self.glyphAtlas.allocate(.Monochrome, @cast<u32>(glyph.width), @cast<u32>(glyph.height)) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Overflow); },
+    };
+    info := match self.glyphAtlas.texture(t.texture) { .Some(v) => v, .None => { return .Err(.Overflow); } };
+    while (self.pages.len() <= t.texture) {
+      page := try Vec<u8>.zeroed(self.a, @cast<usize>(info.side) * @cast<usize>(info.side));
+      try self.pages.push(page);
+    }
+    page := self.pages.asMutSlice()[t.texture].asMutSlice();
+    stride := @cast<usize>(info.side);
+    for (y: usize = 0; y < glyph.height; y++) {
+      row := (@cast<usize>(t.bounds.yMin) + y) * stride + @cast<usize>(t.bounds.xMin);
+      for (x: usize = 0; x < glyph.width; x++) page[row + x] = glyph.alpha[y * glyph.width + x];
+    }
+    self.tiles.asMutSlice()[raster] = t;
+    return .Ok(t);
+  }
+
+  fn quad(self: &mut Self, prim: uiScene.Primitive) -> Result<bool, AllocError> {
+    op: Op = { .kind = 0, .prim = prim };
+    try self.ops.push(op);
+    return .Ok(true);
+  }
+
+  fn glyphRun(self: &mut Self, first: usize, color: u32, mask: uiScene.ContentMask) -> Result<bool, AllocError> {
+    count := self.cache.count() - first;
+    if (count == 0) return .Ok(true);
+    op: Op = { .kind = 1, .prim = uiScene.Primitive.quad(mask.bounds, mask, 0), .first = first, .count = count, .color = color };
+    try self.ops.push(op);
+    return .Ok(true);
+  }
+
+  // Backgrounds of an inline box's text: one rectangle a line.
+  fn inlineBackground(self: &mut Self, tree: &silkui.Tree, owner: u32, node: u32, x: f32, y: f32, mask: uiScene.ContentMask) -> Result<bool, AllocError> {
+    look := self.looks.asSlice()[self.infos.asSlice()[node].look];
+    if ((look.background & 255) == 0) return .Ok(true);
+    // The inline box's text range in the owner's paragraph (its text children).
+    start: u32 = NONE;
+    end: u32 = 0;
+    first := match tree.view(node) { .Some(v) => v.first, .None => NONE };
+    for (c := first; c != NONE; c = match tree.view(c) { .Some(v) => v.next, .None => NONE }) {
+      info := self.infos.asSlice()[c];
+      if (info.owner == owner && info.end > info.start) {
+        if (info.start < start) start = info.start;
+        if (info.end > end) end = info.end;
+      }
+    }
+    if (start >= end) return .Ok(true);
+    p := &self.paragraphs.asSlice()[self.infos.asSlice()[owner].paragraph - 1];
+    cells := p.clusters();
+    lines := p.lines();
+    row: usize = ~0usize;
+    left: f32 = 0;
+    right: f32 = 0;
+    for (i: usize = 0; i <= cells.len; i++) {
+      inside := i < cells.len && cells[i].sourceStart >= @cast<usize>(start) && cells[i].sourceStart < @cast<usize>(end);
+      if (row != ~0usize && (!inside || cells[i].line != row)) {
+        line := lines[row];
+        r := uiScene.Bounds.rect(x + left - look.style.padding.left.resolve(0, 0), y + line.y, right - left + look.style.padding.left.resolve(0, 0) + look.style.padding.right.resolve(0, 0), line.height);
+        q := uiScene.Primitive.quad(r, mask, look.background);
+        q.cornerRadii = uiScene.Radii.uniform(look.radius);
+        try self.quad(q);
+        row = ~0usize;
+      }
+      if (!inside) continue;
+      c := cells[i];
+      if (row == ~0usize) { row = c.line; left = c.left; right = c.right; }
+      else {
+        if (c.left < left) left = c.left;
+        if (c.right > right) right = c.right;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn paintNode(self: &mut Self, tree: &silkui.Tree, id: u32, clip: uiScene.ContentMask) -> Result<bool, AllocError> {
+    n := match tree.view(id) { .Some(v) => v, .None => { return .Ok(true); } };
+    info := self.infos.asSlice()[id];
+    if (info.mode == .Hidden) return .Ok(true);
+    r := match tree.bounds(id) { .Some(v) => v, .None => { return .Ok(true); } };
+    b := uiScene.Bounds.rect(r.x, r.y, r.width, r.height);
+    if (!b.overlaps(clip.bounds)) return .Ok(true);
+    if (n.kind == .Text) {
+      if (info.mode != .Leaf || info.paragraph == 0) return .Ok(true);
+      color := self.looks.asSlice()[info.look].color;
+      first := self.cache.count();
+      _ := try fromText(self.cache.append(&self.text, &self.paragraphs.asSlice()[info.paragraph - 1], r.x, r.y));
+      return self.glyphRun(first, color, clip);
+    }
+    look := self.looks.asSlice()[info.look];
+    if ((look.background & 255) != 0 || look.border[0] + look.border[1] + look.border[2] + look.border[3] > 0) {
+      q := uiScene.Primitive.quad(b, clip, look.background);
+      q.cornerRadii = uiScene.Radii.uniform(look.radius);
+      q.borderWidths = { look.border[0], look.border[1], look.border[2], look.border[3] };
+      q.borderColor = look.borderColor[0] != 0 ? look.borderColor[0] : (look.borderColor[2] != 0 ? look.borderColor[2] : look.borderColor[3]);
+      try self.quad(q);
+    }
+    if (n.kind == .Image && info.picture != 0) {
+      pic := &self.pictures.asSlice()[info.picture - 1].image;
+      t: atlas.AtlasTile = { .texture = 1000 + @cast<usize>(info.picture), .bounds = { 0, 0, pic.width(), pic.height() } };
+      img := uiScene.Primitive.image(b, clip, t, 1);
+      img.cornerRadii = uiScene.Radii.uniform(look.radius);
+      try self.quad(img);
+    }
+    inner := clip;
+    grouped := false;
+    if (look.overflow.scrollY && !look.overflow.scrollX && self.group == NONE) {
+      // Children are painted at their positions for the current offset, culled to the band.
+      grouped = true;
+      self.group = id;
+      self.groupY = n.scroll.y;
+      open: Op = { .kind = 2, .prim = uiScene.Primitive.quad(b, clip.intersect(uiScene.ContentMask.new(b)), 0), .color = id, .y = n.scroll.y };
+      try self.ops.push(open);
+      inner = uiScene.ContentMask.new(uiScene.Bounds.rect(r.x, r.y - BAND, r.width, r.height + 2 * BAND));
+    } else if (look.overflow.clipX || look.overflow.clipY || look.overflow.scrollX || look.overflow.scrollY) {
+      inner = clip.intersect(uiScene.ContentMask.new(b));
+    }
+    if (info.mode == .Flow) {
+      x := r.x + look.style.padding.left.resolve(r.width, 0) + look.border[3];
+      y := r.y + look.style.padding.top.resolve(r.width, 0) + look.border[0];
+      p := info.paragraph - 1;
+      // Inline boxes' backgrounds (code spans) under the text, then the
+      // glyphs of each text node in its own color.
+      for (c := n.first; c != NONE; c = match tree.view(c) { .Some(v) => v.next, .None => NONE }) {
+        k := match tree.view(c) { .Some(v) => v.kind, .None => silkui.NodeKind.Text };
+        if (k != silkui.NodeKind.Text) try self.inlineBackground(tree, id, c, x, y, inner);
+      }
+      self.walk.clear();
+      try self.subtree(tree, id);
+      for (k: usize = 1; k < self.walk.len(); k++) {
+        node := self.walk.asSlice()[k];
+        m := match tree.view(node) { .Some(v) => v, .None => { continue; } };
+        part := self.infos.asSlice()[node];
+        if (m.kind != .Text || part.end <= part.start) continue;
+        first := self.cache.count();
+        _ := try fromText(self.cache.appendWithin(&self.text, &self.paragraphs.asSlice()[p], x, y, @cast<usize>(part.start), @cast<usize>(part.end)));
+        ink := self.looks.asSlice()[part.look].color;
+        try self.glyphRun(first, ink, inner);
+      }
+      return .Ok(true);
+    }
+    for (c := n.first; c != NONE; c = match tree.view(c) { .Some(v) => v.next, .None => NONE }) {
+      try self.paintNode(tree, c, inner);
+    }
+    if (grouped) {
+      close: Op = { .kind = 3 };
+      try self.ops.push(close);
+    }
+    return .Ok(true);
+  }
+
+  fn scrollPosition(node: u32, y: f32) -> uiScene.ScrollPosition {
+    return { .node = node, .y = y, .minX = -1e30, .maxX = 1e30, .minY = -1e30, .maxY = 1e30 };
+  }
+
+  // A scroll of `id` to `y`: moves the painted group when the band still covers the view.
+  fn scrolled(self: &mut Self, id: u32, y: f32) -> Result<bool, AllocError> {
+    if (self.repaint || id != self.group || y - self.groupY > BAND || self.groupY - y > BAND) {
+      self.repaint = true;
+      return .Ok(true);
+    }
+    _ := try self.scene.setScroll(App.scrollPosition(id, y));
+    self.moved = true;
+    return .Ok(true);
+  }
+
+  fn paint(self: &mut Self, tree: &silkui.Tree) -> Result<bool, AllocError> {
+    self.ops.clear();
+    self.cache.beginFrame();
+    self.scene.clear();
+    self.group = NONE;
+    screen := uiScene.ContentMask.new(uiScene.Bounds.rect(0, 0, WIDTH, HEIGHT));
+    try self.paintNode(tree, tree.root(), screen);
+    blank: uiPaint.Mask = {};
+    if (self.masks.len() < self.cache.count()) try self.masks.pushRepeated(blank, self.cache.count() - self.masks.len());
+    if (!self.cache.masks(self.masks.asMutSlice())) return .Err(.InvalidLayout);
+    for (k: usize = 0; k < self.ops.len(); k++) {
+      op := self.ops.asSlice()[k];
+      if (op.kind == 0) {
+        _ := try self.scene.submit(op.prim);
+        continue;
+      }
+      if (op.kind == 2) {
+        // The offset is `y - scroll`: zero at the painted offset, following later scrolls.
+        _ := try self.scene.setScroll(App.scrollPosition(op.color, op.y));
+        axis: uiScene.ScrollAxis = { -1, op.y, -1e30, 1e30 };
+        _ := try self.scene.pushScrollGroup({ op.color, uiScene.ScrollAxis.fixed(), axis }, op.prim.mask);
+        continue;
+      }
+      if (op.kind == 3) {
+        _ := try self.scene.popLayer();
+        continue;
+      }
+      for (i := op.first; i < op.first + op.count; i++) {
+        g := self.masks.asSlice()[i];
+        dst := uiScene.Bounds.rect(@cast<f32>(g.x), @cast<f32>(g.y), @cast<f32>(g.width), @cast<f32>(g.height));
+        if (!dst.overlaps(op.prim.mask.bounds)) continue;
+        raster := match self.cache.rasterIndex(i) { .Some(v) => v, .None => { return .Err(.InvalidLayout); } };
+        t := try self.tile(raster, g);
+        _ := try self.scene.submit(uiScene.Primitive.glyph(dst, op.prim.mask, t, op.color));
+        self.glyphs++;
+      }
+    }
+    _ := try self.scene.finish();
+    self.primitives = self.scene.primitiveCount();
+    self.repaint = false;
+    return .Ok(true);
+  }
+}
+
+// ---------- scenes ----------
+
+enum Kind : u8 { Feed, Wall, Stream, Churn }
+enum Do : u8 { Idle, Mark, Drive, Done }
+struct Step { op: Do, name: str<'static>, amount: u32 }
+
+const COLUMNS: u32 = 16;
+const CELLS: u32 = 544;
+const NOTES: usize = 24;
+
+fn step(op: Do, name: str<'static>, amount: u32) -> Step { s: Step = { op, name, amount }; return s; }
+
+fn script(kind: Kind, size: usize, at: usize) -> Step {
+  if (kind == .Feed) {
+    if (at == 0) return step(.Idle, "loaded", 3000);
+    if (at == 1) return step(.Mark, "loaded", 0);
+    if (at == 2) return step(.Drive, "scroll", 600);
+    if (at == 3) return step(.Drive, "sweep", 0);
+    if (at == 4) return step(.Idle, "swept", 3000);
+    if (at == 5) return step(.Mark, "swept", 0);
+  } else if (kind == .Wall) {
+    if (at == 0) return step(.Idle, "loaded", 3000);
+    if (at == 1) return step(.Mark, "loaded", 0);
+    if (at == 2) return step(.Drive, "update", 600);
+    if (at == 3) return step(.Drive, "pan", 600);
+    if (at == 4) return step(.Mark, "end", 0);
+  } else if (kind == .Stream) {
+    if (at == 0) return step(.Idle, "loaded", 3000);
+    if (at == 1) return step(.Mark, "loaded", 0);
+    if (at == 2) return step(.Drive, "stream", 900);
+    if (at == 3) return step(.Idle, "streamed", 3000);
+    if (at == 4) return step(.Mark, "streamed", 0);
+  } else {
+    grow := @cast<u32>((size + 24) / 25);
+    names: [3][4]str<'static> = {
+      { "grow-1", "full-1", "clear-1", "empty-1" },
+      { "grow-2", "full-2", "clear-2", "empty-2" },
+      { "grow-3", "full-3", "clear-3", "empty-3" },
+    };
+    if (at == 0) return step(.Idle, "base", 1000);
+    if (at == 1) return step(.Mark, "base", 0);
+    if (at >= 2 && at < 20) {
+      k := (at - 2) / 6;
+      r := (at - 2) % 6;
+      if (r == 0) return step(.Drive, names[k][0], grow);
+      if (r == 1) return step(.Idle, names[k][1], 1000);
+      if (r == 2) return step(.Mark, names[k][1], 0);
+      if (r == 3) return step(.Drive, names[k][2], 1);
+      if (r == 4) return step(.Idle, names[k][3], 1500);
+      return step(.Mark, names[k][3], 0);
+    }
+  }
+  return step(.Done, "", 0);
+}
+
+fn kindOf(name: str) -> Kind {
+  if (name.len >= 4 && name[..4] == "wall") return .Wall;
+  if (name.len >= 6 && name[..6] == "stream") return .Stream;
+  if (name.len >= 5 && name[..5] == "churn") return .Churn;
+  return .Feed;
+}
+
+fn sizeOf(name: str) -> usize {
+  return match findByte(name, '-', 0) { .Some(i) => @cast<usize>(number(name[i + 1..])), .None => 0 };
+}
+
+owned struct Play<'a> {
+  kind: Kind,
+  size: usize,
+  scroller: u32,
+  content: u32,
+  viewHeight: f32,
+  contentHeight: f32,
+  cellBoxes: Vec<u32>,
+  cellTexts: Vec<u32>,
+  words: Vec<str<'a>>,
+  nextWord: usize,
+  written: u32,
+  made: usize,
+  paragraph: ByteBuf,
+  body: u32,
+  writing: u32,
+  footer: u32,
+  shown: Vec<u32>,
+  at: usize,
+  stepFrame: u32,
+  stepStart: f64,
+  frames: u32,
+  top: f32,
+  swept: bool,
+  times: Vec<f64>,
+  painted: bool,
+  done: bool,
+}
+
+fn makePlay<'a>(a: AllocRef, name: str) -> Play<'a> {
+  kind := kindOf(name);
+  asked := sizeOf(name);
+  size: usize = asked != 0 ? asked : (kind == .Feed ? 1000 : (kind == .Stream ? 300 : (kind == .Churn ? 1000 : 0)));
+  p: Play<'a> = {
+    .kind = kind, .size = size, .cellBoxes = Vec<u32>.new(a), .cellTexts = Vec<u32>.new(a), .words = Vec<str>.new(a),
+    .paragraph = ByteBuf.new(a), .shown = Vec<u32>.new(a), .times = Vec<f64>.new(a),
+  };
+  return p;
+}
+
+// The window: a bar and a scroller, the scene's content in it.
+fn start<'a>(play: &mut Play<'a>, app: &mut App<'a>, tree: &mut silkui.Tree<'a>, corpus: &Corpus<'a>, lazy: bool) -> Result<bool, AllocError> {
+  root := try app.create(tree, .Box, "");
+  rs := layout.Style.make();
+  rs.display = .Flex;
+  rs.flexDirection = .Column;
+  rs.width = layout.Dimension.percent(1);
+  rs.height = layout.Dimension.percent(1);
+  rs.boxSizing = .BorderBox;
+  try ok(tree.setStyle(root, rs));
+  try ok(tree.setRoot(root));
+  rootLook := try app.lookFor("", NOLOOK);
+  app.infos.asMutSlice()[root].look = rootLook;
+  app_ := try app.open(tree, "app");
+  title := try ByteBuf.fromStr(app.a, "xbench ");
+  if (play.kind == .Feed) try title.pushStr("feed-");
+  else if (play.kind == .Stream) try title.pushStr("stream-");
+  else if (play.kind == .Churn) try title.pushStr("churn-");
+  else try title.pushStr("wall");
+  if (play.kind != .Wall) try appendNumber(&mut title, @cast<u32>(play.size));
+  _ := try app.ownedLabel(tree, app_, "bar", title.asStr());
+  scroller := try app.open(tree, "scroll");
+  play.scroller = scroller;
+  if (play.kind == .Wall) {
+    wall := try app.open(tree, "wall");
+    cells := try app.open(tree, "cells");
+    classes: [8]str = { "cell cl0", "cell cl1", "cell cl2", "cell cl3", "cell cl4", "cell cl5", "cell cl6", "cell cl7" };
+    label := ByteBuf.new(app.a);
+    for (i: u32 = 0; i < CELLS; i++) {
+      value := (i * 7919) % 10000;
+      cell := try app.open(tree, classes[value % 8]);
+      label.clear();
+      try label.pushStr("cell ");
+      try appendNumber(&mut label, i);
+      _ := try app.ownedLabel(tree, cell, "cn", label.asStr());
+      label.clear();
+      try appendNumber(&mut label, value);
+      t := try app.ownedLabel(tree, cell, "cv", label.asStr());
+      try app.close(tree, cells, cell);
+      try play.cellBoxes.push(cell);
+      try play.cellTexts.push(t);
+    }
+    try app.close(tree, wall, cells);
+    notes := try app.open(tree, "notes");
+    for (n: usize = 0; n < NOTES; n++) {
+      split := Splitter.make(corpus.item(n), 10);
+      while let .Some(value) = split.next() {
+        if (value.len >= 2 && value[0] == 'P' && value[1] == ' ') {
+          note := try app.open(tree, "note");
+          try app.inlineMarks(tree, note, value[2..], false);
+          try app.close(tree, notes, note);
+          break;
+        }
+      }
+    }
+    try app.close(tree, wall, notes);
+    try app.close(tree, scroller, wall);
+  } else {
+    feed := try app.open(tree, lazy ? "feed lazy" : "feed");
+    play.content = feed;
+    if (play.kind != .Churn) {
+      for (i: usize = 0; i < play.size; i++) { _ := try app.item(tree, feed, corpus.item(i)); }
+    }
+    try app.close(tree, scroller, feed);
+  }
+  try app.close(tree, app_, scroller);
+  try app.close(tree, root, app_);
+  if (play.kind == .Stream) {
+    try ok(tree.scrollTo(scroller, 0, 100000000));
+    // The words the stream writes: the paragraphs of the items after the transcript.
+    for (i := play.size; i < play.size + 200 && i < corpus.count(); i++) {
+      split := Splitter.make(corpus.item(i), 10);
+      while let .Some(value) = split.next() {
+        if (value.len >= 2 && value[0] == 'P' && value[1] == ' ') {
+          words := Splitter.make(value[2..], ' ');
+          while let .Some(w) = words.next() { if (w.len != 0) try play.words.push(w); }
+        }
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+fn maxScroll(play: &Play) -> f32 {
+  m := play.contentHeight - play.viewHeight;
+  return m > 0 ? m : 0;
+}
+
+// The heights a layout listener would report: the scroller's and its content's.
+fn hear(play: &mut Play, tree: &silkui.Tree) {
+  if let .Some(b) = tree.bounds(play.scroller) { play.viewHeight = b.height; }
+  if (play.content != 0) {
+    if let .Some(b) = tree.bounds(play.content) { play.contentHeight = b.height; }
+  }
+}
+
+// One frame of the stream: three more words; a new paragraph every 60, a new item every 240.
+// The paragraph being written is made again each frame with its marks, before the item's footer.
+fn stream<'a>(play: &mut Play<'a>, app: &mut App<'a>, tree: &mut silkui.Tree<'a>, corpus: &Corpus<'a>) -> Result<bool, AllocError> {
+  if (play.written % 240 == 0) {
+    lines := corpus.item(play.size + play.made % 50);
+    header := lines[..lineEnd(lines, 0)];
+    item := try app.open(tree, "item");
+    try app.head(tree, item, header);
+    play.footer = try app.foot(tree, item, field(header, 4));
+    try app.close(tree, play.content, item);
+    play.body = item;
+    play.made++;
+  }
+  if (play.written % 60 == 0) {
+    play.paragraph.clear();
+    play.writing = 0;
+  }
+  for (k: u32 = 0; k < 3; k++) {
+    if (play.paragraph.len() != 0) try play.paragraph.pushStr(" ");
+    words := play.words.asSlice();
+    try play.paragraph.pushStr(words[play.nextWord % words.len]);
+    play.nextWord++;
+  }
+  play.written += 3;
+  if (play.writing != 0) try app.destroy(tree, play.writing);
+  p := try app.open(tree, "p");
+  try app.inlineMarks(tree, p, play.paragraph.asStr(), true);
+  try ok(tree.insertBefore(play.body, p, play.footer));
+  play.writing = p;
+  return ok(tree.scrollTo(play.scroller, 0, 100000000));
+}
+
+// Scrolls `id` to `y` and asks for a paint only when the offset moved (scrollTo clamps to the
+// scroll range; an unchanged offset changes nothing on screen).
+fn scrollY(app: &mut App, tree: &mut silkui.Tree, id: u32, y: f32) -> Result<bool, AllocError> {
+  before := match tree.view(id) { .Some(v) => v.scroll.y, .None => 0 };
+  try ok(tree.scrollTo(id, 0, y));
+  after := match tree.view(id) { .Some(v) => v.scroll.y, .None => 0 };
+  if (after != before) try app.scrolled(id, after);
+  return .Ok(true);
+}
+
+// One frame of driver `name`, the `f`th. False when the driver is done before its count.
+fn drive<'a>(play: &mut Play<'a>, app: &mut App<'a>, tree: &mut silkui.Tree<'a>, corpus: &Corpus<'a>, name: str, f: u32) -> Result<bool, AllocError> {
+  if (name == "scroll") {
+    play.top += 24;
+    try scrollY(app, tree, play.scroller, play.top);
+  } else if (name == "sweep") {
+    if (play.swept) return .Ok(false);
+    play.top += 720;
+    if (play.top >= maxScroll(play)) { play.top = 0; play.swept = true; }
+    try scrollY(app, tree, play.scroller, play.top);
+  } else if (name == "update") {
+    label := ByteBuf.new(app.a);
+    classes: [8]str = { "cell cl0", "cell cl1", "cell cl2", "cell cl3", "cell cl4", "cell cl5", "cell cl6", "cell cl7" };
+    for (k: u32 = 0; k < 32; k++) {
+      i := ((f * 32 + k) * 37) % CELLS;
+      value := (f * 31 + k * 7 + i) % 10000;
+      label.clear();
+      try appendNumber(&mut label, value);
+      try app.setOwned(tree, play.cellTexts.asSlice()[@cast<usize>(i)], label.asStr());
+      try app.setClass(tree, play.cellBoxes.asSlice()[@cast<usize>(i)], classes[value % 8]);
+    }
+  } else if (name == "pan") {
+    y: f32 = f < 300 ? @cast<f32>(f + 1) : @cast<f32>(599 - f);
+    try scrollY(app, tree, play.scroller, y);
+  } else if (name == "stream") {
+    try stream(play, app, tree, corpus);
+  } else if (name.len > 5 && name[..5] == "grow-") {
+    cycle := @cast<usize>(number(name[5..6])) - 1;
+    for (i: usize = 0; i < 25 && play.shown.len() < play.size; i++) {
+      n := cycle * 1000 + play.shown.len();
+      made := try app.item(tree, play.content, corpus.item(n % corpus.count()));
+      try play.shown.push(made);
+    }
+  } else if (name.len > 6 && name[..6] == "clear-") {
+    for (i: usize = 0; i < play.shown.len(); i++) try app.destroy(tree, play.shown.asSlice()[i]);
+    play.shown.clear();
+  }
+  return .Ok(true);
+}
+
+fn advance(play: &mut Play, now: f64) {
+  play.at++;
+  play.stepFrame = 0;
+  play.stepStart = now;
+}
+
+fn gaps(a: AllocRef, times: &[f64]) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  for (i: usize = 1; i < times.len; i++) {
+    if (i > 1) try out.pushStr(",");
+    ms := times[i] - times[i - 1];
+    whole := @cast<u32>(ms);
+    try appendNumber(&mut out, whole);
+    try out.pushStr(".");
+    frac := @cast<u32>((ms - @cast<f64>(whole)) * 1000);
+    if (frac < 100) try out.pushStr("0");
+    if (frac < 10) try out.pushStr("0");
+    try appendNumber(&mut out, frac);
+  }
+  return .Ok(out);
+}
+
+// A frame at `time` seconds: the script's next move.
+fn frame<'a>(play: &mut Play<'a>, app: &mut App<'a>, tree: &mut silkui.Tree<'a>, corpus: &Corpus<'a>, time: f64) -> Result<bool, AllocError> {
+  if (play.done) return .Ok(false);
+  now := time * 1000;
+  play.frames++;
+  if (!play.painted) {
+    // Windowless: the frame after the first one, whose layout and paint are done.
+    if (play.frames >= 2) {
+      play.painted = true;
+      say("first-paint");
+      play.stepStart = now;
+    }
+    return .Ok(true);
+  }
+  s := script(play.kind, play.size, play.at);
+  if (s.op == .Done) {
+    say("done");
+    play.done = true;
+    return .Ok(false);
+  }
+  if (s.op == .Idle) {
+    if (play.stepFrame == 0) {
+      say2("idle-begin", s.name);
+      play.stepStart = now;
+      play.stepFrame = 1;
+    } else if (now - play.stepStart >= @cast<f64>(s.amount)) {
+      say2("idle-end", s.name);
+      advance(play, now);
+    }
+    return .Ok(true);
+  }
+  if (s.op == .Mark) {
+    if (play.stepFrame == 0) {
+      say2("mark", s.name);
+      if (app.trace) {
+        buf: [128]u8 = {};
+        unsafe {
+          range := match tree.view(play.scroller) { .Some(v) => v.scroll.maxY, .None => 0 };
+          n := snprintf(&mut buf[0], 128, "trace: view %.1f content %.1f scroll range %.1f\n", @cast<f64>(play.viewHeight), @cast<f64>(play.contentHeight), @cast<f64>(range));
+          if (n > 0) io.eprint(@cast<str>(buf[..@cast<usize>(n)]));
+        }
+      }
+      play.stepStart = now;
+      play.stepFrame = 1;
+    } else if (now - play.stepStart >= 400) advance(play, now);
+    return .Ok(true);
+  }
+  // A driver: the first frame says begin; each later frame records its time and moves.
+  if (play.stepFrame == 0) {
+    say2("begin", s.name);
+    play.times.clear();
+    play.stepFrame = 1;
+    return .Ok(true);
+  }
+  try play.times.push(now);
+  f := play.stepFrame - 1;
+  more := s.amount != 0 && f >= s.amount ? false : try drive(play, app, tree, corpus, s.name, f);
+  if (!more) {
+    line := try ByteBuf.fromStr(app.a, "XB end ");
+    try line.pushStr(s.name);
+    try line.pushStr(" ");
+    try appendNumber(&mut line, f);
+    io.eprintln(line.asStr());
+    list := try gaps(app.a, play.times.asSlice());
+    line.clear();
+    try line.pushStr("XB frames ");
+    try line.pushStr(s.name);
+    try line.pushStr(" ");
+    try line.pushStr(list.asStr());
+    io.eprintln(line.asStr());
+    advance(play, now);
+    return .Ok(true);
+  }
+  play.stepFrame++;
+  return .Ok(true);
+}
+
+// ---------- start-up ----------
+
+fn readFile(a: AllocRef, base: str, rel: str) -> Option<ByteBuf> {
+  name := match ByteBuf.fromStr(a, base) { .Ok(v) => v, .Err(_) => { return .None; } };
+  if let .Err(_) = name.pushStr(rel) { return .None; }
+  return match fs.readFile(a, name.asStr()) {
+    .Ok(v) => .Some(v),
+    .Err(_) => { io.eprint("vel-direct: cannot read "); io.eprintln(name.asStr()); return .None; },
+  };
+}
+
+// The font files the sheet's @font-face rules carry as data: URLs, in the
+// order of the sheet (Inter regular, bold, italic, JetBrains Mono).
+fn sheetFonts(a: AllocRef, sheet: &css.CompiledSheet, out: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  nodes := sheet.nodes();
+  while let .Some(node) = nodes.next() {
+    if (node.isDeclaration()) continue;
+    if (!has(node.name, "font-face")) continue;
+    decls := node.children();
+    while let .Some(d) = decls.next() {
+      if (d.name != "src") continue;
+      start := match findStr(d.body, "base64,", 0) { .Some(v) => v + 7, .None => { continue; } };
+      stop := match findByte(d.body, '"', start) { .Some(v) => v, .None => match findByte(d.body, ')', start) { .Some(v) => v, .None => d.body.len } };
+      data := d.body[start..stop];
+      size := match base64.decodedLength(data, .Standard) { .Ok(v) => v, .Err(_) => { continue; } };
+      bytes := try Vec<u8>.zeroed(a, size);
+      n := match base64.decode(data, bytes.asMutSlice(), .Standard) { .Ok(v) => v, .Err(_) => { continue; } };
+      buf := try ByteBuf.fromSlice(a, bytes.asSlice()[..n]);
+      try out.push(buf);
+    }
+  }
+  return .Ok(true);
+}
+
+// Nodes an item makes (a dry run of App.item), to size the node store.
+fn itemNodes(lines: str) -> usize {
+  n: usize = 1;
+  split := Splitter.make(lines, 10);
+  prev: u8 = 0;
+  while let .Some(line) = split.next() {
+    if (line.len == 0) continue;
+    kind := line[0];
+    rest := line.len >= 2 ? line[2..] : "";
+    marks := 0usize;
+    for (i: usize = 0; i < rest.len; i++) { c := rest[i]; if (c == '*' || c == '_' || c == 96 || c == '[') marks++; }
+    if (kind == '#') {
+      tags: usize = 1;
+      t := field(line, 3);
+      for (i: usize = 0; i < t.len; i++) if (t[i] == ',') tags++;
+      n += 1 + 2 + 1 + 4 + 1 + 2 * tags + 7;
+    } else if (kind == 'P' || kind == 'Q' || kind == 'H') n += 2 + 2 * marks;
+    else if (kind == 'L') n += (prev != 'L' ? 1 : 0) + 4 + 2 * marks;
+    else if (kind == 'C') n += (prev != 'C' ? 1 : 0) + 2;
+    else if (kind == 'T') {
+      cells: usize = 1;
+      for (i: usize = 0; i < rest.len; i++) if (rest[i] == '|') cells++;
+      n += (prev != 'T' ? 1 : 0) + 2 * cells;
+    } else if (kind == 'I') n += 4;
+    prev = kind;
+  }
+  return n;
+}
+
+fn capacityFor(play: &Play, corpus: &Corpus) -> usize {
+  n: usize = 64;
+  if (play.kind == .Wall) return n + 6 * @cast<usize>(CELLS) + 40 * NOTES;
+  if (play.kind == .Churn) {
+    most: usize = 0;
+    for (k: usize = 0; k < 3; k++) {
+      sum: usize = 0;
+      for (i: usize = 0; i < play.size; i++) sum += itemNodes(corpus.item((k * 1000 + i) % corpus.count()));
+      if (sum > most) most = sum;
+    }
+    return n + most + 4096;
+  }
+  for (i: usize = 0; i < play.size && i < corpus.count(); i++) n += itemNodes(corpus.item(i));
+  if (play.kind == .Stream) n += 8192;
+  return n;
+}
+
+fn printFirst(start: f64, layoutStart: f64, layoutEnd: f64, paintEnd: f64, nodes: usize, fragments: usize) {
+  buf: [256]u8 = {};
+  unsafe {
+    n := snprintf(&mut buf[0], 256, "bench: first frame start-to-layout-ms=%.3f layout-ms=%.3f paint-ms=%.3f nodes=%zu fragments=%zu\n",
+      (layoutStart - start) * 1000, (layoutEnd - layoutStart) * 1000, (paintEnd - layoutEnd) * 1000, nodes, fragments);
+    if (n > 0) io.eprint(@cast<str>(buf[..@cast<usize>(n)]));
+  }
+}
+
+fn run(a: AllocRef, args: &[str]) -> Result<i32, AllocError> {
+  started := now();
+  name := args.len > 1 ? args[1] : "feed";
+  assets := try ByteBuf.fromStr(a, "assets");
+  if let .Some(dir) = try env.get(a, "VEL_DIRECT_ASSETS") { assets = dir; }
+  base := assets.asStr();
+  frames: u64 = 1000000;
+  if let .Some(v) = try env.get(a, "SILK_UI_BENCH") { frames = @cast<u64>(number(v.asStr())); if (frames == 0) frames = 1000000; }
+  lazy := match try env.get(a, "XB_CONTENT_VISIBILITY") { .Some(_) => true, .None => false };
+  trace := match try env.get(a, "VEL_DIRECT_TRACE") { .Some(_) => true, .None => false };
+  verify := match try env.get(a, "VEL_DIRECT_VERIFY_SCROLL") { .Some(_) => true, .None => false };
+  checked: usize = 0;
+  mismatched: usize = 0;
+  sheetBytes := match readFile(a, base, "/app.vcs") { .Some(v) => v, .None => { return .Ok(3); } };
+  sheet := match css.CompiledSheet.decode(sheetBytes.asBytes()) { .Some(v) => v, .None => { io.eprintln("vel-direct: bad sheet"); return .Ok(3); } };
+  fontFiles := Vec<ByteBuf>.new(a);
+  try sheetFonts(a, &sheet, &mut fontFiles);
+  if (fontFiles.len() != 4) { io.eprintln("vel-direct: the sheet has no fonts"); return .Ok(3); }
+  faces: [4]fonts.Font = {};
+  for (i: usize = 0; i < 4; i++) {
+    faces[i] = match fonts.parse(fontFiles.asSlice()[i].asStr(), 0) { .Some(f) => f, .None => { return .Ok(4); } };
+  }
+  corpusBytes := match readFile(a, base, "/corpus.txt") { .Some(v) => v, .None => { return .Ok(3); } };
+  corpus := try loadCorpus(a, corpusBytes.asStr());
+  play := makePlay(a, name);
+  capacity := capacityFor(&play, &corpus);
+  nodes := Vec<silkui.Node>.new(a);
+  try nodes.pushRepeated({}, capacity);
+  scratch := Vec<layout.Node>.new(a);
+  try scratch.pushRepeated({}, capacity);
+  rules: [1]event.KeyRule = {};
+  tree := silkui.Tree.make(nodes.asMutSlice(), rules[..0]);
+  app := try App.make(a, sheet, faces[..], capacity);
+  for (i: usize = 0; i < 4; i++) {
+    file: [16]u8 = {};
+    rel := "/picture-0.png";
+    for (j: usize = 0; j < rel.len; j++) file[j] = rel[j];
+    file[9] = @cast<u8>(48 + i);
+    bytes := match readFile(a, base, @cast<str>(file[..rel.len])) { .Some(v) => v, .None => { return .Ok(3); } };
+    try app.pictureBytes.push(bytes);
+    empty := match rgba_image.Image.make(a, 1, 1) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    blank: Picture = { .image = empty, .loaded = false };
+    try app.pictures.push(blank);
+  }
+  app.trace = trace;
+  try start(&mut play, &mut app, &mut tree, &corpus, lazy);
+  for (f: u64 = 0; f < frames; f++) {
+    time := @cast<f64>(f) / 120;
+    _ := try frame(&mut play, &mut app, &mut tree, &corpus, time);
+    // Silk's windowless bench goes on making (empty) frames after "XB done" until the runner
+    // kills it. Here the process lingers up to 2 s instead, so it is still there when the runner
+    // measures the last mark (which it reads a little after the line was written).
+    if (play.done) {
+      for (i: u32 = 0; i < 200; i++) { unsafe { _ := usleep(10000); } }
+      break;
+    }
+    app.frameIndex = @cast<usize>(f);
+    layoutStart := now();
+    laid := try app.layoutFrame(&mut tree, scratch.asMutSlice());
+    if (laid) hear(&mut play, &tree);
+    layoutEnd := now();
+    if (app.repaint) try app.paint(&tree);
+    else if (verify && app.moved) {
+      // The moved group must draw what a full repaint at the new offset draws (boxes only:
+      // glyph textures are not given to the CPU painter).
+      moved := uiScene.Scene.make(a);
+      _ := try moved.copyFrom(&app.scene);
+      try app.paint(&tree);
+      one := try Vec<u32>.zeroed(a, 1040 * 720);
+      two := try Vec<u32>.zeroed(a, 1040 * 720);
+      none: [0]sceneCpu.SceneTexture = {};
+      _ := try sceneCpu.drawScene(a, &moved, 1040, one.asMutSlice(), none[..]);
+      _ := try sceneCpu.drawScene(a, &app.scene, 1040, two.asMutSlice(), none[..]);
+      checked++;
+      for (i: usize = 0; i < one.len(); i++) {
+        if (one.asSlice()[i] != two.asSlice()[i]) { mismatched++; break; }
+      }
+    }
+    app.moved = false;
+    paintEnd := now();
+    if (f == 0) printFirst(started, layoutStart, layoutEnd, paintEnd, tree.nodeCount(), app.fragmentCount(&tree));
+  }
+  buf: [256]u8 = {};
+  if (verify) {
+    unsafe {
+      n := snprintf(&mut buf[0], 256, "bench: scroll check frames=%zu mismatched=%zu\n", checked, mismatched);
+      if (n > 0) io.eprint(@cast<str>(buf[..@cast<usize>(n)]));
+    }
+  }
+  unsafe {
+    n := snprintf(&mut buf[0], 256, "bench: done layouts=%zu reflows=%zu restyled=%zu looks=%zu glyphs=%zu\n",
+      app.layouts, app.reflows, app.restyled, app.looks.len(), app.glyphs);
+    if (n > 0) io.eprint(@cast<str>(buf[..@cast<usize>(n)]));
+  }
+  return .Ok(0);
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  sys := SystemAllocator.new();
+  s := sys.syncAllocRef();
+  a := s.asAllocRef();
+  args := match env.argsFromMain(a, argc, argv) { .Ok(v) => v, .Err(_) => { return 2; } };
+  return match run(a, args.asSlice()) {
+    .Ok(rc) => rc,
+    .Err(_) => { io.eprintln("vel-direct: failed (tree, layout, text or allocation)"); 2 },
+  };
+}
