@@ -380,6 +380,7 @@ def main():
     counts["matrix"] = write("matrix", matrix_cases(lits))
     counts["counter"] = write("counter", counter_cases())
     counts["content"] = write("content", content_cases(lits))
+    counts["descriptors"] = write("descriptors", descriptor_cases(lits, pairs))
     counts["container"] = write("container", container_cases(lits))
     mutate_lines, style_lines = mutation_cases(pairs, lits)
     counts["mutate"] = write("mutate", mutate_lines)
@@ -522,6 +523,38 @@ def container_cases(lits):
     for lit in lits:
         if 0 < len(lit) <= 120 and b"{" not in lit and b"(" in lit:
             out.append(request("container", lit, "300", "200"))
+    return out
+
+
+def descriptor_cases(lits, pairs):
+    """Declaration blocks in the font-face, page, margin and keyframe contexts."""
+    import random
+    rng = random.Random(19)
+    contexts = ["font-face", "page", "margin", "keyframe"]
+    face = ["font-family: x", "font-family: 'A B', serif", "font-family: serif", "src: url(a.woff2) format('woff2')",
+            "src: local(Foo), url(b) tech(variations)", "src: url(a) format(woff2, opentype)", "src: bad()",
+            "font-weight: 100 900", "font-weight: bold", "font-weight: 1000 1", "font-stretch: 50% 200%",
+            "font-width: condensed", "font-style: oblique 10deg 20deg", "font-style: italic",
+            "unicode-range: U+0-7F, U+4??", "unicode-range: u+110000", "font-display: swap",
+            "font-display: x", "ascent-override: 90%", "descent-override: normal", "line-gap-override: -1%",
+            "size-adjust: 120%", "font-feature-settings: 'liga' 0", "font-variation-settings: 'wght' 400",
+            "color: red", "--x: 1", "font-weight: inherit", "src: url(a) !important"]
+    page = ["size: a4 landscape", "size: 10cm 20cm", "size: auto", "size: -1px", "marks: crop cross",
+            "bleed: 3pt", "page-orientation: rotate-left", "margin: 1in 2cm", "margin-top: auto",
+            "padding: 0", "padding: -1px", "content: 'x'", "content: counter(page)", "background-color: Canvas",
+            "color: red", "width: 10px", "top: 0", "--x: 1", "border: 1px solid", "font: 12px serif",
+            "page-margin-safety: clamp", "margin: var(--x)", "margin: inherit"]
+    out = []
+    for lit in lits:
+        if 0 < len(lit) <= 200 and b":" in lit and b"{" not in lit:
+            for c in contexts:
+                out.append(request("descriptors", c, lit))
+    for c in contexts:
+        pool = face if c == "font-face" else page
+        for _ in range(250):
+            k = rng.randint(1, 5)
+            decls = [rng.choice(pool) if rng.random() < 0.7 else "%s: %s" % (lambda p: (p[0], p[1].decode("utf-8", "surrogateescape")))(rng.choice(pairs)) for _ in range(k)]
+            out.append(request("descriptors", c, "; ".join(decls)))
     return out
 
 
