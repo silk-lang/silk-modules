@@ -5,6 +5,7 @@ import css.syntax { Rule, Rules, StyleBlocks, Declarations }
 import css.frame_offsets { Offsets, validOffsets }
 import css.scan
 import css.om_selector { accepts }
+import css.om_selector_text { selectorTextWithNamespaces }
 import css.om_media { MediaList }
 import css.om_tokens { Scratch }
 import css.om_declaration { StyleDeclaration, Mode }
@@ -212,9 +213,8 @@ fn nestedAllowed(parent: Kind, child: Kind) -> bool {
   return true;
 }
 
-// parseRule: a style rule whose selector list is invalid is dropped. Prefixes
-// come from the sheet's @namespace rules.
-fn selectorValid(sheet: &StyleSheet, text: str, parent: usize) -> Result<bool,AllocError> {
+// The prefixes declared by the sheet's @namespace rules.
+fn sheetBindings(sheet: &StyleSheet) -> Result<Vec<NamespaceBinding>,AllocError> {
   bindings := Vec<NamespaceBinding>.new(sheet.a);
   for (i: usize = 0; i < sheet.roots.len(); i++) {
     rule := &sheet.arena.asSlice()[sheet.roots.asSlice()[i]];
@@ -226,6 +226,13 @@ fn selectorValid(sheet: &StyleSheet, text: str, parent: usize) -> Result<bool,Al
     binding: NamespaceBinding = {h[start..end],h[scan.skip(h,end)..]};
     try bindings.push(binding);
   }
+  return .Ok(bindings);
+}
+
+// parseRule: a style rule whose selector list is invalid is dropped. Prefixes
+// come from the sheet's @namespace rules.
+fn selectorValid(sheet: &StyleSheet, text: str, parent: usize) -> Result<bool,AllocError> {
+  bindings := try sheetBindings(sheet);
   limits := Limits.make();
   limits.maxDepth = sheet.maxDepth;
   return .Ok(match accepts(sheet.a,scan.trim(text),bindings.asSlice(),limits,nested(sheet,parent)) {
@@ -233,10 +240,66 @@ fn selectorValid(sheet: &StyleSheet, text: str, parent: usize) -> Result<bool,Al
   });
 }
 
+// cssom_stylesheet keeps a style rule's prelude as serialization.selectorTextWithNamespaces
+// writes it: attribute values quoted, whitespace and combinators normalized.
+fn canonicalSelector(sheet: &StyleSheet, out: &mut ByteBuf, text: str) -> Result<bool,AllocError> {
+  bindings := try sheetBindings(sheet);
+  limits := Limits.make();
+  limits.maxDepth = sheet.maxDepth;
+  scratch := Scratch.make(sheet.a);
+  b := match scratch.lex(scan.trim(text),limits) { .Ok(v) => v, .Err(_) => { return out.pushStr(text); } };
+  mark := out.len();
+  return match selectorTextWithNamespaces(out,&b,b.all(),bindings.asSlice()) {
+    .Ok(v) => .Ok(v),
+    .Err(e) => {
+      if (e != .InvalidLayout) return .Err(e);
+      out.truncate(mark);
+      return out.pushStr(text);
+    },
+  };
+}
+
+// The prelude text starts with the at-keyword.
+fn propertyName(prelude: str) -> bool {
+  at: usize = 0;
+  while (at < prelude.len && !scan.space(prelude[at])) at++;
+  s := scan.trim(prelude[at..]);
+  if (s.len < 3 || s[0] != '-' || s[1] != '-') return false;
+  for (i: usize = 2; i < s.len; i++) if (scan.space(s[i]) || s[i] == ',' || s[i] == '(') return false;
+  return true;
+}
+
+// The prelude of @media and @supports as setConditionText writes it: the
+// serialized media list, or the condition's components after one space.
+// Returns false, writing nothing, when the prelude does not parse.
+fn conditionHead(sheet: &StyleSheet, out: &mut ByteBuf, k: Kind, prelude: str) -> Result<bool,AllocError> {
+  at: usize = 0;
+  while (at < prelude.len && prelude[at] != '(' && !scan.space(prelude[at])) at++;
+  condition := scan.trim(prelude[at..]);
+  limits := Limits.make();
+  limits.maxDepth = sheet.maxDepth;
+  if (k == .Media) {
+    list := match MediaList.parse(sheet.a,condition,limits) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+    // An empty list still leaves the space after @media.
+    try out.pushStr("@media ");
+    try out.pushStr(list.mediaText());
+    return .Ok(true);
+  }
+  scratch := Scratch.make(sheet.a);
+  tokens := match scratch.lex(condition,limits) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+  mark := out.len();
+  try out.pushStr("@supports ");
+  if let .Err(_) = serialize.components(out,&tokens,tokens.all()) { out.truncate(mark); return .Ok(false); }
+  return .Ok(true);
+}
+
 fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: usize) -> Result<usize,AllocError> {
   if (depth > sheet.maxDepth || depth > 128) return .Err(.Overflow);
   if (k == .Unknown) return .Err(.InvalidLayout);
   if (k == .Style && !try selectorValid(sheet,source.selectors,parent)) return .Ok(NONE);
+  // Vel extra: the original drops @property; Vel keeps it only for a
+  // <custom-property-name> prelude.
+  if (k == .Property && !propertyName(scan.trim(source.selectors))) return .Ok(NONE);
   a := sheet.a;
   owner := parent == NONE ? sheet.id : sheet.arena.asSlice()[parent].parentStyleSheet;
   id := sheet.arena.len();
@@ -245,6 +308,8 @@ fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: us
     .children = Vec<usize>.new(a), .layerName = ByteBuf.new(a), .supportsText = ByteBuf.new(a), .mediaText = ByteBuf.new(a)};
   if (k == .Import) try arguments(&mut entry,source.selectors);
   if (k == .Keyframe) try offsets(&mut entry.head,source.selectors);
+  else if (k == .Style) try canonicalSelector(sheet,&mut entry.head,source.selectors);
+  else if ((k == .Media || k == .Supports) && try conditionHead(sheet,&mut entry.head,k,source.selectors)) {}
   else try entry.head.pushStr(source.selectors);
   if (!grouping(k)) try declarations(&mut entry,source.body);
   try sheet.arena.push(entry);
@@ -527,9 +592,10 @@ impl StyleSheet {
     valid := match accepts(self.a,text,bindings.asSlice(),limits,nested) {
       .Ok(v) => v, .Err(_) => { return .Err(.Limit); },
     };
-    if (!valid || self.arena.asSlice()[id].head.eqStr(text)) return .Ok(false);
+    if (!valid) return .Ok(false);
     replacement := ByteBuf.new(self.a);
-    if let .Err(_) = replacement.pushStr(text) { return .Err(.OutOfMemory); }
+    if let .Err(_) = canonicalSelector(self,&mut replacement,text) { return .Err(.OutOfMemory); }
+    if (self.arena.asSlice()[id].head.eqStr(replacement.asStr())) return .Ok(false);
     self.arena.asMutSlice()[id].head = replacement;
     self.revision++;
     return .Ok(true);
