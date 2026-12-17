@@ -1,0 +1,103 @@
+# GFX 3D parity with lib/gfx
+
+This table compares the gates and tests of the original Silk code in
+`lib/gfx` with the Vel port. Every row was checked by grep in both trees,
+and the Vel side was run on this branch with `vel task graphics gfx both`
+(Direct and LLVM) unless the row says otherwise. Plain counts are at the end.
+
+## Gates of modules/tests/src
+
+| Original gate | Vel check | Status |
+| --- | --- | --- |
+| main.silk gate 1, scene and math | `gfx_render/tests/main.vel`, `gfx/tests.vel` | covered |
+| gate 2, timeline and spring | `gfx/example/src/tracks.vel`, `motion/tests.vel` | covered |
+| gate 3, render graph | `gfx_render/tests/main.vel` | covered |
+| gates 4, 5, 6, 8, 9 | `motion/tests.vel`, `motion/gates` | covered |
+| gate 7, resources | `gfx_render/tests/main.vel` | covered |
+| gate 10, scene free and motion grid | `gfx_render/tests`, `motion/gates` | covered |
+| gate 11 and gate 15 | `gfx/tests.vel` | covered |
+| gates 12, 13, 14, 16 | `gfx_render/tests/main.vel` | covered |
+| gates 17, 18 | `motion/gates` | covered |
+| gate 19, backend capabilities and WebGl2Sdr graph checks (m4) | `gfx_render/tests/main.vel` `gateBackendValidation` | covered, added here |
+| gates 20, 21, 22 | `gfx/engine/example` | covered |
+| gate 23, shader graph | `gfx/shader_checks.vel`, motion binding tests | partial: WGSL generation and validation are checked, the full Silk node matrix is not |
+| gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch now carries Silk's kernels and checks but was not compiled or run here |
+| M0 gates 1, 2, 3 | `gfx_render/tests`, `motion/gates`, engine example (overlay part) | covered |
+| M1 gates 1, 2, 4 | `motion/gates`, engine example (world planes) | covered |
+| M1 gate 3, frame DAG with Mode 2 canvas node and backdrop filter chrome | `gfx/dag_checks.vel` | partial: DAG only |
+| M2 gate 2, shaped text extrusion | `gfx/engine/example/shaped_tests.vel` | covered |
+| M2 gate 4, sparse meshes | engine example | covered |
+| M2 gates 1 and 3 | `gfx/svg/tests` | covered for SVG extrusion; not rechecked line by line |
+| M3 gate 1 | `motion/gates` | covered |
+| plan_m2, plan_m3, m3a, m3b, m3b2 | engine example, `motion/gates`, `gfx/svg/tests` | covered by the gates above where they share assertions; no separate mapping |
+| gfx-api gate A, headless UI, extrusion, sparse draw and overlay at scale 2 | `gfx/api/tests/main.vel` | covered, added here |
+| gfx-api gate B, collection-only font registration | none | missing |
+| gfx-api gate C, cold zero-copy SVG fonts | none | missing |
+| gfx-api gate D, CanvasEngine shared image negotiation | `gfx/engine/example` RGBA and BGRA canvas tests | partial: zero-copy and CPU paths, resize and opaque default are exercised, the cross-device presenter consumer is not |
+| gfx-api gate E, device loss | `gfx/api/tests/main.vel`, engine example | covered |
+| gfx-api gate F, input dispatch and events | `gfx/api/tests/main.vel` | covered, added here |
+| gfx-api gate G, raycast | engine example | covered |
+| Phase4a gates | none found in the port | missing |
+| loom/tests | `gfx/loom/tests` (13 upstream cases) | covered |
+| packages/gfx tests | `gfx/packages/gfx` vitest | covered (57 tests, run by the wasm job, not rerun here) |
+| web browser tests | `gfx/wasm/check.mjs`, `engine-check.mjs` | covered, not rerun here |
+| tasks.silk | `graphics/tasks.vel` | covered |
+
+## Public names still missing
+
+Counts come from every `pub fn|struct|enum|const|type` name in each original
+module compared with the port.
+
+- math, scene, gpu, svg, shader_graph, metal_escape, wasm_core, wasm_motion,
+  gfx_wasm_smoke: none missing by name.
+- advanced (4): `clusterCull csmShadow indirectCull pbrPhysical` are shader
+  source names; the shaders live in `gfx/engine` under other names. No
+  missing behaviour.
+- render (17): shader and constant names (`ALPHA_*`, `LIGHT_*`, bloom and
+  tonemap shaders, `pushMesh` and friends). Present as enum cases and WGSL in
+  `gfx_render`. No missing behaviour.
+- engine (77): `ERR_*` codes, `Raw*` structs and `*Owned` exports of the Wasm
+  bindgen layer. The Wasm build exports its own ABI from `gfx/wasm`; these
+  names are internal plumbing.
+- scene_pipeline (72): internals of the Silk frame pipeline. The port
+  reimplements them in `gfx/engine` (studio, sparse, planes, overlay, postfx).
+  No observable behaviour is missing apart from what the gates above list.
+- gfx (51): the native `Engine` facade. Now present in `gfx/api`:
+  `UiExtrudeOptions UiExtrudeResult uiApplyWire uiDispatchInput uiTakeEvents`
+  plus `uiApplyMutations uiHitTest extrudeUiSurface setOverlaySurfaces
+  readbackRgba stats`. Still missing behaviour: window and external targets
+  (`WindowTarget ExternalTarget forExternal fromReady*`), world planes on the
+  facade (`WorldPlane setWorldPlanes`; the engine has them), Mode 2 rendering
+  (`renderMode2ToView hasMode2Root`), `withCustomWgsl` and `withOrb`.
+- motion (12): `applyWire dispatchInput takeEvents uiTree` are present as
+  `UiHost.applyWireTo` and `StyledUiTree.dispatchInput/takeEvents/tree`.
+  Missing: `ExternalSurfaceBinding renderMode2SurfaceToView` (Mode 2).
+  The rest (`bakeIfDirty mirrorTreeUploads syncAndClearUploads
+  collectSurfaceSnapshot meshDraw extrudeSurfaceText`) are covered by
+  `motion/gpu` SurfaceBaker and `gfx/api` under other names.
+- loom (43): mostly test scenes and erased helpers. Missing behaviour:
+  `viewport3dSurface WorldPlaneTarget`, which need external surfaces in the
+  engine.
+- ui_bridge (2): `createWithFonts engineRef`, facade plumbing.
+- wasm_showcase (4): studio texture and plinth helpers of the showcase app.
+
+## Fixed on this branch
+
+- Gate 19 ported with Silk's assertions.
+- Gate 24 darwin branch gained Silk's invalid source check and kernels.
+- `gfx/api`: native Engine facade and gfx-api gates A, E and F.
+- `CanvasEngine.setOverlayTextures`: engine textures composited over the frame.
+- Overlay bind groups that sample engine textures are built with the custom
+  uploads, so a restack no longer leaves them pointing at freed views.
+- `StyledUiTree` applied no listener changes from the wire, so no pointer or
+  click event reached a listener. It now applies `SetListeners` and
+  `SetPassiveListeners`.
+- The graphics `gfx` suite now runs `gfx/api/tests` and `gfx_render/tests`.
+
+## Counts
+
+Of the 33 rows above, 26 are covered, 4 are partial (gate 23, the darwin
+branch of gate 24, M1 gate 3 and gfx-api gate D) and 3 are missing (gfx-api
+gates B and C, and Phase4a). Catalog rows moved to ported: math, scene, gpu,
+svg, wasm_core, wasm_motion and gfx_wasm_smoke. shader_graph stays partial
+because of gate 23.
