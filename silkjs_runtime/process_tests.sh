@@ -11,6 +11,12 @@ test "$("$cli" builtins/os-api.mjs)" = 'os api passed'
 test "$("$cli" builtins/process-os.cjs)" = "$(cat builtins/process-os.expected)"
 test "$("$cli" builtins/fs-streams.cjs)" = "$(cat builtins/fs-streams.expected)"
 test "$("$cli" builtins/gc-bounded.cjs)" = "collections keep memory bounded and parsers alive"
+test "$("$cli" builtins/emitter-api.cjs 2>/dev/null)" = "$(cat builtins/emitter-api.expected)"
+test "$("$cli" builtins/output-order.cjs 2>&1)" = "$(printf 'a\nb\nc\nd')"
+test "$("$cli" builtins/codecs.cjs)" = "$(cat builtins/codecs.expected)"
+test "$("$cli" builtins/tick-order.cjs)" = "tick nested promise microtask promise-tick"
+fatal=$("$cli" builtins/fatal-report.cjs 2>&1) && exit 1
+case "$fatal" in *"Promise.reject(new Error('must fail'));"*"Error: must fail"*"Node.js v"*) ;; *) echo "$fatal"; exit 1;; esac
 if [ "$#" -ge 2 ]; then
   actual=$("$cli" "$2/process-diagnostics-smoke.cjs")
   test "$actual" = 'Process diagnostics smoke passed'

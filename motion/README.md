@@ -34,6 +34,16 @@ Call `trim(start, end, offset, &mut output)` for each frame with a reusable `Vec
 
 `UiHost` keeps one root and namespace per surface on top of any tree that implements `UiHostTree`. It handles surface create, resize, scale and destroy, logical resize events, root event rewriting to `FIRST_ROOT`, hit tests in local IDs and the four slot `LayeredLru` that decides which layered renderer bakes a surface. Baking into textures lives in `motion/gpu`.
 
+`StyledUiTree` implements `UiHostTree` on the real silkui `Tree`, `Styled` and `Shaping`, with one tree per surface root over node storage the caller provides. It hit tests through silkui and builds the hit mirror from the paint stack (z-index, pointer-events, rounded corners). `SurfaceBaker` in `motion/gpu` bakes a surface by painting it with silkui `ScenePainter`, rasterizing on the CPU with `graphics.scene_cpu` and uploading the pixels. `bakeSurfaceIfDirtyGpu` draws the same scene with a `UiRenderer` into an RGBA8 target instead; `PainterGpuAtlas` uploads the painter's glyph and image atlases. A gate checks it against the CPU bake. `TreeUiPass` feeds a painted tree into the render graph's UiEncode pass, which Fixture C (gate 6) uses with the original tolerances. `settleImmediateStyleAndLoads` settles image and icon loads as failed, as upstream does. `makeWithBase` starts a tree from a `FontRegistry` base database (`baseRef`).
+
+Known gaps against Silk:
+
+- Compiled stylesheets, including the reserved keyframes sheet, are stored but do not style nodes, because `Styled` only takes sheet source text.
+- Live SVG ops are checked and counted but not drawn. silkui live SVG is only reachable through `Roots`.
+- Baking ignores scale above 1. The silkui text mask cache rejects any scale other than 1 and `ScenePainter` has no scale, so HiDPI baking waits on silkui.
+- The registry does not alias sans-serif and serif to the first base font as upstream does. silkui resolves generic families through its own sheet font aliases instead.
+- The animated SvgHost half of M1 gate 2, the motion grid golden and Fixtures A and B are not ported yet.
+
 ## Text, captions and planes
 
 `motion.registry` is the font registry. `buildTextOutlinePath` turns text in a variable font into a vector path at given axis settings, and `fillTextCoverage` and `strokeTextCoverage` rasterize it on the CPU. `CaptionBinder` maps caption tracks to text nodes by content hash and produces kinetic glyph offsets from a timeline. `MotionClock.seek` resyncs a `MotionTree` and applies those offsets. `LayoutPlane3D` maps a UI surface onto a plane in 3D and picks it with a ray.

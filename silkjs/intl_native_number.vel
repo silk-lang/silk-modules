@@ -1,0 +1,532 @@
+// Native fast path for Intl.NumberFormat.prototype.format (prelude/intl/20_number.js).
+//
+//   nfFormat(x, spec)  the formatted text of the finite Number x, or undefined
+//                      when spec asks for something only the prelude does.
+//   nfParts(x, spec)   the sign (0 none, 1 minus, 2 plus) and the parts of the
+//                      number alone, for formatToParts.
+//   nfPartsArr(x, spec U+0004 affixes0 U+0004 affixes1 U+0004 affixes2)
+//                      every part of formatToParts as "type U+0001 value U+0002"
+//                      records (Reply kind Parts); affixesN holds the records of
+//                      the prefix, U+0003, then those of the suffix for sign N.
+//   nfDigits(x, spec)  only the rounded digits m of |x| ("1234.50"), as
+//                      formatDigits in the prelude returns them; spec holds
+//                      the first nine fields alone.
+//   nfPlural(x, spec)  the plural category index of |x|: spec holds the nine
+//                      digit fields and then the plural rule set key ("#12").
+//
+// spec is built once per NumberFormat by nfFastSpec in 20_number.js: fields
+// separated by U+0001.
+//   0 rounding type (0 fraction, 1 significant, 2 more precision, 3 less)
+//   1 minimumFractionDigits  2 maximumFractionDigits
+//   3 minimumSignificantDigits  4 maximumSignificantDigits
+//   5 roundingIncrement  6 roundingMode (index of NF_ROUNDING_MODE)
+//   7 trailingZeroDisplay (1 stripIfInteger)  8 minimumIntegerDigits
+//   9 grouping (0 min2, 1 on, 2 off)  10 primary group size  11 secondary size
+//   12 group symbol  13 decimal symbol  14 signDisplay (index of NF_SIGN)
+//   15 1 when style is percent
+//   16..21 prefix and suffix around the number for no sign, minus, plus
+//   22 compact notation only: the patterns of the display, "exponent U+0003
+//      pattern" separated by U+0002 (the scale is kept after rounding, as
+//      partitionNumber does)
+//
+// The digits follow the prelude exactly: |x| as its shortest decimal text,
+// then decimal rounding on digit strings, so no BigInt is needed.
+import format as dtoa { Format }
+import intl_native_plural
+import intl_tables as tables
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.system { SystemAllocator }
+
+pub const UNHANDLED: u32 = 0;
+pub const UNDEFINED: u32 = 1;
+pub const STRING: u32 = 2;
+pub const NUMBER: u32 = 3;
+pub const PARTS: u32 = 4;
+
+const CAP: usize = 1200;
+
+static SYSTEM: SystemAllocator = { 0 };
+fn allocator() -> AllocRef { return unsafe { SYSTEM.syncAllocRef().asAllocRef() }; }
+
+
+// A decimal digit string; value = digits * 10^exp. Normalized: no leading
+// zeros, "0" for zero.
+struct Digits {
+  b: [1200]u8,
+  n: usize,
+}
+
+fn same(a: str, b: str) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false;
+  return true;
+}
+
+// Field i of spec.
+fn field(spec: str, i: usize) -> str {
+  start: usize = 0;
+  k: usize = 0;
+  for (j: usize = 0; j <= spec.len; j++) {
+    if (j == spec.len || spec[j] == 1) {
+      if (k == i) return spec[start..j];
+      k++;
+      start = j + 1;
+    }
+  }
+  return "";
+}
+fn num(spec: str, i: usize) -> i32 {
+  t := field(spec,i);
+  v: i32 = 0;
+  for (j: usize = 0; j < t.len; j++) v = v * 10 + @cast<i32>(t[j]) - 48;
+  return v;
+}
+
+fn setZero(d: &mut Digits) { d.b[0] = 48; d.n = 1; }
+fn isZero(d: &Digits) -> bool { return d.n == 1 && d.b[0] == 48; }
+fn normalize(d: &mut Digits) {
+  lead: usize = 0;
+  while (lead + 1 < d.n && d.b[lead] == 48) lead++;
+  if (lead > 0) {
+    for (i: usize = lead; i < d.n; i++) d.b[i-lead] = d.b[i];
+    d.n -= lead;
+  }
+  if (d.n == 0) setZero(d);
+}
+fn copy(to: &mut Digits, from: &Digits) {
+  for (i: usize = 0; i < from.n; i++) to.b[i] = from.b[i];
+  to.n = from.n;
+}
+fn increment(d: &mut Digits) -> bool {
+  i := d.n;
+  while (i > 0) {
+    i--;
+    if (d.b[i] != 57) { d.b[i]++; return true; }
+    d.b[i] = 48;
+  }
+  if (d.n + 1 > CAP) return false;
+  for (j: usize = d.n; j > 0; j--) d.b[j] = d.b[j-1];
+  d.b[0] = 49;
+  d.n++;
+  return true;
+}
+fn multiply(d: &mut Digits, k: u32) -> bool {
+  if (k == 1 || isZero(d)) return true;
+  carry: u32 = 0;
+  i := d.n;
+  while (i > 0) {
+    i--;
+    v := (@cast<u32>(d.b[i]) - 48) * k + carry;
+    d.b[i] = @cast<u8>(48 + v % 10);
+    carry = v / 10;
+  }
+  while (carry > 0) {
+    if (d.n + 1 > CAP) return false;
+    for (j: usize = d.n; j > 0; j--) d.b[j] = d.b[j-1];
+    d.b[0] = @cast<u8>(48 + carry % 10);
+    carry /= 10;
+    d.n++;
+  }
+  return true;
+}
+fn magnitude(d: &Digits, e: i32) -> i32 { return @cast<i32>(d.n) - 1 + e; }
+
+// The shortest text of |x| as digits and exponent, as mvFromNumber.
+fn parse(x: f64, d: &mut Digits, e: &mut i32) -> Result<bool,AllocError> {
+  if (x < 0.0) x = -x;
+  if (x == 0.0) { setZero(d); *e = 0; return .Ok(true); }
+  text := ByteBuf.new(allocator());
+  try dtoa.append(&mut text,x,.Shortest,0);
+  s := text.asStr();
+  d.n = 0;
+  exp: i32 = 0;
+  fraction: i32 = 0;
+  dot := false;
+  i: usize = 0;
+  while (i < s.len) {
+    c := s[i];
+    if (c == 46) { dot = true; }
+    else if (c == 101) {
+      i++;
+      neg := false;
+      if (i < s.len && (s[i] == 43 || s[i] == 45)) { neg = s[i] == 45; i++; }
+      v: i32 = 0;
+      while (i < s.len) { v = v * 10 + @cast<i32>(s[i]) - 48; i++; }
+      exp = neg ? -v : v;
+      break;
+    } else {
+      d.b[d.n] = c;
+      d.n++;
+      if (dot) fraction++;
+    }
+    i++;
+  }
+  normalize(d);
+  *e = exp - fraction;
+  return .Ok(true);
+}
+// GetUnsignedRoundingMode: 0 zero, 1 infinity, 2 half-zero, 3 half-infinity,
+// 4 half-even.
+fn unsignedRounding(mode: i32, neg: bool) -> i32 {
+  if (mode == 0) return neg ? 0 : 1;
+  if (mode == 1) return neg ? 1 : 0;
+  if (mode == 2) return 1;
+  if (mode == 3) return 0;
+  if (mode == 4) return neg ? 2 : 3;
+  if (mode == 5) return neg ? 3 : 2;
+  if (mode == 6) return 3;
+  if (mode == 7) return 2;
+  return 4;
+}
+
+// n: the integer for which n*inc*10^k is c*10^e rounded by urm (nfRoundTo).
+fn roundTo(c: &Digits, e: i32, k: i32, inc: u32, urm: i32, n: &mut Digits) -> bool {
+  shift := e - k;
+  // Integer part of c*10^shift into n, fraction digits kept as a range of c.
+  fracStart: usize = c.n;
+  fracZeros: i32 = 0;
+  if (shift >= 0) {
+    if (c.n + @cast<usize>(shift) > CAP) return false;
+    copy(n,c);
+    for (i: i32 = 0; i < shift; i++) { n.b[n.n] = 48; n.n++; }
+  } else {
+    back := @cast<usize>(-shift);
+    if (c.n > back) {
+      n.n = 0;
+      for (i: usize = 0; i < c.n - back; i++) { n.b[i] = c.b[i]; n.n++; }
+      fracStart = c.n - back;
+    } else {
+      setZero(n);
+      fracStart = 0;
+      fracZeros = @cast<i32>(back - c.n);
+    }
+  }
+  // Divide by inc.
+  rem: u32 = 0;
+  if (inc > 1) {
+    for (i: usize = 0; i < n.n; i++) {
+      v := rem * 10 + @cast<u32>(n.b[i]) - 48;
+      n.b[i] = @cast<u8>(48 + v / inc);
+      rem = v % inc;
+    }
+  }
+  normalize(n);
+  // The fraction 0.f: zeros (fracZeros), then c[fracStart..].
+  fracNonzero := false;
+  for (i: usize = fracStart; i < c.n; i++) if (c.b[i] != 48) { fracNonzero = true; break; }
+  if (rem == 0 && !fracNonzero) return true;
+  first: u8 = 48;
+  if (fracZeros == 0 && fracStart < c.n) first = c.b[fracStart];
+  half := first >= 53;
+  exactHalf := false;
+  if (first == 53 && fracZeros == 0) {
+    exactHalf = true;
+    for (i: usize = fracStart + 1; i < c.n; i++) if (c.b[i] != 48) { exactHalf = false; break; }
+  }
+  twice := 2 * rem + (half ? 1u32 : 0u32);
+  restNonzero := fracNonzero && !exactHalf;
+  cmp: i32 = twice > inc ? 1 : twice < inc ? -1 : (restNonzero ? 1 : 0);
+  up := false;
+  if (urm == 0) up = false;
+  else if (urm == 1) up = true;
+  else if (urm == 2) up = cmp > 0;
+  else if (urm == 3) up = cmp >= 0;
+  else up = cmp > 0 || (cmp == 0 && (n.b[n.n-1] - 48) % 2 == 1);
+  if (up) return increment(n);
+  return true;
+}
+
+struct Raw {
+  m: Digits,   // the text with '.', not a digit string
+  intLen: i32,
+  mag: i32,
+  c: Digits,
+}
+
+fn zeros(out: &mut Digits, count: i32) -> bool {
+  if (count <= 0) return true;
+  if (out.n + @cast<usize>(count) > CAP) return false;
+  for (i: i32 = 0; i < count; i++) { out.b[out.n] = 48; out.n++; }
+  return true;
+}
+fn cutZeros(m: &mut Digits, cut: i32) {
+  dot := false;
+  for (i: usize = 0; i < m.n; i++) if (m.b[i] == 46) dot = true;
+  if (!dot) return;
+  while (cut > 0 && m.b[m.n-1] == 48) { m.n--; cut--; }
+  if (m.b[m.n-1] == 46) m.n--;
+}
+// ToRawPrecision.
+fn rawPrecision(c: &Digits, e: i32, minP: i32, maxP: i32, urm: i32, r: &mut Raw) -> bool {
+  p := maxP;
+  ex: i32 = 0;
+  r.m.n = 0;
+  if (isZero(c)) {
+    if (!zeros(&mut r.m,p)) return false;
+    setZero(&mut r.c);
+  } else {
+    ex = magnitude(c,e);
+    if (!roundTo(c,e,ex-p+1,1,urm,&mut r.c)) return false;
+    // n === 10^p: one digit more than p.
+    if (@cast<i32>(r.c.n) == p + 1) { r.c.n--; ex++; }
+    copy(&mut r.m,&r.c);
+  }
+  mag := ex - p + 1;
+  if (ex >= p - 1) {
+    if (!zeros(&mut r.m,ex-p+1)) return false;
+    r.intLen = ex + 1;
+  } else if (ex >= 0) {
+    at := @cast<usize>(ex + 1);
+    for (j: usize = r.m.n; j > at; j--) r.m.b[j] = r.m.b[j-1];
+    r.m.b[at] = 46;
+    r.m.n++;
+    r.intLen = ex + 1;
+  } else {
+    lead := 2 + @cast<usize>(-(ex + 1));
+    if (r.m.n + lead > CAP) return false;
+    j := r.m.n;
+    while (j > 0) { j--; r.m.b[j+lead] = r.m.b[j]; }
+    r.m.b[0] = 48;
+    r.m.b[1] = 46;
+    for (i: usize = 2; i < lead; i++) r.m.b[i] = 48;
+    r.m.n += lead;
+    r.intLen = 1;
+  }
+  if (maxP > minP) cutZeros(&mut r.m,maxP-minP);
+  r.mag = mag;
+  return true;
+}
+// ToRawFixed.
+fn rawFixed(c: &Digits, e: i32, minF: i32, maxF: i32, inc: u32, urm: i32, r: &mut Raw) -> bool {
+  f := maxF;
+  if (isZero(c)) setZero(&mut r.c);
+  else {
+    if (!roundTo(c,e,-f,inc,urm,&mut r.c)) return false;
+    if (!multiply(&mut r.c,inc)) return false;
+  }
+  copy(&mut r.m,&r.c);
+  if (f != 0) {
+    k := @cast<i32>(r.m.n);
+    if (k <= f) {
+      lead := @cast<usize>(f + 1 - k);
+      if (r.m.n + lead > CAP) return false;
+      j := r.m.n;
+      while (j > 0) { j--; r.m.b[j+lead] = r.m.b[j]; }
+      for (i: usize = 0; i < lead; i++) r.m.b[i] = 48;
+      r.m.n += lead;
+      k = f + 1;
+    }
+    at := @cast<usize>(k - f);
+    if (r.m.n + 1 > CAP) return false;
+    for (j: usize = r.m.n; j > at; j--) r.m.b[j] = r.m.b[j-1];
+    r.m.b[at] = 46;
+    r.m.n++;
+    r.intLen = @cast<i32>(at);
+  } else r.intLen = @cast<i32>(r.m.n);
+  cutZeros(&mut r.m,maxF-minF);
+  r.mag = -f;
+  return true;
+}
+
+// formatDigits of the prelude: the rounded text of |x| and whether the
+// rounded value is zero.
+fn formatDigits(spec: str, c: &Digits, e: i32, neg: bool, out: &mut Raw, other: &mut Raw) -> bool {
+  urm := unsignedRounding(num(spec,6),neg);
+  kind := num(spec,0);
+  minF := num(spec,1);
+  maxF := num(spec,2);
+  minS := num(spec,3);
+  maxS := num(spec,4);
+  inc := @cast<u32>(num(spec,5));
+  if (kind == 1) { if (!rawPrecision(c,e,minS,maxS,urm,out)) return false; }
+  else if (kind == 0) { if (!rawFixed(c,e,minF,maxF,inc,urm,out)) return false; }
+  else {
+    if (!rawPrecision(c,e,minS,maxS,urm,out)) return false;
+    if (!rawFixed(c,e,minF,maxF,inc,urm,other)) return false;
+    useFixed := kind == 2 ? !(out.mag <= other.mag) : out.mag <= other.mag;
+    if (useFixed) {
+      copy(&mut out.m,&other.m);
+      copy(&mut out.c,&other.c);
+      out.intLen = other.intLen;
+      out.mag = other.mag;
+    }
+  }
+  if (num(spec,7) == 1) {
+    dot: usize = out.m.n;
+    for (i: usize = 0; i < out.m.n; i++) if (out.m.b[i] == 46) { dot = i; break; }
+    if (dot < out.m.n) {
+      zero := true;
+      for (i: usize = dot + 1; i < out.m.n; i++) if (out.m.b[i] != 48) { zero = false; break; }
+      if (zero) out.m.n = dot;
+    }
+  }
+  minInt := num(spec,8);
+  if (out.intLen < minInt) {
+    lead := @cast<usize>(minInt - out.intLen);
+    if (out.m.n + lead > CAP) return false;
+    j := out.m.n;
+    while (j > 0) { j--; out.m.b[j+lead] = out.m.b[j]; }
+    for (i: usize = 0; i < lead; i++) out.m.b[i] = 48;
+    out.m.n += lead;
+  }
+  return true;
+}
+
+fn piece(out: &mut ByteBuf, parts: bool, kind: u8, value: str) -> Result<bool,AllocError> {
+  if (!parts) return out.pushStr(value);
+  if (value.len == 0) return .Ok(true);
+  if (out.len() > 1) try out.push(1);
+  try out.push(kind);
+  return out.pushStr(value);
+}
+
+// The compact exponent for magnitude (ComputeExponentForMagnitude) and its
+// pattern: the largest listed exponent not above magnitude.
+fn compactFor(rows: str, magnitude: i32, pattern: &mut str) -> i32 {
+  best: i32 = 0;
+  if (magnitude < 3) return 0;
+  at: usize = 0;
+  while (at < rows.len) {
+    end := at;
+    while (end < rows.len && rows[end] != 2) end++;
+    k: i32 = 0;
+    j := at;
+    while (j < end && rows[j] != 3) { k = k * 10 + @cast<i32>(rows[j]) - 48; j++; }
+    if (j < end && k <= magnitude && k > best) { best = k; *pattern = rows[j+1..end]; }
+    at = end + 1;
+  }
+  return best;
+}
+
+fn digitsScaled(x: f64, spec: str, percent: bool, raw: &mut Raw, other: &mut Raw, c: &mut Digits, pattern: &mut str) -> Result<bool,AllocError> {
+  e: i32 = 0;
+  _ := try parse(x,c,&mut e);
+  if (percent && !isZero(c)) e += 2;
+  rows := field(spec,22);
+  if (rows.len != 0 && !isZero(c)) e -= compactFor(rows,magnitude(c,e),pattern);
+  neg := x < 0.0 || (x == 0.0 && 1.0 / x < 0.0);
+  return .Ok(formatDigits(spec,c,e,neg,raw,other));
+}
+fn digitsOf(x: f64, spec: str, percent: bool, raw: &mut Raw, other: &mut Raw, c: &mut Digits) -> Result<bool,AllocError> {
+  pattern: str = spec[0..0];
+  return digitsScaled(x,spec,percent,raw,other,c,&mut pattern);
+}
+
+// With parts, out gets the sign digit, then the number's parts as a type
+// letter (i integer, g group, d decimal, f fraction) and the value, separated
+// by U+0001; without, the whole text.
+fn render(x: f64, spec: str, parts: bool, raw: &mut Raw, other: &mut Raw, c: &mut Digits, out: &mut ByteBuf) -> Result<bool,AllocError> {
+  pattern: str = spec[0..0];
+  if (!(try digitsScaled(x,spec,num(spec,15) == 1,raw,other,c,&mut pattern))) return .Ok(false);
+  open: usize = 0;
+  while (open + 2 < pattern.len && !(pattern[open] == 123 && pattern[open+1] == 48 && pattern[open+2] == 125)) open++;
+  neg := x < 0.0 || (x == 0.0 && 1.0 / x < 0.0);
+  zero := isZero(&raw.c);
+  sd := num(spec,14);
+  sign: i32 = 0;
+  if (sd == 0) sign = neg ? 1 : 0;
+  else if (sd == 2) sign = neg ? 1 : 2;
+  else if (sd == 3) sign = zero ? 0 : neg ? 1 : 2;
+  else if (sd == 4) sign = neg && !zero ? 1 : 0;
+  if (parts) try out.push(@cast<u8>(48 + sign));
+  else try out.pushStr(field(spec,16 + @cast<usize>(sign) * 2));
+  if (pattern.len != 0) try out.pushStr(pattern[..open]);
+  m: str = raw.m.b[..raw.m.n];
+  dot: usize = m.len;
+  for (i: usize = 0; i < m.len; i++) if (m[i] == 46) { dot = i; break; }
+  n := @cast<i32>(dot);
+  last := num(spec,10);
+  next := num(spec,11);
+  grouping := num(spec,9);
+  if (grouping == 2 || n <= last || (grouping == 0 && n - last < 2)) try piece(out,parts,105,m[..dot]);
+  else {
+    group := field(spec,12);
+    first := (n - last) % next;
+    if (first == 0) first = next;
+    at: i32 = 0;
+    size := first;
+    while (at < n) {
+      if (at != 0) try piece(out,parts,103,group);
+      end := at + size < n ? at + size : n;
+      try piece(out,parts,105,m[@cast<usize>(at)..@cast<usize>(end)]);
+      at += size;
+      size = n - at == last ? last : next;
+    }
+  }
+  if (dot < m.len) {
+    try piece(out,parts,100,field(spec,13));
+    try piece(out,parts,102,m[dot+1..]);
+  }
+  if (pattern.len != 0) try out.pushStr(pattern[open+3..]);
+  if (!parts) try out.pushStr(field(spec,17 + @cast<usize>(sign) * 2));
+  return .Ok(true);
+}
+
+// x and spec as the hook passed them; out receives the text.
+fn partType(letter: u8) -> str<'static> {
+  if (letter == 105) return "integer";
+  if (letter == 103) return "group";
+  if (letter == 100) return "decimal";
+  return "fraction";
+}
+
+fn partsArray(x: f64, all: str, out: &mut ByteBuf) -> Result<u32,AllocError> {
+  if (x != x || x - x != 0.0) return .Ok(UNDEFINED);
+  cut: [4]usize = {};
+  k: usize = 0;
+  for (j: usize = 0; j < all.len && k < 3; j++) if (all[j] == 4) { cut[k] = j; k++; }
+  if (k != 3) return .Ok(UNDEFINED);
+  spec := all[..cut[0]];
+  raw: Raw = {};
+  other: Raw = {};
+  c: Digits = {};
+  tmp := ByteBuf.new(allocator());
+  if (!try render(x,spec,true,&mut raw,&mut other,&mut c,&mut tmp)) return .Ok(UNDEFINED);
+  text := tmp.asStr();
+  if (text.len == 0) return .Ok(UNDEFINED);
+  sign := @cast<usize>(text[0]) - 48;
+  if (sign > 2) return .Ok(UNDEFINED);
+  affixes := sign == 2 ? all[cut[2]+1..] : all[cut[sign]+1..cut[sign+1]];
+  split: usize = 0;
+  while (split < affixes.len && affixes[split] != 3) split++;
+  try out.pushStr(affixes[..split]);
+  at: usize = 1;
+  while (at < text.len) {
+    end := at + 1;
+    while (end < text.len && text[end] != 1) end++;
+    try out.pushStr(partType(text[at]));
+    try out.push(1);
+    try out.pushStr(text[at+1..end]);
+    try out.push(2);
+    at = end + 1;
+  }
+  if (split < affixes.len) try out.pushStr(affixes[split+1..]);
+  return .Ok(PARTS);
+}
+
+pub fn call(op: str, x: f64, spec: str, out: &mut ByteBuf, n: &mut f64) -> Result<u32,AllocError> {
+  if (op.len < 3 || op[0] != 110 || op[1] != 102) return .Ok(UNHANDLED);
+  if (same(op,"nfPartsArr")) return partsArray(x,spec,out);
+  format := same(op,"nfFormat");
+  parts := !format && same(op,"nfParts");
+  plural := !format && !parts && same(op,"nfPlural");
+  if (!format && !parts && !plural && !same(op,"nfDigits")) return .Ok(UNHANDLED);
+  if (x != x || x - x != 0.0) return .Ok(UNDEFINED);
+  raw: Raw = {};
+  other: Raw = {};
+  c: Digits = {};
+  if (format || parts) {
+    if (!try render(x,spec,parts,&mut raw,&mut other,&mut c,out)) return .Ok(UNDEFINED);
+    return .Ok(STRING);
+  }
+  if (!try digitsOf(x,spec,num(spec,15) == 1,&mut raw,&mut other,&mut c)) return .Ok(UNDEFINED);
+  if (plural) {
+    *n = @cast<f64>(intl_native_plural.select(tables.find("plural",field(spec,9)),raw.m.b[..raw.m.n],0));
+    return .Ok(NUMBER);
+  }
+  try out.pushStr(raw.m.b[..raw.m.n]);
+  return .Ok(STRING);
+}
+

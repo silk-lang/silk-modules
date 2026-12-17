@@ -10,7 +10,7 @@
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.collections.vec { Vec }
-import silkjs as js { VM, Bytecode }
+import silkjs as js { VM, Bytecode, Value, Tag, EqualityMode, equal, item, jitRead, jitLoad, jitStore, jitInvoke }
 import silkjs_jit { FunctionInput, Lowered, lowerTranslated, NO_HEADER, PASS_ALL, CodeMemory, CodeBlock, CompiledEnv, Helper, HELPER_SYMBOLS, helperSymbol, jitExitState }
 import translate { translate, Translated, TranslateError, MAX_DEPTH }
 
@@ -19,7 +19,13 @@ pub import translate { translate as translateFunction }
 extern fn fmod(x: f64, y: f64) -> f64;
 
 /// Words per function in the VM's jit table (silkjs runtime.vel JIT_WORDS).
-const JIT_WORDS: usize = 2;
+const JIT_WORDS: usize = 3;
+/// Words of call blocks a Jit keeps for nested compiled runs.
+const CALL_BLOCK_WORDS: usize = 1048576;
+/// silkjs_jit engine_facts: the call block's first saved-value word, its result, its area.
+const CALL_SAVED: usize = 99;
+const CALL_RESULT: usize = 2;
+const CALL_AREA: usize = 4;
 /// Bytes of executable memory a Jit reserves.
 const CODE_BYTES: usize = 16777216;
 
@@ -36,6 +42,99 @@ export fn silkjsJitModF64(env: *u8, a: u64, b: u64) -> u64 {
   return unsafe { *@cast<*u64>(&r) };
 }
 
+// The VM a run belongs to: CompiledEnv word 0 (install sets it).
+fn vmOf(env: *u8) -> &'static mut VM { return unsafe { &mut *@cast<*VM>(*@cast<*usize>(env)) }; }
+
+/// The ATOM_VALUE helper: the constant the Constant instruction at bytecode index `site`
+/// pushes (or a Binary's constant operand), into out; 0 (the code deoptimizes) for a RegExp literal, which makes an object.
+export fn silkjsJitAtomValue(env: *u8, frame: *u8, site: u32, out: *Value) -> u32 {
+  vm := vmOf(env);
+  inst := vm.program.instructions.asSlice()[@cast<usize>(site & 0x7fffffffu32)];
+  // A Get's or Method's key is string x - 1.
+  if (inst.op == js.Op.Get || inst.op == js.Op.Method) {
+    unsafe { *out = item(Tag.String, inst.x - 1); }
+    return 1;
+  }
+  // A LoadField's key is string y.
+  if (inst.op == js.Op.LoadField) {
+    unsafe { *out = item(Tag.String, inst.y); }
+    return 1;
+  }
+  // A Binary's constant right operand is constants[y - 1]; a Constant's is constants[x].
+  index := inst.op == js.Op.Binary ? inst.y - 1 : inst.x;
+  c := vm.program.constants()[@cast<usize>(index)];
+  if (c.tag == Tag.Pattern) return 0;
+  unsafe { *out = c; }
+  return 1;
+}
+
+// The enclosing activation of the compiled call (frame block word 1, runtime.vel jitCall).
+fn parentOf(frame: *u8) -> usize { return unsafe { @cast<usize>(*(@cast<*u64>(frame) + 1)) }; }
+
+/// The GET_KEY helper: the property read of the Get or Method at bytecode index pc, as the
+/// interpreter makes it (getters run). 0 when the read threw (vm.fault is set and the code's
+/// exit ends the call).
+export fn silkjsJitGetKey(env: *u8, frame: *u8, object: *const Value, key: *const Value, out: *Value, pc: u32) -> u32 {
+  vm := vmOf(env);
+  r := match jitRead(vm, pc, unsafe { *object }, unsafe { *key }) { .Ok(v) => v, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 0; } };
+  if (vm.fault != js.RuntimeError.None) return 0;
+  unsafe { *out = r; }
+  return 1;
+}
+
+/// The GET_VAR helper: the Load at bytecode index `index` of an enclosing function's
+/// variable; 0 (deoptimize) where the interpreter must make it.
+export fn silkjsJitGetVar(env: *u8, frame: *u8, index: u32, out: *Value) -> u32 {
+  vm := vmOf(env);
+  v := Value {};
+  ok := match jitLoad(vm, parentOf(frame), index & 0x7fffffffu32, &mut v) { .Ok(b) => b, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 0; } };
+  if (!ok) return 0;
+  unsafe { *out = v; }
+  return 1;
+}
+
+/// The PUT_VAR helper: the Store at bytecode index `index` into an enclosing function's
+/// variable; 0 (deoptimize, nothing changed) where the interpreter must make it.
+export fn silkjsJitPutVar(env: *u8, frame: *u8, index: u32, value: *const Value) -> u32 {
+  vm := vmOf(env);
+  return jitStore(vm, parentOf(frame), index, unsafe { *value }) ? 1 : 0;
+}
+
+/// The CALL_FAST helper: the call the block describes (word 1: pc and argument count in bits
+/// 32-39; the area from word 4: callee, receiver, arguments), made at once through the
+/// interpreter's call path. 0 with the result at word 2; 1 when the call threw (vm.fault is
+/// set; the code leaves with EXIT_CALL and the call ends).
+export fn silkjsJitCallFast(env: *u8, frame: *u8, block: *u64) -> u32 {
+  vm := vmOf(env);
+  site := unsafe { *(block + 1) };
+  pc := @cast<u32>(site & 0xffffffffu64);
+  argc := @cast<usize>((site >> 32) & 255);
+  area := unsafe { @cast<*const Value>(block + CALL_AREA) };
+  callee := unsafe { *area };
+  receiver := unsafe { *(area + 1) };
+  r := match jitInvoke(vm, pc, callee, receiver, unsafe { area + 2 }, argc) { .Ok(v) => v, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 1; } };
+  if (vm.fault != js.RuntimeError.None) return 1;
+  unsafe { *@cast<*Value>(block + CALL_RESULT) = r; }
+  return 0;
+}
+
+/// The TRUTHY helper: ToBoolean of a value, 1 or 0.
+export fn silkjsJitTruthy(env: *u8, value: *const Value) -> u32 {
+  vm := vmOf(env);
+  return vm.truth(unsafe { *value }) ? 1 : 0;
+}
+
+/// The EQUALS helper: === (strict 1) or == of two values, 1 or 0; 2 where == would coerce.
+export fn silkjsJitEquals(env: *u8, left: *const Value, right: *const Value, strict: u32) -> u32 {
+  a := unsafe { *left };
+  b := unsafe { *right };
+  if (strict != 0 || a.tag == b.tag) return equal(a, b, EqualityMode.Strict) ? 1 : 0;
+  an := a.tag == Tag.Null || a.tag == Tag.Undefined;
+  bn := b.tag == Tag.Null || b.tag == Tag.Undefined;
+  if (an || bn) return an && bn ? 1 : 0;
+  return 2;
+}
+
 /// Whether this build runs the code the backend emits.
 pub fn available() -> bool { return Target.arch == TargetArch.X86_64; }
 
@@ -46,6 +145,7 @@ pub owned struct Jit {
   entries: Vec<u64>,
   counts: Vec<u32>,
   state: Vec<u64>,
+  calls: Vec<u64>,
   env: CompiledEnv,
   /// Calls before a function is compiled.
   pub threshold: u32,
@@ -62,7 +162,7 @@ impl Jit {
   pub fn make(a: AllocRef) -> Result<Jit, JitError> {
     memory := match CodeMemory.reserve(CODE_BYTES) { .Ok(m) => m, .Err(_) => { return .Err(.NoCodeMemory); } };
     return .Ok(Jit { a: a, memory: memory, blocks: Vec<CodeBlock>.new(a), entries: Vec<u64>.new(a), counts: Vec<u32>.new(a),
-      state: Vec<u64>.new(a), env: CompiledEnv { runtime: 0, directCalls: 0, genericRuns: 0 },
+      state: Vec<u64>.new(a), calls: Vec<u64>.new(a), env: CompiledEnv { runtime: 0, directCalls: 0, genericRuns: 0 },
       threshold: 2, compiled: 0, refused: 0, verbose: false });
   }
 }
@@ -75,13 +175,18 @@ fn publishTables(jit: &mut Jit, vm: &mut VM) {
   vm.jitCount = jit.entries.len() / JIT_WORDS;
   vm.jitState = @cast<*u64>(jit.state.asMutSlice().ptr);
   vm.jitStateWords = jit.state.len();
+  vm.jitBlocks = @cast<*u64>(jit.calls.asMutSlice().ptr);
+  vm.jitBlockWords = jit.calls.len();
 }
 
 /// Installs jit as vm's compiled tier. jit must outlive every run of vm.
 pub fn install(vm: &mut VM, jit: &mut Jit) -> Result<bool, AllocError> {
   if (!available()) return .Ok(false);
   if (jit.state.len() == 0) try jit.state.pushRepeated(0, 2 + 2 * @cast<usize>(16 + MAX_DEPTH));
+  if (jit.calls.len() == 0) try jit.calls.pushRepeated(0, CALL_BLOCK_WORDS);
+  vm.jitBlockTop = 0;
   vm.jitContext = @cast<*u8>(jit);
+  jit.env.runtime = @cast<usize>(@cast<*u8>(vm));
   vm.jitEnv = @cast<*u8>(&mut jit.env);
   vm.jitHook = hook;
   publishTables(jit, vm);
@@ -139,7 +244,7 @@ fn compileTranslated(jit: &mut Jit, vm: &VM, fid: u32, t: Translated) -> Result<
   input.localCount = f.slots;
   doubleSites := Vec<u32>.new(jit.a);
   ssa := t.ssa;
-  lowered := match lowerTranslated(&mut ssa, &input, 0, false, NO_HEADER, &doubleSites, 0, PASS_ALL, jit.verbose) {
+  lowered := match lowerTranslated(&mut ssa, &input, 0, true, NO_HEADER, &doubleSites, 0, PASS_ALL, jit.verbose) {
     .Ok(v) => v,
     .Err(_) => { jit.refused++; return .Ok(1); },
   };
@@ -155,6 +260,13 @@ fn compileTranslated(jit: &mut Jit, vm: &VM, fid: u32, t: Translated) -> Result<
       symbols: [128]usize = {};
       symbols[helperSymbol(Helper.ExitState)] = @cast<usize>(silkjsJitExitState);
       symbols[helperSymbol(Helper.ModF64)] = @cast<usize>(silkjsJitModF64);
+      symbols[helperSymbol(Helper.AtomValue)] = @cast<usize>(silkjsJitAtomValue);
+      symbols[helperSymbol(Helper.Truthy)] = @cast<usize>(silkjsJitTruthy);
+      symbols[helperSymbol(Helper.Equals)] = @cast<usize>(silkjsJitEquals);
+      symbols[helperSymbol(Helper.GetKey)] = @cast<usize>(silkjsJitGetKey);
+      symbols[helperSymbol(Helper.GetVar)] = @cast<usize>(silkjsJitGetVar);
+      symbols[helperSymbol(Helper.PutVar)] = @cast<usize>(silkjsJitPutVar);
+      symbols[helperSymbol(Helper.CallFast)] = @cast<usize>(silkjsJitCallFast);
       linked := code.value;
       ok := match linked.link(writer.address(), symbols[0..HELPER_SYMBOLS]) { .Ok(_) => true, .Err(_) => false };
       if (!ok) { jit.refused++; return .Ok(1); }
@@ -163,6 +275,9 @@ fn compileTranslated(jit: &mut Jit, vm: &VM, fid: u32, t: Translated) -> Result<
       block := match writer.finish() { .Ok(b) => b, .Err(_) => { jit.refused++; return .Ok(1); } };
       entry := @cast<u64>(@cast<usize>(block.entry()));
       try jit.blocks.push(block);
+      // The call block: the area and result words, then a 16-byte cell per SSA value a call
+      // may keep (x64_backend keep).
+      jit.entries.asMutSlice()[@cast<usize>(fid) * JIT_WORDS + 2] = @cast<u64>(CALL_SAVED + 2 * @cast<usize>(ssa.valueCount()) + 2);
       needed := 2 + 2 * @cast<usize>(f.slots + t.maxDepth) + 2;
       if (jit.state.len() < needed) try jit.state.pushRepeated(0, needed - jit.state.len());
       jit.compiled++;
