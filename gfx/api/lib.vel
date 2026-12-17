@@ -6,14 +6,62 @@
 import engine
 import modules { gfx, motion, silkui }
 import modules { uiRuntime }
-import webgpu { GpuError, Device }
+import webgpu { GpuError, Device, DeviceRequest, Handle, NativeSurface, SurfaceCapabilities }
+import std.num { f32IsFinite }
 import webgpu_sys as sys
 import std.collections.vec { Vec }
 import std.mem { AllocRef }
 
-pub import engine { SparseDraw, CustomMeshHandle, AlbedoHandle, CustomError, Frame, PackedInstance }
+pub import engine { SparseDraw, CustomMeshHandle, AlbedoHandle, CustomError, Frame, PackedInstance, PlaneRaycastHit }
 
-pub enum ApiError { Gpu(GpuError), Custom(CustomError), Ui(motion.UiHostError), OutOfMemory, Extrude, UnknownSurface, DeviceLost(u32) }
+pub enum ApiError { Gpu(GpuError), Custom(CustomError), Ui(motion.UiHostError), OutOfMemory, Extrude, UnknownSurface, DeviceLost(u32),
+  InvalidHandle, InvalidFrame }
+
+// Silk's render targets (gfx/src/target.silk). Headless owns an offscreen
+// texture read back to the CPU. Window presents on a configured surface.
+// External renders only through renderToView into a caller texture.
+pub struct WindowTarget {
+  pub surface: Handle, pub format: u32, pub usage: u64, pub width: u32, pub height: u32,
+  pub alphaMode: u32, pub configured: bool,
+}
+impl WindowTarget {
+  pub fn configure(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    none: [0]u32 = {};
+    try g.configureSurfaceWith(self.surface,{ .width = self.width, .height = self.height, .format = self.format,
+      .usage = self.usage, .presentMode = sys.WGPUPresentMode_Fifo, .alphaMode = self.alphaMode, .viewFormats = &none });
+    self.configured = true;
+    return .Ok(true);
+  }
+  pub fn resize(self: &mut Self, g: &mut Device, w: u32, h: u32) -> Result<bool,GpuError> {
+    if (w == 0 || h == 0) return .Err(.InvalidRange);
+    self.width = w;
+    self.height = h;
+    return self.configure(g);
+  }
+  pub fn unconfigure(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    if (!self.configured) return .Ok(false);
+    self.configured = false;
+    return g.unconfigureSurface(self.surface);
+  }
+}
+
+pub struct ExternalTarget { pub format: u32, pub width: u32, pub height: u32 }
+impl ExternalTarget {
+  pub fn make(format: u32, w: u32, h: u32) -> Result<Self,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame);
+    if (format != sys.WGPUTextureFormat_BGRA8Unorm && format != sys.WGPUTextureFormat_RGBA8Unorm) return .Err(.InvalidFrame);
+    t: ExternalTarget = { format,w,h };
+    return .Ok(t);
+  }
+}
+
+pub enum RenderTarget { Headless, Window(WindowTarget), External(ExternalTarget) }
+
+// Silk's WorldPlane: UI surface `surface` drawn on the local XY quad of half
+// extents halfWidth and halfHeight placed by `model`.
+pub struct WorldPlane {
+  pub surface: u32, pub model: gfx.Mat4, pub halfWidth: f32, pub halfHeight: f32, pub opacity: f32, pub doubleSided: bool,
+}
 
 pub struct EngineStats {
   pub width: u32, pub height: u32, pub customMeshCount: usize, pub albedoTextureCount: usize,
@@ -57,6 +105,11 @@ pub struct Engine<'a> {
   surfaces: Vec<SurfaceEntry>,
   overlays: Vec<u32>,
   fontEpoch: u32,
+  pub target: RenderTarget,
+  planes: Vec<WorldPlane>,
+  mode2Root: u32,
+  mode2Canvas: u32,
+  mode2Pixels: Vec<u32>,
 }
 
 impl<'a> Engine<'a> {
@@ -64,14 +117,93 @@ impl<'a> Engine<'a> {
   // surfaces share; it must outlive the engine.
   pub fn headless(a: AllocRef, dawnPath: str, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
     c := try gpu<engine.CanvasEngine>(engine.CanvasEngine.create(a,dawnPath,sys.WGPUBackendType_Vulkan,1,w,h,false));
+    return Self.adopt(a,c,.Headless,nodes);
+  }
+
+  // Engine for an External target on its own device: frames go only through
+  // renderToView into caller textures of `format` (RGBA8 or BGRA8 unorm).
+  pub fn forExternal(a: AllocRef, dawnPath: str, format: u32, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    t := try ExternalTarget.make(format,w,h);
+    g := try gpu<Device>(Device.open(a,dawnPath,sys.WGPUBackendType_Vulkan));
+    return Self.fromReadyExternal(a,g,t,nodes);
+  }
+
+  // External target on a device opened elsewhere.
+  pub fn fromReadyExternal(a: AllocRef, g: Device, t: ExternalTarget, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    _v := try ExternalTarget.make(t.format,t.width,t.height);
+    c := try gpu<engine.CanvasEngine>(engine.CanvasEngine.fromDevice(a,g,1,t.width,t.height,t.format == sys.WGPUTextureFormat_BGRA8Unorm));
+    return Self.adopt(a,c,.External(t),nodes);
+  }
+
+  // Window target: opens a device compatible with the native surface and
+  // configures it. The native window must outlive the engine.
+  pub unsafe fn forWindow(a: AllocRef, dawnPath: str, native: NativeSurface, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    req := try gpu<DeviceRequest>(DeviceRequest.startForSurface(a,dawnPath,{ .backendType = sys.WGPUBackendType_Vulkan },native));
+    _w := try gpu<bool>(req.wait());
+    empty: [0]u32 = {};
+    _s := try gpu<bool>(req.startDevice(&empty,""));
+    _d := try gpu<bool>(req.wait());
+    g := try gpu<Device>(req.finish());
+    return Self.fromReadyWindow(a,g,w,h,nodes);
+  }
+
+  // Window target on a device whose compatible surface is already open.
+  pub fn fromReadyWindow(a: AllocRef, g: Device, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame);
+    surface := match g.compatibleSurface() { .Some(s) => s, .None => { return .Err(.InvalidHandle); } };
+    caps := try gpu<SurfaceCapabilities>(g.surfaceCapabilities(surface));
+    format: u32 = 0;
+    formats := caps.formats();
+    for (i: usize = 0; i < formats.len; i++) if (formats[i] == sys.WGPUTextureFormat_BGRA8Unorm) format = formats[i];
+    if (format == 0) for (i: usize = 0; i < formats.len; i++) if (formats[i] == sys.WGPUTextureFormat_RGBA8Unorm) format = formats[i];
+    usage := sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopyDst;
+    if (format == 0 || (caps.usages & usage) != usage || caps.alphaModes().len == 0) return .Err(.Gpu(.Incompatible));
+    t: WindowTarget = { .surface = surface, .format = format, .usage = usage, .width = w, .height = h,
+      .alphaMode = caps.alphaModes()[0], .configured = false };
+    _c := try gpu<bool>(t.configure(&mut g));
+    c := try gpu<engine.CanvasEngine>(engine.CanvasEngine.fromDevice(a,g,1,w,h,format == sys.WGPUTextureFormat_BGRA8Unorm));
+    return Self.adopt(a,c,.Window(t),nodes);
+  }
+
+  fn adopt(a: AllocRef, c: engine.CanvasEngine, target: RenderTarget, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
     _p := try gpu<bool>(c.setProfile(.Studio));
     tree := match motion.StyledUiTree.make(a) { .Ok(t) => t, .Err(_) => { return .Err(.OutOfMemory); } };
     if let .Err(_) = tree.provide(nodes) { return .Err(.OutOfMemory); }
     e: Engine = { .a = a, .canvas = c, .host = motion.UiHost.makeEmpty(a,0), .tree = tree, .fonts = Vec<str<'a>>.new(a),
-      .surfaces = Vec<SurfaceEntry>.new(a), .overlays = Vec<u32>.new(a), .fontEpoch = 0 };
+      .surfaces = Vec<SurfaceEntry>.new(a), .overlays = Vec<u32>.new(a), .fontEpoch = 0, .target = target,
+      .planes = Vec<WorldPlane>.new(a), .mode2Root = 0, .mode2Canvas = 0, .mode2Pixels = Vec<u32>.new(a) };
     e.setDefaultFrame();
     return .Ok(e);
   }
+
+  pub fn isHeadless(self: &Self) -> bool { return match self.target { .Headless => true, _ => false }; }
+  pub fn isWindow(self: &Self) -> bool { return match self.target { .Window(_) => true, _ => false }; }
+  pub fn isExternal(self: &Self) -> bool { return match self.target { .External(_) => true, _ => false }; }
+  pub fn format(self: &Self) -> u32 { return self.canvas.target.format(); }
+
+  // Resizes the canvas target and the window or external target with it.
+  pub fn resize(self: &mut Self, w: u32, h: u32) -> Result<bool,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame);
+    _r := try gpu<bool>(self.canvas.resize(w,h));
+    match &mut self.target {
+      .Window(t) => { _c := try gpu<bool>(t.resize(self.canvas.device(),w,h)); },
+      .External(t) => { t.width = w; t.height = h; },
+      .Headless => {},
+    }
+    self.setDefaultFrame();
+    return .Ok(true);
+  }
+
+  // Unconfigures a window surface; a no-op for other targets. Teardown
+  // calls it, as Silk's Engine.dispose does.
+  pub fn unconfigureWindow(self: &mut Self) -> Result<bool,ApiError> {
+    return match &mut self.target {
+      .Window(t) => gpu<bool>(t.unconfigure(self.canvas.device())),
+      _ => .Ok(false),
+    };
+  }
+
+  pub fn dispose(self: &mut Self) { _u := self.unconfigureWindow(); }
 
   // Silk's defaultFrame: camera at (0, 1.5, 6) looking at the origin, one sun, no point lights.
   pub fn setDefaultFrame(self: &mut Self) {
@@ -208,38 +340,204 @@ impl<'a> Engine<'a> {
     return .Ok(true);
   }
 
+  // Rasterizes UI surface `sid` into its albedo texture.
+  fn bakeSurface(self: &mut Self, sid: u32) -> Result<AlbedoHandle,ApiError> {
+    at := try self.entry(sid);
+    root := try self.layout(sid,0);
+    e := self.surfaces.asSlice()[at];
+    n := @cast<usize>(e.width)*@cast<usize>(e.height);
+    px := Vec<u32>.new(self.a);
+    if let .Err(_) = px.pushRepeated(0,n) { return .Err(.OutOfMemory); }
+    if let .Err(_) = self.tree.rasterizeRoot(root,@cast<usize>(e.width),px.asMutSlice()) { return .Err(.OutOfMemory); }
+    return self.upload(at,px.asSlice());
+  }
+
+  // Writes packed RGBA pixels into surface entry `at`'s albedo texture.
+  fn upload(self: &mut Self, at: usize, p: &[u32]) -> Result<AlbedoHandle,ApiError> {
+    e := self.surfaces.asSlice()[at];
+    rgba := Vec<u8>.new(self.a);
+    if let .Err(_) = rgba.reserve(p.len*4) { return .Err(.OutOfMemory); }
+    for (k: usize = 0; k < p.len; k++) {
+      v := p[k];
+      if let .Err(_) = rgba.push(@cast<u8>((v>>24)&255)) { return .Err(.OutOfMemory); }
+      if let .Err(_) = rgba.push(@cast<u8>((v>>16)&255)) { return .Err(.OutOfMemory); }
+      if let .Err(_) = rgba.push(@cast<u8>((v>>8)&255)) { return .Err(.OutOfMemory); }
+      if let .Err(_) = rgba.push(@cast<u8>(v&255)) { return .Err(.OutOfMemory); }
+    }
+    if (e.hasTexture) {
+      _u := try custom<bool>(self.canvas.updateAlbedoTexture(e.texture,e.width,e.height,rgba.asSlice()));
+      return .Ok(e.texture);
+    }
+    t := try custom<AlbedoHandle>(self.canvas.createAlbedoTexture(e.width,e.height,rgba.asSlice()));
+    s := &mut self.surfaces.asMutSlice()[at];
+    s.texture = t;
+    s.hasTexture = true;
+    return .Ok(t);
+  }
+
   fn bakeOverlays(self: &mut Self) -> Result<bool,ApiError> {
     handles := Vec<AlbedoHandle>.new(self.a);
     for (i: usize = 0; i < self.overlays.len(); i++) {
       sid := self.overlays.asSlice()[i];
-      at := try self.entry(sid);
-      root := try self.layout(sid,0);
-      e := self.surfaces.asSlice()[at];
-      n := @cast<usize>(e.width)*@cast<usize>(e.height);
-      px := Vec<u32>.new(self.a);
-      if let .Err(_) = px.pushRepeated(0,n) { return .Err(.OutOfMemory); }
-      if let .Err(_) = self.tree.rasterizeRoot(root,@cast<usize>(e.width),px.asMutSlice()) { return .Err(.OutOfMemory); }
-      rgba := Vec<u8>.new(self.a);
-      if let .Err(_) = rgba.reserve(n*4) { return .Err(.OutOfMemory); }
-      p := px.asSlice();
-      for (k: usize = 0; k < n; k++) {
-        v := p[k];
-        if let .Err(_) = rgba.push(@cast<u8>((v>>24)&255)) { return .Err(.OutOfMemory); }
-        if let .Err(_) = rgba.push(@cast<u8>((v>>16)&255)) { return .Err(.OutOfMemory); }
-        if let .Err(_) = rgba.push(@cast<u8>((v>>8)&255)) { return .Err(.OutOfMemory); }
-        if let .Err(_) = rgba.push(@cast<u8>(v&255)) { return .Err(.OutOfMemory); }
-      }
-      if (e.hasTexture) {
-        _u := try custom<bool>(self.canvas.updateAlbedoTexture(e.texture,e.width,e.height,rgba.asSlice()));
-      } else {
-        t := try custom<AlbedoHandle>(self.canvas.createAlbedoTexture(e.width,e.height,rgba.asSlice()));
-        s := &mut self.surfaces.asMutSlice()[at];
-        s.texture = t;
-        s.hasTexture = true;
-      }
-      if let .Err(_) = handles.push(self.surfaces.asSlice()[at].texture) { return .Err(.OutOfMemory); }
+      t := try self.bakeSurface(sid);
+      if let .Err(_) = handles.push(t) { return .Err(.OutOfMemory); }
     }
-    return custom<bool>(self.canvas.setOverlayTextures(handles.asSlice()));
+    _o := try custom<bool>(self.canvas.setOverlayTextures(handles.asSlice()));
+    planes := Vec<engine.TexturedPlane>.new(self.a);
+    for (i: usize = 0; i < self.planes.len(); i++) {
+      p := self.planes.asSlice()[i];
+      t := try self.bakeSurface(p.surface);
+      if let .Err(_) = planes.push({ .surfaceId = p.surface, .texture = t, .model = p.model, .halfWidth = p.halfWidth,
+        .halfHeight = p.halfHeight, .opacity = p.opacity, .doubleSided = p.doubleSided }) { return .Err(.OutOfMemory); }
+    }
+    return custom<bool>(self.canvas.setTexturedPlanes(planes.asSlice()));
+  }
+
+  // Silk's setWorldPlanes: every plane names a live surface, a finite model
+  // and positive finite half extents, with opacity in [0, 1].
+  pub fn setWorldPlanes(self: &mut Self, planes: &[WorldPlane]) -> Result<bool,ApiError> {
+    for (i: usize = 0; i < planes.len; i++) {
+      p := planes[i];
+      if let .Err(_) = self.entry(p.surface) { return .Err(.InvalidHandle); }
+      finite := true;
+      for (k: usize = 0; k < 16; k++) if (!f32IsFinite(p.model.v[k])) finite = false;
+      if (!finite || !f32IsFinite(p.halfWidth) || p.halfWidth <= 0 || !f32IsFinite(p.halfHeight) || p.halfHeight <= 0 ||
+          !f32IsFinite(p.opacity) || p.opacity < 0 || p.opacity > 1) return .Err(.InvalidFrame);
+    }
+    self.planes.clear();
+    if let .Err(_) = self.planes.pushSlice(planes) { return .Err(.OutOfMemory); }
+    return .Ok(true);
+  }
+
+  pub fn worldPlaneCount(self: &Self) -> usize { return self.planes.len(); }
+
+  // Nearest world plane hit by the ray. The hit's surfaceId is the plane's
+  // index in the last setWorldPlanes slice, as in Silk.
+  pub fn raycastWorldPlanes(self: &Self, origin: gfx.Vec3, dir: gfx.Vec3) -> Result<Option<PlaneRaycastHit>,ApiError> {
+    if (!f32IsFinite(origin.x) || !f32IsFinite(origin.y) || !f32IsFinite(origin.z) ||
+        !f32IsFinite(dir.x) || !f32IsFinite(dir.y) || !f32IsFinite(dir.z)) return .Err(.InvalidFrame);
+    if (self.planes.len() == 0) return .Ok(.None);
+    draws := Vec<engine.SurfacePlaneDraw>.new(self.a);
+    p := self.planes.asSlice();
+    for (i: usize = 0; i < p.len; i++) {
+      if let .Err(_) = draws.push({ .surfaceId = @cast<u32>(i), .model = p[i].model, .halfWidth = p[i].halfWidth,
+        .halfHeight = p[i].halfHeight, .opacity = p[i].opacity, .doubleSided = p[i].doubleSided, .texture = Handle.none() }) {
+        return .Err(.OutOfMemory);
+      }
+    }
+    hit := engine.raycastPlanes(origin,dir,draws.asSlice());
+    if (hit.hit) return .Ok(.Some(hit));
+    return .Ok(.None);
+  }
+
+  // Silk's Mode 2: UI surface `root` drawn over the whole target, with the 3D
+  // frame shown in the canvas nodes bound to `canvasSurfaceId`. None clears it.
+  pub fn setMode2Root(self: &mut Self, root: Option<u32>, canvasSurfaceId: u32) -> Result<bool,ApiError> {
+    match root {
+      .None => { self.mode2Root = 0; self.mode2Canvas = 0; return .Ok(true); },
+      .Some(id) => {
+        if let .Err(_) = self.entry(id) { return .Err(.InvalidHandle); }
+        self.mode2Root = id;
+        self.mode2Canvas = canvasSurfaceId;
+        return .Ok(true);
+      },
+    }
+  }
+
+  pub fn hasMode2Root(self: &Self) -> bool { return self.mode2Root != 0; }
+
+  // Shows the frame bound as `canvasSurfaceId` in canvas node `localNode` of
+  // surface `id`.
+  pub fn bindCanvasSurface(self: &mut Self, id: u32, localNode: u32, canvasSurfaceId: u32) -> Result<bool,ApiError> {
+    node := match self.host.localToGlobalNode(id,localNode) { .Some(n) => n, .None => { return .Err(.InvalidHandle); } };
+    if let .Err(_) = self.tree.bindCanvasSurface(node,canvasSurfaceId) { return .Err(.OutOfMemory); }
+    return .Ok(true);
+  }
+
+  // Root events queued on every surface and not yet taken.
+  pub fn uiRootEventCount(self: &Self) -> usize { return self.tree.rootEventCount(); }
+
+  pub fn uiFocusSurface(self: &mut Self, id: u32) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.focusRoot(&mut self.tree,id));
+  }
+
+  pub fn setUiSurfaceEmitResizeEvents(self: &mut Self, id: u32, enabled: bool) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.setSurfaceEmitResizeEvents(id,enabled));
+  }
+
+  pub fn resizeUiSurface(self: &mut Self, id: u32, w: u32, h: u32) -> Result<bool,ApiError> {
+    at := try self.entry(id);
+    _r := try ui<bool>(self.host.resizeSurface(id,w,h));
+    e := self.surfaces.asSlice()[at];
+    if (e.hasTexture && (e.width != w || e.height != h)) {
+      _d := try custom<bool>(self.canvas.destroyAlbedoTexture(e.texture));
+      self.surfaces.asMutSlice()[at].hasTexture = false;
+    }
+    s := &mut self.surfaces.asMutSlice()[at];
+    s.width = w;
+    s.height = h;
+    return .Ok(true);
+  }
+
+  pub fn uiLayoutSurface(self: &mut Self, id: u32, timeSec: f64) -> Result<bool,ApiError> {
+    _r := try self.layout(id,timeSec);
+    return .Ok(true);
+  }
+
+  // Composes the Mode 2 root over the frame just read back into mode2Pixels.
+  fn composeMode2(self: &mut Self) -> Result<bool,ApiError> {
+    id := self.mode2Root;
+    root := try self.layout(id,0);
+    w := @cast<usize>(self.width());
+    scene := Vec<u32>.new(self.a);
+    if let .Err(_) = scene.pushSlice(self.canvas.target.image().pixels) { return .Err(.OutOfMemory); }
+    self.mode2Pixels.clear();
+    if let .Err(_) = self.mode2Pixels.pushRepeated(0,scene.len()) { return .Err(.OutOfMemory); }
+    if let .Err(_) = self.tree.rasterizeRootWith(root,w,self.mode2Pixels.asMutSlice(),self.mode2Canvas,w,scene.asSlice()) {
+      return .Err(.OutOfMemory);
+    }
+    return .Ok(true);
+  }
+
+  fn lost<T>(self: &Self, e: GpuError) -> Result<T,ApiError> {
+    if (self.canvas.isDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()));
+    return .Err(.Gpu(e));
+  }
+
+  // Draws the frame (and the Mode 2 root) into the canvas target and reads
+  // it back for Mode 2. Window and External targets then present it.
+  fn renderHeadless(self: &mut Self) -> Result<bool,ApiError> {
+    _o := try self.bakeOverlays();
+    if let .Err(e) = self.canvas.renderAndPresent() { return self.lost<bool>(e); }
+    if (self.mode2Root == 0) return .Ok(true);
+    return self.composeMode2();
+  }
+
+  // For GPU targets in Mode 2, the composed root becomes the only overlay of
+  // one more frame, so the target shows exactly the Mode 2 pixels.
+  fn stageMode2(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.mode2Root == 0) return .Ok(false);
+    _h := try self.renderHeadless();
+    id := self.mode2Root;
+    at := try self.entry(id);
+    e := self.surfaces.asSlice()[at];
+    if (e.width != self.width() || e.height != self.height()) return .Err(.InvalidFrame);
+    px := Vec<u32>.new(self.a);
+    if let .Err(_) = px.pushSlice(self.mode2Pixels.asSlice()) { return .Err(.OutOfMemory); }
+    t := try self.upload(at,px.asSlice());
+    one: [1]AlbedoHandle = { t };
+    _o := try custom<bool>(self.canvas.setOverlayTextures(&one));
+    return .Ok(true);
+  }
+
+  // Silk's Engine.renderToView: renders into `texture`, a caller texture of
+  // the target's format and size with CopyDst usage. Any target kind.
+  pub fn renderToView(self: &mut Self, texture: Handle) -> Result<bool,ApiError> {
+    if (self.canvas.isDeviceLost() || self.canvas.pollDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()));
+    staged := try self.stageMode2();
+    if (!staged) { _o := try self.bakeOverlays(); }
+    if let .Err(e) = self.canvas.renderInto(texture) { return self.lost<bool>(e); }
+    return .Ok(true);
   }
 
   pub fn destroySurface(self: &mut Self, id: u32) -> Result<bool,ApiError> {
@@ -256,14 +554,18 @@ impl<'a> Engine<'a> {
   pub fn pollDeviceLost(self: &mut Self) -> bool { return self.canvas.pollDeviceLost(); }
   pub fn isDeviceLost(self: &Self) -> bool { return self.canvas.isDeviceLost(); }
 
+  // Renders to the Headless target (read back to the CPU) or presents on the
+  // Window target. External targets render only through renderToView.
   pub fn render(self: &mut Self) -> Result<bool,ApiError> {
     if (self.canvas.isDeviceLost() || self.canvas.pollDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()));
-    _o := try self.bakeOverlays();
-    r := self.canvas.renderAndPresent();
-    if let .Err(e) = r {
-      if (self.canvas.isDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()));
-      return .Err(.Gpu(e));
-    }
+    surface := match self.target {
+      .Headless => { return self.renderHeadless(); },
+      .External(_) => { return .Err(.InvalidFrame); },
+      .Window(t) => t.surface,
+    };
+    staged := try self.stageMode2();
+    if (!staged) { _o := try self.bakeOverlays(); }
+    if let .Err(e) = self.canvas.renderToSurface(surface) { return self.lost<bool>(e); }
     return .Ok(true);
   }
 
@@ -271,6 +573,7 @@ impl<'a> Engine<'a> {
   pub fn readbackRgba(self: &Self, out: &mut Vec<u8>) -> Result<bool,ApiError> {
     if (self.canvas.isDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()));
     px := self.canvas.target.image().pixels;
+    if (self.mode2Root != 0 && self.mode2Pixels.len() == px.len) px = self.mode2Pixels.asSlice();
     out.clear();
     for (i: usize = 0; i < px.len; i++) {
       v := px[i];
