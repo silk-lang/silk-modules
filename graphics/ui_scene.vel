@@ -257,34 +257,98 @@ fn before(a: Key, b: Key) -> bool {
   return a.texture < b.texture;
 }
 
-// Stable bottom-up merge. Already sorted keys need no temporary storage.
+fn sameKindBefore(a: Key, b: Key) -> bool {
+  if (a.order != b.order) return a.order < b.order;
+  return a.texture < b.texture;
+}
+
+// One bottom-up merge pass of runs of width over src into dst.
+fn mergePass(src: &[Key], dst: &mut [Key], width: usize) {
+  n := src.len;
+  for (start: usize = 0; start < n; start += 2 * width) {
+    mid := start + width < n ? start + width : n;
+    stop := mid + width < n ? mid + width : n;
+    a := start;
+    b := mid;
+    o := start;
+    if (mid < stop && sameKindBefore(src[mid], src[mid - 1])) {
+      while (a < mid && b < stop) {
+        if (sameKindBefore(src[b], src[a])) { dst[o] = src[b]; b++; }
+        else { dst[o] = src[a]; a++; }
+        o++;
+      }
+    }
+    while (a < mid) { dst[o] = src[a]; a++; o++; }
+    while (b < stop) { dst[o] = src[b]; b++; o++; }
+  }
+}
+
+// Stable bottom-up merge of keys[from..to], which share a kind, through
+// scratch[from..to]. Returns whether the sorted keys ended in scratch.
+fn mergeRange(keys: &mut [Key], scratch: &mut [Key], from: usize, to: usize) -> bool {
+  n := to - from;
+  inScratch := false;
+  for (width: usize = 1; width < n; width *= 2) {
+    if (inScratch) mergePass(scratch[from..to], keys[from..to], width);
+    else mergePass(keys[from..to], scratch[from..to], width);
+    inScratch = !inScratch;
+  }
+  return inScratch;
+}
+
+// Stable sort by kind, then order, then texture. Silk keeps one list per
+// kind and sorts each by order; here the keys are first split by kind
+// (stably) and only a kind whose orders arrived out of order is merged.
 fn sort(keys: &mut Vec<Key>, scratch: &mut Vec<Key>) -> Result<bool, AllocError> {
   n := keys.len();
-  i: usize = 1;
-  while (i < n && !before(keys.asSlice()[i], keys.asSlice()[i - 1])) i++;
-  if (i >= n) return .Ok(false);
-  scratch.clear();
-  try scratch.reserve(n);
-  for (width: usize = 1; width < n; width *= 2) {
-    scratch.clear();
+  counts: [8]usize = {};
+  mixed := false;
+  sorted := true;
+  {
     list := keys.asSlice();
-    for (start: usize = 0; start < n; start += 2 * width) {
-      mid := start + width < n ? start + width : n;
-      end := mid + width < n ? mid + width : n;
-      if (mid == end || !before(list[mid], list[mid - 1])) {
-        try scratch.pushSlice(list[start..end]);
-        continue;
+    for (i: usize = 0; i < n; i++) {
+      counts[@cast<usize>(list[i].kind)]++;
+      if (i > 0) {
+        if (@cast<u8>(list[i].kind) < @cast<u8>(list[i - 1].kind)) mixed = true;
+        else if (list[i].kind == list[i - 1].kind && sameKindBefore(list[i], list[i - 1])) sorted = false;
       }
-      a := start;
-      b := mid;
-      while (a < mid && b < end) {
-        if (before(list[b], list[a])) { try scratch.push(list[b]); b++; }
-        else { try scratch.push(list[a]); a++; }
-      }
-      if (a < mid) try scratch.pushSlice(list[a..mid]);
-      if (b < end) try scratch.pushSlice(list[b..end]);
+    }
+  }
+  if (!mixed && sorted) return .Ok(false);
+  starts: [8]usize = {};
+  for (k: usize = 1; k < 8; k++) starts[k] = starts[k - 1] + counts[k - 1];
+  if (scratch.len() < n) {
+    first := keys.asSlice()[0];
+    missing := n - scratch.len();
+    try scratch.reserve(missing);
+    for (i: usize = 0; i < missing; i++) { try scratch.push(first); }
+  }
+  // Swapped in below, so it must hold exactly n keys.
+  scratch.truncate(n);
+  if (mixed) {
+    cursor := starts;
+    list := keys.asSlice();
+    out := scratch.asMutSlice();
+    for (i: usize = 0; i < n; i++) {
+      k := @cast<usize>(list[i].kind);
+      out[cursor[k]] = list[i];
+      cursor[k]++;
     }
     swap(keys, scratch);
+  }
+  for (k: usize = 0; k < 7; k++) {
+    from := starts[k];
+    to := from + counts[k];
+    if (to - from < 2) continue;
+    list := keys.asSlice();
+    ordered := true;
+    for (i := from + 1; i < to; i++) if (sameKindBefore(list[i], list[i - 1])) { ordered = false; break; }
+    if (ordered) continue;
+    if (mergeRange(keys.asMutSlice(), scratch.asMutSlice(), from, to)) {
+      dst := keys.asMutSlice();
+      src := scratch.asSlice();
+      for (i := from; i < to; i++) dst[i] = src[i];
+    }
   }
   return .Ok(true);
 }
@@ -390,7 +454,9 @@ impl LayerData {
 }
 
 enum OpKind : u8 { Draw, Pin, Open, Mask, Pop }
-struct Operation { kind: OpKind, index: usize }
+// A draw records the layer it went to and the order it got, so a replay
+// can order a run of draws with one tree query, as Silk's replayRun does.
+struct Operation { kind: OpKind, index: usize, layer: u32, order: u32 }
 struct Context { layer: u32, pinned: u32 }
 
 pub owned struct Scene {
@@ -408,6 +474,8 @@ pub owned struct Scene {
   scrolls: Vec<ScrollPosition>,
   ready: bool,
   slack: u32,
+  // While a replayed run is added, the order every primitive of it takes.
+  fixed: u32,
 }
 // Frames in a row a scene may use under half of its layers before
 // copying into it gives the spare storage back.
@@ -495,9 +563,10 @@ impl Scene {
   }
   fn place(self: &mut Self, bounds: Bounds) -> Result<u32, AllocError> {
     if (self.active.pinned != 0) return .Ok(self.active.pinned);
+    if (self.fixed != 0) return .Ok(self.fixed);
     return self.layers.asMutSlice()[self.active.layer].tree.insert(bounds.pixels());
   }
-  fn append(self: &mut Self, p: Primitive, record: bool) -> Result<u32, AllocError> {
+  fn append(self: &mut Self, p: &Primitive, record: bool) -> Result<u32, AllocError> {
     if (!p.visible() && (p.kind != PrimitiveKind.Layer || self.layers.asSlice()[p.layer].info.id == 0)) return .Ok(0);
     b := p.paintBounds().intersect(p.mask.bounds);
     if (!b.valid()) return .Ok(0);
@@ -512,14 +581,14 @@ impl Scene {
     order := try self.place(b);
     texture := (p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph) ? p.tile.texture : 0;
     try self.layers.asMutSlice()[self.active.layer].keys.push({ idx, p.kind, order, texture });
-    try self.primitives.push(p);
-    if (record) try self.log.push({ OpKind.Draw, idx });
+    try self.primitives.push(*p);
+    if (record) try self.log.push({ OpKind.Draw, idx, self.active.layer, order });
     self.ready = false;
     return .Ok(order);
   }
   pub fn submit(self: &mut Self, p: Primitive) -> Result<u32, AllocError> {
     if (p.kind == PrimitiveKind.Layer || p.alphaLength != 0) return .Ok(0);
-    return self.append(p, true);
+    return self.append(&p, true);
   }
   pub fn pathCoverage(self: &mut Self, bounds: Bounds, mask: ContentMask, paint: Background, alpha: &[u8]) -> Result<u32, AllocError> {
     if (!bounds.valid() || bounds.width() > 67108864 || bounds.height() > 67108864 ||
@@ -531,7 +600,7 @@ impl Scene {
     p.alphaLength = alpha.len;
     if (!p.visible() || !bounds.intersect(mask.bounds).valid()) return .Ok(0);
     try self.alphas.pushSlice(alpha);
-    return self.append(p, true);
+    return self.append(&p, true);
   }
 
   pub fn pushLayer(self: &mut Self, bounds: Bounds) -> Result<bool, AllocError> {
@@ -541,7 +610,7 @@ impl Scene {
     try self.log.reserve(1);
     pinned := try self.place(bounds);
     try self.stack.push(self.active);
-    try self.log.push({ OpKind.Pin, self.pins.len() });
+    try self.log.push({ OpKind.Pin, self.pins.len(), 0, 0 });
     try self.pins.push(bounds);
     self.active.pinned = pinned;
     self.ready = false;
@@ -561,9 +630,9 @@ impl Scene {
       p.kind = PrimitiveKind.Layer;
       p.layer = layer;
       p.opacity = info.isolation.opacity;
-      try self.append(p, false);
+      try self.append(&p, false);
     }
-    try self.log.push({ maskOnly ? OpKind.Mask : OpKind.Open, layer });
+    try self.log.push({ maskOnly ? OpKind.Mask : OpKind.Open, layer, 0, 0 });
     try self.stack.push(self.active);
     self.active.layer = layer;
     self.active.pinned = 0;
@@ -648,24 +717,22 @@ impl Scene {
   }
   pub fn popLayer(self: &mut Self) -> Result<bool, AllocError> {
     if (self.stack.isEmpty()) return .Ok(false);
-    try self.log.push({ OpKind.Pop, 0 });
+    try self.log.push({ OpKind.Pop, 0, 0, 0 });
     self.active = match self.stack.pop() { .Some(context) => context, .None => { return .Ok(false); }, };
     return .Ok(true);
   }
   pub fn replay(self: &mut Self, previous: &Self, start: usize, end: usize) -> Result<bool, AllocError> {
     if (start > end || end > previous.operationCount()) return .Ok(false);
-    for (i := start; i < end; i++) {
+    i := start;
+    while (i < end) {
       op := previous.log.asSlice()[i];
       match op.kind {
         .Draw => {
-          p := previous.primitives.asSlice()[op.index];
-          if (p.background.stops.length > 0) p.background.stops = try self.colorStops(previous.stopsOf(p.background.stops));
-          if (p.alphaLength > 0) {
-            src := previous.coverage(&p);
-            p.alphaStart = self.alphas.len();
-            try self.alphas.pushSlice(src);
+          if (self.active.pinned == 0) {
+            i = try self.replayRun(previous, i, end) - 1;
+          } else {
+            try self.replayDraw(previous, op.index);
           }
-          try self.append(p, true);
         },
         .Pin => { try self.pushLayer(previous.pins.asSlice()[op.index]); },
         .Open | .Mask => {
@@ -676,8 +743,73 @@ impl Scene {
         },
         .Pop => { try self.popLayer(); },
       };
+      i++;
     }
     return .Ok(true);
+  }
+  // Adds primitive at of previous again, with its stops and coverage.
+  fn replayDraw(self: &mut Self, previous: &Self, at: usize) -> Result<bool, AllocError> {
+    p := previous.primitives.asSlice()[at];
+    if (p.background.stops.length > 0) p.background.stops = try self.colorStops(previous.stopsOf(p.background.stops));
+    if (p.alphaLength > 0) {
+      src := previous.coverage(&p);
+      p.alphaStart = self.alphas.len();
+      try self.alphas.pushSlice(src);
+    }
+    _ := try self.append(&p, true);
+    return .Ok(true);
+  }
+  // Replays the draws from operation from of previous that follow one
+  // another in one layer and returns the operation after them, as Silk's
+  // replayRun. They keep their orders relative to one another and go
+  // over everything their union overlaps: the tree is asked once for the
+  // union, not once a primitive.
+  fn replayRun(self: &mut Self, previous: &Self, from: usize, last: usize) -> Result<usize, AllocError> {
+    ops := previous.log.asSlice();
+    layer := ops[from].layer;
+    to := from;
+    lowest: u32 = 0xffffffffu32;
+    highest: u32 = 0;
+    reach: Bounds = { 0, 0, 0, 0 };
+    while (to < last) {
+      op := ops[to];
+      if (op.kind != OpKind.Draw || op.layer != layer) break;
+      p := &previous.primitives.asSlice()[op.index];
+      area := p.paintBounds().intersect(p.mask.bounds).pixels();
+      if (lowest > op.order) lowest = op.order;
+      if (highest < op.order) highest = op.order;
+      reach = to == from ? area : reach.unite(area);
+      to++;
+    }
+    try self.root();
+    tree := &mut self.layers.asMutSlice()[self.active.layer].tree;
+    base := try tree.maxOverlapping(reach);
+    count := to - from;
+    layerAt := self.active.layer;
+    try self.primitives.reserve(count);
+    try self.log.reserve(count);
+    try self.layers.asMutSlice()[layerAt].keys.reserve(count);
+    for (i := from; i < to; i++) {
+      op := ops[i];
+      order := op.order - lowest + base + 1;
+      p := &previous.primitives.asSlice()[op.index];
+      if (p.background.stops.length > 0 || p.alphaLength > 0) {
+        self.fixed = order;
+        try self.replayDraw(previous, op.index);
+        self.fixed = 0;
+        continue;
+      }
+      // A recorded draw passed every check append makes, and replaying it
+      // changes none of its inputs, so it is added directly.
+      idx := self.primitives.len();
+      texture := (p.kind == PrimitiveKind.Image || p.kind == PrimitiveKind.Glyph) ? p.tile.texture : 0;
+      try self.layers.asMutSlice()[layerAt].keys.push({ idx, p.kind, order, texture });
+      try self.primitives.push(*p);
+      try self.log.push({ OpKind.Draw, idx, layerAt, order });
+    }
+    self.ready = false;
+    try self.layers.asMutSlice()[self.active.layer].tree.insertWithOrder(reach, base + highest - lowest + 1);
+    return .Ok(to);
   }
   pub fn finish(self: &mut Self) -> Result<bool, AllocError> {
     try self.root();
