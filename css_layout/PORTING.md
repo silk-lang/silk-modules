@@ -415,6 +415,15 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   the other way round. To find such a function: compile `tests.vel` with `-c --out-dir` at -O0
   and -O2, link mixed units with `cc` to find the unit, then weaken symbols with `objcopy -W`
   to take single functions from either build.
+- The direct backend at `-O1` and above also miscompiles a flag assigned a comparison inside
+  a nested `if` and tested after it: `opened := false; if (..) { if (..) { opened = target ==
+  group; } } if (!opened) { .. }` runs the guarded block when the comparison held
+  (`direct_opt_bool_from_compare`). inline_layout `emitTextLine` writes
+  `if (target == group) { opened = true; }`. Found by the harness (css_layout/harness): a
+  direct -O1 build differed from Silk on 52 fixtures, -O0 and llvm on none. To find such a
+  site in the harness, `--out-dir` units do not help (the generic engine is one unit,
+  `main.o`, with calls resolved inside it); rewrite candidate sites on a scratch copy and
+  bisect over them (`/home/user/port/harness_tools/site_bisect.py`).
 - `vel fmt` turns `match a { .. } && match b { .. }` into `match a { .. } & &match b { .. }`,
   which fails with C0112 (`fmt_match_and_match`). Bind each match to a local.
 - A public generic that calls a private method: see above (`generic_private_method`); positioned
