@@ -80,13 +80,16 @@ every class exists, with that type's prototype as capture 1.
 - `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
   without running script (1 ISO, 2 other calendar, 0 not handled).
 - `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
+- `temporalCalendarKind` (calendar id to `calendar.vel` kind, -1 unknown),
+  `temporalCalendarGetter(vm, id, kind, epochDay)`: the same getters for every
+  other calendar; `temporalSameCalendar`.
 - `temporalDate`, `temporalDigits`: ISO text formatting.
 
 ## Done so far
 
 - PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
   options, `equals`, `until`/`since` with default options, `compare`, and
-  `from` for PlainDate values and plain `YYYY-MM-DD` strings. ISO calendar only.
+  `from` for PlainDate values and plain `YYYY-MM-DD` strings. Getters, `toString`, `add`/`subtract`, `equals` and `until`/`since` work in every calendar.
 
 ## Checks
 
