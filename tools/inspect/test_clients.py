@@ -245,6 +245,65 @@ def live(work):
     print("MCP passed against the live retained tree")
 
 
+def styled(work):
+    """A retained app styled by silkui.styled reports its style passes,
+    matched rules, frame times and interactions to the live inspector."""
+    path = Path(work) / "styled.sock"
+    app = subprocess.Popen([BIN / "loom-host-tests"],
+                           env=dict(os.environ, INSPECT_TEST_SOCKET=str(path), INSPECT_TEST_APP="styled"))
+
+    def raw(**request):
+        out = subprocess.check_output([BIN / "ui-inspect-cli", "--connect", path, "raw", json.dumps(request)],
+                                      timeout=10, text=True)
+        reply = json.loads(out)
+        assert reply["ok"], reply
+        return reply
+
+    try:
+        until = time.monotonic() + 10
+        while not path.exists():
+            assert app.poll() is None and time.monotonic() < until, "styled host unavailable"
+            time.sleep(.01)
+        stats = raw(cmd="stats")
+        style = stats["style"]
+        assert style["calls"] >= 1 and style["fullPasses"] == 1 and style["matches"] == 5, stats
+        assert style["fullCauses"] == {"13": 1}, stats
+        assert stats["styledNodes"] == 5 and stats["work"]["style.dirty-cause.13-set-root"] == 1, stats
+        text = raw(cmd="inspect", node=30)["text"]
+        assert "style base {\n  width: 96px;\n}" in text, text
+        assert "rule button from stylesheet specificity 0,0,1 {\n  width: 80px; /* overridden */\n" in text, text
+        rules = raw(cmd="styles", node=10)["rules"]
+        assert [r["selector"] for r in rules] == [".primary", "button"], rules
+        assert rules[1]["declarations"][2] == {"property": "background-color", "value": "#e5e7eb", "overridden": True}
+        # Hover restyles one button without a full pass.
+        raw(cmd="hover", node=20)
+        after = raw(cmd="stats")["style"]
+        assert after["passes"] > style["passes"] and after["fullPasses"] == 1, after
+        snapshot = subprocess.check_output([BIN / "ui-inspect-cli", "--connect", path, "snapshot", "--styles"],
+                                           timeout=10, text=True)
+        assert 'label="Archive" [100,12 80x31] background=rgba(209,213,219,1) radius=6' in snapshot, snapshot
+        raw(cmd="click", node=20)
+        raw(cmd="setStyle", node=30, style="color: red", replace=True)
+        replaced = raw(cmd="inspect", node=30)["text"]
+        assert "width: 96px; /* overridden */" in replaced and "style base edited, replacing {\n  color: red;\n}" in replaced, replaced
+        frames = raw(cmd="frames")
+        assert frames["timed"] and frames["count"] >= 3 and frames["frames"][0]["nodes"] == 5, frames
+        assert any(f["layoutMs"] > 0 for f in frames["frames"]), frames
+        performance = raw(cmd="performance")
+        assert performance["startup"]["windowMs"] > 0 and performance["startup"]["firstFrameMs"] > 0, performance
+        [click] = [i for i in performance["interactions"] if i["input"] == "press"]
+        assert click["target"] == 'button "Archive"' and click["totalMs"] > 0, performance
+    finally:
+        path.unlink(missing_ok=True)
+        try:
+            assert app.wait(timeout=10) == 0
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait()
+            raise
+    print("Style passes, rules and frame times passed against the live styled tree")
+
+
 with tempfile.TemporaryDirectory() as work:
     for kind, path in [(socketserver.UnixStreamServer, work + "/app.sock"),
                        (socketserver.TCPServer, ("127.0.0.1", 0))]:
@@ -259,4 +318,5 @@ with tempfile.TemporaryDirectory() as work:
                 thread.join()
     if "--live" in sys.argv:
         live(work)
+        styled(work)
 print("Inspector CLI and MCP passed over Unix and TCP")
