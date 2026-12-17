@@ -1,0 +1,279 @@
+// NativeHttp against a loopback HTTP/1.1 server run by the test.
+import client { NativeHttp, bypassed }
+import pm { Http, Request, Response, HttpError, HttpErrorKind, workerAlloc, syncAlloc }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { swap }
+import std.http { Header, Message }
+import std.http.server { Connection, Limits }
+import std.net { TcpListener, TcpStream, Endpoint }
+import std.sync { Mutex, Condvar, Arc, AtomicUsize, AtomicBool, Ordering }
+import std.thread { spawnWith, JoinHandle }
+import std.text { eq, startsWith }
+import std.time { unixNowNs }
+import std.testing { expect, expectOk, expectErr, expectSome, expectStrEqual, testAlloc }
+
+const LARGE: usize = 8388608;
+
+owned struct World {
+  accepted: AtomicUsize,
+  stop: AtomicBool,
+  // Requests on /pair/ that arrived.
+  pair: Mutex<usize>,
+  met: Condvar,
+}
+unsafe impl Send for World {}
+unsafe impl Sync for World {}
+
+owned struct Serve { listener: TcpListener, world: Arc<World> }
+owned struct Talk { stream: TcpStream, world: Arc<World> }
+
+fn reply(c: &mut Connection, stream: &mut TcpStream, status: u16, reason: str, fields: &[Header], body: &[u8]) -> bool {
+  return match c.reply(stream, status, reason, fields, body, false) { .Ok(_) => true, .Err(_) => false, };
+}
+
+fn talk(job: Talk) -> bool {
+  w := workerAlloc();
+  job.stream.setReadTimeoutMs(10000);
+  job.stream.setWriteTimeoutMs(10000);
+  limits: Limits = { 1024, 100, 1000 };
+  c := Connection.new(limits);
+  world := job.world.get();
+  while (true) {
+    message := match c.next(w, &mut job.stream) {
+      .Ok(m) => match m { .Some(v) => v, .None => { return true; }, },
+      .Err(_) => { return false; },
+    };
+    h := match message.head() { .Ok(v) => v, .Err(_) => { return false; }, };
+    path := h.target;
+    none: [1]Header = {};
+    if (startsWith(path, "/plain/")) {
+      body := ByteBuf.new(w);
+      _ := body.pushStr("body:");
+      _ := body.pushStr(path[7..]);
+      fields: [2]Header = { { "ETag", "\"tag\"" }, { "Content-Type", "text/plain" } };
+      if (!reply(&mut c, &mut job.stream, 200, "OK", fields[..], body.asBytes())) return false;
+    } else if (eq(path, "/etag")) {
+      tag := match h.header("If-None-Match") { .Some(v) => v, .None => "", };
+      fields: [1]Header = { { "ETag", "\"v1\"" } };
+      if (eq(tag, "\"v1\"")) {
+        if (!reply(&mut c, &mut job.stream, 304, "Not Modified", fields[..], "")) return false;
+      } else {
+        if (!reply(&mut c, &mut job.stream, 200, "OK", fields[..], "fresh")) return false;
+      }
+    } else if (eq(path, "/headers")) {
+      body := ByteBuf.new(w);
+      _ := body.pushStr(match h.header("Accept-Encoding") { .Some(v) => v, .None => "-", });
+      _ := body.pushStr("|");
+      _ := body.pushStr(match h.header("Accept") { .Some(v) => v, .None => "-", });
+      _ := body.pushStr("|");
+      _ := body.pushStr(match h.header("Authorization") { .Some(v) => v, .None => "-", });
+      if (!reply(&mut c, &mut job.stream, 200, "OK", none[..0], body.asBytes())) return false;
+    } else if (eq(path, "/large")) {
+      body := ByteBuf.new(w);
+      for (i: usize = 0; i < LARGE; i++) { _ := body.push(@cast<u8>('a' + i % 26)); }
+      if (!reply(&mut c, &mut job.stream, 200, "OK", none[..0], body.asBytes())) return false;
+    } else if (eq(path, "/redirect")) {
+      fields: [1]Header = { { "Location", "/headers" } };
+      if (!reply(&mut c, &mut job.stream, 302, "Found", fields[..], "")) return false;
+    } else if (eq(path, "/loop")) {
+      fields: [1]Header = { { "Location", "/loop" } };
+      if (!reply(&mut c, &mut job.stream, 302, "Found", fields[..], "")) return false;
+    } else if (startsWith(path, "/pair/")) {
+      // Answers "together" only if the other request of the pair arrived while this one waited.
+      together := false;
+      {
+        guard := world.pair.lock();
+        arrived := *guard.getMut() + 1;
+        *guard.getMut() = arrived;
+        world.met.notifyAll();
+        start := unixNowNs();
+        while (*guard.getMut() < 2 && unixNowNs() - start < 5000000000) {
+          _ := world.met.waitTimeoutMs(&mut guard, 100);
+        }
+        together = *guard.getMut() >= 2;
+      }
+      if (!reply(&mut c, &mut job.stream, 200, "OK", none[..0], together ? "together" : "alone")) return false;
+    } else {
+      if (!reply(&mut c, &mut job.stream, 404, "Not Found", none[..0], "no")) return false;
+    }
+  }
+  return true;
+}
+
+fn serve(job: Serve) -> bool {
+  world := job.world.get();
+  while (!world.stop.load(Ordering.SeqCst)) {
+    match job.listener.acceptTimeoutMs(100) {
+      .Ok(found) => match found {
+        .Some(stream) => {
+          _ := world.accepted.fetchAdd(1, Ordering.SeqCst);
+          talker: Talk = { stream, job.world.clone() };
+          // Detached: it ends when the client closes the connection.
+          _ := spawnWith<Talk, bool>(syncAlloc(), talker, talk);
+        },
+        .None => {},
+      },
+      .Err(_) => { return false; },
+    };
+  }
+  return true;
+}
+
+owned struct Server { world: Arc<World>, thread: Option<JoinHandle<bool>>, base: ByteBuf }
+
+impl Drop for Server {
+  fn drop(self: &mut Self) {
+    self.world.get().stop.store(true, Ordering.SeqCst);
+    taken: Option<JoinHandle<bool>> = .None;
+    swap<Option<JoinHandle<bool>>>(&mut self.thread, &mut taken);
+    match taken { .Some(t) => { _ := t.join(); }, .None => {}, };
+  }
+}
+
+fn start(a: AllocRef) -> Server {
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 64));
+  ep := expectOk(listener.localAddress());
+  base := expectOk(ByteBuf.fromStr(a, "http://127.0.0.1:"));
+  _ := expectOk(base.pushU64(@cast<u64>(ep.port)));
+  made: World = { AtomicUsize.new(0), AtomicBool.new(false), Mutex<usize>.new(0), Condvar.new() };
+  world := expectOk(Arc<World>.new(syncAlloc(), made));
+  job: Serve = { listener, world.clone() };
+  handle := expectOk(spawnWith<Serve, bool>(syncAlloc(), job, serve));
+  server: Server = { world, .Some(handle), base };
+  return server;
+}
+
+fn get(a: AllocRef, server: &Server, path: str) -> Request {
+  address := expectOk(ByteBuf.fromStr(a, server.base.asStr()));
+  _ := expectOk(address.pushStr(path));
+  return expectOk(Request.get(a, address.asStr()));
+}
+
+fn take(results: &mut Vec<Result<Response, HttpError>>) -> Result<Response, HttpError> {
+  return expectSome(results.remove(0));
+}
+
+test "answers come in request order, requests overlap, and connections are kept" {
+  a := testAlloc();
+  server := start(a);
+  client := expectOk(NativeHttp.direct(a)).withConcurrency(8);
+  list := Vec<Request>.new(a);
+  for (i: usize = 0; i < 20; i++) {
+    path := ByteBuf.new(a);
+    _ := path.pushStr("/plain/");
+    _ := path.pushU64(@cast<u64>(i));
+    _ := list.push(get(a, &server, path.asStr()));
+  }
+  // The pair can only answer "together" if both requests are in the server at once.
+  _ := list.push(get(a, &server, "/pair/a"));
+  _ := list.push(get(a, &server, "/pair/b"));
+  got := expectOk(client.sendAll(a, list));
+  expect(got.len() == 22, "one answer per request");
+  for (i: usize = 0; i < 20; i++) {
+    r := expectOk(take(&mut got));
+    expect(r.status() == 200, "status");
+    want := ByteBuf.new(a);
+    _ := want.pushStr("body:");
+    _ := want.pushU64(@cast<u64>(i));
+    expectStrEqual(r.body.asStr(), want.asStr());
+    match r.header("etag") { .Some(v) => { expectStrEqual(v, "\"tag\""); }, .None => { expect(false, "etag"); }, };
+  }
+  expectStrEqual(expectOk(take(&mut got)).body.asStr(), "together");
+  expectStrEqual(expectOk(take(&mut got)).body.asStr(), "together");
+  opened := server.world.get().accepted.load(Ordering.SeqCst);
+  expect(opened >= 2 && opened <= 8, "at most one connection per thread");
+  expect(client.idleConnections() == opened, "every connection is kept");
+  // A second batch reuses the kept connections.
+  again := Vec<Request>.new(a);
+  for (i: usize = 0; i < 8; i++) { _ := again.push(get(a, &server, "/plain/x")); }
+  more := expectOk(client.sendAll(a, again));
+  expect(more.len() == 8, "eight answers");
+  expect(server.world.get().accepted.load(Ordering.SeqCst) <= 8, "no connection beyond the limit");
+}
+
+test "a single request runs on the caller and reuses its connection" {
+  a := testAlloc();
+  server := start(a);
+  client := expectOk(NativeHttp.direct(a));
+  for (i: usize = 0; i < 3; i++) {
+    one := Vec<Request>.new(a);
+    r := get(a, &server, "/headers");
+    _ := expectOk(r.header(a, "Accept", "*/*"));
+    _ := one.push(r);
+    got := expectOk(client.sendAll(a, one));
+    expectStrEqual(expectOk(take(&mut got)).body.asStr(), "identity|*/*|-");
+  }
+  expect(server.world.get().accepted.load(Ordering.SeqCst) == 1, "one connection for three requests");
+}
+
+test "304 with If-None-Match, 404, redirects, and failures" {
+  a := testAlloc();
+  server := start(a);
+  client := expectOk(NativeHttp.direct(a)).withConcurrency(4);
+  list := Vec<Request>.new(a);
+  _ := list.push(get(a, &server, "/etag"));
+  tagged := get(a, &server, "/etag");
+  _ := expectOk(tagged.header(a, "If-None-Match", "\"v1\""));
+  _ := list.push(tagged);
+  _ := list.push(get(a, &server, "/missing"));
+  // A refused connection: nothing listens on port 1.
+  _ := list.push(expectOk(Request.get(a, "http://127.0.0.1:1/x")));
+  redirected := get(a, &server, "/redirect");
+  _ := expectOk(redirected.header(a, "Authorization", "Bearer t"));
+  _ := expectOk(redirected.header(a, "Accept-Encoding", "gzip"));
+  _ := list.push(redirected);
+  _ := list.push(get(a, &server, "/loop"));
+  _ := list.push(expectOk(Request.get(a, "ftp://127.0.0.1/x")));
+  got := expectOk(client.sendAll(a, list));
+  fresh := expectOk(take(&mut got));
+  expect(fresh.status() == 200, "fresh");
+  expectStrEqual(fresh.body.asStr(), "fresh");
+  match fresh.header("ETag") { .Some(v) => { expectStrEqual(v, "\"v1\""); }, .None => { expect(false, "etag"); }, };
+  same := expectOk(take(&mut got));
+  expect(same.status() == 304 && same.body.len() == 0, "304");
+  expect(expectOk(take(&mut got)).status() == 404, "404");
+  refused := expectErr(take(&mut got));
+  expect(refused.kind == HttpErrorKind.Connect, "refused");
+  expectStrEqual(refused.message, "Could not connect to the server.");
+  // Same origin: the credentials stay; the request's own Accept-Encoding is sent.
+  expectStrEqual(expectOk(take(&mut got)).body.asStr(), "gzip|-|Bearer t");
+  looped := expectErr(take(&mut got));
+  expect(looped.kind == HttpErrorKind.Redirect, "loop");
+  expectStrEqual(looped.message, "The request exceeded its redirect limit.");
+  bad := expectErr(take(&mut got));
+  expect(bad.kind == HttpErrorKind.InvalidUrl, "scheme");
+}
+
+test "a large body arrives whole, and a limit below it fails" {
+  a := testAlloc();
+  server := start(a);
+  client := expectOk(NativeHttp.direct(a)).withConcurrency(2);
+  list := Vec<Request>.new(a);
+  big := get(a, &server, "/large");
+  big.maxBodyBytes(16777216);
+  _ := list.push(big);
+  small := get(a, &server, "/large");
+  small.maxBodyBytes(1000);
+  _ := list.push(small);
+  got := expectOk(client.sendAll(a, list));
+  body := expectOk(take(&mut got)).intoBody();
+  expect(body.len() == LARGE, "size");
+  good := true;
+  bytes := body.asBytes();
+  for (i: usize = 0; i < LARGE; i++) { if (bytes[i] != @cast<u8>('a' + i % 26)) { good = false; break; } }
+  expect(good, "content");
+  over := expectErr(take(&mut got));
+  expect(over.kind == HttpErrorKind.TooLarge, "limit");
+  expectStrEqual(over.message, "The response body exceeds the configured limit.");
+}
+
+test "NO_PROXY entries match like Silk's" {
+  expect(bypassed("localhost,.example.com", "registry.example.com"), "suffix");
+  expect(bypassed("*", "anything"), "star");
+  expect(!bypassed("example.com", "badexample.com"), "label boundary");
+  expect(bypassed(" registry.npmjs.org:443 ", "registry.npmjs.org"), "port");
+  expect(bypassed("[::1]", "[::1]"), "ipv6");
+  expect(!bypassed("", "host"), "empty");
+}
