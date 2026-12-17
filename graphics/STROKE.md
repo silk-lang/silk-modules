@@ -24,16 +24,18 @@ rules). The output is byte for byte the same as Silk's on both Vel backends.
 
 ## Performance
 
-Milliseconds per frame, median of five interleaved launches of 20 frames each,
-`taskset -c 3` on a shared Linux x86-64 VM. Silk is dev.119 built with
-`silk build --optimization speed --backend llvm`; Vel is release 687 at -O3.
-Other builds were running on the host, so differences under about 5 percent
-are noise.
+Milliseconds per frame, median of seven interleaved launches of 20 frames
+each, with the fastest launch in brackets, `taskset -c 2` on a shared Linux
+x86-64 VM on December 17 2026 (load average about 0.6 to 0.9). Silk is dev.119
+built with `silk build --optimization speed --backend llvm`; Vel is release
+716-c6d82654c2d9 at -O3, from main 13190c2. The host swings by about 20 percent
+between launches for both compilers, so differences under about 10 percent in
+the medians are noise.
 
 | Workload | Silk LLVM | Vel LLVM | Vel direct |
 |---|---:|---:|---:|
-| Stroke only: 150 round-joined stars, outline built but not filled | 1.59 | 1.63 | 2.33 |
-| Bench `strokes` scene: stroke, fill and paint | 4.80 | 5.12 | 8.43 |
+| Stroke only: 150 round-joined stars, outline built but not filled | 1.88 (1.48) | 1.87 (1.82) | 2.57 (2.01) |
+| Bench `strokes` scene: stroke, fill and paint | 5.73 (5.09) | 6.28 (5.11) | 8.58 |
 
 The stroke only variant is the upstream `strokes` scene with the fill and paint
 calls removed, built from copies of the Silk bench and of `api_bench`.
@@ -44,4 +46,5 @@ the stroke only time was 2.00 ms (27 percent slower than Silk). Vel 687 treats
 `inline` as a hint that large callers ignore, and `std.math.sqrt` is always an
 out-of-line call, so every norm in the arc subdivision was two calls. The local
 copies perform the same operations in the same order, so the output bits did not
-change. Most of the remaining gap in the full scene is the fill path.
+change. The stroke only times are level with Silk; most of the remaining gap
+in the full scene median is the fill path, and the fastest launches are equal.

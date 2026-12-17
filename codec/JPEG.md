@@ -25,15 +25,15 @@ The supported formats and limits above are the same as Silk's at the pinned revi
 
 [The comparison script](compare.py) generates the inputs with Pillow, builds [the owned-image benchmark](codec_bench.vel) with both Vel backends and a copy of Silk's `jpeg_bench.silk` extended with `png` and `srgb` modes, and requires all three to produce the same FNV-1a checksum over the RGBA bytes. Every input below decoded to identical bytes in Silk and both Vel backends. Times are median milliseconds per decode over seven launches of ten decodes after two warmups, pinned to one logical CPU. Each decode allocates its image, as Silk does.
 
-The run used Linux x86-64 on a shared 4-core VM, Silk 0.1.0-dev.119+69cd26ea5991 with `--optimization speed`, and Vel release 687-5adadacfbff2 at `-O3`. Other jobs were running on the host. A second run gave the same ordering, but absolute times for the RGB images moved by up to 2x between runs.
+The run used Linux x86-64 on a shared 4-core VM on December 17 2026 (load average about 0.5), Silk 0.1.0-dev.119+69cd26ea5991 with `--optimization speed`, and Vel release 716-c6d82654c2d9 at `-O3` from main 13190c2. Earlier runs gave the same ordering, but absolute times for the RGB images moved by up to 2x between runs on this host, so compare within a run.
 
 | Input | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
 |---|---:|---:|---:|
-| Grayscale baseline | 5.070 | 1.253 | 2.001 |
-| Grayscale progressive | 5.624 | 1.815 | 2.769 |
-| RGB baseline, 4:2:0 | 11.967 | 5.086 | 7.227 |
-| RGB progressive, 4:2:0 | 13.690 | 6.989 | 9.810 |
-| RGB baseline with an ICC profile, raw samples | 6.556 | 2.977 | 4.473 |
+| Grayscale baseline | 5.998 | 1.484 | 2.155 |
+| Grayscale progressive | 6.642 | 2.337 | 3.225 |
+| RGB baseline, 4:2:0 | 14.223 | 6.085 | 7.991 |
+| RGB progressive, 4:2:0 | 16.305 | 8.166 | 10.722 |
+| RGB baseline with an ICC profile, raw samples | 7.686 | 3.472 | 4.714 |
 
 PNG and color-managed timings from the same run are in the [PNG notes](README.md#comparison-with-silk) and [color notes](COLOR.md#comparison-with-silk). To repeat the comparison:
 

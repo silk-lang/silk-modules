@@ -49,12 +49,12 @@ Run `python3 codec/check_vectors.py ../modules` from the repository root to comp
 
 | Input (512 by 384) | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
 |---|---:|---:|---:|
-| 8-bit gray | 1.922 | 0.924 | 0.705 |
-| 8-bit RGB | 3.467 | 1.270 | 1.447 |
-| 8-bit RGBA | 4.716 | 2.617 | 3.065 |
-| 16-bit gray | 2.524 | 2.120 | 2.558 |
-| Palette | 1.794 | 0.925 | 1.376 |
-| Noisy RGB, level 9 (499 KB) | 4.357 | 2.310 | 2.828 |
-| RGBA with an iCCP chunk, raw samples | 5.352 | 3.471 | 3.845 |
+| 8-bit gray | 2.332 | 1.074 | 0.855 |
+| 8-bit RGB | 4.136 | 1.464 | 1.737 |
+| 8-bit RGBA | 5.769 | 2.996 | 3.565 |
+| 16-bit gray | 2.990 | 2.423 | 3.024 |
+| Palette | 2.126 | 1.066 | 1.490 |
+| Noisy RGB, level 9 (499 KB) | 5.109 | 2.235 | 3.352 |
+| RGBA with an iCCP chunk, raw samples | 6.815 | 4.408 | 5.071 |
 
 Before the dedicated zlib decoder, the noisy image took 6.06 ms with Vel LLVM, so the decoder was slower than Silk on high-entropy data.
