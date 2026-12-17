@@ -82,22 +82,24 @@ channels by one, tolerance 1).
 [bench.vel](tests/bench.vel) and the Silk program written by
 [silk_bench.py](tests/silk_bench.py) run the same loops on the same scenes.
 Both were pinned to one CPU with `taskset -c 2`, which also holds Lavapipe's
-workers, on a shared four-core VM. The table has medians of seven interleaved
-launches in microseconds.
+workers, on a shared four-core VM, on December 17 2026 (load average about
+0.8 to 1.1). Vel is release 716-c6d82654c2d9 from main 13190c2; Silk is
+0.1.0-dev.119. The table has medians of seven interleaved launches in
+microseconds.
 
 | Measurement | Silk LLVM speed | Vel LLVM -O3 | Vel direct -O3 | Vel LLVM / Silk |
 |---|---:|---:|---:|---:|
-| Record 300 fills, 10 layers | 461.3 | 134.6 | 298.0 | 0.29 |
-| Solids, encode and submit | 43.2 | 21.9 | 31.6 | 0.51 |
-| Solids, frame with readback | 264.4 | 262.2 | 258.8 | 0.99 |
-| Gradients, encode and submit | 12.0 | 11.7 | 11.6 | 0.98 |
-| Gradients, frame with readback | 326.4 | 324.4 | 323.1 | 0.99 |
-| Layers, encode and submit | 681.6 | 634.0 | 640.0 | 0.93 |
-| Layers, frame with readback | 5989.4 | 6130.8 | 6157.7 | 1.02 |
-| Projective images, encode and submit | 11.1 | 10.7 | 11.2 | 0.96 |
-| Projective images, frame with readback | 480.2 | 473.6 | 474.4 | 0.99 |
-| Four-filter chain, encode and submit | 151.8 | 113.3 | 133.3 | 0.75 |
-| Four-filter chain, frame with readback | 4403.0 | 4327.5 | 4343.3 | 0.98 |
+| Record 300 fills, 10 layers | 557.3 | 78.0 | 350.3 | 0.14 |
+| Solids, encode and submit | 44.4 | 42.6 | 44.5 | 0.96 |
+| Solids, frame with readback | 326.9 | 293.5 | 310.2 | 0.90 |
+| Gradients, encode and submit | 14.3 | 12.3 | 12.8 | 0.86 |
+| Gradients, frame with readback | 390.7 | 398.1 | 391.9 | 1.02 |
+| Layers, encode and submit | 806.1 | 783.5 | 699.1 | 0.97 |
+| Layers, frame with readback | 6975 | 6734 | 7343 | 0.97 |
+| Projective images, encode and submit | 13.8 | 12.4 | 13.5 | 0.90 |
+| Projective images, frame with readback | 575.3 | 544.7 | 569.3 | 0.95 |
+| Four-filter chain, encode and submit | 202.3 | 266.1 | 215.3 | 1.32 |
+| Four-filter chain, frame with readback | 5168 | 5275 | 5239 | 1.02 |
 
 "Record" clears a scene and records 200 solid fills in ten layers, 50
 gradients and 50 images of one star coverage. Both recorders produced
@@ -105,8 +107,11 @@ gradients and 50 images of one star coverage. Both recorders produced
 `SceneRenderer.render` or the filter passes up to the submit. A frame adds
 the copy to a mapped buffer, which waits for the software rasterizer. Frame
 times are therefore dominated by Lavapipe and say little about either
-language. The layers frame is 2 to 3 percent slower in Vel, within the
-spread between launches on this host.
+language. The four-filter submit is the one Vel LLVM row behind Silk, but it
+is Lavapipe noise: a second batch of nine launches gave medians of 199 (Silk),
+210 (Vel LLVM) and 189 (Vel direct), fastest launches of 166, 147 and 144,
+and solids submit at 43.2, 23.9 and 22.6. The earlier run had Vel LLVM at
+0.75 times Silk on the filter row.
 
 To repeat the measurement from the repository root:
 
