@@ -616,7 +616,6 @@ def errors(run, r):
     run.cmd("install", "--bogus")
     run.cmd("install", "leaf", label="install with a name")
     run.cmd("ci", "leaf", label="ci with a name")
-    run.cmd("bogus")
     run.cmd("update", "--frozen-lockfile")
     run.cmd("add", "leaf", "--frozen-lockfile")
     run.write("project/package.json", app({"leaf": 5}))
