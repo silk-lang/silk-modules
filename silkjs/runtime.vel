@@ -338,6 +338,18 @@ pub owned struct VM {
   pub steps: u64,
   // One-based instruction index at which the general loop resumes a tier activation.
   resumeAt: u32,
+  // Compiled code (silkjs_jit_front installs these; all zero without a JIT).
+  // jitEntries holds JIT_WORDS words per function id below jitCount: the entry
+  // address (0 not decided yet, 1 interpreted) and the deoptimizations so far.
+  // The hook counts calls, compiles and grows the table; it returns the word.
+  // jitState is a buffer of jitStateWords words a run returns or exits into.
+  pub jitHook: *fn(*u8,&mut VM,u32) -> u64,
+  pub jitContext: *u8,
+  pub jitEntries: *u64,
+  pub jitCount: usize,
+  pub jitState: *u64,
+  pub jitStateWords: usize,
+  pub jitEnv: *u8,
   pub limit: u64,
   // Optional per-realm locale services. The language hook returns 0 for
   // default casing, 1 for Turkish/Azeri and 2 for Lithuanian.
@@ -452,7 +464,8 @@ struct Provider<'a> {
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError>;
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError>;
 fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize) -> Result<Value, AllocError>;
-fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError>;
+fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value, resume: *const u64) -> Result<Value, AllocError>;
+fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError>;
 fn inheritClass(vm: &mut VM,ctor: Value,parent: Value) -> Result<Value,AllocError>;
 fn nameMethod(vm: &mut VM,fnValue: Value,key: Value,getter: bool,setter: bool) -> Result<bool,AllocError>;
 // Array descriptor flags and object kinds use separate tag spaces.
@@ -6873,6 +6886,10 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
   observeMask: u64 = 0;
   pc := f.start;
   checkAt := tierLimit(vm);
+  if (vm.resumeAt != 0) {
+    pc = vm.resumeAt - 1;
+    vm.resumeAt = 0;
+  }
   while (pc < f.end) {
     if (vm.steps >= checkAt) break;
     vm.steps++;
@@ -7611,7 +7628,8 @@ fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
     return invokeAs(vm,callee,receiver,args,argc,false,false);
   obj := &vm.objects.asSlice()[callee.id];
   if (obj.function == NO_NODE || obj.classBody.tag == .Null) return invokeAs(vm,callee,receiver,args,argc,false,false);
-  f := vm.program.functions()[obj.function];
+  fid := obj.function;
+  f := vm.program.functions()[fid];
   if ((f.flags & (ast.GENERATOR | ast.ASYNC | ASYNC_BODY | READS_NEW_TARGET | WAITING | DEBUG_FRAME | ast.CONSTRUCTOR | img.NAMED)) != 0 ||
       f.classInitializer || f.start == f.end) return invokeAs(vm,callee,receiver,args,argc,false,false);
   parent := obj.base;
@@ -7626,25 +7644,68 @@ fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   vm.depth++;
   oldHome := vm.home;
   vm.home = home.value();
-  result := leanFrame(vm,&f,parent,receiver,args,argc,callee);
+  result := vm.jitHook != nullptr ? jitCall(vm,&f,fid,parent,receiver,args,argc,callee) :
+    leanFrame(vm,&f,parent,receiver,args,argc,callee,nullptr);
   vm.home = oldHome;
   vm.depth--;
   return result;
 }
 
-fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError> {
+pub const JIT_WORDS: usize = 2;
+// More deoptimizations than this send a function back to the interpreter.
+const JIT_DEOPT_LIMIT: u64 = 16;
+
+// Runs compiled code for f when there is any, else the interpreter. A run
+// that leaves early (a failed guard or a poll) resumes the interpreter on a
+// frame rebuilt from the state the code wrote.
+fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError> {
+  word: u64 = 0;
+  if (@cast<usize>(fid) < vm.jitCount) word = unsafe { *(vm.jitEntries + @cast<usize>(fid) * JIT_WORDS) };
+  if (word == 0) {
+    hook := vm.jitHook;
+    word = hook(vm.jitContext, vm, fid);
+  }
+  if (word <= 1 || argc < @cast<usize>(f.params) || vm.steps >= vm.limit)
+    return leanFrame(vm,f,parent,receiver,args,argc,callee,nullptr);
+  budget := vm.limit - vm.steps;
+  counter: i32 = budget > 1073741824 ? 1073741824 : @cast<i32>(budget);
+  start := counter;
+  stress: i32 = 0;
+  state := vm.jitState;
+  code := unsafe { @cast<*fn(*const Value, *u64, *i32, *i32, *u8, *u8) -> u32>(@cast<usize>(word)) };
+  cells := unsafe { vm.stack.asSlice().ptr + args };
+  exit := code(cells, state, &mut counter, &mut stress, vm.jitEnv, nullptr);
+  vm.steps += @cast<u64>(start - counter);
+  if (exit == 0) return .Ok(unsafe { *@cast<*const Value>(state) });
+  deopts := unsafe { vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 1 };
+  unsafe {
+    *deopts = *deopts + 1;
+    if (*deopts > JIT_DEOPT_LIMIT) *(deopts - 1) = 1;
+  }
+  return leanFrame(vm,f,parent,receiver,args,argc,callee,state);
+}
+
+fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value, resume: *const u64) -> Result<Value, AllocError> {
   height := vm.stack.len();
   base := vm.locals.len();
   frame := vm.frames.len();
   data: Frame = { parent, base, receiver, args, argc, false, false, callee.id+1, 0, f.slots };
   if (!f.transient) try vm.frames.push(data);
-  if (f.directArgs && f.params <= f.slots) {
+  if (resume != nullptr) {
+    // The state of an exit: pc, operand stack depth, then the locals and
+    // the operand stack as Values, 16 bytes each from word 2.
+    cells := unsafe { @cast<*const Value>(resume + 2) };
+    depth := unsafe { @cast<usize>(*(resume + 1) & 0xffffffffu64) };
+    for (i: usize = 0; i < @cast<usize>(f.slots); i++) try vm.locals.push(unsafe { *(cells + i) });
+    for (i: usize = 0; i < depth; i++) try vm.stack.push(unsafe { *(cells + @cast<usize>(f.slots) + i) });
+    vm.resumeAt = unsafe { @cast<u32>(*resume) } + 1;
+  } else if (f.directArgs && f.params <= f.slots) {
     present := argc < f.params ? argc : @cast<usize>(f.params);
     if (present != 0) try vm.locals.pushSlice(vm.stack.asSlice()[args..args+present]);
     if (present != f.params) try vm.locals.pushRepeated(undefined(),f.params-present);
     if (f.slots != f.params) try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots-f.params);
   } else try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots);
-  if (f.selfSlot != NO_NODE && (!f.directArgs || f.selfSlot >= f.params))
+  if (resume == nullptr && f.selfSlot != NO_NODE && (!f.directArgs || f.selfSlot >= f.params))
     vm.locals.asMutSlice()[base+f.selfSlot] = callee;
   // execute()
   vm.callNames[vm.depth-1] = f.name;
