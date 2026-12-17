@@ -1,0 +1,1252 @@
+import std.mem.allocator { AllocRef }
+import errors { LayoutError, Unit }
+import list { List }
+import support { Box }
+import style { Overflow, ScrollbarWidth }
+// target module layout_pass: 1108 upstream lines from layout_pass.silk
+// imports (target modules, in dependency order):
+import breaks { BreakKinds, ForcedBreaks, PageSide }
+import geometry_base { Layout, OptionalSize, Point, Rect, ResolvedEdges, ScrollbarMetrics, Size, max, sameEdges }
+import exclusions { ExclusionArea }
+import text { TextToken }
+import tree_base { LayoutStats, NO_NODE }
+import fragmentation {
+  FragmentAncestor, FragmentInput, Fragmentainer, Fragmentainers, FragmentationError, ResumeCheckpoint, ResumeStore, StaticAnchor
+}
+import context { Input, ResolvedBox, overflowForAxis, scrollbarGutter }
+import fragments { Fragment, FragmentArena, FragmentKind, LineText }
+import bfc { FloatBox }
+import block_base { BlockScratch }
+import geometry { LayoutCore, LayoutStore }
+import source { LayoutSource }
+import box_tree { BoxNode, BoxTree }
+import grid_geometry { GridGeometryStore }
+import inline_prepared { KeptText, PreparedCore, PreparedInline }
+import inline_layout_base { InlineScratch }
+import flex_base { FlexScratch }
+import layout_cache {
+  BoxFacts, BoxWrites, FinalRange, FinalResult, Placement, REUSE_LEVEL, Snapshot
+}
+import layout_cache_types { LayoutCache }
+import num { USIZE_MAX }
+import std.mem.ops { replace }
+import support { sliceView }
+pub import layout_cache { CacheKind, REUSE_INDEPENDENT, REUSE_IN_FLOW }
+// from layout_pass.silk:31
+// pub for the public generics that use it (V0029); private upstream.
+pub struct ScrollbarSelection { horizontal: bool, vertical: bool };
+
+// from layout_pass.silk:32
+// from layout_pass.silk:33
+// pub for the public generics that use it (V0029); private upstream.
+pub struct LineLimit { frame: usize, count: usize };
+
+// from layout_pass.silk:34
+// from layout_pass.silk:35
+// pub for the public generics that use it (V0029); private upstream.
+pub struct FrameScrollbarSelection { frame: usize, horizontal: bool, vertical: bool };
+
+// from layout_pass.silk:36
+// from layout_pass.silk:37
+// pub for the public generics that use it (V0029); private upstream.
+pub struct ScrollbarSnapshot {
+  id: usize, frame: usize, fragment: usize,
+  metrics: ScrollbarMetrics, gutter: ResolvedEdges,
+};
+
+// from layout_pass.silk:41
+// from layout_pass.silk:42
+// pub: the public generics call it, and their instantiation in another module
+// needs it (compiler-bugs/generic_private_method); private upstream.
+pub fn frameSelectionIndex(entries: &[FrameScrollbarSelection], frame: usize) -> usize {
+  start: usize = 0;
+  end := entries.len;
+  while (start < end) {
+    middle := start + (end - start) / 2;
+    if (entries[middle].frame < frame) { start = middle + 1; } else { end = middle; }
+  }
+  return start;
+}
+
+// from layout_pass.silk:51
+// What a pass borrows that is not its output, owned in one place for passes
+// that keep none of it.
+pub struct PassState { pub cache: LayoutCache, pub previous: Snapshot, pub writes: BoxWrites, pub facts: BoxFacts };
+
+// from layout_pass.silk:54
+impl PassState {
+  pub fn make() -> PassState {
+    return PassState {
+      .cache = LayoutCache.make(), .previous = Snapshot.make(), .writes = BoxWrites.make(), .facts = BoxFacts.make()
+    };
+  }
+}
+
+// from layout_pass.silk:57
+pub struct FullBoxGeometry {
+  pub parent: OptionalSize, pub known: OptionalSize, pub content: OptionalSize,
+  pub minimum: Size,
+  pub gridContext: usize,
+};
+
+// from layout_pass.silk:62
+// from layout_pass.silk:63
+pub struct PassCheckpoint {
+  fragments: usize, texts: usize, resume: ResumeCheckpoint,
+  frame: usize, parentFragment: usize,
+  roots: usize, fullBoxes: usize, fullIndices: usize,
+  scrollbars: usize, gridGeometry: usize,
+};
+
+// from layout_pass.silk:69
+// from layout_pass.silk:70
+// Size-only results go to `cache`; compute lends it the LayoutTree's cache so
+// clean entries survive between computes (see LayoutCache).
+// The most prepared paragraphs one compute holds at a time (see putPrepared).
+const PREPARED_HELD: usize = 384;
+// from layout_pass.silk:74
+// Where a box's prepared paragraph is in LayoutPass.heldPrepared, valid in the
+// compute whose generation it carries.
+pub struct PreparedSlot { pub generation: usize, pub index: usize };
+
+// from layout_pass.silk:77
+// from layout_pass.silk:79
+// The most prepared paragraphs the cache keeps between computes (see keepTexts).
+const KEPT_PARAGRAPHS: usize = 256;
+// from layout_pass.silk:82
+pub struct LayoutPass<'a, 'source> {
+  pub boxes: &'a mut [Layout],
+  pub fragments: &'a mut FragmentArena,
+  pub fragmentParent: usize,
+  pub frame: usize,
+  pub resumes: ResumeStore,
+  pub frames: Fragmentainers<'a>,
+  pub frameRoots: List<usize>,
+  pub frameOffsets: List<f32>,
+  fullBoxes: List<FullBoxGeometry>,
+  fullIndices: List<usize>,
+  // The paragraphs this compute holds (at most PREPARED_HELD + 1), the box
+  // of each, and where each box's is: a slot per box, kept between computes
+  // (see LayoutTree.preparedSlots) and valid only when it carries this
+  // compute's generation, so that no compute rebuilds a list as long as the
+  // tree to find a few hundred paragraphs.
+  heldPrepared: List<PreparedInline<'source>>, heldIds: List<usize>,
+  pub preparedSlots: List<PreparedSlot>, pub preparedGeneration: usize,
+  // The boxes whose paragraphs `heldPrepared` holds, oldest first from
+  // `preparedHead` (a box taken out and put back is listed again), how many
+  // it holds, and the cores of those let go (see putPrepared).
+  preparedOrder: List<usize>, preparedHead: usize, preparedHeld: usize,
+  pub spareCores: List<Box<PreparedCore>>,
+  // A paragraph's tokens before normalization, one paragraph at a time.
+  pub rawTokens: List<TextToken<'source>>,
+  pub normalTokens: List<TextToken<'source>>,
+  // The normalized tokens and origins shapePlain made for box `plainTokensFor`, for its
+  // layoutText to take instead of normalizing the same text again.
+  pub plainTokens: List<TextToken<'source>>, pub plainOrigins: List<usize>, pub plainTokensFor: usize,
+  lineLimits: List<LineLimit>,
+  pub cache: &'a mut LayoutCache,
+  // The previous compute's normal-flow result, and which boxes head subtrees
+  // that may be copied (see reuseFinal).
+  pub previous: &'a mut Snapshot,
+  // The box facts compute keeps: which boxes head reusable subtrees
+  // (reusable, see reuseFinal), whose subtree never reads the initial
+  // containing block or the scrollport limits (viewportFree, see
+  // Incremental.markSubtrees), the visit order, each box's parent (see
+  // BoxWrites.below), its cache key shape and its ITEM_* flags.
+  pub facts: &'a BoxFacts,
+  // Floats beside the in-flow box being reused or recorded (see layoutInFlow).
+  pub floatContext: List<FloatBox>,
+  // Which boxes are out of flow, filled from visits by positionTree so
+  // treeOverflow need not read every box's style.
+  // One bit per box.
+  // The box fragments published with scrollable overflow outside their
+  // border box, possibly repeated or since rolled back (see treeOverflow).
+  pub overflowEscapes: List<usize>,
+  pub overflowMarks: List<u64>,
+  pub overflowRuns: usize,
+  pub relativeOffsets: List<Point>,
+  // The containing block whose children input absoluteInput and used box
+  // absoluteBox hold, and its padding rectangle absoluteRect, while
+  // positionTree places its absolutely positioned boxes.
+  pub absoluteInputOwner: usize, pub absoluteLeafInput: bool, pub absoluteOrigin: Point, pub absoluteInput: Input, pub absoluteBox: ResolvedBox, pub absoluteRect: Rect,
+  // Its non-fixed limits, and the scrollport of absoluteScrollParent's nearest
+  // scroll container (absoluteScrolled when there is one).
+  pub absoluteLimits: ResolvedEdges, pub absoluteLimitsSet: bool,
+  pub absoluteScrollParent: usize, pub absoluteScrolled: bool, pub absoluteScrollport: Size,
+  // Set when `boxes` holds the previous compute's layouts of the same boxes,
+  // which reused subtrees keep: the first write of a box saves its previous
+  // layout in `writes` (see touch).
+  pub inPlace: bool, pub writes: &'a mut BoxWrites,
+  // Whether this compute can reuse kept results, which need the writes
+  // tracked below (see restoreBoxes); a compute after the cache was
+  // cleared cannot.
+  pub tracking: bool,
+  // Leaves sticky boxes at their normal position: the embedder offsets them as it scrolls.
+  pub deferSticky: bool,
+  anchors: List<StaticAnchor>,
+  selections: List<ScrollbarSelection>,
+  sharedSelectionsPtr: Option<*const ScrollbarSelection>,
+  sharedSelectionsLen: usize,
+  frameSelections: List<List<FrameScrollbarSelection>>,
+  scrollbarSnapshots: List<ScrollbarSnapshot>,
+  pub hasAutoScrollbars: bool, pub needsRelayout: bool,
+  // The exclusion areas this pass lays out with, those positioning found, and how
+  // often the compute laid out again for them (see exclusions.silk).
+  pub exclusions: List<ExclusionArea>, pub foundExclusions: List<ExclusionArea>, pub exclusionPasses: usize,
+  // Whether an auto scrollbar of this compute takes room when it shows: one
+  // that overlays the content changes no geometry by showing or not.
+  pub gutterScrollbars: bool,
+  pub stats: LayoutStats,
+  // Spare item and line lists for flex passes, reused instead of allocated per pass.
+  pub flexScratch: List<FlexScratch>,
+  pub inlineScratch: List<InlineScratch>,
+  // emitTextLine's scratch: the runs of the line being emitted, the item each
+  // came from and its layout bounds.
+  pub lineRuns: List<LineText>, pub lineBounds: List<Rect>,
+  pub blockScratch: List<BlockScratch>,
+  // Per box, where its table placed it in its parent and the digest of what it
+  // placed inside it (table.silk), written before the table lays out its parts.
+  pub tableSlots: List<Rect>, pub tablePlans: List<u64>,
+  // A table cell split across fragmentainers takes this from its table (active only then).
+  pub tableSplits: List<FragmentInput>,
+};
+
+// from layout_pass.silk:178
+impl<'a, 'source> LayoutPass<'a, 'source> {
+  pub fn make<S: LayoutSource>(alloc: AllocRef, boxes: &'a mut [Layout], fragments: &'a mut FragmentArena, source: &'source S, state: &'a mut PassState) -> Result<LayoutPass<'a, 'source>, LayoutError> {
+    return .Ok(try LayoutPass.over(alloc, boxes, fragments, source, &mut state.cache, &mut state.previous, &mut state.writes, &state.facts));
+  }
+  // A pass over state that outlives it: compute lends the LayoutTree's own
+  // and its box facts, so none of it moves.
+  pub fn over<S: LayoutSource>(alloc: AllocRef, boxes: &'a mut [Layout], fragments: &'a mut FragmentArena, source: &'source S, cache: &'a mut LayoutCache, previous: &'a mut Snapshot, writes: &'a mut BoxWrites, facts: &'a BoxFacts) -> Result<LayoutPass<'a, 'source>, LayoutError> {
+    // The paragraph cache may borrow text from these source nodes.
+    _ := source;
+    return .Ok(LayoutPass {
+      .boxes = boxes, .fragments = fragments, .fragmentParent = NO_NODE, .frame = NO_NODE, .resumes = ResumeStore.make(), .frames = Fragmentainers.empty(), .frameRoots = List<usize>.make(), .frameOffsets = List<f32>.make(), .fullBoxes = List<FullBoxGeometry>.make(), .fullIndices = List<usize>.make(), .heldPrepared = List<PreparedInline<'source>>.make(), .heldIds = List<usize>.make(), .preparedSlots = List<PreparedSlot>.make(), .preparedGeneration = 1, .preparedOrder = List<usize>.make(), .preparedHead = 0, .preparedHeld = 0, .spareCores = List<Box<PreparedCore>>.make(), .rawTokens = List<TextToken<'source>>.make(), .normalTokens = List<TextToken<'source>>.make(), .plainTokens = List<TextToken<'source>>.make(), .plainOrigins = List<usize>.make(), .plainTokensFor = NO_NODE, .lineLimits = List<LineLimit>.make(), .cache = cache, .previous = previous, .facts = facts, .floatContext = List<FloatBox>.make(), .overflowEscapes = List<usize>.make(), .overflowMarks = List<u64>.make(), .overflowRuns = 0, .relativeOffsets = List<Point>.make(), .absoluteInputOwner = NO_NODE, .absoluteLeafInput = false, .absoluteOrigin = Point { .x = 0.0f, .y = 0.0f }, .absoluteInput = Input.make(OptionalSize.definite(0.0f, 0.0f)), .absoluteBox = ResolvedBox {
+        .padding = ResolvedEdges.zero(), .border = ResolvedEdges.zero(), .margin = ResolvedEdges.zero(), .inset = ResolvedEdges.zero(), .gutter = ResolvedEdges.zero(), .scrollbarMetrics = ScrollbarMetrics.zero(), .min = Size.zero(), .max = Size.zero(), .size = OptionalSize.none()
+      }, .absoluteRect = Rect { .x = 0.0f, .y = 0.0f, .width = 0.0f, .height = 0.0f }, .absoluteLimits = ResolvedEdges.zero(), .absoluteLimitsSet = false, .absoluteScrollParent = NO_NODE, .absoluteScrolled = false, .absoluteScrollport = Size.zero(), .inPlace = false, .writes = writes, .tracking = true, .deferSticky = false, .anchors = List<StaticAnchor>.make(), .selections = List<ScrollbarSelection>.make(), .sharedSelectionsPtr = .None, .sharedSelectionsLen = 0, .frameSelections = List<List<FrameScrollbarSelection>>.make(), .scrollbarSnapshots = List<ScrollbarSnapshot>.make(), .hasAutoScrollbars = false, .gutterScrollbars = false, .needsRelayout = false, .exclusions = List<ExclusionArea>.make(), .foundExclusions = List<ExclusionArea>.make(), .exclusionPasses = 0, .stats = LayoutStats.zero(), .flexScratch = List<FlexScratch>.make(), .inlineScratch = List<InlineScratch>.make(), .blockScratch = List<BlockScratch>.make(), .tableSlots = List<Rect>.make(), .lineRuns = List<LineText>.make(), .lineBounds = List<Rect>.make(), .tablePlans = List<u64>.make(), .tableSplits = List<FragmentInput>.make()
+    });
+  }
+  // Fragmentation state for the column flows of a continuous pass.
+  pub fn beginColumns(self: &mut Self, alloc: AllocRef) -> Result<Unit, LayoutError> {
+    if (self.frame == NO_NODE && self.resumes.length() < self.boxes.len) { try self.resumes.prepare(alloc, self.boxes.len); }
+    return .Ok({});
+  }
+  pub fn beginFrame(self: &mut Self, alloc: AllocRef, frame: usize) -> Result<Unit, LayoutError> {
+    if (self.frame == NO_NODE) { try self.resumes.prepare(alloc, self.boxes.len); }
+    self.frame = frame;
+    return .Ok({});
+  }
+  pub fn ensureInlinePrepared(self: &mut Self, alloc: AllocRef) -> Result<Unit, LayoutError> {
+    if (self.preparedSlots.length() >= self.boxes.len) { return .Ok({}); }
+    have := self.preparedSlots.length();
+    want := self.boxes.len;
+    try self.preparedSlots.reserve(alloc, want - have);
+    while (self.preparedSlots.length() < want) {
+      try self.preparedSlots.append(alloc, PreparedSlot { .generation = 0, .index = 0 });
+    }
+    return .Ok({});
+  }
+  // Takes box `id`'s held paragraph out of `heldPrepared`; the last one held
+  // moves into its place.
+  fn removeHeld(self: &mut Self, id: usize) -> Option<PreparedInline<'source>> {
+    if (id >= self.preparedSlots.length()) { return .None; }
+    slot := self.preparedSlots.get(id);
+    if (slot.generation != self.preparedGeneration) { return .None; }
+    self.preparedSlots.set(id, PreparedSlot { .generation = 0, .index = 0 });
+    index := slot.index;
+    lastId := self.heldIds.get(self.heldIds.length() - 1);
+    _ := self.heldIds.pop();
+    // Silk pops `last`, returns it when `index` was the last slot, and else
+    // replaces the slot with it; popReplace does both in one call
+    // (compiler-bugs/pop_keeps_lifetime_receiver_borrowed).
+    lastIndex := self.heldPrepared.length() - 1;
+    taken := match self.heldPrepared.popReplace(index) {
+      .Some(value) => value,
+      .None => { return .None; },
+    };
+    if (index == lastIndex) { return .Some(taken); }
+    self.heldIds.set(index, lastId);
+    self.preparedSlots.set(lastId, PreparedSlot { .generation = self.preparedGeneration, .index = index });
+    return .Some(taken);
+  }
+  pub fn ensureFrameRoot(self: &mut Self, alloc: AllocRef, index: usize) -> Result<usize, LayoutError> {
+    while (self.frameRoots.length() <= index) {
+      current := self.frameRoots.length();
+      frame := try self.requiredFrame(current);
+      offset: f32 = 0.0f;
+      if (current != 0) {
+        previous := try self.requiredFrame(current - 1);
+        offset = self.frameOffsets.get(current - 1) + previous.blockExtent;
+      }
+      try self.frameOffsets.append(alloc, offset);
+      fragment := Fragment.make(0, NO_NODE, FragmentKind.Box);
+      fragment.fragmentainer = current;
+      fragment.location = Point { .x = frame.rect.x, .y = frame.rect.y };
+      fragment.size.width = frame.rect.width;
+      fragment.size.height = frame.rect.height;
+      fragment.contentRect = Rect { .x = 0.0f, .y = 0.0f, .width = frame.rect.width, .height = frame.rect.height };
+      fragment.paddingRect = fragment.contentRect;
+      fragment.layoutBounds = fragment.contentRect;
+      fragment.scrollableOverflow = fragment.contentRect;
+      fragment.decorationEdges = 0;
+      fragment.nonpainting = true;
+      emitted := try self.fragments.append(alloc, fragment);
+      try self.frameRoots.append(alloc, emitted.index);
+    }
+    return .Ok(self.frameRoots.get(index));
+  }
+  pub fn fullBox(self: &Self, id: usize) -> Option<FullBoxGeometry> {
+    if (self.frame == NO_NODE) { return .None; }
+    index := self.resumes.get(id).fullGeometry;
+    if (index == NO_NODE) { return .None; }
+    return .Some(self.fullBoxes.get(index));
+  }
+  pub fn fragmentFullBox(self: &Self, fragment: usize) -> Option<FullBoxGeometry> {
+    if (fragment >= self.fullIndices.length()) { return .None; }
+    index := self.fullIndices.get(fragment);
+    if (index == NO_NODE) { return .None; }
+    return .Some(self.fullBoxes.get(index));
+  }
+  pub fn rememberFullBox(self: &mut Self, alloc: AllocRef, id: usize, geometry: FullBoxGeometry) -> Result<Unit, LayoutError> {
+    fragment := self.publication(id);
+    if (fragment != NO_NODE) { try self.rememberFragmentBox(alloc, id, fragment, geometry); }
+    return .Ok({});
+  }
+  pub fn rememberFragmentBox(self: &mut Self, alloc: AllocRef, id: usize, fragment: usize, geometry: FullBoxGeometry) -> Result<Unit, LayoutError> {
+    while (self.fullIndices.length() <= fragment) { try self.fullIndices.append(alloc, NO_NODE); }
+    if (self.fullIndices.get(fragment) != NO_NODE) { return .Ok({}); }
+    index := self.fullBoxes.length();
+    try self.fullBoxes.append(alloc, geometry);
+    self.fullIndices.set(fragment, index);
+    state := self.resumes.get(id);
+    if (state.fullGeometry == NO_NODE) {
+      state.fullGeometry = index;
+      try self.resumes.set(alloc, id, state);
+    }
+    return .Ok({});
+  }
+  pub fn requiredFrame(self: &Self, index: usize) -> Result<Fragmentainer, LayoutError> {
+    return match self.frames.get(index) {
+      .Some(value) => .Ok(value),
+      .None => .Err(LayoutError.Fragmentation(FragmentationError {
+        .frame = index, .message = "Fragmentainer geometry exhausted before all flows completed"
+      })),
+    };
+  }
+  pub fn nextFrame(self: &Self, requested: ForcedBreaks) -> Result<usize, LayoutError> {
+    forced := requested.active(self.frames.activeKinds());
+    target := self.frames.depth();
+    if (forced.all) { target = 0; }
+    else {
+      seen := BreakKinds.none();
+      depth := self.frames.depth() + 1;
+      while (depth > 0) {
+        depth = depth - 1;
+        kind := self.frames.contextKind(depth);
+        if (forced.kinds.contains(kind) && !seen.contains(kind)) {
+          target = depth;
+          seen.add(kind);
+        }
+      }
+    }
+    current := match self.frames.ancestor(self.frame, target) {
+      .Some(value) => value,
+      .None => {
+        return .Err(LayoutError.Fragmentation(FragmentationError { .frame = self.frame, .message = "Missing current fragment ancestry" }));
+      },
+    };
+    index := self.frame + 1;
+    while (true) {
+      next := try self.requiredFrame(index);
+      ancestor := match self.frames.ancestor(index, target) {
+        .Some(value) => value,
+        .None => {
+          return .Err(LayoutError.Fragmentation(FragmentationError { .frame = index, .message = "Fragment ancestry exhausted before requested break" }));
+        },
+      };
+      if (ancestor.index != current.index
+        && (!forced.kinds.page || forced.side == PageSide.Any || next.side == forced.side)) { return .Ok(index); }
+      if (index == USIZE_MAX) {
+        return .Err(LayoutError.Fragmentation(FragmentationError { .frame = index, .message = "Fragment index exhausted" }));
+      }
+      index = index + 1;
+    }
+  }
+  pub fn defer(self: &mut Self, alloc: AllocRef, id: usize, forced: ForcedBreaks) -> Result<Unit, LayoutError> {
+    state := self.resumes.get(id);
+    state.notBeforeFrame = try self.nextFrame(forced);
+    state.requested = forced;
+    state.beforeHandled = true;
+    try self.resumes.set(alloc, id, state);
+    return .Ok({});
+  }
+  pub fn lineLimit(self: &Self, id: usize) -> usize {
+    if (self.lineLimits.length() == 0) { return NO_NODE; }
+    limit := self.lineLimits.get(id);
+    if (limit.frame != self.frame) { return NO_NODE; }
+    return limit.count;
+  }
+  // Backtracking constraints survive restoring speculative layout state.
+  // They address only their actual frame, never the widow lookahead frame.
+  pub fn limitLines(self: &mut Self, alloc: AllocRef, id: usize, count: usize) -> Result<Unit, LayoutError> {
+    if (self.lineLimits.length() == 0) {
+      try self.lineLimits.reserveExact(alloc, self.boxes.len);
+      index: usize = 0;
+      while (index < self.boxes.len) {
+        try self.lineLimits.append(alloc, LineLimit { .frame = NO_NODE, .count = NO_NODE });
+        index = index + 1;
+      }
+    }
+    self.lineLimits.set(id, LineLimit { .frame = self.frame, .count = count });
+    return .Ok({});
+  }
+  pub fn enqueuePending(self: &mut Self, alloc: AllocRef, owner: usize, child: usize) -> Result<Unit, LayoutError> {
+    item := self.resumes.get(child);
+    if (item.pendingOwner == owner) { return .Ok({}); }
+    parent := self.resumes.get(owner);
+    if (parent.pendingLast != NO_NODE) {
+      previous := self.resumes.get(parent.pendingLast);
+      previous.nextPending = child;
+      try self.resumes.set(alloc, parent.pendingLast, previous);
+    } else { parent.pendingFirst = child; }
+    parent.pendingLast = child;
+    item.pendingOwner = owner;
+    item.nextPending = NO_NODE;
+    try self.resumes.set(alloc, child, item);
+    try self.resumes.set(alloc, owner, parent);
+    return .Ok({});
+  }
+  pub fn popPending(self: &mut Self, alloc: AllocRef, owner: usize) -> Result<usize, LayoutError> {
+    parent := self.resumes.get(owner);
+    child := parent.pendingFirst;
+    if (child == NO_NODE) { return .Ok(NO_NODE); }
+    item := self.resumes.get(child);
+    parent.pendingFirst = item.nextPending;
+    if (parent.pendingFirst == NO_NODE) { parent.pendingLast = NO_NODE; }
+    item.nextPending = NO_NODE;
+    item.pendingOwner = NO_NODE;
+    try self.resumes.set(alloc, child, item);
+    try self.resumes.set(alloc, owner, parent);
+    return .Ok(child);
+  }
+  pub fn fragment(self: &Self, id: usize, source: usize, kind: FragmentKind) -> Fragment {
+    result := Fragment.make(id, source, kind);
+    if (self.frame != NO_NODE) { result.fragmentainer = self.frame; }
+    return result;
+  }
+  pub fn beginPublication(self: &mut Self, alloc: AllocRef, id: usize, fragment: usize, emissionStart: usize) -> Result<Unit, LayoutError> {
+    state := self.resumes.get(id);
+    state.fragmentainer = self.frame;
+    state.fragment = fragment;
+    state.emissionStart = emissionStart;
+    try self.resumes.set(alloc, id, state);
+    return .Ok({});
+  }
+  pub fn firstLine(self: &mut Self, alloc: AllocRef, id: usize, fragment: usize) -> Result<Unit, LayoutError> {
+    if (self.resumes.publication(id, self.frame) != NO_NODE) { return .Ok({}); }
+    state := self.resumes.get(id);
+    state.fragment = fragment;
+    try self.resumes.set(alloc, id, state);
+    return .Ok({});
+  }
+  pub fn publication(self: &Self, id: usize) -> usize {
+    if (self.frame == NO_NODE) { return self.fragments.first(id); }
+    return self.resumes.publication(id, self.frame);
+  }
+  // Normal-flow fitting checkpoints cover append publication, source anchors,
+  // content cursors, final grid geometry and scalar measurement scratch. Positioning follows fitting.
+  pub fn checkpoint(self: &mut Self) -> PassCheckpoint {
+    return PassCheckpoint {
+      .fragments = self.fragments.checkpoint(), .texts = self.fragments.textCheckpoint(), .resume = self.resumes.checkpoint(), .frame = self.frame, .parentFragment = self.fragmentParent, .roots = self.frameRoots.length(), .fullBoxes = self.fullBoxes.length(), .fullIndices = self.fullIndices.length(), .scrollbars = self.scrollbarSnapshots.length(), .gridGeometry = self.cache.gridGeometry.checkpoint()
+    };
+  }
+  pub fn restoreCheckpoint(self: &mut Self, alloc: AllocRef, checkpoint: PassCheckpoint) -> Result<Unit, LayoutError> {
+    try self.fragments.rollback(alloc, checkpoint.fragments);
+    self.fragments.rollbackTexts(checkpoint.texts);
+    self.resumes.restore(checkpoint.resume, &mut self.boxes);
+    self.cache.gridGeometry.restore(checkpoint.gridGeometry);
+    self.frameRoots.truncate(checkpoint.roots);
+    self.frameOffsets.truncate(checkpoint.roots);
+    self.fullIndices.truncate(checkpoint.fullIndices);
+    self.fullBoxes.truncate(checkpoint.fullBoxes);
+    self.scrollbarSnapshots.truncate(checkpoint.scrollbars);
+    self.frame = checkpoint.frame;
+    self.fragmentParent = checkpoint.parentFragment;
+    return .Ok({});
+  }
+  pub fn closeCheckpoint(self: &mut Self, checkpoint: PassCheckpoint) { self.resumes.close(checkpoint.resume); }
+  pub fn replaceCheckpoint(self: &Self, previous: PassCheckpoint, replacement: PassCheckpoint) -> PassCheckpoint {
+    result := replacement;
+    result.resume = replacement.resume.replacing(previous.resume);
+    return result;
+  }
+  [[gnu::always_inline]]
+  pub fn preserveLayout(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    if (self.frame != NO_NODE) { try self.preserveFrameLayout(alloc, id); }
+    return .Ok({});
+  }
+  fn preserveFrameLayout(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    if (self.resumes.needsLayoutSnapshot(id)) {
+      try self.resumes.rememberLayout(alloc, id, self.boxes[id]);
+    }
+    return .Ok({});
+  }
+  // Intrinsic probes update scalar sizing state only. Fragment geometry belongs
+  // to accepted full-layout passes, not to cached or speculative measurements.
+  // Marks a box's ancestors as having a descendant written or laid out again.
+  [[gnu::always_inline]]
+  fn markAncestors(self: &mut Self, id: usize) {
+    if (id >= self.facts.parents.length() || id >= self.writes.marks.length()) { return; }
+    box := self.facts.parents.get(id);
+    while (box != NO_NODE && self.writes.marks.asSlice()[box].below != self.writes.generation) {
+      self.writes.markBelow(box);
+      box = self.facts.parents.get(box);
+    }
+  }
+  // A box and its subtree are laid out again, emitting fragments: it loses
+  // its kept range until it records one.
+  pub fn relayout(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    try self.cache.beginLayout(alloc, id);
+    if (self.inPlace && self.tracking && id < self.writes.marks.length() && self.writes.marks.asSlice()[id].relaid != self.writes.generation) {
+      self.writes.markRelaid(id);
+      self.markAncestors(id);
+    }
+    try self.touch(alloc, id);
+    return .Ok({});
+  }
+  // A box's layout is written: in an in-place compute its previous layout is
+  // saved before its first write.
+  [[gnu::always_inline]]
+  pub fn touch(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    if (self.inPlace) { try self.touchTracked(alloc, id); }
+    return .Ok({});
+  }
+  fn touchTracked(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    if (self.tracking && id < self.writes.marks.length() && self.writes.marks.asSlice()[id].written != self.writes.generation) {
+      self.writes.markWritten(id);
+      self.markAncestors(id);
+    }
+    if (self.writes.marks.asSlice()[id].stamp == self.writes.generation) {
+      if (self.writes.marks.asSlice()[id].partial == self.writes.generation) { try self.savePlaced(alloc, id); }
+      return .Ok({});
+    }
+    try self.writes.saved.append(alloc, &self.boxes[id]);
+    self.writes.markSaved(id);
+    return .Ok({});
+  }
+  // touch for a write of only the box's placement (see Placement): an
+  // in-place compute saves just that.
+  [[gnu::always_inline]]
+  fn touchPlacement(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    if (self.inPlace) { try self.touchPlacementTracked(alloc, id); }
+    return .Ok({});
+  }
+  fn touchPlacementTracked(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    if (self.tracking && id < self.writes.marks.length() && self.writes.marks.asSlice()[id].written != self.writes.generation) {
+      self.writes.markWritten(id);
+      self.markAncestors(id);
+    }
+    if (self.writes.marks.asSlice()[id].stamp == self.writes.generation) { return .Ok({}); }
+    try self.writes.placed.append(alloc, Placement.of(&self.boxes[id]));
+    self.writes.markPlaced(id);
+    return .Ok({});
+  }
+  // A box saved by placement is about to be written whole: saves its whole
+  // previous layout.
+  fn savePlaced(self: &mut Self, alloc: AllocRef, id: usize) -> Result<Unit, LayoutError> {
+    previous := self.boxes[id];
+    self.writes.placed.asSlice()[@cast<usize>(self.writes.marks.asSlice()[id].slot)].restore(&mut previous);
+    try self.writes.saved.append(alloc, &previous);
+    self.writes.markSaved(id);
+    return .Ok({});
+  }
+  // Puts back a rewritten box's previous layout, or, for `top`, its location.
+  // pub: the public generics call it, and their instantiation in another module
+  // needs it (compiler-bugs/generic_private_method); private upstream.
+  pub fn restoreSaved(self: &mut Self, id: usize, top: bool) {
+    slot := @cast<usize>(self.writes.marks.asSlice()[id].slot);
+    if (self.writes.marks.asSlice()[id].partial == self.writes.generation) {
+      placed := self.writes.placed.asSlice()[slot];
+      if (top) { self.boxes[id].location = placed.location; } else { placed.restore(&mut self.boxes[id]); }
+      return;
+    }
+    saved := self.writes.saved.get(slot);
+    if (top) { self.boxes[id].location = saved.location; } else { self.boxes[id] = saved; }
+  }
+  // Moves the lines of an inline formatting box by `delta`, from its fragment
+  // `first` on: its line fragments, and the line boxes its text fragments
+  // carry for the lines that have no fragment (see FragmentArena.shiftLines).
+  fn shiftLines(self: &mut Self, alloc: AllocRef, first: usize, delta: Point) -> Result<Unit, LayoutError> {
+    current := first;
+    while (current != NO_NODE) {
+      if (self.fragments.values.asSlice()[current].kind == FragmentKind.Line) {
+        try self.fragments.edit(alloc, current);
+        fragments := self.fragments.values.asMutSlice();
+        fragments[current].location.x = fragments[current].location.x + delta.x;
+        fragments[current].location.y = fragments[current].location.y + delta.y;
+      } else {
+        try self.fragments.shiftLines(alloc, current, delta);
+      }
+      current = self.fragments.values.asSlice()[current].nextForBox;
+    }
+    return .Ok({});
+  }
+  pub fn store(self: &mut Self, alloc: AllocRef, id: usize, value: &Layout, publish: bool) -> Result<Unit, LayoutError> {
+    try self.preserveLayout(alloc, id);
+    try self.touch(alloc, id);
+    if (publish) {
+      first := self.publication(id);
+      if (first != NO_NODE) {
+        kind := self.fragments.values.asSlice()[first].kind;
+        if (kind == FragmentKind.Box) {
+          overflow := value.scrollableOverflow;
+          // Other parents already hold their children's overflow (see
+          // overflowGeometry); the root's children's still has to reach it.
+          if (self.fragments.values.asSlice()[first].parent == 0 && (overflow.x < 0.0f || overflow.y < 0.0f || overflow.x + overflow.width > value.size.width || overflow.y + overflow.height > value.size.height)) { try self.overflowEscapes.append(alloc, first); }
+          try self.fragments.edit(alloc, first);
+          fragments := self.fragments.values.asMutSlice();
+          fragments[first].location = value.location;
+          fragments[first].size = value.size;
+          fragments[first].contentRect = value.contentRect();
+          fragments[first].paddingRect = value.paddingRect();
+          // Signed outer sizes remain in usedMargin for layout arithmetic;
+          // an inverted margin interval contributes no rectangular area.
+          fragments[first].layoutBounds = Rect {
+            .x = -value.usedMargin.left, .y = -value.usedMargin.top, .width = max(0.0f, value.size.width + value.usedMargin.horizontal()), .height = max(0.0f, value.size.height + value.usedMargin.vertical())
+          };
+          fragments[first].scrollableOverflow = value.scrollableOverflow;
+          fragments[first].usedMargin = value.usedMargin;
+          fragments[first].firstBaselines = value.firstBaselines;
+          fragments[first].lastBaselines = value.lastBaselines;
+          fragments[first].hasFirstBaseline = value.hasFirstBaseline;
+          fragments[first].hasLastBaseline = value.hasLastBaseline;
+        } else if (kind == FragmentKind.Line || kind == FragmentKind.Text) {
+          delta := Point {
+            .x = value.location.x - self.boxes[id].location.x, .y = value.location.y - self.boxes[id].location.y
+          };
+          if (delta.x != 0.0f || delta.y != 0.0f) { try self.shiftLines(alloc, first, delta); }
+        }
+      }
+    }
+    self.boxes[id] = *value;
+    return .Ok({});
+  }
+  pub fn staticAnchor(self: &Self, id: usize) -> StaticAnchor {
+    if (self.frame != NO_NODE) { return self.resumes.anchor(id); }
+    if (self.anchors.length() == 0) {
+      return StaticAnchor.none();
+    }
+    return self.anchors.get(id);
+  }
+  pub fn anchorCount(self: &Self) -> usize {
+    return self.anchors.length();
+  }
+  pub fn anchorAt(self: &Self, id: usize) -> StaticAnchor {
+    if (id >= self.anchors.length()) { return StaticAnchor.none(); }
+    return self.anchors.get(id);
+  }
+  pub fn clearAnchor(self: &mut Self, id: usize) {
+    if (id < self.anchors.length()) { self.anchors.set(id, StaticAnchor.none()); }
+  }
+  pub fn hasSelections(self: &Self) -> bool {
+    return self.selections.length() != 0 || self.frameSelections.length() != 0;
+  }
+  pub fn hasFrameSelections(self: &Self) -> bool {
+    return self.frameSelections.length() != 0;
+  }
+  pub fn selectionsCount(self: &Self) -> usize {
+    if (self.selections.length() != 0) { return self.selections.length(); }
+    return self.sharedSelectionsLen;
+  }
+  pub fn selectionsRawPtr(self: &Self) -> Option<*const u8> {
+    if (self.selections.length() != 0) {
+      return .Some(@cast<*const u8>(@cast<*const ScrollbarSelection>(&self.selections.asSlice()[0])));
+    }
+    return match self.sharedSelectionsPtr {
+      .Some(value) => .Some(@cast<*const u8>(value)),
+      .None => .None,
+    };
+  }
+  pub fn setSharedSelections(self: &mut Self, ptr: Option<*const u8>, len: usize) {
+    if (len == 0) {
+      self.sharedSelectionsPtr = .None;
+      self.sharedSelectionsLen = 0;
+      return;
+    }
+    match ptr {
+      .Some(value) => {
+        self.sharedSelectionsPtr = .Some(@cast<*const ScrollbarSelection>(value));
+        self.sharedSelectionsLen = len;
+      },
+      .None => {
+        self.sharedSelectionsPtr = .None;
+        self.sharedSelectionsLen = 0;
+      },
+    };
+  }
+  pub fn setStaticAnchor(self: &mut Self, alloc: AllocRef, id: usize, parentFragment: usize, rect: Rect, inlineLevel: bool) -> Result<Unit, LayoutError> {
+    anchor := StaticAnchor { .parentFragment = parentFragment, .rect = rect, .inlineLevel = inlineLevel, .valid = true };
+    if (self.frame != NO_NODE) {
+      state := self.resumes.get(id);
+      state.anchor = anchor;
+      try self.resumes.set(alloc, id, state);
+      return .Ok({});
+    }
+    if (self.anchors.length() == 0) {
+      try self.anchors.reserveExact(alloc, self.boxes.len);
+      index: usize = 0;
+      while (index < self.boxes.len) {
+        try self.anchors.append(alloc, StaticAnchor.none());
+        index = index + 1;
+      }
+    }
+    self.anchors.set(id, anchor);
+    return .Ok({});
+  }
+  pub fn selected(self: &Self, id: usize, horizontal: bool) -> bool {
+    if (self.frame != NO_NODE) {
+      if (self.frameSelections.length() == 0) { return false; }
+      entries := self.frameSelections.asSlice()[id].asSlice();
+      index := frameSelectionIndex(entries, self.frame);
+      if (index == entries.len || entries[index].frame != self.frame) { return false; }
+      if (horizontal) { return entries[index].horizontal; }
+      return entries[index].vertical;
+    }
+    if (self.selections.length() == 0) {
+      match self.sharedSelectionsPtr {
+        .Some(ptr) => {
+          if (id < self.sharedSelectionsLen) {
+            slice: &[ScrollbarSelection] = { .ptr = ptr, .len = self.sharedSelectionsLen };
+            if (horizontal) { return slice[id].horizontal; }
+            return slice[id].vertical;
+          }
+        },
+        _ => {},
+      }
+      return false;
+    }
+    selection := self.selections.get(id);
+    if (horizontal) { return selection.horizontal; }
+    return selection.vertical;
+  }
+  pub fn rememberScrollbars(self: &mut Self, alloc: AllocRef, id: usize, metrics: ScrollbarMetrics, gutter: ResolvedEdges) -> Result<Unit, LayoutError> {
+    fragment := self.publication(id);
+    try self.scrollbarSnapshots.append(alloc, ScrollbarSnapshot {
+      .id = id, .frame = self.frame, .fragment = fragment, .metrics = metrics, .gutter = gutter
+    });
+    return .Ok({});
+  }
+  // pub: the public generics call it, and their instantiation in another module
+  // needs it (compiler-bugs/generic_private_method); private upstream.
+  pub fn selectFrameScrollbars<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>) -> Result<Unit, LayoutError> {
+    if (self.frameSelections.length() == 0) {
+      try self.frameSelections.reserveExact(alloc, self.boxes.len);
+      id: usize = 0;
+      while (id < self.boxes.len) {
+        try self.frameSelections.append(alloc, List<FrameScrollbarSelection>.make());
+        id = id + 1;
+      }
+    }
+    index: usize = 0;
+    while (index < self.scrollbarSnapshots.length()) {
+      snapshot := self.scrollbarSnapshots.get(index);
+      style := nodes.style(snapshot.id);
+      fragment := self.fragments.values.get(snapshot.fragment);
+      port := fragment.paddingRect;
+      overflow := fragment.scrollableOverflow;
+      entries := &mut self.frameSelections.asMutSlice()[snapshot.id];
+      selected := frameSelectionIndex(entries.asSlice(), snapshot.frame);
+      value := FrameScrollbarSelection { .frame = snapshot.frame, .horizontal = false, .vertical = false };
+      exists := selected < entries.length() && entries.get(selected).frame == snapshot.frame;
+      if (exists) { value = entries.get(selected); }
+      value.horizontal = value.horizontal || overflowForAxis(style, true) == Overflow.Scroll || (overflowForAxis(style, true) == Overflow.Auto && (overflow.x < port.x || overflow.x + overflow.width > port.x + port.width));
+      value.vertical = value.vertical || overflowForAxis(style, false) == Overflow.Scroll || (overflowForAxis(style, false) == Overflow.Auto && (overflow.y < port.y || overflow.y + overflow.height > port.y + port.height));
+      gutter := scrollbarGutter(style, snapshot.metrics, value.horizontal, value.vertical);
+      self.needsRelayout = self.needsRelayout || gutter.top != snapshot.gutter.top || gutter.right != snapshot.gutter.right || gutter.bottom != snapshot.gutter.bottom || gutter.left != snapshot.gutter.left;
+      if (exists) {
+        entries.set(selected, value);
+      } else {
+        try entries.append(alloc, value);
+        cursor := entries.length() - 1;
+        while (cursor > selected) {
+          previous := entries.get(cursor - 1);
+          entries.set(cursor, previous);
+          cursor = cursor - 1;
+        }
+        entries.set(selected, value);
+      }
+      if (self.resumes.get(snapshot.id).fragment == snapshot.fragment) {
+        self.boxes[snapshot.id].horizontalScrollbar = value.horizontal;
+        self.boxes[snapshot.id].verticalScrollbar = value.vertical;
+      }
+      index = index + 1;
+    }
+    return .Ok({});
+  }
+  // Called after full unscrolled overflow, including absolute descendants.
+  // Selection only adds bars within a compute, so convergence is bounded by
+  // two additions per generated box, not an arbitrary retry count.
+  pub fn selectScrollbars<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>) -> Result<Unit, LayoutError> {
+    listed := self.facts.scrollersFor == nodes.boxes.length();
+    if (!self.hasAutoScrollbars && (!listed || self.facts.scrollers.length() == 0)) { return .Ok({}); }
+    if (self.frame != NO_NODE) {
+      try self.selectFrameScrollbars(alloc, nodes);
+      return .Ok({});
+    }
+    // Only a box whose overflow is auto on an axis can gain a scrollbar: the
+    // facts list those, when they were made for these boxes.
+    count := nodes.boxes.length();
+    if (listed) { count = self.facts.scrollers.length(); }
+    at: usize = 0;
+    while (at < count) {
+      id := at;
+      if (listed) { id = self.facts.scrollers.get(at); }
+      at = at + 1;
+      layout := self.boxes[id];
+      style := nodes.style(id);
+      if (layout.hasBox() && layout.acceptsScrollbars() && style.scrollbarWidth != ScrollbarWidth.None) {
+        port := layout.paddingRect();
+        overflow := layout.scrollableOverflow;
+        horizontal := layout.horizontalScrollbar || (overflowForAxis(style, true) == Overflow.Auto && (overflow.x < port.x || overflow.x + overflow.width > port.x + port.width));
+        vertical := layout.verticalScrollbar || (overflowForAxis(style, false) == Overflow.Auto && (overflow.y < port.y || overflow.y + overflow.height > port.y + port.height));
+        if (horizontal != layout.horizontalScrollbar || vertical != layout.verticalScrollbar) {
+          gutter := scrollbarGutter(style, layout.getScrollbarMetrics(), horizontal, vertical);
+          previous := layout.scrollbarGutter;
+          self.needsRelayout = self.needsRelayout || gutter.top != previous.top || gutter.right != previous.right || gutter.bottom != previous.bottom || gutter.left != previous.left;
+          self.boxes[id].horizontalScrollbar = horizontal;
+          self.boxes[id].verticalScrollbar = vertical;
+        }
+      }
+    }
+    if (!self.needsRelayout) { return .Ok({}); }
+    id: usize = 0;
+    if (self.selections.length() == 0) {
+      try self.selections.reserveExact(alloc, nodes.boxes.length());
+      id = 0;
+      while (id < nodes.boxes.length()) {
+        try self.selections.append(alloc, ScrollbarSelection { .horizontal = false, .vertical = false });
+        id = id + 1;
+      }
+    }
+    id = 0;
+    while (id < nodes.boxes.length()) {
+      self.selections.set(id, ScrollbarSelection {
+        .horizontal = self.boxes[id].horizontalScrollbar, .vertical = self.boxes[id].verticalScrollbar
+      });
+      id = id + 1;
+    }
+    return .Ok({});
+  }
+  // Holds box `id`'s prepared paragraph for the rest of the compute, which
+  // lays a box out more than once (a probe, then the layout), and lets the
+  // oldest go once more than PREPARED_HELD are held: their cores serve the
+  // paragraphs prepared next. A long document then prepares its text through
+  // a few hundred cores, not one a paragraph that all go when the compute ends.
+  pub fn putPrepared(self: &mut Self, alloc: AllocRef, id: usize, prepared: PreparedInline<'source>) -> Result<Unit, LayoutError> {
+    // A box holds one paragraph: an earlier one still held lends its core.
+    match self.removeHeld(id) {
+      .Some(value) => {
+        earlier := value;
+        held := earlier.core.getMut();
+        held[0].ready = false;
+        _ := held;
+        try self.spareCores.append(alloc, earlier.core);
+        if (self.preparedHeld > 0) { self.preparedHeld = self.preparedHeld - 1; }
+      },
+      .None => {},
+    };
+    self.preparedSlots.set(id, PreparedSlot { .generation = self.preparedGeneration, .index = self.heldPrepared.length() });
+    try self.heldPrepared.append(alloc, prepared);
+    try self.heldIds.append(alloc, id);
+    try self.preparedOrder.append(alloc, id);
+    self.preparedHeld = self.preparedHeld + 1;
+    while (self.preparedHeld > PREPARED_HELD && self.preparedHead < self.preparedOrder.length()) {
+      oldest := self.preparedOrder.get(self.preparedHead);
+      self.preparedHead = self.preparedHead + 1;
+      if (oldest == id) { continue; }
+      match self.removeHeld(oldest) {
+        .Some(value) => {
+          let_go := value;
+          held := let_go.core.getMut();
+          held[0].ready = false;
+          _ := held;
+          try self.spareCores.append(alloc, let_go.core);
+          self.preparedHeld = self.preparedHeld - 1;
+        },
+        .None => {},
+      };
+    }
+    if (self.preparedHead > 4096 && self.preparedHead * 2 > self.preparedOrder.length()) {
+      rest := List<usize>.make();
+      try rest.appendSlice(alloc, sliceView(self.preparedOrder.asSlice(), self.preparedHead, self.preparedOrder.length() - self.preparedHead));
+      self.preparedOrder = rest;
+      self.preparedHead = 0;
+    }
+    return .Ok({});
+  }
+  // Takes box `id`'s prepared paragraph out of this compute's, if it holds one.
+  pub fn takeHeld(self: &mut Self, id: usize) -> Option<PreparedInline<'source>> {
+    taken := self.removeHeld(id);
+    some := match &taken {
+      .Some(value) => true,
+      .None => false,
+    };
+    if (some && self.preparedHeld > 0) { self.preparedHeld = self.preparedHeld - 1; }
+    return taken;
+  }
+  // Hands every paragraph prepared in this compute to the cache, which keeps
+  // at most KEPT_PARAGRAPHS of them, the latest first (see
+  // LayoutCache.trimTexts).
+  pub fn keepTexts(self: &mut Self, alloc: AllocRef) -> Result<Unit, LayoutError> {
+    stamp := self.cache.nextTextStamp();
+    handed := false;
+    // The cache keeps each by its box, so the order they go in is free.
+    while (self.heldIds.length() != 0) {
+      id := self.heldIds.get(self.heldIds.length() - 1);
+      match self.removeHeld(id) {
+        .Some(value) => {
+          try self.cache.keepText(alloc, id, KeptText { .core = value.core, .stale = false, .stamp = stamp });
+          handed = true;
+        },
+        .None => { _ := self.heldIds.pop(); },
+      };
+    }
+    if (handed) { self.cache.trimTexts(stamp, KEPT_PARAGRAPHS); }
+    return .Ok({});
+  }
+  pub fn restart(self: &mut Self, alloc: AllocRef) -> Result<Unit, LayoutError> {
+    try self.fragments.finishInPlace(alloc);
+    try self.fragments.rollback(alloc, 0);
+    self.fragments.restartFlow();
+    self.fragmentParent = NO_NODE;
+    if (self.frame != NO_NODE) { self.resumes.reset(); }
+    self.frameRoots.clear();
+    self.frameOffsets.clear();
+    self.fullIndices.clear();
+    self.fullBoxes.clear();
+    self.scrollbarSnapshots.clear();
+    self.lineLimits.clear();
+    self.anchors.clear();
+    // Entries computed before scrollbar selection changed are stale.
+    self.cache.clear();
+    id: usize = 0;
+    // The previous compute's layouts are gone, and with the cache nothing is reused.
+    self.inPlace = false;
+    while (id < self.boxes.len) {
+      self.boxes[id] = Layout.zero();
+      id = id + 1;
+    }
+    self.needsRelayout = false;
+    self.hasAutoScrollbars = false;
+    self.foundExclusions.clear();
+    self.gutterScrollbars = false;
+    return .Ok({});
+  }
+  // Records the full layout of a reusable box that just emitted fragments
+  // [start, current end), if its own fragment opens the range.
+  // `beside` says the box was laid out beside the floats in floatContext.
+  pub fn recordFinal(self: &mut Self, alloc: AllocRef, id: usize, input: &Input, layout: &Layout, start: usize, beside: bool) -> Result<Unit, LayoutError> {
+    if (!self.cache.recording()) { return .Ok({}); }
+    end := self.fragments.checkpoint();
+    if (start >= end || self.fragments.first(id) != start) { return .Ok({}); }
+    fragment := &self.fragments.values.asSlice()[start];
+    if (fragment.box != id || fragment.kind != FragmentKind.Box) { return .Ok({}); }
+    if (beside) {
+      try self.cache.recordFinal(alloc, id, input, layout, start, end, self.floatContext.asSlice(), true);
+    }
+    else {
+      empty: &[FloatBox] = { .ptr = nullptr, .len = 0 };
+      try self.cache.recordFinal(alloc, id, input, layout, start, end, empty, false);
+    }
+    return .Ok({});
+  }
+  // Restores the box records of a copied subtree's descendants and carries
+  // their kept ranges forward, moved to where the copy put their fragments.
+  // A subtree `kept` where it was (see FragmentArena.keepRange) needs only
+  // what this compute rewrote before keeping it restored: the boxes it
+  // wrote, and the whole subtrees it laid out again.
+  // `top` is the reused box itself, whose layout the caller stores anew:
+  // only its location, which store reads, is restored.
+  // pub: the public generics call it, and their instantiation in another module
+  // needs it (compiler-bugs/generic_private_method); private upstream.
+  pub fn restoreBoxes<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>, id: usize, from: FinalRange, base: usize, kept: bool, top: bool) -> Result<Unit, LayoutError> {
+    if (kept && id < self.writes.marks.length() && self.writes.marks.asSlice()[id].relaid != self.writes.generation) {
+      generation := self.writes.generation;
+      if (self.writes.marks.asSlice()[id].written == generation) {
+        if (self.writes.marks.asSlice()[id].stamp == generation) { self.restoreSaved(id, top); }
+        self.cache.keepRange(id);
+      }
+      if (self.writes.marks.asSlice()[id].below != generation) { return .Ok({}); }
+      child := nodes.node(id).firstChild();
+      while (child != NO_NODE) {
+        if (self.writes.marks.asSlice()[child].below == generation || self.writes.marks.asSlice()[child].written == generation || self.writes.marks.asSlice()[child].relaid == generation) {
+          try self.restoreBoxes(alloc, nodes, child, from, base, kept, false);
+        }
+        child = nodes.node(child).nextSibling();
+      }
+      return .Ok({});
+    }
+    if (!self.inPlace) {
+      previous := &self.previous.boxes.asSlice()[id];
+      if (top) { self.boxes[id].location = previous.location; } else { self.boxes[id] = *previous; }
+    } else if (self.writes.marks.asSlice()[id].stamp == self.writes.generation) {
+      self.restoreSaved(id, top);
+    }
+    if (kept) {
+      self.fragments.keepBox(id, from.start, from.end);
+      self.cache.keepRange(id);
+    }
+    child := nodes.node(id).firstChild();
+    while (child != NO_NODE) {
+      if (!kept) {
+        range := self.cache.keptRange(child);
+        if (range.valid && range.start > from.start && range.end <= from.end) {
+          try self.cache.carryFinal(alloc, child, range, range.start - from.start + base, range.end - from.start + base);
+        } else { try self.cache.beginLayout(alloc, child); }
+      }
+      try self.restoreBoxes(alloc, nodes, child, from, base, kept, false);
+      child = nodes.node(child).nextSibling();
+    }
+    return .Ok({});
+  }
+  // Blink LayoutNG / Servo style result reuse: a clean box laid out with the
+  // same request as in the previous compute gets a copy of that compute's
+  // fragments and box records instead of a layout. `level` says which kind
+  // of subtree the caller can take (see Incremental.markSubtrees). Returns
+  // whether it did; the reused layout is then in boxes[id].
+  [[gnu::always_inline]]
+  pub fn reuseFinal<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>, id: usize, input: &Input, level: u8, beside: bool) -> Result<bool, LayoutError> {
+    // Without tracking, the compute follows a cache clear: nothing is kept.
+    if (!self.tracking || self.frame != NO_NODE) { return .Ok(false); }
+    return .Ok(try self.reuseKept(alloc, nodes, id, input, level, beside));
+  }
+  // pub: the public generics call it, and their instantiation in another module
+  // needs it (compiler-bugs/generic_private_method); private upstream.
+  pub fn reuseKept<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>, id: usize, input: &Input, level: u8, beside: bool) -> Result<bool, LayoutError> {
+    if (id >= self.facts.reusable.length() || (self.facts.reusable.get(id) & REUSE_LEVEL) < level) { return .Ok(false); }
+    slot := self.cache.keptRange(id);
+    if (!slot.valid || !self.cache.sameResultRequest(id, input)) { return .Ok(false); }
+    return .Ok(try self.reuseRange(alloc, nodes, id, slot, beside));
+  }
+  pub fn canReuseFinal(self: &Self, id: usize, input: &Input, level: u8) -> bool {
+    if (!self.tracking || self.frame != NO_NODE) { return false; }
+    if (id >= self.facts.reusable.length() || (self.facts.reusable.get(id) & REUSE_LEVEL) < level) { return false; }
+    slot := self.cache.keptRange(id);
+    if (!slot.valid || slot.floatCount != 0 || !self.cache.sameResultRequest(id, input)) { return false; }
+    if (self.fragments.viewsPrevious()) {
+      return self.fragments.previousWhole() && slot.end <= self.fragments.previousLength() && id < self.fragments.boxCount() && self.fragments.previousFirst(id) == slot.start;
+    }
+    return slot.end <= self.previous.fragments.values.length() && id < self.previous.fragments.boxCount() && self.previous.fragments.first(id) == slot.start && (self.inPlace || self.previous.boxes.length() == self.boxes.len);
+  }
+  // Whether a box its parent knows to request what it last requested still
+  // holds, untouched this compute, the final layout kept for that request.
+  pub fn keptAsBefore(self: &Self, id: usize, level: u8) -> bool {
+    if (!self.tracking || self.frame != NO_NODE || !self.inPlace) { return false; }
+    if (id >= self.facts.reusable.length() || (self.facts.reusable.get(id) & REUSE_LEVEL) < level) { return false; }
+    if (!self.cache.keptRange(id).valid) { return false; }
+    return id < self.writes.marks.length() && self.writes.marks.asSlice()[id].stamp != self.writes.generation;
+  }
+  // reuseFinal for a box its parent knows to request what it last requested.
+  [[gnu::always_inline]]
+  pub fn reuseFinalAsBefore<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>, id: usize, level: u8) -> Result<bool, LayoutError> {
+    if (!self.tracking || self.frame != NO_NODE) { return .Ok(false); }
+    if (id >= self.facts.reusable.length() || (self.facts.reusable.get(id) & REUSE_LEVEL) < level) { return .Ok(false); }
+    slot := self.cache.keptRange(id);
+    if (!slot.valid) { return .Ok(false); }
+    return .Ok(try self.reuseRange(alloc, nodes, id, slot, false));
+  }
+  // The fragment range of a box this compute has neither written nor
+  // reached below, kept where it stands at the write position under
+  // `parent`, with the box's final layout, as reuseRange keeps it: for a box
+  // whose caller knows it would request what it last requested. `location`
+  // is where the caller would place the box and its first fragment: when
+  // either stands elsewhere, nothing is kept.
+  pub fn keepUntouched(self: &mut Self, alloc: AllocRef, id: usize, parent: usize, location: Point) -> Result<bool, LayoutError> {
+    if (!self.keptAsBefore(id, REUSE_INDEPENDENT)) { return .Ok(false); }
+    generation := self.writes.generation;
+    mark := self.writes.marks.asSlice()[id];
+    if (mark.relaid == generation || mark.written == generation || mark.below == generation) { return .Ok(false); }
+    slot := self.cache.keptRange(id);
+    if (slot.floatCount != 0 || !self.fragments.viewsPrevious() || !self.fragments.previousWhole() || id >= self.fragments.boxCount()
+      || self.fragments.previousFirst(id) != slot.start || !self.fragments.canKeep(slot.start, slot.end)) { return .Ok(false); }
+    placed := self.fragments.values.asSlice()[slot.start].location;
+    at := self.boxes[id].location;
+    if (placed.x != location.x || placed.y != location.y || at.x != location.x || at.y != location.y) { return .Ok(false); }
+    base := self.fragments.checkpoint();
+    try self.fragments.keepRange(alloc, slot.start, slot.end, parent);
+    record := self.cache.result(id);
+    overflow := record.scrollableOverflow;
+    horizontal := record.horizontalScrollbar;
+    vertical := record.verticalScrollbar;
+    self.boxes[id].scrollableOverflow = overflow;
+    self.boxes[id].horizontalScrollbar = horizontal;
+    self.boxes[id].verticalScrollbar = vertical;
+    try self.cache.carryFinal(alloc, id, slot, base, self.fragments.checkpoint());
+    self.stats.reusedLayouts = self.stats.reusedLayouts + 1;
+    return .Ok(true);
+  }
+  // pub: the public generics call it, and their instantiation in another module
+  // needs it (compiler-bugs/generic_private_method); private upstream.
+  pub fn reuseRange<S: LayoutSource>(self: &mut Self, alloc: AllocRef, nodes: &BoxTree<S>, id: usize, kept: FinalRange, beside: bool) -> Result<bool, LayoutError> {
+    slot := kept;
+    if (beside && !self.cache.sameFloats(slot, self.floatContext.asSlice())) { return .Ok(false); }
+    if (!self.inPlace && id >= self.previous.boxes.length()) { return .Ok(false); }
+    if (!beside && slot.floatCount != 0) { return .Ok(false); }
+    base := self.fragments.checkpoint();
+    kept := false;
+    if (self.fragments.viewsPrevious()) {
+      // The previous output is this arena's own, kept where it was when the
+      // range is still at the write position.
+      if (!self.fragments.previousWhole() || slot.end > self.fragments.previousLength() || id >= self.fragments.boxCount() || self.fragments.previousFirst(id) != slot.start) { return .Ok(false); }
+      // Else moved there first, with the rest of the previous output.
+      if (slot.start != base && !self.fragments.canKeep(slot.start, slot.end)) {
+        shift := try self.fragments.shiftPrevious(alloc, slot.start);
+        if (shift.by != 0) {
+          self.cache.shiftRanges(shift);
+          slot = self.cache.keptRange(id);
+        }
+      }
+      if (self.fragments.canKeep(slot.start, slot.end)) {
+        try self.fragments.keepRange(alloc, slot.start, slot.end, self.fragmentParent);
+        kept = true;
+      } else if (!try self.fragments.copyPrevious(alloc, slot.start, slot.end, self.fragmentParent)) { return .Ok(false); }
+    } else {
+      if (slot.end > self.previous.fragments.values.length() || id >= self.previous.fragments.boxCount() || self.previous.fragments.first(id) != slot.start || (!self.inPlace && self.previous.boxes.length() != self.boxes.len)) { return .Ok(false); }
+      // Positioning appends after normal flow; no copied link may reach it.
+      if (!try self.fragments.appendRange(alloc, &self.previous.fragments, slot.start, slot.end, self.fragmentParent)) { return .Ok(false); }
+    }
+    // A box kept in place and not written yet this compute still holds its
+    // previous final layout, which differs from the recorded one only in what
+    // its parent's placement wrote.
+    untouched := kept && self.inPlace && self.writes.marks.asSlice()[id].stamp != self.writes.generation;
+    // A box kept in place that this compute neither wrote nor reached below
+    // has nothing to restore.
+    generation := self.writes.generation;
+    if (!kept || id >= self.writes.marks.length() || self.writes.marks.asSlice()[id].relaid == generation || self.writes.marks.asSlice()[id].written == generation || self.writes.marks.asSlice()[id].below == generation) {
+      try self.restoreBoxes(alloc, nodes, id, slot, base, kept, true);
+    }
+    if (untouched) {
+      record := self.cache.result(id);
+      overflow := record.scrollableOverflow;
+      horizontal := record.horizontalScrollbar;
+      vertical := record.verticalScrollbar;
+      // Its fragment and box, kept where they were, still hold its last
+      // placement; the parent writes and publishes the new one when it
+      // places the box.
+      self.boxes[id].scrollableOverflow = overflow;
+      self.boxes[id].horizontalScrollbar = horizontal;
+      self.boxes[id].verticalScrollbar = vertical;
+    } else {
+      kept := self.keptLayout(id);
+      layout := self.cache.result(id).layout(&kept);
+      try self.store(alloc, id, &layout, true);
+    }
+    try self.cache.carryFinal(alloc, id, slot, base, self.fragments.checkpoint());
+    self.stats.reusedLayouts = self.stats.reusedLayouts + 1;
+    return .Ok(true);
+  }
+  // The box's layout at the end of the previous compute, but for its
+  // placement (see Placement), which FinalResult.layout replaces.
+  // pub: the public generics call it, and their instantiation in another module
+  // needs it (compiler-bugs/generic_private_method); private upstream.
+  pub fn keptLayout(self: &Self, id: usize) -> Layout {
+    if (!self.inPlace) { return self.previous.boxes.asSlice()[id]; }
+    if (self.writes.marks.asSlice()[id].stamp == self.writes.generation && self.writes.marks.asSlice()[id].partial != self.writes.generation) {
+      return self.writes.saved.get(@cast<usize>(self.writes.marks.asSlice()[id].slot));
+    }
+    return self.boxes[id];
+  }
+  // `store` for a box whose layout from this compute is already stored, after
+  // its parent placed it: only its location, used margins and clearance change,
+  // so they are written in place rather than copying the whole layout again.
+  [[gnu::always_inline]]
+  pub fn place(self: &mut Self, alloc: AllocRef, id: usize, location: Point, usedMargin: ResolvedEdges, hasClearance: bool, publish: bool) -> Result<Unit, LayoutError> {
+    // A box kept in place and not written in this compute already holds this
+    // placement, as does its fragment, when it is placed where it was.
+    if (self.inPlace && self.frame == NO_NODE && self.writes.marks.asSlice()[id].stamp != self.writes.generation) {
+      box := &self.boxes[id];
+      if (box.location.x == location.x && box.location.y == location.y && box.hasClearance == hasClearance && sameEdges(box.usedMargin, usedMargin)) { return .Ok({}); }
+    }
+    try self.preserveLayout(alloc, id);
+    try self.touchPlacement(alloc, id);
+    if (publish) {
+      first := self.publication(id);
+      if (first != NO_NODE) {
+        kind := self.fragments.values.asSlice()[first].kind;
+        if (kind == FragmentKind.Box) {
+          try self.fragments.editPosition(alloc, first);
+          size := self.boxes[id].size;
+          fragments := self.fragments.values.asMutSlice();
+          fragments[first].location = location;
+          fragments[first].layoutBounds = Rect {
+            .x = -usedMargin.left, .y = -usedMargin.top, .width = max(0.0f, size.width + usedMargin.horizontal()), .height = max(0.0f, size.height + usedMargin.vertical())
+          };
+          fragments[first].usedMargin = usedMargin;
+        } else if (kind == FragmentKind.Line || kind == FragmentKind.Text) {
+          delta := Point {
+            .x = location.x - self.boxes[id].location.x, .y = location.y - self.boxes[id].location.y
+          };
+          if (delta.x != 0.0f || delta.y != 0.0f) { try self.shiftLines(alloc, first, delta); }
+        }
+      }
+    }
+    self.boxes[id].location = location;
+    self.boxes[id].usedMargin = usedMargin;
+    self.boxes[id].hasClearance = hasClearance;
+    return .Ok({});
+  }
+  // cacheKey's style facts for the box; without them (passes built by hand)
+  // the key keeps the full request.
+  pub fn keyShape(self: &Self, id: usize) -> u32 {
+    if (id < self.facts.keyShapes.length()) { return self.facts.keyShapes.get(id); }
+    return 1;
+  }
+  // A compute that began with an empty cache, such as a tree's first or one
+  // after invalidate: nothing it looks up can be reused.
+  pub fn freshCompute(self: &Self) -> bool { return self.cache.emptyAtStart; }
+  pub fn viewportFree(self: &Self, id: usize) -> bool {
+    return id < self.facts.viewportFree.length() && self.facts.viewportFree.get(id);
+  }
+  pub fn lookup(self: &mut Self, id: usize, input: &Input, kind: CacheKind) -> Option<Layout> {
+    return self.cache.lookup(id, input, kind);
+  }
+  pub fn lookupSize(self: &mut Self, id: usize, input: &Input, kind: CacheKind) -> Option<Size> {
+    index := self.cache.find(id, input, kind);
+    if (index == USIZE_MAX) { return .None; }
+    return .Some(self.cache.coreAt(index).sizes());
+  }
+  // Stores a cached intrinsic result (see store) straight from its cache entry
+  // and returns it, if the cache has one for this request.
+  pub fn storeCached(self: &mut Self, alloc: AllocRef, id: usize, input: &Input, kind: CacheKind) -> Result<bool, LayoutError> {
+    index := self.cache.find(id, input, kind);
+    if (index == USIZE_MAX) { return .Ok(false); }
+    try self.preserveLayout(alloc, id);
+    try self.touch(alloc, id);
+    self.boxes[id] = self.cache.layoutAt(index);
+    self.stats.cacheHits = self.stats.cacheHits + 1;
+    return .Ok(true);
+  }
+  // The cache entry answering a size probe of the box, or usize.MAX. A hit is
+  // read in place with `probed`, leaving boxes[id] as it was.
+  pub fn findProbe(self: &mut Self, id: usize, input: &Input, kind: CacheKind) -> usize {
+    index := self.cache.find(id, input, kind);
+    if (index != USIZE_MAX) { self.stats.cacheHits = self.stats.cacheHits + 1; }
+    return index;
+  }
+  // A probe's result: the cache entry `index` from findProbe, else the layout
+  // a fresh probe stored.
+  pub fn probed(self: &Self, id: usize, index: usize) -> Layout {
+    if (index == USIZE_MAX) { return self.boxes[id]; }
+    return self.cache.layoutAt(index);
+  }
+  // Caches the layout last stored for the box.
+  pub fn rememberStored(self: &mut Self, alloc: AllocRef, id: usize, input: &Input, kind: CacheKind) -> Result<Unit, LayoutError> {
+    try self.cache.remember(alloc, id, input, kind, &self.boxes[id]);
+    return .Ok({});
+  }
+  pub fn remember(self: &mut Self, alloc: AllocRef, id: usize, input: &Input, kind: CacheKind, layout: &Layout) -> Result<Unit, LayoutError> {
+    try self.cache.remember(alloc, id, input, kind, layout);
+    return .Ok({});
+  }
+}
