@@ -4,7 +4,7 @@
 pub import graphics.scene_bounds { Bounds, BoundsTree, Radii, Insets, ContentMask }
 import graphics.scene_bounds { low, high, floorPixel }
 import graphics.atlas { AtlasTile, PixelRect }
-import graphics.scene_color { Interpolation }
+import graphics.scene_color { Interpolation, isSrgb, prepare, mixPrepared, toWord, rgba }
 import graphics.strips { Strip, Fill, BAND }
 import graphics.filter { ColorMatrix }
 import graphics.geometry as geo { Transform, Rect }
@@ -68,6 +68,10 @@ pub struct Background {
   pub repeating: bool,
   pub centerX: f32, pub centerY: f32,
   pub radiusX: f32, pub radiusY: f32,
+  // The space the colors mix in. The scene turns any other than sRGB
+  // into sRGB stops when the primitive is added, so renderers only see
+  // sRGB gradients.
+  pub interpolation: Interpolation,
 }
 impl Background {
   pub fn solid(color: u32) -> Self {
@@ -91,7 +95,11 @@ impl Background {
   // Silk's name for transparent.
   pub fn isTransparent(self: &Self) -> bool { return self.transparent(); }
   // Silk's Background.Linear: a two-stop gradient across the box.
-  pub fn fromLinear(g: LinearGradient) -> Self { return Self.linear(g.angle, g.from.color, g.to.color); }
+  pub fn fromLinear(g: LinearGradient) -> Self {
+    bg := Self.linear(g.angle, g.from.color, g.to.color);
+    bg.interpolation = g.interpolation;
+    return bg;
+  }
   // Silk's Background.Stops: a gradient over stops the scene keeps.
   pub fn fromStops(g: StopsGradient) -> Self {
     shape := g.shape == GradientShape.Radial ? GradientShape.Radial : (g.shape == GradientShape.Conic ? GradientShape.Conic : GradientShape.Linear);
@@ -100,12 +108,13 @@ impl Background {
     bg.centerY = g.centerY;
     bg.radiusX = g.radiusX;
     bg.radiusY = g.radiusY;
+    bg.interpolation = g.interpolation;
     return bg;
   }
   // The two-stop gradient a Silk Background.Linear holds, or None.
   pub fn linearGradient(self: &Self) -> Option<LinearGradient> {
     if (self.shape != GradientShape.Linear || self.stops.length != 0) return .None;
-    g: LinearGradient = { .angle = self.angle, .from = { self.first, 0 }, .to = { self.last, 1 }, .interpolation = Interpolation.srgb() };
+    g: LinearGradient = { .angle = self.angle, .from = { self.first, 0 }, .to = { self.last, 1 }, .interpolation = self.interpolation };
     return .Some(g);
   }
   // The stops gradient a Silk Background.Stops holds, or None.
@@ -114,7 +123,7 @@ impl Background {
     g: StopsGradient = {
       .shape = self.shape, .angle = self.angle, .centerX = self.centerX, .centerY = self.centerY,
       .radiusX = self.radiusX, .radiusY = self.radiusY, .repeating = self.repeating, .stops = self.stops,
-      .interpolation = Interpolation.srgb()
+      .interpolation = self.interpolation
     };
     return .Some(g);
   }
@@ -238,7 +247,8 @@ impl Primitive {
     return p;
   }
   pub fn quad(bounds: Bounds, mask: ContentMask, color: u32) -> Self {
-    return Self.fill(bounds, mask, Background.solid(color));
+    p: Self = { .kind = PrimitiveKind.Quad, .bounds = bounds, .mask = mask, .background = { .first = color, .last = color }, .opacity = 1 };
+    return p;
   }
   pub fn shadow(bounds: Bounds, mask: ContentMask, color: u32, blur: f32, x: f32, y: f32) -> Self {
     p := Self.quad(bounds, mask, color);
@@ -262,9 +272,8 @@ impl Primitive {
     return p;
   }
   pub fn glyph(bounds: Bounds, mask: ContentMask, tile: AtlasTile, color: u32) -> Self {
-    p := Self.quad(bounds, mask, color);
-    p.kind = PrimitiveKind.Glyph;
-    p.tile = tile;
+    p: Self = { .kind = PrimitiveKind.Glyph, .bounds = bounds, .mask = mask, .background = { .first = color, .last = color },
+                .opacity = 1, .tile = tile };
     return p;
   }
   pub fn image(bounds: Bounds, mask: ContentMask, tile: AtlasTile, opacity: f32) -> Self {
@@ -882,6 +891,11 @@ impl NodePlaces {
   }
 }
 
+// Whether a box lies wholly outside a mask's box. Comparisons with NaN are
+// false, so such boxes go on to the full check.
+fn outside(b: &Bounds, m: &Bounds) -> bool {
+  return b.yMin >= m.yMax || b.yMax <= m.yMin || b.xMin >= m.xMax || b.xMax <= m.xMin;
+}
 pub owned struct Scene {
   alloc: AllocRef,
   primitives: Vec<Primitive>,
@@ -1012,7 +1026,56 @@ impl Scene {
     if (self.fixed != 0) return .Ok(self.fixed);
     return self.layerData.asMutSlice()[self.active.layer].tree.insert(bounds.pixels());
   }
+  // The sRGB stops a gradient in another interpolation space mixes to:
+  // 254 between each pair of distinct stops at steps of 1/255, the
+  // samples of Silk's per-pair ramps. Pixels between them interpolate in
+  // sRGB, within a level of Silk's ramp lookup.
+  fn mixedStops(self: &mut Self, bg: &Background) -> Result<Option<StopRange>, AllocError> {
+    pairs := Vec<ColorStop>.new(self.alloc);
+    if (bg.stops.length == 0) {
+      try pairs.push({ bg.first, 0 });
+      try pairs.push({ bg.last, 1 });
+    } else {
+      range := bg.stops;
+      if (range.start > self.stops.len() || range.length > self.stops.len() - range.start) return .Ok(.None);
+      try pairs.pushSlice(self.stops.asSlice()[range.start..range.start + range.length]);
+    }
+    space := bg.interpolation.space;
+    out := Vec<ColorStop>.new(self.alloc);
+    given := pairs.asSlice();
+    try out.push(given[0]);
+    for (i: usize = 1; i < given.len; i++) {
+      a := given[i - 1];
+      b := given[i];
+      if (b.offset > a.offset && a.color != b.color) {
+        from := prepare(rgba(a.color), space);
+        to := prepare(rgba(b.color), space);
+        try out.reserve(254);
+        for (j: u32 = 1; j < 255; j++) {
+          t := @cast<f32>(j) / 255;
+          try out.push({ toWord(mixPrepared(from, to, t, bg.interpolation)), a.offset + (b.offset - a.offset) * t });
+        }
+      }
+      try out.push(b);
+    }
+    return .Ok(.Some(try self.colorStops(out.asSlice())));
+  }
   fn append(self: &mut Self, p: &Primitive, record: bool) -> Result<u32, AllocError> {
+    if (!isSrgb(p.background.interpolation) && p.background.shape != GradientShape.Solid) return self.appendMixed(p, record);
+    return self.appendSrgb(p, record);
+  }
+  fn appendMixed(self: &mut Self, given: &Primitive, record: bool) -> Result<u32, AllocError> {
+    range := match try self.mixedStops(&given.background) { .Some(v) => v, .None => { return .Ok(0); }, };
+    mixed := *given;
+    mixed.background.stops = range;
+    mixed.background.interpolation = Interpolation.srgb();
+    if (given.background.stops.length == 0) {
+      mixed.background.centerX = 0.5; mixed.background.centerY = 0.5;
+      mixed.background.radiusX = 0.5; mixed.background.radiusY = 0.5;
+    }
+    return self.appendSrgb(&mixed, record);
+  }
+  fn appendSrgb(self: &mut Self, p: &Primitive, record: bool) -> Result<u32, AllocError> {
     if (!p.visible() && (p.kind != PrimitiveKind.Layer || self.layerData.asSlice()[p.layer].info.id == 0)) return .Ok(0);
     b := p.paintBounds().intersect(p.mask.bounds);
     if (!b.valid()) return .Ok(0);
@@ -1036,7 +1099,7 @@ impl Scene {
     if (p.kind == PrimitiveKind.Layer || p.alphaLength != 0) return .Ok(0);
     // Only a shadow paints outside its bounds, so anything else its mask
     // hides is dropped before any other work, as Silk's place does first.
-    if (p.kind != PrimitiveKind.Shadow && !p.bounds.intersect(p.mask.bounds).valid()) return .Ok(0);
+    if (p.kind != PrimitiveKind.Shadow && (outside(&p.bounds, &p.mask.bounds) || !p.bounds.intersect(p.mask.bounds).valid())) return .Ok(0);
     return self.append(&p, true);
   }
   pub fn pathCoverage(self: &mut Self, bounds: Bounds, mask: ContentMask, paint: Background, alpha: &[u8]) -> Result<u32, AllocError> {
@@ -1355,7 +1418,12 @@ impl Scene {
   // order, or 0 when it draws nothing.
   pub fn quad(self: &mut Self, q: Quad) -> Result<u32, AllocError> {
     self.typed = true;
-    return self.submit(q.toPrimitive());
+    // Anything hidden is dropped before the primitive is built, as Silk's
+    // place does first.
+    if (outside(&q.bounds, &q.mask.bounds) || !q.bounds.intersect(q.mask.bounds).valid()) return .Ok(0);
+    if (q.background.transparent() && !q.hasBorder()) return .Ok(0);
+    p := q.toPrimitive();
+    return self.append(&p, true);
   }
   pub fn shadow(self: &mut Self, s: Shadow) -> Result<u32, AllocError> {
     self.typed = true;
@@ -1364,13 +1432,16 @@ impl Scene {
   }
   pub fn underline(self: &mut Self, u: Underline) -> Result<u32, AllocError> {
     self.typed = true;
-    if ((u.color & 255) == 0 || !(u.thickness > 0)) return .Ok(0);
-    return self.submit(u.toPrimitive());
+    if ((u.color & 255) == 0 || !(u.thickness > 0) || outside(&u.bounds, &u.mask.bounds) || !u.bounds.intersect(u.mask.bounds).valid()) return .Ok(0);
+    p := u.toPrimitive();
+    return self.append(&p, true);
   }
   pub fn glyph(self: &mut Self, g: GlyphSprite) -> Result<u32, AllocError> {
     self.typed = true;
-    if ((g.color & 255) == 0) return .Ok(0);
-    return self.submit(g.toPrimitive());
+    if ((g.color & 255) == 0 || outside(&g.bounds, &g.mask.bounds) || !g.bounds.intersect(g.mask.bounds).valid()) return .Ok(0);
+    p: Primitive = { .kind = PrimitiveKind.Glyph, .bounds = g.bounds, .mask = g.mask,
+                     .background = { .first = g.color, .last = g.color }, .opacity = 1, .tile = g.tile };
+    return self.append(&p, true);
   }
   pub fn image(self: &mut Self, s: ImageSprite) -> Result<u32, AllocError> {
     self.typed = true;
