@@ -56,4 +56,24 @@ const status = (text, features) => raw('hr_shape', [noto, text, features, empty,
   [noto.length, 0, text.length, features.length, 0, 0, 0, 0, 0]).status
 assert.equal(status(malformed, empty), 2)
 assert.equal(status(empty, malformed), 3)
+// Like main.silk: direction by first letter, unknown directions and scripts
+// fall back, trailing variation bytes, NaN and odd tags are ignored, and
+// features and language have no length limit.
+assert.equal(latin.shape('A', { direction: 'Right' }).direction, 'rtl')
+assert.equal(latin.shape('A', { direction: 'up' }).direction, 'ltr')
+assert.equal(latin.shape('A', { script: 'arabic' }).script, 'Arab')
+assert.equal(latin.shape('A', { script: 'La' }).script, 'Zzzz')
+assert.equal(latin.shape('A', { language: 'en-' + 'abcdefgh-'.repeat(9) + 'x' }).glyphs.length, 1)
+const many = Array.from({ length: 69 }, (_, i) => 'zz' + String(i).padStart(2, '0'))
+assert.deepEqual(latin.shape('AVA', { features: [...many, '-kern'] }).glyphs,
+  latin.shape('AVA', { features: ['-kern'] }).glyphs)
+const odd = new Uint8Array(21)
+new DataView(odd.buffer).setFloat32(4, NaN, true)
+new DataView(odd.buffer).setUint32(8, 0x77676874, true)
+new DataView(odd.buffer).setFloat32(12, Infinity, true)
+const flex = fixture('RobotoFlex.subset.ttf')
+const axes = raw('hr_shape', [flex, Uint8Array.of(87), empty, odd, empty, empty, empty],
+  [flex.length, 0, 1, 0, odd.length, 0, 0, 0, 0])
+assert.equal(axes.status, 0)
+assert.equal(variable.shape('W', { variations: { wght: Infinity } }).coordinates[weight], 1)
 console.log('Shaping, outlines, clusters, axes, language, direction and malformed inputs passed')
