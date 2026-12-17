@@ -80,11 +80,26 @@ export async function instantiate(source) {
     new DataView(memory.buffer).setUint32(slot, ptr, true)
     return 0
   }
+  // Single-precision fused multiply-add. The f32 product is exact in f64; the
+  // sum is rounded to odd so the final rounding to f32 is correct.
+  const bits = new Float64Array(1)
+  const word = new BigInt64Array(bits.buffer)
+  const fmaf = (a, b, c) => {
+    const p = a * b
+    const s = p + c
+    if (!Number.isFinite(s) || s === 0) return Math.fround(s)
+    const v = s - p
+    const err = (p - (s - v)) + (c - v)
+    bits[0] = s
+    if (err !== 0 && (word[0] & 1n) === 0n) word[0] += (err > 0) === (s > 0) ? 1n : -1n
+    return Math.fround(bits[0])
+  }
   const math = {
     sqrt: Math.sqrt, cbrt: Math.cbrt, sin: Math.sin, cos: Math.cos,
     sinf: Math.sin, cosf: Math.cos, logf: Math.log, roundf: x => x < 0 ? -Math.round(-x) : Math.round(x),
     tan: Math.tan, hypot: Math.hypot, ceil: Math.ceil, floor: Math.floor,
     trunc: Math.trunc, log: Math.log, atan2: Math.atan2, pow: Math.pow, fmod: (x, y) => x % y,
+    fmaf,
   }
   const host = { input, output }
   const env = { ...host, ...math, malloc, calloc, realloc, free, posix_memalign }
