@@ -6,7 +6,7 @@
       __defProp(target, name, { get: all[name], enumerable: true });
   };
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/shims/es-abstract.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/shims/es-abstract.mjs
   var apply = Reflect.apply;
   var TypeErr = TypeError;
   var NumberCtor = Number;
@@ -132,7 +132,7 @@
   }
   __name(GetIntrinsic, "GetIntrinsic");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/primordials.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/primordials.mjs
   var { isFinite, isNaN, parseFloat, parseInt } = globalThis;
   var {
     Array,
@@ -284,7 +284,7 @@
   var { log, warn } = console;
   var now = performance && performance.now ? performance.now.bind(performance) : Date.now;
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/temporal.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/temporal.mjs
   var temporal_exports = {};
   __export(temporal_exports, {
     Duration: () => Duration,
@@ -298,14 +298,14 @@
     ZonedDateTime: () => ZonedDateTime
   });
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/assert.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/assert.mjs
   function assertNotReached(message) {
     const reason = message ? ` because ${message}` : "";
     throw new Error2(`assertion failure: code should not be reached${reason}`);
   }
   __name(assertNotReached, "assertNotReached");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/slots.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/slots.mjs
   var EPOCHNANOSECONDS = "slot-epochNanoSeconds";
   var ISO_DATE = "slot-iso-date";
   var ISO_DATE_TIME = "slot-iso-date-time";
@@ -369,7 +369,7 @@
   }
   __name(SetSlot, "SetSlot");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/intrinsicclass.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/intrinsicclass.mjs
   var INTRINSICS = {};
   var customUtilInspectFormatters = {
     ["Intl.DateTimeFormat"](depth, options, inspect) {
@@ -448,7 +448,7 @@
   }
   __name(GetIntrinsic2, "GetIntrinsic");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/math.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/math.mjs
   function TruncatingDivModByPowerOf10(x, p) {
     if (x === 0) return { div: x, mod: x };
     const sign2 = MathSign(x);
@@ -509,7 +509,7 @@
   }
   __name(ApplyUnsignedRoundingMode, "ApplyUnsignedRoundingMode");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/monthcode.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/monthcode.mjs
   var digitsForMonthNumber = [];
   for (let i = 0; i < 100; i++) digitsForMonthNumber[i] = i < 10 ? `0${i}` : `${i}`;
   function ParseMonthCode(argument) {
@@ -530,103 +530,11 @@
   }
   __name(CreateMonthCode, "CreateMonthCode");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/shims/big-integer.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/shims/big-integer.mjs
   var BigIntCtor = BigInt;
-  var NumberCtor2 = Number;
-  var StringCtor2 = String;
   var SyntaxErr = SyntaxError;
   var RangeErr = RangeError;
   var isInteger = Number.isInteger;
-  var getPrototypeOf = Object.getPrototypeOf;
-  var Big = class _Big {
-    static {
-      __name(this, "Big");
-    }
-    constructor(value) {
-      this.value = value;
-    }
-    add(n) {
-      return new _Big(this.value + raw(n));
-    }
-    plus(n) {
-      return new _Big(this.value + raw(n));
-    }
-    subtract(n) {
-      return new _Big(this.value - raw(n));
-    }
-    minus(n) {
-      return new _Big(this.value - raw(n));
-    }
-    multiply(n) {
-      return new _Big(this.value * raw(n));
-    }
-    times(n) {
-      return new _Big(this.value * raw(n));
-    }
-    divide(n) {
-      return new _Big(this.value / raw(n));
-    }
-    divmod(n) {
-      const d = raw(n);
-      return { quotient: new _Big(this.value / d), remainder: new _Big(this.value % d) };
-    }
-    mod(n) {
-      return new _Big(this.value % raw(n));
-    }
-    abs() {
-      return this.value < 0n ? new _Big(-this.value) : this;
-    }
-    negate() {
-      return new _Big(-this.value);
-    }
-    compare(n) {
-      const o = raw(n);
-      return this.value < o ? -1 : this.value > o ? 1 : 0;
-    }
-    lt(n) {
-      return this.value < raw(n);
-    }
-    lesser(n) {
-      return this.value < raw(n);
-    }
-    leq(n) {
-      return this.value <= raw(n);
-    }
-    greater(n) {
-      return this.value > raw(n);
-    }
-    gt(n) {
-      return this.value > raw(n);
-    }
-    geq(n) {
-      return this.value >= raw(n);
-    }
-    equals(n) {
-      return this.value === raw(n);
-    }
-    eq(n) {
-      return this.value === raw(n);
-    }
-    isZero() {
-      return this.value === 0n;
-    }
-    isNegative() {
-      return this.value < 0n;
-    }
-    isEven() {
-      return this.value % 2n === 0n;
-    }
-    toJSNumber() {
-      return NumberCtor2(this.value);
-    }
-    valueOf() {
-      return NumberCtor2(this.value);
-    }
-    toString() {
-      return StringCtor2(this.value);
-    }
-  };
-  var BigPrototype = Big.prototype;
   function raw(n) {
     if (typeof n === "bigint") return n;
     if (typeof n === "number") {
@@ -640,120 +548,119 @@
         throw new SyntaxErr("Invalid integer: " + n);
       }
     }
-    if (n instanceof Big) return n.value;
     return BigIntCtor(n);
   }
   __name(raw, "raw");
   function bigInt(n) {
-    if (n !== null && typeof n === "object" && getPrototypeOf(n) === BigPrototype) return n;
-    return new Big(raw(n === void 0 ? 0 : n));
+    return typeof n === "bigint" ? n : raw(n === void 0 ? 0 : n);
   }
   __name(bigInt, "bigInt");
-  bigInt.zero = new Big(0n);
-  bigInt.one = new Big(1n);
-  bigInt.isInstance = (x) => x !== null && typeof x === "object" && getPrototypeOf(x) === BigPrototype;
-  bigInt.min = (a, b) => {
-    const x = bigInt(a), y = bigInt(b);
-    return x.value <= y.value ? x : y;
-  };
-  bigInt.max = (a, b) => {
-    const x = bigInt(a), y = bigInt(b);
-    return x.value >= y.value ? x : y;
-  };
+  bigInt.zero = 0n;
+  bigInt.one = 1n;
+  bigInt.isInstance = (x) => typeof x === "bigint";
+  bigInt.min = (a, b) => a <= b ? a : b;
+  bigInt.max = (a, b) => a >= b ? a : b;
+  bigInt.abs = (a) => a < 0n ? -a : a;
+  bigInt.compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/timeduration.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/timeduration.mjs
+  var NS_PER_SECOND = 1000000000n;
   var TimeDuration = class _TimeDuration {
     static {
       __name(this, "TimeDuration");
     }
-    static MAX = bigInt("9007199254740991999999999");
-    static ZERO = new _TimeDuration(bigInt.zero);
+    static MAX = 9007199254740991999999999n;
+    static ZERO = new _TimeDuration(0n);
     constructor(totalNs) {
       0;
-      this.totalNs = bigInt(totalNs);
+      totalNs = bigInt(totalNs);
+      this.totalNs = totalNs;
       0;
-      const { quotient, remainder } = this.totalNs.divmod(1e9);
-      this.sec = quotient.toJSNumber();
-      this.subsec = remainder.toJSNumber();
+      this.sec = Number2(totalNs / NS_PER_SECOND);
+      this.subsec = Number2(totalNs % NS_PER_SECOND);
       0;
       0;
     }
     static #validateNew(totalNs, operation) {
-      if (totalNs.abs().greater(_TimeDuration.MAX)) {
+      if (bigInt.abs(totalNs) > _TimeDuration.MAX) {
         throw new RangeError2(`${operation} of duration time units cannot exceed ${_TimeDuration.MAX} s`);
       }
       return new _TimeDuration(totalNs);
     }
     static fromEpochNsDiff(epochNanosecondsFrom, epochNanosecondsTo) {
-      const diff = bigInt(epochNanosecondsTo).subtract(epochNanosecondsFrom);
+      const diff = bigInt(epochNanosecondsTo) - bigInt(epochNanosecondsFrom);
       return new _TimeDuration(diff);
     }
     static fromComponents(h, min, s, ms, \u00B5s, ns) {
-      const totalNs = bigInt(ns).add(bigInt(\u00B5s).multiply(1e3)).add(bigInt(ms).multiply(1e6)).add(bigInt(s).multiply(1e9)).add(bigInt(min).multiply(6e10)).add(bigInt(h).multiply(36e11));
+      const totalNs = bigInt(ns) + bigInt(\u00B5s) * 1000n + bigInt(ms) * 1000000n + bigInt(s) * NS_PER_SECOND + bigInt(min) * 60000000000n + bigInt(h) * 3600000000000n;
       return _TimeDuration.#validateNew(totalNs, "total");
     }
     abs() {
-      return new _TimeDuration(this.totalNs.abs());
+      return new _TimeDuration(bigInt.abs(this.totalNs));
     }
     add(other) {
-      return _TimeDuration.#validateNew(this.totalNs.add(other.totalNs), "sum");
+      return _TimeDuration.#validateNew(this.totalNs + other.totalNs, "sum");
     }
     add24HourDays(days) {
       0;
-      return _TimeDuration.#validateNew(this.totalNs.add(bigInt(days).multiply(864e11)), "sum");
+      return _TimeDuration.#validateNew(this.totalNs + bigInt(days) * 86400000000000n, "sum");
     }
     addToEpochNs(epochNs) {
-      return bigInt(epochNs).add(this.totalNs);
+      return bigInt(epochNs) + this.totalNs;
     }
     cmp(other) {
-      return this.totalNs.compare(other.totalNs);
+      return bigInt.compare(this.totalNs, other.totalNs);
     }
     divmod(n) {
       0;
-      const { quotient, remainder } = this.totalNs.divmod(n);
-      const q = quotient.toJSNumber();
-      const r = new _TimeDuration(remainder);
+      n = bigInt(n);
+      const q = Number2(this.totalNs / n);
+      const r = new _TimeDuration(this.totalNs % n);
       return { quotient: q, remainder: r };
     }
     fdiv(n) {
       n = bigInt(n);
       0;
-      let { quotient, remainder } = this.totalNs.divmod(n);
+      const quotient = this.totalNs / n;
+      let remainder = this.totalNs % n;
       const precision = 50;
       const decimalDigits = [];
       let digit;
-      const sign2 = (this.totalNs.geq(0) ? 1 : -1) * MathSign(n);
-      while (!remainder.isZero() && decimalDigits.length < precision) {
-        remainder = remainder.multiply(10);
-        ({ quotient: digit, remainder } = remainder.divmod(n));
-        Call(ArrayPrototypePush, decimalDigits, [MathAbs(digit.toJSNumber())]);
+      const sign2 = (this.totalNs >= 0n ? 1 : -1) * (n < 0n ? -1 : 1);
+      while (remainder !== 0n && decimalDigits.length < precision) {
+        remainder = remainder * 10n;
+        digit = remainder / n;
+        remainder = remainder % n;
+        Call(ArrayPrototypePush, decimalDigits, [MathAbs(Number2(digit))]);
       }
-      return sign2 * Number2(quotient.abs().toString() + "." + Call(ArrayPrototypeJoin, decimalDigits, [""]));
+      return sign2 * Number2("" + bigInt.abs(quotient) + "." + Call(ArrayPrototypeJoin, decimalDigits, [""]));
     }
     isZero() {
-      return this.totalNs.isZero();
+      return this.totalNs === 0n;
     }
     round(increment, mode) {
-      const { quotient, remainder } = this.totalNs.divmod(increment);
-      const sign2 = this.totalNs.lt(0) ? "negative" : "positive";
-      const r1 = quotient.abs().multiply(increment);
-      const r2 = r1.add(increment);
-      const cmp = remainder.multiply(2).abs().compare(increment);
-      const even = quotient.isEven();
+      increment = bigInt(increment);
+      const quotient = this.totalNs / increment;
+      const remainder = this.totalNs % increment;
+      const sign2 = this.totalNs < 0n ? "negative" : "positive";
+      const r1 = bigInt.abs(quotient) * increment;
+      const r2 = r1 + increment;
+      const cmp = bigInt.compare(bigInt.abs(remainder * 2n), increment);
+      const even = quotient % 2n === 0n;
       const unsignedRoundingMode = GetUnsignedRoundingMode(mode, sign2);
-      const rounded = remainder.isZero() ? r1 : ApplyUnsignedRoundingMode(r1, r2, cmp, even, unsignedRoundingMode);
-      const result = sign2 === "positive" ? rounded : rounded.multiply(-1);
+      const rounded = remainder === 0n ? r1 : ApplyUnsignedRoundingMode(r1, r2, cmp, even, unsignedRoundingMode);
+      const result = sign2 === "positive" ? rounded : -rounded;
       return _TimeDuration.#validateNew(result, "rounding");
     }
     sign() {
-      return this.cmp(new _TimeDuration(0n));
+      return this.totalNs < 0n ? -1 : this.totalNs > 0n ? 1 : 0;
     }
     subtract(other) {
-      return _TimeDuration.#validateNew(this.totalNs.subtract(other.totalNs), "difference");
+      return _TimeDuration.#validateNew(this.totalNs - other.totalNs, "difference");
     }
   };
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/regex.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/regex.mjs
   var offsetIdentifierNoCapture = /(?:[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)/;
   var tzComponent = /[A-Za-z._][A-Za-z._0-9+-]*/;
   var timeZoneID = new RegExp(
@@ -854,7 +761,7 @@
   );
   var duration = new RegExp(`^([+-])?P${durationDate.source}(?:T(?!$)${durationTime.source})?$`, "i");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/native.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/native.mjs
   var hook = globalThis.__temporal;
   delete globalThis.__temporal;
   var MapCtor = Map;
@@ -906,7 +813,7 @@
   }
   __name(calendar, "calendar");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/ecmascript.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/ecmascript.mjs
   var MILLISECONDS_PER_DAY = 864e5;
   var NANOSECONDS_PER_DAY = MILLISECONDS_PER_DAY * 1e6;
   var NANOSECONDS_PER_HOUR = 36e11;
@@ -915,10 +822,11 @@
   var NANOSECONDS_PER_MILLISECOND = 1e6;
   var NANOSECONDS_PER_MICROSECOND = 1e3;
   var MS_MAX = MILLISECONDS_PER_DAY * 1e8;
-  var NS_MIN = bigInt(NANOSECONDS_PER_DAY).multiply(-1e8);
-  var NS_MAX = bigInt(NANOSECONDS_PER_DAY).multiply(1e8);
-  var DATETIME_NS_MIN = NS_MIN.subtract(NANOSECONDS_PER_DAY).add(bigInt.one);
-  var DATETIME_NS_MAX = NS_MAX.add(NANOSECONDS_PER_DAY).subtract(bigInt.one);
+  var DAY_NS = 86400000000000n;
+  var NS_MIN = DAY_NS * -100000000n;
+  var NS_MAX = DAY_NS * 100000000n;
+  var DATETIME_NS_MIN = NS_MIN - DAY_NS + 1n;
+  var DATETIME_NS_MAX = NS_MAX + DAY_NS - 1n;
   var YEAR_MIN = -271821;
   var YEAR_MAX = 275760;
   var BEFORE_FIRST_DST = ISODateToEpochDays(1847, 1, 1) * MILLISECONDS_PER_DAY;
@@ -2205,7 +2113,7 @@
     const possibleEpochNs = GetPossibleEpochNanoseconds(timeZone, dt);
     for (let index = 0; index < possibleEpochNs.length; index++) {
       const candidate = possibleEpochNs[index];
-      const candidateOffset = utcEpochNs.subtract(candidate).toJSNumber();
+      const candidateOffset = Number2(utcEpochNs - candidate);
       const roundedCandidateOffset = RoundNumberToIncrement(candidateOffset, NANOSECONDS_PER_MINUTE, "halfExpand");
       if (candidateOffset === offsetNs || matchMinute && roundedCandidateOffset === offsetNs) {
         return candidate;
@@ -2609,10 +2517,10 @@
     }
     if (disambiguation === "reject") throw new RangeError2("multiple instants found");
     const utcns = GetUTCEpochNanoseconds(isoDateTime);
-    const dayBefore = utcns.minus(NANOSECONDS_PER_DAY);
+    const dayBefore = utcns - DAY_NS;
     ValidateEpochNanoseconds(dayBefore);
     const offsetBefore = GetOffsetNanosecondsFor(timeZone, dayBefore);
-    const dayAfter = utcns.plus(NANOSECONDS_PER_DAY);
+    const dayAfter = utcns + DAY_NS;
     ValidateEpochNanoseconds(dayAfter);
     const offsetAfter = GetOffsetNanosecondsFor(timeZone, dayAfter);
     const nanoseconds = offsetAfter - offsetBefore;
@@ -2675,7 +2583,7 @@
     if (possibleEpochNs.length) return possibleEpochNs[0];
     0;
     const utcns = GetUTCEpochNanoseconds(isoDateTime);
-    const dayBefore = utcns.minus(NANOSECONDS_PER_DAY);
+    const dayBefore = utcns - DAY_NS;
     ValidateEpochNanoseconds(dayBefore);
     return GetNamedTimeZoneNextTransition(timeZone, dayBefore);
   }
@@ -2739,7 +2647,7 @@
   __name(TemporalInstantToString, "TemporalInstantToString");
   function formatAsDecimalNumber(num) {
     if (num <= NumberMaxSafeInteger) return Call(NumberPrototypeToString, num, [10]);
-    return bigInt(num).toString();
+    return "" + bigInt(num);
   }
   __name(formatAsDecimalNumber, "formatAsDecimalNumber");
   function TemporalDurationToString(duration2, precision) {
@@ -2889,13 +2797,15 @@
   }
   __name(GetAvailableNamedTimeZoneIdentifier, "GetAvailableNamedTimeZoneIdentifier");
   function floorSeconds(epochNanoseconds) {
-    const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e9);
-    return +remainder < 0 ? +quotient - 1 : +quotient;
+    const ns = bigInt(epochNanoseconds);
+    const quotient = Number2(ns / 1000000000n);
+    return ns % 1000000000n < 0n ? quotient - 1 : quotient;
   }
   __name(floorSeconds, "floorSeconds");
   function ceilSeconds(epochNanoseconds) {
-    const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e9);
-    return +remainder > 0 ? +quotient + 1 : +quotient;
+    const ns = bigInt(epochNanoseconds);
+    const quotient = Number2(ns / 1000000000n);
+    return ns % 1000000000n > 0n ? quotient + 1 : quotient;
   }
   __name(ceilSeconds, "ceilSeconds");
   function GetNamedTimeZoneOffsetNanoseconds(id, epochNanoseconds) {
@@ -2924,13 +2834,13 @@
     } = isoDateTime;
     const epochDays = ISODateToEpochDays(year, month, day);
     const nanosecondOfDay = hour2 * 36e11 + minute2 * 6e10 + second2 * 1e9 + millisecond * 1e6 + microsecond * 1e3 + nanosecond;
-    return bigInt(epochDays).multiply(NANOSECONDS_PER_DAY).plus(nanosecondOfDay);
+    return BigInt2(epochDays) * DAY_NS + BigInt2(nanosecondOfDay);
   }
   __name(GetUTCEpochNanoseconds, "GetUTCEpochNanoseconds");
   function GetISOPartsFromEpoch(epochNanoseconds) {
-    const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e6);
-    let epochMilliseconds = +quotient;
-    let nanos = +remainder;
+    const ns = bigInt(epochNanoseconds);
+    let epochMilliseconds = Number2(ns / 1000000n);
+    let nanos = Number2(ns % 1000000n);
     if (nanos < 0) {
       nanos += 1e6;
       epochMilliseconds -= 1;
@@ -2966,7 +2876,7 @@
     const {
       isoDate: { year, month, day },
       time: { hour: hour2, minute: minute2, second: second2, millisecond, microsecond, nanosecond }
-    } = GetISOPartsFromEpoch(bigInt(epochNanoseconds).plus(offsetNs));
+    } = GetISOPartsFromEpoch(bigInt(epochNanoseconds) + BigInt2(offsetNs));
     return BalanceISODateTime(year, month, day, hour2, minute2, second2, millisecond, microsecond, nanosecond);
   }
   __name(GetNamedTimeZoneDateTimeParts, "GetNamedTimeZoneDateTimeParts");
@@ -2974,30 +2884,30 @@
     if (id === "UTC") return null;
     const seconds = nextTransitionSeconds(id, floorSeconds(epochNanoseconds));
     if (seconds === null) return null;
-    const result = bigInt(seconds).multiply(1e9);
-    return result.greater(NS_MAX) ? null : result;
+    const result = BigInt2(seconds) * 1000000000n;
+    return result > NS_MAX ? null : result;
   }
   __name(GetNamedTimeZoneNextTransition, "GetNamedTimeZoneNextTransition");
   function GetNamedTimeZonePreviousTransition(id, epochNanoseconds) {
     if (id === "UTC") return null;
     const seconds = previousTransitionSeconds(id, ceilSeconds(epochNanoseconds));
     if (seconds === null) return null;
-    const result = bigInt(seconds).multiply(1e9);
-    return result.lesser(NS_MIN) ? null : result;
+    const result = BigInt2(seconds) * 1000000000n;
+    return result < NS_MIN ? null : result;
   }
   __name(GetNamedTimeZonePreviousTransition, "GetNamedTimeZonePreviousTransition");
   function GetNamedTimeZoneEpochNanoseconds(id, isoDateTime) {
     let ns = GetUTCEpochNanoseconds(isoDateTime);
-    let nsEarlier = ns.minus(NANOSECONDS_PER_DAY);
-    if (nsEarlier.lesser(NS_MIN)) nsEarlier = NS_MIN;
-    let nsLater = ns.plus(NANOSECONDS_PER_DAY);
-    if (nsLater.greater(NS_MAX)) nsLater = NS_MAX;
+    let nsEarlier = ns - DAY_NS;
+    if (nsEarlier < NS_MIN) nsEarlier = NS_MIN;
+    let nsLater = ns + DAY_NS;
+    if (nsLater > NS_MAX) nsLater = NS_MAX;
     const earlierOffsetNs = GetNamedTimeZoneOffsetNanoseconds(id, nsEarlier);
     const laterOffsetNs = GetNamedTimeZoneOffsetNanoseconds(id, nsLater);
     const found = earlierOffsetNs === laterOffsetNs ? [earlierOffsetNs] : [earlierOffsetNs, laterOffsetNs];
     const candidates = Call(ArrayPrototypeMap, found, [
       (offsetNanoseconds) => {
-        const epochNanoseconds = bigInt(ns).minus(offsetNanoseconds);
+        const epochNanoseconds = ns - BigInt2(offsetNanoseconds);
         const parts = GetNamedTimeZoneDateTimeParts(id, epochNanoseconds);
         if (CompareISODateTime(isoDateTime, parts) !== 0) return void 0;
         ValidateEpochNanoseconds(epochNanoseconds);
@@ -3255,7 +3165,7 @@
   function RejectDateRange(isoDate) {
     const isoDateTime = { isoDate, time: NoonTimeRecord() };
     const ns = GetUTCEpochNanoseconds(isoDateTime);
-    if (ns.lesser(DATETIME_NS_MIN) || ns.greater(DATETIME_NS_MAX)) {
+    if (ns < DATETIME_NS_MIN || ns > DATETIME_NS_MAX) {
       const dateString = ISODateToString(isoDateTime.isoDate);
       throw new RangeError2(`${dateString} is outside of supported range`);
     }
@@ -3263,7 +3173,7 @@
   __name(RejectDateRange, "RejectDateRange");
   function RejectDateTimeRange(isoDateTime) {
     const ns = GetUTCEpochNanoseconds(isoDateTime);
-    if (ns.lesser(DATETIME_NS_MIN) || ns.greater(DATETIME_NS_MAX)) {
+    if (ns < DATETIME_NS_MIN || ns > DATETIME_NS_MAX) {
       const dateTimeString = ISODateTimeToString(isoDateTime, "iso8601", "auto", "never");
       throw new RangeError2(`${dateTimeString} is outside of supported range`);
     }
@@ -3275,7 +3185,7 @@
   }
   __name(AssertISODateTimeWithinLimits, "AssertISODateTimeWithinLimits");
   function IsWithinEpochNanosecondsInterval(epochNanoseconds) {
-    return !(epochNanoseconds.lesser(NS_MIN) || epochNanoseconds.greater(NS_MAX));
+    return !(epochNanoseconds < NS_MIN || epochNanoseconds > NS_MAX);
   }
   __name(IsWithinEpochNanosecondsInterval, "IsWithinEpochNanosecondsInterval");
   function ValidateEpochNanoseconds(epochNanoseconds) {
@@ -3535,9 +3445,9 @@
   }
   __name(DifferenceISODateTime, "DifferenceISODateTime");
   function DifferenceZonedDateTime(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar2, largestUnit) {
-    const nsDiff = epochNanosecondsTo.subtract(epochNanosecondsFrom);
-    if (nsDiff.isZero()) return { date: ZeroDateDuration(), time: TimeDuration.ZERO };
-    const sign2 = nsDiff.lt(0) ? 1 : -1;
+    const nsDiff = epochNanosecondsTo - epochNanosecondsFrom;
+    if (nsDiff === 0n) return { date: ZeroDateDuration(), time: TimeDuration.ZERO };
+    const sign2 = nsDiff < 0n ? 1 : -1;
     const isoDtStart = GetISODateTimeFor(timeZone, epochNanosecondsFrom);
     const isoDtEnd = GetISODateTimeFor(timeZone, epochNanosecondsTo);
     if (isoDtStart.isoDate.year === isoDtEnd.isoDate.year && isoDtStart.isoDate.month === isoDtEnd.isoDate.month && isoDtStart.isoDate.day === isoDtEnd.isoDate.day) {
@@ -3639,7 +3549,7 @@
     );
     var { r1, r2, startEpochNs, endEpochNs, startDuration, endDuration } = nudgeWindow;
     if (sign2 === 1) {
-      if (!(nudgeWindow.startEpochNs.leq(destEpochNs) && destEpochNs.leq(nudgeWindow.endEpochNs))) {
+      if (!(nudgeWindow.startEpochNs <= destEpochNs && destEpochNs <= nudgeWindow.endEpochNs)) {
         nudgeWindow = ComputeNudgeWindow(
           sign2,
           duration2,
@@ -3655,7 +3565,7 @@
         didExpandCalendarUnit = true;
       }
     } else if (sign2 == -1) {
-      if (!(nudgeWindow.endEpochNs.leq(destEpochNs) && destEpochNs.leq(nudgeWindow.startEpochNs))) {
+      if (!(nudgeWindow.endEpochNs <= destEpochNs && destEpochNs <= nudgeWindow.startEpochNs)) {
         nudgeWindow = ComputeNudgeWindow(
           sign2,
           duration2,
@@ -3681,7 +3591,7 @@
     const roundedUnit = numerator.isZero() ? MathAbs(r1) : !numerator.cmp(denominator) ? MathAbs(r2) : ApplyUnsignedRoundingMode(MathAbs(r1), MathAbs(r2), cmp, even, unsignedRoundingMode);
     let total = null;
     if (increment === 1) {
-      const fakeNumerator = new TimeDuration(denominator.totalNs.times(r1).add(numerator.totalNs.times(sign2)));
+      const fakeNumerator = new TimeDuration(denominator.totalNs * BigInt2(r1) + numerator.totalNs * BigInt2(sign2));
       total = fakeNumerator.fdiv(denominator.totalNs);
       0;
     }
@@ -3729,7 +3639,7 @@
   function NudgeToDayOrTime(duration2, destEpochNs, largestUnit, increment, smallestUnit, roundingMode) {
     const timeDuration = duration2.time.add24HourDays(duration2.date.days);
     const unitLength = Call(MapPrototypeGet, NS_PER_TIME_UNIT, [smallestUnit]);
-    const roundedTime = timeDuration.round(bigInt(increment).multiply(unitLength), roundingMode);
+    const roundedTime = timeDuration.round(BigInt2(increment) * BigInt2(unitLength), roundingMode);
     const diffTime = roundedTime.subtract(timeDuration);
     const { quotient: wholeDays } = timeDuration.divmod(NANOSECONDS_PER_DAY);
     const { quotient: roundedWholeDays } = roundedTime.divmod(NANOSECONDS_PER_DAY);
@@ -3786,7 +3696,7 @@
       } else {
         endEpochNs = GetUTCEpochNanoseconds(endDateTime);
       }
-      const didExpandToEnd = nudgedEpochNs.compare(endEpochNs) !== -sign2;
+      const didExpandToEnd = bigInt.compare(nudgedEpochNs, endEpochNs) !== -sign2;
       if (didExpandToEnd) {
         duration2 = { date: endDuration, time: TimeDuration.ZERO };
       } else {
@@ -3895,7 +3805,7 @@
     RejectDateTimeRange(isoDateTime1);
     RejectDateTimeRange(isoDateTime2);
     const duration2 = DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar2, unit);
-    if (unit === "nanosecond") return duration2.time.totalNs.toJSNumber();
+    if (unit === "nanosecond") return Number2(duration2.time.totalNs);
     const originEpochNs = GetUTCEpochNanoseconds(isoDateTime1);
     const destEpochNs = GetUTCEpochNanoseconds(isoDateTime2);
     return TotalRelativeDuration(duration2, originEpochNs, destEpochNs, isoDateTime1, null, calendar2, unit);
@@ -4150,7 +4060,7 @@
           "When calculating difference between time zones, largestUnit must be 'hours' or smaller because day lengths can vary between time zones due to DST or time zone offset changes."
         );
       }
-      if (ns1.equals(ns2)) return new Duration2();
+      if (ns1 === ns2) return new Duration2();
       const duration2 = DifferenceZonedDateTimeWithRounding(
         ns1,
         ns2,
@@ -4317,19 +4227,21 @@
   }
   __name(RoundNumberToIncrement, "RoundNumberToIncrement");
   function RoundNumberToIncrementAsIfPositive(quantity, increment, mode) {
-    const { quotient, remainder } = quantity.divmod(increment);
+    increment = bigInt(increment);
+    const quotient = quantity / increment;
+    const remainder = quantity % increment;
     const unsignedRoundingMode = GetUnsignedRoundingMode(mode, "positive");
     let r1, r2;
-    if (quantity.lt(0)) {
-      r1 = quotient.add(-1);
+    if (quantity < 0n) {
+      r1 = quotient - 1n;
       r2 = quotient;
     } else {
       r1 = quotient;
-      r2 = quotient.add(1);
+      r2 = quotient + 1n;
     }
-    const cmp = remainder.times(2).abs().compare(increment) * (quantity.lt(0) ? -1 : 1);
-    const rounded = remainder.isZero() ? quotient : ApplyUnsignedRoundingMode(r1, r2, cmp, r1.isEven(), unsignedRoundingMode);
-    return rounded.times(increment);
+    const cmp = bigInt.compare(bigInt.abs(remainder * 2n), increment) * (quantity < 0n ? -1 : 1);
+    const rounded = remainder === 0n ? quotient : ApplyUnsignedRoundingMode(r1, r2, cmp, r1 % 2n === 0n, unsignedRoundingMode);
+    return rounded * increment;
   }
   __name(RoundNumberToIncrementAsIfPositive, "RoundNumberToIncrementAsIfPositive");
   function RoundTemporalInstant(epochNs, increment, unit, roundingMode) {
@@ -4388,7 +4300,7 @@
   __name(RoundTime, "RoundTime");
   function RoundTimeDuration(timeDuration, increment, unit, roundingMode) {
     const divisor = Call(MapPrototypeGet, NS_PER_TIME_UNIT, [unit]);
-    return timeDuration.round(bigInt(divisor).multiply(increment), roundingMode);
+    return timeDuration.round(BigInt2(divisor) * BigInt2(increment), roundingMode);
   }
   __name(RoundTimeDuration, "RoundTimeDuration");
   function TotalTimeDuration(timeDuration, unit) {
@@ -4420,15 +4332,16 @@
   }
   __name(CompareISODateTime, "CompareISODateTime");
   function epochNsToMs(epochNanoseconds, mode) {
-    const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e6);
-    let epochMilliseconds = +quotient;
-    if (mode === "floor" && +remainder < 0) epochMilliseconds -= 1;
-    if (mode === "ceil" && +remainder > 0) epochMilliseconds += 1;
+    const ns = bigInt(epochNanoseconds);
+    let epochMilliseconds = Number2(ns / 1000000n);
+    const remainder = ns % 1000000n;
+    if (mode === "floor" && remainder < 0n) epochMilliseconds -= 1;
+    if (mode === "ceil" && remainder > 0n) epochMilliseconds += 1;
     return epochMilliseconds;
   }
   __name(epochNsToMs, "epochNsToMs");
   function BigIntIfAvailable(wrapper) {
-    return typeof BigInt2 === "undefined" ? wrapper : wrapper.value;
+    return wrapper;
   }
   __name(BigIntIfAvailable, "BigIntIfAvailable");
   function ToBigInt(arg) {
@@ -4527,7 +4440,7 @@
   var OFFSET = new RegExp(`^${offset.source}$`);
   var OFFSET_WITH_PARTS = new RegExp(`^${offsetWithParts.source}$`);
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/calendar.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/calendar.mjs
   function arrayFromSet(src) {
     const valuesIterator = Call(SetPrototypeValues, src, []);
     const result = [];
@@ -5154,7 +5067,7 @@
   __name(calendarImpl, "calendarImpl");
   DefineIntrinsic("calendarImpl", calendarImpl);
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/intl.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/intl.mjs
   var intl_exports = {};
   __export(intl_exports, {
     CreateDateTimeFormat: () => CreateDateTimeFormat,
@@ -5209,7 +5122,7 @@
   function adjustRenderedWeekday(polyfilledFormatter, realFormatter, originalEpochMs, renderedValue, dayAdjust) {
     if (dayAdjust === 0) return renderedValue;
     const options = Call(IntlDateTimeFormatPrototypeResolvedOptions, realFormatter, []);
-    const zdt = CreateTemporalZonedDateTime(bigInt(originalEpochMs).multiply(1e6), options.timeZone);
+    const zdt = CreateTemporalZonedDateTime(bigInt(originalEpochMs) * 1000000n, options.timeZone);
     options.timeZone = "UTC";
     const weekdayFormatter = new IntlDateTimeFormat(GetSlot(polyfilledFormatter, LOCALE), options);
     const weekdayParts = Call(IntlDateTimeFormatPrototypeFormatToParts, weekdayFormatter, [
@@ -5804,11 +5717,11 @@
       ValidateEpochNanoseconds(epochNs);
     } catch (e) {
       if (!(e instanceof RangeError2)) throw e;
-      const minAdjust = MathCeil(epochNs.abs().subtract(NS_MAX).toJSNumber() / NANOSECONDS_PER_DAY);
-      const dayAdjust = minAdjust * (epochNs.geq(0) ? -1 : 1);
+      const minAdjust = MathCeil(Number2(bigInt.abs(epochNs) - NS_MAX) / NANOSECONDS_PER_DAY);
+      const dayAdjust = minAdjust * (epochNs >= 0n ? -1 : 1);
       return {
         dayAdjust,
-        epochNs: epochNs.add(dayAdjust * NANOSECONDS_PER_DAY)
+        epochNs: epochNs + bigInt(dayAdjust) * 86400000000000n
       };
     }
     return { dayAdjust: 0, epochNs };
@@ -5941,7 +5854,7 @@
     }, "formatToParts");
   }
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/instant.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/instant.mjs
   var Instant = class _Instant {
     static {
       __name(this, "Instant");
@@ -6022,7 +5935,7 @@
       other = ToTemporalInstant(other);
       const one = GetSlot(this, EPOCHNANOSECONDS);
       const two = GetSlot(other, EPOCHNANOSECONDS);
-      return bigInt(one).equals(two);
+      return one === two;
     }
     toString(options = void 0) {
       if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
@@ -6058,7 +5971,7 @@
     }
     static fromEpochMilliseconds(epochMilliseconds) {
       epochMilliseconds = ToNumber(epochMilliseconds);
-      const epochNanoseconds = bigInt(epochMilliseconds).multiply(1e6);
+      const epochNanoseconds = bigInt(epochMilliseconds) * 1000000n;
       ValidateEpochNanoseconds(epochNanoseconds);
       return new _Instant(epochNanoseconds);
     }
@@ -6075,14 +5988,14 @@
       two = ToTemporalInstant(two);
       one = GetSlot(one, EPOCHNANOSECONDS);
       two = GetSlot(two, EPOCHNANOSECONDS);
-      if (bigInt(one).lesser(two)) return -1;
-      if (bigInt(one).greater(two)) return 1;
+      if (one < two) return -1;
+      if (one > two) return 1;
       return 0;
     }
   };
   MakeIntrinsicClass(Instant, "Temporal.Instant");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/plaindate.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/plaindate.mjs
   var PlainDate = class {
     static {
       __name(this, "PlainDate");
@@ -6296,7 +6209,7 @@
   };
   MakeIntrinsicClass(PlainDate, "Temporal.PlainDate");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/plaindatetime.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/plaindatetime.mjs
   var PlainDateTime = class {
     static {
       __name(this, "PlainDateTime");
@@ -6564,7 +6477,7 @@
   };
   MakeIntrinsicClass(PlainDateTime, "Temporal.PlainDateTime");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/duration.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/duration.mjs
   var Duration = class _Duration {
     static {
       __name(this, "Duration");
@@ -6900,7 +6813,7 @@
         const epochNs = GetSlot(zonedRelativeTo, EPOCHNANOSECONDS);
         const after1 = AddZonedDateTime(epochNs, timeZone, calendar2, duration1);
         const after2 = AddZonedDateTime(epochNs, timeZone, calendar2, duration2);
-        return ComparisonResult(after1.minus(after2).toJSNumber());
+        return bigInt.compare(after1, after2);
       }
       let d1 = duration1.date.days;
       let d2 = duration2.date.days;
@@ -6918,7 +6831,7 @@
   };
   MakeIntrinsicClass(Duration, "Temporal.Duration");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/plainmonthday.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/plainmonthday.mjs
   var PlainMonthDay = class {
     static {
       __name(this, "PlainMonthDay");
@@ -7011,7 +6924,7 @@
   };
   MakeIntrinsicClass(PlainMonthDay, "Temporal.PlainMonthDay");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/now.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/now.mjs
   function SystemDateTime(timeZone) {
     return GetISODateTimeFor(timeZone, SystemUTCEpochNanoSeconds());
   }
@@ -7057,7 +6970,7 @@
     configurable: true
   });
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/plaintime.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/plaintime.mjs
   var PlainTime = class _PlainTime {
     static {
       __name(this, "PlainTime");
@@ -7198,7 +7111,7 @@
   };
   MakeIntrinsicClass(PlainTime, "Temporal.PlainTime");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/plainyearmonth.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/plainyearmonth.mjs
   var PlainYearMonth = class {
     static {
       __name(this, "PlainYearMonth");
@@ -7347,7 +7260,7 @@
   };
   MakeIntrinsicClass(PlainYearMonth, "Temporal.PlainYearMonth");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/zoneddatetime.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/zoneddatetime.mjs
   var customResolvedOptions = DateTimeFormat.prototype.resolvedOptions;
   var ZonedDateTime = class _ZonedDateTime {
     static {
@@ -7619,8 +7532,8 @@
         const startNs = GetStartOfDay(timeZone, dateStart);
         0;
         const endNs = GetStartOfDay(timeZone, dateEnd);
-        if (thisNs.geq(endNs)) thisNs = endNs.minus(bigInt.one);
-        const dayLengthNs = endNs.subtract(startNs);
+        if (thisNs >= endNs) thisNs = endNs - 1n;
+        const dayLengthNs = endNs - startNs;
         const dayProgressNs = TimeDuration.fromEpochNsDiff(startNs, thisNs);
         const roundedDayNs = dayProgressNs.round(dayLengthNs, roundingMode);
         epochNanoseconds = roundedDayNs.addToEpochNs(startNs);
@@ -7646,7 +7559,7 @@
       other = ToTemporalZonedDateTime(other);
       const one = GetSlot(this, EPOCHNANOSECONDS);
       const two = GetSlot(other, EPOCHNANOSECONDS);
-      if (!bigInt(one).equals(two)) return false;
+      if (one !== two) return false;
       if (!TimeZoneEquals(GetSlot(this, TIME_ZONE), GetSlot(other, TIME_ZONE))) return false;
       return CalendarEquals(GetSlot(this, CALENDAR), GetSlot(other, CALENDAR));
     }
@@ -7750,8 +7663,8 @@
       two = ToTemporalZonedDateTime(two);
       const ns1 = GetSlot(one, EPOCHNANOSECONDS);
       const ns2 = GetSlot(two, EPOCHNANOSECONDS);
-      if (bigInt(ns1).lesser(ns2)) return -1;
-      if (bigInt(ns1).greater(ns2)) return 1;
+      if (ns1 < ns2) return -1;
+      if (ns1 > ns2) return 1;
       return 0;
     }
   };
@@ -7761,19 +7674,19 @@
   }
   __name(dateTime, "dateTime");
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/legacydate.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/legacydate.mjs
   var LegacyDateImpl = class {
     static {
       __name(this, "LegacyDateImpl");
     }
     toTemporalInstant() {
-      const epochNanoseconds = bigInt(Call(DatePrototypeValueOf, this, [])).multiply(1e6);
+      const epochNanoseconds = bigInt(Call(DatePrototypeValueOf, this, [])) * 1000000n;
       return new Instant(BigIntIfAvailable(epochNanoseconds));
     }
   };
   var toTemporalInstant = LegacyDateImpl.prototype.toTemporalInstant;
 
-  // ../../../../../tmp/tmp.2RrYqBlwUq/polyfill/shim.mjs
+  // ../../../../../tmp/tmp.tAHhplGRyT/polyfill/shim.mjs
   ObjectDefineProperty(globalThis, "Temporal", {
     value: {},
     writable: true,

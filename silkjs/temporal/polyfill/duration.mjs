@@ -40,6 +40,7 @@ import {
   TIME_ZONE
 } from './slots.mjs';
 import { TimeDuration } from './timeduration.mjs';
+import bigInt from '../shims/big-integer.mjs';
 
 export class Duration {
   constructor(
@@ -426,7 +427,7 @@ export class Duration {
 
       const after1 = ES.AddZonedDateTime(epochNs, timeZone, calendar, duration1);
       const after2 = ES.AddZonedDateTime(epochNs, timeZone, calendar, duration2);
-      return ES.ComparisonResult(after1.minus(after2).toJSNumber());
+      return bigInt.compare(after1, after2);
     }
 
     let d1 = duration1.date.days;

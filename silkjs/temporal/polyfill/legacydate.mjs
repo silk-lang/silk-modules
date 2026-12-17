@@ -14,7 +14,7 @@ import bigInt from '../shims/big-integer.mjs';
 
 class LegacyDateImpl {
   toTemporalInstant() {
-    const epochNanoseconds = bigInt(ES.Call(DatePrototypeValueOf, this, [])).multiply(1e6);
+    const epochNanoseconds = bigInt(ES.Call(DatePrototypeValueOf, this, [])) * 1000000n;
     return new Instant(ES.BigIntIfAvailable(epochNanoseconds));
   }
 }
