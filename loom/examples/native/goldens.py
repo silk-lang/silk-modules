@@ -1,7 +1,8 @@
-"""Compare native Gallery, Counter, Todo, Notes and Mirror trees and CPU images with Silk goldens.
+"""Compare native Gallery, Counter, Todo, Notes, Mirror and navigation trees and CPU images with Silk goldens.
 
-Notes and Mirror have no upstream goldens; oracle/ holds the same describe text and CPU
-images made by the original Silk (oracle/oracle.silk, run inside upstream loom/tests)."""
+Notes, Mirror and the navigation reader have no upstream goldens; oracle/ holds the same describe text and CPU
+images made by the original Silk (oracle/oracle.silk inside upstream loom/tests,
+oracle/navigation_oracle.silk inside loom-navigation/tests)."""
 import argparse
 from difflib import unified_diff
 from pathlib import Path
@@ -17,6 +18,8 @@ SCENES = (
     "counter-start", "counter-running", "todo-start", "todo-done-filter", "todo-highlight",
     "notes-start", "notes-edited", "notes-asking-dark",
     "mirror-start", "mirror-open", "mirror-second",
+    "navigation-loading", "navigation-feed", "navigation-pushing", "navigation-article-loading",
+    "navigation-article", "navigation-share",
 )
 ORACLE = HERE / "oracle"
 SOURCE = HERE.parents[3] / "modules/loom/modules"
@@ -65,7 +68,7 @@ def main():
             source = args.source if demo == "gallery" else args.examples_source
             if key == "todo-highlight":
                 source = args.devtools_source
-            if demo in ("notes", "mirror"):
+            if demo in ("notes", "mirror", "navigation"):
                 source = ORACLE
             flags = [] if demo == "gallery" else [f"--{demo}"]
             name = f"{key}.png"
