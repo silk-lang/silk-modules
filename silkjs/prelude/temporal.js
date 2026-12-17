@@ -390,6 +390,10 @@
     }
   }
   __name(installNative, "installNative");
+  function nativeFunction(id, fallback) {
+    return hook("native", id, fallback, void 0);
+  }
+  __name(nativeFunction, "nativeFunction");
 
   // .bundle/polyfill/slots.mjs
   var EPOCHNANOSECONDS = 1;
@@ -6547,11 +6551,13 @@
   installNative(Duration, { from: 990, compare: 991 }, Duration.prototype);
 
   // .bundle/polyfill/plaintime.mjs
+  var initTime = nativeFunction(299, () => false);
   var PlainTime = class _PlainTime {
     static {
       __name(this, "PlainTime");
     }
     constructor(isoHour = 0, isoMinute = 0, isoSecond = 0, isoMillisecond = 0, isoMicrosecond = 0, isoNanosecond = 0) {
+      if (initTime(this, isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond)) return;
       const hour2 = SnapToInteger(isoHour, "truncate", "hour");
       const minute2 = SnapToInteger(isoMinute, "truncate", "minute");
       const second2 = SnapToInteger(isoSecond, "truncate", "second");
@@ -6709,11 +6715,13 @@
   installNative(PlainTime, { compare: 290, from: 291 }, PlainTime.prototype);
 
   // .bundle/polyfill/plaindatetime.mjs
+  var initDateTime = nativeFunction(399, () => false);
   var PlainDateTime = class {
     static {
       __name(this, "PlainDateTime");
     }
     constructor(isoYear, isoMonth, isoDay, hour2 = 0, minute2 = 0, second2 = 0, millisecond = 0, microsecond = 0, nanosecond = 0, calendar2 = "iso8601") {
+      if (initDateTime(this, isoYear, isoMonth, isoDay, hour2, minute2, second2, millisecond, microsecond, nanosecond, calendar2)) return;
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
@@ -7015,11 +7023,13 @@
   installNative(PlainDateTime, { compare: 390, from: 391 }, PlainDateTime.prototype);
 
   // .bundle/polyfill/plainyearmonth.mjs
+  var initYearMonth = nativeFunction(499, () => false);
   var PlainYearMonth = class {
     static {
       __name(this, "PlainYearMonth");
     }
     constructor(isoYear, isoMonth, calendar2 = "iso8601", referenceISODay = 1) {
+      if (initYearMonth(this, isoYear, isoMonth, calendar2, referenceISODay)) return;
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       calendar2 = RequireString(calendar2);
@@ -7188,11 +7198,13 @@
   installNative(PlainYearMonth, { compare: 490, from: 491 }, PlainYearMonth.prototype);
 
   // .bundle/polyfill/plainmonthday.mjs
+  var initMonthDay = nativeFunction(599, () => false);
   var PlainMonthDay = class {
     static {
       __name(this, "PlainMonthDay");
     }
     constructor(isoMonth, isoDay, calendar2 = "iso8601", referenceISOYear = 1972) {
+      if (initMonthDay(this, isoMonth, isoDay, calendar2, referenceISOYear)) return;
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
       calendar2 = RequireString(calendar2);
