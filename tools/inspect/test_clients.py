@@ -117,7 +117,7 @@ def exercise(server, address, directory):
     ]:
         lines.append(json.dumps(dict(jsonrpc="2.0", method=method, id=f"id:{len(lines)}", params=params)))
     result = subprocess.check_output([BIN / "ui-inspect-mcp", "--connect", address], timeout=15,
-                                     input="\n".join(lines), text=True)
+                                     input="\n".join(lines) + "\n", text=True)
     replies = list(map(json.loads, result.splitlines()))
     assert len(replies) == len(lines) - 1
     assert [r["error"]["code"] for r in replies[:3]] == [-32700, -32600, -32601]
@@ -164,7 +164,7 @@ def live(work):
         lines = [json.dumps(dict(jsonrpc="2.0", method=method, id=f"id:{i}", params=params))
                  for i, (method, params) in enumerate(batch)]
         result = subprocess.check_output([BIN / "ui-inspect-mcp", "--connect", path], timeout=15,
-                                         input="\n".join(lines), text=True)
+                                         input="\n".join(lines) + "\n", text=True)
         replies = list(map(json.loads, result.splitlines()))
         assert [r["id"] for r in replies] == [f"id:{i}" for i in range(len(batch))]
         return replies
