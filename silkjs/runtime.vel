@@ -1792,6 +1792,21 @@ fn nativeFields(vm: &VM, value: Value) -> Value {
   return undefined();
 }
 
+// A callable built-in inherits from %Function.prototype% once that
+// table exists, unless its own prototype was replaced.
+fn dotted(s: str) -> bool {
+  for (i: usize = 0; i < s.len; i++) if (s[i] == 46) return true;
+  return false;
+}
+const NATIVE_OBJECT_METHODS: str = "toString toLocaleString hasOwnProperty valueOf isPrototypeOf propertyIsEnumerable __lookupGetter__ __lookupSetter__ __defineGetter__ __defineSetter__";
+fn nativeFunctionParent(vm: &VM, native: Value) -> Value {
+  if (vm.functionPrototypeTable == 0 || native.tag != .Native || !nativeCallable(vm,native)) return undefined();
+  table := nativeFields(vm,native);
+  if (table.tag == .Object && (table.id+1 == vm.functionPrototypeTable ||
+      vm.objects.asSlice()[table.id].proto.tag != .Undefined)) return undefined();
+  return item(.Object,vm.functionPrototypeTable-1);
+}
+
 fn installPattern(vm: &mut VM, table: Value, proto: Value) -> Result<bool,AllocError>;
 fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   table := try vm.object(2);
@@ -2384,6 +2399,14 @@ fn instanceOf(vm: &mut VM, a: Value, b: Value, ordinary: bool) -> Result<Value,A
       }
     }
     return .Ok(boolean(false));
+  }
+  // OrdinaryHasInstance needs an object prototype for every callable
+  // built-in, including methods that are not constructors.
+  if (b.tag == .Native) {
+    prop := try vm.string("prototype");
+    proto := try read(vm,b,prop,false);
+    if (vm.fault != .None) return .Ok(undefined());
+    if (!reference(proto) && proto.tag != .Native) return .Ok(vm.fail(.TypeError));
   }
   if (a.tag == .Pattern && b.tag == .Native && vm.name(b, "RegExp")) return .Ok(boolean(true));
   if (reference(a) && b.tag == .Native) {
@@ -3245,6 +3268,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
   // Every built-in exposes its own properties through one table, so
   // reads, descriptors and key enumeration agree.
   if (obj.tag == .Native) cursor = try nativeProperties(vm,obj);
+  inherit := obj.tag == .Native;
   while (reference(cursor)) {
     if (vm.isProxy(cursor)) return proxyRead(vm,cursor,key,obj);
     if (stringProperty(vm,cursor,key)) {
@@ -3290,6 +3314,11 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (key.tag == .String && vm.name(key, "constructor")) {
       ctor := vm.objects.asSlice()[cursor.id].constructor.value();
       if (ctor.tag != .Undefined) return .Ok(ctor);
+    }
+    if (inherit) {
+      inherit = false;
+      parent := nativeFunctionParent(vm,obj);
+      if (parent.tag != .Undefined) { cursor = parent; continue; }
     }
     cursor = lookupParent(vm,cursor);
   }
@@ -3431,12 +3460,18 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     }
     if (vm.name(obj,"Intl")) return .Ok(undefined());
     if (vm.name(obj,"Object") && named(s,"observe unobserve getNotifier deliverChangeRecords")) return .Ok(undefined());
-    // Native namespace objects do not synthesize a JSON conversion.
+    // Native namespace objects do not synthesize a JSON conversion, and
+    // no built-in is a thenable.
     // Explicit properties and prototype hooks were already read above.
-    if (eq(s,"toJSON")) return .Ok(undefined());
+    if (eq(s,"toJSON") || eq(s,"then")) return .Ok(undefined());
     if (eq(s, "NaN")) return .Ok(number(nan()));
     if (eq(s, "POSITIVE_INFINITY")) return .Ok(number(infinity()));
     if (eq(s, "NEGATIVE_INFINITY")) return .Ok(number(-infinity()));
+    // Built-in methods (dotted labels) have no static members. Once
+    // %Function.prototype% has a table, the walk above already saw every
+    // inherited name they can have.
+    if (dotted(vm.program.strings.text(obj.id)) && nativeFunctionParent(vm,obj).tag != .Undefined &&
+        !named(s,NATIVE_OBJECT_METHODS)) return .Ok(undefined());
     return .Ok(item(.Native, key.id));
   }
   if (obj.tag == .Number && vm.numberPrototype == 0) {
@@ -5804,9 +5839,13 @@ fn importMeta(vm: &mut VM, id: u32) -> Result<Value,AllocError> {
   try vm.attachElements(resolver.id);
   try vm.listMut(resolver.id).reserveExact(1);
   try vm.add(resolver,number(@cast<f64>(id)));
+  // Define own name and length even when %Function.prototype% has its
+  // read-only defaults materialized.
   title := try vm.string("resolve");
-  try vm.setField(resolver,"name",title);
-  try vm.setField(resolver,"length",number(1.0));
+  key := try vm.string("name");
+  try intrinsicField(vm,resolver,key,title,READ_ONLY|HIDDEN);
+  key = try vm.string("length");
+  try intrinsicField(vm,resolver,key,number(1.0),READ_ONLY|HIDDEN);
   try vm.setField(meta,"resolve",resolver);
   value := try vm.string(url.asStr());
   try vm.setField(meta,"url",value);
@@ -8358,15 +8397,43 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       }
       try finishResources(vm,resourceBase+scope.resources);
       if (vm.fault == .None) continue;
+    } else if (op == Op.Using && mode == 2) {
+      // await using: prefer Symbol.asyncDispose and fall back to a sync
+      // Symbol.dispose. A null resource still awaits once at disposal.
+      value := vm.peek(0);
+      if (nullish(value)) {
+        resource: Resource = { undefined(), undefined(), 0, IterMode.Async };
+        try vm.resources.push(resource);
+        continue;
+      }
+      if (!reference(value) && value.tag != .Native) { out = vm.fail(.TypeError); }
+      else {
+        kind := IterMode.Async;
+        dispose := try read(vm, value, item(.Symbol, NO_NODE - 4), false);
+        if (vm.fault == .None && nullish(dispose)) {
+          dispose = try read(vm, value, item(.Symbol, NO_NODE), false);
+          kind = IterMode.AsyncFromSync;
+        }
+        if (vm.fault != .None) {}
+        else if (dispose.tag != .Function && !(dispose.tag == .Native && nativeCallable(vm,dispose))) out = vm.fail(.TypeError);
+        else {
+          resource: Resource = { value, dispose, 0, kind };
+          try vm.resources.push(resource);
+          continue;
+        }
+      }
     } else if (op == Op.Using) {
       value := vm.peek(0);
       if (nullish(value)) continue;
+      if (!reference(value) && value.tag != .Native) { out = vm.fail(.TypeError); }
+      else {
       dispose := try read(vm, value, item(.Symbol, NO_NODE), false);
       if (dispose.tag != .Function && dispose.tag != .Native) out = vm.fail(.TypeError);
       else {
         resource: Resource = { value, dispose, 0, IterMode.Sync };
         try vm.resources.push(resource);
         continue;
+      }
       }
     } else if (op == Op.Debug) {
       if (mode == 64) continue;
@@ -10076,7 +10143,12 @@ fn hasProperty(vm: &mut VM, object: Value, key: Value) -> Result<bool,AllocError
       return .Ok(true);
     }
     if (vm.isView(cursor) && vm.viewKind(cursor)!=typed.DATA_VIEW && (try numericMiss(vm,key))) return .Ok(false);
-    if (cursor.tag == .Native) break;
+    if (cursor.tag == .Native) {
+      parent := nativeFunctionParent(vm,cursor);
+      if (parent.tag == .Undefined) break;
+      cursor = parent;
+      continue;
+    }
     if (cursor.tag==.Array) {
       // The unmaterialized array methods are also visible through 'in'.
       implicit:=vm.arrayPrototype==0 && vm.objects.asSlice()[cursor.id].proto.tag==.Undefined;
@@ -12769,8 +12841,14 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
     try vm.stack.push(resource.obj);
     if (pending) try vm.stack.push(prior);
     args := vm.stack.len();
-    try invoke(vm, resource.dispose, resource.obj, args, 0, false);
+    result := undefined();
+    if (resource.dispose.tag != .Undefined) result = try invoke(vm, resource.dispose, resource.obj, args, 0, false);
     vm.stack.truncate(base);
+    // await using awaits the async disposer's result. A sync fallback and
+    // a null resource still take one await.
+    if (vm.fault == .None && (resource.mode == .Async || resource.mode == .AsyncFromSync)) {
+      _ := try awaited(vm, resource.mode == .Async ? result : undefined());
+    }
     if (pending && vm.fault == .None) vm.raise(prior);
     else if (pending && vm.fault != .Limit && vm.fault != .Unsupported && vm.fault != .Invalid && vm.fault != .Terminated) {
       failure := try takeException(vm);
