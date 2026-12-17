@@ -112,7 +112,9 @@ from the actual Wasm programs. It fixes worker progress to capture a
 repeatable intermediate state. Run `node loom/guide/shots.cjs direct`
 to refresh just the shots in the guide build. Site pages show the PNGs
 until an example is ready. The window examples that replace them run
-in lazy DOM frames.
+in lazy frames on a WebGPU canvas (see "Window examples in the page"
+below), or as DOM guests where the browser has no WebGPU, JSPI or
+adapter.
 
 The page shell ports the original site program: the top bar with guide
 tabs, a remembered Theme switch and the Menu for windows under 920 px,
@@ -125,9 +127,39 @@ Like the original, each `::demo` mounts inline in the page once it
 scrolls into view. [host.mjs](host.mjs) runs the Loom guest in a shadow
 root that holds the example styles, so the page and the demo keep their
 own fonts and colors; the link to the full example stays until the guest
-is ready and comes back if it fails. The original draws the window
-examples that replace screenshots on a WebGPU canvas when the browser
-has an adapter. Here they stay Loom DOM guests in frames.
+is ready and comes back if it fails. Like the original, the window
+examples that replace screenshots draw on a WebGPU canvas when the
+browser has an adapter.
+
+### Window examples in the page
+
+[window.html](window.html) is the original's `live.html`: one example per
+frame (`/live/window.html?app=pad`), the first window filling the page,
+later windows (Swatches' preview) under it with a bar of their own, and a
+title bar with a close button for Pad. [native/web.vel](native/web.vel)
+holds all twelve examples in one wasm32 module, like upstream's
+`docs/live`: the same loom.ui views, Scene and CPU painter as the shots
+and X11 windows, drawn at the canvas's device density and shown through
+[silkui/web/app-host.mjs](../../silkui/web/app-host.mjs) on the platform
+window bridge's browser backend. The album's photos, icons and fonts come
+with the module; Pad's open and save come back cancelled. A browser
+without WebGPU or JSPI, or an example that fails before its first frame,
+goes on to the DOM guest at `/live/?app=`, which tells the page the same
+things. `loom/guide/build.sh` builds it (`vel build --target
+loom-guide-web` in `native`) and copies the window host next to it.
+
+[window_tests.cjs](window_tests.cjs) opens each example in Chromium at the
+size of its picture, gives it the shots' input with real pointer and
+keys, reads the frame back from the canvas texture and compares it with
+upstream's picture: Hello after three clicks, the tree window, Board,
+Album, the plan picker, Pad with a typed note and after its close button,
+Swatches and its preview all match exactly. Card, Clicker, Field, Remote
+and the inbox are checked to start and draw.
+
+```sh
+sh loom/guide/build.sh direct
+xvfb-run -a node loom/guide/window_tests.cjs direct
+```
 
 ## Native
 

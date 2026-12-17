@@ -21,6 +21,12 @@ import { runApp, unsupported } from './app-host.mjs';
 if (!unsupported()) await runApp({ wasm: './app.wasm', container: document.body });
 ```
 
+`runApp` also takes `entry` (the export to call), `imports` (more `env`
+functions the module imports) and `windows`, which hears `{ close(id) }`
+to ask a window to close as a desktop's close button would. The guide's
+window examples ([loom/guide/window.html](../../loom/guide/window.html))
+use all three.
+
 Serve `app-host.mjs` next to `window-host.js`, `imports.js` and `keys.js`
 from `window/browser`. The page needs WebGPU and WebAssembly JSPI (Chrome or
 Edge 137 or later). `runApp` resolves to the entry point's return code once
@@ -52,5 +58,7 @@ operating system.
   an OffscreenCanvas and a main-thread compositor when the browser allows it.
 - There is no screen reader mirror of the tree, no localStorage for text an
   app keeps, and no `?check` mode yet.
-- A frame has the window's logical size and is stretched to its device
-  pixels, so text is not sharper on high-density screens.
+- The counter's frame has the window's logical size and is stretched to
+  its device pixels, so its text is not sharper on high-density screens.
+  A client can present frames at device size instead, as the guide's
+  window examples do (loom/guide/native/web.vel).

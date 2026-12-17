@@ -22,6 +22,11 @@ case "$backend" in
 esac
 cp -R "$src"/assets/* "$out/"
 cp "$src"/*.mjs "$src"/*.css "$src"/index.html "$out/"
+# The window examples on WebGPU canvases (window.html, native/web.vel), with
+# the browser window host they run in.
+(cd "$src/native" && "$vel" build --target loom-guide-web --backend="$backend" -O3)
+cp "$src/native/.vel-cache/out/loom-guide-web" "$out/guide-window.wasm"
+cp "$src/window.html" silkui/web/app-host.mjs window/browser/window-host.js window/browser/imports.js window/browser/keys.js "$out/"
 echo "$guest"
 mkdir -p "$out/live"
 sed 's|<head>|<head><base href="../">|' "$src/index.html" >"$out/live/index.html"
