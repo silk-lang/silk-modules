@@ -16,7 +16,6 @@ import fonts.trace
 import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 import std.collections.vec { Vec }
-import std.num { ctz64 }
 
 const MISS: usize = ~0usize;
 
@@ -49,10 +48,24 @@ pub owned struct State {
   // Match scratch for the first nesting depths, reused without zeroing.
   // Allocated once at its full length, so held slots never move.
   matches: Vec<Match>,
+  // For buffers of up to 64 glyphs, the positions each step's candidate
+  // filter accepts, one word per indexed step. Any edit clears valid;
+  // the scan then rebuilds it from the current glyphs.
+  positions: Vec<u64>,
+  // Each glyph's step bits when the positions were built, so a
+  // substitution in place updates only its own glyph's entries.
+  members: Vec<u64>,
+  positionsValid: bool,
+  positionsLength: usize,
+}
+
+// Call after changing glyphs other than through this module's actions.
+pub fn glyphsChanged(s: &mut State) {
+  s.positionsValid = false;
 }
 
 pub fn begin(n: usize, alloc: AllocRef) -> State {
-  s: State = { .saved = Vec<Glyph>.new(alloc), .matches = Vec<Match>.new(alloc) };
+  s: State = { .saved = Vec<Glyph>.new(alloc), .matches = Vec<Match>.new(alloc), .positions = Vec<u64>.new(alloc), .members = Vec<u64>.new(alloc) };
   s.n = n;
   s.changed = true;
   s.random = 1;
@@ -88,6 +101,7 @@ fn spend(s: &mut State, cost: usize) -> bool {
 }
 
 fn setGlyph(s: &mut State, font: &Font, plan: &Plan, g: &mut Glyph, id: usize) {
+  s.positionsValid = false;
   if (g.id != id && !s.changed) accel.include(&mut s.live, &plan.indexes().substitutions, id);
   g.id = id;
   g.substituted = true;
@@ -457,7 +471,18 @@ fn applyAt(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph
 fn contextualWith(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, t: str,
   chained: bool, buf: &mut [Glyph], at: usize, depth: usize, m: &mut Match) -> usize {
   cache := plan.indexes();
-  context.reset(m, s.syllableOnly, s.manualZwnj, !s.autoZwj);
+  // context.reset, written out: direct code does not inline across modules.
+  m.count = 0;
+  m.examined = 0;
+  m.actions = 0;
+  m.offset = 0;
+  m.end = 0;
+  m.start = 0;
+  m.stop = 0;
+  m.perSyllable = s.syllableOnly;
+  m.positioning = false;
+  m.manualZwnj = s.manualZwnj;
+  m.manualZwj = !s.autoZwj;
   if (!context.findIndexed(t, chained, l, buf[..s.n], at, m, &mut s.budget,
       &cache.rules, (plan.bufferFlags & 64) != 0, &cache.maps)) {
     if ((plan.bufferFlags & 64) != 0) markUnsafe(buf, at, m.examined, 2);
@@ -577,7 +602,7 @@ fn applyAt(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph
           }
           prev: usize = 0;
           while (choices.hits != 0 && !s.full) {
-            i := @cast<usize>(ctz64(choices.hits));
+            i := @cast<usize>(@ctz(choices.hits));
             if (!spend(s, 1 + gpos_index.skip(&choices, prev, i))) return MISS;
             sub := readSubtable(l, i, 7);
             next := substitute(s, font, plan, l, sub.kind, sub.data, buf, at, depth);
@@ -659,7 +684,7 @@ pub fn wouldSubstitute(font: &Font, plan: &Plan, tag: usize, ids: &[usize]) -> b
     // regular probe to keep its budget independent of filtering.
     bits := masks[ids[0]];
     while (bits != 0) {
-      step := @cast<usize>(ctz64(bits));
+      step := @cast<usize>(@ctz(bits));
       if (step < steps.count && tags[step] == tag) return probeCandidates(font, plan, tag, ids);
       bits = bits & (bits - 1);
     }
@@ -671,6 +696,55 @@ pub fn wouldSubstitute(font: &Font, plan: &Plan, tag: usize, ids: &[usize]) -> b
     }
   }
   return false;
+}
+
+// Buffers up to this many glyphs keep candidate positions per step.
+const POSITION_GLYPHS: usize = 256;
+// Shorter buffers scan faster than they fill the position rows.
+const POSITION_MIN: usize = 24;
+
+// The candidate test of the scan below for every step at once: the
+// exact low-glyph row, or the intersection of the three digest rows.
+// Step k's positions are words k * W .. k * W + W, W = ceil(n / 64).
+// False when the plan is not indexed or storage is unavailable.
+fn buildPositions(s: &mut State, index: &accel.Index, buf: &[Glyph]) -> bool {
+  count := accel.stepCount(index);
+  if (count == 0) return false;
+  width := (buf.len + 63) / 64;
+  words := (count + 63) / 64;
+  need := count * width;
+  if (s.positions.len() < need) {
+    if (match s.positions.pushRepeated(0, need - s.positions.len()) { .Ok(_) => false, .Err(_) => true }) return false;
+  }
+  if (s.members.len() < buf.len * words) {
+    if (match s.members.pushRepeated(0, buf.len * words - s.members.len()) { .Ok(_) => false, .Err(_) => true }) return false;
+  }
+  accel.fillPositions(index, buf, s.positions.asMutSlice(), s.members.asMutSlice(), width);
+  s.positionsValid = true;
+  s.positionsLength = buf.len;
+  return true;
+}
+
+// Bring the positions of glyphs from..to up to date after substitutions
+// in place, which keep the glyph count.
+fn refreshPositions(s: &mut State, index: &accel.Index, buf: &[Glyph], from: usize, to: usize) {
+  width := (s.positionsLength + 63) / 64;
+  accel.updatePositions(index, buf, s.positions.asMutSlice(), s.members.asMutSlice(), width, from, to);
+}
+
+// The offset from start of the step's next candidate, or limit - start.
+fn nextPosition(s: &State, step: usize, start: usize, limit: usize) -> usize {
+  width := (s.positionsLength + 63) / 64;
+  row := s.positions.asSlice()[step * width..step * width + width];
+  w := start / 64;
+  bits := row[w] & (~0u64 << (start & 63));
+  while (bits == 0) {
+    w++;
+    if (w >= width || w * 64 >= limit) return limit - start;
+    bits = row[w];
+  }
+  found := w * 64 + @cast<usize>(@ctz(bits));
+  return found < limit ? found - start : limit - start;
 }
 
 // applyStep with the plan's substitution steps viewed once per table.
@@ -719,7 +793,7 @@ pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &
     while (at > 0 && !s.full && spend(s, 1)) {
       at--;
       if (!candidate(&digest, buf[at].id) || value(s, plan, &buf[at]) == 0) continue;
-      _ := applyAt(s, font, plan, &l, buf, at, 0);
+      if (applyAt(s, font, plan, &l, buf, at, 0) != MISS) s.positionsValid = false;
     }
   } else if (!s.compact && !s.stream) {
     // Contextual and single substitutions advance by the match length.
@@ -732,12 +806,24 @@ pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &
       // it first: most glyphs fail its first mask, as in Silk's scan.
       start := read;
       limit := s.budget < s.n - read ? read + s.budget : s.n;
-      scan := buf[start..limit];
       found: usize = 0;
-      while (found < scan.len) {
-        id := scan[found].id;
-        if (candidate(&digest, id) && (id >= masks.len || (masks[id] & mask) != 0)) break;
-        found++;
+      fresh := s.positionsValid && s.positionsLength == s.n;
+      // One-word plans use the exact low-glyph rows, as the scan does
+      // only when they cover every step.
+      if (!fresh && s.n >= POSITION_MIN && s.n <= POSITION_GLYPHS && accel.stepCount(&cache.substitutions) == ids.len) {
+        n := s.n;
+        fresh = buildPositions(s, &cache.substitutions, buf[..n]);
+      }
+      if (fresh) {
+        // The same visits as the scan, from the step's candidate positions.
+        found = nextPosition(s, step, start, limit);
+      } else {
+        scan := buf[start..limit];
+        while (found < scan.len) {
+          id := scan[found].id;
+          if (candidate(&digest, id) && (id >= masks.len || (masks[id] & mask) != 0)) break;
+          found++;
+        }
       }
       read = start + found;
       if (read == limit) {
@@ -746,10 +832,21 @@ pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &
       }
       if (!spend(s, found + 1)) break;
       if (value(s, plan, &buf[read]) == 0) { read++; continue; }
+      before := s.n;
+      tracked := fresh && s.positionsValid;
       next := applyAt(s, font, plan, &l, buf, read, 0);
+      if (next != MISS) {
+        // Actions edit only the matched input, which ends before next.
+        if (tracked && s.n == before && next <= s.n) {
+          n := s.n;
+          refreshPositions(s, &cache.substitutions, buf[..n], read, next);
+          s.positionsValid = true;
+        } else s.positionsValid = false;
+      }
       read = next == MISS ? read + 1 : next;
     }
   } else {
+    s.positionsValid = false;
     read: usize = 0;
     write: usize = 0;
     while (read < s.n && !s.full && spend(s, 1)) {
@@ -784,6 +881,7 @@ pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &
   if (s.full) return .Err(.BufferFull);
   if (s.outOfMemory) return .Err(.OutOfMemory);
   if (s.budget == 0) {
+    s.positionsValid = false;
     if (s.saved.len() > 0) {
       s.n = s.saved.len();
       for (i: usize = 0; i < s.n; i++) buf[i] = s.saved.asSlice()[i];
