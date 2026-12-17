@@ -68,6 +68,25 @@ WebGL2 SDR fallback is included for browser testing.
 
 The scene and full engine profiles share [light clustering](../engine/clusters.vel) with the native renderer. Above 16 lights, the guest appends 256 cluster masks to the instance index upload. Sparse surface draws use separate index storage and follow the linear light loop. The [engine check](engine-check.mjs) compares readbacks at 16 lights and after eight distant lights activate clustering.
 
+## Studio frame pipeline (WebGPU)
+
+On WebGPU the scene and full guests hand their frame to the Studio guest
+(`studio/main.vel`), which runs the native `CanvasEngine` over the C-ABI WebGPU
+host and shares the page's `GPUDevice`. `EngineHost` composites its output and
+the UI overlays into the canvas. WebGL2 and failures fall back to the compact
+renderer, and `studioFrames`/`studioFailures` count each path.
+
+- Retained instances: up to 256 per frame, above that the frame falls back.
+- Sparse draws use the free text slots, so their albedo textures are dropped.
+- Surfaces become composer layers (world planes with depth). Overlays are still
+  composited in JS.
+- The npm package embeds the guest (`vel.studio` section) in the full profile
+  only; core stays within its 1 MiB budget and keeps the compact renderer.
+- The LLVM build of the Studio guest currently traps: its `CanvasEngine` copies
+  overflow the wasm-ld default stack into `.bss`, clobbering the allocator
+  vtable. It needs a larger stack or an in-place constructor. The Direct build
+  is what ships.
+
 ## Validation
 
 The headless test compares frame, shader and geometry results between
