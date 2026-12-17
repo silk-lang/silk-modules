@@ -11,12 +11,16 @@ import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.text
+import std.fs
+import std.env
+import std.io
 import std.text.utf8
 
 pub const MAX_LINE: usize = 4194304;
 pub const MAX_BUFFER: usize = 8388608;
 pub const MAX_CLIENTS: usize = 32;
 pub const DEFAULT_SOCKET: str = "silk-ui-inspect.sock";
+pub const VARIABLE: str = "SILK_UI_INSPECT";
 pub enum Error { InvalidAddress, Connect, Bind, Accept, Closed, Network, Allocation, Full, Malformed, TooLong, Timeout }
 
 pub struct Address<'a> {
@@ -52,6 +56,17 @@ impl<'a> Address<'a> {
   }
 }
 
+// Writes `path` made absolute against the working directory.
+pub fn absolute(a: AllocRef, path: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  out.clear();
+  if (path.len > 0 && path[0] == '/') return out.pushStr(path);
+  cwd := match fs.cwd(a) { .Ok(d) => d, .Err(_) => { return out.pushStr(path); } };
+  if (cwd.len() == 0) return out.pushStr(path);
+  try out.pushStr(cwd.asStr());
+  if (cwd.asStr()[cwd.len() - 1] != '/') try out.push('/');
+  return out.pushStr(path);
+}
+
 fn allocated<T>(r: Result<T, AllocError>) -> Result<T, Error> {
   return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Allocation) };
 }
@@ -68,6 +83,8 @@ impl Lines {
     return q;
   }
   pub fn pending(self: &Self) -> usize { return self.bytes.len() - self.head; }
+  // The bytes after the last complete line, such as a reply cut off by EOF.
+  pub fn remainder(self: &Self) -> str { return self.bytes.asStr()[self.head..]; }
 
   fn prepare(self: &mut Self, size: usize) -> Result<bool, Error> {
     if (size > MAX_BUFFER - self.pending()) return .Err(.Full);
@@ -237,8 +254,18 @@ impl Listener {
     if (addr.path.len == 0) return match TcpListener.bind(Endpoint.loopback(addr.port), 16) {
         .Ok(l) => .Ok(.Tcp(l)), .Err(_) => .Err(.Bind),
       };
-      return match UnixListener.bind(a, addr.path, 16) {
-        .Ok(l) => .Ok(.Unix(l)), .Err(_) => .Err(.Bind),
+    if let .Ok(l) = UnixListener.bind(a, addr.path, 16) { return .Ok(.Unix(l)); }
+    // A socket file that no app answers on is left over from a process that
+    // ended without closing it. Replace it. A live app keeps its socket.
+    if let .Ok(live) = UnixStream.connectTimeoutMs(a, addr.path, 200) {
+      peer := live;
+      peer.close();
+      return .Err(.Bind);
+    }
+    meta := match fs.lstat(a, addr.path) { .Ok(m) => m, .Err(_) => { return .Err(.Bind); } };
+    if ((meta.mode & 0xf000u32) != 0xc000u32) return .Err(.Bind);
+    return match UnixListener.bindFresh(a, addr.path, 16) {
+      .Ok(l) => .Ok(.Unix(l)), .Err(_) => .Err(.Bind),
     };
   }
   pub fn port(self: &Self) -> u16 {
@@ -283,6 +310,8 @@ pub owned struct Peer {
 pub owned struct Server {
   alloc: AllocRef,
   pub listener: Listener,
+  // The bound address as `unix:PATH` or `tcp:127.0.0.1:PORT` after `start`.
+  pub location: ByteBuf,
   peers: Vec<Peer>,
   next: u64,
   cursor: usize,
@@ -290,7 +319,7 @@ pub owned struct Server {
 
 impl Server {
   pub fn make(a: AllocRef) -> Self {
-    s: Self = { a, Listener.Off, Vec<Peer>.new(a), 1, 0 };
+    s: Self = { a, Listener.Off, ByteBuf.new(a), Vec<Peer>.new(a), 1, 0 };
     return s;
   }
   pub fn enabled(self: &Self) -> bool {
@@ -300,9 +329,58 @@ impl Server {
     self.listener = try Listener.bind(self.alloc, addr);
     return .Ok(true);
   }
+  // Listens where SILK_UI_INSPECT says, as Silk's Inspector.start does. The
+  // value `1` or an empty value selects silk-ui-inspect.sock in the working
+  // directory, `tcp:PORT` a loopback port and anything else a socket path.
+  // A relative path is resolved against the working directory. The value `0`
+  // or an unset variable leaves the server off. With `announce`, the address
+  // or the reason the server is off goes to standard error.
+  pub fn start(self: &mut Self, announce: bool) -> Result<bool, Error> {
+    value := match env.get(self.alloc, VARIABLE) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+    spec := match &value { .Some(v) => v.asStr(), .None => { return .Ok(false); } };
+    if (spec == "0") return .Ok(false);
+    return self.startAt(spec, announce);
+  }
+  pub fn startAt(self: &mut Self, spec: str, announce: bool) -> Result<bool, Error> {
+    parsed := match Address.parse(spec) {
+      .Some(v) => v,
+      .None => {
+        if (announce) io.eprint("ui-inspect: SILK_UI_INSPECT is not 1, tcp:<port> or a socket path\n");
+        return .Ok(false);
+      },
+    };
+    path := ByteBuf.new(self.alloc);
+    if (parsed.path.len > 0) try allocated<bool>(absolute(self.alloc, parsed.path, &mut path));
+    addr := parsed.path.len > 0 ? Address.unix(path.asStr()) : parsed;
+    self.location.clear();
+    match Listener.bind(self.alloc, addr) {
+      .Ok(l) => { self.listener = l; },
+      .Err(_) => {
+        if (announce) {
+          message := ByteBuf.new(self.alloc);
+          try allocated<bool>(message.pushStr("ui-inspect: could not listen on "));
+          try allocated<bool>(addr.describe(&mut message));
+          try allocated<bool>(message.push(10));
+          io.eprint(message.asStr());
+        }
+        return .Ok(false);
+      },
+    };
+    bound := addr.path.len > 0 ? addr : Address.tcp(self.listener.port());
+    try allocated<bool>(bound.describe(&mut self.location));
+    if (announce) {
+      message := ByteBuf.new(self.alloc);
+      try allocated<bool>(message.pushStr("ui-inspect: listening on "));
+      try allocated<bool>(message.pushStr(self.location.asStr()));
+      try allocated<bool>(message.push(10));
+      io.eprint(message.asStr());
+    }
+    return .Ok(true);
+  }
   pub fn close(self: &mut Self) {
     self.peers.clear();
     self.listener = Listener.Off;
+    self.location.clear();
     self.cursor = 0;
   }
   pub fn port(self: &Self) -> u16 { return self.listener.port(); }

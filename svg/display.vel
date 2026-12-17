@@ -1,7 +1,7 @@
 // Device-space display list shared by software replay, GPU scene lowering,
 // retained hit testing and mesh extraction. All paint and geometry data
 // is owned, so recording never extends the lifetime of the XML or fonts.
-import svg.executor as executor { MAX_SURFACES, MAX_PIXELS }
+import svg.executor as executor { MAX_SURFACES, MAX_PIXELS, Status }
 import svg.edges { Edge }
 import svg.gradient { Brush }
 import svg.coverage_cache { CoverageCache }
@@ -132,21 +132,28 @@ fn validTile(tile: &Tile, index: usize) -> bool {
   return depth == 0;
 }
 
-fn validSurface(list: &DisplayList) -> bool {
-  if (list.occurrenceDepth > list.maxOccurrenceDepth || list.patternWork > list.maxPatternWork) return false;
+// The kinds follow the original executor: a budget or depth overrun is
+// TooLarge, a broken reference or unbalanced stack is InvalidGeometry.
+fn surfaceStatus(list: &DisplayList) -> Status {
+  size := executor.dimensions(list.width,list.height);
+  if (size != .Valid) return size;
+  if (list.occurrenceDepth > list.maxOccurrenceDepth || list.patternWork > list.maxPatternWork) return .TooLarge;
   work: usize = 0;
   pixels: usize = 0;
   for (i: usize = 0; i < list.patterns.len(); i++) {
     cell := &list.patterns.asSlice()[i];
-    if (!validTile(cell,i) || cell.copies > list.maxPatternWork-work || cell.pixels.len() > list.maxPatternPixels-pixels) return false;
+    if (!validTile(cell,i)) return .InvalidGeometry;
+    if (cell.copies > list.maxPatternWork-work || cell.pixels.len() > list.maxPatternPixels-pixels) return .TooLarge;
     work += cell.copies;
     pixels += cell.pixels.len();
   }
-  if (work != list.patternWork || pixels != list.patternPixels) return false;
-  return executor.dimensions(list.width,list.height) == .Valid &&
-    list.patternPixels <= list.maxPatternPixels &&
-    list.images.len() <= (list.maxPatternPixels-list.patternPixels)/(list.width*list.height);
+  if (work != list.patternWork || pixels != list.patternPixels) return .InvalidGeometry;
+  if (list.patternPixels > list.maxPatternPixels ||
+      list.images.len() > (list.maxPatternPixels-list.patternPixels)/(list.width*list.height)) return .TooLarge;
+  return .Valid;
 }
+
+fn validSurface(list: &DisplayList) -> bool { return surfaceStatus(list) == .Valid; }
 
 fn validImage(list: &DisplayList, index: usize) -> bool {
   return index < list.images.len() && list.images.asSlice()[index].len() == list.width*list.height;
@@ -215,6 +222,38 @@ impl DisplayList {
   }
 
   pub fn valid(self: &Self) -> bool { return validSurface(self); }
+
+  // Classifies what execute would reject, without touching pixels.
+  pub fn status(self: &Self) -> Status {
+    surface := surfaceStatus(self);
+    if (surface != .Valid) return surface;
+    commands := self.commands.asSlice();
+    size := self.width*self.height;
+    stack: [64]usize = {};
+    depth: usize = 0;
+    for (i: usize = 0; i < commands.len; i++) {
+      cmd := commands[i];
+      if (cmd.op == .Push) {
+        if (cmd.end <= i || cmd.end >= commands.len || commands[cmd.end].op != .Pop ||
+            commands[cmd.end].start != i) return .InvalidGeometry;
+        if (depth+2 > MAX_SURFACES || depth+2 > MAX_PIXELS/size) return .TooLarge;
+        if ((cmd.mask != 0 && !validImage(self,cmd.mask-1)) ||
+            (cmd.clip != 0 && !validImage(self,cmd.clip-1))) return .InvalidGeometry;
+        stack[depth++] = i;
+      } else if (cmd.op == .Pop) {
+        if (depth == 0 || stack[depth-1] != cmd.start || commands[cmd.start].end != i) return .InvalidGeometry;
+        depth--;
+      } else if (cmd.op == .Image) {
+        if (!validImage(self,cmd.paint)) return .InvalidGeometry;
+      } else {
+        if (cmd.start > cmd.end || cmd.end > self.edges.len()) return .InvalidGeometry;
+        if (cmd.op == .Pattern && cmd.paint >= self.patterns.len()) return .InvalidGeometry;
+        if (cmd.op == .Gradient && (cmd.paint >= self.gradients.len() ||
+            self.gradients.asSlice()[cmd.paint].count > 64)) return .InvalidGeometry;
+      }
+    }
+    return depth == 0 ? Status.Valid : Status.InvalidGeometry;
+  }
 
   pub fn reject(self: &mut Self, feature: UnsupportedSvgFeature) {
     if (self.unsupported == .None) self.unsupported = feature;
@@ -323,23 +362,32 @@ impl DisplayList {
   // Embedded pictures are resolved once, in device space. A missing child
   // is a known transparent slot. An absent handle still fails on replay.
   pub fn embed(self: &mut Self, cmd: Command, child: Option<&Self>) -> bool {
-    if (executor.dimensions(self.width,self.height) != .Valid) return false;
-    size := self.width*self.height;
-    if (self.images.len() >= MAX_PIXELS/size) return false;
+    return self.embedStatus(cmd,child) == .Valid;
+  }
+
+  // Nesting deeper than the surface bound is TooLarge, as in the original.
+  pub fn embedStatus(self: &mut Self, cmd: Command, child: Option<&Self>) -> Status {
+    size := executor.dimensions(self.width,self.height);
+    if (size != .Valid) return size;
+    count := self.width*self.height;
+    if (self.images.len() >= MAX_PIXELS/count) return .TooLarge;
     depth: usize = 0;
     if let .Some(picture) = child {
-      if (picture.width != self.width || picture.height != self.height ||
-          picture.embeddedDepth >= MAX_SURFACES-1) return false;
+      if (picture.width != self.width || picture.height != self.height) return .InvalidGeometry;
+      if (picture.embeddedDepth >= MAX_SURFACES-1) return .TooLarge;
       depth = picture.embeddedDepth+1;
     }
-    pixels := match Vec<u32>.zeroed(self.a,size) { .Ok(v) => v, .Err(_) => { return false; } };
+    pixels := match Vec<u32>.zeroed(self.a,count) { .Ok(v) => v, .Err(_) => { return .TooLarge; } };
     if let .Some(picture) = child {
-      if (!picture.execute(pixels.asMutSlice())) return false;
+      if (!picture.execute(pixels.asMutSlice())) {
+        inner := picture.status();
+        return inner == .Valid ? Status.InvalidGeometry : inner;
+      }
     }
-    if (!self.image(cmd,pixels,false)) return false;
+    if (!self.image(cmd,pixels,false)) return .TooLarge;
     if (depth > self.embeddedDepth) self.embeddedDepth = depth;
     self.reject(.RasterImage);
-    return true;
+    return .Valid;
   }
 
   pub fn executeRange(self: &Self, start: usize, end: usize, pixels: &mut [u32]) -> bool {

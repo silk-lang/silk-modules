@@ -16,6 +16,7 @@ static if (!Build.cfg("silkjsNoSqlite")) {
   import silkjs_sqlite { SqliteDatabase }
 }
 import std.collections.bytes { ByteBuf }
+import std.io
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -78,6 +79,10 @@ pub owned struct Host {
   pub storageEnabled: bool,
   pub storagePath: ByteBuf,
   pub collectRequested: bool,
+  // SQLite keeps VM values and object ids outside the traced roots.
+  pub sqliteUsed: bool,
+  // The CLI writes stdout and stderr through at once, as Node does for pipes and files.
+  pub directOutput: bool,
   pub resolver: Vec<Loader>,
   channelClaimed: bool,
   clusterClaimed: bool,
@@ -111,7 +116,7 @@ impl Host {
     } else {
       db: Database = { caps.files && caps.writes ? SqliteDatabase.withFiles(a) : SqliteDatabase.make(a), Stores.make() };
     }
-    provider: Host = { a, args, try ByteBuf.fromStr(a, file), caps, ByteBuf.new(a), EventLoop.make(a), 0, db, false, nullptr, 0, nullptr, ByteBuf.new(a), ByteBuf.new(a), Vec<Entry>.new(a), MemoryFiles.new(a), blobs.Readers.make(a), Descriptors.new(a), Processes.new(a), false, ByteBuf.new(a), false, Vec<Loader>.new(a),false,false,icu.Provider.make(a) };
+    provider: Host = { a, args, try ByteBuf.fromStr(a, file), caps, ByteBuf.new(a), EventLoop.make(a), 0, db, false, nullptr, 0, nullptr, ByteBuf.new(a), ByteBuf.new(a), Vec<Entry>.new(a), MemoryFiles.new(a), blobs.Readers.make(a), Descriptors.new(a), Processes.new(a), false, ByteBuf.new(a), false, false, false, Vec<Loader>.new(a),false,false,icu.Provider.make(a) };
     static if (!Build.cfg("silkjsNoSqlite")) { provider.database.provider.allowExtensions=caps.sqliteExtensions; }
     return .Ok(provider);
   }
@@ -185,7 +190,7 @@ impl Host {
       try vm.setField(obj, "hostAPIs", callbacks);
     }
     if (self.caps.profileGC) try vm.setField(obj,"profileGC",boolean(true));
-    if (self.caps.exposeGC && !self.caps.sqlite && self.extensionCount == 0)
+    if (self.caps.exposeGC && self.extensionCount == 0)
       try vm.setField(obj,"exposeGC",boolean(true));
     if (self.caps.minimal) try vm.setField(obj,"minimal",boolean(true));
     if (self.caps.exposeInternals) try vm.setField(obj,"exposeInternals",boolean(true));
@@ -430,6 +435,7 @@ impl NativeHost for Host {
     }
     if (eq(args.name(vm), "sqlite")) {
       if (!self.caps.sqlite) return raise(vm, "ERR_ACCESS_DENIED", "SQLite is disabled");
+      self.sqliteUsed = true;
       static if (Build.cfg("silkjsNoSqlite")) {
         return raise(vm, "ERR_ACCESS_DENIED", "SQLite is not linked");
       } else {
@@ -548,6 +554,7 @@ impl NativeHost for Host {
     }
     static if (!Build.cfg("silkjsNoSqlite")) {
       if (eq(op,"storage") && self.storageEnabled && self.caps.sqlite && self.caps.files && self.caps.writes) {
+        self.sqliteUsed = true;
         if (vm.asText(input)=="intercept") { handler:=args.arg(vm,3); return vm.interceptor(data,handler); }
         if (vm.asText(input)=="lazy") return .Ok(boolean(vm.markLazyGlobal(data)));
         return self.database.stores.dispatch(self.a,self.storagePath.asStr(),vm,args);
@@ -588,9 +595,10 @@ impl NativeHost for Host {
       return vm.profileUsage(roots.asSlice(),input.tag == .Boolean && input.id != 0);
     }
     if (eq(op, "gc")) {
-      if (!self.caps.exposeGC || self.caps.sqlite || self.extensionCount != 0)
+      if (!self.caps.exposeGC || self.extensionCount != 0)
         return raise(vm,"ERR_ACCESS_DENIED","Guest collection unavailable");
-      self.collectRequested = true;
+      // After SQLite has held VM values, gc() is a no-op as in a busy Node heap.
+      if (!self.sqliteUsed) self.collectRequested = true;
       return .Ok(undefined());
     }
     if (eq(op, "platform")) return self.platform(vm);
@@ -617,22 +625,19 @@ impl NativeHost for Host {
         try vm.formatValue(&mut line, value, value.tag == .Object || value.tag == .Array);
       }
       try line.push(10);
-      if (eq(op, "log")) try vm.write(line.asStr());
-      else try self.errors.pushStr(line.asStr());
+      toStdout := eq(op, "log");
+      try self.emitOutput(vm, toStdout, line.asStr());
       return .Ok(undefined());
     }
     if (eq(op, "write") || eq(op, "error")) {
+      toStdout := eq(op, "write");
       if (vm.isView(input)) {
-        if (eq(op, "write")) {
-          raw := try ByteBuf.fromSlice(self.a, vm.bytes(input));
-          try vm.write(raw.asStr());
-        } else try self.errors.pushBytes(vm.bytes(input));
+        raw := try ByteBuf.fromSlice(self.a, vm.bytes(input));
+        try self.emitOutput(vm, toStdout, raw.asStr());
         return .Ok(boolean(true));
       }
-      if (eq(op, "write")) {
-        bytes := try ByteBuf.fromStr(self.a, vm.asText(input));
-        try vm.write(bytes.asStr());
-      } else try self.errors.pushStr(vm.asText(input));
+      bytes := try ByteBuf.fromStr(self.a, vm.asText(input));
+      try self.emitOutput(vm, toStdout, bytes.asStr());
       return .Ok(boolean(true));
     }
     if (eq(op,"timerRef")) {
@@ -772,5 +777,16 @@ impl NativeHost for Host {
 }
 
 impl Host {
+  fn emitOutput(self: &mut Self, vm: &mut VM, stdout: bool, text: str) -> Result<bool, AllocError> {
+    if (!self.directOutput) {
+      if (stdout) return vm.write(text);
+      return self.errors.pushStr(text);
+    }
+    // Keep earlier buffered text (from before direct mode) in order.
+    if (vm.output().len > 0) { io.print(vm.output()); vm.clearOutput(); }
+    if (self.errors.len() > 0) { io.eprint(self.errors.asStr()); self.errors.clear(); }
+    if (stdout) io.print(text); else io.eprint(text);
+    return .Ok(true);
+  }
   pub fn roots(self: &Self) -> Result<Vec<Value>, AllocError> { return self.events.roots(self.a); }
 }

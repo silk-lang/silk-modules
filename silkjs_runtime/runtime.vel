@@ -20,14 +20,37 @@ import std.mem.layout { AllocError }
 
 pub enum Turn : u8 { Running, Finished }
 
+// Extensions that keep no unpinned VM values between calls: they hold guest
+// values only through VM.own handles (or none at all), so collections stay
+// safe while they are attached. Any other extension disables collection.
+const TRACED_HOSTS: [10]str = {
+  "__silkWorkers", "__silkInspector", "__tls", "__crypto", "__http", "__http2",
+  "__silkWasm", "__silkAmaro", "__compression", "__silkWasi",
+};
+fn traced(slots: &[Extension]) -> bool {
+  for (i: usize = 0; i < slots.len; i++) {
+    known := false;
+    for (j: usize = 0; j < 10; j++) {
+      if (eq(slots[i].name, TRACED_HOSTS[j])) { known = true; break; }
+    }
+    if (!known) return false;
+  }
+  return true;
+}
+
 pub owned struct Runtime {
   vm: VM,
   host: Host,
   started: bool,
   finished: bool,
   traceable: bool,
+  // Collect at a turn boundary once this many object slots are in use (twice the live count
+  // after the previous collection, at least GC_MINIMUM).
+  gcNext: usize,
   pub uncaughtTrace:Option<ByteBuf>,
 }
+
+const GC_MINIMUM: usize = 262144;
 
 fn valid(slots: &mut [Extension]) -> bool {
     for (i: usize = 0; i < slots.len; i++) {
@@ -97,6 +120,9 @@ impl Runtime {
     }
     prelude := loader.prelude;
     vm := VM.new(a, loader.takeProgram());
+    // Node (and the original runtime) never stop a script after some number of instructions;
+    // --max-steps sets a limit.
+    vm.limit = ~0u64;
     vm.prelude = prelude;
     // The watch supervisor provides an IPC channel only for dependency
     // tracking. Worker graphs use the same descriptor, even with a private
@@ -120,7 +146,7 @@ impl Runtime {
     }
     provider := try Host.make(a, file, argv, caps);
     try provider.resolver.push(loader);
-    runtime: Runtime = { vm, provider, false, false, !caps.sqlite, .None };
+    runtime: Runtime = { vm, provider, false, false, true, GC_MINIMUM, .None };
     return .Ok(.Some(runtime));
   }
 
@@ -155,6 +181,7 @@ impl Runtime {
   }
   pub fn output(self: &Self) -> str { return self.vm.output(); }
   pub fn errors(self: &Self) -> str { return self.host.errors.asStr(); }
+  pub fn writeOutputDirectly(self: &mut Self) { self.host.directOutput = true; }
   pub fn clearOutput(self: &mut Self) { self.vm.clearOutput(); self.host.errors.clear(); }
   /// The callback and its context must remain valid until this runtime is dropped.
   pub unsafe fn setInterrupt(self: &mut Self, context: usize, cancel: *fn(usize,&VM) -> bool) {
@@ -179,7 +206,7 @@ impl Runtime {
     return self.vm.formatValue(out, v, v.tag == .Object || v.tag == .Array);
   }
   pub fn snapshot(self: &Self, a: AllocRef) -> Result<Option<HeapSnapshot>,AllocError> {
-    if (!self.traceable || !self.started) return .Ok(.None);
+    if (!self.traceable || !self.started || self.host.sqliteUsed) return .Ok(.None);
     roots := try self.host.events.roots(a);
     return self.vm.snapshot(a,roots.asSlice());
   }
@@ -197,11 +224,11 @@ impl Runtime {
     return self.collectGeneration(true);
   }
   pub fn trimIdle(self: &mut Self) -> Result<bool,AllocError> {
-    if (!self.traceable || !self.started) return .Ok(false);
+    if (!self.traceable || !self.started || self.host.sqliteUsed) return .Ok(false);
     return self.vm.trimIdle();
   }
   fn collectGeneration(self: &mut Self,young: bool) -> Result<bool,AllocError> {
-    if (!self.traceable || !self.started) return .Ok(false);
+    if (!self.traceable || !self.started || self.host.sqliteUsed) return .Ok(false);
     roots := try self.host.roots();
     if (young) {
       if (!(try unsafe { self.vm.collectYoung(roots.asSlice()) })) return .Ok(false);
@@ -290,6 +317,15 @@ impl Runtime {
     if (self.host.collectRequested) {
       self.host.collectRequested = false;
       if let .Err(_) = self.collect() { return self.end(.OutOfMemory); }
+      self.gcNext = 0;
+    }
+    // Allocation-driven collection: Node's heap is collected as it grows, not only on gc().
+    if (self.vm.objectsInUse() >= self.gcNext) {
+      if (self.gcNext != 0) {
+        if let .Err(_) = self.collect() { return self.end(.OutOfMemory); }
+      }
+      live := self.vm.objectsInUse();
+      self.gcNext = live*2 > GC_MINIMUM ? live*2 : GC_MINIMUM;
     }
     callback := match self.host.events.take(maxWaitMs) {
       .Ok(v) => v, .Err(_) => { return self.end(.OutOfMemory); },
@@ -310,7 +346,7 @@ impl Runtime {
 
   pub fn turnWithExtensions(self: &mut Self, maxWaitMs: u64, slots: &mut [Extension]) -> Result<Turn, RuntimeError> {
     if (!valid(slots)) return .Err(.Invalid);
-    if (slots.len != 0) self.traceable = false;
+    if (!traced(slots)) self.traceable = false;
     unsafe { self.host.attach(@cast<*void>(slots.ptr), slots.len); }
     result := self.turn(maxWaitMs);
     unsafe { self.host.attach(nullptr, 0); }
@@ -339,7 +375,7 @@ impl Runtime {
       arg := match self.vm.string(inputs[i]) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); }, };
       if let .Err(_) = args.push(arg) { return .Err(.OutOfMemory); }
     }
-    if (slots.len != 0) self.traceable = false;
+    if (!traced(slots)) self.traceable = false;
     unsafe { self.host.attach(@cast<*void>(slots.ptr), slots.len); }
     result := self.vm.callbackWith(HOST,&mut self.host,function,args.asSlice());
     unsafe { self.host.attach(nullptr, 0); }
