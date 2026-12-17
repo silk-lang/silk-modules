@@ -17,7 +17,7 @@ import std.math.single as math
 import frame { Frame, PackedInstance, MAX_INSTANCES }
 import cascades { computeCascadeViewProj }
 import wgsl { PBR_WGSL, CSM_INSTANCED_WGSL, CLUSTER_CULL_WGSL, SKY_DOME_WGSL }
-import env { MOODS, createMoodEnvCube, skyPalette }
+import env { createMoodEnvCube, skyPalette }
 import gpuutil { VERTEX, FRAGMENT, COMPUTE, UNIFORM, READ_STORAGE, STORAGE, bufEntry, texEntry, sampEntry,
   uniformBuffer, storageBuffer, writeFloats, writeWords }
 
@@ -89,6 +89,8 @@ pub struct FramePlan {
   pub directOut: bool,
   pub lightCount: usize,
   pub baseKey: u32,
+  // Mood whose environment the frame samples.
+  pub mood: u32,
   // Bit `v` is set when variant `v` has single-sided, respectively double-sided, groups in view.
   pub solid: u32,
   pub doubled: u32,
@@ -120,12 +122,15 @@ pub owned struct Studio {
   pub surfaceFormat: u32,
   pub shadowRes: u32,
   clusterParams: Handle, lights: Handle, clusterGrid: Handle, clusterIndices: Handle,
-  clusterGroup: Handle, clusterPipeline: Handle,
+  clusterGroup: Handle, clusterPipeline: Handle, clusterPipeLayout: Handle,
   models: Handle, materials: Handle, visible: Handle,
   csmPipeLayout: Handle, csmShader: Handle, csmAtlas: Handle,
   csmMatrix: [3]Handle, csmGroups: [3]Handle, csmPipes: [2]Handle,
   frameLayout: Handle, physPipeLayout: Handle, frameUniforms: Handle,
   pub frameGroups: [4]Handle,
+  envSampler: Handle, cmpSampler: Handle,
+  // As in Silk, the cluster and shadow pipelines and each mood's environment are built on first use.
+  clusterBuilt: bool, csmBuilt: bool, envBuilt: u32,
   keys: Vec<u32>, pipes: Vec<Handle>,
   skyPipe: Handle, skyDirectPipe: Handle, skyUniforms: Handle, skyGroup: Handle, skyIndex: Handle,
   modelWords: Vec<gfx.Mat4>, materialWords: Vec<gfx.Vec4>,
@@ -185,12 +190,14 @@ impl Studio {
   pub fn forget(self: &mut Self) {
     self.keys.clear();
     self.pipes.clear();
+    self.clusterBuilt = false;
+    self.csmBuilt = false;
+    self.envBuilt = 0;
   }
 
   // Everything that does not depend on the target size or on the materials in view.
   pub fn init(self: &mut Self, g: &mut Device, surfaceFormat: u32, shadowResolution: u32) -> Result<bool,GpuError> {
     s := self;
-    a := s.alloc;
     shadowRes := shadowResolution >= 64 ? shadowResolution : 256;
     s.surfaceFormat = surfaceFormat;
     s.shadowRes = shadowRes;
@@ -207,10 +214,7 @@ impl Studio {
     cb: [4]Binding = { {0,s.clusterParams},{1,s.lights},{2,s.clusterGrid},{3,s.clusterIndices} };
     s.clusterGroup = try g.bindGroup(clusterLayout,cb);
     groups: [1]Handle = { clusterLayout };
-    clusterPipeLayout := try g.pipelineLayout(&groups,0,"");
-    clusterOptions: ComputePipelineOptions = { .layout = clusterPipeLayout,
-      .compute = { .shader = try g.shader(CLUSTER_CULL_WGSL), .entry = "cs_main" } };
-    s.clusterPipeline = try g.createComputePipeline(&clusterOptions);
+    s.clusterPipeLayout = try g.pipelineLayout(&groups,0,"");
     // Instance storage: models, materials and four views of visible slot numbers.
     s.models = try storageBuffer(g,MAX_INSTANCES*MODEL_BYTES);
     s.materials = try storageBuffer(g,MAX_INSTANCES*MATERIAL_BYTES);
@@ -230,8 +234,6 @@ impl Studio {
       b: [3]Binding = { {0,s.csmMatrix[i]},{1,s.models},{2,s.visible} };
       s.csmGroups[i] = try g.bindGroup(csmLayout,b);
     }
-    s.csmPipes[0] = try s.shadowPipeline(g,sys.WGPUCullMode_Back);
-    s.csmPipes[1] = try s.shadowPipeline(g,sys.WGPUCullMode_None);
     // Frame bind group layout shared by every PBR variant.
     both := VERTEX|FRAGMENT;
     frame: [11]sys.WGPUBindGroupLayoutEntry = { bufEntry(0,both,UNIFORM,FRAME_UNIFORM_BYTES),
@@ -252,21 +254,14 @@ impl Studio {
     envDesc.magFilter = sys.WGPUFilterMode_Linear;
     envDesc.minFilter = sys.WGPUFilterMode_Linear;
     envDesc.mipmapFilter = sys.WGPUMipmapFilterMode_Linear;
-    envSampler := try g.createSampler("",envDesc);
+    s.envSampler = try g.createSampler("",envDesc);
     cmpDesc := sys.WGPUSamplerDescriptor.init();
     cmpDesc.addressModeU = sys.WGPUAddressMode_ClampToEdge;
     cmpDesc.addressModeV = sys.WGPUAddressMode_ClampToEdge;
     cmpDesc.magFilter = sys.WGPUFilterMode_Linear;
     cmpDesc.minFilter = sys.WGPUFilterMode_Linear;
     cmpDesc.compare = sys.WGPUCompareFunction_LessEqual;
-    cmpSampler := try g.createSampler("",cmpDesc);
-    // One frame bind group per mood environment.
-    for (mood: usize = 0; mood < MOODS; mood++) {
-      cube := try createMoodEnvCube(g,a,@cast<u32>(mood));
-      b: [11]Binding = { {0,s.frameUniforms},{1,s.models},{2,s.lights},{3,s.clusterGrid},{4,s.clusterIndices},
-        {5,s.csmAtlas},{6,cmpSampler},{7,cube},{8,envSampler},{9,s.materials},{10,s.visible} };
-      s.frameGroups[mood] = try g.bindGroup(s.frameLayout,b);
-    }
+    s.cmpSampler = try g.createSampler("",cmpDesc);
     try s.createSky(g);
     return .Ok(true);
   }
@@ -339,6 +334,8 @@ impl Studio {
 
   // True when every pipeline the plan draws with is compiled.
   pub fn hasPipelines(self: &Self, plan: &FramePlan) -> bool {
+    if ((self.envBuilt & (1u32 << (plan.mood & 3))) == 0) return false;
+    if ((plan.clustered && !self.clusterBuilt) || (plan.shadows && !self.csmBuilt)) return false;
     for (v: u32 = 0; v < 16; v++) {
       if ((plan.solid & (1u32<<v)) != 0 && !self.has(plan.baseKey|v)) return false;
       if ((plan.doubled & (1u32<<v)) != 0 && !self.has(plan.baseKey|v|KEY_DOUBLE_SIDED)) return false;
@@ -348,6 +345,27 @@ impl Studio {
 
   // Compile what the plan is missing. The caller makes room on the device stack first.
   pub fn ensurePipelines(self: &mut Self, g: &mut Device, plan: &FramePlan) -> Result<bool,GpuError> {
+    s := self;
+    mood := plan.mood & 3;
+    if ((s.envBuilt & (1u32 << mood)) == 0) {
+      // The frame bind group lit by this mood, baking its environment map on first use.
+      cube := try createMoodEnvCube(g,s.alloc,mood);
+      b: [11]Binding = { {0,s.frameUniforms},{1,s.models},{2,s.lights},{3,s.clusterGrid},{4,s.clusterIndices},
+        {5,s.csmAtlas},{6,s.cmpSampler},{7,cube},{8,s.envSampler},{9,s.materials},{10,s.visible} };
+      s.frameGroups[@cast<usize>(mood)] = try g.bindGroup(s.frameLayout,b);
+      s.envBuilt |= 1u32 << mood;
+    }
+    if (plan.clustered && !s.clusterBuilt) {
+      clusterOptions: ComputePipelineOptions = { .layout = s.clusterPipeLayout,
+        .compute = { .shader = try g.shader(CLUSTER_CULL_WGSL), .entry = "cs_main" } };
+      s.clusterPipeline = try g.createComputePipeline(&clusterOptions);
+      s.clusterBuilt = true;
+    }
+    if (plan.shadows && !s.csmBuilt) {
+      s.csmPipes[0] = try s.shadowPipeline(g,sys.WGPUCullMode_Back);
+      s.csmPipes[1] = try s.shadowPipeline(g,sys.WGPUCullMode_None);
+      s.csmBuilt = true;
+    }
     for (v: u32 = 0; v < 16; v++) {
       if ((plan.solid & (1u32<<v)) != 0) try self.ensurePipeline(g,plan.baseKey|v);
       if ((plan.doubled & (1u32<<v)) != 0) try self.ensurePipeline(g,plan.baseKey|v|KEY_DOUBLE_SIDED);
