@@ -1,0 +1,190 @@
+// Silk UI windows on the native bridge: Wayland, X11, Win32 and AppKit, as
+// ui-tree-window's host shows them. Each window presents the host's
+// premultiplied pixels through its own WebGPU surface. Clipboard and IME go
+// through the bridge, so a window host here has them on every backend.
+import modules { window, uiRootWindows }
+import platform_window_bridge { BridgePlatform, Backend }
+import webgpu { Device, DeviceRequest, NativeSurface, Handle, GpuError, SurfaceConfiguration }
+import webgpu_sys as sys
+import window { Event, WindowOptions, Size, ImeState, ClipboardEntry }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+owned struct Presenter {
+  window: u32, device: Device, surface: Handle, mark: usize,
+  width: u32, height: u32, format: u32, configured: bool,
+}
+
+pub owned struct BridgeWindows {
+  a: AllocRef,
+  pub platform: BridgePlatform,
+  dawn: str,
+  presenters: Vec<Presenter>,
+  bytes: Vec<u8>,
+  pub presented: u64,
+  pub failures: u64,
+}
+
+fn open(a: AllocRef, dawn: str, p: &BridgePlatform, window: u32) -> Result<Presenter,GpuError> {
+  native := p.rawSurface(window);
+  target: NativeSurface = match native.kind {
+    1=>.Metal(native.first),
+    2=>.Wayland({ .display=native.first, .surface=native.second }),
+    3=>.Xlib({ .display=native.first, .window=native.id }),
+    4=>.Win32({ .hwnd=native.first, .instance=native.second }),
+    _=>{ return .Err(.Incompatible); }
+  };
+  request := try unsafe { DeviceRequest.startForSurface(a,dawn,{ .backendType=sys.WGPUBackendType_Vulkan },target) };
+  try request.wait();
+  none: [1]u32 = {};
+  try request.startDevice(none[..0],"");
+  try request.wait();
+  device := try request.finish();
+  surface := match device.compatibleSurface() { .Some(h)=>h, .None=>{ return .Err(.Incompatible); } };
+  mark := device.mark();
+  presenter: Presenter = { window, device, surface, mark, 0, 0, 0, false };
+  return .Ok(presenter);
+}
+
+impl Presenter {
+  // The surface takes queue writes, so a frame is one upload and present.
+  fn configure(self: &mut Self, width: u32, height: u32) -> Result<bool,GpuError> {
+    format := try self.device.configureSurface(self.surface,width,height);
+    empty: [1]u32 = {};
+    options: SurfaceConfiguration = { .width=width, .height=height, .format=format,
+      .usage=sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_CopyDst,
+      .alphaMode=sys.WGPUCompositeAlphaMode_Auto, .viewFormats=empty[..0] };
+    try self.device.configureSurfaceWith(self.surface,options);
+    self.width = width;
+    self.height = height;
+    self.format = format;
+    self.configured = true;
+    return .Ok(true);
+  }
+
+  fn show(self: &mut Self, width: u32, height: u32, bytes: &[u8]) -> Result<bool,GpuError> {
+    if (!self.configured || self.width != width || self.height != height) try self.configure(width,height);
+    texture := match self.device.acquire(self.surface) {
+      .Ok(t)=>t,
+      .Err(e)=>{
+        self.configured = false;
+        return .Err(e);
+      },
+    };
+    try self.device.writeTexture(texture,bytes);
+    try self.device.present(self.surface);
+    self.device.resetTo(self.mark);
+    return .Ok(true);
+  }
+
+  fn close(self: &mut Self) {
+    _ := self.device.finishWork();
+    if (self.configured) { _ := self.device.unconfigureSurface(self.surface); }
+  }
+}
+
+impl BridgeWindows {
+  // Start the bridge on the main thread. `dawn` is the path of the pinned
+  // Dawn runtime (build/gpu/libvel_dawn.so).
+  pub fn start(a: AllocRef, dawn: str) -> Option<Self> {
+    platform := match BridgePlatform.start(a) { .Ok(p)=>p, .Err(_)=>{ return .None; } };
+    w: BridgeWindows = { a, platform, dawn, Vec<Presenter>.new(a), Vec<u8>.new(a), 0, 0 };
+    return .Some(w);
+  }
+
+  pub fn backend(self: &Self) -> Backend { return self.platform.backend(); }
+
+  fn presenter(self: &Self, window: u32) -> usize {
+    for (i: usize = 0; i < self.presenters.len(); i++) if (self.presenters.asSlice()[i].window == window) return i;
+    return ~0usize;
+  }
+
+  // Clipboard and IME, as silkui.clipboard_host and the tree runtime call
+  // them on the other platforms.
+  pub fn writeClipboard(self: &mut Self, text: str) -> Result<bool,AllocError> {
+    self.platform.writeClipboard(text);
+    return .Ok(true);
+  }
+  pub fn writeClipboardItem(self: &mut Self, entries: &[ClipboardEntry]) -> Result<bool,AllocError> {
+    self.platform.writeClipboardItem(entries);
+    return .Ok(true);
+  }
+  pub fn readClipboard(self: &Self) -> Result<Option<ByteBuf>,AllocError> { return self.platform.readClipboard(); }
+  pub fn readClipboardType(self: &Self, name: str) -> Result<Option<ByteBuf>,AllocError> {
+    return self.platform.readClipboardType(name);
+  }
+  pub fn setIme(self: &Self, window: u32, state: ImeState) { self.platform.setIme(window,state); }
+}
+
+impl uiRootWindows.WindowSystem for BridgeWindows {
+  fn openRootWindow(self: &mut Self, options: WindowOptions) -> Option<u32> {
+    return match self.platform.openWindow(options) { .Ok(id)=>.Some(id), .Err(_)=>.None };
+  }
+  fn closeRootWindow(self: &mut Self, window: u32) {
+    at := self.presenter(window);
+    if (at != ~0usize) {
+      self.presenters.asMutSlice()[at].close();
+      _ := self.presenters.swapRemove(at);
+    }
+    self.platform.closeWindow(window);
+  }
+  fn retitleRootWindow(self: &mut Self, window: u32, title: str) -> bool {
+    self.platform.setTitle(window,title);
+    return true;
+  }
+  fn resizeRootWindow(self: &mut Self, window: u32, size: Size) { self.platform.setContentSize(window,size); }
+  fn rootWindowSize(self: &Self, window: u32) -> Size { return self.platform.contentSize(window); }
+  // The host lays out and paints at unit scale, as on X11.
+  fn rootWindowScale(self: &Self, window: u32) -> f64 { return 1; }
+  fn requestRootFrame(self: &mut Self, window: u32) { self.platform.requestFrame(window); }
+  fn nextWindowEvent(self: &mut Self) -> Option<Event> {
+    return match self.platform.nextEvent(0) { .Ok(v)=>v, .Err(_)=>.None };
+  }
+  fn presentRootWindow(self: &mut Self, window: u32, pixels: &[u32]) -> bool {
+    size := self.platform.contentSize(window);
+    width := @cast<u32>(size.width);
+    height := @cast<u32>(size.height);
+    count := @cast<usize>(width) * height;
+    if (count == 0 || pixels.len < count) return false;
+    at := self.presenter(window);
+    if (at == ~0usize) {
+      presenter := match open(self.a,self.dawn,&self.platform,window) {
+        .Ok(p)=>p, .Err(_)=>{ self.failures++; return false; },
+      };
+      if let .Err(_) = self.presenters.push(presenter) { return false; }
+      at = self.presenters.len()-1;
+    }
+    if (self.bytes.len() < count*4) {
+      self.bytes.clear();
+      if let .Err(_) = self.bytes.pushRepeated(0,count*4) { return false; }
+    }
+    // 0xRRGGBBAA words become the surface's byte order.
+    bgra := self.presenters.asSlice()[at].format == sys.WGPUTextureFormat_BGRA8Unorm;
+    out := self.bytes.asMutSlice();
+    for (i: usize = 0; i < count; i++) {
+      v := pixels[i];
+      r := @cast<u8>(v >> 24);
+      g := @cast<u8>(v >> 16);
+      b := @cast<u8>(v >> 8);
+      out[i*4] = bgra ? b : r;
+      out[i*4+1] = g;
+      out[i*4+2] = bgra ? r : b;
+      out[i*4+3] = @cast<u8>(v);
+    }
+    // The format is known after the first configure; redo that frame's bytes.
+    if (!self.presenters.asSlice()[at].configured) {
+      if let .Err(_) = self.presenters.asMutSlice()[at].configure(width,height) { self.failures++; return false; }
+      if (self.presenters.asSlice()[at].format == sys.WGPUTextureFormat_BGRA8Unorm && !bgra) {
+        for (i: usize = 0; i < count; i++) { t := out[i*4]; out[i*4] = out[i*4+2]; out[i*4+2] = t; }
+      }
+    }
+    if let .Err(_) = self.presenters.asMutSlice()[at].show(width,height,out[..count*4]) {
+      self.failures++;
+      return false;
+    }
+    self.presented++;
+    return true;
+  }
+}
