@@ -1,0 +1,131 @@
+// Real TLS for webfonts.native_tls on loopback, with the test CA in
+// fixtures/tls. Build with -lssl -lcrypto, see the README.
+import webfonts.native_tls as tls { HttpsClient }
+import webfonts.native_http { NativeHttp, Refusal }
+import webfonts.fetch as fetch { Request, FetchError, Http }
+import std.tls { Server, Stream }
+import std.net { TcpListener, TcpStream, Endpoint }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator, makeSystemAllocator }
+import std.io { Reader, Writer }
+import std.io
+import std.io.writer
+import std.env
+import std.thread
+import std.text { eq, startsWith }
+
+fn reply(s: &mut dyn Writer, response: str) -> bool {
+  return match writer.writeAll(s, response) { .Ok(_) => true, .Err(_) => false };
+}
+
+// Serve /ok and /down on one TLS connection until the client closes it.
+fn connection(stream: &mut Stream) -> i32 {
+  pending: [8192]u8 = {};
+  used: usize = 0;
+  while (true) {
+    end: usize = 0;
+    for (i: usize = 0; i + 3 < used && end == 0; i++) {
+      if (pending[i] == '\r' && pending[i + 1] == '\n' && pending[i + 2] == '\r' && pending[i + 3] == '\n') end = i + 4;
+    }
+    if (end == 0) {
+      if (used == 8192) return 1;
+      n := match stream.readBytes(pending[used..]) { .Ok(v) => v, .Err(_) => { return 0; } };
+      if (n == 0) return 0;
+      used += n;
+      continue;
+    }
+    head := @cast<str>(pending[..end]);
+    if (startsWith(head, "GET /ok ")) {
+      if (!reply(stream, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")) return 2;
+    } else if (startsWith(head, "GET /down ")) {
+      if (!reply(stream, "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://127.0.0.1:1/ok\r\n\r\n")) return 3;
+    } else if (!reply(stream, "HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n")) return 4;
+    for (i := end; i < used; i++) pending[i - end] = pending[i];
+    used -= end;
+  }
+  return 0;
+}
+
+fn serve(listener: TcpListener) -> i32 {
+  server := match Server.fromPemFiles("webfonts/fixtures/tls/server.pem", "webfonts/fixtures/tls/server.key") {
+    .Ok(v) => v, .Err(_) => { return 1; },
+  };
+  // One connection for two requests and a refused downgrade, then the
+  // untrusted handshake and SSL_CERT_FILE.
+  for (k: usize = 0; k < 3; k++) {
+    socket := match listener.acceptTimeoutMs(10000) {
+      .Ok(maybe) => match maybe { .Some(s) => s, .None => { return 2; } },
+      .Err(_) => { return 3; },
+    };
+    socket.setReadTimeoutMs(5000);
+    socket.setWriteTimeoutMs(5000);
+    stream := match server.accept(socket) { .Ok(v) => v, .Err(_) => { continue; } };
+    _ := connection(&mut stream);
+  }
+  return 0;
+}
+
+fn kind(e: FetchError) -> u16 {
+  return match e {
+    .Network => 1, .Status(code) => 1000 + code, .TooLarge => 2, .OutOfMemory => 3, .Font(_) => 4, .Address(_) => 5,
+    .InvalidUrl => 6, .Connect => 7, .Tls => 8, .Timeout => 9, .Protocol => 10, .Redirect => 11,
+  };
+}
+
+fn get(client: &mut HttpsClient, url: str) -> Result<u16, FetchError> {
+  sys := makeSystemAllocator();
+  a := AllocRef.from(&mut sys);
+  request: Request = { url, fetch.USER_AGENT, "*/*", fetch.MAX_BODY_BYTES };
+  body := ByteBuf.new(a);
+  finalUrl := ByteBuf.new(a);
+  return client.get(&request, &mut body, &mut finalUrl);
+}
+
+fn run(a: AllocRef) -> i32 {
+  sys := SystemAllocator.new();
+  listener := match TcpListener.bind(Endpoint.loopback(0), 4) { .Ok(v) => v, .Err(_) => { return 1; } };
+  port := match listener.localAddress() { .Ok(ep) => ep.port, .Err(_) => { return 2; } };
+  worker := match thread.spawnWith<TcpListener, i32>(sys.syncAllocRef(), listener, serve) { .Ok(v) => v, .Err(_) => { return 3; } };
+  base := ByteBuf.new(a);
+  _ := base.pushStr("https://localhost:");
+  _ := base.pushU64(@cast<u64>(port));
+  ok := ByteBuf.new(a);
+  _ := ok.pushStr(base.asStr());
+  _ := ok.pushStr("/ok");
+  down := ByteBuf.new(a);
+  _ := down.pushStr(base.asStr());
+  _ := down.pushStr("/down");
+  trusted := tls.client(a);
+  _ := trusted.inner.caFile.pushStr("webfonts/fixtures/tls/ca.pem");
+  status := 0;
+  match get(&mut trusted, ok.asStr()) { .Ok(code) => { if (code != 200) status = 4; }, .Err(_) => { status = 5; } };
+  match get(&mut trusted, ok.asStr()) { .Ok(code) => { if (code != 200 || trusted.inner.idleCount() != 1) status = 6; }, .Err(_) => { status = 7; } };
+  match get(&mut trusted, down.asStr()) {
+    .Ok(_) => { status = 10; },
+    .Err(e) => { if (kind(e) != 11 || trusted.inner.refused != Refusal.Downgrade) status = 11; },
+  };
+  trusted.inner.clearIdle();
+  untrusted := tls.client(a);
+  _ := untrusted.inner.caFile.pushStr("webfonts/fixtures/tls/server.pem");
+  match get(&mut untrusted, ok.asStr()) { .Ok(_) => { status = 8; }, .Err(e) => { if (kind(e) != 8) status = 9; } };
+  _ := env.setVar(a, "SSL_CERT_FILE", "webfonts/fixtures/tls/ca.pem");
+  _ := env.unsetVar(a, "HTTPS_PROXY");
+  _ := env.unsetVar(a, "https_proxy");
+  _ := env.unsetVar(a, "ALL_PROXY");
+  _ := env.unsetVar(a, "all_proxy");
+  environment := match tls.fromEnvironment(a) { .Ok(v) => v, .Err(_) => { return 12; } };
+  if (environment.inner.caFile.len() == 0 || environment.inner.caFile.asBytes()[0] != '/') status = 13;
+  match get(&mut environment, ok.asStr()) { .Ok(code) => { if (code != 200) status = 14; }, .Err(_) => { status = 15; } };
+  environment.inner.clearIdle();
+  served := match worker.join() { .Ok(v) => v, .Err(_) => 99 };
+  if (status == 0 && served != 0) status = 20 + served;
+  return status;
+}
+
+fn main() -> i32 {
+  sys := makeSystemAllocator();
+  status := run(AllocRef.from(&mut sys));
+  if (status == 0) io.println("webfonts TLS tests passed");
+  return status;
+}
