@@ -25,7 +25,18 @@ for name in $targets; do
   if [ "$name" = full ]; then
     sed 's/^pub import svg.flatten as svg$/pub import svg/' gfx/wasm/modules.vel >"$root/modules.vel"
     echo 'pub import graphics.geometry as graphics' >>"$root/modules.vel"
+    # Shaped text extrusion lays out with the UI text engine.
+    for package in silkui layout layout_style; do [ -e "$root/$package" ] || ln -s "$PWD/$package" "$root/$package"; done
+    cat >>"$root/modules.vel" <<'EOM'
+pub import fonts.directory as fontDirectory
+pub import fonts.outline
+pub import silkui.text as uiText
+pub import silkui
+pub import layout
+pub import graphics.geometry as geometry
+EOM
     echo 'pub import gfx.extrude.mesh { ExtrudeConfig, extrudePathToPbrMesh }' >"$root/extrude.vel"
+    echo 'pub import gfx.extrude.mesh { TextSlotError, ExtrudeConfig, appendPlanarRim }' >"$root/mesh.vel"
     entry="$root/full.vel"
     "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports -O2 -o "$out/gfx-ui.wasm" ui_js/web/app.vel
     grep "^import " gfx/wasm/full.vel >"$entry"

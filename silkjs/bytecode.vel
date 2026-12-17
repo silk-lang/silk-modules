@@ -301,6 +301,8 @@ impl Bytecode {
   }
   pub inline fn constants(self: &Self) -> &[Value] { return self.values.asSlice(); }
   pub inline fn functions(self: &Self) -> &[FunctionCode] { return self.routines.asSlice(); }
+  // Eval tables keep the caller context flags in their header id.
+  pub fn evalFlags(self: &Self, table: u32) -> u32 { return @cast<usize>(table) < self.values.len() ? self.values.asSlice()[table].id : 0; }
 }
 
 struct Builder<'a> {
@@ -447,7 +449,7 @@ impl Builder {
         pool:=self.bc.values.asSlice();
         end:=@cast<u32>(pool[self.outer].number);
         for (j:=self.outer+1;j<end;j+=3) {
-          if (pool[j].id!=atom) continue;
+          if (pool[j].tag!=.String || pool[j].id!=atom) continue;
           slot:=@cast<u32>(pool[j+1].number);
           hops:=@cast<u32>(pool[j+2].number)+try outerDepth(self);
           return self.write(op,mode,slot,hops);
@@ -540,11 +542,39 @@ impl Builder {
 
 fn emit(e: &mut Builder, id: u32) -> Result<bool, AllocError>;
 
+// The number of class bodies between a private name and the class that
+// declares it. The runtime follows that many outer class homes.
+fn privateDepth(e: &Builder, id: u32) -> u32 {
+  atom := e.tree[id].detail;
+  sites := e.scopes.sites();
+  depth: u32 = 0;
+  current := sites[id].scope;
+  while (@cast<usize>(current) < sites.len) {
+    if (e.tree[current].kind == Kind.Class) {
+      member := e.tree[current].firstChild;
+      while (member != NO_NODE) {
+        node := e.tree[member];
+        if ((node.kind == Kind.Method || node.kind == Kind.Field) && node.firstChild != NO_NODE &&
+            e.tree[node.firstChild].kind == Kind.PrivateName && e.tree[node.firstChild].detail == atom) return depth;
+        member = node.nextSibling;
+      }
+      depth++;
+    }
+    parent := sites[current].parent;
+    if (parent == NO_NODE) break;
+    current = sites[parent].scope;
+  }
+  return 0;
+}
+
 fn key(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   n := e.tree[id];
   if (n.kind == Kind.Identifier || n.kind == Kind.PrivateName) {
     atom := try e.name(n.detail);
-    if (n.kind == Kind.PrivateName) try e.write(.PrivateKey, 0, atom, 0);
+    if (n.kind == Kind.PrivateName) {
+      depth := privateDepth(e,id);
+      try e.write(.PrivateKey, 0, atom, depth);
+    }
     else try e.constant(item(.String, atom));
   } else try emit(e, id);
   return .Ok(true);
@@ -811,9 +841,43 @@ fn taggedArguments(e: &mut Builder,template: u32) -> Result<u32,AllocError> {
 // Direct eval needs only the bindings visible at the call site. Store their
 // resolved slots in the ordinary constant pool. The strings and numbers
 // travel with a packed image without serializing any caller pointers.
+// An eval table entry with this key holds the calling function's
+// new.target slot instead of a named binding.
+const NEW_TARGET_ENTRY: u32 = 0xfffffff0u32;
+
 fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
   offset:=@cast<u32>(e.bc.values.len());
   try e.bc.values.push(number(0));
+  // What direct eval code may contain follows the nearest non-arrow
+  // function: new.target, super properties, and arguments in fields.
+  flags: u32=0;
+  owner:=e.frame;
+  ownerHops: u32=0;
+  while (e.tree[owner].kind==Kind.Arrow) {
+    up:=e.scopes.sites()[owner].parent;
+    if (up==NO_NODE) return .Err(.InvalidLayout);
+    owner=e.scopes.sites()[up].frame;
+    ownerHops++;
+  }
+  ownerKind:=e.tree[owner].kind;
+  if (ownerKind==Kind.Program) {
+    if (e.outer!=NO_NODE) flags=e.bc.values.asSlice()[e.outer].id;
+  } else {
+    flags|=tok.EVAL_NEW_TARGET;
+    if (ownerKind==Kind.Method || ownerKind==Kind.Class || ownerKind==Kind.StaticBlock) flags|=tok.EVAL_SUPER_PROP;
+    if (ownerKind==Kind.Class) flags|=tok.EVAL_NO_ARGUMENTS;
+    if (ownerKind==Kind.Function || ownerKind==Kind.Method) {
+      target:=&mut e.bc.routines.asMutSlice()[e.functions[owner]];
+      if ((target.flags & READS_NEW_TARGET)==0) {
+        target.flags|=READS_NEW_TARGET;
+        target.slots++;
+      }
+      slot:=target.slots-1;
+      try e.bc.values.push(item(.Undefined,NEW_TARGET_ENTRY));
+      try e.bc.values.push(number(@cast<f64>(slot)));
+      try e.bc.values.push(number(@cast<f64>(ownerHops)));
+    }
+  }
   scope:=e.scopes.sites()[callee].scope;
   names:=e.scopes.bindings();
   for (i: usize=0;i<names.len;i++) {
@@ -844,7 +908,9 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
     }
   }
   end:=@cast<u32>(e.bc.values.len());
-  e.bc.values.asMutSlice()[offset]=number(@cast<f64>(end));
+  header:=number(@cast<f64>(end));
+  header.id=flags;
+  e.bc.values.asMutSlice()[offset]=header;
   return .Ok(offset);
 }
 
@@ -974,8 +1040,7 @@ fn declaration(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     else if (n.op == tok.TOK_VAR) { cursor = d.nextSibling; continue; }
     else try e.simple(.Undefined);
     if (n.op == tok.TOK_USING) {
-      if ((n.flags & ast.ASYNC) != 0) try e.simple(.Unsupported);
-      else try e.simple(.Using);
+      try e.write(.Using, (n.flags & ast.ASYNC) != 0 ? 2 : 0, 0, 0);
     }
     try bind(e, name, true);
     cursor = d.nextSibling;
@@ -1046,6 +1111,26 @@ fn closeLoop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   return .Ok(true);
 }
 
+// A scope with using declarations disposes its resources on every exit,
+// through the same handler as finally.
+fn openDisposal(e: &mut Builder) -> Result<u32, AllocError> {
+  return e.write(.Catch,1,0,0);
+}
+
+fn closeDisposal(e: &mut Builder, cleanup: u32) -> Result<bool, AllocError> {
+  try e.simple(.Finally);
+  e.patch(cleanup);
+  try e.write(.Using,1,0,0);
+  try e.simple(.Finish);
+  end := e.pc();
+  e.bc.instructions.asMutSlice()[cleanup].y = end;
+  return .Ok(true);
+}
+
+fn usingHead(e: &Builder, id: u32) -> bool {
+  return e.tree[id].kind == Kind.Declaration && e.tree[id].op == tok.TOK_USING;
+}
+
 fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   oldBreak := e.breaks;
   oldContinue := e.continues;
@@ -1059,6 +1144,10 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   iterator := n.kind == Kind.ForOf || n.kind == Kind.ForIn;
   if (e.inLoop && (iterator || n.kind == Kind.For) && e.tree[first].kind == Kind.Declaration)
     try renew(e,first,true);
+  // Resources declared in a for head live until the loop completes.
+  loopCleanup := NO_NODE;
+  if (n.kind == Kind.For && usingHead(e,first)) loopCleanup = try openDisposal(e);
+  iterationCleanup := NO_NODE;
   if (n.kind == Kind.For) {
     if (e.tree[first].kind != Kind.Declaration && e.tree[first].kind != Kind.Empty) try discard(e,first);
     else try emit(e, first);
@@ -1098,6 +1187,14 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     declared := e.tree[first].kind == Kind.Declaration;
     if (declared) target = e.tree[e.tree[first].firstChild].firstChild;
     try bind(e, target, declared);
+    if (usingHead(e,first)) {
+      // Each iteration's resource is disposed before the next step.
+      iterationCleanup = try openDisposal(e);
+      try e.variable(target,.Load,0);
+      usingMode: i32 = (e.tree[first].flags & ast.ASYNC) != 0 ? 2 : 0;
+      try e.write(.Using, usingMode, 0, 0);
+      try e.simple(.Pop);
+    }
   } else if (n.kind != Kind.DoWhile && e.tree[condition].kind != Kind.Empty) {
     try emit(e, condition);
     leave = try e.simple(.FalseJump);
@@ -1109,6 +1206,7 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   resume := e.pc();
   head := e.continues;
   e.patchAll(head);
+  if (iterationCleanup != NO_NODE) try closeDisposal(e,iterationCleanup);
   if (n.kind == Kind.For && e.tree[first].kind == Kind.Declaration && e.tree[first].op == tok.TOK_LET)
     try renew(e,first,false);
   if (update != NO_NODE && e.tree[update].kind != Kind.Empty) {
@@ -1123,6 +1221,7 @@ fn loop(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   head = e.breaks;
   e.patchAll(head);
   if (iterator) try closeLoop(e,n);
+  if (loopCleanup != NO_NODE) try closeDisposal(e,loopCleanup);
   e.resume = resume;
   e.breaks = oldBreak;
   e.continues = oldContinue;
@@ -1207,14 +1306,7 @@ fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
       e.bc.units.asMutSlice()[e.moduleId].body = body;
     }
   }
-  if (cleanup != NO_NODE) {
-    try e.simple(.Finally);
-    e.patch(cleanup);
-    try e.write(.Using,1,0,0);
-    try e.simple(.Finish);
-    end := e.pc();
-    e.bc.instructions.asMutSlice()[cleanup].y = end;
-  }
+  if (cleanup != NO_NODE) try closeDisposal(e,cleanup);
   return .Ok(true);
 }
 
@@ -1512,6 +1604,20 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
       if (up == NO_NODE) return .Err(.InvalidLayout);
       owner = e.scopes.sites()[up].frame;
       hops++;
+    }
+    if (e.tree[owner].kind == Kind.Program && e.outer != NO_NODE) {
+      // Direct eval reads the calling function's new.target.
+      pool:=e.bc.values.asSlice();
+      end:=@cast<u32>(pool[e.outer].number);
+      for (j:=e.outer+1;j<end;j+=3) {
+        if (pool[j].tag!=.Undefined || pool[j].id!=NEW_TARGET_ENTRY) continue;
+        slot:=@cast<u32>(pool[j+1].number);
+        outerHops:=@cast<u32>(pool[j+2].number)+try outerDepth(e);
+        try e.write(.Load,0,slot,outerHops+hops);
+        return .Ok(true);
+      }
+      try e.simple(.Undefined);
+      return .Ok(true);
     }
     if (e.tree[owner].kind == Kind.StaticBlock || e.tree[owner].kind == Kind.Class) {
       try e.simple(.Undefined);

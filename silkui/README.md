@@ -33,6 +33,8 @@ Pass every platform event to `report`. It turns size, scale, focus and close req
 
 [`WindowHost`](window_host.vel) runs any client that implements `WindowClient` in native windows, like `runWindow` in ui-tree-window. The client creates its nodes and opens its first root in `start`, reads records and root events in `pump` and clears what it read, advances timers in `tick`, and paints a root that the host has just framed in `paint`, as premultiplied `0xRRGGBBAA` pixels. `closing` can keep the first window open and `quitting` ends the loop. The host opens the first window, gives every other root a window through `RootWindows`, translates input to the root of the window it arrived in, frames each root when its window asks, and presents the pixels. `handle` processes a single event for hosts with their own loop.
 
+A client can paint into a retained scene instead. The host calls `scene` with the window's `Retained` before `paint`. A client that returns true has painted `retained.scene`, usually with `retained.painter` (a [`ScenePainter`](scene_paint.vel)), and the painter's `ports` list its scroll containers. The host draws that scene. A wheel over a port then moves the port's scroll group and presents the window again at once, innermost port first and chaining outward, without asking the client to paint, as ui-tree-window's render thread does. It does this only when nothing on the hit path has a wheel listener that is not passive or prevents the wheel. The wheel still reaches the tree, which takes over the offset when the client next paints. `stats.scrolled` counts frames the host scrolled itself.
+
 Call `runWindow(a, &mut client, &mut roots, scratch, HostOptions.make(title, width, height))` from a native app. It opens X11 windows. With `SILK_UI_BENCH=<frames>` it runs `bench` instead, with no window system, and prints on standard error the first frame's start-to-layout, layout and paint times, then the mean tick, layout and paint milliseconds for every 120 frames, as the original `SILK_UI_BENCH` run does. `SILK_UI_BENCH_X` and `SILK_UI_BENCH_Y` move the pointer there halfway through. [The host tests](window_host_tests.vel) drive a counter through clicks, a second window, close requests and a bench run on the headless platform, and on X11 with `--cfg clipboardX11`.
 
 ## Stacking and Chromium parity
@@ -95,6 +97,10 @@ For automatic shaping keep a [Shaping](styled_text.vel) beside the `Styled` driv
 
 Run `vel --root . --backend=llvm -O3 -o build/styled-bench silkui/styled_bench.vel && build/styled-bench` for the cost of an unchanged frame and of a class change with hover on 2,000 elements.
 
+Stylesheets may use CSS nesting. `setSheet` flattens nested rules with [nesting](nesting.vel) the way the original style compiler does: `&` becomes `:is(parent)` (or the parent itself when it is one compound selector), a rule without `&` is a descendant of its parent, and nested `@media`, `@supports`, `@container`, `@layer` and `@scope` rules wrap the parent's declarations. Restyles look up rules through a hash of each rule's subject class, id, tag or attribute name and skip selector arms whose required ancestor names are absent from a Bloom filter of the element's ancestors.
+
+[t3_bench](t3_bench.vel) runs the original restyle benchmark's page and inputs: T3 Code's New thread view (532 nodes) under its 620 KB Tailwind sheet. It reads the fixtures from a modules checkout: `vel --root . --backend=llvm -O3 -o build/t3-bench silkui/t3_bench.vel && build/t3-bench ../modules/silk-ui/modules/tree/tools/restyle-bench/fixtures/t3-page.tree ../modules/silk-ui/modules/tree/tools/restyle-bench/fixtures/t3.css`. On one cloud container the original takes 37 ms for the first style and 0.6 to 2 ms per input including layout and paint; this port currently takes 0.88 s for the first style and 0.12 to 0.48 s per input, so restyle speed is not at parity yet.
+
 ## Input and frames
 
 The [runtime](runtime.vel) keeps input state and copies event payloads into a reusable byte buffer. Use one `Runtime.make(a)` per tree. A [host](host.vel) includes this runtime and translates the [window](../window/) package's events. [Host tests](host_tests.vel) show a complete headless input loop.
@@ -156,6 +162,10 @@ Use a `std.sync.SyncAllocator` that outlives every handle, queued message and wo
 * `Pools.make(a)` creates separate engine, application and I/O pools. Or size a `WorkPool` explicitly. Submit through its shareable `handle()`. Allocate the closure using `Closure.alloc` and the pool allocator. Capture a clone of the task's `CancellationToken` for cooperative checkpoints. Queued work runs FIFO within a group, with round-robin scheduling between groups. Claim a job inline with `tryClaimAndRun`, or use `runOrWait`. `runParallel` distributes indices across the caller and helper tasks. Stopping abandons pending tasks and joins active workers.
 
 [Transport tests](transport_tests.vel) adapt upstream checks with four producers, 2,000 bounded and 4,000 growable messages, 400 blocking RPC calls, dropped responses, eight producers against a blocking receiver, wake edges and replaced wake handles, RPC servers dropped mid-call, QoS isolation, fair grouping, cancellation, inline claims and 256 parallel indices. From the repository root, run `vel --root "$PWD" --cfg allocChecks --backend=direct -O3 -o build/check-ui silkui/tests.vel && build/check-ui`. Repeat with `--backend=llvm`. The allocation checks cover editing and the concurrent transport suite.
+
+## Input routing
+
+[The router](input_router.vel) routes window events against each window's last presented surface, as ui-tree-window's input router does. A press focuses its region and holds later moves and the release there, unless an explicit capture is set; a capture or press whose root left the surface falls back to the hit region with `retargeted` set. Touches, pinches and file drags hit by position. `Router.shortcuts` lists global shortcuts that a key down (outside IME) sends to their group before focus dispatch, with `shortcut` naming the match. `setDock` installs a host-owned region hit before the document regions. [Routing checks](routing_cases.vel) run in `ui-window-tests`.
 
 ## Remaining scope
 
@@ -607,3 +617,9 @@ preservation and forcing, and coalescing on software Vulkan. The shared
 path includes a ten-frame Metal test that checks both rows and resource
 stack sizes. It was cross-compiled for macOS arm64, pending a Metal host
 for execution.
+
+## Retained scenes
+
+[`ScenePainter`](scene_paint.vel) paints a tree styled by `Styled` and shaped by `Shaping` into a retained `graphics.Scene`, as ui-tree's `paint.silk` does. Boxes become quads with their radii, borders, outline and box shadow. Text nodes become glyph sprites from the shaped paragraphs, with masks packed into one 1024 by 1024 alpha atlas (texture 0, coverage in the low byte). An element with opacity below one opens an isolated layer around its stacking context. Every scroll container opens a scroll group linked to its node, and its content is painted unscrolled. Clips follow `Tree.clipToAncestors`.
+
+After `paint`, `ports` lists each scroll container with its viewport in window coordinates and the scroll position it was painted at. A compositor scrolls a container by calling `scene.setScroll` with a new position and drawing the same scene again. [The test](scene_paint_tests.vel) checks that this draws exactly what a tree scroll and full repaint draw. Images, gradients, filters, transforms, text decoration and selection are not painted yet.

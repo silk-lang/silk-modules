@@ -18,8 +18,9 @@ programs = {
 }
 # The mean of many f32 values, stored as its bit pattern.
 FLOAT_SUMS = {"tracks", "spring", "matrices", "scene-update"}
-# Mesh sizes that depend on the tessellator, compared within a tolerance.
-LOOSE = {"extrude-text": 0.5}
+# Checksums compared within a relative tolerance. Extrusion triangle counts
+# now match Silk exactly.
+LOOSE = {}
 runs = int(os.environ.get("GFX_BENCH_RUNS", "8"))
 samples = {name: {} for name in programs}
 sums = {name: {} for name in programs}

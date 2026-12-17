@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-NAMES = ['iterator', 'intl', 'disposable', 'temporal']
+NAMES = ['iterator', 'intl', 'disposable', 'temporal', 'binary', 'array']
 
 
 def literal(line):
