@@ -16,9 +16,10 @@ Two suites:
 
 ## ui-bench
 
-95 workloads ran on both (Silk's `showcase::animate` fails on a stale upstream fixture, and two
-Vel workloads have no Silk counterpart in this build). Vel is faster on 50, within 0.8 to 1.25×
-on 8 and slower on 37, of which 30 by more than 2×.
+Rerun Dec 17 19:30 UTC on main bfd3daf (after PR 254, silkui layout on css_layout) with Vel 715,
+LLVM -O3, `taskset -c 3`. 94 workloads ran on both (Silk's `showcase::animate` fails on a stale
+upstream fixture). Vel is faster on 76, within 0.8 to 1.25× on 8 and slower on 10: the six
+`trees::Propagation` rows, whose Silk steady numbers do no work (see the table), and four below.
 
 The Vel port does not do the same work everywhere, so read each ratio with its workload:
 
@@ -38,15 +39,15 @@ The Vel port does not do the same work everywhere, so read each ratio with its w
 | Group | Silk | Vel LLVM | Vel ÷ Silk | Why |
 |---|---:|---:|---:|---|
 | `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes, through Styled and Shaping since Dec 17) | first step: 51–63 ms family, weight, visibility, direction; 37 ms size; 9–13 ms colour | 8.8–9.1 ms (four rows); 2.3 ms size; 2.9 ms colour (main 751b041, after PR 279) | ≈0.15–0.33× | Compared against Silk's first step (`ui-bench --iterations 1`), median of 3. Silk's steady steps (10–14 µs) do no work: the styling thread found the canvas keeps its stale computed value after the second flip, so later steps resolve one node and skip layout. Every Vel step restyles, reshapes and lays out, and checks that the change reached the tiles. The CSV keeps the steady Silk numbers |
-| `stylesheets::Inline.*` (through Styled since Dec 17) | | | 0.11–6.9× | `style_row` 6.9× and `append_row` 2.0× pay a whole-tree restyle, `hover` 1.33×; the rest are faster |
-| `trees::Cards.resize_one_row` (one row in 200 × 40 cards) | 11.6 µs | 9.0 ms | 774× | Vel lays out the whole column unless the cards have `contain: strict` (then 2.5×) |
-| `ScrollAnchoring.scroll_by` (2,000 rows) | 90 ns | 9.1 µs | 101× | `Tree.scrollTo` moved the bounds of every node under the scroller; 56 ns (0.6×) since PR 231 |
-| Tailwind, Owl, Zebra, SpaceY `theme` | 2.4–15 ms | 68–424 ms | 22–44× | App-side cascade of every element, no shared styles |
-| Tailwind, Owl, Zebra, SpaceY `create` | 20–47 ms | 62–397 ms | 2.8–10× | Same |
-| `style_row`, `has_class`, `attribute`, `custom_property`, `hover`, `focus_within` | 0.36–1.0 ms | 0.8–2.8 ms | 1.4–7.3× | Same |
-| `Invalidation.resize_one_leaf` | 0.79 ms | 1.25 ms | 1.6× | |
-| `declarative::ViewBenchmark.*` | 0.13–0.68 ms | 13–66 µs | 0.04–0.15× | |
-| Other `layout_subsystem::*` | | | 0.4–1.5× | |
+| `stylesheets::Tailwind.has_class` | 0.44 ms | 0.76 ms | 1.73× | Was 1.03× before PR 254 (Vel 0.40 ms); reported to the layout thread |
+| `ScrollAnchoring.resize_above` (2,000 rows) | 0.45 ms | 0.76 ms | 1.68× | Was 1.02× before PR 254; reported to the layout thread |
+| `stylesheets::Tailwind.append_row` | 2.2 ms | 3.5 ms | 1.61× | Was 2.66× |
+| `SizeChange.stretch_stack` | 0.24 ms | 0.32 ms | 1.35× | Was 0.67× before PR 254; reported to the layout thread |
+| `Tailwind.custom_property`, `Tailwind.style_row` | 0.46–0.47 ms | 0.53–0.55 ms | 1.14–1.17× | |
+| `trees::Cards.resize_one_row` (one row in 200 × 40 cards) | 8.4 µs | 0.33 µs | 0.04× | Was 774× on Dec 16, when Vel relaid out the whole column |
+| `Invalidation.resize_one_leaf`, `SizeChange.canvas` | 0.15–0.50 ms | 0.04–0.37 ms | 0.24–0.75× | Were 1.82× and 1.48× before PR 254 |
+| `ScrollAnchoring.scroll_by` (2,000 rows) | 90 ns | 60 ns | 0.68× | Lazy `Tree.scrollTo` (PR 231) |
+| Every other stylesheet, Inline, `Lifetime`, `Text` and `declarative` row | | | 0.000004–1.03× | |
 
 The full table, with least times, is [silkui-uibench.csv](silkui-uibench.csv).
 
