@@ -1,0 +1,106 @@
+# Silk UI against Silk
+
+Measured on 2026-12-17 at vel-modules `2233566` with Vel release 687 (LLVM, `-O3`) and the
+pinned Silk `0.1.0-dev.119+69cd26ea5991` (`--release`) on the Silk modules checkout `f87d615`.
+Linux x86-64, a 4-core cloud container. These are single medians on a shared host: run to run,
+Silk medians moved by up to 2× on some workloads, so treat ratios between 0.5 and 2 as noise
+and read the large ones.
+
+Two suites:
+
+- **ui-bench**: the 98 workloads of upstream `silk-ui/modules/bench` and their Vel port in
+  [`silkui/bench`](../silkui/bench/). [`silkui_uibench.py`](silkui_uibench.py) runs both programs
+  one after the other per workload on one CPU and writes [`silkui-uibench.csv`](silkui-uibench.csv).
+- **xbench cpu suite**: the four windowless scenes of upstream `silk-ui/xbench`, run by the
+  unmodified upstream runner, with [`vel-direct`](../silkui/xbench/), the Vel port of `silk-direct`.
+
+## ui-bench
+
+95 workloads ran on both (Silk's `showcase::animate` fails on a stale upstream fixture, and two
+Vel workloads have no Silk counterpart in this build). Vel is faster on 50, within 0.8 to 1.25×
+on 8 and slower on 37, of which 30 by more than 2×.
+
+The Vel port does not do the same work everywhere, so read each ratio with its workload:
+
+- The tree workloads (`trees::*`, `layout_subsystem::*`) set precomputed `layout.Style` values
+  instead of CSS declarations, and most text has fixed measurements instead of shaping. Vel's
+  large wins there (`Lifetime.*` 5 to 300×, `PanelMeasureArrange.canvas`, `ellipsis_long_line`)
+  are partly work it skips.
+- `silkui.Tree` has no class attribute or selector matching, so the stylesheet workloads cascade
+  each element in the benchmark itself with `css.Cascade`, with no style sharing between equal
+  siblings. Silk's tree matches selectors and shares styles (`styleModels`).
+- The stylesheet `idle` check used to verify every row on each frame. It now checks the same five
+  rows as Silk, which made `idle` go from 15 to 460× slower to about 6× faster.
+
+| Group | Silk | Vel LLVM | Vel ÷ Silk | Why |
+|---|---:|---:|---:|---|
+| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes) | 12–14 µs | 3.8–13.4 ms | 309–1,100× | No inherited text style in the tree: every label is shaped again |
+| `trees::Cards.resize_one_row` (one row in 200 × 40 cards) | 11.6 µs | 9.0 ms | 774× | Vel lays out the whole column unless the cards have `contain: strict` (then 2.5×) |
+| `ScrollAnchoring.scroll_by` (2,000 rows) | 90 ns | 9.1 µs | 101× | `Tree.scrollTo` moves the bounds of every node under the scroller |
+| Tailwind, Owl, Zebra, SpaceY `theme` | 2.4–15 ms | 68–424 ms | 22–44× | App-side cascade of every element, no shared styles |
+| Tailwind, Owl, Zebra, SpaceY `create` | 20–47 ms | 62–397 ms | 2.8–10× | Same |
+| `style_row`, `has_class`, `attribute`, `custom_property`, `hover`, `focus_within` | 0.36–1.0 ms | 0.8–2.8 ms | 1.4–7.3× | Same |
+| `Invalidation.resize_one_leaf` | 0.79 ms | 1.25 ms | 1.6× | |
+| `declarative::ViewBenchmark.*` | 0.13–0.68 ms | 13–66 µs | 0.04–0.15× | |
+| Other `layout_subsystem::*` | | | 0.4–1.5× | |
+
+The full table, with least times, is [silkui-uibench.csv](silkui-uibench.csv).
+
+## xbench cpu suite
+
+Three runs each (one cold), medians, `taskset -c 0-2`. Wall ms per frame (CPU ms per frame in
+brackets); memory is PSS. Node counts and driver frame counts are equal in every scene.
+
+| Scene | Measure | silk-direct | vel-direct |
+|---|---|---:|---:|
+| feed (61,176 nodes) | first paint | 912 ms | 561 ms |
+| | scroll | 1.79 (1.78) | 2.28 (2.25) |
+| | sweep | 51.0 (50.6) | 2.29 (2.27) |
+| | memory loaded / swept | 286 / 289 MB | 262 / 264 MB |
+| wall (2,897 nodes) | first paint | 94 ms | 35 ms |
+| | update | 12.5 (17.7) | 4.83 (4.75) |
+| | pan | 0.02 (0.02) | 3.87 (3.78) |
+| | memory loaded / end | 59 / 64 MB | 21 / 23 MB |
+| stream (18,231 nodes) | first paint | 315 ms | 171 ms |
+| | stream | 19.8 (19.7) | 11.0 (11.0) |
+| | memory loaded / streamed | 141 / 145 MB | 105 / 108 MB |
+| churn | first paint | 16 ms | 53 ms |
+| | grow-1 / 2 / 3 | 210 / 227 / 213 | 48 / 47 / 50 |
+| | memory base | 33 MB | 130 MB |
+| | memory empty-1 / 2 / 3 | 183 / 203 / 215 MB | 269 / 352 / 420 MB |
+
+[The vel-direct README](../silkui/xbench/README.md) lists every difference from `silk-direct`.
+The main ones: the app cascades styles itself, does its own inline formatting, rasterizes glyphs
+at scale 1 and runs on one thread.
+
+Where Vel is behind:
+
+- **Scrolling** (`pan`, `scroll`): `Tree.scrollTo` moves every node and the paint list is built
+  again with per-primitive draw ordering (`BoundsTree` in `graphics/scene_bounds.vel`, 57% of
+  `wall`). Silk only moves a scroll offset.
+- **Churn memory**: nothing is given back after a clear. `GlyphStore` in `silkui/text_store.vel`
+  never evicts and freed node slots keep their buffers. The fixed node slots also explain the
+  130 MB base.
+- **Shaping** is about a quarter of `feed`: `Analysis.analyze`, `FontState.fallback` and the cmap
+  lookups in `fonts/parse.vel`.
+
+## Reproduce
+
+```sh
+# Silk (in the modules checkout; refresh the compiled sheets first)
+(cd silk-ui/modules && node bench/scripts/compile-stylesheet.mjs)
+(cd silk-ui && silk build --release --manifest-path modules/bench/silk.toml)
+# Vel (from the vel-modules root)
+(cd silkui/bench && vel build --target ui-bench --backend=llvm -O3)
+taskset -c 3 python3 benchmarks/silkui_uibench.py --modules ../modules > benchmarks/silkui-uibench.csv
+```
+
+For the xbench scenes, build `silk-direct` and `vel-direct` as the
+[vel-direct README](../silkui/xbench/README.md) describes, then:
+
+```sh
+cd silkui/xbench
+taskset -c 0-2 python3 runner/xbench_vel.py --xbench ../../../modules/silk-ui/xbench \
+  run --suite cpu --runs 3 --apps silk-direct,vel-direct --scenes feed,wall,stream,churn
+python3 runner/table.py
+```
