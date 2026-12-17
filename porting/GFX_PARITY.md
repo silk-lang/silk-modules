@@ -20,7 +20,7 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gates 17, 18 | `motion/gates` | covered |
 | gate 19, backend capabilities and WebGl2Sdr graph checks (m4) | `gfx_render/tests/main.vel` `gateBackendValidation` | covered, added here |
 | gates 20, 21, 22 | `gfx/engine/example` | covered |
-| gate 23, trim paths, extruded text, shader graph | `gfx/shader_checks.vel`, motion binding tests, `gfx/engine/example/shaped_tests.vel`, `gfx/engine/example/gate23_tests.vel`, `gfx_render/tests/gate23.vel` | covered: trim ratios, TypeMismatch and cycle rejection, byte-exact WGSL, Dawn compile and the Fresnel rim render, beveled "Hab" over 200 triangles, the trim path PNG (graphics CPU compositor instead of the GpuScene vector renderer) and the gold "Hab" PNG with the bright gold pixel check (more than 1200) |
+| gate 23, trim paths, extruded text, shader graph | `gfx/shader_checks.vel`, motion binding tests, `gfx/engine/example/shaped_tests.vel`, `gfx/engine/example/gate23_tests.vel`, `gfx_render/tests/gate23.vel` | covered: trim ratios, TypeMismatch and cycle rejection, byte-exact WGSL, Dawn compile and the Fresnel rim render, beveled "Hab" over 200 triangles, the trim path PNG through the gpu_scene renderer as in Silk (within 9 levels of Silk's PNG, 2 pixels over 8) and the gold "Hab" PNG, extruded at 1.25 units per em with Silk's unscaled depth and bevel, with Silk's gold pixel count (more than 1200, which the floor alone passes) plus the text area (10000 to 10600 warm pixels, Silk 10309) and mean text colour within 4 levels of Silk's (182.0, 180.3, 155.0): Silk renders the gold pale beige too, AgX desaturating the metallic highlights |
 | gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch carries Silk's kernels and checks and cross-compiles for arm64 and x86_64 macOS (`gfx/metal_escape/cross.sh`), not run on Apple hardware |
 | M0 gates 1, 2, 3 | `gfx_render/tests`, `motion/gates`, engine example (overlay part) | covered |
 | M1 gates 1, 2, 4 | `motion/gates`, engine example (world planes) | covered |
@@ -94,8 +94,13 @@ module compared with the port.
   and `WorldPlaneTarget` are present: `ReconciledFrame.worldPlaneTargets`
   lists pickable planes with root-first ancestor keys, node indices and
   event masks, plane hits index that list, and an active
-  `viewport3dSurface` sets `hasMode2Root mode2Root mode2CanvasId` for the
-  host to pass to `Engine.setMode2Root`.
+  `viewport3dSurface` sets `hasMode2Root mode2Root mode2CanvasId`, as does
+  `viewport3d` inside a UI overlay or plane (its nearest UI surface). The
+  Loom host composes through the engine rather than the `gfx/api` facade,
+  so it does what `Engine.setMode2Root` does there: the root layer is drawn
+  over the full canvas and the scene shows through its canvas node
+  (`mode2RootComposesOverTheCanvas` in `gfx/loom/tests/typed_tests.vel`).
+  Picking on that layer still uses its overlay transform.
 - ui_bridge (2): `createWithFonts engineRef`, facade plumbing.
 - wasm_showcase (4): studio texture and plinth helpers of the showcase app.
 
@@ -125,6 +130,6 @@ module compared with the port.
 
 ## Counts
 
-Of the 33 rows above, 32 are covered and 1 is partial (the darwin branch
-of gate 24, compiled but not run on Apple hardware). Catalog rows moved to ported: math, scene, gpu, svg,
+Of the 33 rows above, 32 are covered and 1 is partial (the darwin branch of
+gate 24, compiled but not run on Apple hardware). Catalog rows moved to ported: math, scene, gpu, svg,
 shader_graph, wasm_core, wasm_motion and gfx_wasm_smoke.
