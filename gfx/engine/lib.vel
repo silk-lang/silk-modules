@@ -35,6 +35,7 @@ pub import overlay { SurfaceOverlayPass }
 pub import compose { TRS_FLOATS, TRS_MODE, MODE_COMPOSE, MODE_MATRIX, MODE_COMPOSE_ONCE, SinCos, sinCos,
   composeTransforms, settleComposedOnce, composeFromTransforms }
 pub import sparse { SparsePbrPass, SparseMeshDraw, MAX_SPARSE_DRAWS, sparseSource }
+pub import custom { CustomStore, CustomMeshHandle, AlbedoHandle, CustomError, SparseDraw }
 pub import postfx { AdvancedPostFx, FastPostFx, PostTargets, GtaoConfig, DofConfig, SmaaConfig, ToneMapPass }
 pub import physical { PhysicalRenderer, PhysicalMaterial, PhysicalDraw, PhysicalCsm, PhysicalSceneParams,
   PhysicalGeometry, physicalCascade }
@@ -55,6 +56,7 @@ pub owned struct CanvasEngine {
   studioTop: usize,
   mode: RenderProfile,
   pub studio: StudioScene,
+  custom: CustomStore,
   gpu: Device,
   mega: gfx.PrimitiveMegaMesh,
   list: gfx.DrawList,
@@ -103,7 +105,7 @@ impl CanvasEngine {
     base := g.mark();
     target := try GfxCanvasTarget.createFromDevice(a,&mut g,surfaceId,w,h,preferZeroCopy);
     mark := g.mark();
-    engine: CanvasEngine = { .alloc = a, .baseMark = base, .studioTop = base, .mode = .Studio, .studio = StudioScene.make(a), .gpu = g, .mega = mega, .list = gfx.DrawList.make(a),
+    engine: CanvasEngine = { .alloc = a, .baseMark = base, .studioTop = base, .mode = .Studio, .studio = StudioScene.make(a), .custom = CustomStore.make(a), .gpu = g, .mega = mega, .list = gfx.DrawList.make(a),
       .composer = Composer.make(a), .draw = mesh.draw(pipeline.pipeline,group), .uniforms = u, .instances = items, .visible = ids,
       .sun = sun, .frameMark = mark, .textMark = mark, .ownedMark = mark, .slots = TextSlotTable.make(a), .target = target, .scene = Frame.make() };
     return .Ok(engine);
@@ -114,6 +116,7 @@ impl CanvasEngine {
     if (w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.InvalidRange);
     if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
     self.gpu.resetTo(self.frameMark);
+    self.custom.forget();
     self.composer.valid = false;
     self.post.pipeline = Handle.none();
     self.studio.sized = false;
@@ -140,6 +143,7 @@ impl CanvasEngine {
 
   fn dropFrameResources(self: &mut Self) {
     self.gpu.resetTo(self.frameMark);
+    self.custom.forget();
     self.composer.valid = false;
     self.post.pipeline = Handle.none();
     self.studio.sized = false;
@@ -168,6 +172,10 @@ impl CanvasEngine {
       if let .Err(_) = built { self.gpu.resetTo(self.baseMark); self.studio.renderer.forget(); self.studio.sparse.forget(); self.studio.planes.forget(); self.studio.overlay.forget(format); }
     }
     if let .Ok(_) = built { built = self.studio.ensurePipelines(&mut self.gpu,plan); }
+    // Custom albedo textures take their bind groups from the sparse pass.
+    if let .Ok(_) = built {
+      if (self.custom.wantsPass()) built = self.studio.sparse.ensureInit(&mut self.gpu,&self.studio.renderer);
+    }
     checked := self.gpu.popValidation();
     self.studioTop = self.gpu.mark();
     self.target = try GfxCanvasTarget.createFromDevice(self.alloc,&mut self.gpu,surface,w,h,
@@ -243,8 +251,20 @@ impl CanvasEngine {
     }
     self.visibleCount = self.list.groupFirst[512];
     self.composer.finish();
+    // Custom meshes and textures live above the canvas target, so a rebuild
+    // of the studio resources drops them. Upload, plan and rebuild until the
+    // plan's pipelines exist. The first textured frame takes three rounds.
     plan := self.studio.plan(&self.scene,&self.list,n,self.composer.worldCount());
-    if (!self.studio.ready || !self.studio.hasPipelines(&plan)) try self.restack(&plan);
+    for (round: usize = 0; ; round++) {
+      if (self.custom.active) {
+        if (self.studio.ready && (!self.custom.wantsPass() || self.studio.sparse.isInitialized())) try self.syncCustom();
+        try self.custom.resolve(&mut self.studio.sparseDraws);
+      }
+      plan = self.studio.plan(&self.scene,&self.list,n,self.composer.worldCount());
+      if (self.studio.ready && self.studio.hasPipelines(&plan) && !(self.custom.active && self.custom.needsUpload())) break;
+      if (round == 3) return .Err(.InvalidState);
+      try self.restack(&plan);
+    }
     try self.prepareStudio(!plan.directOut);
     try self.gpu.begin();
     self.drawCount = try self.studio.encodeScene(&mut self.gpu,&self.scene,&self.list,plan,&self.mega,self.slots.slices,
@@ -259,6 +279,65 @@ impl CanvasEngine {
     }
     if (self.composer.count != 0) self.drawCount += try self.composer.render(&mut self.gpu,self.target.pass,true);
     return .Ok(true);
+  }
+
+  // Upload the live custom meshes and textures right above the canvas target.
+  // Everything sized, the text mesh and the layers are rebuilt on top.
+  fn syncCustom(self: &mut Self) -> Result<bool,GpuError> {
+    if (!self.custom.needsUpload()) return .Ok(false);
+    if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+    self.gpu.resetTo(self.frameMark);
+    self.custom.forget();
+    self.composer.valid = false;
+    self.studio.sized = false;
+    self.slots.dirty = true;
+    self.textMark = self.frameMark;
+    self.ownedMark = self.frameMark;
+    if let .Err(e) = self.custom.upload(&mut self.gpu,&self.studio.sparse) {
+      self.gpu.resetTo(self.frameMark);
+      self.custom.forget();
+      return .Err(e);
+    }
+    self.textMark = self.gpu.mark();
+    self.ownedMark = self.textMark;
+    return .Ok(true);
+  }
+
+  // Copy indexed PBR triangles into an engine-owned custom mesh. The handle
+  // stays valid across resizes and profile changes until destroyCustomMesh.
+  pub fn createCustomMesh(self: &mut Self, vertices: &[gfx.PbrVertex], indices: &[u32]) -> Result<CustomMeshHandle,CustomError> {
+    return self.custom.createMesh(vertices,indices);
+  }
+
+  // Release the mesh and drop the sparse draws that reference it.
+  pub fn destroyCustomMesh(self: &mut Self, h: CustomMeshHandle) -> Result<bool,CustomError> {
+    return self.custom.destroyMesh(h);
+  }
+
+  pub fn customMeshLocalBounds(self: &Self, h: CustomMeshHandle) -> Option<gfx.Aabb> { return self.custom.bounds(h); }
+  pub fn liveCustomMeshCount(self: &Self) -> usize { return self.custom.liveMeshCount(); }
+  pub fn liveAlbedoTextureCount(self: &Self) -> usize { return self.custom.liveTextureCount(); }
+  // How many times the custom meshes and textures were uploaded.
+  pub fn customUploads(self: &Self) -> usize { return self.custom.uploads; }
+
+  // An RGBA8 albedo texture for sparse draws, owned by the engine.
+  pub fn createAlbedoTexture(self: &mut Self, width: u32, height: u32, rgba: &[u8]) -> Result<AlbedoHandle,CustomError> {
+    return self.custom.createTexture(width,height,rgba);
+  }
+
+  // Replace the pixels. The same size updates the GPU texture without a rebuild.
+  pub fn updateAlbedoTexture(self: &mut Self, h: AlbedoHandle, width: u32, height: u32, rgba: &[u8]) -> Result<bool,CustomError> {
+    return self.custom.updateTexture(&mut self.gpu,h,width,height,rgba);
+  }
+
+  pub fn destroyAlbedoTexture(self: &mut Self, h: AlbedoHandle) -> Result<bool,CustomError> {
+    return self.custom.destroyTexture(h);
+  }
+
+  // Retain sparse draws of custom meshes for the following studio frames, as
+  // setSparseDraws in Silk. They replace `studio.sparseDraws` from then on.
+  pub fn setSparseDraws(self: &mut Self, draws: &[SparseDraw]) -> Result<bool,CustomError> {
+    return self.custom.setDraws(draws);
   }
 
   pub fn resourceCount(self: &Self) -> usize { return self.gpu.mark(); }
