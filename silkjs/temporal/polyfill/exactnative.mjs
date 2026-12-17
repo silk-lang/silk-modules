@@ -73,7 +73,8 @@ installNative(
     toString: 736,
     toJSON: 737,
     startOfDay: 738,
-    getTimeZoneTransition: 739
+    getTimeZoneTransition: 739,
+    with: 746
   },
   ZonedDateTime.prototype
 );

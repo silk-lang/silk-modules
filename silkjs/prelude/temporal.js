@@ -5912,6 +5912,7 @@
       if (arguments.length < 1) {
         throw new TypeError2("missing argument: epochNanoseconds is required");
       }
+      if (temporalSlots("instant", this, epochNanoseconds)) return;
       const ns = ToBigInt(epochNanoseconds);
       ValidateEpochNanoseconds(ns);
       CreateSlots(this);
@@ -7344,6 +7345,7 @@
       if (arguments.length < 1) {
         throw new TypeError2("missing argument: epochNanoseconds is required");
       }
+      if (temporalSlots("zoned", this, epochNanoseconds, timeZone, calendar2)) return;
       epochNanoseconds = ToBigInt(epochNanoseconds);
       timeZone = RequireString(timeZone);
       const { tzName, offsetMinutes } = ParseTimeZoneIdentifier(timeZone);
@@ -7811,7 +7813,8 @@
       toString: 736,
       toJSON: 737,
       startOfDay: 738,
-      getTimeZoneTransition: 739
+      getTimeZoneTransition: 739,
+      with: 746
     },
     ZonedDateTime.prototype
   );

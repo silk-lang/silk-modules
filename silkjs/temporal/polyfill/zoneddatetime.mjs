@@ -13,6 +13,7 @@ import { DateTimeFormat } from './intl.mjs';
 import { GetIntrinsic, MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { CALENDAR, EPOCHNANOSECONDS, GetSlot, TIME, TIME_ZONE } from './slots.mjs';
 import { TimeDuration } from './timeduration.mjs';
+import { temporalSlots } from '../native.mjs';
 
 import bigInt from '../shims/big-integer.mjs';
 
@@ -25,6 +26,8 @@ export class ZonedDateTime {
     if (arguments.length < 1) {
       throw new TypeErrorCtor('missing argument: epochNanoseconds is required');
     }
+    // The engine handles a BigInt, an identifier string and the ISO calendar.
+    if (temporalSlots('zoned', this, epochNanoseconds, timeZone, calendar)) return;
     epochNanoseconds = ES.ToBigInt(epochNanoseconds);
     timeZone = ES.RequireString(timeZone);
     const { tzName, offsetMinutes } = ES.ParseTimeZoneIdentifier(timeZone);
