@@ -14,13 +14,19 @@ import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
 import { GetSlot, TIME } from './slots.mjs';
-import { installNative, nativeFunction } from '../native.mjs';
+import { installNative, nativeFunction, setLength } from '../native.mjs';
 
 const initTime = nativeFunction(299, () => false);
 
 export class PlainTime {
-  constructor(isoHour = 0, isoMinute = 0, isoSecond = 0, isoMillisecond = 0, isoMicrosecond = 0, isoNanosecond = 0) {
+  constructor(isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond) {
     if (initTime(this, isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond)) return;
+    if (isoHour === undefined) isoHour = 0;
+    if (isoMinute === undefined) isoMinute = 0;
+    if (isoSecond === undefined) isoSecond = 0;
+    if (isoMillisecond === undefined) isoMillisecond = 0;
+    if (isoMicrosecond === undefined) isoMicrosecond = 0;
+    if (isoNanosecond === undefined) isoNanosecond = 0;
     const hour = ES.SnapToInteger(isoHour, 'truncate', 'hour');
     const minute = ES.SnapToInteger(isoMinute, 'truncate', 'minute');
     const second = ES.SnapToInteger(isoSecond, 'truncate', 'second');
@@ -164,6 +170,7 @@ export class PlainTime {
   }
 }
 
+setLength(PlainTime, 0);
 MakeIntrinsicClass(PlainTime, 'Temporal.PlainTime');
 installNative(
   PlainTime.prototype,

@@ -13,7 +13,7 @@ import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
 import { CALENDAR, GetSlot, ISO_DATE_TIME } from './slots.mjs';
-import { installNative, nativeFunction } from '../native.mjs';
+import { installNative, nativeFunction, setLength } from '../native.mjs';
 
 const initDateTime = nativeFunction(399, () => false);
 
@@ -22,15 +22,22 @@ export class PlainDateTime {
     isoYear,
     isoMonth,
     isoDay,
-    hour = 0,
-    minute = 0,
-    second = 0,
-    millisecond = 0,
-    microsecond = 0,
-    nanosecond = 0,
-    calendar = 'iso8601'
+    hour,
+    minute,
+    second,
+    millisecond,
+    microsecond,
+    nanosecond,
+    calendar
   ) {
     if (initDateTime(this, isoYear, isoMonth, isoDay, hour, minute, second, millisecond, microsecond, nanosecond, calendar)) return;
+    if (hour === undefined) hour = 0;
+    if (minute === undefined) minute = 0;
+    if (second === undefined) second = 0;
+    if (millisecond === undefined) millisecond = 0;
+    if (microsecond === undefined) microsecond = 0;
+    if (nanosecond === undefined) nanosecond = 0;
+    if (calendar === undefined) calendar = 'iso8601';
     const year = ES.SnapToInteger(isoYear, 'truncate', 'isoYear');
     const month = ES.SnapToInteger(isoMonth, 'truncate', 'isoMonth');
     const day = ES.SnapToInteger(isoDay, 'truncate', 'isoDay');
@@ -302,6 +309,7 @@ export class PlainDateTime {
   }
 }
 
+setLength(PlainDateTime, 3);
 MakeIntrinsicClass(PlainDateTime, 'Temporal.PlainDateTime');
 installNative(
   PlainDateTime.prototype,

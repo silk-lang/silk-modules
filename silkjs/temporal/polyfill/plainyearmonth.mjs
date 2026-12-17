@@ -5,13 +5,15 @@ import * as EngineIntl from '../engine_intl.mjs';
 import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { CALENDAR, GetSlot, ISO_DATE } from './slots.mjs';
-import { installNative, nativeFunction } from '../native.mjs';
+import { installNative, nativeFunction, setLength } from '../native.mjs';
 
 const initYearMonth = nativeFunction(499, () => false);
 
 export class PlainYearMonth {
-  constructor(isoYear, isoMonth, calendar = 'iso8601', referenceISODay = 1) {
+  constructor(isoYear, isoMonth, calendar, referenceISODay) {
     if (initYearMonth(this, isoYear, isoMonth, calendar, referenceISODay)) return;
+    if (calendar === undefined) calendar = 'iso8601';
+    if (referenceISODay === undefined) referenceISODay = 1;
     const year = ES.SnapToInteger(isoYear, 'truncate', 'isoYear');
     const month = ES.SnapToInteger(isoMonth, 'truncate', 'isoMonth');
     calendar = ES.RequireString(calendar);
@@ -160,6 +162,7 @@ export class PlainYearMonth {
   }
 }
 
+setLength(PlainYearMonth, 2);
 MakeIntrinsicClass(PlainYearMonth, 'Temporal.PlainYearMonth');
 installNative(
   PlainYearMonth.prototype,

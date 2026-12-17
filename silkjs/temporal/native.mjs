@@ -124,3 +124,10 @@ export function installNative(target, entries, prototype = undefined) {
 export function nativeFunction(id, fallback) {
   return hook('native', id, fallback, undefined);
 }
+
+// Constructors take their optional arguments without default parameter
+// syntax (defaults cost a branch each in the VM before the native fast
+// path can run), so restore the spec length here.
+export function setLength(constructor, length) {
+  defineProperty(constructor, 'length', { value: length, writable: false, enumerable: false, configurable: true });
+}
