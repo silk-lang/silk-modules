@@ -394,6 +394,10 @@
     return hook("native", id, fallback, void 0);
   }
   __name(nativeFunction, "nativeFunction");
+  function setLength(constructor, length) {
+    defineProperty(constructor, "length", { value: length, writable: false, enumerable: false, configurable: true });
+  }
+  __name(setLength, "setLength");
 
   // .bundle/polyfill/slots.mjs
   var EPOCHNANOSECONDS = 1;
@@ -6556,8 +6560,14 @@
     static {
       __name(this, "PlainTime");
     }
-    constructor(isoHour = 0, isoMinute = 0, isoSecond = 0, isoMillisecond = 0, isoMicrosecond = 0, isoNanosecond = 0) {
+    constructor(isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond) {
       if (initTime(this, isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond)) return;
+      if (isoHour === void 0) isoHour = 0;
+      if (isoMinute === void 0) isoMinute = 0;
+      if (isoSecond === void 0) isoSecond = 0;
+      if (isoMillisecond === void 0) isoMillisecond = 0;
+      if (isoMicrosecond === void 0) isoMicrosecond = 0;
+      if (isoNanosecond === void 0) isoNanosecond = 0;
       const hour2 = SnapToInteger(isoHour, "truncate", "hour");
       const minute2 = SnapToInteger(isoMinute, "truncate", "minute");
       const second2 = SnapToInteger(isoSecond, "truncate", "second");
@@ -6692,6 +6702,7 @@
       return CompareTimeRecord(GetSlot(one, TIME), GetSlot(two, TIME));
     }
   };
+  setLength(PlainTime, 0);
   MakeIntrinsicClass(PlainTime, "Temporal.PlainTime");
   installNative(
     PlainTime.prototype,
@@ -6720,8 +6731,15 @@
     static {
       __name(this, "PlainDateTime");
     }
-    constructor(isoYear, isoMonth, isoDay, hour2 = 0, minute2 = 0, second2 = 0, millisecond = 0, microsecond = 0, nanosecond = 0, calendar2 = "iso8601") {
+    constructor(isoYear, isoMonth, isoDay, hour2, minute2, second2, millisecond, microsecond, nanosecond, calendar2) {
       if (initDateTime(this, isoYear, isoMonth, isoDay, hour2, minute2, second2, millisecond, microsecond, nanosecond, calendar2)) return;
+      if (hour2 === void 0) hour2 = 0;
+      if (minute2 === void 0) minute2 = 0;
+      if (second2 === void 0) second2 = 0;
+      if (millisecond === void 0) millisecond = 0;
+      if (microsecond === void 0) microsecond = 0;
+      if (nanosecond === void 0) nanosecond = 0;
+      if (calendar2 === void 0) calendar2 = "iso8601";
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
@@ -6983,6 +7001,7 @@
       return CompareISODateTime(GetSlot(one, ISO_DATE_TIME), GetSlot(two, ISO_DATE_TIME));
     }
   };
+  setLength(PlainDateTime, 3);
   MakeIntrinsicClass(PlainDateTime, "Temporal.PlainDateTime");
   installNative(
     PlainDateTime.prototype,
@@ -7028,8 +7047,10 @@
     static {
       __name(this, "PlainYearMonth");
     }
-    constructor(isoYear, isoMonth, calendar2 = "iso8601", referenceISODay = 1) {
+    constructor(isoYear, isoMonth, calendar2, referenceISODay) {
       if (initYearMonth(this, isoYear, isoMonth, calendar2, referenceISODay)) return;
+      if (calendar2 === void 0) calendar2 = "iso8601";
+      if (referenceISODay === void 0) referenceISODay = 1;
       const year = SnapToInteger(isoYear, "truncate", "isoYear");
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       calendar2 = RequireString(calendar2);
@@ -7172,6 +7193,7 @@
       return CompareISODate(GetSlot(one, ISO_DATE), GetSlot(two, ISO_DATE));
     }
   };
+  setLength(PlainYearMonth, 2);
   MakeIntrinsicClass(PlainYearMonth, "Temporal.PlainYearMonth");
   installNative(
     PlainYearMonth.prototype,
@@ -7203,8 +7225,10 @@
     static {
       __name(this, "PlainMonthDay");
     }
-    constructor(isoMonth, isoDay, calendar2 = "iso8601", referenceISOYear = 1972) {
+    constructor(isoMonth, isoDay, calendar2, referenceISOYear) {
       if (initMonthDay(this, isoMonth, isoDay, calendar2, referenceISOYear)) return;
+      if (calendar2 === void 0) calendar2 = "iso8601";
+      if (referenceISOYear === void 0) referenceISOYear = 1972;
       const month = SnapToInteger(isoMonth, "truncate", "isoMonth");
       const day = SnapToInteger(isoDay, "truncate", "isoDay");
       calendar2 = RequireString(calendar2);
@@ -7291,6 +7315,7 @@
       return ToTemporalMonthDay(item, options);
     }
   };
+  setLength(PlainMonthDay, 2);
   MakeIntrinsicClass(PlainMonthDay, "Temporal.PlainMonthDay");
   installNative(
     PlainMonthDay.prototype,
