@@ -1,0 +1,190 @@
+//! The engine helpers compiled code calls (Silk jit_helpers.silk), as relocation symbols.
+//!
+//! Silk's code called helper `index` through a table in its CompiledEnv
+//! (`call [env + helperOffset(index)]`). This port keeps Silk's helper numbering and each
+//! helper's calling contract, and names every helper by one relocation symbol instead: the
+//! code loads `Helper` h's address with `movSymbol(reg, helperSymbol(h))` (an Absolute64
+//! relocation) and calls through the register, so the address table passed to
+//! `Code.link` (asm_x64) binds the helpers. Symbols 0 to HELPER_SYMBOLS - 1 are the helpers'
+//! (unused numbers stay unbound: 0); symbols from HELPER_SYMBOLS on are the code's own
+//! (x64_backend: inline targets, none in the compiled-entry mode this port lowers).
+//! The thread that ports the engine hooks writes the helpers and binds their addresses.
+//!
+//! Calling convention of every helper: the System V AMD64 C ABI. The first argument is
+//! always the CompiledEnv (`env`, the code's fifth input); the code sets the others from rsi
+//! on, then reloads the inputs it keeps in registers (x64_backend.Emitter.reloadInputs).
+//!
+//! Values. A `*Value` below is a Vel `Value` (silkjs/value.vel, value_layout: 16 bytes, tag
+//! at 0, id at 4, number at 8). Silk's helpers took and gave counted ValueBits: "owned"
+//! meant one count belonged to the receiver. The Vel engine counts nothing (value_layout:
+//! no value holds a counted reference), so "owned" and "borrowed" below say only who may
+//! keep the value; no helper adds or drops a count, and RELEASE does nothing to a Vel
+//! value. The contracts keep Silk's words so the two stay comparable.
+//!
+//! `frame` is a CompiledFrame (layout below). `site` words are bytecode offsets with flag
+//! bits, as each helper says.
+
+/// Silk's helper indexes (jit_helpers.silk), one per symbol.
+pub enum Helper : u32 {
+  // ---- J: 0-31 ----
+  /// release(env, value: *const Value): drops the count the value owns (gc.releaseDeferred).
+  /// Nothing in Vel; the code calls it nowhere (x64_backend.releaseAt emits nothing).
+  Release = 0,
+  /// get_field(env, frame, site, object: *const Value, out: *mut Value) -> u32: the named
+  /// property read of the instruction at bytecode offset `site & 0x7fffffff` of
+  /// frame.bytecode through the interpreter's own caches (bit 31 set: the site cache of
+  /// get_field2, else the inline key of get_field and its fused forms). 1 with the value owned
+  /// in out; 0 when that path cannot answer (out untouched), and the code deoptimizes.
+  GetField = 1,
+  /// put_field(env, frame, site: u64, object: *const Value, value: *const Value) -> u32:
+  /// stores an own writable data property. The low 32 bits of site are the bytecode offset
+  /// (bit 32: PUT_FIELD_RELEASE_LAST). Returns 1 when the object holds value, else 0 or 2 for
+  /// interpreter fallback while the original slot is intact: 2 when only a full slot list
+  /// kept an ordinary add from going in place, which the code may have the interpreter step.
+  PutField = 2,
+  /// atom_value(env, frame, site, out: *mut Value) -> u32: the string of the push_atom_value
+  /// at bytecode offset `site & 0x7fffffff` (bit 31 set: push_empty_string's ""), owned in
+  /// out; 0 for an integer atom.
+  AtomValue = 3,
+  /// get_var(env, frame, index, out: *mut Value) -> u32: closure variable `index & 0x7fffffff`
+  /// (a global for get_var), owned in out (bit 31 set: borrowed, no count taken); 0 when
+  /// uninitialized.
+  GetVar = 4,
+  /// put_var(env, frame, index, value: *const Value) -> u32: stores into closure variable
+  /// `index`, which takes its own count; 0 with nothing changed for a const or uninitialized one.
+  PutVar = 5,
+  /// get_scope(env, frame, site, out: *mut Value) -> u32: slot `site & 0xffff` of the
+  /// function's own scope (bit 30: of the captured scope the slot's operand names), owned in
+  /// out (bit 29: borrowed); with bit 31 (a checked read) 0 when uninitialized.
+  GetScope = 6,
+  /// put_scope(env, frame, site, value: *const Value) -> u32: stores into that slot, which
+  /// takes its own count; with bit 31, 0 with nothing changed when uninitialized.
+  PutScope = 7,
+  /// get_elem(env, object: *const Value, index: i32, out: *mut Value) -> u32: element `index`
+  /// of a fast Array, typed array or fast arguments object, owned in out; else 0.
+  GetElem = 8,
+  /// put_elem(env, object: *const Value, index: i32, value: *const Value) -> u32: stores over
+  /// an existing element of a fast Array, which takes its own count; else 0, nothing changed.
+  PutElem = 9,
+  /// get_length(env, object: *const Value, out: *mut Value) -> u32: a string's or an Array's
+  /// length into out; else 0.
+  GetLength = 10,
+  /// truthy(env, value: *const Value) -> u32: ToBoolean of the value, 1 or 0.
+  Truthy = 11,
+  /// typeof(env, frame, value: *const Value) -> u32: the atom typeof answers; 0 for a proxy.
+  Typeof = 12,
+  /// instanceof(env, frame, left: *const Value, right: *const Value) -> u32: 0 or 1
+  /// (quickInstanceOf), 2 when the full operator must answer.
+  InstanceOf = 13,
+  /// equals(env, left: *const Value, right: *const Value, strict: u32) -> u32: 0 or 1, 2 when
+  /// the full operator must answer (it would coerce).
+  Equals = 14,
+  /// array_push(env, object, value, out) -> u32: push(value) on a fast Array with room for it,
+  /// 1 with the new length in out; else 0, nothing changed.
+  ArrayPush = 15,
+  /// array_pop(env, object, out) -> u32: pop() on a fast Array, 1 with the removed value owned
+  /// in out; else 0, nothing changed.
+  ArrayPop = 16,
+  /// new_object(env, desc, out) -> u32: a planned constructor's fresh object (frame mode).
+  NewObject = 17,
+  /// check_construct(env, desc) -> u32: a planned constructor's checks (frame mode).
+  CheckConstruct = 18,
+  /// typeof_str(env, frame, value: *const Value, out: *mut Value) -> u32: the string typeof
+  /// answers for value, owned in out; 0 for a proxy (out untouched).
+  TypeofStr = 19,
+  /// alloc_object(env, desc, out) -> u32: new_object after in-line checks (frame mode).
+  AllocObject = 20,
+  // ---- H: 32-63 ----
+  /// call_fast(env, frame, block: *mut u64) -> u32: the call the call block describes (site
+  /// and area as for EXIT_CALL), made at once when the callee is linked code that makes no
+  /// calls; FAST_DONE (0) with the owned result at block word CALL_RESULT, anything else when
+  /// the code must leave with EXIT_CALL.
+  CallFast = 32,
+  /// call_pop(env, activation) -> (): pops an activation machine code pushed (frame mode).
+  CallPop = 33,
+  // ---- K: 96-127 ----
+  /// math(env, area: *const Value, count: u32, out: *mut Value) -> u32: a call block's callee,
+  /// receiver and count arguments; 1 with the result in out when the callee is a Math
+  /// function of Numbers, else 0 and the call is made.
+  Math = 98,
+  /// math_frame(env, calleeCell, count, out) -> u32: frame-mode math.
+  MathFrame = 99,
+  /// mod_f64(env, aBits: u64, bBits: u64) -> u64: IEEE fmod of two doubles, as bits.
+  ModF64 = 100,
+  /// string_unit(env, receiverCell, out) -> u32: frame-mode charCodeAt and charAt.
+  StringUnit = 101,
+  /// exit_state(env, state: *mut u64, frame: *mut u8, record: *mut u32, dump: *mut u64) -> u32:
+  /// writes the interpreter state an exit record describes and returns the exit status
+  /// (jit_exit_state.jitExitState, which this package provides).
+  ExitState = 120,
+  /// get_elem_borrowed(env, object, index, out) -> u32: get_elem for a result that borrows
+  /// from the object: out takes no count.
+  GetElemBorrowed = 121,
+  /// get_key(env, frame, object: *const Value, key: *const Value, out: *mut Value) -> u32: an
+  /// owned value in out on success (nonzero); 0 on a guard miss.
+  GetKey = 122,
+  /// recycle_release(env, object, from): frame mode's in-line recycle.
+  RecycleRelease = 123,
+  /// alloc_nested(env, desc, out) -> u32: frame mode's nested construct.
+  AllocNested = 124,
+}
+
+/// Silk's HELPER_COUNT: the helper symbols are 0 to HELPER_SYMBOLS - 1.
+pub const HELPER_SYMBOLS: u32 = 128;
+/// Bit 32 of PUT_FIELD's site word: no live borrowed field relies on the displaced value.
+pub const PUT_FIELD_RELEASE_LAST: u64 = 0x100000000;
+
+/// The relocation symbol of helper h.
+pub fn helperSymbol(h: Helper) -> u32 { return @cast<u32>(h); }
+
+// ---- The compiled-entry ABI (docs/jit/compiled-entry.md, js_compiled.CompiledCode) ----
+//
+//   fn(arguments: *const Value, state: *mut u64, counter: *mut i32, data: *mut u8,
+//      env: *mut CompiledEnv, frame: *const CompiledFrame) -> u32
+//
+// arguments: the caller's argument cells, 16 bytes each. state: where a return writes its
+// result (a Value at byte 0, the bytecode offset of the return at byte 16) and an exit its
+// interpreter state (jit_exit_state: pc at word 0, depth at word 1, a Value per slot from
+// byte 16). counter: the interrupt counter a `poll` counts down. data: the stress counter
+// (x64_backend.Settings.stress). The answer is an EXIT_* code.
+
+/// The exit codes (js_compiled.EXIT_*).
+pub const EXIT_RETURNED: u32 = 0;
+pub const EXIT_DEOPT: u32 = 1;
+pub const EXIT_POLL: u32 = 2;
+pub const EXIT_THROW: u32 = 3;
+pub const EXIT_CALL: u32 = 4;
+
+/// CompiledFrame: nine pointer words the engine builds for a run (js_compiled.CompiledFrame).
+/// The code reads thisValue (a pointer to the receiver's Value) and calls (the call block,
+/// engine_facts.CALL_*); the helpers read the rest.
+pub const FRAME_THIS_VALUE: i32 = 0;
+pub const FRAME_BYTECODE: i32 = 8;
+pub const FRAME_CONTEXT: i32 = 16;
+pub const FRAME_RUNTIME: i32 = 24;
+pub const FRAME_CLOSURE_REFERENCES: i32 = 32;
+pub const FRAME_SCOPE: i32 = 40;
+pub const FRAME_CALLS: i32 = 48;
+pub const FRAME_CODE: i32 = 56;
+pub const FRAME_ACTIVATION: i32 = 64;
+pub const FRAME_WORDS: u32 = 9;
+
+/// The environment compiled code is given. Silk's also held the helper table (offset 8 + 8
+/// * index); here the helpers are relocations, so it holds the runtime and two counters.
+/// The offsets are part of the code ABI.
+pub struct CompiledEnv {
+  /// The runtime the code runs in (offset 0), for the helpers.
+  pub runtime: usize,
+  /// Direct calls (--jit-stats direct-calls), at DIRECT_CALLS_OFFSET.
+  pub directCalls: u64,
+  /// Generic instruction exits taken (--jit-stats generic-runs), at GENERIC_RUNS_OFFSET: the
+  /// code counts each before it leaves.
+  pub genericRuns: u64,
+}
+pub const DIRECT_CALLS_OFFSET: i32 = 8;
+pub const GENERIC_RUNS_OFFSET: i32 = 16;
+
+/// The call block (CompiledFrame.calls) must hold, past engine_facts.CALL_SAVED words, one
+/// 16-byte cell per SSA value the code keeps over a call: word CALL_SAVED + 2v is value v's
+/// (x64_backend.Emitter.keep).
+pub const SAVED_CELL_BYTES: u32 = 16;

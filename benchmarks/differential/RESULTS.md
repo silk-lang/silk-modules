@@ -17,7 +17,7 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | Subsystem | Workloads | Faster | Similar | Slower | Worst ratio | Not run | Measured |
 |---|---:|---:|---:|---:|---:|---:|---|
 | [Image codecs](#image-codecs) | 5 | 5 | 0 | 0 | 0.54× | 1 | 2026-12-16 at 209abd5 |
-| [Compression](#compression) | 10 | 4 | 3 | 3 | 1.31× | 2 | 2026-12-16 at 209abd5 |
+| [Compression](#compression) | 10 | 6 | 2 | 2 | 1.23× | 1 | 2026-12-17 at 2717aa6 |
 | [CRDT documents](#crdt-documents) | 6 | 6 | 0 | 0 | 0.63× | 0 | 2026-12-16 at 209abd5 |
 | [Fonts](#fonts) | 37 | 20 | 0 | 17 | 2.19× | 1 | 2026-12-16 at 209abd5 |
 | [GFX 3D engine](#gfx-3d-engine) | 2 | 2 | 0 | 0 | 0.93× | 2 | 2026-12-16 at 209abd5 |
@@ -27,12 +27,12 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | [Loom views](#loom-views) | 7 | 7 | 0 | 0 | 0.16× | 2 | 2026-12-16 at 209abd5 |
 | [SilkJS engine](#silkjs-engine) | 94 | 0 | 0 | 94 | 5628.27× | 2 | 2026-12-16 at 209abd5 |
 | [SilkJS HTTP/1 parser](#silkjs-http1-parser) | 1 | 1 | 0 | 0 | 0.56× | 0 | 2026-12-16 at 209abd5 |
-| [SilkJS package manager](#silkjs-package-manager) | 3 | 0 | 1 | 2 | 1.75× | 2 | 2026-12-16 at 209abd5 |
+| [SilkJS package manager](#silkjs-package-manager) | 3 | 0 | 1 | 2 | 1.79× | 1 | 2026-12-17 at 2717aa6 |
 | [SilkJS React mount and streaming](#silkjs-react-mount-and-streaming) | 6 | 0 | 1 | 5 | 3.82× | 0 | 2026-12-16 at 209abd5 |
-| [SilkJS runtime](#silkjs-runtime) | 25 | 6 | 0 | 19 | 71.71× | 4 | 2026-12-16 at 209abd5 |
+| [SilkJS runtime](#silkjs-runtime) | 25 | 6 | 0 | 19 | 64.61× | 3 | 2026-12-17 at 2717aa6 |
 | [SilkJS embedded and WASI](#silkjs-embedded-and-wasi) | 4 | 0 | 0 | 4 | 5.08× | 4 | 2026-12-16 at 209abd5 |
 | [Silk UI tree and text](#silk-ui-tree-and-text) | 51 | 31 | 4 | 16 | 138.62× | 1 | 2026-12-16 at 209abd5 |
-| [SQLite](#sqlite) | 3 | 1 | 0 | 2 | 4.45× | 2 | 2026-12-16 at 209abd5 |
+| [SQLite](#sqlite) | 3 | 1 | 0 | 2 | 4.20× | 1 | 2026-12-17 at 2717aa6 |
 | [SVG](#svg) | 9 | 1 | 0 | 8 | 37.83× | 3 | 2026-12-16 at 209abd5 |
 | [UI chat scene](#ui-chat-scene) | 5 | 4 | 0 | 1 | 1.61× | 0 | 2026-12-16 at 209abd5 |
 | [UI from JavaScript](#ui-from-javascript) | 0 | 0 | 0 | 0 | n/a | 4 | 2026-12-16 at 209abd5 |
@@ -60,24 +60,23 @@ Not run:
 
 node:zlib workloads from [runtime_js/workloads.cjs](suites/runtime_js/workloads.cjs) on Silk's `silkjs` and Vel's `silkjs-native`. Silk's deflate, inflate and crc32 run on Silk code (its runtime links no zlib), while Vel's runtime binds the system zlib, so these rows compare the shipped runtimes rather than two ports of one codec. Encoders are checked by round trip and decoded length, since equivalent encoders may choose different matches. Brotli and Zstandard use the C libraries on both sides.
 
-Run with `python3 benchmarks/differential/run.py compression`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py compression`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 2717aa6.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| gzip-text | script ms | 25.25 ms | 26.55 ms | n/a | 1.04× (1.04 to 1.07) | n/a | 60.4, 24.8, n/a MiB | similar |
-| gzip-json | script ms | 347.1 ms | 426.7 ms | n/a | 1.23× (1.22 to 1.23) | n/a | 61.7, 24.6, n/a MiB | slower |
-| deflate-random | script ms | 82.16 ms | 74.16 ms | n/a | 0.90× (0.89 to 0.91) | n/a | 59.7, 25.0, n/a MiB | faster |
-| gunzip-text | script ms | 24.04 ms | 26.47 ms | n/a | 1.10× (1.10 to 1.11) | n/a | 60.5, 48.5, n/a MiB | slower |
-| inflate-json | script ms | 19.69 ms | 25.66 ms | n/a | 1.31× (1.28 to 1.32) | n/a | 61.1, 31.0, n/a MiB | slower |
-| gzip-stream-1k | script ms | 2.911 ms | 3.071 ms | n/a | 1.06× (1.02 to 1.09) | n/a | 58.0, 18.5, n/a MiB | similar |
-| crc32 | script ms | 2.553 ms | 2.543 ms | n/a | 1.00× (0.98 to 1.01) | n/a | 54.4, 15.9, n/a MiB | similar |
-| brotli-text | script ms | 6.637 ms | 4.928 ms | n/a | 0.74× (0.73 to 0.75) | n/a | 60.4, 21.5, n/a MiB | faster |
-| zstd-text | script ms | 13.85 ms | 10.64 ms | n/a | 0.77× (0.71 to 0.77) | n/a | 61.7, 26.3, n/a MiB | faster |
-| zstd-json | script ms | 33.79 ms | 29.70 ms | n/a | 0.88× (0.87 to 0.89) | n/a | 61.3, 45.6, n/a MiB | faster |
+| gzip-text | script ms | 37.06 ms | 37.13 ms | 36.79 ms | 1.03× (0.98 to 1.16) | 1.00× (0.96 to 1.02) | 54.1, 25.8, 24.7 MiB | similar |
+| gzip-json | script ms | 467.3 ms | 584.7 ms | 583.7 ms | 1.23× (1.22 to 1.26) | 1.23× (1.23 to 1.25) | 55.3, 26.0, 24.5 MiB | slower |
+| deflate-random | script ms | 118.0 ms | 102.2 ms | 105.6 ms | 0.88× (0.85 to 0.92) | 0.92× (0.90 to 0.92) | 53.4, 26.1, 24.7 MiB | faster |
+| gunzip-text | script ms | 34.87 ms | 32.63 ms | 33.89 ms | 1.06× (0.93 to 1.09) | 0.95× (0.91 to 1.06) | 53.8, 49.7, 48.4 MiB | similar |
+| inflate-json | script ms | 29.39 ms | 34.38 ms | 34.18 ms | 1.24× (1.19 to 1.29) | 1.23× (1.15 to 1.26) | 54.8, 32.1, 29.7 MiB | slower |
+| gzip-stream-1k | script ms | 3.935 ms | 3.775 ms | 3.372 ms | 0.95× (0.91 to 0.97) | 0.85× (0.82 to 0.87) | 51.5, 19.7, 18.4 MiB | faster |
+| crc32 | script ms | 3.729 ms | 3.435 ms | 3.355 ms | 0.94× (0.90 to 0.98) | 0.94× (0.90 to 0.95) | 48.1, 16.7, 16.2 MiB | faster |
+| brotli-text | script ms | 8.568 ms | 5.916 ms | 5.807 ms | 0.68× (0.66 to 0.72) | 0.68× (0.64 to 0.70) | 53.6, 22.0, 21.1 MiB | faster |
+| zstd-text | script ms | 14.77 ms | 10.95 ms | 10.69 ms | 0.74× (0.71 to 0.76) | 0.74× (0.69 to 0.77) | 55.2, 27.3, 26.2 MiB | faster |
+| zstd-json | script ms | 62.35 ms | 39.37 ms | 39.42 ms | 0.75× (0.65 to 0.77) | 0.77× (0.70 to 0.79) | 55.0, 46.6, 45.3 MiB | faster |
 
 Not run:
 
-* Vel llvm runtime: vel build --target silkjs-native --backend=llvm failed: vel: link failed: ld.lld: error: unable to find library -l:libsqlite3.so.0
 * Vel compression package (std.compress) against silk.compress: no Silk driver exists for the standard library codecs alone; the rows above go through node:zlib
 
 ## CRDT documents
@@ -441,17 +440,16 @@ Run with `python3 benchmarks/differential/run.py silkjs_http`. Measured 2026-12-
 
 `silkjs install` of a generated project with only local dependencies on Silk's `silkjs` and Vel's `silkjs-native`. The project depends on 120 `file:` directories and 120 `file:` tarballs, 40 files each, so the work is hashing, extraction, the store and linking `node_modules`. Every run must write the same `sjs.lock` and the same installed tree. Times are whole processes, including a small shell wrapper that resets the state. Vel also writes a `node_modules/.sjs-managed` marker that Silk does not; the tree check leaves that one file out.
 
-Run with `python3 benchmarks/differential/run.py silkjs_pm`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py silkjs_pm`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 2717aa6.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| cold install, empty store | process wall | 481.3 ms | 531.7 ms | n/a | 1.08× (1.06 to 1.16) | n/a | 21.0, 13.1, n/a MiB | similar |
-| install from a warm store | process wall | 212.9 ms | 367.0 ms | n/a | 1.75× (1.64 to 1.81) | n/a | 16.2, 13.1, n/a MiB | slower |
-| no-op install | process wall | 48.30 ms | 81.82 ms | n/a | 1.71× (1.66 to 1.72) | n/a | 15.7, 13.1, n/a MiB | slower |
+| cold install, empty store | process wall | 716.0 ms | 728.5 ms | 801.7 ms | 0.99× (0.91 to 1.07) | 1.12× (0.98 to 1.19) | 16.7, 12.9, 12.8 MiB | similar |
+| install from a warm store | process wall | 322.1 ms | 562.5 ms | 597.4 ms | 1.75× (1.52 to 1.80) | 1.82× (1.78 to 1.87) | 12.9, 12.8, 12.8 MiB | slower |
+| no-op install | process wall | 58.62 ms | 108.5 ms | 125.0 ms | 1.79× (1.75 to 1.90) | 2.22× (2.03 to 2.25) | 12.8, 12.8, 12.9 MiB | slower |
 
 Not run:
 
-* Vel llvm runtime: vel build --target silkjs-native --backend=llvm failed: vel: link failed: ld.lld: error: unable to find library -l:libsqlite3.so.0
 * registry install: needs network access to the npm registry; not measured offline
 
 ## SilkJS React mount and streaming
@@ -473,42 +471,41 @@ Run with `python3 benchmarks/differential/run.py silkjs_react`. Measured 2026-12
 
 Silk's release `silkjs` runtime (modules/silkjs/modules/runtime) against Vel's `silkjs-native` (silkjs_runtime), both with one preparse thread. Cold start cases are the upstream `bench/coldstart` scripts, timed as whole processes. Script workloads in [runtime_js/workloads.cjs](suites/runtime_js/workloads.cjs) time their own loop after a warmup and print a checksum that every runtime must match. Vel runs with `--max-steps` raised: its default VM instruction budget stops long scripts, which Silk does not do. Compression and node:sqlite workloads have their own sections.
 
-Run with `python3 benchmarks/differential/run.py silkjs_runtime`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py silkjs_runtime`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 2717aa6.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| cold start empty | process wall | 6.216 ms | 9.183 ms | n/a | 1.50× (1.41 to 1.55) | n/a | 39.9, 13.1, n/a MiB | slower |
-| cold start hello | process wall | 6.946 ms | 9.703 ms | n/a | 1.38× (1.33 to 1.47) | n/a | 41.3, 13.0, n/a MiB | slower |
-| cold start fsread | process wall | 7.749 ms | 9.388 ms | n/a | 1.22× (1.16 to 1.24) | n/a | 45.4, 13.1, n/a MiB | slower |
-| cold start local | process wall | 7.848 ms | 9.248 ms | n/a | 1.30× (1.18 to 1.36) | n/a | 42.3, 13.1, n/a MiB | slower |
-| cold start net | process wall | 10.29 ms | 14.79 ms | n/a | 1.40× (1.32 to 1.50) | n/a | 49.5, 13.1, n/a MiB | slower |
-| cold start timer | process wall | 6.725 ms | 9.859 ms | n/a | 1.44× (1.37 to 1.50) | n/a | 42.7, 13.1, n/a MiB | slower |
-| sha256-4m | script ms | 129.4 ms | 105.6 ms | n/a | 0.82× (0.80 to 0.83) | n/a | 68.9, 22.9, n/a MiB | faster |
-| hmac-small | script ms | 66.80 ms | 64.25 ms | n/a | 0.94× (0.94 to 0.95) | n/a | 56.5, 30.2, n/a MiB | faster |
-| aes-gcm | script ms | 65.46 ms | 72.64 ms | n/a | 1.11× (1.11 to 1.14) | n/a | 58.6, 37.2, n/a MiB | slower |
-| base64 | script ms | 1,807 ms | 257.6 ms | n/a | 0.14× (0.14 to 0.14) | n/a | 56.2, 38.1, n/a MiB | faster |
-| hex | script ms | 1,051 ms | 131.9 ms | n/a | 0.13× (0.12 to 0.14) | n/a | 56.2, 32.7, n/a MiB | faster |
-| utf8-decode | script ms | 5.037 ms | 46.04 ms | n/a | 9.22× (8.90 to 9.25) | n/a | 54.4, 16.6, n/a MiB | slower |
-| text-encoder | script ms | 146.5 ms | 194.4 ms | n/a | 1.32× (1.32 to 1.33) | n/a | 55.6, 32.3, n/a MiB | slower |
-| json-roundtrip | script ms | 31.89 ms | 122.7 ms | n/a | 3.83× (3.79 to 3.86) | n/a | 56.2, 48.4, n/a MiB | slower |
-| blob-read | script ms | 1.034 ms | 7.825 ms | n/a | 7.49× (7.39 to 7.58) | n/a | 56.6, 32.9, n/a MiB | slower |
-| blob-stream | script ms | 5.274 ms | 11.06 ms | n/a | 2.12× (2.05 to 2.13) | n/a | 57.6, 34.1, n/a MiB | slower |
-| structured-clone | script ms | 1,391 ms | 12.30 ms | n/a | 0.01× (0.01 to 0.01) | n/a | 62.1, 25.0, n/a MiB | faster |
-| url-parse | script ms | 43.99 ms | 59.79 ms | n/a | 1.36× (1.36 to 1.43) | n/a | 60.3, 34.9, n/a MiB | slower |
-| set-immediate | script ms | 29.41 ms | 71.66 ms | n/a | 2.48× (2.42 to 2.51) | n/a | 54.7, 48.4, n/a MiB | slower |
-| promise-chain | script ms | 15.39 ms | 1,125 ms | n/a | 71.71× (44.93 to 73.08) | n/a | 54.6, 967.1, n/a MiB | slower |
-| timers-zero | script ms | 200.9 ms | 223.6 ms | n/a | 1.11× (1.09 to 1.12) | n/a | 54.8, 16.4, n/a MiB | slower |
-| event-emitter | script ms | 17.33 ms | 201.4 ms | n/a | 11.58× (11.41 to 11.74) | n/a | 54.3, 134.8, n/a MiB | slower |
-| spawn-sync | script ms | 42.47 ms | 80.57 ms | n/a | 1.91× (1.69 to 2.01) | n/a | 54.6, 17.0, n/a MiB | slower |
-| fs-write-read | script ms | 40.44 ms | 50.98 ms | n/a | 1.32× (1.21 to 1.38) | n/a | 71.4, 96.2, n/a MiB | slower |
-| fs-stat-many | script ms | 114.5 ms | 61.66 ms | n/a | 0.54× (0.53 to 0.57) | n/a | 54.7, 77.2, n/a MiB | faster |
+| cold start empty | process wall | 9.659 ms | 40.62 ms | 34.03 ms | 4.43× (4.03 to 5.09) | 3.85× (3.59 to 3.99) | 31.5, 13.0, 12.9 MiB | slower |
+| cold start hello | process wall | 10.89 ms | 48.34 ms | 37.20 ms | 4.46× (3.52 to 4.89) | 3.39× (2.98 to 3.81) | 33.0, 12.9, 12.9 MiB | slower |
+| cold start fsread | process wall | 10.40 ms | 36.29 ms | 33.70 ms | 3.59× (3.48 to 3.71) | 3.22× (3.05 to 3.40) | 38.0, 12.9, 12.9 MiB | slower |
+| cold start local | process wall | 12.96 ms | 38.59 ms | 31.14 ms | 3.57× (2.94 to 3.81) | 3.13× (2.95 to 3.36) | 35.2, 12.9, 12.9 MiB | slower |
+| cold start net | process wall | 13.93 ms | 51.08 ms | 40.87 ms | 3.80× (3.66 to 3.90) | 2.99× (2.72 to 3.27) | 42.0, 13.7, 12.9 MiB | slower |
+| cold start timer | process wall | 10.69 ms | 37.49 ms | 33.16 ms | 4.14× (3.56 to 4.38) | 3.54× (3.16 to 3.58) | 35.7, 12.9, 12.9 MiB | slower |
+| sha256-4m | script ms | 201.6 ms | 159.5 ms | 153.3 ms | 0.79× (0.74 to 0.82) | 0.77× (0.67 to 0.84) | 61.0, 23.4, 21.8 MiB | faster |
+| hmac-small | script ms | 112.8 ms | 119.5 ms | 78.19 ms | 1.05× (0.77 to 1.23) | 0.69× (0.68 to 0.84) | 49.1, 30.6, 29.0 MiB | faster |
+| aes-gcm | script ms | 95.81 ms | 121.8 ms | 118.9 ms | 1.21× (1.08 to 1.24) | 1.13× (1.05 to 1.26) | 51.2, 37.7, 37.0 MiB | slower |
+| base64 | script ms | 2,582 ms | 344.5 ms | 300.0 ms | 0.13× (0.13 to 0.14) | 0.12× (0.12 to 0.12) | 49.0, 40.0, 38.9 MiB | faster |
+| hex | script ms | 1,312 ms | 185.6 ms | 194.1 ms | 0.14× (0.13 to 0.15) | 0.14× (0.14 to 0.15) | 49.1, 34.0, 33.2 MiB | faster |
+| utf8-decode | script ms | 7.221 ms | 85.72 ms | 69.55 ms | 10.98× (8.12 to 13.13) | 9.79× (6.79 to 9.95) | 47.4, 17.8, 16.4 MiB | slower |
+| text-encoder | script ms | 214.5 ms | 346.5 ms | 307.6 ms | 1.66× (1.60 to 1.67) | 1.46× (1.38 to 1.48) | 48.6, 33.8, 32.7 MiB | slower |
+| json-roundtrip | script ms | 44.36 ms | 217.2 ms | 171.5 ms | 4.89× (4.85 to 5.00) | 3.84× (3.71 to 4.05) | 49.2, 62.4, 61.3 MiB | slower |
+| blob-read | script ms | 1.435 ms | 10.09 ms | 9.549 ms | 7.04× (6.73 to 7.19) | 6.66× (6.33 to 6.71) | 49.3, 33.4, 32.9 MiB | slower |
+| blob-stream | script ms | 8.029 ms | 14.78 ms | 13.89 ms | 1.84× (1.75 to 1.89) | 1.73× (1.70 to 1.75) | 50.3, 35.4, 34.2 MiB | slower |
+| structured-clone | script ms | 2,036 ms | 17.50 ms | 11.71 ms | 0.01× (0.01 to 0.01) | 0.01× (0.01 to 0.01) | 55.0, 26.2, 24.9 MiB | faster |
+| url-parse | script ms | 62.20 ms | 98.77 ms | 77.29 ms | 1.59× (1.54 to 1.69) | 1.25× (1.21 to 1.26) | 53.4, 40.5, 39.6 MiB | slower |
+| set-immediate | script ms | 41.64 ms | 127.3 ms | 96.61 ms | 3.01× (2.85 to 3.21) | 2.28× (2.28 to 2.56) | 47.7, 50.7, 49.8 MiB | slower |
+| promise-chain | script ms | 20.51 ms | 1,637 ms | 1,377 ms | 79.59× (74.70 to 82.32) | 64.61× (63.81 to 67.44) | 47.7, 969.3, 968.0 MiB | slower |
+| timers-zero | script ms | 200.9 ms | 226.8 ms | 225.8 ms | 1.13× (1.12 to 1.14) | 1.12× (1.12 to 1.13) | 47.9, 18.0, 16.6 MiB | slower |
+| event-emitter | script ms | 25.38 ms | 319.1 ms | 267.0 ms | 12.57× (11.83 to 12.88) | 10.34× (9.79 to 10.71) | 47.5, 135.6, 134.8 MiB | slower |
+| spawn-sync | script ms | 46.61 ms | 87.17 ms | 92.31 ms | 1.91× (1.77 to 2.00) | 2.17× (1.87 to 2.23) | 48.1, 21.1, 19.7 MiB | slower |
+| fs-write-read | script ms | 42.76 ms | 59.09 ms | 56.00 ms | 1.39× (1.20 to 1.49) | 1.32× (1.20 to 1.38) | 64.5, 97.2, 96.3 MiB | slower |
+| fs-stat-many | script ms | 164.6 ms | 86.97 ms | 72.66 ms | 0.55× (0.50 to 0.57) | 0.44× (0.42 to 0.45) | 48.1, 77.8, 77.2 MiB | faster |
 
 Not run:
 
-* Vel llvm runtime: vel build --target silkjs-native --backend=llvm failed: vel: link failed: ld.lld: error: unable to find library -l:libsqlite3.so.0
 * cold start cjs: direct reported 'a/b function undefined function function\n' but silk reported 'a/b function function function function\n'
 * cold start esm: direct reported 'a/b function undefined function function\n' but silk reported 'a/b function function function function\n'
-* fs-stream-read: /home/user/vel-modules/build/differential/silkjs_runtime/direct/silkjs-native exited 1: silkjs:core:112919: fs.createReadStream is not a function
+* fs-stream-read: /home/user/vel-modules/build/differential/silkjs_runtime/direct/silkjs-native exited 1: silkjs:core:141934: fs.createReadStream is not a function
 
 ## SilkJS embedded and WASI
 
@@ -604,17 +601,16 @@ Not run:
 
 node:sqlite workloads from [runtime_js/workloads.cjs](suites/runtime_js/workloads.cjs) on Silk's `silkjs` and Vel's `silkjs-native`, on in-memory databases: 20,000 inserts in one transaction, reading 5,000 rows back, and executing 4,000 statements in one call.
 
-Run with `python3 benchmarks/differential/run.py sqlite`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py sqlite`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 2717aa6.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| sqlite-insert | script ms | 333.0 ms | 133.9 ms | n/a | 0.40× (0.39 to 0.41) | n/a | 57.0, 82.2, n/a MiB | faster |
-| sqlite-select | script ms | 8.232 ms | 36.37 ms | n/a | 4.45× (4.30 to 4.86) | n/a | 57.6, 49.5, n/a MiB | slower |
-| sqlite-exec-many | script ms | 29.96 ms | 42.50 ms | n/a | 1.42× (1.41 to 1.44) | n/a | 56.9, 16.8, n/a MiB | slower |
+| sqlite-insert | script ms | 458.7 ms | 183.7 ms | 157.4 ms | 0.39× (0.39 to 0.41) | 0.33× (0.32 to 0.35) | 50.6, 83.5, 82.1 MiB | faster |
+| sqlite-select | script ms | 11.25 ms | 55.66 ms | 47.32 ms | 4.85× (4.67 to 4.90) | 4.20× (3.82 to 4.34) | 51.2, 50.2, 49.5 MiB | slower |
+| sqlite-exec-many | script ms | 45.13 ms | 73.20 ms | 73.21 ms | 1.49× (1.43 to 1.60) | 1.50× (1.45 to 1.78) | 50.6, 18.5, 17.1 MiB | slower |
 
 Not run:
 
-* Vel llvm runtime: vel build --target silkjs-native --backend=llvm failed: vel: link failed: ld.lld: error: unable to find library -l:libsqlite3.so.0
 * CRDT SQLite store replay (sqlite_store/bench.vel): Silk's crdt-store-sqlite has no benchmark program to compare with
 
 ## SVG
