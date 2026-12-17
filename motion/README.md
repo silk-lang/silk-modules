@@ -36,13 +36,13 @@ Call `trim(start, end, offset, &mut output)` for each frame with a reusable `Vec
 
 `StyledUiTree` implements `UiHostTree` on the real silkui `Tree`, `Styled` and `Shaping`, with one tree per surface root over node storage the caller provides. It hit tests through silkui and builds the hit mirror from the paint stack (z-index, pointer-events, rounded corners). `SurfaceBaker` in `motion/gpu` bakes a surface by painting it with silkui `ScenePainter`, rasterizing on the CPU with `graphics.scene_cpu` and uploading the pixels. `bakeSurfaceIfDirtyGpu` draws the same scene with a `UiRenderer` into an RGBA8 target instead; `PainterGpuAtlas` uploads the painter's glyph and image atlases. A gate checks it against the CPU bake. `TreeUiPass` feeds a painted tree into the render graph's UiEncode pass, which Fixture C (gate 6) uses with the original tolerances. `settleImmediateStyleAndLoads` settles image and icon loads as failed, as upstream does. `makeWithBase` starts a tree from a `FontRegistry` base database (`baseRef`).
 
+Surfaces bake at their device scale, as Silk's `UiHost` does: a root is laid out at the physical size divided by `setSurfaceScale` and painted with the silkui painter at that scale, so boxes land on device pixels and glyphs are rasterized at the device size. A scale change restarts the painter's glyph atlas, and `PainterGpuAtlas` uploads it again (`reuploads`). The HiDPI gate checks both bake paths at scale 2.
+
 Known gaps against Silk:
 
-- Compiled stylesheets, including the reserved keyframes sheet, are stored but do not style nodes, because `Styled` only takes sheet source text.
-- Live SVG ops are checked and counted but not drawn. silkui live SVG is only reachable through `Roots`.
-- Baking ignores scale above 1. The silkui text mask cache rejects any scale other than 1 and `ScenePainter` has no scale, so HiDPI baking waits on silkui.
+- Live SVG ops in a UI batch are checked and counted but not drawn by `StyledUiTree`. The animated SVG gate goes through `gfx_svg`'s `SvgHost` instead.
 - The registry does not alias sans-serif and serif to the first base font as upstream does. silkui resolves generic families through its own sheet font aliases instead.
-- The animated SvgHost half of M1 gate 2, the motion grid golden and Fixtures A and B are not ported yet.
+- silkui `Styled` ignores `grid-template`, so the motion grid fixture lays its cells out with a flex row.
 
 ## Text, captions and planes
 
