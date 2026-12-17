@@ -5,6 +5,7 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.math.single as math
+import std.math as dm
 import std.num { f32IsFinite }
 
 pub enum TextSlotError { InvalidSlot, FontNotLoaded, FontInvalid, ExtrudeFailed, OutOfMemory }
@@ -30,8 +31,6 @@ impl ExtrudeConfig {
 }
 
 struct Contour { first: usize, n: usize }
-struct Edge { start: gfx.Vec2, end: gfx.Vec2 }
-struct Crossing { x0: f32, x1: f32 }
 struct Corner {
   p: gfx.Vec2, dir: gfx.Vec2, limit: f32,
   incoming: gfx.Vec2, outgoing: gfx.Vec2, tangent: gfx.Vec2,
@@ -189,50 +188,208 @@ fn orient(points: &mut [gfx.Vec2], contours: &[Contour]) {
   }
 }
 
-fn xAt(e: Edge, y: f32) -> f32 {
-  if (y == e.start.y) return e.start.x;
-  if (y == e.end.y) return e.end.x;
-  return e.start.x+(y-e.start.y)*(e.end.x-e.start.x)/(e.end.y-e.start.y);
+// Port of extrude_text.silk's caps: each outer ring is joined to its
+// holes by bridges, then ear clipped on the inset cap ring. Triangle counts
+// match Silk (n - 2 per ring plus two per bridged hole).
+struct P { x: f64, y: f64 }
+
+fn pt(v: gfx.Vec2) -> P { r: P = { @cast<f64>(v.x),@cast<f64>(v.y) }; return r; }
+fn cross2(a: P, b: P, c: P) -> f64 { return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x); }
+fn dist2(a: P, b: P) -> f64 { dx := b.x-a.x; dy := b.y-a.y; return dm.sqrt(dx*dx+dy*dy); }
+fn inTri(p: P, a: P, b: P, c: P) -> bool {
+  return cross2(a,b,p) >= -1e-9 && cross2(b,c,p) >= -1e-9 && cross2(c,a,p) >= -1e-9;
 }
 
-// Every strip between successive vertex heights has a stable edge order
-// for simple contours. Pair crossings of nested rings to retain counters
-// (the holes in e.g. O or B) without introducing bridges into the walls.
-fn caps(mesh: &mut gfx.PrimitiveMesh, edges: &[Edge], levels: &mut [f32],
-    work: &mut Vec<Crossing>, z: f32) -> Result<bool,AllocError> {
-  for (i: usize = 1; i < levels.len; i++) {
-    y := levels[i];
-    j := i;
-    while (j > 0 && levels[j-1] > y) { levels[j] = levels[j-1]; j--; }
-    levels[j] = y;
+fn ringArea(points: &[gfx.Vec2], r: Contour) -> f64 {
+  area: f64 = 0;
+  for (j: usize = 0; j < r.n; j++) {
+    a := pt(points[r.first+j]);
+    b := pt(points[r.first+(j+1)%r.n]);
+    area += a.x*b.y-b.x*a.y;
   }
-  for (i: usize = 1; i < levels.len; i++) {
-    lo := levels[i-1];
-    hi := levels[i];
-    if (lo == hi) continue;
-    work.clear();
-    for (j: usize = 0; j < edges.len; j++) {
-      edge := edges[j];
-      if (edge.start.y > lo || edge.end.y < hi) continue;
-      pair: Crossing = { xAt(edge,lo), xAt(edge,hi) };
-      k := work.len();
-      try work.push(pair);
-      hits := work.asMutSlice();
-      while (k > 0 && hits[k-1].x0+hits[k-1].x1 > pair.x0+pair.x1) {
-        hits[k] = hits[k-1];
-        k--;
+  return area*0.5;
+}
+
+// Splice `hole` (global indices) into `poly` at the outer vertex seen from
+// the hole's rightmost point, as bridgeHoleIntoOuter does.
+fn bridge(points: &[gfx.Vec2], poly: &mut Vec<u32>, merged: &mut Vec<u32>, hole: Contour) -> Result<bool,AllocError> {
+  pn := poly.len();
+  if (hole.n < 3 || pn < 3) return .Ok(false);
+  m: usize = 0;
+  for (i: usize = 1; i < hole.n; i++) if (points[hole.first+i].x > points[hole.first+m].x) m = i;
+  mp := pt(points[hole.first+m]);
+  ps := poly.asSlice();
+  bestT: f64 = 1e30;
+  bestEdge: usize = 0;
+  hitX := mp.x;
+  found := false;
+  for (i: usize = 0; i < pn; i++) {
+    a := pt(points[ps[i]]);
+    b := pt(points[ps[(i+1)%pn]]);
+    if ((a.y <= mp.y && b.y > mp.y) || (b.y <= mp.y && a.y > mp.y)) {
+      t := (mp.y-a.y)/(b.y-a.y);
+      ix := a.x+t*(b.x-a.x);
+      if (ix >= mp.x-1e-9 && ix-mp.x < bestT) { bestT = ix-mp.x; bestEdge = i; hitX = ix; found = true; }
+    }
+  }
+  splice: usize = 0;
+  if (found) {
+    e1 := (bestEdge+1)%pn;
+    splice = pt(points[ps[bestEdge]]).x >= pt(points[ps[e1]]).x ? bestEdge : e1;
+    target := pt(points[ps[splice]]);
+    hit: P = { hitX,mp.y };
+    bestCos: f64 = -2;
+    minDist: f64 = 1e30;
+    for (i: usize = 0; i < pn; i++) {
+      if (i == splice) continue;
+      q := pt(points[ps[i]]);
+      within := target.y >= mp.y ? inTri(q,mp,hit,target) : inTri(q,mp,target,hit);
+      if (!within) continue;
+      vx := q.x-mp.x;
+      vy := q.y-mp.y;
+      vd := dm.sqrt(vx*vx+vy*vy);
+      if (vd <= 1e-9) continue;
+      c := vx/vd;
+      if (c > bestCos+1e-7 || (dm.abs(c-bestCos) <= 1e-7 && vd < minDist)) { bestCos = c; minDist = vd; splice = i; }
+    }
+  } else {
+    bestD: f64 = 1e30;
+    for (i: usize = 0; i < pn; i++) {
+      d := dist2(mp,pt(points[ps[i]]));
+      if (d < bestD) { bestD = d; splice = i; }
+    }
+  }
+  merged.clear();
+  try merged.reserve(pn+hole.n+2);
+  try merged.pushSlice(ps[..splice+1]);
+  for (k: usize = 0; k <= hole.n; k++) try merged.push(@cast<u32>(hole.first+(m+k)%hole.n));
+  try merged.push(ps[splice]);
+  try merged.pushSlice(ps[splice+1..]);
+  poly.clear();
+  try poly.pushSlice(merged.asSlice());
+  return .Ok(true);
+}
+
+// earClipTriangulate over the inset cap positions.
+fn earClip(caps: &[gfx.Vec2], poly: &mut Vec<u32>, mesh: &mut gfx.PrimitiveMesh, front: u32, back: u32) -> Result<bool,AllocError> {
+  n := poly.len();
+  if (n < 3) return .Ok(false);
+  maxIters := n*n+16;
+  iter: usize = 0;
+  idx: usize = 0;
+  while (poly.len() > 3 && iter < maxIters) {
+    iter++;
+    act := poly.asSlice();
+    rem := act.len;
+    ip := act[(idx+rem-1)%rem];
+    ic := act[idx%rem];
+    inx := act[(idx+1)%rem];
+    a := pt(caps[ip]);
+    b := pt(caps[ic]);
+    c := pt(caps[inx]);
+    ear := cross2(a,b,c) > 1e-9;
+    if (ear) {
+      for (k: usize = 0; k < rem; k++) {
+        t := act[k];
+        if (t == ip || t == ic || t == inx) continue;
+        q := pt(caps[t]);
+        if (dist2(q,a) > 1e-9 && dist2(q,b) > 1e-9 && dist2(q,c) > 1e-9 && inTri(q,a,b,c)) { ear = false; break; }
       }
-      hits[k] = pair;
     }
-    hits := work.asSlice();
-    for (j: usize = 1; j < hits.len; j += 2) {
-      left := hits[j-1];
-      right := hits[j];
-      try quad(mesh,gfx.Vec3.new(left.x0,lo,z),gfx.Vec3.new(right.x0,lo,z),
-        gfx.Vec3.new(right.x1,hi,z),gfx.Vec3.new(left.x1,hi,z));
-      try quad(mesh,gfx.Vec3.new(left.x1,hi,-z),gfx.Vec3.new(right.x1,hi,-z),
-        gfx.Vec3.new(right.x0,lo,-z),gfx.Vec3.new(left.x0,lo,-z));
+    if (ear) {
+      tri: [6]u32 = { front+ip,front+ic,front+inx,back+ip,back+inx,back+ic };
+      try mesh.indices.pushSlice(tri);
+      rm := idx%rem;
+      match poly.remove(rm) { .Some(_) => {}, .None => { return .Ok(false); } }
+      if (poly.len() > 0) idx = rm%poly.len();
+    } else {
+      idx = (idx+1)%rem;
     }
+  }
+  if (poly.len() == 3) {
+    act := poly.asSlice();
+    tri: [6]u32 = { front+act[0],front+act[1],front+act[2],back+act[0],back+act[2],back+act[1] };
+    try mesh.indices.pushSlice(tri);
+  }
+  return .Ok(true);
+}
+
+// extractClosedContours' flattening: midpoint subdivision until the
+// control polygon lies within the tolerance of the chord, ten levels deep.
+fn lineDist(p: P, a: P, b: P) -> f64 {
+  dx := b.x-a.x;
+  dy := b.y-a.y;
+  l2 := dx*dx+dy*dy;
+  if (l2 <= 1e-18) return dist2(p,a);
+  return dm.abs((p.x-a.x)*dy-(p.y-a.y)*dx)/dm.sqrt(l2);
+}
+
+fn midpoint(a: svg.Vertex, b: svg.Vertex) -> svg.Vertex {
+  r := a;
+  r.p.x = (a.p.x+b.p.x)*0.5;
+  r.p.y = (a.p.y+b.p.y)*0.5;
+  return r;
+}
+
+fn vx(v: svg.Vertex) -> P { r: P = { v.p.x,v.p.y }; return r; }
+
+fn quadTo(out: &mut Vec<svg.Vertex>, p0: svg.Vertex, p1: svg.Vertex, p2: svg.Vertex, tol: f64, depth: u32) -> Result<bool,AllocError> {
+  if (depth >= 10 || lineDist(vx(p1),vx(p0),vx(p2)) <= tol) { try out.push(p2); return .Ok(true); }
+  m01 := midpoint(p0,p1);
+  m12 := midpoint(p1,p2);
+  m := midpoint(m01,m12);
+  try quadTo(out,p0,m01,m,tol,depth+1);
+  return quadTo(out,m,m12,p2,tol,depth+1);
+}
+
+fn cubicTo(out: &mut Vec<svg.Vertex>, p0: svg.Vertex, p1: svg.Vertex, p2: svg.Vertex, p3: svg.Vertex,
+    tol: f64, depth: u32) -> Result<bool,AllocError> {
+  if (depth >= 10 || dm.max(lineDist(vx(p1),vx(p0),vx(p3)),lineDist(vx(p2),vx(p0),vx(p3))) <= tol) {
+    try out.push(p3);
+    return .Ok(true);
+  }
+  m01 := midpoint(p0,p1);
+  m12 := midpoint(p1,p2);
+  m23 := midpoint(p2,p3);
+  m012 := midpoint(m01,m12);
+  m123 := midpoint(m12,m23);
+  m := midpoint(m012,m123);
+  try cubicTo(out,p0,m01,m012,m,tol,depth+1);
+  return cubicTo(out,m,m123,m23,p3,tol,depth+1);
+}
+
+// Returns false for arcs, which go through the SVG flattener instead.
+fn flattenOutline(segments: &[path.Segment], tol: f64, out: &mut Vec<svg.Vertex>) -> Result<bool,AllocError> {
+  out.clear();
+  cur: svg.Vertex = { segments.len > 0 ? segments[0].to : {}, path.Kind.Move };
+  start := cur;
+  for (i: usize = 0; i < segments.len; i++) {
+    s := segments[i];
+    line: svg.Vertex = { s.to,path.Kind.Line };
+    if (s.kind == path.Kind.Arc) return .Ok(false);
+    if (s.kind == path.Kind.Move) {
+      start = line; start.kind = path.Kind.Move;
+      try out.push(start);
+      cur = line;
+      continue;
+    }
+    if (s.kind == path.Kind.Close) {
+      close := start; close.kind = path.Kind.Close;
+      try out.push(close);
+      cur = start;
+      continue;
+    }
+    if (s.kind == path.Kind.Cubic) {
+      c1: svg.Vertex = { s.control1,path.Kind.Line };
+      c2: svg.Vertex = { s.control2,path.Kind.Line };
+      try cubicTo(out,cur,c1,c2,line,tol,0);
+    } else if (s.kind == path.Kind.Quadratic) {
+      c1: svg.Vertex = { s.control1,path.Kind.Line };
+      try quadTo(out,cur,c1,line,tol,0);
+    } else {
+      try out.push(line);
+    }
+    cur = line;
   }
   return .Ok(true);
 }
@@ -240,26 +397,56 @@ fn caps(mesh: &mut gfx.PrimitiveMesh, edges: &[Edge], levels: &mut [f32],
 owned struct Builder {
   points: Vec<gfx.Vec2>,
   contours: Vec<Contour>,
-  edges: Vec<Edge>,
-  levels: Vec<f32>,
-  work: Vec<Crossing>,
+  caps: Vec<gfx.Vec2>,
+  poly: Vec<u32>,
+  merged: Vec<u32>,
+  areas: Vec<f64>,
+  used: Vec<bool>,
   flat: Vec<svg.Vertex>,
 }
 
 impl Builder {
   fn make(a: AllocRef) -> Self {
-    value: Builder = { Vec<gfx.Vec2>.new(a),Vec<Contour>.new(a),Vec<Edge>.new(a),
-      Vec<f32>.new(a),Vec<Crossing>.new(a),Vec<svg.Vertex>.new(a) };
+    value: Builder = { Vec<gfx.Vec2>.new(a),Vec<Contour>.new(a),Vec<gfx.Vec2>.new(a),
+      Vec<u32>.new(a),Vec<u32>.new(a),Vec<f64>.new(a),Vec<bool>.new(a),Vec<svg.Vertex>.new(a) };
     return value;
   }
 
+  // dedupRing: drop points within 1e-5 of the previous one and collinear
+  // points on straight edges, then rings with no area.
   fn close(points: &mut Vec<gfx.Vec2>, contours: &mut Vec<Contour>, first: usize) -> Result<bool,AllocError> {
     n := points.len()-first;
-    if (n > 1) {
-      delta := points.asSlice()[first].sub(points.asSlice()[first+n-1]);
-      if (delta.dot(delta) < 1e-14) { n--; points.truncate(first+n); }
-    }
+    while (n > 2 && dist2(pt(points.asSlice()[first]),pt(points.asSlice()[first+n-1])) <= 1e-5) n--;
+    points.truncate(first+n);
     if (n < 3) { points.truncate(first); return .Ok(false); }
+    ring := points.asMutSlice()[first..first+n];
+    // Count first: Silk keeps the uncleaned ring when fewer than three survive.
+    survivors: usize = 0;
+    for (i: usize = 0; i < n; i++) {
+      a := pt(ring[(i+n-1)%n]);
+      b := pt(ring[i]);
+      c := pt(ring[(i+1)%n]);
+      if (dist2(a,b) > 1e-6 && dist2(b,c) > 1e-6 && dm.abs(cross2(a,b,c)) > 1e-6*dist2(a,c)) survivors++;
+    }
+    kept: usize = survivors >= 3 ? 0 : n;
+    first0 := ring[0];
+    prev := ring[n-1];
+    for (i: usize = 0; survivors >= 3 && i < n; i++) {
+      cur := ring[i];
+      next := i+1 < n ? ring[i+1] : first0;
+      a := pt(prev);
+      b := pt(cur);
+      c := pt(next);
+      prev = cur;
+      if (dist2(a,b) > 1e-6 && dist2(b,c) > 1e-6 && dm.abs(cross2(a,b,c)) > 1e-6*dist2(a,c)) {
+        ring[kept] = cur;
+        kept++;
+      }
+    }
+    n = kept;
+    points.truncate(first+n);
+    area := ringArea(points.asSlice(),{ first,n });
+    if (dm.abs(area) <= 1e-8) { points.truncate(first); return .Ok(false); }
     c: Contour = { first,n };
     try contours.push(c);
     return .Ok(true);
@@ -267,11 +454,11 @@ impl Builder {
 
   fn append(self: &mut Self, mesh: &mut gfx.PrimitiveMesh, segments: &[path.Segment],
       cfg: ExtrudeConfig) -> Result<bool,AllocError> {
-    if (!svg.flatten(segments,cfg.curveTolerance,&mut self.flat)) return .Err(.InvalidLayout);
+    if (!(try flattenOutline(segments,cfg.curveTolerance,&mut self.flat)) &&
+        !svg.flatten(segments,cfg.curveTolerance,&mut self.flat)) return .Err(.InvalidLayout);
     self.points.clear();
     self.contours.clear();
-    self.edges.clear();
-    self.levels.clear();
+    self.caps.clear();
     flat := self.flat.asSlice();
     first: usize = 0;
     for (i: usize = 0; i < flat.len; i++) {
@@ -284,8 +471,7 @@ impl Builder {
       if (!f32IsFinite(p.x) || !f32IsFinite(p.y)) return .Err(.InvalidLayout);
       n := self.points.len();
       if (n > first) {
-        delta := p.sub(self.points.asSlice()[n-1]);
-        if (delta.dot(delta) < 1e-14) continue;
+        if (dist2(pt(p),pt(self.points.asSlice()[n-1])) <= 1e-5) continue;
       }
       try self.points.push(p);
     }
@@ -307,18 +493,72 @@ impl Builder {
       a := corner(v[r.n-1],v[0],v[1]);
       for (j: usize = 0; j < r.n; j++) {
         b := corner(v[j],v[(j+1)%r.n],v[(j+2)%r.n]);
-        pa := at(a,profile[0].x);
-        pb := at(b,profile[0].x);
-        try self.levels.push(pa.y);
-        if (pa.y != pb.y) {
-          e: Edge = { pa.y < pb.y ? pa : pb,pa.y < pb.y ? pb : pa };
-          try self.edges.push(e);
-        }
+        try self.caps.push(at(a,profile[0].x));
         try wall(mesh,a,b,profile[..steps*2+2],normals[..steps*2+2]);
         a = b;
       }
     }
-    return caps(mesh,self.edges.asSlice(),self.levels.asMutSlice(),&mut self.work,z);
+    return self.capFaces(mesh,z);
+  }
+
+  fn capFaces(self: &mut Self, mesh: &mut gfx.PrimitiveMesh, z: f32) -> Result<bool,AllocError> {
+    points := self.points.asSlice();
+    rings := self.contours.asSlice();
+    caps := self.caps.asSlice();
+    front := @cast<u32>(mesh.vertices.len());
+    back := front+@cast<u32>(caps.len);
+    try mesh.vertices.reserve(caps.len*2);
+    for (side: usize = 0; side < 2; side++) {
+      nz: f32 = side == 0 ? 1 : -1;
+      for (i: usize = 0; i < caps.len; i++) {
+        v: gfx.PbrVertex = { vec3(caps[i],z*nz),gfx.Vec3.new(0,0,nz),{0,0},gfx.Vec4.new(nz,0,0,1) };
+        try mesh.vertices.push(v);
+      }
+    }
+    // orient() leaves outer rings counterclockwise and holes clockwise.
+    self.areas.clear();
+    for (i: usize = 0; i < rings.len; i++) try self.areas.push(ringArea(points,rings[i]));
+    areas := self.areas.asSlice();
+    for (ci: usize = 0; ci < rings.len; ci++) {
+      if (areas[ci] < 0) continue;
+      self.poly.clear();
+      r := rings[ci];
+      for (j: usize = 0; j < r.n; j++) try self.poly.push(@cast<u32>(r.first+j));
+      // Holes whose smallest enclosing ring is this one, rightmost first.
+      self.used.clear();
+      for (h: usize = 0; h < rings.len; h++) {
+        mine := false;
+        if (areas[h] < 0) {
+          best: usize = rings.len;
+          bestArea: f64 = 1e30;
+          probe := points[rings[h].first];
+          for (j: usize = 0; j < rings.len; j++) {
+            o := rings[j];
+            if (j != h && inside(probe,points[o.first..o.first+o.n]) && dm.abs(areas[j]) < bestArea) {
+              bestArea = dm.abs(areas[j]); best = j;
+            }
+          }
+          mine = best == ci;
+        }
+        try self.used.push(!mine);
+      }
+      while (true) {
+        pick: usize = rings.len;
+        bestX: f32 = -1e30;
+        for (h: usize = 0; h < rings.len; h++) {
+          if (self.used.asSlice()[h]) continue;
+          hr := rings[h];
+          mx: f32 = -1e30;
+          for (j: usize = 0; j < hr.n; j++) mx = math.max(mx,points[hr.first+j].x);
+          if (pick == rings.len || mx > bestX) { bestX = mx; pick = h; }
+        }
+        if (pick == rings.len) break;
+        self.used.asMutSlice()[pick] = true;
+        try bridge(points,&mut self.poly,&mut self.merged,rings[pick]);
+      }
+      try earClip(caps,&mut self.poly,mesh,front,back);
+    }
+    return .Ok(true);
   }
 }
 
