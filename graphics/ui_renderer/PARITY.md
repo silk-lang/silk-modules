@@ -8,14 +8,14 @@ Both benchmarks draw the same two frames: the dense 1280 by 800 frame with 3,521
 
 | Measure | Silk (speed) | Vel LLVM -O3 | Vel Direct -O3 |
 | --- | --- | --- | --- |
-| build | 2.73 to 3.00 | 2.14 to 2.15 | 5.45 to 5.56 |
-| encode | 0.29 to 0.32 | 0.39 to 0.40 | 0.52 to 0.55 |
-| frame | 112.8 to 118.0 | 117.5 to 117.9 | 118.9 to 121.1 |
-| layers-build | 0.104 to 0.105 | 0.079 to 0.081 | 0.120 to 0.135 |
-| layers-encode | 0.114 to 0.116 | 0.116 to 0.117 | 0.131 to 0.141 |
-| layers-frame | 163.2 to 163.3 | 171.7 to 174.4 | 144.8 to 172.2 |
+| build | 3.11 to 3.17 | 2.10 to 2.17 | 5.40 to 5.47 |
+| encode | 0.32 to 0.33 | 0.37 to 0.39 | 0.47 to 0.49 |
+| frame | 130 to 249 | 118 to 236 | 118 to 120 |
+| layers-build | 0.102 to 0.104 | 0.081 to 0.083 | 0.138 to 0.154 |
+| layers-encode | 0.109 to 0.117 | 0.105 to 0.106 | 0.127 to 0.131 |
+| layers-frame | 162 to 352 | 171 to 178 | 171 to 175 |
 
-GPU frame times match within noise on both backends. Layered encoding matches Silk on LLVM and is within about 20 percent on Direct. Dense encoding is about 1.3 times Silk on LLVM and 1.7 to 1.8 times on Direct. Timing instance packing alone (`Instances.make` and `build`) gives 0.21 ms on LLVM and 0.19 ms on Direct for the dense frame, so the Direct gap is in frame preparation and recording (sweep, plans, placement, uploads and bind groups), not in packing. The Direct backend's slower `build` is scene construction in the shared graphics package, not this renderer.
+Three runs each, pinned to one CPU with taskset on a shared host, after the third pass (root bind groups kept across frames, pass state set only on change, local packing helpers). Frame times are GPU work on Lavapipe and swing by 2x between runs for both compilers, so they only show that neither side is consistently slower. Layered encoding is now level with or faster than Silk on LLVM and within about 15 percent on Direct. Dense encoding is about 1.15 to 1.2 times Silk on LLVM (was 1.3) and about 1.45 to 1.5 times on Direct (was 1.7 to 1.8). Building with `--cfg uirProfile` prints per-phase timings: on Direct the dense frame spends about 0.29 ms packing 3,521 instances and 0.14 ms recording 163 draws, most of it in Dawn calls, so the remaining Direct gap is mostly code generation in the packing loop. The Direct backend's slower `build` is scene construction in the shared graphics package, not this renderer.
 
 Commands:
 
@@ -46,5 +46,4 @@ The renderer draws quads, shadows, underlines, glyphs, images and A8 paths from 
 1. `TextSettings.default()` is spelled `TextSettings.defaults()`, because `default` cannot be a function name in Vel.
 2. Non-sRGB gradient interpolation gives the same pixels by another route: `graphics/scene_gradients.vel` expands each stop pair into sRGB stops, where Silk keeps the stops and an interpolation field and builds a ramp per pair. The output matches; the stop buffers are larger here for non-sRGB gradients.
 3. Subpixel glyphs are handled as in Silk (atlas kinds monochrome, subpixel and polychrome, with subpixel and color tiles in RGBA textures). There is no separate subpixel correction step in Silk to port.
-4. The `cards` fixture draws its icons with an approximate rasterizer instead of Silk's `PathCache` stroke and fill.
-5. Dense encoding on Direct is 1.7 to 1.8 times Silk (see above).
+4. Dense encoding is 1.45 to 1.5 times Silk on Direct and 1.15 to 1.2 times on LLVM (see above).

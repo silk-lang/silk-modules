@@ -5,7 +5,7 @@ import graphics.ui_scene as uiScene
 import std.mem { AllocRef }
 import std.mem.layout { AllocError }
 import std.collections.vec { Vec }
-import std.num { f32FromBits, f32IsFinite }
+import std.num { f32FromBits, f32IsFinite, f32ToBits }
 import std.math.single as math
 
 pub const SHADOW: usize = 0;
@@ -19,11 +19,47 @@ pub const ALPHA: usize = 7;
 pub const RAMPS: usize = 8;
 pub const PLACEMENT: usize = 9;
 pub const TRANSFORM: usize = 10;
+const AHEAD: usize = 4;
 const STRIDES: [11]usize = {52,56,8,24,28,40,32,1,1,16,32};
 
 // Comparisons rather than math.min and math.max, which a wasm guest would import from libm.
 fn hi(a: f32, b: f32) -> f32 { return a > b ? a : b; }
 fn lo(a: f32, b: f32) -> f32 { return a < b ? a : b; }
+// Local copies of Radii.fitted and Radii.spread, which the packing loop would otherwise call
+// across modules for every shadow and quad. They compute the same values the same way.
+fn fit(r0: graphics.Radii, width: f32, height: f32) -> graphics.Radii {
+  r := r0;
+  for (i: usize = 0; i < 4; i++) {
+    if (!(r.x[i] > 0 && r.y[i] > 0)) { r.x[i] = 0; r.y[i] = 0; }
+  }
+  w := hi(r.x[0] + r.x[1], r.x[2] + r.x[3]);
+  h := hi(r.y[0] + r.y[3], r.y[1] + r.y[2]);
+  scale: f32 = 1;
+  if (w > width && w > 0) scale = hi(0, width / w);
+  if (h > height && h > 0) scale = lo(scale, hi(0, height / h));
+  if (scale != 1) {
+    for (i: usize = 0; i < 4; i++) { r.x[i] *= scale; r.y[i] *= scale; }
+  }
+  return r;
+}
+fn spreadOne(r: f32, d: f32) -> f32 {
+  if (r <= 0) return 0;
+  if (r >= d) return hi(0, r + d);
+  t := r / d - 1;
+  return r + d * (1 + t * t * t);
+}
+fn spread(r: graphics.Radii, d: f32) -> graphics.Radii {
+  out: graphics.Radii = {};
+  for (i: usize = 0; i < 4; i++) {
+    out.x[i] = spreadOne(r.x[i], d);
+    out.y[i] = spreadOne(r.y[i], d);
+  }
+  return out;
+}
+fn grown(b: graphics.Bounds, d: f32) -> graphics.Bounds {
+  r: graphics.Bounds = { b.xMin - d, b.yMin - d, b.xMax + d, b.yMax + d };
+  return r;
+}
 pub fn bounds(d: &mut [f32], i: usize, b: graphics.Bounds) {
   d[i] = b.xMin; d[i+1] = b.yMin; d[i+2] = b.xMax; d[i+3] = b.yMax;
 }
@@ -104,12 +140,14 @@ pub owned struct Instances {
   streams: Vec<Stream>,
   pub commands: Vec<Command>,
   pub layers: Vec<Span>,
+  // What the packing loop read ahead (see packWith), kept so the reads stay.
+  ahead: u32,
 }
 impl Instances {
   pub fn make(a: AllocRef) -> Result<Self,AllocError> {
     streams := Vec<Stream>.new(a);
     for (i: usize = 0; i < 11; i++) try streams.push({ .data = Vec<f32>.new(a) });
-    result: Self = { streams,Vec<Command>.new(a),Vec<Span>.new(a) };
+    result: Self = { streams,Vec<Command>.new(a),Vec<Span>.new(a),0 };
     return .Ok(result);
   }
   pub fn words(self: &Self,i: usize) -> &[f32] { return self.streams.asSlice()[i].data.asSlice(); }
@@ -203,12 +241,13 @@ impl Instances {
     if (kind == PATH) return self.path(scene,p,pl);
     d: [56]f32 = {};
     b := p.bounds;
+    bw := b.xMax - b.xMin;
+    bh := b.yMax - b.yMin;
     bounds(d,0,b);
     bounds(d,4,p.mask.bounds);
     // Glyphs and underlines have no corners of their own.
-    r := kind == GLYPH || kind == UNDERLINE ? p.cornerRadii : p.cornerRadii.fitted(b.width(),b.height());
     if (kind == QUAD) {
-      radii(d,8,r);
+      radii(d,8,fit(p.cornerRadii,bw,bh));
       i := p.borderWidths;
       d[16] = i.top; d[17] = i.right; d[18] = i.bottom; d[19] = i.left;
       color(d,20,p.borderColor);
@@ -218,13 +257,17 @@ impl Instances {
       d[52] = pl;
       d[43] = tf;
     } else if (kind == SHADOW) {
-      shape := p.shadowShape();
+      r := fit(p.cornerRadii,bw,bh);
+      grow := p.inset ? -p.spread : p.spread;
+      // Primitive.shadowShape and paintBounds, here.
+      moved: graphics.Bounds = { b.xMin + p.offsetX, b.yMin + p.offsetY, b.xMax + p.offsetX, b.yMax + p.offsetY };
+      shape := grown(moved,grow);
       bounds(d,0,shape);
-      radii(d,8,r.spread(p.inset ? -p.spread : p.spread).fitted(shape.width(),shape.height()));
+      radii(d,8,fit(spread(r,grow),shape.xMax - shape.xMin,shape.yMax - shape.yMin));
       color(d,16,p.background.first);
       bounds(d,20,b);
       radii(d,24,r);
-      bounds(d,32,p.paintBounds());
+      bounds(d,32,p.inset ? b : grown(shape,hi(0,p.blurRadius)*1.5));
       d[36] = p.blurRadius*0.5;
       d[37] = p.inset ? 1 : 0;
       d[38] = tf;
@@ -246,10 +289,10 @@ impl Instances {
       d[25] = pl;
     } else {
       // The sprite draws only inside its clip bounds when clipped, rounded there.
-      shape := p.shape();
+      shape := p.clipped ? p.clipBounds : b;
       tile(d,8,p.tile.bounds);
       bounds(d,12,shape);
-      radii(d,16,p.clipped ? p.cornerRadii.fitted(shape.width(),shape.height()) : r);
+      radii(d,16,p.clipped ? fit(p.cornerRadii,shape.xMax - shape.xMin,shape.yMax - shape.yMin) : fit(p.cornerRadii,bw,bh));
       d[24] = p.opacity;
       d[25] = (p.nearest ? 2 : 0)+(p.grayscale ? 1 : 0);
       d[26] = @cast<f32>(p.quarterTurns & 3);
@@ -275,6 +318,7 @@ impl Instances {
     try self.layers.pushRepeated(empty,scene.layerCount());
     // Records so far of each drawn kind, kept here so packing divides by no stride.
     records: [6]usize = {};
+    ahead: u32 = 0;
     for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
       start := self.commands.len();
       info := scene.layerInfo(layer);
@@ -311,6 +355,7 @@ impl Instances {
       span.start = start;
       span.end = self.commands.len();
     }
+    self.ahead = ahead;
     return .Ok(true);
   }
   // Place every layer: where its primitives draw and, for an inlined scroll
