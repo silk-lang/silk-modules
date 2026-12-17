@@ -260,6 +260,13 @@ def main():
         ("font-palette", "palette-mix(in srgb longer hue, light, dark)"), ("font-palette", "palette-mix(in xyz, light, dark)"),
         ("font-palette", "palette-mix(light 101%, dark)"), ("font-palette", "palette-mix(light, dark,)"), ("font-palette", "--Brand"),
         ("transform", "\\72 otate(1deg) \\73 cale(2)"), ("rotate", "\\31 0deg"), ("translate", "1px\\ 2px"),
+        ("font-style", "left"), ("font-style", "RIGHT"), ("font", "left 12px serif"), ("font-size", "LARGE"),
+        ("font-style", "OBLIQUE 10DEG"), ("font-style", "oblique calc(5deg*2)"), ("line-height", "NORMAL"),
+        ("text-indent", "HANGING 1E1PX"), ("text-overflow", "Ellipsis"), ("white-space-trim", "Discard-Before"),
+        ("text-underline-position", "UNDER Left"), ("font-width", "Condensed"), ("font-weight", "Bolder"),
+        ("background-color", "Highlight"), ("background-color", "canvasTEXT"), ("width", "if(else: 1px)"),
+        ("opacity", "if(x)"), ("margin", "IF(else: 1px)"), ("transition-property", "opacity, width"),
+        ("background-image", "url(a.png), none"), ("box-shadow", "1px 1px red, 2px 2px blue"), ("--paint", ""),
     ):
         value_lines.append(request("value", prop, value))
         typed_lines.append(request("typed", prop, value))
@@ -278,6 +285,8 @@ def main():
         "a >> b", "a:unknown", "::-webkit-scrollbar", ":-webkit-autofill", "A.B#C", "\\31 23",
         ".\\@x", "a\\:b", "a:nth-child( 2n + 1 )", ":nth-child(+5)", ":nth-child(-n+0)",
         "input:checked + label", ":not(:not(a))", "a::first-line", "a:first-letter",
+        "::-webkit-scrollbar-button", "::-webkit-scrollbar-corner:hover", "::-webkit-resizer", "::interest-button",
+        "::view-transition", "::-webkit-scrollbar-track-piece", "::-webkit-resizer::marker",
     ]
     for s in selectors:
         selector_lines.append(request("selector", s))
@@ -324,6 +333,7 @@ def main():
         "calc(1px * 2px)", "calc(1 / 2px)", "1in", "1cm", "1mm", "1q", "1pt", "1pc", "1vw", "1rad",
         "1grad", "1x", "calc(-1 * (2px + 3%))", "calc(infinity * 1px)", "calc(NaN * 1px)", "auto",
         "sin(30deg)", "round(10px, 3px)", "abs(-2px)", "calc(1px + 1deg)", "1Px", "+.5e-1PX",
+        "1e200px", "1e25", "calc(1e30px + 1px)", "calc(1px /**/+ 2px)", "calc(1px+/**/ 2px)", "0.3px", "1.0000001px",
     ]
     units = ["", "px", "cm", "in", "deg", "rad", "s", "ms", "number", "percent", "em", "dppx", "khz"]
     ops = [("", ""), ("add", "3px"), ("sub", "1em"), ("mul", "2"), ("div", "4"), ("mul", "2px"),
@@ -418,6 +428,19 @@ def generated_sheets():
         "@import \"a.css\" layer; @import url( 'b.css' ) all;", "@namespace url(\"x\"); @namespace q \"y\";",
         "@import foo;", "@namespace svg foo;", "a { --n: 1e3px 1E2 1e-6 0.000001 1e308 -0.0 1e21 1.5e22 }",
         "a { content: 'Page ' counter(page) }", "@page { @top-left { content: 'x' } }",
+        # Keyframes names, page and keyframe colors, system colors, if(),
+        # pseudo-elements and @font-face ranges.
+        "@keyframes none{from{opacity:0}} @keyframes \"none\"{} @keyframes \"\"{} @keyframes a b{} @KEYFRAMES \\61 x{}",
+        "@keyframes default{} @keyframes \"x y\"{} @keyframes 'initial'{to{top:0}} @keyframes 1x{}",
+        "@keyframes k{from{color:green;background-color:Red;width:1e3px;margin:1px 2px}}",
+        "@page{color:green;background-color:#FFF;@top-left{color:Highlight;background-color:rgb(1 2 3/50%)}}",
+        "a{background-color:Highlight} b{background-color:canvasTEXT;color:Canvas}",
+        "a{width:if(style(--m: x): 1px; else: 2px);margin:if(else: 1px);font:IF(else: 1px serif)}",
+        "::-webkit-scrollbar-button{top:0} ::-webkit-resizer:hover{top:0} ::interest-button{top:0} ::view-transition{top:0}",
+        "@font-face{font-stretch:75% 125%;font-weight:calc(300 + 100) 900;font-style:oblique calc(5deg*2) 1e1deg}",
+        "@font-face{font-weight:BOLD;font-width:Expanded;font-style:OBLIQUE 91deg} @font-face{font-weight:bolder;font-width:auto}",
+        "@font-face{src:url(a) tech( VARIATIONS , color-colrv1 ), url(b) format(woff2) tech(color-svg)}",
+        "a{font-size:LARGE;font-style:OBLIQUE 10DEG;line-height:NORMAL;text-indent:HANGING 1E1PX;text-overflow:Ellipsis}",
     ]
     return bodies
 
