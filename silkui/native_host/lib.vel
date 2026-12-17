@@ -2,16 +2,23 @@
 // ui-tree-window's host shows them. Each window presents the host's
 // premultiplied pixels through its own WebGPU surface. Clipboard and IME go
 // through the bridge, so a window host here has them on every backend.
-import modules { window, uiRootWindows }
+//
+// The surfaces live in a presenter set behind a mutex, so a render thread
+// can present (`renderSink` with `presentOn`, as ui-tree-window's render
+// thread owns the GPU) while the UI thread keeps the platform. Closing a
+// window closes its surface under the same lock first.
+import modules { window, uiRootWindows, uiRenderThread }
 import platform_window_bridge { BridgePlatform, Backend }
 import webgpu { Device, DeviceRequest, NativeSurface, Handle, GpuError, SurfaceConfiguration }
 import webgpu_sys as sys
 import window { Event, WindowOptions, Size, ImeState, ClipboardEntry }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
-import std.mem.allocator { AllocRef }
+import std.mem.allocator { AllocRef, SyncAllocRef }
 import std.mem.layout { AllocError }
+import std.sync { Arc, Mutex }
 import std.time { Instant }
+import std.mem.ops { swap, take }
 
 owned struct Presenter {
   window: u32, device: Device, surface: Handle, mark: usize,
@@ -40,34 +47,56 @@ pub struct FrameCopy {
   pub ms: f64,
 }
 
-pub owned struct BridgeWindows {
+struct Surface { window: u32, target: NativeSurface }
+
+owned struct Presenters {
   a: AllocRef,
-  pub platform: BridgePlatform,
   dawn: str,
+  surfaces: Vec<Surface>,
   presenters: Vec<Presenter>,
   bytes: Vec<u8>,
-  pub presented: u64,
-  pub failures: u64,
+  presented: u64,
+  failures: u64,
   // When the first window's WebGPU device was ready, in Instant
   // nanoseconds, or 0 before that. Hosts report it as Silk's gpuMs.
-  pub gpuReadyAt: u64,
+  gpuReadyAt: u64,
   // Frame copies (see allowCopies and requestCopy).
   copies: bool,
   copyWindow: u32,
   copied: Option<FrameCopy>,
   rows: Vec<u8>,
-  pub copyFailures: u64,
+  copyFailures: u64,
 }
 
-fn open(a: AllocRef, dawn: str, p: &BridgePlatform, window: u32) -> Result<Presenter,GpuError> {
+// Every allocation comes from the SyncAllocRef BridgeWindows.start was
+// given, and the set is only reached under its mutex. Dawn objects are
+// used by one thread at a time.
+unsafe impl Send for Presenters {}
+
+pub owned struct BridgeWindows {
+  a: AllocRef,
+  pub platform: BridgePlatform,
+  set: Arc<Mutex<Presenters>>,
+  // The rows of the copy takeCopy last returned.
+  rows: Vec<u8>,
+}
+
+// What a render thread presents with: the windows' shared presenter set.
+pub owned struct PresentSink { set: Arc<Mutex<Presenters>> }
+
+fn targetOf(p: &BridgePlatform, window: u32) -> Option<NativeSurface> {
   native := p.rawSurface(window);
   target: NativeSurface = match native.kind {
     1=>.Metal(native.first),
     2=>.Wayland({ .display=native.first, .surface=native.second }),
     3=>.Xlib({ .display=native.first, .window=native.id }),
     4=>.Win32({ .hwnd=native.first, .instance=native.second }),
-    _=>{ return .Err(.Incompatible); }
+    _=>{ return .None; }
   };
+  return .Some(target);
+}
+
+fn open(a: AllocRef, dawn: str, window: u32, target: NativeSurface) -> Result<Presenter,GpuError> {
   request := try unsafe { DeviceRequest.startForSurface(a,dawn,{ .backendType=sys.WGPUBackendType_Vulkan },target) };
   try request.wait();
   none: [1]u32 = {};
@@ -153,97 +182,35 @@ impl Presenter {
   }
 }
 
-impl BridgeWindows {
-  // Start the bridge on the main thread. `dawn` is the path of the pinned
-  // Dawn runtime (build/gpu/libvel_dawn.so).
-  pub fn start(a: AllocRef, dawn: str) -> Option<Self> {
-    platform := match BridgePlatform.start(a) { .Ok(p)=>p, .Err(_)=>{ return .None; } };
-    w: BridgeWindows = { .a=a, .platform=platform, .dawn=dawn, .presenters=Vec<Presenter>.new(a), .bytes=Vec<u8>.new(a),
-      .copied=.None, .rows=Vec<u8>.new(a) };
-    return .Some(w);
-  }
-
-  // Let windows copy frames back from the GPU, as Silk's window host does
-  // for the inspector's liveFrames. Call it before the first frame: the
-  // surfaces of windows that open after it are also copy sources where
-  // the driver allows that. Frames are only copied when requested, so
-  // presentation costs the same as without it.
-  pub fn allowCopies(self: &mut Self) { self.copies = true; }
-
-  // Copy the next frame `window` presents back from the GPU, or the next
-  // frame of any window with ANY_WINDOW. After that frame, takeCopy
-  // returns its layout and copyRows its bytes.
-  pub fn requestCopy(self: &mut Self, window: u32) { self.copyWindow = window; }
-
-  pub fn copyRequested(self: &Self) -> bool { return self.copyWindow != 0; }
-
-  // The last finished copy, once. Its rows stay in copyRows until the
-  // next copy.
-  pub fn takeCopy(self: &mut Self) -> Option<FrameCopy> {
-    taken := self.copied;
-    self.copied = .None;
-    return taken;
-  }
-
-  pub fn copyRows(self: &Self) -> &[u8] { return self.rows.asSlice(); }
-
-  pub fn backend(self: &Self) -> Backend { return self.platform.backend(); }
-
+impl Presenters {
   fn presenter(self: &Self, window: u32) -> usize {
     for (i: usize = 0; i < self.presenters.len(); i++) if (self.presenters.asSlice()[i].window == window) return i;
     return ~0usize;
   }
 
-  // Clipboard and IME, as silkui.clipboard_host and the tree runtime call
-  // them on the other platforms.
-  pub fn writeClipboard(self: &mut Self, text: str) -> Result<bool,AllocError> {
-    self.platform.writeClipboard(text);
-    return .Ok(true);
-  }
-  pub fn writeClipboardItem(self: &mut Self, entries: &[ClipboardEntry]) -> Result<bool,AllocError> {
-    self.platform.writeClipboardItem(entries);
-    return .Ok(true);
-  }
-  pub fn readClipboard(self: &Self) -> Result<Option<ByteBuf>,AllocError> { return self.platform.readClipboard(); }
-  pub fn readClipboardType(self: &Self, name: str) -> Result<Option<ByteBuf>,AllocError> {
-    return self.platform.readClipboardType(name);
-  }
-  pub fn setIme(self: &Self, window: u32, state: ImeState) { self.platform.setIme(window,state); }
-}
-
-impl uiRootWindows.WindowSystem for BridgeWindows {
-  fn openRootWindow(self: &mut Self, options: WindowOptions) -> Option<u32> {
-    return match self.platform.openWindow(options) { .Ok(id)=>.Some(id), .Err(_)=>.None };
-  }
-  fn closeRootWindow(self: &mut Self, window: u32) {
+  fn forget(self: &mut Self, window: u32) {
     at := self.presenter(window);
     if (at != ~0usize) {
       self.presenters.asMutSlice()[at].close();
       _ := self.presenters.swapRemove(at);
     }
-    self.platform.closeWindow(window);
+    for (i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].window == window) { _ := self.surfaces.swapRemove(i); break; }
+    }
   }
-  fn retitleRootWindow(self: &mut Self, window: u32, title: str) -> bool {
-    self.platform.setTitle(window,title);
-    return true;
-  }
-  fn resizeRootWindow(self: &mut Self, window: u32, size: Size) { self.platform.setContentSize(window,size); }
-  fn rootWindowSize(self: &Self, window: u32) -> Size { return self.platform.contentSize(window); }
-  // The host lays out and paints at unit scale, as on X11.
-  fn rootWindowScale(self: &Self, window: u32) -> f64 { return 1; }
-  fn requestRootFrame(self: &mut Self, window: u32) { self.platform.requestFrame(window); }
-  fn nextWindowEvent(self: &mut Self) -> Option<Event> {
-    return match self.platform.nextEvent(0) { .Ok(v)=>v, .Err(_)=>.None };
-  }
-  fn presentRootWindow(self: &mut Self, window: u32, pixels: &[u32]) -> bool {
-    size := self.platform.contentSize(window);
-    width := @cast<u32>(size.width);
-    height := @cast<u32>(size.height);
+
+  fn present(self: &mut Self, window: u32, width: u32, height: u32, pixels: &[u32]) -> bool {
     count := @cast<usize>(width) * height;
     if (count == 0 || pixels.len < count) return false;
     at := self.presenter(window);
     if (at == ~0usize) {
-      presenter := match open(self.a,self.dawn,&self.platform,window) {
+      target: Option<NativeSurface> = .None;
+      for (i: usize = 0; i < self.surfaces.len(); i++) {
+        if (self.surfaces.asSlice()[i].window == window) target = .Some(self.surfaces.asSlice()[i].target);
+      }
+      // A window that closed while its frame waited has no surface left.
+      surface := match target { .Some(t)=>t, .None=>{ return false; } };
+      presenter := match open(self.a,self.dawn,window,surface) {
         .Ok(p)=>p, .Err(_)=>{ self.failures++; return false; },
       };
       if let .Err(_) = self.presenters.push(presenter) { return false; }
@@ -296,5 +263,143 @@ impl uiRootWindows.WindowSystem for BridgeWindows {
     }
     self.presented++;
     return true;
+  }
+}
+
+// Present a render thread's frame on its window's surface. A window that
+// closed meanwhile has no surface, and its frame is dropped.
+pub fn presentOn(sink: &mut PresentSink, frame: uiRenderThread.Presented) -> bool {
+  guard := sink.set.get().lock();
+  return guard.getMut().present(frame.window, @cast<u32>(frame.width), @cast<u32>(frame.height), frame.pixels);
+}
+
+impl BridgeWindows {
+  // Start the bridge on the main thread. `dawn` is the path of the pinned
+  // Dawn runtime (build/gpu/libvel_dawn.so). The allocator must be usable
+  // from a render thread too.
+  pub fn start(a: SyncAllocRef, dawn: str) -> Option<Self> {
+    plain := a.asAllocRef();
+    platform := match BridgePlatform.start(plain) { .Ok(p)=>p, .Err(_)=>{ return .None; } };
+    set: Presenters = { .a=plain, .dawn=dawn, .surfaces=Vec<Surface>.new(plain), .presenters=Vec<Presenter>.new(plain),
+      .bytes=Vec<u8>.new(plain), .copied=.None, .rows=Vec<u8>.new(plain) };
+    shared := match Arc<Mutex<Presenters>>.new(a, Mutex<Presenters>.new(set)) { .Ok(v)=>v, .Err(_)=>{ return .None; } };
+    w: BridgeWindows = { .a=plain, .platform=platform, .set=shared, .rows=Vec<u8>.new(plain) };
+    return .Some(w);
+  }
+
+  // Let windows copy frames back from the GPU, as Silk's window host does
+  // for the inspector's liveFrames. Call it before the first frame: the
+  // surfaces of windows that open after it are also copy sources where
+  // the driver allows that. Frames are only copied when requested, so
+  // presentation costs the same as without it.
+  pub fn allowCopies(self: &mut Self) {
+    guard := self.set.get().lock();
+    guard.getMut().copies = true;
+  }
+
+  // Copy the next frame `window` presents back from the GPU, or the next
+  // frame of any window with ANY_WINDOW, on whichever thread presents it.
+  // After that frame, takeCopy returns its layout and copyRows its bytes.
+  pub fn requestCopy(self: &mut Self, window: u32) {
+    guard := self.set.get().lock();
+    guard.getMut().copyWindow = window;
+  }
+
+  pub fn copyRequested(self: &Self) -> bool {
+    guard := self.set.get().lock();
+    return guard.get().copyWindow != 0;
+  }
+
+  // The last finished copy, once. Its rows move to copyRows, where they
+  // stay until the next copy is taken.
+  pub fn takeCopy(self: &mut Self) -> Option<FrameCopy> {
+    guard := self.set.get().lock();
+    set := guard.getMut();
+    taken := take<FrameCopy>(&mut set.copied);
+    if let .Some(_) = taken { swap<Vec<u8>>(&mut set.rows, &mut self.rows); }
+    return taken;
+  }
+
+  pub fn copyRows(self: &Self) -> &[u8] { return self.rows.asSlice(); }
+
+  // When the first window's WebGPU device was ready, in Instant
+  // nanoseconds, or 0 before that.
+  pub fn gpuReadyAt(self: &Self) -> u64 {
+    guard := self.set.get().lock();
+    return guard.get().gpuReadyAt;
+  }
+
+  pub fn copyFailures(self: &Self) -> u64 {
+    guard := self.set.get().lock();
+    return guard.get().copyFailures;
+  }
+
+  pub fn backend(self: &Self) -> Backend { return self.platform.backend(); }
+
+  // A handle a render thread presents with through `presentOn`.
+  pub fn renderSink(self: &Self) -> PresentSink {
+    sink: PresentSink = { self.set.clone() };
+    return sink;
+  }
+
+  // Frames presented and presents that failed, on any thread.
+  pub fn presented(self: &Self) -> u64 {
+    guard := self.set.get().lock();
+    return guard.get().presented;
+  }
+  pub fn failures(self: &Self) -> u64 {
+    guard := self.set.get().lock();
+    return guard.get().failures;
+  }
+
+  // Clipboard and IME, as silkui.clipboard_host and the tree runtime call
+  // them on the other platforms.
+  pub fn writeClipboard(self: &mut Self, text: str) -> Result<bool,AllocError> {
+    self.platform.writeClipboard(text);
+    return .Ok(true);
+  }
+  pub fn writeClipboardItem(self: &mut Self, entries: &[ClipboardEntry]) -> Result<bool,AllocError> {
+    self.platform.writeClipboardItem(entries);
+    return .Ok(true);
+  }
+  pub fn readClipboard(self: &Self) -> Result<Option<ByteBuf>,AllocError> { return self.platform.readClipboard(); }
+  pub fn readClipboardType(self: &Self, name: str) -> Result<Option<ByteBuf>,AllocError> {
+    return self.platform.readClipboardType(name);
+  }
+  pub fn setIme(self: &Self, window: u32, state: ImeState) { self.platform.setIme(window,state); }
+}
+
+impl uiRootWindows.WindowSystem for BridgeWindows {
+  fn openRootWindow(self: &mut Self, options: WindowOptions) -> Option<u32> {
+    id := match self.platform.openWindow(options) { .Ok(id)=>id, .Err(_)=>{ return .None; } };
+    if let .Some(target) = targetOf(&self.platform, id) {
+      guard := self.set.get().lock();
+      if let .Err(_) = guard.getMut().surfaces.push({ id, target }) {}
+    }
+    return .Some(id);
+  }
+  fn closeRootWindow(self: &mut Self, window: u32) {
+    {
+      guard := self.set.get().lock();
+      guard.getMut().forget(window);
+    }
+    self.platform.closeWindow(window);
+  }
+  fn retitleRootWindow(self: &mut Self, window: u32, title: str) -> bool {
+    self.platform.setTitle(window,title);
+    return true;
+  }
+  fn resizeRootWindow(self: &mut Self, window: u32, size: Size) { self.platform.setContentSize(window,size); }
+  fn rootWindowSize(self: &Self, window: u32) -> Size { return self.platform.contentSize(window); }
+  // The host lays out and paints at unit scale, as on X11.
+  fn rootWindowScale(self: &Self, window: u32) -> f64 { return 1; }
+  fn requestRootFrame(self: &mut Self, window: u32) { self.platform.requestFrame(window); }
+  fn nextWindowEvent(self: &mut Self) -> Option<Event> {
+    return match self.platform.nextEvent(0) { .Ok(v)=>v, .Err(_)=>.None };
+  }
+  fn presentRootWindow(self: &mut Self, window: u32, pixels: &[u32]) -> bool {
+    size := self.platform.contentSize(window);
+    guard := self.set.get().lock();
+    return guard.getMut().present(window, @cast<u32>(size.width), @cast<u32>(size.height), pixels);
   }
 }
