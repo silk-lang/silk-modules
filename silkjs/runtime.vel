@@ -274,6 +274,8 @@ pub owned struct VM {
   patterns: patterns.Cache,
   patternPrototype: u32, patternTable: u32,
   patternKeys: [21]u32, patternMethods: [21]u32,
+  // Interned property names that RegExp built-ins read on every call, plus one.
+  patternNames: [7]u32,
   // Most objects have no indexed values. Keep the vector headers only
   // for arrays, proxies and bound functions. Each list has a sole owner.
   elementLists: Vec<Vec<Value>>,
@@ -4526,7 +4528,9 @@ fn evalScript(vm: &mut VM,text: Value,receiver: Value,parent: usize,outer: u32,p
 }
 
 fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer: u32) -> Result<Value,AllocError> {
-  routine:=match vm.program.appendEvaluation(parsed,NO_NODE,0,outer) {
+  compiled:=vm.program.appendEvaluation(parsed,NO_NODE,0,outer);
+  vm.program.evalGlobal=false;
+  routine:=match compiled {
     .Ok(id)=>id,
     .Err(e)=>{ if (e==.InvalidLayout) return .Ok(vm.fail(.SyntaxError)); return .Err(e); },
   };
@@ -4862,8 +4866,18 @@ fn patternFailure(vm: &mut VM,e: PatternError) -> Result<Value,AllocError> {
   return .Ok(vm.fail(e.reason == .Syntax ? RuntimeError.SyntaxError : RuntimeError.RangeError));
 }
 
+const PATTERN_NAMES: [7]str = { "lastIndex","index","input","groups","indices","exec","flags" };
+fn patternName(vm: &mut VM,name: str) -> Result<Value,AllocError> {
+  for (i: usize = 0; i < 7; i++) {
+    if (!eq(PATTERN_NAMES[i],name)) continue;
+    if (vm.patternNames[i] == 0) vm.patternNames[i] = (try vm.program.strings.intern(name))+1;
+    return .Ok(item(.String,vm.patternNames[i]-1));
+  }
+  return vm.string(name);
+}
+
 fn patternRead(vm: &mut VM,obj: Value,name: str) -> Result<Value,AllocError> {
-  key := try vm.string(name);
+  key := try patternName(vm,name);
   return read(vm,obj,key,false);
 }
 
@@ -4889,11 +4903,14 @@ fn patternIndex(vm: &mut VM,obj: Value,v: Value) -> Result<bool,AllocError> {
     }
     // lastIndex is the first non-index own property. Integer keys sort
     // before it, so do not assume it occupies slot zero.
-    key := try vm.string("lastIndex");
+    key := try patternName(vm,"lastIndex");
     i := vm.field(obj,key);
     field := &mut vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[i];
     if (!field.has(READ_ONLY)) { field.write(v); return .Ok(true); }
-  } else if (try vm.setField(obj,"lastIndex",v)) return .Ok(true);
+  } else {
+    key := try patternName(vm,"lastIndex");
+    if (try vm.put(obj,key,v)) return .Ok(true);
+  }
   vm.fail(.TypeError);
   return .Ok(false);
 }
@@ -5045,7 +5062,7 @@ fn patternNamed(vm: &mut VM,groups: Value,name: str,value: Value) -> Result<bool
 }
 
 fn patternDefine(vm: &mut VM,obj: Value,name: str,value: Value) -> Result<bool,AllocError> {
-  key := try vm.string(name);
+  key := try patternName(vm,name);
   return assign(vm,obj,key,value,OWN_DATA);
 }
 
@@ -5110,7 +5127,7 @@ fn patternInterrupt(ctx: *void) -> bool {
 }
 
 fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Value,
-    bodyId: u32,m: &Matcher,at: usize,limit: usize) -> Result<Value,AllocError> {
+    bodyId: u32,m: &Matcher,run: &mut Run,at: usize,limit: usize) -> Result<Value,AllocError> {
   replace := eq(method,"replace") || eq(method,"replaceAll");
   split := eq(method,"split");
   test := eq(method,"test");
@@ -5121,7 +5138,6 @@ fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: 
   result := split || (all && !replace) ? try vm.make(.Array) : undefined();
   if (split && limit == 0) return .Ok(result);
   output := ByteBuf.new(vm.a);
-  run := try Run.new(vm.a,m,vm.asText(input),vm.program.strings.text(bodyId));
   left := vm.limit-vm.steps;
   run.setInterrupt(unsafe { @cast<*void>(&mut left) },patternInterrupt);
   pos: usize = 0;
@@ -5147,11 +5163,11 @@ fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: 
     if (replace) {
       if (callback) {
         before := vm.stack.len();
-        try patternCaptures(vm,input,m,&run,n,true);
+        try patternCaptures(vm,input,m,run,n,true);
         argc = vm.stack.len()-before;
       } else {
         try run.input.append(&mut output,vm.asText(input),pos,start);
-        try patterns.substitute(&mut output,vm.asText(replacement),vm.asText(input),m,&run,n);
+        try patterns.substitute(&mut output,vm.asText(replacement),vm.asText(input),m,run,n);
       }
     } else if (split) {
       if (start == end && (pos == start || start == run.input.len)) {
@@ -5167,7 +5183,7 @@ fn patternLoop(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: 
         try vm.add(result,value);
       }
       if (vm.len(result) >= limit) return .Ok(result);
-    } else if (!all) return patternCaptures(vm,input,m,&run,n,false);
+    } else if (!all) return patternCaptures(vm,input,m,run,n,false);
     else {
       value := try patternSpan(vm,input,&run.input,start,end);
       try vm.add(result,value);
@@ -5239,9 +5255,14 @@ fn matchText(vm: &mut VM,method: str,input: Value,pattern: Value,replacement: Va
     .Ok(v) => v, .Err(e) => { return patternFailure(vm,e); },
   };
   base := vm.stack.len();
-  result := patternLoop(vm,method,input,pattern,replacement,bodyId,&m,at,limit);
+  // Only a string's id names its text; other subjects are never cached.
+  sweeps := input.tag == .String ? vm.program.strings.sweeps : ~0u64;
+  run := try vm.patterns.run(&m,input.tag == .String ? vm.program.strings.text(input.id) : "",body,input.id,sweeps);
+  result := patternLoop(vm,method,input,pattern,replacement,bodyId,&m,&mut run,at,limit);
   vm.stack.truncate(base);
   vm.patterns.store(m);
+  // A sweep during the loop may have reused the id; key by the count at entry.
+  vm.patterns.recycle(&mut run,input.id,vm.program.strings.sweeps == sweeps ? sweeps : ~0u64);
   return result;
 }
 
@@ -6398,10 +6419,23 @@ fn delegateStep(vm: &mut VM, input: Value, asynchronous: bool) -> Result<Delegat
   if (vm.fault != .None) return .Ok(empty);
   if (!vm.truth(done)) {
     vm.generators.asMutSlice()[index].delegate = iter;
-    return .Ok({step,false,false});
+    if (!asynchronous) return .Ok({step,false,false});
+    // An async generator reads done and value once and yields the value.
+    // Only a sync iterator's value is awaited (async-from-sync); the
+    // driver forwards an async iterator's value without another await.
+    key := try vm.string("value");
+    value := try read(vm,step,key,false);
+    if (vm.fault != .None) return .Ok(empty);
+    result := try iteratorResult(vm,value,false);
+    if (kind == .Async) {
+      direct := try vm.string("direct");
+      try assign(vm,result,direct,boolean(true),OWN_DATA);
+    }
+    return .Ok({result,false,false});
   }
   key := try vm.string("value");
   value := try read(vm,step,key,false);
+  if (asynchronous && kind == .AsyncFromSync && vm.fault == .None) value = try awaited(vm,value);
   return .Ok({value,true,action == .Return});
 }
 
@@ -6955,17 +6989,34 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       }
       },
       .GlobalStore => {
-      if(y!=0){
+      if(y==5 || y==6){
+        // CanDeclareGlobalFunction (5) and CanDeclareGlobalVar (6) run
+        // for every name before the first declaration is created.
         target:=globalTarget(vm);
         key:=item(.String,x);
         i:=vm.field(target,key);
         if(i>=vm.objects.asSlice()[target.id].fields.len()){
-          value:=y==2 ? undefined() : vm.peek(0);
-          try intrinsicField(vm,target,key,value,0);
-        }else if(y==1){
+          if(!(try vm.isExtensible(target)) && vm.fault==.None) vm.fail(.TypeError);
+        }else if(y==5){
+          field:=vm.objects.asSlice()[target.id].fields.asSlice()[i];
+          if(field.has(PERMANENT) && (field.accessor || field.has(READ_ONLY) || field.has(HIDDEN))) vm.fail(.TypeError);
+        }
+        if (vm.fault == .None) continue;
+      }else if(y!=0){
+        // 1 and 2 declare a function and a var configurable (vm.Script);
+        // 3 and 4 declare them permanent, as a classic global script does.
+        flags:u8=y>=3 ? PERMANENT : 0;
+        kind:=y>=3 ? y-2 : y;
+        target:=globalTarget(vm);
+        key:=item(.String,x);
+        i:=vm.field(target,key);
+        if(i>=vm.objects.asSlice()[target.id].fields.len()){
+          value:=kind==2 ? undefined() : vm.peek(0);
+          try intrinsicField(vm,target,key,value,flags);
+        }else if(kind==1){
           value:=vm.peek(0);
           if(vm.objects.asSlice()[target.id].fields.asSlice()[i].has(PERMANENT))try globalStore(vm,x,value);
-          else try intrinsicField(vm,target,key,value,0);
+          else try intrinsicField(vm,target,key,value,flags);
         }
       }else{
         value := vm.peek(0);
@@ -7164,7 +7215,14 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       .Get | .GetRef | .Method => {
       key := x != 0 ? item(.String,x-1) : op == Op.GetRef ? vm.peek(0) : vm.pop();
       obj := op == Op.Get ? vm.pop() : vm.peek(op == Op.GetRef && x == 0 ? 1 : 0);
-      if ((op == Op.Method && mode == 1) || ((op == Op.Get || op == Op.GetRef) && (mode & 4) != 0)) {
+      if (op == Op.GetRef && x == 0 && !nullish(obj) && (reference(key) || key.tag == .Native)) {
+        // The following Set reuses this key: convert it only once, after
+        // the base is known to be coercible.
+        key = try toPropertyKey(vm,key);
+        if (vm.fault == .None) { top := vm.stack.len() - 1; vm.stack.asMutSlice()[top] = key; }
+      }
+      if (vm.fault != .None) out = undefined();
+      else if ((op == Op.Method && mode == 1) || ((op == Op.Get || op == Op.GetRef) && (mode & 4) != 0)) {
         out = try superField(vm,obj,key,local.receiver,undefined(),false);
       } else out = try read(vm, obj, key, (mode & @cast<i32>(ast.OPTIONAL)) != 0);
       if (op == Op.Method && mode == 1) {
@@ -7721,17 +7779,34 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       }
     }
     else if (op == Op.GlobalStore) {
-      if(y!=0){
+      if(y==5 || y==6){
+        // CanDeclareGlobalFunction (5) and CanDeclareGlobalVar (6) run
+        // for every name before the first declaration is created.
         target:=globalTarget(vm);
         key:=item(.String,x);
         i:=vm.field(target,key);
         if(i>=vm.objects.asSlice()[target.id].fields.len()){
-          value:=y==2 ? undefined() : vm.peek(0);
-          try intrinsicField(vm,target,key,value,0);
-        }else if(y==1){
+          if(!(try vm.isExtensible(target)) && vm.fault==.None) vm.fail(.TypeError);
+        }else if(y==5){
+          field:=vm.objects.asSlice()[target.id].fields.asSlice()[i];
+          if(field.has(PERMANENT) && (field.accessor || field.has(READ_ONLY) || field.has(HIDDEN))) vm.fail(.TypeError);
+        }
+        if (vm.fault == .None) continue;
+      }else if(y!=0){
+        // 1 and 2 declare a function and a var configurable (vm.Script);
+        // 3 and 4 declare them permanent, as a classic global script does.
+        flags:u8=y>=3 ? PERMANENT : 0;
+        kind:=y>=3 ? y-2 : y;
+        target:=globalTarget(vm);
+        key:=item(.String,x);
+        i:=vm.field(target,key);
+        if(i>=vm.objects.asSlice()[target.id].fields.len()){
+          value:=kind==2 ? undefined() : vm.peek(0);
+          try intrinsicField(vm,target,key,value,flags);
+        }else if(kind==1){
           value:=vm.peek(0);
           if(vm.objects.asSlice()[target.id].fields.asSlice()[i].has(PERMANENT))try globalStore(vm,x,value);
-          else try intrinsicField(vm,target,key,value,0);
+          else try intrinsicField(vm,target,key,value,flags);
         }
       }else{
         value := vm.peek(0);
@@ -12049,7 +12124,10 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     global:=vm.global;
     bindings:=vm.program.globalBindings();
     entry:=vm.program.entry==NO_NODE ? 0u32 : vm.program.entry;
-    return evalScript(vm,source,global,entry,bindings,false);
+    vm.program.evalGlobal=true;
+    result:=evalScript(vm,source,global,entry,bindings,false);
+    vm.program.evalGlobal=false;
+    return result;
   }
   atomic:=atomics.index(label);
   if (atomic!=atomics.COUNT) {
@@ -13739,6 +13817,7 @@ impl Trace {
       try self.value(item(.String,vm.lengthKey));
     }
     if (vm.typedLengthGetter != 0) try self.value(item(.String,vm.typedLengthGetter & 0x7fffffffu32));
+    for (i: usize = 0; i < 7; i++) if (vm.patternNames[i] != 0) try self.value(item(.String,vm.patternNames[i]-1));
     try self.value(vm.home);
     try self.value(vm.completion);
     try self.value(vm.message);
