@@ -4,18 +4,18 @@ This package follows Silk's `lib/graphics/modules/ui_renderer` (renderer, instan
 
 ## Performance
 
-Both benchmarks draw the same two frames: the dense 1280 by 800 frame with 3,521 primitives, and the layered 2080 by 1440 frame with 50 isolated layers (151 primitives). Each number is the median over the timed frames, in milliseconds. `build` paints and finishes the scene on the CPU, `encode` packs, uploads and records the frame, and `frame` encodes, submits and waits for the GPU. Measured on 2026-12-17 in a 4-core cloud container on lavapipe (software Vulkan), pinned to one core with `taskset -c 3`, two runs each, while other builds ran on the remaining cores, so GPU frame times are noisier than CPU times.
+Both benchmarks draw the same two frames: the dense 1280 by 800 frame with 3,521 primitives, and the layered 2080 by 1440 frame with 50 isolated layers (151 primitives). Each number is the median over the timed frames, in milliseconds. `build` paints and finishes the scene on the CPU, `encode` packs, uploads and records the frame, and `frame` encodes, submits and waits for the GPU. Measured in a 4-core cloud container on lavapipe (software Vulkan).
 
 | Measure | Silk (speed) | Vel LLVM -O3 | Vel Direct -O3 |
 | --- | --- | --- | --- |
-| build | 3.11 to 3.17 | 2.10 to 2.17 | 5.40 to 5.47 |
-| encode | 0.32 to 0.33 | 0.37 to 0.39 | 0.47 to 0.49 |
-| frame | 130 to 249 | 118 to 236 | 118 to 120 |
-| layers-build | 0.102 to 0.104 | 0.081 to 0.083 | 0.138 to 0.154 |
-| layers-encode | 0.109 to 0.117 | 0.105 to 0.106 | 0.127 to 0.131 |
-| layers-frame | 162 to 352 | 171 to 178 | 171 to 175 |
+| build | 2.84 to 3.00 | 1.80 to 2.19 | 3.42 to 3.63 |
+| encode | 0.289 to 0.318 | 0.270 to 0.276 | 0.350 to 0.383 |
+| layers-build | 0.095 to 0.106 | 0.080 to 0.086 | 0.100 to 0.115 |
+| layers-encode | 0.108 to 0.112 | 0.104 to 0.109 | 0.121 to 0.128 |
 
-Three runs each, pinned to one CPU with taskset on a shared host, after the third pass (root bind groups kept across frames, pass state set only on change, local packing helpers). Frame times are GPU work on Lavapipe and swing by 2x between runs for both compilers, so they only show that neither side is consistently slower. Layered encoding is now level with or faster than Silk on LLVM and within about 15 percent on Direct. Dense encoding is about 1.15 to 1.2 times Silk on LLVM (was 1.3) and about 1.45 to 1.5 times on Direct (was 1.7 to 1.8). Building with `--cfg uirProfile` prints per-phase timings: on Direct the dense frame spends about 0.29 ms packing 3,521 instances and 0.14 ms recording 163 draws, most of it in Dawn calls, so the remaining Direct gap is mostly code generation in the packing loop. The Direct backend's slower `build` is scene construction in the shared graphics package, not this renderer.
+Three interleaved runs each on December 17, pinned to one CPU with `taskset -c 2` on a shared host (load about 0.2). GPU frame times are Lavapipe work that swings by 2x between runs for both compilers, so they are left out. Dense encoding is now level with or faster than Silk on LLVM (0.9 to 0.95 times) and about 1.2 times Silk on Direct (it was 1.15 to 1.2 times on LLVM and 1.45 to 1.5 times on Direct). Layered encoding is level with Silk on LLVM and within about 15 percent on Direct.
+
+The fourth pass changed packing. The dense fixture now adds its cards through the typed adders, as Silk's fixture does, so `Scene.finish` keeps Silk's per-kind lists, and the packing loop reads those compact records (`Scene.glyphs`, `quads`, `shadows`, `underlines`) instead of full `Primitive` records. It also writes each batch's records straight into the stream tails, one reservation and one command per batch, instead of zeroing a 56-word record and copying it. With `--cfg uirProfile` the pack phase of the dense frame went from 165 to 175 us to 86 to 93 us on LLVM and from 220 to 235 us to 145 to 175 us on Direct. Most of what remained was cache misses: the same pack takes about 30 us when repeated on a warm scene. A scene built only through `Scene.submit` keeps no per-kind lists and packs from the `Primitive` records with the same record writers; on that scene pack takes 155 to 160 us on LLVM and 245 to 250 us on Direct, about the same as before. The typed lists cost about 0.1 ms of `build` on LLVM, which is still well below Silk.
 
 Commands:
 
