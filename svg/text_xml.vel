@@ -8,6 +8,7 @@ import svg.style as style { Style, property, length }
 import svg.layer { find }
 import svg.path { Segment, parsePath, points, append, segment }
 import svg.shapes { transform, rectangle, ellipse }
+import svg.css_transform as pivots
 import svg.text as text { Layout, Span, Character, TextLength, OnPath, Offset, Region, Align }
 import css { Cascade, Element, Entry, Origin, Priority }
 import graphics.geometry as g
@@ -55,6 +56,11 @@ pub owned struct Text {
   trimEnd: bool,
   forced: bool,
   a: AllocRef,
+  // Use elements whose shadow trees contain the text, outermost first,
+  // and the shadow root of each, for font inheritance across hosts.
+  hosts: [32]usize,
+  roots: [32]usize,
+  hostCount: usize,
 }
 
 fn size(input: str, basis: f64, fallback: f64) -> f64 {
@@ -283,6 +289,32 @@ fn presentation(s: &mut Span, paint: &mut PaintSpan, faces: &[Font], aliases: &[
   }
 }
 
+// Replays the font properties of the elements on the path from start down
+// to target. The target itself is replayed only when inclusive.
+fn replayPath(doc: &Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases: &[Alias],
+    start: usize, target: usize, inclusive: bool, span: &mut Span, paint: &mut PaintSpan) -> bool {
+  chain: [64]Element = {};
+  level: usize = 0;
+  for (i: usize = 0; i <= target && i < tags.len; ) {
+    if (i != target && tags[i].end <= target) { i = tags[i].end; continue; }
+    if (level >= 64) return false;
+    chain[level] = { tags[i].name, get(tags[i].attrs,"id"), get(tags[i].attrs,"class"), "" };
+    level++;
+    if (i >= start && (i != target || inclusive)) {
+      entries: [128]Entry = {};
+      inherited := Cascade.make(&mut entries);
+      for (j: usize = 0; j < sheets.len; j++)
+        if (!inherited.sheet(sheets[j],chain[..level],Priority.make(Origin.Author))) return false;
+      if (!inherited.inlineStyle(get(tags[i].attrs,"style"))) return false;
+      presentation(span,paint,faces,aliases,&inherited,tags[i].attrs);
+    }
+    if (i == target) break;
+    i++;
+  }
+  return true;
+}
+
+
 fn appendText(doc: &mut Text, input: str, span: usize, path: Option<usize>, preserve: bool) -> Result<bool, AllocError> {
   i: usize = 0;
   raw := false;
@@ -344,7 +376,7 @@ fn position(attrs: str, key: str, chars: &mut [Character], basis: f64, em: f64, 
   }
 }
 
-fn pathGeometry(tags: &[Tag], id: str, out: &mut Vec<Segment>) -> g.Transform {
+fn pathGeometry(tags: &[Tag], id: str, viewport: g.Point, out: &mut Vec<Segment>) -> g.Transform {
   for (i: usize = 1; i < tags.len; i++) {
     tag := tags[i];
     attrs := tag.attrs;
@@ -360,7 +392,12 @@ fn pathGeometry(tags: &[Tag], id: str, out: &mut Vec<Segment>) -> g.Transform {
     } else if (eq(tag.name,"polygon") || eq(tag.name,"polyline")) {
       _ := points(get(attrs,"points"),eq(tag.name,"polygon"),out);
     }
-    return match transform(get(attrs,"transform")) { .Some(t) => t, .None => g.identity() };
+    own := match transform(get(attrs,"transform")) { .Some(t) => t, .None => { return g.identity(); } };
+    // The referenced geometry keeps its transform-origin pivot.
+    if let .Some(p) = pivots.origin(get(attrs,"transform-origin"),viewport.x,viewport.y) {
+      return g.multiply(g.translate(p.x,p.y),g.multiply(own,g.translate(-p.x,-p.y)));
+    }
+    return own;
   }
   return g.identity();
 }
@@ -409,7 +446,7 @@ fn region(doc: &mut Text, tags: &[Tag], value: str, hole: bool, radius: f64) -> 
     } else if (eq(kind,"url")) {
       id := style.fragment(data);
       if (id.len == 0) continue;
-      t = pathGeometry(tags,id,&mut shape);
+      t = pathGeometry(tags,id,doc.viewport,&mut shape);
       if (hole) {
         for (i: usize = 1; i < tags.len; i++) {
           attrs := tags[i].attrs;
@@ -461,7 +498,15 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
     paint.decorations = 0;
   }
   entries: [128]Entry = {};
-  if (id == 0 && depth != 0) {
+  if (id == 0 && doc.hostCount > 0) {
+    // Inside use shadow trees, inherit along the document path of the
+    // outermost host, then through each shadow root down to its next host.
+    for (k: usize = 0; k <= doc.hostCount; k++) {
+      start := k == 0 ? 0 : doc.roots[k-1];
+      target := k < doc.hostCount ? doc.hosts[k] : index;
+      if (!replayPath(doc,tags,sheets,faces,aliases,start,target,k < doc.hostCount,&mut span,&mut paint)) return .Err(.Overflow);
+    }
+  } else if (id == 0 && depth != 0) {
     // Replay only containing groups, skipping siblings in constant time.
     level: usize = 0;
     for (i: usize = 0; i < index && level < depth; ) {
@@ -506,7 +551,7 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
       href := get(attrs,"href");
       if (href.len == 0) href = get(attrs,"xlink:href");
       if (href.len > 1 && href[0] == 35) {
-        t = pathGeometry(tags,href[1..],&mut path);
+        t = pathGeometry(tags,href[1..],doc.viewport,&mut path);
         target := find(tags,"path",href[1..]);
         if (target > 0) calibrated = length(get(tags[target].attrs,"pathLength"),1.0,-1.0);
       }
@@ -564,9 +609,25 @@ fn collect(doc: &mut Text, tags: &[Tag], sheets: &[str], faces: &[Font], aliases
 impl Text {
   pub fn make(a: AllocRef, tags: &[Tag], sheets: &[str], faces: &[Font], aliases: &[Alias], index: usize,
       ancestry: &mut [Element], depth: usize, computed: Style, viewport: g.Point) -> Result<Self, AllocError> {
+    none: [1]usize = {};
+    return Self.makeHosted(a,tags,sheets,faces,aliases,index,ancestry,depth,computed,viewport,none[..0],none[..0]);
+  }
+
+  // Like make, for text inside use shadow trees: hosts are the use
+  // elements, outermost first, and roots the shadow root of each.
+  pub fn makeHosted(a: AllocRef, tags: &[Tag], sheets: &[str], faces: &[Font], aliases: &[Alias], index: usize,
+      ancestry: &mut [Element], depth: usize, computed: Style, viewport: g.Point,
+      hosts: &[usize], roots: &[usize]) -> Result<Self, AllocError> {
     doc: Self = { .spans = Vec<Span>.new(a), .paint = Vec<PaintSpan>.new(a), .chars = Vec<Character>.new(a),
       .lengths = Vec<TextLength>.new(a), .paths = Vec<OnPath>.new(a), .areas = Vec<Region>.new(a),
       .exclusions = Vec<Region>.new(a), .a = a, .viewport = viewport };
+    if (hosts.len > 32 || roots.len != hosts.len) return .Err(.Overflow);
+    for (k: usize = 0; k < hosts.len; k++) {
+      if (hosts[k] >= tags.len || roots[k] >= tags.len) return .Err(.Overflow);
+      doc.hosts[k] = hosts[k];
+      doc.roots[k] = roots[k];
+    }
+    doc.hostCount = hosts.len;
     try collect(&mut doc,tags,sheets,faces,aliases,index,ancestry,depth,0,.None,computed,false);
     if (doc.trimEnd) { _ := doc.chars.pop(); }
     for (i: usize = 0; i < doc.paint.len(); i++) {
