@@ -78,15 +78,12 @@ async function run() {
     assert.ok(near(first.corner, [0xf9, 0xfa, 0xfb]), `background ${first.corner}`);
     assert.ok(near(first.button, [0x25, 0x63, 0xeb]), `blue button ${first.button}`);
     assert.ok(first.light > 100, 'the label is drawn');
-    // Keep a capture armed so a frame presented between two requests is not
-    // lost: the app only presents when something changes.
+    // Read back every frame from now on: the app only presents when
+    // something changes, and a one-shot capture re-armed after each readback
+    // missed frames presented while a readback was still mapping.
     await page.evaluate(() => {
-      const arm = () => {
-        window.app.next = window.app.running.presenter.nextFrame(1)
-          .then(frame => { window.app.latest = frame; arm(); return frame; });
-      };
       window.app.latest = null;
-      arm();
+      window.app.running.presenter.watch(1, frame => { window.app.latest = frame; });
     });
     const box = await page.locator('canvas').boundingBox();
     assert.equal(Math.round(box.width), 400);

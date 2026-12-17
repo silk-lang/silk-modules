@@ -140,6 +140,7 @@ class Presenter {
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.presented = 0;
     this.captures = new Map();
+    this.watchers = new Map();
   }
 
   surface(window, width, height) {
@@ -192,11 +193,12 @@ class Presenter {
     pass.setBindGroup(0, surface.group);
     pass.draw(3);
     pass.end();
-    const capture = this.captures.get(window);
+    const once = this.captures.get(window);
+    const capture = once ?? this.watchers.get(window);
     let buffer;
     let read;
     if (capture) {
-      this.captures.delete(window);
+      if (once) this.captures.delete(window);
       const bytesPerRow = Math.ceil(target.width * 4 / 256) * 256;
       buffer = this.device.createBuffer({ size: bytesPerRow * target.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       encoder.copyTextureToBuffer({ texture: target }, { buffer, bytesPerRow }, [target.width, target.height]);
@@ -229,7 +231,18 @@ class Presenter {
     return new Promise(resolve => this.captures.set(window, resolve));
   }
 
+  /**
+   * Hands every frame `window` presents from now on to `seen`, as nextFrame
+   * does for one. Readbacks finish in the order frames were presented, so the
+   * last call holds the newest frame. `null` stops watching.
+   */
+  watch(window, seen) {
+    if (seen) this.watchers.set(window, seen);
+    else this.watchers.delete(window);
+  }
+
   forget(window) {
+    this.watchers.delete(window);
     this.surfaces.get(window)?.texture?.destroy();
     this.surfaces.delete(window);
   }
