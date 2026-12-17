@@ -68,6 +68,9 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `@cold` | `[[gnu::cold]]` (the translator writes it) |
 | `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
 
+A slice header line `// pub import m { A, B }` is a re-export: write it as `pub import m { A, B }`
+and drop `A` and `B` from the plain import of `m`, or V0008 reports a duplicate binding.
+
 `import inline_text as TextFlow` with calls `TextFlow.length(..)` stays as it is: Vel has module
 aliases. With `--upstream` the translator copies the alias import into the slice.
 
@@ -301,7 +304,15 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 - A public generic that calls a private method of another type of its module (`ScopeState.make()`)
   compiles alone, and V0029 does not flag it, but its instantiation fails with V0014 "imported
   type cannot be used as a value expression" at the caller (`generic_private_method`). Make the
-  method `pub`.
+  method `pub`. The same holds for private methods of the generic's own type and for
+  private free functions it calls: the instantiation then fails with C0070 "use of undeclared
+  identifier" and C0110 at `<module>:1:1` of the instantiating module (LayoutPass.reuseKept,
+  frameSelectionIndex). Make every private function that a public generic reaches `pub`.
+- A value whose type carries a lifetime parameter, popped or returned from a `&mut` method,
+  keeps the receiver borrowed while it lives: `last := list.pop(); list.length()` is V0071
+  when the element type is `PreparedInline<'source>` (`pop_keeps_lifetime_receiver_borrowed`).
+  For Silk's pop then `Intrinsic.replace(&mut list.asMutSlice()[i], last)` use
+  `list.popReplace(i)` (list.vel), which does both.
 - Inside a generic function, a literal of a generic struct needs its type arguments:
   `BoxTree<'a, S> { .. }`. Without them the instantiation fails with errors that name no line
   of the module (V0017, V0024, V0084, C0067 at the caller) (`generic_struct_literal_infer`).
