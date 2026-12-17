@@ -54,6 +54,8 @@ pub const WITH_PUT: i32 = 8;
 // Simple assignment resolves its reference before the right side: RESOLVE
 // pushes the binding object only, never reading the property.
 pub const WITH_RESOLVE: i32 = 9;
+// A Unary operator: ToPropertyKey of an object, before later evaluation.
+pub const UNARY_PROPERTY_KEY: i32 = 75;
 
 pub struct Instruction {
   pub op: Op,
@@ -335,6 +337,9 @@ struct Builder<'a> {
   // In sloppy direct eval code: the eval table entry of the calling
   // function's var object. Top-level vars and functions live there.
   evalVars: u32,
+  // In direct eval code: how many with objects around the call site the
+  // eval table lists (WITH_ENTRY rows, innermost first).
+  outerWiths: u32,
 }
 
 // Eval table entries with these keys hold the calling function's new.target
@@ -345,6 +350,9 @@ const EVAL_VARS_ENTRY: u32 = 0xfffffff1u32;
 pub const PRIVATE_ENTRY: u32 = 0xfffffff2u32;
 // The calling function's arguments object, kept in its hidden slot.
 const ARGUMENTS_ENTRY: u32 = 0xfffffff3u32;
+// A with object around a direct eval call: slot, hops. A name row's hops
+// value carries in .id how many of these rows lie inside its scope.
+const WITH_ENTRY: u32 = 0xfffffff4u32;
 // Marks the slot of a function expression's own name in an eval table.
 const FUNCTION_NAME_ENTRY: u32 = 1;
 
@@ -445,7 +453,7 @@ impl Builder {
 
   fn withProbes(self: &mut Self, id: u32, kind: i32, delta: i32) -> Result<u32, AllocError> {
     ends := NO_NODE;
-    if (self.scopes.withs == 0 && self.evalVars == NO_NODE) return .Ok(ends);
+    if (!self.probing()) return .Ok(ends);
     sites := self.scopes.sites();
     idx := sites[id].binding;
     if (self.evalHoisted(idx)) idx = NO_NODE;
@@ -477,6 +485,28 @@ impl Builder {
       if (up == owner) break;
       cursor = up;
     }
+    if (self.outerWiths != 0 && idx == NO_NODE) {
+      // Then the with objects around the eval call inside the name's scope.
+      if (atom == NO_NODE) { detail := self.tree[id].detail; atom = try self.name(detail); }
+      pool := self.bc.values.asSlice();
+      end := @cast<u32>(pool[self.outer].number);
+      limit := self.outerWiths;
+      for (j := self.outer+1; j < end; j += 3) {
+        if (pool[j].tag == .String && pool[j].id == atom) { limit = pool[j+2].id; break; }
+      }
+      seen: u32 = 0;
+      for (j := self.outer+1; j < end && seen < limit; j += 3) {
+        row := self.bc.values.asSlice()[j];
+        if (row.tag != .Undefined || row.id != WITH_ENTRY) continue;
+        seen++;
+        slot := @cast<u32>(self.bc.values.asSlice()[j+1].number);
+        hops := @cast<u32>(self.bc.values.asSlice()[j+2].number) + try outerDepth(self);
+        try self.write(.Load, 0, slot, hops);
+        probe := try self.write(.With, kind*8 + delta + 2, atom, 0);
+        ends = try self.write(.Jump, 0, ends, 0);
+        self.bc.instructions.asMutSlice()[probe].y = self.pc();
+      }
+    }
     if (self.evalVars != NO_NODE && idx == NO_NODE) {
       // Then the var object of the function that called eval.
       if (atom == NO_NODE) { detail := self.tree[id].detail; atom = try self.name(detail); }
@@ -491,8 +521,12 @@ impl Builder {
     return .Ok(ends);
   }
 
+  fn probing(self: &Self) -> bool {
+    return self.scopes.withs != 0 || self.evalVars != NO_NODE || self.outerWiths != 0;
+  }
+
   fn variable(self: &mut Self, id: u32, op: Op, mode: i32) -> Result<u32, AllocError> {
-    if (self.scopes.withs == 0 && self.evalVars == NO_NODE) return self.direct(id, op, mode);
+    if (!self.probing()) return self.direct(id, op, mode);
     kind: i32 = op == .Load ? WITH_LOAD : op == .Update ? WITH_UPDATE :
       (op == .Store && mode == 0) ? WITH_STORE : WITH_ASSIGN;
     ends := try self.withProbes(id, kind, op == .Update ? mode : 0);
@@ -1014,14 +1048,14 @@ fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
   }
   jump := NO_NODE;
   withRef := false;
-  if (op == 61 && !field && (e.scopes.withs != 0 || e.evalVars != NO_NODE)) {
+  if (op == 61 && !field && e.probing()) {
     ends := try e.withProbes(id, WITH_RESOLVE, 0);
     withRef = ends != NO_NODE;
     if (withRef) { try e.constant(undefined()); e.patchAll(ends); }
   }
   if (op != 61) {
     if (field) try e.write(.GetRef,parent ? 4 : 0,keyId,0);
-    else if (e.scopes.withs != 0 && (op < tok.TOK_LAND_ASSIGN || op > tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN)) {
+    else if ((e.scopes.withs != 0 || e.outerWiths != 0) && (op < tok.TOK_LAND_ASSIGN || op > tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN)) {
       ends := try e.withProbes(id, WITH_REF, 0);
       withRef = ends != NO_NODE;
       if (withRef) try e.constant(undefined());
@@ -1112,6 +1146,19 @@ fn taggedArguments(e: &mut Builder,template: u32) -> Result<u32,AllocError> {
 // Direct eval needs only the bindings visible at the call site. Store their
 // resolved slots in the ordinary constant pool. The strings and numbers
 // travel with a packed image without serializing any caller pointers.
+// With statements between a node and an enclosing scope.
+fn withsInside(e: &Builder,id: u32,stop: u32) -> u32 {
+  count: u32=0;
+  cursor:=id;
+  while (cursor!=stop) {
+    up:=e.scopes.sites()[cursor].parent;
+    if (up==NO_NODE) break;
+    if (e.tree[up].kind==Kind.With && e.tree[up].firstChild!=cursor) count++;
+    cursor=up;
+  }
+  return count;
+}
+
 fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
   offset:=@cast<u32>(e.bc.values.len());
   try e.bc.values.push(number(0));
@@ -1155,6 +1202,25 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
     }
   }
   scope:=e.scopes.sites()[callee].scope;
+  // With objects around the call, innermost first.
+  {
+    cursor:=callee;
+    while (true) {
+      up:=e.scopes.sites()[cursor].parent;
+      if (up==NO_NODE) break;
+      if (e.tree[up].kind==Kind.With && e.tree[up].firstChild!=cursor) {
+        pc:=try e.direct(up,.Load,0);
+        load:=e.bc.instructions.asSlice()[pc];
+        e.bc.instructions.truncate(pc);
+        if (load.op==.Load) {
+          try e.bc.values.push(item(.Undefined,WITH_ENTRY));
+          try e.bc.values.push(number(@cast<f64>(load.x)));
+          try e.bc.values.push(number(@cast<f64>(load.y)));
+        }
+      }
+      cursor=up;
+    }
+  }
   names:=e.scopes.bindings();
   for (i: usize=0;i<names.len;i++) {
     binding:=names[i];
@@ -1174,7 +1240,9 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
           (e.tree[binding.frame].flags & ast.DECLARATION)==0 && e.tree[binding.frame].firstChild==binding.declaration)
         slotValue.id=FUNCTION_NAME_ENTRY;
       try e.bc.values.push(slotValue);
-      try e.bc.values.push(number(@cast<f64>(load.y)));
+      hopsValue:=number(@cast<f64>(load.y));
+      hopsValue.id=withsInside(e,callee,binding.scope);
+      try e.bc.values.push(hopsValue);
     }
   }
   // Private names of the classes around the call, innermost first.
@@ -1254,6 +1322,13 @@ fn outerDepth(e: &Builder) -> Result<u32,AllocError> {
   return .Ok(hops);
 }
 
+fn groupedMember(e: &Builder, id: u32) -> u32 {
+  target := id;
+  while (e.tree[target].kind == Kind.Group) target = e.tree[target].firstChild;
+  if (e.tree[target].kind != Kind.Member || e.tree[e.tree[target].firstChild].kind == Kind.Super) return NO_NODE;
+  return target;
+}
+
 fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   callee := n.firstChild;
   args := e.next(callee);
@@ -1264,6 +1339,25 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     name := try memberKey(e, callee);
     parent := e.tree[e.tree[callee].firstChild].kind == Kind.Super;
     try e.write(.Method,parent ? 1 : 0,name,0);
+  } else if (n.kind != Kind.New && e.tree[callee].kind == Kind.Group && groupedMember(e,callee) != NO_NODE) {
+    // (a?.b)() keeps the reference: the parentheses end the chain, but
+    // the call still receives a as this.
+    target := groupedMember(e,callee);
+    prior := e.guards;
+    e.guards = NO_NODE;
+    name := try memberKey(e, target);
+    try e.write(.Method,0,name,0);
+    if (e.guards != NO_NODE) {
+      skip := try e.write(.Jump,0,NO_NODE,0);
+      while (e.guards != NO_NODE) {
+        at := e.guards;
+        e.guards = e.bc.instructions.asSlice()[at].x;
+        e.patch(at);
+      }
+      try e.simple(.Undefined);
+      e.patch(skip);
+    }
+    e.guards = prior;
   } else {
     bare = true;
     target := callee;
@@ -1271,7 +1365,7 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     // A direct eval call stays direct; eval's var object is not probed for it.
     evalCallee := n.kind == Kind.Call && e.tree[target].kind == Kind.Identifier &&
       e.scopes.sites()[target].binding == NO_NODE && eq(e.parser.lexer.atomName(e.tree[target].detail),"eval");
-    if (e.scopes.withs != 0 && n.kind != Kind.New && e.tree[target].kind == Kind.Identifier && !evalCallee) {
+    if ((e.scopes.withs != 0 || e.outerWiths != 0) && n.kind != Kind.New && e.tree[target].kind == Kind.Identifier && !evalCallee) {
       // A function found on a with object receives that object as this.
       first := e.pc();
       try e.simple(.Undefined);
@@ -1368,7 +1462,7 @@ fn declaration(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     init := e.next(name);
     // var x = v inside with (or beside sloppy eval) resolves x first.
     if (init != NO_NODE && n.op == tok.TOK_VAR && e.tree[name].kind == Kind.Identifier &&
-        (e.scopes.withs != 0 || e.evalVars != NO_NODE)) {
+        e.probing()) {
       ends := try e.withProbes(name, WITH_RESOLVE, 0);
       if (ends != NO_NODE) {
         try e.constant(undefined());
@@ -1768,6 +1862,8 @@ fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
         }
       }
       keyKind := e.tree[prop.firstChild].kind;
+      // A computed key is converted before its value is evaluated.
+      if (keyKind == Kind.Computed && prop.kind != Kind.Spread) try e.write(.Unary, UNARY_PROPERTY_KEY, 0, 0);
       runtimeKey := keyKind == Kind.Computed || (keyKind == Kind.Literal &&
         e.parser.literals()[e.tree[prop.firstChild].detail].kind != tok.TOK_STRING);
       if (prop.kind == Kind.Method) {
@@ -2969,7 +3065,12 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
     slots.asMutSlice()[j] = slot;
     bc.routines.asMutSlice()[index].slots++;
   }
-  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE, NO_NODE, false, detailed, outer, NO_NODE, NO_NODE };
+  emitter: Builder = { bc, parser, &info, functions.asSlice(), slots.asSlice(), tree, 0, 0, NO_NODE, NO_NODE, 0, 0, moduleId, debugId, NO_NODE, NO_NODE, false, detailed, outer, NO_NODE, NO_NODE, 0 };
+  if (outer!=NO_NODE) {
+    pool:=emitter.bc.values.asSlice();
+    end:=@cast<u32>(pool[outer].number);
+    for (j:=outer+1;j<end;j+=3) if (pool[j].tag==.Undefined && pool[j].id==WITH_ENTRY) emitter.outerWiths++;
+  }
   if (outer!=NO_NODE && !parser.lexer.context.strict && (tree[tree.len-1].flags & ast.STRICT)==0) {
     pool:=emitter.bc.values.asSlice();
     end:=@cast<u32>(pool[outer].number);
