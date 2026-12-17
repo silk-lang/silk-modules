@@ -224,6 +224,9 @@ export class JsHost {
         this.ctx.font = size + 'px sans-serif';
         return this.ctx.measureText(record.text).width;
       },
+      // Canvas paint draws one line, so text keeps its unwrapped size.
+      silkui_min_content: (slot, size) => this.imports.silkui_measure(slot, size),
+      silkui_lines: () => 1,
       silkui_style: (slot, state, ptr, len) => {
         const record = this.records.get(slot);
         if (record) record.rules[state] = declarations(read(ptr, len));
