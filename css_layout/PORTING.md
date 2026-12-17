@@ -440,3 +440,15 @@ compiler repros in `/home/user/port/compiler-perf`.
   `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
   callee's `Result` in place for `return f(..)` (`try_result_copies`).
   `perf_tools/ok_try.py --write <m>.vel` rewrites the form.
+- Build an optimized executable with `-flto=full` (`vel build --target <exe> --backend=llvm -O2
+  -flto=full`). Without LTO Vel compiles each module to its own unit and never inlines a call
+  into another module (`cross_module_inlining`): the generic engine is instantiated in the
+  caller's unit, and nearly every helper it calls lives elsewhere. On the 823 benchmark
+  fixtures that is most of the gap to Silk's release build (Silk inlines across files):
+  llvm -O2 is about 1.65x Silk's compute time, llvm -O2 -flto=full about 1.05-1.15x. The direct
+  backend has no LTO.
+- What remains under LTO is in the backend's code for aggregates: every temporary keeps its
+  own stack slot (no `llvm.lifetime` markers, `stack_slot_reuse`), so the recursive layout
+  functions have frames 2-3.5x Silk's, and `x := try f(..)` copies the payload twice
+  (`try_result_copies`). Rewriting those sites by hand (out parameters, matching on a
+  `Result` in place) would move the port away from upstream for a few percent; it is not done.
