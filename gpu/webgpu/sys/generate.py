@@ -63,12 +63,12 @@ for name in records:
 for i, (name, members) in enumerate(ordered.items()):
     v.append(f"\npub struct {name} {{")
     checks.append(f"  x{i}: {name} = {{}};")
-    checks.append(f"  if (sizeof({name}) != layout[{len(layout)}]) return false;")
+    checks.append(f"  if (Type.sizeOf<{name}>() != layout[{len(layout)}]) return false;")
     layout.append(f"sizeof({name})")
     for member in members:
         f = member["name"]
         v.append(f'  pub {field(f)}: {vel(member["type"])},')
-        checks.append(f"  if ((usize)(*const void)&x{i}.{field(f)} - (usize)(*const void)&x{i} != layout[{len(layout)}]) return false;")
+        checks.append(f"  if (@cast<usize>(@cast<*const void>(&x{i}.{field(f)})) - @cast<usize>(@cast<*const void>(&x{i})) != layout[{len(layout)}]) return false;")
         layout.append(f"offsetof({name}, {f})")
     v.append("}")
 probe.append("\nconst size_t* velWebgpuLayout(size_t count) {\n  static const size_t layout[] = {")
@@ -88,10 +88,10 @@ assert defaults.keys() == records.keys()
 special = {}
 for key, typ, val in re.findall(r"^pub const (WGPU_\w+): (\w+) = (\S+)$", source, re.M):
     if val == "f32.NAN":
-        special[key] = "f32FromBits(0x7fc00000U)"
+        special[key] = "f32FromBits(0x7fc00000u32)"
     elif val == typ+".MAX":
         special[key] = key
-        v.append(f"pub const {key}: {typ} = ~({typ})0;")
+        v.append(f"pub const {key}: {typ} = ~0{typ};")
     elif typ == "WGPUBool":
         v.append(f"pub const {key}: u32 = {val};")
         special[key] = key
@@ -173,7 +173,7 @@ for f in schema["functions"]:
     host.append(f"  fn host_{name}({named}) -> {vel(result)} {{ {body} }}")
     hostLoad.append(f"    api.{name} = host_{name};")
     v.append(f"  pub {name}: {ty},")
-    load.append(f'  api.{name} = match symbol(lib, "{symbol}\\0") {{\n    .Some(p) => unsafe {{ ({ty})p }}, .None => {{ return false; }}\n  }};')
+    load.append(f'  api.{name} = match symbol(lib, "{symbol}\\0") {{\n    .Some(p) => unsafe {{ @cast<{ty}>(p) }}, .None => {{ return false; }}\n  }};')
 v.append("""}
 
 static if (Target.os != TargetOs.Freestanding) {
@@ -188,7 +188,7 @@ v.append("""  return true;
 
 pub fn compatible(lib: &DynamicLib) -> bool {
   fetch := match symbol(lib, "velWebgpuLayout\\0") {
-    .Some(p) => unsafe { (*fn(usize) -> *const usize)p }, .None => { return false; }
+    .Some(p) => unsafe { @cast<*fn(usize) -> *const usize>(p) }, .None => { return false; }
   };
   unsafe {
     layout := fetch(LAYOUT_WORDS);
