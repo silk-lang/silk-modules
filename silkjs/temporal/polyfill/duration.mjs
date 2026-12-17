@@ -42,6 +42,7 @@ import {
 } from './slots.mjs';
 import { TimeDuration } from './timeduration.mjs';
 import bigInt from '../shims/big-integer.mjs';
+import { installNative, temporalSlots } from '../native.mjs';
 
 export class Duration {
   constructor(
@@ -56,6 +57,13 @@ export class Duration {
     microseconds = 0,
     nanoseconds = 0
   ) {
+    // Integral Numbers that form a valid duration go straight into native
+    // slots.
+    if (
+      temporalSlots('duration', this, years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds)
+    ) {
+      return;
+    }
     // Integral Numbers need no conversion beyond -0 to +0.
     if (
       typeof years === 'number' && years % 1 === 0 && typeof months === 'number' && months % 1 === 0 &&
@@ -470,3 +478,13 @@ export class Duration {
 }
 
 MakeIntrinsicClass(Duration, 'Temporal.Duration');
+installNative(
+  Duration.prototype,
+  {
+    years: 900, months: 901, weeks: 902, days: 903, hours: 904, minutes: 905, seconds: 906, milliseconds: 907,
+    microseconds: 908, nanoseconds: 909, sign: 910, blank: 911, with: 912, negated: 913, abs: 914, add: 915,
+    subtract: 916, round: 917, total: 918, toString: 919, toJSON: 920
+  },
+  Duration.prototype
+);
+installNative(Duration, { from: 990, compare: 991 }, Duration.prototype);

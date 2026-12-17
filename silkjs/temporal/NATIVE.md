@@ -119,6 +119,17 @@ every class exists, with that type's prototype as capture 1.
   `equals`, `until`/`since` without rounding, `toPlainDate`, `compare`, `from`.
 - PlainMonthDay: every getter, `toString`, `toJSON`, `with` (without `year`),
   `equals`, `toPlainDate`, `from` (bags without `year`).
+- Duration (ids 900-999, `runtime.vel` end of file, pure helpers in
+  `silkjs/temporal_duration.vel`): the constructor (hook op `duration`), every
+  getter, `sign`, `blank`, `with`, `negated`, `abs`, `add`, `subtract`, `round`,
+  `total`, `toString`, `toJSON`, `from` and `compare`, with options and
+  `relativeTo` given as a PlainDate, an ISO PlainDateTime or a plain date/time
+  string without offset or zone. ZonedDateTime `relativeTo`, minute precision
+  and non-ISO calendars fall back to the polyfill. Time durations use i128
+  nanoseconds; `total` divides with correct rounding like QuickJS.
+  The polyfill's `TruncatingDivModByPowerOf10` mis-splits values such as
+  `1e24`, so it rejects some valid durations; the native path accepts them
+  (spec and the original engine agree). Keep that in mind when diffing.
 - Arguments: Temporal objects, plain ISO strings without offset, `Z`, time
   zone or annotations, and property bags that `temporalCleanRead` accepts.
   ISO calendar only. Everything else falls back to the polyfill.
