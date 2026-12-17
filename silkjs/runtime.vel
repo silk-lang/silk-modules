@@ -329,6 +329,8 @@ pub owned struct VM {
   frames: Vec<Frame>,
   shadows: Vec<Shadow>,
   stack: Vec<Value>,
+  // A substitute first argument for a Temporal fallback (see temporalHost).
+  temporalArgument: Value,
   handlers: Vec<Handler>,
   resources: Vec<Resource>,
   locals: Vec<Value>,
@@ -562,6 +564,19 @@ fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
 fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
 fn temporalEpoch(vm: &VM, v: Value, out: &mut [2]i64) -> bool;
 fn temporalSlot(vm: &VM, object: Value, id: Value) -> Value;
+fn temporalHost(vm: &mut VM, frame: &NativeFrame) -> Result<NativeResult, AllocError>;
+fn temporalTrunc(x: f64) -> f64;
+fn temporalAbs(x: f64) -> f64;
+fn temporalAttach(vm: &mut VM, object: Value) -> Result<bool, AllocError>;
+fn temporalPut(vm: &mut VM, object: Value, id: u32, value: Value);
+fn temporalNewDate(vm: &mut VM, proto: Value, y: i64, m: i64, d: i64, calendar: Value) -> Result<Value, AllocError>;
+fn temporalDurationFields(vm: &mut VM, value: Value, out: &mut [10]f64) -> Result<i32, AllocError>;
+fn temporalHas(vm: &VM, object: Value, mask: u32) -> bool;
+fn temporalGet(vm: &VM, object: Value, id: u32) -> Value;
+fn temporalInt(vm: &VM, record: Value, key: str) -> i64;
+fn temporalMethod(vm: &mut VM, frame: &NativeFrame) -> Result<Option<Value>, AllocError>;
+fn temporalPlainDate(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError>;
+fn temporalDate(out: &mut ByteBuf, y: i64, m: i64, d: i64) -> Result<bool, AllocError>;
 fn temporalDigits(out: &mut ByteBuf, n: i64, width: i64) -> Result<bool, AllocError>;
 impl VM {
   // Embedders can replay deterministic streams. Otherwise Math.random
@@ -583,7 +598,7 @@ impl VM {
       .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
+      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .templates = Vec<Value>.new(a),
       .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
@@ -16894,19 +16909,28 @@ fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
     values[0] = number(@cast<f64>(@cast<u32>(values[0].number) | (1u32 << @cast<u32>(id))));
     return .Ok(undefined());
   }
+  if (eq(op,"native")) {
+    // A host function for method id first that falls back to second, the
+    // polyfill's function, whenever the native path declines.
+    if (first.tag != .Number || second.tag != .Function) return .Ok(undefined());
+    nameKey := try vm.string("name");
+    nameValue := try vm.getProperty(second, nameKey, second);
+    lengthKey := try vm.string("length");
+    lengthValue := try vm.getProperty(second, lengthKey, second);
+    name := ByteBuf.new(vm.a);
+    if (nameValue.tag == .String) try name.pushStr(vm.asText(nameValue));
+    length: i32 = lengthValue.tag == .Number ? @cast<i32>(lengthValue.number) : 0;
+    captures: [2]Value = { second, vm.arg(args,argc,3) };
+    spec: NativeSpec = { .callback = temporalHost, .protocol = .GenericMagic, .length = length, .magic = @cast<i32>(first.number) };
+    return vm.makeNative(name.asStr(), spec, captures[..]);
+  }
   if (eq(op,"create")) {
     if (first.tag != .Object) return .Ok(boolean(false));
     {
       obj := &vm.objects.asSlice()[first.id];
       if (obj.kind != 0 || obj.proxy.tag != .Undefined || obj.classBody.tag != .Undefined) return .Ok(boolean(false));
     }
-    record := try vm.make(.Array);
-    try vm.add(record, number(0.0));
-    for (i: usize = 1; i < TEMPORAL_SLOTS; i++) try vm.add(record, undefined());
-    obj := &mut vm.objects.asMutSlice()[first.id];
-    obj.kind = TEMPORAL_KIND;
-    obj.uncloneable = true;
-    obj.classBody = link(record);
+    try temporalAttach(vm, first);
     return .Ok(boolean(true));
   }
   if (eq(op,"find")) {
@@ -17073,6 +17097,220 @@ fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
 
 // Split BigInt nanoseconds into floor seconds and nanoseconds 0..1e9-1.
 // Only magnitudes below 2^96 are handled, which covers every Temporal value.
+// Native Temporal methods. Each id names one polyfill method that the
+// prelude replaced with a host function; temporalMethod returns .None to
+// run the polyfill's own function instead. Ids by type:
+//   100-199 PlainDate
+// Slot ids follow silkjs/temporal/polyfill/slots.mjs.
+const TSLOT_EPOCH: u32 = 1;
+const TSLOT_ISO_DATE: u32 = 2;
+const TSLOT_ISO_DATE_TIME: u32 = 3;
+const TSLOT_TIME: u32 = 4;
+const TSLOT_CALENDAR: u32 = 5;
+const TSLOT_DATE_BRAND: u32 = 6;
+
+// A native method that already read its first argument declines with
+// TEMPORAL_REPLACED and leaves a substitute value, such as a plain record of
+// the values it read, in vm.temporalArgument for the polyfill to use instead.
+fn temporalHost(vm: &mut VM, frame: &NativeFrame) -> Result<NativeResult, AllocError> {
+  vm.temporalArgument = item(.Hole, 0);
+  match try temporalMethod(vm, frame) {
+    .Some(v) => { return .Ok({ .value = v }); },
+    .None => {},
+  }
+  if (vm.fault != .None) return .Ok({ .value = undefined() });
+  original := vm.capture(frame.callee, 0);
+  args := Vec<Value>.new(vm.a);
+  for (i: usize = 0; i < frame.count; i++) try args.push(vm.nativeArgument(frame, i));
+  if (vm.temporalArgument.tag != .Hole) {
+    if (args.len() == 0) try args.push(vm.temporalArgument);
+    else args.asMutSlice()[0] = vm.temporalArgument;
+    vm.temporalArgument = item(.Hole, 0);
+  }
+  result := try vm.call(original, frame.receiver, args.asSlice());
+  return .Ok({ .value = result });
+}
+
+fn temporalTrunc(x: f64) -> f64 {
+  if (!(x > -9e18 && x < 9e18)) return x;
+  return @cast<f64>(@cast<i64>(x));
+}
+fn temporalAbs(x: f64) -> f64 { return x < 0.0 ? -x : x; }
+
+fn temporalAttach(vm: &mut VM, object: Value) -> Result<bool, AllocError> {
+  record := try vm.make(.Array);
+  try vm.add(record, number(0.0));
+  for (i: usize = 1; i < TEMPORAL_SLOTS; i++) try vm.add(record, undefined());
+  obj := &mut vm.objects.asMutSlice()[object.id];
+  obj.kind = TEMPORAL_KIND;
+  obj.uncloneable = true;
+  obj.classBody = link(record);
+  return .Ok(true);
+}
+
+fn temporalPut(vm: &mut VM, object: Value, id: u32, value: Value) {
+  record := vm.objects.asSlice()[object.id].classBody.value();
+  values := vm.listMut(record.id).asMutSlice();
+  values[@cast<usize>(id)] = value;
+  values[0] = number(@cast<f64>(@cast<u32>(values[0].number) | (1u32 << id)));
+}
+
+// A new PlainDate with prototype proto (%Temporal.PlainDate.prototype%).
+fn temporalNewDate(vm: &mut VM, proto: Value, y: i64, m: i64, d: i64, calendar: Value) -> Result<Value, AllocError> {
+  result := try vm.object(0);
+  _ := try vm.setPrototype(result, proto, false);
+  try temporalAttach(vm, result);
+  iso := try vm.object(3);
+  try vm.setField(iso, "year", number(@cast<f64>(y)));
+  try vm.setField(iso, "month", number(@cast<f64>(m)));
+  try vm.setField(iso, "day", number(@cast<f64>(d)));
+  temporalPut(vm, result, TSLOT_ISO_DATE, iso);
+  temporalPut(vm, result, TSLOT_CALENDAR, calendar);
+  temporalPut(vm, result, TSLOT_DATE_BRAND, boolean(true));
+  return .Ok(result);
+}
+
+// Duration fields of value in slot order (years ... nanoseconds). Returns
+// 0 when value is a Temporal.Duration, 1 when a property bag was read into
+// out (vm.temporalArgument then holds a plain record of what was read),
+// 2 when value is something else and was not touched.
+const DURATION_KEYS: [10]str = { "days", "hours", "microseconds", "milliseconds", "minutes", "months", "nanoseconds", "seconds", "weeks", "years" };
+const DURATION_SLOT_OF_KEY: [10]usize = { 3, 4, 8, 7, 5, 1, 9, 6, 2, 0 };
+fn temporalDurationFields(vm: &mut VM, value: Value, out: &mut [10]f64) -> Result<i32, AllocError> {
+  if (temporalHas(vm, value, 1u32 << 10)) {
+    for (i: usize = 0; i < 10; i++) out[i] = temporalGet(vm, value, @cast<u32>(10 + i)).number;
+    return .Ok(0);
+  }
+  if (value.tag != .Object) return .Ok(2);
+  clean := true;
+  any := false;
+  present: [10]bool = {};
+  read: [10]f64 = {};
+  for (i: usize = 0; i < 10; i++) out[i] = 0.0;
+  for (k: usize = 0; k < 10; k++) {
+    key := try vm.string(DURATION_KEYS[k]);
+    v := try vm.getProperty(value, key, value);
+    if (vm.fault != .None) return .Ok(1);
+    if (v.tag == .Undefined) continue;
+    any = true;
+    if (v.tag != .Number) {
+      v = try vm.coerce(v, .Number);
+      if (vm.fault != .None) return .Ok(1);
+    }
+    present[k] = true;
+    read[k] = v.number;
+    n := v.number;
+    if (!f64IsFinite(n) || n != temporalTrunc(n) || n >= 2147483648.0 || n <= -2147483648.0) clean = false;
+    out[DURATION_SLOT_OF_KEY[k]] = n + 0.0;
+  }
+  // Mixed signs and every unusual value are left to the polyfill.
+  sign: f64 = 0.0;
+  for (i: usize = 0; i < 10; i++) {
+    if (out[i] == 0.0) continue;
+    s := out[i] < 0.0 ? -1.0 : 1.0;
+    if (sign != 0.0 && s != sign) clean = false;
+    sign = s;
+  }
+  if (any && clean) return .Ok(0);
+  // Hand the values read so far to the polyfill as a plain record. No
+  // script runs between here and the fallback call, so nothing can see it.
+  record := try vm.object(10);
+  for (k: usize = 0; k < 10; k++) if (present[k]) try vm.setField(record, DURATION_KEYS[k], number(read[k]));
+  vm.temporalArgument = record;
+  return .Ok(1);
+}
+
+// Whether object is a Temporal object with every slot in mask.
+fn temporalHas(vm: &VM, object: Value, mask: u32) -> bool {
+  if (object.tag != .Object) return false;
+  obj := &vm.objects.asSlice()[object.id];
+  if (obj.kind != TEMPORAL_KIND) return false;
+  present := @cast<u32>(vm.list(obj.classBody.value().id).asSlice()[0].number);
+  return (present & mask) == mask;
+}
+
+fn temporalGet(vm: &VM, object: Value, id: u32) -> Value {
+  return vm.list(vm.objects.asSlice()[object.id].classBody.value().id).asSlice()[@cast<usize>(id)];
+}
+
+fn temporalInt(vm: &VM, record: Value, key: str) -> i64 {
+  v := vm.getField(record, key);
+  return v.tag == .Number ? @cast<i64>(v.number) : 0;
+}
+
+fn temporalMethod(vm: &mut VM, frame: &NativeFrame) -> Result<Option<Value>, AllocError> {
+  id := frame.magic;
+  if (id >= 100 && id < 200) return temporalPlainDate(vm, frame, id);
+  return .Ok(.None);
+}
+
+// PlainDate: 100 year, 101 month, 102 day, 103 calendarId, 104 toString,
+// 105 toJSON, 106 add, 107 subtract, 108 equals. Only the ISO 8601 calendar is native so far.
+fn temporalPlainDate(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError> {
+  receiver := frame.receiver;
+  if (!temporalHas(vm, receiver, (1u32 << TSLOT_DATE_BRAND) | (1u32 << TSLOT_ISO_DATE))) return .Ok(.None);
+  calendar := temporalGet(vm, receiver, TSLOT_CALENDAR);
+  if (id == 103) return .Ok(.Some(calendar));
+  if (calendar.tag != .String || !eq(vm.asText(calendar), "iso8601")) return .Ok(.None);
+  iso := temporalGet(vm, receiver, TSLOT_ISO_DATE);
+  if (id == 100) return .Ok(.Some(vm.getField(iso, "year")));
+  if (id == 101) return .Ok(.Some(vm.getField(iso, "month")));
+  if (id == 102) return .Ok(.Some(vm.getField(iso, "day")));
+  if (id == 106 || id == 107) {
+    // add, subtract with the default options.
+    if (vm.nativeArgument(frame, 1).tag != .Undefined) return .Ok(.None);
+    fields: [10]f64 = {};
+    durationLike := vm.nativeArgument(frame, 0);
+    status := try temporalDurationFields(vm, durationLike, &mut fields);
+    if (status != 0 || vm.fault != .None) return .Ok(.None);
+    sign := id == 107 ? -1.0 : 1.0;
+    // Time units count as whole days of 24 hours.
+    seconds := fields[4] * 3600.0 + fields[5] * 60.0 + fields[6] + temporalTrunc(fields[7] / 1e3) + temporalTrunc(fields[8] / 1e6) + temporalTrunc(fields[9] / 1e9);
+    sub := (fields[7] - temporalTrunc(fields[7] / 1e3) * 1e3) * 1e6 + (fields[8] - temporalTrunc(fields[8] / 1e6) * 1e6) * 1e3 + (fields[9] - temporalTrunc(fields[9] / 1e9) * 1e9);
+    seconds = seconds + temporalTrunc(sub / 1e9);
+    days := fields[3] + fields[2] * 7.0 + temporalTrunc(seconds / 86400.0);
+    if (!(temporalAbs(days) < 1e15)) return .Ok(.None);
+    start := calendars.of(calendars.ISO, calendars.daysFromCivil(temporalInt(vm, iso, "year"), temporalInt(vm, iso, "month"), temporalInt(vm, iso, "day")));
+    if (start.status != calendars.OK) return .Ok(.None);
+    moved := calendars.add(calendars.ISO, start, @cast<i64>(sign * fields[0]), @cast<i64>(sign * fields[1]), @cast<i64>(sign * days), true);
+    if (moved.status != calendars.OK || moved.epochDay < -100000001 || moved.epochDay > 100000000) return .Ok(.None);
+    proto := vm.capture(frame.callee, 1);
+    result := try temporalNewDate(vm, proto, moved.year, moved.month, moved.day, calendar);
+    return .Ok(.Some(result));
+  }
+  if (id == 108) {
+    // equals with another PlainDate.
+    other := vm.nativeArgument(frame, 0);
+    if (!temporalHas(vm, other, (1u32 << TSLOT_DATE_BRAND) | (1u32 << TSLOT_ISO_DATE))) return .Ok(.None);
+    otherCalendar := temporalGet(vm, other, TSLOT_CALENDAR);
+    otherIso := temporalGet(vm, other, TSLOT_ISO_DATE);
+    same := temporalInt(vm, iso, "year") == temporalInt(vm, otherIso, "year") &&
+      temporalInt(vm, iso, "month") == temporalInt(vm, otherIso, "month") &&
+      temporalInt(vm, iso, "day") == temporalInt(vm, otherIso, "day") &&
+      otherCalendar.tag == .String && eq(vm.asText(otherCalendar), "iso8601");
+    return .Ok(.Some(boolean(same)));
+  }
+  if (id == 104 || id == 105) {
+    if (id == 104 && vm.nativeArgument(frame, 0).tag != .Undefined) return .Ok(.None);
+    out := ByteBuf.new(vm.a);
+    try temporalDate(&mut out, temporalInt(vm, iso, "year"), temporalInt(vm, iso, "month"), temporalInt(vm, iso, "day"));
+    return .Ok(.Some(try vm.string(out.asStr())));
+  }
+  return .Ok(.None);
+}
+
+fn temporalDate(out: &mut ByteBuf, y: i64, m: i64, d: i64) -> Result<bool, AllocError> {
+  if (y < 0 || y > 9999) {
+    try out.push(y < 0 ? 45 : 43);
+    try temporalDigits(out, y < 0 ? -y : y, 6);
+  } else try temporalDigits(out, y, 4);
+  try out.push(45);
+  try temporalDigits(out, m, 2);
+  try out.push(45);
+  try temporalDigits(out, d, 2);
+  return .Ok(true);
+}
+
 // Slot id of a Temporal object, or undefined when absent or not Temporal.
 fn temporalSlot(vm: &VM, object: Value, id: Value) -> Value {
   if (object.tag != .Object || id.tag != .Number) return undefined();

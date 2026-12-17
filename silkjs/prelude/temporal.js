@@ -378,6 +378,18 @@
   }
   __name(isoUntil, "isoUntil");
   var temporalSlots = hook;
+  var defineProperty = Object.defineProperty;
+  var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  function installNative(target, entries, prototype = void 0) {
+    for (const key in entries) {
+      const desc = getOwnPropertyDescriptor(target, key);
+      if (desc === void 0) continue;
+      if (desc.get !== void 0) desc.get = hook("native", entries[key], desc.get, prototype);
+      else desc.value = hook("native", entries[key], desc.value, prototype);
+      defineProperty(target, key, desc);
+    }
+  }
+  __name(installNative, "installNative");
 
   // .bundle/polyfill/slots.mjs
   var EPOCHNANOSECONDS = 1;
@@ -6247,6 +6259,11 @@
     }
   };
   MakeIntrinsicClass(PlainDate, "Temporal.PlainDate");
+  installNative(
+    PlainDate.prototype,
+    { year: 100, month: 101, day: 102, calendarId: 103, toString: 104, toJSON: 105, add: 106, subtract: 107, equals: 108 },
+    PlainDate.prototype
+  );
 
   // .bundle/polyfill/plaindatetime.mjs
   var PlainDateTime = class {
