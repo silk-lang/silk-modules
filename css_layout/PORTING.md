@@ -438,22 +438,40 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 
 These change the form of the translation, never its behaviour. The harness output stays
 byte-identical to Silk's. Measurement tools are in `/home/user/port/perf_tools` and the
-compiler repros in `/home/user/port/compiler-perf`.
+compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
 
 - Silk `return run f(..)` is `return f(..);`, not `return .Ok(try f(..));`. Both return the
   callee's error or value unchanged, but both backends copy the payload twice for
   `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
   callee's `Result` in place for `return f(..)` (`try_result_copies`).
   `perf_tools/ok_try.py --write <m>.vel` rewrites the form.
-- Build an optimized executable with `-flto=full` (`vel build --target <exe> --backend=llvm -O2
-  -flto=full`). Without LTO Vel compiles each module to its own unit and never inlines a call
-  into another module (`cross_module_inlining`): the generic engine is instantiated in the
-  caller's unit, and nearly every helper it calls lives elsewhere. On the 823 benchmark
-  fixtures that is most of the gap to Silk's release build (Silk inlines across files):
-  llvm -O2 is about 1.65x Silk's compute time, llvm -O2 -flto=full about 1.05-1.15x. The direct
-  backend has no LTO.
-- What remains under LTO is in the backend's code for aggregates: every temporary keeps its
-  own stack slot (no `llvm.lifetime` markers, `stack_slot_reuse`), so the recursive layout
-  functions have frames 2-3.5x Silk's, and `x := try f(..)` copies the payload twice
-  (`try_result_copies`). Rewriting those sites by hand (out parameters, matching on a
-  `Result` in place) would move the port away from upstream for a few percent; it is not done.
+- Vel 723 inlines across modules (callees that are small, call nothing in another module and
+  return no large aggregate, within a per-caller budget), returns `Result`s in place and marks
+  locals' lifetimes. On the 823 benchmark fixtures llvm -O2 was then 1.12x Silk's release
+  compute time and -O3 1.08x, without LTO. The changes below bring them to about 1.09x and
+  1.04x (`/mnt/project-files/migration/css-layout/compiler-perf` has the measurements and
+  the repros of what remains).
+- `layoutBlockPassWith` (block.silk) is one always-inlined body, `layoutBlockPassBody`, with two
+  out-of-line instances, `layoutBlockPassFlat` and `layoutBlockPassFragmentable`, one per value of
+  `fragmentable`. In the flat one every fragmentation path folds away with its stack slots:
+  its frame is 4.4 KB instead of 18.7 KB, near Silk's 4 KB, and as each nested block adds one
+  frame, the recursion touches far fewer cache lines (3% of compute time on its own).
+- `ResumeStore.set` takes the state by reference (`&ResumeState`, 400 bytes). Passed by value
+  each call site kept its own copy in the caller's frame.
+- Callers build cache keys in place, `key := *input; normalizeKey(shape, &mut key, free);`,
+  instead of `key := cacheKey(shape, input, free)`: the cross-module call returned the
+  192-byte key through a second copy (`compiler-perf/nrvo_cross_module`).
+- `FragmentInput.continuous()` builds its break kinds and boundary from literals instead of
+  `BreakKinds.none()` and `BreakBoundary.none()`, and `stored_input.continuous` compares the
+  fields with those literal values instead of calling them, so neither calls another module
+  on the request-caching path (a callee that calls into another module is never inlined
+  across modules).
+- The pass ends with the block around it instead of `_ := boxes;`, which copied the
+  2.4 KB `LayoutPass` before dropping it.
+- What remains is mostly the backend's code for aggregates: call-result, literal and by-value
+  argument temporaries still get no `llvm.lifetime` markers (`stack_slot_reuse`), so frames
+  are larger than Silk's (`compute` 27 KB against 14 KB, `gridWithScratch` 11 KB against 5 KB),
+  struct literals are zeroed and built in a temporary and then copied (`literal_temporaries`),
+  and cross-module inlining stops at large aggregates and callers that used up their budget
+  (`cross_module_limits`). Rewriting more sites by hand would move the port further from
+  upstream for a percent or two each; it is not done.
