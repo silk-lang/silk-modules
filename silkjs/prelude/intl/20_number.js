@@ -387,7 +387,19 @@ function nfRawNumbering(locale){
 }
 // ResolveLocale for the nu keyword: the locale without extensions, plus
 // -u-nu-<value> when the keyword is supported and not overridden.
+// The result is pure in its inputs: keep it per requested tag and option.
+const numberingResolved=create(null);
+let numberingResolvedCount=0;
 function resolveNumbering(r,requested,optionSystem){
+  const key=requested+'\u0001'+optionSystem;
+  let v=numberingResolved[key];
+  if(v===undefined){
+    v=resolveNumberingUncached(requested,optionSystem);
+    if(numberingResolvedCount++<256)numberingResolved[key]=v;
+  }
+  r.locale=v.locale;r.dataLocale=v.dataLocale;r.numberingSystem=v.numberingSystem;
+}
+function resolveNumberingUncached(requested,optionSystem){
   let base='en-US',ext;
   if(requested!==undefined){
     base=stripExtensions(requested);
@@ -402,9 +414,7 @@ function resolveNumbering(r,requested,optionSystem){
     system=optionSystem;
   }
   if(system===undefined)system=nfDefaultNumbering(base);
-  r.locale=keep?base+'-u-nu-'+ext:base;
-  r.dataLocale=base;
-  r.numberingSystem=system;
+  return {locale:keep?base+'-u-nu-'+ext:base,dataLocale:base,numberingSystem:system};
 }
 
 function newNumberRecord(){
@@ -412,11 +422,12 @@ function newNumberRecord(){
     currencySign:0,unit:undefined,unitDisplay:0,minimumIntegerDigits:1,minimumFractionDigits:undefined,
     maximumFractionDigits:undefined,minimumSignificantDigits:undefined,maximumSignificantDigits:undefined,
     roundingType:ROUND_FRACTION,roundingPriority:0,roundingIncrement:1,roundingMode:6,trailingZeroDisplay:0,
-    useGrouping:1,notation:0,compactDisplay:0,signDisplay:0,boundFormat:undefined};
+    useGrouping:1,notation:0,compactDisplay:0,signDisplay:0,boundFormat:undefined,
+    derived:{fastSpec:undefined,fastParts:undefined,fastPartsSpec:undefined}};
 }
 // InitializeNumberFormat.
 function initNumberFormat(r,locales,options){
-  const requested=localeList(locales)[0];
+  const requested=typeof locales==='string'?canonicalizeOne(locales):localeList(locales)[0];
   options=toOptions(options);
   stringOption(options,'localeMatcher',['lookup','best fit'],1);
   const ns=nfStringOption(options,'numberingSystem');
@@ -588,6 +599,15 @@ function partitionNumber(r,x){
   const sym=loc.symbols;
   let parts=nfList();
   let neg=x.s,zero=false,exponent=0,m,rounded;
+  if(x.k===1||x.k===2){
+    // Infinity and NaN: the sign and the symbol alone, without the style's
+    // pattern (js_intl_number_render.silk).
+    const sd=r.signDisplay;
+    if(sd===2||(sd===3&&x.k!==2))nfAddPart(parts,neg?'minusSign':'plusSign',neg?sym.minusSign:sym.plusSign);
+    else if(neg&&(sd===0||sd===4))nfAddPart(parts,'minusSign',sym.minusSign);
+    nfAddPart(parts,x.k===2?'nan':'infinity',x.k===2?sym.nan:sym.infinity);
+    return parts;
+  }
   if(x.k===0){
     let c=x.c,e=x.e;
     if(r.style===1&&c!==BIG0)e+=2;
@@ -595,7 +615,9 @@ function partitionNumber(r,x){
       const magnitude=mvMagnitude(c,e);
       exponent=exponentFor(r,loc,magnitude);
       let res=formatDigits(r,c,e-exponent,neg);
-      if(res.c!==BIG0&&mvMagnitude(res.c,res.e)!==magnitude-exponent){
+      // Compact notation keeps the scale picked before rounding, as the
+      // Silk engine does (999.7M formats as 1000M).
+      if(r.notation!==3&&res.c!==BIG0&&mvMagnitude(res.c,res.e)!==magnitude-exponent){
         exponent=exponentFor(r,loc,magnitude+1);
         res=formatDigits(r,c,e-exponent,neg);
       }
@@ -691,11 +713,8 @@ function partsText(parts){
 function partsArray(parts,source){
   const out=[];
   for(let i=0;i<parts.length;i++){
-    const o={};
-    define(o,'type',{value:parts[i][0],writable:true,enumerable:true,configurable:true});
-    define(o,'value',{value:parts[i][1],writable:true,enumerable:true,configurable:true});
-    if(source!==undefined)define(o,'source',{value:source[i],writable:true,enumerable:true,configurable:true});
-    nfPutArray(out,o);
+    // Literal properties are defined, never set, like CreateDataProperty.
+    nfPutArray(out,source===undefined?{type:parts[i][0],value:parts[i][1]}:{type:parts[i][0],value:parts[i][1],source:source[i]});
   }
   return out;
 }
@@ -785,8 +804,189 @@ function numberFormatCreate(locales,options){
   }
   return initNumberFormat(newNumberRecord(),locales,options);
 }
-function numberFormatFormat(r,x){return partsText(partitionNumber(r,toIntlMV(x)))}
-function numberFormatToParts(r,x){return partsArray(partitionNumber(r,toIntlMV(x)))}
+// The native fast path (intl_native_number.vel) for finite Numbers in
+// standard notation with Latin digits: the spec holds the rounding options,
+// symbols and the text around the number for each sign, built once.
+function nfDigitSpec(r){
+  // An undefined field is 0; the others are integers.
+  return (r.roundingType|0)+'\u0001'+(r.minimumFractionDigits|0)+'\u0001'+(r.maximumFractionDigits|0)+'\u0001'+
+    (r.minimumSignificantDigits|0)+'\u0001'+(r.maximumSignificantDigits|0)+'\u0001'+(r.roundingIncrement|0)+'\u0001'+
+    (r.roundingMode|0)+'\u0001'+(r.trailingZeroDisplay|0)+'\u0001'+(r.minimumIntegerDigits|0);
+}
+function nfAffixes(r,loc,sign){
+  const both=nfAffixParts(r,loc,sign);
+  return partsText(both[0])+'\u0001'+partsText(both[1]);
+}
+// The parts before and after the number for a sign, as partitionNumber
+// makes them.
+function nfAffixParts(r,loc,sign){
+  const sym=loc.symbols,pats=loc.patterns;
+  let pattern;
+  if(r.style===1)pattern=sign===1?pats.pctNeg:pats.pctPos;
+  else if(r.style===2){
+    if(r.currencySign===1)pattern=sign===1?pats.accNeg:pats.accPos;
+    else pattern=sign===1?pats.curNeg:pats.curPos;
+  }else pattern=sign===1?pats.decNeg:pats.decPos;
+  const before=nfList(),after=nfList();
+  let list=before;
+  if(sign===2)nfAddPart(list,'plusSign',sym.plusSign);
+  let at=0;
+  while(at<pattern.length){
+    if(pattern.slice(at,at+8)==='{number}'){list=after;at+=8}
+    else if(pattern.slice(at,at+10)==='{plusSign}'){if(sign===2)nfAddPart(list,'plusSign',sym.plusSign);at+=10}
+    else if(pattern.slice(at,at+11)==='{minusSign}'){if(sign===1)nfAddPart(list,'minusSign',sym.minusSign);at+=11}
+    else if(pattern.slice(at,at+13)==='{percentSign}'){nfAddPart(list,'percentSign',sym.percentSign);at+=13}
+    else if(pattern.slice(at,at+10)==='{currency}'){nfAddPart(list,'currency',currencyText(r,r.dataLocale));at+=10}
+    else{
+      let end=at+1;
+      while(end<pattern.length&&pattern[end]!=='{')end++;
+      nfAddPart(list,'literal',pattern.slice(at,end));
+      at=end;
+    }
+  }
+  return [before,after];
+}
+const NF_PART_TYPES={i:'integer',g:'group',d:'decimal',f:'fraction'};
+// formatToParts through the fast path: the native op returns the sign
+// (0, 1, 2) and the number's parts as type letters and values.
+function nfFastParts(r,x){
+  const spec=nfFastSpec(r);
+  if(spec===null||r.notation!==0)return undefined;
+  const text=native('nfParts',x,spec);
+  if(text===undefined)return undefined;
+  let affixes=r.derived.fastParts;
+  if(affixes===undefined){
+    const loc=numberLocaleData(r.dataLocale);
+    affixes=r.derived.fastParts=[nfAffixParts(r,loc,0),nfAffixParts(r,loc,1),nfAffixParts(r,loc,2)];
+  }
+  const sides=affixes[text.charCodeAt(0)-48];
+  const parts=nfList();
+  for(let i=0;i<sides[0].length;i++)nfPut(parts,sides[0][i]);
+  let at=1;
+  while(at<text.length){
+    let end=text.indexOf('\u0001',at+1);
+    if(end===-1)end=text.length;
+    nfPut(parts,[NF_PART_TYPES[text[at]],text.slice(at+1,end)]);
+    at=end+1;
+  }
+  for(let i=0;i<sides[1].length;i++)nfPut(parts,sides[1][i]);
+  return parts;
+}
+const nfSpecTails=create(null);
+let nfSpecTailCount=0;
+function nfFastSpec(r){
+  let spec=r.derived.fastSpec;
+  if(spec===undefined){
+    spec=null;
+    if((r.notation===0||r.notation===3)&&r.style!==3&&r.numberingSystem==='latn'){
+      // The part after the digit options depends on few fields: formatters
+      // that differ only in digits share it.
+      const grouping=r.useGrouping===false?2:r.useGrouping===0?0:1;
+      const key=r.dataLocale+'\u0001'+r.style+'\u0001'+r.currency+'\u0001'+r.currencyDisplay+'\u0001'+
+        r.currencySign+'\u0001'+grouping+'\u0001'+r.signDisplay;
+      let tail=nfSpecTails[key];
+      if(tail===undefined){
+        const loc=numberLocaleData(r.dataLocale);
+        const last=loc.groupSize[0]||3,next=loc.groupSize[1]||last;
+        tail=grouping+'\u0001'+last+'\u0001'+next+'\u0001'+loc.symbols.group+'\u0001'+
+          loc.symbols.decimal+'\u0001'+r.signDisplay+'\u0001'+(r.style===1?1:0)+'\u0001'+
+          nfAffixes(r,loc,0)+'\u0001'+nfAffixes(r,loc,1)+'\u0001'+nfAffixes(r,loc,2);
+        if(nfSpecTailCount++<256)nfSpecTails[key]=tail;
+      }
+      spec=nfDigitSpec(r)+'\u0001'+tail;
+      if(r.notation===3){
+        // Field 22: the compact patterns of this display, "exponent U+0003
+        // pattern" separated by U+0002.
+        const list=numberLocaleData(r.dataLocale).compact;
+        let rows='';
+        for(let i=0;i<list.length;i++){
+          const p=r.compactDisplay===1?list[i][2]:list[i][1];
+          if(p){
+            if(p.indexOf('{0}')===-1){spec=null;break}
+            rows+=(rows===''?'':'\u0002')+list[i][0]+'\u0003'+p;
+          }
+        }
+        if(spec!==null)spec+='\u0001'+(rows===''?'\u0002':rows);
+      }
+    }
+    r.derived.fastSpec=spec;
+  }
+  return spec;
+}
+// A unit-style Number through the fast path: the number as the decimal
+// style renders it, inside the unit pattern for its plural form.
+function nfUnitFast(r,x){
+  if(r.notation!==0||r.numberingSystem!=='latn')return undefined;
+  let twin=r.derived.decimal;
+  if(twin===undefined){
+    twin=create(r);
+    twin.style=0;
+    twin.derived={fastSpec:undefined,fastParts:undefined,fastPartsSpec:undefined};
+    r.derived.decimal=twin;
+  }
+  const spec=nfFastSpec(twin);
+  if(spec===null)return undefined;
+  const inner=native('nfFormat',x,spec);
+  if(inner===undefined)return undefined;
+  // One when the value rounds to 1 (unitParts: m === '1'): then its text is
+  // the text of 1 or -1.
+  let ones=twin.derived.ones;
+  if(ones===undefined)ones=twin.derived.ones=[native('nfFormat',1,spec),native('nfFormat',-1,spec)];
+  const one=inner===ones[0]||inner===ones[1];
+  const pattern=unitPattern(r.dataLocale,r.unit,r.unitDisplay,one);
+  if(pattern===undefined)return inner+' '+r.unit;
+  const at=pattern.indexOf('{number}');
+  return pattern.slice(0,at)+inner+pattern.slice(at+8);
+}
+function numberFormatFormat(r,x){
+  if(typeof x==='number'&&r.style===3){
+    const text=nfUnitFast(r,x);
+    if(text!==undefined)return text;
+  }else if(typeof x==='number'){
+    const spec=nfFastSpec(r);
+    if(spec!==null){
+      const text=native('nfFormat',x,spec);
+      if(text!==undefined)return text;
+    }
+  }
+  return partsText(partitionNumber(r,toIntlMV(x)));
+}
+// Parts records "type U+0001 value U+0002" for the native parts array.
+function nfEncodeParts(list){
+  let s='';
+  for(let i=0;i<list.length;i++)s+=list[i][0]+'\u0001'+list[i][1]+'\u0002';
+  return s;
+}
+// The fast spec followed by the affix records of each sign, or null.
+function nfPartsSpec(r){
+  let spec=r.derived.fastPartsSpec;
+  if(spec===undefined){
+    const fast=nfFastSpec(r);
+    spec=null;
+    if(fast!==null&&r.notation===0){
+      const loc=numberLocaleData(r.dataLocale);
+      spec=fast;
+      for(let sign=0;sign<3;sign++){
+        const sides=nfAffixParts(r,loc,sign);
+        spec+='\u0004'+nfEncodeParts(sides[0])+'\u0003'+nfEncodeParts(sides[1]);
+      }
+    }
+    r.derived.fastPartsSpec=spec;
+  }
+  return spec;
+}
+function numberFormatToParts(r,x){
+  if(typeof x==='number'){
+    const spec=nfPartsSpec(r);
+    if(spec!==null){
+      const parts=native('nfPartsArr',x,spec);
+      if(parts!==undefined)return parts;
+    }
+    const parts=nfFastParts(r,x);
+    if(parts!==undefined)return partsArray(parts);
+  }
+  return partsArray(partitionNumber(r,toIntlMV(x)));
+}
 function numberResolvedOptions(r){
   const o={};
   const add=(k,v)=>{if(v!==undefined)define(o,k,{value:v,writable:true,enumerable:true,configurable:true})};
@@ -834,8 +1034,7 @@ methods(NumberFormat,{
 methods(Num.prototype,{
   toLocaleString(){
     const x=apply(numberValueOf,this,[]);
-    const r=numberFormatCreate(arguments[0],arguments[1]);
-    return partsText(partitionNumber(r,mvFromNumber(x)));
+    return numberFormatFormat(numberFormatCreate(arguments[0],arguments[1]),x);
   },
 });
 methods(Big.prototype,{
@@ -863,53 +1062,6 @@ function pluralIds(locale){
   }
   return ids;
 }
-// CLDR operands of a decimal string such as "1200" or "1.50".
-function pluralOperands(s,c){
-  const dot=s.indexOf('.');
-  let int=dot===-1?s:s.slice(0,dot),frac=dot===-1?'':s.slice(dot+1);
-  if(c>0){
-    const moved=frac.length>=c?frac.slice(0,c):frac+nfZeros(c-frac.length);
-    int+=moved;frac=frac.slice(min(c,frac.length));
-  }
-  let t=frac;
-  while(t.length&&t[t.length-1]==='0')t=t.slice(0,-1);
-  return {i:int,v:frac.length,f:frac===''?'0':frac,t:t===''?'0':t,w:t.length,c};
-}
-function operandValue(op,k,modulus){
-  let text;
-  if(k===2)return op.v;
-  if(k===3)return op.w;
-  if(k===6)return op.c;
-  text=k===4?op.f:k===5?op.t:op.i;
-  if(modulus!==0)return Num(Big(text)%Big(modulus));
-  if(text.length>15)return -1;
-  return Num(text);
-}
-function pluralRelation(rel,op){
-  const k=rel[0],modulus=rel[1],negated=rel[2]!==0,ranges=rel[3];
-  // n is not an integer when it has nonzero fraction digits.
-  const integral=k!==0||op.t==='0';
-  let inside=false;
-  if(integral){
-    const x=operandValue(op,k,modulus);
-    for(let i=0;i<ranges.length;i+=2)if(x>=ranges[i]&&x<=ranges[i+1]){inside=true;break}
-  }
-  return inside!==negated;
-}
-function pluralRuleSelect(id,op){
-  if(id===undefined)return 5;
-  const rules=data('plural','#'+id);
-  for(let i=0;i<rules.length;i++){
-    const alts=rules[i][1];
-    for(let j=0;j<alts.length;j++){
-      const rels=alts[j];
-      let all=true;
-      for(let k=0;k<rels.length&&all;k++)if(!pluralRelation(rels[k],op))all=false;
-      if(all)return rules[i][0];
-    }
-  }
-  return 5;
-}
 function pluralCategoryMask(id){
   let mask=32;
   if(id===undefined)return mask;
@@ -920,10 +1072,10 @@ function pluralCategoryMask(id){
 function newPluralRecord(){
   return {locale:'en-US',type:0,notation:0,compactDisplay:0,minimumIntegerDigits:1,minimumFractionDigits:undefined,
     maximumFractionDigits:undefined,minimumSignificantDigits:undefined,maximumSignificantDigits:undefined,
-    roundingType:ROUND_FRACTION,roundingPriority:0,roundingIncrement:1,roundingMode:6,trailingZeroDisplay:0,ids:undefined};
+    roundingType:ROUND_FRACTION,roundingPriority:0,roundingIncrement:1,roundingMode:6,trailingZeroDisplay:0,ids:undefined,digitSpec:undefined};
 }
 function initPluralRules(r,locales,options){
-  const requested=localeList(locales)[0];
+  const requested=typeof locales==='string'?canonicalizeOne(locales):localeList(locales)[0];
   options=toOptions(options);
   stringOption(options,'localeMatcher',['lookup','best fit'],1);
   r.type=stringOption(options,'type',PLURAL_TYPES,0);
@@ -936,8 +1088,16 @@ function initPluralRules(r,locales,options){
 }
 function pluralRulesCreate(locales,options){return initPluralRules(newPluralRecord(),locales,options)}
 // The category index of n.
-function pluralIndex(r,n,kind){
+function pluralIndex(r,n){
   if(n!==n||n===1/0||n===-1/0)return 5;
+  const id=r.ids[r.type];
+  if(id===undefined)return 5;
+  if(r.notation!==3){
+    let spec=r.digitSpec;
+    if(spec===undefined)spec=r.digitSpec=nfDigitSpec(r)+'\u0001#'+id;
+    const k=native('nfPlural',abs(n),spec);
+    if(k!==undefined)return k;
+  }
   const mv=mvFromNumber(abs(n));
   let c=0,e=mv.e;
   if(r.notation===3&&mv.c!==BIG0){
@@ -946,7 +1106,13 @@ function pluralIndex(r,n,kind){
     e-=c;
   }
   const res=formatDigits(r,mv.c,e,false);
-  return pluralRuleSelect(r.ids[kind===undefined?r.type:kind],pluralOperands(res.m,c));
+  return pluralChoose(id,res.m,c);
+}
+// The category of the rounded text m with compact exponent c, by the CLDR
+// rules of rule set id (intl_native_plural.vel).
+function pluralChoose(id,m,c){
+  if(id===undefined)return 5;
+  return native('plural','#'+id,m,c);
 }
 function pluralRulesSelect(r,n){return PLURAL_CATEGORIES[pluralIndex(r,toNum(n))]}
 
@@ -966,6 +1132,12 @@ function thisPluralRules(pr){
 methods(PluralRulesProto,{
   select(value){
     const r=thisPluralRules(this);
+    // A finite Number once the spec exists: the native op directly.
+    const spec=r.digitSpec;
+    if(spec!==undefined&&typeof value==='number'&&value-value===0){
+      const k=native('nfPlural',value<0?-value:value,spec);
+      if(k!==undefined)return PLURAL_CATEGORIES[k];
+    }
     return PLURAL_CATEGORIES[pluralIndex(r,toNum(value))];
   },
   selectRange(start,end){

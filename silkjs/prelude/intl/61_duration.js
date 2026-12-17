@@ -213,6 +213,11 @@ function duValid(v){
     if(abs(v[i])>=DU_LIMITS[i])return false;
   }
   if(negative&&positive)return false;
+  // Below 1e9 per unit from days down, the total stays far below 2**53
+  // seconds: skip the exact sum.
+  let small=true;
+  for(let i=3;i<10;i++)if(abs(v[i])>=1e9){small=false;break}
+  if(small)return true;
   const total=(duBig(v[3])*Big(86400)+duBig(v[4])*Big(3600)+duBig(v[5])*Big(60)+duBig(v[6]))*DU_B1E9+
     duBig(v[7])*DU_B1E6+duBig(v[8])*DU_B1E3+duBig(v[9]);
   return total/DU_B1E9<Big(9007199254740992);
@@ -259,7 +264,7 @@ function duLiteral(value){const o={};duDefinePart(o,'type','literal');duDefinePa
 
 // The groups of a duration: each group's text and parts. A group is one unit,
 // or a run of numeric units joined by ':'.
-function duGroups(r,v){
+function duGroups(r,v,wantParts){
   const strings=[],lists=[];
   let current=[],text='';
   let negative=false;
@@ -283,7 +288,15 @@ function duGroups(r,v){
     if(firstSign){firstSign=false;if(number===0&&negative)number=-0}
     else signNever=true;
     const argument=exponent!==0?duFractional(v,exponent):number;
-    const parts=numberFormatToParts(duNumberFormat(r,i,signNever,exponent),argument);
+    const nf=duNumberFormat(r,i,signNever,exponent);
+    if(!wantParts){
+      // format() needs the text alone, which the parts would concatenate to.
+      text+=numberFormatFormat(nf,argument);
+      if(!separator&&(style===4||style===5))separator=true;
+      if(exponent!==0)break;
+      continue;
+    }
+    const parts=numberFormatToParts(nf,argument);
     for(let j=0;j<parts.length;j++){
       duDefinePart(parts[j],'unit',DU_UNIT_NAMES[i]);
       text+=parts[j].value;
@@ -325,7 +338,7 @@ function duFormat(r,input,parts){
     typeof input==='number'||typeof input==='bigint')throw new TypeErr('format requires a duration argument');
   const v=duToFields(input);
   if(!duValid(v))throw new RangeErr('duration out of range');
-  const g=duGroups(r,v);
+  const g=duGroups(r,v,parts);
   const p=duListPatterns(r.locale,r.style===3?1:r.style);
   const count=g.strings.length;
   if(!parts){

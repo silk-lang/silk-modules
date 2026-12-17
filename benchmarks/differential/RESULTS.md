@@ -23,6 +23,7 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | [GFX 3D engine](#gfx-3d-engine) | 2 | 2 | 0 | 0 | 0.93× | 2 | 2026-12-16 at 209abd5 |
 | [WebGPU on software Vulkan](#webgpu-on-software-vulkan) | 5 | 2 | 3 | 0 | 1.02× | 1 | 2026-12-16 at 209abd5 |
 | [Graphics vector rasterizer](#graphics-vector-rasterizer) | 6 | 5 | 1 | 0 | 1.02× | 3 | 2026-12-16 at 209abd5 |
+| [SilkJS Intl](#silkjs-intl) | 21 | 3 | 1 | 17 | 9.07× | 0 | 2026-12-17 at 48647a4 |
 | [CSS layout and cascade](#css-layout-and-cascade) | 0 | 0 | 0 | 0 | n/a | 3 | 2026-12-16 at 209abd5 |
 | [Loom views](#loom-views) | 7 | 7 | 0 | 0 | 0.16× | 2 | 2026-12-16 at 209abd5 |
 | [SilkJS engine](#silkjs-engine) | 94 | 0 | 0 | 94 | 5628.27× | 2 | 2026-12-16 at 209abd5 |
@@ -208,6 +209,36 @@ Not run:
 * whole-image filters (graphics-vector-filter-bench): Vel has no port of Silk's filter-bench program; filters are only measured against older Vel revisions
 * UI renderer on WebGPU (graphics-ui-renderer-bench): Vel has no matching benchmark program; graphics/ui_renderer has software Vulkan numbers without a Silk pair
 * atlas packing, blur and dilation (graphics/bench.vel): Silk has no program with these workloads
+
+## SilkJS Intl
+
+ECMA-402 workloads from [intl_js](suites/intl_js/) on Silk's release `silkjs-engine` CLI (with `--experimental`, which installs Intl) and on the Vel `silkjs` CLI. Each script times its own loop with `Date.now()` after a short warmup and prints a checksum of every formatted string, which must match across engines. `empty loop` is a plain counting loop, the generic VM baseline against which the Intl rows can be read.
+
+Run with `python3 benchmarks/differential/run.py intl`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 48647a4.
+
+| Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| collator sort | loop ms | 18.00 ms | 114.0 ms | 107.0 ms | 6.33× (6.16 to 7.06) | 5.38× (4.74 to 5.94) | 17.6, 14.6, 13.7 MiB | slower |
+| date tolocale | loop ms | 64.00 ms | 216.0 ms | 188.0 ms | 3.33× (3.02 to 3.93) | 2.92× (2.78 to 3.17) | 16.8, 26.3, 25.8 MiB | slower |
+| dtf format | loop ms | 224.0 ms | 209.0 ms | 182.0 ms | 0.94× (0.91 to 1.07) | 0.71× (0.69 to 0.83) | 17.6, 22.2, 21.6 MiB | faster |
+| dtf to parts | loop ms | 182.0 ms | 335.0 ms | 242.0 ms | 1.78× (1.72 to 1.84) | 1.26× (1.20 to 1.30) | 17.7, 33.3, 32.6 MiB | slower |
+| duration format | loop ms | 149.0 ms | 206.0 ms | 159.0 ms | 1.37× (1.28 to 1.39) | 1.07× (1.06 to 1.07) | 19.5, 25.2, 24.3 MiB | similar |
+| empty loop | loop ms | 14.00 ms | 165.0 ms | 128.0 ms | 11.79× (10.88 to 11.85) | 9.07× (8.93 to 9.31) | 15.5, 12.9, 12.7 MiB | slower |
+| list format | loop ms | 97.00 ms | 331.0 ms | 250.0 ms | 3.76× (3.15 to 3.81) | 2.74× (2.68 to 2.80) | 16.2, 33.5, 32.5 MiB | slower |
+| locale compare | loop ms | 9.000 ms | 40.00 ms | 28.00 ms | 4.67× (4.44 to 4.75) | 3.50× (3.44 to 3.50) | 16.2, 12.9, 12.8 MiB | slower |
+| locale maximize | loop ms | 43.00 ms | 107.0 ms | 82.00 ms | 2.59× (2.42 to 2.61) | 1.93× (1.78 to 1.95) | 16.2, 20.2, 19.3 MiB | slower |
+| nf compact | loop ms | 43.00 ms | 98.00 ms | 75.00 ms | 2.12× (1.88 to 2.51) | 1.74× (1.61 to 1.74) | 16.2, 12.8, 12.7 MiB | slower |
+| nf construct | loop ms | 20.00 ms | 97.00 ms | 64.00 ms | 5.15× (4.71 to 6.05) | 3.60× (3.20 to 4.19) | 18.0, 19.7, 19.1 MiB | slower |
+| nf currency | loop ms | 181.0 ms | 213.0 ms | 164.0 ms | 1.06× (1.05 to 1.17) | 0.87× (0.80 to 0.89) | 16.2, 15.6, 14.8 MiB | faster |
+| nf decimal | loop ms | 123.0 ms | 209.0 ms | 143.0 ms | 1.92× (1.83 to 2.08) | 1.28× (1.10 to 1.29) | 16.2, 15.6, 14.8 MiB | slower |
+| nf percent | loop ms | 63.00 ms | 202.0 ms | 153.0 ms | 3.00× (2.94 to 3.63) | 2.29× (2.22 to 2.43) | 16.2, 15.1, 14.6 MiB | slower |
+| nf to parts | loop ms | 151.0 ms | 521.0 ms | 394.0 ms | 3.29× (2.97 to 3.87) | 2.44× (2.24 to 3.03) | 16.1, 44.8, 44.1 MiB | slower |
+| number tolocale | loop ms | 104.0 ms | 101.0 ms | 75.00 ms | 0.89× (0.81 to 0.97) | 0.72× (0.58 to 0.72) | 18.1, 19.1, 18.6 MiB | faster |
+| plural select | loop ms | 61.00 ms | 316.0 ms | 227.0 ms | 5.27× (4.21 to 5.28) | 3.58× (3.22 to 4.28) | 15.9, 12.7, 12.7 MiB | slower |
+| relative time | loop ms | 68.00 ms | 109.0 ms | 98.00 ms | 1.95× (1.95 to 2.18) | 1.96× (1.21 to 2.07) | 18.3, 12.8, 12.7 MiB | slower |
+| segmenter containing | loop ms | 44.00 ms | 93.00 ms | 51.00 ms | 2.10× (2.00 to 2.11) | 1.19× (1.14 to 1.20) | 16.0, 12.8, 12.7 MiB | slower |
+| segmenter graphemes | loop ms | 12.00 ms | 63.00 ms | 45.00 ms | 4.82× (4.50 to 8.40) | 3.75× (3.14 to 4.00) | 16.2, 19.0, 18.0 MiB | slower |
+| segmenter words | loop ms | 16.00 ms | 87.00 ms | 63.00 ms | 5.00× (4.74 to 5.62) | 3.71× (3.17 to 3.94) | 16.1, 23.6, 22.8 MiB | slower |
 
 ## CSS layout and cascade
 

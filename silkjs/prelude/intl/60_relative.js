@@ -85,10 +85,11 @@ const RT_AUTO_FUTURE=[
 const rtSlots=slots();
 
 function rtStarts(text,prefix){return text.slice(0,prefix.length)===prefix}
-function rtLanguage(locale){
+const rtLanguage=memo(function(locale){
   for(let i=0;i<RT_LANGUAGES.length;i++)if(rtStarts(locale,RT_LANGUAGES[i]))return i;
   return 0;
-}
+});
+const rtPolish=memo(function(locale){return rtStarts(locale,'pl')});
 // Classes: one, few, many, other.
 function rtPlural(polish,value){
   const n=abs(value);
@@ -99,7 +100,7 @@ function rtPlural(polish,value){
   return 2;
 }
 function rtUnitForm(locale,style,unit,category){
-  if(rtStarts(locale,'pl')){
+  if(rtPolish(locale)){
     if(style===0)return RT_PL_LONG[category][unit];
     if(unit===3||unit===7)return RT_PL_LONG[category][unit];
     if(unit===4)return category===0?'tydz.':'tyg.';
@@ -112,7 +113,7 @@ function rtUnitForm(locale,style,unit,category){
   return RT_FORMS[row][unit];
 }
 function rtAutoException(locale,unit,value){
-  if(rtStarts(locale,'pl'))return '';
+  if(rtPolish(locale))return '';
   let language=rtLanguage(locale);
   if(language>4)language=0;
   if(value===0)return language===0?RT_AUTO_ZERO[unit]:'';
@@ -162,7 +163,18 @@ function rtOf(o){
   return r;
 }
 // RelativeTimeFormat resolves only singular and plural unit names.
+// Unit names already resolved: the steps below are pure in the string.
+const rtUnitNames=create(null);
 function rtUnit(value){
+  if(typeof value==='string'){
+    const known=rtUnitNames[value];
+    if(known!==undefined)return known;
+  }
+  const unit=rtUnitUncached(value);
+  if(typeof value==='string')rtUnitNames[value]=unit;
+  return unit;
+}
+function rtUnitUncached(value){
   const text=toStr(value);
   if(text.indexOf('\0')!==-1)throw new RangeErr('invalid unit');
   let length=text.length>15?15:text.length;
@@ -218,7 +230,7 @@ function rtFormat(r,value,unitValue,parts){
       return array;
     }
   }
-  const unitText=rtUnitForm(r.locale,r.style,unit,rtPlural(rtStarts(r.locale,'pl'),value));
+  const unitText=rtUnitForm(r.locale,r.style,unit,rtPlural(rtPolish(r.locale),value));
   const language=rtLanguage(r.locale);
   const past=value<0||(value===0&&1/value<0)?1:0;
   const prefix=RT_PREFIXES[language][past],suffix=RT_SUFFIXES[language][past];
