@@ -24,6 +24,8 @@ import svg.animation { Edit, sampleTags }
 import svg.mesh
 import svg.vector
 pub import svg.vector { Raster as VectorRaster, coverRows }
+// Layer pool and rasterizer storage that a caller can keep across renders.
+pub import svg.layer { Scratch as RenderScratch }
 import svg.projection
 import svg.linear
 import svg.vector_effects as effects
@@ -64,6 +66,7 @@ import graphics.blend { Blend, blend }
 import graphics.filter { Region, convert }
 import std.text { trimAscii, startsWith, eqIgnoreAsciiCase }
 pub import svg.gradient { Brush, Spread }
+import svg.gradient { GradientCache }
 import svg.gradient { prepare, bbox }
 import svg.gradient
 import svg.image_sampling as imageSampling
@@ -94,6 +97,16 @@ import std.mem.system { makeSystemAllocator }
 
 // Clip paths and masks being resolved, for reference cycles.
 struct ActiveClips { ids: [32]usize, count: usize };
+
+const NO_LOW_WATER: usize = @cast<usize>(0xffffffffffffffffu64);
+
+owned struct PaintCaches {
+  gradients: GradientCache,
+  tiles: tiles.TileCache,
+  // The lowest traversal budget that a check saw while a pattern cell
+  // renders. See noteBudget.
+  lowWater: usize,
+}
 
 struct Context<'a> {
   alloc: AllocRef,
@@ -147,7 +160,58 @@ struct Context<'a> {
   // first, as ProjectionClip chains select them in raster/cpu.silk.
   planes: [32]HalfPlane,
   planeCount: usize,
+  // Paint servers resolved for the top-level document. Contexts of other
+  // documents (external use, images) leave it unset.
+  paints: Option<*PaintCaches>,
 };
+
+
+impl PaintCaches {
+  fn make(a: AllocRef) -> Self {
+    value: Self = { GradientCache.make(a), tiles.TileCache.make(a), NO_LOW_WATER };
+    return value;
+  }
+}
+
+fn paintCachesOf<'a>(p: *PaintCaches) -> &'a mut PaintCaches {
+  unsafe { return &mut *p; }
+}
+
+
+// Every check of the traversal budget reports the value it sees, so that
+// a cached pattern cell is reused only when rendering it again could not
+// run out of budget at any check.
+fn noteBudget(ctx: &Context, value: usize) {
+  if let .Some(p) = ctx.paints {
+    caches := paintCachesOf(p);
+    if (value < caches.lowWater) caches.lowWater = value;
+  }
+}
+
+// The bytes that decide how a pattern cell renders: the context it renders
+// from (without the dirty extent pointer, whose target only receives the
+// cell's touches), the pattern and content elements, the cell size and the
+// cell mapping and layout.
+fn tileFingerprint(ctx: &Context, index: usize, content: usize, width: usize, height: usize, mapping: Transform,
+    layout: &patterns.Layout, out: &mut Vec<u8>) -> bool {
+  out.clear();
+  copy := *ctx;
+  copy.dirty = @cast<*Region>(@cast<*void>(copy.scratch));
+  ids: [4]usize = { index, content, width, height };
+  return tiles.appendBytes(out, &copy) && tiles.appendBytes(out, &ids) && tiles.appendBytes(out, &mapping) &&
+    tiles.appendBytes(out, layout);
+}
+
+// prepare through the gradient cache of the document, when there is one.
+fn prepareBrush(ctx: &Context, b: &mut Brush, viewport: g.Point, vertices: &[Vertex], t: Transform,
+    paint: style.Paint, foreground: u32, opacity: u8) -> bool {
+  if let .Some(caches) = ctx.paints {
+    cache := paintCachesOf(caches);
+    return gradient.prepareCached(b, .Some(&mut cache.gradients), ctx.tags, ctx.sheets, viewport,
+      vertices, t, paint, foreground, opacity);
+  }
+  return prepare(b, ctx.tags, ctx.sheets, viewport, vertices, t, paint, foreground, opacity);
+}
 
 // mapping.silk clipRectangle: the half-planes that keep the device image
 // of rectangle under mapping, on the axes that clip.
@@ -201,6 +265,27 @@ fn touchAll(ctx: &Context) {
   unsafe { *ctx.dirty = whole(ctx.width, ctx.height); }
 }
 
+// graphics.math min and max, defined here so that the loop below inlines
+// them: the compiler does not inline functions across modules.
+inline fn lesser(a: f64, b: f64) -> f64 { return a < b ? a : b; }
+inline fn greater(a: f64, b: f64) -> f64 { return a > b ? a : b; }
+
+// color.opacity and color.over, defined here so that the per-pixel
+// composite loops inline them. Results are identical.
+inline fn scaled(src: u32, alpha: u32) -> u32 {
+  lo := (src & 0x00ff00ffu32) * alpha + 0x00800080u32;
+  hi := ((src >> 8) & 0x00ff00ffu32) * alpha + 0x00800080u32;
+  return (((lo + ((lo >> 8) & 0x00ff00ffu32)) >> 8) & 0x00ff00ffu32) |
+    ((((hi + ((hi >> 8) & 0x00ff00ffu32)) >> 8) & 0x00ff00ffu32) << 8);
+}
+
+inline fn overPixel(src: u32, dst: u32) -> u32 {
+  a := src & 255;
+  if (a == 255) return src;
+  if (a == 0) return dst;
+  return src + scaled(dst, 255 - a);
+}
+
 fn touchEdges(ctx: &Context, edges: &[Edge]) {
   if (edges.len == 0) return;
   x0 := edges[0].a.x;
@@ -209,10 +294,10 @@ fn touchEdges(ctx: &Context, edges: &[Edge]) {
   y1 := y0;
   for (j: usize = 0; j < edges.len; j++) {
     e := edges[j];
-    x0 = m.min(x0, m.min(e.a.x, e.b.x));
-    x1 = m.max(x1, m.max(e.a.x, e.b.x));
-    y0 = m.min(y0, m.min(e.a.y, e.b.y));
-    y1 = m.max(y1, m.max(e.a.y, e.b.y));
+    x0 = lesser(x0, lesser(e.a.x, e.b.x));
+    x1 = greater(x1, greater(e.a.x, e.b.x));
+    y0 = lesser(y0, lesser(e.a.y, e.b.y));
+    y1 = greater(y1, greater(e.a.y, e.b.y));
   }
   touch(ctx, around(x0, y0, x1, y1, ctx.width, ctx.height));
 }
@@ -531,8 +616,14 @@ fn pattern(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, vertic
   touchAll(ctx);
   if (eq(ctx.tags[index].name,"meshgradient")) return mesh.draw(ctx.alloc,ctx.tags,ctx.sheets,index,
       g.point(ctx.userWidth,ctx.userHeight),ctx.width,ctx.height,pixels,t,vertices,edges,evenOdd,opacity);
-  if (eq(ctx.tags[index].name,"hatch")) return hatch.draw(ctx.alloc,ctx.tags,ctx.sheets,index,
+  if (eq(ctx.tags[index].name,"hatch")) {
+    // The hatch counts down the budget by one per strip, so its last
+    // value bounds every value it checked.
+    drawn := hatch.draw(ctx.alloc,ctx.tags,ctx.sheets,index,
       g.point(ctx.userWidth,ctx.userHeight),ctx.width,ctx.height,pixels,t,vertices,edges,evenOdd,opacity,budget);
+    noteBudget(ctx,*budget);
+    return drawn;
+  }
   chain: [16]Tag = {};
   n: usize = 0;
   current := index;
@@ -601,6 +692,29 @@ fn pattern(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, vertic
   child.strokeHost = mapping;
   mapping = g.multiply(mapping,layout.content);
   key: tiles.Key = {index,child.width,child.height,child.userWidth,child.userHeight,w,h,mapping,inv,map};
+  // Without a display list, a cell rendered before for the same inputs is
+  // reused when its budget checks would all pass again.
+  direct := true;
+  if let .Some(_) = &mut output { direct = false; }
+  fingerprint := Vec<u8>.new(ctx.alloc);
+  caching := false;
+  if (direct && !ctx.plane.active) {
+    if let .Some(p) = ctx.paints {
+      if (tileFingerprint(ctx,index,content,child.width,child.height,mapping,&layout,&mut fingerprint)) {
+        caches := paintCachesOf(p);
+        if let .Some(hit) = caches.tiles.find(fingerprint.asSlice()) {
+          if (*budget > hit.deficit) {
+            noteBudget(ctx,*budget-hit.deficit);
+            *budget = *budget-hit.consumed;
+            unsafe { *ctx.dirty = hit.touched; }
+            return tiles.draw(ctx.alloc,pixels,ctx.width,ctx.height,edges,evenOdd,opacity,&key,hit.pixels);
+          }
+        } else {
+          caching = true;
+        }
+      }
+    }
+  }
   picture := DisplayList.make(ctx.alloc,child.width,child.height);
   retained := false;
   if let .Some(out) = &mut output {
@@ -621,7 +735,25 @@ fn pattern(ctx: &Context, pixels: &mut [u32], index: usize, t: Transform, vertic
       .Some(v) => v, .None => { return false; }
     };
   }
+  start := *budget;
+  outerLow := NO_LOW_WATER;
+  if (caching) if let .Some(p) = ctx.paints {
+    caches := paintCachesOf(p);
+    outerLow = caches.lowWater;
+    caches.lowWater = NO_LOW_WATER;
+  }
   if (!repeatedTile(&child,tile.asMutSlice(),index,content,mapping,&layout,initial,ancestry,budget,&mut picture,retained)) return false;
+  if (caching) if let .Some(p) = ctx.paints {
+    caches := paintCachesOf(p);
+    low := caches.lowWater;
+    if (outerLow < caches.lowWater) caches.lowWater = outerLow;
+    if (*budget <= start && (low == NO_LOW_WATER || low <= start)) {
+      consumed := start-*budget;
+      deficit := low == NO_LOW_WATER ? consumed : start-low;
+      if (deficit < consumed) deficit = consumed;
+      caches.tiles.store(ctx.alloc,fingerprint.asSlice(),tile.asSlice(),consumed,deficit,unsafe { *ctx.dirty });
+    }
+  }
   if let .Some(out) = output {
     indexInList := picture.patterns.len();
     if (!out.storeTile(key,tile,&mut picture)) return false;
@@ -905,7 +1037,7 @@ fn drawBounded(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform
   box := cells.len != 0 ? cells : user;
   fillBox := s.fill.contextual ? ctx.contextBox[..] : box;
   fillFrame := s.fill.contextual ? ctx.contextFrame : frame;
-  if (!prepare(&mut brush, ctx.tags, ctx.sheets, viewportSize, fillBox, fillFrame, s.fill, s.foreground, s.fillAlpha)) return false;
+  if (!prepareBrush(ctx, &mut brush, viewportSize, fillBox, fillFrame, s.fill, s.foreground, s.fillAlpha)) return false;
   if (ctx.plane.active && !gradient.project(&mut brush, &plane)) return false;
   fillPattern := s.fill.id.len == 0 ? 0 : tiled(ctx,s.fill.id);
   if (fillPattern != 0 || brush.count > 0 || (brush.solid & 255) != 0) {
@@ -922,7 +1054,7 @@ fn drawBounded(ctx: &Context, pixels: &mut [u32], path: &[Segment], t: Transform
   }
   lineBox := s.line.contextual ? ctx.contextBox[..] : box;
   lineFrame := s.line.contextual ? ctx.contextFrame : frame;
-  if (!prepare(&mut brush, ctx.tags, ctx.sheets, viewportSize, lineBox, lineFrame, s.line, s.foreground, s.lineAlpha)) return false;
+  if (!prepareBrush(ctx, &mut brush, viewportSize, lineBox, lineFrame, s.line, s.foreground, s.lineAlpha)) return false;
   if (ctx.plane.active && !gradient.project(&mut brush, &plane)) return false;
   linePattern := s.line.id.len == 0 ? 0 : tiled(ctx,s.line.id);
   if ((linePattern != 0 || brush.count > 0 || (brush.solid & 255) != 0) && s.stroke.width > 0.0) {
@@ -991,7 +1123,7 @@ fn mask(ctx: &Context, space: Space, id: str, mode: str, pixels: &mut [u32], wri
     for (i := y * w + covered.x0; i < y * w + covered.x1; i++) {
       c := src[i];
       a := alpha ? c & 255 : ((c >> 24) * 2125 + ((c >> 16) & 255) * 7154 + ((c >> 8) & 255) * 721 + 5000) / 10000;
-      pixels[i] = color.opacity(a,@cast<u8>(pixels[i] & 255)) & 255;
+      pixels[i] = scaled(a, pixels[i] & 255) & 255;
     }
   }
   *written = merge(*written, covered);
@@ -1087,6 +1219,7 @@ fn referencedClip(ctx: &Context, tree: &mut ClipTree, s: &Style, t: Transform, b
 // and text clip; groups, symbols, nested svg, switch and images do not.
 fn clipChild(ctx: &Context, tree: &mut ClipTree, index: usize, parent: Transform, inherited: Style,
     ancestry: &mut [Element], depth: usize, active: &mut ActiveClips, budget: &mut usize) -> Option<usize> {
+  noteBudget(ctx,*budget);
   if (depth+1 >= ancestry.len || *budget == 0) return .None;
   *budget = *budget-1;
   tag := ctx.tags[index];
@@ -1149,6 +1282,7 @@ fn referencedClip(ctx: &Context, tree: &mut ClipTree, s: &Style, t: Transform, b
   idx := find(ctx.tags,"clipPath",s.clip);
   if (idx == 0) return .Some(NO_CLIP);
   for (i: usize = 0; i < active.count; i++) if (active.ids[i] == idx) return .Some(NO_CLIP);
+  noteBudget(ctx,*budget);
   if (active.count >= 32 || *budget == 0) return .None;
   *budget = *budget-1;
   tag := ctx.tags[idx];
@@ -1298,7 +1432,10 @@ fn masks(ctx: &Context, space: Space, s: Style, pixels: &mut [u32], area: Region
   visit := known(ctx, pixels.len, area);
   maskBytes := accum.asSlice();
   for (y := visit.y0; y < visit.y1; y++) {
-    for (i := y * w + visit.x0; i < y * w + visit.x1; i++) pixels[i] = color.opacity(pixels[i], @cast<u8>(maskBytes[i]));
+    for (i := y * w + visit.x0; i < y * w + visit.x1; i++) {
+      level := maskBytes[i] & 255;
+      if (level != 255) pixels[i] = level == 0 ? 0 : scaled(pixels[i], level);
+    }
   }
   giveLayer(ctx, accum, held);
   return true;
@@ -1565,6 +1702,7 @@ fn embeddedSource(ctx: &Context, attrs: str, space: Space, s: Style, fixed: Opti
   }
   nestedCtx: Context = { ctx.alloc, list, styles, ctx.width, ctx.height, userW, userH,
     m.scaledLength(userW, userH)/m.sqrt(2.0), 0, false, {}, Option<Region>.None, ctx.imageDepth+1, 0, ctx.fonts, ctx.aliases,frame,target,ctx.profiles[..0],{},{},ctx.plane,{},.None,uw,uh,.None,0,{},ctx.dirty,ctx.scratch,.None,ctx.activeMasks,g.identity(),{},{},0,g.identity(),.None,style.Units.make(300.0,150.0),frame };
+  nestedCtx.paints = .None;
   nestedCtx.planes = ctx.planes;
   nestedCtx.planeCount = ctx.planeCount;
   ancestry: [64]Element = {};
@@ -1678,6 +1816,7 @@ fn paintDocument(ctx: &Context, pixels: &mut [u32], xmlSource: str, glyph: usize
   empty := Vec<Font>.new(ctx.alloc);
   nestedCtx: Context = { ctx.alloc,list,sheets.asSlice(),ctx.width,ctx.height,em,em,em,0,false,{},
     Option<Region>.None,ctx.imageDepth+1,target,empty.asSlice(),ctx.aliases[..0],g.identity(),"",ctx.profiles[..0],{},{},{},{},.None,em,em,.None,0,{},ctx.dirty,ctx.scratch,.None,{},g.identity(),{},{},0,g.identity(),.None,style.Units.make(300.0,150.0),ctx.screen };
+  nestedCtx.paints = .None;
   nestedCtx.planes = ctx.planes;
   nestedCtx.planeCount = ctx.planeCount;
   initial := style.initial();
@@ -1909,6 +2048,7 @@ fn externalUse(ctx: &Context, pixels: &mut [u32], attrs: str, url: str, t: Trans
   if (target == 0 && sep < url.len) return true;
   local := *ctx;
   local.tags = nodes;
+  local.paints = .None;
   local.activePatterns = {};
   local.selectors = .None;
   local.hostCount = 0;
@@ -1939,6 +2079,7 @@ fn originAt(ctx: &Context, attrs: str, tx: Transform) -> Transform {
 
 fn contextBounds(ctx: &Context, index: usize, parent: Transform, box: &mut [Vertex], seen: &mut bool,
     budget: &mut usize) -> bool {
+  noteBudget(ctx,*budget);
   if (*budget == 0) return false;
   *budget = *budget - 1;
   tag := ctx.tags[index];
@@ -2385,6 +2526,7 @@ fn ownBounds(ctx: &Context, index: usize, t: Transform, s: Style, ancestry: &mut
 
 fn boundsOf(ctx: &Context, index: usize, parent: Transform, inherited: Style, ancestry: &mut [Element],
     depth: usize, out: &mut Extent, budget: &mut usize) -> bool {
+  noteBudget(ctx,*budget);
   if (depth >= ancestry.len || *budget == 0) return false;
   *budget = *budget-1;
   tag := ctx.tags[index];
@@ -2559,6 +2701,7 @@ fn filterSurface(ctx: &Context, childCtx: &Context, layer: &mut [u32], backdrop:
 
 fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, inherited: Style,
   ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
+  noteBudget(ctx,*budget);
   if (depth >= ancestry.len || *budget == 0) return false;
   *budget = *budget - 1;
   tag := ctx.tags[index];
@@ -2703,11 +2846,22 @@ fn element(ctx: &Context, pixels: &mut [u32], index: usize, parent: Transform, i
   area := tracked ? extent : whole(pixels.len, 1);
   w := tracked ? ctx.width : pixels.len;
   src := layer.asSlice();
-  for (y := area.y0; y < area.y1; y++) {
-    for (i := y * w + area.x0; i < y * w + area.x1; i++) {
-      foreground := color.opacity(src[i],s.opacity);
-      pixels[i] = s.linearRgb && s.blend == Blend.Normal ? linear.over(foreground,pixels[i]) :
-          blend(foreground,pixels[i],s.blend,true);
+  if (s.blend == Blend.Normal && !s.linearRgb) {
+    level := @cast<u32>(s.opacity);
+    for (y := area.y0; y < area.y1; y++) {
+      for (i := y * w + area.x0; i < y * w + area.x1; i++) {
+        c := src[i];
+        if (c == 0) continue;
+        pixels[i] = overPixel(level == 255 ? c : scaled(c, level), pixels[i]);
+      }
+    }
+  } else {
+    for (y := area.y0; y < area.y1; y++) {
+      for (i := y * w + area.x0; i < y * w + area.x1; i++) {
+        foreground := color.opacity(src[i],s.opacity);
+        pixels[i] = s.linearRgb && s.blend == Blend.Normal ? linear.over(foreground,pixels[i]) :
+            blend(foreground,pixels[i],s.blend,true);
+      }
     }
   }
   touch(ctx, area);
@@ -2842,7 +2996,7 @@ fn recordShape(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segme
     opacity := line ? s.lineAlpha : s.fillAlpha;
     box := paint.contextual ? ctx.contextBox[..] : (cells.len != 0 ? cells : points);
     frame := paint.contextual ? ctx.contextFrame : t;
-    if (!prepare(&mut brush,ctx.tags,ctx.sheets,vp,box,frame,paint,s.foreground,opacity)) return false;
+    if (!prepareBrush(ctx,&mut brush,vp,box,frame,paint,s.foreground,opacity)) return false;
     tile := paint.id.len > 0 ? tiled(ctx,paint.id) : 0;
     target := !cmd.ignoreHit && takesPointer(&s,line);
     draw := s.visible && (tile != 0 || brush.count > 0 || (brush.solid&255) != 0);
@@ -3068,6 +3222,7 @@ fn insideRaster(list: &[Tag], index: usize) -> bool {
 
 fn recordElement(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usize, parent: Transform,
     inherited: Style, ancestry: &mut [Element], depth: usize, budget: &mut usize) -> bool {
+  noteBudget(ctx,*budget);
   if (depth >= ancestry.len || *budget == 0) return false;
   *budget = *budget-1;
   tag := ctx.tags[index];
@@ -3144,6 +3299,10 @@ fn recordElement(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usiz
 fn process(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [u32],
     faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str, fragment: str) -> bool;
 
+fn processWith(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [u32],
+    faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str, fragment: str,
+    retained: Option<&mut Scratch>) -> bool;
+
 // Renders to a caller-owned buffer of premultiplied 0xRRGGBBAA pixels.
 // A false result invalidates the output. No external resources are opened.
 pub fn renderWithFonts(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [u32], faces: &[Font]) -> bool;
@@ -3183,6 +3342,16 @@ pub fn renderView(a: AllocRef, source: str, width: usize, height: usize, pixels:
   return process(a,source,width,height,pixels,faces,.None,cssWidth,cssHeight,"",fragment);
 }
 
+// renderView with the layer pool and rasterizer storage of a RenderScratch
+// that the caller keeps across renders, so that repeated renders reuse them
+// instead of allocating and freeing them each time. The output is the same.
+pub fn renderViewWith(scratch: &mut RenderScratch, a: AllocRef, source: str, width: usize, height: usize,
+    pixels: &mut [u32], faces: &[Font], cssWidth: f64, cssHeight: f64, fragment: str) -> bool {
+  if (width == 0 || height == 0 || height > pixels.len / width || width * height != pixels.len) return false;
+  if (!(cssWidth > 0.0 && cssHeight > 0.0)) return false;
+  return processWith(a,source,width,height,pixels,faces,.None,cssWidth,cssHeight,"",fragment,.Some(scratch));
+}
+
 pub fn recordAtSize(a: AllocRef, source: str, width: usize, height: usize, faces: &[Font],
     cssWidth: f64, cssHeight: f64) -> Option<DisplayList> {
   if (width == 0 || height == 0 || height > 67108864 / width || !(cssWidth > 0 && cssHeight > 0)) return .None;
@@ -3211,6 +3380,18 @@ pub fn record(a: AllocRef, source: str, width: usize, height: usize, faces: &[Fo
   return recordView(a,source,width,height,faces,"");
 }
 
+// record with the layer pool and rasterizer storage of a RenderScratch that
+// the caller keeps across frames. The display list is the same.
+pub fn recordWith(scratch: &mut RenderScratch, a: AllocRef, source: str, width: usize, height: usize,
+    faces: &[Font]) -> Option<DisplayList> {
+  if (width == 0 || height == 0 || height > 67108864 / width) return .None;
+  out := DisplayList.make(a,width,height);
+  empty: [1]u32 = {};
+  if (!processWith(a,source,width,height,empty[..0],faces,.Some(&mut out),@cast<f64>(width),@cast<f64>(height),"","",
+      .Some(scratch))) return .None;
+  return .Some(out);
+}
+
 pub fn recordView(a: AllocRef, source: str, width: usize, height: usize, faces: &[Font], fragment: str) -> Option<DisplayList> {
   if (width == 0 || height == 0 || height > 67108864 / width) return .None;
   out := DisplayList.make(a,width,height);
@@ -3236,6 +3417,11 @@ fn processTags(a: AllocRef, list: &mut [Tag], width: usize, height: usize, pixel
     faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str,
     cache: Option<&prepared.Store>, fragment: str, standaloneImage: bool, external: Option<&Catalog>, host: Option<&Host>) -> bool;
 
+fn processTagsWith(a: AllocRef, list: &mut [Tag], width: usize, height: usize, pixels: &mut [u32],
+    faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str,
+    cache: Option<&prepared.Store>, fragment: str, standaloneImage: bool, external: Option<&Catalog>, host: Option<&Host>,
+    retained: Option<&mut Scratch>) -> bool;
+
 // Render already decoded SVG markup using a document-level author sheet
 // selection (including processing instructions, titles and media).
 pub fn renderWithStyles(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [u32],
@@ -3248,6 +3434,12 @@ pub fn renderWithStyles(a: AllocRef, source: str, width: usize, height: usize, p
 
 fn process(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [u32],
     faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str, fragment: str) -> bool {
+  return processWith(a,source,width,height,pixels,faces,recording,cssWidth,cssHeight,targetId,fragment,.None);
+}
+
+fn processWith(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [u32],
+    faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str, fragment: str,
+    retained: Option<&mut Scratch>) -> bool {
   decoded := Vec<u8>.new(a);
   if (compressed(source)) {
     decoded = match decompress(a,source) { .Some(v) => v, .None => { return false; } };
@@ -3255,12 +3447,23 @@ fn process(a: AllocRef, source: str, width: usize, height: usize, pixels: &mut [
   }
   tags := Vec<Tag>.new(a);
   if (!xml.parse(source, &mut tags)) return false;
-  return processTags(a,tags.asMutSlice(),width,height,pixels,faces,recording,cssWidth,cssHeight,targetId,.None,fragment,false,.None,.None);
+  return processTagsWith(a,tags.asMutSlice(),width,height,pixels,faces,recording,cssWidth,cssHeight,targetId,.None,fragment,
+    false,.None,.None,retained);
 }
 
 fn processTags(a: AllocRef, list: &mut [Tag], width: usize, height: usize, pixels: &mut [u32],
     faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str,
     cache: Option<&prepared.Store>, fragment: str, standaloneImage: bool, external: Option<&Catalog>, host: Option<&Host>) -> bool {
+  return processTagsWith(a,list,width,height,pixels,faces,recording,cssWidth,cssHeight,targetId,cache,fragment,
+    standaloneImage,external,host,.None);
+}
+
+// processTags with the layer pool and rasterizer storage of retained, when
+// the caller keeps them across renders, or of a scratch for this render.
+fn processTagsWith(a: AllocRef, list: &mut [Tag], width: usize, height: usize, pixels: &mut [u32],
+    faces: &[Font], recording: Option<&mut DisplayList>, cssWidth: f64, cssHeight: f64, targetId: str,
+    cache: Option<&prepared.Store>, fragment: str, standaloneImage: bool, external: Option<&Catalog>, host: Option<&Host>,
+    retained: Option<&mut Scratch>) -> bool {
   initial := style.initial();
   media: Option<&Media> = .None;
   initial.units = style.Units.make(cssWidth,cssHeight);
@@ -3337,12 +3540,20 @@ fn processTags(a: AllocRef, list: &mut [Tag], width: usize, height: usize, pixel
   active := expanded.len() > 0 ? expanded.asSlice() : faces;
   topExtent := whole(width,height);
   scratch := Scratch.make(a,width*height);
+  scratchRef := @cast<*Scratch>(&mut scratch);
+  if let .Some(kept) = retained {
+    kept.fit(width*height);
+    scratchRef = @cast<*Scratch>(kept);
+  }
   ctx: Context = { a, list, sheets.asSlice(), width, height, cssWidth, cssHeight, 0.0, 0, false, {}, Option<Region>.None, 0, 0, active,aliases.asSlice(),g.identity(),targetId,profiles.asSlice(),{},{},{},{},cache,cssWidth,cssHeight,media,0,{},
-    @cast<*Region>(&mut topExtent),@cast<*Scratch>(&mut scratch),.None,{},g.identity(),{},{},0,g.identity(),.None,
+    @cast<*Region>(&mut topExtent),scratchRef,.None,{},g.identity(),{},{},0,g.identity(),.None,
     style.inheritUnits(&initial.units,get(list[0].attrs,"font-size"),""),
     g.scale(@cast<f64>(width)/cssWidth,@cast<f64>(height)/cssHeight) };
   index := RuleIndex.make(a,sheets.asSlice());
   if let .Some(v) = &mut index { ctx.rules = .Some(@cast<*RuleIndex>(v)); }
+  paintCaches := PaintCaches.make(a);
+  cachesRef: &mut PaintCaches = &mut paintCaches;
+  ctx.paints = .Some(@cast<*PaintCaches>(cachesRef));
   // Selector subjects need attributes and siblings only with stylesheets.
   selectorFields := Vec<selectorAttributes.Attribute>.new(a);
   selectorRows: Option<selectorTree.Tree> = .None;
@@ -3494,8 +3705,23 @@ pub fn renderAtTime(a: AllocRef, source: str, width: usize, height: usize, pixel
 
 // Record a retained host tree without serializing and reparsing its markup.
 // Validate the preorder ranges and keep temporary style edits private.
+fn recordTreeIn(a: AllocRef, tags: &[Tag], width: usize, height: usize, faces: &[Font],
+    cssWidth: f64, cssHeight: f64, host: &Host, retained: Option<&mut Scratch>) -> Option<DisplayList>;
+
 pub fn recordTree(a: AllocRef, tags: &[Tag], width: usize, height: usize, faces: &[Font],
     cssWidth: f64, cssHeight: f64, host: &Host) -> Option<DisplayList> {
+  return recordTreeIn(a,tags,width,height,faces,cssWidth,cssHeight,host,.None);
+}
+
+// recordTree with the layer pool and rasterizer storage of a RenderScratch
+// that the caller keeps across frames.
+pub fn recordTreeWith(scratch: &mut RenderScratch, a: AllocRef, tags: &[Tag], width: usize, height: usize,
+    faces: &[Font], cssWidth: f64, cssHeight: f64, host: &Host) -> Option<DisplayList> {
+  return recordTreeIn(a,tags,width,height,faces,cssWidth,cssHeight,host,.Some(scratch));
+}
+
+fn recordTreeIn(a: AllocRef, tags: &[Tag], width: usize, height: usize, faces: &[Font],
+    cssWidth: f64, cssHeight: f64, host: &Host, retained: Option<&mut Scratch>) -> Option<DisplayList> {
   if (width==0 || height==0 || height>67108864/width || !(cssWidth>0 && cssHeight>0) ||
       tags.len==0 || tags.len>262144 || !eq(tags[0].name,"svg") || tags[0].end!=tags.len) return .None;
   ends: [64]usize={};
@@ -3509,8 +3735,8 @@ pub fn recordTree(a: AllocRef, tags: &[Tag], width: usize, height: usize, faces:
   match list.pushSlice(tags) { .Ok(_)=>{},.Err(_)=>{return .None;} };
   out:=DisplayList.make(a,width,height);
   empty: [1]u32={};
-  if (!processTags(a,list.asMutSlice(),width,height,empty[..0],faces,.Some(&mut out),cssWidth,cssHeight,
-      "",.None,"",false,.None,.Some(host))) return .None;
+  if (!processTagsWith(a,list.asMutSlice(),width,height,empty[..0],faces,.Some(&mut out),cssWidth,cssHeight,
+      "",.None,"",false,.None,.Some(host),retained)) return .None;
   return .Some(out);
 }
 
