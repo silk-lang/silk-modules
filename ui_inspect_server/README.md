@@ -41,11 +41,13 @@ Run `vel build --target ui-inspect-cli`, `vel build --target ui-inspect-mcp` and
 Drain `dispatchNext` between host reactions or use `state.beginNext` and `state.finishNext` when the host can cancel defaults. Call `state.observe` before clearing each batch of event records. Framing resumes when `afterFrame` or `afterFrameScene` confirms settlement. The latter accepts composed RGBA pixels and a pending flag. The first screenshot requests a fresh frame, and the server retains subsequent scenes for 120 frames after the most recent request. PNG encoding is synchronous. Hosts can supply declaration details, paint samples, style counters and timing data through [Protocol](../loom/retained_inspector.vel):
 
 * `addSheet(name, source)` registers a stylesheet whose matching rules `inspect` and `styles` list.
-* `restyled(status, full, cause)` reports each restyle from `silkui.styled.Styled`, with one of the `CAUSE_*` numbers for a full pass. It fills the style members of `stats` and `style.fullCauses`. Layout members come from the tree.
+* `styled(tree, engine)` takes a `silkui.styled.Styled` engine after each restyle: its pass, its cause for a full pass, its stylesheet, node identities, inline styles and computed paint. [retained_styled.vel](../loom/retained_styled.vel) runs a whole frame this way: restyle, report, inspector edits, layout, draw and timing.
+* `restyled(status, full, cause)` reports a restyle from any other engine, with one of the `CAUSE_*` numbers for a full pass. It fills the style members of `stats` and `style.fullCauses`. Layout members come from the tree.
+* `input(tree, input, handleMs)` times a dispatched input to the frame that shows it, for `performance`. `timeline.timed(layoutMs, paintMs)` gives the next frame's times.
 * `windowOpened()` and `gpuReady()` mark startup steps for `performance`. The first drawn frame completes `startup`.
 * A host that reads frames back from the GPU sets `state.liveFrames`. While `wantsCopy()` is true, it passes the next copy to `afterLiveFrame(tree, rows, stride, width, height, bgra, pending)`. The screenshot reply then carries `"source":"gpu"`.
 
-For a live fixture, also build `vel build --target loom-host-tests` and run `python3 tools/inspect/test_clients.py .vel-cache/out --live` from the repository root. This check starts a local inbox tree and verifies MCP requests, click event delivery, node screenshots, waits and errors through the actual Unix socket.
+For a live fixture, also build `vel build --target loom-host-tests` and run `python3 tools/inspect/test_clients.py .vel-cache/out --live` from the repository root. This check starts a local inbox tree and verifies MCP requests, click event delivery, node screenshots, waits and errors through the actual Unix socket. It then starts an app styled by `silkui.styled` and checks its style counters, full pass causes, matched rules, styled snapshot, frame times, startup and interactions.
 
 ## Application extensions
 
