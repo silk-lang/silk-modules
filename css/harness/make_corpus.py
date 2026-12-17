@@ -478,8 +478,7 @@ def cascade_cases():
                 lines.append(request("cascade", sheet, p, props, w, "768"))
     # Element trees: inheritance, wide keywords, layers, custom property chains
     # and shorthands resolved down a path, read as computed longhands. The
-    # oracle answers the top candidate without rollback and writes
-    # color-mix() as a placeholder, so revert and color expressions are left out.
+    # color expressions have their own cases below.
     tree_sheets = [
         "html { color: red; font-size: 10px; line-height: 2; letter-spacing: 1px; visibility: hidden; text-align: right } "
         "div { color: inherit; font-size: inherit; visibility: visible } p { letter-spacing: normal; text-align: inherit } "
@@ -520,6 +519,58 @@ def cascade_cases():
         for p in tree_paths:
             for w in ("1024", "480"):
                 lines.append(request("cascade", sheet, p, tree_props, w, "768"))
+    # revert and revert-layer: the oracle rolls the cascade back with the
+    # original's Rollback, so a lower layer decides, and revert in the author
+    # origin leaves the property unset (inherited or initial).
+    revert_sheets = [
+        "html{color:blue;margin-top:3px} p{color:red;margin-top:1px} .x{color:revert;margin-top:revert}",
+        "@layer a{p{color:red;margin-top:1px}} @layer b{p{color:revert-layer;margin-top:revert-layer}}",
+        "html{color:blue} @layer a{p{color:red}} @layer b{p{color:revert-layer}} p{color:revert-layer}",
+        "@layer a, b; @layer b{p{color:green}} @layer a{p{color:red}} p{color:REVERT-LAYER}",
+        "@layer a{p{margin:1px 2px}} p{margin:revert-layer} .x{margin-left:revert-layer}",
+        "@layer a{p{color:red !important;opacity:.5}} p{color:revert-layer !important;opacity:revert-layer}",
+        "@layer a{p{color:red}} @layer b{p{color:green !important}} p{color:revert-layer !important}",
+        "@layer a{p{--k:revert-layer;color:red}} @layer b{p{color:var(--k)}}",
+        "@layer a{p{color:red}} @layer b{p{--k:revert-layer}} p{color:var(--k, blue)}",
+        "@layer a{@layer b{p{color:red}} p{color:revert-layer}} @layer c{p{color:revert-layer}}",
+        "html{font-size:20px} @layer a{p{font-size:2em}} p{font-size:revert-layer} span{font-size:revert}",
+        "@media (min-width: 600px){@layer a{p{width:10px}}} @layer b{p{width:revert-layer}} p{width:revert-layer}",
+        "p{all:revert-layer} @layer a{p{color:red;width:1px}}",
+        "@layer a{p{color:red}} p{all:revert-layer} .x{color:revert}",
+    ]
+    # Color expressions: the oracle evaluates the original's ColorProgram and
+    # writes the sRGB result as written.value does.
+    spaces = ["srgb", "srgb-linear", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020", "xyz", "xyz-d50",
+              "xyz-d65", "lab", "oklab", "lch", "oklch", "hsl", "hwb"]
+    mixes = []
+    for i, sp in enumerate(spaces):
+        a, b = [("red", "blue"), ("#0f08", "rgb(10 20 30)"), ("hsl(120 50% 50%)", "oklch(70% 0.1 200)"),
+                ("lab(50 20 -30)", "white"), ("transparent", "rgb(255 0 0 / 25%)")][i % 5]
+        mixes.append("color-mix(in %s, %s, %s)" % (sp, a, b))
+        mixes.append("color-mix(in %s, %s 20%%, %s)" % (sp, a, b))
+        mixes.append("color-mix(in %s, %s 30%%, %s 30%%)" % (sp, a, b))
+    for hue in ("shorter", "longer", "increasing", "decreasing"):
+        for sp in ("hsl", "hwb", "lch", "oklch"):
+            mixes.append("color-mix(in %s %s hue, red, rgb(0 0 255))" % (sp, hue))
+    mixes += [
+        "color-mix(in srgb, color-mix(in oklab, red, blue), lime 25%)", "color-mix(in srgb, red 0%, blue 0%)",
+        "color-mix(in srgb, red 150%, blue)", "color-mix(in srgb, red, blue -10%)", "color-mix(red, blue)",
+        "color-mix(in oklab, red calc(10% + 5%), blue)", "color-mix(in lch, none, red)",
+        "rgb(from red r g 100)", "rgb(from #123456 calc(r * 2) g b / 50%)", "hsl(from red calc(h + 120) s l)",
+        "hwb(from rgb(10 20 30) h w b / alpha)", "lab(from red l a b)", "oklab(from blue l calc(a * -1) b)",
+        "lch(from green l c calc(h + 180))", "oklch(from #ff0000 calc(l * 0.5) c h)",
+        "color(from red srgb r g b)", "color(from lime display-p3 r g b / 0.5)", "rgb(from red 300 -5 b)",
+        "hsl(from color-mix(in srgb, red, blue) h s calc(l + 10%))", "rgb(from rgb(1 2 3 / 0.2) r g b / calc(alpha * 2))",
+        "color(display-p3 1 0 0)", "lab(200 0 0)", "oklch(50% 0.5 400deg)", "hwb(30 80% 80%)",
+    ]
+    for m in mixes:
+        sheet = "html{color:%s} p{border-top-color:%s;background-color:%s} span{outline-color:color-mix(in srgb, %s, white)}" % (m, m, m, m)
+        lines.append(request("cascade", sheet, "html > p > span", "color,border-top-color,background-color,outline-color", "1024", "768"))
+    revert_props = "color,margin-top,margin-left,margin-right,opacity,font-size,width"
+    for sheet in revert_sheets:
+        for p in ("html > p", "html > p.x", "html > div > p.x > span", "html.x > p"):
+            for w in ("1024", "480"):
+                lines.append(request("cascade", sheet, p, revert_props, w, "768"))
     return lines
 
 
