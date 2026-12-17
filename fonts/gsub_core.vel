@@ -6,12 +6,11 @@ import fonts.buffer { Glyph, ShapeError }
 import fonts.view { word, wide, fits, gdefList }
 import fonts.lookup { Lookup, cached, ignored, readSubtable }
 import fonts.context as context { Match, markUnsafe }
-import fonts.plan { Plan, StepView, stepValue, everywhere, everywhereIn }
+import fonts.plan { Plan, StepView, stepValue, everywhere, stepSetup }
 import fonts.accel
 import fonts.gpos_index
 import fonts.maps
 import fonts.ligature_index
-import fonts.complex { perSyllable, featureBit }
 import fonts.joining_tags as joining
 import fonts.trace
 import std.mem.allocator { AllocRef }
@@ -20,6 +19,8 @@ import std.collections.vec { Vec }
 import std.num { ctz64 }
 
 const MISS: usize = ~0usize;
+
+const MATCH_DEPTHS: usize = 3;
 
 pub owned struct State {
   saved: Vec<Glyph>,
@@ -45,10 +46,13 @@ pub owned struct State {
   stream: bool,
   tracing: bool,
   classOffset: usize,
+  // Match scratch for the first nesting depths, reused without zeroing.
+  // Allocated once at its full length, so held slots never move.
+  matches: Vec<Match>,
 }
 
 pub fn begin(n: usize, alloc: AllocRef) -> State {
-  s: State = { .saved = Vec<Glyph>.new(alloc) };
+  s: State = { .saved = Vec<Glyph>.new(alloc), .matches = Vec<Match>.new(alloc) };
   s.n = n;
   s.changed = true;
   s.random = 1;
@@ -444,20 +448,17 @@ fn adjustSlots(m: &mut Match, seq: usize, oldLen: usize, n: usize) -> bool {
 // Keep the three first-input masks in the step loop so that filtering
 // glyphs does not repeatedly load the lookup index.
 fn candidate(d: &accel.Digest, id: usize) -> bool {
-  return ((d.a >> ((id >> 4) & 63)) & (d.b >> (id & 63)) & (d.c >> ((id >> 6) & 63)) & 1) != 0;
+  return ((d.a >> ((id >> 4) & 63)) & 1) != 0 && ((d.b >> (id & 63)) & 1) != 0 && ((d.c >> ((id >> 6) & 63)) & 1) != 0;
 }
 
 fn applyAt(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph],
   at: usize, depth: usize) -> usize;
 
-fn contextual(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, t: str,
-  chained: bool, buf: &mut [Glyph], at: usize, depth: usize) -> usize {
+fn contextualWith(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, t: str,
+  chained: bool, buf: &mut [Glyph], at: usize, depth: usize, m: &mut Match) -> usize {
   cache := plan.indexes();
-  m: Match = {};
-  m.perSyllable = s.syllableOnly;
-  m.manualZwnj = s.manualZwnj;
-  m.manualZwj = !s.autoZwj;
-  if (!context.findIndexed(t, chained, l, buf[..s.n], at, &mut m, &mut s.budget,
+  context.reset(m, s.syllableOnly, s.manualZwnj, !s.autoZwj);
+  if (!context.findIndexed(t, chained, l, buf[..s.n], at, m, &mut s.budget,
       &cache.rules, (plan.bufferFlags & 64) != 0, &cache.maps)) {
     if ((plan.bufferFlags & 64) != 0) markUnsafe(buf, at, m.examined, 2);
     return MISS;
@@ -478,9 +479,25 @@ fn contextual(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, t: str,
     }
     next := applyAt(s, font, plan, &inner, buf, m.slots[seq], depth + 1);
     if (s.tracing) { _ := trace.indexed(plan, buf[..s.n], "end recursing to lookup ", index, ""); }
-    if (next != MISS && !adjustSlots(&mut m, seq, oldLen, s.n)) break;
+    if (next != MISS && !adjustSlots(m, seq, oldLen, s.n)) break;
   }
   return m.end;
+}
+
+fn contextual(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, t: str,
+  chained: bool, buf: &mut [Glyph], at: usize, depth: usize) -> usize {
+  // reset clears the fields read before they are written. Slots and
+  // probes are always written first, so the new slots need no zeroing.
+  if (s.matches.len() == 0) {
+    _ := unsafe { s.matches.extendUninitialized(MATCH_DEPTHS) };
+  }
+  if (depth >= s.matches.len()) {
+    deep: Match = {};
+    return contextualWith(s, font, plan, l, t, chained, buf, at, depth, &mut deep);
+  }
+  // Nested lookups use the next depth's slot, so this one stays intact.
+  m := unsafe { &mut *@cast<*Match>(&mut s.matches.asMutSlice()[depth]) };
+  return contextualWith(s, font, plan, l, t, chained, buf, at, depth, m);
 }
 
 fn substitute(s: &mut State, font: &Font, plan: &Plan, l: &Lookup, kind: usize, t: str,
@@ -656,14 +673,6 @@ pub fn wouldSubstitute(font: &Font, plan: &Plan, tag: usize, ids: &[usize]) -> b
   return false;
 }
 
-fn skipJoiner(plan: &Plan, tag: usize) -> bool {
-  common := tag == 0x63636d70 || tag == 0x6c6f636c;
-  if (plan.shaper != 0 && !common && tag != 0x7276726e) return false;
-  if (!joining.usesScript(plan.script)) return true;
-  return !(common || joining.isFeature(tag) || tag == 0x726c6967 || tag == 0x63616c74
-       || tag == 0x6c696761 || tag == 0x636c6967 || tag == 0x6d736574);
-}
-
 // applyStep with the plan's substitution steps viewed once per table.
 pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &mut [Glyph],
   step: usize) -> Result<usize, ShapeError> {
@@ -690,24 +699,14 @@ pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &
   l := cached(&cache.gsub, font.gsub, font.gdef, index);
   if (s.saved.len() > 0) s.saved.clear();
   s.step = step;
-  s.constantValue = everywhereIn(plan, v, step);
   s.tag = v.tags[step];
-  // With no user ranges and no other feature sharing this step,
-  // resolve joining forms, calt and Indic feature masks once.
-  s.dynamicValue = 0;
-  s.featureBit = 0;
-  if (s.constantValue == 0 && plan.featureCount == 0 &&
-      (step + 1 == ids.len || ids[step + 1] != index || stages[step + 1] != stages[step])) {
-    if (plan.shaper == 0 && (s.tag == 0x63616c74 || (joining.isFeature(s.tag) && joining.usesScript(plan.script)))) {
-      s.dynamicValue = @cast<usize>(v.values[step]);
-    } else if ((plan.shaper == 1 || plan.shaper == 2) && !joining.usesScript(plan.script)) {
-      s.featureBit = featureBit(s.tag);
-      if (s.featureBit != 0) s.dynamicValue = @cast<usize>(v.values[step]);
-    }
-  }
-  s.syllableOnly = plan.shaper != 0 && perSyllable(plan.shaper, s.tag);
-  s.autoZwj = skipJoiner(plan, s.tag);
-  s.manualZwnj = (plan.shaper == 1 || plan.shaper == 2) && !s.autoZwj;
+  setup := step < 512 && cache.setups[step].ready ? cache.setups[step] : stepSetup(plan, v, step);
+  s.constantValue = setup.constantValue;
+  s.dynamicValue = setup.dynamicValue;
+  s.featureBit = setup.featureBit;
+  s.syllableOnly = setup.syllableOnly;
+  s.autoZwj = setup.autoZwj;
+  s.manualZwnj = setup.manualZwnj;
   digest := accel.digest(&cache.substitutions, step);
   masks := accel.lowMasks(&cache.substitutions, ids.len);
   mask := 1u64 << (step & 63);
@@ -729,15 +728,23 @@ pub fn applyStepIn(s: &mut State, font: &Font, plan: &Plan, v: &StepView, buf: &
     while (read < s.n && !s.full) {
       // No glyph can change before the next candidate. Charge this whole
       // scan at once and stop before acting if the budget ran out.
+      // The digest holds every ID the exact low-glyph masks hold, so test
+      // it first: most glyphs fail its first mask, as in Silk's scan.
       start := read;
       limit := s.budget < s.n - read ? read + s.budget : s.n;
-      while (read < limit) {
-        id := buf[read].id;
-        if (id < masks.len ? (masks[id] & mask) != 0 : candidate(&digest, id)) break;
-        read++;
+      scan := buf[start..limit];
+      found: usize = 0;
+      while (found < scan.len) {
+        id := scan[found].id;
+        if (candidate(&digest, id) && (id >= masks.len || (masks[id] & mask) != 0)) break;
+        found++;
       }
-      visits := read - start + (read < limit ? 1 : 0);
-      if (!spend(s, visits) || read == limit) break;
+      read = start + found;
+      if (read == limit) {
+        _ := spend(s, found);
+        break;
+      }
+      if (!spend(s, found + 1)) break;
       if (value(s, plan, &buf[read]) == 0) { read++; continue; }
       next := applyAt(s, font, plan, &l, buf, read, 0);
       read = next == MISS ? read + 1 : next;

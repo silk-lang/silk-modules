@@ -26,6 +26,25 @@ pub struct Match {
   pub positioning: bool,
   pub manualZwnj: bool,
   pub manualZwj: bool,
+  // Probe scratch for indexed rule sets. Each set clears what it reads.
+  seq: Sequence,
+}
+
+// Reset a reused Match without clearing its slots or probes, which the
+// matchers write before they read them. Zeroing them cost more than the
+// match on short rule sets.
+pub fn reset(m: &mut Match, perSyllable: bool, manualZwnj: bool, manualZwj: bool) {
+  m.count = 0;
+  m.examined = 0;
+  m.actions = 0;
+  m.offset = 0;
+  m.end = 0;
+  m.start = 0;
+  m.stop = 0;
+  m.perSyllable = perSyllable;
+  m.positioning = false;
+  m.manualZwnj = manualZwnj;
+  m.manualZwj = manualZwj;
 }
 
 pub fn markUnsafe(buf: &mut [Glyph], start: usize, end: usize, flags: usize) {
@@ -276,6 +295,15 @@ struct Sequence {
   ahead: [4]Probe,
 }
 
+// An unprobed position has cost zero.
+fn clearProbes(seq: &mut Sequence, from: usize) {
+  for (i := from; i < 3; i++) seq.input[i].cost = 0;
+  for (i: usize = 0; i < 4; i++) {
+    seq.back[i].cost = 0;
+    seq.ahead[i].cost = 0;
+  }
+}
+
 fn probeClass(p: &mut Probe, t: str, table: usize, enc: &Encoding, cache: &maps.Index,
               l: &Lookup, buf: &[Glyph], from: usize, back: bool, perSyllable: bool) {
   *p = neighbor(l, buf, from, back, perSyllable);
@@ -366,13 +394,40 @@ fn sequenceRule(t: str, offset: usize, enc: &Encoding, l: &Lookup, buf: &[Glyph]
   return true;
 }
 
+// Most single-input chained rules fail on their first backtrack or
+// lookahead glyph. Reject those from the plan's copy of that value, with
+// the budget and high-water mark sequenceRule would leave.
+fn probeEdge(p: &mut Probe, back: bool, t: str, enc: &Encoding, cache: &maps.Index,
+  l: &Lookup, buf: &[Glyph], at: usize, perSyllable: bool) {
+  probeClass(p, t, back ? enc.back : enc.ahead, enc, cache, l, buf, at, back, perSyllable);
+}
+
+inline fn edgeRejects(edge: &rules.Edge, t: str, enc: &Encoding, l: &Lookup, buf: &[Glyph],
+  at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index, seq: &mut Sequence) -> bool {
+  if (edge.kind == rules.EDGE_NONE || *budget < 64) return false;
+  if (@cast<usize>(edge.aheadCount) > buf.len - at - 1) {
+    if (m.examined <= at) m.examined = at + 1;
+    return true;
+  }
+  back := edge.kind == rules.EDGE_BACK;
+  p := back ? &mut seq.back[0] : &mut seq.ahead[0];
+  if (p.cost == 0) probeEdge(p, back, t, enc, cache, l, buf, at, m.perSyllable);
+  if (!p.known || (p.found && p.id == @cast<usize>(edge.value))) return false;
+  if (m.examined <= at) m.examined = at + 1;
+  *budget = *budget - p.cost;
+  return true;
+}
+
 fn sequenceSet(t: str, set: usize, count: usize, enc: &Encoding, l: &Lookup,
-  buf: &[Glyph], at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index) -> bool {
-  seq: Sequence = {};
+  buf: &[Glyph], at: usize, m: &mut Match, budget: &mut usize, cache: &maps.Index,
+  edges: &[rules.Edge]) -> bool {
+  seq := unsafe { &mut *@cast<*Sequence>(&mut m.seq) };
+  clearProbes(seq, 0);
   for (i: usize = 0; i < count && *budget > 0; i++) {
     *budget = *budget - 1;
+    if (i < edges.len && edgeRejects(&edges[i], t, enc, l, buf, at, m, budget, cache, seq)) continue;
     off := word(t, set + 2 + i * 2);
-    if (off != 0 && sequenceRule(t, set + off, enc, l, buf, at, m, budget, cache, &mut seq)) return true;
+    if (off != 0 && sequenceRule(t, set + off, enc, l, buf, at, m, budget, cache, seq)) return true;
   }
   return false;
 }
@@ -380,7 +435,8 @@ fn sequenceSet(t: str, set: usize, count: usize, enc: &Encoding, l: &Lookup,
 fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.Entry,
   index: &rules.Index, cache: &maps.Index, l: &Lookup, buf: &[Glyph], at: usize,
   m: &mut Match, budget: &mut usize) -> bool {
-  if (entry.start == rules.MAX_GROUPS) return sequenceSet(t, set, count, enc, l, buf, at, m, budget, cache);
+  edges := rules.edgesOf(index, entry, count);
+  if (entry.start == rules.MAX_GROUPS) return sequenceSet(t, set, count, enc, l, buf, at, m, budget, cache, edges);
   second := neighbor(l, buf, at, false, m.perSyllable);
   value := classValue(t, enc, cache, &second, enc.input);
   if (entry.complete && second.known && (!second.found || (entry.seconds & rules.bit(value)) == 0)) {
@@ -388,7 +444,8 @@ fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.En
     rejectInput(m, budget, at, &second, count);
     return false;
   }
-  seq: Sequence = {};
+  seq := unsafe { &mut *@cast<*Sequence>(&mut m.seq) };
+  clearProbes(seq, 1);
   seq.input[0] = second;
   seq.input[0].id = value;
   i: usize = 0;
@@ -419,8 +476,12 @@ fn indexedSet(t: str, set: usize, count: usize, enc: &Encoding, entry: &rules.En
     stop := i + @cast<usize>(r.count == 0 ? r.second : r.count);
     while (i < stop && *budget > 0) {
       *budget = *budget - 1;
+      if (i < edges.len && edgeRejects(&edges[i], t, enc, l, buf, at, m, budget, cache, seq)) {
+        i++;
+        continue;
+      }
       off := word(t, set + 2 + i * 2);
-      if (sequenceRule(t, set + off, enc, l, buf, at, m, budget, cache, &mut seq)) return true;
+      if (sequenceRule(t, set + off, enc, l, buf, at, m, budget, cache, seq)) return true;
       i++;
     }
   }
@@ -509,7 +570,10 @@ fn matchRules(t: str, chained: bool, l: &Lookup, buf: &[Glyph], at: usize,
   }
   if (!extended && count >= 8) {
     match cache {
-      .Some(c) => { return sequenceSet(t, set, count, &enc, l, buf, at, matched, budget, c); },
+      .Some(c) => {
+        none: [1]rules.Edge = {};
+        return sequenceSet(t, set, count, &enc, l, buf, at, matched, budget, c, none[..0]);
+      },
       .None => {},
     };
   }
