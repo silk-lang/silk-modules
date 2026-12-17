@@ -335,6 +335,8 @@ struct Builder<'a> {
 // slot and the slot of its eval var object instead of named bindings.
 const NEW_TARGET_ENTRY: u32 = 0xfffffff0u32;
 const EVAL_VARS_ENTRY: u32 = 0xfffffff1u32;
+// A private name visible at a direct eval call: name, class depth.
+pub const PRIVATE_ENTRY: u32 = 0xfffffff2u32;
 
 fn outerDepth(e: &Builder) -> Result<u32,AllocError>;
 fn localSlot(e: &Builder, id: u32) -> u32;
@@ -551,7 +553,9 @@ impl Builder {
           owner = self.scopes.sites()[parent].frame;
           depth++;
         }
-        if (depth == 0) return self.simple(.Arguments);
+        // Global code and indirect eval have no arguments object: the
+        // name resolves like any other global.
+        if (depth == 0 && !(self.tree[owner].kind == Kind.Program && self.outer == NO_NODE && !self.parser.lexer.context.commonJSBody)) return self.simple(.Arguments);
         target := self.bc.routines.asSlice()[self.functions[owner]];
         if ((target.flags & CAPTURE_ARGUMENTS) != 0) {
           slot := target.slots-1;
@@ -657,10 +661,89 @@ impl Builder {
 
 fn emit(e: &mut Builder, id: u32) -> Result<bool, AllocError>;
 
+// Whether this may still be uninitialized: code of a derived constructor,
+// including arrows inside it.
+fn derivedThis(e: &Builder) -> bool {
+  owner := e.frame;
+  while (owner != NO_NODE && e.tree[owner].kind == Kind.Arrow) {
+    up := e.scopes.sites()[owner].parent;
+    if (up == NO_NODE) return false;
+    owner = e.scopes.sites()[up].frame;
+  }
+  if (owner == NO_NODE) return false;
+  flags := e.tree[owner].flags;
+  return e.tree[owner].kind == Kind.Method && (flags & ast.CONSTRUCTOR) != 0 && (flags & ast.DERIVED) != 0;
+}
+
 // The number of class bodies between a private name and the class that
 // declares it. The runtime follows that many outer class homes.
+// PrivateKey y for a name that no object can carry yet.
+pub const PRIVATE_UNBRANDED: u32 = 0xffff;
+
+fn declaresPrivate(e: &Builder, owner: u32, atom: u32) -> bool {
+  member := e.tree[owner].firstChild;
+  while (member != NO_NODE) {
+    node := e.tree[member];
+    if ((node.kind == Kind.Method || node.kind == Kind.Field) && node.firstChild != NO_NODE &&
+        e.tree[node.firstChild].kind == Kind.PrivateName && e.tree[node.firstChild].detail == atom) return true;
+    member = node.nextSibling;
+  }
+  return false;
+}
+
+// The class whose computed member key contains id, when no function lies
+// in between. Such a key runs in the frame enclosing that class.
+fn computedKeyClass(e: &Builder, id: u32) -> u32 {
+  sites := e.scopes.sites();
+  cursor := id;
+  while (true) {
+    up := sites[cursor].parent;
+    if (up == NO_NODE) return NO_NODE;
+    k := e.tree[up].kind;
+    if (k == Kind.Computed) {
+      member := sites[up].parent;
+      if (member != NO_NODE && (e.tree[member].kind == Kind.Method || e.tree[member].kind == Kind.Field) &&
+          e.tree[member].firstChild == up) {
+        owner := sites[member].parent;
+        if (owner != NO_NODE && e.tree[owner].kind == Kind.Class) return owner;
+      }
+    }
+    if (k == Kind.Function || k == Kind.Arrow || k == Kind.Method || k == Kind.StaticBlock || k == Kind.Class ||
+        k == Kind.Field || k == Kind.Program) return NO_NODE;
+    cursor = up;
+  }
+  return NO_NODE;
+}
+
+fn privateLookup(e: &Builder, atom: u32, id: u32) -> u32;
+
 fn privateDepth(e: &Builder, id: u32) -> u32 {
-  atom := e.tree[id].detail;
+  return privateLookup(e, e.tree[id].detail, id);
+}
+
+// Direct eval code reaches the private names of the caller's classes
+// through its eval table, past the classes of its own.
+fn outerPrivateDepth(e: &Builder, text: str) -> u32 {
+  if (e.outer == NO_NODE) return 0;
+  pool := e.bc.values.asSlice();
+  end := @cast<u32>(pool[e.outer].number);
+  for (j := e.outer + 1; j < end; j += 3) {
+    if (pool[j].tag == .Undefined && pool[j].id == PRIVATE_ENTRY && eq(e.bc.strings.text(pool[j+1].id), text))
+      return @cast<u32>(pool[j+2].number);
+  }
+  return 0;
+}
+
+fn privateLookup(e: &Builder, atom: u32, id: u32) -> u32 {
+  // A computed key of the declaring class runs before any object can
+  // carry its private names. Of an inner class, it runs outside it.
+  keyClass := computedKeyClass(e, id);
+  if (keyClass != NO_NODE) {
+    if (declaresPrivate(e, keyClass, atom)) return PRIVATE_UNBRANDED;
+    up := e.scopes.sites()[keyClass].parent;
+    if (up == NO_NODE) return 0;
+    return privateLookup(e, atom, up);
+  }
   sites := e.scopes.sites();
   depth: u32 = 0;
   current := sites[id].scope;
@@ -679,7 +762,15 @@ fn privateDepth(e: &Builder, id: u32) -> u32 {
     if (parent == NO_NODE) break;
     current = sites[parent].scope;
   }
-  return 0;
+  return depth + outerPrivateDepth(e, e.parser.lexer.atomName(atom));
+}
+
+fn hasPrivateEntry(e: &Builder, from: u32, name: u32) -> bool {
+  pool := e.bc.values.asSlice();
+  for (j := from; j + 2 < @cast<u32>(pool.len); j += 3) {
+    if (pool[j].tag == .Undefined && pool[j].id == PRIVATE_ENTRY && pool[j+1].id == name) return true;
+  }
+  return false;
 }
 
 fn key(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
@@ -1006,6 +1097,35 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
       try e.bc.values.push(number(@cast<f64>(load.y)));
     }
   }
+  // Private names of the classes around the call, innermost first.
+  classes: u32=0;
+  {
+    current:=scope;
+    while (@cast<usize>(current)<e.scopes.sites().len) {
+      if (e.tree[current].kind==Kind.Class) {
+        member:=e.tree[current].firstChild;
+        while (member!=NO_NODE) {
+          node:=e.tree[member];
+          if ((node.kind==Kind.Method || node.kind==Kind.Field) && node.firstChild!=NO_NODE &&
+              e.tree[node.firstChild].kind==Kind.PrivateName) {
+            atom:=e.tree[node.firstChild].detail;
+            text:=try e.name(atom);
+            if (!hasPrivateEntry(e,offset+1,text)) {
+              depth:=privateLookup(e,atom,callee);
+              try e.bc.values.push(item(.Undefined,PRIVATE_ENTRY));
+              try e.bc.values.push(item(.String,text));
+              try e.bc.values.push(number(@cast<f64>(depth)));
+            }
+          }
+          member=node.nextSibling;
+        }
+        classes++;
+      }
+      parent:=e.scopes.sites()[current].parent;
+      if (parent==NO_NODE) break;
+      current=e.scopes.sites()[parent].scope;
+    }
+  }
   if (e.outer!=NO_NODE) {
     end:=@cast<u32>(e.bc.values.asSlice()[e.outer].number);
     extra:=try outerDepth(e);
@@ -1013,6 +1133,13 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
       key:=e.bc.values.asSlice()[i];
       slot:=e.bc.values.asSlice()[i+1];
       hops:=e.bc.values.asSlice()[i+2].number;
+      if (key.tag==.Undefined && key.id==PRIVATE_ENTRY) {
+        if (hasPrivateEntry(e,offset+1,slot.id)) continue;
+        try e.bc.values.push(key);
+        try e.bc.values.push(slot);
+        try e.bc.values.push(number(hops+@cast<f64>(classes)));
+        continue;
+      }
       try e.bc.values.push(key);
       try e.bc.values.push(slot);
       try e.bc.values.push(number(hops+@cast<f64>(extra)));
@@ -1534,8 +1661,10 @@ fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
 fn classDefinition(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   n := e.tree[id];
   fid := e.functions[id];
-  // Computed instance field keys get a fresh slot per loop iteration
-  // before the initializer closure captures its environment.
+  // Computed instance field keys and the inner class name get a fresh
+  // slot per loop iteration before the class closures capture it.
+  inner := e.scopes.innerClassBinding(e.tree, id);
+  if (e.inLoop && inner != NO_NODE) { innerSlot := e.slots[inner]; try e.write(.Renew,1,innerSlot,0); }
   if (e.inLoop) {
     each := n.firstChild;
     while (each != NO_NODE) {
@@ -1560,6 +1689,10 @@ fn classDefinition(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   if (name!=NO_NODE) {
     try e.simple(.Dup);
     try e.variable(name, .Init, 0);
+  }
+  if (inner != NO_NODE) {
+    try e.simple(.Dup);
+    try e.hiddenBinding(inner, .Init);
   }
   // Key expressions run in class definition order. Park each static
   // key and initializer on the stack until all methods are installed.
@@ -1998,7 +2131,12 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
     try emit(e, right);
   } else if (k == Kind.Literal) try e.literal(n);
   else if (k == Kind.This) try e.simple(.This);
-  else if (k == Kind.Super) try e.simple(.Super);
+  else if (k == Kind.Super) {
+    // super.x and super[x] read the this binding first: in a derived
+    // constructor before super() that is a ReferenceError.
+    if (derivedThis(e)) { try e.simple(.This); try e.simple(.Pop); }
+    try e.simple(.Super);
+  }
   else if (k == Kind.Identifier) try e.variable(id, .Load, 0);
   else if (k == Kind.Array || k == Kind.Object) return aggregate(e, n);
   else if (k == Kind.Assignment || k == Kind.Update) return assignment(e, n);
@@ -2033,6 +2171,10 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
     parent:=e.tree[n.firstChild].kind == Kind.Super;
     try e.write(.Get, @cast<i32>(n.flags) | (parent ? 4 : 0), name, 0);
   } else if (k == Kind.Unary) {
+    // typeof and delete see through parentheses: (x) is still a reference.
+    if (op == tok.TOK_DELETE || op == tok.TOK_TYPEOF) {
+      while (e.tree[left].kind == Kind.Group) left = e.tree[left].firstChild;
+    }
     if (op == tok.TOK_DELETE && e.tree[left].kind == Kind.Member && e.tree[e.tree[left].firstChild].kind == Kind.Super) {
       // A super reference cannot be deleted. The this binding and the
       // key expression are evaluated first; the key is not converted.

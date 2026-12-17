@@ -1,0 +1,1 @@
+bench(10000, function (n) { var f = new Intl.RelativeTimeFormat('en', {numeric: 'auto'}); var u = ['second', 'minute', 'hour', 'day', 'week', 'month', 'year']; for (var i = 0; i < n; i++) mix(f.format((i % 11) - 5, u[i % 7])); });

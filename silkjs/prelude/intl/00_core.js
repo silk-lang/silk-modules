@@ -136,6 +136,17 @@ function slots(){
   return {set(o,record){new Slots(o,record);return record},get:Slots.get};
 }
 
+// Caches a pure function of one string (a locale tag) by its argument.
+function memo(fn){
+  const cache=create(null);
+  let count=0;
+  return function(key){
+    let v=cache[key];
+    if(v===undefined){v=fn(key);if(count++<512)cache[key]=v}
+    return v;
+  };
+}
+
 // Property definitions with the attributes of built-ins.
 function method(owner,name,fn,length){
   if(typeof name==='string'&&fn.name!==name)define(fn,'name',{value:name,configurable:true});
@@ -589,8 +600,20 @@ function canonicalizeOne(value){
     const t=localeTagOf(value);
     tag=t!==undefined?t:toTag(value);
   }else tag=toTag(value);
-  if(!isWellFormed(tag))throw new RangeErr('invalid language tag');
-  return canonicalize(tag);
+  return canonicalTag(tag);
+}
+// Canonical form of a tag, or RangeError. Pure in the tag, so results are
+// kept: locale resolution repeats the same few tags.
+let tagCache=create(null),tagCount=0;
+function canonicalTag(tag){
+  let v=tagCache[tag];
+  if(v===undefined){
+    if(!isWellFormed(tag))throw new RangeErr('invalid language tag');
+    v=canonicalize(tag);
+    if(++tagCount>512){tagCache=create(null);tagCount=1}
+    tagCache[tag]=v;
+  }
+  return v;
 }
 // CanonicalizeLocaleList as a list of strings.
 function localeList(locales){
