@@ -8,6 +8,7 @@ wall time, peak RSS and any timing the program prints about itself.
 from dataclasses import dataclass, field
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import statistics
@@ -78,6 +79,7 @@ class Context:
                 raise Skip(f"{src} is missing from the Silk checkout")
             dst = target / rel
             if dst.exists():
+                self._pin_silk_version(dst)
                 continue
             ignore = shutil.ignore_patterns("build", "node_modules", ".cache", ".git")
             if src.is_dir():
@@ -85,7 +87,32 @@ class Context:
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+            self._pin_silk_version(dst)
         return target
+
+    def _pin_silk_version(self, dst):
+        """A copied package leaves its workspace behind, and with it the
+        workspace's silk-version. Silk builds a package's tasks file even
+        with --ignore-silk-version, and refuses a manifest without one, so
+        copy the workspace pin into each copied [package] table."""
+        workspace = self.modules / "silk.toml"
+        if not workspace.exists():
+            return
+        pin = re.search(r'^silk-version\s*=\s*"([^"]+)"', workspace.read_text(), re.M)
+        if not pin:
+            return
+        manifests = [dst / "silk.toml"] if dst.is_dir() else []
+        if dst.is_dir():
+            manifests += [p for p in dst.rglob("silk.toml") if p != dst / "silk.toml"]
+        for manifest in manifests:
+            if not manifest.is_file():
+                continue
+            text = manifest.read_text()
+            if re.search(r"^silk-version\s*=", text, re.M) or not re.search(r"^\[package\]\s*$", text, re.M):
+                continue
+            text = re.sub(r"^\[package\]\s*$", f'[package]\nsilk-version = "{pin.group(1)}"', text,
+                          count=1, flags=re.M)
+            manifest.write_text(text)
 
     def silk_build(self, package_dir, binary, args=("--release",), profile="release"):
         """Run silk build in package_dir and return the built executable."""
