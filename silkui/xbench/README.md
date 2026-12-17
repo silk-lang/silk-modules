@@ -93,12 +93,12 @@ Each value is the median of 3 runs (1 cold and 2 warm):
 | scene | measure | silk-direct | vel-direct |
 |---|---|---:|---:|
 | feed | first paint | 883 | 618 |
-| | scroll ms/frame (cpu) | 1.63 (1.62) | 2.78 (2.75) |
+| | scroll ms/frame (cpu) | 1.63 (1.62) | 2.78 (2.75); 1.44 with scroll groups |
 | | sweep ms/frame (cpu) | 39.88 (39.61) | 2.87 (2.85) |
 | | mem loaded / swept | 286.1 / 289.7 | 261.9 / 264.0 |
 | wall | first paint | 81 | 31 |
 | | update ms/frame (cpu) | 10.65 (15.87) | 4.69 (4.63) |
-| | pan ms/frame (cpu) | 0.02 (0.02) | 3.86 (3.83) |
+| | pan ms/frame (cpu) | 0.02 (0.02) | 3.86 (3.83); 0.01 with scroll groups |
 | | mem loaded / end | 59.2 / 63.9 | 21.1 / 22.9 |
 | stream | first paint | 304 | 175 |
 | | stream ms/frame (cpu) | 15.30 (15.18) | 7.96 (7.87) |
@@ -156,12 +156,12 @@ The engine under them differs as follows.
    - Silk's windowless bench works at 2.0 device pixels. vel-direct works in CSS pixels.
    - `silkui/text_mask.vel` `MaskCache` keys glyphs at scale 1 only.
    - Each glyph raster has a quarter of Silk's pixels.
-8. **Scrolling rebuilds the paint list.**
-   - `Tree.scrollTo` moves every descendant node of the scroller (O(n) per scroll frame).
-   - vel-direct then rebuilds the whole paint list. The tree's layout is not run again.
-   - silk-direct's `pan` costs about 0.02 ms a frame. It evidently does no paint-list work on a frame that only moves a scroll offset.
-   - `graphics/ui_scene.vel` has `Scene.setScroll`, which could do the same, but vel-direct does not use it.
-   - This is why `pan` and `scroll` are slower in Vel.
+8. **Scrolling moves a painted scroll group.**
+   - A vertical scroller's content is painted inside a `uiScene` scroll group, culled to its box plus 720 px above and below (`BAND`).
+   - A scroll that stays within that band only moves the group's offset with `Scene.setScroll`; there is no new paint list. A scroll past it repaints.
+   - `Tree.scrollTo` still moves every descendant node of the scroller (O(n) per scroll frame), so hit testing and bounds stay current. That is most of what a `scroll` frame costs now.
+   - `VEL_DIRECT_VERIFY_SCROLL=1` repaints after every moved-group frame and compares the two scenes drawn by the CPU painter (boxes only; glyph textures are not given to it). wall and feed-200 matched on all 600 and 700 frames.
+   - The band makes repaints larger, which is why wall `update` went from about 4.8 to 7 ms a frame.
 9. **Paint is a `uiScene.Scene` list.**
    - The list holds quads with radii and borders, glyph quads, images and clips from `overflow`.
    - Each new glyph's alpha is copied into a CPU-side 2048×2048 atlas page. This is the "upload".

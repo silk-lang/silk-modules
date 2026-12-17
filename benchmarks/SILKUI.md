@@ -49,21 +49,21 @@ The full table, with least times, is [silkui-uibench.csv](silkui-uibench.csv).
 ## xbench cpu suite
 
 Three runs each (one cold), medians, `taskset -c 0-2`. Wall ms per frame (CPU ms per frame in
-brackets); memory is PSS. Node counts and driver frame counts are equal in every scene.
+brackets where recorded); memory is PSS. Node counts and driver frame counts are equal in every scene.
 
 | Scene | Measure | silk-direct | vel-direct |
 |---|---|---:|---:|
-| feed (61,176 nodes) | first paint | 912 ms | 561 ms |
-| | scroll | 1.79 (1.78) | 2.28 (2.25) |
-| | sweep | 51.0 (50.6) | 2.29 (2.27) |
-| | memory loaded / swept | 286 / 289 MB | 262 / 264 MB |
-| wall (2,897 nodes) | first paint | 94 ms | 35 ms |
-| | update | 12.5 (17.7) | 4.83 (4.75) |
-| | pan | 0.02 (0.02) | 3.87 (3.78) |
-| | memory loaded / end | 59 / 64 MB | 21 / 23 MB |
-| stream (18,231 nodes) | first paint | 315 ms | 171 ms |
-| | stream | 19.8 (19.7) | 11.0 (11.0) |
-| | memory loaded / streamed | 141 / 145 MB | 105 / 108 MB |
+| feed (61,176 nodes) | first paint | 912 ms | 479 ms |
+| | scroll | 1.79 (1.78) | 1.44 |
+| | sweep | 51.0 (50.6) | 3.16 |
+| | memory loaded / swept | 286 / 289 MB | 263 / 265 MB |
+| wall (2,897 nodes) | first paint | 94 ms | 34 ms |
+| | update | 12.5 (17.7) | 7.00 |
+| | pan | 0.02 (0.02) | 0.01 |
+| | memory loaded / end | 59 / 64 MB | 24 / 26 MB |
+| stream (18,231 nodes) | first paint | 315 ms | 156 ms |
+| | stream | 19.8 (19.7) | 9.21 |
+| | memory loaded / streamed | 141 / 145 MB | 106 / 109 MB |
 | churn | first paint | 16 ms | 53 ms |
 | | grow-1 / 2 / 3 | 210 / 227 / 213 | 48 / 47 / 50 |
 | | memory base | 33 MB | 130 MB |
@@ -75,9 +75,12 @@ at scale 1 and runs on one thread.
 
 Where Vel is behind:
 
-- **Scrolling** (`pan`, `scroll`): `Tree.scrollTo` moves every node and the paint list is built
-  again with per-primitive draw ordering (`BoundsTree` in `graphics/scene_bounds.vel`, 57% of
-  `wall`). Silk only moves a scroll offset.
+- **Scrolling**: vel-direct now paints a scroller's content in a scroll group with a 720 px band
+  and moves only the group's offset while the view stays in the band, as Silk's retained paint
+  does. `pan` went from 3.87 to 0.01 ms a frame and feed `scroll` from 2.28 to 1.44. What remains
+  is `Tree.scrollTo`, which moves the bounds of every node under the scroller (also the cause of
+  the 101× in `ScrollAnchoring.scroll_by`). The vel-direct numbers above for feed, wall and stream
+  are from the run with scroll groups; churn and Silk are from the run before.
 - **Churn memory**: nothing is given back after a clear. `GlyphStore` in `silkui/text_store.vel`
   never evicts and freed node slots keep their buffers. The fixed node slots also explain the
   130 MB base.
