@@ -1,4 +1,5 @@
 import {Calls} from '../../ui_js/web/browser/wire.mjs'
+import {UiWireBuilder} from './web/demos/ui-wire.js'
 import {create,globals} from 'webgpu'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
@@ -106,6 +107,30 @@ for(const profile of ['core','full']){
       assert.deepEqual([...(await canvas.pixels()).slice(0,4)],[0,255,0,255])
       e.destroySurface(ui)
       e.destroySurface(id)
+      // Stacking, pointer-events and text from lib/gfx/web/demos/worker-swarm
+      // and typography-extrusion. The mirror lists hit targets topmost first.
+      e.registerFont(readFileSync(new URL('../../ui_bench_chat/fonts/Inter-Regular.ttf',import.meta.url)))
+      const card='position: absolute; top: 10px; width: 60px; height: 30px;'
+      const stack=e.createUiSurface(128,128)
+      const build=(top10,first)=>{
+        const w=new UiWireBuilder()
+        if(first){
+          w.createBox(1).setRoot(1).setFontFamily(1,'Inter').setStyle(1,'width: 100%; height: 100%; position: relative;')
+          w.createBox(10).append(1,10).createBox(20).append(1,20)
+          w.createBox(22).setStyle(22,'pointer-events: none;').append(20,22)
+          w.createText(21).setText(21,'Mirror mirror on the wall, who is the fairest of them all').append(22,21)
+        }
+        return w.setStyle(10,card+` left: 10px; z-index: ${top10?5:1};`).setStyle(20,card+` left: 40px; z-index: ${top10?1:5};`).finish()
+      }
+      e.uiApplyMutations(stack,build(false,true))
+      const order=()=>e.uiHitSnapshot(stack).map(v=>v.nodeId)
+      assert.deepEqual(order(),[20,10,1])
+      e.uiApplyMutations(stack,build(true,false))
+      assert.deepEqual(order(),[10,20,1])
+      const text=e.extrudeUiSurface(stack,{depth:0.1,bevelSize:0,bevelSegments:0,scale:0.01,timeSec:0})
+      assert.ok(text.lineCount>=3&&text.glyphCount>=40&&text.triangleCount>0,`lines ${text.lineCount} glyphs ${text.glyphCount} triangles ${text.triangleCount}`)
+      e.destroyCustomMesh(text.mesh)
+      e.destroySurface(stack)
     }
     await e.gpuIdle()
     assert.deepEqual(errors,[])
