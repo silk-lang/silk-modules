@@ -24,7 +24,23 @@ for name in $targets; do
   if [ "$name" = studio ]; then
     # The Studio frame pipeline guest builds as its own package.
     vel_abs=$(command -v "$vel")
-    (cd gfx/wasm/studio && "$vel_abs" build --target "studio$([ "$backend" = llvm ] && echo -llvm)")
+    if [ "$backend" = llvm ]; then
+      # The driver links LLVM Wasm with wasm-ld's 64 KiB default stack and does
+      # not forward -Wl flags. CanvasEngine alone is larger than that, so link
+      # through a wasm-ld next to clang that adds the 16 MiB stack the other
+      # LLVM guests use (and the Direct linker's 1 MiB default exceeds).
+      tools=$(mktemp -d "$out/studio-tools.XXXXXX")
+      clang_bin=${VEL_CLANG:-$(command -v clang)}
+      ln -s "$clang_bin" "$tools/clang"
+      printf '#!/bin/sh\nexec %s -z stack-size=16777216 "$@"\n' \
+        "${WASM_LD:-$(dirname "$clang_bin")/wasm-ld}" >"$tools/wasm-ld"
+      chmod +x "$tools/wasm-ld"
+      rm -f gfx/wasm/studio/studio-llvm.wasm
+      (cd gfx/wasm/studio && VEL_CLANG="$PWD/../../../$tools/clang" "$vel_abs" build --no-cache --target studio-llvm)
+      rm -rf "$tools"
+    else
+      (cd gfx/wasm/studio && "$vel_abs" build --target studio)
+    fi
     cp "gfx/wasm/studio/studio-$backend.wasm" "$out/gfx-studio.wasm"
     echo "$out/gfx-studio.wasm"
     continue

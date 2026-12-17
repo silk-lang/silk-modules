@@ -82,10 +82,11 @@ renderer, and `studioFrames`/`studioFailures` count each path.
   composited in JS.
 - The npm package embeds the guest (`vel.studio` section) in the full profile
   only; core stays within its 1 MiB budget and keeps the compact renderer.
-- The LLVM build of the Studio guest currently traps: its `CanvasEngine` copies
-  overflow the wasm-ld default stack into `.bss`, clobbering the allocator
-  vtable. It needs a larger stack or an in-place constructor. The Direct build
-  is what ships.
+- The LLVM build links with a 16 MiB stack, like the other LLVM guests.
+  `CanvasEngine` is about 85 KiB, and the driver links LLVM Wasm with
+  wasm-ld's 64 KiB default stack and ignores `-Wl` flags. `build.sh` therefore
+  points `VEL_CLANG` at a temporary directory whose `wasm-ld` adds
+  `-z stack-size=16777216`. The Direct linker's default stack is 1 MiB.
 
 ## Validation
 
