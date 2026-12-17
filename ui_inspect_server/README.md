@@ -49,6 +49,8 @@ Drain `dispatchNext` between host reactions or use `state.beginNext` and `state.
 
 For a live fixture, also build `vel build --target loom-host-tests` and run `python3 tools/inspect/test_clients.py .vel-cache/out --live` from the repository root. This check starts a local inbox tree and verifies MCP requests, click event delivery, node screenshots, waits and errors through the actual Unix socket. It then starts an app styled by `silkui.styled` and checks its style counters, full pass causes, matched rules, styled snapshot, frame times, startup and interactions.
 
+GPU live frames have their own check, because they need a window, Dawn and Vulkan: `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json python3 loom/native_host/check.py` runs a styled app in a native window under Xvfb and checks that `screenshot` answers with `"source":"gpu"`, that the pixels match a CPU screenshot of the same scene, and that `performance` reports `gpuMs`. It skips when Dawn, the window bridge library, xvfb-run or a Vulkan driver is missing. See [loom/native_host](../loom/native_host/README.md).
+
 ## Application extensions
 
 Register each extension's JSON description through `inspector.state.extensions.extend`. The [registry](../loom/retained_extensions.vel) advertises namespaced commands and topics in the hello response. It suspends reading a requesting peer while its handler is pending. Other peers continue independently. Call `inspector.serveExtension(id, &mut handler)` each turn to process requests, publish changed topics and deliver remote view batches. Frame boundaries release coalesced topic updates.
