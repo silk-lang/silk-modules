@@ -126,6 +126,7 @@ every class exists, with that type's prototype as capture 1.
   largestUnit is day or smaller), `toPlainDate`, `toPlainTime`, `compare`, `from`.
 - PlainYearMonth: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
   `equals`, `until`/`since` without rounding, `toPlainDate`, `compare`, `from`.
+- PlainDate conversions `toPlainDateTime` (124), `toPlainYearMonth` (125), `toPlainMonthDay` (126) are installed in temporal.mjs.
 - PlainMonthDay: every getter, `toString`, `toJSON`, `with` (without `year`),
   `equals`, `toPlainDate`, `from` (bags without `year`).
 - Duration (ids 900-999, `runtime.vel` end of file, pure helpers in
