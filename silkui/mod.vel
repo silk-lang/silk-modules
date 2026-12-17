@@ -11,8 +11,10 @@ import std.text
 import layout.style_equal { sameStyle }
 import std.num { f32IsFinite }
 import std.mem.layout { AllocError }
-import silkui.css_frame as cssFrame { CssFrame }
-import css_layout { List, LayoutError }
+import silkui.css_frame as cssFrame { CssFrame, Inline, Piece }
+import silkui.css_inline as cssInline { TextFlow, Shape as TextShape, FirstLetter, LETTER_KEY }
+import silkui.css_text_measure { TextHooks }
+import css_layout { List, LayoutError, NodeId, Unit }
 pub import silkui.virtual_list { VirtualList, VirtualItem, VirtualOptions, VirtualRange }
 pub import silkui.role { Role, Orientation }
 pub import silkui.root_protocol { RootOptions, FIRST_ROOT }
@@ -390,6 +392,32 @@ pub struct Node {
   // as the shift they still owe (see Tree.scrollTo and Tree.placed).
   pendX: f32,
   pendY: f32,
+  // The text properties the node declares (Tree.setTextFlow), and those it
+  // uses after inheritance, for trees that lay out text (useTextLayout).
+  flow: TextFlow,
+  flowUsed: TextFlow,
+}
+
+// One line's piece of a laid-out text node (Tree.textPieces): its bytes
+// [start, end) of the node's text and their box, in the coordinates of
+// Tree.bounds.
+pub struct TextPiece {
+  pub start: usize, pub end: usize,
+  pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+}
+
+// A block's ::first-letter (Tree.setFirstLetter): what the host declared,
+// and after a frame the text node it took the letter from, the letter's
+// bytes there and its css text node.
+struct LetterEntry {
+  block: u32, generation: u64,
+  letter: FirstLetter,
+  target: u32, start: usize, end: usize, cssText: usize,
+}
+
+struct ShapeEntry {
+  node: u32, generation: u64,
+  shape: TextShape,
 }
 
 // The optional multi-root controller swaps only per-window state. Node
@@ -532,6 +560,14 @@ pub struct Tree<'a> {
   // structure, behavior, text, focus and press. Styled skips its
   // whole-tree index refresh while it holds.
   pub epoch: u64,
+  // Whether text lays out in css_layout's inline formatting, measured
+  // through the host's hooks (useTextLayout), and the floats' shapes and
+  // blocks' first letters that layout reads then.
+  textLayout: bool,
+  hooks: TextHooks,
+  shapes: List<ShapeEntry>,
+  letters: List<LetterEntry>,
+  pieces: List<Piece>,
 }
 
 pub const KEPT_TRACKS: usize = 256;
@@ -551,7 +587,8 @@ impl<'a> Tree<'a> {
     for (i: usize = 0; i < nodes.len; i++) { if (nodes[i].live) nodes[i].live = false; }
     t: Tree<'a> = { .nodes = nodes, .rules = rules, .rootId = NONE, .focusId = NONE,
       .pressId = NONE, .captureId = NONE, .activeId = NONE, .browseId = NONE, .dirtyScope = NONE, .dirty = true,
-      .css = List<CssFrame>.make(), .cssPending = List<u32>.make(), .cssAll = true };
+      .css = List<CssFrame>.make(), .cssPending = List<u32>.make(), .cssAll = true,
+      .shapes = List<ShapeEntry>.make(), .letters = List<LetterEntry>.make(), .pieces = List<Piece>.make() };
     return t;
   }
 
@@ -1010,6 +1047,10 @@ impl<'a> Tree<'a> {
     if (!self.contains(id)) return Status.UnknownNode;
     if (self.nodes[id].kind != NodeKind.Text && self.nodes[id].kind != NodeKind.Input) return Status.WrongKind;
     if (self.nodes[id].kind==.Text && (!self.dirty || self.dirtyScope!=NONE) && !text.eq(self.nodes[id].value,value)) self.invalidateChild(id);
+    if (self.textLayout && self.nodes[id].kind == .Text && !text.eq(self.nodes[id].value, value)) {
+      self.touchCss(id);
+      self.invalidate();
+    }
     self.nodes[id].value = value;
     self.nodes[id].valueVersion++;
     return Status.Ok;
@@ -1021,6 +1062,144 @@ impl<'a> Tree<'a> {
     self.touchCss(id);
     self.invalidateChild(id);
     return Status.Ok;
+  }
+
+  // Lays text out in css_layout's inline formatting contexts from the next
+  // frame on, as upstream Silk UI does: text nodes become css text, inline
+  // boxes break across lines, and floats, shape-outside and initial-letter
+  // shape the lines. The host measures through `hooks` (a font key is the
+  // id of the element whose font it is, or a block's id with LETTER_KEY for
+  // its ::first-letter) and publishes text properties with setTextFlow,
+  // setShape and setFirstLetter. Text nodes then need no measurement.
+  pub fn useTextLayout(self: &mut Self, hooks: TextHooks) {
+    self.textLayout = true;
+    self.hooks = hooks;
+    self.structure++;
+    self.invalidate();
+  }
+
+  pub fn laysOutText(self: &Self) -> bool { return self.textLayout; }
+
+  // Forgets every advance and font metric the hooks gave: the host's fonts
+  // changed. The next frame lays all text out again.
+  pub fn forgetTextMeasurements(self: &mut Self) {
+    if (self.css.length() != 0) self.css.asMutSlice()[0].provider.shaper.forget();
+    self.structure++;
+    self.invalidate();
+  }
+
+  // The text properties element `id` declares (css_inline.fromCss).
+  pub fn setTextFlow(self: &mut Self, id: u32, flow: TextFlow) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    if (self.nodes[id].flow.same(&flow)) return Status.Ok;
+    self.nodes[id].flow = flow;
+    // They inherit: every element below may change.
+    if (self.textLayout) {
+      self.cssAll = true;
+      self.invalidate();
+    }
+    return Status.Ok;
+  }
+
+  // The `shape-outside` of float `id` (css_inline.shapeFromCss).
+  pub fn setShape(self: &mut Self, id: u32, shape: &TextShape) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    generation := self.nodes[id].generation;
+    entries := self.shapes.asMutSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].node != id) continue;
+      if (entries[i].generation == generation && entries[i].shape.same(shape)) return Status.Ok;
+      entries[i].generation = generation;
+      entries[i].shape = *shape;
+      self.touchCss(id);
+      self.invalidate();
+      return Status.Ok;
+    }
+    if (shape.kind == .None) return Status.Ok;
+    match self.shapes.append(cssFrame.allocator(), ShapeEntry { .node = id, .generation = generation, .shape = *shape }) {
+      .Ok(_) => {}, .Err(_) => { return Status.OutOfRange; },
+    };
+    self.touchCss(id);
+    self.invalidate();
+    return Status.Ok;
+  }
+
+  // The ::first-letter of block `id` (css_inline.letterFromCss); one whose
+  // `set` is false removes it.
+  pub fn setFirstLetter(self: &mut Self, id: u32, letter: &FirstLetter) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    generation := self.nodes[id].generation;
+    entries := self.letters.asMutSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].block != id) continue;
+      if (entries[i].generation == generation && entries[i].letter.same(letter)) return Status.Ok;
+      if (!letter.set) {
+        _ := self.letters.remove(i);
+      } else {
+        entries[i].generation = generation;
+        entries[i].letter = *letter;
+      }
+      self.structure++;
+      self.invalidate();
+      return Status.Ok;
+    }
+    if (!letter.set) return Status.Ok;
+    entry := LetterEntry { .block = id, .generation = generation, .letter = *letter, .target = NONE, .start = 0, .end = 0, .cssText = NO_NODE };
+    match self.letters.append(cssFrame.allocator(), entry) {
+      .Ok(_) => {}, .Err(_) => { return Status.OutOfRange; },
+    };
+    self.structure++;
+    self.invalidate();
+    return Status.Ok;
+  }
+
+  // Where block `id`'s ::first-letter came from at the last frame: its text
+  // node and the letter's bytes [start, end) there.
+  pub fn firstLetter(self: &Self, id: u32, start: &mut usize, end: &mut usize) -> u32 {
+    entries := self.letters.asSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].block != id || entries[i].cssText == NO_NODE) continue;
+      *start = entries[i].start;
+      *end = entries[i].end;
+      return entries[i].target;
+    }
+    return NONE;
+  }
+
+  fn piecesOf(self: &mut Self, cssText: usize, shift: usize, dx: f32, dy: f32, out: &mut [TextPiece]) -> usize {
+    if (self.css.length() == 0) return 0;
+    if let .Err(_) = self.css.asSlice()[0].pieces(cssText, &mut self.pieces) { return 0; }
+    n: usize = 0;
+    list := self.pieces.asSlice();
+    for (i: usize = 0; i < list.len && n < out.len; i++) {
+      p := list[i];
+      out[n] = { .start = p.start + shift, .end = p.end + shift, .x = p.x + dx, .y = p.y + dy, .width = p.width, .height = p.height };
+      n++;
+    }
+    return n;
+  }
+
+  // The pieces of laid-out text node `id`, one per line it is on, at most
+  // out.len of them; 0 when text does not lay out in css_layout.
+  pub fn textPieces(self: &mut Self, id: u32, out: &mut [TextPiece]) -> usize {
+    if (!self.textLayout || self.dirty || !self.within(id, self.rootId) || self.nodes[id].kind != .Text) return 0;
+    if (self.nodes[id].layoutId == NO_NODE || self.nodes[id].cssId == NO_NODE) return 0;
+    node := self.nodes[id];
+    return self.piecesOf(node.cssId, 0, node.translateX, node.translateY, out);
+  }
+
+  // The pieces of block `id`'s ::first-letter, with the offsets of the text
+  // node it took the letter from (see firstLetter).
+  pub fn letterPieces(self: &mut Self, id: u32, out: &mut [TextPiece]) -> usize {
+    if (!self.textLayout || self.dirty || !self.within(id, self.rootId)) return 0;
+    for (i: usize = 0; i < self.letters.length(); i++) {
+      entry := self.letters.asSlice()[i];
+      if (entry.block != id || entry.cssText == NO_NODE || !self.contains(entry.target)) continue;
+      tx := self.nodes[entry.target].translateX;
+      ty := self.nodes[entry.target].translateY;
+      return self.piecesOf(entry.cssText, entry.start, tx, ty, out);
+    }
+    return 0;
   }
 
   pub fn setTouchAction(self: &mut Self, id: u32, bits: u8) -> Status {
@@ -1633,6 +1812,11 @@ impl<'a> Tree<'a> {
   fn frameStyle(self: &Self, id: u32, root: u32) -> Style {
     style := self.nodes[id].style;
     if (id == root) return style;
+    if (self.textLayout) {
+      if (style.position == .Sticky) style.inset = {};
+      if (self.nodes[id].rowIndex != ~0usize) style.flexShrink = 0;
+      return style;
+    }
     if (self.inlineRuns && style.display == .Block && self.inlineRun(id)) {
       style.display = .Flex;
       style.flexDirection = .Row;
@@ -1646,6 +1830,116 @@ impl<'a> Tree<'a> {
     return style;
   }
 
+  // The used text properties and host font of element `id`, in a tree
+  // laying out text (they inherit: parents come first in tree order).
+  fn inlineOf(self: &mut Self, id: u32, root: u32) -> Inline {
+    off: Inline = {};
+    if (!self.textLayout) return off;
+    above := id == root ? TextFlow.initial() : self.nodes[self.nodes[id].parent].flowUsed;
+    used := above.under(&self.nodes[id].flow);
+    self.nodes[id].flowUsed = used;
+    return Inline { .on = true, .flow = used, .key = id, .inlineBox = self.nodes[id].inlineBox && id != root };
+  }
+
+  fn applyShape(self: &mut Self, id: u32) -> Result<Unit, LayoutError> {
+    generation := self.nodes[id].generation;
+    for (i: usize = 0; i < self.shapes.length(); i++) {
+      entry := self.shapes.asSlice()[i];
+      if (entry.node != id || entry.generation != generation) continue;
+      cssId := self.nodes[id].cssId;
+      try self.css.asMutSlice()[0].setShape(cssId, &entry.shape);
+    }
+    return .Ok({});
+  }
+
+  // Bytes [start, end) of block `block`'s first letter (CSS Pseudo 4 §2.5)
+  // in text node `*target`: the first text of its first formatted line,
+  // past floats and out-of-flow boxes and into inline boxes.
+  fn letterTarget(self: &Self, block: u32, target: &mut u32, start: &mut usize, end: &mut usize) -> bool {
+    for (i := self.nodes[block].first; i != NONE;) {
+      s := &self.nodes[i].style;
+      if (s.display == .None || s.floating != .None || s.position == .Absolute || s.position == .Fixed) {
+        i = self.afterSubtree(i, block);
+        continue;
+      }
+      if (self.nodes[i].kind == .Text) {
+        holder := self.nodes[i].parent;
+        collapse := self.nodes[holder].flowUsed.collapse;
+        letter := cssInline.letterOf(self.nodes[i].value, collapse <= 2);
+        if (letter.end != 0) {
+          *target = i;
+          *start = letter.start;
+          *end = letter.end;
+          return true;
+        }
+        v := self.nodes[i].value;
+        for (j: usize = 0; j < v.len; j++) {
+          c := v[j];
+          if (c != 32 && c != 9 && c != 10 && c != 13 && c != 12) return false;
+        }
+        i = self.advance(i, block);
+        continue;
+      }
+      if (self.nodes[i].kind != .Box || !self.nodes[i].inlineBox) return false;
+      i = self.advance(i, block);
+    }
+    return false;
+  }
+
+  fn faceOf(self: &mut Self, cssId: usize, flow: &TextFlow) -> cssInline.Face {
+    m := self.css.asMutSlice()[0].fontMetrics(cssId);
+    size := flow.fontSize;
+    known := m.fontSize > 0;
+    ascent := known ? m.ascent : size * 0.8f;
+    descent := known ? m.descent : size * 0.2f;
+    normal := known ? m.ascent + m.descent + m.lineGap : size;
+    return cssInline.Face { .size = size, .ascent = ascent, .descent = descent,
+      .capHeight = known ? m.capHeight : size * 0.7f, .lineHeight = cssInline.lineHeightOf(flow, size, normal) };
+  }
+
+  // Splits each block's first letter into a generated box before the text
+  // it comes from, which css_layout then reads from after the letter
+  // (upstream engine.silk firstLetter and dropCap).
+  fn applyLetters(self: &mut Self, root: u32) -> Result<Unit, LayoutError> {
+    for (k: usize = 0; k < self.letters.length(); k++) {
+      entry := self.letters.asSlice()[k];
+      entry.cssText = NO_NODE;
+      block := entry.block;
+      target := NONE;
+      start: usize = 0;
+      end: usize = 0;
+      if (self.contains(block) && self.nodes[block].generation == entry.generation && self.within(block, root) &&
+          self.nodes[block].cssId != NO_NODE && self.letterTarget(block, &mut target, &mut start, &mut end) &&
+          self.nodes[target].cssId != NO_NODE) {
+        holder := self.nodes[target].parent;
+        used := self.nodes[holder].flowUsed.under(&entry.letter.flow);
+        style := entry.letter.style(&used);
+        key := block | LETTER_KEY;
+        text: usize = NO_NODE;
+        piece := self.nodes[target].value[start..end];
+        holderCss := self.nodes[holder].cssId;
+        targetCss := self.nodes[target].cssId;
+        box := try self.css.asMutSlice()[0].letter(holderCss, targetCss, piece, style, key,
+          used.fontSize, &mut text);
+        if (entry.letter.initial.size >= 1) {
+          blockCss := self.nodes[block].cssId;
+          blockFlow := self.nodes[block].flowUsed;
+          paragraph := self.faceOf(blockCss, &blockFlow);
+          own := self.faceOf(box, &used);
+          size := cssInline.dropCap(&mut style, self.nodes[block].style.direction == .Rtl, entry.letter.initial, paragraph, own);
+          if (size > 0) try self.css.asMutSlice()[0].restyleLetter(box, style, key, size);
+        }
+        try self.css.asMutSlice()[0].setTextStart(targetCss, end);
+        entry.target = target;
+        entry.start = start;
+        entry.end = end;
+        entry.cssText = text;
+      }
+      self.letters.asMutSlice()[k] = entry;
+    }
+    return .Ok({});
+  }
+
   // Brings css_layout's tree up to date with the nodes under root: built
   // anew after a structural change, else restyled and remeasured in place,
   // which css_layout records as changes for its incremental relayout. Gives
@@ -1657,18 +1951,35 @@ impl<'a> Tree<'a> {
       cf := &self.css.asSlice()[0];
       rebuild = !cf.built || cf.structure != self.structure || cf.root != root || cf.generation != self.nodes[root].generation;
     }
+    if (self.textLayout != self.css.asSlice()[0].provider.shaper.on) {
+      shaper := &mut self.css.asMutSlice()[0].provider.shaper;
+      shaper.on = self.textLayout;
+      shaper.hooks = self.hooks;
+      rebuild = true;
+    }
     // Tracks passed afresh may differ from the last frame's, and restacking
     // reads every node's stacking flags.
     full := rebuild || self.cssAll || self.restack || self.cssInlineRuns != self.inlineRuns ||
       (tracks.len != 0 && !retained && !self.css.asSlice()[0].sameTracks(tracks));
+    // First letters are split off afresh with the tree.
+    if (self.textLayout && self.letters.length() != 0 && (full || self.cssPending.length() != 0)) {
+      full = true;
+      rebuild = true;
+    }
     if (!full) {
       if (self.cssCount > capacity) return .Ok(false);
       *stacked = self.cssStacked;
       for (i: usize = 0; i < self.cssPending.length(); i++) {
         id := self.cssPending.asSlice()[i];
         if (!self.within(id, root) || self.nodes[id].layoutId == NO_NODE || self.nodes[id].cssId == NO_NODE) continue;
+        if (self.textLayout && self.nodes[id].kind == .Text && id != root) {
+          try self.css.asMutSlice()[0].setText(self.nodes[id].cssId, self.nodes[id].value);
+          continue;
+        }
         style := self.frameStyle(id, root);
-        try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks);
+        flow := self.inlineOf(id, root);
+        try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks, &flow);
+        if (self.textLayout) try self.applyShape(id);
         if (id != root && style.contents) continue;
         if (id != root && (style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated)) *stacked = true;
         if (self.nodes[id].first == NONE && !style.skipsContents()) {
@@ -1695,11 +2006,23 @@ impl<'a> Tree<'a> {
           continue;
         }
       }
+      // Text lays out as css_layout text, styled by its parent.
+      if (self.textLayout && self.nodes[id].kind == .Text && id != root) {
+        parent := self.nodes[id].parent;
+        self.nodes[id].flowUsed = self.nodes[parent].flowUsed;
+        if (rebuild) self.nodes[id].cssId = try self.css.asMutSlice()[0].text(self.nodes[parent].cssId, self.nodes[id].value);
+        else try self.css.asMutSlice()[0].setText(self.nodes[id].cssId, self.nodes[id].value);
+        if (count >= capacity) return .Ok(false);
+        self.nodes[id].layoutId = count++;
+        continue;
+      }
       style := self.frameStyle(id, root);
+      flow := self.inlineOf(id, root);
       if (rebuild) {
         parentCss := id == root ? 0usize : self.nodes[self.nodes[id].parent].cssId;
-        self.nodes[id].cssId = try self.css.asMutSlice()[0].element(parentCss, &style, tracks);
-      } else try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks);
+        self.nodes[id].cssId = try self.css.asMutSlice()[0].element(parentCss, &style, tracks, &flow);
+      } else try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks, &flow);
+      if (self.textLayout) try self.applyShape(id);
       // A contents element keeps no box: its children lay out in its
       // parent, and stacking uses the parent's slot.
       if (id != root && style.contents) {
@@ -1716,6 +2039,7 @@ impl<'a> Tree<'a> {
         try self.css.asMutSlice()[0].measure(self.nodes[id].cssId, m, natural);
       }
     }
+    if (self.textLayout && rebuild) try self.applyLetters(root);
     cf := &mut self.css.asMutSlice()[0];
     cf.built = true;
     cf.structure = self.structure;

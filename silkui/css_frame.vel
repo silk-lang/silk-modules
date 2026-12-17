@@ -2,17 +2,21 @@
 // silkui nodes a frame lays out, the `LayoutTree` output kept between frames
 // (css_layout's incremental relayout reuses what no change reached), and the
 // measurement provider. Upstream Silk UI keeps the same three beside its
-// nodes (tree/src/layout_table.silk, engine.silk `output`, provider.silk);
-// silkui measures text itself, so its text and canvas nodes are measured
-// leaves here instead of css-layout text.
+// nodes (tree/src/layout_table.silk, engine.silk `output`, provider.silk).
+// A tree whose host shapes text (Tree.useTextLayout) gives css_layout its
+// text nodes and inline boxes, measured through the host's hooks
+// (silkui.css_text_measure); otherwise silkui's text nodes are measured
+// leaves, sized by the host.
 import layout_style as Ui
 import css_layout as Css
 import css_layout {
   Tree as CssTree, LayoutTree, NodeId, Style, OptionalSize, Measure, MeasureRequest, Measured, NaturalDimensions,
   ScrollbarRequest, ScrollbarMetrics, FontRequest, FontMetrics, TextMeasure, TextContext, TextBreak, TextAnalysis,
   TextShapeRequest, TextRun, TextError, LayoutError, Unit, List, Size, BaselineSet, AvailableKind, GridTemplate,
-  LayoutStats, SizeValue, USIZE_MAX
+  LayoutStats, SizeValue, USIZE_MAX, String, Display, DisplayInside, DisplayOutside, BoxKind, FragmentKind, Point
 }
+import silkui.css_text_measure as TextFlow { Shaper }
+import silkui.css_inline as CssInline { TextFlow as Flow }
 import css_layout.tree_base { NO_NODE }
 import silkui.css_style as Convert
 import std.mem.allocator { AllocRef }
@@ -31,6 +35,7 @@ pub struct Leaf {
 
 pub struct Provider {
   pub leaves: List<Leaf>,
+  pub shaper: Shaper,
 }
 
 fn sized(width: f32, height: f32, baseline: f32) -> Measured {
@@ -76,7 +81,7 @@ impl Measure for Provider {
       .horizontalOnTop = false, .verticalOnLeft = false,
     };
   }
-  fn font(self: &mut Self, request: FontRequest) -> FontMetrics { return FontMetrics.zero(); }
+  fn font(self: &mut Self, request: FontRequest) -> FontMetrics { return self.shaper.metrics(allocator(), request.key); }
   fn tracePhase(self: &mut Self, phase: usize) {}
   fn traceEnter(self: &mut Self, span: usize) {}
   fn traceLeave(self: &mut Self) {}
@@ -94,17 +99,39 @@ impl Measure for Provider {
   fn noteParallelLaidOut(self: &mut Self, count: usize) {}
 }
 
-// silkui gives css_layout no text nodes: their text is measured by silkui.
+// Text reaches css_layout only from a tree whose host shapes it.
 impl TextMeasure for Provider {
   fn beginTextLayout(self: &mut Self) {}
   fn plainText(self: &Self) -> bool { return false; }
   fn reportsBreakSafety(self: &Self) -> bool { return false; }
   fn analyze(self: &mut Self, alloc: AllocRef, context: TextContext, output: &mut List<TextBreak>) -> Result<TextAnalysis, LayoutError> {
-    return .Err(LayoutError.Text(TextError { .source = USIZE_MAX, .message = "silkui measures its own text" }));
+    if (!self.shaper.on) return .Err(LayoutError.Text(TextError { .source = USIZE_MAX, .message = "silkui measures its own text" }));
+    self.shaper.analyzeCalls++;
+    return TextFlow.analyze(alloc, context, output);
   }
   fn shape(self: &mut Self, alloc: AllocRef, request: TextShapeRequest, output: &mut List<TextRun>) -> Result<Unit, LayoutError> {
-    return .Err(LayoutError.Text(TextError { .source = USIZE_MAX, .message = "silkui measures its own text" }));
+    if (!self.shaper.on) return .Err(LayoutError.Text(TextError { .source = USIZE_MAX, .message = "silkui measures its own text" }));
+    self.shaper.shapeCalls++;
+    return TextFlow.shape(&mut self.shaper, alloc, request, output);
   }
+}
+
+// How an element takes part in inline layout: its used text properties and
+// the host font they measure with, and whether it is an inline box (CSS
+// Display 3 `inline`), which only a tree laying out text has.
+pub struct Inline {
+  pub on: bool,
+  pub flow: Flow,
+  pub key: u32,
+  pub inlineBox: bool,
+}
+
+// One line's piece of a text node as laid out: its bytes [start, end) and
+// the box of its runs on that line, in the css tree's coordinates.
+pub struct Piece {
+  pub start: usize, pub end: usize,
+  pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+  line: usize,
 }
 
 // Per css node: whether its style asked for a grid template.
@@ -142,7 +169,7 @@ impl CssFrame {
     tree := try CssTree.make(alloc, viewportStyle(0.0f, 0.0f));
     tree.stickyDeferred = true;
     return .Ok(CssFrame {
-      .tree = tree, .output = LayoutTree.make(), .provider = Provider { .leaves = List<Leaf>.make() },
+      .tree = tree, .output = LayoutTree.make(), .provider = Provider { .leaves = List<Leaf>.make(), .shaper = Shaper.make() },
       .entries = List<Entry>.make(), .width = 0.0f, .height = 0.0f, .structure = 0, .root = 0xffffffff,
       .generation = 0, .built = false, .unknownName = 0, .tracks = List<Ui.Track>.make(),
     });
@@ -188,18 +215,167 @@ impl CssFrame {
     return .Ok({});
   }
 
+  // The css style of a silkui node with css id `id`: its layout style and,
+  // in a tree laying out text, its text properties and font key (the id).
+  fn styled(self: &mut Self, id: usize, style: &Ui.Style, text: &Inline) -> Result<Style, LayoutError> {
+    out := Convert.convert(style);
+    if (!text.on) return .Ok(out);
+    // A plain block-flow box that css.box called inline-level is an inline
+    // box: its text and children flow in its parent's lines.
+    if (text.inlineBox && style.display == .Block && !style.flowRoot && style.floating == .None &&
+        style.position != .Absolute && style.position != .Fixed) {
+      out.display = Display.Box { .outside = DisplayOutside.Inline, .inside = DisplayInside.Flow };
+    }
+    text.flow.apply(&mut out);
+    out.fontKey = id;
+    try self.provider.shaper.setFont(allocator(), id, text.key, text.flow.fontSize);
+    return .Ok(out);
+  }
+
   // Appends an element for a silkui node under `parent` (0 is the viewport).
-  pub fn element(self: &mut Self, parent: usize, style: &Ui.Style, tracks: &[Ui.Track]) -> Result<usize, LayoutError> {
+  pub fn element(self: &mut Self, parent: usize, style: &Ui.Style, tracks: &[Ui.Track], text: &Inline) -> Result<usize, LayoutError> {
     alloc := allocator();
     id := try self.tree.append(alloc, NodeId { .index = parent }, Convert.convert(style));
     try self.reserve(id.index);
+    if (text.on) {
+      styledValue := try self.styled(id.index, style, text);
+      try self.tree.setStyle(id, styledValue);
+    }
     try self.grid(id.index, style, tracks);
     return .Ok(id.index);
   }
 
-  pub fn setStyle(self: &mut Self, id: usize, style: &Ui.Style, tracks: &[Ui.Track]) -> Result<Unit, LayoutError> {
-    try self.tree.setStyle(NodeId { .index = id }, Convert.convert(style));
+  pub fn setStyle(self: &mut Self, id: usize, style: &Ui.Style, tracks: &[Ui.Track], text: &Inline) -> Result<Unit, LayoutError> {
+    styledValue := try self.styled(id, style, text);
+    try self.tree.setStyle(NodeId { .index = id }, styledValue);
     try self.grid(id, style, tracks);
+    return .Ok({});
+  }
+
+  // Appends a text node under element `parent`.
+  pub fn text(self: &mut Self, parent: usize, value: str) -> Result<usize, LayoutError> {
+    alloc := allocator();
+    id := try self.tree.appendText(alloc, NodeId { .index = parent }, try String.copy(alloc, value));
+    try self.reserve(id.index);
+    return .Ok(id.index);
+  }
+
+  pub fn setText(self: &mut Self, id: usize, value: str) -> Result<Unit, LayoutError> {
+    node := NodeId { .index = id };
+    match self.tree.nodes.asSlice()[id].text() {
+      .Some(previous) => { if (previous == value) return .Ok({}); },
+      .None => {},
+    };
+    try self.tree.setText(node, try String.copy(allocator(), value));
+    return .Ok({});
+  }
+
+  // Leaves the first `start` bytes of text node `id` to a ::first-letter box.
+  pub fn setTextStart(self: &mut Self, id: usize, start: usize) -> Result<Unit, LayoutError> {
+    return self.tree.setTextStart(NodeId { .index = id }, start);
+  }
+
+  // A ::first-letter box under `holder`, before its text node `before`,
+  // holding `piece` (its css text node goes to `text`); measured as host
+  // font `key` at `size`.
+  pub fn letter(self: &mut Self, holder: usize, before: usize, piece: str, style: Style, key: u32, size: f32, text: &mut usize) -> Result<usize, LayoutError> {
+    alloc := allocator();
+    box := try self.tree.create(alloc, style);
+    try self.reserve(box.index);
+    try self.tree.insertBefore(NodeId { .index = holder }, box, .Some(NodeId { .index = before }));
+    try self.restyleLetter(box.index, style, key, size);
+    letterText := try self.tree.appendText(alloc, box, try String.copy(alloc, piece));
+    try self.reserve(letterText.index);
+    *text = letterText.index;
+    return .Ok(box.index);
+  }
+
+  pub fn restyleLetter(self: &mut Self, box: usize, style: Style, key: u32, size: f32) -> Result<Unit, LayoutError> {
+    style.fontKey = box;
+    try self.tree.setStyle(NodeId { .index = box }, style);
+    try self.provider.shaper.setFont(allocator(), box, key, size);
+    return .Ok({});
+  }
+
+  // The `shape-outside` of a float.
+  pub fn setShape(self: &mut Self, id: usize, shape: &CssInline.Shape) -> Result<Unit, LayoutError> {
+    alloc := allocator();
+    value := try shape.floatShape(alloc);
+    return self.tree.setShape(alloc, NodeId { .index = id }, &value);
+  }
+
+  // The metrics of host font `key` at `size`, as css_layout sees them.
+  pub fn fontMetrics(self: &mut Self, id: usize) -> FontMetrics { return self.provider.shaper.metrics(allocator(), id); }
+
+  // The pieces of text node `id`, a piece per line, in layout order (as
+  // LayoutTree.sourceRects walks a text source: its own boxes' fragments,
+  // and the lines its inline formatting box holds for it).
+  pub fn pieces(self: &Self, id: usize, out: &mut List<Piece>) -> Result<Unit, LayoutError> {
+    out.clear();
+    tree := &self.output;
+    if (id >= tree.firstBySource.length()) return .Ok({});
+    box := tree.firstBySource.get(id);
+    if (box == NO_NODE) return .Ok({});
+    boxes := tree.boxNodes.asSlice();
+    fragments := tree.fragments.values.asSlice();
+    fragment := tree.fragments.first(box);
+    lines := NO_NODE;
+    above := boxes[box].parent();
+    while (above != NO_NODE && boxes[above].kind != BoxKind.InlineFormatting) above = boxes[above].parent();
+    if (above != NO_NODE) lines = tree.fragments.first(above);
+    while (true) {
+      // The next text fragment of the source, in fragment order.
+      while (box != NO_NODE) {
+        if (fragment == NO_NODE) {
+          box = boxes[box].nextContinuation();
+          if (box != NO_NODE) fragment = tree.fragments.first(box);
+          continue;
+        }
+        f := &fragments[fragment];
+        if (f.positioningShell || f.source != id || f.kind != FragmentKind.Text) { fragment = f.nextForBox; continue; }
+        break;
+      }
+      while (lines != NO_NODE) {
+        f := &fragments[lines];
+        if (f.kind == FragmentKind.Text && f.source == id && tree.fragments.ownsLines(lines)) break;
+        lines = f.nextForBox;
+      }
+      index := NO_NODE;
+      own := box != NO_NODE ? fragment : NO_NODE;
+      if (own != NO_NODE && (lines == NO_NODE || own < lines)) {
+        index = own;
+        fragment = fragments[own].nextForBox;
+      } else if (lines != NO_NODE) {
+        index = lines;
+        lines = fragments[lines].nextForBox;
+      }
+      if (index == NO_NODE) break;
+      runs := tree.fragments.textRuns(index);
+      while (runs.next()) {
+        p := runs.current;
+        if (p.sourceEnd <= p.sourceStart) continue;
+        right := p.location.x + p.size.width;
+        bottom := p.location.y + p.size.height;
+        count := out.length();
+        if (count > 0 && out.get(count - 1).line == p.line) {
+          last := out.get(count - 1);
+          if (p.sourceStart < last.start) last.start = p.sourceStart;
+          if (p.sourceEnd > last.end) last.end = p.sourceEnd;
+          lastRight := last.x + last.width;
+          lastBottom := last.y + last.height;
+          if (p.location.x < last.x) last.x = p.location.x;
+          if (p.location.y < last.y) last.y = p.location.y;
+          last.width = (right > lastRight ? right : lastRight) - last.x;
+          last.height = (bottom > lastBottom ? bottom : lastBottom) - last.y;
+          out.set(count - 1, last);
+        } else {
+          try out.append(allocator(), Piece {
+            .start = p.sourceStart, .end = p.sourceEnd, .x = p.location.x, .y = p.location.y,
+            .width = p.size.width, .height = p.size.height, .line = p.line,
+          });
+        }
+      }
+    }
     return .Ok({});
   }
 
