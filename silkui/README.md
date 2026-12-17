@@ -615,3 +615,9 @@ preservation and forcing, and coalescing on software Vulkan. The shared
 path includes a ten-frame Metal test that checks both rows and resource
 stack sizes. It was cross-compiled for macOS arm64, pending a Metal host
 for execution.
+
+## Retained scenes
+
+[`ScenePainter`](scene_paint.vel) paints a tree styled by `Styled` and shaped by `Shaping` into a retained `graphics.Scene`, as ui-tree's `paint.silk` does. Boxes become quads with their radii, borders, outline and box shadow. Text nodes become glyph sprites from the shaped paragraphs, with masks packed into one 1024 by 1024 alpha atlas (texture 0, coverage in the low byte). An element with opacity below one opens an isolated layer around its stacking context. Every scroll container opens a scroll group linked to its node, and its content is painted unscrolled. Clips follow `Tree.clipToAncestors`.
+
+After `paint`, `ports` lists each scroll container with its viewport in window coordinates and the scroll position it was painted at. A compositor scrolls a container by calling `scene.setScroll` with a new position and drawing the same scene again. [The test](scene_paint_tests.vel) checks that this draws exactly what a tree scroll and full repaint draw. Images, gradients, filters, transforms, text decoration and selection are not painted yet.
