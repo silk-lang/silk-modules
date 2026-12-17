@@ -95,3 +95,24 @@ export function format(year, month, day, hour, minute, second, subSecondNanoseco
 export function isoUntil(oneEpochDays, twoEpochDays, unitCode) {
   return hook('isoUntil', oneEpochDays, twoEpochDays, unitCode);
 }
+
+// Native internal slots: temporalSlots('create', object),
+// ('has', object, mask), ('get', object, id) and ('set', object, id, value).
+export const temporalSlots = hook;
+
+const defineProperty = Object.defineProperty;
+const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+
+// Replace methods and getters of target with engine functions. entries maps
+// a property name to a method id (see temporalMethod in runtime.vel), and
+// prototype is the intrinsic prototype for objects the methods create. The
+// engine falls back to the replaced function when it declines a call.
+export function installNative(target, entries, prototype = undefined) {
+  for (const key in entries) {
+    const desc = getOwnPropertyDescriptor(target, key);
+    if (desc === undefined) continue;
+    if (desc.get !== undefined) desc.get = hook('native', entries[key], desc.get, prototype);
+    else desc.value = hook('native', entries[key], desc.value, prototype);
+    defineProperty(target, key, desc);
+  }
+}
