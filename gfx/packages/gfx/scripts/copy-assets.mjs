@@ -55,11 +55,12 @@ for(const name of ['gfx-scene.wasm','gfx-full.wasm']){
     header.push(size,tag.length)
     wasm=Buffer.concat([wasm,Buffer.from(header),tag,ui])
   }
-  // The Studio frame pipeline guest rides along in a custom section.
+  // The Studio frame pipeline guest rides along in a custom section of the
+  // full profile. It does not fit the 1 MiB budget of the core profile yet.
   const studioPath=resolve(repo,'build/wasm',process.env.GFX_BACKEND??'direct','gfx-studio.wasm')
   let studio
   try{studio=readFileSync(studioPath)}catch{}
-  if(studio){
+  if(studio&&name==='gfx-full.wasm'){
     const tag=Buffer.from('vel.studio')
     let size=studio.length+1+tag.length
     const header=[0]
