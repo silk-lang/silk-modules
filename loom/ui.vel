@@ -37,6 +37,7 @@ import css { Cascade, Metrics, Entry as Declared }
 import silkui.role { Role }
 import silkui.event { EventKind, Phase, Step, Propagation, listenFlag }
 import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
 import std.mem.layout { AllocError }
@@ -128,9 +129,45 @@ pub struct Entry {
   pub childTag: u64,
   pub pendingSlot: u32,
   pub instance: u32,
+  // `scrollTo(x, y)`: the offset the view asks this box to scroll to.
+  // The diff scrolls the tree when the asked offset changes.
+  pub scrolls: bool,
+  pub scrollX: f32,
+  pub scrollY: f32,
   // Assigned by the diff.
   pub id: u32,
   pub inner: u32,
+}
+
+// A change `render` made to the tree, for a host that keeps its own state
+// per tree node (style from class lists, text layout). `Ui.watch(true)`
+// turns the log on; the host reads `changes` after each render and calls
+// `clearChanges`. Strings are copies that live until then.
+pub enum ChangeKind : u8 {
+  // A node was made. Parents come before their children.
+  Created,
+  // The node's class list changed.
+  Classes,
+  // The text of a text node changed.
+  Text,
+  // The id went back to the pool: its node was destroyed with its subtree.
+  Released,
+}
+
+pub fn keepIn(bytes: &mut ByteBuf, value: str) -> Result<Span, Failure> {
+  start := @cast<u32>(bytes.len());
+  try allocated<bool>(bytes.pushStr(value));
+  s: Span = { .start = start, .len = @cast<u32>(value.len) };
+  return .Ok(s);
+}
+
+pub struct Change {
+  pub kind: ChangeKind,
+  pub id: u32,
+  pub shape: Shape,
+  pub classes: Span,
+  pub href: Span,
+  pub style: Span,
 }
 
 pub fn blank(shape: Shape) -> Entry {
@@ -245,7 +282,15 @@ pub struct Mark {
   pub byteStart: u32,
   pub byteEnd: u32,
   pub root: u32,
+  // The marks of the lazy regions inside this one come right before it in
+  // the render's list, from index `nested`.
+  pub nested: u32,
   pub snapshot: Entry,
+}
+
+// The lookup key of a lazy region in `Ui.markIndex`.
+pub fn markKey(key: u64, version: u64) -> u64 {
+  return (key * 0x9e3779b97f4a7c15u64) ^ (version + 0x632be59bd9b4e019u64 + (key << 6) + (key >> 2));
 }
 
 pub owned struct Ui<M> {
@@ -280,6 +325,8 @@ pub owned struct Ui<M> {
   hover: u32,
   marks: Vec<Mark>,
   lastMarks: Vec<Mark>,
+  // The last render's marks by `markKey`: the first mark with that key.
+  markIndex: HashMap<u64, u32>,
   // Popups bound by `place` for the anchored nodes of the last render.
   popups: Vec<Popup>,
   placed: bool,
@@ -292,6 +339,10 @@ pub owned struct Ui<M> {
   // Child components: props given by this render, and live instances.
   pending: Vec<PendingSlot<M>>,
   lives: Vec<Mounted<M>>,
+  // The change log for the host (`watch`).
+  watching: bool,
+  pub changes: Vec<Change>,
+  changeBytes: ByteBuf,
 }
 
 // The value fields of a paint, kept per tree id. Images, decoration lines
@@ -417,11 +468,42 @@ impl<M> Ui<M> {
       .oldKids = Vec<Child>.new(a), .newKids = Vec<Child>.new(a), .oldIndex = Vec<u32>.new(a),
       .newIndex = Vec<u32>.new(a), .plans = Vec<Plan>.new(a), .inserts = Vec<Move>.new(a),
       .path = Vec<u32>.new(a), .focusRequest = NONE, .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
-      .marks = Vec<Mark>.new(a), .lastMarks = Vec<Mark>.new(a), .popups = Vec<Popup>.new(a),
+      .marks = Vec<Mark>.new(a), .lastMarks = Vec<Mark>.new(a), .markIndex = HashMap<u64, u32>.new(a), .popups = Vec<Popup>.new(a),
       .lists = Vec<Virtual>.new(a), .items = Vec<VirtualItem>.new(a), .tree = nullptr,
       .queue = Vec<Option<M>>.new(a), .pending = Vec<PendingSlot<M>>.new(a), .lives = Vec<Mounted<M>>.new(a),
+      .changes = Vec<Change>.new(a), .changeBytes = ByteBuf.new(a),
     };
     return u;
+  }
+
+  // Keeps a log of the changes each render makes to the tree (`Change`).
+  pub fn watch(self: &mut Self, on: bool) { self.watching = on; }
+  // A string of a logged change.
+  pub fn changeText(self: &Self, s: Span) -> str {
+    return self.changeBytes.asStr()[@cast<usize>(s.start)..@cast<usize>(s.start + s.len)];
+  }
+  pub fn clearChanges(self: &mut Self) {
+    self.changes.clear();
+    self.changeBytes.clear();
+  }
+  // Logs a change of entry `i` of the render being built (`next`) or,
+  // for releases, of the last render.
+  fn log(self: &mut Self, kind: ChangeKind, id: u32, i: u32) -> Result<bool, Failure> {
+    if (!self.watching || id == NONE) return .Ok(false);
+    c: Change = { .kind = kind, .id = id, .shape = Shape.Box };
+    if (kind != ChangeKind.Released) {
+      e := *self.next.at(i);
+      c.shape = e.shape;
+      if (kind == ChangeKind.Created || kind == ChangeKind.Classes) {
+        c.classes = try keepIn(&mut self.changeBytes, self.next.str(e.classes));
+      }
+      if (kind == ChangeKind.Created) {
+        c.href = try keepIn(&mut self.changeBytes, self.next.str(e.href));
+        c.style = try keepIn(&mut self.changeBytes, self.next.str(e.styles[0]));
+      }
+    }
+    try allocated<bool>(self.changes.push(c));
+    return .Ok(true);
   }
 
   // The arena of the last committed render.
@@ -594,12 +676,32 @@ impl<M> Ui<M> {
   }
 
   fn findMark(self: &Self, key: u64, version: u64) -> usize {
+    lookup := markKey(key, version);
+    if let .Some(k) = self.markIndex.get(&lookup) {
+      m := &self.lastMarks.asSlice()[@cast<usize>(*k)];
+      if (m.key == key && m.version == version) return @cast<usize>(*k);
+    } else {
+      return 0xffffffffffffffff;
+    }
+    // Two keys share a lookup key: search.
     for (k: usize = 0; k < self.lastMarks.len(); k++) {
       m := &self.lastMarks.asSlice()[k];
       if (m.key == key && m.version == version) return k;
     }
     return 0xffffffffffffffff;
   }
+
+  // Indexes the marks of the render just committed.
+  fn indexMarks(self: &mut Self) {
+    self.markIndex.clear();
+    for (k: usize = 0; k < self.lastMarks.len(); k++) {
+      m := &self.lastMarks.asSlice()[k];
+      h := markKey(m.key, m.version);
+      if (self.markIndex.contains(&h)) continue;
+      if let .Err(_) = self.markIndex.insert(h, @cast<u32>(k)) { self.broken = true; return; }
+    }
+  }
+
 
   fn mark(self: &mut Self, m: Mark) {
     if let .Err(_) = self.marks.push(m) { self.broken = true; }
@@ -644,10 +746,13 @@ impl<M> Ui<M> {
       e.pendingSlot = NO_ENTRY;
       _ := self.next.entries.push(e);
     }
-    // Lazy subtrees nested inside stay reusable.
-    for (n: usize = 0; n < self.lastMarks.len(); n++) {
+    // Lazy subtrees nested inside stay reusable. Their marks come right
+    // before this one, in the order they were made.
+    nestedBase := @cast<u32>(self.marks.len());
+    for (n := @cast<usize>(m.nested); n < k; n++) {
+      if (self.lastMarks.asSlice()[n].start < m.start || self.lastMarks.asSlice()[n].end > m.end) continue;
       inner := self.lastMarks.asSlice()[n];
-      if (inner.start < m.start || inner.end > m.end) continue;
+      inner.nested = inner.nested - m.nested + nestedBase;
       inner.start = inner.start - m.start + base;
       inner.end = inner.end - m.start + base;
       inner.root = inner.root - m.start + base;
@@ -712,6 +817,7 @@ impl<M> View<M> {
         if (k != 0xffffffffffffffff) {
           start := @cast<u32>((*ui).next.len());
           byteStart := @cast<u32>((*ui).next.bytes.len());
+          nested := @cast<u32>((*ui).marks.len());
           root := (*ui).reuse(k);
           (*ui).stats.reused++;
           if (root != NO_ENTRY) {
@@ -721,6 +827,7 @@ impl<M> View<M> {
             m.byteStart = byteStart;
             m.byteEnd = @cast<u32>((*ui).next.bytes.len());
             m.root = root;
+            m.nested = nested;
             m.snapshot = *(*ui).next.at(root);
             (*ui).mark(m);
           }
@@ -730,6 +837,7 @@ impl<M> View<M> {
       }
       start := @cast<u32>((*ui).next.len());
       byteStart := @cast<u32>((*ui).next.bytes.len());
+      nested := @cast<u32>((*ui).marks.len());
       n := view();
       if (n.index == NO_ENTRY || (*ui).next.at(n.index).shape == Shape.Fragment) return n;
       if let .Some(e) = (*ui).entry(n.index) {
@@ -741,7 +849,7 @@ impl<M> View<M> {
       if (!(*ui).dispatching) {
         m: Mark = {
           .key = key, .version = version, .start = start, .end = @cast<u32>((*ui).next.len()),
-          .byteStart = byteStart, .byteEnd = @cast<u32>((*ui).next.bytes.len()), .root = n.index,
+          .byteStart = byteStart, .byteEnd = @cast<u32>((*ui).next.bytes.len()), .root = n.index, .nested = nested,
           .snapshot = *(*ui).next.at(n.index),
         };
         (*ui).mark(m);
@@ -998,6 +1106,16 @@ impl<M> Node<M> {
   }
   pub fn classWhen(self: Self, when: bool, value: str) -> Self { return when ? self.class(value) : self; }
   pub fn classSelect(self: Self, when: bool, on: str, off: str) -> Self { return self.class(when ? on : off); }
+  // Scrolls this box to (x, y) when the asked offset changes. The tree
+  // clamps it to the scroll range once laid out.
+  pub fn scrollTo(self: Self, x: f32, y: f32) -> Self {
+    if let .Some(m) = self.edit() {
+      m.scrolls = true;
+      m.scrollX = x;
+      m.scrollY = y;
+    }
+    return self;
+  }
   pub fn testId(self: Self, value: str) -> Self {
     s := self.span(value);
     if let .Some(e) = self.element_() { e.testId = s; }
@@ -1573,6 +1691,7 @@ impl<M> Ui<M> {
     self.next.entries.asMutSlice()[@cast<usize>(i)].id = id;
     try applied(tree.create(id, e.wrap ? NodeKind.Box : nodeKind(e.shape)));
     self.stats.created++;
+    try self.log(ChangeKind.Created, id, i);
     try self.setStrings(i);
     try applied(tree.setBehavior(id, self.behavior(i)));
     try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
@@ -1580,11 +1699,16 @@ impl<M> Ui<M> {
       inner := try self.allocId();
       self.next.entries.asMutSlice()[@cast<usize>(i)].inner = inner;
       try applied(tree.create(inner, NodeKind.Text));
+      if (self.watching) {
+        c: Change = { .kind = ChangeKind.Created, .id = inner, .shape = Shape.Text };
+        try allocated<bool>(self.changes.push(c));
+      }
       try self.setText(tree, inner, e.text);
       try applied(tree.append(id, inner));
     } else if (e.shape == Shape.Text || e.shape == Shape.Input) {
       try self.setText(tree, id, e.text);
     }
+    if (e.scrolls && e.shape == Shape.Box) try applied(tree.scrollTo(id, e.scrollX, e.scrollY));
     if (e.takeFocus) self.focusRequest = id;
     if (e.isChild) self.next.entries.asMutSlice()[@cast<usize>(i)].instance = NO_ENTRY;
     if (e.shape != Shape.Box || e.isChild) return .Ok(true);
@@ -1608,6 +1732,10 @@ impl<M> Ui<M> {
     if (e.shape == Shape.Empty) return .Ok(true);
     try self.releaseId(e.id);
     try self.releaseId(e.inner);
+    if (self.watching) {
+      try self.log(ChangeKind.Released, e.id, i);
+      try self.log(ChangeKind.Released, e.inner, i);
+    }
     if (e.isChild) {
       try self.unmount(e.instance);
       return .Ok(true);
@@ -1644,6 +1772,15 @@ impl<M> Ui<M> {
     if ((y.shape == Shape.Text || y.shape == Shape.Input) && !sameStr(&self.last, x.text, &self.next, y.text)) {
       target := self.textId(&y);
       try self.setText(tree, target, y.text);
+      try self.log(ChangeKind.Text, target, i);
+      changed = true;
+    }
+    if (self.watching && !sameStr(&self.last, x.classes, &self.next, y.classes)) {
+      try self.log(ChangeKind.Classes, y.id, i);
+      changed = true;
+    }
+    if (y.scrolls && y.shape == Shape.Box && (!x.scrolls || x.scrollX != y.scrollX || x.scrollY != y.scrollY)) {
+      try applied(tree.scrollTo(y.id, y.scrollX, y.scrollY));
       changed = true;
     }
     if (!self.sameStyles(old, i) || Self.stateful(&self.next, i)) {
@@ -1805,6 +1942,7 @@ impl<M> Ui<M> {
     }
     ops.swap<Arena>(&mut self.next, &mut self.last);
     ops.swap<Vec<Mark>>(&mut self.marks, &mut self.lastMarks);
+    self.indexMarks();
     self.renders++;
     return .Ok(self.stats);
   }
