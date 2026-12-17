@@ -5105,6 +5105,27 @@
   __name(calendarImpl, "calendarImpl");
   DefineIntrinsic("calendarImpl", calendarImpl);
 
+  // .bundle/engine_intl.mjs
+  var handshake = globalThis.__intlTemporal;
+  delete globalThis.__intlTemporal;
+  var engine;
+  function connect(api) {
+    if (handshake !== void 0) engine = handshake(api);
+  }
+  __name(connect, "connect");
+  function present() {
+    return handshake !== void 0;
+  }
+  __name(present, "present");
+  function available() {
+    return engine !== void 0;
+  }
+  __name(available, "available");
+  function localeString(item, locales, options) {
+    return engine(item, locales, options);
+  }
+  __name(localeString, "localeString");
+
   // .bundle/polyfill/intl.mjs
   var intl_exports = {};
   __export(intl_exports, {
@@ -5882,7 +5903,7 @@
     return Call(IntlDurationFormatPrototypeFormat, this, [record]);
   }
   __name(ModifiedIntlDurationFormatPrototypeFormat, "ModifiedIntlDurationFormatPrototypeFormat");
-  if (IntlDurationFormatPrototype) {
+  if (IntlDurationFormatPrototype && !present()) {
     IntlDurationFormatPrototype.format = ModifiedIntlDurationFormatPrototypeFormat;
     IntlDurationFormatPrototype.formatToParts = /* @__PURE__ */ __name(function formatToParts2(durationLike) {
       Call(IntlDurationFormatPrototypeResolvedOptions, this);
@@ -5997,6 +6018,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalInstant(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       return new DateTimeFormat(locales, options).format(this);
     }
     valueOf() {
@@ -6186,6 +6208,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalDate(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       return CreateDateTimeFormat(locales, options, "date").format(this);
     }
     valueOf() {
@@ -6483,6 +6506,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalDateTime(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       return new DateTimeFormat(locales, options).format(this);
     }
     valueOf() {
@@ -6833,6 +6857,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalDuration(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       if (typeof IntlDurationFormat === "function") {
         const formatter = new IntlDurationFormat(locales, options);
         return Call(ModifiedIntlDurationFormatPrototypeFormat, formatter, [this]);
@@ -6948,6 +6973,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalMonthDay(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       return CreateDateTimeFormat(locales, options, "date").format(this);
     }
     valueOf() {
@@ -7146,6 +7172,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalTime(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       return CreateDateTimeFormat(locales, options, "time").format(this);
     }
     valueOf() {
@@ -7279,6 +7306,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalYearMonth(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       return CreateDateTimeFormat(locales, options, "date").format(this);
     }
     valueOf() {
@@ -7634,6 +7662,7 @@
     }
     toLocaleString(locales = void 0, options = void 0) {
       if (!IsTemporalZonedDateTime(this)) throw new TypeError2("invalid receiver");
+      if (available()) return localeString(this, locales, options);
       const resolvedOptions2 = GetOptionsObject(options);
       const optionsCopy = ObjectCreate(null);
       CopyDataProperties(optionsCopy, resolvedOptions2, ["timeZone"]);
@@ -7752,6 +7781,54 @@
     configurable: true
   });
   copy(globalThis.Temporal.Now, Now);
+  connect({
+    kind(item) {
+      if (IsTemporalInstant(item)) return 1;
+      if (IsTemporalDate(item)) return 3;
+      if (IsTemporalDateTime(item)) return 4;
+      if (IsTemporalTime(item)) return 5;
+      if (IsTemporalYearMonth(item)) return 6;
+      if (IsTemporalMonthDay(item)) return 7;
+      if (IsTemporalZonedDateTime(item)) return 8;
+      if (IsTemporalDuration(item)) return 9;
+      return 2;
+    },
+    fields(item) {
+      if (IsTemporalTime(item)) {
+        const time2 = GetSlot(item, TIME);
+        return [1970, 1, 1, time2.hour, time2.minute, time2.second, time2.millisecond];
+      }
+      if (IsTemporalDateTime(item)) {
+        const { isoDate: isoDate2, time: time2 } = GetSlot(item, ISO_DATE_TIME);
+        return [isoDate2.year, isoDate2.month, isoDate2.day, time2.hour, time2.minute, time2.second, time2.millisecond];
+      }
+      const isoDate = GetSlot(item, ISO_DATE);
+      return [isoDate.year, isoDate.month, isoDate.day, 12, 0, 0, 0];
+    },
+    epochMs(item) {
+      return epochNsToMs(GetSlot(item, EPOCHNANOSECONDS), "floor");
+    },
+    calendar(item) {
+      return GetSlot(item, CALENDAR);
+    },
+    timeZone(item) {
+      return GetSlot(item, TIME_ZONE);
+    },
+    duration(item) {
+      return [
+        GetSlot(item, YEARS),
+        GetSlot(item, MONTHS),
+        GetSlot(item, WEEKS),
+        GetSlot(item, DAYS),
+        GetSlot(item, HOURS),
+        GetSlot(item, MINUTES),
+        GetSlot(item, SECONDS),
+        GetSlot(item, MILLISECONDS),
+        GetSlot(item, MICROSECONDS),
+        GetSlot(item, NANOSECONDS)
+      ];
+    }
+  });
   ObjectDefineProperty(globalThis.Date.prototype, "toTemporalInstant", {
     value: toTemporalInstant,
     writable: true,
