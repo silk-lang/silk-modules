@@ -215,6 +215,15 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       const width=this.run('measure_text',body.length,face.length,size,weight,maxWidth)
       return width>=0?{width,lines:Math.max(1,this.host.counts[1]!)}:undefined
     }
+    if(this.mod.exports.vel_font_metrics)ui.face=(family,size,weight)=>{
+      if(!this.token||!this.fontCount)return undefined
+      const face=encode(family)
+      this.put(face)
+      if(this.run('font_metrics',face.length,size,weight)<1)return undefined
+      const v=this.host.outline
+      return {ascent:v[0]!,descent:v[1]!,lineGap:v[2]!,capHeight:v[3]!,xHeight:v[4]!}
+    }
+    ui.fonts=()=>this.fontCount
     if(this.mod.exports.vel_text_path)ui.textPath=(text,family,size,weight,width,rtl)=>{
       if(!this.token||!this.fontCount)return undefined
       const body=encode(text),face=encode(family),bytes=new Uint8Array(body.length+face.length)

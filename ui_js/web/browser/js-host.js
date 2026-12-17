@@ -227,6 +227,17 @@ export class JsHost {
       // Canvas paint draws one line, so text keeps its unwrapped size.
       silkui_min_content: (slot, size) => this.imports.silkui_measure(slot, size),
       silkui_lines: () => 1,
+      // Text laid out by the guest (its text_layout export, off here): the
+      // canvas measures runs; metrics are left to the guest's estimates.
+      silkui_advance: (key, size, ptr, len) => {
+        const text = read(ptr, len);
+        if (!this.ctx) return text.length * size / 2;
+        this.ctx.font = size + 'px sans-serif';
+        return this.ctx.measureText(text).width;
+      },
+      silkui_face: () => 0,
+      silkui_link: () => {},
+      silkui_run: () => {},
       silkui_style: (slot, state, ptr, len) => {
         const record = this.records.get(slot);
         if (record) record.rules[state] = declarations(read(ptr, len));
