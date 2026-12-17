@@ -77,6 +77,43 @@ frame, while rasterizing and painting are within 6 percent. Switching to the
 hardware square root cut Vel's flattening from 1.59 ms and its stroke scene
 from 6.2 ms.
 
+### Glyph-sized fills
+
+The [glyph bench](vector/glyph_bench) fills thousands of 4 to 40 px
+outlines, the shape of font rendering, with a Silk twin through
+`graphics-vector`. The host alternates between a fast and a 25 percent
+slower state per process, so these are the fastest frames over at least
+200 frames from interleaved launches pinned to one CPU, release 690.
+
+| Scene | Silk LLVM | Vel LLVM | Vel direct | Silk direct |
+|---|---:|---:|---:|---:|
+| glyphs (2000, coverage) | 5.67 | 5.97 | 8.59 | 21.06 |
+| small (4000, coverage) | 6.22 | 6.45 | 9.67 | 21.22 |
+| painted (glyphs + solid) | 7.89 | 8.40 | 13.47 | 52.23 |
+
+Vel LLVM is within 4 to 6 percent of Silk LLVM and Vel direct is 2.2 to 3.9
+times faster than Silk direct. On the direct backend about half the time is
+`accumulate` and `resolve` in [strips.vel](strips.vel), spread evenly rather
+than in one loop. Variants that kept the coverage bytes identical measured
+as follows; none was kept.
+
+- Raw pointers in `accumulate` (no bounds checks, incremental band
+  addressing): no change on either backend. The checks were not the cost.
+- Four scalar sums instead of a `[4]f32` in `resolve`: no change. With a
+  four-argument `alphaWord` the direct backend stopped inlining it and got
+  slower until the bytes were computed in `resolve` itself.
+- Truncating through the float bits (add 2^23, read the low significand
+  bits, subtract one where that rounded up) instead of `@cast<i32>`:
+  direct 4 percent faster, LLVM 5 to 12 percent slower.
+
+The direct backend's `@cast<i32>` of an `f32` is the remaining gap: it widens
+to f64, tests NaN and both bounds with branches and then converts, about
+fourteen instructions where LLVM uses one `cvttss2si`. `accumulate` does two
+per row and two per line, `resolve` four per touched column. There is no
+`Build.backend` query to pick the bit trick for the direct backend only, so
+the fix belongs in the compiler: a `cvttss2si` fast path that falls back to
+the saturating sequence only on the 0x80000000 sentinel.
+
 To repeat the comparison, build the upstream bench in
 `modules/lib/graphics/modules/vector/bench` with
 `silk build --optimization speed --backend llvm` and run
