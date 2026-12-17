@@ -114,7 +114,7 @@ every class exists, with that type's prototype as capture 1.
 
 ## Done so far
 
-- PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
+- PlainDate: every getter, `with` (ISO), `toString`, `toJSON`, `add`/`subtract` with default
   options, `equals`, `until`/`since` with default options, `compare`, and
   `from` for PlainDate values and plain `YYYY-MM-DD` strings. Getters, `toString`, `add`/`subtract`, `equals` and
   `until`/`since` work in every calendar. Options: `overflow` for `add`/`subtract`/`from`,
