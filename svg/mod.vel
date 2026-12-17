@@ -2530,6 +2530,53 @@ fn recordFallback(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usi
   return out.fallback(cmd,surface,reason);
 }
 
+// nested() for recording: the viewport clips its content by half-planes,
+// which the device edges of every recorded shape carry, so the content
+// stays deferred. Only a projective viewport renders on the CPU.
+fn recordNested(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usize, parent: Transform, s: Style,
+    ancestry: &mut [Element], depth: usize, budget: &mut usize, instance: str) -> bool {
+  tag := ctx.tags[index];
+  attrs := tag.attrs;
+  entries: [128]Entry = {};
+  c := Cascade.make(&mut entries);
+  if (depth >= ancestry.len) return false;
+  subject := subjectOf(ctx,index,depth == 0);
+  ancestry[depth] = subject;
+  if (!keyframes.cascade(&mut c,ctx.sheets,ancestry[..depth+1],attrs)) return false;
+  host: Option<str> = .None;
+  if (instance.len != 0) host = .Some(instance);
+  extent := g.rectAt(0,0,ctx.userWidth,ctx.userHeight);
+  view := match viewports.nested(tag,&c,extent,host) { .Some(v) => v, .None => { return false; } };
+  if (view.disabled) return true;
+  local := *ctx;
+  local.resource = index;
+  local.userWidth = view.user.xMax-view.user.xMin;
+  local.userHeight = view.user.yMax-view.user.yMin;
+  before := match transform(get(attrs, "transform")) { .Some(v) => g.multiply(parent, v), .None => parent };
+  css := c.get("transform");
+  if (css.len > 0) {
+    local.plane = projection.compose(ctx.plane,parent,css);
+    before = projection.translateZ(ctx.viewer,before,css);
+  }
+  if (local.plane.active || ctx.viewer.distance != 0.0) {
+    out.reject(.ProjectiveTransform);
+    surface := match Vec<u32>.zeroed(ctx.alloc,ctx.width*ctx.height) { .Ok(v) => v, .Err(_) => { return false; } };
+    if (!nested(ctx,surface.asMutSlice(),index,parent,s,ancestry,depth,budget,instance)) return false;
+    return out.fallback(cmd,surface,.Projective);
+  }
+  local.viewer.distance = 0.0;
+  local.strokeHost = g.multiply(before,g.translate(view.physical.xMin,view.physical.yMin));
+  local.supplement = view.mapping;
+  t := g.multiply(before,view.mapping);
+  local.diagonal = m.scaledLength(local.userWidth,local.userHeight)/m.sqrt(2.0);
+  if let .Some(bounded) = view.clip {
+    region := bounded.rectangle;
+    if ((bounded.x && region.xMax <= region.xMin) || (bounded.y && region.yMax <= region.yMin)) return true;
+    if (!clipRectangle(&mut local,before,region,bounded.x,bounded.y)) return false;
+  }
+  return recordElement(&local,out,cmd,index,t,s,ancestry,depth,budget);
+}
+
 fn takesPointer(s: &Style, line: bool) -> bool {
   if (s.pointerEvents.len == 0) {
     paint := line ? s.line : s.fill;
@@ -2548,6 +2595,9 @@ fn takesPointer(s: &Style, line: bool) -> bool {
   return paint.rgba != 0 || paint.transparent || paint.current || paint.id.len > 0;
 }
 
+fn recordOrdered(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segment], t: Transform,
+    s: Style, budget: &mut usize) -> bool;
+
 fn recordPath(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segment], t: Transform,
     s: Style, budget: &mut usize) -> bool {
   scale := g.maxScale(t);
@@ -2559,13 +2609,7 @@ fn recordPath(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segmen
     cmd.ignoreHit = true;
   }
   if (!s.visible && (cmd.ignoreHit || (!takesPointer(&s,false) && !takesPointer(&s,true)))) return true;
-  if (s.visible && decorated(&s)) {
-    surface := match Vec<u32>.zeroed(ctx.alloc,ctx.width*ctx.height) { .Ok(v) => v, .Err(_) => { return false; } };
-    if (decorated(&s)) {
-      if (!orderedGeometry(ctx,surface.asMutSlice(),path,t,s,budget)) return false;
-    } else if (!drawGeometry(ctx,surface.asMutSlice(),path,t,s,budget)) return false;
-    return out.fallback(cmd,surface,.Marker);
-  }
+  if (s.visible && decorated(&s)) return recordOrdered(ctx,out,cmd,path,t,s,budget);
   tolerance := 0.125/scale;
   vertices := Vec<Vertex>.new(ctx.alloc);
   if (!flatten(path,tolerance,&mut vertices)) return false;
@@ -2604,6 +2648,88 @@ fn recordPath(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segmen
       surface := match Vec<u32>.zeroed(ctx.alloc,ctx.width*ctx.height) { .Ok(v) => v, .Err(_) => { return false; } };
       if (!pattern(ctx,surface.asMutSlice(),tile,frame,box,edges.asSlice(),even,opacity,budget,.None,command)) return false;
       if (!out.fallback(command,surface,.PaintServer)) return false;
+    }
+  }
+  return true;
+}
+
+// drawMarkers for recording: each marker instance records its content,
+// clipped to the marker viewport by half-planes as on the CPU.
+fn recordMarkers(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segment], t: Transform,
+    s: &Style, budget: &mut usize) -> bool {
+  if (ctx.clipping || ctx.imageDepth >= 8 || path.len == 0) return true;
+  host := s.viewportStroke ? ctx.strokeHost : ctx.screen;
+  instances := match markers.Instances.prepare(path,ctx.tags,ctx.resource,ctx.activePatterns[..(ctx.imageDepth < 8 ? ctx.imageDepth : 8)],s,t,host,&ctx.plane,ctx.userWidth,ctx.userHeight) {
+    .Ok(v) => v, .Err(_) => { return false; }
+  };
+  if (instances.empty()) return true;
+  initial := resourceStyle(ctx);
+  initial.contextFill = s.fill.current ? s.foreground : s.fill.rgba;
+  initial.contextStroke = s.line.current ? s.foreground : s.line.rgba;
+  initial.contextFillId = s.fill.id;
+  initial.contextStrokeId = s.line.id;
+  initial.binary = s.binary;
+  base := *ctx;
+  base.imageDepth++;
+  base.contextFrame = t;
+  if (s.fill.id.len > 0 || s.line.id.len > 0) {
+    vertices := Vec<Vertex>.new(ctx.alloc);
+    if (!flatten(path,0.125,&mut vertices)) return false;
+    if (vertices.len() > 0) {
+      bounds := bbox(vertices.asSlice());
+      base.contextBox[0].p = g.point(bounds.dx,bounds.dy);
+      base.contextBox[1].p = g.point(bounds.dx+bounds.xx,bounds.dy+bounds.yy);
+    }
+  }
+  ancestry: [64]Element = {};
+  inheritedIndex: usize = 0;
+  inherited := initial;
+  while (true) {
+    next := match instances.next() { .Ok(v) => v, .Err(_) => { return false; } };
+    placement := match next { .Some(v) => v, .None => { break; } };
+    index := placement.index;
+    local := base;
+    local.resource = index;
+    local.activePatterns[ctx.imageDepth] = index;
+    if (index != inheritedIndex) {
+      inheritedIndex = index;
+      inherited = resourceInherited(ctx,index);
+      inherited.contextFill = initial.contextFill;
+      inherited.contextStroke = initial.contextStroke;
+      inherited.contextFillId = initial.contextFillId;
+      inherited.contextStrokeId = initial.contextStrokeId;
+      inherited.binary = initial.binary;
+    }
+    if (placement.clip) {
+      area := g.rectAt(0.0,0.0,placement.width,placement.height);
+      if (placement.width <= 0.0 || placement.height <= 0.0) continue;
+      if (!clipRectangle(&mut local,placement.frame,area,true,true)) continue;
+    }
+    if (!recordElement(&local,out,cmd,index,placement.content,inherited,ancestry,0,budget)) return false;
+  }
+  return true;
+}
+
+// orderedGeometry for recording: fill, stroke and markers in paint order.
+fn recordOrdered(ctx: &Context, out: &mut DisplayList, cmd: Command, path: &[Segment], t: Transform,
+    s: Style, budget: &mut usize) -> bool {
+  order := markers.order(s.paintOrder);
+  plain := s;
+  plain.paintOrder = "";
+  for (i: usize = 0; i < 3; i++) plain.marker[i] = "";
+  empty: style.Paint = {};
+  for (i: usize = 0; i < 3; i++) {
+    if (order.steps[i] == 2) {
+      if (!recordMarkers(ctx,out,cmd,path,t,&s,budget)) return false;
+    } else if (i == 0 && order.steps[1] == 1) {
+      // Fill then stroke, as one shape.
+      if (!recordPath(ctx,out,cmd,path,t,plain,budget)) return false;
+      i++;
+    } else {
+      layer := plain;
+      if (order.steps[i] == 0) layer.line = empty;
+      else layer.fill = empty;
+      if (!recordPath(ctx,out,cmd,path,t,layer,budget)) return false;
     }
   }
   return true;
@@ -2661,7 +2787,11 @@ fn recordText(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usize, 
         if (!legacy.geometry(ctx.alloc,ctx.tags,glyph.glyph,glyph.customScale,frame,&mut path)) return false;
       } else if (!typography.glyphGeometry(ctx.alloc,ctx.fonts,doc.spans.asSlice(),&result,glyph,&mut path)) return false;
     }
-    if (!recordPath(ctx,out,cmd,path.asSlice(),t,paint.style,budget)) return false;
+    // Text paints no markers; paint order reaches it as strokeFirst.
+    spanStyle := paint.style;
+    spanStyle.paintOrder = "";
+    for (k: usize = 0; k < 3; k++) spanStyle.marker[k] = "";
+    if (!recordPath(ctx,out,cmd,path.asSlice(),t,spanStyle,budget)) return false;
   }
   return true;
 }
@@ -2702,9 +2832,7 @@ fn recordContents(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usi
       if (shadow.len == 0) return false;
       if (!eq(ctx.tags[i].name,"symbol") && !eq(ctx.tags[i].name,"svg"))
         return recordElement(&instance,out,cmd,i,local,inherited,shadow,0,budget);
-      surface := match Vec<u32>.zeroed(ctx.alloc,ctx.width*ctx.height) { .Ok(v) => v, .Err(_) => { return false; } };
-      if (!nested(&instance,surface.asMutSlice(),i,local,inherited,shadow,0,budget,tag.attrs)) return false;
-      return out.fallback(cmd,surface,.Symbol);
+      return recordNested(&instance,out,cmd,i,local,inherited,shadow,0,budget,tag.attrs);
     }
     return true;
   }
@@ -2758,13 +2886,15 @@ fn recordElement(ctx: &Context, out: &mut DisplayList, cmd: Command, index: usiz
   cmd.depth = depth;
   if (!out.occurrence(depth)) return false;
   if (index != 0 && ctx.linearGroup == index) return recordFallback(ctx,out,cmd,index,parent,inherited,ancestry,depth,budget,.LinearRgb);
-  if (index != ctx.resource && viewportElement(tag)) return recordFallback(ctx,out,cmd,index,parent,inherited,ancestry,depth,budget,.Viewport);
+  if (index != ctx.resource && viewportElement(tag)) return recordNested(ctx,out,cmd,index,parent,inherited,ancestry,depth,budget,"");
   elementInfo := subjectOf(ctx,index,depth == 0);
   if (ctx.targetId.len > 0 && eq(ctx.targetId,elementInfo.id)) elementInfo.states = withTarget(elementInfo.states);
   ancestry[depth] = elementInfo;
   s := match style.computeIndexed(tag,ctx.sheets,ancestry[..depth+1],inherited,ctx.diagonal,ctx.cssWidth,ctx.cssHeight,ctx.media,ctx.rules) {
     .Some(v) => v, .None => { return false; },
   };
+  // display does not apply to symbol and marker resources themselves.
+  if (index == ctx.resource && (eq(tag.name,"symbol") || eq(tag.name,"marker"))) s.display = true;
   if (!s.display) return true;
   if (!eq(tag.name,"pattern") && (s.perspective > 0.0 || startsWith(s.cssTransform,"matrix3d("))) {
     out.reject(.ProjectiveTransform);
