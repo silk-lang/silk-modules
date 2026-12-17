@@ -51,6 +51,16 @@ async function run() {
           for (let x = width / 2 - 100; x < width / 2 + 100; x++) if (at(x, y)[1] > 230 && at(x, y)[2] > 230) light++;
         return { width, height, corner: at(4, 4), button: at(width / 2 - 140, height / 2), light };
       }));
+    const latest = () => page.evaluate(() => window.app.latest)
+      .then(({ width, height, rgba, error }) => {
+        if (error) throw new Error(error + ' code ' + window.app.code);
+        const at = (x, y) => [...rgba.subarray((y * width + x) * 4, (y * width + x) * 4 + 4)];
+        // The button is 180 by 70 logical pixels in the middle of a 400 by 250 window.
+        let light = 0;
+        for (let y = height / 2 - 20; y < height / 2 + 20; y++)
+          for (let x = width / 2 - 100; x < width / 2 + 100; x++) if (at(x, y)[1] > 230 && at(x, y)[2] > 230) light++;
+        return { width, height, corner: at(4, 4), button: at(width / 2 - 140, height / 2), light };
+      });
     await page.evaluate(async () => {
       const { runApp, unsupported } = await import('/app-host.mjs');
       const why = unsupported();
@@ -68,12 +78,28 @@ async function run() {
     assert.ok(near(first.corner, [0xf9, 0xfa, 0xfb]), `background ${first.corner}`);
     assert.ok(near(first.button, [0x25, 0x63, 0xeb]), `blue button ${first.button}`);
     assert.ok(first.light > 100, 'the label is drawn');
-    await page.evaluate(() => { window.app.next = window.app.running.presenter.nextFrame(1); });
+    // Keep a capture armed so a frame presented between two requests is not
+    // lost: the app only presents when something changes.
+    await page.evaluate(() => {
+      const arm = () => {
+        window.app.next = window.app.running.presenter.nextFrame(1)
+          .then(frame => { window.app.latest = frame; arm(); return frame; });
+      };
+      window.app.latest = null;
+      arm();
+    });
     const box = await page.locator('canvas').boundingBox();
     assert.equal(Math.round(box.width), 400);
     assert.equal(Math.round(box.height), 250);
     await page.mouse.click(box.x + 200, box.y + 125);
-    const clicked = await frame();
+    // Hover and press can present before the click's own update.
+    let clicked = null;
+    for (const start = Date.now(); Date.now() - start < 10000;) {
+      await page.waitForFunction(() => window.app.latest || window.app.error, null, { timeout: 10000 });
+      clicked = await latest();
+      if (near(clicked.button, [0x16, 0xa3, 0x4a])) break;
+      await page.waitForTimeout(50);
+    }
     assert.ok(near(clicked.button, [0x16, 0xa3, 0x4a]), `green button after a click ${clicked.button}`);
     assert.ok(clicked.light > 100, 'the new label is drawn');
     console.log('Silk UI window host ran the counter on a WebGPU canvas:', process.argv[2]);

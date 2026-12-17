@@ -76,34 +76,34 @@ GPU paths need separate runs.
 
 ## Font shaping speed
 
-`fonts/tools/compare.py --backend both --reference DIR --corpora DIR --rounds 5 --iterations 20` produced these times on one x86-64 host with Vel release 690. Each row is the best time for one pass over the corpus, with plans reused. Runs vary by several percent, so a ratio within 0.05 of 1.00 is not a clear difference. The checksums matched Silk in every row.
+`fonts/tools/compare.py --build-reference DIR --corpora DIR --rounds 7 --iterations 20` produced these times on one x86-64 host with Vel release 690. The script builds the LLVM programs with `-O3 -flto=thin`, as Silk's `--release` also uses ThinLTO. Each row is the median of three runs of the script, and each run reports the median of seven samples for one pass over the corpus, with plans reused. Runs on this host vary by up to 30%, so compare ratios, not absolute times. The checksums matched Silk in every row.
 
 | Workload | Silk µs | Direct µs | LLVM µs | Direct / Silk | LLVM / Silk |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| latin-prose lines | 247 | 228 | 179 | 0.92 | 0.72 |
-| latin-prose words | 375 | 201 | 138 | 0.54 | 0.37 |
-| ui-labels lines | 133 | 98 | 78 | 0.74 | 0.59 |
-| ui-labels words | 182 | 103 | 76 | 0.57 | 0.42 |
-| arabic lines | 870 | 1076 | 729 | 1.24 | 0.84 |
-| arabic words | 855 | 1053 | 825 | 1.23 | 0.96 |
-| cjk lines | 153 | 173 | 165 | 1.13 | 1.08 |
-| cjk words | 161 | 201 | 154 | 1.25 | 0.96 |
-| mixed lines | 323 | 170 | 137 | 0.53 | 0.42 |
-| mixed words | 295 | 139 | 105 | 0.47 | 0.36 |
-| aat-latin lines | 68 | 63 | 46 | 0.93 | 0.68 |
-| aat-latin words | 101 | 70 | 53 | 0.69 | 0.52 |
-| code lines | 150 | 54 | 48 | 0.36 | 0.32 |
-| code words | 184 | 84 | 62 | 0.46 | 0.34 |
-| devanagari lines | 159 | 221 | 156 | 1.39 | 0.98 |
-| devanagari words | 211 | 222 | 166 | 1.05 | 0.79 |
-| emoji lines | 67 | 81 | 61 | 1.21 | 0.91 |
-| emoji words | 91 | 136 | 100 | 1.49 | 1.10 |
-| scripts lines | 261 | 390 | 304 | 1.49 | 1.16 |
-| scripts words | 325 | 405 | 334 | 1.25 | 1.03 |
+| latin-prose lines | 263 | 312 | 205 | 1.19 | 0.78 |
+| latin-prose words | 435 | 195 | 168 | 0.45 | 0.39 |
+| ui-labels lines | 133 | 126 | 92 | 0.95 | 0.69 |
+| ui-labels words | 255 | 144 | 92 | 0.56 | 0.36 |
+| arabic lines | 884 | 936 | 629 | 1.06 | 0.71 |
+| arabic words | 881 | 1179 | 683 | 1.34 | 0.78 |
+| cjk lines | 177 | 161 | 96 | 0.91 | 0.54 |
+| cjk words | 167 | 192 | 115 | 1.15 | 0.69 |
+| mixed lines | 325 | 164 | 108 | 0.50 | 0.33 |
+| mixed words | 307 | 139 | 95 | 0.45 | 0.31 |
+| aat-latin lines | 71 | 57 | 38 | 0.80 | 0.54 |
+| aat-latin words | 116 | 72 | 45 | 0.62 | 0.39 |
+| code lines | 154 | 57 | 45 | 0.37 | 0.29 |
+| code words | 190 | 86 | 57 | 0.45 | 0.30 |
+| devanagari lines | 160 | 179 | 115 | 1.12 | 0.72 |
+| devanagari words | 220 | 227 | 126 | 1.03 | 0.57 |
+| emoji lines | 68 | 75 | 45 | 1.10 | 0.66 |
+| emoji words | 93 | 134 | 70 | 1.44 | 0.75 |
+| scripts lines | 235 | 295 | 215 | 1.26 | 0.91 |
+| scripts words | 322 | 370 | 249 | 1.15 | 0.77 |
 
-LLVM is at least as fast as Silk on all workloads except emoji words and scripts lines. The best of seven repeated runs gives 87 µs for Silk against 96 µs for LLVM on emoji words, and 216 against 251 µs on scripts lines. On scripts lines callgrind counts 5% more instructions than Silk and 2.4 times as many data writes, but no single function accounts for the gap.
+LLVM is faster than Silk on all workloads. The slowest ratio, 0.91 on scripts lines, was 0.88 to 0.93 across the three runs. Three changes closed the remaining gaps. First, ThinLTO lets LLVM inline calls between modules, such as the Unicode property lookups behind each mark test. Without it, scripts lines takes about 8% longer than Silk. Second, the normalizer builds each glyph in place in the output buffer. Before, it built the 80-byte glyph on the stack one field at a time and then copied it, and the copy read bytes that were still in the store buffer. Perf attributed about 30% of the normalizer's samples to those failed store forwards. Third, the accelerator that selects the lookups for a run also keeps its bit sets in registers instead of updating memory for every glyph. On scripts lines with ThinLTO, callgrind counts 53.5 million instructions and 4.5 million data writes for 20 passes, against 66.8 and 5.4 million for Silk.
 
-Direct is within 15% of Silk on 12 of 20 workloads. It runs about 1.4 times as many instructions as LLVM. Calls across modules are not inlined, and a function that returns a struct by value builds it in a zeroed stack temporary and then copies it to the caller. A two-module program that returns a 224-byte struct 50 million times takes 109 instructions and 9.6 ns per call on Direct, against 34 instructions and 2.8 ns on LLVM. `fonts.gsub_core.begin` shows the same pattern with its 256-byte state.
+Direct is within 15% of Silk on 16 of 20 workloads. On scripts lines it runs 1.5 times as many instructions as LLVM with ThinLTO. Calls across modules are not inlined, and a function that returns a struct by value builds it in a zeroed stack temporary and then copies it to the caller. A two-module program that returns a 224-byte struct 50 million times takes 109 instructions and 9.6 ns per call on Direct, against 34 instructions and 2.8 ns on LLVM. `fonts.gsub_core.begin` shows the same pattern with its 256-byte state.
 
 ## Reproduction
 

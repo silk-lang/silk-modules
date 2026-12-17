@@ -56,16 +56,26 @@ Every primitive takes a draw order from its layer's bounds tree, which is the sa
 
 [The ordering benchmark](scene_order_bench/main.vel) and [its Silk twin](scene_order_bench/silk/src/main.silk) build two scenes and print median microseconds over 41 frames. The wall has 600 cards of 31 primitives each, with no scroll group. The feed has 200 cards of 361 primitives each in a scroll group whose clip shows nine of them. For each scene, submit measures clearing the scene, adding every primitive and finishing. Replay measures replaying the whole previous frame and finishing.
 
-The table gives milliseconds as the median of five interleaved launches on one CPU. Before is vel-modules main at 55226b7 and after is this change. The host was loaded by other builds, at a load average of 4 to 5 on 4 CPUs, so a difference under about 20% is noise.
+Both benchmarks add primitives through the typed adders (`Quad` with a solid `Background`, and `GlyphSprite`), as the Silk twin does. The Vel benchmark also prints `wall-submit-primitive` and `feed-submit-primitive`, which build the same scenes through `Scene.submit` with a full `Primitive`.
 
-| Scene | Silk LLVM | Vel LLVM before | Vel LLVM after | Vel direct before | Vel direct after |
-|---|---:|---:|---:|---:|---:|
-| wall submit | 15.97 | 10.19 | 9.34 | 29.65 | 29.61 |
-| wall replay | 1.15 | 9.58 | 1.22 | 26.87 | 1.76 |
-| feed submit | 2.91 | 5.84 | 4.10 | 11.99 | 11.05 |
-| feed replay | 0.16 | 1.36 | 0.16 | 3.96 | 0.28 |
+The table gives milliseconds as the median of five interleaved launches on one CPU (`taskset -c 2`), at a load average of about 2 on 4 CPUs. Before is vel-modules main at cee4c15, whose benchmark went through `Scene.submit`, and after is this change.
 
-Feed submit is still about 40% slower than Silk. Almost all of its primitives are clipped away, so it mostly measures building and passing a primitive, and a Vel `Primitive` is one record of every kind's fields where Silk passes a small struct for each kind. Building the glyphs alone takes about 1.2 ms of the 4.1 ms.
+| Scene | Silk LLVM | Vel LLVM before | Vel LLVM after | Silk direct | Vel direct before | Vel direct after |
+|---|---:|---:|---:|---:|---:|---:|
+| wall submit | 15.09 | 9.08 | 9.29 | 19.89 | 28.38 | 19.67 |
+| wall replay | 1.00 | 1.19 | 1.20 | 1.66 | 1.85 | 1.83 |
+| feed submit | 2.90 | 4.05 | 2.12 | 3.84 | 12.25 | 4.51 |
+| feed replay | 0.12 | 0.16 | 0.16 | 0.26 | 0.29 | 0.29 |
+
+Three changes made fresh submit as cheap as Silk's, with the same draw orders:
+
+- The typed adders reject a primitive that is transparent or outside its clip before they build a `Primitive`, and pass the one they build straight to the scene, so a clipped glyph costs a few compares. Most of the feed is clipped, so this is most of its gain.
+- `Scene.submit` tests plain bounds overlap before it intersects bounds.
+- The bounds tree's insert descent no longer copies nodes or calls `cost` per step, which is most of the direct backend's gain on the wall. It reads each node through `self.nodes.asSlice()` inside the loop: hoisting the slice made the LLVM build about 8% slower.
+
+The `Primitive` path is still slower than Silk on the feed, 3.76 ms on LLVM and 7.02 ms on direct, because it builds and copies a 304-byte record for every primitive where Silk passes a small struct for each kind. Feed submit on direct is still about 17% slower than Silk direct, although callgrind counts fewer instructions for Vel (7.86G against 13.95G for the whole benchmark), so the gap is likely memory traffic from the larger records.
+
+Gradients keep their interpolation. `Background.fromLinear` and `Background.fromStops` store the typed gradient's `Interpolation`, and the scene mixes every pair of stops in a non-sRGB space into 254 sRGB stops at steps of 1/255, as `scene_gradients.vel` does for Silk's ramps, so renderers still see only sRGB stops. `checkSceneApi` tests an Oklab red to blue gradient against `mix` within 2 levels per channel.
 
 To repeat:
 
@@ -77,3 +87,5 @@ for i in 1 2 3 4 5; do
   taskset -c 2 build/order-llvm
 done
 ```
+
+For the direct columns, build Vel with `--backend=direct` and the Silk twin with `--backend direct`.
