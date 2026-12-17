@@ -22,6 +22,7 @@ export class EngineHost {
   sparse:readonly unknown[]
   studioWasm?:Uint8Array
   studio?:object
+  cpu:Record<string,Uint8Array>
   job?:{packet:Uint8Array,retained:boolean,count:number,textMask:number,
     planes:Array<{key:string,slot:number,model:ArrayLike<number>,halfWidth:number,halfHeight:number,opacity:number,doubleSided:boolean}>,
     overlays:string[]}

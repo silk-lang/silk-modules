@@ -2,7 +2,8 @@
 // CanvasEngine against the browser's WebGPU through the C-ABI host in
 // web/webgpu-host.mjs. Packets, text and shader graphs use the same calls as
 // native callers. The host copies each published frame onto the canvas.
-import engine { CanvasEngine, RenderProfile, PackedInstance, LayerSpec, MAX_SCENE_MESHES }
+import engine { CanvasEngine, RenderProfile, PackedInstance, LayerSpec, MAX_SCENE_MESHES, CustomMeshHandle, AlbedoHandle,
+  SparseDraw, MAX_SPARSE_DRAWS }
 import modules { gfx }
 import webgpu { DeviceRequest, AdapterOptions, Device, hostlib, host_memory }
 import webgpu_sys as sys
@@ -69,6 +70,12 @@ struct State {
   width: u32,
   height: u32,
   frame: *void,
+  // Host keys of the custom meshes and albedo textures the engine owns.
+  meshKeys: Vec<u32>,
+  meshes: Vec<CustomMeshHandle>,
+  textureKeys: Vec<u32>,
+  textures: Vec<AlbedoHandle>,
+  sparse: Vec<SparseDraw>,
 }
 static holder: *State = nullptr;
 fn st() -> &'static mut State { return unsafe { &mut *holder }; }
@@ -89,7 +96,9 @@ export fn studio_create(w: u32,h: u32) -> i32 {
     }
   }
   fresh: State = { .stage = .Empty, .request = Vec<DeviceRequest>.new(a), .engine = Vec<CanvasEngine>.new(a),
-    .slab = Vec<u8>.new(a), .width = w, .height = h, .frame = nullptr };
+    .slab = Vec<u8>.new(a), .width = w, .height = h, .frame = nullptr,
+    .meshKeys = Vec<u32>.new(a), .meshes = Vec<CustomMeshHandle>.new(a), .textureKeys = Vec<u32>.new(a),
+    .textures = Vec<AlbedoHandle>.new(a), .sparse = Vec<SparseDraw>.new(a) };
   // A zeroed or disposed State holds empty vectors, so replacing it frees nothing live.
   unsafe { *holder = fresh; }
   options: AdapterOptions = { .backendType = sys.WGPUBackendType_WebGPU };
@@ -275,6 +284,108 @@ export fn studio_layers(count: usize) -> i32 {
   return 1;
 }
 
+fn find(keys: &[u32], key: u32) -> Option<usize> {
+  for (i: usize = 0; i < keys.len; i++) if (keys[i] == key) return .Some(i);
+  return .None;
+}
+
+export fn studio_custom_mesh_drop(key: u32) -> i32 {
+  if (st().stage != .Ready) return -1;
+  i := match find(st().meshKeys.asSlice(),key) { .Some(v) => v, .None => { return 0; } };
+  h := st().meshes.asSlice()[i];
+  _x := eng().destroyCustomMesh(h);
+  last := st().meshKeys.len()-1;
+  st().meshKeys.asMutSlice()[i] = st().meshKeys.asSlice()[last];
+  st().meshes.asMutSlice()[i] = st().meshes.asSlice()[last];
+  st().meshKeys.pop();
+  st().meshes.pop();
+  return 1;
+}
+
+// Create or replace the custom mesh of host key `key` from `nv` 48-byte PBR
+// vertices followed by `ni` indices in the slab. The engine keeps it across
+// resizes and text or layer changes until studio_custom_mesh_drop.
+export fn studio_custom_mesh(key: u32,nv: usize,ni: usize) -> i32 {
+  if (st().stage != .Ready || nv == 0 || nv*48+ni*4 > st().slab.len() || ni % 3 != 0) return -1;
+  _d := studio_custom_mesh_drop(key);
+  e := eng();
+  h := CustomMeshHandle.invalid();
+  unsafe {
+    base := st().slab.asSlice().ptr;
+    verts: &[gfx.PbrVertex] = { .ptr = @cast<*const gfx.PbrVertex>(base), .len = nv };
+    ids: &[u32] = { .ptr = @cast<*const u32>(base+nv*48), .len = ni };
+    h = match e.createCustomMesh(verts,ids) { .Ok(v) => v, .Err(_) => { return -2; } };
+  }
+  if let .Err(_) = st().meshKeys.push(key) { _x := e.destroyCustomMesh(h); return -1; }
+  if let .Err(_) = st().meshes.push(h) { st().meshKeys.pop(); _x := e.destroyCustomMesh(h); return -1; }
+  return 1;
+}
+
+// Create or update the RGBA8 albedo texture of host key `key` from the slab.
+// The same size writes the GPU texture in place.
+export fn studio_custom_texture(key: u32,w: u32,h: u32) -> i32 {
+  if (st().stage != .Ready || @cast<usize>(w)*@cast<usize>(h)*4 > st().slab.len()) return -1;
+  e := eng();
+  pixels := slab(@cast<usize>(w)*@cast<usize>(h)*4);
+  if let .Some(i) = find(st().textureKeys.asSlice(),key) {
+    return match e.updateAlbedoTexture(st().textures.asSlice()[i],w,h,pixels) { .Ok(_) => 1, .Err(_) => -2 };
+  }
+  t := match e.createAlbedoTexture(w,h,pixels) { .Ok(v) => v, .Err(_) => { return -2; } };
+  if let .Err(_) = st().textureKeys.push(key) { _x := e.destroyAlbedoTexture(t); return -1; }
+  if let .Err(_) = st().textures.push(t) { st().textureKeys.pop(); _x := e.destroyAlbedoTexture(t); return -1; }
+  return 1;
+}
+
+export fn studio_custom_texture_drop(key: u32) -> i32 {
+  if (st().stage != .Ready) return -1;
+  i := match find(st().textureKeys.asSlice(),key) { .Some(v) => v, .None => { return 0; } };
+  _x := eng().destroyAlbedoTexture(st().textures.asSlice()[i]);
+  last := st().textureKeys.len()-1;
+  st().textureKeys.asMutSlice()[i] = st().textureKeys.asSlice()[last];
+  st().textures.asMutSlice()[i] = st().textures.asSlice()[last];
+  st().textureKeys.pop();
+  st().textures.pop();
+  return 1;
+}
+
+// Retained sparse draws, `count` 176-byte records in the slab: mesh key,
+// texture key (0xffffffff for none), flags (1 premultiplied albedo, 2 double
+// sided, 4 casts shadows, 8 transparent), padding, then the model matrix and
+// the 24 material floats of SparseDrawEntry in Silk.
+export fn studio_sparse(count: usize) -> i32 {
+  if (st().stage != .Ready || count > MAX_SPARSE_DRAWS || count*RECORD > st().slab.len()) return -1;
+  bytes := st().slab.asSlice();
+  st().sparse.clear();
+  for (i: usize = 0; i < count; i++) {
+    words: [4]u32 = {};
+    f: [40]f32 = {};
+    unsafe {
+      w := @cast<*const u32>(&bytes[i*RECORD]);
+      for (k: usize = 0; k < 4; k++) words[k] = w[k];
+      p := @cast<*const f32>(&bytes[i*RECORD+16]);
+      for (k: usize = 0; k < 40; k++) f[k] = p[k];
+    }
+    mi := match find(st().meshKeys.asSlice(),words[0]) { .Some(v) => v, .None => { continue; } };
+    model := gfx.mat4Identity();
+    for (k: usize = 0; k < 16; k++) model.v[k] = f[k];
+    d := SparseDraw.make(st().meshes.asSlice()[mi],model,gfx.Vec4.new(f[16],f[17],f[18],f[19]));
+    if let .Some(ti) = find(st().textureKeys.asSlice(),words[1]) { d.albedo = st().textures.asSlice()[ti]; }
+    d.premultipliedAlbedo = (words[2] & 1) != 0;
+    d.doubleSided = (words[2] & 2) != 0;
+    d.castShadows = (words[2] & 4) != 0;
+    d.transparent = (words[2] & 8) != 0;
+    d.emissiveAndCutoff = gfx.Vec4.new(f[20],f[21],f[22],f[23]);
+    d.mrClearcoat = gfx.Vec4.new(f[24],f[25],f[26],f[27]);
+    d.sheenTrans = gfx.Vec4.new(f[28],f[29],f[30],f[31]);
+    // Silk reads a zero attenuation distance as none.
+    none := f[35] == 0;
+    d.transmissionParams = gfx.Vec4.new(f[32],f[33],f[34],none ? 1e9 : f[35]);
+    d.attenuationAndFlags = none ? gfx.Vec4.new(1,1,1,f[39]) : gfx.Vec4.new(f[36],f[37],f[38],f[39]);
+    if let .Err(_) = st().sparse.push(d) { return -1; }
+  }
+  return match eng().setSparseDraws(st().sparse.asSlice()) { .Ok(_) => @cast<i32>(st().sparse.len()), .Err(_) => -2 };
+}
+
 // The WGPUTexture handle of the last frame, for the host's copy to the canvas.
 export fn studio_texture() -> *void { return st().frame; }
 export fn studio_format() -> u32 { return st().stage == .Ready ? eng().target.format() : 0; }
@@ -285,6 +396,11 @@ export fn studio_dispose() -> i32 {
   st().engine.clear();
   st().request.clear();
   st().slab.clear();
+  st().meshKeys.clear();
+  st().meshes.clear();
+  st().textureKeys.clear();
+  st().textures.clear();
+  st().sparse.clear();
   st().frame = nullptr;
   st().stage = .Empty;
   return 1;

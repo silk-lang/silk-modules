@@ -99,6 +99,8 @@ export class EngineHost extends WebGPUHost {
           this.studio=studio
           this.studioSlots=new Map()
           this.studioMeshes=new Map()
+          this.studioCustom=new Set()
+          this.studioTextures=new Map()
         }catch(e){this.onUncapturedError?.('Studio pipeline unavailable: '+(e?.message??e))}
       }
     })(),()=>{this.code=1;this.gen++;this.lost=false})
@@ -147,6 +149,60 @@ export class EngineHost extends WebGPUHost {
     const text=/^text(\d)$/.exec(key)
     if(text)this.studioMesh(+text[1],key)
     for(const [slot,owner] of this.studioSlots)if(owner===key)this.studioSlots.delete(slot)
+    // Custom meshes are owned by the guest engine. Upload them again on the
+    // next frame that draws them, and release dropped ones now.
+    const custom=/^mesh(\d+)$/.exec(key)
+    if(custom&&this.studioCustom?.delete(key)&&!this.cpu[key+'v'])this.studio.call('studio_custom_mesh_drop',+custom[1])
+  }
+  // Sparse draws of custom meshes with their albedo surfaces. The guest keeps
+  // meshes and textures across frames, resizes and text or layer changes.
+  studioSparse(){
+    const records=[]
+    const live=new Set()
+    for(const draw of this.sparse){
+      const key='mesh'+draw.mesh.slot
+      const v=this.cpu[key+'v'],i=this.cpu[key+'i']
+      if(!v||!i)continue
+      if(!this.studioCustom.has(key)){
+        this.studio.put(concat(v,i))
+        if(this.studio.call('studio_custom_mesh',draw.mesh.slot,v.length/48,i.length/4)<0)return false
+        this.studioCustom.add(key)
+      }
+      let texture=0xffffffff
+      const surface=draw.albedoSurface&&this.pixels?.['surface'+draw.albedoSurface.slot]
+      if(surface){
+        const sk='surface'+draw.albedoSurface.slot
+        live.add(sk)
+        if(this.studioTextures.get(sk)!==surface.generation){
+          this.studio.put(surface.data)
+          if(this.studio.call('studio_custom_texture',draw.albedoSurface.slot,surface.w,surface.h)<0)return false
+          this.studioTextures.set(sk,surface.generation)
+        }
+        texture=draw.albedoSurface.slot
+      }
+      const m=draw.material,{baseColor:c,emissive:e,sheenColor:sh,attenuationColor:at}=m
+      const floats=new Float32Array(40)
+      floats.set(draw.modelMat4,0)
+      floats.set([c.r,c.g,c.b,c.a,e.x,e.y,e.z,m.alphaCutoff,m.metallic,m.roughness,m.clearcoat,m.clearcoatRoughness,
+        sh.x,sh.y,sh.z,m.sheenRoughness,m.transmission,m.ior,m.thickness,m.attenuationDistance,at.x,at.y,at.z,+draw.unlit],16)
+      const flags=(draw.premultipliedAlbedo?1:0)|(draw.doubleSided?2:0)|(draw.castShadows?4:0)|(draw.transparent?8:0)
+      records.push({mesh:draw.mesh.slot,texture,flags,floats})
+    }
+    for(const sk of [...this.studioTextures.keys()]){
+      if(live.has(sk)&&this.pixels?.[sk])continue
+      this.studio.call('studio_custom_texture_drop',+sk.slice(7))
+      this.studioTextures.delete(sk)
+    }
+    const body=new Uint8Array(Math.max(16,records.length*176))
+    const view=new DataView(body.buffer)
+    records.forEach((r,n)=>{
+      const o=n*176
+      view.setUint32(o,r.mesh,true);view.setUint32(o+4,r.texture,true);view.setUint32(o+8,r.flags,true)
+      body.set(new Uint8Array(r.floats.buffer),o+16)
+    })
+    this.studio.put(body)
+    this.studioSparseCount=records.length
+    return this.studio.call('studio_sparse',records.length)>=0
   }
   studioMesh(slot,key){
     const v=this.cpu[key+'v'],i=this.cpu[key+'i']
@@ -171,24 +227,7 @@ export class EngineHost extends WebGPUHost {
           packed:objects.subarray(i*160,i*160+160)})
       }
     }
-    // Sparse draws use free text slots. Textured draws lose their texture.
-    const used=new Set([...Array(8).keys()].filter(s=>job.textMask&(1<<s)))
-    for(const draw of this.sparse){
-      const key='mesh'+draw.mesh.slot
-      if(!this.cpu[key+'v'])continue
-      let slot=[...this.studioSlots].find(([,k])=>k===key)?.[0]
-      if(slot===undefined){
-        slot=[...Array(8).keys()].find(s=>!used.has(s)&&!this.studioSlots.has(s))
-        if(slot===undefined||!this.studioMesh(slot,key))return false
-      }
-      used.add(slot)
-      const m=draw.material,{baseColor:c,emissive:e,sheenColor:sh,attenuationColor:at}=m
-      const packed=new Float32Array(40)
-      packed.set(draw.modelMat4,0)
-      packed.set([c.r,c.g,c.b,c.a,e.x,e.y,e.z,m.alphaCutoff,m.metallic,m.roughness,m.clearcoat,m.clearcoatRoughness,
-        sh.x,sh.y,sh.z,m.sheenRoughness,m.transmission,m.ior,m.thickness,m.attenuationDistance,at.x,at.y,at.z,+draw.unlit],16)
-      records.push({kind:1,slot,shadow:draw.castShadows?1:0,packed:new Uint8Array(packed.buffer)})
-    }
+    if(!this.studioSparse())return false
     if(!this.studioPlanes(job))return false
     const packet=job.packet,at=Math.ceil(packet.length/16)*16
     const body=new Uint8Array(at+records.length*176)

@@ -364,6 +364,8 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     const id=this.handle(),k='mesh'+id.slot
     this.host.upload(k+'v',v,GPUBufferUsage.VERTEX)
     this.host.upload(k+'i',i,GPUBufferUsage.INDEX)
+    // The Studio guest keeps its own copy, uploaded on first use.
+    this.host.cpu[k+'v']=v.slice();this.host.cpu[k+'i']=i.slice()
     this.meshes.set(id.slot,id)
     return id
   }
