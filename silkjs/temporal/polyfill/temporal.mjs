@@ -27,3 +27,6 @@ installNative(PlainDateTimeClass.prototype, { toPlainTime: 340 }, PlainTimeClass
 installNative(PlainYearMonthClass.prototype, { until: 421, since: 422 }, DurationClass.prototype);
 installNative(PlainYearMonthClass.prototype, { toPlainDate: 416 }, PlainDateClass.prototype);
 installNative(PlainMonthDayClass.prototype, { toPlainDate: 507 }, PlainDateClass.prototype);
+installNative(PlainDateClass.prototype, { toPlainDateTime: 124 }, PlainDateTimeClass.prototype);
+installNative(PlainDateClass.prototype, { toPlainYearMonth: 125 }, PlainYearMonthClass.prototype);
+installNative(PlainDateClass.prototype, { toPlainMonthDay: 126 }, PlainMonthDayClass.prototype);
