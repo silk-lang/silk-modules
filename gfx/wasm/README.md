@@ -117,6 +117,38 @@ checks the spatial UI, typography extrusion, SVG workshop and worker swarm
 demos. Set GFX_BACKEND=llvm to serve the LLVM guests. All four demos pass
 on both backends.
 
+## Browser comparison with Silk
+
+Both sides ran the same M1b and M2 browser suite (`run-browser-tests.mjs`,
+Silk's `lib/gfx/web/run-browser-tests.mjs` at f87d615 built with
+`silk task build-wasm`) in headless Chromium 1243 on SwiftShader. Every run
+passed its gates and budgets. The Silk copy of the runner only gained
+`--no-sandbox` and the profile cleanup retry that the Vel runner already has.
+Values are medians of 7 interleaved runs (Vel release 691) on a shared 4-core
+VM, so millisecond values are noisy.
+
+| Metric | Silk | Vel Direct | Vel LLVM |
+|---|---:|---:|---:|
+| core compile (ms) | 5.8 | 3.6 | 3.7 |
+| core instantiate (ms) | 0.2 | 0.6 | 0.7 |
+| core ready (ms) | 189.9 | 38.1 | 39.1 |
+| core first frame (ms) | 5.1 | 3.0 | 2.8 |
+| core steady frame, mean (ms) | 0.51 | 0.11 | 0.07 |
+| core steady frame, p95 (ms) | 1.7 | 0.3 | 0.2 |
+| core WebGPU calls per steady frame | 46 | 2 | 2 |
+| core upload bytes per steady frame | 272 | 256 | 256 |
+| motion compile (ms) | 45.7 | 7.7 | 7.9 |
+| motion ready (ms) | 160.3 | 43.3 | 43.4 |
+| motion first frame (ms) | 2310.9 | 79.5 | 83.0 |
+| core size, raw / gzip (bytes) | 407,585 / 138,469 | 29,587 / 13,426 | 34,028 / 14,481 |
+| motion size, raw / gzip (bytes) | 11,923,386 / 4,602,054 | 573,089 / 197,710 | 624,462 / 217,977 |
+
+The Vel core guest replays a retained command list, so a steady frame makes
+2 WebGPU calls where Silk makes 46. The motion guest is smaller because it
+links only the text and vector code the reactor reaches. This suite does not
+cover the Studio pipeline; a browser comparison of Silk's engine reactor with
+the Studio guest is still open.
+
 ## UI surfaces
 
 The full profile lays out UI surfaces with the Vel UI guest. Text is
