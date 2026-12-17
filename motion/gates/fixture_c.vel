@@ -5,12 +5,13 @@
 // target by Opaque3D. The assertions and tolerances are the original ones:
 // the panel reads about 0.5 premultiplied linear (not 0.214) and every
 // glyph edge pixel stays within [0.85a, a + 0.02] in each channel.
-import gfx_gpu { GfxDevice, GfxError, readbackRgba16f, gpu }
+import gfx_gpu { GfxDevice, GfxError, readbackRgba16f, readbackRgba8, gpu }
 import gfx_render {
-  GfxRenderer, ResourceStore, RenderGraph, RenderView, RenderPass, PassKind, TargetId, MeshDraw, GraphError
+  GfxRenderer, ResourceStore, RenderGraph, RenderView, RenderPass, PassKind, TargetId, MeshDraw, GraphError, TextureHandle
 }
 import gfx_math { Vec4, mat4Identity }
-import motion_gpu { MotionHost, TreeUiPass, PainterGpuAtlas }
+import motion_gpu { MotionHost, TreeUiPass, PainterGpuAtlas, SurfaceBaker }
+import motion_export { compareRgba8 }
 import modules { motion, silkui, ui_assets }
 import ui_renderer { TextSettings }
 import webgpu_sys as sys
@@ -158,3 +159,81 @@ pub fn gateFixtureC(c: &mut Checks, gfx: &mut GfxDevice, a: AllocRef, store: &mu
   c.expect(edges >= 10, "Fixture C found antialiased glyph edge pixels");
   return .Ok(true);
 }
+
+fn bakeRead(g: &mut GfxDevice, a: AllocRef, store: &ResourceStore, t: TextureHandle, w: u32, h: u32) -> Result<Vec<u8>,GfxError> {
+  tex := try store.getTexture(g, t);
+  return readbackRgba8(g, a, tex.texture, w, h);
+}
+
+// The GPU bake path (UiRenderer into a render target, as upstream's
+// bakeSurfaceIfDirty does) against the CPU compositor bake of the same
+// surface, with gate 8's oracle tolerance: at most 1.5% of pixels differ by
+// more than 8 in a channel. An unrooted surface bakes transparent.
+pub fn gateGpuBakeParity(c: &mut Checks, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore) -> Result<bool,GfxError> {
+  storage := Vec<silkui.Node>.new(a);
+  try mem(storage.pushRepeated({}, 64));
+  tree := try mem(motion.StyledUiTree.make(a));
+  try mem(tree.provide(storage.asMutSlice()));
+  fonts: [1]str = { ui_assets.geistFont() };
+  ui := motion.UiHost.makeEmpty(a, 0);
+  w: u32 = 256;
+  h: u32 = 256;
+  surf := match ui.createSurface(w, h) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); } };
+  wire := ByteBuf.new(a);
+  try mem(op2(&mut wire, motion.wire.OP_CREATE, 1, 0));
+  try mem(op1(&mut wire, motion.wire.OP_ROOT, 1));
+  try mem(style(&mut wire, 1, "width: 256px; height: 256px; position: relative; background-color: #102040;"));
+  try mem(op2(&mut wire, motion.wire.OP_CREATE, 2, 0));
+  try mem(style(&mut wire, 2, "position: absolute; left: 16px; top: 16px; width: 120px; height: 80px; background-color: rgba(255, 128, 0, 0.75); border-radius: 12px;"));
+  try mem(op2(&mut wire, motion.wire.OP_CREATE, 3, 0));
+  try mem(style(&mut wire, 3, "position: absolute; left: 16px; top: 120px; font-family: Geist; font-size: 40px; color: #e0ffe0;"));
+  try mem(op2(&mut wire, motion.wire.OP_CREATE, 4, 1));
+  try mem(op1(&mut wire, motion.wire.OP_SET_TEXT, 4));
+  try mem(text(&mut wire, "Bake 3D"));
+  try mem(op2(&mut wire, motion.wire.OP_APPEND, 1, 2));
+  try mem(op2(&mut wire, motion.wire.OP_APPEND, 1, 3));
+  try mem(op2(&mut wire, motion.wire.OP_APPEND, 3, 4));
+  c.expect(match ui.applyWireTo(&mut tree, surf, wire.asBytes()) { .Ok(_) => true, .Err(_) => false }, "GPU bake wire applies");
+
+  cpu := try mem(SurfaceBaker.make(a));
+  cpuTex := match cpu.bakeSurfaceIfDirty(&mut ui, &mut tree, gfx, store, fonts[..], surf, 0.0) {
+    .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); }
+  };
+  cpuPx := try bakeRead(gfx, a, store, cpuTex, w, h);
+
+  host := try gpu<MotionHost>(MotionHost.make(a,&mut gfx.device,sys.WGPUTextureFormat_RGBA8Unorm,"../../graphics/ui_renderer/shaders"));
+  atlas := PainterGpuAtlas.make(a);
+  gpuBaker := try mem(SurfaceBaker.make(a));
+  _ := ui.markSurfaceDirty(surf);
+  gpuTex := match gpuBaker.bakeSurfaceIfDirtyGpu(&mut ui, &mut tree, gfx, store, fonts[..], surf, 0.0, &mut host.renderer, &mut atlas) {
+    .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); }
+  };
+  gpuPx := try bakeRead(gfx, a, store, gpuTex, w, h);
+  diff := match compareRgba8(cpuPx.asSlice(), gpuPx.asSlice(), w, h, 8) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); } };
+  c.expect(diff.differingPixels*1000 <= diff.totalPixels*15, "GPU bake matches the CPU compositor bake within 1.5% tolerance 8");
+  // The text and the rounded box really drew: both bakes are not just the backdrop.
+  g0 := gpuPx.asSlice();
+  box: usize = (50*256 + 70)*4;
+  c.expect(g0[box] > 180 && g0[box+1] > 90 && g0[box+2] < 40, "GPU bake draws the translucent orange box");
+  lit: u32 = 0;
+  for (y: usize = 120; y < 180; y++) for (x: usize = 16; x < 240; x++) if (g0[(y*256 + x)*4+1] > 150) lit++;
+  c.expect(lit > 100, "GPU bake draws the glyphs");
+
+  // A clean surface returns its cached texture without drawing.
+  bakes := gpuBaker.bakes;
+  again := match gpuBaker.bakeSurfaceIfDirtyGpu(&mut ui, &mut tree, gfx, store, fonts[..], surf, 0.0, &mut host.renderer, &mut atlas) {
+    .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); }
+  };
+  c.expect(gpuBaker.bakes == bakes && again.index == gpuTex.index && again.generation == gpuTex.generation, "GPU bake of a clean surface reuses its texture");
+
+  unrooted := match ui.createSurface(64, 64) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); } };
+  texU := match gpuBaker.bakeSurfaceIfDirtyGpu(&mut ui, &mut tree, gfx, store, fonts[..], unrooted, 0.0, &mut host.renderer, &mut atlas) {
+    .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); }
+  };
+  pxU := try bakeRead(gfx, a, store, texU, 64, 64);
+  c.expect(pxU.asSlice()[(32*64 + 32)*4+3] == 0, "GPU bake of an unrooted surface clears transparent");
+  cpu.destroy(gfx, store);
+  gpuBaker.destroy(gfx, store);
+  return .Ok(true);
+}
+
