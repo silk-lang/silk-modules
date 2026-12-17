@@ -37,13 +37,32 @@ import loom.ui_font as ui_font { Font, Measurer }
 import layout as layout
 import css { Cascade, Metrics, Entry as Declared }
 import silkui.role { Role }
-import silkui.event { EventKind, Phase, Step, Propagation, listenFlag }
+import silkui.event as sevent { EventKind, Phase, Step, Propagation, listenFlag }
+import silkui.relations { Relations }
+import silkui.edit { EditConfig }
+import silkui.runtime as backend
+
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
 import std.mem.layout { AllocError }
 import std.mem.ops
 import std.text
+
+// Default actions a node can skip, as upstream `DefaultAction`.
+pub enum DefaultAction { Focus, Scroll, Keys, Copy, Cut, Paste, BeforeInput }
+
+pub fn preventFlags(actions: &[DefaultAction]) -> u32 {
+  flags: u32 = 0;
+  for (i: usize = 0; i < actions.len; i++) {
+    flags |= match actions[i] {
+      .Focus => sevent.PREVENT_FOCUS, .Scroll => sevent.PREVENT_SCROLL, .Keys => sevent.PREVENT_KEYS,
+      .Copy => sevent.PREVENT_COPY, .Cut => sevent.PREVENT_CUT, .Paste => sevent.PREVENT_PASTE,
+      .BeforeInput => sevent.PREVENT_BEFORE_INPUT,
+    };
+  }
+  return flags;
+}
 
 pub const NO_ENTRY: u32 = 0xffffffff;
 
@@ -104,6 +123,29 @@ pub struct Entry {
   pub live: Live,
   pub listeners: u32,
   pub takeFocus: bool,
+  // Default actions to skip (silkui.event PREVENT_* flags), pointer
+  // capture while pressed, and scrolling into view when first asked.
+  pub prevents: u32,
+  pub capture: bool,
+  pub reveal: bool,
+  // Range and set position for assistive technology (`ui.relations`).
+  pub hasRange: bool,
+  pub rangeMin: f32,
+  pub rangeMax: f32,
+  pub rangeValue: f32,
+  pub positionInSet: u32,
+  pub setSize: i32,
+  // Text editing for inputs: the editor configuration (its allowed set
+  // as `allowed`), a revision that forces the view's text over what the
+  // user typed, and a selection applied whenever `selectMoves` changes.
+  pub hasEdit: bool,
+  pub edit: EditConfig,
+  pub allowed: Span,
+  pub forceRevision: u64,
+  pub hasSelect: bool,
+  pub selectAnchor: usize,
+  pub selectFocus: usize,
+  pub selectMoves: u64,
   // A `lazy` root, its version, and the entry of the last render it was
   // copied from (NO_ENTRY when the view built it).
   pub lazy: bool,
@@ -279,6 +321,8 @@ pub owned struct Ui<M> {
   pub stats: Stats,
   pub renders: u64,
   focusRequest: u32,
+  // Nodes to scroll into view after the next layout.
+  revealing: Vec<u32>,
   broken: bool,
   // Units for the inline styles: the viewport size and root font size.
   pub metrics: Metrics,
@@ -307,6 +351,9 @@ pub owned struct Ui<M> {
   // A child component changed outside a render of this view: a delivered
   // subscription event, or a mount or unmount.
   pub childChanged: bool,
+  // The selection moves each input last applied, by tree id. New fields
+  // go last: vel 690's Direct backend mislays Ui fields added mid-struct.
+  selections: Vec<Applied>,
 }
 
 // The value fields of a paint, kept per tree id. Images, decoration lines
@@ -343,6 +390,9 @@ pub fn painted(l: &Look) -> Paint<'static> {
 
 // What a node inherited when it was last styled.
 pub struct Heritage { pub ink: u32, pub font: Font }
+
+// A selection request an input already applied.
+pub struct Applied { pub id: u32, pub moves: u64 }
 
 pub owned struct IdPool {
   pub capacity: u32,
@@ -541,7 +591,7 @@ impl<M> Ui<M> {
       .strings = Vec<Owned>.new(a), .container = NONE, .overlayHost = NONE, .diff = DiffState.make(a),
       .oldKids = Vec<Child>.new(a), .newKids = Vec<Child>.new(a), .oldIndex = Vec<u32>.new(a),
       .newIndex = Vec<u32>.new(a), .plans = Vec<Plan>.new(a), .inserts = Vec<Move>.new(a),
-      .path = Vec<u32>.new(a), .focusRequest = NONE, .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
+      .path = Vec<u32>.new(a), .focusRequest = NONE, .revealing = Vec<u32>.new(a), .selections = Vec<Applied>.new(a), .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
       .marks = Vec<Mark>.new(a), .lastMarks = Vec<Mark>.new(a), .popups = Vec<Popup>.new(a),
       .lists = Vec<Virtual>.new(a), .items = Vec<VirtualItem>.new(a), .tree = nullptr,
       .queue = Vec<Option<M>>.new(a), .pending = Vec<PendingSlot<M>>.new(a), .lives = Vec<Mounted<M>>.new(a),
@@ -766,6 +816,7 @@ impl<M> Ui<M> {
       e.label = moved(e.label, m.byteStart, byteBase);
       e.description = moved(e.description, m.byteStart, byteBase);
       e.placeholder = moved(e.placeholder, m.byteStart, byteBase);
+      e.allowed = moved(e.allowed, m.byteStart, byteBase);
       for (s: usize = 0; s < 5; s++) e.styles[s] = moved(e.styles[s], m.byteStart, byteBase);
       e.source = j;
       e.pendingSlot = NO_ENTRY;
@@ -809,6 +860,28 @@ impl<M> Ui<M> {
 // Builder -------------------------------------------------------------------
 
 impl<M> View<M> {
+  // The layout box the node named `key` had after the last layout, while
+  // a render builds.
+  pub fn anchorRect(self: &Self, key: u64) -> Option<layout.Rect> {
+    id := unsafe { (*self.ui).anchorId(key) };
+    if (id == NONE) return .None;
+    unsafe {
+      if ((*self.ui).tree == nullptr) return .None;
+      return (*(*self.ui).tree).bounds(id);
+    }
+  }
+  // Whether the node named `key` holds the active primary press.
+  pub fn anchorPressed(self: &Self, key: u64) -> bool {
+    id := unsafe { (*self.ui).anchorId(key) };
+    if (id == NONE) return false;
+    unsafe {
+      if ((*self.ui).tree == nullptr) return false;
+      return (*(*self.ui).tree).pressed() == id;
+    }
+  }
+  // An image used as an icon.
+  pub fn icon(self: &Self, url: str) -> Node<M> { return self.image(url).accessRole(Role.Image); }
+
   // The nearest value of type T shared by an ancestor component. The view
   // renders again when that value changes, appears or goes away.
   pub fn shared<T>(self: &Self) -> Option<&T> {
@@ -1293,6 +1366,34 @@ impl<M> Node<M> {
     if let .Some(e) = self.element_() { e.pressed = value; }
     return self;
   }
+  // Lets an input take line breaks.
+  pub fn multiline(self: Self) -> Self { return self.multilineWhen(true); }
+  pub fn multilineWhen(self: Self, value: bool) -> Self {
+    if let .Some(e) = self.element_() { e.hasEdit = true; e.edit.multiline = value; }
+    return self;
+  }
+  // The input's editing rules: ownership, filter, keymap and multiline.
+  pub fn editMode(self: Self, config: EditConfig) -> Self {
+    s := self.span(config.filter.allowed);
+    if let .Some(e) = self.element_() {
+      e.hasEdit = true;
+      e.edit = config;
+      e.edit.filter.allowed = "";
+      e.allowed = s;
+    }
+    return self;
+  }
+  // Replaces what the user typed with the view's text whenever `revision`
+  // changes.
+  pub fn forceValue(self: Self, revision: u64) -> Self {
+    if let .Some(e) = self.element_() { e.forceRevision = revision; }
+    return self;
+  }
+  // Selects `anchor..focus` (UTF-8 offsets) whenever `moves` changes.
+  pub fn select(self: Self, anchor: usize, focus: usize, moves: u64) -> Self {
+    if let .Some(e) = self.element_() { e.hasSelect = true; e.selectAnchor = anchor; e.selectFocus = focus; e.selectMoves = moves; }
+    return self;
+  }
   pub fn readOnly(self: Self, value: bool) -> Self {
     if let .Some(e) = self.element_() { e.readOnly = value ? TriState.True : TriState.False; }
     return self;
@@ -1303,6 +1404,35 @@ impl<M> Node<M> {
   }
   pub fn live(self: Self, value: Live) -> Self {
     if let .Some(e) = self.element_() { e.live = value; }
+    return self;
+  }
+  // Skips the tree's default actions for events at this node.
+  pub fn prevent(self: Self, actions: &[DefaultAction]) -> Self {
+    if let .Some(e) = self.element_() { e.prevents |= preventFlags(actions); }
+    return self;
+  }
+  // Takes pointer capture while a press is active and this is declared.
+  pub fn capturePointer(self: Self, when: bool) -> Self {
+    if let .Some(e) = self.element_() { e.capture = e.capture || when; }
+    return self;
+  }
+  // Scrolls this node into view after the layout of the render that
+  // first declares it.
+  pub fn reveal(self: Self) -> Self { return self.revealWhen(true); }
+  pub fn revealWhen(self: Self, when: bool) -> Self {
+    if let .Some(e) = self.element_() { e.reveal = e.reveal || when; }
+    return self;
+  }
+  pub fn valueRange(self: Self, min: f32, max: f32, value: f32) -> Self {
+    if let .Some(e) = self.element_() { e.hasRange = true; e.rangeMin = min; e.rangeMax = max; e.rangeValue = value; }
+    return self;
+  }
+  pub fn posInSet(self: Self, value: i32) -> Self {
+    if let .Some(e) = self.element_() { e.positionInSet = value > 0 ? @cast<u32>(value) : 0; }
+    return self;
+  }
+  pub fn setSize(self: Self, value: i32) -> Self {
+    if let .Some(e) = self.element_() { e.setSize = value; }
     return self;
   }
   // Names this node for `anchored`.
@@ -1351,6 +1481,7 @@ impl<M> Node<M> {
   }
   pub fn onClick(self: Self, message: M) -> Self { return self.send(.Click, message); }
   pub fn onClickWith(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.Click, handler); }
+  pub fn onNavigate(self: Self, handler: fn(&Input) -> Reply<M>) -> Self { return self.on(.Navigate, handler); }
   pub fn onFocus(self: Self, message: M) -> Self { return self.send(.Focus, message); }
   // A click whose `detail` is 2.
   pub fn onDoubleClick(self: Self, message: M) -> Self {
@@ -1590,6 +1721,7 @@ impl<M> Ui<M> {
     b.orientation = e.orientation;
     if (e.live != Live.Off) b.setLive(e.live);
     b.listeners = e.listeners;
+    b.prevents = e.prevents;
     o := &self.strings.asSlice()[@cast<usize>(e.id)];
     b.label = o.label.asStr();
     b.description = o.description.asStr();
@@ -1605,7 +1737,7 @@ impl<M> Ui<M> {
       x.hidden == y.hidden && x.inert == y.inert && x.focusTrap == y.focusTrap && x.required == y.required &&
       x.level == y.level && x.checked == y.checked && x.selected == y.selected && x.expanded == y.expanded &&
       x.pressed == y.pressed && x.readOnly == y.readOnly && x.listeners == y.listeners &&
-      x.orientation == y.orientation && x.live == y.live &&
+      x.orientation == y.orientation && x.live == y.live && x.prevents == y.prevents &&
       sameStr(p, x.tag, n, y.tag) && sameStr(p, x.label, n, y.label) && sameStr(p, x.description, n, y.description);
   }
 
@@ -1630,6 +1762,74 @@ impl<M> Ui<M> {
   // for the hover target `hover` and the tree's focus.
   // The tree id of the nearest ancestor of entry `i` with a node, or the
   // container.
+  // Gives the host's editors of this view's inputs their declared editing
+  // rules and selections. The driver calls it before each input.
+  pub fn edit(self: &mut Self, tree: &Tree, host: &mut backend.Runtime) -> Result<bool, AllocError> {
+    changed := false;
+    for (i: usize = 0; i < self.last.len(); i++) {
+      e := *self.last.at(@cast<u32>(i));
+      if (e.shape != Shape.Input || e.id == NONE) continue;
+      if (e.hasEdit) {
+        match try host.editorMut(tree, e.id) {
+          .Some(ed) => {
+            readOnly := ed.config.readOnly;
+            ed.config = e.edit;
+            ed.config.filter.allowed = self.last.str(e.allowed);
+            // Read-only comes from the behavior, as the host sets it.
+            if (e.readOnly == TriState.Unset) ed.config.readOnly = readOnly;
+            else ed.config.readOnly = e.readOnly == TriState.True;
+          },
+          .None => {},
+        };
+      }
+      if (e.hasSelect) {
+        k: usize = 0;
+        while (k < self.selections.len() && self.selections.asSlice()[k].id != e.id) k++;
+        if (k < self.selections.len() && self.selections.asSlice()[k].moves == e.selectMoves) continue;
+        if (try host.select(tree, e.id, e.selectAnchor, e.selectFocus)) changed = true;
+        a: Applied = { .id = e.id, .moves = e.selectMoves };
+        if (k < self.selections.len()) self.selections.asMutSlice()[k] = a;
+        else try self.selections.push(a);
+      }
+    }
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr && try (l.ops.edit)(l.ptr, tree, host)) changed = true;
+    }
+    return .Ok(changed);
+  }
+
+  // The tree id of the last render's node named `key`.
+  pub fn anchorId(self: &Self, key: u64) -> u32 {
+    for (i: usize = 0; i < self.last.len(); i++) {
+      e := self.last.at(@cast<u32>(i));
+      if (e.hasAnchor && e.anchorKey == key) return e.id;
+    }
+    return NONE;
+  }
+
+  // Fills `out`, indexed by tree id, with the ranges and set positions this
+  // view and its children declared, for `access.updateWithRelations`.
+  pub fn relations(self: &Self, tree: &Tree, out: &mut [Relations]) -> usize {
+    n: usize = 0;
+    for (i: usize = 0; i < self.last.len(); i++) {
+      e := self.last.at(@cast<u32>(i));
+      if (e.id == NONE || @cast<usize>(e.id) >= out.len) continue;
+      if (!e.hasRange && e.positionInSet == 0 && e.setSize == 0) continue;
+      r := Relations.make(tree, e.id);
+      if (e.hasRange) r.range = { .present = true, .minimum = @cast<f64>(e.rangeMin), .maximum = @cast<f64>(e.rangeMax), .value = @cast<f64>(e.rangeValue) };
+      r.positionInSet = e.positionInSet;
+      r.setSize = e.setSize;
+      out[@cast<usize>(e.id)] = r;
+      n++;
+    }
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr) n += (l.ops.relations)(l.ptr, tree, out);
+    }
+    return n;
+  }
+
   // Shares `value` with the child components of this view, by type. The
   // root of a driver shares this way; components use `Part.shares`.
   pub fn share<T>(self: &mut Self, value: T) -> Result<bool, Failure> {
@@ -1767,6 +1967,10 @@ impl<M> Ui<M> {
       if (!self.popups.asSlice()[k].frame(tree, scratch, width, height)) return .Err(.Mutation(Status.BadMove));
     }
     placed := self.popups.len() != 0;
+    for (k: usize = 0; k < self.revealing.len(); k++) {
+      if (tree.reveal(self.revealing.asSlice()[k])) placed = true;
+    }
+    self.revealing.clear();
     for (k: usize = 0; k < self.lives.len(); k++) {
       l := &self.lives.asSlice()[k];
       if (l.ptr != nullptr && try (l.ops.place)(l.ptr, tree, scratch, width, height)) placed = true;
@@ -1824,6 +2028,7 @@ impl<M> Ui<M> {
     // After the inner text exists, so it gets its paint and measurement.
     try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
     if (e.takeFocus) self.focusRequest = id;
+    if (e.reveal) try allocated<bool>(self.revealing.push(id));
     if (e.isChild) self.next.entries.asMutSlice()[@cast<usize>(i)].instance = NO_ENTRY;
     if (e.shape != Shape.Box || e.isChild) return .Ok(true);
     base := self.newIndex.len();
@@ -1874,13 +2079,15 @@ impl<M> Ui<M> {
     }
     y := *self.next.at(i);
     changed := false;
+    if (y.reveal && !x.reveal) try allocated<bool>(self.revealing.push(y.id));
     if (!self.sameBehavior(old, i)) {
       try self.setStrings(i);
       try applied(tree.setBehavior(y.id, self.behavior(i)));
       changed = true;
     }
     retext := false;
-    if ((y.shape == Shape.Text || y.shape == Shape.Input) && !sameStr(&self.last, x.text, &self.next, y.text)) {
+    forced := y.shape == Shape.Input && y.forceRevision != x.forceRevision;
+    if ((y.shape == Shape.Text || y.shape == Shape.Input) && (forced || !sameStr(&self.last, x.text, &self.next, y.text))) {
       target := self.textId(&y);
       try self.setText(tree, target, y.text);
       changed = true;
@@ -2049,6 +2256,13 @@ impl<M> Ui<M> {
     if (self.focusRequest != NONE) {
       try applied(tree.focus(self.focusRequest));
       self.focusRequest = NONE;
+    }
+    // Declared capture holds while the press lasts.
+    if (tree.pressed() != NONE) {
+      for (k: usize = 0; k < self.next.len(); k++) {
+        c := self.next.at(@cast<u32>(k));
+        if (c.capture && c.id != NONE && tree.captured() != c.id) { _ := tree.setPointerCapture(c.id); }
+      }
     }
     ops.swap<Arena>(&mut self.next, &mut self.last);
     ops.swap<Vec<Mark>>(&mut self.marks, &mut self.lastMarks);
@@ -2370,6 +2584,8 @@ pub struct ChildOps<M> {
   pub freePending: *fn(AllocRef, *void),
   pub render: *fn(*void, &mut Tree, u32, *IdPool, *Vec<*Shares>) -> Result<bool, Failure>,
   pub subscribe: *fn(*void, &mut Subscriptions),
+  pub relations: *fn(*void, &Tree, &mut [Relations]) -> usize,
+  pub edit: *fn(*void, &Tree, &mut backend.Runtime) -> Result<bool, AllocError>,
   pub deliver: *fn(*void, u64, &Event, *void) -> Result<bool, AllocError>,
   pub collect: *fn(*void, &Input, *IdPool) -> Result<bool, Failure>,
   pub answer: *fn(*void, u32, bool, &mut Walk) -> Result<bool, AllocError>,
@@ -2423,7 +2639,7 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
       .tag = Type.id<Self>(), .mount = Self.mount, .refresh = Self.refresh, .dropPending = Self.dropPending,
       .freePending = Self.freePending, .render = Self.render, .collect = Self.collect, .answer = Self.answer,
       .flush = Self.flush, .release = Self.release, .restyle = Self.restyle, .settle = Self.settle,
-      .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .deliver = Self.deliver,
+      .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .deliver = Self.deliver, .relations = Self.relations, .edit = Self.edit,
     };
     return o;
   }
@@ -2557,6 +2773,14 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
 
   fn place(instance: *void, tree: &mut Tree, scratch: &mut [layout.Node], width: f32, height: f32) -> Result<bool, Failure> {
     unsafe { return (*@cast<*Self>(instance)).ui.place(tree, scratch, width, height); }
+  }
+
+  fn edit(instance: *void, tree: &Tree, host: &mut backend.Runtime) -> Result<bool, AllocError> {
+    unsafe { return (*@cast<*Self>(instance)).ui.edit(tree, host); }
+  }
+
+  fn relations(instance: *void, tree: &Tree, out: &mut [Relations]) -> usize {
+    unsafe { return (*@cast<*Self>(instance)).ui.relations(tree, out); }
   }
 
   fn subscribe(instance: *void, subs: &mut Subscriptions) {
