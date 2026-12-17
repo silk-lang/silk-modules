@@ -204,3 +204,24 @@ plane's pick coordinates. The host keeps rendering while a hosted root
 wants frames. See `SpatialUiScene` in the
 [typed examples](examples/api_examples.vel) and the phase 5 checks in
 [the tests](tests/phase5_tests.vel).
+
+`UiOverlaySpec.loom(width,height,factory)` and
+`UiText3dSpec.loom(width,height,factory)` host a component the same
+way. An overlay paints the root into its screen texture. It is not
+pickable, so pointer input does not reach it yet. A hosted text layer
+shapes the first text node of the root (its value, else its label) at
+70 percent of the node height, in the sans-serif family. When the
+device is lost, the host closes every hosted root, as Silk's
+`closeHostedOnDeviceLoss` does, and remounts them on the next scene.
+
+## Hybrid shells
+
+`HybridApp` pairs a 2D Loom shell (`Shell2d`) with an embedded typed
+scene (`Embed3d`). The shell names the viewport node. The scene fills
+its laid-out bounds, takes props from the shell model and sends its
+outputs back as shell messages. `Hybrid3dHarness` mounts both for
+tests, clicks by test id or by position and follows layout and scale
+changes. `runHybrid` opens the window for a hybrid app. See
+`studioApp` in the [typed examples](examples/api_examples.vel),
+[HybridStudio](examples/hybrid_studio.vel) and the
+[KineticPoster](examples/poster3d.vel).
