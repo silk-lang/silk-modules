@@ -1,4 +1,7 @@
-"""Compare native Gallery, Counter and Todo trees and CPU images with Silk goldens."""
+"""Compare native Gallery, Counter, Todo, Notes and Mirror trees and CPU images with Silk goldens.
+
+Notes and Mirror have no upstream goldens; oracle/ holds the same describe text and CPU
+images made by the original Silk (oracle/oracle.silk, run inside upstream loom/tests)."""
 import argparse
 from difflib import unified_diff
 from pathlib import Path
@@ -12,7 +15,9 @@ HERE = Path(__file__).resolve().parent
 SCENES = (
     "gallery-start", "gallery-menu", "gallery-dialog", "gallery-lists",
     "counter-start", "counter-running", "todo-start", "todo-done-filter", "todo-highlight",
+    "notes-start", "notes-edited", "notes-asking-dark",
 )
+ORACLE = HERE / "oracle"
 SOURCE = HERE.parents[3] / "modules/loom/modules"
 
 
@@ -47,15 +52,20 @@ def main():
     parser.add_argument("--binary", type=Path, default=HERE / ".vel-cache/out/loom_examples_native")
     parser.add_argument("--strict", action="store_true", help="require the upstream two-level channel tolerance")
     parser.add_argument("--exact", action="store_true", help="require identical decoded RGBA values")
+    parser.add_argument("--only", help="run only the scenes whose names start with this")
     args = parser.parse_args()
     tolerance = 0 if args.exact else 2
     passed = True
     with tempfile.TemporaryDirectory() as output:
         for key in SCENES:
+            if args.only and not key.startswith(args.only):
+                continue
             demo, scene = key.split("-", 1)
             source = args.source if demo == "gallery" else args.examples_source
             if key == "todo-highlight":
                 source = args.devtools_source
+            if demo in ("notes", "mirror"):
+                source = ORACLE
             flags = [] if demo == "gallery" else [f"--{demo}"]
             name = f"{key}.png"
             path = Path(output) / name
