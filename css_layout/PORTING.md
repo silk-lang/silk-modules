@@ -264,7 +264,9 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 - Bitwise operators bind looser than `==` with no warning: `f & 1 != 0` is `f & (1 != 0)`.
 - `f32 + 1.0` is an `f64` addition.
 - Items must be declared before use. Free functions need a prototype `fn f(..) -> T;` when used
-  earlier; the translator adds them.
+  earlier; the translator adds them. A function with type parameters cannot have a prototype
+  (V0028 "generic declaration is not allowed in this context"); the translator moves its
+  definition above its first caller instead.
 - `unsafe { a + b }` cannot hold a brace literal: `unsafe { { .ptr = p } }` does not parse.
   Bind the pointer first: `start := unsafe { p + n }; s: &[T] = { .ptr = start, .len = n };`.
 - A call cannot end with a trailing comma (V0099).
