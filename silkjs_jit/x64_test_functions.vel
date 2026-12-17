@@ -1,8 +1,18 @@
 //! Hand-built SSA functions the backend tests share, without the engine: x64_backend_tests.silk's
-//! `sumFunction` and its bytecode offsets (x64_regalloc_tests reads it; the backend tests will).
+//! `sumFunction` and its bytecode offsets (x64_regalloc_tests and x64_backend_tests read it),
+//! and what the backend tests share to run lowered code (Silk repeated `compile`, `publish`
+//! and `enter` in each test module): the helper the exits call, bound to its relocation
+//! symbol, publishing, the compiled-entry call, and Vel Values as two words.
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.num { f64ToBits }
 import ssa { Function, Op, Type, Own, RootKind, SlotMode, NONE }
+import asm_x64 { AsmError, Code, LinkError }
+import code_memory { CodeBlock, CodeMemory, MemoryError }
+import jit_helpers { CompiledEnv, Helper, HELPER_SYMBOLS, helperSymbol }
+import jit_exit_state { jitExitState }
+import value_layout { probe, TAG_NUMBER, TAG_BOOLEAN, TAG_UNDEFINED }
+import x64_backend { Lowering, Settings, lower }
 
 /// Bytecode offsets the hand-built function pretends to come from.
 pub const PC_ENTRY: u32 = 0;
@@ -55,4 +65,83 @@ pub fn sumFunction(a: AllocRef) -> Result<Function, AllocError> {
   try f.terminate(done, Op.Return, boxed, NONE, PC_HEADER);
   try f.compact();
   return .Ok(f);
+}
+
+/// Why running a lowered function failed (not a wrong answer: the test's own code).
+pub enum Failure { Asm(AsmError), Memory(MemoryError), Link(LinkError), Unsupported, OutOfMemory }
+
+pub fn fromAsm<T>(r: Result<T, AsmError>) -> Result<T, Failure> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Asm(e)) };
+}
+pub fn fromAlloc<T>(r: Result<T, AllocError>) -> Result<T, Failure> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+pub fn fromMemory<T>(r: Result<T, MemoryError>) -> Result<T, Failure> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Memory(e)) };
+}
+fn fromLink<T>(r: Result<T, LinkError>) -> Result<T, Failure> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Link(e)) };
+}
+/// The code of a Failure for a test's `check` (9xx).
+pub fn failureCode(e: Failure) -> i32 {
+  return match e { .Asm(_) => 901, .Memory(_) => 902, .Link(_) => 903, .Unsupported => 904, .OutOfMemory => 905 };
+}
+
+/// The EXIT_STATE helper (jit_helpers.Helper.ExitState) with the C calling convention the
+/// code calls it with.
+export fn silkjsJitTestExitState(env: *u8, state: *u64, frame: *u8, record: *u32, dump: *u64) -> u32 {
+  return jitExitState(env, state, frame, record, dump);
+}
+
+/// x64_backend.lower's code for f (which must lower) with the given stress.
+pub fn compile(f: &Function, stress: u32) -> Result<Code, Failure> {
+  layout := match probe() { .Some(l) => l, .None => { return .Err(.Unsupported); } };
+  lowering := try fromAsm(lower(f, Settings { stress: stress, layout: layout, map: false }));
+  return match lowering { .Code(lowered) => .Ok(lowered.value), .Unsupported(_) => .Err(.Unsupported) };
+}
+
+/// Links code with the helpers it calls bound (symbol helperSymbol(h) is helper h) and
+/// copies it into memory.
+pub fn publish(memory: &mut CodeMemory, code: &mut Code) -> Result<CodeBlock, Failure> {
+  writer := try fromMemory(memory.allocate(code.bytes.len()));
+  symbols: [128]usize = {};
+  symbols[helperSymbol(Helper.ExitState)] = @cast<usize>(silkjsJitTestExitState);
+  try fromLink(code.link(writer.address(), symbols[0..HELPER_SYMBOLS]));
+  try fromMemory(writer.append(code.bytes.asSlice()));
+  return fromMemory(writer.finish());
+}
+
+/// A Vel Value (value_layout) as its two words: tag | id << 32, and the number's bits.
+pub struct Cell { pub first: u64, pub second: u64 }
+pub fn numberCell(x: f64) -> Cell { return Cell { first: @cast<u64>(TAG_NUMBER), second: f64ToBits(x) }; }
+/// An Int: a Number of the double (the Vel engine has no int32 representation).
+pub fn intCell(x: i32) -> Cell { return numberCell(@cast<f64>(x)); }
+pub fn boolCell(b: bool) -> Cell {
+  id: u64 = 0;
+  if (b) id = 1;
+  return Cell { first: @cast<u64>(TAG_BOOLEAN) | (id << 32), second: 0 };
+}
+pub fn undefinedCell() -> Cell { return Cell { first: @cast<u64>(TAG_UNDEFINED), second: 0 }; }
+/// The tag of a Value's first word (the padding bytes are nobody's).
+pub fn tagOf(c: Cell) -> u8 { return @cast<u8>(c.first & 0xff); }
+/// Whether c is the Int expected: a Number of exactly its double.
+pub fn isInt(c: Cell, expected: i32) -> bool { return tagOf(c) == TAG_NUMBER && c.second == f64ToBits(@cast<f64>(expected)); }
+pub fn isBool(c: Cell, expected: bool) -> bool {
+  id: u64 = 0;
+  if (expected) id = 1;
+  return tagOf(c) == TAG_BOOLEAN && (c.first >> 32) == id;
+}
+pub fn isUndefined(c: Cell) -> bool { return tagOf(c) == TAG_UNDEFINED; }
+/// The Value at state word `word`.
+pub fn cellAt(state: &[u64], word: usize) -> Cell { return Cell { first: state[word], second: state[word + 1] }; }
+/// The i-th local or stack slot of an exit state (16 bytes each from word 2).
+pub fn stateSlot(state: &[u64], index: usize) -> Cell { return cellAt(state, 2 + index * 2); }
+
+/// Runs block, code of the compiled-entry ABI, on one argument cell; the exit code.
+pub unsafe fn enter(block: &CodeBlock, argument: Cell, state: *u64, counter: *i32, data: *i32) -> u32 {
+  function := unsafe { @cast<*fn(*u64, *u64, *i32, *i32, *CompiledEnv, *u8) -> u32>(block.entry()) };
+  cells: [2]u64 = { argument.first, argument.second };
+  // The exits call the EXIT_STATE helper, which takes the environment first.
+  env := CompiledEnv { runtime: 0, directCalls: 0, genericRuns: 0 };
+  return function(@cast<*u64>(&cells[0]), state, counter, data, @cast<*CompiledEnv>(&mut env), @cast<*u8>(0));
 }

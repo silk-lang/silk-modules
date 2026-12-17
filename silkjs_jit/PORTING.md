@@ -86,3 +86,12 @@ names and the same comments, so a reader can diff a module against its Silk orig
   loadInt32/int32FromIn. Int/Float64/BigInt tests and Int writes clobber xmm1 (INT_TEST_XMM).
 - `vel --root silkjs_jit` cannot import the silkjs package (dependencies resolve only in package
   mode), so value_layout_tests checks a field-for-field mirror of value.vel's `Value`.
+- x64_backend imports x64_exits, so x64_exits cannot import x64_backend (V0005 cyclic import):
+  `x64_exits.emit(Context { a, places, constantKnown, constantValues, exitLabels, records,
+  inputs, frame }, function)` takes what it read of Silk's Emitter. x64_lower keeps only what
+  follows translation: `tooShort(code, allowCalls, header)` and `lowerTranslated(ssa, input,
+  stress, allowCalls, header, doubleSites, deoptCount, passes, dump) -> Result<Lowered, AsmError>`
+  (Silk's Cost becomes its `passes` and `dump`); `Lowered { Code(LoweredFunction), Refused(Refusal) }`.
+- Backend tests run lowered code through x64_test_functions (compile, publish, enter, Cell):
+  publish binds helper symbols to `export fn`s (`@cast<usize>(f)`), e.g. EXIT_STATE to
+  silkjsJitTestExitState; a Value is two u64 words (tag | id << 32, number bits).
