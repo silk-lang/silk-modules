@@ -67,6 +67,14 @@ every class exists, with that type's prototype as capture 1.
 
 ## Shared helpers in runtime.vel
 
+- **ISO_DATE slot.** Dates made natively store a packed number,
+  `(year * 16 + month) * 32 + day`, instead of a `{year, month, day}` record.
+  Script never sees it: reading the slot through the hook builds the record
+  once and stores it back (`temporalMaterialize`). Native code must read the
+  slot with `temporalIsoDate(vm, object, &mut [3]i64)`, which handles both
+  forms, and never with `temporalGet` plus `getField`.
+- `temporalIsoName(vm)`: the interned `"iso8601"` string, cached per string sweep.
+
 - `temporalNewDate(vm, proto, y, m, d, calendar)`, `temporalNewDuration(vm, proto, &fields)`.
 - `temporalDurationFields`: reads a Duration or a duration-like bag in spec order.
 - `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
