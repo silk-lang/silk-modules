@@ -28,9 +28,11 @@ import std.time { Instant }
 import loom.frame_capture { capture }
 import ui_inspect_live.describe { describe, DescribeOptions }
 import silkui.paint { Paint }
+import loom.inspector_timeline { Timeline, Interaction, interactionName, interactionTarget }
+import std.io
 
 pub const TOPICS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256;
-pub const COMMANDS: str = "[\"hello\",\"subscribe\",\"unsubscribe\",\"query\",\"wait\",\"tree\",\"snapshot\",\"screenshot\",\"inspect\",\"stats\",\"audit\",\"events\",\"roots\",\"pick\",\"click\",\"hover\",\"pointer\",\"scroll\",\"key\",\"press\",\"type\",\"highlight\",\"pickMode\",\"setStyle\",\"resetStyles\",\"edits\",\"comment\",\"resolve\",\"viewEvents\",\"silk-ui.program\",\"silk-ui.messages\",\"silk-ui.model\",\"silk-ui.restore\",\"silk-ui.save\"]";
+pub const COMMANDS: str = "[\"hello\",\"subscribe\",\"unsubscribe\",\"query\",\"wait\",\"tree\",\"snapshot\",\"screenshot\",\"inspect\",\"stats\",\"frames\",\"performance\",\"audit\",\"events\",\"roots\",\"pick\",\"click\",\"hover\",\"pointer\",\"scroll\",\"key\",\"press\",\"type\",\"highlight\",\"pickMode\",\"setStyle\",\"resetStyles\",\"edits\",\"comment\",\"resolve\",\"viewEvents\",\"silk-ui.program\",\"silk-ui.messages\",\"silk-ui.model\",\"silk-ui.restore\",\"silk-ui.save\"]";
 
 pub fn connected<T>(r: Result<T, transport.Error>) -> Result<T, Failure> {
   return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Transport) };
@@ -551,13 +553,69 @@ pub owned struct Inspector<A, M> {
   out: Reply,
   clients: Vec<Client<A, M>>,
   restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>,
+  // Frames, startup and interactions for `frames` and `performance`.
+  pub timeline: Timeline,
+  born: u64,
+  windowMs: f32,
+  gpuMs: f32,
+  layouts: usize,
+  // The input that waits for its frame, as Silk's window host keeps it.
+  waiting: bool,
+  waitInput: ByteBuf,
+  waitTarget: ByteBuf,
+  waitHandle: f32,
+  since: u64,
+  pendingLayout: f32,
+  pendingPaint: f32,
 }
 
 impl<A, M> Inspector<A, M> {
   pub fn make(a: AllocRef, restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>) -> Self {
     s: Self = { .server = Server.make(a), .design = Design.make(a), .a = a, .line = ByteBuf.new(a), .buffer = ByteBuf.new(a),
-      .out = Reply.make(a), .clients = Vec<Client<A, M>>.new(a), .restore = restore };
+      .out = Reply.make(a), .clients = Vec<Client<A, M>>.new(a), .restore = restore, .timeline = Timeline.make(a),
+      .born = Instant.now().ns, .waitInput = ByteBuf.new(a), .waitTarget = ByteBuf.new(a) };
     return s;
+  }
+
+  fn msSince(start: u64) -> f32 { return @cast<f32>(@cast<f64>(Instant.now().ns - start) / 1000000.0); }
+  // Startup steps for `performance`, as Silk's window host reports them.
+  // The first frame after them completes the startup record.
+  pub fn windowOpened(self: &mut Self) { self.windowMs = Self.msSince(self.born); }
+  pub fn gpuReady(self: &mut Self) { self.gpuMs = Self.msSince(self.born); }
+  // The layout and paint time of the frame about to be recorded.
+  pub fn timed(self: &mut Self, layoutMs: f32, paintMs: f32) {
+    self.timeline.timed(layoutMs, paintMs);
+    self.pendingLayout = layoutMs;
+    self.pendingPaint = paintMs;
+  }
+  // An input the host handled in handleMs. The first one since the last
+  // frame waits for the next frame, which completes its interaction.
+  pub fn input(self: &mut Self, tree: &Tree, input: Input, handleMs: f32) -> Result<bool, AllocError> {
+    if (self.waiting) { self.waitHandle += handleMs; return .Ok(false); }
+    if (!try interactionName(input, &mut self.waitInput)) return .Ok(false);
+    try interactionTarget(self.a, tree, input, &mut self.waitTarget);
+    self.since = Instant.now().ns - @cast<u64>(@cast<f64>(handleMs) * 1000000.0);
+    self.waitHandle = handleMs;
+    self.waiting = true;
+    return .Ok(true);
+  }
+  // Records the frame just drawn in the timeline, completes startup and
+  // the waiting interaction. A slow interaction is reported on stderr.
+  fn recordFrame(self: &mut Self, tree: &Tree, layoutMs: f32, paintMs: f32) -> Result<bool, AllocError> {
+    passes := @cast<u64>(tree.layouts - self.layouts);
+    self.layouts = tree.layouts;
+    self.timeline.record({ .frame = self.frame, .nodes = @cast<u64>(tree.nodeCount()), .layoutPasses = passes, .layoutSkipped = passes == 0 });
+    if let .None = self.timeline.startup { self.timeline.startup = .Some({ self.windowMs, self.gpuMs, Self.msSince(self.born) }); }
+    if (!self.waiting) return .Ok(false);
+    self.waiting = false;
+    item: Interaction = { .frame = self.frame, .input = try self.waitInput.clone(self.a), .target = try self.waitTarget.clone(self.a),
+      .handleMs = self.waitHandle, .layoutMs = layoutMs, .paintMs = paintMs, .totalMs = Self.msSince(self.since) };
+    if (item.totalMs > 100) {
+      line := ByteBuf.new(self.a);
+      try item.slowLine(&mut line);
+      io.eprint(line.asStr());
+    }
+    return self.timeline.interaction(item);
   }
 
   pub fn index(self: &mut Self, id: u64) -> Result<usize, Failure> {
@@ -624,6 +682,12 @@ impl<A, M> Inspector<A, M> {
       try allocated<bool>(rootsWithPanel(tree, host.id, self.panel, out));
     } else if (cmd == "events") {
       try allocated<bool>(events(&host.driver.history, doc, out));
+    } else if (cmd == "frames") {
+      try allocated<bool>(self.timeline.describe(doc, out));
+      return .Ok(false);
+    } else if (cmd == "performance") {
+      try allocated<bool>(self.timeline.performance(doc, out));
+      return .Ok(false);
     } else if (cmd == "stats") {
       try allocated<bool>(geometry(tree, host.width, host.height, host.scale, self.frame, out));
       try allocated<bool>(out.integer("layouts", tree.layouts));
@@ -770,6 +834,11 @@ impl<A, M> Inspector<A, M> {
 
   pub fn afterFrame(self: &mut Self, host: &Host<A, M>, tree: &Tree, treeChanged: bool) -> Result<bool, Failure> {
     self.frame++;
+    layoutMs := self.pendingLayout;
+    paintMs := self.pendingPaint;
+    try allocated<bool>(self.recordFrame(tree, layoutMs, paintMs));
+    self.pendingLayout = 0;
+    self.pendingPaint = 0;
     if (treeChanged || self.revision == 0) self.revision++;
     for (i: usize = 0; i < self.clients.len(); i++) {
       c := &mut self.clients.asMutSlice()[i];
