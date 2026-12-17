@@ -1,29 +1,13 @@
-// Control bounds and width queries have different termination rules to
-// outline rendering. Width evaluation succeeds at the first width-bearing
-// command, even when a later command fails to produce a complete outline.
-import fonts.cff { State, Filter, integer, blendAxes, standardId }
-import fonts.cff_index { Index }
+// Font-level CFF and CFF2 charstring evaluation. Width queries stop at
+// the first width-bearing operator, so they can succeed where a full
+// evaluation of the same glyph fails later.
+import fonts.charstring { Evaluator, CharstringContext, HintSink, NoHints, Blend, Commands, Units, DynHints, subrAt, standardId }
+import fonts.cff_index { Container, Index }
 import fonts.cff_model { Model, Subfont }
-import fonts.cff_bounds { Bounds, Transform, Transformed, transformWidth }
-import fonts.charstring { Pen }
+import fonts.cff_dict { Entries }
+import fonts.cff_bounds { Bounds, Transform, Transformed, Filter, Drawn, transformWidth }
 import fonts.path_sink { PathSink }
-import fonts.view { fits, word, longWord, tail }
-import fonts.variation_store { Coords, signedLong }
-
-struct Eval {
-  s: State,
-  pen: Pen,
-  hints: usize,
-  width: Option<i32>,
-  started: bool,
-  seen: bool,
-  composite: bool,
-  widthOnly: bool,
-  unfiltered: bool,
-  type1: bool,
-  flexing: bool,
-  sideBearing: f64,
-}
+import fonts.variation_store { Coords }
 
 pub struct Measurement {
   pub bounds: Bounds,
@@ -32,306 +16,246 @@ pub struct Measurement {
   pub boundsError: str<'static>,
 }
 
-struct Context<'a> {
-  model: &'a Model<'a>,
-  locals: Index<'a>,
-  axes: &'a [i32],
-  weights: &'a [i32],
-  build: &'a mut [i32],
-}
-
-fn runProgram(e: &mut Eval, ctx: &mut Context, b: str, sink: &mut dyn PathSink, depth: usize) -> str<'static>;
-
-fn composite(e: &mut Eval, ctx: &mut Context, sink: &mut dyn PathSink, depth: usize) -> str<'static> {
-  if (e.composite) return "LimitExceeded";
-  n := e.s.n;
-  if (n < 2) return "InvalidOperation";
-  dx := n < 4 ? 0.0 : e.s.operands[n-4];
-  dy := n < 3 ? 0.0 : e.s.operands[n-3];
-  accent := @cast<usize>(e.s.operands[n-1]);
-  base := @cast<usize>(e.s.operands[n-2]);
-  if (accent > 255 || base > 255) return "InvalidOperation";
-  e.composite = true;
-  for (i: usize = 0; i < 2; i++) {
-    gid := match ctx.model.glyphId(standardId(i == 0 ? accent : base)) {
-      .Some(v) => v, .None => { return "InvalidOperation"; },
-    };
-    data := match ctx.model.chars.get(gid) { .Some(v) => v, .None => { return "Malformed"; } };
-    e.pen = Pen.at(i == 0 ? dx : 0.0,i == 0 ? dy : 0.0);
-    e.s.n = 0;
-    err := runProgram(e,ctx,data,sink,depth+1);
-    if (err.len != 0 || e.widthOnly && e.seen) return err;
-    if (e.pen.open && !sink.close()) return "InvalidOperation";
+// Seac resolves Adobe StandardEncoding codes through the charset of the
+// first top DICT. A CID font, or a charset that cannot be read, falls back
+// to ISOAdobe over the glyphs of the font being drawn.
+fn seacGlyph<'a>(bytes: str<'a>, chars: &Index<'a>, code: i32) -> Result<usize, str<'static>> {
+  c := match Container.read(bytes,false) { .Some(v) => v, .None => { return .Err("Malformed"); } };
+  if (code < 0 || code > 255) return .Err("InvalidOperation");
+  m: Model = {};
+  m.bytes = bytes;
+  hasCharset := false;
+  hasCount := false;
+  if let .Some(top) = c.topDictionary(0) {
+    iter := Entries.new(top);
+    coords: Coords = {};
+    while (true) {
+      e := match iter.next("",&coords) { .Some(v) => v, .None => { break; } };
+      if (e.error.len != 0) continue;
+      if (e.op == 62) { hasCharset = false; hasCount = false; break; }
+      if (e.op == 15) { m.charset = @cast<usize>(e.value) & 4294967295; hasCharset = true; }
+      if (e.op == 17) {
+        at := @cast<usize>(e.value);
+        found: Option<Index> = .None;
+        if (at <= bytes.len) found = Index.read(bytes[at..],false,true);
+        if let .Some(ix) = found {
+          m.chars.count = ix.count & 65535;
+          hasCount = true;
+        } else { hasCount = false; hasCharset = false; break; }
+      }
+    }
   }
-  e.composite = false;
-  return "";
-}
-
-fn width(e: &mut Eval, explicit: bool) {
-  if (!e.seen && explicit) e.width = .Some(@cast<i32>(e.s.operands[0]*65536.0));
-  e.seen = true;
-}
-
-fn otherSubroutine(e: &mut Eval, ctx: &mut Context, sink: &mut dyn PathSink) -> bool {
-  n := e.s.n;
-  if (n < 2) return false;
-  index := e.s.operands[n-1];
-  count := e.s.operands[n-2];
-  if (index == 1.0 && count == 0.0) {
-    e.flexing = true;
-    e.s.n -= 2;
-    return true;
+  if (!hasCharset || !hasCount || !m.hasCharset()) {
+    m.charset = 0;
+    m.chars.count = chars.count;
   }
-  if (index == 0.0 && count == 3.0) {
-    if (n < 19) return false;
-    e.flexing = false;
-    // Seven relative moves form two cubics. The reference point is
-    // folded into the first control before consuming the twelve deltas.
-    start := n-19;
-    e.s.operands[start+2] += e.s.operands[start];
-    e.s.operands[start+3] += e.s.operands[start+1];
-    if (!e.pen.open && !e.pen.moveTo(sink,0.0,0.0)) return false;
-    if (!e.pen.segments(sink,8,e.s.operands[start+2..start+14])) return false;
-    e.s.operands[0] = e.s.operands[n-4];
-    e.s.operands[1] = e.s.operands[n-3];
-    e.s.n = 2;
-    return true;
-  }
-  return match e.s.operators.other(e.s.operands[..],n,ctx.weights,ctx.build) {
-    .Applied(size) => { e.s.n = size; return true; },
-    _ => false
+  return match m.glyphId(standardId(@cast<usize>(code))) {
+    .Some(v) => .Ok(v), .None => .Err("InvalidOperation"),
   };
 }
 
-fn runProgram(e: &mut Eval, ctx: &mut Context, b: str, sink: &mut dyn PathSink, depth: usize) -> str<'static> {
-  if (depth > 10) return "LimitExceeded";
-  i: usize = 0;
-  while (i < b.len) {
-    if (e.s.budget == 0) return "LimitExceeded";
-    e.s.budget--;
-    code := b[i];
-    i++;
-    n := e.s.n;
-    if (code == 28 || code >= 32) {
-      if (n >= 513) return "LimitExceeded";
-      if (code == 255) {
-        if (!fits(b,i,4)) return "Malformed";
-        e.s.operands[n] = @cast<f64>(signedLong(b,i))/(e.type1 ? 1.0 : 65536.0);
-        i += 4;
-      } else {
-        e.s.operands[n] = match integer(b,&mut i,code) {
-          .Some(v) => @cast<f64>(v), .None => { return "Malformed"; },
-        };
-      }
-      e.s.n++;
-      continue;
-    }
-    if (code == 10 || code == 29) {
-      if (n == 0) return "Malformed";
-      e.s.n--;
-      ix := code == 10 ? &ctx.locals : &ctx.model.globals;
-      pos := @cast<i64>(ix.subrBias())+@cast<i64>(e.s.operands[n-1]);
-      data := match ix.get(@cast<usize>(pos)) { .Some(v) => v, .None => { return "Malformed"; } };
-      err := runProgram(e,ctx,data,sink,depth+1);
-      if (err.len != 0 || e.widthOnly && e.seen) return err;
-      continue;
-    }
-    if (code == 11) return "";
-    if (code == 14) {
-      width(e,n == 1 || n == 5);
-      if (e.widthOnly) return "";
-      if (n > 1) return composite(e,ctx,sink,depth);
-      return "";
-    }
-    if (code == 15 || code == 16) {
-      store := tail(ctx.model.bytes,ctx.model.store);
-      if (store.len < 8 || e.s.vsIndex >= word(store,6)) return "MissingResource";
-      regions := tail(store,longWord(store,2));
-      data := tail(store,longWord(store,8+e.s.vsIndex*4));
-      if (regions.len < 4 || data.len < 6 || !fits(store,8,4*word(store,6))) return "MissingResource";
-      if (code == 15) {
-        if (n == 0) return "Malformed";
-        e.s.vsIndex = @cast<usize>(e.s.operands[n-1]) & 65535;
-        e.s.n--;
-        if (e.s.vsIndex >= word(store,6)) return "MissingResource";
-      } else if (!blendAxes(&mut e.s,store,ctx.axes)) return "InvalidOperation";
-      continue;
-    }
-    if (code == 1 || code == 3 || code == 18 || code == 19 || code == 20 || code == 23) {
-      width(e,n % 2 == 1);
-      if (e.widthOnly) return "";
-      e.hints += n/2;
-      if (code == 19 || code == 20) {
-        i += (e.hints+7)/8;
-        if (i > b.len) return "Malformed";
-      }
-    } else if (code == 4 || code == 21 || code == 22) {
-      need: usize = code == 21 ? 2 : 1;
-      width(e,n > need);
-      if (e.widthOnly) return "";
-      if (e.flexing) {
-        if (need == 1) {
-          if (n == 0 || n >= 513) return "Malformed";
-          e.s.operands[n] = code == 4 ? e.s.operands[n-1] : 0.0;
-          if (code == 4) e.s.operands[n-1] = 0.0;
-          e.s.n++;
-        }
-        continue;
-      }
-      dx := code == 4 || n < need ? 0.0 : e.s.operands[n-need];
-      dy := code == 22 || n == 0 ? 0.0 : e.s.operands[n-1];
-      if (!e.pen.moveTo(sink,dx,dy)) return "InvalidOperation";
-    } else {
-      op := @cast<usize>(code);
-      if (code == 12 && i < b.len) { op = 256+@cast<usize>(b[i]); i++; }
-      if (op == 13 || op == 263 || op == 289) {
-        if (!e.type1) continue;
-        if (op == 289) {
-          if (n < 2) return "Malformed";
-          e.pen.x = e.s.operands[0];
-          e.pen.y = e.s.operands[1];
-        } else {
-          slot: usize = op == 13 ? 1 : 2;
-          if (n <= slot) return "Malformed";
-          e.pen.x += e.s.operands[0];
-          e.sideBearing += e.s.operands[0];
-          if (op == 263) e.pen.y += e.s.operands[1];
-          e.width = .Some(@cast<i32>(e.s.operands[slot]*65536.0));
-          e.seen = true;
-          if (e.widthOnly) return "";
-        }
-      } else if (op == 272) {
-        if (!otherSubroutine(e,ctx,sink)) return "InvalidOperation";
-        continue;
-      } else if (op >= 256 && op < 290) {
-        match e.s.operators.apply(op-256,e.s.operands[..],n,e.type1) {
-          .Applied(size) => { e.s.n = size; continue; },
-          .Invalid => { return "InvalidOperation"; },
-          .Reserved => {}
-        }
-      } else if (op >= 5 && op <= 8 || op >= 24 && op <= 27 || op == 30 || op == 31 || op >= 290 && op <= 293) {
-        if (!e.pen.open && !e.pen.moveTo(sink,0.0,0.0)) return "InvalidOperation";
-        _ := e.pen.segments(sink,op,e.s.operands[..n]);
-      }
-    }
-    e.s.n = 0;
+pub struct FontContext<'a> {
+  pub model: &'a Model<'a>,
+  pub locals: Index<'a>,
+}
+
+impl<'a> CharstringContext for FontContext<'a> {
+  fn isType1(self: &Self) -> bool { return false; }
+  fn seacComponents(self: &Self, baseCode: i32, accentCode: i32) -> Result<[2]str, str<'static>> {
+    // Both codes resolve before either program is looked up.
+    accentId := try seacGlyph(self.model.bytes,&self.model.chars,accentCode);
+    baseId := try seacGlyph(self.model.bytes,&self.model.chars,baseCode);
+    accent := match self.model.chars.get(accentId) { .Some(v) => v, .None => { return .Err("Malformed"); } };
+    base := match self.model.chars.get(baseId) { .Some(v) => v, .None => { return .Err("Malformed"); } };
+    out: [2]str = {base,accent};
+    return .Ok(out);
   }
-  return "";
-}
-
-pub struct ProgramResult {
-  pub x: f64, pub y: f64, pub sideBearing: f64, pub width: Option<i32>,
-}
-
-// Evaluate a standalone charstring with optional multiple-master weights.
-// BuildChar scratch and weights are in 16.16 units. Both are unused for CFF2.
-pub fn program(data: str, type1: bool, model: &Model, coords: &Coords, weights: &[i32],
-               build: &mut [i32], sink: &mut dyn PathSink) -> Result<ProgramResult,str<'static>> {
-  for (i: usize = 0; i < build.len; i++) build[i] = 0;
-  e: Eval = {};
-  e.type1 = type1;
-  e.width = .None;
-  e.s.budget = 1000000;
-  locals: Index = {};
-  ctx: Context = {model,locals,coords.axes(),weights,build};
-  err := runProgram(&mut e,&mut ctx,data,sink,0);
-  if (err.len != 0) return .Err(err);
-  if (e.pen.open && !sink.close()) return .Err("InvalidOperation");
-  result: ProgramResult = {e.pen.x,e.pen.y,e.sideBearing,e.width};
-  return .Ok(result);
-}
-
-fn evaluateAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32],
-            state: &mut Eval, sink: &mut dyn PathSink) -> str<'static> {
-  if (sub.error.len != 0 || f.error.len != 0) return "Malformed";
-  bytes := match f.chars.get(gid) { .Some(v) => v, .None => { return "Malformed"; } };
-  locals: Index = {};
-  if (sub.subrs != 0) {
-    if (sub.subrs > f.bytes.len) return "Malformed";
-    locals = match Index.read(f.bytes[sub.subrs..],f.v2,true) {
-      .Some(v) => v, .None => { return "Malformed"; },
-    };
+  fn globalSubr(self: &Self, index: i32) -> Result<str, str<'static>> { return subrAt(&self.model.globals,index); }
+  fn subr(self: &Self, index: i32) -> Result<str, str<'static>> { return subrAt(&self.locals,index); }
+  fn subrIndexes(self: &Self) -> Option<[2]Index> {
+    out: [2]Index = {self.model.globals,self.locals};
+    return .Some(out);
   }
-  empty: [1]i32 = {};
+  fn weightVector(self: &Self) -> Option<&[i32]> { return .None; }
+  fn buildCharLen(self: &Self) -> usize { return 0; }
+}
+
+// Local subroutines of a subfont. Zero means the subfont has none.
+pub fn localSubrs<'a>(f: &Model<'a>, sub: &Subfont) -> Result<Index<'a>, str<'static>> {
+  empty: Index = {};
+  if (sub.subrs == 0) return .Ok(empty);
+  if (sub.subrs > f.bytes.len) return .Err("Malformed");
+  return match Index.read(f.bytes[sub.subrs..],f.v2,true) { .Some(v) => .Ok(v), .None => .Err("Malformed") };
+}
+
+pub fn blendStateAxes<'a>(f: &Model<'a>, vsIndex: usize, coords: &'a [i32]) -> Option<Blend<'a>> {
+  if (f.store == 0 || f.store > f.bytes.len) return .None;
+  return Blend.newAxes(f.bytes[f.store..],coords,vsIndex & 65535);
+}
+
+pub fn blendState<'a>(f: &Model<'a>, vsIndex: usize, coords: &'a Coords) -> Option<Blend<'a>> {
+  return blendStateAxes(f,vsIndex,coords.axes());
+}
+
+fn evaluateStatic<'a, S: Commands, H: HintSink>(e: &mut Evaluator, f: &Model<'a>, sub: &Subfont, gid: usize,
+                                               coords: &'a [i32], sink: &mut S, hints: &mut H,
+                                               widthOnly: bool) -> Result<Option<i32>,str<'static>> {
+  if (sub.error.len != 0 || f.error.len != 0) return .Err("Malformed");
+  locals := try localSubrs(f,sub);
+  bytes := match f.chars.get(gid) { .Some(v) => v, .None => { return .Err("Malformed"); } };
+  ctx: FontContext = {f,locals};
   scratch: [1]i32 = {};
-  ctx: Context = {f,locals,coords,empty[..0],scratch[..0]};
-  state.started = true;
-  state.width = .None;
-  state.s.vsIndex = sub.vsIndex;
-  state.s.budget = 1000000;
-  if (state.unfiltered) {
-    err := runProgram(state,&mut ctx,bytes,sink,0);
-    if (state.pen.open && !sink.close()) return "InvalidOperation";
-    return err;
-  }
-  filter := Filter.new(sink);
-  error := runProgram(state,&mut ctx,bytes,&mut filter,0);
-  if (state.pen.open) { _ := filter.close(); }
-  return error;
+  blend := blendStateAxes(f,sub.vsIndex,coords);
+  return e.evaluateWith(&ctx,&mut blend,bytes,sink,hints,widthOnly,scratch[..0]);
 }
 
-fn advanceValue(sub: &Subfont, state: &Eval) -> Option<i32> {
-  if let .Some(v) = state.width { return .Some(@cast<i32>(@cast<i64>(v)+@cast<i64>(sub.nominalWidth))); }
+pub fn evaluateWithAxes<'a>(e: &mut Evaluator, f: &Model<'a>, sub: &Subfont, gid: usize, coords: &'a [i32],
+                            sink: &mut dyn PathSink, hints: &mut dyn HintSink, widthOnly: bool) -> Result<Option<i32>,str<'static>> {
+  path: Units = {sink};
+  events: DynHints = {hints};
+  return evaluateStatic(e,f,sub,gid,coords,&mut path,&mut events,widthOnly);
+}
+
+pub fn evaluateWith<'a>(e: &mut Evaluator, f: &Model<'a>, sub: &Subfont, gid: usize, coords: &'a Coords,
+                        sink: &mut dyn PathSink, hints: &mut dyn HintSink, widthOnly: bool) -> Result<Option<i32>,str<'static>> {
+  return evaluateWithAxes(e,f,sub,gid,coords.axes(),sink,hints,widthOnly);
+}
+
+fn advanceValue(sub: &Subfont, width: Option<i32>) -> Option<i32> {
+  if let .Some(v) = width { return .Some(@cast<i32>(@cast<i64>(v)+@cast<i64>(sub.nominalWidth))); }
   return sub.defaultWidth;
 }
 
-// Unscaled commands and advance before application of the font matrix.
+// Unscaled and unfiltered commands in design units with every hint event.
+// Returns the advance before application of the font matrix.
+pub fn commandsWithHintsAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32], sink: &mut dyn PathSink,
+                             hints: &mut dyn HintSink) -> Result<Option<i32>,str<'static>> {
+  e: Evaluator = {};
+  width := try evaluateWithAxes(&mut e,f,sub,gid,coords,sink,hints,false);
+  return .Ok(advanceValue(sub,width));
+}
+
+pub fn commandsWithHints(f: &Model, sub: &Subfont, gid: usize, coords: &Coords, sink: &mut dyn PathSink,
+                         hints: &mut dyn HintSink) -> Result<Option<i32>,str<'static>> {
+  return commandsWithHintsAxes(f,sub,gid,coords.axes(),sink,hints);
+}
+
+pub fn commandsAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32], sink: &mut dyn PathSink) -> Result<Option<i32>,str<'static>> {
+  none: NoHints = {};
+  return commandsWithHintsAxes(f,sub,gid,coords,sink,&mut none);
+}
+
 pub fn commands(f: &Model, sub: &Subfont, gid: usize, coords: &Coords, sink: &mut dyn PathSink) -> Result<Option<i32>,str<'static>> {
-  state: Eval = {};
-  state.unfiltered = true;
-  err := evaluateAxes(f,sub,gid,coords.axes(),&mut state,sink);
-  if (err.len != 0) return .Err(err);
-  return .Ok(advanceValue(sub,&state));
+  return commandsAxes(f,sub,gid,coords.axes(),sink);
+}
+
+fn transformFor(f: &Model, sub: &Subfont, ppem: Option<f32>) -> Transform {
+  transform := Transform.new(&f.matrix,&sub.matrix,f.upem);
+  if let .Some(size) = ppem { transform = transform.atSize(size); }
+  return transform;
+}
+
+// Advances are clamped at zero once transformed, as drawing reports them.
+fn clamped(v: i32) -> i32 { return v < 0 ? 0 : v; }
+
+// Transformed and filtered outline. The advance is clamped at zero.
+pub fn drawAtAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32], ppem: Option<f32>,
+                  sink: &mut dyn PathSink) -> Result<Option<i32>,str<'static>> {
+  transform := transformFor(f,sub,ppem);
+  pen := Drawn.new(&transform,sink);
+  e: Evaluator = {};
+  none: NoHints = {};
+  width := try evaluateStatic(&mut e,f,sub,gid,coords,&mut pen,&mut none,false);
+  if let .Some(v) = advanceValue(sub,width) { return .Ok(.Some(clamped(transform.width(v)))); }
+  return .Ok(.None);
 }
 
 pub fn drawAt(f: &Model, sub: &Subfont, gid: usize, coords: &Coords, ppem: Option<f32>,
               sink: &mut dyn PathSink) -> Result<Option<i32>,str<'static>> {
-  transform := Transform.new(&f.matrix,&sub.matrix,f.upem);
-  if let .Some(size) = ppem { transform = transform.atSize(size); }
-  pen: Transformed = {&transform,sink};
-  state: Eval = {};
-  err := evaluateAxes(f,sub,gid,coords.axes(),&mut state,&mut pen);
-  if (err.len != 0) return .Err(err);
-  if let .Some(v) = advanceValue(sub,&state) { return .Ok(.Some(transform.width(v))); }
-  return .Ok(.None);
+  return drawAtAxes(f,sub,gid,coords.axes(),ppem,sink);
+}
+
+struct Discard {}
+
+impl Commands for Discard {
+  fn moveTo(self: &mut Self, x: i32, y: i32) -> bool { return true; }
+  fn lineTo(self: &mut Self, x: i32, y: i32) -> bool { return true; }
+  fn curveTo(self: &mut Self, a: i32, b: i32, c: i32, d: i32, x: i32, y: i32) -> bool { return true; }
+  fn close(self: &mut Self) -> bool { return true; }
+}
+
+fn widthOf(f: &Model, sub: &Subfont, gid: usize, coords: &[i32]) -> Result<Option<i32>,str<'static>> {
+  e: Evaluator = {};
+  sink: Discard = {};
+  none: NoHints = {};
+  width := try evaluateStatic(&mut e,f,sub,gid,coords,&mut sink,&mut none,true);
+  return .Ok(advanceValue(sub,width));
 }
 
 // Stop the interpreter at the first width-bearing operator, even if it is
 // nested inside a local or global subroutine. No outline is materialized.
-pub fn advanceAt(f: &Model, sub: &Subfont, gid: usize, coords: &Coords,
-                 ppem: Option<f32>) -> Result<Option<i32>,str<'static>> {
-  box := Bounds.new(&f.matrix,&sub.matrix,f.upem);
-  if let .Some(size) = ppem { box = box.atSize(size); }
-  state: Eval = {};
-  state.widthOnly = true;
-  err := evaluateAxes(f,sub,gid,coords.axes(),&mut state,&mut box);
-  if (err.len != 0) return .Err(err);
-  if let .Some(v) = advanceValue(sub,&state) { return .Ok(.Some(transformWidth(&box,v))); }
+pub fn advanceAtAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32],
+                     ppem: Option<f32>) -> Result<Option<i32>,str<'static>> {
+  transform := transformFor(f,sub,ppem);
+  if let .Some(v) = try widthOf(f,sub,gid,coords) { return .Ok(.Some(clamped(transform.width(v)))); }
   return .Ok(.None);
 }
 
-// VARC transforms individual CFF control points before measuring them.
+pub fn advanceAt(f: &Model, sub: &Subfont, gid: usize, coords: &Coords,
+                 ppem: Option<f32>) -> Result<Option<i32>,str<'static>> {
+  return advanceAtAxes(f,sub,gid,coords.axes(),ppem);
+}
+
+// Transformed design-unit outline for VARC and drawn extents.
 pub fn drawAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32], sink: &mut dyn PathSink) -> bool {
-  state: Eval = {};
-  return evaluateAxes(f,sub,gid,coords,&mut state,sink).len == 0;
+  return match drawAtAxes(f,sub,gid,coords,.None,sink) { .Ok(_) => true, .Err(_) => false };
 }
 
 pub fn draw(f: &Model, sub: &Subfont, gid: usize, coords: &Coords, sink: &mut dyn PathSink) -> bool {
   return drawAxes(f,sub,gid,coords.axes(),sink);
 }
 
+struct BoxSink<'a> { box: &'a mut Bounds }
+
+impl<'a> PathSink for BoxSink<'a> {
+  fn moveTo(self: &mut Self, x: f64, y: f64) -> bool { self.box.include(x,y); return true; }
+  fn lineTo(self: &mut Self, x: f64, y: f64) -> bool { self.box.include(x,y); return true; }
+  fn quadTo(self: &mut Self, a: f64, b: f64, x: f64, y: f64) -> bool {
+    self.box.include(a,b);
+    self.box.include(x,y);
+    return true;
+  }
+  fn curveTo(self: &mut Self, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> bool {
+    self.box.include(a,b);
+    self.box.include(c,d);
+    self.box.include(x,y);
+    return true;
+  }
+  fn close(self: &mut Self) -> bool { return true; }
+}
+
+// Control bounds of the transformed, filtered outline and the unclamped
+// transformed advance of a separate width-only evaluation.
 pub fn measureAtAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32], ppem: Option<f32>) -> Measurement {
   result: Measurement = {};
   result.width = .None;
-  result.widthError = "Malformed";
-  result.boundsError = "Malformed";
   result.bounds = Bounds.new(&f.matrix,&sub.matrix,f.upem);
   if let .Some(size) = ppem { result.bounds = result.bounds.atSize(size); }
-  state: Eval = {};
-  result.boundsError = evaluateAxes(f,sub,gid,coords,&mut state,&mut result.bounds);
-  if (!state.started) return result;
-  result.widthError = state.seen ? "" : result.boundsError;
-  if let .Some(v) = advanceValue(sub,&state) { result.width = .Some(transformWidth(&result.bounds,v)); }
+  transform := result.bounds.transform();
+  match widthOf(f,sub,gid,coords) {
+    .Ok(w) => { if let .Some(v) = w { result.width = .Some(transform.width(v)); } },
+    .Err(err) => { result.widthError = err; },
+  }
+  e: Evaluator = {};
+  none: NoHints = {};
+  {
+    box: BoxSink = {&mut result.bounds};
+    filter := Filter.new(&mut box);
+    pen: Transformed = {&transform,&mut filter};
+    match evaluateWithAxes(&mut e,f,sub,gid,coords,&mut pen,&mut none,false) {
+      .Ok(_) => {}, .Err(err) => { result.boundsError = err; },
+    }
+  }
   return result;
 }
 
@@ -339,10 +263,10 @@ pub fn measureAt(f: &Model, sub: &Subfont, gid: usize, coords: &Coords, ppem: Op
   return measureAtAxes(f,sub,gid,coords.axes(),ppem);
 }
 
-pub fn measureAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32]) -> Measurement {
-  return measureAtAxes(f,sub,gid,coords,.None);
-}
-
 pub fn measure(f: &Model, sub: &Subfont, gid: usize, coords: &Coords) -> Measurement {
   return measureAtAxes(f,sub,gid,coords.axes(),.None);
+}
+
+pub fn measureAxes(f: &Model, sub: &Subfont, gid: usize, coords: &[i32]) -> Measurement {
+  return measureAtAxes(f,sub,gid,coords,.None);
 }

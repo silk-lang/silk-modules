@@ -3,31 +3,49 @@
 // separately, including the original decimal scale of a FontMatrix.
 import fonts.view { fits, signedWord }
 import fonts.cff_stack { Stack }
+import fonts.charstring { BlendData }
 import fonts.variation_store { Coords, divRound, signedLong }
 
 pub struct Matrix {
   pub scale: i32,
   pub values: [6]i32,
+  // Whether the DICT had a matrix. Normalizing can leave a scale of zero.
+  pub present: bool,
 }
 
+// A truncated operand moves the position past the end, as the original
+// cursor does, so that a DICT reader that skips the entry stops there.
 pub fn integer(data: str, pos: &mut usize, code: u8) -> Option<i64> {
   i := *pos;
   if (code == 28) {
-    if (!fits(data, i, 2)) return .None;
+    if (!fits(data, i, 2)) { *pos = data.len; return .None; }
     *pos = i + 2;
     return .Some(@cast<i64>(signedWord(data, i)));
   }
   if (code == 29) {
-    if (!fits(data, i, 4)) return .None;
+    if (!fits(data, i, 4)) { *pos = data.len; return .None; }
     *pos = i + 4;
     return .Some(signedLong(data, i));
   }
   if (code < 32 || code == 255) return .None;
   if (code <= 246) return .Some(@cast<i64>(code) - 139);
-  if (i >= data.len) return .None;
+  if (i >= data.len) { *pos = data.len; return .None; }
   *pos = i + 1;
   if (code < 251) return .Some((@cast<i64>(code) - 247) * 256 + @cast<i64>(data[i]) + 108);
   return .Some(-((@cast<i64>(code) - 251) * 256 + @cast<i64>(data[i]) + 108));
+}
+
+// Fixed.mulDiv of the original on 16.16 bits: the product of the
+// magnitudes divided with rounding, the largest value for a zero divisor,
+// then narrowed to 32 bits and given the sign.
+pub fn mulDiv(s: i64, a: i64, b: i64) -> i64 {
+  n := @cast<u64>(s < 0 ? -s : s)*@cast<u64>(a < 0 ? -a : a);
+  d := @cast<u64>(b < 0 ? -b : b);
+  q: u64 = 2147483647;
+  if (d != 0) q = (n+(d >> 1))/d;
+  raw := @cast<i64>(@cast<i32>(@cast<u32>(q & 4294967295)));
+  if (((s < 0) != (a < 0)) != (b < 0)) return @cast<i64>(@cast<i32>(-raw));
+  return raw;
 }
 
 pub fn normalized(m: Matrix) -> Matrix {
@@ -35,8 +53,8 @@ pub fn normalized(m: Matrix) -> Matrix {
   factor := @cast<i64>(m.values[3] == 0 ? m.values[1] : m.values[3]);
   if (factor < 0) factor = -factor;
   if (factor != 65536) {
-    out.scale = @cast<i32>(divRound(@cast<i64>(m.scale)*65536,factor));
-    for (i: usize = 0; i < 6; i++) out.values[i] = @cast<i32>(divRound(@cast<i64>(m.values[i])*65536,factor));
+    out.scale = @cast<i32>(mulDiv(@cast<i64>(m.scale),65536,factor));
+    for (i: usize = 0; i < 6; i++) out.values[i] = @cast<i32>(mulDiv(@cast<i64>(m.values[i]),65536,factor));
   }
   out.values[4] >>= 16;
   out.values[5] >>= 16;
@@ -187,8 +205,15 @@ pub fn fontMatrix(data: str) -> Option<Matrix> {
       m.values[i] = scaled(&d,&mut scales[i]);
     } else {
       v := try integer(data,&mut index,code);
-      if (v > 32767) return .None;
-      m.values[i] = @cast<i32>(v*65536);
+      if (v > 32767) {
+        // A large integer is scaled down by a power of ten, as a decimal
+        // with that many fraction digits, then divided in 16.16.
+        length: i64 = 10;
+        for (k: i64 = 5; k < 10; k++) if (v < power(k)) { length = k; break; }
+        scales[i] = length-5;
+        if (v-power(length-5) > 32767) scales[i] = length-4;
+        m.values[i] = @cast<i32>(@cast<u32>(@cast<u64>(((v << 16)+power(scales[i])/2)/power(scales[i]))));
+      } else m.values[i] = @cast<i32>(v*65536);
     }
     if (m.values[i] != 0) {
       if (scales[i] > high) high = scales[i];
@@ -201,6 +226,7 @@ pub fn fontMatrix(data: str) -> Option<Matrix> {
     if (m.values[i] != 0) m.values[i] = @cast<i32>(divRound(@cast<i64>(m.values[i]),power(high-scales[i])));
   }
   if (isDegenerate(&m)) return .None;
+  m.present = true;
   return .Some(m);
 }
 
@@ -263,6 +289,11 @@ pub fn name(op: usize) -> str<'static> {
   return "";
 }
 
+// Whether name(op) is not empty, without the string lookup.
+fn known(op: usize) -> bool {
+  return (op <= 24 && op != 12) || (op >= 32 && op <= 46) || (op >= 49 && op <= 55) || (op >= 62 && op <= 70);
+}
+
 pub fn isOffset(op: usize) -> bool {
   return (op >= 15 && op <= 17) || op == 19 || op == 24 || op == 68 || op == 69;
 }
@@ -276,6 +307,43 @@ fn isFixed(op: usize) -> bool {
     (op >= 40 && op <= 43) || op == 50 || op == 63 || op == 64;
 }
 
+// Whether the blend state can select this item variation data entry.
+fn readable(store: str, coords: &[i32], index: usize) -> bool {
+  return match BlendData.newAxes(store,coords,index) { .Some(_) => true, .None => false };
+}
+
+// Whether the operator that ends the current entry, after any further
+// blends, is one that an unhinted reader skips. Undecodable or missing
+// operators answer false.
+fn skipped(data: str, from: usize) -> bool {
+  at := from;
+  while (at < data.len) {
+    code := data[at];
+    at++;
+    if (code == 30) {
+      match decimal(data,&mut at) { .Some(_) => {}, .None => { return false; } };
+      continue;
+    }
+    if (code == 28 || code == 29 || (code >= 32 && code < 255)) {
+      if (code == 28) at += 2;
+      else if (code == 29) at += 4;
+      else if (code >= 247) at += 1;
+      if (at > data.len) return false;
+      continue;
+    }
+    if (code == 23) continue;
+    if (code == 12) return at < data.len;
+    return code != 19 && code != 20 && code != 21 && code != 22;
+  }
+  return false;
+}
+
+fn failed(error: str<'static>) -> Option<Entry> {
+  e: Entry = {};
+  e.error = error;
+  return .Some(e);
+}
+
 pub struct Entries<'a> {
   data: str<'a>,
   at: usize,
@@ -284,6 +352,15 @@ pub struct Entries<'a> {
   hasDecimal: bool,
   last: Decimal,
   pub vsIndex: usize,
+  // The blend state starts at item variation data 0. It is absent when that
+  // entry cannot be read. A failed vsindex keeps the new index and blends
+  // over no regions, as the original does.
+  checked: bool,
+  hasBlend: bool,
+  regions: bool,
+  // An unhinted Private DICT reports only the entries that drawing needs.
+  // The others are skipped without evaluating their operands.
+  pub unhinted: bool,
 }
 
 impl<'a> Entries<'a> {
@@ -333,7 +410,6 @@ impl<'a> Entries<'a> {
   }
 
   pub fn nextAxes(self: &mut Self, store: str, coords: &[i32]) -> Option<Entry> {
-    e: Entry = {};
     while (self.at < self.data.len) {
       code := self.data[self.at];
       self.at++;
@@ -342,40 +418,81 @@ impl<'a> Entries<'a> {
         self.hasDecimal = code == 30;
         if (code == 30) {
           self.last = match decimal(self.data,&mut self.at) {
-            .Some(v) => v, .None => { e.error = "Malformed"; return .Some(e); },
+            .Some(v) => v, .None => { return failed("Malformed"); },
           };
           value = bits(&self.last,false);
+        } else if (code >= 32 && code <= 246) {
+          value = @cast<i32>(code)-139;
         } else {
           value = match integer(self.data,&mut self.at,code) {
-            .Some(v) => @cast<i32>(v), .None => { e.error = "Malformed"; return .Some(e); },
+            .Some(v) => @cast<i32>(v), .None => { return failed("Malformed"); },
           };
         }
-        if (!self.stack.push(value,code == 30)) { e.error = "LimitExceeded"; return .Some(e); }
+        if (!self.stack.push(value,code == 30)) { return failed("LimitExceeded"); }
         continue;
       }
       op := @cast<usize>(code);
       if (code == 12) {
-        if (self.at >= self.data.len) { e.error = "Malformed"; return .Some(e); }
+        if (self.at >= self.data.len) { return failed("Malformed"); }
         op = 32+@cast<usize>(self.data[self.at]);
         self.at++;
       }
-      if (name(op).len == 0) { self.stack.clear(); continue; }
+      if (!known(op)) { self.stack.clear(); continue; }
       if (op == 22 || op == 23) {
-        if (store.len == 0) { e.error = "MissingResource"; return .Some(e); }
+        if (store.len == 0) { return failed("MissingResource"); }
+        if (!self.checked) {
+          self.checked = true;
+          self.hasBlend = readable(store,coords,0);
+          self.regions = self.hasBlend;
+        }
+        if (!self.hasBlend) { return failed("MissingResource"); }
         if (op == 23) {
-          if (!self.stack.blendAxes(store,self.vsIndex,coords)) { e.error = "Malformed"; return .Some(e); }
+          // An unhinted reader clears the stack at a skipped entry, so a
+          // blend that only feeds one leaves nothing observable.
+          if (self.unhinted && skipped(self.data,self.at)) continue;
+          n := self.stack.len();
+          last := n > 0 ? n-1 : 0;
+          if (self.stack.isFixed(last)) { return failed("InvalidOperation"); }
+          count := self.stack.raw(last);
+          below := n > 0 ? n-1 : 0;
+          if (count < 0 || @cast<usize>(count) > below) { return failed("InvalidOperation"); }
+          if (count == 0 || !self.regions) {
+            // No deltas: the targets become 16.16 values in place.
+            for (i: usize = below-@cast<usize>(count); i < below; i++) {
+              v := self.stack.value(i);
+              _ := self.stack.set(i,v,true);
+            }
+            self.stack.dropValues(n > 0 ? 1 : 0);
+            continue;
+          }
+          if (!self.stack.blendAxes(store,self.vsIndex,coords)) { return failed("Malformed"); }
           continue;
         }
-        self.vsIndex = @cast<usize>(@cast<u32>(self.stack.raw(0)) & 65535);
+        if (self.stack.isFixed(0)) { return failed("InvalidOperation"); }
+        index := @cast<usize>(@cast<u32>(self.stack.raw(0)) & 65535);
+        if (index != self.vsIndex) {
+          self.vsIndex = index;
+          self.regions = readable(store,coords,index);
+          if (!self.regions) { return failed("Malformed"); }
+        }
       }
+      keep := !self.unhinted || op == 19 || op == 20 || op == 21 || op == 22;
       if (op == 39) {
         self.stack.clear();
         self.hasDecimal = false;
+        e: Entry = {};
         e.op = op;
         e.matrix = match fontMatrix(self.data[self.begin..]) { .Some(m) => m, .None => { continue; } };
+        if (!keep) continue;
         return .Some(e);
       }
-      e = self.consume(op);
+      if (!keep) {
+        self.stack.clear();
+        self.hasDecimal = false;
+        self.begin = self.at;
+        continue;
+      }
+      e := self.consume(op);
       self.stack.clear();
       self.hasDecimal = false;
       self.begin = self.at;
@@ -434,5 +551,309 @@ impl<'a> Entries<'a> {
       if (e.error.len != 0 || (e.op >= 19 && e.op <= 22)) return .Some(e);
     }
     return .None;
+  }
+}
+
+// A small operand stack for the common DICT shapes the renderer reads. It
+// keeps inactive slots as the full stack does. Deeper programs fall back to
+// Entries.
+struct Shallow {
+  values: [48]i32, fixed: [48]bool, top: usize,
+  hasDecimal: bool, last: Decimal,
+}
+
+impl Shallow {
+  fn push(self: &mut Self, value: i32, fixed: bool) -> bool {
+    if (self.top >= 48) return false;
+    self.values[self.top] = value;
+    self.fixed[self.top] = fixed;
+    self.top++;
+    return true;
+  }
+
+  fn value(self: &Self, i: usize) -> i32 {
+    return self.fixed[i] ? self.values[i] : @cast<i32>(@cast<i64>(self.values[i])*65536);
+  }
+
+  fn prefixSum(self: &mut Self) {
+    if (self.top < 2) return;
+    total: i64 = 0;
+    for (i: usize = 0; i < self.top; i++) {
+      total += @cast<i64>(self.value(i));
+      self.values[i] = @cast<i32>(total);
+      self.fixed[i] = true;
+    }
+  }
+
+  // Decodes one operand as Entries.next does. False when it is malformed.
+  fn operand(self: &mut Self, data: str, at: &mut usize, code: u8) -> bool {
+    value: i32 = 0;
+    self.hasDecimal = code == 30;
+    if (code == 30) {
+      self.last = match decimal(data,at) { .Some(v) => v, .None => { return false; } };
+      value = bits(&self.last,false);
+    } else if (code >= 32 && code <= 246) {
+      value = @cast<i32>(code)-139;
+    } else if (code >= 247 && code <= 254 && *at < data.len) {
+      v := (@cast<i32>(code)-(code < 251 ? 247 : 251))*256+@cast<i32>(data[*at])+108;
+      value = code < 251 ? v : -v;
+      *at = *at+1;
+    } else {
+      value = match integer(data,at,code) { .Some(v) => @cast<i32>(v), .None => { return false; } };
+    }
+    self.fixed[self.top] = code == 30;
+    self.values[self.top] = value;
+    self.top++;
+    return true;
+  }
+}
+
+fn isOperand(code: u8) -> bool { return code == 28 || code == 29 || code == 30 || (code >= 32 && code < 255); }
+
+// The Private DICT range and the last FontMatrix of a Font DICT in an
+// FDArray, as Entries reports them without a variation store.
+pub struct FontDict {
+  pub error: str<'static>,
+  pub found: bool,
+  pub start: usize,
+  pub end: usize,
+  pub hasMatrix: bool,
+  pub matrix: Matrix,
+}
+
+// .None when the DICT needs the full operand stack.
+pub fn fontDict(data: str) -> Option<FontDict> {
+  out: FontDict = {};
+  s: Shallow = {};
+  at: usize = 0;
+  begin: usize = 0;
+  while (at < data.len) {
+    code := data[at];
+    at++;
+    if (isOperand(code)) {
+      if (s.top >= 48) return .None;
+      if (!s.operand(data,&mut at,code)) { out.error = "Malformed"; return .Some(out); }
+      continue;
+    }
+    op := @cast<usize>(code);
+    if (code == 12) {
+      if (at >= data.len) { out.error = "Malformed"; return .Some(out); }
+      op = 32+@cast<usize>(data[at]);
+      at++;
+    }
+    if (!known(op)) { s.top = 0; continue; }
+    if (op == 22 || op == 23) { out.error = "MissingResource"; return .Some(out); }
+    if (op == 39) {
+      s.top = 0;
+      s.hasDecimal = false;
+      out.matrix = match fontMatrix(data[begin..]) { .Some(m) => m, .None => { continue; } };
+      out.hasMatrix = true;
+      continue;
+    }
+    end: usize = s.top > 0 ? s.top-1 : 0;
+    if (op == 18 || op == 62) {
+      if (s.fixed[0] || s.fixed[1]) { out.error = "InvalidOperation"; return .Some(out); }
+      if (op == 18) {
+        start := @cast<usize>(@cast<i64>(s.values[1]));
+        len := @cast<usize>(@cast<i64>(s.values[0]));
+        if (start+len < start) { out.error = "Malformed"; return .Some(out); }
+        out.found = true;
+        out.start = start;
+        out.end = start+len;
+      }
+    } else if ((op >= 6 && op <= 9) || op == 44 || op == 45) {
+      s.prefixSum();
+    } else if (op != 5 && !isFixed(op) && op != 14 && op != 55) {
+      if (s.fixed[end]) { out.error = "InvalidOperation"; return .Some(out); }
+    }
+    s.top = 0;
+    s.hasDecimal = false;
+    begin = at;
+  }
+  return .Some(out);
+}
+
+// The entries of a Private DICT that drawing reads, as an unhinted Entries
+// reports them. Offsets are relative to the DICT.
+pub struct PrivateDict {
+  pub error: str<'static>,
+  pub subrs: usize,
+  pub defaultWidth: Option<i32>,
+  pub nominalWidth: i32,
+}
+
+// .None when the DICT needs the full operand stack or a variation store.
+// Only the last operand and the first slot can reach a kept entry: the
+// other entries clear the stack, and a skipped blend leaves it unchanged.
+pub fn privateDict(data: str, start: usize) -> Option<PrivateDict> {
+  out: PrivateDict = {};
+  out.defaultWidth = .None;
+  top: usize = 0;
+  last: i32 = 0;
+  lastFixed := false;
+  first: i32 = 0;
+  firstFixed := false;
+  blended := false;
+  at: usize = 0;
+  while (at < data.len) {
+    code := data[at];
+    at++;
+    if (isOperand(code)) {
+      value: i32 = 0;
+      if (code >= 32 && code <= 246) value = @cast<i32>(code)-139;
+      else if (code >= 247 && code <= 254 && at < data.len) {
+        v := (@cast<i32>(code)-(code < 251 ? 247 : 251))*256+@cast<i32>(data[at])+108;
+        value = code < 251 ? v : -v;
+        at++;
+      } else if (code == 30) {
+        d := match decimal(data,&mut at) { .Some(v) => v, .None => { return .None; } };
+        value = bits(&d,false);
+      } else {
+        value = match integer(data,&mut at,code) { .Some(v) => @cast<i32>(v), .None => { return .None; } };
+      }
+      if (top >= 512) return .None;
+      if (top == 0) { first = value; firstFixed = code == 30; }
+      last = value;
+      lastFixed = code == 30;
+      top++;
+      continue;
+    }
+    op := @cast<usize>(code);
+    if (code == 12) {
+      if (at >= data.len) return .None;
+      op = 32+@cast<usize>(data[at]);
+      at++;
+    }
+    // A blend may only feed an entry that clears the stack unread.
+    if (op == 23) { blended = true; continue; }
+    if (op == 22) return .None;
+    if (op == 19 || op == 20 || op == 21) {
+      if (blended) return .None;
+      v := top > 0 ? last : first;
+      fixed := top > 0 ? lastFixed : firstFixed;
+      if (op == 19) {
+        if (!fixed) {
+          value := @cast<i64>(v);
+          if (@cast<usize>(value) > (@cast<usize>(-1))-start) { out.error = "Malformed"; return .Some(out); }
+          out.subrs = (start+@cast<usize>(value)) & 4294967295;
+        }
+      } else {
+        value := @cast<i64>(fixed ? v : @cast<i32>(@cast<i64>(v)*65536));
+        if (op == 20) out.defaultWidth = .Some(@cast<i32>(value & -65536));
+        else out.nominalWidth = @cast<i32>(value & -65536);
+      }
+    }
+    top = 0;
+    blended = false;
+  }
+  return .Some(out);
+}
+
+// The entries of a Top DICT read without a variation store, as Entries
+// reports them, while the operands fit the small stack. Deep is set, and
+// no further entry is reported, when the DICT needs Entries instead. The
+// current entry is kept here rather than copied out.
+pub struct ShallowEntries<'a> {
+  data: str<'a>,
+  at: usize,
+  begin: usize,
+  s: Shallow,
+  pub deep: bool,
+  pub entry: Entry,
+}
+
+impl<'a> ShallowEntries<'a> {
+  pub fn start(self: &mut Self, data: str<'a>) {
+    self.data = data;
+    self.at = 0;
+    self.begin = 0;
+    self.s.top = 0;
+    self.s.hasDecimal = false;
+    self.deep = false;
+  }
+
+  fn clear(self: &mut Self, op: usize) {
+    e := &mut self.entry;
+    e.op = op;
+    e.error = "";
+    e.value = 0;
+    e.start = 0;
+    e.end = 0;
+    e.count = 0;
+    for (i: usize = 0; i < 14; i++) e.values[i] = 0;
+    e.matrix = {};
+  }
+
+  fn consume(self: &mut Self, op: usize) {
+    self.clear(op);
+    s := &mut self.s;
+    e := &mut self.entry;
+    end: usize = s.top > 0 ? s.top-1 : 0;
+    if (op == 18 || op == 62) {
+      if (s.fixed[0] || s.fixed[1]) e.error = "InvalidOperation";
+      else if (op == 18) {
+        e.start = @cast<usize>(@cast<i64>(s.values[1]));
+        len := @cast<usize>(@cast<i64>(s.values[0]));
+        e.end = e.start+len;
+        if (e.end < e.start) e.error = "Malformed";
+      } else {
+        e.start = @cast<usize>(@cast<u32>(s.values[0]) & 65535);
+        e.end = @cast<usize>(@cast<u32>(s.values[1]) & 65535);
+        e.value = @cast<i64>(s.value(2));
+      }
+    } else if (op == 5) {
+      e.count = 4;
+      for (i: usize = 0; i < 4; i++) e.values[i] = s.value(i);
+    } else if ((op >= 6 && op <= 9) || op == 44 || op == 45) {
+      limit: usize = op < 10 ? 14 : 12;
+      e.count = s.top > limit ? limit : s.top;
+      s.prefixSum();
+      for (i: usize = 0; i < e.count; i++) e.values[i] = s.value(i);
+    } else if (isFixed(op)) {
+      e.value = @cast<i64>(op == 41 && s.hasDecimal ? bits(&s.last,true) : s.value(end));
+    } else if (op != 14 && op != 55) {
+      if (s.fixed[end]) e.error = "InvalidOperation";
+      e.value = @cast<i64>(s.values[end]);
+      if (isSid(op) || op == 22) e.value = e.value & 65535;
+      if (op == 66) e.value = e.value & 4294967295;
+    }
+  }
+
+  // Whether another entry was read into entry.
+  pub fn next(self: &mut Self) -> bool {
+    if (self.deep) return false;
+    while (self.at < self.data.len) {
+      code := self.data[self.at];
+      self.at++;
+      if (isOperand(code)) {
+        if (self.s.top >= 48 || !self.s.operand(self.data,&mut self.at,code)) {
+          self.deep = true;
+          return false;
+        }
+        continue;
+      }
+      op := @cast<usize>(code);
+      if (code == 12) {
+        if (self.at >= self.data.len) { self.deep = true; return false; }
+        op = 32+@cast<usize>(self.data[self.at]);
+        self.at++;
+      }
+      if (!known(op)) { self.s.top = 0; continue; }
+      if (op == 22 || op == 23) { self.deep = true; return false; }
+      if (op == 39) {
+        self.s.top = 0;
+        self.s.hasDecimal = false;
+        m := match fontMatrix(self.data[self.begin..]) { .Some(m) => m, .None => { continue; } };
+        self.clear(op);
+        self.entry.matrix = m;
+        return true;
+      }
+      self.consume(op);
+      self.s.top = 0;
+      self.s.hasDecimal = false;
+      self.begin = self.at;
+      return true;
+    }
+    return false;
   }
 }
