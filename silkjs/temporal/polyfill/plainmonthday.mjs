@@ -5,6 +5,7 @@ import * as EngineIntl from '../engine_intl.mjs';
 import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { CALENDAR, GetSlot, ISO_DATE } from './slots.mjs';
+import { installNative } from '../native.mjs';
 
 export class PlainMonthDay {
   constructor(isoMonth, isoDay, calendar = 'iso8601', referenceISOYear = 1972) {
@@ -103,3 +104,9 @@ export class PlainMonthDay {
 }
 
 MakeIntrinsicClass(PlainMonthDay, 'Temporal.PlainMonthDay');
+installNative(
+  PlainMonthDay.prototype,
+  { monthCode: 500, day: 501, calendarId: 502, toString: 503, toJSON: 504, equals: 505, with: 506 },
+  PlainMonthDay.prototype
+);
+installNative(PlainMonthDay, { from: 591 }, PlainMonthDay.prototype);
