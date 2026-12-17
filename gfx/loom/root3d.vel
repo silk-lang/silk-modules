@@ -10,6 +10,8 @@ import scene { SceneError }
 import component3d { Component3d }
 import subscriptions3d { Host3dMsg, PointerInput, WheelInput }
 import host3d { Host3d, Host3dEnv, HeadlessHost3d, Host3dPhase }
+import reconciler { PickResult }
+import window_check { WindowCheck, sendClick, CHECK_TIMEOUT_NANOS }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem { AllocRef }
@@ -40,6 +42,8 @@ pub fn resolveFontSource(sync: SyncAllocRef, source: &FontSource) -> Result<engi
 pub owned struct Run3dSettings {
   pub title: str<'static>, pub width: f64, pub height: f64, pub fonts: FontSource,
   pub lowLatency: bool, pub inspect: bool, pub library: str<'static>, pub backend: u32,
+  // Run the scripted window check (see window_check.vel) and close.
+  pub check: bool,
 }
 
 pub const DEFAULT_DAWN_LIBRARY: str<'static> = "build/gpu/libvel_dawn.so";
@@ -48,12 +52,13 @@ pub const DEFAULT_BACKEND: u32 = 6;
 
 impl Run3dSettings {
   pub fn make(title: str<'static>, width: f64, height: f64) -> Self {
-    s: Self = { title,width,height,.System,false,true,DEFAULT_DAWN_LIBRARY,DEFAULT_BACKEND };
+    s: Self = { title,width,height,.System,false,true,DEFAULT_DAWN_LIBRARY,DEFAULT_BACKEND,false };
     return s;
   }
   pub fn withFonts(self: Self, fonts: FontSource) -> Self { r := self; r.fonts = fonts; return r; }
   pub fn withLowLatency(self: Self, lowLatency: bool) -> Self { r := self; r.lowLatency = lowLatency; return r; }
   pub fn withInspect(self: Self, inspect: bool) -> Self { r := self; r.inspect = inspect; return r; }
+  pub fn withCheck(self: Self, check: bool) -> Self { r := self; r.check = check; return r; }
   // The Dawn library and WebGPU backend. The defaults suit a checkout of
   // this repository after `sh gpu/prepare.sh`.
   pub fn withLibrary(self: Self, library: str<'static>, backend: u32) -> Self {
@@ -141,6 +146,14 @@ impl<'a,C,P,M,O> Run3dRoot<'a,C,P,M,O> {
   }
 
   // The last presented frame, row by row. Empty before the first frame.
+  // The host's pick at window pixel (x, y) of the presented frame;
+  // the host maps it through its bounds.
+  pub fn pickAt(self: &Self, x: f32, y: f32) -> Option<PickResult> {
+    if let .Some(target) = &self.host {
+      if let .Some(base) = &target.base { return base.pick(x,y); }
+    }
+    return .None;
+  }
   pub fn pixels(self: &Self) -> &[u32] {
     if let .Some(target) = &self.host {
       if let .Some(base) = &target.base { return base.canvas.target.image().pixels; }
@@ -188,11 +201,26 @@ pub fn run3dWithProps<C,P,M,O>(a: AllocRef, sync: SyncAllocRef, initial: Initial
   nextPoll: u64 = 0;
   p.requestFrame(id);
   code: i32 = 0;
+  check := WindowCheck.make(settings.check);
+  clickX := settings.width*0.5;
+  clickY := settings.height*0.5;
   while (true) {
     now := Instant.now().ns-start;
     if (now >= nextPoll) {
       nextPoll = now+250000000;
       if (root.wantsLossPoll()) root.send(.PollDeviceLost);
+    }
+    if (check.enabled) {
+      if (now > CHECK_TIMEOUT_NANOS) { code = 46; break; }
+      if (check.wantsClick()) {
+        check.sent = true;
+        check.presentsAtClick = check.presents;
+        xid := match p.window(id) { .Some(w) => w.xid, .None => 0 };
+        if (xid == 0 || !sendClick(a,xid,@cast<i32>(clickX),@cast<i32>(clickY))) { code = 47; break; }
+      }
+      if (check.wantsClose()) { check.closing = true; _ := p.requestClose(id); }
+      // Keep presenting until the check is done.
+      if (!check.closing) p.requestFrame(id);
     }
     event := match p.nextEvent() {
       .Some(v) => v, .None => {
@@ -208,9 +236,18 @@ pub fn run3dWithProps<C,P,M,O>(a: AllocRef, sync: SyncAllocRef, initial: Initial
         if (@cast<f32>(scale) != root.scale && scale > 0) root.setScale(@cast<f32>(scale));
         root.layout(b);
       },
-      .MouseDown(_,_,pt,_,_) => { root.send(.PointerDown(pointerAt(pt.x,pt.y,0))); },
+      .MouseDown(_,_,pt,_,_) => {
+        if (check.sent) {
+          check.downs++;
+          if let .Some(_) = root.pickAt(@cast<f32>(pt.x),@cast<f32>(pt.y)) { check.picked = true; }
+        }
+        root.send(.PointerDown(pointerAt(pt.x,pt.y,0)));
+      },
       .MouseMoved(_,pt,_) => { root.send(.PointerMove(pointerAt(pt.x,pt.y,0))); },
-      .MouseUp(_,_,pt,_) => { root.send(.PointerUp(pointerAt(pt.x,pt.y,0))); },
+      .MouseUp(_,_,pt,_) => {
+        if (check.sent) check.ups++;
+        root.send(.PointerUp(pointerAt(pt.x,pt.y,0)));
+      },
       .MouseExited(_) => { root.send(.PointerLeave); },
       .Scroll(_,pt,delta,_,_) => {
         w: WheelInput = { @cast<f32>(pt.x),@cast<f32>(pt.y),0,0,0 };
@@ -225,12 +262,16 @@ pub fn run3dWithProps<C,P,M,O>(a: AllocRef, sync: SyncAllocRef, initial: Initial
         if (root.phase() == .Failed) { code = 5; break; }
         pixels := root.pixels();
         if (pixels.len > 0 && !p.present(id,pixels)) { code = 6; break; }
+        if (pixels.len > 0) check.presents++;
       },
       _ => {}
     };
     if (root.wantsFrames()) p.requestFrame(id);
   }
-  root.hide();
+  left := root.hide();
+  if (code == 0) code = check.verdict();
+  // A clean shutdown releases every GPU resource of the host.
+  if (code == 0 && check.enabled && (left != 0 || root.headless.liveCount() != 0)) code = 48;
   return code;
 }
 
