@@ -555,6 +555,18 @@ def descriptor_cases(lits, pairs):
             k = rng.randint(1, 5)
             decls = [rng.choice(pool) if rng.random() < 0.7 else "%s: %s" % (lambda p: (p[0], p[1].decode("utf-8", "surrogateescape")))(rng.choice(pairs)) for _ in range(k)]
             out.append(request("descriptors", c, "; ".join(decls)))
+    extra = ["font-named-instance: 'Bold'", "font-named-instance: auto", "font-named-instance: Bold",
+             "font-language-override: 'TRK'", "font-language-override: normal", "src: url(a) format('a, b')",
+             "src: url(a) format(WOFF)", "src: url(a) format(x)", "src: url(a) format(woff) tech(variations)",
+             "text-decoration: underline Canvas", "text-decoration: CanvasText overline", "F\\49LL: red",
+             "transform: \\73 cale(2)", "lighting-color: Canvas", "stop-color: red icc-color(P, 1)",
+             "animation-composition: add", "transition: top 1s", "font: menu", "mask: none",
+             "margin: 1px; margin-top: 2px !important", "all: initial; fill: red"]
+    for c in contexts:
+        for e in extra:
+            out.append(request("descriptors", c, e))
+    for e in ["text-decoration: underline Canvas", "text-decoration: CanvasText overline red"]:
+        out.append(request("decl", e))
     return out
 
 
