@@ -8,6 +8,7 @@ pub import silkui.edit { Editor, Outcome }
 import layout as layout { Style, Measurement, Rect, Display, NO_NODE }
 import silkui.event as ev { EventKind, KeyRule, KeyRuleEffect }
 import std.text
+import layout.style_equal { sameStyle }
 import std.num { f32IsFinite }
 import std.mem.layout { AllocError }
 pub import silkui.virtual_list { VirtualList, VirtualItem, VirtualOptions, VirtualRange }
@@ -215,6 +216,11 @@ pub struct Overflow {
   pub containY: bool,
 }
 
+fn sameOverflow(a: Overflow, b: Overflow) -> bool {
+  return a.clipX==b.clipX && a.clipY==b.clipY && a.scrollX==b.scrollX && a.scrollY==b.scrollY &&
+    a.containX==b.containX && a.containY==b.containY;
+}
+
 pub struct Scroll {
   pub overflow: Overflow,
   pub x: f32,
@@ -374,6 +380,10 @@ pub struct Node {
   pub noWrap: bool,
   // Whether the node sets white-space itself (else it inherits noWrap).
   pub wrapSet: bool,
+  // A scroll offset change not yet applied to the descendants' bounds,
+  // as the shift they still owe (see Tree.scrollTo and Tree.placed).
+  pendX: f32,
+  pendY: f32,
 }
 
 // The optional multi-root controller swaps only per-window state. Node
@@ -485,11 +495,31 @@ pub struct Tree<'a> {
   kept: [256]layout.Track,
   keptCount: usize,
   keeping: bool,
+  // A z-index or isolation change rebuilds the paint order at the next
+  // frame without laying out again.
+  restack: bool,
+  // Counts paint order rebuilds that come without a layout.
+  pub orderEpoch: u64,
+  // Some scroll container holds a pending shift (Node.pendX/pendY).
+  scrollPending: bool,
+  // The last full layout found no sticky or fixed box below the root, so
+  // a scroll moves every descendant by the same amount and may be
+  // applied lazily.
+  plainScroll: bool,
 }
 
 pub const KEPT_TRACKS: usize = 256;
 
 impl<'a> Tree<'a> {
+  // Hands the node storage back, leaving the tree empty, so a host can
+  // give it to the next tree it makes.
+  pub fn takeNodes(self: &mut Self) -> &'a mut [Node] {
+    empty: &'a mut [Node] = {};
+    n := self.nodes;
+    self.nodes = empty;
+    return n;
+  }
+
   pub fn make(nodes: &'a mut [Node], rules: &'a [KeyRule]) -> Self {
     for (i: usize = 0; i < nodes.len; i++) nodes[i].live = false;
     t: Tree<'a> = { .nodes = nodes, .rules = rules, .rootId = NONE, .focusId = NONE,
@@ -500,6 +530,8 @@ impl<'a> Tree<'a> {
   // A zero-initialized slot represents the detached tree. Only exchange
   // slots from this tree and invalidate both roots after moving a subtree.
   pub fn exchangeRoot(self: &mut Self, slot: &mut RootState) -> bool {
+    self.settleScroll();
+    self.plainScroll = false;
     incoming := *slot;
     if (incoming.generation == 0) {
       incoming = { .node=NONE, .focus=NONE, .press=NONE, .capture=NONE, .active=NONE,
@@ -508,7 +540,7 @@ impl<'a> Tree<'a> {
         self.nodes[incoming.node].generation != incoming.generation) return false;
     generation: u64 = self.rootId == NONE ? 0 : self.nodes[self.rootId].generation;
     *slot = { generation, self.rootId, self.focusId, self.pressId, self.captureId, self.activeId,
-      self.browseId, self.implicit, self.dirty, self.dirtyScope, self.keyboard, self.width, self.height,
+      self.browseId, self.implicit, self.dirty || self.restack, self.dirtyScope, self.keyboard, self.width, self.height,
       self.layouts, self.tracksApplied, self.stacked, self.paintLast, self.negativeLast };
     self.rootId = incoming.node;
     self.focusId = incoming.focus;
@@ -527,6 +559,7 @@ impl<'a> Tree<'a> {
     self.stacked = incoming.stacked;
     self.paintLast = incoming.last;
     self.negativeLast = incoming.negative;
+    self.restack = false;
     return true;
   }
 
@@ -768,7 +801,7 @@ impl<'a> Tree<'a> {
     level := match index { .Some(v)=>v, .None=>stack.AUTO };
     if (level != self.nodes[id].zIndex) {
       self.nodes[id].zIndex = level;
-      self.invalidate();
+      self.restack = true;
     }
     return Status.Ok;
   }
@@ -806,6 +839,8 @@ impl<'a> Tree<'a> {
 
   pub fn setStyle(self: &mut Self, id: u32, style: Style) -> Status {
     if (!self.contains(id)) return Status.UnknownNode;
+    // The same style needs no layout.
+    if (sameStyle(&self.nodes[id].style, &style)) return Status.Ok;
     if (self.nodes[id].bounds.height > 0) {
       old := self.nodes[id].style.margin.top;
       margin := style.margin.top;
@@ -869,7 +904,7 @@ impl<'a> Tree<'a> {
     if (!self.contains(id)) return Status.UnknownNode;
     level:=flags.level;
     isolated:=flags.isolated;
-    if (self.nodes[id].zIndex!=level || self.nodes[id].isolated!=isolated) self.invalidate();
+    if (self.nodes[id].zIndex!=level || self.nodes[id].isolated!=isolated) self.restack=true;
     self.nodes[id].zIndex=level;
     self.nodes[id].isolated=isolated;
     self.nodes[id].touch = flags.touch;
@@ -890,7 +925,8 @@ impl<'a> Tree<'a> {
     self.nodes[id].wrapSet = flags.wrapSet;
     overflow:=flags.overflow;
     if (style.contents && id!=self.rootId) overflow={};
-    if (self.nodes[id].kind == NodeKind.Box) { _ := self.setOverflow(id, overflow); }
+    if (self.nodes[id].kind == NodeKind.Box && !sameOverflow(self.nodes[id].scroll.overflow, overflow)) { _ := self.setOverflow(id, overflow); }
+    if (sameStyle(&self.nodes[id].style, &style)) return Status.Ok;
     return self.setStyle(id, style);
   }
 
@@ -972,6 +1008,41 @@ impl<'a> Tree<'a> {
     return result;
   }
 
+  // A node's published bounds with the scroll shifts its ancestors still
+  // owe it. Upstream ui-tree never moves boxes on scroll ("layout never
+  // sees scroll offsets"); this tree publishes scrolled boxes, so a scroll
+  // of a plain subtree records the shift and readers add it here.
+  fn placed(self: &Self, id: u32) -> Rect {
+    b := self.nodes[id].bounds;
+    if (!self.scrollPending) return b;
+    ox: f32 = 0;
+    oy: f32 = 0;
+    p := self.nodes[id].parent;
+    while (p != NONE) {
+      ox = ox + self.nodes[p].pendX;
+      oy = oy + self.nodes[p].pendY;
+      p = self.nodes[p].parent;
+    }
+    b.x = b.x + ox;
+    b.y = b.y + oy;
+    return b;
+  }
+
+  // Apply every pending scroll shift to the stored bounds.
+  fn settleScroll(self: &mut Self) {
+    if (!self.scrollPending) return;
+    self.scrollPending = false;
+    for (i: usize = 0; i < self.nodes.len; i++) {
+      if (!self.nodes[i].live || (self.nodes[i].pendX == 0 && self.nodes[i].pendY == 0)) continue;
+      dx := self.nodes[i].pendX;
+      dy := self.nodes[i].pendY;
+      self.nodes[i].pendX = 0;
+      self.nodes[i].pendY = 0;
+      id := @cast<u32>(i);
+      for (c := self.nodes[i].first; c != NONE; c = self.advance(c,id)) self.shiftNode(c,dx,dy);
+    }
+  }
+
   fn shiftNode(self: &mut Self, id: u32, dx: f32, dy: f32) {
     self.nodes[id].bounds.x += dx;
     self.nodes[id].bounds.y += dy;
@@ -1015,6 +1086,7 @@ impl<'a> Tree<'a> {
     position := self.nodes[id].style.position;
     if (position != .Absolute && position != .Fixed) return .WrongKind;
     if (!f32IsFinite(x) || !f32IsFinite(y)) return .OutOfRange;
+    self.settleScroll();
     dx := x-self.nodes[id].bounds.x;
     dy := y-self.nodes[id].bounds.y;
     if (dx != 0 || dy != 0) {
@@ -1032,6 +1104,7 @@ impl<'a> Tree<'a> {
     if (self.dirty || !self.within(id,root) || !self.within(root,self.rootId)) return .BadMove;
     if (!f32IsFinite(box.x) || !f32IsFinite(box.y) || !f32IsFinite(box.width) || !f32IsFinite(box.height) ||
         box.width<0 || box.height<0) return .OutOfRange;
+    self.settleScroll();
     before:=self.nodes[id].bounds;
     if (before.x!=box.x || before.y!=box.y || before.width!=box.width || before.height!=box.height) self.geometryEpoch++;
     self.nodes[id].bounds=box;
@@ -1061,6 +1134,14 @@ impl<'a> Tree<'a> {
     self.nodes[id].scroll.x = left;
     self.nodes[id].scroll.y = top;
     if (self.dirty) { self.nodes[id].suppressAnchor = true; self.invalidate(); return Status.Ok; }
+    if (self.plainScroll && !self.nodes[id].virtualPort) {
+      px := self.nodes[id].pendX + dx;
+      py := self.nodes[id].pendY + dy;
+      self.nodes[id].pendX = px;
+      self.nodes[id].pendY = py;
+      self.scrollPending = true;
+      return Status.Ok;
+    }
     if (self.stacked) self.shiftChildren(id,dx,dy);
     else for (i := self.nodes[id].first; i != NONE; i = self.advance(i,id)) self.shiftNode(i,dx,dy);
     return Status.Ok;
@@ -1105,11 +1186,11 @@ impl<'a> Tree<'a> {
     if (!self.ready() || !self.contains(port)) return .None;
     container := &self.nodes[port];
     if (container.virtualPort || !container.scroll.overflow.scrollY || container.bounds.height <= 0) return .None;
-    r := container.bounds;
+    r := self.placed(port);
     for (id := container.first; id != NONE; id = self.nodes[id].next) {
       n := &self.nodes[id];
       if (n.style.position != .Static && n.style.position != .Relative) continue;
-      b := n.bounds;
+      b := self.placed(id);
       if (b.height <= 0 || b.width <= 0 || b.y + b.height <= r.y || b.y >= r.y + r.height ||
           b.x + b.width <= r.x || b.x >= r.x + r.width) continue;
       anchor: ScrollAnchor = { port, id, container.generation, n.generation, b.y - r.y, container.scroll.y };
@@ -1128,9 +1209,9 @@ impl<'a> Tree<'a> {
     scroll := port.scroll;
     if (scroll.y != clampOffset(anchor.scrollY, scroll.maxY)) {
       // Frame anchoring may already have restored this exact position.
-      return child.bounds.y-port.bounds.y == anchor.offset;
+      return self.placed(anchor.child).y-self.placed(anchor.port).y == anchor.offset;
     }
-    y := scroll.y + (child.bounds.y - port.bounds.y - anchor.offset);
+    y := scroll.y + (self.placed(anchor.child).y - self.placed(anchor.port).y - anchor.offset);
     return self.scrollTo(anchor.port, scroll.x, y) == .Ok;
   }
 
@@ -1142,18 +1223,19 @@ impl<'a> Tree<'a> {
   pub fn revealWithMargin(self: &mut Self, target: u32, margin: &[f32]) -> bool {
     if (margin.len!=4) return false;
     if (self.dirty || !self.within(target, self.rootId)) return false;
+    self.settleScroll();
     changed := false;
     for (i := self.nodes[target].parent; i != NONE; i = self.nodes[i].parent) {
       s := self.nodes[i].scroll;
       if (s.maxX == 0 && s.maxY == 0) continue;
-      child := self.nodes[target].bounds;
-      parent := self.nodes[i].bounds;
+      child := self.placed(target);
+      parent := self.placed(i);
       if (self.nodes[i].virtualPort) {
         // Reveal a whole mounted row when possible so that settling can
         // replenish overscan before a screen reader asks for the next one.
         row := target;
         while (self.nodes[row].parent != i) row = self.nodes[row].parent;
-        if (self.nodes[row].bounds.height <= parent.height) child = self.nodes[row].bounds;
+        if (self.nodes[row].bounds.height <= parent.height) child = self.placed(row);
       }
       child.x-=margin[3];
       child.y-=margin[0];
@@ -1351,9 +1433,10 @@ impl<'a> Tree<'a> {
     same := retained ? self.tracksApplied == (tracks.len != 0) : !self.tracksApplied && tracks.len == 0;
     if (!self.dirty && same && width == self.width && height == self.height) {
       self.work.skipped++;
-      return true;
+      return !self.restack || self.restackOnly(scratch);
     }
-    local := self.dirty && self.dirtyScope != NONE && same &&
+    self.settleScroll();
+    local := self.dirty && self.dirtyScope != NONE && same && !self.restack &&
       width == self.width && height == self.height;
     root := local ? self.dirtyScope : self.rootId;
     if (root == NONE || scratch.len == 0) return false;
@@ -1426,7 +1509,9 @@ impl<'a> Tree<'a> {
     self.work.patches += @cast<u64>(t.stats.patches);
     self.work.measured += @cast<u64>(t.stats.measured);
     self.lastLayout = t.stats;
+    special := false;
     for (id := root; id != NONE; id = self.advance(id, root)) {
+      if (id != root && (self.nodes[id].style.position == .Sticky || self.nodes[id].style.position == .Fixed)) special = true;
       if (self.nodes[id].layoutId==NO_NODE) continue;
       if (id!=root && self.nodes[id].style.contents) {
         parent:=self.nodes[id].parent;
@@ -1500,6 +1585,8 @@ impl<'a> Tree<'a> {
       self.nodes[id].translateY = shift;
     }
     self.stacked = stacked;
+    if (!local) self.plainScroll = !special;
+    else if (special) self.plainScroll = false;
     if (stacked) {
       for (id := root; id != NONE; id = self.advance(id,root)) {
         if (self.nodes[id].layoutId==NO_NODE || (id!=root && self.nodes[id].style.contents)) continue;
@@ -1515,6 +1602,7 @@ impl<'a> Tree<'a> {
     self.width = width;
     self.height = height;
     self.dirty = false;
+    self.restack = false;
     self.dirtyScope = NONE;
     self.tracksApplied = tracks.len != 0;
     self.layouts++;
@@ -1535,12 +1623,12 @@ impl<'a> Tree<'a> {
   // that resolve against a box before the next layout.
   pub fn lastBounds(self: &Self, id: u32) -> Option<Rect> {
     if (!self.contains(id)) return .None;
-    return .Some(self.nodes[id].bounds);
+    return .Some(self.placed(id));
   }
 
   pub fn bounds(self: &Self, id: u32) -> Option<Rect> {
     if (self.dirty || !self.within(id, self.rootId)) return .None;
-    return .Some(self.nodes[id].bounds);
+    return .Some(self.placed(id));
   }
 
   // CSSOM offsets use the unscrolled fragment. Undo the translation
@@ -1555,6 +1643,48 @@ impl<'a> Tree<'a> {
   }
 
   // Layout bounds the depth of nested groups by layout.MAX_DEPTH.
+  // The display the last layout used for id: blocks of inline runs or
+  // text lay out as rows.
+  fn flowDisplay(self: &Self, id: u32) -> Display {
+    display := self.nodes[id].style.display;
+    if (id != self.rootId && self.inlineRuns && display == .Block && (self.inlineRun(id) || self.textBox(id))) return .Flex;
+    return display;
+  }
+
+  // Rebuild the paint order of the last layout after z-index or isolation
+  // changes, which move no box.
+  fn restackOnly(self: &mut Self, scratch: &mut [layout.Node]) -> bool {
+    root := self.rootId;
+    if (root == NONE) return false;
+    stacked := false;
+    for (id := root; id != NONE; id = self.advance(id, root)) {
+      if (id == root || self.nodes[id].layoutId == NO_NODE || self.nodes[id].style.contents) continue;
+      if (self.nodes[id].style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated) stacked = true;
+    }
+    if (stacked) {
+      for (id := root; id != NONE; id = self.advance(id,root)) {
+        index := self.nodes[id].layoutId;
+        if (index==NO_NODE || (id!=root && self.nodes[id].style.contents)) continue;
+        if (index >= scratch.len) return false;
+        scratch[index].style.position = self.nodes[id].style.position;
+        scratch[index].style.display = self.flowDisplay(id);
+        parent := id == root ? 0usize : self.nodes[self.nodes[id].parent].layoutId;
+        stack.appendContext(scratch,id,index,parent,self.nodes[id].zIndex,self.nodes[id].isolated);
+      }
+      self.paintLast=root;
+      self.negativeLast=NONE;
+      self.nodes[root].paintPrev=NONE;
+      self.linkGroup(scratch,0);
+      self.nodes[self.paintLast].paintNext=NONE;
+    }
+    self.stacked = stacked;
+    self.restack = false;
+    // Painters keyed on geometry or order see the new order.
+    self.geometryEpoch++;
+    self.orderEpoch++;
+    return true;
+  }
+
   fn linkGroup(self: &mut Self,scratch: &mut [layout.Node],group: usize) {
     for (i:=stack.first(scratch,group);i!=NO_NODE;i=scratch[i].line.next) {
       id := @cast<u32>(scratch[i].line.count);
@@ -1589,7 +1719,7 @@ impl<'a> Tree<'a> {
 
   fn hits(self: &Self,id: u32,x: f32,y: f32) -> bool {
     if (self.nodes[id].style.visibility!=.Visible) return false;
-    r := self.nodes[id].bounds;
+    r := self.placed(id);
     return x >= r.x && x < r.x+r.width && y >= r.y && y < r.y+r.height && self.inPorts(id,x,y);
   }
 
@@ -1624,8 +1754,9 @@ impl<'a> Tree<'a> {
     if (!self.contains(target)) return false;
     for (i:=target; i!=NONE; i=self.nodes[i].parent) {
       n:=&self.nodes[i];
-      if ((n.scroll.maxY>0 && n.scroll.overflow.scrollY && x>=n.bounds.x+n.bounds.width-n.style.border.right.pixels-8) ||
-          (n.scroll.maxX>0 && n.scroll.overflow.scrollX && y>=n.bounds.y+n.bounds.height-n.style.border.bottom.pixels-8)) return true;
+      r:=self.placed(i);
+      if ((n.scroll.maxY>0 && n.scroll.overflow.scrollY && x>=r.x+r.width-n.style.border.right.pixels-8) ||
+          (n.scroll.maxX>0 && n.scroll.overflow.scrollX && y>=r.y+r.height-n.style.border.bottom.pixels-8)) return true;
     }
     return false;
   }
@@ -2020,7 +2151,7 @@ impl<'a> Tree<'a> {
       if (fixed) continue;
       fixed = self.nodes[i].style.position == .Fixed;
       o := self.nodes[i].scroll.overflow;
-      r := self.nodes[i].bounds;
+      r := self.placed(i);
       if ((o.clipX || o.scrollX || self.nodes[i].style.containsPaint() || self.nodes[i].virtualPort) && (x < r.x || x >= r.x + r.width)) return false;
       if ((o.clipY || o.scrollY || self.nodes[i].style.containsPaint() || self.nodes[i].virtualPort) && (y < r.y || y >= r.y + r.height)) return false;
     }
@@ -2048,7 +2179,7 @@ impl<'a> Tree<'a> {
       if (escaping && position == .Static && !self.nodes[i].isolated) continue;
       escaping = position == .Absolute;
       o := self.nodes[i].scroll.overflow;
-      r := self.nodes[i].bounds;
+      r := self.placed(i);
       b := self.nodes[i].style.border;
       left := r.x + b.left.pixels;
       top := r.y + b.top.pixels;
@@ -2199,7 +2330,7 @@ impl<'a> Tree<'a> {
     for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
       if (self.nodes[i].rowIndex >= list.len()) return .Ok(.None);
     }
-    box := self.nodes[port].bounds;
+    box := self.placed(port);
     request := self.nodes[port].virtualRequest;
     scroll := request ? self.nodes[port].scroll.y : list.scrollOffset();
     previous := list.requested();
