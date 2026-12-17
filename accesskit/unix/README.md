@@ -7,16 +7,34 @@ Add `accesskit_unix = { path = "../accesskit/unix" }` to a neighboring package's
 ## Integration
 
 * Use `accessibilityEnabled` to check desktop preferences and `accessibilityBusAddress` to discover the bus. Both honor a nonempty `AT_SPI_BUS_ADDRESS`. Pass an absolute monotonic deadline from `dbus.deadlineAfterMs` through startup to bound blocking calls.
-* [App.connect](adapter.vel) registers the application with the desktop via Socket.Embed. Publish each window with `addWindow` using an application-assigned u32 ID, full tree update, focus flag and outer and inner screen rectangles. Use `updateWindow` for subsequent deltas, `setWindowFocused` and `setWindowBounds` for host changes, and `removeWindow` at teardown.
+* [App.connect](adapter.vel) registers the application with the desktop via Socket.Embed. Publish each window with `addWindow` using an application-assigned u32 ID, full tree update, focus flag and outer and inner screen rectangles. Use `updateWindow` for subsequent deltas, `setWindowFocused` and `setWindowBounds` for host changes, and `removeWindow` at teardown. As upstream, `setWindowBounds` only records the new bounds and emits no event.
 * Poll `app.descriptor()` for reads and for writes while `app.bus.hasPendingOutput()`. Call `app.pump()` to handle requests and flush replies without blocking. Drain `app.takeRequests()` and apply each `WindowRequest.get()` to its window before dropping the request. Text is owned by the queue entry. Publish the resulting toolkit changes normally.
 * For a custom transport use [AppState](model.vel), [handle](server.vel) and [signalOf](payload.vel). Keep the incoming packet and output writer alive until the response is encoded. Drain and clear the state event queue after each update.
 * [silkui_atspi](ui) is a separate opt-in adapter for one SilkUI window. Call `Session.connect`, `publish` after layout and `pump` on readiness. Actions pass through the generation checks in `uiAccessBridge` and produce normal runtime records. [The example](ui/smoke.vel) exercises a real cross-connection click and a subsequent frame update.
 
-## Coverage and limits
+## Design
 
-The service implements accessible navigation, state and role mapping, relations, cache snapshots and diffs, properties, component geometry, focus, clicks, numeric values, text and selection queries, replacing editable text, document attributes, images and hyperlinks. It emits window, focus, bounds, property, state, selection, text and live region events. Text offsets use Unicode scalar indices across runs. Unsupported operations return D-Bus errors. The host decides which action requests it can fulfill.
+Each window keeps two consumer trees. The live tree answers D-Bus calls. A shadow tree holds the state before the latest update. `updateWindow` applies the update to the live tree, then derives events by comparing the old and new state of only the nodes in the consumer delta, as upstream's event collector does. Finally it applies a copy of the update to the shadow tree. Replies are computed on demand from the live tree. Nothing is cached per node.
 
-Rich text formatting, exact word and sentence segmentation, substring scrolling, full introspection XML, event subscription filtering, subtree grafting and automatic runtime activation on preference changes remain open. Text geometry depends on the metrics supplied by the toolkit. Updating a window reuses view storage but still traverses its tree. Comparative performance against Silk has yet to be measured.
+The package is organized like upstream: [node.vel](node.vel) holds states, interfaces, names and geometry, [text.vel](text.vel) maps AT-SPI offsets, granularities and attributes onto the consumer's text positions and ranges, [model.vel](model.vel) holds windows and event collection, [payload.vel](payload.vel) holds cache items and signals, and [server.vel](server.vel) answers method calls.
+
+## Coverage
+
+The service implements every interface that upstream does: Accessible, Action, Application, Cache, Component, Document, EditableText, Hyperlink, Image, Selection, Text, Value, Properties, Introspectable and Peer. Replies, error names and error texts follow upstream's server. Events follow upstream's collector: cache additions and removals, children changes, focus, state, property, bounds, selection, text insertion and deletion, caret moves, live region announcements, document load and window activation. Text offsets use Unicode scalar indices across runs. Text geometry depends on the metrics supplied by the toolkit. The host decides which action requests it can fulfill.
+
+## Differences from upstream
+
+* Method arguments are checked against the expected signature. A mismatch returns InvalidArgs. Upstream reads arguments without checking the signature first.
+* When the host has not called `setToolkit`, the application reports the toolkit name and version from the first window's tree. Upstream reports empty strings.
+* Text also answers `GetCharacterAtOffset`, which upstream does not.
+* Text navigation uses the consumer's positions and ranges, so it shares the consumer's differences from upstream. For example, a text run without character lengths counts Unicode scalars, and a range whose character metrics are shorter than its run has no bounds instead of trapping.
+* An update that grafts a subtree reports the focused node of the parent tree as upstream does. The raw focused node used for the focusable state is tracked per window.
+
+## Performance
+
+The bench target times one label change in a window of 10,001 nodes, median of 15 runs, with `-O3`. The consumer update alone takes about 0.3 us. A full adapter update, including event collection, takes about 1.2 us with the LLVM backend and about 2 us with the direct backend. Silk's adapter takes about 1.1 us for the same change. With 100,001 nodes the adapter update takes about 1.8 us, so the cost follows the size of the change, not the size of the tree.
+
+Both consumer trees update incrementally, so keeping the shadow tree costs a second update of the changed nodes and a copy of the update. Upstream does the same: its consumer keeps the state before the update and copies the changed nodes into it afterwards.
 
 ## Verification
 
@@ -31,7 +49,7 @@ for b in direct llvm; do
 done
 ```
 
-[Model tests](tests.vel) and [server checks](server_tests.vel) adapt the upstream suites and exercise generated event signatures, paths, malformed requests, multibyte text, copied action data and no-reply behavior. [The live service test](smoke.vel) connects a second independent D-Bus client to read the cache and invoke a button.
+[Model tests](tests.vel) and [server checks](server_tests.vel) port every upstream test and also exercise generated event signatures, paths, malformed requests, multibyte text, text attributes, hit testing, introspection, copied action data and no-reply behavior. Run `vel build --target bench -O3` and `.vel-cache/out/bench` for the timing above. [The live service test](smoke.vel) connects a second independent D-Bus client to read the cache and invoke a button.
 
 The [SilkUI example](ui/smoke.vel) also supports external activation. From `ui/` run `vel run --target smoke -- --live` in a desktop session with AT-SPI enabled. The application publishes an Inbox heading, a Save draft button and a text input containing hello. Activate Save draft through the accessibility bus within 30 seconds. The button changes to Saved for one second before the program exits. Without the argument a second private bus connection activates the same button automatically.
 

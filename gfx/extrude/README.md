@@ -7,7 +7,7 @@ Import this package by path to turn vector outlines into indexed PBR meshes with
 - `extrudeShapedTextToPbrMesh(allocator, faces, &options, config)` keeps those measurements and diagnostics and builds a centered mesh. Set `config.scale` to world units per CSS pixel. Glyphs whose control bounds overlap share a nonzero winding calculation. Disconnected groups are processed separately to keep the number of active edges small.
 - `extrudePathToPbrMesh(allocator, segments, config)` accepts SVG path segments in Y-down coordinates. It closes each contour and centers the shape. It handles simple nested rings with even-odd filling. Use nonintersecting outlines. A complete SVG document, styling, stroke expansion and compositing are outside this function.
 
-Start with `ExtrudeConfig.defaults()`. Depth, XY scale and curve tolerance must be positive. Set bevel size to zero for flat caps, or supply up to 16 segments per side. The bevel radius is limited by the extrusion depth and adjacent edge lengths. Bevel strips share indexed vertices. Their normals follow the circular profile and meet the straight wall with zero Z component. Triangle counts can differ from Silk because the caps use horizontal trapezoids. The returned mesh has +Y up, front faces at positive Z, local indices and position, normal, UV and tangent attributes.
+Start with `ExtrudeConfig.defaults()`. Depth, XY scale and curve tolerance must be positive. Set bevel size to zero for flat caps, or supply up to 16 segments per side. The bevel radius is limited by the extrusion depth and adjacent edge lengths. Bevel strips share indexed vertices. Their normals follow the circular profile and meet the straight wall with zero Z component. Curves are flattened by midpoint subdivision as in Silk, and rings drop near duplicate and collinear points. Each outer ring is joined to the holes it directly contains by bridges, then ear clipped on the inset cap ring, so triangle counts match Silk. Silk's own default tolerance is 0.35 em, while `defaults()` keeps the engine's 0.015. The returned mesh has +Y up, front faces at positive Z, local indices and position, normal, UV and tangent attributes.
 
 The [standalone test](../engine/example/main.vel) checks a rectangular path with a hole, a variable-weight font, slot replacement and the rendered counter of an O on both RGBA and BGRA canvases.
 
@@ -20,6 +20,10 @@ Pass a ready `silkui.Tree`, its `uiText.TextSystem` and a slice of `UiTextPlacem
 ## Planar geometry
 
 Use `planarizePath(allocator, segments, transform, scale, flipY, rule, tolerance)` with `.NonZero` or `.EvenOdd`. It applies an affine transform, then scales the coordinates and optionally inverts Y. Each strip between vertex and crossing heights has a stable edge order. The result contains counterclockwise indexed triangles and closed boundaries. Index each contour into `boundary` using its `first` and `len` fields. Holes have clockwise winding. Coordinates within the sweep's floating point tolerance can merge.
+
+`planarizeContours(allocator, points, contours, rule)` does the same for polygons that are already flat. Each `PlanarContour` indexes `points` by `first` and `len`. Contours that are too short, out of range or not finite are skipped.
+
+`ExtrudedMeshData.fromMesh` flattens a mesh into 12 floats per vertex with indices and bounds, the layout upstream gates validate.
 
 `extrudePlanarMesh(allocator, &planar, config, mode, centerXY)` constructs caps and bevels. The geometry is already scaled, so this step uses only the depth and bevel settings. Choose `.BoundsNormalized` or `.ViewportMapped(viewport)` for the cap UVs. `extrudeFilledPath(allocator, segments, rule, config)` combines these steps for centered meshes in Y-up world coordinates.
 

@@ -4,6 +4,36 @@ import {InvalidUiWireError,UiMutationFailedError,type UiHitMirrorEntry} from '..
 // Vel UI guest once per surface. Its draw records feed the SVG rasterizer.
 const xml=(s:string)=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')
 const keys=['color','background-color','font-size','font-weight','font-family','opacity','border-color','border-radius']
+
+// The checked pass of lib/gfx/modules/motion/src/ui_wire.silk. It rejects a
+// malformed batch before any mutation, then rewrites the operations the
+// Vel UI guest reads differently: font families are kept by the host, raw
+// CSS sheets (actions 4 and 5) become one CSSOM source, and starting styles
+// and operations the guest has no node type for are left out.
+const KEYFRAME_SHEET=0x80000001
+const malformed=():never=>{throw new InvalidUiWireError({detail:'malformed UI mutation wire batch'})}
+const utf8=new TextDecoder('utf-8',{fatal:true})
+class WireReader{
+  at=0
+  private view:DataView
+  constructor(readonly bytes:Uint8Array){this.view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)}
+  byte(){if(this.at>=this.bytes.length)malformed();return this.bytes[this.at++]!}
+  word(){if(this.bytes.length-this.at<4)malformed();this.at+=4;return this.view.getUint32(this.at-4,true)}
+  number(){this.word();this.word()}
+  text(){
+    const n=this.word()
+    if(n>this.bytes.length-this.at)malformed()
+    this.at+=n
+    try{return utf8.decode(this.bytes.subarray(this.at-n,this.at))}catch{return malformed()}
+  }
+  arg(){
+    const tag=this.byte()
+    if(tag===1)this.number()
+    else if(tag===2)this.text()
+    else if(tag!==0&&tag!==3&&tag!==4)malformed()
+  }
+}
+const guestOps=new Set([1,2,3,4,5,6,7,8,9,11,12,13,14,20,21,29,33,34,38])
 interface Node {
   text:string
   props:Map<string,string>
@@ -11,6 +41,10 @@ interface Node {
   surface?:{id:number;width:number;height:number;opaque:boolean}
 }
 interface Keyframe {offset:number;declarations:string}
+/** A laid out text node, in surface layout units. */
+export interface UiTextRun {text:string;family:string;size:number;weight:number;x:number;y:number;width:number;rtl:boolean}
+export type UiMeasure=(text:string,family:string,size:number,weight:number)=>number|undefined
+const inheritedKeys=['color','font-size','font-weight','font-family','direction','pointer-events']
 export class VelUi {
   private nodes=new Map<number,Node>()
   private instance:WebAssembly.Instance
@@ -20,6 +54,41 @@ export class VelUi {
   private keyframes=new Map<string,Keyframe[]>()
   private text:string[]=[]
   readonly hits:UiHitMirrorEntry[]=[]
+  /** Text runs of the last frame, in draw order. */
+  readonly runs:UiTextRun[]=[]
+  private targets:UiHitMirrorEntry[]=[]
+  private records:{id:number;parent:number;z:number;svg:string[];hit:UiHitMirrorEntry;target:boolean}[]=[]
+  // Paint order: each node before its children, and siblings stably sorted
+  // by the z-index of positioned elements, as CSS stacking orders them.
+  private stack(){
+    const byParent=new Map<number,typeof this.records>(),ids=new Set(this.records.map(r=>r.id))
+    const roots:typeof this.records=[]
+    for(const r of this.records){
+      if(r.parent===r.id||!ids.has(r.parent)){roots.push(r);continue}
+      let list=byParent.get(r.parent)
+      if(!list){list=[];byParent.set(r.parent,list)}
+      list.push(r)
+    }
+    const visit=(list:typeof this.records,depth:number)=>{
+      const sorted=list.map((r,i)=>({r,i})).sort((a,b)=>a.r.z-b.r.z||a.i-b.i)
+      for(const {r} of sorted){
+        this.drawn.push(...r.svg)
+        this.hits.push(r.hit)
+        if(r.target)this.targets.push(r.hit)
+        const kids=byParent.get(r.id)
+        if(kids&&depth<4096)visit(kids,depth+1)
+      }
+    }
+    visit(roots,0)
+  }
+  /** Hit mirror entries, topmost first, without pointer-events: none nodes. */
+  snapshot(){return this.targets.slice().reverse()}
+  private parents=new Map<number,number>()
+  private effective=new Map<number,Map<string,string>>()
+  /** Measures with the engine's registered faces when set. */
+  measure?:UiMeasure
+  /** SVG path data of a wrapped run at its box origin, when the engine can shape it. */
+  textPath?:(text:string,family:string,size:number,weight:number,width:number,rtl:boolean)=>string|undefined
   constructor(module:WebAssembly.Module){
     const read=(p:number,n:number)=>new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(this.memory.buffer,p,n))
     this.instance=new WebAssembly.Instance(module,{env:{
@@ -43,26 +112,108 @@ export class VelUi {
         else props.delete(keys[key]!)
       },
       silkui_style:(id:number,state:number,p:number,n:number)=>{this.node(id).rules.set(state,read(p,n))},
-      silkui_measure:(id:number,size:number)=>[...this.node(id).text].length*size*0.55,
+      silkui_measure:(id:number,size:number)=>{
+        const node=this.node(id),style=this.inherited(id)
+        const width=this.measure?.(node.text,style.get('font-family')??'',size,parseFloat(style.get('font-weight')??'')||400)
+        return width!==undefined&&width>=0?width:[...node.text].length*size*0.55
+      },
       silkui_draw:(id:number,kind:number,parent:number,state:number,x:number,y:number,w:number,h:number)=>{
-        this.hits.push({nodeId:id,minX:x,minY:y,maxX:x+w,maxY:y+h,ambiguous:false})
+        const hit={nodeId:id,minX:x,minY:y,maxX:x+w,maxY:y+h,ambiguous:false}
         const node=this.node(id)
+        this.parents.set(id,parent)
         const props=new Map(node.props)
+        const base=this.effective.get(parent)
+        if(base)for(const key of inheritedKeys)if(!props.has(key)&&base.has(key))props.set(key,base.get(key)!)
         for(const [bit,s] of node.rules)if(!bit||(bit&state)){
           for(const decl of s.split(';')){
             const at=decl.indexOf(':')
             if(at>0)props.set(decl.slice(0,at).trim(),decl.slice(at+1).trim())
           }
         }
+        const svg:string[]=[]
+        const z=parseInt(props.get('z-index')??'',10),position=props.get('position')??'static'
+        this.records.push({id,parent,z:position!=='static'&&Number.isFinite(z)?z:0,svg,hit,target:props.get('pointer-events')!=='none'})
         const bg=props.get('background-color')||props.get('background')
-        if(bg)this.drawn.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${parseFloat(props.get('border-radius')??'')||0}" fill="${xml(bg)}"/>`)
+        if(bg)svg.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${parseFloat(props.get('border-radius')??'')||0}" fill="${xml(bg)}"/>`)
+        this.effective.set(id,props)
         if(node.text){
           const size=parseFloat(props.get('font-size')??'')||16
-          this.drawn.push(`<text x="${x}" y="${y+size}" font-size="${size}" fill="${xml(props.get('color')||'black')}">${xml(node.text)}</text>`)
+          const family=props.get('font-family')??'',weight=parseFloat(props.get('font-weight')??'')||400
+          const face=family?` font-family="${xml(family)}"`:''
+          const d=this.textPath?.(node.text,family,size,weight,w,props.get('direction')==='rtl')
+          if(d!==undefined){
+            if(d)svg.push(`<path transform="translate(${x} ${y})" d="${d}" fill="${xml(props.get('color')||'black')}"/>`)
+          }else svg.push(`<text x="${x}" y="${y+size}" font-size="${size}" font-weight="${weight}"${face} fill="${xml(props.get('color')||'black')}">${xml(node.text)}</text>`)
           this.text.push(node.text)
+          this.runs.push({text:node.text,family,size,weight,x,y,width:w,rtl:props.get('direction')==='rtl'})
         }
       },
     }})
+  }
+  private sheets=new Map<number,string>()
+  // Returns the batch for the guest. Throws before any state changes.
+  private transcode(wire:Uint8Array){
+    const r=new WireReader(wire),parts:Uint8Array[]=[],families:[number,string][]=[]
+    const sheets=new Map(this.sheets)
+    let restyle=false
+    while(r.at<wire.length){
+      const start=r.at,op=r.byte()
+      let keep=guestOps.has(op)
+      if(op===20){r.number();r.text()}
+      else if(op===21)r.text()
+      else{
+        const id=r.word()
+        if([1,2,6,38,8,18,31].includes(op)){
+          const word=r.word()
+          if(op===8&&word>4)keep=false
+        }
+        else if(op===3||op===15){r.word();r.word()}
+        else if([4,11,12,13,19,29,34,37].includes(op)){}
+        else if(op===5||op===17)r.text()
+        else if(op===16)families.push([id,r.text()])
+        else if(op===27){
+          const sheet=r.word(),encoded=r.text()
+          if(id>5||sheet===KEYFRAME_SHEET||(id!==0&&(sheet===0||sheet>=0x80000000)))malformed()
+          if(id===4||id===5){sheets.set(sheet,encoded);restyle=true}
+          else{
+            if(id===3&&sheets.delete(sheet))restyle=true
+            keep=id!==3||!this.sheets.has(sheet)
+          }
+        }
+        else if(op===7||op===23||op===24){
+          const state=r.word();r.text()
+          if(op===7&&state>4)keep=false
+        }
+        else if(op===9){r.text();r.arg()}
+        else if(op===10){r.byte();r.number();r.number();r.number()}
+        else if(op===14){r.number();r.number()}
+        else if(op===35){r.word();r.number();r.number();r.number();r.number()}
+        else if(op===36){
+          const count=r.word()
+          if(count>(wire.length-r.at)/8)malformed()
+          r.at+=count*8
+        }
+        else if(op===28||op===25){if(op===28)r.text();else r.word();r.byte()}
+        else if(op===30){r.word();r.text();r.word();r.word()}
+        else if(op===32){r.word();r.text();r.byte();r.text()}
+        else if(op===33){r.word();r.word();r.word();r.byte()}
+        else if(op===22){r.text();r.text();r.text()}
+        else if(op===26){r.word();r.word();r.text()}
+        else malformed()
+      }
+      if(keep)parts.push(wire.subarray(start,r.at))
+    }
+    if(restyle){
+      const source=new TextEncoder().encode([...sheets.values()].join('\n'))
+      const head=new Uint8Array(9)
+      head[0]=39
+      new DataView(head.buffer).setUint32(5,source.length,true)
+      parts.push(head,source)
+    }
+    const out=new Uint8Array(parts.reduce((n,p)=>n+p.length,0))
+    let at=0
+    for(const p of parts){out.set(p,at);at+=p.length}
+    return {out,sheets,families}
   }
   private get memory(){return this.instance.exports.memory as WebAssembly.Memory}
   private node(id:number){
@@ -70,19 +221,33 @@ export class VelUi {
     if(!n){n={text:'',rules:new Map(),props:new Map()};this.nodes.set(id,n)}
     return n
   }
-  frame(width:number,height:number,wire:Uint8Array=new Uint8Array()){
-    this.wire=wire
-    this.drawn=[];this.text=[];this.hits.length=0
+  // Lay out in logical units and emit a document that fills the physical extent.
+  frame(width:number,height:number,pixelWidth:number,pixelHeight:number,wire:Uint8Array=new Uint8Array()){
+    const batch=this.transcode(wire)
+    this.wire=wire=batch.out
+    this.sheets=batch.sheets
+    for(const [id,family] of batch.families)this.node(id).props.set('font-family',family)
+    this.drawn=[];this.text=[];this.hits.length=0;this.targets=[];this.records=[];this.runs.length=0;this.effective.clear()
     const frame=this.instance.exports.frame as (w:number,h:number,n:number)=>number
     const rc=frame(width,height,wire.length)
     this.wire=new Uint8Array()
+    this.stack()
     if(rc>=20)throw new UiMutationFailedError({mutationIndex:0,detail:'UI status '+rc})
     if(rc)throw new InvalidUiWireError({detail:'Wire status '+rc})
-    return new TextEncoder().encode(`<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${this.drawn.join('')}</svg>`)
+    return new TextEncoder().encode(`<svg width="${pixelWidth}" height="${pixelHeight}" viewBox="0 0 ${width} ${height}">${this.drawn.join('')}</svg>`)
   }
   hit(x:number,y:number){
     const id=(this.instance.exports.hit as (x:number,y:number)=>number)(x,y)
     return id<0?0:id
   }
   caption(){return this.text.join(' ')}
+  // Inheritable style of a node from the previous frame's ancestors.
+  private inherited(id:number){
+    const out=new Map(this.node(id).props)
+    for(let p=this.parents.get(id),depth=0;p!==undefined&&depth<256;p=this.parents.get(p),depth++){
+      const props=this.nodes.get(p)?.props
+      if(props)for(const key of inheritedKeys)if(!out.has(key)&&props.has(key))out.set(key,props.get(key)!)
+    }
+    return out
+  }
 }
