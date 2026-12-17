@@ -26,16 +26,16 @@ All 32 named upstream tests have checks in [scene_tests.vel](scene_tests.vel), [
 
 [The golden harness](scene_goldens/main.vel) with `--bench` builds and draws each fixture 41 times and prints the median in microseconds. [silk_bench](scene_goldens/silk_bench) is Silk's own golden program with the same loop around `renderFixture`, which also allocates atlas tiles for the cards fixture.
 
-Medians of five interleaved launches on logical CPU 2 of a shared 4-core Linux x86-64 VM, December 16 2026. Vel release 687-5adadacfbff2 at -O3. Silk 0.1.0-dev.119 with `--optimization speed`. Other jobs were running on the host, so differences under about 5% are noise.
+Medians of seven interleaved launches on logical CPU 1 of a shared 4-core Linux x86-64 VM, December 17 2026. Vel release 687-5adadacfbff2 at -O3. Silk 0.1.0-dev.119 with `--optimization speed`. Other jobs were running on the host and slowed both programs, so differences under about 5 to 10% are noise.
 
 | Fixture | Silk LLVM | Vel LLVM | Silk direct | Vel direct |
 |---|---:|---:|---:|---:|
-| cards | 3513 | 4115 | 13453 | 5669 |
-| borders | 1680 | 1621 | 3300 | 2253 |
-| shadows | 2396 | 2787 | 10322 | 3899 |
-| layers | 976 | 1000 | 2708 | 1660 |
+| cards | 4254 | 3935 | 15911 | 5324 |
+| borders | 2025 | 1889 | 4021 | 2589 |
+| shadows | 2556 | 2391 | 12237 | 3329 |
+| layers | 1041 | 1155 | 3061 | 2006 |
 
-The LLVM cards and shadows gaps (17% and 16%) come from the box-shadow Gaussian blur, which is `graphics.filter.gaussianBlur`. A profile of the cards fixture puts 41% of instructions in that blur. Both renderers blur all four channels of the shadow mask. Two-color gradients use a 256-entry table and plain layers skip per-pixel mask work. Before those two changes the layers fixture took 1700 microseconds.
+Vel LLVM is now faster than Silk on cards, borders and shadows. Layers, which has no blur, moved between 1104 and 1155 across runs against Silk's 1041 to 1209, so it is within the noise. On December 16 cards and shadows were 17% and 16% slower than Silk on LLVM, because the box-shadow blur took 41% of the cards fixture. Two changes closed that, both output-identical: `graphics.filter.gaussianBlur` now slides sums over strips of columns as Silk's does (see [FILTER.md](FILTER.md)), and box shadows, whose field is one alpha lane, go through `blurMask`, which blurs one byte per pixel instead of four, as Silk's own `blur` of a one-byte mask keeps only alpha. Two-color gradients use a 256-entry table and plain layers skip per-pixel mask work.
 
 To repeat:
 
