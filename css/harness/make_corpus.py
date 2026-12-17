@@ -382,6 +382,12 @@ def generated_sheets():
         "a { content: 'a\\'b' }", "a { content: \"\\\"\" }", "a{font-family:Times New Roman,serif}",
         "a { width: 1e3px; height: .5em; top: -0px; left: +1px }", "a { opacity: 50% }",
         "@import url(a.css); a {} @import url(b.css);", "@namespace x url(y); @import url(a.css);",
+        # Declaration list edge cases and top-level token handling.
+        "<!-- a { --x: 1 } --> <!-- b { top: 0 } -->", "a { stroke: red !important/**/; fill: red !important junk }",
+        "a { --: 1; --x: {}; --y: foo(", "a { fill: var(bad); stroke: var(--s, red) }",
+        "@import \"a.css\" layer; @import url( 'b.css' ) all;", "@namespace url(\"x\"); @namespace q \"y\";",
+        "@import foo;", "@namespace svg foo;", "a { --n: 1e3px 1E2 1e-6 0.000001 1e308 -0.0 1e21 1.5e22 }",
+        "a { content: 'Page ' counter(page) }", "@page { @top-left { content: 'x' } }",
     ]
     return bodies
 
