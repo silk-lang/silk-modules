@@ -27,13 +27,16 @@ case "$backend" in
     ;;
   *) echo 'expected direct or llvm' >&2; exit 2 ;;
 esac
-cp fonts/wasm/runtime.mjs "$out"
+cp fonts/wasm/src/runtime.mjs "$out"
 if [ "$guest" = harfrust ]; then
   node --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs"
     import { stripTypeScriptTypes } from "node:module"
-    writeFileSync(process.argv[1], stripTypeScriptTypes(readFileSync("fonts/wasm/harfrust.ts", "utf8")))
+    writeFileSync(process.argv[1], stripTypeScriptTypes(readFileSync("fonts/wasm/src/harfrust.ts", "utf8")))
   ' "$out/harfrust.mjs"
+  # The npm package serves the most recent build as harfrust-wasm/harfrust.wasm.
+  mkdir -p fonts/wasm/dist
+  cp "$out/$guest.wasm" fonts/wasm/dist/harfrust.wasm
 else
   sed 's@../../fonts/wasm/runtime.mjs@./runtime.mjs@' svg/wasm/svg.mjs >"$out/svg.mjs"
 fi

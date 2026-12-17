@@ -26,17 +26,21 @@ The Vel port does not do the same work everywhere, so read each ratio with its w
   instead of CSS declarations, and most text has fixed measurements instead of shaping. Vel's
   large wins there (`Lifetime.*` 5 to 300×, `PanelMeasureArrange.canvas`, `ellipsis_long_line`)
   are partly work it skips.
-- `silkui.Tree` has no class attribute or selector matching, so the stylesheet workloads cascade
-  each element in the benchmark itself with `css.Cascade`, with no style sharing between equal
-  siblings. Silk's tree matches selectors and shares styles (`styleModels`).
+- The stylesheet workloads (PR 230) and the `stylesheets::Inline.*` and `trees::Propagation.*`
+  workloads (Dec 17) style the tree through `silkui.styled.Styled`, as Silk's tree does. Inline
+  rows set inline declarations; their hover background is one `!important` sheet rule, standing in
+  for upstream's `setStyleFor(Hover)`. Propagation builds the 2,000-tile wall from inline
+  declarations and lays it out with `Shaping.frame`, so labels are shaped from their inherited
+  fonts. Rows in the table below that predate this still describe the old app-side styling.
 - The stylesheet `idle` check used to verify every row on each frame. It now checks the same five
   rows as Silk, which made `idle` go from 15 to 460× slower to about 6× faster.
 
 | Group | Silk | Vel LLVM | Vel ÷ Silk | Why |
 |---|---:|---:|---:|---|
-| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes) | 12–14 µs | 3.8–13.4 ms | 309–1,100× | No inherited text style in the tree: every label is shaped again |
+| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes, through Styled and Shaping since Dec 17) | 10–14 µs steady (first steps 4–28 ms) | 9–76 ms (main 55ac3fd) | ≈700–5,800× steady | Silk's steady number is cache reuse: the canvas alternates between two styles it has seen, so its text inherit cache, lenders and layout cache answer after the first flips. Every Vel step restyles, reshapes and lays out; after PR 242 colour is about 10 ms, family 30 ms, direction 76 ms. Compare first steps with Silk's 4–28 ms |
+| `stylesheets::Inline.*` (through Styled since Dec 17) | | | 0.11–6.9× | `style_row` 6.9× and `append_row` 2.0× pay a whole-tree restyle, `hover` 1.33×; the rest are faster |
 | `trees::Cards.resize_one_row` (one row in 200 × 40 cards) | 11.6 µs | 9.0 ms | 774× | Vel lays out the whole column unless the cards have `contain: strict` (then 2.5×) |
-| `ScrollAnchoring.scroll_by` (2,000 rows) | 90 ns | 9.1 µs | 101× | `Tree.scrollTo` moves the bounds of every node under the scroller |
+| `ScrollAnchoring.scroll_by` (2,000 rows) | 90 ns | 9.1 µs | 101× | `Tree.scrollTo` moved the bounds of every node under the scroller; 56 ns (0.6×) since PR 231 |
 | Tailwind, Owl, Zebra, SpaceY `theme` | 2.4–15 ms | 68–424 ms | 22–44× | App-side cascade of every element, no shared styles |
 | Tailwind, Owl, Zebra, SpaceY `create` | 20–47 ms | 62–397 ms | 2.8–10× | Same |
 | `style_row`, `has_class`, `attribute`, `custom_property`, `hover`, `focus_within` | 0.36–1.0 ms | 0.8–2.8 ms | 1.4–7.3× | Same |

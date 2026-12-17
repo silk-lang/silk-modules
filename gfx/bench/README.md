@@ -39,6 +39,25 @@ of 1e-4.
 Both sides of `extrude-text` use Silk's default curve tolerance of 0.35 em
 and must produce the same triangle count, 1,732 per mesh.
 
+## Shaped text
+
+`VEL_GFX_SHAPED=1 vel run --backend=llvm -O3` runs [shaped.vel](shaped.vel)
+instead: 20 runs of `extrudeShapedTextToPbrMesh` per case on the typography
+demo inputs, at the 0.18 curve tolerance the engine bindings use. The Silk
+side is [reference/shaped](reference/shaped) (`silk build --release
+--ignore-warnings` there). Each case prints the triangle count, then the glyph
+and line counts. Both sides must agree; `gfx/engine/example` asserts these
+numbers.
+
+| Case | Triangles | Glyphs | Lines | Silk CPU | Vel CPU | Vel/Silk |
+|---|---:|---:|---:|---:|---:|---:|
+| "WEBGPU 3D", 72 px, weight 750, 4 bevel segments | 27,276 | 9 | 1 | 73.70 | 67.67 | 0.92 |
+| "Hamburge", 76 px, weight 400 | 32,646 | 8 | 1 | 72.96 | 57.96 | 0.79 |
+| Paragraph, 18 px, 430 px wide, 2 segments | 279,884 | 141 | 3 | 1359.6 | 958.4 | 0.70 |
+| Paragraph, 18 px, 200 px wide, weight 750 | 217,606 | 137 | 7 | 1082.1 | 593.9 | 0.55 |
+
+Milliseconds for all 20 runs, single runs on the same shared machine as above.
+
 ## Results
 
 Linux x86-64, Intel Xeon at 2.30 GHz, Vel release 687 at LLVM `-O3 -flto`
@@ -79,3 +98,48 @@ Before these numbers, `matrices` took 1.47 times Silk's CPU time,
   Silk's single precision weights.
 - Ray box tests divided twice per axis. A ray now reuses one reciprocal
   direction, and the triangle test one reciprocal determinant, as in Silk.
+
+## glTF load and seek
+
+[gltf](gltf) compares loading and skinned seeking on a GPU device, since
+Silk's loader uploads every mesh and image to a `ResourceStore` and its mixer
+uploads the deformed vertices after each seek. The Vel program does the same
+uploads through `gfx_render` with Silk's twelve float vertex layout.
+[gltf/reference/main.silk](gltf/reference/main.silk) is the Silk side and
+[gltf/main.vel](gltf/main.vel) the Vel side. Two assets are used: the
+skinned tower GLB both libraries build in memory (about 0.2 MB), and a
+generated 160 by 160 ribbon (25,600 vertices, about 2 MB) with three
+skinned joints, linear and step channels and two morph targets, written by
+[gltf/make_ribbon.py](gltf/make_ribbon.py).
+
+| Name | Work |
+|---|---|
+| gltf-load-tower | 400 loads of the tower, each into a fresh store with uploads |
+| gltf-load-ribbon | 12 loads of the ribbon |
+| gltf-seek-tower | 4,000 seeks of the tower clip with vertex uploads |
+| gltf-seek-ribbon | 120 seeks of the ribbon clip with vertex uploads |
+
+Load checksums hash instance, vertex and index counts. Seek checksums hold
+the mean deformed position of the first mesh and match Silk within 1e-4
+(they match bit for bit on this machine). The reference builder also writes
+the ribbon to `gltf/fixtures`, which the Vel program reads. From `gltf`:
+
+```sh
+python3 build-reference.py ../../../../modules
+vel build --backend=llvm -O3 -flto
+VK_DRIVER_FILES=/opt/lavapipe/lvp_icd.json taskset -c 2 python3 compare.py
+```
+
+Any Vulkan driver works. Both sides go through Dawn, so the driver cost is
+shared. Results on lavapipe (Mesa software Vulkan), same machine and
+compilers as above, Vel release 690, load average about 0.5, eight
+interleaved runs, medians in milliseconds:
+
+| Workload | Silk CPU | Vel CPU | Vel/Silk |
+|---|---:|---:|---:|
+| gltf-load-tower | 18.33 | 11.91 | 0.65 |
+| gltf-load-ribbon | 83.61 | 45.99 | 0.55 |
+| gltf-seek-tower | 12.67 | 5.16 | 0.41 |
+| gltf-seek-ribbon | 248.94 | 79.41 | 0.32 |
+
+Wall times are within 0.1 ms of CPU times on every row.

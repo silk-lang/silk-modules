@@ -127,6 +127,8 @@ For command streams, use `beginRenderPass(pass)` inside an encoder instead of pr
 
 Use `mapAsync(buffer, mode, offset, size)` for a nonempty MapRead or MapWrite range. The returned `BufferMap` holds an exclusive device borrow while pending and while mapped. Poll with `poll()` or block with `wait()`. Once ready, use `read` or `write` with absolute offsets within that range. The wrapper checks transfer direction, alignment and bounds. Dropping the owner unmaps the buffer. Dropping an unfinished request cancels the map and drains its callback before returning the device borrow. `readBuffer` remains the synchronous convenience API.
 
+A browser host must return to its event loop before a mapping resolves, so a borrowed `BufferMap` cannot span host turns. `startMapRead(buffer, offset, size)` returns a `MapRequest` token instead. Poll it with `pollMap` (or `waitMap` natively), then `finishMapRead(request, dst)` copies `dst.len` bytes from the start of the range and unmaps. `releaseMap` aborts a pending read. The buffer must stay alive until the request finishes or is released.
+
 For other native window systems, `waylandSurface(display,surface)`,
 `metalSurface(layer)` and `win32Surface(hwnd,instance)` accept borrowed
 host handles. Keep these objects alive through device shutdown.

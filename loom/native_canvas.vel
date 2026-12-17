@@ -8,6 +8,8 @@ import silkui.runtime as uiRuntime
 import silkui.edit
 import loom.native_capture { Capture }
 import vector_coverage as vc
+import sprites.images { ImageStore, ImageId }
+import sprites.uploads { Upload }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
@@ -150,6 +152,43 @@ pub struct ButtonStyle {
   pub target: Target, pub horizontal: f32, pub vertical: f32, pub radius: usize, pub weight: usize,
 }
 pub enum Tone { Normal, Primary, Ghost, Danger, Disabled }
+
+fn ascent(f: &fonts.Font, size: f32) -> f32 {
+  scale := size / @cast<f32>(f.unitsPerEm);
+  return @cast<f32>(@cast<i32>(@cast<f32>(f.ascender) * scale + 0.5));
+}
+// The byte after the UTF-8 sequence at `i`.
+fn next(s: str, i: usize) -> usize {
+  j := i + 1;
+  while (j < s.len && (s[j] & 192) == 128) j++;
+  return j;
+}
+fn codePoint(s: str, i: usize) -> usize {
+  b := @cast<usize>(s[i]);
+  if (b < 128) return b;
+  n := next(s, i) - i;
+  cp := n == 2 ? b & 31 : n == 3 ? b & 15 : b & 7;
+  for (k: usize = 1; k < n; k++) cp = (cp << 6) | (@cast<usize>(s[i + k]) & 63);
+  return cp;
+}
+// Whether `f` has a glyph for the character at byte `i`; controls and
+// spaces count as covered.
+fn has(f: &fonts.Font, s: str, i: usize) -> bool {
+  cp := codePoint(s, i);
+  return cp <= 32 || fonts.glyphId(f, cp) != 0;
+}
+fn runEnd(f: &fonts.Font, s: str, begin: usize, inside: bool) -> usize {
+  end := begin;
+  while (end < s.len && has(f, s, end) == inside) end = next(s, end);
+  return end;
+}
+fn covers(f: &fonts.Font, s: str) -> bool {
+  for (i: usize = 0; i < s.len; i = next(s, i)) { if (!has(f, s, i)) return false; }
+  return true;
+}
+// A picture the canvas has stored, by the caller's key.
+struct Picture { key: u64, id: ImageId, width: u32, height: u32 }
+
 pub owned struct Canvas {
   a: AllocRef, regular: Face, bold: Face, families: Vec<Face>, lines: Vec<Line>, scratch: Vec<fonts.Glyph>, current: usize,
   pub scene: graphics.Scene, pub atlas: graphics.Atlas, pub cache: raster.GlyphCache,
@@ -157,6 +196,14 @@ pub owned struct Canvas {
   pub trace: Capture, pub edited: ButtonStyle,
   pub c: Colors, pub viewport: graphics.Bounds, pub clip: graphics.Bounds, pub failed: bool,
   tmp: ByteBuf, display: ByteBuf, ticks: Mark, arrow: Mark, pub keyboard: bool,
+  // One more than the index in `families` of the Geist fallback face.
+  fallback: usize,
+  // Moves glyphs after they are rasterized at their layout position, as
+  // upstream's CPU scene shifts glyph sprites by a translate or slide group.
+  pub shiftX: f32, pub shiftY: f32,
+  // Pictures drawn with `image`, premultiplied, with their own upload
+  // queue: hosts write `imageUploads` into the atlas as they do glyphs.
+  images: ImageStore, pictures: Vec<Picture>,
 }
 impl Canvas {
   pub fn make(a: AllocRef) -> Option<Self> {
@@ -171,6 +218,7 @@ impl Canvas {
       .scene = graphics.Scene.make(a), .atlas = graphics.Atlas.new(a, { 1024, 1024, 1, 0 }), .cache = raster.GlyphCache.new(a),
       .hits = Vec<Hit>.new(a), .cursors = Vec<Cursor>.new(a), .tmp = ByteBuf.new(a), .display = ByteBuf.new(a),
       .hover = id("", 0), .focus = id("", 0), .pressed = id("", 0),
+      .images = ImageStore.make(a), .pictures = Vec<Picture>.new(a),
     };
     return .Some(c);
   }
@@ -225,6 +273,41 @@ impl Canvas {
     self.draw(x, y, color);
     return width;
   }
+  // Text in the regular or bold face, with runs of characters those faces
+  // lack drawn in Geist on the same baseline, as upstream's collection
+  // falls back. Returns the advance.
+  pub fn fallbackText(self: &mut Self, x: f32, y: f32, value: str, size: f32, bold: bool, color: u32) -> f32 {
+    if (covers(bold ? &self.bold.font : &self.regular.font, value)) {
+      width := self.measure(x, value, size, bold);
+      self.text(x, y, value, size, bold, color);
+      return width;
+    }
+    if (self.fallback == 0) {
+      if (!self.addFace(ui_assets.geistFont(), 0)) { self.failed = true; return 0; }
+      self.fallback = self.families.len();
+    }
+    face := self.fallback - 1;
+    shift := ascent(bold ? &self.bold.font : &self.regular.font, size) - ascent(&self.families.asSlice()[face].font, size);
+    pen := x;
+    for (begin: usize = 0; begin < value.len;) {
+      inside := has(bold ? &self.bold.font : &self.regular.font, value, begin);
+      end := runEnd(bold ? &self.bold.font : &self.regular.font, value, begin, inside);
+      part := value[begin..end];
+      if (inside) {
+        width := self.measure(pen, part, size, bold);
+        self.text(pen, y, part, size, bold, color);
+        pen += width;
+      } else pen += self.styled(pen, y + shift, part, face, size, color);
+      begin = end;
+    }
+    return pen - x;
+  }
+  // Like start, on a transparent surface: upstream's CPU snapshot paints
+  // a tree from clear pixels, so a translucent root stays translucent.
+  pub fn startClear(self: &mut Self, w: f32, h: f32, dark: bool) {
+    self.start(w, h, dark);
+    self.scene.clear();
+  }
   pub fn start(self: &mut Self, w: f32, h: f32, dark: bool) {
     if (self.trace.active) self.trace.start();
     self.scene.clear();
@@ -244,9 +327,15 @@ impl Canvas {
   pub fn box(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32, border: u32) {
     self.frameBox(b, fill, r, border, 1);
   }
+  // Snaps `b` in layout space, before the shift that moves it, as
+  // upstream snaps a quad and then offsets it by its translate group.
+  fn snappedShifted(self: &Self, b: graphics.Bounds) -> graphics.Bounds {
+    if (self.shiftX == 0 && self.shiftY == 0) return snapped(b);
+    return snapped(b.moved(-self.shiftX, -self.shiftY)).moved(self.shiftX, self.shiftY);
+  }
   pub fn dashedBox(self: &mut Self,b: graphics.Bounds,fill: u32,r: f32,border: u32) {
     if (!b.valid() || !self.clip.overlaps(b)) return;
-    q := graphics.Primitive.quad(snapped(b), graphics.ContentMask.new(self.clip), fill);
+    q := graphics.Primitive.quad(self.snappedShifted(b), graphics.ContentMask.new(self.clip), fill);
     q.cornerRadii = graphics.Radii.uniform(r);
     q.borderWidths = graphics.Insets.uniform(1);
     q.borderColor = border;
@@ -255,8 +344,27 @@ impl Canvas {
   }
   pub fn frameBox(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32, border: u32, thickness: f32) {
     if (!b.valid() || !self.clip.overlaps(b)) return;
-    q := graphics.Primitive.quad(snapped(b), graphics.ContentMask.new(self.clip), fill);
+    q := graphics.Primitive.quad(self.snappedShifted(b), graphics.ContentMask.new(self.clip), fill);
     q.cornerRadii = graphics.Radii.uniform(r);
+    if (border != 0) {
+      q.borderWidths = graphics.Insets.uniform(thickness);
+      q.borderColor = border;
+    }
+    self.push(q);
+  }
+  // A filled rounded box at its exact subpixel edges, like upstream's
+  // overlay scrollbar thumbs.
+  pub fn exactBox(self: &mut Self, b: graphics.Bounds, fill: u32, r: f32) {
+    if (!b.valid() || !self.clip.overlaps(b)) return;
+    q := graphics.Primitive.quad(b, graphics.ContentMask.new(self.clip), fill);
+    q.cornerRadii = graphics.Radii.uniform(r);
+    self.push(q);
+  }
+  // A box whose corners have their own radii, clockwise from the top left.
+  pub fn frameCorners(self: &mut Self, b: graphics.Bounds, fill: u32, radii: &[4]f32, border: u32, thickness: f32) {
+    if (!b.valid() || !self.clip.overlaps(b)) return;
+    q := graphics.Primitive.quad(self.snappedShifted(b), graphics.ContentMask.new(self.clip), fill);
+    q.cornerRadii = graphics.Radii.circular(radii);
     if (border != 0) {
       q.borderWidths = graphics.Insets.uniform(thickness);
       q.borderColor = border;
@@ -296,6 +404,15 @@ impl Canvas {
     c := self.c;
     self.box(b, c.surface, 6, c.border);
   }
+  // A group drawn at `opacity` as one layer, as CSS opacity composites it.
+  pub fn beginOpacity(self: &mut Self, b: graphics.Bounds, opacity: f32) {
+    fading := graphics.Isolation.normal();
+    fading.opacity = opacity;
+    if let .Err(_) = self.scene.pushIsolatedLayer(b, graphics.ContentMask.new(self.clip), fading) { self.failed = true; }
+  }
+  pub fn endOpacity(self: &mut Self) {
+    if let .Err(_) = self.scene.popLayer() { self.failed = true; }
+  }
   fn startDisabled(self: &mut Self, b: graphics.Bounds) {
     fading := graphics.Isolation.normal();
     fading.opacity = 0.5;
@@ -307,6 +424,71 @@ impl Canvas {
   pub fn chevron(self: &mut Self, x: f32, y: f32) {
     if (!self.arrow.draw(self.a, &mut self.scene, self.clip, rect(x,y,10,10), false, self.c.muted)) self.failed = true;
   }
+  // Draws a picture of `width` by `height` straight (not premultiplied)
+  // 0xRRGGBBAA pixels, scaled to `b`. `b` is placed and snapped like
+  // `box`: in the shifted space, so set shiftX/shiftY first under a
+  // translate. Pixels are copied to the atlas only the first time a key
+  // is drawn, when its size changes, or after the atlas evicted it; a key
+  // drawn again at the same size ignores `pixels`, so give changed pixels
+  // a new key. Pictures above 1024 pixels a side do not fit the atlas.
+  // Returns false when nothing could be drawn. loom.ui_paint would call
+  //   pic := ui.pictureOf(id);
+  //   c.image(fitted(b, pic, look), pic.width, pic.height, pic.pixels.asSlice(), key)
+  // with the object-fit box and a key that changes with the picture.
+  pub fn image(self: &mut Self, b: graphics.Bounds, width: u32, height: u32, pixels: &[u32], key: u64) -> bool {
+    if (width == 0 || height == 0 || @cast<u64>(width) * @cast<u64>(height) != @cast<u64>(pixels.len)) return false;
+    box := self.snappedShifted(b);
+    if (!box.valid() || !self.clip.overlaps(box)) return true;
+    at := self.pictures.len();
+    for (i: usize = 0; i < self.pictures.len(); i++) {
+      if (self.pictures.asSlice()[i].key == key) { at = i; break; }
+    }
+    if (at < self.pictures.len()) {
+      known := self.pictures.asSlice()[at];
+      if (known.width != width || known.height != height || !self.images.live(known.id)) {
+        _ := self.images.remove(&mut self.atlas, known.id);
+        _ := self.pictures.remove(at);
+        at = self.pictures.len();
+      }
+    }
+    if (at == self.pictures.len()) {
+      bytes := Vec<u8>.new(self.a);
+      if let .Err(_) = bytes.reserveExact(pixels.len * 4) { return false; }
+      for (i: usize = 0; i < pixels.len; i++) {
+        rgba := graphics.premultiply(pixels[i]);
+        _ := bytes.push(@cast<u8>(rgba >> 24));
+        _ := bytes.push(@cast<u8>(rgba >> 16));
+        _ := bytes.push(@cast<u8>(rgba >> 8));
+        _ := bytes.push(@cast<u8>(rgba));
+      }
+      stored := match self.images.insert(width, height, bytes.asSlice()) { .Ok(v) => v, .Err(_) => { return false; } };
+      picture: Picture = { key, stored, width, height };
+      if let .Err(_) = self.pictures.push(picture) {
+        _ := self.images.remove(&mut self.atlas, stored);
+        return false;
+      }
+    }
+    tile := match self.images.tile(&mut self.atlas, self.pictures.asSlice()[at].id) { .Ok(t) => t, .Err(_) => { return false; } };
+    mask := graphics.ContentMask.new(self.clip);
+    self.push(graphics.Primitive.image(box, mask, tile, 1.0f));
+    return true;
+  }
+  // Forgets the picture stored under `key` and frees its atlas tile.
+  pub fn forgetImage(self: &mut Self, key: u64) {
+    for (i: usize = 0; i < self.pictures.len(); i++) {
+      if (self.pictures.asSlice()[i].key != key) continue;
+      _ := self.images.remove(&mut self.atlas, self.pictures.asSlice()[i].id);
+      _ := self.pictures.remove(i);
+      return;
+    }
+  }
+  // Picture tiles to copy into the atlas textures before drawing: four
+  // premultiplied RGBA bytes a pixel, `bytesPerRow` a row from `offset`.
+  pub fn imageUploads(self: &Self) -> &[Upload] { return self.images.uploads(); }
+  pub fn imageUploadBytes(self: &Self) -> &[u8] { return self.images.uploadBytes(); }
+  pub fn clearImageUploads(self: &mut Self) { self.images.clearUploads(); }
+  // How many times a picture's pixels were queued for the atlas.
+  pub fn imageUploadCount(self: &Self) -> u64 { return self.images.uploadCount(); }
   pub fn card(self: &mut Self, b: graphics.Bounds) {
     c := self.c;
     self.box(b, c.surface, 8, c.border);
@@ -358,13 +540,19 @@ impl Canvas {
     // correct without inserting every glyph into the bounds tree.
     pinned := line.glyphs.len() >= 3;
     if (pinned) {
-      area := line.ink.moved(left, top).intersect(self.clip);
+      moved := line.ink.moved(left + self.shiftX, top + self.shiftY);
+      if (self.shiftX != 0 || self.shiftY != 0) moved = moved.pixels();
+      area := moved.intersect(self.clip);
       if (!area.valid()) { self.current++; return; }
       if let .Err(_) = self.scene.pushLayer(area) { self.failed = true; return; }
     }
     for (i: usize = 0; i < line.glyphs.len(); i++) {
       g := line.glyphs.asSlice()[i];
-      b := rect(left + g.x, top + g.y, @cast<f32>(g.glyph.width()), @cast<f32>(g.glyph.height()));
+      // Edges in layout space, then shifted, as upstream moves a sprite.
+      gx := left + g.x;
+      gy := top + g.y;
+      b: graphics.Bounds = { gx + self.shiftX, gy + self.shiftY,
+        gx + @cast<f32>(g.glyph.width()) + self.shiftX, gy + @cast<f32>(g.glyph.height()) + self.shiftY };
       if (self.clip.overlaps(b)) {
         if let .Err(_) = self.scene.submit(graphics.Primitive.glyph(b, mask, g.glyph.tile, color)) { self.failed = true; }
       }

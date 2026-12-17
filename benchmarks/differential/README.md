@@ -71,7 +71,8 @@ process to one logical CPU.
 | `silkjs_pm` | Offline installs from `file:` dependencies | as `silkjs_runtime` |
 | `compression` | gzip, deflate, brotli, zstd, CRC through the runtimes | as `silkjs_runtime` |
 | `sqlite` | Inserts, selects and exec through the runtimes | as `silkjs_runtime` |
-| `silkui` | ui-bench scenarios and text mounting | `fonts` suite downloads for the text rows |
+| `silkui` | ui-bench scenarios, stylesheet scenarios included, and text mounting | `fonts` suite downloads for the text rows; node, to recompile Silk's stale `.sheet` fixtures |
+| `xbench` | xbench cpu scenes: `silk-direct` against [vel-direct](../../silkui/xbench/) | node; Dawn for the Silk build (set `SILK_ARCHIVE_MIRROR` if Silk cannot download it); `libwayland-dev`, `libxkbcommon-dev`, `wayland-protocols` |
 | `loom` | Declarative view benchmarks | none |
 | `ui_chat` | Chat scene style and layout | none |
 | `ui_web` | Web benchmark entry, native profile | none |

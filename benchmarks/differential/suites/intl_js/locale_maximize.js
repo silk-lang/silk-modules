@@ -1,0 +1,1 @@
+bench(5000, function (n) { var t = ['en', 'zh-TW', 'sr-Cyrl', 'und-JP', 'pt', 'ar-u-nu-latn']; for (var i = 0; i < n; i++) { var l = new Intl.Locale(t[i % 6]); mix(l.maximize().toString()); mix(l.minimize().baseName); } });

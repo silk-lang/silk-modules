@@ -11,6 +11,9 @@ import css.attributes { Attribute, contains }
 import css.attributes
 import css.nth
 import std.text as text { eqIgnoreAsciiCase as eq }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 
 // The caller supplies the path from the tree root to the subject. State
 // names (e.g. "hover focus first-child") are host-provided, without colons.
@@ -29,6 +32,88 @@ pub struct Element<'a> {
   pub node: usize,
   // Zero denotes the document tree. Shadow hosts use nonzero node IDs.
   pub containingHost: usize,
+  // Optional summary of classes from classBloom(): a class whose bit is
+  // clear is absent. Ignored unless bloomReady.
+  pub bloomLow: u64,
+  pub bloomHigh: u64,
+  pub bloomReady: bool,
+  // Optional token index of classes from classKeys(): per class its
+  // classHash() high half, offset and length. Empty: scan classes.
+  pub classKeys: &'a [u64],
+}
+
+fn classBit(name: str) -> u64 {
+  h: u64 = 0xcbf29ce484222325;
+  for (i: usize = 0; i < name.len; i++) h = (h ^ @cast<u64>(name[i])) * 0x100000001b3;
+  return (h ^ (h >> 29)) & 127;
+}
+
+// Fills the class summary for an element whose classes will not change
+// while it is matched.
+pub fn classBloom(el: &mut Element) {
+  el.bloomLow = 0;
+  el.bloomHigh = 0;
+  c := el.classes;
+  k: usize = 0;
+  while (k < c.len) {
+    while (k < c.len && scan.space(c[k])) k++;
+    j := k;
+    while (j < c.len && !scan.space(c[j])) j++;
+    if (j > k) {
+      bit := classBit(c[k..j]);
+      if (bit < 64) el.bloomLow |= 1u64 << bit;
+      else el.bloomHigh |= 1u64 << (bit - 64);
+    }
+    k = j;
+  }
+  el.bloomReady = true;
+}
+
+// FNV-1a of a class name; classKeys() keeps the high half.
+pub fn classHash(name: str) -> u64 {
+  h: u64 = 0xcbf29ce484222325;
+  for (i: usize = 0; i < name.len; i++) h = (h ^ @cast<u64>(name[i])) * 0x100000001b3;
+  return h;
+}
+
+// Appends the token index of a class list to out, if it fits: offsets
+// below 2^20 and names shorter than 4096 bytes. Returns the count, or
+// none when the list cannot be indexed.
+pub fn classKeys(classes: str, out: &mut Vec<u64>) -> Result<Option<usize>, AllocError> {
+  n: usize = 0;
+  k: usize = 0;
+  if (classes.len >= (1usize << 20)) return .Ok(.None);
+  while (k < classes.len) {
+    while (k < classes.len && scan.space(classes[k])) k++;
+    j := k;
+    while (j < classes.len && !scan.space(classes[j])) j++;
+    if (j > k) {
+      if (j - k >= 4096) return .Ok(.None);
+      try out.push(((classHash(classes[k..j]) >> 32) << 32) | (@cast<u64>(k) << 12) | @cast<u64>(j - k));
+      n++;
+    }
+    k = j;
+  }
+  return .Ok(.Some(n));
+}
+
+pub fn hasClass(el: &Element, name: str) -> bool {
+  if (el.classKeys.len != 0) {
+    want := classHash(name) >> 32;
+    for (i: usize = 0; i < el.classKeys.len; i++) {
+      k := el.classKeys[i];
+      if ((k >> 32) != want || @cast<usize>(k & 4095) != name.len) continue;
+      at := @cast<usize>((k >> 12) & 0xfffff);
+      if (at + name.len <= el.classes.len && text.eq(el.classes[at..at + name.len], name)) return true;
+    }
+    return false;
+  }
+  if (el.bloomReady) {
+    bit := classBit(name);
+    word := bit < 64 ? el.bloomLow : el.bloomHigh;
+    if (((word >> (bit & 63)) & 1) == 0) return false;
+  }
+  return contains(el.classes, name, false);
 }
 
 pub struct Specificity {
@@ -61,6 +146,225 @@ fn retainMax(best: &mut Specificity, candidate: Specificity) {
   best.types = candidate.types;
 }
 
+// :has() results by argument text and anchor. Only arguments whose
+// match records no trace are kept. Durable entries also depend on nothing
+// outside the anchor's subtree and following siblings (no combinator
+// inside a functional pseudo-class), so an owner that knows which anchors
+// saw a change can keep the rest across passes with forget(); clear()
+// drops everything, sweep() drops entries that last one pass only.
+const MEMO_SLOTS: usize = 4096;
+
+pub struct HasMemo {
+  keys: [4096]u64,
+  matched: [4096]bool,
+  durable: [4096]bool,
+  anchors: [4096]u32,
+  // Owner tag: the memo is cleared when it changes.
+  pub owner: u64,
+}
+
+impl HasMemo {
+  pub fn make() -> Self {
+    memo: HasMemo = {};
+    return memo;
+  }
+
+  pub fn clear(self: &mut Self) {
+    for (i: usize = 0; i < MEMO_SLOTS; i++) self.keys[i] = 0;
+  }
+
+  pub fn slots(self: &Self) -> usize {
+    return MEMO_SLOTS;
+  }
+
+  // The anchor of a durable entry in slot i, or ~0 when the slot holds
+  // none. Entries kept for one pass only are dropped here.
+  pub fn sweep(self: &mut Self, i: usize) -> u32 {
+    if (self.keys[i] == 0) return ~0u32;
+    if (!self.durable[i]) {
+      self.keys[i] = 0;
+      return ~0u32;
+    }
+    return self.anchors[i];
+  }
+
+  pub fn forget(self: &mut Self, i: usize) {
+    self.keys[i] = 0;
+  }
+
+  fn slot(self: &Self, key: u64) -> usize {
+    at := @cast<usize>(key & (MEMO_SLOTS - 1));
+    for (n: usize = 0; n < 8; n++) {
+      if (self.keys[at] == key || self.keys[at] == 0) return at;
+      at = (at + 1) & (MEMO_SLOTS - 1);
+    }
+    return MEMO_SLOTS;
+  }
+
+  fn find(self: &Self, key: u64) -> u8 {
+    at := self.slot(key);
+    if (at == MEMO_SLOTS || self.keys[at] != key) return 0;
+    return self.matched[at] ? 2 : 1;
+  }
+
+  fn keep(self: &mut Self, key: u64, matched: bool, anchor: usize, durable: bool) {
+    at := self.slot(key);
+    if (at == MEMO_SLOTS) return;
+    self.keys[at] = key;
+    self.matched[at] = matched;
+    self.durable[at] = durable && anchor < 0xffffffff;
+    self.anchors[at] = @cast<u32>(anchor);
+  }
+}
+
+// Parsed structure of selector text for one unchanged sheet, keyed by
+// the text's address: a list's arms and a complex selector's compounds.
+// The owner sizes the tables. Matching only fills free slots, so it
+// never allocates; a full table leaves later texts to the text scanner.
+pub struct SelectorShapes {
+  keys: Vec<u64>,
+  lens: Vec<u32>,
+  at: Vec<u32>,
+  data: Vec<u16>,
+  used: usize,
+  filled: usize,
+}
+
+const SHAPE_LIST: u32 = 1;
+const SHAPE_BRANCH: u32 = 2;
+
+impl SelectorShapes {
+  pub fn make(a: AllocRef) -> Self {
+    return { Vec<u64>.new(a), Vec<u32>.new(a), Vec<u32>.new(a), Vec<u16>.new(a), 0, 0 };
+  }
+
+  // Sizes the tables (slots a power of two) and forgets every shape.
+  pub fn reset(self: &mut Self, slots: usize, words: usize) -> Result<bool, AllocError> {
+    n: usize = 1024;
+    while (n < slots) n *= 2;
+    if (self.keys.len() < n) {
+      k := n - self.keys.len();
+      try self.keys.pushRepeated(0, k);
+      try self.lens.pushRepeated(0, k);
+      try self.at.pushRepeated(0, k);
+    }
+    if (self.data.len() < words) { k := words - self.data.len(); try self.data.pushRepeated(0, k); }
+    keys := self.keys.asMutSlice();
+    for (i: usize = 0; i < keys.len; i++) keys[i] = 0;
+    self.used = 0;
+    self.filled = 0;
+    return .Ok(true);
+  }
+
+  fn slot(self: &Self, s: str, kind: u32) -> usize {
+    key := unsafe { @cast<u64>(@cast<usize>(s.ptr)) };
+    tag := @cast<u32>(s.len) | (kind << 30);
+    mask := self.keys.len() - 1;
+    at := @cast<usize>((key ^ (key >> 17) ^ @cast<u64>(tag) * 0x9e3779b97f4a7c15) >> 7) & mask;
+    for (n: usize = 0; n < 16; n++) {
+      k := self.keys.asSlice()[at];
+      if (k == 0 || (k == key && self.lens.asSlice()[at] == tag)) return at;
+      at = (at + 1) & mask;
+    }
+    return ~0usize;
+  }
+
+  fn find(self: &Self, s: str, kind: u32) -> usize {
+    if (self.keys.len() == 0 || s.len >= 65535) return ~0usize;
+    at := self.slot(s, kind);
+    if (at == ~0usize || self.keys.asSlice()[at] == 0) return ~0usize;
+    return @cast<usize>(self.at.asSlice()[at]);
+  }
+
+  fn word(self: &Self, i: usize) -> usize { return @cast<usize>(self.data.asSlice()[i]); }
+
+  fn add(self: &mut Self, s: str, kind: u32, words: &[u16]) {
+    if (self.keys.len() == 0 || s.len >= 65535 || self.used + words.len > self.data.len()) return;
+    if (self.filled * 4 >= self.keys.len() * 3) return;
+    at := self.slot(s, kind);
+    if (at == ~0usize || self.keys.asSlice()[at] != 0) return;
+    self.keys.asMutSlice()[at] = unsafe { @cast<u64>(@cast<usize>(s.ptr)) };
+    self.lens.asMutSlice()[at] = @cast<u32>(s.len) | (kind << 30);
+    self.at.asMutSlice()[at] = @cast<u32>(self.used);
+    d := self.data.asMutSlice();
+    for (i: usize = 0; i < words.len; i++) d[self.used + i] = words[i];
+    self.used += words.len;
+    self.filled++;
+  }
+}
+
+fn memoKey(args: str, node: usize) -> u64 {
+  h: u64 = 0xcbf29ce484222325;
+  for (i: usize = 0; i < args.len; i++) h = (h ^ @cast<u64>(args[i])) * 0x100000001b3;
+  h ^= @cast<u64>(node) * 0x9e3779b97f4a7c15;
+  return h == 0 ? 1 : h;
+}
+
+// Pseudo-classes an argument may hold without recording a trace: they
+// test only the candidate itself.
+fn quiet(name: str) -> bool {
+  return eq(name, "focus") || eq(name, "focus-visible") || eq(name, "disabled") || eq(name, "enabled") ||
+    eq(name, "checked") || eq(name, "indeterminate") || eq(name, "required") || eq(name, "optional") ||
+    eq(name, "valid") || eq(name, "invalid") || eq(name, "user-valid") || eq(name, "user-invalid") ||
+    eq(name, "read-only") || eq(name, "read-write") || eq(name, "placeholder-shown") || eq(name, "open") ||
+    eq(name, "popover-open") || eq(name, "default") || eq(name, "defined") || eq(name, "link") ||
+    eq(name, "any-link") || eq(name, "visited") || eq(name, "target") || eq(name, "modal") ||
+    eq(name, "autofill") || eq(name, "in-range") || eq(name, "out-of-range") || eq(name, "blank");
+}
+
+// 0: not memoized; 1: for one pass; 2: durable (nothing inside a
+// functional pseudo-class reaches past the candidate).
+fn memoKind(args: str) -> u8 {
+  kind: u8 = 2;
+  depth: usize = 0;
+  i: usize = 0;
+  while (i < args.len) {
+    c := args[i];
+    if (c == '\\') { i += 2; continue; }
+    if (c == '"' || c == '\'') {
+      i++;
+      while (i < args.len && args[i] != c) i += args[i] == '\\' ? 2 : 1;
+      i++;
+      continue;
+    }
+    if (c == '[') {
+      while (i < args.len && args[i] != ']') {
+        if (args[i] == '"' || args[i] == '\'') {
+          q := args[i];
+          i++;
+          while (i < args.len && args[i] != q) i += args[i] == '\\' ? 2 : 1;
+        }
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (c == '(') depth++;
+    if (c == ')' && depth > 0) depth--;
+    if (depth > 0 && (c == '>' || c == '+' || c == '~')) kind = 1;
+    if (depth > 0 && scan.space(c)) {
+      before := i;
+      while (before > 0 && scan.space(args[before - 1])) before--;
+      after := i;
+      while (after < args.len && scan.space(args[after])) after++;
+      if (!(before > 0 && (args[before - 1] == ',' || args[before - 1] == '(')) &&
+        !(after < args.len && (args[after] == ',' || args[after] == ')'))) kind = 1;
+    }
+    if (c == ':') {
+      end := i + 1;
+      while (end < args.len && args[end] != '(' && args[end] != ')' && args[end] != ',' && args[end] != ':' &&
+        args[end] != '[' && args[end] != '.' && args[end] != '#' && !scan.space(args[end])) end++;
+      name := args[i + 1..end];
+      functional := end < args.len && args[end] == '(';
+      if (functional ? !(eq(name, "is") || eq(name, "where") || eq(name, "not")) : !quiet(name)) return 0;
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return kind;
+}
+
 struct Work<'a> {
   generatedState: bool,
   shadowHost: usize,
@@ -82,6 +386,23 @@ struct Work<'a> {
   plain: bool,
   complexRelative: bool,
   relative: &'a mut [Element],
+  hasMemo: *HasMemo,
+  // The compound around the next functional pseudo-class already failed:
+  // :has() then only checks syntax and specificity.
+  settled: bool,
+  // The caller already matched this selector list once without errors,
+  // so a failed compound need not check the rest of its syntax. Nonzero
+  // needSpec means an enclosing :is(), :not() or first row still needs
+  // the specificity of failing compounds.
+  prevalidated: bool,
+  needSpec: usize,
+  shapes: *SelectorShapes,
+}
+
+// A failing compound can stop at once: its syntax was checked before and
+// nothing above needs its specificity.
+fn quick(work: &Work) -> bool {
+  return work.prevalidated && work.needSpec == 0;
 }
 
 // Complex arguments of a relative selector see the full ancestor path.
@@ -127,14 +448,169 @@ fn invalid() -> Outcome {
 fn compound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
 fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
 fn simpleCompound(s: str, el: &Element) -> Outcome;
-fn has(args: str, el: &Element, depth: usize, budget: &mut Work) -> Outcome;
+fn has(args: str, el: &Element, depth: usize, budget: &mut Work, known: u8) -> Outcome;
 fn compoundEnd(s: str, start: usize) -> usize;
 fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
+fn branches(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome;
+
+// Arms of a selector list from the shape table: the count, then per arm
+// its start, content end, end and 1 when it holds a combinator.
+fn listShape(s: str, budget: &Work) -> usize {
+  if (budget.shapes == nullptr) return ~0usize;
+  found := unsafe { (*budget.shapes).find(s, SHAPE_LIST) };
+  if (found != ~0usize) return found;
+  words: [193]u16 = {};
+  n: usize = 0;
+  i: usize = 0;
+  while (i <= s.len) {
+    if (n == 48) return ~0usize;
+    start := scan.skip(s, i);
+    item := scan.selectorSegment(s, start, ',');
+    if (!item.valid) return ~0usize;
+    arm := s[start..item.contentEnd];
+    words[1 + n * 4] = @cast<u16>(start);
+    words[2 + n * 4] = @cast<u16>(item.contentEnd);
+    words[3 + n * 4] = @cast<u16>(item.end);
+    words[4 + n * 4] = compoundEnd(arm, 0) < arm.len ? 1 : 0;
+    n++;
+    if (item.end == s.len) break;
+    i = item.end + 1;
+  }
+  words[0] = @cast<u16>(n);
+  unsafe { (*budget.shapes).add(s, SHAPE_LIST, words[..1 + n * 4]); }
+  return unsafe { (*budget.shapes).find(s, SHAPE_LIST) };
+}
+
+fn shapeWord(budget: &Work, at: usize) -> usize {
+  return unsafe { (*budget.shapes).word(at) };
+}
+
+fn simpleEscape(c: u8) -> bool {
+  hexDigit := scan.digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  return !hexDigit && c != 0 && c != 10 && c != 12 && c != 13 && c < 0x80;
+}
+
+// An escaped class name whose escapes each stand for one ASCII character,
+// looked up in the class index without decoding it into a buffer.
+// Returns the end of the name, or start when it needs full decoding.
+fn escapedName(s: str, start: usize, hash: &mut u64, count: &mut usize) -> usize {
+  h: u64 = 0xcbf29ce484222325;
+  n: usize = 0;
+  i := start;
+  while (i < s.len) {
+    end := scan.nameEnd(s, i);
+    for (k := i; k < end; k++) h = (h ^ @cast<u64>(s[k])) * 0x100000001b3;
+    n += end - i;
+    i = end;
+    if (i == s.len || s[i] != '\\') break;
+    if (i + 1 == s.len || !simpleEscape(s[i + 1])) return start;
+    h = (h ^ @cast<u64>(s[i + 1])) * 0x100000001b3;
+    n++;
+    i += 2;
+  }
+  *hash = h;
+  *count = n;
+  return i;
+}
+
+fn escapedClass(s: str, start: usize, el: &Element, found: &mut bool, budget: &Work) -> usize {
+  h: u64 = 0;
+  n: usize = 0;
+  i := start;
+  // The shape table remembers each name by its address, from the '.'
+  // (kind 3 keys start after '[', so they never collide).
+  shapes := budget.shapes != nullptr && start > 0 && s.len - start < 65000;
+  at := shapes ? unsafe { (*budget.shapes).find(s[start - 1..], 3) } : ~0usize;
+  if (at != ~0usize) {
+    i = start + shapeWord(budget, at);
+    n = shapeWord(budget, at + 1);
+    h = (@cast<u64>(shapeWord(budget, at + 2)) << 48) | (@cast<u64>(shapeWord(budget, at + 3)) << 32);
+  } else {
+    i = escapedName(s, start, &mut h, &mut n);
+    if (shapes && i - start < 65535 && n < 65535) {
+      words: [4]u16 = { @cast<u16>(i - start), @cast<u16>(n), @cast<u16>(h >> 48), @cast<u16>((h >> 32) & 0xffff) };
+      unsafe { (*budget.shapes).add(s[start - 1..], 3, words[..]); }
+    }
+  }
+  if (i == start) return start;
+  want := h >> 32;
+  *found = false;
+  for (j: usize = 0; j < el.classKeys.len; j++) {
+    k := el.classKeys[j];
+    if ((k >> 32) != want || @cast<usize>(k & 4095) != n) continue;
+    at := @cast<usize>((k >> 12) & 0xfffff);
+    if (at + n > el.classes.len) continue;
+    // Compare the selector text, undoing escapes, with the class.
+    p := start;
+    q := at;
+    same := true;
+    while (p < i && same) {
+      if (s[p] == '\\') p++;
+      same = s[p] == el.classes[q];
+      p++;
+      q++;
+    }
+    if (same) {
+      *found = true;
+      break;
+    }
+  }
+  return i;
+}
+
+
+// The balanced group after an attribute or functional opener at i.
+fn segmentAt(s: str, i: usize, close: u8, budget: &Work) -> scan.Segment {
+  if (budget.shapes == nullptr || i > s.len) return scan.selectorSegment(s, i, close);
+  rest := s[i..];
+  kind: u32 = close == ']' ? 3 : 0;
+  found := unsafe { (*budget.shapes).find(rest, kind) };
+  if (found != ~0usize) {
+    out: scan.Segment = { .valid = shapeWord(budget, found) != 0, .hasBlock = shapeWord(budget, found + 1) != 0,
+      .contentEnd = i + shapeWord(budget, found + 2), .end = i + shapeWord(budget, found + 3) };
+    return out;
+  }
+  part := scan.selectorSegment(s, i, close);
+  words: [4]u16 = { part.valid ? 1 : 0, part.hasBlock ? 1 : 0, @cast<u16>(part.contentEnd - i), @cast<u16>(part.end - i) };
+  unsafe { (*budget.shapes).add(rest, kind, words[..]); }
+  return part;
+}
 
 // :where and :is discard invalid branches. The greatest valid specificity
 // counts in :is, :not and :nth-child even when a different branch matched.
 fn alternatives(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome {
+  budget.needSpec++;
+  out := branches(s, el, root, depth, forgiving, logical, budget);
+  budget.needSpec--;
+  return out;
+}
+
+fn branches(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome {
   out: Outcome = { .valid = true };
+  shape := listShape(s, budget);
+  if (shape != ~0usize) {
+    arms := shapeWord(budget, shape);
+    for (a: usize = 0; a < arms; a++) {
+      at := shape + 1 + a * 4;
+      branch := s[shapeWord(budget, at)..shapeWord(budget, at + 1)];
+      sub: Outcome = {};
+      if ((!budget.insideHas || budget.hideTrace || budget.relative.len != 0) && shapeWord(budget, at + 3) != 0) {
+        if (budget.compoundOnly) {
+          if (!forgiving) return invalid();
+          continue;
+        }
+        saved := budget.row;
+        if (budget.insideHas) budget.complexRelative = true;
+        sub = complex(branch, saved, el, depth + 1, logical, budget);
+        budget.row = saved;
+      } else sub = compound(branch, el, root, depth + 1, logical, budget);
+      if (!sub.valid && !forgiving) return invalid();
+      if (sub.matched) out.matched = true;
+      if (sub.hostEligible) out.hostEligible = true;
+      retainMax(&mut out.specificity, sub.specificity);
+    }
+    return out;
+  }
   i: usize = 0;
   while (i <= s.len) {
     start := scan.skip(s, i);
@@ -302,7 +778,19 @@ fn functional(name: str, args: str, el: &Element, root: bool, depth: usize, budg
     restricted := budget.compoundOnly;
     budget.compoundOnly = false;
     budget.insideHas = true;
-    sub := has(args, el, depth, budget);
+    settled := budget.settled;
+    budget.settled = false;
+    kind := settled || budget.hasMemo == nullptr ? 0u8 : memoKind(args);
+    memoized := !settled && budget.hasMemo != nullptr && el.node != 0 && budget.shadowHost == 0 && budget.relative.len == 0 &&
+      budget.namespaces.len == 0 && kind != 0;
+    key: u64 = 0;
+    known: u8 = settled ? 1 : 0;
+    if (memoized) {
+      key = memoKey(args, el.node);
+      unsafe { known = (*budget.hasMemo).find(key); }
+    }
+    sub := has(args, el, depth, budget, known);
+    if (memoized && known == 0 && sub.valid && budget.remaining != 0) unsafe { (*budget.hasMemo).keep(key, sub.matched, el.node, kind == 2); }
     budget.compoundOnly = restricted;
     budget.insideHas = false;
     return sub;
@@ -356,9 +844,13 @@ fn compound(s: str, el: &Element, root: bool, depth: usize, logical: bool, budge
   budget.plain = true;
   plain := testCompound(s, el, root, depth, logical, budget);
   budget.plain = false;
-  budget.hideTrace = !plain.matched;
+  if (!plain.matched && quick(budget)) return plain;
+  // A nested compound (inside :is() or :where()) must not reveal the
+  // trace that an enclosing unmatched compound hides.
+  hidden := budget.hideTrace;
+  budget.hideTrace = hidden || !plain.matched;
   result := testCompound(s, el, root, depth, logical, budget);
-  budget.hideTrace = false;
+  budget.hideTrace = hidden;
   return result;
 }
 
@@ -423,6 +915,7 @@ fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, b
   eligible := featureless && i == 0;
   positive := false;
   while (i < s.len) {
+    if (!out.matched && quick(budget)) return out;
     marker := s[i];
     if (marker != ':') {
       if (budget.generatedState) return invalid();
@@ -430,7 +923,7 @@ fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, b
     }
     i++;
     if (marker == '[') {
-      part := scan.selectorSegment(s, i, ']');
+      part := segmentAt(s, i, ']', budget);
       if (!part.valid) return invalid();
       match attributes.matchesBound(s[i..part.contentEnd], el.attributes, el.id, el.classes, budget.namespaces) {
         .Some(found) => { if (!found) out.matched = false; },
@@ -464,6 +957,24 @@ fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, b
       }
       return out;
     }
+    if (marker == '.' && end < s.len && s[end] == '\\' && el.classKeys.len != 0) {
+      if (scan.digit(s[i])) return invalid();
+      found := false;
+      done := escapedClass(s, i, el, &mut found, budget);
+      if (done == i) {
+        small: [128]u8 = {};
+        if let .Some(result) = escapes.decodeName(s, i, small[..]) {
+          found = hasClass(el, small[..result.len]);
+          done = result.end;
+        }
+      }
+      if (done != i) {
+        if (!found) out.matched = false;
+        out.specificity.classes++;
+        i = done;
+        continue;
+      }
+    }
     if ((marker == '#' || marker == '.') && end < s.len && s[end] == '\\') {
       found := false;
       end = escapes.matchName(s, i, marker == '#' ? el.id : el.classes, marker == '.', &mut found);
@@ -482,18 +993,26 @@ fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, b
       if (!text.eq(name, el.id)) out.matched = false;
     } else if (marker == '.') {
       out.specificity.classes++;
-      if (!contains(el.classes, name, false)) out.matched = false;
+      if (!hasClass(el, name)) out.matched = false;
     } else if (marker == ':') {
       if (budget.generatedState && stateMask(name) == 0 &&
           !eq(name, "not") && !eq(name, "is") && !eq(name, "where")) return invalid();
       if (i < s.len && s[i] == '(') {
-        part := scan.selectorSegment(s, i + 1, ')');
+        part := segmentAt(s, i + 1, ')', budget);
         if (!part.valid) return invalid();
         if (budget.plain) {
           i = part.end + 1;
           continue;
         }
+        budget.settled = !out.matched;
+        // The compound already failed on a condition evaluated (and
+        // observed) before this one: what this argument reads cannot
+        // change the result until that condition does.
+        quiet := budget.hideTrace;
+        if (!out.matched) budget.hideTrace = true;
         sub := functional(name, s[i + 1..part.contentEnd], el, root, depth, budget);
+        budget.hideTrace = quiet;
+        budget.settled = false;
         if (!sub.valid) return invalid();
         if (eligible && !eq(name, "has")) {
           if (sub.hostEligible) positive = true;
@@ -661,8 +1180,8 @@ fn matchExtended(branch: &Branch, el: &Element, depth: usize, budget: &mut Work)
   return matched;
 }
 
-fn has(args: str, el: &Element, depth: usize, budget: &mut Work) -> Outcome {
-  out: Outcome = { .valid = true };
+fn has(args: str, el: &Element, depth: usize, budget: &mut Work, known: u8) -> Outcome {
+  out: Outcome = { .valid = true, .matched = known == 2 };
   dummy: Element = {};
   i: usize = 0;
   while (i <= args.len) {
@@ -703,7 +1222,7 @@ fn has(args: str, el: &Element, depth: usize, budget: &mut Work) -> Outcome {
     }
     retainMax(&mut out.specificity, spec);
     budget.hideTrace = hidden;
-    if (!out.matched) {
+    if (!out.matched && known == 0) {
       if (budget.complexRelative) out.matched = matchExtended(&branch, el, depth, budget);
       else out.matched = relativeMatch(&branch, 0, el, depth, 0, 0, budget);
     }
@@ -715,12 +1234,49 @@ fn has(args: str, el: &Element, depth: usize, budget: &mut Work) -> Outcome {
 // Each column holds a prefix match from a previous element. Child steps
 // expire after one level. Adjacent steps expire after one sibling. Earlier
 // siblings can advance only horizontal steps, never affect descendants.
-fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+// A complex selector's compounds from the shape table: the end of the
+// first compound, then the count, sideways and per compound its start,
+// length and combinator.
+fn branchShape(s: str, budget: &Work) -> usize {
+  if (budget.shapes == nullptr) return ~0usize;
+  found := unsafe { (*budget.shapes).find(s, SHAPE_BRANCH) };
+  if (found != ~0usize) return found;
+  words: [99]u16 = {};
   end := compoundEnd(s, 0);
+  words[0] = @cast<u16>(end);
+  n: usize = 1;
+  if (end != s.len) {
+    branch: Branch = {};
+    if (!split(s, &mut branch, false)) return ~0usize;
+    words[1] = @cast<u16>(branch.count);
+    words[2] = branch.sideways ? 1 : 0;
+    base := unsafe { @cast<usize>(s.ptr) };
+    for (k: usize = 0; k < branch.count; k++) {
+      words[3 + k * 3] = @cast<u16>(unsafe { @cast<usize>(branch.pieces[k].ptr) } - base);
+      words[4 + k * 3] = @cast<u16>(branch.pieces[k].len);
+      words[5 + k * 3] = @cast<u16>(branch.step[k]);
+    }
+    n = 3 + branch.count * 3;
+  }
+  unsafe { (*budget.shapes).add(s, SHAPE_BRANCH, words[..n]); }
+  return unsafe { (*budget.shapes).find(s, SHAPE_BRANCH) };
+}
+
+fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+  shape := branchShape(s, budget);
+  end := shape != ~0usize ? shapeWord(budget, shape) : compoundEnd(s, 0);
   budget.row = subject;
   if (end == s.len) return compound(s, subjectEl, subject == 0, depth, logical, budget);
   branch: Branch = {};
-  if (!split(s, &mut branch, false)) return invalid();
+  if (shape != ~0usize) {
+    branch.count = shapeWord(budget, shape + 1);
+    branch.sideways = shapeWord(budget, shape + 2) != 0;
+    for (k: usize = 0; k < branch.count; k++) {
+      at := shapeWord(budget, shape + 3 + k * 3);
+      branch.pieces[k] = s[at..at + shapeWord(budget, shape + 4 + k * 3)];
+      branch.step[k] = @cast<u8>(shapeWord(budget, shape + 5 + k * 3));
+    }
+  } else if (!split(s, &mut branch, false)) return invalid();
   count := branch.count;
   firstRow: usize = 0;
   if (budget.shadowHost != 0) {
@@ -745,6 +1301,7 @@ fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: b
     if (wide) {
       tail := compound(branch.pieces[count - 1], subjectEl, subject == 0, depth, logical, budget);
       if (!tail.valid) return invalid();
+      if (!tail.matched && quick(budget)) return tail;
       if (!tail.matched) {
         dummy: Element = {};
         budget.row = 0;
@@ -762,6 +1319,7 @@ fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: b
   if (!branch.sideways) {
     tail := compound(branch.pieces[count - 1], subjectEl, subject == 0, depth, logical, budget);
     if (!tail.valid) return invalid();
+    if (!tail.matched && quick(budget)) return tail;
     if (!tail.matched) {
       dummy: Element = {};
       budget.row = 0;
@@ -830,7 +1388,9 @@ fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: b
         || (recording(budget) && j != 0 && lateral(branch.step[j]) && (row == subject || j + 1 < count))) {
         hidden := budget.hideTrace;
         if (j + 1 == count && row != subject) budget.hideTrace = true;
+        if (row == firstRow) budget.needSpec++;
         sub := compound(branch.pieces[j], el, row == 0, depth, logical && j + 1 == count, budget);
+        if (row == firstRow) budget.needSpec--;
         if (recording(budget) && sub.matched && j != 0 && lateral(branch.step[j])) note(budget, flags.READS_SIBLINGS);
         budget.hideTrace = hidden;
         if (!sub.valid || (sub.generated && j + 1 != count)) return invalid();
@@ -855,6 +1415,13 @@ pub struct MatchContext<'a> {
   pub maxDepth: usize,
   pub target: PseudoTarget,
   pub states: str,
+  // Optional :has() results shared by the matches of one unchanged tree.
+  pub hasMemo: *HasMemo,
+  // Set only for a selector list that already matched once without an
+  // error: failing compounds then stop early.
+  pub prevalidated: bool,
+  // Optional parsed shapes of this sheet's selector texts.
+  pub shapes: *SelectorShapes,
 }
 
 // Most paths omit sibling lists. Check four zero indices at a time
@@ -879,6 +1446,32 @@ fn runMatch(selectors: str, path: &[Element], budget: &mut Work,
   if (path.len == 0 || !validAncestors(path)) return .Err(.InvalidPath);
   best: Specificity = {};
   any := false;
+  shape := listShape(selectors, budget);
+  if (shape != ~0usize) {
+    arms := shapeWord(budget, shape);
+    for (arm: usize = 0; arm < arms; arm++) {
+      at := shape + 1 + arm * 4;
+      start := shapeWord(budget, at);
+      end := shapeWord(budget, at + 1);
+      if (start == end) return .Err(.InvalidSelector);
+      if (budget.metered) {
+        if (budget.remaining <= 1) return .Err(.MatchLimit);
+        budget.remaining--;
+      }
+      if (arm >= keys.len || keys[arm].mayMatch(filter)) {
+        branch := complex(selectors[start..end], path.len - 1, &path[path.len - 1], 0, false, budget);
+        if (budget.remaining == 0) return .Err(.MatchLimit);
+        if (budget.tooDeep) return .Err(.NestingLimit);
+        if (!branch.valid) return .Err(.InvalidSelector);
+        if (branch.matched && branch.generated == (budget.target != .None)) {
+          any = true;
+          retainMax(&mut best, branch.specificity);
+        }
+      }
+    }
+    if (!any) return .Ok(.None);
+    return .Ok(.Some(best));
+  }
   i: usize = 0;
   arm: usize = 0;
   while (true) {
@@ -940,7 +1533,8 @@ impl<'a> MatchContext<'a> {
     records: [1]MatchTrace = { *trace };
     work: Work = {
       .remaining = limit, .path = path, .shadowHost = self.shadowHost, .target = self.target, .targetStates = self.states,
-      .metered = true, .maxDepth = self.maxDepth, .namespaces = self.namespaces, .trace = records
+      .metered = true, .maxDepth = self.maxDepth, .namespaces = self.namespaces, .trace = records,
+      .hasMemo = self.hasMemo, .prevalidated = self.prevalidated, .shapes = self.shapes
     };
     result := runMatch(selectors, path, &mut work, filter, keys);
     self.remainingSteps = work.remaining == 0 ? 0 : work.remaining - 1;
@@ -991,7 +1585,7 @@ fn simpleCompound(s: str, el: &Element) -> Outcome {
       if (!contains(el.states, name, true)) out.matched = false;
     } else {
       out.specificity.classes++;
-      if (!contains(el.classes, s[i..end], false)) out.matched = false;
+      if (!hasClass(el, s[i..end])) out.matched = false;
     }
     i = end;
   }
@@ -1272,7 +1866,7 @@ impl<'a> Nesting<'a> {
 
 // A sibling never supplies a required ancestor name. An ancestor of a
 // sibling, on the other hand, is an ancestor of the subject as well.
-fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys) {
+fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys, attributes: bool) {
   if (depth > 8 || keys.count == 4) return;
   start := scan.skip(s, 0);
   arm := scan.selectorSegment(s, start, ',');
@@ -1282,11 +1876,8 @@ fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys) {
   for (j := b.count; j > 0 && keys.count < 4; j--) {
     required := j == b.count ? above : !lateral(b.step[j]);
     part := b.pieces[j - 1];
-    // Escapes need decoding before hashing. Omit this compound instead
-    // of rejecting a potentially matching escaped identifier.
-    if let .Some(_) = text.findStr(part, "\\", 0) { continue; }
     at := scan.nameEnd(part, 0);
-    if (at < part.len && part[at] == '|') continue;
+    if (at < part.len && (part[at] == '|' || part[at] == '\\')) continue;
     if (required && at > 0) keys.add(ancestors.key(NameKind.Element, part[..at]));
     if (part[0] == '*') at++;
     while (at < part.len && keys.count < 4) {
@@ -1294,12 +1885,24 @@ fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys) {
       if (marker == '[') {
         attr := scan.segment(part, at, ']', ']', false);
         if (!attr.valid || attr.end == part.len) return;
+        // An attribute's name, when the filter holds attribute names too.
+        if (required && attributes) {
+          from := scan.skip(part, at);
+          to := scan.nameEnd(part, from);
+          next := scan.skip(part, to);
+          plain := to > from && next <= attr.contentEnd && (next == attr.contentEnd || part[next] == '=' ||
+            ((part[next] == '~' || part[next] == '|' || part[next] == '^' || part[next] == '$' || part[next] == '*') &&
+             next + 1 < attr.contentEnd && part[next + 1] == '='));
+          if (plain) keys.add(ancestors.key(NameKind.Attribute, part[from..to]));
+        }
         at = attr.end + 1;
         continue;
       }
-      end := scan.nameEnd(part, at);
-      if (end == at) break;
-      name := part[at..end];
+      // Class and id names hash decoded, as elements spell them.
+      bytes: [256]u8 = {};
+      decoded := match escapes.decodeName(part, at, bytes[..]) { .Some(v) => v, .None => { return; } };
+      end := decoded.end;
+      name := @cast<str>(bytes[..decoded.len]);
       at = end;
       if (required && marker == '.') keys.add(ancestors.key(NameKind.Class, name));
       if (required && marker == '#') keys.add(ancestors.key(NameKind.Id, name));
@@ -1307,7 +1910,7 @@ fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys) {
         args := scan.segment(part, at + 1, ')', ')', false);
         if (!args.valid || args.end == part.len) return;
         if (eq(name, "is") || eq(name, "where")) {
-          requiredNames(part[at + 1..args.contentEnd], required, depth + 1, keys);
+          requiredNames(part[at + 1..args.contentEnd], required, depth + 1, keys, attributes);
         }
         at = args.end + 1;
       }
@@ -1317,22 +1920,40 @@ fn requiredNames(s: str, above: bool, depth: usize, keys: &mut AncestorKeys) {
 
 pub fn ancestorKeys(selector: str) -> AncestorKeys {
   keys := AncestorKeys.none();
-  requiredNames(selector, false, 0, &mut keys);
+  requiredNames(selector, false, 0, &mut keys, false);
+  return keys;
+}
+
+// Also requires attribute names, for a filter that holds each
+// ancestor's attribute names (class and id included when present).
+pub fn ancestorKeysWithAttributes(selector: str) -> AncestorKeys {
+  keys := AncestorKeys.none();
+  requiredNames(selector, false, 0, &mut keys, true);
   return keys;
 }
 
 // Collect a separate set per alternative into caller storage. None means
 // malformed grouping or insufficient space. Discard any partial results.
-pub fn collectArmAncestors(selector: str, out: &mut [AncestorKeys]) -> Option<usize> {
+fn collectArms(selector: str, out: &mut [AncestorKeys], attributes: bool) -> Option<usize> {
   pos: usize = 0;
   count: usize = 0;
   while (true) {
     start := scan.skip(selector, pos);
     arm := scan.segment(selector, start, ',', ',', false);
     if (!arm.valid || start >= arm.contentEnd || count == out.len) return .None;
-    out[count++] = ancestorKeys(selector[start..arm.contentEnd]);
+    keys := AncestorKeys.none();
+    requiredNames(selector[start..arm.contentEnd], false, 0, &mut keys, attributes);
+    out[count++] = keys;
     if (arm.end == selector.len) break;
     pos = arm.end + 1;
   }
   return .Some(count);
+}
+
+pub fn collectArmAncestors(selector: str, out: &mut [AncestorKeys]) -> Option<usize> {
+  return collectArms(selector, out, false);
+}
+
+pub fn collectArmFilterKeys(selector: str, out: &mut [AncestorKeys]) -> Option<usize> {
+  return collectArms(selector, out, true);
 }

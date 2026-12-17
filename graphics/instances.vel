@@ -2,10 +2,11 @@
 // alignment. One bulk copy per record, one queue write per occupied stream.
 import graphics
 import graphics.ui_scene as uiScene
+import graphics.atlas
 import std.mem { AllocRef }
 import std.mem.layout { AllocError }
 import std.collections.vec { Vec }
-import std.num { f32FromBits, f32IsFinite }
+import std.num { f32FromBits, f32IsFinite, f32ToBits }
 import std.math.single as math
 
 pub const SHADOW: usize = 0;
@@ -19,11 +20,47 @@ pub const ALPHA: usize = 7;
 pub const RAMPS: usize = 8;
 pub const PLACEMENT: usize = 9;
 pub const TRANSFORM: usize = 10;
+const AHEAD: usize = 4;
 const STRIDES: [11]usize = {52,56,8,24,28,40,32,1,1,16,32};
 
 // Comparisons rather than math.min and math.max, which a wasm guest would import from libm.
 fn hi(a: f32, b: f32) -> f32 { return a > b ? a : b; }
 fn lo(a: f32, b: f32) -> f32 { return a < b ? a : b; }
+// Local copies of Radii.fitted and Radii.spread, which the packing loop would otherwise call
+// across modules for every shadow and quad. They compute the same values the same way.
+fn fit(r0: graphics.Radii, width: f32, height: f32) -> graphics.Radii {
+  r := r0;
+  for (i: usize = 0; i < 4; i++) {
+    if (!(r.x[i] > 0 && r.y[i] > 0)) { r.x[i] = 0; r.y[i] = 0; }
+  }
+  w := hi(r.x[0] + r.x[1], r.x[2] + r.x[3]);
+  h := hi(r.y[0] + r.y[3], r.y[1] + r.y[2]);
+  scale: f32 = 1;
+  if (w > width && w > 0) scale = hi(0, width / w);
+  if (h > height && h > 0) scale = lo(scale, hi(0, height / h));
+  if (scale != 1) {
+    for (i: usize = 0; i < 4; i++) { r.x[i] *= scale; r.y[i] *= scale; }
+  }
+  return r;
+}
+fn spreadOne(r: f32, d: f32) -> f32 {
+  if (r <= 0) return 0;
+  if (r >= d) return hi(0, r + d);
+  t := r / d - 1;
+  return r + d * (1 + t * t * t);
+}
+fn spread(r: graphics.Radii, d: f32) -> graphics.Radii {
+  out: graphics.Radii = {};
+  for (i: usize = 0; i < 4; i++) {
+    out.x[i] = spreadOne(r.x[i], d);
+    out.y[i] = spreadOne(r.y[i], d);
+  }
+  return out;
+}
+fn grown(b: graphics.Bounds, d: f32) -> graphics.Bounds {
+  r: graphics.Bounds = { b.xMin - d, b.yMin - d, b.xMax + d, b.yMax + d };
+  return r;
+}
 pub fn bounds(d: &mut [f32], i: usize, b: graphics.Bounds) {
   d[i] = b.xMin; d[i+1] = b.yMin; d[i+2] = b.xMax; d[i+3] = b.yMax;
 }
@@ -61,16 +98,177 @@ pub fn scrollOf(scene: &graphics.Scene, newer: &[uiScene.ScrollPosition], node: 
 }
 owned struct Stream { data: Vec<f32> }
 
+// Rows (x, y, w) of the inverse of a transformed layer's map, perspective included. False when
+// the map has no inverse.
+pub fn inverseRows(info: &graphics.LayerInfo, rows: &mut [9]f64) -> bool {
+  v: [9]f64 = {};
+  if (info.projective) {
+    for (i: usize = 0; i < 9; i++) v[i] = @cast<f64>(info.matrix.v[i]);
+  } else {
+    t := info.transform;
+    v[0] = t.xx; v[1] = t.yx; v[3] = t.xy; v[4] = t.yy; v[6] = t.dx; v[7] = t.dy; v[8] = 1;
+  }
+  c0 := v[4]*v[8]-v[7]*v[5];
+  c1 := v[7]*v[2]-v[1]*v[8];
+  c2 := v[1]*v[5]-v[4]*v[2];
+  det := v[0]*c0+v[3]*c1+v[6]*c2;
+  if (!(det > 1e-300 || det < -1e-300)) return false;
+  // Column major inverse m, written as rows (m0 m3 m6), (m1 m4 m7), (m2 m5 m8).
+  rows[0] = c0/det; rows[1] = (v[6]*v[5]-v[3]*v[8])/det; rows[2] = (v[3]*v[7]-v[6]*v[4])/det;
+  rows[3] = c1/det; rows[4] = (v[0]*v[8]-v[6]*v[2])/det; rows[5] = (v[6]*v[1]-v[0]*v[7])/det;
+  rows[6] = c2/det; rows[7] = (v[3]*v[2]-v[0]*v[5])/det; rows[8] = (v[0]*v[4]-v[3]*v[1])/det;
+  return true;
+}
+// Writes `rows` (from `inverseRows`) at `d[at..at+12]`, one row of four words each, for a layer
+// moved with its content by (dx, dy): the inverse applies to `p - d` and adds `d` back after the
+// divide.
+pub fn mapping(d: &mut [f32], at: usize, rows: &[9]f64, dx: f64, dy: f64) {
+  m: [9]f64 = {};
+  for (i: usize = 0; i < 9; i++) m[i] = rows[i];
+  for (k: usize = 0; k < 3; k++) {
+    m[k] += dx*m[6+k];
+    m[3+k] += dy*m[6+k];
+  }
+  for (r: usize = 0; r < 3; r++) {
+    a := m[r*3];
+    b := m[r*3+1];
+    d[at+r*4] = @cast<f32>(a);
+    d[at+r*4+1] = @cast<f32>(b);
+    d[at+r*4+2] = @cast<f32>(m[r*3+2]-a*dx-b*dy);
+  }
+}
+fn paint(bg: &graphics.Background, b: graphics.Bounds, d: &mut [f32], ramp: u32) {
+  color(d,4,bg.first);
+  if (bg.shape == graphics.GradientShape.Solid) return;
+  d[0] = f32FromBits(1);
+  color(d,8,bg.last);
+  if (bg.stops.length > 0) {
+    d[0] = f32FromBits(3);
+    d[1] = f32FromBits(ramp);
+    d[4] = @cast<f32>(bg.stops.length);
+    d[5] = bg.repeating ? 1 : 0;
+    d[6] = 0;
+    d[7] = 0;
+  }
+  d[16] = 1;
+  d[18] = 1;
+  if (bg.shape == graphics.GradientShape.Linear) {
+    a := bg.angle * 0.017453292519943295;
+    d[12] = (b.xMin+b.xMax)*0.5;
+    d[13] = (b.yMin+b.yMax)*0.5;
+    d[14] = math.sin(a);
+    d[15] = -math.cos(a);
+    d[16] = (math.abs(d[14])*b.width()+math.abs(d[15])*b.height())*0.5;
+  } else {
+    d[12] = b.xMin+bg.centerX*b.width();
+    d[13] = b.yMin+bg.centerY*b.height();
+    if (bg.shape == graphics.GradientShape.Radial) {
+      d[3] = f32FromBits(1);
+      d[14] = 1/(bg.radiusX*b.width());
+      d[15] = 1/(bg.radiusY*b.height());
+    } else {
+      d[3] = f32FromBits(2);
+      d[14] = bg.angle/360;
+    }
+  }
+}
+// One record of each drawn kind but PATH and IMAGE, written into `d`, which is zeroed and
+// STRIDES[kind] long. They read the scene's per-kind lists (Scene.quads and the like) when it
+// keeps them, and a view made from the Primitive otherwise, so both give the same words.
+// `ramp` is the RAMPS index of a gradient quad's first stop.
+fn quadRecord(b: graphics.Bounds, mask: &graphics.ContentMask, corners: &graphics.Radii, i: &graphics.Insets, border: u32,
+    bg: &graphics.Background, dashed: bool, d: &mut [f32], pl: f32, tf: f32, ramp: u32) {
+  bounds(d,0,b);
+  bounds(d,4,mask.bounds);
+  radii(d,8,fit(*corners,b.xMax - b.xMin,b.yMax - b.yMin));
+  d[16] = i.top; d[17] = i.right; d[18] = i.bottom; d[19] = i.left;
+  color(d,20,border);
+  paint(bg,b,d[24..44],ramp);
+  if (dashed) d[26] = f32FromBits(1);
+  radii(d,44,mask.radii);
+  d[52] = pl;
+  d[43] = tf;
+}
+fn shadowWords(b: graphics.Bounds, mask: &graphics.ContentMask, corners: &graphics.Radii, c: u32, blur: f32, dx: f32, dy: f32,
+    spreadBy: f32, inset: bool, cutout: bool, d: &mut [f32], pl: f32, tf: f32) {
+  r := fit(*corners,b.xMax - b.xMin,b.yMax - b.yMin);
+  grow := inset ? -spreadBy : spreadBy;
+  // Primitive.shadowShape and paintBounds, here.
+  moved: graphics.Bounds = { b.xMin + dx, b.yMin + dy, b.xMax + dx, b.yMax + dy };
+  shape := grown(moved,grow);
+  bounds(d,0,shape);
+  bounds(d,4,mask.bounds);
+  radii(d,8,fit(spread(r,grow),shape.xMax - shape.xMin,shape.yMax - shape.yMin));
+  color(d,16,c);
+  bounds(d,20,b);
+  radii(d,24,r);
+  bounds(d,32,inset ? b : grown(shape,hi(0,blur)*1.5));
+  d[36] = blur*0.5;
+  d[37] = inset ? 1 : 0;
+  d[38] = tf;
+  d[39] = cutout ? 1 : 0;
+  radii(d,40,mask.radii);
+  d[48] = pl;
+}
+fn shadowRecord(s: &uiScene.Shadow, d: &mut [f32], pl: f32, tf: f32) {
+  shadowWords(s.bounds,&s.mask,&s.cornerRadii,s.color,s.blurRadius,s.offset.x,s.offset.y,s.spread,s.inset,s.cutout,d,pl,tf);
+}
+fn underlineRecord(b: graphics.Bounds, mask: &graphics.ContentMask, c: u32, thickness: f32, wavy: bool, d: &mut [f32], pl: f32, tf: f32) {
+  bounds(d,0,b);
+  bounds(d,4,mask.bounds);
+  color(d,8,c);
+  d[12] = thickness;
+  d[13] = wavy ? 1 : 0;
+  d[14] = tf;
+  d[15] = pl;
+  radii(d,16,mask.radii);
+}
+fn glyphRecord(b: graphics.Bounds, mask: &graphics.ContentMask, t: &atlas.PixelRect, c: u32, d: &mut [f32], pl: f32, tf: f32) {
+  bounds(d,0,b);
+  bounds(d,4,mask.bounds);
+  color(d,8,c);
+  tile(d,12,*t);
+  radii(d,16,mask.radii);
+  d[24] = tf;
+  d[25] = pl;
+}
+fn imageRecord(p: &graphics.Primitive, d: &mut [f32], pl: f32, tf: f32) {
+  b := p.bounds;
+  bounds(d,0,b);
+  bounds(d,4,p.mask.bounds);
+  // The sprite draws only inside its clip bounds when clipped, rounded there.
+  shape := p.clipped ? p.clipBounds : b;
+  tile(d,8,p.tile.bounds);
+  bounds(d,12,shape);
+  radii(d,16,p.clipped ? fit(p.cornerRadii,shape.xMax - shape.xMin,shape.yMax - shape.yMin) : fit(p.cornerRadii,b.xMax - b.xMin,b.yMax - b.yMin));
+  d[24] = p.opacity;
+  d[25] = (p.nearest ? 2 : 0)+(p.grayscale ? 1 : 0);
+  d[26] = @cast<f32>(p.quarterTurns & 3);
+  d[27] = tf;
+  radii(d,28,p.mask.radii);
+  d[36] = pl;
+}
+fn fill(p: &graphics.Primitive, kind: usize, d: &mut [f32], pl: f32, tf: f32, ramp: u32) {
+  if (kind == QUAD) quadRecord(p.bounds,&p.mask,&p.cornerRadii,&p.borderWidths,p.borderColor,&p.background,p.dashed,d,pl,tf,ramp);
+  else if (kind == SHADOW) {
+    shadowWords(p.bounds,&p.mask,&p.cornerRadii,p.background.first,p.blurRadius,p.offsetX,p.offsetY,p.spread,p.inset,p.cutout,d,pl,tf);
+  }
+  else if (kind == UNDERLINE) underlineRecord(p.bounds,&p.mask,p.background.first,p.thickness,p.wavy,d,pl,tf);
+  else if (kind == GLYPH) glyphRecord(p.bounds,&p.mask,&p.tile.bounds,p.background.first,d,pl,tf);
+  else imageRecord(p,d,pl,tf);
+}
 pub owned struct Instances {
   streams: Vec<Stream>,
   pub commands: Vec<Command>,
   pub layers: Vec<Span>,
+  // What the packing loop read ahead (see packWith), kept so the reads stay.
+  ahead: u32,
 }
 impl Instances {
   pub fn make(a: AllocRef) -> Result<Self,AllocError> {
     streams := Vec<Stream>.new(a);
     for (i: usize = 0; i < 11; i++) try streams.push({ .data = Vec<f32>.new(a) });
-    result: Self = { streams,Vec<Command>.new(a),Vec<Span>.new(a) };
+    result: Self = { streams,Vec<Command>.new(a),Vec<Span>.new(a),0 };
     return .Ok(result);
   }
   pub fn words(self: &Self,i: usize) -> &[f32] { return self.streams.asSlice()[i].data.asSlice(); }
@@ -79,49 +277,18 @@ impl Instances {
   fn append(self: &mut Self, i: usize, values: &[f32]) -> Result<bool,AllocError> {
     return self.streams.asMutSlice()[i].data.pushSlice(values);
   }
-  fn paint(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, d: &mut [f32]) -> Result<bool,AllocError> {
-    bg := p.background;
-    color(d,4,bg.first);
-    if (bg.shape == graphics.GradientShape.Solid) return .Ok(true);
-    b := p.bounds;
-    d[0] = f32FromBits(1);
-    color(d,8,bg.last);
-    if (bg.stops.length > 0) {
-      stops := scene.stopsOf(bg.stops);
-      d[0] = f32FromBits(3);
-      d[1] = f32FromBits(@cast<u32>(self.length(RAMPS)));
-      d[4] = @cast<f32>(stops.len);
-      d[5] = bg.repeating ? 1 : 0;
-      d[6] = 0;
-      d[7] = 0;
-      for (i: usize = 0; i < stops.len; i++) {
-        stop: [5]f32 = {stops[i].offset};
-        color(stop,1,stops[i].color);
-        try self.append(RAMPS,stop);
-      }
+  // Append the color stops of `p`'s gradient to RAMPS and return the index of the first, which
+  // `paint` records. Done before the record itself is reserved in its stream.
+  fn ramps(self: &mut Self, scene: &graphics.Scene, bg: &graphics.Background) -> Result<u32,AllocError> {
+    first := @cast<u32>(self.length(RAMPS));
+    if (bg.shape == graphics.GradientShape.Solid || bg.stops.length == 0) return .Ok(first);
+    stops := scene.stopsOf(bg.stops);
+    for (i: usize = 0; i < stops.len; i++) {
+      stop: [5]f32 = {stops[i].offset};
+      color(stop,1,stops[i].color);
+      try self.append(RAMPS,stop);
     }
-    d[16] = 1;
-    d[18] = 1;
-    if (bg.shape == graphics.GradientShape.Linear) {
-      a := bg.angle * 0.017453292519943295;
-      d[12] = (b.xMin+b.xMax)*0.5;
-      d[13] = (b.yMin+b.yMax)*0.5;
-      d[14] = math.sin(a);
-      d[15] = -math.cos(a);
-      d[16] = (math.abs(d[14])*b.width()+math.abs(d[15])*b.height())*0.5;
-    } else {
-      d[12] = b.xMin+bg.centerX*b.width();
-      d[13] = b.yMin+bg.centerY*b.height();
-      if (bg.shape == graphics.GradientShape.Radial) {
-        d[3] = f32FromBits(1);
-        d[14] = 1/(bg.radiusX*b.width());
-        d[15] = 1/(bg.radiusY*b.height());
-      } else {
-        d[3] = f32FromBits(2);
-        d[14] = bg.angle/360;
-      }
-    }
-    return .Ok(true);
+    return .Ok(first);
   }
   // Convert the CPU's dense A8 masks to four-row column words. Omit
   // transparent bands. Preserve each path's own integer origin and bottom.
@@ -129,7 +296,8 @@ impl Instances {
     pathIndex := @cast<u32>(self.length(LAYER));
     record: [32]f32 = {};
     bounds(record,0,p.mask.bounds);
-    try self.paint(scene,p,record[4..24]);
+    ramp := try self.ramps(scene,&p.background);
+    paint(&p.background,p.bounds,record[4..24],ramp);
     record[23] = pl;
     radii(record,24,p.mask.radii);
     try self.append(LAYER,record);
@@ -162,61 +330,15 @@ impl Instances {
   // (an entry of the TRANSFORM stream), or 0. Paths are never drawn through one.
   fn one(self: &mut Self, scene: &graphics.Scene, p: &graphics.Primitive, kind: usize, pl: f32, tf: f32) -> Result<bool,AllocError> {
     if (kind == PATH) return self.path(scene,p,pl);
-    d: [56]f32 = {};
-    b := p.bounds;
-    bounds(d,0,b);
-    bounds(d,4,p.mask.bounds);
-    // Glyphs and underlines have no corners of their own.
-    r := kind == GLYPH || kind == UNDERLINE ? p.cornerRadii : p.cornerRadii.fitted(b.width(),b.height());
-    if (kind == QUAD) {
-      radii(d,8,r);
-      i := p.borderWidths;
-      d[16] = i.top; d[17] = i.right; d[18] = i.bottom; d[19] = i.left;
-      color(d,20,p.borderColor);
-      try self.paint(scene,p,d[24..44]);
-      if (p.dashed) d[26] = f32FromBits(1);
-      radii(d,44,p.mask.radii);
-      d[52] = pl;
-      d[43] = tf;
-    } else if (kind == SHADOW) {
-      shape := p.shadowShape();
-      bounds(d,0,shape);
-      radii(d,8,r.spread(p.inset ? -p.spread : p.spread).fitted(shape.width(),shape.height()));
-      color(d,16,p.background.first);
-      bounds(d,20,b);
-      radii(d,24,r);
-      bounds(d,32,p.paintBounds());
-      d[36] = p.blurRadius*0.5;
-      d[37] = p.inset ? 1 : 0;
-      d[38] = tf;
-      d[39] = p.cutout ? 1 : 0;
-      radii(d,40,p.mask.radii);
-      d[48] = pl;
-    } else if (kind == UNDERLINE) {
-      color(d,8,p.background.first);
-      d[12] = p.thickness;
-      d[13] = p.wavy ? 1 : 0;
-      d[14] = tf;
-      d[15] = pl;
-      radii(d,16,p.mask.radii);
-    } else if (kind == GLYPH) {
-      color(d,8,p.background.first);
-      tile(d,12,p.tile.bounds);
-      radii(d,16,p.mask.radii);
-      d[24] = tf;
-      d[25] = pl;
-    } else {
-      tile(d,8,p.tile.bounds);
-      bounds(d,12,b);
-      radii(d,16,r);
-      d[24] = p.opacity;
-      d[25] = (p.nearest ? 2 : 0)+(p.grayscale ? 1 : 0);
-      d[26] = @cast<f32>(p.quarterTurns & 3);
-      d[27] = tf;
-      radii(d,28,p.mask.radii);
-      d[36] = pl;
-    }
-    return self.append(kind,d[..STRIDES[kind]]);
+    ramp: u32 = 0;
+    if (kind == QUAD) ramp = try self.ramps(scene,&p.background);
+    // Write the record straight into the tail of its stream: zeroed words, then the fields.
+    stride := STRIDES[kind];
+    out := &mut self.streams.asMutSlice()[kind].data;
+    at := out.len();
+    try out.pushRepeated(0,stride);
+    fill(p,kind,out.asMutSlice()[at..at+stride],pl,tf,ramp);
+    return .Ok(true);
   }
   // Pack every primitive and the command list. Placements are separate, so a
   // scroll or a compositor property change rewrites one small stream.
@@ -234,6 +356,7 @@ impl Instances {
     try self.layers.pushRepeated(empty,scene.layerCount());
     // Records so far of each drawn kind, kept here so packing divides by no stride.
     records: [6]usize = {};
+    ahead: u32 = 0;
     for (layer: u32 = 0; layer < scene.layerCount(); layer++) {
       start := self.commands.len();
       info := scene.layerInfo(layer);
@@ -242,6 +365,75 @@ impl Instances {
       batches := scene.batches(layer);
       for (k: usize = 0; k < batches.len; k++) {
         batch := batches[k];
+        n := batch.end - batch.start;
+        if (n > 0 && batch.kind != graphics.PrimitiveKind.Layer && batch.kind != graphics.PrimitiveKind.Path) {
+          // One record per primitive: reserve the batch's records at once, write each in place,
+          // and extend or add one command. A quad's gradient stops go to RAMPS first, in order, five
+          // words each.
+          kind := @cast<usize>(batch.kind);
+          ramp := @cast<u32>(self.length(RAMPS));
+          // The scene's per-kind list, when it keeps them, in the same order as the batch indices.
+          typed := scene.count(layer,batch.kind) == (kind == QUAD ? scene.quads(layer).len : kind == SHADOW ? scene.shadows(layer).len :
+            kind == UNDERLINE ? scene.underlines(layer).len : kind == GLYPH ? scene.glyphs(layer).len : 0);
+          if (kind == QUAD) {
+            for (i := batch.start; i < batch.end; i++) {
+              if (typed) try self.ramps(scene,&scene.quads(layer)[i].background);
+              else try self.ramps(scene,&scene.primitive(layer,batch.kind,i).background);
+            }
+          }
+          stride := STRIDES[kind];
+          first := records[kind];
+          out := &mut self.streams.asMutSlice()[kind].data;
+          at := out.len();
+          try out.pushRepeated(0,n*stride);
+          words := out.asMutSlice();
+          pl := @cast<f32>(layer);
+          if (!typed) {
+            for (i := batch.start; i < batch.end; i++) {
+              p := scene.primitive(layer,batch.kind,i);
+              fill(p,kind,words[at..at+stride],pl,tf,ramp);
+              at += stride;
+              if (kind == QUAD && p.background.shape != graphics.GradientShape.Solid) ramp += 5*@cast<u32>(p.background.stops.length);
+            }
+          } else if (kind == GLYPH) {
+            list := scene.glyphs(layer);
+            for (i := batch.start; i < batch.end; i++) {
+              g := &list[i];
+              glyphRecord(g.bounds,&g.mask,&g.tile.bounds,g.color,words[at..at+stride],pl,tf);
+              at += stride;
+            }
+          } else if (kind == QUAD) {
+            list := scene.quads(layer);
+            for (i := batch.start; i < batch.end; i++) {
+              q := &list[i];
+              quadRecord(q.bounds,&q.mask,&q.cornerRadii,&q.borderWidths,q.borderColor,&q.background,
+                q.borderStyle == uiScene.BorderStyle.Dashed,words[at..at+stride],pl,tf,ramp);
+              at += stride;
+              if (q.background.shape != graphics.GradientShape.Solid) ramp += 5*@cast<u32>(q.background.stops.length);
+            }
+          } else if (kind == SHADOW) {
+            list := scene.shadows(layer);
+            for (i := batch.start; i < batch.end; i++) { shadowRecord(&list[i],words[at..at+stride],pl,tf); at += stride; }
+          } else {
+            list := scene.underlines(layer);
+            for (i := batch.start; i < batch.end; i++) {
+              u := &list[i];
+              underlineRecord(u.bounds,&u.mask,u.color,u.thickness,u.wavy,words[at..at+stride],pl,tf);
+              at += stride;
+            }
+          }
+          records[kind] = first+n;
+          if (self.commands.len() > start) {
+            last := self.commands.len()-1;
+            prior := &mut self.commands.asMutSlice()[last];
+            if (prior.kind == kind && prior.texture == batch.texture) {
+              prior.count += @cast<u32>(n);
+              continue;
+            }
+          }
+          try self.commands.push({kind,@cast<u32>(first),@cast<u32>(n),batch.texture});
+          continue;
+        }
         for (i := batch.start; i < batch.end; i++) {
           p := scene.primitive(layer,batch.kind,i);
           if (batch.kind == graphics.PrimitiveKind.Layer) {
@@ -270,6 +462,7 @@ impl Instances {
       span.start = start;
       span.end = self.commands.len();
     }
+    self.ahead = ahead;
     return .Ok(true);
   }
   // Place every layer: where its primitives draw and, for an inlined scroll

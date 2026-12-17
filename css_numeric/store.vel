@@ -3,7 +3,7 @@
 import css_numeric.units { NumericType, BaseType, UnitValue, combine, canonicalName, canonicalUnit }
 import css_scan as scan
 import std.text { eq, eqIgnoreAsciiCase }
-import std.num { f64FromBits, f64IsNan }
+import std.num { f64FromBits, f64IsNan, f64ToBits }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -259,10 +259,51 @@ fn constant(name: str) -> Option<f64> {
   return .None;
 }
 
+// The decimal digits of a finite whole number too large for writeShortest's
+// fixed form, as appendNumber writes it.
+fn large(out: &mut ByteBuf, value: f64) -> Result<bool,NumericError> {
+  if (value < 0.0) try write(out,"-");
+  bits := f64ToBits(value);
+  shift := @cast<i32>((bits >> 52)&2047) - 1075;
+  n := (bits & 0x000fffffffffffffu64) | 0x10000000000000u64;
+  digits: [320]u8 = {};
+  len: usize = 0;
+  while (n > 0) { digits[len++] = @cast<u8>(n%10); n /= 10; }
+  while (shift > 0) {
+    step: i32 = shift > 24 ? 24 : shift;
+    carry: u32 = 0;
+    for (i: usize = 0; i < len; i++) {
+      carry += @cast<u32>(digits[i]) << step;
+      digits[i] = @cast<u8>(carry%10);
+      carry /= 10;
+    }
+    while (carry > 0) { digits[len++] = @cast<u8>(carry%10); carry /= 10; }
+    shift -= step;
+  }
+  text: [320]u8 = {};
+  for (i: usize = 0; i < len; i++) text[i] = '0'+digits[len-1-i];
+  return write(out,@cast<str>(text[..len]));
+}
+
+// Whether s[from..to], which holds only whitespace and comments, holds whitespace
+// outside the comments.
+fn spaced(s: str, from: usize, to: usize) -> bool {
+  i := from;
+  while (i < to) {
+    if (s[i] == '/' && i+1 < to && s[i+1] == '*') {
+      i += 2;
+      while (i+1 < to && !(s[i] == '*' && s[i+1] == '/')) i++;
+      i += 2;
+    } else return true;
+  }
+  return false;
+}
+
 impl NumericStore {
   // Group consecutive operators of equal precedence in a single constructor,
   // retaining authored subtraction and division as Negate and Invert children.
-  fn expression(self: &mut Self, s: str, pos: &mut usize, depth: usize, rank: u8) -> Result<NumericId,NumericError> {
+  fn expression(self: &mut Self, s: str, pos: &mut usize, depth: usize, rank: u8, chained: &mut bool) -> Result<NumericId,NumericError> {
+    *chained = false;
     if (depth > 96) return .Err(.Limit);
     start := scan.skip(s,*pos);
     if (start >= s.len) return .Err(.SyntaxError);
@@ -290,8 +331,17 @@ impl NumericStore {
         else if (!calc && !eqIgnoreAsciiCase(name,"min")) return .Err(.SyntaxError);
         *pos = stop+1;
         args := Vec<NumericId>.new(self.alloc);
+        // typed_om_numeric_parse.sum: calc() and each argument of min(),
+        // max() and clamp() are a sum, unless they hold one product. A
+        // parenthesized expression is not wrapped.
+        wrap := name.len != 0;
         while (true) {
-          item := try self.expression(s,pos,depth+1,1);
+          inner := false;
+          item := try self.expression(s,pos,depth+1,1,&mut inner);
+          if (wrap && !inner && self.operator(item) != .Product) {
+            one: [1]NumericId = { item };
+            item = try self.construct(.Sum,one[..]);
+          }
           if (calc) first = item;
           else try push<NumericId>(&mut args,item);
           at := scan.skip(s,*pos);
@@ -315,7 +365,8 @@ impl NumericStore {
       if (!sum && token != '/' && token != '*') break;
       precedence: u8 = sum ? 1 : 2;
       if (precedence < rank) break;
-      if (sum && (at == *pos || scan.skip(s,at+1) == at+1)) return .Err(.SyntaxError);
+      // A comment is not whitespace: + and - need a whitespace token on each side.
+      if (sum && (!spaced(s,*pos,at) || !spaced(s,at+1,scan.skip(s,at+1)))) return .Err(.SyntaxError);
       if (current == .Product && sum) {
         first = try self.construct(current,chain.asSlice());
         chain.clear();
@@ -323,12 +374,16 @@ impl NumericStore {
       current = sum ? NumericOperator.Sum : NumericOperator.Product;
       if (chain.len() == 0) try push<NumericId>(&mut chain,first);
       *pos = at+1;
-      next := try self.expression(s,pos,depth+1,precedence+1);
+      ignored := false;
+      next := try self.expression(s,pos,depth+1,precedence+1,&mut ignored);
       if (token == '-') next = try self.mathNegate(next);
       else if (token == '/') next = try self.mathInvert(next);
       try push<NumericId>(&mut chain,next);
     }
-    if (chain.len() != 0) return self.construct(current,chain.asSlice());
+    if (chain.len() != 0) {
+      *chained = true;
+      return self.construct(current,chain.asSlice());
+    }
     return .Ok(first);
   }
 
@@ -338,7 +393,8 @@ impl NumericStore {
     nodes := self.length();
     edges := self.edges.len();
     err: NumericError = .SyntaxError;
-    match self.expression(text,&mut pos,0,0) {
+    top := false;
+    match self.expression(text,&mut pos,0,0,&mut top) {
       .Ok(id) => {
         if (scan.skip(text,pos) == text.len) {
           if (!preserve) return .Ok(id);
@@ -360,6 +416,13 @@ impl NumericStore {
     if let .Some(u) = self.unitValue(id) {
       buf: [96]u8 = {};
       if let .Some(v) = u.serialize(buf) { return write(out,v); }
+      if (u.value == u.value && u.value - u.value == 0.0) {
+        // From 1e21 the value is a whole number, written with all its digits.
+        try large(out,u.value);
+        if (eq(u.unit,"percent")) return write(out,"%");
+        if (eq(u.unit,"number")) return .Ok(true);
+        return write(out,u.unit);
+      }
       try write(out,"calc(");
       try write(out,f64IsNan(u.value) ? "NaN" : (u.value < 0 ? "-infinity" : "infinity"));
       if (!eq(u.unit,"number")) {

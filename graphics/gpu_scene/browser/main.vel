@@ -1,0 +1,199 @@
+// Browser guest for the upstream gpu_scene comparisons. The same suite as
+// the native test (suite.vel) renders through gpu.webgpu on the browser's
+// WebGPU, via the C-ABI host in gpu/browser/host.mjs. A browser cannot block
+// on mapAsync, so every comparison copies into its own readback buffer and
+// the host maps them one by one between turns of its event loop.
+import scene_tests { suite }
+import modules { compression }
+import webgpu { DeviceRequest, AdapterOptions, Device, MapRequest, Handle, hostlib, host_memory }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator, SystemAllocator }
+import std.mem.layout { Layout }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+
+// The inflated size of reference.zlib, as in main.vel.
+const REFERENCE: usize = 4042540;
+
+static system: SystemAllocator = {};
+static systemReady: bool = false;
+fn alloc() -> AllocRef {
+  unsafe {
+    if (!systemReady) { system = makeSystemAllocator(); systemReady = true; }
+    return AllocRef.from(&mut system);
+  }
+}
+
+export fn webgpu_alloc(size: usize) -> *u8 { return host_memory.hostAllocate(alloc(),size); }
+export unsafe fn webgpu_free(ptr: *u8,size: usize) { host_memory.release(ptr,size); }
+
+// Callback IDs match the pinned schema of web/webgpu-host.mjs. The host
+// enters these only during ProcessEvents and WaitAny.
+export unsafe fn webgpu_callback_adapter(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.complete(user,status,0,handle,data,len);
+}
+export unsafe fn webgpu_callback_device(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.complete(user,status,0,handle,data,len);
+}
+export unsafe fn webgpu_callback_bufferMap(status: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.complete(user,status,0,nullptr,data,len);
+}
+export unsafe fn webgpu_callback_popErrorScope(status: u32,kind: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  if (@cast<usize>(extra) == hostlib.SCOPE_TO_MAILBOX) hostlib.mailboxError(user,kind,data,len);
+  else hostlib.complete(user,status,kind,nullptr,data,len);
+}
+export unsafe fn webgpu_callback_queueDone(status: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.complete(user,status,0,nullptr,data,len);
+}
+export unsafe fn webgpu_callback_deviceLost(device: *const *void,reason: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.mailboxLost(user,reason,data,len);
+}
+export unsafe fn webgpu_callback_uncapturedError(device: *const *void,kind: u32,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.mailboxError(user,kind,data,len);
+}
+export unsafe fn webgpu_callback_compilation(status: u32,info: *const sys.WGPUCompilationInfo,user: *u8,extra: *u8) {
+  hostlib.compilationDone(status,info,user,extra);
+}
+export unsafe fn webgpu_callback_computePipeline(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.complete(user,status,0,handle,data,len);
+}
+export unsafe fn webgpu_callback_renderPipeline(status: u32,handle: *void,data: *const u8,len: usize,user: *u8,extra: *u8) {
+  hostlib.complete(user,status,0,handle,data,len);
+}
+
+
+
+enum Stage : u8 { Empty, Opening, Reading, Passed, Failed }
+struct State {
+  stage: Stage,
+  status: i32,
+  request: Vec<DeviceRequest>,
+  device: Vec<Device>,
+  input: Vec<u8>,
+  buffers: Vec<Handle>,
+  pending: Vec<suite.Pending>,
+  maps: Vec<MapRequest>,
+  log: ByteBuf,
+  next: usize,
+  failures: usize,
+}
+static holder: *State = nullptr;
+fn st() -> &'static mut State { return unsafe { &mut *holder }; }
+fn dev() -> &'static mut Device { return unsafe { &mut st().device.asMutSlice()[0] }; }
+
+fn fail(status: i32) -> i32 {
+  st().stage = .Failed;
+  st().status = status;
+  return -status;
+}
+
+// Room for the compressed reference. The host copies reference.zlib here
+// before scene_start.
+export fn scene_input(n: usize) -> *u8 {
+  a := alloc();
+  if (unsafe { holder == nullptr }) {
+    layout: Layout = { Type.sizeOf<State>(), Type.alignOf<State>() };
+    raw := match a.alloc(layout) { .Ok(p) => p, .Err(_) => { return nullptr; } };
+    unsafe {
+      bytes := @cast<*u8>(raw);
+      for (i: usize = 0; i < layout.size; i++) bytes[i] = 0;
+      holder = @cast<*State>(raw);
+    }
+    fresh: State = { .stage = .Empty, .status = 0, .request = Vec<DeviceRequest>.new(a), .device = Vec<Device>.new(a),
+      .input = Vec<u8>.new(a), .buffers = Vec<Handle>.new(a), .pending = Vec<suite.Pending>.new(a),
+      .maps = Vec<MapRequest>.new(a), .log = ByteBuf.new(a), .next = 0, .failures = 0 };
+    unsafe { *holder = fresh; }
+  }
+  if (st().stage != .Empty || n == 0 || n > 64*1024*1024) return nullptr;
+  st().input.clear();
+  if let .Err(_) = st().input.pushRepeated(0,n) { return nullptr; }
+  return unsafe { @cast<*u8>(st().input.asMutSlice().ptr) };
+}
+
+export fn scene_start() -> i32 {
+  if (unsafe { holder == nullptr } || st().stage != .Empty || st().input.len() == 0) return -1;
+  options: AdapterOptions = { .backendType = sys.WGPUBackendType_WebGPU };
+  request := match DeviceRequest.start(alloc(),"",options) { .Ok(r) => r, .Err(_) => { return fail(2); } };
+  if let .Err(_) = st().request.push(request) { return fail(2); }
+  st().stage = .Opening;
+  return 1;
+}
+
+// Record every comparison. Returns 0 or a status as main.vel's exit codes.
+fn record() -> i32 {
+  a := alloc();
+  data := match Vec<u8>.zeroed(a,REFERENCE) { .Ok(v) => v, .Err(_) => { return 2; } };
+  match compression.inflateZlib(st().input.asSlice(),data.asMutSlice()) {
+    .Some(n) => { if (n != data.len()) return 3; }, .None => { return 4; }
+  }
+  g := dev();
+  for (i: usize = 0; i < suite.CHECKS; i++) {
+    h := match suite.readbackBuffer(g) { .Ok(v) => v, .Err(_) => { return 5; } };
+    if let .Err(_) = st().buffers.push(h) { return 5; }
+  }
+  check := suite.Check.make(a,data.asSlice(),st().buffers.asSlice(),&mut st().pending,&mut st().log,true);
+  match suite.scenes(&mut check,g) { .Ok(_) => {}, .Err(e) => { return 40+@cast<i32>(e); } }
+  match suite.filters(&mut check,g) { .Ok(_) => {}, .Err(e) => { return 70+@cast<i32>(e); } }
+  if (check.index != suite.CHECKS || check.pos != data.len()) return 6;
+  if (check.cpuDiffers != 0) return 7;
+  if (check.recordingDiffers != 0) return 8;
+  if let .Err(e) = g.checkErrors() { return 70+@cast<i32>(e); }
+  return 0;
+}
+
+// Map the next readback. Returns 0, or the negative status of a failure.
+fn startMap() -> i32 {
+  h := st().buffers.asSlice()[st().next];
+  m := match dev().startMapRead(h,0,suite.SIZE) { .Ok(v) => v, .Err(e) => { return fail(30+@cast<i32>(e)); } };
+  st().maps.clear();
+  if let .Err(_) = st().maps.push(m) { return fail(2); }
+  return 0;
+}
+
+// Pump the device request, record the suite, then map one readback per
+// completed turn. Returns 0 while waiting, 1 when every comparison passed,
+// 2 when all were judged with failures, and a negative status otherwise.
+export fn scene_poll() -> i32 {
+  if (unsafe { holder == nullptr }) return -1;
+  if (st().stage == .Passed) return 1;
+  if (st().stage == .Failed) return st().status == 0 ? 2 : -st().status;
+  if (st().stage == .Opening) {
+    request := unsafe { &mut st().request.asMutSlice()[0] };
+    done := match request.poll() { .Ok(v) => v, .Err(e) => { return fail(10+@cast<i32>(e)); } };
+    if (!done) return 0;
+    if (request.state() == .AdapterReady) {
+      empty: &[u32] = {};
+      if let .Err(e) = request.startDevice(empty,"") { return fail(10+@cast<i32>(e)); }
+      return 0;
+    }
+    device := match request.finish() { .Ok(d) => d, .Err(e) => { return fail(10+@cast<i32>(e)); } };
+    if let .Err(_) = st().device.push(device) { return fail(2); }
+    st().request.clear();
+    status := record();
+    if (status != 0) return fail(status);
+    st().stage = .Reading;
+    return startMap();
+  }
+  if (st().stage != .Reading) return -1;
+  m := st().maps.asSlice()[0];
+  ready := match dev().pollMap(m) { .Ok(v) => v, .Err(e) => { return fail(30+@cast<i32>(e)); } };
+  if (!ready) return 0;
+  out: [49152]u8 = {};
+  if let .Err(e) = dev().finishMapRead(m,out) { return fail(30+@cast<i32>(e)); }
+  ok := match suite.settle(alloc(),&st().pending,&mut st().log,st().next,out) {
+    .Ok(v) => v, .Err(e) => { return fail(50+@cast<i32>(e)); }
+  };
+  if (!ok) st().failures++;
+  st().next++;
+  if (st().next < suite.CHECKS) return startMap();
+  if (st().failures != 0) { st().stage = .Failed; return 2; }
+  if let .Err(e) = dev().checkErrors() { return fail(70+@cast<i32>(e)); }
+  st().stage = .Passed;
+  return 1;
+}
+
+export fn scene_judged() -> usize { return unsafe { holder == nullptr } ? 0 : st().next; }
+export fn scene_failures() -> usize { return unsafe { holder == nullptr } ? 0 : st().failures; }
+export fn scene_log() -> *const u8 { return unsafe { holder == nullptr } ? nullptr : st().log.asBytes().ptr; }
+export fn scene_log_len() -> usize { return unsafe { holder == nullptr } ? 0 : st().log.len(); }

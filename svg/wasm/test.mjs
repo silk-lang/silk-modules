@@ -42,7 +42,7 @@ for (const pair of readFileSync('svg/render_harness/fixtures.pairs', 'utf8').tri
   const [source, reference] = lines.join('\n').split('\n---\n')
   cases.push([name, Buffer.from(source), {}, Buffer.from(reference)])
 }
-assert.equal(cases.length, 640)
+assert.equal(cases.length, 653)
 const chunks = []
 for (const data of [...fonts, ...cases.map(([, bytes, , reference]) => reference ?? bytes)]) {
   const size = Buffer.alloc(4)

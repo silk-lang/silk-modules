@@ -16,7 +16,7 @@ Add `accesskit = { path = "../accesskit" }` under `[dependencies]` in a neighbor
 
 The consumer keeps the tree in preorder and indexes application IDs with a hash map. Use `index(id)` and check for `NO_INDEX` before calling `entry(i)`, `node(i)`, `parent(i)`, `end(i)` or geometry queries. The root is at index zero after the first update. The subtree range is `[i, end(i))`. Indices and borrowed values expire at the next successful update. `delta()` gives added, updated and removed application IDs and the focus change. Added IDs are in preorder after the update. Updated IDs are in preorder too, followed by the old and new focus when focus moved. Like AccessKit, a node counts as updated when its data, its parent or its position among its siblings changes.
 
-Updates are incremental. The consumer finds the smallest subtree whose structure changed, walks only that subtree, and patches nodes outside it in place. Node data stays in storage slots, so a structural change shifts only small per-node records after the changed subtree. When the changed subtree holds most of the tree, or the root changes, the consumer rebuilds the whole tree. `setIncrementalUpdates(false)` makes every update a full rebuild, for tests and benchmarks.
+Updates are incremental. The consumer finds the smallest subtree whose structure changed, walks only that subtree, and patches nodes outside it in place. Node data stays in storage slots. A structural change moves the small per-node preorder records after the changed subtree as one block, and `index(id)` corrects stored positions through a short log of recent shifts. When the changed subtree holds most of the tree, or the root changes, the consumer rebuilds the whole tree. `setIncrementalUpdates(false)` makes every update a full rebuild, for tests and benchmarks.
 
 ## Upstream API
 
@@ -44,15 +44,16 @@ The consumer resolves active descendants, supports host focus changes, inherited
 
 ## Performance
 
-`vel run --target bench --backend=llvm -O3` builds a tree of 100,101 nodes: a window with 100 groups of 1000 leaves. It then applies 1000 updates that each change one leaf's label, and 1000 updates that each add or remove one leaf of a group. The same program, written in Silk against Silk AccessKit's consumer and built with `--release`, gave the Silk numbers. Times are per update, on one machine, and vary by about 10%.
+`vel run --target bench --backend=llvm -O3` builds a tree of 100,101 nodes: a window with 100 groups of 1000 leaves. It then applies 1000 updates that each change one leaf's label, and 1000 updates that each add or remove one leaf of a group. The same program, written in Silk against Silk AccessKit's consumer and built with `--release`, gave the Silk numbers. Times are per update, on one machine. Silk and Vel are medians of five runs, and full rebuilds come from one run. Single runs vary by about 20%.
 
 | | Silk | Vel | Vel, full rebuilds |
 | --- | --- | --- | --- |
-| First update | 121 ms | 160 ms | 150 ms |
-| Label change | 2.1 us | 1.7 us | 37 ms |
-| Leaf added or removed | 133 us | 385 us | 37 ms |
+| First update | 139 ms | 160 ms | 200 ms |
+| Label change | 2.4 us | 2.2 us | 40 ms |
+| Leaf added | 252 us | 178 us | 44 ms |
+| Leaf removed | 249 us | 174 us | 42 ms |
 
-A label change costs the same in both. A structural change costs about three times as much in Vel. Silk keeps no preorder, while Vel walks the changed group and shifts the preorder records after it, which is linear in the size of the tree.
+A label change costs the same in both. A structural change costs less in Vel. Both walk the children of the changed group. Silk keeps no preorder. Vel finds the old index of each kept child by following the old children in preorder, without a hash lookup. It then moves the preorder records after the group as one block of 16 bytes per node, so that step is still linear in the size of the tree but small.
 
 ## Verification
 

@@ -71,6 +71,8 @@ export function heap(host) {
   const math = {
     fmin, fmax, asin: Math.asin, acos: Math.acos, atan: Math.atan, exp2: x => 2 ** x, log2: Math.log2,
     log10: Math.log10, round: x => Math.sign(x) * Math.round(Math.abs(x)),
+    // The f32 product is exact in f64, so fmaf rounds once more at most.
+    fma: (x, y, z) => x * y + z, fmaf: (x, y, z) => Math.fround(x * y + z),
     floorf: Math.floor, sinf: Math.sin, cosf: Math.cos, fmaxf: fmax, fminf: fmin, sqrtf: Math.sqrt, powf: Math.pow, atan2f: Math.atan2, fabsf: Math.abs, hypotf: Math.hypot,
     exp: Math.exp, log: Math.log, sqrt: Math.sqrt, cbrt: Math.cbrt, sin: Math.sin, cos: Math.cos,
     tan: Math.tan, hypot: Math.hypot, ceil: Math.ceil, floor: Math.floor,
