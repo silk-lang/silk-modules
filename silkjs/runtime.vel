@@ -3012,6 +3012,45 @@ inline fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -
   return assignSlow(vm, obj, key, value, mode);
 }
 
+// Tier's DefaultArg mode 1, kept out of the loop body.
+fn fillDefault(vm: &mut VM, at: usize, y: u32) -> bool {
+  if (at >= vm.locals.len()) return false;
+  if (vm.locals.asSlice()[at].tag == .Undefined) vm.locals.asMutSlice()[at] = vm.program.constants()[y-1];
+  return true;
+}
+
+// An object literal's `key: value` (Define mode 0 with a key operand, which the
+// compiler never gives an index-like key): a key the object certainly lacks is
+// appended, as assign's define path would append it. Repeated keys and unusual
+// objects take assign.
+fn defineLiteral(vm: &mut VM, obj: Value, key: Value, value: Value) -> Result<bool, AllocError> {
+  static if (!Build.cfg("silkjsLinearFields")) {
+    object := &vm.objects.asSlice()[obj.id];
+    mask := 1u64 << (key.id & 63);
+    if ((object.names & mask) == 0 && !object.frozen && !object.sealed && !object.namespace && object.storage == 0 &&
+        object.kind != BOX_KIND && object.proxy.tag == .Undefined) {
+      fresh: Field = { .tag = Tag.String, .id = key.id, .valueTag = value.tag,
+        .payload = value.id, .number = value.number };
+      vm.fieldHints[key.id & 255] = @cast<u32>(object.fields.len());
+      slot := &mut vm.objects.asMutSlice()[obj.id];
+      slot.names |= mask;
+      return slot.fields.push(fresh);
+    }
+  }
+  return assign(vm, obj, key, value, 16384);
+}
+
+// An array literal's storage: room for its `count` known elements, which the
+// compiler stores as constants from index `constants - 1` when all of them are
+// primitive constants (Array y != 0; no Append follows).
+fn literalElements(vm: &mut VM, arr: Value, count: u32, constants: u32) -> Result<bool, AllocError> {
+  if (constants == 0) return vm.listMut(arr.id).reserveExact(count);
+  first := @cast<usize>(constants - 1);
+  values := vm.program.constants();
+  if (first + count > values.len) { vm.fail(.Invalid); return .Ok(false); }
+  return vm.elementLists.asMutSlice()[vm.objects.asSlice()[arr.id].elementSlot-1].pushSlice(values[first..first+count]);
+}
+
 fn indexedField(vm: &mut VM, obj: Value, key: Value) -> Result<usize,AllocError> {
   if (key.tag != .String) key = try asString(vm,key);
   return .Ok(vm.field(obj,key));
@@ -4268,6 +4307,8 @@ const NATIVE_TAIL: u8 = 2;
 // NATIVE_MATH + i: the Math method mathOps.NAMES[i].
 const NATIVE_MATH: u8 = 3;
 const NATIVE_BIGINT: u8 = 250;
+// Field and element buffers up to this capacity are kept for reuse when their object dies.
+const RECYCLED_CAPACITY: usize = 16;
 
 // How nativeCall dispatches the native labelled with string `id`, computed
 // once per id (until the string table sweeps).
@@ -7898,6 +7939,17 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
               }
             }
           }
+        } else if (follow == .Define) {
+          // A literal's property, as the Define arm below stores it.
+          target := vm.peek(0);
+          if (target.tag == .Object) {
+            vm.steps++;
+            vm.offset = next.source;
+            pc++;
+            try defineLiteral(vm,target,item(.String,next.x-1),out);
+            if (vm.fault == .None) continue;
+            return .Ok(undefined());
+          }
         } else if (follow == .Store) {
           index := local.base + (next.x & 0x3fffffffu32);
           if (index >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
@@ -8310,6 +8362,11 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       continue;
       },
       .DefaultArg => {
+      if (mode == 1) {
+        // A parameter's constant default: Arg stored the argument in slot x.
+        if (!fillDefault(vm, local.base + x, y)) return .Ok(vm.fail(.Invalid));
+        continue;
+      }
       if (vm.peek(0).tag != .Undefined) pc = x;
       else vm.pop();
       continue;
@@ -8377,7 +8434,7 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       out = try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
       if (x != 0) {
         if (op == Op.Object) try vm.objects.asMutSlice()[out.id].fields.reserveExact(x);
-        else try vm.listMut(out.id).reserveExact(x);
+        else try literalElements(vm,out,x,y);
       }
       },
       .Get | .GetRef | .Method => {
@@ -8438,10 +8495,12 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       }
       // Literal definitions must not call a setter inherited from an
       // earlier __proto__ initializer.
+      {
       if (op == Op.Define && mode == 0 && obj.tag == .Object) mode = 16384;
       if (op == Op.Set && (mode & 4) != 0)
         try superField(vm,obj,key,local.receiver,out,true);
       else try assign(vm, obj, key, out, op == Op.Define ? mode : 0);
+      }
       if ((op == Op.Define || (mode & 2) != 0) && vm.fault == .None) continue;
       },
       .Delete | .UpdateField => {
@@ -8703,7 +8762,7 @@ fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value, own: usize) -> Re
     out := try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
     if (inst.x != 0) {
       if (op == Op.Object) try vm.objects.asMutSlice()[out.id].fields.reserveExact(inst.x);
-      else try vm.listMut(out.id).reserveExact(inst.x);
+      else try literalElements(vm,out,inst.x,inst.y);
     }
     return .Ok(out);
   }
@@ -9567,6 +9626,13 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       } else vm.pop();
       continue;
     } else if (op == Op.DefaultArg) {
+      if (mode == 1) {
+        // A parameter's constant default: Arg stored the argument in slot x.
+        at := local.base + x;
+        if (at >= vm.locals.len()) return .Ok(vm.fail(.Invalid));
+        if (vm.locals.asSlice()[at].tag == .Undefined) vm.locals.asMutSlice()[at] = vm.program.constants()[y-1];
+        continue;
+      }
       if (vm.peek(0).tag != .Undefined) pc = x;
       else vm.pop();
       continue;
@@ -9647,7 +9713,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       out = try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
       if (x != 0) {
         if (op == Op.Object) try vm.objects.asMutSlice()[out.id].fields.reserveExact(x);
-        else try vm.listMut(out.id).reserveExact(x);
+        else try literalElements(vm,out,x,y);
       }
     }
     else if (op == Op.Get || op == Op.GetRef || op == Op.Method) {
@@ -16256,6 +16322,22 @@ impl VM {
   // Collection while script runs, from turnCollect's hook: roots are the embedder's.
   // Frees unreachable objects and byte stores only. Strings, frames and cells stay
   // where they are (all of them are roots), so indices held by running code stay valid.
+  // A dead object's slot, emptied for reuse by make. A small field buffer stays
+  // allocated (emptied), so the next object in the slot needs no allocation.
+  fn recycleObject(self: &mut Self, i: usize) {
+    empty: Object = { .fields = Vec<Field>.new(self.a) };
+    if (self.objects.asSlice()[i].fields.cap() <= RECYCLED_CAPACITY) {
+      swap(&mut empty.fields, &mut self.objects.asMutSlice()[i].fields);
+      empty.fields.truncate(0);
+    }
+    self.objects.asMutSlice()[i] = empty;
+  }
+  // The same for a dead array's element list.
+  fn recycleElements(self: &mut Self, row: u32) {
+    list := &mut self.elementLists.asMutSlice()[row-1];
+    if (list.cap() <= RECYCLED_CAPACITY) list.truncate(0);
+    else self.elementLists.asMutSlice()[row-1] = Vec<Value>.new(self.a);
+  }
   pub unsafe fn collectLive(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
     if (self.weakPending || self.weakReady || self.route != nullptr || self.heavy != 1 || self.jitBlockTop != 0) return .Ok(false);
     self.drainPending();
@@ -16275,12 +16357,11 @@ impl VM {
       if (!self.heapLog.isEmpty()) self.heapLog.asMutSlice()[0].release(i,Type.sizeOf<Object>(),false);
       row := self.objects.asSlice()[i].elementSlot;
       if (row != 0) {
-        self.elementLists.asMutSlice()[row-1] = Vec<Value>.new(self.a);
+        self.recycleElements(row);
         try self.freeLists.push(row);
       }
       if (i >= end) continue;
-      empty: Object = { .fields = Vec<Field>.new(self.a) };
-      self.objects.asMutSlice()[i] = empty;
+      self.recycleObject(i);
       try self.freeObjects.push(@cast<u32>(i));
     }
     self.objects.truncate(end);
@@ -16332,12 +16413,11 @@ impl VM {
         if (!self.heapLog.isEmpty()) self.heapLog.asMutSlice()[0].release(i,Type.sizeOf<Object>(),false);
         row := self.objects.asSlice()[i].elementSlot;
         if (row != 0) {
-          self.elementLists.asMutSlice()[row-1] = Vec<Value>.new(self.a);
+          self.recycleElements(row);
           try self.freeLists.push(row);
         }
         if (i >= end) continue;
-        empty: Object = { .fields = Vec<Field>.new(self.a) };
-        self.objects.asMutSlice()[i] = empty;
+        self.recycleObject(i);
         try self.freeObjects.push(@cast<u32>(i));
       } else {
         obj := &mut self.objects.asMutSlice()[i];
