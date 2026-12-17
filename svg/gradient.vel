@@ -1,18 +1,24 @@
 import svg.paint_metadata as metadata
+import svg.css_transform as pivots
 import svg.linear
 // SVG2 pservers. Resolve template attributes before mapping the gradient to
 // the target's user space. Adapted from used_paints.silk and vector/paint.silk.
 import svg.xml { Tag, get }
-import svg.style { Paint, resolve, alpha, property, length }
+import svg.style as style { Paint, resolve, alpha, property, length }
 import svg.shapes { transform, cssTransform }
 import css.values { resolveLength, Metrics }
 import svg.flatten { Vertex }
 import graphics.geometry as g { Point, Transform }
+import graphics.projective { Homography }
+import graphics.projective_paint { paintInverse }
 import graphics.math as m
 import graphics.color
 import css { Cascade, Priority, Origin, Element, Entry, parseColor }
+import css.scan
 import std.text { eq, eqIgnoreAsciiCase, trimAscii, startsWith }
 import std.num { f64IsFinite, f64FromBits }
+import std.math { floor, pow, sqrt }
+
 
 pub struct Stop {
   pub offset: f64,
@@ -21,38 +27,243 @@ pub struct Stop {
 
 pub enum Spread : u8 { Pad, Repeat, Reflect };
 
+// vector/paint.silk tabulates every SVG gradient at this many offsets.
+pub const RAMP_SIZE: usize = 1024;
+
 pub struct Brush {
   pub solid: u32,
   pub count: usize,
   pub stops: [64]Stop,
   pub radial: bool,
   pub linearRgb: bool,
+  // CSS gradients interpolate premultiplied colors.
+  pub premultiplied: bool,
   pub spread: Spread,
   pub opacity: u8,
   pub inverse: Transform,
+  // Device space from gradient space, before inversion.
+  pub forward: Transform,
+  // A projective paint samples through the inverse homography instead.
+  pub projective: bool,
+  pub homography: Homography,
   pub start: Point,
   pub delta: Point,
   pub radius: f64,
   pub dr: f64,
+  // Premultiplied ramp. The extra entry is the limiting color outside an
+  // internally tangent cone.
+  pub tangent: bool,
+  pub table: [1025]u32,
 };
 
-fn gradient(tags: &[Tag], id: str) -> usize {
+fn isGradient(tag: Tag) -> bool {
+  return eq(tag.name, "linearGradient") || eq(tag.name, "radialGradient");
+}
+
+fn byId(tags: &[Tag], id: str) -> usize {
   for (i: usize = 1; i < tags.len; i++) {
-    if ((eq(tags[i].name, "linearGradient") || eq(tags[i].name, "radialGradient"))
-      && eq(get(tags[i].attrs, "id"), id)) return i;
+    if (eq(get(tags[i].attrs, "id"), id)) return i;
   }
   return 0;
 }
 
-fn first<'a>(chain: &'a [Tag], name: str) -> str<'a> {
-  for (i: usize = 0; i < chain.len; i++) {
-    value := trimAscii(get(chain[i].attrs, name));
-    if (value.len != 0) return value;
+// The gradient named by the fill. Prefer the first gradient when an id is
+// repeated on another kind of element.
+fn gradient(tags: &[Tag], id: str) -> usize {
+  for (i: usize = 1; i < tags.len; i++) {
+    if (isGradient(tags[i]) && eq(get(tags[i].attrs, "id"), id)) return i;
   }
-  return "";
+  return 0;
 }
 
-pub fn readStop(tag: Tag, parentColor: u32, sheets: &[str], previous: f64) -> Option<Stop> {
+// structure.silk expand: a gradient template is any compatible element
+// named by href. Another kind of element ends the chain.
+fn target(tags: &[Tag], index: usize) -> usize {
+  attrs := tags[index].attrs;
+  href := trimAscii(get(attrs, "href"));
+  if (href.len == 0) href = trimAscii(get(attrs, "xlink:href"));
+  if (href.len < 2 || href[0] != '#') return 0;
+  found := byId(tags, href[1..]);
+  if (found == 0 || !isGradient(tags[found])) return 0;
+  return found;
+}
+
+fn position(chain: &[usize], value: usize) -> usize {
+  for (i: usize = 0; i < chain.len; i++) if (chain[i] == value) return i;
+  return chain.len;
+}
+
+// Only a reference that leads back to its own source is invalid. An
+// incoming edge may still use the attributes of the cycle entry.
+fn template(tags: &[Tag], index: usize) -> usize {
+  first := target(tags, index);
+  if (first == 0) return 0;
+  chain: [64]usize = {};
+  chain[0] = index;
+  n: usize = 1;
+  current := first;
+  while (true) {
+    at := position(chain[..n], current);
+    if (at < n) return at == 0 ? 0 : first;
+    if (n == 64) return first;
+    chain[n] = current;
+    n++;
+    current = target(tags, current);
+    if (current == 0) return first;
+  }
+  return first;
+}
+
+fn hasContent(tags: &[Tag], index: usize) -> bool {
+  for (i := index + 1; i < tags[index].end; i = tags[i].end) {
+    name := tags[i].name;
+    if (!(eq(name, "desc") || eq(name, "title") || eq(name, "metadata"))) return true;
+  }
+  return false;
+}
+
+// The element whose children are instantiated below the gradient: its own
+// when it has any, otherwise the first template with content. Content
+// found beyond a cyclic reference is not used.
+fn content(tags: &[Tag], index: usize) -> usize {
+  if (hasContent(tags, index)) return index;
+  current := target(tags, index);
+  if (current == 0) return 0;
+  chain: [64]usize = {};
+  chain[0] = index;
+  n: usize = 1;
+  found: usize = 0;
+  depth: usize = 0;
+  while (true) {
+    at := position(chain[..n], current);
+    if (at < n) return found != 0 && depth > at ? 0 : found;
+    if (found == 0 && hasContent(tags, current)) {
+      found = current;
+      depth = n;
+    }
+    if (n == 64) return found;
+    chain[n] = current;
+    n++;
+    current = target(tags, current);
+    if (current == 0) return found;
+  }
+  return found;
+}
+
+// Document ancestors of an element, from the root to the element.
+fn lineage(tags: &[Tag], index: usize, out: &mut [usize]) -> usize {
+  n: usize = 0;
+  for (i: usize = 0; i < index && n + 1 < out.len; i++) {
+    if (tags[i].end > index) {
+      out[n] = i;
+      n++;
+    }
+  }
+  out[n] = index;
+  return n + 1;
+}
+
+// The value a property has on the last element of path, from the author
+// sheets, the style attribute or the presentation attribute. The text is
+// copied because the cascade borrows local storage.
+fn declared(tags: &[Tag], sheets: &[str], path: &[usize], name: str, out: &mut [u8]) -> usize {
+  if (path.len == 0) return 0;
+  attrs := tags[path[path.len - 1]].attrs;
+  inlineText := get(attrs, "style");
+  value := trimAscii(get(attrs, name));
+  if (sheets.len != 0 || inlineText.len != 0) {
+    entries: [64]Entry = {};
+    c := Cascade.make(&mut entries);
+    elements: [64]Element = {};
+    first := path.len > 64 ? path.len - 64 : 0;
+    for (i := first; i < path.len; i++) {
+      tag := tags[path[i]];
+      elements[i - first].tag = tag.name;
+      elements[i - first].id = get(tag.attrs, "id");
+      elements[i - first].classes = get(tag.attrs, "class");
+    }
+    for (i: usize = 0; i < sheets.len; i++) {
+      if (!c.sheet(sheets[i], elements[..path.len - first], Priority.make(Origin.Author))) return 0;
+    }
+    if (!c.inlineStyle(inlineText)) return 0;
+    value = property(&c, attrs, name);
+    if (value.len > out.len) return 0;
+    for (i: usize = 0; i < value.len; i++) out[i] = value[i];
+    return value.len;
+  }
+  if (value.len > out.len) return 0;
+  for (i: usize = 0; i < value.len; i++) out[i] = value[i];
+  return value.len;
+}
+
+// The declared value on the stop or, for inherit, on the gradient that
+// hosts it and then on that gradient's ancestors.
+fn inheritedValue(tags: &[Tag], sheets: &[str], own: &[usize], host: &[usize], name: str,
+    always: bool, out: &mut [u8]) -> usize {
+  n := declared(tags, sheets, own, name, out);
+  level := host.len;
+  while (level > 0 && ((always && n == 0) || eqIgnoreAsciiCase(out[..n], "inherit"))) {
+    n = declared(tags, sheets, host[..level], name, out);
+    level--;
+  }
+  if (eqIgnoreAsciiCase(out[..n], "inherit")) return 0;
+  return n;
+}
+
+// used_paints.silk stopColor: currentColor is the stop's own computed
+// color, and stop-opacity scales the color's alpha before quantization.
+fn stopColor(tags: &[Tag], sheets: &[str], own: &[usize], host: &[usize]) -> u32 {
+  text: [256]u8 = {};
+  n := inheritedValue(tags, sheets, own, host, "stop-color", false, &mut text);
+  rgba: u32 = 255;
+  if (eqIgnoreAsciiCase(text[..n], "currentColor")) {
+    n = inheritedValue(tags, sheets, own, host, "color", true, &mut text);
+    rgba = match style.paintColor(text[..n]) { .Some(v) => v, .None => 255u32 };
+  } else if (n != 0) {
+    rgba = match style.paintColor(text[..n]) { .Some(v) => v, .None => 255u32 };
+  }
+  n = inheritedValue(tags, sheets, own, host, "stop-opacity", false, &mut text);
+  opacity := m.min(1.0, m.max(0.0, length(text[..n], 1.0, 1.0)));
+  a := @cast<f64>(rgba & 255) / 255.0 * opacity;
+  return (rgba & 0xffffff00u32) | @cast<u32>(a * 255.0 + 0.5);
+}
+
+// The stops are the stop children of the content element. Their styles
+// inherit from the referencing gradient, not from the template.
+fn readStops(out: &mut [Stop], tags: &[Tag], sheets: &[str], host: usize, source: usize) -> Option<usize> {
+  hostPath: [64]usize = {};
+  hostLength := lineage(tags, host, &mut hostPath);
+  own: [64]usize = {};
+  ownLength := lineage(tags, source, &mut own);
+  if (ownLength == 64) ownLength = 63;
+  count: usize = 0;
+  previous: f64 = 0.0;
+  for (i := source + 1; i < tags[source].end; i = tags[i].end) {
+    if (!eq(tags[i].name, "stop")) continue;
+    if (count == out.len) return .None;
+    own[ownLength] = i;
+    raw := match metadata.stopOffset(trimAscii(get(tags[i].attrs, "offset"))) { .Some(v) => v, .None => 0.0 };
+    if (!f64IsFinite(raw)) raw = 0.0;
+    previous = m.max(previous, m.min(1.0, m.max(0.0, raw)));
+    out[count].offset = previous;
+    out[count].rgba = stopColor(tags, sheets, own[..ownLength + 1], hostPath[..hostLength]);
+    count++;
+  }
+  return .Some(count);
+}
+
+fn interpolatesLinear(tags: &[Tag], sheets: &[str], host: usize) -> bool {
+  path: [64]usize = {};
+  n := lineage(tags, host, &mut path);
+  text: [64]u8 = {};
+  empty: [1]usize = {};
+  size := inheritedValue(tags, sheets, empty[..0], path[..n], "color-interpolation", true, &mut text);
+  return eqIgnoreAsciiCase(text[..size], "linearRGB");
+}
+
+// Like readStop, with the stop-color and stop-opacity of the parent for
+// an explicit inherit, since neither property inherits by default.
+pub fn readStopIn(tag: Tag, parentColor: u32, parentStop: str, parentOpacity: str, sheets: &[str], previous: f64) -> Option<Stop> {
   attrs := tag.attrs;
   entries: [64]Entry = {};
   c := Cascade.make(&mut entries);
@@ -65,10 +276,16 @@ pub fn readStop(tag: Tag, parentColor: u32, sheets: &[str], previous: f64) -> Op
   }
   if (!c.inlineStyle(get(attrs, "style"))) return .None;
   source := property(&c, attrs, "stop-color");
-  foreground := match parseColor(property(&c, attrs, "color")) { .Some(v) => v, .None => parentColor };
-  rgba := match parseColor(source) { .Some(v) => v, .None => 255u32 };
+  foreground := match style.paintColor(property(&c, attrs, "color")) { .Some(v) => v, .None => parentColor };
+  if (eqIgnoreAsciiCase(source, "inherit")) {
+    source = parentStop;
+    if (eqIgnoreAsciiCase(source, "currentColor")) foreground = parentColor;
+  }
+  rgba := match style.paintColor(source) { .Some(v) => v, .None => 255u32 };
   if (eqIgnoreAsciiCase(source, "currentColor")) rgba = foreground;
-  opacity := alpha(property(&c, attrs, "stop-opacity"), 255);
+  opacityText := property(&c, attrs, "stop-opacity");
+  if (eqIgnoreAsciiCase(opacityText, "inherit")) opacityText = parentOpacity;
+  opacity := alpha(opacityText, 255);
   rgba = (rgba & 0xffffff00u32) | (((rgba & 255) * @cast<u32>(opacity) + 127) / 255);
   raw := match metadata.stopOffset(trimAscii(get(attrs,"offset"))) { .Some(n) => n, .None => 0.0 };
   offset := m.max(previous,m.min(1.0,raw));
@@ -76,25 +293,9 @@ pub fn readStop(tag: Tag, parentColor: u32, sheets: &[str], previous: f64) -> Op
   return .Some(stop);
 }
 
-fn stops(b: &mut Brush, tags: &[Tag], sheets: &[str], parent: usize) -> bool {
-  grad := tags[parent];
-  fg := match parseColor(get(grad.attrs, "color")) { .Some(v) => v, .None => 255u32 };
-  i := parent + 1;
-  previous: f64 = 0.0;
-  while (i < grad.end) {
-    tag := tags[i];
-    if (eq(tag.name, "stop")) {
-      if (b.count == 64) return false;
-      stop := match readStop(tag, fg, sheets, previous) { .Some(v) => v, .None => { return false; } };
-      b.stops[b.count] = stop;
-      b.count += 1;
-      previous = stop.offset;
-    }
-    i = tag.end;
-  }
-  return true;
+pub fn readStop(tag: Tag, parentColor: u32, sheets: &[str], previous: f64) -> Option<Stop> {
+  return readStopIn(tag, parentColor, "", "", sheets, previous);
 }
-
 pub fn bbox(v: &[Vertex]) -> Transform {
   x0 := v[0].p.x;
   x1 := x0;
@@ -109,11 +310,22 @@ pub fn bbox(v: &[Vertex]) -> Transform {
   return g.matrix(x1 - x0, 0.0, 0.0, y1 - y0, x0, y0);
 }
 
-// Compose before calculating coordinate percentages. Vel 72 direct -O3 can
-// alias a reassigned local matrix with the user-space viewport dimensions.
-fn gradientInverse(t: Transform, vertices: &[Vertex], userSpace: bool, tx: Transform) -> Option<Transform> {
-  if (userSpace) return g.inverse(g.multiply(t, tx));
-  return g.inverse(g.multiply(g.multiply(t, bbox(vertices)), tx));
+
+// used_paints.silk gradient: the object bounding box map and the gradient
+// transform are composed before the element's transform is applied.
+fn gradientForward(t: Transform, vertices: &[Vertex], userSpace: bool, tx: Transform) -> Transform {
+  if (userSpace) return g.multiply(t, tx);
+  return g.multiply(t, g.multiply(bbox(vertices), tx));
+}
+
+fn originOffset(value: str, horizontal: bool, metrics: &Metrics, extent: f64) -> f64 {
+  if let .Some(ref) = metadata.reference(value,horizontal) {
+    match ref {
+      .Fraction(f) => { return f*extent; },
+      .Coordinate(data) => { if let .Some(n) = metadata.evaluate(data,metrics,extent) { return n; } },
+    }
+  }
+  return value.len == 0 ? 0.5*extent : 0.0;
 }
 
 // Template transforms participate in the CSS cascade at each step. An
@@ -137,10 +349,82 @@ pub fn resourceTransform(tags: &[Tag], sheets: &[str], propertyName: str, w: f64
   return g.identity();
 }
 
-fn coordinate(chain: &[Tag], key: str, basis: f64, fallback: f64, viewport: Point) -> f64 {
+// used_transforms.silk element: the transform applies about the
+// transform-origin of the view-box reference, the unit square for
+// objectBoundingBox units or the viewport otherwise.
+fn aboutOrigin(origin: str, tx: Transform, w: f64, h: f64) -> Transform {
+  if (origin.len == 0) return tx;
+  first := scan.segment(origin,0,',',',',true);
+  a := origin[..first.contentEnd];
+  b := trimAscii(origin[first.end..]);
+  if (eq(a,"top") || eq(a,"bottom") || eq(b,"left") || eq(b,"right")) { swap := a; a = b; b = swap; }
+  metrics := Metrics.viewport(w,h);
+  x := originOffset(a,true,&metrics,w);
+  y := originOffset(b,false,&metrics,h);
+  if (x == 0.0 && y == 0.0) return tx;
+  return g.multiply(g.translate(x,y),g.multiply(tx,g.translate(-x,-y)));
+}
+
+// resourceTransform about the transform-origin of the element that
+// supplies the transform.
+fn gradientTransform(tags: &[Tag], sheets: &[str], propertyName: str, w: f64, h: f64) -> Transform {
+  for (i: usize = 0; i < tags.len; i++) {
+    attrs := tags[i].attrs;
+    inlineText := get(attrs,"style");
+    if (inlineText.len > 0 || sheets.len > 0) {
+      entries: [64]Entry = {};
+      cascade := Cascade.make(&mut entries);
+      path: [1]Element = { {tags[i].name,get(attrs,"id"),get(attrs,"class"),""} };
+      for (j: usize = 0; j < sheets.len; j++) { _ := cascade.sheet(sheets[j],path[..],Priority.make(Origin.Author)); }
+      _ := cascade.inlineStyle(inlineText);
+      value := cascade.get("transform");
+      if (value.len > 0) match cssTransform(value,w,h) {
+        .Some(tx) => { return aboutOrigin(trimAscii(property(&cascade,attrs,"transform-origin")),tx,w,h); }, .None => {}
+      };
+      attr := trimAscii(get(attrs,propertyName));
+      if (attr.len > 0) match transform(attr) {
+        .Some(tx) => { return aboutOrigin(trimAscii(property(&cascade,attrs,"transform-origin")),tx,w,h); }, .None => {}
+      };
+      continue;
+    }
+    attr := trimAscii(get(attrs,propertyName));
+    if (attr.len > 0) match transform(attr) {
+      .Some(tx) => { return aboutOrigin(trimAscii(get(attrs,"transform-origin")),tx,w,h); }, .None => {}
+    };
+  }
+  return g.identity();
+}
+
+// Hatches and meshes: transform-origin of the referencing element pivots
+// the template transform inside the units reference box, which starts at
+// the origin.
+pub fn pivotedTransform(tags: &[Tag], sheets: &[str], propertyName: str, w: f64, h: f64) -> Transform {
+  tx := resourceTransform(tags,sheets,propertyName,w,h);
+  if (tags.len == 0) return tx;
+  attrs := tags[0].attrs;
+  value := trimAscii(get(attrs,"transform-origin"));
+  inlineText := get(attrs,"style");
+  if (inlineText.len > 0 || sheets.len > 0) {
+    entries: [64]Entry = {};
+    cascade := Cascade.make(&mut entries);
+    path: [1]Element = { {tags[0].name,get(attrs,"id"),get(attrs,"class"),""} };
+    for (j: usize = 0; j < sheets.len; j++) { _ := cascade.sheet(sheets[j],path[..],Priority.make(Origin.Author)); }
+    _ := cascade.inlineStyle(inlineText);
+    styled := cascade.get("transform-origin");
+    if (styled.len > 0) value = styled;
+  }
+  if (value.len == 0) return tx;
+  pivot := match pivots.origin(value,w,h) { .Some(p) => p, .None => { return tx; } };
+  return g.multiply(g.translate(pivot.x,pivot.y),g.multiply(tx,g.translate(-pivot.x,-pivot.y)));
+}
+
+// Attributes that do not parse are not specified, so they do not hide a
+// template value. Templates of the other gradient kind have no coordinates.
+fn coordinate(chain: &[Tag], kind: str, key: str, basis: f64, fallback: f64, viewport: Point) -> f64 {
   for (i: usize = 0; i < chain.len; i++) {
+    if (!eq(chain[i].name, kind)) continue;
     value := trimAscii(get(chain[i].attrs,key));
-    if (value.len == 0) continue;
+    if (value.len == 0 || metadata.coordinate(value,false).len == 0) continue;
     direct := length(value,basis,f64FromBits(0x7ff8000000000000));
     if (f64IsFinite(direct)) return direct;
     metrics := Metrics.viewport(viewport.x,viewport.y);
@@ -164,131 +448,281 @@ fn radius(chain: &[Tag], key: str, basis: f64, fallback: f64) -> f64 {
   return fallback;
 }
 
-fn average(b: &Brush) -> u32;
+fn clamp01(value: f64) -> f64 { return m.min(m.max(value, 0.0), 1.0); }
+
+fn srgbToLinear(v: f64) -> f64 {
+  if (v <= 0.04045) return v / 12.92;
+  return pow((v + 0.055) / 1.055, 2.4);
+}
+
+fn linearToSrgb(v: f64) -> f64 {
+  if (v <= 0.0031308) return v * 12.92;
+  return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+fn byte(value: f64) -> u32 { return @cast<u32>(clamp01(value) * 255.0 + 0.5); }
+
+// Encode a premultiplied linear-light value with floating alpha.
+fn encode(channel: f64, a: f64) -> u32 {
+  if (a <= 0.0) return 0;
+  return byte(linearToSrgb(clamp01(channel / a)) * a);
+}
+
+fn channel(rgba: u32, index: usize) -> f64 {
+  return @cast<f64>((rgba >> (24 - 8 * @cast<u32>(index))) & 255);
+}
+
+fn linearStop(rgba: u32) -> [4]f64 {
+  out: [4]f64 = {};
+  for (i: usize = 0; i < 3; i++) out[i] = srgbToLinear(channel(rgba, i) / 255.0);
+  out[3] = channel(rgba, 3) / 255.0;
+  return out;
+}
+
+fn mixLinear(a: &[4]f64, b: &[4]f64, weight: f64) -> u32 {
+  alphaValue := a[3] + (b[3] - a[3]) * weight;
+  return (encode((a[0] + (b[0] - a[0]) * weight) * alphaValue, alphaValue) << 24)
+    | (encode((a[1] + (b[1] - a[1]) * weight) * alphaValue, alphaValue) << 16)
+    | (encode((a[2] + (b[2] - a[2]) * weight) * alphaValue, alphaValue) << 8) | byte(alphaValue);
+}
+
+fn lerpByte(a: u32, b: u32, wa: u32, wb: u32) -> u32 {
+  return ((a * wa + b * wb + 32768) >> 16) & 255;
+}
+
+// Interpolate straight colors with weight wb/65536, then premultiply, or
+// interpolate premultiplied colors.
+fn mix(a: u32, b: u32, wb: u32, premultiplied: bool) -> u32 {
+  wa := 65536 - wb;
+  if (premultiplied) {
+    pa := color.premultiply(a);
+    pb := color.premultiply(b);
+    return (lerpByte(pa >> 24, pb >> 24, wa, wb) << 24) | (lerpByte((pa >> 16) & 255, (pb >> 16) & 255, wa, wb) << 16)
+      | (lerpByte((pa >> 8) & 255, (pb >> 8) & 255, wa, wb) << 8) | lerpByte(pa & 255, pb & 255, wa, wb);
+  }
+  return color.premultiply((lerpByte(a >> 24, b >> 24, wa, wb) << 24)
+    | (lerpByte((a >> 16) & 255, (b >> 16) & 255, wa, wb) << 16)
+    | (lerpByte((a >> 8) & 255, (b >> 8) & 255, wa, wb) << 8) | lerpByte(a & 255, b & 255, wa, wb));
+}
+
+fn averageStop(rgba: u32, linearRgb: bool) -> [4]f64 {
+  if (linearRgb) return linearStop(rgba);
+  out: [4]f64 = {};
+  for (i: usize = 0; i < 3; i++) out[i] = channel(rgba, i) * (1.0 / 255.0);
+  out[3] = channel(rgba, 3) / 255.0;
+  return out;
+}
+
+// Integral of color(t) * alpha(t) for two straight colors.
+fn integrate(sum: &mut [4]f64, a: &[4]f64, b: &[4]f64, width: f64) {
+  for (i: usize = 0; i < 3; i++) {
+    mean := (2.0 * a[i] * a[3] + a[i] * b[3] + b[i] * a[3] + 2.0 * b[i] * b[3]) / 6.0;
+    sum[i] = sum[i] + width * mean;
+  }
+  sum[3] = sum[3] + width * (a[3] + b[3]) * 0.5;
+}
+
+// The exterior of an internally tangent repeating cone converges to the
+// offset-weighted period average. Integrate the stops before tabulation.
+fn average(stops: &[Stop], linearRgb: bool) -> u32 {
+  sum: [4]f64 = {};
+  previous := clamp01(stops[0].offset);
+  left := averageStop(stops[0].rgba, linearRgb);
+  integrate(&mut sum, &left, &left, previous);
+  for (i: usize = 1; i < stops.len; i++) {
+    offset := m.max(previous, clamp01(stops[i].offset));
+    right := averageStop(stops[i].rgba, linearRgb);
+    integrate(&mut sum, &left, &right, offset - previous);
+    previous = offset;
+    left = right;
+  }
+  integrate(&mut sum, &left, &left, 1.0 - previous);
+  if (linearRgb) return (encode(sum[0], sum[3]) << 24) | (encode(sum[1], sum[3]) << 16)
+    | (encode(sum[2], sum[3]) << 8) | byte(sum[3]);
+  return (byte(sum[0]) << 24) | (byte(sum[1]) << 16) | (byte(sum[2]) << 8) | byte(sum[3]);
+}
+
+// vector/paint.silk setStops. Each segment steps its weight in 32-bit
+// fixed point, so the table must be built in the same order.
+pub fn tabulate(b: &mut Brush, stops: &[Stop]) {
+  first := color.premultiply(stops[0].rgba);
+  last := color.premultiply(stops[stops.len - 1].rgba);
+  step := 1.0 / @cast<f64>(RAMP_SIZE - 1);
+  segment: usize = 0;
+  lo := clamp01(stops[0].offset);
+  hi := lo;
+  i: usize = 0;
+  while (i < RAMP_SIZE) {
+    t := @cast<f64>(i) * step;
+    while (segment < stops.len && hi <= t) {
+      segment++;
+      lo = hi;
+      if (segment < stops.len) hi = m.max(hi, clamp01(stops[segment].offset));
+    }
+    if (segment == stops.len) {
+      b.table[i] = last;
+      i++;
+    } else if (segment == 0) {
+      b.table[i] = first;
+      i++;
+    } else {
+      left := stops[segment - 1].rgba;
+      right := stops[segment].rgba;
+      span := hi - lo;
+      if (b.linearRgb) {
+        from := linearStop(left);
+        to := linearStop(right);
+        while (i < RAMP_SIZE && @cast<f64>(i) * step < hi) {
+          b.table[i] = mixLinear(&from, &to, (@cast<f64>(i) * step - lo) / span);
+          i++;
+        }
+        continue;
+      }
+      w := @cast<u64>((t - lo) / span * 4294967296.0);
+      dw := @cast<u64>(step / span * 4294967296.0);
+      while (i < RAMP_SIZE && @cast<f64>(i) * step < hi) {
+        rounded := (w + 32768) >> 16;
+        b.table[i] = mix(left, right, rounded < 65536 ? @cast<u32>(rounded) : 65536u32, b.premultiplied);
+        w += dw;
+        i++;
+      }
+    }
+  }
+  b.table[RAMP_SIZE] = 0;
+  if (b.tangent) {
+    if (b.spread == Spread.Pad) b.table[RAMP_SIZE] = b.dr > 0.0 ? last : first;
+    else b.table[RAMP_SIZE] = average(stops, b.linearRgb);
+  }
+}
 
 pub fn prepare(b: &mut Brush, tags: &[Tag], sheets: &[str], viewport: Point,
   vertices: &[Vertex], t: Transform, paint: Paint, foreground: u32, opacity: u8) -> bool {
   b.count = 0;
+  b.premultiplied = false;
+  b.projective = false;
   b.solid = resolve(paint, foreground, opacity);
   if (paint.id.len == 0 || vertices.len == 0) return true;
   index := gradient(tags, paint.id);
   if (index == 0) return true;
-  chain: [16]Tag = {};
+  // A gradient that exists but cannot be painted is none. The fallback
+  // color only replaces a reference that does not resolve.
+  b.solid = 0;
+  chain: [64]Tag = {};
   n: usize = 0;
-  while (index != 0 && n < 16) {
-    tag := tags[index];
-    chain[n] = tag;
-    n += 1;
-    if (b.count == 0 && !stops(b, tags, sheets, index)) return false;
-    href := get(tag.attrs, "href");
-    if (href.len == 0) href = get(tag.attrs, "xlink:href");
-    if (href.len < 2 || href[0] != '#') break;
-    index = gradient(tags, href[1..]);
+  current := index;
+  while (current != 0 && n < 64) {
+    chain[n] = tags[current];
+    n++;
+    current = template(tags, current);
   }
   attrs := chain[..n];
-  b.solid = 0;
-  if (b.count == 0) return true;
-  userSpace := eq(first(attrs, "gradientUnits"), "userSpaceOnUse");
+  userSpace := false;
+  for (i: usize = 0; i < n; i++) {
+    if let .Some(units) = metadata.units(trimAscii(get(attrs[i].attrs, "gradientUnits"))) {
+      userSpace = units == .UserSpaceOnUse;
+      break;
+    }
+  }
+  if (!userSpace) {
+    box := bbox(vertices);
+    if (box.xx == 0.0 || box.yy == 0.0) return true;
+  }
+  source := content(tags, index);
+  if (source == 0) return true;
+  stops: [1024]Stop = {};
+  count := match readStops(&mut stops, tags, sheets, index, source) { .Some(v) => v, .None => { return false; } };
+  if (count == 0) return true;
+  if (count == 1) {
+    b.solid = color.opacity(color.premultiply(stops[0].rgba), opacity);
+    return true;
+  }
   w := userSpace ? viewport.x : 1.0;
   h := userSpace ? viewport.y : 1.0;
-  b.inverse = match gradientInverse(t, vertices, userSpace, resourceTransform(attrs,sheets,"gradientTransform",w,h)) {
-    .Some(v) => v, .None => {
-      b.count = 0;
-      return true;
-    }
-  };
-  spread := first(attrs, "spreadMethod");
+  b.forward = gradientForward(t, vertices, userSpace, gradientTransform(attrs,sheets,"gradientTransform",w,h));
+  b.projective = false;
+  b.inverse = match g.inverse(b.forward) { .Some(v) => v, .None => { return true; } };
   b.spread = Spread.Pad;
-  if (eq(spread, "repeat")) b.spread = Spread.Repeat;
-  if (eq(spread, "reflect")) b.spread = Spread.Reflect;
+  for (i: usize = 0; i < n; i++) {
+    spread := trimAscii(get(attrs[i].attrs, "spreadMethod"));
+    if (eq(spread, "pad")) break;
+    if (eq(spread, "repeat")) { b.spread = Spread.Repeat; break; }
+    if (eq(spread, "reflect")) { b.spread = Spread.Reflect; break; }
+  }
   b.radial = eq(chain[0].name, "radialGradient");
-  b.linearRgb = eq(first(attrs,"color-interpolation"),"linearRGB");
+  b.linearRgb = interpolatesLinear(tags, sheets, index);
   b.opacity = opacity;
+  b.tangent = false;
   if (b.radial) {
-    cx := coordinate(attrs,"cx",w,w * 0.5,viewport);
-    cy := coordinate(attrs,"cy",h,h * 0.5,viewport);
-    fx := coordinate(attrs,"fx",w,cx,viewport);
-    fy := coordinate(attrs,"fy",h,cy,viewport);
-    diagonal := m.scaledLength(w, h) / m.sqrt(2.0);
+    cx := coordinate(attrs,"radialGradient","cx",w,w * 0.5,viewport);
+    cy := coordinate(attrs,"radialGradient","cy",h,h * 0.5,viewport);
+    fx := coordinate(attrs,"radialGradient","fx",w,cx,viewport);
+    fy := coordinate(attrs,"radialGradient","fy",h,cy,viewport);
+    // f64.hypot in the original is correctly rounded for these magnitudes.
+    diagonal := sqrt(w * w + h * h) / 1.4142135623730951;
     b.start = g.point(fx, fy);
     b.delta = g.point(cx - fx, cy - fy);
     b.radius = radius(attrs,"fr",diagonal,0.0);
     b.dr = radius(attrs,"r",diagonal,diagonal*0.5) - b.radius;
+    // Equal circles have no distribution to paint.
+    if (b.delta.x == 0.0 && b.delta.y == 0.0 && b.dr == 0.0) return true;
+    b.tangent = b.dr != 0.0 && b.delta.x*b.delta.x + b.delta.y*b.delta.y == b.dr*b.dr;
   } else {
-    x := coordinate(attrs,"x1",w,0.0,viewport);
-    y := coordinate(attrs,"y1",h,0.0,viewport);
+    x := coordinate(attrs,"linearGradient","x1",w,0.0,viewport);
+    y := coordinate(attrs,"linearGradient","y1",h,0.0,viewport);
     b.start = g.point(x, y);
-    b.delta = g.point(coordinate(attrs,"x2",w,w,viewport) - x, coordinate(attrs,"y2",h,0.0,viewport) - y);
+    b.delta = g.point(coordinate(attrs,"linearGradient","x2",w,w,viewport) - x,
+      coordinate(attrs,"linearGradient","y2",h,0.0,viewport) - y);
+    b.radius = 0.0;
     b.dr = 0.0;
+    // A zero-length vector paints the last stop everywhere.
+    if (b.delta.x == 0.0 && b.delta.y == 0.0) {
+      b.solid = color.opacity(color.premultiply(stops[count - 1].rgba), opacity);
+      return true;
+    }
   }
-  if (b.radial && b.spread != Spread.Pad && b.delta.x*b.delta.x + b.delta.y*b.delta.y == b.dr*b.dr)
-    b.solid = color.opacity(color.premultiply(average(b)),opacity);
-  if (b.count == 1 || (b.delta.x == 0.0 && b.delta.y == 0.0 && b.dr == 0.0)) {
-    if (b.count == 1 || !b.radial) b.solid = color.opacity(color.premultiply(b.stops[b.count - 1].rgba), opacity);
-    b.count = 0;
-  }
+  tabulate(b, stops[..count]);
+  b.count = count < 64 ? count : 64;
   return true;
 }
 
-// The exterior of an internally tangent repeating cone converges to
-// the period average. Integrate the linear stop intervals once per brush.
-fn average(b: &Brush) -> u32 {
-  rgba: u32 = 0;
-  for (shift: u32 = 0; shift < 32; shift += 8) {
-    previous := @cast<f64>((b.stops[0].rgba >> shift)&255);
-    total := previous*b.stops[0].offset;
-    for (i: usize = 1; i < b.count; i++) {
-      next := @cast<f64>((b.stops[i].rgba >> shift)&255);
-      total += (previous+next)*0.5*(b.stops[i].offset-b.stops[i-1].offset);
-      previous = next;
-    }
-    total += previous*(1.0-b.stops[b.count-1].offset);
-    rgba |= @cast<u32>(total+0.5) << shift;
-  }
-  return rgba;
-}
+const NOTHING: f64 = -1.0e300;
+const LIMIT_COLOR: f64 = -2.0e300;
 
-fn parameter(b: &Brush, p: Point) -> Option<f64> {
+// The gradient parameter at a gradient-space point. For a radial gradient
+// this is the largest t whose circle has a non-negative radius.
+fn parameter(b: &Brush, p: Point) -> f64 {
   x := p.x - b.start.x;
   y := p.y - b.start.y;
   square := b.delta.x * b.delta.x + b.delta.y * b.delta.y;
   dot := x * b.delta.x + y * b.delta.y;
-  if (!b.radial) return .Some(dot / square);
-  // Two-circle conical gradient. Select the greatest parameter with a
-  // non-negative radius. Points outside an exterior cone stay transparent.
+  if (!b.radial) return dot / square;
   a := square - b.dr * b.dr;
   linear := dot + b.radius * b.dr;
   c := x * x + y * y - b.radius * b.radius;
-  if (a == 0.0) {
-    if (linear == 0.0 || (linear < 0.0) == (b.dr > 0.0)) {
-      if (b.spread != Spread.Pad) return .None;
-      return .Some(b.dr > 0.0 ? 1.0 : 0.0);
-    }
-    return .Some(c / (2.0 * linear));
+  if (b.tangent) {
+    if (linear == 0.0 || (linear < 0.0) == (b.dr > 0.0)) return LIMIT_COLOR;
+    return c / (2.0 * linear);
   }
   disc := linear * linear - a * c;
-  if (disc < 0.0) return .None;
-  root := m.sqrt(disc);
-  firstRoot := (linear + root) / a;
-  secondRoot := (linear - root) / a;
-  hi := m.max(firstRoot, secondRoot);
-  lo := m.min(firstRoot, secondRoot);
-  if (b.radius + hi * b.dr >= 0.0) return .Some(hi);
-  if (b.radius + lo * b.dr >= 0.0) return .Some(lo);
-  return .None;
+  if (disc < 0.0) return NOTHING;
+  root := sqrt(disc);
+  hi := m.max((linear + root) / a, (linear - root) / a);
+  lo := m.min((linear + root) / a, (linear - root) / a);
+  if (b.radius + hi * b.dr >= 0.0) return hi;
+  if (b.radius + lo * b.dr >= 0.0) return lo;
+  return NOTHING;
 }
 
-fn spreadValue(t: f64, mode: Spread) -> f64 {
-  if (mode == Spread.Pad) return m.max(0.0, m.min(t, 1.0));
-  value := m.abs(t);
-  if (value >= 9007199254740992.0) return 0.0;
-  n := @cast<u64>(value);
-  fraction := value - @cast<f64>(n);
-  if (mode == Spread.Reflect && (n & 1) != 0) return 1.0 - fraction;
-  if (mode == Spread.Repeat && t < 0.0 && fraction != 0.0) return 1.0 - fraction;
-  return fraction;
+pub fn spreadValue(t: f64, mode: Spread) -> f64 {
+  if (mode == Spread.Repeat) return t - floor(t);
+  if (mode == Spread.Reflect) {
+    value := t - 2.0 * floor(t * 0.5);
+    return value > 1.0 ? 2.0 - value : value;
+  }
+  return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
 }
 
+// Continuous interpolation between stored stops, for CSS mask gradients.
 pub fn ramp(b: &Brush, t: f64) -> u32 {
   if (t < b.stops[0].offset) return b.stops[0].rgba;
   for (i: usize = 1; i < b.count; i++) {
@@ -308,11 +742,76 @@ pub fn ramp(b: &Brush, t: f64) -> u32 {
   return b.stops[b.count - 1].rgba;
 }
 
+// vector/paint.silk shadeSpan: for an affine paint, a focal point at the
+// center of a circle with a zero focal radius is the distance over the
+// radius.
+fn spanParameter(b: &Brush, p: Point) -> f64 {
+  if (b.radial && b.radius == 0.0 && b.delta.x == 0.0 && b.delta.y == 0.0) {
+    x := p.x - b.start.x;
+    y := p.y - b.start.y;
+    return sqrt(x * x + y * y) * (1.0 / b.dr);
+  }
+  return parameter(b, p);
+}
+
+fn lookup(b: &Brush, t: f64) -> u32 {
+  if (t == LIMIT_COLOR) return b.table[RAMP_SIZE];
+  if (t == NOTHING || !f64IsFinite(t)) return 0;
+  return b.table[@cast<usize>(spreadValue(t, b.spread) * @cast<f64>(RAMP_SIZE - 1) + 0.5)];
+}
+
+// The premultiplied ramp color at a gradient-space point.
+pub fn at(b: &Brush, p: Point) -> u32 {
+  return lookup(b, spanParameter(b, p));
+}
+
+// Paint the gradient through a projective map from its space to device
+// space, as setProjective does.
+pub fn project(b: &mut Brush, plane: &Homography) -> bool {
+  if (b.count == 0) return true;
+  forward := match plane.compose(&Homography.fromAffine(b.forward)) { .Ok(v) => v, .Err(_) => { return false; } };
+  match paintInverse(&forward) {
+    .Ok(found) => match found {
+      .Some(v) => { b.homography = v; b.projective = true; },
+      .None => { b.count = 0; b.solid = 0; },
+    },
+    .Err(_) => { return false; },
+  };
+  return true;
+}
+
+pub fn sample(b: &Brush, x: usize, y: usize) -> u32;
+
+// vector/paint.silk shadeSpan for the pixel x of a span that starts at
+// start: the gradient position of the span start is stepped along the row,
+// so the result depends on the span as in the original.
+pub fn sampleInSpan(b: &Brush, x: usize, y: usize, start: usize) -> u32 {
+  if (b.count == 0) return b.solid;
+  if (b.projective) return sample(b, x, y);
+  origin := g.mapPoint(b.inverse, g.point(@cast<f64>(start) + 0.5, @cast<f64>(y) + 0.5));
+  k := @cast<f64>(x - start);
+  inv := b.inverse;
+  if (!b.radial) {
+    t0 := parameter(b, origin);
+    dt := parameter(b, g.point(origin.x + inv.xx, origin.y + inv.yx)) - t0;
+    if (!f64IsFinite(t0) || !f64IsFinite(dt)) return 0;
+    return color.opacity(lookup(b, t0 + k * dt), b.opacity);
+  }
+  if (b.radius == 0.0 && b.delta.x == 0.0 && b.delta.y == 0.0) {
+    inverseRadius := 1.0 / b.dr;
+    dx := origin.x + k * inv.xx - b.start.x;
+    dy := origin.y + k * inv.yx - b.start.y;
+    return color.opacity(lookup(b, sqrt(dx * dx + dy * dy) * inverseRadius), b.opacity);
+  }
+  return color.opacity(lookup(b, parameter(b, g.point(origin.x + k * inv.xx, origin.y + k * inv.yx))), b.opacity);
+}
+
 pub fn sample(b: &Brush, x: usize, y: usize) -> u32 {
   if (b.count == 0) return b.solid;
-  p := g.mapPoint(b.inverse, g.point(@cast<f64>(x) + 0.5, @cast<f64>(y) + 0.5));
-  t := match parameter(b, p) { .Some(v) => v, .None => { return b.solid; } };
-  if (!f64IsFinite(t)) return 0;
-  rgba := ramp(b, spreadValue(t, b.spread));
-  return color.opacity(color.premultiply(rgba), b.opacity);
+  device := g.point(@cast<f64>(x) + 0.5, @cast<f64>(y) + 0.5);
+  if (b.projective) {
+    p := match b.homography.project(device) { .Some(v) => v, .None => { return 0; } };
+    return color.opacity(lookup(b, parameter(b, p)), b.opacity);
+  }
+  return color.opacity(at(b, g.mapPoint(b.inverse, device)), b.opacity);
 }
