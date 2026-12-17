@@ -14,6 +14,9 @@
 // keeps running between frames.
 import { WindowHost } from './window-host.js';
 
+// window-host.js's event kind for a window asked to close.
+const CLOSE_REQUESTED = 7;
+
 const SHADER = `
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var linear: sampler;
@@ -120,7 +123,13 @@ const MATH = {
   ceil: Math.ceil, trunc: Math.trunc, atan2: Math.atan2, pow: Math.pow, exp: Math.exp, log: Math.log,
   hypot: Math.hypot, fabs: Math.abs, fmod: (x, y) => x % y,
   sinf: Math.sin, cosf: Math.cos, logf: Math.log, expf: Math.exp, powf: Math.pow, sqrtf: Math.sqrt,
+  fma: (x, y, z) => x * y + z, fmaf: (x, y, z) => Math.fround(x * y + z),
   roundf: x => (x < 0 ? -Math.round(-x) : Math.round(x)),
+  // C fmin/fmax: a NaN operand gives the other one.
+  fmin: (x, y) => (x !== x ? y : y !== y ? x : Math.min(x, y)),
+  fmax: (x, y) => (x !== x ? y : y !== y ? x : Math.max(x, y)),
+  fminf: (x, y) => (x !== x ? y : y !== y ? x : Math.min(x, y)),
+  fmaxf: (x, y) => (x !== x ? y : y !== y ? x : Math.max(x, y)),
 };
 
 // Draws module frames on window canvases through one WebGPU device.
@@ -252,8 +261,11 @@ class Presenter {
  * Instantiates `wasm` and calls `entry` (default `ui_web_main`) through JSPI.
  * Resolves to the entry point's return code when the app ends. `started`
  * hears `{ host, presenter, instance }` once the module is running.
+ * `imports` adds functions the module imports from `env`, and `windows`
+ * hears `{ close(id) }`, which asks a window to close as a desktop's close
+ * button would.
  */
-export async function runApp({ wasm, container = document.body, entry = 'ui_web_main', started } = {}) {
+export async function runApp({ wasm, container = document.body, entry = 'ui_web_main', started, imports = {}, windows } = {}) {
   const problem = unsupported();
   if (problem) throw new Error(problem);
   const adapter = await navigator.gpu.requestAdapter();
@@ -269,6 +281,7 @@ export async function runApp({ wasm, container = document.body, entry = 'ui_web_
     ...heap(() => memory),
     ...host.suspendingImports,
     silkui_web_present: (window, ptr, width, height) => presenter.present(window, ptr, width, height),
+    ...imports,
   };
   const source = typeof wasm === 'string' || wasm instanceof URL ? fetch(wasm) : wasm;
   const { instance } = source instanceof Promise || source instanceof Response
@@ -276,6 +289,10 @@ export async function runApp({ wasm, container = document.body, entry = 'ui_web_
     : await WebAssembly.instantiate(source, { env });
   memory = instance.exports.memory;
   host.attach(instance);
+  windows?.({
+    close: id => host.push({ kind: CLOSE_REQUESTED, window: id, code: 0, named: 0, modifiers: 0, flags: 0, count: 0, phase: 0,
+      x: 0, y: 0, dx: 0, dy: 0, value: 0, start: 0n, end: 0n, texts: [] }),
+  });
   started?.({ host, presenter, instance });
   try {
     return await host.promising(entry)();
