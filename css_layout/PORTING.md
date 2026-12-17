@@ -149,6 +149,13 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - `Result` constructors are `.Ok(x)` and `.Err(e)`. The unit value is `{}`: `.Ok({})`.
 - Match arms end with `,`: `.Some(v) => v, .None => 0,`.
 - A block arm yields its last expression when that expression has no `;`.
+- Silk `return Intrinsic.trap(msg)` (a `never` value) becomes `trap(msg); unsafe { @unreachable(); }`;
+  the translator writes it. An arm `None => Intrinsic.trap(..)` that yields a reference becomes a
+  statement `match` with `return` in the other arm, then the trap (`ContributionMemos.ensure`).
+- `if let .Some(v) = e { .. }` with no `else` becomes `match e { .Some(v) => { .. }, _ => {}, }`
+  (the translator writes it). `opt.isNone()` does not exist: match on the option.
+- A `&mut` local cannot be pointed elsewhere (V0084): `let mut seen = &mut s.a; if c { seen = &mut s.b }`
+  becomes `seen := c ? &mut s.b : &mut s.a;`.
 - `unsafe { @unreachable() }` cannot be an arm value (V0022). Return from the arm, or put the
   `match` in statement form and call `trap` after it.
 - There is no `()` type; use `Unit`.
