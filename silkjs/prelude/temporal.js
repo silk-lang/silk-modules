@@ -7992,6 +7992,9 @@
   installNative(PlainYearMonth.prototype, { until: 421, since: 422 }, Duration.prototype);
   installNative(PlainYearMonth.prototype, { toPlainDate: 416 }, PlainDate.prototype);
   installNative(PlainMonthDay.prototype, { toPlainDate: 507 }, PlainDate.prototype);
+  installNative(PlainDate.prototype, { toPlainDateTime: 124 }, PlainDateTime.prototype);
+  installNative(PlainDate.prototype, { toPlainYearMonth: 125 }, PlainYearMonth.prototype);
+  installNative(PlainDate.prototype, { toPlainMonthDay: 126 }, PlainMonthDay.prototype);
   installNative(PlainDate.prototype, { toZonedDateTime: 127 }, ZonedDateTime.prototype);
 
   // .bundle/polyfill/legacydate.mjs
