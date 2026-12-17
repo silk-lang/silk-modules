@@ -21,7 +21,7 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gate 19, backend capabilities and WebGl2Sdr graph checks (m4) | `gfx_render/tests/main.vel` `gateBackendValidation` | covered, added here |
 | gates 20, 21, 22 | `gfx/engine/example` | covered |
 | gate 23, shader graph | `gfx/shader_checks.vel`, motion binding tests | partial: WGSL generation and validation are checked, the full Silk node matrix is not |
-| gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch now carries Silk's kernels and checks but was not compiled or run here |
+| gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch carries Silk's kernels and checks and cross-compiles for arm64 and x86_64 macOS (`gfx/metal_escape/cross.sh`), not run on Apple hardware |
 | M0 gates 1, 2, 3 | `gfx_render/tests`, `motion/gates`, engine example (overlay part) | covered |
 | M1 gates 1, 2, 4 | `motion/gates`, engine example (world planes) | covered |
 | M1 gate 3, frame DAG with Mode 2 canvas node and backdrop filter chrome | `gfx/dag_checks.vel` | partial: DAG only |
@@ -31,8 +31,8 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | M3 gate 1 | `motion/gates` | covered |
 | plan_m2, plan_m3, m3a, m3b, m3b2 | engine example, `motion/gates`, `gfx/svg/tests` | covered by the gates above where they share assertions; no separate mapping |
 | gfx-api gate A, headless UI, extrusion, sparse draw and overlay at scale 2 | `gfx/api/tests/main.vel` | covered, added here |
-| gfx-api gate B, collection-only font registration | none | missing |
-| gfx-api gate C, cold zero-copy SVG fonts | none | missing |
+| gfx-api gate B, collection-only font registration | `gfx/api/tests/main.vel` | covered |
+| gfx-api gate C, cold zero-copy SVG fonts | `gfx/api/tests/main.vel` | covered, plus a check that the cold lazy source stays unopened |
 | gfx-api gate D, CanvasEngine shared image negotiation | `gfx/engine/example` RGBA and BGRA canvas tests | partial: zero-copy and CPU paths, resize and opaque default are exercised, the cross-device presenter consumer is not |
 | gfx-api gate E, device loss | `gfx/api/tests/main.vel`, engine example | covered |
 | gfx-api gate F, input dispatch and events | `gfx/api/tests/main.vel` | covered, added here |
