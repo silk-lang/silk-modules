@@ -13,12 +13,13 @@ import std.mem.layout { AllocError }
 pub import silkui.virtual_list { VirtualList, VirtualItem, VirtualOptions, VirtualRange }
 pub import silkui.role { Role, Orientation }
 pub import silkui.root_protocol { RootOptions, FIRST_ROOT }
+pub import silkui.rich { Atom, MarkSpan }
 import silkui.role { implicitLevel, implicitRole, activates, composite, itemOf, vertical }
 
 pub const NONE: u32 = 0xffffffff;
 pub const NOT_FOCUSABLE: i32 = -2147483648;
 pub enum NodeKind : u8 { Box, Text, Image, Icon, Input, Canvas }
-pub enum Status : u8 { Ok, UnknownNode, IdInUse, WrongKind, BadMove, OutOfRange, BadRules, BadVirtualList }
+pub enum Status : u8 { Ok, UnknownNode, IdInUse, WrongKind, BadMove, OutOfRange, BadRules, BadVirtualList, BadElement, NeedsRoots }
 pub struct Failure {
   pub index: usize,
   pub reason: Status,
@@ -291,6 +292,37 @@ pub enum Mutation {
   // rows are bound with Roots.bindList, since a mutation holds no slices.
   SetVirtualList(u32, usize, VirtualOptions),
   ClearVirtualList(u32),
+  // Live SVG elements of an icon node, as in ui-protocol. Element 0 is the
+  // svg root; the client numbers the others. SvgInsert(node, element, tag,
+  // parent, before) makes or moves an element, before NO_ELEMENT puts it
+  // last. SvgRemove of element 0 ends the live svg. SvgAttribute(node,
+  // element, name, value, present) sets or, without present, removes an
+  // attribute. Only silkui.roots keeps live svgs; a single tree answers
+  // NeedsRoots.
+  SvgInsert(u32, u32, str, u32, u32),
+  SvgRemove(u32, u32),
+  SvgAttribute(u32, u32, str, str, bool),
+  // SetCanvasSurface(node, surface, width, height, opaque) makes a canvas
+  // node show a client GPU surface with that natural size; surface NONE
+  // takes it away. Commands and pixels carry slices, so send them with
+  // Roots.setCanvas and Roots.setCanvasPixels. Only silkui.roots keeps
+  // canvases; a single tree answers NeedsRoots.
+  SetCanvasSurface(u32, u32, u32, u32, bool),
+  // Image and icon resources that SetSource names. LoadImage and LoadIcon
+  // ask the host to fetch a URL; ReleaseResource forgets a resource. Bytes
+  // and decoded images go through Roots.defineImage, defineIcon and
+  // defineDecodedImage. Only silkui.roots keeps resources; a single tree
+  // answers NeedsRoots.
+  LoadImage(u32, str),
+  LoadIcon(u32, str),
+  ReleaseResource(u32),
+  // Rich inputs: Format(node, mark, on) turns a mark on or off over the
+  // selection, or for the text typed next; InsertAtom(node, start, end,
+  // atom) replaces a byte range with an atom. Set the value, marks and
+  // atoms with Roots.setRichText. Only silkui.roots keeps rich inputs; a
+  // single tree answers NeedsRoots.
+  Format(u32, u32, bool),
+  InsertAtom(u32, usize, usize, Atom),
 }
 
 fn relativeEdges(e: layout.Edges) -> bool {
@@ -348,6 +380,48 @@ pub struct RootState {
 
 // A single headless root with client-chosen ids. Slots are addressed directly,
 // so moving, inspecting and dispatching to an existing node never allocates.
+// Node state that the cascade sets besides the layout style.
+pub struct Flags {
+  pub level: i32,
+  pub isolated: bool,
+  pub touch: u8,
+  pub pointer: PointerEvents,
+  pub transparent: bool,
+  pub inheritVisibility: bool,
+  // 0 none, 1 drag, 2 no-drag, 3 inherit.
+  pub region: u8,
+  pub select: UserSelect,
+  pub noAnchor: bool,
+  pub overflow: Overflow,
+}
+
+impl Flags {
+  pub fn fromCss(cascade: &Cascade) -> Flags {
+    pointer := cascade.get("pointer-events");
+    region := cascade.get("app-region");
+    seen := cascade.get("visibility");
+    select := cascade.get("user-select");
+    out: Flags = {
+      .level=stack.level(cascade.get("z-index")),
+      .isolated=stack.isolates(cascade),
+      .touch=touchAction(cascade.get("touch-action")),
+      .pointer=text.eqIgnoreAsciiCase(pointer,"none") ? PointerEvents.None :
+        (text.eqIgnoreAsciiCase(pointer,"auto") ? PointerEvents.Auto : PointerEvents.Inherit),
+      .transparent=styleValues.opacity(cascade.get("opacity"))==0,
+      .inheritVisibility=seen.len==0 || text.eqIgnoreAsciiCase(seen,"inherit") || text.eqIgnoreAsciiCase(seen,"unset"),
+      .region=text.eqIgnoreAsciiCase(region,"drag") ? 1u8 : (text.eqIgnoreAsciiCase(region,"no-drag") ? 2u8 :
+        (text.eqIgnoreAsciiCase(region,"inherit") ? 3u8 : 0u8)),
+      .select=text.eqIgnoreAsciiCase(select,"none") ? UserSelect.None :
+        (text.eqIgnoreAsciiCase(select,"all") ? UserSelect.All :
+        (text.eqIgnoreAsciiCase(select,"text") ? UserSelect.Text :
+        (text.eqIgnoreAsciiCase(select,"contain") ? UserSelect.Contain : UserSelect.Auto))),
+      .noAnchor=text.eqIgnoreAsciiCase(cascade.get("overflow-anchor"),"none"),
+      .overflow=overflowFromCss(cascade),
+    };
+    return out;
+  }
+}
+
 pub struct Tree<'a> {
   nodes: &'a mut [Node],
   rules: &'a [KeyRule],
@@ -700,37 +774,47 @@ impl<'a> Tree<'a> {
   // Extended layout projections (heterogeneous grid tracks, named lines,
   // container units) still publish the same interaction and scrolling state.
   pub fn publishCss(self: &mut Self, id: u32, cascade: &Cascade, style: Style) -> Status {
+    flags:=Flags.fromCss(cascade);
+    return self.publishFlags(id,&flags,style);
+  }
+
+  // Whether publishFlags would leave the node's state as it is.
+  pub fn sameFlags(self: &Self, id: u32, flags: &Flags) -> bool {
+    if (!self.contains(id)) return false;
+    n := &self.nodes[id];
+    o := n.scroll.overflow;
+    f := flags.overflow;
+    region := flags.region==1 ? AppRegion.Drag : (flags.region==2 ? AppRegion.NoDrag : AppRegion.None);
+    return n.zIndex==flags.level && n.isolated==flags.isolated && n.touch==flags.touch &&
+      n.pointerEvents==flags.pointer && n.transparent==flags.transparent && flags.region!=3 && n.appRegion==region &&
+      n.behavior.userSelect==flags.select && n.noAnchor==flags.noAnchor &&
+      (n.kind!=NodeKind.Box || (o.clipX==f.clipX && o.clipY==f.clipY && o.scrollX==f.scrollX && o.scrollY==f.scrollY &&
+      o.containX==f.containX && o.containY==f.containY));
+  }
+
+  // The same publication from values a styling driver kept in its
+  // computed styles, without the cascade.
+  pub fn publishFlags(self: &mut Self, id: u32, flags: &Flags, style: Style) -> Status {
     if (!self.contains(id)) return Status.UnknownNode;
-    level:=stack.level(cascade.get("z-index"));
-    isolated:=stack.isolates(cascade);
+    level:=flags.level;
+    isolated:=flags.isolated;
     if (self.nodes[id].zIndex!=level || self.nodes[id].isolated!=isolated) self.invalidate();
     self.nodes[id].zIndex=level;
     self.nodes[id].isolated=isolated;
-    self.nodes[id].touch = touchAction(cascade.get("touch-action"));
-    pointer := cascade.get("pointer-events");
-    self.nodes[id].pointerEvents = text.eqIgnoreAsciiCase(pointer,"none") ? PointerEvents.None :
-      (text.eqIgnoreAsciiCase(pointer,"auto") ? PointerEvents.Auto : PointerEvents.Inherit);
-    self.nodes[id].transparent = styleValues.opacity(cascade.get("opacity"))==0;
-    region := cascade.get("app-region");
+    self.nodes[id].touch = flags.touch;
+    self.nodes[id].pointerEvents = flags.pointer;
+    self.nodes[id].transparent = flags.transparent;
     parent := self.nodes[id].parent;
-    if (parent!=NONE && self.nodes[parent].style.visibility!=.Visible) {
-      seen:=cascade.get("visibility");
-      if (seen.len==0 || text.eqIgnoreAsciiCase(seen,"inherit") || text.eqIgnoreAsciiCase(seen,"unset")) {
-        style.visibility=self.nodes[parent].style.visibility;
-        style.collapse=style.visibility==.Collapse;
-      }
+    if (parent!=NONE && self.nodes[parent].style.visibility!=.Visible && flags.inheritVisibility) {
+      style.visibility=self.nodes[parent].style.visibility;
+      style.collapse=style.visibility==.Collapse;
     }
-    self.nodes[id].appRegion = text.eqIgnoreAsciiCase(region,"drag") ? AppRegion.Drag :
-      (text.eqIgnoreAsciiCase(region,"no-drag") ? AppRegion.NoDrag :
-      (parent != NONE && text.eqIgnoreAsciiCase(region,"inherit") ? self.nodes[parent].appRegion : AppRegion.None));
+    self.nodes[id].appRegion = flags.region==1 ? AppRegion.Drag : (flags.region==2 ? AppRegion.NoDrag :
+      (parent != NONE && flags.region==3 ? self.nodes[parent].appRegion : AppRegion.None));
     if (self.nodes[id].appRegion==.Drag) self.hasDragRegion=true;
-    select := cascade.get("user-select");
-    self.nodes[id].behavior.userSelect = text.eqIgnoreAsciiCase(select,"none") ? UserSelect.None :
-      (text.eqIgnoreAsciiCase(select,"all") ? UserSelect.All :
-      (text.eqIgnoreAsciiCase(select,"text") ? UserSelect.Text :
-      (text.eqIgnoreAsciiCase(select,"contain") ? UserSelect.Contain : UserSelect.Auto)));
-    self.nodes[id].noAnchor = text.eqIgnoreAsciiCase(cascade.get("overflow-anchor"),"none");
-    overflow:=overflowFromCss(cascade);
+    self.nodes[id].behavior.userSelect = flags.select;
+    self.nodes[id].noAnchor = flags.noAnchor;
+    overflow:=flags.overflow;
     if (style.contents && id!=self.rootId) overflow={};
     if (self.nodes[id].kind == NodeKind.Box) { _ := self.setOverflow(id, overflow); }
     return self.setStyle(id, style);
@@ -1041,6 +1125,15 @@ impl<'a> Tree<'a> {
       .SetSelection(id, _, _) => self.inputStatus(id),
       .SetVirtualList(_, _, _) => Status.BadVirtualList,
       .ClearVirtualList(id) => self.clearList(id),
+      .SvgInsert(_, _, _, _, _) => Status.NeedsRoots,
+      .SvgRemove(_, _) => Status.NeedsRoots,
+      .SvgAttribute(_, _, _, _, _) => Status.NeedsRoots,
+      .SetCanvasSurface(_, _, _, _, _) => Status.NeedsRoots,
+      .LoadImage(_, _) => Status.NeedsRoots,
+      .LoadIcon(_, _) => Status.NeedsRoots,
+      .ReleaseResource(_) => Status.NeedsRoots,
+      .Format(_, _, _) => Status.NeedsRoots,
+      .InsertAtom(_, _, _, _) => Status.NeedsRoots,
     };
   }
 
@@ -1200,7 +1293,7 @@ impl<'a> Tree<'a> {
       self.nodes[id].layoutId = index;
       if (self.nodes[id].first == NONE && !self.nodes[id].style.skipsContents()) {
         m := self.nodes[id].measurement;
-        if (self.nodes[id].kind == .Canvas && m.maxWidth > 0 && m.height > 0) {
+        if ((self.nodes[id].kind == .Canvas || self.nodes[id].kind == .Image) && m.maxWidth > 0 && m.height > 0) {
           if (!t.setNaturalSize(index,{.width=.Some(m.maxWidth),.height=.Some(m.height),.aspectRatio=m.maxWidth/m.height})) return false;
         } else if (!t.setMeasurement(index,m)) return false;
       }
@@ -1806,22 +1899,34 @@ impl<'a> Tree<'a> {
   }
 
   // Outlines and text shadows may extend beyond a node's own border box.
+  // Overflow clips to the padding box. An absolutely positioned box
+  // escapes the clips of static ancestors below its containing block,
+  // and a fixed box escapes every ancestor clip above it.
   pub fn clipToAncestors(self: &Self,id: u32,box: Rect) -> Option<Rect> {
     if (id>=self.nodes.len || self.nodes[id].style.visibility!=.Visible) return .None;
     right := box.x + box.width;
     bottom := box.y + box.height;
     fixed := self.nodes[id].style.position == .Fixed;
+    escaping := self.nodes[id].style.position == .Absolute;
     for (i := self.nodes[id].parent; i != NONE && !fixed; i = self.nodes[i].parent) {
-      fixed = self.nodes[i].style.position == .Fixed;
+      position := self.nodes[i].style.position;
+      fixed = position == .Fixed;
+      if (escaping && position == .Static && !self.nodes[i].isolated) continue;
+      escaping = position == .Absolute;
       o := self.nodes[i].scroll.overflow;
       r := self.nodes[i].bounds;
+      b := self.nodes[i].style.border;
+      left := r.x + b.left.pixels;
+      top := r.y + b.top.pixels;
+      end := r.x + r.width - b.right.pixels;
+      foot := r.y + r.height - b.bottom.pixels;
       if (o.clipX || o.scrollX || self.nodes[i].style.containsPaint() || self.nodes[i].virtualPort) {
-        if (box.x < r.x) box.x = r.x;
-        if (right > r.x + r.width) right = r.x + r.width;
+        if (box.x < left) box.x = left;
+        if (right > end) right = end;
       }
       if (o.clipY || o.scrollY || self.nodes[i].style.containsPaint() || self.nodes[i].virtualPort) {
-        if (box.y < r.y) box.y = r.y;
-        if (bottom > r.y + r.height) bottom = r.y + r.height;
+        if (box.y < top) box.y = top;
+        if (bottom > foot) bottom = foot;
       }
     }
     if (right <= box.x || bottom <= box.y) return .None;

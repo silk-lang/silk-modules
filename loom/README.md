@@ -107,6 +107,32 @@ vel run --target loom-host-tests --backend=llvm
 LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
 ```
 
+## Declarative tree views
+
+[loom.ui](ui.vel) builds a retained SilkUI tree from a declarative view, like upstream Loom's `View<M>` and `Node<M>`. The view is a plain function from the model to a node:
+
+```vel
+fn view(m: &Counter, h: &View<Msg>) -> Node<Msg> {
+  return h.column().padding(8).gap(4)
+    .child(h.number(@cast<i64>(m.count)))
+    .child(h.button("Add").width(80).hover("background-color:#eef").disabled(m.count >= 10).onClick(Msg.Add));
+}
+```
+
+The easiest host is the [tree driver](tree.vel): `Driver<A, M>.declarative(allocator, runtime, nodes.len, view)` renders when the model changes, runs layout, routes events and works with `Harness` and the window host like a hand-written tree view. To drive it yourself, make one `Ui<M>.make(allocator, nodes.len)` per tree, call `ui.render(&mut tree, model, view)` after every update and `ui.dispatch(&mut runtime, view, &input)` for every event. Keep the tree alive between renders, because it holds the root and focus.
+
+* **Diff.** The first render creates a container box and makes it the tree root. Later renders reconcile each parent's children with [loom.diff](diff.vel), keep the tree IDs of matched nodes and only write what changed. Use `key` or `keyText` on siblings that move. `fragment`, `when`, `each`, `enumerate` and `none` build conditional and repeated children without wrapper nodes.
+* **Events.** `dispatch` reruns the view in dispatch mode and calls only the handlers for the event's kind, then delivers them along the event path with capture, target and bubble phases. Handlers return a message or a `Reply` that can stop propagation or prevent the default. Unhandled key presses and root-relative link clicks fall through to the runtime as with [dispatch](dispatch.vel). A view that changed shape since the last render is not dispatched to; render first.
+* **Styles.** `style`, `hover`, `active`, `focused` and `focusVisible` take CSS declaration blocks, and shortcuts such as `width`, `padding`, `gap`, `grow`, `background`, `color`, `cursor`, `transition`, `customProperty` and `dragRegion` add to them. Each changed node is cascaded with `tree.applyCss`; `ui.metrics` sets the viewport and font units. The driver restyles state styles after hover, press and focus changes; hosts that drive `Ui` directly call `ui.restyle(&mut tree, hover)`.
+* **Lazy subtrees.** `h.lazy(key, version, || view)` copies the last render's subtree while `version` matches, without running the view or diffing its children. The version must cover everything the subtree reads, including nested lazy subtrees. Dispatch always runs the view.
+* **Overlays and anchors.** `h.overlay(key)` makes a layer over the whole view, mounted under the container wherever the view declares it, so its events do not bubble into the declaring node. `anchor(key)` names a node and `anchored(key, options)` places a node below or above it with [silkui.anchors](../silkui/anchors.vel) after each layout.
+* **Virtual lists.** `h.virtualList(key, count, options, itemKey, row)` mounts only the rows near its viewport. Give it a height. After each layout `ui.settle` measures the rows and asks for a new render when the window moves, which the driver does on its own.
+* **Paint.** Each restyle also projects the node's cascade into a paint style, with text inheriting its parent's color. `ui.look(id)` returns one and `ui.paints(styles[..])` fills a `[N]Paint` by tree ID for `silkui.paint.render` or `Host.present`. Images, decoration lines and glyph masks are not kept.
+* **Text.** Each node's font (size, weight, style, family list and line height) inherits from its parents' cascades like CSS, readable with `ui.font(id)`. Give the view a measurer with `ui.measureWith(hook)`, and text nodes get layout measurements in their own font; changed text and parent font or color changes reach unchanged descendants. [TextMeasurer](ui_text.vel) measures with [silkui.text](../silkui/TEXT.md): make one over a `TextSystem` with the faces and pass `measurer.hook()`. It registers one shaping style per font. A `Measurer` from [loom.ui_font](ui_font.vel) can wrap any other text engine.
+* **Child components.** A `Part<A, P, CM, O>` gives a component's `init`, `same`, `propsChanged`, `update` and `view`. `h.child(part, key, props, map)` mounts it with its own model and messages, keeps the model while the key and part stay, calls `propsChanged` when `same` says the props differ, and passes each output through `map` to the parent. Child handlers take part in the same capture and bubble walk as the parent's; a parent sees child updates as rendered messages. Use `h.allocator()` for props that own their data.
+
+[The tests](ui_tests.vel) port upstream's chained builder, control flow and event trace view tests, and cover the driver, lazy subtrees, overlays, virtual lists and child components. Grid track sizes, painted images, shared values, child subscriptions, canvases and image sources are not in `loom.ui` yet.
+
 ## Application scheduling and canvas frames
 
 [Background commands](compute.vel) run on a SilkUI work pool. Pass a pool handle, group ID, optional wake callback, owned input and worker function to `Compute<T>.start`. The worker should check its cancellation token during long operations. Consume the result once with `poll`. Dropping a task requests cancellation. A `Latest<T>` slot cancels a prior command when a replacement starts successfully. When `T` is the application's message type, `slot.deliver(&mut runtime)` runs the update on the application thread. [The command tests](compute_tests.vel) cover wakeups, delivery, replacement and cancellation before and after the worker finishes.

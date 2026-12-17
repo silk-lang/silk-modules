@@ -1,5 +1,5 @@
 import { registerHooks } from 'node:module';
-import { watchFile, existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
 import { pathToFileURL,fileURLToPath } from 'node:url';
 import { install, frame, snapshot, testId } from './bridge.mjs';
 import { installWebViews } from './webviews.mjs';
@@ -66,9 +66,10 @@ if (url && sidecar.pathname.endsWith('.js')) {
 if (args.includes('--watch')) {
   const stamp=entry+'.stamp';
   const version=readFileSync(stamp,'utf8');
-  watchFile(stamp,{interval:200},()=>{
+  // Poll as upstream does, every 200 ms. This needs no fs.watchFile.
+  setInterval(()=>{
     if (existsSync(stamp) && readFileSync(stamp,'utf8')!==version) process.exit(75);
-  });
+  },200);
 }
 // A failing entry must be visible to the command line.
 process.removeListener('uncaughtException', __ui.report);

@@ -1,0 +1,224 @@
+// GPU device lifecycle from gfx/modules/gpu/src/device.silk: blocking and
+// pollable creation, latched loss reporting and generation invalidation.
+// The WebGPU device owns its instance, adapter and queue.
+import webgpu { Device, DeviceRequest, GpuError, RequestState, Handle as GpuHandle }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+import std.mem.ops { replace }
+import std.collections.bytes { ByteBuf }
+
+pub struct StaleGeneration { pub expectedGeneration: u64, pub actualGeneration: u64 }
+
+pub enum GfxError {
+  DeviceLost(u32),
+  StaleDeviceResource(StaleGeneration),
+  ValidationFailed,
+  GraphCycle,
+  DuplicateUiEncode,
+  DuplicateGpuSceneEncode,
+  UnsupportedFormat(u32),
+  UnsupportedOnBackend,
+  ReadbackFailed,
+  InvalidHandle,
+  OutOfMemory,
+  WebGpu(GpuError),
+}
+
+pub fn gpuError(e: GpuError) -> GfxError {
+  if (e == GpuError.Allocation) return .OutOfMemory;
+  return .WebGpu(e);
+}
+
+pub fn gpu<T>(r: Result<T,GpuError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(gpuError(e)) };
+}
+
+// Strict math keeps shader results identical across optimisation levels.
+// The adapter decides whether the feature exists.
+pub const STRICT_SHADER_FEATURE: u32 = 0x0005002e;
+
+const MAX_FEATURES: usize = 16;
+
+struct FeatureList { values: [16]u32, count: usize }
+
+fn chooseFeatures(request: &DeviceRequest, extra: &[u32]) -> FeatureList {
+  list: FeatureList = {};
+  if (request.hasFeature(STRICT_SHADER_FEATURE)) {
+    list.values[0] = STRICT_SHADER_FEATURE;
+    list.count = 1;
+  }
+  for (i: usize = 0; i < extra.len && list.count < MAX_FEATURES; i++) {
+    if (!request.hasFeature(extra[i])) continue;
+    seen := false;
+    for (j: usize = 0; j < list.count; j++) if (list.values[j] == extra[i]) seen = true;
+    if (!seen) { list.values[list.count] = extra[i]; list.count++; }
+  }
+  return list;
+}
+
+fn acquire(a: AllocRef, path: str, backend: u32, extra: &[u32]) -> Result<Device,GfxError> {
+  request := try gpu<DeviceRequest>(DeviceRequest.start(a,path,{ .backendType=backend }));
+  try gpu<bool>(request.wait());
+  list := chooseFeatures(&request,extra);
+  try gpu<bool>(request.startDeviceWith({ .label="silk-gfx", .features=list.values[..list.count], .requiredLimits=.None }));
+  try gpu<bool>(request.wait());
+  return gpu<Device>(request.finish());
+}
+
+// Owned WebGPU device with a generation counter. Resources created before
+// recreate() carry the earlier generation and are rejected afterwards.
+pub owned struct GfxDevice {
+  pub device: Device,
+  pub generation: u64,
+  alloc: AllocRef,
+  path: ByteBuf,
+  backend: u32,
+}
+
+impl GfxDevice {
+  fn wrap(a: AllocRef, path: str, backend: u32, device: Device, generation: u64) -> Result<Self,GfxError> {
+    copy := match ByteBuf.fromStr(a,path) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    g: GfxDevice = { .device=device, .generation=generation, .alloc=a, .path=copy, .backend=backend };
+    return .Ok(g);
+  }
+
+  pub fn createWithRequiredFeatures(a: AllocRef, path: str, backend: u32, extraFeatures: &[u32])
+      -> Result<Self,GfxError> {
+    device := try acquire(a,path,backend,extraFeatures);
+    return Self.wrap(a,path,backend,device,1);
+  }
+
+  pub fn create(a: AllocRef, path: str, backend: u32) -> Result<Self,GfxError> {
+    none: &[u32] = {};
+    return Self.createWithRequiredFeatures(a,path,backend,none);
+  }
+
+  // True only after an unexpected loss. destroy() is not reported as one.
+  pub fn isLost(self: &mut Self) -> bool {
+    if (!self.device.isLost()) return false;
+    return self.device.deviceLostReason() != sys.WGPUDeviceLostReason_Destroyed;
+  }
+
+  // The reason of an unexpected loss. An intentional destroy() has none.
+  pub fn lostReason(self: &Self) -> Option<u32> {
+    reason := self.device.deviceLostReason();
+    if (reason == 0 || reason == sys.WGPUDeviceLostReason_Destroyed) return .None;
+    return .Some(reason);
+  }
+
+  pub fn checkGeneration(self: &Self, handleGeneration: u64) -> Result<bool,GfxError> {
+    if (handleGeneration != self.generation) {
+      stale: StaleGeneration = { self.generation, handleGeneration };
+      return .Err(.StaleDeviceResource(stale));
+    }
+    return .Ok(true);
+  }
+
+  pub fn checkErrors(self: &mut Self) -> Result<bool,GfxError> {
+    match self.device.checkErrors() {
+      .Ok(_) => {},
+      .Err(e) => {
+        if (e == GpuError.DeviceLost) return .Err(.DeviceLost(self.device.deviceLostReason()));
+        return .Err(gpuError(e));
+      }
+    }
+    if (self.isLost()) return .Err(.DeviceLost(self.device.deviceLostReason()));
+    return .Ok(true);
+  }
+
+  pub fn pushValidationScope(self: &mut Self) {
+    self.device.pushValidation();
+  }
+
+  pub fn popValidationScope(self: &mut Self) -> Result<bool,GfxError> {
+    return match self.device.popValidation() {
+      .Ok(_) => .Ok(true),
+      .Err(e) => e == GpuError.OutOfMemory || e == GpuError.Allocation ? .Err(.OutOfMemory) : .Err(.ValidationFailed)
+    };
+  }
+
+  pub fn destroy(self: &mut Self) {
+    self.device.destroy();
+    self.device.processEvents();
+  }
+
+  // Destroy the logical device, acquire a replacement and advance the
+  // generation so every earlier handle fails cleanly.
+  pub fn recreate(self: &mut Self) -> Result<bool,GfxError> {
+    self.device.destroy();
+    self.device.processEvents();
+    none: &[u32] = {};
+    next := try acquire(self.alloc,self.path.asStr(),self.backend,none);
+    old := replace<Device>(&mut self.device,next);
+    _ := old;
+    self.generation++;
+    return .Ok(true);
+  }
+
+  // Test hook for the asynchronous loss path.
+  pub fn simulateUnexpectedLossForTest(self: &mut Self, reason: u32, message: str) -> Result<bool,GfxError> {
+    return gpu<bool>(self.device.simulateUnexpectedLossForTest(reason,message));
+  }
+
+  // Strict math where the device has it, the default compiler otherwise.
+  pub fn compileShaderModule(self: &mut Self, label: str, wgsl: str) -> Result<GpuHandle,GfxError> {
+    if (self.device.enabled(STRICT_SHADER_FEATURE)) {
+      match self.device.strictShader(wgsl) { .Ok(h) => { return .Ok(h); }, .Err(_) => {} }
+    }
+    return gpu<GpuHandle>(self.device.createShader(label,wgsl));
+  }
+}
+
+// Pollable initializer. Browsers cannot block, so they call poll() once per
+// turn of the event loop until it reports true.
+pub owned struct GfxDeviceInit {
+  request: DeviceRequest,
+  alloc: AllocRef,
+  path: ByteBuf,
+  backend: u32,
+  generation: u64,
+  failed: bool,
+}
+
+impl GfxDeviceInit {
+  pub fn start(a: AllocRef, path: str, backend: u32) -> Result<Self,GfxError> {
+    return Self.startRecreate(a,path,backend,1);
+  }
+
+  pub fn startRecreate(a: AllocRef, path: str, backend: u32, nextGeneration: u64) -> Result<Self,GfxError> {
+    copy := match ByteBuf.fromStr(a,path) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    request := try gpu<DeviceRequest>(DeviceRequest.start(a,path,{ .backendType=backend }));
+    init: GfxDeviceInit = { .request=request, .alloc=a, .path=copy, .backend=backend, .generation=nextGeneration };
+    return .Ok(init);
+  }
+
+  fn step(self: &mut Self) -> Result<bool,GfxError> {
+    state := self.request.state();
+    if (state == RequestState.Ready) return .Ok(true);
+    if (state == RequestState.AdapterReady) {
+      none: &[u32] = {};
+      list := chooseFeatures(&self.request,none);
+      try gpu<bool>(self.request.startDeviceWith({ .label="silk-gfx", .features=list.values[..list.count],
+        .requiredLimits=.None }));
+      return .Ok(false);
+    }
+    if (state != RequestState.AdapterPending && state != RequestState.DevicePending) return .Err(.InvalidHandle);
+    done := try gpu<bool>(self.request.poll());
+    return .Ok(done && self.request.state() == RequestState.Ready);
+  }
+
+  pub fn poll(self: &mut Self) -> Result<bool,GfxError> {
+    if (self.failed) return .Err(.InvalidHandle);
+    return match self.step() {
+      .Ok(v) => .Ok(v),
+      .Err(e) => { self.failed = true; return .Err(e); }
+    };
+  }
+
+  pub fn finish(self: &mut Self) -> Result<GfxDevice,GfxError> {
+    if (self.failed || self.request.state() != RequestState.Ready) return .Err(.InvalidHandle);
+    self.failed = true;
+    device := try gpu<Device>(self.request.finish());
+    return GfxDevice.wrap(self.alloc,self.path.asStr(),self.backend,device,self.generation);
+  }
+}

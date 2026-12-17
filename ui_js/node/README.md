@@ -15,6 +15,25 @@ vel run --target node -- ../examples/demo.js --headless fixtures/headless.script
 
 The demo loads the original 1,000-dot counter and runs its original headless script. It checks for `CLICK ANYWHERE`, clicks the node with test ID `counter`, advances the animation frame and checks for `CLICKED`. Both assertions read the retained Vel tree. The headless driver accepts `wait --text`, `click --text` and `click --test-id`, with either `--headless path` or `SILK_UI_HEADLESS`. Without a driver, animation frames use Node timers. Apps requesting frames continuously keep running until they exit. The CLI propagates the process status and returns 2 if a successful script submitted no mutations.
 
+## SilkJS runtime
+
+Upstream runs these applications on the SilkJS runtime rather than Node.
+Set `SILK_UI_JS_RUNTIME` to an absolute `silkjs-native` path (see
+[the runtime](../../silkjs_runtime/README.md)) to run the same adapter,
+runner and bundles on it. The pipe protocol and the Vel tree are unchanged.
+[The SilkJS check](silkjs-check.sh) runs the seven npm example apps, a
+bundle with a SILKCSS sheet, the stylesheet, canvas and WebView fixtures and
+the canvas demo.
+
+```sh
+sh ui_js/node/silkjs-check.sh /abs/path/to/silkjs-native direct
+sh ui_js/node/silkjs-check.sh /abs/path/to/silkjs-native llvm
+```
+
+It also runs the adoption and network fixtures. Still Node-only until the
+runtime catches up: the `AsyncFunction` constructor (the Vite dev server)
+and V8 `--image` caches.
+
 ## Host contract
 
 Use `NodeApp.make(a)` once per realm. Call `app.entry("runner.mjs", args)` where the first argument in the slice is the application file. The call owns a Node child for the life of its event loop. After completion `app.host` and `app.vm` hold the mutation log and values for `Bridge.apply`, `Bridge.applyFrom` or `snapshot`. Keep both alive while the UI borrows text. Each snapshot contains root and focus IDs, mutation count and rows with node ID, value, listener mask and available layout bounds.

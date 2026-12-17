@@ -3,13 +3,21 @@
 // blocking pipes. The protocol never depends on libuv's private handles.
 import { readFileSync, readSync, writeSync } from 'node:fs';
 import { attachCanvas,release,installImages } from './images.mjs';
-import { Console } from 'node:console';
+import * as nodeConsole from 'node:console';
+import { format } from 'node:util';
 import { createRequire } from 'node:module';
 import { createFormSupport } from '../web/browser/forms.mjs';
 
 const load = createRequire(import.meta.url);
 
-globalThis.console = new Console(process.stderr, process.stderr);
+// stdout carries the framed pipe. Runtimes without node:console's Console
+// class (SilkJS) get the same routing through util.format.
+globalThis.console = nodeConsole.Console ? new nodeConsole.Console(process.stderr, process.stderr) : (() => {
+  const write = (...args) => { process.stderr.write(format(...args) + '\n'); };
+  const c = Object.create(globalThis.console ?? null);
+  for (const name of ['log','info','debug','warn','error','trace']) c[name] = write;
+  return c;
+})();
 globalThis.print = console.log;
 const limit = 16 * 1024 * 1024;
 function read(buffer) {
