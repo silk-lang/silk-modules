@@ -4,6 +4,9 @@
 // as a factory taking (module, exports, require, process), and `internal/host` is the host
 // object the library expects, built here over this runtime's native operations.
 module.exports = function install(native, builtins, telemetry, process) {
+  // The engine answers Array.isArray without an own property; primordials copy own keys.
+  if (!Object.hasOwn(Array, 'isArray'))
+    Object.defineProperty(Array, 'isArray', { value: Array.isArray, writable: true, configurable: true });
   const factories = new Map();
   const modules = new Map();
   const host = require('internal/silk/host')(native, builtins, telemetry, process, internalRequire);
