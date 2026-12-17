@@ -363,8 +363,6 @@ pub struct Node {
   virtualRequest: bool,
   pub isolated: bool,
   zIndex: i32,
-  paintNext: u32,
-  paintPrev: u32,
   pub source: u32,
   pub style: Style,
   pub measurement: Measurement,
@@ -502,6 +500,11 @@ pub struct LayoutWork {
   pub measured: u64,
 }
 
+struct PaintLink {
+  next: u32,
+  prev: u32,
+}
+
 pub struct Tree<'a> {
   nodes: &'a mut [Node],
   rules: &'a [KeyRule],
@@ -590,9 +593,38 @@ pub struct Tree<'a> {
   // SHAPE_LOG entries behind starts over.
   pub shapeStamp: u64,
   pub shapeLog: [64]u32,
+  // Paint order inputs of the last layout, by layout slot, and the slots
+  // in tree order: valid until the next layout or root change. Nodes
+  // whose z-index or isolation changed since are listed in stackChanged
+  // (stackLost once it overflows), so a restack reads only these.
+  stackEntries: List<stack.Entry>,
+  stackOrder: List<u32>,
+  stackValid: bool,
+  stackChanged: List<u32>,
+  stackLost: bool,
+  // Paint order links by node id while stacked: kept off the nodes so a
+  // restack writes a small array (node sets of other roots are disjoint).
+  paintLinks: List<PaintLink>,
+  // One past the highest id created since the tree was made: no live
+  // node lies at or above it.
+  liveTop: usize,
 }
 
+const STACK_CHANGES: usize = 64;
+
 pub const SHAPE_LOG: u64 = 64;
+
+// Links the paint groups of the kept stacking entries in paint order.
+fn linkGroup(entries: &mut [stack.Entry],links: &mut [PaintLink],group: u32,last: &mut u32,negative: &mut u32) {
+  for (i:=stack.first(entries,group);i!=stack.END;i=entries[i].next) {
+    id := entries[i].id;
+    links[*last].next=id;
+    links[id].prev=*last;
+    *last=id;
+    if (entries[i].row!=stack.END) linkGroup(entries,links,i,last,negative);
+    if (group==0 && entries[i].link<stack.FLOW) *negative=id;
+  }
+}
 
 pub const KEPT_TRACKS: usize = 256;
 
@@ -612,7 +644,9 @@ impl<'a> Tree<'a> {
     t: Tree<'a> = { .nodes = nodes, .rules = rules, .rootId = NONE, .focusId = NONE,
       .pressId = NONE, .captureId = NONE, .activeId = NONE, .browseId = NONE, .dirtyScope = NONE, .dirty = true,
       .css = List<CssFrame>.make(), .cssPending = List<u32>.make(), .cssAll = true, .cssShapes = List<u32>.make(),
-      .shapes = List<ShapeEntry>.make(), .letters = List<LetterEntry>.make(), .pieces = List<Piece>.make(), .flows = List<Flows>.make() };
+      .shapes = List<ShapeEntry>.make(), .letters = List<LetterEntry>.make(), .pieces = List<Piece>.make(), .flows = List<Flows>.make(),
+      .stackEntries = List<stack.Entry>.make(), .stackOrder = List<u32>.make(), .stackChanged = List<u32>.make(),
+      .paintLinks = List<PaintLink>.make() };
     return t;
   }
 
@@ -649,6 +683,7 @@ impl<'a> Tree<'a> {
     self.paintLast = incoming.last;
     self.negativeLast = incoming.negative;
     self.restack = false;
+    self.forgetStack();
     return true;
   }
 
@@ -665,6 +700,8 @@ impl<'a> Tree<'a> {
   pub fn nodeCount(self: &Self) -> usize { return self.liveCount; }
 
   pub fn slotCount(self: &Self) -> usize { return self.nodes.len; }
+  // An upper bound on live ids: every live node's id is below it.
+  pub fn slotsInUse(self: &Self) -> usize { return self.liveTop < self.nodes.len ? self.liveTop : self.nodes.len; }
 
   // A generated layout uses a separate array, leaving application IDs,
   // generations and child links untouched. Extra slots are private to it.
@@ -681,6 +718,7 @@ impl<'a> Tree<'a> {
     copy.keyboard=self.keyboard;
     copy.serial=self.serial;
     copy.liveCount=self.liveCount;
+    copy.liveTop=self.liveTop;
     copy.trapCount=self.trapCount;
     return .Some(copy);
   }
@@ -704,6 +742,7 @@ impl<'a> Tree<'a> {
       .prev = NONE, .next = NONE, .rowIndex = ~0usize, .style = Style.make(), .behavior = Behavior.make(kind), .value = "",
       .layoutId = NO_NODE, .cssId = NO_NODE };
     self.nodes[id] = n;
+    if (@cast<usize>(id) >= self.liveTop) self.liveTop = @cast<usize>(id)+1;
     if (@cast<usize>(id) < self.flows.length()) self.flows.asMutSlice()[id] = {};
     return Status.Ok;
   }
@@ -933,6 +972,7 @@ impl<'a> Tree<'a> {
     if (level != self.nodes[id].zIndex) {
       self.nodes[id].zIndex = level;
       self.restack = true;
+      self.noteStack(id);
     }
     return Status.Ok;
   }
@@ -1087,7 +1127,10 @@ impl<'a> Tree<'a> {
     if (!self.contains(id)) return Status.UnknownNode;
     level:=flags.level;
     isolated:=flags.isolated;
-    if (self.nodes[id].zIndex!=level || self.nodes[id].isolated!=isolated) self.restack=true;
+    if (self.nodes[id].zIndex!=level || self.nodes[id].isolated!=isolated) {
+      self.restack=true;
+      self.noteStack(id);
+    }
     self.nodes[id].zIndex=level;
     self.nodes[id].isolated=isolated;
     self.nodes[id].touch = flags.touch;
@@ -1784,7 +1827,7 @@ impl<'a> Tree<'a> {
     same := retained ? self.tracksApplied == (tracks.len != 0) : !self.tracksApplied && tracks.len == 0;
     if (!self.dirty && same && width == self.width && height == self.height) {
       self.work.skipped++;
-      return !self.restack || self.restackOnly(scratch);
+      return !self.restack || self.restackOnly();
     }
     self.settleScroll();
     // css_layout relays out only what a change reaches (its incremental
@@ -1894,20 +1937,9 @@ impl<'a> Tree<'a> {
     self.stacked = stacked;
     if (!local) self.plainScroll = !special;
     else if (special) self.plainScroll = false;
+    self.forgetStack();
     if (stacked) {
-      for (id := root; id != NONE; id = self.advance(id,root)) {
-        if (self.nodes[id].layoutId==NO_NODE || (id!=root && self.nodes[id].style.contents)) continue;
-        parent := id == root ? 0usize : self.nodes[self.nodes[id].parent].layoutId;
-        index := self.nodes[id].layoutId;
-        scratch[index].style.position = self.nodes[id].style.position;
-        scratch[index].style.display = self.flowDisplay(id);
-        stack.appendContext(scratch,id,index,parent,self.nodes[id].zIndex,self.nodes[id].isolated);
-      }
-      self.paintLast=root;
-      self.negativeLast=NONE;
-      self.nodes[root].paintPrev=NONE;
-      self.linkGroup(scratch,0);
-      self.nodes[self.paintLast].paintNext=NONE;
+      if (!self.gatherStack() || !self.orderStack()) return false;
     }
     self.width = width;
     self.height = height;
@@ -2418,32 +2450,111 @@ impl<'a> Tree<'a> {
     return display;
   }
 
+  fn forgetStack(self: &mut Self) {
+    self.stackValid = false;
+    self.stackLost = false;
+    self.stackChanged.clear();
+  }
+
+  fn noteStack(self: &mut Self, id: u32) {
+    if (!self.stackValid || self.stackLost) return;
+    if (self.stackChanged.length() >= STACK_CHANGES) { self.stackLost = true; return; }
+    match self.stackChanged.append(cssFrame.allocator(), id) {
+      .Ok(_) => {},
+      .Err(_) => { self.stackLost = true; },
+    }
+  }
+
+  // Reads the paint order inputs of every laid-out box; false when out of
+  // memory.
+  fn gatherStack(self: &mut Self) -> bool {
+    root := self.rootId;
+    self.forgetStack();
+    self.stackOrder.clear();
+    blank: stack.Entry = { .id = NONE, .parent = 0, .z = stack.AUTO, .position = .Static, .display = .Block,
+      .isolated = false, .next = stack.END, .rows = 0, .columns = 0, .row = stack.END, .col = stack.END, .link = 0, .frozen = false };
+    for (id := root; id != NONE; id = self.advance(id,root)) {
+      index := self.nodes[id].layoutId;
+      if (index==NO_NODE || (id!=root && self.nodes[id].style.contents)) continue;
+      have := self.stackEntries.length();
+      if (index >= have) {
+        match self.stackEntries.appendRepeated(cssFrame.allocator(), blank, index+1-have) { .Ok(_)=>{}, .Err(_)=>{ return false; } }
+      }
+      if (index >= @cast<usize>(stack.END)) return false;
+      match self.stackOrder.append(cssFrame.allocator(), @cast<u32>(index)) { .Ok(_)=>{}, .Err(_)=>{ return false; } }
+      entry: stack.Entry = blank;
+      entry.id = id;
+      entry.parent = id == root ? 0u32 : @cast<u32>(self.nodes[self.nodes[id].parent].layoutId);
+      entry.z = self.nodes[id].zIndex;
+      entry.isolated = self.nodes[id].isolated;
+      entry.position = self.nodes[id].style.position;
+      entry.display = self.flowDisplay(id);
+      self.stackEntries.set(index, entry);
+    }
+    self.stackValid = true;
+    return true;
+  }
+
+  // Brings the kept inputs of the listed nodes up to date.
+  fn refreshStack(self: &mut Self) {
+    for (i: usize = 0; i < self.stackChanged.length(); i++) {
+      id := self.stackChanged.get(i);
+      if (!self.contains(id)) continue;
+      index := self.nodes[id].layoutId;
+      if (index >= self.stackEntries.length() || self.stackEntries.get(index).id != id) continue;
+      entry := self.stackEntries.get(index);
+      entry.z = self.nodes[id].zIndex;
+      entry.isolated = self.nodes[id].isolated;
+      self.stackEntries.set(index, entry);
+    }
+    self.stackChanged.clear();
+  }
+
+  // Whether any box below the root needs a stacking order.
+  fn stackNeeded(self: &Self) -> bool {
+    order := self.stackOrder.asSlice();
+    entries := self.stackEntries.asSlice();
+    for (i: usize = 0; i < order.len; i++) {
+      e := &entries[order[i]];
+      if (e.id == self.rootId) continue;
+      if (e.position != .Static || e.z != stack.AUTO || e.isolated) return true;
+    }
+    return false;
+  }
+
+  fn orderStack(self: &mut Self) -> bool {
+    order := self.stackOrder.asSlice();
+    entries := self.stackEntries.asMutSlice();
+    for (i: usize = 0; i < order.len; i++) stack.appendContext(entries, order[i]);
+    have := self.paintLinks.length();
+    if (have < self.nodes.len) {
+      match self.paintLinks.appendRepeated(cssFrame.allocator(), { NONE, NONE }, self.nodes.len-have) {
+        .Ok(_)=>{}, .Err(_)=>{ return false; } }
+    }
+    root := self.rootId;
+    self.paintLast=root;
+    self.negativeLast=NONE;
+    links := self.paintLinks.asMutSlice();
+    links[root].prev=NONE;
+    last := root;
+    negative := NONE;
+    linkGroup(self.stackEntries.asMutSlice(),links,0,&mut last,&mut negative);
+    links[last].next=NONE;
+    self.paintLast=last;
+    self.negativeLast=negative;
+    return true;
+  }
+
   // Rebuild the paint order of the last layout after z-index or isolation
-  // changes, which move no box.
-  fn restackOnly(self: &mut Self, scratch: &mut [layout.Node]) -> bool {
+  // changes, which move no box, from the inputs the layout kept.
+  fn restackOnly(self: &mut Self) -> bool {
     root := self.rootId;
     if (root == NONE) return false;
-    stacked := false;
-    for (id := root; id != NONE; id = self.advance(id, root)) {
-      if (id == root || self.nodes[id].layoutId == NO_NODE || self.nodes[id].style.contents) continue;
-      if (self.nodes[id].style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated) stacked = true;
-    }
-    if (stacked) {
-      for (id := root; id != NONE; id = self.advance(id,root)) {
-        index := self.nodes[id].layoutId;
-        if (index==NO_NODE || (id!=root && self.nodes[id].style.contents)) continue;
-        if (index >= scratch.len) return false;
-        scratch[index].style.position = self.nodes[id].style.position;
-        scratch[index].style.display = self.flowDisplay(id);
-        parent := id == root ? 0usize : self.nodes[self.nodes[id].parent].layoutId;
-        stack.appendContext(scratch,id,index,parent,self.nodes[id].zIndex,self.nodes[id].isolated);
-      }
-      self.paintLast=root;
-      self.negativeLast=NONE;
-      self.nodes[root].paintPrev=NONE;
-      self.linkGroup(scratch,0);
-      self.nodes[self.paintLast].paintNext=NONE;
-    }
+    if (!self.stackValid || self.stackLost) {
+      if (!self.gatherStack()) return false;
+    } else self.refreshStack();
+    stacked := self.stackNeeded();
+    if (stacked && !self.orderStack()) return false;
     self.stacked = stacked;
     self.restack = false;
     // Painters keyed on geometry or order see the new order.
@@ -2452,34 +2563,23 @@ impl<'a> Tree<'a> {
     return true;
   }
 
-  fn linkGroup(self: &mut Self,scratch: &mut [layout.Node],group: usize) {
-    for (i:=stack.first(scratch,group);i!=NO_NODE;i=scratch[i].line.next) {
-      id := @cast<u32>(scratch[i].line.count);
-      self.nodes[self.paintLast].paintNext=id;
-      self.nodes[id].paintPrev=self.paintLast;
-      self.paintLast=id;
-      if (scratch[i].cell.row!=NO_NODE) self.linkGroup(scratch,i);
-      if (group==0 && scratch[i].link<stack.FLOW) self.negativeLast=self.paintLast;
-    }
-  }
-
   pub fn nextInPaint(self: &Self,id: u32) -> u32 {
     if (self.dirty || !self.contains(id)) return NONE;
-    return self.stacked ? self.nodes[id].paintNext : self.advance(id,self.rootId);
+    return self.stacked ? self.paintLinks.get(id).next : self.advance(id,self.rootId);
   }
 
   // The root background is the first paint command, while its element
   // occupies the in-flow slot above negative stacking contexts.
   pub fn firstInStack(self: &Self) -> u32 {
     if (!self.ready()) return NONE;
-    return self.stacked && self.negativeLast!=NONE ? self.nodes[self.rootId].paintNext : self.rootId;
+    return self.stacked && self.negativeLast!=NONE ? self.paintLinks.get(self.rootId).next : self.rootId;
   }
 
   pub fn nextInStack(self: &Self,id: u32) -> u32 {
     if (!self.ready() || !self.contains(id)) return NONE;
     if (self.stacked && self.negativeLast!=NONE) {
       if (id==self.negativeLast) return self.rootId;
-      if (id==self.rootId) return self.nodes[self.negativeLast].paintNext;
+      if (id==self.rootId) return self.paintLinks.get(self.negativeLast).next;
     }
     return self.nextInPaint(id);
   }
@@ -2494,7 +2594,7 @@ impl<'a> Tree<'a> {
   pub fn hitTest(self: &Self, x: f32, y: f32) -> u32 {
     if (self.dirty) return NONE;
     if (self.stacked) {
-      for (id:=self.paintLast;id!=NONE;id=self.nodes[id].paintPrev) {
+      for (id:=self.paintLast;id!=NONE;id=self.paintLinks.get(id).prev) {
         if (id==self.negativeLast && self.hits(self.rootId,x,y)) return self.rootId;
         if (self.hits(id,x,y)) return id;
       }
@@ -2571,7 +2671,7 @@ impl<'a> Tree<'a> {
         if (count < out.len) out[count] = id;
         count++;
       }
-      if (self.stacked) id = self.nodes[id].paintPrev;
+      if (self.stacked) id = self.paintLinks.get(id).prev;
       else if (self.nodes[id].prev == NONE) id = self.nodes[id].parent;
       else {
         id = self.nodes[id].prev;
