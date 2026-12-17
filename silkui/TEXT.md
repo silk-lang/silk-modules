@@ -71,7 +71,7 @@ The default dictionary bundle covers Thai, Lao, Khmer and Myanmar. Set `--cfg ui
 
 The paragraph engine lays out runs along the inline axis. For vertical text, use [glyph paths](glyph_paths.vel) with `VerticalRl` or `VerticalLr`. CSS `text-orientation: upright` in a vertical writing mode requests top-to-bottom shaping. The path builder rotates sideways runs and keeps upright outlines unrotated. [Glyph checks](glyph_cases.vel) cover direction and clipped rendering for oversized glyphs.
 
-The engine uses simple case transforms for ASCII, Latin-1 and selected Greek and Cyrillic letters. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Synthetic faces, language-specific case mapping, automatic tree measurement and comparison against a live browser remain open.
+`text-transform` uses the original's Unicode tables: simple uppercase for `uppercase` and `capitalize`, and simple case folding for `lowercase`. As in the original, a character whose mapping has another UTF-8 length stays as written, and there is no language-specific case mapping or synthetic bold or oblique. Unlike the original, `full-width` is applied. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Automatic measurement in `silkui.Tree` remains open. [The Chrome check](TASKS.md#visual-comparisons) compares fragment positions with Chromium, and `text_compare.py` compares the Silk and Vel CLIs and benchmarks.
 
 ## Dynamic fonts and worker shaping
 
@@ -154,3 +154,21 @@ The following medians came from seven rounds in rotating order on one pinned CPU
 The stream's rolling checksum was 9335964031794851112 on all three builds. Startup timings were unstable. With 372 files and a warm filesystem cache, discovery plus first layout took 25.8, 23.1 and 35.1 ms respectively. A separate 31-round startup run gave 33.9, 29.1 and 25.1 ms. These measurements do not establish startup performance parity across machines or rule out regressions for other scripts or fonts.
 
 The benchmark hashes the engine's native fragments, while the CLI splits contextual shapes at text-token boundaries for comparison. With 16 messages from `arabic.txt` and the Amiri subset, all three binaries emitted 3,967 glyphs. Silk reported 1,236 token runs and Vel reported 85 larger fragments on both backends. Their benchmark checksums differ. The Arabic fixtures pass at the CLI boundary, but matching geometry on the complete Arabic corpus remains unverified.
+
+## Agreement and speed against Silk
+
+Build the original `ui-text-cli` (dev) and `ui-text-bench` (release) in a sibling modules checkout with its pinned Silk, then build the Vel targets with `--backend=llvm -O3`.
+
+```sh
+python3 silkui/text_compare.py --cli ../modules/build/x86_64-unknown-linux-gnu/dev/ui-text-cli .vel-cache/out/ui-text-cli
+python3 silkui/text_compare.py --bench ../modules/build/x86_64-unknown-linux-gnu/release/ui-text-bench .vel-cache/out/ui-text-bench
+```
+
+On a shared Linux x86-64 host with Silk 0.1.0-dev.119 and Vel release 687, all 21 fixtures and 475 runs agreed within 0.001 CSS px. The benchmark checksums and the cold discovery counts (109 files) matched. Medians of seven rounds:
+
+| Mode | Silk | Vel |
+| --- | --- | --- |
+| mount, 512 paragraphs | 57.6 ms | 18.7 ms |
+| labels, 4,096 | 23.1 ms | 9.5 ms |
+| stream, per append | 646 µs | 204 µs |
+| cold discovery and first line | 2.4 ms | 1.5 ms |
