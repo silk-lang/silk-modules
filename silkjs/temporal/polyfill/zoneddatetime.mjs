@@ -8,6 +8,7 @@ import {
 } from './primordials.mjs';
 import { assert } from './assert.mjs';
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { DateTimeFormat } from './intl.mjs';
 import { GetIntrinsic, MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { CALENDAR, EPOCHNANOSECONDS, GetSlot, TIME, TIME_ZONE } from './slots.mjs';
@@ -367,6 +368,7 @@ export class ZonedDateTime {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalZonedDateTime(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     const resolvedOptions = ES.GetOptionsObject(options);
 
     // This is not quite per specification, but this polyfill's DateTimeFormat

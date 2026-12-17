@@ -107,6 +107,46 @@ registerHooks({resolve(specifier, context, next) {
   host.close();
 }
 
+{
+  // Text takes the width layout offers (CSS Sizing 3 §5.1): a flex item
+  // shrinks to the line, not to its unwrapped text, and wraps to two lines.
+  const host = new JsHost({width:400,height:300});
+  const words = slot => host.records.get(slot).text.split(' ').map(w => w.length * 10);
+  Object.assign(host.imports, {
+    silkui_measure: slot => words(slot).reduce((sum, w) => sum + w + 10),
+    silkui_min_content: slot => Math.max(...words(slot)),
+    silkui_lines: (slot, size, width) => {
+      let lines = 1, line = -10;
+      for (const w of words(slot)) {
+        if (line > 0 && line + 10 + w > width) { lines++; line = w; } else line += 10 + w;
+      }
+      return lines;
+    },
+  });
+  await host.load(wasm);
+  const ui = host.ui;
+  ui.create(1,0);
+  ui.root(1);
+  ui.style(1,'display:flex;width:120px',0);
+  ui.create(2,0);
+  ui.append(1,2);
+  ui.create(3,1);
+  ui.append(2,3);
+  ui.setText(3,'aaaa bbbb cccc');
+  const size = box => box.slice(2,4).map(v => Math.round(v * 10) / 10);
+  let boxes = host.frame();
+  assert.deepEqual(boxes[2].slice(0,2),[0,0]);
+  assert.deepEqual(size(boxes[2]),[120,38.4]);
+  assert.equal(boxes[3][2],120);
+  ui.style(1,'display:flex;width:300px',0);
+  boxes = host.frame();
+  assert.deepEqual(size(boxes[3]),[140,19.2]);
+  ui.style(1,'display:flex;width:30px',0);
+  boxes = host.frame();
+  assert.deepEqual(size(boxes[3]),[40,57.6]);
+  host.close();
+}
+
 for (const bytes of [[1,1,0,0], [1,1,0,0,0,0,0,0,0,5,1,0,0,0,5,0,0,0,65], [255,0,0,0,0]]) {
   const host = await run();
   for (const byte of bytes) host.calls.byte(byte);

@@ -35,6 +35,7 @@ import {
 } from './primordials.mjs';
 import { assert, assertNotReached } from './assert.mjs';
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import {
   CreateSlots,
@@ -935,7 +936,8 @@ export function ModifiedIntlDurationFormatPrototypeFormat(durationLike) {
   return ES.Call(IntlDurationFormatPrototypeFormat, this, [record]);
 }
 
-if (IntlDurationFormatPrototype) {
+// The engine's DurationFormat reads Temporal.Duration itself.
+if (IntlDurationFormatPrototype && !EngineIntl.present()) {
   IntlDurationFormatPrototype.format = ModifiedIntlDurationFormatPrototypeFormat;
   IntlDurationFormatPrototype.formatToParts = function formatToParts(durationLike) {
     ES.Call(IntlDurationFormatPrototypeResolvedOptions, this); // brand check

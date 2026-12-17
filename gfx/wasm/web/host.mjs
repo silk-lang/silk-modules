@@ -64,6 +64,8 @@ export class WebGPUHost {
       } else if (op === 4) {
         const bad = this.device.createBuffer({size:16,usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE})
         bad.destroy()
+        // Chromium reports an uncaptured error only after a queue round trip.
+        this.device.queue.onSubmittedWorkDone().catch(()=>{})
       } else if (op === 5) {
         this.stale = this.target
         this.lost = true

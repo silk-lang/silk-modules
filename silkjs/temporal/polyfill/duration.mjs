@@ -18,6 +18,7 @@ import {
 } from './primordials.mjs';
 import { assert } from './assert.mjs';
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { ModifiedIntlDurationFormatPrototypeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import {
@@ -403,6 +404,7 @@ export class Duration {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalDuration(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     if (typeof IntlDurationFormat === 'function') {
       const formatter = new IntlDurationFormat(locales, options);
       return ES.Call(ModifiedIntlDurationFormatPrototypeFormat, formatter, [this]);

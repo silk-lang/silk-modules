@@ -18,6 +18,7 @@ pub import frame {
 import modules { gfx, gfxRenderer }
 pub import bridge { GfxCanvasTarget, SharedFrame, colorFormat }
 pub import passes { computeCascadeViewProj, SHADOW_RES }
+pub import camera { Camera, CameraError, CanonicalCamera, canonicalizeCamera, screenRay }
 import passes { SunShadows, PostPass }
 import webgpu { Device, GpuError, Handle, Draw, Pass }
 import webgpu_sys as sys
@@ -26,8 +27,36 @@ import std.collections.vec { Vec }
 import shader { SOURCE }
 import clusters { CLUSTER_COUNT, binLights }
 pub import layers { Composer, LayerSpec, ShaderCompileId, ShaderCompilePoll }
+pub import studio { Studio, FramePlan, ClusterLight, CsmConfig, STUDIO_SHADOW_RES }
+pub import studio_scene { StudioScene, StudioSettings }
+pub import planes { LinearMipPreparer, LinearMipTarget, SurfacePlane3DPass, SurfacePlaneDraw, PlaneRaycastHit,
+  raycastPlanes, createLinearMipTarget, mipLevelCount, MAX_WORLD_PLANES }
+pub import overlay { SurfaceOverlayPass }
+pub import compose { TRS_FLOATS, TRS_MODE, MODE_COMPOSE, MODE_MATRIX, MODE_COMPOSE_ONCE, SinCos, sinCos,
+  composeTransforms, settleComposedOnce, composeFromTransforms }
+pub import sparse { SparsePbrPass, SparseMeshDraw, MAX_SPARSE_DRAWS, sparseSource }
+pub import custom { CustomStore, CustomMeshHandle, AlbedoHandle, CustomError, SparseDraw, TexturedPlane }
+pub import postfx { AdvancedPostFx, FastPostFx, PostTargets, GtaoConfig, DofConfig, SmaaConfig, ToneMapPass }
+pub import physical { PhysicalRenderer, PhysicalMaterial, PhysicalDraw, PhysicalCsm, PhysicalSceneParams,
+  PhysicalGeometry, physicalCascade }
+pub import batched { BatchedMeshBuilder, BatchedMesh, BatchedSubMesh, BatchedIndirectRenderer, IndirectCullReadback }
+pub import textures_io { TextureIoError, UploadedTexture, createMipTexture, uploadKtx2Texture, uploadExrHdrTexture,
+  ktx2TextureFormat }
+pub import env { createMoodEnvCube, moodEnvSample, skyPalette, SkyPalette }
+
+// `Studio` is the Silk frame pipeline: image based lighting, sky dome, shadow
+// atlas and the original screen-space passes. It is the default because Silk's
+// engine has no other path. `Compact` is the small pipeline this port started
+// with. It writes unlit colors exactly and leaves the clear color visible.
+pub enum RenderProfile { Compact, Studio }
 
 pub owned struct CanvasEngine {
+  alloc: AllocRef,
+  baseMark: usize,
+  studioTop: usize,
+  mode: RenderProfile,
+  pub studio: StudioScene,
+  custom: CustomStore,
   gpu: Device,
   mega: gfx.PrimitiveMegaMesh,
   list: gfx.DrawList,
@@ -55,6 +84,13 @@ impl CanvasEngine {
       preferZeroCopy: bool) -> Result<Self,GpuError> {
     if (Type.sizeOf<Uniforms>() != 1152 || Type.sizeOf<PackedInstance>() != 160) return .Err(.Incompatible);
     g := try Device.open(a,path,backend);
+    return Self.fromDevice(a,g,surfaceId,w,h,preferZeroCopy);
+  }
+
+  // Adopt a device opened elsewhere, such as the browser's through webgpu.DeviceRequest.
+  pub fn fromDevice(a: AllocRef, g: Device, surfaceId: u32, w: u32, h: u32,
+      preferZeroCopy: bool) -> Result<Self,GpuError> {
+    if (Type.sizeOf<Uniforms>() != 1152 || Type.sizeOf<PackedInstance>() != 160) return .Err(.Incompatible);
     mega := match gfx.createPrimitiveMegaMesh(a) { .Ok(m) => m, .Err(_) => { return .Err(.Allocation); } };
     mesh := try gfxRenderer.GpuMesh.upload(&mut g,mega.mesh.vertices.asSlice(),mega.mesh.indices.asSlice());
     g.pushValidation();
@@ -66,9 +102,10 @@ impl CanvasEngine {
     sun := try SunShadows.create(&mut g,items,ids);
     group := try sun.surfaceGroup(&mut g,pipeline.pipeline,u,items,ids);
     try g.popValidation();
+    base := g.mark();
     target := try GfxCanvasTarget.createFromDevice(a,&mut g,surfaceId,w,h,preferZeroCopy);
     mark := g.mark();
-    engine: CanvasEngine = { .gpu = g, .mega = mega, .list = gfx.DrawList.make(a),
+    engine: CanvasEngine = { .alloc = a, .baseMark = base, .studioTop = base, .mode = .Studio, .studio = StudioScene.make(a), .custom = CustomStore.make(a), .gpu = g, .mega = mega, .list = gfx.DrawList.make(a),
       .composer = Composer.make(a), .draw = mesh.draw(pipeline.pipeline,group), .uniforms = u, .instances = items, .visible = ids,
       .sun = sun, .frameMark = mark, .textMark = mark, .ownedMark = mark, .slots = TextSlotTable.make(a), .target = target, .scene = Frame.make() };
     return .Ok(engine);
@@ -79,8 +116,10 @@ impl CanvasEngine {
     if (w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.InvalidRange);
     if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
     self.gpu.resetTo(self.frameMark);
+    self.forgetCustom();
     self.composer.valid = false;
     self.post.pipeline = Handle.none();
+    self.studio.sized = false;
     self.slots.dirty = true;
     self.textMark = self.frameMark;
     self.ownedMark = self.frameMark;
@@ -89,6 +128,269 @@ impl CanvasEngine {
     self.textMark = self.frameMark;
     self.ownedMark = self.frameMark;
     return .Ok(true);
+  }
+
+  pub fn profile(self: &Self) -> RenderProfile { return self.mode; }
+
+  // Select the pipeline for the following frames. Sized resources of the other one are released.
+  pub fn setProfile(self: &mut Self, profile: RenderProfile) -> Result<bool,GpuError> {
+    if (profile == self.mode) return .Ok(false);
+    if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+    self.dropFrameResources();
+    self.mode = profile;
+    return .Ok(true);
+  }
+
+  // Custom objects go with the device objects above the frame mark, and so do
+  // the overlay bind groups that sample custom textures.
+  fn forgetCustom(self: &mut Self) {
+    self.custom.forget();
+    if (self.custom.overlayCount() > 0) {
+      self.studio.overlay.forgetGroups();
+      self.studio.overlays.clear();
+    }
+    if (self.custom.planeCount() > 0) {
+      self.studio.planes.forgetGroups();
+      self.studio.planeDraws.clear();
+    }
+  }
+
+  fn dropFrameResources(self: &mut Self) {
+    self.gpu.resetTo(self.frameMark);
+    self.forgetCustom();
+    self.composer.valid = false;
+    self.post.pipeline = Handle.none();
+    self.studio.sized = false;
+    self.slots.dirty = true;
+    self.textMark = self.frameMark;
+    self.ownedMark = self.frameMark;
+  }
+
+  // Studio resources live below the canvas target so a resize keeps them. Creating them, or
+  // compiling a material variant, therefore rebuilds the target and everything above it.
+  // Frames shared before the call are no longer current.
+  fn restack(self: &mut Self, plan: &FramePlan) -> Result<bool,GpuError> {
+    if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+    opaque := self.target.isOpaque();
+    clear := self.target.pass.clear;
+    w := self.target.width();
+    h := self.target.height();
+    format := self.target.format();
+    surface := self.target.surfaceId();
+    self.frameMark = self.studioTop;
+    self.dropFrameResources();
+    self.gpu.pushValidation();
+    built: Result<bool,GpuError> = .Ok(true);
+    if (!self.studio.ready) {
+      built = self.studio.init(&mut self.gpu,format);
+      if let .Err(_) = built { self.gpu.resetTo(self.baseMark); self.studio.renderer.forget(); self.studio.sparse.forget(); self.studio.planes.forget(); self.studio.overlay.forget(format); }
+    }
+    if let .Ok(_) = built { built = self.studio.ensurePipelines(&mut self.gpu,plan); }
+    // Custom albedo textures take their bind groups from the sparse pass.
+    if let .Ok(_) = built {
+      if (self.custom.wantsPass()) built = self.studio.sparse.ensureInit(&mut self.gpu,&self.studio.renderer);
+    }
+    checked := self.gpu.popValidation();
+    self.studioTop = self.gpu.mark();
+    self.target = try GfxCanvasTarget.createFromDevice(self.alloc,&mut self.gpu,surface,w,h,
+      format == sys.WGPUTextureFormat_BGRA8Unorm);
+    self.target.setOpaque(opaque);
+    self.target.pass.clear = clear;
+    self.frameMark = self.gpu.mark();
+    self.textMark = self.frameMark;
+    self.ownedMark = self.frameMark;
+    try built;
+    try checked;
+    return .Ok(true);
+  }
+
+  // Sized images, the text mesh and composer layers for one studio frame.
+  fn prepareStudio(self: &mut Self, hdr: bool) -> Result<bool,GpuError> {
+    targetFormat := self.target.format();
+    format := hdr ? sys.WGPUTextureFormat_RGBA16Float : targetFormat;
+    needSized := hdr && !self.studio.sized;
+    if (needSized || self.slots.dirty ||
+        (self.composer.valid && (self.composer.dirty || self.composer.format != format))) {
+      if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+    }
+    if (self.composer.valid && (needSized || self.slots.dirty || self.composer.dirty || self.composer.format != format)) {
+      self.gpu.resetTo(self.composer.mark);
+      self.ownedMark = self.composer.mark;
+      self.composer.valid = false;
+    }
+    if (needSized || self.slots.dirty) {
+      self.gpu.resetTo(self.textMark);
+      self.ownedMark = self.textMark;
+      self.slots.dirty = true;
+    }
+    if (needSized) {
+      if let .Err(e) = self.studio.createSized(&mut self.gpu,self.target.width(),self.target.height()) {
+        self.gpu.resetTo(self.textMark);
+        return .Err(e);
+      }
+      self.ownedMark = self.gpu.mark();
+      self.textMark = self.ownedMark;
+    }
+    if (self.slots.dirty) {
+      geometry := &self.slots.geometry;
+      if (!geometry.indices.isEmpty()) {
+        mesh := match gfxRenderer.GpuMesh.upload(&mut self.gpu,geometry.vertices.asSlice(),geometry.indices.asSlice()) {
+          .Ok(v) => v, .Err(e) => { self.gpu.resetTo(self.textMark); return .Err(e); }
+        };
+        self.textDraw = mesh.draw(self.draw.pipeline,self.draw.group);
+      }
+      self.ownedMark = self.gpu.mark();
+      self.slots.dirty = false;
+    }
+    if (self.composer.count != 0) {
+      if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+      if let .Err(e) = self.composer.prepare(&mut self.gpu,format,targetFormat,self.draw,&self.mega,&self.scene.uniforms) {
+        self.gpu.resetTo(self.composer.mark);
+        self.ownedMark = self.composer.mark;
+        self.composer.valid = false;
+        return .Err(e);
+      }
+      self.ownedMark = self.gpu.mark();
+    }
+    return .Ok(true);
+  }
+
+  fn encodeStudio(self: &mut Self) -> Result<bool,GpuError> {
+    n := self.scene.meshCount+self.scene.orbCount;
+    try self.studio.packetLights(&self.scene);
+    cascades := self.studio.configureCascades(&mut self.scene);
+    match self.list.compileDrawList(&self.mega,self.scene.instances[..n],self.scene.uniforms.viewProj,
+      @cast<f32>(self.target.height()),self.scene.uniforms.cascades[..cascades],self.studio.shadowResolution()) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); }
+    }
+    self.visibleCount = self.list.groupFirst[512];
+    self.composer.finish();
+    // Custom meshes and textures live above the canvas target, so a rebuild
+    // of the studio resources drops them. Upload, plan and rebuild until the
+    // plan's pipelines exist. The first textured frame takes three rounds.
+    plan := self.studio.plan(&self.scene,&self.list,n,self.composer.worldCount());
+    for (round: usize = 0; ; round++) {
+      self.studio.wantsOverlay = self.custom.overlayCount() > 0;
+      self.studio.wantsPlanes = self.custom.planeCount() > 0;
+      if (self.custom.active) {
+        self.custom.refreshGroups(&self.studio.sparse);
+        if (self.studio.ready && (!self.custom.needsPass() || self.studio.sparse.isInitialized())) try self.syncCustom();
+        try self.custom.resolve(&mut self.studio.sparseDraws);
+        try self.custom.resolveOverlays(&mut self.studio.overlays);
+        if (self.custom.ownsPlanes) try self.custom.resolvePlanes(&mut self.studio.planeDraws);
+      }
+      plan = self.studio.plan(&self.scene,&self.list,n,self.composer.worldCount());
+      if (self.studio.ready && self.studio.hasPipelines(&plan) && !(self.custom.active && self.custom.needsUpload())) break;
+      if (round == 3) return .Err(.InvalidState);
+      try self.restack(&plan);
+    }
+    try self.prepareStudio(!plan.directOut);
+    try self.gpu.begin();
+    self.drawCount = try self.studio.encodeScene(&mut self.gpu,&self.scene,&self.list,plan,&self.mega,self.slots.slices,
+      self.draw,self.textDraw,self.target.pass.color,self.target.pass.depth,self.target.width(),self.target.height());
+    self.shadowDrawCount = self.studio.shadowDraws;
+    if (!plan.directOut) {
+      if (self.composer.count != 0) {
+        world: Pass = { .color = self.studio.hdrView(), .depth = self.studio.depthView(), .load = true, .depthClear = 1 };
+        self.drawCount += try self.composer.render(&mut self.gpu,world,false);
+      }
+      try self.studio.encodePost(&mut self.gpu,&self.scene,self.target.pass.color);
+    } else {
+      // A direct frame skips post-processing but still composites the overlays.
+      try self.studio.encodeOverlays(&mut self.gpu,self.target.pass.color);
+    }
+    if (self.composer.count != 0) self.drawCount += try self.composer.render(&mut self.gpu,self.target.pass,true);
+    return .Ok(true);
+  }
+
+  // Upload the live custom meshes and textures right above the canvas target.
+  // Everything sized, the text mesh and the layers are rebuilt on top.
+  fn syncCustom(self: &mut Self) -> Result<bool,GpuError> {
+    if (!self.custom.needsUpload()) return .Ok(false);
+    if (self.gpu.mark() != self.ownedMark) return .Err(.InvalidState);
+    self.gpu.resetTo(self.frameMark);
+    self.forgetCustom();
+    self.composer.valid = false;
+    self.studio.sized = false;
+    self.slots.dirty = true;
+    self.textMark = self.frameMark;
+    self.ownedMark = self.frameMark;
+    if let .Err(e) = self.custom.upload(&mut self.gpu,&self.studio.sparse) {
+      self.gpu.resetTo(self.frameMark);
+      self.forgetCustom();
+      return .Err(e);
+    }
+    if (self.custom.overlayCount() > 0 && self.studio.overlay.isInitialized()) {
+      try self.custom.resolveOverlays(&mut self.studio.overlays);
+      if let .Err(e) = self.studio.overlay.ensureResources(&mut self.gpu,self.studio.overlays.asSlice()) {
+        self.gpu.resetTo(self.frameMark);
+        self.forgetCustom();
+        return .Err(e);
+      }
+    }
+    if (self.custom.planeCount() > 0 && self.studio.planes.isInitialized()) {
+      try self.custom.resolvePlanes(&mut self.studio.planeDraws);
+      if let .Err(e) = self.studio.planes.ensureResources(&mut self.gpu,self.studio.planeDraws.asSlice()) {
+        self.gpu.resetTo(self.frameMark);
+        self.forgetCustom();
+        return .Err(e);
+      }
+    }
+    self.textMark = self.gpu.mark();
+    self.ownedMark = self.textMark;
+    return .Ok(true);
+  }
+
+  // Copy indexed PBR triangles into an engine-owned custom mesh. The handle
+  // stays valid across resizes and profile changes until destroyCustomMesh.
+  pub fn createCustomMesh(self: &mut Self, vertices: &[gfx.PbrVertex], indices: &[u32]) -> Result<CustomMeshHandle,CustomError> {
+    return self.custom.createMesh(vertices,indices);
+  }
+
+  // Release the mesh and drop the sparse draws that reference it.
+  pub fn destroyCustomMesh(self: &mut Self, h: CustomMeshHandle) -> Result<bool,CustomError> {
+    return self.custom.destroyMesh(h);
+  }
+
+  pub fn customMeshLocalBounds(self: &Self, h: CustomMeshHandle) -> Option<gfx.Aabb> { return self.custom.bounds(h); }
+  pub fn liveCustomMeshCount(self: &Self) -> usize { return self.custom.liveMeshCount(); }
+  pub fn liveAlbedoTextureCount(self: &Self) -> usize { return self.custom.liveTextureCount(); }
+  // How many times the custom meshes and textures were uploaded.
+  pub fn customUploads(self: &Self) -> usize { return self.custom.uploads; }
+
+  // An RGBA8 albedo texture for sparse draws, owned by the engine.
+  pub fn createAlbedoTexture(self: &mut Self, width: u32, height: u32, rgba: &[u8]) -> Result<AlbedoHandle,CustomError> {
+    return self.custom.createTexture(width,height,rgba);
+  }
+
+  // Replace the pixels. The same size updates the GPU texture without a rebuild.
+  pub fn updateAlbedoTexture(self: &mut Self, h: AlbedoHandle, width: u32, height: u32, rgba: &[u8]) -> Result<bool,CustomError> {
+    return self.custom.updateTexture(&mut self.gpu,h,width,height,rgba);
+  }
+
+  pub fn destroyAlbedoTexture(self: &mut Self, h: AlbedoHandle) -> Result<bool,CustomError> {
+    return self.custom.destroyTexture(h);
+  }
+
+  // Retain sparse draws of custom meshes for the following studio frames, as
+  // setSparseDraws in Silk. They replace `studio.sparseDraws` from then on.
+  pub fn setSparseDraws(self: &mut Self, draws: &[SparseDraw]) -> Result<bool,CustomError> {
+    return self.custom.setDraws(draws);
+  }
+
+  // Composite these albedo textures over the finished studio frame, in
+  // order, as setOverlaySurfaces in Silk. An empty slice clears them.
+  pub fn setOverlayTextures(self: &mut Self, textures: &[AlbedoHandle]) -> Result<bool,CustomError> {
+    return self.custom.setOverlays(textures);
+  }
+
+  // Textured world planes drawn into the studio frame, as Silk's
+  // setWorldPlanes. An empty slice clears them.
+  // Mip levels of the linear chain textured plane `i` samples, 0 before the first frame.
+  pub fn texturedPlaneMipLevels(self: &Self, i: usize) -> u32 { return self.custom.planeMipLevels(i); }
+
+  pub fn setTexturedPlanes(self: &mut Self, planes: &[TexturedPlane]) -> Result<bool,CustomError> {
+    return self.custom.setPlanes(planes);
   }
 
   pub fn resourceCount(self: &Self) -> usize { return self.gpu.mark(); }
@@ -205,7 +507,7 @@ impl CanvasEngine {
 
   pub fn startShaderGraph(self: &mut Self, params: &gfx.ShaderGraphSpec,
       customWgsl: str) -> Result<ShaderCompileId,GpuError> {
-    format := self.usePost() ? sys.WGPUTextureFormat_RGBA16Float : self.target.format();
+    format := self.usePost() || self.mode == .Studio ? sys.WGPUTextureFormat_RGBA16Float : self.target.format();
     return self.composer.startOrb(&mut self.gpu,format,params,customWgsl);
   }
 
@@ -215,7 +517,8 @@ impl CanvasEngine {
 
   pub fn updateShaderGraphSync(self: &mut Self, params: &gfx.ShaderGraphSpec,
       customWgsl: str) -> Result<bool,GpuError> {
-    return self.composer.updateOrb(&mut self.gpu,self.target.format(),self.draw,params,customWgsl);
+    format := self.mode == .Studio ? sys.WGPUTextureFormat_RGBA16Float : self.target.format();
+    return self.composer.updateOrb(&mut self.gpu,format,self.draw,params,customWgsl);
   }
 
   fn usePost(self: &Self) -> bool {
@@ -234,6 +537,7 @@ impl CanvasEngine {
   fn encodeFrame(self: &mut Self) -> Result<bool,GpuError> {
     if (self.scene.meshCount > MAX_SCENE_MESHES || self.scene.orbCount > MAX_LIGHTS ||
         self.scene.uniforms.activeLights > MAX_LIGHTS) return .Err(.InvalidRange);
+    if (self.mode == .Studio) return self.encodeStudio();
     usePost := self.usePost();
     try self.prepare(usePost);
     n := self.scene.meshCount+self.scene.orbCount;
@@ -298,20 +602,66 @@ impl CanvasEngine {
     return .Ok(true);
   }
 
+  // Device loss, as Engine.isDeviceLost and pollDeviceLost in gfx/src/engine.silk.
+  // isDeviceLost reports a latched or callback-reported loss without pumping
+  // events. pollDeviceLost pumps WebGPU events first. Once lost, every render
+  // fails with DeviceLost; the host recreates the engine (Loom does this) and
+  // all handles of the old one are invalid.
+  pub fn isDeviceLost(self: &Self) -> bool { return self.gpu.deviceLostReason() != 0; }
+  pub fn pollDeviceLost(self: &mut Self) -> bool { return self.gpu.isLost(); }
+  pub fn deviceLostReason(self: &Self) -> u32 { return self.gpu.deviceLostReason(); }
+
   pub fn renderAndPresent(self: &mut Self) -> Result<bool,GpuError> {
+    if (self.gpu.isLost()) return .Err(.DeviceLost);
     match self.encode() { .Ok(_) => {}, .Err(e) => { self.gpu.discard(); return .Err(e); } }
     match self.target.present(&mut self.gpu) {
       .Ok(_) => { return .Ok(true); }, .Err(e) => { self.gpu.discard(); return .Err(e); }
     }
   }
 
+  // Renders the frame into the canvas target, then copies it into `dst`, a
+  // caller texture of the target's format and size with CopyDst usage, and
+  // submits. This is Silk's Engine.renderToView for External targets.
+  pub fn renderInto(self: &mut Self, dst: Handle) -> Result<bool,GpuError> {
+    if (self.gpu.isLost()) return .Err(.DeviceLost);
+    match self.encode() { .Ok(_) => {}, .Err(e) => { self.gpu.discard(); return .Err(e); } }
+    if let .Err(e) = self.copyOut(dst) { self.gpu.discard(); return .Err(e); }
+    return .Ok(true);
+  }
+
+  // Renders the frame and presents it on a configured window surface whose
+  // format is the target's and whose usage includes CopyDst, as Silk's
+  // Engine.render for a WindowTarget.
+  pub fn renderToSurface(self: &mut Self, surface: Handle) -> Result<bool,GpuError> {
+    if (self.gpu.isLost()) return .Err(.DeviceLost);
+    match self.encode() { .Ok(_) => {}, .Err(e) => { self.gpu.discard(); return .Err(e); } }
+    mark := self.gpu.mark();
+    r := self.presentSurface(surface);
+    if let .Err(_) = r { self.gpu.discard(); }
+    self.gpu.resetTo(mark);
+    return r;
+  }
+
+  fn copyOut(self: &mut Self, dst: Handle) -> Result<bool,GpuError> {
+    try self.gpu.copyTextureToTexture(self.target.texture(),dst,self.target.width(),self.target.height());
+    return self.gpu.submit();
+  }
+
+  fn presentSurface(self: &mut Self, surface: Handle) -> Result<bool,GpuError> {
+    frame := try self.gpu.currentTexture(surface);
+    try self.copyOut(frame.texture);
+    return self.gpu.present(surface);
+  }
+
   pub fn readbackShared(self: &mut Self, frame: SharedFrame) -> Result<bool,GpuError> {
+    if (self.gpu.isLost()) return .Err(.DeviceLost);
     if (!self.current(frame)) return .Err(.InvalidHandle);
     try self.gpu.begin();
     return self.target.present(&mut self.gpu);
   }
 
   pub fn renderShared(self: &mut Self) -> Result<SharedFrame,GpuError> {
+    if (self.gpu.isLost()) return .Err(.DeviceLost);
     match self.encode() { .Ok(_) => {}, .Err(e) => { self.gpu.discard(); return .Err(e); } }
     return self.target.presentShared(&mut self.gpu);
   }

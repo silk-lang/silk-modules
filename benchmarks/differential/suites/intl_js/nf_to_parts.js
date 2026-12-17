@@ -1,0 +1,1 @@
+bench(10000, function (n) { var f = new Intl.NumberFormat('en-IN'); for (var i = 0; i < n; i++) { var p = f.formatToParts(i * 98765.4321); for (var j = 0; j < p.length; j++) mix(p[j].type + p[j].value); } });

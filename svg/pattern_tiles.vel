@@ -1,18 +1,24 @@
 // Device-resolution pattern cells. Store coverage separately from the cell
 // so differently shaped subjects can share a single user-space pattern.
 import svg.edges { Edge }
-import svg.raster { CoverageRaster }
+import svg.vector
 import graphics.projective { Homography }
+import graphics.paint_image { ImagePattern, SAMPLE_BILINEAR, EXTEND_REPEAT }
+import graphics.paint_shader { Shader }
 import std.num { f64IsFinite }
 import graphics.geometry as g { Transform }
 import graphics.color
 import std.mem { AllocRef }
+import std.collections.vec { Vec }
+import graphics.filter { Region }
 import std.math { floor }
 
 pub struct Key {
   pub node: usize, pub width: usize, pub height: usize,
   pub userWidth: f64, pub userHeight: f64, pub cellWidth: f64, pub cellHeight: f64,
   pub content: Transform, pub inverse: Homography,
+  // Device space from pattern space.
+  pub forward: Homography,
 }
 
 fn same(a: Transform, b: Transform) -> bool {
@@ -37,40 +43,89 @@ impl Key {
   }
 }
 
-// Scan one coverage row at a time. Avoid a full destination-sized mask and
-// skip rows and columns outside the subject.
+// raster/paints.silk: the tile picture is an image pattern sampled
+// bilinearly with every tap wrapped, through the map from device pixels to
+// tile pixels. Scan one coverage row at a time.
 pub fn draw(a: AllocRef, pixels: &mut [u32], width: usize, height: usize, edges: &[Edge], evenOdd: bool,
     opacity: u8, key: &Key, data: &[u32]) -> bool {
   if (!key.valid(data.len) || width == 0 || height > pixels.len/width) return false;
-  raster := CoverageRaster.make(a);
-  if (!raster.begin(width,height,edges)) return false;
-  inv := &key.inverse;
-  affine := inv.wx == 0 && inv.wy == 0 && inv.ww == 1;
-  for (y := raster.top; y < raster.bottom; y++) {
-    if (!raster.scan(edges,evenOdd,y)) return false;
-    coverage := raster.alpha();
-    for (x := raster.left; x < raster.right; x++) {
-      mask := coverage[x-raster.left];
-      if (mask == 0) continue;
-      point := g.point(@cast<f64>(x)+0.5,@cast<f64>(y)+0.5);
-      u := inv.xx*point.x+inv.xy*point.y+inv.xw;
-      v := inv.yx*point.x+inv.yy*point.y+inv.yw;
-      if (!affine) {
-        w := inv.wx*point.x+inv.wy*point.y+inv.ww;
-        if (!(w > 0)) continue;
-        u /= w;
-        v /= w;
-      }
-      u /= key.cellWidth;
-      v /= key.cellHeight;
-      col := (u-floor(u))*@cast<f64>(key.width);
-      row := (v-floor(v))*@cast<f64>(key.height);
-      if (!(col >= 0 && col < @cast<f64>(key.width) && row >= 0 && row < @cast<f64>(key.height))) continue;
-      src := data[@cast<usize>(row)*key.width+@cast<usize>(col)];
-      alpha := @cast<u8>(color.opacity(@cast<u32>(opacity),mask));
-      i := y*width+x;
-      pixels[i] = color.over(color.opacity(src,alpha),pixels[i]);
-    }
+  f := &key.forward;
+  pixelToTile := g.matrix(key.cellWidth/@cast<f64>(key.width),0.0,0.0,key.cellHeight/@cast<f64>(key.height),0.0,0.0);
+  shader: ImagePattern = {};
+  if (f.wx == 0 && f.wy == 0 && f.ww == 1) {
+    placed := g.matrix(f.xx,f.yx,f.xy,f.yy,f.xw,f.yw);
+    shader = ImagePattern.make(data,@cast<u32>(key.width),g.multiply(placed,pixelToTile),SAMPLE_BILINEAR,EXTEND_REPEAT);
+  } else {
+    matrix := match f.compose(&Homography.fromAffine(pixelToTile)) { .Ok(v) => v, .Err(_) => { return true; } };
+    shader = match ImagePattern.makeProjective(data,@cast<u32>(key.width),&matrix,SAMPLE_BILINEAR,EXTEND_REPEAT) {
+      .Ok(v) => v, .Err(_) => { return true; }
+    };
   }
-  return true;
+  if (!shader.isPaintable()) return true;
+  return vector.paintShader(a,pixels,width,height,edges,evenOdd,&shader,opacity);
+}
+
+// Pattern cells already rendered in one document, so that every shape
+// painted with the same pattern at the same device scale reuses its cell,
+// as raster/cpu.silk prepareBrush keeps one texture per pattern and size.
+// A fingerprint holds the bytes of everything the cell rendering reads;
+// consumed and touched replay its effects on the traversal budget and on
+// the dirty extent of the layer.
+owned struct TileEntry {
+  fingerprint: Vec<u8>,
+  pixels: Vec<u32>,
+  consumed: usize,
+  deficit: usize,
+  touched: Region,
+}
+
+pub owned struct TileCache {
+  entries: Vec<TileEntry>,
+  pixels: usize,
+}
+
+// Cells kept for one document, and their total size in pixels.
+const MAX_TILES: usize = 64;
+const MAX_TILE_PIXELS: usize = 4194304;
+
+pub struct Hit<'a> { pub pixels: &'a [u32], pub consumed: usize, pub deficit: usize, pub touched: Region }
+
+impl TileCache {
+  pub fn make(a: AllocRef) -> Self {
+    value: Self = { Vec<TileEntry>.new(a), 0 };
+    return value;
+  }
+
+  pub fn find(self: &Self, fingerprint: &[u8]) -> Option<Hit> {
+    list := self.entries.asSlice();
+    for (i: usize = 0; i < list.len; i++) {
+      e := &list[i];
+      stored := e.fingerprint.asSlice();
+      if (stored.len != fingerprint.len) continue;
+      same := unsafe { @memcmp(@cast<*const void>(stored.ptr), @cast<*const void>(fingerprint.ptr), stored.len) } == 0;
+      if (same) {
+        hit: Hit = { e.pixels.asSlice(), e.consumed, e.deficit, e.touched };
+        return .Some(hit);
+      }
+    }
+    return .None;
+  }
+
+  // Keep a rendered cell when there is room. The cell stays borrowed by the
+  // caller only through find.
+  pub fn store(self: &mut Self, a: AllocRef, fingerprint: &[u8], pixels: &[u32], consumed: usize, deficit: usize,
+      touched: Region) {
+    if (self.entries.len() >= MAX_TILES || pixels.len > MAX_TILE_PIXELS - self.pixels) return;
+    entry: TileEntry = { Vec<u8>.new(a), Vec<u32>.new(a), consumed, deficit, touched };
+    if let .Err(_) = entry.fingerprint.pushSlice(fingerprint) { return; }
+    if let .Err(_) = entry.pixels.pushSlice(pixels) { return; }
+    if let .Err(_) = self.entries.push(entry) { return; }
+    self.pixels += pixels.len;
+  }
+}
+
+// Appends the bytes of value to a fingerprint.
+pub fn appendBytes<T>(out: &mut Vec<u8>, value: &T) -> bool {
+  view: &[u8] = { .ptr = @cast<*const u8>(value), .len = Type.sizeOf<T>() };
+  return match out.pushSlice(view) { .Ok(_) => true, .Err(_) => false };
 }

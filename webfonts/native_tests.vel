@@ -1,0 +1,398 @@
+// Loopback tests of webfonts.native_http. "https" here is plain TCP from a
+// test wrap function, so redirect and proxy rules for HTTPS run without
+// OpenSSL. native_tls_tests.vel covers real TLS.
+import webfonts.native_http as native { NativeHttp, Plain, Refusal }
+import webfonts.fetch as fetch { Request, FetchError, Http }
+import std.http { HttpError }
+import std.net { TcpListener, TcpStream, Endpoint }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.thread
+import std.text { eq, startsWith, eqIgnoreAsciiCase }
+import std.fs
+
+// Requests, connections and the stop flag, shared with server threads.
+static counters: [3]u32 = {};
+
+fn bump(i: usize) { unsafe { _ := @atomicFetchAdd(@cast<*u32>(&counters[i]), 1u32, 4); } }
+fn count(i: usize) -> u32 { return unsafe { @atomicLoad(@cast<*u32>(&counters[i]), 2) }; }
+static serverMemory: SystemAllocator = { ._reserved = 0 };
+
+fn writeAll(s: &mut TcpStream, data: &[u8]) -> bool {
+  return match s.writeAll(data) { .Ok(_) => true, .Err(_) => false };
+}
+
+fn number(out: &mut ByteBuf, n: usize) { _ := out.pushU64(@cast<u64>(n)); }
+
+fn respond(s: &mut TcpStream, status: usize, extra: str, body: &[u8]) -> bool {
+  out := ByteBuf.new(serverMemory.syncAllocRef().asAllocRef());
+  _ := out.pushStr("HTTP/1.1 ");
+  number(&mut out, status);
+  _ := out.pushStr(" X\r\n");
+  _ := out.pushStr(extra);
+  _ := out.pushStr("Content-Length: ");
+  number(&mut out, body.len);
+  _ := out.pushStr("\r\n\r\n");
+  _ := out.pushBytes(body);
+  return writeAll(s, out.asBytes());
+}
+
+fn moved(s: &mut TcpStream, status: usize, location: str) -> bool {
+  extra := ByteBuf.new(serverMemory.syncAllocRef().asAllocRef());
+  _ := extra.pushStr("Location: ");
+  _ := extra.pushStr(location);
+  _ := extra.pushStr("\r\n");
+  return respond(s, status, extra.asStr(), "moved");
+}
+
+fn header<'a>(head: str<'a>, name: str) -> str<'a> {
+  pos: usize = 0;
+  while (pos < head.len) {
+    end := pos;
+    while (end + 1 < head.len && !(head[end] == '\r' && head[end + 1] == '\n')) end++;
+    line := head[pos..end];
+    if (line.len > name.len + 1 && line[name.len] == ':' && eqIgnoreAsciiCase(line[..name.len], name)) {
+      v := line[name.len + 1..];
+      while (v.len > 0 && v[0] == ' ') v = v[1..];
+      return v;
+    }
+    pos = end + 2;
+  }
+  return "";
+}
+
+fn parseCount(s: str) -> usize {
+  n: usize = 0;
+  for (i: usize = 0; i < s.len && s[i] >= '0' && s[i] <= '9'; i++) n = n * 10 + @cast<usize>(s[i] - '0');
+  return n;
+}
+
+// One request; false closes the connection.
+fn route(s: &mut TcpStream, head: str) -> bool {
+  bump(0);
+  a := serverMemory.syncAllocRef().asAllocRef();
+  space := 0usize;
+  while (space < head.len && head[space] != ' ') space++;
+  method := head[..space];
+  end := space + 1;
+  while (end < head.len && head[end] != ' ') end++;
+  target := head[space + 1..end];
+  if (eq(method, "CONNECT")) {
+    if (!eq(header(head, "Host"), target)) return false;
+    return writeAll(s, "HTTP/1.1 200 Connection established\r\n\r\n");
+  }
+  if (startsWith(target, "http://")) {
+    // Absolute form from a client using this server as a proxy.
+    slash: usize = 7;
+    while (slash < target.len && target[slash] != '/') slash++;
+    target = target[slash..];
+  }
+  if (eq(target, "/ok")) return respond(s, 200, "", "hello");
+  if (eq(target, "/quit")) {
+    bump(2);
+    return respond(s, 200, "Connection: close\r\n", "bye") && false;
+  }
+  if (eq(target, "/headers")) {
+    good := eq(header(head, "User-Agent"), fetch.USER_AGENT) && eq(header(head, "Accept-Encoding"), "identity")
+      && eq(header(head, "Accept"), "text/css,*/*;q=0.1");
+    return respond(s, good ? 200 : 400, "", good ? "good" : "bad");
+  }
+  if (eq(target, "/auth")) {
+    good := eq(header(head, "Proxy-Authorization"), "Basic dTpw");
+    return respond(s, good ? 200 : 407, "", "auth");
+  }
+  if (startsWith(target, "/r/")) return moved(s, parseCount(target[3..]), "/ok");
+  if (startsWith(target, "/cross/")) {
+    location := ByteBuf.new(a);
+    _ := location.pushStr("http://127.0.0.1:");
+    _ := location.pushStr(target[7..]);
+    _ := location.pushStr("/css/deep/sheet.css");
+    return moved(s, 307, location.asStr());
+  }
+  if (startsWith(target, "/loop/") || startsWith(target, "/chain/")) {
+    at := startsWith(target, "/loop/") ? 6usize : 7usize;
+    n := parseCount(target[at..]);
+    if (at == 7 && n == 10) return respond(s, 200, "", "end");
+    next := ByteBuf.new(a);
+    _ := next.pushStr(target[..at]);
+    number(&mut next, n + 1);
+    return moved(s, 302, next.asStr());
+  }
+  if (eq(target, "/down")) {
+    host := header(head, "Host");
+    location := ByteBuf.new(a);
+    _ := location.pushStr("http://");
+    _ := location.pushStr(host);
+    _ := location.pushStr("/ok");
+    return moved(s, 301, location.asStr());
+  }
+  if (eq(target, "/missing")) return respond(s, 404, "", "no");
+  if (eq(target, "/len-big")) {
+    big := ByteBuf.new(a);
+    _ := big.pushRepeated('x', 2000);
+    return respond(s, 200, "", big.asBytes());
+  }
+  if (eq(target, "/eof-big")) {
+    _ := writeAll(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+    big := ByteBuf.new(a);
+    _ := big.pushRepeated('x', 2000);
+    _ := writeAll(s, big.asBytes());
+    return false;
+  }
+  if (eq(target, "/chunked")) {
+    return writeAll(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2;x=y\r\nlo\r\n0\r\n\r\n");
+  }
+  if (eq(target, "/chunked-big")) {
+    if (!writeAll(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")) return false;
+    chunk := ByteBuf.new(a);
+    _ := chunk.pushStr("1f4\r\n");
+    _ := chunk.pushRepeated('y', 500);
+    _ := chunk.pushStr("\r\n");
+    for (i: usize = 0; i < 4; i++) { if (!writeAll(s, chunk.asBytes())) return false; }
+    return writeAll(s, "0\r\n\r\n");
+  }
+  if (eq(target, "/slow")) {
+    _ := writeAll(s, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe");
+    thread.sleepMs(1500);
+    _ := writeAll(s, "llo");
+    return false;
+  }
+  if (eq(target, "/css/start")) return moved(s, 301, "deep/sheet.css?v=1");
+  if (eq(target, "/css/deep/sheet.css") || eq(target, "/css/deep/sheet.css?v=1")) {
+    return respond(s, 200, "Content-Type: text/css\r\n", "@font-face { font-family: Inter; src: url(../fonts/inter.woff2) format('woff2'); }");
+  }
+  if (eq(target, "/css/fonts/inter.woff2")) {
+    data := match fs.readFile(a, "webfonts/fixtures/inter.woff2") { .Ok(v) => v, .Err(_) => { return false; } };
+    return respond(s, 200, "", data.asBytes());
+  }
+  return respond(s, 404, "", "unknown");
+}
+
+fn connection(stream: TcpStream) -> i32 {
+  bump(1);
+  stream.setReadTimeoutMs(5000);
+  stream.setWriteTimeoutMs(5000);
+  pending := ByteBuf.new(serverMemory.syncAllocRef().asAllocRef());
+  buf: [4096]u8 = {};
+  while (true) {
+    found: usize = 0;
+    data := pending.asBytes();
+    for (i: usize = 0; i + 3 < data.len && found == 0; i++) {
+      if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n') found = i + 4;
+    }
+    if (found == 0) {
+      n := match stream.read(buf[..]) { .Ok(v) => v, .Err(_) => { return 0; } };
+      if (n == 0) return 0;
+      _ := pending.pushBytes(buf[..n]);
+      continue;
+    }
+    head := ByteBuf.fromSlice(serverMemory.syncAllocRef().asAllocRef(), pending.asBytes()[..found]);
+    rest := ByteBuf.fromSlice(serverMemory.syncAllocRef().asAllocRef(), pending.asBytes()[found..]);
+    match head {
+      .Ok(h) => { if (!route(&mut stream, h.asStr())) return 0; },
+      .Err(_) => { return 1; },
+    };
+    match rest { .Ok(r) => { pending = r; }, .Err(_) => { return 1; } };
+  }
+  return 0;
+}
+
+fn serve(listener: TcpListener) -> i32 {
+  while (count(2) == 0) {
+    match listener.acceptTimeoutMs(100) {
+      .Ok(maybe) => match maybe {
+        .Some(stream) => {
+          match thread.spawnWith<TcpStream, i32>(serverMemory.syncAllocRef(), stream, connection) {
+            .Ok(_) => {}, .Err(_) => { return 1; },
+          };
+        },
+        .None => {},
+      },
+      .Err(_) => { return 2; },
+    };
+  }
+  return 0;
+}
+
+pub owned struct Server { pub port: u16, handle: thread.JoinHandle<i32> }
+
+pub fn start() -> Option<Server> {
+  listener := match TcpListener.bind(Endpoint.loopback(0), 16) { .Ok(v) => v, .Err(_) => { return .None; } };
+  port := match listener.localAddress() { .Ok(ep) => ep.port, .Err(_) => { return .None; } };
+  handle := match thread.spawnWith<TcpListener, i32>(serverMemory.syncAllocRef(), listener, serve) {
+    .Ok(v) => v, .Err(_) => { return .None; },
+  };
+  server: Server = { port, handle };
+  return .Some(server);
+}
+
+// Treat https as plain TCP so HTTPS rules run against the loopback server.
+fn fakeTls(socket: TcpStream, host: str, secure: bool, ms: i32, caFile: str) -> Result<Plain, HttpError> {
+  link := Plain.from(socket);
+  link.limit(ms);
+  return .Ok(link);
+}
+
+fn kind(e: FetchError) -> u16 {
+  return match e {
+    .Network => 1, .Status(code) => 1000 + code, .TooLarge => 2, .OutOfMemory => 3, .Font(_) => 4, .Address(_) => 5,
+    .InvalidUrl => 6, .Connect => 7, .Tls => 8, .Timeout => 9, .Protocol => 10, .Redirect => 11,
+  };
+}
+
+fn address(a: AllocRef, scheme: str, port: u16, path: str) -> ByteBuf {
+  out := ByteBuf.new(a);
+  _ := out.pushStr(scheme);
+  _ := out.pushStr("://127.0.0.1:");
+  _ := out.pushU64(@cast<u64>(port));
+  _ := out.pushStr(path);
+  return out;
+}
+
+fn get(client: &mut NativeHttp<Plain>, url: str, limit: usize, body: &mut ByteBuf, finalUrl: &mut ByteBuf) -> Result<u16, FetchError> {
+  request: Request = { url, fetch.USER_AGENT, "text/css,*/*;q=0.1", limit };
+  body.clear();
+  finalUrl.clear();
+  return client.get(&request, body, finalUrl);
+}
+
+fn status(client: &mut NativeHttp<Plain>, a: AllocRef, port: u16, path: str, limit: usize, expected: u16, text: str) -> bool {
+  url := address(a, "http", port, path);
+  body := ByteBuf.new(a);
+  finalUrl := ByteBuf.new(a);
+  code := match get(client, url.asStr(), limit, &mut body, &mut finalUrl) { .Ok(v) => v, .Err(_) => { return false; } };
+  return code == expected && body.eqStr(text);
+}
+
+fn fails(client: &mut NativeHttp<Plain>, a: AllocRef, scheme: str, port: u16, path: str, limit: usize, expected: FetchError) -> bool {
+  url := address(a, scheme, port, path);
+  body := ByteBuf.new(a);
+  finalUrl := ByteBuf.new(a);
+  return match get(client, url.asStr(), limit, &mut body, &mut finalUrl) { .Ok(_) => false, .Err(e) => kind(e) == kind(expected) };
+}
+
+fn redirects(client: &mut NativeHttp<Plain>, a: AllocRef, port: u16) -> i32 {
+  codes: [5]str = { "/r/301", "/r/302", "/r/303", "/r/307", "/r/308" };
+  for (i: usize = 0; i < 5; i++) {
+    url := address(a, "http", port, codes[i]);
+    body := ByteBuf.new(a);
+    finalUrl := ByteBuf.new(a);
+    code := match get(client, url.asStr(), 1000, &mut body, &mut finalUrl) { .Ok(v) => v, .Err(_) => { return 1; } };
+    expected := address(a, "http", port, "/ok");
+    if (code != 200 || !body.eqStr("hello") || !finalUrl.eqStr(expected.asStr())) return 2;
+  }
+  if (!status(client, a, port, "/chain/0", 1000, 200, "end")) return 3;
+  before := count(0);
+  if (!fails(client, a, "http", port, "/loop/0", 1000, .Redirect) || client.refused != Refusal.Limit) return 4;
+  if (count(0) - before != 11) return 5;
+  if (!fails(client, a, "https", port, "/down", 1000, .Redirect) || client.refused != Refusal.Downgrade) return 6;
+  if (!status(client, a, port, "/r/399", 1000, 399, "moved")) return 7;
+  return 0;
+}
+
+fn limits(client: &mut NativeHttp<Plain>, a: AllocRef, port: u16) -> i32 {
+  body := ByteBuf.new(a);
+  finalUrl := ByteBuf.new(a);
+  url := address(a, "http", port, "/len-big");
+  code := match get(client, url.asStr(), 2000, &mut body, &mut finalUrl) { .Ok(v) => v, .Err(_) => { return 1; } };
+  if (code != 200 || body.len() != 2000) return 1;
+  if (!fails(client, a, "http", port, "/len-big", 1999, .TooLarge)) return 2;
+  if (!fails(client, a, "http", port, "/eof-big", 1999, .TooLarge)) return 3;
+  if (!fails(client, a, "http", port, "/chunked-big", 1999, .TooLarge)) return 4;
+  if (!status(client, a, port, "/chunked", 5, 200, "hello")) return 5;
+  if (!fails(client, a, "http", port, "/chunked", 4, .TooLarge)) return 6;
+  if (!status(client, a, port, "/missing", 1000, 404, "no")) return 7;
+  client.timeoutMs = 300;
+  if (!fails(client, a, "http", port, "/slow", 1000, .Timeout)) return 8;
+  client.timeoutMs = native.TIMEOUT_MS;
+  if (!fails(client, a, "http", 1, "/ok", 1000, .Connect)) return 9;
+  if (!fails(client, a, "ftp", port, "/ok", 1000, .InvalidUrl)) return 10;
+  return 0;
+}
+
+fn stylesheets(client: &mut NativeHttp<Plain>, a: AllocRef, port: u16, other: u16) -> i32 {
+  url := address(a, "http", port, "/css/start");
+  sheet := match fetch.stylesheet(a, client, url.asStr()) { .Ok(v) => v, .Err(_) => { return 1; } };
+  base := address(a, "http", port, "/css/deep/sheet.css?v=1");
+  if (!sheet.finalUrl.eqStr(base.asStr())) return 2;
+  rules := sheet.rules();
+  rule := match rules.next() { .Some(r) => r, .None => { return 3; } };
+  resolved := match fetch.resolve(a, &rule, sheet.finalUrl.asStr()) { .Ok(v) => v, .Err(_) => { return 4; } };
+  font := address(a, "http", port, "/css/fonts/inter.woff2");
+  if (!eq(resolved.bytes(), font.asStr())) return 5;
+  decoded := match fetch.face(a, client, &rule, sheet.finalUrl.asStr()) { .Ok(v) => v, .Err(_) => { return 6; } };
+  expected := match fs.readFile(a, "webfonts/fixtures/inter.woff2.decoded.ttf") { .Ok(v) => v, .Err(_) => { return 7; } };
+  if (!decoded.eqStr(expected.asStr())) return 8;
+  // A cross-origin 307 to the second server.
+  path := ByteBuf.new(a);
+  _ := path.pushStr("/cross/");
+  _ := path.pushU64(@cast<u64>(other));
+  cross := address(a, "http", port, path.asStr());
+  moved := match fetch.stylesheet(a, client, cross.asStr()) { .Ok(v) => v, .Err(_) => { return 9; } };
+  final := address(a, "http", other, "/css/deep/sheet.css");
+  if (!moved.finalUrl.eqStr(final.asStr())) return 10;
+  url = address(a, "http", port, "/headers");
+  _ := match fetch.stylesheet(a, client, url.asStr()) { .Ok(v) => v, .Err(_) => { return 11; } };
+  match fetch.font(a, client, address(a, "http", port, "/missing").asStr()) {
+    .Ok(_) => { return 12; }, .Err(e) => { if (kind(e) != 1404) return 13; },
+  };
+  return 0;
+}
+
+fn reuse(client: &mut NativeHttp<Plain>, a: AllocRef, port: u16) -> i32 {
+  client.clearIdle();
+  before := count(1);
+  for (i: usize = 0; i < 3; i++) { if (!status(client, a, port, "/ok", 1000, 200, "hello")) return 1; }
+  if (count(1) - before != 1 || client.idleCount() != 1) return 2;
+  return 0;
+}
+
+fn proxies(a: AllocRef, port: u16) -> i32 {
+  if (!native.bypassed("localhost, .example.com,other:8080", "API.example.com") || !native.bypassed("*", "x")
+      || !native.bypassed("a.test,other:8080", "other") || native.bypassed("example.com", "badexample.com")
+      || !native.bypassed("[::1]", "[::1]") || native.bypassed("10.0.0.0/8", "10.1.2.3") || native.bypassed("", "x")) return 1;
+  bad := match native.proxy(a, "https://proxy:3128") { .Ok(_) => true, .Err(e) => kind(e) != 6 };
+  if (bad) return 2;
+  client := NativeHttp<Plain>.new(a, fakeTls);
+  text := ByteBuf.new(a);
+  _ := text.pushStr("u:p@127.0.0.1:");
+  _ := text.pushU64(@cast<u64>(port));
+  client.plainProxy = .Some(match native.proxy(a, text.asStr()) { .Ok(v) => v, .Err(_) => { return 3; } });
+  secure := ByteBuf.new(a);
+  _ := secure.pushStr("http://127.0.0.1:");
+  _ := secure.pushU64(@cast<u64>(port));
+  client.secureProxy = .Some(match native.proxy(a, secure.asStr()) { .Ok(v) => v, .Err(_) => { return 4; } });
+  body := ByteBuf.new(a);
+  finalUrl := ByteBuf.new(a);
+  code := match get(&mut client, "http://fonts.example.test/auth", 1000, &mut body, &mut finalUrl) { .Ok(v) => v, .Err(_) => { return 5; } };
+  if (code != 200 || !finalUrl.eqStr("http://fonts.example.test/auth")) return 6;
+  code = match get(&mut client, "https://fonts.example.test/ok", 1000, &mut body, &mut finalUrl) { .Ok(v) => v, .Err(_) => { return 7; } };
+  if (code != 200 || !body.eqStr("hello") || client.idleCount() != 0) return 8;
+  // NO_PROXY reaches the loopback server directly although both proxies are dead.
+  dead := match native.proxy(a, "127.0.0.1:1") { .Ok(v) => v, .Err(_) => { return 9; } };
+  client.plainProxy = .Some(dead);
+  if (!fails(&mut client, a, "http", port, "/ok", 1000, .Connect)) return 10;
+  _ := client.noProxy.pushStr("localhost,127.0.0.1");
+  if (!status(&mut client, a, port, "/ok", 1000, 200, "hello")) return 11;
+  return 0;
+}
+
+pub fn runs(a: AllocRef) -> i32 {
+  first := match start() { .Some(v) => v, .None => { return 1; } };
+  second := match start() { .Some(v) => v, .None => { return 2; } };
+  client := NativeHttp<Plain>.new(a, fakeTls);
+  result := redirects(&mut client, a, first.port);
+  if (result == 0) result = 10 + limits(&mut client, a, first.port);
+  if (result == 10) result = 20 + stylesheets(&mut client, a, first.port, second.port);
+  if (result == 20) result = 30 + reuse(&mut client, a, first.port);
+  if (result == 30) result = 40 + proxies(a, first.port);
+  if (result == 40) result = 0;
+  plainOnly := NativeHttp<Plain>.new(a, native.plainOnly);
+  if (result == 0 && !fails(&mut plainOnly, a, "https", first.port, "/ok", 1000, .Tls)) result = 50;
+  stopper := NativeHttp<Plain>.new(a, native.plainOnly);
+  _ := status(&mut stopper, a, first.port, "/quit", 1000, 200, "bye");
+  _ := first.handle.join();
+  _ := second.handle.join();
+  return result;
+}

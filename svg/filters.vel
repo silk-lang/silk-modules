@@ -6,13 +6,13 @@ import std.math { ceil }
 import graphics as g { Region, Rect, Point, Morphology, Operator, ColorMatrix, ComponentTransfer, Transfer, Channel, EdgeMode }
 import graphics.math as m
 import css { parseColor, Cascade, Entry }
-import svg.gradient { Brush, prepare, sample }
-import svg.flatten { Vertex }
 import svg.xml { Tag, get, attribute }
 import svg.style as style { Style, property, length }
 import svg.numeric { Cursor, number, whitespace }
-import svg.layer as layer { Space, find, clip, ensure, clear }
-import std.text { eq, trimAscii, eqIgnoreAsciiCase }
+import svg.layer as layer { Space, Scratch, find, clip, ensure, clear, clearIn }
+import graphics.filter { BlurPlan, gaussianBlurWithin, morphologyWithin }
+import std.text { eq, trimAscii, eqIgnoreAsciiCase, findStr }
+import css.values { Metrics, resolveLength }
 import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 
@@ -100,19 +100,25 @@ fn has(attrs: str, name: str) -> bool {
   return false;
 }
 
-fn combine(tag: Tag, out: &mut [u32], a: &[u32], b: &[u32]) {
+fn combine(tag: Tag, out: &mut [u32], a: &[u32], b: &[u32], width: usize, work: Region) {
   attrs := tag.attrs;
   op := get(attrs, "operator");
   if (eq(tag.name, "feBlend")) {
     mode := style.blendMode(get(attrs, "mode"));
     compose := !has(attrs, "no-composite");
-    for (i: usize = 0; i < out.len; i++) out[i] = g.blend(a[i], b[i], mode, compose);
+    for (y := work.y0; y < work.y1; y++) {
+      for (i := y * width + work.x0; i < y * width + work.x1; i++) out[i] = g.blend(a[i], b[i], mode, compose);
+    }
   } else if (eq(op, "arithmetic")) {
     k: [4]f64 = { value(attrs, "k1", 0.0), value(attrs, "k2", 0.0), value(attrs, "k3", 0.0), value(attrs, "k4", 0.0) };
-    for (i: usize = 0; i < out.len; i++) out[i] = g.arithmetic(a[i], b[i], &k);
+    for (y := work.y0; y < work.y1; y++) {
+      for (i := y * width + work.x0; i < y * width + work.x1; i++) out[i] = g.arithmetic(a[i], b[i], &k);
+    }
   } else {
     code := compositeMode(op);
-    for (i: usize = 0; i < out.len; i++) out[i] = g.composite(a[i], b[i], code);
+    for (y := work.y0; y < work.y1; y++) {
+      for (i := y * width + work.x0; i < y * width + work.x1; i++) out[i] = g.composite(a[i], b[i], code);
+    }
   }
 }
 
@@ -124,12 +130,22 @@ fn convolution(attrs: str, width: usize, region: Region, out: &mut [u32], input:
   weights: [256]f64 = {};
   n := numbers(get(attrs, "kernelMatrix"), weights);
   if (n != columns * rows) return false;
-  divisor: f64 = 0.0;
-  for (i: usize = 0; i < n; i++) divisor += weights[i];
-  divisor = value(attrs, "divisor", m.abs(divisor) < 1e-12 ? 1.0 : divisor);
+  // A zero divisor falls back to the kernel sum, and a sum within the
+  // rounding error of its terms to 1, as in used_filters.silk.
+  sum: f64 = 0.0;
+  magnitude: f64 = 0.0;
+  for (i: usize = 0; i < n; i++) {
+    sum += weights[i];
+    magnitude += m.abs(weights[i]);
+  }
+  if (m.abs(sum) <= magnitude * @cast<f64>(n + 1) * 2.220446049250313e-16) sum = 0.0;
+  divisor := value(attrs, "divisor", 0.0);
+  if (divisor == 0.0) divisor = sum;
+  if (divisor == 0.0 || !(m.abs(divisor) < 1e308)) divisor = 1.0;
   tx := value(attrs, "targetX", @cast<f64>(columns / 2));
   ty := value(attrs, "targetY", @cast<f64>(rows / 2));
   if (tx < 0.0 || ty < 0.0 || tx >= @cast<f64>(columns) || ty >= @cast<f64>(rows)) return false;
+  if (tx != @cast<f64>(@cast<usize>(tx)) || ty != @cast<f64>(@cast<usize>(ty))) return false;
   edge := get(attrs, "edgeMode");
   mode := eq(edge, "wrap") ? EdgeMode.Wrap : (eq(edge, "none") ? EdgeMode.None : EdgeMode.Duplicate);
   check: Kernel = {columns, rows, 0, divisor, value(attrs,"bias",0.0), @cast<usize>(tx), @cast<usize>(ty),
@@ -143,29 +159,118 @@ fn rounded(v: f64) -> i32 {
   return @cast<i32>(m.max(-67108864.0, m.min(67108864.0, v + (v < 0.0 ? -0.5 : 0.5))));
 }
 
-fn floodColor(tags: &[Tag], idx: usize) -> u32 {
+fn declared<'a>(tags: &'a [Tag], idx: usize, name: str) -> str<'a> {
   attrs := tags[idx].attrs;
   entries: [32]Entry = {};
   c := Cascade.make(&mut entries);
   _ := c.inlineStyle(get(attrs, "style"));
-  name := property(&c, attrs, "flood-color");
-  if (eqIgnoreAsciiCase(name, "currentColor")) {
-    name = property(&c, attrs, "color");
-    for (i := idx; i > 0 && name.len == 0; i--) {
-      if (tags[i - 1].end > idx) name = get(tags[i - 1].attrs, "color");
-    }
-  }
-  color := match parseColor(name) { .Some(v) => v, .None => 255u32 };
-  return g.opacity(g.premultiply(color), style.alpha(property(&c, attrs, "flood-opacity"), 255));
+  return property(&c, attrs, name);
 }
 
+fn parentTag(tags: &[Tag], idx: usize) -> Option<usize> {
+  for (i := idx; i > 0; i--) if (tags[i - 1].end > idx) return .Some(i - 1);
+  return .None;
+}
+
+// A color property of the primitive at `idx`: `inherit` takes the parent's
+// value, and `currentColor` the inherited `color`, black by default.
+fn colorProperty(tags: &[Tag], idx: usize, name: str, fallback: u32) -> u32 {
+  at := idx;
+  text := declared(tags, at, name);
+  while (eqIgnoreAsciiCase(text, "inherit")) {
+    match parentTag(tags, at) {
+      .Some(p) => { at = p; text = declared(tags, at, name); },
+      .None => { text = ""; },
+    };
+  }
+  if (eqIgnoreAsciiCase(text, "currentColor")) {
+    text = "black";
+    at = idx;
+    while (true) {
+      v := declared(tags, at, "color");
+      if (v.len > 0 && !eqIgnoreAsciiCase(v, "inherit") && !eqIgnoreAsciiCase(v, "currentColor")) {
+        text = v;
+        break;
+      }
+      match parentTag(tags, at) { .Some(p) => { at = p; }, .None => { break; } };
+    }
+  }
+  return match style.paintColor(text) { .Some(v) => v, .None => fallback };
+}
+
+fn floodColor(tags: &[Tag], idx: usize) -> u32 {
+  color := colorProperty(tags, idx, "flood-color", 255u32);
+  opacity := declared(tags, idx, "flood-opacity");
+  return g.opacity(g.premultiply(color), style.alpha(opacity, 255));
+}
+
+// Gaussian blur read across `within`; pixels past it read as transparent,
+// also between the box passes, as in vector/src/filter.silk.
+fn blurWithin(width: usize, pixels: &mut [u32], line: &mut [u32], sx: f64, sy: f64, within: Region) -> bool {
+  horizontal := match BlurPlan.make(sx) { .Some(p) => p, .None => { return false; } };
+  vertical := match BlurPlan.make(sy) { .Some(p) => p, .None => { return false; } };
+  return gaussianBlurWithin(width, pixels, line, &horizontal, &vertical, within);
+}
+
+fn everything(width: usize, count: usize) -> Region {
+  r: Region = { 0, 0, width, width == 0 ? 0 : count / width };
+  return r;
+}
+
+// Filter buffers hold zeros outside the work region of their filter, so
+// pointwise steps visit only that region. A step that reads neighbors
+// visits the region grown by its reach, where the zeros it reads are the
+// same zeros that the whole canvas would supply.
+fn grown(r: Region, dx: usize, dy: usize, width: usize, height: usize) -> Region {
+  if (layer.isEmpty(r)) return r;
+  out: Region = { r.x0 > dx ? r.x0 - dx : 0, r.y0 > dy ? r.y0 - dy : 0,
+    r.x1 + dx < width ? r.x1 + dx : width, r.y1 + dy < height ? r.y1 + dy : height };
+  return out;
+}
+
+// Zero the pixels of area that lie outside keep. With zeros outside area
+// already, this equals clipping the whole buffer to keep.
+fn clipIn(pixels: &mut [u32], width: usize, keep: Region, area: Region) {
+  for (y := area.y0; y < area.y1; y++) {
+    row := y * width;
+    if (layer.isEmpty(keep) || y < keep.y0 || y >= keep.y1) {
+      clear(pixels[row + area.x0..row + area.x1]);
+      continue;
+    }
+    left := keep.x0 < area.x1 ? keep.x0 : area.x1;
+    if (area.x0 < left) clear(pixels[row + area.x0..row + left]);
+    right := keep.x1 > area.x0 ? keep.x1 : area.x0;
+    if (right < area.x1) clear(pixels[row + right..row + area.x1]);
+  }
+}
+
+// out is zero outside work. Returns the region of tmp that it changed.
 fn shadow(width: usize, out: &mut [u32], src: &[u32], tmp: &mut [u32], line: &mut [u32],
-  offset: Point, sigma: Point, color: u32) -> bool {
-  for (i: usize = 0; i < src.len; i++) tmp[i] = src[i] & 255;
-  if (!g.gaussianBlur(width, tmp, line, sigma.x, sigma.y)
-    || !g.offset(width, out, tmp, rounded(offset.x), rounded(offset.y))) return false;
-  for (i: usize = 0; i < src.len; i++) out[i] = g.over(src[i], g.opacity(color, @cast<u8>(out[i])));
-  return true;
+  offset: Point, sigma: Point, color: u32, within: Region, work: Region) -> Option<Region> {
+  height := src.len / width;
+  horizontal := match g.BlurPlan.make(sigma.x) { .Some(p) => p, .None => { return .None; } };
+  vertical := match g.BlurPlan.make(sigma.y) { .Some(p) => p, .None => { return .None; } };
+  r := layer.intersect(within, layer.whole(width, height));
+  for (y := r.y0; y < r.y1; y++) {
+    for (i := y * width + r.x0; i < y * width + r.x1; i++) tmp[i] = src[i] & 255;
+  }
+  // The blur reads past within as transparent and clears tmp outside it.
+  if (!g.gaussianBlurWithin(width, tmp, line, &horizontal, &vertical, r)) return .None;
+  dx := @cast<i64>(rounded(offset.x));
+  dy := @cast<i64>(rounded(offset.y));
+  for (y := work.y0; y < work.y1; y++) {
+    from := @cast<i64>(y) - dy;
+    for (x := work.x0; x < work.x1; x++) {
+      at := @cast<i64>(x) - dx;
+      shifted: u32 = 0;
+      if (from >= 0 && from < @cast<i64>(height) && at >= 0 && at < @cast<i64>(width)) {
+        shifted = tmp[@cast<usize>(from) * width + @cast<usize>(at)];
+      }
+      i := y * width + x;
+      out[i] = g.over(src[i], g.opacity(color, @cast<u8>(shifted)));
+    }
+  }
+  return .Some(r);
 }
 
 owned struct Image {
@@ -173,6 +278,7 @@ owned struct Image {
   rect: Rect,
   linear: bool,
   pixels: Vec<u32>,
+  used: Region,
 };
 
 struct Inputs<'a> {
@@ -181,13 +287,26 @@ struct Inputs<'a> {
   source: &'a [u32],
   backdrop: &'a [u32],
   results: &'a [Image],
-  fill: &'a Brush,
-  stroke: &'a Brush,
+  fill: &'a [u32],
+  stroke: &'a [u32],
   background: Option<Region>,
+  work: Region,
 };
 
 fn copy(out: &mut [u32], src: &[u32]) {
   for (i: usize = 0; i < out.len; i++) out[i] = src[i];
+}
+
+fn copyIn(out: &mut [u32], src: &[u32], width: usize, r: Region) {
+  for (y := r.y0; y < r.y1; y++) {
+    for (i := y * width + r.x0; i < y * width + r.x1; i++) out[i] = src[i];
+  }
+}
+
+// The rows of r. Pointwise conversions that leave zero pixels alone may
+// run over whole rows.
+fn band(pixels: &mut [u32], width: usize, r: Region) -> &mut [u32] {
+  return pixels[r.y0 * width..r.y1 * width];
 }
 
 // Unknown names and forward references default to the preceding result,
@@ -197,6 +316,8 @@ fn fetch(inputs: &Inputs, key: str, out: &mut [u32], linear: bool) -> Rect {
   alpha := eq(key, "SourceAlpha") || eq(key, "BackgroundAlpha");
   paint := eq(key, "FillPaint") || eq(key, "StrokePaint");
   results := inputs.results;
+  w := inputs.space.width;
+  work := inputs.work;
   if (!background && !alpha && !paint && !eq(key, "SourceGraphic") && results.len > 0) {
     idx := results.len - 1;
     for (i := results.len; i > 0 && key.len > 0; i--) {
@@ -205,24 +326,36 @@ fn fetch(inputs: &Inputs, key: str, out: &mut [u32], linear: bool) -> Rect {
         break;
       }
     }
-    copy(out, results[idx].pixels.asSlice());
-    if (linear != results[idx].linear) g.convert(out, linear);
+    copyIn(out, results[idx].pixels.asSlice(), w, work);
+    if (linear != results[idx].linear) g.convert(band(out, w, work), linear);
     return results[idx].rect;
   }
   if (paint) {
-    brush := eq(key, "FillPaint") ? inputs.fill : inputs.stroke;
-    w := inputs.space.width;
-    for (i: usize = 0; i < out.len; i++) out[i] = sample(brush, i % w, i / w);
-  } else if (background) copy(out, inputs.backdrop);
-  else copy(out, inputs.source);
+    painted := eq(key, "FillPaint") ? inputs.fill : inputs.stroke;
+    if (painted.len == out.len) copyIn(out, painted, w, work);
+    else clearIn(out, w, work);
+  } else if (background) copyIn(out, inputs.backdrop, w, work);
+  else copyIn(out, inputs.source, w, work);
   if (background) match inputs.background {
-    .Some(r) => { clip(out, inputs.space.width, r); }, .None => {},
+    .Some(r) => { clipIn(out, w, r, work); }, .None => {},
   };
-  if (background || paint) clip(out, inputs.space.width, inputs.space.pixels(inputs.whole));
+  if (background || paint) clipIn(out, w, inputs.space.pixels(inputs.whole), work);
   if (alpha) {
-    for (i: usize = 0; i < out.len; i++) out[i] &= 255;
-  } else if (linear) g.convert(out, true);
+    for (y := work.y0; y < work.y1; y++) {
+      for (i := y * w + work.x0; i < y * w + work.x1; i++) out[i] &= 255;
+    }
+  } else if (linear) g.convert(band(out, w, work), true);
   return inputs.whole;
+}
+
+// The color space the image fetch reads for key already has, as Silk's
+// spaceOf: sources are sRGB and a result keeps its own space.
+fn spaceOf(inputs: &Inputs, key: str) -> bool {
+  results := inputs.results;
+  if (eq(key, "BackgroundImage") || eq(key, "BackgroundAlpha") || eq(key, "SourceAlpha") ||
+      eq(key, "FillPaint") || eq(key, "StrokePaint") || eq(key, "SourceGraphic") || results.len == 0) return false;
+  for (i := results.len; i > 0 && key.len > 0; i--) if (eq(results[i - 1].name, key)) return results[i - 1].linear;
+  return results[results.len - 1].linear;
 }
 
 fn combinedRect(a: Rect, b: Rect) -> Rect {
@@ -300,14 +433,7 @@ fn illuminate(tags: &[Tag], idx: usize, space: Space, bbox: bool, linear: bool,
   entries: [32]Entry = {};
   c := Cascade.make(&mut entries);
   _ := c.inlineStyle(get(attrs, "style"));
-  name := property(&c, attrs, "lighting-color");
-  if (eqIgnoreAsciiCase(name, "currentColor")) {
-    name = property(&c, attrs, "color");
-    for (i := idx; i > 0 && name.len == 0; i--) {
-      if (tags[i-1].end > idx) name = get(tags[i-1].attrs, "color");
-    }
-  }
-  rgb := match parseColor(name) { .Some(v) => v, .None => 0xffffffffu32 };
+  rgb := colorProperty(tags, idx, "lighting-color", 0xffffffffu32);
   color: [1]u32 = { rgb | 255 };
   if (linear) g.convert(color, true);
   spec := eq(tags[idx].name, "feSpecularLighting");
@@ -364,15 +490,21 @@ fn kernel(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, bbox: bool, l
 pub interface ImageProvider {
   fn paintImage(self: &mut Self, attrs: str, space: Space, rect: Rect,
     local: g.Transform, s: Style, pixels: &mut [u32]) -> bool;
+  // Paints `rect` with the fill, or the stroke paint, of style `s`.
+  fn paintFill(self: &mut Self, space: Space, s: Style, stroke: bool, rect: Rect, pixels: &mut [u32]) -> bool;
 }
 
 fn primitive(alloc: AllocRef, provider: &mut dyn ImageProvider, tags: &[Tag], idx: usize, inputs: &Inputs, linear: bool, bbox: bool,
-  out: &mut [u32], a: &mut [u32], b: &mut Vec<u32>, line: &mut [u32]) -> Option<Rect> {
+  out: &mut [u32], a: &mut [u32], b: &mut Vec<u32>, line: &mut [u32], touched: &mut Region, bUsed: &mut Region) -> Option<Rect> {
   tag := tags[idx];
   name := tag.name;
   attrs := tag.attrs;
   space := inputs.space;
   w := space.width;
+  height := out.len / w;
+  work := inputs.work;
+  everything := layer.whole(w, height);
+  *touched = work;
   sx := bbox ? space.box.xMax - space.box.xMin : 1.0;
   sy := bbox ? space.box.yMax - space.box.yMin : 1.0;
   dx := m.scaledLength(space.t.xx * sx, space.t.xy * sy);
@@ -388,25 +520,33 @@ fn primitive(alloc: AllocRef, provider: &mut dyn ImageProvider, tags: &[Tag], id
   if ((two || drop) && !ensure(b, out.len)) return .None;
   rect := inputs.whole;
   if (merge) {
-    clear(out);
+    clearIn(out, w, work);
     rect = g.rectAt(0.0, 0.0, 0.0, 0.0);
     for (i := idx + 1; i < tag.end; i = tags[i].end) {
       if (!eq(tags[i].name, "feMergeNode")) continue;
       rect = combinedRect(rect, fetch(inputs, get(tags[i].attrs, "in"), a, linear));
-      for (j: usize = 0; j < out.len; j++) out[j] = g.over(a[j], out[j]);
+      for (y := work.y0; y < work.y1; y++) {
+        for (j := y * w + work.x0; j < y * w + work.x1; j++) out[j] = g.over(a[j], out[j]);
+      }
     }
   } else if (!flood && !turbulence && !image) {
-    rect = fetch(inputs, get(attrs, "in"), a, linear);
-    if (two) rect = combinedRect(rect, fetch(inputs, get(attrs, "in2"), b.asMutSlice(), linear));
+    // feDisplacementMap keeps its in image in that image's own space and
+    // converts only the map.
+    rect = fetch(inputs, get(attrs, "in"), a, displace ? spaceOf(inputs, get(attrs, "in")) : linear);
+    if (two) {
+      rect = combinedRect(rect, fetch(inputs, get(attrs, "in2"), b.asMutSlice(), linear));
+      *bUsed = layer.merge(*bUsed, work);
+    }
   }
   cell := space.pixels(rect);
   if (tile) rect = inputs.whole;
   rect = space.rect(get(attrs, "x"), get(attrs, "y"), get(attrs, "width"), get(attrs, "height"), bbox, rect);
   rect = match g.intersectRects(rect, inputs.whole) { .Some(r) => r, .None => g.rectAt(0.0, 0.0, 0.0, 0.0) };
   region := space.pixels(rect);
-  if (g.isEmptyRect(rect)) clear(out);
+  if (g.isEmptyRect(rect)) clearIn(out, w, work);
   else if (image) {
-    clear(out);
+    clearIn(out, w, work);
+    *touched = everything;
     entries: [32]Entry = {};
     c := Cascade.make(&mut entries);
     _ := c.inlineStyle(get(attrs, "style"));
@@ -415,8 +555,10 @@ fn primitive(alloc: AllocRef, provider: &mut dyn ImageProvider, tags: &[Tag], id
     s.imageOrientation = property(&c, attrs, "image-orientation");
     if (!provider.paintImage(attrs, space, rect, unitTransform(space, bbox), s, out)) return .None;
   } else if (turbulence) {
+    *touched = everything;
     if (!noise(space, bbox, attrs, rect, region, out)) return .None;
   } else if (eq(name, "feDiffuseLighting") || eq(name, "feSpecularLighting") || eq(name, "feConvolveMatrix")) {
+    *touched = everything;
     if (!kernel(alloc, tags, idx, space, bbox, linear, region, out, a, dx, dy)) return .None;
   } else if (flood || drop) {
     color: [1]u32 = { floodColor(tags, idx) };
@@ -425,38 +567,55 @@ fn primitive(alloc: AllocRef, provider: &mut dyn ImageProvider, tags: &[Tag], id
       blur := pair(get(attrs, "stdDeviation"), 2.0);
       sigma := g.point(m.max(0.0, blur.x * dx), m.max(0.0, blur.y * dy));
       offset := g.mapVector(space.t, g.point(sx * value(attrs, "dx", 2.0), sy * value(attrs, "dy", 2.0)));
-      if (!shadow(w, out, a, b.asMutSlice(), line, offset, sigma, color[0])) return .None;
+      used := match shadow(w, out, a, b.asMutSlice(), line, offset, sigma, color[0], space.pixels(inputs.whole), work) {
+        .Some(r) => r, .None => { return .None; } };
+      *bUsed = layer.merge(*bUsed, used);
     } else {
-      for (i: usize = 0; i < out.len; i++) out[i] = color[0];
+      for (y := work.y0; y < work.y1; y++) {
+        for (i := y * w + work.x0; i < y * w + work.x1; i++) out[i] = color[0];
+      }
     }
   } else if (tile) {
+    *touched = everything;
     if (!g.tile(w, out, a, cell)) return .None;
   } else if (displace) {
+    *touched = everything;
     scale := value(attrs, "scale", 0.0);
     if (!g.displacementMap(w, out, a, b.asSlice(), scale * dx, scale * dy,
       channel(get(attrs, "xChannelSelector")), channel(get(attrs, "yChannelSelector")))) return .None;
-  } else if (two) combine(tag, out, a, b.asSlice());
+  } else if (two) combine(tag, out, a, b.asSlice(), w, work);
   else if (eq(name, "feOffset")) {
     v := g.mapVector(space.t, g.point(value(attrs, "dx", 0.0) * sx, value(attrs, "dy", 0.0) * sy));
-    if (!g.offset(w, out, a, rounded(v.x), rounded(v.y))) return .None;
+    if (!g.offsetWithin(w, out, a, rounded(v.x), rounded(v.y), work)) return .None;
   } else if (eq(name, "feComponentTransfer")) {
     table := components(tags, idx);
-    for (i: usize = 0; i < out.len; i++) out[i] = table.pixel(a[i]);
+    for (y := work.y0; y < work.y1; y++) {
+      for (i := y * w + work.x0; i < y * w + work.x1; i++) out[i] = table.pixel(a[i]);
+    }
   } else if (!merge) {
-    copy(out, a);
+    copyIn(out, a, w, work);
     if (eq(name, "feColorMatrix")) {
       mat := matrix(attrs);
-      mat.apply(out);
+      for (y := work.y0; y < work.y1; y++) mat.apply(out[y * w + work.x0..y * w + work.x1]);
     } else if (eq(name, "feGaussianBlur")) {
       blur := pair(get(attrs, "stdDeviation"), 0.0);
-      if (blur.x >= 0.0 && blur.y >= 0.0 && !g.gaussianBlur(w, out, line, blur.x * dx, blur.y * dy)) return .None;
+      // Pixels past the filter region read as transparent between passes.
+      within := layer.intersect(space.pixels(inputs.whole), work);
+      if (blur.x >= 0.0 && blur.y >= 0.0) {
+        if (!blurWithin(w, out, line, blur.x * dx, blur.y * dy, within)) return .None;
+        *touched = within;
+      }
     } else if (eq(name, "feMorphology")) {
       r := pair(get(attrs, "radius"), 0.0);
       op := eq(get(attrs, "operator"), "dilate") ? Morphology.Dilate : Morphology.Erode;
-      if (r.x >= 0.0 && r.y >= 0.0 && !g.morphology(w, out, line, @cast<usize>(rounded(r.x * dx)), @cast<usize>(rounded(r.y * dy)), op)) return .None;
+      if (r.x >= 0.0 && r.y >= 0.0) {
+        within := layer.intersect(space.pixels(inputs.whole), work);
+        if (!morphologyWithin(w, out, line, @cast<usize>(rounded(r.x * dx)), @cast<usize>(rounded(r.y * dy)), op, within)) return .None;
+        *touched = within;
+      }
     }
   }
-  clip(out, w, region);
+  clipIn(out, w, region, *touched);
   return .Some(rect);
 }
 
@@ -468,17 +627,26 @@ fn inherited<'a>(templates: &'a [Tag], key: str) -> str<'a> {
   return "";
 }
 
-fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush, stroke: &Brush,
-  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, line: &mut [u32], provider: &mut dyn ImageProvider) -> bool {
-  chain: [16]Tag = {};
-  n: usize = 0;
-  parent: usize = 0;
+fn mentions(attrs: str, key: str) -> bool {
+  return match findStr(attrs, key, 0) { .Some(_) => true, .None => false };
+}
+
+// A filter element and the filters its href chain refers to, nearest first.
+struct Chain {
+  tags: [16]Tag,
+  count: usize,
+  // The first filter in the chain with primitives, or 0.
+  parent: usize,
+};
+
+fn chainOf(tags: &[Tag], idx: usize) -> Chain {
+  out: Chain = {};
   current := idx;
-  while (current != 0 && n < 16) {
+  while (current != 0 && out.count < 16) {
     tag := tags[current];
-    chain[n] = tag;
-    n++;
-    if (parent == 0 && tag.end > current + 1) parent = current;
+    out.tags[out.count] = tag;
+    out.count++;
+    if (out.parent == 0 && tag.end > current + 1) out.parent = current;
     href := get(tag.attrs, "href");
     if (href.len == 0) href = get(tag.attrs, "xlink:href");
     if (href.len < 2 || href[0] != '#') break;
@@ -486,22 +654,63 @@ fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush
     if (next == idx || next == current) break;
     current = next;
   }
-  attrs := chain[..n];
+  return out;
+}
+
+// The filter region in user space, or None when the filter makes the
+// element transparent: no primitives, an empty region, object units on an
+// empty bounding box, or a zero filterRes.
+fn filterRegion(tags: &[Tag], chain: &Chain, space: Space) -> Option<Rect> {
+  attrs := chain.tags[..chain.count];
   bbox := !eq(trimAscii(inherited(attrs, "filterUnits")), "userSpaceOnUse");
   units := eq(trimAscii(inherited(attrs, "primitiveUnits")), "objectBoundingBox");
   whole := space.rect(inherited(attrs, "x"), inherited(attrs, "y"), inherited(attrs, "width"),
     inherited(attrs, "height"), bbox, space.defaultRegion(bbox));
   res := pair(inherited(attrs, "filterRes"), -1.0);
-  if (parent == 0 || g.isEmptyRect(whole) || (units && g.isEmptyRect(space.box)) || res.x == 0.0 || res.y == 0.0) {
-    clear(pixels);
-    return true;
-  }
-  clip(pixels, space.width, space.pixels(whole));
+  if (chain.parent == 0 || g.isEmptyRect(whole) || (units && g.isEmptyRect(space.box)) || res.x == 0.0 || res.y == 0.0) return .None;
+  return .Some(whole);
+}
+
+// pixels is zero outside extent. On success extent holds the region that
+// can be nonzero afterwards.
+fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, s: &Style,
+  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, line: &mut [u32], provider: &mut dyn ImageProvider,
+  pool: &mut Scratch, extent: &mut Region) -> bool {
+  chain := chainOf(tags, idx);
+  parent := chain.parent;
+  w := space.width;
+  whole := match filterRegion(tags, &chain, space) {
+    .Some(r) => r,
+    .None => {
+      clearIn(pixels, w, *extent);
+      *extent = layer.none();
+      return true;
+    },
+  };
+  attrs := chain.tags[..chain.count];
+  units := eq(trimAscii(inherited(attrs, "primitiveUnits")), "objectBoundingBox");
+  clipIn(pixels, w, space.pixels(whole), *extent);
+  // Every input and result is clipped to the filter region. One pixel of
+  // margin covers any rounding in mapping a subregion to pixels.
+  work := grown(space.pixels(whole), 1, 1, w, pixels.len / w);
   srgb := eqIgnoreAsciiCase(trimAscii(inherited(attrs, "color-interpolation-filters")), "sRGB");
-  a := Vec<u32>.new(alloc);
-  b := Vec<u32>.new(alloc);
+  a := match pool.take(pixels.len) { .Some(v) => v, .None => { return false; } };
+  b := match pool.take(pixels.len) { .Some(v) => v, .None => { return false; } };
+  bUsed := layer.none();
   results := Vec<Image>.new(alloc);
-  if (!ensure(&mut a, pixels.len)) return false;
+  // FillPaint and StrokePaint: the element's paint over the filter region,
+  // with paint servers in its user space and bounding box.
+  fill := Vec<u32>.new(alloc);
+  stroke := Vec<u32>.new(alloc);
+  for (i := parent + 1; i < tags[parent].end; i++) {
+    attrs := tags[i].attrs;
+    if (fill.isEmpty() && mentions(attrs, "FillPaint")) {
+      if (!ensure(&mut fill, pixels.len) || !provider.paintFill(space, *s, false, whole, fill.asMutSlice())) return false;
+    }
+    if (stroke.isEmpty() && mentions(attrs, "StrokePaint")) {
+      if (!ensure(&mut stroke, pixels.len) || !provider.paintFill(space, *s, true, whole, stroke.asMutSlice())) return false;
+    }
+  }
   count: usize = 0;
   for (i := parent + 1; i < tags[parent].end; i = tags[i].end) {
     tag := tags[i];
@@ -511,25 +720,37 @@ fn execute(alloc: AllocRef, tags: &[Tag], idx: usize, space: Space, fill: &Brush
     color := trimAscii(get(tag.attrs, "color-interpolation-filters"));
     linear := color.len == 0 ? !srgb : !eqIgnoreAsciiCase(color, "sRGB");
     if (eq(tag.name, "feImage")) linear = false;
-    out := Vec<u32>.new(alloc);
-    if (!ensure(&mut out, pixels.len)) return false;
-    inputs: Inputs = { space, whole, pixels, backdrop, results.asSlice(), fill, stroke, background };
-    region := match primitive(alloc, provider, tags, i, &inputs, linear, units, out.asMutSlice(), a.asMutSlice(), &mut b, line) {
+    out := match pool.take(pixels.len) { .Some(v) => v, .None => { return false; } };
+    inputs: Inputs = { space, whole, pixels, backdrop, results.asSlice(), fill.asSlice(), stroke.asSlice(), background, work };
+    touched := work;
+    region := match primitive(alloc, provider, tags, i, &inputs, linear, units, out.asMutSlice(), a.asMutSlice(), &mut b, line,
+      &mut touched, &mut bUsed) {
       .Some(v) => v, .None => { return false; }
     };
+    if (eq(tag.name, "feDisplacementMap")) linear = spaceOf(&inputs, get(tag.attrs, "in"));
     // Only named results can be read after the following primitive.
     if (results.len() > 0 && results.asSlice()[results.len() - 1].name.len == 0) {
-      _ := results.pop();
+      if let .Some(old) = results.pop() { pool.give(old.pixels, w, old.used); }
     }
-    result: Image = { get(tag.attrs, "result"), region, linear, out };
+    result: Image = { get(tag.attrs, "result"), region, linear, out, touched };
     match results.push(result) { .Ok(_) => {}, .Err(_) => { return false; } };
   }
-  if (results.isEmpty()) clear(pixels);
+  // Pixels outside work are already zero.
+  if (results.isEmpty()) clearIn(pixels, w, work);
   else {
     last := &results.asSlice()[results.len() - 1];
-    copy(pixels, last.pixels.asSlice());
-    if (last.linear) g.convert(pixels, false);
+    copyIn(pixels, last.pixels.asSlice(), w, work);
+    if (last.linear) g.convert(band(pixels, w, work), false);
   }
+  *extent = work;
+  while (true) {
+    match results.pop() {
+      .Some(old) => { pool.give(old.pixels, w, old.used); },
+      .None => { break; },
+    }
+  }
+  pool.give(a, w, work);
+  pool.give(b, w, bUsed);
   return true;
 }
 
@@ -554,7 +775,15 @@ fn angle(args: str) -> Option<f64> {
   return .None;
 }
 
-fn readShadow(step: &mut Step, foreground: u32) -> bool {
+// A filter function length: CSS units with the element's font size, and
+// no percentages (Filter Effects 1 #funcdef-filter-blur).
+fn cssLength(word: str, metrics: &Metrics) -> Option<f64> {
+  for (i: usize = 0; i < word.len; i++) if (word[i] == '%') return .None;
+  if let .Some(v) = number(word) { return .Some(v); }
+  return resolveLength(word, metrics, 0.0);
+}
+
+fn readShadow(step: &mut Step, foreground: u32, metrics: &Metrics) -> bool {
   text := step.args;
   c := Cursor.new(text);
   values: [3]f64 = {};
@@ -584,8 +813,7 @@ fn readShadow(step: &mut Step, foreground: u32) -> bool {
       },
       .None => {
         if (n == 3) return false;
-        values[n] = length(word, 0.0, -1e100);
-        if (values[n] == -1e100) return false;
+        values[n] = match cssLength(word, metrics) { .Some(v) => v, .None => { return false; } };
         n++;
       },
     };
@@ -596,10 +824,10 @@ fn readShadow(step: &mut Step, foreground: u32) -> bool {
   return true;
 }
 
-fn readFunction(step: &mut Step, foreground: u32) -> bool {
+fn readFunction(step: &mut Step, foreground: u32, metrics: &Metrics) -> bool {
   name := step.name;
   args := step.args;
-  if (eq(name, "drop-shadow")) return readShadow(step, foreground);
+  if (eq(name, "drop-shadow")) return readShadow(step, foreground, metrics);
   if (eq(name, "hue-rotate")) {
     step.amount = match angle(args) { .Some(v) => v, .None => { return false; } };
     return true;
@@ -607,7 +835,9 @@ fn readFunction(step: &mut Step, foreground: u32) -> bool {
   blur := eq(name, "blur");
   if (!(blur || eq(name, "brightness") || eq(name, "contrast") || eq(name, "grayscale")
     || eq(name, "invert") || eq(name, "opacity") || eq(name, "saturate") || eq(name, "sepia"))) return false;
-  step.amount = args.len > 0 ? length(args, 1.0, -1.0) : (blur ? 0.0 : 1.0);
+  if (blur && args.len > 0) {
+    step.amount = match cssLength(args, metrics) { .Some(v) => v, .None => -1.0 };
+  } else step.amount = args.len > 0 ? length(args, 1.0, -1.0) : (blur ? 0.0 : 1.0);
   return step.amount >= 0.0;
 }
 
@@ -637,11 +867,12 @@ fn cssFunction(alloc: AllocRef, step: Step, space: Space, pixels: &mut [u32], li
   if (eq(name, "blur") || eq(name, "drop-shadow")) {
     sigma := g.point(amount * m.scaledLength(space.t.xx, space.t.xy), amount * m.scaledLength(space.t.yx, space.t.yy));
     if (eq(name, "blur")) return g.gaussianBlur(space.width, pixels, line, sigma.x, sigma.y);
+    all := everything(space.width, pixels.len);
     tmp := Vec<u32>.new(alloc);
     out := Vec<u32>.new(alloc);
     if (!ensure(&mut tmp, pixels.len) || !ensure(&mut out, pixels.len)) return false;
-    if (!shadow(space.width, out.asMutSlice(), pixels, tmp.asMutSlice(), line,
-      g.mapVector(space.t, step.offset), sigma, g.premultiply(step.color))) return false;
+    if let .None = shadow(space.width, out.asMutSlice(), pixels, tmp.asMutSlice(), line,
+      g.mapVector(space.t, step.offset), sigma, g.premultiply(step.color), all, all) { return false; }
     copy(pixels, out.asSlice());
   } else if (eq(name, "brightness") || eq(name, "contrast") || eq(name, "invert") || eq(name, "opacity")) {
     table := ComponentTransfer.identity();
@@ -666,7 +897,7 @@ fn cssFunction(alloc: AllocRef, step: Step, space: Space, pixels: &mut [u32], li
 }
 
 // Validate all URLs first. One unresolved link invalidates the entire chain.
-fn steps(input: str, tags: &[Tag], foreground: u32, out: &mut [Step]) -> usize {
+fn steps(input: str, tags: &[Tag], foreground: u32, metrics: &Metrics, out: &mut [Step]) -> usize {
   c := Cursor.new(input);
   n: usize = 0;
   c.space();
@@ -691,7 +922,7 @@ fn steps(input: str, tags: &[Tag], foreground: u32, out: &mut [Step]) -> usize {
       if (idx == 0) return 0;
     }
     step: Step = { name, args, idx };
-    if (idx == 0 && !readFunction(&mut step, foreground)) return 0;
+    if (idx == 0 && !readFunction(&mut step, foreground, metrics)) return 0;
     out[n] = step;
     n++;
     c.space();
@@ -699,29 +930,141 @@ fn steps(input: str, tags: &[Tag], foreground: u32, out: &mut [Step]) -> usize {
   return n;
 }
 
-pub fn apply(alloc: AllocRef, tags: &[Tag], sheets: &[str], space: Space, s: Style,
-  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, provider: &mut dyn ImageProvider) -> bool {
-  if (pixels.len > 67108864) return false;
+// The font size of the element at `idx`, from its own and its ancestors'
+// font-size declarations.
+fn fontSize(tags: &[Tag], idx: usize, metrics: Metrics) -> f64 {
+  chain: [64]usize = {};
+  n: usize = 0;
+  at := idx;
+  while (n < 64) {
+    chain[n] = at;
+    n++;
+    at = match parentTag(tags, at) { .Some(p) => p, .None => { break; } };
+  }
+  em := 16.0;
+  for (i := n; i > 0; i--) {
+    text := declared(tags, chain[i - 1], "font-size");
+    if (text.len == 0 || eqIgnoreAsciiCase(text, "inherit")) continue;
+    metrics.em = em;
+    metrics.line = em * 1.2;
+    em = match number(text) {
+      .Some(v) => v >= 0.0 ? v : em,
+      .None => match resolveLength(text, &metrics, em) { .Some(v) => v >= 0.0 ? v : em, .None => em },
+    };
+  }
+  return em;
+}
+
+// `element` is the filtered element's index, for font-relative lengths.
+// pixels is zero outside extent, which on success holds the region that
+// can be nonzero afterwards. pool lends zeroed buffers of the canvas size.
+pub fn applyAt(alloc: AllocRef, tags: &[Tag], sheets: &[str], space: Space, s: Style, element: usize,
+  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, provider: &mut dyn ImageProvider,
+  pool: &mut Scratch, extent: &mut Region) -> bool {
+  if (pixels.len > 67108864 || space.width == 0 || pixels.len % space.width != 0) return false;
   list: [16]Step = {};
-  count := steps(s.filter, tags, s.foreground, list);
+  metrics := Metrics.viewport(space.userWidth, space.userHeight);
+  if (element < tags.len) metrics.em = fontSize(tags, element, metrics);
+  metrics.line = metrics.em * 1.2;
+  count := steps(s.filter, tags, s.foreground, &metrics, list);
   if (count == 0) return true;
-  // FillPaint and StrokePaint cover the entire filter region, with the
-  // same gradient coordinates as the unfiltered element.
-  fill: Brush = {};
-  stroke: Brush = {};
-  corners: [2]Vertex = {};
-  corners[0].p = g.point(space.box.xMin, space.box.yMin);
-  corners[1].p = g.point(space.box.xMax, space.box.yMax);
-  viewport := g.point(space.userWidth, space.userHeight);
-  if (!prepare(&mut fill, tags, sheets, viewport, corners, space.t, s.fill, s.foreground, s.fillAlpha)
-    || !prepare(&mut stroke, tags, sheets, viewport, corners, space.t, s.line, s.foreground, s.lineAlpha)) return false;
   scratch := Vec<u32>.new(alloc);
   if (!ensure(&mut scratch, space.width > space.height ? space.width : space.height)) return false;
   for (i: usize = 0; i < count; i++) {
     step := list[i];
     if (step.index > 0) {
-      if (!execute(alloc, tags, step.index, space, &fill, &stroke, pixels, backdrop, background, scratch.asMutSlice(), provider)) return false;
-    } else if (!cssFunction(alloc, step, space, pixels, scratch.asMutSlice())) return false;
+      if (!execute(alloc, tags, step.index, space, &s, pixels, backdrop, background, scratch.asMutSlice(), provider,
+        pool, extent)) return false;
+    } else {
+      if (!cssFunction(alloc, step, space, pixels, scratch.asMutSlice())) return false;
+      *extent = layer.whole(space.width, pixels.len / space.width);
+    }
   }
   return true;
+}
+
+pub fn apply(alloc: AllocRef, tags: &[Tag], sheets: &[str], space: Space, s: Style,
+  pixels: &mut [u32], backdrop: &[u32], background: Option<Region>, provider: &mut dyn ImageProvider,
+  pool: &mut Scratch, extent: &mut Region) -> bool {
+  return applyAt(alloc, tags, sheets, space, s, 0, pixels, backdrop, background, provider, pool, extent);
+}
+
+// What a filter list does to an element, before rendering it.
+pub enum Outcome : u8 {
+  // The list does not parse or names no filter element: it is ignored.
+  Invalid,
+  // The last filter element makes the result transparent, as its region
+  // is empty or it has no primitives. Filter functions after it keep it so.
+  Transparent,
+  Applies,
+}
+
+pub fn outcome(tags: &[Tag], space: Space, s: Style, element: usize) -> Outcome {
+  list: [16]Step = {};
+  metrics := Metrics.viewport(space.userWidth, space.userHeight);
+  if (element < tags.len) metrics.em = fontSize(tags, element, metrics);
+  metrics.line = metrics.em * 1.2;
+  count := steps(s.filter, tags, s.foreground, &metrics, list);
+  if (count == 0) return .Invalid;
+  for (i := count; i > 0; i--) {
+    step := list[i - 1];
+    if (step.index == 0) continue;
+    chain := chainOf(tags, step.index);
+    if let .None = filterRegion(tags, &chain, space) { return .Transparent; }
+    return .Applies;
+  }
+  return .Applies;
+}
+
+// Where a filter list draws, after the filter's surface in cpu.silk.
+pub struct Plan {
+  // User space the result can cover: the content box and every filter
+  // region, grown by what filter functions spread.
+  pub area: Rect,
+  // Some filter reads BackgroundImage or BackgroundAlpha.
+  pub background: bool,
+};
+
+fn grownRect(r: Rect, by: f64) -> Rect {
+  return g.rectAt(r.xMin - by, r.yMin - by, r.xMax - r.xMin + 2.0 * by, r.yMax - r.yMin + 2.0 * by);
+}
+
+// None when the filter list is invalid and does not apply.
+pub fn plan(tags: &[Tag], space: Space, s: Style, element: usize, content: Rect) -> Option<Plan> {
+  list: [16]Step = {};
+  metrics := Metrics.viewport(space.userWidth, space.userHeight);
+  if (element < tags.len) metrics.em = fontSize(tags, element, metrics);
+  metrics.line = metrics.em * 1.2;
+  count := steps(s.filter, tags, s.foreground, &metrics, list);
+  if (count == 0) return .None;
+  out: Plan = { content, false };
+  // A single referenced filter runs on its filter region alone, as the
+  // original's filter program does.
+  single := count == 1 && list[0].index > 0;
+  for (i: usize = 0; i < count; i++) {
+    step := list[i];
+    if (step.index > 0) {
+      chain := chainOf(tags, step.index);
+      match filterRegion(tags, &chain, space) {
+        .Some(r) => { out.area = single ? r : combinedRect(out.area, r); },
+        .None => {},
+      };
+      if (chain.parent != 0) {
+        for (j := chain.parent + 1; j < tags[chain.parent].end; j++) {
+          if (mentions(tags[j].attrs, "BackgroundImage") || mentions(tags[j].attrs, "BackgroundAlpha")) out.background = true;
+        }
+      }
+    } else if (eq(step.name, "blur") && step.amount > 0.0) {
+      out.area = grownRect(out.area, 3.0 * step.amount + 2.0);
+    } else if (eq(step.name, "drop-shadow")) {
+      spread := 3.0 * step.amount + 2.0;
+      moved := out.area;
+      moved.xMin += step.offset.x;
+      moved.xMax += step.offset.x;
+      moved.yMin += step.offset.y;
+      moved.yMax += step.offset.y;
+      out.area = combinedRect(grownRect(out.area, spread), grownRect(moved, spread));
+    }
+  }
+  return .Some(out);
 }
