@@ -40,6 +40,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `&[]` empty slice | `empty: &[T] = { .ptr = nullptr, .len = 0 };` |
 | `type Size = Size2<f32>` | `type Size = Size2<f32>;` |
 | `enum(u8) Kind { .. }` | `enum Kind : u8 { .. }` |
+| `enum Kind { A, B }` whose size shows (a struct size a test asserts) | `enum Kind : u8 { .. }`: Silk lays out a field-less enum in one byte, Vel in four |
 | `union U { A { x: T }, B }` | `enum U { A { x: T }, B }` |
 | `impl Copy for T {}` | delete it (plain structs copy) |
 | `x.length` on a slice | `x.len` |
