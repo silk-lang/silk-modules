@@ -46,7 +46,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `x.length` on a slice | `x.len` |
 | `x.length` on a local array | `x[..].len` (an array has no `.len`) |
 | `list.length()` | `list.length()` (unchanged) |
-| `u32.toF32(x)`, `usize.toU64(x)` (exact) | `@cast<f32>(x)`, `@cast<u64>(x)` |
+| `u32.toF32(x)`, `usize.toU64(x)`, `f64.toF32(x)` (exact or never traps) | `@cast<f32>(x)`, `@cast<u64>(x)` |
 | `f32.toU32(x)`, `usize.toU32(x)` (can fail) | `f32ToU32(x)`, `usizeToU32(x)` from `num.vel` (they trap) |
 | `u64.wrappingMultiply(a, b)`, `u64.bitXor(a, b)` | `(a * b)`, `(a ^ b)` (unsigned arithmetic wraps in Vel) |
 | `u64.shiftRight(a, n)` | `(a >> n)` |
@@ -67,6 +67,9 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `Reflect.enumFromValue<E, u8>(v)` | trap unless `@cast<usize>(v) < Type.variantCount<E>()`, then `@cast<E>(v)` |
 | `@cold` | `[[gnu::cold]]` (the translator writes it) |
 | `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
+| `*mut T` (type) | `*T`; Vel spells only `*T` and `*const T` (the translator rewrites it). In a generic body `*mut` fails only at instantiation, as parse errors at the caller |
+| `Pointer.fromRef(x)`, `Pointer.fromMutRef<T>(&mut x)` | `@cast<*const T>(x)`, `@cast<*T>(&mut x)` |
+| `Intrinsic.pointerReinterpret<*const A, *const u8>(p)` | `@cast<*const u8>(p)` |
 
 A slice header line `// pub import m { A, B }` is a re-export: write it as `pub import m { A, B }`
 and drop `A` and `B` from the plain import of `m`, or V0008 reports a duplicate binding.
