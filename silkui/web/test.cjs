@@ -73,7 +73,13 @@ async function run() {
     assert.equal(Math.round(box.width), 400);
     assert.equal(Math.round(box.height), 250);
     await page.mouse.click(box.x + 200, box.y + 125);
-    const clicked = await frame();
+    // The frame requested before the click can finish before the click is
+    // handled, so wait a few frames for the update.
+    let clicked = await frame();
+    for (let i = 0; i < 20 && !near(clicked.button, [0x16, 0xa3, 0x4a]); i++) {
+      await page.evaluate(() => { window.app.next = window.app.running.presenter.nextFrame(1); });
+      clicked = await frame();
+    }
     assert.ok(near(clicked.button, [0x16, 0xa3, 0x4a]), `green button after a click ${clicked.button}`);
     assert.ok(clicked.light > 100, 'the new label is drawn');
     console.log('Silk UI window host ran the counter on a WebGPU canvas:', process.argv[2]);
