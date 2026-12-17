@@ -246,6 +246,18 @@ def main():
         for value in generic:
             value_lines.append(request("value", prop, value))
             typed_lines.append(request("typed", prop, value))
+    # SVG paints with ICC colors, shadows and mask-border sides.
+    for prop, value in (
+        ("fill", "red icc-color(p, 1e-2)"), ("fill", "#123 icc-color(p, .5, 1)"),
+        ("stroke", "url(#a) Canvas icc-color(p, 1)"), ("fill", "currentcolor icc-color(p, 1)"),
+        ("flood-color", "rgb(1 2 3) icc-color(q, 0)"), ("stop-color", "red icc-color(p)"),
+        ("lighting-color", "red icc-color(p, 1) junk"), ("flood-color", "color-mix(in srgb, red, blue) icc-color(p, 1)"),
+        ("text-shadow", "1px 2px 0 red, Canvas 0 0 1e3px"), ("text-shadow", "calc(1px + 2px) 0 rgb(0 0 0 / 50%)"),
+        ("text-shadow", "red 1px"), ("text-shadow", "1px 2px 3px 4px"), ("text-shadow", "none, 1px 2px"),
+        ("mask-border-width", "1.50px 0 +2"), ("mask-border-outset", "1e1 1E2px"), ("mask-border-slice", "1e3 1e2% fill"),
+    ):
+        value_lines.append(request("value", prop, value))
+        typed_lines.append(request("typed", prop, value))
     for prop in ("--x", "--custom", "--a-b"):
         for value in generic:
             value_lines.append(request("value", prop, value))
