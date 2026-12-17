@@ -6156,6 +6156,9 @@
       __name(this, "Duration");
     }
     constructor(years = 0, months = 0, weeks = 0, days = 0, hours = 0, minutes = 0, seconds = 0, milliseconds = 0, microseconds = 0, nanoseconds = 0) {
+      if (temporalSlots("duration", this, years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds)) {
+        return;
+      }
       if (typeof years === "number" && years % 1 === 0 && typeof months === "number" && months % 1 === 0 && typeof weeks === "number" && weeks % 1 === 0 && typeof days === "number" && days % 1 === 0 && typeof hours === "number" && hours % 1 === 0 && typeof minutes === "number" && minutes % 1 === 0 && typeof seconds === "number" && seconds % 1 === 0 && typeof milliseconds === "number" && milliseconds % 1 === 0 && typeof microseconds === "number" && microseconds % 1 === 0 && typeof nanoseconds === "number" && nanoseconds % 1 === 0) {
         years += 0;
         months += 0;
@@ -6517,6 +6520,34 @@
     }
   };
   MakeIntrinsicClass(Duration, "Temporal.Duration");
+  installNative(
+    Duration.prototype,
+    {
+      years: 900,
+      months: 901,
+      weeks: 902,
+      days: 903,
+      hours: 904,
+      minutes: 905,
+      seconds: 906,
+      milliseconds: 907,
+      microseconds: 908,
+      nanoseconds: 909,
+      sign: 910,
+      blank: 911,
+      with: 912,
+      negated: 913,
+      abs: 914,
+      add: 915,
+      subtract: 916,
+      round: 917,
+      total: 918,
+      toString: 919,
+      toJSON: 920
+    },
+    Duration.prototype
+  );
+  installNative(Duration, { from: 990, compare: 991 }, Duration.prototype);
 
   // .bundle/polyfill/plaintime.mjs
   var initTime = nativeFunction(299, () => false);

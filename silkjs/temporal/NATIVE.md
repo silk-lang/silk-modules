@@ -73,6 +73,10 @@ every class exists, with that type's prototype as capture 1.
   once and stores it back (`temporalMaterialize`). Native code must read the
   slot with `temporalIsoDate(vm, object, &mut [3]i64)`, which handles both
   forms, and never with `temporalGet` plus `getField`.
+- `temporalFresh(vm, proto)`: a new Temporal object with its prototype linked
+  directly. Every creator must start with it; `setPrototype` costs more than
+  the rest of the object. The slot record grows only to the highest slot id
+  set, so `temporalPut` can allocate (it returns a Result).
 - `temporalIsoName(vm)`: the interned `"iso8601"` string, cached per string sweep.
 
 - `temporalNewDate(vm, proto, y, m, d, calendar)`, `temporalNewDuration(vm, proto, &fields)`.
@@ -80,6 +84,9 @@ every class exists, with that type's prototype as capture 1.
 - `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
   without running script (1 ISO, 2 other calendar, 0 not handled).
 - `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
+- `temporalCalendarKind` (calendar id to `calendar.vel` kind, -1 unknown),
+  `temporalCalendarGetter(vm, id, kind, epochDay)`: the same getters for every
+  other calendar; `temporalSameCalendar`.
 - `temporalDate`, `temporalDigits`: ISO text formatting.
 - **Options.** `temporalReadOptions(vm, options, &mut TemporalOptions)` reads
   every option key (`TEMPORAL_OPTION_KEYS`) only when no read can run script:
@@ -109,7 +116,9 @@ every class exists, with that type's prototype as capture 1.
 
 - PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
   options, `equals`, `until`/`since` with default options, `compare`, and
-  `from` for PlainDate values and plain `YYYY-MM-DD` strings. ISO calendar only.
+  `from` for PlainDate values and plain `YYYY-MM-DD` strings. Getters, `toString`, `add`/`subtract`, `equals` and
+  `until`/`since` work in every calendar. Options: `overflow` for `add`/`subtract`/`from`,
+  `largestUnit` for `until`/`since` (rounding still goes to the polyfill), `calendarName` for `toString`.
 - PlainTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
   `equals`, `round`, `until`, `since`, `compare`, `from`, with options.
 - PlainDateTime: every getter, `toString`, `toJSON`, `add`, `subtract`, `with`,
@@ -119,6 +128,17 @@ every class exists, with that type's prototype as capture 1.
   `equals`, `until`/`since` without rounding, `toPlainDate`, `compare`, `from`.
 - PlainMonthDay: every getter, `toString`, `toJSON`, `with` (without `year`),
   `equals`, `toPlainDate`, `from` (bags without `year`).
+- Duration (ids 900-999, `runtime.vel` end of file, pure helpers in
+  `silkjs/temporal_duration.vel`): the constructor (hook op `duration`), every
+  getter, `sign`, `blank`, `with`, `negated`, `abs`, `add`, `subtract`, `round`,
+  `total`, `toString`, `toJSON`, `from` and `compare`, with options and
+  `relativeTo` given as a PlainDate, an ISO PlainDateTime or a plain date/time
+  string without offset or zone. ZonedDateTime `relativeTo`, minute precision
+  and non-ISO calendars fall back to the polyfill. Time durations use i128
+  nanoseconds; `total` divides with correct rounding like QuickJS.
+  The polyfill's `TruncatingDivModByPowerOf10` mis-splits values such as
+  `1e24`, so it rejects some valid durations; the native path accepts them
+  (spec and the original engine agree). Keep that in mind when diffing.
 - Arguments: Temporal objects, plain ISO strings without offset, `Z`, time
   zone or annotations, and property bags that `temporalCleanRead` accepts.
   ISO calendar only. Everything else falls back to the polyfill.
