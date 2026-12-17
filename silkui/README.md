@@ -93,6 +93,10 @@ For automatic shaping keep a [Shaping](styled_text.vel) beside the `Styled` driv
 
 Run `vel --root . --backend=llvm -O3 -o build/styled-bench silkui/styled_bench.vel && build/styled-bench` for the cost of an unchanged frame and of a class change with hover on 2,000 elements.
 
+Stylesheets may use CSS nesting. `setSheet` flattens nested rules with [nesting](nesting.vel) the way the original style compiler does: `&` becomes `:is(parent)` (or the parent itself when it is one compound selector), a rule without `&` is a descendant of its parent, and nested `@media`, `@supports`, `@container`, `@layer` and `@scope` rules wrap the parent's declarations. Restyles look up rules through a hash of each rule's subject class, id, tag or attribute name and skip selector arms whose required ancestor names are absent from a Bloom filter of the element's ancestors.
+
+[t3_bench](t3_bench.vel) runs the original restyle benchmark's page and inputs: T3 Code's New thread view (532 nodes) under its 620 KB Tailwind sheet. It reads the fixtures from a modules checkout: `vel --root . --backend=llvm -O3 -o build/t3-bench silkui/t3_bench.vel && build/t3-bench ../modules/silk-ui/modules/tree/tools/restyle-bench/fixtures/t3-page.tree ../modules/silk-ui/modules/tree/tools/restyle-bench/fixtures/t3.css`. On one cloud container the original takes 37 ms for the first style and 0.6 to 2 ms per input including layout and paint; this port currently takes 0.88 s for the first style and 0.12 to 0.48 s per input, so restyle speed is not at parity yet.
+
 ## Input and frames
 
 The [runtime](runtime.vel) keeps input state and copies event payloads into a reusable byte buffer. Use one `Runtime.make(a)` per tree. A [host](host.vel) includes this runtime and translates the [window](../window/) package's events. [Host tests](host_tests.vel) show a complete headless input loop.
