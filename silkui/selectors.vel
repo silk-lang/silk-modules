@@ -9,6 +9,30 @@ import silkui.role as roles
 import std.hash { hashStr, splitmix64 }
 import std.text { eqIgnoreAsciiCase as eq, eq as exact }
 
+// A fast 64-bit hash for the per-frame identity and change keys: one
+// multiply per eight bytes, where std.hash.hashStr mixes every tail byte
+// twice. Keys only compare within one process.
+pub fn quickHash(s: str) -> u64 {
+  h: u64 = 0x9e3779b97f4a7c15 ^ @cast<u64>(s.len);
+  i: usize = 0;
+  while (s.len - i >= 8) {
+    w: u64 = 0;
+    unsafe { _ := @memcpy(@cast<*void>(&mut w), @cast<*const void>(s.ptr + i), 8); }
+    h = (h ^ w) * 0xff51afd7ed558ccdu64;
+    h ^= h >> 32;
+    i += 8;
+  }
+  tail: u64 = 0;
+  shift: u64 = 0;
+  while (i < s.len) {
+    tail |= @cast<u64>(s[i]) << shift;
+    shift += 8;
+    i++;
+  }
+  h = (h ^ tail) * 0xc4ceb9fe1a85ec53u64;
+  return h ^ (h >> 29);
+}
+
 pub struct Identity<'a> {
   generation: u64,
   pub tag: str<'a>,
@@ -20,6 +44,10 @@ pub struct Identity<'a> {
   pub indeterminate: bool,
   pub required: TriState,
   pub states: str<'a>,
+  // Optional: nonzero, changes whenever tag, id, classes or attributes do.
+  pub stamp: u64,
+  // Optional token index of classes (css.classKeys).
+  pub classKeys: &'a [u64],
 }
 
 impl<'a> Identity<'a> {
@@ -116,18 +144,18 @@ fn states(tree: &Tree,n: &Node,id: u32,signals:u8,editable:bool,who: &Identity,e
 }
 
 fn identity(e: &Element) -> u64 {
-  key:=splitmix64(hashStr(e.tag).lo);
-  if (e.classes.len!=0) key=splitmix64(key ^ hashStr(e.classes).lo ^ 1);
-  if (e.id.len!=0) key=splitmix64(key ^ hashStr(e.id).lo ^ 2);
-  if (e.language.len!=0) key=splitmix64(key ^ hashStr(e.language).lo ^ 3);
+  key:=splitmix64(quickHash(e.tag));
+  if (e.classes.len!=0) key=splitmix64(key ^ quickHash(e.classes) ^ 1);
+  if (e.id.len!=0) key=splitmix64(key ^ quickHash(e.id) ^ 2);
+  if (e.language.len!=0) key=splitmix64(key ^ quickHash(e.language) ^ 3);
   return key;
 }
 
 fn fingerprint(e: &Element,base: u64) -> u64 {
-  key:=splitmix64(base ^ hashStr(e.states).lo ^ e.index);
+  key:=splitmix64(base ^ quickHash(e.states) ^ e.index);
   for (i: usize=0; i<e.attributes.len; i++) {
-    key=splitmix64(key ^ hashStr(e.attributes[i].name).lo);
-    key=splitmix64(key ^ hashStr(e.attributes[i].value).lo);
+    key=splitmix64(key ^ quickHash(e.attributes[i].name));
+    key=splitmix64(key ^ quickHash(e.attributes[i].value));
   }
   return key;
 }
@@ -146,6 +174,13 @@ pub struct Link {
   parent: u32,
   attrStart: usize, attrEnd: usize,
   stateStart: usize, stateEnd: usize,
+  // The identity stamp, generation and language the base and class bloom
+  // were computed for.
+  seenStamp: u64,
+  seenGeneration: u64,
+  seenLanguage: u64,
+  bloomLow: u64,
+  bloomHigh: u64,
 }
 
 pub struct Index<'a> {
@@ -212,6 +247,7 @@ fn populate<'a>(tree:&'a Tree,identities:&[Identity<'a>],links:&mut [Link],
     e.tag=who.tag.len==0 ? tag(n.kind) : who.tag;
     e.id=who.id;
     e.classes=who.classes;
+    e.classKeys=who.classKeys;
     if (links[id].parent!=NONE) e.language=elements[links[links[id].parent].position].language;
     start:=at;
     b:=&n.behavior;
@@ -229,7 +265,7 @@ fn populate<'a>(tree:&'a Tree,identities:&[Identity<'a>],links:&mut [Link],
       a:=who.attributes[j];
       if (eq(a.name,"lang")) e.language=a.value;
       if (eq(a.name,"id")) e.id=a.value;
-      if (eq(a.name,"class")) e.classes=a.value;
+      if (eq(a.name,"class")) { e.classes=a.value; e.classKeys=who.classKeys[..0]; }
       if let .Some(_) = attr(attrs[start..at],a.name) { continue; }
       if (at>=attrs.len) return .None;
       attrs[at++]=a;
@@ -269,16 +305,34 @@ pub fn build<'a>(tree: &'a Tree, hover: u32, identities: &[Identity<'a>], links:
     item:=&elements[i-1];
     // Runs of identical rows are common. Compare bytes before sharing
     // the hash; a later index mutation may reuse the same storage.
-    repeat:=i<end && exact(item.tag,elements[i].tag) && exact(item.classes,elements[i].classes) &&
-      exact(item.id,elements[i].id) && exact(item.language,elements[i].language);
-    base:=repeat ? last : identity(item);
-    last=base;
-    links[elements[i-1].node].base=base;
-    if (repeat) {
-      elements[i-1].bloomLow=elements[i].bloomLow;
-      elements[i-1].bloomHigh=elements[i].bloomHigh;
+    node:=elements[i-1].node;
+    stamp:=node<identities.len ? identities[node].stamp : 0u64;
+    language:=item.language.len==0 ? 0u64 : quickHash(item.language);
+    base: u64=0;
+    if (stamp!=0 && link.seenStamp==stamp && link.seenGeneration==link.generation && link.seenLanguage==language) {
+      // Same identity as last pass: keep its hash and class bloom.
+      base=link.base;
+      elements[i-1].bloomLow=link.bloomLow;
+      elements[i-1].bloomHigh=link.bloomHigh;
       elements[i-1].bloomReady=true;
-    } else classBloom(&mut elements[i-1]);
+    } else {
+      repeat:=i<end && exact(item.tag,elements[i].tag) && exact(item.classes,elements[i].classes) &&
+        exact(item.id,elements[i].id) && exact(item.language,elements[i].language);
+      base=repeat ? last : identity(item);
+      if (repeat) {
+        elements[i-1].bloomLow=elements[i].bloomLow;
+        elements[i-1].bloomHigh=elements[i].bloomHigh;
+        elements[i-1].bloomReady=true;
+      } else classBloom(&mut elements[i-1]);
+      l:=&mut links[node];
+      l.seenStamp=stamp;
+      l.seenGeneration=link.generation;
+      l.seenLanguage=language;
+      l.bloomLow=elements[i-1].bloomLow;
+      l.bloomHigh=elements[i-1].bloomHigh;
+    }
+    last=base;
+    links[node].base=base;
     key:=splitmix64(fingerprint(&elements[i-1],base) ^ link.generation ^ (@cast<u64>(link.parent)<<32) ^ link.count);
     links[elements[i-1].node].changed=link.key!=key;
     links[elements[i-1].node].key=key;
@@ -305,6 +359,11 @@ impl<'a> Index<'a> {
   }
   pub fn changed(self: &Self, id: u32) -> bool {
     return id<self.links.len && self.links[id].changed;
+  }
+  // The hash of everything an element's selectors can read about it
+  // (identity, attributes, states, position, generation): 0 when unknown.
+  pub fn signature(self: &Self, id: u32) -> u64 {
+    return id<self.links.len ? self.links[id].key : 0;
   }
 
   pub fn path(self: &Self, tree: &Tree, id: u32, out: &mut [Element<'a>]) -> usize {

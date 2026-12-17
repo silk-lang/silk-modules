@@ -33,6 +33,7 @@ import silkui.decoration { Decoration }
 import silkui.shadows { Shadow }
 import silkui.filter_chain { Chain }
 import silkui.clip_shape as clipShape { ClipShape }
+import silkui.image_layer as imageLayer { ImageLayer }
 import silkui.clip_paths { geometry }
 import svg.path { Segment }
 import svg.vector { convert }
@@ -133,7 +134,19 @@ fn filterGroups(chain: &Chain, out: &mut [6]LayerEffects) -> usize {
 }
 
 // A mask-image gradient the painter draws.
-fn masked(c: &Computed) -> bool { return c.maskImage.kind != 0 && c.maskImage.count >= 2; }
+fn gradientMask(c: &Computed) -> bool { return c.maskImage.kind != 0 && c.maskImage.count >= 2; }
+fn masked(c: &Computed) -> bool { return gradientMask(c) || c.maskUrl.present(); }
+
+// No stylesheet image to paint.
+const NO_IMAGE: u32 = ~0u32;
+
+// The padding box of a node whose border box is `b`.
+fn paddingBox(b: Bounds, style: &LayoutStyle) -> Bounds {
+  e := style.border;
+  w := b.width() - e.left.pixels - e.right.pixels;
+  h := b.height() - e.top.pixels - e.bottom.pixels;
+  return Bounds.rect(b.xMin + e.left.pixels, b.yMin + e.top.pixels, w > 0 ? w : 0, h > 0 ? h : 0);
+}
 
 // Opacity, translate and filters each make a stacking context, so the
 // node's subtree paints contiguously inside the layers it opens.
@@ -401,6 +414,10 @@ pub owned struct ScenePainter {
   paths: PathCache,
   segments: Vec<Segment>,
   vector: VectorPath,
+  // Stylesheet image URLs met in the last paint without a loaded image,
+  // for the host to request (Roots.requestCssImage).
+  wantedText: Vec<u8>,
+  wantedEnds: Vec<usize>,
 }
 
 impl ScenePainter {
@@ -411,7 +428,8 @@ impl ScenePainter {
       .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .thumbed = Vec<u32>.new(a), .kinetic = Vec<KineticGlyphOffset>.new(a), .ports = Vec<Port>.new(a), .scale = 1,
       .caches = Vec<Cache>.new(a), .aggs = Vec<Agg>.new(a), .posOf = Vec<usize>.new(a), .preorder = Vec<u32>.new(a),
       .pending = Vec<Pending>.new(a), .bytes = Vec<u8>.new(a),
-      .paths = PathCache.make(a), .segments = Vec<Segment>.new(a), .vector = VectorPath.make(a) });
+      .paths = PathCache.make(a), .segments = Vec<Segment>.new(a), .vector = VectorPath.make(a),
+      .wantedText = Vec<u8>.new(a), .wantedEnds = Vec<usize>.new(a) });
   }
 
   // Paint at `scale` device pixels per CSS pixel (devicePixelRatio), as
@@ -547,11 +565,77 @@ impl ScenePainter {
     return .Ok(true);
   }
 
+  // Stylesheet image URLs the last paint met before they loaded.
+  pub fn wantedCount(self: &Self) -> usize { return self.wantedEnds.len(); }
+  pub fn wantedUrl(self: &Self, i: usize) -> str {
+    if (i >= self.wantedEnds.len()) return "";
+    start := i == 0 ? 0 : self.wantedEnds.asSlice()[i - 1];
+    return self.wantedText.asSlice()[start..self.wantedEnds.asSlice()[i]];
+  }
+  fn want(self: &mut Self, url: str) -> Result<bool, AllocError> {
+    for (i: usize = 0; i < self.wantedEnds.len(); i++) {
+      w := self.wantedUrl(i);
+      if (w.len == url.len) {
+        same := true;
+        for (k: usize = 0; k < w.len; k++) { if (w[k] != url[k]) { same = false; break; } }
+        if (same) return .Ok(false);
+      }
+    }
+    for (k: usize = 0; k < url.len; k++) try self.wantedText.push(url[k]);
+    try self.wantedEnds.push(self.wantedText.len());
+    return .Ok(true);
+  }
+
+  // The resource of a url() layer's image once it loaded as a raster,
+  // NO_IMAGE otherwise. A URL roots never asked for joins `wanted`.
+  fn cssImageOf(self: &mut Self, roots: &Roots, styled: &Styled, layer: &ImageLayer, property: str) -> u32 {
+    url := layer.source();
+    if (url.len == 0) url = imageLayer.urlOf(styled.declarationText(property, layer.key));
+    if (url.len == 0) return NO_IMAGE;
+    id := roots.cssImage(url);
+    if (id == ~0u32) {
+      if let .Err(_) = self.want(url) {}
+      return NO_IMAGE;
+    }
+    e := match roots.resource(id) { .Some(v)=>v, .None=>{ return NO_IMAGE; } };
+    return match &e.content { .Raster(_)=>id, _=>NO_IMAGE };
+  }
+
+  // Tiles a url() layer's loaded image over `area` (its positioning box,
+  // CSS pixels), clipped to `clip` rounded by `radii`.
+  fn layerImage(self: &mut Self, scene: &mut Scene, roots: &Roots, styled: &Styled, layer: &ImageLayer, property: str,
+      area: Bounds, clip: Bounds, radii: Radii, mask: ContentMask) -> Result<bool, AllocError> {
+    id := self.cssImageOf(roots, styled, layer, property);
+    if (id == NO_IMAGE) return .Ok(true);
+    e := match roots.resource(id) { .Some(v)=>v, .None=>{ return .Ok(true); } };
+    img := match &e.content { .Raster(v)=>v, _=>{ return .Ok(true); } };
+    tile := match try self.imageTile(id, img) { .Some(t)=>t, .None=>{ return .Ok(true); } };
+    t := layer.place(@cast<f64>(img.width()), @cast<f64>(img.height()), @cast<f64>(area.width()), @cast<f64>(area.height()));
+    if (!(t.w > 0.01) || !(t.h > 0.01)) return .Ok(true);
+    rounded: ContentMask = { clip, radii };
+    within := mask.intersect(rounded);
+    x0 := @cast<f64>(area.xMin) + t.x;
+    y0 := @cast<f64>(area.yMin) + t.y;
+    if (t.stepX > 0) { while (x0 > @cast<f64>(clip.xMin)) x0 -= t.stepX; }
+    if (t.stepY > 0) { while (y0 > @cast<f64>(clip.yMin)) y0 -= t.stepY; }
+    drawn: u32 = 0;
+    for (y := y0; y < @cast<f64>(clip.yMax) && drawn < 4096; y += t.stepY > 0 ? t.stepY : 1e30) {
+      for (x := x0; x < @cast<f64>(clip.xMax) && drawn < 4096; x += t.stepX > 0 ? t.stepX : 1e30) {
+        if (x + t.w > @cast<f64>(clip.xMin) && y + t.h > @cast<f64>(clip.yMin)) {
+          dst := rect(@cast<f32>(x), @cast<f32>(y), @cast<f32>(t.w), @cast<f32>(t.h));
+          try put(scene, self.scale, Primitive.image(dst, within, tile, 1).clippedTo(clip));
+          drawn++;
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
   // Paints the node's clip-path and mask image into a mask layer of the
   // layer open now, as upstream paint_effects.paintMaskOf does: both
   // together multiply, the image going in a layer the clip shape masks.
   // `r` is the border box before scroll `shift`.
-  fn effectMask(self: &mut Self, scene: &mut Scene, styled: &Styled, c: &Computed, style: &LayoutStyle,
+  fn effectMask(self: &mut Self, scene: &mut Scene, styled: &Styled, roots: Option<&Roots>, c: &Computed, style: &LayoutStyle,
       r: LayoutRect, shift: &[2]f32, mask: ContentMask) -> Result<bool, AllocError> {
     s := self.scale;
     border := rect(r.x + shift[0], r.y + shift[1], r.width, r.height);
@@ -564,7 +648,14 @@ impl ScenePainter {
     }
     if (clipped) try self.clipShapes(scene, styled, c, style, border, mask);
     if (clipped && imaged) try scene.popLayer();
-    if (imaged) try ScenePainter.gradient(scene, &c.maskImage, border, radiiOf(&c.paint), mask, s);
+    if (gradientMask(c)) try ScenePainter.gradient(scene, &c.maskImage, border, radiiOf(&c.paint), mask, s);
+    else if (c.maskUrl.present()) {
+      // An image that has not loaded masks everything, as an empty layer.
+      if let .Some(rs) = roots {
+        if (self.cssImageOf(rs, styled, &c.maskUrl, "mask-image") != NO_IMAGE)
+          try self.layerImage(scene, rs, styled, &c.maskUrl, "mask-image", border, border, radiiOf(&c.paint), mask);
+      }
+    }
     if (clipped && imaged) try scene.popLayer();
     try scene.popLayer();
     return .Ok(true);
@@ -601,7 +692,7 @@ impl ScenePainter {
 
   // Close what the next node does not share, then open its own groups
   // and layers.
-  fn enter(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, viewport: Bounds, bars: Option<&Bars>)
+  fn enter(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, roots: Option<&Roots>, viewport: Bounds, bars: Option<&Bars>)
       -> Result<bool, AllocError> {
     keep: usize = 0;
     while (keep < self.open.len() && keep < self.chain.len() &&
@@ -654,7 +745,7 @@ impl ScenePainter {
           outer := count > 0 ? groups[count - 1] : LayerEffects.none();
           outer.backdropBlur = @cast<f32>(c.backdropBlur);
           try scene.pushEffectLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), isolation, devEffects(outer, self.scale));
-          if (clipped) try self.effectMask(scene, styled, &c, &n.style, r, &shift, mask);
+          if (clipped) try self.effectMask(scene, styled, roots, &c, &n.style, r, &shift, mask);
           if (moved) o.layers = 2;
           for (g := count; g > 1; g--) {
             try scene.pushEffectLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), Isolation.normal(), devEffects(groups[g - 2], self.scale));
@@ -663,7 +754,7 @@ impl ScenePainter {
         } else if (!moved || clipped) {
           try scene.pushIsolatedLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), isolation);
           if (moved) o.layers = 2;
-          if (clipped) try self.effectMask(scene, styled, &c, &n.style, r, &shift, mask);
+          if (clipped) try self.effectMask(scene, styled, roots, &c, &n.style, r, &shift, mask);
         }
       }
       try self.open.push(o);
@@ -796,7 +887,9 @@ impl ScenePainter {
     return .Ok(true);
   }
 
-  fn box(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask, s: f32) -> Result<bool, AllocError> {
+  // The box under its content: shadow, background color and gradient.
+  // With `layered` (a url() image paints next) the border waits for over.
+  fn boxUnder(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask, s: f32, layered: bool) -> Result<bool, AllocError> {
     p := &c.paint;
     if (p.shadow.present && !p.shadow.inset && visible(p.shadow.color)) {
       sh := Primitive.shadow(b, mask, p.shadow.color, p.shadow.blur, p.shadow.x, p.shadow.y);
@@ -807,22 +900,31 @@ impl ScenePainter {
     widths: g.Insets = { c.borderWidths[3], c.borderWidths[0], c.borderWidths[1], c.borderWidths[2] };
     border := widths.any() && visible(p.borderColor);
     image := c.background.kind != 0 && c.background.count >= 2;
-    // A gradient lies over the color and under the border.
-    if (visible(p.background) || (border && !image)) {
+    apart := image || layered;
+    // Images lie over the color and under the border.
+    if (visible(p.background) || (border && !apart)) {
       q := Primitive.quad(b, mask, p.background);
       q.cornerRadii = radiiOf(p);
-      if (border && !image) { q.borderWidths = widths; q.borderColor = p.borderColor; }
+      if (border && !apart) { q.borderWidths = widths; q.borderColor = p.borderColor; }
       try put(scene, s, q);
     }
-    if (image) {
-      try ScenePainter.gradient(scene, &c.background, b, radiiOf(p), mask, s);
-      if (border) {
-        q := Primitive.quad(b, mask, 0);
-        q.cornerRadii = radiiOf(p);
-        q.borderWidths = widths;
-        q.borderColor = p.borderColor;
-        try put(scene, s, q);
-      }
+    if (image) try ScenePainter.gradient(scene, &c.background, b, radiiOf(p), mask, s);
+    return .Ok(true);
+  }
+
+  // The border, when images came between it and the background, and the
+  // outline.
+  fn boxOver(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask, s: f32, layered: bool) -> Result<bool, AllocError> {
+    p := &c.paint;
+    widths: g.Insets = { c.borderWidths[3], c.borderWidths[0], c.borderWidths[1], c.borderWidths[2] };
+    border := widths.any() && visible(p.borderColor);
+    image := c.background.kind != 0 && c.background.count >= 2;
+    if (border && (image || layered)) {
+      q := Primitive.quad(b, mask, 0);
+      q.cornerRadii = radiiOf(p);
+      q.borderWidths = widths;
+      q.borderColor = p.borderColor;
+      try put(scene, s, q);
     }
     if (p.outline.drawn() && visible(p.outline.color)) {
       grow := p.outline.width + p.outline.offset;
@@ -880,6 +982,8 @@ impl ScenePainter {
       system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>,
       selection: Option<Selection<'d>>, previous: Option<&Scene>, record: bool) -> Result<bool, AllocError> {
     if (!tree.ready()) return .Ok(false);
+    self.wantedText.clear();
+    self.wantedEnds.clear();
     self.open.clear();
     self.thumbed.clear();
     self.ports.clear();
@@ -991,9 +1095,14 @@ impl ScenePainter {
       h = mixWord(h, @cast<u64>(n.next));
       if let .Some(r) = tree.bounds(id) { h = mixBounds(h, rect(r.x, r.y, r.width, r.height)); }
       h = try mixStyle(h, &mut self.bytes, &n.style);
-      if let .Some(c) = styled.computed(id) { h = try mixComputed(h, &mut self.bytes, c); }
+      // Stylesheet images can load between frames without a style change.
+      loads := false;
+      if let .Some(c) = styled.computed(id) {
+        h = try mixComputed(h, &mut self.bytes, c);
+        loads = c.backgroundUrl.present() || c.maskUrl.present();
+      }
       p := @cast<usize>(id) < self.posOf.len() ? self.posOf.asSlice()[@cast<usize>(id)] : NO_POS;
-      bad := scrolls(n) || self.hasKinetic(id) || p == NO_POS;
+      bad := scrolls(n) || self.hasKinetic(id) || p == NO_POS || loads;
       self.aggs.asMutSlice()[@cast<usize>(id)] = { h, p, p, p == NO_POS ? 0 : 1, bad };
     }
     // Fold children into parents, deepest first.
@@ -1132,7 +1241,7 @@ impl ScenePainter {
           try self.pending.push({ id, keep, scene.operationCount(), h, a.last });
         }
       }
-      if (!try self.enter(scene, tree, styled, viewport, bars)) return .Ok(false);
+      if (!try self.enter(scene, tree, styled, roots, viewport, bars)) return .Ok(false);
       if (n.style.visibility != .Visible) continue;
       r := match tree.bounds(id) { .Some(v)=>v, .None=>{ continue; } };
       shift: [2]f32 = {};
@@ -1141,7 +1250,11 @@ impl ScenePainter {
       b := rect(r.x + shift[0], r.y + shift[1], r.width, r.height);
       if (n.kind != .Text) {
         c := match styled.computed(id) { .Some(v)=>*v, .None=>computed.initial() };
-        try ScenePainter.box(scene, &c, b, mask, self.scale);
+        layered := false;
+        if let .Some(rs) = roots { layered = c.backgroundUrl.present() && self.cssImageOf(rs, styled, &c.backgroundUrl, "background-image") != NO_IMAGE; }
+        try ScenePainter.boxUnder(scene, &c, b, mask, self.scale, layered);
+        if (layered) { if let .Some(rs) = roots { try self.layerImage(scene, rs, styled, &c.backgroundUrl, "background-image", paddingBox(b, &n.style), b, radiiOf(&c.paint), mask); } }
+        try ScenePainter.boxOver(scene, &c, b, mask, self.scale, layered);
         if (n.kind == .Image) { if let .Some(r) = roots { try self.image(scene, r, n, &c, b, mask); } }
         continue;
       }

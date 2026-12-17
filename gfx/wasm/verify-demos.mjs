@@ -121,6 +121,12 @@ async function launchChrome() {
     proc.stderr.on('data', onChunk);
     proc.stdout.on('data', onChunk);
   });
+  // DEMO_CHROME_LOG=1 forwards Chrome's own GPU diagnostics.
+  if (process.env.DEMO_CHROME_LOG) proc.stderr.on('data', (chunk) => {
+    for (const line of chunk.toString('utf8').split('\n')) {
+      if (/gpu|webgpu|dawn|vulkan|shared_image/i.test(line) && !/dbus/.test(line)) process.stderr.write(`chrome: ${line}\n`);
+    }
+  });
 
   const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
@@ -140,7 +146,12 @@ async function launchChrome() {
   };
 }
 
-async function waitFor(fn, timeoutMs = 15000) {
+// The full frame pipeline draws about 0.3 frames per second at DPR 2 on
+// SwiftShader, for Silk's engine and this one alike, so software Vulkan runs
+// wait longer for frame counts. DEMO_WAIT_MS overrides either default.
+const defaultWaitMs = Number(process.env.DEMO_WAIT_MS) || (process.platform === 'linux' ? 90000 : 15000);
+
+async function waitFor(fn, timeoutMs = defaultWaitMs) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const res = await fn();
@@ -153,11 +164,13 @@ async function waitFor(fn, timeoutMs = 15000) {
 async function evalJs(cdp, sessionId, expression) {
   const res = await cdp.send(
     'Runtime.evaluate',
-    { expression, awaitPromise: true, returnByValue: true },
+    // Rethrow page errors with their cause chain, which description omits.
+    { expression: `(async()=>{try{return await eval(${JSON.stringify(expression)})}catch(e){let s='';for(let c=e,i=0;c&&i<6;c=c.cause,i++)s+=(i?'\\ncaused by: ':'')+String(c.stack||c);throw new Error(s)}})()`,
+      awaitPromise: true, returnByValue: true },
     sessionId,
   );
   if (res.exceptionDetails) {
-    throw new Error(`Page JS error: ${res.exceptionDetails.text ?? JSON.stringify(res.exceptionDetails)}`);
+    throw new Error(`Page JS error: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? JSON.stringify(res.exceptionDetails)}`);
   }
   return res.result?.value;
 }

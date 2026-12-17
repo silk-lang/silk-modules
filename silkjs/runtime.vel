@@ -44,7 +44,7 @@ import std.mem.ops { replace, take }
 import big as integers
 import bigint_coercions as bigCoerce
 import debug_control { Session as DebugSession, Pause as DebugPause, Handle as DebugHandle, Action as DebugAction, Activation as DebugActivation }
-import bytecode { INSPECTABLE, DEBUG_FRAME, SCRIPT_DECLARATION, Follow, WAITING, Waiting, compileWaiting, METHOD, ASYNC_BODY, READS_NEW_TARGET, PRIVATE_ENTRY, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL, NAME_VALUE, WITH_LOAD, WITH_STORE, WITH_ASSIGN, WITH_UPDATE, WITH_CALL, WITH_ENTER, WITH_REF, WITH_PUT }
+import bytecode { INSPECTABLE, DEBUG_FRAME, SCRIPT_DECLARATION, Follow, WAITING, Waiting, compileWaiting, METHOD, ASYNC_BODY, READS_NEW_TARGET, PRIVATE_ENTRY, Bytecode, FunctionCode, Instruction, Op, PROTOTYPE_LITERAL, NAME_VALUE, WITH_LOAD, WITH_STORE, WITH_ASSIGN, WITH_UPDATE, WITH_CALL, WITH_ENTER, WITH_REF, WITH_PUT, WITH_RESOLVE, UNARY_PROPERTY_KEY }
 import value { Strings, Tag, Value, number, item, boolean, undefined, bigint, bigintValue, reference, nullish, uint32, same, equal, EqualityMode, nan, infinity, numeric, units }
 import json_parse as json
 import parser { Parser, parse, parseEval }
@@ -1651,11 +1651,13 @@ fn bigStep(vm: &mut VM, op: i32, left: Value, right: Value) -> Result<Value,Allo
   return arithmeticError(vm,.RangeError,"BigInt is too large to allocate");
 }
 
+fn toPropertyKey(vm: &mut VM, value: Value) -> Result<Value,AllocError>;
 pub fn unary(vm: &mut VM, op: i32, a: Value) -> Result<Value, AllocError> {
   if (op == tok.TOK_TYPEOF) { name := typeName(vm,a); return vm.string(name); }
   if (op == 33) return .Ok(boolean(!vm.truth(a)));
   if (op == tok.TOK_VOID) return .Ok(undefined());
   if (op == tok.TOK_DELETE) return .Ok(boolean(true));
+  if (op == UNARY_PROPERTY_KEY) return reference(a) ? toPropertyKey(vm,a) : .Ok(a);
   if (reference(a)) a = try toPrimitiveHint(vm,a,"number");
   if (vm.fault != .None || a.tag == .Symbol) return .Ok(vm.fail(.TypeError));
   if (a.tag == .BigInt) {
@@ -3037,6 +3039,10 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
           if (vm.strict) vm.fail(.TypeError);
           return .Ok(false);
         }
+        // A typed array in the chain absorbs canonical numeric keys
+        // that are not valid indices (TypedArray [[Set]], other receiver).
+        if (vm.isView(proto) && vm.viewKind(proto) != typed.DATA_VIEW &&
+            viewIndex(vm,key) == @cast<usize>(-1) && (try numericMiss(vm,key))) return .Ok(true);
         pos := vm.field(proto, key);
         if (pos < vm.objects.asSlice()[proto.id].fields.len()) {
           inherited := vm.objects.asSlice()[proto.id].fields.asSlice()[pos];
@@ -3078,6 +3084,12 @@ fn assignSlow(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -> R
   field := vm.objects.asSlice()[obj.id].fields.asSlice()[idx];
   if ((mode & @cast<i32>(ast.GETTER)) != 0) { previous := field.setter(); field.methods(value.id+1,previous); }
   else if ((mode & @cast<i32>(ast.SETTER)) != 0) { previous := field.getter(); field.methods(previous,value.id+1); }
+  else if ((mode & 16384) != 0 && field.accessor) {
+    // A literal or class data definition replaces an earlier accessor.
+    field.accessor = false;
+    field.attributes &= ~READ_ONLY;
+    field.write(value);
+  }
   else if (field.setter() != 0) {
     base := vm.stack.len();
     try vm.stack.push(value);
@@ -3840,6 +3852,8 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     if (vm.functionPrototypeTable != 0 && nativeCallable(vm,obj) && dotted(vm.program.strings.text(obj.id)) &&
         !named(s,NATIVE_OBJECT_METHODS)) return .Ok(undefined());
     if (objectTable && named(s,NATIVE_OBJECT_METHODS)) return .Ok(undefined());
+    // A materialized %Object.prototype% table is complete.
+    if (vm.name(obj,"Object.prototype") && nativeFields(vm,obj).tag != .Undefined) return .Ok(undefined());
     return .Ok(item(.Native, key.id));
   }
   if (obj.tag == .Number && vm.numberPrototype == 0) {
@@ -3926,7 +3940,8 @@ fn awaited(vm: &mut VM, value: Value) -> Result<Value, AllocError> {
     hook := try vm.globalValue("__silkAwait");
     if (hook.tag == .Function) {
       args: [1]Value = { value };
-      value = try vm.callback(hook,args);
+      // The hook settles the value. Reading then again would be observable.
+      return vm.callback(hook,args);
     }
   }
   if (vm.fault == .None && reference(value)) {
@@ -4092,6 +4107,21 @@ fn initialized(vm: &mut VM, field: Field) -> bool {
     return vm.fault == .None;
   }
   return true;
+}
+
+// [[GetOwnProperty]] presence: a module namespace reads the binding, so an
+// uninitialized export throws ReferenceError.
+fn ownProperty(vm: &mut VM, obj: Value, key: Value) -> Result<bool,AllocError> {
+  yes := try own(vm,obj,key);
+  if (yes && obj.tag == .Object && vm.objects.asSlice()[obj.id].namespace) {
+    k := key.tag == .String || key.tag == .Symbol ? key : try toPropertyKey(vm,key);
+    pos := vm.field(obj,k);
+    if (pos < vm.objects.asSlice()[obj.id].fields.len()) {
+      field := vm.objects.asSlice()[obj.id].fields.asSlice()[pos];
+      if (!initialized(vm,field)) return .Ok(false);
+    }
+  }
+  return .Ok(yes);
 }
 
 fn excludedKey(vm: &mut VM, exclude: Value, key: Value) -> Result<bool,AllocError> {
@@ -6695,12 +6725,9 @@ fn takeException(vm: &mut VM) -> Result<Value,AllocError> {
     if (vm.fault == .ReferenceError) name = "ReferenceError";
     if (vm.fault == .RangeError) name = "RangeError";
     if (vm.fault == .SyntaxError) name = "SyntaxError";
-    out = try vm.make(.Object);
-    id := try vm.program.strings.intern(name);
     vm.fault = .None;
-    table := try nativeProperties(vm,item(.Native,id));
-    proto := vm.getField(table,"prototype");
-    vm.objects.asMutSlice()[out.id].proto = link(proto);
+    // A real Error instance ([[ErrorData]]), as Error.isError and util.types see it.
+    out = try vm.allocateError(name);
     key := try vm.string("message");
     if (vm.message.tag == .String) {
       message := vm.message;
@@ -6926,7 +6953,11 @@ fn delegateStep(vm: &mut VM, input: Value, asynchronous: bool) -> Result<Delegat
     method = try read(vm,iter.object,key,false);
     if (vm.fault != .None) return .Ok(empty);
     if (nullish(method)) {
-      if (action == .Return) return .Ok({input,true,true});
+      if (action == .Return) {
+        // An async generator awaits the received return value.
+        if (asynchronous) input = try awaited(vm,input);
+        return .Ok({input,true,true});
+      }
       try closeIterator(vm,iter.object,kind);
       if (vm.fault == .None) vm.fail(.TypeError);
       return .Ok(empty);
@@ -6950,9 +6981,22 @@ fn delegateStep(vm: &mut VM, input: Value, asynchronous: bool) -> Result<Delegat
     // driver forwards an async iterator's value without another await.
     key := try vm.string("value");
     value := try read(vm,step,key,false);
-    if (vm.fault != .None) return .Ok(empty);
+    if (vm.fault != .None) {
+      vm.generators.asMutSlice()[index].delegate = { undefined(),undefined() };
+      return .Ok(empty);
+    }
+    // Async-from-sync awaits the value itself. A rejection is a throw
+    // from yield* (after closing the sync iterator), not one sent into it.
+    if (kind == .AsyncFromSync) {
+      value = try awaited(vm,value);
+      if (vm.fault != .None) {
+        vm.generators.asMutSlice()[index].delegate = { undefined(),undefined() };
+        try closeIterator(vm,iter.object,.Sync);
+        return .Ok(empty);
+      }
+    }
     result := try iteratorResult(vm,value,false);
-    if (kind == .Async) {
+    if (kind == .Async || kind == .AsyncFromSync) {
       direct := try vm.string("direct");
       try assign(vm,result,direct,boolean(true),OWN_DATA);
     }
@@ -6961,6 +7005,7 @@ fn delegateStep(vm: &mut VM, input: Value, asynchronous: bool) -> Result<Delegat
   key := try vm.string("value");
   value := try read(vm,step,key,false);
   if (asynchronous && kind == .AsyncFromSync && vm.fault == .None) value = try awaited(vm,value);
+  if (asynchronous && action == .Return && vm.fault == .None) value = try awaited(vm,value);
   return .Ok({value,true,action == .Return});
 }
 
@@ -7076,12 +7121,33 @@ fn makeArguments(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame) -> 
 fn forInNext(vm: &mut VM) -> Result<Value,AllocError>;
 
 
+// Whether an ordinary prototype chain resolves key to an accessor.
+fn inheritedAccessor(vm: &mut VM, target: Value, key: Value) -> bool {
+  cursor := target;
+  depth := 0;
+  while (cursor.tag == .Object && vm.objects.asSlice()[cursor.id].proxy.tag == .Undefined && depth < 10000) {
+    pos := vm.field(cursor,key);
+    fields := vm.objects.asSlice()[cursor.id].fields.asSlice();
+    if (pos < fields.len) return fields[pos].accessor;
+    cursor = vm.objects.asSlice()[cursor.id].proto.value();
+    depth++;
+  }
+  return false;
+}
+
 fn superField(vm: &mut VM, target: Value, key: Value, receiver: Value,
               value: Value, writing: bool) -> Result<Value,AllocError> {
   if (receiver.tag == .Uninitialized) return .Ok(vm.fail(.ReferenceError));
   if (nullish(target)) return .Ok(vm.fail(.TypeError));
   key = try toPropertyKey(vm,key);
   if (vm.fault != .None) return .Ok(undefined());
+  // Setting through super reads the receiver's own descriptor. For a
+  // module namespace that reads the binding (TDZ ReferenceError).
+  if (writing && receiver.tag == .Object && vm.objects.asSlice()[receiver.id].namespace &&
+      !inheritedAccessor(vm,target,key)) {
+    try ownProperty(vm,receiver,key);
+    if (vm.fault != .None) return .Ok(undefined());
+  }
   result := try reflectAccess(vm,target,key,receiver,value,writing);
   if (writing && vm.strict && vm.fault == .None && !vm.truth(result)) return .Ok(vm.fail(.TypeError));
   return .Ok(result);
@@ -7519,6 +7585,9 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       else out = try globalLoad(vm,key,y == 0 && mode == 1);
       if (y == 1 && lexical == NO_NODE && vm.fault == .None) {
         next := try updateNumeric(vm,&mut out,mode);
+        // Strict PutValue: the binding may have vanished while reading.
+        if (vm.fault == .None && (f.flags & ast.STRICT) != 0 && !(try hasProperty(vm,obj,key)) && vm.fault == .None)
+          vm.fail(.ReferenceError);
         if (vm.fault == .None) try assign(vm,obj,key,next,0);
         if (mode != 2 && mode != -2) out = next;
       }
@@ -7836,7 +7905,10 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
       obj := vm.pop();
       if (op == Op.Delete) out = try deleteField(vm, obj, key, y);
       else {
-        out = y != 0 ? try superField(vm,obj,key,local.receiver,undefined(),false) : try read(vm,obj,key,false);
+        // The read and the write share one ToPropertyKey.
+        if (reference(key) && !nullish(obj)) key = try toPropertyKey(vm,key);
+        if (vm.fault != .None) {}
+        else out = y != 0 ? try superField(vm,obj,key,local.receiver,undefined(),false) : try read(vm,obj,key,false);
         if (vm.fault == .None) {
           next := try updateNumeric(vm,&mut out,mode);
           if (vm.fault == .None) {
@@ -8547,6 +8619,9 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       else out = try globalLoad(vm,key,y == 0 && mode == 1);
       if (y == 1 && lexical == NO_NODE && vm.fault == .None) {
         next := try updateNumeric(vm,&mut out,mode);
+        // Strict PutValue: the binding may have vanished while reading.
+        if (vm.fault == .None && (f.flags & ast.STRICT) != 0 && !(try hasProperty(vm,obj,key)) && vm.fault == .None)
+          vm.fail(.ReferenceError);
         if (vm.fault == .None) try assign(vm,obj,key,next,0);
         if (mode != 2 && mode != -2) out = next;
       }
@@ -8936,7 +9011,10 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       obj := vm.pop();
       if (op == Op.Delete) out = try deleteField(vm, obj, key, y);
       else {
-        out = y != 0 ? try superField(vm,obj,key,local.receiver,undefined(),false) : try read(vm,obj,key,false);
+        // The read and the write share one ToPropertyKey.
+        if (reference(key) && !nullish(obj)) key = try toPropertyKey(vm,key);
+        if (vm.fault != .None) {}
+        else out = y != 0 ? try superField(vm,obj,key,local.receiver,undefined(),false) : try read(vm,obj,key,false);
         if (vm.fault == .None) {
           next := try updateNumeric(vm,&mut out,mode);
           if (vm.fault == .None) {
@@ -9330,7 +9408,8 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
           // in the unscopables getter or while the right side ran. Only
           // strict code inside the body reports that.
           strict := (f.flags & ast.STRICT) != 0;
-          if (kind == WITH_LOAD || kind == WITH_REF) {
+          if (kind == WITH_RESOLVE) out = obj;
+          else if (kind == WITH_LOAD || kind == WITH_REF) {
             if (kind == WITH_REF) try vm.stack.push(obj);
             if (try hasProperty(vm,obj,key)) out = try read(vm,obj,key,false);
             else if (strict && vm.fault == .None) out = vm.fail(.ReferenceError);
@@ -9345,6 +9424,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
             out = try read(vm,obj,key,false);
             if (vm.fault == .None) {
               next := try updateNumeric(vm,&mut out,delta);
+              if (vm.fault == .None && strict && !(try hasProperty(vm,obj,key)) && vm.fault == .None) vm.fail(.ReferenceError);
               if (vm.fault == .None) try assign(vm,obj,key,next,0);
               if (delta != 2 && delta != -2) out = next;
             }
@@ -10668,7 +10748,8 @@ fn hasProperty(vm: &mut VM, object: Value, key: Value) -> Result<bool,AllocError
         pos:=vm.field(cursor,key);
         if (pos<vm.objects.asSlice()[cursor.id].fields.len()) {
           field:=vm.objects.asSlice()[cursor.id].fields.asSlice()[pos];
-          if (!initialized(vm,field)) return .Ok(false);
+          // A namespace has its uninitialized exports ([[HasProperty]]).
+          if (!vm.objects.asSlice()[cursor.id].namespace && !initialized(vm,field)) return .Ok(false);
         }
       }
       return .Ok(true);
@@ -10726,6 +10807,11 @@ fn snapshotKeys(vm: &mut VM, input: Value) -> Result<Value,AllocError> {
     try vm.add(keys,key);
   }
   if (object.tag == .Function) {
+    // Integer indices come before the built-in length, name, prototype.
+    for (i: usize = 0; i < vm.objects.asSlice()[object.id].fields.len(); i++) {
+      f := vm.objects.asSlice()[object.id].fields.asSlice()[i];
+      if (f.tag == .String && asIndex(vm,f.key()) != NO_NODE) try vm.add(keys,f.key());
+    }
     for (i: usize = 0; i < 2; i++) {
       key := try vm.string(i == 0 ? "length" : "name");
       if (lazyFunctionField(vm,object,key) != 0) try vm.add(keys,key);
@@ -10753,7 +10839,7 @@ fn snapshotKeys(vm: &mut VM, input: Value) -> Result<Value,AllocError> {
     for (pass: usize = 0; pass < 2; pass++) {
       for (i: usize = 0; i < vm.objects.asSlice()[object.id].fields.len(); i++) {
         f := vm.objects.asSlice()[object.id].fields.asSlice()[i];
-        if ((array || stringBox) && f.tag == .String && asIndex(vm,f.key()) != NO_NODE) continue;
+        if ((array || stringBox || object.tag == .Function) && f.tag == .String && asIndex(vm,f.key()) != NO_NODE) continue;
         if (object.tag == .Function && (lazyFunctionField(vm,object,f.key()) != 0 || prototypeKey(vm,object,f.key()))) continue;
         if (pass == 0 ? f.tag == .String : f.tag == .Symbol && !f.has(PRIVATE_SLOT)) try vm.add(keys,f.key());
       }
@@ -12279,7 +12365,8 @@ fn forInTable(vm: &mut VM, owner: Value, prior: usize, quiet: bool) -> Result<bo
     length := vm.len(owner);
     if (dense) return walk.install(&mut vm.stack,owner,0,length,true,true);
   }
-  if (owner.tag == .Object && !vm.isProxy(owner) && !vm.isView(owner) && !isBox(vm,owner)) {
+  if (owner.tag == .Object && !vm.isProxy(owner) && !vm.isView(owner) && !isBox(vm,owner) &&
+      !vm.objects.asSlice()[owner.id].namespace) {
     fields := vm.objects.asSlice()[owner.id].fields.asSlice();
     try vm.stack.reserve(fields.len+2);
     for (i: usize = 0; i < fields.len; i++) {
@@ -13009,7 +13096,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (label.len == 4 && eq(label,"keys")) {
     if (construct) return .Ok(vm.fail(.TypeError));
-    if (first.tag == .Object && !vm.isView(first) && !vm.isProxy(first)) return objectKeys(vm,first);
+    if (first.tag == .Object && !vm.isView(first) && !vm.isProxy(first) && !vm.objects.asSlice()[first.id].namespace) return objectKeys(vm,first);
   }
   if (label.len == 4 && eq(label,"call")) {
     if (construct || (receiver.tag != .Function && !(receiver.tag == .Native && nativeCallable(vm,receiver))))
@@ -13017,7 +13104,8 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     return invoke(vm,receiver,first,args+(argc > 0 ? 1 : 0),argc > 0 ? argc-1 : 0,false);
   }
   if (label.len == 14 && eq(label,"hasOwnProperty") && first.tag == .String &&
-      receiver.tag == .Object && !vm.isProxy(receiver) && !vm.isView(receiver) && !isBox(vm,receiver)) {
+      receiver.tag == .Object && !vm.isProxy(receiver) && !vm.isView(receiver) && !isBox(vm,receiver) &&
+      !vm.objects.asSlice()[receiver.id].namespace) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return .Ok(boolean(vm.field(receiver,first) < vm.objects.asSlice()[receiver.id].fields.len()));
   }
@@ -13046,7 +13134,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       descriptor := try describe(vm,receiver,key);
       return .Ok(boolean(descriptor.tag != .Undefined));
     }
-    yes := try own(vm,receiver,key);
+    yes := try ownProperty(vm,receiver,key);
     return .Ok(boolean(yes));
   }
   if (eq(method,"getOwnPropertyDescriptor") || eq(method,"hasOwn")) {
@@ -13059,7 +13147,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
         descriptor := try describe(vm,first,key);
         return .Ok(boolean(descriptor.tag != .Undefined));
       }
-      return .Ok(boolean(try own(vm,first,key)));
+      return .Ok(boolean(try ownProperty(vm,first,key)));
     }
     return describe(vm,first,key);
   }
@@ -13351,7 +13439,11 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
           }
           v = try read(vm,first,key,false);
           if (vm.fault != .None) return .Ok(undefined());
-        } else v = vm.unbox(f.data());
+        } else if (!names) {
+          // keys and values read each binding; names only lists them.
+          v = vm.unbox(f.data());
+          if (vm.fault != .None) return .Ok(undefined());
+        }
       } else {
         if (first.tag == .Array && vm.at(first, i).tag == .Hole) continue;
         key = try asString(vm, number(@cast<f64>(i)));
@@ -13404,7 +13496,7 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   }
   if (eq(method, "hasOwn")) {
     if (nullish(first)) return .Ok(vm.fail(.TypeError));
-    return .Ok(boolean(try own(vm, first, second)));
+    return .Ok(boolean(try ownProperty(vm, first, second)));
   }
   if (eq(method,"JSON.parse")) {
     if (construct) return .Ok(vm.fail(.TypeError));
@@ -13915,6 +14007,33 @@ fn dynamicLoad(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redirec
   result := try evaluate(vm, id, 0);
   vm.depth--;
   return .Ok(result);
+}
+
+// require(esm): a graph whose not yet evaluated part awaits at top level
+// cannot run synchronously (Node's ERR_REQUIRE_ASYNC_MODULE).
+fn pendingAwait(vm: &mut VM, id: u32, seen: &mut Vec<bool>, depth: usize) -> bool {
+  if (depth >= 256 || seen.asSlice()[id]) return false;
+  seen.asMutSlice()[id] = true;
+  if (id < vm.moduleStates.len() && vm.moduleStates.asSlice()[id].state != .Pending) return false;
+  if (vm.program.modules()[id].topLevelAwait) return true;
+  n := vm.program.modules()[id].requests.len();
+  for (i: usize = 0; i < n; i++) {
+    target := vm.program.modules()[id].requests.asSlice()[i].target;
+    if (target < vm.program.modules().len && pendingAwait(vm, target, seen, depth + 1)) return true;
+  }
+  return false;
+}
+
+impl VM {
+  // require(esm) asks before importing: true when the module's graph still
+  // has top-level await to run, undefined when the module is not compiled.
+  pub fn moduleGraphAwaits(self: &mut Self, name: str) -> Result<Value, AllocError> {
+    index := try self.program.strings.intern(name);
+    id := linker.findModule(self.program.modules(), index);
+    if (id == NO_NODE || id >= self.program.modules().len) return .Ok(undefined());
+    seen := try Vec<bool>.zeroed(self.a, self.program.modules().len);
+    return .Ok(boolean(pendingAwait(self, id, &mut seen, 0)));
+  }
 }
 
 // Key arrays retain their insertion order. A separate, ordinary JS array
@@ -15110,6 +15229,14 @@ impl VM {
     self.uncatchable=false;
     self.fault=.Exception;
     return true;
+  }
+  // An engine fault (ReferenceError, TypeError, RangeError) that reached the
+  // host uncaught becomes the Error object a catch handler would have seen.
+  pub fn materializeFault(self: &mut Self) -> Result<bool,AllocError> {
+    if (self.fault != .ReferenceError && self.fault != .TypeError && self.fault != .RangeError) return .Ok(false);
+    error := try takeException(self);
+    _ := self.raise(error);
+    return .Ok(true);
   }
   pub fn takeException(self: &mut Self) -> Option<Value> {
     if (!self.hasException()) return .None;

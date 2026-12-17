@@ -5,7 +5,8 @@ import svg.executor as executor { MAX_SURFACES, MAX_PIXELS, Status }
 import svg.edges { Edge }
 import svg.gradient { Brush }
 import svg.coverage_cache { CoverageCache }
-import svg.vector { Raster, paintEdgesWith }
+import svg.vector { paintEdgesWith }
+import svg.layer { Scratch, whole }
 import svg.pattern_tiles as tiles { Key }
 import std.mem.ops { swap, replace }
 import graphics.blend { Blend, blend }
@@ -14,7 +15,9 @@ import graphics.geometry as geometry { Rect, Transform }
 import std.mem.allocator { AllocRef }
 import std.collections.vec { Vec }
 
-pub enum Operation : u8 { Solid, Gradient, Image, Push, Pop, Pattern }
+// Fill paints the device image `paint` through the coverage of its edges,
+// scaled by opacity: mesh gradients and hatches, rasterized once per use.
+pub enum Operation : u8 { Solid, Gradient, Image, Push, Pop, Pattern, Fill }
 pub enum UnsupportedSvgFeature : u8 {
   None, Filter, ClipPath, Mask, BlendMode, ProjectiveTransform, NonScalingStroke, RasterImage, RecursionLimit
 }
@@ -43,8 +46,17 @@ pub struct Hit { pub node: usize, pub host: usize }
 // and lets clip rejection skip its pointer targets along with the group.
 struct Target { position: usize, hit: Hit, start: usize, end: usize, evenOdd: bool }
 
+// Why a range was rendered on the CPU. Whole-list fallbacks count once.
+pub enum Fallback : u8 {
+  Filter, EmbeddedSvg, LinearRgb, Backdrop, Projective, ExternalUse, ColorGlyph, Viewport, Symbol, Marker,
+  PaintServer, Text
+}
+pub const FALLBACK_KINDS: usize = 12;
+
 pub struct Lowering {
   pub fallbacks: usize,
+  // Counts of fallbacks and whole fallbacks by Fallback.
+  pub reasons: [12]usize,
   pub whole: bool,
   pub masks: usize,
   pub solids: usize,
@@ -123,6 +135,7 @@ fn validTile(tile: &Tile, index: usize) -> bool {
     } else if (cmd.op == .Image) {
       if (cmd.paint >= tile.images.len() || tile.images.asSlice()[cmd.paint].len() != tile.pixels.len()) return false;
     } else {
+      if (cmd.op == .Fill && (cmd.paint >= tile.images.len() || tile.images.asSlice()[cmd.paint].len() != tile.pixels.len())) return false;
       if (cmd.start > cmd.end || cmd.end > tile.edges.len()) return false;
       if (cmd.op == .Gradient && cmd.paint >= tile.gradients.len()) return false;
       // Child-first construction makes cycles impossible without recursion.
@@ -159,10 +172,13 @@ fn validImage(list: &DisplayList, index: usize) -> bool {
   return index < list.images.len() && list.images.asSlice()[index].len() == list.width*list.height;
 }
 
+// Group and coverage layers come zeroed from scratch and go back to it,
+// cleared, so that a caller keeping scratch across frames reuses them.
 fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], depth: usize, cache: &mut Option<&mut CoverageCache>,
-    raster: &mut Raster) -> bool {
+    scratch: &mut Scratch) -> bool {
   commands := list.commands.asSlice();
   size := list.width*list.height;
+  area := whole(list.width,list.height);
   for (i := start; i < end; i++) {
     cmd := commands[i];
     if (cmd.op == .Push) {
@@ -170,8 +186,8 @@ fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], dept
           commands[cmd.end].start != i || depth+2 > MAX_SURFACES || depth+2 > MAX_PIXELS/size) return false;
       if ((cmd.mask != 0 && !validImage(list,cmd.mask-1)) ||
           (cmd.clip != 0 && !validImage(list,cmd.clip-1))) return false;
-      child := match Vec<u32>.zeroed(list.a,size) { .Ok(v) => v, .Err(_) => { return false; } };
-      if (!replay(list,i+1,cmd.end,child.asMutSlice(),depth+1,cache,raster)) return false;
+      child := match scratch.take(size) { .Some(v) => v, .None => { return false; } };
+      if (!replay(list,i+1,cmd.end,child.asMutSlice(),depth+1,cache,scratch)) return false;
       src := child.asSlice();
       mask := cmd.mask == 0 ? src[..0] : list.images.asSlice()[cmd.mask-1].asSlice();
       for (k: usize = 0; k < size; k++) {
@@ -179,12 +195,27 @@ fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], dept
         if (mask.len != 0) rgba = color.opacity(rgba,@cast<u8>(mask[k]));
         pixels[k] = blend(color.opacity(rgba,cmd.opacity),pixels[k],cmd.blend,true);
       }
+      scratch.give(child,list.width,area);
       i = cmd.end;
     } else if (cmd.op == .Image) {
       if (cmd.paint >= list.images.len()) return false;
       src := list.images.asSlice()[cmd.paint].asSlice();
       if (src.len != size) return false;
       for (k: usize = 0; k < size; k++) pixels[k] = color.over(src[k],pixels[k]);
+    } else if (cmd.op == .Fill) {
+      if (cmd.start > cmd.end || cmd.end > list.edges.len() || !validImage(list,cmd.paint)) return false;
+      // mesh.draw and hatch.draw: the coverage at the opacity, then the
+      // image scaled by it.
+      mask := match scratch.take(size) { .Some(v) => v, .None => { return false; } };
+      level: Brush = { .solid = @cast<u32>(cmd.opacity) };
+      if (!paintEdgesWith(&mut scratch.raster,mask.asMutSlice(),list.width,list.height,list.edges.asSlice()[cmd.start..cmd.end],
+          &level,cmd.evenOdd,false)) return false;
+      src := list.images.asSlice()[cmd.paint].asSlice();
+      coverage := mask.asSlice();
+      for (k: usize = 0; k < size; k++) {
+        if (coverage[k] != 0) pixels[k] = color.over(color.opacity(src[k],@cast<u8>(coverage[k])),pixels[k]);
+      }
+      scratch.give(mask,list.width,area);
     } else if (cmd.op == .Pattern) {
       if (cmd.start > cmd.end || cmd.end > list.edges.len() || cmd.paint >= list.patterns.len()) return false;
       cell := &list.patterns.asSlice()[cmd.paint];
@@ -199,15 +230,15 @@ fn replay(list: &DisplayList, start: usize, end: usize, pixels: &mut [u32], dept
         if let .Some(masks) = cache {
           if (!(*masks).paint(pixels,list.width,list.height,edges,brush,cmd.evenOdd,cmd.binary)) return false;
         } else if (cmd.binary) {
-          if (!paintEdgesWith(raster,pixels,list.width,list.height,edges,brush,cmd.evenOdd,true)) return false;
-        } else if (!paintEdgesWith(raster,pixels,list.width,list.height,edges,brush,cmd.evenOdd,false)) return false;
+          if (!paintEdgesWith(&mut scratch.raster,pixels,list.width,list.height,edges,brush,cmd.evenOdd,true)) return false;
+        } else if (!paintEdgesWith(&mut scratch.raster,pixels,list.width,list.height,edges,brush,cmd.evenOdd,false)) return false;
       } else {
         solid: Brush = { .solid = cmd.rgba };
         if let .Some(masks) = cache {
           if (!(*masks).paint(pixels,list.width,list.height,edges,&solid,cmd.evenOdd,cmd.binary)) return false;
         } else if (cmd.binary) {
-          if (!paintEdgesWith(raster,pixels,list.width,list.height,edges,&solid,cmd.evenOdd,true)) return false;
-        } else if (!paintEdgesWith(raster,pixels,list.width,list.height,edges,&solid,cmd.evenOdd,false)) return false;
+          if (!paintEdgesWith(&mut scratch.raster,pixels,list.width,list.height,edges,&solid,cmd.evenOdd,true)) return false;
+        } else if (!paintEdgesWith(&mut scratch.raster,pixels,list.width,list.height,edges,&solid,cmd.evenOdd,false)) return false;
       }
     } else return false;
   }
@@ -249,6 +280,7 @@ impl DisplayList {
       } else {
         if (cmd.start > cmd.end || cmd.end > self.edges.len()) return .InvalidGeometry;
         if (cmd.op == .Pattern && cmd.paint >= self.patterns.len()) return .InvalidGeometry;
+        if (cmd.op == .Fill && !validImage(self,cmd.paint)) return .InvalidGeometry;
         if (cmd.op == .Gradient && (cmd.paint >= self.gradients.len() ||
             self.gradients.asSlice()[cmd.paint].count > 64)) return .InvalidGeometry;
       }
@@ -346,6 +378,22 @@ impl DisplayList {
     return self.add(cmd);
   }
 
+  // A device image painted through the coverage of edges.
+  pub fn fill(self: &mut Self, cmd: Command, edges: &[Edge], evenOdd: bool, opacity: u8, image: Vec<u32>) -> bool {
+    if (edges.len == 0 || opacity == 0) return true;
+    if (image.len() != self.width*self.height || edges.len > 16777216 || self.edges.len() > 16777216-edges.len) return false;
+    cmd.start = self.edges.len();
+    cmd.end = cmd.start+edges.len;
+    match self.edges.pushSlice(edges) { .Ok(_) => {}, .Err(_) => { return false; } };
+    cmd.op = .Fill;
+    cmd.paint = self.images.len();
+    cmd.evenOdd = evenOdd;
+    cmd.opacity = opacity;
+    if (!self.store(image)) return false;
+    self.lowering.images++;
+    return self.add(cmd);
+  }
+
   pub fn store(self: &mut Self, image: Vec<u32>) -> bool {
     if (image.len() == 0 || self.images.len() >= 67108864 / image.len()) return false;
     return match self.images.push(image) { .Ok(_) => true, .Err(_) => false };
@@ -358,6 +406,12 @@ impl DisplayList {
     if (cpu) self.lowering.fallbacks++;
     self.lowering.images++;
     return self.add(cmd);
+  }
+
+  // A range rendered on the CPU, drawn as one image.
+  pub fn fallback(self: &mut Self, cmd: Command, pixels: Vec<u32>, reason: Fallback) -> bool {
+    self.lowering.reasons[@cast<usize>(reason)]++;
+    return self.image(cmd,pixels,true);
   }
 
   // Embedded pictures are resolved once, in device space. A missing child
@@ -394,25 +448,38 @@ impl DisplayList {
   pub fn executeRange(self: &Self, start: usize, end: usize, pixels: &mut [u32]) -> bool {
     if (!validSurface(self) || start > end || end > self.commands.len() || pixels.len != self.width*self.height) return false;
     cache: Option<&mut CoverageCache> = .None;
-    raster := Raster.make(self.a,self.width,self.height);
-    return replay(self,start,end,pixels,0,&mut cache,&mut raster);
+    scratch := Scratch.make(self.a,self.width*self.height);
+    return replay(self,start,end,pixels,0,&mut cache,&mut scratch);
   }
 
   pub fn execute(self: &Self, pixels: &mut [u32]) -> bool {
+    scratch := Scratch.make(self.a,self.width*self.height);
+    return self.executeWith(pixels,&mut scratch);
+  }
+
+  // execute with the layer pool and rasterizer storage of scratch, which
+  // the caller can keep across frames. The pixels are the same.
+  pub fn executeWith(self: &Self, pixels: &mut [u32], scratch: &mut Scratch) -> bool {
     if (!validSurface(self) || pixels.len != self.width*self.height) return false;
     for (i: usize = 0; i < pixels.len; i++) pixels[i] = 0;
     cache: Option<&mut CoverageCache> = .None;
-    raster := Raster.make(self.a,self.width,self.height);
-    return replay(self,0,self.commands.len(),pixels,0,&mut cache,&mut raster);
+    scratch.fit(self.width*self.height);
+    return replay(self,0,self.commands.len(),pixels,0,&mut cache,scratch);
   }
 
   pub fn executeCached(self: &Self, pixels: &mut [u32], masks: &mut CoverageCache) -> bool {
+    scratch := Scratch.make(self.a,self.width*self.height);
+    return self.executeCachedWith(pixels,masks,&mut scratch);
+  }
+
+  // executeCached with scratch kept by the caller, as executeWith.
+  pub fn executeCachedWith(self: &Self, pixels: &mut [u32], masks: &mut CoverageCache, scratch: &mut Scratch) -> bool {
     if (!validSurface(self) || pixels.len != self.width*self.height) return false;
     for (i: usize = 0; i < pixels.len; i++) pixels[i] = 0;
     masks.begin();
     cache: Option<&mut CoverageCache> = .Some(masks);
-    raster := Raster.make(self.a,self.width,self.height);
-    ok := replay(self,0,self.commands.len(),pixels,0,&mut cache,&mut raster);
+    scratch.fit(self.width*self.height);
+    ok := replay(self,0,self.commands.len(),pixels,0,&mut cache,scratch);
     masks.finish();
     return ok;
   }
@@ -462,6 +529,7 @@ impl DisplayList {
       }
       if (cmd.op == .Push || cmd.ignoreHit) continue;
       if (cmd.op == .Pattern && cmd.paint >= self.patterns.len()) return .None;
+      if (cmd.op == .Fill && !validImage(self,cmd.paint)) return .None;
       if (cmd.op == .Image) {
         if (!validImage(self,cmd.paint)) return .None;
         if ((self.images.asSlice()[cmd.paint].asSlice()[pixel]&255) == 0) continue;

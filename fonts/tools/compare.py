@@ -47,9 +47,12 @@ def silk(src, work):
 def build(backend, work):
     output = work/backend
     output.mkdir()
+    # Silk's --release links with ThinLTO. Match it so that calls between
+    # modules, including the standard library, can be inlined.
+    lto = ['-flto=thin'] if backend == 'llvm' else []
     for target in TARGETS:
         subprocess.run([os.environ.get('VEL', 'vel'), 'build', '--target', target,
-                        f'--backend={backend}', '-O3'], cwd=HERE, check=True)
+                        f'--backend={backend}', '-O3', *lto], cwd=HERE, check=True)
         shutil.copy2(HERE/'.vel-cache/out'/target, output/target)
     return output
 
