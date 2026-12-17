@@ -48,28 +48,30 @@ digests in [vector/bench/silk.sha256](vector/bench/silk.sha256). The
 [vector package bench](vector/bench) uses the separate fused `vector`
 package. The [API bench](vector/api_bench) draws the same scenes through
 `graphics.VectorPath`, `graphics.Stroker`, `graphics.Rasterizer` and
-`graphics.fill`, the calls the upstream bench makes. Five of its six images
-equal Silk's bytes. The stroke scene differs because the stroker is not yet
-byte exact; the script reports that scene instead of failing.
+`graphics.fill`, the calls the upstream bench makes. All six images equal
+Silk's checksums on both Vel backends.
 
 ## Performance
 
 Median milliseconds per frame over 20 frames, median of five interleaved
-launches, all pinned to one logical CPU of an Intel Xeon at 2.30 GHz shared
-with other work. Silk is compiler 0.1.0-dev.119 with
-`--optimization speed --backend llvm`. Vel is release 687 at `-O3`.
+launches (`compare.py --api --runs 5`), all pinned to one logical CPU of an
+Intel Xeon at 2.30 GHz shared with other work, on December 17 2026 (load
+average about 0.1 to 0.5). Silk is compiler 0.1.0-dev.119 with
+`--optimization speed --backend llvm`. Vel is release 716-c6d82654c2d9 at
+`-O3`, from main 13190c2.
 
-| Scene | Silk LLVM | Vel LLVM, graphics API | Ratio | Vel direct, graphics API |
-|---|---:|---:|---:|---:|
-| fills | 3.575 | 3.657 | 1.02 | 6.361 |
-| strokes | 4.869 | 4.642 | 0.95 | 9.009 |
-| gradients | 2.341 | 1.928 | 0.82 | 2.772 |
-| polygon | 3.081 | 3.250 | 1.06 | 4.653 |
-| icons | 8.885 | 9.492 | 1.07 | 15.043 |
-| images | 4.053 | 3.464 | 0.85 | 5.399 |
+| Scene | Silk LLVM | Vel LLVM, graphics API | Ratio | Vel direct, graphics API | Ratio |
+|---|---:|---:|---:|---:|---:|
+| fills | 4.223 | 4.397 | 1.04 | 6.59 | 1.56 |
+| strokes | 5.737 | 6.265 | 1.09 | 8.58 | 1.50 |
+| gradients | 2.785 | 2.261 | 0.81 | 2.43 | 0.87 |
+| polygon | 3.613 | 3.653 | 1.01 | 5.06 | 1.40 |
+| icons | 10.466 | 11.088 | 1.06 | 14.34 | 1.37 |
+| images | 4.788 | 4.079 | 0.85 | 4.65 | 0.97 |
 
 Silk's direct backend takes 14 to 89 ms on the same scenes, so Vel direct is
-3 to 16 times faster than it.
+3 to 16 times faster than it. The host ran about 20 percent slower than in
+the previous measurement for both compilers; the ratios are what to compare.
 
 Splitting the icons scene (4,000 small circles and stars) showed most of the
 remaining gap is flattening: 1.17 ms in Vel against 0.91 ms in Silk per
@@ -82,17 +84,23 @@ from 6.2 ms.
 The [glyph bench](vector/glyph_bench) fills thousands of 4 to 40 px
 outlines, the shape of font rendering, with a Silk twin through
 `graphics-vector`. The host alternates between a fast and a 25 percent
-slower state per process, so these are the fastest frames over at least
-200 frames from interleaved launches pinned to one CPU, release 690.
+slower state per process, so these are the fastest frames from five
+interleaved launches pinned to one CPU, on December 17 2026 with release
+716-c6d82654c2d9 (main 13190c2). Silk direct is from the earlier run with
+release 690.
 
-| Scene | Silk LLVM | Vel LLVM | Vel direct | Silk direct |
-|---|---:|---:|---:|---:|
-| glyphs (2000, coverage) | 5.67 | 5.97 | 8.59 | 21.06 |
-| small (4000, coverage) | 6.22 | 6.45 | 9.67 | 21.22 |
-| painted (glyphs + solid) | 7.89 | 8.40 | 13.47 | 52.23 |
+| Scene | Silk LLVM | Vel LLVM | Ratio | Vel direct | Ratio | Silk direct |
+|---|---:|---:|---:|---:|---:|---:|
+| glyphs (2000, coverage) | 6.84 | 6.43 | 0.94 | 7.20 | 1.05 | 21.06 |
+| small (4000, coverage) | 6.24 | 6.57 | 1.05 | 8.08 | 1.29 | 21.22 |
+| painted (glyphs + solid) | 8.33 | 9.02 | 1.08 | 10.73 | 1.29 | 52.23 |
 
-Vel LLVM is within 4 to 6 percent of Silk LLVM and Vel direct is 2.2 to 3.9
-times faster than Silk direct. On the direct backend about half the time is
+Median frames were 7.30, 7.93 and 9.16 ms (glyphs), 8.02, 8.35 and 10.24 ms
+(small) and 10.2, 11.01 and 13.94 ms (painted) for Silk LLVM, Vel LLVM and
+Vel direct.
+
+Vel LLVM is level with Silk LLVM on glyphs and 5 to 8 percent behind on small
+and painted; Vel direct is 2.6 to 4.9 times faster than Silk direct. On the direct backend about half the time is
 `accumulate` and `resolve` in [strips.vel](strips.vel), spread evenly rather
 than in one loop. Variants that kept the coverage bytes identical measured
 as follows; none was kept.
