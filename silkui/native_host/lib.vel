@@ -11,10 +11,33 @@ import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.time { Instant }
 
 owned struct Presenter {
   window: u32, device: Device, surface: Handle, mark: usize,
   width: u32, height: u32, format: u32, configured: bool,
+  // The surface texture can be a copy source, so a frame copy reads the
+  // presented texture itself. Otherwise the copy goes through a texture
+  // of its own with the same bytes.
+  copySource: bool,
+}
+
+pub const ANY_WINDOW: u32 = 0xffffffff;
+
+// A frame read back from the GPU, as `BridgeWindows.takeCopy` returns it.
+// The rows are in `BridgeWindows.copyRows`, `stride` bytes apart, in the
+// surface's byte order: BGRA when `bgra`, otherwise RGBA.
+pub struct FrameCopy {
+  pub window: u32,
+  pub stride: usize,
+  pub width: usize,
+  pub height: usize,
+  pub bgra: bool,
+  // The surface texture itself was copied, not a texture of the same bytes.
+  pub surface: bool,
+  // Milliseconds from the upload to the bytes in copyRows, present
+  // included.
+  pub ms: f64,
 }
 
 pub owned struct BridgeWindows {
@@ -25,6 +48,15 @@ pub owned struct BridgeWindows {
   bytes: Vec<u8>,
   pub presented: u64,
   pub failures: u64,
+  // When the first window's WebGPU device was ready, in Instant
+  // nanoseconds, or 0 before that. Hosts report it as Silk's gpuMs.
+  pub gpuReadyAt: u64,
+  // Frame copies (see allowCopies and requestCopy).
+  copies: bool,
+  copyWindow: u32,
+  copied: Option<FrameCopy>,
+  rows: Vec<u8>,
+  pub copyFailures: u64,
 }
 
 fn open(a: AllocRef, dawn: str, p: &BridgePlatform, window: u32) -> Result<Presenter,GpuError> {
@@ -44,17 +76,27 @@ fn open(a: AllocRef, dawn: str, p: &BridgePlatform, window: u32) -> Result<Prese
   device := try request.finish();
   surface := match device.compatibleSurface() { .Some(h)=>h, .None=>{ return .Err(.Incompatible); } };
   mark := device.mark();
-  presenter: Presenter = { window, device, surface, mark, 0, 0, 0, false };
+  presenter: Presenter = { window, device, surface, mark, 0, 0, 0, false, false };
   return .Ok(presenter);
 }
 
 impl Presenter {
   // The surface takes queue writes, so a frame is one upload and present.
-  fn configure(self: &mut Self, width: u32, height: u32) -> Result<bool,GpuError> {
+  // With `copies` the surface is also a copy source where it allows that.
+  fn configure(self: &mut Self, width: u32, height: u32, copies: bool) -> Result<bool,GpuError> {
     format := try self.device.configureSurface(self.surface,width,height);
     empty: [1]u32 = {};
+    usage := sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_CopyDst;
+    self.copySource = false;
+    if (copies) {
+      caps := try self.device.surfaceCapabilities(self.surface);
+      if ((caps.usages & sys.WGPUTextureUsage_CopySrc) != 0) {
+        usage |= sys.WGPUTextureUsage_CopySrc;
+        self.copySource = true;
+      }
+    }
     options: SurfaceConfiguration = { .width=width, .height=height, .format=format,
-      .usage=sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_CopyDst,
+      .usage=usage,
       .alphaMode=sys.WGPUCompositeAlphaMode_Auto, .viewFormats=empty[..0] };
     try self.device.configureSurfaceWith(self.surface,options);
     self.width = width;
@@ -64,8 +106,12 @@ impl Presenter {
     return .Ok(true);
   }
 
-  fn show(self: &mut Self, width: u32, height: u32, bytes: &[u8]) -> Result<bool,GpuError> {
-    if (!self.configured || self.width != width || self.height != height) try self.configure(width,height);
+  // With `rows`, also copy the frame into a mappable buffer before it is
+  // presented and read it back into `rows` after. Returns the row stride
+  // of the copy, or 0 without one.
+  fn show(self: &mut Self, width: u32, height: u32, bytes: &[u8], copies: bool, rows: Option<&mut Vec<u8>>)
+      -> Result<u32,GpuError> {
+    if (!self.configured || self.width != width || self.height != height) try self.configure(width,height,copies);
     texture := match self.device.acquire(self.surface) {
       .Ok(t)=>t,
       .Err(e)=>{
@@ -74,9 +120,31 @@ impl Presenter {
       },
     };
     try self.device.writeTexture(texture,bytes);
+    pitch: u32 = 0;
+    staging := Handle.none();
+    if let .Some(_) = &rows {
+      // Only a requested copy pays for these: they go at the next reset.
+      source := texture;
+      if (!self.copySource) {
+        source = try self.device.texture(width,height,self.format,1,
+          sys.WGPUTextureUsage_CopySrc | sys.WGPUTextureUsage_CopyDst);
+        try self.device.writeTexture(source,bytes);
+      }
+      size := @cast<u64>((width*4 + 255) & 0xffffff00u32) * height;
+      staging = try self.device.buffer(size,sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_MapRead);
+      try self.device.begin();
+      pitch = try self.device.copyTexture(source,staging,0);
+      try self.device.submit();
+    }
     try self.device.present(self.surface);
+    if let .Some(out) = rows {
+      count := @cast<usize>(pitch) * height;
+      out.clear();
+      if let .Err(_) = out.pushRepeated(0,count) { self.device.resetTo(self.mark); return .Err(.Allocation); }
+      if let .Err(e) = self.device.readBuffer(staging,0,out.asMutSlice()[..count]) { self.device.resetTo(self.mark); return .Err(e); }
+    }
     self.device.resetTo(self.mark);
-    return .Ok(true);
+    return .Ok(pitch);
   }
 
   fn close(self: &mut Self) {
@@ -90,9 +158,34 @@ impl BridgeWindows {
   // Dawn runtime (build/gpu/libvel_dawn.so).
   pub fn start(a: AllocRef, dawn: str) -> Option<Self> {
     platform := match BridgePlatform.start(a) { .Ok(p)=>p, .Err(_)=>{ return .None; } };
-    w: BridgeWindows = { a, platform, dawn, Vec<Presenter>.new(a), Vec<u8>.new(a), 0, 0 };
+    w: BridgeWindows = { .a=a, .platform=platform, .dawn=dawn, .presenters=Vec<Presenter>.new(a), .bytes=Vec<u8>.new(a),
+      .copied=.None, .rows=Vec<u8>.new(a) };
     return .Some(w);
   }
+
+  // Let windows copy frames back from the GPU, as Silk's window host does
+  // for the inspector's liveFrames. Call it before the first frame: the
+  // surfaces of windows that open after it are also copy sources where
+  // the driver allows that. Frames are only copied when requested, so
+  // presentation costs the same as without it.
+  pub fn allowCopies(self: &mut Self) { self.copies = true; }
+
+  // Copy the next frame `window` presents back from the GPU, or the next
+  // frame of any window with ANY_WINDOW. After that frame, takeCopy
+  // returns its layout and copyRows its bytes.
+  pub fn requestCopy(self: &mut Self, window: u32) { self.copyWindow = window; }
+
+  pub fn copyRequested(self: &Self) -> bool { return self.copyWindow != 0; }
+
+  // The last finished copy, once. Its rows stay in copyRows until the
+  // next copy.
+  pub fn takeCopy(self: &mut Self) -> Option<FrameCopy> {
+    taken := self.copied;
+    self.copied = .None;
+    return taken;
+  }
+
+  pub fn copyRows(self: &Self) -> &[u8] { return self.rows.asSlice(); }
 
   pub fn backend(self: &Self) -> Backend { return self.platform.backend(); }
 
@@ -155,6 +248,7 @@ impl uiRootWindows.WindowSystem for BridgeWindows {
       };
       if let .Err(_) = self.presenters.push(presenter) { return false; }
       at = self.presenters.len()-1;
+      if (self.gpuReadyAt == 0) self.gpuReadyAt = Instant.now().ns;
     }
     if (self.bytes.len() < count*4) {
       self.bytes.clear();
@@ -175,14 +269,30 @@ impl uiRootWindows.WindowSystem for BridgeWindows {
     }
     // The format is known after the first configure; redo that frame's bytes.
     if (!self.presenters.asSlice()[at].configured) {
-      if let .Err(_) = self.presenters.asMutSlice()[at].configure(width,height) { self.failures++; return false; }
+      if let .Err(_) = self.presenters.asMutSlice()[at].configure(width,height,self.copies) { self.failures++; return false; }
       if (self.presenters.asSlice()[at].format == sys.WGPUTextureFormat_BGRA8Unorm && !bgra) {
         for (i: usize = 0; i < count; i++) { t := out[i*4]; out[i*4] = out[i*4+2]; out[i*4+2] = t; }
       }
     }
-    if let .Err(_) = self.presenters.asMutSlice()[at].show(width,height,out[..count*4]) {
-      self.failures++;
-      return false;
+    copy := self.copies && (self.copyWindow == window || self.copyWindow == ANY_WINDOW);
+    started := Instant.now().ns;
+    rows: Option<&mut Vec<u8>> = .None;
+    if (copy) rows = .Some(&mut self.rows);
+    pitch := match self.presenters.asMutSlice()[at].show(width,height,out[..count*4],self.copies,rows) {
+      .Ok(v)=>v,
+      .Err(_)=>{
+        self.failures++;
+        if (copy) { self.copyFailures++; self.copyWindow = 0; }
+        return false;
+      },
+    };
+    if (copy) {
+      self.copyWindow = 0;
+      kept := &self.presenters.asSlice()[at];
+      done: FrameCopy = { .window=window, .stride=@cast<usize>(pitch), .width=@cast<usize>(width), .height=@cast<usize>(height),
+        .bgra=kept.format == sys.WGPUTextureFormat_BGRA8Unorm, .surface=kept.copySource,
+        .ms=@cast<f64>(Instant.now().ns - started) / 1000000 };
+      self.copied = .Some(done);
     }
     self.presented++;
     return true;

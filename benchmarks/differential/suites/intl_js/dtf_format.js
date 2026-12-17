@@ -1,0 +1,1 @@
+bench(10000, function (n) { var f = new Intl.DateTimeFormat('en-US', {dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/New_York'}); for (var i = 0; i < n; i++) mix(f.format(1.7e12 + i * 3600000 * 7)); });
