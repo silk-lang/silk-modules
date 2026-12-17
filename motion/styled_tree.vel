@@ -20,7 +20,7 @@ import silkui.styled { Styled }
 import silkui.styled_text { Shaping }
 import silkui.runtime { Runtime }
 import silkui.text { TextSystem }
-import silkui.scene_paint { ScenePainter, ATLAS }
+import silkui.scene_paint { ScenePainter, ATLAS, IMAGES }
 import graphics.scene_cpu { drawScene, SceneTexture }
 import graphics as g { Scene, Bounds }
 import fonts.parse { Font, parse }
@@ -32,6 +32,9 @@ import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+
+pub const GLYPH_ATLAS: usize = ATLAS;
+pub const IMAGE_ATLAS: usize = IMAGES;
 
 // Whether pointer input may land on the node: pointer-events, visibility,
 // display and inertness up the ancestor chain, as silkui's hit test checks.
@@ -55,6 +58,7 @@ fn eligible(t: &Tree, id: u32) -> bool {
 fn failed<T>(r: Result<T,AllocError>) -> bool { return match r { .Ok(_) => false, .Err(_) => true }; }
 
 const NO_RULES: [0]KeyRule = {};
+const NO_FACES: [0]Font<'static> = {};
 
 owned struct Sheet { id: u32, bytes: ByteBuf }
 
@@ -88,6 +92,16 @@ pub owned struct StyledUiTree<'a> {
   painter: ScenePainter,
   scene: Scene,
   pub frames: u64,
+  // Image and icon loads waiting for settleImmediateStyleAndLoads, as (slot, resource) pairs.
+  loads: Vec<u32>,
+  pub settledLoads: u64,
+  // One text system shared by every root, so the glyphs shaped while
+  // framing are there when painting. Rebuilt when the fonts change.
+  faces: Vec<Font<'a>>,
+  system: TextSystem<'a>,
+  textStale: bool,
+  // Parsed faces shared from a FontRegistry base; added fonts follow them.
+  baseFaces: &'a [Font<'a>],
 }
 
 fn status(s: Status) -> str<'static> {
@@ -108,7 +122,18 @@ fn nodeKind(code: u32) -> NodeKind {
 impl<'a> StyledUiTree<'a> {
   pub fn make(a: AllocRef) -> Result<Self,AllocError> {
     t: Self = { a, Vec<Slot<'a>>.new(a), Vec<&'a mut [Node]>.new(a), Vec<ByteBuf>.new(a), Vec<u32>.new(a), ~0usize,
-      try ScenePainter.make(a), Scene.make(a), 0 };
+      try ScenePainter.make(a), Scene.make(a), 0, Vec<u32>.new(a), 0,
+      Vec<Font<'a>>.new(a), TextSystem.make(a, NO_FACES[..]), false, NO_FACES[..] };
+    return .Ok(t);
+  }
+
+  // A tree that starts from a FontRegistry's base database (baseRef). Fonts
+  // registered after the base locked arrive through addFont, as UiHost syncs
+  // them from fontSources()[baseFontCount()..].
+  pub fn makeWithBase(a: AllocRef, base: &'a [Font<'a>]) -> Result<Self,AllocError> {
+    t: Self = { a, Vec<Slot<'a>>.new(a), Vec<&'a mut [Node]>.new(a), Vec<ByteBuf>.new(a), Vec<u32>.new(a), ~0usize,
+      try ScenePainter.make(a), Scene.make(a), 0, Vec<u32>.new(a), 0,
+      Vec<Font<'a>>.new(a), TextSystem.make(a, base), false, base };
     return .Ok(t);
   }
 
@@ -196,7 +221,21 @@ impl<'a> StyledUiTree<'a> {
     return .Ok(@cast<str<'a>>(buf.asStr()));
   }
 
+  // Loads name a global resource, not a node.
+  fn queueLoad(self: &mut Self, resource: u32) -> Result<str,AllocError> {
+    if (self.current >= self.slots.len()) return .Ok("no surface selected for UI batch");
+    try self.loads.push(@cast<u32>(self.current));
+    try self.loads.push(resource);
+    self.slots.asMutSlice()[self.current].revision++;
+    return .Ok("");
+  }
+
   fn one(self: &mut Self, batch: &Batch, change: Change) -> Result<str,AllocError> {
+    match change {
+      .LoadImage(id, _) => { return self.queueLoad(id); },
+      .LoadIcon(id, _) => { return self.queueLoad(id); },
+      _ => {},
+    }
     a := self.a;
     s := match self.slot() { .Some(v) => v, .None => { return .Ok("no surface selected for UI batch"); } };
     t := &mut s.tree;
@@ -281,21 +320,59 @@ impl<'a> StyledUiTree<'a> {
   // `width` per row), which the caller has cleared. A closed or unknown
   // root leaves the pixels as they are.
   pub fn rasterizeRoot(self: &mut Self, root: u32, width: usize, pixels: &mut [u32]) -> Result<bool,AllocError> {
-    at := self.find(root);
-    if (at == ~0usize) return .Ok(true);
-    faces := Vec<Font>.new(self.a);
-    f := self.fonts.asSlice();
-    for (i: usize = 0; i < f.len; i++) match parse(f[i].asStr(), 0) { .Some(v) => { try faces.push(v); }, .None => {} }
-    system := TextSystem.make(self.a, faces.asSlice());
-    s := &mut self.slots.asMutSlice()[at];
-    if (!s.open) return .Ok(true);
-    self.scene.clear();
-    if (!try self.painter.paint(&mut self.scene, &s.tree, &s.styled, &s.shaping, &system, Bounds.rect(0, 0, s.width, s.height)))
-      return .Ok(false);
+    if (!(try self.paintRoot(root))) return .Ok(self.find(root) == ~0usize || !self.slots.asSlice()[self.find(root)].open);
     p := &self.painter;
     textures: [1]SceneTexture = { { 0, ATLAS, p.atlas.asSlice()[..p.used * ATLAS] } };
     return drawScene(self.a, &self.scene, width, pixels, textures[..]);
   }
+}
+
+impl<'a> StyledUiTree<'a> {
+  // Paints a framed root into the retained scene, with its glyph masks in
+  // the painter's atlas (texture 0) and images in its image atlas (texture
+  // 1). Returns false for an unknown or closed root, or when painting could
+  // not place every glyph. A GPU host then draws `scene()` with a UiRenderer
+  // whose atlas mirrors `painter()`.
+  pub fn paintRoot(self: &mut Self, root: u32) -> Result<bool,AllocError> {
+    at := self.find(root);
+    if (at == ~0usize) return .Ok(false);
+    if (self.textStale) return .Ok(false);
+    s := &mut self.slots.asMutSlice()[at];
+    if (!s.open || !s.framed) return .Ok(false);
+    self.scene.clear();
+    return self.painter.paint(&mut self.scene, &s.tree, &s.styled, &s.shaping, &self.system, Bounds.rect(0, 0, s.width, s.height));
+  }
+
+  // Parses the fonts again and starts a new text system. Paragraphs shaped
+  // by the old one name its glyph runs, so every root shapes from scratch.
+  fn rebuildText(self: &mut Self) -> Result<bool,AllocError> {
+    faces := Vec<Font<'a>>.new(self.a);
+    for (i: usize = 0; i < self.baseFaces.len; i++) try faces.push(self.baseFaces[i]);
+    f := self.fonts.asSlice();
+    // Font bytes stay where they are: the buffers are only ever appended.
+    for (i: usize = 0; i < f.len; i++) match parse(@cast<str<'a>>(f[i].asStr()), 0) { .Some(v) => { try faces.push(v); }, .None => {} }
+    // The faces move into self below; their heap storage does not move, and
+    // the system is replaced before the faces are next rebuilt.
+    raw := @cast<*const Font<'a>>(faces.asSlice().ptr);
+    view: &'a [Font<'a>] = { .ptr = raw, .len = faces.len() };
+    system := TextSystem.make(self.a, view);
+    self.system = system;
+    self.faces = faces;
+    sl := self.slots.asMutSlice();
+    for (i: usize = 0; i < sl.len; i++) { sl[i].shaping = Shaping.make(self.a); sl[i].framed = false; }
+    self.textStale = false;
+    return .Ok(true);
+  }
+
+  // The scene of the last paintRoot.
+  pub fn scene(self: &Self) -> &Scene { return &self.scene; }
+  // The painter's glyph atlas (GLYPH_ATLAS square, coverage in the low byte)
+  // and the rows of it in use; its image atlas (IMAGE_ATLAS square,
+  // premultiplied 0xRRGGBBAA) and the rows of that in use.
+  pub fn glyphAtlas(self: &Self) -> &[u32] { return self.painter.atlas.asSlice(); }
+  pub fn glyphRows(self: &Self) -> usize { return self.painter.used; }
+  pub fn imageAtlas(self: &Self) -> &[u32] { return self.painter.images.asSlice(); }
+  pub fn imageRows(self: &Self) -> usize { return self.painter.imageRows; }
 }
 
 impl<'a> UiHostTree for StyledUiTree<'a> {
@@ -358,14 +435,11 @@ impl<'a> UiHostTree for StyledUiTree<'a> {
   fn frameRoot(self: &mut Self, root: u32, width: f32, height: f32, scale: f32, timeSec: f64) -> bool {
     at := self.find(root);
     if (at == ~0usize) return false;
-    faces := Vec<Font>.new(self.a);
-    f := self.fonts.asSlice();
-    for (i: usize = 0; i < f.len; i++) match parse(f[i].asStr(), 0) { .Some(v) => { if (failed(faces.push(v))) return false; }, .None => {} }
-    system := TextSystem.make(self.a, faces.asSlice());
+    if (self.textStale && failed(self.rebuildText())) return false;
     self.current = at;
     s := &mut self.slots.asMutSlice()[at];
     if (!s.open) return false;
-    ok := match s.shaping.frame(&mut s.styled, &mut system, &mut s.tree, &mut s.runtime, s.scratch.asMutSlice(),
+    ok := match s.shaping.frame(&mut s.styled, &mut self.system, &mut s.tree, &mut s.runtime, s.scratch.asMutSlice(),
       width, height, NONE, timeSec) { .Ok(v) => v, .Err(_) => false };
     if (!ok) return false;
     if (s.width != width || s.height != height) s.revision++;
@@ -431,10 +505,26 @@ impl<'a> UiHostTree for StyledUiTree<'a> {
     return f == NONE ? .None : .Some(f);
   }
 
+  // Style sheets apply as they arrive here, so only loads remain: an image
+  // or icon source settles as unavailable, as upstream does without a
+  // resource loader, and its root is marked changed.
+  fn settleImmediateStyleAndLoads(self: &mut Self) -> Result<bool,AllocError> {
+    l := self.loads.asSlice();
+    if (l.len == 0) return .Ok(false);
+    for (i: usize = 0; i + 1 < l.len; i += 2) {
+      at := @cast<usize>(l[i]);
+      if (at < self.slots.len()) self.slots.asMutSlice()[at].revision++;
+      self.settledLoads++;
+    }
+    self.loads.clear();
+    return .Ok(true);
+  }
+
   fn addFont(self: &mut Self, bytes: str) -> bool {
     if (failed(ByteBuf.fromStr(self.a, bytes))) return false;
     buf := match ByteBuf.fromStr(self.a, bytes) { .Ok(v) => v, .Err(_) => { return false; } };
     if (failed(self.fonts.push(buf))) return false;
+    self.textStale = true;
     s := self.slots.asMutSlice();
     for (i: usize = 0; i < s.len; i++) { s[i].framed = false; s[i].revision++; }
     return true;
