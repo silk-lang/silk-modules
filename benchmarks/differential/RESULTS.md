@@ -38,7 +38,7 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | [UI chat scene](#ui-chat-scene) | 5 | 4 | 0 | 1 | 1.61× | 0 | 2026-12-16 at 209abd5 |
 | [UI from JavaScript](#ui-from-javascript) | 0 | 0 | 0 | 0 | n/a | 4 | 2026-12-16 at 209abd5 |
 | [UI web benchmark entry (native profile)](#ui-web-benchmark-entry-native-profile) | 1 | 1 | 0 | 0 | 0.02× | 0 | 2026-12-16 at 209abd5 |
-| [Silk UI xbench scenes](#silk-ui-xbench-scenes) | 12 | 9 | 0 | 3 | 4.50× | 0 | 2026-12-17 at 5919917 |
+| [Silk UI xbench scenes](#silk-ui-xbench-scenes) | 24 | 19 | 0 | 5 | 4.53× | 0 | 2026-12-17 at 381f66d |
 
 ## Image codecs
 
@@ -745,21 +745,33 @@ Run with `python3 benchmarks/differential/run.py ui_web`. Measured 2026-12-16 on
 
 ## Silk UI xbench scenes
 
-The windowless scenes of Silk's `silk-ui/xbench` (feed, wall, stream, churn; SCENES.md there), run by `silk-direct` and by its Vel port [vel-direct](../../silkui/xbench/). Both build every node themselves from the same corpus and stylesheet and run frames back to back on a fake 1/120 s clock. A small driver stamps the apps' `XB` lines; the value is wall milliseconds per frame of each driver. Node counts and frame counts must match. vel-direct differs from silk-direct in ways its README lists (it cascades styles in the app, rasterizes glyphs at scale 1 and runs on one thread). The Silk build needs Dawn: set SILK_ARCHIVE_MIRROR if Silk cannot download it.
+The windowless scenes of Silk's `silk-ui/xbench` (feed, wall, stream, churn; SCENES.md there), run by `silk-direct` and by its Vel port [vel-direct](../../silkui/xbench/). Both build every node themselves from the same corpus and stylesheet and run frames back to back on a fake 1/120 s clock. The `loom` cases run `silk-loom` against vel-loom: the same scenes as a Loom program (model, update, a view with lazy keyed regions) on each side's engine. A small driver stamps the apps' `XB` lines; the value is wall milliseconds per frame of each driver. Node counts and frame counts must match. vel-direct differs from silk-direct in ways its README lists (it cascades styles in the app, rasterizes glyphs at scale 1 and runs on one thread). The Silk build needs Dawn: set SILK_ARCHIVE_MIRROR if Silk cannot download it.
 
-Run with `python3 benchmarks/differential/run.py xbench`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 1. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 5919917.
+Run with `python3 benchmarks/differential/run.py xbench`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 381f66d.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| xbench feed: first paint | first paint ms | 1,284 ms | 735.1 ms | 460.7 ms | 0.58× (0.54 to 0.59) | 0.36× (0.34 to 0.37) | 365.7, 267.7, 267.2 MiB | faster |
-| xbench feed: scroll | scroll ms | 1.240 ms/frame | 2.259 ms/frame | 1.658 ms/frame | 1.73× (1.71 to 1.86) | 1.46× (1.27 to 1.49) | 365.7, 267.7, 267.2 MiB | slower |
-| xbench feed: sweep | sweep ms | 37.35 ms/frame | 4.165 ms/frame | 2.392 ms/frame | 0.11× (0.11 to 0.11) | 0.06× (0.06 to 0.07) | 365.7, 267.7, 267.2 MiB | faster |
-| xbench wall: first paint | first paint ms | 82.51 ms | 44.20 ms | 33.06 ms | 0.54× (0.51 to 0.55) | 0.40× (0.37 to 0.46) | 78.0, 28.7, 28.1 MiB | faster |
-| xbench wall: update | update ms | 10.37 ms/frame | 18.46 ms/frame | 6.768 ms/frame | 1.74× (1.74 to 1.85) | 0.64× (0.63 to 0.71) | 78.0, 28.7, 28.1 MiB | faster |
-| xbench wall: pan | pan ms | 0.011 ms/frame | 0.016 ms/frame | 0.015 ms/frame | 1.29× (1.07 to 1.35) | 1.28× (1.03 to 1.30) | 78.0, 28.7, 28.1 MiB | slower |
-| xbench stream: first paint | first paint ms | 486.7 ms | 219.0 ms | 156.4 ms | 0.38× (0.38 to 0.46) | 0.32× (0.30 to 0.34) | 164.7, 112.0, 111.5 MiB | faster |
-| xbench stream: stream | stream ms | 14.15 ms/frame | 14.65 ms/frame | 9.205 ms/frame | 1.04× (0.97 to 1.14) | 0.64× (0.62 to 0.65) | 164.7, 112.0, 111.5 MiB | faster |
-| xbench churn: first paint | first paint ms | 12.93 ms | 58.41 ms | 61.46 ms | 4.52× (4.02 to 4.90) | 4.50× (4.23 to 4.76) | 360.0, 423.8, 423.3 MiB | slower |
-| xbench churn: grow-1 | grow-1 ms | 354.8 ms/frame | 65.84 ms/frame | 45.89 ms/frame | 0.17× (0.16 to 0.18) | 0.13× (0.12 to 0.13) | 360.0, 423.8, 423.3 MiB | faster |
-| xbench churn: grow-2 | grow-2 ms | 349.6 ms/frame | 59.39 ms/frame | 57.27 ms/frame | 0.17× (0.17 to 0.20) | 0.16× (0.15 to 0.17) | 360.0, 423.8, 423.3 MiB | faster |
-| xbench churn: grow-3 | grow-3 ms | 358.1 ms/frame | 66.09 ms/frame | 48.16 ms/frame | 0.19× (0.18 to 0.20) | 0.13× (0.13 to 0.15) | 360.0, 423.8, 423.3 MiB | faster |
+| xbench feed: first paint | first paint ms | 1,435 ms | 530.5 ms | 550.0 ms | 0.37× (0.34 to 0.41) | 0.39× (0.39 to 0.42) | 368.0, 269.1, 268.4 MiB | faster |
+| xbench feed: scroll | scroll ms | 1.093 ms/frame | 1.623 ms/frame | 1.922 ms/frame | 1.45× (1.33 to 1.68) | 1.75× (1.74 to 1.77) | 368.0, 269.1, 268.4 MiB | slower |
+| xbench feed: sweep | sweep ms | 39.58 ms/frame | 3.767 ms/frame | 3.003 ms/frame | 0.10× (0.09 to 0.10) | 0.08× (0.08 to 0.08) | 368.0, 269.1, 268.4 MiB | faster |
+| xbench wall: first paint | first paint ms | 85.00 ms | 40.60 ms | 33.13 ms | 0.49× (0.41 to 0.56) | 0.39× (0.33 to 0.40) | 77.4, 29.0, 28.3 MiB | faster |
+| xbench wall: update | update ms | 12.64 ms/frame | 13.58 ms/frame | 8.232 ms/frame | 1.11× (1.04 to 1.20) | 0.64× (0.63 to 0.71) | 77.4, 29.0, 28.3 MiB | faster |
+| xbench wall: pan | pan ms | 0.011 ms/frame | 0.016 ms/frame | 0.016 ms/frame | 1.33× (1.28 to 1.38) | 1.39× (1.36 to 1.40) | 77.4, 29.0, 28.3 MiB | slower |
+| xbench stream: first paint | first paint ms | 590.5 ms | 242.5 ms | 161.4 ms | 0.43× (0.39 to 0.46) | 0.26× (0.25 to 0.31) | 160.9, 112.8, 111.7 MiB | faster |
+| xbench stream: stream | stream ms | 14.15 ms/frame | 14.07 ms/frame | 9.956 ms/frame | 0.99× (0.93 to 1.01) | 0.70× (0.61 to 0.73) | 160.9, 112.8, 111.7 MiB | faster |
+| xbench churn: first paint | first paint ms | 13.02 ms | 65.01 ms | 57.73 ms | 5.10× (4.95 to 5.28) | 4.53× (4.30 to 4.70) | 357.3, 284.1, 283.1 MiB | slower |
+| xbench churn: grow-1 | grow-1 ms | 340.6 ms/frame | 65.68 ms/frame | 42.26 ms/frame | 0.18× (0.18 to 0.20) | 0.13× (0.13 to 0.13) | 357.3, 284.1, 283.1 MiB | faster |
+| xbench churn: grow-2 | grow-2 ms | 359.1 ms/frame | 53.33 ms/frame | 41.29 ms/frame | 0.16× (0.15 to 0.20) | 0.10× (0.10 to 0.12) | 357.3, 284.1, 283.1 MiB | faster |
+| xbench churn: grow-3 | grow-3 ms | 344.5 ms/frame | 55.29 ms/frame | 40.98 ms/frame | 0.17× (0.16 to 0.17) | 0.12× (0.12 to 0.13) | 357.3, 284.1, 283.1 MiB | faster |
+| xbench loom feed: first paint | first paint ms | 1,350 ms | 723.7 ms | 587.7 ms | 0.59× (0.50 to 0.60) | 0.42× (0.38 to 0.45) | 386.9, 345.9, 345.1 MiB | faster |
+| xbench loom feed: scroll | scroll ms | 9.209 ms/frame | 12.30 ms/frame | 6.354 ms/frame | 1.34× (1.10 to 1.41) | 0.66× (0.62 to 0.68) | 386.9, 345.9, 345.1 MiB | faster |
+| xbench loom feed: sweep | sweep ms | 50.76 ms/frame | 14.13 ms/frame | 9.139 ms/frame | 0.27× (0.27 to 0.28) | 0.18× (0.17 to 0.19) | 386.9, 345.9, 345.1 MiB | faster |
+| xbench loom wall: first paint | first paint ms | 91.86 ms | 51.32 ms | 40.13 ms | 0.57× (0.50 to 0.65) | 0.44× (0.38 to 0.51) | 78.6, 32.8, 32.4 MiB | faster |
+| xbench loom wall: update | update ms | 11.65 ms/frame | 14.05 ms/frame | 7.731 ms/frame | 1.21× (1.14 to 1.25) | 0.66× (0.57 to 0.69) | 78.6, 32.8, 32.4 MiB | faster |
+| xbench loom wall: pan | pan ms | 0.242 ms/frame | 0.392 ms/frame | 0.386 ms/frame | 1.80× (1.67 to 2.03) | 1.76× (1.60 to 1.76) | 78.6, 32.8, 32.4 MiB | slower |
+| xbench loom stream: first paint | first paint ms | 632.1 ms | 264.6 ms | 191.2 ms | 0.42× (0.38 to 0.44) | 0.30× (0.28 to 0.34) | 173.0, 137.2, 136.8 MiB | faster |
+| xbench loom stream: stream | stream ms | 18.55 ms/frame | 21.88 ms/frame | 19.43 ms/frame | 1.18× (1.08 to 1.18) | 0.88× (0.87 to 0.96) | 173.0, 137.2, 136.8 MiB | faster |
+| xbench loom churn: first paint | first paint ms | 18.79 ms | 67.34 ms | 70.47 ms | 3.61× (3.60 to 3.74) | 3.52× (3.51 to 3.63) | 379.8, 366.4, 365.8 MiB | slower |
+| xbench loom churn: grow-1 | grow-1 ms | 381.2 ms/frame | 95.46 ms/frame | 82.38 ms/frame | 0.25× (0.23 to 0.26) | 0.22× (0.21 to 0.23) | 379.8, 366.4, 365.8 MiB | faster |
+| xbench loom churn: grow-2 | grow-2 ms | 394.0 ms/frame | 82.14 ms/frame | 75.55 ms/frame | 0.21× (0.21 to 0.23) | 0.19× (0.19 to 0.19) | 379.8, 366.4, 365.8 MiB | faster |
+| xbench loom churn: grow-3 | grow-3 ms | 362.2 ms/frame | 83.62 ms/frame | 85.52 ms/frame | 0.22× (0.22 to 0.23) | 0.23× (0.22 to 0.24) | 379.8, 366.4, 365.8 MiB | faster |
