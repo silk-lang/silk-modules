@@ -6,6 +6,7 @@ import { PlainTime as PlainTimeClass } from './plaintime.mjs';
 import { PlainDateTime as PlainDateTimeClass } from './plaindatetime.mjs';
 import { PlainYearMonth as PlainYearMonthClass } from './plainyearmonth.mjs';
 import { PlainMonthDay as PlainMonthDayClass } from './plainmonthday.mjs';
+import { ZonedDateTime as ZonedDateTimeClass } from './zoneddatetime.mjs';
 export { Instant } from './instant.mjs';
 export { PlainDate } from './plaindate.mjs';
 export { PlainDateTime } from './plaindatetime.mjs';
@@ -30,3 +31,5 @@ installNative(PlainMonthDayClass.prototype, { toPlainDate: 507 }, PlainDateClass
 installNative(PlainDateClass.prototype, { toPlainDateTime: 124 }, PlainDateTimeClass.prototype);
 installNative(PlainDateClass.prototype, { toPlainYearMonth: 125 }, PlainYearMonthClass.prototype);
 installNative(PlainDateClass.prototype, { toPlainMonthDay: 126 }, PlainMonthDayClass.prototype);
+installNative(PlainDateClass.prototype, { toZonedDateTime: 127 }, ZonedDateTimeClass.prototype);
+import './exactnative.mjs';

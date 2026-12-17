@@ -143,6 +143,21 @@ every class exists, with that type's prototype as capture 1.
 - Arguments: Temporal objects, plain ISO strings without offset, `Z`, time
   zone or annotations, and property bags that `temporalCleanRead` accepts.
   ISO calendar only. Everything else falls back to the polyfill.
+- Instant, ZonedDateTime and Now (ids 600-899): installed in
+  `polyfill/exactnative.mjs`, handled by `temporalInstant`, `temporalZonedDateTime`
+  and `temporalNow`. Pure helpers (exact time, rounding, units, zone lookup,
+  disambiguation, offset parsing and formatting, ISO week) live in
+  `silkjs/temporal_zoned.vel` (imported as `tz`). The Instant and ZonedDateTime
+  constructors call `temporalSlots('instant' | 'zoned', ...)` (hook ops of the same
+  name in `temporalNative`) to fill slots natively. Covered: getters, toString with
+  options, add/subtract, round, equals, with, until/since in time units,
+  getTimeZoneTransition, toInstant/toPlain*, from/compare, startOfDay, hoursInDay,
+  Now.*, and PlainDate.prototype.toZonedDateTime (127, installed at the end of
+  temporal.mjs). ZonedDateTime until/since with date units still use the polyfill.
+  `time_zone.vel` caches decoded transition tables per zone (binary search).
+  A handler that read an option or duration bag and then declines must hand the
+  polyfill the already-read record (`temporalDeclineDuration`), or Test262
+  order-of-operations tests see the bag read twice.
 
 ## Checks
 
