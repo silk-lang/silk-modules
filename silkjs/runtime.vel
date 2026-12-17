@@ -350,6 +350,15 @@ pub owned struct VM {
   pub jitState: *u64,
   pub jitStateWords: usize,
   pub jitEnv: *u8,
+  // The call blocks of compiled runs (silkjs_jit engine_facts CALL_*): jitBlockWords words
+  // from jitBlocks, used as a stack from jitBlockTop; a function's need is its third word in
+  // jitEntries.
+  pub jitBlocks: *u64,
+  pub jitBlockWords: usize,
+  pub jitBlockTop: usize,
+  // Whether the compiled function running now names callees in "is not a function" errors
+  // (its img.NAMED flag), for jitInvoke.
+  pub jitNamed: bool,
   // Per string id: which built-in name lists the text is in (KEY_* bits, 0 = not yet
   // computed). Cleared when the string table sweeps (ids are reused after a sweep).
   keyClasses: Vec<u8>,
@@ -469,6 +478,7 @@ fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
 fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError>;
 fn inheritClass(vm: &mut VM,ctor: Value,parent: Value) -> Result<Value,AllocError>;
 fn nameMethod(vm: &mut VM,fnValue: Value,key: Value,getter: bool,setter: bool) -> Result<bool,AllocError>;
+fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value) -> Result<Value, AllocError>;
 // Array descriptor flags and object kinds use separate tag spaces.
 const LOCKED_ARRAY: u8 = 128;
 const ARGUMENTS_KIND: u8 = 245;
@@ -7781,7 +7791,7 @@ fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   return result;
 }
 
-pub const JIT_WORDS: usize = 2;
+pub const JIT_WORDS: usize = 3;
 // More deoptimizations than this send a function back to the interpreter.
 const JIT_DEOPT_LIMIT: u64 = 16;
 
@@ -7797,6 +7807,11 @@ fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Val
   }
   if (word <= 1 || argc < @cast<usize>(f.params) || vm.steps >= vm.limit)
     return leanFrame(vm,f,parent,receiver,args,argc,callee,nullptr);
+  need := unsafe { @cast<usize>(*(vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 2)) };
+  if (vm.jitBlockTop + need > vm.jitBlockWords) return leanFrame(vm,f,parent,receiver,args,argc,callee,nullptr);
+  block := unsafe { vm.jitBlocks + vm.jitBlockTop };
+  if (need != 0) unsafe { *block = 0; }
+  vm.jitBlockTop += need;
   budget := vm.limit - vm.steps;
   counter: i32 = budget > 1073741824 ? 1073741824 : @cast<i32>(budget);
   start := counter;
@@ -7804,15 +7819,178 @@ fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Val
   state := vm.jitState;
   code := unsafe { @cast<*fn(*const Value, *u64, *i32, *i32, *u8, *u8) -> u32>(@cast<usize>(word)) };
   cells := unsafe { vm.stack.asSlice().ptr + args };
-  exit := code(cells, state, &mut counter, &mut stress, vm.jitEnv, nullptr);
+  // The frame block the code and the helpers read (silkjs_jit jit_helpers FRAME_*): word 0
+  // points at the receiver, word 1 is the enclosing activation (jitLoad, jitStore).
+  thisValue := receiver;
+  frameBlock: [9]u64 = {};
+  frameBlock[0] = @cast<u64>(@cast<usize>(@cast<*u8>(&mut thisValue)));
+  frameBlock[1] = @cast<u64>(parent);
+  frameBlock[6] = @cast<u64>(@cast<usize>(@cast<*u8>(block)));
+  named := vm.jitNamed;
+  vm.jitNamed = (f.flags & img.NAMED) != 0;
+  // What leanFrame sets for the callee (execute()), which the helpers' reads, stores, calls
+  // and stack traces see.
+  vm.callNames[vm.depth-1] = f.name;
+  vm.sites[vm.depth]={f.start,f.moduleId,0,true,(f.flags&ast.STRICT)!=0,
+    vm.newTarget.tag==.Function && vm.newTarget.id==callee.id,callee.id+1,receiver};
+  oldStrict := vm.strict;
+  vm.strict = (f.flags & ast.STRICT) != 0;
+  previousScope:=vm.scriptScope;
+  if(f.moduleId==NO_NODE){
+    realm:=vm.objects.asSlice()[callee.id].identity&REALM_MASK;
+    if(realm!=0)vm.scriptScope=item(.Object,realm-1);
+  }
+  exit := code(cells, state, &mut counter, &mut stress, vm.jitEnv, @cast<*u8>(&mut frameBlock));
+  vm.scriptScope=previousScope;
+  vm.strict = oldStrict;
+  vm.jitNamed = named;
+  vm.jitBlockTop -= need;
   vm.steps += @cast<u64>(start - counter);
   if (exit == 0) return .Ok(unsafe { *@cast<*const Value>(state) });
+  // A helper that ran script which threw (or hit a limit) left with the fault pending: the
+  // code has no handlers (the translator refuses them), so the call ends here.
+  if (vm.fault != .None) return .Ok(undefined());
   deopts := unsafe { vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 1 };
   unsafe {
     *deopts = *deopts + 1;
     if (*deopts > JIT_DEOPT_LIMIT) *(deopts - 1) = 1;
   }
   return leanFrame(vm,f,parent,receiver,args,argc,callee,state);
+}
+
+/// For the JIT's helpers: the Call at pc with callee, receiver and argc arguments (cells),
+/// as the tier makes it. A throw leaves vm.fault set.
+pub fn jitInvoke(vm: &mut VM, pc: u32, callee: Value, receiver: Value, cells: *const Value, argc: usize) -> Result<Value, AllocError> {
+  inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
+  vm.offset = inst.source;
+  if (inst.op != Op.Call && inst.op != Op.Construct) return jitStep(vm, inst, callee, receiver);
+  if (vm.jitNamed && callee.tag != .Function && callee.tag != .Native && inst.y < inst.source) {
+    source := vm.images.asSlice()[0].text(vm.program.strings.imageBytes());
+    msg := try ByteBuf.fromStr(vm.a,source[inst.y..inst.source]);
+    try msg.pushStr(" is not a function");
+    detail := try vm.string(msg.asStr());
+    vm.message = detail;
+  }
+  base := vm.stack.len();
+  for (i: usize = 0; i < argc; i++) try vm.stack.push(unsafe { *(cells + i) });
+  out := Value {};
+  if (inst.op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,@cast<u32>(argc),callee,false);
+  else out = try leanCall(vm, callee, receiver, base, argc);
+  vm.stack.truncate(base);
+  return .Ok(out);
+}
+
+// The literal and store instructions compiled code makes through CALL_FAST (a and b are
+// the operands, top last), as the tier's arms do them. Returns the value the tier pushes.
+fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value) -> Result<Value, AllocError> {
+  op := inst.op;
+  if (op == Op.Object || op == Op.Array) {
+    out := try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
+    if (inst.x != 0) {
+      if (op == Op.Object) try vm.objects.asMutSlice()[out.id].fields.reserveExact(inst.x);
+      else try vm.listMut(out.id).reserveExact(inst.x);
+    }
+    return .Ok(out);
+  }
+  if (op == Op.Append) { try vm.add(a, b); return .Ok(undefined()); }
+  // Define and Set with a constant key and the value on the stack (the translator refuses
+  // super, implicit-receiver and prototype-literal forms).
+  mode := @cast<i32>(inst.mode);
+  key := item(.String,inst.x-1);
+  obj := a;
+  out := b;
+  if (op == Op.Define && (mode & NAME_VALUE) != 0) {
+    mode &= ~NAME_VALUE;
+    if (out.tag == .Function) {
+      fid := vm.objects.asSlice()[out.id].function;
+      getter := (mode & @cast<i32>(ast.GETTER)) != 0;
+      setter := (mode & @cast<i32>(ast.SETTER)) != 0;
+      if (fid != NO_NODE && (vm.program.functions()[fid].name == NO_NODE || getter || setter)) {
+        key = try toPropertyKey(vm,key);
+        if (vm.fault == .None) try nameMethod(vm,out,key,getter,setter);
+        if (vm.fault != .None) return .Ok(undefined());
+      }
+    }
+  }
+  if (op == Op.Define && mode == 0 && obj.tag == .Object) mode = 16384;
+  try assign(vm, obj, key, out, op == Op.Define ? mode : 0);
+  return .Ok(out);
+}
+
+/// For the JIT's helpers: the property read of the Get or Method instruction at pc on obj
+/// with key, as the tier does it (getters run; a throw leaves vm.fault set).
+pub fn jitRead(vm: &mut VM, pc: u32, obj: Value, key: Value) -> Result<Value, AllocError> {
+  inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
+  vm.offset = inst.source;
+  // A LoadField's mode is a scope depth, not read flags.
+  optional := inst.op != Op.LoadField && (@cast<i32>(inst.mode) & @cast<i32>(ast.OPTIONAL)) != 0;
+  return read(vm, obj, key, optional);
+}
+
+// The local index the Load or Store at pc names in the activation enclosing a compiled call
+// (y >= 1 levels out from parent), or NO_NODE when it is out of range.
+fn jitSlot(vm: &VM, parent: usize, pc: u32) -> usize {
+  inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
+  cursor := parent;
+  depth := inst.y;
+  if (depth == 0) return NO_NODE;
+  depth--;
+  while (depth != 0) { cursor = vm.frames.asSlice()[cursor].parent; depth--; }
+  env := &vm.frames.asSlice()[cursor];
+  slot := inst.x & 0x3fffffffu32;
+  idx := env.shadow == 0 ? env.base + slot : location(vm, env, slot);
+  return idx < vm.locals.len() ? idx : NO_NODE;
+}
+
+/// For the JIT's helpers: the Load at pc of an enclosing function's variable, into out.
+/// False (nothing changed) where the interpreter must run it: a binding cell, a read before
+/// initialization that throws, a bad index.
+pub fn jitLoad(vm: &mut VM, parent: usize, pc: u32, out: &mut Value) -> Result<bool, AllocError> {
+  inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
+  if (inst.op == Op.Global) {
+    // A plain global read (y 0; mode 1 is typeof's probe). A fault is left in vm.fault
+    // with the interpreter's message; the caller sees it and the code leaves.
+    if (inst.y != 0) return .Ok(false);
+    key := item(.String,inst.x);
+    v := try globalLoad(vm,key,inst.mode == 1);
+    if (vm.fault == .ReferenceError) {
+      text := try ByteBuf.fromStr(vm.a, vm.program.strings.text(inst.x));
+      try text.pushStr(" is not defined");
+      message := try vm.string(text.asStr());
+      vm.message = message;
+    }
+    if (vm.fault != .None) return .Ok(false);
+    *out = v;
+    return .Ok(true);
+  }
+  idx := jitSlot(vm, parent, pc);
+  if (idx == NO_NODE) return .Ok(false);
+  v := vm.locals.asSlice()[idx];
+  if (v.tag == .Binding) return .Ok(false);
+  if (v.tag == .Uninitialized) {
+    if ((vm.program.instructions.asSlice()[@cast<usize>(pc)].x & 0x80000000u32) != 0) return .Ok(false);
+    v = undefined();
+  }
+  *out = v;
+  return .Ok(true);
+}
+
+/// For the JIT's helpers: the Store at pc into an enclosing function's variable. False
+/// (nothing changed) for a constant, a binding cell, a write before initialization.
+pub fn jitStore(vm: &mut VM, parent: usize, pc: u32, value: Value) -> bool {
+  if (vm.program.instructions.asSlice()[@cast<usize>(pc)].op == Op.Throw) {
+    vm.offset = vm.program.instructions.asSlice()[@cast<usize>(pc)].source;
+    vm.faultDepth = vm.depth; vm.uncatchable = false; vm.thrown = value; vm.fault = .Exception;
+    return false;
+  }
+  idx := jitSlot(vm, parent, pc);
+  if (idx == NO_NODE) return false;
+  x := vm.program.instructions.asSlice()[@cast<usize>(pc)].x;
+  current := vm.locals.asSlice()[idx];
+  if (current.tag == .Binding || (x & 0x40000000u32) != 0) return false;
+  if (current.tag == .Uninitialized && (x & 0x80000000u32) != 0) return false;
+  vm.locals.asMutSlice()[idx] = value;
+  return true;
 }
 
 fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value, resume: *const u64) -> Result<Value, AllocError> {
