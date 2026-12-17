@@ -62,7 +62,7 @@ export async function createStudio({ canvas, width, height, wasmBytes, wasmUrl, 
     return raw ? host.table.get(raw) : undefined
   }
   const app = {
-    instance, host, device: gpuDevice,
+    instance, host, device: gpuDevice, put, call, texture,
     get width() { return width }, get height() { return height },
     profile(studio) { if (call('studio_profile', studio ? 1 : 0) < 0) throw new Error('setProfile failed') },
     loadFont(data) { if (call('studio_font', put(data)) < 1) throw new Error('Invalid font') },
@@ -75,7 +75,7 @@ export async function createStudio({ canvas, width, height, wasmBytes, wasmUrl, 
     shaderGraph(mood) { if (call('studio_graph', mood) < 1) throw new Error('Shader graph update failed') },
     // Render one SK3D v1 packet. Returns the draw count.
     render(packet, retained = false) {
-      const draws = call('studio_render', put(packet), retained ? 1 : 0)
+      const draws = call('studio_render', put(packet), retained ? 1 : 0, 0, 0)
       if (draws < 0) throw new Error(`studio_render failed (${draws})`)
       if (context) {
         const source = texture()

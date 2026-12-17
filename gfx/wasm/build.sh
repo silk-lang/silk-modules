@@ -3,10 +3,10 @@ set -eu
 vel=${VEL:-vel}
 backend=${2:-direct}
 case ${1:-all} in
-  core|motion|showcase|smoke|scene|full) targets=$1 ;;
-  engine) targets="scene full" ;;
+  core|motion|showcase|smoke|scene|full|studio) targets=$1 ;;
+  engine) targets="scene full studio" ;;
   all) targets="core motion showcase smoke" ;;
-  *) echo 'usage: sh gfx/wasm/build.sh core|motion|showcase|smoke|all|engine [direct|llvm]' >&2; exit 2 ;;
+  *) echo 'usage: sh gfx/wasm/build.sh core|motion|showcase|smoke|studio|all|engine [direct|llvm]' >&2; exit 2 ;;
 esac
 out=build/wasm/$backend
 mkdir -p "$out"
@@ -21,6 +21,14 @@ done
 cp gfx/wasm/modules.vel "$root/modules.vel"
 echo 'pub import gfx.engine.frame { Frame, Uniforms, PacketCamera }' >"$root/frame.vel"
 for name in $targets; do
+  if [ "$name" = studio ]; then
+    # The Studio frame pipeline guest builds as its own package.
+    vel_abs=$(command -v "$vel")
+    (cd gfx/wasm/studio && "$vel_abs" build --target "studio$([ "$backend" = llvm ] && echo -llvm)")
+    cp "gfx/wasm/studio/studio-$backend.wasm" "$out/gfx-studio.wasm"
+    echo "$out/gfx-studio.wasm"
+    continue
+  fi
   entry=gfx/wasm/$name.vel
   if [ "$name" = full ]; then
     sed 's/^pub import svg.flatten as svg$/pub import svg/' gfx/wasm/modules.vel >"$root/modules.vel"
@@ -65,4 +73,6 @@ EOM
   echo "$out/$guest.wasm"
 done
 cp gfx/wasm/web/*.mjs gfx/wasm/web/*.html "$out"
+cp gpu/browser/host.mjs "$out/webgpu-host.mjs"
+cp gpu/browser/generated_schema.mjs "$out/generated_schema.mjs"
 cp fonts/fixtures/Amiri-Regular.subset.ttf fonts/fixtures/Amiri-LICENSE-OFL.txt "$out"

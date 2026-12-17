@@ -2,7 +2,7 @@
 // CanvasEngine against the browser's WebGPU through the C-ABI host in
 // web/webgpu-host.mjs. Packets, text and shader graphs use the same calls as
 // native callers. The host copies each published frame onto the canvas.
-import engine { CanvasEngine, RenderProfile }
+import engine { CanvasEngine, RenderProfile, PackedInstance, LayerSpec, MAX_SCENE_MESHES }
 import modules { gfx }
 import webgpu { DeviceRequest, AdapterOptions, Device, hostlib, host_memory }
 import webgpu_sys as sys
@@ -158,15 +158,116 @@ export fn studio_graph(mood: u32) -> i32 {
   return match eng().updateShaderGraphSync(&params,"") { .Ok(_) => 1, .Err(_) => -1 };
 }
 
+// One instance record after the packet: kind, text slot (8 or more for
+// none), shadow flag and padding, then the packed material and model.
+const RECORD: usize = 176;
+
+struct Record { kind: u32, slot: u32, shadow: u32, pad: u32, item: PackedInstance }
+
+fn record(bytes: &[u8],at: usize) -> Record {
+  return unsafe { *@cast<*const Record>(&bytes[at]) };
+}
+
+fn place(e: &mut CanvasEngine,index: usize,r: Record) -> bool {
+  if (r.kind > 5) return false;
+  ok := r.slot < 8 ? e.scene.setTextInstance(index,@cast<usize>(r.slot),r.item)
+    : e.scene.setInstance(index,@cast<gfx.PrimitiveKind>(@cast<u8>(r.kind)),r.item);
+  if (ok) e.scene.instances[index].castShadow = r.shadow != 0;
+  return ok;
+}
+
 // Decode a complete or retained SK3D v1 packet from the slab and render it.
-// The frame stays valid until the next render or resize.
-export fn studio_render(n: usize,retained: u32) -> i32 {
-  if (st().stage != .Ready || n > st().slab.len()) return -1;
+// `count` instance records start at byte `at`. A retained packet takes its
+// meshes from the records; a complete packet appends them after its own
+// meshes, before the light markers. The frame stays valid until the next
+// render or resize.
+export fn studio_render(n: usize,retained: u32,at: usize,count: usize) -> i32 {
+  if (st().stage != .Ready || n > st().slab.len() || at+count*RECORD > st().slab.len() || (at & 15) != 0) return -1;
   e := eng();
-  if let .Err(_) = e.scene.decode(st().slab.asSlice()[..n],retained != 0) { return -2; }
+  bytes := st().slab.asSlice();
+  if (retained != 0) {
+    if (count > 256) return -4;
+    e.scene.meshCount = 0;
+    e.scene.orbCount = 0;
+    for (i: usize = 0; i < count; i++) {
+      if (!place(e,i,record(bytes,at+i*RECORD))) return -5;
+    }
+    if let .Err(_) = e.scene.decode(bytes[..n],true) { return -2; }
+  } else {
+    if let .Err(_) = e.scene.decode(bytes[..n],false) { return -2; }
+    if (count > 0) {
+      base := e.scene.meshCount;
+      markers := e.scene.orbCount;
+      if (base+count > MAX_SCENE_MESHES) return -4;
+      // Light markers follow the meshes. Move them past the appended records.
+      for (j: usize = markers; j > 0; j--) {
+        e.scene.instances[base+count+j-1] = e.scene.instances[base+j-1];
+        e.scene.packed[base+count+j-1] = e.scene.packed[base+j-1];
+      }
+      orbs := e.scene.orbCount;
+      e.scene.orbCount = 0;
+      for (i: usize = 0; i < count; i++) {
+        if (!place(e,base+i,record(bytes,at+i*RECORD))) { e.scene.meshCount = base; return -5; }
+      }
+      e.scene.orbCount = orbs;
+    }
+  }
   frame := match e.renderShared() { .Ok(f) => f, .Err(_) => { return -3; } };
   st().frame = match unsafe { e.device().rawTexture(frame.texture) } { .Ok(p) => p, .Err(_) => nullptr };
   return @cast<i32>(e.drawCount);
+}
+
+// Install `nv` 48-byte PBR vertices followed by `ni` indices from the slab
+// into text slot `slot`. Zero vertices clear the slot.
+export fn studio_mesh(slot: usize,nv: usize,ni: usize) -> i32 {
+  if (st().stage != .Ready || slot >= 8 || nv*48+ni*4 > st().slab.len() || ni % 3 != 0) return -1;
+  e := eng();
+  if (nv == 0) return match e.clearText(slot) { .Ok(_) => 0, .Err(_) => -1 };
+  mesh := gfx.PrimitiveMesh.make(alloc());
+  unsafe {
+    base := st().slab.asSlice().ptr;
+    verts: &[gfx.PbrVertex] = { .ptr = @cast<*const gfx.PbrVertex>(base), .len = nv };
+    ids: &[u32] = { .ptr = @cast<*const u32>(base+nv*48), .len = ni };
+    if let .Err(_) = mesh.vertices.pushSlice(verts) { return -1; }
+    if let .Err(_) = mesh.indices.pushSlice(ids) { return -1; }
+  }
+  return match e.setMesh(slot,&mesh) { .Ok(m) => @cast<i32>(m.triangleCount), .Err(_) => -1 };
+}
+
+// World plane layers drawn with depth inside the scene. Each 96-byte record
+// holds the model matrix, width, height, transparency, single sided flag,
+// key, generation and the slab offset of its RGBA8 pixels.
+export fn studio_layers(count: usize) -> i32 {
+  if (st().stage != .Ready || count*96 > st().slab.len()) return -1;
+  e := eng();
+  e.composer.begin();
+  bytes := st().slab.asSlice();
+  for (i: usize = 0; i < count; i++) {
+    spec: LayerSpec = {};
+    w: u32 = 0; h: u32 = 0; offset: usize = 0;
+    unsafe {
+      at := i*96;
+      spec.model = *@cast<*const gfx.Mat4>(&bytes[at]);
+      words := @cast<*const u32>(&bytes[at+64]);
+      w = words[0];
+      h = words[1];
+      spec.transparency = *@cast<*const f32>(&bytes[at+72]);
+      spec.singleSided = words[3] != 0;
+      spec.key = @cast<u64>(words[4]);
+      spec.generation = @cast<u64>(words[5]);
+      offset = @cast<usize>(words[6]);
+    }
+    spec.geometry = gfx.PrimitiveKind.Plane;
+    spec.width = w;
+    spec.height = h;
+    size := @cast<usize>(w)*h;
+    if (offset+size*4 > bytes.len || (offset & 3) != 0) return -1;
+    unsafe {
+      pixels: &[u32] = { .ptr = @cast<*const u32>(&bytes[offset]), .len = size };
+      if let .Err(_) = e.composer.add(spec,"",pixels) { return -2; }
+    }
+  }
+  return 1;
 }
 
 // The WGPUTexture handle of the last frame, for the host's copy to the canvas.
