@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
 import * as gfx from '../packages/gfx/dist/index.js'
+import {EngineHost} from '../packages/gfx/dist/assets/engine.mjs'
 
 Object.assign(globalThis,globals)
 const gpu=create(['backend=vulkan'])
@@ -33,6 +34,10 @@ class Surface {
   }
   async hash(){return createHash('sha256').update(await this.pixels()).digest('hex').slice(0,16)}
 }
+// Remember the Wasm host to confirm which renderer drew a frame.
+let lastHost
+const studioFrame=EngineHost.prototype.studioFrame
+EngineHost.prototype.studioFrame=function(...a){lastHost=this;return studioFrame.apply(this,a)}
 const view={timeSec:0,aspect:1,camera:gfx.Camera.defaultCamera,sun:gfx.Light.defaultSunLight,postfx:gfx.PostFx.defaultPostFx,lights:[]}
 for(const profile of ['core','full']){
   const canvas=new Surface(),errors=[]
@@ -92,6 +97,36 @@ for(const profile of ['core','full']){
       assert.equal(await canvas.hash(),mixed)
       e.setSparseDraws([])
       e.destroyCustomMesh(mesh.mesh)
+      // A textured custom quad keeps its albedo across text, layer and resize changes.
+      const split=e.createSvgSurface('<svg width="64" height="64"><rect width="32" height="64" fill="red"/><rect x="32" width="32" height="64" fill="lime"/></svg>',64,64)
+      const quad=new Float32Array(48)
+      ;[[-1,-1,0,1],[1,-1,1,1],[1,1,1,0],[-1,1,0,0]].forEach(([x,y,u,v],n)=>quad.set([x,y,0,0,0,1,u,v,1,0,0,1],n*12))
+      const qm=e.createCustomMesh(quad,new Uint32Array([0,1,2,0,2,3]))
+      e.setSparseDraws([{mesh:qm,albedoSurface:split,premultipliedAlbedo:true,modelMat4:gfx.Mat4.identity,
+        material:gfx.Material.defaultMaterial,doubleSided:true,castShadows:false,unlit:true,transparent:false}])
+      const host=lastHost,before=host?.studioFrames??0
+      const sides=async()=>{
+        const p=await canvas.pixels(),w=canvas.width,row=(canvas.height>>1)*Math.ceil(w/64)*256
+        const at=x=>[...p.slice(row+x*4,row+x*4+3)]
+        return [at(Math.floor(w*0.4)),at(Math.floor(w*0.6))]
+      }
+      const isSplit=([l,r])=>l[0]>l[1]+100&&r[1]>r[0]+100
+      e.renderFrame({...view,meshes:[]})
+      assert.ok(isSplit(await sides()),'textured sparse draw: '+JSON.stringify(await sides()))
+      e.setText(1,'Vel',{weight:600,depth:0.2,bevel:0.01})
+      e.setOverlaySurfaces([])
+      e.renderFrame({...view,meshes:[{...frame.meshes[0],geometry:'text3d',textSlot:1,modelMat4:gfx.Mat4.translation?.(0,0,-5)??frame.meshes[0].modelMat4}]})
+      e.renderFrame({...view,meshes:[]})
+      assert.ok(isSplit(await sides()),'after text: '+JSON.stringify(await sides()))
+      e.resize(96,96)
+      e.renderFrame({...view,meshes:[]})
+      assert.ok(isSplit(await sides()),'after resize: '+JSON.stringify(await sides()))
+      e.resize(128,128)
+      if(host?.studio)assert.ok(host.studioFrames-before>=4&&host.studioSparseCount===1,'studio path: '+host.studioLast)
+      e.clearText(1)
+      e.setSparseDraws([])
+      e.destroyCustomMesh(qm)
+      e.destroySurface(split)
       const ui=e.createUiSurface(64,64)
       const wire=new Calls()
       wire.op(1,1);wire.u32(0)

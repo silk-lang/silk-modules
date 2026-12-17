@@ -117,6 +117,11 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       if(packet.buffer===this.mod.memory.buffer)packet=packet.slice()
       this.updateLayers(packet)
     }
+    // The Studio path of the host renders this packet itself.
+    this.host.job={packet:packet.slice(),retained,count:n,textMask:this.textMask,
+      planes:this.planes.map(p=>({key:this.surface(p.surface).key,slot:p.surface.slot,model:mat(p.modelMat4),
+        halfWidth:p.halfWidth,halfHeight:p.halfHeight,opacity:p.opacity,doubleSided:p.doubleSided})),
+      overlays:(this.root?[this.root,...this.overlays]:this.overlays).map(id=>this.surface(id).key)}
     this.put(packet)
     const result=this.run('render',packet.length,n,+retained,this.textMask)
     if(result===-2)throw new Api.OutOfMemoryErrorError()
@@ -359,6 +364,8 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     const id=this.handle(),k='mesh'+id.slot
     this.host.upload(k+'v',v,GPUBufferUsage.VERTEX)
     this.host.upload(k+'i',i,GPUBufferUsage.INDEX)
+    // The Studio guest keeps its own copy, uploaded on first use.
+    this.host.cpu[k+'v']=v.slice();this.host.cpu[k+'i']=i.slice()
     this.meshes.set(id.slot,id)
     return id
   }
@@ -478,6 +485,9 @@ class Module {
 }
 export async function instantiateVel(module:WebAssembly.Module,opts?:InstantiateOptions){
   const host=new EngineHost(opts?.vel)
+  // Packages embed the Studio frame pipeline guest beside the reactor.
+  const studio=WebAssembly.Module.customSections(module,'vel.studio')[0]
+  if(studio&&!host.studioWasm&&(opts?.vel as {profile?:string}|undefined)?.profile!=='compact')host.studioWasm=new Uint8Array(studio)
   const imports=host.bindings()
   const instance=await WebAssembly.instantiate(module,{...imports,webgpu:imports.env!})
   host.attach(instance)
