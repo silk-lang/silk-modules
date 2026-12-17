@@ -181,6 +181,30 @@ that frame, in up to three rebuild rounds. Prewarming those pipelines in
 `createEngine` is the open fix, and a Chromium page run of this scene is still
 to do. The Vel gzip size includes the embedded Studio guest.
 
+In headless Chromium 1243 (SwiftShader Vulkan, under Xvfb), with the LLVM
+build, `node gfx/wasm/bench-engine.mjs <vel dist> <silk dist> 3` gave these
+interleaved medians. `firstCpu` is the synchronous part of the first frame and
+`firstGpu` the wait for the device to go idle.
+
+| Metric | Silk | Vel |
+|---|---:|---:|
+| created (ms) | 295 | 288 |
+| first (ms) | 314 | 345 |
+| firstCpu (ms) | 15 | 24 |
+| firstGpu (ms) | 293 | 315 |
+| steady (ms) | 58 | 54 |
+| gfx-full.wasm raw / gzip (bytes) | 12148583 / 4741100 | 6310100 / 2825574 |
+
+Before the change below the Vel first frame took 391 ms. Like Silk, the Studio
+renderer now builds the cluster pipeline, the shadow pipelines and each mood's
+environment cube on first use instead of at init. Set `BENCH_COUNT=1` to log
+the pipelines and textures each package creates, `BENCH_PROFILE=1` for main
+thread self times and `BENCH_SHOT=<prefix>` to save both canvases.
+
+The demo verifier waits `DEMO_WAIT_MS` (90 s on Linux, where Silk and Vel both
+draw the typography demo at about 0.3 fps on SwiftShader). `DEMO_CHROME_LOG=1`
+forwards Chrome's GPU log lines.
+
 ## UI surfaces
 
 The full profile lays out UI surfaces with the Vel UI guest. Text is
