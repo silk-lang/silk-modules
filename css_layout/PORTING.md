@@ -193,6 +193,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 | `silk.core.equal { Equal }` | `support { Equal }` |
 | `silk.collections.hash { Hash }` | `support { Hash }` |
 | `silk.text.string { String }` | `support { String }` |
+| `silk.mem.box { Box }` | `support { Box }`: `Box<T>.make(alloc, v)`, `get()[0]`, `getMut()[0]`, `into()` |
 | `silk.text.format { Debug }` | `std.fmt { Debug }` |
 | `silk.testing.testing { Testing }` | `testing { expect, Runner }` |
 | `silk.num.*`, `silk.core.option`, `silk.core.ownership`, `silk.core.effect` | nothing, or `num { .. }` |
