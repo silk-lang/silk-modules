@@ -8,15 +8,15 @@ guest=$out/loom-canvas.wasm
 mkdir -p "$out"
 case "$backend" in
   direct)
-    "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
+    "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports --cfg guestHeap \
       -O3 -o "$guest" "$src/canvas.vel"
     ;;
   llvm)
     dir=$(mktemp -d "$out/loom-canvas.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown --cfg guestHeap -O3 -c \
       -o "$dir/entry.o" "$src/canvas.vel"
-    printf 'draw\nsqrt\ncbrt\nsin\ncos\ntan\nlog\nfloor\natan2\npow\nfabs\nexp\nlogf\nfmod\n' >"$dir/imports.txt"
+    printf 'draw\nsqrt\ncbrt\nsin\ncos\ntan\nlog\nfloor\ntrunc\natan2\npow\nfabs\nexp\nlogf\nfmod\n' >"$dir/imports.txt"
     exports=$(awk '/^export fn/{split($3,fn,"[(]");print "--export="fn[1]}' "$src/canvas.vel")
     "${WASM_LD:-wasm-ld}" --no-entry $exports --allow-undefined-file="$dir/imports.txt" \
       --strip-all -z stack-size=2097152 "$dir"/entry.o.units/*.o -o "$guest"
