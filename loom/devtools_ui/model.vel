@@ -1,0 +1,658 @@
+// Port of the model half of loom/modules/devtools/src/devtools.silk: the
+// devtools' state, its messages, the inspector-link commands it queues and
+// how the host performs them over a Link, and `update`.
+import loom.devtools_ui.data { Row, Detail, AppInfo, readInfo, LogRow, Stat, Snapshot, NO_PARENT, parseTree,
+  parseDetail, parseEvents, parseStats, parseStatus, parseFrames, parseIssues, parseExtensions, parseData,
+  parseChanges, suggest, complete, step, matches, PanelInfo, ChangeRow, DataRow, ASK_DATA, Asked, FrameView,
+  Issue, PART_STATUS, PART_ROWS, PART_STATS, PART_EVENTS, PART_DETAIL, PART_PICK, PART_EDITS, PART_ALL,
+  textField, flagField, idField, get, u64Field }
+import loom.devtools_ui.design { NO_FIELD, fieldText, fieldCss }
+import loom.devtools_ui.theme { Look }
+import ui_inspect { TOPIC_TREE, TOPIC_FRAME, TOPIC_EVENTS, TOPIC_ROOTS, TOPIC_PICK, TOPIC_EDITS, quote, topicName }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonId, JsonKind }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops
+
+// Seconds between tries while the app cannot be reached, and between the
+// Frames panel's reads while the app draws.
+pub const RETRY_INTERVAL: f64 = 1;
+pub const FRAMES_INTERVAL: f64 = 0.1;
+// How many event records the log keeps, and how many frames the timeline shows.
+pub const MAX_LOG: usize = 200;
+pub const MAX_FRAMES: u64 = 120;
+// The font family ids the host defines for the window.
+pub const FONT: u32 = 1;
+pub const MONO: u32 = 2;
+
+pub const TOPIC_COUNT: usize = 7;
+
+// The topic bit of a protocol topic name, or 0 for an extension's.
+pub fn topicNamed(name: str) -> u32 {
+  for (i: usize = 0; i < TOPIC_COUNT; i++) if (topicName(i) == name) return 1u32 << @cast<u32>(i);
+  return 0;
+}
+
+// The tabs of the middle column.
+pub enum Panel { Events, Frames, Audit, Extension }
+// The segments of the inspector.
+pub enum Segment { Design, Declarations, Edits }
+
+// Below this width the inspector is a tab of the middle column.
+pub const STACKED_BELOW: f32 = 820;
+
+pub struct Columns { pub tree: f32, pub inspector: f32, pub stacked: bool }
+
+fn floor32(v: f32) -> f32 {
+  t := @cast<f32>(@cast<i64>(v));
+  return t > v ? t - 1 : t;
+}
+
+pub fn columnsFor(width: f32) -> Columns {
+  c: Columns = { .tree = 320, .inspector = 340, .stacked = false };
+  if (width <= 0 || width >= 1180) return c;
+  if (width >= 980) { c.tree = 280; c.inspector = 320; return c; }
+  if (width >= STACKED_BELOW) { c.tree = 240; c.inspector = 300; return c; }
+  t := floor32(width * 0.36f);
+  c.tree = t < 180 ? 180 : (t > 260 ? 260 : t);
+  c.inspector = 0;
+  c.stacked = true;
+  return c;
+}
+
+pub owned enum Message {
+  Refresh,
+  Tick(f64),
+  Pull,
+  Hover(u32),
+  Unhover(u32),
+  Sent,
+  ToggleLive,
+  Select(u32),
+  Collapse(u32),
+  Show(Panel),
+  ShowPanel(usize),
+  ShowSegment(Segment),
+  ShowInspector(bool),
+  Resized(f32),
+  FieldInput(u32, ByteBuf),
+  ApplyField(u32),
+  StepField(u32, f32),
+  SelectNext,
+  SelectPrevious,
+  ClearSelection,
+  ClearEvents,
+  Search(ByteBuf),
+  TogglePick,
+  Picking(bool),
+  StyleDraft(ByteBuf),
+  ApplyStyle,
+  StepStyle(f32),
+  Complete(usize),
+  ResetStyles,
+  ResetAll,
+  ResetChange(usize),
+  Resolve(u64, bool),
+  CommentDraft(ByteBuf),
+  AddComment,
+  // The app took an edit: the edit log, how many are open, the selected node
+  // after it, and whether the typed declarations were set.
+  Edited(Vec<ChangeRow>, usize, Detail, bool),
+  StyleRefused(ByteBuf),
+  Asked(Asked),
+  RunAudit,
+  Audited(Vec<Issue>, ByteBuf),
+  Synced(Snapshot),
+  Inspected(Detail),
+  Failed(ByteBuf),
+}
+
+pub owned enum Command {
+  Sync(u64, u32, Panel, u32, Vec<ByteBuf>),
+  Pull(u64, u32, Panel),
+  Frames,
+  Subscribe(u32, Vec<ByteBuf>),
+  Ask(ByteBuf, u32, usize),
+  Highlight(u32, u32),
+  Inspect(u32),
+  Unhighlight,
+  Pick(bool),
+  SetStyle(u32, ByteBuf, bool),
+  Edit(ByteBuf, u32),
+  Audit,
+}
+
+// The host's connection to the app (upstream's `Link` service).
+pub struct Link {
+  pub context: *void,
+  // Sends `line` and waits for its reply; false (the reason in `reply`) when
+  // the app cannot be reached.
+  pub request: *fn(*void, str, &mut ByteBuf) -> bool,
+  // Sends `line` without waiting.
+  pub notify: *fn(*void, str) -> bool,
+  // Sends `line`; its reply comes with the notifications. 0 when not sent.
+  pub ask: *fn(*void, str) -> u64,
+  // Takes the notifications that came; false when the session closed.
+  pub take: *fn(*void, &mut Vec<ByteBuf>) -> bool,
+}
+
+// The devtools model.
+pub owned struct Devtools {
+  pub a: AllocRef,
+  pub target: ByteBuf,
+  pub live: bool,
+  pub panel: Panel,
+  pub segment: Segment,
+  pub inspector: bool,
+  pub width: f32,
+  pub inset: f32,
+  pub field: u32,
+  pub fieldDraft: ByteBuf,
+  pub info: AppInfo,
+  pub rows: Vec<Row>,
+  pub collapsed: Vec<u32>,
+  pub selected: u32,
+  pub detail: Detail,
+  pub stats: Vec<Stat>,
+  pub events: Vec<LogRow>,
+  pub since: u64,
+  pub status: ByteBuf,
+  pub error: ByteBuf,
+  pub syncs: u64,
+  pub search: ByteBuf,
+  pub picking: bool,
+  pub draft: ByteBuf,
+  pub suggestions: Vec<ByteBuf>,
+  pub comment: ByteBuf,
+  pub changes: Vec<ChangeRow>,
+  pub openChanges: usize,
+  pub styleError: ByteBuf,
+  pub frames: FrameView,
+  pub framesDue: bool,
+  pub issues: Vec<Issue>,
+  pub auditLine: ByteBuf,
+  pub hovered: u32,
+  pub topics: u32,
+  pub look: Look,
+  pub extensions: Vec<ByteBuf>,
+  pub panels: Vec<PanelInfo>,
+  pub names: Vec<ByteBuf>,
+  pub asked: Vec<Asked>,
+  pub shown: usize,
+  pub data: Vec<DataRow>,
+  pub pending: Vec<Command>,
+}
+
+fn copyNames(a: AllocRef, names: &Vec<ByteBuf>) -> Result<Vec<ByteBuf>, AllocError> {
+  copy := Vec<ByteBuf>.new(a);
+  for (i: usize = 0; i < names.len(); i++) { _ := try copy.push(try ByteBuf.fromStr(a, names.asSlice()[i].asStr())); }
+  return .Ok(copy);
+}
+fn sameNames(x: &Vec<ByteBuf>, y: &Vec<ByteBuf>) -> bool {
+  if (x.len() != y.len()) return false;
+  for (i: usize = 0; i < x.len(); i++) if (x.asSlice()[i].asStr() != y.asSlice()[i].asStr()) return false;
+  return true;
+}
+
+// A JSON string literal.
+pub fn writeString(out: &mut ByteBuf, text: str) -> Result<bool, AllocError> { return quote(out, text); }
+
+fn resetLine(a: AllocRef, node: u32, state: str, property: str) -> Result<ByteBuf, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"resetStyles\"");
+  if (node != NO_PARENT) { _ := try line.pushStr(",\"node\":"); _ := try line.pushU64(@cast<u64>(node)); }
+  if (state.len != 0) {
+    _ := try line.pushStr(",\"state\":");
+    _ := try writeString(&mut line, state);
+    _ := try line.pushStr(",\"property\":");
+    _ := try writeString(&mut line, property);
+  }
+  _ := try line.pushStr("}");
+  return .Ok(line);
+}
+fn resolveLine(a: AllocRef, id: u64, reopen: bool) -> Result<ByteBuf, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"resolve\",\"entry\":");
+  _ := try line.pushU64(id);
+  if (reopen) { _ := try line.pushStr(",\"reopen\":true"); }
+  _ := try line.pushStr("}");
+  return .Ok(line);
+}
+fn commentLine(a: AllocRef, node: u32, text: str) -> Result<ByteBuf, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"comment\",\"text\":");
+  _ := try writeString(&mut line, text);
+  if (node != NO_PARENT) { _ := try line.pushStr(",\"node\":"); _ := try line.pushU64(@cast<u64>(node)); }
+  _ := try line.pushStr("}");
+  return .Ok(line);
+}
+
+impl Devtools {
+  // A window looking at the app at `target` (shown in the status line).
+  pub fn make(a: AllocRef, target: str) -> Result<Devtools, AllocError> {
+    look: Look = { .ui = FONT, .mono = MONO };
+    d: Devtools = {
+      .a = a, .target = try ByteBuf.fromStr(a, target), .live = true, .panel = Panel.Events, .segment = Segment.Design,
+      .inspector = false, .width = 0, .inset = 0, .field = NO_FIELD, .fieldDraft = ByteBuf.new(a),
+      .info = AppInfo.none(), .rows = Vec<Row>.new(a), .collapsed = Vec<u32>.new(a), .selected = NO_PARENT,
+      .detail = Detail.none(a), .stats = Vec<Stat>.new(a), .events = Vec<LogRow>.new(a), .since = 0,
+      .status = try ByteBuf.fromStr(a, "connecting"), .error = ByteBuf.new(a), .syncs = 0, .search = ByteBuf.new(a),
+      .picking = false, .draft = ByteBuf.new(a), .suggestions = Vec<ByteBuf>.new(a), .comment = ByteBuf.new(a),
+      .changes = Vec<ChangeRow>.new(a), .openChanges = 0, .styleError = ByteBuf.new(a), .frames = FrameView.none(a),
+      .framesDue = false, .issues = Vec<Issue>.new(a), .auditLine = ByteBuf.new(a), .hovered = NO_PARENT,
+      .topics = 0, .look = look, .extensions = Vec<ByteBuf>.new(a), .panels = Vec<PanelInfo>.new(a),
+      .names = Vec<ByteBuf>.new(a), .asked = Vec<Asked>.new(a), .shown = 0, .data = Vec<DataRow>.new(a),
+      .pending = Vec<Command>.new(a),
+    };
+    return .Ok(d);
+  }
+
+  // The oldest queued command, for the host to perform.
+  pub fn takeCommand(self: &mut Self) -> Option<Command> {
+    if (self.pending.len() == 0) return .None;
+    return self.pending.remove(0);
+  }
+
+  // The index of the extension panel that shows, or ~0 when none does.
+  pub fn shownIndex(self: &Self) -> usize {
+    if (self.panel != Panel.Extension || self.shown >= self.panels.len()) return ~0usize;
+    return self.shown;
+  }
+  pub fn hasExtension(self: &Self, id: str) -> bool {
+    for (i: usize = 0; i < self.extensions.len(); i++) if (self.extensions.asSlice()[i].asStr() == id) return true;
+    return false;
+  }
+  // The extension topics to subscribe to.
+  fn wantedNames(self: &Self) -> Result<Vec<ByteBuf>, AllocError> {
+    names := Vec<ByteBuf>.new(self.a);
+    at := self.shownIndex();
+    if (at != ~0usize) {
+      panel := self.panels.at(at);
+      if (panel.view.len() != 0) { _ := try names.push(try ByteBuf.fromStr(self.a, panel.view.asStr())); }
+      else if (self.live && panel.topic.len() != 0) { _ := try names.push(try ByteBuf.fromStr(self.a, panel.topic.asStr())); }
+    }
+    return .Ok(names);
+  }
+  // Reads the data of the extension panel that shows, when it has data.
+  fn readPanel(self: &mut Self) -> Result<bool, AllocError> {
+    line := ByteBuf.new(self.a);
+    at := self.shownIndex();
+    if (at != ~0usize) {
+      panel := self.panels.at(at);
+      if (panel.data.len() != 0 && panel.view.len() == 0) {
+        _ := try line.pushStr("{\"cmd\":");
+        _ := try writeString(&mut line, panel.data.asStr());
+        _ := try line.pushStr("}");
+      }
+    }
+    if (line.len() != 0) return self.pending.push(Command.Ask(line, ASK_DATA, self.shown));
+    return .Ok(true);
+  }
+  fn panelNews(self: &Self, names: &Vec<ByteBuf>) -> bool {
+    at := self.shownIndex();
+    if (at != ~0usize) {
+      panel := self.panels.at(at);
+      for (i: usize = 0; i < names.len(); i++) {
+        if (panel.topic.len() != 0 && names.asSlice()[i].asStr() == panel.topic.asStr()) return true;
+      }
+    }
+    return false;
+  }
+  // Takes the reply `line` to a request sent with `ask`.
+  fn answered(self: &mut Self, line: str) -> Result<bool, AllocError> {
+    doc := match JsonDoc.parse(self.a, line) { .Ok(d) => d, .Err(_) => { return .Ok(false); } };
+    reply := doc.root();
+    id := u64Field(&doc, reply, "id");
+    if (id == 0) return .Ok(false);
+    at: usize = 0;
+    while (at < self.asked.len() && self.asked.asSlice()[at].id != id) at++;
+    if (at == self.asked.len()) return .Ok(false);
+    asked := match self.asked.remove(at) { .Some(x) => x, .None => { return .Ok(false); } };
+    if (!flagField(&doc, reply, "ok")) return .Ok(false);
+    if (asked.purpose == ASK_DATA && self.panel == Panel.Extension && asked.index == self.shown) {
+      return parseData(self.a, &doc, reply, &mut self.data);
+    }
+    return .Ok(true);
+  }
+  pub fn isCollapsed(self: &Self, id: u32) -> bool {
+    for (i: usize = 0; i < self.collapsed.len(); i++) if (self.collapsed.asSlice()[i] == id) return true;
+    return false;
+  }
+  // Marks the rows under folded nodes hidden; with a filter, the rows that do
+  // not match it.
+  pub fn updateVisibility(self: &mut Self) {
+    n := self.rows.len();
+    if (self.search.len() != 0) {
+      for (i: usize = 0; i < n; i++) {
+        shown := matches(self.rows.asSlice()[i].label.asStr(), self.search.asStr());
+        self.rows.asMutSlice()[i].visible = shown;
+      }
+      return;
+    }
+    hideBelow: u32 = 4294967295;
+    for (i: usize = 0; i < n; i++) {
+      depth := self.rows.asSlice()[i].depth;
+      id := self.rows.asSlice()[i].id;
+      children := self.rows.asSlice()[i].children;
+      visible := hideBelow == 4294967295 || depth <= hideBelow;
+      if (visible) {
+        hideBelow = 4294967295;
+        if (children > 0 && self.isCollapsed(id)) hideBelow = depth;
+      }
+      self.rows.asMutSlice()[i].visible = visible;
+    }
+  }
+  // The row label of node `id`, or "".
+  pub fn labelOf(self: &Self, id: u32) -> str {
+    for (i: usize = 0; i < self.rows.len(); i++) if (self.rows.asSlice()[i].id == id) return self.rows.asSlice()[i].label.asStr();
+    return "";
+  }
+  fn selectedIndex(self: &Self) -> usize {
+    rows := self.rows.asSlice();
+    for (i: usize = 0; i < rows.len; i++) if (rows[i].id == self.selected && rows[i].visible) return i;
+    return rows.len;
+  }
+  // The id of the visible row after (or before) the selected one.
+  fn stepRow(self: &Self, forward: bool) -> u32 {
+    rows := self.rows.asSlice();
+    if (rows.len == 0) return NO_PARENT;
+    at := self.selectedIndex();
+    if (forward) {
+      for (i := at == rows.len ? 0 : at + 1; i < rows.len; i++) if (rows[i].visible) return rows[i].id;
+    } else {
+      i := at == rows.len ? rows.len : at;
+      while (i > 0) {
+        i--;
+        if (rows[i].visible) return rows[i].id;
+      }
+    }
+    return self.selected;
+  }
+  // What to subscribe to.
+  pub fn wanted(self: &Self) -> u32 {
+    if (!self.live) return TOPIC_PICK;
+    topics := TOPIC_TREE | TOPIC_ROOTS | TOPIC_EVENTS | TOPIC_PICK | TOPIC_EDITS;
+    if (self.panel == Panel.Frames) topics = topics | TOPIC_FRAME;
+    return topics;
+  }
+  // Subscribes to what is wanted and reads everything.
+  fn sync(self: &mut Self) -> Result<bool, AllocError> {
+    self.topics = self.wanted();
+    self.names = try self.wantedNames();
+    names := try copyNames(self.a, &self.names);
+    return self.pending.push(Command.Sync(self.since, self.selected, self.panel, self.topics, names));
+  }
+  // Subscribes to what is wanted, when that changed.
+  fn resubscribe(self: &mut Self) -> Result<bool, AllocError> {
+    names := try self.wantedNames();
+    if (self.wanted() != self.topics || !sameNames(&names, &self.names)) {
+      self.topics = self.wanted();
+      self.names = names;
+      copy := try copyNames(self.a, &self.names);
+      return self.pending.push(Command.Subscribe(self.topics, copy));
+    }
+    return .Ok(true);
+  }
+  // Unfolds what hides node `id` and drops a filter that does.
+  fn expose(self: &mut Self, id: u32) {
+    at := id;
+    while (at != NO_PARENT) {
+      parent := NO_PARENT;
+      for (i: usize = 0; i < self.rows.len(); i++) if (self.rows.asSlice()[i].id == at) parent = self.rows.asSlice()[i].parent;
+      j: usize = 0;
+      while (j < self.collapsed.len()) {
+        if (self.collapsed.asSlice()[j] == parent) { _ := self.collapsed.remove(j); }
+        else j++;
+      }
+      at = parent;
+    }
+    if (self.search.len() != 0 && !matches(self.labelOf(id), self.search.asStr())) self.search.clear();
+    self.updateVisibility();
+  }
+  fn select(self: &mut Self, id: u32) -> Result<bool, AllocError> {
+    if (id == NO_PARENT) return .Ok(true);
+    self.selected = id;
+    self.field = NO_FIELD;
+    return self.pending.push(Command.Inspect(id));
+  }
+  // The Design field `field` as shown: what is typed into it, or the node's value.
+  pub fn fieldShown(self: &Self, field: u32, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    if (self.field == field) {
+      out.clear();
+      return out.pushStr(self.fieldDraft.asStr());
+    }
+    return fieldText(&self.detail, field, out);
+  }
+  pub fn columns(self: &Self) -> Columns { return columnsFor(self.width); }
+
+  fn setStyle(self: &mut Self, declarations: ByteBuf, draft: bool) -> Result<bool, AllocError> {
+    return self.pending.push(Command.SetStyle(self.selected, declarations, draft));
+  }
+  fn edit(self: &mut Self, line: ByteBuf) -> Result<bool, AllocError> {
+    return self.pending.push(Command.Edit(line, self.selected));
+  }
+
+  pub fn update(self: &mut Self, message: Message) -> Result<bool, AllocError> {
+    a := self.a;
+    match message {
+      .Refresh => { _ := try self.sync(); },
+      .Tick(_) => {
+        if (self.error.len() != 0) {
+          self.framesDue = false;
+          _ := try self.sync();
+        } else if (self.framesDue) {
+          self.framesDue = false;
+          if (self.panel == Panel.Frames) { _ := try self.pending.push(Command.Frames); }
+        }
+      },
+      .Pull => { _ := try self.pending.push(Command.Pull(self.since, self.selected, self.panel)); },
+      .Hover(id) => {
+        self.hovered = id;
+        _ := try self.pending.push(Command.Highlight(id == self.selected ? NO_PARENT : id, self.selected));
+      },
+      .Unhover(id) => {
+        // The selection keeps its ring; the pointer may already be on another row.
+        if (self.hovered == id) {
+          self.hovered = NO_PARENT;
+          _ := try self.pending.push(Command.Highlight(NO_PARENT, self.selected));
+        }
+      },
+      .Sent => {},
+      .ToggleLive => {
+        self.live = !self.live;
+        if (self.live) { _ := try self.sync(); } else { _ := try self.resubscribe(); }
+      },
+      .Select(id) => { _ := try self.select(id); },
+      .Collapse(id) => {
+        found := false;
+        i: usize = 0;
+        while (i < self.collapsed.len()) {
+          if (self.collapsed.asSlice()[i] == id) { _ := self.collapsed.remove(i); found = true; }
+          else i++;
+        }
+        if (!found) { _ := try self.collapsed.push(id); }
+        self.updateVisibility();
+      },
+      .Show(panel) => {
+        self.panel = panel;
+        self.inspector = false;
+        _ := try self.sync();
+      },
+      .ShowPanel(index) => {
+        self.panel = Panel.Extension;
+        self.shown = index;
+        self.inspector = false;
+        self.data.clear();
+        _ := try self.sync();
+      },
+      .ShowSegment(segment) => { self.segment = segment; },
+      .ShowInspector(shown) => { self.inspector = shown; },
+      .Resized(width) => { self.width = width; },
+      .FieldInput(field, value) => { self.field = field; self.fieldDraft = value; },
+      .ApplyField(field) => {
+        if (self.field == field && self.selected != NO_PARENT) {
+          declarations := ByteBuf.new(a);
+          if (try fieldCss(field, self.fieldDraft.asStr(), &mut declarations)) { _ := try self.setStyle(declarations, false); }
+          self.field = NO_FIELD;
+          self.fieldDraft.clear();
+        }
+      },
+      .StepField(field, by) => {
+        if (self.selected != NO_PARENT) {
+          // Stepped as the value of a declaration, so the declarations field's rules apply.
+          shown := ByteBuf.new(a);
+          _ := try self.fieldShown(field, &mut shown);
+          typed := try ByteBuf.fromStr(a, "v: ");
+          _ := try typed.pushStr(shown.asStr());
+          stepped := ByteBuf.new(a);
+          if (try step(typed.asStr(), by, &mut stepped)) {
+            value := stepped.asStr()[3..];
+            declarations := ByteBuf.new(a);
+            if (try fieldCss(field, value, &mut declarations)) { _ := try self.setStyle(declarations, false); }
+            self.field = field;
+            self.fieldDraft = try ByteBuf.fromStr(a, value);
+          }
+        }
+      },
+      .Search(value) => { self.search = value; self.updateVisibility(); },
+      .TogglePick => {
+        self.picking = !self.picking;
+        _ := try self.pending.push(Command.Pick(self.picking));
+      },
+      .Picking(on) => { self.picking = on; },
+      .StyleDraft(value) => {
+        self.draft = value;
+        _ := try suggest(a, self.draft.asStr(), &mut self.suggestions);
+      },
+      .ApplyStyle => {
+        if (self.selected != NO_PARENT && self.draft.len() != 0) {
+          copy := try ByteBuf.fromStr(a, self.draft.asStr());
+          _ := try self.setStyle(copy, true);
+        }
+      },
+      .StepStyle(by) => {
+        next := ByteBuf.new(a);
+        if (self.selected != NO_PARENT && try step(self.draft.asStr(), by, &mut next)) {
+          self.draft = next;
+          self.suggestions.clear();
+          copy := try ByteBuf.fromStr(a, self.draft.asStr());
+          _ := try self.setStyle(copy, false);
+        }
+      },
+      .Complete(index) => {
+        if (index < self.suggestions.len()) {
+          next := ByteBuf.new(a);
+          _ := try complete(self.draft.asStr(), self.suggestions.asSlice()[index].asStr(), &mut next);
+          self.draft = next;
+          _ := try suggest(a, self.draft.asStr(), &mut self.suggestions);
+        }
+      },
+      .ResetStyles => { line := try resetLine(a, self.selected, "", ""); _ := try self.edit(line); },
+      .ResetAll => { line := try resetLine(a, NO_PARENT, "", ""); _ := try self.edit(line); },
+      .ResetChange(index) => {
+        if (index < self.changes.len()) {
+          row := &self.changes.asSlice()[index];
+          line := try resetLine(a, row.node, row.state.asStr(), row.property.asStr());
+          _ := try self.edit(line);
+        }
+      },
+      .Resolve(id, reopen) => { line := try resolveLine(a, id, reopen); _ := try self.edit(line); },
+      .CommentDraft(value) => { self.comment = value; },
+      .AddComment => {
+        if (self.comment.len() != 0) {
+          line := try commentLine(a, self.selected, self.comment.asStr());
+          self.comment.clear();
+          _ := try self.edit(line);
+        }
+      },
+      .Edited(changes, open, detail, draft) => {
+        self.styleError.clear();
+        if (draft) { self.draft.clear(); self.suggestions.clear(); }
+        self.changes = changes;
+        self.openChanges = open;
+        if (detail.id != NO_PARENT && detail.id == self.selected) self.detail = detail;
+      },
+      .StyleRefused(error) => { self.styleError = error; },
+      .Asked(asked) => { _ := try self.asked.push(asked); },
+      .RunAudit => { _ := try self.pending.push(Command.Audit); },
+      .Audited(issues, line) => { self.issues = issues; self.auditLine = line; },
+      .SelectNext => { id := self.stepRow(true); _ := try self.select(id); },
+      .SelectPrevious => { id := self.stepRow(false); _ := try self.select(id); },
+      .ClearSelection => {
+        self.selected = NO_PARENT;
+        self.detail = Detail.none(a);
+        self.field = NO_FIELD;
+        _ := try self.pending.push(Command.Unhighlight);
+      },
+      .ClearEvents => { self.events.clear(); },
+      .Synced(snapshot) => { _ := try self.synced(snapshot); },
+      .Inspected(detail) => {
+        self.detail = detail;
+        if (self.detail.id == NO_PARENT) self.selected = NO_PARENT;
+      },
+      .Failed(error) => { self.error = error; },
+    };
+    return .Ok(true);
+  }
+
+  fn synced(self: &mut Self, snapshot: Snapshot) -> Result<bool, AllocError> {
+    s := snapshot;
+    for (i: usize = 0; i < s.replies.len(); i++) { _ := try self.answered(s.replies.asSlice()[i].asStr()); }
+    full := s.parts == PART_ALL;
+    if let .Some(ids) = ops.take<Vec<ByteBuf>>(&mut s.extensions) {
+      self.extensions = ids;
+      self.panels = s.panels;
+      s.panels = Vec<PanelInfo>.new(self.a);
+      if (self.panel == Panel.Extension && self.shown >= self.panels.len()) self.panel = Panel.Events;
+      _ := try self.resubscribe();
+    }
+    if (full || self.panelNews(&s.news)) { _ := try self.readPanel(); }
+    if (s.drew) self.framesDue = true;
+    noFrames := match &s.frames { .Some(_) => false, .None => true };
+    if (s.parts == 0 && noFrames) return .Ok(true);
+    self.syncs++;
+    self.error.clear();
+    if ((s.parts & PART_STATUS) != 0) {
+      self.status = s.status;
+      s.status = ByteBuf.new(self.a);
+      self.info.take(s.info);
+    }
+    if ((s.parts & PART_ROWS) != 0) {
+      self.rows = s.rows;
+      s.rows = Vec<Row>.new(self.a);
+      self.updateVisibility();
+    }
+    if ((s.parts & PART_STATS) != 0) { self.stats = s.stats; s.stats = Vec<Stat>.new(self.a); }
+    if ((s.parts & PART_EDITS) != 0) {
+      self.changes = s.changes;
+      s.changes = Vec<ChangeRow>.new(self.a);
+      self.openChanges = s.openChanges;
+    }
+    if ((s.parts & PART_EVENTS) != 0) {
+      // Two reads may be out at once and answer with the same records.
+      while (s.events.len() != 0) {
+        if let .Some(e) = s.events.remove(0) { if (e.seq > self.since) { _ := try self.events.push(e); } }
+      }
+      while (self.events.len() > MAX_LOG) { _ := self.events.remove(0); }
+      // `next` is the seq the next record gets; ask for the ones after the last.
+      self.since = s.next > 0 ? s.next - 1 : 0;
+    }
+    if let .Some(f) = ops.take<FrameView>(&mut s.frames) { self.frames = f; }
+    // The press in the app's window ends the pick: select what it chose.
+    if ((s.parts & PART_PICK) != 0 && self.picking && !s.picking) {
+      self.picking = false;
+      if (s.picked != NO_PARENT) {
+        self.expose(s.picked);
+        return self.select(s.picked);
+      }
+    }
+    if ((s.parts & PART_DETAIL) != 0 && self.selected != NO_PARENT) {
+      if let .Some(d) = ops.take<Detail>(&mut s.detail) { self.detail = d; }
+      else {
+        // The node is gone.
+        self.selected = NO_PARENT;
+        self.detail = Detail.none(self.a);
+      }
+    }
+    return .Ok(true);
+  }
+}
