@@ -89,3 +89,9 @@ export function format(year, month, day, hour, minute, second, subSecondNanoseco
   const digits = precision === 'auto' ? -1 : precision === 'minute' ? -2 : precision;
   return hook('format', year, month, day, hour, minute, second, subSecondNanoseconds, digits);
 }
+
+// [years, months, weeks, days] between ISO epoch days, with largest unit
+// 0 year, 1 month, 2 week or 3 day; undefined outside the supported range.
+export function isoUntil(oneEpochDays, twoEpochDays, unitCode) {
+  return hook('isoUntil', oneEpochDays, twoEpochDays, unitCode);
+}
