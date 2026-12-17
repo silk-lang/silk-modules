@@ -43,7 +43,21 @@ interface Node {
 interface Keyframe {offset:number;declarations:string}
 /** A laid out text node, in surface layout units. */
 export interface UiTextRun {text:string;family:string;size:number;weight:number;x:number;y:number;width:number;rtl:boolean}
-export type UiMeasure=(text:string,family:string,size:number,weight:number)=>number|undefined
+/** Widest line and line count of a text broken at maxWidth, or unbroken when it is 0. */
+export type UiMeasure=(text:string,family:string,size:number,weight:number,maxWidth:number)=>{width:number;lines:number}|undefined
+// Without faces, estimate each character at 0.55em and break between words.
+const estimate=(text:string,size:number,maxWidth:number)=>{
+  const advance=(s:string)=>[...s].length*size*0.55,words=text.split(/\s+/).filter(Boolean)
+  if(!(maxWidth>0))return {width:advance(text),lines:1}
+  let width=0,lines=1,line=0
+  for(const word of words){
+    const w=advance(word)
+    if(line>0&&line+advance(' ')+w>maxWidth){lines++;line=w}
+    else line+=(line>0?advance(' '):0)+w
+    width=Math.max(width,line)
+  }
+  return {width,lines}
+}
 const inheritedKeys=['color','font-size','font-weight','font-family','direction','pointer-events']
 export class VelUi {
   private nodes=new Map<number,Node>()
@@ -112,11 +126,10 @@ export class VelUi {
         else props.delete(keys[key]!)
       },
       silkui_style:(id:number,state:number,p:number,n:number)=>{this.node(id).rules.set(state,read(p,n))},
-      silkui_measure:(id:number,size:number)=>{
-        const node=this.node(id),style=this.inherited(id)
-        const width=this.measure?.(node.text,style.get('font-family')??'',size,parseFloat(style.get('font-weight')??'')||400)
-        return width!==undefined&&width>=0?width:[...node.text].length*size*0.55
-      },
+      silkui_measure:(id:number,size:number)=>this.wrap(id,size,0).width,
+      // The widest line when every soft wrap opportunity breaks.
+      silkui_min_content:(id:number,size:number)=>this.wrap(id,size,0.01).width,
+      silkui_lines:(id:number,size:number,width:number)=>this.wrap(id,size,Math.max(width,0.01)).lines,
       silkui_draw:(id:number,kind:number,parent:number,state:number,x:number,y:number,w:number,h:number)=>{
         const hit={nodeId:id,minX:x,minY:y,maxX:x+w,maxY:y+h,ambiguous:false}
         const node=this.node(id)
@@ -149,6 +162,11 @@ export class VelUi {
         }
       },
     }})
+  }
+  private wrap(id:number,size:number,maxWidth:number){
+    const node=this.node(id),style=this.inherited(id)
+    const m=this.measure?.(node.text,style.get('font-family')??'',size,parseFloat(style.get('font-weight')??'')||400,maxWidth)
+    return m&&m.width>=0&&m.lines>=1?m:estimate(node.text,size,maxWidth)
   }
   private sheets=new Map<number,string>()
   // Returns the batch for the guest. Throws before any state changes.

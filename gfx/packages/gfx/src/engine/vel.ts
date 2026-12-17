@@ -207,13 +207,13 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   }
   private uiGuest(){
     const ui=new VelUi(this.mod.ui!)
-    if(this.mod.exports.vel_measure_text)ui.measure=(text,family,size,weight)=>{
+    if(this.mod.exports.vel_measure_text)ui.measure=(text,family,size,weight,maxWidth)=>{
       if(!this.token||!this.fontCount||!text)return undefined
       const body=encode(text),face=encode(family),bytes=new Uint8Array(body.length+face.length)
       bytes.set(body);bytes.set(face,body.length)
       this.put(bytes)
-      const width=this.run('measure_text',body.length,face.length,size,weight)
-      return width>=0?width:undefined
+      const width=this.run('measure_text',body.length,face.length,size,weight,maxWidth)
+      return width>=0?{width,lines:Math.max(1,this.host.counts[1]!)}:undefined
     }
     if(this.mod.exports.vel_text_path)ui.textPath=(text,family,size,weight,width,rtl)=>{
       if(!this.token||!this.fontCount)return undefined
