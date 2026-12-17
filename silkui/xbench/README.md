@@ -194,7 +194,7 @@ The engine under them differs as follows.
 
 - The model, `update` and `view` follow upstream: one lazy keyed region per feed item and per wall cell, `scrollTo` on the scroller, and layout listeners on the scroller and the feed that report the view and content heights.
 - The script is driven by Loom subscriptions: `listen(AnimationFrame)` while a step runs and `every` for the waits between steps.
-- `loom.tree.Driver.declarative` renders and diffs the view into the `silkui.Tree`. With `Ui.watch(true)` the Ui logs what it changed (`Ui.changes`: created, class, text, scrolled, released), and the app hands that log to the same `App` that vel-direct uses (`engine.vel`). A scroll change only moves the painted scroll group, as in vel-direct.
+- `loom.tree.Driver.declarative` renders and diffs the view into the `silkui.Tree`; the view's root box is the tree's root, as upstream. With `Ui.watch(true)` the Ui logs what it changed (`Ui.changes`: created, class, text, scrolled, released), and the app hands that log to the same `App` that vel-direct uses (`engine.vel`). `Ui.place` applies scroll offsets after layout; a scroll within the painted band only moves the scroll group, as in vel-direct.
 - A frame renders, applies the changes, lays out and delivers layout events until the view settles, at most 8 passes, as Silk's `frameRoot`.
 
 Build and run it as vel-direct (`build.sh` builds both). To compare with Silk, build `silk-loom` upstream with `tools/silk-native-build.sh` (one binary serves every scene; the runner wants it at `apps/silk-loom/out/<scene>/silk-loom`):
@@ -204,38 +204,40 @@ taskset -c 1-3 python3 runner/xbench_vel.py --xbench ../../../modules/silk-ui/xb
     run --suite cpu --runs 3 --apps silk-loom,vel-loom --scenes feed,wall,stream,churn
 ```
 
-Results on 2026-12-17 (session 10:38Z, `taskset -c 1-3`, 4 cores, vel 690, modules f87d6157f4), medians of 3 runs:
+Results on 2026-12-17 (session 13:18Z, `taskset -c 1-3`, 4 cores, vel 690, modules f87d6157f4), medians of 3 runs. This machine was slower than the one used for vel-direct's table above, so compare the columns, not the tables:
 
 | scene | measure | silk-loom | vel-loom |
 |---|---|---:|---:|
-| feed | first paint | 889 | 529 |
-| | scroll ms/frame | 8.22 | 5.69 |
-| | sweep ms/frame | 43.23 | 8.11 |
-| | mem loaded / swept | 311.6 / 315.8 | 341.7 / 343.8 |
-| wall | first paint | 61 | 34 |
-| | update ms/frame (cpu) | 8.17 (12.38) | 6.87 (6.83) |
-| | pan ms/frame | 0.21 | 0.25 |
-| | mem loaded / end | 60.9 / 69.3 | 28.3 / 30.1 |
-| stream | first paint | 253 | 170 |
-| | stream ms/frame | 13.88 | 9.73 |
-| | mem loaded / streamed | 147.6 / 156.7 | 130.2 / 134.8 |
-| churn | first paint | 13 | 48 |
-| | grow-1/2/3 ms/frame | 166 / 164 / 158 | 49 / 51 / 48 |
-| | clear-1/2/3 ms/frame | 41 / 37 / 33 | 15 / 13 / 12 |
-| | mem base / full-3 / empty-3 | 37.3 / 322.6 / 239.8 | 131.5 / 501.6 / 501.6 |
+| feed | first paint | 977 | 602 |
+| | scroll ms/frame | 10.34 | 11.60 |
+| | sweep ms/frame | 52.00 | 13.40 |
+| | mem loaded / swept | 311.1 / 314.7 | 341.6 / 343.5 |
+| wall | first paint | 71 | 37 |
+| | update ms/frame (cpu) | 10.79 (15.58) | 7.89 (7.80) |
+| | pan ms/frame | 0.34 | 0.29 |
+| | mem loaded / end | 60.8 / 69.2 | 28.9 / 30.7 |
+| stream | first paint | 313 | 176 |
+| | stream ms/frame | 16.55 | 15.07 |
+| | mem loaded / streamed | 147.1 / 156.1 | 130.4 / 135.2 |
+| churn | first paint | 16 | 63 |
+| | grow-1/2/3 ms/frame | 204 / 195 / 200 | 78 / 70 / 59 |
+| | clear-1/2/3 ms/frame | 58 / 41 / 50 | 29 / 28 / 29 |
+| | mem base / full-3 / empty-3 | 36.9 / 326.0 / 242.9 | 133.3 / 364.1 / 364.1 |
 
-Node and driver frame counts match in every scene (vel-loom has one more node: the Ui's container).
+Node and driver frame counts match in every scene. Run with `VEL_DIRECT_TRACE=1` for per-pass lines; the last lines give the time in each phase (`bench: phases-ms`).
 
 What is left:
 
-- **wall `pan` is 1.2x Silk.** Each pan frame renders the whole view again: 544 lazy cells are looked up by key and their ~2,900 entries are copied into the new arena (`Ui.reuse`). Silk's Loom does the same work in about 0.2 ms.
+- **feed `scroll` is 1.1x Silk.** A scroll frame renders the view (1,000 lazy items: about 6 ms, most of it copying the ~61,000 entries of the reused regions into the new render) and then `Tree.scrollTo` moves every node under the scroller (about 1.3 ms warm, 3 to 4 ms after the render has pushed the nodes out of the cache). Silk's tree scrolls without moving its nodes; see item 8 above.
 - **churn memory and first paint** are the engine's, not Loom's: see items 12 and 13 above.
-- **Layout listeners** are found by walking the whole tree after each layout pass (`Driver.observe`): about 0.9 ms a pass on stream (18,000 nodes).
+- **Layout listeners** are found by walking the whole tree after each layout pass (`Driver.observe`).
 
-Two fixes in Loom came out of this:
+Fixes in Loom that came out of this:
 
 - `Ui.lazy` was quadratic in the number of lazy regions: each reuse copied every nested mark of the last render. Marks now record where their nested marks start and are found through a hash index. A 100-item feed render went from 60 ms to under 0.5 ms.
-- The change log (`Ui.watch`) and `Node.scrollTo`, so a host with its own style and paint engine can follow the tree.
+- Entries are smaller: fields few nodes use (editing, selection, caret, ranges, ARIA texts) are kept beside them (`Arena.extras`), and the rest are ordered by size, so an entry went from 624 to 288 bytes. Reuse copies a region in one block.
+- `Ui.place` looks for anchored nodes only when the render has one (it scanned every entry each frame).
+- The change log (`Ui.watch`), so a host with its own style and paint engine can follow the tree.
 
 ## Slow paths (callgrind)
 
