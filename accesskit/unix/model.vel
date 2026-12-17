@@ -1,15 +1,22 @@
-// Adapted from AccessKit atspi_common/src/events.rs, © The AccessKit Authors.
-import accesskit { Tree, Node, TreeUpdate, ActionRequest, ActionData, Rect, NO_INDEX }
-import node { WindowBounds, StateSet, VALUE, SELECTION }
-import atspi { AtspiState }
+// Application state and AT-SPI events. Adapted from AccessKit
+// atspi_common/src/events.rs, © The AccessKit Authors.
+//
+// Each window keeps the tree before the latest change next to the current
+// one, so events compare a node's old and new state exactly as upstream
+// does, and a change only visits the nodes it touched.
+import accesskit { Tree, Node, TreeUpdate, TreeId, ActionRequest, ActionData, Rect, Affine, FilterResult,
+  CommonFilter, Cursor, NO_INDEX }
+import node { WindowBounds, StateSet, CoordType, states, extents, included, isFocused, politeness, rootWindow,
+  writeName, isSelected, isItemLike, isSelectionContainer, selectionContainer, supportsDocument }
+import text { Text, textOf, supportsTextRanges, count }
+import atspi { AtspiState, atspiRole }
 import common { Target, checked, NULL_PATH }
-import view { View, Item }
 import dbus { DBusError }
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
 import std.mem.allocator { AllocRef }
-import std.mem.ops { swap }
-import ranges
+import std.mem.layout { AllocError }
 
 pub enum EventKind { Object, Window, Document, CacheAdd, CacheRemove }
 pub enum EventData {
@@ -51,134 +58,443 @@ pub owned struct Window {
   pub id: u32,
   pub tree: Tree,
   pub bounds: WindowBounds,
-  pub view: View,
-  scratch: View,
+  // The tree as it was before the latest change, for events.
+  old: Tree,
+  // The node the toolkit focused, before resolving its active descendant.
+  focusId: u64,
+  oldFocusId: u64,
 }
 impl Window {
-  pub fn target(self: &Self,i: usize) -> Target {
+  pub fn target(self: &Self, i: usize) -> Target {
     if (i == NO_INDEX) return .App;
     return .Node(self.id,self.tree.entry(i).id);
   }
-  pub fn child(self: &Self,i: usize,index: i32,selected: bool) -> usize {
-    left := index;
-    if (left < 0) return NO_INDEX;
-    for (j := self.view.at(i).first; j != NO_INDEX; j = self.view.at(j).next) {
-      if (selected && !self.view.at(j).state.contains(.Selected)) continue;
-      if (left == 0) return j;
-      left--;
+  pub fn rawFocus(self: &Self) -> usize { return self.tree.index(self.focusId); }
+}
+
+fn copyUpdate(a: AllocRef, u: &TreeUpdate) -> Result<TreeUpdate,AllocError> {
+  out := TreeUpdate.make(a,u.focus);
+  out.tree = u.tree;
+  out.treeId = u.treeId;
+  try out.nodes.reserve(u.nodes.len());
+  for (i: usize = 0; i < u.nodes.len(); i++) {
+    e := &u.nodes.asSlice()[i];
+    try out.push(e.id,try e.node.copy());
+  }
+  return .Ok(out);
+}
+
+// The raw focus after an update. A subtree update names a local id, so
+// keep the previous raw focus while it still leads to the focus.
+fn rawFocusAfter(tree: &Tree, update: &TreeUpdate, previous: u64) -> u64 {
+  if (update.treeId.equals(TreeId.root())) return update.focus;
+  f := tree.focusInTree();
+  if (f == NO_INDEX) return previous;
+  p := tree.index(previous);
+  if (p == f) return previous;
+  if (p != NO_INDEX) {
+    if let .Some(d) = tree.node(p).activeDescendant() { if (d == tree.entry(f).id) return previous; }
+  }
+  return tree.entry(f).id;
+}
+
+fn sameOption(a: Option<bool>, b: Option<bool>) -> bool {
+  return match a {
+    .Some(x) => match b { .Some(y) => x == y, .None => false },
+    .None => match b { .Some(_) => false, .None => true },
+  };
+}
+
+fn isAdded(list: &[u64], id: u64) -> bool {
+  for (k: usize = 0; k < list.len; k++) if (list[k] == id) return true;
+  return false;
+}
+fn holds(list: &Vec<u64>, id: u64) -> bool {
+  for (k: usize = 0; k < list.len(); k++) if (list.asSlice()[k] == id) return true;
+  return false;
+}
+fn boundary(s: str, i: usize) -> bool { return i >= s.len || (s[i]&192) != 128; }
+
+// Collects the events of one change to one window.
+owned struct Collector {
+  a: AllocRef,
+  window: u32,
+  windowIndex: i32,
+  bounds: WindowBounds,
+  added: HashMap<u64,bool>,
+  removed: HashMap<u64,bool>,
+  checkedText: HashMap<u64,bool>,
+  selection: Vec<u64>,
+  selectionSet: HashMap<u64,bool>,
+  updated: HashMap<u64,bool>,
+  pending: Vec<u64>,
+  first: ByteBuf,
+  second: ByteBuf,
+  kids: Vec<u64>,
+  oldKids: Vec<u64>,
+}
+
+impl Collector {
+  fn make(a: AllocRef, window: u32, index: usize, bounds: WindowBounds) -> Self {
+    c: Self = { a,window,@cast<i32>(index),bounds,HashMap<u64,bool>.new(a),HashMap<u64,bool>.new(a),
+      HashMap<u64,bool>.new(a),Vec<u64>.new(a),HashMap<u64,bool>.new(a),HashMap<u64,bool>.new(a),Vec<u64>.new(a),
+      ByteBuf.new(a),ByteBuf.new(a),Vec<u64>.new(a),Vec<u64>.new(a) };
+    return c;
+  }
+  fn node(self: &Self, tree: &Tree, i: usize) -> Target { return .Node(self.window,tree.entry(i).id); }
+  fn push(self: &Self, out: &mut Vec<Event>, e: Event) -> Result<bool,DBusError> { return checked(out.push(e)); }
+  fn object(self: &Self, out: &mut Vec<Event>, t: Target, member: str, detail: str, d: i32, data: EventData)
+      -> Result<bool,DBusError> {
+    return checked(out.push(Event.object(t,member,detail,d,data)));
+  }
+  fn state(self: &Self, out: &mut Vec<Event>, tree: &Tree, i: usize, s: AtspiState, on: bool) -> Result<bool,DBusError> {
+    return self.object(out,self.node(tree,i),"StateChanged",s.eventName(),on ? 1 : 0,.Nothing);
+  }
+  fn text(self: &Self, s: str) -> Result<EventData,DBusError> {
+    return .Ok(.Text(try checked(ByteBuf.fromStr(self.a,s))));
+  }
+  fn cache(self: &Self, out: &mut Vec<Event>, kind: EventKind, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    e: Event = { self.node(tree,i),kind,kind == .CacheAdd ? "AddAccessible" : "RemoveAccessible","",0,0,EventData.Nothing };
+    return checked(out.push(e));
+  }
+  fn windowCreated(self: &Self, out: &mut Vec<Event>, tree: &Tree) -> Result<bool,DBusError> {
+    return self.object(out,.App,"ChildrenChanged","add",self.windowIndex,.Object(self.node(tree,0)));
+  }
+  fn windowDestroyed(self: &Self, out: &mut Vec<Event>, tree: &Tree) -> Result<bool,DBusError> {
+    return self.object(out,.App,"ChildrenChanged","remove",-1,.Object(self.node(tree,0)));
+  }
+  fn windowEvent(self: &mut Self, out: &mut Vec<Event>, tree: &Tree, member: str) -> Result<bool,DBusError> {
+    self.first.clear();
+    try checked(writeName(tree,0,&mut self.first));
+    e: Event = { self.node(tree,0),EventKind.Window,member,"",0,0,try self.text(self.first.asStr()) };
+    return checked(out.push(e));
+  }
+  fn activated(self: &mut Self, out: &mut Vec<Event>, tree: &Tree) -> Result<bool,DBusError> {
+    try self.windowEvent(out,tree,"Activate");
+    try self.state(out,tree,0,.Active,true);
+    return self.object(out,.App,"ActiveDescendantChanged","",0,.Object(self.node(tree,0)));
+  }
+  fn deactivated(self: &mut Self, out: &mut Vec<Event>, tree: &Tree) -> Result<bool,DBusError> {
+    try self.windowEvent(out,tree,"Deactivate");
+    return self.state(out,tree,0,.Active,false);
+  }
+
+  fn addNode(self: &mut Self, out: &mut Vec<Event>, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    id := tree.entry(i).id;
+    if (self.added.contains(&id)) return .Ok(false);
+    try checked(self.added.insert(id,true));
+    try self.cache(out,.CacheAdd,tree,i);
+    if (i == 0 && tree.node(i).accessRole() == .Window) try self.windowCreated(out,tree);
+    live := politeness(tree,i);
+    if (live != 0) {
+      self.first.clear();
+      if (try checked(writeName(tree,i,&mut self.first)))
+        try self.object(out,self.node(tree,i),"Announcement","",live,try self.text(self.first.asStr()));
     }
-    return NO_INDEX;
+    if (isSelected(tree.node(i))) try self.enqueueSelection(tree,i);
+    return .Ok(true);
   }
-}
-
-fn object(events: &mut Vec<Event>, t: Target, member: str, detail: str, d: i32, data: EventData)
-    -> Result<bool,DBusError> {
-  return checked(events.push(Event.object(t,member,detail,d,data)));
-}
-
-fn found(v: &View,i: usize) -> bool { return i != NO_INDEX && v.at(i).visible; }
-fn parentOf(v: &View,window: u32,i: usize) -> Target {
-  p := v.at(i).parent;
-  if (p == NO_INDEX) return .App;
-  return .Node(window,v.at(p).id);
-}
-
-fn textChange(a: AllocRef,events: &mut Vec<Event>,t: Target,before: str,after: str) -> Result<bool,DBusError> {
-  start: usize = 0;
-  while (start < before.len && start < after.len && before[start] == after[start]) start++;
-  while (start != 0 && start < before.len && (before[start]&192) == 128) start--;
-  tail: usize = 0;
-  while (tail < before.len-start && tail < after.len-start && before[before.len-tail-1] == after[after.len-tail-1]) tail++;
-  while (tail > 0 && (before[before.len-tail]&192) == 128) tail--;
-  for (i: usize = 0; i < 2; i++) {
-    text := i == 0 ? before : after;
-    part := text[start..text.len-tail];
-    if (part.len == 0) continue;
-    data := try checked(ByteBuf.fromStr(a,part));
-    e := Event.object(t,"TextChanged",i == 0 ? "delete" : "insert",ranges.count(before[..start]),.Text(data));
-    e.detail2 = ranges.count(part);
-    try checked(events.push(e));
+  fn addSubtree(self: &mut Self, out: &mut Vec<Event>, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    try self.addNode(out,tree,i);
+    f: CommonFilter = {};
+    c := Cursor.children(tree,i);
+    for (j := c.next(tree,&f); j != NO_INDEX; j = c.next(tree,&f)) try self.addSubtree(out,tree,j);
+    return .Ok(true);
   }
-  return .Ok(true);
-}
+  fn removeNode(self: &mut Self, out: &mut Vec<Event>, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    id := tree.entry(i).id;
+    if (self.removed.contains(&id)) return .Ok(false);
+    try checked(self.removed.insert(id,true));
+    if (i == 0 && tree.node(i).accessRole() == .Window) try self.windowDestroyed(out,tree);
+    try self.state(out,tree,i,.Defunct,true);
+    try self.cache(out,.CacheRemove,tree,i);
+    if (isSelected(tree.node(i))) try self.enqueueSelection(tree,i);
+    return .Ok(true);
+  }
+  fn removeSubtree(self: &mut Self, out: &mut Vec<Event>, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    f: CommonFilter = {};
+    c := Cursor.children(tree,i);
+    for (j := c.next(tree,&f); j != NO_INDEX; j = c.next(tree,&f)) try self.removeSubtree(out,tree,j);
+    return self.removeNode(out,tree,i);
+  }
+  fn enqueueSelection(self: &mut Self, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    if (!isItemLike(tree.node(i).accessRole())) return .Ok(false);
+    p := selectionContainer(tree,i);
+    if (p == NO_INDEX) return .Ok(false);
+    id := tree.entry(p).id;
+    if (self.selectionSet.contains(&id)) return .Ok(false);
+    try checked(self.selectionSet.insert(id,true));
+    return checked(self.selection.push(id));
+  }
+  fn finish(self: &Self, out: &mut Vec<Event>) -> Result<bool,DBusError> {
+    for (k: usize = 0; k < self.selection.len(); k++) {
+      id := self.selection.asSlice()[k];
+      if (!self.removed.contains(&id)) try self.object(out,.Node(self.window,id),"SelectionChanged","",0,.Nothing);
+    }
+    return .Ok(true);
+  }
 
-fn compare(a: AllocRef, events: &mut Vec<Event>, win: &Window, prev: usize, i: usize) -> Result<bool,DBusError> {
-  old := &win.scratch;
-  view := &win.view;
-  t := win.target(i);
-  x := old.at(prev);
-  y := view.at(i);
-  diff := x.state.bits ^ y.state.bits;
-  if (diff != 0) {
-    for (k: u32 = 1; k < 44; k++) {
-      if ((diff & (1u64 << @cast<u64>(k))) == 0) continue;
-      state := @cast<AtspiState>(k);
-      on := y.state.contains(state);
-      try object(events,t,"StateChanged",state.eventName(),on ? 1 : 0,.Nothing);
-      if (state == .Active) {
-        e: Event = { t, EventKind.Window, on ? "Activate" : "Deactivate", "",0,0,EventData.Nothing };
-        try checked(events.push(e));
-        if (on) try object(events,.App,"ActiveDescendantChanged","",0,.Object(t));
+  fn textInParent(self: &mut Self, out: &mut Vec<Event>, old: &Tree, oi: usize, tree: &Tree, ni: usize)
+      -> Result<bool,DBusError> {
+    before := match textOf(old,oi) { .Some(t) => t, .None => { return .Ok(false); }, };
+    after := match textOf(tree,ni) { .Some(t) => t, .None => { return .Ok(false); }, };
+    if (!supportsTextRanges(old,oi) || !supportsTextRanges(tree,ni)) return .Ok(false);
+    id := tree.entry(ni).id;
+    if (self.checkedText.contains(&id)) return .Ok(false);
+    try checked(self.checkedText.insert(id,true));
+    self.first.clear();
+    self.second.clear();
+    try checked(before.text(before.all(),&mut self.first));
+    try checked(after.text(after.all(),&mut self.second));
+    x := self.first.asStr();
+    y := self.second.asStr();
+    prefix: usize = 0;
+    while (prefix < x.len && prefix < y.len && x[prefix] == y[prefix]) prefix++;
+    if (prefix == x.len && prefix == y.len) return .Ok(false);
+    while (!boundary(x,prefix) || !boundary(y,prefix)) prefix--;
+    suffix: usize = 0;
+    while (suffix < x.len-prefix && suffix < y.len-prefix && x[x.len-1-suffix] == y[y.len-1-suffix]) suffix++;
+    while (!boundary(x,x.len-suffix) || !boundary(y,y.len-suffix)) suffix--;
+    start := @cast<i32>(count(y[..prefix]));
+    gone := x[prefix..x.len-suffix];
+    if (gone.len > 0) {
+      e := Event.object(self.node(tree,ni),"TextChanged","delete",start,try self.text(gone));
+      e.detail2 = @cast<i32>(count(gone));
+      try checked(out.push(e));
+    }
+    put := y[prefix..y.len-suffix];
+    if (put.len > 0) {
+      e := Event.object(self.node(tree,ni),"TextChanged","insert",start,try self.text(put));
+      e.detail2 = @cast<i32>(count(put));
+      try checked(out.push(e));
+    }
+    return .Ok(true);
+  }
+  fn textChange(self: &mut Self, out: &mut Vec<Event>, old: &Tree, oi: usize, tree: &Tree, ni: usize)
+      -> Result<bool,DBusError> {
+    role := tree.node(ni).accessRole();
+    if (role == .TextRun || role == .GenericContainer) {
+      a := old.filteredParent(oi);
+      b := tree.filteredParent(ni);
+      if (a == NO_INDEX || b == NO_INDEX) return .Ok(false);
+      return self.textInParent(out,old,a,tree,b);
+    }
+    return self.textInParent(out,old,oi,tree,ni);
+  }
+  fn caretMoved(self: &Self, out: &mut Vec<Event>, t: &Text) -> Result<bool,DBusError> {
+    if let .Some(p) = t.focus() {
+      return self.object(out,self.node(t.tree,t.root),"TextCaretMoved","",t.offset(p),.Nothing);
+    }
+    return .Ok(false);
+  }
+  fn selectionAppeared(self: &Self, out: &mut Vec<Event>, tree: &Tree, i: usize) -> Result<bool,DBusError> {
+    if (!supportsTextRanges(tree,i)) return .Ok(false);
+    t := match textOf(tree,i) { .Some(v) => v, .None => { return .Ok(false); }, };
+    if let .Some(r) = t.selection() {
+      if (!t.degenerate(r)) try self.object(out,self.node(tree,i),"TextSelectionChanged","",0,.Nothing);
+    }
+    return self.caretMoved(out,&t);
+  }
+  fn selectionChange(self: &Self, out: &mut Vec<Event>, old: &Tree, oi: usize, tree: &Tree, ni: usize)
+      -> Result<bool,DBusError> {
+    if (!supportsTextRanges(tree,ni)) return .Ok(false);
+    a := old.node(oi).textSelection();
+    b := tree.node(ni).textSelection();
+    same := match a {
+      .Some(x) => match b { .Some(y) => x.equals(y), .None => false },
+      .None => match b { .Some(_) => false, .None => true },
+    };
+    if (!isFocused(old,oi) || same) return .Ok(false);
+    wasRange := false;
+    if let .Some(t) = textOf(old,oi) {
+      if let .Some(r) = t.selection() { wasRange = !t.degenerate(r); }
+    }
+    t := match textOf(tree,ni) { .Some(v) => v, .None => { return .Ok(false); }, };
+    if let .Some(r) = t.selection() {
+      if (!t.degenerate(r) || wasRange) try self.object(out,self.node(tree,ni),"TextSelectionChanged","",0,.Nothing);
+    }
+    moved := match a {
+      .Some(x) => match b { .Some(y) => !x.focus.equals(y.focus), .None => true },
+      .None => match b { .Some(_) => true, .None => false },
+    };
+    if (moved) try self.caretMoved(out,&t);
+    return .Ok(true);
+  }
+
+  fn filteredChildren(tree: &Tree, i: usize, out: &mut Vec<u64>) -> Result<bool,DBusError> {
+    out.clear();
+    f: CommonFilter = {};
+    c := Cursor.children(tree,i);
+    for (j := c.next(tree,&f); j != NO_INDEX; j = c.next(tree,&f)) try checked(out.push(tree.entry(j).id));
+    return .Ok(true);
+  }
+  fn notifyChanges(self: &mut Self, out: &mut Vec<Event>, w: &Window, oi: usize, ni: usize) -> Result<bool,DBusError> {
+    old := &w.old;
+    tree := &w.tree;
+    t := self.node(tree,ni);
+    x := states(old,oi,true,old.index(w.oldFocusId));
+    y := states(tree,ni,true,tree.index(w.focusId));
+    diff := x.bits ^ y.bits;
+    for (k: u32 = 0; k < 64; k++) {
+      if (((diff >> @cast<u64>(k)) & 1) == 0 || k == @cast<u32>(AtspiState.Focused)) continue;
+      s := @cast<AtspiState>(k);
+      try self.object(out,t,"StateChanged",s.eventName(),y.contains(s) ? 1 : 0,.Nothing);
+    }
+    self.first.clear();
+    self.second.clear();
+    had := try checked(writeName(old,oi,&mut self.first));
+    has := try checked(writeName(tree,ni,&mut self.second));
+    if (had != has || self.first.asStr() != self.second.asStr()) {
+      try self.object(out,t,"PropertyChange","accessible-name",0,try self.text(self.second.asStr()));
+      live := politeness(tree,ni);
+      if (live != 0) try self.object(out,t,"Announcement","",live,try self.text(self.second.asStr()));
+    }
+    a := old.node(oi);
+    b := tree.node(ni);
+    sameDescription := match a.description() {
+      .Some(p) => match b.description() { .Some(q) => p == q, .None => false },
+      .None => match b.description() { .Some(_) => false, .None => true },
+    };
+    if (!sameDescription) {
+      d := match b.description() { .Some(q) => q, .None => "" };
+      try self.object(out,t,"PropertyChange","accessible-description",0,try self.text(d));
+    }
+    op := old.parent(oi);
+    np := tree.parent(ni);
+    if ((op == NO_INDEX) != (np == NO_INDEX) || (op != NO_INDEX && old.entry(op).id != tree.entry(np).id)) {
+      fp := tree.filteredParent(ni);
+      target := fp == NO_INDEX ? Target.App : self.node(tree,fp);
+      try self.object(out,t,"PropertyChange","accessible-parent",0,.Object(target));
+    }
+    role := atspiRole(b);
+    if (role != atspiRole(a)) try self.object(out,t,"PropertyChange","accessible-role",0,.Role(@cast<u32>(role)));
+    if let .Some(v) = b.numericValue() {
+      same := match a.numericValue() { .Some(p) => p == v, .None => false };
+      if (!same) try self.object(out,t,"PropertyChange","accessible-value",0,.Number(v));
+    }
+    sameBounds := match b.bounds() {
+      .Some(p) => match a.bounds() { .Some(q) => p.equals(q), .None => false },
+      .None => match a.bounds() { .Some(_) => false, .None => true },
+    };
+    ta := match a.transform() { .Some(m) => m, .None => Affine.identity() };
+    tb := match b.transform() { .Some(m) => m, .None => Affine.identity() };
+    if (!sameBounds || !tb.equals(ta)) {
+      if let .Some(r) = extents(tree,ni,&self.bounds,.Window) { try self.object(out,t,"BoundsChanged","",0,.Bounds(r)); }
+    }
+    try Self.filteredChildren(old,oi,&mut self.oldKids);
+    try Self.filteredChildren(tree,ni,&mut self.kids);
+    for (k: usize = 0; k < self.kids.len(); k++) {
+      id := self.kids.asSlice()[k];
+      if (!holds(&self.oldKids,id)) try self.object(out,t,"ChildrenChanged","add",@cast<i32>(k),.Object(.Node(self.window,id)));
+    }
+    for (k: usize = 0; k < self.oldKids.len(); k++) {
+      id := self.oldKids.asSlice()[k];
+      if (!holds(&self.kids,id)) try self.object(out,t,"ChildrenChanged","remove",-1,.Object(.Node(self.window,id)));
+    }
+    if (supportsDocument(b.accessRole()) && a.isBusy() && !b.isBusy()) {
+      e: Event = { t,EventKind.Document,"LoadComplete","",0,0,EventData.Nothing };
+      try checked(out.push(e));
+    }
+    return .Ok(true);
+  }
+
+  fn nodeUpdated(self: &mut Self, out: &mut Vec<Event>, w: &Window, oi: usize, ni: usize) -> Result<bool,DBusError> {
+    old := &w.old;
+    tree := &w.tree;
+    try self.textChange(out,old,oi,tree,ni);
+    before := old.filter(oi);
+    after := tree.filter(ni);
+    if (before != after) {
+      if (after == .Include) {
+        if (before == .ExcludeSubtree) try self.addSubtree(out,tree,ni);
+        else try self.addNode(out,tree,ni);
+      } else if (before == .Include) {
+        if (after == .ExcludeSubtree) try self.removeSubtree(out,old,oi);
+        else try self.removeNode(out,old,oi);
       }
-      if (state == .Selected && y.parent != NO_INDEX && (view.at(y.parent).interfaces & SELECTION) != 0)
-        try object(events,win.target(y.parent),"SelectionChanged","",0,.Nothing);
+      return .Ok(true);
     }
+    if (after != .Include) return .Ok(false);
+    try self.notifyChanges(out,w,oi,ni);
+    try self.selectionChange(out,old,oi,tree,ni);
+    if (!sameOption(tree.node(ni).isSelected(),old.node(oi).isSelected())) try self.enqueueSelection(tree,ni);
+    return .Ok(true);
   }
-  if (x.role != y.role) try object(events,t,"PropertyChange","accessible-role",0,.Role(@cast<u32>(y.role)));
-  if (old.name(prev) != view.name(i)) {
-    try object(events,t,"PropertyChange","accessible-name",0,.Text(try checked(ByteBuf.fromStr(a,view.name(i)))));
-    if (y.live != 0) try object(events,t,"Announcement","",y.live,.Text(try checked(ByteBuf.fromStr(a,view.name(i)))));
-  }
-  if (old.description(prev) != view.description(i))
-    try object(events,t,"PropertyChange","accessible-description",0,.Text(try checked(ByteBuf.fromStr(a,view.description(i)))));
-  if (x.numeric != y.numeric && (y.interfaces & VALUE) != 0) try object(events,t,"PropertyChange","accessible-value",0,.Number(y.numeric));
-  if (!x.bounds.equals(y.bounds)) try object(events,t,"BoundsChanged","",0,.Bounds(y.bounds));
-  if (old.text(prev) != view.text(i)) try textChange(a,events,t,old.text(prev),view.text(i));
-  if (x.caret != y.caret && y.caret >= 0) try object(events,t,"TextCaretMoved","",y.caret,.Nothing);
-  if ((x.caret != y.caret || x.anchor != y.anchor) && (x.caret != x.anchor || y.caret != y.anchor))
-    try object(events,t,"TextSelectionChanged","",0,.Nothing);
-  if (x.parent != NO_INDEX && y.parent != NO_INDEX && old.at(x.parent).id != view.at(y.parent).id) {
-    try object(events,parentOf(old,win.id,prev),"ChildrenChanged","remove",-1,.Object(t));
-    try object(events,t,"PropertyChange","accessible-parent",0,.Object(win.target(y.parent)));
-    try object(events,win.target(y.parent),"ChildrenChanged","add",y.index,.Object(t));
-  }
-  return .Ok(true);
-}
 
-fn refresh(a: AllocRef, win: &mut Window, events: &mut Vec<Event>, index: usize) -> Result<bool,DBusError> {
-  try checked(win.scratch.rebuild(&win.tree,win.bounds));
-  swap(&mut win.view,&mut win.scratch);
-  old := &win.scratch;
-  for (j := old.items.len(); j > 0;) {
-    j--;
-    item := old.at(j);
-    if (!item.visible) continue;
-    i := win.tree.index(item.id);
-    if (found(&win.view,i)) {
-      win.view.items.asMutSlice()[i].existed = true;
-      try compare(a,events,win,j,i);
-    } else {
-      t := Target.Node(win.id,item.id);
-      try object(events,t,"StateChanged","defunct",1,.Nothing);
-      e: Event = { t,EventKind.CacheRemove,"RemoveAccessible","",0,0,EventData.Nothing };
-      try checked(events.push(e));
-      if (item.parent == NO_INDEX || found(&win.view,win.tree.index(old.at(item.parent).id)))
-        try object(events,parentOf(old,win.id,j),"ChildrenChanged","remove",-1,.Object(t));
+  fn update(self: &mut Self, out: &mut Vec<Event>, w: &Window, id: u64) -> Result<bool,DBusError> {
+    oi := w.old.index(id);
+    ni := w.tree.index(id);
+    if (oi == NO_INDEX || ni == NO_INDEX) return .Ok(false);
+    return self.nodeUpdated(out,w,oi,ni);
+  }
+  fn mark(self: &mut Self, id: u64) -> Result<bool,DBusError> {
+    if (self.updated.contains(&id)) return .Ok(false);
+    try checked(self.updated.insert(id,true));
+    return checked(self.pending.push(id));
+  }
+
+  // Applies upstream's change handler to the difference of the two trees.
+  fn process(self: &mut Self, out: &mut Vec<Event>, w: &Window) -> Result<bool,DBusError> {
+    old := &w.old;
+    tree := &w.tree;
+    delta := tree.delta();
+    for (k: usize = 0; k < delta.added.len(); k++) {
+      i := tree.index(delta.added.asSlice()[k]);
+      if (i != NO_INDEX && included(tree,i)) try self.addNode(out,tree,i);
     }
+    // A node moves when its parent or its index changes. Only a new or
+    // changed node can have such a child.
+    self.pending.clear();
+    for (k: usize = 0; k < delta.updated.len(); k++) try self.mark(delta.updated.asSlice()[k]);
+    for (pass: usize = 0; pass < 2; pass++) {
+      list := pass == 0 ? &delta.added : &delta.updated;
+      for (k: usize = 0; k < list.len(); k++) {
+        p := tree.index(list.asSlice()[k]);
+        if (p == NO_INDEX) continue;
+        kids := tree.node(p).children();
+        graft := match tree.node(p).treeId() { .Some(_) => true, .None => false };
+        if (graft && p+1 < tree.end(p)) {
+          // A graft's child is its subtree's root.
+          child := tree.entry(p+1).id;
+          oc := old.index(child);
+          if (oc != NO_INDEX && (old.parent(oc) == NO_INDEX || old.entry(old.parent(oc)).id != tree.entry(p).id))
+            try self.mark(child);
+          continue;
+        }
+        for (c: usize = 0; c < kids.len; c++) {
+          oc := old.index(kids[c]);
+          if (oc == NO_INDEX) continue;
+          op := old.parent(oc);
+          if (op == NO_INDEX || old.entry(op).id != tree.entry(p).id || old.indexInParent(oc) != c) try self.mark(kids[c]);
+        }
+      }
+    }
+    for (k: usize = 0; k < self.pending.len(); k++) {
+      id := self.pending.asSlice()[k];
+      try self.update(out,w,id);
+    }
+    of := old.focus();
+    nf := tree.focus();
+    oldId: u64 = of == NO_INDEX ? 0 : old.entry(of).id;
+    newId: u64 = nf == NO_INDEX ? 0 : tree.entry(nf).id;
+    if ((of == NO_INDEX) != (nf == NO_INDEX) || oldId != newId) {
+      if (of != NO_INDEX && !self.updated.contains(&oldId) && tree.index(oldId) != NO_INDEX) try self.update(out,w,oldId);
+      if (nf != NO_INDEX && !self.updated.contains(&newId) && !isAdded(delta.added.asSlice(),newId)) try self.update(out,w,newId);
+      if (of == NO_INDEX) {
+        if (rootWindow(tree)) try self.activated(out,tree);
+      } else if (nf == NO_INDEX && rootWindow(old)) try self.deactivated(out,old);
+      if (nf != NO_INDEX) {
+        try self.state(out,tree,nf,.Focused,true);
+        try self.selectionAppeared(out,tree,nf);
+      }
+      if (of != NO_INDEX) try self.state(out,old,of,.Focused,false);
+    }
+    for (k: usize = 0; k < delta.removed.len(); k++) {
+      i := old.index(delta.removed.asSlice()[k]);
+      if (i != NO_INDEX && included(old,i)) try self.removeNode(out,old,i);
+    }
+    return self.finish(out);
   }
-  for (i: usize = 0; i < win.tree.len(); i++) {
-    item := win.view.at(i);
-    if (!item.visible || item.existed) continue;
-    t := win.target(i);
-    e: Event = { t,EventKind.CacheAdd,"AddAccessible","",0,0,EventData.Nothing };
-    try checked(events.push(e));
-    if (item.parent == NO_INDEX || win.view.at(item.parent).existed)
-      try object(events,win.target(item.parent),"ChildrenChanged","add",i == 0 ? @cast<i32>(index) : item.index,.Object(t));
-    if (item.state.contains(.Focused)) try object(events,t,"StateChanged","focused",1,.Nothing);
-    if (item.live > 0 && win.view.name(i).len > 0)
-      try object(events,t,"Announcement","",item.live,.Text(try checked(ByteBuf.fromStr(a,win.view.name(i)))));
-  }
-  return .Ok(true);
 }
 
 pub owned struct AppState {
@@ -207,47 +523,61 @@ impl AppState {
   pub fn addWindow(self: &mut Self, id: u32, initial: TreeUpdate, focused: bool, bounds: WindowBounds) -> Result<bool,DBusError> {
     if (self.windowIndex(id) != NO_INDEX) return .Ok(false);
     a := self.alloc;
-    win: Window = { id,Tree.make(a,focused),bounds,View.make(a),View.make(a) };
+    copy := try checked(copyUpdate(a,&initial));
+    focus := initial.focus;
+    win: Window = { id,Tree.make(a,focused),bounds,Tree.make(a,focused),focus,focus };
     if (!try checked(win.tree.update(initial))) return .Ok(false);
+    _ := try checked(win.old.update(copy));
     if (self.windows.isEmpty() && self.toolkitName.len() == 0) {
       try checked(self.toolkitName.pushStr(win.tree.toolkitName()));
       try checked(self.toolkitVersion.pushStr(win.tree.toolkitVersion()));
     }
-    try refresh(a,&mut win,&mut self.events,self.windows.len());
+    c := Collector.make(a,id,self.windows.len(),bounds);
+    try c.windowCreated(&mut self.events,&win.tree);
+    f := win.tree.focus();
+    if (f != NO_INDEX) try c.state(&mut self.events,&win.tree,f,.Focused,true);
     return checked(self.windows.push(win));
   }
   pub fn updateWindow(self: &mut Self,id: u32,update: TreeUpdate) -> Result<bool,DBusError> {
     at := self.windowIndex(id);
     if (at == NO_INDEX) return .Ok(false);
+    a := self.alloc;
     win := &mut self.windows.asMutSlice()[at];
+    copy := try checked(copyUpdate(a,&update));
     if (!try checked(win.tree.update(update))) return .Ok(false);
-    return refresh(self.alloc,win,&mut self.events,at);
+    win.focusId = rawFocusAfter(&win.tree,&copy,win.focusId);
+    c := Collector.make(a,id,at,win.bounds);
+    r := c.process(&mut self.events,win);
+    // Bring the old tree up to date even when collecting failed.
+    _ := try checked(win.old.update(copy));
+    win.oldFocusId = win.focusId;
+    try r;
+    return .Ok(true);
   }
   pub fn setWindowFocused(self: &mut Self,id: u32,focused: bool) -> Result<bool,DBusError> {
     at := self.windowIndex(id);
     if (at == NO_INDEX) return .Ok(false);
     win := &mut self.windows.asMutSlice()[at];
     win.tree.setHostFocus(focused);
-    return refresh(self.alloc,win,&mut self.events,at);
+    c := Collector.make(self.alloc,id,at,win.bounds);
+    r := c.process(&mut self.events,win);
+    win.old.setHostFocus(focused);
+    try r;
+    return .Ok(true);
   }
+  // Moving a window changes no node, so it sends no event.
   pub fn setWindowBounds(self: &mut Self,id: u32,bounds: WindowBounds) -> Result<bool,DBusError> {
     at := self.windowIndex(id);
     if (at == NO_INDEX) return .Ok(false);
-    win := &mut self.windows.asMutSlice()[at];
-    win.bounds = bounds;
-    return refresh(self.alloc,win,&mut self.events,at);
+    self.windows.asMutSlice()[at].bounds = bounds;
+    return .Ok(true);
   }
   pub fn removeWindow(self: &mut Self,id: u32) -> Result<bool,DBusError> {
     at := self.windowIndex(id);
     if (at == NO_INDEX) return .Ok(false);
     win := &self.windows.asSlice()[at];
-    try object(&mut self.events,.App,"ChildrenChanged","remove",-1,.Object(win.target(0)));
-    for (i := win.tree.len(); i > 0;) {
-      i--;
-      if (!win.view.at(i).visible) continue;
-      e: Event = { win.target(i),EventKind.CacheRemove,"RemoveAccessible","",0,0,EventData.Nothing };
-      try checked(self.events.push(e));
-    }
+    c := Collector.make(self.alloc,id,at,win.bounds);
+    try c.windowDestroyed(&mut self.events,&win.tree);
     _ := self.windows.remove(at);
     return .Ok(true);
   }

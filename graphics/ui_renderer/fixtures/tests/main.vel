@@ -1,100 +1,497 @@
+// Renders the fixture scenes with the CPU reference and with UiRenderer into
+// RGBA8 and BGRA8 targets, drawn and drawn readable, and compares them within
+// each fixture's tolerance, as graphics/modules/ui_renderer/tests does. Then:
+// a renderer reused across scenes and from kept instances draws the same bytes,
+// a compositor scroll and compositor layer overrides match freshly packed
+// scenes, offscreen transformed layers composite, surface sprites follow their
+// texture, and text correction follows TextSettings.correct.
+//
+// Exits 0 when every check passes, 1 on a mismatch, 2 and up on an error.
 import modules { graphics }
 import fixtures { uiFixtures }
-import renderer { UiRenderer, GpuAtlas, TextSettings, compare }
-import webgpu { Device, GpuError }
+import renderer { UiRenderer, GpuAtlas, TextSettings, Comparison, Tolerance, compare, pickFormat, isBgra, readbackStride, readbackSize }
+import webgpu { Device, GpuError, Handle }
 import webgpu_sys as sys
 import std.mem { AllocRef, makeSystemAllocator }
 import std.io
 import std.encoding.endian { writeU32Be }
+import std.fmt
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs
 
-fn suite(a: AllocRef, g: &mut Device, format: u32) -> Result<i32,GpuError> {
-  g.pushValidation();
-  renderer := try UiRenderer.make(a,g,format,"../../shaders");
-  renderer.text = TextSettings.none();
-  scene := graphics.Scene.make(a);
-  atlas := GpuAtlas.make(a);
-  cpuAtlas := graphics.Atlas.new(a,{64,64,2,1});
-  tiles: uiFixtures.Tiles = {};
-  if let .Err(_) = tiles.init(&mut cpuAtlas) { return .Ok(40); }
-  if let .Err(_) = uiFixtures.dense(&mut scene,tiles.glyph,1280,800,16,20,9) { return .Ok(43); }
-  if let .Err(_) = scene.finish() { return .Ok(44); }
-  if (scene.primitiveCount() != 3521) return .Ok(45);
-  scene.clear();
-  if let .Err(_) = uiFixtures.tiledLayers(&mut scene,1280,800,8,5) { return .Ok(46); }
-  if let .Err(_) = scene.finish() { return .Ok(47); }
-  if (scene.layerCount() != 41) return .Ok(48);
-  try atlas.sync(g,&cpuAtlas);
-  try atlas.write(g,&cpuAtlas,tiles.glyph,tiles.coverage);
-  try atlas.write(g,&cpuAtlas,tiles.image,tiles.checker);
-  try atlas.write(g,&cpuAtlas,tiles.ramp,tiles.alphas);
-  textures: [2]graphics.SceneTexture = {
-    {tiles.glyph.texture,64,tiles.mono},{tiles.image.texture,64,tiles.color}
-  };
-  output := try g.texture(240,180,format,1,sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
-  view := try g.textureView(output);
+const WIDTH: u32 = 240;
+const HEIGHT: u32 = 180;
+const BYTES: usize = 172800;
+
+fn span(x0: f32, y0: f32, x1: f32, y1: f32) -> graphics.Bounds { return graphics.Bounds.rect(x0,y0,x1-x0,y1-y0); }
+fn window() -> graphics.ContentMask { return graphics.ContentMask.new(span(0,0,240,180)); }
+fn exact() -> Tolerance { t: Tolerance = {0,0,0}; return t; }
+
+// A failing comparison leaves its two 240 x 180 RGBA pictures in the temporary directory.
+fn dump(a: AllocRef, name: str, cpu: &[u8], gpu: &[u8]) {
+  for (k: usize = 0; k < 2; k++) {
+    path := ByteBuf.new(a);
+    _ := path.pushStr("/tmp/ui-renderer-");
+    for (i: usize = 0; i < name.len; i++) { c: u8 = name[i] == 32 ? 45 : name[i]; _ := path.push(c); }
+    _ := path.pushStr(k == 0 ? "-expected.rgba" : "-actual.rgba");
+    _ := fs.writeFile(a,path.asStr(),k == 0 ? cpu : gpu);
+  }
+}
+// Prints how far `gpu` is from `cpu` and returns whether it is within `t`.
+fn check(a: AllocRef, name: str, target: str, cpu: &[u8], gpu: &[u8], t: Tolerance) -> bool {
+  result := compare(cpu,gpu,WIDTH);
+  ok := result.within(t);
+  log := ByteBuf.new(a);
+  match fmt.formatToBuf(&mut log,"max {max}, over 8 {over}, mean {mean}, worst pixel ({worstX}, {worstY})",&result) {
+    .Ok(_) => {
+      io.print(name); io.print(" ("); io.print(target); io.print("): "); io.print(log.asStr());
+      io.println(ok ? "" : "  FAIL");
+    },
+    .Err(_) => {}
+  }
+  if (!ok) dump(a,name,cpu,gpu);
+  return ok;
+}
+fn report(name: str, ok: bool) -> bool {
+  io.print(name);
+  io.println(ok ? ": ok" : ": FAIL");
+  return ok;
+}
+
+// A render target, its view and a buffer to read it back through.
+struct Target { texture: Handle, view: Handle, readback: Handle, bgra: bool }
+fn target(g: &mut Device, bgra: bool) -> Result<Target,GpuError> {
+  format := bgra ? sys.WGPUTextureFormat_BGRA8Unorm : sys.WGPUTextureFormat_RGBA8Unorm;
+  texture := try g.texture(WIDTH,HEIGHT,format,1,sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
+  view := try g.textureView(texture);
   readback := try g.buffer(1024*180,sys.WGPUBufferUsage_MapRead|sys.WGPUBufferUsage_CopyDst);
+  out: Target = {texture,view,readback,bgra};
+  return .Ok(out);
+}
+// The target read back as tightly packed RGBA bytes.
+fn readBack(a: AllocRef, g: &mut Device, t: &Target) -> Result<Vec<u8>,GpuError> {
+  try g.begin();
+  pitch := try g.copyTexture(t.texture,t.readback,0);
+  try g.submit();
+  padded := match Vec<u8>.zeroed(a,1024*180) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+  try g.readBuffer(t.readback,0,padded.asMutSlice());
+  out := match Vec<u8>.zeroed(a,BYTES) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+  data := padded.asSlice();
+  dst := out.asMutSlice();
+  for (i: usize = 0; i < BYTES/4; i++) {
+    k := i/240*@cast<usize>(pitch)+(i%240)*4;
+    dst[i*4] = t.bgra ? data[k+2] : data[k];
+    dst[i*4+1] = data[k+1];
+    dst[i*4+2] = t.bgra ? data[k] : data[k+2];
+    dst[i*4+3] = data[k+3];
+  }
+  return .Ok(out);
+}
+// Draw `scene` with `r` onto `t`, readable or not, and read it back.
+fn render(a: AllocRef, g: &mut Device, r: &mut UiRenderer, scene: &graphics.Scene, atlas: &GpuAtlas,
+    t: &Target, readable: bool) -> Result<Vec<u8>,GpuError> {
+  g.pushValidation();
+  if (readable) try r.drawReadable(g,scene,atlas,t.texture,t.view,WIDTH,HEIGHT,0);
+  else try r.draw(g,scene,atlas,t.view,WIDTH,HEIGHT,0);
   try g.popValidation();
+  return readBack(a,g,t);
+}
+// Whether pixel (x, y) of `p` is within 10 of the RGBA bytes `want` in every channel.
+fn near(p: &[u8], x: u32, y: u32, r: u32, gr: u32, b: u32, al: u32) -> bool {
+  at := @cast<usize>((y*WIDTH+x)*4);
+  want: [4]u32 = {r,gr,b,al};
+  for (i: usize = 0; i < 4; i++) {
+    have := @cast<u32>(p[at+i]);
+    d := have > want[i] ? have-want[i] : want[i]-have;
+    if (d > 10) return false;
+  }
+  return true;
+}
+
+// The fixtures, their CPU pictures and the GPU atlas they sample.
+owned struct Suite {
+  scene: graphics.Scene,
+  cpuAtlas: graphics.Atlas,
+  tiles: uiFixtures.Tiles,
+  atlas: GpuAtlas,
+}
+impl Suite {
+  fn make(a: AllocRef, g: &mut Device) -> Result<Self,GpuError> {
+    s: Self = { .scene = graphics.Scene.make(a), .cpuAtlas = graphics.Atlas.new(a,{64,64,2,1}), .atlas = GpuAtlas.make(a) };
+    if let .Err(_) = s.tiles.init(&mut s.cpuAtlas) { return .Err(.InvalidState); }
+    try s.atlas.sync(g,&s.cpuAtlas);
+    try s.atlas.write(g,&s.cpuAtlas,s.tiles.glyph,s.tiles.coverage);
+    try s.atlas.write(g,&s.cpuAtlas,s.tiles.image,s.tiles.checker);
+    try s.atlas.write(g,&s.cpuAtlas,s.tiles.ramp,s.tiles.alphas);
+    return .Ok(s);
+  }
+  fn load(self: &mut Self, index: u32) -> bool {
+    return match self.tiles.fixture(&mut self.scene,index) { .Ok(ok) => ok, .Err(_) => false };
+  }
+  // The CPU picture of the loaded fixture, as RGBA bytes.
+  fn cpu(self: &Self, a: AllocRef) -> Option<Vec<u8>> {
+    pixels: [43200]u32 = {};
+    textures: [2]graphics.SceneTexture = {
+      {self.tiles.glyph.texture,64,self.tiles.mono},{self.tiles.image.texture,64,self.tiles.color}
+    };
+    if (match graphics.drawScene(a,&self.scene,WIDTH,pixels,textures) { .Ok(ok) => !ok, .Err(_) => true }) return .None;
+    out := match Vec<u8>.zeroed(a,BYTES) { .Ok(v) => v, .Err(_) => { return .None; } };
+    for (i: usize = 0; i < 43200; i++) writeU32Be(out.asMutSlice(),i*4,pixels[i]);
+    return .Some(out);
+  }
+}
+
+fn tolerance(index: u32) -> Tolerance {
+  t: Tolerance = index == uiFixtures.COUNT-1 ? {1,0,0.1} : {48,0.006,0.5};
+  return t;
+}
+
+// Every fixture in both formats, drawn and drawn readable.
+fn fixtures(a: AllocRef, g: &mut Device, s: &mut Suite, rgba: &mut UiRenderer, bgra: &mut UiRenderer) -> Result<bool,GpuError> {
+  ok := true;
+  plain := try target(g,false);
+  swapped := try target(g,true);
   for (index: u32 = 0; index < uiFixtures.COUNT; index++) {
-    io.println(uiFixtures.name(index));
-    if (match tiles.fixture(&mut scene,index) { .Ok(ok) => !ok, .Err(_) => true }) return .Ok(41);
+    if (!s.load(index)) return .Err(.InvalidState);
     if (index == 5) {
-      // Both renderers consume the same prepared stops. Verify the input
-      // alpha as well, so an incorrectly faded ramp cannot pass by agreement.
+      // Both renderers consume the same prepared stops. Verify the input alpha as well, so an
+      // incorrectly faded ramp cannot pass by agreement.
       checked: usize = 0;
-      for (j: usize = 0; j < scene.count(0,.Quad); j++) {
-        range := scene.primitive(0,.Quad,j).background.stops;
+      for (j: usize = 0; j < s.scene.count(0,.Quad); j++) {
+        range := s.scene.primitive(0,.Quad,j).background.stops;
         if (range.length <= 2) continue;
-        stops := scene.stopsOf(range);
+        stops := s.scene.stopsOf(range);
         if ((stops[0].color&255) != 255 || (stops[stops.len/2].color&255) != 224 ||
-            (stops[stops.len-1].color&255) != 192) return .Ok(49);
+            (stops[stops.len-1].color&255) != 192) ok = false;
         checked++;
       }
-      if (checked != 7) return .Ok(49);
+      if (checked != 7) ok = report("gradient stop alphas",false) && ok;
     }
-    g.pushValidation();
-    try g.begin();
-    try renderer.encode(g,&scene,&atlas,view,240,180,0);
-    pitch := try g.copyTexture(output,readback,0);
-    try g.submit();
-    try g.popValidation();
-    cpu: [43200]u32 = {};
-    if (match graphics.drawScene(a,&scene,240,cpu,textures) { .Ok(ok) => !ok, .Err(_) => true }) return .Ok(42);
-    data: [184320]u8 = {};
-    try g.readBuffer(readback,0,data);
-    expected: [172800]u8 = {};
-    bgra := format == sys.WGPUTextureFormat_BGRA8Unorm;
-    for (i: usize = 0; i < 43200; i++) {
-      writeU32Be(expected,i*4,cpu[i]);
-      k := i/240*pitch+(i%240)*4;
-      r := data[k];
-      b := data[k+2];
-      data[i*4] = bgra ? b : r;
-      data[i*4+1] = data[k+1];
-      data[i*4+2] = bgra ? r : b;
-      data[i*4+3] = data[k+3];
-    }
-    diff := compare(expected,data[..172800],240);
-    if (index == 15) {
-      if (!diff.within({1,0,0.1})) return .Ok(75);
-    } else if (!diff.within({48,0.006,0.5})) return .Ok(60+@cast<i32>(index));
+    expected := match s.cpu(a) { .Some(v) => v, .None => { return .Err(.InvalidState); } };
+    name := uiFixtures.name(index);
+    t := tolerance(index);
+    first := try render(a,g,rgba,&s.scene,&s.atlas,&plain,false);
+    ok = check(a,name,"rgba8",expected.asSlice(),first.asSlice(),t) && ok;
+    second := try render(a,g,bgra,&s.scene,&s.atlas,&swapped,false);
+    ok = check(a,name,"bgra8",expected.asSlice(),second.asSlice(),t) && ok;
+    // A target that is read back gives the same picture as one that is copied out.
+    third := try render(a,g,rgba,&s.scene,&s.atlas,&plain,true);
+    ok = check(a,name,"rgba8, read back",expected.asSlice(),third.asSlice(),t) && ok;
+    fourth := try render(a,g,bgra,&s.scene,&s.atlas,&swapped,true);
+    ok = check(a,name,"bgra8, read back",expected.asSlice(),fourth.asSlice(),t) && ok;
   }
+
+  // The renderer keeps its buffers and layer textures; drawing the layered scenes again after
+  // the others must give the same bytes, and so must the gradients with their ramps.
+  for (again: u32 = 3; again < uiFixtures.COUNT-1; again++) {
+    if (!s.load(again)) return .Err(.InvalidState);
+    name := uiFixtures.name(again);
+    first := try render(a,g,rgba,&s.scene,&s.atlas,&plain,false);
+    if (!s.load(0)) return .Err(.InvalidState);
+    _ := try render(a,g,rgba,&s.scene,&s.atlas,&plain,false);
+    if (!s.load(again)) return .Err(.InvalidState);
+    second := try render(a,g,rgba,&s.scene,&s.atlas,&plain,false);
+    ok = check(a,name,"drawn again",first.asSlice(),second.asSlice(),exact()) && ok;
+    // And once more from the instances the renderer holds, without packing the scene again.
+    rgba.reuseInstances();
+    third := try render(a,g,rgba,&s.scene,&s.atlas,&plain,false);
+    ok = check(a,name,"drawn again, instances kept",second.asSlice(),third.asSlice(),exact()) && ok;
+  }
+  return .Ok(ok);
+}
+
+// A scroll of a scene the renderer holds, drawn from the instances it kept: the picture is the
+// one a renderer that never saw the scene draws at those positions, and it did move.
+fn rescroll(a: AllocRef, g: &mut Device, s: &mut Suite, r: &mut UiRenderer) -> Result<bool,GpuError> {
+  index: u32 = 7;
+  if (!s.load(index)) return .Err(.InvalidState);
+  name := uiFixtures.name(index);
+  t := try target(g,false);
+  baseInst := r.instanceUploads();
+  baseProps := r.propertyUploads();
+  painted := try render(a,g,r,&s.scene,&s.atlas,&t,false);
+  afterInst := r.instanceUploads();
+  lastProps := r.propertyUploads();
+  ok := afterInst == baseInst+1 && lastProps == baseProps+1;
+  if (!ok) io.println("scrolled (initial): unexpected upload counters");
+  offsets: [3]f32 = {61,3.5,140};
+  for (step: usize = 0; step < 3; step++) {
+    moved: [1]graphics.ScrollPosition = { {3,9,offsets[step],0,40,0,200} };
+    try r.setScrolls(moved);
+    r.reuseInstances();
+    kept := try render(a,g,r,&s.scene,&s.atlas,&t,false);
+    if (r.instanceUploads() != afterInst) { io.println("scrolled again: expected no instance uploads"); ok = false; }
+    if (r.propertyUploads() != lastProps+1) { io.println("scrolled again: expected one property upload"); ok = false; }
+    lastProps = r.propertyUploads();
+    fresh := try UiRenderer.make(a,g,sys.WGPUTextureFormat_RGBA8Unorm,"../../shaders");
+    fresh.setTextSettings(TextSettings.none());
+    try fresh.setScrolls(moved);
+    packed := try render(a,g,&mut fresh,&s.scene,&s.atlas,&t,false);
+    ok = check(a,name,"scrolled again, instances kept",packed.asSlice(),kept.asSlice(),exact()) && ok;
+    differs := false;
+    for (i: usize = 0; i < BYTES; i++) {
+      if (kept.asSlice()[i] != painted.asSlice()[i]) { differs = true; break; }
+    }
+    if (!differs) { io.println("scrolled again: the scroll moved nothing"); ok = false; }
+  }
+  none: [0]graphics.ScrollPosition = {};
+  try r.setScrolls(none[..]);
+  return .Ok(report("compositor scroll",ok));
+}
+
+// The overridden scene, or with `applied` the scene those overrides paint directly.
+fn buildOverrides(s: &mut graphics.Scene, position: graphics.ScrollPosition, link: graphics.ScrollLink,
+    applied: bool, transform: graphics.Transform, opacity: f32) -> bool {
+  red: u32 = 0xff0000ffu32;
+  green: u32 = 0x00ff00ffu32;
+  blue: u32 = 0x0000ffffu32;
+  if let .Err(_) = s.setScroll(position) { return false; }
+  if let .Err(_) = s.pushScrollGroup(link,window()) { return false; }
+  if (applied) {
+    if let .Err(_) = s.pushTransformLayer(span(10,25,90,105),graphics.ContentMask.new(span(60,40,105,90)),{0.5,graphics.Blend.Normal},transform) { return false; }
+  } else {
+    if let .Err(_) = s.pushTaggedTransformLayer(11,span(10,25,90,105),window(),{1,graphics.Blend.Normal},graphics.identity()) { return false; }
+  }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(20,35,60,75),window(),red)) { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  if (applied) {
+    if let .Err(_) = s.pushEffectLayer(span(120,20,200,100),window(),{opacity,graphics.Blend.Normal},graphics.LayerEffects.none()) { return false; }
+  } else {
+    if let .Err(_) = s.pushTaggedEffectLayer(22,span(120,20,200,100),window(),{0,graphics.Blend.Normal},graphics.LayerEffects.none()) { return false; }
+  }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(120,20,170,70),window(),green)) { return false; }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(140,40,190,90),window(),blue)) { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  if let .Err(_) = s.finish() { return false; }
+  return true;
+}
+
+fn buildOffscreen(s: &mut graphics.Scene) -> bool {
+  full := graphics.ContentMask.new(span(-10000,-10000,10000,10000));
+  if let .Err(_) = s.setScroll({42,0,2000,0,0,0,4000}) { return false; }
+  link: graphics.ScrollLink = {42,graphics.ScrollAxis.content(),graphics.ScrollAxis.content()};
+  if let .Err(_) = s.pushScrollGroup(link,window()) { return false; }
+  // Maps (-300, 2000) to (20, 2020) at half scale; the scroll puts it at (20, 20) to (120, 120).
+  outer := graphics.matrix(0.5,0,0,0.5,170,1020);
+  if let .Err(_) = s.pushTransformLayer(span(-300,2000,-100,2200),graphics.ContentMask.new(span(0,2000,240,2180)),{1,graphics.Blend.Normal},outer) { return false; }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(-300,2000,-100,2200),full,0xff0000ffu32)) { return false; }
+  inner := graphics.matrix(0.5,0,0,0.5,-100,1050);
+  if let .Err(_) = s.pushTransformLayer(span(-240,2060,-160,2140),full,{1,graphics.Blend.Normal},inner) { return false; }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(-240,2060,-160,2140),full,0x0000ffffu32)) { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  // Not inlined: two quads under opacity 0.9, rotated and moved left past a clip at x = 160.
+  c: f64 = 0.9848077;
+  sn: f64 = -0.1736482;
+  rotated := graphics.matrix(c,sn,-sn,c,150,100);
+  if let .Err(_) = s.pushTransformLayer(span(-40,-40,60,40),graphics.ContentMask.new(span(160,20,230,160)),{0.9,graphics.Blend.Normal},rotated) { return false; }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(-40,-40,60,40),full,0x00ff00ffu32)) { return false; }
+  if let .Err(_) = s.submit(graphics.Primitive.quad(span(-30,-30,50,30),full,0x00ff00ffu32)) { return false; }
+  if let .Err(_) = s.popLayer() { return false; }
+  if let .Err(_) = s.finish() { return false; }
+  return true;
+}
+
+// Compositor layer overrides animate an inline transform layer (transform, opacity and clip) and
+// a multi-primitive effect layer (opacity 0 faded in) without packing instances again, and match
+// freshly painted scenes pixel for pixel.
+fn overrides(a: AllocRef, g: &mut Device, atlas: &GpuAtlas) -> Result<bool,GpuError> {
+  position: graphics.ScrollPosition = {15,0,15,0,0,0,100};
+  link: graphics.ScrollLink = {15,graphics.ScrollAxis.fixed(),graphics.ScrollAxis.content()};
+  base := graphics.Scene.make(a);
+  if (!buildOverrides(&mut base,position,link,false,graphics.identity(),0)) return .Err(.Allocation);
+  t := try target(g,false);
+  r := try UiRenderer.make(a,g,sys.WGPUTextureFormat_RGBA8Unorm,"../../shaders");
+  r.setTextSettings(TextSettings.none());
+  initial := try render(a,g,&mut r,&base,atlas,&t,false);
+  inst := r.instanceUploads();
+  props := r.propertyUploads();
+  ok := inst == 1 && props == 1;
+  ok = near(initial.asSlice(),150,50,0,0,0,0) && ok;
+
+  items: [2]graphics.LayerOverride = { graphics.LayerOverride.empty(11),graphics.LayerOverride.empty(22) };
+  items[0].hasOpacity = true;
+  items[0].opacity = 0.5;
+  items[0].hasTransform = true;
+  items[0].transform = graphics.translate(35,15);
+  items[0].hasClip = true;
+  items[0].clip = graphics.ContentMask.new(span(60,40,105,90));
+  items[1].hasOpacity = true;
+  items[1].opacity = 0.6;
+  try r.setLayerOverrides(items);
+  r.reuseInstances();
+  _ := try render(a,g,&mut r,&base,atlas,&t,false);
+  ok = r.instanceUploads() == inst && r.propertyUploads() == props+1 && ok;
+
+  // Transform and opacity again on a third frame, without packing instances.
+  items[0].transform = graphics.translate(40,20);
+  items[1].opacity = 0.4;
+  try r.setLayerOverrides(items);
+  r.reuseInstances();
+  frame := try render(a,g,&mut r,&base,atlas,&t,false);
+  ok = r.instanceUploads() == inst && r.propertyUploads() == props+2 && ok;
+
+  expected := graphics.Scene.make(a);
+  if (!buildOverrides(&mut expected,position,link,true,items[0].transform,0.4)) return .Err(.Allocation);
+  fresh := try UiRenderer.make(a,g,sys.WGPUTextureFormat_RGBA8Unorm,"../../shaders");
+  fresh.setTextSettings(TextSettings.none());
+  direct := try render(a,g,&mut fresh,&expected,atlas,&t,false);
+  ok = check(a,"layer overrides","gpu parity",direct.asSlice(),frame.asSlice(),exact()) && ok;
+  return .Ok(report("layer overrides (kept instances)",ok));
+}
+
+// Transformed layers whose source lies far below the viewport or at negative coordinates,
+// including one nested in another, still composite; and a rotated layer clipped by a vertical
+// mask is clipped vertically rather than along the rotation.
+fn offscreen(a: AllocRef, g: &mut Device, r: &mut UiRenderer, atlas: &GpuAtlas) -> Result<bool,GpuError> {
+  s := graphics.Scene.make(a);
+  if (!buildOffscreen(&mut s)) return .Err(.Allocation);
+  t := try target(g,false);
+  p := try render(a,g,r,&s,atlas,&t,false);
+  picture := p.asSlice();
+  ok := near(picture,30,30,255,0,0,255);
+  ok = near(picture,70,70,0,0,255,255) && ok;
+  ok = near(picture,156,80,0,0,0,0) && ok;
+  ok = near(picture,156,115,0,0,0,0) && ok;
+  ok = near(picture,165,80,0,230,0,230) && ok;
+  ok = near(picture,165,115,0,230,0,230) && ok;
+  if (!ok) dump(a,"offscreen transform layers",picture,picture);
+  return .Ok(report("offscreen transform layers",ok));
+}
+
+// A surface sprite draws the texture registered for its id, clipped to its rounded corners; an
+// unregistered surface draws nothing. The texture is a 2 x 2 RGBA8 one the renderer does not own.
+fn surfaces(a: AllocRef, g: &mut Device, r: &mut UiRenderer, bgra: bool) -> Result<bool,GpuError> {
+  surface := try g.texture(2,2,sys.WGPUTextureFormat_RGBA8Unorm,1,sys.WGPUTextureUsage_TextureBinding|sys.WGPUTextureUsage_CopyDst);
+  first: [16]u8 = {255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255};
+  try g.writeTexture(surface,first);
+  view := try g.textureView(surface);
+  s := graphics.Scene.make(a);
+  sprite := graphics.Primitive.surface(graphics.Bounds.rect(16,16,64,64),window(),7,2,2);
+  sprite.cornerRadii = graphics.Radii.uniform(16);
+  if let .Err(_) = s.submit(sprite) { return .Err(.Allocation); }
+  if let .Err(_) = s.submit(graphics.Primitive.surface(graphics.Bounds.rect(100,16,32,32),window(),9,2,2)) { return .Err(.Allocation); }
+  if let .Err(_) = s.finish() { return .Err(.Allocation); }
+  cpuAtlas := graphics.Atlas.new(a,{64,64,2,1});
+  textures := GpuAtlas.make(a);
+  try textures.sync(g,&cpuAtlas);
+  t := try target(g,bgra);
+  try r.setSurface(7,view);
+  drawn := try render(a,g,r,&s,&textures,&t,false);
+  p := drawn.asSlice();
+  // Texel centers land a quarter and three quarters of the way across the square.
+  ok := near(p,32,32,255,0,0,255);
+  ok = near(p,64,32,0,255,0,255) && ok;
+  ok = near(p,32,64,0,0,255,255) && ok;
+  ok = near(p,64,64,255,255,255,255) && ok;
+  // The rounded corner clips, the unregistered surface and the rest of the target stay clear.
+  ok = near(p,17,17,0,0,0,0) && ok;
+  ok = near(p,116,32,0,0,0,0) && ok;
+  ok = near(p,90,90,0,0,0,0) && ok;
+  // A new picture in the surface's texture shows in a frame drawn from the kept instances.
+  second: [16]u8 = {0,255,255,255,0,255,0,255,0,0,255,255,255,255,255,255};
+  try g.writeTexture(surface,second);
+  r.reuseInstances();
+  reused := try render(a,g,r,&s,&textures,&t,false);
+  ok = near(reused.asSlice(),32,32,0,255,255,255) && ok;
+  ok = near(reused.asSlice(),64,64,255,255,255,255) && ok;
+  ok = near(reused.asSlice(),17,17,0,0,0,0) && ok;
+  ok = near(reused.asSlice(),90,90,0,0,0,0) && ok;
+  // Shown elsewhere, the surface draws nothing here; shown here again, it draws without a new
+  // setSurface.
+  r.showSurfaceElsewhere(7,true);
+  ok = r.surfaceElsewhere(7) && ok;
+  away := try render(a,g,r,&s,&textures,&t,false);
+  ok = near(away.asSlice(),32,32,0,0,0,0) && ok;
+  r.showSurfaceElsewhere(7,false);
+  r.reuseInstances();
+  back := try render(a,g,r,&s,&textures,&t,false);
+  ok = near(back.asSlice(),32,32,0,255,255,255) && ok;
+  // Removed, the surface draws nothing.
+  _ := r.removeSurface(7);
+  cleared := try render(a,g,r,&s,&textures,&t,false);
+  ok = near(cleared.asSlice(),32,32,0,0,0,0) && ok;
+  return .Ok(report(bgra ? "surface sprite (bgra8)" : "surface sprite (rgba8)",ok));
+}
+
+// Whether the corrected text ramp matches TextSettings.correct within one level.
+fn text(name: str, gpu: &[u8], settings: TextSettings) -> bool {
+  colors: [4][3]f32 = { {0,0,0},{1,1,1},{128.0/255,128.0/255,128.0/255},{37.0/255,99.0/255,235.0/255} };
+  worst: u32 = 0;
+  for (c: usize = 0; c < 4; c++) {
+    for (level: u32 = 0; level < 256; level++) {
+      x := 8+@cast<u32>(c)*24+level%16;
+      y := 8+level/16;
+      alpha := settings.correct(@cast<f32>(level)/255,colors[c][0],colors[c][1],colors[c][2]);
+      expected := @cast<u32>(alpha*255+0.5);
+      actual := @cast<u32>(gpu[@cast<usize>((y*WIDTH+x)*4+3)]);
+      d := expected > actual ? expected-actual : actual-expected;
+      if (d > worst) worst = d;
+    }
+  }
+  return report(name,worst <= 1);
+}
+
+fn program(a: AllocRef, g: &mut Device) -> Result<i32,GpuError> {
+  s := try Suite.make(a,g);
+  // The dense and tiled benchmark scenes still build with the expected sizes.
+  if let .Err(_) = uiFixtures.dense(&mut s.scene,s.tiles.glyph,1280,800,16,20,9) { return .Ok(43); }
+  if let .Err(_) = s.scene.finish() { return .Ok(44); }
+  if (s.scene.primitiveCount() != 3521) return .Ok(45);
+  s.scene.clear();
+  if let .Err(_) = uiFixtures.tiledLayers(&mut s.scene,1280,800,8,5) { return .Ok(46); }
+  if let .Err(_) = s.scene.finish() { return .Ok(47); }
+  if (s.scene.layerCount() != 41) return .Ok(48);
+
+  rgba := try UiRenderer.make(a,g,sys.WGPUTextureFormat_RGBA8Unorm,"../../shaders");
+  bgra := try UiRenderer.make(a,g,sys.WGPUTextureFormat_BGRA8Unorm,"../../shaders");
+  rgba.setTextSettings(TextSettings.none());
+  bgra.setTextSettings(TextSettings.none());
+  ok := try fixtures(a,g,&mut s,&mut rgba,&mut bgra);
+  ok = (try rescroll(a,g,&mut s,&mut rgba)) && ok;
+  ok = (try overrides(a,g,&s.atlas)) && ok;
+  ok = (try offscreen(a,g,&mut rgba,&s.atlas)) && ok;
+  ok = (try surfaces(a,g,&mut rgba,false)) && ok;
+  ok = (try surfaces(a,g,&mut bgra,true)) && ok;
+
+  // Text correction on, against its CPU formula. The text ramp is the last fixture.
+  if (!s.load(uiFixtures.COUNT-1)) return .Err(.InvalidState);
+  corrected := try UiRenderer.make(a,g,sys.WGPUTextureFormat_RGBA8Unorm,"../../shaders");
+  t := try target(g,false);
+  defaults := TextSettings.defaults();
+  corrected.setTextSettings(defaults);
+  first := try render(a,g,&mut corrected,&s.scene,&s.atlas,&t,false);
+  ok = text("text correction (gamma 1.8, contrast 1)",first.asSlice(),defaults) && ok;
+  strong: TextSettings = {2.2,2};
+  corrected.setTextSettings(strong);
+  second := try render(a,g,&mut corrected,&s.scene,&s.atlas,&t,false);
+  ok = text("text correction (gamma 2.2, contrast 2)",second.asSlice(),strong) && ok;
   try g.finishWork();
-  return .Ok(0);
+  return .Ok(ok ? 0 : 1);
+}
+
+// The format and readback helpers Silk's renderer exposes.
+fn helpers() -> bool {
+  formats: [3]u32 = { sys.WGPUTextureFormat_R8Unorm,sys.WGPUTextureFormat_RGBA8Unorm,sys.WGPUTextureFormat_BGRA8Unorm };
+  none: [1]u32 = { sys.WGPUTextureFormat_R8Unorm };
+  d := TextSettings.defaults();
+  return pickFormat(formats[..]) == sys.WGPUTextureFormat_BGRA8Unorm && pickFormat(formats[..2]) == sys.WGPUTextureFormat_RGBA8Unorm &&
+    pickFormat(none[..]) == 0 && isBgra(sys.WGPUTextureFormat_BGRA8Unorm) && !isBgra(sys.WGPUTextureFormat_RGBA8Unorm) &&
+    readbackStride(1) == 256 && readbackStride(64) == 256 && readbackStride(65) == 512 && readbackSize(65,3) == 1536 &&
+    d.gamma > 1.79 && d.gamma < 1.81 && d.contrast == 1;
 }
 fn main() -> i32 {
+  if (!helpers()) { io.eprintln("format and readback helpers: wrong"); return 60; }
+  io.println("format and readback helpers: ok");
   allocator := makeSystemAllocator();
   a := AllocRef.from(&mut allocator);
   gpu := match Device.open(a,"../../../../build/gpu/libvel_dawn.so",sys.WGPUBackendType_Vulkan) {
-    .Ok(v) => v, .Err(e) => { return 1+@cast<i32>(e); }
+    .Ok(v) => v, .Err(e) => { return 2+@cast<i32>(e); }
   };
-  for (i: usize = 0; i < 2; i++) {
-    mark := gpu.mark();
-    format := i == 0 ? sys.WGPUTextureFormat_RGBA8Unorm : sys.WGPUTextureFormat_BGRA8Unorm;
-    code := match suite(a,&mut gpu,format) {
-      .Ok(v) => v, .Err(e) => { io.eprintln(gpu.message()); return 10+@cast<i32>(e); }
-    };
-    if (code != 0) return code;
-    gpu.resetTo(mark);
-  }
-  return 0;
+  return match program(a,&mut gpu) {
+    .Ok(v) => v, .Err(e) => { io.eprintln(gpu.message()); return 10+@cast<i32>(e); }
+  };
 }

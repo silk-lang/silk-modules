@@ -1,0 +1,191 @@
+//! The register allocator's intervals and assignment (x64_regalloc), checked on the hand-built
+//! sum loop of x64_backend_tests (x64_test_functions.sumFunction); the backend tests run the
+//! code it leads to.
+//!
+//! Ported from x64_regalloc_tests.silk, every test. `check` returns 0 when every case passes,
+//! else the code of the first failing expectation: 1xx sumLoopLivesInRegisters,
+//! 2xx frameLoopTakesFragileRegisters, 3xx shortcutsNeedNoRegister, 9xx out of memory.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import ssa { Function, Op, Type, Own, RootKind, SlotMode, NONE }
+import x64_regalloc { Allocation, GPR, SPILL }
+import x64_regalloc as regalloc
+import x64_test_functions { sumFunction }
+
+/// Whether no two values with overlapping intervals share a register of the same pool.
+fn disjoint(f: &Function, places: &Allocation) -> bool {
+  v: u32 = 0;
+  while (v < f.valueCount()) {
+    w: u32 = v + 1;
+    while (w < f.valueCount()) {
+      kind := places.kind(v);
+      if (kind != SPILL && kind == places.kind(w) && places.registerOf(v) == places.registerOf(w)) {
+        overlap := places.starts.asSlice()[v] <= places.ends.asSlice()[w] && places.starts.asSlice()[w] <= places.ends.asSlice()[v];
+        if (overlap) return false;
+      }
+      w = w + 1;
+    }
+    v = v + 1;
+  }
+  return true;
+}
+
+fn sumLoopLivesInRegisters(a: AllocRef) -> Result<i32, AllocError> {
+  f := try sumFunction(a);
+  places := try regalloc.allocate(&f);
+  // values live at once never share a register
+  if (!disjoint(&f, &places)) return .Ok(101);
+  spilled: u32 = 0;
+  v: u32 = 0;
+  while (v < f.valueCount()) {
+    ty := f.value(v).ty;
+    // A constant takes no register: its readers take it as an immediate.
+    def := f.value(v).def;
+    constant := def != NONE && f.inst(def).op == Op.ConstI32;
+    if ((ty == Type.I32 || ty == Type.Bool) && !constant && places.kind(v) == SPILL) spilled = spilled + 1;
+    v = v + 1;
+  }
+  // the loop's integers all get registers
+  if (spilled != 0) return .Ok(102);
+  // and the prologue saves the callee-saved ones it uses
+  if (places.savedMask == 0) return .Ok(103);
+  return .Ok(0);
+}
+
+fn frameLoopTakesFragileRegisters(a: AllocRef) -> Result<i32, AllocError> {
+  f := try sumFunction(a);
+  pool := regalloc.framePool();
+  cuts := regalloc.noShortcuts(a);
+  places := try regalloc.allocateIn(&f, pool, &cuts);
+  // values live at once never share a register
+  if (!disjoint(&f, &places)) return .Ok(201);
+  // Every instruction of the sum loop keeps the fragile registers (x64_regalloc
+  // keepsFragile: arithmetic, compares, the poll, whose slow path keeps them): its values
+  // all get registers, some of them fragile ones.
+  fragile: u32 = 0;
+  spilled: u32 = 0;
+  v: u32 = 0;
+  while (v < f.valueCount()) {
+    ty := f.value(v).ty;
+    def := f.value(v).def;
+    constant := def != NONE && f.inst(def).op == Op.ConstI32;
+    if ((ty == Type.I32 || ty == Type.Bool) && !constant && places.kind(v) == SPILL) spilled = spilled + 1;
+    if (places.kind(v) == GPR && ((pool.fragile >> @cast<u32>(places.registerOf(v))) & 1) != 0) fragile = fragile + 1;
+    v = v + 1;
+  }
+  // the loop's integers all get registers
+  if (spilled != 0) return .Ok(202);
+  // and some take fragile ones
+  if (fragile == 0) return .Ok(203);
+  return .Ok(0);
+}
+
+/// `w[j] = (c + w[j]) | ...; return j + 1` as one block, the way the optimizer leaves the
+/// body of a carry loop: a trusted read of an element, its unbox, an add that takes the
+/// number, the index counted up, and a trusted store of the boxed sum to the same element.
+/// `trusted` says whether the accesses are; the store is the instruction before last but
+/// one, the unbox the third after the `elements`.
+fn carryBlock(a: AllocRef, trusted: bool) -> Result<Function, AllocError> {
+  f := Function.make(a, 3, 0);
+  b := try f.block();
+  array := try f.emit(b, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 0, 0);
+  f.setOwnership(array, Own.Borrowed, RootKind.Argument, 0);
+  boxedIndex := try f.emit(b, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 1, 0);
+  f.setOwnership(boxedIndex, Own.Borrowed, RootKind.Argument, 1);
+  boxedCarry := try f.emit(b, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, 2, 0);
+  f.setOwnership(boxedCarry, Own.Borrowed, RootKind.Argument, 2);
+  j := try f.emit(b, Op.Unbox, true, Type.I32, Own.Unboxed, boxedIndex, NONE, 0, 0);
+  at1 := f.lastInst(); try f.exitFor(at1, 0, 0);
+  c := try f.emit(b, Op.Unbox, true, Type.I32, Own.Unboxed, boxedCarry, NONE, 0, 0);
+  at2 := f.lastInst(); try f.exitFor(at2, 0, 0);
+  elements := try f.emit(b, Op.Elements, true, Type.Raw, Own.Unboxed, array, NONE, 0, 0);
+  element := try f.emit(b, Op.GetElem, true, Type.Value, Own.Borrowed, elements, j, 0, 4);
+  f.setOwnership(element, Own.Borrowed, RootKind.Value, array);
+  read := f.lastInst(); try f.exitFor(read, 4, 2);
+  try f.slotAt(array, SlotMode.Imm, NONE); try f.slotAt(j, SlotMode.Int, NONE);
+  number := try f.emit(b, Op.Unbox, true, Type.I32, Own.Unboxed, element, NONE, 0, 5);
+  unbox := f.lastInst(); try f.exitFor(unbox, 5, 1);
+  try f.slotAt(element, SlotMode.Imm, NONE);
+  sum := try f.emit(b, Op.Add, true, Type.I32, Own.Unboxed, c, number, 0, 6);
+  add := f.lastInst(); try f.exitFor(add, 6, 2);
+  try f.slotAt(c, SlotMode.Int, NONE); try f.slotAt(number, SlotMode.Int, NONE);
+  one := try f.emit(b, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 1, 7);
+  next := try f.emit(b, Op.Add, true, Type.I32, Own.Unboxed, j, one, 0, 7);
+  count := f.lastInst(); try f.exitFor(count, 7, 2);
+  try f.slotAt(j, SlotMode.Int, NONE); try f.slotAt(one, SlotMode.Int, NONE);
+  boxed := try f.emit(b, Op.BoxI32, true, Type.Value, Own.Imm, sum, NONE, 0, 8);
+  try f.emit(b, Op.PutElem, false, Type.I32, Own.Unboxed, elements, boxed, @cast<i32>(j), 8);
+  store := f.lastInst(); try f.exitFor(store, 8, 3);
+  try f.slotAt(array, SlotMode.Imm, NONE); try f.slotAt(j, SlotMode.Int, NONE); try f.slotAt(sum, SlotMode.Int, NONE);
+  if (trusted) {
+    get := f.inst(read); get.trusted = true; f.setInst(read, get);
+    put := f.inst(store); put.trusted = true; f.setInst(store, put);
+  }
+  result := try f.emit(b, Op.BoxI32, true, Type.Value, Own.Imm, next, NONE, 0, 9);
+  try f.terminate(b, Op.Return, result, NONE, 9);
+  try f.compact();
+  return .Ok(f);
+}
+
+fn shortcutsNeedNoRegister(a: AllocRef) -> Result<i32, AllocError> {
+  f := try carryBlock(a, true);
+  uses := try regalloc.useCounts(&f);
+  cuts := try regalloc.shortcuts(&f, &uses);
+  // Instructions 0 to 5 are the arguments, their unboxes and the `elements`.
+  read: usize = 6;
+  unbox: usize = 7;
+  count: usize = 10;
+  store: usize = 12;
+  insts := f.insts.asSlice();
+  // the block is laid out as built
+  if (!(insts[read].op == Op.GetElem && insts[unbox].op == Op.Unbox && insts[store].op == Op.PutElem)) return .Ok(301);
+  // the add takes the element's number where it is
+  if (!cuts.folds.asSlice()[unbox]) return .Ok(302);
+  // the store writes where the read found the element
+  if (!cuts.plain.asSlice()[store]) return .Ok(303);
+  folds: u32 = 0;
+  plain: u32 = 0;
+  i: usize = 0;
+  while (i < f.insts.len()) {
+    if (cuts.folds.asSlice()[i]) folds = folds + 1;
+    if (cuts.plain.asSlice()[i]) plain = plain + 1;
+    i = i + 1;
+  }
+  // and nothing else is a shortcut
+  if (!(folds == 1 && plain == 1)) return .Ok(304);
+  places := try regalloc.allocateIn(&f, regalloc.framePool(), &cuts);
+  // values live at once never share a register
+  if (!disjoint(&f, &places)) return .Ok(305);
+  // the folded number takes no register
+  if (places.kind(insts[unbox].result) != SPILL) return .Ok(306);
+  // The index ends where it is counted up, before the store that no longer reads it, and
+  // the sum takes its register.
+  j := insts[read].b;
+  // the index ends at its add
+  if (places.ends.asSlice()[j] != @cast<u32>(count) * 2 + 2) return .Ok(307);
+  // which runs in its register
+  if (!(places.kind(j) == GPR && places.kind(insts[count].result) == GPR && places.registerOf(j) == places.registerOf(insts[count].result))) return .Ok(308);
+  none := regalloc.noShortcuts(a);
+  kept := try regalloc.allocateIn(&f, regalloc.framePool(), &none);
+  // without the shortcut the store reads the index
+  if (kept.ends.asSlice()[j] != @cast<u32>(store) * 2 + 2) return .Ok(309);
+  // Accesses that test the count each time may leave: no shortcut.
+  g := try carryBlock(a, false);
+  gUses := try regalloc.useCounts(&g);
+  gCuts := try regalloc.shortcuts(&g, &gUses);
+  // an access that is not trusted takes none
+  if (gCuts.folds.asSlice()[unbox] || gCuts.plain.asSlice()[store]) return .Ok(310);
+  return .Ok(0);
+}
+
+fn result(r: Result<i32, AllocError>) -> i32 {
+  return match r { .Ok(code) => code, .Err(_) => 999 };
+}
+
+pub fn check(a: AllocRef) -> i32 {
+  code := result(sumLoopLivesInRegisters(a));
+  if (code != 0) return code;
+  code = result(frameLoopTakesFragileRegisters(a));
+  if (code != 0) return code;
+  return result(shortcutsNeedNoRegister(a));
+}
