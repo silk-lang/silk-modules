@@ -49,3 +49,31 @@ done
 ```
 
 The Silk program needs a sibling `modules` checkout.
+
+## Draw ordering
+
+Every primitive takes a draw order from its layer's bounds tree, which is the same Box2D-style tree as Silk's `bounds_tree.silk`. Fresh submissions query and insert once per primitive in both implementations. A replay is cheaper, as in Silk's `replayRun`: a run of consecutive draws in one layer is placed with one query for the union of their bounds, keeps its relative orders, and then stands in the tree as that union at the run's top order. The scene sorts keys by kind first and merges only a kind whose orders arrived out of order, the way Silk keeps one sorted list per kind. Scroll positions are found through an index by node, as Silk's `ScrollIndex`.
+
+[The ordering benchmark](scene_order_bench/main.vel) and [its Silk twin](scene_order_bench/silk/src/main.silk) build two scenes and print median microseconds over 41 frames. The wall has 600 cards of 31 primitives each, with no scroll group. The feed has 200 cards of 361 primitives each in a scroll group whose clip shows nine of them. For each scene, submit measures clearing the scene, adding every primitive and finishing. Replay measures replaying the whole previous frame and finishing.
+
+The table gives milliseconds as the median of five interleaved launches on one CPU. Before is vel-modules main at 55226b7 and after is this change. The host was loaded by other builds, at a load average of 4 to 5 on 4 CPUs, so a difference under about 20% is noise.
+
+| Scene | Silk LLVM | Vel LLVM before | Vel LLVM after | Vel direct before | Vel direct after |
+|---|---:|---:|---:|---:|---:|
+| wall submit | 15.97 | 10.19 | 9.34 | 29.65 | 29.61 |
+| wall replay | 1.15 | 9.58 | 1.22 | 26.87 | 1.76 |
+| feed submit | 2.91 | 5.84 | 4.10 | 11.99 | 11.05 |
+| feed replay | 0.16 | 1.36 | 0.16 | 3.96 | 0.28 |
+
+Feed submit is still about 40% slower than Silk. Almost all of its primitives are clipped away, so it mostly measures building and passing a primitive, and a Vel `Primitive` is one record of every kind's fields where Silk passes a small struct for each kind. Building the glyphs alone takes about 1.2 ms of the 4.1 ms.
+
+To repeat:
+
+```sh
+vel --root . --backend=llvm -O3 -o build/order-llvm graphics/scene_order_bench/main.vel
+(cd graphics/scene_order_bench/silk && silk build --ignore-warnings --optimization speed --backend llvm)
+for i in 1 2 3 4 5; do
+  taskset -c 2 graphics/scene_order_bench/silk/build/x86_64-unknown-linux-gnu/release/graphics-scene-order-bench
+  taskset -c 2 build/order-llvm
+done
+```
