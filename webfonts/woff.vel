@@ -1,17 +1,144 @@
 // WOFF 1.0, adapted from font-web/src/woff.silk. Write directly into the
 // final sfnt layout without an intermediate decompressed table store.
-import webfonts.sfnt as sfnt { Format, Error, HEAD, MAX_FONT_BYTES, align4, fits }
+import webfonts.sfnt as sfnt { Format, Error, WebFontError, HEAD, MAX_FONT_BYTES, align4, fits, at }
 import std.encoding.endian { readU16Be, readU32Be, writeU16Be, writeU32Be }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
-import compression { inflateZlib }
+import compression { inflateZlib, inflateZlibMember }
 
 const HEADER: usize = 44;
 const ENTRY: usize = 20;
 
-// The WOFF directory is sorted by tag. Its table data may be in a
-// different order. Check all ranges before allocating the output.
+// Silk's decoder checks only the header, bounds and sizes. Tables are
+// written in tag order with fresh checksums, so an unsorted directory,
+// overlapping data, a wrong total size or stale checksums still decode.
+pub fn layout(data: &[u8]) -> Result<usize, WebFontError> {
+  if (data.len < HEADER || readU32Be(data, 0) != 0x774f4646) return .Err(at(.UnknownFormat, 0));
+  count := @cast<usize>(readU16Be(data, 12));
+  if (readU16Be(data, 14) != 0 || count == 0) return .Err(at(.Malformed, 12));
+  if (!fits(data, HEADER, count * ENTRY)) return .Err(at(.Truncated, HEADER));
+  total: usize = 0;
+  padded := 12 + count * 16;
+  for (i: usize = 0; i < count; i++) {
+    len := @cast<usize>(readU32Be(data, HEADER + i * ENTRY + 12));
+    if (len > MAX_FONT_BYTES - total) return .Err(at(.TooLarge, HEADER + i * ENTRY));
+    total += len;
+    padded += align4(len);
+  }
+  return .Ok(padded);
+}
+
+fn sorted(data: &[u8], count: usize) -> bool {
+  for (i: usize = 1; i < count; i++) {
+    if (readU32Be(data, HEADER + (i - 1) * ENTRY) > readU32Be(data, HEADER + i * ENTRY)) return false;
+  }
+  return true;
+}
+
+// Where table i lands after Silk's stable insertion sort by tag: its
+// directory slot and the sfnt offset of its data.
+fn rank(data: &[u8], count: usize, i: usize, out: &mut [2]usize) {
+  tag := readU32Be(data, HEADER + i * ENTRY);
+  out[0] = 0;
+  out[1] = 12 + count * 16;
+  for (j: usize = 0; j < count; j++) {
+    other := readU32Be(data, HEADER + j * ENTRY);
+    if (other < tag || (other == tag && j < i)) {
+      out[0]++;
+      out[1] += align4(@cast<usize>(readU32Be(data, HEADER + j * ENTRY + 12)));
+    }
+  }
+}
+
+fn place(data: &[u8], target: &mut [u8], size: usize) -> Result<usize, WebFontError> {
+  count := @cast<usize>(readU16Be(data, 12));
+  sfnt.directory(target, readU32Be(data, 4), count);
+  ordered := sorted(data, count);
+  next := 12 + count * 16;
+  offset: usize = 0;
+  head: usize = 0;
+  headRank: usize = 0;
+  for (i: usize = 0; i < count; i++) {
+    rec := HEADER + i * ENTRY;
+    tag := readU32Be(data, rec);
+    start := @cast<usize>(readU32Be(data, rec + 4));
+    packed := @cast<usize>(readU32Be(data, rec + 8));
+    len := @cast<usize>(readU32Be(data, rec + 12));
+    if (!fits(data, start, packed)) return .Err(at(.Truncated, rec));
+    if (packed > len) return .Err(at(.Malformed, rec));
+    slot := i;
+    if (ordered) {
+      offset = next;
+      next += align4(len);
+    } else {
+      where: [2]usize = {};
+      rank(data, count, i, &mut where);
+      slot = where[0];
+      offset = where[1];
+    }
+    block := data[start..start + packed];
+    if (packed == len) {
+      for (j: usize = 0; j < len; j++) target[offset + j] = block[j];
+    } else {
+      // Like Silk's decoder, ignore bytes after the end of the zlib stream.
+      used: usize = 0;
+      n := match inflateZlibMember(block, target[offset..offset + len], &mut used) {
+        .Some(v) => v, .None => { return .Err(at(.Decompression, start)); },
+      };
+      if (n != len) return .Err(at(.Decompression, start));
+    }
+    for (j := len; j < align4(len); j++) target[offset + j] = 0;
+    sum := sfnt.checksum(target[offset..offset + len]);
+    if (tag == HEAD && len >= 12) {
+      sum -= readU32Be(target, offset + 8);
+      if (head == 0 || slot > headRank) {
+        head = offset;
+        headRank = slot;
+      }
+    }
+    entry := 12 + slot * 16;
+    writeU32Be(target, entry, tag);
+    writeU32Be(target, entry + 4, sum);
+    writeU32Be(target, entry + 8, @cast<u32>(offset));
+    writeU32Be(target, entry + 12, @cast<u32>(len));
+  }
+  if (head != 0) {
+    writeU32Be(target, head + 8, 0);
+    whole := sfnt.checksum(target[..size]);
+    writeU32Be(target, head + 8, 0xb1b0afbau32 - whole);
+  }
+  return .Ok(size);
+}
+
 pub fn decodedSize(data: &[u8]) -> Result<usize, Error> {
+  return match layout(data) { .Ok(n) => .Ok(n), .Err(e) => .Err(e.reason) };
+}
+
+pub fn decodeIntoAt(data: &[u8], target: &mut [u8]) -> Result<usize, WebFontError> {
+  size := try layout(data);
+  if (size > target.len) return .Err(at(.BufferFull, 0));
+  return place(data, target, size);
+}
+
+pub fn decodeInto(data: &[u8], target: &mut [u8]) -> Result<usize, Error> {
+  return match decodeIntoAt(data, target) { .Ok(n) => .Ok(n), .Err(e) => .Err(e.reason) };
+}
+
+pub fn decodeAt(a: AllocRef, data: &[u8]) -> Result<ByteBuf, WebFontError> {
+  size := try layout(data);
+  out := match sfnt.filled(a, size) { .Ok(b) => b, .Err(e) => { return .Err(at(e, 0)); } };
+  _ := try place(data, out.asMutBytes(), size);
+  return .Ok(out);
+}
+
+pub fn decode(a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
+  return match decodeAt(a, data) { .Ok(b) => .Ok(b), .Err(e) => .Err(e.reason) };
+}
+
+// The strict decoder below also requires a sorted directory with distinct
+// tags, aligned non-overlapping table ranges, a matching declared size and
+// valid table checksums. Check all ranges before allocating the output.
+pub fn decodedSizeStrict(data: &[u8]) -> Result<usize, Error> {
   if (data.len < HEADER) return .Err(.Truncated);
   if (sfnt.detect(data) != Format.Woff) return .Err(.UnknownFormat);
   kind := sfnt.detect(data[4..]);
@@ -101,14 +228,14 @@ fn write(data: &[u8], target: &mut [u8]) -> Result<usize, Error> {
   return .Ok(offset);
 }
 
-pub fn decodeInto(data: &[u8], target: &mut [u8]) -> Result<usize, Error> {
-  size := try decodedSize(data);
+pub fn decodeIntoStrict(data: &[u8], target: &mut [u8]) -> Result<usize, Error> {
+  size := try decodedSizeStrict(data);
   if (size > target.len) return .Err(.BufferFull);
   return write(data, target[..size]);
 }
 
-pub fn decode(a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
-  size := try decodedSize(data);
+pub fn decodeStrict(a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
+  size := try decodedSizeStrict(data);
   out := try sfnt.zeroed(a, size);
   _ := try write(data, out.asMutBytes());
   return .Ok(out);
@@ -160,4 +287,20 @@ pub fn encodeStored(a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
     offset += align4(len);
   }
   return .Ok(bytes);
+}
+
+// Silk's woff.inflateInto: append one zlib stream that must inflate to
+// exactly length bytes. offset is reported on failure.
+pub fn inflateInto(out: &mut ByteBuf, input: &[u8], length: usize, offset: usize) -> Result<bool, WebFontError> {
+  start := out.len();
+  match out.pushRepeated(0, length) { .Ok(_) => {}, .Err(_) => { return .Err(at(.OutOfMemory, offset)); } };
+  used: usize = 0;
+  n := match inflateZlibMember(input, out.asMutBytes()[start..start + length], &mut used) {
+    .Some(v) => v, .None => { out.truncate(start); return .Err(at(.Decompression, offset)); },
+  };
+  if (n != length) {
+    out.truncate(start);
+    return .Err(at(.Decompression, offset));
+  }
+  return .Ok(true);
 }
