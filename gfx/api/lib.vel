@@ -4,15 +4,16 @@
 // into a custom PBR mesh, sparse draws, and UI surfaces composited over the
 // frame as overlays.
 import engine
-import modules { gfx, motion, silkui, svg, fonts, system }
+import modules { gfx, motion, silkui, svg, fonts, system, loomHost }
 import modules { uiRuntime }
-import webgpu { GpuError, Device, DeviceRequest, Handle, NativeSurface, SurfaceCapabilities }
+import webgpu { shared, GpuError, Device, DeviceRequest, Handle, NativeSurface, SurfaceCapabilities }
 import std.num { f32IsFinite }
 import gfx_svg
 import std.collections.bytes { ByteBuf }
 import webgpu_sys as sys
 import std.collections.vec { Vec }
 import std.mem { AllocRef }
+import std.mem.allocator { SyncAllocRef }
 
 pub import engine { SparseDraw, CustomMeshHandle, AlbedoHandle, CustomError, Frame, PackedInstance, PlaneRaycastHit }
 
@@ -764,5 +765,109 @@ impl<'a> Engine<'a> {
       .albedoTextureCount = self.canvas.liveAlbedoTextureCount(), .surfaceCount = self.surfaces.len(),
       .fontEpoch = self.fontEpoch, .overlayCount = self.overlays.len() };
     return s;
+  }
+}
+
+// Silk's gfx CanvasEngine: an Engine that renders into a SilkUI canvas
+// surface and hands each frame to a CanvasPresenter. Zero copy needs a
+// platform SharedImage on both the producer and the consumer device
+// (IOSurface with MTLSharedEvent fences, Darwin only). Everywhere else, and
+// when zero copy is not preferred, frames travel as CPU pixels, which is
+// Silk's fallback. canvas.opaque defaults to true, as in Silk.
+
+// Silk's SharedImage.supported: true when the device enabled every feature a
+// shared canvas image needs. No such features exist off Darwin.
+pub fn sharedImageSupported(g: &Device) -> bool {
+  need := shared.imageFeatures();
+  if (need.len == 0) return false;
+  for (i: usize = 0; i < need.len; i++) if (!g.enabled(need[i])) return false;
+  return true;
+}
+
+// The features to request when opening a consumer device that should accept
+// shared canvas images: those of imageFeatures() the adapter offers.
+pub fn sharingFeatures(adapter: &Device, out: &mut Vec<u32>) -> Result<bool,ApiError> {
+  out.clear();
+  need := shared.imageFeatures();
+  for (i: usize = 0; i < need.len; i++) {
+    if (adapter.hasFeature(need[i])) { if let .Err(_) = out.push(need[i]) { return .Err(.OutOfMemory); } }
+  }
+  return .Ok(true);
+}
+
+pub struct CanvasEngine<'a> {
+  engine: Engine<'a>,
+  presenter: loomHost.canvas.CanvasPresenter,
+  sync: SyncAllocRef,
+  surface: u32,
+  zeroCopy: bool,
+  opaque: bool,
+  disposed: bool,
+}
+
+impl<'a> CanvasEngine<'a> {
+  // Opens a presenter surface and a headless engine of w x h. Zero copy is
+  // used only if preferred and both the engine's device and the presenter's
+  // consumer (consumerShares, Silk's presenter.setSharing) support it.
+  pub fn create(a: AllocRef, sync: SyncAllocRef, dawnPath: str, presenter: &loomHost.canvas.CanvasPresenter,
+      consumerShares: bool, w: u32, h: u32, preferZeroCopy: bool, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame);
+    e := try Engine.headless(a,dawnPath,w,h,nodes);
+    producerShares := sharedImageSupported(e.device());
+    surface := match presenter.open() { .Ok(id) => id, .Err(_) => { return .Err(.OutOfMemory); } };
+    c: Self = { .engine = e, .presenter = presenter.clone(), .sync = sync, .surface = surface,
+      .zeroCopy = preferZeroCopy && producerShares && consumerShares, .opaque = true, .disposed = false };
+    return .Ok(c);
+  }
+
+  pub fn engineRef(self: &Self) -> Result<&Engine<'a>,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle);
+    return .Ok(&self.engine);
+  }
+  pub fn engineMut(self: &mut Self) -> Result<&mut Engine<'a>,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle);
+    return .Ok(&mut self.engine);
+  }
+  pub fn surfaceId(self: &Self) -> u32 { return self.surface; }
+  pub fn isZeroCopy(self: &Self) -> bool { return self.zeroCopy; }
+  pub fn isOpaque(self: &Self) -> bool { return self.opaque; }
+  pub fn setOpaque(self: &mut Self, opaque: bool) { self.opaque = opaque; }
+  pub fn width(self: &Self) -> u32 { return self.engine.width(); }
+  pub fn height(self: &Self) -> u32 { return self.engine.height(); }
+
+  pub fn resize(self: &mut Self, w: u32, h: u32) -> Result<bool,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle);
+    return self.engine.resize(w,h);
+  }
+
+  // Renders the engine's current scene and presents exactly one frame for
+  // this surface. The CPU frame carries premultiplied 0xRRGGBBAA pixels;
+  // opaque canvases get alpha 255.
+  pub fn renderAndPresent(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle);
+    _r := try self.engine.render();
+    px := self.engine.canvas.target.image().pixels;
+    w := @cast<usize>(self.engine.width());
+    h := @cast<usize>(self.engine.height());
+    if (px.len != w*h) return .Err(.InvalidFrame);
+    out := Vec<u32>.new(self.sync.asAllocRef());
+    if let .Err(_) = out.reserveExact(px.len) { return .Err(.OutOfMemory); }
+    for (i: usize = 0; i < px.len; i++) {
+      v := self.opaque ? px[i]|255u32 : px[i];
+      if let .Err(_) = out.push(v) { return .Err(.OutOfMemory); }
+    }
+    return match self.presenter.present(self.surface,w,h,out) {
+      .Ok(sent) => sent ? .Ok(true) : .Err(.InvalidFrame),
+      .Err(_) => .Err(.OutOfMemory),
+    };
+  }
+
+  // Silk's strict teardown: the presenter surface closes before the engine
+  // releases its device. Safe to call twice.
+  pub fn dispose(self: &mut Self) {
+    if (self.disposed) return;
+    self.disposed = true;
+    _c := self.presenter.close(self.surface);
+    self.engine.dispose();
   }
 }
