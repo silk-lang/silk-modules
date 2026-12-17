@@ -1,10 +1,13 @@
 // Exact native oracle from the pinned Silk font-shape-wasm smoke suite.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { Harfrust, type ShapeResult } from './harfrust.ts'
+import { Harfrust, type ShapeResult } from '../src/index.ts'
 
-const fonts = new URL(process.argv[3] + '/', 'file://' + process.cwd() + '/')
-const harfrust = await Harfrust.instantiate(readFileSync(process.argv[2]!))
+// Defaults: the installed dist/harfrust.wasm and the fonts fetched by fixtures.sh.
+const cwd = 'file://' + process.cwd() + '/'
+const wasm = process.argv[2] ? new URL(process.argv[2], cwd) : new URL('../dist/harfrust.wasm', import.meta.url)
+const fonts = process.argv[3] ? new URL(process.argv[3] + '/', cwd) : new URL('../../../build/wasm/harfrust/', import.meta.url)
+const harfrust = await Harfrust.instantiate(readFileSync(wasm))
 
 // The native runner's format: name=cluster@x,y+advance, with clusters as character indices.
 const serialize = (text: string, result: ShapeResult): string => {

@@ -7,7 +7,7 @@ import std.num { f64FromBits, f64ToBits }
 import std.text { eq }
 import syntax as ast { Kind, Node, NO_NODE }
 import parser { Parser }
-import scopes { ScopeInfo, Role }
+import scopes { ScopeInfo, Role, Binding }
 import tokens as tok
 import big as integers
 import value { Tag, Value, Strings, number, item, boolean, undefined }
@@ -171,6 +171,9 @@ pub owned struct Bytecode {
   // Set by the VM while compiling sloppy indirect eval code, whose var
   // and function declarations become configurable global properties.
   pub evalGlobal: bool,
+  // Set by the VM while compiling a classic script at run time (a host's
+  // evalScript): it declares globals like a script added with addGlobalScript.
+  pub scriptGlobal: bool,
   // Hosts can opt a single script into global var/function bindings. Modules
   // and ordinary CommonJS files keep their own lexical environments.
   pub globalScript: u32,
@@ -337,6 +340,8 @@ const NEW_TARGET_ENTRY: u32 = 0xfffffff0u32;
 const EVAL_VARS_ENTRY: u32 = 0xfffffff1u32;
 // A private name visible at a direct eval call: name, class depth.
 pub const PRIVATE_ENTRY: u32 = 0xfffffff2u32;
+// The calling function's arguments object, kept in its hidden slot.
+const ARGUMENTS_ENTRY: u32 = 0xfffffff3u32;
 // Marks the slot of a function expression's own name in an eval table.
 const FUNCTION_NAME_ENTRY: u32 = 1;
 
@@ -498,13 +503,28 @@ impl Builder {
   fn globalScope(self: &Self) -> bool {
     if (self.debugId>=0x80000000u32 && self.debugId!=NO_NODE && self.moduleId==NO_NODE) return true;
     if (self.bc.evalGlobal && self.moduleId==NO_NODE && !self.parser.lexer.context.strict) return true;
+    if (self.bc.scriptGlobal && self.moduleId==NO_NODE && self.outer==NO_NODE) return true;
     if (self.outer!=NO_NODE && (self.bc.values.asSlice()[self.outer].id & tok.EVAL_GLOBAL_VARS)!=0 &&
         !self.parser.lexer.context.strict) return true;
     return self.unitGlobal();
   }
   // Classic script declarations are not configurable; vm.Script's are.
   fn unitGlobal(self: &Self) -> bool {
+    if (self.bc.scriptGlobal && self.moduleId==NO_NODE && self.outer==NO_NODE) return true;
     return self.moduleId!=NO_NODE && self.moduleId<self.bc.units.len() && self.bc.units.asSlice()[self.moduleId].global;
+  }
+  // A classic script's top-level let, const and class live in the shared
+  // global declarative environment.
+  fn globalLexical(self: &Self, binding: Binding) -> bool {
+    return self.unitGlobal() && self.tree[binding.frame].kind==Kind.Program && binding.scope==binding.frame &&
+      (binding.role==.Lexical || binding.role==.Class);
+  }
+  fn constBinding(self: &Self, binding: Binding) -> bool {
+    if (binding.role != .Lexical) return false;
+    sites := self.scopes.sites();
+    up := sites[binding.declaration].parent;
+    while (up != NO_NODE && self.tree[up].kind != Kind.Declaration && up != binding.frame) up = sites[up].parent;
+    return up != NO_NODE && (self.tree[up].op == tok.TOK_CONST || self.tree[up].op == tok.TOK_USING);
   }
 
   // delete of an identifier: declared bindings are not deletable, an
@@ -559,7 +579,21 @@ impl Builder {
         }
         // Global code and indirect eval have no arguments object: the
         // name resolves like any other global.
-        if (depth == 0 && !(self.tree[owner].kind == Kind.Program && self.outer == NO_NODE && !self.parser.lexer.context.commonJSBody)) return self.simple(.Arguments);
+        // Eval code reaches an arguments object only when called from a
+        // function; its table header then carries EVAL_NEW_TARGET.
+        global := self.tree[owner].kind == Kind.Program && !self.parser.lexer.context.commonJSBody &&
+          (self.outer == NO_NODE || self.bc.evalGlobal || (self.bc.values.asSlice()[self.outer].id & tok.EVAL_NEW_TARGET) == 0);
+        if (self.tree[owner].kind == Kind.Program && self.outer != NO_NODE) {
+          pool:=self.bc.values.asSlice();
+          end:=@cast<u32>(pool[self.outer].number);
+          for (j:=self.outer+1;j<end;j+=3) {
+            if (pool[j].tag!=.Undefined || pool[j].id!=ARGUMENTS_ENTRY) continue;
+            slot:=@cast<u32>(pool[j+1].number);
+            hops:=@cast<u32>(pool[j+2].number)+try outerDepth(self);
+            return self.write(.Load,0,slot,hops);
+          }
+        }
+        if (depth == 0 && !global) return self.simple(.Arguments);
         target := self.bc.routines.asSlice()[self.functions[owner]];
         if ((target.flags & CAPTURE_ARGUMENTS) != 0) {
           slot := target.slots-1;
@@ -595,6 +629,16 @@ impl Builder {
     binding := self.scopes.bindings()[idx];
     // A vm.Script executes against the global object. Context wrappers
     // keep their declarations inside the wrapper's function frame.
+    if (self.globalLexical(binding)) {
+      atom:=try self.name(binding.atom);
+      if(op==.Load || op==.Update)return self.write(.Global,mode,atom,op==.Update ? 1 : 0);
+      if(op==.Store)return self.write(.GlobalStore,mode,atom,0);
+      if(op==.Init){
+        pc:=try self.write(.GlobalStore,mode,atom,10);
+        try self.simple(.Pop);
+        return .Ok(pc);
+      }
+    }
     if (self.globalScope() && self.tree[binding.frame].kind==Kind.Program &&
         (binding.role==.Variable || (binding.role==.Function && binding.scope==binding.frame))) {
       atom:=try self.name(binding.atom);
@@ -1091,9 +1135,15 @@ fn evalTable(e: &mut Builder,callee: u32) -> Result<u32,AllocError> {
         target.slots++;
       }
       slot:=target.slots-1;
+      captured:=(target.flags & CAPTURE_ARGUMENTS)!=0;
       try e.bc.values.push(item(.Undefined,NEW_TARGET_ENTRY));
       try e.bc.values.push(number(@cast<f64>(slot)));
       try e.bc.values.push(number(@cast<f64>(ownerHops)));
+      if (captured) {
+        try e.bc.values.push(item(.Undefined,ARGUMENTS_ENTRY));
+        try e.bc.values.push(number(@cast<f64>(slot-1)));
+        try e.bc.values.push(number(@cast<f64>(ownerHops)));
+      }
     }
   }
   scope:=e.scopes.sites()[callee].scope;
@@ -1551,11 +1601,21 @@ fn evalDeclarations(e: &mut Builder) -> Result<bool, AllocError> {
 }
 
 fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
+  entryPc := e.pc();
   if (e.inLoop) try renewStatements(e,n.firstChild);
   if (n.kind==Kind.Program && e.evalVars!=NO_NODE) try evalDeclarations(e);
   // A bare var declaration must never read an existing accessor.
   if (n.kind==Kind.Program && e.globalScope()) {
     bindings:=e.scopes.bindings();
+    // Lexical names first: none may already be a global lexical, a
+    // script or eval var, or a non-configurable global property.
+    for(i:usize=0;i<bindings.len;i++){
+      b:=bindings[i];
+      if(b.frame==e.frame && e.globalLexical(b)){
+        atom:=try e.name(b.atom);
+        try e.write(.GlobalStore,0,atom,7);
+      }
+    }
     for(i:usize=0;i<bindings.len;i++){
       b:=bindings[i];
       if(b.frame==e.frame && (b.role==.Variable || (b.role==.Function && b.scope==e.frame))){
@@ -1580,6 +1640,14 @@ fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
         atom:=try e.name(b.atom);
         declared:u32=e.unitGlobal() ? 4 : 2;
         try e.write(.GlobalStore,0,atom,declared);
+      }
+    }
+    for(i:usize=0;i<bindings.len;i++){
+      b:=bindings[i];
+      if(b.frame==e.frame && e.globalLexical(b)){
+        atom:=try e.name(b.atom);
+        kind:u32=e.constBinding(b) ? 9 : 8;
+        try e.write(.GlobalStore,0,atom,kind);
       }
     }
   }
@@ -1614,7 +1682,9 @@ fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
       child = node.nextSibling;
     }
     if (pass == 0 && n.kind == Kind.Program && e.moduleId != NO_NODE) {
-      body := e.pc();
+      // A classic global script instantiates its declarations when it is
+      // evaluated, after the scripts before it ran, not with the modules.
+      body := e.unitGlobal() ? entryPc : e.pc();
       e.bc.units.asMutSlice()[e.moduleId].body = body;
     }
   }
@@ -2098,9 +2168,14 @@ fn emitBody(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
         if (outer.kind == Kind.Label && outer.detail == label) break;
         if (outer.kind == Kind.Switch) try e.simple(.Pop);
         if (outer.kind == Kind.ForOf || outer.kind == Kind.ForIn) {
+          // A continue to any label of the loop's label set keeps it open.
           prev := e.scopes.sites()[parent].parent;
-          if (k != Kind.Continue || prev == NO_NODE || e.tree[prev].kind != Kind.Label || e.tree[prev].detail != label)
-            try closeLoop(e,outer);
+          named := false;
+          while (prev != NO_NODE && e.tree[prev].kind == Kind.Label) {
+            if (e.tree[prev].detail == label) named = true;
+            prev = e.scopes.sites()[prev].parent;
+          }
+          if (k != Kind.Continue || !named) try closeLoop(e,outer);
         }
         parent = e.scopes.sites()[parent].parent;
       }
@@ -2824,6 +2899,17 @@ fn compileUnit(a: AllocRef, parser: &Parser, bc: &mut Bytecode, moduleId: u32, d
         bc.routines.asMutSlice()[id].flags |= ASYNC_BODY;
       }
     }
+    // Direct eval code may read the calling function's arguments.
+    if (k == Kind.Call && tree[i].firstChild != NO_NODE && tree[tree[i].firstChild].kind == Kind.Identifier &&
+        eq(parser.lexer.atomName(tree[tree[i].firstChild].detail), "eval")) {
+      outer := info.sites()[i].frame;
+      while (outer != NO_NODE && tree[outer].kind == Kind.Arrow) {
+        parent := info.sites()[outer].parent;
+        outer = parent == NO_NODE ? NO_NODE : info.sites()[parent].frame;
+      }
+      if (outer != NO_NODE && (tree[outer].kind == Kind.Function || tree[outer].kind == Kind.Method))
+        bc.routines.asMutSlice()[functions.asSlice()[outer]].flags |= CAPTURE_ARGUMENTS;
+    }
     if (k == Kind.Identifier && tree[i].detail == 84 && info.sites()[i].binding == NO_NODE) {
       outer := info.sites()[i].frame;
       if (outer != NO_NODE && tree[outer].kind == Kind.Arrow) {
@@ -3079,7 +3165,7 @@ fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError> {
 impl Bytecode {
   pub fn bundle(a: AllocRef) -> Self {
     bc: Self = { Vec<Instruction>.new(a), Vec<Value>.new(a), Vec<FunctionCode>.new(a), Strings.new(a),
-      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, false, false, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a), Vec<FunctionSource>.new(a), Vec<u32>.new(a), Vec<u32>.new(a) };
+      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, false, false, false, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a), Vec<FunctionSource>.new(a), Vec<u32>.new(a), Vec<u32>.new(a) };
     return bc;
   }
 
