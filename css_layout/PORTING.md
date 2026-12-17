@@ -445,9 +445,9 @@ compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
   `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
   callee's `Result` in place for `return f(..)` (`try_result_copies`).
   `perf_tools/ok_try.py --write <m>.vel` rewrites the form.
-- Vel 723 inlines across modules (callees that are small, call nothing in another module and
-  return no large aggregate, within a per-caller budget), returns `Result`s in place and marks
-  locals' lifetimes. On the 823 benchmark fixtures llvm -O2 was then 1.12x Silk's release
+- Vel 723 inlines small callees from other modules (one level deep, none that return a large
+  aggregate, within a per-caller budget), returns `Result`s in place and marks named locals'
+  lifetimes. On the 823 benchmark fixtures llvm -O2 was then 1.12x Silk's release
   compute time and -O3 1.08x, without LTO. The changes below bring them to about 1.09x and
   1.04x (`/mnt/project-files/migration/css-layout/compiler-perf` has the measurements and
   the repros of what remains).
@@ -464,12 +464,14 @@ compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
 - `FragmentInput.continuous()` builds its break kinds and boundary from literals instead of
   `BreakKinds.none()` and `BreakBoundary.none()`, and `stored_input.continuous` compares the
   fields with those literal values instead of calling them, so neither calls another module
-  on the request-caching path (a callee that calls into another module is never inlined
-  across modules).
+  on the request-caching path. `continuous()` returns a large aggregate and was not inlined.
+  The calls it and `stored_input.continuous` made were one level beyond what is imported, so
+  they also stayed calls (`compiler-perf/cross_module_limits`).
 - The pass ends with the block around it instead of `_ := boxes;`, which copied the
   2.4 KB `LayoutPass` before dropping it.
-- What remains is mostly the backend's code for aggregates: call-result, literal and by-value
-  argument temporaries still get no `llvm.lifetime` markers (`stack_slot_reuse`), so frames
+- What remains is mostly the backend's code for aggregates: call-result and struct-literal
+  temporaries still get no `llvm.lifetime` markers (`literal_temporaries`; the named-local
+  case in `stack_slot_reuse` is fixed in 723), so frames
   are larger than Silk's (`compute` 27 KB against 14 KB, `gridWithScratch` 11 KB against 5 KB),
   struct literals are zeroed and built in a temporary and then copied (`literal_temporaries`),
   and cross-module inlining stops at large aggregates and callers that used up their budget
