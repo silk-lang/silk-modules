@@ -36,12 +36,17 @@ import silkui.box_shadow { BoxShadow }
 import silkui.decoration { Decoration }
 import loom.ui_font as ui_font { Font, Measurer }
 import layout as layout
-import css { Cascade, Metrics, Entry as Declared }
+import css { Cascade, Metrics, Entry as Declared, Color as CssColor }
 import silkui.role { Role }
 import silkui.event as sevent { EventKind, Phase, Step, Propagation, listenFlag }
 import silkui.relations { Relations }
 import silkui.edit { EditConfig }
 import silkui.runtime as backend
+import silkui.motion as motion
+import silkui.transitions as transitions
+import silkui.computed as computed { Computed }
+import silkui.style_values as styleValues
+import silkui.fields as fields
 import silkui.canvas_command { Command as CanvasCommand }
 import std.num { f32ToBits }
 
@@ -153,6 +158,9 @@ pub struct Entry {
   // Ui's frame commands.
   pub canvasStart: u32,
   pub canvasLen: u32,
+  // `@starting-style` declarations: the first style of a node, so a
+  // transition runs from it when the node appears.
+  pub startingStyle: Span,
   // A `lazy` root, its version, and the entry of the last render it was
   // copied from (NO_ENTRY when the view built it).
   pub lazy: bool,
@@ -369,6 +377,9 @@ pub struct Look {
   pub aliasedText: bool, pub caretSet: bool, pub corners: [3]f32, pub outline: Outline,
   pub foreground: u32, pub caretColor: u32, pub shadows: Shadows, pub shadow: BoxShadow,
   pub fit: Fit, pub position: ObjectPosition, pub decoration: Decoration,
+  // 1 - opacity, so a zeroed Look is opaque, and the CSS translate in
+  // pixels. Painters apply both to the node and its subtree.
+  pub transparency: f32, pub translateX: f32, pub translateY: f32,
 }
 
 pub fn looked(p: &Paint) -> Look {
@@ -433,6 +444,32 @@ pub fn sameCommands(a: &[CanvasCommand], b: &[CanvasCommand]) -> bool {
   return true;
 }
 
+// A node with transitions: its motion state and the style it had before.
+pub owned struct Moving {
+  pub id: u32,
+  pub state: motion.State,
+  // The Computed it had, as bytes: a stored Paint<'static> would force a
+  // 'static bound on every caller (V0075 on release 690).
+  pub under: ByteBuf,
+  pub shown: bool,
+  // Whether a track moved a layout field, so its end publishes the style.
+  pub movedLayout: bool,
+}
+
+pub fn keepComputed(buf: &mut ByteBuf, c: &Computed) -> Result<bool, AllocError> {
+  size := Type.sizeOf<Computed>();
+  buf.clear();
+  try buf.pushRepeated(0, size);
+  unsafe { _ := @memcpy(@cast<*void>(&mut buf.asMutBytes()[0]), @cast<*const void>(c), size); }
+  return .Ok(true);
+}
+
+pub fn keptComputed(buf: &ByteBuf) -> Computed {
+  c := computed.initial();
+  unsafe { _ := @memcpy(@cast<*void>(&mut c), @cast<*const void>(&buf.asBytes()[0]), Type.sizeOf<Computed>()); }
+  return c;
+}
+
 pub owned struct IdPool {
   pub capacity: u32,
   pub top: u32,
@@ -450,13 +487,21 @@ pub owned struct IdPool {
   serial: u64,
   // Canvas content by tree id.
   pub canvases: Vec<CanvasSlot>,
+  // Nodes whose styles declare transitions, the time of the current
+  // render or tick in seconds, and whether any transition still runs.
+  pub moving: Vec<Moving>,
+  pub now: f64,
+  pub animating: bool,
+  // Takes the transition events; loom.ui views have no listeners for them.
+  pub events: backend.Runtime,
+  motionAlloc: AllocRef,
 }
 
 
 impl IdPool {
   pub fn make(a: AllocRef, capacity: usize) -> Self {
     p: Self = { .capacity = @cast<u32>(capacity), .top = 1, .free = Vec<u32>.new(a), .looks = Vec<Look>.new(a),
-      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a) };
+      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a), .moving = Vec<Moving>.new(a), .events = backend.Runtime.make(a), .motionAlloc = a };
     return p;
   }
   pub fn nextSerial(self: &mut Self) -> u64 { self.serial++; return self.serial; }
@@ -467,7 +512,7 @@ impl IdPool {
     self.top++;
     return .Ok(id);
   }
-  fn setLook(self: &mut Self, id: u32, p: Look) -> Result<bool, Failure> {
+  pub fn setLook(self: &mut Self, id: u32, p: Look) -> Result<bool, Failure> {
     while (self.looks.len() <= @cast<usize>(id)) {
       blank: Look = {};
       try allocated<bool>(self.looks.push(blank));
@@ -532,6 +577,102 @@ pub fn owner(arena: &Arena, i: u32, container: u32) -> u32 {
   return container;
 }
 
+// The opacity and translate of a cascade, into its look.
+fn still(cascade: &Cascade, metrics: &Metrics, look: &mut Look) -> Result<bool, Failure> {
+  alpha := cascade.get("opacity");
+  if (alpha.len != 0) look.transparency = 1.0f - @cast<f32>(styleValues.opacity(alpha));
+  if (cascade.get("translate").len != 0) {
+    palette: &[CssColor] = {};
+    c := computed.project(cascade, &computed.initial(), *metrics, palette);
+    look.translateX = @cast<f32>(c.translateX);
+    look.translateY = @cast<f32>(c.translateY);
+  }
+  return .Ok(true);
+}
+
+pub fn movingAt(pool: *IdPool, id: u32) -> usize {
+  unsafe {
+    for (k: usize = 0; k < (*pool).moving.len(); k++) if ((*pool).moving.asSlice()[k].id == id) return k;
+    return (*pool).moving.len();
+  }
+}
+
+// Writes the sampled values of `out` that running tracks of node `k`
+// change into its look and, for layout fields, its tree style.
+pub fn sampled(tree: &mut Tree, pool: *IdPool, k: usize, out: &Computed, look: &mut Look) -> Result<bool, Failure> {
+  unsafe {
+    mv := &(*pool).moving.asSlice()[k];
+    tracks := mv.state.active();
+    layoutField := false;
+    paint := looked(&out.paint);
+    for (t: usize = 0; t < tracks.len; t++) {
+      f := tracks[t].field;
+      if (f == 0) look.transparency = 1.0f - @cast<f32>(out.opacity);
+      else if (f == 1) look.foreground = paint.foreground;
+      else if (f == 2) look.background = paint.background;
+      else if (f == 3) { look.borderColor = paint.borderColor; look.sides = paint.sides; }
+      else if (f == 4) { look.translateX = @cast<f32>(out.translateX); look.translateY = @cast<f32>(out.translateY); }
+      else if (f == 6) { look.radius = paint.radius; look.corners = paint.corners; }
+      else if (f >= 7) layoutField = true;
+    }
+    if (layoutField) {
+      (*pool).moving.asMutSlice()[k].movedLayout = true;
+      try applied(computed.publish(tree, mv.id, out));
+    }
+    return .Ok(true);
+  }
+}
+
+// The animatable look fields of an underlying style.
+pub fn restore(look: &mut Look, c: &Computed) {
+  paint := looked(&c.paint);
+  look.transparency = 1.0f - @cast<f32>(c.opacity);
+  look.translateX = @cast<f32>(c.translateX);
+  look.translateY = @cast<f32>(c.translateY);
+  look.background = paint.background;
+  look.borderColor = paint.borderColor;
+  look.radius = paint.radius;
+}
+
+// Starts, retargets or ends the transitions of entry `e` for its new
+// style and applies their values at the pool's time. Nodes without
+// transitions cost one scan of the `transition` declarations.
+fn moveEntry(tree: &mut Tree, arena: &Arena, e: &Entry, cascade: &Cascade, metrics: &Metrics, pool: *IdPool, look: &mut Look) -> Result<bool, Failure> {
+  rules: [32]transitions.Rule = {};
+  noRules: &[transitions.Rule] = {};
+  count := match transitions.compile(cascade, noRules, rules[..]) { .Some(v) => v, .None => 0 };
+  k := movingAt(pool, e.id);
+  unsafe {
+    if (count == 0 && k == (*pool).moving.len()) return .Ok(false);
+    palette: &[CssColor] = {};
+    base := computed.initial();
+    under := computed.project(cascade, &base, *metrics, palette);
+    if (k == (*pool).moving.len()) {
+      mv: Moving = { .id = e.id, .state = motion.State.make((*pool).motionAlloc, e.id), .under = ByteBuf.new((*pool).motionAlloc), .shown = false };
+      try allocated<bool>(keepComputed(&mut mv.under, &under));
+      try allocated<bool>((*pool).moving.push(mv));
+    }
+    mv := &mut (*pool).moving.asMutSlice()[k];
+    shown := under.layout.display != .None;
+    starting := under;
+    if (shown && !mv.shown && e.startingStyle.len != 0) {
+      entries: [64]Declared = {};
+      first := Cascade.make(entries[..]);
+      if (first.inlineStyle(arena.str(e.styles[0])) && first.inlineStyle(arena.str(e.startingStyle))) {
+        starting = computed.project(&first, &base, *metrics, palette);
+      }
+    }
+    previous := keptComputed(&mv.under);
+    mv.shown = shown;
+    _ := try allocated<bool>(mv.state.change(tree, &mut (*pool).events, (*pool).now, &previous, &under, &starting, rules[..count]));
+    try allocated<bool>(keepComputed(&mut mv.under, &under));
+    out := under;
+    waiting := try allocated<bool>(mv.state.sample(tree, &mut (*pool).events, (*pool).now, &mut out));
+    try sampled(tree, pool, k, &out, look);
+    return .Ok(waiting);
+  }
+}
+
 pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics: &Metrics, pool: *IdPool, container: u32) -> Result<bool, Failure> {
   e := arena.at(i);
   if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return .Ok(true);
@@ -557,6 +698,8 @@ pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics:
   unsafe {
     computed := Paint.fromCss(&cascade, metrics, (*pool).ink(parent));
     own := looked(&computed);
+    try still(&cascade, metrics, &mut own);
+    if (try moveEntry(tree, arena, e, &cascade, metrics, pool, &mut own)) (*pool).animating = true;
     try (*pool).setLook(e.id, own);
     inheritedFont := (*pool).font(parent);
     f := ui_font.resolve(&cascade, &inheritedFont, metrics);
@@ -640,6 +783,8 @@ impl<M> Ui<M> {
     if (self.focusRequest == id) self.focusRequest = NONE;
     unsafe {
       p := self.pool();
+      k := movingAt(p, id);
+      if (k < (*p).moving.len()) { _ := (*p).moving.remove(k); }
       if (@cast<usize>(id) < (*p).canvases.len()) {
         c := &mut (*p).canvases.asMutSlice()[@cast<usize>(id)];
         if (c.live) {
@@ -830,6 +975,7 @@ impl<M> Ui<M> {
       e.placeholder = moved(e.placeholder, m.byteStart, byteBase);
       e.allowed = moved(e.allowed, m.byteStart, byteBase);
       for (s: usize = 0; s < 5; s++) e.styles[s] = moved(e.styles[s], m.byteStart, byteBase);
+      e.startingStyle = moved(e.startingStyle, m.byteStart, byteBase);
       e.source = j;
       e.pendingSlot = NO_ENTRY;
       _ := self.next.entries.push(e);
@@ -858,6 +1004,7 @@ impl<M> Ui<M> {
       inner.snapshot.description = moved(inner.snapshot.description, m.byteStart, byteBase);
       inner.snapshot.placeholder = moved(inner.snapshot.placeholder, m.byteStart, byteBase);
       for (s: usize = 0; s < 5; s++) inner.snapshot.styles[s] = moved(inner.snapshot.styles[s], m.byteStart, byteBase);
+      inner.snapshot.startingStyle = moved(inner.snapshot.startingStyle, m.byteStart, byteBase);
       self.mark(inner);
     }
     return m.root - m.start + base;
@@ -1308,6 +1455,13 @@ impl<M> Node<M> {
   pub fn color(self: Self, color: str) -> Self { return self.declare(.Base, "color", color); }
   pub fn cursor(self: Self, value: str) -> Self { return self.declare(.Base, "cursor", value); }
   pub fn transition(self: Self, value: str) -> Self { return self.declare(.Base, "transition", value); }
+  // `@starting-style` declarations, as CSS text: the style a node starts
+  // from when it appears, so its transitions run from there.
+  pub fn starting(self: Self, block: str) -> Self {
+    sp := self.span(block);
+    if let .Some(e) = self.edit() { e.startingStyle = sp; }
+    return self;
+  }
   // Sets `--name` for the base state.
   pub fn customProperty(self: Self, name: str, value: str) -> Self { return self.customPropertyFor(.Base, name, value); }
   pub fn customPropertyFor(self: Self, state: State, name: str, value: str) -> Self {
@@ -1962,6 +2116,46 @@ impl<M> Ui<M> {
   }
 
   // The paint style of tree node `id`, from its cascade.
+  // Moves the transitions of this view (child components included) to
+  // `now`, in seconds, for the next frame and the next render. Returns
+  // whether any still runs, so the host asks for another frame.
+  pub fn tick(self: &mut Self, tree: &mut Tree, now: f64) -> Result<bool, Failure> {
+    p := self.pool();
+    unsafe {
+      (*p).now = now;
+      (*p).animating = false;
+      for (k: usize = 0; k < (*p).moving.len();) {
+        id := (*p).moving.asSlice()[k].id;
+        if (!tree.contains(id)) { _ := (*p).moving.remove(k); continue; }
+        out := keptComputed(&(*p).moving.asSlice()[k].under);
+        running := (*p).moving.asSlice()[k].state.waiting();
+        if (running) {
+          waiting := try allocated<bool>((*p).moving.asMutSlice()[k].state.sample(tree, &mut (*p).events, now, &mut out));
+          look := self.look(id);
+          if (!waiting) {
+            // Ended: back to the underlying style.
+            under := keptComputed(&(*p).moving.asSlice()[k].under);
+            still: Computed = under;
+            restore(&mut look, &still);
+            if ((*p).moving.asSlice()[k].movedLayout) try applied(computed.publish(tree, id, &still));
+            (*p).moving.asMutSlice()[k].movedLayout = false;
+          } else {
+            try sampled(tree, p, k, &out, &mut look);
+            (*p).animating = true;
+          }
+          try (*p).setLook(id, look);
+        }
+        k++;
+      }
+      return .Ok((*p).animating);
+    }
+  }
+
+  // Whether a transition ran at the last render or tick.
+  pub fn animating(self: &Self) -> bool { unsafe { return (*self.poolOf()).animating; } }
+  // Sets the time renders start transitions at, in seconds.
+  pub fn at(self: &mut Self, now: f64) { unsafe { (*self.pool()).now = now; } }
+
   pub fn look(self: &Self, id: u32) -> Look {
     p := self.poolOf();
     unsafe {
