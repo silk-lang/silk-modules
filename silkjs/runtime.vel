@@ -306,6 +306,8 @@ pub owned struct VM {
   // to the descriptor, including deletion and explicit restoration.
   typedLengthGetter: u32,
   lengthKey: u32,
+  // "constructor", which readSlow answers specially on a miss.
+  constructorKey: u32,
   stringIteratorPrototype: u32,
   regexpIteratorPrototype: u32,
   // %IteratorPrototype%, shared by every built-in synchronous iterator.
@@ -372,6 +374,8 @@ pub owned struct VM {
   // computed). Cleared when the string table sweeps (ids are reused after a sweep).
   keyClasses: Vec<u8>,
   keyClassSweeps: u64,
+  nativeRoutes: Vec<u8>,
+  nativeRouteSweeps: u64,
   pub limit: u64,
   // Optional per-realm locale services. The language hook returns 0 for
   // default casing, 1 for Turkish/Azeri and 2 for Lithuanian.
@@ -618,7 +622,7 @@ impl VM {
       .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .temporalIso = undefined(), .temporalIsoSweeps = ~0u64, .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
+      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .temporalIso = undefined(), .temporalIsoSweeps = ~0u64, .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .nativeRoutes = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .templates = Vec<Value>.new(a),
       .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
@@ -1803,6 +1807,8 @@ const KEY_OBJECT_METHOD: u8 = 4;
 const KEY_CALL: u8 = 8;
 const KEY_ARRAY_METHOD: u8 = 16;
 fn keyClass(vm: &mut VM, id: u32) -> Result<u8, AllocError>;
+fn nativeRoute(vm: &mut VM, id: u32) -> Result<u8, AllocError>;
+fn nativeTail(vm: &mut VM, receiver: Value, args: usize, argc: usize, construct: bool, method: str, first: Value, second: Value) -> Result<Value, AllocError>;
 fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   id := date.id(vm.program.strings.text(value.id));
   if (id != 0) return vm.string(date.name(id));
@@ -3578,6 +3584,46 @@ inline fn directTypedLength(vm: &mut VM, view: &Object, key: Value) -> bool {
 }
 
 fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value, AllocError> {
+  if (obj.tag == .Array && key.tag == .Number) {
+    // A dense element, as the Array case below reads it.
+    i := asIndex(vm,key);
+    if (i != NO_NODE && (vm.objects.asSlice()[obj.id].kind & INDEXED_DESCRIPTORS) == 0) {
+      v := vm.at(obj,@cast<usize>(i));
+      if (v.tag != .Hole && @cast<usize>(i) < vm.len(obj)) return .Ok(v);
+    }
+  }
+  static if (!Build.cfg("silkjsLinearFields")) {
+    // A property on a chain of ordinary objects, such as a method on a
+    // class prototype, or a property missing from a plain object and from
+    // Object.prototype. Anything unusual on the way takes the complete
+    // walk below from the start.
+    if (obj.tag == .Object && key.tag == .String && obj.id != vm.global.id &&
+        key.id != vm.constructorKey && key.id != vm.protoKey) {
+      cursor := obj;
+      depth: usize = 0;
+      missing := false;
+      while (depth < 16) {
+        object := &vm.objects.asSlice()[cursor.id];
+        if (object.storage != 0 || object.proxy.tag != .Undefined || object.kind == BOX_KIND || object.namespace) break;
+        index := vm.field(cursor,key);
+        fields := vm.objects.asSlice()[cursor.id].fields.asSlice();
+        if (index < fields.len) {
+          field := &fields[index];
+          if (field.accessor || field.valueTag == .Binding) break;
+          return .Ok(field.data());
+        }
+        next := vm.objects.asSlice()[cursor.id].proto.value();
+        if (next.tag == .Undefined && vm.objectPrototypeTable != 0 && cursor.id+1 != vm.objectPrototypeTable)
+          next = item(.Object,vm.objectPrototypeTable-1);
+        if (next.tag == .Undefined || next.tag == .Null) { missing = true; break; }
+        if (next.tag != .Object || next.id == vm.global.id) break;
+        cursor = next;
+        depth++;
+      }
+      // Only names without a built-in fallback are certainly absent.
+      if (missing && (try keyClass(vm,key.id)) == KEY_KNOWN) return .Ok(undefined());
+    }
+  }
   if (key.tag==.Private) {
     if let .Some(field)=privateSlot(vm,obj,key) {
       if (!field.accessor) return .Ok(field.data());
@@ -3955,6 +4001,34 @@ fn keyClass(vm: &mut VM, id: u32) -> Result<u8, AllocError> {
   if (at >= vm.keyClasses.len()) try vm.keyClasses.pushRepeated(0, at + 1 - vm.keyClasses.len());
   vm.keyClasses.asMutSlice()[at] = cls;
   return .Ok(cls);
+}
+
+// Array methods that reach nativeCall's tail with no earlier case matching
+// their label. Keep this list in step with the cascade in nativeCall.
+const ARRAY_TAIL_METHODS: str = "push pop shift unshift splice concat fill reverse join indexOf lastIndexOf includes map forEach filter reduce reduceRight some every find findIndex findLast findLastIndex flat flatMap copyWithin";
+const NATIVE_GENERAL: u8 = 1;
+const NATIVE_TAIL: u8 = 2;
+
+// How nativeCall dispatches the native labelled with string `id`, computed
+// once per id (until the string table sweeps).
+fn nativeRoute(vm: &mut VM, id: u32) -> Result<u8, AllocError> {
+  if (vm.nativeRouteSweeps != vm.program.strings.sweeps) {
+    vm.nativeRoutes.truncate(0);
+    vm.nativeRouteSweeps = vm.program.strings.sweeps;
+  }
+  at := @cast<usize>(id);
+  if (at < vm.nativeRoutes.len()) {
+    known := vm.nativeRoutes.asSlice()[at];
+    if (known != 0) return .Ok(known);
+  }
+  route := named(vm.program.strings.text(id),ARRAY_TAIL_METHODS) ? NATIVE_TAIL : NATIVE_GENERAL;
+  // The cache is optional: a refused allocation (a memory limit) must
+  // surface where the call itself allocates, as without the cache.
+  if (at >= vm.nativeRoutes.len()) {
+    if let .Err(_) = vm.nativeRoutes.pushRepeated(0, at + 1 - vm.nativeRoutes.len()) { return .Ok(route); }
+  }
+  vm.nativeRoutes.asMutSlice()[at] = route;
+  return .Ok(route);
 }
 
 fn elements(vm: &mut VM, base: usize, len: usize, start: usize) -> Result<Value, AllocError> {
@@ -4814,6 +4888,7 @@ fn start(vm: &mut VM) -> Result<Value, AllocError> {
   obj := try vm.make(.Object);
   vm.protoKey = try vm.program.strings.intern("__proto__");
   vm.lengthKey = try vm.program.strings.intern("length");
+  vm.constructorKey = try vm.program.strings.intern("constructor");
   vm.global = obj;
   // The global constants are permanent own properties. Resolve ordinary
   // lookups and descriptor queries through the same field records.
@@ -13169,6 +13244,18 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
       }
     }
   }
+  if ((callee.id | 0x80000000u32) != vm.typedLengthGetter && (try nativeRoute(vm,callee.id)) == NATIVE_TAIL) {
+    // No case of the cascade below matches these labels before the tail,
+    // and none of them is a constructor.
+    if (construct) return .Ok(vm.fail(.TypeError));
+    tailLabel := vm.program.strings.text(callee.id);
+    tailBytes: [40]u8 = {};
+    for (i: usize = 0; i < tailLabel.len; i++) tailBytes[i] = tailLabel[i];
+    tailMethod: str = tailBytes[..tailLabel.len];
+    tailFirst := vm.arg(args,argc,0);
+    tailSecond := vm.arg(args,argc,1);
+    return nativeTail(vm,receiver,args,argc,construct,tailMethod,tailFirst,tailSecond);
+  }
   if (!nativeCallable(vm,callee)) return .Ok(vm.fail(.TypeError));
   // %Function.prototype% accepts any arguments and returns undefined.
   if (vm.name(callee,"Function.prototype")) return .Ok(construct ? vm.fail(.TypeError) : undefined());
@@ -13844,6 +13931,12 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     try dtoa.appendRadix(&mut digits,receiver.number,@cast<u32>(radix));
     return vm.string(digits.asStr());
   }
+  return nativeTail(vm,receiver,args,argc,construct,method,first,second);
+}
+
+// The array, string and generic methods at the end of nativeCall's label
+// cascade. Labels in ARRAY_TAIL_METHODS come here directly (nativeRoute).
+fn nativeTail(vm: &mut VM, receiver: Value, args: usize, argc: usize, construct: bool, method: str, first: Value, second: Value) -> Result<Value, AllocError> {
   if (eq(method,"Array.slice")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return sliceIndexed(vm,receiver,first,second);
