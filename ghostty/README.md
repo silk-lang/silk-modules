@@ -38,7 +38,15 @@ PTY, resize, terminal queries and interruption.
 - `ghostty_demo` owns the PTY and connects outgoing bytes, resize, clipboard
   and title changes to the host. A poll batches up to eight 16 KiB reads into
   a single snapshot. See [the X11 app](../loom/ghostty_app.vel) for timing,
-  clipboard, cursor, selection, IME placement and font rendering.
+  clipboard, cursor, selection and IME placement.
+- [loom/ghostty_paint.vel](../loom/ghostty_paint.vel) draws a screen into a
+  pixel canvas. Geist Mono covers ASCII and draws bold through its weight
+  axis. Other graphemes fall back to the bundled Noto Sans and then to the
+  system's fonts for their script, shrunk to fit their cells. Italics are a
+  sheared outline. Box drawing and block elements are drawn on the pixel grid.
+  Underlines follow SGR 4:n (single, double, curly, dotted, dashed), as they
+  do in the retained tree and the SVG view. A 120×40 screen draws in about
+  2 ms.
 - `loom.ghostty.mount` uses a dedicated Silk UI tree and a parallel paint
   array. Reserve at least `FIRST_RUN + screen.runs().len` slots. The tree
   borrows run strings. Remount after rebuilding the screen and keep its storage
@@ -51,10 +59,13 @@ PTY, resize, terminal queries and interruption.
 
 ## Remaining platform work
 
-The native demo uses the bundled Geist Mono face. Italics, complete fallback
-glyph coverage and the distinct underline styles need further renderer work.
-The PTY and window targets were verified on Linux x86_64 only. There is no
-cross-platform performance comparison with the Silk implementation yet.
+The PTY and window targets were run on Linux x86_64 only. The macOS
+(openpty) and Windows (ConPTY) PTY paths build with `sh ghostty/demo/prepare`
+(Git Bash or MSYS2 with Clang and llvm-ar on Windows), and the task files pick
+each platform's libraries, but neither has been run on a real machine yet.
+Their C sources compile with `-Werror` for arm64 and x86_64 macOS and Windows,
+and the Vel packages compile for both. There is no cross-platform performance
+comparison with the Silk implementation yet.
 
 ## Timing
 

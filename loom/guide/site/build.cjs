@@ -14,7 +14,7 @@ const source = /path:\s*"([^"]+)",\s*guide:\s*(\w+),\s*section:\s*"([^"]*)",\s*s
 for (const [,url,category,section,file] of manifest.matchAll(source)) {
   const title = url === "/" ? "Silk UI" : read(file).match(/^# (.+)$/m)[1].replaceAll("`","");
   const group = section || ({NATIVE:"Native apps",TREE:"UI tree"})[category] || "Resources";
-  const page = {url,title,group,file};
+  const page = {url,title,group,file,category,section};
   if (url === "/") pages.unshift(page);
   else pages.push(page);
 }
@@ -53,20 +53,36 @@ function table(group) {
 }
 fs.mkdirSync(site,{recursive:true});
 for (const name of ["site.css","site.mjs"]) fs.copyFileSync(path.join(__dirname,name),path.join(site,name));
+// The original's fonts and icon, with their licenses.
+fs.cpSync(path.join(docs,"web/fonts"),path.join(site,"fonts"),{recursive:true});
+fs.copyFileSync(path.join(docs,"web/favicon.svg"),path.join(site,"favicon.svg"));
+const head = '<link rel="icon" href="/favicon.svg" type="image/svg+xml">' +
+  '<link rel="preload" href="/fonts/inter-tight-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>' +
+  '<link rel="preload" href="/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>' +
+  // Before the first paint, so a chosen theme never flashes the other one.
+  '<script>try{const t=localStorage.getItem("silk-ui-theme");if(t)document.documentElement.dataset.theme=t}catch{}</script>';
 for (const name of fs.readdirSync(guide)) {
   if (name === "live") continue;
   const dir = name === "shots" ? site : path.join(site,"live");
   fs.cpSync(path.join(guide,name),path.join(dir,name),{recursive:true});
 }
-const links = pages.flatMap(p => [p.url,p.title,p.group]);
+const guides = {CORE:0,NATIVE:1,TREE:2};
+const links = pages.flatMap(p => [p.url,p.title,String(guides[p.category] ?? 3),p.section]);
+function render(url,file,title) {
+  return execFileSync(path.join(base,"render-guide"), [docs,url,file,title,...links],
+    {encoding:"utf8", maxBuffer:4*1024*1024})
+    .replace(/<div data-support="([^"]+)"><\/div>/g, (_,group) => table(group))
+    .replace("</head>",head + "</head>")
+    .replace("</body>",'<script type="module" src="/site.mjs"></script></body>');
+}
 for (const {file,url,title} of pages) {
   const target = path.join(site,url);
   fs.mkdirSync(target,{recursive:true});
-  const html = execFileSync(path.join(base,"render-guide"), [docs,url,file,title,...links],
-    {encoding:"utf8", maxBuffer:4*1024*1024})
-    .replace(/<div data-support="([^"]+)"><\/div>/g, (_,group) => table(group))
-    .replace("<article>",'<article><div class="notice">Original Silk UI guide, source listings and support data. Live examples run in Vel WebAssembly with browser DOM rendering.</div>')
-    .replace("</body>",'<script type="module" src="/site.mjs"></script></body>');
-  fs.writeFileSync(path.join(target,"index.html"),html);
+  fs.writeFileSync(path.join(target,"index.html"),render(url,file,title));
 }
+// Like the original, a missing address gets a page of its own.
+const missing = render("/404/","content/home.md","Page not found");
+fs.mkdirSync(path.join(site,"404"),{recursive:true});
+fs.writeFileSync(path.join(site,"404","index.html"),missing);
+fs.writeFileSync(path.join(site,"404.html"),missing);
 console.log("Rendered " + pages.length + " guide pages and " + features.length + " feature records in " + site);

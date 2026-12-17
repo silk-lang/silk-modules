@@ -9,7 +9,8 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const math = {
   sqrt: Math.sqrt, cbrt: Math.cbrt, sin: Math.sin, cos: Math.cos,
-  atan2: Math.atan2, pow: Math.pow,
+  atan2: Math.atan2, pow: Math.pow, floor: Math.floor, ceil: Math.ceil,
+  trunc: Math.trunc, round: Math.round, exp: Math.exp, log: Math.log, tan: Math.tan,
 }
 
 function defaultPath() {

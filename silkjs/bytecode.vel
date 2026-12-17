@@ -36,6 +36,8 @@ pub enum Op : u8 {
 }
 
 pub const PROTOTYPE_LITERAL: i32 = -1;
+// A Define mode bit: name an anonymous function value after its key.
+pub const NAME_VALUE: i32 = 8192;
 // Operations of a With instruction, stored above the update delta.
 pub const WITH_LOAD: i32 = 0;
 pub const WITH_STORE: i32 = 1;
@@ -44,6 +46,11 @@ pub const WITH_UPDATE: i32 = 3;
 pub const WITH_CALL: i32 = 4;
 pub const WITH_DELETE: i32 = 5;
 pub const WITH_ENTER: i32 = 6;
+// Compound assignment keeps the resolved reference: REF pushes the binding
+// object (or undefined for a declarative binding) under the value, and PUT
+// writes back to that object even if the property vanished meanwhile.
+pub const WITH_REF: i32 = 7;
+pub const WITH_PUT: i32 = 8;
 
 pub struct Instruction {
   pub op: Op,
@@ -160,6 +167,10 @@ pub owned struct Bytecode {
   pub silkNames: bool,
   sites: u32,
   scriptBindings: u32,
+  globalNext: bool,
+  // Set by the VM while compiling sloppy indirect eval code, whose var
+  // and function declarations become configurable global properties.
+  pub evalGlobal: bool,
   // Hosts can opt a single script into global var/function bindings. Modules
   // and ordinary CommonJS files keep their own lexical environments.
   pub globalScript: u32,
@@ -398,6 +409,18 @@ impl Builder {
     return .Ok(pc);
   }
 
+  // vm.Script code and classic global scripts declare top-level var and
+  // function bindings on the global object.
+  fn globalScope(self: &Self) -> bool {
+    if (self.debugId>=0x80000000u32 && self.debugId!=NO_NODE && self.moduleId==NO_NODE) return true;
+    if (self.bc.evalGlobal && self.moduleId==NO_NODE && !self.parser.lexer.context.strict) return true;
+    return self.unitGlobal();
+  }
+  // Classic script declarations are not configurable; vm.Script's are.
+  fn unitGlobal(self: &Self) -> bool {
+    return self.moduleId!=NO_NODE && self.moduleId<self.bc.units.len() && self.bc.units.asSlice()[self.moduleId].global;
+  }
+
   fn direct(self: &mut Self, id: u32, op: Op, mode: i32) -> Result<u32, AllocError> {
     node := self.tree[id];
     idx := self.scopes.sites()[id].binding;
@@ -438,13 +461,13 @@ impl Builder {
     binding := self.scopes.bindings()[idx];
     // A vm.Script executes against the global object. Context wrappers
     // keep their declarations inside the wrapper's function frame.
-    if (self.debugId>=0x80000000u32 && self.debugId!=NO_NODE && self.moduleId==NO_NODE &&
-        self.tree[binding.frame].kind==Kind.Program &&
+    if (self.globalScope() && self.tree[binding.frame].kind==Kind.Program &&
         (binding.role==.Variable || (binding.role==.Function && binding.scope==binding.frame))) {
       atom:=try self.name(binding.atom);
       if(op==.Load || op==.Update)return self.write(.Global,mode,atom,op==.Update ? 1 : 0);
       if(op==.Init || op==.Store){
-        pc:=try self.write(.GlobalStore,mode,atom,op==.Init && binding.role==.Function ? 1 : 0);
+        declared:u32=self.unitGlobal() ? 3 : 1;
+        pc:=try self.write(.GlobalStore,mode,atom,op==.Init && binding.role==.Function ? declared : 0);
         if(op==.Init)try self.simple(.Pop);
         return .Ok(pc);
       }
@@ -464,6 +487,26 @@ impl Builder {
     }
     slot := self.slots[idx];
     if (binding.role == Role.Import) slot |= 0xc0000000u32;
+    // The name of a function expression is immutable. Strict code throws
+    // a TypeError on assignment; sloppy code ignores it.
+    if (binding.role == Role.Function && op == .Store && self.tree[binding.frame].kind == Kind.Function &&
+        (self.tree[binding.frame].flags & ast.DECLARATION) == 0 && self.tree[binding.frame].firstChild == binding.declaration) {
+      if ((self.tree[self.frame].flags & ast.STRICT) != 0) slot |= 0xc0000000u32;
+      else {
+        if (mode == 0) try self.simple(.Dup);
+        return self.simple(.Pop);
+      }
+    }
+    // Inside its own body a class name refers to an immutable inner binding.
+    if (binding.role == Role.Class && op == .Store) {
+      holder := sites[binding.declaration].parent;
+      up := sites[id].parent;
+      while (up != NO_NODE && up != holder) up = sites[up].parent;
+      if (up != NO_NODE) slot |= 0xc0000000u32;
+    }
+    // Complex parameter lists initialize left to right. A default that
+    // reads its own or a later parameter is in its temporal dead zone.
+    if (binding.role == Role.Parameter && (self.tree[binding.frame].flags & ast.COMPLEX_PARAMETERS) != 0) slot |= 0x80000000u32;
     if (binding.role == Role.Lexical || binding.role == Role.Class) {
       slot |= 0x80000000u32;
       up := sites[binding.declaration].parent;
@@ -584,7 +627,8 @@ fn bind(e: &mut Builder, id: u32, init: bool) -> Result<bool, AllocError> {
     // The final child precedes its parent in postorder. Only patterns with
     // a trailing rest need an exclusion set for CopyDataProperties.
     rest := first != NO_NODE && e.tree[id-1].kind == Kind.Spread;
-    if (!init) try e.write(.Unpack,7,0,0);
+    // RequireObjectCoercible. A non-empty key read checks it on its own.
+    if (!init || first == NO_NODE || e.tree[first].kind == Kind.Spread) try e.write(.Unpack,7,0,0);
     if (rest) try e.simple(.Object);
     child := first;
     while (child != NO_NODE) {
@@ -673,8 +717,16 @@ fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
     return .Ok(true);
   }
   jump := NO_NODE;
+  withRef := false;
   if (op != 61) {
     if (field) try e.write(.GetRef,parent ? 4 : 0,keyId,0);
+    else if (e.scopes.withs != 0 && (op < tok.TOK_LAND_ASSIGN || op > tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN)) {
+      ends := try e.withProbes(id, WITH_REF, 0);
+      withRef = ends != NO_NODE;
+      if (withRef) try e.constant(undefined());
+      try e.direct(id, .Load, 0);
+      e.patchAll(ends);
+    }
     else try e.variable(id, .Load, 0);
     if (op >= tok.TOK_LAND_ASSIGN && op <= tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN) {
       logical := op == tok.TOK_LAND_ASSIGN ? tok.TOK_LAND : (op == tok.TOK_LOR_ASSIGN ? tok.TOK_LOR : tok.TOK_DOUBLE_QUESTION_MARK);
@@ -694,6 +746,12 @@ fn assignment(e: &mut Builder, node: Node) -> Result<bool, AllocError> {
   }
   if (field) {
     try e.write(.Set,parent ? 4 : receiver ? 1 : 0,keyId,literal);
+  }
+  else if (withRef) {
+    atom := try e.name(target.detail);
+    put := try e.write(.With, WITH_PUT*8, atom, 0);
+    try e.direct(id, .Store, 0);
+    e.bc.instructions.asMutSlice()[put].y = e.pc();
   }
   else try e.variable(id, .Store, 0);
   if (jump != NO_NODE) e.patch(jump);
@@ -878,8 +936,27 @@ fn call(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   }
   direct:=bare && (n.flags & ast.CHAIN)==0 && n.kind==Kind.Call && e.tree[callee].kind==Kind.Identifier &&
     e.scopes.sites()[callee].binding==NO_NODE && eq(e.parser.lexer.atomName(e.tree[callee].detail),"eval");
-  if (direct) start=try evalTable(e,callee);
-  try e.write(parentCall ? Op.SuperCall : n.kind == Kind.New ? Op.Construct : Op.Call, (packed ? 1 : 0) | (bare ? 2 : 0) | (direct ? 8 : 0), count, start);
+  inParameters:=false;
+  if (direct) {
+    start=try evalTable(e,callee);
+    // Eval code in a parameter initializer may not declare arguments.
+    cursor:=e.scopes.sites()[callee].parent;
+    while (cursor!=NO_NODE && cursor!=e.frame) {
+      if (e.tree[cursor].kind==Kind.Parameters) { inParameters=true; break; }
+      cursor=e.scopes.sites()[cursor].parent;
+    }
+    // An arrow has no arguments binding of its own unless a parameter
+    // takes the name. Only an existing binding makes the var conflict.
+    if (inParameters && e.tree[e.frame].kind==Kind.Arrow) {
+      inParameters=false;
+      names:=e.scopes.bindings();
+      for (i: usize=0;i<names.len;i++) {
+        if (names[i].frame==e.frame && names[i].role==.Parameter &&
+            eq(e.parser.lexer.atomName(names[i].atom),"arguments")) inParameters=true;
+      }
+    }
+  }
+  try e.write(parentCall ? Op.SuperCall : n.kind == Kind.New ? Op.Construct : Op.Call, (packed ? 1 : 0) | (bare ? 2 : 0) | (direct ? 8 : 0) | (inParameters ? 16 : 0), count, start);
   if (e.debugId==INSPECTABLE) {
     table:=try evalTable(e,callee);
     try e.write(.Debug,40,table,e.scopes.sites()[callee].scope);
@@ -1076,13 +1153,22 @@ fn branch(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
 fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
   if (e.inLoop) try renewStatements(e,n.firstChild);
   // A bare var declaration must never read an existing accessor.
-  if (n.kind==Kind.Program && e.debugId>=0x80000000u32 && e.debugId!=NO_NODE && e.moduleId==NO_NODE) {
+  if (n.kind==Kind.Program && e.globalScope()) {
     bindings:=e.scopes.bindings();
+    for(i:usize=0;i<bindings.len;i++){
+      b:=bindings[i];
+      if(b.frame==e.frame && (b.role==.Variable || (b.role==.Function && b.scope==e.frame))){
+        atom:=try e.name(b.atom);
+        check:u32=b.role==.Function ? 5 : 6;
+        try e.write(.GlobalStore,0,atom,check);
+      }
+    }
     for(i:usize=0;i<bindings.len;i++){
       b:=bindings[i];
       if(b.frame==e.frame && b.role==.Variable){
         atom:=try e.name(b.atom);
-        try e.write(.GlobalStore,0,atom,2);
+        declared:u32=e.unitGlobal() ? 4 : 2;
+        try e.write(.GlobalStore,0,atom,declared);
       }
     }
   }
@@ -1103,8 +1189,15 @@ fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
         alias:=e.scopes.sites()[child].binding;
         if (alias!=NO_NODE) {
           try e.variable(node.firstChild,.Load,0);
-          slot:=e.slots[alias];
-          try e.write(.Init,0,slot,0);
+          target:=e.scopes.bindings()[alias];
+          if (e.globalScope() && e.tree[target.frame].kind==Kind.Program) {
+            atom:=try e.name(target.atom);
+            try e.write(.GlobalStore,0,atom,0);
+            try e.simple(.Pop);
+          } else {
+            slot:=e.slots[alias];
+            try e.write(.Init,0,slot,0);
+          }
         }
       }
       child = node.nextSibling;
@@ -1123,6 +1216,15 @@ fn block(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
     e.bc.instructions.asMutSlice()[cleanup].y = end;
   }
   return .Ok(true);
+}
+
+fn anonymousDefinition(e: &Builder, id: u32) -> bool {
+  while (e.tree[id].kind == Kind.Group) id = e.tree[id].firstChild;
+  n := e.tree[id];
+  if (n.kind == Kind.Arrow) return true;
+  if (n.kind == Kind.Function) return e.tree[n.firstChild].kind != Kind.Identifier;
+  if (n.kind == Kind.Class) return n.detail != 0 || n.firstChild == NO_NODE || e.tree[n.firstChild].kind != Kind.Identifier;
+  return false;
 }
 
 fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
@@ -1163,10 +1265,16 @@ fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
           }
         }
       }
-      if (prop.kind == Kind.Method) try emit(e, child);
-      else {
+      keyKind := e.tree[prop.firstChild].kind;
+      runtimeKey := keyKind == Kind.Computed || (keyKind == Kind.Literal &&
+        e.parser.literals()[e.tree[prop.firstChild].detail].kind != tok.TOK_STRING);
+      if (prop.kind == Kind.Method) {
+        try emit(e, child);
+        if (runtimeKey) mode |= NAME_VALUE;
+      } else {
         value := (prop.flags & ast.SHORTHAND) != 0 ? prop.firstChild : e.next(prop.firstChild);
         try emit(e, value);
+        if (runtimeKey && mode != PROTOTYPE_LITERAL && anonymousDefinition(e, value)) mode |= NAME_VALUE;
       }
       try e.write(.Define, mode, 0, 0);
     }
@@ -1903,6 +2011,63 @@ fn debugLifetime(e: &mut Builder, frame: u32) -> Result<bool,AllocError> {
   return .Ok(true);
 }
 
+// NamedEvaluation: an anonymous function or class takes the name of the
+// binding, property or field it initializes. Parentheses do not count.
+// Computed and numeric keys are named at run time by Define.
+fn inferredName(e: &mut Builder, frame: u32) -> Result<u32, AllocError> {
+  sites := e.scopes.sites();
+  child := frame;
+  up := sites[frame].parent;
+  while (up != NO_NODE && e.tree[up].kind == Kind.Group) { child = up; up = sites[up].parent; }
+  if (up == NO_NODE) return .Ok(NO_NODE);
+  p := e.tree[up];
+  if (p.kind == Kind.StaticBlock && p.op == 61) {
+    child = up;
+    up = sites[up].parent;
+    if (up == NO_NODE) return .Ok(NO_NODE);
+    p = e.tree[up];
+  }
+  if (p.firstChild == child) return .Ok(NO_NODE);
+  target := NO_NODE;
+  if (p.kind == Kind.Declarator) target = p.firstChild;
+  else if (p.kind == Kind.Assignment && (p.op == 61 || p.op == tok.TOK_LOR_ASSIGN ||
+      p.op == tok.TOK_LAND_ASSIGN || p.op == tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN)) target = p.firstChild;
+  else if (p.kind == Kind.Property || p.kind == Kind.Field) {
+    keyNode := e.tree[p.firstChild];
+    // A literal's __proto__: value sets the prototype and names nothing.
+    if (p.kind == Kind.Property && (p.flags & ast.SHORTHAND) == 0) {
+      if (keyNode.kind == Kind.Identifier && eq(e.parser.lexer.atomName(keyNode.detail), "__proto__")) return .Ok(NO_NODE);
+      if (keyNode.kind == Kind.Literal) {
+        t := e.parser.literals()[keyNode.detail];
+        if (t.kind == tok.TOK_STRING) {
+          if let .Some(text) = e.parser.lexer.value(t) { if (eq(text, "__proto__")) return .Ok(NO_NODE); }
+        }
+      }
+    }
+    if ((p.flags & ast.SHORTHAND) != 0 || keyNode.kind == Kind.Identifier) target = p.firstChild;
+    else if (keyNode.kind == Kind.PrivateName) {
+      return e.name(keyNode.detail);
+    } else if (keyNode.kind == Kind.Literal) {
+      t := e.parser.literals()[keyNode.detail];
+      if (t.kind == tok.TOK_STRING) {
+        if let .Some(text) = e.parser.lexer.value(t) { return e.bc.strings.intern(text); }
+      }
+    }
+  }
+  if (target == NO_NODE || e.tree[target].kind != Kind.Identifier) return .Ok(NO_NODE);
+  detail := e.tree[target].detail;
+  return e.name(detail);
+}
+
+// A method key names its routine. Accessors carry a get or set prefix.
+fn methodName(e: &mut Builder, n: Node, keyNode: Node) -> Result<u32, AllocError> {
+  if (keyNode.kind != Kind.Identifier && keyNode.kind != Kind.PrivateName) return .Ok(NO_NODE);
+  if ((n.flags & (ast.GETTER | ast.SETTER)) == 0 && keyNode.kind == Kind.Identifier) return e.name(keyNode.detail);
+  text := try ByteBuf.fromStr(e.bc.allocator, (n.flags & ast.GETTER) != 0 ? "get " : (n.flags & ast.SETTER) != 0 ? "set " : "");
+  try text.pushStr(e.parser.lexer.atomName(keyNode.detail));
+  return e.bc.strings.intern(text.asStr());
+}
+
 fn routine(e: &mut Builder, frame: u32, stub: bool) -> Result<bool, AllocError> {
   e.frame = frame;
   e.debugSlots = NO_NODE;
@@ -1916,7 +2081,10 @@ fn routine(e: &mut Builder, frame: u32, stub: bool) -> Result<bool, AllocError> 
   data.arrow = n.kind == Kind.Arrow;
   e.at = n.start;
   if (n.kind == Kind.Program) try emit(e, frame);
-  else if (n.kind == Kind.Class) try classFields(e, n, &mut data);
+  else if (n.kind == Kind.Class) {
+    try classFields(e, n, &mut data);
+    if (data.name == NO_NODE) data.name = try inferredName(e, frame);
+  }
   else if (n.kind == Kind.StaticBlock) {
     data.flags |= METHOD | ast.STATIC | ast.STRICT;
     try emit(e,n.firstChild);
@@ -1924,23 +2092,16 @@ fn routine(e: &mut Builder, frame: u32, stub: bool) -> Result<bool, AllocError> 
   } else {
     params := n.firstChild;
     if (e.tree[params].kind != Kind.Parameters) {
-      if (e.tree[params].kind == Kind.Identifier) { atom := e.tree[params].detail; data.name = try e.name(atom); }
+      keyNode := e.tree[params];
+      if (n.kind == Kind.Method) data.name = try methodName(e, n, keyNode);
+      else if (keyNode.kind == Kind.Identifier) { atom := keyNode.detail; data.name = try e.name(atom); }
       if (n.kind == Kind.Function && (n.flags & ast.DECLARATION) == 0) {
         idx := e.scopes.sites()[params].binding;
         if (idx != NO_NODE) data.selfSlot = e.slots[idx];
       }
       params = e.next(params);
     }
-    if (data.name == NO_NODE) {
-      up := e.scopes.sites()[frame].parent;
-      if (up != NO_NODE && (e.tree[up].kind == Kind.Declarator ||
-          (e.tree[up].kind==Kind.Assignment && (e.tree[up].op==61 ||
-           e.tree[up].op==tok.TOK_LOR_ASSIGN || e.tree[up].op==tok.TOK_LAND_ASSIGN ||
-           e.tree[up].op==tok.TOK_DOUBLE_QUESTION_MARK_ASSIGN)))) {
-        target := e.tree[e.tree[up].firstChild];
-        if (target.kind == Kind.Identifier) data.name = try e.name(target.detail);
-      }
-    }
+    if (data.name == NO_NODE && n.kind != Kind.Method) data.name = try inferredName(e, frame);
     data.params = functionLength(e,params);
     if (stub) {
       data.end = data.start;
@@ -2392,7 +2553,7 @@ fn moduleRecords(e: &mut Builder, a: AllocRef) -> Result<bool, AllocError> {
 impl Bytecode {
   pub fn bundle(a: AllocRef) -> Self {
     bc: Self = { Vec<Instruction>.new(a), Vec<Value>.new(a), Vec<FunctionCode>.new(a), Strings.new(a),
-      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a), Vec<FunctionSource>.new(a), Vec<u32>.new(a), Vec<u32>.new(a) };
+      a, Vec<ModuleUnit>.new(a), NO_NODE, false, false, 0, 0, false, false, NO_NODE, Vec<img.Global>.new(a), Vec<FactorySource>.new(a), Vec<FragmentCache>.new(a), Vec<FunctionSource>.new(a), Vec<u32>.new(a), Vec<u32>.new(a) };
     return bc;
   }
 
@@ -2432,6 +2593,7 @@ impl Bytecode {
       from := &self.units.asSlice()[i];
       unit := ModuleUnit.new(a,from.name,from.routine);
       unit.script = from.script;
+      unit.global = from.global;
       unit.scriptBindings=from.scriptBindings;
       unit.defaultSlot = from.defaultSlot;
       unit.body = from.body;
@@ -2458,6 +2620,16 @@ impl Bytecode {
   pub fn addScript(self: &mut Self, name: str, parser: &Parser) -> Result<u32, AllocError> {
     if (parser.lexer.context.module) return .Err(.InvalidLayout);
     return self.addUnit(name, parser, false,false);
+  }
+
+  // A classic script sharing the global object: its top-level var and
+  // function declarations become global properties, as in a browser.
+  pub fn addGlobalScript(self: &mut Self, name: str, parser: &Parser) -> Result<u32, AllocError> {
+    if (parser.lexer.context.module) return .Err(.InvalidLayout);
+    self.globalNext = true;
+    result := self.addUnit(name, parser, false,false);
+    self.globalNext = false;
+    return result;
   }
 
   pub fn redirect(self: &mut Self, importer: u32, request: usize, target: str) -> Result<bool, AllocError> {
@@ -2554,6 +2726,7 @@ impl Bytecode {
     owner := @cast<u32>(self.units.len());
     unit := ModuleUnit.new(a, id, @cast<u32>(self.routines.len()));
     unit.script = !parser.lexer.context.module;
+    unit.global = self.globalNext && unit.script;
     try self.units.push(unit);
     start:=self.instructions.len();
     values:=self.values.len();
