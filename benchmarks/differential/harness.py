@@ -21,6 +21,15 @@ LABELS = ("silk", "direct", "llvm")
 PROCESS_METRICS = ("cpu_ms", "wall_ms", "rss_mib")
 
 
+def optimize_flags(backend):
+    """Vel optimization flags for a measured build.
+
+    Silk compiles optimized executables for ThinLTO, so the LLVM backend
+    links with ThinLTO too. Direct has no link-time optimization.
+    """
+    return ("-O3", "-flto=thin") if backend == "llvm" else ("-O3",)
+
+
 class Skip(Exception):
     """A suite or case cannot run on this machine. The message says why."""
 
@@ -130,8 +139,9 @@ class Context:
         return found[0]
 
     # Vel side ----------------------------------------------------------
-    def vel_target(self, package_dir, target, backend, flags=("-O3",), out_name=None):
+    def vel_target(self, package_dir, target, backend, flags=None, out_name=None):
         """vel build --target in a package, copied aside per backend."""
+        flags = optimize_flags(backend) if flags is None else flags
         package_dir = (ROOT / package_dir).resolve()
         out = self.work / backend / (out_name or target)
         if out.exists():
@@ -148,8 +158,9 @@ class Context:
         shutil.copy2(built, out)
         return out
 
-    def vel_file(self, source, backend, root=".", flags=("-O3",), extra=()):
+    def vel_file(self, source, backend, root=".", flags=None, extra=()):
         """Compile one entry file the way `vel task bench` does."""
+        flags = optimize_flags(backend) if flags is None else flags
         out = self.work / backend / Path(source).with_suffix("").as_posix().replace("/", "-")
         if out.exists():
             return out
