@@ -105,9 +105,10 @@ def classify(pa, pb):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--silk', default=str(ROOT.parent / 'modules/build/x86_64-unknown-linux-gnu/release/svg-render-test-harness'))
+    parser.add_argument('--silk', help='original harness (default: release build below --checkout)')
     parser.add_argument('--vel', default=str(ROOT / 'build/svg-render-test-harness-direct'))
-    parser.add_argument('--checkout', type=Path, default=ROOT.parent / 'modules')
+    parser.add_argument('--checkout', type=Path, default=None,
+                        help='original modules checkout (default: ../modules, else ../../modules for a worktree)')
     parser.add_argument('--corpus', type=Path, help='compare every SVG below this directory instead of the manifests')
     parser.add_argument('--fonts', default=str(ROOT / 'fonts/fixtures'))
     parser.add_argument('--out', type=Path, default=ROOT / 'build/svg-differential')
@@ -119,6 +120,12 @@ def main():
     parser.add_argument('--time', action='append', default=[], help='with --corpus, also sample this SMIL time (repeatable)')
     parser.add_argument('only', nargs='*', help='suite names, or path prefixes below --corpus')
     args = parser.parse_args()
+    if args.checkout is None:
+        # A sibling checkout, or one beside the directory that holds worktrees.
+        near = [ROOT.parent / 'modules', ROOT.parent.parent / 'modules']
+        args.checkout = next((p for p in near if p.is_dir()), near[0])
+    if args.silk is None:
+        args.silk = str(args.checkout / 'build/x86_64-unknown-linux-gnu/release/svg-render-test-harness')
     args.out.mkdir(exist_ok=True, parents=True)
 
     jobs = []
