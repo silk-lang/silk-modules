@@ -153,7 +153,9 @@ every class exists, with that type's prototype as capture 1.
   options, add/subtract, round, equals, with, until/since in time units,
   getTimeZoneTransition, toInstant/toPlain*, from/compare, startOfDay, hoursInDay,
   Now.*, and PlainDate.prototype.toZonedDateTime (127, installed at the end of
-  temporal.mjs). ZonedDateTime until/since with date units still use the polyfill.
+  temporal.mjs). ZonedDateTime until/since with date units run natively in any
+  calendar (`temporalZonedUntil`, ports of DifferenceZonedDateTime and the
+  zoned RoundRelativeDuration). Constructors use nativeFunction ids 699/799.
   `time_zone.vel` caches decoded transition tables per zone (binary search).
   A handler that read an option or duration bag and then declines must hand the
   polyfill the already-read record (`temporalDeclineDuration`), or Test262
