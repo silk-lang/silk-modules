@@ -12,7 +12,10 @@ The plan of target modules is in `/home/user/port/plan/slices`.
    `python3 /home/user/port/silk_to_vel.py plan/slices/<m>.silk --upstream <upstream>/<file>.silk -o css_layout/<m>.vel`
    For a file with no slice, leave out `--upstream` and pass the upstream file.
 3. Format it: `vel fmt css_layout/<m>.vel`.
-4. Compile it alone, from `css_layout`: `vel -c --root . -o /tmp/c.o <m>.vel`.
+4. Compile it alone, from the repository root: `vel -c --root . -o /tmp/c.o css_layout/<m>.vel`.
+   Modules import each other by their full path (`import css_layout.style { .. }`), so that
+   modules of the repository root (silkui) can import `css_layout` in a direct-file build;
+   a translated file's imports get the `css_layout.` prefix (`a one-line rewrite of the import heads).
    Fix the errors by hand with the rules below. Vel reports one phase at a time, so a clean
    phase can show new errors. Repeat until it compiles.
 5. Read the diff against upstream for the hazards in section 8 (precedence, floats, `length`).
@@ -323,10 +326,12 @@ From the repository root, after `source /home/user/env.sh`:
   with optimization.
 - `vel fmt --check css_layout/` checks the formatting.
 
-From `css_layout`:
+From the repository root (`css_layout/mod.vel` is the package surface, `import css_layout`):
 
-- `vel -c --root . -o /tmp/c.o <m>.vel` compiles one module.
-- `vel --backend=llvm -O3 --root . -o /tmp/t tests.vel && /tmp/t` runs the suite by hand.
+- `vel -c --root . -o /tmp/c.o css_layout/<m>.vel` compiles one module.
+- `vel --backend=llvm -O3 --root . -o /tmp/t css_layout/tests.vel && /tmp/t` runs the suite by hand.
+- `vel --root . --backend=llvm -O2 -o build/css-layout-harness css_layout/harness/main.vel` builds
+  the harness.
 
 ## 13. Running the translator
 

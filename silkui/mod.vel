@@ -11,6 +11,11 @@ import std.text
 import layout.style_equal { sameStyle }
 import std.num { f32IsFinite }
 import std.mem.layout { AllocError }
+import silkui.css_frame as cssFrame { CssFrame, Inline, Piece, NO_OWNER }
+import css_layout.tree_base { NO_NODE as CSS_NONE }
+import silkui.css_inline as cssInline { TextFlow, Shape as TextShape, FirstLetter, LETTER_KEY }
+import silkui.css_text_measure { TextHooks }
+import css_layout { List, LayoutError, NodeId, Unit }
 pub import silkui.virtual_list { VirtualList, VirtualItem, VirtualOptions, VirtualRange }
 pub import silkui.role { Role, Orientation }
 pub import silkui.root_protocol { RootOptions, FIRST_ROOT }
@@ -369,6 +374,13 @@ pub struct Node {
   pub value: str,
   bounds: Rect,
   layoutId: usize,
+  // The node's element in the css_layout tree (silkui.css_frame), or NO_NODE.
+  cssId: usize,
+  // Queued in Tree.cssPending: its css style or measurement is out of date.
+  cssDirty: bool,
+  // Queued in Tree.cssShapes: its css children may no longer mirror its
+  // children.
+  cssShaped: bool,
   virtualCount: usize,
   rowIndex: usize,
   rowTop: f32,
@@ -387,6 +399,35 @@ pub struct Node {
   // as the shift they still owe (see Tree.scrollTo and Tree.placed).
   pendX: f32,
   pendY: f32,
+}
+
+// A node's text properties as declared (Tree.setTextFlow) and as used
+// after inheritance, for trees that lay out text. Kept beside the nodes,
+// so trees that do not lay out text keep their nodes small.
+struct Flows { declared: TextFlow, used: TextFlow }
+
+// One line's piece of a laid-out text node (Tree.textPieces): its bytes
+// [start, end) of the node's text and their box, in the coordinates of
+// Tree.bounds.
+pub struct TextPiece {
+  pub start: usize, pub end: usize,
+  pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+  // The used font size of the text.
+  pub size: f32,
+}
+
+// A block's ::first-letter (Tree.setFirstLetter): what the host declared,
+// and after a frame the text node it took the letter from, the letter's
+// bytes there and its css text node.
+struct LetterEntry {
+  block: u32, generation: u64,
+  letter: FirstLetter,
+  target: u32, start: usize, end: usize, cssText: usize, size: f32,
+}
+
+struct ShapeEntry {
+  node: u32, generation: u64,
+  shape: TextShape,
 }
 
 // The optional multi-root controller swaps only per-window state. Node
@@ -509,6 +550,37 @@ pub struct Tree<'a> {
   // a scroll moves every descendant by the same amount and may be
   // applied lazily.
   plainScroll: bool,
+  // The css_layout tree, output and provider layout runs on, made at the
+  // first frame (one entry at most).
+  css: List<CssFrame>,
+  // Bumped by every change of which nodes lay out where that the kept
+  // css_layout tree cannot follow (another root, display: contents, skipped
+  // contents, text layout and first letters): it is built again when this
+  // moves. Child list changes go to cssShapes instead.
+  structure: u64,
+  // Nodes whose css style or measurement changed since the last frame, so a
+  // frame restyles only these (upstream pushes each change to its
+  // LayoutTable as it happens). cssAll asks for every node instead.
+  cssPending: List<u32>,
+  cssAll: bool,
+  // Nodes whose child list changed since the last frame: a frame brings
+  // only their css children up to date, as upstream's LayoutTable takes
+  // each insertion and removal as it happens.
+  cssShapes: List<u32>,
+  // What the last full sync saw: whether any node needs stacking, the
+  // laid-out node count, and Tree.inlineRuns.
+  cssStacked: bool,
+  cssCount: usize,
+  cssInlineRuns: bool,
+  // Whether text lays out in css_layout's inline formatting, measured
+  // through the host's hooks (useTextLayout), and the floats' shapes and
+  // blocks' first letters that layout reads then.
+  textLayout: bool,
+  hooks: TextHooks,
+  shapes: List<ShapeEntry>,
+  letters: List<LetterEntry>,
+  pieces: List<Piece>,
+  flows: List<Flows>,
   // Bumped by every call that can change what selectors see of a node
   // besides child lists: behavior, input values, root changes. Styled
   // skips its whole-tree index refresh while it holds.
@@ -538,7 +610,9 @@ impl<'a> Tree<'a> {
     // Only clear slots that need it: a zero-filled pool then stays untouched (and unresident).
     for (i: usize = 0; i < nodes.len; i++) { if (nodes[i].live) nodes[i].live = false; }
     t: Tree<'a> = { .nodes = nodes, .rules = rules, .rootId = NONE, .focusId = NONE,
-      .pressId = NONE, .captureId = NONE, .activeId = NONE, .browseId = NONE, .dirtyScope = NONE, .dirty = true };
+      .pressId = NONE, .captureId = NONE, .activeId = NONE, .browseId = NONE, .dirtyScope = NONE, .dirty = true,
+      .css = List<CssFrame>.make(), .cssPending = List<u32>.make(), .cssAll = true, .cssShapes = List<u32>.make(),
+      .shapes = List<ShapeEntry>.make(), .letters = List<LetterEntry>.make(), .pieces = List<Piece>.make(), .flows = List<Flows>.make() };
     return t;
   }
 
@@ -627,9 +701,31 @@ impl<'a> Tree<'a> {
     self.serial++;
     self.liveCount++;
     n: Node = { .live = true, .source = NONE, .zIndex = stack.AUTO, .generation = self.serial, .touch = TOUCH_AUTO, .kind = kind, .parent = NONE, .first = NONE, .last = NONE,
-      .prev = NONE, .next = NONE, .rowIndex = ~0usize, .style = Style.make(), .behavior = Behavior.make(kind), .value = "" };
+      .prev = NONE, .next = NONE, .rowIndex = ~0usize, .style = Style.make(), .behavior = Behavior.make(kind), .value = "",
+      .layoutId = NO_NODE, .cssId = NO_NODE };
     self.nodes[id] = n;
+    if (@cast<usize>(id) < self.flows.length()) self.flows.asMutSlice()[id] = {};
     return Status.Ok;
+  }
+
+  fn flowOf(self: &Self, id: u32) -> TextFlow {
+    return @cast<usize>(id) < self.flows.length() ? self.flows.asSlice()[id].declared : TextFlow {};
+  }
+
+  fn usedFlow(self: &Self, id: u32) -> TextFlow {
+    return @cast<usize>(id) < self.flows.length() ? self.flows.asSlice()[id].used : TextFlow {};
+  }
+
+  // Room for node `id`'s flows; false when out of memory.
+  fn flowRoom(self: &mut Self, id: u32) -> bool {
+    while (self.flows.length() <= @cast<usize>(id)) {
+      match self.flows.append(cssFrame.allocator(), Flows {}) { .Ok(_) => {}, .Err(_) => { return false; } };
+    }
+    return true;
+  }
+
+  fn setUsedFlow(self: &mut Self, id: u32, flow: TextFlow) {
+    if (self.flowRoom(id)) self.flows.asMutSlice()[id].used = flow;
   }
 
   pub fn within(self: &Self, id: u32, ancestor: u32) -> bool {
@@ -728,6 +824,7 @@ impl<'a> Tree<'a> {
     self.nodes[id].rowIndex = ~0usize;
     self.unlink(id);
     self.rootId = id;
+    self.structure++;
     self.invalidate();
     self.pruneState();
     return Status.Ok;
@@ -761,6 +858,8 @@ impl<'a> Tree<'a> {
     else self.nodes[prev].next = child;
     if (before == NONE) self.nodes[parent].last = child;
     else self.nodes[before].prev = child;
+    self.reshapeCss(old);
+    self.reshapeCss(parent);
     self.invalidate();
     self.pruneState();
     return Status.Ok;
@@ -796,6 +895,7 @@ impl<'a> Tree<'a> {
     up := self.nodes[id].parent;
     self.reshaped(up);
     self.unlink(id);
+    self.reshapeCss(up);
     self.invalidate();
     self.pruneState();
     if (opener != NONE) self.focusId = opener;
@@ -844,7 +944,45 @@ impl<'a> Tree<'a> {
 
   pub fn invalidateRoot(self: &mut Self) {
     self.invalidate();
+    self.cssAll = true;
     self.pruneState();
+  }
+
+  // Queues a node whose css style or measurement must be brought up to date
+  // at the next frame.
+  fn touchCss(self: &mut Self, id: u32) {
+    if (self.cssAll || self.nodes[id].cssDirty) return;
+    match self.cssPending.append(cssFrame.allocator(), id) {
+      .Ok(_) => { self.nodes[id].cssDirty = true; },
+      .Err(_) => { self.cssAll = true; },
+    }
+  }
+
+  // Queues a node whose child list changed, for the next frame to bring its
+  // css children up to date.
+  fn reshapeCss(self: &mut Self, id: u32) {
+    if (id == NONE || self.nodes[id].cssShaped) return;
+    match self.cssShapes.append(cssFrame.allocator(), id) {
+      .Ok(_) => { self.nodes[id].cssShaped = true; },
+      .Err(_) => { self.structure++; },
+    }
+  }
+
+  fn clearCssShapes(self: &mut Self) {
+    shapes := self.cssShapes.asSlice();
+    for (i: usize = 0; i < shapes.len; i++) {
+      if (shapes[i] < self.nodes.len) self.nodes[shapes[i]].cssShaped = false;
+    }
+    self.cssShapes.clear();
+  }
+
+  fn clearCssPending(self: &mut Self) {
+    pending := self.cssPending.asSlice();
+    for (i: usize = 0; i < pending.len; i++) {
+      if (pending[i] < self.nodes.len) self.nodes[pending[i]].cssDirty = false;
+    }
+    self.cssPending.clear();
+    self.cssAll = false;
   }
 
   // A static subtree inside a strictly contained box can be laid out
@@ -875,10 +1013,16 @@ impl<'a> Tree<'a> {
     if (self.nodes[id].bounds.height > 0) {
       old := self.nodes[id].style.margin.top;
       margin := style.margin.top;
-      if (old.kind != margin.kind || old.pixels != margin.pixels || old.fraction != margin.fraction ||
+      if (old.kind != margin.kind || old.slot != margin.slot || old.pixels != margin.pixels || old.fraction != margin.fraction ||
           self.nodes[id].style.position != style.position) self.nodes[id].suppressAnchor = true;
     }
+    old := &self.nodes[id].style;
+    if (old.contents != style.contents || old.skipsContents() != style.skipsContents()) self.structure++;
     self.nodes[id].style = style;
+    // The parent's inline-run display depends on its children's positions.
+    self.touchCss(id);
+    parent := self.nodes[id].parent;
+    if (parent != NONE) self.touchCss(parent);
     self.invalidateChild(id);
     if (style.display == Display.None || style.skipsContents()) self.pruneState();
     return Status.Ok;
@@ -899,13 +1043,21 @@ impl<'a> Tree<'a> {
   pub fn applyCss<'b>(self: &mut Self, id: u32, hoverTarget: u32, cascade: &mut Cascade<'b>,
       rules: &'b InlineStyles, metrics: &Metrics) -> Status {
     if (!self.contains(id)) return Status.UnknownNode;
-    state := self.styleState(id, hoverTarget);
-    if (!cascade.inlineStyle(rules.base) ||
-        (state.hover && !cascade.inlineStyle(rules.hover)) ||
-        (state.active && !cascade.inlineStyle(rules.active)) ||
-        (state.focus && !cascade.inlineStyle(rules.focus)) ||
-        (state.focusVisible && !cascade.inlineStyle(rules.focusVisible))) return Status.OutOfRange;
+    if (!self.cascadeCss(id, hoverTarget, cascade, rules)) return Status.OutOfRange;
     return self.publishCss(id, cascade, box.style(cascade, metrics));
+  }
+
+  // Adds the node's inline rules for its current state to the cascade, as
+  // applyCss does, for a host that projects the style itself (for example
+  // with grid tracks through box.styleWithTracks) and then calls publishCss.
+  pub fn cascadeCss<'b>(self: &Self, id: u32, hoverTarget: u32, cascade: &mut Cascade<'b>, rules: &'b InlineStyles) -> bool {
+    if (!self.contains(id)) return false;
+    state := self.styleState(id, hoverTarget);
+    return cascade.inlineStyle(rules.base) &&
+      (!state.hover || cascade.inlineStyle(rules.hover)) &&
+      (!state.active || cascade.inlineStyle(rules.active)) &&
+      (!state.focus || cascade.inlineStyle(rules.focus)) &&
+      (!state.focusVisible || cascade.inlineStyle(rules.focusVisible));
   }
 
   // Extended layout projections (heterogeneous grid tracks, named lines,
@@ -951,6 +1103,9 @@ impl<'a> Tree<'a> {
     if (self.nodes[id].appRegion==.Drag) self.hasDragRegion=true;
     self.nodes[id].behavior.userSelect = flags.select;
     self.nodes[id].noAnchor = flags.noAnchor;
+    // Inline boxes and white-space change how inline runs lay out (keepsLine
+    // reads ancestors), so they restyle every node.
+    if (self.nodes[id].inlineBox != flags.inlineBox || self.nodes[id].noWrap != flags.noWrap || self.nodes[id].wrapSet != flags.wrapSet) self.cssAll = true;
     self.nodes[id].inlineBox = flags.inlineBox;
     self.nodes[id].noWrap = flags.noWrap;
     self.nodes[id].wrapSet = flags.wrapSet;
@@ -983,6 +1138,10 @@ impl<'a> Tree<'a> {
     if (self.nodes[id].kind == NodeKind.Text) self.reshaped(holder);
     else self.epoch++;
     if (self.nodes[id].kind==.Text && (!self.dirty || self.dirtyScope!=NONE) && !text.eq(self.nodes[id].value,value)) self.invalidateChild(id);
+    if (self.textLayout && self.nodes[id].kind == .Text && !text.eq(self.nodes[id].value, value)) {
+      self.touchCss(id);
+      self.invalidate();
+    }
     self.nodes[id].value = value;
     self.nodes[id].valueVersion++;
     return Status.Ok;
@@ -991,8 +1150,149 @@ impl<'a> Tree<'a> {
   pub fn setMeasurement(self: &mut Self, id: u32, measurement: Measurement) -> Status {
     if (!self.contains(id)) return Status.UnknownNode;
     self.nodes[id].measurement = measurement;
+    self.touchCss(id);
     self.invalidateChild(id);
     return Status.Ok;
+  }
+
+  // Lays text out in css_layout's inline formatting contexts from the next
+  // frame on, as upstream Silk UI does: text nodes become css text, inline
+  // boxes break across lines, and floats, shape-outside and initial-letter
+  // shape the lines. The host measures through `hooks` (a font key is the
+  // id of the element whose font it is, or a block's id with LETTER_KEY for
+  // its ::first-letter) and publishes text properties with setTextFlow,
+  // setShape and setFirstLetter. Text nodes then need no measurement.
+  pub fn useTextLayout(self: &mut Self, hooks: TextHooks) {
+    self.textLayout = true;
+    self.hooks = hooks;
+    self.structure++;
+    self.invalidate();
+  }
+
+  pub fn laysOutText(self: &Self) -> bool { return self.textLayout; }
+
+  // Forgets every advance and font metric the hooks gave: the host's fonts
+  // changed. The next frame lays all text out again.
+  pub fn forgetTextMeasurements(self: &mut Self) {
+    if (self.css.length() != 0) self.css.asMutSlice()[0].provider.shaper.forget();
+    self.structure++;
+    self.invalidate();
+  }
+
+  // The text properties element `id` declares (css_inline.fromCss).
+  pub fn setTextFlow(self: &mut Self, id: u32, flow: TextFlow) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    if (self.flowOf(id).same(&flow)) return Status.Ok;
+    if (!self.flowRoom(id)) return Status.OutOfRange;
+    self.flows.asMutSlice()[id].declared = flow;
+    // They inherit: every element below may change.
+    if (self.textLayout) {
+      self.cssAll = true;
+      self.invalidate();
+    }
+    return Status.Ok;
+  }
+
+  // The `shape-outside` of float `id` (css_inline.shapeFromCss).
+  pub fn setShape(self: &mut Self, id: u32, shape: &TextShape) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    generation := self.nodes[id].generation;
+    entries := self.shapes.asMutSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].node != id) continue;
+      if (entries[i].generation == generation && entries[i].shape.same(shape)) return Status.Ok;
+      entries[i].generation = generation;
+      entries[i].shape = *shape;
+      self.touchCss(id);
+      self.invalidate();
+      return Status.Ok;
+    }
+    if (shape.kind == .None) return Status.Ok;
+    match self.shapes.append(cssFrame.allocator(), ShapeEntry { .node = id, .generation = generation, .shape = *shape }) {
+      .Ok(_) => {}, .Err(_) => { return Status.OutOfRange; },
+    };
+    self.touchCss(id);
+    self.invalidate();
+    return Status.Ok;
+  }
+
+  // The ::first-letter of block `id` (css_inline.letterFromCss); one whose
+  // `set` is false removes it.
+  pub fn setFirstLetter(self: &mut Self, id: u32, letter: &FirstLetter) -> Status {
+    if (!self.contains(id)) return Status.UnknownNode;
+    generation := self.nodes[id].generation;
+    entries := self.letters.asMutSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].block != id) continue;
+      if (entries[i].generation == generation && entries[i].letter.same(letter)) return Status.Ok;
+      if (!letter.set) {
+        _ := self.letters.remove(i);
+      } else {
+        entries[i].generation = generation;
+        entries[i].letter = *letter;
+      }
+      self.structure++;
+      self.invalidate();
+      return Status.Ok;
+    }
+    if (!letter.set) return Status.Ok;
+    entry := LetterEntry { .block = id, .generation = generation, .letter = *letter, .target = NONE, .start = 0, .end = 0, .cssText = NO_NODE, .size = 0 };
+    match self.letters.append(cssFrame.allocator(), entry) {
+      .Ok(_) => {}, .Err(_) => { return Status.OutOfRange; },
+    };
+    self.structure++;
+    self.invalidate();
+    return Status.Ok;
+  }
+
+  // Where block `id`'s ::first-letter came from at the last frame: its text
+  // node and the letter's bytes [start, end) there.
+  pub fn firstLetter(self: &Self, id: u32, start: &mut usize, end: &mut usize) -> u32 {
+    entries := self.letters.asSlice();
+    for (i: usize = 0; i < entries.len; i++) {
+      if (entries[i].block != id || entries[i].cssText == NO_NODE) continue;
+      *start = entries[i].start;
+      *end = entries[i].end;
+      return entries[i].target;
+    }
+    return NONE;
+  }
+
+  fn piecesOf(self: &mut Self, cssText: usize, shift: usize, dx: f32, dy: f32, size: f32, out: &mut [TextPiece]) -> usize {
+    if (self.css.length() == 0) return 0;
+    if let .Err(_) = self.css.asSlice()[0].pieces(cssText, &mut self.pieces) { return 0; }
+    n: usize = 0;
+    list := self.pieces.asSlice();
+    for (i: usize = 0; i < list.len && n < out.len; i++) {
+      p := list[i];
+      out[n] = { .start = p.start + shift, .end = p.end + shift, .x = p.x + dx, .y = p.y + dy, .width = p.width, .height = p.height, .size = size };
+      n++;
+    }
+    return n;
+  }
+
+  // The pieces of laid-out text node `id`, one per line it is on, at most
+  // out.len of them; 0 when text does not lay out in css_layout.
+  pub fn textPieces(self: &mut Self, id: u32, out: &mut [TextPiece]) -> usize {
+    if (!self.textLayout || self.dirty || !self.within(id, self.rootId) || self.nodes[id].kind != .Text) return 0;
+    if (self.nodes[id].layoutId == NO_NODE || self.nodes[id].cssId == NO_NODE) return 0;
+    node := self.nodes[id];
+    size := node.parent == NONE ? 16.0f : self.usedFlow(node.parent).fontSize;
+    return self.piecesOf(node.cssId, 0, node.translateX, node.translateY, size, out);
+  }
+
+  // The pieces of block `id`'s ::first-letter, with the offsets of the text
+  // node it took the letter from (see firstLetter).
+  pub fn letterPieces(self: &mut Self, id: u32, out: &mut [TextPiece]) -> usize {
+    if (!self.textLayout || self.dirty || !self.within(id, self.rootId)) return 0;
+    for (i: usize = 0; i < self.letters.length(); i++) {
+      entry := self.letters.asSlice()[i];
+      if (entry.block != id || entry.cssText == NO_NODE || !self.contains(entry.target)) continue;
+      tx := self.nodes[entry.target].translateX;
+      ty := self.nodes[entry.target].translateY;
+      return self.piecesOf(entry.cssText, entry.start, tx, ty, entry.size, out);
+    }
+    return 0;
   }
 
   // The strut descent under an inline image or icon (Node.strut).
@@ -1000,6 +1300,7 @@ impl<'a> Tree<'a> {
     if (!self.contains(id)) return Status.UnknownNode;
     if (self.nodes[id].strut == descent) return Status.Ok;
     self.nodes[id].strut = descent;
+    self.touchCss(id);
     self.invalidateChild(id);
     return Status.Ok;
   }
@@ -1361,6 +1662,7 @@ impl<'a> Tree<'a> {
   pub fn closeRoot(self: &mut Self) -> Status { self.epoch++;
     if (self.rootId == NONE) return Status.Ok;
     self.rootId = NONE;
+    self.structure++;
     self.invalidate();
     self.pruneState();
     return Status.Ok;
@@ -1417,6 +1719,9 @@ impl<'a> Tree<'a> {
     if (!same) {
       self.dirty = true;
       self.dirtyScope = NONE;
+      // A template keeps its track range while the tracks in it change, so
+      // every grid is converted again.
+      self.cssAll = true;
     }
     return true;
   }
@@ -1482,87 +1787,35 @@ impl<'a> Tree<'a> {
       return !self.restack || self.restackOnly(scratch);
     }
     self.settleScroll();
-    local := self.dirty && self.dirtyScope != NONE && same && !self.restack &&
-      width == self.width && height == self.height;
-    root := local ? self.dirtyScope : self.rootId;
+    // css_layout relays out only what a change reaches (its incremental
+    // engine keeps the last output), so every frame lays out from the root.
+    local := false;
+    root := self.rootId;
     if (root == NONE || scratch.len == 0) return false;
-    styleRoot := self.nodes[root].style;
     origin: Rect = {};
-    if (local) {
-      // The parent has already resolved the used border-box size.
-      origin = self.nodes[root].bounds;
-      styleRoot.width = layout.Dimension.px(origin.width);
-      styleRoot.height = layout.Dimension.px(origin.height);
-      styleRoot.minWidth = layout.Dimension.automatic();
-      styleRoot.maxWidth = layout.Dimension.automatic();
-      styleRoot.minHeight = layout.Dimension.automatic();
-      styleRoot.maxHeight = layout.Dimension.automatic();
-      styleRoot.margin = layout.Edges.all(0);
-      styleRoot.boxSizing = .BorderBox;
-      styleRoot.justifySelf = .Start;
-    }
-    t := layout.Tree.make(scratch, styleRoot);
     stacked := false;
-    for (id := root; id != NONE; id = self.advance(id, root)) {
-      index: usize = 0;
-      if (id != root) {
-        parent := self.nodes[id].parent;
-        // Do not allocate a layout slot for skipped descendants. Their
-        // authored styles survive edits while the parent is asleep.
-        if (self.nodes[parent].layoutId==NO_NODE || self.nodes[parent].style.skipsContents()) {
-          self.nodes[id].layoutId=NO_NODE;
-          self.nodes[id].bounds={};
-          continue;
-        }
-        // A contents element remains in the selector and event paths.
-        // Its children use the parent layout slot, preserving actual
-        // document order even through nested wrappers.
-        if (self.nodes[id].style.contents) {
-          self.nodes[id].layoutId=self.nodes[parent].layoutId;
-          self.nodes[id].bounds={};
-          continue;
-        }
-        style := self.nodes[id].style;
-        if (self.inlineRuns && style.display == .Block && self.inlineRun(id)) {
-          style.display = .Flex;
-          style.flexDirection = .Row;
-          style.flexWrap = self.keepsLine(id) ? .NoWrap : .Wrap;
-        } else if (self.inlineRuns && style.display == .Block && self.textBox(id)) {
-          style.display = .Flex;
-          style.flexDirection = .Row;
-        }
-        // An image or icon in a block sits on the baseline of a line box,
-        // which keeps the strut's descent below it.
-        kind := self.nodes[id].kind;
-        if (self.inlineRuns && self.nodes[id].strut > 0 && (kind == .Image || kind == .Icon) && style.position == .Static &&
-            self.flowDisplay(parent) == .Block) {
-          if (style.margin.bottom.kind == .Auto) { style.margin.bottom.kind = .Px; style.margin.bottom.pixels = 0; }
-          if (style.margin.bottom.kind == .Px) style.margin.bottom.pixels += self.nodes[id].strut;
-        }
-        // Preserve the flow position. The host resolves sticky insets after
-        // applying retained scroll offsets, including virtual scrollports.
-        if (style.position == .Sticky) style.inset = {};
-        if (style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated) stacked = true;
-        if (self.nodes[id].rowIndex != ~0usize) style.flexShrink = 0;
-        index = t.append(self.nodes[parent].layoutId, style);
-        if (index == NO_NODE) return false;
-      }
-      self.nodes[id].layoutId = index;
-      if (self.nodes[id].first == NONE && !self.nodes[id].style.skipsContents()) {
-        m := self.nodes[id].measurement;
-        if ((self.nodes[id].kind == .Canvas || self.nodes[id].kind == .Image) && m.maxWidth > 0 && m.height > 0) {
-          if (!t.setNaturalSize(index,{.width=.Some(m.maxWidth),.height=.Some(m.height),.aspectRatio=m.maxWidth/m.height})) return false;
-        } else if (!t.setMeasurement(index,m)) return false;
-      }
+    synced := match self.syncCss(root, tracks, retained, scratch.len, &mut stacked) {
+      .Ok(v) => v,
+      .Err(_) => {
+        // A failed sync can leave the css tree half edited: build again.
+        if (self.css.length() != 0) self.css.asMutSlice()[0].built = false;
+        false
+      },
+    };
+    if (!synced) return false;
+    computed := match self.css.asMutSlice()[0].compute(width, height) { .Ok(_) => true, .Err(_) => false };
+    if (!computed) {
+      // A failed compute leaves the kept output partly written: build again.
+      self.css.asMutSlice()[0].built = false;
+      return false;
     }
-    if (!t.computeWithTracks(width, height, tracks)) return false;
+    stats := self.css.asSlice()[0].stats();
     self.work.passes++;
-    if (local) self.work.local++;
-    self.work.laidOut += @cast<u64>(t.stats.laidOut);
-    self.work.reused += @cast<u64>(t.stats.reused);
-    self.work.patches += @cast<u64>(t.stats.patches);
-    self.work.measured += @cast<u64>(t.stats.measured);
-    self.lastLayout = t.stats;
+    self.work.laidOut += @cast<u64>(stats.fullLayouts);
+    self.work.reused += @cast<u64>(stats.reusedLayouts);
+    self.work.patches += @cast<u64>(stats.cacheHits);
+    self.work.measured += @cast<u64>(stats.sizeProbes);
+    self.lastLayout = { .laidOut = stats.fullLayouts, .reused = stats.reusedLayouts, .patches = stats.cacheHits, .measured = stats.sizeProbes };
     special := false;
     for (id := root; id != NONE; id = self.advance(id, root)) {
       if (id != root && (self.nodes[id].style.position == .Sticky || self.nodes[id].style.position == .Fixed)) special = true;
@@ -1573,7 +1826,7 @@ impl<'a> Tree<'a> {
         self.nodes[id].translateY=self.nodes[parent].translateY-self.nodes[parent].scroll.y;
         continue;
       }
-      box := t.sourceBounds(self.nodes[id].layoutId);
+      box := self.css.asSlice()[0].bounds(self.nodes[id].cssId);
       scroll := self.nodes[id].scroll;
       overflow := scroll.overflow;
       scroll.maxX = 0;
@@ -1587,7 +1840,7 @@ impl<'a> Tree<'a> {
         for (c := self.nodes[id].first; c != NONE; c = self.nodes[c].style.contents ? self.advance(c,id) : self.afterSubtree(c,id)) {
           if (self.nodes[c].style.contents) continue;
           if (self.nodes[c].layoutId==NO_NODE || self.nodes[c].style.position == .Fixed) continue;
-          child := t.sourceBounds(self.nodes[c].layoutId);
+          child := self.css.asSlice()[0].bounds(self.nodes[c].cssId);
           // Overflow ends at the padding edge. A trailing border must
           // not obscure the final strip of content at maximum scroll.
           right := child.x + child.width - box.x - box.width + self.nodes[id].style.border.right.pixels;
@@ -1609,7 +1862,7 @@ impl<'a> Tree<'a> {
         anchor := self.frameAnchor(id);
         if (anchor != NONE) {
           old := self.nodes[anchor].bounds.y-self.nodes[id].bounds.y;
-          scroll.y = t.sourceBounds(self.nodes[anchor].layoutId).y-box.y-old;
+          scroll.y = self.css.asSlice()[0].bounds(self.nodes[anchor].cssId).y-box.y-old;
         }
       }
       self.nodes[id].suppressAnchor = false;
@@ -1645,7 +1898,10 @@ impl<'a> Tree<'a> {
       for (id := root; id != NONE; id = self.advance(id,root)) {
         if (self.nodes[id].layoutId==NO_NODE || (id!=root && self.nodes[id].style.contents)) continue;
         parent := id == root ? 0usize : self.nodes[self.nodes[id].parent].layoutId;
-        stack.appendContext(scratch,id,self.nodes[id].layoutId,parent,self.nodes[id].zIndex,self.nodes[id].isolated);
+        index := self.nodes[id].layoutId;
+        scratch[index].style.position = self.nodes[id].style.position;
+        scratch[index].style.display = self.flowDisplay(id);
+        stack.appendContext(scratch,id,index,parent,self.nodes[id].zIndex,self.nodes[id].isolated);
       }
       self.paintLast=root;
       self.negativeLast=NONE;
@@ -1661,6 +1917,463 @@ impl<'a> Tree<'a> {
     self.tracksApplied = tracks.len != 0;
     self.layouts++;
     return true;
+  }
+
+  // The layout style a frame gives a node: blocks of inline runs and text
+  // boxes lay out as rows, sticky boxes stay in flow (the host offsets
+  // them), and virtual rows do not shrink.
+  fn frameStyle(self: &Self, id: u32, root: u32) -> Style {
+    style := self.nodes[id].style;
+    if (id == root) return style;
+    if (self.textLayout) {
+      if (style.position == .Sticky) style.inset = {};
+      if (self.nodes[id].rowIndex != ~0usize) style.flexShrink = 0;
+      return style;
+    }
+    if (self.inlineRuns && style.display == .Block && self.inlineRun(id)) {
+      style.display = .Flex;
+      style.flexDirection = .Row;
+      style.flexWrap = self.keepsLine(id) ? .NoWrap : .Wrap;
+    } else if (self.inlineRuns && style.display == .Block && self.textBox(id)) {
+      style.display = .Flex;
+      style.flexDirection = .Row;
+    }
+    // An image or icon in a block sits on the baseline of a line box,
+    // which keeps the strut's descent below it.
+    kind := self.nodes[id].kind;
+    parent := self.nodes[id].parent;
+    if (self.inlineRuns && self.nodes[id].strut > 0 && (kind == .Image || kind == .Icon) && style.position == .Static &&
+        parent != NONE && self.flowDisplay(parent) == .Block) {
+      if (style.margin.bottom.kind == .Auto) { style.margin.bottom.kind = .Px; style.margin.bottom.pixels = 0; }
+      if (style.margin.bottom.kind == .Px) style.margin.bottom.pixels += self.nodes[id].strut;
+    }
+    if (style.position == .Sticky) style.inset = {};
+    if (self.nodes[id].rowIndex != ~0usize) style.flexShrink = 0;
+    return style;
+  }
+
+  // The used text properties and host font of element `id`, in a tree
+  // laying out text (they inherit: parents come first in tree order).
+  fn inlineOf(self: &mut Self, id: u32, root: u32) -> Inline {
+    off: Inline = {};
+    if (!self.textLayout) return off;
+    above := id == root ? TextFlow.initial() : self.usedFlow(self.nodes[id].parent);
+    declared := self.flowOf(id);
+    used := above.under(&declared);
+    self.setUsedFlow(id, used);
+    return Inline { .on = true, .flow = used, .key = id, .inlineBox = self.nodes[id].inlineBox && id != root };
+  }
+
+  fn applyShape(self: &mut Self, id: u32) -> Result<Unit, LayoutError> {
+    generation := self.nodes[id].generation;
+    for (i: usize = 0; i < self.shapes.length(); i++) {
+      entry := self.shapes.asSlice()[i];
+      if (entry.node != id || entry.generation != generation) continue;
+      cssId := self.nodes[id].cssId;
+      try self.css.asMutSlice()[0].setShape(cssId, &entry.shape);
+    }
+    return .Ok({});
+  }
+
+  // Bytes [start, end) of block `block`'s first letter (CSS Pseudo 4 §2.5)
+  // in text node `*target`: the first text of its first formatted line,
+  // past floats and out-of-flow boxes and into inline boxes.
+  fn letterTarget(self: &Self, block: u32, target: &mut u32, start: &mut usize, end: &mut usize) -> bool {
+    for (i := self.nodes[block].first; i != NONE;) {
+      s := &self.nodes[i].style;
+      if (s.display == .None || s.floating != .None || s.position == .Absolute || s.position == .Fixed) {
+        i = self.afterSubtree(i, block);
+        continue;
+      }
+      if (self.nodes[i].kind == .Text) {
+        holder := self.nodes[i].parent;
+        collapse := self.usedFlow(holder).collapse;
+        letter := cssInline.letterOf(self.nodes[i].value, collapse <= 2);
+        if (letter.end != 0) {
+          *target = i;
+          *start = letter.start;
+          *end = letter.end;
+          return true;
+        }
+        v := self.nodes[i].value;
+        for (j: usize = 0; j < v.len; j++) {
+          c := v[j];
+          if (c != 32 && c != 9 && c != 10 && c != 13 && c != 12) return false;
+        }
+        i = self.advance(i, block);
+        continue;
+      }
+      if (self.nodes[i].kind != .Box || !self.nodes[i].inlineBox) return false;
+      i = self.advance(i, block);
+    }
+    return false;
+  }
+
+  fn faceOf(self: &mut Self, cssId: usize, flow: &TextFlow) -> cssInline.Face {
+    m := self.css.asMutSlice()[0].fontMetrics(cssId);
+    size := flow.fontSize;
+    known := m.fontSize > 0;
+    ascent := known ? m.ascent : size * 0.8f;
+    descent := known ? m.descent : size * 0.2f;
+    normal := known ? m.ascent + m.descent + m.lineGap : size;
+    return cssInline.Face { .size = size, .ascent = ascent, .descent = descent,
+      .capHeight = known ? m.capHeight : size * 0.7f, .lineHeight = cssInline.lineHeightOf(flow, size, normal) };
+  }
+
+  // Splits each block's first letter into a generated box before the text
+  // it comes from, which css_layout then reads from after the letter
+  // (upstream engine.silk firstLetter and dropCap).
+  fn applyLetters(self: &mut Self, root: u32) -> Result<Unit, LayoutError> {
+    for (k: usize = 0; k < self.letters.length(); k++) {
+      entry := self.letters.asSlice()[k];
+      entry.cssText = NO_NODE;
+      block := entry.block;
+      target := NONE;
+      start: usize = 0;
+      end: usize = 0;
+      if (self.contains(block) && self.nodes[block].generation == entry.generation && self.within(block, root) &&
+          self.nodes[block].cssId != NO_NODE && self.letterTarget(block, &mut target, &mut start, &mut end) &&
+          self.nodes[target].cssId != NO_NODE) {
+        holder := self.nodes[target].parent;
+        used := self.usedFlow(holder).under(&entry.letter.flow);
+        style := entry.letter.style(&used);
+        key := block | LETTER_KEY;
+        text: usize = NO_NODE;
+        piece := self.nodes[target].value[start..end];
+        holderCss := self.nodes[holder].cssId;
+        targetCss := self.nodes[target].cssId;
+        box := try self.css.asMutSlice()[0].letter(holderCss, targetCss, piece, style, key,
+          used.fontSize, &mut text);
+        entry.size = used.fontSize;
+        if (entry.letter.initial.size >= 1) {
+          blockCss := self.nodes[block].cssId;
+          blockFlow := self.usedFlow(block);
+          paragraph := self.faceOf(blockCss, &blockFlow);
+          own := self.faceOf(box, &used);
+          size := cssInline.dropCap(&mut style, self.nodes[block].style.direction == .Rtl, entry.letter.initial, paragraph, own);
+          if (size > 0) {
+            try self.css.asMutSlice()[0].restyleLetter(box, style, key, size);
+            entry.size = size;
+          }
+        }
+        try self.css.asMutSlice()[0].setTextStart(targetCss, end);
+        entry.target = target;
+        entry.start = start;
+        entry.end = end;
+        entry.cssText = text;
+      }
+      self.letters.asMutSlice()[k] = entry;
+    }
+    return .Ok({});
+  }
+
+  // Whether node `id`'s css node still stands for it.
+  fn cssValid(self: &Self, id: u32) -> bool {
+    css := self.nodes[id].cssId;
+    return css != NO_NODE && self.css.asSlice()[0].owner(css) == id;
+  }
+
+  // Whether css child `css` of node `parent`'s css node no longer mirrors a
+  // child of `parent`.
+  fn cssStale(self: &Self, css: usize, parent: u32) -> bool {
+    owner := self.css.asSlice()[0].owner(css);
+    return owner == NO_OWNER || !self.contains(owner) || self.nodes[owner].cssId != css || self.nodes[owner].parent != parent;
+  }
+
+  // Frees css node `css` and its subtree; the nodes they stood for lay out
+  // no more until built again.
+  fn dropCss(self: &mut Self, css: usize) -> Result<Unit, LayoutError> {
+    cf := &self.css.asSlice()[0];
+    at := css;
+    while (at != CSS_NONE) {
+      owner := cf.owner(at);
+      if (owner != NO_OWNER && owner < self.nodes.len && self.nodes[owner].cssId == at) {
+        self.nodes[owner].cssId = NO_NODE;
+        self.nodes[owner].layoutId = NO_NODE;
+      }
+      if (cf.firstChild(at) != CSS_NONE) { at = cf.firstChild(at); continue; }
+      while (at != css && cf.nextSibling(at) == CSS_NONE) at = cf.parentOf(at);
+      at = at == css ? CSS_NONE : cf.nextSibling(at);
+    }
+    return self.css.asMutSlice()[0].destroy(css);
+  }
+
+  // Gives node `id` under laid-out node `parent` its css node (under
+  // parent's, before css node `before`), a layoutId (NO_NODE past
+  // capacity) and its style and measurement, as a full sync does.
+  fn buildCssNode(self: &mut Self, id: u32, before: usize, root: u32, tracks: &[layout.Track], capacity: usize, stacked: &mut bool) -> Result<bool, LayoutError> {
+    self.nodes[id].cssDirty = false;
+    parent := self.nodes[id].parent;
+    parentCss := id == root ? 0usize : self.nodes[parent].cssId;
+    // Text lays out as css_layout text, styled by its parent.
+    if (self.textLayout && self.nodes[id].kind == .Text && id != root) {
+      inherited := self.usedFlow(parent);
+      self.setUsedFlow(id, inherited);
+      self.nodes[id].cssId = try self.css.asMutSlice()[0].textAt(parentCss, before, id, self.nodes[id].value);
+      if (self.cssCount >= capacity) return .Ok(false);
+      self.nodes[id].layoutId = self.cssCount++;
+      return .Ok(true);
+    }
+    style := self.frameStyle(id, root);
+    flow := self.inlineOf(id, root);
+    self.nodes[id].cssId = try self.css.asMutSlice()[0].elementAt(parentCss, before, id, &style, tracks, &flow);
+    if (self.textLayout) try self.applyShape(id);
+    // A contents element keeps no box: its children lay out in its parent,
+    // and stacking uses the parent's slot.
+    if (id != root && style.contents) {
+      self.nodes[id].layoutId = self.nodes[parent].layoutId;
+      self.nodes[id].bounds = {};
+      return .Ok(true);
+    }
+    if (self.cssCount >= capacity) return .Ok(false);
+    self.nodes[id].layoutId = self.cssCount++;
+    if (id != root && (style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated)) *stacked = true;
+    if (self.nodes[id].first == NONE && !style.skipsContents()) {
+      m := self.nodes[id].measurement;
+      natural := (self.nodes[id].kind == .Canvas || self.nodes[id].kind == .Image) && m.maxWidth > 0 && m.height > 0;
+      try self.css.asMutSlice()[0].measure(self.nodes[id].cssId, m, natural);
+    }
+    return .Ok(true);
+  }
+
+  // Builds the css subtree of `top`, a new child of a laid-out node, before
+  // css node `before`; false when the layoutIds run past capacity.
+  fn buildCss(self: &mut Self, top: u32, before: usize, root: u32, tracks: &[layout.Track], capacity: usize, stacked: &mut bool) -> Result<bool, LayoutError> {
+    for (id := top; id != NONE; id = self.advance(id, top)) {
+      if (id != top) {
+        parent := self.nodes[id].parent;
+        if (self.nodes[parent].layoutId == NO_NODE || self.nodes[parent].style.skipsContents()) {
+          self.nodes[id].layoutId = NO_NODE;
+          self.nodes[id].cssId = NO_NODE;
+          self.nodes[id].bounds = {};
+          continue;
+        }
+      }
+      if (!try self.buildCssNode(id, id == top ? before : CSS_NONE, root, tracks, capacity, stacked)) return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  // How many css nodes bringing node `parent`'s css children up to date
+  // would make and free.
+  fn reshapeCost(self: &Self, parent: u32) -> usize {
+    if (!self.contains(parent) || !self.cssValid(parent) || self.nodes[parent].layoutId == NO_NODE) return 0;
+    if (self.nodes[parent].style.skipsContents()) return 0;
+    cf := &self.css.asSlice()[0];
+    cost: usize = 0;
+    for (c := self.nodes[parent].first; c != NONE; c = self.nodes[c].next) {
+      if (self.cssValid(c)) continue;
+      for (id := c; id != NONE; id = self.advance(id, c)) cost++;
+    }
+    for (top := cf.firstChild(self.nodes[parent].cssId); top != CSS_NONE; top = cf.nextSibling(top)) {
+      if (!self.cssStale(top, parent)) continue;
+      at := top;
+      while (at != CSS_NONE) {
+        cost++;
+        if (cf.firstChild(at) != CSS_NONE) { at = cf.firstChild(at); continue; }
+        while (at != top && cf.nextSibling(at) == CSS_NONE) at = cf.parentOf(at);
+        at = at == top ? CSS_NONE : cf.nextSibling(at);
+      }
+    }
+    return cost;
+  }
+
+  // Brings the css children of node `parent` up to date with its children:
+  // stale css subtrees are freed, new children built, moved ones moved, as
+  // upstream's LayoutTable pushes each edit into css_layout's tree, whose
+  // incremental relayout then reaches only what the edit changed. False when
+  // only a full build can.
+  fn reshapeCssNode(self: &mut Self, parent: u32, root: u32, tracks: &[layout.Track], capacity: usize, stacked: &mut bool) -> Result<bool, LayoutError> {
+    if (!self.contains(parent) || !self.cssValid(parent) || self.nodes[parent].layoutId == NO_NODE) return .Ok(true);
+    if (self.textLayout && self.nodes[parent].kind == .Text) return .Ok(true);
+    cp := self.nodes[parent].cssId;
+    skipped := self.nodes[parent].style.skipsContents();
+    // A measured leaf takes no children until it is measured no more.
+    if (!skipped && self.nodes[parent].first != NONE && self.css.asSlice()[0].measuredLeaf(cp)) return .Ok(false);
+    cur := self.css.asSlice()[0].firstChild(cp);
+    for (c := self.nodes[parent].first; c != NONE; c = self.nodes[c].next) {
+      if (skipped) {
+        for (id := c; id != NONE; id = self.advance(id, c)) {
+          self.nodes[id].layoutId = NO_NODE;
+          self.nodes[id].cssId = NO_NODE;
+          self.nodes[id].bounds = {};
+        }
+        continue;
+      }
+      while (cur != CSS_NONE && self.cssStale(cur, parent)) {
+        next := self.css.asSlice()[0].nextSibling(cur);
+        try self.dropCss(cur);
+        cur = next;
+      }
+      if (self.cssValid(c)) {
+        css := self.nodes[c].cssId;
+        if (css == cur) {
+          cur = self.css.asSlice()[0].nextSibling(cur);
+          continue;
+        }
+        // Moved here: its subtree keeps its css nodes. Its frame style may
+        // have changed (virtual rows).
+        try self.css.asMutSlice()[0].move(cp, css, cur);
+        self.touchCss(c);
+        continue;
+      }
+      if (!try self.buildCss(c, cur, root, tracks, capacity, stacked)) return .Ok(false);
+    }
+    while (cur != CSS_NONE) {
+      next := self.css.asSlice()[0].nextSibling(cur);
+      try self.dropCss(cur);
+      cur = next;
+    }
+    // A node's frame style and measurement depend on its children: a leaf is
+    // measured, and with inline runs a box of text or of inline runs lays
+    // out as a row, which its parent's run and its children's struts see.
+    self.touchCss(parent);
+    if (self.inlineRuns) {
+      up := parent == root ? NONE : self.nodes[parent].parent;
+      if (up != NONE) self.touchCss(up);
+      for (c := self.nodes[parent].first; c != NONE; c = self.nodes[c].next) self.touchCss(c);
+      if (up != NONE) for (c := self.nodes[up].first; c != NONE; c = self.nodes[c].next) self.touchCss(c);
+    }
+    return .Ok(true);
+  }
+
+  // Brings css_layout's tree up to date with the nodes under root: built
+  // anew after a structural change it cannot follow, else child list
+  // changes applied in place, then restyled and remeasured in place, which
+  // css_layout records as changes for its incremental relayout. Gives each
+  // laid-out node a layoutId (root 0) for stacking in scratch: compact in
+  // tree order after a full sync, new nodes past the last after.
+  fn syncCss(self: &mut Self, root: u32, tracks: &[layout.Track], retained: bool, capacity: usize, stacked: &mut bool) -> Result<bool, LayoutError> {
+    if (self.css.length() == 0) { try self.css.append(cssFrame.allocator(), try CssFrame.make()); }
+    rebuild := false;
+    {
+      cf := &self.css.asSlice()[0];
+      rebuild = !cf.built || cf.structure != self.structure || cf.root != root || cf.generation != self.nodes[root].generation;
+    }
+    if (self.textLayout != self.css.asSlice()[0].provider.shaper.on) {
+      shaper := &mut self.css.asMutSlice()[0].provider.shaper;
+      shaper.on = self.textLayout;
+      shaper.hooks = self.hooks;
+      rebuild = true;
+    }
+    // First letters are split off afresh with the tree.
+    if (self.textLayout && self.letters.length() != 0 && self.cssShapes.length() != 0) rebuild = true;
+    // Removed nodes leave their layoutIds unused: past capacity, a build
+    // numbers them compactly again.
+    if (self.cssCount > capacity) rebuild = true;
+    if (!rebuild && self.cssShapes.length() != 0) {
+      *stacked = self.cssStacked;
+      // Edits that make or free much of the tree are cheaper built anew.
+      budget := self.cssCount / 2;
+      if (budget < 256) budget = 256;
+      spent: usize = 0;
+      for (i: usize = 0; i < self.cssShapes.length() && !rebuild; i++) {
+        parent := self.cssShapes.asSlice()[i];
+        spent += self.reshapeCost(parent);
+        if (spent > budget) { rebuild = true; break; }
+        // Past capacity, or a change only a build follows: build anew, which
+        // numbers layoutIds compactly again.
+        if (!try self.reshapeCssNode(parent, root, tracks, capacity, stacked)) rebuild = true;
+      }
+      self.cssStacked = *stacked;
+    }
+    self.clearCssShapes();
+    // Tracks passed afresh may differ from the last frame's, and restacking
+    // reads every node's stacking flags.
+    full := rebuild || self.cssAll || self.restack || self.cssInlineRuns != self.inlineRuns ||
+      (tracks.len != 0 && !retained && !self.css.asSlice()[0].sameTracks(tracks));
+    // First letters are split off afresh with the tree.
+    if (self.textLayout && self.letters.length() != 0 && (full || self.cssPending.length() != 0)) {
+      full = true;
+      rebuild = true;
+    }
+    if (!full) {
+      if (self.cssCount > capacity) return .Ok(false);
+      *stacked = self.cssStacked;
+      for (i: usize = 0; i < self.cssPending.length(); i++) {
+        id := self.cssPending.asSlice()[i];
+        // Built this frame (Tree.buildCssNode): styled already.
+        if (!self.contains(id) || !self.nodes[id].cssDirty || self.nodes[id].layoutId == NO_NODE || !self.cssValid(id)) continue;
+        if (self.textLayout && self.nodes[id].kind == .Text && id != root) {
+          try self.css.asMutSlice()[0].setText(self.nodes[id].cssId, self.nodes[id].value);
+          continue;
+        }
+        style := self.frameStyle(id, root);
+        flow := self.inlineOf(id, root);
+        try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks, &flow);
+        if (self.textLayout) try self.applyShape(id);
+        if (id != root && style.contents) continue;
+        if (id != root && (style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated)) *stacked = true;
+        if (self.nodes[id].first == NONE && !style.skipsContents()) {
+          m := self.nodes[id].measurement;
+          natural := (self.nodes[id].kind == .Canvas || self.nodes[id].kind == .Image) && m.maxWidth > 0 && m.height > 0;
+          try self.css.asMutSlice()[0].measure(self.nodes[id].cssId, m, natural);
+        }
+      }
+      self.cssStacked = *stacked;
+      self.clearCssPending();
+      return .Ok(true);
+    }
+    if (rebuild) try self.css.asMutSlice()[0].reset();
+    count: usize = 0;
+    for (id := root; id != NONE; id = self.advance(id, root)) {
+      if (id != root) {
+        parent := self.nodes[id].parent;
+        // Skipped contents get no layout; their styles survive edits while
+        // the parent is asleep.
+        if (self.nodes[parent].layoutId==NO_NODE || self.nodes[parent].style.skipsContents()) {
+          self.nodes[id].layoutId=NO_NODE;
+          self.nodes[id].cssId=NO_NODE;
+          self.nodes[id].bounds={};
+          continue;
+        }
+      }
+      // Text lays out as css_layout text, styled by its parent.
+      if (self.textLayout && self.nodes[id].kind == .Text && id != root) {
+        parent := self.nodes[id].parent;
+        inherited := self.usedFlow(parent);
+        self.setUsedFlow(id, inherited);
+        if (rebuild) self.nodes[id].cssId = try self.css.asMutSlice()[0].textAt(self.nodes[parent].cssId, CSS_NONE, id, self.nodes[id].value);
+        else try self.css.asMutSlice()[0].setText(self.nodes[id].cssId, self.nodes[id].value);
+        if (count >= capacity) return .Ok(false);
+        self.nodes[id].layoutId = count++;
+        continue;
+      }
+      style := self.frameStyle(id, root);
+      flow := self.inlineOf(id, root);
+      if (rebuild) {
+        parentCss := id == root ? 0usize : self.nodes[self.nodes[id].parent].cssId;
+        self.nodes[id].cssId = try self.css.asMutSlice()[0].elementAt(parentCss, CSS_NONE, id, &style, tracks, &flow);
+      } else try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks, &flow);
+      if (self.textLayout) try self.applyShape(id);
+      // A contents element keeps no box: its children lay out in its
+      // parent, and stacking uses the parent's slot.
+      if (id != root && style.contents) {
+        self.nodes[id].layoutId=self.nodes[self.nodes[id].parent].layoutId;
+        self.nodes[id].bounds={};
+        continue;
+      }
+      if (count >= capacity) return .Ok(false);
+      self.nodes[id].layoutId = count++;
+      if (id != root && (style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated)) *stacked = true;
+      if (self.nodes[id].first == NONE && !style.skipsContents()) {
+        m := self.nodes[id].measurement;
+        natural := (self.nodes[id].kind == .Canvas || self.nodes[id].kind == .Image) && m.maxWidth > 0 && m.height > 0;
+        try self.css.asMutSlice()[0].measure(self.nodes[id].cssId, m, natural);
+      }
+    }
+    if (self.textLayout && rebuild) try self.applyLetters(root);
+    cf := &mut self.css.asMutSlice()[0];
+    cf.built = true;
+    cf.structure = self.structure;
+    cf.root = root;
+    cf.generation = self.nodes[root].generation;
+    try self.css.asMutSlice()[0].keepTracks(tracks);
+    self.cssCount = count;
+    self.cssStacked = *stacked;
+    self.cssInlineRuns = self.inlineRuns;
+    self.clearCssPending();
+    return .Ok(true);
   }
 
   pub fn laidOut(self: &Self,id: u32) -> bool {
@@ -2307,6 +3020,7 @@ impl<'a> Tree<'a> {
       id := items[i].id;
       top := list.prefix(items[i].index) - self.nodes[port].scroll.y;
       if (self.nodes[id].rowIndex != items[i].index || self.nodes[id].rowTop != top) self.invalidate();
+      if (self.nodes[id].rowIndex == ~0usize) self.touchCss(id);
       self.nodes[id].rowIndex = items[i].index;
       self.nodes[id].rowTop = top;
     }
@@ -2315,7 +3029,10 @@ impl<'a> Tree<'a> {
 
   pub fn clearList(self: &mut Self, port: u32) -> Status { self.epoch++;
     if (!self.contains(port)) return Status.UnknownNode;
-    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) self.nodes[i].rowIndex = ~0usize;
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
+      if (self.nodes[i].rowIndex != ~0usize) self.touchCss(i);
+      self.nodes[i].rowIndex = ~0usize;
+    }
     if (self.nodes[port].virtualPort) {
       self.nodes[port].scroll.y = 0;
       self.nodes[port].scroll.maxY = 0;

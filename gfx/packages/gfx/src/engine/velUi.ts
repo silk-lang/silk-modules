@@ -36,6 +36,7 @@ class WireReader{
 const guestOps=new Set([1,2,3,4,5,6,7,8,9,11,12,13,14,20,21,29,33,34,38])
 interface Node {
   text:string
+  bytes?:Uint8Array
   props:Map<string,string>
   rules:Map<number,string>
   surface?:{id:number;width:number;height:number;opaque:boolean}
@@ -45,6 +46,11 @@ interface Keyframe {offset:number;declarations:string}
 export interface UiTextRun {text:string;family:string;size:number;weight:number;x:number;y:number;width:number;rtl:boolean}
 /** Widest line and line count of a text broken at maxWidth, or unbroken when it is 0. */
 export type UiMeasure=(text:string,family:string,size:number,weight:number,maxWidth:number)=>{width:number;lines:number}|undefined
+/** Metrics of the face a family list resolves to, in px at `size`. */
+export type UiFace=(family:string,size:number,weight:number)=>{ascent:number;descent:number;lineGap:number;capHeight:number;xHeight:number}|undefined
+// The guest's ::first-letter font keys: the block's id with this bit.
+const LETTER_KEY=0x40000000
+const utf8Encoder=new TextEncoder()
 // Without faces, estimate each character at 0.55em and break between words.
 const estimate=(text:string,size:number,maxWidth:number)=>{
   const advance=(s:string)=>[...s].length*size*0.55,words=text.split(/\s+/).filter(Boolean)
@@ -57,6 +63,60 @@ const estimate=(text:string,size:number,maxWidth:number)=>{
     width=Math.max(width,line)
   }
   return {width,lines}
+}
+// The guest's C allocator (css_layout lists allocate), as assets/heap.mjs
+// gives the engine guests: size-binned free lists over a growing top.
+const guestHeap=(memory:()=>WebAssembly.Memory)=>{
+  let top=-1
+  const live=new Map<number,number>(),bins=new Map<number,number[]>()
+  const malloc=(size:number,alignment=16)=>{
+    const m=memory()
+    if(top<0)top=m.buffer.byteLength
+    size=Math.max(16,Math.ceil((size>>>0)/16)*16)
+    const list=alignment===16?bins.get(size):undefined
+    if(list?.length){const ptr=list.pop()!;live.set(ptr,size);return ptr}
+    const ptr=Math.ceil(top/alignment)*alignment,end=ptr+size
+    if(end>0x7fffffff)return 0
+    const extra=end-m.buffer.byteLength
+    if(extra>0){try{m.grow(Math.ceil(extra/65536))}catch{return 0}}
+    top=end
+    live.set(ptr,size)
+    return ptr
+  }
+  const free=(ptr:number)=>{
+    const size=ptr?live.get(ptr):undefined
+    if(!size)return
+    live.delete(ptr)
+    if(ptr+size===top)top=ptr
+    else{let list=bins.get(size);if(!list)bins.set(size,list=[]);list.push(ptr)}
+  }
+  return {
+    malloc:(size:number)=>malloc(size),
+    free,
+    calloc:(n:number,size:number)=>{
+      const bytes=(n>>>0)*(size>>>0)
+      if(bytes>0x7fffffff)return 0
+      const ptr=malloc(bytes)
+      if(ptr)new Uint8Array(memory().buffer,ptr,bytes).fill(0)
+      return ptr
+    },
+    realloc:(ptr:number,size:number)=>{
+      if(!ptr)return malloc(size)
+      if(!size){free(ptr);return 0}
+      const old=live.get(ptr)??0
+      if(old>=(size>>>0))return ptr
+      const next=malloc(size)
+      if(next){new Uint8Array(memory().buffer).copyWithin(next,ptr,ptr+old);free(ptr)}
+      return next
+    },
+    posix_memalign:(slot:number,align:number,size:number)=>{
+      if(align<4||(align&(align-1)))return 22
+      const ptr=malloc(size,Math.max(align,16))
+      if(!ptr)return 12
+      new DataView(memory().buffer).setUint32(slot,ptr,true)
+      return 0
+    },
+  }
 }
 const inheritedKeys=['color','font-size','font-weight','font-family','direction','pointer-events']
 export class VelUi {
@@ -72,6 +132,9 @@ export class VelUi {
   readonly runs:UiTextRun[]=[]
   private targets:UiHitMirrorEntry[]=[]
   private records:{id:number;parent:number;z:number;svg:string[];hit:UiHitMirrorEntry;target:boolean}[]=[]
+  // This frame's record of each drawn node, for the text runs that follow it.
+  private drawnBy=new Map<number,{svg:string[]}>()
+  private advances=new Map<string,number>()
   // Paint order: each node before its children, and siblings stably sorted
   // by the z-index of positioned elements, as CSS stacking orders them.
   private stack(){
@@ -103,10 +166,16 @@ export class VelUi {
   measure?:UiMeasure
   /** SVG path data of a wrapped run at its box origin, when the engine can shape it. */
   textPath?:(text:string,family:string,size:number,weight:number,width:number,rtl:boolean)=>string|undefined
+  /** Face metrics for laying text out in the guest; estimated when unset. */
+  face?:UiFace
+  /** Changes when the faces that measure text change. */
+  fonts?:()=>number
+  private fontsSeen=-1
   constructor(module:WebAssembly.Module){
     const read=(p:number,n:number)=>new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(this.memory.buffer,p,n))
     this.instance=new WebAssembly.Instance(module,{env:{
       sqrt:Math.sqrt,cbrt:Math.cbrt,sin:Math.sin,cos:Math.cos,floor:Math.floor,atan2:Math.atan2,pow:Math.pow,
+      ...guestHeap(()=>this.memory),
       silkui_role:()=>0,
       silkui_keyframe:(offset:number,p:number,n:number)=>{
         this.pending.push({offset,declarations:read(p,n)})
@@ -119,7 +188,34 @@ export class VelUi {
         this.node(id).surface={id:surface>>>0,width:width>>>0,height:height>>>0,opaque:!!opaque}
       },
       silkui_take:(p:number,n:number)=>{new Uint8Array(this.memory.buffer,p,n).set(this.wire);return n},
-      silkui_text:(id:number,p:number,n:number)=>{this.node(id).text=read(p,n);return 0},
+      silkui_text:(id:number,p:number,n:number)=>{const node=this.node(id);node.text=read(p,n);node.bytes=undefined;return 0},
+      // The guest lays text out with css_layout (text_layout): it measures
+      // runs and reads metrics in the font of an element or ::first-letter
+      // key, and draws each line as a run of a text node's UTF-8 bytes.
+      silkui_link:(id:number,parent:number)=>{this.parents.set(id,parent)},
+      silkui_advance:(key:number,size:number,p:number,n:number)=>this.advance(key,size,read(p,n)),
+      silkui_face:(key:number,size:number,out:number)=>{
+        const font=this.fontOf(key),m=this.face?.(font.family,size,font.weight)
+        if(!m)return 0
+        new Float32Array(this.memory.buffer,out,5).set([m.ascent,m.descent,m.lineGap,m.capHeight,m.xHeight])
+        return 1
+      },
+      silkui_run:(id:number,style:number,start:number,end:number,x:number,y:number,w:number,h:number,size:number)=>{
+        const node=this.node(id)
+        node.bytes??=utf8Encoder.encode(node.text)
+        const text=new TextDecoder().decode(node.bytes.subarray(start,end)).trimEnd()
+        const record=this.drawnBy.get(style&~LETTER_KEY)
+        if(!text||!record)return
+        const font=this.fontOf(style),rtl=font.style.get('direction')==='rtl'
+        const color=xml(font.style.get('color')||'black')
+        const d=this.textPath?.(text,font.family,size,font.weight,0,rtl)
+        if(d!==undefined){
+          if(d)record.svg.push(`<path transform="translate(${x} ${y})" d="${d}" fill="${color}"/>`)
+        }else record.svg.push(`<text x="${x}" y="${y+size}" font-size="${size}" font-weight="${font.weight}"${font.family?` font-family="${xml(font.family)}"`:''} fill="${color}">${xml(text)}</text>`)
+        this.text.push(text)
+        // One line each: extrusion shapes it unbroken.
+        this.runs.push({text,family:font.family,size,weight:font.weight,x,y,width:0,rtl})
+      },
       silkui_property:(id:number,key:number,p:number,n:number)=>{
         const props=this.node(id).props
         if(n)props.set(keys[key]!,read(p,n))
@@ -146,10 +242,12 @@ export class VelUi {
         const svg:string[]=[]
         const z=parseInt(props.get('z-index')??'',10),position=props.get('position')??'static'
         this.records.push({id,parent,z:position!=='static'&&Number.isFinite(z)?z:0,svg,hit,target:props.get('pointer-events')!=='none'})
+        this.drawnBy.set(id,{svg})
         const bg=props.get('background-color')||props.get('background')
         if(bg)svg.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${parseFloat(props.get('border-radius')??'')||0}" fill="${xml(bg)}"/>`)
         this.effective.set(id,props)
-        if(node.text){
+        // Bit 0x100: the guest sends this text as runs, one per line.
+        if(node.text&&!(kind&0x100)){
           const size=parseFloat(props.get('font-size')??'')||16
           const family=props.get('font-family')??'',weight=parseFloat(props.get('font-weight')??'')||400
           const face=family?` font-family="${xml(family)}"`:''
@@ -162,6 +260,31 @@ export class VelUi {
         }
       },
     }})
+    // Text lays out in css_layout: it wraps around floats and their
+    // shape-outside, and ::first-letter takes initial-letter.
+    ;(this.instance.exports.text_layout as ((on:number)=>number)|undefined)?.(1)
+  }
+  // The font of an element, or of a block's ::first-letter (its own
+  // properties over the block's).
+  private fontOf(key:number){
+    const style=this.inherited(key&~LETTER_KEY)
+    if(key&LETTER_KEY)for(const [k,v] of this.node(key).props)style.set(k,v)
+    return {family:style.get('font-family')??'',weight:parseFloat(style.get('font-weight')??'')||400,style}
+  }
+  private advance(key:number,size:number,text:string){
+    const font=this.fontOf(key),cacheKey=font.family+'|'+font.weight+'|'+size+'|'+text
+    let width=this.advances.get(cacheKey)
+    if(width!==undefined)return width
+    const measure=(t:string)=>{
+      const m=this.measure?.(t,font.family,size,font.weight,0)
+      return m&&m.width>=0?m.width:estimate(t,size,0).width
+    }
+    // A shaped line hangs its edge spaces: measure them between letters.
+    width=/^\s|\s$/.test(text)?measure('x'+text+'x')-measure('xx'):measure(text)
+    if(!(width>=0))width=0
+    if(this.advances.size>65536)this.advances.clear()
+    this.advances.set(cacheKey,width)
+    return width
   }
   private wrap(id:number,size:number,maxWidth:number){
     const node=this.node(id),style=this.inherited(id)
@@ -245,7 +368,13 @@ export class VelUi {
     this.wire=wire=batch.out
     this.sheets=batch.sheets
     for(const [id,family] of batch.families)this.node(id).props.set('font-family',family)
-    this.drawn=[];this.text=[];this.hits.length=0;this.targets=[];this.records=[];this.runs.length=0;this.effective.clear()
+    const fonts=this.fonts?.()??0
+    if(fonts!==this.fontsSeen){
+      this.fontsSeen=fonts
+      this.advances.clear()
+      ;(this.instance.exports.text_fonts_changed as (()=>void)|undefined)?.()
+    }
+    this.drawn=[];this.text=[];this.hits.length=0;this.targets=[];this.records=[];this.runs.length=0;this.effective.clear();this.drawnBy.clear()
     const frame=this.instance.exports.frame as (w:number,h:number,n:number)=>number
     const rc=frame(width,height,wire.length)
     this.wire=new Uint8Array()
