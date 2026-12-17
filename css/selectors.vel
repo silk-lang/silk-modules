@@ -11,6 +11,9 @@ import css.attributes { Attribute, contains }
 import css.attributes
 import css.nth
 import std.text as text { eqIgnoreAsciiCase as eq }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 
 // The caller supplies the path from the tree root to the subject. State
 // names (e.g. "hover focus first-child") are host-provided, without colons.
@@ -143,6 +146,82 @@ impl HasMemo {
   }
 }
 
+// Parsed structure of selector text for one unchanged sheet, keyed by
+// the text's address: a list's arms and a complex selector's compounds.
+// The owner sizes the tables. Matching only fills free slots, so it
+// never allocates; a full table leaves later texts to the text scanner.
+pub struct SelectorShapes {
+  keys: Vec<u64>,
+  lens: Vec<u32>,
+  at: Vec<u32>,
+  data: Vec<u16>,
+  used: usize,
+  filled: usize,
+}
+
+const SHAPE_LIST: u32 = 1;
+const SHAPE_BRANCH: u32 = 2;
+
+impl SelectorShapes {
+  pub fn make(a: AllocRef) -> Self {
+    return { Vec<u64>.new(a), Vec<u32>.new(a), Vec<u32>.new(a), Vec<u16>.new(a), 0, 0 };
+  }
+
+  // Sizes the tables (slots a power of two) and forgets every shape.
+  pub fn reset(self: &mut Self, slots: usize, words: usize) -> Result<bool, AllocError> {
+    n: usize = 1024;
+    while (n < slots) n *= 2;
+    if (self.keys.len() < n) {
+      k := n - self.keys.len();
+      try self.keys.pushRepeated(0, k);
+      try self.lens.pushRepeated(0, k);
+      try self.at.pushRepeated(0, k);
+    }
+    if (self.data.len() < words) { k := words - self.data.len(); try self.data.pushRepeated(0, k); }
+    keys := self.keys.asMutSlice();
+    for (i: usize = 0; i < keys.len; i++) keys[i] = 0;
+    self.used = 0;
+    self.filled = 0;
+    return .Ok(true);
+  }
+
+  fn slot(self: &Self, s: str, kind: u32) -> usize {
+    key := unsafe { @cast<u64>(@cast<usize>(s.ptr)) };
+    tag := @cast<u32>(s.len) | (kind << 30);
+    mask := self.keys.len() - 1;
+    at := @cast<usize>((key ^ (key >> 17) ^ @cast<u64>(tag) * 0x9e3779b97f4a7c15) >> 7) & mask;
+    for (n: usize = 0; n < 16; n++) {
+      k := self.keys.asSlice()[at];
+      if (k == 0 || (k == key && self.lens.asSlice()[at] == tag)) return at;
+      at = (at + 1) & mask;
+    }
+    return ~0usize;
+  }
+
+  fn find(self: &Self, s: str, kind: u32) -> usize {
+    if (self.keys.len() == 0 || s.len >= 65535) return ~0usize;
+    at := self.slot(s, kind);
+    if (at == ~0usize || self.keys.asSlice()[at] == 0) return ~0usize;
+    return @cast<usize>(self.at.asSlice()[at]);
+  }
+
+  fn word(self: &Self, i: usize) -> usize { return @cast<usize>(self.data.asSlice()[i]); }
+
+  fn add(self: &mut Self, s: str, kind: u32, words: &[u16]) {
+    if (self.keys.len() == 0 || s.len >= 65535 || self.used + words.len > self.data.len()) return;
+    if (self.filled * 4 >= self.keys.len() * 3) return;
+    at := self.slot(s, kind);
+    if (at == ~0usize || self.keys.asSlice()[at] != 0) return;
+    self.keys.asMutSlice()[at] = unsafe { @cast<u64>(@cast<usize>(s.ptr)) };
+    self.lens.asMutSlice()[at] = @cast<u32>(s.len) | (kind << 30);
+    self.at.asMutSlice()[at] = @cast<u32>(self.used);
+    d := self.data.asMutSlice();
+    for (i: usize = 0; i < words.len; i++) d[self.used + i] = words[i];
+    self.used += words.len;
+    self.filled++;
+  }
+}
+
 fn memoKey(args: str, node: usize) -> u64 {
   h: u64 = 0xcbf29ce484222325;
   for (i: usize = 0; i < args.len; i++) h = (h ^ @cast<u64>(args[i])) * 0x100000001b3;
@@ -195,6 +274,7 @@ struct Work<'a> {
   // the specificity of failing compounds.
   prevalidated: bool,
   needSpec: usize,
+  shapes: *SelectorShapes,
 }
 
 // A failing compound can stop at once: its syntax was checked before and
@@ -251,6 +331,55 @@ fn compoundEnd(s: str, start: usize) -> usize;
 fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome;
 fn branches(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome;
 
+// Arms of a selector list from the shape table: the count, then per arm
+// its start, content end, end and 1 when it holds a combinator.
+fn listShape(s: str, budget: &Work) -> usize {
+  if (budget.shapes == nullptr) return ~0usize;
+  found := unsafe { (*budget.shapes).find(s, SHAPE_LIST) };
+  if (found != ~0usize) return found;
+  words: [193]u16 = {};
+  n: usize = 0;
+  i: usize = 0;
+  while (i <= s.len) {
+    if (n == 48) return ~0usize;
+    start := scan.skip(s, i);
+    item := scan.selectorSegment(s, start, ',');
+    if (!item.valid) return ~0usize;
+    arm := s[start..item.contentEnd];
+    words[1 + n * 4] = @cast<u16>(start);
+    words[2 + n * 4] = @cast<u16>(item.contentEnd);
+    words[3 + n * 4] = @cast<u16>(item.end);
+    words[4 + n * 4] = compoundEnd(arm, 0) < arm.len ? 1 : 0;
+    n++;
+    if (item.end == s.len) break;
+    i = item.end + 1;
+  }
+  words[0] = @cast<u16>(n);
+  unsafe { (*budget.shapes).add(s, SHAPE_LIST, words[..1 + n * 4]); }
+  return unsafe { (*budget.shapes).find(s, SHAPE_LIST) };
+}
+
+fn shapeWord(budget: &Work, at: usize) -> usize {
+  return unsafe { (*budget.shapes).word(at) };
+}
+
+// The balanced group after an attribute or functional opener at i.
+fn segmentAt(s: str, i: usize, close: u8, budget: &Work) -> scan.Segment {
+  if (budget.shapes == nullptr || i > s.len) return scan.selectorSegment(s, i, close);
+  rest := s[i..];
+  kind: u32 = close == ']' ? 3 : 0;
+  found := unsafe { (*budget.shapes).find(rest, kind) };
+  if (found != ~0usize) {
+    out: scan.Segment = { .valid = shapeWord(budget, found) != 0, .hasBlock = shapeWord(budget, found + 1) != 0,
+      .contentEnd = i + shapeWord(budget, found + 2), .end = i + shapeWord(budget, found + 3) };
+    return out;
+  }
+  part := scan.selectorSegment(s, i, close);
+  words: [4]u16 = { part.valid ? 1 : 0, part.hasBlock ? 1 : 0, @cast<u16>(part.contentEnd - i), @cast<u16>(part.end - i) };
+  unsafe { (*budget.shapes).add(rest, kind, words[..]); }
+  return part;
+}
+
 // :where and :is discard invalid branches. The greatest valid specificity
 // counts in :is, :not and :nth-child even when a different branch matched.
 fn alternatives(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome {
@@ -262,6 +391,30 @@ fn alternatives(s: str, el: &Element, root: bool, depth: usize, forgiving: bool,
 
 fn branches(s: str, el: &Element, root: bool, depth: usize, forgiving: bool, logical: bool, budget: &mut Work) -> Outcome {
   out: Outcome = { .valid = true };
+  shape := listShape(s, budget);
+  if (shape != ~0usize) {
+    arms := shapeWord(budget, shape);
+    for (a: usize = 0; a < arms; a++) {
+      at := shape + 1 + a * 4;
+      branch := s[shapeWord(budget, at)..shapeWord(budget, at + 1)];
+      sub: Outcome = {};
+      if ((!budget.insideHas || budget.hideTrace || budget.relative.len != 0) && shapeWord(budget, at + 3) != 0) {
+        if (budget.compoundOnly) {
+          if (!forgiving) return invalid();
+          continue;
+        }
+        saved := budget.row;
+        if (budget.insideHas) budget.complexRelative = true;
+        sub = complex(branch, saved, el, depth + 1, logical, budget);
+        budget.row = saved;
+      } else sub = compound(branch, el, root, depth + 1, logical, budget);
+      if (!sub.valid && !forgiving) return invalid();
+      if (sub.matched) out.matched = true;
+      if (sub.hostEligible) out.hostEligible = true;
+      retainMax(&mut out.specificity, sub.specificity);
+    }
+    return out;
+  }
   i: usize = 0;
   while (i <= s.len) {
     start := scan.skip(s, i);
@@ -570,7 +723,7 @@ fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, b
     }
     i++;
     if (marker == '[') {
-      part := scan.selectorSegment(s, i, ']');
+      part := segmentAt(s, i, ']', budget);
       if (!part.valid) return invalid();
       match attributes.matchesBound(s[i..part.contentEnd], el.attributes, el.id, el.classes, budget.namespaces) {
         .Some(found) => { if (!found) out.matched = false; },
@@ -627,7 +780,7 @@ fn testCompound(s: str, el: &Element, root: bool, depth: usize, logical: bool, b
       if (budget.generatedState && stateMask(name) == 0 &&
           !eq(name, "not") && !eq(name, "is") && !eq(name, "where")) return invalid();
       if (i < s.len && s[i] == '(') {
-        part := scan.selectorSegment(s, i + 1, ')');
+        part := segmentAt(s, i + 1, ')', budget);
         if (!part.valid) return invalid();
         if (budget.plain) {
           i = part.end + 1;
@@ -857,12 +1010,49 @@ fn has(args: str, el: &Element, depth: usize, budget: &mut Work, known: u8) -> O
 // Each column holds a prefix match from a previous element. Child steps
 // expire after one level. Adjacent steps expire after one sibling. Earlier
 // siblings can advance only horizontal steps, never affect descendants.
-fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+// A complex selector's compounds from the shape table: the end of the
+// first compound, then the count, sideways and per compound its start,
+// length and combinator.
+fn branchShape(s: str, budget: &Work) -> usize {
+  if (budget.shapes == nullptr) return ~0usize;
+  found := unsafe { (*budget.shapes).find(s, SHAPE_BRANCH) };
+  if (found != ~0usize) return found;
+  words: [99]u16 = {};
   end := compoundEnd(s, 0);
+  words[0] = @cast<u16>(end);
+  n: usize = 1;
+  if (end != s.len) {
+    branch: Branch = {};
+    if (!split(s, &mut branch, false)) return ~0usize;
+    words[1] = @cast<u16>(branch.count);
+    words[2] = branch.sideways ? 1 : 0;
+    base := unsafe { @cast<usize>(s.ptr) };
+    for (k: usize = 0; k < branch.count; k++) {
+      words[3 + k * 3] = @cast<u16>(unsafe { @cast<usize>(branch.pieces[k].ptr) } - base);
+      words[4 + k * 3] = @cast<u16>(branch.pieces[k].len);
+      words[5 + k * 3] = @cast<u16>(branch.step[k]);
+    }
+    n = 3 + branch.count * 3;
+  }
+  unsafe { (*budget.shapes).add(s, SHAPE_BRANCH, words[..n]); }
+  return unsafe { (*budget.shapes).find(s, SHAPE_BRANCH) };
+}
+
+fn complex(s: str, subject: usize, subjectEl: &Element, depth: usize, logical: bool, budget: &mut Work) -> Outcome {
+  shape := branchShape(s, budget);
+  end := shape != ~0usize ? shapeWord(budget, shape) : compoundEnd(s, 0);
   budget.row = subject;
   if (end == s.len) return compound(s, subjectEl, subject == 0, depth, logical, budget);
   branch: Branch = {};
-  if (!split(s, &mut branch, false)) return invalid();
+  if (shape != ~0usize) {
+    branch.count = shapeWord(budget, shape + 1);
+    branch.sideways = shapeWord(budget, shape + 2) != 0;
+    for (k: usize = 0; k < branch.count; k++) {
+      at := shapeWord(budget, shape + 3 + k * 3);
+      branch.pieces[k] = s[at..at + shapeWord(budget, shape + 4 + k * 3)];
+      branch.step[k] = @cast<u8>(shapeWord(budget, shape + 5 + k * 3));
+    }
+  } else if (!split(s, &mut branch, false)) return invalid();
   count := branch.count;
   firstRow: usize = 0;
   if (budget.shadowHost != 0) {
@@ -1006,6 +1196,8 @@ pub struct MatchContext<'a> {
   // Set only for a selector list that already matched once without an
   // error: failing compounds then stop early.
   pub prevalidated: bool,
+  // Optional parsed shapes of this sheet's selector texts.
+  pub shapes: *SelectorShapes,
 }
 
 // Most paths omit sibling lists. Check four zero indices at a time
@@ -1030,6 +1222,32 @@ fn runMatch(selectors: str, path: &[Element], budget: &mut Work,
   if (path.len == 0 || !validAncestors(path)) return .Err(.InvalidPath);
   best: Specificity = {};
   any := false;
+  shape := listShape(selectors, budget);
+  if (shape != ~0usize) {
+    arms := shapeWord(budget, shape);
+    for (arm: usize = 0; arm < arms; arm++) {
+      at := shape + 1 + arm * 4;
+      start := shapeWord(budget, at);
+      end := shapeWord(budget, at + 1);
+      if (start == end) return .Err(.InvalidSelector);
+      if (budget.metered) {
+        if (budget.remaining <= 1) return .Err(.MatchLimit);
+        budget.remaining--;
+      }
+      if (arm >= keys.len || keys[arm].mayMatch(filter)) {
+        branch := complex(selectors[start..end], path.len - 1, &path[path.len - 1], 0, false, budget);
+        if (budget.remaining == 0) return .Err(.MatchLimit);
+        if (budget.tooDeep) return .Err(.NestingLimit);
+        if (!branch.valid) return .Err(.InvalidSelector);
+        if (branch.matched && branch.generated == (budget.target != .None)) {
+          any = true;
+          retainMax(&mut best, branch.specificity);
+        }
+      }
+    }
+    if (!any) return .Ok(.None);
+    return .Ok(.Some(best));
+  }
   i: usize = 0;
   arm: usize = 0;
   while (true) {
@@ -1092,7 +1310,7 @@ impl<'a> MatchContext<'a> {
     work: Work = {
       .remaining = limit, .path = path, .shadowHost = self.shadowHost, .target = self.target, .targetStates = self.states,
       .metered = true, .maxDepth = self.maxDepth, .namespaces = self.namespaces, .trace = records,
-      .hasMemo = self.hasMemo, .prevalidated = self.prevalidated
+      .hasMemo = self.hasMemo, .prevalidated = self.prevalidated, .shapes = self.shapes
     };
     result := runMatch(selectors, path, &mut work, filter, keys);
     self.remainingSteps = work.remaining == 0 ? 0 : work.remaining - 1;

@@ -7,11 +7,15 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 GOLDEN = HERE/'expected.sha256'
+sys.path.insert(0, str(HERE.parent/'parse_harness'))
+import wide_axes
+import many_lookups
 TARGET = 'font-shape-test-harness'
 SERIF = 'NotoSerif-Regular.subset.ttf'
 SANS = 'NotoSans-Regular.subset.ttf'
@@ -34,6 +38,8 @@ def fixture(work):
     source = HERE.parent/'fixtures'
     for font in (SANS, SERIF, ARABIC, 'RobotoFlex.subset.ttf'):
         shutil.copyfile(source/font, work/font)
+    for name, data in [*wide_axes.fonts(), *many_lookups.fonts()]:
+        (work/name).write_bytes(data)
     root = work/'modules/shape/test-data/harfrust/harfrust'
     (root/'tests/fonts').mkdir(parents=True)
     shutil.copyfile(source/SERIF,root/'tests/fonts'/SERIF)
@@ -68,6 +74,25 @@ def cases():
     yield 'arabic', [ARABIC, 'مرحبا', '--direction=rtl', '--script=Arab', '--language=ar']
     yield 'clusters', [SANS, 'é ç', '--utf8-clusters', '--show-flags']
     yield 'variations', ['RobotoFlex.subset.ttf', 'AV', '--variations=wght=700', '--show-extents']
+    # More than 64 axes and settings. Only the TrueType outlines have extents here.
+    def every(axes, value):
+        return ','.join(f'a{i:03d}={value}' for i in range(axes))
+    yield 'wide-default', ['wide-65.ttf', 'AB', '--show-extents']
+    yield 'wide-65', ['wide-65.ttf', 'AB', '--variations='+every(65, 1), '--show-extents']
+    yield 'wide-129', ['wide-129.ttf', 'AB', '--variations='+every(129, 0.75), '--show-extents']
+    yield 'wide-later', ['wide-129.ttf', 'AB', '--variations='+every(129, 1)+',a128=0.25', '--show-extents']
+    yield 'wide-high', ['wide-129.ttf', 'AB', '--variations=a128=1,a100=1', '--show-extents']
+    yield 'wide-cff2', ['wide-129.otf', 'AB', '--variations='+every(129, 0.75)]
+    yield 'wide-trace', ['wide-129.ttf', 'AB', '--variations='+every(129, 1), '--trace', '--no-glyph-names']
+    # More than 512 lookup steps, 16384 feature lookups, 64 features and 64
+    # language bytes, and Silk's limit of 65536 steps per table.
+    yield 'lookups-20000', ['lookups-20000.ttf', 'AB']
+    yield 'steps-65536', ['steps-65536.ttf', 'AC']
+    dummies = ','.join(f'zz{i:02d}' for i in range(69))
+    yield 'features-70', ['lookups-20000.ttf', 'AB', '--features='+dummies+',-ccmp[1:]']
+    yield 'features-off', ['lookups-20000.ttf', 'AB', '--features='+dummies+',zz99,-ccmp']
+    yield 'language-long', [ARABIC, 'مرحبا', '--direction=rtl', '--language=ar-'+'-'.join(['abcdefgh']*9)]
+    yield 'language-private', [SERIF, 'office', '--language=en-'+'-'.join(['abcdefgh']*8)+'-x-hbotTRK']
     for key in ('no-positions', 'no-clusters', 'no-advances', 'no-glyph-names', 'show-flags'):
         yield key, [SERIF, 'office', '--'+key]
     yield 'bench', ['--bench', SERIF, 'sample.txt', '3']
