@@ -19,49 +19,30 @@ The input limit is 256 MiB and the canvas limit is 2²⁶ pixels. Scratch holds 
 
 [Pixel tests](jpeg_decode_tests.vel) compare five pairs of sequential and progressive encodings, including partial edge blocks, 4:4:4, 4:2:2, 4:2:0 and restart markers. The suite also checks independent reference samples, direct RGB, noninterleaved scans, bad quantization and Huffman tables, invalid scan order and padding, short buffers and all truncated prefixes of two fixtures. Run the codec suite with `vel task check codec both` and `vel task optimized codec both`.
 
-## Decode benchmark
+## Comparison with Silk
 
-[The benchmark](jpeg_bench.vel) implements the upstream `decode FILE ITERATIONS WARMUP` protocol. It reports elapsed nanoseconds summed over measured decodes and an FNV-1a checksum over RGBA bytes. Both implementations exclude input I/O and hashing. Vel reuses caller-provided storage while Silk allocates within each decode. The figures therefore include the effect of the storage API.
+The supported formats and limits above are the same as Silk's at the pinned revision. [jpeg_header.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/modules/codec/src/jpeg_header.silk) also rejects arithmetic and lossless coding and non-8-bit samples, [jpeg_decode.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/modules/codec/src/jpeg_decode.silk) also decodes only one- and three-component images with nearest-neighbor chroma expansion, and neither decoder offers incremental previews. Vel adds the caller-storage API. The owned `jpeg.decodeOwned` matches Silk's allocating `jpeg.decode`.
 
-The table reports median milliseconds per decode across seven launches, each measuring ten iterations after two warmups. The shared Linux x86-64 VM used logical CPU 4 on a Xeon Platinum 8573C. Host contention can affect results. Vel was a release stage0 build of 4ffc445 with its matching standard library. The Silk comparison used modules f87d615 and compiler 0.1.0-dev.122+a1d365db0b4c, newer than the workspace pin. The upstream direct binary faulted on both RGB files, so only its LLVM build appears here. Both optimized Vel backends matched all four Silk LLVM checksums.
+[The comparison script](compare.py) generates the inputs with Pillow, builds [the owned-image benchmark](codec_bench.vel) with both Vel backends and a copy of Silk's `jpeg_bench.silk` extended with `png` and `srgb` modes, and requires all three to produce the same FNV-1a checksum over the RGBA bytes. Every input below decoded to identical bytes in Silk and both Vel backends. Times are median milliseconds per decode over seven launches of ten decodes after two warmups, pinned to one logical CPU. Each decode allocates its image, as Silk does.
 
-| Image | Silk LLVM speed | Vel LLVM -O3 | Vel direct -O3 |
+The run used Linux x86-64 on a shared 4-core VM, Silk 0.1.0-dev.119+69cd26ea5991 with `--optimization speed`, and Vel release 687-5adadacfbff2 at `-O3`. Other jobs were running on the host. A second run gave the same ordering, but absolute times for the RGB images moved by up to 2x between runs.
+
+| Input | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
 |---|---:|---:|---:|
-| Grayscale baseline | 8.673 | 3.763 | 6.830 |
-| Grayscale progressive | 9.100 | 2.781 | 5.869 |
-| RGB baseline | 17.584 | 7.239 | 10.914 |
-| RGB progressive | 19.434 | 10.758 | 15.553 |
+| Grayscale baseline | 5.070 | 1.253 | 2.001 |
+| Grayscale progressive | 5.624 | 1.815 | 2.769 |
+| RGB baseline, 4:2:0 | 11.967 | 5.086 | 7.227 |
+| RGB progressive, 4:2:0 | 13.690 | 6.989 | 9.810 |
+| RGB baseline with an ICC profile, raw samples | 6.556 | 2.977 | 4.473 |
 
-To repeat the comparison, use sibling checkouts of `modules` and `vel-modules`. Run from `vel-modules` with the selected compiler binaries on PATH. The optional generator below uses Pillow 12.3.0 and the pixel formulas from [fixtures_jpeg.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/tasks/fixtures_jpeg.silk). Use the same input files for both decoders.
+PNG and color-managed timings from the same run are in the [PNG notes](README.md#comparison-with-silk) and [color notes](COLOR.md#comparison-with-silk). To repeat the comparison:
 
 ```sh
-mkdir -p build/jpeg
-python3 - <<'PY'
-from PIL import Image
-for mode in ('L', 'RGB'):
-    coefficients = [(3, 5), (7, 11), (13, 17)][:len(mode)]
-    raw = bytes((x*a + y*b) % 256 for y in range(384) for x in range(512)
-                for a, b in coefficients)
-    image = Image.frombytes(mode, (512, 384), raw)
-    for scan in ('baseline', 'progressive'):
-        image.save(f'build/jpeg/{mode}-{scan}.jpg', quality=90,
-                   subsampling=2 if mode == 'RGB' else 0,
-                   progressive=scan == 'progressive')
-PY
-silkc build ../modules/lib/graphics/modules/codec/src/jpeg_bench.silk \
-  --optimization speed --backend llvm -o build/jpeg/silk
-for backend in llvm direct; do
-  vel --root "$PWD" --backend="$backend" -O3 -o "build/jpeg/$backend" codec/jpeg_bench.vel
-done
-for file in build/jpeg/*.jpg; do
-  echo "$file"
-  for pass in 1 2 3 4 5 6 7; do
-    for decoder in silk llvm direct; do
-      taskset -c 4 "build/jpeg/$decoder" decode "$file" 10 2
-    done
-  done
-done
+pip install pillow
+python3 codec/compare.py --modules ../modules --cpu 3
 ```
+
+The older `jpeg_bench.vel` caller-buffer protocol is unchanged and still used by `vel task graphics jpeg`.
 
 ## Package and grayscale measurements
 

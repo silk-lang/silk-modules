@@ -36,6 +36,12 @@ impl FilterImage {
     return g.writeTexture(self.texture,bytes);
   }
 
+  // Uploads a pixmap of the image's size, as FilterImage.write in filter.silk.
+  pub fn writePixmap(self: &Self, g: &mut Device, pixmap: &graphics.Pixmap) -> Result<bool,GpuError> {
+    if (pixmap.width() != self.width || pixmap.height() != self.height) return .Err(.InvalidRange);
+    return g.writeTexture(self.texture,pixmap.data());
+  }
+
   pub fn full(self: &Self) -> graphics.Region {
     r: graphics.Region = {0,0,self.width,self.height};
     return r;
@@ -256,6 +262,44 @@ impl FilterRenderer {
     return .Ok(true);
   }
 
+  // One axis of a CPU blur plan. The source is 0 for the input, 1 for out
+  // and 2 for scratch. Passes alternate between out and scratch.
+  fn blurAxis(self: &mut Self, g: &mut Device, out: &FilterImage, input: &FilterImage, scratch: &FilterImage,
+      plan: &graphics.BlurPlan, axis: u32, r: graphics.Region, start: u32) -> Result<u32,GpuError> {
+    source := start;
+    boxes := plan.boxPasses();
+    weights := plan.kernel();
+    passes := boxes.len/2+(weights.len > 0 ? 1 : 0);
+    for (i: usize = 0; i < passes; i++) {
+      data := Handle.none();
+      p := header(6,axis,0,0,r,out);
+      if (i*2 < boxes.len) {
+        p.words[2] = boxes[i*2];
+        p.words[3] = boxes[i*2+1];
+      } else {
+        data = try self.table(g,weights);
+        p.words[0] = 7;
+        p.words[2] = @cast<u32>(weights.len);
+      }
+      from := source == 0 ? input.view : (source == 1 ? out.view : scratch.view);
+      try self.pass(g,source == 1 ? scratch : out,&p,from,from,data);
+      source = source == 1 ? 2 : 1;
+    }
+    return .Ok(source);
+  }
+
+  // feGaussianBlur with the per-axis plans of the CPU filter, so one plan
+  // drives both renderers.
+  pub fn gaussianBlurPlanned(self: &mut Self, g: &mut Device, out: &FilterImage, input: &FilterImage,
+      scratch: &FilterImage, horizontal: &graphics.BlurPlan, vertical: &graphics.BlurPlan,
+      r: graphics.Region) -> Result<bool,GpuError> {
+    source := try self.blurAxis(g,out,input,scratch,horizontal,1,r,0);
+    source = try self.blurAxis(g,out,input,scratch,vertical,0,r,source);
+    if (source == 0) return self.copy(g,out,input,r);
+    if (source == 2) return self.copy(g,out,scratch,r);
+    return .Ok(true);
+  }
+
   pub fn morphology(self: &mut Self, g: &mut Device, out: &FilterImage, input: &FilterImage,
       scratch: &FilterImage, op: graphics.Morphology, rx: u32, ry: u32, r: graphics.Region) -> Result<bool,GpuError> {
     if (rx == 0 || ry == 0) return self.copy(g,out,input,r);
@@ -335,16 +379,22 @@ impl FilterRenderer {
   pub fn displacementMap(self: &mut Self, g: &mut Device, out: &FilterImage, input: &FilterImage,
       map: &FilterImage, scale: f64, x: graphics.Channel, y: graphics.Channel,
       r: graphics.Region) -> Result<bool,GpuError> {
-    if (!f64IsFinite(scale)) return .Err(.InvalidRange);
-    offsets: [256]u32 = {};
-    for (i: usize = 0; i < 256; i++) {
-      d := math.floor(scale*(@cast<f64>(i)/255.0-0.5)+0.5);
-      offsets[i] = @cast<u32>(@cast<i32>(math.max(-67108864.0,math.min(67108864.0,d))));
-    }
-    table := try self.table(g,offsets);
+    table: [256]i32 = {};
+    if (!graphics.displacementTable(scale,&mut table)) return .Err(.InvalidRange);
     // Vel's Channel enum follows packed-word shifts (alpha in low byte).
-    p := header(13,3-@cast<u32>(x),3-@cast<u32>(y),0,r,out);
-    return self.pass(g,out,&p,input.view,map.view,table);
+    return self.displacementMapTable(g,out,input,map,&table,3-@cast<u8>(x),3-@cast<u8>(y),r);
+  }
+
+  // feDisplacementMap with a table from graphics.displacementTable. Channels
+  // use the upstream selectors: 0 red, 1 green, 2 blue, 3 alpha.
+  pub fn displacementMapTable(self: &mut Self, g: &mut Device, out: &FilterImage, input: &FilterImage,
+      map: &FilterImage, table: &[256]i32, xChannel: u8, yChannel: u8, r: graphics.Region) -> Result<bool,GpuError> {
+    if (xChannel > 3 || yChannel > 3) return .Err(.InvalidRange);
+    offsets: [256]u32 = {};
+    for (i: usize = 0; i < 256; i++) offsets[i] = @cast<u32>(table[i]);
+    data := try self.table(g,offsets);
+    p := header(13,xChannel,yChannel,0,r,out);
+    return self.pass(g,out,&p,input.view,map.view,data);
   }
 
   pub fn turbulence(self: &mut Self, g: &mut Device, out: &FilterImage, seed: f64,
@@ -353,6 +403,16 @@ impl FilterRenderer {
         !f64IsFinite(settings.baseFrequencyX) || !f64IsFinite(settings.baseFrequencyY)) return .Err(.InvalidRange);
     noise: effects.Noise = {};
     effects.initNoise(&mut noise,seed);
+    return self.turbulenceWithNoise(g,out,&noise,settings,toUser,r);
+  }
+
+  // feTurbulence from prepared tables, so one Noise serves many frames and
+  // the CPU filter.
+  pub fn turbulenceWithNoise(self: &mut Self, g: &mut Device, out: &FilterImage, noise: &effects.Noise,
+      settings: &graphics.TurbulenceSettings, toUser: graphics.Transform, r: graphics.Region) -> Result<bool,GpuError> {
+    if (settings.octaves > 32 || settings.baseFrequencyX < 0 || settings.baseFrequencyY < 0 ||
+        !f64IsFinite(settings.baseFrequencyX) || !f64IsFinite(settings.baseFrequencyY)) return .Err(.InvalidRange);
+    for (i: usize = 0; i < 256; i++) if (noise.permutation[i] > 255) return .Err(.InvalidRange);
     data: [4626]u32 = {};
     for (i: usize = 0; i < 514; i++) {
       at := i&255;

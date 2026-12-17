@@ -4,10 +4,10 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use Vel release [687-5adadacfbff2](https://releases.silklang.org/releases.json) or newer, the first release that builds every module here. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Vel release [690-18b32ddd7ddb](https://releases.silklang.org/releases.json) or newer. It is the first release whose standard library builds the freestanding Wasm guests. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 687-5adadacfbff2
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 690-18b32ddd7ddb
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
@@ -144,4 +144,4 @@ vel task timings svg both > timings.csv
 
 `check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `vel task packages` separately to run seventeen package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
 
-`bench` runs optimized benchmarks. `timings` measures fresh and unchanged builds. Workloads include `layout`, `fonts`, `svg`, `loom`, `graphics`, `css`, `webfonts`, `crdt_text`, `crdt_sync`, `sqlite_store`, `silkui` and `silkjs`. See [results and methodology](benchmarks/) and the [JPEG comparison](codec/JPEG.md).
+`bench` runs optimized benchmarks. `timings` measures fresh and unchanged builds. Workloads include `layout`, `fonts`, `svg`, `loom`, `graphics`, `css`, `webfonts`, `crdt_text`, `crdt_sync`, `sqlite_store`, `silkui` and `silkjs`. See [results and methodology](benchmarks/) and the [JPEG comparison](codec/JPEG.md). The [differential suite](benchmarks/differential/) measures every subsystem against the Silk originals; its [results table](benchmarks/differential/RESULTS.md) is the performance half of the parity goal.

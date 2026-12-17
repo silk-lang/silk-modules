@@ -136,7 +136,12 @@
   ui.styleSheet = (action,id,bytes) => {
     if (!action) return;
     if (action === 3) sheets.delete(id);
-    else sheets.set(id,{_text:bytes});
+    else {
+      // Sheets from the original Silk plugin convert once to VCS1.
+      const head = typeof bytes === "string" ? bytes.slice(0,7) : String.fromCharCode(...bytes.subarray(0,7));
+      if (head === "SILKCSS" || head === "VELCSS\0") bytes = __velUI(119,bytes,true);
+      sheets.set(id,{_text:bytes});
+    }
     if (rootId) {
       nodes[rootId]._sheets = [...sheets.values()];
       ui.restyle(rootId);
