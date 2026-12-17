@@ -26,6 +26,7 @@ import loom.dispatch { Input, Reply, Outcome, eventName }
 import loom.runtime { Runtime, Error as RuntimeError, Subscriptions, Event, Handle, Extension }
 import loom.shares as shares { Shares, Reads }
 import loom.names
+import loom.font { Fonts }
 import silkui as sui { Tree, NodeKind, Status, Behavior, TriState, InlineStyles, Live, NONE, NOT_FOCUSABLE, VirtualList, VirtualItem, VirtualOptions }
 import silkui.role { Orientation }
 import silkui.anchors as anchors { Popup, Options as AnchorOptions }
@@ -35,12 +36,19 @@ import silkui.box_shadow { BoxShadow }
 import silkui.decoration { Decoration }
 import loom.ui_font as ui_font { Font, Measurer }
 import layout as layout
-import css { Cascade, Metrics, Entry as Declared }
+import css { Cascade, Metrics, Entry as Declared, Color as CssColor }
 import silkui.role { Role }
 import silkui.event as sevent { EventKind, Phase, Step, Propagation, listenFlag }
 import silkui.relations { Relations }
 import silkui.edit { EditConfig }
 import silkui.runtime as backend
+import silkui.motion as motion
+import silkui.transitions as transitions
+import silkui.computed as computed { Computed }
+import silkui.style_values as styleValues
+import silkui.fields as fields
+import silkui.canvas_command { Command as CanvasCommand }
+import std.num { f32ToBits }
 
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
@@ -66,7 +74,7 @@ pub fn preventFlags(actions: &[DefaultAction]) -> u32 {
 
 pub const NO_ENTRY: u32 = 0xffffffff;
 
-pub enum Shape : u8 { Box, Text, Input, Image, Fragment, Empty }
+pub enum Shape : u8 { Box, Text, Input, Image, Fragment, Empty, Canvas }
 
 pub enum Failure { OutOfMemory, Mutation(Status), Capacity, Runtime(RuntimeError) }
 
@@ -146,6 +154,13 @@ pub struct Entry {
   pub selectAnchor: usize,
   pub selectFocus: usize,
   pub selectMoves: u64,
+  // Canvas commands of this render: `canvasStart..+canvasLen` in the
+  // Ui's frame commands.
+  pub canvasStart: u32,
+  pub canvasLen: u32,
+  // `@starting-style` declarations: the first style of a node, so a
+  // transition runs from it when the node appears.
+  pub startingStyle: Span,
   // A `lazy` root, its version, and the entry of the last render it was
   // copied from (NO_ENTRY when the view built it).
   pub lazy: bool,
@@ -354,6 +369,8 @@ pub owned struct Ui<M> {
   // The selection moves each input last applied, by tree id. New fields
   // go last: vel 690's Direct backend mislays Ui fields added mid-struct.
   selections: Vec<Applied>,
+  // Canvas content handed to this render's nodes.
+  frameCommands: Vec<CanvasCommand>,
 }
 
 // The value fields of a paint, kept per tree id. Images, decoration lines
@@ -364,6 +381,9 @@ pub struct Look {
   pub aliasedText: bool, pub caretSet: bool, pub corners: [3]f32, pub outline: Outline,
   pub foreground: u32, pub caretColor: u32, pub shadows: Shadows, pub shadow: BoxShadow,
   pub fit: Fit, pub position: ObjectPosition, pub decoration: Decoration,
+  // 1 - opacity, so a zeroed Look is opaque, and the CSS translate in
+  // pixels. Painters apply both to the node and its subtree.
+  pub transparency: f32, pub translateX: f32, pub translateY: f32,
 }
 
 pub fn looked(p: &Paint) -> Look {
@@ -394,6 +414,66 @@ pub struct Heritage { pub ink: u32, pub font: Font }
 // A selection request an input already applied.
 pub struct Applied { pub id: u32, pub moves: u64 }
 
+// What a canvas node shows now, by tree id, for painters. `revision`
+// changes whenever the content does.
+pub owned struct CanvasSlot {
+  pub live: bool,
+  pub commands: Vec<CanvasCommand>,
+  pub revision: u64,
+}
+
+fn commandWords(c: CanvasCommand, w: &mut [8]u32) {
+  for (k: usize = 0; k < 8; k++) w[k] = 0;
+  match c {
+    .FillRect(x, y, width, height, r, color) => { w[0] = 1; w[1] = f32ToBits(x); w[2] = f32ToBits(y); w[3] = f32ToBits(width); w[4] = f32ToBits(height); w[5] = f32ToBits(r); w[6] = color; },
+    .MoveTo(x, y) => { w[0] = 2; w[1] = f32ToBits(x); w[2] = f32ToBits(y); },
+    .LineTo(x, y) => { w[0] = 3; w[1] = f32ToBits(x); w[2] = f32ToBits(y); },
+    .QuadTo(x1, y1, x, y) => { w[0] = 4; w[1] = f32ToBits(x1); w[2] = f32ToBits(y1); w[3] = f32ToBits(x); w[4] = f32ToBits(y); },
+    .CubicTo(x1, y1, x2, y2, x, y) => { w[0] = 5; w[1] = f32ToBits(x1); w[2] = f32ToBits(y1); w[3] = f32ToBits(x2); w[4] = f32ToBits(y2); w[5] = f32ToBits(x); w[6] = f32ToBits(y); },
+    .Close => { w[0] = 6; },
+    .Fill(color) => { w[0] = 7; w[1] = color; },
+    .Stroke(color, width) => { w[0] = 8; w[1] = color; w[2] = f32ToBits(width); },
+  };
+}
+
+pub fn sameCommands(a: &[CanvasCommand], b: &[CanvasCommand]) -> bool {
+  if (a.len != b.len) return false;
+  x: [8]u32 = {};
+  y: [8]u32 = {};
+  for (i: usize = 0; i < a.len; i++) {
+    commandWords(a[i], &mut x);
+    commandWords(b[i], &mut y);
+    for (k: usize = 0; k < 8; k++) if (x[k] != y[k]) return false;
+  }
+  return true;
+}
+
+// A node with transitions: its motion state and the style it had before.
+pub owned struct Moving {
+  pub id: u32,
+  pub state: motion.State,
+  // The Computed it had, as bytes: a stored Paint<'static> would force a
+  // 'static bound on every caller (V0075 on release 690).
+  pub under: ByteBuf,
+  pub shown: bool,
+  // Whether a track moved a layout field, so its end publishes the style.
+  pub movedLayout: bool,
+}
+
+pub fn keepComputed(buf: &mut ByteBuf, c: &Computed) -> Result<bool, AllocError> {
+  size := Type.sizeOf<Computed>();
+  buf.clear();
+  try buf.pushRepeated(0, size);
+  unsafe { _ := @memcpy(@cast<*void>(&mut buf.asMutBytes()[0]), @cast<*const void>(c), size); }
+  return .Ok(true);
+}
+
+pub fn keptComputed(buf: &ByteBuf) -> Computed {
+  c := computed.initial();
+  unsafe { _ := @memcpy(@cast<*void>(&mut c), @cast<*const void>(&buf.asBytes()[0]), Type.sizeOf<Computed>()); }
+  return c;
+}
+
 pub owned struct IdPool {
   pub capacity: u32,
   pub top: u32,
@@ -409,13 +489,23 @@ pub owned struct IdPool {
   pub measuring: bool,
   // Identifies mounted child components in subscription routes and shares.
   serial: u64,
+  // Canvas content by tree id.
+  pub canvases: Vec<CanvasSlot>,
+  // Nodes whose styles declare transitions, the time of the current
+  // render or tick in seconds, and whether any transition still runs.
+  pub moving: Vec<Moving>,
+  pub now: f64,
+  pub animating: bool,
+  // Takes the transition events; loom.ui views have no listeners for them.
+  pub events: backend.Runtime,
+  motionAlloc: AllocRef,
 }
 
 
 impl IdPool {
   pub fn make(a: AllocRef, capacity: usize) -> Self {
     p: Self = { .capacity = @cast<u32>(capacity), .top = 1, .free = Vec<u32>.new(a), .looks = Vec<Look>.new(a),
-      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a) };
+      .fonts = Vec<Font>.new(a), .heritage = Vec<Heritage>.new(a), .canvases = Vec<CanvasSlot>.new(a), .moving = Vec<Moving>.new(a), .events = backend.Runtime.make(a), .motionAlloc = a };
     return p;
   }
   pub fn nextSerial(self: &mut Self) -> u64 { self.serial++; return self.serial; }
@@ -431,7 +521,7 @@ impl IdPool {
     if let .Some(id) = self.free.pop() { return .Ok(id); }
     return .Err(.Capacity);
   }
-  fn setLook(self: &mut Self, id: u32, p: Look) -> Result<bool, Failure> {
+  pub fn setLook(self: &mut Self, id: u32, p: Look) -> Result<bool, Failure> {
     while (self.looks.len() <= @cast<usize>(id)) {
       blank: Look = {};
       try allocated<bool>(self.looks.push(blank));
@@ -524,6 +614,102 @@ pub fn owner(arena: &Arena, i: u32, container: u32) -> u32 {
   return container;
 }
 
+// The opacity and translate of a cascade, into its look.
+fn still(cascade: &Cascade, metrics: &Metrics, look: &mut Look) -> Result<bool, Failure> {
+  alpha := cascade.get("opacity");
+  if (alpha.len != 0) look.transparency = 1.0f - @cast<f32>(styleValues.opacity(alpha));
+  if (cascade.get("translate").len != 0) {
+    palette: &[CssColor] = {};
+    c := computed.project(cascade, &computed.initial(), *metrics, palette);
+    look.translateX = @cast<f32>(c.translateX);
+    look.translateY = @cast<f32>(c.translateY);
+  }
+  return .Ok(true);
+}
+
+pub fn movingAt(pool: *IdPool, id: u32) -> usize {
+  unsafe {
+    for (k: usize = 0; k < (*pool).moving.len(); k++) if ((*pool).moving.asSlice()[k].id == id) return k;
+    return (*pool).moving.len();
+  }
+}
+
+// Writes the sampled values of `out` that running tracks of node `k`
+// change into its look and, for layout fields, its tree style.
+pub fn sampled(tree: &mut Tree, pool: *IdPool, k: usize, out: &Computed, look: &mut Look) -> Result<bool, Failure> {
+  unsafe {
+    mv := &(*pool).moving.asSlice()[k];
+    tracks := mv.state.active();
+    layoutField := false;
+    paint := looked(&out.paint);
+    for (t: usize = 0; t < tracks.len; t++) {
+      f := tracks[t].field;
+      if (f == 0) look.transparency = 1.0f - @cast<f32>(out.opacity);
+      else if (f == 1) look.foreground = paint.foreground;
+      else if (f == 2) look.background = paint.background;
+      else if (f == 3) { look.borderColor = paint.borderColor; look.sides = paint.sides; }
+      else if (f == 4) { look.translateX = @cast<f32>(out.translateX); look.translateY = @cast<f32>(out.translateY); }
+      else if (f == 6) { look.radius = paint.radius; look.corners = paint.corners; }
+      else if (f >= 7) layoutField = true;
+    }
+    if (layoutField) {
+      (*pool).moving.asMutSlice()[k].movedLayout = true;
+      try applied(computed.publish(tree, mv.id, out));
+    }
+    return .Ok(true);
+  }
+}
+
+// The animatable look fields of an underlying style.
+pub fn restore(look: &mut Look, c: &Computed) {
+  paint := looked(&c.paint);
+  look.transparency = 1.0f - @cast<f32>(c.opacity);
+  look.translateX = @cast<f32>(c.translateX);
+  look.translateY = @cast<f32>(c.translateY);
+  look.background = paint.background;
+  look.borderColor = paint.borderColor;
+  look.radius = paint.radius;
+}
+
+// Starts, retargets or ends the transitions of entry `e` for its new
+// style and applies their values at the pool's time. Nodes without
+// transitions cost one scan of the `transition` declarations.
+fn moveEntry(tree: &mut Tree, arena: &Arena, e: &Entry, cascade: &Cascade, metrics: &Metrics, pool: *IdPool, look: &mut Look) -> Result<bool, Failure> {
+  rules: [32]transitions.Rule = {};
+  noRules: &[transitions.Rule] = {};
+  count := match transitions.compile(cascade, noRules, rules[..]) { .Some(v) => v, .None => 0 };
+  k := movingAt(pool, e.id);
+  unsafe {
+    if (count == 0 && k == (*pool).moving.len()) return .Ok(false);
+    palette: &[CssColor] = {};
+    base := computed.initial();
+    under := computed.project(cascade, &base, *metrics, palette);
+    if (k == (*pool).moving.len()) {
+      mv: Moving = { .id = e.id, .state = motion.State.make((*pool).motionAlloc, e.id), .under = ByteBuf.new((*pool).motionAlloc), .shown = false };
+      try allocated<bool>(keepComputed(&mut mv.under, &under));
+      try allocated<bool>((*pool).moving.push(mv));
+    }
+    mv := &mut (*pool).moving.asMutSlice()[k];
+    shown := under.layout.display != .None;
+    starting := under;
+    if (shown && !mv.shown && e.startingStyle.len != 0) {
+      entries: [64]Declared = {};
+      first := Cascade.make(entries[..]);
+      if (first.inlineStyle(arena.str(e.styles[0])) && first.inlineStyle(arena.str(e.startingStyle))) {
+        starting = computed.project(&first, &base, *metrics, palette);
+      }
+    }
+    previous := keptComputed(&mv.under);
+    mv.shown = shown;
+    _ := try allocated<bool>(mv.state.change(tree, &mut (*pool).events, (*pool).now, &previous, &under, &starting, rules[..count]));
+    try allocated<bool>(keepComputed(&mut mv.under, &under));
+    out := under;
+    waiting := try allocated<bool>(mv.state.sample(tree, &mut (*pool).events, (*pool).now, &mut out));
+    try sampled(tree, pool, k, &out, look);
+    return .Ok(waiting);
+  }
+}
+
 pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics: &Metrics, pool: *IdPool, container: u32) -> Result<bool, Failure> {
   e := arena.at(i);
   if (e.id == NONE || e.shape == Shape.Fragment || e.shape == Shape.Empty) return .Ok(true);
@@ -554,6 +740,8 @@ pub fn restyleEntry(tree: &mut Tree, arena: &Arena, i: u32, hover: u32, metrics:
   unsafe {
     computed := Paint.fromCss(&cascade, metrics, (*pool).ink(parent));
     own := looked(&computed);
+    try still(&cascade, metrics, &mut own);
+    if (try moveEntry(tree, arena, e, &cascade, metrics, pool, &mut own)) (*pool).animating = true;
     try (*pool).setLook(e.id, own);
     inheritedFont := (*pool).font(parent);
     f := ui_font.resolve(&cascade, &inheritedFont, metrics);
@@ -591,7 +779,7 @@ impl<M> Ui<M> {
       .strings = Vec<Owned>.new(a), .container = NONE, .overlayHost = NONE, .diff = DiffState.make(a),
       .oldKids = Vec<Child>.new(a), .newKids = Vec<Child>.new(a), .oldIndex = Vec<u32>.new(a),
       .newIndex = Vec<u32>.new(a), .plans = Vec<Plan>.new(a), .inserts = Vec<Move>.new(a),
-      .path = Vec<u32>.new(a), .focusRequest = NONE, .revealing = Vec<u32>.new(a), .selections = Vec<Applied>.new(a), .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
+      .path = Vec<u32>.new(a), .focusRequest = NONE, .revealing = Vec<u32>.new(a), .selections = Vec<Applied>.new(a), .frameCommands = Vec<CanvasCommand>.new(a), .metrics = Metrics.viewport(0.0, 0.0), .hover = NONE,
       .marks = Vec<Mark>.new(a), .lastMarks = Vec<Mark>.new(a), .popups = Vec<Popup>.new(a),
       .lists = Vec<Virtual>.new(a), .items = Vec<VirtualItem>.new(a), .tree = nullptr,
       .queue = Vec<Option<M>>.new(a), .pending = Vec<PendingSlot<M>>.new(a), .lives = Vec<Mounted<M>>.new(a),
@@ -638,6 +826,19 @@ impl<M> Ui<M> {
     o.label.clear();
     o.description.clear();
     if (self.focusRequest == id) self.focusRequest = NONE;
+    unsafe {
+      p := self.pool();
+      k := movingAt(p, id);
+      if (k < (*p).moving.len()) { _ := (*p).moving.remove(k); }
+      if (@cast<usize>(id) < (*p).canvases.len()) {
+        c := &mut (*p).canvases.asMutSlice()[@cast<usize>(id)];
+        if (c.live) {
+          c.live = false;
+          c.commands.clear();
+          c.revision++;
+        }
+      }
+    }
     try allocated<bool>(unsafe { (*self.pool()).free.push(id) });
     return .Ok(true);
   }
@@ -646,6 +847,7 @@ impl<M> Ui<M> {
 
   fn begin(self: &mut Self, dispatching: bool) {
     self.next.clear();
+    self.frameCommands.clear();
     if (!dispatching) self.marks.clear();
     self.answers.clear();
     self.dispatching = dispatching;
@@ -818,6 +1020,7 @@ impl<M> Ui<M> {
       e.placeholder = moved(e.placeholder, m.byteStart, byteBase);
       e.allowed = moved(e.allowed, m.byteStart, byteBase);
       for (s: usize = 0; s < 5; s++) e.styles[s] = moved(e.styles[s], m.byteStart, byteBase);
+      e.startingStyle = moved(e.startingStyle, m.byteStart, byteBase);
       e.source = j;
       e.pendingSlot = NO_ENTRY;
       _ := self.next.entries.push(e);
@@ -846,6 +1049,7 @@ impl<M> Ui<M> {
       inner.snapshot.description = moved(inner.snapshot.description, m.byteStart, byteBase);
       inner.snapshot.placeholder = moved(inner.snapshot.placeholder, m.byteStart, byteBase);
       for (s: usize = 0; s < 5; s++) inner.snapshot.styles[s] = moved(inner.snapshot.styles[s], m.byteStart, byteBase);
+      inner.snapshot.startingStyle = moved(inner.snapshot.startingStyle, m.byteStart, byteBase);
       self.mark(inner);
     }
     return m.root - m.start + base;
@@ -1084,6 +1288,18 @@ impl<M> View<M> {
     return self.textNode(.Input, value).element("input").tabIndex(0);
   }
   pub fn image(self: &Self, url: str) -> Node<M> { return self.node(.Image).element("img").attribute("src", url); }
+  // A canvas drawing `commands` in CSS pixels from its content box.
+  pub fn canvas(self: &Self, commands: &[CanvasCommand]) -> Node<M> {
+    n := self.node(.Canvas).element("canvas");
+    unsafe {
+      start := @cast<u32>((*self.ui).frameCommands.len());
+      for (i: usize = 0; i < commands.len; i++) {
+        if let .Err(_) = (*self.ui).frameCommands.push(commands[i]) { (*self.ui).broken = true; }
+      }
+      if let .Some(e) = (*self.ui).entry(n.index) { e.canvasStart = start; e.canvasLen = @cast<u32>(commands.len); }
+    }
+    return n;
+  }
   // A focusable box with the button role. Its label becomes its text.
   pub fn pressable(self: &Self) -> Node<M> {
     return self.box().element("button").accessRole(.Button).tabIndex(0);
@@ -1285,6 +1501,13 @@ impl<M> Node<M> {
   pub fn color(self: Self, color: str) -> Self { return self.declare(.Base, "color", color); }
   pub fn cursor(self: Self, value: str) -> Self { return self.declare(.Base, "cursor", value); }
   pub fn transition(self: Self, value: str) -> Self { return self.declare(.Base, "transition", value); }
+  // `@starting-style` declarations, as CSS text: the style a node starts
+  // from when it appears, so its transitions run from there.
+  pub fn starting(self: Self, block: str) -> Self {
+    sp := self.span(block);
+    if let .Some(e) = self.edit() { e.startingStyle = sp; }
+    return self;
+  }
   // Sets `--name` for the base state.
   pub fn customProperty(self: Self, name: str, value: str) -> Self { return self.customPropertyFor(.Base, name, value); }
   pub fn customPropertyFor(self: Self, state: State, name: str, value: str) -> Self {
@@ -1639,7 +1862,7 @@ pub fn kindOf(a: &Arena, e: &Entry) -> u32 {
 
 pub fn nodeKind(shape: Shape) -> NodeKind {
   return match shape {
-    .Text => NodeKind.Text, .Input => NodeKind.Input, .Image => NodeKind.Image,
+    .Text => NodeKind.Text, .Input => NodeKind.Input, .Image => NodeKind.Image, .Canvas => NodeKind.Canvas,
     .Box | .Fragment | .Empty => NodeKind.Box,
   };
 }
@@ -1764,6 +1987,37 @@ impl<M> Ui<M> {
   // container.
   // Gives the host's editors of this view's inputs their declared editing
   // rules and selections. The driver calls it before each input.
+  // Brings the canvas slot of tree node `id` to entry `e`'s commands.
+  fn applyCanvas(self: &mut Self, id: u32, e: &Entry) -> Result<bool, Failure> {
+    p := self.pool();
+    unsafe {
+      while ((*p).canvases.len() <= @cast<usize>(id)) {
+        blank: CanvasSlot = { .live = false, .commands = Vec<CanvasCommand>.new(self.alloc), .revision = 0 };
+        try allocated<bool>((*p).canvases.push(blank));
+      }
+      c := &mut (*p).canvases.asMutSlice()[@cast<usize>(id)];
+      list := self.frameCommands.asSlice()[@cast<usize>(e.canvasStart)..@cast<usize>(e.canvasStart + e.canvasLen)];
+      if (c.live && sameCommands(c.commands.asSlice(), list)) return .Ok(false);
+      c.commands.clear();
+      for (i: usize = 0; i < list.len; i++) try allocated<bool>(c.commands.push(list[i]));
+      c.live = true;
+      c.revision++;
+      return .Ok(true);
+    }
+  }
+
+  // What canvas node `id` shows, for painters. Child components share the
+  // slots.
+  pub fn canvasOf(self: &Self, id: u32) -> Option<&CanvasSlot> {
+    p := self.poolOf();
+    unsafe {
+      if (@cast<usize>(id) >= (*p).canvases.len()) return .None;
+      c := &(*p).canvases.asSlice()[@cast<usize>(id)];
+      if (!c.live) return .None;
+      return .Some(c);
+    }
+  }
+
   pub fn edit(self: &mut Self, tree: &Tree, host: &mut backend.Runtime) -> Result<bool, AllocError> {
     changed := false;
     for (i: usize = 0; i < self.last.len(); i++) {
@@ -1843,6 +2097,15 @@ impl<M> Ui<M> {
     return removed;
   }
 
+  // Adds the fonts the mounted child components declare. Hosts ask after
+  // a render, since children mount while rendering.
+  pub fn fonts(self: &Self, out: &mut Fonts) {
+    for (k: usize = 0; k < self.lives.len(); k++) {
+      l := &self.lives.asSlice()[k];
+      if (l.ptr != nullptr) (l.ops.fonts)(l.ptr, out);
+    }
+  }
+
   // Adds the subscriptions of the mounted child components, each in the
   // scope of its route.
   pub fn subscribe(self: &Self, subs: &mut Subscriptions) {
@@ -1915,6 +2178,46 @@ impl<M> Ui<M> {
   }
 
   // The paint style of tree node `id`, from its cascade.
+  // Moves the transitions of this view (child components included) to
+  // `now`, in seconds, for the next frame and the next render. Returns
+  // whether any still runs, so the host asks for another frame.
+  pub fn tick(self: &mut Self, tree: &mut Tree, now: f64) -> Result<bool, Failure> {
+    p := self.pool();
+    unsafe {
+      (*p).now = now;
+      (*p).animating = false;
+      for (k: usize = 0; k < (*p).moving.len();) {
+        id := (*p).moving.asSlice()[k].id;
+        if (!tree.contains(id)) { _ := (*p).moving.remove(k); continue; }
+        out := keptComputed(&(*p).moving.asSlice()[k].under);
+        running := (*p).moving.asSlice()[k].state.waiting();
+        if (running) {
+          waiting := try allocated<bool>((*p).moving.asMutSlice()[k].state.sample(tree, &mut (*p).events, now, &mut out));
+          look := self.look(id);
+          if (!waiting) {
+            // Ended: back to the underlying style.
+            under := keptComputed(&(*p).moving.asSlice()[k].under);
+            still: Computed = under;
+            restore(&mut look, &still);
+            if ((*p).moving.asSlice()[k].movedLayout) try applied(computed.publish(tree, id, &still));
+            (*p).moving.asMutSlice()[k].movedLayout = false;
+          } else {
+            try sampled(tree, p, k, &out, &mut look);
+            (*p).animating = true;
+          }
+          try (*p).setLook(id, look);
+        }
+        k++;
+      }
+      return .Ok((*p).animating);
+    }
+  }
+
+  // Whether a transition ran at the last render or tick.
+  pub fn animating(self: &Self) -> bool { unsafe { return (*self.poolOf()).animating; } }
+  // Sets the time renders start transitions at, in seconds.
+  pub fn at(self: &mut Self, now: f64) { unsafe { (*self.pool()).now = now; } }
+
   pub fn look(self: &Self, id: u32) -> Look {
     p := self.poolOf();
     unsafe {
@@ -2024,6 +2327,8 @@ impl<M> Ui<M> {
       try applied(tree.append(id, inner));
     } else if (e.shape == Shape.Text || e.shape == Shape.Input) {
       try self.setText(tree, id, e.text);
+    } else if (e.shape == Shape.Canvas) {
+      _ := try self.applyCanvas(id, &e);
     }
     // After the inner text exists, so it gets its paint and measurement.
     try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
@@ -2097,6 +2402,9 @@ impl<M> Ui<M> {
       try restyleEntry(tree, &self.next, i, self.hover, &self.metrics, self.poolOf(), self.container);
       changed = true;
     }
+    // A reused lazy copy points at an earlier render's content, which its
+    // slot already shows.
+    if (y.shape == Shape.Canvas && y.source == NO_ENTRY && try self.applyCanvas(y.id, &y)) changed = true;
     if (y.takeFocus && !x.takeFocus) self.focusRequest = y.id;
     if (changed) self.stats.updated++;
     // A reused lazy subtree still matches its source: the children keep
@@ -2572,6 +2880,9 @@ pub struct Part<A, P, CM, O> {
   // Optional. Values shared with descendant views (`h.shared<T>()`),
   // derived again after init, updates and prop changes.
   pub shares: *fn(&A, &P, &mut Shares),
+  // Optional. The fonts this component's views use, as upstream
+  // `Component.fonts`; collected by `Ui.fonts`.
+  pub fonts: *fn(&A, &P, &mut Fonts),
 }
 
 // Type-erased operations on one child component for a parent with
@@ -2584,6 +2895,7 @@ pub struct ChildOps<M> {
   pub freePending: *fn(AllocRef, *void),
   pub render: *fn(*void, &mut Tree, u32, *IdPool, *Vec<*Shares>) -> Result<bool, Failure>,
   pub subscribe: *fn(*void, &mut Subscriptions),
+  pub fonts: *fn(*void, &mut Fonts),
   pub relations: *fn(*void, &Tree, &mut [Relations]) -> usize,
   pub edit: *fn(*void, &Tree, &mut backend.Runtime) -> Result<bool, AllocError>,
   pub deliver: *fn(*void, u64, &Event, *void) -> Result<bool, AllocError>,
@@ -2639,7 +2951,7 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
       .tag = Type.id<Self>(), .mount = Self.mount, .refresh = Self.refresh, .dropPending = Self.dropPending,
       .freePending = Self.freePending, .render = Self.render, .collect = Self.collect, .answer = Self.answer,
       .flush = Self.flush, .release = Self.release, .restyle = Self.restyle, .settle = Self.settle,
-      .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .deliver = Self.deliver, .relations = Self.relations, .edit = Self.edit,
+      .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .fonts = Self.fonts, .deliver = Self.deliver, .relations = Self.relations, .edit = Self.edit,
     };
     return o;
   }
@@ -2781,6 +3093,14 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
 
   fn relations(instance: *void, tree: &Tree, out: &mut [Relations]) -> usize {
     unsafe { return (*@cast<*Self>(instance)).ui.relations(tree, out); }
+  }
+
+  fn fonts(instance: *void, out: &mut Fonts) {
+    unsafe {
+      i := @cast<*Self>(instance);
+      if ((*i).part.fonts != nullptr) ((*i).part.fonts)(&(*i).model, &(*i).props, out);
+      (*i).ui.fonts(out);
+    }
   }
 
   fn subscribe(instance: *void, subs: &mut Subscriptions) {
