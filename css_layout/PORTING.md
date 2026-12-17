@@ -308,6 +308,18 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   private free functions it calls: the instantiation then fails with C0070 "use of undeclared
   identifier" and C0110 at `<module>:1:1` of the instantiating module (LayoutPass.reuseKept,
   frameSelectionIndex). Make every private function that a public generic reaches `pub`.
+- An interface method with `Self` inside a generic type (`Option<Self>`, `Result<Self, E>`)
+  cannot be implemented: every impl gets V0038 (`interface_self_type_argument`). `Self`,
+  `&mut Self` and `*Self` work. `Measure.forkForWorker` therefore takes `worker: *Self`
+  storage and returns `Result<bool, LayoutError>` (geometry.vel); its default is `.Ok(false)`.
+- Silk `static name: T` parameters (compile-time values) do not exist in Vel; they become
+  ordinary parameters (the translator drops `static`). A function that keeps one compiles
+  alone as a generic but fails at its first instantiation with errors at the caller.
+- A multi-line `return if c { a } else { b }` is left as it is by the translator; write
+  `return (c) ? a : b;`.
+- Constants the plan slice puts after their first use fail with C0070 once a generic that
+  reads them is instantiated (or in `mono.py` output). Move the `const` items above the
+  functions (engine_base keeps all its constants first).
 - A value whose type carries a lifetime parameter, popped or returned from a `&mut` method,
   keeps the receiver borrowed while it lives: `last := list.pop(); list.length()` is V0071
   when the element type is `PreparedInline<'source>` (`pop_keeps_lifetime_receiver_borrowed`).
