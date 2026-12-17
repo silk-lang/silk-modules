@@ -1,0 +1,217 @@
+// Motion gates from gfx/modules/tests/src that need the full renderer:
+// m2 gate 9 (offline export and 180 degree shutter) and the shutter golden
+// of m2 gate 10. The assertions and tolerances are the original ones.
+//
+// Run from this directory after `sh gpu/prepare.sh` at the repository root.
+// Set VK_DRIVER_FILES to select a software Vulkan driver.
+import gfx_gpu { GfxDevice, GfxError, readbackRgba8 }
+import gfx_render {
+  GfxRenderer, ResourceStore, RenderGraph, RenderView, RenderPass, PassKind, TargetId, MeshDraw, SpriteDraw,
+  MeshHandle, TextureHandle, GraphError
+}
+import gfx_math { Vec3, Vec4, Quat, Transform, lookAtRh, mat4Mul, perspectiveRhZo }
+import motion_export {
+  ExportSpec, ExportError, ShutterAccumulator, sampleTimeSec, encodeFramePng, decodeFramePng, formatFrameName,
+  compareRgba8
+}
+import webgpu_sys as sys
+import std.collections.vec { Vec }
+import std.mem { AllocRef, makeSystemAllocator }
+import std.mem.layout { AllocError }
+import std.fs
+import std.io
+
+const DAWN: str = "../../build/gpu/libvel_dawn.so";
+
+struct Report { failures: u32 }
+
+impl Report {
+  fn expect(self: &mut Self, ok: bool, what: str) {
+    if (ok) return;
+    self.failures++;
+    io.print("FAIL ");
+    io.println(what);
+  }
+}
+
+fn oom<T>(r: Result<T,AllocError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+fn graph<T>(r: Result<T,GraphError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.ValidationFailed) };
+}
+
+fn export<T>(r: Result<T,ExportError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => e == ExportError.OutOfMemory ? .Err(.OutOfMemory) : .Err(.ValidationFailed) };
+}
+
+fn pass(kind: PassKind, target: TargetId, viewIndex: usize, clear: bool) -> RenderPass {
+  p := RenderPass.make(kind,target);
+  p.viewIndex = viewIndex;
+  p.clear = clear;
+  return p;
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false;
+  return true;
+}
+
+struct ShutterScene {
+  cube: MeshHandle, cubeTex: TextureHandle, whiteTex: TextureHandle, outTex: TextureHandle, w: u32, h: u32,
+}
+
+fn makeShutterScene(gfx: &mut GfxDevice, store: &mut ResourceStore, w: u32, h: u32) -> Result<ShutterScene,GfxError> {
+  cube := try store.createCubeMesh(gfx);
+  checker: [16]u8 = { 255,255,255,255, 210,220,255,255, 210,220,255,255, 255,255,255,255 };
+  cubeTex := try store.createRgba8Texture(gfx,"shut-checker",2,2,checker);
+  white: [4]u8 = { 255,255,255,255 };
+  whiteTex := try store.createRgba8Texture(gfx,"shut-white",1,1,white);
+  outTex := try store.createRenderTarget(gfx,"shut-out",w,h,sys.WGPUTextureFormat_RGBA8Unorm);
+  sc: ShutterScene = { cube,cubeTex,whiteTex,outTex,w,h };
+  return .Ok(sc);
+}
+
+fn renderShutterSample(gfx: &mut GfxDevice, a: AllocRef, store: &ResourceStore, renderer: &mut GfxRenderer,
+    sc: ShutterScene, t: f32) -> Result<Vec<u8>,GfxError> {
+  aspect := @cast<f32>(sc.w)/@cast<f32>(sc.h);
+  proj := perspectiveRhZo(0.8,aspect,0.1,50.0);
+  cam := lookAtRh(Vec3.new(0.0,0.35,2.2),Vec3.zero(),Vec3.new(0.0,1.0,0.0));
+  views: [1]RenderView = { RenderView.make(a,sc.w,sc.h) };
+  views[0].clearColor = Vec4.new(0.02,0.02,0.06,1.0);
+  views[0].viewProj = mat4Mul(proj,cam);
+  xform: Transform = { Vec3.zero(),Quat.fromAxisAngle(Vec3.new(0.0,1.0,0.0),0.4+t*4.0),Vec3.one() };
+  try oom<bool>(views[0].meshes.push(MeshDraw.make(sc.cube,sc.cubeTex,xform.toMat4(),Vec4.new(1.0,0.85,0.35,1.0))));
+  // A white bar sweeping through the unobstructed top strip (y 2 to 17).
+  sprite: SpriteDraw = { Vec4.new(8.0+480.0*t,2.0,24.0,15.0),Vec4.new(0.0,0.0,1.0,1.0),Vec4.new(1.0,1.0,1.0,1.0),sc.whiteTex };
+  try oom<bool>(views[0].sprites.push(sprite));
+  g := RenderGraph.make(a);
+  hdr := try graph<TargetId>(g.declareTransient(sc.w,sc.h,.Rgba16Float));
+  srgb := try graph<TargetId>(g.importExternal(sc.outTex,sc.w,sc.h,.Rgba8Unorm));
+  try graph<usize>(g.addPass(pass(.Opaque3D,hdr,0,true)));
+  try graph<usize>(g.addPass(RenderPass.image(.ToneMapToPremulSrgb,hdr,srgb)));
+  try graph<usize>(g.addPass(pass(.Sprites2D,srgb,0,false)));
+  try renderer.executeGraph(gfx,store,&mut g,views,.None);
+  texture := try store.getTexture(gfx,sc.outTex);
+  return readbackRgba8(gfx,a,texture.texture,sc.w,sc.h);
+}
+
+fn renderShutterFrame(gfx: &mut GfxDevice, a: AllocRef, store: &ResourceStore, renderer: &mut GfxRenderer,
+    sc: ShutterScene, acc: &mut ShutterAccumulator, spec: ExportSpec, frameIndex: u32) -> Result<Vec<u8>,GfxError> {
+  try export<bool>(spec.validate());
+  acc.reset();
+  for (si: u32 = 0; si < spec.subSamples; si++) {
+    px := try renderShutterSample(gfx,a,store,renderer,sc,sampleTimeSec(spec,frameIndex,si));
+    try export<bool>(acc.addPremulSrgbFrame(px.asSlice()));
+  }
+  return export<Vec<u8>>(acc.resolvePremulSrgb(a));
+}
+
+fn writeOut(a: AllocRef, prefix: &[u8], frame: u32, ext: &[u8], data: &[u8]) -> Result<bool,GfxError> {
+  name := try oom(formatFrameName(a,prefix,frame,ext));
+  return match fs.writeFile(a,@cast<str>(name.asBytes()),data) { .Ok(_) => .Ok(true), .Err(_) => .Err(.ValidationFailed) };
+}
+
+// m2 gate 9: deterministic PNG and raw export, 180 degree shutter invariance.
+fn gateOfflineExport(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  w: u32 = 128;
+  h: u32 = 96;
+  sc := try makeShutterScene(gfx,store,w,h);
+  acc := try export(ShutterAccumulator.make(a,w,h));
+  sharp := ExportSpec.sharp(w,h,24.0,0,4);
+  blur := ExportSpec.shutter180(w,h,24.0,0,4,8);
+  match fs.mkdirAll(a,"../../build/export-test") { .Ok(_) => {}, .Err(_) => { return .Err(.ValidationFailed); } }
+
+  sharpFrame1 := Vec<u8>.new(a);
+  for (fi: u32 = 0; fi < 4; fi++) {
+    raw := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,sharp,fi);
+    png := try export(encodeFramePng(a,w,h,raw.asSlice()));
+    try writeOut(a,"../../build/export-test/sharp_",fi,".png",png.asSlice());
+    try writeOut(a,"../../build/export-test/sharp_",fi,".rgba",raw.asSlice());
+    name := try oom(formatFrameName(a,"../../build/export-test/sharp_",fi,".png"));
+    disk := match fs.readFile(a,@cast<str>(name.asBytes())) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); } };
+    decoded := try export(decodeFramePng(a,disk.asBytes()));
+    stats := try export(compareRgba8(raw.asSlice(),decoded.data(),w,h,1));
+    r.expect(stats.differingPixels == 0,"Gate 9 sharp offline PNG round-trip is exact");
+    if (fi == 1) try oom<bool>(sharpFrame1.pushSlice(raw.asSlice()));
+  }
+
+  forward := Vec<Vec<u8>>.new(a);
+  blurFrame1 := Vec<u8>.new(a);
+  for (fi: u32 = 0; fi < 4; fi++) {
+    resolved := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,blur,fi);
+    png := try export(encodeFramePng(a,w,h,resolved.asSlice()));
+    try writeOut(a,"../../build/export-test/blur180_",fi,".png",png.asSlice());
+    if (fi == 1) try oom<bool>(blurFrame1.pushSlice(resolved.asSlice()));
+    try oom<bool>(forward.push(png));
+  }
+  for (idx: u32 = 4; idx > 0; idx--) {
+    rev := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,blur,idx-1);
+    png := try export(encodeFramePng(a,w,h,rev.asSlice()));
+    r.expect(sameBytes(forward.asSlice()[idx-1].asSlice(),png.asSlice()),
+      "Gate 9 backward seek matches forward offline 180-deg PNG bit-for-bit");
+  }
+
+  sharpRaw := sharpFrame1.asSlice();
+  blurRaw := blurFrame1.asSlice();
+  trail: u32 = 0;
+  peak: u8 = 0;
+  for (y: usize = 2; y < 17; y++) {
+    for (x: usize = 0; x < @cast<usize>(w); x++) {
+      i := (y*@cast<usize>(w)+x)*4;
+      if (sharpRaw[i] <= 35 && blurRaw[i] > 40) {
+        trail++;
+        if (blurRaw[i] > peak) peak = blurRaw[i];
+      }
+    }
+  }
+  r.expect(trail >= 100 && peak > 165,"Gate 9 linear-light 180-deg shutter produces bright physical motion trail");
+  io.println("PASS gate 9: Offline PNG/raw export and linear 180-deg shutter invariance");
+  return .Ok(true);
+}
+
+fn verifyGolden(r: &mut Report, a: AllocRef, path: str, w: u32, h: u32, pixels: &[u8]) -> Result<bool,GfxError> {
+  disk := match fs.readFile(a,path) { .Ok(v) => v, .Err(_) => { r.expect(false,"Gate 10 golden fixture PNG exists on disk"); return .Ok(false); } };
+  decoded := try export(decodeFramePng(a,disk.asBytes()));
+  diff := try export(compareRgba8(decoded.data(),pixels,w,h,4));
+  r.expect(diff.differingPixels*1000 <= diff.totalPixels*15,
+    "Gate 10 golden PNG fixture matches rendered pixels within cross-driver tolerance");
+  return .Ok(true);
+}
+
+// The shutter golden of m2 gate 10: frame 1 with eight linear sub-samples.
+fn gateShutterGolden(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  sc := try makeShutterScene(gfx,store,128,96);
+  acc := try export(ShutterAccumulator.make(a,128,96));
+  spec := ExportSpec.shutter180(128,96,24.0,0,4,8);
+  px := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,spec,1);
+  try verifyGolden(r,a,"fixtures/shutter_180_frame1_128x96.png",128,96,px.asSlice());
+  io.println("PASS gate 10: shutter golden PNG fixture");
+  return .Ok(true);
+}
+
+fn run(a: AllocRef, r: &mut Report) -> Result<bool,GfxError> {
+  gfx := try GfxDevice.create(a,DAWN,sys.WGPUBackendType_Vulkan);
+  store := ResourceStore.make(a);
+  renderer := try GfxRenderer.make(a,&mut gfx);
+  try gateOfflineExport(r,&mut gfx,a,&mut store,&mut renderer);
+  try gateShutterGolden(r,&mut gfx,a,&mut store,&mut renderer);
+  return .Ok(true);
+}
+
+fn main() -> i32 {
+  sysAlloc := makeSystemAllocator();
+  a := AllocRef.from(&mut sysAlloc);
+  report: Report = {};
+  match run(a,&mut report) {
+    .Ok(_) => {},
+    .Err(_) => { io.println("FAIL motion gates returned an error"); return 1; }
+  }
+  if (report.failures != 0) return 2;
+  io.println("motion gates passed");
+  return 0;
+}
