@@ -316,6 +316,11 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   cannot be implemented: every impl gets V0038 (`interface_self_type_argument`). `Self`,
   `&mut Self` and `*Self` work. `Measure.forkForWorker` therefore takes `worker: *Self`
   storage and returns `Result<bool, LayoutError>` (geometry.vel); its default is `.Ok(false)`.
+  A caller that upstream matches on the `Option<M>` gives the payload of an `Option<M>` local:
+  `unsafe { Type.initVariant(&mut forked, .Some); outcome := Measure.forkForWorker(measurer,
+  alloc, @cast<*M>(&mut Type.payload(&mut forked, .Some))); ... }`, and sets the tag back to
+  `.None` before anything can drop it when the result is `false` or `.Err`
+  (parallel_base `appendForkedChunk`).
 - Silk `static name: T` parameters (compile-time values) do not exist in Vel; they become
   ordinary parameters (the translator drops `static`). A function that keeps one compiles
   alone as a generic but fails at its first instantiation with errors at the caller.
