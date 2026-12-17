@@ -214,11 +214,20 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 - The module graph is a strict DAG. A module may import only modules below it.
 - Where the plan splits an upstream file, the lower part is `<file>_base.vel` and the upper
-  part keeps the name. Today: `geometry_base` (the `Layout` types) and `tree_base` (`NO_NODE`,
-  `Measurement`, the stats). The recursive layout functions go in `core.vel`.
+  part keeps the name. Today: `geometry_base` (the `Layout` types), `tree_base` (`NO_NODE`,
+  `Measurement`, the stats), `inline_layout_base` (InlineScratch and its lists) and the others the
+  plan lists. The recursive layout functions go in `core.vel`.
+- `layout_cache_types` holds LayoutCache and the grid memo types of grid_scratch.silk. Its slice
+  comes from two files: pass `--upstream` a file of both files' `import` lines, then delete the
+  imports of `grid_scratch { GridMemos }` and `layout_cache { LayoutCache }` it gains.
+- `/home/user/port/tools/pubapply.py <m>` makes pub what modules.json lists for `<m>` under
+  `pubItems` and `pubFields`, with a split note; `pubcheck.py <m>..` lists what is still private.
+  `pubfix.py <m>.vel` makes pub the private items V0029 names. The lists miss some fields
+  (`FinalResult.request` and the other fields LayoutCache writes).
 - Callers keep importing the upstream module name. With `--module-root` (by default the
   directory of `-o`), the translator routes each imported name to `<m>_base` when that file
-  declares it.
+  declares it. It also routes a name the plan moved to another module (`grid_scratch { GridMemos }` to
+  `layout_cache_types`) when that module is ported.
 - A field that upstream keeps private but that the upper half reads must be `pub` in the base
   module. Mark it with the comment used in `geometry_base.vel`.
 - `modules.json` can miss a type that the upper half reaches only through a `pub` field, and that
@@ -236,6 +245,9 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - Add the runner to `tests.vel`.
 - A test that needs a module that is not ported yet is left out, and listed in the commit
   message. Do not stub it.
+- Until `tree` is ported, `fixture_tests.vel` runs and instantiates the `LayoutSource` generics
+  over `FixtureSource` (fixture_source.vel, a minimal source). Add each new public generic to it:
+  a call in a function that is not run is enough for the compiler to check the body.
 
 ## 12. Build and test commands
 
