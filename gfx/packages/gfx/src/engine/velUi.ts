@@ -64,6 +64,60 @@ const estimate=(text:string,size:number,maxWidth:number)=>{
   }
   return {width,lines}
 }
+// The guest's C allocator (css_layout lists allocate), as assets/heap.mjs
+// gives the engine guests: size-binned free lists over a growing top.
+const guestHeap=(memory:()=>WebAssembly.Memory)=>{
+  let top=-1
+  const live=new Map<number,number>(),bins=new Map<number,number[]>()
+  const malloc=(size:number,alignment=16)=>{
+    const m=memory()
+    if(top<0)top=m.buffer.byteLength
+    size=Math.max(16,Math.ceil((size>>>0)/16)*16)
+    const list=alignment===16?bins.get(size):undefined
+    if(list?.length){const ptr=list.pop()!;live.set(ptr,size);return ptr}
+    const ptr=Math.ceil(top/alignment)*alignment,end=ptr+size
+    if(end>0x7fffffff)return 0
+    const extra=end-m.buffer.byteLength
+    if(extra>0){try{m.grow(Math.ceil(extra/65536))}catch{return 0}}
+    top=end
+    live.set(ptr,size)
+    return ptr
+  }
+  const free=(ptr:number)=>{
+    const size=ptr?live.get(ptr):undefined
+    if(!size)return
+    live.delete(ptr)
+    if(ptr+size===top)top=ptr
+    else{let list=bins.get(size);if(!list)bins.set(size,list=[]);list.push(ptr)}
+  }
+  return {
+    malloc:(size:number)=>malloc(size),
+    free,
+    calloc:(n:number,size:number)=>{
+      const bytes=(n>>>0)*(size>>>0)
+      if(bytes>0x7fffffff)return 0
+      const ptr=malloc(bytes)
+      if(ptr)new Uint8Array(memory().buffer,ptr,bytes).fill(0)
+      return ptr
+    },
+    realloc:(ptr:number,size:number)=>{
+      if(!ptr)return malloc(size)
+      if(!size){free(ptr);return 0}
+      const old=live.get(ptr)??0
+      if(old>=(size>>>0))return ptr
+      const next=malloc(size)
+      if(next){new Uint8Array(memory().buffer).copyWithin(next,ptr,ptr+old);free(ptr)}
+      return next
+    },
+    posix_memalign:(slot:number,align:number,size:number)=>{
+      if(align<4||(align&(align-1)))return 22
+      const ptr=malloc(size,Math.max(align,16))
+      if(!ptr)return 12
+      new DataView(memory().buffer).setUint32(slot,ptr,true)
+      return 0
+    },
+  }
+}
 const inheritedKeys=['color','font-size','font-weight','font-family','direction','pointer-events']
 export class VelUi {
   private nodes=new Map<number,Node>()
@@ -121,6 +175,7 @@ export class VelUi {
     const read=(p:number,n:number)=>new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(this.memory.buffer,p,n))
     this.instance=new WebAssembly.Instance(module,{env:{
       sqrt:Math.sqrt,cbrt:Math.cbrt,sin:Math.sin,cos:Math.cos,floor:Math.floor,atan2:Math.atan2,pow:Math.pow,
+      ...guestHeap(()=>this.memory),
       silkui_role:()=>0,
       silkui_keyframe:(offset:number,p:number,n:number)=>{
         this.pending.push({offset,declarations:read(p,n)})

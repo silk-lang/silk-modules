@@ -50,7 +50,7 @@ for name in $targets; do
     sed 's/^pub import svg.flatten as svg$/pub import svg/' gfx/wasm/modules.vel >"$root/modules.vel"
     echo 'pub import graphics.geometry as graphics' >>"$root/modules.vel"
     # Shaped text extrusion lays out with the UI text engine.
-    for package in silkui layout layout_style; do [ -e "$root/$package" ] || ln -s "$PWD/$package" "$root/$package"; done
+    for package in silkui layout layout_style css_layout; do [ -e "$root/$package" ] || ln -s "$PWD/$package" "$root/$package"; done
     cat >>"$root/modules.vel" <<'EOM'
 pub import fonts.directory as fontDirectory
 pub import fonts.outline
