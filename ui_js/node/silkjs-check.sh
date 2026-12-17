@@ -40,6 +40,24 @@ for fixture in fixtures/stylesheet.mjs fixtures/canvas.mjs fixtures/webviews.mjs
 done
 "$host" ../canvas/demo.js --headless ../canvas/headless.script
 echo "canvas demo ($backend, SilkJS) passed"
-# Not yet on SilkJS: fixtures/adoption.mjs (microtask order after a
-# top-level await), fixtures/net.js (crypto.randomUUID), the dev server
-# (AsyncFunction constructor) and --image (V8 code caches).
+"$host" fixtures/adoption.mjs
+echo "fixtures/adoption.mjs ($backend, SilkJS) passed"
+# The network fixture's server stays on Node: it is the other end of the
+# test, not the app under test.
+fifo=$scripts/server.in
+mkfifo "$fifo"
+node fixtures/server.mjs < "$fifo" > "$scripts/server.port" &
+server=$!
+exec 3> "$fifo"
+port=
+for _ in $(seq 100); do
+  port=$(head -n 1 "$scripts/server.port" 2>/dev/null || true)
+  test -n "$port" && break
+  sleep 0.1
+done
+"$host" fixtures/net.js --port "$port"
+echo "fixtures/net.js ($backend, SilkJS) passed"
+exec 3>&-
+wait "$server" || true
+# Not yet on SilkJS: the dev server (AsyncFunction constructor) and
+# --image (V8 code caches).

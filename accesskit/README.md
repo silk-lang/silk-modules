@@ -14,10 +14,46 @@ Add `accesskit = { path = "../accesskit" }` under `[dependencies]` in a neighbor
 
 `Tree.make(allocator, hostFocused)` creates an empty consumer. `tree.update(update)` consumes the update. A false result indicates invalid structure, missing focus, duplicate IDs, unreachable updates or an unsupported subtree ID. Allocation failure returns an error. The previous tree stays available in either case.
 
-The consumer indexes application IDs with a hash map. Use `index(id)` and check for `NO_INDEX` before calling `entry(i)`, `node(i)`, `parent(i)`, `end(i)` or geometry queries. The root is at index zero after the first update. The subtree range is `[i, end(i))`. Indices and borrowed values expire at the next successful update. `delta()` gives added, updated and removed application IDs and a focus change flag. The consumer traverses reachable nodes iteratively and moves unchanged payloads without copying their buffers. It still rebuilds traversal metadata on incremental updates.
+The consumer keeps the tree in preorder and indexes application IDs with a hash map. Use `index(id)` and check for `NO_INDEX` before calling `entry(i)`, `node(i)`, `parent(i)`, `end(i)` or geometry queries. The root is at index zero after the first update. The subtree range is `[i, end(i))`. Indices and borrowed values expire at the next successful update. `delta()` gives added, updated and removed application IDs and the focus change. Added IDs are in preorder after the update. Updated IDs are in preorder too, followed by the old and new focus when focus moved. Like AccessKit, a node counts as updated when its data, its parent or its position among its siblings changes.
 
-The consumer resolves active descendants, supports host focus changes, inherited affine transforms, hit testing, hidden subtree and generic-container filtering, accessible labels and password masking. See the [Linux AT-SPI adapter](unix/README.md) for publication and SilkUI integration. See the [macOS and Windows adapters](desktop/README.md) for native AppKit and UI Automation providers. Subtree grafting, custom filtered cursors, clipping heuristics, full name computation, and general-purpose rich text range movement and hit testing remain open. No comparative performance claim has been established.
+Updates are incremental. The consumer finds the smallest subtree whose structure changed, walks only that subtree, and patches nodes outside it in place. Node data stays in storage slots, so a structural change shifts only small per-node records after the changed subtree. When the changed subtree holds most of the tree, or the root changes, the consumer rebuilds the whole tree. `setIncrementalUpdates(false)` makes every update a full rebuild, for tests and benchmarks.
+
+## Upstream API
+
+[node.vel](node.vel) and [text.vel](text.vel) port the node and text API of Silk AccessKit's consumer, and through it of AccessKit's `accesskit_consumer`.
+
+* `NodeRef.make(&tree, index)` wraps an index. It has the upstream node methods: navigation, filtered navigation and `FilteredCursor`, transforms and bounds, hit testing, focus, names, values, roles, actions, relations and inherited text attributes.
+* `CommonFilter`, `CommonFilterWithRootException` and `TextRunFilter` follow upstream, including the clipping heuristic that keeps the first filtered sibling of a clipped node.
+* Name computation follows upstream in `NodeRef.label` and `Tree.writeLabel`: the node's own label, or else the names of its labelled-by nodes, or of its descendant labels for roles that take their name from their content. A label node gives its value. `Tree.label` keeps its earlier meaning for existing callers, with a fallback to descendant text.
+* `Position`, `Range` and `WeakRange` move by character, word, line, paragraph, page, document and format, and report text, bounding boxes and text attributes as `RangeValue`. Node text methods are free functions because modules cannot import each other: `documentRange(node)`, `textSelection(node)`, `textPositionAtPoint(node, point)`, `lineRangeFromIndex(node, line)` and the global index conversions.
+* Subtree grafts work as upstream. A node with a `treeId` hosts the subtree whose updates carry that tree ID. Subtree IDs are rewritten into the high 16 bits of the node ID. Focus on a graft node follows the subtree's focus.
+
+The older `TextDocument` API in [text_ranges.vel](text_ranges.vel) stays for the Linux adapter.
+
+### Differences from upstream
+
+* There is no change handler. `delta()` holds the changes of the last update.
+* `NodeRef` borrows the tree and holds a preorder index, so it expires at the next update. `compareTreeOrder` compares preorder indices.
+* Calls that trap upstream return false or None here. For example, `Range.setStart` with a position in another node leaves the range unchanged and returns false.
+* A text run without character lengths counts Unicode scalars, where upstream counts no characters.
+* The children of a graft node include the root of its subtree.
+* `toolkitVersion()` returns an empty string when there is none. `hasToolkitVersion()` tells the cases apart.
+* `TextRunFilter` includes hidden runs, as upstream does. The older `TextDocument` skips them.
+
+The consumer resolves active descendants, supports host focus changes, inherited affine transforms, hit testing, hidden subtree and generic-container filtering, accessible labels and password masking. See the [Linux AT-SPI adapter](unix/README.md) for publication and SilkUI integration. See the [macOS and Windows adapters](desktop/README.md) for native AppKit and UI Automation providers.
+
+## Performance
+
+`vel run --target bench --backend=llvm -O3` builds a tree of 100,101 nodes: a window with 100 groups of 1000 leaves. It then applies 1000 updates that each change one leaf's label, and 1000 updates that each add or remove one leaf of a group. The same program, written in Silk against Silk AccessKit's consumer and built with `--release`, gave the Silk numbers. Times are per update, on one machine, and vary by about 10%.
+
+| | Silk | Vel | Vel, full rebuilds |
+| --- | --- | --- | --- |
+| First update | 121 ms | 160 ms | 150 ms |
+| Label change | 2.1 us | 1.7 us | 37 ms |
+| Leaf added or removed | 133 us | 385 us | 37 ms |
+
+A label change costs the same in both. A structural change costs about three times as much in Vel. Silk keeps no preorder, while Vel walks the changed group and shifts the preorder records after it, which is linear in the size of the tree.
 
 ## Verification
 
-Run `vel run --target tests --backend=direct` here, then repeat with `--backend=llvm`. [Tests](tests.vel) adapt all seven upstream schema tests, including the exact JSON fixture, and exercise consumer navigation, focus, names, masking, transforms, update deltas and rejection of cycles.
+Run `vel run --target tests --backend=direct` here, then repeat with `--backend=llvm` and with `--backend=llvm -O3 --cfg allocChecks`. [Tests](tests.vel) adapt all seven upstream schema tests, including the exact JSON fixture, and exercise consumer navigation, focus, names, masking, transforms, update deltas and rejection of cycles. [upstream_tests.vel](upstream_tests.vel) ports all 14 consumer tests of Silk AccessKit's `tests.silk`. [incremental_tests.vel](incremental_tests.vel) sends 6000 random updates to an incremental tree and to a rebuilding tree and checks that their nodes, filtering, deltas and focus agree.
