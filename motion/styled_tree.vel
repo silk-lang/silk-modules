@@ -25,7 +25,7 @@ import graphics.ui_scene { SURFACE_TEXTURE_BASE }
 import graphics as g { Scene, Bounds }
 import fonts.parse { Font, parse }
 import layout as layout
-import motion.wire { Batch, Change, RESERVED_KEYFRAME_SHEET_ID }
+import motion.wire { Batch, Change, RESERVED_KEYFRAME_SHEET_ID, compiledSheet }
 import motion.isolate { TargetFailure }
 import motion.ui_host { UiHostTree, HitMirrorEntry, RootEvent, RootEventKind }
 import motion.bindings { MotionTree, KineticGlyphOffset, hashText }
@@ -65,6 +65,10 @@ const NO_FACES: [0]Font<'static> = {};
 
 owned struct Sheet { id: u32, bytes: ByteBuf }
 
+// The state of a LoadStyleSheet, as Silk's uiTree().styleLoadState.
+pub enum StyleLoadState { Pending, Ready, Failed }
+struct SheetLoad { id: u32, ok: bool, settled: bool }
+
 owned struct Slot<'a> {
   root: u32,
   tree: Tree<'a>,
@@ -75,6 +79,7 @@ owned struct Slot<'a> {
   texts: Vec<ByteBuf>,
   styleText: Vec<ByteBuf>,
   sheets: Vec<Sheet>,
+  sheetLoads: Vec<SheetLoad>,
   keyframes: ByteBuf,
   events: Vec<RootEvent>,
   open: bool,
@@ -112,6 +117,9 @@ pub owned struct StyledUiTree<'a> {
   baseFaces: &'a [Font<'a>],
   // Canvas nodes bound to UiRenderer surfaces, as (node, surface) pairs.
   canvases: Vec<u32>,
+  // The root of the last Focused root event (Silk's keyTarget), or NONE.
+  keyRoot: u32,
+  pendingSheets: bool,
 }
 
 fn status(s: Status) -> str<'static> {
@@ -133,7 +141,7 @@ impl<'a> StyledUiTree<'a> {
   pub fn make(a: AllocRef) -> Result<Self,AllocError> {
     t: Self = { a, Vec<Slot<'a>>.new(a), Vec<&'a mut [Node]>.new(a), Vec<u32>.new(a), Vec<ByteBuf>.new(a), Vec<u32>.new(a), ~0usize,
       try ScenePainter.make(a), Scene.make(a), 0, Vec<u32>.new(a), 0,
-      Vec<Font<'a>>.new(a), TextSystem.make(a, NO_FACES[..]), false, NO_FACES[..], Vec<u32>.new(a) };
+      Vec<Font<'a>>.new(a), TextSystem.make(a, NO_FACES[..]), false, NO_FACES[..], Vec<u32>.new(a), NONE, false };
     return .Ok(t);
   }
 
@@ -143,7 +151,7 @@ impl<'a> StyledUiTree<'a> {
   pub fn makeWithBase(a: AllocRef, base: &'a [Font<'a>]) -> Result<Self,AllocError> {
     t: Self = { a, Vec<Slot<'a>>.new(a), Vec<&'a mut [Node]>.new(a), Vec<u32>.new(a), Vec<ByteBuf>.new(a), Vec<u32>.new(a), ~0usize,
       try ScenePainter.make(a), Scene.make(a), 0, Vec<u32>.new(a), 0,
-      Vec<Font<'a>>.new(a), TextSystem.make(a, base), false, base, Vec<u32>.new(a) };
+      Vec<Font<'a>>.new(a), TextSystem.make(a, base), false, base, Vec<u32>.new(a), NONE, false };
     return .Ok(t);
   }
 
@@ -174,7 +182,7 @@ impl<'a> StyledUiTree<'a> {
       n := storage.len;
       slot: Slot<'a> = { root, Tree.make(storage, NO_RULES[..]), Styled.make(self.a), Runtime.make(self.a),
         Shaping.make(self.a), Vec<layout.Node>.new(self.a), Vec<ByteBuf>.new(self.a), Vec<ByteBuf>.new(self.a),
-        Vec<Sheet>.new(self.a), ByteBuf.new(self.a), Vec<RootEvent>.new(self.a), false, false, 0, 0, 0, 0, 1.0f };
+        Vec<Sheet>.new(self.a), Vec<SheetLoad>.new(self.a), ByteBuf.new(self.a), Vec<RootEvent>.new(self.a), false, false, 0, 0, 0, 0, 1.0f };
       if (failed(slot.scratch.pushRepeated({}, n)) || failed(self.slots.push(slot))) return false;
       at = self.slots.len() - 1;
     }
@@ -309,6 +317,8 @@ impl<'a> StyledUiTree<'a> {
       _ => {},
     }
     a := self.a;
+    closed: u32 = NONE;
+    queued := false;
     s := match self.slot() { .Some(v) => v, .None => { return .Ok("no surface selected for UI batch"); } };
     t := &mut s.tree;
     match change {
@@ -367,6 +377,42 @@ impl<'a> StyledUiTree<'a> {
         _ := try s.styled.removeSheet(sheet);
       },
       .Focus(id) => { if (t.focus(id) != Status.Ok) return .Ok("unknown node ID in UI batch"); },
+      .Blur => { _ := t.focus(NONE); },
+      // Closing through the batch keeps the tree, so OpenRoot can reopen it.
+      .CloseRoot(_) => {
+        s.open = false;
+        s.events.clear();
+        _ := try s.styled.removeSheet(RESERVED_KEYFRAME_SHEET_ID);
+        list := &mut s.sheets;
+        for (i: usize = 0; i < list.len(); i++) if (list.asSlice()[i].id == RESERVED_KEYFRAME_SHEET_ID) { _ := list.remove(i); break; }
+        closed = s.root;
+      },
+      .SetSource(id, resource) => { r := t.setSource(id, resource); if (r != Status.Ok) return .Ok(status(r)); },
+      // Re-adopting each listed sheet moves it after the others.
+      .SetStyleSheetOrder(_, range) => {
+        rows := batch.items(range);
+        for (i: usize = 0; i < rows.len; i++) {
+          list := s.sheets.asSlice();
+          for (j: usize = 0; j < list.len; j++) if (list[j].id == rows[i].id) {
+            _ := try s.styled.removeSheet(rows[i].id);
+            _ := try s.styled.adoptCompiledSheet(rows[i].id, list[j].bytes.asBytes());
+          }
+        }
+      },
+      .LoadStyleSheet(_, sheet, span, _) => {
+        compiled := try compiledSheet(a, batch.text(span));
+        ok := false;
+        if let .Some(bytes) = compiled {
+          ok = try s.styled.adoptCompiledSheet(sheet, bytes.asBytes());
+          if (ok) {
+            st: Sheet = { sheet, try ByteBuf.fromStr(a, bytes.asStr()) };
+            try s.sheets.push(st);
+          }
+        }
+        l: SheetLoad = { sheet, ok, false };
+        try s.sheetLoads.push(l);
+        queued = true;
+      },
       .SetListeners(id, flags) => { r := t.setListeners(id, flags, false); if (r != Status.Ok) return .Ok(status(r)); },
       .SetPassiveListeners(id, flags) => { r := t.setListeners(id, flags, true); if (r != Status.Ok) return .Ok(status(r)); },
       .Remove(id) => { r := t.remove(id); if (r != Status.Ok) return .Ok(status(r)); },
@@ -391,6 +437,8 @@ impl<'a> StyledUiTree<'a> {
       _ => {},
     }
     s.revision++;
+    if (queued) self.pendingSheets = true;
+    if (closed != NONE && self.keyRoot == closed) self.keyRoot = NONE;
     return .Ok("");
   }
 
@@ -412,6 +460,35 @@ impl<'a> StyledUiTree<'a> {
     sl := self.slots.asSlice();
     for (i: usize = 0; i < sl.len; i++) n += sl[i].events.len();
     return n;
+  }
+
+  // Root events queued on one root and not yet taken.
+  pub fn rootEventCountOf(self: &Self, root: u32) -> usize {
+    at := self.find(root);
+    return at == ~0usize ? 0 : self.slots.asSlice()[at].events.len();
+  }
+
+  // The root keyboard input goes to (Silk's keyTarget), or NONE.
+  pub fn keyTarget(self: &Self) -> u32 { return self.keyRoot; }
+
+  // Global node IDs whose geometry is subscribed, over all surfaces.
+  pub fn subscribedGeometry(self: &Self) -> &[u32] { return self.geometry.asSlice(); }
+
+  // Image and icon loads not settled yet (Silk's uiTree().loads.length()).
+  pub fn pendingLoads(self: &Self) -> usize { return self.loads.len() / 2; }
+
+  pub fn styleLoadState(self: &Self, root: u32, sheet: u32) -> Option<StyleLoadState> {
+    at := self.find(root);
+    if (at == ~0usize) return .None;
+    l := self.slots.asSlice()[at].sheetLoads.asSlice();
+    i := l.len;
+    while (i > 0) {
+      i -= 1;
+      if (l[i].id != sheet) continue;
+      if (!l[i].settled) return .Some(.Pending);
+      return .Some(l[i].ok ? StyleLoadState.Ready : StyleLoadState.Failed);
+    }
+    return .None;
   }
 
   // rasterizeRoot with one extra texture, such as a 3D frame bound to canvas
@@ -621,6 +698,7 @@ impl<'a> UiHostTree for StyledUiTree<'a> {
     if (at == ~0usize) return .Ok(false);
     e: RootEvent = { root, kind };
     try self.slots.asMutSlice()[at].events.push(e);
+    match kind { .Focused => { self.keyRoot = root; }, _ => {} }
     return .Ok(true);
   }
 
@@ -643,11 +721,30 @@ impl<'a> UiHostTree for StyledUiTree<'a> {
   // or icon source settles as unavailable, as upstream does without a
   // resource loader, and its root is marked changed.
   fn settleImmediateStyleAndLoads(self: &mut Self) -> Result<bool,AllocError> {
+    changed := false;
+    if (self.pendingSheets) {
+      self.pendingSheets = false;
+      sl := self.slots.asMutSlice();
+      for (i: usize = 0; i < sl.len; i++) {
+        l := sl[i].sheetLoads.asMutSlice();
+        for (j: usize = 0; j < l.len; j++) if (!l[j].settled) { l[j].settled = true; changed = true; sl[i].revision++; }
+      }
+    }
     l := self.loads.asSlice();
-    if (l.len == 0) return .Ok(false);
+    if (l.len == 0) return .Ok(changed);
     for (i: usize = 0; i + 1 < l.len; i += 2) {
       at := @cast<usize>(l[i]);
-      if (at < self.slots.len()) self.slots.asMutSlice()[at].revision++;
+      if (at < self.slots.len()) {
+        // Without a loader the source fails: nodes showing it get an error.
+        s := &mut self.slots.asMutSlice()[at];
+        s.revision++;
+        for (id: u32 = 0; @cast<usize>(id) < s.scratch.len(); id++) {
+          n := match s.tree.view(id) { .Some(v) => v, .None => { continue; } };
+          if (n.source != l[i+1]) continue;
+          serial := n.generation;
+          _ := try s.runtime.resourceEvent(&s.tree, id, serial, false);
+        }
+      }
       self.settledLoads++;
     }
     self.loads.clear();

@@ -420,11 +420,38 @@ fn single(target: &mut dyn WireTarget, a: AllocRef, change: Change, wire: u32) -
   };
 }
 
-// Applies decoded calls, whose IDs are local to the surface, inside the
-// namespace of `rootId`. Returns whether anything visible changed. On a
-// rejected mutation the earlier calls and their ID mappings stay committed.
-pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocator, ns: &mut SurfaceNamespace,
-    rootId: u32, input: &Batch) -> Result<bool,ApplyError> {
+const FIRST_ROOT_ID: u32 = 1;
+const SHEET_ROOT_DETAIL: str = "invalid stylesheet root or reserved sheet ID";
+
+// The wire names its one root 0; typed calls name it FIRST_ROOT.
+fn badRoot(root: u32) -> bool { return root != 0 && root != FIRST_ROOT_ID; }
+
+// Typed SetSource, LoadImage and LoadIcon map a resource on first use, as
+// Silk's getOrAllocResource. `mutEnd` counts the call about to be pushed.
+fn resourceOrAlloc(ids: &mut GlobalIdAllocator, ns: &SurfaceNamespace, stage: &mut Stage, localId: u32,
+    mutEnd: usize) -> Result<u32,AllocError> {
+  if (localId == 0) return .Ok(0);
+  g := resolveResource(ns, stage, localId);
+  if (g != MISSING_GLOBAL_ID) return .Ok(g);
+  r := ids.allocResource();
+  pair: IdPair = { localId, r };
+  try stage.tempResources.push(pair);
+  try stage.act(mutEnd, MAP_RESOURCE, localId, r);
+  return .Ok(r);
+}
+
+// Flushes the calls before a rejected one, then reports it.
+fn refuse(target: &mut dyn WireTarget, ns: &mut SurfaceNamespace, stage: &mut Stage, seg: &mut Batch, wire: u32,
+    detail: str) -> Result<bool,ApplyError> {
+  _ := try flush(target, ns, stage, seg);
+  return rejected<bool>(wire, detail);
+}
+
+
+// `typed` follows Silk's typed mutation path: resources map on first use.
+// The wire path maps a fresh resource on every OP_LOAD.
+fn applyIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocator, ns: &mut SurfaceNamespace,
+    rootId: u32, input: &Batch, typed: bool) -> Result<bool,ApplyError> {
   a := ns.alloc;
   stage := Stage.make(a);
   seg := Batch.make(a);
@@ -489,6 +516,56 @@ pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAll
           },
         }
       },
+      .Blur => {
+        _ := try flush(target, ns, &mut stage, &mut seg);
+        if (target.useRoot(rootId)) {
+          _ := try single(target, a, .Blur, wire);
+          dirty = true;
+        }
+      },
+      .CloseRoot(root) => {
+        if (badRoot(root)) return refuse(target, ns, &mut stage, &mut seg, wire, "extra window root rejected in isolated UI surface");
+        _ := try flush(target, ns, &mut stage, &mut seg);
+        _ := try single(target, a, .CloseRoot(rootId), wire);
+        ns.rootOpen = false;
+        ns.keyframeSheetAdopted = false;
+        dirty = true;
+      },
+      .SubscribeGeometry(range) => {
+        _ := try flush(target, ns, &mut stage, &mut seg);
+        local := Vec<u32>.new(a);
+        _ := try mem(input.ids(range, &mut local));
+        ns.subscribedGeometry.clear();
+        l := local.asSlice();
+        for (i: usize = 0; i < l.len; i++) {
+          g := resolveNode(ns, &stage, l[i]);
+          if (g != MISSING_GLOBAL_ID) _ := try mem(ns.subscribedGeometry.push(g));
+        }
+        ns.subscribedGeometryDirty = true;
+      },
+      .SetStyleSheetOrder(root, range) => {
+        if (badRoot(root)) return refuse(target, ns, &mut stage, &mut seg, wire, "invalid stylesheet root ID in batch");
+        order := Vec<u32>.new(a);
+        _ := try mem(input.ids(range, &mut order));
+        o := order.asSlice();
+        for (i: usize = 0; i < o.len; i++) {
+          if (o[i] == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, "stylesheet ID collides with reserved keyframes sheet");
+        }
+        if (ns.keyframeSheetAdopted) _ := try mem(order.push(RESERVED_KEYFRAME_SHEET_ID));
+        r := try mem(seg.pushIds(order.asSlice()));
+        _ := try mem(seg.push(.SetStyleSheetOrder(rootId, r), wire));
+        dirty = true;
+      },
+      .LoadStyleSheet(root, sheet, s, url) => {
+        if (url) return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported remote stylesheet URL load in UiHost");
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL);
+        span := try mem(seg.store(input.text(s)));
+        _ := try mem(seg.push(.LoadStyleSheet(rootId, sheet, span, false), wire));
+        dirty = true;
+      },
+      .DeclareFontFace(_, _, _, _, _) => { return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported DeclareFontFace mutation in UiHost"); },
+      .LoadFontFace(_, _) => { return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported LoadFontFace mutation in UiHost"); },
+      .LoadFontStylesheet(_) => { return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported LoadFontStylesheet mutation in UiHost"); },
       .ReleasePointerCapture => {
         _ := try flush(target, ns, &mut stage, &mut seg);
         if (target.useRoot(rootId)) _ := try single(target, a, .ReleasePointerCapture, wire);
@@ -514,17 +591,20 @@ pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAll
       },
       .SetListeners(id, flags) => { _ := try mem(seg.push(.SetListeners(resolveNode(ns, &stage, id), flags), wire)); },
       .SetPassiveListeners(id, flags) => { _ := try mem(seg.push(.SetPassiveListeners(resolveNode(ns, &stage, id), flags), wire)); },
-      .AdoptStyleSheet(_, sheet, s) => {
+      .AdoptStyleSheet(root, sheet, s) => {
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL);
         span := try mem(seg.store(input.text(s)));
         _ := try mem(seg.push(.AdoptStyleSheet(rootId, sheet, span), wire));
         dirty = true;
       },
-      .ReplaceStyleSheet(_, sheet, s) => {
+      .ReplaceStyleSheet(root, sheet, s) => {
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL);
         span := try mem(seg.store(input.text(s)));
         _ := try mem(seg.push(.ReplaceStyleSheet(rootId, sheet, span), wire));
         dirty = true;
       },
-      .RemoveStyleSheet(_, sheet) => {
+      .RemoveStyleSheet(root, sheet) => {
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL);
         _ := try mem(seg.push(.RemoveStyleSheet(rootId, sheet), wire));
         dirty = true;
       },
@@ -599,24 +679,35 @@ pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAll
         _ := try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource));
       },
       .SetSource(id, resource) => {
-        _ := try mem(seg.push(.SetSource(resolveNode(ns, &stage, id), resolveResource(ns, &stage, resource)), wire));
+        res := typed ? try mem(resourceOrAlloc(ids, ns, &mut stage, resource, seg.len() + 1)) : resolveResource(ns, &stage, resource);
+        _ := try mem(seg.push(.SetSource(resolveNode(ns, &stage, id), res), wire));
         dirty = true;
       },
       .LoadIcon(id, url) => {
-        resource := ids.allocResource();
-        pair: IdPair = { id, resource };
-        _ := try mem(stage.tempResources.push(pair));
         span := try mem(seg.store(input.text(url)));
-        _ := try mem(seg.push(.LoadIcon(resource, span), wire));
-        _ := try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource));
+        if (typed) {
+          resource := try mem(resourceOrAlloc(ids, ns, &mut stage, id, seg.len() + 1));
+          _ := try mem(seg.push(.LoadIcon(resource, span), wire));
+        } else {
+          resource := ids.allocResource();
+          pair: IdPair = { id, resource };
+          _ := try mem(stage.tempResources.push(pair));
+          _ := try mem(seg.push(.LoadIcon(resource, span), wire));
+          _ := try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource));
+        }
       },
       .LoadImage(id, url) => {
-        resource := ids.allocResource();
-        pair: IdPair = { id, resource };
-        _ := try mem(stage.tempResources.push(pair));
         span := try mem(seg.store(input.text(url)));
-        _ := try mem(seg.push(.LoadImage(resource, span), wire));
-        _ := try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource));
+        if (typed) {
+          resource := try mem(resourceOrAlloc(ids, ns, &mut stage, id, seg.len() + 1));
+          _ := try mem(seg.push(.LoadImage(resource, span), wire));
+        } else {
+          resource := ids.allocResource();
+          pair: IdPair = { id, resource };
+          _ := try mem(stage.tempResources.push(pair));
+          _ := try mem(seg.push(.LoadImage(resource, span), wire));
+          _ := try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource));
+        }
       },
       .SvgInsert(id, item) => {
         copy := item;
@@ -681,6 +772,14 @@ pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAll
   return .Ok(dirty);
 }
 
+// Applies decoded calls, whose IDs are local to the surface, inside the
+// namespace of `rootId`. Returns whether anything visible changed. On a
+// rejected mutation the earlier calls and their ID mappings stay committed.
+pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocator, ns: &mut SurfaceNamespace,
+    rootId: u32, input: &Batch) -> Result<bool,ApplyError> {
+  return applyIsolated(target, ids, ns, rootId, input, true);
+}
+
 // Checks the whole packet, then applies it inside the namespace of `rootId`.
 // A wire error changes nothing. Keyframe stops without their closing
 // OP_KEYFRAMES call are dropped at the end of the packet.
@@ -689,5 +788,5 @@ pub fn applyWireIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocato
   batch := Batch.make(ns.alloc);
   frames := PendingFrames.make(ns.alloc);
   if let .Err(e) = decodeWireChecked(ns.alloc, bytes, &mut batch, &mut frames) { return .Err(.Wire(e)); }
-  return applyMutationsIsolated(target, ids, ns, rootId, &batch);
+  return applyIsolated(target, ids, ns, rootId, &batch, false);
 }
