@@ -19,7 +19,9 @@ pub import translate { translate as translateFunction }
 extern fn fmod(x: f64, y: f64) -> f64;
 
 /// Words per function in the VM's jit table (silkjs runtime.vel JIT_WORDS).
-const JIT_WORDS: usize = 3;
+const JIT_WORDS: usize = 4;
+/// The third word's flag: the code needs a VM frame (silkjs runtime.vel JIT_NEEDS_FRAME).
+const JIT_NEEDS_FRAME: u64 = 0x8000000000000000;
 /// Words of call blocks a Jit keeps for nested compiled runs.
 const CALL_BLOCK_WORDS: usize = 1048576;
 /// silkjs_jit engine_facts: the call block's first saved-value word, its result, its area.
@@ -70,6 +72,8 @@ export fn silkjsJitAtomValue(env: *u8, frame: *u8, site: u32, out: *Value) -> u3
 
 // The enclosing activation of the compiled call (frame block word 1, runtime.vel jitCall).
 fn parentOf(frame: *u8) -> usize { return unsafe { @cast<usize>(*(@cast<*u64>(frame) + 1)) }; }
+/// Frame block word 2: the compiled function's own VM frame + 1 (0 when it has none).
+fn ownOf(frame: *u8) -> usize { return unsafe { @cast<usize>(*(@cast<*u64>(frame) + 2)) }; }
 
 /// The GET_KEY helper: the property read of the Get or Method at bytecode index pc, as the
 /// interpreter makes it (getters run). 0 when the read threw (vm.fault is set and the code's
@@ -87,7 +91,7 @@ export fn silkjsJitGetKey(env: *u8, frame: *u8, object: *const Value, key: *cons
 export fn silkjsJitGetVar(env: *u8, frame: *u8, index: u32, out: *Value) -> u32 {
   vm := vmOf(env);
   v := Value {};
-  ok := match jitLoad(vm, parentOf(frame), index & 0x7fffffffu32, &mut v) { .Ok(b) => b, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 0; } };
+  ok := match jitLoad(vm, parentOf(frame), ownOf(frame), index & 0x7fffffffu32, &mut v) { .Ok(b) => b, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 0; } };
   if (!ok) return 0;
   unsafe { *out = v; }
   return 1;
@@ -97,7 +101,7 @@ export fn silkjsJitGetVar(env: *u8, frame: *u8, index: u32, out: *Value) -> u32 
 /// variable; 0 (deoptimize, nothing changed) where the interpreter must make it.
 export fn silkjsJitPutVar(env: *u8, frame: *u8, index: u32, value: *const Value) -> u32 {
   vm := vmOf(env);
-  return jitStore(vm, parentOf(frame), index, unsafe { *value }) ? 1 : 0;
+  return jitStore(vm, parentOf(frame), ownOf(frame), index, unsafe { *value }) ? 1 : 0;
 }
 
 /// The CALL_FAST helper: the call the block describes (word 1: pc and argument count in bits
@@ -112,7 +116,7 @@ export fn silkjsJitCallFast(env: *u8, frame: *u8, block: *u64) -> u32 {
   area := unsafe { @cast<*const Value>(block + CALL_AREA) };
   callee := unsafe { *area };
   receiver := unsafe { *(area + 1) };
-  r := match jitInvoke(vm, pc, callee, receiver, unsafe { area + 2 }, argc) { .Ok(v) => v, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 1; } };
+  r := match jitInvoke(vm, ownOf(frame), pc, callee, receiver, unsafe { area + 2 }, argc) { .Ok(v) => v, .Err(_) => { vm.fault = js.RuntimeError.OutOfMemory; return 1; } };
   if (vm.fault != js.RuntimeError.None) return 1;
   unsafe { *@cast<*Value>(block + CALL_RESULT) = r; }
   return 0;
@@ -146,6 +150,9 @@ pub owned struct Jit {
   counts: Vec<u32>,
   state: Vec<u64>,
   calls: Vec<u64>,
+  /// Per compiled function that makes closures: its captured slots, count first (the
+  /// VM's jit table points at these).
+  captured: Vec<Vec<u32>>,
   env: CompiledEnv,
   /// Calls before a function is compiled.
   pub threshold: u32,
@@ -162,7 +169,7 @@ impl Jit {
   pub fn make(a: AllocRef) -> Result<Jit, JitError> {
     memory := match CodeMemory.reserve(CODE_BYTES) { .Ok(m) => m, .Err(_) => { return .Err(.NoCodeMemory); } };
     return .Ok(Jit { a: a, memory: memory, blocks: Vec<CodeBlock>.new(a), entries: Vec<u64>.new(a), counts: Vec<u32>.new(a),
-      state: Vec<u64>.new(a), calls: Vec<u64>.new(a), env: CompiledEnv { runtime: 0, directCalls: 0, genericRuns: 0 },
+      state: Vec<u64>.new(a), calls: Vec<u64>.new(a), captured: Vec<Vec<u32>>.new(a), env: CompiledEnv { runtime: 0, directCalls: 0, genericRuns: 0 },
       threshold: 2, compiled: 0, refused: 0, verbose: false });
   }
 }
@@ -277,7 +284,17 @@ fn compileTranslated(jit: &mut Jit, vm: &VM, fid: u32, t: Translated) -> Result<
       try jit.blocks.push(block);
       // The call block: the area and result words, then a 16-byte cell per SSA value a call
       // may keep (x64_backend keep).
-      jit.entries.asMutSlice()[@cast<usize>(fid) * JIT_WORDS + 2] = @cast<u64>(CALL_SAVED + 2 * @cast<usize>(ssa.valueCount()) + 2);
+      need := @cast<u64>(CALL_SAVED + 2 * @cast<usize>(ssa.valueCount()) + 2);
+      if (t.framed) {
+        need = need | JIT_NEEDS_FRAME;
+        list := Vec<u32>.new(jit.a);
+        try list.push(@cast<u32>(t.captured.len()));
+        for (i: usize = 0; i < t.captured.len(); i++) try list.push(t.captured.asSlice()[i]);
+        address := @cast<u64>(@cast<usize>(list.asSlice().ptr));
+        try jit.captured.push(list);
+        jit.entries.asMutSlice()[@cast<usize>(fid) * JIT_WORDS + 3] = address;
+      }
+      jit.entries.asMutSlice()[@cast<usize>(fid) * JIT_WORDS + 2] = need;
       needed := 2 + 2 * @cast<usize>(f.slots + t.maxDepth) + 2;
       if (jit.state.len() < needed) try jit.state.pushRepeated(0, needed - jit.state.len());
       jit.compiled++;
