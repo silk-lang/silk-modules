@@ -231,7 +231,7 @@ installNative(
   {
     year: 100, month: 101, day: 102, calendarId: 103, toString: 104, toJSON: 105, add: 106, subtract: 107, equals: 108,
     monthCode: 109, dayOfWeek: 110, dayOfYear: 111, weekOfYear: 112, yearOfWeek: 113, daysInWeek: 114,
-    daysInMonth: 115, daysInYear: 116, monthsInYear: 117, inLeapYear: 118, era: 119, eraYear: 120
+    daysInMonth: 115, daysInYear: 116, monthsInYear: 117, inLeapYear: 118, era: 119, eraYear: 120, with: 123
   },
   PlainDate.prototype
 );
