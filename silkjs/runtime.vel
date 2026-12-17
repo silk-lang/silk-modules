@@ -350,6 +350,10 @@ pub owned struct VM {
   pub jitState: *u64,
   pub jitStateWords: usize,
   pub jitEnv: *u8,
+  // Per string id: which built-in name lists the text is in (KEY_* bits, 0 = not yet
+  // computed). Cleared when the string table sweeps (ids are reused after a sweep).
+  keyClasses: Vec<u8>,
+  keyClassSweeps: u64,
   pub limit: u64,
   // Optional per-realm locale services. The language hook returns 0 for
   // default casing, 1 for Turkish/Azeri and 2 for Lithuanian.
@@ -559,7 +563,7 @@ impl VM {
       .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
+      .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .templates = Vec<Value>.new(a),
       .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
@@ -1735,6 +1739,13 @@ fn hide(vm: &mut VM, obj: Value, key: Value) {
 const ARRAY_METHODS: str = "at push pop shift unshift splice concat fill reverse sort toSorted toReversed toSpliced with join slice indexOf lastIndexOf includes copyWithin flat flatMap map forEach filter reduce reduceRight some every find findIndex findLast findLastIndex";
 
 fn named(s: str, list: str) -> bool;
+// keyClass bits: the name lists readSlow's last fallbacks test a missed key against.
+const KEY_KNOWN: u8 = 1;
+const KEY_INHERITED: u8 = 2;
+const KEY_OBJECT_METHOD: u8 = 4;
+const KEY_CALL: u8 = 8;
+const KEY_ARRAY_METHOD: u8 = 16;
+fn keyClass(vm: &mut VM, id: u32) -> Result<u8, AllocError>;
 fn nativeName(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   id := date.id(vm.program.strings.text(value.id));
   if (id != 0) return vm.string(date.name(id));
@@ -3695,6 +3706,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
     return .Ok(item(.Native,id));
   }
   if (key.tag != .String) return .Ok(undefined());
+  cls := try keyClass(vm,key.id);
   s := vm.program.strings.text(key.id);
   if (cursor.tag == .Undefined && vm.objectPrototypeTable == 0 && eq(s,"__proto__")) return prototypeOf(vm,obj);
   if (obj.tag == .Array && vm.arrayPrototype == 0) {
@@ -3834,18 +3846,42 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Value
   }
   // Before the prototypes are materialized, inherited methods use the same
   // labels as the own properties installed later, so identities agree.
-  if (named(s,"toString valueOf toLocaleString __defineGetter__ __defineSetter__")) {
+  if ((cls & KEY_INHERITED) != 0) {
     label := inheritedLabel(vm,obj,s);
     if (label.len != 0) {
       id := try vm.program.strings.intern(label);
       return .Ok(item(.Native,id));
     }
   }
-  if ((!objectTable && (eq(s,"propertyIsEnumerable") || named(s, "toString hasOwnProperty valueOf isPrototypeOf __lookupGetter__ __lookupSetter__"))) ||
-      (obj.tag == .Function && named(s, "call apply bind")) ||
-      (obj.tag == .Array && vm.arrayPrototype == 0 && named(s, ARRAY_METHODS)))
+  if ((!objectTable && (cls & KEY_OBJECT_METHOD) != 0) || (obj.tag == .Function && (cls & KEY_CALL) != 0) ||
+      (obj.tag == .Array && vm.arrayPrototype == 0 && (cls & KEY_ARRAY_METHOD) != 0))
     return .Ok(item(.Native, key.id));
   return .Ok(undefined());
+}
+
+
+// The KEY_* bits of string `id`, computed once per id (until the table sweeps): missed
+// property reads hit these fallbacks on every read, and scanning the lists cost more than
+// the rest of the read.
+fn keyClass(vm: &mut VM, id: u32) -> Result<u8, AllocError> {
+  if (vm.keyClassSweeps != vm.program.strings.sweeps) {
+    vm.keyClasses.truncate(0);
+    vm.keyClassSweeps = vm.program.strings.sweeps;
+  }
+  at := @cast<usize>(id);
+  if (at < vm.keyClasses.len()) {
+    known := vm.keyClasses.asSlice()[at];
+    if (known != 0) return .Ok(known);
+  }
+  s := vm.program.strings.text(id);
+  cls := KEY_KNOWN;
+  if (named(s,"toString valueOf toLocaleString __defineGetter__ __defineSetter__")) cls |= KEY_INHERITED;
+  if (eq(s,"propertyIsEnumerable") || named(s,"toString hasOwnProperty valueOf isPrototypeOf __lookupGetter__ __lookupSetter__")) cls |= KEY_OBJECT_METHOD;
+  if (named(s,"call apply bind")) cls |= KEY_CALL;
+  if (named(s,ARRAY_METHODS)) cls |= KEY_ARRAY_METHOD;
+  if (at >= vm.keyClasses.len()) try vm.keyClasses.pushRepeated(0, at + 1 - vm.keyClasses.len());
+  vm.keyClasses.asMutSlice()[at] = cls;
+  return .Ok(cls);
 }
 
 fn elements(vm: &mut VM, base: usize, len: usize, start: usize) -> Result<Value, AllocError> {
@@ -6652,6 +6688,24 @@ fn deferredImport(vm: &mut VM, source: u32, spec: Value, sourcePhase: bool, redi
 // operand stack so abrupt completion closes exactly the active iterator.
 // Methods, including later private methods, are visible to every static
 // initializer. A missing key marks a block whose completion is discarded.
+// Class elements define configurable properties, which fails on an
+// existing non-configurable own property such as a class's prototype.
+fn classRedefines(vm: &mut VM, target: Value, key: Value) -> Result<bool,AllocError> {
+  if (key.tag == .Private || !reference(target)) return .Ok(false);
+  if (key.tag != .String && key.tag != .Symbol) return .Ok(false);
+  // A class constructor's prototype may not be materialized yet.
+  if (!(target.tag == .Function && key.tag == .String && vm.name(key,"prototype"))) {
+    i := vm.field(target,key);
+    if (i >= vm.objects.asSlice()[target.id].fields.len()) return .Ok(false);
+    if (!vm.objects.asSlice()[target.id].fields.asSlice()[i].has(PERMANENT)) return .Ok(false);
+  }
+  text := try ByteBuf.fromStr(vm.a, "Cannot redefine property: ");
+  if (key.tag == .String) try text.pushStr(vm.program.strings.text(key.id));
+  vm.message = try vm.string(text.asStr());
+  vm.fail(.TypeError);
+  return .Ok(true);
+}
+
 fn initializeStatics(vm: &mut VM, count: usize) -> Result<bool,AllocError> {
   height := vm.stack.len();
   if (count >= height || (count & 1) != 0) { vm.fail(.Invalid); return .Ok(false); }
@@ -6668,7 +6722,7 @@ fn initializeStatics(vm: &mut VM, count: usize) -> Result<bool,AllocError> {
     }
     if (key.tag != .Undefined) {
       if (key.tag == .Private) try insertPrivate(vm,ctor,key,value);
-      else try assign(vm,ctor,key,value,OWN_DATA);
+      else if (!(try classRedefines(vm,ctor,key))) try assign(vm,ctor,key,value,OWN_DATA);
       if (vm.fault != .None) break;
     }
   }
@@ -8314,7 +8368,13 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
       vm.frames.asMutSlice()[frame].retained = true;
     } else if (op == Op.Pop) { vm.pop(); continue; }
     else if (op == Op.Dup) out = vm.peek(0);
-    else if (op == Op.Completion) { completion = vm.pop(); continue; }
+    else if (op == Op.Completion) {
+      top := vm.handlers.len();
+      if (mode == 0) completion = vm.pop();
+      else if (top > handlerBase && mode == 1) { vm.handlers.asMutSlice()[top-1].saved = completion; completion = undefined(); }
+      else if (top > handlerBase) completion = vm.handlers.asSlice()[top-1].saved;
+      continue;
+    }
     else if (op == Op.Return || op == Op.Jump || op == Op.Finish ||
              op == Op.Resume || op == Op.Delegate || op == Op.Yield) {
       value := undefined();
@@ -8795,7 +8855,8 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
             if (vm.fault==.None) try nameMethod(vm,v,k,(mode&@cast<i32>(ast.GETTER))!=0,(mode&@cast<i32>(ast.SETTER))!=0);
           }
         }
-        if (vm.fault==.None) try assign(vm, target, k, v, mode | 16384);
+        if (vm.fault==.None && k.tag!=.Private) k=try toPropertyKey(vm,k);
+        if (vm.fault==.None && !(try classRedefines(vm,target,k))) try assign(vm, target, k, v, mode | 16384);
         if (x!=0 && vm.fault==.None && k.tag==.Private) {
           idx:=vm.field(target,k);
           vm.objects.asMutSlice()[target.id].fields.asMutSlice()[idx].attributes|=READ_ONLY;
@@ -15075,6 +15136,8 @@ impl VM {
   // Every host-held VM value that can be used after collection must be
   // supplied in roots. This includes callbacks, native handles and bytes
   // borrowed by other subsystems. Never collect while executing script.
+  // Object slots in use, for an embedder's collection policy.
+  pub fn objectsInUse(self: &Self) -> usize { return self.objects.len()-self.freeObjects.len(); }
   pub unsafe fn collect(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
     return self.sweep(roots,false);
   }
